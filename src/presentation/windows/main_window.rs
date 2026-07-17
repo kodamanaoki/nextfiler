@@ -55,6 +55,9 @@ pub struct MainWindow {
     /// UI スレッドで `OleInitialize` に成功したか。終了時の `OleUninitialize` を
     /// このスレッドが OLE 初期化を所有している場合だけ呼ぶために保持する。
     ole_initialized: bool,
+    /// GDI+ の初期化トークン（#675 の角丸描画用）。終了時に同一スレッドで解放する。
+    /// 初期化に失敗した場合は `None`（角丸描画が効かないだけで動作は続く）。
+    gdiplus_token: Option<crate::presentation::gdiplus::GdiplusToken>,
 }
 
 impl MainWindow {
@@ -85,6 +88,9 @@ impl MainWindow {
             if !ole_initialized {
                 log::warn!("OleInitialize failed on UI thread: {:?}", hr);
             }
+
+            // 角丸バックプレートを GDI+ で描くため、最初の描画より前に初期化する (#675)。
+            let gdiplus_token = crate::presentation::gdiplus::startup();
 
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
             let class_name = w!("NextFilerMainWindow");
@@ -247,11 +253,12 @@ impl MainWindow {
             Ok(Self {
                 handle,
                 ole_initialized,
+                gdiplus_token,
             })
         }
     }
 
-    pub fn run(&self) -> Result<(), windows::core::Error> {
+    pub fn run(&mut self) -> Result<(), windows::core::Error> {
         use crate::presentation::key_event_filter::KeyEventFilter;
         let filter = KeyEventFilter::new(self.handle);
         unsafe {
@@ -263,7 +270,11 @@ impl MainWindow {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            // 初期化と同一の UI スレッドで OLE を解放する（new() の OleInitialize と対称）。
+            // 初期化と同一の UI スレッドで GDI+ / OLE を解放する（new() の startup /
+            // OleInitialize と対称）。GDI+ は描画が終わってから、OLE より先に落とす。
+            if let Some(token) = self.gdiplus_token.take() {
+                crate::presentation::gdiplus::shutdown(token);
+            }
             // OleInitialize が成功した（このスレッドが OLE 初期化を所有する）場合のみ呼ぶ。
             if self.ole_initialized {
                 windows::Win32::System::Ole::OleUninitialize();

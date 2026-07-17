@@ -20,6 +20,7 @@ use crate::domain::file_system::FileItem;
 use crate::presentation::components::specs::{
     DropEffectKind, ListDiff, ListDiffApplied, PendingDrop,
 };
+use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::icon_helper;
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
@@ -81,6 +82,16 @@ const CELL_PADDING: i32 = 4;
 const SORT_INDICATOR_WIDTH: i32 = 12;
 /// チェックボックス glyph の一辺（96 DPI 基準）。
 const CHECKBOX_SIZE: i32 = 13;
+/// 選択・hover のバックプレートの角丸半径（96 DPI 基準, #675）。
+///
+/// Fluent の `ControlCornerRadius` は 4 だが、あれは行高 40px の WinUI ListView 向けで、
+/// 行高 20px の本ビューへ持ち込むと丸みが強すぎる（実機で確認）。Explorer の実測は 1px
+/// （ほぼ直角）でこちらは丸みがほぼ消える。両者の中間を採り、Fluent らしい丸みを残しつつ
+/// 低い行高でも主張しすぎない 2 とする。
+const BACKPLATE_RADIUS: i32 = 2;
+/// バックプレートを行の左右から内側へ詰める量（96 DPI 基準, #675）。角丸が行端で
+/// 切れず「行の内側に浮かぶ」ようにする。Explorer のナビペイン実測（左 2px）に合わせた。
+const BACKPLATE_INSET: i32 = 2;
 /// ホイール 1 ノッチあたりにスクロールする行数。
 const WHEEL_ROWS_PER_NOTCH: i32 = 3;
 
@@ -284,14 +295,22 @@ struct Palette {
     sel_bg: COLORREF,
     /// リスト選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。無彩色グレー。
     sel_bg_inactive: COLORREF,
+    /// 非アクティブペインの選択行に hover したときの背景（#675）。
+    sel_hover_bg_inactive: COLORREF,
     /// リスト選択行（フォーカスあり）を縁取る 1px 枠線。Explorer 実測のアクセント由来色。
     sel_stroke: COLORREF,
     /// リスト hover 行の背景（#731）。
     hover_bg: COLORREF,
+    /// リスト選択行に hover したときの背景（#675）。選択より一段濃い。
+    sel_hover_bg: COLORREF,
     /// ツリー選択・hover 行の背景（フォーカスあり）。WinUI NavigationView 準拠の subtle グレー。
     tree_sel_bg: COLORREF,
+    /// ツリー選択行に hover したときの背景（#675）。
+    tree_sel_hover_bg: COLORREF,
     /// ツリー選択行の背景（フォーカスなし）。さらに淡い。
     tree_sel_bg_inactive: COLORREF,
+    /// 非アクティブペインのツリー選択行に hover したときの背景（#675）。
+    tree_sel_hover_bg_inactive: COLORREF,
     /// キーボードフォーカス行（カレント行）の 1px 実線枠（#731）。
     focus_stroke: COLORREF,
     /// アクセント色。ツリーの選択インジケーターとドロップ先ハイライトに使う。
@@ -309,10 +328,14 @@ impl Palette {
             grid: tokens.divider_stroke_default,
             sel_bg: tokens.selection_fill,
             sel_bg_inactive: tokens.selection_fill_inactive,
+            sel_hover_bg_inactive: tokens.selection_hover_fill_inactive,
             sel_stroke: tokens.selection_stroke,
             hover_bg: tokens.list_hover_fill,
+            sel_hover_bg: tokens.selection_hover_fill,
             tree_sel_bg: tokens.tree_selection_fill,
+            tree_sel_hover_bg: tokens.tree_selection_hover_fill,
             tree_sel_bg_inactive: tokens.tree_selection_fill_inactive,
+            tree_sel_hover_bg_inactive: tokens.tree_selection_hover_fill_inactive,
             focus_stroke: tokens.focus_stroke,
             accent: tokens.accent_fill_default,
         }

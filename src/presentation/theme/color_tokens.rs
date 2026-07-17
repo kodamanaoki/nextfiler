@@ -211,8 +211,15 @@ pub struct ColorTokens {
     /// （既定アクセントで ≈#CCE8FF、アクセント変更に追従）、ダークは無彩色 #505050。
     /// 文字色は [`text_primary`](Self::text_primary) のまま変えない。
     pub selection_fill: COLORREF,
+    /// 選択行に hover したときのリスト背景（#675）。[`selection_fill`](Self::selection_fill) へ
+    /// `SubtleFillColorSecondary` を重ねた色。Explorer は選択と selected+hover を区別しない
+    /// （実機実測）ため、WinUI の重ね方に倣った導出値であり実測値ではない。
+    pub selection_hover_fill: COLORREF,
     /// リスト選択行（非アクティブペイン）の背景。ライト #D9D9D9 / ダーク #333333（Explorer 実測）。
     pub selection_fill_inactive: COLORREF,
+    /// 非アクティブペインの選択行に hover したときの背景（#675）。
+    /// [`selection_fill_inactive`](Self::selection_fill_inactive) へ hover のベールを重ねた色。
+    pub selection_hover_fill_inactive: COLORREF,
     /// リスト選択行（アクティブペイン）の 1px 枠線。Explorer 実測: ライト=accent / ダーク=light2。
     pub selection_stroke: COLORREF,
     /// リスト hover 行の背景。ライトはアクセント淡色（≈#E5F3FF）/ ダーク #4D4D4D（Explorer 実測）。
@@ -223,8 +230,13 @@ pub struct ColorTokens {
     /// `SubtleFillColorSecondary` をコンテンツレイヤー上へ合成した控えめなグレー。
     /// Explorer のナビペインも同系の subtle 表現＋アクセントインジケーターのため現行を維持する。
     pub tree_selection_fill: COLORREF,
+    /// 選択行に hover したときのツリー背景（#675）。[`tree_selection_fill`](Self::tree_selection_fill)
+    /// へ `SubtleFillColorSecondary` をもう一段重ねた色。
+    pub tree_selection_hover_fill: COLORREF,
     /// フォーカスなし（非アクティブペイン）のツリー選択行の背景。`SubtleFillColorTertiary` 相当。
     pub tree_selection_fill_inactive: COLORREF,
+    /// 非アクティブペインのツリー選択行に hover したときの背景（#675）。
+    pub tree_selection_hover_fill_inactive: COLORREF,
     /// 取得済みのシステムアクセント 7 色。派生色が必要な後続コンポーネント向け。
     pub accent: AccentColors,
 }
@@ -251,6 +263,35 @@ impl ColorTokens {
         );
 
         let accent_fill_rgb = if is_dark { accent.light2 } else { accent.dark1 };
+
+        let subtle_secondary = if is_dark {
+            SUBTLE_SECONDARY_DARK
+        } else {
+            SUBTLE_SECONDARY_LIGHT
+        };
+
+        // selected+hover（#675）は、選択の面へ通常行と同じ hover のベール
+        // （`SubtleFillColorSecondary`）を重ねて導出する。Explorer に実測対象が無いため
+        // （実機は選択と selected+hover が同色）、WinUI の重ね方に倣った合成で決める。
+        let selection_rgb = if is_dark {
+            LIST_SELECTION_FILL_DARK
+        } else {
+            accent_wash(accent.accent, LIST_SELECTION_WASH_ALPHA)
+        };
+        let selection_inactive_rgb = if is_dark {
+            LIST_SELECTION_INACTIVE_DARK
+        } else {
+            LIST_SELECTION_INACTIVE_LIGHT
+        };
+        let tree_selection_rgb = composite_rgb(subtle_secondary, layer_rgb);
+        let tree_selection_inactive_rgb = composite_rgb(
+            if is_dark {
+                SUBTLE_TERTIARY_DARK
+            } else {
+                SUBTLE_TERTIARY_LIGHT
+            },
+            layer_rgb,
+        );
 
         Self {
             solid_background_base: to_colorref(base),
@@ -310,16 +351,10 @@ impl ColorTokens {
             }),
             accent_fill_default: to_colorref(accent_fill_rgb),
             // リスト選択・hover は Explorer 実測（#731）: ライトはアクセント淡色、ダークは無彩色。
-            selection_fill: to_colorref(if is_dark {
-                LIST_SELECTION_FILL_DARK
-            } else {
-                accent_wash(accent.accent, LIST_SELECTION_WASH_ALPHA)
-            }),
-            selection_fill_inactive: to_colorref(if is_dark {
-                LIST_SELECTION_INACTIVE_DARK
-            } else {
-                LIST_SELECTION_INACTIVE_LIGHT
-            }),
+            selection_fill: to_colorref(selection_rgb),
+            selection_hover_fill: composite(subtle_secondary, selection_rgb),
+            selection_fill_inactive: to_colorref(selection_inactive_rgb),
+            selection_hover_fill_inactive: composite(subtle_secondary, selection_inactive_rgb),
             selection_stroke: to_colorref(if is_dark {
                 accent.light2
             } else {
@@ -336,21 +371,12 @@ impl ColorTokens {
                 FOCUS_STROKE_LIGHT
             }),
             // ツリー選択はコンテンツレイヤーの上に載るため、subtle fill の下地もレイヤー色にする。
-            tree_selection_fill: composite(
-                if is_dark {
-                    SUBTLE_SECONDARY_DARK
-                } else {
-                    SUBTLE_SECONDARY_LIGHT
-                },
-                layer_rgb,
-            ),
-            tree_selection_fill_inactive: composite(
-                if is_dark {
-                    SUBTLE_TERTIARY_DARK
-                } else {
-                    SUBTLE_TERTIARY_LIGHT
-                },
-                layer_rgb,
+            tree_selection_fill: to_colorref(tree_selection_rgb),
+            tree_selection_hover_fill: composite(subtle_secondary, tree_selection_rgb),
+            tree_selection_fill_inactive: to_colorref(tree_selection_inactive_rgb),
+            tree_selection_hover_fill_inactive: composite(
+                subtle_secondary,
+                tree_selection_inactive_rgb,
             ),
             accent,
         }
@@ -446,6 +472,70 @@ mod tests {
         let dark = ColorTokens::new(true, custom);
         assert_eq!(dark.selection_fill, to_colorref(0x505050));
         assert_eq!(dark.selection_stroke, to_colorref(0xFF6FB6));
+    }
+
+    /// 0x00BBGGRR の COLORREF から輝度の目安（R+G+B）を出す。順序比較にのみ使う。
+    fn brightness(c: COLORREF) -> u32 {
+        (c.0 & 0xFF) + ((c.0 >> 8) & 0xFF) + ((c.0 >> 16) & 0xFF)
+    }
+
+    #[test]
+    fn selected_hover_is_a_distinct_third_state() {
+        // #675 の受け入れ条件: hover / selected / selected+hover が区別できること。
+        // Explorer は selected と selected+hover を区別しない（実機実測）ため、これは
+        // WinUI 準拠の導出値であって実測値ではない。
+        for is_dark in [false, true] {
+            let t = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            assert_ne!(t.selection_hover_fill, t.selection_fill);
+            assert_ne!(t.selection_hover_fill, t.list_hover_fill);
+            assert_ne!(t.tree_selection_hover_fill, t.tree_selection_fill);
+            // 非アクティブペインでも hover は効く。選択行だけ hover の死角にしない。
+            assert_ne!(t.selection_hover_fill_inactive, t.selection_fill_inactive);
+            assert_ne!(
+                t.tree_selection_hover_fill_inactive,
+                t.tree_selection_fill_inactive
+            );
+        }
+    }
+
+    #[test]
+    fn selected_hover_stays_distinct_from_the_other_pane_state() {
+        // アクティブ／非アクティブの区別は hover 中も保つ（hover でどちらか分からなくならない）。
+        for is_dark in [false, true] {
+            let t = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            assert_ne!(t.selection_hover_fill, t.selection_hover_fill_inactive);
+            assert_ne!(
+                t.tree_selection_hover_fill,
+                t.tree_selection_hover_fill_inactive
+            );
+        }
+    }
+
+    #[test]
+    fn selected_hover_deepens_away_from_the_background() {
+        // hover のベールはライトでは黒、ダークでは白。どちらも「選択より一段強い」向きへ
+        // 動く（ライトは暗く、ダークは明るく）ことを固定する。
+        let light = ColorTokens::new(false, AccentColors::DEFAULT);
+        assert!(brightness(light.selection_hover_fill) < brightness(light.selection_fill));
+
+        let dark = ColorTokens::new(true, AccentColors::DEFAULT);
+        assert!(brightness(dark.selection_hover_fill) > brightness(dark.selection_fill));
+    }
+
+    #[test]
+    fn selected_hover_composites_subtle_fill_over_the_selection() {
+        // 導出式の実値を固定する: selection へ SubtleFillColorSecondary を 1 枚重ねた色。
+        let light = ColorTokens::new(false, AccentColors::DEFAULT);
+        assert_eq!(
+            light.selection_hover_fill,
+            composite(SUBTLE_SECONDARY_LIGHT, 0xCCE9FF)
+        );
+
+        let dark = ColorTokens::new(true, AccentColors::DEFAULT);
+        assert_eq!(
+            dark.selection_hover_fill,
+            composite(SUBTLE_SECONDARY_DARK, LIST_SELECTION_FILL_DARK)
+        );
     }
 
     #[test]
