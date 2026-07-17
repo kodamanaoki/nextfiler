@@ -12,11 +12,20 @@
 //! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
 
 /// Omnibar の入力モード。
+///
+/// [`Breadcrumb`](OmnibarMode::Breadcrumb) と [`Edit`](OmnibarMode::Edit) は「同じ帯の 2 つの姿」
+/// で、前者はパンくずコントロール、後者は COMBOBOX が可視になる（#676）。可視状態から
+/// モードを導出せず、常に本 enum を単一の真実とする。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum OmnibarMode {
-    /// パス入力/編集モード（既定）。COMBOBOX は現在パスを表示し、確定でナビゲートする。
+    /// パンくずモード（既定, #676）。パスを階層セグメントで表示し、クリックで移動する。
+    /// COMBOBOX は隠れ、パンくずコントロールが可視になる。
     #[default]
-    Path,
+    Breadcrumb,
+    /// パス編集モード。COMBOBOX が可視になり現在パスを表示、確定でナビゲートする。
+    /// パンくずの空白部クリックか `4` キーで入り、Escape / フォーカス喪失で
+    /// [`Breadcrumb`](OmnibarMode::Breadcrumb) へ戻る。
+    Edit,
     /// 即時フィルタモード（#642）。入力で表示中リストを絞り込む。背景 refresh はパスを
     /// 書き込まない（照合語の上書き防止）。
     Filter,
@@ -28,4 +37,24 @@ pub enum OmnibarMode {
     /// `search://{現在フォルダー}?q={入力語}` を組み立ててナビゲートする（#482 基盤へ合流）。
     /// フィルタ同様、背景 refresh はパスを書き込まない。
     Search,
+}
+
+impl OmnibarMode {
+    /// COMBOBOX（編集欄）を可視にするモードか。偽ならパンくずが可視になる（#676）。
+    ///
+    /// パンくず以外は入力を伴うため、すべて COMBOBOX を使う。可視の切り替えを 1 箇所で
+    /// 決めることで、モード追加時に「どちらを出すか」の判断漏れを防ぐ。
+    pub fn uses_edit_control(self) -> bool {
+        !matches!(self, Self::Breadcrumb)
+    }
+
+    /// 現在パスの背景 refresh が Omnibar へ書き込んでよいモードか。
+    ///
+    /// Filter / Command / Search は入力中の照合語を保持する必要があるため偽
+    /// （[#531] と同型の上書き防止）。
+    ///
+    /// [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
+    pub fn allows_path_refresh(self) -> bool {
+        matches!(self, Self::Breadcrumb | Self::Edit)
+    }
 }

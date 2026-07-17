@@ -53,6 +53,13 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
         }
     }
 
+    fn set_visible(&self, visible: bool) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
+            let _ = ShowWindow(self.handle, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
     fn set_path(&self, path: &str) {
         unsafe {
             let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();

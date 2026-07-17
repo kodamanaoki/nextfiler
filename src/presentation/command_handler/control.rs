@@ -7,7 +7,7 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_DROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SELENDOK, CBN_SETFOCUS,
+    CBN_DROPDOWN, CBN_EDITCHANGE, CBN_KILLFOCUS, CBN_SELCHANGE, CBN_SELENDOK, CBN_SETFOCUS,
 };
 
 pub struct ControlEventHandler;
@@ -88,7 +88,16 @@ impl ControlEventHandler {
                 return Some(LRESULT(0));
             }
 
-            // 履歴選択によるナビゲートはパスモードのみ（フィルタ/コマンド/検索中は対象外）。
+            // 編集モード（#676）でフォーカスを失ったらパンくずへ戻す。フィルタ/コマンド/
+            // 検索は各モードの解除経路（Esc・確定）を持つため、ここでは畳まない。
+            // `on_edit_focus_lost` は mode==Edit 以外では何もしない。
+            if code == CBN_KILLFOCUS {
+                OmnibarController::on_edit_focus_lost(state);
+                return Some(LRESULT(0));
+            }
+
+            // 履歴選択によるナビゲートは編集モードのみ（フィルタ/コマンド/検索中は対象外）。
+            // パンくずモードでは COMBOBOX 自体が隠れているため通知が来ない（#676）。
             if code == CBN_SELCHANGE && !filter_mode && !command_mode && !search_mode {
                 if let Some(ab) = &state.ui.ui_components.address_bar
                     && let Some(history) = ab.get_selected_history()

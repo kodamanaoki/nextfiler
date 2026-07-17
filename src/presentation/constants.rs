@@ -48,6 +48,16 @@ pub mod layout {
     pub const TAB_ICON_GAP: i32 = 4;
     pub const TAB_CLOSE_GAP: i32 = 4;
 
+    // Breadcrumb (#676)
+    /// 帯の左右端の余白。
+    pub const BREADCRUMB_SIDE_PADDING: i32 = 4;
+    /// セグメント 1 つの左右パディング（hover バックプレートの張り出し分）。
+    pub const BREADCRUMB_SEGMENT_PADDING: i32 = 8;
+    /// セグメント間シェブロン（Fluent E76C）のセル幅。
+    pub const BREADCRUMB_CHEVRON_SIZE: i32 = 16;
+    /// hover バックプレートの角丸半径。リスト/ツリーの選択（#675）と同じ 2px。
+    pub const BREADCRUMB_CORNER_RADIUS: i32 = 2;
+
     // Tree View
     pub const MAX_PATH_BUFFER_SIZE: usize = windows::Win32::Foundation::MAX_PATH as usize;
 }
@@ -62,6 +72,9 @@ pub mod id {
     pub const LIST_VIEW_2: i32 = 6;
     pub const TAB_CONTROL_1: i32 = 7;
     pub const TAB_CONTROL_2: i32 = 8;
+    /// パンくずバー（#676）。アドレスバー（COMBOBOX）と同じ矩形に重ね、
+    /// パンくずモードと編集モードで可視を入れ替える。
+    pub const BREADCRUMB_BAR: i32 = 9;
 
     // Dialog Controls (Common)
     pub const ID_OK: i32 = 1;

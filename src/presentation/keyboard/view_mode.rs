@@ -1,7 +1,6 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::presentation::components::menu;
-use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::windows::window_state::{PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -59,11 +58,12 @@ impl KeyboardHandler {
                     Some(LPARAM(0)),
                 );
             },
+            // アドレスバーへフォーカス。既定はパンくずが可視なので、まず編集モードへ
+            // 切り替えて COMBOBOX を出す（#676）。フォーカスと全選択は activate_edit が行う。
             KEY_4 => {
-                if let Some(ab) = &state.ui.ui_components.address_bar {
-                    ab.set_focus();
-                    ab.select_all();
-                }
+                crate::presentation::windows::window_state::OmnibarController::activate_edit(
+                    state, window,
+                );
             }
             _ => return None,
         }

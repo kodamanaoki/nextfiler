@@ -1,6 +1,6 @@
 use super::WindowState;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::AddressBarOperation;
+use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
 use crate::presentation::windows::window_state::FocusedPane;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect};
@@ -114,6 +114,14 @@ impl LayoutController {
         // Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
             ab.apply_font(ui_font);
+        }
+
+        // Breadcrumb Bar（#676）
+        // 自前描画なので配色もここで渡す。ライト/ダーク切替（WM_SETTINGCHANGE）と
+        // DPI 変更（WM_DPICHANGED）の双方がこの経路を通り、再レイアウト＋再描画される。
+        if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
+            bc.apply_theme(&state.ui.theme_state.theme, ui_font);
+            bc.set_dpi(state.ui.theme_state.theme.dpi);
         }
 
         // Command Bar (includes DriveBar)

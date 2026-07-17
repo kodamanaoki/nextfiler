@@ -353,6 +353,10 @@ impl MainWindowInitializer {
 
         let address_bar =
             crate::presentation::components::address_bar::AddressBar::new(window, id::ADDRESS_BAR);
+        let breadcrumb_bar = crate::presentation::components::breadcrumb_bar::BreadcrumbBar::new(
+            window,
+            id::BREADCRUMB_BAR,
+        );
         let toolbar = Toolbar::new(window, id::DRIVE_BAR);
         let status_bar = StatusBar::new(window, id::STATUS_BAR);
         let tree_view = ItemListView::new_tree(window, id::TREE_VIEW, &state.ui.theme_state.theme);
@@ -380,6 +384,12 @@ impl MainWindowInitializer {
                 state,
             );
         }
+        if let Ok(bc) = breadcrumb_bar {
+            state.ui.ui_components.breadcrumb_bar = Some(bc);
+        }
+        // 既定モード（パンくず）に合わせて可視を確定する。COMBOBOX は WS_VISIBLE 付きで
+        // 生成されるため、ここを通さないと編集欄が出たままになる（#676）。
+        crate::presentation::windows::window_state::OmnibarController::apply_mode_visibility(state);
 
         // Initialize Panes (ListViews and TabControls)
         for (pane_idx, pane) in state.ui.pane_manager.panes.iter_mut().enumerate() {

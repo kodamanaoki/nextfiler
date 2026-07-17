@@ -85,6 +85,27 @@ impl Default for CommandBarColors {
     }
 }
 
+/// パンくずバー（#676）描画用カラーセット。
+#[derive(Debug, Clone, Copy)]
+pub struct BreadcrumbColors {
+    /// 帯の背景色
+    pub bg: COLORREF,
+    /// セグメントのラベル色
+    pub text_color: COLORREF,
+    /// ホバー中セグメントのバックプレート色
+    pub hover_bg: COLORREF,
+    /// 押下中セグメントのバックプレート色
+    pub pressed_bg: COLORREF,
+    /// セグメント間シェブロンの色（ラベルより一段弱い）
+    pub chevron_color: COLORREF,
+}
+
+impl Default for BreadcrumbColors {
+    fn default() -> Self {
+        Self::from_tokens(&ColorTokens::default())
+    }
+}
+
 impl CommandBarColors {
     /// カラートークンからコマンドバー配色を導出する。
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
@@ -96,6 +117,20 @@ impl CommandBarColors {
             icon_disabled: tokens.text_disabled,
             separator: tokens.divider_stroke_default,
             focus_stroke: tokens.focus_stroke,
+        }
+    }
+}
+
+impl BreadcrumbColors {
+    /// カラートークンからパンくず配色を導出する。
+    pub fn from_tokens(tokens: &ColorTokens) -> Self {
+        Self {
+            // 帯はアドレスバー（COMBOBOX）と入れ替わるため、同じ面色に乗る
+            bg: tokens.solid_background_base,
+            text_color: tokens.text_primary,
+            hover_bg: tokens.subtle_fill_secondary,
+            pressed_bg: tokens.subtle_fill_tertiary,
+            chevron_color: tokens.text_secondary,
         }
     }
 }
@@ -229,6 +264,10 @@ impl Theme {
     /// 現在のテーマモードに応じたコマンドバーの配色を返す（#677）。
     pub fn command_bar_colors(&self) -> CommandBarColors {
         CommandBarColors::from_tokens(&self.colors)
+    }
+
+    pub fn breadcrumb_colors(&self) -> BreadcrumbColors {
+        BreadcrumbColors::from_tokens(&self.colors)
     }
 
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
