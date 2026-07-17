@@ -35,6 +35,7 @@ pub mod sharepoint_filesystem;
 pub mod sharepoint_root_filesystem;
 pub mod shell_filesystem;
 pub mod shortcut;
+pub mod single_instance;
 pub mod smb_connection_repository;
 pub mod smb_filesystem;
 pub mod system_icon;
