@@ -499,26 +499,39 @@ impl PaneController {
             // 非アクティブタブ: 描画は次回 active 時に列挙→再投入されるためここでは破棄。
             return;
         }
-        let Some(lv) = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].list_view else {
-            return;
+        // lv の借用（state 不変借用）を閉じてから roles_updater を可変借用するため、退避キーは
+        // ブロックの戻り値で受け取る。
+        let evicted_thumbs: Vec<usize> = {
+            let Some(lv) = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].list_view else {
+                return;
+            };
+            match (kind, value) {
+                (
+                    crate::application::roles_updater::RoleKind::Icon,
+                    crate::application::roles_updater::RoleValue::Icon(icon),
+                ) => {
+                    lv.apply_resolved_icon(index, icon);
+                    Vec::new()
+                }
+                // 生成済みサムネイルをビュー側 LRU スロットへ格納する（#534 Phase 3）。実描画
+                // （グリッド/大アイコン）は #535。詳細表示にはサムネイルを出さないため格納のみで
+                // 再描画はしない。容量超過で退避されたキーを受け取る。
+                (
+                    crate::application::roles_updater::RoleKind::Thumbnail,
+                    crate::application::roles_updater::RoleValue::Thumbnail(thumb),
+                ) => lv.apply_resolved_thumbnail(index, thumb),
+                // kind と value の不整合（フォールバック等）は破棄。
+                _ => Vec::new(),
+            }
         };
-        match (kind, value) {
-            (
-                crate::application::roles_updater::RoleKind::Icon,
-                crate::application::roles_updater::RoleValue::Icon(icon),
-            ) => {
-                lv.apply_resolved_icon(index, icon);
-            }
-            // 生成済みサムネイルをビュー側 LRU スロットへ格納する（#534 Phase 3）。実描画（グリッド/
-            // 大アイコン）は #535。詳細表示にはサムネイルを出さないため格納のみで再描画はしない。
-            (
+        // LRU から退避されたサムネイルは解決層でも未解決へ戻す。これをしないと再可視化時に
+        // 「解決済み」として再投入が抑止され、キャッシュ miss のまま二度と復元できない（#534）。
+        for evicted_id in evicted_thumbs {
+            state.ui.roles_updater.mark_unresolved(
+                view_id,
+                evicted_id,
                 crate::application::roles_updater::RoleKind::Thumbnail,
-                crate::application::roles_updater::RoleValue::Thumbnail(thumb),
-            ) => {
-                lv.apply_resolved_thumbnail(index, thumb);
-            }
-            // kind と value の不整合（フォールバック等）は破棄。
-            _ => {}
+            );
         }
     }
 

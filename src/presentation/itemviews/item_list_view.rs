@@ -1282,16 +1282,19 @@ impl ItemListView {
     /// 格納する（#534 Phase 3）。実描画（グリッド/大アイコン）は #535 のため、ここでは格納のみ
     /// で invalidate はしない（詳細表示にサムネイルは出さない）。ビュー未初期化時は `_thumb` を
     /// drop して `HBITMAP` を解放する。
+    ///
+    /// 戻り値は容量超過で退避された安定 ID の一覧。呼び出し側はこれを解決層の `resolved` から外し、
+    /// 再可視化時に再投入できるようにする（キャッシュ miss で二度と復元できない事態を防ぐ, #534）。
     pub fn apply_resolved_thumbnail(
         &self,
         source_id: usize,
         thumb: Box<dyn crate::application::roles_updater::ThumbBitmap>,
-    ) {
+    ) -> Vec<usize> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             // ビュー破棄後など: thumb はここで drop され HBITMAP が解放される。
-            return;
+            return Vec::new();
         };
-        state.thumbnails.insert(source_id, thumb);
+        state.thumbnails.insert(source_id, thumb)
     }
 
     /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決済みアイコンへ反映する (#548)。
@@ -1328,7 +1331,10 @@ impl ItemListView {
         // `roles_updater` の表示リスト位置として使うため、フィルタで非表示の項目が前にあっても
         // ずれないよう `visible_index_of`（変更前後）で解決する（非該当は `None`）。フィルタ無効時は
         // 表示 index == order 位置なので従来と同値（#642 レビュー指摘）。
-        let (applied, drop_override): (ListDiffApplied, bool) = {
+        // `drop_override` はアイコン（拡張子依存）、`drop_thumbnail` はサムネイル（内容/パス依存）の
+        // 無効化フラグ。内容更新（サイズ/日時変化）はアイコン不変でもサムネイルは変わり得るため
+        // 独立させる（#534）。
+        let (applied, drop_override, drop_thumbnail): (ListDiffApplied, bool, bool) = {
             let flat = state.model.as_deref_mut()?.as_flat_mut()?;
             match diff {
                 ListDiff::Insert(item) => {
@@ -1338,6 +1344,7 @@ impl ItemListView {
                         let old_disp = flat.visible_index_of(source_id);
                         flat.update_item(&name, item)?;
                         let new_disp = flat.visible_index_of(source_id);
+                        // 内容更新扱い: アイコンは維持、サムネイルは無効化。
                         (
                             ListDiffApplied {
                                 old_pos: old_disp,
@@ -1345,6 +1352,7 @@ impl ItemListView {
                                 source_id,
                             },
                             false,
+                            true,
                         )
                     } else {
                         let pos = flat.insert_item(item);
@@ -1352,12 +1360,14 @@ impl ItemListView {
                         // 表示順依存の stable_id ではなく order 直参照で安定 ID を得る（#642）。
                         let source_id = flat.source_id_at_order(pos)?;
                         let new_disp = flat.visible_index_of(source_id);
+                        // 新規追加: 旧アイコン・旧サムネイルは存在しないので無効化不要。
                         (
                             ListDiffApplied {
                                 old_pos: None,
                                 new_pos: new_disp,
                                 source_id,
                             },
+                            false,
                             false,
                         )
                     }
@@ -1366,13 +1376,15 @@ impl ItemListView {
                     let source_id = flat.source_id_of(&name)?;
                     let old_disp = flat.visible_index_of(source_id);
                     flat.remove_item(&name)?;
+                    // 削除アイテムの解決済みアイコン・サムネイルを破棄。
                     (
                         ListDiffApplied {
                             old_pos: old_disp,
                             new_pos: None,
                             source_id,
                         },
-                        true, // 削除アイテムの解決済みアイコンを破棄。
+                        true,
+                        true,
                     )
                 }
                 ListDiff::Update { name, item } => {
@@ -1380,7 +1392,8 @@ impl ItemListView {
                     let old_disp = flat.visible_index_of(source_id);
                     flat.update_item(&name, item)?;
                     let new_disp = flat.visible_index_of(source_id);
-                    // 内容更新（サイズ/日時）ではアイコンは不変なので override は維持。
+                    // 内容更新（サイズ/日時）ではアイコンは不変なので override は維持。ただし内容依存の
+                    // サムネイルは変わり得るため無効化する（#534）。
                     (
                         ListDiffApplied {
                             old_pos: old_disp,
@@ -1388,6 +1401,7 @@ impl ItemListView {
                             source_id,
                         },
                         false,
+                        true,
                     )
                 }
                 ListDiff::Rename { old_name, item } => {
@@ -1396,12 +1410,14 @@ impl ItemListView {
                     flat.rename_item(&old_name, item)?;
                     let new_disp = flat.visible_index_of(source_id);
                     // 拡張子が変わるとアイコンが変わり得るため override を破棄し再解決させる。
+                    // パス変化でサムネイルも無効化する。
                     (
                         ListDiffApplied {
                             old_pos: old_disp,
                             new_pos: new_disp,
                             source_id,
                         },
+                        true,
                         true,
                     )
                 }
@@ -1410,6 +1426,12 @@ impl ItemListView {
 
         if drop_override {
             state.icon_overrides.remove(&applied.source_id);
+        }
+        if drop_thumbnail {
+            // サムネイルは拡張子でなく内容/パスに依存する。削除・内容更新・改名で確実に無効化し、
+            // 旧 HBITMAP を解放する。再解決は呼び出し側の remove_role_item→再投入で行われ、Icon
+            // フォールバックで戻っても旧サムネイルが残らない（#534 PR レビュー指摘）。
+            state.thumbnails.remove(applied.source_id);
         }
 
         // 件数を更新。set_item_count は clamp_scroll のみでスクロール offset（px）を保持する。
@@ -1940,8 +1962,8 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
         &self,
         source_id: usize,
         thumb: Box<dyn crate::application::roles_updater::ThumbBitmap>,
-    ) {
-        self.apply_resolved_thumbnail(source_id, thumb);
+    ) -> Vec<usize> {
+        self.apply_resolved_thumbnail(source_id, thumb)
     }
     fn custom_icon_from_svg(&self, res_id: u16) -> i32 {
         self.custom_icon_from_svg(res_id)

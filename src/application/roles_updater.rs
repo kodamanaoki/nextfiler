@@ -303,6 +303,15 @@ impl ViewportRolesUpdater {
         was_in_flight
     }
 
+    /// 解決済みマークを取り消し、未解決へ戻す（#534）。ビュー側 LRU キャッシュがサムネイルを退避
+    /// した際に呼び、以後の `update_viewport` で可視かつ未投入なら再投入されるようにする。in-flight
+    /// には触れない（退避対象は既に完了済みのため）。
+    pub fn mark_unresolved(&mut self, view_id: ViewId, index: usize, kind: RoleKind) {
+        if let Some(entry) = self.views.get_mut(&view_id) {
+            entry.resolved.remove(&(index, kind));
+        }
+    }
+
     /// ビューを破棄する。in-flight を全 cancel して状態を消す。
     pub fn clear<C>(&mut self, view_id: ViewId, mut canceler: C)
     where
@@ -789,6 +798,67 @@ mod tests {
         assert!(
             k.iter().all(|&kind| kind == RoleKind::Icon),
             "after disabling gate, only icons submit for newly-visible items"
+        );
+    }
+
+    #[test]
+    fn mark_unresolved_allows_resubmission_after_cache_eviction() {
+        // LRU 退避を模した mark_unresolved 後、可視範囲なら Thumbnail が再投入される（#534）。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |_, _| {
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        // index 0 の Thumbnail を解決済みにする。
+        assert!(up.mark_resolved(view, 0, RoleKind::Thumbnail));
+        // 解決済みなので再投入されない。
+        let suppressed = RefCell::new(false);
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |item, kind| {
+                if item.index == 0 && kind == RoleKind::Thumbnail {
+                    *suppressed.borrow_mut() = true;
+                }
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        assert!(
+            !*suppressed.borrow(),
+            "resolved thumbnail must not resubmit"
+        );
+        // 退避相当: 未解決へ戻すと再投入される。
+        up.mark_unresolved(view, 0, RoleKind::Thumbnail);
+        let resubmitted = RefCell::new(false);
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |item, kind| {
+                if item.index == 0 && kind == RoleKind::Thumbnail {
+                    *resubmitted.borrow_mut() = true;
+                }
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        assert!(
+            *resubmitted.borrow(),
+            "unresolved thumbnail must be resubmitted when visible again"
         );
     }
 

@@ -41,21 +41,30 @@ impl ThumbnailCache {
         self.entries.is_empty()
     }
 
-    /// `source_id` のサムネイルを格納する。既存キーは置き換え（旧ハンドルは drop で解放）、最新
-    /// として扱う。容量超過時は最古のエントリを退避（drop で解放）する。
-    pub fn insert(&mut self, source_id: usize, thumb: Box<dyn ThumbBitmap>) {
-        if self.entries.insert(source_id, thumb).is_some() {
-            // 既存キーの置き換え: 使用順から一旦外して末尾へ付け直す。
-            self.order.retain(|&k| k != source_id);
-        }
-        self.order.push(source_id);
-        self.evict_to_capacity();
+    /// `source_id` のサムネイルを格納し、容量超過で退避したキー（LRU の最古）を返す。既存キーは
+    /// 置き換え（旧ハンドルは drop で解放）、最新として扱う。退避されたキーは呼び出し側で解決層の
+    /// `resolved` から外し、再可視化時に再投入できるようにする（#534 PR レビュー指摘）。
+    #[must_use]
+    pub fn insert(&mut self, source_id: usize, thumb: Box<dyn ThumbBitmap>) -> Vec<usize> {
+        // 既存キーなら旧ハンドルは戻り値（無視）の drop で解放される。
+        self.entries.insert(source_id, thumb);
+        self.touch(source_id);
+        self.evict_to_capacity()
     }
 
     /// `source_id` の生の `HBITMAP` ハンドル値（描画時に presentation 層で `HBITMAP` へ復元）。
-    /// 読み取り専用で LRU 順序は変えない（実描画配線は #535 で touch を追加する余地を残す）。
-    pub fn get_raw(&self, source_id: usize) -> Option<isize> {
-        self.entries.get(&source_id).map(|t| t.hbitmap())
+    /// 参照したキーを最新（MRU）へ移し、退避順を真の LRU にする（直前まで表示に使っていた画像を
+    /// 先に退避しないため, #534）。
+    pub fn get_raw(&mut self, source_id: usize) -> Option<isize> {
+        let raw = self.entries.get(&source_id).map(|t| t.hbitmap())?;
+        self.touch(source_id);
+        Some(raw)
+    }
+
+    /// 参照済みキーを使用順の末尾（最新）へ移動する。
+    fn touch(&mut self, source_id: usize) {
+        self.order.retain(|&k| k != source_id);
+        self.order.push(source_id);
     }
 
     pub fn contains(&self, source_id: usize) -> bool {
@@ -75,14 +84,18 @@ impl ThumbnailCache {
         self.order.clear();
     }
 
-    fn evict_to_capacity(&mut self) {
+    /// 容量まで退避し、退避したキー（最古から順）を返す。
+    fn evict_to_capacity(&mut self) -> Vec<usize> {
+        let mut evicted = Vec::new();
         while self.entries.len() > self.capacity {
             // 最古（order 先頭）から退避する。
             let Some(oldest) = self.pop_oldest_present() else {
                 break;
             };
             self.entries.remove(&oldest); // drop で解放
+            evicted.push(oldest);
         }
+        evicted
     }
 
     /// `order` の先頭から、`entries` に実在する最古キーを 1 つ取り出す。
@@ -136,14 +149,15 @@ mod tests {
     }
 
     #[test]
-    fn eviction_frees_oldest_when_over_capacity() {
+    fn eviction_frees_oldest_and_reports_evicted_key() {
         let freed = Arc::new(AtomicUsize::new(0));
         let mut cache = ThumbnailCache::new(2);
-        cache.insert(1, mock(101, &freed));
-        cache.insert(2, mock(102, &freed));
+        assert!(cache.insert(1, mock(101, &freed)).is_empty());
+        assert!(cache.insert(2, mock(102, &freed)).is_empty());
         assert_eq!(freed.load(Ordering::SeqCst), 0);
-        // 3 件目で最古（source_id=1）が退避され解放される。
-        cache.insert(3, mock(103, &freed));
+        // 3 件目で最古（source_id=1）が退避され解放され、退避キーが返る。
+        let evicted = cache.insert(3, mock(103, &freed));
+        assert_eq!(evicted, vec![1], "insert must report the evicted key");
         assert_eq!(
             freed.load(Ordering::SeqCst),
             1,
@@ -159,10 +173,10 @@ mod tests {
     fn reinsert_same_key_frees_previous_and_keeps_it_newest() {
         let freed = Arc::new(AtomicUsize::new(0));
         let mut cache = ThumbnailCache::new(2);
-        cache.insert(1, mock(101, &freed));
-        cache.insert(2, mock(102, &freed));
-        // 同一キー 1 を上書き: 旧ハンドルが解放され、1 が最新になる。
-        cache.insert(1, mock(111, &freed));
+        let _ = cache.insert(1, mock(101, &freed));
+        let _ = cache.insert(2, mock(102, &freed));
+        // 同一キー 1 を上書き: 旧ハンドルが解放され、1 が最新になる。上書きは退避を生まない。
+        assert!(cache.insert(1, mock(111, &freed)).is_empty());
         assert_eq!(
             freed.load(Ordering::SeqCst),
             1,
@@ -170,7 +184,7 @@ mod tests {
         );
         assert_eq!(cache.get_raw(1), Some(111));
         // 3 件目 3 を入れると、最新化された 1 ではなく最古の 2 が退避される。
-        cache.insert(3, mock(103, &freed));
+        assert_eq!(cache.insert(3, mock(103, &freed)), vec![2]);
         assert!(cache.contains(1));
         assert!(
             !cache.contains(2),
@@ -180,12 +194,29 @@ mod tests {
     }
 
     #[test]
+    fn get_raw_touch_makes_it_true_lru() {
+        // get_raw で参照したキーは最新化され、次の退避対象から外れる（FIFO ではなく LRU）。
+        let freed = Arc::new(AtomicUsize::new(0));
+        let mut cache = ThumbnailCache::new(2);
+        let _ = cache.insert(1, mock(101, &freed));
+        let _ = cache.insert(2, mock(102, &freed));
+        // 最古の 1 を参照して最新化する。
+        assert_eq!(cache.get_raw(1), Some(101));
+        // 3 を入れると、FIFO なら 1 が退避されるが、LRU touch 後は最古の 2 が退避される。
+        let evicted = cache.insert(3, mock(103, &freed));
+        assert_eq!(evicted, vec![2], "touched key must survive eviction");
+        assert!(cache.contains(1));
+        assert!(!cache.contains(2));
+        assert!(cache.contains(3));
+    }
+
+    #[test]
     fn clear_frees_all_entries() {
         let freed = Arc::new(AtomicUsize::new(0));
         let mut cache = ThumbnailCache::new(8);
-        cache.insert(1, mock(101, &freed));
-        cache.insert(2, mock(102, &freed));
-        cache.insert(3, mock(103, &freed));
+        let _ = cache.insert(1, mock(101, &freed));
+        let _ = cache.insert(2, mock(102, &freed));
+        let _ = cache.insert(3, mock(103, &freed));
         cache.clear();
         assert_eq!(
             freed.load(Ordering::SeqCst),
@@ -200,8 +231,8 @@ mod tests {
     fn remove_frees_single_entry() {
         let freed = Arc::new(AtomicUsize::new(0));
         let mut cache = ThumbnailCache::new(8);
-        cache.insert(1, mock(101, &freed));
-        cache.insert(2, mock(102, &freed));
+        let _ = cache.insert(1, mock(101, &freed));
+        let _ = cache.insert(2, mock(102, &freed));
         cache.remove(1);
         assert_eq!(freed.load(Ordering::SeqCst), 1);
         assert!(!cache.contains(1));
@@ -212,7 +243,7 @@ mod tests {
     fn get_raw_returns_stored_handle() {
         let freed = Arc::new(AtomicUsize::new(0));
         let mut cache = ThumbnailCache::new(8);
-        cache.insert(42, mock(0xABCD, &freed));
+        let _ = cache.insert(42, mock(0xABCD, &freed));
         assert_eq!(cache.get_raw(42), Some(0xABCD));
         assert_eq!(cache.get_raw(99), None);
     }

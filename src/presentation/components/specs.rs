@@ -85,13 +85,16 @@ pub trait ListViewOperation {
     /// 非同期に生成されたサムネイル（`HBITMAP` 所有ハンドル）を 1 行へ反映する
     /// （`WM_APP_ROLE_RESOLVED` の Thumbnail 受信時, #534）。`source_id` はモデルの安定 ID。
     /// ビュー側のサムネイル LRU キャッシュへ格納するところまで（実描画は #535）。`_thumb` を
-    /// 受理して格納も破棄もされる場合、`Box` の drop で `HBITMAP` は解放される。既定 no-op
-    /// （サムネイル非対応ビュー）。
+    /// 受理して格納も破棄もされる場合、`Box` の drop で `HBITMAP` は解放される。
+    ///
+    /// 戻り値は容量超過で退避された安定 ID の一覧（呼び出し側が解決層の `resolved` から外す）。
+    /// 既定 no-op（サムネイル非対応ビュー）で空 `Vec` を返す。
     fn apply_resolved_thumbnail(
         &self,
         _source_id: usize,
         _thumb: Box<dyn crate::application::roles_updater::ThumbBitmap>,
-    ) {
+    ) -> Vec<usize> {
+        Vec::new()
     }
     /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
     /// ビュー内でキャッシュされ 1 回だけ登録される。`apply_resolved_icon` でこの iIcon を
