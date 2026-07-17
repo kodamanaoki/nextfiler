@@ -11,7 +11,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, GetParent, SendMessageW, WM_COMMAND,
+    DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, GetParent, MSG, PM_REMOVE, PeekMessageW,
+    SendMessageW, WM_CHAR, WM_COMMAND,
 };
 
 /// クライアント座標 `pt` にある**有効な**ボタンのインデックス。
@@ -202,11 +203,33 @@ pub(crate) unsafe fn handle_key_down(
         }
         v if v == VK_SPACE.0 || v == VK_RETURN.0 => {
             if let Some(focused) = state.focused {
-                unsafe { activate(state, window, focused) };
+                unsafe {
+                    discard_pending_char(window);
+                    activate(state, window, focused);
+                }
             }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+/// Space / Enter による実行の前に、キューへ積まれた `WM_CHAR` を捨てる。
+///
+/// メッセージループの `TranslateMessage` は `WM_KEYDOWN(VK_SPACE / VK_RETURN)` から
+/// `WM_CHAR` を生成してキューへ積む。こちらはその `WM_KEYDOWN` の処理中に、メニュー
+/// （`TrackPopupMenu`）やダイアログという**入れ子のモーダルループ**へ入るため、残った
+/// `WM_CHAR` はそちらへ流れ込む。実行はキー押下で確定しているので、対になる文字は
+/// 用済みとして捨ててよい。
+///
+/// 実機で確認した症状（どちらもこの 1 行で消える）:
+/// - 「…」を Space / Enter で開くと、メニューが `WM_CHAR` をニーモニック不一致とみなして
+///   警告音を鳴らす（ポップアップ自体は出る）
+/// - コピー等を Space で実行すると、開いたダイアログの入力欄へ空白が入る
+unsafe fn discard_pending_char(window: HWND) {
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut msg, Some(window), WM_CHAR, WM_CHAR, PM_REMOVE);
     }
 }
 
