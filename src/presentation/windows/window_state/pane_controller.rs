@@ -805,13 +805,49 @@ impl PaneController {
             return false;
         };
         let path = pane.active_tab().navigator.get_current_path().clone();
-        // #835 P2: 検索結果（search://）はフォルダーではなく毎検索でキーが変わるため per-folder 保存が
-        // できず、refresh しても request_navigation が同じ既定値を再解決して無反応になる。コマンドは
-        // search 時 is_enabled=false でグレーアウトするが、二重の安全策としてここでも早期 return する。
-        if path.search_base().is_some() {
-            return false;
+        let is_search = path.search_base().is_some();
+        // 現在の実効値を反転する。検索結果は transient オーバーライド（あれば）から、通常フォルダーは
+        // config 解決から取る。これでメニュー/パレット/コマンドバーのどの入口からでも同じ結果になる。
+        let url = path.to_canonical_url();
+        let current = if is_search {
+            pane.active_tab()
+                .show_hidden_override
+                .as_ref()
+                .filter(|(k, _)| *k == url)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| Self::resolve_saved_show_hidden(state, &path))
+        } else {
+            Self::resolve_saved_show_hidden(state, &path)
+        };
+        let next = !current;
+
+        if is_search {
+            // #835 P2: 検索結果（search://）はフォルダー単位で永続化できないため、トグル値をタブへ
+            // transient に持つ。直後の refresh で request_navigation が URL 一致の本値を使い、検索結果の
+            // 隠し項目表示が実際に切り替わる（検索結果 FileItem は元の属性を保持している）。
+            if let Some(tab) = state
+                .ui
+                .pane_manager
+                .panes
+                .get_mut(pane_index)
+                .map(|p| p.active_tab_mut())
+            {
+                tab.show_hidden_override = Some((url, next));
+            }
+            Self::navigate_refresh(state, pane_index, None);
+            return next;
         }
-        let next = !Self::resolve_saved_show_hidden(state, &path);
+
+        // 通常フォルダー: config へ永続化し、タブの transient オーバーライドはクリアする。
+        if let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .map(|p| p.active_tab_mut())
+        {
+            tab.show_hidden_override = None;
+        }
         Self::persist_show_hidden_for_pane(state, pane_index, next);
         Self::navigate_refresh(state, pane_index, None);
         // #835 P1: 現在フォルダーがツリーにロード済みなら、その子ノードを新しい設定で再取得する
@@ -1062,10 +1098,22 @@ impl PaneController {
         pane_index: usize,
         mut req: crate::application::navigator::NavigationRequest,
     ) {
-        // #835: 遷移先フォルダーの保存済み「隠しファイル表示」を解決して要求へ載せる。全ナビ
+        // #835: 遷移先フォルダーの「隠しファイル表示」を解決して要求へ載せる。全ナビ
         // （Push/Back/Forward/Replace/refresh）はここへ集約されるため、単一箇所で列挙前に確定できる。
-        // フォルダー個別 → グローバル既定 → false。ワーカー側 StreamingSink がこの値で隠し項目を除外する。
-        req.show_hidden = Self::resolve_saved_show_hidden(state, &req.path);
+        // まずタブの transient オーバーライド（検索結果のトグル値）を、現在パスの canonical URL が
+        // 一致するときだけ優先する。一致しなければ config 解決（フォルダー個別→グローバル既定→false）。
+        // ワーカー側 StreamingSink がこの値で隠し項目を除外する。
+        let url = req.path.to_canonical_url();
+        let override_val = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.active_tab().show_hidden_override.clone())
+            .filter(|(k, _)| *k == url)
+            .map(|(_, v)| v);
+        req.show_hidden =
+            override_val.unwrap_or_else(|| Self::resolve_saved_show_hidden(state, &req.path));
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
@@ -1622,8 +1670,6 @@ impl PaneController {
             // FS 次第でこことは一致しないことがあるため、書き込み可否では絞らない。
             writable: pane.get_current_fs().as_writable().is_some(),
             has_parent: pane.get_current_path().parent().is_some(),
-            // 検索結果（search://）では隠しファイル表示トグルを無効化する（#835）。
-            is_search: pane.get_current_path().search_base().is_some(),
         }
     }
 
@@ -2529,6 +2575,52 @@ mod tests {
         assert_eq!(
             PaneController::resolve_saved_view_mode(&state, &search),
             None
+        );
+    }
+
+    #[test]
+    fn toggle_show_hidden_sets_transient_override_in_search() {
+        // #835 P2: 検索結果（search://）でのトグルは config へ永続化せず、タブへ URL キー付きの
+        // transient オーバーライドを載せる。直後の refresh で request_navigation がこれを使う。
+        let mut state = create_test_state();
+        let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
+        assert!(
+            search.search_base().is_some(),
+            "search:// を構築できていること"
+        );
+        let url = search.to_canonical_url();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let idx = pane.add_tab(search);
+        pane.active_tab_index = idx;
+
+        // 既定（config 未設定＝false）からトグル → override=(url, true) がセットされる。
+        let next = PaneController::toggle_show_hidden(&mut state);
+        assert!(next, "false からの反転で true");
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .show_hidden_override,
+            Some((url, true)),
+            "検索結果のトグルは URL キー付き transient を載せる"
+        );
+    }
+
+    #[test]
+    fn toggle_show_hidden_clears_transient_override_on_normal_folder() {
+        // 通常フォルダーのトグルは config へ永続化し、過去の検索由来 transient をクリアする。
+        let mut state = create_test_state(); // アクティブは C:\（通常フォルダー）
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .show_hidden_override = Some(("search://stale?q=x".to_string(), true));
+
+        let next = PaneController::toggle_show_hidden(&mut state);
+        assert!(next, "false からの反転で true");
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .show_hidden_override,
+            None,
+            "通常フォルダーのトグルは transient をクリアする"
         );
     }
 

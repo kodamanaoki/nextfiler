@@ -124,9 +124,6 @@ pub struct CommandContext {
     pub writable: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
-    /// アクティブペインのカレントが検索結果（`search://`）か（#835）。検索結果はフォルダー単位の
-    /// per-folder 設定を持たず、隠しファイル表示トグルが無反応になるため、当該コマンドを無効化する。
-    pub is_search: bool,
 }
 
 /// `id` のコマンドが `ctx` の状態で実行可能か。
@@ -148,11 +145,9 @@ pub fn is_enabled(id: usize, ctx: &CommandContext) -> bool {
         menu::IDM_DIR_NEW => ctx.writable,
         menu::IDM_NAV_UP => ctx.has_parent,
         menu::IDM_EDIT_SELECT_ALL => ctx.has_items,
-        // 表示モードのトグル（#535）は選択・件数に依らず常に有効（空フォルダーでも切替可能）。
-        menu::IDM_VIEW_GRID => true,
-        // 隠しファイル表示のトグル（#835）も通常フォルダーでは常時有効だが、検索結果（search://）は
-        // per-folder 保存を持たずトグルが無反応になるため無効化する。
-        menu::IDM_VIEW_SHOW_HIDDEN => !ctx.is_search,
+        // 表示モードのトグル（#535）・隠しファイル表示のトグル（#835）は選択・件数に依らず常に
+        // 有効（空フォルダーでも切替可能。検索結果では transient 値で一時的に切り替わる）。
+        menu::IDM_VIEW_GRID | menu::IDM_VIEW_SHOW_HIDDEN => true,
         // 未知の ID は無効にせず素通しする（判定漏れでボタンが死ぬより、押して no-op のほうが安全）。
         _ => true,
     }
@@ -162,14 +157,13 @@ pub fn is_enabled(id: usize, ctx: &CommandContext) -> bool {
 mod tests {
     use super::*;
 
-    /// 全条件が揃った状態（通常フォルダー・検索結果ではない）。個々のテストは必要な条件だけを崩す。
+    /// 全条件が揃った状態。個々のテストは必要な条件だけを崩す。
     fn full() -> CommandContext {
         CommandContext {
             has_target: true,
             has_items: true,
             writable: true,
             has_parent: true,
-            is_search: false,
         }
     }
 
@@ -268,20 +262,14 @@ mod tests {
     }
 
     #[test]
-    fn show_hidden_toggle_enabled_except_in_search() {
-        // 通常フォルダー（空でも）では有効。
+    fn show_hidden_toggle_is_always_enabled() {
+        // 隠しファイル表示のトグル（#835）は選択・件数・検索結果に依らず常時有効
+        // （検索結果では transient 値で一時的に切り替わる）。
         assert!(is_enabled(
             menu::IDM_VIEW_SHOW_HIDDEN,
             &CommandContext::default()
         ));
-        // 検索結果（search://）では per-folder 保存が無くトグルが無反応のため無効化する（#835）。
-        let search = CommandContext {
-            is_search: true,
-            ..full()
-        };
-        assert!(!is_enabled(menu::IDM_VIEW_SHOW_HIDDEN, &search));
-        // グリッド切替は検索結果でも有効のまま。
-        assert!(is_enabled(menu::IDM_VIEW_GRID, &search));
+        assert!(is_enabled(menu::IDM_VIEW_SHOW_HIDDEN, &full()));
     }
 
     #[test]
