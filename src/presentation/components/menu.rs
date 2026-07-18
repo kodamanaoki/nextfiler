@@ -23,6 +23,9 @@ pub const IDM_VIEW_REFRESH: usize = 131;
 pub const IDM_VIEW_TREE: usize = 132;
 /// コンテンツペインを詳細/グリッド（大アイコン）表示でトグルする（#535）。
 pub const IDM_VIEW_GRID: usize = 135;
+/// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
+/// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
+pub const IDM_VIEW_SHOW_HIDDEN: usize = 136;
 /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
 /// メニューバーには載せない（Backspace と重複するため）。
 pub const IDM_NAV_UP: usize = 134;
@@ -112,7 +115,8 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         view_menu = view_menu
             .add_item(IDM_VIEW_REFRESH, &crate::fl!("menu-view-refresh"))
             .add_item(IDM_VIEW_TREE, &crate::fl!("menu-view-tree"))
-            .add_item(IDM_VIEW_GRID, &crate::fl!("menu-view-grid"));
+            .add_item(IDM_VIEW_GRID, &crate::fl!("menu-view-grid"))
+            .add_item(IDM_VIEW_SHOW_HIDDEN, &crate::fl!("menu-view-show-hidden"));
         builder = builder.add_submenu(view_menu, &crate::fl!("menu-view"));
 
         // 5. Tools (ツール)

@@ -45,6 +45,12 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_VIEW_SHOW_HIDDEN {
+            // 隠しファイル表示をトグルし、フォルダー単位で永続化して現在フォルダーを再列挙する（#835）。
+            PaneController::toggle_show_hidden(state);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_VIEW_TREE {
             state.ui.layout_state.show_tree_view = !state.ui.layout_state.show_tree_view;
             use crate::presentation::windows::main_window_layout::MainWindowLayout;

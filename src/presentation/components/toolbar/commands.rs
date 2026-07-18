@@ -72,6 +72,12 @@ pub const OVERFLOW: &[CommandSpec] = &[
         accel_key: None,
     },
     CommandSpec {
+        id: menu::IDM_VIEW_SHOW_HIDDEN,
+        glyph: glyph::SHOW_HIDDEN,
+        name_key: "cmd-view-show-hidden",
+        accel_key: None,
+    },
+    CommandSpec {
         id: menu::IDM_EDIT_SELECT_ALL,
         glyph: glyph::MORE,
         name_key: "cmd-edit-select-all",
@@ -139,8 +145,9 @@ pub fn is_enabled(id: usize, ctx: &CommandContext) -> bool {
         menu::IDM_DIR_NEW => ctx.writable,
         menu::IDM_NAV_UP => ctx.has_parent,
         menu::IDM_EDIT_SELECT_ALL => ctx.has_items,
-        // 表示モードのトグル（#535）は選択・件数に依らず常に有効（空フォルダーでも切替可能）。
-        menu::IDM_VIEW_GRID => true,
+        // 表示モードのトグル（#535）・隠しファイル表示のトグル（#835）は選択・件数に依らず常に
+        // 有効（空フォルダーでも切替可能）。
+        menu::IDM_VIEW_GRID | menu::IDM_VIEW_SHOW_HIDDEN => true,
         // 未知の ID は無効にせず素通しする（判定漏れでボタンが死ぬより、押して no-op のほうが安全）。
         _ => true,
     }
@@ -233,11 +240,11 @@ mod tests {
 
     #[test]
     fn empty_context_disables_every_context_dependent_command() {
-        // 表示モードのトグル（#535）は状態に依らず常時有効なので対象外。それ以外の
-        // 対象/件数/書込/親フォルダー依存コマンドは、空コンテキストではすべて無効になる。
+        // 表示モードのトグル（#535）・隠しファイル表示のトグル（#835）は状態に依らず常時有効なので
+        // 対象外。それ以外の対象/件数/書込/親フォルダー依存コマンドは、空コンテキストではすべて無効になる。
         let ctx = CommandContext::default();
         for spec in PRIMARY.iter().chain(OVERFLOW.iter()) {
-            if spec.id == menu::IDM_VIEW_GRID {
+            if spec.id == menu::IDM_VIEW_GRID || spec.id == menu::IDM_VIEW_SHOW_HIDDEN {
                 continue;
             }
             assert!(

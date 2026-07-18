@@ -101,6 +101,20 @@ impl PaneController {
         crate::presentation::itemviews::item_list_view::ViewMode::from_config_str(&mode_str)
     }
 
+    /// このフォルダー `path` の保存済み「隠しファイル表示」を解決する（#835）。フォルダー個別 →
+    /// グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
+    /// 未設定なら）ハードコード既定＝非表示 `false`。`request_navigation` が列挙前にこれを
+    /// `NavigationRequest.show_hidden` へ載せ、`StreamingSink` が隠し項目を除外する。
+    fn resolve_saved_show_hidden(state: &WindowState, path: &VirtualPath) -> bool {
+        let Some(repo) = state.services.config_repository.as_ref() else {
+            return false;
+        };
+        let config = repo.load();
+        config
+            .resolved_show_hidden(&path.to_canonical_url())
+            .unwrap_or(false)
+    }
+
     /// 確定した表示モードを、アクティブタブの現在フォルダーへ即保存する（#535・#478 と同じ即時保存
     /// 方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが変わるため保存しない。
     /// `config_repository` 未設定（テスト）なら no-op。`Tree` は写像を持たないため保存しない。
@@ -125,6 +139,26 @@ impl PaneController {
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_view_mode(key, mode_str.to_string());
+        let _ = repo.save(&config);
+    }
+
+    /// 確定した「隠しファイル表示」を、アクティブタブの現在フォルダーへ即保存する（#835・#478/#535 と
+    /// 同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わり config を肥大させるため保存
+    /// しない。`config_repository` 未設定（テスト）なら no-op。
+    fn persist_show_hidden_for_pane(state: &WindowState, pane_index: usize, show: bool) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_show_hidden(key, show);
         let _ = repo.save(&config);
     }
 
@@ -757,6 +791,24 @@ impl PaneController {
         is_grid
     }
 
+    /// アクティブペインの「隠しファイル表示」をトグルする（#835）。現在の解決値（フォルダー個別 →
+    /// グローバル既定 → false）を反転してこのフォルダーの `ViewProperties.show_hidden`（#478 経路）へ
+    /// 即保存し、現在フォルダーを再列挙する。再列挙は `request_navigation` が保存済みの新値を
+    /// `NavigationRequest.show_hidden` へ載せ、`StreamingSink` が隠し項目を除外する（または通す）。
+    /// 反転後の値（表示する＝`true`）を返す。`config_repository` 未設定（テスト）でもトグルは効かないが
+    /// no-op で安全に返す。検索結果（`search://`）は永続化されないため一時的な切替に留まる。
+    pub fn toggle_show_hidden(state: &mut WindowState) -> bool {
+        let pane_index = state.ui.pane_manager.active_pane_index;
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let path = pane.active_tab().navigator.get_current_path().clone();
+        let next = !Self::resolve_saved_show_hidden(state, &path);
+        Self::persist_show_hidden_for_pane(state, pane_index, next);
+        Self::navigate_refresh(state, pane_index, None);
+        next
+    }
+
     /// ListView スクロール開始: 新規ロール解決投入を止める。
     pub fn pause_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -994,8 +1046,12 @@ impl PaneController {
     pub fn request_navigation(
         state: &mut WindowState,
         pane_index: usize,
-        req: crate::application::navigator::NavigationRequest,
+        mut req: crate::application::navigator::NavigationRequest,
     ) {
+        // #835: 遷移先フォルダーの保存済み「隠しファイル表示」を解決して要求へ載せる。全ナビ
+        // （Push/Back/Forward/Replace/refresh）はここへ集約されるため、単一箇所で列挙前に確定できる。
+        // フォルダー個別 → グローバル既定 → false。ワーカー側 StreamingSink がこの値で隠し項目を除外する。
+        req.show_hidden = Self::resolve_saved_show_hidden(state, &req.path);
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
@@ -3054,6 +3110,7 @@ mod tests {
             fs: blocking_fs,
             kind: NavKind::Replace,
             target_name: None,
+            show_hidden: false,
         };
         let old_id = state
             .services
@@ -3080,6 +3137,7 @@ mod tests {
             fs: state.services.file_system.clone(),
             kind: NavKind::Replace,
             target_name: None,
+            show_hidden: false,
         };
         PaneController::request_navigation(&mut state, 0, new_req);
 
