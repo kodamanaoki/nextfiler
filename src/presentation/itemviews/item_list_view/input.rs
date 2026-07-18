@@ -189,8 +189,14 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
             Some(model) => ItemListController::on_space(&mut state.selection, model),
             None => return,
         }
-    } else if let Some(nav) = nav_from_vk(vk) {
-        ItemListController::on_nav(&mut state.selection, nav, shift, page)
+    } else if let Some(nav) = nav_from_vk(vk, state.mode == ViewMode::Grid) {
+        // グリッド（#535）は上下＝列数刻み・左右＝1 刻み。行ベースは列数 1（左右は未マップ）。
+        let columns = if state.mode == ViewMode::Grid {
+            state.layouter.columns_per_row()
+        } else {
+            1
+        };
+        ItemListController::on_nav(&mut state.selection, nav, shift, page, columns)
     } else {
         return;
     };
@@ -212,11 +218,11 @@ fn handle_tree_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
         tree_expand_or_child(hwnd, state);
     } else if vk == VK_HOME.0 {
         // ツリーでは Home は先頭ノードへ（List の全チェックトグルとは異なる）。
-        let outcome = ItemListController::on_nav(&mut state.selection, NavKey::Home, false, page);
+        let outcome = ItemListController::on_nav(&mut state.selection, NavKey::Home, false, page, 1);
         apply_outcome(hwnd, state, outcome);
-    } else if let Some(nav) = nav_from_vk(vk) {
-        // ツリーは単独選択のため Shift 拡張は使わない。
-        let outcome = ItemListController::on_nav(&mut state.selection, nav, false, page);
+    } else if let Some(nav) = nav_from_vk(vk, false) {
+        // ツリーは単独選択・単一列のため Shift 拡張・列数刻みは使わない。
+        let outcome = ItemListController::on_nav(&mut state.selection, nav, false, page, 1);
         apply_outcome(hwnd, state, outcome);
     }
 }
@@ -291,13 +297,17 @@ fn tree_parent_index(state: &ViewState, index: usize) -> Option<usize> {
 /// 矢印・End・PageUp/Down の仮想キーを [`NavKey`](super::NavKey) へ。それ以外は `None`。
 ///
 /// `Home` は全チェックトグルへ割り当てるため（[`handle_keydown`]）ここには含めない。
-fn nav_from_vk(vk: u16) -> Option<NavKey> {
+/// `grid` が真のときのみ ←/→ を [`NavKey::Left`]/[`NavKey::Right`] に写す（グリッドの水平移動,
+/// #535）。行ベース（details/tree）では ←/→ は他用途（履歴/展開）に委ねるため `None`。
+fn nav_from_vk(vk: u16, grid: bool) -> Option<NavKey> {
     match vk {
         v if v == VK_UP.0 => Some(NavKey::Up),
         v if v == VK_DOWN.0 => Some(NavKey::Down),
         v if v == VK_END.0 => Some(NavKey::End),
         v if v == VK_PRIOR.0 => Some(NavKey::PageUp),
         v if v == VK_NEXT.0 => Some(NavKey::PageDown),
+        v if grid && v == VK_LEFT.0 => Some(NavKey::Left),
+        v if grid && v == VK_RIGHT.0 => Some(NavKey::Right),
         _ => None,
     }
 }
@@ -325,13 +335,25 @@ mod tests {
 
     #[test]
     fn nav_from_vk_maps_navigation_keys_only() {
-        assert_eq!(nav_from_vk(VK_UP.0), Some(NavKey::Up));
-        assert_eq!(nav_from_vk(VK_DOWN.0), Some(NavKey::Down));
-        assert_eq!(nav_from_vk(VK_END.0), Some(NavKey::End));
-        assert_eq!(nav_from_vk(VK_PRIOR.0), Some(NavKey::PageUp));
-        assert_eq!(nav_from_vk(VK_NEXT.0), Some(NavKey::PageDown));
+        assert_eq!(nav_from_vk(VK_UP.0, false), Some(NavKey::Up));
+        assert_eq!(nav_from_vk(VK_DOWN.0, false), Some(NavKey::Down));
+        assert_eq!(nav_from_vk(VK_END.0, false), Some(NavKey::End));
+        assert_eq!(nav_from_vk(VK_PRIOR.0, false), Some(NavKey::PageUp));
+        assert_eq!(nav_from_vk(VK_NEXT.0, false), Some(NavKey::PageDown));
         // Home はチェック全トグルに割り当てられており NavKey へは写さない。
-        assert_eq!(nav_from_vk(VK_HOME.0), None);
-        assert_eq!(nav_from_vk(VK_RETURN.0), None);
+        assert_eq!(nav_from_vk(VK_HOME.0, false), None);
+        assert_eq!(nav_from_vk(VK_RETURN.0, false), None);
+    }
+
+    #[test]
+    fn nav_from_vk_maps_left_right_only_in_grid() {
+        // 行ベースでは ←/→ は未マップ（履歴/展開に委ねる）。
+        assert_eq!(nav_from_vk(VK_LEFT.0, false), None);
+        assert_eq!(nav_from_vk(VK_RIGHT.0, false), None);
+        // グリッドでは ←/→ が水平移動になる（#535）。
+        assert_eq!(nav_from_vk(VK_LEFT.0, true), Some(NavKey::Left));
+        assert_eq!(nav_from_vk(VK_RIGHT.0, true), Some(NavKey::Right));
+        // 上下は両モード共通。
+        assert_eq!(nav_from_vk(VK_UP.0, true), Some(NavKey::Up));
     }
 }

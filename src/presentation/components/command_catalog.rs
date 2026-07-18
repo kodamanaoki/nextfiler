@@ -114,6 +114,11 @@ pub const COMMANDS: &[CommandEntry] = &[
         name_key: "cmd-view-tree",
         aliases: &["tree", "treeview"],
     },
+    CommandEntry {
+        id: menu::IDM_VIEW_GRID,
+        name_key: "cmd-view-grid",
+        aliases: &["grid", "icons", "thumbnails", "gallery"],
+    },
     // 設定
     CommandEntry {
         id: menu::IDM_SETTINGS_OPEN,

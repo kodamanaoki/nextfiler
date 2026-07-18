@@ -2079,6 +2079,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn viewport_range(&self) -> ViewportRange {
         self.viewport_range()
     }
+    fn view_mode(&self) -> Option<ViewMode> {
+        self.view_mode()
+    }
+    fn set_view_mode(&self, mode: ViewMode) {
+        self.set_view_mode(mode)
+    }
     fn get_selected_item_index(&self) -> Option<i32> {
         self.selected_index().map(|i| i as i32)
     }

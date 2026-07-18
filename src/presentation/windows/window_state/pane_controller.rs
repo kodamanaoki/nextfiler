@@ -642,6 +642,41 @@ impl PaneController {
         Self::submit_role_jobs(state, view_id, None, viewport);
     }
 
+    /// アクティブペインのコンテンツビューを List ⇄ Grid で切り替える（#535）。切替後がグリッドなら
+    /// サムネイル生成ゲートを ON、詳細に戻すと OFF にし、現在の可視範囲で再投入する（グリッドでは
+    /// 可視サムネイルの生成が始まり、詳細では以後の新規サムネイル投入が止まる）。切替後がグリッド
+    /// なら `true`。Tree（左ペイン）や list_view 不在時は何もせず `false`。
+    pub fn toggle_content_view_mode(state: &mut WindowState) -> bool {
+        use crate::presentation::itemviews::item_list_view::ViewMode;
+        let pane_index = state.ui.pane_manager.active_pane_index;
+        // pane/lv の不変借用はこのブロックに閉じ、view_id と新モードだけ持ち出してから
+        // roles_updater を可変借用する。
+        let (view_id, is_grid) = {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return false;
+            };
+            let view_id = pane.active_tab().view_id;
+            let Some(lv) = pane.active_tab().list_view.as_ref() else {
+                return false;
+            };
+            let new_mode = match lv.view_mode() {
+                Some(ViewMode::List) => ViewMode::Grid,
+                Some(ViewMode::Grid) => ViewMode::List,
+                // Tree（左ペイン）やビュー未初期化は対象外。
+                _ => return false,
+            };
+            lv.set_view_mode(new_mode);
+            (view_id, new_mode == ViewMode::Grid)
+        };
+        state
+            .ui
+            .roles_updater
+            .set_thumbnails_enabled(view_id, is_grid);
+        // 現在の可視範囲で再投入（grid: サムネイル投入開始 / list: 以後の新規投入停止）。
+        Self::update_roles_viewport_for_active_tab(state, pane_index);
+        is_grid
+    }
+
     /// ListView スクロール開始: 新規ロール解決投入を止める。
     pub fn pause_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
