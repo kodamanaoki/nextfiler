@@ -707,8 +707,12 @@ fn blit_thumbnail(
             return;
         }
         let (sw, sh) = (bm.bmWidth, bm.bmHeight);
-        // アスペクト比を保って枠に収める（拡大は等倍まで＝アイコンを無理に引き伸ばさない）。
-        let scale = f32::min(bw as f32 / sw as f32, bh as f32 / sh as f32).min(1.0);
+        // アスペクト比を保って **DPI スケール後の枠いっぱい** に収める（#535 P2）。枠は DPI に
+        // 追従して拡大するが、resolver の生成要求は 96px 固定（`DEFAULT_THUMBNAIL_SIZE`）のため、
+        // ここで拡大を禁止すると 200% DPI 等で実サムネイルだけ枠の半分の大きさになり、プレース
+        // ホルダ/ラベルと不揃いになる。枠へフィットさせるため上下方向いずれにもスケールする
+        // （高 DPI では 96px 元画像の拡大でやや甘くなるが、生成側の DPI 対応は #534 の領分）。
+        let scale = f32::min(bw as f32 / sw as f32, bh as f32 / sh as f32);
         let dw = ((sw as f32 * scale).round() as i32).max(1);
         let dh = ((sh as f32 * scale).round() as i32).max(1);
         let dx = bx + (bw - dw) / 2;
