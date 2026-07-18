@@ -86,6 +86,27 @@ pub struct LayoutMetrics {
     pub columns: Vec<ColumnSpec>,
 }
 
+/// 幾何の計算モード（#535）。行ベースの details/tree か、多列グリッド（大アイコン）か。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LayoutMode {
+    /// 行ベース（1 列に上から積む）。details 一覧・ツリー。
+    Detail,
+    /// 多列グリッド（左上から行方向へ埋め、クライアント幅で列数が決まる）。大アイコン表示（#535）。
+    Grid,
+}
+
+/// グリッドモード（#535）のセル寸法。すべてスケール後のピクセル値。
+///
+/// 1 セルはサムネイル/大アイコンとその下のファイル名ラベルを含む固定矩形で、列数は
+/// `viewport_width / cell_width`（最低 1）で決まる。ヘッダーは持たない。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct GridMetrics {
+    /// 1 セルの幅（px）。
+    pub cell_width: i32,
+    /// 1 セルの高さ（px, アイコン＋ラベル領域）。
+    pub cell_height: i32,
+}
+
 /// インデックスとピクセル座標の対応を計算する。
 ///
 /// 状態は「アイテム件数」「ビューポート高」「縦スクロールオフセット」の 3 つ。
@@ -95,19 +116,63 @@ pub struct Layouter {
     item_count: usize,
     /// ビューポート（描画領域）の高さ（px）。ヘッダーを含む全体高。
     viewport_height: i32,
+    /// ビューポート（描画領域）の幅（px）。グリッドモードで列数算出に使う（#535）。
+    viewport_width: i32,
     /// 縦スクロール量（px, 0 以上）。
     scroll_offset: i32,
+    /// 幾何モード（#535）。既定は details/tree の行ベース。
+    mode: LayoutMode,
+    /// グリッドモードのセル寸法（#535）。`mode == Grid` のときのみ参照される。
+    grid: GridMetrics,
 }
 
 impl Layouter {
-    /// 構成を指定して生成する。件数・ビューポート高・スクロール量は 0。
+    /// 構成を指定して生成する。件数・ビューポート高・スクロール量は 0。既定は行ベース（Detail）。
     pub fn new(metrics: LayoutMetrics) -> Self {
         Self {
             metrics,
             item_count: 0,
             viewport_height: 0,
+            viewport_width: 0,
             scroll_offset: 0,
+            mode: LayoutMode::Detail,
+            // 実値は `set_grid_metrics` で設定される。0 のままだと除算前ガードで空表示になる。
+            grid: GridMetrics {
+                cell_width: 1,
+                cell_height: 1,
+            },
         }
+    }
+
+    /// 幾何モードを切り替える（#535）。スクロール量は新モードの最大値に丸める。
+    pub fn set_mode(&mut self, mode: LayoutMode) {
+        self.mode = mode;
+        self.clamp_scroll();
+    }
+
+    /// 現在の幾何モード（#535）。
+    pub fn mode(&self) -> LayoutMode {
+        self.mode
+    }
+
+    /// グリッドモードのセル寸法を設定する（#535）。スクロール量は新しい最大値に丸める。
+    pub fn set_grid_metrics(&mut self, grid: GridMetrics) {
+        self.grid = GridMetrics {
+            cell_width: grid.cell_width.max(1),
+            cell_height: grid.cell_height.max(1),
+        };
+        self.clamp_scroll();
+    }
+
+    /// ビューポート幅（px）を設定する（#535）。グリッドの列数に影響するためスクロールを丸める。
+    pub fn set_viewport_width(&mut self, width: i32) {
+        self.viewport_width = width.max(0);
+        self.clamp_scroll();
+    }
+
+    /// グリッドモードの 1 行あたりの列数（#535）。クライアント幅から算出し最低 1。
+    pub fn columns_per_row(&self) -> usize {
+        (self.viewport_width / self.grid.cell_width).max(1) as usize
     }
 
     /// アイテム件数を設定する。スクロール量は新しい最大値に丸められる。
@@ -138,8 +203,18 @@ impl Layouter {
     }
 
     /// 全アイテムを積んだときの総コンテンツ高（px, ヘッダーを除く行領域のみ）。
+    /// グリッドモードでは `ceil(件数 / 列数) * セル高`（#535）。
     pub fn content_height(&self) -> i32 {
-        (self.item_count as i32) * self.metrics.row_height
+        match self.mode {
+            LayoutMode::Detail => (self.item_count as i32) * self.metrics.row_height,
+            LayoutMode::Grid => (self.grid_row_count() as i32) * self.grid.cell_height,
+        }
+    }
+
+    /// グリッドモードの総行数（`ceil(件数 / 列数)`, #535）。
+    fn grid_row_count(&self) -> usize {
+        let cols = self.columns_per_row();
+        self.item_count.div_ceil(cols)
     }
 
     /// 行領域の表示可能高（ビューポート高からヘッダーを除いた分, px）。
@@ -212,11 +287,38 @@ impl Layouter {
         (level as i32) * self.metrics.indent_per_level
     }
 
+    /// グリッドモードで表示順 `index` のセル矩形を返す（#535）。範囲外なら `None`。
+    ///
+    /// `x`/`y` はビューポート左上を原点とし、`y` はスクロール量を引いた値で画面外になり得る。
+    /// グリッドはヘッダーを持たないため `y` の基準はビューポート上端（0）。
+    pub fn cell_rect(&self, index: usize) -> Option<Rect> {
+        if index >= self.item_count {
+            return None;
+        }
+        let cols = self.columns_per_row();
+        let row = (index / cols) as i32;
+        let col = (index % cols) as i32;
+        Some(Rect {
+            x: col * self.grid.cell_width,
+            y: row * self.grid.cell_height - self.scroll_offset,
+            width: self.grid.cell_width,
+            height: self.grid.cell_height,
+        })
+    }
+
     /// 現在のスクロール状態で可視となる表示順インデックスの半開区間 `[first, last)`。
     ///
     /// 1 行でもビューポートに掛かる行を含む。件数 0、行高 0、
     /// または行描画領域が 0px（`viewport_height <= header_height`）のときは `(0, 0)`。
     pub fn visible_range(&self) -> (usize, usize) {
+        match self.mode {
+            LayoutMode::Detail => self.visible_range_detail(),
+            LayoutMode::Grid => self.visible_range_grid(),
+        }
+    }
+
+    /// 行ベース（Detail/Tree）の可視範囲。
+    fn visible_range_detail(&self) -> (usize, usize) {
         let row_h = self.metrics.row_height;
         // 行描画領域が無いと `bottom - 1` が負になり先頭行を誤って可視扱いするため弾く。
         if self.item_count == 0 || row_h <= 0 || self.rows_viewport_height() <= 0 {
@@ -230,10 +332,34 @@ impl Layouter {
         (first.min(self.item_count), last)
     }
 
+    /// グリッドの可視範囲（#535）。可視セル行に属する表示順インデックスの半開区間を返す。
+    /// 各セル行は `columns_per_row()` 個のセルを持ち、1 行でも掛かるセル行を含める。
+    fn visible_range_grid(&self) -> (usize, usize) {
+        let cell_h = self.grid.cell_height;
+        if self.item_count == 0 || cell_h <= 0 || self.rows_viewport_height() <= 0 {
+            return (0, 0);
+        }
+        let cols = self.columns_per_row();
+        let first_row = (self.scroll_offset / cell_h).max(0) as usize;
+        let bottom = self.scroll_offset + self.rows_viewport_height();
+        let last_row_inclusive = ((bottom - 1) / cell_h) as usize;
+        let first = (first_row * cols).min(self.item_count);
+        let last = ((last_row_inclusive + 1) * cols).min(self.item_count);
+        (first, last)
+    }
+
     /// ビューポート座標 `(x, y)`（左上原点）に対応する表示順インデックスを返す。
     ///
     /// ヘッダー領域・行のない余白・横方向の列幅外は `None`。
     pub fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
+        match self.mode {
+            LayoutMode::Detail => self.hit_test_detail(x, y),
+            LayoutMode::Grid => self.hit_test_grid(x, y),
+        }
+    }
+
+    /// 行ベース（Detail/Tree）のヒットテスト。
+    fn hit_test_detail(&self, x: i32, y: i32) -> Option<usize> {
         // ヘッダー領域や列幅の外は対象外。
         if y < self.metrics.header_height || x < 0 || x >= self.total_columns_width() {
             return None;
@@ -254,13 +380,53 @@ impl Layouter {
         }
     }
 
+    /// グリッドのヒットテスト（#535）。列の右側余白（幅がセル幅の整数倍でないとき）は `None`。
+    fn hit_test_grid(&self, x: i32, y: i32) -> Option<usize> {
+        // グリッドはヘッダー無し。上端／左端より外は対象外。
+        if x < 0 || y < 0 {
+            return None;
+        }
+        let cell_w = self.grid.cell_width;
+        let cell_h = self.grid.cell_height;
+        if cell_h <= 0 {
+            return None;
+        }
+        let cols = self.columns_per_row();
+        let col = (x / cell_w) as usize;
+        // 最終列より右（幅がセル幅で割り切れないときの右余白）はアイテム無し。
+        if col >= cols {
+            return None;
+        }
+        let content_y = y + self.scroll_offset;
+        let row = (content_y / cell_h) as usize;
+        let index = row * cols + col;
+        if index < self.item_count {
+            Some(index)
+        } else {
+            None
+        }
+    }
+
     /// `index` 行全体が見えるための最小スクロールオフセット（px）を返す。
     ///
     /// 現在位置で既に全体が見えているならそのまま返す。フォーカス移動時の
     /// スクロール追従（`ensure_visible` 相当）に使う。
     pub fn offset_to_reveal(&self, index: usize) -> i32 {
-        let row_top = (index as i32) * self.metrics.row_height;
-        let row_bottom = row_top + self.metrics.row_height;
+        // モードごとに「その index が属するセル行の上端/高さ」を求め、あとは共通ロジック。
+        let (row_top, row_h) = match self.mode {
+            LayoutMode::Detail => (
+                (index as i32) * self.metrics.row_height,
+                self.metrics.row_height,
+            ),
+            LayoutMode::Grid => {
+                let cols = self.columns_per_row();
+                (
+                    (index / cols) as i32 * self.grid.cell_height,
+                    self.grid.cell_height,
+                )
+            }
+        };
+        let row_bottom = row_top + row_h;
         let view = self.rows_viewport_height();
         let mut offset = self.scroll_offset;
         if row_top < offset {
@@ -543,5 +709,163 @@ mod tests {
         assert_eq!(l.hit_test_column(549), Some(3));
         assert_eq!(l.hit_test_column(550), None);
         assert_eq!(l.hit_test_column(-1), None);
+    }
+
+    // ============================================================
+    // グリッドモード（#535）
+    // ============================================================
+
+    /// セル 100x120・幅 350（→ 3 列）・高さ 240（ヘッダー無し・2 セル行）・10 件のグリッド。
+    fn grid_layouter() -> Layouter {
+        let mut m = metrics();
+        m.header_height = 0; // グリッドはヘッダー無し
+        let mut l = Layouter::new(m);
+        l.set_mode(LayoutMode::Grid);
+        l.set_grid_metrics(GridMetrics {
+            cell_width: 100,
+            cell_height: 120,
+        });
+        l.set_viewport_width(350);
+        l.set_viewport_height(240);
+        l.set_item_count(10);
+        l
+    }
+
+    #[test]
+    fn grid_columns_from_viewport_width() {
+        let l = grid_layouter();
+        assert_eq!(l.columns_per_row(), 3); // 350 / 100
+    }
+
+    #[test]
+    fn grid_columns_never_zero_on_narrow_viewport() {
+        let mut l = grid_layouter();
+        l.set_viewport_width(40); // セル幅未満でも最低 1 列
+        assert_eq!(l.columns_per_row(), 1);
+        l.set_viewport_width(0);
+        assert_eq!(l.columns_per_row(), 1);
+    }
+
+    #[test]
+    fn grid_cell_rect_places_row_major() {
+        let l = grid_layouter();
+        // index 0: 左上。
+        assert_eq!(
+            l.cell_rect(0),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 120
+            })
+        );
+        // index 1: 同じ行の次列。
+        assert_eq!(l.cell_rect(1).unwrap().x, 100);
+        assert_eq!(l.cell_rect(1).unwrap().y, 0);
+        // index 3: 3 列なので次のセル行の先頭列。
+        assert_eq!(l.cell_rect(3).unwrap(), Rect { x: 0, y: 120, width: 100, height: 120 });
+        // 範囲外。
+        assert!(l.cell_rect(10).is_none());
+    }
+
+    #[test]
+    fn grid_cell_rect_shifts_with_scroll() {
+        let mut l = grid_layouter();
+        l.set_scroll_offset(50);
+        // index 0 の y はスクロール分だけ上へ。
+        assert_eq!(l.cell_rect(0).unwrap().y, -50);
+        // index 3（2 セル行目）: 120 - 50 = 70。
+        assert_eq!(l.cell_rect(3).unwrap().y, 70);
+    }
+
+    #[test]
+    fn grid_content_and_max_scroll() {
+        let l = grid_layouter();
+        // 10 件 / 3 列 = ceil 4 セル行。4 * 120 = 480。
+        assert_eq!(l.content_height(), 480);
+        // 行領域 240 → 最大スクロール 240。
+        assert_eq!(l.max_scroll_offset(), 240);
+    }
+
+    #[test]
+    fn grid_visible_range_at_top() {
+        let l = grid_layouter();
+        // 240 / 120 = 2 セル行 → 2 * 3 = 6 セル。
+        assert_eq!(l.visible_range(), (0, 6));
+    }
+
+    #[test]
+    fn grid_visible_range_scrolled() {
+        let mut l = grid_layouter();
+        l.set_scroll_offset(120); // 1 セル行分
+        // first_row = 1 → first = 3。bottom = 120 + 240 = 360 → (360-1)/120 = 2 → last_row_incl 2
+        // → last = 3 * 3 = 9。
+        assert_eq!(l.visible_range(), (3, 9));
+    }
+
+    #[test]
+    fn grid_visible_range_clamps_last_to_item_count() {
+        let mut l = grid_layouter();
+        l.set_scroll_offset(240); // 末尾（2 セル行分）
+        // first_row = 2 → first = 6。末尾は 10 件で頭打ち。
+        assert_eq!(l.visible_range(), (6, 10));
+    }
+
+    #[test]
+    fn grid_visible_range_empty_when_no_items() {
+        let mut l = grid_layouter();
+        l.set_item_count(0);
+        assert_eq!(l.visible_range(), (0, 0));
+    }
+
+    #[test]
+    fn grid_hit_test_maps_point_to_index() {
+        let l = grid_layouter();
+        assert_eq!(l.hit_test(10, 10), Some(0)); // 行0 列0
+        assert_eq!(l.hit_test(110, 10), Some(1)); // 行0 列1
+        assert_eq!(l.hit_test(210, 10), Some(2)); // 行0 列2
+        assert_eq!(l.hit_test(10, 130), Some(3)); // 行1 列0
+    }
+
+    #[test]
+    fn grid_hit_test_right_margin_is_none() {
+        let l = grid_layouter();
+        // 幅 350・3 列 * 100 = 300。x ∈ [300, 350) は列 3（範囲外）＝右余白。
+        assert_eq!(l.hit_test(320, 10), None);
+    }
+
+    #[test]
+    fn grid_hit_test_below_last_item_is_none() {
+        let l = grid_layouter();
+        // 10 件・3 列 → セル行 0..3（index 9 まで）。row 4 相当の y は最大スクロールでも到達しない
+        // が、スクロール末尾で最終セル行の下端より下を突くと None。
+        let mut l2 = l;
+        l2.set_scroll_offset(240);
+        // content_y = 200 + 240 = 440 → row 3。col 1 → index 10（範囲外）。
+        assert_eq!(l2.hit_test(110, 200), None);
+    }
+
+    #[test]
+    fn grid_offset_to_reveal_scrolls_cell_row_into_view() {
+        let mut l = grid_layouter();
+        // 先頭セル行は見えている。
+        assert_eq!(l.offset_to_reveal(0), 0);
+        assert_eq!(l.offset_to_reveal(5), 0); // セル行1 も 240 の枠に収まる
+        // index 6（セル行 2）は下にはみ出す → 下端合わせ。bottom=3*120=360, view=240 → 120。
+        assert_eq!(l.offset_to_reveal(6), 120);
+        // 下方スクロール中に上のセル行へ → 上端合わせ。
+        l.set_scroll_offset(240);
+        assert_eq!(l.offset_to_reveal(0), 0);
+    }
+
+    #[test]
+    fn set_mode_switches_geometry() {
+        let mut l = grid_layouter();
+        // グリッドでは content_height はセル基準。
+        assert_eq!(l.content_height(), 480);
+        // Detail に戻すと行基準（10 件 * row_height 20 = 200）。
+        l.set_mode(LayoutMode::Detail);
+        assert_eq!(l.content_height(), 200);
+        assert_eq!(l.mode(), LayoutMode::Detail);
     }
 }
