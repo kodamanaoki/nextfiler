@@ -2,8 +2,9 @@ use super::{
     WindowState, layout_controller::LayoutController, state::FocusedPane,
     tree_controller::TreeController,
 };
-use crate::application::item_model::{FileItemModel, ItemModel};
+use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
 use crate::domain::FileItem;
+use crate::domain::config::ConfigStore;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
@@ -35,12 +36,74 @@ impl PaneController {
     /// のときは検索起点 `base` の実体パスを `location_base` として渡し、モデル側で「場所」列
     /// （#653）のテキストを計算させる。それ以外は通常の一覧モデル。ビュー（`ItemListView`）は
     /// `set_model` 時に `ItemModel::has_location()` を見て場所列の有無を自動で切り替える。
-    fn build_list_model(items: Vec<FileItem>, path: &VirtualPath) -> Box<dyn ItemModel> {
+    ///
+    /// `saved_sort`（#478）はこのフォルダーの保存済みソート（フォルダー個別 → グローバル既定で
+    /// 解決済み）。`Some` かつハードコード既定（Name 昇順）と異なるときだけモデル生成直後に
+    /// [`set_sort`](ItemModel::set_sort) を適用する。`items` は列挙ワーカー／`sort_in_display_order`
+    /// により Name 昇順（表示順）で来るため、Name 昇順・`None` のときは再ソート不要でそのまま使う。
+    fn build_list_model(
+        items: Vec<FileItem>,
+        path: &VirtualPath,
+        saved_sort: Option<(SortRole, bool)>,
+    ) -> Box<dyn ItemModel> {
         let location_base = path
             .search_base()
             .and_then(|base| base.as_physical_path())
             .map(|p| p.to_path_buf());
-        Box::new(FileItemModel::with_location_base(items, location_base))
+        let mut model = FileItemModel::with_location_base(items, location_base);
+        if let Some((role, descending)) = saved_sort {
+            // presorted は Name 昇順表示順。既定（Name 昇順）と一致するなら再ソート不要。
+            let is_default_order = role == SortRole::Name && !descending;
+            if !is_default_order {
+                model.set_sort(role, descending);
+            }
+        }
+        Box::new(model)
+    }
+
+    /// このフォルダー `path` の保存済みソートを解決する（#478）。フォルダー個別 → グローバル既定の
+    /// 順にフォールバックし、どちらにも無ければ（または `config_repository` 未設定なら）`None`。
+    fn resolve_saved_sort(state: &WindowState, path: &VirtualPath) -> Option<(SortRole, bool)> {
+        let repo = state.services.config_repository.as_ref()?;
+        Self::resolve_sort_from_repo(repo.as_ref(), path)
+    }
+
+    /// `repo` から `path` の保存済みソートを解決する純粋ヘルパ（`state` を借用しないので、
+    /// pane を可変借用中の経路（`apply_items_to_pane`）から `config_repository` の Arc clone
+    /// 越しに呼べる）。
+    fn resolve_sort_from_repo(
+        repo: &dyn ConfigStore,
+        path: &VirtualPath,
+    ) -> Option<(SortRole, bool)> {
+        let config = repo.load();
+        let (role_str, descending) = config.resolved_sort(&path.to_canonical_url())?;
+        SortRole::from_config_str(&role_str).map(|role| (role, descending))
+    }
+
+    /// 確定したソートを、アクティブタブの現在フォルダーへ即保存する（#478・クラッシュ耐性のため
+    /// ピン留め等と同じ即時保存方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが
+    /// 変わり config を肥大させるため保存しない。`config_repository` 未設定（テスト）なら no-op。
+    fn persist_sort_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        role: SortRole,
+        descending: bool,
+    ) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        // 検索結果は一時ビューのため永続化しない。
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_sort(key, role.as_config_str().to_string(), descending);
+        let _ = repo.save(&config);
     }
 
     pub fn go_up(
@@ -121,6 +184,9 @@ impl PaneController {
         if !presorted {
             crate::application::item_model::sort_in_display_order(&mut items);
         }
+        // #478: 保存済みソートの解決には config_repository（＝state 不変借用）が要るが、直後に
+        // pane を可変借用するため、Arc を先に clone して借用を切っておく（clone は refcount++ で安価）。
+        let config_repo = state.services.config_repository.clone();
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             // 新しいモデルで一覧を差し替えるので、進行中の背景ソートは陳腐化する（#540 経路B）。
@@ -152,7 +218,11 @@ impl PaneController {
                 // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で実アイコンへ
                 // 差し替える（#477）。検索結果（`search://`）なら「場所」列（#653）を有効化する。
                 let current_path = tab.navigator.get_current_path().clone();
-                lv.set_model(Self::build_list_model(items, &current_path));
+                // #478: このフォルダーの保存済みソートを解決して初期適用する（無ければ Name 昇順）。
+                let saved_sort = config_repo
+                    .as_ref()
+                    .and_then(|repo| Self::resolve_sort_from_repo(repo.as_ref(), &current_path));
+                lv.set_model(Self::build_list_model(items, &current_path, saved_sort));
 
                 if !is_empty {
                     lv.set_selected_item(index_to_select);
@@ -339,6 +409,8 @@ impl PaneController {
             lv.set_sort(role, descending);
         }
         Self::seed_roles_updater_for_pane(state, pane_index);
+        // #478: 確定したソートをこのフォルダーへ即保存する（同期経路・stale フォールバック共通）。
+        Self::persist_sort_for_pane(state, pane_index, role, descending);
     }
 
     /// 背景ソートジョブ完了（`WM_APP_SORT_DONE`、#540 Phase 2b 経路B）。算出された新しい表示順を
@@ -396,6 +468,9 @@ impl PaneController {
             lv.apply_sorted_order(role, descending, order);
         }
         Self::update_roles_viewport_for_active_tab(state, pane_idx);
+        // #478: 背景ソート（世代一致）で確定したソートをこのフォルダーへ即保存する。
+        // stale 経路は apply_sort_sync 側で保存されるため、ここは世代一致経路のみ担う。
+        Self::persist_sort_for_pane(state, pane_idx, role, descending);
     }
 
     /// `roles_updater` への登録と viewport 投入を 1 か所にまとめる。
@@ -909,11 +984,17 @@ impl PaneController {
             // 非アクティブタブ: 隠れた ListView のモデルだけ更新する（単一ソース化 #625）。
             // items はワーカー側（list_for_request）で整列済みのため再整列は不要（#540 Phase 2b）。
             // index アクセスの整合と差分挿入前提（表示順ソート済み）はそのまま保たれる (#538)。
+            // #478: 保存済みソートを解決してから tab を借用する（両方 state 不変借用で共存可）。
+            let current_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .navigator
+                .get_current_path()
+                .clone();
+            let saved_sort = Self::resolve_saved_sort(state, &current_path);
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
                 // navigator は確定パスを指す。
-                let model = Self::build_list_model(items, tab.navigator.get_current_path());
+                let model = Self::build_list_model(items, &current_path, saved_sort);
                 lv.set_model(model);
                 // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
                 Self::apply_cloud_section_icons(tab);
@@ -1046,6 +1127,22 @@ impl PaneController {
         let is_first =
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing != Some(job_id);
 
+        // #478: 初回バッチで新規モデルを作る前に、確定先フォルダーの保存済みソートを解決する
+        // （pane を可変借用する前に state 不変借用で済ませる）。確定パスは nav（NavCommit）優先、
+        // refresh 系（nav=None）は現在パス。後続バッチは append のみでモデルを作らないため不要。
+        let saved_sort = if is_first {
+            let path_for_sort = match nav.as_ref() {
+                Some(commit) => commit.path.clone(),
+                None => state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                    .navigator
+                    .get_current_path()
+                    .clone(),
+            };
+            Self::resolve_saved_sort(state, &path_for_sort)
+        } else {
+            None
+        };
+
         let pane = &mut state.ui.pane_manager.panes[pane_idx];
         let tab = &mut pane.tabs[tab_idx];
         let Some(lv) = tab.list_view.as_ref() else {
@@ -1058,8 +1155,8 @@ impl PaneController {
             // （#653）を有効化する。確定パスは begin_navigation 前のため NavCommit から引く（navigator
             // はまだ遷移元を指す, #557）。nav が無い refresh 系は現在パスへフォールバックする。
             let model = match nav.as_ref() {
-                Some(commit) => Self::build_list_model(items, &commit.path),
-                None => Self::build_list_model(items, tab.navigator.get_current_path()),
+                Some(commit) => Self::build_list_model(items, &commit.path, saved_sort),
+                None => Self::build_list_model(items, tab.navigator.get_current_path(), saved_sort),
             };
             lv.set_model(model);
             tab.streaming_listing = Some(job_id);
