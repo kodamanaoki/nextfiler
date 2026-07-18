@@ -284,6 +284,28 @@ impl AppConfig {
             .or_default();
         entry.view_mode = Some(mode);
     }
+
+    /// 隠しファイル表示を階層フォールバックで解決する（#835）: フォルダー個別 → グローバル既定。
+    /// どちらにも `show_hidden` が無ければ `None`（呼び出し側でハードコード既定＝非表示 false を使う）。
+    pub fn resolved_show_hidden(&self, canonical_url: &str) -> Option<bool> {
+        let folder = self.folder_view(canonical_url);
+        let defaults = self.view_defaults.as_ref();
+        folder
+            .and_then(|p| p.show_hidden)
+            .or_else(|| defaults.and_then(|p| p.show_hidden))
+    }
+
+    /// `canonical_url` のフォルダー個別ビュー設定へ隠しファイル表示（`show`）を upsert する（#835）。
+    /// 既存エントリがあれば `show_hidden` のみ更新し、他フィールド（ソート・view_mode 等）は保持する。
+    /// 無ければ新規エントリを追加する。
+    pub fn set_folder_show_hidden(&mut self, canonical_url: String, show: bool) {
+        let entry = self
+            .folder_views
+            .get_or_insert_with(BTreeMap::new)
+            .entry(canonical_url)
+            .or_default();
+        entry.show_hidden = Some(show);
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1025,6 +1047,66 @@ label = "旧ラベル"
         assert_eq!(entry.view_mode, Some("grid".to_string()));
         assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
         assert_eq!(entry.sort_descending, Some(false));
+    }
+
+    #[test]
+    fn test_resolved_show_hidden_folder_over_defaults() {
+        // フォルダー個別がグローバル既定より優先される（#835）。
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                show_hidden: Some(false),
+                ..Default::default()
+            }),
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    show_hidden: Some(true),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(config.resolved_show_hidden("C:\\pics"), Some(true));
+        // 個別が無いパスはグローバル既定へフォールバック。
+        assert_eq!(config.resolved_show_hidden("C:\\other"), Some(false));
+    }
+
+    #[test]
+    fn test_resolved_show_hidden_none_when_unset() {
+        let config = AppConfig::default();
+        assert_eq!(config.resolved_show_hidden("C:\\any"), None);
+    }
+
+    #[test]
+    fn test_set_folder_show_hidden_upsert_preserves_other_fields() {
+        // show_hidden の保存は既存のソート・view_mode を保持する（#835 ⇄ #478/#535 の同一エントリ共存）。
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("name".to_string()),
+                    sort_descending: Some(false),
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.set_folder_show_hidden("C:\\pics".to_string(), true);
+        let views = config.folder_views.as_ref().expect("present");
+        assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
+        let entry = views.get("C:\\pics").expect("pics entry");
+        assert_eq!(entry.show_hidden, Some(true));
+        assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
+        assert_eq!(entry.view_mode, Some("grid".to_string()), "view_modeは保持");
+    }
+
+    #[test]
+    fn test_set_folder_show_hidden_creates_entry_when_absent() {
+        // 未登録パスへは新規エントリを作る。
+        let mut config = AppConfig::default();
+        config.set_folder_show_hidden("C:\\new".to_string(), true);
+        assert_eq!(config.resolved_show_hidden("C:\\new"), Some(true));
     }
 
     #[test]

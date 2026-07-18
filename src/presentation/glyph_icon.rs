@@ -41,6 +41,8 @@ pub mod glyph {
     pub const MORE: u16 = 0xE712;
     /// グリッド/大アイコン表示（`Tiles`）。詳細⇄グリッド切替ボタン（#535）。
     pub const GRID: u16 = 0xE15C;
+    /// 隠しファイル表示トグル（`View`）。詳細一覧に隠し項目を表示/非表示（#835）。
+    pub const SHOW_HIDDEN: u16 = 0xE890;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。

@@ -63,6 +63,15 @@ impl FileItem {
     pub fn is_dir(&self) -> bool {
         self.file_type == FileType::Directory
     }
+
+    /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）か（#835）。ローカル FS のみ属性ビットを立て、
+    /// クラウド/アーカイブは `attributes == 0` のため常に false。`..`（`ParentDir`）は合成時に
+    /// ディレクトリ属性のみを持つため false。domain 層を windows crate へ依存させないため、
+    /// 定数値（`FILE_ATTRIBUTE_HIDDEN == 0x2`）を直接照合する。
+    pub fn is_hidden(&self) -> bool {
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+        self.attributes & FILE_ATTRIBUTE_HIDDEN != 0
+    }
 }
 
 /// 列挙された項目のバッチ受け取り先。
@@ -441,6 +450,26 @@ pub trait CompressibleFileSystem: Send + Sync {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn file_item_is_hidden_reflects_attribute_bit() {
+        // #835: FILE_ATTRIBUTE_HIDDEN(0x2) ビットの有無で判定する。
+        let mk = |attrs: u32, ft: FileType| {
+            FileItem::new("x".into(), PathBuf::from("x"), ft, 0, None, attrs)
+        };
+        assert!(mk(0x2, FileType::File).is_hidden(), "隠しビットあり");
+        assert!(
+            mk(0x2 | 0x20, FileType::File).is_hidden(),
+            "他ビットと併存しても隠し"
+        );
+        assert!(!mk(0, FileType::File).is_hidden(), "属性なしは非隠し");
+        assert!(
+            !mk(0x20, FileType::File).is_hidden(),
+            "ARCHIVE のみは非隠し"
+        );
+        // `..`（ParentDir）はディレクトリ属性のみで合成されるため非隠し。
+        assert!(!mk(0x10, FileType::ParentDir).is_hidden());
+    }
 
     // Two minimal stub types with different Rust types to simulate Local vs SharePoint.
     struct FsA;

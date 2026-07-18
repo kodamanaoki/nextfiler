@@ -52,6 +52,11 @@ pub struct NavigationRequest {
     pub kind: NavKind,
     /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
     pub target_name: Option<String>,
+    /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）を表示するか（#835）。列挙は `StreamingSink` が
+    /// この値で隠し項目を除外する。既定は `false`（非表示）で、UI 側（`request_navigation`）が
+    /// 遷移先フォルダーの `ViewProperties.show_hidden`（フォルダー個別 → グローバル既定 → false）を
+    /// 解決してセットする。ローカル FS のみ属性ビットを持つため、クラウド/アーカイブでは無影響。
+    pub show_hidden: bool,
 }
 
 /// 列挙成功後に navigator 状態を確定するための情報（`PreparedListing` から items を
@@ -93,10 +98,21 @@ struct StreamingSink<'a> {
     /// `list_directory` が `sharing_url_cache` を埋めた後に push_batch されるため、この
     /// 時点で解決すると正規 URL になる（列挙前に解決すると生 URL にフォールバックする）。
     fs: &'a Arc<dyn FileSystem>,
+    /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）を表示するか（#835）。`false` のとき、各バッチから
+    /// 隠し項目を除外してから逐次表示フックと蓄積 `items` の双方へ渡す。これにより、ストリーミング
+    /// 中のライブ表示と完了時の最終 `items` が同一の（フィルタ済み）並びになる。ローカル FS のみ
+    /// 属性ビットを持つため、クラウド/アーカイブでは実質何も除外しない。
+    show_hidden: bool,
 }
 
 impl ListingSink for StreamingSink<'_> {
     fn push_batch(&mut self, batch: Vec<FileItem>) {
+        // 非表示設定なら隠し項目を落とす（#835）。`..`（`ParentDir`）は隠し属性を持たないため残る。
+        let batch: Vec<FileItem> = if self.show_hidden {
+            batch
+        } else {
+            batch.into_iter().filter(|item| !item.is_hidden()).collect()
+        };
         if let Some(cb) = self.on_batch {
             // 初回バッチの確定情報。共有リンクはこの時点でキャッシュ済みのため正規 URL へ
             // 解決する。非共有パスでは no-op (#772)。
@@ -218,6 +234,8 @@ impl Navigator {
             fs,
             kind: NavKind::Push,
             target_name: None,
+            // 既定は非表示。UI 側 request_navigation が遷移先フォルダーの設定で上書きする（#835）。
+            show_hidden: false,
         })
     }
 
@@ -246,6 +264,7 @@ impl Navigator {
                 fs,
                 kind: NavKind::Back,
                 target_name: None,
+                show_hidden: false,
             })
         } else {
             Ok(self.prepare_refresh())
@@ -264,6 +283,7 @@ impl Navigator {
                 fs,
                 kind: NavKind::Forward,
                 target_name: None,
+                show_hidden: false,
             })
         } else {
             Ok(self.prepare_refresh())
@@ -277,6 +297,7 @@ impl Navigator {
             fs: self.current_fs.clone(),
             kind: NavKind::Replace,
             target_name: None,
+            show_hidden: false,
         }
     }
 
@@ -327,6 +348,7 @@ impl Navigator {
             on_batch,
             commit: Some(commit),
             fs: &req.fs,
+            show_hidden: req.show_hidden,
         };
         req.fs
             .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
@@ -791,6 +813,7 @@ mod tests {
             fs: fs.clone(),
             kind: NavKind::Replace,
             target_name: None,
+            show_hidden: false,
         };
 
         // 列挙開始前からキャンセル済み（新ナビゲーションで旧ジョブがキャンセルされた状況）。
@@ -856,6 +879,77 @@ mod tests {
         let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
         // ディレクトリ優先 → ファイル名 case-insensitive 昇順。
         assert_eq!(names, vec!["sub", "Apple.txt", "zebra.txt"]);
+    }
+
+    /// `NavigationRequest.show_hidden` を反映して `StreamingSink` が隠しファイル
+    /// （`FILE_ATTRIBUTE_HIDDEN == 0x2`）を除外/表示すること（#835）。最終 `items` と
+    /// ストリーミング逐次バッチの双方でフィルタが一致することも確認する。
+    #[test]
+    fn test_list_for_request_filters_hidden_by_show_hidden_flag() {
+        use crate::domain::file_system::FileType;
+        const HIDDEN: u32 = 0x2;
+        let mk = |name: &str, attrs: u32| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!("C:\\dir\\{name}")),
+                FileType::File,
+                0,
+                None,
+                attrs,
+            )
+        };
+        let make_fs = || {
+            let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
+            fs.set_directory_listing(
+                PathBuf::from("C:\\dir"),
+                vec![mk("visible.txt", 0), mk("secret.txt", HIDDEN)],
+            );
+            fs
+        };
+
+        // show_hidden = false: 隠し項目は最終 items からも逐次バッチからも落ちる。
+        {
+            let mut nav = make_navigator(make_fs(), "C:\\dir", vec![]);
+            let mut req = nav
+                .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\dir")))
+                .unwrap();
+            req.show_hidden = false;
+            let streamed: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+            let on_batch = |items: Vec<FileItem>, _c: Option<NavCommit>| {
+                streamed
+                    .borrow_mut()
+                    .extend(items.into_iter().map(|i| i.name));
+            };
+            let prepared = Navigator::list_for_request(&req, None, Some(&on_batch)).unwrap();
+            let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
+            assert!(names.contains(&"visible.txt".to_string()));
+            assert!(
+                !names.contains(&"secret.txt".to_string()),
+                "非表示時は隠し項目を最終 items から除外する"
+            );
+            let streamed = streamed.into_inner();
+            assert!(streamed.contains(&"visible.txt".to_string()));
+            assert!(
+                !streamed.contains(&"secret.txt".to_string()),
+                "非表示時は隠し項目を逐次バッチからも除外する"
+            );
+        }
+
+        // show_hidden = true: 隠し項目も表示する。
+        {
+            let mut nav = make_navigator(make_fs(), "C:\\dir", vec![]);
+            let mut req = nav
+                .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\dir")))
+                .unwrap();
+            req.show_hidden = true;
+            let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+            let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
+            assert!(names.contains(&"visible.txt".to_string()));
+            assert!(
+                names.contains(&"secret.txt".to_string()),
+                "表示時は隠し項目も含める"
+            );
+        }
     }
 
     /// 共有リンク（/:f:/s/ 等）の Push で、`list_directory` がキャッシュを埋めた後に
@@ -926,6 +1020,7 @@ mod tests {
             fs: fs.clone(),
             kind: NavKind::Push,
             target_name: None,
+            show_hidden: false,
         };
 
         // 初回バッチの NavCommit を捕捉する。

@@ -29,6 +29,13 @@ pub struct Tab {
     /// ソート中にファイル監視差分や新規列挙でモデルが変化したらインクリメントし、陳腐化した
     /// 背景ソート結果を破棄して同期再ソートへフォールバックさせる（#540 Phase 2b 経路B）。
     pub sort_generation: u64,
+    /// 隠しファイル表示（#835）の一時オーバーライド `(canonical_url, show_hidden)`。検索結果
+    /// （`search://`）はフォルダー単位で永続化できないため、トグル値をこのタブへ transient に持つ。
+    /// `request_navigation` は現在パスの canonical URL がこのキーと一致するときだけ本値を使い、
+    /// 一致しなければ config 解決（フォルダー個別→グローバル既定→false）へ戻る。URL キーにより
+    /// 別フォルダー/別検索へ遷移すると自動的に失効する（明示クリア不要）。通常フォルダーのトグルは
+    /// config へ永続化し、ここは `None` にクリアする。
+    pub show_hidden_override: Option<(String, bool)>,
 }
 
 /// `Tab` 生成時に発行する `ViewId` のグローバルカウンタ。LV と TV で名前空間を分けるため
@@ -67,6 +74,7 @@ impl Tab {
             view_id: next_lv_view_id(),
             in_flight_sort: None,
             sort_generation: 0,
+            show_hidden_override: None,
         }
     }
 

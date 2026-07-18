@@ -1,4 +1,5 @@
 use super::WindowState;
+use super::pane_controller::PaneController;
 use super::tree_view_state::NodeHandle;
 use crate::application::job_manager::TreeExpansionProducer;
 use crate::domain::FileSystem;
@@ -299,8 +300,14 @@ impl TreeController {
         if !needs_load {
             return;
         }
+        // #835: 展開する親フォルダーの per-folder「隠しファイル表示」を解決し、リストペインと同じ
+        // 基準でツリーの隠しディレクトリを除外する。フォルダー個別 → グローバル既定 → false。
+        let show_hidden = PaneController::resolve_saved_show_hidden(
+            state,
+            &VirtualPath::from_string(&path.to_string_lossy()),
+        );
         Self::submit_tree_expansion(state, node, |jm, node| {
-            jm.request_tree_expansion(fs, path, node as isize)
+            jm.request_tree_expansion(fs, path, node as isize, show_hidden)
         });
     }
 
@@ -820,6 +827,25 @@ impl TreeController {
         }
     }
 
+    /// per-folder「隠しファイル表示」トグル（#835）等で、`path` のツリーノードが既にロード済みの
+    /// ときだけ子を再取得して隠しフィルタの変更を反映する。未ロード/不在なら何もしない
+    /// （折りたたみ済みノードをトグルで勝手に展開しないため）。
+    pub fn reload_loaded_folder_node(state: &mut WindowState, path: &Path) {
+        let vpath = VirtualPath::from_string(&path.to_string_lossy());
+        let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &vpath) else {
+            return;
+        };
+        let loaded = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .is_some_and(|tv| tv.is_node_loaded(h_item));
+        if loaded {
+            Self::refresh_tree_path(state, path);
+        }
+    }
+
     pub fn refresh_tree_path(state: &mut WindowState, path: &Path) {
         let vpath = VirtualPath::from_string(&path.to_string_lossy());
         let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &vpath) else {
@@ -849,11 +875,20 @@ impl TreeController {
         } else {
             state.services.file_system.clone()
         };
+        // #835: 展開時（spawn_tree_expansion_job）と同じ per-folder「隠しファイル表示」で隠し
+        // ディレクトリを除外する。トグル後の再読込（toggle_show_hidden → refresh_tree_path）で
+        // 新しい設定が反映される。
+        let show_hidden = PaneController::resolve_saved_show_hidden(state, &vpath);
         let children: Vec<FileItem> =
             if let Ok(items) = crate::domain::file_system::collect_directory(fs.as_ref(), path) {
                 let mut dirs: Vec<_> = items
                     .into_iter()
-                    .filter(|i| i.file_type.is_dir() && i.name != "." && i.name != "..")
+                    .filter(|i| {
+                        i.file_type.is_dir()
+                            && i.name != "."
+                            && i.name != ".."
+                            && (show_hidden || !i.is_hidden())
+                    })
                     .collect();
                 dirs.sort_by(|a, b| a.name.cmp(&b.name));
                 dirs
