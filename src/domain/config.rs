@@ -259,6 +259,31 @@ impl AppConfig {
         entry.sort_role = Some(role);
         entry.sort_descending = Some(descending);
     }
+
+    /// 表示モードを階層フォールバックで解決する（#535）: フォルダー個別 → グローバル既定。
+    /// どちらにも `view_mode` が無ければ `None`（呼び出し側でハードコード既定＝詳細表示を使う）。
+    ///
+    /// 返す `view_mode` は文字列（"details" / "grid"）。呼び出し側（presentation 層）で
+    /// `ViewMode::from_config_str` により enum へ変換する。
+    pub fn resolved_view_mode(&self, canonical_url: &str) -> Option<String> {
+        let folder = self.folder_view(canonical_url);
+        let defaults = self.view_defaults.as_ref();
+        folder
+            .and_then(|p| p.view_mode.clone())
+            .or_else(|| defaults.and_then(|p| p.view_mode.clone()))
+    }
+
+    /// `canonical_url` のフォルダー個別ビュー設定へ表示モード（`mode`）を upsert する（#535）。
+    /// 既存エントリがあれば `view_mode` のみ更新し、他フィールド（ソート等）は保持する。
+    /// 無ければ新規エントリを追加する。
+    pub fn set_folder_view_mode(&mut self, canonical_url: String, mode: String) {
+        let entry = self
+            .folder_views
+            .get_or_insert_with(BTreeMap::new)
+            .entry(canonical_url)
+            .or_default();
+        entry.view_mode = Some(mode);
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -941,6 +966,65 @@ label = "旧ラベル"
         let entry = views.get("C:\\pics").expect("pics entry");
         assert_eq!(entry.sort_role, Some("size".to_string()));
         assert_eq!(entry.sort_descending, Some(true));
+    }
+
+    #[test]
+    fn test_resolved_view_mode_folder_over_defaults() {
+        // フォルダー個別がグローバル既定より優先される（#535）。
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                view_mode: Some("details".to_string()),
+                ..Default::default()
+            }),
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_view_mode("C:\\pics"),
+            Some("grid".to_string())
+        );
+        // 個別が無いパスはグローバル既定へフォールバック。
+        assert_eq!(
+            config.resolved_view_mode("C:\\other"),
+            Some("details".to_string())
+        );
+    }
+
+    #[test]
+    fn test_resolved_view_mode_none_when_unset() {
+        let config = AppConfig::default();
+        assert_eq!(config.resolved_view_mode("C:\\any"), None);
+    }
+
+    #[test]
+    fn test_set_folder_view_mode_upsert_preserves_sort() {
+        // view_mode の保存は既存のソート項目を保持する（#535 ⇄ #478 の同一エントリ共存）。
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("name".to_string()),
+                    sort_descending: Some(false),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.set_folder_view_mode("C:\\pics".to_string(), "grid".to_string());
+        let entry = config
+            .folder_views
+            .as_ref()
+            .and_then(|v| v.get("C:\\pics"))
+            .expect("pics entry");
+        assert_eq!(entry.view_mode, Some("grid".to_string()));
+        assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
+        assert_eq!(entry.sort_descending, Some(false));
     }
 
     #[test]

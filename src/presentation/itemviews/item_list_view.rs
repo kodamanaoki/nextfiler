@@ -303,6 +303,30 @@ pub enum ViewMode {
     Grid,
 }
 
+impl ViewMode {
+    /// コンテンツペインの表示モードを config へ永続化する安定文字列（#535・#478 の
+    /// `ViewProperties.view_mode`）。enum 名変更に永続化フォーマットを引きずられないための明示写像
+    /// （#478 の `SortRole::as_config_str` と同方針）。`Tree` は左ペイン専用でフォルダー設定の
+    /// 対象外のため写像を持たない（`None`）。
+    pub fn as_config_str(self) -> Option<&'static str> {
+        match self {
+            ViewMode::List => Some("details"),
+            ViewMode::Grid => Some("grid"),
+            ViewMode::Tree => None,
+        }
+    }
+
+    /// config 文字列（"details" / "grid"）をコンテンツペインの表示モードへ写す（#535）。
+    /// 未知の値は `None`（呼び出し側でハードコード既定＝詳細表示へフォールバック）。
+    pub fn from_config_str(s: &str) -> Option<ViewMode> {
+        match s {
+            "details" => Some(ViewMode::List),
+            "grid" => Some(ViewMode::Grid),
+            _ => None,
+        }
+    }
+}
+
 // ============================================================
 // 配色
 // ============================================================

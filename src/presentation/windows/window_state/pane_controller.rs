@@ -80,6 +80,47 @@ impl PaneController {
         SortRole::from_config_str(&role_str).map(|role| (role, descending))
     }
 
+    /// このフォルダー `path` の保存済み表示モード（詳細/グリッド）を解決する（#535）。フォルダー
+    /// 個別 → グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
+    /// 未設定なら）`None`（呼び出し側でハードコード既定＝詳細表示）。検索結果（`search://`）は一時
+    /// ビューのため保存対象外で、常に `None`（＝詳細）になる。
+    fn resolve_saved_view_mode(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Option<crate::presentation::itemviews::item_list_view::ViewMode> {
+        let repo = state.services.config_repository.as_ref()?;
+        let config = repo.load();
+        let mode_str = config.resolved_view_mode(&path.to_canonical_url())?;
+        crate::presentation::itemviews::item_list_view::ViewMode::from_config_str(&mode_str)
+    }
+
+    /// 確定した表示モードを、アクティブタブの現在フォルダーへ即保存する（#535・#478 と同じ即時保存
+    /// 方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが変わるため保存しない。
+    /// `config_repository` 未設定（テスト）なら no-op。`Tree` は写像を持たないため保存しない。
+    fn persist_view_mode_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        mode: crate::presentation::itemviews::item_list_view::ViewMode,
+    ) {
+        let Some(mode_str) = mode.as_config_str() else {
+            return;
+        };
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_view_mode(key, mode_str.to_string());
+        let _ = repo.save(&config);
+    }
+
     /// 確定したソートを、アクティブタブの現在フォルダーへ即保存する（#478・クラッシュ耐性のため
     /// ピン留め等と同じ即時保存方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが
     /// 変わり config を肥大させるため保存しない。`config_repository` 未設定（テスト）なら no-op。
@@ -344,6 +385,20 @@ impl PaneController {
     /// 当該ペインのアクティブタブの items を `roles_updater` に登録し、
     /// ListView の現在の可視範囲を反映してロール解決ジョブを投入する。
     pub(crate) fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
+        // #535: このフォルダーの保存済み表示モード（詳細/グリッド）を解決する。config 解決には
+        // state 不変借用が要るため、下の `pane` 借用より前に済ませる。保存が無ければ詳細（List）へ。
+        // 検索結果（search://）や config 未設定は None ＝ 詳細になる。
+        let target_mode = {
+            let path = state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .map(|p| p.active_tab().navigator.get_current_path().clone());
+            path.and_then(|p| Self::resolve_saved_view_mode(state, &p))
+                .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List)
+        };
+
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
@@ -363,6 +418,10 @@ impl PaneController {
             crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
         let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
         if let Some(lv) = tab.list_view.as_ref() {
+            // #535: このフォルダーの保存済みモードをビューへ適用する（詳細⇄グリッド）。以降の
+            // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
+            // 同一モードなら set_view_mode は no-op（スクロール・選択は保持）。
+            lv.set_view_mode(target_mode);
             lv.for_each_item(&mut |_i, stable_id, item| {
                 let path_str = item.path.to_string_lossy();
                 if is_cloud_section
@@ -389,6 +448,14 @@ impl PaneController {
             .as_ref()
             .map(|lv| lv.viewport_range())
             .unwrap_or_default();
+        // #535: グリッド表示のフォルダーだけサムネイル生成ゲートを ON にする。以降の
+        // submit_role_jobs / update_viewport が可視範囲へ Thumbnail を投入する（詳細は Icon のみ）。
+        let want_thumbnails =
+            target_mode == crate::presentation::itemviews::item_list_view::ViewMode::Grid;
+        state
+            .ui
+            .roles_updater
+            .set_thumbnails_enabled(view_id, want_thumbnails);
         Self::submit_role_jobs(state, view_id, Some(role_items), viewport);
     }
 
@@ -644,14 +711,16 @@ impl PaneController {
 
     /// アクティブペインのコンテンツビューを List ⇄ Grid で切り替える（#535）。切替後がグリッドなら
     /// サムネイル生成ゲートを ON、詳細に戻すと OFF にし、現在の可視範囲で再投入する（グリッドでは
-    /// 可視サムネイルの生成が始まり、詳細では以後の新規サムネイル投入が止まる）。切替後がグリッド
-    /// なら `true`。Tree（左ペイン）や list_view 不在時は何もせず `false`。
+    /// 可視サムネイルの生成が始まり、詳細では以後の新規サムネイル投入が止まる）。確定した表示モードは
+    /// このフォルダーの `ViewProperties.view_mode`（#478 経路）へ即保存し、次回このフォルダーを開いた
+    /// ときに復元される（フォルダー単位・#478 の save/apply へ相乗り）。切替後がグリッドなら `true`。
+    /// Tree（左ペイン）や list_view 不在時は何もせず `false`。
     pub fn toggle_content_view_mode(state: &mut WindowState) -> bool {
         use crate::presentation::itemviews::item_list_view::ViewMode;
         let pane_index = state.ui.pane_manager.active_pane_index;
         // pane/lv の不変借用はこのブロックに閉じ、view_id と新モードだけ持ち出してから
         // roles_updater を可変借用する。
-        let (view_id, is_grid) = {
+        let (view_id, new_mode) = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return false;
             };
@@ -666,14 +735,18 @@ impl PaneController {
                 _ => return false,
             };
             lv.set_view_mode(new_mode);
-            (view_id, new_mode == ViewMode::Grid)
+            (view_id, new_mode)
         };
+        let is_grid = new_mode == ViewMode::Grid;
         state
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, is_grid);
         // 現在の可視範囲で再投入（grid: サムネイル投入開始 / list: 以後の新規投入停止）。
         Self::update_roles_viewport_for_active_tab(state, pane_index);
+        // #535: 確定モードをこのフォルダーへ即保存する（#478 の ViewProperties 経路）。次回このフォルダー
+        // を開くと seed_roles_updater_for_pane が resolve_saved_view_mode で復元する。search:// は保存しない。
+        Self::persist_view_mode_for_pane(state, pane_index, new_mode);
         is_grid
     }
 
