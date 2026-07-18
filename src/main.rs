@@ -44,19 +44,78 @@ fn make_auth_service(
     ))
 }
 
+/// 既存インスタンスへの要求転送に失敗したことをユーザーへ可視化する（#487 P2 再レビュー）。
+/// 第 2 インスタンスはウィンドウを持たないため、モーダルの `MessageBox` で通知する。
+/// i18n 初期化後に呼ぶこと（呼び出し箇所は single-instance 判定前に i18n を初期化済み）。
+fn show_forward_error() {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    let title = nextfiler::fl!("ipc-forward-failed-title");
+    let message = nextfiler::fl!("ipc-forward-failed-message");
+    // SAFETY: 有効な NUL 終端ワイド文字列を渡す。hwnd なしのアプリケーションモーダル。
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(title),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init()?;
 
-    // reqwest を rustls-no-provider 構成にしているため、TLS 用の暗号 provider (ring) を
-    // プロセス既定として起動時に登録しておく (登録前に Client を生成すると panic する)。
-    infrastructure::http_client::ensure_crypto_provider();
-
+    // 設定と i18n を先に初期化する。単一インスタンスの転送失敗時に i18n 化したエラー
+    // ダイアログを出すため、single-instance 判定より前に済ませておく (#487 P2)。
     let exe_path = std::env::current_exe().unwrap_or_default();
     let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
     let config_path = exe_dir.join("config.toml");
     let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
     let mut config = config_repo.load();
+    infrastructure::i18n::init(config.language.clone())?;
+
+    // シングルインスタンス判定 + 外部連携 IPC (#487)。
+    // 起動引数（フォルダー/ファイル）を IpcCommand へ分類し、名前付きパイプで最初のインスタンス
+    // かどうかを判定する。既存インスタンスがあれば、そこへコマンドを送って自身は起動せず終了する。
+    use nextfiler::infrastructure::single_instance;
+    let ipc_pipe_name = single_instance::pipe_name();
+    let startup_command = single_instance::command_from_args();
+    // 第 1 インスタンスならサーバーを保持する。単独起動へフォールバックするのは Undetermined
+    // （既存インスタンスの有無が不明）のときだけ。Secondary（既存インスタンス確認済み）は
+    // 2 つ目を起動しない（シングルインスタンス保証を守る, #487 P2 再レビュー）。
+    let ipc_server: Option<single_instance::PipeServer> =
+        match single_instance::acquire(&ipc_pipe_name) {
+            single_instance::InstanceRole::Primary(server) => {
+                log::info!("This is the primary NextFiler instance (pipe: {ipc_pipe_name})");
+                Some(server)
+            }
+            single_instance::InstanceRole::Secondary => {
+                // 既存インスタンスへ起動要求を転送する（send_command は内部で数回リトライ）。
+                match single_instance::send_command(&ipc_pipe_name, &startup_command) {
+                    Ok(()) => log::info!("Forwarded command to existing instance; exiting"),
+                    Err(e) => {
+                        // 既存インスタンスは確認済み。ここで単独起動すると 2 つ目が立ち上がり
+                        // シングルインスタンス保証を破るため、フォールバックはしない。要求失敗は
+                        // ダイアログで可視化して終了する。
+                        log::error!("Failed to forward to existing instance: {e}");
+                        show_forward_error();
+                    }
+                }
+                // 成功・失敗どちらでも 2 つ目のインスタンスは起動しない。
+                return Ok(());
+            }
+            single_instance::InstanceRole::Undetermined => {
+                // 既存インスタンスの有無を確定できない。単独通常起動へフォールバックする。
+                log::warn!("Could not determine existing instance; starting standalone");
+                None
+            }
+        };
+
+    // reqwest を rustls-no-provider 構成にしているため、TLS 用の暗号 provider (ring) を
+    // プロセス既定として起動時に登録しておく (登録前に Client を生成すると panic する)。
+    infrastructure::http_client::ensure_crypto_provider();
 
     // ZIP ファイル名復号用のコードページ初期値を確定する。
     // 初回起動時はシステムの ANSI コードページ (`GetACP()`) を取得し、設定として保存する。
@@ -72,8 +131,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-
-    infrastructure::i18n::init(config.language.clone())?;
 
     // ダークモード対応: uxtheme.dll の非公開 API でアプリ全体のモードを設定する
     // (Win10 1903+ / Win11。APIが存在しない環境では何もしない)
@@ -301,6 +358,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dropbox_fs,
         box_fs,
     )?;
+
+    // IPC 受信スレッドを起動する（背景）。受信コマンドは AppMessage 経由で UI スレッドへ渡す。
+    // token refresh と同じく HWND は isize 化してスレッドを跨ぐ。ハンドルはプロセス終了まで生きる。
+    // フォールバック起動（ipc_server が None）ではサーバーを持たないためスレッドは起動しない。
+    use nextfiler::presentation::windows::main_window::app_message::{
+        AppMessage, post_app_message,
+    };
+    if let Some(ipc_server) = ipc_server {
+        let hwnd_val = window.handle.0 as isize;
+        std::thread::spawn(move || {
+            ipc_server.serve(|cmd| {
+                let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void);
+                post_app_message(hwnd, AppMessage::IpcCommand(cmd));
+            });
+        });
+    }
+
+    // 第 1 インスタンス自身の起動引数を適用する。メッセージループ開始後に処理されるよう
+    // キューへ積む（ApplyTheme と同じ流儀）。引数なし（Activate）は初回起動なので何もしない。
+    if !matches!(startup_command, single_instance::IpcCommand::Activate) {
+        post_app_message(window.handle, AppMessage::IpcCommand(startup_command));
+    }
+
     window.run()?;
 
     Ok(())

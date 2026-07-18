@@ -299,6 +299,15 @@ pub unsafe fn handle(
                     LayoutController::restore_active_pane_focus(state);
                 }
             }
+
+            // --- 外部連携 IPC（#487）---
+            AppMessage::IpcCommand(command) => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        on_ipc_command(&mut *state_ptr, hwnd, command);
+                    }
+                }
+            }
         }
         return Some(LRESULT(0));
     }
@@ -873,6 +882,94 @@ pub unsafe fn handle(
 
         // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。
         PanelHost::refresh_settings(state, hwnd);
+    }
+
+    /// 外部連携 IPC コマンドを実行する（#487）。第 1 インスタンス自身の起動引数も、第 2
+    /// インスタンスから受信した要求も、同一のこの経路で処理する。いずれもローカルの物理パスを
+    /// 想定し、`VirtualPath::Physical` へ変換して既存のナビゲーション / プロパティ経路へ委譲する。
+    ///
+    /// # Safety
+    /// Win32 のウィンドウ操作（新規タブ生成・前面化）を行うため unsafe。
+    unsafe fn on_ipc_command(
+        state: &mut WindowState,
+        hwnd: HWND,
+        command: crate::infrastructure::single_instance::IpcCommand,
+    ) {
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::infrastructure::single_instance::IpcCommand;
+        use crate::presentation::windows::window_state::file_ops_properties::FilePropertiesController;
+
+        match command {
+            // 各フォルダーを新規タブで開く。
+            IpcCommand::ShowFolders(paths) => {
+                let pane_index = state.ui.pane_manager.active_pane_index;
+                for path in paths {
+                    let vpath = VirtualPath::from_physical(path);
+                    unsafe {
+                        PaneController::open_path_in_new_tab(state, hwnd, pane_index, vpath, None);
+                    }
+                }
+                unsafe { bring_to_front(hwnd) };
+            }
+            // 親フォルダーを開き、対象アイテムを選択する。親が無い（ドライブ直下等）ならそのまま開く。
+            IpcCommand::ShowItems(paths) => {
+                let pane_index = state.ui.pane_manager.active_pane_index;
+                for path in paths {
+                    match path.parent() {
+                        Some(parent) => {
+                            let file_name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let vpath = VirtualPath::from_physical(parent.to_path_buf());
+                            unsafe {
+                                PaneController::open_path_in_new_tab(
+                                    state,
+                                    hwnd,
+                                    pane_index,
+                                    vpath,
+                                    Some(file_name),
+                                );
+                            }
+                        }
+                        None => {
+                            let vpath = VirtualPath::from_physical(path);
+                            unsafe {
+                                PaneController::open_path_in_new_tab(
+                                    state, hwnd, pane_index, vpath, None,
+                                );
+                            }
+                        }
+                    }
+                }
+                unsafe { bring_to_front(hwnd) };
+            }
+            // 各アイテムのプロパティシートを開く（シェルの properties verb）。
+            IpcCommand::ShowItemProperties(paths) => {
+                for path in paths {
+                    FilePropertiesController::handle_show_path_properties(state, path, hwnd);
+                }
+                unsafe { bring_to_front(hwnd) };
+            }
+            // 引数なし二重起動: 既存ウィンドウを前面化するだけ。
+            IpcCommand::Activate => unsafe { bring_to_front(hwnd) },
+        }
+    }
+
+    /// 既存ウィンドウを前面化する。最小化されていれば復元してから最前面へ持ってくる。
+    ///
+    /// # Safety
+    /// Win32 のウィンドウ操作を行うため unsafe。
+    unsafe fn bring_to_front(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 
     None

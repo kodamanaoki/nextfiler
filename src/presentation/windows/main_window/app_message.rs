@@ -89,6 +89,10 @@ pub enum AppMessage {
     ApplyTheme,
     SettingsChanged,
     AuthDialogClosed,
+
+    /// 外部アプリ / コマンドライン / 二重起動からの要求（#487）。IPC 受信スレッド（背景）が
+    /// `post_app_message` で載せるほか、第 1 インスタンス自身の起動引数もこの経路で処理する。
+    IpcCommand(crate::infrastructure::single_instance::IpcCommand),
 }
 
 /// `AppMessage` を `Box` 化して `PostMessageW`（非同期）で UI スレッドへ送る。

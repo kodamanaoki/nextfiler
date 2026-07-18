@@ -641,6 +641,78 @@ impl PaneController {
         }
     }
 
+    /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
+    /// 全 Panel 通知 → レイアウト再計算までを 1 本にまとめる。`target_name` は
+    /// [`navigate_to_path`](Self::navigate_to_path) へそのまま渡され、`Some(name)` なら列挙完了後に
+    /// その項目を選択する（IPC の `ShowItems` で親を開いて対象を選択する用途）。
+    ///
+    /// キーボードの新規タブ（Ctrl+Insert）と IPC 起動（#487）の共通経路。
+    ///
+    /// # Safety
+    /// 新 ListView 生成時に Win32 のフォーカス設定を行うため unsafe。
+    pub unsafe fn open_path_in_new_tab(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+        target_name: Option<String>,
+    ) {
+        use crate::presentation::components::specs::ListViewOperation;
+        use crate::presentation::constants::id;
+        use crate::presentation::itemviews::item_list_view::ItemListView;
+
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+
+        // タブ生成 + 現アクティブ ListView を隠す。
+        let new_tab_index = pane.add_tab(path.clone());
+        if let Some(lv) = &pane.active_tab().list_view {
+            lv.set_visible(false);
+        }
+        pane.active_tab_index = new_tab_index;
+        let listview_id = if pane_index == 0 {
+            id::LIST_VIEW
+        } else {
+            id::LIST_VIEW_2
+        };
+
+        // 新タブ用の ListView を生成してアクティブ化する。
+        if let Ok(lv) = ItemListView::new(window, listview_id, &state.ui.theme_state.theme) {
+            let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
+            let pane = &mut state.ui.pane_manager.panes[pane_index];
+            pane.active_tab_mut().list_view = Some(boxed_lv);
+            if let Some(lv_ref) = &pane.active_tab().list_view {
+                lv_ref.set_visible(true);
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
+                        lv_ref.get_handle(),
+                    ));
+                }
+            }
+        }
+
+        // IPC / 新規タブでは開いたペインをアクティブにする。
+        state.ui.pane_manager.active_pane_index = pane_index;
+
+        // 指定パスへナビゲート（target_name があれば完了後に選択）。
+        Self::navigate_to_path(state, window, pane_index, path, target_name);
+
+        // 新タブのフォルダーへ監視を張り替え、全 Panel へ URL 変更を通知し、レイアウトを更新する。
+        Self::reattach_watcher(state, window, pane_index);
+        PanelHost::url_changed(state, window);
+        unsafe {
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+            crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
+                window,
+                state,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+        }
+    }
+
     /// 親フォルダーへの非同期ナビゲーション。元フォルダー名を `target_name` として完了時に
     /// フォーカスする。
     pub fn navigate_go_up(state: &mut WindowState, window: HWND, pane_index: usize) {

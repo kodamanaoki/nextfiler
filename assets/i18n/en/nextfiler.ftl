@@ -263,6 +263,10 @@ error-mutex-poison-history = History shared data (Mutex) is poisoned.
 error-mutex-poison-registered = Registered folder shared data (Mutex) is poisoned.
 error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poisoned.
 
+# Single-instance IPC forward failure dialog (#487)
+ipc-forward-failed-title = NextFiler
+ipc-forward-failed-message = Could not send the request to the running NextFiler instance.
+
 # SharePoint login error dialogs
 error-sp-login-title = SharePoint Login Error
 
