@@ -29,13 +29,19 @@ impl LayoutController {
             dark_mode::flush_menu_themes();
         }
 
-        // メインウィンドウのフレームへダークモードと Mica を適用（DWM）
+        // メインウィンドウのフレームへダークモードと Mica を適用（DWM）。帯（#822）へ
+        // Mica を透かすため、ヘッダー帯の高さぶんフレームを延長する。延長できたか（＝Mica
+        // 有効か）を保持し、帯スキップ・グラス描画の切替に使う。
         if !window.0.is_null() {
-            state
+            let header_height = crate::presentation::constants::layout::header_band_height(
+                state.ui.theme_state.theme.dpi,
+            );
+            let mica_active = state
                 .ui
                 .theme_state
                 .theme
-                .apply_window_frame_attributes(window);
+                .apply_window_frame_attributes(window, header_height);
+            state.ui.layout_state.header_mica_active = mica_active;
 
             // 親クライアント領域を明示的に無効化する。WM_PAINT の下地は refresh_colors() 後の
             // トークンを読むが、子コントロールの再描画では子に覆われていない親の隙間が
@@ -116,12 +122,16 @@ impl LayoutController {
             ab.apply_font(ui_font);
         }
 
+        // ヘッダー帯の Mica 延長可否（#822）。上のフレーム属性適用で確定済み。
+        let mica_active = state.ui.layout_state.header_mica_active;
+
         // Breadcrumb Bar（#676）
         // 自前描画なので配色もここで渡す。ライト/ダーク切替（WM_SETTINGCHANGE）と
         // DPI 変更（WM_DPICHANGED）の双方がこの経路を通り、再レイアウト＋再描画される。
         if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
             bc.apply_theme(&state.ui.theme_state.theme, ui_font);
             bc.set_dpi(state.ui.theme_state.theme.dpi);
+            bc.set_mica_active(mica_active);
         }
 
         // Command Bar (includes DriveBar)
@@ -132,6 +142,7 @@ impl LayoutController {
         let dpi = state.ui.theme_state.theme.dpi;
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
             tb.apply_theme(bar_colors, dpi, ui_font);
+            tb.set_mica_active(mica_active);
         }
     }
 

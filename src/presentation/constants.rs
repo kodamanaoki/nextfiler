@@ -9,6 +9,31 @@ pub mod layout {
     pub const TOOLBAR_HEIGHT: i32 = 40;
     pub const BOTTOM_MARGIN: i32 = 8;
     pub const STATUS_BAR_HEIGHT: i32 = 32;
+
+    // ヘッダー帯（アドレスバー行 + ツールバー行）の寸法。#674/#822 の Mica 帯化で、
+    // 帯の高さぶんフレームを延長する（`DwmExtendFrameIntoClientArea`）際にも使うため、
+    // レイアウト（`layout_header`）と延長量が唯一の式（`header_band_height`）を共有する。
+    /// アドレスバー行の内側トリム（枠を少し詰めて中身へ寄せる）。
+    pub const ADDRESS_BAR_INNER_TRIM: i32 = 6;
+    /// ツールバー行の内側トリム。
+    pub const TOOLBAR_INNER_TRIM: i32 = 4;
+    /// アドレスバー行とツールバー行の間の間隔。
+    pub const HEADER_ROW_GAP: i32 = 2;
+    /// 帯の下端余白。
+    pub const HEADER_BOTTOM_GAP: i32 = 2;
+
+    /// ヘッダー帯の総高さ（px, DPI 適用済み）。
+    ///
+    /// `layout_header` の Y 座標積み上げと同じ**項別スケール**で合算する。総和をまとめて
+    /// スケールすると項ごとの丸めと 1px ずれ、帯と本体の境目に継ぎ目が出るため避ける。
+    pub fn header_band_height(dpi: u32) -> i32 {
+        let s = |v: i32| (v * dpi as i32) / 96;
+        s(TOP_MARGIN)
+            + s(ADDRESS_BAR_HEIGHT - ADDRESS_BAR_INNER_TRIM)
+            + s(HEADER_ROW_GAP)
+            + s(TOOLBAR_HEIGHT - TOOLBAR_INNER_TRIM)
+            + s(HEADER_BOTTOM_GAP)
+    }
     pub const TAB_CONTROL_HEIGHT: i32 = 32;
     pub const SPLITTER_HIT_TEST_TOLERANCE: i32 = 5;
 
@@ -60,6 +85,25 @@ pub mod layout {
 
     // Tree View
     pub const MAX_PATH_BUFFER_SIZE: usize = windows::Win32::Foundation::MAX_PATH as usize;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn header_band_height_at_96dpi_sums_components() {
+            // 2 + (32-6) + 2 + (40-4) + 2 = 68
+            assert_eq!(header_band_height(96), 68);
+        }
+
+        #[test]
+        fn header_band_height_scales_with_dpi() {
+            // 200% は各項が正確に 2 倍になるため総和も 2 倍。
+            assert_eq!(header_band_height(192), 136);
+            // 150% は項別スケールの積み上げ: 3 + 39 + 3 + 54 + 3 = 102。
+            assert_eq!(header_band_height(144), 102);
+        }
+    }
 }
 
 pub mod id {

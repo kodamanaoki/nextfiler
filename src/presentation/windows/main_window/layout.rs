@@ -50,7 +50,24 @@ pub unsafe fn handle(
                 unsafe { (*state_ptr).ui.theme_state.theme.colors() }.solid_background_base
             };
             let brush = unsafe { CreateSolidBrush(bg) };
-            let _ = unsafe { FillRect(hdc, &ps.rcPaint, brush) };
+            // Mica 帯（#822）が有効なときは、上部ヘッダー帯（`header_band_height`）を塗らずに
+            // 延長フレームのグラス（Mica）を残す。子（パンくず／コマンドバー）はこの上へ
+            // アルファ付きで描く。非対応 OS では従来どおり全面を不透明で塗る。
+            let mut fill = ps.rcPaint;
+            if !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                if state.ui.layout_state.header_mica_active {
+                    let header = crate::presentation::constants::layout::header_band_height(
+                        state.ui.theme_state.theme.dpi,
+                    );
+                    if fill.top < header {
+                        fill.top = header;
+                    }
+                }
+            }
+            if fill.bottom > fill.top {
+                let _ = unsafe { FillRect(hdc, &fill, brush) };
+            }
             let _ = unsafe { DeleteObject(brush.into()) };
             let _ = unsafe { EndPaint(hwnd, &ps) };
             Some(LRESULT(0))

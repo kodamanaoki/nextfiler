@@ -8,6 +8,7 @@
 use super::state::{ButtonItem, ButtonLayout, CommandBarState};
 use crate::presentation::constants::layout::COMMAND_BAR_CORNER_RADIUS;
 use crate::presentation::gdiplus::AaCanvas;
+use crate::presentation::glass_buffer::GlassBuffer;
 use crate::presentation::theme::CommandBarColors;
 use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -17,6 +18,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
 
 /// WM_PAINT ハンドラ。ダブルバッファリングでバー全体を描画する。
+///
+/// Mica 帯（#822）が有効なときは 32bpp DIB（[`GlassBuffer`]）へ描き、背景を塗らずに
+/// Mica を透かす。アイコン（`DrawIconEx`）と角丸バックプレート（GDI+）はアルファを持つため
+/// グラス上でもそのまま載る。無効なときは従来どおり DDB＋不透明背景へフォールバックする。
 pub(crate) unsafe fn paint(window: HWND, state: &CommandBarState) -> LRESULT {
     unsafe {
         let mut client_rect = RECT::default();
@@ -27,28 +32,60 @@ pub(crate) unsafe fn paint(window: HWND, state: &CommandBarState) -> LRESULT {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(window, &mut ps);
 
+        // Mica 有効時は 32bpp DIB へ描いて Mica を透かす。DIB 生成に失敗、または非 Mica の
+        // ときは下の従来 DDB 描画へフォールバックする。
+        if state.mica_active
+            && let Some(buf) = GlassBuffer::begin(hdc, width, height)
+        {
+            paint_into(buf.hdc(), &client_rect, state, true);
+            buf.commit(hdc);
+            let _ = EndPaint(window, &ps);
+            return LRESULT(0);
+        }
+
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, width, height);
         let old_bmp = SelectObject(mem_dc, bmp.into());
+        paint_into(mem_dc, &client_rect, state, false);
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(window, &ps);
+        LRESULT(0)
+    }
+}
 
-        // 帯の地。親の WM_PAINT と同色のため、境目が見えないまま溶け込む。
-        let bg_brush = CreateSolidBrush(state.colors.bar_bg);
-        let _ = FillRect(mem_dc, &client_rect, bg_brush);
-        let _ = DeleteObject(bg_brush.into());
+/// バッファ DC（`hdc`）へバーの中身を描く。`glass` のときは背景を塗らず（Mica を残す）、
+/// 区切り線もアルファ付き（GDI+）で描く。
+unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &CommandBarState, glass: bool) {
+    unsafe {
+        if !glass {
+            // 帯の地。親の WM_PAINT と同色のため、境目が見えないまま溶け込む。
+            let bg_brush = CreateSolidBrush(state.colors.bar_bg);
+            let _ = FillRect(hdc, client_rect, bg_brush);
+            let _ = DeleteObject(bg_brush.into());
+        }
 
         // AaCanvas は WM_PAINT につき 1 枚（行ごとに作ると生成コストが乗る）。
-        let canvas = AaCanvas::new(mem_dc);
+        let canvas = AaCanvas::new(hdc);
 
         if let Some(sep) = state.separator {
-            let brush = CreateSolidBrush(state.colors.separator);
-            let _ = FillRect(mem_dc, &sep, brush);
-            let _ = DeleteObject(brush.into());
+            // グラス上ではアルファを持つ GDI+ で描く（GDI の FillRect はアルファ 0 で消える）。
+            match canvas.as_ref() {
+                Some(c) if glass => c.fill_round_rect(sep, 0, state.colors.separator),
+                _ => {
+                    let brush = CreateSolidBrush(state.colors.separator);
+                    let _ = FillRect(hdc, &sep, brush);
+                    let _ = DeleteObject(brush.into());
+                }
+            }
         }
 
         for (i, layout) in state.layouts.iter().enumerate() {
             if let Some(button) = state.button_at(i) {
                 draw_button(
-                    mem_dc,
+                    hdc,
                     canvas.as_ref(),
                     layout,
                     button,
@@ -60,14 +97,6 @@ pub(crate) unsafe fn paint(window: HWND, state: &CommandBarState) -> LRESULT {
                 );
             }
         }
-
-        drop(canvas);
-        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem_dc);
-        let _ = EndPaint(window, &ps);
-        LRESULT(0)
     }
 }
 

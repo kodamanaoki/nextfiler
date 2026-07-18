@@ -53,6 +53,9 @@ pub(crate) struct CommandBarState {
     pub(crate) context: CommandContext,
     pub(crate) colors: CommandBarColors,
     pub(crate) dpi: u32,
+    /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき帯背景を塗らずグラスを残し、
+    /// アイコン・バックプレートをアルファ付きで描く。false（非対応 OS）では従来どおり不透明。
+    pub(crate) mica_active: bool,
 }
 
 impl CommandBarState {

@@ -282,6 +282,15 @@ impl BreadcrumbBar {
         }
     }
 
+    /// ヘッダー帯の Mica 延長可否（#822）を反映する。true のとき背景をグラスにし、
+    /// テキストをアルファ付きで描く。`apply_theme_all` が延長結果から設定する。
+    pub fn set_mica_active(&mut self, active: bool) {
+        if self.state.mica_active != active {
+            self.state.mica_active = active;
+            self.invalidate_self();
+        }
+    }
+
     fn update_layout(&mut self) {
         self.recompute_layout();
         self.invalidate_self();
