@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// 設定スキーマの現行バージョン番号。
 ///
@@ -51,6 +52,41 @@ impl RegisteredFolder {
             seg.to_string()
         }
     }
+}
+
+/// フォルダー単位・グローバル既定のビュー設定（Dolphin `ViewProperties` 相当・#478）。
+///
+/// 各フィールドは `Option` で、未指定は上位のフォールバック（フォルダー個別 → グローバル既定
+/// → ハードコード既定）へ委ねる。これにより「ピクチャは大アイコン、ドキュメントは詳細」の
+/// ようなフォルダーごとの設定と、全体の既定値を同一スキーマで階層表現する。
+///
+/// 本Issue(#478)で実際に読み書きするのはソート（`sort_role` / `sort_descending`）のみ。
+/// 残りのフィールドは器として定義しておき、後続Issueが同じ保存経路へ配線する:
+/// `view_mode` → #535, `column_widths` → #834, `show_hidden` → #835, `visible_columns` → #836。
+///
+/// `sort_role` は application 層の `SortRole` と文字列で相互変換する（domain 層は application に
+/// 依存しないため、enum ではなく文字列で保持し、変換は `SortRole::as_config_str` /
+/// `SortRole::from_config_str` が担う）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct ViewProperties {
+    /// 表示モード（"details" / "grid" 等）。将来 #535 が使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_mode: Option<String>,
+    /// ソート基準（"name" / "size" / "modified" / "type"）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_role: Option<String>,
+    /// ソートが降順か。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_descending: Option<bool>,
+    /// 隠しファイルを表示するか。将来 #835 が使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_hidden: Option<bool>,
+    /// 表示する列。将来 #836 が使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_columns: Option<Vec<String>>,
+    /// 列名 → 幅(px)。将来 #834 が使用。BTreeMap でキー順を安定させ TOML 差分を抑える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_widths: Option<BTreeMap<String, i32>>,
 }
 
 /// `pinned_folders` を文字列配列（現行）と `{path=...}` テーブル配列（旧形式）の
@@ -115,6 +151,23 @@ pub struct AppConfig {
     /// `path` を取り出して文字列配列へ吸収する（開発途上で形式を変えたため後方互換）。
     #[serde(default, deserialize_with = "deserialize_pinned_folders")]
     pub pinned_folders: Option<Vec<String>>,
+    /// フォルダー単位のビュー設定（#478）。`VirtualPath` の正規 URL（`to_canonical_url()`）を
+    /// キーに、そのフォルダーで最後に使われたソート等を保持する。未登録フォルダーは
+    /// [`view_defaults`](Self::view_defaults) → ハードコード既定へフォールバックする。
+    /// `None`（キー未存在）はまだ 1 件も保存されていない状態。
+    ///
+    /// TOML ではパス文字列をクオートキーにしたテーブルになる
+    /// （`[folder_views."file://C:/..."]` の下に `sort_role` 等）。`#[serde(flatten)]` は
+    /// `toml::Value::try_into`（`ConfigRepository::load` の経路）でフィールドを取りこぼすため
+    /// 使わず、`BTreeMap<String, ViewProperties>` で「キー → ネストしたテーブル」として持つ
+    /// （BTreeMap によりキー順が安定し TOML 差分も抑えられる）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_views: Option<BTreeMap<String, ViewProperties>>,
+    /// ビュー設定のグローバル既定（#478）。フォルダー個別（[`folder_views`](Self::folder_views)）が
+    /// 未指定の項目を解決する一段目のフォールバック。ここも未指定ならハードコード既定
+    /// （ソートは Name 昇順）を使う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_defaults: Option<ViewProperties>,
     /// ZIP のエントリ名復号に使う Windows コードページ番号。
     ///
     /// ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディングを規定しておらず、
@@ -166,6 +219,45 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.enabled)
             .unwrap_or(false)
+    }
+
+    /// `canonical_url`（`VirtualPath::to_canonical_url()`）のフォルダー個別ビュー設定を返す（#478）。
+    /// 未登録なら `None`。
+    pub fn folder_view(&self, canonical_url: &str) -> Option<&ViewProperties> {
+        self.folder_views.as_ref()?.get(canonical_url)
+    }
+
+    /// ソートを階層フォールバックで解決する（#478）: フォルダー個別 → グローバル既定。
+    /// どちらにも `sort_role` が無ければ `None`（呼び出し側でハードコード既定を使う）。
+    /// `sort_role` と `sort_descending` は独立にフォールバックし、role のみ保存された古い
+    /// エントリでは descending は既定（昇順）になる。
+    ///
+    /// 返す `sort_role` は文字列（"name" 等）。呼び出し側（application/presentation 層）で
+    /// `SortRole::from_config_str` により enum へ変換する。
+    pub fn resolved_sort(&self, canonical_url: &str) -> Option<(String, bool)> {
+        let folder = self.folder_view(canonical_url);
+        let defaults = self.view_defaults.as_ref();
+        let role = folder
+            .and_then(|p| p.sort_role.clone())
+            .or_else(|| defaults.and_then(|p| p.sort_role.clone()))?;
+        let descending = folder
+            .and_then(|p| p.sort_descending)
+            .or_else(|| defaults.and_then(|p| p.sort_descending))
+            .unwrap_or(false);
+        Some((role, descending))
+    }
+
+    /// `canonical_url` のフォルダー個別ビュー設定へソート（`role`, `descending`）を upsert する（#478）。
+    /// 既存エントリがあればソート 2 フィールドのみ更新し、他フィールド（将来項目）は保持する。
+    /// 無ければ新規エントリを追加する。
+    pub fn set_folder_sort(&mut self, canonical_url: String, role: String, descending: bool) {
+        let entry = self
+            .folder_views
+            .get_or_insert_with(BTreeMap::new)
+            .entry(canonical_url)
+            .or_default();
+        entry.sort_role = Some(role);
+        entry.sort_descending = Some(descending);
     }
 }
 
@@ -691,6 +783,192 @@ label = "旧ラベル"
         let folder = roundtrip_single_folder(path);
         let vpath = VirtualPath::from_string(&folder.path);
         assert!(vpath.is_smb(), "UNC path should be recognized as SMB");
+    }
+
+    #[test]
+    fn test_view_properties_default_is_all_none() {
+        // 器の既定は全項目 None（＝すべて上位フォールバックに委ねる）。
+        let vp = ViewProperties::default();
+        assert_eq!(vp.view_mode, None);
+        assert_eq!(vp.sort_role, None);
+        assert_eq!(vp.sort_descending, None);
+        assert_eq!(vp.show_hidden, None);
+        assert_eq!(vp.visible_columns, None);
+        assert_eq!(vp.column_widths, None);
+    }
+
+    #[test]
+    fn test_folder_views_toml_shape() {
+        // folder_views はパス文字列をクオートキーにしたネストテーブルになる（flatten 不使用）。
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "file://C:/Users/foo/Pictures".to_string(),
+                ViewProperties {
+                    sort_role: Some("size".to_string()),
+                    sort_descending: Some(true),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        // クオートキーのテーブル見出し。
+        assert!(
+            toml_str.contains("[folder_views.\"file://C:/Users/foo/Pictures\"]"),
+            "folder_views はクオートキーのテーブルであるべき: {toml_str}"
+        );
+        assert!(toml_str.contains("sort_role = \"size\""), "{toml_str}");
+        assert!(toml_str.contains("sort_descending = true"), "{toml_str}");
+        // None 項目は skip_serializing_if で書き出されない。
+        assert!(!toml_str.contains("view_mode"), "{toml_str}");
+        assert!(!toml_str.contains("show_hidden"), "{toml_str}");
+    }
+
+    #[test]
+    fn test_folder_views_roundtrip() {
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([
+                (
+                    "file://C:/Users/foo/Pictures".to_string(),
+                    ViewProperties {
+                        sort_role: Some("size".to_string()),
+                        sort_descending: Some(true),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "gdrive://root".to_string(),
+                    ViewProperties {
+                        sort_role: Some("modified".to_string()),
+                        sort_descending: Some(false),
+                        column_widths: Some(BTreeMap::from([("name".to_string(), 300)])),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        let views = loaded.folder_views.expect("folder_views present");
+        assert_eq!(views.len(), 2);
+        let pics = views
+            .get("file://C:/Users/foo/Pictures")
+            .expect("pics entry");
+        assert_eq!(pics.sort_role, Some("size".to_string()));
+        assert_eq!(pics.sort_descending, Some(true));
+        let gd = views.get("gdrive://root").expect("gdrive entry");
+        assert_eq!(
+            gd.column_widths,
+            Some(BTreeMap::from([("name".to_string(), 300)]))
+        );
+    }
+
+    #[test]
+    fn test_resolved_sort_prefers_folder_over_defaults() {
+        // フォルダー個別があればグローバル既定より優先される。
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                sort_role: Some("name".to_string()),
+                sort_descending: Some(false),
+                ..Default::default()
+            }),
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("size".to_string()),
+                    sort_descending: Some(true),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_sort("C:\\pics"),
+            Some(("size".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn test_resolved_sort_falls_back_to_defaults() {
+        // フォルダー個別が無いパスはグローバル既定へフォールバック。
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                sort_role: Some("modified".to_string()),
+                sort_descending: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_sort("C:\\other"),
+            Some(("modified".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn test_resolved_sort_none_when_unset() {
+        // フォルダー個別もグローバル既定も無ければ None（呼び出し側でハードコード既定）。
+        let config = AppConfig::default();
+        assert_eq!(config.resolved_sort("C:\\any"), None);
+    }
+
+    #[test]
+    fn test_resolved_sort_descending_defaults_false_when_role_only() {
+        // role のみ保存された古いエントリでは descending は昇順（false）扱い。
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("type".to_string()),
+                    sort_descending: None,
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_sort("C:\\pics"),
+            Some(("type".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn test_set_folder_sort_inserts_new_entry() {
+        let mut config = AppConfig::default();
+        config.set_folder_sort("C:\\pics".to_string(), "size".to_string(), true);
+        let views = config.folder_views.as_ref().expect("inserted");
+        assert_eq!(views.len(), 1);
+        let entry = views.get("C:\\pics").expect("pics entry");
+        assert_eq!(entry.sort_role, Some("size".to_string()));
+        assert_eq!(entry.sort_descending, Some(true));
+    }
+
+    #[test]
+    fn test_set_folder_sort_updates_existing_and_preserves_other_fields() {
+        // 既存エントリはソートのみ更新し、将来項目（ここでは column_widths）を保持する。
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("name".to_string()),
+                    sort_descending: Some(false),
+                    column_widths: Some(BTreeMap::from([("name".to_string(), 250)])),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.set_folder_sort("C:\\pics".to_string(), "modified".to_string(), true);
+        let views = config.folder_views.as_ref().expect("present");
+        assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
+        let entry = views.get("C:\\pics").expect("pics entry");
+        assert_eq!(entry.sort_role, Some("modified".to_string()));
+        assert_eq!(entry.sort_descending, Some(true));
+        assert_eq!(
+            entry.column_widths,
+            Some(BTreeMap::from([("name".to_string(), 250)])),
+            "ソート以外の将来項目は保持される"
+        );
     }
 
     #[test]

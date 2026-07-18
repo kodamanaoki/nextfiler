@@ -32,6 +32,31 @@ pub enum SortRole {
     Type,
 }
 
+impl SortRole {
+    /// config 永続化（#478 `ViewProperties.sort_role`）用の安定な文字列表現。
+    /// enum のバリアント名変更に永続化フォーマットが引きずられないよう、明示的に対応づける。
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            SortRole::Name => "name",
+            SortRole::Size => "size",
+            SortRole::ModifiedTime => "modified",
+            SortRole::Type => "type",
+        }
+    }
+
+    /// config の文字列（[`as_config_str`](Self::as_config_str) の逆）から復元する。
+    /// 未知の文字列（将来削除されたロール等）は `None`。
+    pub fn from_config_str(s: &str) -> Option<SortRole> {
+        match s {
+            "name" => Some(SortRole::Name),
+            "size" => Some(SortRole::Size),
+            "modified" => Some(SortRole::ModifiedTime),
+            "type" => Some(SortRole::Type),
+            _ => None,
+        }
+    }
+}
+
 /// 1 アイテムの表示ロール一式。ビューはこれを受け取って 1 行（または 1 ノード）を描画する。
 ///
 /// 文字列フィールドはロケール依存の整形済みテキスト（`crate::fl!` 経由）。
@@ -806,6 +831,41 @@ mod tests {
             Some(UNIX_EPOCH + Duration::from_secs(mtime_secs)),
             0,
         )
+    }
+
+    #[test]
+    fn sort_role_config_str_roundtrips_all_variants() {
+        // #478: 全バリアントが as_config_str → from_config_str で往復すること。
+        for role in [
+            SortRole::Name,
+            SortRole::Size,
+            SortRole::ModifiedTime,
+            SortRole::Type,
+        ] {
+            let s = role.as_config_str();
+            assert_eq!(
+                SortRole::from_config_str(s),
+                Some(role),
+                "roundtrip failed for {role:?} (str={s})"
+            );
+        }
+    }
+
+    #[test]
+    fn sort_role_config_str_stable_values() {
+        // 永続化フォーマットの安定性を明示的に固定する（値を変えると既存 config が読めなくなる）。
+        assert_eq!(SortRole::Name.as_config_str(), "name");
+        assert_eq!(SortRole::Size.as_config_str(), "size");
+        assert_eq!(SortRole::ModifiedTime.as_config_str(), "modified");
+        assert_eq!(SortRole::Type.as_config_str(), "type");
+    }
+
+    #[test]
+    fn sort_role_from_config_str_unknown_is_none() {
+        assert_eq!(SortRole::from_config_str("bogus"), None);
+        assert_eq!(SortRole::from_config_str(""), None);
+        // 大文字小文字は区別する（保存側は必ず小文字を書く）。
+        assert_eq!(SortRole::from_config_str("Name"), None);
     }
 
     #[test]
