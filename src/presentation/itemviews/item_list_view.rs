@@ -23,7 +23,9 @@ use crate::presentation::components::specs::{
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::icon_helper;
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
-use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
+use crate::presentation::itemviews::layouter::{
+    Column, ColumnSpec, GridMetrics, LayoutMetrics, LayoutMode, Layouter, Rect,
+};
 use crate::presentation::itemviews::selection_manager::SelectionManager;
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
 use crate::presentation::windows::window_state::{FileOperationController, WindowState};
@@ -33,13 +35,15 @@ use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BACKGROUND_MODE, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, FillRgn, FrameRect, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT, PS_SOLID,
-    Polygon, Polyline, SRCCOPY, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BACKGROUND_MODE, BITMAP, BLENDFUNCTION, BeginPaint, BitBlt,
+    ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
+    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn,
+    FrameRect, GetObjectW, HBITMAP, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT, PS_SOLID,
+    Polygon, Polyline, SRCCOPY, STRETCH_HALFTONE, ScreenToClient, SelectClipRgn, SelectObject,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
+use windows::Win32::Graphics::Gdi::AlphaBlend;
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT, ImageList_Create, ImageList_Destroy,
     ImageList_GetIcon, ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme, WM_MOUSELEAVE,
@@ -110,6 +114,22 @@ const COL_TYPE_WIDTH: i32 = 120;
 const COL_MODIFIED_WIDTH: i32 = 152;
 /// 検索結果の「場所」列（#653）の幅（96 DPI 基準）。相対パスは名前より長くなりがちなため広め。
 const COL_LOCATION_WIDTH: i32 = 260;
+
+// ---- グリッド（大アイコン）表示のセル寸法（96 DPI 基準, #535）----
+/// グリッド 1 セルのサムネイル/大アイコン枠の一辺。#534 の生成要求サイズ
+/// （[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE) = 96）
+/// に合わせ、100% DPI で等倍描画になるようにする。
+const GRID_THUMB_SIZE: i32 = 96;
+/// グリッド 1 セルの幅。サムネイル枠の左右へ余白を取る。
+const GRID_CELL_WIDTH: i32 = 120;
+/// グリッド 1 セルの高さ（上余白＋サムネイル枠＋ラベル領域）。
+const GRID_CELL_HEIGHT: i32 = 148;
+/// サムネイル枠の上端の余白。
+const GRID_CELL_TOP_PADDING: i32 = 8;
+/// サムネイル枠とファイル名ラベルの間隔。
+const GRID_THUMB_LABEL_GAP: i32 = 4;
+/// ファイル名ラベル領域の高さ（2 行相当・末尾省略）。
+const GRID_LABEL_HEIGHT: i32 = 34;
 
 const CLASS_NAME: PCWSTR = w!("NextFilerItemListView");
 static CLASS_ONCE: Once = Once::new();
@@ -278,6 +298,9 @@ pub enum ViewMode {
     List,
     /// 階層ツリー（ヘッダー無し・名前 1 列・インデント＋展開トグル）。現行の左ペイン TreeView 相当。
     Tree,
+    /// グリッド（大アイコン/サムネイル）。ヘッダー無し・多列・セル下にファイル名（#535）。
+    /// `List` と同じコンテンツ（ディレクトリ内容）を別幾何で表示するコンテンツペイン用モード。
+    Grid,
 }
 
 // ============================================================
@@ -558,12 +581,47 @@ fn build_tree_metrics(dpi: u32) -> LayoutMetrics {
     }
 }
 
+/// グリッドモードの `LayoutMetrics`（#535）。ヘッダー無し・列無し。行高はセル高に一致させ、
+/// スクロール量算出（ホイール等）で行ベースのフォールバックが使われても破綻しないようにする。
+/// 実際のセル幾何は [`Layouter`] の [`GridMetrics`] が担う。
+fn build_grid_metrics(dpi: u32) -> LayoutMetrics {
+    let scale = |v: i32| v * dpi as i32 / 96;
+    LayoutMetrics {
+        row_height: scale(GRID_CELL_HEIGHT),
+        header_height: 0,
+        indent_per_level: 0,
+        columns: Vec::new(),
+    }
+}
+
+/// グリッドモードのセル寸法（#535）。スケール後のピクセル値。
+fn grid_metrics(dpi: u32) -> GridMetrics {
+    let scale = |v: i32| v * dpi as i32 / 96;
+    GridMetrics {
+        cell_width: scale(GRID_CELL_WIDTH),
+        cell_height: scale(GRID_CELL_HEIGHT),
+    }
+}
+
 /// モードに応じた列定義を作る。`show_location` は List モードで検索結果の「場所」列（#653）を
-/// 出すかどうか。Tree モードでは無視する（ヘッダー無し・名前 1 列）。
+/// 出すかどうか。Tree/Grid モードでは無視する（ヘッダー無し）。
 fn build_metrics_for(mode: ViewMode, dpi: u32, show_location: bool) -> LayoutMetrics {
     match mode {
         ViewMode::List => build_metrics(dpi, show_location),
         ViewMode::Tree => build_tree_metrics(dpi),
+        ViewMode::Grid => build_grid_metrics(dpi),
+    }
+}
+
+/// グリッドモードのとき、[`Layouter`] にグリッド幾何（モード・セル寸法・ビューポート幅）を反映する
+/// （#535）。List/Tree モードでは Detail 幾何に戻す。`WM_SIZE`・DPI 再適用・モード切替で呼ぶ。
+fn sync_grid_layout(state: &mut ViewState) {
+    if state.mode == ViewMode::Grid {
+        state.layouter.set_mode(LayoutMode::Grid);
+        state.layouter.set_grid_metrics(grid_metrics(state.dpi));
+        state.layouter.set_viewport_width(state.client_width);
+    } else {
+        state.layouter.set_mode(LayoutMode::Detail);
     }
 }
 
@@ -848,6 +906,8 @@ impl ItemListView {
         state.palette = Palette::from_tokens(theme.colors());
         // ツリーモードは名前列をクライアント幅へ追従させる（DPI 変更で列幅が変わるため）。
         sync_tree_column_width(state);
+        // グリッドモードはセル寸法・列数を新 DPI/幅で作り直す（#535）。
+        sync_grid_layout(state);
 
         if let Ok(font) = create_font(theme, dpi) {
             let old = std::mem::replace(&mut state.font, font);
@@ -857,6 +917,51 @@ impl ItemListView {
         }
 
         apply_window_dark_mode(self.handle, is_dark);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 現在の表示モード（#535）。ビュー未初期化なら `None`。
+    pub fn view_mode(&self) -> Option<ViewMode> {
+        unsafe { state_mut(self.handle) }.map(|s| s.mode)
+    }
+
+    /// コンテンツペインの表示モードを List ⇄ Grid で切り替える（#535）。
+    ///
+    /// Tree モード（左ペイン）は別種のビューのため対象外（呼ばれても無視）。件数・ビューポート高・
+    /// 選択・チェック・解決済みアイコン/サムネイルは保持し、スクロールは先頭へ戻す（幾何単位が
+    /// モード間で異なり px 位置の保存が無意味なため）。列定義・セル寸法を作り直し再描画する。
+    /// 生成ゲート（`thumbnails_enabled`）の ON/OFF と再投入は呼び出し側（PaneController）が行う。
+    pub fn set_view_mode(&self, mode: ViewMode) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // Tree は content ペインの List/Grid 切替の対象外。
+        if state.mode == ViewMode::Tree || mode == ViewMode::Tree || state.mode == mode {
+            return;
+        }
+        state.mode = mode;
+        // 「場所」列（#653）は List のみ。Grid では出さない。
+        let want_location = mode == ViewMode::List
+            && state.model.as_deref().is_some_and(|m| m.has_location());
+        state.show_location = want_location;
+
+        let count = state.model.as_deref().map_or(0, |m| m.count());
+        let metrics = build_metrics_for(mode, state.dpi, want_location);
+        let mut layouter = Layouter::new(metrics.clone());
+        layouter.set_item_count(count);
+        layouter.set_viewport_height(state.viewport_height);
+
+        state.headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        state.metrics = metrics;
+        state.layouter = layouter;
+        // グリッドなら幾何（モード・セル寸法・列数）を反映、List なら Detail へ戻す。
+        sync_grid_layout(state);
+
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
@@ -2330,6 +2435,8 @@ unsafe extern "system" fn dispatch(
                     state.layouter.set_viewport_height(height);
                     // ツリーモードは名前列をクライアント幅へ追従させる。
                     sync_tree_column_width(state);
+                    // グリッドモードは幅が変わると列数が変わるため反映する（#535）。
+                    sync_grid_layout(state);
                     update_scrollbar(hwnd, state);
                 }
                 // リサイズで可視範囲が変わる。スクロールではないので scrolling は触らない。
@@ -2346,7 +2453,13 @@ unsafe extern "system" fn dispatch(
             WM_MOUSEWHEEL => {
                 if let Some(state) = state_mut(hwnd) {
                     let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                    let row_h = state.metrics.row_height;
+                    // グリッドはセル高が大きく、そのまま notch あたり 3 セルだと速すぎるため、
+                    // 詳細表示の 1 行相当（スケール後 ROW_HEIGHT）を 1 ステップにする（#535）。
+                    let row_h = if state.mode == ViewMode::Grid {
+                        (ROW_HEIGHT * state.dpi as i32 / 96).max(1)
+                    } else {
+                        state.metrics.row_height
+                    };
                     let new_offset =
                         state.layouter.scroll_offset() + wheel_offset_delta(wheel_delta, row_h);
                     state.layouter.set_scroll_offset(new_offset);
@@ -2596,7 +2709,9 @@ unsafe extern "system" fn dispatch(
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
                     return LRESULT(0);
                 }
-                let is_list = state_mut(hwnd).is_some_and(|s| s.mode == ViewMode::List);
+                // コンテンツペイン（List/Grid, #535）のダブルクリックは活性化を親へ通知する。
+                let is_content = state_mut(hwnd)
+                    .is_some_and(|s| matches!(s.mode, ViewMode::List | ViewMode::Grid));
                 if let Some(state) = state_mut(hwnd) {
                     input::handle_dblclick(hwnd, state, x, y);
                 }
@@ -2604,8 +2719,8 @@ unsafe extern "system" fn dispatch(
                 notify_tree_expansion_changed_if_pending(hwnd);
                 notify_tree_select_if_changed(hwnd);
                 notify_viewport_changed(hwnd);
-                // List モードのダブルクリックは行の活性化（フォルダ進入・実行）を親へ通知する。
-                if is_list {
+                // List/Grid モードのダブルクリックは項目の活性化（フォルダ進入・実行）を親へ通知する。
+                if is_content {
                     notify_activated(hwnd);
                 }
                 LRESULT(0)

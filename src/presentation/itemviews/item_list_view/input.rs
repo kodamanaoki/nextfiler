@@ -48,7 +48,8 @@ pub(super) fn handle_click(
             let Some(model) = state.model.as_deref() else {
                 return;
             };
-            if click_in_checkbox(state, index, x, y) {
+            // グリッド（#535）はチェックボックスを持たない（セル全体がクリック対象）。
+            if state.mode == ViewMode::List && click_in_checkbox(state, index, x, y) {
                 ItemListController::on_checkbox_click(&mut state.selection, model, index)
             } else {
                 ItemListController::on_row_click(&mut state.selection, model, index, ctrl, shift)

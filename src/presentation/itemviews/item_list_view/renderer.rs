@@ -94,7 +94,7 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         let old_font = SelectObject(mem_dc, state.font.into());
         SetBkMode(mem_dc, BACKGROUND_MODE(TRANSPARENT.0));
 
-        // ヘッダーを先に描く（ツリーモードはヘッダー無しなので省略）。
+        // ヘッダーを先に描く（ツリー/グリッドはヘッダー無しなので省略）。
         if state.metrics.header_height > 0 {
             draw_header(mem_dc, state, width);
         }
@@ -104,7 +104,12 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         let has_focus = GetFocus() == hwnd;
         let header_h = state.metrics.header_height;
         IntersectClipRect(mem_dc, 0, header_h, width, height);
-        draw_rows(mem_dc, state, has_focus);
+        // グリッド（#535）は多列セル描画へ分岐。それ以外は行ベース描画。
+        if state.mode == ViewMode::Grid {
+            draw_grid(mem_dc, state, has_focus);
+        } else {
+            draw_rows(mem_dc, state, has_focus);
+        }
         SelectClipRgn(mem_dc, None);
 
         // 内部 D&D（#587）のドロップ先ハイライト（行枠 / ビュー外周枠）。
@@ -480,6 +485,251 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                 x += spec.width;
             }
         }
+    }
+}
+
+// ============================================================
+// グリッド（大アイコン/サムネイル）描画（#535）
+// ============================================================
+
+/// グリッドモードの描画本体。可視セルの選択背景・サムネイル/大アイコン・ファイル名ラベルを描く。
+fn draw_grid(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
+    let Some(model) = state.model.as_deref() else {
+        return;
+    };
+    let (first, last) = state.layouter.visible_range();
+
+    // パス 1: GDI+ で選択/hover/フォーカスのバックプレートを描き切る（GDI と混ぜられない）。
+    draw_grid_backplates(hdc, state, has_focus, first, last);
+
+    // パス 2: 以降は GDI。サムネイル/大アイコンとラベル。
+    for index in first..last {
+        let Some(cell) = state.layouter.cell_rect(index) else {
+            continue;
+        };
+        let Some(roles) = model.data(index) else {
+            continue;
+        };
+        draw_grid_cell(hdc, state, index, &roles, cell);
+    }
+}
+
+/// グリッドセルの選択/hover/フォーカスのバックプレート（角丸）を全可視セル分描く。
+/// リスト（コンテンツペイン）と同じ配色を使う。
+fn draw_grid_backplates(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    has_focus: bool,
+    first: usize,
+    last: usize,
+) {
+    let sel_bg = if has_focus {
+        state.palette.sel_bg
+    } else {
+        state.palette.sel_bg_inactive
+    };
+    let sel_hover_bg = if has_focus {
+        state.palette.sel_hover_bg
+    } else {
+        state.palette.sel_hover_bg_inactive
+    };
+    let hover_bg = state.palette.hover_bg;
+    let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
+    let radius = scale(BACKPLATE_RADIUS);
+    let inset = scale(BACKPLATE_INSET);
+
+    unsafe {
+        let canvas = AaCanvas::new(hdc);
+        let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
+        let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
+
+        for index in first..last {
+            let Some(cell) = state.layouter.cell_rect(index) else {
+                continue;
+            };
+            let selected = state.selection.is_selected(index);
+            let hovered = !state.dragging && state.hot_index == Some(index);
+            // セル全体から左右上下へインセットした角丸矩形を選択面にする。
+            let bg = RECT {
+                left: cell.x + inset,
+                top: cell.y + inset,
+                right: cell.x + cell.width - inset,
+                bottom: cell.y + cell.height - inset,
+            };
+            let fill = match (selected, hovered) {
+                (true, true) => Some(sel_hover_bg),
+                (true, false) => Some(sel_bg),
+                (false, true) => Some(hover_bg),
+                (false, false) => None,
+            };
+            if let Some(color) = fill {
+                fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
+            }
+            // アクティブ選択はアクセント 1px 枠（Explorer 準拠, #731 と同じ合成）。
+            if selected && has_focus {
+                frame_backplate(
+                    hdc,
+                    canvas.as_ref(),
+                    bg,
+                    radius,
+                    state.palette.sel_stroke,
+                    sel_stroke_brush,
+                );
+            }
+            // キーボードフォーカスセルの実線枠。
+            if has_focus && state.selection.current() == Some(index) {
+                frame_backplate(
+                    hdc,
+                    canvas.as_ref(),
+                    bg,
+                    radius,
+                    state.palette.focus_stroke,
+                    focus_brush,
+                );
+            }
+        }
+
+        let _ = DeleteObject(sel_stroke_brush.into());
+        let _ = DeleteObject(focus_brush.into());
+    }
+}
+
+/// 1 セル分のサムネイル/大アイコンとファイル名ラベルを描く。
+fn draw_grid_cell(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    index: usize,
+    roles: &crate::application::item_model::ItemRoles,
+    cell: Rect,
+) {
+    let scale = |v: i32| v * state.dpi as i32 / 96;
+    let thumb = scale(GRID_THUMB_SIZE);
+    let top_pad = scale(GRID_CELL_TOP_PADDING);
+    let gap = scale(GRID_THUMB_LABEL_GAP);
+    let label_h = scale(GRID_LABEL_HEIGHT);
+    let pad = scale(CELL_PADDING);
+
+    // サムネイル/アイコン枠（セル内で水平中央・上寄せ）。
+    let box_x = cell.x + (cell.width - thumb) / 2;
+    let box_y = cell.y + top_pad;
+
+    // 安定 ID キーでビュー側 LRU からサムネイル HBITMAP を引く（描画は LRU 順を変えない peek）。
+    let stable_id = state.model.as_deref().and_then(|m| m.stable_id(index));
+    let thumb_raw = stable_id.and_then(|sid| state.thumbnails.peek_raw(sid));
+
+    if let Some(raw) = thumb_raw {
+        blit_thumbnail(hdc, raw, box_x, box_y, thumb, thumb);
+    } else {
+        // 未解決: 大アイコン（システム/カスタムイメージリスト）を枠へスケール描画する。
+        draw_grid_placeholder_icon(hdc, state, index, roles, box_x, box_y, thumb);
+    }
+
+    // ファイル名ラベル（セル下部・中央寄せ・2 行折り返し・末尾省略）。
+    let label_rect = RECT {
+        left: cell.x + pad,
+        top: box_y + thumb + gap,
+        right: cell.x + cell.width - pad,
+        bottom: box_y + thumb + gap + label_h,
+    };
+    unsafe {
+        SetTextColor(hdc, state.palette.text);
+        let mut buf: Vec<u16> = roles.name.encode_utf16().collect();
+        let mut r = label_rect;
+        DrawTextW(
+            hdc,
+            &mut buf,
+            &mut r,
+            DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+}
+
+/// サムネイル未解決時のプレースホルダとして、大アイコンを枠へスケール描画する（#535）。
+/// 解決済み override（安定 ID キー）を優先し、無ければモデルの仮アイコンを使う。
+fn draw_grid_placeholder_icon(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    index: usize,
+    roles: &crate::application::item_model::ItemRoles,
+    box_x: i32,
+    box_y: i32,
+    thumb: i32,
+) {
+    unsafe {
+        let icon_key = state.model.as_deref().and_then(|m| m.stable_id(index));
+        let icon_index = match icon_key {
+            Some(k) => effective_icon(&state.icon_overrides, k, roles.icon_index),
+            None => roles.icon_index,
+        };
+        let icon = if icon_index >= CUSTOM_ICON_BASE {
+            match state.custom_image_list {
+                Some(list) => {
+                    ImageList_GetIcon(list, icon_index - CUSTOM_ICON_BASE, ILD_TRANSPARENT)
+                }
+                None => HICON::default(),
+            }
+        } else {
+            ImageList_GetIcon(state.image_list, icon_index, ILD_TRANSPARENT)
+        };
+        if !icon.is_invalid() {
+            // 小アイコン（16px 相当）を大枠へ拡大すると粗いが、実サムネイル解決までの一時表示。
+            // 枠より小さめ（枠の 2/3）に中央配置して「アイコンらしさ」を残す。
+            let draw = (thumb * 2 / 3).max(1);
+            let dx = box_x + (thumb - draw) / 2;
+            let dy = box_y + (thumb - draw) / 2;
+            let _ = DrawIconEx(hdc, dx, dy, icon, draw, draw, 0, None, DI_NORMAL);
+            let _ = DestroyIcon(icon);
+        }
+    }
+}
+
+/// サムネイル `HBITMAP`（生ハンドル値）を枠 `(bx, by, bw, bh)` へアスペクト比維持で中央描画する。
+/// 32bpp は事前乗算アルファとして `AlphaBlend`、それ以外は `StretchBlt`（HALFTONE）で拡縮する。
+fn blit_thumbnail(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    raw: isize,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+) {
+    unsafe {
+        let hbmp = HBITMAP(raw as *mut core::ffi::c_void);
+        let mut bm = BITMAP::default();
+        if GetObjectW(
+            hbmp.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        ) == 0
+            || bm.bmWidth <= 0
+            || bm.bmHeight <= 0
+        {
+            return;
+        }
+        let (sw, sh) = (bm.bmWidth, bm.bmHeight);
+        // アスペクト比を保って枠に収める（拡大は等倍まで＝アイコンを無理に引き伸ばさない）。
+        let scale = f32::min(bw as f32 / sw as f32, bh as f32 / sh as f32).min(1.0);
+        let dw = ((sw as f32 * scale).round() as i32).max(1);
+        let dh = ((sh as f32 * scale).round() as i32).max(1);
+        let dx = bx + (bw - dw) / 2;
+        let dy = by + (bh - dh) / 2;
+
+        let mem = CreateCompatibleDC(Some(hdc));
+        let old = SelectObject(mem, hbmp.into());
+        if bm.bmBitsPixel == 32 {
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = AlphaBlend(hdc, dx, dy, dw, dh, mem, 0, 0, sw, sh, blend);
+        } else {
+            SetStretchBltMode(hdc, STRETCH_HALFTONE);
+            let _ = StretchBlt(hdc, dx, dy, dw, dh, Some(mem), 0, 0, sw, sh, SRCCOPY);
+        }
+        SelectObject(mem, old);
+        let _ = DeleteDC(mem);
     }
 }
 

@@ -347,7 +347,8 @@ pub(super) fn pack_point(x: i32, y: i32) -> isize {
 /// `View`（現在ディレクトリ）。Tree はノード行→`Row`、ノード外→`None`。
 fn compute_drop_highlight(state: &ViewState, x: i32, y: i32) -> DropHighlight {
     match state.mode {
-        ViewMode::List => match list_folder_index_at(state, x, y) {
+        // List/Grid（#535）はコンテンツペイン。フォルダ→Row、ファイル/余白→View（現在ディレクトリ）。
+        ViewMode::List | ViewMode::Grid => match list_folder_index_at(state, x, y) {
             Some(i) => DropHighlight::Row(i),
             None => DropHighlight::View,
         },
@@ -358,9 +359,9 @@ fn compute_drop_highlight(state: &ViewState, x: i32, y: i32) -> DropHighlight {
     }
 }
 
-/// List のクライアント座標 `(x, y)` がフォルダ行なら表示インデックス（`..` 除外）。
+/// List/Grid のクライアント座標 `(x, y)` がフォルダ項目なら表示インデックス（`..` 除外, #535）。
 pub(super) fn list_folder_index_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
-    if state.mode != ViewMode::List {
+    if !matches!(state.mode, ViewMode::List | ViewMode::Grid) {
         return None;
     }
     let index = state.layouter.hit_test(x, y)?;
