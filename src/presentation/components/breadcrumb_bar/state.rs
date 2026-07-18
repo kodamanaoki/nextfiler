@@ -50,6 +50,10 @@ pub(crate) struct BreadcrumbState {
     pub tracking_mouse: bool,
     /// 直近のクライアント幅。レイアウト計算に使う。
     pub client_width: i32,
+    /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき背景を塗らずグラスを残し、
+    /// テキストをアルファ付き（`DrawThemeTextEx`）で描く。false（非対応 OS）では従来どおり
+    /// 不透明背景＋通常テキスト。
+    pub mica_active: bool,
 }
 
 impl BreadcrumbState {
@@ -65,6 +69,7 @@ impl BreadcrumbState {
             colors: BreadcrumbColors::default(),
             tracking_mouse: false,
             client_width: 0,
+            mica_active: false,
         }
     }
 }

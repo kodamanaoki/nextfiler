@@ -307,14 +307,20 @@ impl Theme {
     /// ではなく通常の Mica を使う。
     ///
     /// なお Mica が出るのはフレーム領域だけで、クライアント領域へ透かすには
-    /// `DwmExtendFrameIntoClientArea` によるフレーム延長と、その領域を GDI で塗らない
-    /// 描画側の対応が要る。ヘッダー帯（アドレスバー／ツールバー）は現状 GDI の子コントロールが
-    /// ほぼ全面を覆うため、そこへの適用は #676 / #677 で自前描画へ移った後に行う。
-    pub fn apply_window_frame_attributes(&self, hwnd: HWND) {
+    /// `DwmExtendFrameIntoClientArea` によるフレーム延長（`header_height` ぶん）と、
+    /// その領域を GDI で塗らない描画側の対応が要る（#822）。ヘッダー帯の子（パンくず／
+    /// コマンドバー）は #676 / #677 で自前描画へ移ったため、延長領域のグラス面へ
+    /// アルファ付きで描き直せる（背景はアルファ 0＝Mica、文字・アイコンはアルファ 255）。
+    ///
+    /// 戻り値は Mica（システムバックドロップ）が受理されフレームを延長したか。呼び出し元は
+    /// これを保持し、親 WM_PAINT の帯スキップや子 renderer のグラス描画切替に使う。非対応 OS
+    /// （属性が未知で `DwmSetWindowAttribute` が失敗）では延長せず、従来の不透明帯へフォールバックする。
+    pub fn apply_window_frame_attributes(&self, hwnd: HWND, header_height: i32) -> bool {
         use windows::Win32::Graphics::Dwm::{
             DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DwmSetWindowAttribute,
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         };
+        use windows::Win32::UI::Controls::MARGINS;
 
         let is_dark = self.get_current_mode() == ThemeMode::Dark;
         let dark: u32 = if is_dark { 1 } else { 0 };
@@ -327,12 +333,28 @@ impl Theme {
             );
 
             let backdrop = DWMSBT_MAINWINDOW;
-            let _ = DwmSetWindowAttribute(
+            // Mica の受理可否をそのまま帯延長の可否に使う。DWMWA_SYSTEMBACKDROP_TYPE は
+            // Windows 11 22000+ でのみ既知の属性で、それ以前では E_INVALIDARG を返す。
+            let backdrop_ok = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
                 &backdrop as *const _ as *const std::ffi::c_void,
                 std::mem::size_of_val(&backdrop) as u32,
-            );
+            )
+            .is_ok();
+
+            // Mica が有効なときだけ帯高さぶんフレームを上へ延長する。無効なら延長量 0
+            // （＝クライアント全面が通常描画）に戻し、従来の不透明帯を保つ。
+            let top = if backdrop_ok { header_height.max(0) } else { 0 };
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: top,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+            backdrop_ok
         }
     }
 

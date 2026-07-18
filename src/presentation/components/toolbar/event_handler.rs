@@ -337,6 +337,7 @@ mod tests {
             context: Default::default(),
             colors: CommandBarColors::default(),
             dpi: 96,
+            mica_active: false,
         }
     }
 

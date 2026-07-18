@@ -409,4 +409,7 @@ pub trait ToolbarOperation {
     fn set_command_context(&mut self, context: CommandContext);
     /// 「…」オーバーフローに載せるコマンドを `(IDM_*, 有効)` の並びで返す。
     fn overflow_items(&self) -> Vec<(usize, bool)>;
+    /// ヘッダー帯の Mica 延長可否（#822）を反映する。true のとき帯背景をグラスにし、
+    /// アイコン・DriveBar 裏当てをアルファ付きで描く。既定は何もしない（テストモック用）。
+    fn set_mica_active(&mut self, _active: bool) {}
 }

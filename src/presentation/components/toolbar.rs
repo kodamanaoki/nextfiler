@@ -94,6 +94,7 @@ impl Toolbar {
             context: CommandContext::default(),
             colors,
             dpi: 96,
+            mica_active: false,
         });
 
         unsafe {
@@ -455,6 +456,13 @@ impl super::specs::ToolbarOperation for Toolbar {
     fn overflow_items(&self) -> Vec<(usize, bool)> {
         self.overflow_items()
     }
+
+    fn set_mica_active(&mut self, active: bool) {
+        if self.state.mica_active != active {
+            self.state.mica_active = active;
+            self.invalidate();
+        }
+    }
 }
 
 impl Drop for Toolbar {
@@ -521,6 +529,7 @@ mod tests {
                 context: CommandContext::default(),
                 colors: CommandBarColors::default(),
                 dpi,
+                mica_active: false,
             }),
         }
     }

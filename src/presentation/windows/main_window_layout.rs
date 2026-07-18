@@ -33,18 +33,19 @@ impl MainWindowLayout {
         let top_margin = theme.scale(layout::TOP_MARGIN);
         let side_margin = theme.scale(layout::SIDE_MARGIN);
 
-        // 基準となる各パーツの「実効的な高さ」を定義
-        let ab_height = theme.scale(layout::ADDRESS_BAR_HEIGHT - 6); // 枠を少し詰め、中身に寄せる
-        let tb_height = theme.scale(layout::TOOLBAR_HEIGHT - 4); // 同上の調整
+        // 基準となる各パーツの「実効的な高さ」を定義。定数と合算式は Mica のフレーム延長
+        // （#822）と共有するため `constants::layout` に集約している。
+        let ab_height = theme.scale(layout::ADDRESS_BAR_HEIGHT - layout::ADDRESS_BAR_INNER_TRIM);
+        let tb_height = theme.scale(layout::TOOLBAR_HEIGHT - layout::TOOLBAR_INNER_TRIM);
 
-        let bridge_gap = theme.scale(2); // 4px -> 2px に削減
-        let bottom_gap = theme.scale(2); // layout::BOTTOM_MARGIN -> 固定 2px に削減
+        let bridge_gap = theme.scale(layout::HEADER_ROW_GAP);
 
         // 各コンポーネントのY座標を順番に確定（累積誤差を防ぐ）
         let ab_y = top_margin;
         let tb_y = ab_y + ab_height + bridge_gap;
 
-        let total_header_height = tb_y + tb_height + bottom_gap;
+        // 帯の総高さは `header_band_height` と一致する（項別スケールの積み上げ）。
+        let total_header_height = layout::header_band_height(theme.dpi);
 
         // 1. Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
