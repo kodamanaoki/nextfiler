@@ -218,7 +218,8 @@ fn handle_tree_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
         tree_expand_or_child(hwnd, state);
     } else if vk == VK_HOME.0 {
         // ツリーでは Home は先頭ノードへ（List の全チェックトグルとは異なる）。
-        let outcome = ItemListController::on_nav(&mut state.selection, NavKey::Home, false, page, 1);
+        let outcome =
+            ItemListController::on_nav(&mut state.selection, NavKey::Home, false, page, 1);
         apply_outcome(hwnd, state, outcome);
     } else if let Some(nav) = nav_from_vk(vk, false) {
         // ツリーは単独選択・単一列のため Shift 拡張・列数刻みは使わない。

@@ -34,6 +34,7 @@ use std::path::PathBuf;
 use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::AlphaBlend;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BACKGROUND_MODE, BITMAP, BLENDFUNCTION, BeginPaint, BitBlt,
     ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
@@ -43,7 +44,6 @@ use windows::Win32::Graphics::Gdi::{
     Polygon, Polyline, SRCCOPY, STRETCH_HALFTONE, ScreenToClient, SelectClipRgn, SelectObject,
     SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
-use windows::Win32::Graphics::Gdi::AlphaBlend;
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT, ImageList_Create, ImageList_Destroy,
     ImageList_GetIcon, ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme, WM_MOUSELEAVE,
@@ -942,8 +942,8 @@ impl ItemListView {
         }
         state.mode = mode;
         // 「場所」列（#653）は List のみ。Grid では出さない。
-        let want_location = mode == ViewMode::List
-            && state.model.as_deref().is_some_and(|m| m.has_location());
+        let want_location =
+            mode == ViewMode::List && state.model.as_deref().is_some_and(|m| m.has_location());
         state.show_location = want_location;
 
         let count = state.model.as_deref().map_or(0, |m| m.count());

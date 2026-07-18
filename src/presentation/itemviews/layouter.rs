@@ -763,7 +763,15 @@ mod tests {
         assert_eq!(l.cell_rect(1).unwrap().x, 100);
         assert_eq!(l.cell_rect(1).unwrap().y, 0);
         // index 3: 3 列なので次のセル行の先頭列。
-        assert_eq!(l.cell_rect(3).unwrap(), Rect { x: 0, y: 120, width: 100, height: 120 });
+        assert_eq!(
+            l.cell_rect(3).unwrap(),
+            Rect {
+                x: 0,
+                y: 120,
+                width: 100,
+                height: 120
+            }
+        );
         // 範囲外。
         assert!(l.cell_rect(10).is_none());
     }
