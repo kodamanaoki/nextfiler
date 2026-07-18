@@ -21,6 +21,8 @@ pub const IDM_EDIT_UNDO: usize = 129;
 pub const IDM_EDIT_REDO: usize = 130;
 pub const IDM_VIEW_REFRESH: usize = 131;
 pub const IDM_VIEW_TREE: usize = 132;
+/// コンテンツペインを詳細/グリッド（大アイコン）表示でトグルする（#535）。
+pub const IDM_VIEW_GRID: usize = 135;
 /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
 /// メニューバーには載せない（Backspace と重複するため）。
 pub const IDM_NAV_UP: usize = 134;
@@ -109,7 +111,8 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         let mut view_menu = MenuBuilder::new_popup()?;
         view_menu = view_menu
             .add_item(IDM_VIEW_REFRESH, &crate::fl!("menu-view-refresh"))
-            .add_item(IDM_VIEW_TREE, &crate::fl!("menu-view-tree"));
+            .add_item(IDM_VIEW_TREE, &crate::fl!("menu-view-tree"))
+            .add_item(IDM_VIEW_GRID, &crate::fl!("menu-view-grid"));
         builder = builder.add_submenu(view_menu, &crate::fl!("menu-view"));
 
         // 5. Tools (ツール)

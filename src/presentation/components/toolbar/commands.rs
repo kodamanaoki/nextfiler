@@ -66,6 +66,12 @@ pub const OVERFLOW: &[CommandSpec] = &[
         accel_key: Some("accel-nav-up"),
     },
     CommandSpec {
+        id: menu::IDM_VIEW_GRID,
+        glyph: glyph::GRID,
+        name_key: "cmd-view-grid",
+        accel_key: None,
+    },
+    CommandSpec {
         id: menu::IDM_EDIT_SELECT_ALL,
         glyph: glyph::MORE,
         name_key: "cmd-edit-select-all",
@@ -133,6 +139,8 @@ pub fn is_enabled(id: usize, ctx: &CommandContext) -> bool {
         menu::IDM_DIR_NEW => ctx.writable,
         menu::IDM_NAV_UP => ctx.has_parent,
         menu::IDM_EDIT_SELECT_ALL => ctx.has_items,
+        // 表示モードのトグル（#535）は選択・件数に依らず常に有効（空フォルダーでも切替可能）。
+        menu::IDM_VIEW_GRID => true,
         // 未知の ID は無効にせず素通しする（判定漏れでボタンが死ぬより、押して no-op のほうが安全）。
         _ => true,
     }
@@ -224,15 +232,26 @@ mod tests {
     }
 
     #[test]
-    fn empty_context_disables_every_defined_command() {
+    fn empty_context_disables_every_context_dependent_command() {
+        // 表示モードのトグル（#535）は状態に依らず常時有効なので対象外。それ以外の
+        // 対象/件数/書込/親フォルダー依存コマンドは、空コンテキストではすべて無効になる。
         let ctx = CommandContext::default();
         for spec in PRIMARY.iter().chain(OVERFLOW.iter()) {
+            if spec.id == menu::IDM_VIEW_GRID {
+                continue;
+            }
             assert!(
                 !is_enabled(spec.id, &ctx),
                 "{} should be disabled on an empty context",
                 spec.name_key
             );
         }
+    }
+
+    #[test]
+    fn view_grid_toggle_is_always_enabled() {
+        // 空フォルダー（コンテキスト空）でもグリッド/詳細の切替は可能。
+        assert!(is_enabled(menu::IDM_VIEW_GRID, &CommandContext::default()));
     }
 
     #[test]

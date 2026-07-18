@@ -38,6 +38,13 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_VIEW_GRID {
+            // アクティブコンテンツペインを詳細 ⇄ グリッド（大アイコン）でトグルし、サムネイル
+            // 生成ゲートを連動させる（#535）。
+            PaneController::toggle_content_view_mode(state);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_VIEW_TREE {
             state.ui.layout_state.show_tree_view = !state.ui.layout_state.show_tree_view;
             use crate::presentation::windows::main_window_layout::MainWindowLayout;

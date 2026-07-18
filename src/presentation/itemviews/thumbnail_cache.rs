@@ -61,6 +61,14 @@ impl ThumbnailCache {
         Some(raw)
     }
 
+    /// `source_id` の生の `HBITMAP` ハンドル値を **LRU 順を変えずに** 参照する（#535）。描画は
+    /// 可視範囲を毎フレーム引くため、描画のたびに touch すると使用順が描画順に支配され真の LRU で
+    /// なくなる。描画（`WM_PAINT`）からはこちらを使い、実利用点（生成直後の格納等）でのみ
+    /// [`Self::get_raw`] で touch する。
+    pub fn peek_raw(&self, source_id: usize) -> Option<isize> {
+        self.entries.get(&source_id).map(|t| t.hbitmap())
+    }
+
     /// 参照済みキーを使用順の末尾（最新）へ移動する。
     fn touch(&mut self, source_id: usize) {
         self.order.retain(|&k| k != source_id);

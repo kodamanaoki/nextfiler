@@ -18,6 +18,10 @@ pub enum NavKey {
     Up,
     /// ↓。
     Down,
+    /// ←（グリッドで前の項目, #535）。
+    Left,
+    /// →（グリッドで次の項目, #535）。
+    Right,
     /// Home（先頭へ）。
     Home,
     /// End（末尾へ）。
@@ -136,12 +140,16 @@ impl ItemListController {
 
     /// 矢印・Home・End・PageUp/Down によるフォーカス移動。
     ///
-    /// `page_rows` は 1 ページ分の行数（PageUp/Down 用）。`shift` 併用で範囲を広げる。
+    /// `page_rows` は 1 ページ分の（セル）行数（PageUp/Down 用）。`columns` は 1 行あたりの項目数で、
+    /// 行ベース（details/tree）は 1、グリッド（#535）は列数を渡す。上下は `columns` 刻み、左右は 1
+    /// 刻みで移動する（`columns == 1` の行ベースでは上下＝±1 で従来と一致し、左右は使わない）。
+    /// `shift` 併用で範囲を広げる。
     pub fn on_nav(
         sel: &mut SelectionManager,
         key: NavKey,
         shift: bool,
         page_rows: usize,
+        columns: usize,
     ) -> InputOutcome {
         let count = sel.count();
         if count == 0 {
@@ -149,15 +157,18 @@ impl ItemListController {
         }
         let last = count - 1;
         let page = page_rows.max(1);
+        let cols = columns.max(1);
         // フォーカス未確定（empty クリック後など）からの最初の方向キーは先頭/末尾へ向かう。
         // 相対移動キーは「先頭の手前」を起点とみなし row 0 を選ぶ（現行ネイティブ LV と同じ）。
         let target = match key {
             NavKey::Home => 0,
             NavKey::End => last,
-            NavKey::Up => sel.current().map_or(0, |c| c.saturating_sub(1)),
-            NavKey::Down => sel.current().map_or(0, |c| (c + 1).min(last)),
-            NavKey::PageUp => sel.current().map_or(0, |c| c.saturating_sub(page)),
-            NavKey::PageDown => sel.current().map_or(0, |c| (c + page).min(last)),
+            NavKey::Up => sel.current().map_or(0, |c| c.saturating_sub(cols)),
+            NavKey::Down => sel.current().map_or(0, |c| (c + cols).min(last)),
+            NavKey::Left => sel.current().map_or(0, |c| c.saturating_sub(1)),
+            NavKey::Right => sel.current().map_or(0, |c| (c + 1).min(last)),
+            NavKey::PageUp => sel.current().map_or(0, |c| c.saturating_sub(page * cols)),
+            NavKey::PageDown => sel.current().map_or(0, |c| (c + page * cols).min(last)),
         };
         sel.move_to(target, shift);
         InputOutcome::changed(target)
@@ -403,20 +414,20 @@ mod tests {
     fn nav_moves_focus_and_clamps() {
         let (mut sel, _m) = setup(5);
         sel.select_single(0);
-        let out = ItemListController::on_nav(&mut sel, NavKey::Down, false, 3);
+        let out = ItemListController::on_nav(&mut sel, NavKey::Down, false, 3, 1);
         assert_eq!(sel.current(), Some(1));
         assert_eq!(out.ensure_visible, Some(1));
         // End → 末尾。
-        ItemListController::on_nav(&mut sel, NavKey::End, false, 3);
+        ItemListController::on_nav(&mut sel, NavKey::End, false, 3, 1);
         assert_eq!(sel.current(), Some(4));
         // Down は末尾で止まる。
-        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3);
+        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3, 1);
         assert_eq!(sel.current(), Some(4));
         // Home → 先頭。
-        ItemListController::on_nav(&mut sel, NavKey::Home, false, 3);
+        ItemListController::on_nav(&mut sel, NavKey::Home, false, 3, 1);
         assert_eq!(sel.current(), Some(0));
         // PageDown は page_rows ぶん進み末尾で止まる。
-        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3);
+        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3, 1);
         assert_eq!(sel.current(), Some(3));
     }
 
@@ -424,19 +435,19 @@ mod tests {
     fn nav_from_no_focus_lands_on_edge() {
         // フォーカス未確定（empty クリック後など）からの最初の方向キー。
         let (mut sel, _m) = setup(5);
-        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3);
+        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3, 1);
         assert_eq!(sel.current(), Some(0)); // 1 ではなく先頭。
 
         sel.clear_selection();
-        ItemListController::on_nav(&mut sel, NavKey::Up, false, 3);
+        ItemListController::on_nav(&mut sel, NavKey::Up, false, 3, 1);
         assert_eq!(sel.current(), Some(0));
 
         sel.clear_selection();
-        ItemListController::on_nav(&mut sel, NavKey::End, false, 3);
+        ItemListController::on_nav(&mut sel, NavKey::End, false, 3, 1);
         assert_eq!(sel.current(), Some(4)); // End は末尾。
 
         sel.clear_selection();
-        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3);
+        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3, 1);
         assert_eq!(sel.current(), Some(0));
     }
 
@@ -444,9 +455,43 @@ mod tests {
     fn nav_with_shift_extends_range() {
         let (mut sel, _m) = setup(10);
         sel.select_single(2);
-        ItemListController::on_nav(&mut sel, NavKey::Down, true, 3);
-        ItemListController::on_nav(&mut sel, NavKey::Down, true, 3);
+        ItemListController::on_nav(&mut sel, NavKey::Down, true, 3, 1);
+        ItemListController::on_nav(&mut sel, NavKey::Down, true, 3, 1);
         assert_eq!(sel.selected_indices(), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn grid_nav_moves_by_columns_and_ones() {
+        // 3 列グリッド（columns=3）を模す。10 件。
+        let (mut sel, _m) = setup(10);
+        sel.select_single(0);
+        // → は 1 刻み。
+        ItemListController::on_nav(&mut sel, NavKey::Right, false, 2, 3);
+        assert_eq!(sel.current(), Some(1));
+        // ↓ は列数（3）刻み。1 → 4。
+        ItemListController::on_nav(&mut sel, NavKey::Down, false, 2, 3);
+        assert_eq!(sel.current(), Some(4));
+        // ← は 1 刻み。4 → 3。
+        ItemListController::on_nav(&mut sel, NavKey::Left, false, 2, 3);
+        assert_eq!(sel.current(), Some(3));
+        // ↑ は列数刻み。3 → 0。
+        ItemListController::on_nav(&mut sel, NavKey::Up, false, 2, 3);
+        assert_eq!(sel.current(), Some(0));
+        // ← は先頭で 0 に留まる（飽和）。
+        ItemListController::on_nav(&mut sel, NavKey::Left, false, 2, 3);
+        assert_eq!(sel.current(), Some(0));
+    }
+
+    #[test]
+    fn grid_nav_down_clamps_to_last_on_partial_row() {
+        // 10 件・3 列 → 最終行は index 9 のみ。index 8 から ↓ は末尾 9 で止まる。
+        let (mut sel, _m) = setup(10);
+        sel.select_single(8);
+        ItemListController::on_nav(&mut sel, NavKey::Down, false, 2, 3);
+        assert_eq!(sel.current(), Some(9));
+        // PageDown は page_rows(2)*cols(3)=6 刻み。9 のまま（末尾）。
+        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 2, 3);
+        assert_eq!(sel.current(), Some(9));
     }
 
     #[test]

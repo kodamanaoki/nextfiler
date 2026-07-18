@@ -111,6 +111,12 @@ pub trait ListViewOperation {
     fn viewport_range(&self) -> ViewportRange {
         ViewportRange::default()
     }
+    /// 現在の表示モード（#535）。未対応ビュー・未初期化は `None`。
+    fn view_mode(&self) -> Option<crate::presentation::itemviews::item_list_view::ViewMode> {
+        None
+    }
+    /// コンテンツペインの表示モードを List ⇄ Grid で切り替える（#535）。未対応ビューは no-op。
+    fn set_view_mode(&self, _mode: crate::presentation::itemviews::item_list_view::ViewMode) {}
     fn get_selected_item_index(&self) -> Option<i32>;
     fn get_selected_item_indices(&self) -> Vec<i32>;
     fn get_focused_item_index(&self) -> Option<i32>;
