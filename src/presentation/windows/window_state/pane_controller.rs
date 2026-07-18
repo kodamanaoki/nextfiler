@@ -105,7 +105,9 @@ impl PaneController {
     /// グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
     /// 未設定なら）ハードコード既定＝非表示 `false`。`request_navigation` が列挙前にこれを
     /// `NavigationRequest.show_hidden` へ載せ、`StreamingSink` が隠し項目を除外する。
-    fn resolve_saved_show_hidden(state: &WindowState, path: &VirtualPath) -> bool {
+    /// フォルダーツリー側（`TreeController`）も同じ per-folder 値で隠しディレクトリを除外するため
+    /// `pub(crate)`。
+    pub(crate) fn resolve_saved_show_hidden(state: &WindowState, path: &VirtualPath) -> bool {
         let Some(repo) = state.services.config_repository.as_ref() else {
             return false;
         };
@@ -803,9 +805,21 @@ impl PaneController {
             return false;
         };
         let path = pane.active_tab().navigator.get_current_path().clone();
+        // #835 P2: 検索結果（search://）はフォルダーではなく毎検索でキーが変わるため per-folder 保存が
+        // できず、refresh しても request_navigation が同じ既定値を再解決して無反応になる。コマンドは
+        // search 時 is_enabled=false でグレーアウトするが、二重の安全策としてここでも早期 return する。
+        if path.search_base().is_some() {
+            return false;
+        }
         let next = !Self::resolve_saved_show_hidden(state, &path);
         Self::persist_show_hidden_for_pane(state, pane_index, next);
         Self::navigate_refresh(state, pane_index, None);
+        // #835 P1: 現在フォルダーがツリーにロード済みなら、その子ノードを新しい設定で再取得する
+        // （隠しディレクトリの表示/非表示を反映）。未ロード/クラウド等では何もしない。
+        if let Some(p) = path.as_physical_path() {
+            let p = p.clone();
+            TreeController::reload_loaded_folder_node(state, &p);
+        }
         next
     }
 
@@ -1608,6 +1622,8 @@ impl PaneController {
             // FS 次第でこことは一致しないことがあるため、書き込み可否では絞らない。
             writable: pane.get_current_fs().as_writable().is_some(),
             has_parent: pane.get_current_path().parent().is_some(),
+            // 検索結果（search://）では隠しファイル表示トグルを無効化する（#835）。
+            is_search: pane.get_current_path().search_base().is_some(),
         }
     }
 
