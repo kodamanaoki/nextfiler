@@ -88,6 +88,13 @@ impl PaneController {
         state: &WindowState,
         path: &VirtualPath,
     ) -> Option<crate::presentation::itemviews::item_list_view::ViewMode> {
+        // 検索結果（`search://`）は一時ビューで保存対象外（`persist_view_mode_for_pane` も早期
+        // return する）。ここで `resolved_view_mode` を呼ぶと `view_defaults.view_mode = "grid"` が
+        // 設定されているときグローバル既定 Grid が返り、検索結果の「場所」列（#653）が消え、保存
+        // されない一時ビューにサムネイル生成ゲートまで有効化されてしまう。常に既定=詳細へ。
+        if path.search_base().is_some() {
+            return None;
+        }
         let repo = state.services.config_repository.as_ref()?;
         let config = repo.load();
         let mode_str = config.resolved_view_mode(&path.to_canonical_url())?;
@@ -1235,10 +1242,12 @@ impl PaneController {
         let is_first =
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing != Some(job_id);
 
-        // #478: 初回バッチで新規モデルを作る前に、確定先フォルダーの保存済みソートを解決する
-        // （pane を可変借用する前に state 不変借用で済ませる）。確定パスは nav（NavCommit）優先、
-        // refresh 系（nav=None）は現在パス。後続バッチは append のみでモデルを作らないため不要。
-        let saved_sort = if is_first {
+        // #478/#535: 初回バッチで新規モデルを作る前に、確定先フォルダーの保存済みソートと表示モードを
+        // 解決する（pane を可変借用する前に state 不変借用で済ませる）。確定パスは nav（NavCommit）
+        // 優先、refresh 系（nav=None）は現在パス。後続バッチは append のみでモデルを作らないため不要。
+        // 表示モードを初回バッチで適用しないと、Grid 保存フォルダー ⇄ Detail 保存フォルダーの移動で
+        // 列挙完了（apply_items_to_pane→seed）まで旧モードのまま表示される（#535 レビュー）。
+        let (saved_sort, target_mode) = if is_first {
             let path_for_sort = match nav.as_ref() {
                 Some(commit) => commit.path.clone(),
                 None => state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
@@ -1246,9 +1255,13 @@ impl PaneController {
                     .get_current_path()
                     .clone(),
             };
-            Self::resolve_saved_sort(state, &path_for_sort)
+            let sort = Self::resolve_saved_sort(state, &path_for_sort);
+            // 保存が無ければ既定＝詳細（List）。search:// は resolve 側で常に None＝詳細。
+            let mode = Self::resolve_saved_view_mode(state, &path_for_sort)
+                .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
+            (sort, Some(mode))
         } else {
-            None
+            (None, None)
         };
 
         let pane = &mut state.ui.pane_manager.panes[pane_idx];
@@ -1267,6 +1280,11 @@ impl PaneController {
                 None => Self::build_list_model(items, tab.navigator.get_current_path(), saved_sort),
             };
             lv.set_model(model);
+            // #535: 確定先フォルダーの保存済み表示モードを初回バッチで適用する（詳細⇄グリッド）。
+            // これで列挙完了を待たず正しい幾何で描画が始まる。gate は下でこのモードに合わせる。
+            if let Some(mode) = target_mode {
+                lv.set_view_mode(mode);
+            }
             tab.streaming_listing = Some(job_id);
             // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
             // 履歴）を遷移先へ確定する (#557)。これで列挙完了を待たずに新規作成・貼り付け等の
@@ -1287,6 +1305,19 @@ impl PaneController {
         tab.bump_sort_generation();
         if is_first {
             tab.in_flight_sort = None;
+        }
+
+        // #535: 初回バッチで適用した表示モードに合わせてサムネイル生成ゲートを更新する（tab の
+        // 可変借用を手放した後に roles_updater を可変借用する）。Grid のフォルダーだけ ON。これで
+        // 旧フォルダーの gate が残って詳細フォルダーへ不要なサムネイル投入が続くのを防ぐ。
+        if let Some(mode) = target_mode {
+            let view_id = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id;
+            let want_thumbnails =
+                mode == crate::presentation::itemviews::item_list_view::ViewMode::Grid;
+            state
+                .ui
+                .roles_updater
+                .set_thumbnails_enabled(view_id, want_thumbnails);
         }
 
         if pane_idx == state.ui.pane_manager.active_pane_index {
@@ -2380,6 +2411,53 @@ mod tests {
                 view_factory,
             },
         }
+    }
+
+    /// `load()` が固定の `AppConfig` を返すテスト用 ConfigStore（保存は破棄）。
+    struct FixedConfigStore(crate::domain::config::AppConfig);
+
+    impl crate::domain::config::ConfigStore for FixedConfigStore {
+        fn load(&self) -> crate::domain::config::AppConfig {
+            self.0.clone()
+        }
+        fn save(
+            &self,
+            _config: &crate::domain::config::AppConfig,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn resolve_saved_view_mode_skips_search_even_with_global_default_grid() {
+        use crate::presentation::itemviews::item_list_view::ViewMode;
+        let mut state = create_test_state();
+        // グローバル既定を Grid にする（#535 レビュー: search:// にこれを適用してはならない）。
+        let config = crate::domain::config::AppConfig {
+            view_defaults: Some(crate::domain::config::ViewProperties {
+                view_mode: Some("grid".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+
+        // 通常フォルダーはグローバル既定 Grid を受ける。
+        let folder = VirtualPath::from_physical(PathBuf::from("C:\\pics"));
+        assert_eq!(
+            PaneController::resolve_saved_view_mode(&state, &folder),
+            Some(ViewMode::Grid)
+        );
+        // search:// は一時ビューのため既定 Grid を適用せず常に None（＝詳細・場所列/ゲートを乱さない）。
+        let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
+        assert!(
+            search.search_base().is_some(),
+            "search:// を構築できていること"
+        );
+        assert_eq!(
+            PaneController::resolve_saved_view_mode(&state, &search),
+            None
+        );
     }
 
     /// ツリーに選択済みノードがあり、リスト側には操作対象が無い状態を作る。
