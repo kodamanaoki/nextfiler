@@ -11,8 +11,8 @@
 //! 揃うため、送信失敗時の自己回収が monomorphic な 1 本で済み、キャスト型消去の危険が消える。
 
 use crate::application::job_manager::{
-    JobId, ListDirCompletion, ListDirPartial, RoleResolvedPayload, SortDoneCompletion,
-    TreeExpansionCompletion,
+    JobId, ListDirCompletion, ListDirPartial, PreviewReadyPayload, RoleResolvedPayload,
+    SortDoneCompletion, TreeExpansionCompletion,
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
@@ -41,6 +41,8 @@ pub enum AppMessage {
     ListDirPartial(ListDirPartial),
     RoleResolved(RoleResolvedPayload),
     SortDone(SortDoneCompletion),
+    /// 選択ファイルのプレビュー生成完了（#795）。`target` の世代が現在の選択と一致するときだけ採用する。
+    PreviewReady(PreviewReadyPayload),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 

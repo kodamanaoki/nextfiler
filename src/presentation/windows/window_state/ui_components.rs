@@ -2,6 +2,7 @@ use crate::presentation::components::address_bar::AddressBar;
 use crate::presentation::components::breadcrumb_bar::BreadcrumbBar;
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
 use crate::presentation::components::omnibar::OmnibarMode;
+use crate::presentation::components::preview_host::PreviewHost;
 use crate::presentation::components::specs::ToolbarOperation;
 use crate::presentation::components::status_bar::StatusBar;
 
@@ -33,4 +34,7 @@ pub struct UIComponents {
     pub toolbar: Option<Box<dyn ToolbarOperation>>,
     pub status_bar: Option<StatusBar>,
     pub cloud_status_icons: Option<CloudStatusIcons>,
+    /// プレビュー描画ホスト（#795）。`preview_visible` が ON のとき生成され、選択ファイルの
+    /// 内容を右ペインへ描画する。`Default` では `None`（初回トグル時に遅延生成）。
+    pub preview_host: Option<PreviewHost>,
 }

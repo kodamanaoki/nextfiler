@@ -50,6 +50,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         Arc::new(nextfiler::application::job_manager::NoopTreeExpansionNotifier),
         Arc::new(nextfiler::application::job_manager::NoopRoleResolvedNotifier),
         Arc::new(nextfiler::application::job_manager::NoopSortDoneNotifier),
+        Arc::new(nextfiler::application::job_manager::NoopPreviewReadyNotifier),
         std::sync::Arc::new(nextfiler::application::auth_services::AuthServices::new()),
         None, // onedrive_business_fs
         None, // onedrive_personal_fs

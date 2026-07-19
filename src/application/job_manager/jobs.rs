@@ -822,9 +822,11 @@ impl FileJob for PreviewJob {
         // メタ表示フォールバックへ落とし、UI に「クラッシュせず何か表示する」を保証する（#795 受け入れ条件）。
         let result = self.resolver.resolve(&self.request).unwrap_or_else(|_| {
             crate::application::preview::PreviewResult::Meta(crate::application::preview::PreviewMeta {
+                path: self.request.path.clone(),
                 display_name: self.request.display_name.clone(),
                 size: self.request.size,
                 file_type: self.request.file_type,
+                is_virtual: self.request.is_virtual,
                 reason: crate::application::preview::MetaReason::DecodeFailed,
             })
         });

@@ -111,9 +111,11 @@ impl PreviewResolver for NativePreviewResolver {
 /// メタ表示（フォールバック）結果を組み立てる。
 fn meta(request: &PreviewRequest, reason: MetaReason) -> PreviewResult {
     PreviewResult::Meta(PreviewMeta {
+        path: request.path.clone(),
         display_name: request.display_name.clone(),
         size: request.size,
         file_type: request.file_type,
+        is_virtual: request.is_virtual,
         reason,
     })
 }

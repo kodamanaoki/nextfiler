@@ -141,8 +141,36 @@ impl MainWindowLayout {
             0
         };
 
+        // #795: 右端にプレビューペインを確保する。表示 ON かつホスト生成済みのときだけ幅を取り、
+        // ツリー/一覧はプレビュー分を差し引いた作業幅（`work_width`）に収める。ホストの配置と
+        // 表示切替はここで直接行う（DeferWindowPos バッチとは独立した子ウィンドウ）。
+        let preview_visible = state.ui.layout_state.preview_visible
+            && state.ui.ui_components.preview_host.is_some();
+        let preview_width = if preview_visible {
+            state
+                .ui
+                .theme_state
+                .theme
+                .scale(state.ui.layout_state.preview_width_px)
+        } else {
+            0
+        };
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            if preview_visible {
+                host.set_bounds(width - preview_width, list_y, preview_width, list_height);
+                host.set_visible(true);
+            } else {
+                host.set_visible(false);
+            }
+        }
+        let work_width = if width > preview_width {
+            width - preview_width
+        } else {
+            0
+        };
+
         let tree_width = if state.ui.layout_state.show_tree_view {
-            (width as f32 * state.ui.layout_state.tree_splitter_pos) as i32
+            (work_width as f32 * state.ui.layout_state.tree_splitter_pos) as i32
         } else {
             0
         };
@@ -174,14 +202,14 @@ impl MainWindowLayout {
             }
         }
 
-        // List View Content Area
+        // List View Content Area（プレビュー分を除いた作業幅内に収める）。
         let content_x = if state.ui.layout_state.show_tree_view {
             tree_width + gap
         } else {
             0
         };
-        let content_width = if width > content_x {
-            width - content_x
+        let content_width = if work_width > content_x {
+            work_width - content_x
         } else {
             0
         };

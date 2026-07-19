@@ -7,9 +7,10 @@ use super::ui_components::UIComponents;
 use crate::application::auth_services::AuthServices;
 use crate::application::history_manager::HistoryManager;
 use crate::application::job_manager::{
-    FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier, RoleResolvedNotifier,
-    SortDoneNotifier, TreeExpansionNotifier,
+    FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier, PreviewReadyNotifier,
+    RoleResolvedNotifier, SortDoneNotifier, TreeExpansionNotifier,
 };
+use crate::application::preview::PreviewResolver;
 use crate::application::navigator::CloudFileSystems;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::application::roles_updater::RoleResolver;
@@ -58,12 +59,18 @@ pub struct WindowServices {
     /// 列ヘッダー再ソートの背景ジョブ専用の通知先（#540 Phase 2b 経路B）。`file_operation_notifier`
     /// と同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
     pub sort_done_notifier: Arc<dyn SortDoneNotifier>,
+    /// プレビュー生成ジョブ専用の通知先（#795）。`file_operation_notifier` と同一の
+    /// `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    pub preview_ready_notifier: Arc<dyn PreviewReadyNotifier>,
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,
     /// サムネイル解決のバックエンド（`IShellItemImageFactory::GetImage`）。`RoleKind::Thumbnail`
     /// の投入時に submitter（`PaneController::submit_role_jobs`）が kind で選び分ける（#534）。
     pub thumbnail_resolver: Arc<dyn RoleResolver>,
+    /// プレビュー解決のバックエンド（WIC 画像デコード + テキスト読み）。`PreviewController` が
+    /// `JobManager::request_preview` 経由で使う（#795）。
+    pub preview_resolver: Arc<dyn PreviewResolver>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,

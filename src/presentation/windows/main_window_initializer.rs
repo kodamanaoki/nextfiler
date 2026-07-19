@@ -374,9 +374,7 @@ impl MainWindowInitializer {
             state.services.tree_expansion_notifier.clone(),
             state.services.role_resolved_notifier.clone(),
             state.services.sort_done_notifier.clone(),
-            // #795 Phase A: プレビュー通知の実配線（FileOperationWindowsNotifier）は Phase B で
-            // 行う。ここでは器だけ通し、生成ジョブの投入経路（request_preview）を確立する。
-            std::sync::Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+            state.services.preview_ready_notifier.clone(),
         );
 
         if let Ok(ab) = address_bar {

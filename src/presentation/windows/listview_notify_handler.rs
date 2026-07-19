@@ -69,6 +69,10 @@ pub unsafe fn handle(
             // 非アクティブペインの選択変化でも届くが、可否はアクティブペインだけを見て
             // 決まるため（`command_context`）、そのまま再計算して構わない。
             PaneController::update_command_states(state);
+            // 選択（フォーカス）が変わったので、表示中ならプレビューを追随させる（#795）。
+            crate::presentation::windows::window_state::PreviewController::update_for_selection(
+                state, pane_index,
+            );
             Some(LRESULT(0))
         }
         ILVN_ITEM_ACTIVATED => {

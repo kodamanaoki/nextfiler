@@ -118,9 +118,13 @@ pub enum MetaReason {
 /// フォールバックのメタデータ表示内容（アイコン＋情報）。
 #[derive(Clone, Debug)]
 pub struct PreviewMeta {
+    /// 対象パス（presentation 側でシステムアイコン取得に使う。実ファイルのみ有効）。
+    pub path: PathBuf,
     pub display_name: String,
     pub size: u64,
     pub file_type: FileType,
+    /// 仮想パス（クラウド/アーカイブ）か。真ならアイコンはシステム API で引けない。
+    pub is_virtual: bool,
     pub reason: MetaReason,
 }
 

@@ -36,6 +36,8 @@ pub const IDM_VIEW_COL_MODIFIED: usize = 140;
 /// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
 /// Dolphin ApplyViewPropsJob 相当）。「表示」メニューとファイル一覧の右クリックから呼ぶ。
 pub const IDM_VIEW_APPLY_VIEWPROPS: usize = 141;
+/// プレビューペインの表示切替（#795）。右ドッキングのプレビュー領域を ON/OFF する。
+pub const IDM_VIEW_PREVIEW: usize = 142;
 /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
 /// メニューバーには載せない（Backspace と重複するため）。
 pub const IDM_NAV_UP: usize = 134;
@@ -127,6 +129,7 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
             .add_item(IDM_VIEW_TREE, &crate::fl!("menu-view-tree"))
             .add_item(IDM_VIEW_GRID, &crate::fl!("menu-view-grid"))
             .add_item(IDM_VIEW_SHOW_HIDDEN, &crate::fl!("menu-view-show-hidden"))
+            .add_item(IDM_VIEW_PREVIEW, &crate::fl!("menu-view-preview"))
             .add_separator()
             .add_item(
                 IDM_VIEW_APPLY_VIEWPROPS,
