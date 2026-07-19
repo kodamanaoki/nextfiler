@@ -1,10 +1,12 @@
 use super::{KeyHandler, KeyboardStateProvider};
-use crate::presentation::components::menu::IDM_CLOUD_MANAGE;
+use crate::presentation::components::menu::{IDM_CLOUD_MANAGE, IDM_VIEW_PREVIEW};
 use crate::presentation::keyboard::constants::KEY_Q;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_F4, VK_F11, VK_INSERT, VK_NEXT, VK_PRIOR, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_COMMAND};
 
 pub struct GlobalKeyHandler {
@@ -33,6 +35,17 @@ impl KeyHandler for GlobalKeyHandler {
                 self.main_hwnd,
                 WM_COMMAND,
                 WPARAM(IDM_CLOUD_MANAGE),
+                LPARAM(0),
+            );
+            return true;
+        }
+
+        // F11 → プレビュー/詳細情報ペインの表示切替（#796・Dolphin の情報パネル相当）
+        if vkey == VK_F11.0 {
+            provider.send_message(
+                self.main_hwnd,
+                WM_COMMAND,
+                WPARAM(IDM_VIEW_PREVIEW),
                 LPARAM(0),
             );
             return true;

@@ -329,6 +329,12 @@ pub unsafe fn handle(
                     return Some(LRESULT(-1));
                 }
 
+                // プレビュー/詳細情報ペイン（#796）の復元: config で ON だった場合、ホストを生成し
+                // レイアウトし直して現在の選択で初回内容を投入する。
+                crate::presentation::windows::window_state::PreviewController::restore_after_init(
+                    state, hwnd,
+                );
+
                 // セッション復元などで既に認証済みの場合、トークンリフレッシュタイマーを起動
                 if state
                     .services

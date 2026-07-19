@@ -571,6 +571,11 @@ struct CommandTargetSummary {
     /// `ILVN_COMMAND_TARGET_CHANGED` が発火するようにするための識別値（#795）。これによりプレビュー
     /// が選択追随できる。コマンド可否には影響しない（可否は上の 3 bool のみで判定）。
     focus: Option<usize>,
+    /// ハイライト選択の件数（#796）。フォーカスも `has_checked` も変わらずに選択集合だけが
+    /// 増減するケース（例: A,B を Ctrl 選択後、current の B を Ctrl クリックで解除 → `{A,B}`→`{A}`）
+    /// でも要約を変えて `ILVN_COMMAND_TARGET_CHANGED` を発火させ、プレビューの複数選択ダイジェスト
+    /// ↔ 単一プレビューの追随を漏らさないためのカウント。`BTreeSet::len` で O(1)。
+    selected_count: usize,
 }
 
 /// 現在の選択状態からコマンド対象の要約を導出する。
@@ -580,6 +585,7 @@ fn command_target_summary(state: &ViewState) -> CommandTargetSummary {
         has_focus: state.selection.current().is_some(),
         has_items: state.selection.count() > 0,
         focus: state.selection.current(),
+        selected_count: state.selection.selected_count(),
     }
 }
 

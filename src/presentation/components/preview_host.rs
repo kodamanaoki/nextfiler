@@ -18,10 +18,11 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DT_CENTER, DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER,
-    DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL,
-    FillRect, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, TRANSPARENT,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE,
+    FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetStretchBltMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -110,22 +111,43 @@ impl Drop for HostedHandler {
     }
 }
 
+/// 単一ファイル選択時に内容プレビューと併記する詳細情報（#796）。i18n 済みの文字列だけを持ち、
+/// ホストは受け取ったラベル/値をそのまま二列描画する（コンポーネントを i18n 非依存に保つ）。
+///
+/// `Some` のとき、ホストは下部に固定高の詳細ストリップを確保し、上部の内容プレビューと
+/// 区切り線で分けて描画する。複数選択ダイジェスト・フォルダー情報など詳細を持たない状態では
+/// `None` にし、内容領域がペイン全体を使う。
+pub struct PreviewDetails {
+    /// 見出し（ファイル名）。1 行・末尾省略で描く。
+    pub title: String,
+    /// 情報行（ラベル, 値）の並び。種類/サイズ/更新日時/属性など。
+    pub rows: Vec<(String, String)>,
+}
+
 /// ウィンドウが `GWLP_USERDATA` で所有する状態。UI スレッドからのみ触れる（`set_content` と
 /// `WM_PAINT`・`WM_SIZE` は同一スレッドで直列）。
 struct HostState {
     content: PreviewContent,
     /// ホスト中の IPreviewHandler。ハンドラ描画中は `Some`。内容差し替え時に drop（＝Unload）する。
     active_handler: Option<HostedHandler>,
+    /// 単一ファイル選択時の詳細情報（#796）。`None` のときは詳細ストリップを描かない。
+    details: Option<PreviewDetails>,
     /// テキスト描画用の等幅フォント。生成失敗時は `None`（システム既定にフォールバック）。
     mono_font: Option<HFONT>,
+    /// 詳細情報の見出し/ラベル/値に使う UI フォント（#796）。生成失敗時は `None`。
+    ui_font: Option<HFONT>,
     dpi: u32,
 }
 
 impl Drop for HostState {
     fn drop(&mut self) {
-        // ハンドラを先に解放（Unload）してからフォントを片付ける。
+        // ハンドラを先に解放（Unload）してからフォントを片付ける（#849）。
         self.active_handler = None;
-        if let Some(font) = self.mono_font.take() {
+        // 等幅（本文）と UI（詳細）両フォントを解放する（#796 で ui_font を追加）。
+        for font in [self.mono_font.take(), self.ui_font.take()]
+            .into_iter()
+            .flatten()
+        {
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(font.0));
             }
@@ -147,10 +169,13 @@ impl PreviewHost {
         ensure_class_registered();
         let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
         let mono_font = create_mono_font(dpi);
+        let ui_font = create_ui_font(dpi);
         let state = Box::new(HostState {
             content: PreviewContent::Message(String::new()),
             active_handler: None,
+            details: None,
             mono_font,
+            ui_font,
             dpi,
         });
         let hwnd = unsafe {
@@ -247,6 +272,19 @@ impl PreviewHost {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
+
+    /// 下部の詳細情報を差し替えて再描画を要求する（#796）。`None` で詳細ストリップを消す。
+    /// 内容プレビュー（`set_content`）とは独立に更新でき、選択直後に同期で呼べる。
+    pub fn set_details(&mut self, details: Option<PreviewDetails>) {
+        if self.state.is_null() {
+            return;
+        }
+        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe {
+            (*self.state).details = details;
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
 }
 
 impl Drop for PreviewHost {
@@ -278,6 +316,32 @@ fn create_mono_font(dpi: u32) -> Option<HFONT> {
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             (FIXED_PITCH.0 | FF_MODERN.0) as u32,
+            face,
+        )
+    };
+    if font.0.is_null() { None } else { Some(font) }
+}
+
+/// 詳細情報（見出し/ラベル/値）用の UI フォントを DPI スケールで生成する。失敗時は `None`。
+fn create_ui_font(dpi: u32) -> Option<HFONT> {
+    // 96 DPI 基準で 13px 相当。プロポーショナルの Segoe UI。
+    let height = -(13 * dpi as i32 / 96);
+    let face = w!("Segoe UI");
+    let font = unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             face,
         )
     };
@@ -380,11 +444,32 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         let _ = DeleteObject(HGDIOBJ(border.0));
 
         let pad = PADDING * state.dpi as i32 / 96;
+
+        // 下部詳細ストリップの高さ（詳細を持つときのみ）。内容領域はそのぶん縮める（#796）。
+        let details_h = state
+            .details
+            .as_ref()
+            .map(|d| details_region_height(state.dpi, d.rows.len()))
+            .unwrap_or(0);
+        // 内容領域の下端。詳細ストリップを除いた範囲に内容プレビューを収める。
+        let content_bottom = if details_h > 0 {
+            (rc.bottom - details_h).max(rc.top)
+        } else {
+            rc.bottom
+        };
+
         let content_rc = RECT {
             left: rc.left + 1 + pad,
             top: rc.top + pad,
             right: (rc.right - pad).max(rc.left + 1),
-            bottom: (rc.bottom - pad).max(rc.top),
+            bottom: (content_bottom - pad).max(rc.top + pad),
+        };
+        // 中央寄せ（メッセージ/メタ）の枠。左端線のぶん内側、詳細ストリップは除く。
+        let content_full = RECT {
+            left: rc.left + 1,
+            top: rc.top,
+            right: rc.right,
+            bottom: content_bottom,
         };
 
         // ハンドラ描画中は自前の内容描画をしない（子ウィンドウがクライアント領域を覆う）。
@@ -396,7 +481,7 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         SetBkMode(hdc, TRANSPARENT);
         match &state.content {
             PreviewContent::Message(msg) => {
-                draw_centered(hdc, &rc, msg, MUTED_COLOR, None);
+                draw_centered(hdc, &content_full, msg, MUTED_COLOR, None);
             }
             PreviewContent::Image(bmp) => {
                 draw_image(hdc, &content_rc, bmp.as_ref());
@@ -411,7 +496,7 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             } => {
                 draw_meta(
                     hdc,
-                    &rc,
+                    &content_full,
                     &content_rc,
                     icon_path.as_deref(),
                     title,
@@ -422,6 +507,29 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             // Handler は set_content でホスト（成功時は空メッセージ、失敗時は fallback メタ）へ
             // 変換済みのため content には残らない。網羅のため何もしない。
             PreviewContent::Handler { .. } => {}
+        }
+
+        // 詳細ストリップ（#796）: 区切り線を引いてからラベル/値を二列で描く。
+        if let Some(details) = &state.details {
+            let strip_top = (rc.bottom - details_h).max(rc.top);
+            // 区切り線（横 1px・左端線のぶん内側から右端まで）。
+            let sep = CreateSolidBrush(BORDER_COLOR);
+            let sep_rc = RECT {
+                left: rc.left + 1,
+                top: strip_top,
+                right: rc.right,
+                bottom: strip_top + 1,
+            };
+            FillRect(hdc, &sep_rc, sep);
+            let _ = DeleteObject(HGDIOBJ(sep.0));
+
+            let strip_rc = RECT {
+                left: rc.left + 1 + pad,
+                top: strip_top + pad,
+                right: (rc.right - pad).max(rc.left + 1),
+                bottom: (rc.bottom - pad).max(strip_top),
+            };
+            draw_details(hdc, &strip_rc, details, state.ui_font, state.dpi);
         }
     }
 }
@@ -577,6 +685,85 @@ unsafe fn draw_centered(hdc: HDC, area: &RECT, text: &str, color: COLORREF, font
             SelectObject(hdc, old);
         }
     }
+}
+
+/// 詳細情報（見出し＋ラベル/値の二列）を左上から描く（#796）。呼び出し側で UI フォントを選択済み。
+unsafe fn draw_details(
+    hdc: HDC,
+    area: &RECT,
+    details: &PreviewDetails,
+    font: Option<HFONT>,
+    dpi: u32,
+) {
+    unsafe {
+        let old = font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
+        let lh = line_height(dpi);
+        let title_h = lh + lh / 3;
+        let mut y = area.top;
+
+        // 見出し（ファイル名・1 行・末尾省略）。
+        let title_rc = RECT {
+            left: area.left,
+            top: y,
+            right: area.right,
+            bottom: y + title_h,
+        };
+        draw_line_ellipsis(hdc, &title_rc, &details.title, TEXT_COLOR);
+        y += title_h;
+
+        // ラベル列の幅（右に値ぶんを残す）。
+        let avail = (area.right - area.left).max(1);
+        let label_w = (avail / 3).clamp(0, avail - 1);
+        for (label, value) in &details.rows {
+            if y + lh > area.bottom {
+                break;
+            }
+            let label_rc = RECT {
+                left: area.left,
+                top: y,
+                right: area.left + label_w,
+                bottom: y + lh,
+            };
+            draw_line_ellipsis(hdc, &label_rc, label, MUTED_COLOR);
+            let value_rc = RECT {
+                left: area.left + label_w,
+                top: y,
+                right: area.right,
+                bottom: y + lh,
+            };
+            draw_line_ellipsis(hdc, &value_rc, value, TEXT_COLOR);
+            y += lh;
+        }
+        if let Some(old) = old {
+            SelectObject(hdc, old);
+        }
+    }
+}
+
+/// 1 行テキストを左寄せ・末尾省略（`…`）で描く（詳細ストリップの見出し/ラベル/値用）。
+unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF) {
+    unsafe {
+        SetTextColor(hdc, color);
+        let mut rc = *area;
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            wide.push(0);
+        }
+        DrawTextW(
+            hdc,
+            &mut wide,
+            &mut rc,
+            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+/// 詳細ストリップの高さ（上下パディング＋見出し＋行数×行高）。
+fn details_region_height(dpi: u32, rows: usize) -> i32 {
+    let lh = line_height(dpi);
+    let pad = PADDING * dpi as i32 / 96;
+    let title_h = lh + lh / 3;
+    pad + title_h + rows as i32 * lh + pad
 }
 
 fn line_height(dpi: u32) -> i32 {

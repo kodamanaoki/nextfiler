@@ -106,6 +106,11 @@ impl SelectionManager {
         self.selected.iter().copied().collect()
     }
 
+    /// ハイライト選択されている件数（`BTreeSet::len` で O(1)）。要約の差分検知に使う。
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+
     /// 修飾なしクリック相当: `index` 単独を選択し、フォーカスとアンカーを `index` に置く。
     pub fn select_single(&mut self, index: usize) {
         if !self.in_range(index) {

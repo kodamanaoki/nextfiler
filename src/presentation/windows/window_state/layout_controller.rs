@@ -262,6 +262,9 @@ impl LayoutController {
 
             config.window.show_tree_view = state.ui.layout_state.show_tree_view;
             config.window.splitter_pos = Some(state.ui.layout_state.pane_splitter_pos);
+            // プレビューペイン（#796）の表示状態/幅（論理px）を永続化する。
+            config.window.preview_visible = state.ui.layout_state.preview_visible;
+            config.window.preview_width = Some(state.ui.layout_state.preview_width_px);
 
             // Save navigation history from active pane
             if !state.ui.pane_manager.panes.is_empty() {
