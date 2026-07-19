@@ -106,6 +106,51 @@ impl Default for BreadcrumbColors {
     }
 }
 
+/// DriveBar（#832）描画用カラーセット。
+///
+/// Mica 帯上の「不透明の島」として描くため、帯（`solid_background_base`）より一段前に
+/// 出るコンテンツレイヤー色（`layer_fill_default`）でフィールドを塗り、`control_stroke` の
+/// 1px 枠で縁取る。文字はコンボの選択値なので主要テキスト、シェブロンは一段弱い補助色。
+#[derive(Debug, Clone, Copy)]
+pub struct DriveBarColors {
+    /// 帯の地（島の外周）。非 Mica 時のみ使う。Mica 時は塗らずグラスを残すため島の外は透過。
+    pub band_bg: COLORREF,
+    /// 島（フィールド）の不透明な地。
+    pub field_bg: COLORREF,
+    /// hover 時の島の地。
+    pub field_hover_bg: COLORREF,
+    /// 島の 1px 枠。
+    pub field_border: COLORREF,
+    /// ドライブ名の文字色。
+    pub text_color: COLORREF,
+    /// ドロップダウン用シェブロンの色（文字より一段弱い）。
+    pub chevron_color: COLORREF,
+    /// キーボードフォーカス時の枠色。
+    pub focus_stroke: COLORREF,
+}
+
+impl Default for DriveBarColors {
+    fn default() -> Self {
+        Self::from_tokens(&ColorTokens::default())
+    }
+}
+
+impl DriveBarColors {
+    /// カラートークンから DriveBar 配色を導出する。
+    pub fn from_tokens(tokens: &ColorTokens) -> Self {
+        Self {
+            band_bg: tokens.solid_background_base,
+            field_bg: tokens.layer_fill_default,
+            // 島の上での hover はコマンドバーの hover と同じ subtle 表現に揃える。
+            field_hover_bg: tokens.subtle_fill_secondary,
+            field_border: tokens.control_stroke_default,
+            text_color: tokens.text_primary,
+            chevron_color: tokens.text_secondary,
+            focus_stroke: tokens.focus_stroke,
+        }
+    }
+}
+
 impl CommandBarColors {
     /// カラートークンからコマンドバー配色を導出する。
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
@@ -268,6 +313,11 @@ impl Theme {
 
     pub fn breadcrumb_colors(&self) -> BreadcrumbColors {
         BreadcrumbColors::from_tokens(&self.colors)
+    }
+
+    /// 現在のテーマモードに応じた DriveBar の配色を返す（#832）。
+    pub fn drive_bar_colors(&self) -> DriveBarColors {
+        DriveBarColors::from_tokens(&self.colors)
     }
 
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {

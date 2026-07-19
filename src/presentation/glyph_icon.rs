@@ -43,6 +43,8 @@ pub mod glyph {
     pub const GRID: u16 = 0xE15C;
     /// 隠しファイル表示トグル（`View`）。詳細一覧に隠し項目を表示/非表示（#835）。
     pub const SHOW_HIDDEN: u16 = 0xE890;
+    /// 下向きシェブロン（`ChevronDown`）。DriveBar のドロップダウン記号（#832）。
+    pub const CHEVRON_DOWN: u16 = 0xE70D;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。

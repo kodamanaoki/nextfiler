@@ -1,0 +1,55 @@
+//! DriveBar（#832）のウィンドウ状態。
+//!
+//! トレイト [`DriveBarOperation`](crate::presentation::components::specs::DriveBarOperation) の
+//! メソッドはすべて `&self` のため、ウィンドウプロシージャと共有する可変状態は `Cell` /
+//! `RefCell` の内部可変で持つ。単一の UI スレッド上でのみ触り、描画（`WM_PAINT`）と
+//! 状態更新（`add_drive` 等）が入れ子にならないため借用が競合することはない。
+
+use crate::presentation::theme::DriveBarColors;
+use std::cell::{Cell, RefCell};
+use windows::Win32::Graphics::Gdi::HFONT;
+
+/// ウィンドウプロシージャが `GWLP_USERDATA` 経由で触る可変状態。
+pub(crate) struct DriveBarState {
+    /// 表示するドライブ文字列（`"C:"` 等）。`add_drive` / `clear_drives` で更新する。
+    pub(crate) drives: RefCell<Vec<String>>,
+    /// 選択中のインデックス。`set_cur_sel` / `select_drive_from_path` で更新する。
+    /// これらは表示同期のみで、親へ `CBN_SELCHANGE` を送らない（`CB_SETCURSEL` と同じ意味論）。
+    pub(crate) selected: Cell<Option<usize>>,
+    /// フィールドを hover 中か。
+    pub(crate) hovered: Cell<bool>,
+    /// キーボードフォーカス中か。
+    pub(crate) focused: Cell<bool>,
+    /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される。
+    pub(crate) tracking_mouse: Cell<bool>,
+    /// 現在の配色。テーマ切替で `Toolbar` から差し替わる。
+    pub(crate) colors: Cell<DriveBarColors>,
+    pub(crate) dpi: Cell<u32>,
+    /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき島の外周を塗らずグラスを残し、
+    /// 島とテキストをアルファ付きで描く。false（非対応 OS）では従来どおり不透明。
+    pub(crate) mica_active: Cell<bool>,
+    /// ドライブ名の描画フォント（本文 UI フォント）。
+    pub(crate) font: Cell<HFONT>,
+}
+
+impl DriveBarState {
+    pub(crate) fn new() -> Self {
+        Self {
+            drives: RefCell::new(Vec::new()),
+            selected: Cell::new(None),
+            hovered: Cell::new(false),
+            focused: Cell::new(false),
+            tracking_mouse: Cell::new(false),
+            colors: Cell::new(DriveBarColors::default()),
+            dpi: Cell::new(96),
+            mica_active: Cell::new(false),
+            font: Cell::new(HFONT(std::ptr::null_mut())),
+        }
+    }
+
+    /// 選択中のドライブ文字列。未選択なら `None`。
+    pub(crate) fn selected_drive(&self) -> Option<String> {
+        let idx = self.selected.get()?;
+        self.drives.borrow().get(idx).cloned()
+    }
+}

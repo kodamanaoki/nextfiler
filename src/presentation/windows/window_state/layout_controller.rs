@@ -139,9 +139,10 @@ impl LayoutController {
         // から描き分ける。グリフもここで描き直すため、ライト/ダーク切替（WM_SETTINGCHANGE）と
         // DPI 変更（WM_DPICHANGED）の双方にこの 1 点で追従する。
         let bar_colors = state.ui.theme_state.theme.command_bar_colors();
+        let drive_colors = state.ui.theme_state.theme.drive_bar_colors();
         let dpi = state.ui.theme_state.theme.dpi;
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
-            tb.apply_theme(bar_colors, dpi, ui_font);
+            tb.apply_theme(bar_colors, drive_colors, dpi, ui_font);
             tb.set_mica_active(mica_active);
         }
     }

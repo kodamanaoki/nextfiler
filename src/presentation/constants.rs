@@ -60,10 +60,18 @@ pub mod layout {
     pub const COMMAND_BAR_SEPARATOR_MARGIN: i32 = 4;
     /// 区切り線の高さ（ボタンより短くして帯に馴染ませる）。
     pub const COMMAND_BAR_SEPARATOR_HEIGHT: i32 = 16;
-    /// ドライブコンボの幅。
+    /// ドライブバーの幅。
     pub const COMMAND_BAR_DRIVE_WIDTH: i32 = 200;
-    /// ドライブコンボのドロップダウン展開高。
-    pub const COMMAND_BAR_DRIVE_DROPDOWN_HEIGHT: i32 = 200;
+
+    // DriveBar (#832) — Mica 帯上の不透明な島（自前描画）。96dpi 基準。
+    /// 島（フィールド）の角丸半径。コマンドバーのバックプレート（#677）と揃える。
+    pub const DRIVE_BAR_CORNER_RADIUS: i32 = 4;
+    /// ドライブ名テキストの左端インセット。
+    pub const DRIVE_BAR_TEXT_PADDING: i32 = 10;
+    /// 右端のドロップダウン用シェブロン（Fluent E70D）のセル幅。
+    pub const DRIVE_BAR_CHEVRON_SIZE: i32 = 16;
+    /// 島の 1px 枠を描くための内側インセット（枠がクライアント端で欠けないよう確保する）。
+    pub const DRIVE_BAR_FIELD_INSET: i32 = 1;
 
     // Tab Layout
     pub const TAB_MIN_WIDTH: i32 = 60;

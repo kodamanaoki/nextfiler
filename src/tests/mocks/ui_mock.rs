@@ -463,7 +463,14 @@ impl ToolbarOperation for MockToolbar {
         None
     }
     fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
-    fn apply_theme(&mut self, _: crate::presentation::theme::CommandBarColors, _: u32, _: HFONT) {}
+    fn apply_theme(
+        &mut self,
+        _: crate::presentation::theme::CommandBarColors,
+        _: crate::presentation::theme::DriveBarColors,
+        _: u32,
+        _: HFONT,
+    ) {
+    }
     fn set_command_context(&mut self, context: CommandContext) {
         self.contexts.lock().unwrap().push(context);
     }

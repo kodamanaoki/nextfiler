@@ -2,10 +2,12 @@
 
 ## 1. 概要
 
-`DriveBar` は利用可能なドライブ（`C:` 等）を選択するドロップダウンリストです。編集はできず選択のみ可能です。`Toolbar` に組み込まれています。
+`DriveBar` は利用可能なドライブ（`C:` 等）を選択する**自前描画コントロール**です。編集はできず選択のみ可能で、`Toolbar`（コマンドバー #677）に組み込まれています。
 
-- **ウィンドウクラス:** `WC_COMBOBOX`（`CBS_DROPDOWNLIST | WS_CHILD | WS_VISIBLE`）
-- **実装ファイル:** `src/presentation/components/drive_bar.rs`
+以前は素の `WC_COMBOBOX`（`CBS_DROPDOWNLIST`）でしたが、ヘッダー帯へ Mica を広げた（#822）結果、システム COMBOBOX の描画がグラス面で退色したため、コマンドバー（#677）／パンくず（#676）と同じ流儀の自前描画ウィンドウへ置換しました（#832）。Mica 帯上で「不透明の島」（角丸フィールド）として描かれます。
+
+- **ウィンドウクラス:** 自前登録 `NextfilerDriveBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS`）
+- **実装ファイル:** `src/presentation/components/drive_bar.rs` ＋ `drive_bar/{state,layout,renderer,event_handler}.rs`
 
 ---
 
@@ -14,62 +16,100 @@
 ```rust
 pub struct DriveBar {
     handle: HWND,
+    state: Box<DriveBarState>,
 }
 ```
 
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
-| `handle` | `HWND` | `CBS_DROPDOWNLIST` スタイルの `WC_COMBOBOX` ハンドル |
+| `handle` | `HWND` | 自前ウィンドウクラス `NextfilerDriveBar` のハンドル |
+| `state` | `Box<DriveBarState>` | `GWLP_USERDATA` 経由で `wnd_proc` と共有する可変状態 |
 
-`CBS_DROPDOWNLIST` により選択のみ可能です（`AddressBar` の `CBS_DROPDOWN` とは異なり、直接入力はできません）。
+`DriveBarState` はドライブ一覧・選択・hover・フォーカス・配色・DPI・Mica 可否・フォントを保持します。トレイトメソッドが `&self` のため、`drives`（`RefCell`）と `selected` 他（`Cell`）は内部可変で持ちます（単一 UI スレッドで描画と更新が入れ子にならないため借用は競合しません）。
 
 ---
 
 ## 3. 公開メソッド
+
+### トレイト `DriveBarOperation`
 
 | メソッド | 説明 |
 | --- | --- |
 | `get_handle()` | `HWND` を返す |
 | `set_focus()` | フォーカスを移す |
 | `invalidate()` | 再描画をスケジュールする |
-| `resize(x, y, w, h)` | 位置・サイズを変更する |
+| `resize(x, y, w, h)` | 位置・サイズを変更する（島はフィールド高。ドロップダウンは別窓） |
 | `add_drive(drive)` | ドライブ文字列（`"C:"` 等）を追加する |
+| `clear_drives()` | 一覧を全消去し選択を解除する（ホットプラグ再構築 #661） |
 | `get_selected_drive()` | 選択中のドライブ文字列を返す |
-| `select_drive_from_path(path)` | パスからドライブを抽出して選択する |
-| `set_cur_sel(index)` | 選択インデックスを設定する |
-| `set_item_height(index, height)` | アイテム高さを設定する |
-| `apply_font(font)` | フォントを適用する |
+| `select_drive_from_path(path)` | パスからドライブを抽出して選択する（通知は送らない） |
+| `set_cur_sel(index)` | 選択インデックスを設定する（通知は送らない） |
+| `set_item_height(index, height)` | 自前描画のため no-op（互換のため残置） |
+| `apply_font(font)` | 描画フォントを設定する |
+
+### 固有メソッド（`Toolbar` から呼ばれる）
+
+| メソッド | 説明 |
+| --- | --- |
+| `apply_theme(colors, dpi, font)` | `DriveBarColors`・DPI・フォントを反映する |
+| `set_mica_active(active)` | Mica 帯延長の可否（#822）を反映する |
 
 ---
 
 ## 4. パス解析の仕様
 
-`select_drive_from_path(path)` は `std::path::Path::components()` でパスを解析し、`Prefix::Disk` からドライブレターを抽出します。その後 `CB_FINDSTRING` で一致する項目を検索して `CB_SETCURSEL` で選択します。
+`select_drive_from_path(path)` は純粋関数 `drive_index_for_path` に委ね、`std::path::Path::components()` で `Prefix::Disk` からドライブレターを抽出し、一覧を大文字小文字無視で照合します。ディスク配下でないパス（ホーム/セクション/クラウド、UNC）や一致なしでは選択を変えません（従来の `CB_FINDSTRING` と同じ意味論）。
 
 ---
 
-## 5. Win32 メッセージ
+## 5. 選択とナビゲーション
+
+ユーザーがフィールドをクリック（または下矢印 / F4 / Space / Enter）すると、`TrackPopupMenu(TPM_RETURNCMD)` でドライブ一覧のポップアップメニューを島の直下に開きます（現在選択にチェック）。項目が選ばれると選択を更新し、システム COMBOBOX と同じ **`WM_COMMAND(id, CBN_SELCHANGE)`** を親へ送って既存のナビゲーション経路（`command_handler/control.rs`）へ合流します。`select_drive_from_path` / `set_cur_sel` は表示同期のみでこの通知を送りません。
+
+---
+
+## 6. 描画（Mica 対応）
+
+`WM_PAINT` はダブルバッファリングで島を描きます。
+
+- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描画し、島の外周を塗らず Mica を透かす。GDI / GDI+ の `HDC` 経由描画は DIB のアルファを書かず 0 のまま残す（延長フレームでは DWM に透明扱いされて消える）ため、描画後に `GlassBuffer::opacify_round_rect` で**島の角丸領域のアルファを 255 に立てて不透明化**する（角丸の 4 隅はアルファ 0 のまま Mica を透かす）。ドライブ名とシェブロンは `TextTheme`（`DrawThemeTextEx` の `DTT_COMPOSITED`）でアルファ付きに載せる。
+- **Mica 無効時（非対応 OS）:** 従来どおり DDB＋不透明背景（島の外周は帯地 `band_bg` で塗る）へフォールバックし、劣化しない。
+
+### Z オーダー（重要）
+
+DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟**で、コマンドバーは `WS_CLIPSIBLINGS`
+で「自分より**上位**の兄弟」だけを避けて帯を塗る。したがって DriveBar が上位でないと、コマンド
+バーの塗り（グラス commit 含む）が島を上書きして消す。`resize` は `SetWindowPos(HWND_TOP, …)`
+で毎回 DriveBar を兄弟の最前面へ置き直す（旧 COMBOBOX が生成順で最前面だったのと同じ前提）。
+
+配色 `DriveBarColors` は `theme.rs` でカラートークンから導出（島=`layer_fill_default`、枠=`control_stroke_default`、文字=`text_primary`、シェブロン=`text_secondary`）。ライト/ダーク切替・DPI 変更は `LayoutController::apply_theme_all` → `Toolbar::apply_theme` 経由でこの 1 点に追従します。
+
+---
+
+## 7. Win32 メッセージ
 
 | メッセージ | 用途 |
 | --- | --- |
-| `CB_ADDSTRING` | ドライブ項目を追加 |
-| `CB_GETCURSEL` | 選択インデックス取得 |
-| `CB_GETLBTEXTLEN` / `CB_GETLBTEXT` | テキスト取得 |
-| `CB_FINDSTRING` | ドライブ文字列を検索 |
-| `CB_SETCURSEL` | 選択インデックス設定 |
-| `CB_SETITEMHEIGHT` | アイテム高さ設定 |
-| `WM_SETFONT` | フォント適用 |
+| `WM_PAINT` / `WM_ERASEBKGND` | 島の自前描画（背景消去は抑止） |
+| `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡 |
+| `WM_LBUTTONDOWN` | ドロップダウンを開く |
+| `WM_KEYDOWN` / `WM_GETDLGCODE` | 下矢印 / F4 / Space / Enter でドロップダウンを開く |
+| `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |
 
 ---
 
-## 6. 依存関係
+## 8. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
-| `components/toolbar.rs` | `Toolbar` 内で `Option<DriveBar>` として保持 |
+| `components/toolbar.rs` | `Toolbar` 内で `Option<DriveBar>` として保持し、配置・配色・Mica 可否を伝播 |
+| `gdiplus::AaCanvas` | 島の角丸不透明塗り・枠 |
+| `glass_buffer::{GlassBuffer, TextTheme}` | Mica 面への 32bpp DIB 描画とアルファ付きテキスト |
+| `components/menu_builder.rs` | ドロップダウン（`TrackPopupMenu`） |
 
 ---
 
-## 7. リソース管理
+## 9. リソース管理
 
-- `handle` は親ウィンドウ（`Toolbar` の親）の破棄に伴い自動破棄されます。
+- `state` は `GWLP_USERDATA` へ生ポインタで登録し、`Drop` で切り離してから `DestroyWindow` する（破棄後に `wnd_proc` が dangling を触らないため）。
+- `handle` は自前ウィンドウとして `Drop` で破棄します。
