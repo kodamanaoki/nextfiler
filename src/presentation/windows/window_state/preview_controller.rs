@@ -188,10 +188,6 @@ impl PreviewController {
                     lines,
                 }
             }
-            // Phase C で IPreviewHandler をホストする。Phase B では未対応メッセージ。
-            PreviewResult::Handler(_) => {
-                PreviewContent::Message(crate::fl!("preview-meta-unsupported"))
-            }
         }
     }
 }

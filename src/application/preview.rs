@@ -128,42 +128,17 @@ pub struct PreviewMeta {
     pub reason: MetaReason,
 }
 
-/// IPreviewHandler へ委譲するための情報（Phase C で構築）。
-///
-/// application 層を windows 非依存に保つため CLSID は `u128`（`GUID` の 128bit 値）で運ぶ。
-/// クラウド/アーカイブ項目は実ファイルを持たないため、`temp_dir` に一時ディレクトリ guard を
-/// 保持して寿命を延ばし、`temp_path` にその中へ書き出した実ファイルのパスを入れる。ローカル
-/// 項目は `temp_dir` を `None` にして元パスをそのまま `temp_path` に入れる。
-#[derive(Clone)]
-pub struct PreviewHandlerInfo {
-    /// プレビューハンドラの CLSID（`GUID` の 128bit 値）。
-    pub clsid: u128,
-    /// ハンドラへ渡す実ファイルパス（`IInitializeWithFile`）。
-    pub temp_path: PathBuf,
-    /// 一時ファイルの寿命を保持する guard（クラウド/アーカイブ時のみ `Some`）。
-    pub temp_dir: Option<Arc<tempfile::TempDir>>,
-}
-
-impl std::fmt::Debug for PreviewHandlerInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreviewHandlerInfo")
-            .field("clsid", &format_args!("{:032x}", self.clsid))
-            .field("temp_path", &self.temp_path)
-            .field("has_temp_dir", &self.temp_dir.is_some())
-            .finish()
-    }
-}
-
 /// プレビュー解決結果。`PreviewJob` が [`crate::application::job_manager::PreviewReadyPayload`]
 /// に載せて UI スレッドへ運ぶ。すべて `Send`（画像は所有ハンドル、他は値）。
+///
+/// 未対応形式の IPreviewHandler ホスティング（PDF 等）は本基盤の後続 Issue で
+/// `Handler` バリアントとして追加する。現段階では未対応形式は `Meta` フォールバックへ落ちる。
 #[derive(Debug)]
 pub enum PreviewResult {
     /// ネイティブデコード済み画像（所有 DIB）。
     Image(Box<dyn PreviewBitmap>),
     /// テキスト/コード。
     Text(PreviewText),
-    /// IPreviewHandler へ委譲（Phase C）。
-    Handler(PreviewHandlerInfo),
     /// フォールバック（アイコン＋メタデータ）。
     Meta(PreviewMeta),
 }
