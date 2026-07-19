@@ -55,15 +55,16 @@ impl PreviewController {
                 lv.get_focused_item_index()
                     .and_then(|index| lv.item_at(index as usize))
             });
+        // プレビュー対象はファイルのみ（ディレクトリ/親は対象外）。
+        let item = item.filter(|it| !it.file_type.is_dir() && it.file_type != FileType::ParentDir);
         let Some(item) = item else {
+            // 対象なしへ遷移: 旧要求を無効化（世代++ ＋ in-flight キャンセル）してから空表示にする。
+            // これをしないと、直前ファイルのジョブが完了した際に同一世代の結果が採用され、
+            // 「項目なし」を古いファイル内容で上書きしてしまう（レビュー P1）。
+            Self::invalidate(state);
             Self::show_message(state, crate::fl!("preview-empty"));
             return;
         };
-        // ディレクトリ/親はプレビュー対象外。
-        if item.file_type.is_dir() || item.file_type == FileType::ParentDir {
-            Self::show_message(state, crate::fl!("preview-empty"));
-            return;
-        }
 
         let fs = state.ui.pane_manager.panes[pane_index]
             .active_tab()
@@ -85,11 +86,7 @@ impl PreviewController {
         };
 
         // 世代を進め、旧ジョブをキャンセルしてから新規投入する。
-        let target = {
-            let g = &mut state.ui.layout_state.preview_generation;
-            g.0 = g.0.wrapping_add(1);
-            *g
-        };
+        let target = Self::bump_generation(state);
         Self::cancel_in_flight(state);
 
         if let Some(jm) = state.services.job_manager.as_ref() {
@@ -121,11 +118,26 @@ impl PreviewController {
 
     /// プレビュー表示中に選択が消えた/フォルダー移動した等でクリアする。
     pub fn clear(state: &mut WindowState) {
-        Self::cancel_in_flight(state);
+        Self::invalidate(state);
         Self::show_message(state, crate::fl!("preview-empty"));
     }
 
     // ─── 内部ヘルパ ───────────────────────────────────────────────────────
+
+    /// プレビュー要求の世代を進めて新しいターゲットを返す。以後、旧世代の結果は
+    /// `handle_preview_ready` の世代比較で破棄される。
+    fn bump_generation(state: &mut WindowState) -> crate::application::preview::PreviewTarget {
+        let g = &mut state.ui.layout_state.preview_generation;
+        g.0 = g.0.wrapping_add(1);
+        *g
+    }
+
+    /// 現在の要求を無効化する（世代を進め、in-flight ジョブをキャンセルする）。対象なしへの
+    /// 遷移で、キュー済み・実行中の旧ジョブ結果が採用されないようにする。
+    fn invalidate(state: &mut WindowState) {
+        Self::bump_generation(state);
+        Self::cancel_in_flight(state);
+    }
 
     /// ホスト未生成なら生成する。
     fn ensure_host(state: &mut WindowState, window: HWND) {

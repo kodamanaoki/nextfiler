@@ -196,6 +196,11 @@ fn handle_got_focus(state: &mut WindowState, window: HWND, pane_index: usize, hw
     // これは `update_status_bar` まで流れるため、コマンドバーのボタン可否（#677）も
     // ここで一緒に追随する（ツリー側にはこの経路が無いので、あちらは明示的に更新している）。
     PanelHost::url_changed(state, window);
+    // A→B のペインフォーカス移動では B 側の選択サマリが変わらず `ILVN_COMMAND_TARGET_CHANGED`
+    // が出ないため、フォーカス獲得経路でも新 active ペインの選択でプレビューを更新する（#795）。
+    crate::presentation::windows::window_state::PreviewController::update_for_selection(
+        state, pane_index,
+    );
 }
 
 /// 行の活性化（`ILVN_ITEM_ACTIVATED` = List のダブルクリック / Enter）。
