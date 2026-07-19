@@ -36,11 +36,14 @@ impl LayoutController {
             let header_height = crate::presentation::constants::layout::header_band_height(
                 state.ui.theme_state.theme.dpi,
             );
+            // Omnibar 編集系モード中（#833）は帯を延長せず不透明化する（COMBOBOX の退色防止）。
+            // 戻り値は OS の Mica 受理可否そのものを保持し、実効値は `header_mica_effective()` で導く。
+            let editing = state.ui.ui_components.omnibar_mode.uses_edit_control();
             let mica_active = state
                 .ui
                 .theme_state
                 .theme
-                .apply_window_frame_attributes(window, header_height);
+                .apply_window_frame_attributes(window, header_height, !editing);
             state.ui.layout_state.header_mica_active = mica_active;
 
             // 親クライアント領域を明示的に無効化する。WM_PAINT の下地は refresh_colors() 後の
@@ -122,8 +125,9 @@ impl LayoutController {
             ab.apply_font(ui_font);
         }
 
-        // ヘッダー帯の Mica 延長可否（#822）。上のフレーム属性適用で確定済み。
-        let mica_active = state.ui.layout_state.header_mica_active;
+        // ヘッダー帯の Mica 実効可否（#822 / #833）。OS 受理可否は上で確定済みだが、Omnibar
+        // 編集中は帯を不透明化するため実効値（編集中は false）を子へ配る。
+        let mica_active = state.header_mica_effective();
 
         // Breadcrumb Bar（#676）
         // 自前描画なので配色もここで渡す。ライト/ダーク切替（WM_SETTINGCHANGE）と
@@ -144,6 +148,43 @@ impl LayoutController {
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
             tb.apply_theme(bar_colors, drive_colors, dpi, ui_font);
             tb.set_mica_active(mica_active);
+        }
+    }
+
+    /// Omnibar 編集モードの出入りで帯の Mica を実効切り替えする（#833）。
+    ///
+    /// OS が Mica 対応でも、編集系モード（Edit/Filter/Command/Search）中はシステム COMBOBOX が
+    /// 延長フレームのグラス上で退色する。そこで編集中はフレーム延長を 0 へ畳んで帯を不透明化し、
+    /// 抜けたら帯高さぶんへ戻す。子（パンくず／コマンドバー／ドライブバー）の glass 描画も実効値へ
+    /// 合わせ、親の帯塗りを再描画する。ダーク／バックドロップ属性は変えないため、テーマ変更ほど
+    /// 重くなく、編集の出入りごとに呼べる。非対応 OS（`header_mica_active == false`）では実効値が
+    /// 常に false のため延長 0・不透明のまま変化せず、従来表示を保つ。
+    pub fn apply_header_backdrop(state: &mut WindowState, window: HWND) {
+        if window.0.is_null() {
+            return;
+        }
+        let effective = state.header_mica_effective();
+        let header_height = crate::presentation::constants::layout::header_band_height(
+            state.ui.theme_state.theme.dpi,
+        );
+        let top = if effective { header_height } else { 0 };
+        state
+            .ui
+            .theme_state
+            .theme
+            .set_header_frame_extension(window, top);
+
+        // 子の glass 描画切替（各 set_mica_active は変化時に自身を再描画する）。
+        if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
+            bc.set_mica_active(effective);
+        }
+        if let Some(tb) = state.ui.ui_components.toolbar.as_mut() {
+            tb.set_mica_active(effective);
+        }
+
+        // 親クライアント領域（子に覆われない帯の隙間・下地）を塗り直す。子は上で個別に無効化済み。
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, true);
         }
     }
 

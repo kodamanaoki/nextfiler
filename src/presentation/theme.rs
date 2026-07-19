@@ -362,10 +362,19 @@ impl Theme {
     /// コマンドバー）は #676 / #677 で自前描画へ移ったため、延長領域のグラス面へ
     /// アルファ付きで描き直せる（背景はアルファ 0＝Mica、文字・アイコンはアルファ 255）。
     ///
-    /// 戻り値は Mica（システムバックドロップ）が受理されフレームを延長したか。呼び出し元は
+    /// 戻り値は Mica（システムバックドロップ）が受理されたか（＝OS の帯延長対応可否）。呼び出し元は
     /// これを保持し、親 WM_PAINT の帯スキップや子 renderer のグラス描画切替に使う。非対応 OS
     /// （属性が未知で `DwmSetWindowAttribute` が失敗）では延長せず、従来の不透明帯へフォールバックする。
-    pub fn apply_window_frame_attributes(&self, hwnd: HWND, header_height: i32) -> bool {
+    ///
+    /// `extend` は帯を実際に延長するか。Omnibar 編集モード中（#833）は COMBOBOX が延長フレーム上で
+    /// 退色するため `false` を渡して延長量を 0 に畳み、帯を一時的に不透明化する（Mica 受理可否
+    /// 自体は戻り値でそのまま返す）。
+    pub fn apply_window_frame_attributes(
+        &self,
+        hwnd: HWND,
+        header_height: i32,
+        extend: bool,
+    ) -> bool {
         use windows::Win32::Graphics::Dwm::{
             DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
             DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -393,9 +402,13 @@ impl Theme {
             )
             .is_ok();
 
-            // Mica が有効なときだけ帯高さぶんフレームを上へ延長する。無効なら延長量 0
-            // （＝クライアント全面が通常描画）に戻し、従来の不透明帯を保つ。
-            let top = if backdrop_ok { header_height.max(0) } else { 0 };
+            // Mica が有効かつ延長要求があるときだけ帯高さぶんフレームを上へ延長する。無効／編集中
+            // （#833）は延長量 0（＝クライアント全面が通常描画）に戻し、従来の不透明帯を保つ。
+            let top = if backdrop_ok && extend {
+                header_height.max(0)
+            } else {
+                0
+            };
             let margins = MARGINS {
                 cxLeftWidth: 0,
                 cxRightWidth: 0,
@@ -405,6 +418,24 @@ impl Theme {
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
             backdrop_ok
+        }
+    }
+
+    /// フレーム延長量だけを設定し直す（#833）。ダーク／バックドロップ属性は触らず、
+    /// `DwmExtendFrameIntoClientArea` の `cyTopHeight` のみを 0↔帯高さで切り替える軽い入口。
+    /// Omnibar 編集モードの出入りで帯の Mica を実効切り替えするために使う（Mica 受理可否の
+    /// 再問い合わせを避け、ちらつき要因を減らす）。
+    pub fn set_header_frame_extension(&self, hwnd: HWND, top: i32) {
+        use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+        use windows::Win32::UI::Controls::MARGINS;
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: top.max(0),
+            cyBottomHeight: 0,
+        };
+        unsafe {
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         }
     }
 

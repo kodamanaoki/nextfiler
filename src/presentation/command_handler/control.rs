@@ -92,7 +92,7 @@ impl ControlEventHandler {
             // 検索は各モードの解除経路（Esc・確定）を持つため、ここでは畳まない。
             // `on_edit_focus_lost` は mode==Edit 以外では何もしない。
             if code == CBN_KILLFOCUS {
-                OmnibarController::on_edit_focus_lost(state);
+                OmnibarController::on_edit_focus_lost(state, window);
                 return Some(LRESULT(0));
             }
 

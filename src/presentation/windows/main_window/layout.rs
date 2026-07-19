@@ -56,7 +56,8 @@ pub unsafe fn handle(
             let mut fill = ps.rcPaint;
             if !state_ptr.is_null() {
                 let state = unsafe { &*state_ptr };
-                if state.ui.layout_state.header_mica_active {
+                // Omnibar 編集中（#833）は実効 Mica が false になり、帯を塗って不透明化する。
+                if state.header_mica_effective() {
                     let header = crate::presentation::constants::layout::header_band_height(
                         state.ui.theme_state.theme.dpi,
                     );

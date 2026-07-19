@@ -180,4 +180,15 @@ pub struct WindowState {
     pub services: WindowServices,
 }
 
-impl WindowState {}
+impl WindowState {
+    /// ヘッダー帯の Mica を実効的に有効とみなすか（#833）。
+    ///
+    /// OS が Mica を受理していても（[`LayoutState::header_mica_active`]）、Omnibar が編集系モード
+    /// （Edit/Filter/Command/Search）のときはシステム COMBOBOX が延長フレームのグラス上で退色する。
+    /// そのため編集中は実効的に無効とみなし、帯を不透明化する（フレーム延長 0・親の帯塗り・子の
+    /// glass 描画切替の判断をこの 1 箇所へ寄せる）。
+    pub fn header_mica_effective(&self) -> bool {
+        self.ui.layout_state.header_mica_active
+            && !self.ui.ui_components.omnibar_mode.uses_edit_control()
+    }
+}
