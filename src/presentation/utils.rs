@@ -85,11 +85,14 @@ pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
 
 /// 現在フォルダーがサブツリー一括適用（#485・`ApplyViewPropsJob`）の対象にできる
 /// 「実ディレクトリツリー」か。走査は開始時の `FileSystem` を子孫にも使い続けるため、
-/// ルートしか列挙できない疑似 FS を起点にすると走査が直下で破綻し、子孫を全置換だけして
-/// サブツリーには適用しない不整合が起きる。以下は対象外とする:
+/// ルート（や site）以外を `PathNotFound` にする疑似 FS を起点にすると走査が直下で破綻し、
+/// 子孫を全置換だけしてサブツリーには適用しない不整合が起きる。以下は対象外とする:
 /// - 検索結果（`search://`）: 一時ビュー。
 /// - セクション見出し（`pinned://` / `drives://` / `cloud://`）: `SectionRootFileSystem` は
 ///   ルート以外を `PathNotFound` にする。
+/// - 合成ルート（`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://{url}` /
+///   各クラウドサービスルート・OneDrive ログインプレースホルダー）: 子で実 FS へ切り替わるため、
+///   開始時の疑似 FS ではルート/site 以外（実ドライブ/ライブラリ URL）を列挙できない。
 /// - ごみ箱（Shell の RecycleBin）: 再帰適用の意味を持たない。
 pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
     if vpath.search_base().is_some() {
@@ -97,6 +100,17 @@ pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
     }
     if is_pinned_root(vpath) || is_drives_root(vpath) || is_cloud_root(vpath) {
         return false;
+    }
+    // 合成ルート（子で実 FS へ切り替わる疑似 FS）。いずれも `VirtualPath::Physical` の
+    // 疑似パス文字列で表現される（section roots と同様）。
+    if let VirtualPath::Physical(p) = vpath {
+        let s = p.to_string_lossy();
+        if s == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH
+            || s == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH
+            || is_synthetic_container_path(&s)
+        {
+            return false;
+        }
     }
     if let VirtualPath::Shell(s) = vpath
         && s.to_ascii_uppercase()
@@ -139,6 +153,31 @@ mod tests {
         )));
         assert!(!supports_apply_view_props(&VirtualPath::from_physical(
             PathBuf::from(crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH)
+        )));
+    }
+
+    #[test]
+    fn test_supports_apply_view_props_rejects_synthetic_roots() {
+        // 合成ルート（子で実 FS へ切り替わる疑似 FS）も対象外（#485 レビュー P1 再指摘）。
+        // OneDriveRootFileSystem / SharePointRootFileSystem は root/site 以外を PathNotFound に
+        // するため、起点にすると走査が直下で止まり実ドライブ/ライブラリを全置換してしまう。
+        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH)
+        )));
+        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH)
+        )));
+        // sharepoint-site://{site_url} サイトノード（接頭辞一致）。
+        let site = format!(
+            "{}https://contoso.sharepoint.com/sites/Team",
+            crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX
+        );
+        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(site)
+        )));
+        // OneDrive ログインプレースホルダー。
+        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_PERSONAL_PATH)
         )));
     }
 
