@@ -588,3 +588,83 @@ fn test_apply_view_props_job_propagates_root_error_but_skips_descendant_errors()
         "bad は収集し（実在フォルダー）、その配下エラーは黙ってスキップ"
     );
 }
+
+// ---- PreviewJob キャンセル（#795）----
+
+/// テキストを 1 件返すだけのスタブ解決器。
+struct StubTextResolver;
+impl crate::application::preview::PreviewResolver for StubTextResolver {
+    fn resolve(
+        &self,
+        _request: &crate::application::preview::PreviewRequest,
+    ) -> Result<crate::application::preview::PreviewResult, AppError> {
+        Ok(crate::application::preview::PreviewResult::Text(
+            crate::application::preview::PreviewText {
+                text: "ok".into(),
+                truncated: false,
+                encoding: crate::application::preview::TextEncoding::Utf8,
+            },
+        ))
+    }
+}
+
+/// 通知回数を数えるスパイ notifier。
+#[derive(Default)]
+struct CountingPreviewNotifier {
+    count: std::sync::atomic::AtomicUsize,
+}
+impl PreviewReadyNotifier for CountingPreviewNotifier {
+    fn notify_preview_ready(&self, _payload: PreviewReadyPayload) {
+        self.count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn make_preview_request() -> crate::application::preview::PreviewRequest {
+    crate::application::preview::PreviewRequest {
+        fs: Arc::new(MockFileSystem::new(vec![])),
+        path: PathBuf::from("/x/a.txt"),
+        display_name: "a.txt".into(),
+        file_type: crate::domain::file_system::FileType::File,
+        size: 2,
+        is_virtual: false,
+    }
+}
+
+fn run_preview_job(cancelled: bool) -> usize {
+    let notifier = Arc::new(CountingPreviewNotifier::default());
+    let job = PreviewJob {
+        target: crate::application::preview::PreviewTarget(1),
+        request: make_preview_request(),
+        resolver: Arc::new(StubTextResolver),
+        preview_notifier: notifier.clone(),
+    };
+    let token = std::sync::atomic::AtomicBool::new(cancelled);
+    let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
+        &noop_progress;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        transfer_undo: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx).unwrap();
+    notifier.count.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn preview_job_notifies_when_not_cancelled() {
+    assert_eq!(run_preview_job(false), 1, "未キャンセルなら結果を 1 回通知する");
+}
+
+#[test]
+fn preview_job_skips_notification_when_pre_cancelled() {
+    // 選択が高速に移動して実行前に request_cancel された状況（#795 受け入れ条件）。
+    assert_eq!(
+        run_preview_job(true),
+        0,
+        "実行前にキャンセル済みなら通知しない（前の生成が破棄される）"
+    );
+}
