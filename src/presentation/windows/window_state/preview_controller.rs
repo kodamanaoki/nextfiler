@@ -191,21 +191,33 @@ impl PreviewController {
                 }
                 PreviewContent::Text(body)
             }
-            PreviewResult::Meta(m) => {
-                let reason = match m.reason {
-                    MetaReason::Unsupported => crate::fl!("preview-meta-unsupported"),
-                    MetaReason::TooLarge => crate::fl!("preview-meta-too-large"),
-                    MetaReason::DecodeFailed => crate::fl!("preview-meta-failed"),
-                };
-                let lines = vec![reason, format_size(m.size)];
-                // 実ファイル（非仮想）のみシステムアイコンを引ける。
-                let icon_path = (!m.is_virtual).then(|| m.path.clone());
-                PreviewContent::Meta {
-                    icon_path,
-                    title: m.display_name,
-                    lines,
-                }
-            }
+            // OS の IPreviewHandler でホストする（PDF 等、#849）。実ホスティングは PreviewHost が
+            // UI スレッドで行い、失敗時は同梱のフォールバック（メタ表示）へ落とす。
+            PreviewResult::Handler(h) => PreviewContent::Handler {
+                clsid: h.clsid,
+                file_path: h.file_path,
+                tempdir: h._tempdir,
+                fallback: Box::new(Self::meta_content(h.fallback_meta)),
+            },
+            PreviewResult::Meta(m) => Self::meta_content(m),
+        }
+    }
+
+    /// メタ情報を描画内容（`PreviewContent::Meta`）へ変換する（i18n 済み）。フォールバック表示と
+    /// 通常のメタ表示で共有する。
+    fn meta_content(m: crate::application::preview::PreviewMeta) -> PreviewContent {
+        let reason = match m.reason {
+            MetaReason::Unsupported => crate::fl!("preview-meta-unsupported"),
+            MetaReason::TooLarge => crate::fl!("preview-meta-too-large"),
+            MetaReason::DecodeFailed => crate::fl!("preview-meta-failed"),
+        };
+        let lines = vec![reason, format_size(m.size)];
+        // 実ファイル（非仮想）のみシステムアイコンを引ける。
+        let icon_path = (!m.is_virtual).then(|| m.path.clone());
+        PreviewContent::Meta {
+            icon_path,
+            title: m.display_name,
+            lines,
         }
     }
 }

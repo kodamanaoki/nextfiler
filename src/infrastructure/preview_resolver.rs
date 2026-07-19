@@ -1,8 +1,13 @@
-//! ネイティブプレビュー解決バックエンド（#795）。
+//! ネイティブプレビュー解決バックエンド（#795 / #849）。
 //!
 //! [`crate::application::preview::PreviewResolver`] の既定実装。拡張子で分類し、画像は WIC で
 //! 32bpp DIB へデコード、テキストは先頭プレフィックスを読んでエンコーディング判定する。いずれにも
-//! 該当しない形式はメタ表示へ落とす（IPreviewHandler ホスティングは #849 で追加予定）。
+//! 該当しない形式は OS の IPreviewHandler（PDF 等）を試し、CLSID をレジストリから解決して
+//! [`PreviewResult::Handler`] を返す（#849）。ハンドラ未登録ならメタ表示へ落とす。
+//!
+//! ハンドラの実ホスティング（COM 生成・`DoPreview`）は STA 束縛のため UI スレッド（presentation
+//! 層）が担い、本モジュールは「CLSID 解決」と「実ファイルの用意（仮想ファイルは一時ファイルへ
+//! spill）」までを担う。CLSID は `u128` で運び application 層を windows 非依存に保つ。
 //!
 //! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA 初期化済み
 //! （[`crate::infrastructure::com_scope::ComScope`]）のため、本モジュールでは追加の COM 初期化を
@@ -11,11 +16,13 @@
 //! （サムネイル [`crate::infrastructure::thumbnail`] と同方針）。
 
 use crate::application::preview::{
-    self, MAX_IMAGE_BYTES, MetaReason, PreviewBitmap, PreviewCategory, PreviewMeta, PreviewRequest,
-    PreviewResolver, PreviewResult, PreviewText, TEXT_PREVIEW_LIMIT_BYTES,
+    self, MAX_HANDLER_SPILL_BYTES, MAX_IMAGE_BYTES, MetaReason, PreviewBitmap, PreviewCategory,
+    PreviewHandler, PreviewMeta, PreviewRequest, PreviewResolver, PreviewResult, PreviewText,
+    TEXT_PREVIEW_LIMIT_BYTES,
 };
 use crate::domain::error::AppError;
 use std::io::Read;
+use std::path::PathBuf;
 
 /// WIC でデコードした 32bpp DIB（`HBITMAP`）を所有し、Drop で `DeleteObject` する。
 ///
@@ -91,6 +98,57 @@ impl NativePreviewResolver {
         let text: PreviewText = preview::decode_text_prefix(&bytes, more);
         Ok(PreviewResult::Text(text))
     }
+
+    /// 未対応形式を OS の IPreviewHandler でホストするための材料を用意する（#849）。
+    ///
+    /// 拡張子からプレビューハンドラの CLSID をレジストリで引き、見つからなければ `Meta(Unsupported)`。
+    /// 実ファイルは、ローカル実ファイルなら元パスをそのまま、仮想（クラウド/アーカイブ）なら
+    /// 一時ファイルへ書き出して渡す（上限超過は `Meta(TooLarge)`）。実際の COM 生成・`DoPreview`
+    /// は UI スレッド（presentation 層）が行う。
+    fn resolve_handler(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
+        // 拡張子（先頭ドット付き・小文字）。無ければハンドラは引けない。
+        let Some(ext) = request
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        else {
+            return Ok(meta(request, MetaReason::Unsupported));
+        };
+
+        // CLSID をレジストリから解決。未登録ならメタ表示へ。
+        let Some(clsid) = resolve_preview_handler_clsid(&ext) else {
+            return Ok(meta(request, MetaReason::Unsupported));
+        };
+
+        // ハンドラへ渡す実ファイルを用意する。
+        let (file_path, tempdir) = if request.is_virtual {
+            // 仮想ファイルは実体が無いため一時ファイルへ spill（上限ガード）。
+            if request.size > MAX_HANDLER_SPILL_BYTES {
+                return Ok(meta(request, MetaReason::TooLarge));
+            }
+            let (bytes, more) = read_bounded(request, MAX_HANDLER_SPILL_BYTES as usize)?;
+            if more {
+                return Ok(meta(request, MetaReason::TooLarge));
+            }
+            match spill_to_temp(&bytes, &request.display_name) {
+                Ok((dir, path)) => (path, Some(dir)),
+                // spill 失敗はメタ表示へ落とす（クラッシュしない）。
+                Err(_) => return Ok(meta(request, MetaReason::DecodeFailed)),
+            }
+        } else {
+            // ローカル実ファイルは元パスを直接渡す（spill 不要）。
+            (request.path.clone(), None)
+        };
+
+        Ok(PreviewResult::Handler(PreviewHandler {
+            clsid,
+            file_path,
+            _tempdir: tempdir,
+            // UI 側ホスティング失敗時のフォールバック（ハンドラは登録済みなので DecodeFailed）。
+            fallback_meta: meta_of(request, MetaReason::DecodeFailed),
+        }))
+    }
 }
 
 impl Default for NativePreviewResolver {
@@ -104,22 +162,27 @@ impl PreviewResolver for NativePreviewResolver {
         match preview::classify(&request.path) {
             PreviewCategory::Image => self.resolve_image(request),
             PreviewCategory::Text => self.resolve_text(request),
-            // #849 で IPreviewHandler を試す予定。現段階では未対応メタ表示へ落とす。
-            PreviewCategory::Other => Ok(meta(request, MetaReason::Unsupported)),
+            // 未対応形式は OS の IPreviewHandler を試し、未登録ならメタ表示へ落とす（#849）。
+            PreviewCategory::Other => self.resolve_handler(request),
         }
     }
 }
 
-/// メタ表示（フォールバック）結果を組み立てる。
-fn meta(request: &PreviewRequest, reason: MetaReason) -> PreviewResult {
-    PreviewResult::Meta(PreviewMeta {
+/// メタ情報（フォールバック表示の中身）を組み立てる。
+fn meta_of(request: &PreviewRequest, reason: MetaReason) -> PreviewMeta {
+    PreviewMeta {
         path: request.path.clone(),
         display_name: request.display_name.clone(),
         size: request.size,
         file_type: request.file_type,
         is_virtual: request.is_virtual,
         reason,
-    })
+    }
+}
+
+/// メタ表示（フォールバック）結果を組み立てる。
+fn meta(request: &PreviewRequest, reason: MetaReason) -> PreviewResult {
+    PreviewResult::Meta(meta_of(request, reason))
 }
 
 /// `request.fs.open_read` で先頭最大 `limit` バイトを読む。戻り値の 2 要素目は「上限を超えて
@@ -136,6 +199,146 @@ fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool
         buf.truncate(limit);
     }
     Ok((buf, more))
+}
+
+/// バイト列を一時ディレクトリ内に `file_name`（元の名前・拡張子を保持）で書き出し、
+/// `(ディレクトリ guard, 書き出したパス)` を返す。
+///
+/// IPreviewHandler は拡張子から自身の対象を判定するハンドラが多く、`SHCreateItemFromParsingName`
+/// や `IInitializeWithFile` も実ファイルパスを要求するため、`tempfile::NamedTempFile`（ランダム名で
+/// 拡張子が保てない）ではなく一時ディレクトリ内へ元の名前で書き出す
+/// （[`crate::application::navigator`] の `spill_to_temp` と同方針）。
+fn spill_to_temp(bytes: &[u8], file_name: &str) -> Result<(tempfile::TempDir, PathBuf), AppError> {
+    let dir = tempfile::tempdir().map_err(AppError::Io)?;
+    let file_path = dir.path().join(file_name);
+    std::fs::write(&file_path, bytes).map_err(AppError::Io)?;
+    Ok((dir, file_path))
+}
+
+/// 拡張子（先頭ドット付き・小文字、例 `".pdf"`）に対応するプレビューハンドラの CLSID を
+/// レジストリから解決する。見つからなければ `None`。CLSID は `u128` で返す（application 層を
+/// windows 非依存に保つ）。
+///
+/// 探索順（`IPreviewHandler` の shellex カテゴリ GUID `{8895b1c6-...}` の既定値を読む）:
+/// 1. `HKCR\.ext\shellex\{...}`（拡張子直下に登録するハンドラ）
+/// 2. `HKCR\.ext`（既定値 = ProgID）→ `HKCR\<ProgID>\shellex\{...}`
+/// 3. `HKCR\SystemFileAssociations\.ext\shellex\{...}`（システム関連付け）
+fn resolve_preview_handler_clsid(ext_with_dot: &str) -> Option<u128> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+
+    /// プレビューハンドラ shellex カテゴリの GUID（`IPreviewHandler` の IID）。
+    const PREVIEW_SHELLEX: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
+
+    // 1. 拡張子直下の shellex。
+    if let Some(clsid) = read_reg_default(
+        HKEY_CLASSES_ROOT,
+        &format!("{ext_with_dot}\\shellex\\{PREVIEW_SHELLEX}"),
+    )
+    .and_then(|s| parse_clsid_string(&s))
+    {
+        return Some(clsid);
+    }
+
+    // 2. 拡張子 → ProgID → shellex。
+    if let Some(progid) = read_reg_default(HKEY_CLASSES_ROOT, ext_with_dot)
+        && let Some(clsid) = read_reg_default(
+            HKEY_CLASSES_ROOT,
+            &format!("{progid}\\shellex\\{PREVIEW_SHELLEX}"),
+        )
+        .and_then(|s| parse_clsid_string(&s))
+    {
+        return Some(clsid);
+    }
+
+    // 3. SystemFileAssociations。
+    read_reg_default(
+        HKEY_CLASSES_ROOT,
+        &format!("SystemFileAssociations\\{ext_with_dot}\\shellex\\{PREVIEW_SHELLEX}"),
+    )
+    .and_then(|s| parse_clsid_string(&s))
+}
+
+/// レジストリキーの既定値（`REG_SZ`）を文字列として読む。存在しない/読めない場合は `None`。
+fn read_reg_default(root: windows::Win32::System::Registry::HKEY, subkey: &str) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hkey = windows::Win32::System::Registry::HKEY::default();
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        // まず必要バイト数を問い合わせる（既定値 = 名前 None）。
+        let mut value_type = REG_VALUE_TYPE::default();
+        let mut size: u32 = 0;
+        let query = RegQueryValueExW(
+            hkey,
+            PCWSTR::null(),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut size),
+        );
+        if query != ERROR_SUCCESS || size == 0 {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+
+        // size はバイト数。UTF-16 単位数へ切り上げ、末尾に余裕を持たせて読む。
+        let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
+        let mut read_size = (buf.len() * 2) as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            PCWSTR::null(),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut read_size),
+        );
+        let _ = RegCloseKey(hkey);
+        if res != ERROR_SUCCESS {
+            return None;
+        }
+
+        // 終端 NUL より前を文字列化する。
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]);
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+/// GUID 文字列（`"{8895B1C6-...}"` / ハイフン有無・大小問わず）を `u128` へ変換する。
+///
+/// 波括弧とハイフンを除いた 32 桁の 16 進を big-endian の `u128` として解釈する。これは
+/// `windows::core::GUID::from_u128` の並び（`data1` を上位に置く）と一致するため、presentation 層で
+/// `GUID::from_u128` へ復元すれば元の CLSID に戻る。桁数不正・非 16 進は `None`。
+fn parse_clsid_string(s: &str) -> Option<u128> {
+    let hex: String = s
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>();
+    if hex.len() != 32 {
+        return None;
+    }
+    u128::from_str_radix(&hex, 16).ok()
 }
 
 /// バイト列を WIC でデコードし、32bpp PBGRA のトップダウン DIB（`HBITMAP`）を生成する。
@@ -319,6 +522,30 @@ mod tests {
             }
             other => panic!("expected Text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_clsid_string_roundtrips_with_guid_from_u128() {
+        // 波括弧・ハイフン付きの標準表記。
+        let clsid =
+            parse_clsid_string("{8895B1C6-B41F-4C1C-A562-0D564250836F}").expect("valid guid");
+        assert_eq!(clsid, 0x8895b1c6_b41f_4c1c_a562_0d564250836f);
+        // GUID::from_u128 で復元すると元の GUID になる（presentation 側の復元経路と一致）。
+        let guid = windows::core::GUID::from_u128(clsid);
+        assert_eq!(guid.data1, 0x8895b1c6);
+        assert_eq!(guid.data2, 0xb41f);
+        assert_eq!(guid.data3, 0x4c1c);
+        assert_eq!(guid.data4, [0xa5, 0x62, 0x0d, 0x56, 0x42, 0x50, 0x83, 0x6f]);
+    }
+
+    #[test]
+    fn parse_clsid_string_rejects_malformed() {
+        assert!(parse_clsid_string("").is_none());
+        assert!(parse_clsid_string("not-a-guid").is_none());
+        // 桁数不足。
+        assert!(parse_clsid_string("{8895B1C6}").is_none());
+        // 32 桁だが非 16 進を含む（G）。
+        assert!(parse_clsid_string("GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG").is_none());
     }
 
     #[test]
