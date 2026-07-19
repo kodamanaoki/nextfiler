@@ -19,13 +19,14 @@ use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
+use crate::domain::search_backend::SearchBackendProvider;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::box_filesystem::BoxFileSystem;
 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
 use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
-use crate::infrastructure::search_filesystem::SearchFileSystem;
+use crate::infrastructure::search_filesystem::build_search_backends;
 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
 use crate::infrastructure::sharepoint_root_filesystem::{
     SHAREPOINT_ROOT_PATH, SHAREPOINT_SITE_PREFIX, SharePointRootFileSystem,
@@ -167,10 +168,13 @@ impl SchemeProvider for SectionSchemeProvider {
     }
 }
 
-/// 検索結果ロケーション（`search://{base}?q={term}...`, #482）。base 配下を再帰走査する
-/// 疑似 FS を返す。クエリごとに状態が異なるため毎回構築する。基底はローカルフォルダーのみ。
+/// 検索結果ロケーション（`search://{base}?q={term}...`, #482）。base とクエリ条件に応じて
+/// [`SearchBackendProvider`] レジストリからバックエンドを選び、その検索結果疑似 FS を返す
+/// （#886）。クエリごとに状態が異なるため毎回構築する。既定は絶対ローカルフォルダーを
+/// 走査する再帰走査バックエンド。対応するバックエンドが無い基底は明示エラーになる。
 struct SearchSchemeProvider {
-    local_fs: Arc<dyn FileSystem>,
+    /// 検索バックエンドの登録済みレジストリ（先頭一致で評価）。
+    backends: Vec<Arc<dyn SearchBackendProvider>>,
 }
 
 impl SchemeProvider for SearchSchemeProvider {
@@ -189,19 +193,17 @@ impl SchemeProvider for SearchSchemeProvider {
                 path.to_string_lossy()
             )));
         };
-        // is_absolute() は疑似ルート（`onedrive-root://` 等の `://` 入り Physical）と
-        // 相対パス（CWD 依存になる）の両方を弾く（pane_controller 等と同じイディオム）。
-        match base.as_ref() {
-            VirtualPath::Physical(p) if p.is_absolute() => Ok(Arc::new(SearchFileSystem::new(
-                self.local_fs.clone(),
-                p.clone(),
-                query.clone(),
-            ))),
-            other => Err(AppError::InvalidPath(format!(
-                "search:// supports only absolute local folders: {}",
-                other.to_string_lossy()
-            ))),
+        // 基底スキームとクエリ条件の能力宣言（`supports`）で先頭一致のバックエンドを選ぶ。
+        // 旧「絶対ローカル固定」判定は再帰走査バックエンドの `supports` に移設済み（#886）。
+        for backend in &self.backends {
+            if backend.supports(base, query) {
+                return backend.create(base, query);
+            }
         }
+        Err(AppError::InvalidPath(format!(
+            "no search backend supports base: {}",
+            base.to_string_lossy()
+        )))
     }
 }
 
@@ -421,7 +423,7 @@ pub(super) fn build_scheme_providers(
         }),
         // ── 非 Physical バリアント ──
         Arc::new(SearchSchemeProvider {
-            local_fs: local_fs.clone(),
+            backends: build_search_backends(local_fs.clone()),
         }),
         Arc::new(ArchiveSchemeProvider {
             providers: archive_providers,

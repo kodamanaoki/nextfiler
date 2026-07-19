@@ -26,7 +26,8 @@ use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ShellActionFileSystem,
     VecSink, WritableFileSystem,
 };
-use crate::domain::virtual_path::{SearchMatcher, SearchQuery};
+use crate::domain::search_backend::SearchBackendProvider;
+use crate::domain::virtual_path::{SearchMatcher, SearchQuery, VirtualPath};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -193,6 +194,60 @@ impl FileSystem for SearchFileSystem {
         // 圧縮は宛先既定パスが検索ロケーション URL になり実体を持たないため非対応
         None
     }
+}
+
+// ─── 検索バックエンドレジストリ（#886）────────────────────────────────────────
+
+/// 既定の検索バックエンド。基底フォルダー配下を深さ優先で再帰走査し、[`SearchQuery`] の
+/// 全条件（名前の部分一致・種類・更新日時）で照合する現行実装（[`SearchFileSystem`]）を供給する。
+///
+/// 能力: 基底は**絶対ローカルフォルダー**（`VirtualPath::Physical` かつ `is_absolute()`）のみ。
+/// `is_absolute()` は疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）と相対パス
+/// （CWD 依存になる）の両方を弾く。クエリ条件は全種別に対応するため、対応可否は基底だけで決まる。
+pub struct RecursiveWalkSearchBackend {
+    /// 走査・委譲先の基底 FS（ローカル FS）。
+    local_fs: Arc<dyn FileSystem>,
+}
+
+impl RecursiveWalkSearchBackend {
+    pub fn new(local_fs: Arc<dyn FileSystem>) -> Self {
+        Self { local_fs }
+    }
+}
+
+impl SearchBackendProvider for RecursiveWalkSearchBackend {
+    fn supports(&self, base: &VirtualPath, _query: &SearchQuery) -> bool {
+        matches!(base, VirtualPath::Physical(p) if p.is_absolute())
+    }
+
+    fn create(
+        &self,
+        base: &VirtualPath,
+        query: &SearchQuery,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        let VirtualPath::Physical(p) = base else {
+            return Err(AppError::InvalidPath(format!(
+                "recursive-walk search backend supports only absolute local folders: {}",
+                base.to_string_lossy()
+            )));
+        };
+        Ok(Arc::new(SearchFileSystem::new(
+            self.local_fs.clone(),
+            p.clone(),
+            query.clone(),
+        )))
+    }
+}
+
+/// 検索バックエンドの登録済みレジストリを構築する（先頭一致で評価）。
+///
+/// **新バックエンドの追加はこのベクタへ 1 行足すだけで完結する**（Everything #651 /
+/// 内容検索 #800 / クラウド基底 #652）。より特殊なバックエンドを前に、汎用のフォールバック
+/// （現状は [`RecursiveWalkSearchBackend`]）を末尾に置く。
+pub fn build_search_backends(
+    local_fs: Arc<dyn FileSystem>,
+) -> Vec<Arc<dyn SearchBackendProvider>> {
+    vec![Arc::new(RecursiveWalkSearchBackend::new(local_fs))]
 }
 
 #[cfg(test)]
@@ -491,5 +546,78 @@ mod tests {
         assert!(search_fs.as_writable().is_some());
         // 圧縮は宛先が検索 URL になるため非対応のまま
         assert!(search_fs.as_compressible().is_none());
+    }
+
+    // ─── 検索バックエンドレジストリ（#886）────────────────────────────────
+
+    /// 絶対ローカルフォルダーを表す `Search` の基底。
+    fn abs_local_base() -> VirtualPath {
+        VirtualPath::Physical(PathBuf::from(r"C:\work"))
+    }
+
+    #[test]
+    fn recursive_walk_backend_supports_absolute_local_base() {
+        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()));
+        // 任意のクエリ条件でも、対応可否は絶対ローカル基底かどうかだけで決まる。
+        assert!(backend.supports(&abs_local_base(), &SearchQuery::new("x")));
+        assert!(backend.supports(&abs_local_base(), &SearchQuery::default()));
+    }
+
+    #[test]
+    fn recursive_walk_backend_rejects_relative_and_pseudo_root_base() {
+        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()));
+        let q = SearchQuery::new("x");
+        // 相対パス（CWD 依存）は非対応。
+        assert!(!backend.supports(&VirtualPath::Physical(PathBuf::from(r"work\sub")), &q));
+        // 疑似ルート（`://` 入り Physical。is_absolute() が false）は非対応。
+        assert!(!backend.supports(&VirtualPath::Physical(PathBuf::from("onedrive-root://")), &q));
+        // 非 Physical バリアント（クラウド等）は #652 まで非対応。
+        assert!(!backend.supports(
+            &VirtualPath::Dropbox {
+                url: "dropbox://root".to_string(),
+            },
+            &q
+        ));
+    }
+
+    #[test]
+    fn recursive_walk_backend_create_builds_working_search_fs() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("report.txt"), b"x").unwrap();
+        fs::write(temp.path().join("other.txt"), b"x").unwrap();
+
+        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()));
+        let base = VirtualPath::Physical(temp.path().to_path_buf());
+        let search_fs = backend.create(&base, &SearchQuery::new("report")).unwrap();
+        // 生成された FS は現行の SearchFileSystem と同じく検索を実行できる。
+        let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["report.txt"]);
+    }
+
+    #[test]
+    fn recursive_walk_backend_create_rejects_non_local_base() {
+        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()));
+        let result = backend.create(
+            &VirtualPath::Dropbox {
+                url: "dropbox://root".to_string(),
+            },
+            &SearchQuery::new("x"),
+        );
+        // Arc<dyn FileSystem> は Debug 未実装のため unwrap_err() は使えない。
+        assert!(matches!(result, Err(AppError::InvalidPath(_))));
+    }
+
+    #[test]
+    fn registry_selects_default_backend_for_local_base() {
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()));
+        // 既定レジストリには少なくとも再帰走査バックエンドが 1 つ登録されている。
+        assert!(!backends.is_empty());
+        let q = SearchQuery::new("x");
+        let base = abs_local_base();
+        assert!(
+            backends.iter().any(|b| b.supports(&base, &q)),
+            "絶対ローカル基底に対応するバックエンドが登録されているべき"
+        );
     }
 }
