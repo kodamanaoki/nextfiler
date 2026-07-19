@@ -45,6 +45,18 @@ pub mod glyph {
     pub const SHOW_HIDDEN: u16 = 0xE890;
     /// 下向きシェブロン（`ChevronDown`）。DriveBar のドロップダウン記号（#832）。
     pub const CHEVRON_DOWN: u16 = 0xE70D;
+    /// 開く（`OpenFile`）。コンテキストメニューの「開く」（#678）。
+    pub const OPEN: u16 = 0xE8E5;
+    /// プロパティ（`Info`）。コンテキストメニューの「プロパティ」（#678）。
+    pub const PROPERTIES: u16 = 0xE946;
+    /// 更新（`Refresh`）。コンテキストメニューの「最新の情報に更新」（#678）。
+    pub const REFRESH: u16 = 0xE72C;
+    /// ピン留め（`Pin`）。コンテキストメニューのピン留め追加/解除（#678）。
+    pub const PIN: u16 = 0xE718;
+    /// お気に入りフォルダー（`FavoriteStar`）。登録フォルダーのトグル（#678）。
+    pub const FAVORITE_FOLDER: u16 = 0xE734;
+    /// 元に戻す/復元（`Undo`）。ごみ箱からの「元に戻す」（#678）。
+    pub const RESTORE: u16 = 0xE7A7;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
@@ -165,12 +177,13 @@ pub fn render_hicon(codepoint: u16, canvas_px: i32, color: COLORREF) -> Option<H
     unsafe { render_hicon_inner(codepoint, canvas_px, glyph_px, color) }
 }
 
-unsafe fn render_hicon_inner(
-    codepoint: u16,
-    canvas: i32,
-    glyph: i32,
-    color: COLORREF,
-) -> Option<HICON> {
+/// `codepoint` のグリフを `canvas` 四方の 32bpp トップダウン DIB へ白でグレースケール描画し、
+/// その HBITMAP と画素バッファ（BGRA）先頭ポインタを返す。
+///
+/// 描画結果は全チャネルに被覆率（グレー階調）が入った状態。呼び出し側が用途に応じて
+/// アルファ／RGB を組み立て、返った HBITMAP の破棄（`DeleteObject`）に責任を持つ。返る
+/// `bits` は HBITMAP が生存する間のみ有効（DC からは切り離し済みだが DIB のメモリは残る）。
+unsafe fn draw_glyph_dib(codepoint: u16, canvas: i32, glyph: i32) -> Option<(HBITMAP, *mut u8)> {
     unsafe {
         let mem_dc = CreateCompatibleDC(None);
         if mem_dc.is_invalid() {
@@ -222,9 +235,27 @@ unsafe fn render_hicon_inner(
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
-        // 被覆率をアルファに、RGB を指定色へ置換して BGRA を組み立てる。
+        // DIB を DC から切り離す（メモリは HBITMAP 側に残る）。以降 bits は有効。
+        SelectObject(mem_dc, old_font);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteDC(mem_dc);
+
+        Some((dib, bits as *mut u8))
+    }
+}
+
+unsafe fn render_hicon_inner(
+    codepoint: u16,
+    canvas: i32,
+    glyph: i32,
+    color: COLORREF,
+) -> Option<HICON> {
+    unsafe {
+        let (dib, bits) = draw_glyph_dib(codepoint, canvas, glyph)?;
+
+        // 被覆率をアルファに、RGB を指定色へ置換して BGRA を組み立てる（ストレートα）。
         let pixel_count = (canvas * canvas) as usize;
-        let px = std::slice::from_raw_parts_mut(bits as *mut u8, pixel_count * 4);
+        let px = std::slice::from_raw_parts_mut(bits, pixel_count * 4);
         let (r, g, b) = (
             (color.0 & 0xFF) as u8,
             ((color.0 >> 8) & 0xFF) as u8,
@@ -238,9 +269,6 @@ unsafe fn render_hicon_inner(
             chunk[2] = r;
             chunk[3] = coverage;
         }
-
-        SelectObject(mem_dc, old_font);
-        SelectObject(mem_dc, old_bmp);
 
         // アルファチャネルで形状が決まるよう、AND マスクは全 0（不透明）。
         let sz = canvas as u32;
@@ -270,9 +298,45 @@ unsafe fn render_hicon_inner(
             let _ = DeleteObject(HGDIOBJ(h_mask.0));
         }
         let _ = DeleteObject(HGDIOBJ(dib.0));
-        let _ = DeleteDC(mem_dc);
 
         icon
+    }
+}
+
+/// `codepoint` のグリフを `canvas_px` 四方・`color` 色のメニュー用 HBITMAP として描画する。
+///
+/// `MENUITEMINFO::hbmpItem` へ渡すと OS が `AlphaBlend`（乗算済みα前提）で描画するため、
+/// [`render_hicon`] のストレートαではなく **乗算済みα** の 32bpp DIB を返す。テキスト色は
+/// テーマ追従色（`text_primary`）を渡すことでライト/ダーク双方で視認性が保たれる。
+///
+/// 呼び出し側は返った HBITMAP の破棄（`DeleteObject`）に責任を持つ。メニューは表示中のみ
+/// ビットマップを参照するため、`TrackPopupMenu` の戻り後（＝メニュー閉鎖後）に破棄してよい。
+pub fn render_menu_bitmap(codepoint: u16, canvas_px: i32, color: COLORREF) -> Option<HBITMAP> {
+    if canvas_px <= 0 {
+        return None;
+    }
+    let glyph_px = round_size(canvas_px);
+    unsafe {
+        let (dib, bits) = draw_glyph_dib(codepoint, canvas_px, glyph_px)?;
+
+        // 乗算済みα: 各チャネルを被覆率で減衰させ、α に被覆率を入れる。
+        let pixel_count = (canvas_px * canvas_px) as usize;
+        let px = std::slice::from_raw_parts_mut(bits, pixel_count * 4);
+        let (r, g, b) = (
+            (color.0 & 0xFF) as u16,
+            ((color.0 >> 8) & 0xFF) as u16,
+            ((color.0 >> 16) & 0xFF) as u16,
+        );
+        for chunk in px.chunks_exact_mut(4) {
+            // グレースケールのため全チャネル等値。いずれかを被覆率として採る。
+            let coverage = chunk[0] as u16;
+            chunk[0] = (b * coverage / 255) as u8;
+            chunk[1] = (g * coverage / 255) as u8;
+            chunk[2] = (r * coverage / 255) as u8;
+            chunk[3] = coverage as u8;
+        }
+
+        Some(dib)
     }
 }
 
@@ -295,5 +359,57 @@ mod tests {
         // ボタンに対する相対サイズは DPI に追従する。
         assert_eq!(round_size(48), 32);
         assert_eq!(round_size(72), 32);
+    }
+
+    #[test]
+    fn render_menu_bitmap_rejects_nonpositive_size() {
+        assert!(render_menu_bitmap(glyph::COPY, 0, COLORREF(0x00FF_FFFF)).is_none());
+        assert!(render_menu_bitmap(glyph::COPY, -8, COLORREF(0x00FF_FFFF)).is_none());
+    }
+
+    #[test]
+    fn render_menu_bitmap_is_premultiplied_and_tinted() {
+        use windows::Win32::Graphics::Gdi::GetBitmapBits;
+
+        // 白（0x00FFFFFF = BGR 全 255）でグリフを描く。乗算済みαでは各色チャネルが
+        // α（被覆率）を超えてはならず、白のため被覆のある画素は color==alpha になる。
+        let size = 16;
+        let hbmp = render_menu_bitmap(glyph::COPY, size, COLORREF(0x00FF_FFFF))
+            .expect("valid glyph/size must yield a bitmap");
+
+        let mut buf = vec![0u8; (size * size * 4) as usize];
+        // SAFETY: hbmp は 32bpp・size×size の DIB。buf はその全画素分を確保済み。
+        let copied = unsafe {
+            GetBitmapBits(
+                hbmp,
+                buf.len() as i32,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+            )
+        };
+        // SAFETY: 本テストが所有する HBITMAP を解放する。
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+        assert_eq!(
+            copied as usize,
+            buf.len(),
+            "GetBitmapBits must fill the buffer"
+        );
+
+        let mut any_opaque = false;
+        for px in buf.chunks_exact(4) {
+            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+            // 乗算済み不変条件: どの色チャネルも α を超えない。
+            assert!(
+                b <= a && g <= a && r <= a,
+                "premultiplied invariant violated"
+            );
+            if a > 0 {
+                any_opaque = true;
+                // 白ティントのため被覆画素では color==alpha（減衰なし）。
+                assert_eq!((b, g, r), (a, a, a), "white tint must keep color == alpha");
+            }
+        }
+        assert!(any_opaque, "glyph must produce at least one opaque pixel");
     }
 }

@@ -119,29 +119,59 @@ impl MainWindowActions {
 
                 // ポップアップメニューを作成
                 use crate::presentation::components::menu_builder::MenuBuilder;
+                use crate::presentation::glyph_icon::glyph;
+                // アイコン（#678）はテーマ追従色（text_primary）・DPI スケール 16px で描く。
+                let icon_color = state.ui.theme_state.theme.colors().text_primary;
+                let icon_px = state.ui.theme_state.theme.scale(16);
                 if let Ok(builder) = MenuBuilder::new_popup() {
+                    let builder = builder.with_icon_style(icon_color, icon_px);
                     let mut builder = if has_selection {
                         // 選択あり: ファイル操作メニュー
                         let builder = builder
-                            .add_item(menu::IDM_FILE_OPEN, &crate::fl!("menu-file-open"))
+                            .add_icon_item(
+                                menu::IDM_FILE_OPEN,
+                                &crate::fl!("menu-file-open"),
+                                glyph::OPEN,
+                            )
                             .add_separator();
                         let builder = if is_in_recycle_bin {
                             builder
-                                .add_item(menu::IDM_EDIT_RESTORE, &crate::fl!("menu-edit-restore"))
+                                .add_icon_item(
+                                    menu::IDM_EDIT_RESTORE,
+                                    &crate::fl!("menu-edit-restore"),
+                                    glyph::RESTORE,
+                                )
                                 .add_separator()
                         } else {
                             builder
-                                .add_item(menu::IDM_EDIT_COPY, &crate::fl!("menu-edit-copy"))
-                                .add_item(menu::IDM_EDIT_CUT, &crate::fl!("menu-edit-move"))
+                                .add_icon_item(
+                                    menu::IDM_EDIT_COPY,
+                                    &crate::fl!("menu-edit-copy"),
+                                    glyph::COPY,
+                                )
+                                .add_icon_item(
+                                    menu::IDM_EDIT_CUT,
+                                    &crate::fl!("menu-edit-move"),
+                                    glyph::MOVE,
+                                )
                                 .add_separator()
                         };
                         let builder = builder
-                            .add_item(menu::IDM_EDIT_DELETE, &crate::fl!("menu-edit-delete"))
-                            .add_item(menu::IDM_EDIT_RENAME, &crate::fl!("menu-edit-rename"))
+                            .add_icon_item(
+                                menu::IDM_EDIT_DELETE,
+                                &crate::fl!("menu-edit-delete"),
+                                glyph::DELETE,
+                            )
+                            .add_icon_item(
+                                menu::IDM_EDIT_RENAME,
+                                &crate::fl!("menu-edit-rename"),
+                                glyph::RENAME,
+                            )
                             .add_separator()
-                            .add_item(
+                            .add_icon_item(
                                 menu::IDM_FILE_PROPERTIES,
                                 &crate::fl!("menu-file-properties"),
+                                glyph::PROPERTIES,
                             );
                         if selected_is_dir && !is_in_recycle_bin {
                             let reg_label = if selected_is_registered {
@@ -156,19 +186,28 @@ impl MainWindowActions {
                             };
                             builder
                                 .add_separator()
-                                .add_item(menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM, &reg_label)
-                                .add_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label)
+                                .add_icon_item(
+                                    menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM,
+                                    &reg_label,
+                                    glyph::FAVORITE_FOLDER,
+                                )
+                                .add_icon_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label, glyph::PIN)
                         } else {
                             builder
                         }
                     } else {
                         // 選択なし: 新規作成・更新メニュー
                         let builder = builder
-                            .add_item(menu::IDM_DIR_NEW, &crate::fl!("menu-dir-new"))
+                            .add_icon_item(
+                                menu::IDM_DIR_NEW,
+                                &crate::fl!("menu-dir-new"),
+                                glyph::NEW_FOLDER,
+                            )
                             .add_separator()
-                            .add_item(
+                            .add_icon_item(
                                 menu::IDM_VIEW_REFRESH,
                                 &crate::fl!("menu-view-refresh-context"),
+                                glyph::REFRESH,
                             );
                         // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。実ディレクトリ
                         // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）では
