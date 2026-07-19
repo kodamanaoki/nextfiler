@@ -5,12 +5,15 @@
 //! 世代を進めて旧ジョブをキャンセルし、遅延到着した結果を破棄する（サムネイルの
 //! `ViewportRolesUpdater` と同じ陳腐化戦略を単一ターゲット向けに簡約したもの）。
 //!
-//! 表示面は非永続の右ドッキングペイン。幅/ON-OFF の永続化と詳細情報は #796 が担う。
+//! 表示面は右ドッキングペイン。幅/ON-OFF は `WindowConfig` へ永続化し（#796）、単一ファイル選択時は
+//! 内容プレビューの下に詳細情報（名前/種類/サイズ/更新日時/属性）を併記する。複数選択・非選択は
+//! ダイジェスト/フォルダー情報を表示する。
 
 use crate::application::preview::{MetaReason, PreviewRequest, PreviewResult};
 use crate::domain::FileType;
+use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::preview_host::{PreviewContent, PreviewHost};
+use crate::presentation::components::preview_host::{PreviewContent, PreviewDetails, PreviewHost};
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 
@@ -36,8 +39,11 @@ impl PreviewController {
         }
     }
 
-    /// 選択変更時に呼ぶ（`ILVN_COMMAND_TARGET_CHANGED`）。プレビュー表示中なら、指定ペインの
-    /// フォーカス項目でプレビュー生成を投入する。非表示時・非ファイル時は何もしない/メッセージ表示。
+    /// 選択変更時に呼ぶ（`ILVN_COMMAND_TARGET_CHANGED`）。プレビュー表示中なら選択状態に応じて
+    /// 表示を切り替える（#796）:
+    /// - 2 件以上選択 → 「N 個選択・合計サイズ」ダイジェスト。
+    /// - 単一ファイル → 内容プレビュー（非同期）＋詳細情報（同期）。
+    /// - フォルダー/対象なし → フォルダー情報（アイコン＋名前＋項目数）。
     pub fn update_for_selection(state: &mut WindowState, pane_index: usize) {
         if !state.ui.layout_state.preview_visible {
             return;
@@ -46,35 +52,78 @@ impl PreviewController {
             return;
         }
 
-        // フォーカス項目を取得（無ければ「項目なし」表示）。
-        let item = state.ui.pane_manager.panes[pane_index]
-            .active_tab()
-            .list_view
-            .as_ref()
-            .and_then(|lv| {
-                lv.get_focused_item_index()
+        // 選択（is_selected）とフォーカスのスナップショットを収集する。借用はこのブロックで閉じ、
+        // 以後の分岐が state を可変借用できるようにする。ParentDir（`..`）は常に除外する。
+        let mut selected: Vec<FileItem> = Vec::new();
+        let mut focused: Option<FileItem> = None;
+        {
+            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+            if let Some(lv) = tab.list_view.as_ref() {
+                // ハイライト選択（チェック集合ではない）を対象にする。選択数ぶんだけ走査するので
+                // 大規模フォルダーでも軽い。`..` は常に除外する。
+                for idx in lv.get_selected_item_indices() {
+                    if idx >= 0
+                        && let Some(it) = lv.item_at(idx as usize)
+                        && it.file_type != FileType::ParentDir
+                    {
+                        selected.push(it);
+                    }
+                }
+                focused = lv
+                    .get_focused_item_index()
                     .and_then(|index| lv.item_at(index as usize))
-            });
-        // プレビュー対象はファイルのみ（ディレクトリ/親は対象外）。
-        let item = item.filter(|it| !it.file_type.is_dir() && it.file_type != FileType::ParentDir);
-        let Some(item) = item else {
-            // 対象なしへ遷移: 旧要求を無効化（世代++ ＋ in-flight キャンセル）してから空表示にする。
-            // これをしないと、直前ファイルのジョブが完了した際に同一世代の結果が採用され、
-            // 「項目なし」を古いファイル内容で上書きしてしまう（レビュー P1）。
+                    .filter(|it| it.file_type != FileType::ParentDir);
+            }
+        }
+
+        // 複数選択 → ダイジェスト。旧要求は無効化して遅延結果の混入を防ぐ。
+        if selected.len() >= 2 {
             Self::invalidate(state);
-            Self::show_message(state, crate::fl!("preview-empty"));
+            Self::show_multi_digest(state, &selected);
             return;
-        };
+        }
+
+        // 単一選択があればそれを、無ければフォーカス項目を対象にする。
+        let target = selected.into_iter().next().or(focused);
+
+        match target {
+            // 単一ファイル: 内容＋詳細を表示する。
+            Some(item) if !item.file_type.is_dir() => {
+                Self::show_file(state, pane_index, item);
+            }
+            // フォルダー or 対象なし → フォルダー情報。旧要求を無効化してから差し替える
+            // （直前ファイルのジョブ完了で古い内容に上書きされるのを防ぐ）。
+            other => {
+                Self::invalidate(state);
+                Self::show_folder_info(state, pane_index, other);
+            }
+        }
+    }
+
+    /// 起動時の復元（#796）。config で ON だった場合、ホストを生成してレイアウトし直し、現在の
+    /// 選択で初回内容を投入する（`toggle` の ON 分岐と同手順。可視フラグは復元済み）。
+    pub fn restore_after_init(state: &mut WindowState, window: HWND) {
+        if !state.ui.layout_state.preview_visible {
+            return;
+        }
+        Self::ensure_host(state, window);
+        Self::relayout(state, window);
+        Self::update_for_selection(state, state.ui.pane_manager.active_pane_index);
+    }
+
+    /// 単一ファイル: 詳細情報を同期表示し、内容プレビューを非同期生成する（#795 の投入経路）。
+    fn show_file(state: &mut WindowState, pane_index: usize, item: FileItem) {
+        // 詳細情報は選択項目から即座に組み立てられる（UI ブロックなし）。内容とは独立に表示する。
+        let details = Self::build_details(&item);
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.set_details(Some(details));
+        }
 
         let fs = state.ui.pane_manager.panes[pane_index]
             .active_tab()
             .navigator
             .get_current_fs();
-        let path_str = item.path.to_string_lossy();
-        // is_virtual 判定（pane_controller と同じヒューリスティック）。
-        let is_virtual = path_str.starts_with("https://")
-            || path_str.starts_with("gdrive://")
-            || (item.path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str));
+        let is_virtual = Self::path_is_virtual(&item.path);
 
         let request = PreviewRequest {
             fs,
@@ -88,14 +137,159 @@ impl PreviewController {
         // 世代を進め、旧ジョブをキャンセルしてから新規投入する。
         let target = Self::bump_generation(state);
         Self::cancel_in_flight(state);
-
         if let Some(jm) = state.services.job_manager.as_ref() {
             let job_id =
                 jm.request_preview(target, request, state.services.preview_resolver.clone());
             state.ui.layout_state.preview_in_flight = Some(job_id);
         }
-        // 生成中は「読み込み中」を出す（画像/テキストの体感遅延を埋める）。
+        // 生成中は「読み込み中」を出す（画像/テキストの体感遅延を埋める）。詳細は保持される。
         Self::show_message(state, crate::fl!("preview-loading"));
+    }
+
+    /// 複数選択のダイジェスト（件数＋合計サイズ）を中央表示する。詳細ストリップは消す。
+    fn show_multi_digest(state: &mut WindowState, selected: &[FileItem]) {
+        let count = selected.len();
+        // 合計サイズはファイルのみ（フォルダーはサイズを持たない）。
+        let total: u64 = selected
+            .iter()
+            .filter(|it| !it.file_type.is_dir())
+            .map(|it| it.size)
+            .sum();
+        let msg = crate::fl!(
+            "preview-multi",
+            count = count.to_string(),
+            size = format_size(total)
+        );
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.set_details(None);
+            host.set_content(PreviewContent::Message(msg));
+        }
+    }
+
+    /// フォルダー情報（対象フォルダー or 現在フォルダー）をメタ表示する。詳細ストリップは消す。
+    fn show_folder_info(state: &mut WindowState, pane_index: usize, folder: Option<FileItem>) {
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let (title, icon_path, lines) = if let Some(dir) = folder {
+            // フォーカス中のサブフォルダー: 名前＋種類＋更新日時。
+            let icon_path = (!Self::path_is_virtual(&dir.path)).then(|| dir.path.clone());
+            let mut lines = vec![crate::fl!("file-type-dir")];
+            if let Some(m) = dir.last_modified {
+                let dt: chrono::DateTime<chrono::Local> = m.into();
+                lines.push(dt.format("%Y/%m/%d %H:%M").to_string());
+            }
+            (dir.name, icon_path, lines)
+        } else {
+            // 対象なし → 現在フォルダー: 名前＋種類＋項目数（`..` を除く）。
+            let current = pane.get_current_path().clone();
+            let title = current
+                .file_name()
+                .unwrap_or_else(|| current.to_string_lossy().to_string());
+            // 項目数（`..` を除く）。`..` があれば必ず先頭なので、総数から先頭分だけ差し引く（O(1)）。
+            let item_count = pane
+                .active_tab()
+                .list_view
+                .as_ref()
+                .map(|lv| {
+                    let n = lv.get_item_count().max(0) as usize;
+                    let has_parent = lv
+                        .item_at(0)
+                        .map(|it| it.file_type == FileType::ParentDir)
+                        .unwrap_or(false);
+                    n.saturating_sub(has_parent as usize)
+                })
+                .unwrap_or(0);
+            let current_pb = std::path::PathBuf::from(current.to_string_lossy().to_string());
+            let icon_path = (!Self::path_is_virtual(&current_pb)).then_some(current_pb);
+            let lines = vec![
+                crate::fl!("file-type-dir"),
+                crate::fl!("preview-folder-items", count = item_count.to_string()),
+            ];
+            (title, icon_path, lines)
+        };
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.set_details(None);
+            host.set_content(PreviewContent::Meta {
+                icon_path,
+                title,
+                lines,
+            });
+        }
+    }
+
+    /// 選択ファイルの詳細情報行（種類/サイズ/更新日時/属性）を i18n 済みで組み立てる（#796）。
+    fn build_details(item: &FileItem) -> PreviewDetails {
+        let rows = vec![
+            (crate::fl!("preview-details-type"), Self::type_text(item)),
+            (crate::fl!("preview-details-size"), format_size(item.size)),
+            (
+                crate::fl!("preview-details-modified"),
+                Self::modified_text(item),
+            ),
+            (
+                crate::fl!("preview-details-attributes"),
+                Self::attributes_text(item.attributes),
+            ),
+        ];
+        PreviewDetails {
+            title: item.name.clone(),
+            rows,
+        }
+    }
+
+    /// 種類ラベル（`file_item_roles` と同じ規則）。ディレクトリ/拡張子あり/拡張子なしを出し分ける。
+    fn type_text(item: &FileItem) -> String {
+        if item.file_type.is_dir() {
+            crate::fl!("file-type-dir")
+        } else if let Some(ext) = item.path.extension() {
+            crate::fl!(
+                "file-type-file",
+                ext = ext.to_string_lossy().to_string().to_uppercase()
+            )
+        } else {
+            crate::fl!("file-type-file-generic")
+        }
+    }
+
+    /// 更新日時ラベル（`file_item_roles` と同じ書式 `%Y/%m/%d %H:%M`）。未取得は「不明」。
+    fn modified_text(item: &FileItem) -> String {
+        if let Some(m) = item.last_modified {
+            let dt: chrono::DateTime<chrono::Local> = m.into();
+            dt.format("%Y/%m/%d %H:%M").to_string()
+        } else {
+            crate::fl!("file-date-unknown")
+        }
+    }
+
+    /// Win32 属性ビットを読み取り専用/隠し/システムのラベルへ展開する。該当なし（クラウド/
+    /// アーカイブの `0` を含む）は「—」。
+    fn attributes_text(attrs: u32) -> String {
+        const READONLY: u32 = 0x1;
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        let mut parts = Vec::new();
+        if attrs & READONLY != 0 {
+            parts.push(crate::fl!("preview-attr-readonly"));
+        }
+        if attrs & HIDDEN != 0 {
+            parts.push(crate::fl!("preview-attr-hidden"));
+        }
+        if attrs & SYSTEM != 0 {
+            parts.push(crate::fl!("preview-attr-system"));
+        }
+        if parts.is_empty() {
+            crate::fl!("preview-attr-none")
+        } else {
+            parts.join(", ")
+        }
+    }
+
+    /// パスが仮想（クラウド/アーカイブ等でシステムアイコンを引けない）かの判定
+    /// （`pane_controller` と同じヒューリスティック）。
+    fn path_is_virtual(path: &std::path::Path) -> bool {
+        let s = path.to_string_lossy();
+        s.starts_with("https://")
+            || s.starts_with("gdrive://")
+            || (path.is_relative() && !VirtualPath::is_shell_parsing_name(&s))
     }
 
     /// `WM_APP` PreviewReady 受信（#795）。世代が一致する結果のみ採用してホストへ描画する。
@@ -116,9 +310,12 @@ impl PreviewController {
         }
     }
 
-    /// プレビュー表示中に選択が消えた/フォルダー移動した等でクリアする。
+    /// プレビュー表示中に選択が消えた/フォルダー移動した等でクリアする。詳細ストリップも消す。
     pub fn clear(state: &mut WindowState) {
         Self::invalidate(state);
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.set_details(None);
+        }
         Self::show_message(state, crate::fl!("preview-empty"));
     }
 

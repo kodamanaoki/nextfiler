@@ -187,6 +187,12 @@ impl WindowState {
             pane_splitter_pos: config.window.splitter_pos.unwrap_or(0.5),
             tree_splitter_pos: 0.25,
             show_tree_view: config.window.show_tree_view,
+            // プレビューペイン（#796）の表示状態/幅を config から復元する。幅が未設定なら既定を使う。
+            preview_visible: config.window.preview_visible,
+            preview_width_px: config
+                .window
+                .preview_width
+                .unwrap_or(LayoutState::default().preview_width_px),
             ..Default::default()
         };
 

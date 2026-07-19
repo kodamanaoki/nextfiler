@@ -18,6 +18,8 @@ pub struct LayoutState {
     pub preview_visible: bool,
     /// プレビューペインの幅（96 DPI 論理ピクセル）。レイアウト時に DPI スケールして使う。
     pub preview_width_px: i32,
+    /// プレビューペイン左端 splitter をドラッグ中か（#796）。ツリー/ペイン splitter と同型。
+    pub is_dragging_preview_splitter: bool,
     /// プレビュー要求の世代（#795）。選択変更のたびに増やし、遅延到着した結果を破棄する。
     pub preview_generation: PreviewTarget,
     /// 現在投入中のプレビュー生成ジョブ（#795）。選択変更時に `request_cancel` するために保持する。
@@ -37,6 +39,7 @@ impl Default for LayoutState {
             preview_visible: false,
             // 96 DPI 論理ピクセルでの既定幅（Explorer のプレビュー相当）。
             preview_width_px: 320,
+            is_dragging_preview_splitter: false,
             preview_generation: PreviewTarget(0),
             preview_in_flight: None,
         }

@@ -83,6 +83,17 @@ preview-truncated = …（以下省略）
 preview-meta-unsupported = この形式はプレビューに対応していません
 preview-meta-too-large = ファイルが大きいためプレビューを省略しました
 preview-meta-failed = プレビューを生成できませんでした
+# プレビュー詳細情報／複数選択／フォルダー（#796）
+preview-details-type = 種類
+preview-details-size = サイズ
+preview-details-modified = 更新日時
+preview-details-attributes = 属性
+preview-attr-readonly = 読み取り専用
+preview-attr-hidden = 隠し
+preview-attr-system = システム
+preview-attr-none = —
+preview-multi = {$count} 個を選択 · 合計 {$size}
+preview-folder-items = {$count} 項目
 cmd-search = 検索
 cmd-settings-open = 設定
 cmd-smb-connect = SMB 接続

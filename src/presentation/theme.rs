@@ -247,6 +247,11 @@ impl Theme {
         (value * self.dpi as i32) / 96
     }
 
+    /// 現在の DPI（`scale` の逆算などに使う）。
+    pub fn dpi(&self) -> u32 {
+        self.dpi
+    }
+
     /// 本文（Body）フォントを作成する。メインUI（リスト・ツリー・アドレスバー等）用。
     pub fn create_font(
         &self,

@@ -516,6 +516,14 @@ pub struct WindowConfig {
     pub left_active_tab_index: Option<usize>,
     pub right_tabs: Option<Vec<String>>,
     pub right_active_tab_index: Option<usize>,
+    /// プレビュー/詳細情報ペイン（#796）の表示状態。再起動後に復元する。既定 OFF。
+    /// 旧 config（フィールド無し）は `serde(default)` で `false` になる。
+    #[serde(default)]
+    pub preview_visible: bool,
+    /// プレビューペインの幅（96 DPI 論理ピクセル）。`None` は既定幅（`LayoutState` の
+    /// `preview_width_px` 既定）を使う。ユーザーが splitter で変えた値をここへ保存する。
+    #[serde(default)]
+    pub preview_width: Option<i32>,
 }
 
 impl Default for WindowConfig {
@@ -535,6 +543,8 @@ impl Default for WindowConfig {
             left_active_tab_index: None,
             right_tabs: None,
             right_active_tab_index: None,
+            preview_visible: false,
+            preview_width: None,
         }
     }
 }

@@ -83,6 +83,17 @@ preview-truncated = …(truncated)
 preview-meta-unsupported = This format can't be previewed
 preview-meta-too-large = File too large to preview
 preview-meta-failed = Couldn't generate a preview
+# プレビュー詳細情報／複数選択／フォルダー（#796）
+preview-details-type = Type
+preview-details-size = Size
+preview-details-modified = Modified
+preview-details-attributes = Attributes
+preview-attr-readonly = Read-only
+preview-attr-hidden = Hidden
+preview-attr-system = System
+preview-attr-none = —
+preview-multi = {$count} items selected · {$size} total
+preview-folder-items = {$count} items
 cmd-search = Search
 cmd-settings-open = Settings
 cmd-smb-connect = SMB Connect
