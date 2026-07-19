@@ -106,18 +106,13 @@ impl NativePreviewResolver {
     /// 一時ファイルへ書き出して渡す（上限超過は `Meta(TooLarge)`）。実際の COM 生成・`DoPreview`
     /// は UI スレッド（presentation 層）が行う。
     fn resolve_handler(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
-        // 拡張子（先頭ドット付き・小文字）。無ければハンドラは引けない。
-        let Some(ext) = request
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", e.to_ascii_lowercase()))
-        else {
+        // 拡張子（ドット無し・小文字）。無ければハンドラは引けない。
+        let Some(ext_bare) = logical_extension(request) else {
             return Ok(meta(request, MetaReason::Unsupported));
         };
 
         // CLSID をレジストリから解決。未登録ならメタ表示へ。
-        let Some(clsid) = resolve_preview_handler_clsid(&ext) else {
+        let Some(clsid) = resolve_preview_handler_clsid(&format!(".{ext_bare}")) else {
             return Ok(meta(request, MetaReason::Unsupported));
         };
 
@@ -131,7 +126,7 @@ impl NativePreviewResolver {
             if more {
                 return Ok(meta(request, MetaReason::TooLarge));
             }
-            match spill_to_temp(&bytes, &request.display_name) {
+            match spill_to_temp(&bytes, &ext_bare) {
                 Ok((dir, path)) => (path, Some(dir)),
                 // spill 失敗はメタ表示へ落とす（クラッシュしない）。
                 Err(_) => return Ok(meta(request, MetaReason::DecodeFailed)),
@@ -159,13 +154,26 @@ impl Default for NativePreviewResolver {
 
 impl PreviewResolver for NativePreviewResolver {
     fn resolve(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
-        match preview::classify(&request.path) {
+        // 分類は論理ファイル名（display_name）由来の拡張子で行う。クラウド/アーカイブの opaque-ID
+        // path（`gdrive://<id>` 等）では path から拡張子を取れないため。
+        match preview::classify_ext(logical_extension(request).as_deref()) {
             PreviewCategory::Image => self.resolve_image(request),
             PreviewCategory::Text => self.resolve_text(request),
             // 未対応形式は OS の IPreviewHandler を試し、未登録ならメタ表示へ落とす（#849）。
             PreviewCategory::Other => self.resolve_handler(request),
         }
     }
+}
+
+/// 分類・handler 解決に使う拡張子（ドット無し・小文字）。クラウド/アーカイブの opaque-ID path
+/// （`gdrive://<id>` 等）は path から拡張子を取れないため、論理ファイル名（`display_name`）を優先し、
+/// 無ければ path へフォールバックする。拡張子が無ければ `None`。
+fn logical_extension(request: &PreviewRequest) -> Option<String> {
+    std::path::Path::new(&request.display_name)
+        .extension()
+        .or_else(|| request.path.extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
 }
 
 /// メタ情報（フォールバック表示の中身）を組み立てる。
@@ -201,16 +209,19 @@ fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool
     Ok((buf, more))
 }
 
-/// バイト列を一時ディレクトリ内に `file_name`（元の名前・拡張子を保持）で書き出し、
+/// バイト列を一時ディレクトリ内に `preview.<ext>` の固定安全名で書き出し、
 /// `(ディレクトリ guard, 書き出したパス)` を返す。
 ///
 /// IPreviewHandler は拡張子から自身の対象を判定するハンドラが多く、`SHCreateItemFromParsingName`
 /// や `IInitializeWithFile` も実ファイルパスを要求するため、`tempfile::NamedTempFile`（ランダム名で
-/// 拡張子が保てない）ではなく一時ディレクトリ内へ元の名前で書き出す
-/// （[`crate::application::navigator`] の `spill_to_temp` と同方針）。
-fn spill_to_temp(bytes: &[u8], file_name: &str) -> Result<(tempfile::TempDir, PathBuf), AppError> {
+/// 拡張子が保てない）ではなく一時ディレクトリ内へ拡張子付きで書き出す。
+///
+/// ファイル名には仮想 FS 由来の名前を**使わない**。アーカイブのエントリ名等に `..\\..\\target` の
+/// ようなパス成分が含まれると tempdir 外へ書き出せてしまうため、固定 basename `preview` に呼び出し側で
+/// 検証済みの拡張子（`ext_bare`、ドット無し）だけを継ぎ、書き込み先を必ず tempdir 直下に閉じ込める。
+fn spill_to_temp(bytes: &[u8], ext_bare: &str) -> Result<(tempfile::TempDir, PathBuf), AppError> {
     let dir = tempfile::tempdir().map_err(AppError::Io)?;
-    let file_path = dir.path().join(file_name);
+    let file_path = dir.path().join(format!("preview.{ext_bare}"));
     std::fs::write(&file_path, bytes).map_err(AppError::Io)?;
     Ok((dir, file_path))
 }
@@ -559,6 +570,68 @@ mod tests {
             }
             other => panic!("expected Meta, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn logical_extension_prefers_display_name_over_opaque_path() {
+        // クラウド opaque-ID path（拡張子なし）でも display_name から拡張子を得る。
+        let mock = MockFileSystem::new(vec!["gdrive://abc123"]);
+        let req = PreviewRequest {
+            fs: Arc::new(mock),
+            path: PathBuf::from("gdrive://abc123"),
+            display_name: "report.PDF".to_string(),
+            file_type: FileType::File,
+            size: 0,
+            is_virtual: true,
+        };
+        assert_eq!(logical_extension(&req).as_deref(), Some("pdf"));
+
+        // display_name に拡張子が無ければ path へフォールバック。
+        let mock2 = MockFileSystem::new(vec!["/x/a.txt"]);
+        let req2 = PreviewRequest {
+            fs: Arc::new(mock2),
+            path: PathBuf::from("/x/a.txt"),
+            display_name: "noext".to_string(),
+            file_type: FileType::File,
+            size: 0,
+            is_virtual: false,
+        };
+        assert_eq!(logical_extension(&req2).as_deref(), Some("txt"));
+    }
+
+    #[test]
+    fn opaque_cloud_path_classifies_by_display_name() {
+        // path が opaque-ID（gdrive://<id>）でも、display_name の拡張子で分類され Text 経路に乗る。
+        // （修正前は path.extension() が None のため Other→handler で常に Unsupported に落ちていた。）
+        let resolver = NativePreviewResolver::new();
+        let mock = MockFileSystem::new(vec!["gdrive://xyz"]);
+        mock.set_read_data(PathBuf::from("gdrive://xyz"), b"cloud text".to_vec());
+        let req = PreviewRequest {
+            fs: Arc::new(mock),
+            path: PathBuf::from("gdrive://xyz"),
+            display_name: "note.txt".to_string(),
+            file_type: FileType::File,
+            size: 10,
+            is_virtual: true,
+        };
+        match resolver.resolve(&req).unwrap() {
+            PreviewResult::Text(t) => assert_eq!(t.text, "cloud text"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spill_to_temp_uses_fixed_safe_basename_in_tempdir() {
+        // 悪意ある拡張子文字列でも（そもそも拡張子はドット無し・区切り無しだが）書き込み先は
+        // 必ず tempdir 直下の `preview.<ext>` に閉じ込められる。
+        let (dir, path) = spill_to_temp(b"data", "pdf").expect("spill ok");
+        assert_eq!(
+            path.file_name().unwrap(),
+            std::ffi::OsStr::new("preview.pdf")
+        );
+        assert_eq!(path.parent().unwrap(), dir.path());
+        assert!(path.starts_with(dir.path()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
     }
 
     #[test]

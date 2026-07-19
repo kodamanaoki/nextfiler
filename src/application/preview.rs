@@ -248,11 +248,14 @@ const TEXT_EXTENSIONS: &[&str] = &[
 
 /// パスの拡張子から大分類を返す。判定は小文字化した拡張子の集合照合のみ（内容は見ない）。
 pub fn classify(path: &Path) -> PreviewCategory {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    match ext {
+    classify_ext(path.extension().and_then(|e| e.to_str()))
+}
+
+/// 拡張子（ドット無し、大小どちらでも可）から大分類を返す。クラウド/アーカイブの opaque-ID path
+/// （`gdrive://<id>` 等）では path から拡張子を取れないため、論理ファイル名由来の拡張子を直接渡せる
+/// 経路として [`classify`] と共有する。`None` は拡張子なし扱い（[`PreviewCategory::Other`]）。
+pub fn classify_ext(ext: Option<&str>) -> PreviewCategory {
+    match ext.map(|e| e.to_ascii_lowercase()) {
         Some(e) if IMAGE_EXTENSIONS.contains(&e.as_str()) => PreviewCategory::Image,
         Some(e) if TEXT_EXTENSIONS.contains(&e.as_str()) => PreviewCategory::Text,
         _ => PreviewCategory::Other,
@@ -354,6 +357,14 @@ mod tests {
         assert_eq!(classify(Path::new("archive.zip")), PreviewCategory::Other);
         assert_eq!(classify(Path::new("noext")), PreviewCategory::Other);
         assert_eq!(classify(Path::new("doc.pdf")), PreviewCategory::Other);
+    }
+
+    #[test]
+    fn classify_ext_matches_sets_case_insensitively() {
+        assert_eq!(classify_ext(Some("JPG")), PreviewCategory::Image);
+        assert_eq!(classify_ext(Some("rs")), PreviewCategory::Text);
+        assert_eq!(classify_ext(Some("pdf")), PreviewCategory::Other);
+        assert_eq!(classify_ext(None), PreviewCategory::Other);
     }
 
     #[test]
