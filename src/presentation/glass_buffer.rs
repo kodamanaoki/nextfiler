@@ -33,6 +33,10 @@ pub struct GlassBuffer {
     old: HGDIOBJ,
     width: i32,
     height: i32,
+    /// DIB のピクセル先頭（トップダウン BGRA、行ストライド = `width * 4`）。
+    /// GDI/GDI+ の HDC 経由描画はアルファを書かないため、[`opacify_round_rect`](Self::opacify_round_rect)
+    /// で不透明にしたい領域のアルファをここへ直接 255 に書き込む。
+    bits: *mut u8,
 }
 
 impl GlassBuffer {
@@ -78,6 +82,7 @@ impl GlassBuffer {
                 old,
                 width,
                 height,
+                bits: bits as *mut u8,
             })
         }
     }
@@ -85,6 +90,50 @@ impl GlassBuffer {
     /// 描画先のメモリ DC。
     pub fn hdc(&self) -> HDC {
         self.mem_dc
+    }
+
+    /// `rect`（角丸半径 `radius`）の内側の全ピクセルのアルファを 255 にして不透明化する。
+    ///
+    /// GDI / GDI+ の `HDC` 経由描画は 32bpp DIB のアルファを書かず 0 のまま残すため、延長
+    /// フレーム（Mica）上ではその塗りが DWM に透明扱いされて消える。**不透明の島**として
+    /// 見せたい領域は描画後にここでアルファを立てる。角丸の 4 隅（半径の外側）は 0 のまま
+    /// 残すので、島の周りは Mica が透ける。
+    ///
+    /// # Safety
+    /// `begin` で得た有効なバッファに対してのみ呼ぶこと。
+    pub unsafe fn opacify_round_rect(&self, rect: RECT, radius: i32) {
+        let left = rect.left.max(0);
+        let top = rect.top.max(0);
+        let right = rect.right.min(self.width);
+        let bottom = rect.bottom.min(self.height);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let w = right - left;
+        let h = bottom - top;
+        // 半径は矩形の半分を超えない。
+        let r = radius.clamp(0, (w / 2).min(h / 2));
+
+        for y in top..bottom {
+            // 上端・下端から半径ぶんは角丸のため左右をインセットする。
+            let dy = (y - top).min(bottom - 1 - y);
+            let inset = if r > 0 && dy < r {
+                // 半径 r の円弧: 端からの距離 dy における水平インセット。
+                let k = (r - dy) as f64;
+                let dx = ((r as f64) * (r as f64) - k * k).max(0.0).sqrt();
+                r - dx.floor() as i32
+            } else {
+                0
+            };
+            let row_left = (left + inset).max(0);
+            let row_right = (right - inset).min(self.width);
+            for x in row_left..row_right {
+                let off = ((y * self.width + x) * 4 + 3) as usize;
+                unsafe {
+                    *self.bits.add(off) = 0xFF;
+                }
+            }
+        }
     }
 
     /// バッファを `target` の (0,0) へ転送し、GDI ハンドルを解放する。

@@ -72,8 +72,15 @@ pub struct DriveBar {
 
 `WM_PAINT` はダブルバッファリングで島を描きます。
 
-- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描画し、島の外周を塗らず Mica を透かす。島（角丸フィールド）は `AaCanvas`（GDI+）で**アルファ 255**に塗るため退色しない。ドライブ名とシェブロンは `TextTheme`（`DrawThemeTextEx` の `DTT_COMPOSITED`）でアルファ付きに載せる。
+- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描画し、島の外周を塗らず Mica を透かす。GDI / GDI+ の `HDC` 経由描画は DIB のアルファを書かず 0 のまま残す（延長フレームでは DWM に透明扱いされて消える）ため、描画後に `GlassBuffer::opacify_round_rect` で**島の角丸領域のアルファを 255 に立てて不透明化**する（角丸の 4 隅はアルファ 0 のまま Mica を透かす）。ドライブ名とシェブロンは `TextTheme`（`DrawThemeTextEx` の `DTT_COMPOSITED`）でアルファ付きに載せる。
 - **Mica 無効時（非対応 OS）:** 従来どおり DDB＋不透明背景（島の外周は帯地 `band_bg` で塗る）へフォールバックし、劣化しない。
+
+### Z オーダー（重要）
+
+DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟**で、コマンドバーは `WS_CLIPSIBLINGS`
+で「自分より**上位**の兄弟」だけを避けて帯を塗る。したがって DriveBar が上位でないと、コマンド
+バーの塗り（グラス commit 含む）が島を上書きして消す。`resize` は `SetWindowPos(HWND_TOP, …)`
+で毎回 DriveBar を兄弟の最前面へ置き直す（旧 COMBOBOX が生成順で最前面だったのと同じ前提）。
 
 配色 `DriveBarColors` は `theme.rs` でカラートークンから導出（島=`layer_fill_default`、枠=`control_stroke_default`、文字=`text_primary`、シェブロン=`text_secondary`）。ライト/ダーク切替・DPI 変更は `LayoutController::apply_theme_all` → `Toolbar::apply_theme` 経由でこの 1 点に追従します。
 

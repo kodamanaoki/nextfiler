@@ -22,7 +22,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SWP_NOZORDER,
+    GetWindowLongPtrW, HMENU, HWND_TOP, IDC_ARROW, LoadCursorW, RegisterClassExW, SWP_NOACTIVATE,
     SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_GETDLGCODE,
     WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WNDCLASSEXW,
     WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
@@ -182,14 +182,17 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
 
     fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
+            // HWND_TOP で兄弟の最前面へ置く。コマンドバー（#677）は WS_CLIPSIBLINGS で
+            // **上位の兄弟**を避けて描くため、DriveBar が上位でないとコマンドバーの塗りに
+            // 島が覆われて消える（共有サーフェス上の子ウィンドウのため）。
             let _ = SetWindowPos(
                 self.handle,
-                Some(HWND(std::ptr::null_mut())),
+                Some(HWND_TOP),
                 x,
                 y,
                 width,
                 height,
-                SWP_NOZORDER,
+                SWP_NOACTIVATE,
             );
         }
     }

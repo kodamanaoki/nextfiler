@@ -36,10 +36,15 @@ pub(crate) unsafe fn paint(window: HWND, state: &DriveBarState) -> LRESULT {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(window, &mut ps);
 
+        let layout = compute_layout(client_rect, state.dpi.get());
+
         if state.mica_active.get()
             && let Some(buf) = GlassBuffer::begin(hdc, width, height)
         {
-            paint_into(buf.hdc(), &client_rect, state, true);
+            paint_into(buf.hdc(), &client_rect, &layout, state, true);
+            // GDI/GDI+ の HDC 描画はアルファを書かないため、島の領域を不透明化する
+            // （角丸の外周はアルファ 0 のまま Mica を透かす）。
+            buf.opacify_round_rect(layout.field, layout.radius);
             buf.commit(hdc);
             let _ = EndPaint(window, &ps);
             return LRESULT(0);
@@ -48,7 +53,7 @@ pub(crate) unsafe fn paint(window: HWND, state: &DriveBarState) -> LRESULT {
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, width, height);
         let old_bmp = SelectObject(mem_dc, bmp.into());
-        paint_into(mem_dc, &client_rect, state, false);
+        paint_into(mem_dc, &client_rect, &layout, state, false);
         let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(bmp.into());
@@ -59,11 +64,17 @@ pub(crate) unsafe fn paint(window: HWND, state: &DriveBarState) -> LRESULT {
 }
 
 /// バッファ DC（`hdc`）へ島の中身を描く。`glass` のときは外周を塗らず（Mica を残す）、
-/// テキストをアルファ付きで描く。
-unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &DriveBarState, glass: bool) {
+/// テキストをアルファ付きで描く。島の不透明化（アルファ）は呼び出し側が `opacify_round_rect`
+/// で行う。
+unsafe fn paint_into(
+    hdc: HDC,
+    client_rect: &RECT,
+    layout: &FieldLayout,
+    state: &DriveBarState,
+    glass: bool,
+) {
     unsafe {
         let colors = state.colors.get();
-        let dpi = state.dpi.get();
 
         if !glass {
             // 非 Mica は島の外周を帯地で塗り、コマンドバーと溶け込ませる。
@@ -72,7 +83,6 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &DriveBarState, glass:
             let _ = DeleteObject(bg_brush.into());
         }
 
-        let layout = compute_layout(*client_rect, dpi);
         let canvas = AaCanvas::new(hdc);
 
         // 島（フィールド）本体。グラス上でもアルファ 255 で載るよう GDI+ の角丸塗りを使う。
@@ -99,8 +109,8 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &DriveBarState, glass:
         let _ = SetBkMode(hdc, TRANSPARENT);
         let text_theme = if glass { Some(TextTheme::open()) } else { None };
 
-        draw_label(hdc, &layout, state, &colors, text_theme.as_ref());
-        draw_chevron(hdc, &layout, &colors, text_theme.as_ref());
+        draw_label(hdc, layout, state, &colors, text_theme.as_ref());
+        draw_chevron(hdc, layout, &colors, text_theme.as_ref());
     }
 }
 
