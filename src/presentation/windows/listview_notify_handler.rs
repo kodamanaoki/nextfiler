@@ -10,8 +10,9 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_BACKSPACE, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS, ILVN_HEADER_CLICK,
-    ILVN_ITEM_ACTIVATED, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_VIEWPORT_CHANGED,
+    ILVN_BACKSPACE, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS,
+    ILVN_HEADER_CLICK, ILVN_ITEM_ACTIVATED, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
+    ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -86,8 +87,27 @@ pub unsafe fn handle(
             handle_header_click(state, pane_index);
             Some(LRESULT(0))
         }
+        ILVN_COLUMN_RESIZED => {
+            handle_column_resized(state, pane_index);
+            Some(LRESULT(0))
+        }
         _ => None,
     }
+}
+
+/// 列ヘッダードラッグでの列幅変更確定（`ILVN_COLUMN_RESIZED`、#834）。通知元ペインのビューから
+/// 確定した列幅マップ（列 config キー → 96dpi 論理 px）を引き取り、アクティブフォルダーの
+/// `ViewProperties.column_widths`（#478 経路）へ即保存する。
+fn handle_column_resized(state: &mut WindowState, pane_index: usize) {
+    let Some(widths) = ({
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        tab.list_view
+            .as_ref()
+            .and_then(|lv| lv.take_pending_column_widths())
+    }) else {
+        return;
+    };
+    PaneController::persist_column_widths_for_pane(state, pane_index, widths);
 }
 
 /// この件数以上の一覧はソートを背景ジョブ化する（#540 Phase 2b 経路B）。これ未満は同期ソート

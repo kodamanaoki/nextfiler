@@ -163,6 +163,14 @@ pub trait ListViewOperation {
     fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         None
     }
+    /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）を適用する。`widths` は列
+    /// config キー（"name" 等）→ 96dpi 論理 px。未対応ビューは no-op。既定 no-op。
+    fn apply_saved_column_widths(&self, _widths: &std::collections::BTreeMap<String, i32>) {}
+    /// 列リサイズ確定時に親へ渡す列幅マップ（#834）を取り出す（取り出すとクリア）。値は保存対象
+    /// 列の 96dpi 論理 px。`ILVN_COLUMN_RESIZED` 受信時に呼ぶ。既定 `None`。
+    fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
+        None
+    }
     /// ソートロールと昇順/降順を **同期で** 適用し、表示順を再構築する（#540 Phase 2a）。選択・
     /// スクロールを保持する。フラットモデル以外では no-op。既定 no-op。
     fn set_sort(&self, _role: SortRole, _descending: bool) {}

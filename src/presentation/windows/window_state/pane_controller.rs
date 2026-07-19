@@ -147,6 +147,21 @@ impl PaneController {
         }
     }
 
+    /// このフォルダー `path` の保存済み列幅（#834）を解決する。フォルダー個別 → グローバル既定の
+    /// 順に列単位フォールバックし、どちらにも無ければ（または `config_repository` 未設定なら）`None`
+    /// （呼び出し側でハードコード既定＝`build_metrics` の `COL_*_WIDTH`）。検索結果（`search://`）は
+    /// 一時ビューで保存対象外のため常に `None`。値は列 config キー → 96dpi 論理 px。
+    fn resolve_saved_column_widths(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Option<std::collections::BTreeMap<String, i32>> {
+        if path.search_base().is_some() {
+            return None;
+        }
+        let repo = state.services.config_repository.as_ref()?;
+        repo.load().resolved_column_widths(&path.to_canonical_url())
+    }
+
     /// 確定した表示モードを、アクティブタブの現在フォルダーへ即保存する（#535・#478 と同じ即時保存
     /// 方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが変わるため保存しない。
     /// `config_repository` 未設定（テスト）なら no-op。`Tree` は写像を持たないため保存しない。
@@ -246,6 +261,31 @@ impl PaneController {
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_sort(key, role.as_config_str().to_string(), descending);
+        let _ = repo.save(&config);
+    }
+
+    /// 確定した列幅を、アクティブタブの現在フォルダーへ即保存する（#834・#478/#535/#835 と同じ即時
+    /// 保存方針）。`widths` は列 config キー → 96dpi 論理 px。検索結果（`search://`）は毎検索でキーが
+    /// 変わり config を肥大させるため保存しない。`config_repository` 未設定（テスト）なら no-op。
+    /// `listview_notify_handler` が `ILVN_COLUMN_RESIZED` 受信時に呼ぶため `pub(crate)`。
+    pub(crate) fn persist_column_widths_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        widths: std::collections::BTreeMap<String, i32>,
+    ) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_column_widths(key, widths);
         let _ = repo.save(&config);
     }
 
@@ -491,7 +531,8 @@ impl PaneController {
         // config 解決には state 不変借用が要るため、下の `pane` 借用より前に済ませる。表示モードは
         // 保存が無ければ詳細（List）へ、可視カラムは無ければ全列。検索結果（search://）や config
         // 未設定は表示モード None ＝ 詳細・可視カラム既定＝全列になる。
-        let (target_mode, target_columns) = {
+        // #834: 保存済み列幅も同じく pane 借用前に解決する（無ければ None＝ハードコード既定）。
+        let (target_mode, target_columns, saved_widths) = {
             let path = state
                 .ui
                 .pane_manager
@@ -505,7 +546,8 @@ impl PaneController {
             let columns = path
                 .as_ref()
                 .map(|p| Self::resolve_saved_visible_columns(state, p));
-            (mode, columns)
+            let widths = path.and_then(|p| Self::resolve_saved_column_widths(state, &p));
+            (mode, columns, widths)
         };
 
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -536,6 +578,14 @@ impl PaneController {
             if let Some(columns) = target_columns {
                 lv.set_visible_columns(Some(columns));
             }
+            // #834: 保存済み列幅を適用する（可視カラム確定後・set_view_mode で列が作り直されうるため後に）。
+            // 上書きはビュー側 ViewState に保持され、以降の mode 切替・DPI 変更・列トグルでも維持される。
+            // None は空マップ扱いで全列ハードコード既定へ戻す（別フォルダーの幅が残らない）。
+            lv.apply_saved_column_widths(
+                saved_widths
+                    .as_ref()
+                    .unwrap_or(&std::collections::BTreeMap::new()),
+            );
             lv.for_each_item(&mut |_i, stable_id, item| {
                 let path_str = item.path.to_string_lossy();
                 if is_cloud_section
@@ -1476,12 +1526,12 @@ impl PaneController {
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing != Some(job_id);
 
         // #478/#535/#836: 初回バッチで新規モデルを作る前に、確定先フォルダーの保存済みソート・表示
-        // モード・可視カラムを解決する（pane を可変借用する前に state 不変借用で済ませる）。確定パスは
-        // nav（NavCommit）優先、refresh 系（nav=None）は現在パス。後続バッチは append のみでモデルを
-        // 作らないため不要。表示モードや可視カラムを初回バッチで適用しないと、設定の異なるフォルダー間の
-        // 移動で列挙完了（apply_items_to_pane→seed）まで旧フォルダーの構成のまま表示される（#535/#836
-        // レビュー）。クラウドや大量項目では全列挙完了まで旧列構成が長く残るため初回バッチで揃える。
-        let (saved_sort, target_mode, target_columns) = if is_first {
+        // モード・可視カラム・列幅を解決する（pane を可変借用する前に state 不変借用で済ませる）。確定
+        // パスは nav（NavCommit）優先、refresh 系（nav=None）は現在パス。後続バッチは append のみで
+        // モデルを作らないため不要。表示モード・可視カラム・列幅を初回バッチで適用しないと、設定の異なる
+        // フォルダー間の移動で列挙完了（apply_items_to_pane→seed）まで旧フォルダーの構成のまま表示される
+        // （#535/#836 レビュー）。クラウドや大量項目では全列挙完了まで旧構成が長く残るため初回で揃える。
+        let (saved_sort, target_mode, target_columns, saved_widths) = if is_first {
             let path_for_sort = match nav.as_ref() {
                 Some(commit) => commit.path.clone(),
                 None => state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
@@ -1495,9 +1545,11 @@ impl PaneController {
                 .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
             // 保存が無ければ既定＝全列（#836）。
             let columns = Self::resolve_saved_visible_columns(state, &path_for_sort);
-            (sort, Some(mode), Some(columns))
+            // #834: 保存済み列幅も初回バッチで適用し、列挙完了を待たず正しい列幅で描画を始める。
+            let widths = Self::resolve_saved_column_widths(state, &path_for_sort);
+            (sort, Some(mode), Some(columns), widths)
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         let pane = &mut state.ui.pane_manager.panes[pane_idx];
@@ -1526,6 +1578,13 @@ impl PaneController {
             if let Some(columns) = target_columns {
                 lv.set_visible_columns(Some(columns));
             }
+            // #834: 保存済み列幅を初回バッチで適用する（可視カラム確定後・set_view_mode 後・List のみ
+            // 効果）。None は空マップ扱いで全列ハードコード既定へ戻す。
+            lv.apply_saved_column_widths(
+                saved_widths
+                    .as_ref()
+                    .unwrap_or(&std::collections::BTreeMap::new()),
+            );
             tab.streaming_listing = Some(job_id);
             // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
             // 履歴）を遷移先へ確定する (#557)。これで列挙完了を待たずに新規作成・貼り付け等の
