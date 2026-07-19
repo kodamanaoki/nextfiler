@@ -175,41 +175,50 @@ public static class NfDriver {
 [NfDriver]::Dpi()
 
 # --- launch ----------------------------------------------------------------
-$argList = @()
+# Pass StartPath as ONE quoted argument. Start-Process -ArgumentList joins array elements
+# with spaces and does not quote them, so an unquoted "C:\Program Files" would reach the app
+# as two args and the folder would not open. Wrapping in embedded quotes keeps it one argv
+# entry (Rust reads args via CommandLineToArgvW, which unquotes it).
+$startArg = $null
 if ($StartPath) {
   if (-not (Test-Path $StartPath -PathType Container)) { throw "StartPath is not a directory: $StartPath" }
-  $argList += (Resolve-Path $StartPath).Path
+  $startArg = '"' + (Resolve-Path $StartPath).Path + '"'
 }
-$p = if ($argList) { Start-Process -FilePath $exeFull -ArgumentList $argList -PassThru }
-     else          { Start-Process -FilePath $exeFull -PassThru }
+$p = if ($startArg) { Start-Process -FilePath $exeFull -ArgumentList $startArg -PassThru }
+     else           { Start-Process -FilePath $exeFull -PassThru }
 Write-Output "launched pid=$($p.Id) exe=$exeFull"
 
-# --- wait for the main window ----------------------------------------------
-$hwnd = [IntPtr]::Zero
-$deadline = [DateTime]::UtcNow.AddSeconds(20)
-while ([DateTime]::UtcNow -lt $deadline) {
-  Start-Sleep -Milliseconds 200
-  $p.Refresh()
-  if ($p.HasExited) {
-    throw "process exited before showing a window (exit=$($p.ExitCode)); likely single-instance forward or a startup panic — check the log."
+try {
+  # --- wait for the main window --------------------------------------------
+  $hwnd = [IntPtr]::Zero
+  $deadline = [DateTime]::UtcNow.AddSeconds(20)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    Start-Sleep -Milliseconds 200
+    $p.Refresh()
+    if ($p.HasExited) {
+      throw "process exited before showing a window (exit=$($p.ExitCode)); likely single-instance forward or a startup panic — check the log."
+    }
+    if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $hwnd = $p.MainWindowHandle; break }
   }
-  if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $hwnd = $p.MainWindowHandle; break }
+  if ($hwnd -eq [IntPtr]::Zero) { throw "no main window within timeout" }
+  Write-Output "hwnd=$hwnd title=$($p.MainWindowTitle)"
+
+  Start-Sleep -Milliseconds $WaitMs
+
+  # --- capture + inspect ---------------------------------------------------
+  $ok = [NfDriver]::Capture($hwnd, $Out)
+  Write-Output "printwindow_ok=$ok screenshot=$Out"
+  Write-Output "--- child controls ---"
+  Write-Output ([NfDriver]::Inspect($hwnd))
 }
-if ($hwnd -eq [IntPtr]::Zero) { try { $p.Kill() } catch {}; throw "no main window within timeout" }
-Write-Output "hwnd=$hwnd title=$($p.MainWindowTitle)"
-
-Start-Sleep -Milliseconds $WaitMs
-
-# --- capture + inspect -----------------------------------------------------
-$ok = [NfDriver]::Capture($hwnd, $Out)
-Write-Output "printwindow_ok=$ok screenshot=$Out"
-Write-Output "--- child controls ---"
-Write-Output ([NfDriver]::Inspect($hwnd))
-
-# --- cleanup ---------------------------------------------------------------
-if ($KeepOpen) {
-  Write-Output "left running pid=$($p.Id) (stop later: Stop-Process -Id $($p.Id))"
-} else {
-  Stop-Process -Id $p.Id -Force
-  Write-Output "stopped pid=$($p.Id)"
+finally {
+  # Always stop the PID we started — even if window-wait/capture/inspect threw — so we never
+  # orphan an instance that would then block every later run via the single-instance guard.
+  # -KeepOpen is the only opt-out (the caller explicitly asked to leave it running).
+  if ($KeepOpen) {
+    Write-Output "left running pid=$($p.Id) (stop later: Stop-Process -Id $($p.Id))"
+  } else {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    Write-Output "stopped pid=$($p.Id)"
+  }
 }
