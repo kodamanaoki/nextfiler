@@ -27,6 +27,12 @@ impl DpapiCredentialStore {
         Self { file_path: path }
     }
 
+    /// テスト用: 保存先ファイルパスを参照する。
+    #[cfg(test)]
+    pub(crate) fn file_path(&self) -> &std::path::Path {
+        &self.file_path
+    }
+
     /// 復号済みの生バイト列を返す。未保存なら `None`。
     ///
     /// 新形式（[`Credential`] JSON）としてパースする前の生データを取り出すためのフックで、
