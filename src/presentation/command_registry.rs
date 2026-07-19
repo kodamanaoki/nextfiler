@@ -187,9 +187,10 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-edit-select-all"),
         glyph: Some(glyph::MORE),
         accel_key: Some("accel-edit-select-all"),
-        // パレット非掲載（`command_handler` が `WM_COMMAND` で未配線のため）。
-        aliases: &[],
-        in_palette: false,
+        // `FileOpsHandler` が `WM_COMMAND(IDM_EDIT_SELECT_ALL)` を配線済み（#677）のためパレットにも
+        // 載せる。有効条件は `needs_items` なので、項目のある文脈でだけ候補に現れる。
+        aliases: &["selectall", "all"],
+        in_palette: true,
         enabled: needs_items,
     },
     Command {
@@ -714,6 +715,23 @@ mod tests {
         };
         assert!(!enabled(menu::IDM_EDIT_SELECT_ALL, &ctx));
         assert!(enabled(menu::IDM_EDIT_SELECT_ALL, &full()));
+    }
+
+    #[test]
+    fn wired_select_all_is_in_the_palette() {
+        // 「すべて選択」は `FileOpsHandler` で配線済み（#677）のためパレットに掲載する。
+        // 項目のある文脈でだけ候補に出る（`needs_items`）ことも固定する。
+        let c = by_id(menu::IDM_EDIT_SELECT_ALL).expect("select-all は登録済み");
+        assert!(c.in_palette, "配線済みの「すべて選択」はパレットに載る");
+        assert!(
+            c.aliases.iter().any(|a| a.is_ascii() && !a.is_empty()),
+            "パレット絞り込み用の英字エイリアスを持つ"
+        );
+        assert!(enabled(menu::IDM_EDIT_SELECT_ALL, &full()));
+        assert!(!enabled(
+            menu::IDM_EDIT_SELECT_ALL,
+            &CommandContext::default()
+        ));
     }
 
     #[test]

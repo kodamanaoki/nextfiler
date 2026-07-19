@@ -39,8 +39,8 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
-        // すべて選択（#677）。メニューに載っていながら長らく未配線だった
-        // （レジストリでは `in_palette: false`）。コマンドバーの「…」から呼べるようにするため配線する。
+        // すべて選択（#677）。メニュー・コマンドバーの「…」・コマンドパレットから同じ ID で実行する
+        // （レジストリでは `in_palette: true`）。
         if id_val == menu::IDM_EDIT_SELECT_ALL {
             if let Some(pane) = state
                 .ui
