@@ -988,3 +988,108 @@ impl FileJob for TreeExpansionJob {
         Ok(())
     }
 }
+
+// ─── ApplyViewPropsJob (Concurrent レーン) ────────────────────────────────
+// 開始フォルダー以下のサブツリーを再帰的に走査し、各子孫フォルダーの正規 URL
+// （`folder_views` のキー）を収集する（Dolphin `ApplyViewPropsJob` 相当・#485）。
+//
+// ビュー設定（`ViewProperties`）の実際の書き込みは UI スレッドで行う（config は
+// ロックを持たず UI スレッド単独書き込みが不変条件のため）。本ジョブは走査＝キー収集に
+// 徹し、UI スレッドと共有する `collected`（`Arc<Mutex<Vec<String>>>`）へ積む。完了後に
+// UI スレッドがこれを読み出してスナップショットを一括適用する。
+//
+// 進捗は汎用 `progress` コールバックでフォルダー数として通知し、キャンセルはディレクトリ
+// 境界およびバッチ境界（`list_directory` にトークンを渡す）で効く。reparse point
+// （junction / symlink / mount point）は再帰しない（cycle・重複列挙の回避。search walk と同方針）。
+
+use crate::domain::virtual_path::VirtualPath;
+
+/// サブツリー一括適用の走査ジョブ。Concurrent レーンで `thread::spawn` 実行される。
+pub struct ApplyViewPropsJob {
+    /// 走査の起点フォルダー。
+    pub start: VirtualPath,
+    /// 起点と同一スキームの FileSystem。サブツリー全体を同一 FS で列挙する
+    /// （アーカイブ侵入は除外するのでスキームは一定）。
+    pub fs: Arc<dyn FileSystem>,
+    /// 収集した子孫フォルダーの正規 URL。UI スレッドが完了時に読み出して config へ適用する。
+    pub collected: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ApplyViewPropsJob {
+    /// `dir` 配下を深さ優先で走査し、子孫フォルダーの正規 URL を `collected` へ積む。
+    /// 起点自身（`is_root`）の列挙エラーは呼び出し元へ伝播し、配下のエラー（アクセス拒否等）は
+    /// スキップして走査を続ける。
+    fn walk(&self, dir: &VirtualPath, ctx: &JobContext, is_root: bool) -> Result<(), AppError> {
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(AppError::OperationCancelled);
+        }
+        let mut sink = crate::domain::file_system::VecSink::default();
+        match self
+            .fs
+            .list_directory(&dir.to_fs_path(), &mut sink, Some(ctx.cancellation_token))
+        {
+            Ok(()) => {}
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            // 起点自身が読めない場合はジョブ失敗として伝播（0 件と区別）。
+            Err(e) if is_root => return Err(e),
+            // 配下の列挙エラーはスキップして続行する。
+            Err(_) => return Ok(()),
+        }
+
+        for item in sink.items {
+            if item.file_type == crate::domain::file_system::FileType::ParentDir
+                || !item.file_type.is_dir()
+            {
+                continue;
+            }
+            // reparse point（directory junction / symlink / volume mount point）は再帰しない。
+            // LocalFileSystem は junction も Directory として返すため、属性で弾かないと
+            // junction cycle（例: C:\Users\...\Application Data）へ入り無限走査になる。
+            let is_reparse = item.attributes
+                & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+                != 0;
+            if is_reparse {
+                continue;
+            }
+            // 子 VirtualPath はダブルクリック・ナビゲートと同一導出（キー整合の単一ソース）。
+            let child = dir.child_for_listing_item(&item.path.to_string_lossy(), &item.name);
+            let count = {
+                let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push(child.to_canonical_url());
+                guard.len()
+            };
+            // 総数は走査完了まで未知のため、単一ダイアログ（件数バー無し）を使い、進捗は
+            // item_text にフォルダー数で見せる（total_items=1・processed_items>0 で reveal）。
+            (ctx.progress)(ProgressInfo {
+                total_items: 1,
+                processed_items: count,
+                total_bytes: 0,
+                processed_bytes: 0,
+                current_item_name: crate::fl!("apply-viewprops-progress", count = count),
+            });
+            self.walk(&child, ctx, false)?;
+        }
+        Ok(())
+    }
+}
+
+impl FileJob for ApplyViewPropsJob {
+    fn op_type(&self) -> usize {
+        file_op::APPLY_VIEW_PROPS
+    }
+
+    /// サブツリー走査は時間がかかり得るが読み取り主体（config 書き込みは UI スレッド）で、
+    /// 他のファイル操作をブロックすべきでないため Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 収集結果（`collected`）は UI スレッドが完了通知後に読み出す。ここでは走査の
+        // 成否（起点が読めたか・キャンセルされたか）だけを `Result` で返す。
+        self.walk(&self.start, ctx, true)
+    }
+}

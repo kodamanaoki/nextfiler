@@ -16,10 +16,10 @@ use crate::infrastructure::com_scope::ComScope;
 
 mod jobs;
 pub use jobs::{
-    ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, CreateShortcutsJob,
-    DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob,
-    RenameJob, RestoreItemsJob, RoleResolveJob, SortJob, TreeExpansionJob, TreeExpansionProducer,
-    UpdateTimestampsJob,
+    ApplyViewPropsJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob,
+    CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext, JobLane,
+    ListDirectoryJob, MoveJob, RenameJob, RestoreItemsJob, RoleResolveJob, SortJob,
+    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -56,6 +56,8 @@ pub mod file_op {
     pub const CREATE_SHORTCUTS: usize = 17;
     // 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B。Concurrent レーン）
     pub const SORT: usize = 18;
+    // サブツリーへビュー設定を一括適用する走査ジョブ（#485。Concurrent レーン）
+    pub const APPLY_VIEW_PROPS: usize = 19;
 }
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -748,6 +750,26 @@ impl JobManager {
             descending,
             sort_notifier: self.sort_notifier.clone(),
         }))
+    }
+
+    /// サブツリーへのビュー設定一括適用（走査）を Concurrent レーンに投入する（#485）。
+    ///
+    /// `start` 以下を再帰列挙し、子孫フォルダーの正規 URL を `collected`（UI スレッドと共有）へ
+    /// 積む。汎用の進捗（`FileOpProgress`）・完了（`FileOpComplete`, `op_type=APPLY_VIEW_PROPS`）
+    /// 通知に載るため進捗ダイアログ・キャンセルは既存機構が扱う。UI スレッドは完了時に
+    /// `collected` を読み出してスナップショットを一括適用・保存する（config 書き込みは
+    /// UI スレッド単独の不変条件を保つため）。
+    pub fn request_apply_view_props(
+        &self,
+        fs: Arc<dyn FileSystem>,
+        start: crate::domain::virtual_path::VirtualPath,
+        collected: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(ApplyViewPropsJob {
+            start,
+            fs,
+            collected,
+        })))
     }
 
     /// Exclusive レーンの単一ワーカー。キューから取り出したジョブを直列実行する。
