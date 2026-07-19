@@ -39,11 +39,11 @@ impl LayoutController {
             // Omnibar 編集系モード中（#833）は帯を延長せず不透明化する（COMBOBOX の退色防止）。
             // 戻り値は OS の Mica 受理可否そのものを保持し、実効値は `header_mica_effective()` で導く。
             let editing = state.ui.ui_components.omnibar_mode.uses_edit_control();
-            let mica_active = state
-                .ui
-                .theme_state
-                .theme
-                .apply_window_frame_attributes(window, header_height, !editing);
+            let mica_active = state.ui.theme_state.theme.apply_window_frame_attributes(
+                window,
+                header_height,
+                !editing,
+            );
             state.ui.layout_state.header_mica_active = mica_active;
 
             // 親クライアント領域を明示的に無効化する。WM_PAINT の下地は refresh_colors() 後の
@@ -121,8 +121,15 @@ impl LayoutController {
         }
 
         // Address Bar
+        let is_dark = state.ui.theme_state.theme.get_current_mode()
+            == crate::presentation::theme::ThemeMode::Dark;
+        let ab_text = state.ui.theme_state.theme.colors().text_primary;
+        let ab_bg = state.ui.theme_state.theme.colors().layer_fill_default;
         if let Some(ab) = &state.ui.ui_components.address_bar {
             ab.apply_font(ui_font);
+            // COMBOBOX をダークテーマへ追随させる（#833）。非クライアントは DarkMode_CFD、
+            // EDIT／ドロップダウンのクライアント背景・文字色はサブクラスの WM_CTLCOLOR* で与える。
+            ab.apply_dark_mode(is_dark, ab_text, ab_bg);
         }
 
         // ヘッダー帯の Mica 実効可否（#822 / #833）。OS 受理可否は上で確定済みだが、Omnibar
