@@ -40,7 +40,11 @@ impl ConnectionProfileStore for JsonConnectionProfileStore {
         match std::fs::read_to_string(&self.file_path) {
             Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
             Err(e) => {
-                log::warn!("Failed to read connection profiles {:?}: {}", self.file_path, e);
+                log::warn!(
+                    "Failed to read connection profiles {:?}: {}",
+                    self.file_path,
+                    e
+                );
                 Vec::new()
             }
         }
@@ -79,7 +83,10 @@ mod tests {
     #[test]
     fn test_for_scheme_builds_path() {
         let store = JsonConnectionProfileStore::for_scheme("smb");
-        assert!(store.file_path.ends_with("connections/smb.json") || store.file_path.ends_with("connections\\smb.json"));
+        assert!(
+            store.file_path.ends_with("connections/smb.json")
+                || store.file_path.ends_with("connections\\smb.json")
+        );
     }
 
     #[test]
@@ -109,7 +116,11 @@ mod tests {
     #[test]
     fn test_save_all_creates_parent_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("connections").join("smb.json");
+        let path = dir
+            .path()
+            .join("nested")
+            .join("connections")
+            .join("smb.json");
         let store = JsonConnectionProfileStore::with_path(path.clone());
 
         store.save_all(&[profile("smb", "srv", "share")]).unwrap();

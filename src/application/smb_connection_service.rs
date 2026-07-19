@@ -214,9 +214,7 @@ impl SmbConnectionService {
         share: &str,
     ) -> Result<(), AppError> {
         let profiles = store.load_all();
-        let profile = profiles
-            .iter()
-            .find(|p| matches_endpoint(p, server, share));
+        let profile = profiles.iter().find(|p| matches_endpoint(p, server, share));
 
         let credential = match profile {
             Some(p) if p.username.is_some() => {
@@ -280,7 +278,9 @@ mod tests {
                 .cloned()
         }
         fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
-            self.credentials.borrow_mut().remove(&profile.credential_key());
+            self.credentials
+                .borrow_mut()
+                .remove(&profile.credential_key());
             Ok(())
         }
     }
@@ -421,7 +421,10 @@ mod tests {
         let profiles = store.load_all();
         assert_eq!(profiles.len(), 1, "重複エントリは1件に上書きされるべき");
         assert_eq!(profiles[0].username.as_deref(), Some("bob"));
-        assert_eq!(saved_password(&store, "srv", "data").as_deref(), Some("pass2"));
+        assert_eq!(
+            saved_password(&store, "srv", "data").as_deref(),
+            Some("pass2")
+        );
     }
 
     /// remove(): 存在しない接続を削除しようとしたとき、エラーにならず設定も変化しないケース

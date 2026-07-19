@@ -80,9 +80,7 @@ impl TokenStorage for DpapiTokenStorage {
             return Ok(None);
         };
         // 旧形式なら新形式（Credential::Oauth）へ書き戻す（遅延移行）。
-        if needs_migration
-            && let Err(e) = self.store.save(&Credential::Oauth(token.clone()))
-        {
+        if needs_migration && let Err(e) = self.store.save(&Credential::Oauth(token.clone())) {
             log::warn!("Failed to migrate legacy OAuth token to Credential format: {e}");
         }
         Ok(Some(token))
@@ -147,10 +145,7 @@ mod tests {
         let sharepoint = DpapiTokenStorage::new();
         let onedrive_biz = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS);
         let onedrive_personal = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_PERSONAL);
-        assert_ne!(
-            sharepoint.store.file_path(),
-            onedrive_biz.store.file_path()
-        );
+        assert_ne!(sharepoint.store.file_path(), onedrive_biz.store.file_path());
         assert_ne!(
             sharepoint.store.file_path(),
             onedrive_personal.store.file_path()

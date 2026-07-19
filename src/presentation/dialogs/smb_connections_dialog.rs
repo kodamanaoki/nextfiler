@@ -183,11 +183,8 @@ impl DialogState {
                     crate::fl!("smb-connections-dialog-status-disconnected")
                 };
 
-                let mut server_wide: Vec<u16> = cfg
-                    .host
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
+                let mut server_wide: Vec<u16> =
+                    cfg.host.encode_utf16().chain(std::iter::once(0)).collect();
                 let mut item = LVITEMW {
                     mask: LVIF_TEXT,
                     iItem: i as i32,

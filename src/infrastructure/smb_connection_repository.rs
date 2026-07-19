@@ -149,10 +149,11 @@ impl SmbConnectionRepository {
             }
         };
         let (credential, needs_migration) = Self::parse_credential_bytes(&bytes, profile)?;
-        if needs_migration
-            && let Err(e) = store.save(&credential)
-        {
-            log::warn!("Failed to migrate legacy SMB password to Credential format: {}", e);
+        if needs_migration && let Err(e) = store.save(&credential) {
+            log::warn!(
+                "Failed to migrate legacy SMB password to Credential format: {}",
+                e
+            );
         }
         Some(credential)
     }
@@ -257,7 +258,10 @@ mod tests {
         assert_eq!(loaded[0].username.as_deref(), Some("alice"));
         assert_eq!(loaded[0].domain.as_deref(), Some("CORP"));
         assert_eq!(loaded[0].display_name.as_deref(), Some("Docs"));
-        assert_eq!(loaded[0].credential_kind, Some(CredentialKind::UsernamePassword));
+        assert_eq!(
+            loaded[0].credential_kind,
+            Some(CredentialKind::UsernamePassword)
+        );
 
         // username 無しは credential_kind も None。
         assert_eq!(loaded[1].host, "srv2");
@@ -279,11 +283,7 @@ mod tests {
         repo.save_all(&[profile("newsrv", "share")]).unwrap();
 
         // 旧形式を後から置いても、新形式が優先され移行されない。
-        std::fs::write(
-            &legacy_path,
-            r#"[{"server":"oldsrv","share":"old"}]"#,
-        )
-        .unwrap();
+        std::fs::write(&legacy_path, r#"[{"server":"oldsrv","share":"old"}]"#).unwrap();
 
         let loaded = repo.load_all();
         assert_eq!(loaded.len(), 1);
@@ -341,10 +341,8 @@ mod tests {
 
     #[test]
     fn test_parse_garbage_bytes_returns_none() {
-        let result = SmbConnectionRepository::parse_credential_bytes(
-            b"not json",
-            &profile("srv", "share"),
-        );
+        let result =
+            SmbConnectionRepository::parse_credential_bytes(b"not json", &profile("srv", "share"));
         assert!(result.is_none());
     }
 
