@@ -43,6 +43,14 @@
   Leave the app running after capture instead of killing it. Prints the PID so a later
   call can stop it. Off by default (the driver kills the PID it started).
 
+.PARAMETER Wait
+  If another NextFiler instance is already running, poll until it exits and then launch,
+  instead of aborting immediately. Used to serialize concurrent verification across sessions
+  without killing anyone. Never kills another instance. Times out per -WaitTimeoutSec.
+
+.PARAMETER WaitTimeoutSec
+  Maximum seconds to wait when -Wait is set. Default 300.
+
 .EXAMPLE
   pwsh -File .claude/skills/run-nextfiler/driver.ps1 -Out shot.png
 
@@ -54,7 +62,9 @@ param(
   [string]$Out = (Join-Path $env:TEMP "nextfiler-shot.png"),
   [string]$StartPath,
   [int]$WaitMs = 3500,
-  [switch]$KeepOpen
+  [switch]$KeepOpen,
+  [switch]$Wait,
+  [int]$WaitTimeoutSec = 300
 )
 $ErrorActionPreference = "Stop"
 
@@ -65,14 +75,35 @@ $exeFull = (Resolve-Path $Exe).Path
 
 # --- single-instance guard -------------------------------------------------
 # The pipe name is keyed only by USERNAME, so ANY running nextfiler.exe for this user
-# will swallow our launch. Abort with a clear list instead of capturing a blank.
-$existing = Get-CimInstance Win32_Process -Filter "Name='nextfiler.exe'" |
-  Select-Object ProcessId, ExecutablePath
-if ($existing) {
-  $lines = $existing | ForEach-Object { "  pid=$($_.ProcessId) $($_.ExecutablePath)" }
-  throw ("a NextFiler instance is already running for this user; single-instance IPC would" +
-    " forward this launch and exit without a window.`nRunning:`n" + ($lines -join "`n") +
-    "`nClose it (Stop-Process -Id <pid>) and retry. Do not kill another session's app.")
+# will swallow our launch. Never kill another instance (it may be another session's
+# verification): with -Wait, poll until it exits; otherwise abort with guidance so the
+# agent can ask the user whether to wait or stop it.
+function Get-NfInstances {
+  @(Get-CimInstance Win32_Process -Filter "Name='nextfiler.exe'" |
+    Select-Object ProcessId, ExecutablePath)
+}
+$existing = Get-NfInstances
+if ($existing.Count -gt 0) {
+  $lines = ($existing | ForEach-Object { "  pid=$($_.ProcessId) $($_.ExecutablePath)" }) -join "`n"
+  if ($Wait) {
+    Write-Output "waiting for $($existing.Count) existing NextFiler instance(s) to exit (timeout ${WaitTimeoutSec}s)...`n$lines"
+    $waitDeadline = [DateTime]::UtcNow.AddSeconds($WaitTimeoutSec)
+    while ($existing.Count -gt 0 -and [DateTime]::UtcNow -lt $waitDeadline) {
+      Start-Sleep -Seconds 2
+      $existing = Get-NfInstances
+    }
+    if ($existing.Count -gt 0) {
+      $lines = ($existing | ForEach-Object { "  pid=$($_.ProcessId) $($_.ExecutablePath)" }) -join "`n"
+      throw "timed out after ${WaitTimeoutSec}s waiting for other NextFiler instance(s) to exit:`n$lines"
+    }
+    Write-Output "other instance(s) exited; proceeding."
+  } else {
+    throw ("a NextFiler instance is already running for this user; single-instance IPC would" +
+      " forward this launch and exit without a window.`nRunning:`n$lines`n" +
+      "Another session may be verifying. Ask the user whether to WAIT for it to exit (re-run" +
+      " with -Wait) or STOP that instance (Stop-Process -Id <pid>). Never kill another" +
+      " session's app without the user's explicit OK.")
+  }
 }
 
 # --- native helpers (P/Invoke) ---------------------------------------------

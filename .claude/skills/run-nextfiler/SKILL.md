@@ -87,7 +87,36 @@ pwsh -NoProfile -File .claude/skills/run-nextfiler/driver.ps1 -StartPath C:\Wind
 
 Driver parameters: `-Exe <path>` (default `target/debug/nextfiler.exe`), `-Out <png>`,
 `-StartPath <dir>` (folder to open on launch), `-WaitMs <ms>` (settle time before capture,
-default 3500), `-KeepOpen` (leave the app running and print its PID instead of killing it).
+default 3500), `-KeepOpen` (leave the app running and print its PID instead of killing it),
+`-Wait` (if another instance is running, poll until it exits then launch; see below),
+`-WaitTimeoutSec <n>` (max wait for `-Wait`, default 300).
+
+## Concurrent sessions (important)
+
+Single-instance is machine-global per user, so **only one NextFiler can run at a time across
+all sessions/worktrees**. If another session is mid-verification, your launch would be
+swallowed. The driver **never kills another instance** — that would fight another session and
+risk a kill/restart loop. Instead, when the driver reports one is already running, **ask the
+user** what to do (do not auto-resolve):
+
+> Another NextFiler is already running (possibly another session verifying). Wait for it to
+> exit, or stop it?
+
+- **Wait** → re-run the driver with `-Wait` (optionally `-WaitTimeoutSec`). It polls until the
+  other instance exits, then launches:
+
+  ```powershell
+  pwsh -NoProfile -File .claude/skills/run-nextfiler/driver.ps1 -Wait -Out "$env:TEMP\nf-shot.png"
+  ```
+
+- **Stop it** → only with the user's explicit OK, since it disrupts the other session. Stop by
+  the PID the driver listed, then re-run normally:
+
+  ```powershell
+  Stop-Process -Id <pid> -Force
+  ```
+
+Never stop another session's app on your own initiative.
 
 ## Run (human path)
 
@@ -136,8 +165,10 @@ Unit/integration tests. Some require Win32 APIs and only run on Windows (CI is
 - **`exe not found: target/debug/nextfiler.exe`** — run `cargo build` first.
 - **`a NextFiler instance is already running for this user`** — the driver's single-instance
   guard. Another `nextfiler.exe` (this or another session/worktree) holds the pipe; a launch
-  would just forward to it. Stop that instance (`Stop-Process -Id <pid>` for a PID the message
-  lists) and retry — but never kill another active session's app.
+  would just forward to it. Don't auto-resolve: ask the user to **wait** (re-run with `-Wait`)
+  or **stop** it (`Stop-Process -Id <pid>`, only with their OK). See "Concurrent sessions".
+- **`timed out ... waiting for other NextFiler instance(s) to exit`** — `-Wait` hit its
+  timeout; the other instance is still up. Raise `-WaitTimeoutSec`, or ask the user to stop it.
 - **`process exited before showing a window`** — the launch forwarded to an existing instance
   (see above) or panicked at startup. Check the log; the app logs to stderr/its log sink.
 - **`no main window within timeout`** — the process is alive but never created a window within
