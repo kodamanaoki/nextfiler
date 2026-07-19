@@ -26,6 +26,13 @@ pub const IDM_VIEW_GRID: usize = 135;
 /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
 /// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
 pub const IDM_VIEW_SHOW_HIDDEN: usize = 136;
+/// 列ヘッダー右クリックの「表示する列」メニュー項目（#836）。詳細表示の各列の表示/非表示を
+/// トグルし、フォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
+/// Name 列は必須のため無効項目（チェック済・トグル不可）として表示する。
+pub const IDM_VIEW_COL_NAME: usize = 137;
+pub const IDM_VIEW_COL_SIZE: usize = 138;
+pub const IDM_VIEW_COL_TYPE: usize = 139;
+pub const IDM_VIEW_COL_MODIFIED: usize = 140;
 /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
 /// メニューバーには載せない（Backspace と重複するため）。
 pub const IDM_NAV_UP: usize = 134;

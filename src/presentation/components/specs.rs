@@ -117,6 +117,24 @@ pub trait ListViewOperation {
     }
     /// コンテンツペインの表示モードを List ⇄ Grid で切り替える（#535）。未対応ビューは no-op。
     fn set_view_mode(&self, _mode: crate::presentation::itemviews::item_list_view::ViewMode) {}
+    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`None` は既定＝全列表示。
+    /// List モードでのみ列構成へ反映し、他モードは記憶のみ。件数・スクロール・選択は保持する。
+    /// 未対応ビューは no-op。
+    fn set_visible_columns(
+        &self,
+        _columns: Option<Vec<crate::presentation::itemviews::layouter::Column>>,
+    ) {
+    }
+    /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定は全基本列。列選択
+    /// メニューのチェック状態やトグルの基準に親（`PaneController`）が使う。未対応ビューは空。
+    fn visible_columns(&self) -> Vec<crate::presentation::itemviews::layouter::Column> {
+        Vec::new()
+    }
+    /// スクリーン座標が List モードの列ヘッダー帯の内側かを返す（#836）。列選択メニュー（ヘッダー
+    /// 右クリック）を出すべきかの判定に使う。未対応ビュー・ヘッダー無しモードは `false`。
+    fn point_in_header(&self, _screen_x: i32, _screen_y: i32) -> bool {
+        false
+    }
     fn get_selected_item_index(&self) -> Option<i32>;
     fn get_selected_item_indices(&self) -> Vec<i32>;
     fn get_focused_item_index(&self) -> Option<i32>;

@@ -51,6 +51,26 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        // 詳細表示の可視カラム（#836）: 列ヘッダー右クリックメニューの各列項目。表示/非表示を
+        // トグルしてフォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
+        // Name 列は必須のため無効項目（コマンドを発火しない）で扱う。
+        {
+            use crate::presentation::itemviews::layouter::Column;
+            let column = if id_val == menu::IDM_VIEW_COL_SIZE {
+                Some(Column::Size)
+            } else if id_val == menu::IDM_VIEW_COL_TYPE {
+                Some(Column::Type)
+            } else if id_val == menu::IDM_VIEW_COL_MODIFIED {
+                Some(Column::Modified)
+            } else {
+                None
+            };
+            if let Some(column) = column {
+                PaneController::toggle_column(state, column);
+                return Some(LRESULT(0));
+            }
+        }
+
         if id_val == menu::IDM_VIEW_TREE {
             state.ui.layout_state.show_tree_view = !state.ui.layout_state.show_tree_view;
             use crate::presentation::windows::main_window_layout::MainWindowLayout;

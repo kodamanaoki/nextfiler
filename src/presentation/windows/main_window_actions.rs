@@ -63,6 +63,18 @@ impl MainWindowActions {
                 let mut point = POINT::default();
                 let _ = GetCursorPos(&mut point);
 
+                // #836: 列ヘッダー上の右クリックは「表示する列」メニューを出し、通常のファイル一覧
+                // コンテキストメニューへは進めない。詳細（List）モードのヘッダー帯のみで反応する。
+                let on_header = state.ui.pane_manager.panes[idx]
+                    .active_tab()
+                    .list_view
+                    .as_ref()
+                    .is_some_and(|lv| lv.point_in_header(point.x, point.y));
+                if on_header {
+                    Self::show_column_menu(state, window, hwnd_target, idx, point);
+                    return LRESULT(0);
+                }
+
                 // 選択状態を確認
                 let mut has_selection = false;
                 let mut selected_is_dir = false;
@@ -280,6 +292,75 @@ impl MainWindowActions {
             }
 
             LRESULT(0)
+        }
+    }
+
+    /// 列ヘッダー右クリックの「表示する列」メニュー（#836）を表示し、選択された列項目を
+    /// `WM_COMMAND` として親へ回す。詳細（List）モードの各基本列（Name/Size/Type/Modified）を
+    /// チェック式で列挙し、Name は必須のため無効（チェック済・トグル不可）で見せる。列選択の
+    /// 実処理（トグル・永続化）は [`ViewHandler`](crate::presentation::command_handler) 経由で
+    /// [`PaneController::toggle_column`] が行う。`point` はスクリーン座標。
+    ///
+    /// # Safety
+    /// Win32 のメニュー API と生ポインタ（HWND）を扱うため unsafe。
+    unsafe fn show_column_menu(
+        state: &mut WindowState,
+        window: HWND,
+        hwnd_target: HWND,
+        pane_index: usize,
+        point: POINT,
+    ) {
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::itemviews::layouter::Column;
+
+        // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
+        let visible = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.visible_columns())
+            .unwrap_or_default();
+        let has = |c: Column| visible.contains(&c);
+
+        let Ok(builder) = MenuBuilder::new_popup() else {
+            return;
+        };
+        let builder = builder
+            // Name は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
+            .add_check_item(
+                menu::IDM_VIEW_COL_NAME,
+                &crate::fl!("label-col-name"),
+                true,
+                false,
+            )
+            .add_check_item(
+                menu::IDM_VIEW_COL_SIZE,
+                &crate::fl!("label-col-size"),
+                has(Column::Size),
+                true,
+            )
+            .add_check_item(
+                menu::IDM_VIEW_COL_TYPE,
+                &crate::fl!("label-col-type"),
+                has(Column::Type),
+                true,
+            )
+            .add_check_item(
+                menu::IDM_VIEW_COL_MODIFIED,
+                &crate::fl!("label-col-modified"),
+                has(Column::Modified),
+                true,
+            );
+
+        unsafe {
+            if let Ok(cmd) = builder.show_popup(hwnd_target, point.x, point.y) {
+                let _ = DestroyMenu(builder.build());
+                if cmd != 0 {
+                    SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
+                }
+            } else {
+                let _ = DestroyMenu(builder.build());
+            }
         }
     }
 
