@@ -17,9 +17,11 @@ AuthService
 | [src/domain/auth.rs](../../../src/domain/auth.rs) | `AuthToken`, `AuthConfig`, `ServiceType`, `AuthTokenProvider` / `TokenStorage` trait |
 | [src/application/auth_service.rs](../../../src/application/auth_service.rs) | トークンのライフサイクル管理・リフレッシュ制御 |
 | [src/infrastructure/auth/oauth_token_provider.rs](../../../src/infrastructure/auth/oauth_token_provider.rs) | OAuth フロー実装 |
-| [src/infrastructure/auth/dpapi_token_storage.rs](../../../src/infrastructure/auth/dpapi_token_storage.rs) | DPAPI によるトークン暗号化・ファイル永続化 |
+| [src/infrastructure/auth/dpapi_token_storage.rs](../../../src/infrastructure/auth/dpapi_token_storage.rs) | 汎用資格情報ストア上の型付きファサード。OAuth トークンを `Credential::Oauth` として保存 |
 
 認証方式固有の仕様は [oauth.md](oauth.md) を参照。
+OAuth に限らないプロトコル横断の資格情報抽象（パスワード・秘密鍵・接続プロファイル）は
+[credentials.md](credentials.md) を参照。
 
 ---
 
