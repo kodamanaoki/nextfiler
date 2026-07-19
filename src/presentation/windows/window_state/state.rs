@@ -10,8 +10,8 @@ use crate::application::job_manager::{
     FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier, PreviewReadyNotifier,
     RoleResolvedNotifier, SortDoneNotifier, TreeExpansionNotifier,
 };
-use crate::application::preview::PreviewResolver;
 use crate::application::navigator::CloudFileSystems;
+use crate::application::preview::PreviewResolver;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::application::roles_updater::RoleResolver;
 use crate::application::roles_updater::ViewportRolesUpdater;

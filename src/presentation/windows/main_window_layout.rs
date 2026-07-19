@@ -144,8 +144,8 @@ impl MainWindowLayout {
         // #795: 右端にプレビューペインを確保する。表示 ON かつホスト生成済みのときだけ幅を取り、
         // ツリー/一覧はプレビュー分を差し引いた作業幅（`work_width`）に収める。ホストの配置と
         // 表示切替はここで直接行う（DeferWindowPos バッチとは独立した子ウィンドウ）。
-        let preview_visible = state.ui.layout_state.preview_visible
-            && state.ui.ui_components.preview_host.is_some();
+        let preview_visible =
+            state.ui.layout_state.preview_visible && state.ui.ui_components.preview_host.is_some();
         let preview_width = if preview_visible {
             state
                 .ui

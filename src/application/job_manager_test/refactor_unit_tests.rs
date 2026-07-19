@@ -656,7 +656,11 @@ fn run_preview_job(cancelled: bool) -> usize {
 
 #[test]
 fn preview_job_notifies_when_not_cancelled() {
-    assert_eq!(run_preview_job(false), 1, "未キャンセルなら結果を 1 回通知する");
+    assert_eq!(
+        run_preview_job(false),
+        1,
+        "未キャンセルなら結果を 1 回通知する"
+    );
 }
 
 #[test]

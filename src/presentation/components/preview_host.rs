@@ -16,10 +16,10 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DT_CENTER, DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect,
-    HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, SelectObject,
-    SetBkMode, SetStretchBltMode, SetTextColor, TRANSPARENT,
+    DT_CENTER, DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER,
+    DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL,
+    FillRect, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -295,7 +295,15 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                 title,
                 lines,
             } => {
-                draw_meta(hdc, &rc, &content_rc, icon_path.as_deref(), title, lines, state.dpi);
+                draw_meta(
+                    hdc,
+                    &rc,
+                    &content_rc,
+                    icon_path.as_deref(),
+                    title,
+                    lines,
+                    state.dpi,
+                );
             }
         }
     }

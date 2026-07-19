@@ -123,10 +123,7 @@ fn meta(request: &PreviewRequest, reason: MetaReason) -> PreviewResult {
 /// `request.fs.open_read` で先頭最大 `limit` バイトを読む。戻り値の 2 要素目は「上限を超えて
 /// まだデータがあったか」（`limit + 1` バイト目が読めたか）。クラウド/アーカイブでも `open_read` の
 /// ストリームを途中で drop することで以降のダウンロードを中断できる。
-fn read_bounded(
-    request: &PreviewRequest,
-    limit: usize,
-) -> Result<(Vec<u8>, bool), AppError> {
+fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool), AppError> {
     let reader = request.fs.open_read(&request.path)?;
     // limit + 1 まで読み、超過を検出する。
     let mut limited = reader.take(limit as u64 + 1);
@@ -145,7 +142,7 @@ fn read_bounded(
 /// 合成できる（透過 PNG 等が正しく重なる）。COM は呼び出しスレッドで STA 初期化済みが前提。
 fn decode_image_to_dib(bytes: &[u8]) -> Result<WicPreviewBitmap, AppError> {
     use windows::Win32::Graphics::Gdi::{
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateDIBSection, DIB_RGB_COLORS, HBITMAP, RGBQUAD,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, HBITMAP, RGBQUAD,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -222,14 +219,15 @@ fn decode_image_to_dib(bytes: &[u8]) -> Result<WicPreviewBitmap, AppError> {
             bmiColors: [RGBQUAD::default(); 1],
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbitmap: HBITMAP =
-            CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                .map_err(|e| AppError::Io(e.into()))?;
+        let hbitmap: HBITMAP = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|e| AppError::Io(e.into()))?;
         if bits.is_null() {
             let _ = windows::Win32::Graphics::Gdi::DeleteObject(
                 windows::Win32::Graphics::Gdi::HGDIOBJ(hbitmap.0),
             );
-            return Err(AppError::Io(std::io::Error::other("CreateDIBSection null bits")));
+            return Err(AppError::Io(std::io::Error::other(
+                "CreateDIBSection null bits",
+            )));
         }
 
         // DIB メモリへ直接コピー。失敗時は作成済み HBITMAP を破棄してから返す。
@@ -293,7 +291,10 @@ mod tests {
         let req = request_for("/x/big.txt", "big.txt", big);
         match resolver.resolve(&req).unwrap() {
             PreviewResult::Text(t) => {
-                assert!(t.truncated, "text exceeding the limit must be flagged truncated");
+                assert!(
+                    t.truncated,
+                    "text exceeding the limit must be flagged truncated"
+                );
                 assert_eq!(t.text.len(), TEXT_PREVIEW_LIMIT_BYTES);
             }
             other => panic!("expected Text, got {other:?}"),

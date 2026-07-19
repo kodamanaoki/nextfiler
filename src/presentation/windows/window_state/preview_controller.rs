@@ -93,7 +93,8 @@ impl PreviewController {
         Self::cancel_in_flight(state);
 
         if let Some(jm) = state.services.job_manager.as_ref() {
-            let job_id = jm.request_preview(target, request, state.services.preview_resolver.clone());
+            let job_id =
+                jm.request_preview(target, request, state.services.preview_resolver.clone());
             state.ui.layout_state.preview_in_flight = Some(job_id);
         }
         // 生成中は「読み込み中」を出す（画像/テキストの体感遅延を埋める）。
@@ -157,7 +158,12 @@ impl PreviewController {
         unsafe {
             let mut rect = windows::Win32::Foundation::RECT::default();
             let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
-            MainWindowLayout::layout(window, state, rect.right - rect.left, rect.bottom - rect.top);
+            MainWindowLayout::layout(
+                window,
+                state,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
         }
     }
 
