@@ -1,0 +1,849 @@
+//! コマンドの単一レジストリ（#876）。
+//!
+//! メニューバー（[`menu`](crate::presentation::components::menu)）・コマンドバー
+//! （[`toolbar`](crate::presentation::components::toolbar)）・コマンドパレット（#42、Omnibar の
+//! Command モード）が、かつて各々別々に持っていた「id → 表示名 / glyph / 検索エイリアス /
+//! 有効条件」のカタログをここへ一本化する。各画面は本レジストリからメタデータと有効条件を
+//! 引き、**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを各画面側に持つ。
+//!
+//! コマンド id（`IDM_*`）の定義自体は従来どおり
+//! [`menu`](crate::presentation::components::menu) が唯一の正典で、本レジストリはそれを参照する。
+//! 実行経路も不変で、各画面はクリック/選択時に `WM_COMMAND(id)` をメインウィンドウへ送り、
+//! 既存の [`CommandHandler`](crate::presentation::command_handler::CommandHandler) の 5 段
+//! ディスパッチへ合流する（本レジストリは実行を行わない）。
+
+use crate::presentation::components::menu;
+use crate::presentation::glyph_icon::glyph;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnableMenuItem, HMENU, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
+};
+
+/// 1 コマンドの定義。3 画面ぶんのメタデータと有効条件を 1 か所へ集約する。
+///
+/// `name_key` はツールバー / パレット / ツールチップで使う平文の表示名（`cmd-*`）。
+/// メニューバーはニーモニック付きの別文言を使うため、掲載するコマンドは `menu_key`（`menu-*`）を
+/// 併せ持つ。パレット・ツールバーに載らずメニュー専用のコマンドは `cmd-*` キーを持たないため、
+/// その場合 `name_key` には `menu_key` と同じキーを入れておく（`name_key` はそれらの画面では
+/// 参照されない）。
+pub struct Command {
+    /// コマンド id（`menu::IDM_*`）。実行時に `WM_COMMAND(id)` として送る。
+    pub id: usize,
+    /// 表示名の i18n キー（`cmd-*`）。ツールバー / パレット / ツールチップ用。
+    pub name_key: &'static str,
+    /// メニューバー掲載時のラベルの i18n キー（`menu-*`、ニーモニック付き）。非掲載は `None`。
+    pub menu_key: Option<&'static str>,
+    /// ツールバーのボタングリフ。ツールバーに載らないコマンドは `None`（メニューバーは
+    /// アイコンを持たない）。
+    pub glyph: Option<u16>,
+    /// ツールチップ / メニューに併記するショートカット表記の i18n キー（`accel-*`）。無ければ `None`。
+    pub accel_key: Option<&'static str>,
+    /// パレット検索用の英語エイリアス。表示名が日本語でも IME なしで絞り込めるようにする。
+    /// 小文字で持ち、先頭要素は「代表単語」も兼ねる（[`representative`] 参照）。パレット非掲載は空。
+    pub aliases: &'static [&'static str],
+    /// コマンドパレット（#42）に掲載するか。`WM_COMMAND` 配線済みのコマンドだけ `true`。
+    pub in_palette: bool,
+    /// 現在の文脈で実行可能か判定する純粋関数。文脈非依存のコマンドは [`always`] を指す。
+    pub enabled: fn(&CommandContext) -> bool,
+}
+
+/// 実行可否の判定に必要な、アクティブペインの状態。
+///
+/// 「操作対象があるか」は `Pane::get_selected_items` と同じ意味に揃える（チェック集合が空なら
+/// フォーカス行が対象になる）。ここがずれるとボタンは押せるのに何も起きない／押せないのに
+/// メニューからは実行できる、という不一致になる。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommandContext {
+    /// 操作対象がある（チェック済みが 1 件以上、またはフォーカス行がある）。
+    pub has_target: bool,
+    /// 一覧に項目がある。
+    pub has_items: bool,
+    /// アクティブペインのカレントが書き込み可能（アーカイブ等の読み取り専用 FS では false）。
+    pub writable: bool,
+    /// 親フォルダーがある（ルートでは false）。
+    pub has_parent: bool,
+}
+
+// ===== 有効条件の述語 =====
+//
+// 判定は**確実に外せる条件だけ**で行う。押せるのに何も起きないのは軽い不満で済むが、
+// 実行できるのにグレーで押せないのは機能の喪失なので、迷ったら有効にする。
+
+/// 文脈に依らず常に有効。
+pub fn always(_: &CommandContext) -> bool {
+    true
+}
+/// 操作対象があるときだけ有効（コピー / 移動 / 削除 / 名前の変更 / プロパティ）。
+fn needs_target(ctx: &CommandContext) -> bool {
+    ctx.has_target
+}
+/// カレントが書き込み可能なときだけ有効（新規フォルダー）。
+///
+/// 書き込み可否で絞るのは新規フォルダーだけにする。移動・削除・名前の変更の対象は
+/// 「フォーカスがどちらのペインにあるか」で決まり（`writable` の出どころであるアクティブペインの
+/// FS とは限らない）、ここで絞ると読み取り専用ペインを開いたままツリーのローカルノードを消す、
+/// といった正当な操作まで潰しかねない。
+fn needs_writable(ctx: &CommandContext) -> bool {
+    ctx.writable
+}
+/// 親フォルダーがあるときだけ有効（上へ）。
+fn needs_parent(ctx: &CommandContext) -> bool {
+    ctx.has_parent
+}
+/// 一覧に項目があるときだけ有効（すべて選択）。
+fn needs_items(ctx: &CommandContext) -> bool {
+    ctx.has_items
+}
+
+/// 全コマンドの単一ソース（3 画面の和集合）。
+///
+/// 並びはパレットの同点タイブレーク（安定ソート）にも効くため、パレット掲載コマンドは
+/// おおむね種別ごとにまとめて宣言する。
+pub const COMMANDS: &[Command] = &[
+    // ===== ファイル / ナビゲーション =====
+    Command {
+        id: menu::IDM_FILE_OPEN,
+        name_key: "cmd-file-open",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["open"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_FILE_PROPERTIES,
+        name_key: "cmd-file-properties",
+        menu_key: None,
+        glyph: Some(glyph::MORE),
+        accel_key: Some("accel-file-properties"),
+        aliases: &["properties", "property", "prop"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_NAV_UP,
+        name_key: "cmd-nav-up",
+        menu_key: None,
+        glyph: Some(glyph::UP),
+        accel_key: Some("accel-nav-up"),
+        aliases: &["up", "parent", "back"],
+        in_palette: true,
+        enabled: needs_parent,
+    },
+    Command {
+        id: menu::IDM_FILE_EXIT,
+        name_key: "cmd-file-exit",
+        menu_key: Some("menu-file-exit"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["exit", "quit"],
+        in_palette: true,
+        enabled: always,
+    },
+    // ===== 編集 =====
+    Command {
+        id: menu::IDM_EDIT_COPY,
+        name_key: "cmd-edit-copy",
+        menu_key: Some("menu-edit-copy"),
+        glyph: Some(glyph::COPY),
+        accel_key: Some("accel-edit-copy"),
+        aliases: &["copy", "cp"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_EDIT_MOVE,
+        name_key: "cmd-edit-move",
+        menu_key: Some("menu-edit-move"),
+        glyph: Some(glyph::MOVE),
+        accel_key: Some("accel-edit-move"),
+        aliases: &["move", "mv", "cut"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_EDIT_DELETE,
+        name_key: "cmd-edit-delete",
+        menu_key: Some("menu-edit-delete"),
+        glyph: Some(glyph::DELETE),
+        accel_key: Some("accel-edit-delete"),
+        aliases: &["delete", "del", "remove"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_EDIT_RENAME,
+        name_key: "cmd-edit-rename",
+        menu_key: Some("menu-edit-rename"),
+        glyph: Some(glyph::RENAME),
+        accel_key: Some("accel-edit-rename"),
+        aliases: &["rename", "ren"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_EDIT_SELECT_ALL,
+        name_key: "cmd-edit-select-all",
+        menu_key: Some("menu-edit-select-all"),
+        glyph: Some(glyph::MORE),
+        accel_key: Some("accel-edit-select-all"),
+        // `FileOpsHandler` が `WM_COMMAND(IDM_EDIT_SELECT_ALL)` を配線済み（#677）のためパレットにも
+        // 載せる。有効条件は `needs_items` なので、項目のある文脈でだけ候補に現れる。
+        aliases: &["selectall", "all"],
+        in_palette: true,
+        enabled: needs_items,
+    },
+    Command {
+        id: menu::IDM_EDIT_RESTORE,
+        name_key: "cmd-edit-restore",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["restore"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_EDIT_UNDO,
+        name_key: "cmd-edit-undo",
+        menu_key: Some("menu-edit-undo"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["undo"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_EDIT_REDO,
+        name_key: "cmd-edit-redo",
+        menu_key: Some("menu-edit-redo"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["redo"],
+        in_palette: true,
+        enabled: always,
+    },
+    // ===== ディレクトリ =====
+    Command {
+        id: menu::IDM_DIR_NEW,
+        name_key: "cmd-dir-new",
+        menu_key: Some("menu-dir-new"),
+        glyph: Some(glyph::NEW_FOLDER),
+        accel_key: Some("accel-dir-new"),
+        aliases: &["newfolder", "mkdir", "newdir", "folder"],
+        in_palette: true,
+        enabled: needs_writable,
+    },
+    Command {
+        id: menu::IDM_TOGGLE_REGISTERED_FOLDER,
+        name_key: "cmd-register-folder",
+        menu_key: Some("menu-register-folder"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["register", "bookmark", "favorite"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
+        name_key: "cmd-show-registered-folders",
+        menu_key: Some("menu-show-registered-folders"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["registered", "folders", "bookmarks"],
+        in_palette: true,
+        enabled: always,
+    },
+    // ===== 表示 =====
+    Command {
+        id: menu::IDM_VIEW_REFRESH,
+        name_key: "cmd-view-refresh",
+        menu_key: Some("menu-view-refresh"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["refresh", "reload", "update"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_OMNIBAR_SEARCH,
+        name_key: "cmd-search",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["search", "find"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_VIEW_TREE,
+        name_key: "cmd-view-tree",
+        menu_key: Some("menu-view-tree"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["tree", "treeview"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_VIEW_GRID,
+        name_key: "cmd-view-grid",
+        menu_key: Some("menu-view-grid"),
+        glyph: Some(glyph::GRID),
+        accel_key: None,
+        aliases: &["grid", "icons", "thumbnails", "gallery"],
+        in_palette: true,
+        // 表示モードのトグル（#535）は選択・件数に依らず常に有効（空フォルダーでも切替可能）。
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_VIEW_SHOW_HIDDEN,
+        name_key: "cmd-view-show-hidden",
+        menu_key: Some("menu-view-show-hidden"),
+        glyph: Some(glyph::SHOW_HIDDEN),
+        accel_key: None,
+        aliases: &["hidden", "dotfiles", "showhidden"],
+        in_palette: true,
+        // 隠しファイル表示のトグル（#835）も状態に依らず常時有効。
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_VIEW_PREVIEW,
+        name_key: "cmd-view-preview",
+        menu_key: Some("menu-view-preview"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["preview", "pane", "peek"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_VIEW_APPLY_VIEWPROPS,
+        // メニュー専用（`cmd-*` キーを持たない）。`name_key` はここでは参照されない。
+        name_key: "menu-view-apply-viewprops",
+        menu_key: Some("menu-view-apply-viewprops"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    // ===== 設定 / ヘルプ =====
+    Command {
+        id: menu::IDM_SETTINGS_OPEN,
+        name_key: "cmd-settings-open",
+        menu_key: Some("menu-settings-open"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["settings", "config", "preferences", "options"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_HELP_ABOUT,
+        // メニュー専用（`cmd-*` キーを持たない）。
+        name_key: "menu-help-about",
+        menu_key: Some("menu-help-about"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    // ===== ネットワーク / クラウド（先頭エイリアス＝表示名に含まれない情報的な代表語）=====
+    Command {
+        id: menu::IDM_NET_SMB_CONNECT,
+        name_key: "cmd-smb-connect",
+        menu_key: Some("menu-smb-connect"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["connect", "smb", "network"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_SMB_CONNECTIONS,
+        name_key: "cmd-smb-connections",
+        menu_key: Some("menu-smb-connections"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["connections", "smb", "network"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_M365_LOGIN,
+        name_key: "cmd-m365-login",
+        menu_key: Some("menu-microsoft365-login"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["login", "microsoft", "m365", "365", "office", "signin"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_M365_LOGOUT,
+        name_key: "cmd-m365-logout",
+        menu_key: Some("menu-microsoft365-logout"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["logout", "microsoft", "m365", "365", "office", "signout"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_ODP_LOGIN,
+        name_key: "cmd-onedrive-login",
+        menu_key: Some("menu-onedrive-personal-login"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["login", "onedrive", "signin"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_ODP_LOGOUT,
+        name_key: "cmd-onedrive-logout",
+        menu_key: Some("menu-onedrive-personal-logout"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["logout", "onedrive", "signout"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_GD_LOGIN,
+        name_key: "cmd-google-drive-login",
+        menu_key: Some("menu-google-drive-login"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["login", "google", "drive", "gdrive", "signin"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_GD_LOGOUT,
+        name_key: "cmd-google-drive-logout",
+        menu_key: Some("menu-google-drive-logout"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["logout", "google", "drive", "gdrive", "signout"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_DROPBOX_LOGIN,
+        name_key: "cmd-dropbox-login",
+        menu_key: Some("menu-dropbox-login"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["login", "dropbox", "signin"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_DROPBOX_LOGOUT,
+        name_key: "cmd-dropbox-logout",
+        menu_key: Some("menu-dropbox-logout"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["logout", "dropbox", "signout"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_BOX_LOGIN,
+        name_key: "cmd-box-login",
+        menu_key: Some("menu-box-login"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["login", "box", "signin"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NET_BOX_LOGOUT,
+        name_key: "cmd-box-logout",
+        menu_key: Some("menu-box-logout"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["logout", "box", "signout"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_CLOUD_MANAGE,
+        name_key: "cmd-cloud-manage",
+        menu_key: Some("menu-cloud-manage"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["cloud", "manage", "connections"],
+        in_palette: true,
+        enabled: always,
+    },
+];
+
+/// `id` のコマンド定義を引く。
+pub fn by_id(id: usize) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.id == id)
+}
+
+/// `id` のコマンドが `ctx` の文脈で実行可能か。未知の id は素通し（有効）にする
+/// （判定漏れでボタンが死ぬより、押して no-op のほうが安全）。
+pub fn enabled(id: usize, ctx: &CommandContext) -> bool {
+    by_id(id).is_none_or(|c| (c.enabled)(ctx))
+}
+
+/// `id` のコマンドの表示名。ショートカットがあればメニュー用にタブ区切りで併記する
+/// （Win32 のメニューは `\t` 以降を右揃えのアクセラレータ表記として描く）。ツールバーの
+/// 「…」オーバーフローメニュー用。
+///
+/// キーは実行時に決まるため、リテラルを要求する `fl!` ではなく
+/// [`tr`](crate::infrastructure::i18n::tr) で解決する。
+pub fn display_name(id: usize) -> String {
+    use crate::infrastructure::i18n::tr;
+
+    let Some(c) = by_id(id) else {
+        return String::new();
+    };
+    let name = tr(c.name_key);
+    match c.accel_key {
+        Some(key) => format!("{name}\t{}", tr(key)),
+        None => name,
+    }
+}
+
+/// メニューバーのポップアップ `hmenu` に対して、コマンドの有効/無効を現在の文脈で反映する
+/// （#876）。`WM_INITMENUPOPUP` から呼ぶ。
+///
+/// 触るのは**空の文脈で無効化しうる文脈依存コマンド**（コピー / 移動 / 削除 / 名前の変更 /
+/// すべて選択 / 新規フォルダー等）だけに限る。常時有効なコマンドの状態は他コンポーネントの
+/// 判断を尊重して触らない。`hmenu` に無い id への `EnableMenuItem` は no-op のため、開いた
+/// サブメニューに含まれる項目だけが実際に更新される。
+pub fn apply_menu_enable(hmenu: HMENU, ctx: &CommandContext) {
+    for c in COMMANDS {
+        // 空文脈でも有効なら文脈非依存。状態を触らない。
+        if (c.enabled)(&CommandContext::default()) {
+            continue;
+        }
+        let flag = if (c.enabled)(ctx) {
+            MF_ENABLED
+        } else {
+            MF_GRAYED
+        };
+        unsafe {
+            let _ = EnableMenuItem(hmenu, c.id as u32, MENU_ITEM_FLAGS(MF_BYCOMMAND.0 | flag.0));
+        }
+    }
+}
+
+// ===== コマンドパレット（#42）のファジー照合 =====
+
+/// ファジー照合スコア。大きいほど良い一致。非マッチは `None`。
+///
+/// 優先度は「前方一致 > 部分一致 > 部分列（ファジー）」。同種内では対象が短い/一致位置が早い
+/// ものを高く評価する。空クエリは全件一致（`Some(0)`）。大文字小文字は無視する。
+pub fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let t = target.to_lowercase();
+    let t_len = t.chars().count() as i32;
+
+    if t.starts_with(&q) {
+        // 前方一致: 最優先。対象が短いほど高い。
+        return Some(3000 - t_len);
+    }
+    if let Some(byte_pos) = t.find(&q) {
+        // 部分一致: 一致位置が早い/対象が短いほど高い。
+        let char_pos = t[..byte_pos].chars().count() as i32;
+        return Some(2000 - char_pos - t_len);
+    }
+    if is_subsequence(&q, &t) {
+        // 部分列（ファジー）: 対象が短いほど高い。
+        return Some(1000 - t_len);
+    }
+    None
+}
+
+/// ドロップダウンに併記する「代表単語」。先頭エイリアスが**全パレットコマンドで一意**（その語を
+/// 持つコマンドがこの 1 つだけ）のときだけ返す。`login`/`logout` のように複数コマンドで重複する
+/// 語は、打っても唯一に絞れず併記が識別に役立たないため `None`（併記しない）。
+pub fn representative(entry: &Command) -> Option<&'static str> {
+    let rep = *entry.aliases.first()?;
+    let count = COMMANDS
+        .iter()
+        .filter(|c| c.in_palette && c.aliases.contains(&rep))
+        .count();
+    (count == 1).then_some(rep)
+}
+
+/// 表示名とエイリアス群のうち、最も良い（最大の）ファジースコアを返す。非マッチは `None`。
+/// 表示名が日本語でも、英語エイリアスで IME なしに絞り込めるようにするため。
+pub fn best_score(query: &str, name: &str, aliases: &[&str]) -> Option<i32> {
+    let mut best = fuzzy_score(query, name);
+    for a in aliases {
+        if let Some(s) = fuzzy_score(query, a) {
+            best = Some(best.map_or(s, |b| b.max(s)));
+        }
+    }
+    best
+}
+
+/// `q` の文字が `t` に順序を保って（連続でなくても）すべて現れるか。
+fn is_subsequence(q: &str, t: &str) -> bool {
+    let mut tc = t.chars();
+    for qc in q.chars() {
+        if !tc.any(|c| c == qc) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 全条件が揃った状態。個々のテストは必要な条件だけを崩す。
+    fn full() -> CommandContext {
+        CommandContext {
+            has_target: true,
+            has_items: true,
+            writable: true,
+            has_parent: true,
+        }
+    }
+
+    /// 空文脈で無効化しうる（＝文脈依存の）コマンドを列挙する。
+    fn context_gated() -> Vec<&'static Command> {
+        COMMANDS
+            .iter()
+            .filter(|c| !(c.enabled)(&CommandContext::default()))
+            .collect()
+    }
+
+    #[test]
+    fn ids_are_unique() {
+        let mut ids: Vec<usize> = COMMANDS.iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        let len = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), len, "コマンド id は重複しない");
+    }
+
+    #[test]
+    fn menu_and_palette_entries_have_required_keys() {
+        for c in COMMANDS {
+            if let Some(mk) = c.menu_key {
+                assert!(mk.starts_with("menu-"), "{} の menu_key は menu-*", c.id);
+            }
+            if c.in_palette {
+                assert!(
+                    c.name_key.starts_with("cmd-"),
+                    "パレット掲載 {} の name_key は cmd-*",
+                    c.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn target_commands_need_a_target() {
+        let ctx = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        for id in [
+            menu::IDM_EDIT_COPY,
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_FILE_PROPERTIES,
+        ] {
+            assert!(!enabled(id, &ctx), "id={id} should be disabled");
+        }
+    }
+
+    #[test]
+    fn read_only_pane_only_blocks_new_folder() {
+        // アーカイブ等の読み取り専用ペインでも、対象があるコマンドは塞がない。カレントへ
+        // 直接作る新規フォルダーだけが確実に不可能。
+        let ctx = CommandContext {
+            writable: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_DIR_NEW, &ctx));
+        for id in [
+            menu::IDM_EDIT_COPY,
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_FILE_PROPERTIES,
+        ] {
+            assert!(enabled(id, &ctx), "id={id} should stay enabled");
+        }
+    }
+
+    #[test]
+    fn new_folder_ignores_selection() {
+        let ctx = CommandContext {
+            has_target: false,
+            has_items: false,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+    }
+
+    #[test]
+    fn up_needs_a_parent() {
+        assert!(enabled(menu::IDM_NAV_UP, &full()));
+        let ctx = CommandContext {
+            has_parent: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_NAV_UP, &ctx));
+    }
+
+    #[test]
+    fn select_all_needs_items() {
+        let ctx = CommandContext {
+            has_items: false,
+            has_target: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_EDIT_SELECT_ALL, &ctx));
+        assert!(enabled(menu::IDM_EDIT_SELECT_ALL, &full()));
+    }
+
+    #[test]
+    fn wired_select_all_is_in_the_palette() {
+        // 「すべて選択」は `FileOpsHandler` で配線済み（#677）のためパレットに掲載する。
+        // 項目のある文脈でだけ候補に出る（`needs_items`）ことも固定する。
+        let c = by_id(menu::IDM_EDIT_SELECT_ALL).expect("select-all は登録済み");
+        assert!(c.in_palette, "配線済みの「すべて選択」はパレットに載る");
+        assert!(
+            c.aliases.iter().any(|a| a.is_ascii() && !a.is_empty()),
+            "パレット絞り込み用の英字エイリアスを持つ"
+        );
+        assert!(enabled(menu::IDM_EDIT_SELECT_ALL, &full()));
+        assert!(!enabled(
+            menu::IDM_EDIT_SELECT_ALL,
+            &CommandContext::default()
+        ));
+    }
+
+    #[test]
+    fn view_toggles_are_always_enabled() {
+        // 表示モード（#535）・隠しファイル表示（#835）のトグルは空フォルダーでも切替可能。
+        assert!(enabled(menu::IDM_VIEW_GRID, &CommandContext::default()));
+        assert!(enabled(
+            menu::IDM_VIEW_SHOW_HIDDEN,
+            &CommandContext::default()
+        ));
+    }
+
+    #[test]
+    fn empty_context_disables_every_context_dependent_command() {
+        let ctx = CommandContext::default();
+        let gated = context_gated();
+        assert!(!gated.is_empty(), "文脈依存コマンドが 1 つは存在する");
+        for c in gated {
+            assert!(!enabled(c.id, &ctx), "{} は空文脈で無効になる", c.id);
+        }
+    }
+
+    #[test]
+    fn unknown_id_stays_enabled() {
+        assert!(enabled(usize::MAX, &CommandContext::default()));
+    }
+
+    // ===== ファジー照合 =====
+
+    #[test]
+    fn empty_query_matches_all() {
+        assert_eq!(fuzzy_score("", "コピー"), Some(0));
+    }
+
+    #[test]
+    fn no_match_returns_none() {
+        assert_eq!(fuzzy_score("xyz", "コピー"), None);
+    }
+
+    #[test]
+    fn prefix_beats_substring_beats_subsequence() {
+        let prefix = fuzzy_score("set", "settings").unwrap();
+        let substring = fuzzy_score("tin", "settings").unwrap();
+        let subseq = fuzzy_score("stg", "settings").unwrap();
+        assert!(
+            prefix > substring,
+            "prefix({prefix}) > substring({substring})"
+        );
+        assert!(
+            substring > subseq,
+            "substring({substring}) > subsequence({subseq})"
+        );
+    }
+
+    #[test]
+    fn shorter_target_scores_higher_on_prefix() {
+        let short = fuzzy_score("co", "copy").unwrap();
+        let long = fuzzy_score("co", "copy files here").unwrap();
+        assert!(short > long);
+    }
+
+    #[test]
+    fn case_insensitive() {
+        assert!(fuzzy_score("COPY", "copy").is_some());
+        assert!(fuzzy_score("copy", "COPY").is_some());
+    }
+
+    #[test]
+    fn best_score_matches_via_alias() {
+        assert!(best_score("copy", "コピー", &["copy", "cp"]).is_some());
+        assert!(best_score("config", "設定", &["settings", "config"]).is_some());
+        assert_eq!(best_score("zzz", "コピー", &["copy", "cp"]), None);
+    }
+
+    #[test]
+    fn best_score_takes_the_maximum() {
+        let via_alias = best_score("set", "設定", &["settings"]).unwrap();
+        let alias_prefix = fuzzy_score("set", "settings").unwrap();
+        assert_eq!(via_alias, alias_prefix);
+    }
+
+    #[test]
+    fn representative_is_shown_only_when_globally_unique() {
+        let copy = by_id(menu::IDM_EDIT_COPY).unwrap();
+        assert_eq!(representative(copy), Some("copy"));
+        // login/logout は複数コマンドで重複するため代表を出さない。
+        for c in COMMANDS {
+            if c.name_key.ends_with("-login") || c.name_key.ends_with("-logout") {
+                assert_eq!(representative(c), None, "{} は代表を出さない", c.name_key);
+            }
+        }
+        // 表示される代表語は、その語を持つパレットコマンドが唯一であることを保証する。
+        for c in COMMANDS {
+            if let Some(rep) = representative(c) {
+                let n = COMMANDS
+                    .iter()
+                    .filter(|x| x.in_palette && x.aliases.contains(&rep))
+                    .count();
+                assert_eq!(n, 1, "代表語 {rep} は一意でない");
+            }
+        }
+    }
+
+    #[test]
+    fn every_palette_command_is_searchable_without_ime() {
+        // すべてのパレットコマンドが英字クエリのいずれかで到達できる。
+        for c in COMMANDS.iter().filter(|c| c.in_palette) {
+            assert!(
+                c.aliases.iter().any(|a| a.is_ascii() && !a.is_empty()),
+                "{} は英字エイリアスを持たない",
+                c.name_key
+            );
+        }
+    }
+}

@@ -65,93 +65,120 @@ pub const IDM_EDIT_CUT: usize = 126;
 // pub const IDM_EDIT_PASTE: usize = 127;
 pub const IDM_EDIT_RESTORE: usize = 128;
 
+/// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
+/// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
+enum MenuNode {
+    /// コマンド項目。id からラベル・有効条件をレジストリで解決する。
+    Item(usize),
+    /// 区切り線。
+    Separator,
+}
+
+/// メニューバー 1 個のサブメニュー（トップレベル項目）。
+struct MenuSection {
+    /// サブメニュー見出しの i18n キー（`menu-*`）。
+    title_key: &'static str,
+    /// 掲載する項目の並び。
+    items: &'static [MenuNode],
+}
+
+/// メニューバーの構成（#876）。「どのコマンドをどのサブメニューにどの順で並べるか」という
+/// レイアウトだけをここに宣言し、各項目の表示名・有効条件はレジストリから引く。ネットワークの
+/// ログイン項目は認証状態に応じて `WM_INITMENUPOPUP`（`lifecycle.rs`）でログアウトへ差し替える
+/// ため、ここではログイン id だけを載せる。
+const MENUBAR: &[MenuSection] = &[
+    MenuSection {
+        title_key: "menu-file",
+        items: &[MenuNode::Item(IDM_FILE_EXIT)],
+    },
+    MenuSection {
+        title_key: "menu-dir",
+        items: &[
+            MenuNode::Item(IDM_DIR_NEW),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_TOGGLE_REGISTERED_FOLDER),
+            MenuNode::Item(IDM_SHOW_REGISTERED_FOLDER_DIALOG),
+        ],
+    },
+    MenuSection {
+        title_key: "menu-network",
+        items: &[
+            MenuNode::Item(IDM_NET_SMB_CONNECT),
+            MenuNode::Item(IDM_NET_SMB_CONNECTIONS),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_NET_M365_LOGIN),
+            MenuNode::Item(IDM_NET_ODP_LOGIN),
+            MenuNode::Item(IDM_NET_GD_LOGIN),
+            MenuNode::Item(IDM_NET_DROPBOX_LOGIN),
+            MenuNode::Item(IDM_NET_BOX_LOGIN),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_CLOUD_MANAGE),
+        ],
+    },
+    MenuSection {
+        title_key: "menu-edit",
+        items: &[
+            MenuNode::Item(IDM_EDIT_UNDO),
+            MenuNode::Item(IDM_EDIT_REDO),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_EDIT_COPY),
+            MenuNode::Item(IDM_EDIT_MOVE),
+            MenuNode::Item(IDM_EDIT_DELETE),
+            MenuNode::Item(IDM_EDIT_RENAME),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_EDIT_SELECT_ALL),
+        ],
+    },
+    MenuSection {
+        title_key: "menu-view",
+        items: &[
+            MenuNode::Item(IDM_VIEW_REFRESH),
+            MenuNode::Item(IDM_VIEW_TREE),
+            MenuNode::Item(IDM_VIEW_GRID),
+            MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
+            MenuNode::Item(IDM_VIEW_PREVIEW),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_VIEW_APPLY_VIEWPROPS),
+        ],
+    },
+    // ツール（現状は空）。
+    MenuSection {
+        title_key: "menu-tools",
+        items: &[],
+    },
+    MenuSection {
+        title_key: "menu-settings",
+        items: &[MenuNode::Item(IDM_SETTINGS_OPEN)],
+    },
+    MenuSection {
+        title_key: "menu-help",
+        items: &[MenuNode::Item(IDM_HELP_ABOUT)],
+    },
+];
+
 pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
+    use crate::infrastructure::i18n::tr;
+    use crate::presentation::command_registry;
     use crate::presentation::components::menu_builder::MenuBuilder;
     unsafe {
         let mut builder = MenuBuilder::new_menubar()?;
-
-        // 1. File (ファイル)
-        let mut file_menu = MenuBuilder::new_popup()?;
-        file_menu = file_menu.add_item(IDM_FILE_EXIT, &crate::fl!("menu-file-exit"));
-        builder = builder.add_submenu(file_menu, &crate::fl!("menu-file"));
-
-        // 2. Directory (ディレクトリ)
-        let mut dir_menu = MenuBuilder::new_popup()?;
-        dir_menu = dir_menu
-            .add_item(IDM_DIR_NEW, &crate::fl!("menu-dir-new"))
-            .add_separator()
-            .add_item(
-                IDM_TOGGLE_REGISTERED_FOLDER,
-                &crate::fl!("menu-register-folder"),
-            )
-            .add_item(
-                IDM_SHOW_REGISTERED_FOLDER_DIALOG,
-                &crate::fl!("menu-show-registered-folders"),
-            );
-        builder = builder.add_submenu(dir_menu, &crate::fl!("menu-dir"));
-
-        // 3. Network (ネットワーク)
-        let mut net_menu = MenuBuilder::new_popup()?;
-        net_menu = net_menu
-            .add_item(IDM_NET_SMB_CONNECT, &crate::fl!("menu-smb-connect"))
-            .add_item(IDM_NET_SMB_CONNECTIONS, &crate::fl!("menu-smb-connections"))
-            .add_separator()
-            .add_item(IDM_NET_M365_LOGIN, &crate::fl!("menu-microsoft365-login"))
-            .add_item(
-                IDM_NET_ODP_LOGIN,
-                &crate::fl!("menu-onedrive-personal-login"),
-            )
-            .add_item(IDM_NET_GD_LOGIN, &crate::fl!("menu-google-drive-login"))
-            .add_item(IDM_NET_DROPBOX_LOGIN, &crate::fl!("menu-dropbox-login"))
-            .add_item(IDM_NET_BOX_LOGIN, &crate::fl!("menu-box-login"))
-            .add_separator()
-            .add_item(IDM_CLOUD_MANAGE, &crate::fl!("menu-cloud-manage"));
-        builder = builder.add_submenu(net_menu, &crate::fl!("menu-network"));
-
-        // 4. Edit (編集)
-        let mut edit_menu = MenuBuilder::new_popup()?;
-        edit_menu = edit_menu
-            .add_item(IDM_EDIT_UNDO, &crate::fl!("menu-edit-undo"))
-            .add_item(IDM_EDIT_REDO, &crate::fl!("menu-edit-redo"))
-            .add_separator()
-            .add_item(IDM_EDIT_COPY, &crate::fl!("menu-edit-copy"))
-            .add_item(IDM_EDIT_MOVE, &crate::fl!("menu-edit-move"))
-            .add_item(IDM_EDIT_DELETE, &crate::fl!("menu-edit-delete"))
-            .add_item(IDM_EDIT_RENAME, &crate::fl!("menu-edit-rename"))
-            .add_separator()
-            .add_item(IDM_EDIT_SELECT_ALL, &crate::fl!("menu-edit-select-all"));
-        builder = builder.add_submenu(edit_menu, &crate::fl!("menu-edit"));
-
-        // 4. View (表示)
-        let mut view_menu = MenuBuilder::new_popup()?;
-        view_menu = view_menu
-            .add_item(IDM_VIEW_REFRESH, &crate::fl!("menu-view-refresh"))
-            .add_item(IDM_VIEW_TREE, &crate::fl!("menu-view-tree"))
-            .add_item(IDM_VIEW_GRID, &crate::fl!("menu-view-grid"))
-            .add_item(IDM_VIEW_SHOW_HIDDEN, &crate::fl!("menu-view-show-hidden"))
-            .add_item(IDM_VIEW_PREVIEW, &crate::fl!("menu-view-preview"))
-            .add_separator()
-            .add_item(
-                IDM_VIEW_APPLY_VIEWPROPS,
-                &crate::fl!("menu-view-apply-viewprops"),
-            );
-        builder = builder.add_submenu(view_menu, &crate::fl!("menu-view"));
-
-        // 5. Tools (ツール)
-        let tools_menu = MenuBuilder::new_popup()?;
-        builder = builder.add_submenu(tools_menu, &crate::fl!("menu-tools"));
-
-        // 6. Settings (設定)
-        let mut settings_menu = MenuBuilder::new_popup()?;
-        settings_menu =
-            settings_menu.add_item(IDM_SETTINGS_OPEN, &crate::fl!("menu-settings-open"));
-        builder = builder.add_submenu(settings_menu, &crate::fl!("menu-settings"));
-
-        // 7. Help (ヘルプ)
-        let mut help_menu = MenuBuilder::new_popup()?;
-        help_menu = help_menu.add_item(IDM_HELP_ABOUT, &crate::fl!("menu-help-about"));
-        builder = builder.add_submenu(help_menu, &crate::fl!("menu-help"));
-
+        for section in MENUBAR {
+            let mut popup = MenuBuilder::new_popup()?;
+            for node in section.items {
+                popup = match node {
+                    MenuNode::Item(id) => {
+                        // メニュー掲載コマンドは menu_key を必ず持つ（レジストリ側で保証）。
+                        let label = command_registry::by_id(*id)
+                            .and_then(|c| c.menu_key)
+                            .map(tr)
+                            .unwrap_or_default();
+                        popup.add_item(*id, &label)
+                    }
+                    MenuNode::Separator => popup.add_separator(),
+                };
+            }
+            builder = builder.add_submenu(popup, &tr(section.title_key));
+        }
         SetMenu(window, Some(builder.build()))?;
     }
     Ok(())

@@ -69,8 +69,8 @@ impl Toolbar {
         let mut state = Box::new(CommandBarState {
             buttons: commands::PRIMARY
                 .iter()
-                .map(|spec| ButtonItem {
-                    id: spec.id,
+                .map(|&id| ButtonItem {
+                    id,
                     // 可否が届くまでは無効。押せてしまうより、押せないほうが害が小さい。
                     enabled: false,
                     icon: None,
@@ -222,9 +222,13 @@ impl Toolbar {
         let icon_px = self.scale(COMMAND_BAR_ICON_SIZE);
         let (normal, disabled) = (self.state.colors.icon, self.state.colors.icon_disabled);
 
-        for (item, spec) in self.state.buttons.iter_mut().zip(commands::PRIMARY) {
-            replace_icon(&mut item.icon, spec.glyph, icon_px, normal);
-            replace_icon(&mut item.icon_disabled, spec.glyph, icon_px, disabled);
+        for item in self.state.buttons.iter_mut() {
+            // グリフはレジストリから引く（コマンドバー掲載コマンドは必ず glyph を持つ）。
+            let g = crate::presentation::command_registry::by_id(item.id)
+                .and_then(|c| c.glyph)
+                .unwrap_or(glyph::MORE);
+            replace_icon(&mut item.icon, g, icon_px, normal);
+            replace_icon(&mut item.icon_disabled, g, icon_px, disabled);
         }
         replace_icon(&mut self.state.overflow.icon, glyph::MORE, icon_px, normal);
         replace_icon(
@@ -280,7 +284,7 @@ impl Toolbar {
     pub fn overflow_items(&self) -> Vec<(usize, bool)> {
         commands::OVERFLOW
             .iter()
-            .map(|spec| (spec.id, commands::is_enabled(spec.id, &self.state.context)))
+            .map(|&id| (id, commands::is_enabled(id, &self.state.context)))
             .collect()
     }
 
@@ -412,11 +416,14 @@ fn tooltip_text(index: usize, primary_count: usize) -> String {
     if index == primary_count {
         return crate::fl!("cmd-overflow");
     }
-    let Some(spec) = commands::PRIMARY.get(index) else {
+    let Some(&id) = commands::PRIMARY.get(index) else {
         return String::new();
     };
-    let name = tr(spec.name_key);
-    match spec.accel_key {
+    let Some(c) = crate::presentation::command_registry::by_id(id) else {
+        return String::new();
+    };
+    let name = tr(c.name_key);
+    match c.accel_key {
         Some(key) => format!("{name} ({})", tr(key)),
         None => name,
     }
@@ -524,8 +531,8 @@ mod tests {
             state: Box::new(CommandBarState {
                 buttons: commands::PRIMARY
                     .iter()
-                    .map(|spec| ButtonItem {
-                        id: spec.id,
+                    .map(|&id| ButtonItem {
+                        id,
                         enabled: true,
                         icon: None,
                         icon_disabled: None,
