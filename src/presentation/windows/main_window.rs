@@ -12,8 +12,9 @@ use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
 use crate::presentation::windows::window_state::{
-    LayoutController, PaneController, SearchController, WindowState,
+    DirWatcherController, RolesController, StatusUiController,
 };
+use crate::presentation::windows::window_state::{LayoutController, SearchController, WindowState};
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
@@ -209,7 +210,7 @@ impl MainWindow {
                     client_rect.right - client_rect.left,
                     client_rect.bottom - client_rect.top,
                 );
-                PaneController::update_status_bar(state);
+                StatusUiController::update_status_bar(state);
 
                 // トースト通知マネージャーを初期化（HWND が確定してから）
                 state.ui.toast_manager = Some(
@@ -231,11 +232,11 @@ impl MainWindow {
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
                 for pane_index in 0..state.ui.pane_manager.panes.len() {
-                    PaneController::seed_roles_updater_for_pane(state, pane_index);
+                    RolesController::seed_roles_updater_for_pane(state, pane_index);
                 }
                 // 初期表示フォルダーの監視を装着する (#536)。WM_CREATE での初期列挙は
                 // `handle_list_dir_complete` を通らないため、HWND 確定後にここで全ペインへ張る。
-                PaneController::reattach_all_watchers(state, handle);
+                DirWatcherController::reattach_all_watchers(state, handle);
             }
 
             if config.window.is_maximized {
@@ -354,7 +355,7 @@ impl MainWindow {
                             if timer_id == crate::presentation::constants::timer::SEARCH_TIMER_ID {
                                 let state = &mut *state_ptr;
                                 SearchController::end_search(state, hwnd);
-                                PaneController::update_ui_state(state);
+                                StatusUiController::update_ui_state(state);
                             } else if let Some((service, auth_service)) =
                                 token_refresh_target(&*state_ptr, timer_id)
                             {
@@ -385,7 +386,10 @@ impl MainWindow {
                             {
                                 // 表示中ローカルフォルダーが外部削除（親より上の階層含む）で消えて
                                 // いれば最寄りの祖先へフォールバックする (#552)。
-                                PaneController::check_panes_self_deletion(&mut *state_ptr, hwnd);
+                                DirWatcherController::check_panes_self_deletion(
+                                    &mut *state_ptr,
+                                    hwnd,
+                                );
                             }
                         }
                         LRESULT(0)

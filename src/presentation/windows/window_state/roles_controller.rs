@@ -1,0 +1,408 @@
+use super::DirectoryListingController;
+use super::WindowState;
+use crate::domain::virtual_path::VirtualPath;
+
+pub struct RolesController;
+
+impl RolesController {
+    /// 当該ペインのアクティブタブの items を `roles_updater` に登録し、
+    /// ListView の現在の可視範囲を反映してロール解決ジョブを投入する。
+    pub(crate) fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
+        // #535/#836: このフォルダーの保存済み表示モード（詳細/グリッド）と可視カラムを解決する。
+        // config 解決には state 不変借用が要るため、下の `pane` 借用より前に済ませる。表示モードは
+        // 保存が無ければ詳細（List）へ、可視カラムは無ければ全列。検索結果（search://）や config
+        // 未設定は表示モード None ＝ 詳細・可視カラム既定＝全列になる。
+        // #834: 保存済み列幅も同じく pane 借用前に解決する（無ければ None＝ハードコード既定）。
+        let (target_mode, target_columns, saved_widths) = {
+            let path = state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .map(|p| p.active_tab().navigator.get_current_path().clone());
+            let mode = path
+                .as_ref()
+                .and_then(|p| DirectoryListingController::resolve_saved_view_mode(state, p))
+                .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
+            let columns = path
+                .as_ref()
+                .map(|p| DirectoryListingController::resolve_saved_visible_columns(state, p));
+            let widths = path
+                .and_then(|p| DirectoryListingController::resolve_saved_column_widths(state, &p));
+            (mode, columns, widths)
+        };
+
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab();
+        let view_id = tab.view_id;
+        // `entry.items` は表示順で保持し、各 `RoleItem.index` は安定 ID（source index）にする。
+        // 解決結果の `apply_resolved_icon` / icon_overrides も同じ安定 ID で引く (#548)。新規列挙時は
+        // モデルの order が恒等（表示 index == source index）。列ヘッダー再ソート（#540 Phase 2）後は
+        // 安定 ID が表示順とは別物（source index）になるため、表示順は走査順 i、安定キーは
+        // `for_each_item` が渡す stable_id を使う。
+        // 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
+        // 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
+        // クラウドセクション（cloud://, #656）の一覧か。該当項目は SVG アイコン適用済み
+        // （apply_cloud_section_icons）のためロール解決対象から外す（フォルダーアイコンで
+        // 上書きされるのを防ぐ）。
+        let is_cloud_section =
+            crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
+        let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
+        if let Some(lv) = tab.list_view.as_ref() {
+            // #535: このフォルダーの保存済みモードをビューへ適用する（詳細⇄グリッド）。以降の
+            // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
+            // 同一モードなら set_view_mode は no-op（スクロール・選択は保持）。
+            lv.set_view_mode(target_mode);
+            // #836: 保存済みの可視カラムを適用する（詳細モードのみ列構成へ反映・Grid/Tree は記憶のみ）。
+            // 解決値は正準順・Name 必須へビュー側で正規化される。検索結果の場所列（#653）は別軸で維持。
+            if let Some(columns) = target_columns {
+                lv.set_visible_columns(Some(columns));
+            }
+            // #834: 保存済み列幅を適用する（可視カラム確定後・set_view_mode で列が作り直されうるため後に）。
+            // 上書きはビュー側 ViewState に保持され、以降の mode 切替・DPI 変更・列トグルでも維持される。
+            // None は空マップ扱いで全列ハードコード既定へ戻す（別フォルダーの幅が残らない）。
+            lv.apply_saved_column_widths(
+                saved_widths
+                    .as_ref()
+                    .unwrap_or(&std::collections::BTreeMap::new()),
+            );
+            lv.for_each_item(&mut |_i, stable_id, item| {
+                let path_str = item.path.to_string_lossy();
+                if is_cloud_section
+                    && crate::application::navigator::service_svg_id(&path_str).is_some()
+                {
+                    return;
+                }
+                let is_virtual = path_str.starts_with("https://")
+                    || path_str.starts_with("gdrive://")
+                    || (item.path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str));
+                role_items.push(crate::application::roles_updater::RoleItem {
+                    index: stable_id,
+                    path: item.path.clone(),
+                    file_type: item.file_type,
+                    name: item.name.clone(),
+                    is_virtual,
+                });
+            });
+        }
+
+        let viewport = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.viewport_range())
+            .unwrap_or_default();
+        // #535: グリッド表示のフォルダーだけサムネイル生成ゲートを ON にする。以降の
+        // submit_role_jobs / update_viewport が可視範囲へ Thumbnail を投入する（詳細は Icon のみ）。
+        let want_thumbnails =
+            target_mode == crate::presentation::itemviews::item_list_view::ViewMode::Grid;
+        state
+            .ui
+            .roles_updater
+            .set_thumbnails_enabled(view_id, want_thumbnails);
+        RolesController::submit_role_jobs(state, view_id, Some(role_items), viewport);
+    }
+
+    /// 列ヘッダーソートを **同期で** 適用する（#540 Phase 2b 経路B）。小さい一覧と、背景ソートが
+    /// 陳腐化した場合の同期フォールバックで使う。モデルの order を並べ替え、`roles_updater` を
+    /// 新表示順で再 seed する。
+    pub(crate) fn apply_sort_sync(
+        state: &mut WindowState,
+        pane_index: usize,
+        role: crate::application::item_model::SortRole,
+        descending: bool,
+    ) {
+        if let Some(lv) = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+            .as_ref()
+        {
+            lv.set_sort(role, descending);
+        }
+        RolesController::seed_roles_updater_for_pane(state, pane_index);
+        // #478: 確定したソートをこのフォルダーへ即保存する（同期経路・stale フォールバック共通）。
+        DirectoryListingController::persist_sort_for_pane(state, pane_index, role, descending);
+    }
+
+    /// 背景ソートジョブ完了（`WM_APP_SORT_DONE`、#540 Phase 2b 経路B）。算出された新しい表示順を
+    /// 適用する。`view_id` でアクティブタブを照合し、`in_flight_sort == job_id` かつ世代一致のときだけ
+    /// `order` を適用する。世代不一致（ソート中にファイル監視差分等でモデルが変化）なら破棄して
+    /// 同期で再ソートする。古い/上書き済み（job_id 不一致）・タブ非アクティブ化は破棄。
+    pub fn handle_sort_done(
+        state: &mut WindowState,
+        completion: crate::application::job_manager::SortDoneCompletion,
+    ) {
+        let crate::application::job_manager::SortDoneCompletion {
+            job_id,
+            view_id,
+            generation,
+            role,
+            descending,
+            order,
+        } = completion;
+
+        // view_id が一致する「アクティブな」タブを探す。非アクティブ化していれば破棄
+        // （ユーザーが他タブ/他フォルダーへ移った）。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| (pane.active_tab().view_id == view_id).then_some(pi));
+        let Some(pane_idx) = target else {
+            return;
+        };
+
+        let tab = state.ui.pane_manager.panes[pane_idx].active_tab_mut();
+        // 上書き済み/キャンセル済み（再クリックで in_flight_sort が別 job_id）なら破棄。
+        if tab.in_flight_sort != Some(job_id) {
+            return;
+        }
+        tab.in_flight_sort = None;
+        let stale = tab.sort_generation != generation;
+
+        if stale {
+            // ソート中にモデルが変化（差分/再列挙）。陳腐化した order は使えないので同期で再ソートする。
+            RolesController::apply_sort_sync(state, pane_idx, role, descending);
+            return;
+        }
+
+        // 世代一致＝モデル不変。算出された order をそのまま適用（O(1)）。`roles_updater` は
+        // 新表示順へ並べ替え（全件再構築せず move のみ）、可視範囲を再投入する。
+        state.ui.roles_updater.reorder(view_id, &order);
+        if let Some(lv) = state.ui.pane_manager.panes[pane_idx]
+            .active_tab()
+            .list_view
+            .as_ref()
+        {
+            lv.apply_sorted_order(role, descending, order);
+        }
+        RolesController::update_roles_viewport_for_active_tab(state, pane_idx);
+        // #478: 背景ソート（世代一致）で確定したソートをこのフォルダーへ即保存する。
+        // stale 経路は apply_sort_sync 側で保存されるため、ここは世代一致経路のみ担う。
+        DirectoryListingController::persist_sort_for_pane(state, pane_idx, role, descending);
+    }
+
+    /// `roles_updater` への登録と viewport 投入を 1 か所にまとめる。
+    /// `items` が `Some` なら `set_items` を呼んで in-flight をリセットする。
+    /// `None` ならスクロール時の `update_viewport` だけを行う。
+    pub(crate) fn submit_role_jobs(
+        state: &mut WindowState,
+        view_id: crate::application::roles_updater::ViewId,
+        items: Option<Vec<crate::application::roles_updater::RoleItem>>,
+        viewport: crate::application::roles_updater::ViewportRange,
+    ) {
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        // kind ごとに解決バックエンドを選ぶ（#534）: Icon は既定リゾルバ、Thumbnail は生成器。
+        // クロージャ内で state.services を再借用できないため両 Arc を先に取り出す。
+        let icon_resolver = state.services.role_resolver.clone();
+        let thumbnail_resolver = state.services.thumbnail_resolver.clone();
+        // JobManager は `&self` メソッドなので参照だけ借りる。
+        if let Some(items) = items {
+            state
+                .ui
+                .roles_updater
+                .set_items(view_id, items, |id| jm.request_cancel(id));
+        }
+        state.ui.roles_updater.update_viewport(
+            view_id,
+            viewport,
+            |item, kind| {
+                let resolver =
+                    RolesController::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
+                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+            },
+            |id| jm.request_cancel(id),
+        );
+    }
+
+    /// 投入する `RoleKind` に応じた解決バックエンドを選ぶ（#534）。submitter クロージャが
+    /// `state.services` を再借用せずに済むよう、両 Arc の参照から選択する薄いヘルパ。
+    fn select_resolver(
+        icon_resolver: &std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+        thumbnail_resolver: &std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+        kind: crate::application::roles_updater::RoleKind,
+    ) -> std::sync::Arc<dyn crate::application::roles_updater::RoleResolver> {
+        match kind {
+            crate::application::roles_updater::RoleKind::Icon => icon_resolver.clone(),
+            crate::application::roles_updater::RoleKind::Thumbnail => thumbnail_resolver.clone(),
+        }
+    }
+
+    /// `WM_APP_ROLE_RESOLVED` を受けて 1 アイテムのアイコンを更新する。
+    pub fn handle_role_resolved(
+        state: &mut WindowState,
+        payload: crate::application::job_manager::RoleResolvedPayload,
+    ) {
+        let crate::application::job_manager::RoleResolvedPayload {
+            view_id,
+            index,
+            kind,
+            value,
+        } = payload;
+
+        // TreeView 用は roles_updater を介さず直接 spawn しているため、TREE_VIEW_ID なら
+        // そのまま HTREEITEM のアイコン差し替えに転送する。LV 用は roles_updater 経由で
+        // in-flight 管理されているので `mark_resolved` で stale 判定する。
+        if view_id == crate::application::roles_updater::TREE_VIEW_ID {
+            // ツリーはアイコンのみ解決対象（サムネイルは投入しない）。Thumbnail が届いた場合は
+            // ここで value が drop され自動解放される（#534）。
+            if let (
+                crate::application::roles_updater::RoleKind::Icon,
+                crate::application::roles_updater::RoleValue::Icon(icon),
+            ) = (kind, value)
+            {
+                crate::presentation::windows::window_state::tree_controller::TreeController::apply_resolved_icon_to_tree(state, index, icon);
+            }
+            return;
+        }
+
+        // `mark_resolved` が false（既にキャンセル/上書き済み）なら UI 更新せず破棄する。
+        if !state.ui.roles_updater.mark_resolved(view_id, index, kind) {
+            return;
+        }
+
+        // view_id から (pane, tab) を逆引きする。LV 用 ViewId は Tab.view_id と一致する。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| t.view_id == view_id)
+                    .map(|ti| (pi, ti))
+            });
+        let Some((pane_idx, tab_idx)) = target else {
+            return;
+        };
+        let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
+        if tab_idx != active_tab_idx {
+            // 非アクティブタブ: 描画は次回 active 時に列挙→再投入されるためここでは破棄。
+            return;
+        }
+        // lv の借用（state 不変借用）を閉じてから roles_updater を可変借用するため、退避キーは
+        // ブロックの戻り値で受け取る。
+        let evicted_thumbs: Vec<usize> = {
+            let Some(lv) = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].list_view else {
+                return;
+            };
+            match (kind, value) {
+                (
+                    crate::application::roles_updater::RoleKind::Icon,
+                    crate::application::roles_updater::RoleValue::Icon(icon),
+                ) => {
+                    lv.apply_resolved_icon(index, icon);
+                    Vec::new()
+                }
+                // 生成済みサムネイルをビュー側 LRU スロットへ格納する（#534 Phase 3）。実描画
+                // （グリッド/大アイコン）は #535。詳細表示にはサムネイルを出さないため格納のみで
+                // 再描画はしない。容量超過で退避されたキーを受け取る。
+                (
+                    crate::application::roles_updater::RoleKind::Thumbnail,
+                    crate::application::roles_updater::RoleValue::Thumbnail(thumb),
+                ) => lv.apply_resolved_thumbnail(index, thumb),
+                // kind と value の不整合（フォールバック等）は破棄。
+                _ => Vec::new(),
+            }
+        };
+        // LRU から退避されたサムネイルは解決層でも未解決へ戻す。これをしないと再可視化時に
+        // 「解決済み」として再投入が抑止され、キャッシュ miss のまま二度と復元できない（#534）。
+        for evicted_id in evicted_thumbs {
+            state.ui.roles_updater.mark_unresolved(
+                view_id,
+                evicted_id,
+                crate::application::roles_updater::RoleKind::Thumbnail,
+            );
+        }
+    }
+
+    /// 指定 `view_id`（LV 用 Tab.view_id）に紐づくロール解決状態と in-flight ジョブを破棄する。
+    /// タブ/ペイン削除前に呼び、解決状態の蓄積と背景ジョブの取りこぼしを防ぐ (#477 PR レビュー指摘 2)。
+    pub fn cleanup_roles_for_view(
+        state: &mut WindowState,
+        view_id: crate::application::roles_updater::ViewId,
+    ) {
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            state.ui.roles_updater.clear(view_id, |_| {});
+            return;
+        };
+        state
+            .ui
+            .roles_updater
+            .clear(view_id, |id| jm.request_cancel(id));
+    }
+
+    /// ListView 可視範囲変化（スクロール中・リサイズ）: 現在の可視範囲で `update_viewport` する。
+    /// `ILVN_VIEWPORT_CHANGED` を受けて呼ぶ。
+    pub fn update_roles_viewport_for_active_tab(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let view_id = pane.active_tab().view_id;
+        let viewport = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.viewport_range())
+            .unwrap_or_default();
+        RolesController::submit_role_jobs(state, view_id, None, viewport);
+    }
+
+    /// ListView スクロール開始: 新規ロール解決投入を止める。
+    pub fn pause_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let view_id = pane.active_tab().view_id;
+        state.ui.roles_updater.pause(view_id);
+    }
+
+    /// ListView スクロール停止: 現在の可視範囲で再投入する。
+    pub fn resume_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let view_id = pane.active_tab().view_id;
+        let viewport = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.viewport_range())
+            .unwrap_or_default();
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        let icon_resolver = state.services.role_resolver.clone();
+        let thumbnail_resolver = state.services.thumbnail_resolver.clone();
+        // resume は viewport も渡して内部で update_viewport を呼ぶ。
+        state.ui.roles_updater.resume(
+            view_id,
+            |item, kind| {
+                let resolver =
+                    RolesController::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
+                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+            },
+            |id| jm.request_cancel(id),
+        );
+        // resume 内部の sync は最後に保存された viewport を使うが、スクロール中に viewport が
+        // 変わっている可能性があるため最新値で明示的に update する。
+        state.ui.roles_updater.update_viewport(
+            view_id,
+            viewport,
+            |item, kind| {
+                let resolver =
+                    RolesController::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
+                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+            },
+            |id| jm.request_cancel(id),
+        );
+    }
+}

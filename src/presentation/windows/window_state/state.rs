@@ -66,7 +66,7 @@ pub struct WindowServices {
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,
     /// サムネイル解決のバックエンド（`IShellItemImageFactory::GetImage`）。`RoleKind::Thumbnail`
-    /// の投入時に submitter（`PaneController::submit_role_jobs`）が kind で選び分ける（#534）。
+    /// の投入時に submitter（`RolesController::submit_role_jobs`）が kind で選び分ける（#534）。
     pub thumbnail_resolver: Arc<dyn RoleResolver>,
     /// プレビュー解決のバックエンド（WIC 画像デコード + テキスト読み）。`PreviewController` が
     /// `JobManager::request_preview` 経由で使う（#795）。

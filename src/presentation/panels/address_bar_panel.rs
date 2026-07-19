@@ -6,7 +6,7 @@
 
 use super::{Panel, PanelContext};
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::windows::window_state::PaneController;
+use crate::presentation::windows::window_state::StatusUiController;
 
 /// アドレスバー文字列とドライブバー選択をアクティブ URL に追従させる Panel。
 #[derive(Default)]
@@ -32,7 +32,7 @@ impl Panel for AddressBarPanel {
     fn on_url_changed(&mut self, ctx: &mut PanelContext) -> bool {
         // URL が実際に変わったときだけ呼ばれる（Push/Back/Forward）。アドレスバー入力中の
         // フォーカスでも表示名・ドライブバーを確実に同期するため force=true で更新する (#531)。
-        PaneController::refresh_address_drive_bar(ctx.state, true);
+        StatusUiController::refresh_address_drive_bar(ctx.state, true);
         true
     }
 }

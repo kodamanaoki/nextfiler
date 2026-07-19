@@ -7,12 +7,12 @@ use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
-use crate::presentation::windows::window_state::pane_controller::PaneController;
 use crate::presentation::windows::window_state::state::WindowState;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
     CreateKind, OperationRecord, UndoController,
 };
+use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
@@ -49,7 +49,7 @@ impl FileOperationController {
             if let Some(record) = record {
                 UndoController::register_forward(state, id, record);
             }
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
             // 表示中ダイアログがあれば、増えた残り件数を反映する。
             Self::refresh_active_dialog_label(state);
         }
@@ -126,7 +126,7 @@ impl FileOperationController {
                 state.ui.pending_op_labels.insert(id, label);
             }
             UndoController::register_forward_transfer(state, id, pending);
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
             Self::refresh_active_dialog_label(state);
         }
     }
@@ -156,7 +156,7 @@ impl FileOperationController {
                 state.ui.pending_op_labels.insert(id, label);
             }
             UndoController::register_forward_delete(state, id, pending);
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
             Self::refresh_active_dialog_label(state);
         }
     }
@@ -1201,7 +1201,7 @@ impl FileOperationController {
     }
 
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        let item = PaneController::get_focused_item(state, active_idx)
+        let item = NavigationController::get_focused_item(state, active_idx)
             .map(|item| (item.path.clone(), item.name.clone()));
 
         if let Some((path, name)) = item {

@@ -1,6 +1,7 @@
-use super::{WindowState, pane_controller::PaneController};
+use super::WindowState;
 use crate::presentation::dialogs::property_dialog::PropertyDialog;
 use crate::presentation::dialogs::timestamp_dialog::TimestampDialog;
+use crate::presentation::windows::window_state::NavigationController;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
@@ -10,7 +11,7 @@ pub struct FilePropertiesController;
 impl FilePropertiesController {
     pub fn handle_show_file_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
         let path =
-            PaneController::get_focused_item(state, pane_index).map(|item| item.path.clone());
+            NavigationController::get_focused_item(state, pane_index).map(|item| item.path.clone());
 
         if let Some(path) = path {
             Self::handle_show_path_properties(state, path, window);
@@ -18,7 +19,7 @@ impl FilePropertiesController {
     }
 
     pub fn handle_show_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
-        let item_data = PaneController::get_focused_item(state, pane_index)
+        let item_data = NavigationController::get_focused_item(state, pane_index)
             .map(|item| (item.path.clone(), item.name.clone(), item.attributes));
 
         if let Some((_path, name, attributes)) = item_data {
@@ -43,7 +44,7 @@ impl FilePropertiesController {
 
     pub fn handle_update_timestamp(state: &mut WindowState, pane_index: usize, window: HWND) {
         let active_fs = state.ui.pane_manager.panes[pane_index].get_current_fs();
-        let item = PaneController::get_focused_item(state, pane_index)
+        let item = NavigationController::get_focused_item(state, pane_index)
             .map(|item| (item.path.clone(), item.name.clone(), item.last_modified));
 
         if let Some((path, name, modified_time)) = item {

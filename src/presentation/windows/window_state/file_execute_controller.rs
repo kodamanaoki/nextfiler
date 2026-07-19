@@ -1,12 +1,13 @@
-use super::{WindowState, layout_controller::LayoutController, pane_controller::PaneController};
+use super::{WindowState, layout_controller::LayoutController};
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::windows::window_state::NavigationController;
 use windows::Win32::Foundation::HWND;
 
 pub struct FileExecuteController;
 
 impl FileExecuteController {
     pub fn handle_edit_file(state: &WindowState, active_idx: usize, window: HWND) {
-        if let Some(item) = PaneController::get_focused_item(state, active_idx)
+        if let Some(item) = NavigationController::get_focused_item(state, active_idx)
             && !item.file_type.is_dir()
             && let Some(shell_fs) = state.services.file_system.as_shell_actionable()
         {
@@ -15,7 +16,7 @@ impl FileExecuteController {
     }
 
     pub fn handle_execute_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        let item_data = PaneController::get_focused_item(state, active_idx).map(|item| {
+        let item_data = NavigationController::get_focused_item(state, active_idx).map(|item| {
             (
                 item.path.clone(),
                 item.name.clone(),
@@ -73,7 +74,13 @@ impl FileExecuteController {
                         _ => VirtualPath::from_physical(path.clone()),
                     };
                     // 非同期ナビゲーション（旧 set_path + refresh_pane を 1 回で）。
-                    PaneController::navigate_to_path(state, window, active_idx, virtual_path, None);
+                    NavigationController::navigate_to_path(
+                        state,
+                        window,
+                        active_idx,
+                        virtual_path,
+                        None,
+                    );
                 }
             } else {
                 if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {

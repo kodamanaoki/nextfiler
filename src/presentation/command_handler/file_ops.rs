@@ -1,10 +1,10 @@
 use crate::presentation::components::menu;
 use crate::presentation::keyboard::constants::{KEY_C, KEY_K, KEY_M};
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
+use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use crate::presentation::windows::window_state::{
     WindowState, file_operation_controller::FileOperationController,
     file_ops_properties::FilePropertiesController, layout_controller::LayoutController,
-    pane_controller::PaneController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
@@ -51,7 +51,7 @@ impl FileOpsHandler {
             {
                 lv.select_all(true);
             }
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
             return Some(LRESULT(0));
         }
 
@@ -114,7 +114,7 @@ impl FileOpsHandler {
             if let Some(path_str) = nav_path {
                 let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                PaneController::navigate_to_path(
+                NavigationController::navigate_to_path(
                     state,
                     window,
                     active_idx,

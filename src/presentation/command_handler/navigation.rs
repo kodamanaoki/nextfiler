@@ -1,7 +1,8 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
+use crate::presentation::windows::window_state::NavigationController;
 use crate::presentation::windows::window_state::{
-    WindowState, file_execute_controller::FileExecuteController, pane_controller::PaneController,
+    WindowState, file_execute_controller::FileExecuteController,
     search_controller::SearchController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
@@ -82,7 +83,7 @@ impl NavigationHandler {
                 if state.ui.search_state.is_searching {
                     SearchController::end_search(state, window);
                 }
-                PaneController::navigate_to_path(
+                NavigationController::navigate_to_path(
                     state,
                     window,
                     active_idx,

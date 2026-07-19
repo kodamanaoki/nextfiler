@@ -12,7 +12,8 @@ pub use address_bar_panel::AddressBarPanel;
 pub use tree_view_panel::TreeViewPanel;
 
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::windows::window_state::{PaneController, WindowState};
+use crate::presentation::windows::window_state::StatusUiController;
+use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 
 /// Panel のメソッドへ渡す可変コンテキスト。`WindowState` 全体と対象ウィンドウを束ねる。
@@ -112,7 +113,7 @@ impl PanelHost {
         state.ui.panels = panels;
         // ステータスバー（件数）/クラウド接続アイコンは URL 追従要素ではないため Panel 化せず、
         // ここで明示的に更新する。
-        PaneController::update_status_bar(state);
+        StatusUiController::update_status_bar(state);
     }
 
     /// 同一 URL でも内容が変わり得る Panel を強制的に再同期する（差分判定をバイパス）。

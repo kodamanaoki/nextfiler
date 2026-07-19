@@ -12,13 +12,13 @@
 //! (`ShellActionFileSystem`) の有無で判定し、ローカル FS のみ Undo 可能にする。
 
 use super::WindowState;
-use super::pane_controller::PaneController;
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::FocusedPane;
+use crate::presentation::windows::window_state::StatusUiController;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -853,7 +853,7 @@ impl UndoController {
             state.ui.processing_tasks_count += 1;
             state.ui.pending_op_labels.insert(id, label);
             state.ui.undo.pending.insert(id, ctx);
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
             crate::presentation::windows::window_state::FileOperationController::refresh_active_dialog_label(state);
         }
     }

@@ -7,7 +7,8 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
-use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
+use crate::presentation::windows::window_state::{LayoutController, WindowState};
+use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use windows::Win32::Foundation::{HWND, LRESULT};
 
 pub struct NetworkHandler;
@@ -146,7 +147,7 @@ impl NetworkHandler {
             state.services.cloud_fs.set_sharepoint(None);
             state.services.cloud_fs.set_onedrive_business(None);
 
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
         }
     }
 
@@ -199,7 +200,7 @@ impl NetworkHandler {
                 let vpath = crate::domain::virtual_path::VirtualPath::from_string(&unc);
                 let active_idx = state.ui.pane_manager.active_pane_index;
                 // 描画・アドレスバー・履歴登録は handle_list_dir_complete に集約。
-                PaneController::navigate_to_path(state, window, active_idx, vpath, None);
+                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
             // SMB 接続失敗は AppError を「接続に失敗しました: {…}」という操作固有メッセージで包み、
             // 認証失敗時は入力ダイアログを再表示して再入力を促す特殊フロー。汎用の ErrorPresenter::notify
@@ -263,7 +264,7 @@ impl NetworkHandler {
 
             state.services.cloud_fs.set_onedrive_personal(None);
 
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
         }
     }
 
@@ -354,7 +355,7 @@ impl NetworkHandler {
 
             state.services.cloud_fs.set_dropbox(None);
 
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
         }
     }
 
@@ -378,7 +379,7 @@ impl NetworkHandler {
 
             state.services.cloud_fs.set_google_drive(None);
 
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
         }
     }
 
@@ -435,7 +436,7 @@ impl NetworkHandler {
 
             state.services.cloud_fs.set_box_storage(None);
 
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
         }
     }
 }

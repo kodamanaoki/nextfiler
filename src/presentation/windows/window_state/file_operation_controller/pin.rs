@@ -5,8 +5,8 @@
 //! を差分追加/削除して即時反映する（ツリー全体の再構築は行わない＝展開状態・選択を保つ, #657）。
 
 use super::FileOperationController;
+use crate::presentation::windows::window_state::NavigationController;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
-use crate::presentation::windows::window_state::pane_controller::PaneController;
 use crate::presentation::windows::window_state::state::WindowState;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use windows::Win32::Foundation::HWND;
@@ -34,7 +34,8 @@ impl FileOperationController {
 
         // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
         // メニューラベル判定（main_window_actions）と同一の導出で、表示と動作を一致させる。
-        let Some(path_str) = PaneController::focused_dir_canonical_url(state, active_idx) else {
+        let Some(path_str) = NavigationController::focused_dir_canonical_url(state, active_idx)
+        else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -106,7 +107,7 @@ fn refresh_pinned_listings(state: &mut WindowState) {
         })
         .collect();
     for i in targets {
-        let _ = PaneController::refresh_pane(state, i, None);
+        let _ = NavigationController::refresh_pane(state, i, None);
     }
 }
 

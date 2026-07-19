@@ -2,8 +2,9 @@ use crate::presentation::components::menu;
 use crate::presentation::dialogs::settings_dialog::SettingsDialog;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
+use crate::presentation::windows::window_state::{NavigationController, ViewSettingsController};
 use crate::presentation::windows::window_state::{
-    WindowState, layout_controller::LayoutController, pane_controller::PaneController,
+    WindowState, layout_controller::LayoutController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
@@ -28,7 +29,7 @@ impl ViewHandler {
         }
 
         if id_val == menu::IDM_VIEW_REFRESH {
-            let _ = PaneController::refresh_active_pane(state, None);
+            let _ = NavigationController::refresh_active_pane(state, None);
             return Some(LRESULT(0));
         }
 
@@ -41,13 +42,13 @@ impl ViewHandler {
         if id_val == menu::IDM_VIEW_GRID {
             // アクティブコンテンツペインを詳細 ⇄ グリッド（大アイコン）でトグルし、サムネイル
             // 生成ゲートを連動させる（#535）。
-            PaneController::toggle_content_view_mode(state);
+            ViewSettingsController::toggle_content_view_mode(state);
             return Some(LRESULT(0));
         }
 
         if id_val == menu::IDM_VIEW_SHOW_HIDDEN {
             // 隠しファイル表示をトグルし、フォルダー単位で永続化して現在フォルダーを再列挙する（#835）。
-            PaneController::toggle_show_hidden(state);
+            ViewSettingsController::toggle_show_hidden(state);
             return Some(LRESULT(0));
         }
 
@@ -80,7 +81,7 @@ impl ViewHandler {
                 None
             };
             if let Some(column) = column {
-                PaneController::toggle_column(state, column);
+                ViewSettingsController::toggle_column(state, column);
                 return Some(LRESULT(0));
             }
         }

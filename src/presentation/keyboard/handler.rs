@@ -3,7 +3,8 @@
 //! アプリケーション全体のキーボードイベントを処理する
 
 use super::constants;
-use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
+use crate::presentation::windows::window_state::StatusUiController;
+use crate::presentation::windows::window_state::{SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 
@@ -83,7 +84,7 @@ impl KeyboardHandler {
             return res;
         } else if state.ui.search_state.is_searching {
             SearchController::end_search(state, window);
-            PaneController::update_ui_state(state);
+            StatusUiController::update_ui_state(state);
         }
 
         // 1b. 検索モード起動（'S'）。list/tree フォーカス時のみここへ届く（#649 / Omnibar #644）。
@@ -106,7 +107,7 @@ impl KeyboardHandler {
         // 検索中にコマンドキーが押されたら検索終了
         if state.ui.search_state.is_searching && is_command_key(ctx.vkey) {
             SearchController::end_search(state, window);
-            PaneController::update_ui_state(state);
+            StatusUiController::update_ui_state(state);
         }
 
         // 3. 表示モード (1, 2, 3, 4)

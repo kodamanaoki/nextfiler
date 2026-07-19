@@ -54,7 +54,7 @@ impl Drop for GdiThumbBitmap {
 }
 
 /// サムネイル解決バックエンド（`IShellItemImageFactory`）。`RoleKind::Thumbnail` の投入時に
-/// submitter（`PaneController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
+/// submitter（`RolesController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
 /// 失敗した場合や仮想パス（クラウド/アーカイブ）の場合はアイコン索引へフォールバックする。
 pub struct ThumbnailResolver {
     /// 要求サイズ（正方・ピクセル）。
