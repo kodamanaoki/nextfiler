@@ -244,9 +244,7 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
 /// **新バックエンドの追加はこのベクタへ 1 行足すだけで完結する**（Everything #651 /
 /// 内容検索 #800 / クラウド基底 #652）。より特殊なバックエンドを前に、汎用のフォールバック
 /// （現状は [`RecursiveWalkSearchBackend`]）を末尾に置く。
-pub fn build_search_backends(
-    local_fs: Arc<dyn FileSystem>,
-) -> Vec<Arc<dyn SearchBackendProvider>> {
+pub fn build_search_backends(local_fs: Arc<dyn FileSystem>) -> Vec<Arc<dyn SearchBackendProvider>> {
     vec![Arc::new(RecursiveWalkSearchBackend::new(local_fs))]
 }
 
@@ -570,7 +568,10 @@ mod tests {
         // 相対パス（CWD 依存）は非対応。
         assert!(!backend.supports(&VirtualPath::Physical(PathBuf::from(r"work\sub")), &q));
         // 疑似ルート（`://` 入り Physical。is_absolute() が false）は非対応。
-        assert!(!backend.supports(&VirtualPath::Physical(PathBuf::from("onedrive-root://")), &q));
+        assert!(!backend.supports(
+            &VirtualPath::Physical(PathBuf::from("onedrive-root://")),
+            &q
+        ));
         // 非 Physical バリアント（クラウド等）は #652 まで非対応。
         assert!(!backend.supports(
             &VirtualPath::Dropbox {
