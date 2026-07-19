@@ -176,17 +176,15 @@ impl DialogState {
 
             let configs = SmbConnectionService::list();
             for (i, cfg) in configs.iter().enumerate() {
-                let status = if SmbConnectionService::is_connected(&cfg.server, &cfg.share) {
+                let share = cfg.path.as_deref().unwrap_or_default();
+                let status = if SmbConnectionService::is_connected(&cfg.host, share) {
                     crate::fl!("smb-connections-dialog-status-connected")
                 } else {
                     crate::fl!("smb-connections-dialog-status-disconnected")
                 };
 
-                let mut server_wide: Vec<u16> = cfg
-                    .server
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
+                let mut server_wide: Vec<u16> =
+                    cfg.host.encode_utf16().chain(std::iter::once(0)).collect();
                 let mut item = LVITEMW {
                     mask: LVIF_TEXT,
                     iItem: i as i32,
@@ -204,7 +202,7 @@ impl DialogState {
 
                 // share 列
                 let mut share_wide: Vec<u16> =
-                    cfg.share.encode_utf16().chain(std::iter::once(0)).collect();
+                    share.encode_utf16().chain(std::iter::once(0)).collect();
                 let mut sub1 = LVITEMW {
                     mask: LVIF_TEXT,
                     iItem: i as i32,
@@ -328,8 +326,8 @@ impl DialogHandler for DialogState {
                 if let Some(idx) = Self::selected_index(window) {
                     let configs = SmbConnectionService::list();
                     if let Some(cfg) = configs.get(idx as usize) {
-                        let server = cfg.server.clone();
-                        let share = cfg.share.clone();
+                        let server = cfg.host.clone();
+                        let share = cfg.path.clone().unwrap_or_default();
                         match SmbConnectionService::reconnect(&server, &share) {
                             Ok(()) => {
                                 Self::refresh_list(window);
@@ -352,8 +350,8 @@ impl DialogHandler for DialogState {
                 if let Some(idx) = Self::selected_index(window) {
                     let configs = SmbConnectionService::list();
                     if let Some(cfg) = configs.get(idx as usize) {
-                        let server = cfg.server.clone();
-                        let share = cfg.share.clone();
+                        let server = cfg.host.clone();
+                        let share = cfg.path.clone().unwrap_or_default();
                         if let Err(e) = SmbConnectionService::remove(&server, &share) {
                             DialogHelper::show_error_message(
                                 window,

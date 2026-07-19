@@ -1,8 +1,6 @@
 use crate::domain::error::AppError;
 use std::path::PathBuf;
 
-use super::dpapi_token_storage::DpapiTokenStorage;
-
 /// Google Drive の `client_secret` 保存用キー。
 pub const SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET: &str = "google_drive_client_secret";
 
@@ -13,7 +11,7 @@ pub const SECRET_KEY_BOX_CLIENT_SECRET: &str = "box_client_secret";
 ///
 /// Google Drive の `client_secret`（Bring-your-own credentials）のように、config.toml へ
 /// 平文で書きたくない秘密情報を、現在の Windows ユーザーに紐づく DPAPI で暗号化して保存する。
-/// 暗号化処理は [`DpapiTokenStorage`] と共有する（同一の `CryptProtectData` / `CryptUnprotectData`）。
+/// 暗号化処理は [`crate::infrastructure::dpapi_crypto`] を共有する（同一の `CryptProtectData` / `CryptUnprotectData`）。
 pub struct DpapiSecretStore {
     file_path: PathBuf,
 }
@@ -29,7 +27,7 @@ impl DpapiSecretStore {
 
     /// 秘密文字列を暗号化して保存する。
     pub fn save(&self, secret: &str) -> Result<(), AppError> {
-        let encrypted = DpapiTokenStorage::encrypt(secret.as_bytes())?;
+        let encrypted = crate::infrastructure::dpapi_crypto::encrypt(secret.as_bytes())?;
         if let Some(parent) = self.file_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
@@ -45,7 +43,7 @@ impl DpapiSecretStore {
         }
         let encrypted = std::fs::read(&self.file_path)
             .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
-        let decrypted = DpapiTokenStorage::decrypt(&encrypted)?;
+        let decrypted = crate::infrastructure::dpapi_crypto::decrypt(&encrypted)?;
         let secret = String::from_utf8(decrypted)
             .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
         Ok(Some(secret))

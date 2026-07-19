@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const BST_CHECKED: isize = 1;
 use windows::core::w;
 
-use crate::infrastructure::smb_filesystem::SmbCredential;
+use crate::domain::credential::Credential;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
@@ -322,10 +322,10 @@ impl DialogState {
                 Some(domain_raw)
             };
 
-            Some(SmbCredential {
+            Some(Credential::UsernamePassword {
                 username,
-                password,
                 domain,
+                password,
             })
         } else {
             None

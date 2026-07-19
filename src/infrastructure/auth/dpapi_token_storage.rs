@@ -1,6 +1,7 @@
 use crate::domain::auth::{AuthToken, TokenStorage};
+use crate::domain::credential::{Credential, CredentialStore};
 use crate::domain::error::AppError;
-use std::path::PathBuf;
+use crate::infrastructure::credential::DpapiCredentialStore;
 
 pub const STORAGE_KEY_SHAREPOINT: &str = "tokens";
 pub const STORAGE_KEY_ONEDRIVE_BUSINESS: &str = "onedrive_business_token";
@@ -11,118 +12,82 @@ pub const STORAGE_KEY_GOOGLE_DRIVE: &str = "google_drive_token";
 pub const STORAGE_KEY_DROPBOX: &str = "dropbox_token";
 pub const STORAGE_KEY_BOX: &str = "box_token";
 
-#[derive(Default)]
+/// OAuth トークンを [`Credential::Oauth`] として汎用 [`DpapiCredentialStore`] へ保存する
+/// 型付きファサード。
+///
+/// [`TokenStorage`] 実装として `AuthToken` を直接扱う既存の呼び出し側（`AuthService` の DI 境界、
+/// 各 FS のテスト mock）との互換を保ちつつ、物理ストレージは汎用資格情報ストアへ統合する。
+/// 読み込み時に旧来の「素の `AuthToken` JSON」形式を検出したら新形式（`Credential::Oauth`）へ
+/// 書き戻す（遅延移行）。ファイル名（`<key>.dat`）は不変のため既存ログインは維持される。
 pub struct DpapiTokenStorage {
-    file_path: PathBuf,
+    store: DpapiCredentialStore,
+}
+
+impl Default for DpapiTokenStorage {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DpapiTokenStorage {
     pub fn new() -> Self {
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("nextfiler");
-        path.push("tokens.dat");
-        Self { file_path: path }
+        Self::with_key(STORAGE_KEY_SHAREPOINT)
     }
 
     pub fn with_key(key: &str) -> Self {
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("nextfiler");
-        path.push(format!("{}.dat", key));
-        Self { file_path: path }
-    }
-
-    pub(crate) fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
-        use windows::Win32::Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
-        };
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
-            pbData: data.as_ptr() as *mut u8,
-        };
-        let mut output = CRYPT_INTEGER_BLOB::default();
-        unsafe {
-            CryptProtectData(
-                &input,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-            .map_err(|e| AppError::AuthenticationError(format!("DPAPI encrypt failed: {}", e)))?;
-            let encrypted =
-                std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = windows::Win32::Foundation::LocalFree(Some(
-                windows::Win32::Foundation::HLOCAL(output.pbData as _),
-            ));
-            Ok(encrypted)
+        Self {
+            store: DpapiCredentialStore::with_key(key),
         }
     }
 
-    pub(crate) fn decrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
-        use windows::Win32::Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
-        };
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
-            pbData: data.as_ptr() as *mut u8,
-        };
-        let mut output = CRYPT_INTEGER_BLOB::default();
-        unsafe {
-            CryptUnprotectData(
-                &input,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-            .map_err(|e| AppError::AuthenticationError(format!("DPAPI decrypt failed: {}", e)))?;
-            let decrypted =
-                std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = windows::Win32::Foundation::LocalFree(Some(
-                windows::Win32::Foundation::HLOCAL(output.pbData as _),
-            ));
-            Ok(decrypted)
+    /// 復号済みバイト列から `AuthToken` を取り出す（新旧両形式に対応）。
+    ///
+    /// 返り値の `bool` は「旧形式のため新形式へ書き戻す必要があるか」。OAuth キーに別種の
+    /// 資格情報が入っている異常時は `None`（＝トークン無し → 再ログイン誘導）を返す。DPAPI に
+    /// 依存しない純粋関数のためユニットテスト可能。
+    fn parse_token_bytes(bytes: &[u8]) -> Result<Option<(AuthToken, bool)>, AppError> {
+        // 新形式（Credential::Oauth）を優先。
+        if let Ok(credential) = serde_json::from_slice::<Credential>(bytes) {
+            return Ok(match credential {
+                Credential::Oauth(token) => Some((token, false)),
+                other => {
+                    log::warn!(
+                        "Unexpected credential kind {:?} for OAuth token key; ignoring",
+                        other.kind()
+                    );
+                    None
+                }
+            });
         }
+        // 旧形式（素の AuthToken JSON）→ 移行対象。
+        let token = serde_json::from_slice::<AuthToken>(bytes).map_err(|e| {
+            AppError::AuthenticationError(format!("Failed to parse token file: {e}"))
+        })?;
+        Ok(Some((token, true)))
     }
 }
 
 impl TokenStorage for DpapiTokenStorage {
     fn save(&self, token: &AuthToken) -> Result<(), AppError> {
-        let json = serde_json::to_string(token)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
-        let encrypted = Self::encrypt(json.as_bytes())?;
-        if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
-        }
-        std::fs::write(&self.file_path, encrypted)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))
+        self.store.save(&Credential::Oauth(token.clone()))
     }
 
     fn load(&self) -> Result<Option<AuthToken>, AppError> {
-        if !self.file_path.exists() {
+        let Some(bytes) = self.store.load_bytes()? else {
             return Ok(None);
+        };
+        let Some((token, needs_migration)) = Self::parse_token_bytes(&bytes)? else {
+            return Ok(None);
+        };
+        // 旧形式なら新形式（Credential::Oauth）へ書き戻す（遅延移行）。
+        if needs_migration && let Err(e) = self.store.save(&Credential::Oauth(token.clone())) {
+            log::warn!("Failed to migrate legacy OAuth token to Credential format: {e}");
         }
-        let encrypted = std::fs::read(&self.file_path)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
-        let decrypted = Self::decrypt(&encrypted)?;
-        let json = String::from_utf8(decrypted)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
-        let token: AuthToken = serde_json::from_str(&json)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
         Ok(Some(token))
     }
 
     fn clear(&self) -> Result<(), AppError> {
-        if self.file_path.exists() {
-            std::fs::remove_file(&self.file_path)
-                .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
-        }
-        Ok(())
+        self.store.delete()
     }
 }
 
@@ -130,28 +95,49 @@ impl TokenStorage for DpapiTokenStorage {
 mod tests {
     use super::*;
 
+    fn sample_token() -> AuthToken {
+        AuthToken {
+            access_token: "at".to_string(),
+            refresh_token: Some("rt".to_string()),
+            expires_at: None,
+            user_display_name: Some("Alice".to_string()),
+            user_email: Some("alice@example.com".to_string()),
+            organization_name: None,
+        }
+    }
+
     #[test]
     fn test_new_uses_default_key() {
         let storage = DpapiTokenStorage::new();
-        assert!(storage.file_path.ends_with("tokens.dat"));
+        assert!(storage.store.file_path().ends_with("tokens.dat"));
     }
 
     #[test]
     fn test_with_key_sharepoint() {
         let storage = DpapiTokenStorage::with_key(STORAGE_KEY_SHAREPOINT);
-        assert!(storage.file_path.ends_with("tokens.dat"));
+        assert!(storage.store.file_path().ends_with("tokens.dat"));
     }
 
     #[test]
     fn test_with_key_onedrive_business() {
         let storage = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS);
-        assert!(storage.file_path.ends_with("onedrive_business_token.dat"));
+        assert!(
+            storage
+                .store
+                .file_path()
+                .ends_with("onedrive_business_token.dat")
+        );
     }
 
     #[test]
     fn test_with_key_onedrive_personal() {
         let storage = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_PERSONAL);
-        assert!(storage.file_path.ends_with("onedrive_personal_token.dat"));
+        assert!(
+            storage
+                .store
+                .file_path()
+                .ends_with("onedrive_personal_token.dat")
+        );
     }
 
     #[test]
@@ -159,8 +145,84 @@ mod tests {
         let sharepoint = DpapiTokenStorage::new();
         let onedrive_biz = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS);
         let onedrive_personal = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_PERSONAL);
-        assert_ne!(sharepoint.file_path, onedrive_biz.file_path);
-        assert_ne!(sharepoint.file_path, onedrive_personal.file_path);
-        assert_ne!(onedrive_biz.file_path, onedrive_personal.file_path);
+        assert_ne!(sharepoint.store.file_path(), onedrive_biz.store.file_path());
+        assert_ne!(
+            sharepoint.store.file_path(),
+            onedrive_personal.store.file_path()
+        );
+        assert_ne!(
+            onedrive_biz.store.file_path(),
+            onedrive_personal.store.file_path()
+        );
+    }
+
+    // ── parse_token_bytes: 新旧フォーマットの判別・移行フラグ ─────────────────
+
+    #[test]
+    fn test_parse_new_format_credential_oauth() {
+        // 新形式（Credential::Oauth）は移行不要。
+        let cred = Credential::Oauth(sample_token());
+        let bytes = serde_json::to_vec(&cred).unwrap();
+        let (token, needs_migration) = DpapiTokenStorage::parse_token_bytes(&bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(token, sample_token());
+        assert!(!needs_migration);
+    }
+
+    #[test]
+    fn test_parse_legacy_bare_auth_token_flags_migration() {
+        // 旧形式（素の AuthToken JSON）は移行対象。
+        let bytes = serde_json::to_vec(&sample_token()).unwrap();
+        let (token, needs_migration) = DpapiTokenStorage::parse_token_bytes(&bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(token, sample_token());
+        assert!(needs_migration, "旧形式は移行フラグが立つべき");
+    }
+
+    #[test]
+    fn test_parse_unexpected_credential_kind_returns_none() {
+        // OAuth キーに UsernamePassword が入っている異常時は None（再ログイン誘導）。
+        let cred = Credential::UsernamePassword {
+            username: "u".to_string(),
+            domain: None,
+            password: "p".to_string(),
+        };
+        let bytes = serde_json::to_vec(&cred).unwrap();
+        let result = DpapiTokenStorage::parse_token_bytes(&bytes).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_parse_garbage_bytes_errors() {
+        let result = DpapiTokenStorage::parse_token_bytes(b"not json at all");
+        assert!(result.is_err());
+    }
+
+    // 実 DPAPI を用いた旧形式ファイルからの移行往復は対話ユーザーが必要なため ignore。
+    #[test]
+    #[ignore = "Requires Windows DPAPI access for the current interactive user"]
+    fn test_load_migrates_legacy_token_with_real_dpapi() {
+        use crate::infrastructure::dpapi_crypto;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.dat");
+
+        // 旧形式（素の AuthToken JSON を DPAPI 暗号化）を書き込む。
+        let legacy_json = serde_json::to_vec(&sample_token()).unwrap();
+        std::fs::write(&path, dpapi_crypto::encrypt(&legacy_json).unwrap()).unwrap();
+
+        let storage = DpapiTokenStorage {
+            store: DpapiCredentialStore::with_path(path.clone()),
+        };
+        // 読み込めること。
+        assert_eq!(storage.load().unwrap(), Some(sample_token()));
+
+        // 移行後は新形式（Credential::Oauth）で保存されていること。
+        let bytes = dpapi_crypto::decrypt(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Credential>(&bytes).unwrap(),
+            Credential::Oauth(_)
+        ));
     }
 }

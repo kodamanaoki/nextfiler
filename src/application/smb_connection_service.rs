@@ -1,26 +1,74 @@
+use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::infrastructure::smb_connection_repository::SmbConnectionRepository;
-use crate::infrastructure::smb_filesystem::{
-    SmbConnectionConfig, SmbConnectionManager, SmbCredential,
-};
+use crate::infrastructure::smb_filesystem::SmbConnectionManager;
+
+/// SMB のスキーム名。
+const SMB_SCHEME: &str = "smb";
 
 /// SMB 接続ダイアログの結果。presentation 層のダイアログが入力を収集して本型を組み立て、
 /// `SmbConnectionService` へ渡す（application 層は presentation に依存しないため定義をこちらに置く）。
+///
+/// `credential` は SMB では常に [`Credential::UsernamePassword`]（匿名接続なら `None`）。
 pub struct SmbConnectResult {
     pub server: String,
     pub share: String,
-    pub credential: Option<SmbCredential>,
+    pub credential: Option<Credential>,
     pub save_credentials: bool,
+}
+
+/// `server` / `share` から SMB の接続プロファイル（キー導出用）を組み立てる。
+fn smb_endpoint_profile(server: &str, share: &str) -> ConnectionProfile {
+    ConnectionProfile {
+        scheme: SMB_SCHEME.to_string(),
+        host: server.to_string(),
+        port: None,
+        path: Some(share.to_string()),
+        username: None,
+        domain: None,
+        display_name: None,
+        credential_kind: None,
+    }
+}
+
+/// プロファイルが指定の `server` / `share` を指すか。
+fn matches_endpoint(profile: &ConnectionProfile, server: &str, share: &str) -> bool {
+    profile.host == server && profile.path.as_deref() == Some(share)
+}
+
+/// 接続結果から永続化する接続プロファイルを組み立てる。
+fn build_profile(result: &SmbConnectResult) -> ConnectionProfile {
+    let (username, domain) = match &result.credential {
+        Some(Credential::UsernamePassword {
+            username, domain, ..
+        }) => (Some(username.clone()), domain.clone()),
+        _ => (None, None),
+    };
+    ConnectionProfile {
+        scheme: SMB_SCHEME.to_string(),
+        host: result.server.clone(),
+        port: None,
+        path: Some(result.share.clone()),
+        username,
+        domain,
+        display_name: None,
+        credential_kind: result.credential.as_ref().map(|c| c.kind()),
+    }
 }
 
 // ── 依存性注入用 trait ────────────────────────────────────────────────────────
 
 pub(crate) trait SmbStore {
-    fn load_all(&self) -> Vec<SmbConnectionConfig>;
-    fn save_all(&self, configs: &[SmbConnectionConfig]) -> Result<(), AppError>;
-    fn save_password(&self, server: &str, share: &str, password: &str) -> Result<(), AppError>;
-    fn load_password(&self, server: &str, share: &str) -> Option<String>;
-    fn delete_password(&self, server: &str, share: &str) -> Result<(), AppError>;
+    fn load_all(&self) -> Vec<ConnectionProfile>;
+    fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError>;
+    fn save_credential(
+        &self,
+        profile: &ConnectionProfile,
+        credential: &Credential,
+    ) -> Result<(), AppError>;
+    fn load_credential(&self, profile: &ConnectionProfile) -> Option<Credential>;
+    fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError>;
 }
 
 pub(crate) trait SmbDriver {
@@ -28,7 +76,7 @@ pub(crate) trait SmbDriver {
         &self,
         server: &str,
         share: &str,
-        credential: Option<&SmbCredential>,
+        credential: Option<&Credential>,
     ) -> Result<(), AppError>;
     fn disconnect(&self, server: &str, share: &str) -> Result<(), AppError>;
 }
@@ -41,20 +89,24 @@ struct RealSmbStore {
 }
 
 impl SmbStore for RealSmbStore {
-    fn load_all(&self) -> Vec<SmbConnectionConfig> {
+    fn load_all(&self) -> Vec<ConnectionProfile> {
         self.repo.load_all()
     }
-    fn save_all(&self, configs: &[SmbConnectionConfig]) -> Result<(), AppError> {
-        self.repo.save_all(configs)
+    fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError> {
+        self.repo.save_all(profiles)
     }
-    fn save_password(&self, server: &str, share: &str, password: &str) -> Result<(), AppError> {
-        self.repo.save_password(server, share, password)
+    fn save_credential(
+        &self,
+        profile: &ConnectionProfile,
+        credential: &Credential,
+    ) -> Result<(), AppError> {
+        self.repo.save_credential(profile, credential)
     }
-    fn load_password(&self, server: &str, share: &str) -> Option<String> {
-        self.repo.load_password(server, share)
+    fn load_credential(&self, profile: &ConnectionProfile) -> Option<Credential> {
+        self.repo.load_credential(profile)
     }
-    fn delete_password(&self, server: &str, share: &str) -> Result<(), AppError> {
-        self.repo.delete_password(server, share)
+    fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        self.repo.delete_credential(profile)
     }
 }
 
@@ -65,7 +117,7 @@ impl SmbDriver for RealSmbDriver {
         &self,
         server: &str,
         share: &str,
-        credential: Option<&SmbCredential>,
+        credential: Option<&Credential>,
     ) -> Result<(), AppError> {
         SmbConnectionManager::connect(server, share, credential)
     }
@@ -81,12 +133,12 @@ pub struct SmbConnectionService;
 
 impl SmbConnectionService {
     /// 接続成功後に設定を永続化する。
-    /// `save_credentials` が true の場合のみパスワードも DPAPI で保存する。
+    /// `save_credentials` が true の場合のみ資格情報も DPAPI で保存する。
     pub fn add(result: &SmbConnectResult) -> Result<(), AppError> {
         Self::add_impl(&RealSmbStore::default(), result)
     }
 
-    /// 接続を切断し、設定とパスワードを削除する。
+    /// 接続を切断し、設定と資格情報を削除する。
     pub fn remove(server: &str, share: &str) -> Result<(), AppError> {
         Self::remove_impl(&RealSmbStore::default(), &RealSmbDriver, server, share)
     }
@@ -97,8 +149,8 @@ impl SmbConnectionService {
         Self::reconnect_impl(&RealSmbStore::default(), &RealSmbDriver, server, share)
     }
 
-    /// 保存済み接続設定の一覧を返す。
-    pub fn list() -> Vec<SmbConnectionConfig> {
+    /// 保存済み接続プロファイルの一覧を返す。
+    pub fn list() -> Vec<ConnectionProfile> {
         SmbConnectionRepository::new().load_all()
     }
 
@@ -113,30 +165,18 @@ impl SmbConnectionService {
         store: &dyn SmbStore,
         result: &SmbConnectResult,
     ) -> Result<(), AppError> {
-        let mut configs = store.load_all();
+        let new_profile = build_profile(result);
 
-        // 同一サーバー・共有の重複エントリを上書き
-        configs.retain(|c| !(c.server == result.server && c.share == result.share));
-
-        let (username, domain) = match &result.credential {
-            Some(c) => (Some(c.username.clone()), c.domain.clone()),
-            None => (None, None),
-        };
-
-        configs.push(SmbConnectionConfig {
-            server: result.server.clone(),
-            share: result.share.clone(),
-            display_name: None,
-            username,
-            domain,
-        });
-
-        store.save_all(&configs)?;
+        let mut profiles = store.load_all();
+        // 同一接続先の重複エントリを上書き
+        profiles.retain(|p| !p.same_endpoint(&new_profile));
+        profiles.push(new_profile.clone());
+        store.save_all(&profiles)?;
 
         if result.save_credentials
             && let Some(cred) = &result.credential
         {
-            store.save_password(&result.server, &result.share, &cred.password)?;
+            store.save_credential(&new_profile, cred)?;
         }
 
         Ok(())
@@ -153,10 +193,16 @@ impl SmbConnectionService {
             log::warn!("SMB disconnect failed for \\\\{}\\{}: {}", server, share, e);
         }
 
-        let mut configs = store.load_all();
-        configs.retain(|c| !(c.server == server && c.share == share));
-        store.save_all(&configs)?;
-        store.delete_password(server, share)?;
+        let mut profiles = store.load_all();
+        // 削除対象の資格情報キー導出のため、既存プロファイルを控える（無ければ最小プロファイル）。
+        let target = profiles
+            .iter()
+            .find(|p| matches_endpoint(p, server, share))
+            .cloned()
+            .unwrap_or_else(|| smb_endpoint_profile(server, share));
+        profiles.retain(|p| !matches_endpoint(p, server, share));
+        store.save_all(&profiles)?;
+        store.delete_credential(&target)?;
 
         Ok(())
     }
@@ -167,19 +213,22 @@ impl SmbConnectionService {
         server: &str,
         share: &str,
     ) -> Result<(), AppError> {
-        let configs = store.load_all();
-        let config = configs
-            .iter()
-            .find(|c| c.server == server && c.share == share);
+        let profiles = store.load_all();
+        let profile = profiles.iter().find(|p| matches_endpoint(p, server, share));
 
-        let credential = match config {
-            Some(cfg) if cfg.username.is_some() => {
-                let password = store.load_password(server, share).unwrap_or_default();
-                Some(SmbCredential {
-                    username: cfg.username.clone().unwrap_or_default(),
-                    domain: cfg.domain.clone(),
-                    password,
-                })
+        let credential = match profile {
+            Some(p) if p.username.is_some() => {
+                // 保存済み資格情報を優先。無ければ username + 空パスワードで接続を試みる
+                // （旧実装踏襲: パスワード未保存でも username 付きで接続する）。
+                Some(
+                    store
+                        .load_credential(p)
+                        .unwrap_or_else(|| Credential::UsernamePassword {
+                            username: p.username.clone().unwrap_or_default(),
+                            domain: p.domain.clone(),
+                            password: String::new(),
+                        }),
+                )
             }
             _ => None,
         };
@@ -200,51 +249,46 @@ mod tests {
 
     #[derive(Default)]
     struct MockSmbStore {
-        configs: RefCell<Vec<SmbConnectionConfig>>,
-        passwords: RefCell<HashMap<String, String>>,
-    }
-
-    impl MockSmbStore {
-        fn password_key(server: &str, share: &str) -> String {
-            format!("{}/{}", server, share)
-        }
+        profiles: RefCell<Vec<ConnectionProfile>>,
+        credentials: RefCell<HashMap<String, Credential>>,
     }
 
     impl SmbStore for MockSmbStore {
-        fn load_all(&self) -> Vec<SmbConnectionConfig> {
-            self.configs.borrow().clone()
+        fn load_all(&self) -> Vec<ConnectionProfile> {
+            self.profiles.borrow().clone()
         }
-        fn save_all(&self, configs: &[SmbConnectionConfig]) -> Result<(), AppError> {
-            *self.configs.borrow_mut() = configs.to_vec();
+        fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError> {
+            *self.profiles.borrow_mut() = profiles.to_vec();
             Ok(())
         }
-        fn save_password(&self, server: &str, share: &str, password: &str) -> Result<(), AppError> {
-            self.passwords
+        fn save_credential(
+            &self,
+            profile: &ConnectionProfile,
+            credential: &Credential,
+        ) -> Result<(), AppError> {
+            self.credentials
                 .borrow_mut()
-                .insert(Self::password_key(server, share), password.to_string());
+                .insert(profile.credential_key(), credential.clone());
             Ok(())
         }
-        fn load_password(&self, server: &str, share: &str) -> Option<String> {
-            self.passwords
+        fn load_credential(&self, profile: &ConnectionProfile) -> Option<Credential> {
+            self.credentials
                 .borrow()
-                .get(&Self::password_key(server, share))
+                .get(&profile.credential_key())
                 .cloned()
         }
-        fn delete_password(&self, server: &str, share: &str) -> Result<(), AppError> {
-            self.passwords
+        fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+            self.credentials
                 .borrow_mut()
-                .remove(&Self::password_key(server, share));
+                .remove(&profile.credential_key());
             Ok(())
         }
     }
 
     struct MockSmbDriver {
-        /// connect() が返す結果（None = Ok(())）
         connect_result: Option<String>,
-        /// disconnect() が返す結果（None = Ok(())）
         disconnect_result: Option<String>,
         connect_calls: RefCell<Vec<(String, String)>>,
-        /// connect() に渡された credential の (username, password) を記録する
         last_credential: RefCell<Option<(String, String)>>,
     }
 
@@ -282,13 +326,17 @@ mod tests {
             &self,
             server: &str,
             share: &str,
-            credential: Option<&SmbCredential>,
+            credential: Option<&Credential>,
         ) -> Result<(), AppError> {
             self.connect_calls
                 .borrow_mut()
                 .push((server.to_string(), share.to_string()));
-            *self.last_credential.borrow_mut() =
-                credential.map(|c| (c.username.clone(), c.password.clone()));
+            *self.last_credential.borrow_mut() = credential.and_then(|c| match c {
+                Credential::UsernamePassword {
+                    username, password, ..
+                } => Some((username.clone(), password.clone())),
+                _ => None,
+            });
             match &self.connect_result {
                 Some(e) => Err(AppError::SmbConnectionError {
                     message: e.to_string(),
@@ -326,12 +374,20 @@ mod tests {
         SmbConnectResult {
             server: server.to_string(),
             share: share.to_string(),
-            credential: Some(SmbCredential {
+            credential: Some(Credential::UsernamePassword {
                 username: username.to_string(),
                 domain: None,
                 password: password.to_string(),
             }),
             save_credentials: true,
+        }
+    }
+
+    fn saved_password(store: &MockSmbStore, server: &str, share: &str) -> Option<String> {
+        let profile = smb_endpoint_profile(server, share);
+        match store.load_credential(&profile) {
+            Some(Credential::UsernamePassword { password, .. }) => Some(password),
+            _ => None,
         }
     }
 
@@ -345,11 +401,11 @@ mod tests {
 
         SmbConnectionService::add_impl(&store, &result).unwrap();
 
-        let configs = store.load_all();
-        assert_eq!(configs.len(), 1);
-        assert_eq!(configs[0].server, "myserver");
-        assert_eq!(configs[0].share, "docs");
-        assert!(configs[0].username.is_none());
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].host, "myserver");
+        assert_eq!(profiles[0].path.as_deref(), Some("docs"));
+        assert!(profiles[0].username.is_none());
     }
 
     /// add(): 同一ホスト名で重複登録したとき既存エントリが上書きされるケース
@@ -362,10 +418,13 @@ mod tests {
         let second = make_connect_result_with_creds("srv", "data", "bob", "pass2");
         SmbConnectionService::add_impl(&store, &second).unwrap();
 
-        let configs = store.load_all();
-        assert_eq!(configs.len(), 1, "重複エントリは1件に上書きされるべき");
-        assert_eq!(configs[0].username.as_deref(), Some("bob"));
-        assert_eq!(store.load_password("srv", "data").as_deref(), Some("pass2"));
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1, "重複エントリは1件に上書きされるべき");
+        assert_eq!(profiles[0].username.as_deref(), Some("bob"));
+        assert_eq!(
+            saved_password(&store, "srv", "data").as_deref(),
+            Some("pass2")
+        );
     }
 
     /// remove(): 存在しない接続を削除しようとしたとき、エラーにならず設定も変化しないケース
@@ -375,15 +434,7 @@ mod tests {
         let driver = MockSmbDriver::disconnect_fails("no connection");
 
         // 事前に別のエントリを1件追加
-        store
-            .save_all(&[SmbConnectionConfig {
-                server: "other".to_string(),
-                share: "share".to_string(),
-                display_name: None,
-                username: None,
-                domain: None,
-            }])
-            .unwrap();
+        SmbConnectionService::add_impl(&store, &make_connect_result("other", "share")).unwrap();
 
         // 存在しないエントリの削除はエラーにならない
         SmbConnectionService::remove_impl(&store, &driver, "ghost", "void").unwrap();
@@ -392,24 +443,36 @@ mod tests {
         assert_eq!(store.load_all().len(), 1);
     }
 
+    /// remove(): 資格情報も削除されるケース
+    #[test]
+    fn remove_deletes_credential() {
+        let store = MockSmbStore::default();
+        let driver = MockSmbDriver::succeeds();
+
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "docs", "alice", "secret"),
+        )
+        .unwrap();
+        assert!(saved_password(&store, "srv", "docs").is_some());
+
+        SmbConnectionService::remove_impl(&store, &driver, "srv", "docs").unwrap();
+
+        assert!(store.load_all().is_empty());
+        assert!(saved_password(&store, "srv", "docs").is_none());
+    }
+
     /// reconnect(): 認証情報が正しい場合の再接続成功
     #[test]
     fn reconnect_with_saved_credentials_succeeds() {
         let store = MockSmbStore::default();
         let driver = MockSmbDriver::succeeds();
 
-        store
-            .save_all(&[SmbConnectionConfig {
-                server: "fileserver".to_string(),
-                share: "projects".to_string(),
-                display_name: None,
-                username: Some("user1".to_string()),
-                domain: None,
-            }])
-            .unwrap();
-        store
-            .save_password("fileserver", "projects", "secret")
-            .unwrap();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("fileserver", "projects", "user1", "secret"),
+        )
+        .unwrap();
 
         SmbConnectionService::reconnect_impl(&store, &driver, "fileserver", "projects").unwrap();
 
@@ -424,21 +487,45 @@ mod tests {
         assert_eq!(password, "secret");
     }
 
+    /// reconnect(): username 有り・パスワード未保存なら空パスワードで接続する（旧実装踏襲）
+    #[test]
+    fn reconnect_username_without_saved_password_uses_empty_password() {
+        let store = MockSmbStore::default();
+        let driver = MockSmbDriver::succeeds();
+
+        // save_credentials=false（パスワードは保存しない）だが username は持つ
+        let mut result = make_connect_result_with_creds("srv", "share", "alice", "unsaved");
+        result.save_credentials = false;
+        SmbConnectionService::add_impl(&store, &result).unwrap();
+
+        SmbConnectionService::reconnect_impl(&store, &driver, "srv", "share").unwrap();
+
+        let cred = driver.last_credential.borrow();
+        let (username, password) = cred.as_ref().expect("credential が渡されていない");
+        assert_eq!(username, "alice");
+        assert_eq!(password, "");
+    }
+
+    /// reconnect(): username 無し（匿名）なら credential 無しで接続する
+    #[test]
+    fn reconnect_anonymous_passes_no_credential() {
+        let store = MockSmbStore::default();
+        let driver = MockSmbDriver::succeeds();
+
+        SmbConnectionService::add_impl(&store, &make_connect_result("srv", "public")).unwrap();
+
+        SmbConnectionService::reconnect_impl(&store, &driver, "srv", "public").unwrap();
+
+        assert!(driver.last_credential.borrow().is_none());
+    }
+
     /// reconnect(): 接続失敗時にエラーが返却される
     #[test]
     fn reconnect_propagates_connect_error() {
         let store = MockSmbStore::default();
         let driver = MockSmbDriver::connect_fails("unreachable");
 
-        store
-            .save_all(&[SmbConnectionConfig {
-                server: "badserver".to_string(),
-                share: "data".to_string(),
-                display_name: None,
-                username: None,
-                domain: None,
-            }])
-            .unwrap();
+        SmbConnectionService::add_impl(&store, &make_connect_result("badserver", "data")).unwrap();
 
         let result = SmbConnectionService::reconnect_impl(&store, &driver, "badserver", "data");
 

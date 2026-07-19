@@ -1,26 +1,8 @@
 pub mod connection;
 
+use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use std::path::Path;
-
-/// 永続化される SMB 接続設定（パスワードは DPAPI で別途暗号化して保存）。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SmbConnectionConfig {
-    pub server: String,
-    pub share: String,
-    pub display_name: Option<String>,
-    pub username: Option<String>,
-    pub domain: Option<String>,
-}
-
-/// SMB接続に使用する資格情報。
-/// メモリ上にのみ保持し、永続化は #135 で実装する。
-#[derive(Debug, Clone)]
-pub struct SmbCredential {
-    pub username: String,
-    pub domain: Option<String>,
-    pub password: String,
-}
 
 /// SMB共有への接続ライフサイクルを管理する。
 /// ファイル操作自体は既存の `LocalFileSystem` に委譲し、
@@ -29,20 +11,26 @@ pub struct SmbConnectionManager;
 
 impl SmbConnectionManager {
     /// UNCパス（`\\server\share`）への接続を確立する。
-    /// `credential` が `None` の場合は匿名接続を試みる。
+    ///
+    /// `credential` が `None`、または SMB が扱えない種別（[`Credential::UsernamePassword`] 以外）の
+    /// 場合は匿名接続を試みる。
     pub fn connect(
         server: &str,
         share: &str,
-        credential: Option<&SmbCredential>,
+        credential: Option<&Credential>,
     ) -> Result<(), AppError> {
         let unc_path = format!(r"\\{}\{}", server, share);
         let (username, password, domain) = match credential {
-            Some(c) => (
-                Some(c.username.as_str()),
-                Some(c.password.as_str()),
-                c.domain.as_deref(),
+            Some(Credential::UsernamePassword {
+                username,
+                domain,
+                password,
+            }) => (
+                Some(username.as_str()),
+                Some(password.as_str()),
+                domain.as_deref(),
             ),
-            None => (None, None, None),
+            _ => (None, None, None),
         };
         connection::connect_share(&unc_path, username, password, domain)
     }
@@ -87,42 +75,6 @@ impl SmbConnectionManager {
 mod tests {
     use super::*;
     use std::path::Path;
-
-    #[test]
-    fn test_smb_credentials_serialization() {
-        let config = SmbConnectionConfig {
-            server: "my-server".to_string(),
-            share: "shared".to_string(),
-            display_name: Some("My Share".to_string()),
-            username: Some("user1".to_string()),
-            domain: Some("DOMAIN".to_string()),
-        };
-        let json = serde_json::to_string(&config).unwrap();
-        let restored: SmbConnectionConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.server, config.server);
-        assert_eq!(restored.share, config.share);
-        assert_eq!(restored.display_name, config.display_name);
-        assert_eq!(restored.username, config.username);
-        assert_eq!(restored.domain, config.domain);
-    }
-
-    #[test]
-    fn test_smb_credentials_serialization_optional_fields_none() {
-        let config = SmbConnectionConfig {
-            server: "server".to_string(),
-            share: "share".to_string(),
-            display_name: None,
-            username: None,
-            domain: None,
-        };
-        let json = serde_json::to_string(&config).unwrap();
-        let restored: SmbConnectionConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.server, config.server);
-        assert_eq!(restored.share, config.share);
-        assert!(restored.display_name.is_none());
-        assert!(restored.username.is_none());
-        assert!(restored.domain.is_none());
-    }
 
     #[test]
     fn test_parse_unc_valid() {
