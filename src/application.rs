@@ -5,6 +5,7 @@ pub mod item_model;
 pub mod job_manager;
 pub mod navigator;
 pub mod pinned_folder_manager;
+pub mod preview;
 pub mod registered_folder_manager;
 pub mod roles_updater;
 pub mod smb_connection_service;

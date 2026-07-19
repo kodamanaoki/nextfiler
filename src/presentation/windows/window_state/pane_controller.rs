@@ -3390,6 +3390,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
             Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+            Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
         );
         state.services.job_manager = Some(jm);
 

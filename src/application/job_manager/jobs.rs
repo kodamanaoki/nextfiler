@@ -782,6 +782,69 @@ impl FileJob for SortJob {
     }
 }
 
+// ─── PreviewJob (Concurrent レーン) ───────────────────────────────────────
+// 選択ファイルのプレビュー内容（画像/テキスト/ハンドラ/メタ）を非同期に生成する（#795）。
+// 結果は専用の `PreviewReadyNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
+
+use crate::application::preview::{PreviewRequest, PreviewResolver, PreviewTarget};
+
+/// プレビュー生成ジョブ。Concurrent レーンで `thread::spawn` 実行される（各スレッドは
+/// `ComScope` で STA COM 初期化済みのため WIC を利用できる）。
+///
+/// `resolver` で内容を解決し、`preview_notifier` 経由で UI スレッドへ結果を渡す。`RoleResolveJob`
+/// と同様に resolve の前後でキャンセルを確認し、選択が移動した後の結果を捨てる。
+pub struct PreviewJob {
+    pub target: PreviewTarget,
+    pub request: PreviewRequest,
+    pub resolver: Arc<dyn PreviewResolver>,
+    pub preview_notifier: Arc<dyn super::PreviewReadyNotifier>,
+}
+
+impl FileJob for PreviewJob {
+    fn op_type(&self) -> usize {
+        file_op::PREVIEW
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系ジョブなので Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 実行直前にキャンセル確認。選択変更で上書きされた古い要求を中断するため。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        // 解決（読み取り/デコード）はここ（ワーカースレッド）で行い UI をブロックしない。失敗時は
+        // メタ表示フォールバックへ落とし、UI に「クラッシュせず何か表示する」を保証する（#795 受け入れ条件）。
+        let result = self.resolver.resolve(&self.request).unwrap_or_else(|_| {
+            crate::application::preview::PreviewResult::Meta(crate::application::preview::PreviewMeta {
+                display_name: self.request.display_name.clone(),
+                size: self.request.size,
+                file_type: self.request.file_type,
+                reason: crate::application::preview::MetaReason::DecodeFailed,
+            })
+        });
+        // 解決後の二度目のキャンセル確認。長い読み取り/デコードの後に選択が移動した結果を捨てる。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        self.preview_notifier
+            .notify_preview_ready(super::PreviewReadyPayload {
+                job_id: ctx.job_id,
+                target: self.target,
+                result,
+            });
+        Ok(())
+    }
+}
+
 // ─── ListDirectoryJob (Concurrent レーン) ─────────────────────────────────
 // list view のディレクトリ列挙を JobManager の Concurrent レーンで実行する。
 // 結果データ (Vec<FileItem>) は execute の戻り値では運べないため、専用の

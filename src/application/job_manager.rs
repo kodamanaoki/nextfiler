@@ -18,7 +18,7 @@ mod jobs;
 pub use jobs::{
     ApplyViewPropsJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob,
     CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext, JobLane,
-    ListDirectoryJob, MoveJob, RenameJob, RestoreItemsJob, RoleResolveJob, SortJob,
+    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob, SortJob,
     TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
@@ -58,6 +58,8 @@ pub mod file_op {
     pub const SORT: usize = 18;
     // サブツリーへビュー設定を一括適用する走査ジョブ（#485。Concurrent レーン）
     pub const APPLY_VIEW_PROPS: usize = 19;
+    // 選択ファイルのプレビュー生成ジョブ（#795。Concurrent レーン）
+    pub const PREVIEW: usize = 20;
 }
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -238,6 +240,30 @@ impl SortDoneNotifier for NoopSortDoneNotifier {
     fn notify_sort_done(&self, _completion: SortDoneCompletion) {}
 }
 
+/// プレビュー生成ジョブ（`PreviewJob`、#795）の完了をワーカースレッドから UI スレッドへ通知する。
+///
+/// 生成結果（画像/テキスト/ハンドラ/メタ）を `WM_APP` 経由で運ぶ専用経路。受信側は `target` の
+/// 世代を現在の選択と比較し、古い結果は破棄する。
+pub trait PreviewReadyNotifier: Send + Sync {
+    fn notify_preview_ready(&self, payload: PreviewReadyPayload);
+}
+
+/// プレビュー生成結果のペイロード（#795）。
+///
+/// 受信側（UI スレッド）は `target` が現在の選択世代と一致するときだけ `result` を採用し、
+/// ホスト HWND を再描画する。`job_id` は投入時に UI 側が保持した in-flight ID との照合に使える。
+pub struct PreviewReadyPayload {
+    pub job_id: JobId,
+    pub target: crate::application::preview::PreviewTarget,
+    pub result: crate::application::preview::PreviewResult,
+}
+
+/// テスト/ヘッドレス向けの no-op `PreviewReadyNotifier`。
+pub struct NoopPreviewReadyNotifier;
+impl PreviewReadyNotifier for NoopPreviewReadyNotifier {
+    fn notify_preview_ready(&self, _payload: PreviewReadyPayload) {}
+}
+
 type CancellationTokenStore =
     Arc<std::sync::Mutex<HashMap<JobId, Arc<std::sync::atomic::AtomicBool>>>>;
 
@@ -336,6 +362,8 @@ pub struct JobManager {
     role_notifier: Arc<dyn RoleResolvedNotifier>,
     // SortJob 専用の結果通知先。背景ソートの新しい表示順を UI へ運ぶ別経路（#540 経路B）。
     sort_notifier: Arc<dyn SortDoneNotifier>,
+    // PreviewJob 専用の結果通知先。生成したプレビュー内容を UI へ運ぶ別経路（#795）。
+    preview_notifier: Arc<dyn PreviewReadyNotifier>,
 }
 
 impl JobManager {
@@ -348,10 +376,11 @@ impl JobManager {
             Arc::new(NoopTreeExpansionNotifier),
             Arc::new(NoopRoleResolvedNotifier),
             Arc::new(NoopSortDoneNotifier),
+            Arc::new(NoopPreviewReadyNotifier),
         )
     }
 
-    /// 通知先・UI 委譲先・list/tree/role/sort 通知先を指定して生成する。本番（presentation）はこちらを使う。
+    /// 通知先・UI 委譲先・list/tree/role/sort/preview 通知先を指定して生成する。本番（presentation）はこちらを使う。
     pub fn new_with_ui_delegate(
         notifier: Arc<dyn FileOperationNotifier>,
         ui_delegate: Arc<dyn JobUiDelegate>,
@@ -359,6 +388,7 @@ impl JobManager {
         tree_notifier: Arc<dyn TreeExpansionNotifier>,
         role_notifier: Arc<dyn RoleResolvedNotifier>,
         sort_notifier: Arc<dyn SortDoneNotifier>,
+        preview_notifier: Arc<dyn PreviewReadyNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
@@ -391,6 +421,7 @@ impl JobManager {
             tree_notifier,
             role_notifier,
             sort_notifier,
+            preview_notifier,
         }
     }
 
@@ -770,6 +801,25 @@ impl JobManager {
             fs,
             collected,
         })))
+    }
+
+    /// 選択ファイルのプレビュー生成を Concurrent レーンに投入する（#795）。
+    ///
+    /// `resolver` が `request` を解決（画像 WIC デコード/テキスト読み/メタ）し、
+    /// `preview_notifier.notify_preview_ready` → `WM_APP` で UI へ通知する。返す `JobId` を UI 側が
+    /// 保持し、選択変更時に `request_cancel` で旧生成を破棄する。`target` は結果の陳腐化判定に使う。
+    pub fn request_preview(
+        &self,
+        target: crate::application::preview::PreviewTarget,
+        request: crate::application::preview::PreviewRequest,
+        resolver: Arc<dyn crate::application::preview::PreviewResolver>,
+    ) -> JobId {
+        self.submit(Box::new(PreviewJob {
+            target,
+            request,
+            resolver,
+            preview_notifier: self.preview_notifier.clone(),
+        }))
     }
 
     /// Exclusive レーンの単一ワーカー。キューから取り出したジョブを直列実行する。
