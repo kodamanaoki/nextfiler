@@ -3,9 +3,12 @@ use crate::domain::error::AppError;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
+    DirWatcherController, DirectoryListingController, NavigationController,
+    PaneLifecycleController, RolesController, StatusUiController,
+};
+use crate::presentation::windows::window_state::{
     OmnibarController, WindowState, file_operation_controller::FileOperationController,
-    pane_controller::PaneController, preview_controller::PreviewController,
-    tree_controller::TreeController,
+    preview_controller::PreviewController, tree_controller::TreeController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
@@ -100,7 +103,7 @@ unsafe fn handle_token_refresh_failed(
             )
         };
         // アイコンはクラウド接続状態が変わると update_state() で自動的に消える
-        PaneController::update_status_bar(state);
+        StatusUiController::update_status_bar(state);
     }
     LRESULT(0)
 }
@@ -152,7 +155,7 @@ pub unsafe fn handle(
             }
             AppMessage::ListDirComplete(completion) => {
                 if !state_ptr.is_null() {
-                    PaneController::handle_list_dir_complete(
+                    DirectoryListingController::handle_list_dir_complete(
                         unsafe { &mut *state_ptr },
                         hwnd,
                         completion,
@@ -161,17 +164,20 @@ pub unsafe fn handle(
             }
             AppMessage::ListDirPartial(partial) => {
                 if !state_ptr.is_null() {
-                    PaneController::handle_list_dir_partial(unsafe { &mut *state_ptr }, partial);
+                    DirectoryListingController::handle_list_dir_partial(
+                        unsafe { &mut *state_ptr },
+                        partial,
+                    );
                 }
             }
             AppMessage::RoleResolved(payload) => {
                 if !state_ptr.is_null() {
-                    PaneController::handle_role_resolved(unsafe { &mut *state_ptr }, payload);
+                    RolesController::handle_role_resolved(unsafe { &mut *state_ptr }, payload);
                 }
             }
             AppMessage::SortDone(completion) => {
                 if !state_ptr.is_null() {
-                    PaneController::handle_sort_done(unsafe { &mut *state_ptr }, completion);
+                    RolesController::handle_sort_done(unsafe { &mut *state_ptr }, completion);
                 }
             }
             AppMessage::PreviewReady(payload) => {
@@ -203,8 +209,8 @@ pub unsafe fn handle(
                     let state = unsafe { &mut *state_ptr };
                     // 表示フォルダー自身が外部削除/リネームで消えていれば最寄りの祖先へフォール
                     // バックし、差分適用はスキップする (#552)。健在なら従来どおり差分適用へ進む。
-                    if !PaneController::handle_self_deletion(state, hwnd, pane_index) {
-                        PaneController::apply_fs_events(state, pane_index);
+                    if !DirWatcherController::handle_self_deletion(state, hwnd, pane_index) {
+                        DirWatcherController::apply_fs_events(state, pane_index);
                     }
                 }
             }
@@ -239,7 +245,7 @@ pub unsafe fn handle(
             } => {
                 if !state_ptr.is_null() {
                     unsafe {
-                        PaneController::close_tab(
+                        PaneLifecycleController::close_tab(
                             &mut *state_ptr,
                             hwnd,
                             pane_index,
@@ -256,7 +262,7 @@ pub unsafe fn handle(
             AppMessage::ShowCommandOverflow { x, y } => {
                 if !state_ptr.is_null() {
                     unsafe {
-                        PaneController::show_command_overflow(&mut *state_ptr, hwnd, x, y);
+                        StatusUiController::show_command_overflow(&mut *state_ptr, hwnd, x, y);
                     }
                 }
             }
@@ -380,7 +386,7 @@ pub unsafe fn handle(
         );
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
         }
     }
 
@@ -402,7 +408,7 @@ pub unsafe fn handle(
                 state.services.cloud_fs.set_onedrive_business(Some(Arc::new(
                     OneDriveFileSystem::new(auth.clone(), OneDriveType::Business),
                 )));
-                PaneController::update_ui_state(state);
+                StatusUiController::update_ui_state(state);
                 // OneDrive ツリーノードを最新の認証状態でリフレッシュ
                 TreeController::refresh_onedrive_root_children(state);
                 // OneDrive ルートノードの Personal/Business を再展開
@@ -436,7 +442,9 @@ pub unsafe fn handle(
                         let vpath =
                             crate::domain::virtual_path::VirtualPath::OneDrive { url: root_url };
                         let active_idx = state.ui.pane_manager.active_pane_index;
-                        PaneController::navigate_to_path(state, hwnd, active_idx, vpath, None);
+                        NavigationController::navigate_to_path(
+                            state, hwnd, active_idx, vpath, None,
+                        );
                     }
                 }
                 // SharePoint サイト登録ペンディングがあれば処理する
@@ -513,7 +521,7 @@ pub unsafe fn handle(
                 state.services.cloud_fs.set_onedrive_personal(Some(Arc::new(
                     OneDriveFileSystem::new(auth.clone(), OneDriveType::Personal),
                 )));
-                PaneController::update_ui_state(state);
+                StatusUiController::update_ui_state(state);
                 // OneDrive ツリーノードを最新の認証状態でリフレッシュ
                 TreeController::refresh_onedrive_root_children(state);
                 // OneDrive ルートノードの Personal/Business を再展開
@@ -538,7 +546,7 @@ pub unsafe fn handle(
                         url: "https://onedrive.live.com".to_string(),
                     };
                     let active_idx = state.ui.pane_manager.active_pane_index;
-                    PaneController::navigate_to_path(state, hwnd, active_idx, vpath, None);
+                    NavigationController::navigate_to_path(state, hwnd, active_idx, vpath, None);
                 }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
@@ -594,7 +602,7 @@ pub unsafe fn handle(
                 return;
             }
         }
-        PaneController::update_ui_state(state);
+        StatusUiController::update_ui_state(state);
 
         // ルート VirtualPath / id_based は統合スキームレジストリの記述子から引く（#777/#779、
         // 手書き再構築による二重管理を解消）。
@@ -624,7 +632,7 @@ pub unsafe fn handle(
             .unwrap_or(root);
         let active_idx = state.ui.pane_manager.active_pane_index;
         // 描画・ツリー同期は handle_list_dir_complete に集約。
-        PaneController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
+        NavigationController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
 
         use crate::presentation::windows::window_state::LayoutController;
         LayoutController::restore_active_pane_focus(state);
@@ -656,7 +664,7 @@ pub unsafe fn handle(
 
                     state.ui.pane_manager.active_pane_index = pane_idx;
 
-                    if let Err(e) = PaneController::refresh_pane(state, pane_idx, None) {
+                    if let Err(e) = NavigationController::refresh_pane(state, pane_idx, None) {
                         log::error!("Failed to refresh pane {}: {}", pane_idx, e);
                     }
 
@@ -665,7 +673,7 @@ pub unsafe fn handle(
                     PanelHost::url_changed(state, hwnd);
 
                     // 切替後タブの表示フォルダーへ監視を張り替える (#536)。
-                    PaneController::reattach_watcher(state, hwnd, pane_idx);
+                    DirWatcherController::reattach_watcher(state, hwnd, pane_idx);
 
                     unsafe {
                         use crate::presentation::windows::window_state::LayoutController;
@@ -737,7 +745,7 @@ pub unsafe fn handle(
         let want_dual = config.window.is_dual_pane;
         let have_dual = state.ui.pane_manager.panes.len() > 1;
         if want_dual != have_dual {
-            PaneController::set_dual_mode(state, want_dual, hwnd);
+            PaneLifecycleController::set_dual_mode(state, want_dual, hwnd);
         }
 
         // ツリービュー切り替え
@@ -845,7 +853,7 @@ pub unsafe fn handle(
                     sb.set_part_text(3, "");
                 }
                 state.services.cloud_fs.set_google_drive(None);
-                PaneController::update_status_bar(state);
+                StatusUiController::update_status_bar(state);
                 log::info!("Google Drive credentials changed; cleared session and stale token");
             }
         }
@@ -881,7 +889,7 @@ pub unsafe fn handle(
                     )
                 };
                 state.services.cloud_fs.set_box_storage(None);
-                PaneController::update_status_bar(state);
+                StatusUiController::update_status_bar(state);
                 log::info!("Box credentials changed; cleared session and stale token");
             }
         }
@@ -912,7 +920,9 @@ pub unsafe fn handle(
                 for path in paths {
                     let vpath = VirtualPath::from_physical(path);
                     unsafe {
-                        PaneController::open_path_in_new_tab(state, hwnd, pane_index, vpath, None);
+                        NavigationController::open_path_in_new_tab(
+                            state, hwnd, pane_index, vpath, None,
+                        );
                     }
                 }
                 unsafe { bring_to_front(hwnd) };
@@ -929,7 +939,7 @@ pub unsafe fn handle(
                                 .unwrap_or_default();
                             let vpath = VirtualPath::from_physical(parent.to_path_buf());
                             unsafe {
-                                PaneController::open_path_in_new_tab(
+                                NavigationController::open_path_in_new_tab(
                                     state,
                                     hwnd,
                                     pane_index,
@@ -941,7 +951,7 @@ pub unsafe fn handle(
                         None => {
                             let vpath = VirtualPath::from_physical(path);
                             unsafe {
-                                PaneController::open_path_in_new_tab(
+                                NavigationController::open_path_in_new_tab(
                                     state, hwnd, pane_index, vpath, None,
                                 );
                             }

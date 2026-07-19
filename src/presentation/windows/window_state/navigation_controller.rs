@@ -1,0 +1,530 @@
+use super::WindowState;
+use super::pane_controller::PaneController;
+use super::{DirWatcherController, DirectoryListingController};
+use crate::domain::error::AppError;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::panels::PanelHost;
+use windows::Win32::Foundation::HWND;
+
+pub struct NavigationController;
+
+impl NavigationController {
+    pub fn go_up(
+        state: &mut WindowState,
+        pane_index: usize,
+    ) -> Result<Vec<crate::domain::FileItem>, AppError> {
+        PaneController::with_pane_mut(state, pane_index, |pane| {
+            pane.active_tab_mut().navigator.go_up()
+        })
+    }
+
+    pub fn set_path(
+        state: &mut WindowState,
+        pane_index: usize,
+        path: VirtualPath,
+    ) -> Result<Vec<crate::domain::FileItem>, AppError> {
+        PaneController::with_pane_mut(state, pane_index, |pane| {
+            pane.active_tab_mut().navigator.set_path(path)
+        })
+    }
+
+    pub fn get_focused_item(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> Option<crate::domain::FileItem> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        let lv = pane.active_tab().list_view.as_ref()?;
+        let index = lv.get_focused_item_index()?;
+        lv.item_at(index as usize)
+    }
+
+    pub fn refresh_active_pane(
+        state: &mut WindowState,
+        target_name: Option<&str>,
+    ) -> Result<(), windows::core::Error> {
+        NavigationController::refresh_pane(
+            state,
+            state.ui.pane_manager.active_pane_index,
+            target_name,
+        )
+    }
+
+    pub fn refresh_all_panes(state: &mut WindowState) -> Result<(), windows::core::Error> {
+        for i in 0..state.ui.pane_manager.panes.len() {
+            NavigationController::refresh_pane(state, i, None)?;
+        }
+        Ok(())
+    }
+
+    /// アクティブペインでフォーカス中のディレクトリ項目を、ピン留め/登録フォルダー管理が
+    /// 保存・照合に使う正規 URL として返す（#657 レビュー）。
+    ///
+    /// - `pinned://` 一覧: `item.path` が実体ロケーション（ローカルは絶対パス、クラウドは
+    ///   正規 URL）なので、それを正規化して返す。カレント（疑似ルート）との `join` は
+    ///   `"pinned://\名前"` のようなゴミパスになるため使わない。
+    /// - Google Drive / Box 一覧: 項目は ID アドレス型。`join(&name)` は表示名を ID として
+    ///   連結してしまう（API が 404 を返す）ため、`item.path` の ID から child を作る
+    ///   （ダブルクリックのナビゲーションと同じ規則）。
+    /// - シェル/セクション疑似ルート（drives:// / cloud://）のカレント: 対象外（`None`）。
+    ///
+    /// フォーカスが無い・項目がディレクトリでない場合も `None`。
+    pub fn focused_dir_canonical_url(state: &WindowState, pane_index: usize) -> Option<String> {
+        use crate::presentation::utils;
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        let lv = tab.list_view.as_ref()?;
+        let index = lv.get_focused_item_index()?;
+        if index < 0 {
+            return None;
+        }
+        let item = lv.item_at(index as usize)?;
+        if item.file_type != crate::domain::FileType::Directory {
+            return None;
+        }
+        let current = state.ui.pane_manager.panes[pane_index].get_current_path();
+        if utils::is_pinned_root(current) {
+            return Some(VirtualPath::from_string(&item.path.to_string_lossy()).to_canonical_url());
+        }
+        if current.is_shell() || utils::is_drives_root(current) || utils::is_cloud_root(current) {
+            return None;
+        }
+        let child = match current {
+            VirtualPath::GoogleDrive { .. } => {
+                let file_id_cow = item.path.to_string_lossy();
+                let file_id = file_id_cow
+                    .strip_prefix("gdrive://")
+                    .unwrap_or(&file_id_cow);
+                current
+                    .google_drive_child(file_id, &item.name)
+                    .unwrap_or_else(|| VirtualPath::from_string(&file_id_cow))
+            }
+            VirtualPath::Box { .. } => {
+                let file_id_cow = item.path.to_string_lossy();
+                let file_id = file_id_cow.strip_prefix("box://").unwrap_or(&file_id_cow);
+                current
+                    .box_child(file_id, &item.name)
+                    .unwrap_or_else(|| VirtualPath::from_string(&file_id_cow))
+            }
+            _ => current.join(&item.name),
+        };
+        Some(child.to_canonical_url())
+    }
+
+    /// パス指定での非同期ナビゲーション（フォルダを開く / アドレスバー Enter / メニュー Open 等）。
+    /// `prepare_set_path` で FS 解決まで行い、列挙を Concurrent レーンに投入する。
+    /// 失敗時はエラーダイアログを表示する。`target_name` は完了後にフォーカスする項目名で、
+    /// `Some(String::new())` なら先頭を選択する。
+    pub fn navigate_to_path(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+        target_name: Option<String>,
+    ) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_set_path(path)
+        };
+        match result {
+            Ok(mut req) => {
+                req.target_name = target_name;
+                NavigationController::request_navigation(state, pane_index, req);
+            }
+            Err(e) => NavigationController::show_navigation_error(state, window, &e),
+        }
+    }
+
+    /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
+    /// 全 Panel 通知 → レイアウト再計算までを 1 本にまとめる。`target_name` は
+    /// [`navigate_to_path`](Self::navigate_to_path) へそのまま渡され、`Some(name)` なら列挙完了後に
+    /// その項目を選択する（IPC の `ShowItems` で親を開いて対象を選択する用途）。
+    ///
+    /// キーボードの新規タブ（Ctrl+Insert）と IPC 起動（#487）の共通経路。
+    ///
+    /// # Safety
+    /// 新 ListView 生成時に Win32 のフォーカス設定を行うため unsafe。
+    pub unsafe fn open_path_in_new_tab(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+        target_name: Option<String>,
+    ) {
+        use crate::presentation::components::specs::ListViewOperation;
+        use crate::presentation::constants::id;
+        use crate::presentation::itemviews::item_list_view::ItemListView;
+
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+
+        // タブ生成 + 現アクティブ ListView を隠す。
+        let new_tab_index = pane.add_tab(path.clone());
+        if let Some(lv) = &pane.active_tab().list_view {
+            lv.set_visible(false);
+        }
+        pane.active_tab_index = new_tab_index;
+        let listview_id = if pane_index == 0 {
+            id::LIST_VIEW
+        } else {
+            id::LIST_VIEW_2
+        };
+
+        // 新タブ用の ListView を生成してアクティブ化する。
+        if let Ok(lv) = ItemListView::new(window, listview_id, &state.ui.theme_state.theme) {
+            let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
+            let pane = &mut state.ui.pane_manager.panes[pane_index];
+            pane.active_tab_mut().list_view = Some(boxed_lv);
+            if let Some(lv_ref) = &pane.active_tab().list_view {
+                lv_ref.set_visible(true);
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
+                        lv_ref.get_handle(),
+                    ));
+                }
+            }
+        }
+
+        // IPC / 新規タブでは開いたペインをアクティブにする。
+        state.ui.pane_manager.active_pane_index = pane_index;
+
+        // 指定パスへナビゲート（target_name があれば完了後に選択）。
+        NavigationController::navigate_to_path(state, window, pane_index, path, target_name);
+
+        // 新タブのフォルダーへ監視を張り替え、全 Panel へ URL 変更を通知し、レイアウトを更新する。
+        DirWatcherController::reattach_watcher(state, window, pane_index);
+        PanelHost::url_changed(state, window);
+        unsafe {
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+            crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
+                window,
+                state,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+        }
+    }
+
+    /// 親フォルダーへの非同期ナビゲーション。元フォルダー名を `target_name` として完了時に
+    /// フォーカスする。
+    pub fn navigate_go_up(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_go_up()
+        };
+        NavigationController::dispatch_prepared(state, window, pane_index, result);
+    }
+
+    /// 履歴を一つ戻る非同期ナビゲーション。列挙成功時のみ history index を確定する。
+    pub fn navigate_go_back(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_go_back()
+        };
+        NavigationController::dispatch_prepared(state, window, pane_index, result);
+    }
+
+    /// 履歴を一つ進む非同期ナビゲーション。列挙成功時のみ history index を確定する。
+    pub fn navigate_go_forward(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_go_forward()
+        };
+        NavigationController::dispatch_prepared(state, window, pane_index, result);
+    }
+
+    /// 現在パスを再列挙する非同期ナビゲーション (refresh)。失敗は起こらず history も不変。
+    /// `target_name` は列挙完了後にフォーカスする項目名 (空文字列なら先頭を選択)。
+    ///
+    /// 進行中の listing ジョブがある場合は投入をスキップする。Push/Back/Forward 進行中に
+    /// ファイル操作完了の自動 refresh が割り込むと、`request_navigation` が旧ジョブを
+    /// キャンセルしてユーザーの移動要求を失わせてしまうため。Push/Back/Forward 完了時に
+    /// 最新内容が表示されるので追加の refresh は不要。Replace 同士も既に走っている方の
+    /// 完了で十分。
+    pub fn navigate_refresh(
+        state: &mut WindowState,
+        pane_index: usize,
+        target_name: Option<String>,
+    ) {
+        let req = {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return;
+            };
+            if pane.active_tab().in_flight_listing.is_some() {
+                return;
+            }
+            let mut req = pane.active_tab().navigator.prepare_refresh();
+            req.target_name = target_name;
+            req
+        };
+        NavigationController::request_navigation(state, pane_index, req);
+    }
+
+    fn dispatch_prepared(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        result: Result<crate::application::navigator::NavigationRequest, AppError>,
+    ) {
+        match result {
+            Ok(req) => NavigationController::request_navigation(state, pane_index, req),
+            Err(e) => NavigationController::show_navigation_error(state, window, &e),
+        }
+    }
+
+    fn show_navigation_error(state: &mut WindowState, window: HWND, error: &AppError) {
+        let title = crate::fl!("error-title-default");
+        crate::presentation::error_notification::ErrorPresenter::notify(
+            state.services.dialog_service.as_ref(),
+            state.ui.toast_manager.as_mut(),
+            Some(window),
+            &title,
+            error,
+        );
+    }
+
+    /// ナビゲーション要求を Concurrent レーンに投入する（非同期）。
+    ///
+    /// active tab の `in_flight_listing` を取得して旧ジョブをキャンセルし、新ジョブの JobId を
+    /// 保存する。完了は `WM_APP_LIST_DIR_COMPLETE` → `handle_list_dir_complete` で受信する。
+    pub fn request_navigation(
+        state: &mut WindowState,
+        pane_index: usize,
+        mut req: crate::application::navigator::NavigationRequest,
+    ) {
+        // #835: 遷移先フォルダーの「隠しファイル表示」を解決して要求へ載せる。全ナビ
+        // （Push/Back/Forward/Replace/refresh）はここへ集約されるため、単一箇所で列挙前に確定できる。
+        // まずタブの transient オーバーライド（検索結果のトグル値）を、現在パスの canonical URL が
+        // 一致するときだけ優先する。一致しなければ config 解決（フォルダー個別→グローバル既定→false）。
+        // ワーカー側 StreamingSink がこの値で隠し項目を除外する。
+        let url = req.path.to_canonical_url();
+        let override_val = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.active_tab().show_hidden_override.clone())
+            .filter(|(k, _)| *k == url)
+            .map(|(_, v)| v);
+        req.show_hidden = override_val.unwrap_or_else(|| {
+            DirectoryListingController::resolve_saved_show_hidden(state, &req.path)
+        });
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab_mut();
+        if let Some(old) = tab.in_flight_listing.take() {
+            jm.request_cancel(old);
+        }
+        // 旧ジョブの逐次表示追跡を破棄する。新ジョブの partial は別 job_id で初回バッチ扱い
+        // となり、モデルを差し替えてから逐次 append される (#533)。
+        tab.streaming_listing = None;
+        if let Some(job_id) = jm.request_list_directory(req, pane_index) {
+            tab.in_flight_listing = Some(job_id);
+        }
+    }
+
+    pub fn refresh_pane(
+        state: &mut WindowState,
+        pane_index: usize,
+        target_name: Option<&str>,
+    ) -> Result<(), windows::core::Error> {
+        // refresh は Concurrent レーンで非同期に列挙する。完了は `WM_APP_LIST_DIR_COMPLETE`
+        // 経由で `apply_items_to_pane` に流れる。戻り値 `Ok(())` は投入の成否のみで、
+        // 描画完了は意味しない（呼び出し側はすべて結果を破棄している）。
+        NavigationController::navigate_refresh(state, pane_index, target_name.map(String::from));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::job_manager::{JobId, JobManager, ListDirCompletion};
+    use crate::application::navigator::NavKind;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, create_test_state_with_fs,
+    };
+    use crate::tests::mocks::{CapturingFileOperationNotifier, MockFileSystem};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_go_up() {
+        let fs = Arc::new(MockFileSystem::new(vec![
+            "C:\\",
+            "C:\\test",
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ]));
+        let mut state = create_test_state_with_fs(fs);
+
+        let path = VirtualPath::from_physical(PathBuf::from("C:\\test"));
+        NavigationController::set_path(&mut state, 0, path).expect("set_path should succeed");
+
+        let result = NavigationController::go_up(&mut state, 0);
+        assert!(result.is_ok(), "go_up should return Ok");
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .get_current_path()
+                .address_bar_path(),
+            "C:\\"
+        );
+
+        // One more go_up leads to the Drives section (drives://, #656)
+        let result = NavigationController::go_up(&mut state, 0);
+        assert!(result.is_ok(), "Second go_up should return Ok");
+        assert_eq!(
+            state.ui.pane_manager.panes[0].get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("drives://"))
+        );
+    }
+
+    /// 新ナビゲーション開始（`request_navigation`）は、進行中だった旧ジョブを**実際に
+    /// キャンセルする**こと。実在するブロッキング列挙ジョブを登録し、`request_navigation`
+    /// 後にその完了通知が `OperationCancelled` で届くことを観測する。
+    #[test]
+    fn request_navigation_cancels_old_inflight_job() {
+        use crate::application::job_manager::ListDirectoryNotifier;
+        use crate::application::navigator::NavigationRequest;
+        use crate::domain::FileItem;
+        use crate::domain::FileSystem;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 列挙に入ったことを通知してから、キャンセルトークンが立つまで実行中を維持する FS。
+        struct BlockingUntilCancelFs {
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+        }
+        impl FileSystem for BlockingUntilCancelFs {
+            fn list_directory(
+                &self,
+                _path: &std::path::Path,
+                _sink: &mut dyn crate::domain::file_system::ListingSink,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                // キャンセルされるまで実行中を維持する（＝トークンが登録済みのまま残る）。
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            fn exists(&self, _: &std::path::Path) -> bool {
+                true
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(vec![])
+            }
+            fn get_item(&self, _: &std::path::Path) -> Result<FileItem, AppError> {
+                unimplemented!()
+            }
+        }
+
+        // 列挙完了通知を記録するテストダブル（job_id と OperationCancelled 判定を送る）。
+        struct CapturingListNotifier {
+            tx: Mutex<mpsc::Sender<(JobId, bool)>>,
+        }
+        impl ListDirectoryNotifier for CapturingListNotifier {
+            fn notify_list_complete(&self, completion: ListDirCompletion) {
+                let cancelled = matches!(completion.result, Err(AppError::OperationCancelled));
+                let _ = self.tx.lock().unwrap().send((completion.job_id, cancelled));
+            }
+        }
+
+        let mut state = create_test_state();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        let list_notifier = Arc::new(CapturingListNotifier {
+            tx: Mutex::new(done_tx),
+        });
+        let jm = JobManager::new_with_ui_delegate(
+            notifier,
+            Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+            list_notifier,
+            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+            Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+            Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+        );
+        state.services.job_manager = Some(jm);
+
+        // 旧ジョブをブロッキング FS で投入し、実行中（トークン登録済み）にする。
+        let blocking_fs: Arc<dyn FileSystem> = Arc::new(BlockingUntilCancelFs {
+            entered: Mutex::new(Some(entered_tx)),
+        });
+        let old_req = NavigationRequest {
+            path: VirtualPath::from_physical(PathBuf::from("C:\\big")),
+            fs: blocking_fs,
+            kind: NavKind::Replace,
+            target_name: None,
+            show_hidden: false,
+        };
+        let old_id = state
+            .services
+            .job_manager
+            .as_ref()
+            .unwrap()
+            .request_list_directory(old_req, 0)
+            .expect("old list job should be submitted");
+        // ワーカーが列挙に入り、キャンセルトークンをポーリングし始めるまで待つ。
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old job should enter list_directory");
+
+        // アクティブタブが旧ジョブを待っている状態にする。
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(old_id);
+            tab.streaming_listing = Some(old_id);
+        }
+
+        // 新ナビゲーション開始。ここで旧ジョブが request_cancel される。
+        let new_req = NavigationRequest {
+            path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+            fs: state.services.file_system.clone(),
+            kind: NavKind::Replace,
+            target_name: None,
+            show_hidden: false,
+        };
+        NavigationController::request_navigation(&mut state, 0, new_req);
+
+        // 旧ジョブの完了通知が OperationCancelled で届くことを観測する（キャンセルの実観測）。
+        let mut saw_old_cancelled = false;
+        while let Ok((jid, cancelled)) = done_rx.recv_timeout(Duration::from_secs(5)) {
+            if jid == old_id {
+                saw_old_cancelled = cancelled;
+                break;
+            }
+        }
+        assert!(
+            saw_old_cancelled,
+            "新ナビゲーション開始で旧ジョブが OperationCancelled になるべき"
+        );
+
+        // 併せて in_flight の差し替えと streaming リセットも確認する。
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(tab.in_flight_listing.is_some());
+        assert_ne!(tab.in_flight_listing, Some(old_id));
+        assert_eq!(tab.streaming_listing, None);
+    }
+}

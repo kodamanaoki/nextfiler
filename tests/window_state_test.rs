@@ -6,7 +6,7 @@ use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
 use nextfiler::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
 use nextfiler::presentation::windows::window_state::{
-    FileOperationController, PaneController, WindowState,
+    FileOperationController, PaneLifecycleController, WindowState,
 };
 use nextfiler::tests::mocks::{
     CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
@@ -207,7 +207,7 @@ fn test_close_last_tab_dual_pane_left() {
     );
 
     // Close the last tab of Pane 0 (Left)
-    PaneController::close_tab(&mut state, HWND(std::ptr::null_mut()), 0, LPARAM(0));
+    PaneLifecycleController::close_tab(&mut state, HWND(std::ptr::null_mut()), 0, LPARAM(0));
 
     // Verify
     assert_eq!(state.ui.pane_manager.panes.len(), 1);
@@ -240,7 +240,7 @@ fn test_close_last_tab_dual_pane_right() {
     assert_eq!(state.ui.pane_manager.panes.len(), 2);
 
     // Close the last tab of Pane 1 (Right)
-    PaneController::close_tab(&mut state, HWND(std::ptr::null_mut()), 1, LPARAM(0));
+    PaneLifecycleController::close_tab(&mut state, HWND(std::ptr::null_mut()), 1, LPARAM(0));
 
     // Verify
     assert_eq!(state.ui.pane_manager.panes.len(), 1);

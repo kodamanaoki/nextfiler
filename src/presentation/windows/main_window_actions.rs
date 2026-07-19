@@ -2,9 +2,8 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::itemviews::shell_context_menu::ShellContextMenu;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::window_state::{
-    FileOperationController, PaneController, WindowState,
-};
+use crate::presentation::windows::window_state::{FileOperationController, WindowState};
+use crate::presentation::windows::window_state::{NavigationController, PaneLifecycleController};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -95,7 +94,8 @@ impl MainWindowActions {
                 // トグルハンドラ（pin.rs / folder_registration.rs）と同一の導出で、
                 // メニューラベルと実際の動作を一致させる。
                 if selected_is_dir
-                    && let Some(item_path) = PaneController::focused_dir_canonical_url(state, idx)
+                    && let Some(item_path) =
+                        NavigationController::focused_dir_canonical_url(state, idx)
                 {
                     selected_is_registered = state
                         .services
@@ -353,7 +353,7 @@ impl MainWindowActions {
     /// `WM_COMMAND` として親へ回す。詳細（List）モードの各基本列（Name/Size/Type/Modified）を
     /// チェック式で列挙し、Name は必須のため無効（チェック済・トグル不可）で見せる。列選択の
     /// 実処理（トグル・永続化）は [`ViewHandler`](crate::presentation::command_handler) 経由で
-    /// [`PaneController::toggle_column`] が行う。`point` はスクリーン座標。
+    /// [`ViewSettingsController::toggle_column`] が行う。`point` はスクリーン座標。
     ///
     /// # Safety
     /// Win32 のメニュー API と生ポインタ（HWND）を扱うため unsafe。
@@ -495,7 +495,7 @@ impl MainWindowActions {
 
                     if let Some(close_tab_idx) = tc.hit_test(tc_client_pt) {
                         // Consolidate tab closing logic to WindowState::close_tab
-                        PaneController::close_tab(
+                        PaneLifecycleController::close_tab(
                             state,
                             window,
                             idx,

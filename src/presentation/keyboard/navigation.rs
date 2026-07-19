@@ -9,7 +9,8 @@ use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
+use crate::presentation::windows::window_state::NavigationController;
+use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -47,7 +48,7 @@ impl KeyboardHandler {
     /// として処理するため、ここへは主にツールバー「↑」ボタンが送る合成キーが届く。
     fn handle_back_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
         let active_idx = state.ui.pane_manager.active_pane_index;
-        PaneController::navigate_go_up(state, window, active_idx);
+        NavigationController::navigate_go_up(state, window, active_idx);
         Some(LRESULT(0))
     }
 
@@ -195,7 +196,7 @@ impl KeyboardHandler {
 
             // 描画・履歴登録・SharePoint 登録・ツリー同期・フォーカスは
             // handle_list_dir_complete に集約。
-            PaneController::navigate_to_path(state, window, active_idx, virtual_path, None);
+            NavigationController::navigate_to_path(state, window, active_idx, virtual_path, None);
             return Some(LRESULT(0));
         }
         None
@@ -544,7 +545,7 @@ impl KeyboardHandler {
                 }
             };
 
-            PaneController::navigate_to_path(state, window, active_idx, virtual_path, None);
+            NavigationController::navigate_to_path(state, window, active_idx, virtual_path, None);
         }
         LayoutController::restore_active_pane_focus(state);
         Some(LRESULT(0))
@@ -565,7 +566,13 @@ impl KeyboardHandler {
         if let Some(path_str) = nav_path {
             let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
             let active_idx = state.ui.pane_manager.active_pane_index;
-            PaneController::navigate_to_path(state, window, active_idx, path, Some(String::new()));
+            NavigationController::navigate_to_path(
+                state,
+                window,
+                active_idx,
+                path,
+                Some(String::new()),
+            );
         }
 
         LayoutController::restore_active_pane_focus(state);
@@ -590,7 +597,7 @@ impl KeyboardHandler {
         {
             let root_buf = root_path.to_path_buf();
             let virtual_root = crate::domain::virtual_path::VirtualPath::from_physical(root_buf);
-            PaneController::navigate_to_path(
+            NavigationController::navigate_to_path(
                 state,
                 window,
                 active_idx,

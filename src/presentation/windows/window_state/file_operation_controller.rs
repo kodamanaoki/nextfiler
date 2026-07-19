@@ -5,9 +5,10 @@ mod pin;
 
 use super::file_operation_logic::FileOperationLogic;
 use super::undo_controller::UndoController;
-use super::{WindowState, layout_controller::LayoutController, pane_controller::PaneController};
+use super::{WindowState, layout_controller::LayoutController};
 use crate::domain::error::AppError;
 use crate::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
+use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use windows::Win32::Foundation::HWND;
 
 pub struct FileOperationController;
@@ -63,7 +64,7 @@ impl FileOperationController {
 
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
         state.ui.pending_op_labels.remove(&job_id);
-        PaneController::update_status_bar(state);
+        StatusUiController::update_status_bar(state);
 
         if let Err(error) = &result
             && !matches!(error, AppError::OperationCancelled)
@@ -115,7 +116,7 @@ impl FileOperationController {
     }
 
     pub(self) fn refresh_ui_after_op(state: &mut WindowState, hwnd: HWND) {
-        let _ = PaneController::refresh_all_panes(state);
+        let _ = NavigationController::refresh_all_panes(state);
         // ファイル操作後はパス不変でもツリー内容が変わり得るため、強制再同期する。
         crate::presentation::panels::PanelHost::reload(state, hwnd);
         LayoutController::restore_focus(state);
@@ -175,7 +176,7 @@ impl FileOperationController {
                 .ui
                 .pending_apply_view_props
                 .insert(id, (collected, snapshot));
-            PaneController::update_status_bar(state);
+            StatusUiController::update_status_bar(state);
             Self::refresh_active_dialog_label(state);
         }
     }

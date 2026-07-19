@@ -9,7 +9,8 @@ use crate::presentation::components::specs::{
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::itemviews::item_list_view::ItemListView;
-use crate::presentation::windows::window_state::{WindowState, pane_controller::PaneController};
+use crate::presentation::windows::window_state::DirectoryListingController;
+use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 
 pub struct MainWindowInitializer;
@@ -480,7 +481,9 @@ impl MainWindowInitializer {
             // ため、preserves_listing_order な FS のときは再ソートを抑止する（セッション
             // 復元でこれらを表示中だと初回フレームだけ並びが崩れるのを防ぐ）。
             let presorted = tab.navigator.get_current_fs().preserves_listing_order();
-            let _ = PaneController::apply_items_to_pane(state, pane_index, items, None, presorted);
+            let _ = DirectoryListingController::apply_items_to_pane(
+                state, pane_index, items, None, presorted,
+            );
         }
 
         // 初期選択のために同期をリクエスト

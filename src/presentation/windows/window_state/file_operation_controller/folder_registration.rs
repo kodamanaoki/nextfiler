@@ -1,4 +1,5 @@
 use super::FileOperationController;
+use crate::presentation::windows::window_state::NavigationController;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::WindowState;
 use windows::Win32::Foundation::HWND;
@@ -49,10 +50,7 @@ impl FileOperationController {
         // フォーカス項目の正規 URL（#657 レビュー）。pinned:// 一覧では疑似ルートとの join が
         // ゴミパスを登録してしまうため、メニューラベル判定（main_window_actions）と同一の
         // 導出ヘルパーに合流して実体パスを取る（GD/Box 一覧の ID 対応も同時に得る）。
-        let Some(item_path) =
-            crate::presentation::windows::window_state::pane_controller::PaneController::focused_dir_canonical_url(
-                state, active_idx,
-            )
+        let Some(item_path) = NavigationController::focused_dir_canonical_url(state, active_idx)
         else {
             return;
         };

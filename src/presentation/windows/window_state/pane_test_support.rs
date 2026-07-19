@@ -1,0 +1,165 @@
+//! ペイン系コントローラ（#889 分割）のテスト共有ヘルパ。
+//!
+//! 分割前は `pane_controller.rs` の `mod tests` に同居していた `create_test_state` 等を、
+//! 各コントローラのテストから使えるよう集約する。個々のコントローラファイルは自分の関心軸の
+//! テストだけを持ち、状態生成やモック差し込みの共通部はここへ寄せる。
+
+#![allow(dead_code)]
+
+use super::UIState;
+use super::WindowState;
+use super::layout_state::LayoutState;
+use super::pane_manager::PaneManager;
+use super::search_state::SearchState;
+use super::state::WindowServices;
+use super::theme_state::ThemeState;
+use super::tree_view_state::TreeViewState;
+use super::ui_components::UIComponents;
+use crate::application::navigator::{NavCommit, NavKind};
+use crate::domain::FileItem;
+use crate::domain::archive_provider::ArchiveFileSystemFactory;
+use crate::domain::file_system::FileType;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::pane::Pane;
+use crate::presentation::theme::Theme;
+use crate::tests::mocks::{
+    CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem, MockListView,
+    MockViewFactory,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// 指定した `MockFileSystem` を Pane / WindowServices の両方に据えたテスト用 `WindowState` を作る。
+pub(crate) fn create_test_state_with_fs(fs: Arc<MockFileSystem>) -> WindowState {
+    let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let dialog_service = Arc::new(MockDialogService::new());
+    let view_factory = Arc::new(MockViewFactory);
+    let archive_factory = Box::new(MockFactory {});
+    let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
+
+    let pane = Pane::new(
+        VirtualPath::from_physical(PathBuf::from("C:\\")),
+        fs.clone(),
+        fs.clone(),
+        cloud_fs.clone(),
+        Arc::new(crate::application::auth_services::AuthServices::new()),
+        archive_factory.clone_box(),
+        Vec::new(),
+    );
+
+    WindowState {
+        ui: UIState {
+            pane_manager: PaneManager::new(pane),
+            tree_view_state: TreeViewState::default(),
+            layout_state: LayoutState::default(),
+            ui_components: UIComponents::default(),
+            theme_state: ThemeState::new(Theme::new(&None)),
+            search_state: SearchState::default(),
+            processing_tasks_count: 0,
+            progress_dialog: None,
+            progress_dialog_job: None,
+            progress_dialog_shown: false,
+            current_op_label: None,
+            pending_op_labels: Default::default(),
+            pending_apply_view_props: Default::default(),
+            last_focused_hwnd: None,
+            toast_manager: None,
+            roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+            panels: Vec::new(),
+            dir_watchers: Vec::new(),
+            tree_watch: Default::default(),
+            undo: Default::default(),
+            active_shell_menu: None,
+        },
+        services: WindowServices {
+            job_manager: None,
+            auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
+            history_manager,
+            registered_folder_manager: Arc::new(
+                crate::application::registered_folder_manager::RegisteredFolderManager::new(),
+            ),
+            config_repository: None,
+            file_system: fs.clone(),
+            shell_fs: fs,
+            cloud_fs: cloud_fs.clone(),
+            file_operation_notifier: notifier,
+            list_directory_notifier: Arc::new(
+                crate::application::job_manager::NoopListDirectoryNotifier,
+            ),
+            tree_expansion_notifier: Arc::new(
+                crate::application::job_manager::NoopTreeExpansionNotifier,
+            ),
+            role_resolved_notifier: Arc::new(
+                crate::application::job_manager::NoopRoleResolvedNotifier,
+            ),
+            sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+            preview_ready_notifier: Arc::new(
+                crate::application::job_manager::NoopPreviewReadyNotifier,
+            ),
+            preview_resolver: Arc::new(
+                crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
+            ),
+            role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
+            thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
+            archive_factory,
+            archive_providers: Vec::new(),
+            dialog_service,
+            view_factory,
+        },
+    }
+}
+
+/// 空の `MockFileSystem` を据えたテスト用 `WindowState` を作る（アクティブは `C:\`）。
+pub(crate) fn create_test_state() -> WindowState {
+    create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])))
+}
+
+/// `load()` が固定の `AppConfig` を返すテスト用 ConfigStore（保存は破棄）。
+pub(crate) struct FixedConfigStore(pub(crate) crate::domain::config::AppConfig);
+
+impl crate::domain::config::ConfigStore for FixedConfigStore {
+    fn load(&self) -> crate::domain::config::AppConfig {
+        self.0.clone()
+    }
+    fn save(
+        &self,
+        _config: &crate::domain::config::AppConfig,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(())
+    }
+}
+
+pub(crate) fn mk_item(name: &str) -> FileItem {
+    FileItem::new(
+        name.to_string(),
+        PathBuf::from(format!("C:\\{}", name)),
+        FileType::File,
+        0,
+        None,
+        0,
+    )
+}
+
+/// active タブに観測可能な `MockListView` を差し込み、モデル項目を覗く Arc を返す。
+pub(crate) fn attach_mock_list_view(
+    state: &mut WindowState,
+) -> Arc<std::sync::Mutex<Vec<FileItem>>> {
+    let mock = MockListView::new();
+    let model_items = mock.model_items.clone();
+    state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    model_items
+}
+
+pub(crate) fn nav_commit(
+    path: &str,
+    fs: Arc<dyn crate::domain::FileSystem>,
+    kind: NavKind,
+) -> NavCommit {
+    NavCommit {
+        path: VirtualPath::from_physical(PathBuf::from(path)),
+        fs,
+        kind,
+        target_name: None,
+    }
+}

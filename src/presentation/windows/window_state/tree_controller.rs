@@ -1,5 +1,4 @@
 use super::WindowState;
-use super::pane_controller::PaneController;
 use super::tree_view_state::NodeHandle;
 use crate::application::job_manager::TreeExpansionProducer;
 use crate::domain::FileSystem;
@@ -10,6 +9,7 @@ use crate::domain::watcher::FsEvent;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::presentation::components::specs::TreeViewOperation;
+use crate::presentation::windows::window_state::DirectoryListingController;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
@@ -302,7 +302,7 @@ impl TreeController {
         }
         // #835: 展開する親フォルダーの per-folder「隠しファイル表示」を解決し、リストペインと同じ
         // 基準でツリーの隠しディレクトリを除外する。フォルダー個別 → グローバル既定 → false。
-        let show_hidden = PaneController::resolve_saved_show_hidden(
+        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(
             state,
             &VirtualPath::from_string(&path.to_string_lossy()),
         );
@@ -878,7 +878,7 @@ impl TreeController {
         // #835: 展開時（spawn_tree_expansion_job）と同じ per-folder「隠しファイル表示」で隠し
         // ディレクトリを除外する。トグル後の再読込（toggle_show_hidden → refresh_tree_path）で
         // 新しい設定が反映される。
-        let show_hidden = PaneController::resolve_saved_show_hidden(state, &vpath);
+        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(state, &vpath);
         let children: Vec<FileItem> =
             if let Ok(items) = crate::domain::file_system::collect_directory(fs.as_ref(), path) {
                 let mut dirs: Vec<_> = items

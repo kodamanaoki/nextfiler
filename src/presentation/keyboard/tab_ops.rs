@@ -1,5 +1,8 @@
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
+use crate::presentation::windows::window_state::{
+    DirWatcherController, NavigationController, RolesController,
+};
+use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
 
@@ -23,7 +26,7 @@ pub unsafe fn handle(
             .get_current_path()
             .clone();
         unsafe {
-            PaneController::open_path_in_new_tab(state, window, pane_idx, current_path, None);
+            NavigationController::open_path_in_new_tab(state, window, pane_idx, current_path, None);
         }
         return Some(LRESULT(0));
     }
@@ -51,7 +54,7 @@ pub unsafe fn handle(
 
         if success {
             if let Some(view_id) = removed_view_id {
-                PaneController::cleanup_roles_for_view(state, view_id);
+                RolesController::cleanup_roles_for_view(state, view_id);
             }
             if let Some(hwnd) = old_lv_handle {
                 unsafe {
@@ -63,9 +66,9 @@ pub unsafe fn handle(
             if let Some(lv) = &pane.active_tab().list_view {
                 lv.set_visible(true);
             }
-            let _ = PaneController::refresh_pane(state, pane_idx, None);
+            let _ = NavigationController::refresh_pane(state, pane_idx, None);
             // タブクローズでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
-            PaneController::reattach_watcher(state, window, pane_idx);
+            DirWatcherController::reattach_watcher(state, window, pane_idx);
             // タブクローズでアクティブタブの URL が変わるため、全 Panel へ通知する。
             PanelHost::url_changed(state, window);
             // Restore focus to the list view in the newly active tab
@@ -109,9 +112,9 @@ pub unsafe fn handle(
                 }
             }
 
-            let _ = PaneController::refresh_pane(state, pane_idx, None);
+            let _ = NavigationController::refresh_pane(state, pane_idx, None);
             // タブ切替でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
-            PaneController::reattach_watcher(state, window, pane_idx);
+            DirWatcherController::reattach_watcher(state, window, pane_idx);
             // タブ切替でアクティブタブの URL が変わるため、全 Panel へ通知する。
             PanelHost::url_changed(state, window);
             trigger_layout(window, state);

@@ -1,9 +1,9 @@
 use crate::domain::auth::ServiceType;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::AddressBarOperation;
+use crate::presentation::windows::window_state::NavigationController;
 use crate::presentation::windows::window_state::{
-    OmnibarController, WindowState, pane_controller::PaneController,
-    search_controller::SearchController,
+    OmnibarController, WindowState, search_controller::SearchController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -29,7 +29,7 @@ impl ControlEventHandler {
                 if state.ui.search_state.is_searching {
                     SearchController::end_search(state, window);
                 }
-                PaneController::navigate_to_path(
+                NavigationController::navigate_to_path(
                     state,
                     window,
                     active_idx,
@@ -159,7 +159,7 @@ impl ControlEventHandler {
                     if state.ui.search_state.is_searching {
                         SearchController::end_search(state, window);
                     }
-                    PaneController::navigate_to_path(state, window, active_idx, vpath, None);
+                    NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
                 }
                 return Some(LRESULT(0));
             }

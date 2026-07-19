@@ -1,0 +1,986 @@
+use super::WindowState;
+use super::{DirWatcherController, RolesController, StatusUiController};
+use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
+use crate::domain::FileItem;
+use crate::domain::config::ConfigStore;
+use crate::domain::error::AppError;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::specs::AddressBarOperation;
+use crate::presentation::panels::PanelHost;
+use windows::Win32::Foundation::HWND;
+
+pub struct DirectoryListingController;
+
+impl DirectoryListingController {
+    /// 一覧 `items` と表示対象パス `path` からリストモデルを構築する。検索結果（`search://`）
+    /// のときは検索起点 `base` の実体パスを `location_base` として渡し、モデル側で「場所」列
+    /// （#653）のテキストを計算させる。それ以外は通常の一覧モデル。ビュー（`ItemListView`）は
+    /// `set_model` 時に `ItemModel::has_location()` を見て場所列の有無を自動で切り替える。
+    ///
+    /// `saved_sort`（#478）はこのフォルダーの保存済みソート（フォルダー個別 → グローバル既定で
+    /// 解決済み）。`Some` かつハードコード既定（Name 昇順）と異なるときだけモデル生成直後に
+    /// [`set_sort`](ItemModel::set_sort) を適用する。`items` は列挙ワーカー／`sort_in_display_order`
+    /// により Name 昇順（表示順）で来るため、Name 昇順・`None` のときは再ソート不要でそのまま使う。
+    fn build_list_model(
+        items: Vec<FileItem>,
+        path: &VirtualPath,
+        saved_sort: Option<(SortRole, bool)>,
+    ) -> Box<dyn ItemModel> {
+        let location_base = path
+            .search_base()
+            .and_then(|base| base.as_physical_path())
+            .map(|p| p.to_path_buf());
+        let mut model = FileItemModel::with_location_base(items, location_base);
+        if let Some((role, descending)) = saved_sort {
+            // presorted は Name 昇順表示順。既定（Name 昇順）と一致するなら再ソート不要。
+            let is_default_order = role == SortRole::Name && !descending;
+            if !is_default_order {
+                model.set_sort(role, descending);
+            }
+        }
+        Box::new(model)
+    }
+
+    /// このフォルダー `path` の保存済みソートを解決する（#478）。フォルダー個別 → グローバル既定の
+    /// 順にフォールバックし、どちらにも無ければ（または `config_repository` 未設定なら）`None`。
+    fn resolve_saved_sort(state: &WindowState, path: &VirtualPath) -> Option<(SortRole, bool)> {
+        let repo = state.services.config_repository.as_ref()?;
+        DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), path)
+    }
+
+    /// `repo` から `path` の保存済みソートを解決する純粋ヘルパ（`state` を借用しないので、
+    /// pane を可変借用中の経路（`apply_items_to_pane`）から `config_repository` の Arc clone
+    /// 越しに呼べる）。
+    fn resolve_sort_from_repo(
+        repo: &dyn ConfigStore,
+        path: &VirtualPath,
+    ) -> Option<(SortRole, bool)> {
+        let config = repo.load();
+        let (role_str, descending) = config.resolved_sort(&path.to_canonical_url())?;
+        SortRole::from_config_str(&role_str).map(|role| (role, descending))
+    }
+
+    /// このフォルダー `path` の保存済み表示モード（詳細/グリッド）を解決する（#535）。フォルダー
+    /// 個別 → グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
+    /// 未設定なら）`None`（呼び出し側でハードコード既定＝詳細表示）。検索結果（`search://`）は一時
+    /// ビューのため保存対象外で、常に `None`（＝詳細）になる。
+    pub(crate) fn resolve_saved_view_mode(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Option<crate::presentation::itemviews::item_list_view::ViewMode> {
+        // 検索結果（`search://`）は一時ビューで保存対象外（`persist_view_mode_for_pane` も早期
+        // return する）。ここで `resolved_view_mode` を呼ぶと `view_defaults.view_mode = "grid"` が
+        // 設定されているときグローバル既定 Grid が返り、検索結果の「場所」列（#653）が消え、保存
+        // されない一時ビューにサムネイル生成ゲートまで有効化されてしまう。常に既定=詳細へ。
+        if path.search_base().is_some() {
+            return None;
+        }
+        let repo = state.services.config_repository.as_ref()?;
+        let config = repo.load();
+        let mode_str = config.resolved_view_mode(&path.to_canonical_url())?;
+        crate::presentation::itemviews::item_list_view::ViewMode::from_config_str(&mode_str)
+    }
+
+    /// このフォルダー `path` の保存済み「隠しファイル表示」を解決する（#835）。フォルダー個別 →
+    /// グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
+    /// 未設定なら）ハードコード既定＝非表示 `false`。`request_navigation` が列挙前にこれを
+    /// `NavigationRequest.show_hidden` へ載せ、`StreamingSink` が隠し項目を除外する。
+    /// フォルダーツリー側（`TreeController`）も同じ per-folder 値で隠しディレクトリを除外するため
+    /// `pub(crate)`。
+    pub(crate) fn resolve_saved_show_hidden(state: &WindowState, path: &VirtualPath) -> bool {
+        let Some(repo) = state.services.config_repository.as_ref() else {
+            return false;
+        };
+        let config = repo.load();
+        config
+            .resolved_show_hidden(&path.to_canonical_url())
+            .unwrap_or(false)
+    }
+
+    /// このフォルダー `path` の保存済み「表示する列（可視カラム）」を解決する（#836）。フォルダー
+    /// 個別 → グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
+    /// 未設定なら）ハードコード既定＝全基本列（Name/Size/Type/Modified）。保存文字列のうち未知の列名は
+    /// 読み飛ばす。結果が実質空（Name のみへ潰れる等）にならないよう、ビュー側 `set_visible_columns`
+    /// が Name 必須・正準順へ再正規化する。検索結果の「場所」列（#653）は別軸のため含めない。
+    pub(crate) fn resolve_saved_visible_columns(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Vec<crate::presentation::itemviews::layouter::Column> {
+        use crate::presentation::itemviews::layouter::Column;
+        let all = || vec![Column::Name, Column::Size, Column::Type, Column::Modified];
+        let Some(repo) = state.services.config_repository.as_ref() else {
+            return all();
+        };
+        let config = repo.load();
+        match config.resolved_visible_columns(&path.to_canonical_url()) {
+            Some(names) => {
+                let cols: Vec<Column> = names
+                    .iter()
+                    .filter_map(|s| Column::from_config_str(s))
+                    // 場所列（#653）は自動制御の別軸のため保存値にあっても無視する。
+                    .filter(|c| *c != Column::Location)
+                    .collect();
+                // 保存値が全て未知でひとつも残らなければ既定（全列）へ倒す。
+                if cols.is_empty() { all() } else { cols }
+            }
+            None => all(),
+        }
+    }
+
+    /// このフォルダー `path` の保存済み列幅（#834）を解決する。フォルダー個別 → グローバル既定の
+    /// 順に列単位フォールバックし、どちらにも無ければ（または `config_repository` 未設定なら）`None`
+    /// （呼び出し側でハードコード既定＝`build_metrics` の `COL_*_WIDTH`）。検索結果（`search://`）は
+    /// 一時ビューで保存対象外のため常に `None`。値は列 config キー → 96dpi 論理 px。
+    pub(crate) fn resolve_saved_column_widths(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Option<std::collections::BTreeMap<String, i32>> {
+        if path.search_base().is_some() {
+            return None;
+        }
+        let repo = state.services.config_repository.as_ref()?;
+        repo.load().resolved_column_widths(&path.to_canonical_url())
+    }
+
+    /// 確定した表示モードを、アクティブタブの現在フォルダーへ即保存する（#535・#478 と同じ即時保存
+    /// 方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが変わるため保存しない。
+    /// `config_repository` 未設定（テスト）なら no-op。`Tree` は写像を持たないため保存しない。
+    pub(crate) fn persist_view_mode_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        mode: crate::presentation::itemviews::item_list_view::ViewMode,
+    ) {
+        let Some(mode_str) = mode.as_config_str() else {
+            return;
+        };
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_view_mode(key, mode_str.to_string());
+        let _ = repo.save(&config);
+    }
+
+    /// 確定した「隠しファイル表示」を、アクティブタブの現在フォルダーへ即保存する（#835・#478/#535 と
+    /// 同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わり config を肥大させるため保存
+    /// しない。`config_repository` 未設定（テスト）なら no-op。
+    pub(crate) fn persist_show_hidden_for_pane(state: &WindowState, pane_index: usize, show: bool) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_show_hidden(key, show);
+        let _ = repo.save(&config);
+    }
+
+    /// 確定した「表示する列（可視カラム）」を、アクティブタブの現在フォルダーへ即保存する（#836・
+    /// #478/#535/#835 と同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わるため保存
+    /// しない。`config_repository` 未設定（テスト）なら no-op。`columns` は基本列の集合で、安定
+    /// 文字列（`Column::as_config_str`）に写して保存する。
+    pub(crate) fn persist_visible_columns_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        columns: &[crate::presentation::itemviews::layouter::Column],
+    ) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let names: Vec<String> = columns
+            .iter()
+            .map(|c| c.as_config_str().to_string())
+            .collect();
+        let mut config = repo.load();
+        config.set_folder_visible_columns(key, names);
+        let _ = repo.save(&config);
+    }
+
+    /// 確定したソートを、アクティブタブの現在フォルダーへ即保存する（#478・クラッシュ耐性のため
+    /// ピン留め等と同じ即時保存方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが
+    /// 変わり config を肥大させるため保存しない。`config_repository` 未設定（テスト）なら no-op。
+    pub(crate) fn persist_sort_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        role: SortRole,
+        descending: bool,
+    ) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        // 検索結果は一時ビューのため永続化しない。
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_sort(key, role.as_config_str().to_string(), descending);
+        let _ = repo.save(&config);
+    }
+
+    /// 確定した列幅を、アクティブタブの現在フォルダーへ即保存する（#834・#478/#535/#835 と同じ即時
+    /// 保存方針）。`widths` は列 config キー → 96dpi 論理 px。検索結果（`search://`）は毎検索でキーが
+    /// 変わり config を肥大させるため保存しない。`config_repository` 未設定（テスト）なら no-op。
+    /// `listview_notify_handler` が `ILVN_COLUMN_RESIZED` 受信時に呼ぶため `pub(crate)`。
+    pub(crate) fn persist_column_widths_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        widths: std::collections::BTreeMap<String, i32>,
+    ) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_column_widths(key, widths);
+        let _ = repo.save(&config);
+    }
+
+    /// ナビゲーション成功時に取得済みの items を使って描画する。
+    /// `refresh_pane` と異なり `list_current()` を呼ばないため二重取得を防ぐ。
+    pub fn apply_items_to_active_pane(
+        state: &mut WindowState,
+        items: Vec<crate::domain::FileItem>,
+        target_name: Option<&str>,
+    ) -> Result<(), windows::core::Error> {
+        DirectoryListingController::apply_items_to_pane(
+            state,
+            state.ui.pane_manager.active_pane_index,
+            items,
+            target_name,
+            false,
+        )
+    }
+
+    /// 指定ペインに取得済みの items を描画する（再取得なし）。
+    ///
+    /// `presorted` が真なら items は既に [`sort_in_display_order`] 済みとして再整列を省く
+    /// （#540 Phase 2b: 非同期列挙はワーカースレッドで整列済み）。偽なら従来どおりここで整列する
+    /// （同期初期表示など、未整列の入力経路）。
+    pub fn apply_items_to_pane(
+        state: &mut WindowState,
+        pane_index: usize,
+        mut items: Vec<crate::domain::FileItem>,
+        target_name: Option<&str>,
+        presorted: bool,
+    ) -> Result<(), windows::core::Error> {
+        // FileItemModel を表示順に正規化する（全モデル構築のチョークポイント）。ローカル列挙は
+        // FindFirstFileW 順（混在）のため、`..` 先頭・ディレクトリ優先・名前順へ整列し、差分挿入の
+        // 二分探索前提も満たす (#538)。非同期列挙はワーカー側で整列済み（`presorted`）なので、
+        // ここでは省いて UI スレッドのブロックを避ける。
+        if !presorted {
+            crate::application::item_model::sort_in_display_order(&mut items);
+        }
+        // #478: 保存済みソートの解決には config_repository（＝state 不変借用）が要るが、直後に
+        // pane を可変借用するため、Arc を先に clone して借用を切っておく（clone は refcount++ で安価）。
+        let config_repo = state.services.config_repository.clone();
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            let tab = pane.active_tab_mut();
+            // 新しいモデルで一覧を差し替えるので、進行中の背景ソートは陳腐化する（#540 経路B）。
+            // 世代を進めて完了通知を破棄させ、in_flight_sort もクリアする（ジョブは結果破棄で十分）。
+            tab.bump_sort_generation();
+            tab.in_flight_sort = None;
+            if let Some(lv) = &tab.list_view {
+                // Determine selection strategy
+                let strategy = if let Some(target) = target_name {
+                    if target.is_empty() {
+                        SelectionStrategy::Index(0)
+                    } else {
+                        SelectionStrategy::Name(target.to_string())
+                    }
+                } else if let Some(idx) = tab.temp_focused_index {
+                    SelectionStrategy::TempIndex(idx)
+                } else {
+                    SelectionStrategy::Restore(lv.get_selected_item_index())
+                };
+
+                // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。選択位置は
+                // モデルへ移す前の items から決め、複製せずそのまま渡す（旧 current_items への
+                // 二重保持・全件クローンを廃止）。
+                let index_to_select = strategy.determine_index(&items);
+                let is_empty = items.is_empty();
+
+                // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
+                // (#480)。列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
+                // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で実アイコンへ
+                // 差し替える（#477）。検索結果（`search://`）なら「場所」列（#653）を有効化する。
+                let current_path = tab.navigator.get_current_path().clone();
+                // #478: このフォルダーの保存済みソートを解決して初期適用する（無ければ Name 昇順）。
+                let saved_sort = config_repo.as_ref().and_then(|repo| {
+                    DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), &current_path)
+                });
+                lv.set_model(DirectoryListingController::build_list_model(
+                    items,
+                    &current_path,
+                    saved_sort,
+                ));
+
+                if !is_empty {
+                    lv.set_selected_item(index_to_select);
+                    lv.ensure_visible(index_to_select);
+                }
+
+                // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
+                DirectoryListingController::apply_cloud_section_icons(tab);
+
+                if let SelectionStrategy::TempIndex(_) = strategy {
+                    tab.temp_focused_index = None;
+                }
+
+                pane.update_active_tab_text();
+            }
+        }
+
+        if pane_index == state.ui.pane_manager.active_pane_index {
+            // モデル再構築後のフィルタモード処理（#644）。同一ディレクトリの refresh（ファイル操作
+            // 完了・監視）なら未フィルタの新モデルへ照合語を再適用して維持し、別ディレクトリへの
+            // ナビゲーションなら畳む。フィルタは現フォルダー内の transient な絞り込み（#642）。
+            crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
+                state,
+                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            );
+            StatusUiController::update_ui_state(state);
+            StatusUiController::update_status_bar(state);
+        }
+
+        // 可視範囲ロール解決（アイコン）に当タブの items を登録し、
+        // 現在の viewport で先頭の解決ジョブを投入する。タブが非アクティブで
+        // ListView が非表示でも、ViewportRange::default()（空）で set_items のみ行い、
+        // 後でアクティブ化したタイミングで実際の可視範囲が `update_viewport` 経由で投入される。
+        RolesController::seed_roles_updater_for_pane(state, pane_index);
+
+        Ok(())
+    }
+
+    /// クラウドセクション（`cloud://`, #656）の一覧に各サービスの SVG アイコンを適用する。
+    /// 疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと同じ SVG を
+    /// 行アイコンとして直接設定する（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。
+    fn apply_cloud_section_icons(tab: &crate::presentation::windows::window_state::tab::Tab) {
+        if !crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path()) {
+            return;
+        }
+        let Some(lv) = &tab.list_view else {
+            return;
+        };
+        let mut targets: Vec<(usize, u16)> = Vec::new();
+        lv.for_each_item(&mut |_i, stable_id, item| {
+            if let Some(res_id) =
+                crate::application::navigator::service_svg_id(&item.path.to_string_lossy())
+            {
+                targets.push((stable_id, res_id));
+            }
+        });
+        for (stable_id, res_id) in targets {
+            // 同一リソースはビュー内でキャッシュされ 1 回だけ登録される（成長しない）。
+            let icon = lv.custom_icon_from_svg(res_id);
+            if icon >= 0 {
+                lv.apply_resolved_icon(stable_id, icon);
+            }
+        }
+    }
+
+    /// `WM_APP_LIST_DIR_COMPLETE` を受けて、対象タブに列挙結果を反映する。
+    ///
+    /// `Tab.in_flight_listing == Some(job_id)` のタブを全ペイン/タブから特定し、
+    /// 一致が無ければ古い結果として破棄する (タブ削除済み・別ジョブで上書き・キャンセル後通知)。
+    /// 成功時のみ Navigator の状態をコミットし、active tab なら ListView を再描画する。
+    pub fn handle_list_dir_complete(
+        state: &mut WindowState,
+        window: HWND,
+        completion: crate::application::job_manager::ListDirCompletion,
+    ) {
+        let crate::application::job_manager::ListDirCompletion { job_id, result, .. } = completion;
+
+        // 全 pane/tab を走査し、in_flight_listing == Some(job_id) のタブを特定する。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| t.in_flight_listing == Some(job_id))
+                    .map(|ti| (pi, ti))
+            });
+        let Some((pane_idx, tab_idx)) = target else {
+            return;
+        };
+
+        // ストリーミング初回バッチで navigator を既に確定済みか (#557)。`streaming_listing`
+        // はアクティブ可視タブで初回バッチを描画したときのみ立つため、これが立っていれば
+        // `begin_navigation` も実行済み。クリア前に捕捉する。
+        let early_committed =
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing == Some(job_id);
+
+        // in_flight をクリアしてから結果処理へ進む。逐次表示の追跡もここで終える
+        // （成功時は apply_items_to_pane が全件で最終モデルを作り直す, #533）。
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].in_flight_listing = None;
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing = None;
+
+        let prepared = match result {
+            Ok(p) => p,
+            Err(AppError::OperationCancelled) => return,
+            Err(e) => {
+                // 列挙失敗が「表示中ローカルフォルダー自身の消失」由来なら、エラーダイアログを
+                // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
+                // しようとしたケース等。それ以外（権限・ネットワーク等で表示元は健在）は従来
+                // どおりエラー表示する。
+                if DirWatcherController::handle_self_deletion(state, window, pane_idx) {
+                    return;
+                }
+                let title = crate::fl!("error-title-default");
+                crate::presentation::error_notification::ErrorPresenter::notify(
+                    state.services.dialog_service.as_ref(),
+                    state.ui.toast_manager.as_mut(),
+                    Some(window),
+                    &title,
+                    &e,
+                );
+                return;
+            }
+        };
+
+        // 状態コミット (current_fs / current_path / history) と成功時後処理。
+        let target_name = prepared.target_name.clone();
+        let kind = prepared.kind;
+        let items = if early_committed {
+            // ストリーミング初回バッチで `begin_navigation` 済み。navigator 状態は確定パスで
+            // 確定済みのため再コミットせず（履歴の二重 push を避ける, #557）、最終ソート用の
+            // 全件 items だけ取り出す。
+            prepared.items
+        } else {
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .navigator
+                .commit_navigation(prepared)
+        };
+
+        let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
+        let is_active_tab_in_pane = tab_idx == active_tab_idx;
+        let is_active_pane = state.ui.pane_manager.active_pane_index == pane_idx;
+
+        if !is_active_tab_in_pane {
+            // 非アクティブタブ: 隠れた ListView のモデルだけ更新する（単一ソース化 #625）。
+            // items はワーカー側（list_for_request）で整列済みのため再整列は不要（#540 Phase 2b）。
+            // index アクセスの整合と差分挿入前提（表示順ソート済み）はそのまま保たれる (#538)。
+            // #478: 保存済みソートを解決してから tab を借用する（両方 state 不変借用で共存可）。
+            let current_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .navigator
+                .get_current_path()
+                .clone();
+            let saved_sort = DirectoryListingController::resolve_saved_sort(state, &current_path);
+            let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
+            if let Some(lv) = &tab.list_view {
+                // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
+                // navigator は確定パスを指す。
+                let model =
+                    DirectoryListingController::build_list_model(items, &current_path, saved_sort);
+                lv.set_model(model);
+                // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
+                DirectoryListingController::apply_cloud_section_icons(tab);
+            }
+            return;
+        }
+
+        // 描画 + UI 状態更新。items は list_for_request がワーカー側で整列済み（presorted=true）。
+        let _ = DirectoryListingController::apply_items_to_pane(
+            state,
+            pane_idx,
+            items,
+            target_name.as_deref(),
+            true,
+        );
+
+        use crate::application::navigator::NavKind;
+        use crate::presentation::windows::window_state::tree_controller::TreeController;
+
+        // 履歴登録 + SharePoint 登録は Push (新規ナビ) 時のみ。
+        // Back/Forward は既に履歴上にあり、Replace は同パスの再列挙。
+        if kind == NavKind::Push {
+            let (canonical, display, current_path) = {
+                let nav = &state.ui.pane_manager.panes[pane_idx].active_tab().navigator;
+                let p = nav.get_current_path();
+                // 履歴表示名: ホーム/セクション（#656）は固定ローカライズ名を使う。
+                (
+                    p.to_canonical_url(),
+                    crate::presentation::utils::display_path(p),
+                    p.clone(),
+                )
+            };
+            let _ = state
+                .services
+                .history_manager
+                .add_history(canonical.clone());
+            if let Some(ab) = &state.ui.ui_components.address_bar {
+                ab.add_history_display(&display, &canonical);
+            }
+            // SharePoint ナビ成功時: 登録フォルダーへ追加して永続化・ツリー site 追加。
+            if let VirtualPath::SharePoint { url } = &current_path {
+                let url_str = url.clone();
+                let already = state
+                    .services
+                    .registered_folder_manager
+                    .get()
+                    .iter()
+                    .any(|f| f.path == url_str);
+                if !already {
+                    state
+                        .services
+                        .registered_folder_manager
+                        .add(url_str.clone());
+                    if let Some(repo) = &state.services.config_repository {
+                        let mut config = repo.load();
+                        config.registered_folders =
+                            Some(state.services.registered_folder_manager.to_vec());
+                        let _ = repo.save(&config);
+                    }
+                    TreeController::add_sharepoint_site_to_tree(state, &url_str);
+                }
+            }
+        }
+
+        // active pane なら全 Panel へ URL 変更を通知する。差分判定により、パスが変わった
+        // (Push/Back/Forward) ときのみツリー同期等が走り、同パス再列挙 (Replace) では
+        // スキップされる（旧 `kind != Replace` ガードと等価）。
+        if is_active_pane {
+            PanelHost::url_changed(state, window);
+        }
+        // ナビ完了したペイン（アクティブタブ）の表示フォルダーへ監視を張り替える (#536)。
+        // 2ペイン時は非アクティブ側のナビでも各々のフォルダーを監視する。同一パス再列挙
+        // (Replace) では `reattach_watcher` 側で no-op になる。
+        DirWatcherController::reattach_watcher(state, window, pane_idx);
+        // 列挙中（in-flight）は `apply_fs_events` が差分適用を見送りイベントを watcher バッファに
+        // 残している。完了後の権威的モデルに対して保留分を反映する (#533 / PR #556 再レビュー P2)。
+        // 同一フォルダー refresh ではスキャン後に起きた変更（列挙済み項目の削除等）の取りこぼしを
+        // 防ぐ。別フォルダー遷移では直前の `reattach_watcher` が watcher ごと差し替えており、
+        // 旧フォルダーのイベントは既に破棄済みで、ここでは新 watcher の空イベントを drain するだけ。
+        DirWatcherController::apply_fs_events(state, pane_idx);
+        // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
+        if is_active_pane && kind != NavKind::Replace {
+            // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
+            // フォーカスをツリーに残してカーソル上下移動を継続できるようにする。それ以外
+            // （リストのダブルクリック・アドレスバー・Back/Forward 等）は従来どおりリストへ。
+            let keep_tree_focus = state.ui.layout_state.last_focused_pane
+                == crate::presentation::windows::window_state::FocusedPane::TreeView
+                && state.ui.layout_state.show_tree_view
+                && state.ui.tree_view_state.view.is_some();
+            if keep_tree_focus {
+                if let Some(tv) = &state.ui.tree_view_state.view {
+                    tv.set_focus();
+                }
+            } else if let Some(lv) = &state.ui.pane_manager.panes[pane_idx].active_tab().list_view {
+                lv.set_focus();
+            }
+        }
+    }
+
+    /// `WM_APP_LIST_DIR_PARTIAL` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。
+    ///
+    /// `job_id` で対象タブを照合し（complete と同一ロジック）、そのタブが**アクティブ可視タブ**
+    /// のときのみ描画する（非可視タブは完了時に一括反映）。初回バッチでモデルを到着順の新規
+    /// モデルへ差し替え（旧フォルダー表示をクリア）、以降は末尾へ append する。確定（最終ソート・
+    /// 履歴・監視・フォーカス）は `handle_list_dir_complete` 側で行う。
+    pub fn handle_list_dir_partial(
+        state: &mut WindowState,
+        partial: crate::application::job_manager::ListDirPartial,
+    ) {
+        let crate::application::job_manager::ListDirPartial {
+            job_id, items, nav, ..
+        } = partial;
+
+        // in_flight_listing == job_id のタブを特定。古い/キャンセル済みは破棄。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| t.in_flight_listing == Some(job_id))
+                    .map(|ti| (pi, ti))
+            });
+        let Some((pane_idx, tab_idx)) = target else {
+            return;
+        };
+
+        // アクティブ可視タブのみ逐次描画する（背景タブは完了時にモデルへ一括反映）。
+        if tab_idx != state.ui.pane_manager.panes[pane_idx].active_tab_index {
+            return;
+        }
+
+        let is_first =
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing != Some(job_id);
+
+        // #478/#535/#836: 初回バッチで新規モデルを作る前に、確定先フォルダーの保存済みソート・表示
+        // モード・可視カラム・列幅を解決する（pane を可変借用する前に state 不変借用で済ませる）。確定
+        // パスは nav（NavCommit）優先、refresh 系（nav=None）は現在パス。後続バッチは append のみで
+        // モデルを作らないため不要。表示モード・可視カラム・列幅を初回バッチで適用しないと、設定の異なる
+        // フォルダー間の移動で列挙完了（apply_items_to_pane→seed）まで旧フォルダーの構成のまま表示される
+        // （#535/#836 レビュー）。クラウドや大量項目では全列挙完了まで旧構成が長く残るため初回で揃える。
+        let (saved_sort, target_mode, target_columns, saved_widths) = if is_first {
+            let path_for_sort = match nav.as_ref() {
+                Some(commit) => commit.path.clone(),
+                None => state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                    .navigator
+                    .get_current_path()
+                    .clone(),
+            };
+            let sort = DirectoryListingController::resolve_saved_sort(state, &path_for_sort);
+            // 保存が無ければ既定＝詳細（List）。search:// は resolve 側で常に None＝詳細。
+            let mode = DirectoryListingController::resolve_saved_view_mode(state, &path_for_sort)
+                .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
+            // 保存が無ければ既定＝全列（#836）。
+            let columns =
+                DirectoryListingController::resolve_saved_visible_columns(state, &path_for_sort);
+            // #834: 保存済み列幅も初回バッチで適用し、列挙完了を待たず正しい列幅で描画を始める。
+            let widths =
+                DirectoryListingController::resolve_saved_column_widths(state, &path_for_sort);
+            (sort, Some(mode), Some(columns), widths)
+        } else {
+            (None, None, None, None)
+        };
+
+        let pane = &mut state.ui.pane_manager.panes[pane_idx];
+        let tab = &mut pane.tabs[tab_idx];
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+
+        if is_first {
+            // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する
+            // （単一ソース化 #625: 一覧の保持先はモデルのみ）。検索結果（`search://`）なら「場所」列
+            // （#653）を有効化する。確定パスは begin_navigation 前のため NavCommit から引く（navigator
+            // はまだ遷移元を指す, #557）。nav が無い refresh 系は現在パスへフォールバックする。
+            let model = match nav.as_ref() {
+                Some(commit) => {
+                    DirectoryListingController::build_list_model(items, &commit.path, saved_sort)
+                }
+                None => DirectoryListingController::build_list_model(
+                    items,
+                    tab.navigator.get_current_path(),
+                    saved_sort,
+                ),
+            };
+            lv.set_model(model);
+            // #535: 確定先フォルダーの保存済み表示モードを初回バッチで適用する（詳細⇄グリッド）。
+            // これで列挙完了を待たず正しい幾何で描画が始まる。gate は下でこのモードに合わせる。
+            if let Some(mode) = target_mode {
+                lv.set_view_mode(mode);
+            }
+            // #836: 確定先フォルダーの保存済み可視カラムを初回バッチで適用する（詳細モードのみ列構成へ
+            // 反映）。これで設定の異なるフォルダーへ移っても、列挙完了を待たず正しい列構成で描画が始まる。
+            if let Some(columns) = target_columns {
+                lv.set_visible_columns(Some(columns));
+            }
+            // #834: 保存済み列幅を初回バッチで適用する（可視カラム確定後・set_view_mode 後・List のみ
+            // 効果）。None は空マップ扱いで全列ハードコード既定へ戻す。
+            lv.apply_saved_column_widths(
+                saved_widths
+                    .as_ref()
+                    .unwrap_or(&std::collections::BTreeMap::new()),
+            );
+            tab.streaming_listing = Some(job_id);
+            // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
+            // 履歴）を遷移先へ確定する (#557)。これで列挙完了を待たずに新規作成・貼り付け等の
+            // 「現在ディレクトリ基準」操作が表示中フォルダーを対象にする。確定パスは列挙前に
+            // 正規化済みのため、完了時の commit_navigation と同一値になり二重 push しない。
+            if let Some(commit) = nav {
+                tab.navigator.begin_navigation(commit);
+            }
+        } else {
+            // 後続バッチ: 末尾へ追記する（モデルのみ, #625）。
+            lv.append_streaming_batch(items);
+        }
+
+        // ストリーミングでモデルが差し替わった/増えたので世代を進める（#540 経路B P1）。これにより
+        // partial 列挙中に開始した async ソートが完了時に陳腐化検出され、snapshot 後に到着した
+        // バッチを欠いた order の誤適用（後続行の脱落）を防ぐ。初回バッチは旧フォルダーの in-flight
+        // sort も破棄する。
+        tab.bump_sort_generation();
+        if is_first {
+            tab.in_flight_sort = None;
+        }
+
+        // #535: 初回バッチで適用した表示モードに合わせてサムネイル生成ゲートを更新する（tab の
+        // 可変借用を手放した後に roles_updater を可変借用する）。Grid のフォルダーだけ ON。これで
+        // 旧フォルダーの gate が残って詳細フォルダーへ不要なサムネイル投入が続くのを防ぐ。
+        if let Some(mode) = target_mode {
+            let view_id = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id;
+            let want_thumbnails =
+                mode == crate::presentation::itemviews::item_list_view::ViewMode::Grid;
+            state
+                .ui
+                .roles_updater
+                .set_thumbnails_enabled(view_id, want_thumbnails);
+        }
+
+        if pane_idx == state.ui.pane_manager.active_pane_index {
+            if is_first {
+                // ストリーミング初回バッチは apply_items_to_pane を経ないため、フィルタモードの
+                // 処理をここでも明示的に通す（#644）。別ディレクトリへのナビゲーションなら畳んで
+                // アドレスバーを新パスへ同期し、同一ディレクトリの refresh なら照合語を再適用する。
+                // フィルタ非アクティブ時のみ、早期確定したアドレスバー表示を遷移先へ同期する
+                // （入力中でも force=true で確実に更新, #557。背景ペインでは active 表示を乱さない）。
+                if crate::presentation::windows::window_state::OmnibarController::is_active(state) {
+                    crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
+                        state,
+                        windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                    );
+                } else {
+                    StatusUiController::refresh_address_drive_bar(state, true);
+                }
+            }
+            StatusUiController::update_status_bar(state);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SelectionStrategy {
+    Name(String),
+    TempIndex(i32),
+    Index(i32),
+    Restore(Option<i32>),
+}
+
+impl SelectionStrategy {
+    fn determine_index(&self, items: &[crate::domain::FileItem]) -> i32 {
+        if items.is_empty() {
+            return 0;
+        }
+
+        match self {
+            SelectionStrategy::Name(name) => {
+                if let Some(idx) = items.iter().position(|item| &item.name == name) {
+                    return idx as i32;
+                }
+                0 // Default to 0 if not found
+            }
+            SelectionStrategy::TempIndex(idx) | SelectionStrategy::Index(idx) => {
+                let idx = *idx;
+                let count = items.len() as i32;
+                if idx >= count {
+                    count - 1
+                } else if idx < 0 {
+                    0
+                } else {
+                    idx
+                }
+            }
+            SelectionStrategy::Restore(Some(idx)) => {
+                let idx = *idx;
+                if (idx as usize) < items.len() { idx } else { 0 }
+            }
+            SelectionStrategy::Restore(None) => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::job_manager::{JobId, ListDirCompletion, ListDirPartial};
+    use crate::application::navigator::{NavKind, PreparedListing};
+    use crate::presentation::windows::window_state::pane_test_support::{
+        FixedConfigStore, attach_mock_list_view, create_test_state, mk_item, nav_commit,
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn resolve_saved_view_mode_skips_search_even_with_global_default_grid() {
+        use crate::presentation::itemviews::item_list_view::ViewMode;
+        let mut state = create_test_state();
+        // グローバル既定を Grid にする（#535 レビュー: search:// にこれを適用してはならない）。
+        let config = crate::domain::config::AppConfig {
+            view_defaults: Some(crate::domain::config::ViewProperties {
+                view_mode: Some("grid".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+
+        // 通常フォルダーはグローバル既定 Grid を受ける。
+        let folder = VirtualPath::from_physical(PathBuf::from("C:\\pics"));
+        assert_eq!(
+            DirectoryListingController::resolve_saved_view_mode(&state, &folder),
+            Some(ViewMode::Grid)
+        );
+        // search:// は一時ビューのため既定 Grid を適用せず常に None（＝詳細・場所列/ゲートを乱さない）。
+        let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
+        assert!(
+            search.search_base().is_some(),
+            "search:// を構築できていること"
+        );
+        assert_eq!(
+            DirectoryListingController::resolve_saved_view_mode(&state, &search),
+            None
+        );
+    }
+
+    /// job_id が一致する初回バッチは navigator を早期確定し（`begin_navigation`）、
+    /// `streaming_listing` を立ててモデルを差し替える。照合の識別能（＝正常経路）を示す。
+    #[test]
+    fn handle_list_dir_partial_first_batch_early_commits() {
+        let mut state = create_test_state();
+        let model_items = attach_mock_list_view(&mut state);
+        let fs = state.services.file_system.clone();
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                nav: Some(nav_commit("C:\\target", fs, NavKind::Push)),
+            },
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        // 初回バッチ到着で navigator が遷移先へ早期確定している (#557)。
+        assert_eq!(
+            tab.navigator.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\target")
+        );
+        // streaming 追跡が当該 job で立つ。
+        assert_eq!(tab.streaming_listing, Some(job));
+        // モデルがバッチ内容へ差し替わっている。
+        let names: Vec<_> = model_items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, vec!["a.txt".to_string(), "b.txt".to_string()]);
+    }
+
+    /// 旧 job のバッチが新ナビゲーション開始後に遅延到着しても破棄され、navigator も
+    /// モデルも汚染されないこと（split-brain 回帰の中核）。
+    #[test]
+    fn handle_list_dir_partial_discards_stale_job() {
+        let mut state = create_test_state();
+        let model_items = attach_mock_list_view(&mut state);
+        let fs = state.services.file_system.clone();
+
+        // 現在は新ジョブ job_new を待っている状態（旧ジョブ job_old は差し替え済み）。
+        let job_old = JobId::from_raw(1);
+        let job_new = JobId::from_raw(2);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job_new);
+
+        let path_before = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+
+        // 旧ジョブ job_old のバッチが遅れて到着する。
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job_old,
+                pane_index: 0,
+                items: vec![mk_item("stale.txt")],
+                nav: Some(nav_commit("C:\\stale", fs, NavKind::Push)),
+            },
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        // navigator は旧パスへ早期確定していない（現在パス不変）。
+        assert_eq!(tab.navigator.get_current_path(), &path_before);
+        // streaming 追跡は立たない（旧ジョブは破棄された）。
+        assert_eq!(tab.streaming_listing, None);
+        // in_flight は新ジョブのまま。
+        assert_eq!(tab.in_flight_listing, Some(job_new));
+        // モデルへ stale 項目が入っていない。
+        assert!(model_items.lock().unwrap().is_empty());
+    }
+
+    /// 旧 job の完了通知が遅延到着しても破棄され、navigator が旧結果へコミットされないこと。
+    #[test]
+    fn handle_list_dir_complete_discards_stale_job() {
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let job_old = JobId::from_raw(1);
+        let job_new = JobId::from_raw(2);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job_new);
+
+        let path_before = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+
+        // 旧ジョブ job_old の完了結果（遷移先 C:\stale）が遅れて到着する。
+        let stale_path = VirtualPath::from_physical(PathBuf::from("C:\\stale"));
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job_old,
+                pane_index: 0,
+                path: stale_path.clone(),
+                result: Ok(PreparedListing {
+                    path: stale_path,
+                    fs,
+                    items: vec![mk_item("stale.txt")],
+                    kind: NavKind::Push,
+                    target_name: None,
+                }),
+            },
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        // 旧結果は破棄され、navigator は現在パスのまま・in_flight も新ジョブのまま。
+        assert_eq!(tab.navigator.get_current_path(), &path_before);
+        assert_eq!(tab.in_flight_listing, Some(job_new));
+    }
+}

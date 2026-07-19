@@ -1,5 +1,6 @@
 use crate::domain::auth::ServiceType;
 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
+use crate::presentation::windows::window_state::StatusUiController;
 use crate::presentation::windows::window_state::{
     WindowState, layout_controller::LayoutController,
 };
@@ -405,14 +406,14 @@ pub unsafe fn handle(
             // される（RegisterDeviceNotification 不要）。到着/取り外し完了のみを拾い、ツリーの
             // 「ドライブ」セクションとドライブバーを現在の list_drives() へ再同期する（#661）。
             // lparam のドライブレターは解釈せず list_drives() を真実に差分するため冪等・堅牢。
-            use crate::presentation::windows::window_state::{PaneController, TreeController};
+            use crate::presentation::windows::window_state::TreeController;
             let event = wparam.0 as u32;
             if (event == DBT_DEVICEARRIVAL || event == DBT_DEVICEREMOVECOMPLETE)
                 && !state_ptr.is_null()
             {
                 let state = unsafe { &mut *state_ptr };
                 TreeController::refresh_drives_section(state, hwnd);
-                PaneController::refresh_drive_bar_items(state);
+                StatusUiController::refresh_drive_bar_items(state);
                 Some(LRESULT(1))
             } else {
                 None

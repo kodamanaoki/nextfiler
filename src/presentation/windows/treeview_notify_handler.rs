@@ -18,9 +18,8 @@ use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
 };
 use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
-use crate::presentation::windows::window_state::{
-    PaneController, SearchController, TreeController, WindowState,
-};
+use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
+use crate::presentation::windows::window_state::{SearchController, TreeController, WindowState};
 use windows::Win32::Foundation::{LPARAM, LRESULT};
 use windows::Win32::UI::Controls::NMHDR;
 
@@ -47,7 +46,7 @@ pub unsafe fn handle(
         // ツリーの選択ノードへ変わるため、選択そのものが動いていなくてもボタン可否を
         // 計算し直す。選択変化の通知だけに頼ると、既に選択済みのノードへフォーカスを
         // 移しただけのときに可否が古いまま残る。
-        PaneController::update_command_states(state);
+        StatusUiController::update_command_states(state);
         Some(LRESULT(0))
     } else if code == ILVN_EXPAND_NEEDED {
         handle_expand_needed(state, window);
@@ -74,7 +73,7 @@ pub unsafe fn handle(
             && let Some(parent) = selected.parent()
         {
             let active_idx = state.ui.pane_manager.active_pane_index;
-            PaneController::navigate_to_path(
+            NavigationController::navigate_to_path(
                 state,
                 window,
                 active_idx,
@@ -178,7 +177,7 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
     if state.ui.search_state.is_searching {
         SearchController::end_search(state, window);
     }
-    PaneController::navigate_to_path(state, window, active_idx, vpath, None);
+    NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
 }
 
 /// 展開された未ロードノードの子を遅延 populate する。

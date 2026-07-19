@@ -18,15 +18,18 @@
 //! - `Escape` で各 `deactivate*`（パンくずモードへ戻る）。
 //!
 //! フィルタ/コマンド/検索モード中は現在パスの背景 refresh を抑止し、照合語が上書きされない
-//! ようにする（[`refresh_address_drive_bar`](super::PaneController::refresh_address_drive_bar) の
+//! ようにする（[`refresh_address_drive_bar`](super::StatusUiController::refresh_address_drive_bar) の
 //! [`OmnibarMode::allows_path_refresh`] ガード。[#531] と同型の再発防止）。
 //!
 //! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
 
-use super::{LayoutController, PaneController, WindowState};
+use super::{LayoutController, WindowState};
 use crate::presentation::components::command_catalog;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
+use crate::presentation::windows::window_state::{
+    NavigationController, RolesController, StatusUiController,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 pub struct OmnibarController;
@@ -73,7 +76,7 @@ impl OmnibarController {
 
         Self::set_mode(state, window, OmnibarMode::Edit);
         // 編集開始時点の現在パスを流し込む（mode==Edit は refresh のパス書き込みを許すモード）。
-        PaneController::refresh_address_drive_bar(state, true);
+        StatusUiController::refresh_address_drive_bar(state, true);
 
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_focus();
@@ -106,7 +109,7 @@ impl OmnibarController {
             return;
         };
         let idx = state.ui.pane_manager.active_pane_index;
-        PaneController::navigate_to_path(state, window, idx, target, None);
+        NavigationController::navigate_to_path(state, window, idx, target, None);
     }
     /// フィルタモードが有効か。
     pub fn is_active(state: &WindowState) -> bool {
@@ -159,8 +162,8 @@ impl OmnibarController {
         // 可視集合が変わったので、絞り込み後の表示リストでロール解決（アイコン）を張り直す。
         // 旧 viewport 前提のままだと、絞り込みで新たに可視化された項目のアイコンが解決されない（#642）。
         let idx = state.ui.pane_manager.active_pane_index;
-        PaneController::seed_roles_updater_for_pane(state, idx);
-        PaneController::update_status_bar(state);
+        RolesController::seed_roles_updater_for_pane(state, idx);
+        StatusUiController::update_status_bar(state);
     }
 
     /// フィルタモードを抜ける（パスモードへ戻る）。フィルタを解除し、Omnibar へ現在パスを
@@ -172,13 +175,13 @@ impl OmnibarController {
         }
         // 全件表示へ戻ったので、旧フィルタ表示リストで seed されたロール解決を全件で張り直す（#642）。
         let idx = state.ui.pane_manager.active_pane_index;
-        PaneController::seed_roles_updater_for_pane(state, idx);
+        RolesController::seed_roles_updater_for_pane(state, idx);
         // モードを戻してから Omnibar 表示を現在パスへ復元する（mode==Breadcrumb なので
         // refresh のパス上書きガードは効かない）。
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_filter_origin = None;
         Self::restore_path_mode(state);
-        PaneController::update_status_bar(state);
+        StatusUiController::update_status_bar(state);
     }
 
     /// 入力モードからパンくずモードへ戻るときの共通復帰処理。cue banner を消し、パンくず/
@@ -201,7 +204,7 @@ impl OmnibarController {
             ab.set_cue_banner(None);
         }
         // 可視は呼び出し元の set_mode が既に確定させている。
-        PaneController::refresh_address_drive_bar(state, true);
+        StatusUiController::refresh_address_drive_bar(state, true);
     }
 
     /// 編集モード中に COMBOBOX がフォーカスを失ったとき（#676）。
@@ -371,7 +374,7 @@ impl OmnibarController {
         // 先にモードを畳んでからナビゲートする（execute_selected_command と同方針）。
         Self::deactivate_search(state, window);
         if let Some(target) = target {
-            PaneController::navigate_to_path(state, window, idx, target, None);
+            NavigationController::navigate_to_path(state, window, idx, target, None);
         }
     }
 

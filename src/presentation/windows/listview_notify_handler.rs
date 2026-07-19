@@ -16,7 +16,10 @@ use crate::presentation::itemviews::item_list_view::{
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
+use crate::presentation::windows::window_state::{
+    DirectoryListingController, NavigationController, RolesController, StatusUiController,
+};
+use crate::presentation::windows::window_state::{SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::NMHDR;
 
@@ -50,15 +53,15 @@ pub unsafe fn handle(
 
     match code {
         ILVN_SCROLL_BEGIN => {
-            PaneController::pause_roles_for_active_tab(state, pane_index);
+            RolesController::pause_roles_for_active_tab(state, pane_index);
             Some(LRESULT(0))
         }
         ILVN_SCROLL_END => {
-            PaneController::resume_roles_for_active_tab(state, pane_index);
+            RolesController::resume_roles_for_active_tab(state, pane_index);
             Some(LRESULT(0))
         }
         ILVN_VIEWPORT_CHANGED => {
-            PaneController::update_roles_viewport_for_active_tab(state, pane_index);
+            RolesController::update_roles_viewport_for_active_tab(state, pane_index);
             Some(LRESULT(0))
         }
         ILVN_GOT_FOCUS => {
@@ -68,7 +71,7 @@ pub unsafe fn handle(
         ILVN_COMMAND_TARGET_CHANGED => {
             // 非アクティブペインの選択変化でも届くが、可否はアクティブペインだけを見て
             // 決まるため（`command_context`）、そのまま再計算して構わない。
-            PaneController::update_command_states(state);
+            StatusUiController::update_command_states(state);
             // 選択（フォーカス）が変わったので、表示中ならプレビューを追随させる（#795）。
             crate::presentation::windows::window_state::PreviewController::update_for_selection(
                 state, pane_index,
@@ -111,7 +114,7 @@ fn handle_column_resized(state: &mut WindowState, pane_index: usize) {
     }) else {
         return;
     };
-    PaneController::persist_column_widths_for_pane(state, pane_index, widths);
+    DirectoryListingController::persist_column_widths_for_pane(state, pane_index, widths);
 }
 
 /// この件数以上の一覧はソートを背景ジョブ化する（#540 Phase 2b 経路B）。これ未満は同期ソート
@@ -137,7 +140,7 @@ fn handle_header_click(state: &mut WindowState, pane_index: usize) {
 
     // 小さい一覧は同期ソートで即適用する（背景ジョブのオーバーヘッド・適用遅延を避ける）。
     if count < ASYNC_SORT_THRESHOLD {
-        PaneController::apply_sort_sync(state, pane_index, role, descending);
+        RolesController::apply_sort_sync(state, pane_index, role, descending);
         return;
     }
 
@@ -153,7 +156,7 @@ fn handle_header_click(state: &mut WindowState, pane_index: usize) {
         (prepared, state.services.job_manager.as_ref())
     else {
         // スナップショットを取れない（非フラット）／JobManager 不在なら同期へフォールバック。
-        PaneController::apply_sort_sync(state, pane_index, role, descending);
+        RolesController::apply_sort_sync(state, pane_index, role, descending);
         return;
     };
     // 進行中の旧ソートがあればキャンセルしてから新ジョブを投入する（再クリックの上書き）。
@@ -208,7 +211,7 @@ fn handle_got_focus(state: &mut WindowState, window: HWND, pane_index: usize, hw
 fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usize) {
     if state.ui.search_state.is_searching {
         SearchController::end_search(state, window);
-        PaneController::update_ui_state(state);
+        StatusUiController::update_ui_state(state);
     }
 
     state.ui.pane_manager.active_pane_index = pane_index;
@@ -228,7 +231,7 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
 
     match item.file_type {
         crate::domain::FileType::ParentDir => {
-            PaneController::navigate_go_up(state, window, active_idx);
+            NavigationController::navigate_go_up(state, window, active_idx);
         }
         crate::domain::FileType::Directory => {
             // OneDrive トップノードの合成リスティング（#608）。current が onedrive-root://
@@ -267,7 +270,7 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
             );
             if is_sharepoint_synthetic {
                 let target = VirtualPath::from_string(&item.path.to_string_lossy());
-                PaneController::navigate_to_path(
+                NavigationController::navigate_to_path(
                     state,
                     window,
                     active_idx,
@@ -314,7 +317,7 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                 current.child_for_listing_item(&item.path.to_string_lossy(), &item.name);
 
             // 描画・履歴登録・ツリー同期は handle_list_dir_complete に集約。
-            PaneController::navigate_to_path(
+            NavigationController::navigate_to_path(
                 state,
                 window,
                 active_idx,
@@ -330,7 +333,7 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                 .navigator
                 .get_current_path();
             let new_path = VirtualPath::enter_archive(current, item.path.clone());
-            PaneController::navigate_to_path(
+            NavigationController::navigate_to_path(
                 state,
                 window,
                 active_idx,
@@ -368,7 +371,7 @@ fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, i
         return;
     }
     let target = VirtualPath::from_string(item_path);
-    PaneController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
+    NavigationController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
 }
 
 /// クラウドセクション（`cloud://`）配下の項目ダブルクリック（#656）。
@@ -391,7 +394,7 @@ pub(crate) fn open_pinned_listing_item(state: &mut WindowState, window: HWND, it
     }
     let active_idx = state.ui.pane_manager.active_pane_index;
     let target = VirtualPath::from_string(item_path);
-    PaneController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
+    NavigationController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
 }
 
 fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item_path: &str) {
@@ -432,7 +435,7 @@ fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item
     if matches!(target, VirtualPath::Box { .. }) && confirm_box_login_if_needed(state, window) {
         return;
     }
-    PaneController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
+    NavigationController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
 }
 
 /// Backspace（`ILVN_BACKSPACE`）。ネイティブ ListView の `LVN_KEYDOWN`(VK_BACK) 相当。
@@ -446,12 +449,12 @@ fn handle_backspace(state: &mut WindowState, window: HWND, pane_index: usize) {
             KeyboardHandler::perform_search_and_jump(state, false);
         } else {
             SearchController::end_search(state, window);
-            PaneController::update_ui_state(state);
+            StatusUiController::update_ui_state(state);
         }
     } else {
         // Backspace - Go up
         // 元フォルダー名 (target_name) は prepare_go_up が自動設定する。
         // 描画・履歴登録・ツリー同期は handle_list_dir_complete で実行される。
-        PaneController::navigate_go_up(state, window, pane_index);
+        NavigationController::navigate_go_up(state, window, pane_index);
     }
 }
