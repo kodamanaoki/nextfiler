@@ -117,6 +117,36 @@ impl PaneController {
             .unwrap_or(false)
     }
 
+    /// このフォルダー `path` の保存済み「表示する列（可視カラム）」を解決する（#836）。フォルダー
+    /// 個別 → グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
+    /// 未設定なら）ハードコード既定＝全基本列（Name/Size/Type/Modified）。保存文字列のうち未知の列名は
+    /// 読み飛ばす。結果が実質空（Name のみへ潰れる等）にならないよう、ビュー側 `set_visible_columns`
+    /// が Name 必須・正準順へ再正規化する。検索結果の「場所」列（#653）は別軸のため含めない。
+    fn resolve_saved_visible_columns(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Vec<crate::presentation::itemviews::layouter::Column> {
+        use crate::presentation::itemviews::layouter::Column;
+        let all = || vec![Column::Name, Column::Size, Column::Type, Column::Modified];
+        let Some(repo) = state.services.config_repository.as_ref() else {
+            return all();
+        };
+        let config = repo.load();
+        match config.resolved_visible_columns(&path.to_canonical_url()) {
+            Some(names) => {
+                let cols: Vec<Column> = names
+                    .iter()
+                    .filter_map(|s| Column::from_config_str(s))
+                    // 場所列（#653）は自動制御の別軸のため保存値にあっても無視する。
+                    .filter(|c| *c != Column::Location)
+                    .collect();
+                // 保存値が全て未知でひとつも残らなければ既定（全列）へ倒す。
+                if cols.is_empty() { all() } else { cols }
+            }
+            None => all(),
+        }
+    }
+
     /// 確定した表示モードを、アクティブタブの現在フォルダーへ即保存する（#535・#478 と同じ即時保存
     /// 方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが変わるため保存しない。
     /// `config_repository` 未設定（テスト）なら no-op。`Tree` は写像を持たないため保存しない。
@@ -161,6 +191,35 @@ impl PaneController {
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_show_hidden(key, show);
+        let _ = repo.save(&config);
+    }
+
+    /// 確定した「表示する列（可視カラム）」を、アクティブタブの現在フォルダーへ即保存する（#836・
+    /// #478/#535/#835 と同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わるため保存
+    /// しない。`config_repository` 未設定（テスト）なら no-op。`columns` は基本列の集合で、安定
+    /// 文字列（`Column::as_config_str`）に写して保存する。
+    fn persist_visible_columns_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        columns: &[crate::presentation::itemviews::layouter::Column],
+    ) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let names: Vec<String> = columns
+            .iter()
+            .map(|c| c.as_config_str().to_string())
+            .collect();
+        let mut config = repo.load();
+        config.set_folder_visible_columns(key, names);
         let _ = repo.save(&config);
     }
 
@@ -428,18 +487,25 @@ impl PaneController {
     /// 当該ペインのアクティブタブの items を `roles_updater` に登録し、
     /// ListView の現在の可視範囲を反映してロール解決ジョブを投入する。
     pub(crate) fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
-        // #535: このフォルダーの保存済み表示モード（詳細/グリッド）を解決する。config 解決には
-        // state 不変借用が要るため、下の `pane` 借用より前に済ませる。保存が無ければ詳細（List）へ。
-        // 検索結果（search://）や config 未設定は None ＝ 詳細になる。
-        let target_mode = {
+        // #535/#836: このフォルダーの保存済み表示モード（詳細/グリッド）と可視カラムを解決する。
+        // config 解決には state 不変借用が要るため、下の `pane` 借用より前に済ませる。表示モードは
+        // 保存が無ければ詳細（List）へ、可視カラムは無ければ全列。検索結果（search://）や config
+        // 未設定は表示モード None ＝ 詳細・可視カラム既定＝全列になる。
+        let (target_mode, target_columns) = {
             let path = state
                 .ui
                 .pane_manager
                 .panes
                 .get(pane_index)
                 .map(|p| p.active_tab().navigator.get_current_path().clone());
-            path.and_then(|p| Self::resolve_saved_view_mode(state, &p))
-                .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List)
+            let mode = path
+                .as_ref()
+                .and_then(|p| Self::resolve_saved_view_mode(state, p))
+                .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
+            let columns = path
+                .as_ref()
+                .map(|p| Self::resolve_saved_visible_columns(state, p));
+            (mode, columns)
         };
 
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -465,6 +531,11 @@ impl PaneController {
             // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
             // 同一モードなら set_view_mode は no-op（スクロール・選択は保持）。
             lv.set_view_mode(target_mode);
+            // #836: 保存済みの可視カラムを適用する（詳細モードのみ列構成へ反映・Grid/Tree は記憶のみ）。
+            // 解決値は正準順・Name 必須へビュー側で正規化される。検索結果の場所列（#653）は別軸で維持。
+            if let Some(columns) = target_columns {
+                lv.set_visible_columns(Some(columns));
+            }
             lv.for_each_item(&mut |_i, stable_id, item| {
                 let path_str = item.path.to_string_lossy();
                 if is_cloud_section
@@ -857,6 +928,50 @@ impl PaneController {
             TreeController::reload_loaded_folder_node(state, &p);
         }
         next
+    }
+
+    /// アクティブペインの詳細表示で、指定した列 `column` の表示/非表示をトグルする（#836）。現在の
+    /// 可視カラム集合をビューから取り、`column` を反転（含めば外し・無ければ加える）してビューへ即
+    /// 適用し、このフォルダーの `ViewProperties.visible_columns`（#478 経路）へ永続化する。次回この
+    /// フォルダーを開くと `seed_roles_updater_for_pane` が `resolve_saved_visible_columns` で復元する。
+    ///
+    /// 列構成のみ変わり項目集合は不変のため再列挙は不要（ビューが既存の `ItemRoles` から再描画する）。
+    /// Name 列は必須のためトグル対象外（呼ばれても no-op）。List モード以外（Tree/Grid）や list_view
+    /// 不在時も no-op。`search://`（検索結果）は `persist_*` が保存しないため一時的な切替に留まる。
+    pub fn toggle_column(
+        state: &mut WindowState,
+        column: crate::presentation::itemviews::layouter::Column,
+    ) {
+        use crate::presentation::itemviews::item_list_view::ViewMode;
+        use crate::presentation::itemviews::layouter::Column;
+        // Name は必須（列ゼロを防ぐ）。トグル対象外。
+        if column == Column::Name {
+            return;
+        }
+        let pane_index = state.ui.pane_manager.active_pane_index;
+        // ビューから現在の可視集合を取り、トグルして適用。適用後の正規化済み集合を保存に使う
+        // （ビューの実表示と config を一致させる）。
+        let normalized = {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return;
+            };
+            let Some(lv) = pane.active_tab().list_view.as_ref() else {
+                return;
+            };
+            // 列を持つのは詳細（List）モードのみ。Tree/Grid では列トグルの意味が無い。
+            if lv.view_mode() != Some(ViewMode::List) {
+                return;
+            }
+            let mut cols = lv.visible_columns();
+            if let Some(pos) = cols.iter().position(|c| *c == column) {
+                cols.remove(pos);
+            } else {
+                cols.push(column);
+            }
+            lv.set_visible_columns(Some(cols));
+            lv.visible_columns()
+        };
+        Self::persist_visible_columns_for_pane(state, pane_index, &normalized);
     }
 
     /// ListView スクロール開始: 新規ロール解決投入を止める。

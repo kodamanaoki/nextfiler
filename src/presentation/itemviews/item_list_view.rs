@@ -115,6 +115,11 @@ const COL_MODIFIED_WIDTH: i32 = 152;
 /// 検索結果の「場所」列（#653）の幅（96 DPI 基準）。相対パスは名前より長くなりがちなため広め。
 const COL_LOCATION_WIDTH: i32 = 260;
 
+/// details モードでユーザーがトグルできる基本列の**正準順**（#836）。列の表示/非表示を
+/// 切り替えても列位置がこの順で安定する（Explorer と同じ挙動）。Name は先頭・必須。
+/// 検索結果の「場所」列（#653）はこの集合とは別軸（自動増減）のため含めない。
+const BASE_COLUMNS: [Column; 4] = [Column::Name, Column::Size, Column::Type, Column::Modified];
+
 // ---- グリッド（大アイコン）表示のセル寸法（96 DPI 基準, #535）----
 /// グリッド 1 セルのサムネイル/大アイコン枠の一辺。#534 の生成要求サイズ
 /// （[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE) = 96）
@@ -451,6 +456,12 @@ struct ViewState {
     /// 検索結果の「場所」列（#653）を表示中か。List モードでのみ意味を持つ。`set_model` が
     /// `ItemModel::has_location()` を見て切り替え、`apply_theme`（DPI/テーマ再適用）でも保持する。
     show_location: bool,
+    /// ユーザーが選んだ「表示する列（可視カラム）」の基本集合（#836）。`None` は既定＝基本 4 列
+    /// （Name/Size/Type/Modified）を全表示。`Some` は表示する列の集合で、Name は必須のため常に
+    /// 含む。検索結果の「場所」列（[`show_location`](Self::show_location)）はこの集合とは独立の
+    /// 別軸（検索時に自動増減）で、ここには含めない。列順は常に正準順（Name→Size→Type→Modified）で
+    /// 安定させるため、[`build_metrics`] が正準順で走査して取捨する。
+    visible_columns: Option<Vec<Column>>,
     /// ツリーモードで展開され子取得待ちのノードハンドル（[`ItemModel::pending_load`] 由来）。
     /// 親が `ILVN_EXPAND_NEEDED` を受けて [`ItemListView::take_pending_expand`] で取り出す。
     pending_expand: Option<usize>,
@@ -548,32 +559,48 @@ impl ViewState {
     }
 }
 
-/// 指定 DPI に合わせた details 列定義を作る。`show_location` が真のとき、末尾に検索結果用の
-/// 「場所」列（#653）を加える。
-fn build_metrics(dpi: u32, show_location: bool) -> LayoutMetrics {
+/// 基本列（Name/Size/Type/Modified）1 列の `ColumnSpec`（スケール後幅）を作る（#836）。
+/// `Location` はここでは扱わない（呼び出し側が別途 append する）。
+fn base_column_spec(column: Column, dpi: u32) -> ColumnSpec {
     let scale = |v: i32| v * dpi as i32 / 96;
-    let mut columns = vec![
-        ColumnSpec {
-            column: Column::Name,
-            width: scale(COL_NAME_WIDTH),
-            right_aligned: false,
-        },
-        ColumnSpec {
-            column: Column::Size,
-            width: scale(COL_SIZE_WIDTH),
-            right_aligned: true,
-        },
-        ColumnSpec {
-            column: Column::Type,
-            width: scale(COL_TYPE_WIDTH),
-            right_aligned: false,
-        },
-        ColumnSpec {
-            column: Column::Modified,
-            width: scale(COL_MODIFIED_WIDTH),
-            right_aligned: false,
-        },
-    ];
+    let (width, right_aligned) = match column {
+        Column::Name => (COL_NAME_WIDTH, false),
+        Column::Size => (COL_SIZE_WIDTH, true),
+        Column::Type => (COL_TYPE_WIDTH, false),
+        Column::Modified => (COL_MODIFIED_WIDTH, false),
+        // 場所列は基本列ではないが、フォールバックとして扱えるようにしておく。
+        Column::Location => (COL_LOCATION_WIDTH, false),
+    };
+    ColumnSpec {
+        column,
+        width: scale(width),
+        right_aligned,
+    }
+}
+
+/// 可視カラム集合を正準順・重複排除・Name 必須で正規化する（#836）。`None`（既定＝全列）は
+/// [`BASE_COLUMNS`] をそのまま返す。`Location` はユーザー可視カラム集合の対象外のため除外する。
+/// 結果は必ず先頭が `Name` で、正準順（Name→Size→Type→Modified）に並ぶ。
+fn normalize_visible_columns(visible: Option<&[Column]>) -> Vec<Column> {
+    let Some(set) = visible else {
+        return BASE_COLUMNS.to_vec();
+    };
+    // 正準順で走査し、集合に含まれる基本列だけを拾う（順序を安定させる）。Name は必須。
+    BASE_COLUMNS
+        .into_iter()
+        .filter(|c| *c == Column::Name || set.contains(c))
+        .collect()
+}
+
+/// 指定 DPI に合わせた details 列定義を作る。`visible` はユーザーが選んだ基本列の可視集合
+/// （#836・`None` は全基本列）。`show_location` が真のとき、末尾に検索結果用の「場所」列
+/// （#653）を加える（可視集合とは独立の別軸）。
+fn build_metrics(dpi: u32, show_location: bool, visible: Option<&[Column]>) -> LayoutMetrics {
+    let scale = |v: i32| v * dpi as i32 / 96;
+    let mut columns: Vec<ColumnSpec> = normalize_visible_columns(visible)
+        .into_iter()
+        .map(|c| base_column_spec(c, dpi))
+        .collect();
     if show_location {
         columns.push(ColumnSpec {
             column: Column::Location,
@@ -628,10 +655,16 @@ fn grid_metrics(dpi: u32) -> GridMetrics {
 }
 
 /// モードに応じた列定義を作る。`show_location` は List モードで検索結果の「場所」列（#653）を
-/// 出すかどうか。Tree/Grid モードでは無視する（ヘッダー無し）。
-fn build_metrics_for(mode: ViewMode, dpi: u32, show_location: bool) -> LayoutMetrics {
+/// 出すかどうか。`visible` は List モードでユーザーが選んだ基本列の可視集合（#836・`None` は全列）。
+/// Tree/Grid モードでは列を持たないため両者とも無視する（ヘッダー無し）。
+fn build_metrics_for(
+    mode: ViewMode,
+    dpi: u32,
+    show_location: bool,
+    visible: Option<&[Column]>,
+) -> LayoutMetrics {
     match mode {
-        ViewMode::List => build_metrics(dpi, show_location),
+        ViewMode::List => build_metrics(dpi, show_location, visible),
         ViewMode::Tree => build_tree_metrics(dpi),
         ViewMode::Grid => build_grid_metrics(dpi),
     }
@@ -732,8 +765,9 @@ impl ItemListView {
 
         let dpi = current_dpi(parent);
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
-        // 生成時は通常一覧（場所列なし）。検索結果表示は set_model が has_location で切り替える。
-        let metrics = build_metrics_for(mode, dpi, false);
+        // 生成時は通常一覧（場所列なし・可視カラム既定＝全列）。検索結果表示は set_model が
+        // has_location で切り替え、可視カラムは seed_roles_updater_for_pane が復元する（#836）。
+        let metrics = build_metrics_for(mode, dpi, false, None);
         let headers = metrics
             .columns
             .iter()
@@ -760,6 +794,7 @@ impl ItemListView {
             scrolling: false,
             mode,
             show_location: false,
+            visible_columns: None,
             pending_expand: None,
             last_selected_node: None,
             pending_expansion_changed: false,
@@ -835,7 +870,12 @@ impl ItemListView {
         let want_location = state.mode == ViewMode::List && model.has_location();
         if want_location != state.show_location {
             state.show_location = want_location;
-            let metrics = build_metrics_for(state.mode, state.dpi, want_location);
+            let metrics = build_metrics_for(
+                state.mode,
+                state.dpi,
+                want_location,
+                state.visible_columns.as_deref(),
+            );
             state.headers = metrics
                 .columns
                 .iter()
@@ -913,7 +953,12 @@ impl ItemListView {
         // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
         // 検索結果の「場所」列（#653）の有無は現在の表示状態を維持する。
         let count = state.model.as_ref().map_or(0, |m| m.count());
-        let metrics = build_metrics_for(state.mode, dpi, state.show_location);
+        let metrics = build_metrics_for(
+            state.mode,
+            dpi,
+            state.show_location,
+            state.visible_columns.as_deref(),
+        );
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
@@ -971,7 +1016,12 @@ impl ItemListView {
         state.show_location = want_location;
 
         let count = state.model.as_deref().map_or(0, |m| m.count());
-        let metrics = build_metrics_for(mode, state.dpi, want_location);
+        let metrics = build_metrics_for(
+            mode,
+            state.dpi,
+            want_location,
+            state.visible_columns.as_deref(),
+        );
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
@@ -1737,8 +1787,13 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // 検索結果の「場所」列（#653）の有無は現在の表示状態を維持する。
-        let metrics = build_metrics_for(state.mode, state.dpi, state.show_location);
+        // 検索結果の「場所」列（#653）の有無・可視カラム（#836）は現在の表示状態を維持する。
+        let metrics = build_metrics_for(
+            state.mode,
+            state.dpi,
+            state.show_location,
+            state.visible_columns.as_deref(),
+        );
         state.headers = metrics
             .columns
             .iter()
@@ -1749,6 +1804,77 @@ impl ItemListView {
         sync_tree_column_width(state);
         update_scrollbar(self.handle, state);
         self.invalidate();
+    }
+
+    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`columns` は基本列
+    /// （Name/Size/Type/Modified）の集合で、`None` は既定＝全列表示へ戻す。Name は必須のため
+    /// 内部で必ず含められ、列順は正準順（Name→Size→Type→Modified）に正規化される。検索結果の
+    /// 「場所」列（#653）は別軸のため本設定では制御しない（現在の表示状態を維持して末尾に付く）。
+    ///
+    /// 列構成のみ変え、件数・スクロール量・選択・モデルは保持する（再列挙は不要。既存の
+    /// `ItemRoles` から各セルテキストを引くだけ）。List モード以外では可視集合を記憶するのみで
+    /// 現在の列（ツリー=名前1列 / グリッド=列無し）は変えない。
+    pub fn set_visible_columns(&self, columns: Option<Vec<Column>>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // 記憶は正準順・Name 必須で正規化する。既定（全列）は `None` として保持し、TOML/メニューの
+        // 表現とも一致させる。
+        state.visible_columns = columns.map(|cols| normalize_visible_columns(Some(&cols)));
+        // 列を持つのは List モードのみ。Tree/Grid は列構成を変えず記憶だけ更新する。
+        if state.mode != ViewMode::List {
+            return;
+        }
+        let metrics = build_metrics_for(
+            state.mode,
+            state.dpi,
+            state.show_location,
+            state.visible_columns.as_deref(),
+        );
+        state.headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        state.layouter.set_columns(metrics.columns.clone());
+        state.metrics = metrics;
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定（未設定）は全基本列
+    /// （Name/Size/Type/Modified）。検索結果の「場所」列（#653）は別軸のため含めない。列選択メニューの
+    /// チェック状態や、トグルの基準集合として親（`PaneController`）が使う。
+    pub fn visible_columns(&self) -> Vec<Column> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return BASE_COLUMNS.to_vec();
+        };
+        normalize_visible_columns(state.visible_columns.as_deref())
+    }
+
+    /// スクリーン座標 `(screen_x, screen_y)` が List モードの列ヘッダー帯の内側かを返す（#836）。
+    /// 列選択メニュー（ヘッダー右クリック）を出すべきかの判定に親（`WM_CONTEXTMENU`）が使う。
+    /// Tree/Grid モード（ヘッダー無し）や範囲外は `false`。
+    pub fn point_in_header(&self, screen_x: i32, screen_y: i32) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        if state.mode != ViewMode::List {
+            return false;
+        }
+        let header_h = state.metrics.header_height;
+        if header_h <= 0 {
+            return false;
+        }
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        // スクリーン→クライアント変換。失敗（ウィンドウ無効等）は帯外扱い。
+        if unsafe { ScreenToClient(self.handle, &mut pt) }.0 == 0 {
+            return false;
+        }
+        pt.y >= 0 && pt.y < header_h && pt.x >= 0 && pt.x < state.layouter.total_columns_width()
     }
 
     /// 列ヘッダーのラベルだけを現在のロケールで作り直して再描画する。
@@ -2108,6 +2234,15 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn set_view_mode(&self, mode: ViewMode) {
         self.set_view_mode(mode)
+    }
+    fn set_visible_columns(&self, columns: Option<Vec<Column>>) {
+        self.set_visible_columns(columns)
+    }
+    fn visible_columns(&self) -> Vec<Column> {
+        self.visible_columns()
+    }
+    fn point_in_header(&self, screen_x: i32, screen_y: i32) -> bool {
+        self.point_in_header(screen_x, screen_y)
     }
     fn get_selected_item_index(&self) -> Option<i32> {
         self.selected_index().map(|i| i as i32)
@@ -3241,20 +3376,20 @@ mod tests {
 
     #[test]
     fn metrics_scale_with_dpi() {
-        let m96 = build_metrics(96, false);
+        let m96 = build_metrics(96, false, None);
         assert_eq!(m96.row_height, ROW_HEIGHT);
         assert_eq!(m96.header_height, HEADER_HEIGHT);
         assert_eq!(m96.columns.len(), 4);
         assert_eq!(m96.columns[0].width, COL_NAME_WIDTH);
 
-        let m144 = build_metrics(144, false); // 150%
+        let m144 = build_metrics(144, false, None); // 150%
         assert_eq!(m144.row_height, ROW_HEIGHT * 144 / 96);
         assert_eq!(m144.columns[0].width, COL_NAME_WIDTH * 144 / 96);
     }
 
     #[test]
     fn size_column_is_right_aligned() {
-        let m = build_metrics(96, false);
+        let m = build_metrics(96, false, None);
         assert_eq!(m.columns[0].column, Column::Name);
         assert!(!m.columns[0].right_aligned);
         assert_eq!(m.columns[1].column, Column::Size);
@@ -3275,11 +3410,13 @@ mod tests {
     #[test]
     fn build_metrics_for_selects_mode() {
         assert_eq!(
-            build_metrics_for(ViewMode::List, 96, false).columns.len(),
+            build_metrics_for(ViewMode::List, 96, false, None)
+                .columns
+                .len(),
             4
         );
         assert_eq!(
-            build_metrics_for(ViewMode::Tree, 96, false).header_height,
+            build_metrics_for(ViewMode::Tree, 96, false, None).header_height,
             0
         );
     }
@@ -3287,13 +3424,59 @@ mod tests {
     #[test]
     fn build_metrics_appends_location_column_when_requested() {
         // 検索結果表示（#653）: 場所列を末尾（更新日時の後）に追加する。
-        let m = build_metrics(96, true);
+        let m = build_metrics(96, true, None);
         assert_eq!(m.columns.len(), 5);
         assert_eq!(m.columns[3].column, Column::Modified);
         assert_eq!(m.columns[4].column, Column::Location);
         assert!(!m.columns[4].right_aligned);
         // 場所列なしは従来どおり 4 列。
-        assert_eq!(build_metrics(96, false).columns.len(), 4);
+        assert_eq!(build_metrics(96, false, None).columns.len(), 4);
+    }
+
+    #[test]
+    fn build_metrics_filters_to_visible_columns() {
+        // #836: 可視集合で基本列を取捨する。Name/Modified のみ指定 → 正準順で 2 列。
+        let m = build_metrics(96, false, Some(&[Column::Modified, Column::Name]));
+        assert_eq!(m.columns.len(), 2);
+        assert_eq!(m.columns[0].column, Column::Name, "Name は先頭・正準順");
+        assert_eq!(m.columns[1].column, Column::Modified);
+    }
+
+    #[test]
+    fn build_metrics_forces_name_column_even_if_omitted() {
+        // Name を含まない集合でも Name は必須で残る（列ゼロを防ぐ）。
+        let m = build_metrics(96, false, Some(&[Column::Size]));
+        assert_eq!(m.columns[0].column, Column::Name);
+        assert_eq!(m.columns[1].column, Column::Size);
+        assert_eq!(m.columns.len(), 2);
+        // 空集合でも最低 Name 1 列。
+        let empty = build_metrics(96, false, Some(&[]));
+        assert_eq!(empty.columns.len(), 1);
+        assert_eq!(empty.columns[0].column, Column::Name);
+    }
+
+    #[test]
+    fn build_metrics_visible_columns_keeps_location_when_searching() {
+        // 可視集合（Name のみ）でも検索の場所列（#653）は別軸として末尾に付く。
+        let m = build_metrics(96, true, Some(&[Column::Name]));
+        assert_eq!(m.columns.len(), 2);
+        assert_eq!(m.columns[0].column, Column::Name);
+        assert_eq!(m.columns[1].column, Column::Location);
+    }
+
+    #[test]
+    fn normalize_visible_columns_dedups_and_orders() {
+        // 重複除去・正準順・Location 除外・Name 必須。
+        assert_eq!(normalize_visible_columns(None), BASE_COLUMNS.to_vec());
+        assert_eq!(
+            normalize_visible_columns(Some(&[
+                Column::Modified,
+                Column::Modified,
+                Column::Name,
+                Column::Location,
+            ])),
+            vec![Column::Name, Column::Modified],
+        );
     }
 
     #[test]

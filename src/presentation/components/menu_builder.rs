@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateMenu, CreatePopupMenu, HMENU, MENU_ITEM_FLAGS, MF_DISABLED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
+    AppendMenuW, CreateMenu, CreatePopupMenu, HMENU, MENU_ITEM_FLAGS, MF_CHECKED, MF_DISABLED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
 };
 use windows::core::PCWSTR;
 
@@ -27,6 +27,29 @@ impl MenuBuilder {
             let _ = AppendMenuW(
                 self.h_menu,
                 MENU_ITEM_FLAGS(MF_STRING.0),
+                id,
+                PCWSTR(wide_str.as_ptr()),
+            );
+        }
+        self
+    }
+
+    /// チェック可能な項目を追加する（#836 の列表示トグル等）。`checked` が真なら先頭にチェック
+    /// マークを付ける。`enabled` が偽なら灰色表示・選択不可にする（必須項目を「チェック済だが
+    /// 外せない」状態で見せる用途）。
+    pub fn add_check_item(self, id: usize, text: &str, checked: bool, enabled: bool) -> Self {
+        let wide_str = windows::core::HSTRING::from(text);
+        let mut flags = MF_STRING.0;
+        if checked {
+            flags |= MF_CHECKED.0;
+        }
+        if !enabled {
+            flags |= MF_GRAYED.0 | MF_DISABLED.0;
+        }
+        unsafe {
+            let _ = AppendMenuW(
+                self.h_menu,
+                MENU_ITEM_FLAGS(flags),
                 id,
                 PCWSTR(wide_str.as_ptr()),
             );

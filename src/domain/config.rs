@@ -306,6 +306,32 @@ impl AppConfig {
             .or_default();
         entry.show_hidden = Some(show);
     }
+
+    /// 表示する列（可視カラム）を階層フォールバックで解決する（#836）: フォルダー個別 →
+    /// グローバル既定。どちらにも `visible_columns` が無ければ `None`（呼び出し側でハードコード
+    /// 既定＝全列表示を使う）。
+    ///
+    /// 返す列名は文字列（"name" / "size" / "type" / "modified"）。呼び出し側（presentation 層）で
+    /// `Column::from_config_str` により enum へ変換する。
+    pub fn resolved_visible_columns(&self, canonical_url: &str) -> Option<Vec<String>> {
+        let folder = self.folder_view(canonical_url);
+        let defaults = self.view_defaults.as_ref();
+        folder
+            .and_then(|p| p.visible_columns.clone())
+            .or_else(|| defaults.and_then(|p| p.visible_columns.clone()))
+    }
+
+    /// `canonical_url` のフォルダー個別ビュー設定へ表示する列（`columns`）を upsert する（#836）。
+    /// 既存エントリがあれば `visible_columns` のみ更新し、他フィールド（ソート・view_mode 等）は
+    /// 保持する。無ければ新規エントリを追加する。
+    pub fn set_folder_visible_columns(&mut self, canonical_url: String, columns: Vec<String>) {
+        let entry = self
+            .folder_views
+            .get_or_insert_with(BTreeMap::new)
+            .entry(canonical_url)
+            .or_default();
+        entry.visible_columns = Some(columns);
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1107,6 +1133,82 @@ label = "旧ラベル"
         let mut config = AppConfig::default();
         config.set_folder_show_hidden("C:\\new".to_string(), true);
         assert_eq!(config.resolved_show_hidden("C:\\new"), Some(true));
+    }
+
+    #[test]
+    fn test_resolved_visible_columns_folder_over_defaults() {
+        // フォルダー個別がグローバル既定より優先される（#836）。
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    visible_columns: Some(vec!["name".to_string(), "size".to_string()]),
+                    ..Default::default()
+                },
+            )])),
+            view_defaults: Some(ViewProperties {
+                visible_columns: Some(vec!["name".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_visible_columns("C:\\pics"),
+            Some(vec!["name".to_string(), "size".to_string()]),
+        );
+        // 未登録フォルダーはグローバル既定へフォールバック。
+        assert_eq!(
+            config.resolved_visible_columns("C:\\other"),
+            Some(vec!["name".to_string()]),
+        );
+    }
+
+    #[test]
+    fn test_resolved_visible_columns_none_when_unset() {
+        // どこにも指定が無ければ None（呼び出し側でハードコード既定＝全列）。
+        let config = AppConfig::default();
+        assert_eq!(config.resolved_visible_columns("C:\\any"), None);
+    }
+
+    #[test]
+    fn test_set_folder_visible_columns_upsert_preserves_other_fields() {
+        // visible_columns の保存は既存のソート・view_mode を保持する（#836 ⇄ #478/#535 の共存）。
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("name".to_string()),
+                    sort_descending: Some(false),
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.set_folder_visible_columns(
+            "C:\\pics".to_string(),
+            vec!["name".to_string(), "modified".to_string()],
+        );
+        let views = config.folder_views.as_ref().expect("present");
+        assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
+        let entry = views.get("C:\\pics").expect("pics entry");
+        assert_eq!(
+            entry.visible_columns,
+            Some(vec!["name".to_string(), "modified".to_string()])
+        );
+        assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
+        assert_eq!(entry.view_mode, Some("grid".to_string()), "view_modeは保持");
+    }
+
+    #[test]
+    fn test_set_folder_visible_columns_creates_entry_when_absent() {
+        // 未登録パスへは新規エントリを作る。
+        let mut config = AppConfig::default();
+        config.set_folder_visible_columns("C:\\new".to_string(), vec!["name".to_string()]);
+        assert_eq!(
+            config.resolved_visible_columns("C:\\new"),
+            Some(vec!["name".to_string()])
+        );
     }
 
     #[test]

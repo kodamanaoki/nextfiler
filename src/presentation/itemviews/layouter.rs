@@ -60,6 +60,32 @@ impl Column {
             SortRole::ModifiedTime => Column::Modified,
         }
     }
+
+    /// config 永続化（#836 `ViewProperties.visible_columns`）用の安定な文字列表現。
+    /// enum のバリアント名変更に永続化フォーマットが引きずられないよう明示的に対応づける
+    /// （`SortRole::as_config_str` と同方針）。
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Column::Name => "name",
+            Column::Size => "size",
+            Column::Type => "type",
+            Column::Modified => "modified",
+            Column::Location => "location",
+        }
+    }
+
+    /// config 文字列（[`as_config_str`](Self::as_config_str) の逆）から復元する（#836）。
+    /// 未知の文字列（将来削除された列等）は `None`。
+    pub fn from_config_str(s: &str) -> Option<Column> {
+        match s {
+            "name" => Some(Column::Name),
+            "size" => Some(Column::Size),
+            "type" => Some(Column::Type),
+            "modified" => Some(Column::Modified),
+            "location" => Some(Column::Location),
+            _ => None,
+        }
+    }
 }
 
 /// 1 列の定義。幅はスケール後のピクセル値。
@@ -686,6 +712,26 @@ mod tests {
         assert_eq!(l.offset_to_reveal(5), 100); // row_top = 5*20
         // 末尾は最大スクロール量で止まる。
         assert_eq!(l.offset_to_reveal(99), 1800);
+    }
+
+    #[test]
+    fn column_config_str_roundtrips() {
+        // #836: 全バリアントが as_config_str → from_config_str で往復すること。
+        for col in [
+            Column::Name,
+            Column::Size,
+            Column::Type,
+            Column::Modified,
+            Column::Location,
+        ] {
+            assert_eq!(Column::from_config_str(col.as_config_str()), Some(col));
+        }
+        assert_eq!(Column::Name.as_config_str(), "name");
+        assert_eq!(Column::Modified.as_config_str(), "modified");
+        // 未知・空・大文字は None。
+        assert_eq!(Column::from_config_str("bogus"), None);
+        assert_eq!(Column::from_config_str(""), None);
+        assert_eq!(Column::from_config_str("Name"), None);
     }
 
     #[test]
