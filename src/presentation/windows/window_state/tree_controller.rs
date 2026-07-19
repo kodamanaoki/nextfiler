@@ -2002,6 +2002,12 @@ mod tests {
                     crate::application::job_manager::NoopRoleResolvedNotifier,
                 ),
                 sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+                preview_ready_notifier: Arc::new(
+                    crate::application::job_manager::NoopPreviewReadyNotifier,
+                ),
+                preview_resolver: Arc::new(
+                    crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
+                ),
                 role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
                 thumbnail_resolver: Arc::new(
                     crate::infrastructure::thumbnail::ThumbnailResolver::new(),

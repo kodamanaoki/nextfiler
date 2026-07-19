@@ -1,7 +1,8 @@
 use crate::application::job_manager::{
     FileOperationNotifier, JobId, ListDirCompletion, ListDirPartial, ListDirectoryNotifier,
-    RoleResolvedNotifier, RoleResolvedPayload, SortDoneCompletion, SortDoneNotifier,
-    TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier,
+    PreviewReadyNotifier, PreviewReadyPayload, RoleResolvedNotifier, RoleResolvedPayload,
+    SortDoneCompletion, SortDoneNotifier, TransferUndoInfo, TreeExpansionCompletion,
+    TreeExpansionNotifier,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
@@ -156,6 +157,16 @@ impl SortDoneNotifier for FileOperationWindowsNotifier {
             return;
         }
         post_app_message(HWND(hwnd_val as *mut _), AppMessage::SortDone(completion));
+    }
+}
+
+impl PreviewReadyNotifier for FileOperationWindowsNotifier {
+    fn notify_preview_ready(&self, payload: PreviewReadyPayload) {
+        let hwnd_val = self.hwnd.load(Ordering::Relaxed);
+        if hwnd_val == 0 {
+            return;
+        }
+        post_app_message(HWND(hwnd_val as *mut _), AppMessage::PreviewReady(payload));
     }
 }
 

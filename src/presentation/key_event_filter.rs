@@ -446,11 +446,17 @@ mod tests {
                 sort_done_notifier: std::sync::Arc::new(
                     crate::application::job_manager::NoopSortDoneNotifier,
                 ),
+                preview_ready_notifier: std::sync::Arc::new(
+                    crate::application::job_manager::NoopPreviewReadyNotifier,
+                ),
                 role_resolver: std::sync::Arc::new(
                     crate::infrastructure::system_icon::DefaultRoleResolver,
                 ),
                 thumbnail_resolver: std::sync::Arc::new(
                     crate::infrastructure::thumbnail::ThumbnailResolver::new(),
+                ),
+                preview_resolver: std::sync::Arc::new(
+                    crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
                 ),
                 archive_factory,
                 archive_providers: Vec::new(),

@@ -26,6 +26,7 @@ pub mod lzh_provider;
 pub mod onedrive_filesystem;
 pub mod onedrive_root_filesystem;
 pub mod pinned_root_filesystem;
+pub mod preview_resolver;
 pub mod rar_provider;
 pub mod rest_cloud_filesystem;
 pub mod search_filesystem;

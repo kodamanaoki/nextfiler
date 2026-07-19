@@ -124,6 +124,11 @@ pub const COMMANDS: &[CommandEntry] = &[
         name_key: "cmd-view-show-hidden",
         aliases: &["hidden", "dotfiles", "showhidden"],
     },
+    CommandEntry {
+        id: menu::IDM_VIEW_PREVIEW,
+        name_key: "cmd-view-preview",
+        aliases: &["preview", "pane", "peek"],
+    },
     // 設定
     CommandEntry {
         id: menu::IDM_SETTINGS_OPEN,

@@ -1,3 +1,5 @@
+use crate::application::job_manager::JobId;
+use crate::application::preview::PreviewTarget;
 use crate::presentation::windows::window_state::FocusedPane;
 
 pub struct LayoutState {
@@ -11,6 +13,15 @@ pub struct LayoutState {
     /// システムバックドロップの受理可否から決め、親 WM_PAINT の帯スキップと子 renderer の
     /// グラス描画切替に使う。非対応 OS では false のまま＝従来の不透明帯。
     pub header_mica_active: bool,
+    /// プレビューペイン（#795）の表示状態。既定 OFF。`IDM_VIEW_PREVIEW` でトグルする。
+    /// 非永続（#796 で幅/ON-OFF を WindowConfig へ永続化する器へ移す）。
+    pub preview_visible: bool,
+    /// プレビューペインの幅（96 DPI 論理ピクセル）。レイアウト時に DPI スケールして使う。
+    pub preview_width_px: i32,
+    /// プレビュー要求の世代（#795）。選択変更のたびに増やし、遅延到着した結果を破棄する。
+    pub preview_generation: PreviewTarget,
+    /// 現在投入中のプレビュー生成ジョブ（#795）。選択変更時に `request_cancel` するために保持する。
+    pub preview_in_flight: Option<JobId>,
 }
 
 impl Default for LayoutState {
@@ -23,6 +34,11 @@ impl Default for LayoutState {
             show_tree_view: false,
             last_focused_pane: FocusedPane::ListView,
             header_mica_active: false,
+            preview_visible: false,
+            // 96 DPI 論理ピクセルでの既定幅（Explorer のプレビュー相当）。
+            preview_width_px: 320,
+            preview_generation: PreviewTarget(0),
+            preview_in_flight: None,
         }
     }
 }

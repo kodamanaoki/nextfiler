@@ -374,6 +374,7 @@ impl MainWindowInitializer {
             state.services.tree_expansion_notifier.clone(),
             state.services.role_resolved_notifier.clone(),
             state.services.sort_done_notifier.clone(),
+            state.services.preview_ready_notifier.clone(),
         );
 
         if let Ok(ab) = address_bar {

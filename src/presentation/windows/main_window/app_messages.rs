@@ -4,7 +4,8 @@ use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
     OmnibarController, WindowState, file_operation_controller::FileOperationController,
-    pane_controller::PaneController, tree_controller::TreeController,
+    pane_controller::PaneController, preview_controller::PreviewController,
+    tree_controller::TreeController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
@@ -171,6 +172,11 @@ pub unsafe fn handle(
             AppMessage::SortDone(completion) => {
                 if !state_ptr.is_null() {
                     PaneController::handle_sort_done(unsafe { &mut *state_ptr }, completion);
+                }
+            }
+            AppMessage::PreviewReady(payload) => {
+                if !state_ptr.is_null() {
+                    PreviewController::handle_preview_ready(unsafe { &mut *state_ptr }, payload);
                 }
             }
             AppMessage::TreeExpandComplete(completion) => {

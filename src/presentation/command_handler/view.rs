@@ -58,6 +58,13 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_VIEW_PREVIEW {
+            // プレビューペインの表示をトグルする（#795）。ホスト生成・レイアウト・初回生成投入は
+            // コントローラに集約する。
+            crate::presentation::windows::window_state::PreviewController::toggle(state, window);
+            return Some(LRESULT(0));
+        }
+
         // 詳細表示の可視カラム（#836）: 列ヘッダー右クリックメニューの各列項目。表示/非表示を
         // トグルしてフォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
         // Name 列は必須のため無効項目（コマンドを発火しない）で扱う。

@@ -567,6 +567,10 @@ struct CommandTargetSummary {
     has_focus: bool,
     /// 一覧に項目がある。
     has_items: bool,
+    /// フォーカス行（現在の選択カーソル）そのもの。フォーカスが A→B と移っても要約が変わり
+    /// `ILVN_COMMAND_TARGET_CHANGED` が発火するようにするための識別値（#795）。これによりプレビュー
+    /// が選択追随できる。コマンド可否には影響しない（可否は上の 3 bool のみで判定）。
+    focus: Option<usize>,
 }
 
 /// 現在の選択状態からコマンド対象の要約を導出する。
@@ -575,6 +579,7 @@ fn command_target_summary(state: &ViewState) -> CommandTargetSummary {
         has_checked: state.selection.has_any_checked(),
         has_focus: state.selection.current().is_some(),
         has_items: state.selection.count() > 0,
+        focus: state.selection.current(),
     }
 }
 
