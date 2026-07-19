@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, MoveWindow, RegisterClassW, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow,
     WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS,
+    WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -81,10 +81,16 @@ pub enum PreviewContent {
     },
 }
 
-/// 生存中の IPreviewHandler（PDF 等）と、その描画対象ファイルの一時ディレクトリ guard。
-/// UI スレッド（STA）でのみ生成・破棄する（`IPreviewHandler` はアパートメント束縛）。
+/// 生存中の IPreviewHandler（PDF 等）と、その描画を収める holder 子ウィンドウ・一時ディレクトリ
+/// guard。UI スレッド（STA）でのみ生成・破棄する（`IPreviewHandler` はアパートメント束縛）。
 struct HostedHandler {
     handler: IPreviewHandler,
+    /// ハンドラを収める自前の子ウィンドウ（PreviewHost の子）。ハンドラは `SetWindow(holder, …)` で
+    /// この中へ（サロゲート越しにクロスプロセスで）自身のウィンドウを作る。`Unload()`/`Release()`
+    /// では out-of-proc ハンドラ（例: Adobe PDF）のウィンドウが即座に消えないため、破棄時に
+    /// 自プロセス所有の `holder` を `DestroyWindow` し、ウィンドウマネージャにその子（ハンドラ窓）
+    /// ごと片付けさせる。
+    holder: HWND,
     /// 仮想ファイルの一時ディレクトリ guard。ハンドラがファイルを掴んでいる間（この構造体が
     /// 生きている間）保持し、drop 時にファイルごと消える。
     _tempdir: Option<tempfile::TempDir>,
@@ -92,9 +98,14 @@ struct HostedHandler {
 
 impl Drop for HostedHandler {
     fn drop(&mut self) {
-        // ハンドラを Unload してから COM 参照を解放する（子ウィンドウ・リソースを片付ける）。
         unsafe {
+            // まずハンドラへ Unload を促し、続けて holder を破棄する。holder は自プロセス所有なので
+            // DestroyWindow でき、その配下のハンドラ窓（別プロセス窓を含む）も一緒に破棄される。
+            // これをしないと Unload/Release だけでは孤児のプレビュー窓がペインに残る。
             let _ = self.handler.Unload();
+            if !self.holder.0.is_null() {
+                let _ = DestroyWindow(self.holder);
+            }
         }
     }
 }
@@ -205,7 +216,7 @@ impl PreviewHost {
         // WM_PAINT・WM_SIZE と直列するため排他は不要。
         unsafe {
             let state = &mut *self.state;
-            // 内容差し替え時は必ず旧ハンドラを解放（Drop で Unload）してから進める。
+            // 内容差し替え時は必ず旧ハンドラを解放（Drop で Unload + holder 破棄）してから進める。
             state.active_handler = None;
 
             match content {
@@ -215,9 +226,10 @@ impl PreviewHost {
                     tempdir,
                     fallback,
                 } => match create_hosted_handler(self.hwnd, clsid, &file_path) {
-                    Ok(handler) => {
+                    Ok((handler, holder)) => {
                         state.active_handler = Some(HostedHandler {
                             handler,
+                            holder,
                             _tempdir: tempdir,
                         });
                         // ハンドラ子ウィンドウがクライアント領域を覆うため、自前描画は空にする。
@@ -309,14 +321,26 @@ unsafe extern "system" fn preview_wnd_proc(
                 LRESULT(0)
             }
             WM_SIZE => {
-                // ハンドル保持中はプレビューハンドラの描画矩形を新しいクライアント矩形へ追随させる。
+                // ハンドラ保持中は holder 子ウィンドウとプレビューハンドラの描画矩形を新しい
+                // クライアント矩形へ追随させる。
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
                 if !state_ptr.is_null()
                     && let Some(hosted) = (*state_ptr).active_handler.as_ref()
                 {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    let _ = hosted.handler.SetRect(&rc);
+                    // holder を host クライアント全体へ広げ、ハンドラへは holder ローカル矩形を渡す。
+                    let _ = MoveWindow(
+                        hosted.holder,
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        true,
+                    );
+                    let mut hrc = RECT::default();
+                    let _ = GetClientRect(hosted.holder, &mut hrc);
+                    let _ = hosted.handler.SetRect(&hrc);
                 }
                 LRESULT(0)
             }
@@ -565,12 +589,17 @@ fn icon_size(dpi: u32) -> i32 {
 
 // ─── IPreviewHandler ホスティング（#849） ─────────────────────────────────────
 
-/// UI スレッド（STA）で CLSID からプレビューハンドラを生成し、`host` の子として `DoPreview` する。
+/// UI スレッド（STA）で CLSID からプレビューハンドラを生成し、`host` 内に作った holder 子ウィンドウ
+/// の中で `DoPreview` する。成功したら `(ハンドラ, holder)` を返す。
+///
+/// ハンドラを `host` 直下ではなく専用 holder の中でホストするのは、out-of-proc ハンドラ（例: Adobe
+/// PDF）が `Unload()`/`Release()` してもウィンドウを即座に破棄しないため。破棄時に自プロセス所有の
+/// holder を `DestroyWindow` すれば、その配下のハンドラ窓ごと片付けられる。
 ///
 /// 生成した COM オブジェクトを `IInitializeWithFile` → `IInitializeWithItem` → `IInitializeWithStream`
 /// の順で初期化し（ハンドラが実装する初期化 IF に追随）、`IPreviewHandler` へ cast して
-/// `SetWindow`/`SetRect`/`DoPreview` する。いずれかで失敗したら `Err` を返し、呼び出し側は
-/// フォールバック（メタ表示）へ落とす。
+/// `SetWindow`/`SetRect`/`DoPreview` する。いずれかで失敗したら holder を破棄して `Err` を返し、
+/// 呼び出し側はフォールバック（メタ表示）へ落とす。
 ///
 /// # Safety
 /// STA 初期化済み（`OleInitialize`）の UI スレッドから呼ぶこと。`host` は有効なホストウィンドウ。
@@ -578,7 +607,7 @@ unsafe fn create_hosted_handler(
     host: HWND,
     clsid: u128,
     file_path: &Path,
-) -> windows::core::Result<IPreviewHandler> {
+) -> windows::core::Result<(IPreviewHandler, HWND)> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance,
     };
@@ -586,19 +615,52 @@ unsafe fn create_hosted_handler(
 
     unsafe {
         let guid = GUID::from_u128(clsid);
-        // 一部のプレビューハンドラは prevhost.exe サロゲート（LOCAL_SERVER）で動くため両方許可する。
-        let obj: windows::core::IUnknown =
-            CoCreateInstance(&guid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER)?;
+        // プレビューハンドラは prevhost.exe サロゲート（LOCAL_SERVER）での隔離実行を前提に登録されて
+        // いるものが多く（AppID に DllSurrogate）、in-proc で生成すると DoPreview が失敗する
+        // （例: Adobe PDF Preview Handler は E_FAIL）。Explorer と同様にサロゲート（LOCAL_SERVER）を
+        // 優先し、サロゲート未登録のハンドラのみ in-proc へフォールバックする。
+        let obj: windows::core::IUnknown = match CoCreateInstance(&guid, None, CLSCTX_LOCAL_SERVER)
+        {
+            Ok(o) => o,
+            Err(_) => CoCreateInstance(&guid, None, CLSCTX_INPROC_SERVER)?,
+        };
 
         initialize_handler_object(&obj, file_path)?;
-
         let handler: IPreviewHandler = obj.cast()?;
+
+        // ハンドラを収める holder 子ウィンドウを host のクライアント全体に作る。
         let mut rc = RECT::default();
         let _ = GetClientRect(host, &mut rc);
-        handler.SetWindow(host, &rc)?;
-        handler.SetRect(&rc)?;
-        handler.DoPreview()?;
-        Ok(handler)
+        let holder = CreateWindowExW(
+            Default::default(),
+            w!("Static"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            Some(host),
+            None,
+            None,
+            None,
+        )?;
+
+        // holder のクライアント矩形（0,0,w,h）を渡す。失敗時は holder を破棄してから返す。
+        let mut hrc = RECT::default();
+        let _ = GetClientRect(holder, &mut hrc);
+        let host_result = (|| -> windows::core::Result<()> {
+            handler.SetWindow(holder, &hrc)?;
+            handler.SetRect(&hrc)?;
+            handler.DoPreview()?;
+            Ok(())
+        })();
+        if let Err(e) = host_result {
+            let _ = handler.Unload();
+            let _ = DestroyWindow(holder);
+            return Err(e);
+        }
+        Ok((handler, holder))
     }
 }
 
