@@ -314,7 +314,7 @@ impl Default for AuthConfig {
 }
 
 /// アクセストークン（方式非依存）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthToken {
     pub access_token: String,
     pub refresh_token: Option<String>,
