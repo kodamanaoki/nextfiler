@@ -22,7 +22,7 @@ pub struct Rect {
 }
 
 /// details モードの列。`ItemRoles` の各テキストフィールドに対応する。
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Column {
     /// 表示名（`ItemRoles.name`）。
     Name,

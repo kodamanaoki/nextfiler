@@ -58,10 +58,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
     DestroyWindow, DrawIconEx, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos,
     GetDlgCtrlID, GetParent, GetWindowLongPtrW, HCURSOR, HICON, HMENU, IDC_ARROW, IDC_NO,
-    KillTimer, LoadCursorW, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
-    SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW, SetCursor, SetTimer,
-    SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
+    IDC_SIZEWE, KillTimer, LoadCursorW, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN,
+    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+    SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW, SetCursor,
+    SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
     WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER,
@@ -119,6 +119,12 @@ const COL_LOCATION_WIDTH: i32 = 260;
 /// 切り替えても列位置がこの順で安定する（Explorer と同じ挙動）。Name は先頭・必須。
 /// 検索結果の「場所」列（#653）はこの集合とは別軸（自動増減）のため含めない。
 const BASE_COLUMNS: [Column; 4] = [Column::Name, Column::Size, Column::Type, Column::Modified];
+
+/// 列ヘッダー境界のドラッグ判定グリップ幅（片側・96 DPI 基準, #834）。列右端からこの距離以内に
+/// カーソルがあれば「境界を掴んだ」とみなしてリサイズを開始する（Explorer 相当の当たり判定）。
+const COL_RESIZE_GRIP: i32 = 5;
+/// 列をドラッグで縮められる下限幅（96 DPI 基準, #834）。0/負幅で列が消えるのを防ぐ。
+const COL_MIN_WIDTH: i32 = 40;
 
 // ---- グリッド（大アイコン）表示のセル寸法（96 DPI 基準, #535）----
 /// グリッド 1 セルのサムネイル/大アイコン枠の一辺。#534 の生成要求サイズ
@@ -195,6 +201,11 @@ pub const ILVN_DROP: u32 = 0x1B09;
 /// 親は [`ItemListView::take_pending_sort`] で確定した `(SortRole, descending)` を引き取り、
 /// ソート（PR-1 は同期、PR-2 は背景ジョブ）を駆動する。
 pub const ILVN_HEADER_CLICK: u32 = 0x1B0A;
+
+/// 列幅がヘッダードラッグで変更・確定された（#834）。親は通知元ビューから
+/// [`ItemListView::take_pending_column_widths`] で確定した列幅マップを引き取り、アクティブ
+/// フォルダーの `ViewProperties.column_widths`（#478 経路）へ保存する。
+pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
@@ -518,6 +529,30 @@ struct ViewState {
     mouse_tracking: bool,
     /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
     last_command_target: CommandTargetSummary,
+    /// 列幅のユーザー上書き（#834）。列 → **96dpi 基準の論理 px**。空なら全列ハードコード既定。
+    /// 列を作り直す全経路（`build_metrics_for` の後）で `apply_width_overrides` が DPI 換算して
+    /// 適用するため、mode 切替や DPI 変更をまたいで維持される。ヘッダードラッグ確定・保存済み値の
+    /// 適用（`apply_saved_column_widths`）で更新する。
+    column_widths: HashMap<Column, i32>,
+    /// ヘッダー境界ドラッグによる列リサイズの進行状態（#834）。`WM_LBUTTONDOWN` が列右端の
+    /// グリップで開始し（`SetCapture`）、`WM_MOUSEMOVE` で幅を追従、`WM_LBUTTONUP` で確定して
+    /// `ILVN_COLUMN_RESIZED` を親へ通知する。`WM_CAPTURECHANGED` で中断（クリア）。
+    col_resize: Option<ColResize>,
+    /// 列リサイズ確定時に親へ渡す、List 列の論理幅マップ（#834）。`WM_LBUTTONUP` で立て、親
+    /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に `take_pending_column_widths`
+    /// で引き取り config へ保存する。
+    pending_column_widths: Option<std::collections::BTreeMap<String, i32>>,
+}
+
+/// ヘッダー境界ドラッグ中の列リサイズ状態（#834）。すべて device px。
+#[derive(Copy, Clone)]
+struct ColResize {
+    /// リサイズ対象の列インデックス（右端をドラッグしている列）。
+    col_index: usize,
+    /// ドラッグ開始時のクライアント x 座標（device px）。
+    start_x: i32,
+    /// ドラッグ開始時の対象列の幅（device px）。
+    orig_width: i32,
 }
 
 /// コマンドバーのボタン可否に効く、選択状態の要約（#677）。
@@ -670,6 +705,20 @@ fn build_metrics_for(
     }
 }
 
+/// 列幅のユーザー上書き（#834）を、新しく作った列定義へ適用する。`overrides` は 96dpi 基準の
+/// 論理 px で、ここで現在の DPI へ換算する。上書きの無い列は既定幅のまま。列を作り直す全経路
+/// （`build_metrics_for` 直後）で呼び、mode 切替・DPI 変更をまたいで幅が維持されるようにする。
+fn apply_width_overrides(columns: &mut [ColumnSpec], overrides: &HashMap<Column, i32>, dpi: u32) {
+    if overrides.is_empty() {
+        return;
+    }
+    for spec in columns.iter_mut() {
+        if let Some(&logical) = overrides.get(&spec.column) {
+            spec.width = (logical.max(COL_MIN_WIDTH)) * dpi as i32 / 96;
+        }
+    }
+}
+
 /// グリッドモードのとき、[`Layouter`] にグリッド幾何（モード・セル寸法・ビューポート幅）を反映する
 /// （#535）。List/Tree モードでは Detail 幾何に戻す。`WM_SIZE`・DPI 再適用・モード切替で呼ぶ。
 fn sync_grid_layout(state: &mut ViewState) {
@@ -813,6 +862,9 @@ impl ItemListView {
             hot_index: None,
             mouse_tracking: false,
             last_command_target: CommandTargetSummary::default(),
+            column_widths: HashMap::new(),
+            col_resize: None,
+            pending_column_widths: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -870,12 +922,13 @@ impl ItemListView {
         let want_location = state.mode == ViewMode::List && model.has_location();
         if want_location != state.show_location {
             state.show_location = want_location;
-            let metrics = build_metrics_for(
+            let mut metrics = build_metrics_for(
                 state.mode,
                 state.dpi,
                 want_location,
                 state.visible_columns.as_deref(),
             );
+            apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
             state.headers = metrics
                 .columns
                 .iter()
@@ -953,12 +1006,14 @@ impl ItemListView {
         // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
         // 検索結果の「場所」列（#653）の有無は現在の表示状態を維持する。
         let count = state.model.as_ref().map_or(0, |m| m.count());
-        let metrics = build_metrics_for(
+        let mut metrics = build_metrics_for(
             state.mode,
             dpi,
             state.show_location,
             state.visible_columns.as_deref(),
         );
+        // 列幅の上書き（#834）は 96dpi 論理 px。新 DPI で換算し直して維持する。
+        apply_width_overrides(&mut metrics.columns, &state.column_widths, dpi);
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
@@ -1016,12 +1071,14 @@ impl ItemListView {
         state.show_location = want_location;
 
         let count = state.model.as_deref().map_or(0, |m| m.count());
-        let metrics = build_metrics_for(
+        let mut metrics = build_metrics_for(
             mode,
             state.dpi,
             want_location,
             state.visible_columns.as_deref(),
         );
+        // List へ戻したとき保存済みの列幅（#834）を維持する（Grid は列無しで no-op）。
+        apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
@@ -1788,12 +1845,13 @@ impl ItemListView {
             return;
         };
         // 検索結果の「場所」列（#653）の有無・可視カラム（#836）は現在の表示状態を維持する。
-        let metrics = build_metrics_for(
+        let mut metrics = build_metrics_for(
             state.mode,
             state.dpi,
             state.show_location,
             state.visible_columns.as_deref(),
         );
+        apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
         state.headers = metrics
             .columns
             .iter()
@@ -1825,12 +1883,14 @@ impl ItemListView {
         if state.mode != ViewMode::List {
             return;
         }
-        let metrics = build_metrics_for(
+        let mut metrics = build_metrics_for(
             state.mode,
             state.dpi,
             state.show_location,
             state.visible_columns.as_deref(),
         );
+        // 可視カラムの切替で列を作り直しても、ユーザーが変更した列幅（#834）を維持する。
+        apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
         state.headers = metrics
             .columns
             .iter()
@@ -1925,6 +1985,55 @@ impl ItemListView {
     pub fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         let state = unsafe { state_mut(self.handle) }?;
         state.pending_sort.take()
+    }
+
+    /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）をこのビューへ適用する。
+    /// `widths` は列 config キー（"name" 等）→ **96dpi 論理 px**。未知キー・場所列キーは無視する。
+    /// 上書きを ViewState に保持し、以後の列再構築（mode 切替・DPI 変更）でも維持する。ナビゲーション
+    /// 完了時に親（`PaneController`）が解決済みの値で呼ぶ。空マップならクリア（全列ハードコード既定）。
+    pub fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let mut overrides = HashMap::new();
+        for (key, &w) in widths {
+            // 場所列（#653）は検索専用の別軸で幅を永続化しないため、キーがあっても無視する。
+            if let Some(col) = Column::from_config_str(key).filter(|c| *c != Column::Location) {
+                overrides.insert(col, w.max(COL_MIN_WIDTH));
+            }
+        }
+        // 変化が無ければ再構築を避ける（毎ナビの無駄な invalidate 抑止）。
+        if state.column_widths == overrides {
+            return;
+        }
+        state.column_widths = overrides;
+        // 現在の列定義へ即反映する（List のみ効果あり。Tree/Grid は列が無く実質 no-op）。可視カラム
+        // （#836）のフィルタも尊重したうえで幅を上書きする。
+        let mut metrics = build_metrics_for(
+            state.mode,
+            state.dpi,
+            state.show_location,
+            state.visible_columns.as_deref(),
+        );
+        apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
+        state.headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        state.layouter.set_columns(metrics.columns.clone());
+        state.metrics = metrics;
+        sync_tree_column_width(state);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 列リサイズ確定時に親へ渡す列幅マップ（#834）を取り出す（取り出すとクリア）。親
+    /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に呼び、config へ保存する。
+    /// 値は保存対象列（`Column::as_config_str` が `Some` の列）の **96dpi 論理 px**。
+    pub fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.pending_column_widths.take()
     }
 
     /// 表示順 `index` の安定 ID（フラットモデルは source index）を返す（#540 Phase 2）。
@@ -2305,6 +2414,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         self.take_pending_sort()
     }
+    fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
+        self.apply_saved_column_widths(widths);
+    }
+    fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
+        self.take_pending_column_widths()
+    }
     fn set_sort(&self, role: SortRole, descending: bool) {
         self.set_sort(role, descending);
     }
@@ -2646,8 +2761,14 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                // 列リサイズ（#834）進行中はヘッダー境界ドラッグに追従する（最優先）。
+                if state_mut(hwnd).is_some_and(|s| s.col_resize.is_some()) {
+                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    update_column_resize(hwnd, x);
+                    LRESULT(0)
+                }
                 // 内部 D&D（#587）進行中のみドラッグ追従。それ以外は既定処理。
-                if state_mut(hwnd).is_some_and(|s| s.dragging) {
+                else if state_mut(hwnd).is_some_and(|s| s.dragging) {
                     dnd::on_drag_move(hwnd, wparam.0);
                     LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| s.rdrag.is_some()) {
@@ -2673,7 +2794,13 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if state_mut(hwnd).is_some_and(|s| s.dragging) {
+                // 列リサイズ（#834）を確定し、親へ列幅保存を通知する。
+                if state_mut(hwnd).is_some_and(|s| s.col_resize.is_some()) {
+                    if finish_column_resize(hwnd) {
+                        notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_COLUMN_RESIZED);
+                    }
+                    LRESULT(0)
+                } else if state_mut(hwnd).is_some_and(|s| s.dragging) {
                     dnd::finish_drag(hwnd, wparam.0);
                     LRESULT(0)
                 } else {
@@ -2688,15 +2815,23 @@ unsafe extern "system" fn dispatch(
                 {
                     SetCursor(Some(cursor));
                     LRESULT(1)
+                } else if column_resize_cursor_wanted(hwnd) {
+                    // 列境界グリップ上／列リサイズ中は左右リサイズカーソル（#834）。
+                    let cursor = LoadCursorW(None, IDC_SIZEWE).unwrap_or_default();
+                    SetCursor(Some(cursor));
+                    LRESULT(1)
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
             }
             WM_CAPTURECHANGED => {
                 // キャプチャを失ったらドラッグを安全に中断する（ハイライト消去・カーソル復帰）。
-                // 右ボタンドラッグの保留中なら破棄する（#590）。
+                // 右ボタンドラッグの保留中なら破棄する（#590）。列リサイズ（#834）も中断する
+                // （確定は WM_LBUTTONUP 側で col_resize を take 済みのため、ここに残るのは横取り等の
+                // 異常系だけ。幅は最後に反映済みの状態で確定させず捨てる）。
                 if let Some(state) = state_mut(hwnd) {
                     state.rdrag = None;
+                    state.col_resize = None;
                 }
                 dnd::cancel_drag(hwnd);
                 LRESULT(0)
@@ -2728,6 +2863,12 @@ unsafe extern "system" fn dispatch(
                 let _ = SetFocus(Some(hwnd));
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                // 列ヘッダー境界のグリップを掴んだら列リサイズを開始する（#834）。ソート判定より
+                // 先に見て、境界上ではソートせずリサイズを優先する。
+                if let Some(col) = state_mut(hwnd).and_then(|s| resize_target_at(s, x, y)) {
+                    begin_column_resize(hwnd, col, x);
+                    return LRESULT(0);
+                }
                 // 列ヘッダー上のクリックはソート要求（#540 Phase 2）。トグルを計算して保留に立て、
                 // 借用を手放してから親へ通知する。行のクリック処理（選択変更・D&D）には進めない。
                 if header_click_to_pending_sort(hwnd, x, y) {
@@ -3171,6 +3312,138 @@ fn sync_scroll_pos(hwnd: HWND, state: &mut ViewState) {
 // `viewport_range()` / `apply_resolved_icon()` を呼んで子の `ViewState` を再借用しても、
 // 二重 `&mut` にならないようにするため。
 
+/// クライアント座標 `(x, y)` が List ヘッダー帯のいずれかの列右端グリップ内なら、その列
+/// インデックスを返す（#834）。ヘッダー無し（Tree/Grid）・帯の外・列外は `None`。境界の
+/// 左右どちら側からでも掴める（Explorer 相当）。左端の列左境界（x=0）はリサイズ対象にしない。
+fn resize_target_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
+    resize_hit(
+        &state.metrics.columns,
+        state.metrics.header_height,
+        state.dpi,
+        x,
+        y,
+    )
+}
+
+/// [`resize_target_at`] の純粋部分（テスト可能）。列右端グリップ内なら列インデックスを返す。
+fn resize_hit(
+    columns: &[ColumnSpec],
+    header_height: i32,
+    dpi: u32,
+    x: i32,
+    y: i32,
+) -> Option<usize> {
+    if header_height <= 0 || y < 0 || y >= header_height || columns.is_empty() {
+        return None;
+    }
+    let grip = (COL_RESIZE_GRIP * dpi as i32 / 96).max(1);
+    let mut right = 0;
+    for (i, spec) in columns.iter().enumerate() {
+        right += spec.width;
+        if (x - right).abs() <= grip {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// device px の列幅を 96dpi 論理 px（config 保存単位）へ戻す（#834）。最小幅でクランプする。
+fn logical_width(device_width: i32, dpi: u32) -> i32 {
+    (device_width * 96 / dpi as i32).max(COL_MIN_WIDTH)
+}
+
+/// 列リサイズを開始する（#834）。`col_index` 列の右端グリップを掴んだ `WM_LBUTTONDOWN` で呼ぶ。
+/// 開始 x と現在幅を控え、マウスキャプチャを取る。
+fn begin_column_resize(hwnd: HWND, col_index: usize, x: i32) {
+    {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        let Some(spec) = state.metrics.columns.get(col_index) else {
+            return;
+        };
+        state.col_resize = Some(ColResize {
+            col_index,
+            start_x: x,
+            orig_width: spec.width,
+        });
+    }
+    unsafe {
+        SetCapture(hwnd);
+    }
+}
+
+/// 列リサイズ中の `WM_MOUSEMOVE`（#834）。開始幅＋Δを最小幅でクランプして対象列へ反映し再描画する。
+fn update_column_resize(hwnd: HWND, x: i32) {
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return;
+    };
+    let Some(resize) = state.col_resize else {
+        return;
+    };
+    let min_w = (COL_MIN_WIDTH * state.dpi as i32 / 96).max(1);
+    let new_w = (resize.orig_width + (x - resize.start_x)).max(min_w);
+    match state.metrics.columns.get_mut(resize.col_index) {
+        Some(spec) if spec.width != new_w => spec.width = new_w,
+        _ => return, // 対象列消失・幅不変なら再描画不要。
+    }
+    state.layouter.set_columns(state.metrics.columns.clone());
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// 列リサイズを確定する（#834）。**変更した 1 列のみ**の現在幅を override（96dpi 論理 px）へ反映し、
+/// 同じ 1 列だけを親通知用の pending 列幅マップへ載せ、キャプチャを解放する。未変更列を載せると
+/// フォルダー個別値として固定され `resolved_column_widths` の列単位フォールバック（未指定列は
+/// グローバル既定へ）が壊れるため、必ずドラッグした列だけを保存する（部分 upsert）。確定したら
+/// `true`（呼び出し側が `ILVN_COLUMN_RESIZED` を親へ送る）。リサイズ中でなければ `false`。
+fn finish_column_resize(hwnd: HWND) -> bool {
+    {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return false;
+        };
+        let Some(resize) = state.col_resize.take() else {
+            return false;
+        };
+        if let Some(spec) = state.metrics.columns.get(resize.col_index) {
+            let logical = logical_width(spec.width, state.dpi);
+            state.column_widths.insert(spec.column, logical);
+            // 場所列（#653）は検索専用で幅を永続化しない。それ以外の列だけ、その 1 列だけを
+            // pending に載せる（部分 upsert で未変更列のフォールバックを維持）。
+            if spec.column != Column::Location {
+                state.pending_column_widths = Some(std::collections::BTreeMap::from([(
+                    spec.column.as_config_str().to_string(),
+                    logical,
+                )]));
+            }
+        }
+    }
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    true
+}
+
+/// 列境界の左右リサイズカーソル（`IDC_SIZEWE`）を出すべきか（#834）。リサイズ中は常に真。
+/// それ以外はカーソル現在位置を取り直し（`WM_SETCURSOR` はヒット位置を持たない）、列右端
+/// グリップ上なら真。
+fn column_resize_cursor_wanted(hwnd: HWND) -> bool {
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return false;
+    };
+    if state.col_resize.is_some() {
+        return true;
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() || ScreenToClient(hwnd, &mut pt).0 == 0 {
+            return false;
+        }
+    }
+    resize_target_at(state, pt.x, pt.y).is_some()
+}
+
 /// 親ウィンドウへ `WM_NOTIFY` でカスタム通知コードを送る。`ViewState` は触らない。
 /// クライアント座標 `(x, y)` が列ヘッダー上なら、クリック列からソート要求を計算して
 /// `state.pending_sort` に立て `true` を返す（#540 Phase 2）。同一列の再クリックは昇順/降順を
@@ -3477,6 +3750,71 @@ mod tests {
             ])),
             vec![Column::Name, Column::Modified],
         );
+    }
+
+    // ============================================================
+    // 列幅ドラッグ変更 / 永続化（#834）
+    // ============================================================
+
+    #[test]
+    fn apply_width_overrides_scales_and_clamps() {
+        // 列は本番同様に対象 DPI（144=150%）で生成し、同 DPI で上書きを適用する。
+        let mut cols = build_metrics(144, false, None).columns;
+        let overrides = HashMap::from([
+            (Column::Name, 320),
+            (Column::Size, 5), // 最小幅未満 → COL_MIN_WIDTH へクランプ
+        ]);
+        apply_width_overrides(&mut cols, &overrides, 144);
+        assert_eq!(cols[0].width, 320 * 144 / 96); // name（論理320→device）
+        assert_eq!(cols[1].width, COL_MIN_WIDTH * 144 / 96); // size クランプ後
+        // 未指定列（type/modified）は既定のまま（DPI スケール済み）。
+        assert_eq!(cols[2].width, COL_TYPE_WIDTH * 144 / 96);
+        assert_eq!(cols[3].width, COL_MODIFIED_WIDTH * 144 / 96);
+    }
+
+    #[test]
+    fn apply_width_overrides_empty_is_noop() {
+        let mut cols = build_metrics(96, false, None).columns;
+        let before = cols.clone();
+        apply_width_overrides(&mut cols, &HashMap::new(), 192);
+        assert_eq!(cols, before);
+    }
+
+    #[test]
+    fn resize_hit_detects_column_boundaries() {
+        // 96dpi・4列（name240 size100 type120 modified152）。右端は 240/340/460/612。
+        let cols = build_metrics(96, false, None).columns;
+        let header_h = 28;
+        // name 右端 240 ちょうど・±grip(5) 内。
+        assert_eq!(resize_hit(&cols, header_h, 96, 240, 5), Some(0));
+        assert_eq!(resize_hit(&cols, header_h, 96, 236, 5), Some(0)); // 左側から
+        assert_eq!(resize_hit(&cols, header_h, 96, 245, 5), Some(0)); // 右側から
+        // size 右端 340。
+        assert_eq!(resize_hit(&cols, header_h, 96, 340, 5), Some(1));
+        // 境界から離れた列中央（120）はヒットしない。
+        assert_eq!(resize_hit(&cols, header_h, 96, 120, 5), None);
+        // ヘッダー帯の外（y >= header_h）はヒットしない。
+        assert_eq!(resize_hit(&cols, header_h, 96, 240, header_h), None);
+        // ヘッダー無し（Tree/Grid）はヒットしない。
+        assert_eq!(resize_hit(&cols, 0, 96, 240, 0), None);
+        assert_eq!(resize_hit(&[], header_h, 96, 0, 5), None);
+    }
+
+    #[test]
+    fn logical_width_delogicalizes_and_clamps() {
+        // device px → 96dpi 論理 px（240*144/96=360 → 360*96/144=240）。
+        assert_eq!(
+            logical_width(COL_NAME_WIDTH * 144 / 96, 144),
+            COL_NAME_WIDTH
+        );
+        assert_eq!(
+            logical_width(COL_SIZE_WIDTH * 144 / 96, 144),
+            COL_SIZE_WIDTH
+        );
+        // 等倍 DPI はそのまま。
+        assert_eq!(logical_width(200, 96), 200);
+        // 最小幅未満はクランプ。
+        assert_eq!(logical_width(10, 96), COL_MIN_WIDTH);
     }
 
     #[test]

@@ -332,6 +332,49 @@ impl AppConfig {
             .or_default();
         entry.visible_columns = Some(columns);
     }
+
+    /// 列幅（列名 → 幅px）を階層フォールバックで解決する（#834）: グローバル既定にフォルダー個別を
+    /// **列単位で**オーバーレイする。これにより「このフォルダーだけ名前列を広く、他は既定」といった
+    /// 列ごとのフォールバックになる（返したマップに無い列は呼び出し側でハードコード既定へ落ちる）。
+    /// どちらにも `column_widths` が無ければ `None`。
+    pub fn resolved_column_widths(&self, canonical_url: &str) -> Option<BTreeMap<String, i32>> {
+        let folder = self
+            .folder_view(canonical_url)
+            .and_then(|p| p.column_widths.clone());
+        let defaults = self
+            .view_defaults
+            .as_ref()
+            .and_then(|p| p.column_widths.clone());
+        match (defaults, folder) {
+            (None, None) => None,
+            (defaults, folder) => {
+                let mut merged = defaults.unwrap_or_default();
+                if let Some(folder) = folder {
+                    merged.extend(folder);
+                }
+                Some(merged)
+            }
+        }
+    }
+
+    /// `canonical_url` のフォルダー個別ビュー設定へ列幅（`widths`: 列名 → 幅px）を upsert する（#834）。
+    /// 既存の `column_widths` があれば与えた列だけ上書きし（他の列・他フィールドは保持）、無ければ
+    /// 新規に作る。幅は 96dpi 基準の論理 px（呼び出し側が DPI 換算前に戻して渡す）。
+    pub fn set_folder_column_widths(
+        &mut self,
+        canonical_url: String,
+        widths: BTreeMap<String, i32>,
+    ) {
+        let entry = self
+            .folder_views
+            .get_or_insert_with(BTreeMap::new)
+            .entry(canonical_url)
+            .or_default();
+        entry
+            .column_widths
+            .get_or_insert_with(BTreeMap::new)
+            .extend(widths);
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1236,6 +1279,97 @@ label = "旧ラベル"
             entry.column_widths,
             Some(BTreeMap::from([("name".to_string(), 250)])),
             "ソート以外の将来項目は保持される"
+        );
+    }
+
+    #[test]
+    fn test_resolved_column_widths_folder_overlays_defaults_per_column() {
+        // グローバル既定に、フォルダー個別を列単位でオーバーレイする（#834）。
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                column_widths: Some(BTreeMap::from([
+                    ("name".to_string(), 200),
+                    ("size".to_string(), 100),
+                ])),
+                ..Default::default()
+            }),
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    column_widths: Some(BTreeMap::from([("name".to_string(), 320)])),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        // name はフォルダー個別、size は既定へフォールバック。
+        assert_eq!(
+            config.resolved_column_widths("C:\\pics"),
+            Some(BTreeMap::from([
+                ("name".to_string(), 320),
+                ("size".to_string(), 100),
+            ]))
+        );
+        // 未登録フォルダーは既定のみ。
+        assert_eq!(
+            config.resolved_column_widths("C:\\other"),
+            Some(BTreeMap::from([
+                ("name".to_string(), 200),
+                ("size".to_string(), 100),
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_resolved_column_widths_none_when_unset() {
+        let config = AppConfig::default();
+        assert_eq!(config.resolved_column_widths("C:\\any"), None);
+    }
+
+    #[test]
+    fn test_set_folder_column_widths_upsert_preserves_other_fields() {
+        // 列幅の保存は既存のソート・他の列幅を保持し、与えた列だけ上書きする（#834 ⇄ #478 共存）。
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("name".to_string()),
+                    column_widths: Some(BTreeMap::from([
+                        ("name".to_string(), 200),
+                        ("size".to_string(), 100),
+                    ])),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.set_folder_column_widths(
+            "C:\\pics".to_string(),
+            BTreeMap::from([("name".to_string(), 320)]),
+        );
+        let views = config.folder_views.as_ref().expect("present");
+        assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
+        let entry = views.get("C:\\pics").expect("pics entry");
+        assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
+        assert_eq!(
+            entry.column_widths,
+            Some(BTreeMap::from([
+                ("name".to_string(), 320), // 上書き
+                ("size".to_string(), 100), // 保持
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_set_folder_column_widths_creates_entry_when_absent() {
+        let mut config = AppConfig::default();
+        config.set_folder_column_widths(
+            "C:\\new".to_string(),
+            BTreeMap::from([("name".to_string(), 300)]),
+        );
+        assert_eq!(
+            config.resolved_column_widths("C:\\new"),
+            Some(BTreeMap::from([("name".to_string(), 300)]))
         );
     }
 
