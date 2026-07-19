@@ -356,4 +356,79 @@ path = 'D:\\Another'
             crate::domain::config::CURRENT_CONFIG_VERSION
         );
     }
+
+    /// サブツリー一括適用（#485）の完了ハンドラの書き込みパスを、実 `ConfigRepository`
+    /// （`load`=`toml::Value::try_into` 経路 + `save`）で丸ごと再現する統合テスト。
+    /// 開始フォルダーの実効設定を解決 → 子孫 URL 群へ全置換適用 → save → 再 load で、
+    /// 子孫エントリが実ファイル往復後も正しく復元されることを保証する（domain 単体の
+    /// `toml::to_string` 往復とは別の実経路を検証する）。
+    #[test]
+    fn test_apply_view_props_subtree_roundtrip_via_repository() {
+        use crate::domain::config::ViewProperties;
+        use std::collections::BTreeMap;
+
+        let (_temp_file, repo) = setup_temp_config();
+
+        // 開始フォルダーだけにソート（size 降順）を設定して保存。
+        let start = "file:///C:/tmp/vp485";
+        let mut config = AppConfig::default();
+        config.set_folder_sort(start.to_string(), "size".to_string(), true);
+        repo.save(&config).expect("初期保存に失敗");
+
+        // 完了ハンドラ相当: 実 load → 開始フォルダーの実効設定をスナップショット。
+        let loaded = repo.load();
+        let snapshot = loaded.resolved_view_properties(start);
+        assert_eq!(snapshot.sort_role, Some("size".to_string()));
+        assert_eq!(snapshot.sort_descending, Some(true));
+
+        // 走査が集めた子孫 URL 群へ全置換適用（一部は既存の独自設定を持つ）。
+        let descendants = [
+            "file:///C:/tmp/vp485/sub1",
+            "file:///C:/tmp/vp485/sub1/deep",
+            "file:///C:/tmp/vp485/sub2",
+        ];
+        let mut config = loaded;
+        // sub1 は事前に別設定（name 昇順 + 列幅）を持つ → 全置換で消える。
+        config
+            .folder_views
+            .get_or_insert_with(BTreeMap::new)
+            .insert(
+                "file:///C:/tmp/vp485/sub1".to_string(),
+                ViewProperties {
+                    sort_role: Some("name".to_string()),
+                    sort_descending: Some(false),
+                    column_widths: Some(BTreeMap::from([("name".to_string(), 250)])),
+                    ..Default::default()
+                },
+            );
+        for url in descendants {
+            config.apply_view_properties_to(url.to_string(), &snapshot);
+        }
+        repo.save(&config).expect("適用後保存に失敗");
+
+        // 再 load で子孫が snapshot（size 降順）に揃い、旧 sub1 設定が消えていること。
+        let reloaded = repo.load();
+        for url in descendants {
+            assert_eq!(
+                reloaded.resolved_sort(url),
+                Some(("size".to_string(), true)),
+                "子孫 {url} は size 降順に揃うべき"
+            );
+            let entry = reloaded.folder_view(url).expect("子孫エントリが存在すべき");
+            assert_eq!(entry, &snapshot, "エントリ全体が snapshot に一致");
+        }
+        // sub1 の旧列幅は全置換で消えている。
+        assert_eq!(
+            reloaded
+                .folder_view("file:///C:/tmp/vp485/sub1")
+                .and_then(|e| e.column_widths.as_ref()),
+            None,
+            "全置換で子孫の旧 column_widths は消える"
+        );
+        // 開始フォルダー自身は触っていない（子孫のみ適用）。
+        assert_eq!(
+            reloaded.resolved_sort(start),
+            Some(("size".to_string(), true))
+        );
+    }
 }
