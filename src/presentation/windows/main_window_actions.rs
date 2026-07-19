@@ -170,19 +170,19 @@ impl MainWindowActions {
                                 menu::IDM_VIEW_REFRESH,
                                 &crate::fl!("menu-view-refresh-context"),
                             );
-                        // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。検索結果
-                        // （一時ビュー）とごみ箱では意味を持たないため出さない。
-                        let is_search = state.ui.pane_manager.panes[idx]
-                            .get_current_path()
-                            .search_base()
-                            .is_some();
-                        let builder = if is_search || is_in_recycle_bin {
-                            builder
-                        } else {
+                        // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。実ディレクトリ
+                        // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）では
+                        // 走査が破綻するため出さない（#485 レビュー P1。トリガー側にもガードあり）。
+                        let applicable = crate::presentation::utils::supports_apply_view_props(
+                            state.ui.pane_manager.panes[idx].get_current_path(),
+                        );
+                        let builder = if applicable {
                             builder.add_item(
                                 menu::IDM_VIEW_APPLY_VIEWPROPS,
                                 &crate::fl!("menu-view-apply-viewprops"),
                             )
+                        } else {
+                            builder
                         };
                         builder
                             .add_separator()

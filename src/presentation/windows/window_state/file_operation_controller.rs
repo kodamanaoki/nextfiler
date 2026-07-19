@@ -46,8 +46,12 @@ impl FileOperationController {
         if op_type == crate::application::job_manager::file_op::APPLY_VIEW_PROPS
             && let Some((collected, snapshot)) = state.ui.pending_apply_view_props.remove(&job_id)
             && result.is_ok()
+            && let Err(save_err) = Self::apply_collected_view_props(state, &collected, &snapshot)
         {
-            Self::apply_collected_view_props(state, &collected, &snapshot);
+            // 保存失敗（権限不足・ディスク障害・シリアライズ失敗）を握り潰さず明示する。
+            // 握り潰すと 1 件も永続化されていないのに成功扱いで進捗ダイアログが閉じ、ユーザーが
+            // 適用できたと誤認する（#485 レビュー P2）。
+            Self::handle_error(state, window, op_type, &save_err);
         }
 
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
@@ -125,8 +129,11 @@ impl FileOperationController {
         let current = pane.get_current_path().clone();
         let fs = pane.get_current_fs();
 
-        // 検索結果（search://）は一時ビューのため保存対象外（#478 と同方針）。
-        if current.search_base().is_some() {
+        // 実ディレクトリツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）は
+        // 対象外。これらは開始時の疑似 FS が子を列挙できず走査が直下で破綻し、子孫を全置換だけして
+        // サブツリーへ適用しない不整合を起こすため、この入口で必ず弾く（#485 レビュー P1）。
+        if !crate::presentation::utils::supports_apply_view_props(&current) {
+            LayoutController::restore_focus(state);
             return;
         }
 
@@ -178,19 +185,21 @@ impl FileOperationController {
         state: &mut WindowState,
         collected: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         snapshot: &crate::domain::config::ViewProperties,
-    ) {
+    ) -> Result<(), AppError> {
         let Some(repo) = state.services.config_repository.clone() else {
-            return;
+            return Ok(());
         };
         let urls = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if urls.is_empty() {
-            return;
+            return Ok(());
         }
         let mut config = repo.load();
         for url in urls {
             config.apply_view_properties_to(url, snapshot);
         }
-        let _ = repo.save(&config);
+        // 保存失敗は呼び出し側（完了ハンドラ）へ返し、ユーザーへ明示する。
+        repo.save(&config)
+            .map_err(|e| AppError::ConfigError(e.to_string()))
     }
 
     pub fn handle_file_op_progress(

@@ -82,3 +82,76 @@ pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
                 == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH
     )
 }
+
+/// 現在フォルダーがサブツリー一括適用（#485・`ApplyViewPropsJob`）の対象にできる
+/// 「実ディレクトリツリー」か。走査は開始時の `FileSystem` を子孫にも使い続けるため、
+/// ルートしか列挙できない疑似 FS を起点にすると走査が直下で破綻し、子孫を全置換だけして
+/// サブツリーには適用しない不整合が起きる。以下は対象外とする:
+/// - 検索結果（`search://`）: 一時ビュー。
+/// - セクション見出し（`pinned://` / `drives://` / `cloud://`）: `SectionRootFileSystem` は
+///   ルート以外を `PathNotFound` にする。
+/// - ごみ箱（Shell の RecycleBin）: 再帰適用の意味を持たない。
+pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
+    if vpath.search_base().is_some() {
+        return false;
+    }
+    if is_pinned_root(vpath) || is_drives_root(vpath) || is_cloud_root(vpath) {
+        return false;
+    }
+    if let VirtualPath::Shell(s) = vpath
+        && s.to_ascii_uppercase()
+            .contains("645FF040-5081-101B-9F08-00AA002F954E")
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::virtual_path::SearchQuery;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_supports_apply_view_props_allows_real_directories() {
+        // 実ローカルフォルダー・UNC・実クラウドフォルダーは対象。
+        assert!(supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(r"C:\Users\foo\Documents")
+        )));
+        assert!(supports_apply_view_props(&VirtualPath::GoogleDrive {
+            segments: vec![
+                ("root".into(), "Google Drive".into()),
+                ("abc".into(), "Folder".into())
+            ],
+        }));
+    }
+
+    #[test]
+    fn test_supports_apply_view_props_rejects_section_roots() {
+        // セクション疑似ルート（pinned/drives/cloud）は SectionRootFileSystem がルートしか
+        // 列挙できず走査が破綻するため対象外（#485 レビュー P1）。
+        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH)
+        )));
+        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH)
+        )));
+        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH)
+        )));
+    }
+
+    #[test]
+    fn test_supports_apply_view_props_rejects_search_and_recycle_bin() {
+        // 検索結果（一時ビュー）は対象外。
+        let search = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\data"))),
+            query: SearchQuery::new("report"),
+        };
+        assert!(!supports_apply_view_props(&search));
+        // ごみ箱（Shell の RecycleBin GUID）は対象外。
+        let recycle = VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string());
+        assert!(!supports_apply_view_props(&recycle));
+    }
+}
