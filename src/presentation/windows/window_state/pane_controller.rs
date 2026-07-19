@@ -1475,12 +1475,13 @@ impl PaneController {
         let is_first =
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing != Some(job_id);
 
-        // #478/#535: 初回バッチで新規モデルを作る前に、確定先フォルダーの保存済みソートと表示モードを
-        // 解決する（pane を可変借用する前に state 不変借用で済ませる）。確定パスは nav（NavCommit）
-        // 優先、refresh 系（nav=None）は現在パス。後続バッチは append のみでモデルを作らないため不要。
-        // 表示モードを初回バッチで適用しないと、Grid 保存フォルダー ⇄ Detail 保存フォルダーの移動で
-        // 列挙完了（apply_items_to_pane→seed）まで旧モードのまま表示される（#535 レビュー）。
-        let (saved_sort, target_mode) = if is_first {
+        // #478/#535/#836: 初回バッチで新規モデルを作る前に、確定先フォルダーの保存済みソート・表示
+        // モード・可視カラムを解決する（pane を可変借用する前に state 不変借用で済ませる）。確定パスは
+        // nav（NavCommit）優先、refresh 系（nav=None）は現在パス。後続バッチは append のみでモデルを
+        // 作らないため不要。表示モードや可視カラムを初回バッチで適用しないと、設定の異なるフォルダー間の
+        // 移動で列挙完了（apply_items_to_pane→seed）まで旧フォルダーの構成のまま表示される（#535/#836
+        // レビュー）。クラウドや大量項目では全列挙完了まで旧列構成が長く残るため初回バッチで揃える。
+        let (saved_sort, target_mode, target_columns) = if is_first {
             let path_for_sort = match nav.as_ref() {
                 Some(commit) => commit.path.clone(),
                 None => state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
@@ -1492,9 +1493,11 @@ impl PaneController {
             // 保存が無ければ既定＝詳細（List）。search:// は resolve 側で常に None＝詳細。
             let mode = Self::resolve_saved_view_mode(state, &path_for_sort)
                 .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
-            (sort, Some(mode))
+            // 保存が無ければ既定＝全列（#836）。
+            let columns = Self::resolve_saved_visible_columns(state, &path_for_sort);
+            (sort, Some(mode), Some(columns))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let pane = &mut state.ui.pane_manager.panes[pane_idx];
@@ -1517,6 +1520,11 @@ impl PaneController {
             // これで列挙完了を待たず正しい幾何で描画が始まる。gate は下でこのモードに合わせる。
             if let Some(mode) = target_mode {
                 lv.set_view_mode(mode);
+            }
+            // #836: 確定先フォルダーの保存済み可視カラムを初回バッチで適用する（詳細モードのみ列構成へ
+            // 反映）。これで設定の異なるフォルダーへ移っても、列挙完了を待たず正しい列構成で描画が始まる。
+            if let Some(columns) = target_columns {
+                lv.set_visible_columns(Some(columns));
             }
             tab.streaming_listing = Some(job_id);
             // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
