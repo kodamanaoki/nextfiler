@@ -294,42 +294,15 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                 handle_cloud_root_child_activated(state, window, &item.path.to_string_lossy());
                 return;
             }
-            let target_path = if item.path.to_string_lossy().starts_with("::{")
-                || item.path.is_absolute()
-            {
-                // すでに絶対パスまたはシェルパスの場合はそれを使用
-                VirtualPath::from_string(&item.path.to_string_lossy())
-            } else {
-                // 相対的な場合は結合
-                let current = state.ui.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .navigator
-                    .get_current_path();
-                if matches!(current, VirtualPath::GoogleDrive { .. }) {
-                    let file_id_cow = item.path.to_string_lossy();
-                    let file_id = file_id_cow
-                        .strip_prefix("gdrive://")
-                        .unwrap_or(&file_id_cow)
-                        .to_string();
-                    current
-                        .google_drive_child(&file_id, &item.name)
-                        .unwrap_or_else(|| VirtualPath::from_string(&item.path.to_string_lossy()))
-                } else if matches!(current, VirtualPath::Box { .. }) {
-                    // Box も ID ベース。item.path は `box://{id}` 形式なので ID を取り出し、
-                    // 表示名と組で child を作る。join(&item.name) だと表示名が item_id として
-                    // 扱われ `/folders/{表示名}/items` を叩いてフォルダーを開けない。
-                    let file_id_cow = item.path.to_string_lossy();
-                    let file_id = file_id_cow
-                        .strip_prefix("box://")
-                        .unwrap_or(&file_id_cow)
-                        .to_string();
-                    current
-                        .box_child(&file_id, &item.name)
-                        .unwrap_or_else(|| VirtualPath::from_string(&item.path.to_string_lossy()))
-                } else {
-                    current.join(&item.name)
-                }
-            };
+            // シェルパス（`::{...}`）/絶対パスはそのまま、ID ベースのクラウド（GDrive/Box）は
+            // file_id チェーン、それ以外は表示名で join。導出規則は VirtualPath 側に一本化
+            // （サブツリー一括適用 #485 の走査と同一キーを得るための単一ソース）。
+            let current = state.ui.pane_manager.panes[active_idx]
+                .active_tab()
+                .navigator
+                .get_current_path();
+            let target_path =
+                current.child_for_listing_item(&item.path.to_string_lossy(), &item.name);
 
             // 描画・履歴登録・ツリー同期は handle_list_dir_complete に集約。
             PaneController::navigate_to_path(

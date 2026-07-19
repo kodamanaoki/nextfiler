@@ -367,6 +367,28 @@ impl VirtualPath {
         }
     }
 
+    /// リスティング項目（`FileItem`）の生パス文字列と表示名から、その項目を指す子
+    /// `VirtualPath` を構築する。リストビューのダブルクリック・ナビゲート
+    /// （`listview_notify_handler`）と同一の導出規則を一本化したもの:
+    ///
+    /// 1. 生パスがシェルパス（`::{...}`）または絶対パスなら、そのまま `from_string`。
+    ///    （物理ファイル/シェル項目は `FileItem.path` が完全な絶対パス／パースネーム。）
+    /// 2. ID ベースのクラウド（Google Drive / Box）なら `id_based_child`（`gdrive://` /
+    ///    `box://` 断片から file_id を取り出し child を構築）。
+    /// 3. それ以外（SharePoint / OneDrive / Dropbox など URL チェーン系）は表示名で `join`。
+    ///
+    /// サブツリー一括適用ジョブ（#485）の再帰走査が、後で同フォルダーへナビゲートした
+    /// ときと同じ `to_canonical_url()` キーを得るために使う（キー整合の単一ソース）。
+    pub fn child_for_listing_item(&self, raw_child_path: &str, display_name: &str) -> Self {
+        if raw_child_path.starts_with("::{") || std::path::Path::new(raw_child_path).is_absolute() {
+            Self::from_string(raw_child_path)
+        } else if let Some(child) = self.id_based_child(raw_child_path, display_name) {
+            child
+        } else {
+            self.join(display_name)
+        }
+    }
+
     /// FileSystem トレイトの各操作（list_directory 等）に渡すパスを返す。
     /// Archive の場合は internal_path のみを返す点が to_path_buf() と異なる。
     pub fn to_fs_path(&self) -> PathBuf {
