@@ -31,70 +31,13 @@ impl DpapiTokenStorage {
         Self { file_path: path }
     }
 
-    pub(crate) fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
-        use windows::Win32::Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
-        };
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
-            pbData: data.as_ptr() as *mut u8,
-        };
-        let mut output = CRYPT_INTEGER_BLOB::default();
-        unsafe {
-            CryptProtectData(
-                &input,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-            .map_err(|e| AppError::AuthenticationError(format!("DPAPI encrypt failed: {}", e)))?;
-            let encrypted =
-                std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = windows::Win32::Foundation::LocalFree(Some(
-                windows::Win32::Foundation::HLOCAL(output.pbData as _),
-            ));
-            Ok(encrypted)
-        }
-    }
-
-    pub(crate) fn decrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
-        use windows::Win32::Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
-        };
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
-            pbData: data.as_ptr() as *mut u8,
-        };
-        let mut output = CRYPT_INTEGER_BLOB::default();
-        unsafe {
-            CryptUnprotectData(
-                &input,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-            .map_err(|e| AppError::AuthenticationError(format!("DPAPI decrypt failed: {}", e)))?;
-            let decrypted =
-                std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = windows::Win32::Foundation::LocalFree(Some(
-                windows::Win32::Foundation::HLOCAL(output.pbData as _),
-            ));
-            Ok(decrypted)
-        }
-    }
 }
 
 impl TokenStorage for DpapiTokenStorage {
     fn save(&self, token: &AuthToken) -> Result<(), AppError> {
         let json = serde_json::to_string(token)
             .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
-        let encrypted = Self::encrypt(json.as_bytes())?;
+        let encrypted = crate::infrastructure::dpapi_crypto::encrypt(json.as_bytes())?;
         if let Some(parent) = self.file_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
@@ -109,7 +52,7 @@ impl TokenStorage for DpapiTokenStorage {
         }
         let encrypted = std::fs::read(&self.file_path)
             .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
-        let decrypted = Self::decrypt(&encrypted)?;
+        let decrypted = crate::infrastructure::dpapi_crypto::decrypt(&encrypted)?;
         let json = String::from_utf8(decrypted)
             .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
         let token: AuthToken = serde_json::from_str(&json)
