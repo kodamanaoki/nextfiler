@@ -23,7 +23,7 @@
 //!
 //! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
 
-use super::{PaneController, WindowState};
+use super::{LayoutController, PaneController, WindowState};
 use crate::presentation::components::command_catalog;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
@@ -52,9 +52,13 @@ impl OmnibarController {
     /// 代入と可視の更新を必ず対にする。`omnibar_mode` を直接代入すると、入力モードなのに
     /// COMBOBOX が隠れたまま（＝フォーカスも入力も届かない）といった不整合が起きるため、
     /// 全モード遷移はここを通す。
-    fn set_mode(state: &mut WindowState, mode: OmnibarMode) {
+    fn set_mode(state: &mut WindowState, window: HWND, mode: OmnibarMode) {
         state.ui.ui_components.omnibar_mode = mode;
         Self::apply_mode_visibility(state);
+        // #833: モード変化に合わせて帯の実効 Mica を再適用する。編集系モードへ入れば帯を不透明化
+        // （COMBOBOX の退色防止）、パンくずへ戻れば Mica を復帰する。全モード遷移がこの 1 箇所を
+        // 通るため、入口ごとの貼り忘れが起きない。
+        LayoutController::apply_header_backdrop(state, window);
     }
 
     /// パス編集モード（COMBOBOX 可視）へ入る（#676）。
@@ -67,7 +71,7 @@ impl OmnibarController {
         Self::dismiss_command_if_active(state, window);
         Self::dismiss_search_if_active(state, window);
 
-        Self::set_mode(state, OmnibarMode::Edit);
+        Self::set_mode(state, window, OmnibarMode::Edit);
         // 編集開始時点の現在パスを流し込む（mode==Edit は refresh のパス書き込みを許すモード）。
         PaneController::refresh_address_drive_bar(state, true);
 
@@ -78,8 +82,8 @@ impl OmnibarController {
     }
 
     /// 編集モードを抜けてパンくずモードへ戻す（#676）。Escape / フォーカス喪失の共通経路。
-    pub fn deactivate_edit(state: &mut WindowState) {
-        Self::set_mode(state, OmnibarMode::Breadcrumb);
+    pub fn deactivate_edit(state: &mut WindowState, window: HWND) {
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         Self::restore_path_mode(state);
     }
 
@@ -116,9 +120,9 @@ impl OmnibarController {
 
     /// フィルタモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
     /// 既にフィルタモードなら入力欄へフォーカスを戻すだけ。
-    pub fn activate(state: &mut WindowState, _window: HWND) {
+    pub fn activate(state: &mut WindowState, window: HWND) {
         let already = Self::is_active(state);
-        Self::set_mode(state, OmnibarMode::Filter);
+        Self::set_mode(state, window, OmnibarMode::Filter);
         // 同一ディレクトリ refresh でフィルタを維持するための基準ディレクトリを記録する。
         if !already {
             state.ui.ui_components.omnibar_filter_origin = Self::active_pane_canonical(state);
@@ -161,7 +165,7 @@ impl OmnibarController {
 
     /// フィルタモードを抜ける（パスモードへ戻る）。フィルタを解除し、Omnibar へ現在パスを
     /// 復元し、リストへフォーカスを戻す。
-    pub fn deactivate(state: &mut WindowState, _window: HWND) {
+    pub fn deactivate(state: &mut WindowState, window: HWND) {
         // モデルのフィルタを解除（全件表示へ復帰）。
         if let Some(lv) = Self::active_list_view(state) {
             lv.set_filter(None);
@@ -171,7 +175,7 @@ impl OmnibarController {
         PaneController::seed_roles_updater_for_pane(state, idx);
         // モードを戻してから Omnibar 表示を現在パスへ復元する（mode==Breadcrumb なので
         // refresh のパス上書きガードは効かない）。
-        Self::set_mode(state, OmnibarMode::Breadcrumb);
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_filter_origin = None;
         Self::restore_path_mode(state);
         PaneController::update_status_bar(state);
@@ -204,11 +208,11 @@ impl OmnibarController {
     ///
     /// 入力を破棄してパンくずへ戻す（Explorer / Files と同じ）。フォーカスは既に他所へ
     /// 移っているので奪い返さない。
-    pub fn on_edit_focus_lost(state: &mut WindowState) {
+    pub fn on_edit_focus_lost(state: &mut WindowState, window: HWND) {
         if state.ui.ui_components.omnibar_mode != OmnibarMode::Edit {
             return;
         }
-        Self::set_mode(state, OmnibarMode::Breadcrumb);
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         Self::restore_path_display(state);
     }
 
@@ -231,7 +235,7 @@ impl OmnibarController {
         if Self::is_active(state) {
             Self::deactivate(state, window);
         }
-        Self::set_mode(state, OmnibarMode::Command);
+        Self::set_mode(state, window, OmnibarMode::Command);
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_path("");
             ab.set_cue_banner(Some(&crate::fl!("omnibar-command-placeholder")));
@@ -292,8 +296,8 @@ impl OmnibarController {
     }
 
     /// コマンドモードを抜けてパスモードへ戻す。候補リストを消して履歴を復元し、パスを書き戻す。
-    pub fn deactivate_command(state: &mut WindowState, _window: HWND) {
-        Self::set_mode(state, OmnibarMode::Breadcrumb);
+    pub fn deactivate_command(state: &mut WindowState, window: HWND) {
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_command_results.clear();
         // 候補で差し替えたリストを片付け、履歴ドロップダウンを復元する。
         Self::rebuild_history_items(state);
@@ -322,7 +326,7 @@ impl OmnibarController {
         Self::dismiss_if_active(state, window);
         Self::dismiss_command_if_active(state, window);
         let already = Self::is_search_active(state);
-        Self::set_mode(state, OmnibarMode::Search);
+        Self::set_mode(state, window, OmnibarMode::Search);
         // 同一ディレクトリ refresh で検索語を維持するための基準ディレクトリを記録する。
         if !already {
             state.ui.ui_components.omnibar_search_origin = Self::active_pane_canonical(state);
@@ -372,8 +376,8 @@ impl OmnibarController {
     }
 
     /// 検索モードを抜けてパスモードへ戻す。Omnibar へ現在パスを復元し、リストへフォーカスを戻す。
-    pub fn deactivate_search(state: &mut WindowState, _window: HWND) {
-        Self::set_mode(state, OmnibarMode::Breadcrumb);
+    pub fn deactivate_search(state: &mut WindowState, window: HWND) {
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_search_origin = None;
         Self::restore_path_mode(state);
     }

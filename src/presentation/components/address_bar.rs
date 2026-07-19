@@ -1,14 +1,64 @@
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_GETITEMDATA, CB_GETLBTEXT,
     CB_GETLBTEXTLEN, CB_INSERTSTRING, CB_SETEDITSEL, CB_SETITEMDATA, CB_SHOWDROPDOWN, CBS_DROPDOWN,
     CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, SetWindowTextW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_NCDESTROY, WM_SETFONT,
+    WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
+/// アドレスバー COMBOBOX のダーク配色（#833）。サブクラスの `WM_CTLCOLOR*` が参照する。
+/// `brush` が `Some` のときだけダーク描画し、`None`（ライト）は既定描画へフォールバックする。
+struct ComboTheme {
+    brush: Option<windows::Win32::Graphics::Gdi::HBRUSH>,
+    text: COLORREF,
+    bg: COLORREF,
+}
+
+/// サブクラス識別子（1 コントロールにつき一意であればよい）。
+const COMBO_SUBCLASS_ID: usize = 1;
+
 pub struct AddressBar {
     handle: HWND,
+    /// ダーク配色データ（サブクラスへ `dwRefData` として渡すため生存が安定な生ポインタで保持）。
+    /// アプリ生存 = このコントロール生存のため、明示解放せずプロセス終了時に OS へ委ねる
+    /// （サブクラスの `WM_NCDESTROY` と Drop の二重解放を避ける）。
+    theme: *mut ComboTheme,
+}
+
+/// COMBOBOX のサブクラスプロシージャ（#833）。システム COMBOBOX は内部 EDIT／ドロップダウン
+/// リストが送る `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` を自身で処理し親（メインウィンドウ）へ
+/// 転送しない。そのため COMBOBOX 自体をサブクラス化してここで暗色ブラシ・文字色を返す。
+unsafe extern "system" fn combo_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    ref_data: usize,
+) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::{HDC, SetBkColor, SetTextColor};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    unsafe {
+        match msg {
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let theme = &*(ref_data as *const ComboTheme);
+                if let Some(brush) = theme.brush {
+                    let hdc = HDC(wparam.0 as *mut _);
+                    let _ = SetTextColor(hdc, theme.text);
+                    let _ = SetBkColor(hdc, theme.bg);
+                    return LRESULT(brush.0 as isize);
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(combo_subclass_proc), COMBO_SUBCLASS_ID);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
 }
 
 impl AddressBar {
@@ -31,7 +81,78 @@ impl AddressBar {
                 None,
             )?;
 
-            Ok(Self { handle })
+            // ダーク配色データを確保し COMBOBOX をサブクラス化する（#833）。COMBOBOX は内部
+            // EDIT／リストの WM_CTLCOLOR* を親へ転送しないため、ここで捕まえて暗色を返す。
+            let theme = Box::into_raw(Box::new(ComboTheme {
+                brush: None,
+                text: COLORREF(0),
+                bg: COLORREF(0),
+            }));
+            use windows::Win32::UI::Shell::SetWindowSubclass;
+            let _ = SetWindowSubclass(
+                handle,
+                Some(combo_subclass_proc),
+                COMBO_SUBCLASS_ID,
+                theme as usize,
+            );
+
+            Ok(Self { handle, theme })
+        }
+    }
+
+    /// システム COMBOBOX をダークモードへ追随させる（#833）。編集モードでヘッダー帯を不透明化
+    /// （案A）しても、COMBOBOX 自体はダークテーマ未適用だと白背景黒文字のままになる。
+    /// `DarkMode_CFD` テーマと `AllowDarkModeForWindow` を COMBOBOX 本体・EDIT 子・ドロップダウン
+    /// リストへ適用して非クライアント（ドロップダウンボタン／枠／スクロールバー）を暗くし、
+    /// EDIT／リストのクライアント背景色・文字色はサブクラスの `WM_CTLCOLOR*` が返す暗色ブラシで与える。
+    /// ライト時はブラシ `None`＝既定描画へフォールバックする（白背景黒文字＝Explorer 同等）。
+    pub fn apply_dark_mode(&self, is_dark: bool, text: COLORREF, bg: COLORREF) {
+        use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, InvalidateRect};
+        use windows::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo, SetWindowTheme};
+        unsafe {
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            let have_info = GetComboBoxInfo(self.handle, &mut info).is_ok();
+            // EDIT 子（hwndItem）はテーマを当てない: DarkMode_CFD を当てるとテーマ描画が
+            // WM_CTLCOLOREDIT の送出を抑止し、暗色ブラシを返せなくなる（実測）。EDIT の背景は
+            // WM_CTLCOLOREDIT のブラシで暗くする。
+            let targets = [
+                self.handle,
+                if have_info {
+                    info.hwndList
+                } else {
+                    HWND::default()
+                },
+            ];
+            let sub = if is_dark {
+                w!("DarkMode_CFD")
+            } else {
+                PCWSTR::null()
+            };
+            for h in targets {
+                if h.is_invalid() {
+                    continue;
+                }
+                crate::presentation::dark_mode::allow_dark_mode_for_window(h, is_dark);
+                let _ = SetWindowTheme(h, sub, PCWSTR::null());
+            }
+
+            // サブクラスが参照する暗色ブラシ・色を更新する。旧ブラシは破棄し、ダーク時のみ作り直す。
+            if !self.theme.is_null() {
+                let t = &mut *self.theme;
+                if let Some(old) = t.brush.take() {
+                    let _ = DeleteObject(old.into());
+                }
+                if is_dark {
+                    t.brush = Some(CreateSolidBrush(bg));
+                    t.text = text;
+                    t.bg = bg;
+                }
+            }
+            // 新しい配色で EDIT／本体を塗り直す。
+            let _ = InvalidateRect(Some(self.handle), None, true);
         }
     }
 }

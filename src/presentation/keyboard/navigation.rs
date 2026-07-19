@@ -727,7 +727,9 @@ impl KeyboardHandler {
         if state.ui.ui_components.omnibar_mode
             == crate::presentation::components::omnibar::OmnibarMode::Edit
         {
-            crate::presentation::windows::window_state::OmnibarController::deactivate_edit(state);
+            crate::presentation::windows::window_state::OmnibarController::deactivate_edit(
+                state, window,
+            );
             return Some(LRESULT(0));
         }
 
