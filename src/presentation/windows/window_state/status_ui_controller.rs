@@ -193,7 +193,7 @@ impl StatusUiController {
     /// あれはフォーカスがツリーにあるときツリーのノードを対象にするので、ここでリストだけを
     /// 見るとボタンが「押せないのにメニューからは実行できる」状態になる。パスや名前は要らない
     /// ため、有無の判定だけで済ませる。
-    fn command_context(state: &WindowState) -> CommandContext {
+    pub(crate) fn command_context(state: &WindowState) -> CommandContext {
         let Some(pane) = state
             .ui
             .pane_manager

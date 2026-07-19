@@ -40,7 +40,7 @@ impl FileOpsHandler {
         }
 
         // すべて選択（#677）。メニューに載っていながら長らく未配線だった
-        // （`command_catalog` の但し書き参照）。コマンドバーの「…」から呼べるようにするため配線する。
+        // （レジストリでは `in_palette: false`）。コマンドバーの「…」から呼べるようにするため配線する。
         if id_val == menu::IDM_EDIT_SELECT_ALL {
             if let Some(pane) = state
                 .ui

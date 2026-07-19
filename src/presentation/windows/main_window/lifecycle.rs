@@ -313,6 +313,13 @@ pub unsafe fn handle(
                         }
                     }
                 }
+
+                // コマンドの文脈依存の有効/無効をメニューバーにも反映する（#876）。ツールバーと
+                // 同じ `CommandContext`・同じレジストリで判定し、開いたサブメニューに含まれる
+                // 文脈依存コマンド（コピー / 移動 / 削除 / 名前の変更 / すべて選択 / 新規フォルダー）
+                // だけを灰色化する（そのサブメニューに無い id への `EnableMenuItem` は no-op）。
+                let ctx = StatusUiController::command_context(state);
+                crate::presentation::command_registry::apply_menu_enable(hmenu, &ctx);
             }
             Some(LRESULT(0))
         }

@@ -1,5 +1,6 @@
 pub mod breadcrumb;
 pub mod command_handler;
+pub mod command_registry;
 pub mod components;
 pub mod constants;
 pub mod dark_mode;

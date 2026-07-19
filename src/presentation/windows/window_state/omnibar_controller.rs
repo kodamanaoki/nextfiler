@@ -24,7 +24,7 @@
 //! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
 
 use super::{LayoutController, WindowState};
-use crate::presentation::components::command_catalog;
+use crate::presentation::command_registry;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
 use crate::presentation::windows::window_state::{
@@ -385,18 +385,24 @@ impl OmnibarController {
         Self::restore_path_mode(state);
     }
 
-    /// カタログをファジー絞り込みして COMBOBOX の候補リストを差し替え、`omnibar_command_results`
+    /// レジストリをファジー絞り込みして COMBOBOX の候補リストを差し替え、`omnibar_command_results`
     /// を表示順で同期する。
+    ///
+    /// 掲載対象はパレット掲載（`in_palette`）かつ**現在の文脈で実行可能**なコマンドに限る（#876）。
+    /// COMBOBOX はグレーアウト表示ができないため、選択が無いときの「コピー」等、実行できない
+    /// コマンドは候補から外す。
     fn populate_command_candidates(state: &mut WindowState, query: &str) {
-        let mut scored: Vec<(i32, usize, String)> = command_catalog::COMMANDS
+        let ctx = StatusUiController::command_context(state);
+        let mut scored: Vec<(i32, usize, String)> = command_registry::COMMANDS
             .iter()
+            .filter(|c| c.in_palette && (c.enabled)(&ctx))
             .filter_map(|c| {
                 let name = crate::infrastructure::i18n::tr(c.name_key);
                 // 表示名（日本語含む）＋英語エイリアスの最大スコアで照合する。
-                let score = command_catalog::best_score(query, &name, c.aliases)?;
+                let score = command_registry::best_score(query, &name, c.aliases)?;
                 // 代表単語は「全コマンドで一意な語」のときだけ併記する（login/logout のように
                 // 重複する語は打っても唯一に絞れないため併記しない）。
-                let label = match command_catalog::representative(c) {
+                let label = match command_registry::representative(c) {
                     Some(kw) => format!("{name}  —  {kw}"),
                     None => name,
                 };
