@@ -436,7 +436,14 @@ fn test_apply_view_props_job_collects_descendant_urls_dfs() {
 
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let dir = |name: &str, path: &str| {
-        FileItem::new(name.into(), PathBuf::from(path), FileType::Directory, 0, None, 0)
+        FileItem::new(
+            name.into(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
     };
     let file = |name: &str, path: &str| {
         FileItem::new(name.into(), PathBuf::from(path), FileType::File, 0, None, 0)
@@ -450,7 +457,10 @@ fn test_apply_view_props_job_collects_descendant_urls_dfs() {
             file("f.txt", r"C:\root\f.txt"),
         ],
     );
-    fs.set_directory_listing(PathBuf::from(r"C:\root\a"), vec![dir("a1", r"C:\root\a\a1")]);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\root\a"),
+        vec![dir("a1", r"C:\root\a\a1")],
+    );
     fs.set_directory_listing(PathBuf::from(r"C:\root\a\a1"), vec![]);
     fs.set_directory_listing(PathBuf::from(r"C:\root\b"), vec![]);
 
@@ -565,10 +575,16 @@ fn test_apply_view_props_job_propagates_root_error_but_skips_descendant_errors()
         fs: fs2,
         collected: collected.clone(),
     };
-    assert!(run_job(&job2).is_ok(), "配下のエラーはジョブ全体を失敗させない");
+    assert!(
+        run_job(&job2).is_ok(),
+        "配下のエラーはジョブ全体を失敗させない"
+    );
     assert_eq!(
         *collected.lock().unwrap(),
-        vec!["file:///C:/root/bad".to_string(), "file:///C:/root/good".to_string()],
+        vec![
+            "file:///C:/root/bad".to_string(),
+            "file:///C:/root/good".to_string()
+        ],
         "bad は収集し（実在フォルダー）、その配下エラーは黙ってスキップ"
     );
 }

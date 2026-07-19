@@ -1970,6 +1970,7 @@ mod tests {
                 progress_dialog_shown: false,
                 current_op_label: None,
                 pending_op_labels: Default::default(),
+                pending_apply_view_props: Default::default(),
                 last_focused_hwnd: None,
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),

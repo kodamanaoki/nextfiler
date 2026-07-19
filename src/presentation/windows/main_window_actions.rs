@@ -163,13 +163,28 @@ impl MainWindowActions {
                         }
                     } else {
                         // 選択なし: 新規作成・更新メニュー
-                        builder
+                        let builder = builder
                             .add_item(menu::IDM_DIR_NEW, &crate::fl!("menu-dir-new"))
                             .add_separator()
                             .add_item(
                                 menu::IDM_VIEW_REFRESH,
                                 &crate::fl!("menu-view-refresh-context"),
+                            );
+                        // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。検索結果
+                        // （一時ビュー）とごみ箱では意味を持たないため出さない。
+                        let is_search = state.ui.pane_manager.panes[idx]
+                            .get_current_path()
+                            .search_base()
+                            .is_some();
+                        let builder = if is_search || is_in_recycle_bin {
+                            builder
+                        } else {
+                            builder.add_item(
+                                menu::IDM_VIEW_APPLY_VIEWPROPS,
+                                &crate::fl!("menu-view-apply-viewprops"),
                             )
+                        };
+                        builder
                             .add_separator()
                             .add_disabled_item(0, &crate::fl!("menu-file-properties"))
                     };

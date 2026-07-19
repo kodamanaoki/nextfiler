@@ -15,10 +15,14 @@ use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::application::roles_updater::RoleResolver;
 use crate::application::roles_updater::ViewportRolesUpdater;
 use crate::domain::FileSystem;
-use crate::domain::config::ConfigStore;
+use crate::domain::config::{ConfigStore, ViewProperties};
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// 実行中の `ApplyViewPropsJob`（#485）1 件分の保留状態: 走査ワーカーと共有する子孫 URL の
+/// 収集バッファと、適用するビュー設定スナップショット。完了通知でこの組を引いて config へ適用する。
+pub type ApplyViewPropsPending = (Arc<Mutex<Vec<String>>>, ViewProperties);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusedPane {
@@ -86,6 +90,11 @@ pub struct UIState {
     pub current_op_label: Option<String>,
     /// 投入済みジョブごとの操作ラベル。ダイアログ生成時に参照する。
     pub pending_op_labels: HashMap<JobId, String>,
+    /// 実行中の `ApplyViewPropsJob`（#485）ごとの、収集先（走査ワーカーと共有する子孫 URL の
+    /// バッファ）と適用するビュー設定スナップショット。完了通知（`op_type=APPLY_VIEW_PROPS`）で
+    /// このエントリを引き、UI スレッド上で config へ一括適用・保存する（config 書き込みを
+    /// UI スレッド単独に保つため、走査ジョブ自身は config に触れない）。
+    pub pending_apply_view_props: HashMap<JobId, ApplyViewPropsPending>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。

@@ -2453,7 +2453,8 @@ fn test_child_for_listing_item_url_chain_joins_by_name() {
     // SharePoint / OneDrive / Dropbox は URL チェーン系。表示名で join する
     // （生パスが絶対でも ID ベースでもないため）。
     let parent = sample_dropbox();
-    let child = parent.child_for_listing_item("https://www.dropbox.com/home/Work/Projects", "Projects");
+    let child =
+        parent.child_for_listing_item("https://www.dropbox.com/home/Work/Projects", "Projects");
     assert_eq!(child, parent.join("Projects"));
 }
 
