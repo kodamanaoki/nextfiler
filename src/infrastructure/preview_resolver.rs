@@ -2,7 +2,7 @@
 //!
 //! [`crate::application::preview::PreviewResolver`] の既定実装。拡張子で分類し、画像は WIC で
 //! 32bpp DIB へデコード、テキストは先頭プレフィックスを読んでエンコーディング判定する。いずれにも
-//! 該当しない形式は現段階ではメタ表示へ落とす（IPreviewHandler ホスティングは Phase C）。
+//! 該当しない形式はメタ表示へ落とす（IPreviewHandler ホスティングは #849 で追加予定）。
 //!
 //! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA 初期化済み
 //! （[`crate::infrastructure::com_scope::ComScope`]）のため、本モジュールでは追加の COM 初期化を
@@ -104,7 +104,7 @@ impl PreviewResolver for NativePreviewResolver {
         match preview::classify(&request.path) {
             PreviewCategory::Image => self.resolve_image(request),
             PreviewCategory::Text => self.resolve_text(request),
-            // Phase C で IPreviewHandler を試すが、現段階では未対応メタ表示へ落とす。
+            // #849 で IPreviewHandler を試す予定。現段階では未対応メタ表示へ落とす。
             PreviewCategory::Other => Ok(meta(request, MetaReason::Unsupported)),
         }
     }
