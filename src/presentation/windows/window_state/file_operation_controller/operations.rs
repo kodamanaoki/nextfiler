@@ -1296,6 +1296,21 @@ impl FileOperationController {
             .get_current_path()
             .to_path_buf();
         let ctx = OperationContext::from_state(state);
+
+        // アクティブ FS が圧縮能力を持たない（クラウド等）場合は、アーカイブ名入力ダイアログを
+        // 出す前にグレースフルに不可を伝える（#468）。ジョブ実行時の生 I/O エラー
+        // （"File system does not support compression operations"）を回避する。
+        if ctx.active_fs.as_compressible().is_none() {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-compress-unsupported"
+                )));
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+
         let title = crate::fl!("op-compress-title");
 
         // 既定名は先頭選択ファイルの実名 (`FileItem.name`) を基底にする。パス由来の
@@ -1346,6 +1361,20 @@ impl FileOperationController {
             .get_current_path()
             .to_input_default();
         let ctx = OperationContext::from_state(state);
+
+        // 展開は ExtractJob がソース（アーカイブ）側 FS の圧縮能力を要求する。アクティブ FS が
+        // 非対応（クラウド等）なら、宛先入力ダイアログを出す前にグレースフルに不可を伝える（#468）。
+        if ctx.active_fs.as_compressible().is_none() {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-extract-unsupported"
+                )));
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+
         let title = crate::fl!("toolbar-unpack");
 
         if let Some(dest_path_str) = ctx
