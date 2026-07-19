@@ -14,7 +14,7 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | TreeView | [treeview.md](treeview.md) | オーナードロー統一ビュー `ItemListView`（ツリーモード） | `TreeViewOperation` |
 | TabControl | [tab_control.md](tab_control.md) | カスタム `NextfilerTabBar` | `TabControlOperation` |
 | AddressBar | [address_bar.md](address_bar.md) | `WC_COMBOBOX`（`CBS_DROPDOWN`） | `AddressBarOperation` |
-| DriveBar | [drive_bar.md](drive_bar.md) | `WC_COMBOBOX`（`CBS_DROPDOWNLIST`） | `DriveBarOperation` |
+| DriveBar | [drive_bar.md](drive_bar.md) | カスタム `NextfilerDriveBar`（自前描画） | `DriveBarOperation` |
 | StatusBar | [status_bar.md](status_bar.md) | `STATUSCLASSNAMEW` | `StatusBarOperation` |
 | Toolbar | [toolbar.md](toolbar.md) | `BS_PUSHBUTTON` × 6 | `ToolbarOperation` |
 | ToastNotification | [toast_notification.md](toast_notification.md) | カスタム `NextFilerToast` | なし |

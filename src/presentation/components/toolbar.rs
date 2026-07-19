@@ -16,12 +16,11 @@ use crate::presentation::components::drive_bar::DriveBar;
 use crate::presentation::components::specs::DriveBarOperation;
 use crate::presentation::components::tooltip::Tooltip;
 use crate::presentation::constants::layout::{
-    COMMAND_BAR_BUTTON_GAP, COMMAND_BAR_BUTTON_SIZE, COMMAND_BAR_DRIVE_DROPDOWN_HEIGHT,
-    COMMAND_BAR_DRIVE_WIDTH, COMMAND_BAR_ICON_SIZE, COMMAND_BAR_SEPARATOR_HEIGHT,
-    COMMAND_BAR_SEPARATOR_MARGIN,
+    COMMAND_BAR_BUTTON_GAP, COMMAND_BAR_BUTTON_SIZE, COMMAND_BAR_DRIVE_WIDTH,
+    COMMAND_BAR_ICON_SIZE, COMMAND_BAR_SEPARATOR_HEIGHT, COMMAND_BAR_SEPARATOR_MARGIN,
 };
 use crate::presentation::glyph_icon::{self, glyph};
-use crate::presentation::theme::CommandBarColors;
+use crate::presentation::theme::{CommandBarColors, DriveBarColors};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -237,12 +236,21 @@ impl Toolbar {
     }
 
     /// 配色・DPI・フォントを反映する。DPI 変更とテーマ切替の双方から呼ばれる。
-    pub fn apply_theme(&mut self, colors: CommandBarColors, dpi: u32, font: HFONT) {
+    ///
+    /// `drive_colors` は DriveBar（#832）用の別配色。DriveBar は Mica 帯上の不透明な島として
+    /// 描くため、コマンドバー本体（背景と一体）とは配色の導出が異なる。
+    pub fn apply_theme(
+        &mut self,
+        colors: CommandBarColors,
+        drive_colors: DriveBarColors,
+        dpi: u32,
+        font: HFONT,
+    ) {
         self.state.colors = colors;
         self.state.dpi = dpi;
         self.rebuild_icons();
         if let Some(db) = &self.drive_bar {
-            db.apply_font(font);
+            db.apply_theme(drive_colors, dpi, font);
         }
         // 言語切替でもツールチップ文言が変わるため、ここで一緒に張り替える。
         self.refresh_tooltips();
@@ -287,12 +295,11 @@ impl Toolbar {
             let _ = SetWindowPos(self.handle, None, x, y, width, height, SWP_NOZORDER);
         }
 
-        // ドライブコンボだけは子ウィンドウのまま。バーの外（親の座標系）に置く。
+        // DriveBar（#832）だけは子ウィンドウのまま。バーの外（親の座標系）に置く。
+        // 島の高さはボタンと揃え、帯の中で縦中央に置く。ドロップダウンは別窓（TrackPopupMenu）
+        // のため、ウィンドウ自体はフィールド高で足りる。
         if let Some(db) = &self.drive_bar {
-            db.set_item_height(-1, btn);
-            let dropdown_height = self.scale(COMMAND_BAR_DRIVE_DROPDOWN_HEIGHT);
-            // コンボの高さはボタンと揃え、帯の中で縦中央に置く。
-            db.resize(x, y + (height - btn) / 2, drive_width, dropdown_height);
+            db.resize(x, y + (height - btn) / 2, drive_width, btn);
         }
 
         self.recompute_layout(drive_width + gap, width, height, btn, gap, icon_px);
@@ -445,8 +452,14 @@ impl super::specs::ToolbarOperation for Toolbar {
         self.resize(x, y, width, height);
     }
 
-    fn apply_theme(&mut self, colors: CommandBarColors, dpi: u32, font: HFONT) {
-        self.apply_theme(colors, dpi, font);
+    fn apply_theme(
+        &mut self,
+        colors: CommandBarColors,
+        drive_colors: DriveBarColors,
+        dpi: u32,
+        font: HFONT,
+    ) {
+        self.apply_theme(colors, drive_colors, dpi, font);
     }
 
     fn set_command_context(&mut self, context: CommandContext) {
@@ -461,6 +474,11 @@ impl super::specs::ToolbarOperation for Toolbar {
         if self.state.mica_active != active {
             self.state.mica_active = active;
             self.invalidate();
+        }
+        // DriveBar（#832）も同じ帯上にあり、Mica 可否で島の描き方を変える。変化検出は
+        // DriveBar 側が持つため無条件に伝える。
+        if let Some(db) = &self.drive_bar {
+            db.set_mica_active(active);
         }
     }
 }

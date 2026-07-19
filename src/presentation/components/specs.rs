@@ -4,7 +4,7 @@ use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::breadcrumb::BreadcrumbSegment;
 use crate::presentation::components::toolbar::CommandContext;
-use crate::presentation::theme::{CommandBarColors, Theme};
+use crate::presentation::theme::{CommandBarColors, DriveBarColors, Theme};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
@@ -436,7 +436,15 @@ pub trait ToolbarOperation {
     /// `&Theme` ではなく Copy な導出値を受け取る。呼び出し側（`LayoutController`）は
     /// `state.ui.theme_state` と `state.ui.ui_components.toolbar` を同時に借りるため、
     /// テーマへの参照を持ったままバーを可変借用できない。
-    fn apply_theme(&mut self, colors: CommandBarColors, dpi: u32, font: HFONT);
+    /// `drive_colors` は DriveBar（#832）用の別配色。DriveBar は Mica 帯上の不透明な島として
+    /// 描くため、コマンドバー本体とは配色の導出が異なる。
+    fn apply_theme(
+        &mut self,
+        colors: CommandBarColors,
+        drive_colors: DriveBarColors,
+        dpi: u32,
+        font: HFONT,
+    );
     /// コマンドの実行可否を更新する。
     fn set_command_context(&mut self, context: CommandContext);
     /// 「…」オーバーフローに載せるコマンドを `(IDM_*, 有効)` の並びで返す。
