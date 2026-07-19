@@ -39,9 +39,14 @@ pub struct ConnectionProfile {
 impl ConnectionProfile {
     /// 資格情報ストアのキー（DPAPI ファイル名の基）を導出する。
     ///
-    /// `<scheme>_<host>[_<path>]` を、ファイル名に使えない文字をアンダースコアへ置換して生成する。
-    /// SMB では `scheme="smb"` / `host=server` / `path=Some(share)` となり、旧実装の
-    /// `smb_<server>_<share>` と完全一致する（既存 DPAPI ファイルをそのまま解決できる）。
+    /// `<scheme>_<host>[_p<port>][_<path>]` を、ファイル名に使えない文字をアンダースコアへ
+    /// 置換して生成する。`port` は接続先 identity の一部であり、異なるポートは異なる資格情報を
+    /// 指すため必ずキーに含める（例: `sftp://host:22` と `sftp://host:2222` を区別し、資格情報の
+    /// 取り違え・上書きを防ぐ）。ポートセグメントは `path` との衝突を避けるため `p` を接頭する。
+    ///
+    /// `port=None` のときはポートセグメントを省くため、SMB（`scheme="smb"` / `host=server` /
+    /// `port=None` / `path=Some(share)`）では旧実装の `smb_<server>_<share>` と完全一致する
+    /// （既存 DPAPI ファイルをそのまま解決できる）。
     pub fn credential_key(&self) -> String {
         let sanitize = |s: &str| {
             s.chars()
@@ -55,6 +60,9 @@ impl ConnectionProfile {
                 .collect::<String>()
         };
         let mut key = format!("{}_{}", sanitize(&self.scheme), sanitize(&self.host));
+        if let Some(port) = self.port {
+            key.push_str(&format!("_p{}", port));
+        }
         if let Some(path) = &self.path {
             key.push('_');
             key.push_str(&sanitize(path));
@@ -62,9 +70,14 @@ impl ConnectionProfile {
         key
     }
 
-    /// 同一の接続先（scheme / host / path）を指すかを返す。重複エントリの判定に使う。
+    /// 同一の接続先（scheme / host / port / path）を指すかを返す。重複エントリの判定に使う。
+    ///
+    /// `port` も identity に含める。異なるポートは別サービスであり、資格情報を共有させない。
     pub fn same_endpoint(&self, other: &ConnectionProfile) -> bool {
-        self.scheme == other.scheme && self.host == other.host && self.path == other.path
+        self.scheme == other.scheme
+            && self.host == other.host
+            && self.port == other.port
+            && self.path == other.path
     }
 }
 
@@ -115,6 +128,47 @@ mod tests {
         assert_eq!(profile.credential_key(), "smb_host");
     }
 
+    fn sftp_profile(host: &str, port: Option<u16>) -> ConnectionProfile {
+        ConnectionProfile {
+            scheme: "sftp".to_string(),
+            host: host.to_string(),
+            port,
+            path: None,
+            username: Some("user".to_string()),
+            domain: None,
+            display_name: None,
+            credential_kind: Some(CredentialKind::PrivateKey),
+        }
+    }
+
+    #[test]
+    fn test_credential_key_includes_port() {
+        // port は identity の一部。異なるポートは異なるキーになること（資格情報の取り違え防止）。
+        let a = sftp_profile("host", Some(22));
+        let b = sftp_profile("host", Some(2222));
+        assert_eq!(a.credential_key(), "sftp_host_p22");
+        assert_eq!(b.credential_key(), "sftp_host_p2222");
+        assert_ne!(a.credential_key(), b.credential_key());
+    }
+
+    #[test]
+    fn test_credential_key_port_none_omits_segment() {
+        // port=None ならポートセグメントを省く（SMB の旧キー互換を維持する要件）。
+        let profile = sftp_profile("host", None);
+        assert_eq!(profile.credential_key(), "sftp_host");
+    }
+
+    #[test]
+    fn test_credential_key_port_disambiguated_from_path() {
+        // `p` 接頭により、port=22 と path="22" が衝突しないこと。
+        let with_port = sftp_profile("host", Some(22));
+        let mut with_path = sftp_profile("host", None);
+        with_path.path = Some("22".to_string());
+        assert_eq!(with_port.credential_key(), "sftp_host_p22");
+        assert_eq!(with_path.credential_key(), "sftp_host_22");
+        assert_ne!(with_port.credential_key(), with_path.credential_key());
+    }
+
     #[test]
     fn test_same_endpoint() {
         let a = smb_profile("srv", "docs");
@@ -124,6 +178,21 @@ mod tests {
 
         let c = smb_profile("srv", "other");
         assert!(!a.same_endpoint(&c));
+    }
+
+    #[test]
+    fn test_same_endpoint_distinguishes_port() {
+        // 異なるポートは別接続先として扱い、資格情報を共有させない。
+        let a = sftp_profile("host", Some(22));
+        let b = sftp_profile("host", Some(2222));
+        assert!(!a.same_endpoint(&b), "ポート違いは別接続先");
+
+        let c = sftp_profile("host", Some(22));
+        assert!(a.same_endpoint(&c));
+
+        // port=None と port=Some も区別する。
+        let d = sftp_profile("host", None);
+        assert!(!a.same_endpoint(&d));
     }
 
     #[test]
