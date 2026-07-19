@@ -426,3 +426,165 @@ fn test_exclusive_queued_job_cancelled_before_run() {
     assert_eq!(manager.job_status(id_a), None);
     assert_eq!(manager.job_status(id_b), None);
 }
+
+// ---- ApplyViewPropsJob (#485 サブツリー走査) ----
+
+#[test]
+fn test_apply_view_props_job_collects_descendant_urls_dfs() {
+    use crate::domain::file_system::{FileItem, FileType};
+    use crate::domain::virtual_path::VirtualPath;
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let dir = |name: &str, path: &str| {
+        FileItem::new(
+            name.into(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    };
+    let file = |name: &str, path: &str| {
+        FileItem::new(name.into(), PathBuf::from(path), FileType::File, 0, None, 0)
+    };
+    // C:\root ├ a ├ a1 (leaf) └ b (leaf) + f.txt(ファイルは無視)
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\root"),
+        vec![
+            dir("a", r"C:\root\a"),
+            dir("b", r"C:\root\b"),
+            file("f.txt", r"C:\root\f.txt"),
+        ],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\root\a"),
+        vec![dir("a1", r"C:\root\a\a1")],
+    );
+    fs.set_directory_listing(PathBuf::from(r"C:\root\a\a1"), vec![]);
+    fs.set_directory_listing(PathBuf::from(r"C:\root\b"), vec![]);
+
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = ApplyViewPropsJob {
+        start: VirtualPath::from_physical(PathBuf::from(r"C:\root")),
+        fs: fs.clone(),
+        collected: collected.clone(),
+    };
+    assert_eq!(
+        job.op_type(),
+        crate::application::job_manager::file_op::APPLY_VIEW_PROPS
+    );
+    assert!(run_job(&job).is_ok());
+    // DFS 順で子孫フォルダーのみ（ファイルは除外・起点自身は含めない）。
+    assert_eq!(
+        *collected.lock().unwrap(),
+        vec![
+            "file:///C:/root/a".to_string(),
+            "file:///C:/root/a/a1".to_string(),
+            "file:///C:/root/b".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn test_apply_view_props_job_skips_reparse_points() {
+    use crate::domain::file_system::{FileItem, FileType};
+    use crate::domain::virtual_path::VirtualPath;
+
+    const REPARSE: u32 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\root"),
+        vec![
+            FileItem::new(
+                "normal".into(),
+                PathBuf::from(r"C:\root\normal"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "junction".into(),
+                PathBuf::from(r"C:\root\junction"),
+                FileType::Directory,
+                0,
+                None,
+                REPARSE,
+            ),
+        ],
+    );
+    fs.set_directory_listing(PathBuf::from(r"C:\root\normal"), vec![]);
+
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = ApplyViewPropsJob {
+        start: VirtualPath::from_physical(PathBuf::from(r"C:\root")),
+        fs,
+        collected: collected.clone(),
+    };
+    assert!(run_job(&job).is_ok());
+    // reparse point（junction）は収集も再帰もしない。
+    assert_eq!(
+        *collected.lock().unwrap(),
+        vec!["file:///C:/root/normal".to_string()]
+    );
+}
+
+#[test]
+fn test_apply_view_props_job_propagates_root_error_but_skips_descendant_errors() {
+    use crate::domain::file_system::{FileItem, FileType};
+    use crate::domain::virtual_path::VirtualPath;
+
+    // 起点自身が読めない → ジョブ失敗（0 件と区別）。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let job = ApplyViewPropsJob {
+        start: VirtualPath::from_physical(PathBuf::from(r"C:\missing")),
+        fs,
+        collected: Arc::new(Mutex::new(Vec::new())),
+    };
+    assert!(run_job(&job).is_err(), "起点の列挙エラーは伝播する");
+
+    // 配下が読めない子（bad）は、その子自身は収集しつつ subtree エラーはスキップして続行。
+    let fs2 = Arc::new(MockFileSystem::new(vec![]));
+    fs2.set_directory_listing(
+        PathBuf::from(r"C:\root"),
+        vec![
+            FileItem::new(
+                "bad".into(),
+                PathBuf::from(r"C:\root\bad"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "good".into(),
+                PathBuf::from(r"C:\root\good"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+        ],
+    );
+    // C:\root\bad は listing 未登録 → 列挙エラー（スキップされる）。good は空 listing。
+    fs2.set_directory_listing(PathBuf::from(r"C:\root\good"), vec![]);
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job2 = ApplyViewPropsJob {
+        start: VirtualPath::from_physical(PathBuf::from(r"C:\root")),
+        fs: fs2,
+        collected: collected.clone(),
+    };
+    assert!(
+        run_job(&job2).is_ok(),
+        "配下のエラーはジョブ全体を失敗させない"
+    );
+    assert_eq!(
+        *collected.lock().unwrap(),
+        vec![
+            "file:///C:/root/bad".to_string(),
+            "file:///C:/root/good".to_string()
+        ],
+        "bad は収集し（実在フォルダー）、その配下エラーは黙ってスキップ"
+    );
+}

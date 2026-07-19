@@ -2410,3 +2410,61 @@ fn test_fs_boundary_path_matches_variant_rules() {
         sample_dropbox().to_path_buf()
     );
 }
+
+// ─── child_for_listing_item（#485 サブツリー走査のキー導出） ─────────────────
+
+#[test]
+fn test_child_for_listing_item_physical_absolute() {
+    // 物理項目の path は絶対パス。そのまま Physical として復元する。
+    let parent = VirtualPath::Physical(PathBuf::from(r"C:\pics"));
+    let child = parent.child_for_listing_item(r"C:\pics\sub", "sub");
+    assert_eq!(child, VirtualPath::Physical(PathBuf::from(r"C:\pics\sub")));
+}
+
+#[test]
+fn test_child_for_listing_item_google_drive_uses_file_id() {
+    // GDrive は ID ベース。生パス `gdrive://<id>` から file_id を取り出し child チェーンへ。
+    let parent = sample_google_drive();
+    let child = parent.child_for_listing_item("gdrive://xyz789", "子フォルダ");
+    match child {
+        VirtualPath::GoogleDrive { segments } => {
+            assert_eq!(segments.last().unwrap().0, "xyz789");
+            assert_eq!(segments.last().unwrap().1, "子フォルダ");
+        }
+        other => panic!("GoogleDrive を期待: {other:?}"),
+    }
+}
+
+#[test]
+fn test_child_for_listing_item_box_uses_file_id() {
+    // Box も ID ベース。生パス `box://<id>` から folder_id を取り出す。
+    let parent = sample_box();
+    let child = parent.child_for_listing_item("box://456", "子");
+    match child {
+        VirtualPath::Box { segments } => {
+            assert_eq!(segments.last().unwrap().0, "456");
+        }
+        other => panic!("Box を期待: {other:?}"),
+    }
+}
+
+#[test]
+fn test_child_for_listing_item_url_chain_joins_by_name() {
+    // SharePoint / OneDrive / Dropbox は URL チェーン系。表示名で join する
+    // （生パスが絶対でも ID ベースでもないため）。
+    let parent = sample_dropbox();
+    let child =
+        parent.child_for_listing_item("https://www.dropbox.com/home/Work/Projects", "Projects");
+    assert_eq!(child, parent.join("Projects"));
+}
+
+#[test]
+fn test_child_for_listing_item_shell_parsing_name() {
+    // シェルパス（`::{...}`）はそのまま from_string で復元。
+    let parent = VirtualPath::Physical(PathBuf::from(r"C:\"));
+    let child = parent.child_for_listing_item("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "PC");
+    assert_eq!(
+        child,
+        VirtualPath::from_string("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+    );
+}

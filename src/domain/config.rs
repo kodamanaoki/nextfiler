@@ -375,6 +375,39 @@ impl AppConfig {
             .get_or_insert_with(BTreeMap::new)
             .extend(widths);
     }
+
+    /// `canonical_url` の実効ビュー設定を、フォルダー個別 → グローバル既定の順で解決して
+    /// `ViewProperties` に合成する（#485）。ハードコード既定は挟まず、どちらにも無い項目は
+    /// `None` のまま（＝そのフォルダーがハードコード既定へ落ちている項目は `None`）。
+    ///
+    /// サブツリー一括適用で「開始フォルダーの現在の見え方」をスナップショットし、子孫へ
+    /// 転写するために使う。各項目は既存の `resolved_*` を再利用して解決する
+    /// （`column_widths` は列単位オーバーレイ、他は folder→defaults フォールバック）。
+    pub fn resolved_view_properties(&self, canonical_url: &str) -> ViewProperties {
+        let (sort_role, sort_descending) = match self.resolved_sort(canonical_url) {
+            Some((role, descending)) => (Some(role), Some(descending)),
+            None => (None, None),
+        };
+        ViewProperties {
+            view_mode: self.resolved_view_mode(canonical_url),
+            sort_role,
+            sort_descending,
+            show_hidden: self.resolved_show_hidden(canonical_url),
+            visible_columns: self.resolved_visible_columns(canonical_url),
+            column_widths: self.resolved_column_widths(canonical_url),
+        }
+    }
+
+    /// `canonical_url` のフォルダー個別ビュー設定を `props` で**全置換**する（#485）。
+    /// サブツリー一括適用（`ApplyViewPropsJob` 相当）で、開始フォルダー以下の各フォルダーを
+    /// スナップショットに揃える。項目単位で他フィールドを保持する `set_folder_*` の部分 upsert と
+    /// 異なり、エントリ全体を置き換える（開始フォルダーで未設定＝`None` の項目は子孫でも `None` にし、
+    /// 同じ上位フォールバックへ揃えて subtree を一様にする）。無ければ新規エントリを作る。
+    pub fn apply_view_properties_to(&mut self, canonical_url: String, props: &ViewProperties) {
+        self.folder_views
+            .get_or_insert_with(BTreeMap::new)
+            .insert(canonical_url, props.clone());
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1370,6 +1403,103 @@ label = "旧ラベル"
         assert_eq!(
             config.resolved_column_widths("C:\\new"),
             Some(BTreeMap::from([("name".to_string(), 300)]))
+        );
+    }
+
+    #[test]
+    fn test_resolved_view_properties_composes_folder_over_defaults() {
+        // 実効ビュー設定は各項目 folder→defaults で解決して合成する（#485 スナップショット）。
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                view_mode: Some("details".to_string()),
+                sort_role: Some("name".to_string()),
+                sort_descending: Some(false),
+                show_hidden: Some(false),
+                column_widths: Some(BTreeMap::from([
+                    ("name".to_string(), 200),
+                    ("size".to_string(), 100),
+                ])),
+                ..Default::default()
+            }),
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    sort_role: Some("size".to_string()),
+                    sort_descending: Some(true),
+                    column_widths: Some(BTreeMap::from([("name".to_string(), 320)])),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let props = config.resolved_view_properties("C:\\pics");
+        assert_eq!(props.view_mode, Some("grid".to_string()));
+        assert_eq!(props.sort_role, Some("size".to_string()));
+        assert_eq!(props.sort_descending, Some(true));
+        assert_eq!(props.show_hidden, Some(false), "個別に無いのでdefaults");
+        // column_widths は列単位オーバーレイ（name=個別320, size=defaults100）。
+        assert_eq!(
+            props.column_widths,
+            Some(BTreeMap::from([
+                ("name".to_string(), 320),
+                ("size".to_string(), 100),
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_resolved_view_properties_all_none_when_unset() {
+        // どこにも設定が無ければ全項目 None（＝各項目ハードコード既定へ落ちている状態）。
+        let config = AppConfig::default();
+        let props = config.resolved_view_properties("C:\\any");
+        assert_eq!(props, ViewProperties::default());
+    }
+
+    #[test]
+    fn test_apply_view_properties_to_replaces_whole_entry() {
+        // 全置換: 子孫の既存エントリを props で丸ごと置き換える（他項目は保持しない）。
+        let snapshot = ViewProperties {
+            sort_role: Some("modified".to_string()),
+            sort_descending: Some(true),
+            ..Default::default()
+        };
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics\\sub".to_string(),
+                ViewProperties {
+                    // 子孫が持っていた独自設定（置換で消える）。
+                    view_mode: Some("grid".to_string()),
+                    visible_columns: Some(vec!["name".to_string()]),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.apply_view_properties_to("C:\\pics\\sub".to_string(), &snapshot);
+        let entry = config
+            .folder_views
+            .as_ref()
+            .and_then(|v| v.get("C:\\pics\\sub"))
+            .expect("entry");
+        assert_eq!(entry, &snapshot, "エントリ全体が snapshot に置換される");
+        assert_eq!(entry.view_mode, None, "子孫の旧view_modeは消える");
+        assert_eq!(entry.visible_columns, None, "子孫の旧列設定も消える");
+    }
+
+    #[test]
+    fn test_apply_view_properties_to_creates_entry_when_absent() {
+        // 未登録の子孫パスには新規エントリを作る。
+        let snapshot = ViewProperties {
+            sort_role: Some("size".to_string()),
+            sort_descending: Some(false),
+            ..Default::default()
+        };
+        let mut config = AppConfig::default();
+        config.apply_view_properties_to("C:\\new\\deep".to_string(), &snapshot);
+        assert_eq!(
+            config.resolved_sort("C:\\new\\deep"),
+            Some(("size".to_string(), false))
         );
     }
 

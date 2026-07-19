@@ -18,6 +18,7 @@ impl FileOperationLogic {
             op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
             op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
             op::RESTORE_ITEMS => crate::fl!("op-restore-title"),
+            op::APPLY_VIEW_PROPS => crate::fl!("progress-operation-apply-viewprops"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
     }

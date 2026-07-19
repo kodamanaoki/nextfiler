@@ -39,6 +39,21 @@ impl FileOperationController {
             return;
         }
 
+        // サブツリー一括適用（#485）: 走査ジョブが集めた子孫 URL 群へスナップショットを
+        // この UI スレッドで適用・保存する（config 書き込みを UI スレッド単独に保つ）。成功時のみ
+        // 適用し、キャンセル・エラー時は部分適用を避ける。ダイアログ close・processing カウント
+        // デクリメント・refresh は以降の汎用完了経路に委ねる（早期 return しない）。
+        if op_type == crate::application::job_manager::file_op::APPLY_VIEW_PROPS
+            && let Some((collected, snapshot)) = state.ui.pending_apply_view_props.remove(&job_id)
+            && result.is_ok()
+            && let Err(save_err) = Self::apply_collected_view_props(state, &collected, &snapshot)
+        {
+            // 保存失敗（権限不足・ディスク障害・シリアライズ失敗）を握り潰さず明示する。
+            // 握り潰すと 1 件も永続化されていないのに成功扱いで進捗ダイアログが閉じ、ユーザーが
+            // 適用できたと誤認する（#485 レビュー P2）。
+            Self::handle_error(state, window, op_type, &save_err);
+        }
+
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
         // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
         // Opaque を記録し、全操作の厳密逆順を保つ。
@@ -102,6 +117,89 @@ impl FileOperationController {
         // ファイル操作後はパス不変でもツリー内容が変わり得るため、強制再同期する。
         crate::presentation::panels::PanelHost::reload(state, hwnd);
         LayoutController::restore_focus(state);
+    }
+
+    /// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
+    /// Dolphin `ApplyViewPropsJob` 相当）。確認ダイアログの後、開始フォルダーの実効ビュー設定を
+    /// スナップショットし、サブツリー走査ジョブ（Concurrent レーン）を投入する。実際の config
+    /// 書き込みは完了通知を受けて UI スレッド（[`apply_collected_view_props`]）で行う。
+    pub fn apply_view_props_to_subtree(state: &mut WindowState, window: HWND) {
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let pane = &state.ui.pane_manager.panes[active_idx];
+        let current = pane.get_current_path().clone();
+        let fs = pane.get_current_fs();
+
+        // 実ディレクトリツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）は
+        // 対象外。これらは開始時の疑似 FS が子を列挙できず走査が直下で破綻し、子孫を全置換だけして
+        // サブツリーへ適用しない不整合を起こすため、この入口で必ず弾く（#485 レビュー P1）。
+        if !crate::presentation::utils::supports_apply_view_props(&current) {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        // 確認ダイアログ（警告のみ・件数は事前カウントしない）。
+        let dialog_service = state.services.dialog_service.clone();
+        let title = crate::fl!("confirm-apply-viewprops-title");
+        let message = crate::fl!("confirm-apply-viewprops-message");
+        if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        // 開始フォルダーの実効ビュー設定（folder→defaults 解決）をスナップショットする。
+        let Some(repo) = state.services.config_repository.clone() else {
+            return;
+        };
+        let snapshot = repo
+            .load()
+            .resolved_view_properties(&current.to_canonical_url());
+
+        // 収集先を走査ワーカーと共有し、投入時に採番された JobId へスナップショットとともに
+        // 紐付ける（完了通知でこのエントリを引いて config へ一括適用する）。
+        let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let label = Some(crate::fl!("progress-operation-apply-viewprops"));
+        let collected_for_job = collected.clone();
+        let job_id = state
+            .services
+            .job_manager
+            .as_ref()
+            .and_then(|jm| jm.request_apply_view_props(fs, current, collected_for_job));
+        if let Some(id) = job_id {
+            state.ui.processing_tasks_count += 1;
+            if let Some(label) = label {
+                state.ui.pending_op_labels.insert(id, label);
+            }
+            state
+                .ui
+                .pending_apply_view_props
+                .insert(id, (collected, snapshot));
+            PaneController::update_status_bar(state);
+            Self::refresh_active_dialog_label(state);
+        }
+    }
+
+    /// サブツリー走査ジョブ（#485）が集めた子孫フォルダー URL 群へ、スナップショットの
+    /// ビュー設定を UI スレッド上で一括適用・保存する（1 回の load→save）。config は
+    /// ロックを持たず UI スレッド単独書き込みが不変条件のため、走査ワーカーではなくここで書く。
+    fn apply_collected_view_props(
+        state: &mut WindowState,
+        collected: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        snapshot: &crate::domain::config::ViewProperties,
+    ) -> Result<(), AppError> {
+        let Some(repo) = state.services.config_repository.clone() else {
+            return Ok(());
+        };
+        let urls = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if urls.is_empty() {
+            return Ok(());
+        }
+        let mut config = repo.load();
+        for url in urls {
+            config.apply_view_properties_to(url, snapshot);
+        }
+        // 保存失敗は呼び出し側（完了ハンドラ）へ返し、ユーザーへ明示する。
+        repo.save(&config)
+            .map_err(|e| AppError::ConfigError(e.to_string()))
     }
 
     pub fn handle_file_op_progress(
@@ -284,6 +382,7 @@ mod tests {
             progress_dialog_shown: false,
             current_op_label: None,
             pending_op_labels: Default::default(),
+            pending_apply_view_props: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),

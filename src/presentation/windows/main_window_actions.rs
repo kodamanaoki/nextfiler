@@ -163,13 +163,28 @@ impl MainWindowActions {
                         }
                     } else {
                         // 選択なし: 新規作成・更新メニュー
-                        builder
+                        let builder = builder
                             .add_item(menu::IDM_DIR_NEW, &crate::fl!("menu-dir-new"))
                             .add_separator()
                             .add_item(
                                 menu::IDM_VIEW_REFRESH,
                                 &crate::fl!("menu-view-refresh-context"),
+                            );
+                        // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。実ディレクトリ
+                        // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）では
+                        // 走査が破綻するため出さない（#485 レビュー P1。トリガー側にもガードあり）。
+                        let applicable = crate::presentation::utils::supports_apply_view_props(
+                            state.ui.pane_manager.panes[idx].get_current_path(),
+                        );
+                        let builder = if applicable {
+                            builder.add_item(
+                                menu::IDM_VIEW_APPLY_VIEWPROPS,
+                                &crate::fl!("menu-view-apply-viewprops"),
                             )
+                        } else {
+                            builder
+                        };
+                        builder
                             .add_separator()
                             .add_disabled_item(0, &crate::fl!("menu-file-properties"))
                     };

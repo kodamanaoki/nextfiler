@@ -51,6 +51,13 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_VIEW_APPLY_VIEWPROPS {
+            // 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485）。
+            use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+            FileOperationController::apply_view_props_to_subtree(state, window);
+            return Some(LRESULT(0));
+        }
+
         // 詳細表示の可視カラム（#836）: 列ヘッダー右クリックメニューの各列項目。表示/非表示を
         // トグルしてフォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
         // Name 列は必須のため無効項目（コマンドを発火しない）で扱う。
