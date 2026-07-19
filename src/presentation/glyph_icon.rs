@@ -380,19 +380,30 @@ mod tests {
         let mut buf = vec![0u8; (size * size * 4) as usize];
         // SAFETY: hbmp は 32bpp・size×size の DIB。buf はその全画素分を確保済み。
         let copied = unsafe {
-            GetBitmapBits(hbmp, buf.len() as i32, buf.as_mut_ptr() as *mut std::ffi::c_void)
+            GetBitmapBits(
+                hbmp,
+                buf.len() as i32,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+            )
         };
         // SAFETY: 本テストが所有する HBITMAP を解放する。
         unsafe {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
         }
-        assert_eq!(copied as usize, buf.len(), "GetBitmapBits must fill the buffer");
+        assert_eq!(
+            copied as usize,
+            buf.len(),
+            "GetBitmapBits must fill the buffer"
+        );
 
         let mut any_opaque = false;
         for px in buf.chunks_exact(4) {
             let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
             // 乗算済み不変条件: どの色チャネルも α を超えない。
-            assert!(b <= a && g <= a && r <= a, "premultiplied invariant violated");
+            assert!(
+                b <= a && g <= a && r <= a,
+                "premultiplied invariant violated"
+            );
             if a > 0 {
                 any_opaque = true;
                 // 白ティントのため被覆画素では color==alpha（減衰なし）。

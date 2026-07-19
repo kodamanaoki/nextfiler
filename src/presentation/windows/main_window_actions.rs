@@ -128,7 +128,11 @@ impl MainWindowActions {
                     let mut builder = if has_selection {
                         // 選択あり: ファイル操作メニュー
                         let builder = builder
-                            .add_icon_item(menu::IDM_FILE_OPEN, &crate::fl!("menu-file-open"), glyph::OPEN)
+                            .add_icon_item(
+                                menu::IDM_FILE_OPEN,
+                                &crate::fl!("menu-file-open"),
+                                glyph::OPEN,
+                            )
                             .add_separator();
                         let builder = if is_in_recycle_bin {
                             builder
@@ -187,11 +191,7 @@ impl MainWindowActions {
                                     &reg_label,
                                     glyph::FAVORITE_FOLDER,
                                 )
-                                .add_icon_item(
-                                    menu::IDM_TOGGLE_PINNED_ITEM,
-                                    &pin_label,
-                                    glyph::PIN,
-                                )
+                                .add_icon_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label, glyph::PIN)
                         } else {
                             builder
                         }
