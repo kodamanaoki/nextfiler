@@ -360,4 +360,45 @@ mod tests {
         assert_eq!(round_size(48), 32);
         assert_eq!(round_size(72), 32);
     }
+
+    #[test]
+    fn render_menu_bitmap_rejects_nonpositive_size() {
+        assert!(render_menu_bitmap(glyph::COPY, 0, COLORREF(0x00FF_FFFF)).is_none());
+        assert!(render_menu_bitmap(glyph::COPY, -8, COLORREF(0x00FF_FFFF)).is_none());
+    }
+
+    #[test]
+    fn render_menu_bitmap_is_premultiplied_and_tinted() {
+        use windows::Win32::Graphics::Gdi::GetBitmapBits;
+
+        // 白（0x00FFFFFF = BGR 全 255）でグリフを描く。乗算済みαでは各色チャネルが
+        // α（被覆率）を超えてはならず、白のため被覆のある画素は color==alpha になる。
+        let size = 16;
+        let hbmp = render_menu_bitmap(glyph::COPY, size, COLORREF(0x00FF_FFFF))
+            .expect("valid glyph/size must yield a bitmap");
+
+        let mut buf = vec![0u8; (size * size * 4) as usize];
+        // SAFETY: hbmp は 32bpp・size×size の DIB。buf はその全画素分を確保済み。
+        let copied = unsafe {
+            GetBitmapBits(hbmp, buf.len() as i32, buf.as_mut_ptr() as *mut std::ffi::c_void)
+        };
+        // SAFETY: 本テストが所有する HBITMAP を解放する。
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+        assert_eq!(copied as usize, buf.len(), "GetBitmapBits must fill the buffer");
+
+        let mut any_opaque = false;
+        for px in buf.chunks_exact(4) {
+            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+            // 乗算済み不変条件: どの色チャネルも α を超えない。
+            assert!(b <= a && g <= a && r <= a, "premultiplied invariant violated");
+            if a > 0 {
+                any_opaque = true;
+                // 白ティントのため被覆画素では color==alpha（減衰なし）。
+                assert_eq!((b, g, r), (a, a, a), "white tint must keep color == alpha");
+            }
+        }
+        assert!(any_opaque, "glyph must produce at least one opaque pixel");
+    }
 }
