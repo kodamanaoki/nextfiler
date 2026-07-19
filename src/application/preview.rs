@@ -26,6 +26,12 @@ pub const TEXT_PREVIEW_LIMIT_BYTES: usize = 256 * 1024;
 /// 長時間ブロックするのを防ぐガード。
 pub const MAX_IMAGE_BYTES: u64 = 48 * 1024 * 1024;
 
+/// IPreviewHandler ホスティング（#849）でクラウド/アーカイブの仮想ファイルを一時ファイルへ
+/// 書き出す際のサイズ上限。ローカル実ファイルは元パスを直接渡すため対象外。これを超える仮想
+/// ファイルは spill を諦め [`PreviewResult::Meta`]（[`MetaReason::TooLarge`]）へ落とす（巨大な
+/// クラウドファイルのダウンロードで UI ワーカーが長時間ブロックするのを防ぐ）。
+pub const MAX_HANDLER_SPILL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// プレビュー要求の世代識別子。UI 側が選択変更のたびに単調増加で発行し、遅延到着した結果を
 /// 破棄するために使う（`Tab.in_flight_listing` の世代比較と同じ考え方）。
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -131,16 +137,38 @@ pub struct PreviewMeta {
 /// プレビュー解決結果。`PreviewJob` が [`crate::application::job_manager::PreviewReadyPayload`]
 /// に載せて UI スレッドへ運ぶ。すべて `Send`（画像は所有ハンドル、他は値）。
 ///
-/// 未対応形式の IPreviewHandler ホスティング（PDF 等）は本基盤の後続 Issue で
-/// `Handler` バリアントとして追加する。現段階では未対応形式は `Meta` フォールバックへ落ちる。
+/// 未対応形式は OS の IPreviewHandler ホスティング（PDF 等、#849）で `Handler` を試し、ハンドラ
+/// 未登録なら `Meta` フォールバックへ落ちる。
 #[derive(Debug)]
 pub enum PreviewResult {
     /// ネイティブデコード済み画像（所有 DIB）。
     Image(Box<dyn PreviewBitmap>),
     /// テキスト/コード。
     Text(PreviewText),
+    /// OS の IPreviewHandler でホストする（PDF 等）。実ホスティング（COM 生成・`DoPreview`）は
+    /// STA 束縛のため UI スレッド（presentation 層）で行う。ここではその材料だけを運ぶ。
+    Handler(PreviewHandler),
     /// フォールバック（アイコン＋メタデータ）。
     Meta(PreviewMeta),
+}
+
+/// IPreviewHandler ホスティングの材料（#849）。ワーカースレッドで CLSID を解決し実ファイルを
+/// 用意するところまで担い、実際の COM 生成・`DoPreview` は UI スレッドが行う。
+///
+/// windows crate 非依存を保つため CLSID は [`u128`] で運ぶ（presentation 層で
+/// `GUID::from_u128` へ復元）。仮想ファイル（クラウド/アーカイブ）は一時ファイルへ書き出すため、
+/// その一時ディレクトリ guard をホスティングが解放されるまで生かす（`_tempdir`）。
+#[derive(Debug)]
+pub struct PreviewHandler {
+    /// プレビューハンドラの CLSID（`GUID` を `u128` で表現）。
+    pub clsid: u128,
+    /// ハンドラへ渡す実ファイルパス（ローカルは元パス、仮想は一時ファイル）。
+    pub file_path: PathBuf,
+    /// 仮想ファイルを書き出した一時ディレクトリの guard。ローカル実ファイルでは `None`。
+    /// ホスティング（結果保持）が生きている間 drop されないよう UI 側まで運ぶ。
+    pub _tempdir: Option<tempfile::TempDir>,
+    /// UI スレッドでのホスティングに失敗した場合に表示するメタ情報（フォールバック）。
+    pub fallback_meta: PreviewMeta,
 }
 
 /// プレビュー解決バックエンド。`PreviewJob`（Concurrent レーン）から呼ばれる。
@@ -220,11 +248,14 @@ const TEXT_EXTENSIONS: &[&str] = &[
 
 /// パスの拡張子から大分類を返す。判定は小文字化した拡張子の集合照合のみ（内容は見ない）。
 pub fn classify(path: &Path) -> PreviewCategory {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    match ext {
+    classify_ext(path.extension().and_then(|e| e.to_str()))
+}
+
+/// 拡張子（ドット無し、大小どちらでも可）から大分類を返す。クラウド/アーカイブの opaque-ID path
+/// （`gdrive://<id>` 等）では path から拡張子を取れないため、論理ファイル名由来の拡張子を直接渡せる
+/// 経路として [`classify`] と共有する。`None` は拡張子なし扱い（[`PreviewCategory::Other`]）。
+pub fn classify_ext(ext: Option<&str>) -> PreviewCategory {
+    match ext.map(|e| e.to_ascii_lowercase()) {
         Some(e) if IMAGE_EXTENSIONS.contains(&e.as_str()) => PreviewCategory::Image,
         Some(e) if TEXT_EXTENSIONS.contains(&e.as_str()) => PreviewCategory::Text,
         _ => PreviewCategory::Other,
@@ -326,6 +357,14 @@ mod tests {
         assert_eq!(classify(Path::new("archive.zip")), PreviewCategory::Other);
         assert_eq!(classify(Path::new("noext")), PreviewCategory::Other);
         assert_eq!(classify(Path::new("doc.pdf")), PreviewCategory::Other);
+    }
+
+    #[test]
+    fn classify_ext_matches_sets_case_insensitively() {
+        assert_eq!(classify_ext(Some("JPG")), PreviewCategory::Image);
+        assert_eq!(classify_ext(Some("rs")), PreviewCategory::Text);
+        assert_eq!(classify_ext(Some("pdf")), PreviewCategory::Other);
+        assert_eq!(classify_ext(None), PreviewCategory::Other);
     }
 
     #[test]
