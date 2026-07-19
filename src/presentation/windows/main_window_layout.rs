@@ -17,18 +17,22 @@ pub struct MainWindowLayout;
 const PREVIEW_MIN_WIDTH_PX: i32 = 220;
 
 impl MainWindowLayout {
-    /// プレビューペインが確保する物理幅。表示 ON かつホスト生成済みのときだけ幅を返し、
-    /// それ以外は 0。ツリー/一覧の作業幅算出と splitter ヒットテストで共有する（#796）。
-    fn preview_pane_width(state: &WindowState) -> i32 {
-        if state.ui.layout_state.preview_visible && state.ui.ui_components.preview_host.is_some() {
-            state
-                .ui
-                .theme_state
-                .theme
-                .scale(state.ui.layout_state.preview_width_px)
-        } else {
-            0
+    /// プレビューペインが確保する実効物理幅。表示 ON かつホスト生成済みのときだけ幅を返し、
+    /// それ以外は 0。**現在のクライアント幅 `total_width` に対して毎回再クランプする**（#796）:
+    /// 上限は幅の 70%、下限は 220 論理px（利用可能な範囲で）。保存した幅が大きい／広い窓で広げた後に
+    /// 縮めた／小さいモニターで復元した場合でも `preview_width > width` にならず、ホスト x が負・
+    /// `work_width` が 0 になってツリーと一覧が消える事故を防ぐ。layout と splitter ヒットテストは
+    /// この同じ実効幅を共有するので、境界が画面外に出て splitter で戻せなくなることもない。
+    fn preview_pane_width(state: &WindowState, total_width: i32) -> i32 {
+        if !(state.ui.layout_state.preview_visible && state.ui.ui_components.preview_host.is_some())
+        {
+            return 0;
         }
+        let theme = &state.ui.theme_state.theme;
+        let desired = theme.scale(state.ui.layout_state.preview_width_px);
+        let hi = (total_width * 7 / 10).max(0);
+        let lo = theme.scale(PREVIEW_MIN_WIDTH_PX).min(hi);
+        desired.clamp(lo, hi)
     }
 
     /// # Safety
@@ -159,19 +163,11 @@ impl MainWindowLayout {
         };
 
         // #795: 右端にプレビューペインを確保する。表示 ON かつホスト生成済みのときだけ幅を取り、
-        // ツリー/一覧はプレビュー分を差し引いた作業幅（`work_width`）に収める。ホストの配置と
-        // 表示切替はここで直接行う（DeferWindowPos バッチとは独立した子ウィンドウ）。
-        let preview_visible =
-            state.ui.layout_state.preview_visible && state.ui.ui_components.preview_host.is_some();
-        let preview_width = if preview_visible {
-            state
-                .ui
-                .theme_state
-                .theme
-                .scale(state.ui.layout_state.preview_width_px)
-        } else {
-            0
-        };
+        // ツリー/一覧はプレビュー分を差し引いた作業幅（`work_width`）に収める。幅は現在のクライアント
+        // 幅に対して再クランプ済み（#796・`preview_pane_width`）。ホストの配置と表示切替はここで直接
+        // 行う（DeferWindowPos バッチとは独立した子ウィンドウ）。
+        let preview_width = Self::preview_pane_width(state, width);
+        let preview_visible = preview_width > 0;
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             if preview_visible {
                 host.set_bounds(width - preview_width, list_y, preview_width, list_height);
@@ -272,7 +268,7 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let preview_width = Self::preview_pane_width(state);
+        let preview_width = Self::preview_pane_width(state, width);
         let theme = &state.ui.theme_state.theme;
         let gap = theme.scale(layout::SIDE_MARGIN);
         // ツリー/一覧はプレビュー分を差し引いた作業幅内に収まる（layout_content と一致）。
@@ -366,7 +362,7 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let preview_width = Self::preview_pane_width(state);
+        let preview_width = Self::preview_pane_width(state, width);
         let theme = &state.ui.theme_state.theme;
         let gap = theme.scale(layout::SIDE_MARGIN);
         let dpi = theme.dpi() as i32;
