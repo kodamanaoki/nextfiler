@@ -25,16 +25,18 @@ impl FileOperationController {
             transfer_undo,
         } = payload;
 
-        // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` (Concurrent レーン) は
-        // 専用経路 `WM_APP_LIST_DIR_COMPLETE` / `WM_APP_TREE_EXPAND_COMPLETE` /
-        // `WM_APP_ROLE_RESOLVED` で結果データを運ぶため、汎用の進捗ダイアログ・processing
-        // カウント・`refresh_ui_after_op` (= refresh_all_panes + sync_tree) には載せない。
-        // (run_job が必ず notify_complete を呼ぶための無視ガード)。ここを抜くと、各読み取り系
-        // ジョブの完了で全ペイン再列挙が走り、その結果さらに読み取り系ジョブが投入される
-        // 無限ループに陥る (#477 で `ROLE_RESOLVE` の漏れにより発生したフリッカの原因)。
+        // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` / `PreviewJob` (Concurrent
+        // レーン) は専用経路 `WM_APP_LIST_DIR_COMPLETE` / `WM_APP_TREE_EXPAND_COMPLETE` /
+        // `WM_APP_ROLE_RESOLVED` / `WM_APP` PreviewReady で結果データを運ぶため、汎用の進捗
+        // ダイアログ・processing カウント・`refresh_ui_after_op` (= refresh_all_panes + sync_tree)
+        // には載せない。(run_job が必ず notify_complete を呼ぶための無視ガード)。ここを抜くと、
+        // 各読み取り系ジョブの完了で全ペイン再列挙が走り、その結果さらに読み取り系ジョブが投入
+        // される無限ループに陥る (#477 で `ROLE_RESOLVE` の漏れにより発生したフリッカの原因。
+        // プレビューも refresh→選択リセット→再投入→完了→refresh のループになり得るため #795 で追加)。
         if op_type == crate::application::job_manager::file_op::LIST_DIR
             || op_type == crate::application::job_manager::file_op::TREE_EXPAND
             || op_type == crate::application::job_manager::file_op::ROLE_RESOLVE
+            || op_type == crate::application::job_manager::file_op::PREVIEW
         {
             return;
         }
