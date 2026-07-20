@@ -279,6 +279,35 @@ impl FileJob for RenameJob {
     }
 }
 
+/// 一括リネームを 1 ジョブとして実行する（#934, 親 #43）。事前に算出した [`RenamePlan`] の
+/// 実行対象（`Ok`）項目を順次 rename し、部分失敗時は成功分を残して停止する（#544）。
+///
+/// Undo スタックへの「1 バッチ = 1 操作」記録は呼び出し口（ダイアログ #935）が
+/// [`batch_rename::apply_plan`] の逆操作リストを流用して担うため、本ジョブは実行のみに
+/// 徹する（成否のみを完了通知へ載せる）。
+pub struct BatchRenameJob {
+    pub plan: crate::application::batch_rename::RenamePlan,
+    pub fs: Arc<dyn FileSystem>,
+}
+
+impl FileJob for BatchRenameJob {
+    fn op_type(&self) -> usize {
+        file_op::BATCH_RENAME
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let outcome = crate::application::batch_rename::apply_plan(
+            &self.fs,
+            &self.plan,
+            Some(ctx.cancellation_token),
+        );
+        match outcome.error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
 pub struct ChangeAttributesJob {
     pub target: PathBuf,
     pub attributes: u32,

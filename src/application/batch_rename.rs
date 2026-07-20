@@ -1,0 +1,743 @@
+//! 一括リネームのヘッドレス中核（#934, 親 #43 P0）。
+//!
+//! ダイアログ・プレビュー・F2 導線を持たず、ルール適用・新旧名算出・名前衝突検出・
+//! 複数リネームの順次実行・一括 Undo 用の逆操作リスト構築までを提供し、ユニットテストで
+//! 完結する。UI 配線（`OperationRecord::BatchRename` 化して Undo スタックへ積む等）は、
+//! 呼び出し口（F2 複数選択・ダイアログ）を持つ #935 側が本モジュールの成果物を流用して行う。
+//!
+//! 設計方針:
+//! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。MVP は固定文字列置換。
+//!   正規表現/ワイルドカード(#936)・連番/桁揃え(#937)・大文字小文字(#938) は後続で追加する。
+//! - [`build_plan`] は FS を直接触らず、存在確認だけをクロージャで注入する純粋関数。
+//! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
+//!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
+
+use crate::domain::FileSystem;
+use crate::domain::error::AppError;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 入力ファイル名（と index）から新ファイル名を算出する変換の抽象。
+///
+/// `index` は 0 始まりのバッチ内順序。固定文字列置換では未使用だが、後続の連番付与（#937）
+/// 等が使うため今から受け取る。実装は対象範囲（[`ExtensionScope`] で切り出した名前部 or
+/// 全体）の文字列を受け取り、変換後の同じ範囲の文字列を返す。拡張子の再結合は呼び出し側
+/// （[`build_plan`]）が行うため、実装は与えられた文字列だけを見ればよい。
+pub trait RenameRule: Send + Sync {
+    fn apply(&self, input: &str, index: usize) -> String;
+}
+
+/// MVP 実装: 固定文字列の全置換（大文字小文字を区別）。`search` が空なら無変換。
+pub struct FixedStringReplace {
+    pub search: String,
+    pub replace: String,
+}
+
+impl FixedStringReplace {
+    pub fn new(search: impl Into<String>, replace: impl Into<String>) -> Self {
+        Self {
+            search: search.into(),
+            replace: replace.into(),
+        }
+    }
+}
+
+impl RenameRule for FixedStringReplace {
+    fn apply(&self, input: &str, _index: usize) -> String {
+        if self.search.is_empty() {
+            return input.to_string();
+        }
+        input.replace(&self.search, &self.replace)
+    }
+}
+
+/// ルールを名前のどの範囲に適用するか（拡張子の扱い）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExtensionScope {
+    /// 拡張子を除く名前部のみに適用する（`a.txt` の `a`）。変換後に拡張子を再結合する。
+    Stem,
+    /// 拡張子を含む名前全体に適用する。
+    FullName,
+}
+
+/// 生成名が実行に適さない理由。プレビュー UI（#935）が赤字表示・実行可否判定に使う。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConflictKind {
+    /// 同一バッチ内で新名が他項目と重複する。
+    DuplicateInBatch,
+    /// 既存のファイル/フォルダー（自分自身を除く）と衝突する。
+    ExistsOnDisk,
+    /// 空・不正文字・予約名等でファイル名として無効。
+    Invalid,
+}
+
+/// プラン 1 項目の状態。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EntryStatus {
+    /// 実行対象（衝突なし・名前が変化する）。
+    Ok,
+    /// 変化なし（新名 == 旧名）。実行しない。
+    Unchanged,
+    /// 衝突あり。実行しない。
+    Conflict(ConflictKind),
+}
+
+/// プラン 1 項目。`old_path`/`old_name` は入力、`new_name`/`new_path` は算出結果。
+#[derive(Clone, Debug)]
+pub struct RenamePlanEntry {
+    pub old_path: PathBuf,
+    pub old_name: String,
+    pub new_name: String,
+    pub new_path: PathBuf,
+    pub status: EntryStatus,
+}
+
+impl RenamePlanEntry {
+    /// 実行対象（`Ok`）か。
+    pub fn is_applicable(&self) -> bool {
+        self.status == EntryStatus::Ok
+    }
+}
+
+/// 一括リネームのプラン。入力と同順の [`RenamePlanEntry`] 列。
+#[derive(Clone, Debug, Default)]
+pub struct RenamePlan {
+    pub entries: Vec<RenamePlanEntry>,
+}
+
+impl RenamePlan {
+    /// 実行対象（`Ok`）項目のイテレータ。
+    pub fn applicable(&self) -> impl Iterator<Item = &RenamePlanEntry> {
+        self.entries.iter().filter(|e| e.is_applicable())
+    }
+
+    /// 1 件でも衝突があるか（プレビュー UI の実行可否判定に使う）。
+    pub fn has_conflicts(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.status, EntryStatus::Conflict(_)))
+    }
+
+    /// 実行対象が 1 件以上あるか。
+    pub fn has_applicable(&self) -> bool {
+        self.entries.iter().any(|e| e.is_applicable())
+    }
+}
+
+/// Windows のファイルシステム（大文字小文字を区別しない）に合わせた比較キー。
+/// バッチ内重複・既存衝突・自分自身判定はこのキーで行う。
+fn path_key(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+/// `name` を（名前部, 拡張子）へ分割する。拡張子は最後の `.` 以降（`.` を含む）。
+/// 先頭ドットのみ（`.gitignore`）や末尾ドット（`a.`）は拡張子扱いしない。
+fn split_stem_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        // 先頭ドットは拡張子ではない（`.gitignore`）。末尾ドットも拡張子扱いしない。
+        Some(idx) if idx > 0 && idx + 1 < name.len() => (&name[..idx], &name[idx..]),
+        _ => (name, ""),
+    }
+}
+
+/// ルールとスコープから 1 項目の新名を算出する。
+fn compute_new_name(
+    rule: &dyn RenameRule,
+    old_name: &str,
+    scope: ExtensionScope,
+    index: usize,
+) -> String {
+    match scope {
+        ExtensionScope::FullName => rule.apply(old_name, index),
+        ExtensionScope::Stem => {
+            let (stem, ext) = split_stem_ext(old_name);
+            format!("{}{}", rule.apply(stem, index), ext)
+        }
+    }
+}
+
+/// 旧パスと新名から新パスを算出する。階層パス FS は親配下の新名、親を持たない
+/// （ルート直下等）場合は新名そのもの。
+fn compute_new_path(old_path: &Path, new_name: &str) -> PathBuf {
+    match old_path.parent() {
+        Some(parent) => parent.join(new_name),
+        None => PathBuf::from(new_name),
+    }
+}
+
+/// ファイル名として無効か（Windows）。空・`.`/`..`・不正文字・末尾スペース/ドット。
+fn is_invalid_name(name: &str) -> bool {
+    name.is_empty()
+        || name == "."
+        || name == ".."
+        || name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        || name.ends_with(' ')
+        || name.ends_with('.')
+}
+
+/// 選択項目とルールから [`RenamePlan`] を算出する純粋関数。
+///
+/// `items` は `(旧パス, 旧名)` の列。`exists` は「そのパスが既に FS 上に存在するか」を返す
+/// クロージャで、既存ファイル衝突検出に使う（テストは任意集合、presentation は `fs.exists`）。
+///
+/// 衝突検出は保守的に行う:
+/// - **[`ConflictKind::Invalid`]**: 生成名が無効。
+/// - **[`ConflictKind::DuplicateInBatch`]**: 生成名がバッチ内の他項目の新パス（変化なし項目が
+///   留まる位置も含む）と重複する。
+/// - **[`ConflictKind::ExistsOnDisk`]**: 生成名が自分以外の既存 FS 上パスと衝突する。バッチ内で
+///   移動して空くはずの位置も衝突扱いとする（A↔B のスワップ等を安全側で弾く）。真の入れ替えは
+///   一時名を要し本 P0 の非スコープ。
+pub fn build_plan<E>(
+    items: &[(PathBuf, String)],
+    rule: &dyn RenameRule,
+    scope: ExtensionScope,
+    exists: E,
+) -> RenamePlan
+where
+    E: Fn(&Path) -> bool,
+{
+    // 1st pass: 新名・新パス・暫定 status（Invalid / Unchanged / Ok）を算出する。
+    let mut entries: Vec<RenamePlanEntry> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (old_path, old_name))| {
+            let new_name = compute_new_name(rule, old_name, scope, i);
+            let new_path = compute_new_path(old_path, &new_name);
+            let status = if is_invalid_name(&new_name) {
+                EntryStatus::Conflict(ConflictKind::Invalid)
+            } else if &new_name == old_name {
+                EntryStatus::Unchanged
+            } else {
+                EntryStatus::Ok
+            };
+            RenamePlanEntry {
+                old_path: old_path.clone(),
+                old_name: old_name.clone(),
+                new_name,
+                new_path,
+                status,
+            }
+        })
+        .collect();
+
+    // 2nd pass: バッチ内重複。Ok/Unchanged の新パスを数え、2 件以上共有する Ok を
+    // DuplicateInBatch とする（Unchanged はその場に留まる既存位置なので、そこへ改名する
+    // Ok は衝突とみなす）。
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for e in &entries {
+        if matches!(e.status, EntryStatus::Ok | EntryStatus::Unchanged) {
+            *counts.entry(path_key(&e.new_path)).or_insert(0) += 1;
+        }
+    }
+    for e in entries.iter_mut() {
+        if e.status == EntryStatus::Ok
+            && counts.get(&path_key(&e.new_path)).copied().unwrap_or(0) > 1
+        {
+            e.status = EntryStatus::Conflict(ConflictKind::DuplicateInBatch);
+        }
+    }
+
+    // 3rd pass: 既存ディスク衝突。自分自身（無変化の位置）を除く既存パスと衝突する Ok を弾く。
+    for e in entries.iter_mut() {
+        if e.status == EntryStatus::Ok
+            && path_key(&e.new_path) != path_key(&e.old_path)
+            && exists(&e.new_path)
+        {
+            e.status = EntryStatus::Conflict(ConflictKind::ExistsOnDisk);
+        }
+    }
+
+    RenamePlan { entries }
+}
+
+/// 実行に成功した 1 件の rename（前向き情報を保持し Undo/Redo 双方へ使う）。
+#[derive(Clone, Debug)]
+pub struct RenamedEntry {
+    pub old_path: PathBuf,
+    pub old_name: String,
+    pub new_path: PathBuf,
+    pub new_name: String,
+}
+
+/// 一括リネームの逆操作リスト（1 バッチ = 1 Undo 単位）。実行に成功した各 rename を
+/// 前向き順で保持し、まとめて 1 操作として戻せる。#935 が `OperationRecord` 化して Undo
+/// スタックへ積む際にこの情報を流用する。部分失敗時も成功分だけを保持する（#544）。
+#[derive(Clone, Debug, Default)]
+pub struct BatchRenameUndo {
+    pub entries: Vec<RenamedEntry>,
+}
+
+impl BatchRenameUndo {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 逆操作（Undo）を FS へ適用する: `new_path → old_name` を**逆順**に実行する。
+    /// 途中失敗しても残りを試み、最初のエラーを返す（best-effort）。#935 の Undo 経路や
+    /// テストが 1 バッチ一括 Undo の検証に使う。
+    pub fn apply_undo(&self, fs: &Arc<dyn FileSystem>) -> Result<(), AppError> {
+        let w = fs.as_writable().ok_or_else(unsupported_write_err)?;
+        let mut first_err = None;
+        for e in self.entries.iter().rev() {
+            if let Err(err) = w.rename(&e.new_path, &e.old_name, None) {
+                first_err.get_or_insert(err);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// 再適用（Redo）を FS へ適用する: `old_path → new_name` を**前向き順**に実行する。
+    pub fn apply_redo(&self, fs: &Arc<dyn FileSystem>) -> Result<(), AppError> {
+        let w = fs.as_writable().ok_or_else(unsupported_write_err)?;
+        let mut first_err = None;
+        for e in &self.entries {
+            if let Err(err) = w.rename(&e.old_path, &e.new_name, None) {
+                first_err.get_or_insert(err);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// 一括リネーム実行の結果。
+pub struct BatchRenameOutcome {
+    /// 成功した rename の逆操作リスト（1 バッチ = 1 Undo 単位。部分失敗でも成功分を保持）。
+    pub undo: BatchRenameUndo,
+    /// 最初に発生したエラー（部分失敗）。全件成功なら `None`。
+    pub error: Option<AppError>,
+}
+
+impl BatchRenameOutcome {
+    /// リネームに成功した件数。
+    pub fn renamed_count(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// エラーなく完了したか。
+    pub fn is_full_success(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// プランの実行対象（`Ok`）項目を順次 rename する。1 件失敗したらそこで停止し、成功済みを
+/// `undo` に残して最初のエラーを載せて返す（自動ロールバックはせず、成功分を手動 Undo
+/// できる状態にする。#544 踏襲）。`cancel` が立つと `OperationCancelled` を載せて停止する。
+///
+/// 逐次実行の理由: `rename` は宛先の存在状態に依存するため、並行実行すると同一バッチ内の
+/// 別項目が作る中間状態と競合し得る。プランで衝突を除外済みでも順序を保った逐次適用が安全。
+pub fn apply_plan(
+    fs: &Arc<dyn FileSystem>,
+    plan: &RenamePlan,
+    cancel: Option<&AtomicBool>,
+) -> BatchRenameOutcome {
+    let mut undo = BatchRenameUndo::default();
+    let writable = match fs.as_writable() {
+        Some(w) => w,
+        None => {
+            return BatchRenameOutcome {
+                undo,
+                error: Some(unsupported_write_err()),
+            };
+        }
+    };
+    for e in plan.applicable() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return BatchRenameOutcome {
+                undo,
+                error: Some(AppError::OperationCancelled),
+            };
+        }
+        match writable.rename(&e.old_path, &e.new_name, None) {
+            Ok(()) => undo.entries.push(RenamedEntry {
+                old_path: e.old_path.clone(),
+                old_name: e.old_name.clone(),
+                new_path: e.new_path.clone(),
+                new_name: e.new_name.clone(),
+            }),
+            Err(err) => {
+                return BatchRenameOutcome {
+                    undo,
+                    error: Some(err),
+                };
+            }
+        }
+    }
+    BatchRenameOutcome { undo, error: None }
+}
+
+fn unsupported_write_err() -> AppError {
+    AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "File system does not support write operations",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
+
+    fn items(pairs: &[(&str, &str)]) -> Vec<(PathBuf, String)> {
+        pairs
+            .iter()
+            .map(|(p, n)| (PathBuf::from(p), n.to_string()))
+            .collect()
+    }
+
+    // ---- RenameRule / FixedStringReplace ----
+
+    #[test]
+    fn fixed_replace_replaces_all_occurrences() {
+        let rule = FixedStringReplace::new("a", "X");
+        assert_eq!(rule.apply("banana", 0), "bXnXnX");
+    }
+
+    #[test]
+    fn fixed_replace_empty_search_is_identity() {
+        let rule = FixedStringReplace::new("", "X");
+        assert_eq!(rule.apply("banana", 0), "banana");
+    }
+
+    #[test]
+    fn fixed_replace_is_case_sensitive() {
+        let rule = FixedStringReplace::new("IMG", "photo");
+        assert_eq!(rule.apply("IMG_img.jpg", 0), "photo_img.jpg");
+    }
+
+    // ---- split_stem_ext ----
+
+    #[test]
+    fn split_stem_ext_variants() {
+        assert_eq!(split_stem_ext("a.txt"), ("a", ".txt"));
+        assert_eq!(split_stem_ext("archive.tar.gz"), ("archive.tar", ".gz"));
+        assert_eq!(split_stem_ext("noext"), ("noext", ""));
+        assert_eq!(split_stem_ext(".gitignore"), (".gitignore", ""));
+        assert_eq!(split_stem_ext("trailing."), ("trailing.", ""));
+    }
+
+    // ---- build_plan: scope ----
+
+    #[test]
+    fn plan_stem_scope_preserves_extension() {
+        let rule = FixedStringReplace::new("photo", "image");
+        let plan = build_plan(
+            &items(&[("C:\\d\\photo.jpg", "photo.jpg")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        assert_eq!(plan.entries[0].new_name, "image.jpg");
+        assert_eq!(plan.entries[0].new_path, PathBuf::from("C:\\d\\image.jpg"));
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+    }
+
+    #[test]
+    fn plan_fullname_scope_touches_extension() {
+        // 全体対象なら拡張子内の一致も置換する。
+        let rule = FixedStringReplace::new("jpg", "jpeg");
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.jpg", "a.jpg")]),
+            &rule,
+            ExtensionScope::FullName,
+            |_| false,
+        );
+        assert_eq!(plan.entries[0].new_name, "a.jpeg");
+    }
+
+    // ---- build_plan: status classification ----
+
+    #[test]
+    fn plan_marks_unchanged_when_name_is_identical() {
+        let rule = FixedStringReplace::new("zzz", "yyy"); // ヒットしない
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        assert_eq!(plan.entries[0].status, EntryStatus::Unchanged);
+        assert!(!plan.has_applicable());
+    }
+
+    #[test]
+    fn plan_marks_invalid_name() {
+        // 置換で `/` が混入 → 無効名。
+        let rule = FixedStringReplace::new("_", "/");
+        let plan = build_plan(
+            &items(&[("C:\\d\\a_b.txt", "a_b.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::Invalid)
+        );
+        assert!(plan.has_conflicts());
+    }
+
+    #[test]
+    fn plan_detects_duplicate_in_batch() {
+        // 改名項目 report_old.txt -> report.txt が、無変化で同位置に留まる report.txt と衝突する。
+        let rule = FixedStringReplace::new("_old", "");
+        let plan = build_plan(
+            &items(&[
+                ("C:\\d\\report_old.txt", "report_old.txt"),
+                ("C:\\d\\report.txt", "report.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        // report_old.txt -> report.txt（既存の report.txt は Unchanged で同位置に留まる）
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
+        );
+        assert_eq!(plan.entries[1].status, EntryStatus::Unchanged);
+    }
+
+    #[test]
+    fn plan_detects_two_ok_entries_colliding() {
+        // 2 件とも改名され、同一の新名になるケース。
+        let rule = FixedStringReplace::new("_draft", "");
+        let plan = build_plan(
+            &items(&[
+                ("C:\\d\\a_draft.txt", "a_draft.txt"),
+                ("C:\\d\\a.txt", "a.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            // a.txt は Unchanged。a_draft.txt -> a.txt。
+            |_| false,
+        );
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
+        );
+    }
+
+    #[test]
+    fn plan_detects_exists_on_disk() {
+        let rule = FixedStringReplace::new("draft", "final");
+        let existing = PathBuf::from("C:\\d\\final.txt");
+        let plan = build_plan(
+            &items(&[("C:\\d\\draft.txt", "draft.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |p| p == existing,
+        );
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::ExistsOnDisk)
+        );
+    }
+
+    #[test]
+    fn plan_identical_name_is_unchanged_even_if_exists() {
+        // 新名 == 旧名 は Unchanged（Ok ではないため 3rd pass の exists チェックの対象外）。
+        let rule = FixedStringReplace::new("a", "a"); // 実質無変化
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| true, // すべて存在するとみなす
+        );
+        assert_eq!(plan.entries[0].status, EntryStatus::Unchanged);
+    }
+
+    #[test]
+    fn plan_case_only_rename_is_ok_despite_exists() {
+        // case のみ変える改名（FILE.txt -> file.txt）は Ok 分岐を通る（新名 != 旧名）。
+        // 新パスは case 無視では自分の旧パスと一致するため、exists(new)=true でも
+        // 3rd pass の `path_key(new) != path_key(old)` ガードで ExistsOnDisk にならない。
+        let rule = FixedStringReplace::new("FILE", "file");
+        let new_path = PathBuf::from("C:\\d\\file.txt");
+        let plan = build_plan(
+            &items(&[("C:\\d\\FILE.txt", "FILE.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            // 改名先（case 違い）が既に存在するとみなしても、自分自身なので衝突扱いしない。
+            |p| p == new_path,
+        );
+        assert_eq!(plan.entries[0].new_name, "file.txt");
+        assert_eq!(plan.entries[0].new_path, new_path);
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+    }
+
+    #[test]
+    fn plan_case_insensitive_duplicate() {
+        // Windows は大文字小文字を区別しないため A.txt と a.txt は重複。
+        let rule = FixedStringReplace::new("X", ""); // 片方だけ変える
+        let plan = build_plan(
+            &items(&[("C:\\d\\AX.txt", "AX.txt"), ("C:\\d\\a.txt", "a.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        // AX.txt -> A.txt、a.txt は Unchanged。A.txt と a.txt は case 無視で衝突。
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
+        );
+    }
+
+    // ---- apply_plan: execution ----
+
+    /// 具象 `Arc<MockFileSystem>` を保持し、`as Arc<dyn FileSystem>` へ渡しつつ呼び出し記録を
+    /// 直接参照できるようにする（`FileSystem` に `as_any` は無いためダウンキャストは使わない）。
+    fn arc_mock(paths: Vec<&str>) -> Arc<MockFileSystem> {
+        Arc::new(MockFileSystem::new(paths))
+    }
+
+    fn rename_calls(mock: &MockFileSystem) -> Vec<(PathBuf, String)> {
+        mock.get_calls()
+            .iter()
+            .filter_map(|c| match c {
+                CallLog::Rename(p, n) => Some((p.clone(), n.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn apply_plan_renames_only_applicable_entries() {
+        let mock = arc_mock(vec![]);
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let rule = FixedStringReplace::new("old", "new");
+        let plan = build_plan(
+            &items(&[
+                ("C:\\d\\old1.txt", "old1.txt"),
+                ("C:\\d\\keep.txt", "keep.txt"), // Unchanged
+                ("C:\\d\\old2.txt", "old2.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, None);
+        assert!(outcome.is_full_success());
+        assert_eq!(outcome.renamed_count(), 2);
+
+        assert_eq!(
+            rename_calls(&mock),
+            vec![
+                (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
+                (PathBuf::from("C:\\d\\old2.txt"), "new2.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_plan_stops_on_error_and_keeps_partial_undo() {
+        let mock = arc_mock(vec![]);
+        // 2 番目の rename を失敗させる。
+        mock.set_error(PathBuf::from("C:\\d\\b_old.txt"), "boom".to_string());
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let rule = FixedStringReplace::new("_old", "");
+        let plan = build_plan(
+            &items(&[
+                ("C:\\d\\a_old.txt", "a_old.txt"),
+                ("C:\\d\\b_old.txt", "b_old.txt"),
+                ("C:\\d\\c_old.txt", "c_old.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, None);
+        assert!(!outcome.is_full_success());
+        // a_old のみ成功、b_old で停止、c_old は未実行。成功分だけ Undo に残る。
+        assert_eq!(outcome.renamed_count(), 1);
+        assert_eq!(outcome.undo.entries[0].old_name, "a_old.txt");
+        assert_eq!(outcome.undo.entries[0].new_name, "a.txt");
+    }
+
+    #[test]
+    fn apply_plan_honors_cancellation() {
+        let fs: Arc<dyn FileSystem> = arc_mock(vec![]);
+        let cancel = AtomicBool::new(true);
+        let rule = FixedStringReplace::new("old", "new");
+        let plan = build_plan(
+            &items(&[("C:\\d\\old.txt", "old.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, Some(&cancel));
+        assert!(matches!(outcome.error, Some(AppError::OperationCancelled)));
+        assert_eq!(outcome.renamed_count(), 0);
+    }
+
+    // ---- 一括 Undo / Redo ----
+
+    #[test]
+    fn batch_undo_reverses_all_renames() {
+        let mock = arc_mock(vec![]);
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let rule = FixedStringReplace::new("old", "new");
+        let plan = build_plan(
+            &items(&[
+                ("C:\\d\\old1.txt", "old1.txt"),
+                ("C:\\d\\old2.txt", "old2.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, None);
+        assert_eq!(outcome.renamed_count(), 2);
+
+        // 一括 Undo: new_path -> old_name を逆順で戻す。
+        outcome.undo.apply_undo(&fs).expect("undo ok");
+
+        // 前向き 2 件 + Undo 2 件（逆順: new2 -> old2, new1 -> old1）。
+        assert_eq!(
+            rename_calls(&mock),
+            vec![
+                (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
+                (PathBuf::from("C:\\d\\old2.txt"), "new2.txt".to_string()),
+                (PathBuf::from("C:\\d\\new2.txt"), "old2.txt".to_string()),
+                (PathBuf::from("C:\\d\\new1.txt"), "old1.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn batch_redo_reapplies_all_renames() {
+        let mock = arc_mock(vec![]);
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let rule = FixedStringReplace::new("old", "new");
+        let plan = build_plan(
+            &items(&[("C:\\d\\old1.txt", "old1.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, None);
+        outcome.undo.apply_redo(&fs).expect("redo ok");
+
+        // 前向き + Redo（old_path -> new_name 再適用）。
+        assert_eq!(
+            rename_calls(&mock),
+            vec![
+                (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
+                (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
+            ]
+        );
+    }
+}
