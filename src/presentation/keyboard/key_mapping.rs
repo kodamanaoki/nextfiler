@@ -89,7 +89,7 @@ pub fn should_handle_in_tree_view(
 mod tests {
     use super::*;
     // 束縛テーブル導出後は本体で参照しないが、テストのアサーションで使う VK。
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_SPACE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_SPACE};
 
     #[test]
     fn test_is_navigation_key() {

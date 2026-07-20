@@ -7,7 +7,16 @@
 //! 横取り判定も [`intercept_in_view`] としてこのテーブルから導出する。
 //!
 //! これにより「キーの追加・変更が束縛テーブル 1 か所の編集で済む」状態にし、#41（キー
-//! カスタマイズ）をこのテーブルの設定ファイル化として実装可能にする。
+//! カスタマイズ）をこのテーブルの設定ファイル化として実装した。
+//!
+//! ## 設定ファイルによるカスタマイズ（#41）
+//!
+//! [`BINDINGS`] は既定の割当（不変の単一ソース）。起動時に [`init_from_config`] が
+//! `config.toml` の `[keybindings]`（`"chord" = "コマンド名"`）を既定へ重ね、実効束縛表を
+//! [`RESOLVED`] へ 1 度だけ格納する。[`command_for`] / [`intercept_in_view`] は実効表
+//! （[`table`]、未初期化時は [`BINDINGS`]）を引く。マージとバリデーションは [`merge`]、
+//! chord 文字列のパースは [`parse`] にある。コマンド名 → `(scope, IDM)` の対応は
+//! [`COMMAND_CATALOG`] が持つ。
 //!
 //! [`command_handler`]: crate::presentation::command_handler
 //!
@@ -30,8 +39,13 @@
 //! ユーザーへ提示する際は「仮想キーコード」と「物理配列に依存する刻印」を分けて扱う必要がある
 //! （本テーブルが持つのは仮想キーコード）。
 
+pub mod merge;
+pub mod parse;
+
 use super::constants::*;
+use crate::domain::config::AppConfig;
 use crate::presentation::components::menu;
+use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_END, VK_F4, VK_HOME, VK_INSERT, VK_NEXT, VK_PRIOR, VK_SPACE,
 };
@@ -86,6 +100,7 @@ impl Chord {
 }
 
 /// 1 束縛: chord × フォーカス文脈 → Command ID（`menu::IDM_*`）。
+#[derive(Clone)]
 pub struct Binding {
     pub chord: Chord,
     pub scope: Scope,
@@ -100,14 +115,36 @@ const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
     }
 }
 
-/// 全キー束縛の単一ソース。
+/// 1 コマンドの定義: 安定した名前 → `(scope, Command ID)`。
+///
+/// `[keybindings]`（#41）でユーザーが値に書くコマンド名の正典。`name` は snake_case の
+/// 安定識別子で、i18n やメニュー文言とは独立に固定する（リネームは設定ファイル互換を壊す）。
+/// `scope` は各コマンド固有で、設定では変更できない（chord のみ差し替え可能）。
+pub struct CommandSpec {
+    /// 設定ファイルで使う安定したコマンド名（snake_case）。
+    pub name: &'static str,
+    /// このコマンドが属するフォーカス文脈。
+    pub scope: Scope,
+    /// Command ID（`menu::IDM_*`）。
+    pub command: usize,
+}
+
+const fn c(name: &'static str, scope: Scope, command: usize) -> CommandSpec {
+    CommandSpec {
+        name,
+        scope,
+        command,
+    }
+}
+
+/// 全キー束縛の **既定** 単一ソース（#41 でユーザーがこれを上書きできる）。
 ///
 /// スコープ規則（#878 の忠実再現）:
 /// - **Any**: 実行先がフォーカス依存で対象を選ぶ、またはフォーカス非依存のコマンド。
 /// - **List**: リストフォーカス時のみ。ツリーでは横取りされるが未束縛のため no-op（現状の
 ///   「握り潰し」と等価）。`Space` / `Home` はツリーでブロックされる現状に対応。
 /// - **Tree**: ツリーフォーカス時のみで、リストとは別動作（`I` / `A` / `T`）。
-const BINDINGS: &[Binding] = &[
+pub const BINDINGS: &[Binding] = &[
     // ===== フォーカス非依存（Any）=====
     // ファイル操作（実行先が last_focused_pane で対象を選ぶ、または常に active pane 対象）。
     b(Chord::plain(KEY_K), Scope::Any, menu::IDM_DIR_NEW),
@@ -183,13 +220,99 @@ const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_T), Scope::Tree, menu::IDM_TREE_TIMESTAMP),
 ];
 
-/// `chord` の完全一致を、`scope` 専用 → `Any` の順で引く。
-fn lookup_exact(chord: Chord, scope: Scope) -> Option<usize> {
-    BINDINGS
+/// 設定ファイル `[keybindings]` の値に書けるコマンド名の正典（#41）。
+///
+/// [`BINDINGS`] に現れる **各コマンド 1 件**（`delete` のように 2 chord を持つコマンドも
+/// カタログ上は 1 件）。`I` / `A` / `T` はリスト版とツリー版で別コマンド（別 IDM）のため
+/// `info` / `tree_info` のように別名で個別に載せる。名前は snake_case で安定させる。
+pub const COMMAND_CATALOG: &[CommandSpec] = &[
+    // ===== フォーカス非依存（Any）=====
+    c("new_folder", Scope::Any, menu::IDM_DIR_NEW),
+    c("new_file", Scope::Any, menu::IDM_FILE_NEW),
+    c("execute", Scope::Any, menu::IDM_FILE_EXECUTE),
+    c("duplicate", Scope::Any, menu::IDM_FILE_DUPLICATE),
+    c("delete", Scope::Any, menu::IDM_EDIT_DELETE),
+    c("copy", Scope::Any, menu::IDM_EDIT_COPY),
+    c("move", Scope::Any, menu::IDM_EDIT_MOVE),
+    c("rename", Scope::Any, menu::IDM_EDIT_RENAME),
+    c(
+        "toggle_registered_folder",
+        Scope::Any,
+        menu::IDM_TOGGLE_REGISTERED_FOLDER,
+    ),
+    c("pin_folder", Scope::Any, menu::IDM_PIN_FOLDER),
+    c("undo", Scope::Any, menu::IDM_EDIT_UNDO),
+    c("redo", Scope::Any, menu::IDM_EDIT_REDO),
+    c("view_single_pane", Scope::Any, menu::IDM_VIEW_SINGLE_PANE),
+    c("view_dual_pane", Scope::Any, menu::IDM_VIEW_DUAL_PANE),
+    c("view_tree", Scope::Any, menu::IDM_VIEW_TREE),
+    c("omnibar_edit", Scope::Any, menu::IDM_OMNIBAR_EDIT),
+    c("nav_end_reserved", Scope::Any, menu::IDM_NAV_END_RESERVED),
+    c("nav_goto", Scope::Any, menu::IDM_NAV_GOTO),
+    c(
+        "registered_folders_dialog",
+        Scope::Any,
+        menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
+    ),
+    c("nav_root", Scope::Any, menu::IDM_NAV_ROOT),
+    c("tab_new", Scope::Any, menu::IDM_TAB_NEW),
+    c("tab_close", Scope::Any, menu::IDM_TAB_CLOSE),
+    c("tab_prev", Scope::Any, menu::IDM_TAB_PREV),
+    c("tab_next", Scope::Any, menu::IDM_TAB_NEXT),
+    // ===== リストフォーカス専用（List）=====
+    c("select_toggle", Scope::List, menu::IDM_SELECT_TOGGLE),
+    c(
+        "select_all_toggle",
+        Scope::List,
+        menu::IDM_SELECT_ALL_TOGGLE,
+    ),
+    c("edit", Scope::List, menu::IDM_FILE_EDIT),
+    c("info", Scope::List, menu::IDM_FILE_INFO),
+    c("properties", Scope::List, menu::IDM_FILE_PROPERTIES),
+    c("timestamp", Scope::List, menu::IDM_FILE_TIMESTAMP),
+    c("compress", Scope::List, menu::IDM_FILE_COMPRESS),
+    c("extract", Scope::List, menu::IDM_FILE_EXTRACT),
+    c(
+        "registered_copy",
+        Scope::List,
+        menu::IDM_TRANSFER_REGISTERED_COPY,
+    ),
+    c(
+        "registered_move",
+        Scope::List,
+        menu::IDM_TRANSFER_REGISTERED_MOVE,
+    ),
+    // ===== ツリーフォーカス専用（Tree、リストと別動作）=====
+    c("tree_info", Scope::Tree, menu::IDM_TREE_INFO),
+    c("tree_attributes", Scope::Tree, menu::IDM_TREE_ATTRIBUTES),
+    c("tree_timestamp", Scope::Tree, menu::IDM_TREE_TIMESTAMP),
+];
+
+/// 実効束縛表。[`init_from_config`] が起動時に 1 度だけ設定する。未設定時は [`BINDINGS`]
+/// （既定）を使う（テストや設定なし起動）。
+static RESOLVED: OnceLock<Vec<Binding>> = OnceLock::new();
+
+/// 実効束縛表を引く。[`RESOLVED`] が設定済みならそれを、無ければ既定 [`BINDINGS`] を返す。
+fn table() -> &'static [Binding] {
+    RESOLVED.get().map(|v| v.as_slice()).unwrap_or(BINDINGS)
+}
+
+/// 起動時に `config.toml` の `[keybindings]` を既定へ重ね、実効束縛表を確定する（#41）。
+///
+/// [`main`](crate) の config ロード直後に 1 度だけ呼ぶ。2 度目以降の呼び出しは無視される
+/// （[`OnceLock`] のため）。マージ結果の警告は [`merge::build_effective`] が `log::warn!` する。
+pub fn init_from_config(config: &AppConfig) {
+    let table = merge::build_effective(config);
+    let _ = RESOLVED.set(table);
+}
+
+/// `chord` の完全一致を、`scope` 専用 → `Any` の順で、与えられた束縛表から引く。
+fn lookup_exact(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize> {
+    table
         .iter()
         .find(|b| b.chord == chord && b.scope == scope)
         .or_else(|| {
-            BINDINGS
+            table
                 .iter()
                 .find(|b| b.chord == chord && b.scope == Scope::Any)
         })
@@ -211,6 +334,12 @@ fn lookup_exact(chord: Chord, scope: Scope) -> Option<usize> {
 /// フォールバックは修飾を**外すだけ**で足さないため、単独キー（`Insert` 単独等）が `Ctrl` 専用束縛
 /// （`Ctrl+Insert`）を誤って引くことはない。
 pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
+    command_for_in(table(), chord, scope)
+}
+
+/// [`command_for`] の本体。引く束縛表を明示的に受け取る（テスト・[`init_from_config`] 前の
+/// マージ結果検証で、グローバルな [`RESOLVED`] を触らずに引けるようにするため）。
+fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize> {
     let relaxations = [
         chord,
         Chord {
@@ -227,7 +356,9 @@ pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
             ..chord
         },
     ];
-    relaxations.into_iter().find_map(|c| lookup_exact(c, scope))
+    relaxations
+        .into_iter()
+        .find_map(|c| lookup_exact(table, c, scope))
 }
 
 /// このキーをリスト / ツリービューのフォーカス時に横取り（コントロール既定を抑止して dispatch へ
@@ -238,9 +369,7 @@ pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
 ///
 /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
 pub fn intercept_in_view(vkey: u16) -> bool {
-    BINDINGS
-        .iter()
-        .any(|b| b.chord.key == vkey && !b.chord.ctrl)
+    table().iter().any(|b| b.chord.key == vkey && !b.chord.ctrl)
 }
 
 #[cfg(test)]
@@ -425,6 +554,46 @@ mod tests {
         // Ctrl 専用のタブ操作キー（単独押下）は横取りしない。
         for key in [VK_PRIOR.0, VK_NEXT.0] {
             assert!(!intercept_in_view(key), "key {key:#x} must pass through");
+        }
+    }
+
+    #[test]
+    fn catalog_covers_every_default_binding() {
+        // 既定表の各束縛は (scope, command) がカタログに 1 件以上ある（設定でその
+        // コマンド名を指定して再割当できる）。
+        for bnd in BINDINGS {
+            assert!(
+                COMMAND_CATALOG
+                    .iter()
+                    .any(|s| s.scope == bnd.scope && s.command == bnd.command),
+                "既定束縛 (scope={:?}, cmd={}) に対応するカタログ項目が無い",
+                bnd.scope,
+                bnd.command
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_entries_all_appear_in_defaults() {
+        // カタログの各コマンドは既定表にも現れる（宙に浮いた名前を作らない）。
+        for spec in COMMAND_CATALOG {
+            assert!(
+                BINDINGS
+                    .iter()
+                    .any(|b| b.scope == spec.scope && b.command == spec.command),
+                "カタログ '{}' (scope={:?}) が既定表に無い",
+                spec.name,
+                spec.scope
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_names_are_unique() {
+        for (i, a) in COMMAND_CATALOG.iter().enumerate() {
+            for b in &COMMAND_CATALOG[i + 1..] {
+                assert_ne!(a.name, b.name, "コマンド名 '{}' が重複", a.name);
+            }
         }
     }
 

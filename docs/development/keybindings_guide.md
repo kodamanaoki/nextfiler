@@ -1,6 +1,8 @@
 # キーバインディング拡張ガイド
 
-`src/presentation/keyboard/` 配下の構造と、新しいコマンドを追加する手順を説明します。
+`src/presentation/keyboard/` 配下の構造と、キー割当の仕組み・新しいコマンドの追加手順を
+説明します。キー入力は **chord → Command ID（`IDM_*`）束縛テーブル**（#878）で解決され、
+そのテーブルは `config.toml` の `[keybindings]` でカスタマイズできます（#41）。
 
 ---
 
@@ -9,16 +11,15 @@
 ```
 src/presentation/keyboard/
 ├── constants.rs       # 仮想キーコード定数 (KEY_K, KEY_C, …)
-├── handler.rs         # KeyboardHandler: dispatch ロジック (エントリポイント)
-├── key_mapping.rs     # is_navigation_key / should_handle_in_list_view などの判定関数
-├── navigation.rs      # Return / Space / Home / Tab / Escape / L / \ の実装
-├── file_ops.rs        # K / N / E / I / B / X / P / U / T / D / Del / C / M / R / A / Q の実装
-├── tab_ops.rs         # Ctrl+Insert / Ctrl+F4 / Ctrl+PageUp / Ctrl+PageDown の実装
-├── view_mode.rs       # 1 / 2 / 3 / 4 の実装
+├── handler.rs         # KeyboardHandler::dispatch (エントリポイント)
+├── key_mapping.rs     # ナビゲーションキー判定 / 横取り判定 (should_handle_in_list_view)
+├── binding.rs         # chord→Command ID 束縛テーブル (単一ソース) + 実効表の解決
+├── binding/
+│   ├── parse.rs       # chord 文字列 ("Ctrl+Shift+N") ⇔ Chord の相互変換
+│   └── merge.rs       # config [keybindings] を既定表へ重ねて実効表を作る (#41)
 ├── search.rs          # インクリメンタルサーチの実装
-├── tree_ops.rs        # ツリービューフォーカス時の操作
+├── tab_ops.rs         # タブ操作の実装
 └── handlers/          # KeyHandler トレイト実装 (address_bar / global / list_view / tree_view)
-    ├── mod.rs
     ├── address_bar.rs
     ├── global.rs
     ├── list_view.rs
@@ -30,12 +31,11 @@ src/presentation/keyboard/
 | ファイル | 役割 |
 |---|---|
 | `constants.rs` | `u16` 仮想キーコード定数を集約。新しいキーはここに追加する。 |
-| `handler.rs` | `KeyboardHandler::dispatch` がすべてのキーイベントを受け取り、6 段階でサブモジュールへ振り分ける。 |
-| `key_mapping.rs` | リストビュー・ツリービュー・検索モードでの「そのキーをコマンドとして扱うか」の判定ロジック。 |
-| `navigation.rs` | パス移動・フォーカス切り替えなどのナビゲーション系コマンド実装。 |
-| `file_ops.rs` | ファイル作成・コピー・削除などのファイル操作コマンド実装。 |
-| `tab_ops.rs` | タブの新規作成・閉じる・切り替え。 |
-| `view_mode.rs` | シングル/デュアル表示・ツリー表示・アドレスバーフォーカスの切り替え。 |
+| `handler.rs` | `KeyboardHandler::dispatch` が全キーイベントを受け取り、特殊段（Omnibar 起動・検索・Enter/Esc/Tab/Backspace）を処理したのち、束縛テーブルで Command ID を引いて `WM_COMMAND` を送る。 |
+| `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名カタログ `COMMAND_CATALOG`、引き当て `command_for` / 横取り判定 `intercept_in_view`、実効表の解決 `init_from_config` / `table()`。 |
+| `binding/parse.rs` | chord 文字列 ⇔ `Chord` の相互変換と、予約キー判定 `is_reserved`。 |
+| `binding/merge.rs` | `config.toml` の `[keybindings]` を既定表へ重ねて実効束縛表を作る。バリデーションと警告。 |
+| `key_mapping.rs` | ナビゲーションキー判定と、「そのキーをコマンドとして横取りするか」の判定（束縛テーブルから導出）。 |
 | `handlers/` | `KeyHandler` トレイトを実装した個別ハンドラー。ウィジェット固有の前処理に使用。 |
 
 ---
@@ -50,89 +50,54 @@ KeyboardHandler::handle_app_key_event   (handler.rs)
     │  KeyEventContext を構築 (vkey / ctrl / shift / is_tree_focused)
     │
     ▼
-dispatch()  6 段階の優先順序で処理
+dispatch()  特殊段 → 束縛テーブル の順
     │
-    ├─1─ handle_search()         検索モードのキー処理
-    │         マッチしなければ検索を終了
+    ├─ 特殊段（固定 chord→command に馴染まないもの。テーブルには載せない）
+    │    ├ '/'・':'・'S'    Omnibar 起動（即時フィルタ / コマンドパレット / 検索モード）
+    │    ├ インクリメンタルサーチ（英字のテキスト入力）
+    │    └ Enter / Esc / Tab / Backspace（モード遷移・テキスト消費）
     │
-    ├─2─ tab_ops::handle()       Ctrl+Insert / Ctrl+F4 / Ctrl+PageUp/Down
-    │
-    ├─3─ handle_view_mode()      1 / 2 / 3 / 4
-    │
-    ├─4─ handle_navigation()     Return / Space / Home / Tab / Escape / L / \
-    │
-    ├─5─ handle_tree_ops()       ツリーフォーカス時専用操作
-    │         ツリー非対応コマンドはここでブロック
-    │
-    └─6─ handle_file_ops()       K / N / E / I / B / X / P / U / T / D / Del / C / M / R / A / Q
+    └─ 束縛テーブル（#878）
+         chord = {vkey, ctrl, shift} と scope = {List, Tree} を作り、
+         binding::command_for(chord, scope) で Command ID を引く。
+         見つかれば SendMessageW(WM_COMMAND, id) を送り、
+         CommandHandler の 5 段ディスパッチへ合流する。
+         未束縛（ツリーでの E/P/U 等）は LRESULT(0) で消費のみ＝「握り潰し」。
 ```
 
-`handle_file_ops` は `FileOperationController` / `FileExecuteController` / `FilePropertiesController`
-へ処理を委譲し、実際の IO は `application/` 層が担当します。
+`command_for` はフォーカス文脈（scope）専用 → `Any` の順で完全一致を引き、無ければ修飾を
+段階的に外して再試行する（完全一致 → Shift 除去 → Ctrl 除去 → 両方除去）。詳細は
+`binding.rs` の doc コメント参照。
 
 ---
 
-## 現在のキーバインド一覧
+## 束縛テーブルの構造
 
-### ファイル操作 (`file_ops.rs`)
+`binding.rs` の 2 つの const が正典です。
 
-| キー | コマンド |
-|---|---|
-| `K` | ディレクトリ新規作成 |
-| `N` | ファイル新規作成 |
-| `C` | コピー |
-| `M` | 移動 |
-| `D` / `Del` | 削除 |
-| `R` | 名前変更 |
-| `B` | 複製 |
-| `E` | エディタで開く |
-| `X` | 実行 |
-| `P` | 圧縮 (ZIP) |
-| `U` | 展開 (ZIP) |
-| `T` | タイムスタンプ変更 |
-| `I` | ファイルプロパティ表示 |
-| `A` | 属性の変更 |
-| `Q` | 登録フォルダーのトグル |
+- **`BINDINGS: &[Binding]`** — 既定のキー割当。`Binding { chord: Chord{key, ctrl, shift}, scope, command: IDM_* }`。
+- **`COMMAND_CATALOG: &[CommandSpec]`** — `CommandSpec { name, scope, command: IDM_* }`。
+  `name` は設定ファイルでユーザーが書く安定したコマンド名（snake_case）。
 
-### ナビゲーション (`navigation.rs`)
+`scope` は `List` / `Tree` / `Any`（フォーカス非依存）。同じキーがフォーカスで別コマンドに
+なるのは `I` / `A` / `T`（リスト版 `info`/`properties`/`timestamp` と ツリー版
+`tree_info`/`tree_attributes`/`tree_timestamp`）だけです。
 
-| キー | コマンド |
-|---|---|
-| `Enter` | アドレスバー確定 / フォルダを開く |
-| `Space` | 選択トグル + 次アイテムへ移動 |
-| `Home` | 全選択トグル |
-| `Tab` | ペイン / ツリービュー切り替え |
-| `Escape` | アプリ終了確認 |
-| `L` | パス入力ダイアログ |
-| `Shift+L` | 登録フォルダーダイアログ |
-| `\` | ドライブルートへ移動 |
-
-### 表示切り替え (`view_mode.rs`)
-
-| キー | コマンド |
-|---|---|
-| `1` | シングルペイン表示 |
-| `2` | デュアルペイン表示 |
-| `3` | ツリービューのトグル |
-| `4` | アドレスバーにフォーカス |
-
-### タブ操作 (`tab_ops.rs`)
-
-| キー | コマンド |
-|---|---|
-| `Ctrl+Insert` | 新規タブ |
-| `Ctrl+F4` | タブを閉じる |
-| `Ctrl+PageUp` | 前のタブへ |
-| `Ctrl+PageDown` | 次のタブへ |
+`BINDINGS` と `COMMAND_CATALOG` の整合はテスト（`catalog_covers_every_default_binding` 等）が
+保証します。片方を編集したらもう片方も対応させてください。
 
 ---
 
 ## 新しいコマンドを追加する手順
 
-ここでは例として「選択アイテムをクリップボードへパスとしてコピー」するコマンドを
-`V` キーに割り当てるケースで説明します。
+例として「選択アイテムのパスをクリップボードへコピー」するコマンドを `V` キーに割り当てます。
 
-### ステップ 1: 仮想キーコード定数を追加する
+### ステップ 1: Command ID を用意する
+
+`src/presentation/components/menu.rs` に `IDM_*` を採番します（`IDM_*` の定義はここが正典）。
+既存のメニュー/コマンドに相当するものがあれば再利用します。
+
+### ステップ 2: 仮想キーコード定数を追加する
 
 [src/presentation/keyboard/constants.rs](../../src/presentation/keyboard/constants.rs) に定数を追加します。
 
@@ -140,102 +105,70 @@ dispatch()  6 段階の優先順序で処理
 pub const KEY_V: u16 = 0x56;
 ```
 
-Windows 仮想キーコードは `VK_*` 定義 (0x41 = A … 0x5A = Z) に対応します。
+### ステップ 3: 束縛テーブルへ登録する
 
-### ステップ 2: `is_command_key` に登録する
-
-[src/presentation/keyboard/handler.rs](../../src/presentation/keyboard/handler.rs) の
-`is_command_key` 関数に追加します。ツリービューフォーカス時にこのキーをリストビューへ
-流すかどうかの判定に使われます。
+[src/presentation/keyboard/binding.rs](../../src/presentation/keyboard/binding.rs) の
+`BINDINGS` に既定割当を、`COMMAND_CATALOG` にコマンド名を追加します。
 
 ```rust
-pub fn is_command_key(vkey: u16) -> bool {
-    use constants::*;
-    matches!(
-        vkey,
-        KEY_K | KEY_N | /* … 既存 … */ | KEY_V   // ← 追加
-    )
-}
+// BINDINGS へ:
+b(Chord::plain(KEY_V), Scope::List, menu::IDM_COPY_PATH),
+// COMMAND_CATALOG へ:
+c("copy_path", Scope::List, menu::IDM_COPY_PATH),
 ```
 
-### ステップ 3: `should_handle_in_list_view` に登録する
+これだけで横取り判定（`intercept_in_view`）とディスパッチ（`command_for`）の両方に反映されます。
+かつて必要だった `is_command_key` / `should_handle_in_list_view` / 用途別 `match` への個別登録は
+不要です（#878 で束縛テーブル 1 か所へ集約済み）。
 
-[src/presentation/keyboard/key_mapping.rs](../../src/presentation/keyboard/key_mapping.rs) の
-`should_handle_in_list_view` 関数に追加します。検索モード中などでコマンドとして
-処理するかの判定に使われます。
+### ステップ 4: `CommandHandler` に実装を配線する
 
-```rust
-pub fn should_handle_in_list_view(vkey: u16, ctrl_pressed: bool, is_alpha: bool, is_searching: bool) -> bool {
-    if vkey == VK_SPACE.0
-        || /* … 既存 … */
-        || vkey == KEY_V   // ← 追加
-    {
-        return true;
-    }
-    // …
-}
+`WM_COMMAND(IDM_COPY_PATH)` を受ける先を `src/presentation/command_handler/` の該当サブモジュールへ
+追加します。実際の IO は `application/` 層が担当します。
+
+### ステップ 5: i18n 文字列 / パレット掲載（任意）
+
+ユーザーへ表示する文字列は Fluent ファイル（`assets/i18n/{en,ja}/nextfiler.ftl`）へ追加し、
+`crate::fl!("...")` で参照します。コマンドパレット等へ載せる場合は
+`src/presentation/command_registry.rs` の `COMMANDS` に定義を追加します。
+
+---
+
+## 設定ファイルによるカスタマイズ（#41）
+
+ユーザーは `config.toml` の `[keybindings]` で既定割当を上書きできます。
+
+```toml
+[keybindings]
+"F2"     = "rename"     # "chord" = "コマンド名"
+"Delete" = "delete"
+"J"      = ""           # 空文字で無効化
 ```
 
-### ステップ 4: `handle_file_ops` でキーをディスパッチする
+- 起動時に [`binding::init_from_config`](../../src/presentation/keyboard/binding.rs) が
+  `merge::build_effective` で既定表へ config を重ね、実効表を `OnceLock` へ格納します。
+  `command_for` / `intercept_in_view` はこの実効表（未初期化時は `BINDINGS`）を引きます。
+- chord 文字列の書式とコマンド名一覧は [`config.toml.example`](../../config.toml.example) と
+  [keyboard.md](../specs/operations/keyboard.md#キーバインディングのカスタマイズ41) を参照。
+- 不正なコマンド名・パース不能な chord・予約キーへの割当は `log::warn!` してスキップし、
+  既定へフォールバックします（起動は妨げません）。
+- ホットリロードは無く、変更は再起動で反映されます。
 
-[src/presentation/keyboard/file_ops.rs](../../src/presentation/keyboard/file_ops.rs) の
-`match vkey` に追加します。
+### 設計上の注意
 
-```rust
-KEY_V => {
-    // ハンドラーを呼び出す
-    FileOperationController::handle_copy_path_to_clipboard(state, active_idx);
-}
-```
-
-コマンドの性質によって呼び出し先を選択してください。
-
-| 性質 | 呼び出し先 |
-|---|---|
-| ファイルの作成・削除・コピー等 | `FileOperationController` |
-| ファイルの実行・エディタで開く | `FileExecuteController` |
-| プロパティ・属性・タイムスタンプ | `FilePropertiesController` |
-
-### ステップ 5: `command_handler/` にハンドラーを実装する
-
-[src/presentation/command_handler/file_ops.rs](../../src/presentation/command_handler/file_ops.rs)
-または適切なサブモジュールに実装を追加します。
-
-```rust
-impl FileOpsHandler {
-    pub fn handle_copy_path_to_clipboard(state: &mut WindowState, pane_idx: usize) {
-        // 選択アイテムのパスを取得してクリップボードへ書き込む
-        // …
-    }
-}
-```
-
-### ステップ 6: i18n 文字列を追加する
-
-ユーザーへ表示する文字列がある場合は Fluent ファイルへ追加します。
-
-**[assets/i18n/en/nextfiler.ftl](../../assets/i18n/en/nextfiler.ftl)**
-```
-op-copy-path = Copy path to clipboard
-```
-
-**[assets/i18n/ja/nextfiler.ftl](../../assets/i18n/ja/nextfiler.ftl)**
-```
-op-copy-path = パスをクリップボードにコピー
-```
-
-コード内では `crate::fl!("op-copy-path")` マクロで参照します。
+- **予約キー**: 特殊段が先に消費する `/`・`:`・`S`（単独）、`Ctrl`+英字、
+  `Enter`/`Esc`/`Tab`/`Backspace` へは割り当てても効きません（`parse::is_reserved` が warn）。
+- **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
+  刻印です。束縛テーブルが持つのは仮想キーコードで、UI/設定で刻印を提示する際は配列差に注意。
+- **同一キーのフォーカス別動作**: 既定の `I`/`A`/`T`（リスト/ツリーで別コマンド）を*カスタム*で
+  再現することはできません（フラットな chord→command マップのため。別キーへは割当可能）。
 
 ---
 
 ## 注意事項
 
-- **ツリービューへの流し込み制御**: `handler.rs` の dispatch ステップ 5 で、ツリービューフォーカス時に
-  コマンドをリストビューへ転送するかどうかを `KEY_K | KEY_N | KEY_X | KEY_B` の条件で制御しています。
-  新しいコマンドをツリービューフォーカス中にも有効にする場合はここも更新してください。
-
 - **検索モードとの競合**: アルファベットキーは検索モード中に文字入力として扱われます。
-  `Q` キーのように修飾なしでも常にコマンドとして扱う場合は `should_handle_in_list_view` で
-  `is_searching` の値に関わらず `true` を返す必要があります。
-
-- **ビルド確認**: 変更後は必ず `cargo check` でコンパイルエラーがないことを確認してください。
+  束縛テーブルのキーは横取りされますが、`S` のように特殊段で使うキーは `handler.rs` の
+  特殊段が優先します。
+- **ビルド確認**: 変更後は必ず `cargo check` と `cargo test` でエラーが無いことを確認して
+  ください（束縛テーブルとカタログの整合はテストが検証します）。

@@ -74,5 +74,25 @@ NextFiler で使用できるキーボードショートカットの一覧です�
 - それ以外の NextFiler コマンドキー（ファイル操作キー **K** / **N** / **C** / **M** / **D** / **R** / **B** / **A** / **I** / **P** / **U** / **T** / **X** / **Q** / **E** / **L** など、および表示モードキー **1** / **2** / **3** / **4**）は、`should_handle_in_list_view` の判定に基づきメインハンドラへ転送される。
 - 実装: 転送判定は [`src/presentation/keyboard/key_mapping.rs`](../../../src/presentation/keyboard/key_mapping.rs) の `should_handle_in_list_view()`、ツリー側ハンドラは [`src/presentation/keyboard/handlers/tree_view.rs`](../../../src/presentation/keyboard/handlers/tree_view.rs)。
 
+## キーバインディングのカスタマイズ（#41）
+
+上記の割当は既定値で、`config.toml` の `[keybindings]` セクションで上書きできます。書式は
+`"chord" = "コマンド名"`（例 `"F2" = "rename"`）。設定を変えたら再起動で反映されます。
+
+- **chord の書式**: 修飾子は `Ctrl+` / `Shift+`（大小無視、`Alt` は非対応）。キー名は
+  英字 `A`-`Z` / 数字 `0`-`9` / `F1`-`F12` / `Space` `Delete` `Insert` `Home` `End`
+  `PageUp` `PageDown` / 記号 `\` `:` `^` `/`（記号は JIS 配列の刻印が前提）。
+- **再定義単位**: 1 つの chord を書くと、その chord は全フォーカス文脈で再定義されます
+  （既定の割当を解除して割り当て直す）。同じコマンドを複数キーへ割当可、値 `""` で無効化。
+- **予約キー**（割り当てても効かない）: 単独の `/` `:` `S`、`Ctrl`+英字、
+  `Enter` / `Esc` / `Tab` / `Backspace`。
+- 不正なコマンド名・パース不能な chord・予約キーへの割当は起動時に警告ログを出して
+  スキップし、既定へフォールバックします（起動は妨げません）。
+
+各キーに対応する**コマンド名**と設定例の全リストは
+[`config.toml.example`](../../../config.toml.example) の `[keybindings]` 節を参照してください。
+既定表・パーサ・マージの実装は [`src/presentation/keyboard/binding/`](../../../src/presentation/keyboard/binding.rs)
+にあります。
+
 ---
 **補足**: アドレスバーにフォーカスがある状態で **Enter** を押すと、入力されたパスへ移動します。
