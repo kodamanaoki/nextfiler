@@ -498,6 +498,16 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
     },
     Command {
+        id: menu::IDM_NET_FTP_CONNECT,
+        name_key: "cmd-ftp-connect",
+        menu_key: Some("menu-ftp-connect"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["connect", "ftp", "ftps", "network"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
         id: menu::IDM_NET_M365_LOGIN,
         name_key: "cmd-m365-login",
         menu_key: Some("menu-microsoft365-login"),

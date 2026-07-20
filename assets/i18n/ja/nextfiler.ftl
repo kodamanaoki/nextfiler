@@ -110,6 +110,7 @@ cmd-settings-open = 設定
 cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧
 cmd-sftp-connect = SFTP 接続
+cmd-ftp-connect = FTP 接続
 cmd-m365-login = Microsoft 365 にログイン
 cmd-m365-logout = Microsoft 365 からログアウト
 cmd-onedrive-login = OneDrive にログイン
@@ -387,6 +388,34 @@ sftp-tofu-mismatch = 警告: ホスト '{ $host }' の鍵が変更されてい�
     新しい鍵を信頼して続行しますか？
 sftp-connect-error-title = SFTP 接続エラー
 sftp-connect-error-failed = 接続に失敗しました: { $message }
+
+# FTP / FTPS 接続ダイアログ
+ftp-connect-dialog-title = FTP サーバーへ接続
+ftp-connect-dialog-host = ホスト:
+ftp-connect-dialog-port = ポート:
+ftp-connect-dialog-user = ユーザー名:
+ftp-connect-dialog-password = パスワード:
+ftp-connect-dialog-anonymous = 匿名接続 (anonymous)
+ftp-connect-dialog-use-tls = FTPS (TLS) を使う（推奨）
+ftp-connect-dialog-plain-warning = ⚠ 平文 FTP は通信が暗号化されません
+ftp-connect-dialog-save-credentials = 資格情報を保存する
+ftp-connect-dialog-connect = 接続
+ftp-connect-dialog-error-empty-host = ホスト名を入力してください
+ftp-connect-dialog-error-invalid-port = 有効なポート番号 (1-65535) を入力してください
+ftp-connect-dialog-error-empty-user = ユーザー名を入力してください（または匿名接続を選択してください）
+ftp-connect-dialog-error-empty-password = パスワードを入力してください
+menu-ftp-connect = FTP サーバーへ接続(&T)...
+ftp-tofu-title = FTPS サーバー証明書の確認
+ftp-tofu-unknown-cert = サーバー '{ $host }' の証明書を検証できません（未登録）。
+    証明書のフィンガープリント: { $fingerprint }
+    この証明書を信頼して接続を続行しますか？
+ftp-tofu-mismatch = 警告: サーバー '{ $host }' の証明書が変更されています。
+    中間者攻撃の可能性があります。
+    記録済み: { $stored }
+    提示:     { $fingerprint }
+    新しい証明書を信頼して続行しますか？
+ftp-connect-error-title = FTP 接続エラー
+ftp-connect-error-failed = 接続に失敗しました: { $message }
 
 # SMB接続管理ダイアログ
 menu-smb-connections = 接続済みSMB共有の管理(&M)...

@@ -67,6 +67,22 @@ pub enum VirtualPath {
         user: String,
         path: String,
     },
+    /// FTP / FTPS サーバー上のパス（#871）。
+    /// host / port / user はサーバー identity、path はサーバー上の絶対パス
+    /// （`/` 区切り、ルートは `/`）。`secure` が真なら Explicit FTPS（`ftps://`）、偽なら
+    /// 平文 FTP（`ftp://`）。正規 URL は `ftp://user@host:port/path` /
+    /// `ftps://user@host:port/path`。認証情報（パスワード）は URL に含めず、接続リポジトリ
+    /// （DPAPI 暗号化）が保持する。FTPS のサーバー証明書は指紋 TOFU
+    /// （`ftp_filesystem::cert_trust`）で検証する。SFTP（#539、SSH ベース）とは別プロトコル。
+    /// 例: Ftp { host: "example.com".into(), port: 21, user: "alice".into(),
+    ///          path: "/home/alice".into(), secure: true }
+    Ftp {
+        host: String,
+        port: u16,
+        user: String,
+        path: String,
+        secure: bool,
+    },
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
@@ -118,6 +134,22 @@ impl PartialEq for VirtualPath {
                     path: pa2,
                 },
             ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2,
+            (
+                Self::Ftp {
+                    host: h1,
+                    port: p1,
+                    user: u1,
+                    path: pa1,
+                    secure: s1,
+                },
+                Self::Ftp {
+                    host: h2,
+                    port: p2,
+                    user: u2,
+                    path: pa2,
+                    secure: s2,
+                },
+            ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2 && s1 == s2,
             (
                 Self::Search {
                     base: b1,
@@ -228,6 +260,11 @@ impl VirtualPath {
         matches!(self, Self::Sftp { .. })
     }
 
+    /// FTP / FTPS（`ftp://` / `ftps://`）かどうか
+    pub fn is_ftp(&self) -> bool {
+        matches!(self, Self::Ftp { .. })
+    }
+
     /// 検索結果ロケーション（`search://`）かどうか
     pub fn is_search(&self) -> bool {
         matches!(self, Self::Search { .. })
@@ -262,6 +299,7 @@ impl VirtualPath {
             | Self::Archive { .. }
             | Self::Shell(_)
             | Self::Sftp { .. }
+            | Self::Ftp { .. }
             | Self::Search { .. } => false,
         }
     }
@@ -281,9 +319,10 @@ impl VirtualPath {
             Self::GoogleDrive { .. } => Some(ServiceType::GoogleDrive),
             Self::Dropbox { .. } => Some(ServiceType::Dropbox),
             Self::Box { .. } => Some(ServiceType::Box),
-            // SFTP は接続型（ConnectionProfile + Credential）で認証し、OAuth 前提の
+            // SFTP / FTP は接続型（ConnectionProfile + Credential）で認証し、OAuth 前提の
             // ServiceType とは別系統のため None。
             Self::Sftp { .. }
+            | Self::Ftp { .. }
             | Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -303,6 +342,7 @@ impl VirtualPath {
             | Self::OneDrive { .. }
             | Self::Dropbox { .. }
             | Self::Sftp { .. }
+            | Self::Ftp { .. }
             | Self::Search { .. } => false,
         }
     }
@@ -317,8 +357,8 @@ impl VirtualPath {
             Self::Physical(p) => p.clone(),
             Self::SharePoint { url } => PathBuf::from(url),
             Self::Archive { internal_path, .. } => internal_path.clone(),
-            // SFTP は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
-            Self::Sftp { path, .. } => PathBuf::from(path),
+            // SFTP / FTP は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
+            Self::Sftp { path, .. } | Self::Ftp { path, .. } => PathBuf::from(path),
             Self::GoogleDrive { .. }
             | Self::Box { .. }
             | Self::OneDrive { .. }
@@ -357,6 +397,7 @@ impl VirtualPath {
             | VirtualPath::Dropbox { .. }
             | VirtualPath::Box { .. }
             | VirtualPath::Sftp { .. }
+            | VirtualPath::Ftp { .. }
             | VirtualPath::Search { .. } => None,
         }
     }
@@ -451,8 +492,8 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
-            // SFTP は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
-            VirtualPath::Sftp { path, .. } => PathBuf::from(path),
+            // SFTP / FTP は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
+            VirtualPath::Sftp { path, .. } | VirtualPath::Ftp { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
@@ -502,7 +543,9 @@ impl VirtualPath {
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_else(|| PathBuf::from("0")),
             // URL 系クラウドと同じく正規 URL を丸ごと保持する（表示・ログ用）。
-            VirtualPath::Sftp { .. } => PathBuf::from(self.to_canonical_url()),
+            VirtualPath::Sftp { .. } | VirtualPath::Ftp { .. } => {
+                PathBuf::from(self.to_canonical_url())
+            }
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
     }

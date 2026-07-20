@@ -16,6 +16,7 @@ pub mod dpapi_crypto;
 pub mod drives_root_filesystem;
 pub mod dropbox_filesystem;
 pub mod filetime_utils;
+pub mod ftp_filesystem;
 pub mod google_drive_filesystem;
 pub(crate) mod graph_api_utils;
 pub mod graph_filesystem;

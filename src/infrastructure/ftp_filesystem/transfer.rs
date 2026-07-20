@@ -1,0 +1,224 @@
+//! FTP / FTPS 転送ストリーム（#871）。
+//!
+//! suppaftp の `retr_as_stream` / `put_with_stream` が返すデータ接続
+//! （[`DataStream`]）を、同期の [`std::io::Read`] / [`std::io::Write`] へ橋渡しする。転送の間は
+//! [`SessionLease`] で 1 本の制御接続を占有し、ストリームが drop されると健全なら
+//! セッションはプールへ返る（I/O 失敗・中途終了時は [`SessionLease::poison`] で返却を抑止）。
+//!
+//! # データ接続の finalize
+//!
+//! FTP はデータ接続とは別に制御接続へ転送完了応答（226）を返す。suppaftp では転送後に
+//! `finalize_retr_stream` / `finalize_put_stream` を呼んでこの応答を読み、データ接続を閉じる。
+//! これを怠ると制御チャネルに未読応答が残り、セッションを再利用できなくなる。本モジュールは
+//! **EOF（ダウンロード）／flush・drop（アップロード）で必ず finalize** し、未完了のまま drop
+//! された場合は poison して中途セッションをプールへ返さない。
+//!
+//! ストリーム型パラメータ `T`（実体は crate 非公開の `RustlsStream`）は名指しできないため、
+//! [`TlsStream`] 境界のジェネリックにして型推論に委ねる（`RustlsFtpStream` 由来の 1 種のみ）。
+
+use crate::domain::connection_provider::SessionLease;
+use crate::infrastructure::ftp_filesystem::session::FtpSession;
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use suppaftp::{DataStream, TlsStream};
+
+/// FTP ファイルのダウンロード用リーダー。
+///
+/// `data`（データ接続）を読み切る（EOF）と `finalize_retr_stream` で制御応答を読み、健全なら
+/// リースがセッションをプールへ返す。途中で drop された場合は制御チャネルの同期がずれるため
+/// poison して再利用させない。
+pub(crate) struct FtpReader<T: TlsStream> {
+    /// データ接続。finalize でムーブして消費するため `Option`。
+    data: Option<DataStream<T>>,
+    lease: SessionLease<FtpSession>,
+    finalized: bool,
+}
+
+impl<T: TlsStream> FtpReader<T> {
+    pub(crate) fn new(data: DataStream<T>, lease: SessionLease<FtpSession>) -> Self {
+        Self {
+            data: Some(data),
+            lease,
+            finalized: false,
+        }
+    }
+
+    /// 転送完了応答（226/250）を読み、データ接続を閉じる。健全ならリースはそのままプールへ返る。
+    ///
+    /// `finalize_retr_stream` の戻り値は**転送の成否そのもの**（426 Transfer aborted / 550 等なら
+    /// Err）。エラーは握り潰さず呼び出し側（`read`）へ伝播し、切り詰め・中断したダウンロードを
+    /// 「成功」と誤認させない（アップロード側 `FtpWriter::finalize`／`flush` と対称）。
+    fn finalize(&mut self) -> io::Result<()> {
+        if self.finalized {
+            return Ok(());
+        }
+        self.finalized = true;
+        if let Some(data) = self.data.take()
+            && let Err(e) = self.lease.get().with(|ftp| ftp.finalize_retr_stream(data))
+        {
+            // 転送異常。セッションを壊してプールへ返さず、エラーを伝播する。
+            self.lease.poison();
+            return Err(io::Error::other(format!(
+                "FTP finalize_retr_stream failed: {e}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<T: TlsStream> Read for FtpReader<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(data) = self.data.as_mut() else {
+            return Ok(0);
+        };
+        match data.read(buf) {
+            Ok(0) => {
+                // データを読み切った → 制御応答（226）を読む。転送異常なら EOF でなくエラーを返す。
+                self.finalize()?;
+                Ok(0)
+            }
+            Ok(n) => Ok(n),
+            Err(e) => {
+                // I/O 失敗はセッションを壊す。プールへ返さない（次の転送で再接続させる）。
+                self.finalized = true;
+                self.data.take();
+                self.lease.poison();
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<T: TlsStream> Drop for FtpReader<T> {
+    fn drop(&mut self) {
+        if !self.finalized {
+            // 途中で drop された（部分読み・キャンセル等）。データ接続を閉じ、制御チャネルの
+            // 同期ずれを避けるため poison して中途セッションをプールへ返さない。
+            self.data.take();
+            self.lease.poison();
+        }
+    }
+}
+
+/// FTP ファイルのアップロード用ライター。
+///
+/// `put_with_stream` で開いたデータ接続へ書き込み、`flush`（共通層が転送後に必ず呼ぶ）または
+/// drop 時に `finalize_put_stream` で確定応答（226）を読む。`write` は毎回キャンセルを確認し、
+/// 要求されていれば中途セッションを poison してから中断エラーを返す。
+///
+/// # `flush` の役割はエラー検出＋転送確定
+///
+/// SFTP と異なり FTP のアップロードは finalize で初めてサーバーが確定応答を返す。共通層の
+/// クロス FS ループは転送後に必ず `flush` を呼ぶため、そこで finalize してサーバー側エラーを
+/// 伝播する。保険として drop 時にも未 finalize なら finalize を試みる（best-effort）。
+pub(crate) struct FtpWriter<T: TlsStream> {
+    data: Option<DataStream<T>>,
+    lease: SessionLease<FtpSession>,
+    /// これまでに書き込んだ累積バイト数（進捗コールバック用）。
+    written: u64,
+    /// 確定バイト数を通知する進捗コールバック（`None` なら通知しない）。
+    progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// チャンク間での中断に使うキャンセルトークン（`None` なら中断しない）。
+    cancel: Option<Arc<AtomicBool>>,
+    finalized: bool,
+}
+
+impl<T: TlsStream> FtpWriter<T> {
+    pub(crate) fn new(
+        data: DataStream<T>,
+        lease: SessionLease<FtpSession>,
+        progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self {
+            data: Some(data),
+            lease,
+            written: 0,
+            progress,
+            cancel,
+            finalized: false,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    /// データ接続を閉じ確定応答（226）を読む。成功でセッション健全（プールへ返る）。
+    fn finalize(&mut self) -> io::Result<()> {
+        if self.finalized {
+            return Ok(());
+        }
+        self.finalized = true;
+        let Some(data) = self.data.take() else {
+            return Ok(());
+        };
+        let result = self.lease.get().with(|ftp| ftp.finalize_put_stream(data));
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.lease.poison();
+                Err(io::Error::other(format!(
+                    "FTP finalize_put_stream failed: {e}"
+                )))
+            }
+        }
+    }
+
+    /// 中途アップロードを破棄する（キャンセル・I/O 失敗時）。セッションを再利用させない。
+    fn abort(&mut self) {
+        self.finalized = true;
+        self.data.take();
+        self.lease.poison();
+    }
+}
+
+impl<T: TlsStream> Write for FtpWriter<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.is_cancelled() {
+            self.abort();
+            // `ErrorKind::Interrupted` は `write_all` が再試行の合図として扱い無限ループになるため
+            // 使わない。切断系（ConnectionReset 等）も避け、プールの自動再接続を誤誘発しない。
+            return Err(io::Error::other("upload cancelled"));
+        }
+        let Some(data) = self.data.as_mut() else {
+            return Err(io::Error::other("FTP upload stream already finalized"));
+        };
+        match data.write(buf) {
+            Ok(n) => {
+                self.written += n as u64;
+                if let Some(cb) = &self.progress {
+                    cb(self.written);
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                self.abort();
+                Err(e)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // 共通層は転送後にここを呼ぶ。finalize してサーバー側エラーを伝播する。
+        self.finalize()
+    }
+}
+
+impl<T: TlsStream> Drop for FtpWriter<T> {
+    fn drop(&mut self) {
+        if !self.finalized {
+            // flush されずに drop された（保険）。finalize を試みる。失敗すれば finalize が
+            // poison する。成功すればセッションは健全のままプールへ返る。Drop からはエラーを
+            // 伝播できないため、少なくともログに残して観測性を確保する（通常は共通層が flush
+            // 済みでここは no-op）。
+            if let Err(e) = self.finalize() {
+                log::warn!("FTP upload finalize on drop failed: {e}");
+            }
+        }
+    }
+}

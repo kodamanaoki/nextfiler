@@ -148,6 +148,33 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
 
+            // ftp:// / ftps:// で未接続なら接続ダイアログへ誘導する（sftp:// と同じ位置づけ）。
+            if (path_str.starts_with("ftp://") || path_str.starts_with("ftps://"))
+                && let crate::domain::virtual_path::VirtualPath::Ftp {
+                    host,
+                    port,
+                    user,
+                    secure,
+                    ..
+                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
+                && state
+                    .services
+                    .ftp_connections
+                    .resolve(&host, port, secure)
+                    .is_err()
+            {
+                use crate::presentation::command_handler::network::NetworkHandler;
+                NetworkHandler::handle_ftp_connect(
+                    window,
+                    state,
+                    Some(&host),
+                    Some(port),
+                    (!user.is_empty()).then_some(user.as_str()),
+                    Some(secure),
+                );
+                return Some(LRESULT(0));
+            }
+
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
 
@@ -501,6 +528,33 @@ impl KeyboardHandler {
                     Some(&host),
                     Some(port),
                     (!user.is_empty()).then_some(user.as_str()),
+                );
+                return Some(LRESULT(0));
+            }
+
+            // ftp:// / ftps:// で未接続なら接続ダイアログへ誘導する（同上）。
+            if (target_path.starts_with("ftp://") || target_path.starts_with("ftps://"))
+                && let crate::domain::virtual_path::VirtualPath::Ftp {
+                    host,
+                    port,
+                    user,
+                    secure,
+                    ..
+                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
+                && state
+                    .services
+                    .ftp_connections
+                    .resolve(&host, port, secure)
+                    .is_err()
+            {
+                use crate::presentation::command_handler::network::NetworkHandler;
+                NetworkHandler::handle_ftp_connect(
+                    window,
+                    state,
+                    Some(&host),
+                    Some(port),
+                    (!user.is_empty()).then_some(user.as_str()),
+                    Some(secure),
                 );
                 return Some(LRESULT(0));
             }

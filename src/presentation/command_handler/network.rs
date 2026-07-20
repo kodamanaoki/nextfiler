@@ -4,6 +4,7 @@ use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
 use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::ftp_connect_dialog::FtpConnectDialog;
 use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
@@ -30,6 +31,11 @@ impl NetworkHandler {
 
         if id_val == menu::IDM_NET_SFTP_CONNECT {
             Self::handle_sftp_connect(window, state, None, None, None);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_NET_FTP_CONNECT {
+            Self::handle_ftp_connect(window, state, None, None, None, None);
             return Some(LRESULT(0));
         }
 
@@ -346,6 +352,134 @@ impl NetworkHandler {
                     window,
                     &crate::fl!("sftp-connect-error-title"),
                     &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
+                );
+                LayoutController::restore_active_pane_focus(state);
+            }
+        }
+    }
+
+    /// FTP / FTPS 接続フロー: 接続ダイアログ → (FTPS なら証明書 TOFU) → 資格情報永続化＋FS 生成
+    /// → ナビゲート。
+    ///
+    /// `initial_*` はアドレスバーで `ftp://` / `ftps://` を開こうとして未接続だった場合の
+    /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
+    pub(crate) fn handle_ftp_connect(
+        window: HWND,
+        state: &mut WindowState,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_user: Option<&str>,
+        initial_secure: Option<bool>,
+    ) {
+        use crate::infrastructure::ftp_filesystem::CertStatus;
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let Some(result) = FtpConnectDialog::show(
+            window,
+            h_font,
+            initial_host,
+            initial_port,
+            initial_user,
+            initial_secure,
+        ) else {
+            LayoutController::restore_active_pane_focus(state);
+            return;
+        };
+
+        let connections = state.services.ftp_connections.clone();
+
+        // FTPS のみ証明書 TOFU: 認証前に証明書を取得し、未知／不一致なら受理を確認する。
+        if result.secure {
+            match connections.probe_cert(&result.host, result.port) {
+                Ok(captured) => {
+                    let accept = match &captured.status {
+                        CertStatus::Match => true,
+                        CertStatus::New => Self::confirm_yes_no(
+                            window,
+                            &crate::fl!("ftp-tofu-title"),
+                            &crate::fl!(
+                                "ftp-tofu-unknown-cert",
+                                host = result.host.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                        ),
+                        CertStatus::Mismatch { stored } => Self::confirm_yes_no(
+                            window,
+                            &crate::fl!("ftp-tofu-title"),
+                            &crate::fl!(
+                                "ftp-tofu-mismatch",
+                                host = result.host.clone(),
+                                stored = stored.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                        ),
+                    };
+                    if !accept {
+                        LayoutController::restore_active_pane_focus(state);
+                        return;
+                    }
+                    if !matches!(captured.status, CertStatus::Match)
+                        && let Err(e) =
+                            connections.trust_cert(&result.host, result.port, &captured.fingerprint)
+                    {
+                        log::error!("Failed to record FTPS certificate: {}", e);
+                    }
+                }
+                Err(e) => {
+                    DialogHelper::show_error_message(
+                        window,
+                        &crate::fl!("ftp-connect-error-title"),
+                        &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
+                    );
+                    LayoutController::restore_active_pane_focus(state);
+                    return;
+                }
+            }
+        }
+
+        // 資格情報を事前検証する（実際に接続・認証まで通す）。誤資格情報のまま register すると、
+        // 遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・キャッシュ済みに
+        // なりうる。ここで先に確かめ、失敗ならエラー提示して保存・キャッシュを回避する。
+        if let Err(e) = connections.probe_auth(
+            &result.host,
+            result.port,
+            &result.user,
+            result.secure,
+            &result.credential,
+        ) {
+            DialogHelper::show_error_message(
+                window,
+                &crate::fl!("ftp-connect-error-title"),
+                &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
+            );
+            LayoutController::restore_active_pane_focus(state);
+            return;
+        }
+
+        // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
+        match connections.register(
+            &result.host,
+            result.port,
+            &result.user,
+            result.secure,
+            result.credential,
+            result.save_credentials,
+        ) {
+            Ok(_fs) => {
+                let vpath = crate::domain::virtual_path::VirtualPath::Ftp {
+                    host: result.host,
+                    port: result.port,
+                    user: result.user,
+                    path: "/".to_string(),
+                    secure: result.secure,
+                };
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
+            }
+            Err(e) => {
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("ftp-connect-error-title"),
+                    &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
                 );
                 LayoutController::restore_active_pane_focus(state);
             }

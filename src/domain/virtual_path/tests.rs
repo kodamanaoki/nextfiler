@@ -2687,3 +2687,154 @@ fn test_sftp_partial_eq_distinguishes_endpoint() {
     );
     assert_ne!(base, sample_sftp("/home/alice"));
 }
+
+// ─── FTP / FTPS（#871） ────────────────────────────────────────────────────
+
+fn sample_ftp(path: &str, secure: bool) -> VirtualPath {
+    VirtualPath::Ftp {
+        host: "example.com".to_string(),
+        port: 21,
+        user: "alice".to_string(),
+        path: path.to_string(),
+        secure,
+    }
+}
+
+#[test]
+fn test_ftp_canonical_url_round_trip_plain() {
+    let vp = sample_ftp("/pub/files", false);
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "ftp://alice@example.com:21/pub/files");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_ftps_canonical_url_round_trip_secure() {
+    let vp = sample_ftp("/pub/files", true);
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "ftps://alice@example.com:21/pub/files");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_ftp_round_trip_root() {
+    let vp = sample_ftp("/", false);
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "ftp://alice@example.com:21/");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_ftp_round_trip_no_user() {
+    // user@ 省略時は空ユーザー。canonical でも `@` を出さず、round-trip する（匿名接続の入口）。
+    let vp = VirtualPath::Ftp {
+        host: "example.com".to_string(),
+        port: 21,
+        user: String::new(),
+        path: "/pub".to_string(),
+        secure: false,
+    };
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "ftp://example.com:21/pub");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_ftp_round_trip_custom_port_and_multibyte() {
+    let vp = VirtualPath::Ftp {
+        host: "10.0.0.5".to_string(),
+        port: 2121,
+        user: "bob".to_string(),
+        path: "/data/My Docs/資料".to_string(),
+        secure: true,
+    };
+    let canonical = vp.to_canonical_url();
+    assert_eq!(
+        canonical,
+        "ftps://bob@10.0.0.5:2121/data/My%20Docs/%E8%B3%87%E6%96%99"
+    );
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_ftp_parse_default_port_when_omitted() {
+    // :port 省略時は FTP 既定 21。
+    assert_eq!(
+        VirtualPath::from_string("ftp://alice@example.com/pub/files"),
+        sample_ftp("/pub/files", false)
+    );
+    assert_eq!(
+        VirtualPath::from_string("ftps://alice@example.com/pub/files"),
+        sample_ftp("/pub/files", true)
+    );
+}
+
+#[test]
+fn test_ftp_parse_no_path_is_root() {
+    assert_eq!(
+        VirtualPath::from_string("ftp://alice@example.com:21"),
+        sample_ftp("/", false)
+    );
+}
+
+#[test]
+fn test_ftp_parent_join_file_name() {
+    let vp = sample_ftp("/pub/files", false);
+    assert_eq!(vp.expect_parent("ftp parent"), sample_ftp("/pub", false));
+    assert_eq!(
+        sample_ftp("/pub", false).expect_parent("ftp parent2"),
+        sample_ftp("/", false)
+    );
+    assert_eq!(sample_ftp("/", false).parent(), None);
+    assert_eq!(
+        sample_ftp("/pub", false).join("files"),
+        sample_ftp("/pub/files", false)
+    );
+    assert_eq!(
+        sample_ftp("/pub/files", false).file_name().as_deref(),
+        Some("files")
+    );
+    // ルート `/` の表示名はホスト名。
+    assert_eq!(
+        sample_ftp("/", false).file_name().as_deref(),
+        Some("example.com")
+    );
+}
+
+#[test]
+fn test_ftp_normalize_resolves_dot_dot() {
+    let vp = sample_ftp("/pub/a/../b/./c", true);
+    assert_eq!(vp.normalize(), sample_ftp("/pub/b/c", true));
+}
+
+#[test]
+fn test_ftp_predicates_and_boundary() {
+    let vp = sample_ftp("/pub", false);
+    assert!(vp.is_ftp());
+    assert!(!vp.is_sftp());
+    assert!(!vp.is_cloud());
+    assert!(!vp.is_id_based());
+    assert_eq!(vp.service_type(), None);
+    assert_eq!(vp.as_physical_path(), None);
+    // FS 操作・転送境界にはサーバー上の絶対パスを渡す。
+    assert_eq!(vp.to_fs_path(), PathBuf::from("/pub"));
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/pub"));
+}
+
+#[test]
+fn test_ftp_partial_eq_distinguishes_secure_and_endpoint() {
+    // secure（ftp vs ftps）違いは別パス（別エンドポイント）。
+    assert_ne!(sample_ftp("/pub", false), sample_ftp("/pub", true));
+    // host / port / user / path 違いも別パス。
+    assert_ne!(
+        sample_ftp("/pub", false),
+        VirtualPath::Ftp {
+            host: "example.com".to_string(),
+            port: 2121,
+            user: "alice".to_string(),
+            path: "/pub".to_string(),
+            secure: false,
+        }
+    );
+    assert_ne!(sample_ftp("/pub", false), sample_ftp("/pub/x", false));
+}

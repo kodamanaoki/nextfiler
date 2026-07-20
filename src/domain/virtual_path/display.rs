@@ -149,6 +149,32 @@ impl VirtualPathDisplay for VirtualPath {
                     .join("/");
                 format!("sftp://{}@{}:{}{}", user, host, port, encoded_path)
             }
+            Self::Ftp {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // SFTP と同じくセグメントをパーセントエンコードする。scheme は secure で分岐。
+                let encoded_path = path
+                    .split('/')
+                    .map(|seg| {
+                        if seg.is_empty() {
+                            String::new()
+                        } else {
+                            encode_segment(seg)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let scheme = if *secure { "ftps" } else { "ftp" };
+                if user.is_empty() {
+                    format!("{}://{}:{}{}", scheme, host, port, encoded_path)
+                } else {
+                    format!("{}://{}@{}:{}{}", scheme, user, host, port, encoded_path)
+                }
+            }
             Self::Search { base, query } => {
                 // 未指定のフィルタはキーごと省く。条件が term だけなら #482 当時の
                 // URL と一字一句同じになり、保存済みの search:// がそのまま通る。
@@ -282,6 +308,21 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("sftp://{}:{}{}", host, port, path)
                 } else {
                     format!("sftp://{}@{}:{}{}", user, host, port, path)
+                }
+            }
+            // FTP / FTPS も path はデコード済みのため人間可読の URL をそのまま表示する。
+            Self::Ftp {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                let scheme = if *secure { "ftps" } else { "ftp" };
+                if user.is_empty() {
+                    format!("{}://{}:{}{}", scheme, host, port, path)
+                } else {
+                    format!("{}://{}@{}:{}{}", scheme, user, host, port, path)
                 }
             }
             // 検索ロケーションは正規 URL をそのまま表示する。アドレスバーで Enter

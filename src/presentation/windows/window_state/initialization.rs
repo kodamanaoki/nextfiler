@@ -99,6 +99,11 @@ impl WindowState {
         let sftp_connections =
             Arc::new(crate::infrastructure::sftp_filesystem::SftpConnections::new());
 
+        // FTP/FTPS（ftp:// / ftps://）接続の共有ホルダー。証明書 TOFU ストア・接続キャッシュを
+        // 全ペイン/タブで共有する。suppaftp は同期のため専用ランタイムは持たない。
+        let ftp_connections =
+            Arc::new(crate::infrastructure::ftp_filesystem::FtpConnections::new());
+
         // ... (existing pane initialization logic)
         let start_path = config
             .window
@@ -118,6 +123,7 @@ impl WindowState {
                 cloud_fs.clone(),
                 auth_services.clone(),
                 sftp_connections.clone(),
+                ftp_connections.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -140,6 +146,7 @@ impl WindowState {
                 cloud_fs.clone(),
                 auth_services.clone(),
                 sftp_connections.clone(),
+                ftp_connections.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -166,6 +173,7 @@ impl WindowState {
                     cloud_fs.clone(),
                     auth_services.clone(),
                     sftp_connections.clone(),
+                    ftp_connections.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -186,6 +194,7 @@ impl WindowState {
                     cloud_fs.clone(),
                     auth_services.clone(),
                     sftp_connections.clone(),
+                    ftp_connections.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -256,6 +265,7 @@ impl WindowState {
             shell_fs,
             cloud_fs,
             sftp_connections,
+            ftp_connections,
             file_operation_notifier: notifier,
             list_directory_notifier,
             tree_expansion_notifier,
