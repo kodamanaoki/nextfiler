@@ -54,6 +54,19 @@ pub enum VirtualPath {
     ///     ("12345".into(), "フォルダ1".into()),
     /// ]}
     Box { segments: Vec<(String, String)> },
+    /// SFTP サーバー上のパス（#539）。
+    /// host / port / user はサーバー identity、path はサーバー上の絶対パス
+    /// （`/` 区切り、ルートは `/`）。正規 URL は `sftp://user@host:port/path`。
+    /// 認証情報（パスワード / 秘密鍵パスフレーズ）は URL に含めず、接続リポジトリ
+    /// （DPAPI 暗号化）が保持する。
+    /// 例: Sftp { host: "example.com".into(), port: 22, user: "alice".into(),
+    ///           path: "/home/alice/docs".into() }
+    Sftp {
+        host: String,
+        port: u16,
+        user: String,
+        path: String,
+    },
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
@@ -91,6 +104,20 @@ impl PartialEq for VirtualPath {
             (Self::Box { segments: a }, Self::Box { segments: b }) => {
                 a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
             }
+            (
+                Self::Sftp {
+                    host: h1,
+                    port: p1,
+                    user: u1,
+                    path: pa1,
+                },
+                Self::Sftp {
+                    host: h2,
+                    port: p2,
+                    user: u2,
+                    path: pa2,
+                },
+            ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2,
             (
                 Self::Search {
                     base: b1,
@@ -196,6 +223,11 @@ impl VirtualPath {
         matches!(self, Self::Box { .. })
     }
 
+    /// SFTP（`sftp://`）かどうか
+    pub fn is_sftp(&self) -> bool {
+        matches!(self, Self::Sftp { .. })
+    }
+
     /// 検索結果ロケーション（`search://`）かどうか
     pub fn is_search(&self) -> bool {
         matches!(self, Self::Search { .. })
@@ -226,9 +258,11 @@ impl VirtualPath {
             | Self::GoogleDrive { .. }
             | Self::Dropbox { .. }
             | Self::Box { .. } => true,
-            Self::Physical(_) | Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } => {
-                false
-            }
+            Self::Physical(_)
+            | Self::Archive { .. }
+            | Self::Shell(_)
+            | Self::Sftp { .. }
+            | Self::Search { .. } => false,
         }
     }
 
@@ -247,7 +281,13 @@ impl VirtualPath {
             Self::GoogleDrive { .. } => Some(ServiceType::GoogleDrive),
             Self::Dropbox { .. } => Some(ServiceType::Dropbox),
             Self::Box { .. } => Some(ServiceType::Box),
-            Self::Physical(_) | Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } => None,
+            // SFTP は接続型（ConnectionProfile + Credential）で認証し、OAuth 前提の
+            // ServiceType とは別系統のため None。
+            Self::Sftp { .. }
+            | Self::Physical(_)
+            | Self::Archive { .. }
+            | Self::Shell(_)
+            | Self::Search { .. } => None,
         }
     }
 
@@ -262,6 +302,7 @@ impl VirtualPath {
             | Self::SharePoint { .. }
             | Self::OneDrive { .. }
             | Self::Dropbox { .. }
+            | Self::Sftp { .. }
             | Self::Search { .. } => false,
         }
     }
@@ -276,6 +317,8 @@ impl VirtualPath {
             Self::Physical(p) => p.clone(),
             Self::SharePoint { url } => PathBuf::from(url),
             Self::Archive { internal_path, .. } => internal_path.clone(),
+            // SFTP は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
+            Self::Sftp { path, .. } => PathBuf::from(path),
             Self::GoogleDrive { .. }
             | Self::Box { .. }
             | Self::OneDrive { .. }
@@ -313,6 +356,7 @@ impl VirtualPath {
             | VirtualPath::GoogleDrive { .. }
             | VirtualPath::Dropbox { .. }
             | VirtualPath::Box { .. }
+            | VirtualPath::Sftp { .. }
             | VirtualPath::Search { .. } => None,
         }
     }
@@ -407,6 +451,8 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
+            // SFTP は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
+            VirtualPath::Sftp { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
@@ -455,6 +501,8 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_else(|| PathBuf::from("0")),
+            // URL 系クラウドと同じく正規 URL を丸ごと保持する（表示・ログ用）。
+            VirtualPath::Sftp { .. } => PathBuf::from(self.to_canonical_url()),
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
     }

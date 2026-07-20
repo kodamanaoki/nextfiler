@@ -205,6 +205,30 @@ impl VirtualPathOps for VirtualPath {
                     }
                 }
             }
+            Self::Sftp {
+                host,
+                port,
+                user,
+                path,
+            } => {
+                // サーバー上の POSIX 絶対パスの親。ルート `/` に親は無い。
+                if path == "/" || path.is_empty() {
+                    None
+                } else {
+                    let trimmed = path.trim_end_matches('/');
+                    let parent_path = match trimmed.rfind('/') {
+                        // 直下（`/foo`）の親はルート `/`
+                        Some(0) | None => "/".to_string(),
+                        Some(pos) => trimmed[..pos].to_string(),
+                    };
+                    Some(Self::Sftp {
+                        host: host.clone(),
+                        port: *port,
+                        user: user.clone(),
+                        path: parent_path,
+                    })
+                }
+            }
             // 検索結果の親は検索を開始したフォルダー（base）
             Self::Search { base, .. } => Some((**base).clone()),
         }
@@ -260,6 +284,21 @@ impl VirtualPathOps for VirtualPath {
                 new_segments.push((child.to_string(), String::new()));
                 Self::Box {
                     segments: new_segments,
+                }
+            }
+            Self::Sftp {
+                host,
+                port,
+                user,
+                path,
+            } => {
+                // サーバー上の POSIX 絶対パスへ子名を連結する。
+                let base = path.trim_end_matches('/');
+                Self::Sftp {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    path: format!("{}/{}", base, child),
                 }
             }
             // 検索結果内の子は base 配下の実体を指す（検索は読み取り専用ビュー）
@@ -330,6 +369,15 @@ impl VirtualPathOps for VirtualPath {
                             .map(|c| c.into_owned())
                             .unwrap_or_else(|_| s.to_string())
                     })
+                }
+            }
+            Self::Sftp { host, path, .. } => {
+                let trimmed = path.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    // サーバールート `/` の表示名はホスト名（タブ名等に使う）。
+                    Some(host.clone())
+                } else {
+                    trimmed.rsplit('/').next().map(|s| s.to_string())
                 }
             }
             // タブ名等に使う名前は検索条件の Omnibar 表記（表示文言の整形は FS の
@@ -425,6 +473,21 @@ impl VirtualPathOps for VirtualPath {
                     }
                 } else {
                     self.clone()
+                }
+            }
+            Self::Sftp {
+                host,
+                port,
+                user,
+                path,
+            } => {
+                // サーバー上の POSIX パスの `.` / `..` を解決し、先頭 `/` を復元する。
+                let normalized = normalize_url_path(path);
+                Self::Sftp {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    path: format!("/{}", normalized),
                 }
             }
             Self::Search { base, query } => Self::Search {

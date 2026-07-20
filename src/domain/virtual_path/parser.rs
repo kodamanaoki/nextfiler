@@ -74,6 +74,10 @@ impl VirtualPath {
                 .collect();
             return Self::Box { segments };
         }
+        if let Some(rest) = path_str.strip_prefix("sftp://") {
+            debug!("[VirtualPath::from_string] → Sftp branch");
+            return parse_sftp(rest);
+        }
         if let Some(body) = path_str.strip_prefix("file://") {
             debug!("[VirtualPath::from_string] → file:// (Physical)");
             return Self::Physical(url_body_to_physical(body));
@@ -268,6 +272,44 @@ impl VirtualPath {
                 .join("/");
             format!("https://{}/{}/{}", site_url, encoded_library, encoded_path)
         }
+    }
+}
+
+/// `sftp://` を除いた本体 `[user@]host[:port][/path]` を `VirtualPath::Sftp` へ解析する。
+/// `to_canonical_url()`（`sftp://user@host:port/path`）の逆変換。
+/// - `user@` は省略可（省略時は空ユーザー。接続時にプロファイル／ダイアログで補完する）
+/// - `:port` は省略可（省略時は既定 22）
+/// - `/path` は省略可（省略時はサーバールート `/`）。各セグメントはパーセントデコードする
+fn parse_sftp(rest: &str) -> VirtualPath {
+    // authority（最初の `/` まで）と path を分割する。
+    let (authority, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    // `user@` を分離する（`@` は最後のものを境界とし、ユーザー名中の `@` は非対応）。
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (u.to_string(), hp),
+        None => (String::new(), authority),
+    };
+    // `host:port` を分離する（最後の `:` を境界とする。IPv6 角括弧表記は非対応）。
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(22)),
+        None => (host_port.to_string(), 22u16),
+    };
+    // path の各セグメントをデコードして格納する（絶対パスの先頭 `/` を保つ）。
+    let decoded_path = if path.is_empty() || path == "/" {
+        "/".to_string()
+    } else {
+        path.split('/')
+            .map(decode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    VirtualPath::Sftp {
+        host,
+        port,
+        user,
+        path: decoded_path,
     }
 }
 

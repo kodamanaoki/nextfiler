@@ -128,6 +128,27 @@ impl VirtualPathDisplay for VirtualPath {
                     .collect();
                 format!("box://{}", parts.join("/"))
             }
+            Self::Sftp {
+                host,
+                port,
+                user,
+                path,
+            } => {
+                // path の各セグメントをパーセントエンコードする（スペース等に備える）。
+                // 先頭の空セグメント（絶対パスの `/`）は空のまま保ち、`/foo/bar` を維持する。
+                let encoded_path = path
+                    .split('/')
+                    .map(|seg| {
+                        if seg.is_empty() {
+                            String::new()
+                        } else {
+                            encode_segment(seg)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!("sftp://{}@{}:{}{}", user, host, port, encoded_path)
+            }
             Self::Search { base, query } => {
                 // 未指定のフィルタはキーごと省く。条件が term だけなら #482 当時の
                 // URL と一字一句同じになり、保存済みの search:// がそのまま通る。
@@ -246,6 +267,20 @@ impl VirtualPathDisplay for VirtualPath {
                 }
             }
             Self::Dropbox { url } => url.clone(),
+            // SFTP は path が既にデコード済みのため、そのまま人間可読の URL を表示する。
+            // アドレスバーで Enter したとき from_string が同じ VirtualPath を復元する。
+            Self::Sftp {
+                host,
+                port,
+                user,
+                path,
+            } => {
+                if user.is_empty() {
+                    format!("sftp://{}:{}{}", host, port, path)
+                } else {
+                    format!("sftp://{}@{}:{}{}", user, host, port, path)
+                }
+            }
             // 検索ロケーションは正規 URL をそのまま表示する。アドレスバーで Enter
             // したとき from_string で復元して同じ検索を再実行できる（round-trip 保証）。
             Self::Search { .. } => self.to_canonical_url(),
