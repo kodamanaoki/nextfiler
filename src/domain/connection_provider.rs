@@ -1,0 +1,307 @@
+//! 接続型（非HTTP）プロトコル FS のプロトコル固有点を切り出すトレイト（#890）。
+//!
+//! クラウド FS の共通化（親 #689）で得た [`CloudProvider`] /
+//! `GraphProvider` は「OAuth + reqwest によるステートレス HTTP」前提であり、
+//! FTP（#871）・SFTP（#539）のような**ステートフル接続型プロトコル**は乗らない。
+//! FTP はコマンド／データの 2 チャネル、SFTP は SSH セッション上のチャネルで、
+//! **接続の確立・維持・再接続・プール**という HTTP に無いライフサイクル管理を要する。
+//!
+//! そこで、接続確立（#885 の [`Credential`] 使用）・接続プール／再利用・切断検出と
+//! 再接続・タイムアウトを共通層
+//! （[`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) /
+//! [`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)）
+//! が担い、プロトコル固有点だけを本トレイトへ切り出す。新しい接続型プロトコルは、
+//! 本トレイトを実装しスキームを登録するだけで、`FileSystem` /
+//! [`WritableFileSystem`](crate::domain::file_system::WritableFileSystem) を得られる。
+//!
+//! # クラウド基盤との違い
+//!
+//! クラウド基盤が async（reqwest）を `block_on_async` で同期橋渡しするのに対し、SFTP/FTP の
+//! 代表的な Rust クレート（`ssh2` / `suppaftp` の sync API）は**同期**であり、`FileSystem`
+//! トレイト自体も同期のため、本基盤は tokio を挟まず**同期**で完結する
+//! （共有セッションは `Mutex` で保護する）。
+//!
+//! [`CloudProvider`]: crate::infrastructure::rest_cloud_filesystem::CloudProvider
+
+use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::credential::Credential;
+use crate::domain::error::AppError;
+use crate::domain::file_system::FileItem;
+use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+/// エラーが「セッション断（再接続で回復しうる）」を示すかの既定判定。
+///
+/// ソケット由来の切断（`ConnectionReset` / `ConnectionAborted` / `BrokenPipe` /
+/// `UnexpectedEof` / `TimedOut` / `NotConnected`）を再接続対象とみなす。SFTP/FTP の
+/// クレートは下層ソケットのエラーをこれらの [`ErrorKind`] に写像するため、多くの provider は
+/// [`ConnectionProvider::is_fatal_disconnect`] の実装として本関数をそのまま使える。
+pub fn is_disconnect_io_error(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::Io(e) if matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+                | ErrorKind::NotConnected
+        )
+    )
+}
+
+/// 転送（read/write）の間だけ 1 本のセッションを占有し、**転送完了後にプールへ返す**ための
+/// RAII リース。
+///
+/// `open_read` / `open_write` が返すリーダー／ライターがこれを保持し、セッションへは
+/// [`get`](Self::get) / [`get_mut`](Self::get_mut) 経由でアクセスする。リーダー／ライターが
+/// drop されると、リースも drop され、**健全なら**保持していたセッションを返却コールバック経由で
+/// プールへ戻す（次の転送で再利用され、SSH/FTP の再接続・再認証を避けられる）。
+///
+/// I/O が失敗しセッションが壊れた場合は、返す前に [`poison`](Self::poison) を呼ぶこと。返却
+/// コールバックが破棄され、壊れたセッションがプールへ戻って再利用されるのを防ぐ。
+///
+/// 返却先（プール）に依存しないよう、返却手段は `FnOnce` として注入する（domain は infra の
+/// プール型に依存しない）。
+pub struct SessionLease<S: Send> {
+    session: Option<S>,
+    on_release: Option<Box<dyn FnOnce(S) + Send>>,
+}
+
+impl<S: Send> SessionLease<S> {
+    /// セッションと「健全終了時にプールへ返す」コールバックからリースを作る。
+    pub fn new(session: S, on_release: Box<dyn FnOnce(S) + Send>) -> Self {
+        Self {
+            session: Some(session),
+            on_release: Some(on_release),
+        }
+    }
+
+    /// リースが管理する（返却手段を持たない）セッションを作る。テストや、返却先が無い
+    /// 単発転送のための簡便コンストラクタ。drop 時はセッションを閉じるだけ。
+    pub fn detached(session: S) -> Self {
+        Self {
+            session: Some(session),
+            on_release: None,
+        }
+    }
+
+    /// 保持中のセッションを借用する。
+    pub fn get(&self) -> &S {
+        self.session
+            .as_ref()
+            .expect("session is present until drop")
+    }
+
+    /// 保持中のセッションを可変借用する（データチャネルの読み書きに使う）。
+    pub fn get_mut(&mut self) -> &mut S {
+        self.session
+            .as_mut()
+            .expect("session is present until drop")
+    }
+
+    /// セッションを壊れたものとして印を付け、drop 時にプールへ返さない（破棄する）。
+    /// I/O エラーを伝播する前に呼ぶこと。
+    pub fn poison(&mut self) {
+        self.on_release = None;
+    }
+}
+
+impl<S: Send> Drop for SessionLease<S> {
+    fn drop(&mut self) {
+        if let (Some(session), Some(on_release)) = (self.session.take(), self.on_release.take()) {
+            on_release(session);
+        }
+        // poison 済み（on_release=None）ならセッションは drop され接続が閉じる。
+    }
+}
+
+/// 接続型プロトコル FS の固有点を切り出すトレイト（[`CloudProvider`] に相当）。
+///
+/// 接続プール・再接続・件数ベース進捗・`FileSystem` /
+/// [`WritableFileSystem`] ブリッジは共通層が実装するため、provider は「1 本のセッション確立」と
+/// 「セッションを借用した単位操作」、わずかなポリシーだけを実装すればよい。
+///
+/// 静的ディスパッチ（ジェネリック `P: ConnectionProvider`）で使い、最終的に
+/// `Arc<dyn FileSystem>` へ型消去される。そのためトレイトオブジェクト化は不要で、
+/// 関連型 [`Session`](Self::Session) を持てる。
+///
+/// [`CloudProvider`]: crate::infrastructure::rest_cloud_filesystem::CloudProvider
+/// [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
+pub trait ConnectionProvider: Send + Sync + 'static {
+    /// 確立済みのライブ接続セッション。
+    /// [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) が保持し、
+    /// 単位操作へ `&Session` として貸し出す。転送（read/write）では所有権ごと 1 本を貸し出す。
+    ///
+    /// `Send` を要求するのは、プール（`Mutex<Vec<Session>>`）を跨いで別スレッドの
+    /// バックグラウンドジョブへ渡り得るため。
+    type Session: Send;
+
+    /// URL スキーム名（`"sftp"` / `"ftp"` 等）。
+    fn scheme(&self) -> &str;
+
+    /// 既定ポート番号（[`ConnectionProfile::port`] が `None` のとき使う）。
+    fn default_port(&self) -> u16;
+
+    /// `profile` + `credential` から 1 本のセッションを確立する（#885 の Credential を使用）。
+    ///
+    /// `timeout` は接続確立および以後の各操作へ適用する上限。実装は下層ソケットの
+    /// read/write タイムアウトへ設定し、無応答サーバーでのハングを防ぐ。`credential` が
+    /// `None` のときは匿名接続を試みる（対応しない provider は `Err` を返す）。
+    fn connect(
+        &self,
+        profile: &ConnectionProfile,
+        credential: Option<&Credential>,
+        timeout: Duration,
+    ) -> Result<Self::Session, AppError>;
+
+    /// このエラーがセッション断（再接続で回復しうる）を示すか。
+    ///
+    /// `true` のとき、[`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool)
+    /// はそのセッションを捨て、1 回だけ再接続して操作を再試行する。多くの provider は
+    /// [`is_disconnect_io_error`] をそのまま使える。
+    fn is_fatal_disconnect(&self, error: &AppError) -> bool {
+        is_disconnect_io_error(error)
+    }
+
+    // ─── データ面（`&Session` を借用する単位操作）─────────────────────────────
+
+    /// ディレクトリ直下の項目を列挙する。
+    ///
+    /// 接続型プロトコル（SFTP `readdir` / FTP `LIST`）はクラウドのようなカーソルページングを
+    /// 持たず 1 回で全件返すため、`Vec` で返す。表示順整形は [`finalize_listing`](Self::finalize_listing)
+    /// が担う。
+    fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError>;
+
+    /// 単一項目のメタデータを取得する。
+    fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError>;
+
+    /// ディレクトリを `path` に作成し、実パスを返す。
+    fn create_dir(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+    ) -> Result<std::path::PathBuf, AppError>;
+
+    /// 空ファイルを `parent` 配下に `base_name` で作成し、実パスを返す。
+    fn create_file(
+        &self,
+        session: &Self::Session,
+        parent: &Path,
+        base_name: &str,
+    ) -> Result<std::path::PathBuf, AppError>;
+
+    /// `target` を同一ディレクトリ内で `new_name` へ改名する。
+    fn rename(
+        &self,
+        session: &Self::Session,
+        target: &Path,
+        new_name: &str,
+    ) -> Result<(), AppError>;
+
+    /// 単一項目を削除する（ディレクトリ／ファイルの別は provider が判定する）。
+    fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError>;
+
+    /// 単一項目を `dest_parent` 配下へコピーする（`new_name` があれば改名）。
+    ///
+    /// 素の SFTP/FTP にはサーバーサイド copy が無く、多くの provider は
+    /// [`supports_native_transfer`](Self::supports_native_transfer) を `false` にして
+    /// クロス FS ストリーミング（download+upload）へ委ねる。既定は
+    /// [`AppError::Unsupported`]。
+    fn copy_one(
+        &self,
+        _session: &Self::Session,
+        _src: &Path,
+        _dest_parent: &Path,
+        _new_name: Option<&str>,
+    ) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
+
+    /// 単一項目を `dest_parent` 配下へ移動する。
+    ///
+    /// POSIX `rename` を持つ SFTP は別ディレクトリへの移動をサーバーサイドで行える。既定は
+    /// [`AppError::Unsupported`]（[`supports_native_transfer`](Self::supports_native_transfer)
+    /// を `false` にすればクロス FS の copy+delete へフォールバックする）。
+    fn move_one(
+        &self,
+        _session: &Self::Session,
+        _src: &Path,
+        _dest_parent: &Path,
+    ) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
+
+    /// 修正時刻を更新する（未対応の provider は既定の `Ok(())` で無視する）。
+    fn update_modified_time(
+        &self,
+        _session: &Self::Session,
+        _path: &Path,
+        _mtime: std::time::SystemTime,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    // ─── I/O（リースで 1 本のセッションを占有する転送）─────────────────────────
+
+    /// ダウンロード用のストリーミングリーダーを返す。
+    ///
+    /// [`SessionLease`] で 1 本の接続を占有し、返すリーダーがそれを保持する。FTP のように
+    /// データ転送中は制御チャネルへ他コマンドを送れないプロトコルでも安全にストリーミングできる。
+    /// リーダーが drop されるとリースも drop され、**健全なら**セッションはプールへ返却されて
+    /// 次の転送で再利用される。I/O が失敗しセッションが壊れた場合は、リーダー内で
+    /// [`SessionLease::poison`] を呼んで返却を抑止すること。
+    fn open_read(
+        &self,
+        lease: SessionLease<Self::Session>,
+        path: &Path,
+    ) -> Result<Box<dyn Read + Send>, AppError>;
+
+    /// アップロード用のライターを返す。`lease` の扱いは
+    /// [`open_read`](Self::open_read) と同じ（1 本を占有し、健全終了でプールへ返す）。
+    ///
+    /// `size_hint` はアップロード予定の総バイト数。`progress_callback` はサーバーへ確定した
+    /// 累積バイト数で呼ばれ、`cancellation_token` はチャンク間での中断に使う。
+    fn open_write(
+        &self,
+        lease: SessionLease<Self::Session>,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn Write + Send>, AppError>;
+
+    // ─── ポリシー hook（既定値あり）──────────────────────────────────────────
+
+    /// 全件取得後の一覧整形（既定は無整形）。フォルダー優先＋名前順などをここで適用する。
+    fn finalize_listing(&self, _items: &mut Vec<FileItem>) {}
+
+    /// 進捗ダイアログ用の表示名（既定はパスの末尾要素）。
+    fn progress_name(&self, path: &Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    }
+
+    /// 書き込み前に実体（実ファイル）の作成が必要か（既定 `false`）。
+    fn requires_create_before_write(&self) -> bool {
+        false
+    }
+
+    /// 同一インスタンス内でサーバーサイド copy/move（[`copy_one`](Self::copy_one) /
+    /// [`move_one`](Self::move_one)）を行えるか。
+    ///
+    /// **既定 `false`**。[`copy_one`](Self::copy_one) / [`move_one`](Self::move_one) の既定実装が
+    /// [`AppError::Unsupported`] のため、既定のままだと同一 FS の copy/move はクロス FS
+    /// ストリーミング経路（copy=download+upload、move=copy+delete）へフォールバックする。
+    /// サーバーサイド操作を持つ provider は、**`copy_one` と `move_one` の双方を実装したうえで**
+    /// `true` を返して opt-in する（片方だけ実装して `true` を返すと、未実装側が native 経路で
+    /// 必ず失敗するため不可）。
+    fn supports_native_transfer(&self) -> bool {
+        false
+    }
+}

@@ -1,5 +1,10 @@
 # クラウドストレージプロバイダー — アーキテクチャと追加ガイド
 
+> 新しい FileSystem を追加する前に、まず
+> [`filesystem_requirements.md`](filesystem_requirements.md) の**基盤選択フロー**で「どの共通基盤に
+> 乗せるか」を判断すること。本書は HTTP クラウド（① REST / ② Graph 基盤）に乗せる場合の具体手順。
+> 接続型プロトコル（③ SFTP/FTP）は同ガイドと `infrastructure/connection_filesystem.rs` を参照。
+
 ## アーキテクチャ概要
 
 Nextfiler は SharePoint・OneDrive・Google Drive・Dropbox・Box などのクラウドストレージを、

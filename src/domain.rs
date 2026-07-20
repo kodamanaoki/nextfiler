@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod connection_profile;
+pub mod connection_provider;
 pub mod credential;
 pub mod drop_target;
 pub mod error;

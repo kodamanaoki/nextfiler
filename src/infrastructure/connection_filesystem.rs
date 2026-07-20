@@ -1,0 +1,520 @@
+//! 接続型（非HTTP）プロトコル FS の共通基盤（#890）。
+//!
+//! クラウド基盤（`RestCloudFileSystem<P>` / `GraphFileSystem<P>`）と対をなす**第 3 の基盤**。
+//! ステートフルな接続型プロトコル（SFTP #539 / FTP #871）の接続ライフサイクル
+//! （確立・プール・再利用・切断検出＋再接続・タイムアウト）を
+//! [`ConnectionPool`] へ、`FileSystem` /
+//! [`WritableFileSystem`] への橋渡し（列挙ストリーミング・`open_read`/`open_write`・件数ベース
+//! 進捗・cancel）を [`ConnectionFileSystem`] へ集約し、プロトコル固有点だけを
+//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) trait へ
+//! 切り出す。
+//!
+//! 新しい接続型プロトコルの追加は「[`ConnectionProvider`] の実装 1 つ + スキーム登録」に還元される
+//! （`docs/development/filesystem_requirements.md` を参照）。
+//!
+//! [`ConnectionProvider`]: crate::domain::connection_provider::ConnectionProvider
+//! [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
+
+pub mod pool;
+
+#[cfg(test)]
+pub(crate) mod mock;
+
+pub use pool::ConnectionPool;
+
+use crate::domain::connection_provider::ConnectionProvider;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{
+    FileItem, FileSystem, ListingSink, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
+};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+/// 接続型プロトコル共通の汎用ファイルシステム。プロトコル固有点を
+/// [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) に委ね、接続プール
+/// 経由の単位操作・件数ベースの進捗／cancel ループ・`FileSystem` /
+/// [`WritableFileSystem`] ブリッジを一手に担う。
+pub struct ConnectionFileSystem<P: ConnectionProvider> {
+    pool: ConnectionPool<P>,
+}
+
+impl<P: ConnectionProvider> ConnectionFileSystem<P> {
+    /// 構築済みの接続プールからファイルシステムを構築する。
+    /// プールは遅延接続のため、この時点ではまだ接続しない。
+    pub fn new(pool: ConnectionPool<P>) -> Self {
+        Self { pool }
+    }
+
+    /// 内包する接続プールを借用する。
+    pub fn pool(&self) -> &ConnectionPool<P> {
+        &self.pool
+    }
+
+    /// [`ProgressInfo`] を組み立てて進捗コールバックへ渡す（件数ベース、バイトは 0）。
+    fn emit_progress(
+        &self,
+        callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        path: &Path,
+        index: usize,
+        total: usize,
+    ) {
+        if let Some(cb) = callback {
+            cb(ProgressInfo {
+                total_items: total,
+                processed_items: index + 1,
+                total_bytes: 0,
+                processed_bytes: 0,
+                current_item_name: self.pool.provider().progress_name(path),
+            });
+        }
+    }
+}
+
+fn is_cancelled(token: Option<&AtomicBool>) -> bool {
+    token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+
+impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        if is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
+        // 列挙は冪等な読み取り → 切断時は再接続リトライ可。
+        let mut items = self
+            .pool
+            .with_session_read(|s| self.pool.provider().list_dir(s, path))?;
+        self.pool.provider().finalize_listing(&mut items);
+        sink.push_batch(items);
+        Ok(())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.pool
+            .with_session_read(|s| self.pool.provider().stat(s, path))
+            .is_ok()
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        Ok(Vec::new())
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.pool
+            .with_session_read(|s| self.pool.provider().stat(s, path))
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
+        // 転送は 1 本の接続を占有する。健全終了時はリースがセッションをプールへ返す。
+        let lease = self.pool.acquire_lease()?;
+        self.pool.provider().open_read(lease, path)
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+}
+
+// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+
+impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
+    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
+        self.pool
+            .with_session_write(|s| self.pool.provider().create_dir(s, parent_path))
+    }
+
+    fn requires_create_before_write(&self) -> bool {
+        self.pool.provider().requires_create_before_write()
+    }
+
+    fn supports_native_transfer(&self) -> bool {
+        self.pool.provider().supports_native_transfer()
+    }
+
+    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+        self.pool
+            .with_session_write(|s| self.pool.provider().create_file(s, parent_path, base_name))
+    }
+
+    fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
+        self.pool
+            .with_session_write(|s| self.pool.provider().rename(s, target, new_name))
+    }
+
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        _names: Option<&[String]>,
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        let total = paths.len();
+        for (i, path) in paths.iter().enumerate() {
+            if is_cancelled(cancellation_token) {
+                return Err(AppError::OperationCancelled);
+            }
+            self.pool
+                .with_session_write(|s| self.pool.provider().delete_one(s, path))?;
+            self.emit_progress(progress_callback, path, i, total);
+        }
+        // 接続型 FS はごみ箱を持たない（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
+        Ok(Vec::new())
+    }
+
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        let total = srcs.len();
+        for (i, src) in srcs.iter().enumerate() {
+            if is_cancelled(cancellation_token) {
+                return Err(AppError::OperationCancelled);
+            }
+            self.pool
+                .with_session_write(|s| self.pool.provider().copy_one(s, src, dest, None))?;
+            self.emit_progress(progress_callback, src, i, total);
+        }
+        // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
+        Ok(Vec::new())
+    }
+
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        let total = srcs.len();
+        for (i, src) in srcs.iter().enumerate() {
+            if is_cancelled(cancellation_token) {
+                return Err(AppError::OperationCancelled);
+            }
+            self.pool
+                .with_session_write(|s| self.pool.provider().move_one(s, src, dest))?;
+            self.emit_progress(progress_callback, src, i, total);
+        }
+        Ok(Vec::new())
+    }
+
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        dest_dir: &Path,
+        new_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.pool.with_session_write(|s| {
+            self.pool
+                .provider()
+                .copy_one(s, src, dest_dir, Some(new_name))
+        })
+    }
+
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        _created: Option<SystemTime>,
+        modified: Option<SystemTime>,
+        _accessed: Option<SystemTime>,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        match modified {
+            Some(mtime) => self
+                .pool
+                .with_session_write(|s| self.pool.provider().update_modified_time(s, path, mtime)),
+            None => Ok(()),
+        }
+    }
+
+    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
+        // 接続型 FS は Windows 属性ビットを持たない → 無視（既定）。
+        Ok(())
+    }
+
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn Write + Send>, AppError> {
+        // 転送は 1 本の接続を占有する。健全終了時はリースがセッションをプールへ返す。
+        let lease = self.pool.acquire_lease()?;
+        self.pool.provider().open_write(
+            lease,
+            path,
+            size_hint,
+            progress_callback,
+            cancellation_token,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::{VecSink, collect_directory};
+    use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
+    use crate::infrastructure::connection_filesystem::mock::{MockConnectionProvider, MockRemote};
+    use std::sync::atomic::AtomicBool;
+
+    fn profile() -> crate::domain::connection_profile::ConnectionProfile {
+        crate::domain::connection_profile::ConnectionProfile {
+            scheme: "mock".to_string(),
+            host: "host".to_string(),
+            port: None,
+            path: None,
+            username: Some("u".to_string()),
+            domain: None,
+            display_name: None,
+            credential_kind: None,
+        }
+    }
+
+    fn fs_with(remote: MockRemote) -> ConnectionFileSystem<MockConnectionProvider> {
+        ConnectionFileSystem::new(ConnectionPool::new(
+            MockConnectionProvider::new(remote),
+            profile(),
+            None,
+        ))
+    }
+
+    #[test]
+    fn test_list_directory_streams_children() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"aaa");
+        remote.put_dir("/sub");
+        let fs = fs_with(remote);
+
+        let mut sink = VecSink::default();
+        fs.list_directory(Path::new("/"), &mut sink, None).unwrap();
+        let mut names: Vec<_> = sink.items.iter().map(|i| i.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["a.txt", "sub"]);
+    }
+
+    #[test]
+    fn test_list_directory_honors_precheck_cancel() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let fs = fs_with(remote);
+        let cancel = AtomicBool::new(true);
+        let mut sink = VecSink::default();
+        let result = fs.list_directory(Path::new("/"), &mut sink, Some(&cancel));
+        assert!(matches!(result, Err(AppError::OperationCancelled)));
+    }
+
+    #[test]
+    fn test_exists_and_get_item() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"hello");
+        let fs = fs_with(remote);
+
+        assert!(fs.exists(Path::new("/a.txt")));
+        assert!(!fs.exists(Path::new("/missing")));
+        let item = fs.get_item(Path::new("/a.txt")).unwrap();
+        assert_eq!(item.name, "a.txt");
+        assert_eq!(item.size, 5);
+    }
+
+    #[test]
+    fn test_open_read_streams_bytes() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/data.bin", b"payload-bytes");
+        let fs = fs_with(remote);
+
+        let mut reader = fs.open_read(Path::new("/data.bin")).unwrap();
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
+        assert_eq!(buf, b"payload-bytes");
+    }
+
+    #[test]
+    fn test_open_write_commits_bytes() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let fs = fs_with(remote.clone());
+
+        {
+            let mut writer = fs
+                .open_write(Path::new("/out.txt"), None, None, None)
+                .unwrap();
+            writer.write_all(b"written").unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(
+            remote.read_file("/out.txt").as_deref(),
+            Some(&b"written"[..])
+        );
+    }
+
+    #[test]
+    fn test_create_dir_and_file() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let fs = fs_with(remote.clone());
+
+        fs.create_dir(Path::new("/newdir"), None).unwrap();
+        assert!(fs.exists(Path::new("/newdir")));
+
+        let created = fs.create_file(Path::new("/newdir"), "f.txt").unwrap();
+        assert_eq!(created, PathBuf::from("/newdir/f.txt"));
+        assert!(fs.exists(Path::new("/newdir/f.txt")));
+    }
+
+    #[test]
+    fn test_rename() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/old.txt", b"x");
+        let fs = fs_with(remote);
+
+        fs.rename(Path::new("/old.txt"), "new.txt", None).unwrap();
+        assert!(!fs.exists(Path::new("/old.txt")));
+        assert!(fs.exists(Path::new("/new.txt")));
+    }
+
+    #[test]
+    fn test_delete_items_reports_progress() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a", b"1");
+        remote.put_file("/b", b"2");
+        let fs = fs_with(remote);
+
+        let seen = std::sync::Mutex::new(Vec::new());
+        let cb = |p: ProgressInfo| seen.lock().unwrap().push(p.processed_items);
+        let trashed = fs
+            .delete_items(
+                &[PathBuf::from("/a"), PathBuf::from("/b")],
+                None,
+                None,
+                Some(&cb),
+                None,
+            )
+            .unwrap();
+        assert!(trashed.is_empty(), "接続型 FS は非可逆（空 Vec）");
+        assert!(!fs.exists(Path::new("/a")));
+        assert!(!fs.exists(Path::new("/b")));
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn test_move_items_uses_native_rename() {
+        let remote = MockRemote::with_dirs(&["/", "/dst"]);
+        remote.put_file("/a.txt", b"data");
+        let fs = fs_with(remote);
+
+        let delegate = NoopJobUiDelegate;
+        let mut conflict = ConflictResolver::new(&delegate, false);
+        fs.move_items(
+            &[PathBuf::from("/a.txt")],
+            None,
+            Path::new("/dst"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!fs.exists(Path::new("/a.txt")));
+        assert!(fs.exists(Path::new("/dst/a.txt")));
+    }
+
+    #[test]
+    fn test_copy_items_duplicates_bytes() {
+        let remote = MockRemote::with_dirs(&["/", "/dst"]);
+        remote.put_file("/a.txt", b"data");
+        let fs = fs_with(remote.clone());
+
+        let delegate = NoopJobUiDelegate;
+        let mut conflict = ConflictResolver::new(&delegate, false);
+        fs.copy_items(
+            &[PathBuf::from("/a.txt")],
+            None,
+            Path::new("/dst"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(fs.exists(Path::new("/a.txt")), "コピー元は残る");
+        assert_eq!(
+            remote.read_file("/dst/a.txt").as_deref(),
+            Some(&b"data"[..])
+        );
+    }
+
+    #[test]
+    fn test_copy_items_cancel_before_first_item() {
+        let remote = MockRemote::with_dirs(&["/", "/dst"]);
+        remote.put_file("/a.txt", b"data");
+        let fs = fs_with(remote);
+
+        let cancel = AtomicBool::new(true);
+        let delegate = NoopJobUiDelegate;
+        let mut conflict = ConflictResolver::new(&delegate, false);
+        let result = fs.copy_items(
+            &[PathBuf::from("/a.txt")],
+            None,
+            Path::new("/dst"),
+            None,
+            &mut conflict,
+            None,
+            Some(&cancel),
+        );
+        assert!(matches!(result, Err(AppError::OperationCancelled)));
+    }
+
+    #[test]
+    fn test_transfers_reuse_session_via_lease() {
+        // P2: open_read の転送が終わるとセッションがプールへ返り、次の転送で再利用される。
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.bin", b"xy");
+        let connects = remote.connect_count();
+        let fs = fs_with(remote);
+
+        for _ in 0..3 {
+            let mut reader = fs.open_read(Path::new("/a.bin")).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
+            drop(reader); // リースが drop → セッションをプールへ返却
+        }
+        // 3 回の転送で接続は 1 回だけ（リース返却により再利用）。
+        assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_as_writable_capability() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let fs = fs_with(remote);
+        assert!(fs.as_writable().is_some());
+    }
+
+    #[test]
+    fn test_collect_directory_helper_bridges() {
+        // FileSystem の汎用ヘルパー（collect_directory）越しにも列挙できる。
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/x", b"1");
+        let fs = fs_with(remote);
+        let items = collect_directory(&fs, Path::new("/")).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "x");
+    }
+}
