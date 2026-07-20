@@ -36,8 +36,8 @@ impl KeyboardHandler {
             // 誤解釈しないよう ctrl を除外する。
             v if v == VK_BACK.0 && !ctrl_pressed => Self::handle_back_key(state, window),
             KEY_L if shift_pressed => Self::handle_shift_l_key(state, window),
-            KEY_L => Self::handle_l_key(state, window),
-            KEY_BACKSLASH => Self::handle_backslash_key(state, window),
+            KEY_L => Self::open_goto_dialog(state, window),
+            KEY_BACKSLASH => Self::navigate_to_drive_root(state, window),
             v if v == VK_TAB.0 => Self::handle_tab_key(state, window),
             v if v == VK_ESCAPE.0 => Self::handle_escape_key(state, window),
             _ => None,
@@ -459,7 +459,11 @@ impl KeyboardHandler {
         Some(sep + 3)
     }
 
-    fn handle_l_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+    /// `L`（[`menu::IDM_NAV_GOTO`](crate::presentation::components::menu::IDM_NAV_GOTO)）:
+    /// 移動先（Goto）ダイアログを開き、入力パスへナビゲートする。UNC の SMB 接続確認や
+    /// クラウド表示パスの逆解決を [`Self::handle_return_key`]（Enter）と共有するため、
+    /// キーボードモジュール側に置いたまま `WM_COMMAND` 経路から呼び出す（#878）。
+    pub(crate) fn open_goto_dialog(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
         let active_idx = state.ui.pane_manager.active_pane_index;
         let current_path_str = state.ui.pane_manager.panes[active_idx]
             .active_tab()
@@ -579,7 +583,12 @@ impl KeyboardHandler {
         Some(LRESULT(0))
     }
 
-    fn handle_backslash_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+    /// `\`（[`menu::IDM_NAV_ROOT`](crate::presentation::components::menu::IDM_NAV_ROOT)）:
+    /// カレントドライブのルートへ移動する（#878、`WM_COMMAND` 経路から呼ぶ）。
+    pub(crate) fn navigate_to_drive_root(
+        state: &mut WindowState,
+        window: HWND,
+    ) -> Option<LRESULT> {
         let active_idx = state.ui.pane_manager.active_pane_index;
         let current_path = state.ui.pane_manager.panes[active_idx]
             .active_tab()

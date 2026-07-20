@@ -1,13 +1,11 @@
 use crate::presentation::components::menu;
 use crate::presentation::dialogs::settings_dialog::SettingsDialog;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use crate::presentation::windows::window_state::{NavigationController, ViewSettingsController};
 use crate::presentation::windows::window_state::{
     WindowState, layout_controller::LayoutController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
 
 pub struct ViewHandler;
 
@@ -110,13 +108,69 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
         if id_val == menu::IDM_NAV_UP {
-            // 親フォルダーへ移動。他のコマンド（copy/move/delete/rename/mkdir）と同じく
-            // 合成キーイベントで発火する。VK_BACK はキーボードディスパッチの
-            // handle_navigation で navigate_go_up に解決される。
-            send_app_message(window, AppMessage::KeyEvent { vkey: VK_BACK.0 });
+            // 親フォルダーへ移動。かつては KeyEvent{VK_BACK} を合成してキーボードの
+            // handle_navigation へ戻していたが、コントローラを直接呼ぶ（合成撤廃・#878）。
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            NavigationController::navigate_go_up(state, window, active_idx);
+            return Some(LRESULT(0));
+        }
+
+        // ===== 表示モード / Omnibar（#878 キーボード束縛）=====
+        if id_val == menu::IDM_VIEW_SINGLE_PANE {
+            Self::set_pane_mode(state, window, false);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_VIEW_DUAL_PANE {
+            Self::set_pane_mode(state, window, true);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_OMNIBAR_EDIT {
+            // アドレスバーへフォーカス。既定はパンくずが可視なので、まず編集モードへ
+            // 切り替えて COMBOBOX を出す（#676）。フォーカスと全選択は activate_edit が行う。
+            crate::presentation::windows::window_state::OmnibarController::activate_edit(
+                state, window,
+            );
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_NAV_END_RESERVED {
+            // `End`: 予約キー（現状 no-op）。ItemListView 既定の末尾移動を横取りして無効化する。
+            // 将来 End へ別コマンドを割り当てる場合はここに処理を追加する。
             return Some(LRESULT(0));
         }
 
         None
+    }
+
+    /// 単一 ⇄ 2 ペイン表示を切り替え（[`menu::IDM_VIEW_SINGLE_PANE`] / [`IDM_VIEW_DUAL_PANE`]）。
+    /// レイアウト再計算のため `WM_SIZE` を自己送出し、再描画する。単一化時は（ツリーに
+    /// フォーカスが無ければ）左ペインのリストへフォーカスを戻す。
+    fn set_pane_mode(state: &mut WindowState, window: HWND, dual: bool) {
+        use crate::presentation::windows::window_state::{FocusedPane, PaneLifecycleController};
+        use windows::Win32::Foundation::{LPARAM, RECT, TRUE, WPARAM};
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_SIZE};
+
+        PaneLifecycleController::set_dual_mode(state, dual, window);
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut rect);
+            let _ = SendMessageW(
+                window,
+                WM_SIZE,
+                Some(WPARAM(0)),
+                Some(LPARAM(
+                    (((rect.bottom - rect.top) as isize) << 16)
+                        | ((rect.right - rect.left) as isize),
+                )),
+            );
+            let _ = InvalidateRect(Some(window), None, TRUE.into());
+        }
+        if !dual
+            && state.ui.layout_state.last_focused_pane != FocusedPane::TreeView
+            && let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view
+        {
+            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+        }
     }
 }

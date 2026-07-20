@@ -1,36 +1,115 @@
 use crate::presentation::components::menu;
-use crate::presentation::keyboard::constants::{KEY_C, KEY_K, KEY_M};
-use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
-use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use crate::presentation::windows::window_state::{
-    WindowState, file_operation_controller::FileOperationController,
+    NavigationController, StatusUiController, TreeController,
+};
+use crate::presentation::windows::window_state::{
+    WindowState, file_execute_controller::FileExecuteController,
+    file_operation_controller::FileOperationController,
     file_ops_properties::FilePropertiesController, layout_controller::LayoutController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
 
 pub struct FileOpsHandler;
 
 impl FileOpsHandler {
     pub fn handle(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {
         let id_val = id as usize;
+        let active_idx = state.ui.pane_manager.active_pane_index;
 
+        // メニュー / コマンドバー / パレット / キーボード束縛（#878）が同じ id で合流する。
+        // かつては IDM→KeyEvent を合成してキーボード match へ戻していたが、対応する
+        // コントローラを直接呼ぶ（合成撤廃・#878）。
         if id_val == menu::IDM_DIR_NEW {
-            send_app_message(window, AppMessage::KeyEvent { vkey: KEY_K });
+            FileOperationController::handle_create_dir(state, window);
             return Some(LRESULT(0));
         }
 
         if id_val == menu::IDM_EDIT_COPY {
-            send_app_message(window, AppMessage::KeyEvent { vkey: KEY_C });
+            FileOperationController::handle_transfer_paths(state, window, false);
             return Some(LRESULT(0));
         }
         if id_val == menu::IDM_EDIT_MOVE || id_val == menu::IDM_EDIT_CUT {
-            send_app_message(window, AppMessage::KeyEvent { vkey: KEY_M });
+            FileOperationController::handle_transfer_paths(state, window, true);
             return Some(LRESULT(0));
         }
 
         if id_val == menu::IDM_EDIT_DELETE {
-            send_app_message(window, AppMessage::KeyEvent { vkey: VK_DELETE.0 });
+            FileOperationController::handle_delete_paths(state, window);
+            return Some(LRESULT(0));
+        }
+
+        // ===== キーボード束縛（#878）で付与した list ファイル操作 =====
+        if id_val == menu::IDM_FILE_NEW {
+            FileOperationController::handle_create_file(state, active_idx);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_FILE_EDIT {
+            FileExecuteController::handle_edit_file(state, active_idx, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_FILE_INFO {
+            FilePropertiesController::handle_show_file_properties(state, active_idx, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_FILE_DUPLICATE {
+            FileOperationController::handle_duplicate_file(state, active_idx, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_FILE_EXECUTE {
+            FileExecuteController::handle_execute_file(state, active_idx, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_FILE_COMPRESS {
+            FileOperationController::handle_compress_paths(state, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_FILE_EXTRACT {
+            FileOperationController::handle_extract_paths(state, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_FILE_TIMESTAMP {
+            FilePropertiesController::handle_update_timestamp(state, active_idx, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_PIN_FOLDER {
+            FileOperationController::handle_toggle_pinned_folder(state, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_TRANSFER_REGISTERED_COPY {
+            FileOperationController::handle_transfer_to_registered_folder(state, window, false);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_TRANSFER_REGISTERED_MOVE {
+            FileOperationController::handle_transfer_to_registered_folder(state, window, true);
+            return Some(LRESULT(0));
+        }
+
+        // ===== ツリーフォーカス版（#878）。ツリー選択パスが対象。パス未選択時は no-op。 =====
+        if id_val == menu::IDM_TREE_INFO {
+            if let Some(path) = TreeController::get_tree_selected_path(state) {
+                FilePropertiesController::handle_show_path_properties(state, path, window);
+            }
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_TREE_ATTRIBUTES {
+            if let Some(path) = TreeController::get_tree_selected_path(state) {
+                FilePropertiesController::handle_show_path_attributes(state, path, window);
+            }
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_TREE_TIMESTAMP {
+            // ツリー選択パスのタイムスタンプ更新は未実装（予約）。現状は消費して no-op。
+            // TODO: FilePropertiesController::handle_update_path_timestamp_dialog(state, path, window)
+            return Some(LRESULT(0));
+        }
+
+        // ===== 選択操作（#878）=====
+        if id_val == menu::IDM_SELECT_TOGGLE {
+            Self::toggle_selection_and_advance(state);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_SELECT_ALL_TOGGLE {
+            Self::toggle_select_all(state);
             return Some(LRESULT(0));
         }
 
@@ -128,5 +207,49 @@ impl FileOpsHandler {
         }
 
         None
+    }
+
+    /// `Space`（[`menu::IDM_SELECT_TOGGLE`]）: フォーカス項目の選択をトグルし、次項目へ
+    /// フォーカスを進める。親ディレクトリ（`..`）はトグルしない。
+    fn toggle_selection_and_advance(state: &mut WindowState) {
+        use crate::domain::file_system::FileType;
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+            .active_tab()
+            .list_view
+            && let Some(index) = lv.get_focused_item_index()
+        {
+            let is_parent_dir = lv
+                .item_at(index as usize)
+                .map(|item| item.file_type == FileType::ParentDir)
+                .unwrap_or(false);
+
+            if !is_parent_dir {
+                lv.toggle_selection(index);
+
+                let next_index = index + 1;
+                if next_index < lv.get_item_count() {
+                    lv.remove_selection_and_focus(index);
+                    lv.set_selected_item(next_index);
+                    lv.ensure_visible(next_index);
+                }
+            }
+        }
+    }
+
+    /// `Home`（[`menu::IDM_SELECT_ALL_TOGGLE`]）: 全選択と全解除をトグルする
+    /// （何か選択済みなら全解除、なければ全選択）。
+    fn toggle_select_all(state: &mut WindowState) {
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+            .active_tab()
+            .list_view
+        {
+            let count = lv.get_item_count();
+            if count > 0 {
+                let any_checked = lv.has_any_checked();
+                lv.select_all(!any_checked);
+            }
+        }
     }
 }
