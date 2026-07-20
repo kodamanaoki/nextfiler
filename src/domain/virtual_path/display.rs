@@ -166,6 +166,9 @@ impl VirtualPathDisplay for VirtualPath {
                         super::search_query::format_date(date)
                     ));
                 }
+                if !query.content.is_empty() {
+                    url.push_str(&format!("&content={}", urlencoding::encode(&query.content)));
+                }
                 url
             }
         }
