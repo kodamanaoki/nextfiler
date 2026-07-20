@@ -352,13 +352,30 @@ pub(crate) fn map_ftp_error(error: FtpError) -> AppError {
 fn map_response(resp: Response) -> AppError {
     let body = String::from_utf8_lossy(&resp.body).trim().to_string();
     match resp.status {
-        // 550: ファイル／ディレクトリが利用不可（多くは存在しない）。
-        Status::FileUnavailable => AppError::PathNotFound(body),
+        // 550 は「存在しない」以外に権限不足・MKD の『既に存在』もカバーする。単一コードでは
+        // 判別できないため、サーバーの応答文（英語慣用句）から推定して振り分ける。判別できなければ
+        // 最頻の「存在しない」に倒す。
+        Status::FileUnavailable => classify_550(body),
         // 530: 未ログイン（認証失敗）。
         Status::NotLoggedIn => AppError::AuthenticationError(body),
         other => AppError::Io(std::io::Error::other(format!(
             "FTP error ({other:?}): {body}"
         ))),
+    }
+}
+
+/// 550 応答の本文から [`AppError`] 種別を推定する。応答文はサーバー依存だが、権限不足・既存の
+/// 慣用句は概ね共通のため、それらを拾って残りを [`AppError::PathNotFound`] にフォールバックする。
+fn classify_550(body: String) -> AppError {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("permission") || lower.contains("denied") || lower.contains("not allowed") {
+        AppError::PermissionDenied(body)
+    } else if lower.contains("exist") && !lower.contains("no such") && !lower.contains("not exist")
+    {
+        // 「already exists」「directory exists」等（MKD の重複）。「does not exist」等は除外する。
+        AppError::AlreadyExists(body)
+    } else {
+        AppError::PathNotFound(body)
     }
 }
 
@@ -370,6 +387,39 @@ mod tests {
     fn test_map_response_550_is_path_not_found() {
         let resp = Response::new(Status::FileUnavailable, b"No such file".to_vec());
         assert!(matches!(map_response(resp), AppError::PathNotFound(_)));
+    }
+
+    #[test]
+    fn test_classify_550_permission_denied() {
+        assert!(matches!(
+            classify_550("Permission denied".to_string()),
+            AppError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            classify_550("Access is not allowed".to_string()),
+            AppError::PermissionDenied(_)
+        ));
+    }
+
+    #[test]
+    fn test_classify_550_already_exists() {
+        assert!(matches!(
+            classify_550("Directory already exists".to_string()),
+            AppError::AlreadyExists(_)
+        ));
+    }
+
+    #[test]
+    fn test_classify_550_not_exist_is_path_not_found() {
+        // 「does not exist」「no such file」は AlreadyExists ではなく PathNotFound。
+        assert!(matches!(
+            classify_550("File does not exist".to_string()),
+            AppError::PathNotFound(_)
+        ));
+        assert!(matches!(
+            classify_550("550 No such file or directory".to_string()),
+            AppError::PathNotFound(_)
+        ));
     }
 
     #[test]

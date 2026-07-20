@@ -319,29 +319,34 @@ fn to_file_item(file: &FtpFile, remote_path: &str) -> FileItem {
     )
 }
 
-/// `path` を再帰削除する（ディレクトリは配下を先に消してから `RMD`、ファイルは `DELE`）。
+/// `path` を再帰削除する（ファイルは `DELE`、ディレクトリは配下を先に消してから `RMD`）。
 ///
-/// ディレクトリ判定は親の LIST（[`stat_via_parent`](FtpProvider::stat_via_parent) と同経路）で
-/// 行う。root や親を引けないケースは、まず RMD → 失敗したら DELE のフォールバックで判定する。
+/// 種別は **`DELE` を先に試す**方式で判定する。`DELE` はファイルなら成功し、ディレクトリなら
+/// 実質すべてのサーバーで 550 を返すため、失敗時にディレクトリとして再帰削除へフォールバックする。
+/// 「`LIST <path>` が成功したらディレクトリ」という判定は使えない: vsftpd / proftpd 等は
+/// `LIST <regular_file>` にそのファイル自身の行を返すため、ファイルをディレクトリと誤認して
+/// 削除に失敗する。
 fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> {
-    // ディレクトリなら中身を列挙できる。列挙成功＝ディレクトリとみなし再帰削除する。
-    match session.with(|ftp| ftp.list(Some(remote))) {
-        Ok(lines) => {
-            for line in lines {
-                let Some(file) = parse_list_line(&line) else {
-                    continue;
-                };
-                let name = file.name();
-                if name == "." || name == ".." || name.is_empty() {
-                    continue;
-                }
-                delete_recursive(session, &join_remote(remote, name))?;
-            }
-            session.with(|ftp| ftp.rmdir(remote)).map_err(map_ftp_error)
-        }
-        // LIST がエラー＝ファイル（またはアクセス不可）。DELE を試す。
-        Err(_) => session.with(|ftp| ftp.rm(remote)).map_err(map_ftp_error),
+    // まず DELE（ファイル削除）を試す。成功すればファイルだった。
+    if session.with(|ftp| ftp.rm(remote)).is_ok() {
+        return Ok(());
     }
+    // DELE 失敗＝ディレクトリ（またはアクセス不可）。配下を列挙して再帰削除し、最後に RMD する。
+    // ここで LIST が失敗する場合は真のエラー（存在しない・権限不足）なので伝播する。
+    let lines = session
+        .with(|ftp| ftp.list(Some(remote)))
+        .map_err(map_ftp_error)?;
+    for line in lines {
+        let Some(file) = parse_list_line(&line) else {
+            continue;
+        };
+        let name = file.name();
+        if name == "." || name == ".." || name.is_empty() {
+            continue;
+        }
+        delete_recursive(session, &join_remote(remote, name))?;
+    }
+    session.with(|ftp| ftp.rmdir(remote)).map_err(map_ftp_error)
 }
 
 /// `&Path`（サーバー上の絶対パス）を FTP が使う `/` 区切りの文字列へ変換する。

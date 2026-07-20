@@ -183,7 +183,7 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 | `open_read` | `RETR`（`retr_as_stream`）の `DataStream` を `FtpReader`（`Read`）で包み `SessionLease` で 1 本占有。EOF で `finalize_retr_stream`（制御チャネルの 226 を読む）、途中終了は `poison` |
 | `open_write` | `STOR`（`put_with_stream`）の `DataStream` を `FtpWriter`（`Write`）で包む。`flush`/drop で `finalize_put_stream` により転送確定＋エラー検出。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |
 | `create_dir` / `create_file` / `rename` | `MKD` / 空バイト列を `STOR`（touch 相当）/ `RNFR`+`RNTO`（同一ディレクトリ内改名） |
-| `delete_one` | LIST で種別判定。ディレクトリは配下を再帰削除後 `RMD`、ファイルは `DELE` |
+| `delete_one` | まず `DELE`（ファイル削除）を試し、失敗したらディレクトリとして配下を再帰削除後 `RMD`。「`LIST <path>` 成功＝ディレクトリ」判定は不可（vsftpd/proftpd は `LIST <file>` にファイル自身の行を返し誤判定するため） |
 | `copy_one` / native | サーバーサイド copy 無し。capability フラグは copy/move 一体のため、`supports_native_transfer` は**既定 `false` のまま**にして copy/move をストリーミング（copy=download+upload、move=copy+delete）へ流す |
 | `is_fatal_disconnect` | 既定（ソケット断） |
 
