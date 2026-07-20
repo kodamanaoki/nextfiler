@@ -20,7 +20,7 @@ fn draw_drop_highlight(
 ) {
     let color = state.palette.accent;
     let header_h = state.metrics.header_height;
-    match state.drop_highlight {
+    match state.dnd.drop_highlight {
         DropHighlight::None => {}
         DropHighlight::Row(index) => {
             if let Some(rect) = state.layouter.row_rect(index) {
@@ -321,7 +321,7 @@ fn draw_row_backplates(
             // 選択・hover のバックプレート（#675）。行の左右へインセットを取り、角丸で
             // 「行の内側に浮かぶ」形にする。上下はインセットせず行高いっぱい（行高が 20px と
             // 低く、上下も詰めると帯が痩せて読めなくなるため）。
-            let hovered = !state.dragging && state.hot_index == Some(index);
+            let hovered = !state.dnd.dragging && state.hover.hot_index == Some(index);
             let bg = RECT {
                 left: inset,
                 top: row_y,
@@ -548,7 +548,7 @@ fn draw_grid_backplates(
                 continue;
             };
             let selected = state.selection.is_selected(index);
-            let hovered = !state.dragging && state.hot_index == Some(index);
+            let hovered = !state.dnd.dragging && state.hover.hot_index == Some(index);
             // セル全体から左右上下へインセットした角丸矩形を選択面にする。
             let bg = RECT {
                 left: cell.x + inset,

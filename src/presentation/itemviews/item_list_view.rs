@@ -204,7 +204,7 @@ pub const ILVN_HEADER_CLICK: u32 = 0x1B0A;
 
 /// 列幅がヘッダードラッグで変更・確定された（#834）。親は通知元ビューから
 /// [`ItemListView::take_pending_column_widths`] で確定した列幅マップを引き取り、アクティブ
-/// フォルダーの `ViewProperties.column_widths`（#478 経路）へ保存する。
+/// フォルダーの `ViewProperties.columns.widths`（#478 経路）へ保存する。
 pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
@@ -218,9 +218,10 @@ const ILVM_DRAG_OVER: u32 = WM_USER + 0x100;
 const ILVM_DRAG_LEAVE: u32 = WM_USER + 0x101;
 
 /// 内部 D&D（#587）のドロップ先ハイライト状態。ドラッグがこのビュー上にあるとき設定される。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum DropHighlight {
     /// ハイライト無し。
+    #[default]
     None,
     /// 表示順 `index` の行（フォルダ / ツリーノード）をドロップ先として強調。
     Row(usize),
@@ -473,75 +474,23 @@ struct ViewState {
     /// 別軸（検索時に自動増減）で、ここには含めない。列順は常に正準順（Name→Size→Type→Modified）で
     /// 安定させるため、[`build_metrics`] が正準順で走査して取捨する。
     visible_columns: Option<Vec<Column>>,
-    /// ツリーモードで展開され子取得待ちのノードハンドル（[`ItemModel::pending_load`] 由来）。
-    /// 親が `ILVN_EXPAND_NEEDED` を受けて [`ItemListView::take_pending_expand`] で取り出す。
-    pending_expand: Option<usize>,
-    /// ツリーモードで最後に親へ `ILVN_TREE_SELECTION_CHANGED` を送ったときの選択ノードハンドル。
-    /// ユーザー操作で選択ノードが変わったときだけ通知するための差分検出に使う。
-    /// プログラム的な [`ItemListView::select_node`] でも更新し、直後の重複通知を防ぐ。
-    last_selected_node: Option<usize>,
-    /// ユーザー操作で展開/折りたたみ状態が変わったことを親へ通知すべきか (#537)。`on_tree_toggle`
-    /// で立て、借用解放後に `notify_tree_expansion_changed_if_pending` が `ILVN_TREE_EXPANSION_CHANGED`
-    /// を送る。受信側はツリー監視 watcher を展開状態へ再追従（折りたたみで停止）させる。
-    pending_expansion_changed: bool,
-    /// 内部 D&D（#587）でこのビューがドラッグ元として進行中か。`true` の間はマウスキャプチャを
-    /// 保持し、`WM_MOUSEMOVE`/`WM_LBUTTONUP` をドラッグ処理へ回す。
-    dragging: bool,
-    /// ドラッグ中に最後に `ILVM_DRAG_OVER` を送った対象ビュー（ソース側のみ使用）。対象が変わった
-    /// ら旧対象へ `ILVM_DRAG_LEAVE` を送ってハイライトを消すための追跡。
-    last_over_view: Option<HWND>,
-    /// このビューが受けているドロップ先ハイライト（対象側で設定・描画）。
-    drop_highlight: DropHighlight,
-    /// ドロップ確定情報（#587）。`WM_LBUTTONUP` で確定し、親が `take_pending_drop` で引き取る。
-    pending_drop: Option<PendingDrop>,
-    /// 端ホバー自動スクロールの方向（#590）。`-1`＝上 / `+1`＝下 / `0`＝停止。`ILVM_DRAG_OVER`
-    /// で更新し、`AUTOSCROLL_TIMER_ID` の発火で 1 行ずつスクロールする。対象側で使う。
-    autoscroll_dir: i32,
-    /// 自動スクロール発火時にハイライトを再計算するための、最後のドラッグオーバー位置
-    /// （クライアント座標）。スクロールで内容が動いてもカーソル直下の行を追従させる。
-    drag_over_pt: POINT,
-    /// 自動展開タイマーが対象としている折り畳みフォルダの表示インデックス（#590, ツリーのみ）。
-    /// `ILVM_DRAG_OVER` で対象が変わるたびタイマーを張り直す。`AUTOEXPAND_TIMER_ID` 発火で展開。
-    autoexpand_node: Option<usize>,
-    /// 直近のドラッグオーバー位置がドロップ可能だったか（#590）。自動スクロールはドロップ可否に
-    /// 依らず動くが、ハイライトは可能なときだけ出すため、スクロール中のハイライト再計算で参照する。
-    drag_over_droppable: bool,
-    /// 右ボタンドラッグの保留状態（#590）。`WM_RBUTTONDOWN` で `(開始スクリーン座標, 掴んだ行)` を
-    /// 立て `SetCapture`、`WM_MOUSEMOVE` で閾値超えなら右ドラッグ開始、`WM_RBUTTONUP` で未移動なら
-    /// 通常の右クリック（コンテキストメニュー）へ。`DragDetect` は左ボタン専用のため自前で検出する。
-    rdrag: Option<(POINT, usize)>,
-    /// 列ヘッダークリックで確定したソート要求（#540 Phase 2）。`(SortRole, descending)`。
-    /// `WM_LBUTTONDOWN` がヘッダー上のクリックを検出してトグルを計算し立て、`ILVN_HEADER_CLICK`
-    /// 通知後に親が [`ItemListView::take_pending_sort`] で引き取る。
-    pending_sort: Option<(SortRole, bool)>,
-    /// 最後にユーザーが要求したソート（#540 経路B P2）。背景ソートは完了までモデルの sort 状態を
-    /// 更新しないため、トグル判定の基準にモデルでなくこの値を使う（async 完了前の再クリックでも
-    /// 昇順/降順を正しく切り替える）。新規一覧（`set_model`）でリセットし、既定（Name 昇順）へ戻す。
-    requested_sort: Option<(SortRole, bool)>,
+    /// ツリーモード固有の UI 状態（展開要求・選択差分通知・展開変化通知）。
+    tree: TreeUiState,
+    /// 内部/外部 D&D（#587/#588/#590）の進行状態（ドラッグ元・ドロップ先の両役割）。#838 の
+    /// ラバーバンド矩形選択はこの構造体を拡張する土台。定義は [`dnd::DndState`]。
+    dnd: dnd::DndState,
+    /// ソート要求の保留状態（#540）。ヘッダークリックで確定した要求とトグル判定基準。
+    sort: SortRequest,
     /// 即時フィルタ（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルタで隠れた選択も
     /// 失わないよう、フィルタ中は「フィルタが無いものとした全選択」を安定 ID で保持し、解除時に
     /// 全件へ復元する。フィルタ無効時は `None`。
     filter_sel_backup: Option<FilterSelBackup>,
-    /// hover 中（カーソル直下）の行（#731）。`WM_MOUSEMOVE` で更新し、`WM_MOUSELEAVE` で消す。
-    /// 非選択行にだけ hover 背景を描く。
-    hot_index: Option<usize>,
-    /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される（#731）。
-    mouse_tracking: bool,
+    /// hover 行とマウス追跡購読の状態（#731）。
+    hover: HoverState,
     /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
     last_command_target: CommandTargetSummary,
-    /// 列幅のユーザー上書き（#834）。列 → **96dpi 基準の論理 px**。空なら全列ハードコード既定。
-    /// 列を作り直す全経路（`build_metrics_for` の後）で `apply_width_overrides` が DPI 換算して
-    /// 適用するため、mode 切替や DPI 変更をまたいで維持される。ヘッダードラッグ確定・保存済み値の
-    /// 適用（`apply_saved_column_widths`）で更新する。
-    column_widths: HashMap<Column, i32>,
-    /// ヘッダー境界ドラッグによる列リサイズの進行状態（#834）。`WM_LBUTTONDOWN` が列右端の
-    /// グリップで開始し（`SetCapture`）、`WM_MOUSEMOVE` で幅を追従、`WM_LBUTTONUP` で確定して
-    /// `ILVN_COLUMN_RESIZED` を親へ通知する。`WM_CAPTURECHANGED` で中断（クリア）。
-    col_resize: Option<ColResize>,
-    /// 列リサイズ確定時に親へ渡す、List 列の論理幅マップ（#834）。`WM_LBUTTONUP` で立て、親
-    /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に `take_pending_column_widths`
-    /// で引き取り config へ保存する。
-    pending_column_widths: Option<std::collections::BTreeMap<String, i32>>,
+    /// 列幅上書き・列リサイズの進行状態（#834）。
+    columns: ColumnState,
 }
 
 /// ヘッダー境界ドラッグ中の列リサイズ状態（#834）。すべて device px。
@@ -553,6 +502,63 @@ struct ColResize {
     start_x: i32,
     /// ドラッグ開始時の対象列の幅（device px）。
     orig_width: i32,
+}
+
+/// ツリーモード固有の UI 状態（#537）。展開要求・選択差分通知・展開変化通知を 1 箇所に集約する。
+/// List/Grid モードでは未使用（既定値のまま）。
+#[derive(Default)]
+struct TreeUiState {
+    /// 展開され子取得待ちのノードハンドル（[`ItemModel::pending_load`] 由来）。親が
+    /// `ILVN_EXPAND_NEEDED` を受けて [`ItemListView::take_pending_expand`] で取り出す。
+    pending_expand: Option<usize>,
+    /// 最後に親へ `ILVN_TREE_SELECTION_CHANGED` を送ったときの選択ノードハンドル。ユーザー操作で
+    /// 選択ノードが変わったときだけ通知するための差分検出に使う。プログラム的な
+    /// [`ItemListView::select_node`] でも更新し、直後の重複通知を防ぐ。
+    last_selected_node: Option<usize>,
+    /// ユーザー操作で展開/折りたたみ状態が変わったことを親へ通知すべきか。`on_tree_toggle` で立て、
+    /// 借用解放後に `notify_tree_expansion_changed_if_pending` が `ILVN_TREE_EXPANSION_CHANGED` を
+    /// 送る。受信側はツリー監視 watcher を展開状態へ再追従（折りたたみで停止）させる。
+    pending_expansion_changed: bool,
+}
+
+/// 列ヘッダークリックによるソート要求の保留状態（#540 Phase 2）。`(SortRole, descending)`。
+#[derive(Default)]
+struct SortRequest {
+    /// ヘッダー上のクリックが計算したトグル済みソート要求。`WM_LBUTTONDOWN` で立て、
+    /// `ILVN_HEADER_CLICK` 通知後に親が [`ItemListView::take_pending_sort`] で引き取る。
+    pending: Option<(SortRole, bool)>,
+    /// 最後にユーザーが要求したソート（#540 経路B P2）。背景ソートは完了までモデルの sort 状態を
+    /// 更新しないため、トグル判定の基準にモデルでなくこの値を使う（async 完了前の再クリックでも
+    /// 昇順/降順を正しく切り替える）。新規一覧（`set_model`）でリセットし、既定（Name 昇順）へ戻す。
+    requested: Option<(SortRole, bool)>,
+}
+
+/// hover 行とマウス追跡購読の状態（#731）。
+#[derive(Default)]
+struct HoverState {
+    /// hover 中（カーソル直下）の行。`WM_MOUSEMOVE` で更新し、`WM_MOUSELEAVE` で消す。非選択行に
+    /// だけ hover 背景を描く。
+    hot_index: Option<usize>,
+    /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される。
+    mouse_tracking: bool,
+}
+
+/// 列幅上書き・列リサイズの状態（#834）。
+#[derive(Default)]
+struct ColumnState {
+    /// 列幅のユーザー上書き。列 → **96dpi 基準の論理 px**。空なら全列ハードコード既定。列を作り直す
+    /// 全経路（`build_metrics_for` の後）で `apply_width_overrides` が DPI 換算して適用するため、mode
+    /// 切替や DPI 変更をまたいで維持される。ヘッダードラッグ確定・保存済み値の適用
+    /// （`apply_saved_column_widths`）で更新する。
+    widths: HashMap<Column, i32>,
+    /// ヘッダー境界ドラッグによる列リサイズの進行状態。`WM_LBUTTONDOWN` が列右端のグリップで開始し
+    /// （`SetCapture`）、`WM_MOUSEMOVE` で幅を追従、`WM_LBUTTONUP` で確定して `ILVN_COLUMN_RESIZED`
+    /// を親へ通知する。`WM_CAPTURECHANGED` で中断（クリア）。
+    resize: Option<ColResize>,
+    /// 列リサイズ確定時に親へ渡す、List 列の論理幅マップ。`WM_LBUTTONUP` で立て、親
+    /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に `take_pending_column_widths`
+    /// で引き取り config へ保存する。
+    pending_widths: Option<std::collections::BTreeMap<String, i32>>,
 }
 
 /// コマンドバーのボタン可否に効く、選択状態の要約（#677）。
@@ -855,27 +861,13 @@ impl ItemListView {
             mode,
             show_location: false,
             visible_columns: None,
-            pending_expand: None,
-            last_selected_node: None,
-            pending_expansion_changed: false,
-            dragging: false,
-            last_over_view: None,
-            drop_highlight: DropHighlight::None,
-            pending_drop: None,
-            autoscroll_dir: 0,
-            drag_over_pt: POINT { x: 0, y: 0 },
-            autoexpand_node: None,
-            drag_over_droppable: false,
-            rdrag: None,
-            pending_sort: None,
-            requested_sort: None,
+            tree: TreeUiState::default(),
+            dnd: dnd::DndState::default(),
+            sort: SortRequest::default(),
             filter_sel_backup: None,
-            hot_index: None,
-            mouse_tracking: false,
+            hover: HoverState::default(),
             last_command_target: CommandTargetSummary::default(),
-            column_widths: HashMap::new(),
-            col_resize: None,
-            pending_column_widths: None,
+            columns: ColumnState::default(),
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -939,7 +931,7 @@ impl ItemListView {
                 want_location,
                 state.visible_columns.as_deref(),
             );
-            apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
+            apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
             state.headers = metrics
                 .columns
                 .iter()
@@ -955,13 +947,13 @@ impl ItemListView {
         state.icon_overrides.clear();
         // 旧一覧のサムネイルも無効。退避で HBITMAP を解放する（#534）。
         state.thumbnails.clear();
-        state.last_selected_node = None;
+        state.tree.last_selected_node = None;
         // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
-        state.requested_sort = None;
+        state.sort.requested = None;
         // 新規一覧では即時フィルタの選択バックアップも破棄する（#642）。
         state.filter_sel_backup = None;
         // 旧一覧の hover 行は無効（次の WM_MOUSEMOVE で追従し直す）。
-        state.hot_index = None;
+        state.hover.hot_index = None;
         state.selection.reset();
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
@@ -1024,7 +1016,7 @@ impl ItemListView {
             state.visible_columns.as_deref(),
         );
         // 列幅の上書き（#834）は 96dpi 論理 px。新 DPI で換算し直して維持する。
-        apply_width_overrides(&mut metrics.columns, &state.column_widths, dpi);
+        apply_width_overrides(&mut metrics.columns, &state.columns.widths, dpi);
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
@@ -1089,7 +1081,7 @@ impl ItemListView {
             state.visible_columns.as_deref(),
         );
         // List へ戻したとき保存済みの列幅（#834）を維持する（Grid は列無しで no-op）。
-        apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
+        apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
@@ -1142,7 +1134,7 @@ impl ItemListView {
     /// 得て子を列挙し、[`Self::set_children`] で戻す（遅延 populate）。
     pub fn take_pending_expand(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
-        state.pending_expand.take()
+        state.tree.pending_expand.take()
     }
 
     /// ノードハンドル `node` の子取得に使うパス。[`Self::take_pending_expand`] が返した値を渡す。
@@ -1336,7 +1328,7 @@ impl ItemListView {
             return;
         };
         state.selection.select_single(index);
-        state.last_selected_node = Some(node);
+        state.tree.last_selected_node = Some(node);
         let offset = state.layouter.offset_to_reveal(index);
         if offset != state.layouter.scroll_offset() {
             state.layouter.set_scroll_offset(offset);
@@ -1862,7 +1854,7 @@ impl ItemListView {
             state.show_location,
             state.visible_columns.as_deref(),
         );
-        apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
+        apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         state.headers = metrics
             .columns
             .iter()
@@ -1901,7 +1893,7 @@ impl ItemListView {
             state.visible_columns.as_deref(),
         );
         // 可視カラムの切替で列を作り直しても、ユーザーが変更した列幅（#834）を維持する。
-        apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
+        apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         state.headers = metrics
             .columns
             .iter()
@@ -1988,17 +1980,17 @@ impl ItemListView {
     /// 内部 D&D（#587）。確定したドロップ情報を取り出す（取り出すとクリアする）。
     pub fn take_pending_drop(&self) -> Option<PendingDrop> {
         let state = unsafe { state_mut(self.handle) }?;
-        state.pending_drop.take()
+        state.dnd.pending_drop.take()
     }
 
     /// 列ヘッダークリックで確定したソート要求 `(SortRole, descending)` を取り出す（#540 Phase 2）。
     /// 取り出すとクリアする。親（`listview_notify_handler`）が `ILVN_HEADER_CLICK` 受信時に呼ぶ。
     pub fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         let state = unsafe { state_mut(self.handle) }?;
-        state.pending_sort.take()
+        state.sort.pending.take()
     }
 
-    /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）をこのビューへ適用する。
+    /// 保存済みの列幅（#834・`ViewProperties.columns.widths` 由来）をこのビューへ適用する。
     /// `widths` は列 config キー（"name" 等）→ **96dpi 論理 px**。未知キー・場所列キーは無視する。
     /// 上書きを ViewState に保持し、以後の列再構築（mode 切替・DPI 変更）でも維持する。ナビゲーション
     /// 完了時に親（`PaneController`）が解決済みの値で呼ぶ。空マップならクリア（全列ハードコード既定）。
@@ -2014,10 +2006,10 @@ impl ItemListView {
             }
         }
         // 変化が無ければ再構築を避ける（毎ナビの無駄な invalidate 抑止）。
-        if state.column_widths == overrides {
+        if state.columns.widths == overrides {
             return;
         }
-        state.column_widths = overrides;
+        state.columns.widths = overrides;
         // 現在の列定義へ即反映する（List のみ効果あり。Tree/Grid は列が無く実質 no-op）。可視カラム
         // （#836）のフィルタも尊重したうえで幅を上書きする。
         let mut metrics = build_metrics_for(
@@ -2026,7 +2018,7 @@ impl ItemListView {
             state.show_location,
             state.visible_columns.as_deref(),
         );
-        apply_width_overrides(&mut metrics.columns, &state.column_widths, state.dpi);
+        apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         state.headers = metrics
             .columns
             .iter()
@@ -2044,7 +2036,7 @@ impl ItemListView {
     /// 値は保存対象列（`Column::as_config_str` が `Some` の列）の **96dpi 論理 px**。
     pub fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
         let state = unsafe { state_mut(self.handle) }?;
-        state.pending_column_widths.take()
+        state.columns.pending_widths.take()
     }
 
     /// 表示順 `index` の安定 ID（フラットモデルは source index）を返す（#540 Phase 2）。
@@ -2773,16 +2765,16 @@ unsafe extern "system" fn dispatch(
             }
             WM_MOUSEMOVE => {
                 // 列リサイズ（#834）進行中はヘッダー境界ドラッグに追従する（最優先）。
-                if state_mut(hwnd).is_some_and(|s| s.col_resize.is_some()) {
+                if state_mut(hwnd).is_some_and(|s| s.columns.resize.is_some()) {
                     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                     update_column_resize(hwnd, x);
                     LRESULT(0)
                 }
                 // 内部 D&D（#587）進行中のみドラッグ追従。それ以外は既定処理。
-                else if state_mut(hwnd).is_some_and(|s| s.dragging) {
+                else if state_mut(hwnd).is_some_and(|s| s.dnd.dragging) {
                     dnd::on_drag_move(hwnd, wparam.0);
                     LRESULT(0)
-                } else if state_mut(hwnd).is_some_and(|s| s.rdrag.is_some()) {
+                } else if state_mut(hwnd).is_some_and(|s| s.dnd.rdrag.is_some()) {
                     // 右ボタンドラッグ（#590）: 閾値超えの移動で右ドラッグを開始する。
                     dnd::maybe_begin_right_drag(hwnd);
                     LRESULT(0)
@@ -2797,8 +2789,8 @@ unsafe extern "system" fn dispatch(
             WM_MOUSELEAVE => {
                 // カーソルがビューを離れたら hover を消す（#731）。
                 if let Some(state) = state_mut(hwnd) {
-                    state.mouse_tracking = false;
-                    if let Some(old) = state.hot_index.take() {
+                    state.hover.mouse_tracking = false;
+                    if let Some(old) = state.hover.hot_index.take() {
                         invalidate_row(hwnd, state, old);
                     }
                 }
@@ -2806,12 +2798,12 @@ unsafe extern "system" fn dispatch(
             }
             WM_LBUTTONUP => {
                 // 列リサイズ（#834）を確定し、親へ列幅保存を通知する。
-                if state_mut(hwnd).is_some_and(|s| s.col_resize.is_some()) {
+                if state_mut(hwnd).is_some_and(|s| s.columns.resize.is_some()) {
                     if finish_column_resize(hwnd) {
                         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_COLUMN_RESIZED);
                     }
                     LRESULT(0)
-                } else if state_mut(hwnd).is_some_and(|s| s.dragging) {
+                } else if state_mut(hwnd).is_some_and(|s| s.dnd.dragging) {
                     dnd::finish_drag(hwnd, wparam.0);
                     LRESULT(0)
                 } else {
@@ -2841,8 +2833,8 @@ unsafe extern "system" fn dispatch(
                 // （確定は WM_LBUTTONUP 側で col_resize を take 済みのため、ここに残るのは横取り等の
                 // 異常系だけ。幅は最後に反映済みの状態で確定させず捨てる）。
                 if let Some(state) = state_mut(hwnd) {
-                    state.rdrag = None;
-                    state.col_resize = None;
+                    state.dnd.rdrag = None;
+                    state.columns.resize = None;
                 }
                 dnd::cancel_drag(hwnd);
                 LRESULT(0)
@@ -2859,10 +2851,10 @@ unsafe extern "system" fn dispatch(
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
                 if let Some(state) = state_mut(hwnd) {
-                    state.autoscroll_dir = 0;
-                    state.autoexpand_node = None;
-                    if state.drop_highlight != DropHighlight::None {
-                        state.drop_highlight = DropHighlight::None;
+                    state.dnd.autoscroll_dir = 0;
+                    state.dnd.autoexpand_node = None;
+                    if state.dnd.drop_highlight != DropHighlight::None {
+                        state.dnd.drop_highlight = DropHighlight::None;
                         let _ =
                             windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                     }
@@ -2977,7 +2969,7 @@ unsafe extern "system" fn dispatch(
                     let mut start = POINT { x, y };
                     let _ = ClientToScreen(hwnd, &mut start);
                     if let Some(state) = state_mut(hwnd) {
-                        state.rdrag = Some((start, grabbed));
+                        state.dnd.rdrag = Some((start, grabbed));
                     }
                     SetCapture(hwnd);
                     return LRESULT(0);
@@ -2996,7 +2988,7 @@ unsafe extern "system" fn dispatch(
                 // 右ボタンドラッグの保留が閾値未満のまま離された＝通常の右クリック。キャプチャを解放し、
                 // カーソル下を単独選択してコンテキストメニュー（WM_CONTEXTMENU）を手動発火する
                 // （保留中はキャプチャで WM_RBUTTONUP を受けており、DefWindowProc では出ないため）。
-                let pending = state_mut(hwnd).and_then(|s| s.rdrag.take());
+                let pending = state_mut(hwnd).and_then(|s| s.dnd.rdrag.take());
                 if let Some((_start, grabbed)) = pending {
                     let _ = ReleaseCapture();
                     if let Some(state) = state_mut(hwnd) {
@@ -3045,7 +3037,7 @@ unsafe extern "system" fn dispatch(
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
                 // 内部 D&D（#587）中の Esc はドラッグを中断する。
-                if vk == VK_ESCAPE.0 && state_mut(hwnd).is_some_and(|s| s.dragging) {
+                if vk == VK_ESCAPE.0 && state_mut(hwnd).is_some_and(|s| s.dnd.dragging) {
                     let _ = ReleaseCapture();
                     dnd::cancel_drag(hwnd);
                     return LRESULT(0);
@@ -3233,7 +3225,7 @@ fn invalidate_row(hwnd: HWND, state: &ViewState, index: usize) {
 /// カーソルがビューを離れたら `WM_MOUSELEAVE` を受け取れるよう `TrackMouseEvent` を購読する
 /// （未購読時のみ）。hover を確実に消すための前提（#731）。
 fn ensure_mouse_leave_tracked(hwnd: HWND, state: &mut ViewState) {
-    if state.mouse_tracking {
+    if state.hover.mouse_tracking {
         return;
     }
     let mut tme = TRACKMOUSEEVENT {
@@ -3243,16 +3235,16 @@ fn ensure_mouse_leave_tracked(hwnd: HWND, state: &mut ViewState) {
         dwHoverTime: 0,
     };
     if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-        state.mouse_tracking = true;
+        state.hover.mouse_tracking = true;
     }
 }
 
 /// hover 行を `hot` へ更新し、変化した行（旧・新）だけ部分再描画する（#731）。同一なら何もしない。
 fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
-    if hot == state.hot_index {
+    if hot == state.hover.hot_index {
         return;
     }
-    let old = std::mem::replace(&mut state.hot_index, hot);
+    let old = std::mem::replace(&mut state.hover.hot_index, hot);
     if let Some(old) = old {
         invalidate_row(hwnd, state, old);
     }
@@ -3373,7 +3365,7 @@ fn begin_column_resize(hwnd: HWND, col_index: usize, x: i32) {
         let Some(spec) = state.metrics.columns.get(col_index) else {
             return;
         };
-        state.col_resize = Some(ColResize {
+        state.columns.resize = Some(ColResize {
             col_index,
             start_x: x,
             orig_width: spec.width,
@@ -3389,7 +3381,7 @@ fn update_column_resize(hwnd: HWND, x: i32) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
     };
-    let Some(resize) = state.col_resize else {
+    let Some(resize) = state.columns.resize else {
         return;
     };
     let min_w = (COL_MIN_WIDTH * state.dpi as i32 / 96).max(1);
@@ -3414,16 +3406,16 @@ fn finish_column_resize(hwnd: HWND) -> bool {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return false;
         };
-        let Some(resize) = state.col_resize.take() else {
+        let Some(resize) = state.columns.resize.take() else {
             return false;
         };
         if let Some(spec) = state.metrics.columns.get(resize.col_index) {
             let logical = logical_width(spec.width, state.dpi);
-            state.column_widths.insert(spec.column, logical);
+            state.columns.widths.insert(spec.column, logical);
             // 場所列（#653）は検索専用で幅を永続化しない。それ以外の列だけ、その 1 列だけを
             // pending に載せる（部分 upsert で未変更列のフォールバックを維持）。
             if spec.column != Column::Location {
-                state.pending_column_widths = Some(std::collections::BTreeMap::from([(
+                state.columns.pending_widths = Some(std::collections::BTreeMap::from([(
                     spec.column.as_config_str().to_string(),
                     logical,
                 )]));
@@ -3443,7 +3435,7 @@ fn column_resize_cursor_wanted(hwnd: HWND) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
     };
-    if state.col_resize.is_some() {
+    if state.columns.resize.is_some() {
         return true;
     }
     let mut pt = POINT::default();
@@ -3457,7 +3449,7 @@ fn column_resize_cursor_wanted(hwnd: HWND) -> bool {
 
 /// 親ウィンドウへ `WM_NOTIFY` でカスタム通知コードを送る。`ViewState` は触らない。
 /// クライアント座標 `(x, y)` が列ヘッダー上なら、クリック列からソート要求を計算して
-/// `state.pending_sort` に立て `true` を返す（#540 Phase 2）。同一列の再クリックは昇順/降順を
+/// `state.sort.pending` に立て `true` を返す（#540 Phase 2）。同一列の再クリックは昇順/降順を
 /// トグルし、別列は昇順から始める。List モード（ヘッダー有り）以外・ヘッダー外なら `false`。
 fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -3481,7 +3473,7 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
     // トグル判定の基準は「最後にユーザーが要求したソート」。背景ソート（#540 経路B）は完了まで
     // モデルの sort 状態を更新しないため、モデルだけを見ると未完了の async 要求中に再クリックしても
     // 方向が切り替わらない（P2）。`requested_sort` を優先し、無ければモデルの現在値を使う。
-    let (cur_role, cur_desc) = state.requested_sort.unwrap_or_else(|| {
+    let (cur_role, cur_desc) = state.sort.requested.unwrap_or_else(|| {
         state
             .model
             .as_deref()
@@ -3489,9 +3481,9 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
             .unwrap_or((SortRole::default(), false))
     });
     let descending = role == cur_role && !cur_desc;
-    state.pending_sort = Some((role, descending));
+    state.sort.pending = Some((role, descending));
     // 次回のトグル基準として要求済みソートを記録する（async 完了前でも正しくトグルさせる）。
-    state.requested_sort = Some((role, descending));
+    state.sort.requested = Some((role, descending));
     true
 }
 
@@ -3595,8 +3587,8 @@ fn notify_tree_select_if_changed(hwnd: HWND) {
                 .and_then(|m| m.as_tree())
                 .and_then(|t| t.node_at_visible(i))
         });
-        if current_node.is_some() && current_node != state.last_selected_node {
-            state.last_selected_node = current_node;
+        if current_node.is_some() && current_node != state.tree.last_selected_node {
+            state.tree.last_selected_node = current_node;
             true
         } else {
             false
@@ -3614,7 +3606,7 @@ fn notify_expand_if_pending(hwnd: HWND) {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        if state.pending_expand.is_none() {
+        if state.tree.pending_expand.is_none() {
             return;
         }
     }
@@ -3628,10 +3620,10 @@ fn notify_tree_expansion_changed_if_pending(hwnd: HWND) {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        if !state.pending_expansion_changed {
+        if !state.tree.pending_expansion_changed {
             return;
         }
-        state.pending_expansion_changed = false;
+        state.tree.pending_expansion_changed = false;
     }
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TREE_EXPANSION_CHANGED);
 }

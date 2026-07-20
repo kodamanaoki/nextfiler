@@ -11,6 +11,40 @@
 
 use super::*;
 
+/// 内部/外部 D&D（#587/#588/#590）の進行状態。ドラッグ元（マウスキャプチャ・対象ビュー追跡・
+/// ドロップ確定・右ドラッグ保留）とドロップ先（ハイライト・端ホバー自動スクロール・フォルダ自動
+/// 展開）の両役割で使うフィールドを 1 箇所へ集約する。`ViewState` から括り出すことで、#838
+/// （ラバーバンド矩形選択）がドラッグ状態と衝突せずここへ状態を追加できる。
+#[derive(Default)]
+pub(super) struct DndState {
+    /// 内部 D&D（#587）でこのビューがドラッグ元として進行中か。`true` の間はマウスキャプチャを
+    /// 保持し、`WM_MOUSEMOVE`/`WM_LBUTTONUP` をドラッグ処理へ回す。
+    pub dragging: bool,
+    /// ドラッグ中に最後に `ILVM_DRAG_OVER` を送った対象ビュー（ソース側のみ使用）。対象が変わった
+    /// ら旧対象へ `ILVM_DRAG_LEAVE` を送ってハイライトを消すための追跡。
+    pub last_over_view: Option<HWND>,
+    /// このビューが受けているドロップ先ハイライト（対象側で設定・描画）。
+    pub drop_highlight: DropHighlight,
+    /// ドロップ確定情報（#587）。`WM_LBUTTONUP` で確定し、親が `take_pending_drop` で引き取る。
+    pub pending_drop: Option<PendingDrop>,
+    /// 端ホバー自動スクロールの方向（#590）。`-1`＝上 / `+1`＝下 / `0`＝停止。`ILVM_DRAG_OVER`
+    /// で更新し、`AUTOSCROLL_TIMER_ID` の発火で 1 行ずつスクロールする。対象側で使う。
+    pub autoscroll_dir: i32,
+    /// 自動スクロール発火時にハイライトを再計算するための、最後のドラッグオーバー位置
+    /// （クライアント座標）。スクロールで内容が動いてもカーソル直下の行を追従させる。
+    pub drag_over_pt: POINT,
+    /// 自動展開タイマーが対象としている折り畳みフォルダの表示インデックス（#590, ツリーのみ）。
+    /// `ILVM_DRAG_OVER` で対象が変わるたびタイマーを張り直す。`AUTOEXPAND_TIMER_ID` 発火で展開。
+    pub autoexpand_node: Option<usize>,
+    /// 直近のドラッグオーバー位置がドロップ可能だったか（#590）。自動スクロールはドロップ可否に
+    /// 依らず動くが、ハイライトは可能なときだけ出すため、スクロール中のハイライト再計算で参照する。
+    pub drag_over_droppable: bool,
+    /// 右ボタンドラッグの保留状態（#590）。`WM_RBUTTONDOWN` で `(開始スクリーン座標, 掴んだ行)` を
+    /// 立て `SetCapture`、`WM_MOUSEMOVE` で閾値超えなら右ドラッグ開始、`WM_RBUTTONUP` で未移動なら
+    /// 通常の右クリック（コンテキストメニュー）へ。`DragDetect` は左ボタン専用のため自前で検出する。
+    pub rdrag: Option<(POINT, usize)>,
+}
+
 /// `(x, y)` がドラッグ開始候補の行か判定し、対象の表示インデックスを返す。チェックボックス /
 /// 展開トグル glyph 上、`..`、行外は対象外（`None`）。
 pub(super) fn drag_candidate_index(state: &ViewState, x: i32, y: i32) -> Option<usize> {
@@ -97,7 +131,7 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
 /// 開始する（#590）。`SHDoDragDrop` は右ボタン解放で確定し、ドロップ先がコピー/移動/ショートカットの
 /// メニューを出す。非ローカルソースは右ドラッグ非対応のため何もしない（ドラッグ操作として無視）。
 pub(super) fn maybe_begin_right_drag(hwnd: HWND) {
-    let Some((start, grabbed)) = (unsafe { state_mut(hwnd) }).and_then(|s| s.rdrag) else {
+    let Some((start, grabbed)) = (unsafe { state_mut(hwnd) }).and_then(|s| s.dnd.rdrag) else {
         return;
     };
     let mut cur = POINT::default();
@@ -109,7 +143,7 @@ pub(super) fn maybe_begin_right_drag(hwnd: HWND) {
     }
     // 閾値超え: 保留解除・ペイロード確定・キャプチャ解放してから右ドラッグ開始（モーダル）。
     if let Some(state) = unsafe { state_mut(hwnd) } {
-        state.rdrag = None;
+        state.dnd.rdrag = None;
         if !state.selection.has_any_checked() {
             state.selection.select_single(grabbed);
         }
@@ -140,9 +174,9 @@ pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
         if !state.selection.has_any_checked() {
             state.selection.select_single(grabbed);
         }
-        state.dragging = true;
-        state.last_over_view = None;
-        state.drop_highlight = DropHighlight::None;
+        state.dnd.dragging = true;
+        state.dnd.last_over_view = None;
+        state.dnd.drop_highlight = DropHighlight::None;
     }
     set_drag_in_progress(true);
     unsafe {
@@ -180,7 +214,7 @@ pub(super) fn on_drag_move(hwnd: HWND, mk: usize) {
 
     // 対象ビュー（可否に依らずカーソル直下のビュー）が変わったら、旧対象のハイライト・自動スクロール／
     // 展開タイマーを消す。
-    let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.last_over_view);
+    let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.dnd.last_over_view);
     if prev != target {
         if let Some(p) = prev {
             unsafe {
@@ -188,7 +222,7 @@ pub(super) fn on_drag_move(hwnd: HWND, mk: usize) {
             }
         }
         if let Some(state) = unsafe { state_mut(hwnd) } {
-            state.last_over_view = target;
+            state.dnd.last_over_view = target;
         }
     }
     // カーソルがビュー上にある限り、可否フラグ付き（wparam）で毎回ドラッグ位置を通知する。端の自動
@@ -233,7 +267,7 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
     }
     let target = drop_view_at(screen);
     let effect = drag_effect_from_modifiers(mk);
-    let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.last_over_view);
+    let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.dnd.last_over_view);
 
     // ReleaseCapture は `WM_CAPTURECHANGED`→`cancel_drag` を誘発するため、先に状態を畳む
     // （`cancel_drag` は `dragging=false` で no-op になる）。
@@ -244,7 +278,7 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
             unsafe {
                 let _ = ScreenToClient(t, &mut c);
             }
-            state.pending_drop = Some(PendingDrop {
+            state.dnd.pending_drop = Some(PendingDrop {
                 target: t,
                 x: c.x,
                 y: c.y,
@@ -252,9 +286,9 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
             });
             notify = true;
         }
-        state.dragging = false;
-        state.last_over_view = None;
-        state.drop_highlight = DropHighlight::None;
+        state.dnd.dragging = false;
+        state.dnd.last_over_view = None;
+        state.dnd.drop_highlight = DropHighlight::None;
     }
     set_drag_in_progress(false);
     set_global_drag_cursor(None);
@@ -279,13 +313,13 @@ pub(super) fn cancel_drag(hwnd: HWND) {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        if !state.dragging {
+        if !state.dnd.dragging {
             return;
         }
-        let prev = state.last_over_view;
-        state.dragging = false;
-        state.last_over_view = None;
-        state.drop_highlight = DropHighlight::None;
+        let prev = state.dnd.last_over_view;
+        state.dnd.dragging = false;
+        state.dnd.last_over_view = None;
+        state.dnd.drop_highlight = DropHighlight::None;
         prev
     };
     set_drag_in_progress(false);
@@ -404,20 +438,20 @@ pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
         } else {
             DropHighlight::None
         };
-        if state.drop_highlight != hl {
-            state.drop_highlight = hl;
+        if state.dnd.drop_highlight != hl {
+            state.dnd.drop_highlight = hl;
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
             }
         }
-        state.drag_over_pt = POINT { x, y };
-        state.drag_over_droppable = droppable;
+        state.dnd.drag_over_pt = POINT { x, y };
+        state.dnd.drag_over_droppable = droppable;
 
         // 端ホバーの自動スクロール方向。向きが変わった瞬間だけタイマーを張り直す（滞留中は
         // 張り直さず連続発火させる）。可否に依らず評価する。
-        let prev_dir = state.autoscroll_dir;
+        let prev_dir = state.dnd.autoscroll_dir;
         let dir = edge_scroll_dir(state, y);
-        state.autoscroll_dir = dir;
+        state.dnd.autoscroll_dir = dir;
         let start_scroll = dir != 0 && dir != prev_dir;
         let stop_scroll = dir == 0 && prev_dir != 0;
 
@@ -427,8 +461,8 @@ pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
         } else {
             None
         };
-        let changed = candidate != state.autoexpand_node;
-        state.autoexpand_node = candidate;
+        let changed = candidate != state.dnd.autoexpand_node;
+        state.dnd.autoexpand_node = candidate;
         (start_scroll, stop_scroll, changed, candidate.is_some())
     };
 
@@ -493,10 +527,10 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        if state.autoscroll_dir == 0 {
+        if state.dnd.autoscroll_dir == 0 {
             return;
         }
-        let cmd = if state.autoscroll_dir < 0 {
+        let cmd = if state.dnd.autoscroll_dir < 0 {
             SB_LINEUP.0 as u32
         } else {
             SB_LINEDOWN.0 as u32
@@ -506,15 +540,15 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
         // 可能なときだけ。不可の余白でスクロール中にハイライト・展開が起きるのを防ぐ）。スクロール中は
         // カーソル直下の行が毎ティック変わるため、対象が変わったら自動展開タイマーを張り直して、
         // カーソルから外れた古い行を展開してしまうのを防ぐ。
-        let pt = state.drag_over_pt;
-        let candidate = if state.drag_over_droppable {
-            state.drop_highlight = compute_drop_highlight(state, pt.x, pt.y);
+        let pt = state.dnd.drag_over_pt;
+        let candidate = if state.dnd.drag_over_droppable {
+            state.dnd.drop_highlight = compute_drop_highlight(state, pt.x, pt.y);
             autoexpand_candidate(state, pt.x, pt.y)
         } else {
             None
         };
-        let changed = candidate != state.autoexpand_node;
-        state.autoexpand_node = candidate;
+        let changed = candidate != state.dnd.autoexpand_node;
+        state.dnd.autoexpand_node = candidate;
         (changed, candidate.is_some())
     };
     unsafe {
@@ -540,7 +574,7 @@ pub(super) fn on_autoexpand_tick(hwnd: HWND) {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        let Some(index) = state.autoexpand_node.take() else {
+        let Some(index) = state.dnd.autoexpand_node.take() else {
             return;
         };
         let still = state
