@@ -102,9 +102,7 @@ impl KeyboardHandler {
 
         // 2. Enter / Backspace / Tab / Esc。Omnibar 各モード連携・終了確認・D&D 中止といった
         //    フォーカス文脈カスケードのため、固定 chord→command の束縛テーブルには載せず特殊段で扱う。
-        if let Some(res) =
-            Self::handle_navigation(state, window, ctx.vkey, ctx.ctrl_pressed)
-        {
+        if let Some(res) = Self::handle_navigation(state, window, ctx.vkey, ctx.ctrl_pressed) {
             return res;
         }
 

@@ -133,7 +133,11 @@ const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_3), Scope::Any, menu::IDM_VIEW_TREE),
     b(Chord::plain(KEY_4), Scope::Any, menu::IDM_OMNIBAR_EDIT),
     // ナビゲーション。
-    b(Chord::plain(VK_END.0), Scope::Any, menu::IDM_NAV_END_RESERVED),
+    b(
+        Chord::plain(VK_END.0),
+        Scope::Any,
+        menu::IDM_NAV_END_RESERVED,
+    ),
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
     b(
         Chord::shift(KEY_L),
@@ -147,7 +151,11 @@ const BINDINGS: &[Binding] = &[
     b(Chord::ctrl(VK_PRIOR.0), Scope::Any, menu::IDM_TAB_PREV),
     b(Chord::ctrl(VK_NEXT.0), Scope::Any, menu::IDM_TAB_NEXT),
     // ===== リストフォーカス専用（List）=====
-    b(Chord::plain(VK_SPACE.0), Scope::List, menu::IDM_SELECT_TOGGLE),
+    b(
+        Chord::plain(VK_SPACE.0),
+        Scope::List,
+        menu::IDM_SELECT_TOGGLE,
+    ),
     b(
         Chord::plain(VK_HOME.0),
         Scope::List,
@@ -218,7 +226,9 @@ pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
 ///
 /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
 pub fn intercept_in_view(vkey: u16) -> bool {
-    BINDINGS.iter().any(|b| b.chord.key == vkey && !b.chord.ctrl)
+    BINDINGS
+        .iter()
+        .any(|b| b.chord.key == vkey && !b.chord.ctrl)
 }
 
 #[cfg(test)]
@@ -311,7 +321,10 @@ mod tests {
                 command_for(Chord::shift(KEY_L), scope),
                 Some(menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG)
             );
-            assert_eq!(command_for(Chord::plain(KEY_L), scope), Some(menu::IDM_NAV_GOTO));
+            assert_eq!(
+                command_for(Chord::plain(KEY_L), scope),
+                Some(menu::IDM_NAV_GOTO)
+            );
         }
     }
 
@@ -330,8 +343,22 @@ mod tests {
     fn intercept_covers_command_keys_but_not_ctrl_tab_ops() {
         // 非 Ctrl 束縛のあるキーは横取り対象。
         for key in [
-            KEY_K, KEY_D, KEY_C, KEY_A, KEY_I, KEY_E, KEY_Q, KEY_CARET, KEY_Z, KEY_L, KEY_BACKSLASH,
-            KEY_1, VK_SPACE.0, VK_HOME.0, VK_END.0, VK_DELETE.0,
+            KEY_K,
+            KEY_D,
+            KEY_C,
+            KEY_A,
+            KEY_I,
+            KEY_E,
+            KEY_Q,
+            KEY_CARET,
+            KEY_Z,
+            KEY_L,
+            KEY_BACKSLASH,
+            KEY_1,
+            VK_SPACE.0,
+            VK_HOME.0,
+            VK_END.0,
+            VK_DELETE.0,
         ] {
             assert!(intercept_in_view(key), "key {key:#x} should be intercepted");
         }

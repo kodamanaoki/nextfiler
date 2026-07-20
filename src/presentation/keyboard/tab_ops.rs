@@ -136,7 +136,8 @@ pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
             lv.set_visible(true);
             // Restore focus to the new active list view
             unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(lv.get_handle()));
+                let _ =
+                    windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(lv.get_handle()));
             }
         }
 

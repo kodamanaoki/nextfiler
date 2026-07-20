@@ -501,10 +501,7 @@ impl KeyboardHandler {
 
     /// `\`（[`menu::IDM_NAV_ROOT`](crate::presentation::components::menu::IDM_NAV_ROOT)）:
     /// カレントドライブのルートへ移動する（#878、`WM_COMMAND` 経路から呼ぶ）。
-    pub(crate) fn navigate_to_drive_root(
-        state: &mut WindowState,
-        window: HWND,
-    ) -> Option<LRESULT> {
+    pub(crate) fn navigate_to_drive_root(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
         let active_idx = state.ui.pane_manager.active_pane_index;
         let current_path = state.ui.pane_manager.panes[active_idx]
             .active_tab()
