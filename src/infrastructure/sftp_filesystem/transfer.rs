@@ -8,7 +8,7 @@
 use crate::domain::connection_provider::SessionLease;
 use crate::infrastructure::sftp_filesystem::session::SftpSession;
 use russh_sftp::client::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -101,7 +101,11 @@ impl Write for SftpWriter {
         if self.is_cancelled() {
             // I/O 失敗扱い: 中途の（壊れた）セッションをプールへ返さない。
             self.lease.poison();
-            return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
+            // `ErrorKind::Interrupted` は使わない: `Write::write_all` はそれを「再試行せよ」の
+            // 合図として扱い、キャンセルが立ったままだと無限ループする。中断は再試行されない
+            // 種別（`Other`）で返す。切断系（ConnectionReset 等）も避け、プールの自動再接続を
+            // 誤って誘発しない。
+            return Err(io::Error::other("upload cancelled"));
         }
         match self.runtime.block_on(self.file.write(buf)) {
             Ok(n) => {
