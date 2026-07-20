@@ -598,6 +598,20 @@ mod tests {
     }
 
     #[test]
+    fn no_default_binding_is_reserved() {
+        // 最重要不変条件（#41）: 既定表のどの chord も予約キーに該当してはならない。
+        // 該当すると merge が起動時にその既定束縛を自己排除し、既定キーが機能喪失する。
+        // is_reserved に条件を足した場合・既定表にキーを足した場合の衝突をここで機械的に防ぐ。
+        for bnd in BINDINGS {
+            assert!(
+                !parse::is_reserved(bnd.chord),
+                "既定束縛 {:?} が予約キーに該当している",
+                bnd.chord
+            );
+        }
+    }
+
+    #[test]
     fn no_key_has_both_scoped_and_any_for_same_chord() {
         // command_for の一意性保証: 同一 chord に scope 専用と Any が同居しない。
         for bs in BINDINGS {
