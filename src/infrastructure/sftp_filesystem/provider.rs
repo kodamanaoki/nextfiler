@@ -45,10 +45,22 @@ pub struct SftpProvider {
 impl SftpProvider {
     /// 共有ランタイムと known_hosts ストアからプロバイダーを構築する。
     pub fn new(runtime: Arc<Runtime>, known_hosts: Arc<KnownHostsStore>) -> Self {
+        // キープアライブで無応答サーバーを検知する。接続確立（TCP＋ハンドシェイク）は
+        // `establish` の `tokio::time::timeout` で、SFTP リクエスト（列挙・stat・read 等）は
+        // russh-sftp 既定の 10 秒リクエストタイムアウトで、それぞれ上限化される。一方、
+        // その間の **SSH トランス層**（認証・チャネル確立・サブシステム要求）には既定で上限が
+        // 無いため、`keepalive_interval` ごとに ping し `keepalive_max` 回連続無応答で接続を
+        // エラーにして、無応答サーバーでの無限ハングを防ぐ。`inactivity_timeout` は使わない
+        // （アイドルのプール接続を切らないため。健全な相手はキープアライブに応答して生存する）。
+        let config = client::Config {
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 3,
+            ..Default::default()
+        };
         Self {
             runtime,
             known_hosts,
-            config: Arc::new(client::Config::default()),
+            config: Arc::new(config),
         }
     }
 
