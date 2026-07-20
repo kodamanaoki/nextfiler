@@ -1,4 +1,5 @@
-use crate::domain::auth::ServiceType;
+use crate::domain::auth::{AuthConfig, ServiceType};
+use crate::domain::config::AppConfig;
 use crate::domain::error::AppError;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -74,6 +75,112 @@ fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
         ServiceType::GoogleDrive => cloud_fs.set_google_drive(None),
         ServiceType::Dropbox => cloud_fs.set_dropbox(None),
         ServiceType::Box => cloud_fs.set_box_storage(None),
+    }
+}
+
+/// Bring-your-own-credentials 方式のクラウドサービス（Google Drive / Box）1 件の記述子。
+///
+/// これらは公式 secret を同梱せず、ユーザー登録の `client_id`（config.toml）と
+/// `client_secret`（DPAPI ストア）を実行中に差し替えられる。設定変更時、両ソースから
+/// 資格情報を読み直して実行中の [`AuthService`](crate::application::auth_service::AuthService)
+/// へ反映する処理（[`apply_byo_credentials`]）が、サービスごとの差分をここから引く（#792。
+/// GD/Box でほぼ同一だった約 40 行 × 2 をサービス記述子駆動の 1 本へ集約）。
+struct ByoCredentialsSpec {
+    /// 認証サービス種別。`AuthService` 取得・タイマー ID・ログ表示名・FS クリアの引き先。
+    service: ServiceType,
+    /// `AppConfig` から `client_id` を取り出す（未設定は `None`）。
+    client_id_from_config: fn(&AppConfig) -> Option<String>,
+    /// DPAPI シークレットストアの `client_secret` キー。
+    secret_key: &'static str,
+    /// `(client_id, client_secret)` から `AuthConfig` を生成する。
+    make_config: fn(Option<String>, Option<String>) -> AuthConfig,
+    /// 資格情報変更時にステータスバー part3 をクリアするか。Google Drive のみ接続状態を
+    /// part3 に表示するため、その残存表示を消す（`handle_gd_logout` と挙動を一致させる）。
+    clears_status_part3: bool,
+}
+
+/// BYO 資格情報サービスの定義列（Google Drive → Box。[`on_settings_changed`] の反映順）。
+fn byo_credentials_specs() -> [ByoCredentialsSpec; 2] {
+    use crate::infrastructure::auth::dpapi_secret_store::{
+        SECRET_KEY_BOX_CLIENT_SECRET, SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
+    };
+    [
+        ByoCredentialsSpec {
+            service: ServiceType::GoogleDrive,
+            client_id_from_config: |c| c.google_drive.as_ref().and_then(|g| g.client_id.clone()),
+            secret_key: SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
+            make_config: AuthConfig::for_google_drive,
+            clears_status_part3: true,
+        },
+        ByoCredentialsSpec {
+            service: ServiceType::Box,
+            client_id_from_config: |c| c.box_storage.as_ref().and_then(|b| b.client_id.clone()),
+            secret_key: SECRET_KEY_BOX_CLIENT_SECRET,
+            make_config: AuthConfig::for_box,
+            clears_status_part3: false,
+        },
+    ]
+}
+
+/// BYO 資格情報サービス 1 件について、config.toml の `client_id` と DPAPI ストアの
+/// `client_secret` を読み直し、実行中の `AuthService` の設定を差し替える（再起動不要）。
+///
+/// 資格情報が実際に変わった場合のみ、旧 OAuth client に紐づくセッション一式（保存トークン /
+/// refresh token・更新タイマー・クラウド FS ハンドル）を破棄して再ログインを促す。旧トークンは
+/// 旧 client に紐づくため、別 client へ変更するとそのままでは操作や期限切れ後の refresh が失敗する。
+///
+/// # Safety
+/// Win32 `KillTimer` を呼ぶため unsafe。
+unsafe fn apply_byo_credentials(
+    hwnd: HWND,
+    state: &mut WindowState,
+    config: &AppConfig,
+    spec: &ByoCredentialsSpec,
+) {
+    let Some(auth) = state.services.auth_services.get(spec.service) else {
+        return;
+    };
+    let client_id = (spec.client_id_from_config)(config);
+    let secret = crate::infrastructure::auth::dpapi_secret_store::DpapiSecretStore::with_key(
+        spec.secret_key,
+    )
+    .load()
+    .unwrap_or(None);
+    let new_config = (spec.make_config)(client_id, secret);
+
+    // 資格情報が実際に変わったかを差し替え前に判定する。
+    let (old_id, old_secret) = auth.current_credentials();
+    let credentials_changed =
+        old_id != new_config.client_id || old_secret != new_config.client_secret;
+
+    auth.update_config(new_config);
+
+    if credentials_changed {
+        // 旧 credentials に紐づくセッション一式を破棄して再ログインを促す
+        // （handle_gd_logout / handle_box_logout と同等のクリーンアップ）。
+        if let Err(e) = auth.logout() {
+            log::error!(
+                "{} logout on credentials change failed: {e}",
+                service_log_label(spec.service)
+            );
+        }
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(hwnd),
+                service_refresh_timer_id(spec.service),
+            )
+        };
+        if spec.clears_status_part3
+            && let Some(sb) = &state.ui.ui_components.status_bar
+        {
+            sb.set_part_text(3, "");
+        }
+        clear_service_fs(state, spec.service);
+        StatusUiController::update_status_bar(state);
+        log::info!(
+            "{} credentials changed; cleared session and stale token",
+            service_log_label(spec.service)
+        );
     }
 }
 
@@ -813,85 +920,12 @@ pub unsafe fn handle(
             }
         }
 
-        // Google Drive 認証情報（BYO）の即時反映。
-        // client_id は config.toml、client_secret は DPAPI ストアから読み直し、
-        // 実行中の AuthService の設定を差し替える（再起動不要）。
-        if let Some(gd_auth) = state.services.auth_services.get(ServiceType::GoogleDrive) {
-            let client_id = config
-                .google_drive
-                .as_ref()
-                .and_then(|c| c.client_id.clone());
-            let secret = crate::infrastructure::auth::dpapi_secret_store::DpapiSecretStore::with_key(
-                crate::infrastructure::auth::dpapi_secret_store::SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
-            )
-            .load()
-            .unwrap_or(None);
-            let new_config = crate::domain::auth::AuthConfig::for_google_drive(client_id, secret);
-
-            // 資格情報が実際に変わったかを差し替え前に判定する。
-            // 保存済みトークン / refresh token は旧 OAuth client に紐づくため、別 client に
-            // 変更した場合は旧トークンのままだと Drive 操作や期限切れ後の refresh が失敗する。
-            let (old_id, old_secret) = gd_auth.current_credentials();
-            let credentials_changed =
-                old_id != new_config.client_id || old_secret != new_config.client_secret;
-
-            gd_auth.update_config(new_config);
-
-            if credentials_changed {
-                // 旧 credentials に紐づくセッション一式を破棄して再ログインを促す
-                // （handle_gd_logout と同等のクリーンアップ）。
-                if let Err(e) = gd_auth.logout() {
-                    log::error!("Google Drive logout on credentials change failed: {e}");
-                }
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                        Some(hwnd),
-                        crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
-                    )
-                };
-                if let Some(sb) = &state.ui.ui_components.status_bar {
-                    sb.set_part_text(3, "");
-                }
-                state.services.cloud_fs.set_google_drive(None);
-                StatusUiController::update_status_bar(state);
-                log::info!("Google Drive credentials changed; cleared session and stale token");
-            }
-        }
-
-        // Box も同様に実行中の AuthService の設定を差し替える（再起動不要）。
-        if let Some(box_auth) = state.services.auth_services.get(ServiceType::Box) {
-            let client_id = config
-                .box_storage
-                .as_ref()
-                .and_then(|c| c.client_id.clone());
-            let secret =
-                crate::infrastructure::auth::dpapi_secret_store::DpapiSecretStore::with_key(
-                    crate::infrastructure::auth::dpapi_secret_store::SECRET_KEY_BOX_CLIENT_SECRET,
-                )
-                .load()
-                .unwrap_or(None);
-            let new_config = crate::domain::auth::AuthConfig::for_box(client_id, secret);
-
-            let (old_id, old_secret) = box_auth.current_credentials();
-            let credentials_changed =
-                old_id != new_config.client_id || old_secret != new_config.client_secret;
-
-            box_auth.update_config(new_config);
-
-            if credentials_changed {
-                if let Err(e) = box_auth.logout() {
-                    log::error!("Box logout on credentials change failed: {e}");
-                }
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                        Some(hwnd),
-                        crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
-                    )
-                };
-                state.services.cloud_fs.set_box_storage(None);
-                StatusUiController::update_status_bar(state);
-                log::info!("Box credentials changed; cleared session and stale token");
-            }
+        // Google Drive / Box の BYO 資格情報の即時反映。config.toml の client_id と DPAPI ストアの
+        // client_secret を読み直し、実行中の AuthService を差し替える（再起動不要）。資格情報が実際に
+        // 変わった場合のみ、旧 client に紐づくセッション・タイマー・古いトークンを破棄して再ログインを
+        // 促す（#792。GD/Box でほぼ同一だった約 40 行 × 2 をサービス記述子駆動の 1 本へ集約）。
+        for spec in byo_credentials_specs().iter() {
+            unsafe { apply_byo_credentials(hwnd, state, &config, spec) };
         }
 
         // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。
