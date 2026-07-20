@@ -35,6 +35,7 @@ pub mod rest_cloud_filesystem;
 pub mod search_filesystem;
 pub mod section_root_filesystem;
 pub mod sevenz_provider;
+pub mod sftp_filesystem;
 pub mod sharepoint_filesystem;
 pub mod sharepoint_root_filesystem;
 pub mod shell_filesystem;

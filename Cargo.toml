@@ -91,6 +91,14 @@ delharc = { version = "0.6.1", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"
 toml_edit = "0.25.12"
+# SFTP（#539）。既定の aws-lc-rs（C 依存）を避け、既存の rustls と同じ ring を
+# crypto backend に選ぶ（純 Rust 寄りで新規 C ツールチェーン依存を増やさない）。
+russh = { version = "0.62.2", default-features = false, features = [
+    "ring",
+    "flate2",
+    "rsa",
+] }
+russh-sftp = "2.3.0"
 
 [features]
 file-viewer = []
