@@ -2473,6 +2473,7 @@ mod tests {
             level: 0,
             expandable: false,
             expanded: false,
+            ..Default::default()
         };
         assert_eq!(cell_text(Column::Name, &roles), "a.txt");
         assert_eq!(cell_text(Column::Size, &roles), "1,234");

@@ -269,6 +269,7 @@ mod tests {
                 level: 0,
                 expandable: false,
                 expanded: false,
+                ..Default::default()
             })
         }
         fn sort_role(&self) -> SortRole {

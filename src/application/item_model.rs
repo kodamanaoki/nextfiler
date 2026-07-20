@@ -57,10 +57,42 @@ impl SortRole {
     }
 }
 
+/// 行に重ねるオーバーレイ/バッジ 1 個の描画記述子（#887 拡張基盤）。
+///
+/// application 層に置き、Win32/GDI へ依存しない純粋な記述子とする。ビュー（renderer）が
+/// [`kind`](Self::kind) と [`corner`](Self::corner) を解釈してアイコン枠の隅へ描く。
+/// 状態オーバーレイ（#479）・フォルダ比較マーク（#861）は、[`RowDecorator`] 実装が
+/// このリストを [`ItemRoles::overlays`] へ積むだけで表示できる。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RowOverlay {
+    /// 何を描くか。
+    pub kind: OverlayKind,
+    /// アイコン枠のどの隅へ置くか。
+    pub corner: OverlayCorner,
+}
+
+/// [`RowOverlay`] の描画種別（#887）。まずは単色ドットのみ。新しい見た目（グリフ等）を足すときは
+/// バリアントを追加し、renderer 側の描画 match に 1 アームを加えるだけでよい。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OverlayKind {
+    /// 単色の丸バッジ。色は `0x00BB_GGRR`（Win32 `COLORREF` の生値）。フォルダ比較マーク
+    /// （#861: 同一/差分/片側のみ）や汎用の状態マーク（#479）に使える。
+    Dot { color: u32 },
+}
+
+/// [`RowOverlay`] を置くアイコン枠の隅（#887）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OverlayCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 /// 1 アイテムの表示ロール一式。ビューはこれを受け取って 1 行（または 1 ノード）を描画する。
 ///
 /// 文字列フィールドはロケール依存の整形済みテキスト（`crate::fl!` 経由）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ItemRoles {
     /// 表示名（`FileItem.name`）。
     pub name: String,
@@ -85,6 +117,26 @@ pub struct ItemRoles {
     pub expandable: bool,
     /// 現在展開されているか（ツリー表示時のみ意味を持つ）。
     pub expanded: bool,
+    /// 行テキスト色の上書き（#887 拡張基盤）。`None` は既定パレット（`palette.text`）。色は
+    /// `0x00BB_GGRR`（Win32 `COLORREF` の生値）。拡張子別色分け（#865）等の [`RowDecorator`] が
+    /// ここへ色を入れると、List/Grid 双方の renderer がその色でラベルを描く。
+    pub text_color: Option<u32>,
+    /// 行に重ねるオーバーレイ/バッジのリスト（#887 拡張基盤）。既定は空。状態オーバーレイ（#479）・
+    /// フォルダ比較マーク（#861）等の [`RowDecorator`] が記述子を積むと renderer が隅へ描く。
+    pub overlays: Vec<RowOverlay>,
+}
+
+/// 行の描画属性（テキスト色・オーバーレイ）を後付けで解決する拡張点（#887）。
+///
+/// 列挙結果から作った基本 [`ItemRoles`] に対し、拡張子・状態・比較結果などデータソースが
+/// 列挙とは別軸にある装飾を上書きするための seam。拡張子別色分け（#865）・状態オーバーレイ
+/// （#479）・フォルダ比較マーク（#861）は、この trait を 1 つ実装して
+/// [`FileItemModel::set_decorator`] で差し込むだけで List/Grid の描画へ反映される。
+/// 既定（デコレータ未設定）では [`ItemRoles`] は無装飾のまま＝現行描画と完全一致する。
+pub trait RowDecorator: Send + Sync {
+    /// `item` に対応する `roles` の `text_color` / `overlays` を必要に応じて埋める。
+    /// 何もしなければ既定の描画（単色・オーバーレイ無し）になる。
+    fn decorate(&self, item: &FileItem, roles: &mut ItemRoles);
 }
 
 /// ビューに供給するデータソースの抽象。
@@ -376,6 +428,10 @@ pub struct FileItemModel {
     /// `data()` が「場所」列テキスト（`base` 基準の相対フォルダーパス）を計算する。通常の
     /// ディレクトリ一覧では `None`（場所列なし）。
     location_base: Option<PathBuf>,
+    /// 行の描画属性（色・オーバーレイ）を後付けで解決するデコレータ（#887 拡張基盤）。`None`
+    /// （既定）では無装飾＝現行描画と完全一致。拡張子別色分け（#865）・状態オーバーレイ（#479）・
+    /// フォルダ比較マーク（#861）はここへ実装を差し込むだけで List/Grid の描画に載る。
+    decorator: Option<Arc<dyn RowDecorator>>,
 }
 
 impl FileItemModel {
@@ -402,7 +458,16 @@ impl FileItemModel {
             filter: None,
             view: None,
             location_base,
+            decorator: None,
         }
+    }
+
+    /// 行の描画属性デコレータ（#887）を差し込む。以後 `data()` が返す [`ItemRoles`] は、基本ロールを
+    /// 組んだ後に [`RowDecorator::decorate`] を 1 回通す。拡張子別色分け（#865）・状態オーバーレイ
+    /// （#479）・フォルダ比較マーク（#861）はこのメソッドで装飾器を渡すだけで反映される。
+    /// `None` を渡すと無装飾（現行描画）へ戻す。
+    pub fn set_decorator(&mut self, decorator: Option<Arc<dyn RowDecorator>>) {
+        self.decorator = decorator;
     }
 
     /// `order` が現在の `self.sort` で [`key_cmp`] 昇順に整列しているか（不変条件の検証用）。
@@ -618,15 +683,20 @@ impl FileItemModel {
         self.replace_and_reposition(old_name, new_item)
     }
 
-    /// 1 アイテムの表示ロールを整形する。
+    /// 1 アイテムの表示ロールを整形する。デコレータ（#887）が設定されていれば、基本ロールを
+    /// 組んだ後に 1 回通して色・オーバーレイを解決する。未設定なら無装飾のまま返す。
     fn roles_for(&self, item: &FileItem, src_idx: usize) -> ItemRoles {
-        file_item_roles(
+        let mut roles = file_item_roles(
             item,
             0,
             item.file_type.is_dir(),
             self.expanded.contains(&src_idx),
             self.location_base.as_deref(),
-        )
+        );
+        if let Some(decorator) = &self.decorator {
+            decorator.decorate(item, &mut roles);
+        }
+        roles
     }
 }
 
@@ -716,6 +786,9 @@ pub fn file_item_roles(
         level,
         expandable,
         expanded,
+        // 基本ロールは無装飾。色・オーバーレイは（設定されていれば）`RowDecorator` が上書きする（#887）。
+        text_color: None,
+        overlays: Vec::new(),
     }
 }
 
@@ -957,6 +1030,56 @@ mod tests {
         assert!(roles.expandable);
         assert_eq!(roles.level, 0);
         assert!(!roles.expanded);
+    }
+
+    #[test]
+    fn roles_are_undecorated_by_default() {
+        // #887: デコレータ未設定なら text_color/overlays は既定（None/空）＝現行描画と一致。
+        let model = FileItemModel::new(vec![item("a.txt", FileType::File, 0, 0)]);
+        let roles = model.data(0).unwrap();
+        assert_eq!(roles.text_color, None);
+        assert!(roles.overlays.is_empty());
+    }
+
+    #[test]
+    fn decorator_injects_color_and_overlays() {
+        // #887: RowDecorator を 1 つ差すだけで data() の返す ItemRoles に色・オーバーレイが載る。
+        // #865(拡張子別色)/#479(状態オーバーレイ)/#861(比較マーク)の受け皿となる seam の検証。
+        struct ExtColor;
+        impl RowDecorator for ExtColor {
+            fn decorate(&self, item: &FileItem, roles: &mut ItemRoles) {
+                if item.path.extension().is_some_and(|e| e == "txt") {
+                    roles.text_color = Some(0x0000_00FF); // 赤
+                    roles.overlays.push(RowOverlay {
+                        kind: OverlayKind::Dot { color: 0x0000_FF00 },
+                        corner: OverlayCorner::BottomRight,
+                    });
+                }
+            }
+        }
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("b.bin", FileType::File, 0, 0),
+        ]);
+        model.set_decorator(Some(Arc::new(ExtColor)));
+        // a.txt は装飾される。
+        let a = model.data(0).unwrap();
+        assert_eq!(a.text_color, Some(0x0000_00FF));
+        assert_eq!(a.overlays.len(), 1);
+        assert_eq!(
+            a.overlays[0],
+            RowOverlay {
+                kind: OverlayKind::Dot { color: 0x0000_FF00 },
+                corner: OverlayCorner::BottomRight,
+            }
+        );
+        // b.bin は対象外＝無装飾のまま。
+        let b = model.data(1).unwrap();
+        assert_eq!(b.text_color, None);
+        assert!(b.overlays.is_empty());
+        // デコレータを外すと無装飾へ戻る。
+        model.set_decorator(None);
+        assert_eq!(model.data(0).unwrap().text_color, None);
     }
 
     #[test]

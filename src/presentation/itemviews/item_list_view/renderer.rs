@@ -55,6 +55,62 @@ fn draw_drop_highlight(
     }
 }
 
+/// 行オーバーレイ/バッジ（#887）をアイコン枠 `(ix, iy, iw, ih)` の隅へ描く。List/Grid 共通。
+///
+/// `overlays` が空（既定）なら即 return し、現行描画と完全に一致する。状態オーバーレイ（#479）・
+/// フォルダ比較マーク（#861）は [`RowDecorator`](crate::application::item_model::RowDecorator) が
+/// この描画リストを [`ItemRoles::overlays`](crate::application::item_model::ItemRoles::overlays) へ
+/// 積むだけで表示される。新しい見た目を足すときは [`OverlayKind`] にバリアントを追加し、下の
+/// `match` に 1 アームを加える。
+#[allow(clippy::too_many_arguments)]
+fn draw_overlays(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    overlays: &[crate::application::item_model::RowOverlay],
+    ix: i32,
+    iy: i32,
+    iw: i32,
+    ih: i32,
+    dpi: u32,
+) {
+    use crate::application::item_model::{OverlayCorner, OverlayKind};
+    if overlays.is_empty() {
+        return;
+    }
+    // バッジ径は 96dpi 基準 9px を DPI スケール。アイコン枠が小さくても最低 4px は確保する。
+    let diameter = (9 * dpi as i32 / 96).max(4);
+    for ov in overlays {
+        // 隅にバッジ中心を置き、アイコン端へわずかに食い込ませる（Explorer のオーバーレイ流儀）。
+        let (cx, cy) = match ov.corner {
+            OverlayCorner::TopLeft => (ix, iy),
+            OverlayCorner::TopRight => (ix + iw, iy),
+            OverlayCorner::BottomLeft => (ix, iy + ih),
+            OverlayCorner::BottomRight => (ix + iw, iy + ih),
+        };
+        let left = cx - diameter / 2;
+        let top = cy - diameter / 2;
+        match ov.kind {
+            OverlayKind::Dot { color } => unsafe {
+                let brush = CreateSolidBrush(COLORREF(color));
+                let old_brush = SelectObject(hdc, brush.into());
+                // 視認性のため 1px の縁取り（背景に紛れないよう）。太さ 1・白の縁。
+                let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF_FFFF));
+                let old_pen = SelectObject(hdc, pen.into());
+                let _ = windows::Win32::Graphics::Gdi::Ellipse(
+                    hdc,
+                    left,
+                    top,
+                    left + diameter,
+                    top + diameter,
+                );
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_brush);
+                let _ = DeleteObject(pen.into());
+                let _ = DeleteObject(brush.into());
+            },
+        }
+    }
+}
+
 /// 2px 幅の枠を `color` で描く（`FrameRect` を内側へ 2 重に）。
 fn draw_frame(hdc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, color: COLORREF) {
     unsafe {
@@ -414,7 +470,12 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             let row_y = row_rect.y;
             let row_h = row_rect.height;
 
-            SetTextColor(hdc, state.palette.text);
+            // 行テキスト色: デコレータ（#887）が `text_color` を上書きしていればそれを、
+            // 無ければ既定パレットを使う。行内の全列に効く。
+            SetTextColor(
+                hdc,
+                roles.text_color.map(COLORREF).unwrap_or(state.palette.text),
+            );
 
             let mut x = 0;
             for spec in &state.metrics.columns {
@@ -460,6 +521,8 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         );
                         let _ = DestroyIcon(icon);
                     }
+                    // 行オーバーレイ/バッジ（#887）をアイコン枠の隅へ描く。既定は空＝現行描画。
+                    draw_overlays(hdc, &roles.overlays, icon_x, icon_y, icon_w, icon_h, state.dpi);
                     let text_left = icon_x + icon_w + CELL_PADDING;
                     let cell = RECT {
                         left: text_left,
@@ -624,6 +687,9 @@ fn draw_grid_cell(
         draw_grid_placeholder_icon(hdc, state, index, roles, box_x, box_y, thumb);
     }
 
+    // 行オーバーレイ/バッジ（#887）をサムネイル/アイコン枠の隅へ描く。既定は空＝現行描画。
+    draw_overlays(hdc, &roles.overlays, box_x, box_y, thumb, thumb, state.dpi);
+
     // ファイル名ラベル（セル下部・中央寄せ・2 行折り返し・末尾省略）。
     let label_rect = RECT {
         left: cell.x + pad,
@@ -632,7 +698,11 @@ fn draw_grid_cell(
         bottom: box_y + thumb + gap + label_h,
     };
     unsafe {
-        SetTextColor(hdc, state.palette.text);
+        // ラベル色: デコレータ（#887）の `text_color` があればそれを、無ければ既定パレット。
+        SetTextColor(
+            hdc,
+            roles.text_color.map(COLORREF).unwrap_or(state.palette.text),
+        );
         let mut buf: Vec<u16> = roles.name.encode_utf16().collect();
         let mut r = label_rect;
         DrawTextW(
