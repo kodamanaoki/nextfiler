@@ -222,8 +222,11 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         new_name: &str,
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
-        self.pool
-            .with_session(|s| self.pool.provider().copy_one(s, src, dest_dir, Some(new_name)))
+        self.pool.with_session(|s| {
+            self.pool
+                .provider()
+                .copy_one(s, src, dest_dir, Some(new_name))
+        })
     }
 
     fn update_timestamps(
@@ -350,11 +353,16 @@ mod tests {
         let fs = fs_with(remote.clone());
 
         {
-            let mut writer = fs.open_write(Path::new("/out.txt"), None, None, None).unwrap();
+            let mut writer = fs
+                .open_write(Path::new("/out.txt"), None, None, None)
+                .unwrap();
             writer.write_all(b"written").unwrap();
             writer.flush().unwrap();
         }
-        assert_eq!(remote.read_file("/out.txt").as_deref(), Some(&b"written"[..]));
+        assert_eq!(
+            remote.read_file("/out.txt").as_deref(),
+            Some(&b"written"[..])
+        );
     }
 
     #[test]
@@ -446,7 +454,10 @@ mod tests {
         )
         .unwrap();
         assert!(fs.exists(Path::new("/a.txt")), "コピー元は残る");
-        assert_eq!(remote.read_file("/dst/a.txt").as_deref(), Some(&b"data"[..]));
+        assert_eq!(
+            remote.read_file("/dst/a.txt").as_deref(),
+            Some(&b"data"[..])
+        );
     }
 
     #[test]

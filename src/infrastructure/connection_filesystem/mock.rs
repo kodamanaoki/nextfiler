@@ -199,7 +199,14 @@ impl ConnectionProvider for MockConnectionProvider {
                     Entry::Dir => (FileType::Directory, 0u64),
                     Entry::File(b) => (FileType::File, b.len() as u64),
                 };
-                items.push(FileItem::new(base_name(k), PathBuf::from(k), ft, size, None, 0));
+                items.push(FileItem::new(
+                    base_name(k),
+                    PathBuf::from(k),
+                    ft,
+                    size,
+                    None,
+                    0,
+                ));
             }
         }
         Ok(items)
@@ -279,7 +286,9 @@ impl ConnectionProvider for MockConnectionProvider {
     ) -> Result<(), AppError> {
         Self::check_alive(session)?;
         let sk = key(src);
-        let name = new_name.map(str::to_string).unwrap_or_else(|| base_name(&sk));
+        let name = new_name
+            .map(str::to_string)
+            .unwrap_or_else(|| base_name(&sk));
         let dk = join_key(&key(dest_parent), &name);
         let mut tree = self.remote.tree.lock().unwrap();
         let bytes = match tree.get(&sk) {

@@ -115,7 +115,11 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError>;
 
     /// ディレクトリを `path` に作成し、実パスを返す。
-    fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<std::path::PathBuf, AppError>;
+    fn create_dir(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+    ) -> Result<std::path::PathBuf, AppError>;
 
     /// 空ファイルを `parent` 配下に `base_name` で作成し、実パスを返す。
     fn create_file(
@@ -126,8 +130,12 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     ) -> Result<std::path::PathBuf, AppError>;
 
     /// `target` を同一ディレクトリ内で `new_name` へ改名する。
-    fn rename(&self, session: &Self::Session, target: &Path, new_name: &str)
-    -> Result<(), AppError>;
+    fn rename(
+        &self,
+        session: &Self::Session,
+        target: &Path,
+        new_name: &str,
+    ) -> Result<(), AppError>;
 
     /// 単一項目を削除する（ディレクトリ／ファイルの別は provider が判定する）。
     fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError>;

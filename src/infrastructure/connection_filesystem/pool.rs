@@ -190,7 +190,8 @@ mod tests {
     fn test_reconnects_once_on_fatal_disconnect() {
         let remote = MockRemote::with_dirs(&["/"]);
         let connects = remote.connect_count();
-        let pool = ConnectionPool::new(MockConnectionProvider::new(remote.clone()), profile(), None);
+        let pool =
+            ConnectionPool::new(MockConnectionProvider::new(remote.clone()), profile(), None);
         // 1 回目の操作で接続を確立。
         pool.with_session(|s| pool.provider().stat(s, Path::new("/")))
             .unwrap();
