@@ -213,8 +213,12 @@ impl<T: TlsStream> Drop for FtpWriter<T> {
     fn drop(&mut self) {
         if !self.finalized {
             // flush されずに drop された（保険）。finalize を試みる。失敗すれば finalize が
-            // poison する。成功すればセッションは健全のままプールへ返る。
-            let _ = self.finalize();
+            // poison する。成功すればセッションは健全のままプールへ返る。Drop からはエラーを
+            // 伝播できないため、少なくともログに残して観測性を確保する（通常は共通層が flush
+            // 済みでここは no-op）。
+            if let Err(e) = self.finalize() {
+                log::warn!("FTP upload finalize on drop failed: {e}");
+            }
         }
     }
 }
