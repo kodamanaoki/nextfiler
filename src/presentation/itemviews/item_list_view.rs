@@ -22,9 +22,10 @@ use crate::presentation::components::specs::{
 };
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::icon_helper;
+use crate::presentation::itemviews::columns::{self, ColumnId};
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{
-    Column, ColumnSpec, GridMetrics, LayoutMetrics, LayoutMode, Layouter, Rect,
+    ColumnSpec, GridMetrics, LayoutMetrics, LayoutMode, Layouter, Rect,
 };
 use crate::presentation::itemviews::selection_manager::SelectionManager;
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
@@ -112,17 +113,16 @@ const CUSTOM_ICON_BASE: i32 = 1 << 24;
 const MK_CONTROL_BIT: usize = 0x0008;
 const MK_SHIFT_BIT: usize = 0x0004;
 
-const COL_NAME_WIDTH: i32 = 240;
-const COL_SIZE_WIDTH: i32 = 100;
-const COL_TYPE_WIDTH: i32 = 120;
-const COL_MODIFIED_WIDTH: i32 = 152;
-/// 検索結果の「場所」列（#653）の幅（96 DPI 基準）。相対パスは名前より長くなりがちなため広め。
-const COL_LOCATION_WIDTH: i32 = 260;
+// 列の既定幅（96dpi 論理 px）は列レジストリ（[`columns::default_width`]）を単一の真実源とする
+// （#887: Column enum 撤廃で散在していた COL_*_WIDTH 定数を集約）。ここでは Name/Size/Type/Modified/
+// Location いずれも `columns::default_width(id)` で引く。
 
-/// details モードでユーザーがトグルできる基本列の**正準順**（#836）。列の表示/非表示を
-/// 切り替えても列位置がこの順で安定する（Explorer と同じ挙動）。Name は先頭・必須。
-/// 検索結果の「場所」列（#653）はこの集合とは別軸（自動増減）のため含めない。
-const BASE_COLUMNS: [Column; 4] = [Column::Name, Column::Size, Column::Type, Column::Modified];
+/// details モードでユーザーがトグルできる基本列の**正準順**（#836）を返す。列の表示/非表示を
+/// 切り替えても列位置がこの順で安定する（Explorer と同じ挙動）。Name は先頭・必須。検索結果の
+/// 「場所」列（#653）はこの集合とは別軸（自動増減）のため含めない。並び順は列レジストリが定義する。
+fn base_columns() -> Vec<ColumnId> {
+    columns::toggleable_columns().collect()
+}
 
 /// 列ヘッダー境界のドラッグ判定グリップ幅（片側・96 DPI 基準, #834）。列右端からこの距離以内に
 /// カーソルがあれば「境界を掴んだ」とみなしてリサイズを開始する（Explorer 相当の当たり判定）。
@@ -477,7 +477,7 @@ struct ViewState {
     /// 含む。検索結果の「場所」列（[`show_location`](Self::show_location)）はこの集合とは独立の
     /// 別軸（検索時に自動増減）で、ここには含めない。列順は常に正準順（Name→Size→Type→Modified）で
     /// 安定させるため、[`build_metrics`] が正準順で走査して取捨する。
-    visible_columns: Option<Vec<Column>>,
+    visible_columns: Option<Vec<ColumnId>>,
     /// ツリーモード固有の UI 状態（展開要求・選択差分通知・展開変化通知）。
     tree: TreeUiState,
     /// 内部/外部 D&D（#587/#588/#590）の進行状態（ドラッグ元・ドロップ先の両役割）。#838 の
@@ -554,7 +554,7 @@ struct ColumnState {
     /// 全経路（`build_metrics_for` の後）で `apply_width_overrides` が DPI 換算して適用するため、mode
     /// 切替や DPI 変更をまたいで維持される。ヘッダードラッグ確定・保存済み値の適用
     /// （`apply_saved_column_widths`）で更新する。
-    widths: HashMap<Column, i32>,
+    widths: HashMap<ColumnId, i32>,
     /// ヘッダー境界ドラッグによる列リサイズの進行状態。`WM_LBUTTONDOWN` が列右端のグリップで開始し
     /// （`SetCapture`）、`WM_MOUSEMOVE` で幅を追従、`WM_LBUTTONUP` で確定して `ILVN_COLUMN_RESIZED`
     /// を親へ通知する。`WM_CAPTURECHANGED` で中断（クリア）。
@@ -615,60 +615,48 @@ impl ViewState {
     }
 }
 
-/// 基本列（Name/Size/Type/Modified）1 列の `ColumnSpec`（スケール後幅）を作る（#836）。
-/// `Location` はここでは扱わない（呼び出し側が別途 append する）。
-fn base_column_spec(column: Column, dpi: u32) -> ColumnSpec {
-    let scale = |v: i32| v * dpi as i32 / 96;
-    let (width, right_aligned) = match column {
-        Column::Name => (COL_NAME_WIDTH, false),
-        Column::Size => (COL_SIZE_WIDTH, true),
-        Column::Type => (COL_TYPE_WIDTH, false),
-        Column::Modified => (COL_MODIFIED_WIDTH, false),
-        // 場所列は基本列ではないが、フォールバックとして扱えるようにしておく。
-        Column::Location => (COL_LOCATION_WIDTH, false),
-    };
+/// 任意の列  1 列の `ColumnSpec`（スケール後幅）を列レジストリ（#887）から作る。既定幅・右寄せは
+/// [`columns::column_def`] を単一の真実源とする。未知 ID はフォールバック既定幅で扱う。
+fn base_column_spec(column: ColumnId, dpi: u32) -> ColumnSpec {
     ColumnSpec {
         column,
-        width: scale(width),
-        right_aligned,
+        width: columns::default_width(column) * dpi as i32 / 96,
+        right_aligned: columns::right_aligned(column),
     }
 }
 
-/// 可視カラム集合を正準順・重複排除・Name 必須で正規化する（#836）。`None`（既定＝全列）は
-/// [`BASE_COLUMNS`] をそのまま返す。`Location` はユーザー可視カラム集合の対象外のため除外する。
-/// 結果は必ず先頭が `Name` で、正準順（Name→Size→Type→Modified）に並ぶ。
-fn normalize_visible_columns(visible: Option<&[Column]>) -> Vec<Column> {
+/// 可視カラム集合を正準順・重複排除・Name 必須で正規化する（#836）。`None`（既定＝全基本列）は
+/// レジストリのトグル可能列（[`base_columns`]）をそのまま返す。場所列（#653）はユーザー可視カラム
+/// 集合の対象外のため除外する。結果は必ず先頭が `Name` で、正準順（Name→Size→Type→Modified）に並ぶ。
+fn normalize_visible_columns(visible: Option<&[ColumnId]>) -> Vec<ColumnId> {
     let Some(set) = visible else {
-        return BASE_COLUMNS.to_vec();
+        return base_columns();
     };
-    // 正準順で走査し、集合に含まれる基本列だけを拾う（順序を安定させる）。Name は必須。
-    BASE_COLUMNS
+    // 正準順（レジストリ順）で走査し、集合に含まれる基本列だけを拾う。Name は必須。
+    base_columns()
         .into_iter()
-        .filter(|c| *c == Column::Name || set.contains(c))
+        .filter(|c| *c == columns::NAME || set.contains(c))
         .collect()
 }
 
 /// 指定 DPI に合わせた details 列定義を作る。`visible` はユーザーが選んだ基本列の可視集合
 /// （#836・`None` は全基本列）。`show_location` が真のとき、末尾に検索結果用の「場所」列
 /// （#653）を加える（可視集合とは独立の別軸）。
-fn build_metrics(dpi: u32, show_location: bool, visible: Option<&[Column]>) -> LayoutMetrics {
+fn build_metrics(dpi: u32, show_location: bool, visible: Option<&[ColumnId]>) -> LayoutMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
-    let mut columns: Vec<ColumnSpec> = normalize_visible_columns(visible)
+    let mut cols: Vec<ColumnSpec> = normalize_visible_columns(visible)
         .into_iter()
         .map(|c| base_column_spec(c, dpi))
         .collect();
     if show_location {
-        columns.push(ColumnSpec {
-            column: Column::Location,
-            width: scale(COL_LOCATION_WIDTH),
-            right_aligned: false,
-        });
+        // 場所列（#653）も列レジストリの定義（幅・右寄せ）から作る。
+        cols.push(base_column_spec(columns::LOCATION, dpi));
     }
     LayoutMetrics {
         row_height: scale(ROW_HEIGHT),
         header_height: scale(HEADER_HEIGHT),
         indent_per_level: scale(INDENT_PER_LEVEL),
-        columns,
+        columns: cols,
     }
 }
 
@@ -680,11 +668,7 @@ fn build_tree_metrics(dpi: u32) -> LayoutMetrics {
         row_height: scale(ROW_HEIGHT),
         header_height: 0,
         indent_per_level: scale(INDENT_PER_LEVEL),
-        columns: vec![ColumnSpec {
-            column: Column::Name,
-            width: scale(COL_NAME_WIDTH),
-            right_aligned: false,
-        }],
+        columns: vec![base_column_spec(columns::NAME, dpi)],
     }
 }
 
@@ -717,7 +701,7 @@ fn build_metrics_for(
     mode: ViewMode,
     dpi: u32,
     show_location: bool,
-    visible: Option<&[Column]>,
+    visible: Option<&[ColumnId]>,
 ) -> LayoutMetrics {
     match mode {
         ViewMode::List => build_metrics(dpi, show_location, visible),
@@ -729,11 +713,11 @@ fn build_metrics_for(
 /// 列幅のユーザー上書き（#834）を、新しく作った列定義へ適用する。`overrides` は 96dpi 基準の
 /// 論理 px で、ここで現在の DPI へ換算する。上書きの無い列は既定幅のまま。列を作り直す全経路
 /// （`build_metrics_for` 直後）で呼び、mode 切替・DPI 変更をまたいで幅が維持されるようにする。
-fn apply_width_overrides(columns: &mut [ColumnSpec], overrides: &HashMap<Column, i32>, dpi: u32) {
+fn apply_width_overrides(specs: &mut [ColumnSpec], overrides: &HashMap<ColumnId, i32>, dpi: u32) {
     if overrides.is_empty() {
         return;
     }
-    for spec in columns.iter_mut() {
+    for spec in specs.iter_mut() {
         if let Some(&logical) = overrides.get(&spec.column) {
             spec.width = (logical.max(COL_MIN_WIDTH)) * dpi as i32 / 96;
         }
@@ -761,7 +745,7 @@ fn sync_tree_column_width(state: &mut ViewState) {
     let width = if state.client_width > 0 {
         state.client_width
     } else {
-        COL_NAME_WIDTH * state.dpi as i32 / 96
+        columns::default_width(columns::NAME) * state.dpi as i32 / 96
     };
     if let Some(col) = state.metrics.columns.first_mut() {
         col.width = width;
@@ -769,26 +753,14 @@ fn sync_tree_column_width(state: &mut ViewState) {
     state.layouter.set_columns(state.metrics.columns.clone());
 }
 
-/// 列のローカライズ済みヘッダーラベル。
-fn column_label(column: Column) -> String {
-    match column {
-        Column::Name => crate::fl!("label-col-name"),
-        Column::Size => crate::fl!("label-col-size"),
-        Column::Type => crate::fl!("label-col-type"),
-        Column::Modified => crate::fl!("label-col-modified"),
-        Column::Location => crate::fl!("label-col-location"),
-    }
+/// 列のローカライズ済みヘッダーラベル。列レジストリ（#887）へ委譲する薄いラッパー。
+fn column_label(column: ColumnId) -> String {
+    columns::column_label(column)
 }
 
-/// 行データから当該列に表示するテキストを取り出す。
-fn cell_text(column: Column, roles: &crate::application::item_model::ItemRoles) -> &str {
-    match column {
-        Column::Name => &roles.name,
-        Column::Size => &roles.size_text,
-        Column::Type => &roles.type_text,
-        Column::Modified => &roles.modified_text,
-        Column::Location => &roles.location_text,
-    }
+/// 行データから当該列に表示するテキストを取り出す。列レジストリ（#887）へ委譲する薄いラッパー。
+fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles) -> &str {
+    columns::cell_text(column, roles)
 }
 
 /// 行 `index` に実際に描くアイコンの iIcon。解決済み override があればそれを、
@@ -2054,9 +2026,9 @@ fn finish_column_resize(hwnd: HWND) -> bool {
             state.columns.widths.insert(spec.column, logical);
             // 場所列（#653）は検索専用で幅を永続化しない。それ以外の列だけ、その 1 列だけを
             // pending に載せる（部分 upsert で未変更列のフォールバックを維持）。
-            if spec.column != Column::Location {
+            if spec.column != columns::LOCATION {
                 state.columns.pending_widths = Some(std::collections::BTreeMap::from([(
-                    spec.column.as_config_str().to_string(),
+                    spec.column.as_str().to_string(),
                     logical,
                 )]));
             }
@@ -2107,7 +2079,7 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
         return false;
     };
     // ソート非対応の列（場所列 #653）はヘッダークリックを無視する。
-    let Some(role) = spec.column.sort_role() else {
+    let Some(role) = columns::sort_role(spec.column) else {
         return false;
     };
     // トグル判定の基準は「最後にユーザーが要求したソート」。背景ソート（#540 経路B）は完了まで
@@ -2296,19 +2268,20 @@ mod tests {
         assert_eq!(m96.row_height, ROW_HEIGHT);
         assert_eq!(m96.header_height, HEADER_HEIGHT);
         assert_eq!(m96.columns.len(), 4);
-        assert_eq!(m96.columns[0].width, COL_NAME_WIDTH);
+        let name_w = columns::default_width(columns::NAME);
+        assert_eq!(m96.columns[0].width, name_w);
 
         let m144 = build_metrics(144, false, None); // 150%
         assert_eq!(m144.row_height, ROW_HEIGHT * 144 / 96);
-        assert_eq!(m144.columns[0].width, COL_NAME_WIDTH * 144 / 96);
+        assert_eq!(m144.columns[0].width, name_w * 144 / 96);
     }
 
     #[test]
     fn size_column_is_right_aligned() {
         let m = build_metrics(96, false, None);
-        assert_eq!(m.columns[0].column, Column::Name);
+        assert_eq!(m.columns[0].column, columns::NAME);
         assert!(!m.columns[0].right_aligned);
-        assert_eq!(m.columns[1].column, Column::Size);
+        assert_eq!(m.columns[1].column, columns::SIZE);
         assert!(m.columns[1].right_aligned);
     }
 
@@ -2319,7 +2292,7 @@ mod tests {
         assert_eq!(m.row_height, ROW_HEIGHT);
         assert_eq!(m.indent_per_level, INDENT_PER_LEVEL);
         assert_eq!(m.columns.len(), 1);
-        assert_eq!(m.columns[0].column, Column::Name);
+        assert_eq!(m.columns[0].column, columns::NAME);
         assert!(!m.columns[0].right_aligned);
     }
 
@@ -2342,8 +2315,8 @@ mod tests {
         // 検索結果表示（#653）: 場所列を末尾（更新日時の後）に追加する。
         let m = build_metrics(96, true, None);
         assert_eq!(m.columns.len(), 5);
-        assert_eq!(m.columns[3].column, Column::Modified);
-        assert_eq!(m.columns[4].column, Column::Location);
+        assert_eq!(m.columns[3].column, columns::MODIFIED);
+        assert_eq!(m.columns[4].column, columns::LOCATION);
         assert!(!m.columns[4].right_aligned);
         // 場所列なしは従来どおり 4 列。
         assert_eq!(build_metrics(96, false, None).columns.len(), 4);
@@ -2352,46 +2325,46 @@ mod tests {
     #[test]
     fn build_metrics_filters_to_visible_columns() {
         // #836: 可視集合で基本列を取捨する。Name/Modified のみ指定 → 正準順で 2 列。
-        let m = build_metrics(96, false, Some(&[Column::Modified, Column::Name]));
+        let m = build_metrics(96, false, Some(&[columns::MODIFIED, columns::NAME]));
         assert_eq!(m.columns.len(), 2);
-        assert_eq!(m.columns[0].column, Column::Name, "Name は先頭・正準順");
-        assert_eq!(m.columns[1].column, Column::Modified);
+        assert_eq!(m.columns[0].column, columns::NAME, "Name は先頭・正準順");
+        assert_eq!(m.columns[1].column, columns::MODIFIED);
     }
 
     #[test]
     fn build_metrics_forces_name_column_even_if_omitted() {
         // Name を含まない集合でも Name は必須で残る（列ゼロを防ぐ）。
-        let m = build_metrics(96, false, Some(&[Column::Size]));
-        assert_eq!(m.columns[0].column, Column::Name);
-        assert_eq!(m.columns[1].column, Column::Size);
+        let m = build_metrics(96, false, Some(&[columns::SIZE]));
+        assert_eq!(m.columns[0].column, columns::NAME);
+        assert_eq!(m.columns[1].column, columns::SIZE);
         assert_eq!(m.columns.len(), 2);
         // 空集合でも最低 Name 1 列。
         let empty = build_metrics(96, false, Some(&[]));
         assert_eq!(empty.columns.len(), 1);
-        assert_eq!(empty.columns[0].column, Column::Name);
+        assert_eq!(empty.columns[0].column, columns::NAME);
     }
 
     #[test]
     fn build_metrics_visible_columns_keeps_location_when_searching() {
         // 可視集合（Name のみ）でも検索の場所列（#653）は別軸として末尾に付く。
-        let m = build_metrics(96, true, Some(&[Column::Name]));
+        let m = build_metrics(96, true, Some(&[columns::NAME]));
         assert_eq!(m.columns.len(), 2);
-        assert_eq!(m.columns[0].column, Column::Name);
-        assert_eq!(m.columns[1].column, Column::Location);
+        assert_eq!(m.columns[0].column, columns::NAME);
+        assert_eq!(m.columns[1].column, columns::LOCATION);
     }
 
     #[test]
     fn normalize_visible_columns_dedups_and_orders() {
         // 重複除去・正準順・Location 除外・Name 必須。
-        assert_eq!(normalize_visible_columns(None), BASE_COLUMNS.to_vec());
+        assert_eq!(normalize_visible_columns(None), base_columns());
         assert_eq!(
             normalize_visible_columns(Some(&[
-                Column::Modified,
-                Column::Modified,
-                Column::Name,
-                Column::Location,
+                columns::MODIFIED,
+                columns::MODIFIED,
+                columns::NAME,
+                columns::LOCATION,
             ])),
-            vec![Column::Name, Column::Modified],
+            vec![columns::NAME, columns::MODIFIED],
         );
     }
 
@@ -2404,15 +2377,21 @@ mod tests {
         // 列は本番同様に対象 DPI（144=150%）で生成し、同 DPI で上書きを適用する。
         let mut cols = build_metrics(144, false, None).columns;
         let overrides = HashMap::from([
-            (Column::Name, 320),
-            (Column::Size, 5), // 最小幅未満 → COL_MIN_WIDTH へクランプ
+            (columns::NAME, 320),
+            (columns::SIZE, 5), // 最小幅未満 → COL_MIN_WIDTH へクランプ
         ]);
         apply_width_overrides(&mut cols, &overrides, 144);
         assert_eq!(cols[0].width, 320 * 144 / 96); // name（論理320→device）
         assert_eq!(cols[1].width, COL_MIN_WIDTH * 144 / 96); // size クランプ後
-        // 未指定列（type/modified）は既定のまま（DPI スケール済み）。
-        assert_eq!(cols[2].width, COL_TYPE_WIDTH * 144 / 96);
-        assert_eq!(cols[3].width, COL_MODIFIED_WIDTH * 144 / 96);
+        // 未指定列（type/modified）は既定のまま（DPI スケール済み・レジストリ既定幅）。
+        assert_eq!(
+            cols[2].width,
+            columns::default_width(columns::TYPE) * 144 / 96
+        );
+        assert_eq!(
+            cols[3].width,
+            columns::default_width(columns::MODIFIED) * 144 / 96
+        );
     }
 
     #[test]
@@ -2446,14 +2425,10 @@ mod tests {
     #[test]
     fn logical_width_delogicalizes_and_clamps() {
         // device px → 96dpi 論理 px（240*144/96=360 → 360*96/144=240）。
-        assert_eq!(
-            logical_width(COL_NAME_WIDTH * 144 / 96, 144),
-            COL_NAME_WIDTH
-        );
-        assert_eq!(
-            logical_width(COL_SIZE_WIDTH * 144 / 96, 144),
-            COL_SIZE_WIDTH
-        );
+        let name_w = columns::default_width(columns::NAME);
+        let size_w = columns::default_width(columns::SIZE);
+        assert_eq!(logical_width(name_w * 144 / 96, 144), name_w);
+        assert_eq!(logical_width(size_w * 144 / 96, 144), size_w);
         // 等倍 DPI はそのまま。
         assert_eq!(logical_width(200, 96), 200);
         // 最小幅未満はクランプ。
@@ -2473,12 +2448,13 @@ mod tests {
             level: 0,
             expandable: false,
             expanded: false,
+            ..Default::default()
         };
-        assert_eq!(cell_text(Column::Name, &roles), "a.txt");
-        assert_eq!(cell_text(Column::Size, &roles), "1,234");
-        assert_eq!(cell_text(Column::Type, &roles), "TXT");
-        assert_eq!(cell_text(Column::Modified, &roles), "2026/05/30 12:00");
-        assert_eq!(cell_text(Column::Location, &roles), "reports\\2024");
+        assert_eq!(cell_text(columns::NAME, &roles), "a.txt");
+        assert_eq!(cell_text(columns::SIZE, &roles), "1,234");
+        assert_eq!(cell_text(columns::TYPE, &roles), "TXT");
+        assert_eq!(cell_text(columns::MODIFIED, &roles), "2026/05/30 12:00");
+        assert_eq!(cell_text(columns::LOCATION, &roles), "reports\\2024");
     }
 
     #[test]

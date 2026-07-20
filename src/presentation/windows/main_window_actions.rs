@@ -365,7 +365,7 @@ impl MainWindowActions {
         point: POINT,
     ) {
         use crate::presentation::components::menu_builder::MenuBuilder;
-        use crate::presentation::itemviews::layouter::Column;
+        use crate::presentation::itemviews::columns::{self, ColumnId};
 
         // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
         let visible = state.ui.pane_manager.panes[pane_index]
@@ -374,11 +374,15 @@ impl MainWindowActions {
             .as_ref()
             .map(|lv| lv.visible_columns())
             .unwrap_or_default();
-        let has = |c: Column| visible.contains(&c);
+        let has = |c: ColumnId| visible.contains(&c);
 
         let Ok(builder) = MenuBuilder::new_popup() else {
             return;
         };
+        // NOTE(#887): 列選択メニューはまだレジストリ非駆動。項目（ラベル `fl!` + `IDM_VIEW_COL_*` +
+        // 対応する `command_handler::view` の分岐）を列ごとに手で並べている。トグル可能な列を新設する
+        // ときはここも手編集が要る。将来 #836 の可視カラム拡張時に `columns::toggleable_columns()` を
+        // 走査してメニューを組み立てる形へ寄せると、列追加がテーブル 1 行で完結するようになる。
         let builder = builder
             // Name は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
             .add_check_item(
@@ -390,19 +394,19 @@ impl MainWindowActions {
             .add_check_item(
                 menu::IDM_VIEW_COL_SIZE,
                 &crate::fl!("label-col-size"),
-                has(Column::Size),
+                has(columns::SIZE),
                 true,
             )
             .add_check_item(
                 menu::IDM_VIEW_COL_TYPE,
                 &crate::fl!("label-col-type"),
-                has(Column::Type),
+                has(columns::TYPE),
                 true,
             )
             .add_check_item(
                 menu::IDM_VIEW_COL_MODIFIED,
                 &crate::fl!("label-col-modified"),
-                has(Column::Modified),
+                has(columns::MODIFIED),
                 true,
             );
 

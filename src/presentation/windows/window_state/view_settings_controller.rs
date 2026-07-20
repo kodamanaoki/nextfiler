@@ -124,12 +124,12 @@ impl ViewSettingsController {
     /// 不在時も no-op。`search://`（検索結果）は `persist_*` が保存しないため一時的な切替に留まる。
     pub fn toggle_column(
         state: &mut WindowState,
-        column: crate::presentation::itemviews::layouter::Column,
+        column: crate::presentation::itemviews::columns::ColumnId,
     ) {
+        use crate::presentation::itemviews::columns;
         use crate::presentation::itemviews::item_list_view::ViewMode;
-        use crate::presentation::itemviews::layouter::Column;
         // Name は必須（列ゼロを防ぐ）。トグル対象外。
-        if column == Column::Name {
+        if column == columns::NAME {
             return;
         }
         let pane_index = state.ui.pane_manager.active_pane_index;

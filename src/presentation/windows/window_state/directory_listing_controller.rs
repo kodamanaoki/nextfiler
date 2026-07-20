@@ -105,20 +105,21 @@ impl DirectoryListingController {
     pub(crate) fn resolve_saved_visible_columns(
         state: &WindowState,
         path: &VirtualPath,
-    ) -> Vec<crate::presentation::itemviews::layouter::Column> {
-        use crate::presentation::itemviews::layouter::Column;
-        let all = || vec![Column::Name, Column::Size, Column::Type, Column::Modified];
+    ) -> Vec<crate::presentation::itemviews::columns::ColumnId> {
+        use crate::presentation::itemviews::columns;
+        // 既定＝レジストリのトグル可能な基本列（Name/Size/Type/Modified）を正準順で。
+        let all = || columns::toggleable_columns().collect::<Vec<_>>();
         let Some(repo) = state.services.config_repository.as_ref() else {
             return all();
         };
         let config = repo.load();
         match config.resolved_visible_columns(&path.to_canonical_url()) {
             Some(names) => {
-                let cols: Vec<Column> = names
+                let cols: Vec<columns::ColumnId> = names
                     .iter()
-                    .filter_map(|s| Column::from_config_str(s))
+                    .filter_map(|s| columns::column_by_config_str(s))
                     // 場所列（#653）は自動制御の別軸のため保存値にあっても無視する。
-                    .filter(|c| *c != Column::Location)
+                    .filter(|c| *c != columns::LOCATION)
                     .collect();
                 // 保存値が全て未知でひとつも残らなければ既定（全列）へ倒す。
                 if cols.is_empty() { all() } else { cols }
@@ -196,7 +197,7 @@ impl DirectoryListingController {
     pub(crate) fn persist_visible_columns_for_pane(
         state: &WindowState,
         pane_index: usize,
-        columns: &[crate::presentation::itemviews::layouter::Column],
+        columns: &[crate::presentation::itemviews::columns::ColumnId],
     ) {
         let Some(repo) = &state.services.config_repository else {
             return;
@@ -209,10 +210,7 @@ impl DirectoryListingController {
             return;
         }
         let key = path.to_canonical_url();
-        let names: Vec<String> = columns
-            .iter()
-            .map(|c| c.as_config_str().to_string())
-            .collect();
+        let names: Vec<String> = columns.iter().map(|c| c.as_str().to_string()).collect();
         let mut config = repo.load();
         config.set_folder_visible_columns(key, names);
         let _ = repo.save(&config);

@@ -43,13 +43,13 @@ impl ItemListView {
     /// 列構成のみ変え、件数・スクロール量・選択・モデルは保持する（再列挙は不要。既存の
     /// `ItemRoles` から各セルテキストを引くだけ）。List モード以外では可視集合を記憶するのみで
     /// 現在の列（ツリー=名前1列 / グリッド=列無し）は変えない。
-    pub fn set_visible_columns(&self, columns: Option<Vec<Column>>) {
+    pub fn set_visible_columns(&self, visible: Option<Vec<ColumnId>>) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
         // 記憶は正準順・Name 必須で正規化する。既定（全列）は `None` として保持し、TOML/メニューの
         // 表現とも一致させる。
-        state.visible_columns = columns.map(|cols| normalize_visible_columns(Some(&cols)));
+        state.visible_columns = visible.map(|cols| normalize_visible_columns(Some(&cols)));
         // 列を持つのは List モードのみ。Tree/Grid は列構成を変えず記憶だけ更新する。
         if state.mode != ViewMode::List {
             return;
@@ -76,9 +76,9 @@ impl ItemListView {
     /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定（未設定）は全基本列
     /// （Name/Size/Type/Modified）。検索結果の「場所」列（#653）は別軸のため含めない。列選択メニューの
     /// チェック状態や、トグルの基準集合として親（`PaneController`）が使う。
-    pub fn visible_columns(&self) -> Vec<Column> {
+    pub fn visible_columns(&self) -> Vec<ColumnId> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
-            return BASE_COLUMNS.to_vec();
+            return base_columns();
         };
         normalize_visible_columns(state.visible_columns.as_deref())
     }
@@ -169,7 +169,9 @@ impl ItemListView {
         let mut overrides = HashMap::new();
         for (key, &w) in widths {
             // 場所列（#653）は検索専用の別軸で幅を永続化しないため、キーがあっても無視する。
-            if let Some(col) = Column::from_config_str(key).filter(|c| *c != Column::Location) {
+            if let Some(col) =
+                columns::column_by_config_str(key).filter(|c| *c != columns::LOCATION)
+            {
                 overrides.insert(col, w.max(COL_MIN_WIDTH));
             }
         }

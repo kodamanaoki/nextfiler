@@ -143,6 +143,7 @@ src/
 │   │   └── view_factory.rs        # ビュー生成ファクトリ
 │   ├── itemviews/                 # オーナードロー統一ビュー基盤
 │   │   ├── item_list_view.rs      # ItemListView 本体（リスト/ツリー両モード）
+│   │   ├── columns.rs             # 列レジストリ（ColumnDef テーブル）
 │   │   ├── controller.rs          # 入力・状態制御
 │   │   ├── layouter.rs            # 行・列レイアウト計算
 │   │   └── selection_manager.rs   # 選択状態管理
@@ -352,6 +353,7 @@ src/
 | モジュール              | 責務                                                       |
 | ----------------------- | ---------------------------------------------------------- |
 | `item_list_view.rs`     | `ItemListView` 本体。リスト/ツリー両モードのオーナードロー描画 |
+| `columns.rs`            | 列レジストリ（`ColumnDef` テーブル）。列種・行の描画属性の拡張基盤。詳細: [`development/columns_and_roles.md`](development/columns_and_roles.md) |
 | `controller.rs`         | 入力イベント・状態制御                                     |
 | `layouter.rs`           | 行・列のレイアウト計算                                     |
 | `selection_manager.rs`  | 複数選択・選択状態の管理                                   |
