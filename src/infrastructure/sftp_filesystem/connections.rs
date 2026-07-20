@@ -248,4 +248,54 @@ mod tests {
             Some("SHA256:abc")
         );
     }
+
+    /// ホルダーを実 SFTP dev サーバー（`C:\tmp\sftp-devserver`, atmoz/sftp）に対して
+    /// end-to-end 検証する。CI 非対象（`#[ignore]`）。実行:
+    /// `cargo test --lib sftp_filesystem::connections::tests::live_holder -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires local SFTP dev server at 127.0.0.1:2222"]
+    fn live_holder_register_resolve_and_list() {
+        use crate::domain::credential::Credential;
+        use crate::domain::file_system::collect_directory;
+        use std::path::Path;
+
+        let (_d, h) = temp_holder();
+
+        // TOFU: プローブ → 期待指紋一致 → 信頼登録。
+        let captured = h.probe_host_key("127.0.0.1", 2222).unwrap();
+        assert_eq!(
+            captured.fingerprint,
+            "SHA256:B6eKOpVEwIUVg4f+3+vzw/FIpm5AKcuJs3GBmgJzx1I"
+        );
+        h.trust_host_key("127.0.0.1", 2222, &captured.fingerprint)
+            .unwrap();
+
+        // register: 資格情報を保存せず（save=false）FS を生成・キャッシュ。
+        let fs = h
+            .register(
+                "127.0.0.1",
+                2222,
+                "tester",
+                Credential::UsernamePassword {
+                    username: "tester".to_string(),
+                    domain: None,
+                    password: "testpass".to_string(),
+                },
+                false,
+            )
+            .unwrap();
+
+        // register が返した FS で /upload を列挙できる。
+        let items = collect_directory(fs.as_ref(), Path::new("/upload")).unwrap();
+        let names: std::collections::BTreeSet<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains("hello.txt"), "got {names:?}");
+        assert!(names.contains("日本語.txt"), "UTF-8 name; got {names:?}");
+
+        // resolve はキャッシュ済み FS を返す（同一インスタンス）。
+        let resolved = h.resolve("127.0.0.1", 2222).unwrap();
+        assert!(
+            Arc::ptr_eq(&fs, &resolved),
+            "resolve should return the cached FS registered above"
+        );
+    }
 }
