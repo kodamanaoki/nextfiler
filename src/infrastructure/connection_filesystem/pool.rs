@@ -5,18 +5,24 @@
 //!
 //! - **遅延接続**: 最初の操作時に接続を確立する（構築時には繋がない）。
 //! - **再利用**: 借用した健全なセッションはプールへ返し（`max_idle` 本まで）、次の操作で使い回す。
-//! - **切断検出＋再接続**: 操作が [`ConnectionProvider::is_fatal_disconnect`] なエラーを返したら、
-//!   そのセッションを捨てて 1 回だけ再接続し、操作を再試行する。
+//!   転送（read/write）も [`SessionLease`] 経由で健全終了時にプールへ戻す。
+//! - **切断検出＋再接続（読み取り系のみ）**: 冪等な**読み取り操作**が
+//!   [`ConnectionProvider::is_fatal_disconnect`] なエラーを返したときだけ、そのセッションを捨てて
+//!   1 回だけ再接続し再試行する（[`with_session_read`](ConnectionPool::with_session_read)）。
+//!   **副作用を伴う書き込み操作は自動再実行しない**（[`with_session_write`](ConnectionPool::with_session_write)）。
+//!   サーバー側で処理が確定した直後の切断で二重実行（二重コピー等）や偽 `AlreadyExists` /
+//!   `PathNotFound` を起こさないため。
 //! - **タイムアウト**: [`ConnectionProvider::connect`] へ渡し、下層ソケットに適用させる。
 //!
 //! 同期実装（共有アイドルプールを `Mutex` で保護）。async は挟まない
-//! （[`ConnectionProvider`] の設計方針を参照）。
+//! （[`ConnectionProvider`] の設計方針を参照）。返却手段を [`SessionLease`] へ注入するため、
+//! 内部状態は [`Arc`] 共有する。
 
 use crate::domain::connection_profile::ConnectionProfile;
-use crate::domain::connection_provider::ConnectionProvider;
+use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// 既定の操作タイムアウト。
@@ -25,8 +31,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 既定で保持するアイドルセッションの上限本数。
 pub const DEFAULT_MAX_IDLE: usize = 4;
 
-/// 1 エンドポイントへの接続プール。詳細はモジュールドキュメントを参照。
-pub struct ConnectionPool<P: ConnectionProvider> {
+/// プールの共有内部状態（[`SessionLease`] の返却コールバックが参照するため [`Arc`] 共有する）。
+struct Shared<P: ConnectionProvider> {
     provider: P,
     profile: ConnectionProfile,
     credential: Option<Credential>,
@@ -36,41 +42,7 @@ pub struct ConnectionPool<P: ConnectionProvider> {
     max_idle: usize,
 }
 
-impl<P: ConnectionProvider> ConnectionPool<P> {
-    /// プールを構築する（この時点では接続しない）。
-    pub fn new(provider: P, profile: ConnectionProfile, credential: Option<Credential>) -> Self {
-        Self::with_config(
-            provider,
-            profile,
-            credential,
-            DEFAULT_TIMEOUT,
-            DEFAULT_MAX_IDLE,
-        )
-    }
-
-    /// タイムアウトとアイドル上限を明示してプールを構築する。
-    pub fn with_config(
-        provider: P,
-        profile: ConnectionProfile,
-        credential: Option<Credential>,
-        timeout: Duration,
-        max_idle: usize,
-    ) -> Self {
-        Self {
-            provider,
-            profile,
-            credential,
-            timeout,
-            idle: Mutex::new(Vec::new()),
-            max_idle,
-        }
-    }
-
-    /// 内包する provider を借用する（ブリッジ層が単位操作を呼ぶために使う）。
-    pub fn provider(&self) -> &P {
-        &self.provider
-    }
-
+impl<P: ConnectionProvider> Shared<P> {
     /// 新しいセッションを 1 本確立する。
     fn connect_one(&self) -> Result<P::Session, AppError> {
         self.provider
@@ -94,26 +66,72 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
         }
         // ロック失敗・上限超過時は session を drop（接続を閉じる）。
     }
+}
 
-    /// セッションを借用して単位操作 `op` を実行する。
+/// 1 エンドポイントへの接続プール。詳細はモジュールドキュメントを参照。
+pub struct ConnectionPool<P: ConnectionProvider> {
+    shared: Arc<Shared<P>>,
+}
+
+impl<P: ConnectionProvider> ConnectionPool<P> {
+    /// プールを構築する（この時点では接続しない）。
+    pub fn new(provider: P, profile: ConnectionProfile, credential: Option<Credential>) -> Self {
+        Self::with_config(
+            provider,
+            profile,
+            credential,
+            DEFAULT_TIMEOUT,
+            DEFAULT_MAX_IDLE,
+        )
+    }
+
+    /// タイムアウトとアイドル上限を明示してプールを構築する。
+    pub fn with_config(
+        provider: P,
+        profile: ConnectionProfile,
+        credential: Option<Credential>,
+        timeout: Duration,
+        max_idle: usize,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                provider,
+                profile,
+                credential,
+                timeout,
+                idle: Mutex::new(Vec::new()),
+                max_idle,
+            }),
+        }
+    }
+
+    /// 内包する provider を借用する（ブリッジ層が単位操作を呼ぶために使う）。
+    pub fn provider(&self) -> &P {
+        &self.shared.provider
+    }
+
+    /// **読み取り（冪等）**操作をセッションを借用して実行する。切断時は 1 回だけ再接続して再試行する。
     ///
     /// 成功時は健全なセッションをプールへ返す。`op` が
     /// [`is_fatal_disconnect`](ConnectionProvider::is_fatal_disconnect) なエラーを返した場合は、
     /// そのセッションを捨てて 1 回だけ再接続し `op` を再試行する（切断からの自動回復）。
     /// 非切断エラーはセッションを返したうえでそのまま伝播する。
-    pub fn with_session<F, R>(&self, op: F) -> Result<R, AppError>
+    ///
+    /// **`op` は冪等（副作用なし／再実行しても安全）でなければならない**。副作用を伴う操作は
+    /// [`with_session_write`](Self::with_session_write) を使うこと。
+    pub fn with_session_read<F, R>(&self, op: F) -> Result<R, AppError>
     where
         F: Fn(&P::Session) -> Result<R, AppError>,
     {
         // 2 周: 1 周目で切断を検知したら 2 周目で再接続して再試行する。
         for attempt in 0..2 {
-            let session = self.checkout()?;
+            let session = self.shared.checkout()?;
             match op(&session) {
                 Ok(value) => {
-                    self.checkin(session);
+                    self.shared.checkin(session);
                     return Ok(value);
                 }
-                Err(err) if self.provider.is_fatal_disconnect(&err) => {
+                Err(err) if self.shared.provider.is_fatal_disconnect(&err) => {
                     // 切断セッションは捨てる（プールへ返さない）。
                     drop(session);
                     if attempt == 1 {
@@ -123,21 +141,55 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
                 }
                 Err(err) => {
                     // 非切断エラー: セッションは健全なのでプールへ返す。
-                    self.checkin(session);
+                    self.shared.checkin(session);
                     return Err(err);
                 }
             }
         }
-        unreachable!("with_session loop always returns within 2 attempts")
+        unreachable!("with_session_read loop always returns within 2 attempts")
     }
 
-    /// 転送（read/write）用に、所有権ごと 1 本のセッションを取り出す。
+    /// **副作用を伴う（書き込み）**操作をセッションを借用して 1 回だけ実行する（自動再実行しない）。
     ///
-    /// 返したセッションはプールの追跡から外れ、呼び出し側（リーダー／ライター）が転送の間
-    /// 占有する。転送は 1 本の接続を占有するため、切断時の自動再試行は行わない
-    /// （ストリームは遅延評価で、操作を包み直せないため）。
-    pub fn acquire_owned(&self) -> Result<P::Session, AppError> {
-        self.checkout()
+    /// `op` を 1 度だけ実行し、成功なら健全なセッションをプールへ返す。切断エラー時はセッションを
+    /// 破棄してエラーを伝播する（**再実行しない**）。サーバー側で処理が確定した直後に応答だけ切断
+    /// された場合に、fresh session で同じ操作を再実行して二重コピー等を起こすのを避けるため。
+    /// 呼び出し側（ジョブ）が必要に応じて明示的に再試行する。非切断エラーはセッションを返して伝播する。
+    pub fn with_session_write<F, R>(&self, op: F) -> Result<R, AppError>
+    where
+        F: FnOnce(&P::Session) -> Result<R, AppError>,
+    {
+        let session = self.shared.checkout()?;
+        match op(&session) {
+            Ok(value) => {
+                self.shared.checkin(session);
+                Ok(value)
+            }
+            Err(err) if self.shared.provider.is_fatal_disconnect(&err) => {
+                // 切断セッションは破棄する。再実行はしない（副作用の二重適用を防ぐ）。
+                drop(session);
+                Err(err)
+            }
+            Err(err) => {
+                self.shared.checkin(session);
+                Err(err)
+            }
+        }
+    }
+
+    /// 転送（read/write）用に、1 本のセッションを [`SessionLease`] として貸し出す。
+    ///
+    /// リースを保持するリーダー／ライターが drop されると、**健全なら**セッションはプールへ返却
+    /// されて次の転送で再利用される（複数ファイル転送で毎回 SSH/FTP 再接続・再認証するのを防ぐ）。
+    /// I/O 失敗でセッションが壊れた場合は、provider 側が [`SessionLease::poison`] を呼んで返却を
+    /// 抑止する。転送はストリームが遅延評価のため、切断時の自動再試行は行わない。
+    pub fn acquire_lease(&self) -> Result<SessionLease<P::Session>, AppError> {
+        let session = self.shared.checkout()?;
+        let shared = self.shared.clone();
+        Ok(SessionLease::new(
+            session,
+            Box::new(move |session| shared.checkin(session)),
+        ))
     }
 }
 
@@ -168,7 +220,7 @@ mod tests {
         let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
         assert_eq!(connects.load(Ordering::SeqCst), 0, "構築時は接続しない");
         // 最初の操作で 1 回だけ接続する。
-        pool.with_session(|s| pool.provider().list_dir(s, Path::new("/")))
+        pool.with_session_read(|s| pool.provider().list_dir(s, Path::new("/")))
             .unwrap();
         assert_eq!(connects.load(Ordering::SeqCst), 1);
     }
@@ -179,7 +231,7 @@ mod tests {
         let connects = remote.connect_count();
         let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
         for _ in 0..5 {
-            pool.with_session(|s| pool.provider().stat(s, Path::new("/")))
+            pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
                 .unwrap();
         }
         // 5 操作で接続は 1 回だけ（アイドルセッションを再利用）。
@@ -187,19 +239,19 @@ mod tests {
     }
 
     #[test]
-    fn test_reconnects_once_on_fatal_disconnect() {
+    fn test_read_reconnects_once_on_fatal_disconnect() {
         let remote = MockRemote::with_dirs(&["/"]);
         let connects = remote.connect_count();
         let pool =
             ConnectionPool::new(MockConnectionProvider::new(remote.clone()), profile(), None);
         // 1 回目の操作で接続を確立。
-        pool.with_session(|s| pool.provider().stat(s, Path::new("/")))
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
             .unwrap();
         assert_eq!(connects.load(Ordering::SeqCst), 1);
 
-        // 次の操作を「1 回だけ切断」させる。プールが再接続して成功するはず。
+        // 次の読み取りを「1 回だけ切断」させる。プールが再接続して成功するはず。
         let calls = AtomicUsize::new(0);
-        let result = pool.with_session(|s| {
+        let result = pool.with_session_read(|s| {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 // 1 回目: 切断をシミュレート（このセッションを死んだ状態にする）。
                 remote.kill_session(s);
@@ -217,8 +269,77 @@ mod tests {
         let connects = remote.connect_count();
         let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
         // 存在しないパスの stat は PathNotFound（切断ではない）→ 再接続しない。
-        let result = pool.with_session(|s| pool.provider().stat(s, Path::new("/nope")));
+        let result = pool.with_session_read(|s| pool.provider().stat(s, Path::new("/nope")));
         assert!(matches!(result, Err(AppError::PathNotFound(_))));
         assert_eq!(connects.load(Ordering::SeqCst), 1, "再接続しない");
+    }
+
+    #[test]
+    fn test_write_op_is_not_retried_on_disconnect() {
+        // P1: 副作用を伴う操作は切断でも自動再実行しない（二重適用防止）。
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool =
+            ConnectionPool::new(MockConnectionProvider::new(remote.clone()), profile(), None);
+        // 接続を確立（idle に 1 本）。
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        // 書き込み系: op 内で切断が起きても再実行されず、そのままエラーを返す。
+        let calls = AtomicUsize::new(0);
+        let result = pool.with_session_write(|s| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            remote.kill_session(s);
+            pool.provider().delete_one(s, Path::new("/"))
+        });
+        assert!(result.is_err(), "切断エラーをそのまま伝播する");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "op は 1 度だけ実行される");
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "再接続しない");
+    }
+
+    #[test]
+    fn test_lease_returns_session_to_pool_on_drop() {
+        // P2: 健全終了時にリースはセッションをプールへ戻し、次の取得で再利用される。
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        {
+            let _lease = pool.acquire_lease().unwrap(); // idle から取り出す
+        } // drop で健全返却 → idle に戻る
+
+        // リースが戻したセッションを再利用するため、再接続は起きない。
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            1,
+            "リースが返したので再利用"
+        );
+    }
+
+    #[test]
+    fn test_poisoned_lease_discards_session() {
+        // P2: poison したリースはセッションを返さず、次の取得は再接続になる。
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        {
+            let mut lease = pool.acquire_lease().unwrap();
+            lease.poison(); // I/O 失敗を模擬 → 返却を抑止
+        }
+
+        // 返却されなかったため、次の取得は新規接続になる。
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "poison で破棄→再接続");
     }
 }

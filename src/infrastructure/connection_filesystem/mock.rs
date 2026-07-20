@@ -7,7 +7,7 @@
 //! 操作し、[`MockRemote::kill_session`] で「セッション断」を任意に注入できる。
 
 use crate::domain::connection_profile::ConnectionProfile;
-use crate::domain::connection_provider::ConnectionProvider;
+use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
@@ -316,31 +316,31 @@ impl ConnectionProvider for MockConnectionProvider {
 
     fn open_read(
         &self,
-        session: Self::Session,
+        lease: SessionLease<Self::Session>,
         path: &Path,
     ) -> Result<Box<dyn Read + Send>, AppError> {
-        Self::check_alive(&session)?;
+        Self::check_alive(lease.get())?;
         let bytes = self
             .remote
             .read_file(&path.to_string_lossy().replace('\\', "/"))
-            .ok_or_else(|| AppError::PathNotFound(key(path)))?;
+            .ok_or(AppError::PathNotFound(key(path)))?;
         Ok(Box::new(MockReader {
-            _session: session,
+            _lease: lease,
             cursor: Cursor::new(bytes),
         }))
     }
 
     fn open_write(
         &self,
-        session: Self::Session,
+        lease: SessionLease<Self::Session>,
         path: &Path,
         _size_hint: Option<u64>,
         progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
-        Self::check_alive(&session)?;
+        Self::check_alive(lease.get())?;
         Ok(Box::new(MockWriter {
-            _session: session,
+            lease,
             remote: self.remote.clone(),
             key: key(path),
             buf: Vec::new(),
@@ -349,11 +349,17 @@ impl ConnectionProvider for MockConnectionProvider {
             cancel: cancellation_token,
         }))
     }
+
+    fn supports_native_transfer(&self) -> bool {
+        // copy_one / move_one を実装しているため native 転送を opt-in する。
+        true
+    }
 }
 
-/// 所有権ごと 1 本のセッションを保持するリーダー（占有ストリーミングの検証用）。
+/// リースで 1 本のセッションを占有するリーダー（占有ストリーミングの検証用）。
+/// drop で `_lease` が drop され、健全なセッションはプールへ返る。
 struct MockReader {
-    _session: MockSession,
+    _lease: SessionLease<MockSession>,
     cursor: Cursor<Vec<u8>>,
 }
 
@@ -363,9 +369,10 @@ impl Read for MockReader {
     }
 }
 
-/// 所有権ごと 1 本のセッションを保持するライター。flush / drop でリモートへコミットする。
+/// リースで 1 本のセッションを占有するライター。flush / drop でリモートへコミットする。
+/// cancel（I/O 失敗）時はリースを poison してセッションをプールへ返さない。
 struct MockWriter {
-    _session: MockSession,
+    lease: SessionLease<MockSession>,
     remote: MockRemote,
     key: String,
     buf: Vec<u8>,
@@ -396,6 +403,8 @@ impl Write for MockWriter {
             .map(|c| c.load(Ordering::Relaxed))
             .unwrap_or(false)
         {
+            // I/O 失敗扱い: 壊れた（中途）セッションをプールへ返さない。
+            self.lease.poison();
             return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
         }
         self.buf.extend_from_slice(data);

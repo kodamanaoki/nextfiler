@@ -54,6 +54,72 @@ pub fn is_disconnect_io_error(error: &AppError) -> bool {
     )
 }
 
+/// 転送（read/write）の間だけ 1 本のセッションを占有し、**転送完了後にプールへ返す**ための
+/// RAII リース。
+///
+/// `open_read` / `open_write` が返すリーダー／ライターがこれを保持し、セッションへは
+/// [`get`](Self::get) / [`get_mut`](Self::get_mut) 経由でアクセスする。リーダー／ライターが
+/// drop されると、リースも drop され、**健全なら**保持していたセッションを返却コールバック経由で
+/// プールへ戻す（次の転送で再利用され、SSH/FTP の再接続・再認証を避けられる）。
+///
+/// I/O が失敗しセッションが壊れた場合は、返す前に [`poison`](Self::poison) を呼ぶこと。返却
+/// コールバックが破棄され、壊れたセッションがプールへ戻って再利用されるのを防ぐ。
+///
+/// 返却先（プール）に依存しないよう、返却手段は `FnOnce` として注入する（domain は infra の
+/// プール型に依存しない）。
+pub struct SessionLease<S: Send> {
+    session: Option<S>,
+    on_release: Option<Box<dyn FnOnce(S) + Send>>,
+}
+
+impl<S: Send> SessionLease<S> {
+    /// セッションと「健全終了時にプールへ返す」コールバックからリースを作る。
+    pub fn new(session: S, on_release: Box<dyn FnOnce(S) + Send>) -> Self {
+        Self {
+            session: Some(session),
+            on_release: Some(on_release),
+        }
+    }
+
+    /// リースが管理する（返却手段を持たない）セッションを作る。テストや、返却先が無い
+    /// 単発転送のための簡便コンストラクタ。drop 時はセッションを閉じるだけ。
+    pub fn detached(session: S) -> Self {
+        Self {
+            session: Some(session),
+            on_release: None,
+        }
+    }
+
+    /// 保持中のセッションを借用する。
+    pub fn get(&self) -> &S {
+        self.session
+            .as_ref()
+            .expect("session is present until drop")
+    }
+
+    /// 保持中のセッションを可変借用する（データチャネルの読み書きに使う）。
+    pub fn get_mut(&mut self) -> &mut S {
+        self.session
+            .as_mut()
+            .expect("session is present until drop")
+    }
+
+    /// セッションを壊れたものとして印を付け、drop 時にプールへ返さない（破棄する）。
+    /// I/O エラーを伝播する前に呼ぶこと。
+    pub fn poison(&mut self) {
+        self.on_release = None;
+    }
+}
+
+impl<S: Send> Drop for SessionLease<S> {
+    fn drop(&mut self) {
+        if let (Some(session), Some(on_release)) = (self.session.take(), self.on_release.take()) {
+            on_release(session);
+        }
+        // poison 済み（on_release=None）ならセッションは drop され接続が閉じる。
+    }
+}
+
 /// 接続型プロトコル FS の固有点を切り出すトレイト（[`CloudProvider`] に相当）。
 ///
 /// 接続プール・再接続・件数ベース進捗・`FileSystem` /
@@ -180,27 +246,29 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Ok(())
     }
 
-    // ─── I/O（所有権ごと 1 本のセッションを消費する転送）───────────────────────
+    // ─── I/O（リースで 1 本のセッションを占有する転送）─────────────────────────
 
     /// ダウンロード用のストリーミングリーダーを返す。
     ///
-    /// `session` を所有権ごと受け取り、返すリーダーがそれを保持する（転送中は 1 本の接続を
-    /// 占有する）。FTP のようにデータ転送中は制御チャネルへ他コマンドを送れないプロトコルでも
-    /// 安全にストリーミングできる。リーダーが drop されるとセッションも閉じる。
+    /// [`SessionLease`] で 1 本の接続を占有し、返すリーダーがそれを保持する。FTP のように
+    /// データ転送中は制御チャネルへ他コマンドを送れないプロトコルでも安全にストリーミングできる。
+    /// リーダーが drop されるとリースも drop され、**健全なら**セッションはプールへ返却されて
+    /// 次の転送で再利用される。I/O が失敗しセッションが壊れた場合は、リーダー内で
+    /// [`SessionLease::poison`] を呼んで返却を抑止すること。
     fn open_read(
         &self,
-        session: Self::Session,
+        lease: SessionLease<Self::Session>,
         path: &Path,
     ) -> Result<Box<dyn Read + Send>, AppError>;
 
-    /// アップロード用のライターを返す。`session` の扱いは
-    /// [`open_read`](Self::open_read) と同じ（所有権ごと 1 本を占有する）。
+    /// アップロード用のライターを返す。`lease` の扱いは
+    /// [`open_read`](Self::open_read) と同じ（1 本を占有し、健全終了でプールへ返す）。
     ///
     /// `size_hint` はアップロード予定の総バイト数。`progress_callback` はサーバーへ確定した
     /// 累積バイト数で呼ばれ、`cancellation_token` はチャンク間での中断に使う。
     fn open_write(
         &self,
-        session: Self::Session,
+        lease: SessionLease<Self::Session>,
         path: &Path,
         size_hint: Option<u64>,
         progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -227,10 +295,13 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     /// 同一インスタンス内でサーバーサイド copy/move（[`copy_one`](Self::copy_one) /
     /// [`move_one`](Self::move_one)）を行えるか。
     ///
-    /// 既定 `true`。素の SFTP/FTP のようにサーバーサイド copy を持たない provider は `false` を
-    /// 返し、同一インスタンスの copy/move もクロス FS ストリーミング経路（download+upload、
-    /// move は copy+delete）へ流す。
+    /// **既定 `false`**。[`copy_one`](Self::copy_one) / [`move_one`](Self::move_one) の既定実装が
+    /// [`AppError::Unsupported`] のため、既定のままだと同一 FS の copy/move はクロス FS
+    /// ストリーミング経路（copy=download+upload、move=copy+delete）へフォールバックする。
+    /// サーバーサイド操作を持つ provider は、**`copy_one` と `move_one` の双方を実装したうえで**
+    /// `true` を返して opt-in する（片方だけ実装して `true` を返すと、未実装側が native 経路で
+    /// 必ず失敗するため不可）。
     fn supports_native_transfer(&self) -> bool {
-        true
+        false
     }
 }

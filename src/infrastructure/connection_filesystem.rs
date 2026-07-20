@@ -89,9 +89,10 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
         if is_cancelled(cancel) {
             return Err(AppError::OperationCancelled);
         }
+        // 列挙は冪等な読み取り → 切断時は再接続リトライ可。
         let mut items = self
             .pool
-            .with_session(|s| self.pool.provider().list_dir(s, path))?;
+            .with_session_read(|s| self.pool.provider().list_dir(s, path))?;
         self.pool.provider().finalize_listing(&mut items);
         sink.push_batch(items);
         Ok(())
@@ -99,7 +100,7 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
 
     fn exists(&self, path: &Path) -> bool {
         self.pool
-            .with_session(|s| self.pool.provider().stat(s, path))
+            .with_session_read(|s| self.pool.provider().stat(s, path))
             .is_ok()
     }
 
@@ -109,13 +110,13 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         self.pool
-            .with_session(|s| self.pool.provider().stat(s, path))
+            .with_session_read(|s| self.pool.provider().stat(s, path))
     }
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
-        // 転送は 1 本の接続を占有する（プールから所有権ごと 1 本を取り出す）。
-        let session = self.pool.acquire_owned()?;
-        self.pool.provider().open_read(session, path)
+        // 転送は 1 本の接続を占有する。健全終了時はリースがセッションをプールへ返す。
+        let lease = self.pool.acquire_lease()?;
+        self.pool.provider().open_read(lease, path)
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
@@ -128,7 +129,7 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
 impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
     fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
         self.pool
-            .with_session(|s| self.pool.provider().create_dir(s, parent_path))
+            .with_session_write(|s| self.pool.provider().create_dir(s, parent_path))
     }
 
     fn requires_create_before_write(&self) -> bool {
@@ -141,12 +142,12 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
         self.pool
-            .with_session(|s| self.pool.provider().create_file(s, parent_path, base_name))
+            .with_session_write(|s| self.pool.provider().create_file(s, parent_path, base_name))
     }
 
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         self.pool
-            .with_session(|s| self.pool.provider().rename(s, target, new_name))
+            .with_session_write(|s| self.pool.provider().rename(s, target, new_name))
     }
 
     fn delete_items(
@@ -163,7 +164,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             self.pool
-                .with_session(|s| self.pool.provider().delete_one(s, path))?;
+                .with_session_write(|s| self.pool.provider().delete_one(s, path))?;
             self.emit_progress(progress_callback, path, i, total);
         }
         // 接続型 FS はごみ箱を持たない（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
@@ -186,7 +187,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             self.pool
-                .with_session(|s| self.pool.provider().copy_one(s, src, dest, None))?;
+                .with_session_write(|s| self.pool.provider().copy_one(s, src, dest, None))?;
             self.emit_progress(progress_callback, src, i, total);
         }
         // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
@@ -209,7 +210,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             self.pool
-                .with_session(|s| self.pool.provider().move_one(s, src, dest))?;
+                .with_session_write(|s| self.pool.provider().move_one(s, src, dest))?;
             self.emit_progress(progress_callback, src, i, total);
         }
         Ok(Vec::new())
@@ -222,7 +223,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         new_name: &str,
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
-        self.pool.with_session(|s| {
+        self.pool.with_session_write(|s| {
             self.pool
                 .provider()
                 .copy_one(s, src, dest_dir, Some(new_name))
@@ -240,7 +241,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         match modified {
             Some(mtime) => self
                 .pool
-                .with_session(|s| self.pool.provider().update_modified_time(s, path, mtime)),
+                .with_session_write(|s| self.pool.provider().update_modified_time(s, path, mtime)),
             None => Ok(()),
         }
     }
@@ -257,10 +258,10 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
-        // 転送は 1 本の接続を占有する。
-        let session = self.pool.acquire_owned()?;
+        // 転送は 1 本の接続を占有する。健全終了時はリースがセッションをプールへ返す。
+        let lease = self.pool.acquire_lease()?;
         self.pool.provider().open_write(
-            session,
+            lease,
             path,
             size_hint,
             progress_callback,
@@ -479,6 +480,24 @@ mod tests {
             Some(&cancel),
         );
         assert!(matches!(result, Err(AppError::OperationCancelled)));
+    }
+
+    #[test]
+    fn test_transfers_reuse_session_via_lease() {
+        // P2: open_read の転送が終わるとセッションがプールへ返り、次の転送で再利用される。
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.bin", b"xy");
+        let connects = remote.connect_count();
+        let fs = fs_with(remote);
+
+        for _ in 0..3 {
+            let mut reader = fs.open_read(Path::new("/a.bin")).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
+            drop(reader); // リースが drop → セッションをプールへ返却
+        }
+        // 3 回の転送で接続は 1 回だけ（リース返却により再利用）。
+        assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

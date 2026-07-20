@@ -123,8 +123,8 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 `ConnectionProvider`（`src/domain/connection_provider.rs`）の要点:
 
 - `type Session` — 確立済みライブ接続。プールが `&Session` を貸し出し、転送（read/write）では
-  **所有権ごと 1 本**を貸し出す（FTP のようにデータ転送中は制御チャネルへ他コマンドを送れない
-  プロトコルでも安全）。
+  `SessionLease` で **1 本を占有**する（FTP のようにデータ転送中は制御チャネルへ他コマンドを送れ
+  ないプロトコルでも安全）。
 - `connect(profile, credential, timeout)` — #885 の [`Credential`] からセッションを確立する。
 - 単位操作 — `list_dir` / `stat` / `create_dir` / `create_file` / `rename` / `delete_one` /
   `copy_one` / `move_one` / `open_read` / `open_write`。
@@ -132,6 +132,23 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
   `ConnectionReset` / `BrokenPipe` / `UnexpectedEof` / `TimedOut` 等）をそのまま使える。
 - ポリシー hook — `finalize_listing` / `progress_name` / `requires_create_before_write` /
   `supports_native_transfer`。
+
+**基盤が保証する契約（provider が前提にしてよい点）:**
+
+- **切断時の自動再試行は読み取りのみ**。`ConnectionPool` は冪等な**読み取り**（`list_dir` / `stat`）を
+  切断時に 1 回だけ再接続して再試行するが（`with_session_read`）、**副作用を伴う操作**（`create_*` /
+  `rename` / `delete_one` / `copy_one` / `move_one`）は自動再実行しない（`with_session_write`）。
+  「サーバー側で確定した直後に応答だけ切断」された場合の二重コピー・偽 `AlreadyExists` /
+  `PathNotFound` を避けるため。書き込みの再試行が要る場合は呼び出し側（ジョブ）が明示的に行う。
+- **転送セッションはプールへ返る**。`open_read` / `open_write` は `SessionLease` を受け取り、返した
+  リーダー／ライターがそれを保持する。転送が健全に終わってリースが drop されるとセッションは
+  プールへ戻り、次の転送で再利用される（複数ファイル転送で毎回 SSH/FTP 再接続・再認証しない）。
+  I/O が失敗しセッションが壊れた場合は、リーダー／ライター内で **`SessionLease::poison()` を呼んで
+  返却を抑止する**こと。
+- **`supports_native_transfer` の既定は `false`**。`copy_one` / `move_one` の既定は `Unsupported` で、
+  既定のまま（native 非対応）だと同一 FS の copy/move はクロス FS ストリーミングへフォールバック
+  する。サーバーサイド操作を持つ provider は、**`copy_one` と `move_one` の双方を実装したうえで**
+  `true` を返して opt-in する。
 
 ### SFTP（#539）の写像
 
@@ -141,9 +158,9 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 | `Session` | SSH セッション + 開いた `Sftp` チャネル |
 | `connect` | `Credential::PrivateKey`（鍵+パスフレーズ）/ `UsernamePassword` で認証。`timeout` を TCP に設定 |
 | `list_dir` | `Sftp::readdir` |
-| `open_read`/`open_write` | `Sftp::open` の `File`（`Read`/`Write`）を所有セッションごと返す |
+| `open_read`/`open_write` | `Sftp::open` の `File`（`Read`/`Write`）を `SessionLease` で占有して返す（`lease.get_mut()` で I/O。健全終了でプール返却／I/O 失敗時は `lease.poison()`） |
 | `rename` / `move_one` | POSIX `rename`（別ディレクトリへの移動もサーバーサイドで可能） |
-| `copy_one` | 素の SFTP にサーバーサイド copy は無い → `supports_native_transfer=false` にして download+upload へフォールバック |
+| `copy_one` / native | 素の SFTP にサーバーサイド copy は無い。capability フラグは copy/move 一体のため、`supports_native_transfer` は**既定 `false` のまま**にして copy/move をストリーミング（move=copy+delete）へ流すのが安全（native move=rename を使いたければ `copy_one` を download+upload で実装し双方を native 化して `true` を返す） |
 | `is_fatal_disconnect` | 既定（ソケット断） |
 
 ### FTP / FTPS（#871）の写像
@@ -154,10 +171,10 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 | `Session` | 制御コネクション（`FtpStream`）。データ転送は都度データコネクションを張る（**2 チャネル**） |
 | `connect` | `Credential::UsernamePassword`（匿名は user=anonymous）。パッシブモード既定 |
 | `list_dir` | `LIST` |
-| `open_read`/`open_write` | `RETR`/`STOR`。転送中は制御チャネルを占有するため**所有セッションモデル**が必須 |
+| `open_read`/`open_write` | `RETR`/`STOR`。転送中は制御チャネルを占有するため `SessionLease` で 1 本占有（健全終了でプール返却／I/O 失敗時 `poison`）が必須 |
 | `rename` / `move_one` | `RNFR` + `RNTO` |
 | `delete_one` | `DELE`（ファイル）/ `RMD`（ディレクトリ） |
-| `copy_one` | サーバーサイド copy 無し → `supports_native_transfer=false` |
+| `copy_one` / native | サーバーサイド copy 無し → `supports_native_transfer` は既定 `false` のまま（copy/move をストリーミングへ流す） |
 
 ### WebDAV（#870）の判断メモ
 
