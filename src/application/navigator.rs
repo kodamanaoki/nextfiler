@@ -26,6 +26,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{ListingSink, collect_directory};
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
+use crate::infrastructure::sftp_filesystem::SftpConnections;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -134,11 +135,13 @@ pub struct Navigator {
 }
 
 impl Navigator {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         local_fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         cloud_fs: Arc<CloudFileSystems>,
         auth_services: Arc<AuthServices>,
+        sftp_connections: Arc<SftpConnections>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         start_path: VirtualPath,
@@ -149,6 +152,7 @@ impl Navigator {
             shell_fs,
             cloud_fs,
             auth_services,
+            sftp_connections,
             archive_fs_factory,
             providers,
         );
@@ -536,6 +540,7 @@ mod tests {
             fs,
             Arc::new(CloudFileSystems::new()),
             Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
             Box::new(MockFactory),
             providers,
             VirtualPath::from_physical(PathBuf::from(start_path)),
@@ -1230,6 +1235,7 @@ mod tests {
             shell_fs,
             Arc::new(CloudFileSystems::new()),
             Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -1250,6 +1256,7 @@ mod tests {
             shell_fs,
             Arc::new(CloudFileSystems::new()),
             Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),

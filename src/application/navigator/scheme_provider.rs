@@ -27,6 +27,7 @@ use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
 use crate::infrastructure::search_filesystem::build_search_backends;
+use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
 use crate::infrastructure::sharepoint_root_filesystem::{
     SHAREPOINT_ROOT_PATH, SHAREPOINT_SITE_PREFIX, SharePointRootFileSystem,
@@ -392,6 +393,35 @@ impl SchemeProvider for CloudSchemeProvider {
 
 // ─── レジストリ構築 ─────────────────────────────────────────────────────────
 
+/// SFTP（`sftp://`）を接続ホルダー（[`SftpConnections`]）経由で解決する。
+///
+/// エンドポイント (host, port) の [`FileSystem`] をホルダーから引く。未接続（プロファイル／
+/// 資格情報が未保存）なら [`AppError::CredentialsNotConfigured`] を返し、UI 層（ナビゲーション）が
+/// 接続ダイアログへ誘導する。russh 接続の確立・プール・TOFU はホルダーと provider が担う。
+struct SftpSchemeProvider {
+    connections: Arc<SftpConnections>,
+}
+
+impl SchemeProvider for SftpSchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        path.is_sftp()
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        match path {
+            VirtualPath::Sftp { host, port, .. } => self.connections.resolve(host, *port),
+            other => Err(AppError::InvalidPath(format!(
+                "not an sftp path: {}",
+                other.to_string_lossy()
+            ))),
+        }
+    }
+}
+
 /// スキーム解決プロバイダーの登録済みベクタを構築する。
 ///
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
@@ -405,6 +435,7 @@ pub(super) fn build_scheme_providers(
     shell_fs: Arc<dyn FileSystem>,
     cloud_fs: Arc<CloudFileSystems>,
     auth_services: Arc<AuthServices>,
+    sftp_connections: Arc<SftpConnections>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> Vec<Arc<dyn SchemeProvider>> {
@@ -430,6 +461,10 @@ pub(super) fn build_scheme_providers(
             archive_fs_factory,
         }),
         Arc::new(ShellSchemeProvider { shell_fs }),
+        // ── SFTP（接続型、エンドポイント単位で遅延生成）──
+        Arc::new(SftpSchemeProvider {
+            connections: sftp_connections,
+        }),
         // ── クラウド（遅延生成、汎用実装の 6 インスタンス）──
         Arc::new(CloudSchemeProvider {
             matches: Box::new(|p| matches!(p, VirtualPath::SharePoint { .. })),

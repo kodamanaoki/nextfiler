@@ -17,6 +17,7 @@ use crate::application::roles_updater::RoleResolver;
 use crate::application::roles_updater::ViewportRolesUpdater;
 use crate::domain::FileSystem;
 use crate::domain::config::{ConfigStore, ViewProperties};
+use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,9 @@ pub struct WindowServices {
     /// 全ペイン/タブのルーターと共有するクラウド FS 保管庫。ログイン/ログアウトで
     /// 投入/破棄し、ツリービュー等もここを参照する（旧 `*_fs` フィールド群を統合）。
     pub cloud_fs: Arc<CloudFileSystems>,
+    /// 全ペイン/タブのルーターと共有する SFTP 接続保管庫（sftp://）。専用ランタイム・
+    /// known_hosts・接続キャッシュを持ち、接続ダイアログ確立とスキーム解決で共有する。
+    pub sftp_connections: Arc<SftpConnections>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     /// list view のディレクトリ列挙ジョブ専用の通知先。`file_operation_notifier` と
     /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。

@@ -5,6 +5,7 @@ use crate::application::roles_updater::ViewId;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::presentation::components::specs::ListViewOperation;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,12 +48,14 @@ fn next_lv_view_id() -> ViewId {
 }
 
 impl Tab {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         start_path: VirtualPath,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         cloud_fs: Arc<CloudFileSystems>,
         auth_services: Arc<AuthServices>,
+        sftp_connections: Arc<SftpConnections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -61,6 +64,7 @@ impl Tab {
             shell_fs,
             cloud_fs,
             auth_services,
+            sftp_connections,
             factory,
             providers,
             start_path,

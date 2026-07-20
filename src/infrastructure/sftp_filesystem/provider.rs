@@ -66,22 +66,47 @@ impl SftpProvider {
 
     /// 所有ランタイム上で future を同期実行する。
     ///
-    /// 接続型 FS の操作は JobManager の**プレーンな OS スレッド**（tokio ワーカーではない）
-    /// で実行されるため、ここで直接 `block_on` してよい（runtime-in-runtime パニックは起きない）。
+    /// 接続型 FS の操作（list_dir/stat/open_read やそれ経由の connect）は JobManager の
+    /// **プレーンな OS スレッド**（tokio ワーカーではない）で実行されるため、ここで直接
+    /// `block_on` してよい（runtime-in-runtime パニックは起きない）。
     fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
         self.runtime.block_on(fut)
     }
 
+    /// tokio ランタイムコンテキスト内から呼ばれても安全に `block_on` する。
+    ///
+    /// `probe_host_key` は**接続ダイアログのフロー＝UI スレッド**から呼ばれるが、アプリは
+    /// `#[tokio::main]` のため UI スレッドはランタイムコンテキスト内にある。そこで
+    /// `Runtime::block_on` を直接呼ぶと「runtime 内で runtime を開始できない」でパニックする。
+    /// ランタイム内なら別のスクラッチスレッド（コンテキスト外）で `block_on` する。
+    fn block_on_maybe_in_runtime<F>(&self, fut: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| self.runtime.block_on(fut))
+                    .join()
+                    .expect("SFTP probe thread panicked")
+            })
+        } else {
+            self.runtime.block_on(fut)
+        }
+    }
+
     /// ホスト鍵だけを取得する（TOFU 用）。認証前のハンドシェイクでサーバー提示鍵を捕捉し、
     /// known_hosts と照合した [`HostKeyStatus`](super::HostKeyStatus) 付きで返す。UI の TOFU
-    /// ダイアログが受理判断に使う。
+    /// ダイアログが受理判断に使う。UI スレッド（ランタイム内）から呼ばれるため
+    /// [`block_on_maybe_in_runtime`](Self::block_on_maybe_in_runtime) を使う。
     pub fn probe_host_key(
         &self,
         host: &str,
         port: u16,
         timeout: Duration,
     ) -> Result<CapturedHostKey, AppError> {
-        self.block_on(probe_host_key(
+        self.block_on_maybe_in_runtime(probe_host_key(
             self.config.clone(),
             host,
             port,

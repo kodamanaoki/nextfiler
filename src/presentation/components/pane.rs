@@ -3,6 +3,7 @@ use crate::application::navigator::CloudFileSystems;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::presentation::components::specs::TabControlOperation;
 use crate::presentation::icon_helper;
 use crate::presentation::windows::window_state::tab::Tab;
@@ -17,17 +18,20 @@ pub struct Pane {
     pub shell_fs: Arc<dyn FileSystem>,
     pub cloud_fs: Arc<CloudFileSystems>,
     pub auth_services: Arc<AuthServices>,
+    pub sftp_connections: Arc<SftpConnections>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 }
 
 impl Pane {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         start_path: VirtualPath,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         cloud_fs: Arc<CloudFileSystems>,
         auth_services: Arc<AuthServices>,
+        sftp_connections: Arc<SftpConnections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -37,6 +41,7 @@ impl Pane {
             shell_fs.clone(),
             cloud_fs.clone(),
             auth_services.clone(),
+            sftp_connections.clone(),
             factory.clone_box(),
             providers.clone(),
         );
@@ -48,6 +53,7 @@ impl Pane {
             shell_fs,
             cloud_fs,
             auth_services,
+            sftp_connections,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
         }
@@ -140,6 +146,7 @@ impl Pane {
             self.shell_fs.clone(),
             self.cloud_fs.clone(),
             self.auth_services.clone(),
+            self.sftp_connections.clone(),
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -225,6 +232,7 @@ mod tests {
             shell_fs,
             cloud_fs,
             auth_services,
+            SftpConnections::for_test(),
             factory,
             providers,
         )
