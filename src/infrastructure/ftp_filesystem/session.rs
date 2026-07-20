@@ -366,6 +366,10 @@ fn map_response(resp: Response) -> AppError {
 
 /// 550 応答の本文から [`AppError`] 種別を推定する。応答文はサーバー依存だが、権限不足・既存の
 /// 慣用句は概ね共通のため、それらを拾って残りを [`AppError::PathNotFound`] にフォールバックする。
+///
+/// **ベストエフォート**。部分文字列判定のため、ファイル名由来の誤分類（例:
+/// `nonexistent.dat not found` が `exist` に一致）は起こり得るが、影響はエラー種別（表示メッセージ）
+/// のみで挙動は変わらない。厳密化するなら操作文脈（MKD か DELE か等）を渡して分類する。
 fn classify_550(body: String) -> AppError {
     let lower = body.to_ascii_lowercase();
     if lower.contains("permission") || lower.contains("denied") || lower.contains("not allowed") {

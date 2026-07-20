@@ -44,19 +44,26 @@ impl<T: TlsStream> FtpReader<T> {
         }
     }
 
-    /// 転送完了応答（226）を読み、データ接続を閉じる。健全ならリースはそのままプールへ返る。
-    fn finalize(&mut self) {
+    /// 転送完了応答（226/250）を読み、データ接続を閉じる。健全ならリースはそのままプールへ返る。
+    ///
+    /// `finalize_retr_stream` の戻り値は**転送の成否そのもの**（426 Transfer aborted / 550 等なら
+    /// Err）。エラーは握り潰さず呼び出し側（`read`）へ伝播し、切り詰め・中断したダウンロードを
+    /// 「成功」と誤認させない（アップロード側 `FtpWriter::finalize`／`flush` と対称）。
+    fn finalize(&mut self) -> io::Result<()> {
         if self.finalized {
-            return;
+            return Ok(());
         }
         self.finalized = true;
-        if let Some(data) = self.data.take() {
-            let result = self.lease.get().with(|ftp| ftp.finalize_retr_stream(data));
-            if let Err(e) = result {
-                log::warn!("FTP finalize_retr_stream failed: {e}");
-                self.lease.poison();
-            }
+        if let Some(data) = self.data.take()
+            && let Err(e) = self.lease.get().with(|ftp| ftp.finalize_retr_stream(data))
+        {
+            // 転送異常。セッションを壊してプールへ返さず、エラーを伝播する。
+            self.lease.poison();
+            return Err(io::Error::other(format!(
+                "FTP finalize_retr_stream failed: {e}"
+            )));
         }
+        Ok(())
     }
 }
 
@@ -67,8 +74,8 @@ impl<T: TlsStream> Read for FtpReader<T> {
         };
         match data.read(buf) {
             Ok(0) => {
-                // データを読み切った → 制御応答を読んで正常終了する。
-                self.finalize();
+                // データを読み切った → 制御応答（226）を読む。転送異常なら EOF でなくエラーを返す。
+                self.finalize()?;
                 Ok(0)
             }
             Ok(n) => Ok(n),
