@@ -87,6 +87,10 @@ fn key_to_vk(token: &str) -> Option<u16> {
 pub fn parse_chord(s: &str) -> Result<Chord, String> {
     let mut ctrl = false;
     let mut shift = false;
+    // 注意: `+` を区切りにして「修飾子 + キー」を分離する。現行の対応キー集合（英数字・
+    // F1-24・named/symbol キー `\` `:` `^` `/`）は `+` を含まないため安全だが、将来 `+`
+    // （`VK_OEM_PLUS`）や `;`（ANSI 配列での `VK_OEM_1` 刻印）のように `+` を含む／紛らわしい
+    // 記号キーを対応表へ加える場合は、このトークン化（末尾セグメント＝キー）の見直しが必要。
     let parts: Vec<&str> = s.split('+').collect();
     // 末尾セグメントがキー、それ以外が修飾子。
     let (mods, key_seg) = parts.split_at(parts.len() - 1);

@@ -225,6 +225,12 @@ pub const BINDINGS: &[Binding] = &[
 /// [`BINDINGS`] に現れる **各コマンド 1 件**（`delete` のように 2 chord を持つコマンドも
 /// カタログ上は 1 件）。`I` / `A` / `T` はリスト版とツリー版で別コマンド（別 IDM）のため
 /// `info` / `tree_info` のように別名で個別に載せる。名前は snake_case で安定させる。
+///
+/// **ドキュメント同期**: ここの `name` はユーザー向けに `config.toml.example` の
+/// `[keybindings]` 節（コマンド名一覧）へ手書きで複製されている。名前の追加・変更・削除時は
+/// そちらも追随すること（`catalog_names_documented_in_example` テストが example との
+/// 一致を機械的に検証する）。`docs/specs/operations/keyboard.md` は一覧を持たず
+/// example を参照するのみ。
 pub const COMMAND_CATALOG: &[CommandSpec] = &[
     // ===== フォーカス非依存（Any）=====
     c("new_folder", Scope::Any, menu::IDM_DIR_NEW),
@@ -594,6 +600,23 @@ mod tests {
             for b in &COMMAND_CATALOG[i + 1..] {
                 assert_ne!(a.name, b.name, "コマンド名 '{}' が重複", a.name);
             }
+        }
+    }
+
+    #[test]
+    fn catalog_names_documented_in_example() {
+        // #41 nit: `[keybindings]` の「使えるコマンド名一覧」は COMMAND_CATALOG の手書き複製。
+        // 名前を追加/リネーム/削除した際に config.toml.example が静かに古くなるドリフトを、
+        // 各カタログ名が example に空白区切りトークンとして現れることの検証で機械的に防ぐ。
+        // （include_str! はこのソースファイルからの相対パスでコンパイル時に解決される。）
+        let example = include_str!("../../../config.toml.example");
+        let tokens: std::collections::HashSet<&str> = example.split_whitespace().collect();
+        for spec in COMMAND_CATALOG {
+            assert!(
+                tokens.contains(spec.name),
+                "コマンド名 '{}' が config.toml.example の一覧に無い（リネーム時は example も更新）",
+                spec.name
+            );
         }
     }
 
