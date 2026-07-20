@@ -156,8 +156,10 @@ c("copy_path", Scope::List, menu::IDM_COPY_PATH),
 
 ### 設計上の注意
 
-- **予約キー**: 特殊段が先に消費する `/`・`:`・`S`（単独）、`Ctrl`+英字、
-  `Enter`/`Esc`/`Tab`/`Backspace` へは割り当てても効きません（`parse::is_reserved` が warn）。
+- **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。特殊段が先に
+  消費する `/`・`:`・`S`（単独）・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace` に加え、
+  per-control ハンドラがコントロール既定へ素通しする単独の `PageUp`/`PageDown`/`F5`
+  （`Ctrl+PageUp`/`Ctrl+PageDown` はタブ操作の実束縛なので対象外）。
 - **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
   刻印です。束縛テーブルが持つのは仮想キーコードで、UI/設定で刻印を提示する際は配列差に注意。
 - **同一キーのフォーカス別動作**: 既定の `I`/`A`/`T`（リスト/ツリーで別コマンド）を*カスタム*で

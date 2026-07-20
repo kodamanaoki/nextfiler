@@ -14,8 +14,8 @@
 use super::Chord;
 use crate::presentation::keyboard::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_SPACE, VK_TAB,
+    VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_F1, VK_F5, VK_HOME, VK_INSERT, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_SPACE, VK_TAB,
 };
 
 /// 名前付きキー（複数文字トークン）→ 仮想キーコード。小文字で照合する。別名を含む。
@@ -149,13 +149,21 @@ pub fn format_chord(chord: Chord) -> String {
     s
 }
 
-/// この chord が「束縛テーブルより手前の特殊段」で消費される予約キーか（#41）。
+/// この chord が「束縛テーブルへ到達せず効かない」予約キーか（#41）。
 ///
-/// これらへ割り当てても [`dispatch`](super::super::handler) が特殊段で先に処理するため
-/// 束縛テーブルに載せても効かない。マージ時に警告してスキップする対象:
+/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。2 系統ある:
+///
+/// **A. `dispatch` の特殊段が先に消費する**（[`dispatch`](super::super::handler)）:
 /// - 単独（非 `Ctrl`）の `/`（即時フィルタ）・`:`（コマンドパレット）・`S`（検索モード）
 /// - `Enter` / `Esc` / `Tab` / `Backspace`（モード遷移・テキスト消費。修飾に依らず）
 /// - `Ctrl`+英字（インクリメンタルサーチ）
+///
+/// **B. per-control ハンドラがコントロール既定へ素通しする**
+/// （[`list_view`](super::super::handlers::list_view) / [`tree_view`](super::super::handlers::tree_view)）:
+/// - 単独（非 `Ctrl`）の `PageUp` / `PageDown` / `F5`。これらは #878 で「単独押下の
+///   ページ移動を温存」するため束縛テーブルより手前で素通しされる。`Ctrl+PageUp` /
+///   `Ctrl+PageDown`（タブ操作）は [`GlobalKeyHandler`](super::super::handlers::global) が
+///   先に拾って dispatch へ転送するため予約しない。
 pub fn is_reserved(chord: Chord) -> bool {
     let k = chord.key;
     if !chord.ctrl && matches!(k, KEY_SLASH | KEY_COLON | KEY_S) {
@@ -165,6 +173,11 @@ pub fn is_reserved(chord: Chord) -> bool {
         return true;
     }
     if chord.ctrl && (0x41..=0x5A).contains(&k) {
+        return true;
+    }
+    // 単独押下でコントロール既定（ページ移動等）へ素通しされるキー。Ctrl 併用の
+    // PageUp/PageDown はタブ操作の実束縛なので除外する（非 Ctrl のみ予約）。
+    if !chord.ctrl && (k == VK_PRIOR.0 || k == VK_NEXT.0 || k == VK_F5.0) {
         return true;
     }
     false
@@ -264,16 +277,25 @@ mod tests {
         assert!(is_reserved(Chord::plain(VK_RETURN.0)));
         assert!(is_reserved(Chord::plain(VK_ESCAPE.0)));
         assert!(is_reserved(Chord::plain(VK_TAB.0)));
+        // 単独のページ移動・更新キー（per-control ハンドラが素通しする）。
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_NEXT, VK_PRIOR};
+        assert!(is_reserved(Chord::plain(VK_PRIOR.0)));
+        assert!(is_reserved(Chord::plain(VK_NEXT.0)));
+        assert!(is_reserved(Chord::plain(VK_F5.0)));
     }
 
     #[test]
     fn non_reserved_defaults_pass() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NEXT, VK_PRIOR};
         // 既定で使う通常のコマンドキーは予約に該当しない。
+        // Ctrl+PageUp/PageDown（タブ操作の実束縛）も予約しない（非 Ctrl のみ予約）。
         for c in [
             Chord::plain(KEY_K),
             Chord::plain(KEY_D),
             Chord::shift(KEY_C),
             Chord::ctrl(KEY_INSERT),
+            Chord::ctrl(VK_PRIOR.0),
+            Chord::ctrl(VK_NEXT.0),
         ] {
             assert!(!is_reserved(c), "{c:?} を予約扱いしてはいけない");
         }

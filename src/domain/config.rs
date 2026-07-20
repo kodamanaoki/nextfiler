@@ -178,8 +178,9 @@ pub struct AppConfig {
     ///
     /// 記載のない chord は既定のまま。1 つの chord を書くとその chord は全フォーカス文脈で
     /// 再定義される（scope はコマンド名から導出）。不正なコマンド名・パース不能な chord・
-    /// 予約キー（`/` `:` `S` 単独・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`）への割当は
-    /// 起動時に `log::warn!` してスキップし、既定へフォールバックする。
+    /// 予約キー（`/` `:` `S` 単独・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`・
+    /// `PageUp`/`PageDown`/`F5` 単独）への割当は起動時に `log::warn!` してスキップし、
+    /// 既定へフォールバックする。
     ///
     /// `folder_views` と同じく `#[serde(flatten)]` は使わず（`toml::Value::try_into` で
     /// 取りこぼすため）、`BTreeMap<String, String>` で「chord → コマンド名」として持つ。

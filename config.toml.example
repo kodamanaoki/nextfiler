@@ -124,6 +124,8 @@ mode = "system"
 #   - 単独の /（即時フィルタ）・:（コマンドパレット）・S（検索モード）
 #   - Ctrl+英字（インクリメンタルサーチ）
 #   - Enter / Esc / Tab / Backspace
+#   - 単独の PageUp / PageDown / F5（コンポーネント既定のページ移動等へ素通し。
+#     ただし Ctrl+PageUp / Ctrl+PageDown はタブ切替として割当可）
 #
 # [keybindings]
 # "K"           = "new_folder"        # 例: 既定どおり（明示しても可）

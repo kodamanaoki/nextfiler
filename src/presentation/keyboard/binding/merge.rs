@@ -182,6 +182,22 @@ mod tests {
     }
 
     #[test]
+    fn reserved_navigation_key_is_rejected() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_PRIOR;
+        // 単独 PageUp は per-control ハンドラが素通しするため予約。割当は無視される。
+        let table = build_effective(&config_with(&[("PageUp", "delete")]));
+        assert_eq!(
+            command_for_in(&table, Chord::plain(VK_PRIOR.0), Scope::List),
+            None
+        );
+        // Ctrl+PageUp（タブ操作の既定）は予約でないため元のまま残る。
+        assert_eq!(
+            command_for_in(&table, Chord::ctrl(VK_PRIOR.0), Scope::List),
+            Some(menu::IDM_TAB_PREV)
+        );
+    }
+
+    #[test]
     fn scope_specific_command_lands_in_its_scope() {
         // tree_info を O へ割当 → ツリーで有効、リストでは無効。
         let table = build_effective(&config_with(&[("O", "tree_info")]));
