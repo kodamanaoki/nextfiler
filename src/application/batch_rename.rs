@@ -548,18 +548,35 @@ mod tests {
     }
 
     #[test]
-    fn plan_exists_check_ignores_own_path() {
-        // 変化する項目の新名が自分自身の旧パスと一致することは通常ないが、exists が自分の
-        // 旧パスを返しても衝突扱いにしないことを確認する（case 差のみの改名などの布石）。
-        let rule = FixedStringReplace::new("a", "a"); // 実質無変化 → Unchanged
+    fn plan_identical_name_is_unchanged_even_if_exists() {
+        // 新名 == 旧名 は Unchanged（Ok ではないため 3rd pass の exists チェックの対象外）。
+        let rule = FixedStringReplace::new("a", "a"); // 実質無変化
         let plan = build_plan(
             &items(&[("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
             |_| true, // すべて存在するとみなす
         );
-        // 無変化なので Unchanged（Ok ではないため exists チェックの対象外）。
         assert_eq!(plan.entries[0].status, EntryStatus::Unchanged);
+    }
+
+    #[test]
+    fn plan_case_only_rename_is_ok_despite_exists() {
+        // case のみ変える改名（FILE.txt -> file.txt）は Ok 分岐を通る（新名 != 旧名）。
+        // 新パスは case 無視では自分の旧パスと一致するため、exists(new)=true でも
+        // 3rd pass の `path_key(new) != path_key(old)` ガードで ExistsOnDisk にならない。
+        let rule = FixedStringReplace::new("FILE", "file");
+        let new_path = PathBuf::from("C:\\d\\file.txt");
+        let plan = build_plan(
+            &items(&[("C:\\d\\FILE.txt", "FILE.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            // 改名先（case 違い）が既に存在するとみなしても、自分自身なので衝突扱いしない。
+            |p| p == new_path,
+        );
+        assert_eq!(plan.entries[0].new_name, "file.txt");
+        assert_eq!(plan.entries[0].new_path, new_path);
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
     }
 
     #[test]
