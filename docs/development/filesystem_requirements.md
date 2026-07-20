@@ -152,15 +152,20 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 
 ### SFTP（#539）の写像
 
-| 要素 | 実装方針 |
+実装済み（`infrastructure/sftp_filesystem/`）。async な `russh` を provider が所有する tokio
+ランタイム上で `block_on` して同期契約へ橋渡しする。
+
+| 要素 | 実装 |
 |------|----------|
-| クレート | `ssh2`（libssh2 バインディング、同期）等 |
-| `Session` | SSH セッション + 開いた `Sftp` チャネル |
-| `connect` | `Credential::PrivateKey`（鍵+パスフレーズ）/ `UsernamePassword` で認証。`timeout` を TCP に設定 |
-| `list_dir` | `Sftp::readdir` |
-| `open_read`/`open_write` | `Sftp::open` の `File`（`Read`/`Write`）を `SessionLease` で占有して返す（`lease.get_mut()` で I/O。健全終了でプール返却／I/O 失敗時は `lease.poison()`） |
-| `rename` / `move_one` | POSIX `rename`（別ディレクトリへの移動もサーバーサイドで可能） |
-| `copy_one` / native | 素の SFTP にサーバーサイド copy は無い。capability フラグは copy/move 一体のため、`supports_native_transfer` は**既定 `false` のまま**にして copy/move をストリーミング（move=copy+delete）へ流すのが安全（native move=rename を使いたければ `copy_one` を download+upload で実装し双方を native 化して `true` を返す） |
+| クレート | `russh` 0.62 + `russh-sftp` 2.3（純 Rust・async・既存 `ring` を再利用し新規 C 依存なし） |
+| `Session` | SSH 接続ハンドル + 開いた `SftpSession` サブシステム |
+| `connect` | `Credential::PrivateKey`（鍵+パスフレーズ）/ `UsernamePassword` で認証。ホスト鍵は known_hosts で TOFU 検証。`timeout` を接続確立に適用（SSH トランス層は keepalive で上限化） |
+| `list_dir` / `stat` | `SftpSession::read_dir` / `metadata` |
+| `open_read` | `SftpSession::open` の `File` を `SftpReader`（`Read`）で包み `SessionLease` で 1 本占有（健全終了でプール返却／I/O 失敗時 `lease.poison()`） |
+| `open_write` | `SftpSession::create`（`CREATE\|TRUNCATE\|WRITE`）の `File` を `SftpWriter`（`Write`）で包む。`flush` で ack をドレインし耐久性を確保。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |
+| `create_dir` / `create_file` / `rename` | `create_dir` / `create`（空ファイル）/ POSIX `rename`（同一ディレクトリ内改名） |
+| `delete_one` | `symlink_metadata` で種別判定。ディレクトリは配下を再帰削除後 `remove_dir`、それ以外は `remove_file`（シンボリックリンクは辿らずリンク自体を削除） |
+| `copy_one` / native | 素の SFTP にサーバーサイド copy は無い。capability フラグは copy/move 一体のため、`supports_native_transfer` は**既定 `false` のまま**にして copy/move をストリーミング（copy=download+upload、move=copy+delete）へ流す。POSIX `rename` を使った同一サーバー move のネイティブ最適化は後続 Issue で検討 |
 | `is_fatal_disconnect` | 既定（ソケット断） |
 
 ### FTP / FTPS（#871）の写像

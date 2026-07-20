@@ -22,7 +22,7 @@ use russh_sftp::protocol::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -662,4 +662,71 @@ fn test_open_write_honors_cancellation() {
     // 再試行してしまうため、そこには該当させない。
     let err = writer.write_all(b"never committed").unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Other);
+}
+
+/// ローカル → SFTP のクロス FS コピーを実プロトコルで通す。ジョブ層の
+/// [`cross_fs_copy_items`](crate::application::job_manager::cross_fs_copy_items) が、実
+/// [`LocalFileSystem`](crate::infrastructure::local_filesystem::LocalFileSystem) の `open_read` と
+/// SFTP の `open_write` を橋渡しして 1 ファイルをアップロードすることを確認する（同一サーバー
+/// コピーではなく、別 FS 間ストリーミング経路の検証）。
+#[test]
+fn test_cross_fs_copy_local_to_sftp() {
+    use crate::application::job_manager::cross_fs_copy_items;
+    use crate::domain::file_system::ProgressInfo;
+    use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+    use std::io::Write as _;
+
+    // 宛先: in-process SFTP サーバー。
+    let (port, _server_rt) = start_server(writable_tree());
+    let runtime = client_runtime();
+    let known_hosts_dir = tempfile::tempdir().unwrap();
+    let known_hosts = Arc::new(KnownHostsStore::with_path(
+        known_hosts_dir.path().join("known_hosts.json"),
+    ));
+    let provider = SftpProvider::new(runtime.clone(), known_hosts.clone());
+    let captured = provider
+        .probe_host_key("127.0.0.1", port, Duration::from_secs(10))
+        .unwrap();
+    known_hosts
+        .insert("127.0.0.1", port, &captured.fingerprint)
+        .unwrap();
+    let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(ConnectionFileSystem::new(pool));
+
+    // 出所: 実ローカル FS 上の一時ファイル。
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_path = src_dir.path().join("local.txt");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+    std::fs::File::create(&src_path)
+        .unwrap()
+        .write_all(&payload)
+        .unwrap();
+    let src_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+
+    let delegate = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&delegate, false);
+    let progress = |_p: ProgressInfo| {};
+    let (outcomes, result) = cross_fs_copy_items(
+        vec![src_path.clone()],
+        src_fs,
+        PathBuf::from("/upload"),
+        dest_fs.clone(),
+        &progress,
+        None,
+        &mut conflict,
+    );
+    result.expect("cross-fs copy local -> sftp should succeed");
+    assert_eq!(outcomes.len(), 1);
+
+    // SFTP 側に同名でアップロードされ、バイトが一致する。
+    let uploaded = dest_fs.get_item(Path::new("/upload/local.txt")).unwrap();
+    assert_eq!(uploaded.size, payload.len() as u64);
+    let mut reader = dest_fs.open_read(Path::new("/upload/local.txt")).unwrap();
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
+    assert_eq!(
+        buf, payload,
+        "cross-fs uploaded bytes must match the local source"
+    );
 }
