@@ -198,24 +198,36 @@ fn lookup_exact(chord: Chord, scope: Scope) -> Option<usize> {
 
 /// `chord`（フォーカス `scope`）に束縛された Command ID を引く。
 ///
-/// 完全一致が無く `Shift` 押下時は、`Shift` を外した chord で再試行する（**shift フォールバック**）。
-/// これにより「`Shift+C` / `Shift+M` / `Shift+L` のような shift 専用束縛は保ちつつ、その他の
-/// コマンドキー（`K` 等）は shift を無視する」現状を忠実に再現する。例: `Shift+K` は `K` の
-/// 束縛（新規フォルダー）へ、ツリーでの `Shift+C` は List 専用の登録転送に一致せず `C`（コピー）へ。
+/// 完全一致が無ければ、修飾を段階的に外して再試行する（**修飾フォールバック**）:
+/// `完全一致 → Shift を外す → Ctrl を外す → 両方外す`。これにより旧 dispatch の忠実再現:
+/// - **Shift フォールバック**: `Shift+C/M/L` のような shift 専用束縛は完全一致で先に確定しつつ、
+///   その他のコマンドキー（`K` 等）は shift を無視する。例: `Shift+K` は `K`（新規フォルダー）へ、
+///   ツリーの `Shift+C` は List 専用の登録転送に一致せず `C`（コピー）へ。
+/// - **Ctrl フォールバック**: 旧 dispatch は非英字コマンドキー（`Space/Home/End/Delete/1..4/\`）を
+///   vkey のみで処理し Ctrl を無視していた。`Ctrl+Delete`＝削除・`Ctrl+Space`＝選択トグル・
+///   `Ctrl+1`＝単一ペイン等をそのまま維持する。英字の `Ctrl` 併用は本関数の手前で検索が消費する
+///   ため到達せず、`Ctrl` 専用のタブ操作（`Ctrl+Insert` 等）は完全一致で先に確定するため壊れない。
+///
+/// フォールバックは修飾を**外すだけ**で足さないため、単独キー（`Insert` 単独等）が `Ctrl` 専用束縛
+/// （`Ctrl+Insert`）を誤って引くことはない。
 pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
-    lookup_exact(chord, scope).or_else(|| {
-        if chord.shift {
-            lookup_exact(
-                Chord {
-                    shift: false,
-                    ..chord
-                },
-                scope,
-            )
-        } else {
-            None
-        }
-    })
+    let relaxations = [
+        chord,
+        Chord {
+            shift: false,
+            ..chord
+        },
+        Chord {
+            ctrl: false,
+            ..chord
+        },
+        Chord {
+            ctrl: false,
+            shift: false,
+            ..chord
+        },
+    ];
+    relaxations.into_iter().find_map(|c| lookup_exact(c, scope))
 }
 
 /// このキーをリスト / ツリービューのフォーカス時に横取り（コントロール既定を抑止して dispatch へ
@@ -334,9 +346,57 @@ mod tests {
             command_for(Chord::ctrl(VK_INSERT.0), Scope::List),
             Some(menu::IDM_TAB_NEW)
         );
-        // Ctrl なしのタブ操作キーは未束縛（コントロール既定へ）。
+        // Ctrl なしのタブ操作キーは未束縛（コントロール既定へ）。修飾フォールバックは修飾を
+        // 外すだけで足さないため、単独 Insert が Ctrl+Insert 束縛を誤って引くことはない。
         assert_eq!(command_for(Chord::plain(VK_INSERT.0), Scope::List), None);
         assert_eq!(command_for(Chord::plain(VK_PRIOR.0), Scope::List), None);
+    }
+
+    #[test]
+    fn ctrl_fallback_preserves_non_alpha_commands() {
+        // 旧 dispatch は非英字コマンドキーを vkey のみで処理し Ctrl を無視していた。
+        // Ctrl+Delete=削除 / Ctrl+Space=選択トグル / Ctrl+Home=全選択 / Ctrl+1=単一ペイン /
+        // Ctrl+\=ルート を維持する。
+        let ctrl = |key| Chord {
+            key,
+            ctrl: true,
+            shift: false,
+        };
+        assert_eq!(
+            command_for(ctrl(VK_DELETE.0), Scope::List),
+            Some(menu::IDM_EDIT_DELETE)
+        );
+        assert_eq!(
+            command_for(ctrl(VK_SPACE.0), Scope::List),
+            Some(menu::IDM_SELECT_TOGGLE)
+        );
+        assert_eq!(
+            command_for(ctrl(VK_HOME.0), Scope::List),
+            Some(menu::IDM_SELECT_ALL_TOGGLE)
+        );
+        assert_eq!(
+            command_for(ctrl(KEY_1), Scope::List),
+            Some(menu::IDM_VIEW_SINGLE_PANE)
+        );
+        assert_eq!(
+            command_for(ctrl(KEY_BACKSLASH), Scope::List),
+            Some(menu::IDM_NAV_ROOT)
+        );
+        // Ctrl 専用のタブ操作は完全一致が優先され、フォールバックで別コマンドに化けない。
+        assert_eq!(
+            command_for(ctrl(VK_INSERT.0), Scope::List),
+            Some(menu::IDM_TAB_NEW)
+        );
+        // Ctrl+Shift でも（Shift→Ctrl の順で外し）plain コマンドへ到達する。
+        let ctrl_shift_delete = Chord {
+            key: VK_DELETE.0,
+            ctrl: true,
+            shift: true,
+        };
+        assert_eq!(
+            command_for(ctrl_shift_delete, Scope::List),
+            Some(menu::IDM_EDIT_DELETE)
+        );
     }
 
     #[test]
