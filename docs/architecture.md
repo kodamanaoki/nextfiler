@@ -258,6 +258,7 @@ src/
 | `archive_filesystem.rs`                     | `FileSystem` トレイトのアーカイブファイルシステム実装（読み取り専用） |
 | `zip_provider.rs` 他 `*_provider.rs`        | `ArchiveProvider` 実装。ZIP / RAR / 7z / tar 系 / gz / xz / zst / lz4 / CAB / ISO / LZH に対応。詳細: [`development/archive_providers.md`](development/archive_providers.md) |
 | `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` / `box_filesystem.rs` | クラウドストレージの `FileSystem` 実装。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) / [Box](specs/filesystem/box.md) |
+| `connection_filesystem.rs` (`connection_filesystem/`) | 接続型（非HTTP）プロトコル FS の共通基盤（`ConnectionFileSystem<P>` + `ConnectionPool<P>`）。SFTP/FTP 等のセッション/接続プール/再接続を集約。新 FS の基盤選択と最低要件: [`development/filesystem_requirements.md`](development/filesystem_requirements.md) |
 | `smb_filesystem.rs`                         | SMB（ネットワーク共有）の `FileSystem` 実装                   |
 | `shell_filesystem.rs`                       | シェルネームスペース（PC / ごみ箱等）の `FileSystem` 実装     |
 | `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`） |
