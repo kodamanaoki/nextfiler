@@ -1,0 +1,325 @@
+//! SSH 接続の確立と SFTP セッション（#539）。
+//!
+//! russh でホストへ接続し、ホスト鍵を [`KnownHostsStore`] で検証（TOFU）してから
+//! パスワード／秘密鍵で認証し、`sftp` サブシステムを開いて
+//! [`russh_sftp::client::SftpSession`] を得る。すべて async のため、呼び出し側
+//! （[`super::provider::SftpProvider`]）が所有する tokio ランタイム上で `block_on`
+//! して同期の [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider)
+//! 契約へ橋渡しする。
+
+use crate::domain::credential::Credential;
+use crate::domain::error::AppError;
+use crate::infrastructure::sftp_filesystem::host_key::{
+    CapturedHostKey, HostKeyStatus, KnownHostsStore,
+};
+use russh::client::{self, Handle};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, load_secret_key};
+use russh_sftp::client::SftpSession as RusshSftpSession;
+use std::io::ErrorKind;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// ホスト鍵の受理ポリシー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostKeyMode {
+    /// 記録済みかつ一致する鍵のみ受理する（通常接続）。
+    Strict,
+    /// どの鍵も受理し、提示鍵と評価結果を捕捉するだけにする（TOFU プローブ）。
+    CaptureOnly,
+}
+
+/// russh のクライアントハンドラー。ホスト鍵検証を [`KnownHostsStore`] へ委ねる。
+struct ClientHandler {
+    known_hosts: Arc<KnownHostsStore>,
+    host: String,
+    port: u16,
+    mode: HostKeyMode,
+    /// 検証中に捕捉したサーバー提示鍵（接続後に呼び出し側が参照する）。
+    captured: Arc<Mutex<Option<CapturedHostKey>>>,
+}
+
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKey,
+    ) -> Result<bool, Self::Error> {
+        let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
+        let status = self
+            .known_hosts
+            .evaluate(&self.host, self.port, &fingerprint);
+        *self.captured.lock().unwrap() = Some(CapturedHostKey {
+            fingerprint,
+            status: status.clone(),
+        });
+        let accept = match self.mode {
+            HostKeyMode::Strict => status == HostKeyStatus::Match,
+            HostKeyMode::CaptureOnly => true,
+        };
+        Ok(accept)
+    }
+}
+
+/// 確立済みの SFTP セッション（1 本の SSH 接続 + 開いた SFTP サブシステム）。
+///
+/// [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) が保持し、
+/// 単位操作へ `&SftpSession` として貸し出す。`Send` を満たす（プールを跨いで別スレッドの
+/// バックグラウンドジョブへ渡り得るため）。
+pub struct SftpSession {
+    /// SSH 接続ハンドル。保持している間だけ接続が生きる（drop で切断）。
+    _ssh: Handle<ClientHandler>,
+    /// SFTP サブシステム。単位操作はここへ委譲する。
+    pub(crate) sftp: RusshSftpSession,
+}
+
+/// ホスト鍵検証だけを行い、サーバー提示鍵を捕捉して切断する（TOFU プローブ）。
+///
+/// 認証前の鍵交換で [`check_server_key`](ClientHandler::check_server_key) が呼ばれるため、
+/// 資格情報なしでホスト鍵のフィンガープリントと [`HostKeyStatus`] を得られる。UI の TOFU
+/// ダイアログが、本関数の結果（未知／一致／不一致）に応じて受理を確認し、受理なら
+/// [`KnownHostsStore::insert`] で記録してから通常接続する。
+pub(crate) async fn probe_host_key(
+    config: Arc<client::Config>,
+    host: &str,
+    port: u16,
+    known_hosts: Arc<KnownHostsStore>,
+    connect_timeout: Duration,
+) -> Result<CapturedHostKey, AppError> {
+    let captured: Arc<Mutex<Option<CapturedHostKey>>> = Arc::new(Mutex::new(None));
+    let handler = ClientHandler {
+        known_hosts,
+        host: host.to_string(),
+        port,
+        // どの鍵も受理して捕捉するだけ（記録済みでなくてもハンドシェイクを通す）。
+        mode: HostKeyMode::CaptureOnly,
+        captured: captured.clone(),
+    };
+    let connect_fut = client::connect(config, (host, port), handler);
+    // ハンドシェイク完了で check_server_key が呼ばれ、captured に鍵が入る。ハンドルは
+    // ここで drop し接続を閉じる（プローブは鍵取得だけが目的）。
+    match tokio::time::timeout(connect_timeout, connect_fut).await {
+        Ok(Ok(_handle)) => {}
+        Ok(Err(e)) => return Err(map_ssh_error(e)),
+        Err(_elapsed) => {
+            return Err(AppError::Io(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("SFTP connect timed out: {host}:{port}"),
+            )));
+        }
+    }
+    captured.lock().unwrap().clone().ok_or_else(|| {
+        AppError::InternalError("SFTP host key was not captured during handshake".to_string())
+    })
+}
+
+/// ホストへ接続し、ホスト鍵検証（[`HostKeyMode::Strict`]）・認証・SFTP サブシステム確立まで
+/// 行う（async）。
+///
+/// 未知／不一致のホスト鍵は [`check_server_key`](ClientHandler::check_server_key) が拒否し、
+/// 接続は [`AppError::AuthenticationError`] で失敗する（未知は TOFU 未受理、不一致は改竄疑い）。
+pub(crate) async fn establish(
+    config: Arc<client::Config>,
+    host: &str,
+    port: u16,
+    user: &str,
+    credential: Option<&Credential>,
+    known_hosts: Arc<KnownHostsStore>,
+    connect_timeout: Duration,
+) -> Result<SftpSession, AppError> {
+    let captured: Arc<Mutex<Option<CapturedHostKey>>> = Arc::new(Mutex::new(None));
+    let handler = ClientHandler {
+        known_hosts,
+        host: host.to_string(),
+        port,
+        mode: HostKeyMode::Strict,
+        captured: captured.clone(),
+    };
+
+    // 接続確立に上限を設ける（無応答サーバーでのハングを防ぐ）。
+    let connect_fut = client::connect(config, (host, port), handler);
+    let mut handle = match tokio::time::timeout(connect_timeout, connect_fut).await {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(e)) => {
+            // 接続失敗。ホスト鍵拒否（未知／不一致）なら分かりやすいメッセージにする。
+            return Err(map_connect_error(e, &captured));
+        }
+        Err(_elapsed) => {
+            return Err(AppError::Io(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("SFTP connect timed out: {host}:{port}"),
+            )));
+        }
+    };
+
+    authenticate(&mut handle, user, credential).await?;
+
+    // SFTP サブシステムを開く。
+    let channel = handle.channel_open_session().await.map_err(map_ssh_error)?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(map_ssh_error)?;
+    let sftp = RusshSftpSession::new(channel.into_stream())
+        .await
+        .map_err(map_sftp_error)?;
+
+    Ok(SftpSession { _ssh: handle, sftp })
+}
+
+/// パスワード／秘密鍵で認証する。SFTP は資格情報必須（匿名・OAuth は非対応）。
+async fn authenticate(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    credential: Option<&Credential>,
+) -> Result<(), AppError> {
+    let success = match credential {
+        Some(Credential::UsernamePassword {
+            username, password, ..
+        }) => {
+            let user = resolve_user(user, username)?;
+            handle
+                .authenticate_password(user, password)
+                .await
+                .map_err(map_ssh_error)?
+                .success()
+        }
+        Some(Credential::PrivateKey {
+            username,
+            key_path,
+            passphrase,
+        }) => {
+            let user = resolve_user(user, username)?;
+            let key = load_secret_key(key_path, passphrase.as_deref()).map_err(|e| {
+                AppError::AuthenticationError(format!("failed to load private key: {e}"))
+            })?;
+            // RSA 鍵はサーバーが受け入れる最良のハッシュ（rsa-sha2-256/512）を選ぶ。
+            // 非 RSA 鍵では PrivateKeyWithHashAlg 側で無視される。
+            let hash_alg: Option<HashAlg> = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+            handle
+                .authenticate_publickey(user, key)
+                .await
+                .map_err(map_ssh_error)?
+                .success()
+        }
+        Some(Credential::Oauth(_)) | None => {
+            return Err(AppError::AuthenticationError(
+                "SFTP requires a password or private key credential".to_string(),
+            ));
+        }
+    };
+
+    if success {
+        Ok(())
+    } else {
+        Err(AppError::AuthenticationError(
+            "SFTP authentication failed (credentials rejected)".to_string(),
+        ))
+    }
+}
+
+/// 接続に使うユーザー名を決める。プロファイル（URL）のユーザーを優先し、空なら資格情報側を使う。
+fn resolve_user<'a>(profile_user: &'a str, credential_user: &'a str) -> Result<&'a str, AppError> {
+    let user = if !profile_user.is_empty() {
+        profile_user
+    } else {
+        credential_user
+    };
+    if user.is_empty() {
+        Err(AppError::AuthenticationError(
+            "SFTP username is required".to_string(),
+        ))
+    } else {
+        Ok(user)
+    }
+}
+
+/// 接続確立エラーを [`AppError`] へ写像する。ホスト鍵拒否は捕捉した評価結果で
+/// 分かりやすいメッセージにする。
+fn map_connect_error(
+    error: russh::Error,
+    captured: &Arc<Mutex<Option<CapturedHostKey>>>,
+) -> AppError {
+    // ホスト鍵拒否（check_server_key が false）は russh 内部でエラーになる。捕捉した
+    // 評価結果があれば、未知（TOFU 未受理）か不一致（改竄疑い）かを明示する。
+    if let Some(captured) = captured.lock().unwrap().clone() {
+        match captured.status {
+            HostKeyStatus::New => {
+                return AppError::AuthenticationError(format!(
+                    "unknown host key (not yet trusted): {}",
+                    captured.fingerprint
+                ));
+            }
+            HostKeyStatus::Mismatch { stored } => {
+                return AppError::AuthenticationError(format!(
+                    "host key mismatch! stored={stored} presented={} — possible man-in-the-middle",
+                    captured.fingerprint
+                ));
+            }
+            HostKeyStatus::Match => {}
+        }
+    }
+    map_ssh_error(error)
+}
+
+/// russh のエラーを [`AppError`] へ写像する。ソケット断は [`AppError::Io`] の切断系
+/// [`ErrorKind`] へ落とし、プールの自動再接続（`is_disconnect_io_error`）を効かせる。
+pub(crate) fn map_ssh_error(error: russh::Error) -> AppError {
+    match error {
+        // 下層ソケットのエラーはそのまま（ErrorKind を保持）。
+        russh::Error::IO(e) => AppError::Io(e),
+        // 明示的な切断系はソケット断として扱う（プールが 1 回再接続する）。
+        russh::Error::Disconnect
+        | russh::Error::HUP
+        | russh::Error::SendError
+        | russh::Error::ConnectionTimeout => AppError::Io(std::io::Error::new(
+            ErrorKind::ConnectionReset,
+            error.to_string(),
+        )),
+        russh::Error::KeepaliveTimeout | russh::Error::InactivityTimeout => {
+            AppError::Io(std::io::Error::new(ErrorKind::TimedOut, error.to_string()))
+        }
+        russh::Error::Elapsed(_) => {
+            AppError::Io(std::io::Error::new(ErrorKind::TimedOut, error.to_string()))
+        }
+        // 認証・鍵まわりは認証エラーへ。
+        russh::Error::NotAuthenticated
+        | russh::Error::NoAuthMethod
+        | russh::Error::UnsupportedAuthMethod
+        | russh::Error::PacketAuth
+        | russh::Error::WrongServerSig
+        | russh::Error::Keys(_) => AppError::AuthenticationError(error.to_string()),
+        other => AppError::InternalError(format!("SSH error: {other}")),
+    }
+}
+
+/// russh-sftp のエラーを [`AppError`] へ写像する。SFTP ステータスコードを既存の
+/// [`AppError`] 種別へ対応させ、チャネル断は切断系 [`AppError::Io`] にする。
+pub(crate) fn map_sftp_error(error: russh_sftp::client::error::Error) -> AppError {
+    use russh_sftp::client::error::Error as SftpError;
+    use russh_sftp::protocol::StatusCode;
+    match error {
+        SftpError::Status(status) => match status.status_code {
+            StatusCode::NoSuchFile => AppError::PathNotFound(status.error_message),
+            StatusCode::PermissionDenied => AppError::PermissionDenied(status.error_message),
+            _ => AppError::Io(std::io::Error::other(format!(
+                "SFTP error ({:?}): {}",
+                status.status_code, status.error_message
+            ))),
+        },
+        // チャネル／ソケット断は切断系として扱い、プールの再接続を効かせる。
+        SftpError::IO(msg) | SftpError::UnexpectedBehavior(msg) => {
+            AppError::Io(std::io::Error::new(ErrorKind::ConnectionReset, msg))
+        }
+        SftpError::Timeout => {
+            AppError::Io(std::io::Error::new(ErrorKind::TimedOut, "SFTP timeout"))
+        }
+        other => AppError::Io(std::io::Error::other(format!("SFTP error: {other}"))),
+    }
+}

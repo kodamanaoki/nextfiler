@@ -144,6 +144,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                     None => load_stock_icon_copy(SIID_MYNETWORK),
                 }
             }
+            // SFTP はリモートサーバーを表すネットワークのストックアイコン
+            VirtualPath::Sftp { .. } => load_stock_icon_copy(SIID_MYNETWORK),
             // 検索結果タブは検索のストックアイコン（虫めがね）
             VirtualPath::Search { .. } => load_stock_icon_copy(SIID_FIND),
         }

@@ -2468,3 +2468,175 @@ fn test_child_for_listing_item_shell_parsing_name() {
         VirtualPath::from_string("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
     );
 }
+
+// ─── SFTP（#539） ─────────────────────────────────────────────────────────
+
+fn sample_sftp(path: &str) -> VirtualPath {
+    VirtualPath::Sftp {
+        host: "example.com".to_string(),
+        port: 22,
+        user: "alice".to_string(),
+        path: path.to_string(),
+    }
+}
+
+#[test]
+fn test_sftp_canonical_url_round_trip() {
+    let vp = sample_sftp("/home/alice/docs");
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "sftp://alice@example.com:22/home/alice/docs");
+    // to_canonical_url() → from_string() の往復で元に戻る。
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_sftp_round_trip_root() {
+    let vp = sample_sftp("/");
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "sftp://alice@example.com:22/");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_sftp_round_trip_custom_port() {
+    let vp = VirtualPath::Sftp {
+        host: "10.0.0.5".to_string(),
+        port: 2222,
+        user: "bob".to_string(),
+        path: "/srv/data".to_string(),
+    };
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "sftp://bob@10.0.0.5:2222/srv/data");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_sftp_round_trip_space_and_multibyte_in_path() {
+    // path にスペース・日本語を含む場合、canonical URL ではエンコードされ、
+    // from_string でデコードして元へ戻る。
+    let vp = sample_sftp("/home/alice/My Docs/資料");
+    let canonical = vp.to_canonical_url();
+    assert_eq!(
+        canonical,
+        "sftp://alice@example.com:22/home/alice/My%20Docs/%E8%B3%87%E6%96%99"
+    );
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_sftp_parse_default_port_when_omitted() {
+    // :port 省略時は既定 22。
+    let parsed = VirtualPath::from_string("sftp://alice@example.com/home");
+    assert_eq!(parsed, sample_sftp("/home"));
+}
+
+#[test]
+fn test_sftp_parse_no_path_is_root() {
+    // /path 省略時はサーバールート `/`。
+    let parsed = VirtualPath::from_string("sftp://alice@example.com:22");
+    assert_eq!(parsed, sample_sftp("/"));
+}
+
+#[test]
+fn test_sftp_parse_no_user() {
+    // user@ 省略時は空ユーザー（接続時に補完する）。
+    let parsed = VirtualPath::from_string("sftp://example.com:22/home");
+    assert_eq!(
+        parsed,
+        VirtualPath::Sftp {
+            host: "example.com".to_string(),
+            port: 22,
+            user: String::new(),
+            path: "/home".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_sftp_parent() {
+    let vp = sample_sftp("/home/alice/docs");
+    let parent = vp.expect_parent("sftp parent");
+    assert_eq!(parent, sample_sftp("/home/alice"));
+    // さらに遡る。
+    assert_eq!(parent.expect_parent("sftp parent2"), sample_sftp("/home"));
+    // 直下 `/home` の親はルート `/`。
+    assert_eq!(
+        sample_sftp("/home").expect_parent("sftp parent3"),
+        sample_sftp("/")
+    );
+    // ルート `/` に親は無い。
+    assert_eq!(sample_sftp("/").parent(), None);
+}
+
+#[test]
+fn test_sftp_join() {
+    // ルートからの join は二重スラッシュを作らない。
+    assert_eq!(sample_sftp("/").join("home"), sample_sftp("/home"));
+    assert_eq!(
+        sample_sftp("/home/alice").join("docs"),
+        sample_sftp("/home/alice/docs")
+    );
+}
+
+#[test]
+fn test_sftp_file_name() {
+    assert_eq!(
+        sample_sftp("/home/alice/docs").file_name().as_deref(),
+        Some("docs")
+    );
+    // ルート `/` の表示名はホスト名（タブ名等に使う）。
+    assert_eq!(sample_sftp("/").file_name().as_deref(), Some("example.com"));
+}
+
+#[test]
+fn test_sftp_normalize_resolves_dot_dot() {
+    let vp = sample_sftp("/home/alice/../bob/./docs");
+    assert_eq!(vp.normalize(), sample_sftp("/home/bob/docs"));
+    // ルートは維持。
+    assert_eq!(sample_sftp("/").normalize(), sample_sftp("/"));
+}
+
+#[test]
+fn test_sftp_predicates_and_classification() {
+    let vp = sample_sftp("/home");
+    assert!(vp.is_sftp());
+    // SFTP はクラウドでも ID ベースでもなく、OAuth ServiceType も持たない。
+    assert!(!vp.is_cloud());
+    assert!(!vp.is_id_based());
+    assert_eq!(vp.service_type(), None);
+    assert_eq!(vp.as_physical_path(), None);
+}
+
+#[test]
+fn test_sftp_fs_boundary_and_to_fs_path_are_server_path() {
+    // FS 操作・転送境界にはサーバー上の絶対パスを渡す（canonical URL ではない）。
+    let vp = sample_sftp("/home/alice/docs");
+    assert_eq!(vp.to_fs_path(), PathBuf::from("/home/alice/docs"));
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/home/alice/docs"));
+}
+
+#[test]
+fn test_sftp_to_input_default_keeps_canonical_url() {
+    // 非 Physical は round-trip 可能な正規 URL を初期値にする。
+    let vp = sample_sftp("/home/alice");
+    assert_eq!(
+        vp.to_input_default(),
+        "sftp://alice@example.com:22/home/alice"
+    );
+}
+
+#[test]
+fn test_sftp_partial_eq_distinguishes_endpoint() {
+    // host / port / user / path のいずれか違えば別パス。
+    let base = sample_sftp("/home");
+    assert_ne!(
+        base,
+        VirtualPath::Sftp {
+            host: "example.com".to_string(),
+            port: 2222,
+            user: "alice".to_string(),
+            path: "/home".to_string(),
+        }
+    );
+    assert_ne!(base, sample_sftp("/home/alice"));
+}
