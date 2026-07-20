@@ -1,5 +1,6 @@
 pub mod auth_service;
 pub mod auth_services;
+pub mod batch_rename;
 pub mod history_manager;
 pub mod item_model;
 pub mod job_manager;

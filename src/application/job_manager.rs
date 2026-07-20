@@ -16,10 +16,10 @@ use crate::infrastructure::com_scope::ComScope;
 
 mod jobs;
 pub use jobs::{
-    ApplyViewPropsJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob,
-    CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext, JobLane,
-    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob, SortJob,
-    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
+    CreateFileJob, CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext,
+    JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob,
+    SortJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -60,6 +60,8 @@ pub mod file_op {
     pub const APPLY_VIEW_PROPS: usize = 19;
     // 選択ファイルのプレビュー生成ジョブ（#795。Concurrent レーン）
     pub const PREVIEW: usize = 20;
+    // 一括リネームジョブ（#934, 親 #43）。プランの実行対象を 1 ジョブで順次 rename する。
+    pub const BATCH_RENAME: usize = 21;
 }
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -524,6 +526,19 @@ impl JobManager {
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))
+    }
+
+    /// 一括リネームジョブを投入する（#934, 親 #43）。`plan` は呼び出し側（#935）が
+    /// [`batch_rename::build_plan`] で算出したもの。実行対象（`Ok`）が 0 件なら投入しない。
+    pub fn request_batch_rename(
+        &self,
+        plan: crate::application::batch_rename::RenamePlan,
+        fs: Arc<dyn FileSystem>,
+    ) -> Option<JobId> {
+        if !plan.has_applicable() {
+            return None;
+        }
+        Some(self.submit(Box::new(BatchRenameJob { plan, fs })))
     }
 
     pub fn request_change_attributes(

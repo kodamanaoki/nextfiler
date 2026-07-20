@@ -241,6 +241,73 @@ fn test_request_rename() {
 }
 
 #[test]
+fn test_request_batch_rename() {
+    use crate::application::batch_rename::{ExtensionScope, FixedStringReplace, build_plan};
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let rule = FixedStringReplace::new("old", "new");
+    let items = vec![
+        (PathBuf::from("C:\\d\\old1.txt"), "old1.txt".to_string()),
+        (PathBuf::from("C:\\d\\keep.txt"), "keep.txt".to_string()), // Unchanged
+        (PathBuf::from("C:\\d\\old2.txt"), "old2.txt".to_string()),
+    ];
+    let plan = build_plan(&items, &rule, ExtensionScope::Stem, |_| false);
+    service.request_batch_rename(plan, fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    // 実行対象（old1/old2）のみ rename され、Unchanged の keep.txt は触られない。
+    let renames: Vec<_> = fs
+        .get_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            CallLog::Rename(p, n) => Some((p, n)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        renames,
+        vec![
+            (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
+            (PathBuf::from("C:\\d\\old2.txt"), "new2.txt".to_string()),
+        ]
+    );
+
+    // 完了通知は BATCH_RENAME・成功。
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::application::job_manager::file_op::BATCH_RENAME
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_batch_rename_no_applicable_returns_none() {
+    use crate::application::batch_rename::{ExtensionScope, FixedStringReplace, build_plan};
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    // ヒットしないルール → 全項目 Unchanged → 実行対象 0 件。
+    let rule = FixedStringReplace::new("zzz", "yyy");
+    let items = vec![(PathBuf::from("C:\\d\\a.txt"), "a.txt".to_string())];
+    let plan = build_plan(&items, &rule, ExtensionScope::Stem, |_| false);
+    let job_id = service.request_batch_rename(plan, fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    assert!(job_id.is_none());
+    assert!(fs.get_calls().is_empty());
+    assert!(notifier.completions.lock().unwrap().is_empty());
+}
+
+#[test]
 fn test_request_change_attributes() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
