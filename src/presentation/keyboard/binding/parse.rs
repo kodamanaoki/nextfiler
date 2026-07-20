@@ -1,0 +1,331 @@
+//! chord 文字列（`"Ctrl+Shift+N"` / `"Delete"` / `"\\"` 等）と [`Chord`] の相互変換（#41）。
+//!
+//! 設定ファイル `[keybindings]` のキーはこの文字列表現で書く。パーサは
+//! 「`Ctrl+` / `Shift+`（大小無視）の修飾子 + キートークン」を解釈する。`Alt` は
+//! どのコマンドも使わないため未対応（明示的にエラーにする）。
+//!
+//! ## 物理配列の注意
+//!
+//! `:`（[`KEY_COLON`] = `VK_OEM_1`）・`^`（[`KEY_CARET`] = `VK_OEM_7`）・
+//! `\`（[`KEY_BACKSLASH`] = `VK_OEM_5`）は **JIS 物理配列前提の刻印**。同じ仮想キーコードは
+//! ANSI 配列では別の刻印（例 `VK_OEM_1` は ANSI で `;`）になるため、ここで受け付ける記号は
+//! 「仮想キーコードに対応する JIS 刻印」であることに注意（[`binding`](super) 冒頭の設計メモ参照）。
+
+use super::Chord;
+use crate::presentation::keyboard::constants::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_F1, VK_F5, VK_F11, VK_HOME, VK_INSERT, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB,
+};
+
+/// 名前付きキー（複数文字トークン）→ 仮想キーコード。小文字で照合する。別名を含む。
+const NAMED_KEYS: &[(&str, u16)] = &[
+    ("space", VK_SPACE.0),
+    ("delete", VK_DELETE.0),
+    ("del", VK_DELETE.0),
+    ("insert", VK_INSERT.0),
+    ("ins", VK_INSERT.0),
+    ("home", VK_HOME.0),
+    ("end", VK_END.0),
+    ("pageup", VK_PRIOR.0),
+    ("pgup", VK_PRIOR.0),
+    ("prior", VK_PRIOR.0),
+    ("pagedown", VK_NEXT.0),
+    ("pgdn", VK_NEXT.0),
+    ("next", VK_NEXT.0),
+    ("tab", VK_TAB.0),
+    ("enter", VK_RETURN.0),
+    ("return", VK_RETURN.0),
+    ("escape", VK_ESCAPE.0),
+    ("esc", VK_ESCAPE.0),
+    ("backspace", VK_BACK.0),
+    ("backslash", KEY_BACKSLASH),
+    ("colon", KEY_COLON),
+    ("caret", KEY_CARET),
+    ("slash", KEY_SLASH),
+];
+
+/// キートークン（修飾子を除いた末尾セグメント）→ 仮想キーコード。
+fn key_to_vk(token: &str) -> Option<u16> {
+    let t = token.trim();
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() == 1 {
+        let ch = chars[0];
+        if ch.is_ascii_alphabetic() {
+            return Some(ch.to_ascii_uppercase() as u16);
+        }
+        if ch.is_ascii_digit() {
+            // '0'..'9'(0x30..0x39) はそのまま数字キーの仮想キーコード。
+            return Some(ch as u16);
+        }
+        return match ch {
+            '\\' => Some(KEY_BACKSLASH),
+            ':' => Some(KEY_COLON),
+            '^' => Some(KEY_CARET),
+            '/' => Some(KEY_SLASH),
+            _ => None,
+        };
+    }
+    let lower = t.to_ascii_lowercase();
+    // F1..F24。
+    if let Some(rest) = lower.strip_prefix('f')
+        && let Ok(n) = rest.parse::<u16>()
+        && (1..=24).contains(&n)
+    {
+        return Some(VK_F1.0 + (n - 1));
+    }
+    NAMED_KEYS
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .map(|(_, vk)| *vk)
+}
+
+/// chord 文字列を [`Chord`] へパースする。失敗時は警告に使う説明メッセージを返す。
+///
+/// 受理例: `"K"` / `"Shift+C"` / `"Ctrl+Insert"` / `"Delete"` / `"F2"` / `"\\"` / `":"`。
+/// 修飾子は `Ctrl` / `Shift`（大小無視）のみ。`Alt` 等は未対応でエラー。
+pub fn parse_chord(s: &str) -> Result<Chord, String> {
+    let mut ctrl = false;
+    let mut shift = false;
+    // 注意: `+` を区切りにして「修飾子 + キー」を分離する。現行の対応キー集合（英数字・
+    // F1-24・named/symbol キー `\` `:` `^` `/`）は `+` を含まないため安全だが、将来 `+`
+    // （`VK_OEM_PLUS`）や `;`（ANSI 配列での `VK_OEM_1` 刻印）のように `+` を含む／紛らわしい
+    // 記号キーを対応表へ加える場合は、このトークン化（末尾セグメント＝キー）の見直しが必要。
+    let parts: Vec<&str> = s.split('+').collect();
+    // 末尾セグメントがキー、それ以外が修飾子。
+    let (mods, key_seg) = parts.split_at(parts.len() - 1);
+    let key_tok = key_seg[0].trim();
+    for m in mods {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "" => return Err(format!("空の修飾子があります: '{s}'")),
+            "alt" | "meta" | "win" | "super" | "cmd" => {
+                return Err(format!("未対応の修飾子 '{}': '{s}'", m.trim()));
+            }
+            other => return Err(format!("不明な修飾子 '{other}': '{s}'")),
+        }
+    }
+    let key = key_to_vk(key_tok).ok_or_else(|| format!("不明なキー名 '{key_tok}': '{s}'"))?;
+    Ok(Chord { key, ctrl, shift })
+}
+
+/// 仮想キーコード → 表示用のキー名（正規形）。[`format_chord`] と往復するための逆引き。
+fn vk_to_name(vk: u16) -> String {
+    // 英字（0x41..0x5A）/ 数字（0x30..0x39）はそのまま 1 文字。
+    if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+        return char::from(vk as u8).to_string();
+    }
+    // F1..F24。
+    if (VK_F1.0..=VK_F1.0 + 23).contains(&vk) {
+        return format!("F{}", vk - VK_F1.0 + 1);
+    }
+    match vk {
+        KEY_BACKSLASH => "\\".into(),
+        KEY_COLON => ":".into(),
+        KEY_CARET => "^".into(),
+        KEY_SLASH => "/".into(),
+        x if x == VK_SPACE.0 => "Space".into(),
+        x if x == VK_DELETE.0 => "Delete".into(),
+        x if x == VK_INSERT.0 => "Insert".into(),
+        x if x == VK_HOME.0 => "Home".into(),
+        x if x == VK_END.0 => "End".into(),
+        x if x == VK_PRIOR.0 => "PageUp".into(),
+        x if x == VK_NEXT.0 => "PageDown".into(),
+        x if x == VK_TAB.0 => "Tab".into(),
+        x if x == VK_RETURN.0 => "Enter".into(),
+        x if x == VK_ESCAPE.0 => "Escape".into(),
+        x if x == VK_BACK.0 => "Backspace".into(),
+        _ => format!("VK_{vk:#06X}"),
+    }
+}
+
+/// [`Chord`] を正規形の chord 文字列へ。`Ctrl+` → `Shift+` → キー名の順で連結する。
+pub fn format_chord(chord: Chord) -> String {
+    let mut s = String::new();
+    if chord.ctrl {
+        s.push_str("Ctrl+");
+    }
+    if chord.shift {
+        s.push_str("Shift+");
+    }
+    s.push_str(&vk_to_name(chord.key));
+    s
+}
+
+/// この chord が「束縛テーブルへ到達せず効かない」予約キーか（#41）。
+///
+/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。3 系統ある:
+///
+/// **A. `dispatch` の特殊段が先に消費する**（[`dispatch`](super::super::handler)）:
+/// - 単独（非 `Ctrl`）の `/`（即時フィルタ）・`:`（コマンドパレット）・`S`（検索モード）
+/// - `Enter` / `Esc` / `Tab` / `Backspace`（モード遷移・テキスト消費。修飾に依らず）
+/// - `Ctrl`+英字（インクリメンタルサーチ）
+///
+/// **B. per-control ハンドラがコントロール既定へ素通しする**
+/// （[`list_view`](super::super::handlers::list_view) / [`tree_view`](super::super::handlers::tree_view)）:
+/// - 単独（非 `Ctrl`）の `PageUp` / `PageDown`。#878 で「単独押下のページ移動を温存」する
+///   ため素通しされる。`Ctrl+PageUp` / `Ctrl+PageDown`（タブ操作）は
+///   [`GlobalKeyHandler`](super::super::handlers::global) が先に拾って dispatch へ転送するため予約しない。
+/// - `F5`（修飾に依らず）。`list_view` の `is_navigation_key` が修飾を無視して素通しし、
+///   Ctrl 版の実束縛も無いため全修飾を予約する。
+///
+/// **C. [`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず固定コマンドを送る**:
+/// - `F11`（プレビュー切替。修飾に依らず）
+/// - `Shift+Q`（クラウド管理）。単独 `Q`（登録フォルダートグル）は束縛可能なので `Shift` 限定
+///   （`Ctrl+Q` は上の `Ctrl`+英字で予約済み）。
+pub fn is_reserved(chord: Chord) -> bool {
+    let k = chord.key;
+    // A. 特殊段。
+    if !chord.ctrl && matches!(k, KEY_SLASH | KEY_COLON | KEY_S) {
+        return true;
+    }
+    if k == VK_RETURN.0 || k == VK_ESCAPE.0 || k == VK_TAB.0 || k == VK_BACK.0 {
+        return true;
+    }
+    if chord.ctrl && (0x41..=0x5A).contains(&k) {
+        return true;
+    }
+    // B. per-control ハンドラが素通しするキー。PageUp/PageDown は単独のみ（Ctrl 版は
+    //    タブ操作の実束縛）。F5 は修飾非依存で素通しされる。
+    if !chord.ctrl && (k == VK_PRIOR.0 || k == VK_NEXT.0) {
+        return true;
+    }
+    if k == VK_F5.0 {
+        return true;
+    }
+    // C. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。
+    if k == VK_F11.0 {
+        return true;
+    }
+    if k == KEY_Q && chord.shift && !chord.ctrl {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_alpha() {
+        let c = parse_chord("K").unwrap();
+        assert_eq!(c, Chord::plain(KEY_K));
+        // 小文字も受理し大文字へ正規化。
+        assert_eq!(parse_chord("k").unwrap(), Chord::plain(KEY_K));
+    }
+
+    #[test]
+    fn parses_modifiers() {
+        assert_eq!(parse_chord("Shift+C").unwrap(), Chord::shift(KEY_C));
+        assert_eq!(parse_chord("Ctrl+Insert").unwrap(), Chord::ctrl(KEY_INSERT));
+        // 大小・別名・順不同の修飾子。
+        assert_eq!(
+            parse_chord("control+shift+n").unwrap(),
+            Chord {
+                key: KEY_N,
+                ctrl: true,
+                shift: true
+            }
+        );
+    }
+
+    #[test]
+    fn parses_named_and_symbol_keys() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_F1, VK_SPACE};
+        assert_eq!(parse_chord("Delete").unwrap(), Chord::plain(VK_DELETE.0));
+        assert_eq!(parse_chord("del").unwrap(), Chord::plain(VK_DELETE.0));
+        assert_eq!(parse_chord("Space").unwrap(), Chord::plain(VK_SPACE.0));
+        assert_eq!(parse_chord("F1").unwrap(), Chord::plain(VK_F1.0));
+        assert_eq!(parse_chord("F12").unwrap(), Chord::plain(VK_F1.0 + 11));
+        assert_eq!(parse_chord("\\").unwrap(), Chord::plain(KEY_BACKSLASH));
+        assert_eq!(parse_chord(":").unwrap(), Chord::plain(KEY_COLON));
+        assert_eq!(parse_chord("^").unwrap(), Chord::plain(KEY_CARET));
+        assert_eq!(
+            parse_chord("Backslash").unwrap(),
+            Chord::plain(KEY_BACKSLASH)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid() {
+        assert!(parse_chord("Alt+X").is_err());
+        assert!(parse_chord("Ctrl+Nope").is_err());
+        assert!(parse_chord("").is_err());
+        assert!(parse_chord("Meta+A").is_err());
+    }
+
+    #[test]
+    fn round_trips_via_format() {
+        for s in [
+            "K",
+            "Shift+C",
+            "Ctrl+Insert",
+            "Ctrl+Shift+N",
+            "Delete",
+            "Space",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "F2",
+            "\\",
+            ":",
+            "^",
+            "/",
+        ] {
+            let chord = parse_chord(s).unwrap();
+            let back = format_chord(chord);
+            assert_eq!(back, s, "'{s}' の往復が一致しない (got '{back}')");
+            // 逆方向: format 出力を再パースしても同じ chord。
+            assert_eq!(parse_chord(&back).unwrap(), chord);
+        }
+    }
+
+    #[test]
+    fn reserved_keys_detected() {
+        // 単独の '/' ':' 'S'。
+        assert!(is_reserved(Chord::plain(KEY_SLASH)));
+        assert!(is_reserved(Chord::plain(KEY_COLON)));
+        assert!(is_reserved(Chord::plain(KEY_S)));
+        // Shift+S も予約（S は shift を見ない）。
+        assert!(is_reserved(Chord::shift(KEY_S)));
+        // Ctrl+英字（インクリメンタルサーチ）。
+        assert!(is_reserved(Chord::ctrl(KEY_F)));
+        // Enter/Esc/Tab/Backspace。
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
+        assert!(is_reserved(Chord::plain(VK_RETURN.0)));
+        assert!(is_reserved(Chord::plain(VK_ESCAPE.0)));
+        assert!(is_reserved(Chord::plain(VK_TAB.0)));
+        // 単独のページ移動キー（per-control ハンドラが素通しする）。
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_F11, VK_NEXT, VK_PRIOR};
+        assert!(is_reserved(Chord::plain(VK_PRIOR.0)));
+        assert!(is_reserved(Chord::plain(VK_NEXT.0)));
+        // F5 は修飾非依存で予約（list_view が修飾を無視して素通しする）。
+        assert!(is_reserved(Chord::plain(VK_F5.0)));
+        assert!(is_reserved(Chord::ctrl(VK_F5.0)));
+        // GlobalKeyHandler が固定コマンドを送る F11（修飾非依存）と Shift+Q。
+        assert!(is_reserved(Chord::plain(VK_F11.0)));
+        assert!(is_reserved(Chord::ctrl(VK_F11.0)));
+        assert!(is_reserved(Chord::shift(KEY_Q)));
+    }
+
+    #[test]
+    fn non_reserved_defaults_pass() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NEXT, VK_PRIOR};
+        // 既定で使う通常のコマンドキーは予約に該当しない。
+        // Ctrl+PageUp/PageDown（タブ操作の実束縛）と単独 Q（登録フォルダートグル）も予約しない。
+        for c in [
+            Chord::plain(KEY_K),
+            Chord::plain(KEY_D),
+            Chord::shift(KEY_C),
+            Chord::ctrl(KEY_INSERT),
+            Chord::ctrl(VK_PRIOR.0),
+            Chord::ctrl(VK_NEXT.0),
+            Chord::plain(KEY_Q),
+        ] {
+            assert!(!is_reserved(c), "{c:?} を予約扱いしてはいけない");
+        }
+    }
+}

@@ -74,6 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = exe_dir.join("config.toml");
     let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
     let mut config = config_repo.load();
+    // キーバインディングのカスタマイズ（#41）を反映する。config の `[keybindings]` を
+    // 既定表へ重ねた実効束縛表を確定する（不正エントリは warn してフォールバック）。
+    nextfiler::presentation::keyboard::binding::init_from_config(&config);
     infrastructure::i18n::init(config.language.clone())?;
 
     // シングルインスタンス判定 + 外部連携 IPC (#487)。

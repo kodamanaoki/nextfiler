@@ -99,3 +99,53 @@ mode = "system"
 #     { path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents", label = "Team" },
 #     { path = "D:\\Archive" },   # label は省略可
 # ]
+
+# --- キーバインディングのカスタマイズ（#41） -------------------------------
+# 既定のショートカットキーを上書きします。書式は "chord" = "コマンド名"。
+# 記載のない chord は既定のまま。設定を変えたら再起動で反映されます。
+#
+# chord の書式:
+#   - 修飾子は "Ctrl+" / "Shift+"（大小無視）。Alt は非対応。
+#   - キー名: 英字 A-Z / 数字 0-9 / F1-F12 /
+#             Space, Delete(Del), Insert(Ins), Home, End, PageUp, PageDown /
+#             記号 \ : ^ /（Backslash, Colon, Caret, Slash とも書けます）。
+#   - 記号キー（\ : ^）は日本語(JIS)配列の刻印が前提です。英語(ANSI)配列では
+#     同じ物理キーの刻印が異なる場合があります。
+#
+# 挙動:
+#   - 1 つの chord を書くと、その chord は全フォーカス文脈で「再定義」されます
+#     （既定のその chord の割当を解除し、コマンド名の固有スコープで割り当て直す）。
+#   - 同じコマンドを複数のキーに割り当てられます（下の delete の例）。
+#   - 値を空文字列 "" にするとその chord を無効化します。
+#   - 不正なコマンド名・パースできない chord・予約キーへの割当は起動時に警告ログを
+#     出してスキップし、既定にフォールバックします（起動は妨げません）。
+#
+# 予約キー（割り当てても効きません）:
+#   - 単独の /（即時フィルタ）・:（コマンドパレット）・S（検索モード）
+#   - Ctrl+英字（インクリメンタルサーチ）
+#   - Enter / Esc / Tab / Backspace
+#   - 単独の PageUp / PageDown（コンポーネント既定のページ移動へ素通し。
+#     ただし Ctrl+PageUp / Ctrl+PageDown はタブ切替として割当可）
+#   - F5（更新）・F11（プレビュー切替）・Shift+Q（クラウド管理）は固定の内部処理が
+#     先に握るため割当不可
+#
+# [keybindings]
+# "K"           = "new_folder"        # 例: 既定どおり（明示しても可）
+# "F2"          = "rename"            # 例: 名前の変更を F2 にも割り当てる
+# "Delete"      = "delete"            # 既定（D と Delete の 2 キー）
+# "Backspace"   = ""                  # （※ Backspace は予約のため実際には無効）
+#
+# 使えるコマンド名の一覧（値に指定できる名前）:
+#   フォーカス非依存:
+#     new_folder new_file execute duplicate delete copy move rename
+#     toggle_registered_folder pin_folder undo redo
+#     view_single_pane view_dual_pane view_tree omnibar_edit
+#     nav_end_reserved nav_goto registered_folders_dialog nav_root
+#     tab_new tab_close tab_prev tab_next
+#   リストフォーカス専用:
+#     select_toggle select_all_toggle edit info properties timestamp
+#     compress extract registered_copy registered_move
+#   ツリーフォーカス専用（リスト版とは別動作）:
+#     tree_info tree_attributes tree_timestamp
+#
+# 既定の割当は docs/specs/operations/keyboard.md を参照してください。

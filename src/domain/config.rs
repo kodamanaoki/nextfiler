@@ -168,6 +168,24 @@ pub struct AppConfig {
     /// （ソートは Name 昇順）を使う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_defaults: Option<ViewProperties>,
+    /// キーバインディングのカスタマイズ（#41）。`"chord" = "コマンド名"` のマップで、
+    /// 既定のキー割当を上書きする（既定表と適用ロジックは presentation 層の
+    /// `keyboard::binding` にある）。
+    ///
+    /// キー（TOML のキー）は `"K"` / `"Shift+C"` / `"Ctrl+Insert"` / `"Delete"` のような
+    /// chord 文字列、値はコマンド名（例 `"new_folder"` / `"delete"` / `"tree_info"`）。
+    /// 値が空文字列のエントリはその chord を無効化する。
+    ///
+    /// 記載のない chord は既定のまま。1 つの chord を書くとその chord は全フォーカス文脈で
+    /// 再定義される（scope はコマンド名から導出）。不正なコマンド名・パース不能な chord・
+    /// 予約キー（`/` `:` `S` 単独・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`・
+    /// `PageUp`/`PageDown` 単独・`F5`・`F11`・`Shift+Q`）への割当は起動時に `log::warn!`
+    /// してスキップし、既定へフォールバックする。
+    ///
+    /// `folder_views` と同じく `#[serde(flatten)]` は使わず（`toml::Value::try_into` で
+    /// 取りこぼすため）、`BTreeMap<String, String>` で「chord → コマンド名」として持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keybindings: Option<BTreeMap<String, String>>,
     /// ZIP のエントリ名復号に使う Windows コードページ番号。
     ///
     /// ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディングを規定しておらず、
@@ -1020,6 +1038,44 @@ label = "旧ラベル"
             gd.column_widths,
             Some(BTreeMap::from([("name".to_string(), 300)]))
         );
+    }
+
+    #[test]
+    fn test_keybindings_toml_roundtrip_via_try_into() {
+        // #41: [keybindings] は "chord = コマンド名" のフラットな文字列マップ。
+        // ConfigRepository::load と同じ toml::Value::try_into 経路で取りこぼさないこと
+        // （flatten 不使用の担保）を確認する。完全な config を経由して window 等の
+        // 必須フィールドも満たす。
+        let config = AppConfig {
+            keybindings: Some(BTreeMap::from([
+                ("F2".to_string(), "rename".to_string()),
+                ("Ctrl+Insert".to_string(), "tab_new".to_string()),
+                ("D".to_string(), String::new()),
+            ])),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        let value: toml::Value = toml::from_str(&toml_str).expect("parse to Value");
+        let cfg: AppConfig = value.try_into().expect("try_into AppConfig");
+        let kb = cfg.keybindings.expect("keybindings present");
+        assert_eq!(kb.get("F2"), Some(&"rename".to_string()));
+        assert_eq!(kb.get("Ctrl+Insert"), Some(&"tab_new".to_string()));
+        assert_eq!(kb.get("D"), Some(&String::new()));
+    }
+
+    #[test]
+    fn test_keybindings_serialize_shape() {
+        // Some のときは [keybindings] テーブルとして書き出される。
+        let config = AppConfig {
+            keybindings: Some(BTreeMap::from([("F2".to_string(), "rename".to_string())])),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(toml_str.contains("[keybindings]"), "{toml_str}");
+        assert!(toml_str.contains("F2 = \"rename\""), "{toml_str}");
+        // None（未設定）なら skip_serializing_if で書き出されない。
+        let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");
+        assert!(!empty_toml.contains("keybindings"), "{empty_toml}");
     }
 
     #[test]
