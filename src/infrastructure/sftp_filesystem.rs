@@ -18,5 +18,8 @@ mod provider;
 mod session;
 mod transfer;
 
+#[cfg(test)]
+mod server_test;
+
 pub use host_key::{CapturedHostKey, HostKeyStatus, KnownHostsStore};
 pub use provider::{SFTP_DEFAULT_PORT, SftpProvider};
