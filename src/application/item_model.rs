@@ -133,9 +133,16 @@ pub struct ItemRoles {
 /// （#479）・フォルダ比較マーク（#861）は、この trait を 1 つ実装して
 /// [`FileItemModel::set_decorator`] で差し込むだけで List/Grid の描画へ反映される。
 /// 既定（デコレータ未設定）では [`ItemRoles`] は無装飾のまま＝現行描画と完全一致する。
+///
+/// **性能上の注意**: [`decorate`](Self::decorate) は `roles_for` 経由で `data()` が呼ばれるたびに
+/// 走る。`data()` は可視行ごと・再描画ごとに呼ばれるため、装飾は軽量に保つこと。拡張子→色のような
+/// 純関数はそのままでよいが、外部ルックアップ（タグ DB・比較結果・状態監視）を伴う実装は、
+/// 安定 ID（source index 等）をキーに事前計算した結果を参照するだけに留め、`decorate` 内で
+/// 同期 I/O や重い計算を行わないこと。
 pub trait RowDecorator: Send + Sync {
     /// `item` に対応する `roles` の `text_color` / `overlays` を必要に応じて埋める。
-    /// 何もしなければ既定の描画（単色・オーバーレイ無し）になる。
+    /// 何もしなければ既定の描画（単色・オーバーレイ無し）になる。可視行ごと・再描画ごとに
+    /// 呼ばれるため軽量に保つこと（詳細はトレイトのドキュメント参照）。
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles);
 }
 

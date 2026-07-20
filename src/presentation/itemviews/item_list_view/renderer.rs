@@ -92,7 +92,9 @@ fn draw_overlays(
             OverlayKind::Dot { color } => unsafe {
                 let brush = CreateSolidBrush(COLORREF(color));
                 let old_brush = SelectObject(hdc, brush.into());
-                // 視認性のため 1px の縁取り（背景に紛れないよう）。太さ 1・白の縁。
+                // 視認性のため 1px の縁取り（背景・アイコンに紛れないよう）。まずはテーマ非依存の
+                // 白固定とする（塗り色でコントラストを出す前提の中立な縁）。#479/#861 が比較/状態色を
+                // 本格運用する際は、ここを `state.palette` 由来のテーマ追従色へ差し替える余地がある。
                 let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF_FFFF));
                 let old_pen = SelectObject(hdc, pen.into());
                 let _ = windows::Win32::Graphics::Gdi::Ellipse(

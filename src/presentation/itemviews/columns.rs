@@ -133,6 +133,11 @@ pub fn column_for_sort_role(role: SortRole) -> Option<ColumnId> {
 }
 
 /// 列のローカライズ済みヘッダーラベル。未知 ID は ID 文字列をそのまま返す。
+///
+/// ラベルを**データ**（`label_key`）として持つため、`fl!` マクロ（リテラル専用・キー存在をコンパイル
+/// 時検査）ではなく動的解決の [`tr`](crate::infrastructure::i18n::tr) を使う。トレードオフとして、
+/// `label_key` に typo/欠落があってもビルドは通り、実行時に ID 文字列がそのまま表示される。列を追加
+/// する際は `assets/i18n/{en,ja}/nextfiler.ftl` に対応キーを必ず足すこと。
 pub fn column_label(id: ColumnId) -> String {
     match column_def(id) {
         Some(d) => crate::infrastructure::i18n::tr(d.label_key),

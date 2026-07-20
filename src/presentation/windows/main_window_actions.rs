@@ -379,6 +379,10 @@ impl MainWindowActions {
         let Ok(builder) = MenuBuilder::new_popup() else {
             return;
         };
+        // NOTE(#887): 列選択メニューはまだレジストリ非駆動。項目（ラベル `fl!` + `IDM_VIEW_COL_*` +
+        // 対応する `command_handler::view` の分岐）を列ごとに手で並べている。トグル可能な列を新設する
+        // ときはここも手編集が要る。将来 #836 の可視カラム拡張時に `columns::toggleable_columns()` を
+        // 走査してメニューを組み立てる形へ寄せると、列追加がテーブル 1 行で完結するようになる。
         let builder = builder
             // Name は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
             .add_check_item(
