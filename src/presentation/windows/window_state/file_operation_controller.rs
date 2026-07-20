@@ -328,6 +328,7 @@ mod tests {
         let view_factory = Arc::new(MockViewFactory);
 
         let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
+        let sftp_connections = crate::infrastructure::sftp_filesystem::SftpConnections::for_test();
         let services = WindowServices {
             job_manager: None,
             auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
@@ -339,6 +340,7 @@ mod tests {
             file_system: file_system.clone(),
             shell_fs: file_system.clone(),
             cloud_fs: cloud_fs.clone(),
+            sftp_connections: sftp_connections.clone(),
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -374,6 +376,7 @@ mod tests {
             file_system.clone(),
             cloud_fs.clone(),
             Arc::new(crate::application::auth_services::AuthServices::new()),
+            sftp_connections.clone(),
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -527,6 +530,7 @@ mod tests {
             state.services.file_system.clone(),
             state.services.cloud_fs.clone(),
             state.services.auth_services.clone(),
+            state.services.sftp_connections.clone(),
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );

@@ -18,6 +18,7 @@ impl PaneLifecycleController {
                 let shell_fs = state.services.shell_fs.clone();
                 let cloud_fs = state.services.cloud_fs.clone();
                 let auth_services = state.services.auth_services.clone();
+                let sftp_connections = state.services.sftp_connections.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
@@ -26,6 +27,7 @@ impl PaneLifecycleController {
                     shell_fs,
                     cloud_fs,
                     auth_services,
+                    sftp_connections,
                     factory,
                     providers,
                 );

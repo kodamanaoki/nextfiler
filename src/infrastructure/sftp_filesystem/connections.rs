@@ -1,0 +1,251 @@
+//! SFTP 接続の共有ホルダー（#539 Phase 2c）。
+//!
+//! アプリ全体で 1 インスタンスを [`Arc`] 共有し、スキーム解決（[`FileSystem`] の取得）・
+//! 接続プロファイル／資格情報の永続化・ホスト鍵 TOFU を集約する。クラウドの
+//! [`CloudFileSystems`](crate::application::navigator::CloudFileSystems) に相当するが、
+//! 固定サービス数ではなく**接続先エンドポイント単位**で [`FileSystem`] を遅延生成・キャッシュする。
+//!
+//! # エンドポイント同一性
+//!
+//! 資格情報抽象（#885）の [`ConnectionProfile::same_endpoint`] に合わせ、SFTP のエンドポイントは
+//! **(host, port)** で識別する（ユーザー名は識別子に含めない）。したがって 1 サーバーにつき 1 組の
+//! プロファイル／資格情報を保持する（同一サーバーへ別ユーザーで繋ぐと上書きになる）。多くの用途で
+//! サーバーへは単一ユーザーで接続するため、この制限は許容する。
+
+use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::credential::{Credential, CredentialKind};
+use crate::domain::error::AppError;
+use crate::domain::file_system::FileSystem;
+use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
+use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
+use crate::infrastructure::sftp_filesystem::provider::SftpProvider;
+use crate::infrastructure::sftp_filesystem::repository::{SFTP_SCHEME, SftpConnectionRepository};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+use tokio::runtime::{Builder, Runtime};
+
+/// 接続確立・プローブのタイムアウト。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// SFTP 接続の共有ホルダー。
+pub struct SftpConnections {
+    /// russh の async を駆動する専用 multi-thread ランタイム（アプリ共有の tokio とは独立）。
+    /// **遅延生成**する（sftp:// を一度も使わないユーザーではワーカースレッドを立てない）。
+    runtime: OnceLock<Arc<Runtime>>,
+    /// ホスト鍵 TOFU 用 known_hosts ストア（接続と TOFU プローブで共有）。
+    known_hosts: Arc<KnownHostsStore>,
+    /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
+    repository: SftpConnectionRepository,
+    /// エンドポイント（`credential_key`）→ 生成済み [`FileSystem`] のキャッシュ。
+    cache: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
+}
+
+impl Default for SftpConnections {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// (host, port, user) から SFTP のエンドポイントプロファイルを組み立てる。
+/// `path` は None（サーバー上のブラウズパスはエンドポイント識別子に含めない）。
+fn endpoint_profile(host: &str, port: u16, user: &str) -> ConnectionProfile {
+    ConnectionProfile {
+        scheme: SFTP_SCHEME.to_string(),
+        host: host.to_string(),
+        port: Some(port),
+        path: None,
+        username: (!user.is_empty()).then(|| user.to_string()),
+        domain: None,
+        display_name: None,
+        credential_kind: None,
+    }
+}
+
+impl SftpConnections {
+    /// 既定パスのリポジトリでホルダーを構築する（ランタイムは初回使用時に遅延生成）。
+    pub fn new() -> Self {
+        Self {
+            runtime: OnceLock::new(),
+            known_hosts: Arc::new(KnownHostsStore::new()),
+            repository: SftpConnectionRepository::new(),
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// テスト用: 一時パスの known_hosts / repository を注入して構築する（実データディレクトリを汚さない）。
+    #[cfg(test)]
+    fn with_parts(known_hosts: Arc<KnownHostsStore>, repository: SftpConnectionRepository) -> Self {
+        Self {
+            runtime: OnceLock::new(),
+            known_hosts,
+            repository,
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// テスト用: 既定パス・遅延ランタイムのホルダーを `Arc` で返す（配線テストのダミー用）。
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
+    /// 専用ランタイムを遅延生成して返す（初回のみ multi-thread ランタイムを立てる）。
+    fn runtime(&self) -> Arc<Runtime> {
+        self.runtime
+            .get_or_init(|| {
+                Arc::new(
+                    Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_all()
+                        .build()
+                        .expect("failed to create SFTP runtime"),
+                )
+            })
+            .clone()
+    }
+
+    /// TOFU 検証に使う known_hosts ストアを借用する。
+    pub fn known_hosts(&self) -> &Arc<KnownHostsStore> {
+        &self.known_hosts
+    }
+
+    /// 新しい provider を作る（runtime と known_hosts は共有）。
+    fn new_provider(&self) -> SftpProvider {
+        SftpProvider::new(self.runtime(), self.known_hosts.clone())
+    }
+
+    /// プロファイルと資格情報から遅延接続の [`FileSystem`] を構築する（この時点では繋がない）。
+    fn build_fs(&self, profile: &ConnectionProfile, credential: Credential) -> Arc<dyn FileSystem> {
+        let pool = ConnectionPool::new(self.new_provider(), profile.clone(), Some(credential));
+        Arc::new(ConnectionFileSystem::new(pool))
+    }
+
+    /// ホスト鍵だけを取得する（TOFU プローブ）。UI が受理判断に使う。
+    pub fn probe_host_key(&self, host: &str, port: u16) -> Result<CapturedHostKey, AppError> {
+        self.new_provider()
+            .probe_host_key(host, port, CONNECT_TIMEOUT)
+    }
+
+    /// ホスト鍵を信頼済みとして記録する（TOFU 受理・鍵更新の確定時）。
+    pub fn trust_host_key(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), AppError> {
+        self.known_hosts.insert(host, port, fingerprint)
+    }
+
+    /// 接続ダイアログの確立後に呼ぶ: プロファイル（＋任意で資格情報）を永続化し、
+    /// [`FileSystem`] を生成してキャッシュし、それを返す。
+    pub fn register(
+        &self,
+        host: &str,
+        port: u16,
+        user: &str,
+        credential: Credential,
+        save_credentials: bool,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        let mut profile = endpoint_profile(host, port, user);
+        profile.credential_kind = Some(credential.kind());
+        self.repository.upsert_profile(&profile)?;
+        if save_credentials {
+            self.repository.save_credential(&profile, &credential)?;
+        }
+        let fs = self.build_fs(&profile, credential);
+        self.cache
+            .write()
+            .unwrap()
+            .insert(profile.credential_key(), fs.clone());
+        Ok(fs)
+    }
+
+    /// 保存済み接続プロファイルの一覧を返す（将来の接続一覧 UI 用）。
+    pub fn list(&self) -> Vec<ConnectionProfile> {
+        self.repository.load_all()
+    }
+
+    /// エンドポイント (host, port) の [`FileSystem`] を解決する（[`SchemeProvider`] から呼ぶ）。
+    ///
+    /// キャッシュヒットならそれを返す。未キャッシュなら保存済み資格情報から遅延生成する（アプリ
+    /// 再起動後も保存済み資格情報で再接続できる）。プロファイル／資格情報が未保存なら
+    /// [`AppError::CredentialsNotConfigured`] を返し、呼び出し側（ナビゲーション）が接続ダイアログへ誘導する。
+    ///
+    /// [`SchemeProvider`]: crate::application::navigator scheme dispatch
+    pub fn resolve(&self, host: &str, port: u16) -> Result<Arc<dyn FileSystem>, AppError> {
+        let key = endpoint_profile(host, port, "").credential_key();
+        if let Some(fs) = self.cache.read().unwrap().get(&key) {
+            return Ok(fs.clone());
+        }
+        // 保存済みプロファイルを (host, port) で引く。
+        let profile = self
+            .repository
+            .load_all()
+            .into_iter()
+            .find(|p| p.host == host && p.port == Some(port));
+        let Some(profile) = profile else {
+            return Err(AppError::CredentialsNotConfigured(format!(
+                "sftp://{host}:{port} is not connected"
+            )));
+        };
+        let Some(credential) = self.repository.load_credential(&profile) else {
+            return Err(AppError::CredentialsNotConfigured(format!(
+                "no saved credential for sftp://{host}:{port}"
+            )));
+        };
+        let fs = self.build_fs(&profile, credential);
+        self.cache.write().unwrap().insert(key, fs.clone());
+        Ok(fs)
+    }
+
+    /// 資格情報種別（表示・再接続 UI 用のヘルパ）。未保存なら `None`。
+    pub fn credential_kind(&self, host: &str, port: u16) -> Option<CredentialKind> {
+        self.repository
+            .load_all()
+            .into_iter()
+            .find(|p| p.host == host && p.port == Some(port))
+            .and_then(|p| p.credential_kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一時パスのホルダー（実データディレクトリを汚さない）。
+    fn temp_holder() -> (tempfile::TempDir, SftpConnections) {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = Arc::new(KnownHostsStore::with_path(
+            dir.path().join("known_hosts.json"),
+        ));
+        let repository = SftpConnectionRepository::with_profile_path(dir.path().join("sftp.json"));
+        (dir, SftpConnections::with_parts(known_hosts, repository))
+    }
+
+    #[test]
+    fn test_resolve_unknown_endpoint_errors() {
+        let (_d, h) = temp_holder();
+        assert!(matches!(
+            h.resolve("host.example", 22),
+            Err(AppError::CredentialsNotConfigured(_))
+        ));
+    }
+
+    #[test]
+    fn test_endpoint_profile_key_ignores_user() {
+        // (host, port) が同じなら user が違ってもキャッシュキー（credential_key）は同一。
+        let a = endpoint_profile("host", 22, "alice").credential_key();
+        let b = endpoint_profile("host", 22, "bob").credential_key();
+        assert_eq!(a, b);
+        assert_eq!(a, "sftp_host_p22");
+        // ポートが違えば別キー。
+        let c = endpoint_profile("host", 2222, "alice").credential_key();
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn test_trust_and_read_host_key() {
+        let (_d, h) = temp_holder();
+        h.trust_host_key("host", 22, "SHA256:abc").unwrap();
+        assert_eq!(
+            h.known_hosts().get("host", 22).as_deref(),
+            Some("SHA256:abc")
+        );
+    }
+}

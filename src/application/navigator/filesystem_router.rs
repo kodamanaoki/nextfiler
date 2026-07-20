@@ -5,6 +5,7 @@ use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::sftp_filesystem::SftpConnections;
 use std::sync::Arc;
 
 /// パスの種別に応じて適切な `FileSystem` 実装を選択する。
@@ -25,6 +26,7 @@ impl FileSystemRouter {
         shell_fs: Arc<dyn FileSystem>,
         cloud_fs: Arc<CloudFileSystems>,
         auth_services: Arc<AuthServices>,
+        sftp_connections: Arc<SftpConnections>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -35,6 +37,7 @@ impl FileSystemRouter {
             shell_fs,
             cloud_fs,
             auth_services,
+            sftp_connections,
             archive_fs_factory,
             providers,
         );
@@ -211,6 +214,7 @@ mod tests {
             shell_fs,
             cloud_fs,
             Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -314,6 +318,7 @@ mod tests {
             shell_fs.clone(),
             Arc::new(super::CloudFileSystems::new()),
             Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -348,6 +353,7 @@ mod tests {
             Arc::new(MockFileSystem::new(vec![])),
             Arc::new(super::CloudFileSystems::new()),
             Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -441,6 +447,7 @@ mod tests {
             shell_fs,
             Arc::new(super::CloudFileSystems::new()),
             Arc::new(auth_services),
+            SftpConnections::for_test(),
             Box::new(MockFactory),
             vec![],
         );
@@ -557,6 +564,7 @@ mod tests {
                 Arc::new(MockFileSystem::new(vec![])),
                 cloud_fs.clone(),
                 Arc::new(AuthServices::new()),
+                SftpConnections::for_test(),
                 Box::new(MockFactory),
                 vec![Arc::new(MockArchiveProvider)],
             )

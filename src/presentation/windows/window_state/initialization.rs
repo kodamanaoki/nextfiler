@@ -93,6 +93,12 @@ impl WindowState {
         );
         cloud_fs.set_pinned_folder_manager(pinned_folder_manager);
 
+        // SFTP（sftp://）接続の共有ホルダー。専用 tokio ランタイム・known_hosts・接続キャッシュを
+        // 全ペイン/タブで共有する（クラウドの cloud_fs に相当）。ランタイムは初回の sftp:// 使用時に
+        // 遅延生成されるため、sftp を使わない起動ではスレッドを立てない。
+        let sftp_connections =
+            Arc::new(crate::infrastructure::sftp_filesystem::SftpConnections::new());
+
         // ... (existing pane initialization logic)
         let start_path = config
             .window
@@ -111,6 +117,7 @@ impl WindowState {
                 shell_fs.clone(),
                 cloud_fs.clone(),
                 auth_services.clone(),
+                sftp_connections.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -132,6 +139,7 @@ impl WindowState {
                 shell_fs.clone(),
                 cloud_fs.clone(),
                 auth_services.clone(),
+                sftp_connections.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -157,6 +165,7 @@ impl WindowState {
                     shell_fs.clone(),
                     cloud_fs.clone(),
                     auth_services.clone(),
+                    sftp_connections.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -176,6 +185,7 @@ impl WindowState {
                     shell_fs.clone(),
                     cloud_fs.clone(),
                     auth_services.clone(),
+                    sftp_connections.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -245,6 +255,7 @@ impl WindowState {
             file_system: fs,
             shell_fs,
             cloud_fs,
+            sftp_connections,
             file_operation_notifier: notifier,
             list_directory_notifier,
             tree_expansion_notifier,

@@ -13,8 +13,10 @@
 //! [`ConnectionPool`]: crate::infrastructure::connection_filesystem::ConnectionPool
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem
 
+mod connections;
 pub mod host_key;
 mod provider;
+mod repository;
 mod session;
 mod transfer;
 
@@ -25,5 +27,7 @@ mod server_test;
 #[cfg(test)]
 mod live_server_test;
 
+pub use connections::SftpConnections;
 pub use host_key::{CapturedHostKey, HostKeyStatus, KnownHostsStore};
 pub use provider::{SFTP_DEFAULT_PORT, SftpProvider};
+pub use repository::SftpConnectionRepository;
