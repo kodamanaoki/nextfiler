@@ -21,5 +21,9 @@ mod transfer;
 #[cfg(test)]
 mod server_test;
 
+// 外部の実 SFTP サーバーに依存するライブ検証（`#[ignore]`、CI 非対象）。
+#[cfg(test)]
+mod live_server_test;
+
 pub use host_key::{CapturedHostKey, HostKeyStatus, KnownHostsStore};
 pub use provider::{SFTP_DEFAULT_PORT, SftpProvider};
