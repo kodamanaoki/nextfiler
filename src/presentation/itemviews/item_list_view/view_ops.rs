@@ -1,0 +1,457 @@
+//! `ItemListView` の列定義・列幅永続化・ソート・即時フィルタ・行データ問い合わせの公開 API。
+//!
+//! details 列（#836）・列幅ドラッグ/保存（#834）・ソートパイプライン（#540）・即時フィルタ
+//! （#642）・安定 ID / 行データアクセス（`stable_id` / `item_at` / `for_each_item`）を束ねる。
+//! 状態アクセサ・自由関数・定数へは `use super::*` 経由で本体（[`super`]）に依存する。
+
+use super::*;
+
+impl ItemListView {
+    /// 列定義（モードと現在の DPI に応じた列・幅・ラベル）を作り直して反映する。
+    ///
+    /// ネイティブ ListView の `set_columns(theme)` 相当。DPI は `state.dpi` を、ラベルは
+    /// `column_label`（`fl!`）を使うため引数は不要。ツリーモードは名前列をクライアント幅へ追従させる。
+    pub fn set_columns(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // 検索結果の「場所」列（#653）の有無・可視カラム（#836）は現在の表示状態を維持する。
+        let mut metrics = build_metrics_for(
+            state.mode,
+            state.dpi,
+            state.show_location,
+            state.visible_columns.as_deref(),
+        );
+        apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
+        state.headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        state.layouter.set_columns(metrics.columns.clone());
+        state.metrics = metrics;
+        sync_tree_column_width(state);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`columns` は基本列
+    /// （Name/Size/Type/Modified）の集合で、`None` は既定＝全列表示へ戻す。Name は必須のため
+    /// 内部で必ず含められ、列順は正準順（Name→Size→Type→Modified）に正規化される。検索結果の
+    /// 「場所」列（#653）は別軸のため本設定では制御しない（現在の表示状態を維持して末尾に付く）。
+    ///
+    /// 列構成のみ変え、件数・スクロール量・選択・モデルは保持する（再列挙は不要。既存の
+    /// `ItemRoles` から各セルテキストを引くだけ）。List モード以外では可視集合を記憶するのみで
+    /// 現在の列（ツリー=名前1列 / グリッド=列無し）は変えない。
+    pub fn set_visible_columns(&self, columns: Option<Vec<Column>>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // 記憶は正準順・Name 必須で正規化する。既定（全列）は `None` として保持し、TOML/メニューの
+        // 表現とも一致させる。
+        state.visible_columns = columns.map(|cols| normalize_visible_columns(Some(&cols)));
+        // 列を持つのは List モードのみ。Tree/Grid は列構成を変えず記憶だけ更新する。
+        if state.mode != ViewMode::List {
+            return;
+        }
+        let mut metrics = build_metrics_for(
+            state.mode,
+            state.dpi,
+            state.show_location,
+            state.visible_columns.as_deref(),
+        );
+        // 可視カラムの切替で列を作り直しても、ユーザーが変更した列幅（#834）を維持する。
+        apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
+        state.headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        state.layouter.set_columns(metrics.columns.clone());
+        state.metrics = metrics;
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定（未設定）は全基本列
+    /// （Name/Size/Type/Modified）。検索結果の「場所」列（#653）は別軸のため含めない。列選択メニューの
+    /// チェック状態や、トグルの基準集合として親（`PaneController`）が使う。
+    pub fn visible_columns(&self) -> Vec<Column> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return BASE_COLUMNS.to_vec();
+        };
+        normalize_visible_columns(state.visible_columns.as_deref())
+    }
+
+    /// スクリーン座標 `(screen_x, screen_y)` が List モードの列ヘッダー帯の内側かを返す（#836）。
+    /// 列選択メニュー（ヘッダー右クリック）を出すべきかの判定に親（`WM_CONTEXTMENU`）が使う。
+    /// Tree/Grid モード（ヘッダー無し）や範囲外は `false`。
+    pub fn point_in_header(&self, screen_x: i32, screen_y: i32) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        if state.mode != ViewMode::List {
+            return false;
+        }
+        let header_h = state.metrics.header_height;
+        if header_h <= 0 {
+            return false;
+        }
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        // スクリーン→クライアント変換。失敗（ウィンドウ無効等）は帯外扱い。
+        if unsafe { ScreenToClient(self.handle, &mut pt) }.0 == 0 {
+            return false;
+        }
+        pt.y >= 0 && pt.y < header_h && pt.x >= 0 && pt.x < state.layouter.total_columns_width()
+    }
+
+    /// 列ヘッダーのラベルだけを現在のロケールで作り直して再描画する。
+    ///
+    /// ネイティブ ListView の `update_column_headers(theme)` 相当（ロケール切替時）。列幅・列構成は
+    /// 変えない。引数 `theme` はネイティブでも未使用のため取らない。
+    pub fn update_column_headers(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        state.headers = state
+            .metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        self.invalidate();
+    }
+
+    /// このビューへキーボードフォーカスを移す。
+    pub fn set_focus(&self) {
+        unsafe {
+            let _ = SetFocus(Some(self.handle));
+        }
+    }
+
+    /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダ行なら表示
+    /// インデックスを返す（`..` は除外）。ファイル行・余白は `None`（＝現在ディレクトリへのドロップ）。
+    pub fn folder_index_at(&self, x: i32, y: i32) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        dnd::list_folder_index_at(state, x, y)
+    }
+
+    /// 内部 D&D（#587）。クライアント座標 `(x, y)` のツリーノードハンドルを返す（tree モードのみ）。
+    pub fn node_at(&self, x: i32, y: i32) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        dnd::tree_node_at(state, x, y)
+    }
+
+    /// 内部 D&D（#587）。確定したドロップ情報を取り出す（取り出すとクリアする）。
+    pub fn take_pending_drop(&self) -> Option<PendingDrop> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.dnd.pending_drop.take()
+    }
+
+    /// 列ヘッダークリックで確定したソート要求 `(SortRole, descending)` を取り出す（#540 Phase 2）。
+    /// 取り出すとクリアする。親（`listview_notify_handler`）が `ILVN_HEADER_CLICK` 受信時に呼ぶ。
+    pub fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.sort.pending.take()
+    }
+
+    /// 保存済みの列幅（#834・`ViewProperties.columns.widths` 由来）をこのビューへ適用する。
+    /// `widths` は列 config キー（"name" 等）→ **96dpi 論理 px**。未知キー・場所列キーは無視する。
+    /// 上書きを ViewState に保持し、以後の列再構築（mode 切替・DPI 変更）でも維持する。ナビゲーション
+    /// 完了時に親（`PaneController`）が解決済みの値で呼ぶ。空マップならクリア（全列ハードコード既定）。
+    pub fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let mut overrides = HashMap::new();
+        for (key, &w) in widths {
+            // 場所列（#653）は検索専用の別軸で幅を永続化しないため、キーがあっても無視する。
+            if let Some(col) = Column::from_config_str(key).filter(|c| *c != Column::Location) {
+                overrides.insert(col, w.max(COL_MIN_WIDTH));
+            }
+        }
+        // 変化が無ければ再構築を避ける（毎ナビの無駄な invalidate 抑止）。
+        if state.columns.widths == overrides {
+            return;
+        }
+        state.columns.widths = overrides;
+        // 現在の列定義へ即反映する（List のみ効果あり。Tree/Grid は列が無く実質 no-op）。可視カラム
+        // （#836）のフィルタも尊重したうえで幅を上書きする。
+        let mut metrics = build_metrics_for(
+            state.mode,
+            state.dpi,
+            state.show_location,
+            state.visible_columns.as_deref(),
+        );
+        apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
+        state.headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        state.layouter.set_columns(metrics.columns.clone());
+        state.metrics = metrics;
+        sync_tree_column_width(state);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 列リサイズ確定時に親へ渡す列幅マップ（#834）を取り出す（取り出すとクリア）。親
+    /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に呼び、config へ保存する。
+    /// 値は保存対象列（`Column::as_config_str` が `Some` の列）の **96dpi 論理 px**。
+    pub fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.columns.pending_widths.take()
+    }
+
+    /// 表示順 `index` の安定 ID（フラットモデルは source index）を返す（#540 Phase 2）。
+    /// ソート後に `roles_updater` を新しい表示順で再登録する際、各 `RoleItem.index` を
+    /// 解決済みアイコン（`icon_overrides`）と同じ安定キーへ揃えるために使う。
+    pub fn stable_id(&self, index: usize) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.model.as_deref().and_then(|m| m.stable_id(index))
+    }
+
+    /// 表示順 `index` のアイテムを複製して返す（#625 単一ソース化）。モデルは HWND userdata の
+    /// 背後にあり借用を外へ持ち出せないため、複製を返す。範囲外・モデル未設定なら `None`。
+    pub fn item_at(&self, index: usize) -> Option<FileItem> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state
+            .model
+            .as_deref()
+            .and_then(|m| m.item_at(index))
+            .cloned()
+    }
+
+    /// 全アイテムを表示順に走査し、各 `(表示 index, 安定 ID, &FileItem)` を `f` へ渡す
+    /// （#625 単一ソース化）。全件複製を避けて反復消費（roles 登録・名前解決・件数集計）する
+    /// ための入口。`f` 内で再度ビューを触ると `state_mut` の二重借用になるため、roles 登録に
+    /// 要る安定 ID（フラットモデルは source index）を引数で渡す。
+    pub fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        for i in 0..model.count() {
+            if let Some(item) = model.item_at(i) {
+                let stable = model.stable_id(i).unwrap_or(i);
+                f(i, stable, item);
+            }
+        }
+    }
+
+    /// 表示順を変える共通処理（#540 Phase 2）。スクロール offset を保ち、選択・チェック・フォーカス・
+    /// アンカーを **安定 ID** で再マップして「同じアイテム」へ追従させる（[`apply_diff`](Self::apply_diff)
+    /// と同じ作法）。`mutate` がモデルの表示順を変える。`mutate` が `false` を返した場合
+    /// （フラットモデル以外＝ツリー）は何もしない。
+    fn reorder_with_selection<F>(&self, mutate: F)
+    where
+        F: FnOnce(&mut dyn ItemModel) -> bool,
+    {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // 変更前の選択状態を安定 ID で退避（並べ替えで全 index がずれるため）。
+        let model_ref = state.model.as_deref();
+        let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
+            idxs.into_iter()
+                .filter_map(|i| m.and_then(|m| m.stable_id(i)))
+                .collect()
+        };
+        let sel_sids = to_sids(state.selection.selected_indices(), model_ref);
+        let chk_sids = to_sids(state.selection.checked_indices(), model_ref);
+        let cur_sid = state
+            .selection
+            .current()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+        let anc_sid = state
+            .selection
+            .anchor()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+
+        // 並べ替えを適用。`mutate` が false（フラットモデル以外）なら何もしない。
+        {
+            let Some(model) = state.model.as_deref_mut() else {
+                return;
+            };
+            if !mutate(model) {
+                return;
+            }
+        }
+
+        // 退避した安定 ID を新しい表示 index へ再マップする。
+        let count = state.model.as_deref().map_or(0, |m| m.count());
+        let m2 = state.model.as_deref();
+        let to_idx = |sids: &[usize]| -> Vec<usize> {
+            sids.iter()
+                .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
+                .collect()
+        };
+        let selected = to_idx(&sel_sids);
+        let checked = to_idx(&chk_sids);
+        let current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+
+        state
+            .selection
+            .remap(count, selected, checked, current, anchor);
+
+        // 件数は不変だが offset を保ったままスクロールバー・描画を更新する。
+        state.layouter.set_item_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// ソートロールと昇順/降順を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。
+    /// 小さい一覧や背景ソートの同期フォールバックで使う。フラットモデル以外では何もしない。
+    pub fn set_sort(&self, role: SortRole, descending: bool) {
+        self.reorder_with_selection(|model| {
+            if model.as_flat_mut().is_none() {
+                return false;
+            }
+            model.set_sort(role, descending);
+            true
+        });
+    }
+
+    /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキーと表示順のスナップショットを取り出す。
+    /// フラットモデルのみ `Some`（ツリーは同期ソート）。
+    pub fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.model.as_deref().and_then(|m| m.sort_snapshot())
+    }
+
+    /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。
+    /// 選択・スクロールは [`set_sort`](Self::set_sort) と同じく安定 ID で保持する。
+    pub fn apply_sorted_order(&self, role: SortRole, descending: bool, order: Vec<usize>) {
+        self.reorder_with_selection(move |model| {
+            if model.as_flat_mut().is_none() {
+                return false;
+            }
+            model.apply_sorted_order(role, descending, order);
+            true
+        });
+    }
+
+    /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠す。`query` が空 / `None` のとき解除。
+    /// フラットモデル以外では何もしない。
+    ///
+    /// 選択・チェック・フォーカスは**安定 ID 空間のバックアップ**で保持する。`reorder_with_selection`
+    /// と違い、フィルタは項目を「隠す」ため `visible_index_of=None` の選択が出る。これを毎回
+    /// 落とすと解除時に復元できない（隠した選択が失われる）。そこでフィルタ中は「フィルタが無い
+    /// ものとした全選択」を `filter_sel_backup` に安定 ID で保ち、解除時に全件へ復元する。
+    pub fn set_filter(&self, query: Option<&str>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // フラットモデルのみ対応（ツリーは何もしない）。
+        if state.model.as_deref().and_then(|m| m.as_tree()).is_some() || state.model.is_none() {
+            return;
+        }
+
+        let entering = query.map(|q| !q.trim().is_empty()).unwrap_or(false);
+
+        // 適用前モデル基準で現在の可視選択を安定 ID 化する。
+        let cur = {
+            let model = state.model.as_deref();
+            let to_sids = |idxs: Vec<usize>| -> Vec<usize> {
+                idxs.into_iter()
+                    .filter_map(|i| model.and_then(|m| m.stable_id(i)))
+                    .collect()
+            };
+            FilterSelBackup {
+                selected: to_sids(state.selection.selected_indices()),
+                checked: to_sids(state.selection.checked_indices()),
+                current: state
+                    .selection
+                    .current()
+                    .and_then(|i| model.and_then(|m| m.stable_id(i))),
+                anchor: state
+                    .selection
+                    .anchor()
+                    .and_then(|i| model.and_then(|m| m.stable_id(i))),
+            }
+        };
+
+        // backup = フィルタが無いものとした全選択（安定 ID）。
+        // 「前 backup のうち現在不可視のもの（隠れた選択）」＋「現在の可視選択」の和を取る。
+        // これで (a) 隠れた選択の保持、(b) フィルタ中の新規選択の保持、(c) 可視項目の選択解除の反映、
+        // のすべてを満たす。解除時（entering=false）も同じマージを行い、フィルタ中に新規選択した
+        // 項目を取りこぼさない。
+        let backup: FilterSelBackup = {
+            let prev = state.filter_sel_backup.take().unwrap_or_default();
+            let m = state.model.as_deref();
+            let merge = |cur_visible: Vec<usize>, prev_all: Vec<usize>| -> Vec<usize> {
+                let mut out: Vec<usize> = prev_all
+                    .into_iter()
+                    .filter(|s| m.and_then(|mm| mm.visible_index_of(*s)).is_none())
+                    .collect();
+                for s in cur_visible {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                out
+            };
+            FilterSelBackup {
+                selected: merge(cur.selected, prev.selected),
+                checked: merge(cur.checked, prev.checked),
+                current: cur.current.or(prev.current),
+                anchor: cur.anchor.or(prev.anchor),
+            }
+        };
+        // フィルタ継続中のみ backup を保持。解除時は破棄（選択は全件へ復元済みになる）。
+        state.filter_sel_backup = entering.then(|| backup.clone());
+
+        // フィルタをモデルへ適用。
+        if let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) {
+            flat.set_filter(query);
+        }
+
+        // backup の安定 ID を新しい表示 index へ再マップ（不可視は None で脱落）。解除時は全件が
+        // 可視になるため、隠していた選択もここで復元される。
+        let count = state.model.as_deref().map_or(0, |m| m.count());
+        let m2 = state.model.as_deref();
+        let to_idx = |sids: &[usize]| -> Vec<usize> {
+            sids.iter()
+                .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
+                .collect()
+        };
+        let selected = to_idx(&backup.selected);
+        let checked = to_idx(&backup.checked);
+        let current = backup
+            .current
+            .and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let anchor = backup
+            .anchor
+            .and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+
+        state
+            .selection
+            .remap(count, selected, checked, current, anchor);
+        state.layouter.set_item_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 即時フィルタが有効か（#642）。
+    pub fn filter_active(&self) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        state.model.as_deref().is_some_and(|m| m.is_filtered())
+    }
+
+    /// フィルタを無視した `..` を除く全件数（状態バー「N / M」表示の分母 M, #642）。
+    pub fn total_item_count(&self) -> usize {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return 0;
+        };
+        state.model.as_deref().map_or(0, |m| m.total_count())
+    }
+}

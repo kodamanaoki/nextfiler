@@ -149,9 +149,9 @@ pub(super) fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize, se
         // glyph クリック: 選択（ナビ）を変えない。index ズレを補正して元のノードへ戻す。
         restore_selection_to_node(state, prev_selected);
     }
-    state.pending_expand = pending;
+    state.tree.pending_expand = pending;
     // 展開状態が変わったので、借用解放後にツリー監視の再追従（折りたたみ停止含む）を親へ通知する。
-    state.pending_expansion_changed = true;
+    state.tree.pending_expansion_changed = true;
     update_scrollbar(hwnd, state);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
