@@ -6,9 +6,18 @@
 //! **multi-thread** で、russh のセッション実行ループ（`tokio::spawn` で駆動）が
 //! 操作の合間も生き続けるようにする（`File::Drop` の `close_nowait` 等を確実に処理）。
 //!
-//! 本 Phase（#539 Phase 2）は**読み取り**（`connect` / `list_dir` / `stat` /
-//! `open_read`）を実装する。書き込み（`create_dir` / `create_file` / `rename` /
-//! `delete_one` / `open_write`）は Phase 3 で実装する。
+//! 読み取り（`connect` / `list_dir` / `stat` / `open_read`）に加え、Phase 3 で**書き込み**
+//! （`create_dir` / `create_file` / `rename` / `delete_one` / `open_write`）を実装する。
+//!
+//! # ネイティブ転送を opt-in しない理由
+//!
+//! 素の SFTP プロトコルにはサーバーサイド copy が無く（`rename` はあるが）、
+//! [`supports_native_transfer`](ConnectionProvider::supports_native_transfer) の opt-in には
+//! `copy_one` と `move_one` の**双方**の実装が要る。そのため既定（`false`）のままとし、同一
+//! サーバー内の copy/move は共通層のクロス FS ストリーミング（copy=download+upload、
+//! move=copy+delete）へフォールバックさせる。単一項目の改名（F2）はサーバーサイドの
+//! [`rename`](ConnectionProvider::rename) で高速に行える。POSIX `rename` を使った同一サーバー
+//! move のネイティブ最適化は後続 Issue（#949 とは別）で検討する。
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
@@ -19,9 +28,12 @@ use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHos
 use crate::infrastructure::sftp_filesystem::session::{
     SftpSession, establish, map_sftp_error, probe_host_key,
 };
-use crate::infrastructure::sftp_filesystem::transfer::SftpReader;
+use crate::infrastructure::sftp_filesystem::transfer::{SftpReader, SftpWriter};
 use russh::client;
+use russh_sftp::client::SftpSession as RusshSftpSession;
 use russh_sftp::protocol::FileType as SftpFileType;
+use std::future::Future;
+use std::pin::Pin;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -94,6 +106,42 @@ impl SftpProvider {
         } else {
             self.runtime.block_on(fut)
         }
+    }
+
+    /// 資格情報を事前検証する: `profile` + `credential` で 1 本接続し、認証まで通ったら
+    /// セッションを破棄して `Ok(())` を返す。接続・認証・SFTP サブシステム確立のいずれかで
+    /// 失敗すれば、その [`AppError`]（認証失敗なら [`AuthenticationError`](AppError::AuthenticationError)）
+    /// を返す。
+    ///
+    /// 接続ダイアログのフロー＝**UI スレッド**（`#[tokio::main]` によりランタイムコンテキスト内）
+    /// から呼ばれるため、[`probe_host_key`](Self::probe_host_key) と同様に
+    /// [`block_on_maybe_in_runtime`](Self::block_on_maybe_in_runtime) でスクラッチスレッド経由に
+    /// フォールバックする（`Runtime::block_on` の runtime-in-runtime パニックを避ける）。
+    pub fn validate_connection(
+        &self,
+        profile: &ConnectionProfile,
+        credential: &Credential,
+        timeout: Duration,
+    ) -> Result<(), AppError> {
+        let host = profile.host.clone();
+        let port = profile.port.unwrap_or(SFTP_DEFAULT_PORT);
+        let user = profile.username.clone().unwrap_or_default();
+        // セッションはスクラッチスレッド（ランタイムコンテキスト外）で確立し、その戻り時に
+        // クロージャ内で drop する（close は russh 側で非ブロッキング＝close_nowait）。認証まで
+        // 通れば `Ok(())`。
+        self.block_on_maybe_in_runtime(async move {
+            establish(
+                self.config.clone(),
+                &host,
+                port,
+                &user,
+                Some(credential),
+                self.known_hosts.clone(),
+                timeout,
+            )
+            .await
+            .map(|_session| ())
+        })
     }
 
     /// ホスト鍵だけを取得する（TOFU 用）。認証前のハンドシェイクでサーバー提示鍵を捕捉し、
@@ -199,43 +247,70 @@ impl ConnectionProvider for SftpProvider {
         Ok(Box::new(SftpReader::new(self.runtime.clone(), file, lease)))
     }
 
-    // ─── 書き込み（Phase 3 で実装）──────────────────────────────────────────
+    // ─── 書き込み（Phase 3）─────────────────────────────────────────────────
 
-    fn create_dir(&self, _session: &Self::Session, _path: &Path) -> Result<PathBuf, AppError> {
-        Err(AppError::Unsupported)
+    fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<PathBuf, AppError> {
+        let remote = to_remote_path(path);
+        self.block_on(session.sftp.create_dir(remote))
+            .map_err(map_sftp_error)?;
+        Ok(path.to_path_buf())
     }
 
     fn create_file(
         &self,
-        _session: &Self::Session,
-        _parent: &Path,
-        _base_name: &str,
+        session: &Self::Session,
+        parent: &Path,
+        base_name: &str,
     ) -> Result<PathBuf, AppError> {
-        Err(AppError::Unsupported)
+        let full = join_remote(&to_remote_path(parent), base_name);
+        // `create` は CREATE | TRUNCATE | WRITE で開く（ローカル FS の `File::create` と同じく
+        // 既存なら切り詰める）。開いたハンドルはそのまま drop し、空ファイルを残して閉じる。
+        let _file = self
+            .block_on(session.sftp.create(full.clone()))
+            .map_err(map_sftp_error)?;
+        Ok(PathBuf::from(full))
     }
 
     fn rename(
         &self,
-        _session: &Self::Session,
-        _target: &Path,
-        _new_name: &str,
+        session: &Self::Session,
+        target: &Path,
+        new_name: &str,
     ) -> Result<(), AppError> {
-        Err(AppError::Unsupported)
+        let old = to_remote_path(target);
+        let new = join_remote(&parent_remote(&old), new_name);
+        self.block_on(session.sftp.rename(old, new))
+            .map_err(map_sftp_error)
     }
 
-    fn delete_one(&self, _session: &Self::Session, _path: &Path) -> Result<(), AppError> {
-        Err(AppError::Unsupported)
+    fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError> {
+        // ディレクトリは SFTP の `remove_dir` が空でないと失敗するため、配下を再帰削除してから
+        // 親を消す。シンボリックリンクは辿らず（`symlink_metadata`）リンク自体を `remove_file` する。
+        let remote = to_remote_path(path);
+        self.block_on(delete_recursive(&session.sftp, remote))
     }
 
     fn open_write(
         &self,
-        _lease: SessionLease<Self::Session>,
-        _path: &Path,
+        lease: SessionLease<Self::Session>,
+        path: &Path,
         _size_hint: Option<u64>,
-        _progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-        _cancellation_token: Option<Arc<AtomicBool>>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
-        Err(AppError::Unsupported)
+        let remote = to_remote_path(path);
+        // `create` で開く（CREATE | TRUNCATE | WRITE）。`requires_create_before_write` が false の
+        // ため、共通層は事前に `create_file` を呼ばず直接ここへ来る（存在すれば切り詰める）。
+        let file = self
+            .block_on(lease.get().sftp.create(remote))
+            .map_err(map_sftp_error)?;
+        Ok(Box::new(SftpWriter::new(
+            self.runtime.clone(),
+            file,
+            lease,
+            progress_callback,
+            cancellation_token,
+        )))
     }
 
     // ─── ポリシー hook ─────────────────────────────────────────────────────
@@ -277,6 +352,47 @@ fn base_name(remote: &str) -> String {
     }
 }
 
+/// サーバーパスの親ディレクトリを返す（`rename` の宛先組み立て用）。末尾スラッシュを除いて
+/// 最後の `/` の前までを返し、親が root なら `/`、区切りが無ければ `/` を返す。
+fn parent_remote(remote: &str) -> String {
+    let trimmed = remote.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => trimmed[..idx].to_string(),
+    }
+}
+
+/// `path` を再帰削除する（ディレクトリは配下を先に消してから `remove_dir`）。
+///
+/// async 再帰のため戻り値を [`Box::pin`] する。`symlink_metadata` で種別を判定し、シンボリック
+/// リンクは辿らずリンク自体を [`remove_file`](RusshSftpSession::remove_file) で消す（リンク先の
+/// 実体は消さない）。ディレクトリ配下は各子について本関数を再帰呼び出しする。
+fn delete_recursive<'a>(
+    sftp: &'a RusshSftpSession,
+    path: String,
+) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>> {
+    Box::pin(async move {
+        let metadata = sftp
+            .symlink_metadata(path.clone())
+            .await
+            .map_err(map_sftp_error)?;
+        if metadata.file_type() == SftpFileType::Dir {
+            let entries = sftp.read_dir(path.clone()).await.map_err(map_sftp_error)?;
+            for entry in entries {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                delete_recursive(sftp, join_remote(&path, &name)).await?;
+            }
+            sftp.remove_dir(path).await.map_err(map_sftp_error)?;
+        } else {
+            sftp.remove_file(path).await.map_err(map_sftp_error)?;
+        }
+        Ok(())
+    })
+}
+
 /// russh-sftp の [`FileType`](SftpFileType) をドメインの [`FileType`] へ写像する。
 fn map_file_type(ft: SftpFileType) -> FileType {
     match ft {
@@ -312,6 +428,18 @@ mod tests {
         assert_eq!(base_name("/home"), "home");
         assert_eq!(base_name("/"), "/");
         assert_eq!(base_name("/dir/"), "dir");
+    }
+
+    #[test]
+    fn test_parent_remote() {
+        assert_eq!(parent_remote("/home/user/file.txt"), "/home/user");
+        // 親が root。
+        assert_eq!(parent_remote("/home"), "/");
+        // 末尾スラッシュは無視する。
+        assert_eq!(parent_remote("/home/user/"), "/home");
+        // 区切りが無い相対名や root は root 扱い。
+        assert_eq!(parent_remote("/"), "/");
+        assert_eq!(parent_remote("name"), "/");
     }
 
     #[test]

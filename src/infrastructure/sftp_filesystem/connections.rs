@@ -132,6 +132,30 @@ impl SftpConnections {
         self.known_hosts.insert(host, port, fingerprint)
     }
 
+    /// 資格情報を事前検証する: 実際に 1 本接続して認証まで通し、成功なら即座に切断する。
+    ///
+    /// [`register`](Self::register) は遅延接続の [`FileSystem`] を作るため、資格情報が誤っていても
+    /// この時点では失敗せず、背景の初回列挙で初めて認証エラーになる（そのときには誤資格情報が
+    /// DPAPI 保存・キャッシュ済みになりうる）。接続ダイアログのフローでは register の**前に**本
+    /// 関数で認証を確かめ、失敗ならユーザーへ即時に提示して保存・キャッシュを回避する。
+    ///
+    /// ホスト鍵は [`HostKeyMode::Strict`](super::session) で検証するため、事前に
+    /// [`trust_host_key`](Self::trust_host_key) 済みであること（接続ダイアログは TOFU 受理後に呼ぶ）。
+    /// TOFU プローブ（[`probe_host_key`](Self::probe_host_key)）と異なり UI スレッド（tokio ランタイム
+    /// コンテキスト内）から呼ばれても安全なよう、provider 側で必要に応じスクラッチスレッド経由で
+    /// `block_on` する。
+    pub fn probe_auth(
+        &self,
+        host: &str,
+        port: u16,
+        user: &str,
+        credential: &Credential,
+    ) -> Result<(), AppError> {
+        let profile = endpoint_profile(host, port, user);
+        self.new_provider()
+            .validate_connection(&profile, credential, CONNECT_TIMEOUT)
+    }
+
     /// 接続ダイアログの確立後に呼ぶ: プロファイル（＋任意で資格情報）を永続化し、
     /// [`FileSystem`] を生成してキャッシュし、それを返す。
     pub fn register(

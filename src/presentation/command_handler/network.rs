@@ -308,6 +308,24 @@ impl NetworkHandler {
             }
         }
 
+        // 資格情報を事前検証する（実際に接続・認証まで通す）。誤った資格情報のまま register すると、
+        // 遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・キャッシュ済みに
+        // なりうる。ここで先に確かめ、失敗ならエラー提示して保存・キャッシュを回避する。
+        if let Err(e) = connections.probe_auth(
+            &result.host,
+            result.port,
+            &result.user,
+            &result.credential,
+        ) {
+            DialogHelper::show_error_message(
+                window,
+                &crate::fl!("sftp-connect-error-title"),
+                &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
+            );
+            LayoutController::restore_active_pane_focus(state);
+            return;
+        }
+
         // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
         match connections.register(
             &result.host,
