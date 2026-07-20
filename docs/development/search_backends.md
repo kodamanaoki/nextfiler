@@ -14,7 +14,7 @@ Domain
   SearchBackendProvider (trait)     src/domain/search_backend.rs
     └── supports(base, query) / create(base, query) -> Arc<dyn FileSystem>
   SearchQuery (struct)              src/domain/virtual_path/search_query.rs
-    └── term / file_type / modified_since と照合ロジック（matcher）
+    └── term / file_type / modified_since / content と照合ロジック（matcher）
 
 Infrastructure
   SearchFileSystem                  src/infrastructure/search_filesystem.rs
@@ -53,12 +53,34 @@ Application
 - **対応する基底**: 絶対ローカルフォルダー（`VirtualPath::Physical` かつ `is_absolute()`）のみ。
   `is_absolute()` は疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）と相対パス
   （CWD 依存になる）の両方を弾く。
-- **対応するクエリ条件**: 全種別（名前の部分一致 / 種類 / 更新日時）。対応可否は基底だけで決まる。
+- **対応するクエリ条件**: 全種別（名前の部分一致 / 種類 / 更新日時 / 内容）。対応可否は基底だけで決まる。
 - **実装**: `SearchFileSystem` を生成し、base 配下を深さ優先で再帰走査する。
+
+#### 内容検索（content, #800）
+
+内容検索は**別バックエンドではなく、このバックエンドの追加クエリ条件**として実装した。
+Everything（#651）やクラウド基底（#652）が検索エンジン自体を差し替えるのに対し、内容検索は
+同じローカル再帰走査に「各ファイルの中身を読んで照合」を一段足すだけで、走査ロジック
+（reparse 除外 / ストリーミング / キャンセル）を丸ごと共有できるためである。
+
+`SearchFileSystem::walk` は、メタデータ条件（名前 / 種類 / 更新日時）を通過した項目に対して、
+`SearchMatcher::content_needle()` が語を返すときだけ `content_matches()` を追加 AND として
+適用する。中身照合は I/O を伴うため domain の `SearchMatcher` には置かず、基底 FS を持つ
+infrastructure 側で行う。暴走防止として次を不一致（スキップ）扱いにする:
+
+- ディレクトリ（中身を持たない）
+- サイズが `MAX_CONTENT_SCAN_BYTES`（8 MiB）を超えるファイル
+- NUL バイトを含むバイナリ
+- 読み取りに失敗したファイル（アクセス拒否等）
+
+照合は大文字小文字を区別しない literal 部分一致（正規表現は非対応）。ファイル読み取りが
+走査の重い部分なので、内容照合の直前にファイルごとキャンセルを確認して即応する。
 
 ## 新しいバックエンドを追加する手順
 
-将来の Everything（#651）/ 内容検索（#800）/ クラウド基底検索（#652）はこの手順で差し込む。
+将来の Everything（#651）/ クラウド基底検索（#652）はこの手順で差し込む。検索エンジン自体を
+差し替えるバックエンドが対象で、内容検索（#800）のように既存走査へ条件を足すだけの拡張は
+`SearchQuery` の条件追加で済ませる（[内容検索](#内容検索content-800)を参照）。
 
 ### 1. バックエンドを実装する
 
