@@ -20,109 +20,134 @@ pub unsafe fn handle(
     }
 
     if vkey == VK_INSERT.0 {
-        // New Tab (Ctrl+Insert): カレントパスを新規タブで開く。IPC 起動と共通の経路 (#487)。
-        let pane_idx = state.ui.pane_manager.active_pane_index;
-        let current_path = state.ui.pane_manager.panes[pane_idx]
-            .get_current_path()
-            .clone();
-        unsafe {
-            NavigationController::open_path_in_new_tab(state, window, pane_idx, current_path, None);
-        }
+        unsafe { open_new_tab(state, window) };
         return Some(LRESULT(0));
     }
 
     if vkey == VK_F4.0 {
-        // Close Tab (Ctrl+F4)
-        let pane_idx = state.ui.pane_manager.active_pane_index;
-        let mut old_lv_handle = None;
-        let success;
-        // 削除対象タブの view_id を先に拾っておき、`remove_tab` 後に
-        // RolesUpdater をクリーンアップする (#477 PR レビュー指摘 4)。
-        let removed_view_id;
-
-        {
-            let pane = &mut state.ui.pane_manager.panes[pane_idx];
-            let close_idx = pane.active_tab_index;
-
-            if let Some(lv) = &pane.tabs[close_idx].list_view {
-                old_lv_handle = Some(lv.get_handle());
-            }
-            removed_view_id = pane.tabs.get(close_idx).map(|t| t.view_id);
-
-            success = pane.remove_tab(close_idx);
-        }
-
-        if success {
-            if let Some(view_id) = removed_view_id {
-                RolesController::cleanup_roles_for_view(state, view_id);
-            }
-            if let Some(hwnd) = old_lv_handle {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-                }
-            }
-
-            let pane = &mut state.ui.pane_manager.panes[pane_idx];
-            if let Some(lv) = &pane.active_tab().list_view {
-                lv.set_visible(true);
-            }
-            let _ = NavigationController::refresh_pane(state, pane_idx, None);
-            // タブクローズでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
-            DirWatcherController::reattach_watcher(state, window, pane_idx);
-            // タブクローズでアクティブタブの URL が変わるため、全 Panel へ通知する。
-            PanelHost::url_changed(state, window);
-            // Restore focus to the list view in the newly active tab
-            LayoutController::restore_active_pane_focus(state);
-            trigger_layout(window, state);
-        }
+        unsafe { close_active_tab(state, window) };
         return Some(LRESULT(0));
     }
 
     if vkey == VK_PRIOR.0 || vkey == VK_NEXT.0 {
-        // Tab switching (Ctrl+PageUp / Ctrl+PageDown)
-        let pane_idx = state.ui.pane_manager.active_pane_index;
-
-        let pane = &mut state.ui.pane_manager.panes[pane_idx];
-        let tab_count = pane.tabs.len();
-        if tab_count > 1 {
-            // Hide current
-            if let Some(lv) = &pane.active_tab().list_view {
-                lv.set_visible(false);
-            }
-
-            if vkey == VK_PRIOR.0 {
-                // Previous (Ctrl+PageUp)
-                pane.active_tab_index = (pane.active_tab_index + tab_count - 1) % tab_count;
-            } else {
-                // Next (Ctrl+PageDown)
-                pane.active_tab_index = (pane.active_tab_index + 1) % tab_count;
-            }
-
-            if let Some(tc) = pane.tab_control.as_mut() {
-                tc.set_current_sel(pane.active_tab_index);
-            }
-
-            if let Some(lv) = &pane.active_tab().list_view {
-                lv.set_visible(true);
-                // Restore focus to the new active list view
-                unsafe {
-                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
-                        lv.get_handle(),
-                    ));
-                }
-            }
-
-            let _ = NavigationController::refresh_pane(state, pane_idx, None);
-            // タブ切替でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
-            DirWatcherController::reattach_watcher(state, window, pane_idx);
-            // タブ切替でアクティブタブの URL が変わるため、全 Panel へ通知する。
-            PanelHost::url_changed(state, window);
-            trigger_layout(window, state);
-        }
+        unsafe { switch_tab(state, window, vkey == VK_NEXT.0) };
         return Some(LRESULT(0));
     }
 
     None
+}
+
+/// `Ctrl+Insert`（[`menu::IDM_TAB_NEW`](crate::presentation::components::menu::IDM_TAB_NEW)）:
+/// カレントパスを新規タブで開く。IPC 起動と共通の経路 (#487)。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn open_new_tab(state: &mut WindowState, window: HWND) {
+    let pane_idx = state.ui.pane_manager.active_pane_index;
+    let current_path = state.ui.pane_manager.panes[pane_idx]
+        .get_current_path()
+        .clone();
+    unsafe {
+        NavigationController::open_path_in_new_tab(state, window, pane_idx, current_path, None);
+    }
+}
+
+/// `Ctrl+F4`（[`menu::IDM_TAB_CLOSE`](crate::presentation::components::menu::IDM_TAB_CLOSE)）:
+/// アクティブタブを閉じる。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
+    let pane_idx = state.ui.pane_manager.active_pane_index;
+    let mut old_lv_handle = None;
+    let success;
+    // 削除対象タブの view_id を先に拾っておき、`remove_tab` 後に
+    // RolesUpdater をクリーンアップする (#477 PR レビュー指摘 4)。
+    let removed_view_id;
+
+    {
+        let pane = &mut state.ui.pane_manager.panes[pane_idx];
+        let close_idx = pane.active_tab_index;
+
+        if let Some(lv) = &pane.tabs[close_idx].list_view {
+            old_lv_handle = Some(lv.get_handle());
+        }
+        removed_view_id = pane.tabs.get(close_idx).map(|t| t.view_id);
+
+        success = pane.remove_tab(close_idx);
+    }
+
+    if success {
+        if let Some(view_id) = removed_view_id {
+            RolesController::cleanup_roles_for_view(state, view_id);
+        }
+        if let Some(hwnd) = old_lv_handle {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            }
+        }
+
+        let pane = &mut state.ui.pane_manager.panes[pane_idx];
+        if let Some(lv) = &pane.active_tab().list_view {
+            lv.set_visible(true);
+        }
+        let _ = NavigationController::refresh_pane(state, pane_idx, None);
+        // タブクローズでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
+        DirWatcherController::reattach_watcher(state, window, pane_idx);
+        // タブクローズでアクティブタブの URL が変わるため、全 Panel へ通知する。
+        PanelHost::url_changed(state, window);
+        // Restore focus to the list view in the newly active tab
+        LayoutController::restore_active_pane_focus(state);
+        trigger_layout(window, state);
+    }
+}
+
+/// `Ctrl+PageUp` / `Ctrl+PageDown`
+/// （[`menu::IDM_TAB_PREV`](crate::presentation::components::menu::IDM_TAB_PREV) /
+/// [`IDM_TAB_NEXT`](crate::presentation::components::menu::IDM_TAB_NEXT)）: タブを切り替える。
+/// `forward=true` で次タブ（PageDown）、`false` で前タブ（PageUp）。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
+    let pane_idx = state.ui.pane_manager.active_pane_index;
+
+    let pane = &mut state.ui.pane_manager.panes[pane_idx];
+    let tab_count = pane.tabs.len();
+    if tab_count > 1 {
+        // Hide current
+        if let Some(lv) = &pane.active_tab().list_view {
+            lv.set_visible(false);
+        }
+
+        if forward {
+            // Next (Ctrl+PageDown)
+            pane.active_tab_index = (pane.active_tab_index + 1) % tab_count;
+        } else {
+            // Previous (Ctrl+PageUp)
+            pane.active_tab_index = (pane.active_tab_index + tab_count - 1) % tab_count;
+        }
+
+        if let Some(tc) = pane.tab_control.as_mut() {
+            tc.set_current_sel(pane.active_tab_index);
+        }
+
+        if let Some(lv) = &pane.active_tab().list_view {
+            lv.set_visible(true);
+            // Restore focus to the new active list view
+            unsafe {
+                let _ =
+                    windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(lv.get_handle()));
+            }
+        }
+
+        let _ = NavigationController::refresh_pane(state, pane_idx, None);
+        // タブ切替でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
+        DirWatcherController::reattach_watcher(state, window, pane_idx);
+        // タブ切替でアクティブタブの URL が変わるため、全 Panel へ通知する。
+        PanelHost::url_changed(state, window);
+        trigger_layout(window, state);
+    }
 }
 
 fn trigger_layout(window: HWND, state: &mut WindowState) {

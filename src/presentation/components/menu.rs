@@ -65,6 +65,75 @@ pub const IDM_EDIT_CUT: usize = 126;
 // pub const IDM_EDIT_PASTE: usize = 127;
 pub const IDM_EDIT_RESTORE: usize = 128;
 
+// ===== キーボードアクション用コマンド ID（#878）=====
+//
+// 従来キーボードの match で直接コントローラを呼んでいたアクションへ Command ID を付与し、
+// chord→Command ID 束縛テーブル（[`keyboard::binding`](crate::presentation::keyboard::binding)）
+// と `WM_COMMAND` ディスパッチへ合流させる。空き ID 帯（143-150 / 169-186）から採番する。
+
+// -- list ファイル操作 --
+/// `N`: 空ファイルを新規作成。
+pub const IDM_FILE_NEW: usize = 143;
+/// `E`: 選択ファイルをエディタで開く。
+pub const IDM_FILE_EDIT: usize = 144;
+/// `I`: リスト選択項目のファイル情報（プロパティ）。`A`=[`IDM_FILE_PROPERTIES`] とは別動作。
+pub const IDM_FILE_INFO: usize = 145;
+/// `B`: 選択ファイルを複製。
+pub const IDM_FILE_DUPLICATE: usize = 146;
+/// `X`: 選択ファイルを実行。
+pub const IDM_FILE_EXECUTE: usize = 147;
+/// `P`: 選択項目を圧縮（アーカイブ作成）。
+pub const IDM_FILE_COMPRESS: usize = 148;
+/// `U`: 選択アーカイブを展開。
+pub const IDM_FILE_EXTRACT: usize = 149;
+/// `T`: 選択項目のタイムスタンプを更新。
+pub const IDM_FILE_TIMESTAMP: usize = 150;
+/// `^`（CARET）: カレントフォルダーをピン留めにトグル（#657）。`Q`=登録フォルダーと対。
+/// リスト選択項目の [`IDM_TOGGLE_PINNED_ITEM`] とは別（カレント自身が対象）。
+pub const IDM_PIN_FOLDER: usize = 169;
+/// `Shift+C`: 選択項目を登録フォルダーへコピー転送。
+pub const IDM_TRANSFER_REGISTERED_COPY: usize = 170;
+/// `Shift+M`: 選択項目を登録フォルダーへ移動転送。
+pub const IDM_TRANSFER_REGISTERED_MOVE: usize = 171;
+
+// -- ツリーフォーカス版（同キーだが list と別動作）--
+/// ツリー `I`: ツリー選択パスのプロパティ。list `I`=[`IDM_FILE_INFO`] とは別経路（パス指定）。
+pub const IDM_TREE_INFO: usize = 172;
+/// ツリー `A`: ツリー選択パスの属性。list `A`=[`IDM_FILE_PROPERTIES`] とは別経路（パス指定）。
+pub const IDM_TREE_ATTRIBUTES: usize = 173;
+/// ツリー `T`: ツリー選択パスのタイムスタンプ更新（現状は未実装の予約 no-op）。
+pub const IDM_TREE_TIMESTAMP: usize = 174;
+
+// -- 表示モード / Omnibar --
+/// `1`: 単一ペイン表示へ。
+pub const IDM_VIEW_SINGLE_PANE: usize = 175;
+/// `2`: 2 ペイン表示へ。
+pub const IDM_VIEW_DUAL_PANE: usize = 176;
+/// `4`: アドレスバー（Omnibar）編集モードへフォーカス（#676）。
+pub const IDM_OMNIBAR_EDIT: usize = 177;
+
+// -- 選択 / ナビゲーション --
+/// `Space`: フォーカス項目の選択トグル＋次項目へ移動。
+pub const IDM_SELECT_TOGGLE: usize = 178;
+/// `Home`: 全選択トグル（全選択 ⇄ 全解除）。常時全選択の [`IDM_EDIT_SELECT_ALL`] とは別。
+pub const IDM_SELECT_ALL_TOGGLE: usize = 179;
+/// `End`: 予約キー（現状 no-op）。ItemListView 既定の末尾移動を横取りして無効化する。
+pub const IDM_NAV_END_RESERVED: usize = 180;
+/// `L`: 移動先ダイアログ（Goto）を開く。
+pub const IDM_NAV_GOTO: usize = 181;
+/// `\`（BACKSLASH）: カレントドライブのルートへ移動。
+pub const IDM_NAV_ROOT: usize = 182;
+
+// -- タブ操作（Ctrl 併用）--
+/// `Ctrl+Insert`: カレントパスを新規タブで開く。
+pub const IDM_TAB_NEW: usize = 183;
+/// `Ctrl+F4`: アクティブタブを閉じる。
+pub const IDM_TAB_CLOSE: usize = 184;
+/// `Ctrl+PageUp`: 前のタブへ。
+pub const IDM_TAB_PREV: usize = 185;
+/// `Ctrl+PageDown`: 次のタブへ。
+pub const IDM_TAB_NEXT: usize = 186;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {

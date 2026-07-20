@@ -19,6 +19,36 @@ impl NavigationHandler {
             return Some(LRESULT(0));
         }
 
+        // ===== ナビゲーション（#878 キーボード束縛）=====
+        // Goto（L）・ルート（\）は Enter の handle_return_key と経路を共有するため、
+        // 実装はキーボードモジュール側に置き、ここからは委譲する。
+        if id_val == menu::IDM_NAV_GOTO {
+            crate::presentation::keyboard::KeyboardHandler::open_goto_dialog(state, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_NAV_ROOT {
+            crate::presentation::keyboard::KeyboardHandler::navigate_to_drive_root(state, window);
+            return Some(LRESULT(0));
+        }
+
+        // ===== タブ操作（#878 キーボード束縛）=====
+        if id_val == menu::IDM_TAB_NEW {
+            unsafe { crate::presentation::keyboard::tab_ops::open_new_tab(state, window) };
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_TAB_CLOSE {
+            unsafe { crate::presentation::keyboard::tab_ops::close_active_tab(state, window) };
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_TAB_PREV {
+            unsafe { crate::presentation::keyboard::tab_ops::switch_tab(state, window, false) };
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_TAB_NEXT {
+            unsafe { crate::presentation::keyboard::tab_ops::switch_tab(state, window, true) };
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_FILE_OPEN {
             let active_idx = state.ui.pane_manager.active_pane_index;
             let mut target_virtual_path = None;

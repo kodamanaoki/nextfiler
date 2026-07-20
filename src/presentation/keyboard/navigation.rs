@@ -1,8 +1,6 @@
 use super::KeyboardHandler;
-use super::constants::*;
 use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::auth::ServiceType;
-use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::AddressBarOperation;
@@ -14,30 +12,27 @@ use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, VK_BACK, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
+    GetFocus, VK_BACK, VK_ESCAPE, VK_RETURN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::IsChild;
 
 impl KeyboardHandler {
+    /// `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（#878）。Omnibar 各モード連携・終了確認・
+    /// D&D 中止・ペイン/アドレスバー間フォーカス移動といったフォーカス文脈カスケードを持つため、
+    /// 固定 chord→command の束縛テーブル（[`binding`](super::binding)）ではなくここで扱う。
+    /// これ以外のキーは `None` を返し、[`dispatch`](KeyboardHandler) が束縛テーブルへ委ねる。
     pub fn handle_navigation(
         state: &mut WindowState,
         window: HWND,
         vkey: u16,
-        shift_pressed: bool,
         ctrl_pressed: bool,
     ) -> Option<LRESULT> {
         match vkey {
             v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
-            v if v == VK_SPACE.0 => Self::handle_space_key(state),
-            v if v == VK_HOME.0 => Self::handle_home_key(state),
-            v if v == VK_END.0 => Self::handle_end_key(),
             // Ctrl 非押下時のみ親移動。アドレスバーの Ctrl+Backspace（単語削除）は
             // 同期 KeyEvent(VK_BACK) としてここへ転送されるため、それを親移動に
             // 誤解釈しないよう ctrl を除外する。
             v if v == VK_BACK.0 && !ctrl_pressed => Self::handle_back_key(state, window),
-            KEY_L if shift_pressed => Self::handle_shift_l_key(state, window),
-            KEY_L => Self::handle_l_key(state, window),
-            KEY_BACKSLASH => Self::handle_backslash_key(state, window),
             v if v == VK_TAB.0 => Self::handle_tab_key(state, window),
             v if v == VK_ESCAPE.0 => Self::handle_escape_key(state, window),
             _ => None,
@@ -261,57 +256,6 @@ impl KeyboardHandler {
         IdCloudResolve::Resolved(target)
     }
 
-    fn handle_space_key(state: &mut WindowState) -> Option<LRESULT> {
-        let active_idx = state.ui.pane_manager.active_pane_index;
-        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
-            .active_tab()
-            .list_view
-            && let Some(index) = lv.get_focused_item_index()
-        {
-            let is_parent_dir = lv
-                .item_at(index as usize)
-                .map(|item| item.file_type == FileType::ParentDir)
-                .unwrap_or(false);
-
-            if !is_parent_dir {
-                lv.toggle_selection(index);
-
-                let next_index = index + 1;
-                if next_index < lv.get_item_count() {
-                    lv.remove_selection_and_focus(index);
-                    lv.set_selected_item(next_index);
-                    lv.ensure_visible(next_index);
-                }
-            }
-        }
-        Some(LRESULT(0))
-    }
-
-    fn handle_home_key(state: &mut WindowState) -> Option<LRESULT> {
-        let active_idx = state.ui.pane_manager.active_pane_index;
-        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
-            .active_tab()
-            .list_view
-        {
-            let count = lv.get_item_count();
-            if count > 0 {
-                let any_checked = lv.has_any_checked();
-                lv.select_all(!any_checked);
-            }
-        }
-        Some(LRESULT(0))
-    }
-
-    /// End キー。現状は何もしない予約キー。
-    ///
-    /// ItemListView の既定動作（末尾へ移動）はコンポーネントとして残しつつ、
-    /// NextFiler のキーバインドとしては End を横取りして無効化する
-    /// （[`super::key_mapping::should_handle_in_list_view`] が消費）。
-    /// 将来 End へ別コマンドを割り当てる場合はここに処理を追加する。
-    fn handle_end_key() -> Option<LRESULT> {
-        Some(LRESULT(0))
-    }
-
     /// UNCパスへの接続を保証する。
     /// 未接続の場合、まず認証情報なしで自動接続を試みる。
     /// 認証エラー（ERROR_LOGON_FAILURE / ERROR_ACCESS_DENIED）の場合は接続ダイアログを表示する。
@@ -459,7 +403,11 @@ impl KeyboardHandler {
         Some(sep + 3)
     }
 
-    fn handle_l_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+    /// `L`（[`menu::IDM_NAV_GOTO`](crate::presentation::components::menu::IDM_NAV_GOTO)）:
+    /// 移動先（Goto）ダイアログを開き、入力パスへナビゲートする。UNC の SMB 接続確認や
+    /// クラウド表示パスの逆解決を [`Self::handle_return_key`]（Enter）と共有するため、
+    /// キーボードモジュール側に置いたまま `WM_COMMAND` 経路から呼び出す（#878）。
+    pub(crate) fn open_goto_dialog(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
         let active_idx = state.ui.pane_manager.active_pane_index;
         let current_path_str = state.ui.pane_manager.panes[active_idx]
             .active_tab()
@@ -551,35 +499,9 @@ impl KeyboardHandler {
         Some(LRESULT(0))
     }
 
-    fn handle_shift_l_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        let manager = state.services.registered_folder_manager.clone();
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let (nav_path, changed) = state
-            .services
-            .dialog_service
-            .show_registered_folder_dialog(window, manager, h_font, None);
-
-        if changed {
-            crate::presentation::windows::window_state::LayoutController::save_config(state, None);
-        }
-
-        if let Some(path_str) = nav_path {
-            let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
-            let active_idx = state.ui.pane_manager.active_pane_index;
-            NavigationController::navigate_to_path(
-                state,
-                window,
-                active_idx,
-                path,
-                Some(String::new()),
-            );
-        }
-
-        LayoutController::restore_active_pane_focus(state);
-        Some(LRESULT(0))
-    }
-
-    fn handle_backslash_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+    /// `\`（[`menu::IDM_NAV_ROOT`](crate::presentation::components::menu::IDM_NAV_ROOT)）:
+    /// カレントドライブのルートへ移動する（#878、`WM_COMMAND` 経路から呼ぶ）。
+    pub(crate) fn navigate_to_drive_root(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
         let active_idx = state.ui.pane_manager.active_pane_index;
         let current_path = state.ui.pane_manager.panes[active_idx]
             .active_tab()
