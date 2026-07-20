@@ -1,14 +1,18 @@
-//! `search://` の検索条件と、その照合ロジック（#650）。
+//! `search://` の検索条件と、その照合ロジック（#650 / #800）。
 //!
-//! 条件は「名前の部分一致（term）」「種類（type）」「更新日時（modified_since）」の 3 つ。
-//! 同じ条件を 2 つの表記で表す:
+//! 条件は「名前の部分一致（term）」「種類（type）」「更新日時（modified_since）」
+//! 「内容の部分一致（content）」の 4 つ。同じ条件を 2 つの表記で表す:
 //!
-//! - URL クエリ: `search://{base}?q=report&type=image&modified_since=2026-01-01`
-//! - Omnibar のトークン文法: `report type:image after:2026-01-01`
+//! - URL クエリ: `search://{base}?q=report&type=rs&modified_since=2026-01-01&content=VirtualPath`
+//! - Omnibar のトークン文法: `report type:rs after:2026-01-01 content:VirtualPath`
 //!
 //! 双方から同じ [`SearchQuery`] を組み立て、双方へ書き戻せる（往復変換を型で保証する）。
 //! 検索結果ロケーションの表示名にも Omnibar 表記を使うため、ユーザーが打った文法が
 //! そのままタブ名に現れる。
+//!
+//! 内容一致（content）はファイルの中身を読む必要があり I/O を伴うため、この型では
+//! 前処理済みの検索語（小文字化）を [`SearchMatcher::content_needle`] で公開するだけに
+//! とどめ、実際の読み取り・照合は infrastructure 層（`SearchFileSystem`）が行う。
 
 use crate::domain::file_system::FileItem;
 use chrono::{Local, NaiveDate, TimeZone};
@@ -22,6 +26,8 @@ const KEY_TYPE: &str = "type";
 const KEY_AFTER: &str = "after";
 /// `after:` の別名。URL クエリのキー名をそのまま打っても通るようにする。
 const KEY_MODIFIED_SINCE: &str = "modified_since";
+/// 内容検索のキー（#800）。URL クエリのキー名と同一。
+const KEY_CONTENT: &str = "content";
 
 /// 拡張子グループ（`type=image` 等）。Dolphin の DolphinQuery 相当。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +164,9 @@ pub struct SearchQuery {
     pub file_type: Option<TypeFilter>,
     /// この日付（ローカルタイムの 00:00）以降に更新された項目のみ。`None` なら日時で絞らない。
     pub modified_since: Option<NaiveDate>,
+    /// ファイル内容の部分一致（大文字小文字を区別しない literal）。空なら内容で絞らない（#800）。
+    /// 照合には中身の読み取りが必要なため、判定は infrastructure 層が担う。
+    pub content: String,
 }
 
 impl SearchQuery {
@@ -172,16 +181,20 @@ impl SearchQuery {
     /// 条件が 1 つも指定されていないか。真なら走査しても意味がない（全件一致になってしまう）
     /// ため、呼び出し側は検索自体を打ち切る。
     pub fn is_empty(&self) -> bool {
-        self.term.is_empty() && self.file_type.is_none() && self.modified_since.is_none()
+        self.term.is_empty()
+            && self.file_type.is_none()
+            && self.modified_since.is_none()
+            && self.content.is_empty()
     }
 
-    /// 1 回の走査で使い回す照合器を作る。検索語の小文字化と日付の絶対時刻への解決を、
+    /// 1 回の走査で使い回す照合器を作る。検索語・内容語の小文字化と日付の絶対時刻への解決を、
     /// 項目ごとに繰り返さないための前処理。
     pub fn matcher(&self) -> SearchMatcher<'_> {
         SearchMatcher {
             query: self,
             term_lower: self.term.to_lowercase(),
             modified_since: self.modified_since.and_then(local_start_of_day),
+            content_lower: self.content.to_lowercase(),
         }
     }
 
@@ -205,6 +218,12 @@ impl SearchQuery {
                         query.modified_since = parse_date(value);
                         continue;
                     }
+                    KEY_CONTENT => {
+                        // 内容語は空白区切りの 1 トークンのみ（type:/after: と同じ制約）。
+                        // 空の値（`content:`）は条件なし扱いにする。
+                        query.content = value.to_string();
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -226,6 +245,9 @@ impl SearchQuery {
         if let Some(d) = self.modified_since {
             parts.push(format!("{KEY_AFTER}:{}", format_date(d)));
         }
+        if !self.content.is_empty() {
+            parts.push(format!("{KEY_CONTENT}:{}", self.content));
+        }
         parts.join(" ")
     }
 }
@@ -235,10 +257,16 @@ pub struct SearchMatcher<'a> {
     query: &'a SearchQuery,
     term_lower: String,
     modified_since: Option<SystemTime>,
+    /// 小文字化済みの内容検索語（空なら内容条件なし）。
+    content_lower: String,
 }
 
 impl SearchMatcher<'_> {
-    /// 項目が全条件を満たすか。
+    /// 項目が**メタデータ条件**（名前・種類・更新日時）を満たすか。
+    ///
+    /// 内容条件（content）はここでは判定しない。中身の読み取り（I/O）が必要で、
+    /// この照合器は基底 FS を持たないため、内容照合は [`Self::content_needle`] が返す
+    /// 検索語を使って infrastructure 層が別途行う。
     pub fn matches(&self, item: &FileItem) -> bool {
         // term が空なら contains("") が常に true になるため、分岐せずそのまま通る。
         if !item.name.to_lowercase().contains(&self.term_lower) {
@@ -256,6 +284,17 @@ impl SearchMatcher<'_> {
             }
         }
         true
+    }
+
+    /// 内容条件が指定されていれば、小文字化済みの検索語を返す（#800）。
+    /// 呼び出し側（infrastructure）は [`Self::matches`] 通過後にこの語でファイル内容を
+    /// 走査し、内容条件を追加の AND として適用する。`None` なら内容で絞らない。
+    pub fn content_needle(&self) -> Option<&str> {
+        if self.content_lower.is_empty() {
+            None
+        } else {
+            Some(&self.content_lower)
+        }
     }
 }
 
@@ -418,6 +457,7 @@ mod tests {
             term: "report".into(),
             file_type: Some(TypeFilter::Group(FileTypeGroup::Image)),
             modified_since: None,
+            content: String::new(),
         };
         let m = q.matcher();
         assert!(m.matches(&file("report.png")));
@@ -463,6 +503,7 @@ mod tests {
                 term: "report".into(),
                 file_type: Some(TypeFilter::Group(FileTypeGroup::Image)),
                 modified_since: Some(date("2026-01-01")),
+                content: String::new(),
             }
         );
     }
@@ -503,6 +544,55 @@ mod tests {
         assert_eq!(q.modified_since, None);
     }
 
+    // ===== 内容検索（content, #800） =====
+
+    #[test]
+    fn omnibar_text_parses_content_token() {
+        let q = SearchQuery::parse_omnibar_text("report type:rs content:VirtualPath");
+        assert_eq!(q.term, "report");
+        assert_eq!(q.file_type, Some(TypeFilter::Extension("rs".into())));
+        assert_eq!(q.content, "VirtualPath");
+    }
+
+    #[test]
+    fn omnibar_text_content_is_a_single_token() {
+        // 内容語は空白区切りの 1 トークン（type:/after: と同じ制約）。残りは term になる。
+        let q = SearchQuery::parse_omnibar_text("content:hello world");
+        assert_eq!(q.content, "hello");
+        assert_eq!(q.term, "world");
+    }
+
+    #[test]
+    fn omnibar_text_empty_content_is_no_condition() {
+        // `content:` だけ（値が空）は条件なし扱い。
+        let q = SearchQuery::parse_omnibar_text("content:");
+        assert!(q.content.is_empty());
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn content_needle_lowercases_and_reports_presence() {
+        // 内容語は照合器で小文字化して公開する。空なら None。
+        let q = SearchQuery {
+            content: "VirtualPath".into(),
+            ..Default::default()
+        };
+        assert_eq!(q.matcher().content_needle(), Some("virtualpath"));
+        assert_eq!(SearchQuery::default().matcher().content_needle(), None);
+    }
+
+    #[test]
+    fn content_condition_makes_query_non_empty() {
+        // 内容条件だけでも走査対象になる（is_empty で打ち切らない）。
+        assert!(
+            !SearchQuery {
+                content: "foo".into(),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+    }
+
     #[test]
     fn omnibar_text_roundtrips() {
         for text in [
@@ -511,6 +601,9 @@ mod tests {
             "after:2026-01-01",
             "report type:pdf after:2026-01-01",
             "annual report type:folder",
+            "content:VirtualPath",
+            "report type:rs content:TODO",
+            "report type:rs after:2026-01-01 content:VirtualPath",
         ] {
             let q = SearchQuery::parse_omnibar_text(text);
             assert_eq!(q.to_omnibar_text(), text, "round-trip failed for {text:?}");
@@ -540,6 +633,13 @@ mod tests {
         assert!(
             !SearchQuery {
                 modified_since: Some(date("2026-01-01")),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !SearchQuery {
+                content: "foo".into(),
                 ..Default::default()
             }
             .is_empty()

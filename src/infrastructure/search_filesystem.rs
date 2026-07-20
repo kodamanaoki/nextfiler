@@ -28,12 +28,18 @@ use crate::domain::file_system::{
 };
 use crate::domain::search_backend::SearchBackendProvider;
 use crate::domain::virtual_path::{SearchMatcher, SearchQuery, VirtualPath};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `search://` 検索ロケーション URL の接頭辞。
 pub const SEARCH_URL_PREFIX: &str = "search://";
+
+/// 内容検索（`content=`, #800）で 1 ファイルあたり走査する最大バイト数。これを超える
+/// ファイルは開かず（既知サイズ）／途中で打ち切って（陳腐化サイズ）スキップし、巨大ファイルで
+/// 暴走しないようにする。テキスト/コードの内容検索を想定した実用的な上限。
+const MAX_CONTENT_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 渡されたパスが検索ロケーション自身（`search://...`）かどうか。
 /// false なら検索結果項目の実体パスであり、base_fs へ委譲する。
@@ -83,6 +89,7 @@ impl SearchFileSystem {
             Err(_) => return Ok(()),
         }
 
+        let content_needle = matcher.content_needle();
         let mut matches: Vec<FileItem> = Vec::new();
         let mut subdirs: Vec<PathBuf> = Vec::new();
         for item in dir_sink.items {
@@ -100,9 +107,21 @@ impl SearchFileSystem {
             if item.file_type == FileType::Directory && !is_reparse {
                 subdirs.push(item.path.clone());
             }
-            if matcher.matches(&item) {
-                matches.push(item);
+            // まずメタデータ条件（名前・種類・更新日時）で絞る。
+            if !matcher.matches(&item) {
+                continue;
             }
+            // 内容条件（content）があれば、ファイル中身を読んで追加の AND として照合する。
+            // 読み取りは重いので、ファイルごとにキャンセルを確認して即応する。
+            if let Some(needle) = content_needle {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(AppError::OperationCancelled);
+                }
+                if !self.content_matches(&item, needle) {
+                    continue;
+                }
+            }
+            matches.push(item);
         }
         if !matches.is_empty() {
             sink.push_batch(matches);
@@ -111,6 +130,49 @@ impl SearchFileSystem {
             self.walk(&subdir, matcher, sink, cancel, false)?;
         }
         Ok(())
+    }
+
+    /// 内容条件（`content=`, #800）の照合。項目のファイル中身に `needle_lower`
+    /// （小文字化済み）が部分一致するか（大文字小文字を区別しない literal）。
+    ///
+    /// 走査の暴走を防ぐため、以下は不一致（スキップ）として扱う:
+    /// - ディレクトリ（中身を持たない）
+    /// - サイズが [`MAX_CONTENT_SCAN_BYTES`] を超えるファイル（既知サイズで開かずスキップ／
+    ///   陳腐化サイズなら読み取り途中で打ち切ってスキップ）
+    /// - NUL バイトを含むバイナリ
+    /// - 読み取りに失敗したファイル（アクセス拒否等）
+    fn content_matches(&self, item: &FileItem, needle_lower: &str) -> bool {
+        if item.file_type == FileType::Directory {
+            return false;
+        }
+        // 既知サイズが上限超なら開かずにスキップ（速い経路）。
+        if item.size > MAX_CONTENT_SCAN_BYTES {
+            return false;
+        }
+        let Ok(reader) = self.base_fs.open_read(&item.path) else {
+            return false;
+        };
+        // サイズが未知/陳腐化していても上限で必ず打ち切る（+1 で超過を検出）。
+        let mut buf = Vec::new();
+        if reader
+            .take(MAX_CONTENT_SCAN_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return false;
+        }
+        // 実サイズが上限超だった（陳腐化した size でここまで来た）ならスキップ。
+        if buf.len() as u64 > MAX_CONTENT_SCAN_BYTES {
+            return false;
+        }
+        // NUL を含むならバイナリとみなしスキップ。
+        if buf.contains(&0) {
+            return false;
+        }
+        // 大文字小文字を無視した literal 部分一致。非 UTF-8 は lossy 復号で近似する。
+        String::from_utf8_lossy(&buf)
+            .to_lowercase()
+            .contains(needle_lower)
     }
 
     /// 検索ロケーション自身の表示名。条件は Omnibar のトークン文法で見せるため、
@@ -488,6 +550,110 @@ mod tests {
         // junction 配下は走査されず、real\target.txt の1件のみ
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, base.join("real").join("target.txt"));
+    }
+
+    // ─── 内容検索（content, #800） ─────────────────────────────────────
+
+    #[test]
+    fn test_content_search_finds_files_by_body_recursively() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("hit.txt"), b"the quick VirtualPath fox").unwrap();
+        fs::write(base.join("miss.txt"), b"nothing here").unwrap();
+        fs::create_dir(base.join("sub")).unwrap();
+        fs::write(base.join("sub").join("deep.rs"), b"use VirtualPath;").unwrap();
+
+        // 内容一致は全階層に効き、名前は問わない。
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "content:VirtualPath")),
+            vec!["deep.rs", "hit.txt"]
+        );
+    }
+
+    #[test]
+    fn test_content_search_is_case_insensitive() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.txt"), b"Hello WORLD").unwrap();
+
+        assert_eq!(
+            found_names(&make_filtered_fs(temp.path(), "content:world")),
+            vec!["a.txt"]
+        );
+    }
+
+    #[test]
+    fn test_content_search_skips_binary_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // 検索語を含むが NUL バイトを持つ＝バイナリ。スキップされる。
+        fs::write(base.join("bin.dat"), b"needle\0\x01\x02").unwrap();
+        // 同じ語を持つテキストは一致する。
+        fs::write(base.join("text.txt"), b"needle here").unwrap();
+
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "content:needle")),
+            vec!["text.txt"]
+        );
+    }
+
+    #[test]
+    fn test_content_search_skips_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // 上限超のファイルは（先頭に検索語があっても）開かずスキップする。
+        let mut big = b"needle".to_vec();
+        big.resize((MAX_CONTENT_SCAN_BYTES + 1) as usize, b'a');
+        fs::write(base.join("big.txt"), &big).unwrap();
+        // 上限以下のファイルは通常どおり一致する。
+        fs::write(base.join("small.txt"), b"needle").unwrap();
+
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "content:needle")),
+            vec!["small.txt"]
+        );
+    }
+
+    #[test]
+    fn test_content_search_combines_with_name_and_type() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // name=report かつ type=rs かつ 内容に TODO を含むのは report.rs だけ。
+        fs::write(base.join("report.rs"), b"// TODO: fix").unwrap();
+        fs::write(base.join("report.txt"), b"// TODO: fix").unwrap(); // 種類が違う
+        fs::write(base.join("other.rs"), b"// TODO: fix").unwrap(); // 名前が違う
+        fs::write(base.join("report2.rs"), b"done").unwrap(); // 内容が違う
+
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "report type:rs content:TODO")),
+            vec!["report.rs"]
+        );
+    }
+
+    #[test]
+    fn test_content_search_excludes_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // 名前にも内容語が現れるフォルダーだが、フォルダーは中身照合の対象外。
+        fs::create_dir(base.join("needle_dir")).unwrap();
+        fs::write(base.join("needle_dir").join("f.txt"), b"needle inside").unwrap();
+
+        // 一致するのはファイル f.txt のみ（フォルダー自身は含まれない）。
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "content:needle")),
+            vec!["f.txt"]
+        );
+    }
+
+    #[test]
+    fn test_content_search_cancel_aborts() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.txt"), b"needle").unwrap();
+
+        let search_fs = make_filtered_fs(temp.path(), "content:needle");
+        let cancel = AtomicBool::new(true);
+        let mut sink = VecSink::default();
+        let result = search_fs.list_directory(&search_url(), &mut sink, Some(&cancel));
+        assert!(matches!(result, Err(AppError::OperationCancelled)));
     }
 
     // ─── path 引数ディスパッチ（実体パスは base_fs へ委譲）───────────────

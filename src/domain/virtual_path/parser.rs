@@ -111,7 +111,7 @@ impl VirtualPath {
         }
         if let Some(rest) = path_str.strip_prefix("search://") {
             debug!("[VirtualPath::from_string] → search://");
-            // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}]
+            // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}][&content={内容語}]
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
             // base のセグメントはパーセントエンコード済みで生の `?` を含まないため、
             // 最初の `?` が必ずクエリ境界になる。
@@ -132,6 +132,7 @@ impl VirtualPath {
                         query.modified_since =
                             super::search_query::parse_date(&decode_segment(value))
                     }
+                    "content" => query.content = decode_segment(value),
                     _ => {}
                 }
             }

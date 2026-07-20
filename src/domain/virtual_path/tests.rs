@@ -2229,6 +2229,53 @@ fn test_from_string_search_ignores_unknown_and_invalid_query_keys() {
     );
 }
 
+// ─── 内容検索（content, #800） ─────────────────────────────────────────
+
+#[test]
+fn test_roundtrip_search_with_content_filter() {
+    // content= は他条件と併用でき、URL へ書き出し／復元できる。
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\src"))),
+        query: super::SearchQuery::parse_omnibar_text("report type:rs content:VirtualPath"),
+    };
+    assert_eq!(
+        vp.to_canonical_url(),
+        "search://file:///C:/src?q=report&type=rs&content=VirtualPath"
+    );
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_search_content_only() {
+    // 内容条件だけ（term なし）でも往復できる。
+    let vp = VirtualPath::from_string("search://file:///C:/src?q=&content=TODO");
+    assert_eq!(
+        vp,
+        VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\src"))),
+            query: super::SearchQuery {
+                content: "TODO".into(),
+                ..Default::default()
+            },
+        }
+    );
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_from_string_search_decodes_encoded_content_value() {
+    // 空白を含む内容語はパーセントエンコードで往復する。
+    let vp = VirtualPath::from_string("search://file:///C:/src?q=&content=hello%20world");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert_eq!(query.content, "hello world");
+    assert_eq!(
+        vp.to_canonical_url(),
+        "search://file:///C:/src?q=&content=hello%20world"
+    );
+}
+
 // ─── 構造的判別子・ケイパビリティ（#777） ───────────────────────────────
 
 use crate::domain::auth::ServiceType;
