@@ -125,6 +125,29 @@ impl KeyboardHandler {
                 }
             }
 
+            // sftp:// で未接続（プロファイル／資格情報が未保存）なら接続ダイアログへ誘導する
+            // （SMB の UNC 自動接続と同じ位置づけ）。解決できる場合はそのままナビゲートする。
+            if path_str.starts_with("sftp://")
+                && let crate::domain::virtual_path::VirtualPath::Sftp {
+                    host, port, user, ..
+                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
+                && state
+                    .services
+                    .sftp_connections
+                    .resolve(&host, port)
+                    .is_err()
+            {
+                use crate::presentation::command_handler::network::NetworkHandler;
+                NetworkHandler::handle_sftp_connect(
+                    window,
+                    state,
+                    Some(&host),
+                    Some(port),
+                    (!user.is_empty()).then_some(user.as_str()),
+                );
+                return Some(LRESULT(0));
+            }
+
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
 
@@ -458,6 +481,28 @@ impl KeyboardHandler {
                         }
                     }
                 }
+            }
+
+            // sftp:// で未接続なら接続ダイアログへ誘導する（handle_return_key と同じ導線）。
+            if target_path.starts_with("sftp://")
+                && let crate::domain::virtual_path::VirtualPath::Sftp {
+                    host, port, user, ..
+                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
+                && state
+                    .services
+                    .sftp_connections
+                    .resolve(&host, port)
+                    .is_err()
+            {
+                use crate::presentation::command_handler::network::NetworkHandler;
+                NetworkHandler::handle_sftp_connect(
+                    window,
+                    state,
+                    Some(&host),
+                    Some(port),
+                    (!user.is_empty()).then_some(user.as_str()),
+                );
+                return Some(LRESULT(0));
             }
 
             let virtual_path = {

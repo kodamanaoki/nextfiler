@@ -4,6 +4,7 @@ use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
 use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
@@ -24,6 +25,11 @@ impl NetworkHandler {
 
         if id_val == menu::IDM_NET_SMB_CONNECTIONS {
             Self::handle_smb_connections(window, state);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_NET_SFTP_CONNECT {
+            Self::handle_sftp_connect(window, state, None, None, None);
             return Some(LRESULT(0));
         }
 
@@ -231,6 +237,122 @@ impl NetworkHandler {
                 );
             }
         }
+    }
+
+    /// SFTP 接続フロー: 接続ダイアログ → ホスト鍵 TOFU → 資格情報永続化＋FS 生成 → ナビゲート。
+    ///
+    /// `initial_*` はアドレスバーで `sftp://user@host:port` を開こうとして未接続だった場合の
+    /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
+    pub(crate) fn handle_sftp_connect(
+        window: HWND,
+        state: &mut WindowState,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_user: Option<&str>,
+    ) {
+        use crate::infrastructure::sftp_filesystem::HostKeyStatus;
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let Some(result) =
+            SftpConnectDialog::show(window, h_font, initial_host, initial_port, initial_user)
+        else {
+            LayoutController::restore_active_pane_focus(state);
+            return;
+        };
+
+        let connections = state.services.sftp_connections.clone();
+
+        // ホスト鍵 TOFU: 認証前に鍵を取得し、未知／不一致なら受理を確認する。
+        match connections.probe_host_key(&result.host, result.port) {
+            Ok(captured) => {
+                let accept = match &captured.status {
+                    HostKeyStatus::Match => true,
+                    HostKeyStatus::New => Self::confirm_yes_no(
+                        window,
+                        &crate::fl!("sftp-tofu-title"),
+                        &crate::fl!(
+                            "sftp-tofu-unknown-host",
+                            host = result.host.clone(),
+                            fingerprint = captured.fingerprint.clone()
+                        ),
+                    ),
+                    HostKeyStatus::Mismatch { stored } => Self::confirm_yes_no(
+                        window,
+                        &crate::fl!("sftp-tofu-title"),
+                        &crate::fl!(
+                            "sftp-tofu-mismatch",
+                            host = result.host.clone(),
+                            stored = stored.clone(),
+                            fingerprint = captured.fingerprint.clone()
+                        ),
+                    ),
+                };
+                if !accept {
+                    LayoutController::restore_active_pane_focus(state);
+                    return;
+                }
+                if !matches!(captured.status, HostKeyStatus::Match)
+                    && let Err(e) =
+                        connections.trust_host_key(&result.host, result.port, &captured.fingerprint)
+                {
+                    log::error!("Failed to record SFTP host key: {}", e);
+                }
+            }
+            Err(e) => {
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("sftp-connect-error-title"),
+                    &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
+                );
+                LayoutController::restore_active_pane_focus(state);
+                return;
+            }
+        }
+
+        // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
+        match connections.register(
+            &result.host,
+            result.port,
+            &result.user,
+            result.credential,
+            result.save_credentials,
+        ) {
+            Ok(_fs) => {
+                let vpath = crate::domain::virtual_path::VirtualPath::Sftp {
+                    host: result.host,
+                    port: result.port,
+                    user: result.user,
+                    path: "/".to_string(),
+                };
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
+            }
+            Err(e) => {
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("sftp-connect-error-title"),
+                    &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
+                );
+                LayoutController::restore_active_pane_focus(state);
+            }
+        }
+    }
+
+    /// Yes/No 確認メッセージボックス。Yes が押されたら `true`。
+    fn confirm_yes_no(window: HWND, title: &str, message: &str) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+        };
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            MessageBoxW(
+                Some(window),
+                windows::core::PCWSTR(msg_w.as_ptr()),
+                windows::core::PCWSTR(title_w.as_ptr()),
+                MB_YESNO | MB_ICONWARNING,
+            )
+        };
+        ret == IDYES
     }
 
     fn handle_smb_connections(window: HWND, state: &mut WindowState) {

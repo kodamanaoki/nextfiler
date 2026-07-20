@@ -109,6 +109,7 @@ cmd-search = Search
 cmd-settings-open = Settings
 cmd-smb-connect = SMB Connect
 cmd-smb-connections = SMB Connections
+cmd-sftp-connect = SFTP Connect
 cmd-m365-login = Sign in to Microsoft 365
 cmd-m365-logout = Sign out of Microsoft 365
 cmd-onedrive-login = Sign in to OneDrive
@@ -357,6 +358,35 @@ smb-connect-dialog-error-empty-share = Please enter a share name
 smb-connect-dialog-error-empty-username = Please enter a username
 smb-connect-dialog-error-empty-password = Please enter a password
 smb-connect-dialog-error-connect-failed = Failed to connect: { $message }
+
+# SFTP Connect Dialog
+sftp-connect-dialog-title = Connect to SFTP Server
+sftp-connect-dialog-host = Host:
+sftp-connect-dialog-port = Port:
+sftp-connect-dialog-user = Username:
+sftp-connect-dialog-use-key = Use private key authentication
+sftp-connect-dialog-password = Password:
+sftp-connect-dialog-key-file = Private key:
+sftp-connect-dialog-passphrase = Passphrase:
+sftp-connect-dialog-save-credentials = Save credentials
+sftp-connect-dialog-connect = Connect
+sftp-connect-dialog-error-empty-host = Please enter a host name
+sftp-connect-dialog-error-invalid-port = Please enter a valid port number (1-65535)
+sftp-connect-dialog-error-empty-user = Please enter a username
+sftp-connect-dialog-error-empty-password = Please enter a password
+sftp-connect-dialog-error-empty-key = Please select a private key file
+menu-sftp-connect = Connect to SFTP Server(&F)...
+sftp-tofu-title = Verify SFTP Host Key
+sftp-tofu-unknown-host = The authenticity of host '{ $host }' cannot be established.
+    Key fingerprint: { $fingerprint }
+    Are you sure you want to continue connecting?
+sftp-tofu-mismatch = WARNING: The host key for '{ $host }' has changed!
+    This could indicate a man-in-the-middle attack.
+    Stored:    { $stored }
+    Presented: { $fingerprint }
+    Do you want to trust the new key and continue?
+sftp-connect-error-title = SFTP Connection Error
+sftp-connect-error-failed = Failed to connect: { $message }
 
 # SMB Connections Management Dialog
 menu-smb-connections = Manage SMB Connections(&M)...

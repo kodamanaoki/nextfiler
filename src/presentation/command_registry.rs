@@ -488,6 +488,16 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
     },
     Command {
+        id: menu::IDM_NET_SFTP_CONNECT,
+        name_key: "cmd-sftp-connect",
+        menu_key: Some("menu-sftp-connect"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["connect", "sftp", "ssh", "network"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
         id: menu::IDM_NET_M365_LOGIN,
         name_key: "cmd-m365-login",
         menu_key: Some("menu-microsoft365-login"),

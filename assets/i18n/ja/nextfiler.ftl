@@ -109,6 +109,7 @@ cmd-search = 検索
 cmd-settings-open = 設定
 cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧
+cmd-sftp-connect = SFTP 接続
 cmd-m365-login = Microsoft 365 にログイン
 cmd-m365-logout = Microsoft 365 からログアウト
 cmd-onedrive-login = OneDrive にログイン
@@ -357,6 +358,35 @@ smb-connect-dialog-error-empty-share = 共有名を入力してください
 smb-connect-dialog-error-empty-username = ユーザー名を入力してください
 smb-connect-dialog-error-empty-password = パスワードを入力してください
 smb-connect-dialog-error-connect-failed = 接続に失敗しました: { $message }
+
+# SFTP 接続ダイアログ
+sftp-connect-dialog-title = SFTP サーバーへ接続
+sftp-connect-dialog-host = ホスト:
+sftp-connect-dialog-port = ポート:
+sftp-connect-dialog-user = ユーザー名:
+sftp-connect-dialog-use-key = 秘密鍵認証を使う
+sftp-connect-dialog-password = パスワード:
+sftp-connect-dialog-key-file = 秘密鍵:
+sftp-connect-dialog-passphrase = パスフレーズ:
+sftp-connect-dialog-save-credentials = 資格情報を保存する
+sftp-connect-dialog-connect = 接続
+sftp-connect-dialog-error-empty-host = ホスト名を入力してください
+sftp-connect-dialog-error-invalid-port = 有効なポート番号 (1-65535) を入力してください
+sftp-connect-dialog-error-empty-user = ユーザー名を入力してください
+sftp-connect-dialog-error-empty-password = パスワードを入力してください
+sftp-connect-dialog-error-empty-key = 秘密鍵ファイルを選択してください
+menu-sftp-connect = SFTP サーバーへ接続(&F)...
+sftp-tofu-title = SFTP ホスト鍵の確認
+sftp-tofu-unknown-host = ホスト '{ $host }' の真正性を確認できません。
+    鍵のフィンガープリント: { $fingerprint }
+    接続を続行してもよろしいですか？
+sftp-tofu-mismatch = 警告: ホスト '{ $host }' の鍵が変更されています。
+    中間者攻撃の可能性があります。
+    記録済み: { $stored }
+    提示:     { $fingerprint }
+    新しい鍵を信頼して続行しますか？
+sftp-connect-error-title = SFTP 接続エラー
+sftp-connect-error-failed = 接続に失敗しました: { $message }
 
 # SMB接続管理ダイアログ
 menu-smb-connections = 接続済みSMB共有の管理(&M)...
