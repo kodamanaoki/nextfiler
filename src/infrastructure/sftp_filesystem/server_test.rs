@@ -147,11 +147,22 @@ struct SshHandler {
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
+/// テストサーバーが受理する唯一のパスワード。誤資格情報は拒否し、認証事前検証
+/// （[`SftpProvider::validate_connection`]）の accept/reject 双方をテストできるようにする。
+const SERVER_PASSWORD: &str = "hunter2";
+
 impl russh::server::Handler for SshHandler {
     type Error = russh::Error;
 
-    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
-        Ok(Auth::Accept)
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if password == SERVER_PASSWORD {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
     }
 
     async fn channel_open_session(
@@ -454,7 +465,7 @@ fn password_credential() -> Credential {
     Credential::UsernamePassword {
         username: "alice".to_string(),
         domain: None,
-        password: "hunter2".to_string(),
+        password: SERVER_PASSWORD.to_string(),
     }
 }
 
@@ -728,5 +739,51 @@ fn test_cross_fs_copy_local_to_sftp() {
     assert_eq!(
         buf, payload,
         "cross-fs uploaded bytes must match the local source"
+    );
+}
+
+/// 認証事前検証（[`SftpProvider::validate_connection`]）が、正しい資格情報では `Ok`、誤った
+/// パスワードでは `Err(AuthenticationError)` を返すことを実プロトコルで確認する。接続ダイアログの
+/// フローはこの結果で誤資格情報の保存・キャッシュを回避する。
+#[test]
+fn test_validate_connection_accepts_correct_rejects_wrong() {
+    use crate::domain::error::AppError;
+
+    let (port, _server_rt) = start_server(writable_tree());
+    let runtime = client_runtime();
+    let known_hosts_dir = tempfile::tempdir().unwrap();
+    let known_hosts = Arc::new(KnownHostsStore::with_path(
+        known_hosts_dir.path().join("known_hosts.json"),
+    ));
+    let provider = SftpProvider::new(runtime.clone(), known_hosts.clone());
+    // ホスト鍵は Strict 検証されるため、事前にプローブして信頼登録する。
+    let captured = provider
+        .probe_host_key("127.0.0.1", port, Duration::from_secs(10))
+        .unwrap();
+    known_hosts
+        .insert("127.0.0.1", port, &captured.fingerprint)
+        .unwrap();
+
+    // 正しいパスワード → 認証成功で Ok。
+    provider
+        .validate_connection(
+            &profile(port),
+            &password_credential(),
+            Duration::from_secs(10),
+        )
+        .expect("correct credential must validate");
+
+    // 誤ったパスワード → サーバーが拒否し AuthenticationError。
+    let wrong = Credential::UsernamePassword {
+        username: "alice".to_string(),
+        domain: None,
+        password: "wrong-password".to_string(),
+    };
+    let err = provider
+        .validate_connection(&profile(port), &wrong, Duration::from_secs(10))
+        .expect_err("wrong credential must be rejected");
+    assert!(
+        matches!(err, AppError::AuthenticationError(_)),
+        "expected AuthenticationError, got {err:?}"
     );
 }

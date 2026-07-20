@@ -55,8 +55,16 @@ impl Read for SftpReader {
 ///
 /// `write` は毎回 [`cancellation_token`](Self::cancel) を確認し、要求されていれば I/O 失敗として
 /// リースを [`poison`](SessionLease::poison) してから中断エラーを返す（中途セッションをプールへ
-/// 返さない）。`flush` は russh-sftp の ack を全てドレインし、サーバーが書き込みを確定するまで待つ
-/// （呼び出し側は転送完了後に必ず `flush` を呼ぶ契約）。
+/// 返さない）。
+///
+/// # `flush` の役割はエラー検出（データ耐久性ではない）
+///
+/// russh-sftp の書き込みは `write` を呼んだ時点で WRITE パケットが送信キューへ投入され、`Drop`
+/// 時の `close_nowait` が送る CLOSE より前に順序付けられる（同一チャネルを背景タスクが順に
+/// フラッシュする）。転送後に `flush` されずに **健全なまま** drop されても、セッションはプールに
+/// 残って生き続けるため送信は完了し、データは失われない。したがって `flush` の目的は**書き込み
+/// 応答（ack）を待ってサーバー側エラーを検出する**ことにある。共通層のクロス FS ループは転送後に
+/// 必ず `flush` を呼んでエラーを伝播する。
 pub(crate) struct SftpWriter {
     runtime: Arc<Runtime>,
     file: File,
