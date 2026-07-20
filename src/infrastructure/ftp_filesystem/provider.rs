@@ -1,0 +1,434 @@
+//! FTP / FTPS プロバイダー（#871）。接続型 FS 基盤（#890）の
+//! [`ConnectionProvider`] を suppaftp（同期・rustls-ring）で実装する。
+//!
+//! `ftp://`（平文）と `ftps://`（Explicit TLS）を単一プロバイダーで扱い、TLS 昇格の要否は
+//! 接続プロファイルの `scheme`（`"ftp"` / `"ftps"`）で判定する。FTPS の証明書は指紋 TOFU
+//! （[`super::cert_trust`]）で検証する。suppaftp は同期のため tokio ランタイムは挟まない。
+//!
+//! # ネイティブ転送を opt-in しない理由
+//!
+//! 素の FTP プロトコルにはサーバーサイド copy が無く、
+//! [`supports_native_transfer`](ConnectionProvider::supports_native_transfer) の opt-in には
+//! `copy_one` と `move_one` の**双方**の実装が要る。そのため既定（`false`）のままとし、同一
+//! サーバー内の copy/move は共通層のクロス FS ストリーミング（copy=download+upload、
+//! move=copy+delete）へフォールバックさせる。単一項目の改名（F2）はサーバーサイドの
+//! [`rename`](ConnectionProvider::rename)（RNFR/RNTO）で高速に行える。同一サーバー move の
+//! RNFR/RNTO ネイティブ最適化は後続 Issue で検討する。
+
+use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
+use crate::domain::credential::Credential;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileItem, FileType};
+use crate::infrastructure::ftp_filesystem::cert_trust::{CapturedCert, TrustedCertsStore};
+use crate::infrastructure::ftp_filesystem::session::{
+    CertMode, FtpSession, establish, map_ftp_error, probe_cert,
+};
+use crate::infrastructure::ftp_filesystem::transfer::{FtpReader, FtpWriter};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+use suppaftp::list::{File as FtpFile, ListParser};
+
+/// FTP の既定ポート（制御接続。Explicit FTPS も同じ 21）。
+pub const FTP_DEFAULT_PORT: u16 = 21;
+
+/// [`ConnectionProvider`] の FTP / FTPS 実装。
+pub struct FtpProvider {
+    /// FTPS のサーバー証明書 TOFU に使う信頼ストア。
+    trusted_certs: Arc<TrustedCertsStore>,
+    /// 接続確立のタイムアウト。
+    connect_timeout: Duration,
+    /// 各操作（read/write）のタイムアウト。
+    op_timeout: Duration,
+}
+
+impl FtpProvider {
+    /// 信頼ストアとタイムアウトからプロバイダーを構築する。
+    pub fn new(
+        trusted_certs: Arc<TrustedCertsStore>,
+        connect_timeout: Duration,
+        op_timeout: Duration,
+    ) -> Self {
+        Self {
+            trusted_certs,
+            connect_timeout,
+            op_timeout,
+        }
+    }
+
+    /// プロファイルが FTPS（`scheme == "ftps"`）かを返す。
+    fn is_secure(profile: &ConnectionProfile) -> bool {
+        profile.scheme.eq_ignore_ascii_case("ftps")
+    }
+
+    /// 資格情報を事前検証する: 1 本接続して認証まで通し、成功なら即座に切断する。
+    ///
+    /// 遅延接続の [`FileSystem`](crate::domain::file_system::FileSystem) は資格情報が誤っていても
+    /// この時点では失敗せず、背景の初回列挙で初めて認証エラーになる。接続ダイアログのフローでは
+    /// register の**前に**本関数で確かめ、失敗ならユーザーへ即時に提示して保存・キャッシュを回避する。
+    /// FTPS は事前に [`trust_cert`](TrustedCertsStore::insert) 済みであること（TOFU 受理後に呼ぶ）。
+    pub fn validate_connection(
+        &self,
+        profile: &ConnectionProfile,
+        credential: &Credential,
+    ) -> Result<(), AppError> {
+        let host = &profile.host;
+        let port = profile.port.unwrap_or(FTP_DEFAULT_PORT);
+        let user = profile.username.as_deref().unwrap_or("");
+        let (session, _cert) = establish(
+            host,
+            port,
+            user,
+            Some(credential),
+            Self::is_secure(profile),
+            self.trusted_certs.clone(),
+            self.connect_timeout,
+            self.op_timeout,
+            CertMode::Strict,
+            true,
+        )?;
+        // 認証まで通ったので即座に切断する（best-effort）。
+        session.with(|ftp| {
+            let _ = ftp.quit();
+        });
+        Ok(())
+    }
+
+    /// FTPS の TOFU プローブ: サーバー証明書の指紋を捕捉して返す（UI の受理判断用）。
+    pub fn probe_cert(&self, host: &str, port: u16) -> Result<CapturedCert, AppError> {
+        probe_cert(
+            host,
+            port,
+            self.trusted_certs.clone(),
+            self.connect_timeout,
+            self.op_timeout,
+        )
+    }
+
+    /// `path` の 1 項目のメタデータを、親ディレクトリの列挙から引く。
+    ///
+    /// FTP には単一項目 stat コマンドが無い（`SIZE` はファイル限定、`MDTM` も同様）。親を LIST
+    /// して名前一致する項目を返す。ルート `/` は合成のディレクトリ項目を返す。
+    fn stat_via_parent(&self, session: &FtpSession, path: &Path) -> Result<FileItem, AppError> {
+        let remote = to_remote_path(path);
+        if remote == "/" {
+            return Ok(FileItem::new(
+                "/".to_string(),
+                PathBuf::from("/"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ));
+        }
+        let parent = parent_remote(&remote);
+        let target_name = base_name(&remote);
+        let entries = list_dir_raw(session, &parent)?;
+        for line in entries {
+            if let Some(file) = parse_list_line(&line)
+                && file.name() == target_name
+            {
+                let child = join_remote(&parent, file.name());
+                return Ok(to_file_item(&file, &child));
+            }
+        }
+        Err(AppError::PathNotFound(remote))
+    }
+}
+
+impl ConnectionProvider for FtpProvider {
+    type Session = FtpSession;
+
+    fn scheme(&self) -> &str {
+        // 単一プロバイダーで ftp/ftps を扱う。基底スキーム名を返す（情報用途）。
+        "ftp"
+    }
+
+    fn default_port(&self) -> u16 {
+        FTP_DEFAULT_PORT
+    }
+
+    fn connect(
+        &self,
+        profile: &ConnectionProfile,
+        credential: Option<&Credential>,
+        timeout: Duration,
+    ) -> Result<Self::Session, AppError> {
+        let host = &profile.host;
+        let port = profile.port.unwrap_or(FTP_DEFAULT_PORT);
+        let user = profile.username.as_deref().unwrap_or("");
+        // 接続確立には呼び出し側指定の timeout を、各操作には provider の op_timeout を使う。
+        let (session, _cert) = establish(
+            host,
+            port,
+            user,
+            credential,
+            Self::is_secure(profile),
+            self.trusted_certs.clone(),
+            timeout,
+            self.op_timeout,
+            CertMode::Strict,
+            true,
+        )?;
+        Ok(session)
+    }
+
+    fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
+        let dir = to_remote_path(path);
+        let lines = list_dir_raw(session, &dir)?;
+        let mut items = Vec::new();
+        for line in lines {
+            let Some(file) = parse_list_line(&line) else {
+                continue;
+            };
+            let name = file.name();
+            if name == "." || name == ".." || name.is_empty() {
+                continue;
+            }
+            let child = join_remote(&dir, name);
+            items.push(to_file_item(&file, &child));
+        }
+        Ok(items)
+    }
+
+    fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError> {
+        self.stat_via_parent(session, path)
+    }
+
+    fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<PathBuf, AppError> {
+        let remote = to_remote_path(path);
+        session.with(|ftp| ftp.mkdir(&remote)).map_err(map_ftp_error)?;
+        Ok(path.to_path_buf())
+    }
+
+    fn create_file(
+        &self,
+        session: &Self::Session,
+        parent: &Path,
+        base_name: &str,
+    ) -> Result<PathBuf, AppError> {
+        let full = join_remote(&to_remote_path(parent), base_name);
+        // FTP に touch は無いため、空バイト列を STOR して空ファイルを作る（既存なら切り詰め）。
+        session
+            .with(|ftp| {
+                let mut empty: &[u8] = &[];
+                ftp.put_file(&full, &mut empty)
+            })
+            .map_err(map_ftp_error)?;
+        Ok(PathBuf::from(full))
+    }
+
+    fn rename(
+        &self,
+        session: &Self::Session,
+        target: &Path,
+        new_name: &str,
+    ) -> Result<(), AppError> {
+        let old = to_remote_path(target);
+        let new = join_remote(&parent_remote(&old), new_name);
+        session
+            .with(|ftp| ftp.rename(&old, &new))
+            .map_err(map_ftp_error)
+    }
+
+    fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError> {
+        let remote = to_remote_path(path);
+        delete_recursive(session, &remote)
+    }
+
+    fn open_read(
+        &self,
+        lease: SessionLease<Self::Session>,
+        path: &Path,
+    ) -> Result<Box<dyn Read + Send>, AppError> {
+        let remote = to_remote_path(path);
+        let data = lease
+            .get()
+            .with(|ftp| ftp.retr_as_stream(&remote))
+            .map_err(map_ftp_error)?;
+        Ok(Box::new(FtpReader::new(data, lease)))
+    }
+
+    fn open_write(
+        &self,
+        lease: SessionLease<Self::Session>,
+        path: &Path,
+        _size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn Write + Send>, AppError> {
+        let remote = to_remote_path(path);
+        let data = lease
+            .get()
+            .with(|ftp| ftp.put_with_stream(&remote))
+            .map_err(map_ftp_error)?;
+        Ok(Box::new(FtpWriter::new(
+            data,
+            lease,
+            progress_callback,
+            cancellation_token,
+        )))
+    }
+
+    fn finalize_listing(&self, items: &mut Vec<FileItem>) {
+        // フォルダー優先＋名前昇順（大文字小文字無視）。
+        items.sort_by(|a, b| {
+            b.is_dir()
+                .cmp(&a.is_dir())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+    }
+}
+
+/// LIST の生の行ベクタを取得する（`stat`・`delete_recursive` からも使う）。
+fn list_dir_raw(session: &FtpSession, dir: &str) -> Result<Vec<String>, AppError> {
+    session
+        .with(|ftp| ftp.list(Some(dir)))
+        .map_err(map_ftp_error)
+}
+
+/// LIST の 1 行を [`FtpFile`] へ解析する。POSIX（`ls -l`）を優先し、失敗したら DOS 形式を試す。
+/// どちらでも解析できなければ `None`（呼び出し側でスキップ）。
+fn parse_list_line(line: &str) -> Option<FtpFile> {
+    ListParser::parse_posix(line)
+        .or_else(|_| ListParser::parse_dos(line))
+        .ok()
+}
+
+/// [`FtpFile`] とサーバー上の絶対パスから [`FileItem`] を作る。
+fn to_file_item(file: &FtpFile, remote_path: &str) -> FileItem {
+    let file_type = if file.is_directory() {
+        FileType::Directory
+    } else if file.is_symlink() {
+        FileType::Symlink
+    } else {
+        FileType::File
+    };
+    FileItem::new(
+        file.name().to_string(),
+        PathBuf::from(remote_path),
+        file_type,
+        file.size() as u64,
+        Some(file.modified()),
+        0,
+    )
+}
+
+/// `path` を再帰削除する（ディレクトリは配下を先に消してから `RMD`、ファイルは `DELE`）。
+///
+/// ディレクトリ判定は親の LIST（[`stat_via_parent`](FtpProvider::stat_via_parent) と同経路）で
+/// 行う。root や親を引けないケースは、まず RMD → 失敗したら DELE のフォールバックで判定する。
+fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> {
+    // ディレクトリなら中身を列挙できる。列挙成功＝ディレクトリとみなし再帰削除する。
+    match session.with(|ftp| ftp.list(Some(remote))) {
+        Ok(lines) => {
+            for line in lines {
+                let Some(file) = parse_list_line(&line) else {
+                    continue;
+                };
+                let name = file.name();
+                if name == "." || name == ".." || name.is_empty() {
+                    continue;
+                }
+                delete_recursive(session, &join_remote(remote, name))?;
+            }
+            session.with(|ftp| ftp.rmdir(remote)).map_err(map_ftp_error)
+        }
+        // LIST がエラー＝ファイル（またはアクセス不可）。DELE を試す。
+        Err(_) => session.with(|ftp| ftp.rm(remote)).map_err(map_ftp_error),
+    }
+}
+
+/// `&Path`（サーバー上の絶対パス）を FTP が使う `/` 区切りの文字列へ変換する。
+/// Windows で `PathBuf` 経由に `\` が混ざっても `/` へ正規化し、空なら root `/` にする。
+fn to_remote_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.is_empty() { "/".to_string() } else { s }
+}
+
+/// ディレクトリパスと子名を `/` で連結する（重複スラッシュを作らない）。
+fn join_remote(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// サーバーパスの末尾要素（表示名）を返す。root `/` は `/` を返す。
+fn base_name(remote: &str) -> String {
+    let trimmed = remote.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+    }
+}
+
+/// サーバーパスの親ディレクトリを返す（`rename` の宛先組み立て・`stat` 用）。
+fn parent_remote(remote: &str) -> String {
+    let trimmed = remote.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => trimmed[..idx].to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_to_remote_path_normalizes_separators() {
+        assert_eq!(to_remote_path(Path::new("/pub/files")), "/pub/files");
+        assert_eq!(to_remote_path(Path::new(r"\pub\files")), "/pub/files");
+        assert_eq!(to_remote_path(Path::new("")), "/");
+    }
+
+    #[test]
+    fn test_join_remote_no_double_slash() {
+        assert_eq!(join_remote("/", "a.txt"), "/a.txt");
+        assert_eq!(join_remote("/pub", "a.txt"), "/pub/a.txt");
+        assert_eq!(join_remote("/pub/", "a.txt"), "/pub/a.txt");
+    }
+
+    #[test]
+    fn test_base_name() {
+        assert_eq!(base_name("/pub/files/a.txt"), "a.txt");
+        assert_eq!(base_name("/pub"), "pub");
+        assert_eq!(base_name("/"), "/");
+        assert_eq!(base_name("/dir/"), "dir");
+    }
+
+    #[test]
+    fn test_parent_remote() {
+        assert_eq!(parent_remote("/pub/files/a.txt"), "/pub/files");
+        assert_eq!(parent_remote("/pub"), "/");
+        assert_eq!(parent_remote("/pub/files/"), "/pub");
+        assert_eq!(parent_remote("/"), "/");
+        assert_eq!(parent_remote("name"), "/");
+    }
+
+    #[test]
+    fn test_parse_list_line_posix() {
+        // 代表的な unix ls -l 形式を解析できる。
+        let line = "-rw-r--r--   1 owner group        1024 Jan 01 12:00 hello.txt";
+        let file = parse_list_line(line).expect("posix line should parse");
+        assert_eq!(file.name(), "hello.txt");
+        assert!(file.is_file());
+        assert_eq!(file.size(), 1024);
+
+        let dir_line = "drwxr-xr-x   2 owner group        4096 Jan 01 12:00 subdir";
+        let dir = parse_list_line(dir_line).expect("posix dir line should parse");
+        assert_eq!(dir.name(), "subdir");
+        assert!(dir.is_directory());
+    }
+
+    #[test]
+    fn test_parse_list_line_rejects_garbage() {
+        assert!(parse_list_line("not a valid listing line !!!").is_none());
+    }
+}
