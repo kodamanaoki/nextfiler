@@ -1,0 +1,357 @@
+//! chord（修飾キー + 仮想キー）→ Command ID（`IDM_*`）の束縛テーブル（#878）。
+//!
+//! かつて 3 層（横取り判定 `key_mapping::should_handle_*` / 順序依存パイプライン
+//! `handler::dispatch` / 用途別 `match`）へ分散していた「どのキーがどの動作か」を、本テーブル
+//! 1 か所へ集約する。[`dispatch`](super::handler::KeyboardHandler) はキー入力から chord を作り、
+//! [`command_for`] で Command ID を引いて `WM_COMMAND` 経路（[`command_handler`]）へ合流させる。
+//! 横取り判定も [`intercept_in_view`] としてこのテーブルから導出する。
+//!
+//! これにより「キーの追加・変更が束縛テーブル 1 か所の編集で済む」状態にし、#41（キー
+//! カスタマイズ）をこのテーブルの設定ファイル化として実装可能にする。
+//!
+//! [`command_handler`]: crate::presentation::command_handler
+//!
+//! ## テーブルに載せないキー（特殊段）
+//!
+//! 次はモード遷移やテキスト消費・フォーカス文脈カスケードで固定 chord→command に馴染まない
+//! ため、[`dispatch`](super::handler::KeyboardHandler) 側の特殊段として残す:
+//! `/`・`:`・`S`（Omnibar 起動）、インクリメンタルサーチ（英字のテキスト入力）、
+//! `Enter`・`Esc`・`Tab`・`Backspace`。また `Shift+Q`（クラウド管理）・`F11`（プレビュー）・
+//! `Tab`・`1`〜`4`・`Ctrl+タブ操作` は [`GlobalKeyHandler`] が横取りする（本テーブルの
+//! `Ctrl+タブ操作` 束縛は `dispatch` 到達後の実行先の定義）。
+//!
+//! [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
+//!
+//! ## 物理配列の注意（#41 UI 向け設計メモ）
+//!
+//! [`KEY_COLON`](super::constants::KEY_COLON) / [`KEY_CARET`](super::constants::KEY_CARET) は
+//! 仮想キーコード（`VK_OEM_*`）で表現しており、JIS 物理配列前提の刻印（`:` / `^`）を持つ。
+//! 同じ `VK_OEM_1` は ANSI 配列では `;` の物理キーに対応するため、#41 のキーカスタマイズ UI で
+//! ユーザーへ提示する際は「仮想キーコード」と「物理配列に依存する刻印」を分けて扱う必要がある
+//! （本テーブルが持つのは仮想キーコード）。
+
+use super::constants::*;
+use crate::presentation::components::menu;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DELETE, VK_END, VK_F4, VK_HOME, VK_INSERT, VK_NEXT, VK_PRIOR, VK_SPACE,
+};
+
+/// フォーカス文脈。同じ chord がフォーカス位置で別コマンドになる現状を表現する。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    /// リストビューにフォーカスがある。
+    List,
+    /// ツリービューにフォーカスがある。
+    Tree,
+    /// フォーカス非依存（リスト / ツリー両方）。実行先コントローラがフォーカス（`last_focused_pane`）
+    /// に応じて対象を選ぶコマンド（削除 / コピー / 移動 / 名前の変更 等）や、表示モード・タブ操作・
+    /// `L` / `\` / `End` のようにフォーカスに依らないコマンドに使う。
+    Any,
+}
+
+/// 修飾キー + 仮想キーの組。`ctrl` / `shift` は押下有無。`alt` は現状コマンドに使わないため持たない。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Chord {
+    /// 仮想キーコード（`VK_*` / [`constants`](super::constants) の `KEY_*`）。
+    pub key: u16,
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
+impl Chord {
+    /// 修飾なし。
+    const fn plain(key: u16) -> Self {
+        Self {
+            key,
+            ctrl: false,
+            shift: false,
+        }
+    }
+    /// `Shift` のみ。
+    const fn shift(key: u16) -> Self {
+        Self {
+            key,
+            ctrl: false,
+            shift: true,
+        }
+    }
+    /// `Ctrl` のみ。
+    const fn ctrl(key: u16) -> Self {
+        Self {
+            key,
+            ctrl: true,
+            shift: false,
+        }
+    }
+}
+
+/// 1 束縛: chord × フォーカス文脈 → Command ID（`menu::IDM_*`）。
+pub struct Binding {
+    pub chord: Chord,
+    pub scope: Scope,
+    pub command: usize,
+}
+
+const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
+    Binding {
+        chord,
+        scope,
+        command,
+    }
+}
+
+/// 全キー束縛の単一ソース。
+///
+/// スコープ規則（#878 の忠実再現）:
+/// - **Any**: 実行先がフォーカス依存で対象を選ぶ、またはフォーカス非依存のコマンド。
+/// - **List**: リストフォーカス時のみ。ツリーでは横取りされるが未束縛のため no-op（現状の
+///   「握り潰し」と等価）。`Space` / `Home` はツリーでブロックされる現状に対応。
+/// - **Tree**: ツリーフォーカス時のみで、リストとは別動作（`I` / `A` / `T`）。
+const BINDINGS: &[Binding] = &[
+    // ===== フォーカス非依存（Any）=====
+    // ファイル操作（実行先が last_focused_pane で対象を選ぶ、または常に active pane 対象）。
+    b(Chord::plain(KEY_K), Scope::Any, menu::IDM_DIR_NEW),
+    b(Chord::plain(KEY_N), Scope::Any, menu::IDM_FILE_NEW),
+    b(Chord::plain(KEY_X), Scope::Any, menu::IDM_FILE_EXECUTE),
+    b(Chord::plain(KEY_B), Scope::Any, menu::IDM_FILE_DUPLICATE),
+    b(Chord::plain(KEY_D), Scope::Any, menu::IDM_EDIT_DELETE),
+    b(Chord::plain(VK_DELETE.0), Scope::Any, menu::IDM_EDIT_DELETE),
+    b(Chord::plain(KEY_C), Scope::Any, menu::IDM_EDIT_COPY),
+    b(Chord::plain(KEY_M), Scope::Any, menu::IDM_EDIT_MOVE),
+    b(Chord::plain(KEY_R), Scope::Any, menu::IDM_EDIT_RENAME),
+    b(
+        Chord::plain(KEY_Q),
+        Scope::Any,
+        menu::IDM_TOGGLE_REGISTERED_FOLDER,
+    ),
+    b(Chord::plain(KEY_CARET), Scope::Any, menu::IDM_PIN_FOLDER),
+    b(Chord::plain(KEY_Z), Scope::Any, menu::IDM_EDIT_UNDO),
+    b(Chord::plain(KEY_Y), Scope::Any, menu::IDM_EDIT_REDO),
+    // 表示モード / Omnibar。
+    b(Chord::plain(KEY_1), Scope::Any, menu::IDM_VIEW_SINGLE_PANE),
+    b(Chord::plain(KEY_2), Scope::Any, menu::IDM_VIEW_DUAL_PANE),
+    b(Chord::plain(KEY_3), Scope::Any, menu::IDM_VIEW_TREE),
+    b(Chord::plain(KEY_4), Scope::Any, menu::IDM_OMNIBAR_EDIT),
+    // ナビゲーション。
+    b(Chord::plain(VK_END.0), Scope::Any, menu::IDM_NAV_END_RESERVED),
+    b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
+    b(
+        Chord::shift(KEY_L),
+        Scope::Any,
+        menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
+    ),
+    b(Chord::plain(KEY_BACKSLASH), Scope::Any, menu::IDM_NAV_ROOT),
+    // タブ操作（Ctrl 併用。GlobalKeyHandler が横取りして dispatch へ転送する）。
+    b(Chord::ctrl(VK_INSERT.0), Scope::Any, menu::IDM_TAB_NEW),
+    b(Chord::ctrl(VK_F4.0), Scope::Any, menu::IDM_TAB_CLOSE),
+    b(Chord::ctrl(VK_PRIOR.0), Scope::Any, menu::IDM_TAB_PREV),
+    b(Chord::ctrl(VK_NEXT.0), Scope::Any, menu::IDM_TAB_NEXT),
+    // ===== リストフォーカス専用（List）=====
+    b(Chord::plain(VK_SPACE.0), Scope::List, menu::IDM_SELECT_TOGGLE),
+    b(
+        Chord::plain(VK_HOME.0),
+        Scope::List,
+        menu::IDM_SELECT_ALL_TOGGLE,
+    ),
+    b(Chord::plain(KEY_E), Scope::List, menu::IDM_FILE_EDIT),
+    b(Chord::plain(KEY_I), Scope::List, menu::IDM_FILE_INFO),
+    b(Chord::plain(KEY_A), Scope::List, menu::IDM_FILE_PROPERTIES),
+    b(Chord::plain(KEY_T), Scope::List, menu::IDM_FILE_TIMESTAMP),
+    b(Chord::plain(KEY_P), Scope::List, menu::IDM_FILE_COMPRESS),
+    b(Chord::plain(KEY_U), Scope::List, menu::IDM_FILE_EXTRACT),
+    b(
+        Chord::shift(KEY_C),
+        Scope::List,
+        menu::IDM_TRANSFER_REGISTERED_COPY,
+    ),
+    b(
+        Chord::shift(KEY_M),
+        Scope::List,
+        menu::IDM_TRANSFER_REGISTERED_MOVE,
+    ),
+    // ===== ツリーフォーカス専用（Tree、リストと別動作）=====
+    b(Chord::plain(KEY_I), Scope::Tree, menu::IDM_TREE_INFO),
+    b(Chord::plain(KEY_A), Scope::Tree, menu::IDM_TREE_ATTRIBUTES),
+    b(Chord::plain(KEY_T), Scope::Tree, menu::IDM_TREE_TIMESTAMP),
+];
+
+/// `chord` の完全一致を、`scope` 専用 → `Any` の順で引く。
+fn lookup_exact(chord: Chord, scope: Scope) -> Option<usize> {
+    BINDINGS
+        .iter()
+        .find(|b| b.chord == chord && b.scope == scope)
+        .or_else(|| {
+            BINDINGS
+                .iter()
+                .find(|b| b.chord == chord && b.scope == Scope::Any)
+        })
+        .map(|b| b.command)
+}
+
+/// `chord`（フォーカス `scope`）に束縛された Command ID を引く。
+///
+/// 完全一致が無く `Shift` 押下時は、`Shift` を外した chord で再試行する（**shift フォールバック**）。
+/// これにより「`Shift+C` / `Shift+M` / `Shift+L` のような shift 専用束縛は保ちつつ、その他の
+/// コマンドキー（`K` 等）は shift を無視する」現状を忠実に再現する。例: `Shift+K` は `K` の
+/// 束縛（新規フォルダー）へ、ツリーでの `Shift+C` は List 専用の登録転送に一致せず `C`（コピー）へ。
+pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
+    lookup_exact(chord, scope).or_else(|| {
+        if chord.shift {
+            lookup_exact(
+                Chord {
+                    shift: false,
+                    ..chord
+                },
+                scope,
+            )
+        } else {
+            None
+        }
+    })
+}
+
+/// このキーをリスト / ツリービューのフォーカス時に横取り（コントロール既定を抑止して dispatch へ
+/// 送る）すべきか。**非 Ctrl 束縛が 1 つでもあるキー**を対象にする。
+///
+/// Ctrl 専用束縛（タブ操作の `Insert` / `F4` / `PageUp` / `PageDown`）は除外する。これらの単独
+/// 押下はコントロールのページ移動等に使わせ、Ctrl 併用は [`GlobalKeyHandler`] が横取りするため。
+///
+/// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
+pub fn intercept_in_view(vkey: u16) -> bool {
+    BINDINGS.iter().any(|b| b.chord.key == vkey && !b.chord.ctrl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_command_keys_resolve_in_both_scopes() {
+        // フォーカス非依存キーはリスト / ツリー双方で同じ Command ID。
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::plain(KEY_K), scope),
+                Some(menu::IDM_DIR_NEW)
+            );
+            assert_eq!(
+                command_for(Chord::plain(KEY_D), scope),
+                Some(menu::IDM_EDIT_DELETE)
+            );
+            assert_eq!(
+                command_for(Chord::plain(VK_DELETE.0), scope),
+                Some(menu::IDM_EDIT_DELETE)
+            );
+        }
+    }
+
+    #[test]
+    fn scope_specific_keys_differ_by_focus() {
+        // I / A / T はリストとツリーで別コマンド。
+        assert_eq!(
+            command_for(Chord::plain(KEY_I), Scope::List),
+            Some(menu::IDM_FILE_INFO)
+        );
+        assert_eq!(
+            command_for(Chord::plain(KEY_I), Scope::Tree),
+            Some(menu::IDM_TREE_INFO)
+        );
+        assert_eq!(
+            command_for(Chord::plain(KEY_A), Scope::List),
+            Some(menu::IDM_FILE_PROPERTIES)
+        );
+        assert_eq!(
+            command_for(Chord::plain(KEY_A), Scope::Tree),
+            Some(menu::IDM_TREE_ATTRIBUTES)
+        );
+    }
+
+    #[test]
+    fn list_only_keys_are_unbound_in_tree() {
+        // E / P / U / Space / Home はリスト専用。ツリーでは未束縛（＝握り潰し no-op）。
+        for key in [KEY_E, KEY_P, KEY_U, VK_SPACE.0, VK_HOME.0] {
+            assert!(command_for(Chord::plain(key), Scope::List).is_some());
+            assert_eq!(command_for(Chord::plain(key), Scope::Tree), None);
+        }
+    }
+
+    #[test]
+    fn shift_fallback_preserves_ignored_shift() {
+        // Shift 専用束縛のないキーは shift を無視する（Shift+K = 新規フォルダー）。
+        assert_eq!(
+            command_for(Chord::shift(KEY_K), Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
+    }
+
+    #[test]
+    fn shift_specific_bindings_win_over_fallback() {
+        // Shift+C / Shift+M はリストで登録転送。ツリーでは List 専用に一致せず C/M（コピー/移動）へ。
+        assert_eq!(
+            command_for(Chord::shift(KEY_C), Scope::List),
+            Some(menu::IDM_TRANSFER_REGISTERED_COPY)
+        );
+        assert_eq!(
+            command_for(Chord::shift(KEY_M), Scope::List),
+            Some(menu::IDM_TRANSFER_REGISTERED_MOVE)
+        );
+        assert_eq!(
+            command_for(Chord::shift(KEY_C), Scope::Tree),
+            Some(menu::IDM_EDIT_COPY)
+        );
+        assert_eq!(
+            command_for(Chord::shift(KEY_M), Scope::Tree),
+            Some(menu::IDM_EDIT_MOVE)
+        );
+    }
+
+    #[test]
+    fn shift_l_is_registered_dialog_in_both_scopes() {
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::shift(KEY_L), scope),
+                Some(menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG)
+            );
+            assert_eq!(command_for(Chord::plain(KEY_L), scope), Some(menu::IDM_NAV_GOTO));
+        }
+    }
+
+    #[test]
+    fn tab_ops_need_ctrl() {
+        assert_eq!(
+            command_for(Chord::ctrl(VK_INSERT.0), Scope::List),
+            Some(menu::IDM_TAB_NEW)
+        );
+        // Ctrl なしのタブ操作キーは未束縛（コントロール既定へ）。
+        assert_eq!(command_for(Chord::plain(VK_INSERT.0), Scope::List), None);
+        assert_eq!(command_for(Chord::plain(VK_PRIOR.0), Scope::List), None);
+    }
+
+    #[test]
+    fn intercept_covers_command_keys_but_not_ctrl_tab_ops() {
+        // 非 Ctrl 束縛のあるキーは横取り対象。
+        for key in [
+            KEY_K, KEY_D, KEY_C, KEY_A, KEY_I, KEY_E, KEY_Q, KEY_CARET, KEY_Z, KEY_L, KEY_BACKSLASH,
+            KEY_1, VK_SPACE.0, VK_HOME.0, VK_END.0, VK_DELETE.0,
+        ] {
+            assert!(intercept_in_view(key), "key {key:#x} should be intercepted");
+        }
+        // Ctrl 専用のタブ操作キー（単独押下）は横取りしない。
+        for key in [VK_PRIOR.0, VK_NEXT.0] {
+            assert!(!intercept_in_view(key), "key {key:#x} must pass through");
+        }
+    }
+
+    #[test]
+    fn no_key_has_both_scoped_and_any_for_same_chord() {
+        // command_for の一意性保証: 同一 chord に scope 専用と Any が同居しない。
+        for bs in BINDINGS {
+            if bs.scope == Scope::Any {
+                continue;
+            }
+            let clash = BINDINGS
+                .iter()
+                .any(|o| o.scope == Scope::Any && o.chord == bs.chord);
+            assert!(!clash, "chord {:?} は scope 専用と Any が競合", bs.chord);
+        }
+    }
+}

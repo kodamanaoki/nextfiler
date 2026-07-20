@@ -1,7 +1,7 @@
 use super::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 
 /// ナビゲーションキーかどうかを判定
@@ -36,50 +36,28 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
 }
 
 /// リストビューでコマンドとして処理すべきキーかどうかを判定
+///
+/// 横取り対象（コントロール既定を抑止して dispatch へ送る）を、chord→Command ID の束縛テーブル
+/// （[`binding::intercept_in_view`]）から導出する（#878）。かつての約 30 キーのハードコード OR 列を
+/// 置き換える。テーブルに載らない特殊段のキー（Omnibar 起動 `/`/`:`/`S`・`Esc`）と、抑止のみの
+/// 予約キー（`Insert`/`F4` の単独押下）だけを明示的に併記する。Ctrl+英字 / 検索中英字は
+/// インクリメンタルサーチのため常に横取りする。
+///
+/// [`binding::intercept_in_view`]: super::binding::intercept_in_view
 pub fn should_handle_in_list_view(
     vkey: u16,
     ctrl_pressed: bool,
     is_alpha: bool,
     is_searching: bool,
 ) -> bool {
-    // 常にコマンドとして扱うキー
-    if vkey == VK_SPACE.0
-        || vkey == KEY_1
-        || vkey == KEY_2
-        || vkey == KEY_3
-        || vkey == KEY_4
-        || vkey == VK_HOME.0
-        // End は ItemListView の既定（末尾移動）を使わせず、NextFiler のキーバインドとして
-        // 横取りする。現状は何もしない予約キー（将来別コマンドへ割り当て可能）。
-        || vkey == VK_END.0
-        || vkey == KEY_K
-        || vkey == KEY_C
-        || vkey == KEY_M
-        || vkey == KEY_N
-        || vkey == KEY_E
-        || vkey == KEY_I
-        || vkey == KEY_P
-        || vkey == KEY_U
-        || vkey == KEY_T
-        || vkey == KEY_B
-        || vkey == VK_DELETE.0
-        || vkey == KEY_D
-        || vkey == KEY_L
-        || vkey == KEY_A
-        || vkey == KEY_R
-        || vkey == KEY_X
-        || vkey == KEY_Q
-        || vkey == KEY_Z
-        || vkey == KEY_Y
-        || vkey == KEY_S
-        || vkey == KEY_INSERT
-        || vkey == KEY_F4
-        || vkey == KEY_BACKSLASH
-        || vkey == KEY_SLASH
-        || vkey == KEY_COLON
-        || vkey == KEY_CARET
-        || vkey == VK_ESCAPE.0
-    {
+    // 束縛テーブルに非 Ctrl 束縛のあるコマンドキー。
+    if super::binding::intercept_in_view(vkey) {
+        return true;
+    }
+
+    // テーブル外の特殊段キー。Omnibar 起動（'/'/':'/'S'）と Esc は dispatch の特殊段で処理する。
+    // Insert/F4 の単独押下は抑止のみの予約（Ctrl 併用は GlobalKeyHandler がタブ操作として横取り）。
+    if matches!(vkey, KEY_SLASH | KEY_COLON | KEY_S | KEY_INSERT | KEY_F4) || vkey == VK_ESCAPE.0 {
         return true;
     }
 
@@ -110,6 +88,8 @@ pub fn should_handle_in_tree_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 束縛テーブル導出後は本体で参照しないが、テストのアサーションで使う VK。
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_SPACE};
 
     #[test]
     fn test_is_navigation_key() {

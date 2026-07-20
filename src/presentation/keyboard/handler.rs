@@ -2,11 +2,13 @@
 //!
 //! アプリケーション全体のキーボードイベントを処理する
 
+use super::binding;
 use super::constants;
 use crate::presentation::windows::window_state::StatusUiController;
 use crate::presentation::windows::window_state::{SearchController, WindowState};
-use windows::Win32::Foundation::{HWND, LRESULT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
 
 /// キーイベント処理に必要なコンテキスト情報をまとめた構造体
 pub struct KeyEventContext {
@@ -77,7 +79,8 @@ impl KeyboardHandler {
             return LRESULT(0);
         }
 
-        // 1. 検索ハンドラー: マッチしなければ検索をキャンセル
+        // 1. 検索ハンドラー: マッチしなければ検索をキャンセル。非英字のコマンドキーで検索中の
+        //    場合もここで検索終了する（旧・タブ後の is_command_key 終了処理を包含）。
         if let Some(res) =
             Self::handle_search(state, window, ctx.vkey, ctx.ctrl_pressed, ctx.shift_pressed)
         {
@@ -97,96 +100,35 @@ impl KeyboardHandler {
             return LRESULT(0);
         }
 
-        // 2. タブ操作 (Ctrl+Insert, Ctrl+F4, Ctrl+PageUp/Down)
+        // 2. Enter / Backspace / Tab / Esc。Omnibar 各モード連携・終了確認・D&D 中止といった
+        //    フォーカス文脈カスケードのため、固定 chord→command の束縛テーブルには載せず特殊段で扱う。
         if let Some(res) =
-            unsafe { super::tab_ops::handle(state, window, ctx.vkey, ctx.ctrl_pressed) }
+            Self::handle_navigation(state, window, ctx.vkey, ctx.ctrl_pressed)
         {
             return res;
         }
 
-        // 検索中にコマンドキーが押されたら検索終了
-        if state.ui.search_state.is_searching && is_command_key(ctx.vkey) {
-            SearchController::end_search(state, window);
-            StatusUiController::update_ui_state(state);
-        }
-
-        // 3. 表示モード (1, 2, 3, 4)
-        if let Some(res) = Self::handle_view_mode(state, window, ctx.vkey) {
-            return res;
-        }
-
-        // ツリーフォーカス時は Space/Home をブロック
-        if ctx.is_tree_focused {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_SPACE};
-            if ctx.vkey == VK_SPACE.0 || ctx.vkey == VK_HOME.0 {
-                return LRESULT(0);
+        // 3. chord → Command ID → WM_COMMAND（#878 束縛テーブル）。
+        //    3 層（横取り判定 / 順序依存パイプライン / 用途別 match）を置き換える単一の引き当て。
+        //    フォーカスで scope を決め、Command ID を引いて WM_COMMAND 経路へ合流させる。
+        //    未束縛（ツリーでの E/P/U 等）は下の LRESULT(0) で消費のみ＝現状の「握り潰し」と等価。
+        let scope = if ctx.is_tree_focused {
+            binding::Scope::Tree
+        } else {
+            binding::Scope::List
+        };
+        let chord = binding::Chord {
+            key: ctx.vkey,
+            ctrl: ctx.ctrl_pressed,
+            shift: ctx.shift_pressed,
+        };
+        if let Some(id) = binding::command_for(chord, scope) {
+            unsafe {
+                let _ = SendMessageW(window, WM_COMMAND, Some(WPARAM(id)), Some(LPARAM(0)));
             }
-        }
-
-        // 4. ナビゲーション (Return, Space, Home, Tab, Esc, L, \)
-        if let Some(res) =
-            Self::handle_navigation(state, window, ctx.vkey, ctx.shift_pressed, ctx.ctrl_pressed)
-        {
-            return res;
-        }
-
-        // 5. ツリーフォーカス時のファイル操作ルーティング
-        if ctx.is_tree_focused {
-            if let Some(res) = Self::handle_tree_ops(state, window, ctx.vkey) {
-                return res;
-            }
-            // ツリービューで未処理のコマンドキー（K, N, X, B, Q 以外）はリストビューに流さない
-            if is_command_key(ctx.vkey)
-                && ctx.vkey != constants::KEY_K
-                && ctx.vkey != constants::KEY_N
-                && ctx.vkey != constants::KEY_X
-                && ctx.vkey != constants::KEY_B
-                && ctx.vkey != constants::KEY_Q
-            {
-                return LRESULT(0);
-            }
-        }
-
-        // 6. Shift + ファイル操作 (Shift+C, Shift+M)
-        if ctx.shift_pressed
-            && let Some(res) = Self::handle_shift_file_ops(state, window, ctx.vkey)
-        {
-            return res;
-        }
-
-        // 7. ファイル操作 (K, N, E, I, B, X, P, U, T, D, Del, C, M, R, A, Q)
-        if let Some(res) = Self::handle_file_ops(state, window, ctx.vkey) {
-            return res;
+            return LRESULT(0);
         }
 
         LRESULT(0)
     }
-}
-
-/// 指定されたキーコードがコマンドキーかどうかを判定する
-pub fn is_command_key(vkey: u16) -> bool {
-    use constants::*;
-    matches!(
-        vkey,
-        KEY_K
-            | KEY_N
-            | KEY_C
-            | KEY_M
-            | KEY_D
-            | KEY_R
-            | KEY_A
-            | KEY_L
-            | KEY_1
-            | KEY_2
-            | KEY_3
-            | KEY_4
-            | KEY_E
-            | KEY_I
-            | KEY_B
-            | KEY_T
-            | KEY_X
-            | KEY_P
-            | KEY_U
-            | KEY_Q
-    )
 }
