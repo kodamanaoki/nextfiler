@@ -198,6 +198,23 @@ mod tests {
     }
 
     #[test]
+    fn global_handler_keys_are_rejected() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
+        // F11（プレビュー）・Shift+Q（クラウド管理）は GlobalKeyHandler がテーブルを
+        // 経由せず握るため予約。割当は無視される。
+        let table = build_effective(&config_with(&[("F11", "delete"), ("Shift+Q", "copy")]));
+        assert_eq!(
+            command_for_in(&table, Chord::plain(VK_F11.0), Scope::List),
+            None
+        );
+        // 単独 Q（登録フォルダートグル）の既定は不変。
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_Q), Scope::List),
+            Some(menu::IDM_TOGGLE_REGISTERED_FOLDER)
+        );
+    }
+
+    #[test]
     fn scope_specific_command_lands_in_its_scope() {
         // tree_info を O へ割当 → ツリーで有効、リストでは無効。
         let table = build_effective(&config_with(&[("O", "tree_info")]));
