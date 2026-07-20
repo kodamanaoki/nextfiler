@@ -219,9 +219,11 @@ pub(crate) fn establish(
     authenticate_after: bool,
 ) -> Result<(FtpSession, Option<CapturedCert>), AppError> {
     let tcp = open_control_socket(host, port, connect_timeout, op_timeout)?;
-    // connect_with_stream は 220 ウェルカムを読む。既定モードは Passive。
+    // connect_with_stream は 220 ウェルカムを読む。
     let mut ftp = RustlsFtpStream::connect_with_stream(tcp).map_err(map_ftp_error)?;
-    ftp.set_mode(Mode::Passive);
+    // EPSV（拡張パッシブ）を既定にする。単一ポート・IPv6 対応で、多くのモダンサーバーが
+    // PASV より EPSV を正しく扱う（NAT 越えも安定）。
+    ftp.set_mode(Mode::ExtendedPassive);
     ftp = ftp.passive_stream_builder(passive_builder(connect_timeout, op_timeout));
 
     let captured = Arc::new(Mutex::new(None));

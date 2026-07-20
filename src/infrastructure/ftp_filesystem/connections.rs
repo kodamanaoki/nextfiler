@@ -76,7 +76,7 @@ impl FtpConnections {
 
     /// テスト用: 一時パスの証明書ストア／リポジトリを注入して構築する（実データを汚さない）。
     #[cfg(test)]
-    fn with_parts(
+    pub(super) fn with_parts(
         trusted_certs: Arc<TrustedCertsStore>,
         repository: FtpConnectionRepository,
     ) -> Self {

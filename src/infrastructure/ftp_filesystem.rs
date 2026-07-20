@@ -21,6 +21,10 @@ mod repository;
 mod session;
 mod transfer;
 
+// 外部の実 FTP/FTPS サーバーに依存するライブ検証（`#[ignore]`、CI 非対象）。
+#[cfg(test)]
+mod live_server_test;
+
 pub use cert_trust::{CapturedCert, CertStatus, TrustedCertsStore};
 pub use connections::FtpConnections;
 pub use provider::{FTP_DEFAULT_PORT, FtpProvider};
