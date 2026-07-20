@@ -78,6 +78,15 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → Sftp branch");
             return parse_sftp(rest);
         }
+        // `ftps://` は `ftp://` の前に判定する（`ftps` は `ftp` を接頭に持つため）。
+        if let Some(rest) = path_str.strip_prefix("ftps://") {
+            debug!("[VirtualPath::from_string] → Ftp(secure) branch");
+            return parse_ftp(rest, true);
+        }
+        if let Some(rest) = path_str.strip_prefix("ftp://") {
+            debug!("[VirtualPath::from_string] → Ftp branch");
+            return parse_ftp(rest, false);
+        }
         if let Some(body) = path_str.strip_prefix("file://") {
             debug!("[VirtualPath::from_string] → file:// (Physical)");
             return Self::Physical(url_body_to_physical(body));
@@ -311,6 +320,45 @@ fn parse_sftp(rest: &str) -> VirtualPath {
         port,
         user,
         path: decoded_path,
+    }
+}
+
+/// `ftp://` / `ftps://` を除いた本体 `[user@]host[:port][/path]` を `VirtualPath::Ftp` へ解析する。
+/// `secure` は `ftps://`（TLS）か `ftp://`（平文）かを表す。`parse_sftp` と同じ規則:
+/// - `user@` は省略可（省略時は空ユーザー。接続時にプロファイル／ダイアログ／匿名で補完する）
+/// - `:port` は省略可（省略時は FTP 既定 21）
+/// - `/path` は省略可（省略時はサーバールート `/`）。各セグメントはパーセントデコードする
+fn parse_ftp(rest: &str, secure: bool) -> VirtualPath {
+    // authority（最初の `/` まで）と path を分割する。
+    let (authority, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    // `user@` を分離する（`@` は最後のものを境界とし、ユーザー名中の `@` は非対応）。
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (u.to_string(), hp),
+        None => (String::new(), authority),
+    };
+    // `host:port` を分離する（最後の `:` を境界とする。IPv6 角括弧表記は非対応）。
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(21)),
+        None => (host_port.to_string(), 21u16),
+    };
+    // path の各セグメントをデコードして格納する（絶対パスの先頭 `/` を保つ）。
+    let decoded_path = if path.is_empty() || path == "/" {
+        "/".to_string()
+    } else {
+        path.split('/')
+            .map(decode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    VirtualPath::Ftp {
+        host,
+        port,
+        user,
+        path: decoded_path,
+        secure,
     }
 }
 
