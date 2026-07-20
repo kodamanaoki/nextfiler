@@ -5,6 +5,7 @@ use crate::application::roles_updater::ViewId;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::presentation::components::specs::ListViewOperation;
 use std::sync::Arc;
@@ -56,6 +57,7 @@ impl Tab {
         cloud_fs: Arc<CloudFileSystems>,
         auth_services: Arc<AuthServices>,
         sftp_connections: Arc<SftpConnections>,
+        ftp_connections: Arc<FtpConnections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -65,6 +67,7 @@ impl Tab {
             cloud_fs,
             auth_services,
             sftp_connections,
+            ftp_connections,
             factory,
             providers,
             start_path,

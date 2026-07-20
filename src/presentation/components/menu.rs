@@ -51,6 +51,7 @@ pub const IDM_NET_ODP_LOGOUT: usize = 156;
 pub const IDM_NET_SMB_CONNECT: usize = 157;
 pub const IDM_NET_SMB_CONNECTIONS: usize = 158;
 pub const IDM_NET_SFTP_CONNECT: usize = 159;
+pub const IDM_NET_FTP_CONNECT: usize = 160;
 pub const IDM_NET_GD_LOGIN: usize = 162;
 pub const IDM_NET_GD_LOGOUT: usize = 163;
 pub const IDM_CLOUD_MANAGE: usize = 164;
@@ -176,6 +177,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_NET_SMB_CONNECT),
             MenuNode::Item(IDM_NET_SMB_CONNECTIONS),
             MenuNode::Item(IDM_NET_SFTP_CONNECT),
+            MenuNode::Item(IDM_NET_FTP_CONNECT),
             MenuNode::Separator,
             MenuNode::Item(IDM_NET_M365_LOGIN),
             MenuNode::Item(IDM_NET_ODP_LOGIN),

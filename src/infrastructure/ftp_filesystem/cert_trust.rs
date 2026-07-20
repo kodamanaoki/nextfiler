@@ -177,7 +177,10 @@ mod tests {
             "SHA256:E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
         );
         // 同じ入力なら同じ指紋、違う入力なら違う指紋。
-        assert_eq!(fingerprint_of_der(b"cert-bytes"), fingerprint_of_der(b"cert-bytes"));
+        assert_eq!(
+            fingerprint_of_der(b"cert-bytes"),
+            fingerprint_of_der(b"cert-bytes")
+        );
         assert_ne!(fingerprint_of_der(b"a"), fingerprint_of_der(b"b"));
     }
 
@@ -233,7 +236,10 @@ mod tests {
             store.insert("host", 21, "SHA256:PERSISTED").unwrap();
         }
         let reloaded = TrustedCertsStore::with_path(path);
-        assert_eq!(reloaded.get("host", 21).as_deref(), Some("SHA256:PERSISTED"));
+        assert_eq!(
+            reloaded.get("host", 21).as_deref(),
+            Some("SHA256:PERSISTED")
+        );
     }
 
     #[test]

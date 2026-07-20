@@ -51,10 +51,7 @@ impl<T: TlsStream> FtpReader<T> {
         }
         self.finalized = true;
         if let Some(data) = self.data.take() {
-            let result = self
-                .lease
-                .get()
-                .with(|ftp| ftp.finalize_retr_stream(data));
+            let result = self.lease.get().with(|ftp| ftp.finalize_retr_stream(data));
             if let Err(e) = result {
                 log::warn!("FTP finalize_retr_stream failed: {e}");
                 self.lease.poison();

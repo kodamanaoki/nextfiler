@@ -200,7 +200,9 @@ impl ConnectionProvider for FtpProvider {
 
     fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<PathBuf, AppError> {
         let remote = to_remote_path(path);
-        session.with(|ftp| ftp.mkdir(&remote)).map_err(map_ftp_error)?;
+        session
+            .with(|ftp| ftp.mkdir(&remote))
+            .map_err(map_ftp_error)?;
         Ok(path.to_path_buf())
     }
 

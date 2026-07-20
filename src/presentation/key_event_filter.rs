@@ -388,6 +388,7 @@ mod tests {
 
         let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
         let sftp_connections = crate::infrastructure::sftp_filesystem::SftpConnections::for_test();
+        let ftp_connections = crate::infrastructure::ftp_filesystem::FtpConnections::for_test();
         let pane = Pane::new(
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             local_fs.clone(),
@@ -395,6 +396,7 @@ mod tests {
             cloud_fs.clone(),
             Arc::new(crate::application::auth_services::AuthServices::new()),
             sftp_connections.clone(),
+            ftp_connections.clone(),
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -436,6 +438,7 @@ mod tests {
                 shell_fs: local_fs.clone(),
                 cloud_fs,
                 sftp_connections,
+                ftp_connections,
                 file_operation_notifier: notifier,
                 list_directory_notifier: std::sync::Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,

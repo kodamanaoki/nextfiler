@@ -76,7 +76,10 @@ impl FtpConnections {
 
     /// テスト用: 一時パスの証明書ストア／リポジトリを注入して構築する（実データを汚さない）。
     #[cfg(test)]
-    fn with_parts(trusted_certs: Arc<TrustedCertsStore>, repository: FtpConnectionRepository) -> Self {
+    fn with_parts(
+        trusted_certs: Arc<TrustedCertsStore>,
+        repository: FtpConnectionRepository,
+    ) -> Self {
         Self {
             trusted_certs,
             repository,
@@ -132,7 +135,8 @@ impl FtpConnections {
         credential: &Credential,
     ) -> Result<(), AppError> {
         let profile = endpoint_profile(host, port, user, secure);
-        self.new_provider().validate_connection(&profile, credential)
+        self.new_provider()
+            .validate_connection(&profile, credential)
     }
 
     /// 接続ダイアログの確立後に呼ぶ: プロファイル（＋任意で資格情報）を永続化し、
@@ -172,16 +176,23 @@ impl FtpConnections {
     /// [`AppError::CredentialsNotConfigured`] を返し、呼び出し側（ナビゲーション）が接続ダイアログへ誘導する。
     ///
     /// [`SchemeProvider`]: crate::application::navigator scheme dispatch
-    pub fn resolve(&self, host: &str, port: u16, secure: bool) -> Result<Arc<dyn FileSystem>, AppError> {
+    pub fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        secure: bool,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
         let key = endpoint_profile(host, port, "", secure).credential_key();
         if let Some(fs) = self.cache.read().unwrap().get(&key) {
             return Ok(fs.clone());
         }
         let scheme = scheme_str(secure);
         // 保存済みプロファイルを (scheme, host, port) で引く。
-        let profile = self.repository.load_all().into_iter().find(|p| {
-            p.scheme == scheme && p.host == host && p.port == Some(port)
-        });
+        let profile = self
+            .repository
+            .load_all()
+            .into_iter()
+            .find(|p| p.scheme == scheme && p.host == host && p.port == Some(port));
         let Some(profile) = profile else {
             return Err(AppError::CredentialsNotConfigured(format!(
                 "{scheme}://{host}:{port} is not connected"

@@ -23,6 +23,7 @@ use crate::domain::search_backend::SearchBackendProvider;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::box_filesystem::BoxFileSystem;
 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
+use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
@@ -422,6 +423,37 @@ impl SchemeProvider for SftpSchemeProvider {
     }
 }
 
+/// FTP / FTPS（`ftp://` / `ftps://`）を接続ホルダー（[`FtpConnections`]）経由で解決する。
+///
+/// エンドポイント (secure, host, port) の [`FileSystem`] をホルダーから引く。未接続（プロファイル／
+/// 資格情報が未保存）なら [`AppError::CredentialsNotConfigured`] を返し、UI 層（ナビゲーション）が
+/// 接続ダイアログへ誘導する。suppaftp 接続の確立・プール・証明書 TOFU はホルダーと provider が担う。
+struct FtpSchemeProvider {
+    connections: Arc<FtpConnections>,
+}
+
+impl SchemeProvider for FtpSchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        path.is_ftp()
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        match path {
+            VirtualPath::Ftp {
+                host, port, secure, ..
+            } => self.connections.resolve(host, *port, *secure),
+            other => Err(AppError::InvalidPath(format!(
+                "not an ftp path: {}",
+                other.to_string_lossy()
+            ))),
+        }
+    }
+}
+
 /// スキーム解決プロバイダーの登録済みベクタを構築する。
 ///
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
@@ -430,12 +462,14 @@ impl SchemeProvider for SftpSchemeProvider {
 ///
 /// 各クラウドの `AuthService` は [`AuthServices`] レジストリから [`ServiceType`] で引く
 /// （旧: 6 個の `Option<Arc<AuthService>>` 引数）。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_scheme_providers(
     local_fs: Arc<dyn FileSystem>,
     shell_fs: Arc<dyn FileSystem>,
     cloud_fs: Arc<CloudFileSystems>,
     auth_services: Arc<AuthServices>,
     sftp_connections: Arc<SftpConnections>,
+    ftp_connections: Arc<FtpConnections>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> Vec<Arc<dyn SchemeProvider>> {
@@ -461,9 +495,12 @@ pub(super) fn build_scheme_providers(
             archive_fs_factory,
         }),
         Arc::new(ShellSchemeProvider { shell_fs }),
-        // ── SFTP（接続型、エンドポイント単位で遅延生成）──
+        // ── SFTP / FTP（接続型、エンドポイント単位で遅延生成）──
         Arc::new(SftpSchemeProvider {
             connections: sftp_connections,
+        }),
+        Arc::new(FtpSchemeProvider {
+            connections: ftp_connections,
         }),
         // ── クラウド（遅延生成、汎用実装の 6 インスタンス）──
         Arc::new(CloudSchemeProvider {

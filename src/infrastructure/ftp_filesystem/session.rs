@@ -242,7 +242,8 @@ pub(crate) fn establish(
     if authenticate_after {
         authenticate(&mut ftp, user, credential)?;
         // 常にバイナリ転送（テキスト変換で壊さない）。
-        ftp.transfer_type(FtpFileType::Binary).map_err(map_ftp_error)?;
+        ftp.transfer_type(FtpFileType::Binary)
+            .map_err(map_ftp_error)?;
     }
 
     let cap = captured.lock().unwrap().clone();
@@ -330,7 +331,9 @@ pub(crate) fn map_ftp_error(error: FtpError) -> AppError {
         // 下層ソケットのエラーはそのまま（ErrorKind を保持）。
         FtpError::ConnectionError(io) => AppError::Io(io),
         // TLS エラー（証明書 TOFU 拒否を含む）は認証系として明示する。
-        FtpError::SecureError(msg) => AppError::AuthenticationError(format!("FTPS TLS error: {msg}")),
+        FtpError::SecureError(msg) => {
+            AppError::AuthenticationError(format!("FTPS TLS error: {msg}"))
+        }
         FtpError::UnexpectedResponse(resp) => map_response(resp),
         FtpError::BadResponse => AppError::Io(std::io::Error::new(
             ErrorKind::InvalidData,
@@ -370,7 +373,10 @@ mod tests {
     #[test]
     fn test_map_response_530_is_auth_error() {
         let resp = Response::new(Status::NotLoggedIn, b"Login incorrect".to_vec());
-        assert!(matches!(map_response(resp), AppError::AuthenticationError(_)));
+        assert!(matches!(
+            map_response(resp),
+            AppError::AuthenticationError(_)
+        ));
     }
 
     #[test]

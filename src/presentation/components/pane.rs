@@ -3,6 +3,7 @@ use crate::application::navigator::CloudFileSystems;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::presentation::components::specs::TabControlOperation;
 use crate::presentation::icon_helper;
@@ -19,6 +20,7 @@ pub struct Pane {
     pub cloud_fs: Arc<CloudFileSystems>,
     pub auth_services: Arc<AuthServices>,
     pub sftp_connections: Arc<SftpConnections>,
+    pub ftp_connections: Arc<FtpConnections>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 }
@@ -32,6 +34,7 @@ impl Pane {
         cloud_fs: Arc<CloudFileSystems>,
         auth_services: Arc<AuthServices>,
         sftp_connections: Arc<SftpConnections>,
+        ftp_connections: Arc<FtpConnections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -42,6 +45,7 @@ impl Pane {
             cloud_fs.clone(),
             auth_services.clone(),
             sftp_connections.clone(),
+            ftp_connections.clone(),
             factory.clone_box(),
             providers.clone(),
         );
@@ -54,6 +58,7 @@ impl Pane {
             cloud_fs,
             auth_services,
             sftp_connections,
+            ftp_connections,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
         }
@@ -147,6 +152,7 @@ impl Pane {
             self.cloud_fs.clone(),
             self.auth_services.clone(),
             self.sftp_connections.clone(),
+            self.ftp_connections.clone(),
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -233,6 +239,7 @@ mod tests {
             cloud_fs,
             auth_services,
             SftpConnections::for_test(),
+            FtpConnections::for_test(),
             factory,
             providers,
         )
