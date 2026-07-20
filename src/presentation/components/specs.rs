@@ -122,12 +122,12 @@ pub trait ListViewOperation {
     /// 未対応ビューは no-op。
     fn set_visible_columns(
         &self,
-        _columns: Option<Vec<crate::presentation::itemviews::layouter::Column>>,
+        _columns: Option<Vec<crate::presentation::itemviews::columns::ColumnId>>,
     ) {
     }
     /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定は全基本列。列選択
     /// メニューのチェック状態やトグルの基準に親（`PaneController`）が使う。未対応ビューは空。
-    fn visible_columns(&self) -> Vec<crate::presentation::itemviews::layouter::Column> {
+    fn visible_columns(&self) -> Vec<crate::presentation::itemviews::columns::ColumnId> {
         Vec::new()
     }
     /// スクリーン座標が List モードの列ヘッダー帯の内側かを返す（#836）。列選択メニュー（ヘッダー

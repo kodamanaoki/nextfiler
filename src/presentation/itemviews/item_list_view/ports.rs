@@ -68,10 +68,10 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_view_mode(&self, mode: ViewMode) {
         self.set_view_mode(mode)
     }
-    fn set_visible_columns(&self, columns: Option<Vec<Column>>) {
-        self.set_visible_columns(columns)
+    fn set_visible_columns(&self, visible: Option<Vec<ColumnId>>) {
+        self.set_visible_columns(visible)
     }
-    fn visible_columns(&self) -> Vec<Column> {
+    fn visible_columns(&self) -> Vec<ColumnId> {
         self.visible_columns()
     }
     fn point_in_header(&self, screen_x: i32, screen_y: i32) -> bool {

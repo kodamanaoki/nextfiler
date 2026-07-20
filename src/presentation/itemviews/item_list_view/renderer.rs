@@ -199,10 +199,11 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
         let grid = CreateSolidBrush(state.palette.grid);
 
         // ソート中の列と方向（#540 Phase 2）。一致する列ヘッダーに ▲/▼ を描く。
+        // `column_for_sort_role` は該当列が無ければ `None`（その場合どの列も active にならない）。
         let active_sort = state
             .model
             .as_deref()
-            .map(|m| (Column::from_sort_role(m.sort_role()), m.descending()));
+            .map(|m| (columns::column_for_sort_role(m.sort_role()), m.descending()));
         // インジケータが占める右端の予約幅（三角幅 + 余白）。アクティブ列はテキストをこの分だけ
         // 詰めて描き、右揃え（サイズ列）でも文字と三角が重ならないようにする。
         let indicator_reserve = SORT_INDICATOR_WIDTH * state.dpi as i32 / 96;
@@ -210,7 +211,7 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
         let mut x = 0;
         for (i, spec) in state.metrics.columns.iter().enumerate() {
             let label = state.headers.get(i).map(String::as_str).unwrap_or("");
-            let is_active = active_sort.is_some_and(|(c, _)| c == spec.column);
+            let is_active = active_sort.is_some_and(|(c, _)| c == Some(spec.column));
             // アクティブ列はインジケータ分だけテキスト右端を内側へ詰める。
             let text_right = if is_active {
                 x + spec.width - CELL_PADDING - indicator_reserve
@@ -479,7 +480,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
 
             let mut x = 0;
             for spec in &state.metrics.columns {
-                if spec.column == Column::Name {
+                if spec.column == columns::NAME {
                     // 名前列の先頭: List はチェックボックス、Tree は展開トグル。
                     let indent = state.layouter.indent_x(roles.level);
                     let glyph = checkbox_rect(state, x, row_y, row_h, indent);
@@ -522,7 +523,15 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         let _ = DestroyIcon(icon);
                     }
                     // 行オーバーレイ/バッジ（#887）をアイコン枠の隅へ描く。既定は空＝現行描画。
-                    draw_overlays(hdc, &roles.overlays, icon_x, icon_y, icon_w, icon_h, state.dpi);
+                    draw_overlays(
+                        hdc,
+                        &roles.overlays,
+                        icon_x,
+                        icon_y,
+                        icon_w,
+                        icon_h,
+                        state.dpi,
+                    );
                     let text_left = icon_x + icon_w + CELL_PADDING;
                     let cell = RECT {
                         left: text_left,

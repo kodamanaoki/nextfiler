@@ -68,13 +68,13 @@ impl ViewHandler {
         // トグルしてフォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
         // Name 列は必須のため無効項目（コマンドを発火しない）で扱う。
         {
-            use crate::presentation::itemviews::layouter::Column;
+            use crate::presentation::itemviews::columns;
             let column = if id_val == menu::IDM_VIEW_COL_SIZE {
-                Some(Column::Size)
+                Some(columns::SIZE)
             } else if id_val == menu::IDM_VIEW_COL_TYPE {
-                Some(Column::Type)
+                Some(columns::TYPE)
             } else if id_val == menu::IDM_VIEW_COL_MODIFIED {
-                Some(Column::Modified)
+                Some(columns::MODIFIED)
             } else {
                 None
             };

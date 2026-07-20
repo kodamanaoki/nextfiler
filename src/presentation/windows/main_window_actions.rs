@@ -365,7 +365,7 @@ impl MainWindowActions {
         point: POINT,
     ) {
         use crate::presentation::components::menu_builder::MenuBuilder;
-        use crate::presentation::itemviews::layouter::Column;
+        use crate::presentation::itemviews::columns::{self, ColumnId};
 
         // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
         let visible = state.ui.pane_manager.panes[pane_index]
@@ -374,7 +374,7 @@ impl MainWindowActions {
             .as_ref()
             .map(|lv| lv.visible_columns())
             .unwrap_or_default();
-        let has = |c: Column| visible.contains(&c);
+        let has = |c: ColumnId| visible.contains(&c);
 
         let Ok(builder) = MenuBuilder::new_popup() else {
             return;
@@ -390,19 +390,19 @@ impl MainWindowActions {
             .add_check_item(
                 menu::IDM_VIEW_COL_SIZE,
                 &crate::fl!("label-col-size"),
-                has(Column::Size),
+                has(columns::SIZE),
                 true,
             )
             .add_check_item(
                 menu::IDM_VIEW_COL_TYPE,
                 &crate::fl!("label-col-type"),
-                has(Column::Type),
+                has(columns::TYPE),
                 true,
             )
             .add_check_item(
                 menu::IDM_VIEW_COL_MODIFIED,
                 &crate::fl!("label-col-modified"),
-                has(Column::Modified),
+                has(columns::MODIFIED),
                 true,
             );
 

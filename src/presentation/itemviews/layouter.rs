@@ -21,78 +21,13 @@ pub struct Rect {
     pub height: i32,
 }
 
-/// details モードの列。`ItemRoles` の各テキストフィールドに対応する。
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-pub enum Column {
-    /// 表示名（`ItemRoles.name`）。
-    Name,
-    /// サイズ（`ItemRoles.size_text`）。
-    Size,
-    /// 種別（`ItemRoles.type_text`）。
-    Type,
-    /// 更新日時（`ItemRoles.modified_text`）。
-    Modified,
-    /// 場所（`ItemRoles.location_text`）。検索結果（`search://`）表示時のみ現れる（#653）。
-    Location,
-}
+pub use super::columns::ColumnId;
 
-impl Column {
-    /// この列のクリックで適用するソートロール（#540 Phase 2）。ソート非対応の列は `None`。
-    /// 場所列（#653）は path ソートロールが未定義のため `None`（ヘッダークリックは無効）。
-    pub fn sort_role(self) -> Option<crate::application::item_model::SortRole> {
-        use crate::application::item_model::SortRole;
-        match self {
-            Column::Name => Some(SortRole::Name),
-            Column::Size => Some(SortRole::Size),
-            Column::Type => Some(SortRole::Type),
-            Column::Modified => Some(SortRole::ModifiedTime),
-            Column::Location => None,
-        }
-    }
-
-    /// ソートロールに対応する列（ソートインジケータの描画位置決定に使う, #540 Phase 2）。
-    pub fn from_sort_role(role: crate::application::item_model::SortRole) -> Self {
-        use crate::application::item_model::SortRole;
-        match role {
-            SortRole::Name => Column::Name,
-            SortRole::Size => Column::Size,
-            SortRole::Type => Column::Type,
-            SortRole::ModifiedTime => Column::Modified,
-        }
-    }
-
-    /// config 永続化（#836 `ViewProperties.visible_columns`）用の安定な文字列表現。
-    /// enum のバリアント名変更に永続化フォーマットが引きずられないよう明示的に対応づける
-    /// （`SortRole::as_config_str` と同方針）。
-    pub fn as_config_str(self) -> &'static str {
-        match self {
-            Column::Name => "name",
-            Column::Size => "size",
-            Column::Type => "type",
-            Column::Modified => "modified",
-            Column::Location => "location",
-        }
-    }
-
-    /// config 文字列（[`as_config_str`](Self::as_config_str) の逆）から復元する（#836）。
-    /// 未知の文字列（将来削除された列等）は `None`。
-    pub fn from_config_str(s: &str) -> Option<Column> {
-        match s {
-            "name" => Some(Column::Name),
-            "size" => Some(Column::Size),
-            "type" => Some(Column::Type),
-            "modified" => Some(Column::Modified),
-            "location" => Some(Column::Location),
-            _ => None,
-        }
-    }
-}
-
-/// 1 列の定義。幅はスケール後のピクセル値。
+/// 1 列の定義。幅はスケール後のピクセル値。列の種別は [`ColumnId`]（列レジストリ #887）で表す。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ColumnSpec {
-    /// どのロールを表示する列か。
-    pub column: Column,
+    /// どの列か（列レジストリ [`super::columns`] の ID）。
+    pub column: ColumnId,
     /// 列幅（px）。
     pub width: i32,
     /// テキストを右寄せするか（サイズ列など）。
@@ -490,22 +425,22 @@ mod tests {
             indent_per_level: 16,
             columns: vec![
                 ColumnSpec {
-                    column: Column::Name,
+                    column: super::super::columns::NAME,
                     width: 200,
                     right_aligned: false,
                 },
                 ColumnSpec {
-                    column: Column::Size,
+                    column: super::super::columns::SIZE,
                     width: 100,
                     right_aligned: true,
                 },
                 ColumnSpec {
-                    column: Column::Type,
+                    column: super::super::columns::TYPE,
                     width: 100,
                     right_aligned: false,
                 },
                 ColumnSpec {
-                    column: Column::Modified,
+                    column: super::super::columns::MODIFIED,
                     width: 150,
                     right_aligned: false,
                 },
@@ -714,36 +649,8 @@ mod tests {
         assert_eq!(l.offset_to_reveal(99), 1800);
     }
 
-    #[test]
-    fn column_config_str_roundtrips() {
-        // #836: 全バリアントが as_config_str → from_config_str で往復すること。
-        for col in [
-            Column::Name,
-            Column::Size,
-            Column::Type,
-            Column::Modified,
-            Column::Location,
-        ] {
-            assert_eq!(Column::from_config_str(col.as_config_str()), Some(col));
-        }
-        assert_eq!(Column::Name.as_config_str(), "name");
-        assert_eq!(Column::Modified.as_config_str(), "modified");
-        // 未知・空・大文字は None。
-        assert_eq!(Column::from_config_str("bogus"), None);
-        assert_eq!(Column::from_config_str(""), None);
-        assert_eq!(Column::from_config_str("Name"), None);
-    }
-
-    #[test]
-    fn location_column_is_not_sortable() {
-        use crate::application::item_model::SortRole;
-        // 場所列（#653）はソートロールを持たない（ヘッダークリック無効）。他4列は Some。
-        assert_eq!(Column::Location.sort_role(), None);
-        assert_eq!(Column::Name.sort_role(), Some(SortRole::Name));
-        assert_eq!(Column::Size.sort_role(), Some(SortRole::Size));
-        assert_eq!(Column::Type.sort_role(), Some(SortRole::Type));
-        assert_eq!(Column::Modified.sort_role(), Some(SortRole::ModifiedTime));
-    }
+    // 列の config 文字列往復・ソートロール対応の検証は列レジストリ側（`super::super::columns`）の
+    // テストへ移設した（#887: Column enum 撤廃）。
 
     #[test]
     fn hit_test_column_maps_x_to_column() {
