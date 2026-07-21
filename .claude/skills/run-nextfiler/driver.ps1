@@ -71,7 +71,9 @@ $ErrorActionPreference = "Stop"
 if (-not (Test-Path $Exe)) {
   throw "exe not found: $Exe  (build it first: cargo build)"
 }
-$exeFull = (Resolve-Path $Exe).Path
+# .ProviderPath, not .Path -- see the launch block below: a PSDrive-qualified path is not
+# resolvable by ProcessStartInfo, which is what consumes this.
+$exeFull = (Resolve-Path $Exe).ProviderPath
 
 # --- single-instance guard -------------------------------------------------
 # The pipe name is keyed only by USERNAME, so ANY running nextfiler.exe for this user
@@ -183,9 +185,10 @@ public static class NfDriver {
 # element, so spaces and trailing backslashes both survive CommandLineToArgvW on the Rust
 # side.
 #
-# Use .ProviderPath, never .Path, for both the working directory and the argument: .Path is
-# PSDrive-qualified, so under a custom drive it reads "NfT:\System32", which neither .NET nor
-# the app can resolve (Process.Start throws outright on such a WorkingDirectory).
+# Use .ProviderPath, never .Path, in all three places a path reaches .NET here -- the exe
+# (resolved way above), the working directory, and the argument. .Path is PSDrive-qualified,
+# so under a custom drive it reads "NfT:\System32", which neither .NET nor the app can
+# resolve; Process.Start throws outright on such a FileName or WorkingDirectory.
 #
 # ArgumentList requires UseShellExecute=false, which has two further consequences:
 #   - WorkingDirectory no longer defaults to the shell's location, so it is set explicitly to
@@ -199,7 +202,13 @@ $psi.UseShellExecute = $false
 $psi.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 if ($StartPath) {
   if (-not (Test-Path $StartPath -PathType Container)) { throw "StartPath is not a directory: $StartPath" }
-  $psi.ArgumentList.Add((Resolve-Path $StartPath).ProviderPath)
+  # -PathType Container is true for non-filesystem containers too (registry keys and the
+  # like), so check the provider before handing the path to the app.
+  $startResolved = Resolve-Path $StartPath
+  if ($startResolved.Provider.Name -ne "FileSystem") {
+    throw "StartPath is not a filesystem directory: $StartPath (provider: $($startResolved.Provider.Name))"
+  }
+  $psi.ArgumentList.Add($startResolved.ProviderPath)
 }
 $p = [System.Diagnostics.Process]::Start($psi)
 Write-Output "launched pid=$($p.Id) exe=$exeFull"
