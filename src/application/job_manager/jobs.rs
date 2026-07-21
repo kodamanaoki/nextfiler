@@ -308,6 +308,10 @@ impl FileJob for BatchRenameJob {
         // 書き出すのが要点で、途中キャンセル・部分失敗のときに成功分を 1 バッチとして
         // 取り消せるようにする。これを載せないと、半分改名された状態が履歴に残らず、次の
         // Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+        //
+        // これは `run_job` が `execute` の戻り値に関わらず `ctx.transfer_undo` を `take()` して
+        // 完了通知へ載せる契約に乗っている（copy/move が `?` より前に `undo.finish()` を通すのと
+        // 同じ理由）。ここを「成功時のみ運ぶ」に変えると、本ジョブのキャンセル対応も同時に壊れる。
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             items: outcome
                 .undo

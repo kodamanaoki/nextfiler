@@ -185,12 +185,16 @@ fn build_batch_rename_record(
     if info.items.is_empty() {
         return None;
     }
-    let done: std::collections::HashSet<(PathBuf, PathBuf)> = info.items.into_iter().collect();
+    // 突き合わせは旧パスだけで足りる。同一バッチ内に同じ旧パスは現れず（`get_selected_items` が
+    // 一覧の各インデックスから 1 件ずつ組む）、両辺とも同じ `RenamePlan` のエントリのクローンなので
+    // 値が完全一致する。新パスまで見ても追加の保証は無く、照合ごとの `PathBuf` クローンだけが増える。
+    let done: std::collections::HashSet<PathBuf> =
+        info.items.into_iter().map(|(old, _)| old).collect();
     let entries: Vec<_> = pending
         .undo
         .entries
         .into_iter()
-        .filter(|e| done.contains(&(e.old_path.clone(), e.new_path.clone())))
+        .filter(|e| done.contains(&e.old_path))
         .collect();
     if entries.is_empty() {
         return None;
