@@ -175,17 +175,22 @@ public static class NfDriver {
 [NfDriver]::Dpi()
 
 # --- launch ----------------------------------------------------------------
-# Pass StartPath as ONE quoted argument. Start-Process -ArgumentList joins array elements
-# with spaces and does not quote them, so an unquoted "C:\Program Files" would reach the app
-# as two args and the folder would not open. Wrapping in embedded quotes keeps it one argv
-# entry (Rust reads args via CommandLineToArgvW, which unquotes it).
-$startArg = $null
+# Let .NET build the command line; never hand-quote StartPath. Start-Process -ArgumentList
+# takes a RAW command-line string and escapes nothing, so both naive forms are wrong:
+# passing the path bare splits "C:\Program Files" into two argv entries, while wrapping it
+# in quotes makes a trailing backslash escape the closing quote ("W:\" -> argv W:" -- the
+# drive-root bug). ProcessStartInfo.ArgumentList applies the full Win32 quoting rules per
+# element, so spaces and trailing backslashes both survive CommandLineToArgvW on the Rust
+# side. UseShellExecute must be false for ArgumentList; WorkingDirectory is set explicitly
+# to match what Start-Process used to do (it defaults to the shell's current location).
+$psi = [System.Diagnostics.ProcessStartInfo]::new($exeFull)
+$psi.UseShellExecute = $false
+$psi.WorkingDirectory = (Get-Location -PSProvider FileSystem).Path
 if ($StartPath) {
   if (-not (Test-Path $StartPath -PathType Container)) { throw "StartPath is not a directory: $StartPath" }
-  $startArg = '"' + (Resolve-Path $StartPath).Path + '"'
+  $psi.ArgumentList.Add((Resolve-Path $StartPath).Path)
 }
-$p = if ($startArg) { Start-Process -FilePath $exeFull -ArgumentList $startArg -PassThru }
-     else           { Start-Process -FilePath $exeFull -PassThru }
+$p = [System.Diagnostics.Process]::Start($psi)
 Write-Output "launched pid=$($p.Id) exe=$exeFull"
 
 try {
