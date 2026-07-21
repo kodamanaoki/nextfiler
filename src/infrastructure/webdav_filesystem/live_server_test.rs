@@ -23,6 +23,19 @@
 //! 環境変数が未設定なら**テストは何も検証せずに成功で抜ける**（`--ignored` を付けて全体を
 //! 流したときに、設定していない開発者の手元で失敗させないため）。書き込み系テストは
 //! `NEXTFILER_WEBDAV_PATH` 配下に一時ディレクトリを作り、最後に削除する。
+//!
+//! # 検証済みのサーバー（2026-07-21）
+//!
+//! | サーバー | 構成 | 結果 |
+//! |---|---|---|
+//! | wsgidav 4.3.5 | 平文 HTTP（`webdav://localhost:8080/`） | 5/5 成功 |
+//! | wsgidav 4.3.5 | HTTPS・自己署名（`davs://localhost:8443/`、証明書 TOFU 経路） | 5/5 成功 |
+//! | Nextcloud 33.0.6 | 平文 HTTP・ベースパス `/remote.php/dav/files/alice/...` | 5/5 成功 |
+//!
+//! 実運用サーバー特有の点として、Nextcloud の**深いベースパス**（`/remote.php/dav/files/<user>`）
+//! でも一覧・往復・衝突解決が通ることを確認した。パーセントエンコードの往復は、共有直下に
+//! 意図的に置いた `plus+sign.txt`（`+`）・`special #hash & ampersand.txt`（`%23` / `%26`）・
+//! `spaces in name`（`%20`）・`日本語フォルダー`（非 ASCII）で 3 サーバーとも検証している。
 
 use crate::domain::credential::Credential;
 use crate::domain::file_system::{FileSystem, collect_directory};
@@ -95,6 +108,13 @@ fn connect() -> Option<(tempfile::TempDir, Arc<dyn FileSystem>, String)> {
         let captured = holder
             .probe_cert(&cfg.host, cfg.port)
             .expect("probe server certificate");
+        // 捕捉した指紋を出力する。サーバー側で控えている値（`openssl x509 -fingerprint
+        // -sha256` 等）と突き合わせて、実装の算出結果が正しいことを目視確認するため。
+        // 本実装の表記は `SHA256:` + 大文字 16 進（コロン無し）。
+        eprintln!(
+            "captured server certificate: {} (status: {:?})",
+            captured.fingerprint, captured.status
+        );
         holder
             .trust_cert(&cfg.host, cfg.port, &captured.fingerprint)
             .expect("trust server certificate");
@@ -273,8 +293,10 @@ fn live_existing_entries_are_addressable() {
     );
 
     for item in &items {
-        // 一時作業ディレクトリ（他テストと並行実行され得る）は対象外。
-        if item.name.starts_with("nextfiler-live-") {
+        // 他のライブテストが作る一時作業ディレクトリ（`nextfiler-live-*` /
+        // `nextfiler-conflict-*`）は対象外。既定では同一プロセス内で並行実行されるため、
+        // 列挙した直後に相手のテストが削除してしまい 404 で落ちる（フレーク）ことがある。
+        if item.name.starts_with("nextfiler-") {
             continue;
         }
         if item.is_dir() {
@@ -392,4 +414,100 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
         .delete_items(std::slice::from_ref(&work_path), None, None, None, None)
         .expect("DELETE work");
     assert!(!fs.exists(&work_path));
+}
+
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_large_file_streaming_and_progress() {
+    // 大きめのファイルで「メモリに載せきらないストリーミング」と「進捗通知」を確認する。
+    // 小さいファイルの往復だけでは、チャンク境界での進捗累積やサーバー側の
+    // `Content-Length` 受理といった、実運用で効く部分が検証できない。
+    let Some((_d, fs, base)) = connect() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+    let writable = fs.as_writable().expect("webdav is writable");
+
+    // --- 1) 既存の大きめファイル（binary/sample-1mb.bin 等）をダウンロードする ---
+    let binary_dir = PathBuf::from(format!("{}/binary", base.trim_end_matches('/')));
+    if let Ok(children) = collect_directory(fs.as_ref(), &binary_dir) {
+        for child in children.iter().filter(|c| !c.is_dir()) {
+            let body = read_all(fs.as_ref(), &child.path);
+            assert_eq!(
+                body.len() as u64,
+                child.size,
+                "{:?}: ストリーミングダウンロードのバイト数が一覧のサイズと一致しない",
+                child.name
+            );
+            eprintln!(
+                "  downloaded {} -> {} bytes (streamed)",
+                child.name,
+                body.len()
+            );
+        }
+    }
+
+    // --- 2) 1 MB を進捗コールバック付きでアップロードする ---
+    let work = PathBuf::from(format!(
+        "{}/nextfiler-stream-{}",
+        base.trim_end_matches('/'),
+        std::process::id()
+    ));
+    writable.create_dir(&work, None).expect("MKCOL work");
+
+    const CHUNK: usize = 64 * 1024;
+    const CHUNKS: usize = 16; // 合計 1 MiB
+    let total = (CHUNK * CHUNKS) as u64;
+    let payload: Vec<u8> = (0..CHUNK * CHUNKS).map(|i| (i % 251) as u8).collect();
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let sink = seen.clone();
+    let target = work.join("sample-upload.bin");
+    {
+        let mut w = writable
+            .open_write(
+                &target,
+                Some(total),
+                Some(Arc::new(move |n: u64| sink.lock().unwrap().push(n))),
+                None,
+            )
+            .expect("open_write");
+        // 実際の転送層と同じくチャンクに分けて書く（進捗が刻まれることを見るため）。
+        for chunk in payload.chunks(CHUNK) {
+            w.write_all(chunk).expect("write chunk");
+        }
+        w.flush().expect("flush commits the upload");
+    }
+
+    let progress = seen.lock().unwrap().clone();
+    eprintln!(
+        "  upload progress ticks: {} (first={:?}, last={:?})",
+        progress.len(),
+        progress.first(),
+        progress.last()
+    );
+    assert!(
+        progress.len() >= 2,
+        "チャンクごとに進捗が通知されるべき: {progress:?}"
+    );
+    assert!(
+        progress.windows(2).all(|w| w[0] < w[1]),
+        "進捗は単調増加すべき: {progress:?}"
+    );
+    assert_eq!(
+        progress.last().copied(),
+        Some(total),
+        "最終進捗が総バイト数と一致すべき"
+    );
+
+    // --- 3) 往復して内容が壊れていないことを確認する ---
+    let stat = fs.get_item(&target).expect("stat uploaded file");
+    assert_eq!(stat.size, total, "サーバー側のサイズが一致すること");
+    let downloaded = read_all(fs.as_ref(), &target);
+    assert_eq!(downloaded.len() as u64, total, "ダウンロードのバイト数");
+    assert_eq!(downloaded, payload, "内容が一致すること（バイナリ安全性）");
+
+    writable
+        .delete_items(std::slice::from_ref(&work), None, None, None, None)
+        .expect("DELETE work");
 }
