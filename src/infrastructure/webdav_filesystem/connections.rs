@@ -236,8 +236,16 @@ impl WebDavConnections {
     /// [`AppError::CredentialsNotConfigured`] を返し、呼び出し側（ナビゲーション）が接続
     /// ダイアログへ誘導する。
     ///
-    /// 資格情報が未保存でもプロファイルがあれば**匿名で**構築する（認証不要な公開 WebDAV や、
-    /// 資格情報を保存しない選択をした場合に、その場限りの接続を成立させるため）。
+    /// 資格情報の扱いは、プロファイルの `credential_kind`（登録時に資格情報を伴っていたか）で
+    /// 分岐する。
+    ///
+    /// - `credential_kind == None`（**元から匿名**で登録した接続）→ そのまま匿名で構築する。
+    ///   認証不要な公開 WebDAV サーバーに繋げるようにするため。
+    /// - `credential_kind == Some(_)` なのに資格情報を読めない（保存しない選択をした／DPAPI の
+    ///   復号に失敗した）→ [`AppError::CredentialsNotConfigured`] を返す。ここで匿名クライアントを
+    ///   作ってしまうと、呼び出し側（ナビゲーション）の未接続フォールバックが発火せず、
+    ///   接続ダイアログの代わりに背景の初回列挙で 401 が出るだけになる（FTP と挙動が食い違い、
+    ///   DPAPI 復号失敗のような真の原因も隠れる）。
     pub fn resolve(
         &self,
         host: &str,
@@ -260,6 +268,13 @@ impl WebDavConnections {
             )));
         };
         let credential = self.repository.load_credential(&profile);
+        // 資格情報を伴って登録された接続なのに読めない場合は、匿名で繋いで 401 を出すのではなく
+        // 「未接続」として扱い、接続ダイアログへ誘導させる（doc コメント参照）。
+        if credential.is_none() && profile.credential_kind.is_some() {
+            return Err(AppError::CredentialsNotConfigured(format!(
+                "no saved credential for {scheme}://{host}:{port}"
+            )));
+        }
         let fs = self.build_fs(&profile, credential.as_ref())?;
         self.cache.write().unwrap().insert(key, fs.clone());
         Ok(fs)
@@ -381,6 +396,31 @@ mod tests {
         // キャッシュを介さず、保存済みプロファイルからの再構築経路を通す。
         conns.cache.write().unwrap().clear();
         assert!(conns.resolve("public.example.com", 80, false).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_without_saved_credential_prompts_reconnect() {
+        // 資格情報つきで登録したが保存しなかった場合、匿名へ暗黙フォールバックせず
+        // 未接続として扱う（ナビゲーションが接続ダイアログへ誘導できるようにするため）。
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        conns
+            .register(
+                "cloud.example.com",
+                443,
+                "alice",
+                true,
+                Some(credential()),
+                false,
+            )
+            .unwrap();
+        // キャッシュを介さず、保存済みプロファイルからの再構築経路（再起動相当）を通す。
+        conns.cache.write().unwrap().clear();
+        match conns.resolve("cloud.example.com", 443, true) {
+            Err(AppError::CredentialsNotConfigured(_)) => {}
+            Err(other) => panic!("expected CredentialsNotConfigured, got {other:?}"),
+            Ok(_) => panic!("資格情報が読めないなら匿名で繋がず再接続を促すべき"),
+        }
     }
 
     #[test]
