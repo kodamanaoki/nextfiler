@@ -275,6 +275,16 @@ batch-rename-title = Batch Rename
 batch-rename-search-label = Find:
 batch-rename-replace-label = Replace with:
 batch-rename-include-extension = Include file extension
+# Search mode (#936)
+batch-rename-mode-label = Mode:
+# Mnemonics use the inline `&` convention, matching `&Rename` in this dialog.
+# `&Regex` would clash with the `&Rename` button, hence `Rege&x`.
+# Keep these labels short: they share one row of fixed-width slots (MODE_RADIOS).
+batch-rename-mode-fixed = &Plain text
+batch-rename-mode-wildcard = &Wildcard
+batch-rename-mode-regex = Rege&x
+batch-rename-ignore-case = Ignore case
+batch-rename-invalid-pattern = Invalid search pattern: {$detail}
 batch-rename-col-old = Current Name
 batch-rename-col-new = New Name
 batch-rename-col-status = Status

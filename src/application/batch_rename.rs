@@ -6,8 +6,9 @@
 //! 呼び出し口（F2 複数選択・ダイアログ）を持つ #935 側が本モジュールの成果物を流用して行う。
 //!
 //! 設計方針:
-//! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。MVP は固定文字列置換。
-//!   正規表現/ワイルドカード(#936)・連番/桁揃え(#937)・大文字小文字(#938) は後続で追加する。
+//! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。固定文字列置換に加え、
+//!   正規表現とワイルドカード(#936) を [`build_replace_rule`] で切り替える。
+//!   連番/桁揃え(#937)・大文字小文字(#938) は後続で追加する。
 //! - [`build_plan`] は FS を直接触らず、存在確認だけをクロージャで注入する純粋関数。
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
@@ -52,6 +53,262 @@ impl RenameRule for FixedStringReplace {
         }
         input.replace(&self.search, &self.replace)
     }
+}
+
+/// 検索文字列の解釈方法（#936）。
+///
+/// 3 モードとも「対象範囲（[`ExtensionScope`] で切り出した名前部 or 全体）の文字列を
+/// 検索して置換する」点は共通で、パターンの読み方だけが異なる。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SearchMode {
+    /// 固定文字列。検索文字列を literal として全置換する（従来動作）。
+    #[default]
+    Fixed,
+    /// ワイルドカード。`*`（0 文字以上）・`?`（任意 1 文字）・`[...]`（文字集合）を解釈し、
+    /// **対象範囲の全体一致**で判定する。置換側の `*` / `?` は検索側の `*` / `?` に
+    /// 出現順で対応し、一致した実文字列へ差し替わる（DOS の `ren *.txt *.bak` と同じ感覚）。
+    /// 一致しない名前は無変換（＝プレビュー上「変更なし」）。
+    Wildcard,
+    /// 正規表現。`regex` クレートの構文。置換側で `$1` / `${name}` のキャプチャ参照が使える。
+    /// `$1` の直後に識別子文字が続くと名前付き参照として読まれる（`$1_x` は「`1_x` という
+    /// 名前のグループ」）ため、区切りが要る場合は `${1}_x` と書く。
+    Regex,
+}
+
+/// 検索置換ルールの入力一式。UI（ダイアログ）の入力欄と 1 対 1 に対応する。
+#[derive(Clone, Debug, Default)]
+pub struct ReplaceSpec {
+    pub mode: SearchMode,
+    pub search: String,
+    pub replace: String,
+    /// 大文字小文字を区別しない。全モードに効く。
+    pub case_insensitive: bool,
+}
+
+/// パターンが不正でルールを構築できなかったことを表す。`message` はそのままユーザーへ
+/// 見せる想定の 1 行メッセージ（プレビュー段階でのエラー表示・実行抑止に使う）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternError {
+    pub message: String,
+}
+
+/// `regex::Error` の説明から、ユーザーに見せる 1 行を取り出す。
+///
+/// `regex` の構文エラーは
+/// ```text
+/// regex parse error:
+///     a(
+///     ^
+/// error: unclosed group
+/// ```
+/// のような複数行で、最後の `error: ` 行だけが原因を端的に述べている。ダイアログの 1 行
+/// ラベルに全文は載らないため、その行（無ければ全体を 1 行へ畳んだもの）を採る。
+fn concise_regex_error(err: &regex::Error) -> String {
+    let text = err.to_string();
+    if let Some(line) = text
+        .lines()
+        .rev()
+        .find_map(|l| l.trim_start().strip_prefix("error: "))
+    {
+        return line.to_string();
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 置換文字列の解釈方法。
+enum Replacement {
+    /// そのまま挿入する（`$` もリテラル）。固定文字列モード用。
+    Literal(String),
+    /// `$1` / `${name}` を展開する。正規表現モードと、`*` / `?` を `${n}` へ変換済みの
+    /// ワイルドカードモードで使う。
+    Expand(String),
+}
+
+/// 正規表現による全置換ルール。ワイルドカードモードも変換後はこの実装に載る。
+struct RegexReplace {
+    re: regex::Regex,
+    replacement: Replacement,
+}
+
+impl RenameRule for RegexReplace {
+    fn apply(&self, input: &str, _index: usize) -> String {
+        match &self.replacement {
+            Replacement::Literal(s) => self.re.replace_all(input, regex::NoExpand(s)).into_owned(),
+            Replacement::Expand(s) => self.re.replace_all(input, s.as_str()).into_owned(),
+        }
+    }
+}
+
+/// 何も変えないルール。検索文字列が空のときに使う（全モード共通）。
+struct IdentityRule;
+
+impl RenameRule for IdentityRule {
+    fn apply(&self, input: &str, _index: usize) -> String {
+        input.to_string()
+    }
+}
+
+/// ワイルドカードパターンを正規表現へ変換し、`(正規表現, ワイルドカードの個数)` を返す。
+///
+/// - `*` → `(.*)`、`?` → `(.)`：置換側から位置参照できるようキャプチャにする。
+/// - `[...]` → 文字集合（非キャプチャ）。先頭の `!` / `^` は否定。閉じ `]` が無い場合と、
+///   中身が正規表現の文字集合として成立しない場合（`[9-0]` のような逆順レンジ）は
+///   `[` をリテラルとして扱う（利用者がエラーで詰まるより、素直に literal 検索にする）。
+/// - それ以外の文字は [`regex::escape`] でリテラル化する。
+/// - 全体を `^...$` でアンカーし、**対象範囲の全体一致**とする。部分一致にすると `*` が
+///   空文字にも一致して末尾に余分な置換が入る等、直感に反する結果になるため。
+fn wildcard_to_regex(pattern: &str) -> (String, usize) {
+    let mut out = String::from("^");
+    let mut groups = 0usize;
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                out.push_str("(.*)");
+                groups += 1;
+                i += 1;
+            }
+            '?' => {
+                out.push_str("(.)");
+                groups += 1;
+                i += 1;
+            }
+            '[' => match parse_char_class(&chars, i) {
+                Some((class, next)) => {
+                    out.push_str(&class);
+                    i = next;
+                }
+                None => {
+                    out.push_str(&regex::escape("["));
+                    i += 1;
+                }
+            },
+            c => {
+                out.push_str(&regex::escape(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    out.push('$');
+    (out, groups)
+}
+
+/// `chars[start]` が `[` のとき、対応する `]` までを正規表現の文字集合へ変換し、
+/// `(変換結果, 次に読む位置)` を返す。閉じられていない場合と、変換結果が正規表現として
+/// 成立しない場合は `None`（呼び出し側は `[` をリテラルへフォールバックする）。
+///
+/// 集合内では `*` / `?` はワイルドカードではなくその文字自身を意味する（glob 慣習）。
+/// `\` と `^` と `]` は正規表現側で意味を持つためエスケープする。
+///
+/// 中身は素通しなので `[9-0]` のような**逆順レンジ**は正規表現としてコンパイルに失敗する。
+/// ワイルドカードしか知らない利用者に `invalid character class range` のような正規表現の
+/// 内部用語を見せないため、ここで試験コンパイルして弾き、未閉じ `[` と同じリテラル扱いに
+/// 揃える。パターンは常に短くコンパイル自体は軽いので、入力ごとに実行して問題ない。
+fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut i = start + 1;
+    let mut negated = false;
+    if matches!(chars.get(i), Some('!') | Some('^')) {
+        negated = true;
+        i += 1;
+    }
+    let body_start = i;
+    // 先頭の `]` は文字として扱う（glob 慣習）。
+    if chars.get(i) == Some(&']') {
+        i += 1;
+    }
+    while i < chars.len() && chars[i] != ']' {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return None; // 閉じていない
+    }
+    let mut class = String::from("[");
+    if negated {
+        class.push('^');
+    }
+    for &c in &chars[body_start..i] {
+        match c {
+            '\\' | '^' | ']' | '[' => {
+                class.push('\\');
+                class.push(c);
+            }
+            other => class.push(other),
+        }
+    }
+    class.push(']');
+    // 文字集合単体でコンパイルできなければ、この `[` は集合として使えない。
+    if regex::Regex::new(&class).is_err() {
+        return None;
+    }
+    Some((class, i + 1))
+}
+
+/// ワイルドカードの置換文字列を、[`wildcard_to_regex`] が作ったキャプチャを参照する
+/// 展開用文字列へ変換する。
+///
+/// - `$` は `$$` へ退避する（利用者の `$` はリテラル。キャプチャ参照は `*` / `?` で書く）。
+/// - `*` / `?` は出現順に `${1}`, `${2}`, … へ割り当てる。検索側のワイルドカード数
+///   （`groups`）を超えた分は参照先が無いのでその文字自身をリテラルとして残す。
+fn wildcard_replacement_to_expand(replacement: &str, groups: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in replacement.chars() {
+        match c {
+            '$' => out.push_str("$$"),
+            '*' | '?' if used < groups => {
+                used += 1;
+                out.push_str(&format!("${{{used}}}"));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// [`ReplaceSpec`] から検索置換ルールを構築する（#936）。
+///
+/// 検索文字列が空のときは全モードで無変換（従来の固定文字列置換の挙動を踏襲し、入力途中の
+/// 空欄で名前が壊れないようにする）。固定文字列かつ大文字小文字を区別する組み合わせだけは
+/// 正規表現エンジンを通さず [`FixedStringReplace`] をそのまま使う。
+///
+/// 不正な正規表現は `Err` を返す。呼び出し側（プレビュー UI）はこれを表示して実行を抑止する。
+pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, PatternError> {
+    if spec.search.is_empty() {
+        return Ok(Box::new(IdentityRule));
+    }
+    if spec.mode == SearchMode::Fixed && !spec.case_insensitive {
+        return Ok(Box::new(FixedStringReplace::new(
+            spec.search.as_str(),
+            spec.replace.as_str(),
+        )));
+    }
+
+    let (pattern, replacement) = match spec.mode {
+        SearchMode::Fixed => (
+            regex::escape(&spec.search),
+            Replacement::Literal(spec.replace.clone()),
+        ),
+        SearchMode::Wildcard => {
+            let (pattern, groups) = wildcard_to_regex(&spec.search);
+            (
+                pattern,
+                Replacement::Expand(wildcard_replacement_to_expand(&spec.replace, groups)),
+            )
+        }
+        SearchMode::Regex => (
+            spec.search.clone(),
+            Replacement::Expand(spec.replace.clone()),
+        ),
+    };
+
+    let re = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(spec.case_insensitive)
+        .build()
+        .map_err(|e| PatternError {
+            message: concise_regex_error(&e),
+        })?;
+    Ok(Box::new(RegexReplace { re, replacement }))
 }
 
 /// ルールを名前のどの範囲に適用するか（拡張子の扱い）。
@@ -493,6 +750,295 @@ mod tests {
     fn fixed_replace_is_case_sensitive() {
         let rule = FixedStringReplace::new("IMG", "photo");
         assert_eq!(rule.apply("IMG_img.jpg", 0), "photo_img.jpg");
+    }
+
+    // ---- build_replace_rule: モード切替（#936） ----
+
+    fn spec(mode: SearchMode, search: &str, replace: &str, ci: bool) -> ReplaceSpec {
+        ReplaceSpec {
+            mode,
+            search: search.to_string(),
+            replace: replace.to_string(),
+            case_insensitive: ci,
+        }
+    }
+
+    /// `build_replace_rule` を通して 1 件の名前を変換する（index は 0 固定）。
+    fn rename_with(spec: &ReplaceSpec, input: &str) -> String {
+        build_replace_rule(spec)
+            .expect("valid pattern")
+            .apply(input, 0)
+    }
+
+    #[test]
+    fn empty_search_is_identity_in_every_mode() {
+        for mode in [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex] {
+            assert_eq!(rename_with(&spec(mode, "", "X", false), "banana"), "banana");
+            assert_eq!(rename_with(&spec(mode, "", "X", true), "banana"), "banana");
+        }
+    }
+
+    #[test]
+    fn fixed_mode_ignores_case_when_requested() {
+        // 区別あり: 大文字の IMG だけ置換。
+        assert_eq!(
+            rename_with(&spec(SearchMode::Fixed, "IMG", "photo", false), "IMG_img"),
+            "photo_img"
+        );
+        // 区別なし: 両方置換。
+        assert_eq!(
+            rename_with(&spec(SearchMode::Fixed, "IMG", "photo", true), "IMG_img"),
+            "photo_photo"
+        );
+    }
+
+    /// 固定文字列モードでは検索も置換も literal。正規表現メタ文字やキャプチャ参照記法が
+    /// 混ざっても、その文字自身として扱う（大小無視で内部的に正規表現へ載せても同じ）。
+    #[test]
+    fn fixed_mode_treats_metacharacters_literally() {
+        assert_eq!(
+            rename_with(&spec(SearchMode::Fixed, "a.c", "X", true), "a.c abc"),
+            "X abc"
+        );
+        assert_eq!(
+            rename_with(&spec(SearchMode::Fixed, "AB", "$1", true), "ab"),
+            "$1"
+        );
+    }
+
+    // ---- ワイルドカード ----
+
+    #[test]
+    fn wildcard_maps_stars_positionally() {
+        // DOS の `ren IMG_* photo_*` と同じ感覚。
+        assert_eq!(
+            rename_with(
+                &spec(SearchMode::Wildcard, "IMG_*", "photo_*", false),
+                "IMG_001"
+            ),
+            "photo_001"
+        );
+    }
+
+    #[test]
+    fn wildcard_maps_multiple_wildcards_in_order() {
+        assert_eq!(
+            rename_with(&spec(SearchMode::Wildcard, "*_*", "*-*", false), "a_b"),
+            "a-b"
+        );
+        // 置換側で順序を入れ替えることはできない（出現順に対応）。`?` は 1 文字。
+        assert_eq!(
+            rename_with(&spec(SearchMode::Wildcard, "?_*", "*[?]", false), "a_bc"),
+            "a[bc]"
+        );
+    }
+
+    /// 全体一致なので、パターンに合わない名前は無変換（プレビュー上「変更なし」）。
+    #[test]
+    fn wildcard_is_anchored_to_whole_input() {
+        assert_eq!(
+            rename_with(
+                &spec(SearchMode::Wildcard, "IMG_*", "photo_*", false),
+                "xIMG_1"
+            ),
+            "xIMG_1"
+        );
+        // `*` 単体は全体に 1 度だけ一致する（部分一致だと末尾の空一致で 2 度置換されてしまう）。
+        assert_eq!(
+            rename_with(&spec(SearchMode::Wildcard, "*", "X", false), "abc"),
+            "X"
+        );
+    }
+
+    #[test]
+    fn wildcard_supports_char_class_and_negation() {
+        let s = spec(SearchMode::Wildcard, "img[0-9].txt", "ok", false);
+        assert_eq!(rename_with(&s, "img3.txt"), "ok");
+        assert_eq!(rename_with(&s, "imgX.txt"), "imgX.txt");
+
+        let neg = spec(SearchMode::Wildcard, "img[!0-9].txt", "ok", false);
+        assert_eq!(rename_with(&neg, "imgX.txt"), "ok");
+        assert_eq!(rename_with(&neg, "img3.txt"), "img3.txt");
+    }
+
+    /// 閉じ `]` の無い `[` はエラーにせずリテラル `[` として扱う。
+    #[test]
+    fn wildcard_unclosed_class_is_literal() {
+        assert_eq!(
+            rename_with(&spec(SearchMode::Wildcard, "a[b", "ok", false), "a[b"),
+            "ok"
+        );
+    }
+
+    /// 文字集合として成立しない `[...]`（逆順レンジ）も、正規表現のエラーを見せずに
+    /// リテラル `[` へフォールバックする。未閉じ `[` と同じ扱い。
+    #[test]
+    fn wildcard_invalid_class_range_falls_back_to_literal() {
+        let s = spec(SearchMode::Wildcard, "img[9-0].txt", "ok", false);
+        assert!(
+            build_replace_rule(&s).is_ok(),
+            "逆順レンジで PatternError になっている"
+        );
+        // リテラル扱いなので、その名前そのものだけに一致する。
+        assert_eq!(rename_with(&s, "img[9-0].txt"), "ok");
+        assert_eq!(rename_with(&s, "img5.txt"), "img5.txt");
+    }
+
+    /// 置換側の `$` はリテラル。ワイルドカードの位置参照は `*` / `?` で書くため、
+    /// `$1` のような記法をユーザーが書いても展開しない。
+    #[test]
+    fn wildcard_replacement_dollar_is_literal() {
+        assert_eq!(
+            rename_with(&spec(SearchMode::Wildcard, "*", "$1-*", false), "abc"),
+            "$1-abc"
+        );
+    }
+
+    /// 検索側より置換側のワイルドカードが多い場合、余った分はその文字自身として残す。
+    #[test]
+    fn wildcard_extra_replacement_wildcards_are_literal() {
+        assert_eq!(
+            rename_with(&spec(SearchMode::Wildcard, "a*", "*-*", false), "abc"),
+            "bc-*"
+        );
+    }
+
+    #[test]
+    fn wildcard_honors_case_insensitive() {
+        let s = spec(SearchMode::Wildcard, "img_*", "photo_*", true);
+        assert_eq!(rename_with(&s, "IMG_1"), "photo_1");
+    }
+
+    // ---- 正規表現 ----
+
+    #[test]
+    fn regex_mode_supports_capture_references() {
+        assert_eq!(
+            rename_with(
+                &spec(SearchMode::Regex, r"(\d+)_(\w+)", "$2-$1", false),
+                "001_report"
+            ),
+            "report-001"
+        );
+    }
+
+    /// `$1` 直後に識別子文字が続くと名前付き参照として読まれる（`$2_` は「`2_` という名前の
+    /// グループ」）。`regex` クレートの仕様どおりで、波括弧で区切れば意図どおりになる。
+    /// 利用者がつまずきやすい点なので挙動を固定しておく。
+    #[test]
+    fn regex_capture_reference_needs_braces_before_word_chars() {
+        let ambiguous = spec(SearchMode::Regex, r"(\d+)_(\w+)", "$2_$1", false);
+        // `$2_` は存在しない名前 → 空。続く `$1` だけが展開される。
+        assert_eq!(rename_with(&ambiguous, "001_report"), "001");
+
+        let braced = spec(SearchMode::Regex, r"(\d+)_(\w+)", "${2}_${1}", false);
+        assert_eq!(rename_with(&braced, "001_report"), "report_001");
+    }
+
+    #[test]
+    fn regex_mode_supports_named_captures() {
+        assert_eq!(
+            rename_with(
+                &spec(SearchMode::Regex, r"(?<num>\d+)", "[${num}]", false),
+                "a12b"
+            ),
+            "a[12]b"
+        );
+    }
+
+    #[test]
+    fn regex_mode_replaces_all_occurrences() {
+        assert_eq!(
+            rename_with(&spec(SearchMode::Regex, r"\d", "#", false), "a1b2"),
+            "a#b#"
+        );
+    }
+
+    #[test]
+    fn regex_mode_honors_case_insensitive() {
+        assert_eq!(
+            rename_with(&spec(SearchMode::Regex, "img", "photo", true), "IMG_img"),
+            "photo_photo"
+        );
+    }
+
+    /// 不正な正規表現は簡潔な 1 行メッセージ付きで `Err`。UI はこれを表示して実行を抑止する。
+    #[test]
+    fn invalid_regex_returns_concise_error() {
+        let err = build_replace_rule(&spec(SearchMode::Regex, "a(", "x", false))
+            .err()
+            .expect("should fail");
+        assert!(!err.message.is_empty());
+        assert!(!err.message.contains('\n'), "1 行に畳まれていない: {err:?}");
+        // `regex` の説明そのままではなく、原因の行を取り出せている。
+        assert!(
+            err.message.contains("unclosed group"),
+            "原因が読み取れない: {err:?}"
+        );
+    }
+
+    /// 正規表現のメタ文字を含む入力でも、ワイルドカード/固定文字列はパターンエラーに
+    /// ならない（メタ文字はエスケープ済み・成立しない `[...]` はリテラル扱い）。
+    ///
+    /// なお「絶対に失敗しない」ことまでは主張しない。極端に多数の `*` を並べれば変換後の
+    /// 正規表現がコンパイルサイズ上限に触れ得る（ファイル名パターンとしては非現実的）。
+    #[test]
+    fn wildcard_and_fixed_tolerate_regex_metacharacters() {
+        for pat in ["a(", "*[", r"\", "+++", "[a-", "$1", "[9-0]", "x[b-a]y"] {
+            for mode in [SearchMode::Fixed, SearchMode::Wildcard] {
+                assert!(
+                    build_replace_rule(&spec(mode, pat, "x", true)).is_ok(),
+                    "{mode:?} / {pat} で失敗した"
+                );
+            }
+        }
+    }
+
+    /// 拡張子スコープとの組み合わせ。`Stem` なら拡張子は保護され、`FullName` なら
+    /// ワイルドカードの全体一致に拡張子まで含まれる。
+    #[test]
+    fn plan_applies_wildcard_within_extension_scope() {
+        let stem_rule =
+            build_replace_rule(&spec(SearchMode::Wildcard, "IMG_*", "photo_*", false)).unwrap();
+        let plan = build_plan(
+            &items(&[("C:\\d\\IMG_001.jpg", "IMG_001.jpg")]),
+            stem_rule.as_ref(),
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        assert_eq!(plan.entries[0].new_name, "photo_001.jpg");
+
+        // 全体対象では拡張子まで含めて一致させる必要がある。
+        let full_rule = build_replace_rule(&spec(
+            SearchMode::Wildcard,
+            "IMG_*.jpg",
+            "photo_*.png",
+            false,
+        ))
+        .unwrap();
+        let plan = build_plan(
+            &items(&[("C:\\d\\IMG_001.jpg", "IMG_001.jpg")]),
+            full_rule.as_ref(),
+            ExtensionScope::FullName,
+            |_| false,
+        );
+        assert_eq!(plan.entries[0].new_name, "photo_001.png");
+    }
+
+    /// 正規表現でも衝突検出は共通経路を通る（生成名が無効ならプレビューで弾かれる）。
+    #[test]
+    fn plan_flags_invalid_name_produced_by_regex() {
+        let rule = build_replace_rule(&spec(SearchMode::Regex, "_", "\\\\", false)).unwrap();
+        let plan = build_plan(
+            &items(&[("C:\\d\\a_b.txt", "a_b.txt")]),
+            rule.as_ref(),
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::Invalid)
+        );
     }
 
     // ---- split_stem_ext ----

@@ -275,6 +275,13 @@ batch-rename-title = 一括リネーム
 batch-rename-search-label = 検索:
 batch-rename-replace-label = 置換:
 batch-rename-include-extension = 拡張子も対象にする
+# 検索モード（#936）
+batch-rename-mode-label = モード:
+batch-rename-mode-fixed = 固定文字列(&F)
+batch-rename-mode-wildcard = ワイルドカード(&W)
+batch-rename-mode-regex = 正規表現(&E)
+batch-rename-ignore-case = 大文字小文字を区別しない
+batch-rename-invalid-pattern = 検索パターンが不正です: {$detail}
 batch-rename-col-old = 対象名
 batch-rename-col-new = 新しい名前
 batch-rename-col-status = 状態
