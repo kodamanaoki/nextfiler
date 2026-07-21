@@ -170,6 +170,16 @@ mod tests {
             Ok(None)
         }
 
+        fn show_batch_rename_dialog(
+            &self,
+            _parent: HWND,
+            _items: Vec<(std::path::PathBuf, String)>,
+            _fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<crate::application::batch_rename::RenamePlan> {
+            None
+        }
+
         fn show_delete_confirm_dialog(
             &self,
             _parent: HWND,

@@ -63,6 +63,18 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
+    /// 一括リネームダイアログを表示する（#935）。実行が選ばれたら算出済みの
+    /// [`RenamePlan`](crate::application::batch_rename::RenamePlan) を返し、キャンセルなら `None`。
+    ///
+    /// `items` は `(パス, 表示名)` の列、`fs` は既存ファイル衝突の判定に使う。
+    fn show_batch_rename_dialog(
+        &self,
+        parent: HWND,
+        items: Vec<(std::path::PathBuf, String)>,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::batch_rename::RenamePlan>;
+
     /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
     fn show_delete_confirm_dialog(
         &self,
@@ -183,6 +195,18 @@ impl DialogService for WindowsDialogService {
             h_font,
             history_manager,
             registered_folder_manager,
+        )
+    }
+
+    fn show_batch_rename_dialog(
+        &self,
+        parent: HWND,
+        items: Vec<(std::path::PathBuf, String)>,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::batch_rename::RenamePlan> {
+        crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialog::show(
+            parent, items, fs, h_font,
         )
     }
 

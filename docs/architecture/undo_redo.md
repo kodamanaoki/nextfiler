@@ -48,6 +48,7 @@ Application   JobManager (job_manager.rs)
 | `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
 | `Move` | 上記に加え `src_parent`（戻し先） | `dest` 群を `src_parent` へ move | `src` 群を `dest_dir` へ再 move |
+| `BatchRename` | `fs` / `undo`（`BatchRenameUndo` = 実行した全リネームの列） | 各項目を `new_path → old_name` へ**逆順**で戻す | `old_path → new_name` を前向き順で再適用 |
 | `Opaque` | `op_type` のみ | なし（記録のみ・Undo 不可） | なし |
 
 - **`CreateKind`** は `Create` レコードが「どの前向き操作で生成されたか」を保持し、Redo の再生成に使う。
@@ -61,6 +62,10 @@ Application   JobManager (job_manager.rs)
 - `Move` は同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向・別アカウント間, #542）の
   双方を 1 種別で表す。逆操作の `request_move_items` が `is_same_filesystem` でネイティブ move と
   戻し転送を自動選択する。
+- **`BatchRename`**（#935）は一括リネームを **1 バッチ = 1 操作**として記録する。逆操作・再適用は
+  `BatchRenameUndo::to_undo_plan()` / `to_redo_plan()` で `RenamePlan` に変換し、前向きと同じ
+  `request_batch_rename` へ投入する（専用ジョブを増やさない）。前向きの投入時点で
+  `plan.applicable()` からレコードを組むため、ジョブ成功時の実績と一致する。
 
 ## 可逆性の判定（`is_undoable`）
 
@@ -72,6 +77,7 @@ Application   JobManager (job_manager.rs)
 | 種別 | 可逆条件 |
 | --- | --- |
 | `Rename` / `Create` | `fs` がごみ箱能力を持つ（ローカル） |
+| `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ |
 | `Delete` | `trash_paths` が非空（捕捉成功）かつ `fs` がごみ箱能力を持つ |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
 | `Opaque` | 常に `false` |
@@ -185,6 +191,7 @@ FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」
 | 種別 | Undo が触る先 | Redo が触る元 |
 | --- | --- | --- |
 | `Rename` | `new_path` | `old_path` |
+| `BatchRename` | 全項目の `new_path` | 全項目の `old_path` |
 | `Create` | `created` | 親ディレクトリ／複製元（`CreateKind` 別） |
 | `Delete` | `trash_paths`（ごみ箱内） | 復元済み `paths` |
 | `Copy` / `Move` | 生成 `dest` 群 | `src` 群 |

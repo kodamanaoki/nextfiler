@@ -182,6 +182,18 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
     },
     Command {
+        id: menu::IDM_BATCH_RENAME,
+        name_key: "cmd-batch-rename",
+        menu_key: Some("menu-batch-rename"),
+        glyph: None,
+        accel_key: None,
+        // `F2` / `R` は選択数で単一/一括を分岐する `IDM_EDIT_RENAME` に束縛されており、本コマンドは
+        // 常に一括ダイアログを開く明示経路。専用の既定キーは持たない（accel_key: None）。
+        aliases: &["batchrename", "bulkrename", "batch", "bulk"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
         id: menu::IDM_EDIT_SELECT_ALL,
         name_key: "cmd-edit-select-all",
         menu_key: Some("menu-edit-select-all"),

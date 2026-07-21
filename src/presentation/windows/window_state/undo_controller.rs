@@ -12,6 +12,7 @@
 //! (`ShellActionFileSystem`) の有無で判定し、ローカル FS のみ Undo 可能にする。
 
 use super::WindowState;
+use crate::application::batch_rename::BatchRenameUndo;
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
@@ -92,6 +93,17 @@ pub enum OperationRecord {
         fs: Arc<dyn FileSystem>,
         items: Vec<(PathBuf, PathBuf)>,
     },
+    /// 一括リネーム（#935, 親 #43）。**1 バッチ = 1 操作**として、実行した全リネームを
+    /// `undo` に保持する。Undo = 各項目を `new_path → old_name` へ逆順で戻す。
+    /// Redo = `old_path → new_name` を前向き順で再適用する。いずれも
+    /// [`BatchRenameUndo::to_undo_plan`] / [`to_redo_plan`] でプラン化し、前向きと同じ
+    /// `request_batch_rename` へ投入する（専用ジョブを増やさない）。
+    ///
+    /// [`to_redo_plan`]: BatchRenameUndo::to_redo_plan
+    BatchRename {
+        fs: Arc<dyn FileSystem>,
+        undo: BatchRenameUndo,
+    },
     /// 記録のみ（現状 Undo 不可）。種別は `op_type` で保持し将来の reverse 実装で拡張する。
     Opaque { op_type: usize },
 }
@@ -107,6 +119,11 @@ impl OperationRecord {
             OperationRecord::Rename { fs, .. }
             | OperationRecord::Create { fs, .. }
             | OperationRecord::Shortcut { fs, .. } => fs.as_shell_actionable().is_some(),
+            // 一括リネーム（#935）は単一 Rename と同じ可逆条件（ローカル FS 限定）。加えて、
+            // 戻す対象が 1 件も無い（全件失敗等で実績が空）なら Undo しても意味が無いため不可とする。
+            OperationRecord::BatchRename { fs, undo } => {
+                !undo.is_empty() && fs.as_shell_actionable().is_some()
+            }
             // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
             // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
             // 成功した）かつ復元能力を持つローカル FS のときのみ可逆。捕捉漏れ／恒久削除／クラウドは
@@ -258,6 +275,15 @@ fn target_paths(
         // Shortcut: Undo は生成した .lnk（dest）を削除、Redo はリンク先（src）が要る。
         (OperationRecord::Shortcut { fs, items }, Undo) => Some((fs, dests(items))),
         (OperationRecord::Shortcut { fs, items }, Redo) => Some((fs, srcs(items))),
+        // 一括リネーム（#935）: Undo は改名後の全パス、Redo は改名前の全パスが揃っている必要がある。
+        (OperationRecord::BatchRename { fs, undo }, Undo) => Some((
+            fs,
+            undo.entries.iter().map(|e| e.new_path.clone()).collect(),
+        )),
+        (OperationRecord::BatchRename { fs, undo }, Redo) => Some((
+            fs,
+            undo.entries.iter().map(|e| e.old_path.clone()).collect(),
+        )),
         (OperationRecord::Opaque { .. }, _) => None,
     }
 }
@@ -743,6 +769,11 @@ impl UndoController {
                 let names = file_names(&lnks);
                 jm.request_delete_items(lnks, names, fs.clone(), hwnd)
             }
+            // 一括リネームの Undo: 逆向きのプラン（new_path → old_name を逆順）を、前向きと
+            // 同じ一括リネームジョブとして投入する（#935）。
+            OperationRecord::BatchRename { fs, undo } => {
+                jm.request_batch_rename(undo.to_undo_plan(), fs.clone())
+            }
             OperationRecord::Opaque { .. } => None,
         });
         Self::finish_submit(
@@ -824,6 +855,10 @@ impl UndoController {
             }
             // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
             OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),
+            // 一括リネームの Redo: 前向きのプラン（old_path → new_name）を再適用する（#935）。
+            OperationRecord::BatchRename { fs, undo } => {
+                jm.request_batch_rename(undo.to_redo_plan(), fs.clone())
+            }
             OperationRecord::Opaque { .. } => None,
         });
         Self::finish_submit(
@@ -987,6 +1022,69 @@ mod tests {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let rec = delete_record(fs, vec![PathBuf::from("trash")]);
         assert!(!rec.is_undoable());
+    }
+
+    // ─── #935 一括リネーム Undo ──────────────────────────────────────────────
+
+    /// `old1.txt -> new1.txt` / `old2.txt -> new2.txt` の実績を持つ一括リネームレコード。
+    fn batch_rename_record(fs: Arc<dyn FileSystem>) -> OperationRecord {
+        use crate::application::batch_rename::RenamedEntry;
+        let entry = |n: u32| RenamedEntry {
+            old_path: PathBuf::from(format!("C:\\d\\old{n}.txt")),
+            old_name: format!("old{n}.txt"),
+            new_path: PathBuf::from(format!("C:\\d\\new{n}.txt")),
+            new_name: format!("new{n}.txt"),
+        };
+        OperationRecord::BatchRename {
+            fs,
+            undo: BatchRenameUndo {
+                entries: vec![entry(1), entry(2)],
+            },
+        }
+    }
+
+    #[test]
+    fn batch_rename_is_undoable_on_local_fs() {
+        assert!(batch_rename_record(local_fs()).is_undoable());
+    }
+
+    #[test]
+    fn batch_rename_is_not_undoable_on_non_shell_actionable_fs() {
+        // ごみ箱能力の無い FS（クラウド相当）は単一 Rename と同様に Undo 対象外。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        assert!(!batch_rename_record(fs).is_undoable());
+    }
+
+    #[test]
+    fn batch_rename_with_no_entries_is_not_undoable() {
+        // 実績 0 件（1 件も改名できなかった）レコードは戻す対象が無いため Undo 不可。
+        let rec = OperationRecord::BatchRename {
+            fs: local_fs(),
+            undo: BatchRenameUndo::default(),
+        };
+        assert!(!rec.is_undoable());
+    }
+
+    #[test]
+    fn batch_rename_target_paths_flip_by_direction() {
+        let rec = batch_rename_record(local_fs());
+        // Undo は改名後のパスが、Redo は改名前のパスが揃っている必要がある。
+        let (_, undo_targets) = target_paths(&rec, HistoryDirection::Undo).expect("undo targets");
+        assert_eq!(
+            undo_targets,
+            vec![
+                PathBuf::from("C:\\d\\new1.txt"),
+                PathBuf::from("C:\\d\\new2.txt")
+            ]
+        );
+        let (_, redo_targets) = target_paths(&rec, HistoryDirection::Redo).expect("redo targets");
+        assert_eq!(
+            redo_targets,
+            vec![
+                PathBuf::from("C:\\d\\old1.txt"),
+                PathBuf::from("C:\\d\\old2.txt")
+            ]
+        );
     }
 
     #[test]

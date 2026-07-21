@@ -1,4 +1,5 @@
 pub mod auth_dialog;
+pub mod batch_rename_dialog;
 pub mod cloud_connection_edit_dialog;
 pub mod cloud_connections_dialog;
 pub mod control_builder;

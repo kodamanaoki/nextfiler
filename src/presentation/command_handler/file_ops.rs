@@ -118,6 +118,13 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        // 一括リネーム（#935）。`IDM_EDIT_RENAME` が選択数で分岐するのに対し、こちらは選択が
+        // 1 件でも常に一括ダイアログを開く（メニュー・コマンドパレットからの明示経路）。
+        if id_val == menu::IDM_BATCH_RENAME {
+            FileOperationController::handle_batch_rename(state, window);
+            return Some(LRESULT(0));
+        }
+
         // すべて選択（#677）。メニュー・コマンドバーの「…」・コマンドパレットから同じ ID で実行する
         // （レジストリでは `in_palette: true`）。
         if id_val == menu::IDM_EDIT_SELECT_ALL {

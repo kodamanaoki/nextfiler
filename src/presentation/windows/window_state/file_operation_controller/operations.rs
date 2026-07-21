@@ -1,5 +1,6 @@
 use super::FileOperationController;
 use super::context::OperationContext;
+use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
@@ -305,6 +306,12 @@ impl FileOperationController {
 
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
         let items = Self::get_selected_items(state);
+        // 複数選択は一括リネームダイアログへ分岐する（#935）。単一選択は従来どおりの単一
+        // リネームで、将来のインラインリネーム（#899）もこの単一側に載る。
+        if items.len() > 1 {
+            Self::open_batch_rename(state, items, window);
+            return;
+        }
         if items.len() != 1 {
             LayoutController::restore_focus(state);
             return;
@@ -351,6 +358,65 @@ impl FileOperationController {
                 fs.request_rename(path, new_name, ctx.active_fs, Some(window.into()))
             });
         }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 一括リネーム（#935、親 #43）の入口。現在の選択を対象にダイアログを開く。
+    ///
+    /// 選択数で単一/一括を分岐する [`Self::handle_rename_path`]（`F2` / `R`）とは別に、
+    /// メニュー・コマンドパレット（`IDM_BATCH_RENAME`）から選択が 1 件でも一括ダイアログを
+    /// 開くための明示経路。
+    pub fn handle_batch_rename(state: &mut WindowState, window: HWND) {
+        let items = Self::get_selected_items(state);
+        Self::open_batch_rename(state, items, window);
+    }
+
+    /// 一括リネームダイアログを開き、実行が選ばれたらジョブを投入して Undo 履歴へ登録する。
+    ///
+    /// ダイアログ側で衝突がある間は実行できないため、戻り値のプランは実行可能な項目のみを
+    /// 含む。Undo は **1 バッチ = 1 操作**として、実行対象の逆操作リスト（#934 の
+    /// [`BatchRenameUndo`]）をレコード化して積む（ジョブ成功で `undo_stack` へ昇格）。
+    fn open_batch_rename(state: &mut WindowState, items: Vec<(PathBuf, String)>, window: HWND) {
+        if items.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let ctx = OperationContext::from_state(state);
+        let active_fs = ctx.active_fs.clone();
+
+        let Some(plan) =
+            ctx.dialog_service
+                .show_batch_rename_dialog(window, items, active_fs.clone(), ctx.font)
+        else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        // 実行対象が無いプランでジョブを起こさない（`request_batch_rename` も同条件で
+        // `None` を返すが、Undo レコードを作らないためここで先に弾く）。
+        if !plan.has_applicable() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let undo = BatchRenameUndo {
+            entries: plan
+                .applicable()
+                .map(|e| RenamedEntry {
+                    old_path: e.old_path.clone(),
+                    old_name: e.old_name.clone(),
+                    new_path: e.new_path.clone(),
+                    new_name: e.new_name.clone(),
+                })
+                .collect(),
+        };
+        let record = OperationRecord::BatchRename {
+            fs: active_fs.clone(),
+            undo,
+        };
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-batch-rename"));
+        Self::with_job_manager_recorded(state, Some(record), |jm| {
+            jm.request_batch_rename(plan, active_fs)
+        });
         LayoutController::restore_focus(state);
     }
 

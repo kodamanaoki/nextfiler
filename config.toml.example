@@ -131,7 +131,7 @@ mode = "system"
 #
 # [keybindings]
 # "K"           = "new_folder"        # 例: 既定どおり（明示しても可）
-# "F2"          = "rename"            # 例: 名前の変更を F2 にも割り当てる
+# "F2"          = "rename"            # 既定（R と F2 の 2 キー）
 # "Delete"      = "delete"            # 既定（D と Delete の 2 キー）
 # "Backspace"   = ""                  # （※ Backspace は予約のため実際には無効）
 #

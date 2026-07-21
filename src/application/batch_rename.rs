@@ -297,6 +297,53 @@ impl BatchRenameUndo {
         }
     }
 
+    /// 逆操作（Undo）を [`RenamePlan`] として表現する（#935）。
+    ///
+    /// 各項目を「`new_path` を `old_name` へ戻す」1 件の実行対象エントリへ写し、[`apply_undo`]
+    /// と同じ**逆順**で並べる。UI 側（Undo スタック）が専用ジョブを追加せず既存の
+    /// `request_batch_rename` へそのまま投入できるようにするためのアダプタ。
+    ///
+    /// 全エントリを [`EntryStatus::Ok`] とするのは、この逆操作が「衝突検出を通過した前向き
+    /// 操作の実績」から作られるため。前向きが成功した時点で旧名の位置は空いており、再判定は要らない。
+    ///
+    /// [`apply_undo`]: Self::apply_undo
+    pub fn to_undo_plan(&self) -> RenamePlan {
+        RenamePlan {
+            entries: self
+                .entries
+                .iter()
+                .rev()
+                .map(|e| RenamePlanEntry {
+                    old_path: e.new_path.clone(),
+                    old_name: e.new_name.clone(),
+                    new_name: e.old_name.clone(),
+                    new_path: e.old_path.clone(),
+                    status: EntryStatus::Ok,
+                })
+                .collect(),
+        }
+    }
+
+    /// 再適用（Redo）を [`RenamePlan`] として表現する（#935）。[`to_undo_plan`] と対称で、
+    /// 「`old_path` を `new_name` へ」を**前向き順**に並べる。
+    ///
+    /// [`to_undo_plan`]: Self::to_undo_plan
+    pub fn to_redo_plan(&self) -> RenamePlan {
+        RenamePlan {
+            entries: self
+                .entries
+                .iter()
+                .map(|e| RenamePlanEntry {
+                    old_path: e.old_path.clone(),
+                    old_name: e.old_name.clone(),
+                    new_name: e.new_name.clone(),
+                    new_path: e.new_path.clone(),
+                    status: EntryStatus::Ok,
+                })
+                .collect(),
+        }
+    }
+
     /// 再適用（Redo）を FS へ適用する: `old_path → new_name` を**前向き順**に実行する。
     pub fn apply_redo(&self, fs: &Arc<dyn FileSystem>) -> Result<(), AppError> {
         let w = fs.as_writable().ok_or_else(unsupported_write_err)?;
@@ -739,5 +786,96 @@ mod tests {
                 (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
             ]
         );
+    }
+
+    // ---- Undo/Redo のプラン表現（#935: 既存 request_batch_rename への投入アダプタ） ----
+
+    /// 2 件のリネームを実行し、その逆操作リストを返す共通セットアップ。
+    fn two_rename_undo() -> (Arc<MockFileSystem>, BatchRenameUndo) {
+        let mock = arc_mock(vec![]);
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let rule = FixedStringReplace::new("old", "new");
+        let plan = build_plan(
+            &items(&[
+                ("C:\\d\\old1.txt", "old1.txt"),
+                ("C:\\d\\old2.txt", "old2.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, None);
+        assert_eq!(outcome.renamed_count(), 2);
+        (mock, outcome.undo)
+    }
+
+    #[test]
+    fn to_undo_plan_reverses_direction_and_order() {
+        let (_mock, undo) = two_rename_undo();
+        let plan = undo.to_undo_plan();
+
+        // 全件が実行対象で、apply_undo と同じ逆順（new2 -> old2, new1 -> old1）。
+        assert!(plan.entries.iter().all(|e| e.status == EntryStatus::Ok));
+        let steps: Vec<(PathBuf, String)> = plan
+            .entries
+            .iter()
+            .map(|e| (e.old_path.clone(), e.new_name.clone()))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                (PathBuf::from("C:\\d\\new2.txt"), "old2.txt".to_string()),
+                (PathBuf::from("C:\\d\\new1.txt"), "old1.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn to_redo_plan_reapplies_forward_in_order() {
+        let (_mock, undo) = two_rename_undo();
+        let plan = undo.to_redo_plan();
+
+        assert!(plan.entries.iter().all(|e| e.status == EntryStatus::Ok));
+        let steps: Vec<(PathBuf, String)> = plan
+            .entries
+            .iter()
+            .map(|e| (e.old_path.clone(), e.new_name.clone()))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
+                (PathBuf::from("C:\\d\\old2.txt"), "new2.txt".to_string()),
+            ]
+        );
+    }
+
+    /// プラン経由（`apply_plan`）でも直接 `apply_undo` と同じ rename 列になること。
+    /// Undo スタックが専用ジョブでなく `request_batch_rename` を再利用できる根拠。
+    #[test]
+    fn undo_plan_execution_matches_apply_undo() {
+        let (mock, undo) = two_rename_undo();
+        let fs: Arc<dyn FileSystem> = mock.clone();
+
+        let outcome = apply_plan(&fs, &undo.to_undo_plan(), None);
+        assert!(outcome.is_full_success());
+
+        // 前向き 2 件の後に、逆順の戻し 2 件が続く。
+        assert_eq!(
+            rename_calls(&mock),
+            vec![
+                (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
+                (PathBuf::from("C:\\d\\old2.txt"), "new2.txt".to_string()),
+                (PathBuf::from("C:\\d\\new2.txt"), "old2.txt".to_string()),
+                (PathBuf::from("C:\\d\\new1.txt"), "old1.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_undo_produces_empty_plans() {
+        let undo = BatchRenameUndo::default();
+        assert!(!undo.to_undo_plan().has_applicable());
+        assert!(!undo.to_redo_plan().has_applicable());
     }
 }
