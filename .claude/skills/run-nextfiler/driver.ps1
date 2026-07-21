@@ -181,14 +181,25 @@ public static class NfDriver {
 # in quotes makes a trailing backslash escape the closing quote ("W:\" -> argv W:" -- the
 # drive-root bug). ProcessStartInfo.ArgumentList applies the full Win32 quoting rules per
 # element, so spaces and trailing backslashes both survive CommandLineToArgvW on the Rust
-# side. UseShellExecute must be false for ArgumentList; WorkingDirectory is set explicitly
-# to match what Start-Process used to do (it defaults to the shell's current location).
+# side.
+#
+# Use .ProviderPath, never .Path, for both the working directory and the argument: .Path is
+# PSDrive-qualified, so under a custom drive it reads "NfT:\System32", which neither .NET nor
+# the app can resolve (Process.Start throws outright on such a WorkingDirectory).
+#
+# ArgumentList requires UseShellExecute=false, which has two further consequences:
+#   - WorkingDirectory no longer defaults to the shell's location, so it is set explicitly to
+#     match what Start-Process used to do.
+#   - The app inherits our stdout/stderr, so its log lines interleave with this script's own
+#     output. That is deliberate: it is what makes a startup panic visible to the caller.
+#     Do NOT "fix" it with RedirectStandardOutput unless you also drain the pipe -- measured:
+#     the app stalls after ~4KB of log output once nobody is reading the other end.
 $psi = [System.Diagnostics.ProcessStartInfo]::new($exeFull)
 $psi.UseShellExecute = $false
-$psi.WorkingDirectory = (Get-Location -PSProvider FileSystem).Path
+$psi.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 if ($StartPath) {
   if (-not (Test-Path $StartPath -PathType Container)) { throw "StartPath is not a directory: $StartPath" }
-  $psi.ArgumentList.Add((Resolve-Path $StartPath).Path)
+  $psi.ArgumentList.Add((Resolve-Path $StartPath).ProviderPath)
 }
 $p = [System.Diagnostics.Process]::Start($psi)
 Write-Output "launched pid=$($p.Id) exe=$exeFull"
