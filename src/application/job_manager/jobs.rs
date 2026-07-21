@@ -296,11 +296,34 @@ impl FileJob for BatchRenameJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 進捗を通知しないと進捗ダイアログが生成されず、そこにあるキャンセルボタンも出ない
+        // （＝大量件数の一括リネームを中断できない）ため、必ず ctx.progress を渡す。
         let outcome = crate::application::batch_rename::apply_plan(
             &self.fs,
             &self.plan,
             Some(ctx.cancellation_token),
+            Some(ctx.progress),
         );
+        // 実際に改名できた `(旧パス, 新パス)` を Undo 基盤へ運ぶ（#935）。**成否に関わらず**
+        // 書き出すのが要点で、途中キャンセル・部分失敗のときに成功分を 1 バッチとして
+        // 取り消せるようにする。これを載せないと、半分改名された状態が履歴に残らず、次の
+        // Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+        //
+        // これは `run_job` が `execute` の戻り値に関わらず `ctx.transfer_undo` を `take()` して
+        // 完了通知へ載せる契約に乗っている（copy/move が `?` より前に `undo.finish()` を通すのと
+        // 同じ理由）。ここを「成功時のみ運ぶ」に変えると、本ジョブのキャンセル対応も同時に壊れる。
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            items: outcome
+                .undo
+                .entries
+                .iter()
+                .map(|e| (e.old_path.clone(), e.new_path.clone()))
+                .collect(),
+            clean: outcome.error.is_none(),
+            // rename は上書きせず（衝突はプランで除外済み）、move の出所残存とも無縁。
+            overwrote: false,
+            move_source_retained: false,
+        });
         match outcome.error {
             Some(err) => Err(err),
             None => Ok(()),

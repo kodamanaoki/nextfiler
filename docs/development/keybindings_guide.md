@@ -140,7 +140,7 @@ c("copy_path", Scope::List, menu::IDM_COPY_PATH),
 
 ```toml
 [keybindings]
-"F2"     = "rename"     # "chord" = "コマンド名"
+"F3"     = "rename"     # "chord" = "コマンド名"
 "Delete" = "delete"
 "J"      = ""           # 空文字で無効化
 ```

@@ -47,7 +47,7 @@ use crate::domain::config::AppConfig;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_END, VK_F4, VK_HOME, VK_INSERT, VK_NEXT, VK_PRIOR, VK_SPACE,
+    VK_DELETE, VK_END, VK_F2, VK_F4, VK_HOME, VK_INSERT, VK_NEXT, VK_PRIOR, VK_SPACE,
 };
 
 /// フォーカス文脈。同じ chord がフォーカス位置で別コマンドになる現状を表現する。
@@ -156,6 +156,10 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_C), Scope::Any, menu::IDM_EDIT_COPY),
     b(Chord::plain(KEY_M), Scope::Any, menu::IDM_EDIT_MOVE),
     b(Chord::plain(KEY_R), Scope::Any, menu::IDM_EDIT_RENAME),
+    // `F2` は Windows 標準の名前変更キー。`R` と同じコマンドへ束縛し、選択が複数なら
+    // 一括リネームダイアログへ分岐する（#935）。将来のインラインリネーム（#899）も
+    // この分岐の単一選択側に載る。
+    b(Chord::plain(VK_F2.0), Scope::Any, menu::IDM_EDIT_RENAME),
     b(
         Chord::plain(KEY_Q),
         Scope::Any,

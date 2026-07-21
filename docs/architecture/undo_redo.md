@@ -48,6 +48,7 @@ Application   JobManager (job_manager.rs)
 | `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
 | `Move` | 上記に加え `src_parent`（戻し先） | `dest` 群を `src_parent` へ move | `src` 群を `dest_dir` へ再 move |
+| `BatchRename` | `fs` / `undo`（`BatchRenameUndo` = 実行した全リネームの列） | 各項目を `new_path → old_name` へ**逆順**で戻す | `old_path → new_name` を前向き順で再適用 |
 | `Opaque` | `op_type` のみ | なし（記録のみ・Undo 不可） | なし |
 
 - **`CreateKind`** は `Create` レコードが「どの前向き操作で生成されたか」を保持し、Redo の再生成に使う。
@@ -61,6 +62,13 @@ Application   JobManager (job_manager.rs)
 - `Move` は同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向・別アカウント間, #542）の
   双方を 1 種別で表す。逆操作の `request_move_items` が `is_same_filesystem` でネイティブ move と
   戻し転送を自動選択する。
+- **`BatchRename`**（#935）は一括リネームを **1 バッチ = 1 操作**として記録する。逆操作・再適用は
+  `BatchRenameUndo::to_undo_plan()` / `to_redo_plan()` で `RenamePlan` に変換し、前向きと同じ
+  `request_batch_rename` へ投入する（専用ジョブを増やさない）。前向きは投入時に
+  `plan.applicable()` から「全件成功すればこうなる」リストを `PendingBatchRename` として持ち、
+  完了時に**実際に改名できた対**（`TransferUndoInfo`）と突き合わせて成功分だけを確定する。
+  進捗ダイアログからキャンセルできる（#935）ため部分完了は通常に起こり得るが、その場合も
+  半分改名された状態をそのまま Ctrl+Z で戻せる。
 
 ## 可逆性の判定（`is_undoable`）
 
@@ -72,6 +80,7 @@ Application   JobManager (job_manager.rs)
 | 種別 | 可逆条件 |
 | --- | --- |
 | `Rename` / `Create` | `fs` がごみ箱能力を持つ（ローカル） |
+| `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ |
 | `Delete` | `trash_paths` が非空（捕捉成功）かつ `fs` がごみ箱能力を持つ |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
 | `Opaque` | 常に `false` |
@@ -110,6 +119,7 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | 可逆な単純操作 | `with_job_manager_recorded(record)` | `Forward(record)` | 成功で `record` をそのまま push |
 | copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
+| 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
 
 完了通知は `FileOperationController::handle_*`（`file_operation_controller.rs`）が受け、
 `UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。
@@ -185,6 +195,7 @@ FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」
 | 種別 | Undo が触る先 | Redo が触る元 |
 | --- | --- | --- |
 | `Rename` | `new_path` | `old_path` |
+| `BatchRename` | 全項目の `new_path` | 全項目の `old_path` |
 | `Create` | `created` | 親ディレクトリ／複製元（`CreateKind` 別） |
 | `Delete` | `trash_paths`（ごみ箱内） | 復元済み `paths` |
 | `Copy` / `Move` | 生成 `dest` 群 | `src` 群 |

@@ -10,6 +10,7 @@ impl FileOperationLogic {
             op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
             op::CREATE_FILE => crate::fl!("op-create-file"),
             op::RENAME => crate::fl!("toolbar-rename"),
+            op::BATCH_RENAME => crate::fl!("batch-rename-title"),
             op::CHANGE_ATTRIBUTES => crate::fl!("op-change-attributes"),
             op::DELETE_ITEMS => crate::fl!("toolbar-delete"),
             op::COPY_ITEMS => crate::fl!("toolbar-copy"),

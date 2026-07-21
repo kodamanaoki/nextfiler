@@ -136,6 +136,11 @@ pub const IDM_TAB_PREV: usize = 185;
 /// `Ctrl+PageDown`: 次のタブへ。
 pub const IDM_TAB_NEXT: usize = 186;
 
+/// 選択項目の一括リネームダイアログを開く（#935、親 #43）。単一/複数で分岐する
+/// [`IDM_EDIT_RENAME`]（`F2` / `R`）とは別に、メニュー・コマンドパレットから常に
+/// 一括リネームを開くための明示コマンド。
+pub const IDM_BATCH_RENAME: usize = 187;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {
@@ -198,6 +203,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_EDIT_MOVE),
             MenuNode::Item(IDM_EDIT_DELETE),
             MenuNode::Item(IDM_EDIT_RENAME),
+            MenuNode::Item(IDM_BATCH_RENAME),
             MenuNode::Separator,
             MenuNode::Item(IDM_EDIT_SELECT_ALL),
         ],

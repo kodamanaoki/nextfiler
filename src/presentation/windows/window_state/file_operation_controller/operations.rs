@@ -1,5 +1,6 @@
 use super::FileOperationController;
 use super::context::OperationContext;
+use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
@@ -305,6 +306,12 @@ impl FileOperationController {
 
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
         let items = Self::get_selected_items(state);
+        // 複数選択は一括リネームダイアログへ分岐する（#935）。単一選択は従来どおりの単一
+        // リネームで、将来のインラインリネーム（#899）もこの単一側に載る。
+        if items.len() > 1 {
+            Self::open_batch_rename(state, items, window);
+            return;
+        }
         if items.len() != 1 {
             LayoutController::restore_focus(state);
             return;
@@ -352,6 +359,102 @@ impl FileOperationController {
             });
         }
         LayoutController::restore_focus(state);
+    }
+
+    /// 一括リネーム（#935、親 #43）の入口。現在の選択を対象にダイアログを開く。
+    ///
+    /// 選択数で単一/一括を分岐する [`Self::handle_rename_path`]（`F2` / `R`）とは別に、
+    /// メニュー・コマンドパレット（`IDM_BATCH_RENAME`）から選択が 1 件でも一括ダイアログを
+    /// 開くための明示経路。
+    pub fn handle_batch_rename(state: &mut WindowState, window: HWND) {
+        let items = Self::get_selected_items(state);
+        Self::open_batch_rename(state, items, window);
+    }
+
+    /// 一括リネームダイアログを開き、実行が選ばれたらジョブを投入して Undo 履歴へ登録する。
+    ///
+    /// ダイアログ側で衝突がある間は実行できないため、戻り値のプランは実行可能な項目のみを
+    /// 含む。Undo は **1 バッチ = 1 操作**として、実行対象の逆操作リスト（#934 の
+    /// [`BatchRenameUndo`]）を `ForwardBatchRename` 文脈で登録し、完了時に実際に改名できた
+    /// 分だけを `undo_stack` へ積む。
+    fn open_batch_rename(state: &mut WindowState, items: Vec<(PathBuf, String)>, window: HWND) {
+        // 親ディレクトリ（`..`）を対象から外す。`..` の `FileItem` は **path が親ディレクトリ
+        // 自身**（`local_filesystem/query.rs` の合成）なので、これを通すとカレントの親フォルダー
+        // を改名できてしまう。チェックでは `..` を選べない（`select_all` / `toggle_selection` が
+        // 除外する）が、`get_selected_items` はチェック 0 件のときフォーカス行へフォールバック
+        // するため、`..` にフォーカスがあるとここへ到達する。この UI の対象は「カレント
+        // フォルダー内の選択ファイル」なので、入口で落とす。
+        let items: Vec<(PathBuf, String)> =
+            items.into_iter().filter(|(_, name)| name != "..").collect();
+        if items.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let ctx = OperationContext::from_state(state);
+        let active_fs = ctx.active_fs.clone();
+
+        let Some(plan) =
+            ctx.dialog_service
+                .show_batch_rename_dialog(window, items, active_fs.clone(), ctx.font)
+        else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        // 実行対象が無いプランでジョブを起こさない（`request_batch_rename` も同条件で
+        // `None` を返すが、Undo レコードを作らないためここで先に弾く）。
+        if !plan.has_applicable() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let undo = BatchRenameUndo {
+            entries: plan
+                .applicable()
+                .map(|e| RenamedEntry {
+                    old_path: e.old_path.clone(),
+                    old_name: e.old_name.clone(),
+                    new_path: e.new_path.clone(),
+                    new_name: e.new_name.clone(),
+                })
+                .collect(),
+        };
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-batch-rename"));
+        Self::submit_batch_rename(state, plan, undo, active_fs);
+        LayoutController::restore_focus(state);
+    }
+
+    /// 一括リネームを投入し、Undo 基盤へ `ForwardBatchRename` 文脈を登録する（#935）。
+    ///
+    /// `undo` は「全件成功すればこうなる」リスト。完了通知の実績（`TransferUndoInfo`）と
+    /// 突き合わせて成功分だけを記録するため、途中キャンセル・部分失敗でも半分改名された
+    /// 状態がそのまま Ctrl+Z で戻せる（成功時のみ記録にすると履歴に穴が空き、次の Undo が
+    /// 1 つ前の操作を取り消してしまう）。
+    pub(super) fn submit_batch_rename(
+        state: &mut WindowState,
+        plan: crate::application::batch_rename::RenamePlan,
+        undo: BatchRenameUndo,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        let label = state.ui.current_op_label.take();
+        let pending =
+            crate::presentation::windows::window_state::undo_controller::PendingBatchRename {
+                fs: active_fs.clone(),
+                undo,
+            };
+        let job_id = state
+            .services
+            .job_manager
+            .as_ref()
+            .and_then(|jm| jm.request_batch_rename(plan, active_fs));
+        if let Some(id) = job_id {
+            state.ui.processing_tasks_count += 1;
+            if let Some(label) = label {
+                state.ui.pending_op_labels.insert(id, label);
+            }
+            UndoController::register_forward_batch_rename(state, id, pending);
+            StatusUiController::update_status_bar(state);
+            Self::refresh_active_dialog_label(state);
+        }
     }
 
     /// アクティブペインを転送ソース FS として解決する（#657 レビュー）。

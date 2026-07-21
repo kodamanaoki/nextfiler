@@ -321,6 +321,53 @@ mod tests {
         mock_lv
     }
 
+    /// 複数件を選択状態にした MockListView を作る（#935 の一括リネーム導線テスト用）。
+    fn multi_selected_lv(
+        entries: &[(&str, &str)],
+    ) -> Box<crate::tests::mocks::ui_mock::MockListView> {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::components::specs::ListViewOperation;
+        let items = entries
+            .iter()
+            .map(|(name, path)| {
+                crate::domain::file_system::FileItem::new(
+                    name.to_string(),
+                    PathBuf::from(path),
+                    crate::domain::file_system::FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        {
+            let mut checked = mock_lv.checked_indices.lock().unwrap();
+            for i in 0..entries.len() {
+                checked.push(i as i32);
+            }
+        }
+        mock_lv
+    }
+
+    /// 全件が実行対象（`Ok`）の単純なプランを組む。
+    fn ok_plan(entries: &[(&str, &str)]) -> crate::application::batch_rename::RenamePlan {
+        use crate::application::batch_rename::{EntryStatus, RenamePlan, RenamePlanEntry};
+        RenamePlan {
+            entries: entries
+                .iter()
+                .map(|(old, new)| RenamePlanEntry {
+                    old_path: PathBuf::from(format!("C:\\{old}")),
+                    old_name: (*old).to_string(),
+                    new_name: (*new).to_string(),
+                    new_path: PathBuf::from(format!("C:\\{new}")),
+                    status: EntryStatus::Ok,
+                })
+                .collect(),
+        }
+    }
+
     fn setup_test_state() -> (WindowState, Arc<MockDialogService>, Arc<MockFileSystem>) {
         let dialog_service = Arc::new(MockDialogService::new());
         let file_system = Arc::new(MockFileSystem::new(vec![]));
@@ -519,6 +566,155 @@ mod tests {
         // Verify task started
         assert_eq!(state.ui.processing_tasks_count, 1);
         assert!(dialog_service.rename_results.lock().unwrap().is_empty());
+    }
+
+    // ─── #935 一括リネーム導線 ────────────────────────────────────────────────
+
+    /// 2 件以上を選択して名前変更（`F2` / `R` = `IDM_EDIT_RENAME`）を実行すると、単一
+    /// リネームダイアログではなく一括リネームダイアログへ分岐する。
+    #[test]
+    fn test_rename_with_multi_selection_opens_batch_dialog() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
+            ("a.txt", "C:\\a.txt"),
+            ("b.txt", "C:\\b.txt"),
+        ]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // 一括ダイアログはキャンセル（None）。単一リネームの結果は積まない。
+        dialog_service.push_batch_rename_result(None);
+
+        FileOperationController::handle_rename_path(&mut state, window);
+
+        // 一括ダイアログに選択 2 件がそのまま渡る。
+        let items = dialog_service.batch_rename_items.lock().unwrap().clone();
+        assert_eq!(
+            items,
+            vec![
+                (PathBuf::from("C:\\a.txt"), "a.txt".to_string()),
+                (PathBuf::from("C:\\b.txt"), "b.txt".to_string()),
+            ]
+        );
+        // 単一リネームダイアログは呼ばれない（結果キューが消費されていない）。
+        assert!(dialog_service.rename_results.lock().unwrap().is_empty());
+        // キャンセルなのでジョブは起きない。
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    /// 一括ダイアログで実行を選ぶとジョブが投入され、1 バッチ = 1 操作の Undo レコードが
+    /// 前向き文脈として登録される。
+    #[test]
+    fn test_batch_rename_submits_job_and_registers_undo() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
+            ("a.txt", "C:\\a.txt"),
+            ("b.txt", "C:\\b.txt"),
+        ]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        dialog_service
+            .push_batch_rename_result(Some(ok_plan(&[("a.txt", "x.txt"), ("b.txt", "y.txt")])));
+
+        FileOperationController::handle_batch_rename(&mut state, window);
+
+        assert_eq!(state.ui.processing_tasks_count, 1);
+        // 2 件分の逆操作を持つ ForwardBatchRename 文脈が 1 件だけ pending 登録される
+        // （実際に積まれるレコードは、完了時に実績と突き合わせて確定する）。
+        assert_eq!(state.ui.undo.pending.len(), 1);
+        let ctx = state.ui.undo.pending.values().next().unwrap();
+        match ctx {
+            crate::presentation::windows::window_state::undo_controller::JobHistoryContext::ForwardBatchRename(pb) => {
+                assert_eq!(pb.undo.len(), 2)
+            }
+            _ => panic!("ForwardBatchRename 文脈が登録されるべき"),
+        }
+    }
+
+    /// 一括ダイアログをキャンセルしたらジョブも Undo 記録も起きない。
+    #[test]
+    fn test_batch_rename_cancel_does_nothing() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[("a.txt", "C:\\a.txt")]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        dialog_service.push_batch_rename_result(None);
+
+        FileOperationController::handle_batch_rename(&mut state, window);
+
+        assert_eq!(state.ui.processing_tasks_count, 0);
+        assert!(state.ui.undo.pending.is_empty());
+    }
+
+    /// 親ディレクトリ（`..`）は一括リネームの対象にしない（レビュー指摘の blocking）。
+    ///
+    /// `..` の `FileItem` は path が親ディレクトリ自身なので、対象に混ざると親フォルダーを
+    /// 改名できてしまう。チェックでは選べないが、チェック 0 件時のフォーカス行フォールバック
+    /// で `get_selected_items` が返し得るため、入口で落とす必要がある。
+    #[test]
+    fn test_batch_rename_excludes_parent_dir_entry() {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::components::specs::ListViewOperation;
+
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // `..`（path = 親ディレクトリ）だけにフォーカスがあり、チェックは 0 件。
+        let items = vec![crate::domain::file_system::FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\parent"),
+            crate::domain::file_system::FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        // フォーカス行のみ（チェックは 0 件）。`get_focused_item_index` はこの値を返す。
+        mock_lv.selected_index.lock().unwrap().replace(0);
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        FileOperationController::handle_batch_rename(&mut state, window);
+
+        // `..` は除外されて対象が空になるため、ダイアログもジョブも起きない。
+        assert!(
+            dialog_service.batch_rename_items.lock().unwrap().is_empty(),
+            "`..` だけの選択で一括リネームダイアログを開いてはならない"
+        );
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    /// 選択が無ければダイアログ自体を開かない。
+    #[test]
+    fn test_batch_rename_without_selection_does_not_open_dialog() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        FileOperationController::handle_batch_rename(&mut state, window);
+
+        assert!(dialog_service.batch_rename_items.lock().unwrap().is_empty());
+        assert_eq!(state.ui.processing_tasks_count, 0);
     }
 
     #[test]

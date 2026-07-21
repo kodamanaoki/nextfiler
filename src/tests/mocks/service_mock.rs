@@ -79,6 +79,11 @@ pub struct MockDialogService {
         Mutex<VecDeque<crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice>>,
     >,
     pub registered_folder_results: Arc<Mutex<VecDeque<RegisteredFolderDialogResult>>>,
+    /// 一括リネームダイアログ（#935）の戻り値。`None` を積むとキャンセル相当。
+    pub batch_rename_results:
+        Arc<Mutex<VecDeque<Option<crate::application::batch_rename::RenamePlan>>>>,
+    /// 直近の一括リネームダイアログに渡された `(パス, 表示名)` 一覧（対象の検証用）。
+    pub batch_rename_items: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
 }
 
 impl MockDialogService {
@@ -91,7 +96,16 @@ impl MockDialogService {
             delete_confirm_names: Arc::new(Mutex::new(Vec::new())),
             overwrite_results: Arc::new(Mutex::new(VecDeque::new())),
             registered_folder_results: Arc::new(Mutex::new(VecDeque::new())),
+            batch_rename_results: Arc::new(Mutex::new(VecDeque::new())),
+            batch_rename_items: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn push_batch_rename_result(
+        &self,
+        result: Option<crate::application::batch_rename::RenamePlan>,
+    ) {
+        self.batch_rename_results.lock().unwrap().push_back(result);
     }
 
     pub fn push_registered_folder_result(&self, result: RegisteredFolderDialogResult) {
@@ -181,6 +195,21 @@ impl DialogService for MockDialogService {
         >,
     ) -> anyhow::Result<Option<String>> {
         Ok(self.rename_results.lock().unwrap().pop_front().flatten())
+    }
+
+    fn show_batch_rename_dialog(
+        &self,
+        _parent: HWND,
+        items: Vec<(std::path::PathBuf, String)>,
+        _fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::batch_rename::RenamePlan> {
+        *self.batch_rename_items.lock().unwrap() = items;
+        self.batch_rename_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
     }
 
     fn show_delete_confirm_dialog(
