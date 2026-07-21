@@ -1,7 +1,8 @@
-//! FTPS サーバー証明書の TOFU（Trust On First Use）検証と信頼済み証明書の永続化（#871）。
+//! TLS サーバー証明書の TOFU（Trust On First Use）検証と信頼済み証明書の永続化。
 //!
-//! FTPS（Explicit TLS）は公的 CA・社内 CA・自己署名と様々な証明書を提示する。公的 CA だけを
-//! 信頼するルート検証では自己署名・社内 CA サーバーに繋がらないため、SFTP のホスト鍵 TOFU
+//! FTPS（#871）と WebDAV over HTTPS（`davs://`、#870）は、公的 CA・社内 CA・自己署名と
+//! 様々な証明書を提示する。公的 CA だけを信頼するルート検証では自己署名・社内 CA のサーバー
+//! （NAS・セルフホストの Nextcloud/ownCloud 等）に繋がらないため、SFTP のホスト鍵 TOFU
 //! （[`crate::infrastructure::sftp_filesystem::host_key`]）と同思想で、サーバー証明書の
 //! フィンガープリント（SHA256 over DER）を初回に記録し以後は一致を要求する。
 //!
@@ -12,14 +13,25 @@
 //!   UI が明示的な警告のうえでのみ更新を許す（証明書更新でも改めて受理を求める）。
 //!
 //! フィンガープリント自体は秘匿情報ではないため平文 JSON で保存する（資格情報は別途 DPAPI
-//! 暗号化。[`crate::infrastructure::credential`] 参照）。本モジュールは rustls 型に依存せず
-//! **文字列のフィンガープリントのみ**を扱うため、ネットワーク・TLS なしに単体テストできる。
+//! 暗号化。[`crate::infrastructure::credential`] 参照）。信頼ストアはスキームごとに別ファイル
+//! （[`TrustedCertsStore::for_scheme`]）とし、FTPS と WebDAV の信頼を混同させない。
+//!
+//! # モジュール構成
+//!
+//! - [`TrustedCertsStore`] / [`CertStatus`] / [`fingerprint_of_der`] — rustls 非依存の判定・永続化。
+//!   ネットワーク・TLS なしに単体テストできる。
+//! - [`TofuCertVerifier`] / [`build_tofu_tls_config`] — 上記を rustls の
+//!   [`ServerCertVerifier`] へ接続する層。プロトコル（FTPS / HTTPS）を問わず共用する。
 
 use crate::domain::error::AppError;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// 記録済み証明書と提示証明書の照合結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +66,7 @@ pub fn fingerprint_of_der(der: &[u8]) -> String {
 /// `host:port` をキーに信頼済み証明書フィンガープリントを永続化するストア。
 ///
 /// スレッド横断で共有するため内部を [`Mutex`] で保護する。1 プロセス内で
-/// [`std::sync::Arc`] 共有し、TLS 検証（照合）と UI（TOFU 受理での更新）が使う。
+/// [`Arc`] 共有し、TLS 検証（照合）と UI（TOFU 受理での更新）が使う。
 /// [`crate::infrastructure::sftp_filesystem::host_key::KnownHostsStore`] の証明書版。
 #[derive(Debug)]
 pub struct TrustedCertsStore {
@@ -69,12 +81,16 @@ fn endpoint_key(host: &str, port: u16) -> String {
 }
 
 impl TrustedCertsStore {
-    /// 既定の保存先 `<data_dir>/nextfiler/ftp_trusted_certs.json` を使うストアを構築し、
-    /// 既存の内容をロードする。
-    pub fn new() -> Self {
+    /// スキーム専用の保存先 `<data_dir>/nextfiler/<scheme>_trusted_certs.json` を使うストアを
+    /// 構築し、既存の内容をロードする。
+    ///
+    /// スキームごとに分けるのは、FTPS と WebDAV(HTTPS) で同一ホストでも別サービス・別証明書で
+    /// あり得るため（信頼を混同させない）。`scheme="ftp"` のとき従来の
+    /// `ftp_trusted_certs.json` と一致するので、既存の信頼記録をそのまま引き継げる。
+    pub fn for_scheme(scheme: &str) -> Self {
         let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("nextfiler");
-        path.push("ftp_trusted_certs.json");
+        path.push(format!("{scheme}_trusted_certs.json"));
         Self::with_path(path)
     }
 
@@ -94,7 +110,7 @@ impl TrustedCertsStore {
         match std::fs::read_to_string(path) {
             Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
             Err(e) => {
-                log::warn!("Failed to read ftp_trusted_certs {:?}: {}", path, e);
+                log::warn!("Failed to read trusted certs store {:?}: {}", path, e);
                 BTreeMap::new()
             }
         }
@@ -152,10 +168,134 @@ impl TrustedCertsStore {
     }
 }
 
-impl Default for TrustedCertsStore {
-    fn default() -> Self {
-        Self::new()
+// ─── rustls 連携（TOFU 検証器）────────────────────────────────────────────
+
+/// 証明書検証ポリシー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertMode {
+    /// 記録済みかつ一致する証明書のみ受理する（通常接続）。
+    Strict,
+    /// どの証明書も受理し、提示証明書と評価結果を捕捉するだけにする（TOFU プローブ）。
+    CaptureOnly,
+}
+
+/// ring を crypto backend にした CryptoProvider を返す（TLS 署名検証に使う）。
+///
+/// reqwest を `rustls-no-provider` 構成にしている都合でプロセス既定が未設定になり得るため、
+/// プロセス既定に依存せず明示的に構築する。
+fn ring_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// 指紋 TOFU でサーバー証明書を検証する rustls の [`ServerCertVerifier`]。
+///
+/// 公的 CA チェーンやホスト名は検証せず（TOFU がそれを置き換える）、リーフ証明書の SHA256
+/// 指紋を [`TrustedCertsStore`] と照合する。ハンドシェイク署名（サーバーが秘密鍵を保持する
+/// 証明）は crypto provider の既定アルゴリズムで検証し、なりすましを防ぐ。
+#[derive(Debug)]
+pub struct TofuCertVerifier {
+    store: Arc<TrustedCertsStore>,
+    host: String,
+    port: u16,
+    mode: CertMode,
+    /// 検証中に捕捉した提示証明書と評価結果（接続後に呼び出し側が参照する）。
+    captured: Arc<Mutex<Option<CapturedCert>>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for TofuCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let fingerprint = fingerprint_of_der(end_entity.as_ref());
+        let status = self.store.evaluate(&self.host, self.port, &fingerprint);
+        *self.captured.lock().unwrap() = Some(CapturedCert {
+            fingerprint,
+            status: status.clone(),
+        });
+        match self.mode {
+            // TOFU プローブはどの証明書も受理して指紋を捕捉するだけ。
+            CertMode::CaptureOnly => Ok(ServerCertVerified::assertion()),
+            CertMode::Strict => match status {
+                CertStatus::Match => Ok(ServerCertVerified::assertion()),
+                CertStatus::New => Err(rustls::Error::General(
+                    "unknown server certificate (not yet trusted)".to_string(),
+                )),
+                CertStatus::Mismatch { .. } => Err(rustls::Error::General(
+                    "server certificate mismatch (possible man-in-the-middle)".to_string(),
+                )),
+            },
+        }
     }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// 指紋 TOFU 検証器を組み込んだ rustls [`ClientConfig`] を構築する。
+///
+/// 戻り値の 2 番目は、ハンドシェイク中に捕捉した提示証明書を受け取るための共有セル。
+/// 接続後に参照して TOFU ダイアログの提示内容（指紋・照合結果）に使う
+/// （[`CertMode::CaptureOnly`] のプローブでは必ず埋まる）。
+pub fn build_tofu_tls_config(
+    store: Arc<TrustedCertsStore>,
+    host: &str,
+    port: u16,
+    mode: CertMode,
+) -> (Arc<ClientConfig>, Arc<Mutex<Option<CapturedCert>>>) {
+    let captured = Arc::new(Mutex::new(None));
+    let provider = ring_provider();
+    let verifier = Arc::new(TofuCertVerifier {
+        store,
+        host: host.to_string(),
+        port,
+        mode,
+        captured: captured.clone(),
+        provider: provider.clone(),
+    });
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports safe default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    (Arc::new(config), captured)
 }
 
 #[cfg(test)]
@@ -164,7 +304,7 @@ mod tests {
 
     fn temp_store() -> (tempfile::TempDir, TrustedCertsStore) {
         let dir = tempfile::tempdir().unwrap();
-        let store = TrustedCertsStore::with_path(dir.path().join("ftp_trusted_certs.json"));
+        let store = TrustedCertsStore::with_path(dir.path().join("trusted_certs.json"));
         (dir, store)
     }
 
@@ -230,7 +370,7 @@ mod tests {
     #[test]
     fn test_persistence_across_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ftp_trusted_certs.json");
+        let path = dir.path().join("trusted_certs.json");
         {
             let store = TrustedCertsStore::with_path(path.clone());
             store.insert("host", 21, "SHA256:PERSISTED").unwrap();
@@ -259,5 +399,48 @@ mod tests {
         assert_eq!(store.evaluate("host", 21, "SHA256:ABC"), CertStatus::New);
         // 存在しないサーバーの削除は何もしない（エラーにしない）。
         store.remove("host", 21).unwrap();
+    }
+
+    #[test]
+    fn test_for_scheme_uses_separate_files_per_scheme() {
+        // FTPS と WebDAV(HTTPS) で信頼ストアを分離する（同一ホストでも別サービス）。
+        let ftp = TrustedCertsStore::for_scheme("ftp");
+        let webdav = TrustedCertsStore::for_scheme("webdav");
+        assert_ne!(ftp.file_path, webdav.file_path);
+        assert!(
+            ftp.file_path.ends_with("ftp_trusted_certs.json"),
+            "既存 FTP 信頼記録を引き継ぐため従来のファイル名を保つ: {:?}",
+            ftp.file_path
+        );
+        assert!(webdav.file_path.ends_with("webdav_trusted_certs.json"));
+    }
+
+    #[test]
+    fn test_build_tofu_tls_config_constructs() {
+        // build_tofu_tls_config が期待する「ring provider が安全既定バージョンを持つ」不変条件。
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(TrustedCertsStore::with_path(
+            dir.path().join("trusted_certs.json"),
+        ));
+        let (_config, captured) =
+            build_tofu_tls_config(store, "example.com", 443, CertMode::CaptureOnly);
+        // ハンドシェイク前は未捕捉。
+        assert!(captured.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_tofu_verifier_supports_signature_schemes() {
+        let dir = tempfile::tempdir().unwrap();
+        let verifier = TofuCertVerifier {
+            store: Arc::new(TrustedCertsStore::with_path(
+                dir.path().join("trusted_certs.json"),
+            )),
+            host: "h".to_string(),
+            port: 443,
+            mode: CertMode::CaptureOnly,
+            captured: Arc::new(Mutex::new(None)),
+            provider: ring_provider(),
+        };
+        assert!(!verifier.supported_verify_schemes().is_empty());
     }
 }

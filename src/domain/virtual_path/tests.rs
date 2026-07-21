@@ -2838,3 +2838,214 @@ fn test_ftp_partial_eq_distinguishes_secure_and_endpoint() {
     );
     assert_ne!(sample_ftp("/pub", false), sample_ftp("/pub/x", false));
 }
+
+// ─── WebDAV（#870）────────────────────────────────────────────────────────
+
+/// `davs://alice@cloud.example.com:443{path}` 相当のサンプルを作る。
+fn sample_webdav(path: &str, secure: bool) -> VirtualPath {
+    VirtualPath::WebDav {
+        host: "cloud.example.com".to_string(),
+        port: if secure { 443 } else { 80 },
+        user: "alice".to_string(),
+        path: path.to_string(),
+        secure,
+    }
+}
+
+#[test]
+fn test_webdav_canonical_url_round_trip_plain() {
+    let vp = sample_webdav("/dav/files", false);
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "webdav://alice@cloud.example.com:80/dav/files");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_davs_canonical_url_round_trip_secure() {
+    let vp = sample_webdav("/dav/files", true);
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "davs://alice@cloud.example.com:443/dav/files");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_webdav_round_trip_root() {
+    let vp = sample_webdav("/", true);
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "davs://alice@cloud.example.com:443/");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_webdav_round_trip_no_user() {
+    // user@ 省略時は空ユーザー。canonical でも `@` を出さず round-trip する。
+    let vp = VirtualPath::WebDav {
+        host: "nas.local".to_string(),
+        port: 5006,
+        user: String::new(),
+        path: "/dav".to_string(),
+        secure: true,
+    };
+    let canonical = vp.to_canonical_url();
+    assert_eq!(canonical, "davs://nas.local:5006/dav");
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_webdav_round_trip_nextcloud_base_path_and_multibyte() {
+    // Nextcloud の深いベースパス（/remote.php/dav/files/USER）もそのまま保持する。
+    let vp = VirtualPath::WebDav {
+        host: "cloud.example.com".to_string(),
+        port: 443,
+        user: "alice".to_string(),
+        path: "/remote.php/dav/files/alice/My Docs/資料".to_string(),
+        secure: true,
+    };
+    let canonical = vp.to_canonical_url();
+    assert_eq!(
+        canonical,
+        "davs://alice@cloud.example.com:443/remote.php/dav/files/alice/My%20Docs/%E8%B3%87%E6%96%99"
+    );
+    assert_eq!(VirtualPath::from_string(&canonical), vp);
+}
+
+#[test]
+fn test_webdav_parse_default_port_when_omitted() {
+    // :port 省略時は davs=443 / webdav=80（HTTPS / HTTP の既定）。
+    assert_eq!(
+        VirtualPath::from_string("davs://alice@cloud.example.com/dav/files"),
+        sample_webdav("/dav/files", true)
+    );
+    assert_eq!(
+        VirtualPath::from_string("webdav://alice@cloud.example.com/dav/files"),
+        sample_webdav("/dav/files", false)
+    );
+}
+
+#[test]
+fn test_webdav_parse_no_path_is_root() {
+    assert_eq!(
+        VirtualPath::from_string("davs://alice@cloud.example.com:443"),
+        sample_webdav("/", true)
+    );
+}
+
+#[test]
+fn test_webdav_parent_join_file_name() {
+    let vp = sample_webdav("/dav/files", true);
+    assert_eq!(
+        vp.expect_parent("webdav parent"),
+        sample_webdav("/dav", true)
+    );
+    assert_eq!(
+        sample_webdav("/dav", true).expect_parent("webdav parent2"),
+        sample_webdav("/", true)
+    );
+    assert_eq!(sample_webdav("/", true).parent(), None);
+    assert_eq!(
+        sample_webdav("/dav", true).join("files"),
+        sample_webdav("/dav/files", true)
+    );
+    assert_eq!(
+        sample_webdav("/dav/files", true).file_name().as_deref(),
+        Some("files")
+    );
+    // ルート `/` の表示名はホスト名。
+    assert_eq!(
+        sample_webdav("/", true).file_name().as_deref(),
+        Some("cloud.example.com")
+    );
+}
+
+#[test]
+fn test_webdav_normalize_resolves_dot_dot() {
+    let vp = sample_webdav("/dav/a/../b/./c", true);
+    assert_eq!(vp.normalize(), sample_webdav("/dav/b/c", true));
+}
+
+#[test]
+fn test_webdav_predicates_and_boundary() {
+    let vp = sample_webdav("/dav", true);
+    assert!(vp.is_webdav());
+    assert!(!vp.is_ftp());
+    assert!(!vp.is_sftp());
+    assert!(!vp.is_cloud());
+    assert!(!vp.is_id_based());
+    assert_eq!(vp.service_type(), None);
+    assert_eq!(vp.as_physical_path(), None);
+    // FS 操作・転送境界にはサーバー上の絶対パスを渡す。
+    assert_eq!(vp.to_fs_path(), PathBuf::from("/dav"));
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/dav"));
+}
+
+#[test]
+fn test_webdav_partial_eq_distinguishes_secure_and_endpoint() {
+    // secure（webdav vs davs）違いは別パス（別エンドポイント）。既定ポートも異なる。
+    assert_ne!(sample_webdav("/dav", false), sample_webdav("/dav", true));
+    // port 違いも別パス。
+    assert_ne!(
+        sample_webdav("/dav", true),
+        VirtualPath::WebDav {
+            host: "cloud.example.com".to_string(),
+            port: 8443,
+            user: "alice".to_string(),
+            path: "/dav".to_string(),
+            secure: true,
+        }
+    );
+    assert_ne!(sample_webdav("/dav", true), sample_webdav("/dav/x", true));
+    // 他プロトコルとは同一パスでも等しくない。
+    assert_ne!(
+        sample_webdav("/dav", true),
+        VirtualPath::Ftp {
+            host: "cloud.example.com".to_string(),
+            port: 443,
+            user: "alice".to_string(),
+            path: "/dav".to_string(),
+            secure: true,
+        }
+    );
+}
+
+#[test]
+fn test_webdav_address_bar_path_is_human_readable() {
+    // アドレスバーはデコード済みの人間可読 URL を表示し、Enter で同じパスへ復元できる。
+    let vp = VirtualPath::WebDav {
+        host: "cloud.example.com".to_string(),
+        port: 443,
+        user: "alice".to_string(),
+        path: "/dav/My Docs".to_string(),
+        secure: true,
+    };
+    assert_eq!(
+        vp.address_bar_path(),
+        "davs://alice@cloud.example.com:443/dav/My Docs"
+    );
+}
+
+#[test]
+fn test_webdav_fs_boundary_differs_from_to_path_buf() {
+    // 回帰防止（#870 GUI 検証で発覚）: 接続型（sftp/ftp/webdav）は
+    // `to_path_buf()` が**正規 URL**、`fs_boundary_path()` が**サーバー上の絶対パス**を返す。
+    //
+    // FS 操作へ渡すのは後者でなければならない。前者を渡すと WebDAV では
+    // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する
+    // （実サーバーのログで確認済み）。両者が同一だと取り違えても顕在化しないため、
+    // **異なること**をここで固定する。
+    let vp = sample_webdav("/dav/docs", true);
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/dav/docs"));
+    assert_eq!(
+        vp.to_path_buf(),
+        PathBuf::from("davs://alice@cloud.example.com:443/dav/docs")
+    );
+    assert_ne!(
+        vp.fs_boundary_path(),
+        vp.to_path_buf(),
+        "FS 境界のパスと表示用の正規 URL は別物である必要がある"
+    );
+
+    // FTP / SFTP も同じ性質（同じ取り違えが起こり得る）。
+    let ftp = sample_ftp("/pub", false);
+    assert_eq!(ftp.fs_boundary_path(), PathBuf::from("/pub"));
+    assert_ne!(ftp.fs_boundary_path(), ftp.to_path_buf());
+}

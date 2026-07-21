@@ -198,9 +198,14 @@ impl FileOperationController {
     pub fn handle_create_dir(state: &mut WindowState, window: HWND) {
         let ctx = OperationContext::from_state(state);
         let active_idx = state.ui.pane_manager.active_pane_index;
+        // FS へ渡すのは「FS 境界のパス」（#778 の `fs_boundary_path`）。`to_path_buf()` は
+        // 接続型（sftp/ftp/webdav）で**正規 URL**を返すため、そのまま渡すと
+        // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する。
+        // URL/ID ベースのクラウドに対しては `fs_boundary_path()` が `to_path_buf()` へ
+        // 委譲するので、挙動は変わらない。
         let current_path = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
-            .to_path_buf();
+            .fs_boundary_path();
         let title = crate::fl!("toolbar-mkdir");
 
         if let Some(new_name) = ctx
@@ -235,7 +240,8 @@ impl FileOperationController {
 
     pub fn handle_create_file(state: &mut WindowState, active_idx: usize) {
         let pane = &state.ui.pane_manager.panes[active_idx];
-        let current_path = pane.get_current_path().to_path_buf();
+        // FS 境界のパスを渡す（接続型で正規 URL になるのを避ける。`handle_create_dir` 参照）。
+        let current_path = pane.get_current_path().fs_boundary_path();
         let active_fs = pane.get_current_fs();
         // 一意名を投入前に解決し、生成パスを確定させる（Undo が生成物を特定できるようにする。#541）。
         // フラットID系クラウド(Box/GD)は `exists` が既存同名を検知できず 409 になるため、能力に応じて
@@ -1311,9 +1317,10 @@ impl FileOperationController {
             // 複製先は「いま開いているフォルダー」。GD のフラット ID パス
             // (`gdrive://{id}`) では `src.parent()` が複製先を導けないため、
             // 現在ディレクトリを明示的に渡す。
+            // 複製先も FS 境界のパスで渡す（接続型で正規 URL になるのを避ける）。
             let dest_dir = state.ui.pane_manager.panes[active_idx]
                 .get_current_path()
-                .to_path_buf();
+                .fs_boundary_path();
             Self::handle_duplicate_path(state, path, name, dest_dir, window);
         } else {
             LayoutController::restore_focus(state);
@@ -1395,9 +1402,13 @@ impl FileOperationController {
         }
 
         let active_idx = state.ui.pane_manager.active_pane_index;
+        // 作成・複製系と同じく FS 境界のパスを渡す（`handle_create_dir` 参照）。現状は直後の
+        // `as_compressible()` ガードで接続型 FS がここへ到達しないため実害は無いが、将来
+        // 圧縮能力を持つ接続型 FS が現れたときに同じ取り違えが再発しないよう揃えておく
+        // （ローカルは `Physical` なので `to_path_buf()` と同値・挙動は変わらない）。
         let current_path = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
-            .to_path_buf();
+            .fs_boundary_path();
         let ctx = OperationContext::from_state(state);
 
         // アクティブ FS が圧縮能力を持たない（クラウド等）場合は、アーカイブ名入力ダイアログを

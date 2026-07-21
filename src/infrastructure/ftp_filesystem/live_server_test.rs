@@ -9,7 +9,7 @@
 
 use crate::domain::credential::Credential;
 use crate::domain::file_system::collect_directory;
-use crate::infrastructure::ftp_filesystem::cert_trust::TrustedCertsStore;
+use crate::infrastructure::cert_tofu::TrustedCertsStore;
 use crate::infrastructure::ftp_filesystem::connections::FtpConnections;
 use crate::infrastructure::ftp_filesystem::repository::FtpConnectionRepository;
 use std::path::Path;
@@ -105,7 +105,7 @@ fn live_ftps_tofu_probe_trust_and_list() {
     let again = h.probe_cert(HOST, PORT).expect("probe cert again");
     assert_eq!(
         again.status,
-        crate::infrastructure::ftp_filesystem::cert_trust::CertStatus::Match,
+        crate::infrastructure::cert_tofu::CertStatus::Match,
         "second probe should match the trusted cert"
     );
 }

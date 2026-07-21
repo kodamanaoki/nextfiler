@@ -113,6 +113,7 @@ cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧
 cmd-sftp-connect = SFTP 接続
 cmd-ftp-connect = FTP 接続
+cmd-webdav-connect = WebDAV 接続
 cmd-m365-login = Microsoft 365 にログイン
 cmd-m365-logout = Microsoft 365 からログアウト
 cmd-onedrive-login = OneDrive にログイン
@@ -408,6 +409,35 @@ sftp-tofu-mismatch = 警告: ホスト '{ $host }' の鍵が変更されてい�
     新しい鍵を信頼して続行しますか？
 sftp-connect-error-title = SFTP 接続エラー
 sftp-connect-error-failed = 接続に失敗しました: { $message }
+
+# WebDAV 接続ダイアログ
+webdav-connect-dialog-title = WebDAV サーバーへ接続
+webdav-connect-dialog-host = ホスト:
+webdav-connect-dialog-port = ポート:
+webdav-connect-dialog-path = ベースパス:
+webdav-connect-dialog-user = ユーザー名:
+webdav-connect-dialog-password = パスワード:
+webdav-connect-dialog-anonymous = 認証なしで接続する
+webdav-connect-dialog-use-tls = HTTPS を使う (推奨)
+webdav-connect-dialog-plain-warning = ⚠ 平文 HTTP は暗号化されません
+webdav-connect-dialog-save-credentials = 資格情報を保存する
+webdav-connect-dialog-connect = 接続
+webdav-connect-dialog-error-empty-host = ホスト名を入力してください
+webdav-connect-dialog-error-invalid-port = 有効なポート番号 (1-65535) を入力してください
+webdav-connect-dialog-error-empty-user = ユーザー名を入力してください (または「認証なしで接続する」を選んでください)
+webdav-connect-dialog-error-empty-password = パスワードを入力してください
+menu-webdav-connect = WebDAV サーバーへ接続(&W)...
+webdav-tofu-title = WebDAV サーバー証明書の確認
+webdav-tofu-unknown-cert = サーバー '{ $host }' の証明書を検証できません (未登録)。
+    証明書のフィンガープリント: { $fingerprint }
+    この証明書を信頼して接続を続けますか?
+webdav-tofu-mismatch = 警告: サーバー '{ $host }' の証明書が変更されています!
+    中間者攻撃の可能性があります。
+    記録済み: { $stored }
+    提示された: { $fingerprint }
+    新しい証明書を信頼して接続を続けますか?
+webdav-connect-error-title = WebDAV 接続エラー
+webdav-connect-error-failed = 接続に失敗しました: { $message }
 
 # FTP / FTPS 接続ダイアログ
 ftp-connect-dialog-title = FTP サーバーへ接続

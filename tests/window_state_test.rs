@@ -195,6 +195,7 @@ fn test_close_last_tab_dual_pane_left() {
         std::sync::Arc::new(nextfiler::application::auth_services::AuthServices::new()),
         std::sync::Arc::new(nextfiler::infrastructure::sftp_filesystem::SftpConnections::new()),
         std::sync::Arc::new(nextfiler::infrastructure::ftp_filesystem::FtpConnections::new()),
+        std::sync::Arc::new(nextfiler::infrastructure::webdav_filesystem::WebDavConnections::new()),
         factory.clone_box(),
         providers.clone(),
     );
@@ -237,6 +238,7 @@ fn test_close_last_tab_dual_pane_right() {
         std::sync::Arc::new(nextfiler::application::auth_services::AuthServices::new()),
         std::sync::Arc::new(nextfiler::infrastructure::sftp_filesystem::SftpConnections::new()),
         std::sync::Arc::new(nextfiler::infrastructure::ftp_filesystem::FtpConnections::new()),
+        std::sync::Arc::new(nextfiler::infrastructure::webdav_filesystem::WebDavConnections::new()),
         factory.clone_box(),
         providers.clone(),
     );

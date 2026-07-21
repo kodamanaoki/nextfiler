@@ -144,8 +144,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                     None => load_stock_icon_copy(SIID_MYNETWORK),
                 }
             }
-            // SFTP / FTP はリモートサーバーを表すネットワークのストックアイコン
-            VirtualPath::Sftp { .. } | VirtualPath::Ftp { .. } => {
+            // SFTP / FTP / WebDAV はリモートサーバーを表すネットワークのストックアイコン
+            VirtualPath::Sftp { .. } | VirtualPath::Ftp { .. } | VirtualPath::WebDav { .. } => {
                 load_stock_icon_copy(SIID_MYNETWORK)
             }
             // 検索結果タブは検索のストックアイコン（虫めがね）

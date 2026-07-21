@@ -175,6 +175,33 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("{}://{}@{}:{}{}", scheme, user, host, port, encoded_path)
                 }
             }
+            Self::WebDav {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // FTP と同じくセグメントをパーセントエンコードする。scheme は secure で分岐
+                // （HTTPS が `davs`、平文 HTTP が `webdav`）。
+                let encoded_path = path
+                    .split('/')
+                    .map(|seg| {
+                        if seg.is_empty() {
+                            String::new()
+                        } else {
+                            encode_segment(seg)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let scheme = if *secure { "davs" } else { "webdav" };
+                if user.is_empty() {
+                    format!("{}://{}:{}{}", scheme, host, port, encoded_path)
+                } else {
+                    format!("{}://{}@{}:{}{}", scheme, user, host, port, encoded_path)
+                }
+            }
             Self::Search { base, query } => {
                 // 未指定のフィルタはキーごと省く。条件が term だけなら #482 当時の
                 // URL と一字一句同じになり、保存済みの search:// がそのまま通る。
@@ -319,6 +346,21 @@ impl VirtualPathDisplay for VirtualPath {
                 secure,
             } => {
                 let scheme = if *secure { "ftps" } else { "ftp" };
+                if user.is_empty() {
+                    format!("{}://{}:{}{}", scheme, host, port, path)
+                } else {
+                    format!("{}://{}@{}:{}{}", scheme, user, host, port, path)
+                }
+            }
+            // WebDAV も path はデコード済みのため人間可読の URL をそのまま表示する。
+            Self::WebDav {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                let scheme = if *secure { "davs" } else { "webdav" };
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, path)
                 } else {

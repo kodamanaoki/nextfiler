@@ -27,7 +27,7 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 │   │            └─ Yes → ② GraphFileSystem<P> + trait GraphProvider
 │   │                      （例: OneDrive / SharePoint）
 │   │        ※ WebDAV（PROPFIND/XML マルチステータス）は HTTP だが REST-JSON/cursor と
-│   │           構造が異なる。§4 の判断メモを参照。
+│   │           構造が異なり ①② に乗らない → FileSystem を直接実装（§4 の写像を参照）。
 │   └─ No ── ステートフルな接続型プロトコル（セッション確立・接続維持・再接続が要る）か？
 │            └─ Yes → ③ ConnectionFileSystem<P> + trait ConnectionProvider
 │                      （例: SFTP / FTP・FTPS）
@@ -192,12 +192,36 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 サーバー（自己署名含む）へ TOFU で接続できることを優先した。非 UTF-8 ファイル名・アクティブモード
 （PORT）・FXP・REST レジュームは初回スコープ外（必要時に別 Issue）。
 
-### WebDAV（#870）の判断メモ
+### WebDAV（#870）の写像
 
-WebDAV は **HTTP** のため ③ の接続型基盤には自然には乗らない。一方で `PROPFIND` +
-XML マルチステータスは、REST-JSON / cursor 前提の `CloudProvider::list_page` とも構造がズレる。
-既存 reqwest 基盤に薄い WebDAV 用 provider を足すか、`FileSystem` を直接実装するかは
-#870 の設計時に判断する（本基盤③には乗せない想定）。
+実装済み（`infrastructure/webdav_filesystem/`）。**3 基盤のいずれにも乗せず `FileSystem` /
+`WritableFileSystem` を直接実装**した。理由は 2 つ:
+
+- ③ の接続型基盤は「非 HTTP のステートフル接続を同期クレートで喋る」前提（**tokio 非依存**が
+  設計原則）で、HTTP の WebDAV を乗せると provider 経由で tokio を持ち込むことになる。
+- ① の `CloudProvider` は「OAuth + REST-JSON + cursor ページング」前提で、`PROPFIND` の
+  XML マルチステータス／パスベース操作とは構造が合わない。
+
+非同期 reqwest は `block_on_async` で同期契約へ橋渡しする（① と同じ async→sync 方式）。
+HTTP 接続の再利用は reqwest の内部プールが担うため、接続プール層は持たない。
+
+| 要素 | 実装 |
+|------|----------|
+| クレート | 既存の `reqwest`（rustls）+ `quick-xml`（PROPFIND 解析）。WebDAV 高水準クレートは使わない（証明書 TOFU 用のカスタム `ClientConfig` 適用とストリーミング制御の自由度を優先） |
+| 接続単位 | `WebDavClient`（オリジン + Basic 認証ヘッダー）。エンドポイント同一性は **(scheme, host, port)**（`webdav://` と `davs://` は別） |
+| 認証 | Basic のみ（`Credential::UsernamePassword`）。資格情報なしなら `Authorization` を送らない（匿名）。**Digest は初回スコープ外**（既定の `davs://` は TLS 上のため Basic で保護される） |
+| TLS | `davs://` はサーバー証明書を**指紋 TOFU**（`infrastructure::cert_tofu`、FTPS と共用）で検証。`use_preconfigured_tls` で rustls の `ClientConfig` を差し込む |
+| `list_directory` / `get_item` | `PROPFIND`（Depth:1 / Depth:0）。名前空間接頭辞は無視しローカル名で判定、**2xx の propstat のプロパティだけ**採用（404 側の空値で潰さない）。表示名は `displayname` ではなく href から導く（パスの一貫性を優先） |
+| `open_read` | `GET` を共通の `spawn_streaming_download`（クラウドと同じヘルパー）でストリーミング |
+| `open_write` | `PUT`。素の WebDAV にチャンクアップロードセッションは無い（Nextcloud 固有拡張はスコープ外）ため 1 回の `PUT` で送るが、有界チャンネル + `Body::wrap_stream` で**全体をメモリに載せない**。`size_hint` 既知なら `Content-Length` を明示（chunked 非対応サーバー対策）。`flush` でサーバー応答を検査（FTP のライターと同じ契約） |
+| `create_dir` / `create_file` / `rename` | `MKCOL` / 空ボディの `PUT` / `MOVE`（同一ディレクトリ内） |
+| `delete_one` | `DELETE`。コレクションは RFC 4918 §9.6 によりサーバー側で再帰削除される |
+| `copy_one` / native | **`COPY` / `MOVE` の双方をサーバーサイドで実装**し `supports_native_transfer = true` で opt-in。同一サーバー内のコピー・移動が download+upload なしに完結する（FTP が `false` だった点と対照的） |
+| リダイレクト | 自動追従を**無効化**（reqwest 既定はメソッドを GET へ落とし `PROPFIND` が壊れる）。末尾 `/` を補って 1 回だけ再試行する |
+| タイムアウト | リクエスト全体の上限は置かない（大きな転送を打ち切らないため）。`connect_timeout` と `read_timeout`（無通信時間）のみ |
+
+ロック（`LOCK`/`UNLOCK`）・版管理（DeltaV）・Nextcloud 固有拡張（共有 API・チャンクアップロード）・
+サーバー側変更監視は初回スコープ外（必要時に別 Issue）。
 
 ---
 

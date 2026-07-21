@@ -68,7 +68,7 @@ anyhow = "1.0.102"
 simplelog = "0.12.2"
 time = { version = "0.3.47", features = ["macros", "local-offset", "formatting"] }
 thiserror = "2.0.18"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "multipart"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "multipart", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 url = "2.5"
 urlencoding = "2.1"
@@ -105,6 +105,15 @@ russh-sftp = "2.3.0"
 suppaftp = { version = "10.0.1", default-features = false, features = [
     "rustls-ring",
 ] }
+# WebDAV（#870）。PROPFIND のマルチステータス XML 解析に使う。WebDAV 本体（HTTP メソッド・
+# 認証・TLS）は既存の reqwest + rustls スタック上に自前実装するため、XML パーサーだけを足す
+# （`reqwest_dav` 等の高水準クレートは、証明書 TOFU 用のカスタム ClientConfig 適用と
+# ストリーミング制御の自由度を損なうため採らない）。
+quick-xml = "0.38"
+# WebDAV のアップロードを真にストリーミングするため、`reqwest::Body::wrap_stream` へ渡す
+# `Stream` を自前実装する（同期 `Write` → 有界チャンネル → 非同期ボディ）。reqwest の
+# `stream` feature が既に依存しているため、実質的な追加コストは無い。
+futures-core = "0.3"
 
 [features]
 file-viewer = []

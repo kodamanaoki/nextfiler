@@ -3,7 +3,7 @@
 //!
 //! `ftp://`（平文）と `ftps://`（Explicit TLS）を単一プロバイダーで扱い、TLS 昇格の要否は
 //! 接続プロファイルの `scheme`（`"ftp"` / `"ftps"`）で判定する。FTPS の証明書は指紋 TOFU
-//! （[`super::cert_trust`]）で検証する。suppaftp は同期のため tokio ランタイムは挟まない。
+//! （[`crate::infrastructure::cert_tofu`]）で検証する。suppaftp は同期のため tokio ランタイムは挟まない。
 //!
 //! # ネイティブ転送を opt-in しない理由
 //!
@@ -20,9 +20,9 @@ use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
-use crate::infrastructure::ftp_filesystem::cert_trust::{CapturedCert, TrustedCertsStore};
+use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, TrustedCertsStore};
 use crate::infrastructure::ftp_filesystem::session::{
-    CertMode, FtpSession, establish, map_ftp_error, probe_cert,
+    FtpSession, establish, map_ftp_error, probe_cert,
 };
 use crate::infrastructure::ftp_filesystem::transfer::{FtpReader, FtpWriter};
 use std::io::{Read, Write};

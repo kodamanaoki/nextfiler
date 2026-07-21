@@ -113,6 +113,7 @@ cmd-smb-connect = SMB Connect
 cmd-smb-connections = SMB Connections
 cmd-sftp-connect = SFTP Connect
 cmd-ftp-connect = FTP Connect
+cmd-webdav-connect = WebDAV Connect
 cmd-m365-login = Sign in to Microsoft 365
 cmd-m365-logout = Sign out of Microsoft 365
 cmd-onedrive-login = Sign in to OneDrive
@@ -408,6 +409,35 @@ sftp-tofu-mismatch = WARNING: The host key for '{ $host }' has changed!
     Do you want to trust the new key and continue?
 sftp-connect-error-title = SFTP Connection Error
 sftp-connect-error-failed = Failed to connect: { $message }
+
+# WebDAV Connect Dialog
+webdav-connect-dialog-title = Connect to WebDAV Server
+webdav-connect-dialog-host = Host:
+webdav-connect-dialog-port = Port:
+webdav-connect-dialog-path = Base path:
+webdav-connect-dialog-user = Username:
+webdav-connect-dialog-password = Password:
+webdav-connect-dialog-anonymous = Connect without credentials
+webdav-connect-dialog-use-tls = Use HTTPS (recommended)
+webdav-connect-dialog-plain-warning = ⚠ Plain HTTP is not encrypted
+webdav-connect-dialog-save-credentials = Save credentials
+webdav-connect-dialog-connect = Connect
+webdav-connect-dialog-error-empty-host = Please enter a host name
+webdav-connect-dialog-error-invalid-port = Please enter a valid port number (1-65535)
+webdav-connect-dialog-error-empty-user = Please enter a username (or connect without credentials)
+webdav-connect-dialog-error-empty-password = Please enter a password
+menu-webdav-connect = Connect to WebDAV Server(&W)...
+webdav-tofu-title = Verify WebDAV Server Certificate
+webdav-tofu-unknown-cert = The certificate for server '{ $host }' cannot be verified (not yet trusted).
+    Certificate fingerprint: { $fingerprint }
+    Do you want to trust this certificate and continue connecting?
+webdav-tofu-mismatch = WARNING: The certificate for server '{ $host }' has changed!
+    This could indicate a man-in-the-middle attack.
+    Stored:    { $stored }
+    Presented: { $fingerprint }
+    Do you want to trust the new certificate and continue?
+webdav-connect-error-title = WebDAV Connection Error
+webdav-connect-error-failed = Failed to connect: { $message }
 
 # FTP / FTPS Connect Dialog
 ftp-connect-dialog-title = Connect to FTP Server
