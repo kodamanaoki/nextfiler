@@ -1,17 +1,22 @@
 //! 一括リネームダイアログ（#935、親 #43）。
 //!
-//! 上段でルール（検索→置換・検索モード・大文字小文字・拡張子スコープ）を編集し、下段の
-//! ListView に「対象名 / 新しい名前 / 状態」をリアルタイムでプレビューする。ルールの構築と
-//! プランの算出は [`crate::application::batch_rename`] の [`build_replace_rule`] /
-//! [`build_plan`] に委ね、本ダイアログは入力の収集と結果の描画だけを担う。
+//! 上段で操作（置換 / 連番 / 桁揃え）とそのパラメータを編集し、下段の ListView に
+//! 「対象名 / 新しい名前 / 状態」をリアルタイムでプレビューする。ルールの構築とプランの
+//! 算出は [`crate::application::batch_rename`] に委ね、本ダイアログは入力の収集と結果の
+//! 描画だけを担う。
 //!
 //! 衝突（バッチ内重複・既存ファイル・無効名）の行は赤字で描画し、衝突が 1 件でもある間、
 //! または変更対象が 0 件の間は実行ボタンを無効化する。OK 時は算出済みの [`RenamePlan`] を
 //! そのまま返し、呼び出し側（`FileOperationController`）がジョブ投入と Undo 記録に使う。
 //!
-//! 検索モードは固定文字列/ワイルドカード/正規表現の 3 種（#936）。不正な正規表現は
-//! プレビュー段階でサマリ欄にメッセージを出し、実行を抑止する。連番/桁揃え（#937）・
-//! 大文字小文字変換（#938）は本ダイアログにルール行を足す形で拡張する。
+//! 操作は**排他**にしている（#937）。連番は元の名前を捨てて `prefix + 番号 + suffix` を
+//! 合成するため置換と連鎖させても置換が無意味になり、3 種を同時に並べるとダイアログが
+//! 縦に伸びるだけになる。パラメータ行は操作ごとに同じ位置へ重ねて配置し、`ShowWindow`
+//! で切り替える。検索モード（固定文字列/ワイルドカード/正規表現、#936）と
+//! 「大文字小文字を区別しない」は置換操作のパラメータなので、置換を選んだときだけ出す。
+//!
+//! 不正な正規表現はプレビュー段階でサマリ欄にメッセージを出し、実行を抑止する。
+//! 大文字小文字変換（#938）は操作を 1 つ足す形で拡張する。
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -33,15 +38,16 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, EN_CHANGE, ES_AUTOHSCROLL,
-    GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SW_HIDE, SW_SHOW, SendMessageW,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::application::batch_rename::{
-    self, ConflictKind, EntryStatus, ExtensionScope, RenamePlan, ReplaceSpec, SearchMode,
-    build_plan, build_replace_rule,
+    self, ConflictKind, EntryStatus, ExtensionScope, NumberTarget, PadNumbers, RenamePlan,
+    RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width, build_plan,
+    build_replace_rule,
 };
 use crate::domain::FileSystem;
 use crate::presentation::constants::id;
@@ -51,20 +57,59 @@ use crate::presentation::dialogs::dialog_helper::{
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
-const ID_SEARCH_LABEL: i32 = 101;
-const ID_SEARCH_EDIT: i32 = 102;
-const ID_REPLACE_LABEL: i32 = 103;
-const ID_REPLACE_EDIT: i32 = 104;
-const ID_EXT_CHECK: i32 = 105;
-const ID_LISTVIEW: i32 = 106;
-const ID_SUMMARY: i32 = 107;
-const ID_MODE_LABEL: i32 = 108;
-const ID_MODE_FIXED: i32 = 109;
-const ID_MODE_WILDCARD: i32 = 110;
-const ID_MODE_REGEX: i32 = 111;
-const ID_CASE_CHECK: i32 = 112;
+/// `BS_AUTORADIOBUTTON`。`windows` クレートの `WindowsAndMessaging` に定数が無いため、
+/// `panel_theme` と同じく Win32 の値を直接置く。
+const BS_AUTORADIOBUTTON: u32 = 0x0009;
+const BST_CHECKED: usize = 1;
 
-const ALL_CONTROL_IDS: [i32; 14] = [
+// 操作の選択（全操作で常に表示）
+const ID_OP_LABEL: i32 = 100;
+const ID_OP_REPLACE: i32 = 101;
+const ID_OP_SEQUENCE: i32 = 102;
+const ID_OP_PAD: i32 = 103;
+
+// 置換操作のパラメータ（#935 の検索/置換 + #936 の検索モード・大文字小文字）
+const ID_SEARCH_LABEL: i32 = 110;
+const ID_SEARCH_EDIT: i32 = 111;
+const ID_REPLACE_LABEL: i32 = 112;
+const ID_REPLACE_EDIT: i32 = 113;
+const ID_MODE_LABEL: i32 = 114;
+const ID_MODE_FIXED: i32 = 115;
+const ID_MODE_WILDCARD: i32 = 116;
+const ID_MODE_REGEX: i32 = 117;
+const ID_CASE_CHECK: i32 = 118;
+
+// 連番操作のパラメータ（#937）
+const ID_SEQ_PREFIX_LABEL: i32 = 120;
+const ID_SEQ_PREFIX_EDIT: i32 = 121;
+const ID_SEQ_SUFFIX_LABEL: i32 = 122;
+const ID_SEQ_SUFFIX_EDIT: i32 = 123;
+const ID_SEQ_START_LABEL: i32 = 124;
+const ID_SEQ_START_EDIT: i32 = 125;
+const ID_SEQ_STEP_LABEL: i32 = 126;
+const ID_SEQ_STEP_EDIT: i32 = 127;
+const ID_SEQ_WIDTH_LABEL: i32 = 128;
+const ID_SEQ_WIDTH_EDIT: i32 = 129;
+
+// 桁揃え操作のパラメータ（#937）
+const ID_PAD_WIDTH_LABEL: i32 = 140;
+const ID_PAD_AUTO_CHECK: i32 = 141;
+const ID_PAD_WIDTH_EDIT: i32 = 142;
+const ID_PAD_TARGET_LABEL: i32 = 143;
+const ID_PAD_TARGET_ALL: i32 = 144;
+const ID_PAD_TARGET_FIRST: i32 = 145;
+const ID_PAD_TARGET_LAST: i32 = 146;
+const ID_PAD_TARGET_NTH: i32 = 147;
+const ID_PAD_NTH_EDIT: i32 = 148;
+
+// 全操作で共通
+const ID_EXT_CHECK: i32 = 160;
+const ID_LISTVIEW: i32 = 161;
+const ID_SUMMARY: i32 = 162;
+
+/// 置換操作のときだけ表示するコントロール。検索モード（#936）と大文字小文字は
+/// 置換のパラメータなので、連番・桁揃えでは出さない。
+const REPLACE_IDS: &[i32] = &[
     ID_SEARCH_LABEL,
     ID_SEARCH_EDIT,
     ID_REPLACE_LABEL,
@@ -73,18 +118,107 @@ const ALL_CONTROL_IDS: [i32; 14] = [
     ID_MODE_FIXED,
     ID_MODE_WILDCARD,
     ID_MODE_REGEX,
-    ID_EXT_CHECK,
     ID_CASE_CHECK,
+];
+
+/// 連番操作のときだけ表示するコントロール。
+const SEQ_IDS: &[i32] = &[
+    ID_SEQ_PREFIX_LABEL,
+    ID_SEQ_PREFIX_EDIT,
+    ID_SEQ_SUFFIX_LABEL,
+    ID_SEQ_SUFFIX_EDIT,
+    ID_SEQ_START_LABEL,
+    ID_SEQ_START_EDIT,
+    ID_SEQ_STEP_LABEL,
+    ID_SEQ_STEP_EDIT,
+    ID_SEQ_WIDTH_LABEL,
+    ID_SEQ_WIDTH_EDIT,
+];
+
+/// 桁揃え操作のときだけ表示するコントロール。
+const PAD_IDS: &[i32] = &[
+    ID_PAD_WIDTH_LABEL,
+    ID_PAD_AUTO_CHECK,
+    ID_PAD_WIDTH_EDIT,
+    ID_PAD_TARGET_LABEL,
+    ID_PAD_TARGET_ALL,
+    ID_PAD_TARGET_FIRST,
+    ID_PAD_TARGET_LAST,
+    ID_PAD_TARGET_NTH,
+    ID_PAD_NTH_EDIT,
+];
+
+/// テキスト入力欄。`EN_CHANGE` を拾ってプレビューを更新する対象。
+const EDIT_IDS: &[i32] = &[
+    ID_SEARCH_EDIT,
+    ID_REPLACE_EDIT,
+    ID_SEQ_PREFIX_EDIT,
+    ID_SEQ_SUFFIX_EDIT,
+    ID_SEQ_START_EDIT,
+    ID_SEQ_STEP_EDIT,
+    ID_SEQ_WIDTH_EDIT,
+    ID_PAD_WIDTH_EDIT,
+    ID_PAD_NTH_EDIT,
+];
+
+/// クリックでプレビューを更新するラジオ/チェックボックス。
+const TOGGLE_IDS: &[i32] = &[
+    ID_OP_REPLACE,
+    ID_OP_SEQUENCE,
+    ID_OP_PAD,
+    ID_MODE_FIXED,
+    ID_MODE_WILDCARD,
+    ID_MODE_REGEX,
+    ID_CASE_CHECK,
+    ID_EXT_CHECK,
+    ID_PAD_AUTO_CHECK,
+    ID_PAD_TARGET_ALL,
+    ID_PAD_TARGET_FIRST,
+    ID_PAD_TARGET_LAST,
+    ID_PAD_TARGET_NTH,
+];
+
+/// フォント適用の対象。全コントロールをここに載せる（漏れるとその 1 個だけ
+/// システムフォントで描かれる）。
+const ALL_CONTROL_IDS: &[i32] = &[
+    ID_OP_LABEL,
+    ID_OP_REPLACE,
+    ID_OP_SEQUENCE,
+    ID_OP_PAD,
+    ID_SEARCH_LABEL,
+    ID_SEARCH_EDIT,
+    ID_REPLACE_LABEL,
+    ID_REPLACE_EDIT,
+    ID_MODE_LABEL,
+    ID_MODE_FIXED,
+    ID_MODE_WILDCARD,
+    ID_MODE_REGEX,
+    ID_CASE_CHECK,
+    ID_SEQ_PREFIX_LABEL,
+    ID_SEQ_PREFIX_EDIT,
+    ID_SEQ_SUFFIX_LABEL,
+    ID_SEQ_SUFFIX_EDIT,
+    ID_SEQ_START_LABEL,
+    ID_SEQ_START_EDIT,
+    ID_SEQ_STEP_LABEL,
+    ID_SEQ_STEP_EDIT,
+    ID_SEQ_WIDTH_LABEL,
+    ID_SEQ_WIDTH_EDIT,
+    ID_PAD_WIDTH_LABEL,
+    ID_PAD_AUTO_CHECK,
+    ID_PAD_WIDTH_EDIT,
+    ID_PAD_TARGET_LABEL,
+    ID_PAD_TARGET_ALL,
+    ID_PAD_TARGET_FIRST,
+    ID_PAD_TARGET_LAST,
+    ID_PAD_TARGET_NTH,
+    ID_PAD_NTH_EDIT,
+    ID_EXT_CHECK,
     ID_LISTVIEW,
     ID_SUMMARY,
     id::ID_OK,
     id::ID_CANCEL,
 ];
-
-/// `BS_AUTORADIOBUTTON`。`windows` クレートの `WindowsAndMessaging` に定数が無いため、
-/// `panel_theme` と同じく Win32 の値を直接置く。
-const BS_AUTORADIOBUTTON: u32 = 0x0009;
-const BST_CHECKED: usize = 1;
 
 const DIALOG_CLIENT_WIDTH: i32 = 560;
 const MARGIN_H: i32 = 12;
@@ -92,22 +226,36 @@ const LABEL_W: i32 = 84;
 const FIELD_X: i32 = MARGIN_H + LABEL_W + 8;
 const FIELD_W: i32 = DIALOG_CLIENT_WIDTH - FIELD_X - MARGIN_H;
 const ROW_H: i32 = 24;
-const SEARCH_Y: i32 = 14;
-const REPLACE_Y: i32 = SEARCH_Y + 32;
-const MODE_Y: i32 = REPLACE_Y + 32;
+const OP_Y: i32 = 14;
+/// 操作ごとのパラメータ 1 行目。操作を跨いで同じ位置に重ねる。
+const ROW1_Y: i32 = OP_Y + 32;
+/// 操作ごとのパラメータ 2 行目。
+const ROW2_Y: i32 = ROW1_Y + 32;
+/// 検索モードの行（置換操作専用の 3 行目）。
+const MODE_Y: i32 = ROW2_Y + 32;
 const CHECK_Y: i32 = MODE_Y + 28;
 const LIST_Y: i32 = CHECK_Y + 30;
-/// 検索モードのラジオ 3 個の `(x オフセット, 幅)`。`FIELD_X` からの相対で、合計は
-/// `FIELD_W`（444）を使い切る。
+
+/// 行内スロットの `(x オフセット, 幅)`。いずれも `FIELD_X` からの相対。
 ///
 /// 幅はラベル文字列の実描画幅で決まるため、**日本語だけで見て詰めてはいけない**。
-/// 当初 3 列目を 120 にしていたところ、英語の `Regular expression(&E)` が
-/// `Regular express` で切れて記憶子ごと消えた。文言を短く保ちつつ、余りは
-/// 全て列幅へ配っておく。
+/// #936 では 3 列目を 120 にしていたところ、英語の `Regular expression(&E)` が
+/// `Regular express` で切れて記憶子ごと消えた。文言を短く保ちつつ、余りは全て列幅へ配る。
+/// 収まりと重なりは `added_rows_fit_within_dialog_width` が検証する。
+const OP_RADIOS: [(i32, i32); 3] = [(0, 140), (144, 140), (288, 156)];
+/// 検索モードのラジオ 3 個（#936）。
 const MODE_RADIOS: [(i32, i32); 3] = [(0, 140), (144, 160), (308, 136)];
-/// 拡張子スコープ / 大文字小文字のチェックボックス 2 個の `(x オフセット, 幅)`。
-/// 同じ理由（英語の `Include file extension` が 172 では余裕が無い）で `FIELD_W` を使い切る。
+/// 共通チェックボックス（拡張子スコープ / 大文字小文字）2 個。
 const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 190), (196, 248)];
+/// 連番 1 行目: 前置き欄 / 後置きラベル / 後置き欄。
+const SEQ_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (176, 64), (248, 196)];
+/// 連番 2 行目: 開始欄 / 増分ラベル / 増分欄 / 桁数ラベル / 桁数欄。
+const SEQ_ROW2_SLOTS: [(i32, i32); 5] = [(0, 68), (84, 56), (148, 68), (232, 56), (296, 68)];
+/// 桁揃え 1 行目: 自動チェック / 固定桁数欄。
+const PAD_ROW1_SLOTS: [(i32, i32); 2] = [(0, 220), (228, 68)];
+/// 桁揃え 2 行目: 対象ラジオ 4 個 / 「n 番目」の値の欄。
+const PAD_ROW2_SLOTS: [(i32, i32); 5] = [(0, 84), (88, 76), (168, 76), (248, 88), (344, 68)];
+
 const LIST_H: i32 = 220;
 const LIST_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
@@ -116,8 +264,123 @@ const BUTTON_Y: i32 = SUMMARY_Y + 20 + 12;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 const LIST_COL_WIDTHS: [i32; 3] = [190, 190, 136];
 
+/// 連番の開始値・増分の上限。名前が非現実的に長くなるのを防ぐ。
+const MAX_SEQ_VALUE: u64 = 999_999_999_999;
+/// ゼロ埋め桁数（連番・桁揃えで共通）の上限。application 側にも最終防衛線として
+/// [`batch_rename::MAX_ZERO_PAD_WIDTH`] があり、こちらはそれより手前で入力を丸める。
+const MAX_DIGIT_WIDTH: u64 = 12;
+/// 「n 番目」で指定できる最大の n。
+const MAX_NTH: u64 = 99;
+
+const DEFAULT_SEQ_START: u64 = 1;
+const DEFAULT_SEQ_STEP: u64 = 1;
+const DEFAULT_SEQ_WIDTH: u64 = 3;
+const DEFAULT_PAD_WIDTH: u64 = 2;
+const DEFAULT_NTH: u64 = 1;
+
 /// 衝突行の文字色（赤）。`COLORREF` は 0x00BBGGRR。
 const CONFLICT_COLOR: COLORREF = COLORREF(0x0000_00C0);
+
+/// ダイアログが適用する操作。相互排他で、選ばれた 1 つだけがルールになる。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Operation {
+    /// 検索→置換（#935 の既定。パターンの読み方は [`SearchMode`] で切り替える #936）。
+    Replace,
+    /// 連番付与（#937）。
+    Sequence,
+    /// 既存数値の桁揃え（#937）。
+    Pad,
+}
+
+/// ルール構築に必要な入力値だけを集めたもの。
+///
+/// HWND やフォントを持たないため単体でテストでき、コントロールの読み取り
+/// （[`read_inputs`](DialogState::read_inputs)）とルールの組み立てを分離できる。
+#[derive(Debug)]
+struct RuleInputs {
+    op: Operation,
+    search: String,
+    replace: String,
+    /// 検索文字列の解釈方法（#936）。置換操作でのみ効く。
+    mode: SearchMode,
+    /// 大文字小文字を区別しない（#936）。置換操作でのみ効く。
+    ignore_case: bool,
+    seq_prefix: String,
+    seq_suffix: String,
+    seq_start: u64,
+    seq_step: u64,
+    seq_width: usize,
+    /// 桁揃えの幅を「バッチ内の最大桁」に自動追従させるか。
+    pad_auto: bool,
+    /// `pad_auto` が false のときに使う固定桁数。
+    pad_width: usize,
+    pad_target: NumberTarget,
+}
+
+impl Default for RuleInputs {
+    fn default() -> Self {
+        Self {
+            op: Operation::Replace,
+            search: String::new(),
+            replace: String::new(),
+            mode: SearchMode::Fixed,
+            ignore_case: false,
+            seq_prefix: String::new(),
+            seq_suffix: String::new(),
+            seq_start: DEFAULT_SEQ_START,
+            seq_step: DEFAULT_SEQ_STEP,
+            seq_width: DEFAULT_SEQ_WIDTH as usize,
+            pad_auto: true,
+            pad_width: DEFAULT_PAD_WIDTH as usize,
+            pad_target: NumberTarget::All,
+        }
+    }
+}
+
+impl RuleInputs {
+    /// 現在の入力から適用するルールを組み立てる。パターンが不正なら表示用メッセージを返す。
+    ///
+    /// 桁揃えの「自動」はバッチ全体を見ないと幅が決まらないため、ここで [`auto_pad_width`]
+    /// を呼んで確定させてから [`PadNumbers`] に渡す（[`RenameRule::apply`] は 1 件ずつしか
+    /// 見られない）。
+    fn build_rule(
+        &self,
+        items: &[(PathBuf, String)],
+        scope: ExtensionScope,
+    ) -> Result<Box<dyn RenameRule>, String> {
+        match self.op {
+            Operation::Replace => build_replace_rule(&ReplaceSpec {
+                mode: self.mode,
+                search: self.search.clone(),
+                replace: self.replace.clone(),
+                case_insensitive: self.ignore_case,
+            })
+            .map_err(|e| e.message),
+            Operation::Sequence => Ok(Box::new(SequenceNumber {
+                prefix: self.seq_prefix.clone(),
+                suffix: self.seq_suffix.clone(),
+                start: self.seq_start,
+                step: self.seq_step,
+                width: self.seq_width,
+            })),
+            Operation::Pad => {
+                let width = if self.pad_auto {
+                    auto_pad_width(
+                        items.iter().map(|(_, name)| name.as_str()),
+                        scope,
+                        self.pad_target,
+                    )
+                } else {
+                    self.pad_width
+                };
+                Ok(Box::new(PadNumbers {
+                    target: self.pad_target,
+                    width,
+                }))
+            }
+        }
+    }
+}
 
 /// エディットコントロールの現在のテキストを取得する。
 fn edit_text(window: HWND, ctrl_id: i32) -> String {
@@ -132,6 +395,131 @@ fn edit_text(window: HWND, ctrl_id: i32) -> String {
         let mut buf = vec![0u16; len as usize + 1];
         let written = GetWindowTextW(ctrl, &mut buf);
         String::from_utf16_lossy(&buf[..written as usize])
+    }
+}
+
+/// コントロールの表示テキストを差し替える。
+fn set_control_text(window: HWND, ctrl_id: i32, text: &str) {
+    unsafe {
+        if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_ptr()));
+        }
+    }
+}
+
+/// 数値入力欄のテキストを値へ変換する。空欄は `default`、`max` 超えは `max` に丸める。
+///
+/// 入力途中に欄が空になる・桁が伸びすぎるのは日常的に起きるため、エラーにせず必ず値を返す
+/// （プレビューが止まったり、途中でダイアログが出たりしないようにする）。
+fn parse_bounded(text: &str, default: u64, max: u64) -> u64 {
+    let t = text.trim();
+    if t.is_empty() {
+        return default;
+    }
+    match t.parse::<u64>() {
+        Ok(v) => v.min(max),
+        // 全て数字なら `u64` を超えた入力なので上限へ。そうでなければ想定外なので既定値。
+        Err(_) if t.chars().all(|c| c.is_ascii_digit()) => max,
+        Err(_) => default,
+    }
+}
+
+/// 数値入力欄を読んで値にする。
+fn edit_number(window: HWND, ctrl_id: i32, default: u64, max: u64) -> u64 {
+    parse_bounded(&edit_text(window, ctrl_id), default, max)
+}
+
+/// チェックボックス/ラジオが選択状態か。オートチェックボックスは通知が届いた時点で
+/// 状態が反転済みなので、内部フラグを反転させるのではなくコントロールの実状態を読む
+/// （通知が重複しても結果がずれない）。
+fn is_checked(window: HWND, ctrl_id: i32) -> bool {
+    unsafe {
+        GetDlgItem(Some(window), ctrl_id)
+            .map(|c| SendMessageW(c, BM_GETCHECK, None, None).0 as usize == BST_CHECKED)
+            .unwrap_or(false)
+    }
+}
+
+/// ボタン（ラジオ/チェック）のチェック状態を設定する。
+fn set_checked(window: HWND, ctrl_id: i32, checked: bool) {
+    unsafe {
+        if let Ok(c) = GetDlgItem(Some(window), ctrl_id) {
+            SendMessageW(
+                c,
+                BM_SETCHECK,
+                Some(WPARAM(if checked { BST_CHECKED } else { 0 })),
+                None,
+            );
+        }
+    }
+}
+
+/// 指定 ID 群の表示/非表示を切り替える。
+fn show_controls(window: HWND, ids: &[i32], visible: bool) {
+    let cmd = if visible { SW_SHOW } else { SW_HIDE };
+    for &ctrl_id in ids {
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let _ = ShowWindow(ctrl, cmd);
+            }
+        }
+    }
+}
+
+/// 指定 ID の有効/無効を切り替える。
+fn enable_control(window: HWND, ctrl_id: i32, enabled: bool) {
+    unsafe {
+        if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+            let _ = EnableWindow(ctrl, enabled);
+        }
+    }
+}
+
+/// 操作に対応するラジオボタンのコントロール ID。
+fn op_ctrl_id(op: Operation) -> i32 {
+    match op {
+        Operation::Replace => ID_OP_REPLACE,
+        Operation::Sequence => ID_OP_SEQUENCE,
+        Operation::Pad => ID_OP_PAD,
+    }
+}
+
+/// 検索モードに対応するラジオボタンのコントロール ID。
+fn mode_ctrl_id(mode: SearchMode) -> i32 {
+    match mode {
+        SearchMode::Fixed => ID_MODE_FIXED,
+        SearchMode::Wildcard => ID_MODE_WILDCARD,
+        SearchMode::Regex => ID_MODE_REGEX,
+    }
+}
+
+/// 選択中の操作をラジオの実状態から読む。どれも立っていなければ既定の置換。
+fn read_op(window: HWND) -> Operation {
+    [Operation::Sequence, Operation::Pad]
+        .into_iter()
+        .find(|&op| is_checked(window, op_ctrl_id(op)))
+        .unwrap_or(Operation::Replace)
+}
+
+/// 選択中の検索モードをラジオの実状態から読む。どれも立っていなければ既定の固定文字列。
+fn read_mode(window: HWND) -> SearchMode {
+    [SearchMode::Wildcard, SearchMode::Regex]
+        .into_iter()
+        .find(|&m| is_checked(window, mode_ctrl_id(m)))
+        .unwrap_or(SearchMode::Fixed)
+}
+
+/// 桁揃えの対象ラジオ（＋「n 番目」の値）を読み取る。
+fn read_pad_target(window: HWND) -> NumberTarget {
+    if is_checked(window, ID_PAD_TARGET_FIRST) {
+        NumberTarget::First
+    } else if is_checked(window, ID_PAD_TARGET_LAST) {
+        NumberTarget::Last
+    } else if is_checked(window, ID_PAD_TARGET_NTH) {
+        NumberTarget::Nth(edit_number(window, ID_PAD_NTH_EDIT, DEFAULT_NTH, MAX_NTH) as usize)
+    } else {
+        NumberTarget::All
     }
 }
 
@@ -185,33 +573,15 @@ fn can_execute_state(pattern_error: Option<&String>, plan: &RenamePlan) -> bool 
     pattern_error.is_none() && plan_can_execute(plan)
 }
 
-/// チェックボックス/ラジオが選択状態か。オートチェックボックスは通知が届いた時点で
-/// 状態が反転済みなので、内部フラグを反転させるのではなくコントロールの実状態を読む
-/// （通知が重複しても結果がずれない）。
-fn is_checked(window: HWND, ctrl_id: i32) -> bool {
-    unsafe {
-        GetDlgItem(Some(window), ctrl_id)
-            .map(|c| SendMessageW(c, BM_GETCHECK, None, None).0 as usize == BST_CHECKED)
-            .unwrap_or(false)
-    }
-}
-
-/// 検索モードに対応するラジオボタンのコントロール ID。
-fn mode_ctrl_id(mode: SearchMode) -> i32 {
-    match mode {
-        SearchMode::Fixed => ID_MODE_FIXED,
-        SearchMode::Wildcard => ID_MODE_WILDCARD,
-        SearchMode::Regex => ID_MODE_REGEX,
-    }
-}
-
-/// ラジオボタンのコントロール ID に対応する検索モード。モード以外の ID なら `None`。
-fn mode_from_ctrl_id(ctrl_id: i32) -> Option<SearchMode> {
-    match ctrl_id {
-        ID_MODE_FIXED => Some(SearchMode::Fixed),
-        ID_MODE_WILDCARD => Some(SearchMode::Wildcard),
-        ID_MODE_REGEX => Some(SearchMode::Regex),
-        _ => None,
+/// 「拡張子も対象にする」チェックの文言。操作で意味が変わるため出し分ける（#937）。
+///
+/// 置換・桁揃えでは「拡張子も変換対象に含める」だが、連番では元の名前を捨てて合成するため
+/// **拡張子が消える**。同じ文言のままだと、生成名としては妥当で衝突検出にも掛からないまま
+/// 拡張子を一括で失う導線になるので、連番のときだけ文言を変えて意図を明示する。
+fn ext_check_label(op: Operation) -> String {
+    match op {
+        Operation::Sequence => crate::fl!("batch-rename-replace-extension"),
+        _ => crate::fl!("batch-rename-include-extension"),
     }
 }
 
@@ -231,7 +601,8 @@ fn status_text(status: &EntryStatus) -> String {
 }
 
 struct DialogState {
-    /// リネーム対象の `(パス, 表示名)`。呼び出し側の選択順を保つ。
+    /// リネーム対象の `(パス, 表示名)`。呼び出し側の選択順（＝一覧のソート順）を保つ。
+    /// 連番の採番順はこの並びに従う。
     items: Vec<(PathBuf, String)>,
     /// 既存ファイル衝突の判定に使う FS。[`existing`](Self::existing) を作れなかったときの
     /// フォールバック（1 件ずつ `exists` を問い合わせる）に使う。
@@ -244,13 +615,12 @@ struct DialogState {
     /// 列挙できなかった場合（対象が複数フォルダーにまたがる・列挙失敗）は `None` とし、
     /// 従来どおり `fs.exists` へ落とす。
     existing: Option<HashSet<String>>,
-    search: String,
-    replace: String,
-    /// 検索文字列の解釈方法（#936）。
-    mode: SearchMode,
-    /// 大文字小文字を区別しない（全モードに効く）。
-    ignore_case: bool,
+    /// 操作とそのパラメータ。コントロールから毎回読み直す。
+    inputs: RuleInputs,
     scope: ExtensionScope,
+    /// 直近に表示切替を適用した操作。同じ操作の間は `ShowWindow` を呼ばないためのメモ
+    /// （表示が変わるのは操作ラジオを押したときだけで、入力 1 文字ごとには変わらない）。
+    shown_op: Option<Operation>,
     /// パターンが不正でルールを構築できなかったときの表示用メッセージ（#936）。
     /// `Some` の間はプランを空にし、サマリ欄へ理由を出して実行を抑止する。
     pattern_error: Option<String>,
@@ -273,114 +643,283 @@ impl DialogState {
             let _ = InitCommonControlsEx(&icce);
         }
 
-        let label = |text: &str, y: i32, ctrl_id: i32| -> anyhow::Result<()> {
+        // ラジオの 2 個目以降を除く全コントロールに `WS_GROUP` を付ける。直前がラジオ群の
+        // とき、次のコントロールでグループを終端しないと自動ラジオの相互排他が後続の
+        // ラジオ/チェックまで及ぶ（#936 の罠）。終端箇所を個別に覚える代わりに
+        // 「継続ラジオ以外は必ず付ける」を規則にして漏れを防ぐ。
+        let label = |text: &str, x: i32, y: i32, w: i32, ctrl_id: i32| -> anyhow::Result<()> {
             ControlBuilder::new(window, dpi)
                 .text(text)
-                .style(WS_CHILD | WS_VISIBLE)
-                .rect(MARGIN_H, y + 4, LABEL_W, 20)
+                .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+                .rect(x, y + 4, w, 20)
                 .id(ctrl_id)
                 .build()?;
             Ok(())
         };
         let edit_style = WINDOW_STYLE(
-            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_BORDER.0
+                | WS_TABSTOP.0
+                | WS_GROUP.0
+                | ES_AUTOHSCROLL as u32,
         );
-
-        label(
-            &crate::fl!("batch-rename-search-label"),
-            SEARCH_Y,
-            ID_SEARCH_LABEL,
-        )?;
-        ControlBuilder::new(window, dpi)
-            .class(w!("EDIT"))
-            .text(&self.search)
-            .style(edit_style)
-            .rect(FIELD_X, SEARCH_Y, FIELD_W, ROW_H)
-            .id(ID_SEARCH_EDIT)
-            .build()?;
-
-        label(
-            &crate::fl!("batch-rename-replace-label"),
-            REPLACE_Y,
-            ID_REPLACE_LABEL,
-        )?;
-        ControlBuilder::new(window, dpi)
-            .class(w!("EDIT"))
-            .text(&self.replace)
-            .style(edit_style)
-            .rect(FIELD_X, REPLACE_Y, FIELD_W, ROW_H)
-            .id(ID_REPLACE_EDIT)
-            .build()?;
-
-        label(
-            &crate::fl!("batch-rename-mode-label"),
-            MODE_Y,
-            ID_MODE_LABEL,
-        )?;
-        let modes = [
-            (ID_MODE_FIXED, crate::fl!("batch-rename-mode-fixed")),
-            (ID_MODE_WILDCARD, crate::fl!("batch-rename-mode-wildcard")),
-            (ID_MODE_REGEX, crate::fl!("batch-rename-mode-regex")),
-        ];
-        for (i, (ctrl_id, text)) in modes.iter().enumerate() {
-            let (dx, width) = MODE_RADIOS[i];
-            // 先頭だけ WS_GROUP でラジオグループを開始する（以降の 2 個が同じグループに
-            // 入り、相互排他になる）。
-            let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON);
-            if i == 0 {
-                style |= WS_GROUP | WS_TABSTOP;
-            }
+        let number_style = WINDOW_STYLE(edit_style.0 | ES_NUMBER as u32);
+        let edit = |text: &str,
+                    slot: (i32, i32),
+                    y: i32,
+                    ctrl_id: i32,
+                    style: WINDOW_STYLE|
+         -> anyhow::Result<()> {
+            ControlBuilder::new(window, dpi)
+                .class(w!("EDIT"))
+                .text(text)
+                .style(style)
+                .rect(FIELD_X + slot.0, y, slot.1, ROW_H)
+                .id(ctrl_id)
+                .build()?;
+            Ok(())
+        };
+        // ラジオ群の先頭だけ `WS_GROUP | WS_TABSTOP`、2 つ目以降は素の自動ラジオにする
+        // （矢印キーで群内を移動でき、Tab は群をまたがない Win32 の作法）。
+        let radios =
+            |y: i32, slots: &[(i32, i32)], entries: &[(i32, String)]| -> anyhow::Result<()> {
+                for (i, (ctrl_id, text)) in entries.iter().enumerate() {
+                    let (dx, width) = slots[i];
+                    let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON);
+                    if i == 0 {
+                        style |= WS_GROUP | WS_TABSTOP;
+                    }
+                    ControlBuilder::new(window, dpi)
+                        .class(w!("BUTTON"))
+                        .text(text)
+                        .style(style)
+                        .rect(FIELD_X + dx, y + 2, width, 20)
+                        .id(*ctrl_id)
+                        .build()?;
+                }
+                Ok(())
+            };
+        let check = |text: &str, slot: (i32, i32), y: i32, ctrl_id: i32| -> anyhow::Result<()> {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)
-                .style(style)
-                .rect(FIELD_X + dx, MODE_Y + 2, width, 20)
-                .id(*ctrl_id)
+                .style(WINDOW_STYLE(
+                    WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_GROUP.0 | BS_AUTOCHECKBOX as u32,
+                ))
+                .rect(FIELD_X + slot.0, y + 2, slot.1, 20)
+                .id(ctrl_id)
                 .build()?;
-        }
+            Ok(())
+        };
 
-        // 拡張子チェックにも WS_GROUP を付け、直前のラジオグループをここで終端する。
-        // 付けないと自動ラジオの相互排他がこのチェックボックスまで及び、ラジオを選ぶたびに
-        // チェックが外れてしまう。
-        ControlBuilder::new(window, dpi)
-            .class(w!("BUTTON"))
-            .text(&crate::fl!("batch-rename-include-extension"))
-            .style(WINDOW_STYLE(
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_GROUP.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            ))
-            .rect(
-                FIELD_X + CHECK_COLUMNS[0].0,
-                CHECK_Y,
-                CHECK_COLUMNS[0].1,
-                20,
-            )
-            .id(ID_EXT_CHECK)
-            .build()?;
+        // ---- 操作の選択（常時表示） ----
+        label(
+            &crate::fl!("batch-rename-op-label"),
+            MARGIN_H,
+            OP_Y,
+            LABEL_W,
+            ID_OP_LABEL,
+        )?;
+        radios(
+            OP_Y,
+            &OP_RADIOS,
+            &[
+                (ID_OP_REPLACE, crate::fl!("batch-rename-op-replace")),
+                (ID_OP_SEQUENCE, crate::fl!("batch-rename-op-sequence")),
+                (ID_OP_PAD, crate::fl!("batch-rename-op-pad")),
+            ],
+        )?;
 
-        ControlBuilder::new(window, dpi)
-            .class(w!("BUTTON"))
-            .text(&crate::fl!("batch-rename-ignore-case"))
-            .style(WINDOW_STYLE(
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            ))
-            .rect(
-                FIELD_X + CHECK_COLUMNS[1].0,
-                CHECK_Y,
-                CHECK_COLUMNS[1].1,
-                20,
-            )
-            .id(ID_CASE_CHECK)
-            .build()?;
+        // ---- 置換のパラメータ ----
+        label(
+            &crate::fl!("batch-rename-search-label"),
+            MARGIN_H,
+            ROW1_Y,
+            LABEL_W,
+            ID_SEARCH_LABEL,
+        )?;
+        edit(
+            &self.inputs.search,
+            (0, FIELD_W),
+            ROW1_Y,
+            ID_SEARCH_EDIT,
+            edit_style,
+        )?;
+        label(
+            &crate::fl!("batch-rename-replace-label"),
+            MARGIN_H,
+            ROW2_Y,
+            LABEL_W,
+            ID_REPLACE_LABEL,
+        )?;
+        edit(
+            &self.inputs.replace,
+            (0, FIELD_W),
+            ROW2_Y,
+            ID_REPLACE_EDIT,
+            edit_style,
+        )?;
+        label(
+            &crate::fl!("batch-rename-mode-label"),
+            MARGIN_H,
+            MODE_Y,
+            LABEL_W,
+            ID_MODE_LABEL,
+        )?;
+        radios(
+            MODE_Y,
+            &MODE_RADIOS,
+            &[
+                (ID_MODE_FIXED, crate::fl!("batch-rename-mode-fixed")),
+                (ID_MODE_WILDCARD, crate::fl!("batch-rename-mode-wildcard")),
+                (ID_MODE_REGEX, crate::fl!("batch-rename-mode-regex")),
+            ],
+        )?;
 
-        // 初期モード（固定文字列）を選択状態にする。
-        unsafe {
-            if let Ok(radio) = GetDlgItem(Some(window), mode_ctrl_id(self.mode)) {
-                SendMessageW(radio, BM_SETCHECK, Some(WPARAM(BST_CHECKED)), None);
-            }
-        }
+        // ---- 連番のパラメータ ----
+        label(
+            &crate::fl!("batch-rename-seq-prefix"),
+            MARGIN_H,
+            ROW1_Y,
+            LABEL_W,
+            ID_SEQ_PREFIX_LABEL,
+        )?;
+        edit(
+            &self.inputs.seq_prefix,
+            SEQ_ROW1_SLOTS[0],
+            ROW1_Y,
+            ID_SEQ_PREFIX_EDIT,
+            edit_style,
+        )?;
+        label(
+            &crate::fl!("batch-rename-seq-suffix"),
+            FIELD_X + SEQ_ROW1_SLOTS[1].0,
+            ROW1_Y,
+            SEQ_ROW1_SLOTS[1].1,
+            ID_SEQ_SUFFIX_LABEL,
+        )?;
+        edit(
+            &self.inputs.seq_suffix,
+            SEQ_ROW1_SLOTS[2],
+            ROW1_Y,
+            ID_SEQ_SUFFIX_EDIT,
+            edit_style,
+        )?;
 
-        let lv_style =
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | LVS_REPORT);
+        label(
+            &crate::fl!("batch-rename-seq-start"),
+            MARGIN_H,
+            ROW2_Y,
+            LABEL_W,
+            ID_SEQ_START_LABEL,
+        )?;
+        edit(
+            &self.inputs.seq_start.to_string(),
+            SEQ_ROW2_SLOTS[0],
+            ROW2_Y,
+            ID_SEQ_START_EDIT,
+            number_style,
+        )?;
+        label(
+            &crate::fl!("batch-rename-seq-step"),
+            FIELD_X + SEQ_ROW2_SLOTS[1].0,
+            ROW2_Y,
+            SEQ_ROW2_SLOTS[1].1,
+            ID_SEQ_STEP_LABEL,
+        )?;
+        edit(
+            &self.inputs.seq_step.to_string(),
+            SEQ_ROW2_SLOTS[2],
+            ROW2_Y,
+            ID_SEQ_STEP_EDIT,
+            number_style,
+        )?;
+        label(
+            &crate::fl!("batch-rename-seq-width"),
+            FIELD_X + SEQ_ROW2_SLOTS[3].0,
+            ROW2_Y,
+            SEQ_ROW2_SLOTS[3].1,
+            ID_SEQ_WIDTH_LABEL,
+        )?;
+        edit(
+            &self.inputs.seq_width.to_string(),
+            SEQ_ROW2_SLOTS[4],
+            ROW2_Y,
+            ID_SEQ_WIDTH_EDIT,
+            number_style,
+        )?;
+
+        // ---- 桁揃えのパラメータ ----
+        label(
+            &crate::fl!("batch-rename-pad-width"),
+            MARGIN_H,
+            ROW1_Y,
+            LABEL_W,
+            ID_PAD_WIDTH_LABEL,
+        )?;
+        check(
+            &crate::fl!("batch-rename-pad-auto"),
+            PAD_ROW1_SLOTS[0],
+            ROW1_Y,
+            ID_PAD_AUTO_CHECK,
+        )?;
+        edit(
+            &self.inputs.pad_width.to_string(),
+            PAD_ROW1_SLOTS[1],
+            ROW1_Y,
+            ID_PAD_WIDTH_EDIT,
+            number_style,
+        )?;
+
+        label(
+            &crate::fl!("batch-rename-pad-target"),
+            MARGIN_H,
+            ROW2_Y,
+            LABEL_W,
+            ID_PAD_TARGET_LABEL,
+        )?;
+        radios(
+            ROW2_Y,
+            &PAD_ROW2_SLOTS[..4],
+            &[
+                (ID_PAD_TARGET_ALL, crate::fl!("batch-rename-pad-target-all")),
+                (
+                    ID_PAD_TARGET_FIRST,
+                    crate::fl!("batch-rename-pad-target-first"),
+                ),
+                (
+                    ID_PAD_TARGET_LAST,
+                    crate::fl!("batch-rename-pad-target-last"),
+                ),
+                (ID_PAD_TARGET_NTH, crate::fl!("batch-rename-pad-target-nth")),
+            ],
+        )?;
+        edit(
+            &DEFAULT_NTH.to_string(),
+            PAD_ROW2_SLOTS[4],
+            ROW2_Y,
+            ID_PAD_NTH_EDIT,
+            number_style,
+        )?;
+
+        // ---- 共通のチェックボックス ----
+        check(
+            &ext_check_label(self.inputs.op),
+            CHECK_COLUMNS[0],
+            CHECK_Y,
+            ID_EXT_CHECK,
+        )?;
+        check(
+            &crate::fl!("batch-rename-ignore-case"),
+            CHECK_COLUMNS[1],
+            CHECK_Y,
+            ID_CASE_CHECK,
+        )?;
+
+        let lv_style = WINDOW_STYLE(
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | WS_GROUP.0 | LVS_REPORT,
+        );
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(lv_style.0 | LVS_SHOWSELALWAYS))
@@ -423,7 +962,7 @@ impl DialogState {
         }
 
         ControlBuilder::new(window, dpi)
-            .style(WS_CHILD | WS_VISIBLE)
+            .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
             .rect(MARGIN_H, SUMMARY_Y, LIST_W, 20)
             .id(ID_SUMMARY)
             .build()?;
@@ -434,7 +973,7 @@ impl DialogState {
             .class(w!("BUTTON"))
             .text(&crate::fl!("batch-rename-execute"))
             .style(WINDOW_STYLE(
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32,
             ))
             .rect_raw(btn_xs[0], btn_y, s(96, dpi), s(BUTTON_H, dpi))
             .id(id::ID_OK)
@@ -442,13 +981,78 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("batch-rename-cancel"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP)
             .rect_raw(btn_xs[1], btn_y, s(96, dpi), s(BUTTON_H, dpi))
             .id(id::ID_CANCEL)
             .build()?;
 
-        DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, self.h_font);
+        // 既定の選択状態をコントロールへ反映する（以後は読み取りのみ）。
+        set_checked(window, op_ctrl_id(self.inputs.op), true);
+        set_checked(window, mode_ctrl_id(self.inputs.mode), true);
+        set_checked(window, ID_PAD_AUTO_CHECK, self.inputs.pad_auto);
+        set_checked(window, ID_PAD_TARGET_ALL, true);
+
+        DialogHelper::apply_font_to_controls(window, ALL_CONTROL_IDS, self.h_font);
         Ok(())
+    }
+
+    /// 全コントロールを読み直して [`RuleInputs`] と [`scope`](Self::scope) を更新する。
+    ///
+    /// 変更されたコントロールだけを見る代わりに毎回まとめて読むのは、通知元ごとの分岐を
+    /// 増やさないため。読み取りはローカルなウィンドウテキスト取得だけで I/O を伴わない。
+    fn read_inputs(&mut self, window: HWND) {
+        self.inputs.op = read_op(window);
+        self.inputs.search = edit_text(window, ID_SEARCH_EDIT);
+        self.inputs.replace = edit_text(window, ID_REPLACE_EDIT);
+        self.inputs.mode = read_mode(window);
+        self.inputs.ignore_case = is_checked(window, ID_CASE_CHECK);
+        self.inputs.seq_prefix = edit_text(window, ID_SEQ_PREFIX_EDIT);
+        self.inputs.seq_suffix = edit_text(window, ID_SEQ_SUFFIX_EDIT);
+        self.inputs.seq_start =
+            edit_number(window, ID_SEQ_START_EDIT, DEFAULT_SEQ_START, MAX_SEQ_VALUE);
+        self.inputs.seq_step =
+            edit_number(window, ID_SEQ_STEP_EDIT, DEFAULT_SEQ_STEP, MAX_SEQ_VALUE);
+        self.inputs.seq_width = edit_number(
+            window,
+            ID_SEQ_WIDTH_EDIT,
+            DEFAULT_SEQ_WIDTH,
+            MAX_DIGIT_WIDTH,
+        ) as usize;
+        self.inputs.pad_auto = is_checked(window, ID_PAD_AUTO_CHECK);
+        self.inputs.pad_width = edit_number(
+            window,
+            ID_PAD_WIDTH_EDIT,
+            DEFAULT_PAD_WIDTH,
+            MAX_DIGIT_WIDTH,
+        ) as usize;
+        self.inputs.pad_target = read_pad_target(window);
+        self.scope = if is_checked(window, ID_EXT_CHECK) {
+            ExtensionScope::FullName
+        } else {
+            ExtensionScope::Stem
+        };
+    }
+
+    /// 選択中の操作に応じてパラメータ行を出し分け、意味を持たない欄を無効化する。
+    ///
+    /// `ShowWindow` と文言差し替えは操作が変わったときだけ行う（入力 1 文字ごとに走る
+    /// 経路なので、変化が無いのに全コントロールへメッセージを撒かない）。
+    fn apply_op_visibility(&mut self, window: HWND) {
+        let op = self.inputs.op;
+        if self.shown_op != Some(op) {
+            show_controls(window, REPLACE_IDS, op == Operation::Replace);
+            show_controls(window, SEQ_IDS, op == Operation::Sequence);
+            show_controls(window, PAD_IDS, op == Operation::Pad);
+            set_control_text(window, ID_EXT_CHECK, &ext_check_label(op));
+            self.shown_op = Some(op);
+        }
+        // 自動桁揃えの間は固定桁数を使わない。「n 番目」の値も対象が Nth のときだけ効く。
+        enable_control(window, ID_PAD_WIDTH_EDIT, !self.inputs.pad_auto);
+        enable_control(
+            window,
+            ID_PAD_NTH_EDIT,
+            matches!(self.inputs.pad_target, NumberTarget::Nth(_)),
+        );
     }
 
     /// 現在の入力からプランを算出し直す。
@@ -461,19 +1065,13 @@ impl DialogState {
     /// [`pattern_error`](Self::pattern_error) を立てる。入力途中は不正な状態を通るのが普通なので
     /// ダイアログは出さず、サマリ欄の表示と実行ボタンの無効化だけで知らせる（#936）。
     fn recompute(&mut self) {
-        let spec = ReplaceSpec {
-            mode: self.mode,
-            search: self.search.clone(),
-            replace: self.replace.clone(),
-            case_insensitive: self.ignore_case,
-        };
-        let rule = match build_replace_rule(&spec) {
+        let rule = match self.inputs.build_rule(&self.items, self.scope) {
             Ok(rule) => {
                 self.pattern_error = None;
                 rule
             }
-            Err(err) => {
-                self.pattern_error = Some(err.message);
+            Err(message) => {
+                self.pattern_error = Some(message);
                 self.plan = RenamePlan::default();
                 return;
             }
@@ -551,14 +1149,8 @@ impl DialogState {
                 )
             }
         };
+        set_control_text(window, ID_SUMMARY, &summary);
         unsafe {
-            if let Ok(ctrl) = GetDlgItem(Some(window), ID_SUMMARY) {
-                let wide: Vec<u16> = summary
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect::<Vec<u16>>();
-                let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_ptr()));
-            }
             if let Ok(btn) = GetDlgItem(Some(window), id::ID_OK) {
                 let _ = EnableWindow(btn, self.can_execute());
             }
@@ -570,7 +1162,10 @@ impl DialogState {
         can_execute_state(self.pattern_error.as_ref(), &self.plan)
     }
 
+    /// コントロールを読み直し、表示切替とプレビュー再描画までを一括で行う。
     fn refresh_preview(&mut self, window: HWND) {
+        self.read_inputs(window);
+        self.apply_op_visibility(window);
         self.recompute();
         self.refresh_list(window);
         self.refresh_summary(window);
@@ -612,24 +1207,10 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, id_val: i32) -> LRESULT {
-        if let Some(mode) = mode_from_ctrl_id(id_val) {
-            // オートラジオは通知前に選択が移っている。同じモードの再クリックでも
-            // 再計算するだけで結果は変わらない。
-            self.mode = mode;
-            self.refresh_preview(window);
-            return LRESULT(0);
-        }
         match id_val {
-            ID_EXT_CHECK => {
-                self.scope = if is_checked(window, ID_EXT_CHECK) {
-                    ExtensionScope::FullName
-                } else {
-                    ExtensionScope::Stem
-                };
-                self.refresh_preview(window);
-            }
-            ID_CASE_CHECK => {
-                self.ignore_case = is_checked(window, ID_CASE_CHECK);
+            // オートラジオ/チェックは通知前に状態が反転済み。実際の状態を読んでから
+            // 組み立てるので、通知が重複しても結果は変わらない。
+            v if TOGGLE_IDS.contains(&v) => {
                 self.refresh_preview(window);
             }
             id::ID_OK => {
@@ -660,12 +1241,7 @@ impl DialogHandler for DialogState {
         if message == WM_COMMAND {
             let ctrl_id = (wparam.0 & 0xFFFF) as i32;
             let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if notify == EN_CHANGE && (ctrl_id == ID_SEARCH_EDIT || ctrl_id == ID_REPLACE_EDIT) {
-                if ctrl_id == ID_SEARCH_EDIT {
-                    self.search = edit_text(window, ID_SEARCH_EDIT);
-                } else {
-                    self.replace = edit_text(window, ID_REPLACE_EDIT);
-                }
+            if notify == EN_CHANGE && EDIT_IDS.contains(&ctrl_id) {
                 self.refresh_preview(window);
                 return Some(LRESULT(0));
             }
@@ -692,7 +1268,8 @@ impl BatchRenameDialog {
     /// 一括リネームダイアログをモーダルで表示し、実行が選ばれたらそのプランを返す。
     ///
     /// `items` は `(パス, 表示名)` の列で、`FileOperationController::get_selected_items` の
-    /// 戻り値をそのまま渡せる。`fs` は既存ファイル衝突の判定に使う。
+    /// 戻り値をそのまま渡せる。一覧の表示順で並んでいるため、連番はこの順で採番される。
+    /// `fs` は既存ファイル衝突の判定に使う。
     pub fn show(
         parent: HWND,
         items: Vec<(PathBuf, String)>,
@@ -711,11 +1288,9 @@ impl BatchRenameDialog {
             items,
             fs,
             existing,
-            search: String::new(),
-            replace: String::new(),
-            mode: SearchMode::Fixed,
-            ignore_case: false,
+            inputs: RuleInputs::default(),
             scope: ExtensionScope::Stem,
+            shown_op: None,
             pattern_error: None,
             plan: RenamePlan::default(),
             result: None,
@@ -775,6 +1350,13 @@ mod tests {
         }
     }
 
+    fn items(names: &[&str]) -> Vec<(PathBuf, String)> {
+        names
+            .iter()
+            .map(|n| (PathBuf::from(format!("C:\\d\\{n}")), n.to_string()))
+            .collect()
+    }
+
     /// 状態表示は全バリアントを網羅し、未対応で空文字になる列を作らない。
     #[test]
     fn status_text_covers_all_variants() {
@@ -825,37 +1407,60 @@ mod tests {
         assert!(!can_execute_state(Some(&err), &plan));
     }
 
-    /// 検索モードとラジオのコントロール ID が 1 対 1 に対応し、往復して元へ戻る。
-    /// 対応が崩れるとモードを切り替えてもプレビューが変わらない（無言の不一致）。
+    /// 操作・検索モードとラジオのコントロール ID が 1 対 1 に対応する。対応が崩れると
+    /// 切り替えてもプレビューが変わらない（無言の不一致）。
     #[test]
-    fn mode_ctrl_id_round_trips() {
-        for mode in [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex] {
-            assert_eq!(mode_from_ctrl_id(mode_ctrl_id(mode)), Some(mode));
+    fn radio_ctrl_ids_are_distinct_per_variant() {
+        let op_ids: Vec<i32> = [Operation::Replace, Operation::Sequence, Operation::Pad]
+            .into_iter()
+            .map(op_ctrl_id)
+            .collect();
+        let mode_ids: Vec<i32> = [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex]
+            .into_iter()
+            .map(mode_ctrl_id)
+            .collect();
+        for ids in [&op_ids, &mode_ids] {
+            let unique: HashSet<i32> = ids.iter().copied().collect();
+            assert_eq!(unique.len(), ids.len(), "{ids:?} に重複がある");
         }
-        // モード以外のコントロールをモード切替と取り違えない。
-        for other in [ID_SEARCH_EDIT, ID_EXT_CHECK, ID_CASE_CHECK, id::ID_OK] {
-            assert_eq!(mode_from_ctrl_id(other), None);
-        }
+        // 操作ラジオと検索モードラジオが混ざらないこと。
+        assert!(op_ids.iter().all(|v| !mode_ids.contains(v)));
     }
 
-    /// 追加した行（モード・チェック）の**スロット配置**が、ダイアログ幅に収まり互いに
-    /// 重ならないこと。
+    /// コントロール ID の重複が無いこと。`GetDlgItem` は先に作られた方を返すので、
+    /// 重複すると別のコントロールを読み書きしてしまい原因が分かりにくい。
+    #[test]
+    fn control_ids_are_unique() {
+        let unique: HashSet<i32> = ALL_CONTROL_IDS.iter().copied().collect();
+        assert_eq!(unique.len(), ALL_CONTROL_IDS.len(), "ID が重複している");
+    }
+
+    /// 各行の**スロット配置**が、ダイアログ幅に収まり互いに重ならないこと。
     ///
     /// 検証しているのは座標と幅だけで、**ラベル文字列がスロット幅に収まるかは見ていない**
     /// （実描画幅の測定に `HFONT` と DC が要り、ロケールごとに変わるため）。文言を追加・
     /// 変更したときは日本語と英語の両方で実機表示を確認すること。実際、当初この検証を
-    /// 通過した状態で英語の `Regular expression(&E)` が切れていた。
+    /// 通過した状態で英語の `Regular expression(&E)` が切れていた（#936）。
     #[test]
     fn added_rows_fit_within_dialog_width() {
-        for (dx, width) in MODE_RADIOS.iter().chain(CHECK_COLUMNS.iter()) {
-            assert!(
-                FIELD_X + dx + width <= DIALOG_CLIENT_WIDTH - MARGIN_H,
-                "({dx}, {width}) がダイアログ幅を超える"
-            );
-        }
-        // 列同士が重ならないこと。
-        for pair in [MODE_RADIOS.as_slice(), CHECK_COLUMNS.as_slice()] {
-            for w in pair.windows(2) {
+        let rows: [&[(i32, i32)]; 7] = [
+            &OP_RADIOS,
+            &MODE_RADIOS,
+            &CHECK_COLUMNS,
+            &SEQ_ROW1_SLOTS,
+            &SEQ_ROW2_SLOTS,
+            &PAD_ROW1_SLOTS,
+            &PAD_ROW2_SLOTS,
+        ];
+        for row in rows {
+            for (dx, width) in row {
+                assert!(
+                    FIELD_X + dx + width <= DIALOG_CLIENT_WIDTH - MARGIN_H,
+                    "({dx}, {width}) がダイアログ幅を超える"
+                );
+            }
+            // 同じ行のスロット同士が重ならないこと。
+            for w in row.windows(2) {
                 assert!(
                     w[0].0 + w[0].1 <= w[1].0,
                     "{:?} と {:?} が重なる",
@@ -864,5 +1469,194 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 操作ごとの表示 ID 群は互いに重ならない（表示/非表示が打ち消し合わない）。
+    #[test]
+    fn operation_control_groups_are_disjoint() {
+        for id_val in REPLACE_IDS {
+            assert!(!SEQ_IDS.contains(id_val) && !PAD_IDS.contains(id_val));
+        }
+        for id_val in SEQ_IDS {
+            assert!(!PAD_IDS.contains(id_val));
+        }
+    }
+
+    /// フォント適用漏れを防ぐため、全コントロールが `ALL_CONTROL_IDS` に載っていること。
+    #[test]
+    fn all_control_ids_cover_every_group() {
+        for id_val in REPLACE_IDS
+            .iter()
+            .chain(SEQ_IDS)
+            .chain(PAD_IDS)
+            .chain(TOGGLE_IDS)
+            .chain(EDIT_IDS)
+        {
+            assert!(
+                ALL_CONTROL_IDS.contains(id_val),
+                "{id_val} が ALL_CONTROL_IDS に無い"
+            );
+        }
+    }
+
+    // ---- 数値入力のフォールバック（#937） ----
+
+    #[test]
+    fn parse_bounded_falls_back_on_empty_input() {
+        // 入力途中で欄が空になっても既定値で動き続ける。
+        assert_eq!(parse_bounded("", 5, 100), 5);
+        assert_eq!(parse_bounded("   ", 5, 100), 5);
+    }
+
+    #[test]
+    fn parse_bounded_clamps_to_max() {
+        assert_eq!(parse_bounded("7", 1, 12), 7);
+        assert_eq!(parse_bounded("99", 1, 12), 12);
+        // u64 を超える桁数の入力も上限へ丸める（panic させない）。
+        assert_eq!(parse_bounded("999999999999999999999999", 1, 12), 12);
+    }
+
+    #[test]
+    fn parse_bounded_uses_default_for_non_numeric() {
+        assert_eq!(parse_bounded("abc", 3, 12), 3);
+    }
+
+    // ---- 操作ごとのルール構築（#937） ----
+
+    #[test]
+    fn build_rule_replace_uses_search_mode() {
+        // 置換操作では #936 の検索モードがそのまま効く。
+        let inputs = RuleInputs {
+            op: Operation::Replace,
+            mode: SearchMode::Wildcard,
+            search: "img*".to_string(),
+            replace: "photo*".to_string(),
+            ..RuleInputs::default()
+        };
+        let rule = inputs
+            .build_rule(&items(&["img1.txt"]), ExtensionScope::Stem)
+            .expect("valid pattern");
+        assert_eq!(rule.apply("img1", 0), "photo1");
+    }
+
+    /// 不正な正規表現は置換操作でのみ起こり、メッセージとして返る。
+    #[test]
+    fn build_rule_reports_invalid_regex() {
+        let inputs = RuleInputs {
+            op: Operation::Replace,
+            mode: SearchMode::Regex,
+            search: "(".to_string(),
+            ..RuleInputs::default()
+        };
+        // `Box<dyn RenameRule>` は `Debug` ではないので `expect_err` は使えない。
+        match inputs.build_rule(&items(&["a.txt"]), ExtensionScope::Stem) {
+            Ok(_) => panic!("不正な正規表現がエラーにならなかった"),
+            Err(message) => assert!(!message.is_empty(), "エラーメッセージが空"),
+        }
+    }
+
+    /// 連番・桁揃えは検索パターンを見ないので、不正な正規表現が残っていても失敗しない。
+    #[test]
+    fn build_rule_ignores_pattern_for_number_operations() {
+        for op in [Operation::Sequence, Operation::Pad] {
+            let inputs = RuleInputs {
+                op,
+                mode: SearchMode::Regex,
+                search: "(".to_string(),
+                ..RuleInputs::default()
+            };
+            assert!(
+                inputs
+                    .build_rule(&items(&["a1.txt"]), ExtensionScope::Stem)
+                    .is_ok(),
+                "{op:?} がパターンエラーで失敗した"
+            );
+        }
+    }
+
+    #[test]
+    fn build_rule_sequence_composes_number() {
+        let inputs = RuleInputs {
+            op: Operation::Sequence,
+            seq_prefix: "photo_".to_string(),
+            seq_start: 1,
+            seq_step: 1,
+            seq_width: 3,
+            ..RuleInputs::default()
+        };
+        let rule = inputs
+            .build_rule(&items(&["a.jpg", "b.jpg"]), ExtensionScope::Stem)
+            .expect("no pattern");
+        assert_eq!(rule.apply("a", 0), "photo_001");
+        assert_eq!(rule.apply("b", 1), "photo_002");
+    }
+
+    #[test]
+    fn build_rule_pad_auto_uses_batch_max_width() {
+        // 自動: img1 / img10 のバッチなので幅 2 が選ばれる。
+        let inputs = RuleInputs {
+            op: Operation::Pad,
+            pad_auto: true,
+            pad_width: 5, // 自動が有効な間は無視される
+            pad_target: NumberTarget::All,
+            ..RuleInputs::default()
+        };
+        let rule = inputs
+            .build_rule(&items(&["img1.jpg", "img10.jpg"]), ExtensionScope::Stem)
+            .expect("no pattern");
+        assert_eq!(rule.apply("img1", 0), "img01");
+    }
+
+    #[test]
+    fn build_rule_pad_manual_uses_specified_width() {
+        let inputs = RuleInputs {
+            op: Operation::Pad,
+            pad_auto: false,
+            pad_width: 4,
+            pad_target: NumberTarget::All,
+            ..RuleInputs::default()
+        };
+        let rule = inputs
+            .build_rule(&items(&["img1.jpg", "img10.jpg"]), ExtensionScope::Stem)
+            .expect("no pattern");
+        assert_eq!(rule.apply("img1", 0), "img0001");
+    }
+
+    #[test]
+    fn build_rule_pad_honors_target() {
+        let inputs = RuleInputs {
+            op: Operation::Pad,
+            pad_auto: false,
+            pad_width: 3,
+            pad_target: NumberTarget::Last,
+            ..RuleInputs::default()
+        };
+        let rule = inputs
+            .build_rule(&items(&["a1b2.txt"]), ExtensionScope::Stem)
+            .expect("no pattern");
+        assert_eq!(rule.apply("a1b2", 0), "a1b002");
+    }
+
+    /// 既定値は「置換・無変換」。ダイアログを開いた直後に何も改名されない状態であること。
+    #[test]
+    fn default_inputs_are_identity_replace() {
+        let inputs = RuleInputs::default();
+        assert_eq!(inputs.op, Operation::Replace);
+        let rule = inputs
+            .build_rule(&items(&["a.txt"]), ExtensionScope::Stem)
+            .expect("no pattern");
+        assert_eq!(rule.apply("a", 0), "a");
+    }
+
+    /// 「拡張子も対象にする」は連番のときだけ文言が変わる（拡張子が消えるため）。
+    #[test]
+    fn ext_check_label_differs_for_sequence() {
+        let seq = ext_check_label(Operation::Sequence);
+        assert!(!seq.is_empty());
+        assert_ne!(seq, ext_check_label(Operation::Replace));
+        assert_eq!(
+            ext_check_label(Operation::Replace),
+            ext_check_label(Operation::Pad)
+        );
     }
 }
