@@ -1299,9 +1299,13 @@ impl FileOperationController {
         }
 
         let active_idx = state.ui.pane_manager.active_pane_index;
+        // 作成・複製系と同じく FS 境界のパスを渡す（`handle_create_dir` 参照）。現状は直後の
+        // `as_compressible()` ガードで接続型 FS がここへ到達しないため実害は無いが、将来
+        // 圧縮能力を持つ接続型 FS が現れたときに同じ取り違えが再発しないよう揃えておく
+        // （ローカルは `Physical` なので `to_path_buf()` と同値・挙動は変わらない）。
         let current_path = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
-            .to_path_buf();
+            .fs_boundary_path();
         let ctx = OperationContext::from_state(state);
 
         // アクティブ FS が圧縮能力を持たない（クラウド等）場合は、アーカイブ名入力ダイアログを

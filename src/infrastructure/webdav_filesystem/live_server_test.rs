@@ -178,9 +178,8 @@ fn live_roundtrip_create_upload_copy_move_delete() {
         std::process::id()
     );
     let work_path = PathBuf::from(&work);
-    writable
-        .create_dir(&work_path, None)
-        .expect("MKCOL work dir");
+    // panic 経路でもサーバー上に残さない（末尾の明示削除はガードに委ねる）。
+    let _guard = WorkDirGuard::create(&fs, work_path.clone());
     assert!(fs.exists(&work_path), "作成したコレクションが存在すること");
 
     // アップロード（PUT のストリーミング経路）。
@@ -242,7 +241,8 @@ fn live_roundtrip_create_upload_copy_move_delete() {
     assert!(fs.exists(&renamed), "改名後の名前で存在すること");
     assert!(!fs.exists(&file_path), "旧名は消えていること");
 
-    // 後片付け: 作業ディレクトリごと再帰削除（DELETE on collection）。
+    // 後片付けは `WorkDirGuard` の Drop が行う（コレクションの再帰 DELETE）。
+    // 削除そのものの確認はここで明示的に 1 度だけ行う。
     writable
         .delete_items(std::slice::from_ref(&work_path), None, None, None, None)
         .expect("DELETE work dir");
@@ -259,6 +259,46 @@ impl crate::domain::job_ui::JobUiDelegate for StubUi {
         _multiple: bool,
     ) -> crate::domain::job_ui::OverwriteChoice {
         self.0
+    }
+}
+
+/// 作業ディレクトリをテスト終了時に必ず片付ける RAII ガード。
+///
+/// 各テストは末尾で明示的に削除するが、途中の `assert!` が落ちるとそこで巻き戻るため、
+/// 実サーバー上に `nextfiler-*` が残る。ライブテストは同じサーバーへ繰り返し流すので、
+/// 失敗のたびに残骸が積み上がってしまう。`Drop` なら panic 経路でも片付く。
+///
+/// 後始末なので失敗は伝播させず警告ログに留める（テスト結果を後始末の失敗で塗り替えない）。
+struct WorkDirGuard {
+    fs: Arc<dyn FileSystem>,
+    path: PathBuf,
+}
+
+impl WorkDirGuard {
+    /// 作業ディレクトリを作成し、片付けを予約したガードを返す。
+    fn create(fs: &Arc<dyn FileSystem>, path: PathBuf) -> Self {
+        fs.as_writable()
+            .expect("webdav is writable")
+            .create_dir(&path, None)
+            .unwrap_or_else(|e| panic!("MKCOL {}: {e}", path.display()));
+        Self {
+            fs: fs.clone(),
+            path,
+        }
+    }
+}
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        if let Some(w) = self.fs.as_writable()
+            && let Err(e) = w.delete_items(std::slice::from_ref(&self.path), None, None, None, None)
+        {
+            log::warn!(
+                "failed to clean up live test dir {}: {e}",
+                self.path.display()
+            );
+            eprintln!("  (cleanup failed for {}: {e})", self.path.display());
+        }
     }
 }
 
@@ -345,7 +385,7 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
         std::process::id()
     );
     let work_path = PathBuf::from(&work);
-    writable.create_dir(&work_path, None).expect("MKCOL work");
+    let _guard = WorkDirGuard::create(&fs, work_path.clone());
 
     // src/a.txt = "SOURCE"、dst/a.txt = "ORIGINAL"（衝突を作る）。
     let src_dir = PathBuf::from(format!("{work}/src"));
@@ -409,11 +449,7 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
         );
     }
 
-    // 後片付け。
-    writable
-        .delete_items(std::slice::from_ref(&work_path), None, None, None, None)
-        .expect("DELETE work");
-    assert!(!fs.exists(&work_path));
+    // 後片付けは `WorkDirGuard` の Drop に任せる。
 }
 
 #[test]
@@ -453,7 +489,7 @@ fn live_large_file_streaming_and_progress() {
         base.trim_end_matches('/'),
         std::process::id()
     ));
-    writable.create_dir(&work, None).expect("MKCOL work");
+    let _guard = WorkDirGuard::create(&fs, work.clone());
 
     const CHUNK: usize = 64 * 1024;
     const CHUNKS: usize = 16; // 合計 1 MiB
@@ -507,7 +543,5 @@ fn live_large_file_streaming_and_progress() {
     assert_eq!(downloaded.len() as u64, total, "ダウンロードのバイト数");
     assert_eq!(downloaded, payload, "内容が一致すること（バイナリ安全性）");
 
-    writable
-        .delete_items(std::slice::from_ref(&work), None, None, None, None)
-        .expect("DELETE work");
+    // 後片付けは `WorkDirGuard` の Drop に任せる。
 }

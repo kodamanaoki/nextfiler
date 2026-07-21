@@ -96,10 +96,26 @@ impl WebDavFileSystem {
 
 /// [`Path`] をサーバー上の絶対パス（`/` 区切り）へ変換する。
 ///
-/// `VirtualPath::WebDav` は `to_fs_path()` でサーバー上の絶対パスを渡してくるため、
-/// ここでは Windows の `\` を `/` へ直し、先頭 `/` を保証するだけでよい。
+/// # 呼び出し規約
+///
+/// 渡すのは **`VirtualPath::fs_boundary_path()` 由来のサーバー絶対パス**（`/dav/docs`）であって、
+/// 正規 URL（`webdav://user@host:port/dav/docs`）ではない。
+///
+/// この区別は実際に事故になった: コントローラが `to_path_buf()`（接続型では正規 URL を返す）を
+/// 渡していたため `MKCOL /webdav://alice@host:8080/new` が送られ、症状がサーバーの 409 としてしか
+/// 出ず、原因特定にアクセスログが必要だった。本関数は先頭に `/` を足すだけなので、URL を渡されても
+/// **それらしいサーバーパスに化けてしまう**。そこで規約違反をここで検出して鳴らす。
 fn to_server_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
+    // スキーム付き URL が紛れ込んだら呼び出し側のパス取り違え。開発・テスト時は落として即座に
+    // 気づけるようにし、リリースではログに残して続行する（黙って 409 になるより原因を追える）。
+    debug_assert!(
+        !raw.contains("://"),
+        "WebDAV FS へ正規 URL が渡された（fs_boundary_path() を使うこと）: {raw}"
+    );
+    if raw.contains("://") {
+        log::warn!("WebDAV FS received a URL instead of a server path: {raw}");
+    }
     if raw.is_empty() {
         return "/".to_string();
     }
