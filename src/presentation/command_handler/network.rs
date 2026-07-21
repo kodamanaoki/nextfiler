@@ -8,6 +8,7 @@ use crate::presentation::dialogs::ftp_connect_dialog::FtpConnectDialog;
 use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
+use crate::presentation::dialogs::webdav_connect_dialog::WebDavConnectDialog;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
@@ -36,6 +37,11 @@ impl NetworkHandler {
 
         if id_val == menu::IDM_NET_FTP_CONNECT {
             Self::handle_ftp_connect(window, state, None, None, None, None);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_NET_WEBDAV_CONNECT {
+            Self::handle_webdav_connect(window, state, None, None, None, None, None);
             return Some(LRESULT(0));
         }
 
@@ -481,6 +487,132 @@ impl NetworkHandler {
                     &crate::fl!("ftp-connect-error-title"),
                     &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
                 );
+                LayoutController::restore_active_pane_focus(state);
+            }
+        }
+    }
+
+    /// WebDAV 接続フロー: 接続ダイアログ →（HTTPS なら証明書 TOFU）→ 資格情報の事前検証
+    /// → 永続化＋FS 生成 → ナビゲート。FTP のフローと同型。
+    ///
+    /// `initial_*` はアドレスバーで `webdav://` / `davs://` を開こうとして未接続だった場合の
+    /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_webdav_connect(
+        window: HWND,
+        state: &mut WindowState,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_path: Option<&str>,
+        initial_user: Option<&str>,
+        initial_secure: Option<bool>,
+    ) {
+        use crate::infrastructure::cert_tofu::CertStatus;
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let Some(result) = WebDavConnectDialog::show(
+            window,
+            h_font,
+            initial_host,
+            initial_port,
+            initial_path,
+            initial_user,
+            initial_secure,
+        ) else {
+            LayoutController::restore_active_pane_focus(state);
+            return;
+        };
+
+        let connections = state.services.webdav_connections.clone();
+        let show_error = |window: HWND, e: &crate::domain::error::AppError| {
+            DialogHelper::show_error_message(
+                window,
+                &crate::fl!("webdav-connect-error-title"),
+                &crate::fl!("webdav-connect-error-failed", message = e.to_string()),
+            );
+        };
+
+        // HTTPS のみ証明書 TOFU: 認証前に証明書を取得し、未知／不一致なら受理を確認する。
+        if result.secure {
+            match connections.probe_cert(&result.host, result.port) {
+                Ok(captured) => {
+                    let accept = match &captured.status {
+                        CertStatus::Match => true,
+                        CertStatus::New => Self::confirm_yes_no(
+                            window,
+                            &crate::fl!("webdav-tofu-title"),
+                            &crate::fl!(
+                                "webdav-tofu-unknown-cert",
+                                host = result.host.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                        ),
+                        CertStatus::Mismatch { stored } => Self::confirm_yes_no(
+                            window,
+                            &crate::fl!("webdav-tofu-title"),
+                            &crate::fl!(
+                                "webdav-tofu-mismatch",
+                                host = result.host.clone(),
+                                stored = stored.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                        ),
+                    };
+                    if !accept {
+                        LayoutController::restore_active_pane_focus(state);
+                        return;
+                    }
+                    if !matches!(captured.status, CertStatus::Match)
+                        && let Err(e) =
+                            connections.trust_cert(&result.host, result.port, &captured.fingerprint)
+                    {
+                        log::error!("Failed to record WebDAV certificate: {}", e);
+                    }
+                }
+                Err(e) => {
+                    show_error(window, &e);
+                    LayoutController::restore_active_pane_focus(state);
+                    return;
+                }
+            }
+        }
+
+        // 資格情報と開始パスを事前検証する（実際に PROPFIND まで通す）。誤資格情報のまま
+        // register すると、遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI
+        // 保存・キャッシュ済みになりうる。ここで先に確かめ、失敗なら保存・キャッシュを回避する。
+        if let Err(e) = connections.probe_auth(
+            &result.host,
+            result.port,
+            result.secure,
+            &result.path,
+            result.credential.as_ref(),
+        ) {
+            show_error(window, &e);
+            LayoutController::restore_active_pane_focus(state);
+            return;
+        }
+
+        // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
+        match connections.register(
+            &result.host,
+            result.port,
+            &result.user,
+            result.secure,
+            result.credential,
+            result.save_credentials,
+        ) {
+            Ok(_fs) => {
+                let vpath = crate::domain::virtual_path::VirtualPath::WebDav {
+                    host: result.host,
+                    port: result.port,
+                    user: result.user,
+                    path: result.path,
+                    secure: result.secure,
+                };
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
+            }
+            Err(e) => {
+                show_error(window, &e);
                 LayoutController::restore_active_pane_focus(state);
             }
         }
