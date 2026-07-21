@@ -228,3 +228,168 @@ fn live_roundtrip_create_upload_copy_move_delete() {
         .expect("DELETE work dir");
     assert!(!fs.exists(&work_path), "削除後は存在しないこと");
 }
+
+/// 指定した選択を返すだけの `JobUiDelegate`（衝突解決の分岐を実サーバーで確かめるため）。
+struct StubUi(crate::domain::job_ui::OverwriteChoice);
+
+impl crate::domain::job_ui::JobUiDelegate for StubUi {
+    fn ask_overwrite(
+        &self,
+        _file_name: &str,
+        _multiple: bool,
+    ) -> crate::domain::job_ui::OverwriteChoice {
+        self.0
+    }
+}
+
+/// ファイル全体を読み出す小さなヘルパー。
+fn read_all(fs: &dyn FileSystem, path: &Path) -> Vec<u8> {
+    let mut buf = Vec::new();
+    fs.open_read(path)
+        .unwrap_or_else(|e| panic!("open_read {}: {e}", path.display()))
+        .read_to_end(&mut buf)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    buf
+}
+
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_existing_entries_are_addressable() {
+    // 一覧に出た項目を実際に「引ける」ことを確かめる。パーセントエンコードの往復
+    // （`encode_path` → サーバー → `href_to_server_path`）が壊れていると、一覧は出るのに
+    // stat / ダウンロード / 列挙が 404 になる、という形で表面化する。
+    //
+    // 対象はサーバー上の実データをそのまま使う（名前をハードコードしない）。空白・多バイト・
+    // `+` や `#`・`&` を含む名前が置かれていれば、それらが自動的に検証対象になる。
+    let Some((_d, fs, base)) = connect() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+
+    let items = collect_directory(fs.as_ref(), Path::new(&base)).expect("list base path");
+    assert!(
+        !items.is_empty(),
+        "検証対象が無い（サーバーに何か置いてください）"
+    );
+
+    for item in &items {
+        // 一時作業ディレクトリ（他テストと並行実行され得る）は対象外。
+        if item.name.starts_with("nextfiler-live-") {
+            continue;
+        }
+        if item.is_dir() {
+            // 空白・多バイトを含むディレクトリ名でも PROPFIND できること。
+            let children = collect_directory(fs.as_ref(), &item.path)
+                .unwrap_or_else(|e| panic!("list dir {:?}: {e}", item.name));
+            eprintln!("  [D] {} -> {} children", item.name, children.len());
+        } else {
+            // stat とダウンロードが一致すること（`+` や `#` を含む名前が壊れていないか）。
+            let stat = fs
+                .get_item(&item.path)
+                .unwrap_or_else(|e| panic!("stat file {:?}: {e}", item.name));
+            assert_eq!(
+                stat.size, item.size,
+                "{:?}: 一覧と stat でサイズが食い違う",
+                item.name
+            );
+            let body = read_all(fs.as_ref(), &item.path);
+            assert_eq!(
+                body.len() as u64,
+                item.size,
+                "{:?}: ダウンロードしたバイト数がサイズと一致しない",
+                item.name
+            );
+            eprintln!("  [F] {} -> {} bytes OK", item.name, body.len());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_copy_conflict_respects_skip_and_overwrite() {
+    // サーバーサイド COPY の衝突解決を実サーバーで確かめる。`supports_native_transfer = true`
+    // のため、この経路が同一サーバー内コピーの主経路になる（共通層のストリーミングは通らない）。
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+
+    let Some((_d, fs, base)) = connect() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+    let writable = fs.as_writable().expect("webdav is writable");
+
+    let work = format!(
+        "{}/nextfiler-conflict-{}",
+        base.trim_end_matches('/'),
+        std::process::id()
+    );
+    let work_path = PathBuf::from(&work);
+    writable.create_dir(&work_path, None).expect("MKCOL work");
+
+    // src/a.txt = "SOURCE"、dst/a.txt = "ORIGINAL"（衝突を作る）。
+    let src_dir = PathBuf::from(format!("{work}/src"));
+    let dst_dir = PathBuf::from(format!("{work}/dst"));
+    writable.create_dir(&src_dir, None).expect("MKCOL src");
+    writable.create_dir(&dst_dir, None).expect("MKCOL dst");
+
+    let put = |path: &Path, body: &[u8]| {
+        let mut w = writable
+            .open_write(path, Some(body.len() as u64), None, None)
+            .expect("open_write");
+        w.write_all(body).expect("write");
+        w.flush().expect("flush");
+    };
+    let src_file = PathBuf::from(format!("{work}/src/a.txt"));
+    let dst_file = PathBuf::from(format!("{work}/dst/a.txt"));
+    put(&src_file, b"SOURCE");
+    put(&dst_file, b"ORIGINAL");
+
+    // Skip: 宛先は元のままでなければならない（無確認上書きの回帰防止）。
+    {
+        let ui = StubUi(OverwriteChoice::Skip);
+        let mut conflict = ConflictResolver::new(&ui, false);
+        writable
+            .copy_items(
+                std::slice::from_ref(&src_file),
+                None,
+                &dst_dir,
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+            .expect("copy_items (skip) should not error");
+        assert_eq!(
+            read_all(fs.as_ref(), &dst_file),
+            b"ORIGINAL".to_vec(),
+            "Skip を選んだのに宛先が上書きされている"
+        );
+    }
+
+    // Overwrite: 宛先が置き換わること（Overwrite: T がサーバーに受理されること）。
+    {
+        let ui = StubUi(OverwriteChoice::Overwrite);
+        let mut conflict = ConflictResolver::new(&ui, false);
+        writable
+            .copy_items(
+                std::slice::from_ref(&src_file),
+                None,
+                &dst_dir,
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+            .expect("copy_items (overwrite)");
+        assert_eq!(
+            read_all(fs.as_ref(), &dst_file),
+            b"SOURCE".to_vec(),
+            "Overwrite を選んだのに宛先が置き換わっていない"
+        );
+    }
+
+    // 後片付け。
+    writable
+        .delete_items(std::slice::from_ref(&work_path), None, None, None, None)
+        .expect("DELETE work");
+    assert!(!fs.exists(&work_path));
+}
