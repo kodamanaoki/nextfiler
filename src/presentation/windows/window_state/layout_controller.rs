@@ -266,10 +266,16 @@ impl LayoutController {
             config.window.preview_visible = state.ui.layout_state.preview_visible;
             config.window.preview_width = Some(state.ui.layout_state.preview_width_px);
             // ツリーのセクション見出しの折りたたみ状態（#659）。折りたたみ中のものだけを保存し、
-            // 一覧に無いセクションは次回起動で既定＝展開になる。全展開でも `Some([])` を書き出す
-            // （`None`＝未保存と区別する必要は無いが、常に現在の状態で上書きする方が単純）。
-            config.window.collapsed_tree_sections =
-                Some(TreeController::collect_collapsed_sections(state));
+            // 一覧に無いセクションは次回起動で既定＝展開になる（全展開なら `Some([])`）。
+            //
+            // ツリービューが無いときは書き換えない。`collect_collapsed_sections` は状態を読めない
+            // 場合も空 Vec を返すため、そのまま代入すると「読めなかった」と「全部展開されている」
+            // を取り違えて、保存済みの折りたたみ状態を消してしまう。他のフィールドが常に生きて
+            // いる `layout_state` から取るのに対し、ここだけ外部コンポーネントの生存に依存する。
+            if state.ui.tree_view_state.view.is_some() {
+                config.window.collapsed_tree_sections =
+                    Some(TreeController::collect_collapsed_sections(state));
+            }
 
             // Save navigation history from active pane
             if !state.ui.pane_manager.panes.is_empty() {

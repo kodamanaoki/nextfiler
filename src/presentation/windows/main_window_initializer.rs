@@ -23,6 +23,9 @@ impl MainWindowInitializer {
     /// 一括 `set_model` し、返ったノードハンドルへ VirtualPath・実アイコン・（クラウドは）
     /// カスタム SVG アイコンを割り当てる。クラウドルートはロール解決対象から外す (#477)。
     fn build_tree_roots(state: &mut WindowState, tv: &dyn TreeViewOperation) {
+        use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         use crate::infrastructure::system_icon::get_file_icon_index;
 
         // 再構築（設定変更等）に備え、旧モデルに紐づくノードの台帳を掃除する。
@@ -137,14 +140,14 @@ impl MainWindowInitializer {
         specs.push(RootSpec {
             item: FileItem::new(
                 crate::fl!("tree-section-pinned"),
-                std::path::PathBuf::from("pinned://"),
+                std::path::PathBuf::from(PINNED_ROOT_PATH),
                 FileType::Directory,
                 0,
                 None,
                 0,
             ),
-            vpath: VirtualPath::Physical(std::path::PathBuf::from("pinned://")),
-            icon: header_icon("pinned://"),
+            vpath: VirtualPath::Physical(std::path::PathBuf::from(PINNED_ROOT_PATH)),
+            icon: header_icon(PINNED_ROOT_PATH),
             resolved: true,
         });
 
@@ -154,14 +157,14 @@ impl MainWindowInitializer {
         specs.push(RootSpec {
             item: FileItem::new(
                 crate::fl!("tree-section-drives"),
-                std::path::PathBuf::from("drives://"),
+                std::path::PathBuf::from(DRIVES_ROOT_PATH),
                 FileType::Directory,
                 0,
                 None,
                 0,
             ),
-            vpath: VirtualPath::Physical(std::path::PathBuf::from("drives://")),
-            icon: header_icon("drives://"),
+            vpath: VirtualPath::Physical(std::path::PathBuf::from(DRIVES_ROOT_PATH)),
+            icon: header_icon(DRIVES_ROOT_PATH),
             resolved: true,
         });
 
@@ -187,6 +190,9 @@ impl MainWindowInitializer {
             .collect();
         // セクション見出しは折りたたみ指定が無いときだけ展開する。ノードの初期状態は未展開の
         // ため、展開しないこと自体が「折りたたみ」の復元になる（子は取り付け済みで隠れるだけ）。
+        // `root_path` は保存側（`collect_collapsed_sections`）が返すキーと一致していなければ
+        // ならないため、両者が突き合わせている `*_ROOT_PATH` 定数を必ず渡す（リテラル直書きは
+        // 片側だけずれても気づけない）。
         let expand_section = |root_path: &str, node: usize| {
             if !collapsed_sections.contains(root_path) {
                 tv.expand_node(node);
@@ -222,14 +228,14 @@ impl MainWindowInitializer {
             specs.push(RootSpec {
                 item: FileItem::new(
                     crate::fl!("tree-section-cloud"),
-                    std::path::PathBuf::from("cloud://"),
+                    std::path::PathBuf::from(CLOUD_ROOT_PATH),
                     FileType::Directory,
                     0,
                     None,
                     0,
                 ),
-                vpath: VirtualPath::Physical(std::path::PathBuf::from("cloud://")),
-                icon: header_icon("cloud://"),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from(CLOUD_ROOT_PATH)),
+                icon: header_icon(CLOUD_ROOT_PATH),
                 resolved: true,
             });
             Some(idx)
@@ -319,7 +325,7 @@ impl MainWindowInitializer {
                 }
                 state.ui.tree_view_state.item_map.insert(*node, vpath);
             }
-            expand_section("drives://", drives_node);
+            expand_section(DRIVES_ROOT_PATH, drives_node);
         }
 
         // ピン留めセクション直下にピンを config 順で展開済みで追加する（#657）。
@@ -332,7 +338,7 @@ impl MainWindowInitializer {
             for (node, spec) in handles.iter().zip(pinned_children.iter()) {
                 register(state, *node, spec);
             }
-            expand_section("pinned://", pinned_node);
+            expand_section(PINNED_ROOT_PATH, pinned_node);
         }
 
         // クラウドセクション直下に有効サービスを展開済みで追加する。
@@ -346,7 +352,7 @@ impl MainWindowInitializer {
             for (node, spec) in handles.iter().zip(cloud_children.iter()) {
                 register(state, *node, spec);
             }
-            expand_section("cloud://", cloud_node);
+            expand_section(CLOUD_ROOT_PATH, cloud_node);
         }
     }
 

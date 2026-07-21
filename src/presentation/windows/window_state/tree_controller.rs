@@ -2496,4 +2496,79 @@ mod tests {
         tv.expand_node(node);
         tv.set_children(node, vec![dir_item("child")]);
     }
+
+    // ---- collect_collapsed_sections (#659) ---------------------------------
+
+    /// セクション見出しのルート（疑似パスは `Physical` 表現で item_map に載る）。
+    fn section_root(root_path: &str) -> (VirtualPath, FileItem) {
+        (
+            VirtualPath::Physical(PathBuf::from(root_path)),
+            dir_item(root_path),
+        )
+    }
+
+    /// 折りたたみ中のセクション見出しだけが収集される。展開済みセクションと、
+    /// 折りたたみ中でもセクションでないノードは含めない。
+    #[test]
+    fn collect_collapsed_sections_reports_only_collapsed_section_headers() {
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(DRIVES_ROOT_PATH),
+                section_root(PINNED_ROOT_PATH),
+                // セクションではない通常ノード。折りたたみでも収集対象外。
+                (VirtualPath::from_string("C:\\p"), dir_item("C:\\p")),
+            ],
+        );
+        // ピン留めだけ展開する（ドライブと C:\p は未展開＝折りたたみのまま）。
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.expand_node(roots[1]);
+        }
+
+        let collapsed = TreeController::collect_collapsed_sections(&state);
+
+        assert_eq!(
+            collapsed,
+            vec![DRIVES_ROOT_PATH.to_string()],
+            "折りたたみ中のセクションのみ。展開済みの pinned:// と非セクションの C:\\p は入らない"
+        );
+    }
+
+    /// 全セクションが展開済みなら空になる（＝config へは「折りたたみ無し」が保存される）。
+    #[test]
+    fn collect_collapsed_sections_is_empty_when_all_expanded() {
+        use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(DRIVES_ROOT_PATH),
+                section_root(CLOUD_ROOT_PATH),
+            ],
+        );
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            for &node in &roots {
+                tv.expand_node(node);
+            }
+        }
+
+        assert!(TreeController::collect_collapsed_sections(&state).is_empty());
+    }
+
+    /// ツリービュー未設定なら空を返す（呼び出し側はこれを「全展開」と混同しないよう、
+    /// `save_config` 側で `view.is_some()` を確認してから保存する）。
+    #[test]
+    fn collect_collapsed_sections_without_view_is_empty() {
+        let (state, _fs) = create_test_state();
+        assert!(state.ui.tree_view_state.view.is_none());
+        assert!(TreeController::collect_collapsed_sections(&state).is_empty());
+    }
 }
