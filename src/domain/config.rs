@@ -542,6 +542,15 @@ pub struct WindowConfig {
     /// `preview_width_px` 既定）を使う。ユーザーが splitter で変えた値をここへ保存する。
     #[serde(default)]
     pub preview_width: Option<i32>,
+    /// ツリーのセクション見出しのうち、**折りたたまれている**ものの疑似ルートパス
+    /// （`"drives://"` / `"pinned://"` / `"cloud://"` 等）の一覧（#659）。
+    ///
+    /// 「折りたたみ側」を持つことで、**ここに無いセクションは既定＝展開**になる。
+    /// セクション構成が変わっても（クラウド無効化・セクション追加）欠損キーは自動的に
+    /// 展開へフォールバックするため、移行処理が要らない。旧 config（フィールド無し）は
+    /// `serde(default)` で `None`＝全展開。
+    #[serde(default)]
+    pub collapsed_tree_sections: Option<Vec<String>>,
 }
 
 impl Default for WindowConfig {
@@ -563,6 +572,7 @@ impl Default for WindowConfig {
             right_active_tab_index: None,
             preview_visible: false,
             preview_width: None,
+            collapsed_tree_sections: None,
         }
     }
 }
@@ -608,6 +618,61 @@ mod tests {
         assert_eq!(config.left_active_tab_index, None);
         assert_eq!(config.right_tabs, None);
         assert_eq!(config.right_active_tab_index, None);
+        // 既定は「折りたたみ無し」＝全セクション展開 (#659)
+        assert_eq!(config.collapsed_tree_sections, None);
+    }
+
+    /// 折りたたみセクション一覧が TOML を往復しても順序込みで保たれること (#659)。
+    #[test]
+    fn test_collapsed_tree_sections_roundtrip() {
+        let config = AppConfig {
+            window: WindowConfig {
+                collapsed_tree_sections: Some(vec![
+                    "drives://".to_string(),
+                    "cloud://".to_string(),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let loaded = roundtrip(config);
+
+        assert_eq!(
+            loaded.window.collapsed_tree_sections,
+            Some(vec!["drives://".to_string(), "cloud://".to_string()])
+        );
+    }
+
+    /// 「全セクション展開」を空 Vec として明示保存しても往復すること (#659)。
+    #[test]
+    fn test_collapsed_tree_sections_empty_roundtrip() {
+        let config = AppConfig {
+            window: WindowConfig {
+                collapsed_tree_sections: Some(Vec::new()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let loaded = roundtrip(config);
+
+        assert_eq!(loaded.window.collapsed_tree_sections, Some(Vec::new()));
+    }
+
+    /// 当該キーを持たない旧 config は `None`（＝全展開）へフォールバックすること (#659)。
+    /// `None` は TOML へ書き出されないため、既定 config の直列化がそのまま旧形式になる。
+    #[test]
+    fn test_collapsed_tree_sections_absent_in_old_config() {
+        let toml_str =
+            toml::to_string(&AppConfig::default()).expect("failed to serialize AppConfig");
+        assert!(
+            !toml_str.contains("collapsed_tree_sections"),
+            "None は TOML へ書き出されない前提: {toml_str}"
+        );
+
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("failed to deserialize AppConfig");
+        assert_eq!(loaded.window.collapsed_tree_sections, None);
     }
 
     #[test]

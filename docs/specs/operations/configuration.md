@@ -55,6 +55,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `left_pane_path` / `right_pane_path` | `Option<String>` | `None` | 各ペインの表示パス |
 | `left_tabs` / `right_tabs` | `Option<Vec<String>>` | `None` | 各ペインのタブ一覧（パス） |
 | `left_active_tab_index` / `right_active_tab_index` | `Option<usize>` | `None` | 各ペインのアクティブタブ |
+| `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"`）。ここに無いセクションは展開扱い |
 
 #### ThemeConfig
 
@@ -130,6 +131,7 @@ is_maximized = false
 is_dual_pane = true
 show_tree_view = true
 splitter_pos = 0.5
+collapsed_tree_sections = ["drives://"]
 
 [theme]
 mode = "dark"
