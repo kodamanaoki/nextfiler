@@ -1,7 +1,7 @@
 use super::WindowState;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
-use crate::presentation::windows::window_state::FocusedPane;
+use crate::presentation::windows::window_state::{FocusedPane, TreeController};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
@@ -265,6 +265,11 @@ impl LayoutController {
             // プレビューペイン（#796）の表示状態/幅（論理px）を永続化する。
             config.window.preview_visible = state.ui.layout_state.preview_visible;
             config.window.preview_width = Some(state.ui.layout_state.preview_width_px);
+            // ツリーのセクション見出しの折りたたみ状態（#659）。折りたたみ中のものだけを保存し、
+            // 一覧に無いセクションは次回起動で既定＝展開になる。全展開でも `Some([])` を書き出す
+            // （`None`＝未保存と区別する必要は無いが、常に現在の状態で上書きする方が単純）。
+            config.window.collapsed_tree_sections =
+                Some(TreeController::collect_collapsed_sections(state));
 
             // Save navigation history from active pane
             if !state.ui.pane_manager.panes.is_empty() {

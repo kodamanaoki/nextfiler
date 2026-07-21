@@ -174,6 +174,25 @@ impl MainWindowInitializer {
             .map(|repo| repo.load())
             .unwrap_or_default();
 
+        // セクション見出しの折りたたみ状態を復元する（#659）。config は「折りたたみ側」だけを
+        // 保持するため、**一覧に無いセクションは既定＝展開**になる。クラウド無効化やセクション
+        // 追加で構成が変わっても、欠損キーは自動的に展開へフォールバックする。
+        let collapsed_sections: std::collections::HashSet<&str> = config
+            .window
+            .collapsed_tree_sections
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str)
+            .collect();
+        // セクション見出しは折りたたみ指定が無いときだけ展開する。ノードの初期状態は未展開の
+        // ため、展開しないこと自体が「折りたたみ」の復元になる（子は取り付け済みで隠れるだけ）。
+        let expand_section = |root_path: &str, node: usize| {
+            if !collapsed_sections.contains(root_path) {
+                tv.expand_node(node);
+            }
+        };
+
         // クラウドサービスの定義（ラベル/ルートパス/SVG/有効判定）は cloud:// の合成
         // リスティングと共有の単一ソース（cloud_services）から引く。
         let cloud_children: Vec<RootSpec> = crate::application::navigator::cloud_services()
@@ -300,7 +319,7 @@ impl MainWindowInitializer {
                 }
                 state.ui.tree_view_state.item_map.insert(*node, vpath);
             }
-            tv.expand_node(drives_node);
+            expand_section("drives://", drives_node);
         }
 
         // ピン留めセクション直下にピンを config 順で展開済みで追加する（#657）。
@@ -313,7 +332,7 @@ impl MainWindowInitializer {
             for (node, spec) in handles.iter().zip(pinned_children.iter()) {
                 register(state, *node, spec);
             }
-            tv.expand_node(pinned_node);
+            expand_section("pinned://", pinned_node);
         }
 
         // クラウドセクション直下に有効サービスを展開済みで追加する。
@@ -327,7 +346,7 @@ impl MainWindowInitializer {
             for (node, spec) in handles.iter().zip(cloud_children.iter()) {
                 register(state, *node, spec);
             }
-            tv.expand_node(cloud_node);
+            expand_section("cloud://", cloud_node);
         }
     }
 

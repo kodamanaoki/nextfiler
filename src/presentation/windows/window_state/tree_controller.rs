@@ -164,7 +164,18 @@ impl TreeController {
                 // - 矢印カーソルでの移動先フォルダーを勝手に展開しない（実機指摘 #11）。
                 // - 起動時カレント C:\ が「▼ 展開済み表示なのに子が無い」不整合にならない（#9）。
                 // 対象ノードの子は、ユーザーが ▶ クリック/→ キーで明示展開したときに populate される。
+                //
+                // **セクション見出しも展開しない**（#659）。祖先チェーンは `C:\` の上に `drives://`、
+                // クラウド配下では `cloud://` を含むため、ここで展開すると折りたたみ永続化が
+                // 毎回上書きされてしまう（既定カレントの `C:\` で「ドライブ」が必ず再展開される）。
+                // セクションの展開状態は「起動時の復元（build_tree_roots）＋ユーザーの明示操作」
+                // だけで決まるものとし、ナビゲーションでは変えない。折りたたみ中のセクション配下が
+                // カレントのときはツリー上のハイライトが隠れるだけで、一覧表示には影響しない。
+                let is_section = crate::application::navigator::is_section_root(
+                    &path.to_path_buf().to_string_lossy(),
+                );
                 if path != &current_vpath
+                    && !is_section
                     && let Some(tv) = &state.ui.tree_view_state.view
                 {
                     tv.expand_node(h_item);
@@ -196,6 +207,28 @@ impl TreeController {
 
         // ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
         Self::reconcile_tree_watchers(state, hwnd);
+    }
+
+    /// 現在**折りたたまれている**セクション見出しの疑似ルートパス一覧を、ツリーの実状態から
+    /// 収集する（#659。config 永続化用で `LayoutController::save_config` から呼ぶ）。
+    ///
+    /// 展開状態の単一ソースはツリーモデル側なので、別途フラグを持たずここで毎回引き直す。
+    /// セクションの判定は `is_section_root` レジストリに委ねるため、セクションが増えても
+    /// （WSL #658 等）この関数は変更不要。
+    pub fn collect_collapsed_sections(state: &WindowState) -> Vec<String> {
+        let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
+            return Vec::new();
+        };
+        tv.root_nodes()
+            .into_iter()
+            .filter_map(|node| {
+                let vpath = state.ui.tree_view_state.item_map.get(&node)?;
+                let root_path = vpath.to_path_buf().to_string_lossy().into_owned();
+                (crate::application::navigator::is_section_root(&root_path)
+                    && !tv.is_node_expanded(node))
+                .then_some(root_path)
+            })
+            .collect()
     }
 
     /// 「ドライブ」セクション（`drives://`, #656）の子を現在の `list_drives()` へ差分同期する。
