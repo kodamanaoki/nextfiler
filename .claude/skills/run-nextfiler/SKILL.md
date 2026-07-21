@@ -79,6 +79,11 @@ Use this to assert layout/geometry without eyeballing pixels. **The tree and the
 are the custom class `NextFilerItemListView` (id 4 = tree, id 5 = list)** — filtering for
 `SysListView32` / `SysTreeView32` finds nothing.
 
+The app inherits the driver's stdout/stderr, so its `[INFO]` log lines are interleaved with
+the lines above. Match on the shape you want (`id=`, `hwnd=`, `printwindow_ok=`) rather than
+assuming the driver's output is contiguous. The upside is that a startup panic is visible in
+the same stream — see Troubleshooting.
+
 Open a specific folder before capturing:
 
 ```powershell
@@ -170,7 +175,8 @@ Unit/integration tests. Some require Win32 APIs and only run on Windows (CI is
 - **`timed out ... waiting for other NextFiler instance(s) to exit`** — `-Wait` hit its
   timeout; the other instance is still up. Raise `-WaitTimeoutSec`, or ask the user to stop it.
 - **`process exited before showing a window`** — the launch forwarded to an existing instance
-  (see above) or panicked at startup. Check the log; the app logs to stderr/its log sink.
+  (see above) or panicked at startup. The app inherits the driver's stdout/stderr, so its log
+  lines (and any panic) appear inline in the driver's own output — read them there.
 - **`no main window within timeout`** — the process is alive but never created a window within
   20s. Rare; increase settle time or re-run. The window title is `NextFiler`.
 - **Screenshot is black** — you (or a code change) used `BitBlt`/`CopyFromScreen` on the

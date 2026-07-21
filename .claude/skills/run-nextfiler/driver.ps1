@@ -71,7 +71,9 @@ $ErrorActionPreference = "Stop"
 if (-not (Test-Path $Exe)) {
   throw "exe not found: $Exe  (build it first: cargo build)"
 }
-$exeFull = (Resolve-Path $Exe).Path
+# .ProviderPath, not .Path -- see the launch block below: a PSDrive-qualified path is not
+# resolvable by ProcessStartInfo, which is what consumes this.
+$exeFull = (Resolve-Path $Exe).ProviderPath
 
 # --- single-instance guard -------------------------------------------------
 # The pipe name is keyed only by USERNAME, so ANY running nextfiler.exe for this user
@@ -175,17 +177,40 @@ public static class NfDriver {
 [NfDriver]::Dpi()
 
 # --- launch ----------------------------------------------------------------
-# Pass StartPath as ONE quoted argument. Start-Process -ArgumentList joins array elements
-# with spaces and does not quote them, so an unquoted "C:\Program Files" would reach the app
-# as two args and the folder would not open. Wrapping in embedded quotes keeps it one argv
-# entry (Rust reads args via CommandLineToArgvW, which unquotes it).
-$startArg = $null
+# Let .NET build the command line; never hand-quote StartPath. Start-Process -ArgumentList
+# takes a RAW command-line string and escapes nothing, so both naive forms are wrong:
+# passing the path bare splits "C:\Program Files" into two argv entries, while wrapping it
+# in quotes makes a trailing backslash escape the closing quote ("W:\" -> argv W:" -- the
+# drive-root bug). ProcessStartInfo.ArgumentList applies the full Win32 quoting rules per
+# element, so spaces and trailing backslashes both survive CommandLineToArgvW on the Rust
+# side.
+#
+# Use .ProviderPath, never .Path, in all three places a path reaches .NET here -- the exe
+# (resolved way above), the working directory, and the argument. .Path is PSDrive-qualified,
+# so under a custom drive it reads "NfT:\System32", which neither .NET nor the app can
+# resolve; Process.Start throws outright on such a FileName or WorkingDirectory.
+#
+# ArgumentList requires UseShellExecute=false, which has two further consequences:
+#   - WorkingDirectory no longer defaults to the shell's location, so it is set explicitly to
+#     match what Start-Process used to do.
+#   - The app inherits our stdout/stderr, so its log lines interleave with this script's own
+#     output. That is deliberate: it is what makes a startup panic visible to the caller.
+#     Do NOT "fix" it with RedirectStandardOutput unless you also drain the pipe -- measured:
+#     the app stalls after ~4KB of log output once nobody is reading the other end.
+$psi = [System.Diagnostics.ProcessStartInfo]::new($exeFull)
+$psi.UseShellExecute = $false
+$psi.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 if ($StartPath) {
   if (-not (Test-Path $StartPath -PathType Container)) { throw "StartPath is not a directory: $StartPath" }
-  $startArg = '"' + (Resolve-Path $StartPath).Path + '"'
+  # -PathType Container is true for non-filesystem containers too (registry keys and the
+  # like), so check the provider before handing the path to the app.
+  $startResolved = Resolve-Path $StartPath
+  if ($startResolved.Provider.Name -ne "FileSystem") {
+    throw "StartPath is not a filesystem directory: $StartPath (provider: $($startResolved.Provider.Name))"
+  }
+  $psi.ArgumentList.Add($startResolved.ProviderPath)
 }
-$p = if ($startArg) { Start-Process -FilePath $exeFull -ArgumentList $startArg -PassThru }
-     else           { Start-Process -FilePath $exeFull -PassThru }
+$p = [System.Diagnostics.Process]::Start($psi)
 Write-Output "launched pid=$($p.Id) exe=$exeFull"
 
 try {
