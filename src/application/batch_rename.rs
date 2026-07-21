@@ -285,7 +285,10 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
                 Replacement::Expand(wildcard_replacement_to_expand(&spec.replace, groups)),
             )
         }
-        SearchMode::Regex => (spec.search.clone(), Replacement::Expand(spec.replace.clone())),
+        SearchMode::Regex => (
+            spec.search.clone(),
+            Replacement::Expand(spec.replace.clone()),
+        ),
     };
 
     let re = regex::RegexBuilder::new(&pattern)
@@ -798,7 +801,10 @@ mod tests {
     fn wildcard_maps_stars_positionally() {
         // DOS の `ren IMG_* photo_*` と同じ感覚。
         assert_eq!(
-            rename_with(&spec(SearchMode::Wildcard, "IMG_*", "photo_*", false), "IMG_001"),
+            rename_with(
+                &spec(SearchMode::Wildcard, "IMG_*", "photo_*", false),
+                "IMG_001"
+            ),
             "photo_001"
         );
     }
@@ -820,7 +826,10 @@ mod tests {
     #[test]
     fn wildcard_is_anchored_to_whole_input() {
         assert_eq!(
-            rename_with(&spec(SearchMode::Wildcard, "IMG_*", "photo_*", false), "xIMG_1"),
+            rename_with(
+                &spec(SearchMode::Wildcard, "IMG_*", "photo_*", false),
+                "xIMG_1"
+            ),
             "xIMG_1"
         );
         // `*` 単体は全体に 1 度だけ一致する（部分一致だと末尾の空一致で 2 度置換されてしまう）。
@@ -972,9 +981,13 @@ mod tests {
         assert_eq!(plan.entries[0].new_name, "photo_001.jpg");
 
         // 全体対象では拡張子まで含めて一致させる必要がある。
-        let full_rule =
-            build_replace_rule(&spec(SearchMode::Wildcard, "IMG_*.jpg", "photo_*.png", false))
-                .unwrap();
+        let full_rule = build_replace_rule(&spec(
+            SearchMode::Wildcard,
+            "IMG_*.jpg",
+            "photo_*.png",
+            false,
+        ))
+        .unwrap();
         let plan = build_plan(
             &items(&[("C:\\d\\IMG_001.jpg", "IMG_001.jpg")]),
             full_rule.as_ref(),

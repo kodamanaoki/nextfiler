@@ -275,6 +275,13 @@ batch-rename-title = Batch Rename
 batch-rename-search-label = Find:
 batch-rename-replace-label = Replace with:
 batch-rename-include-extension = Include file extension
+# Search mode (#936)
+batch-rename-mode-label = Mode:
+batch-rename-mode-fixed = Plain text(&F)
+batch-rename-mode-wildcard = Wildcard(&W)
+batch-rename-mode-regex = Regular expression(&E)
+batch-rename-ignore-case = Ignore case
+batch-rename-invalid-pattern = Invalid search pattern: {$detail}
 batch-rename-col-old = Current Name
 batch-rename-col-new = New Name
 batch-rename-col-status = Status

@@ -1,16 +1,17 @@
 //! 一括リネームダイアログ（#935、親 #43）。
 //!
-//! 上段でルール（固定文字列の検索→置換・拡張子スコープ）を編集し、下段の ListView に
-//! 「対象名 / 新しい名前 / 状態」をリアルタイムでプレビューする。プランの算出は
-//! [`crate::application::batch_rename`] の純粋関数 [`build_plan`] に委ね、本ダイアログは
-//! 入力の収集と結果の描画だけを担う。
+//! 上段でルール（検索→置換・検索モード・大文字小文字・拡張子スコープ）を編集し、下段の
+//! ListView に「対象名 / 新しい名前 / 状態」をリアルタイムでプレビューする。ルールの構築と
+//! プランの算出は [`crate::application::batch_rename`] の [`build_replace_rule`] /
+//! [`build_plan`] に委ね、本ダイアログは入力の収集と結果の描画だけを担う。
 //!
 //! 衝突（バッチ内重複・既存ファイル・無効名）の行は赤字で描画し、衝突が 1 件でもある間、
 //! または変更対象が 0 件の間は実行ボタンを無効化する。OK 時は算出済みの [`RenamePlan`] を
 //! そのまま返し、呼び出し側（`FileOperationController`）がジョブ投入と Undo 記録に使う。
 //!
-//! MVP は固定文字列置換のみを UI 公開する。正規表現/ワイルドカード（#936）・連番/桁揃え
-//! （#937）・大文字小文字（#938）は本ダイアログにルール行を足す形で拡張する。
+//! 検索モードは固定文字列/ワイルドカード/正規表現の 3 種（#936）。不正な正規表現は
+//! プレビュー段階でサマリ欄にメッセージを出し、実行を抑止する。連番/桁揃え（#937）・
+//! 大文字小文字変換（#938）は本ダイアログにルール行を足す形で拡張する。
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -31,15 +32,16 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, EN_CHANGE, ES_AUTOHSCROLL, GetDlgItem,
-    GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, EN_CHANGE, ES_AUTOHSCROLL,
+    GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::application::batch_rename::{
-    self, ConflictKind, EntryStatus, ExtensionScope, FixedStringReplace, RenamePlan, build_plan,
+    self, ConflictKind, EntryStatus, ExtensionScope, RenamePlan, ReplaceSpec, SearchMode,
+    build_plan, build_replace_rule,
 };
 use crate::domain::FileSystem;
 use crate::presentation::constants::id;
@@ -56,18 +58,33 @@ const ID_REPLACE_EDIT: i32 = 104;
 const ID_EXT_CHECK: i32 = 105;
 const ID_LISTVIEW: i32 = 106;
 const ID_SUMMARY: i32 = 107;
+const ID_MODE_LABEL: i32 = 108;
+const ID_MODE_FIXED: i32 = 109;
+const ID_MODE_WILDCARD: i32 = 110;
+const ID_MODE_REGEX: i32 = 111;
+const ID_CASE_CHECK: i32 = 112;
 
-const ALL_CONTROL_IDS: [i32; 9] = [
+const ALL_CONTROL_IDS: [i32; 14] = [
     ID_SEARCH_LABEL,
     ID_SEARCH_EDIT,
     ID_REPLACE_LABEL,
     ID_REPLACE_EDIT,
+    ID_MODE_LABEL,
+    ID_MODE_FIXED,
+    ID_MODE_WILDCARD,
+    ID_MODE_REGEX,
     ID_EXT_CHECK,
+    ID_CASE_CHECK,
     ID_LISTVIEW,
     ID_SUMMARY,
     id::ID_OK,
     id::ID_CANCEL,
 ];
+
+/// `BS_AUTORADIOBUTTON`。`windows` クレートの `WindowsAndMessaging` に定数が無いため、
+/// `panel_theme` と同じく Win32 の値を直接置く。
+const BS_AUTORADIOBUTTON: u32 = 0x0009;
+const BST_CHECKED: usize = 1;
 
 const DIALOG_CLIENT_WIDTH: i32 = 560;
 const MARGIN_H: i32 = 12;
@@ -77,8 +94,14 @@ const FIELD_W: i32 = DIALOG_CLIENT_WIDTH - FIELD_X - MARGIN_H;
 const ROW_H: i32 = 24;
 const SEARCH_Y: i32 = 14;
 const REPLACE_Y: i32 = SEARCH_Y + 32;
-const CHECK_Y: i32 = REPLACE_Y + 32;
+const MODE_Y: i32 = REPLACE_Y + 32;
+const CHECK_Y: i32 = MODE_Y + 28;
 const LIST_Y: i32 = CHECK_Y + 30;
+/// 検索モードのラジオ 3 個の `(x オフセット, 幅)`。`FIELD_X` からの相対で、合計は
+/// `FIELD_W`（444）に収まる。
+const MODE_RADIOS: [(i32, i32); 3] = [(0, 130), (134, 150), (288, 120)];
+/// 拡張子スコープ / 大文字小文字のチェックボックス 2 個の `(x オフセット, 幅)`。
+const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 172), (178, 200)];
 const LIST_H: i32 = 220;
 const LIST_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
@@ -149,6 +172,43 @@ fn plan_can_execute(plan: &RenamePlan) -> bool {
     plan.has_applicable() && !plan.has_conflicts()
 }
 
+/// 実行ボタンの有効条件。[`plan_can_execute`] に加え、検索パターン自体が不正な間は
+/// 実行させない（#936）。パターンが不正なときはプランを空にしているので実質は重複した
+/// 判定だが、「不正なパターンでは実行しない」条件を状態から直接読めるようにしておく。
+fn can_execute_state(pattern_error: Option<&String>, plan: &RenamePlan) -> bool {
+    pattern_error.is_none() && plan_can_execute(plan)
+}
+
+/// チェックボックス/ラジオが選択状態か。オートチェックボックスは通知が届いた時点で
+/// 状態が反転済みなので、内部フラグを反転させるのではなくコントロールの実状態を読む
+/// （通知が重複しても結果がずれない）。
+fn is_checked(window: HWND, ctrl_id: i32) -> bool {
+    unsafe {
+        GetDlgItem(Some(window), ctrl_id)
+            .map(|c| SendMessageW(c, BM_GETCHECK, None, None).0 as usize == BST_CHECKED)
+            .unwrap_or(false)
+    }
+}
+
+/// 検索モードに対応するラジオボタンのコントロール ID。
+fn mode_ctrl_id(mode: SearchMode) -> i32 {
+    match mode {
+        SearchMode::Fixed => ID_MODE_FIXED,
+        SearchMode::Wildcard => ID_MODE_WILDCARD,
+        SearchMode::Regex => ID_MODE_REGEX,
+    }
+}
+
+/// ラジオボタンのコントロール ID に対応する検索モード。モード以外の ID なら `None`。
+fn mode_from_ctrl_id(ctrl_id: i32) -> Option<SearchMode> {
+    match ctrl_id {
+        ID_MODE_FIXED => Some(SearchMode::Fixed),
+        ID_MODE_WILDCARD => Some(SearchMode::Wildcard),
+        ID_MODE_REGEX => Some(SearchMode::Regex),
+        _ => None,
+    }
+}
+
 /// プラン 1 項目の状態を表示文字列にする。
 fn status_text(status: &EntryStatus) -> String {
     match status {
@@ -180,7 +240,14 @@ struct DialogState {
     existing: Option<HashSet<String>>,
     search: String,
     replace: String,
+    /// 検索文字列の解釈方法（#936）。
+    mode: SearchMode,
+    /// 大文字小文字を区別しない（全モードに効く）。
+    ignore_case: bool,
     scope: ExtensionScope,
+    /// パターンが不正でルールを構築できなかったときの表示用メッセージ（#936）。
+    /// `Some` の間はプランを空にし、サマリ欄へ理由を出して実行を抑止する。
+    pattern_error: Option<String>,
     /// 直近に算出したプラン。プレビュー表示と OK 時の戻り値を兼ねる。
     plan: RenamePlan,
     /// OK で確定したプラン。キャンセル時は `None` のまま。
@@ -239,15 +306,72 @@ impl DialogState {
             .id(ID_REPLACE_EDIT)
             .build()?;
 
+        label(
+            &crate::fl!("batch-rename-mode-label"),
+            MODE_Y,
+            ID_MODE_LABEL,
+        )?;
+        let modes = [
+            (ID_MODE_FIXED, crate::fl!("batch-rename-mode-fixed")),
+            (ID_MODE_WILDCARD, crate::fl!("batch-rename-mode-wildcard")),
+            (ID_MODE_REGEX, crate::fl!("batch-rename-mode-regex")),
+        ];
+        for (i, (ctrl_id, text)) in modes.iter().enumerate() {
+            let (dx, width) = MODE_RADIOS[i];
+            // 先頭だけ WS_GROUP でラジオグループを開始する（以降の 2 個が同じグループに
+            // 入り、相互排他になる）。
+            let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON);
+            if i == 0 {
+                style |= WS_GROUP | WS_TABSTOP;
+            }
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(text)
+                .style(style)
+                .rect(FIELD_X + dx, MODE_Y + 2, width, 20)
+                .id(*ctrl_id)
+                .build()?;
+        }
+
+        // 拡張子チェックにも WS_GROUP を付け、直前のラジオグループをここで終端する。
+        // 付けないと自動ラジオの相互排他がこのチェックボックスまで及び、ラジオを選ぶたびに
+        // チェックが外れてしまう。
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("batch-rename-include-extension"))
             .style(WINDOW_STYLE(
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_GROUP.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
             ))
-            .rect(FIELD_X, CHECK_Y, FIELD_W, 20)
+            .rect(
+                FIELD_X + CHECK_COLUMNS[0].0,
+                CHECK_Y,
+                CHECK_COLUMNS[0].1,
+                20,
+            )
             .id(ID_EXT_CHECK)
             .build()?;
+
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("batch-rename-ignore-case"))
+            .style(WINDOW_STYLE(
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            ))
+            .rect(
+                FIELD_X + CHECK_COLUMNS[1].0,
+                CHECK_Y,
+                CHECK_COLUMNS[1].1,
+                20,
+            )
+            .id(ID_CASE_CHECK)
+            .build()?;
+
+        // 初期モード（固定文字列）を選択状態にする。
+        unsafe {
+            if let Ok(radio) = GetDlgItem(Some(window), mode_ctrl_id(self.mode)) {
+                SendMessageW(radio, BM_SETCHECK, Some(WPARAM(BST_CHECKED)), None);
+            }
+        }
 
         let lv_style =
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | LVS_REPORT);
@@ -326,15 +450,35 @@ impl DialogState {
     /// 既存ファイル衝突の判定は、可能なら事前列挙した [`existing`](Self::existing) の集合引きで
     /// 済ませ、I/O を伴わないようにする（入力のたびに走るため）。集合を作れなかったときのみ
     /// `fs.exists` へ落とす。
+    ///
+    /// パターンが不正（正規表現モードで構文エラー）なら、プランを空にして
+    /// [`pattern_error`](Self::pattern_error) を立てる。入力途中は不正な状態を通るのが普通なので
+    /// ダイアログは出さず、サマリ欄の表示と実行ボタンの無効化だけで知らせる（#936）。
     fn recompute(&mut self) {
-        let rule = FixedStringReplace::new(self.search.as_str(), self.replace.as_str());
+        let spec = ReplaceSpec {
+            mode: self.mode,
+            search: self.search.clone(),
+            replace: self.replace.clone(),
+            case_insensitive: self.ignore_case,
+        };
+        let rule = match build_replace_rule(&spec) {
+            Ok(rule) => {
+                self.pattern_error = None;
+                rule
+            }
+            Err(err) => {
+                self.pattern_error = Some(err.message);
+                self.plan = RenamePlan::default();
+                return;
+            }
+        };
         let plan = match &self.existing {
-            Some(set) => build_plan(&self.items, &rule, self.scope, |p| {
+            Some(set) => build_plan(&self.items, rule.as_ref(), self.scope, |p| {
                 set.contains(&batch_rename::path_key(p))
             }),
             None => {
                 let fs = &self.fs;
-                build_plan(&self.items, &rule, self.scope, |p| fs.exists(p))
+                build_plan(&self.items, rule.as_ref(), self.scope, |p| fs.exists(p))
             }
         };
         self.plan = plan;
@@ -379,23 +523,28 @@ impl DialogState {
         }
     }
 
-    /// 件数サマリを更新し、実行ボタンの有効/無効を決める。
+    /// 件数サマリ（パターンが不正ならその理由）を更新し、実行ボタンの有効/無効を決める。
     ///
-    /// 実行できるのは「変更対象が 1 件以上あり、かつ衝突が 1 件も無い」ときだけ。衝突を
-    /// 抱えたまま実行して一部だけ改名される状態を作らせない（#935 受け入れ条件）。
+    /// 実行できるのは「パターンが正しく、変更対象が 1 件以上あり、かつ衝突が 1 件も無い」
+    /// ときだけ。衝突を抱えたまま実行して一部だけ改名される状態を作らせない（#935 受け入れ条件）。
     fn refresh_summary(&self, window: HWND) {
-        let changed = self.plan.applicable().count();
-        let conflicts = self
-            .plan
-            .entries
-            .iter()
-            .filter(|e| matches!(e.status, EntryStatus::Conflict(_)))
-            .count();
-        let summary = crate::fl!(
-            "batch-rename-summary",
-            changed = changed,
-            conflicts = conflicts
-        );
+        let summary = match &self.pattern_error {
+            Some(detail) => crate::fl!("batch-rename-invalid-pattern", detail = detail.as_str()),
+            None => {
+                let changed = self.plan.applicable().count();
+                let conflicts = self
+                    .plan
+                    .entries
+                    .iter()
+                    .filter(|e| matches!(e.status, EntryStatus::Conflict(_)))
+                    .count();
+                crate::fl!(
+                    "batch-rename-summary",
+                    changed = changed,
+                    conflicts = conflicts
+                )
+            }
+        };
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_SUMMARY) {
                 let wide: Vec<u16> = summary
@@ -410,9 +559,9 @@ impl DialogState {
         }
     }
 
-    /// 実行可能か（変更対象があり衝突が無い）。
+    /// 実行可能か（パターンが正しく、変更対象があり衝突が無い）。
     fn can_execute(&self) -> bool {
-        plan_can_execute(&self.plan)
+        can_execute_state(self.pattern_error.as_ref(), &self.plan)
     }
 
     fn refresh_preview(&mut self, window: HWND) {
@@ -457,20 +606,24 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, id_val: i32) -> LRESULT {
+        if let Some(mode) = mode_from_ctrl_id(id_val) {
+            // オートラジオは通知前に選択が移っている。同じモードの再クリックでも
+            // 再計算するだけで結果は変わらない。
+            self.mode = mode;
+            self.refresh_preview(window);
+            return LRESULT(0);
+        }
         match id_val {
             ID_EXT_CHECK => {
-                // オートチェックボックスは通知前に状態が反転済み。実際の状態を読んで
-                // スコープを決めるので、通知が重複しても結果は変わらない。
-                let checked = unsafe {
-                    GetDlgItem(Some(window), ID_EXT_CHECK)
-                        .map(|c| SendMessageW(c, BM_GETCHECK, None, None).0 == 1)
-                        .unwrap_or(false)
-                };
-                self.scope = if checked {
+                self.scope = if is_checked(window, ID_EXT_CHECK) {
                     ExtensionScope::FullName
                 } else {
                     ExtensionScope::Stem
                 };
+                self.refresh_preview(window);
+            }
+            ID_CASE_CHECK => {
+                self.ignore_case = is_checked(window, ID_CASE_CHECK);
                 self.refresh_preview(window);
             }
             id::ID_OK => {
@@ -554,7 +707,10 @@ impl BatchRenameDialog {
             existing,
             search: String::new(),
             replace: String::new(),
+            mode: SearchMode::Fixed,
+            ignore_case: false,
             scope: ExtensionScope::Stem,
+            pattern_error: None,
             plan: RenamePlan::default(),
             result: None,
             h_font,
@@ -649,5 +805,52 @@ mod tests {
 
         // 空プラン → 実行不可。
         assert!(!plan_can_execute(&make(vec![])));
+    }
+
+    /// パターンが不正な間は、たとえプラン側が実行可能に見えても実行させない（#936）。
+    #[test]
+    fn can_execute_is_blocked_while_pattern_is_invalid() {
+        let plan = RenamePlan {
+            entries: vec![entry(EntryStatus::Ok)],
+        };
+        assert!(can_execute_state(None, &plan));
+
+        let err = "unclosed group".to_string();
+        assert!(!can_execute_state(Some(&err), &plan));
+    }
+
+    /// 検索モードとラジオのコントロール ID が 1 対 1 に対応し、往復して元へ戻る。
+    /// 対応が崩れるとモードを切り替えてもプレビューが変わらない（無言の不一致）。
+    #[test]
+    fn mode_ctrl_id_round_trips() {
+        for mode in [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex] {
+            assert_eq!(mode_from_ctrl_id(mode_ctrl_id(mode)), Some(mode));
+        }
+        // モード以外のコントロールをモード切替と取り違えない。
+        for other in [ID_SEARCH_EDIT, ID_EXT_CHECK, ID_CASE_CHECK, id::ID_OK] {
+            assert_eq!(mode_from_ctrl_id(other), None);
+        }
+    }
+
+    /// 追加した行（モード・チェック）がダイアログ幅からはみ出さないこと。
+    #[test]
+    fn added_rows_fit_within_dialog_width() {
+        for (dx, width) in MODE_RADIOS.iter().chain(CHECK_COLUMNS.iter()) {
+            assert!(
+                FIELD_X + dx + width <= DIALOG_CLIENT_WIDTH - MARGIN_H,
+                "({dx}, {width}) がダイアログ幅を超える"
+            );
+        }
+        // 列同士が重ならないこと。
+        for pair in [MODE_RADIOS.as_slice(), CHECK_COLUMNS.as_slice()] {
+            for w in pair.windows(2) {
+                assert!(
+                    w[0].0 + w[0].1 <= w[1].0,
+                    "{:?} と {:?} が重なる",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
     }
 }
