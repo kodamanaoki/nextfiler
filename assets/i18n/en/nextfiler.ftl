@@ -277,8 +277,9 @@ batch-rename-replace-label = Replace with:
 batch-rename-include-extension = Include file extension
 # Search mode (#936)
 batch-rename-mode-label = Mode:
-# 記憶子は英語慣習のインライン `&`（同ダイアログの `&Rename` に合わせる）。
-# `&Regex` は実行ボタンの `&Rename` と衝突するため `Rege&x`。
+# Mnemonics use the inline `&` convention, matching `&Rename` in this dialog.
+# `&Regex` would clash with the `&Rename` button, hence `Rege&x`.
+# Keep these labels short: they share one row of fixed-width slots (MODE_RADIOS).
 batch-rename-mode-fixed = &Plain text
 batch-rename-mode-wildcard = &Wildcard
 batch-rename-mode-regex = Rege&x
