@@ -304,6 +304,22 @@ impl FileJob for BatchRenameJob {
             Some(ctx.cancellation_token),
             Some(ctx.progress),
         );
+        // 実際に改名できた `(旧パス, 新パス)` を Undo 基盤へ運ぶ（#935）。**成否に関わらず**
+        // 書き出すのが要点で、途中キャンセル・部分失敗のときに成功分を 1 バッチとして
+        // 取り消せるようにする。これを載せないと、半分改名された状態が履歴に残らず、次の
+        // Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            items: outcome
+                .undo
+                .entries
+                .iter()
+                .map(|e| (e.old_path.clone(), e.new_path.clone()))
+                .collect(),
+            clean: outcome.error.is_none(),
+            // rename は上書きせず（衝突はプランで除外済み）、move の出所残存とも無縁。
+            overwrote: false,
+            move_source_retained: false,
+        });
         match outcome.error {
             Some(err) => Err(err),
             None => Ok(()),

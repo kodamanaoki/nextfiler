@@ -64,8 +64,11 @@ Application   JobManager (job_manager.rs)
   戻し転送を自動選択する。
 - **`BatchRename`**（#935）は一括リネームを **1 バッチ = 1 操作**として記録する。逆操作・再適用は
   `BatchRenameUndo::to_undo_plan()` / `to_redo_plan()` で `RenamePlan` に変換し、前向きと同じ
-  `request_batch_rename` へ投入する（専用ジョブを増やさない）。前向きの投入時点で
-  `plan.applicable()` からレコードを組むため、ジョブ成功時の実績と一致する。
+  `request_batch_rename` へ投入する（専用ジョブを増やさない）。前向きは投入時に
+  `plan.applicable()` から「全件成功すればこうなる」リストを `PendingBatchRename` として持ち、
+  完了時に**実際に改名できた対**（`TransferUndoInfo`）と突き合わせて成功分だけを確定する。
+  進捗ダイアログからキャンセルできる（#935）ため部分完了は通常に起こり得るが、その場合も
+  半分改名された状態をそのまま Ctrl+Z で戻せる。
 
 ## 可逆性の判定（`is_undoable`）
 
@@ -116,6 +119,7 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | 可逆な単純操作 | `with_job_manager_recorded(record)` | `Forward(record)` | 成功で `record` をそのまま push |
 | copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
+| 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
 
 完了通知は `FileOperationController::handle_*`（`file_operation_controller.rs`）が受け、
 `UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。

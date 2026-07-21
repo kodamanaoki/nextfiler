@@ -375,7 +375,8 @@ impl FileOperationController {
     ///
     /// ダイアログ側で衝突がある間は実行できないため、戻り値のプランは実行可能な項目のみを
     /// 含む。Undo は **1 バッチ = 1 操作**として、実行対象の逆操作リスト（#934 の
-    /// [`BatchRenameUndo`]）をレコード化して積む（ジョブ成功で `undo_stack` へ昇格）。
+    /// [`BatchRenameUndo`]）を `ForwardBatchRename` 文脈で登録し、完了時に実際に改名できた
+    /// 分だけを `undo_stack` へ積む。
     fn open_batch_rename(state: &mut WindowState, items: Vec<(PathBuf, String)>, window: HWND) {
         // 親ディレクトリ（`..`）を対象から外す。`..` の `FileItem` は **path が親ディレクトリ
         // 自身**（`local_filesystem/query.rs` の合成）なので、これを通すとカレントの親フォルダー
@@ -417,15 +418,43 @@ impl FileOperationController {
                 })
                 .collect(),
         };
-        let record = OperationRecord::BatchRename {
-            fs: active_fs.clone(),
-            undo,
-        };
         state.ui.current_op_label = Some(crate::fl!("progress-operation-batch-rename"));
-        Self::with_job_manager_recorded(state, Some(record), |jm| {
-            jm.request_batch_rename(plan, active_fs)
-        });
+        Self::submit_batch_rename(state, plan, undo, active_fs);
         LayoutController::restore_focus(state);
+    }
+
+    /// 一括リネームを投入し、Undo 基盤へ `ForwardBatchRename` 文脈を登録する（#935）。
+    ///
+    /// `undo` は「全件成功すればこうなる」リスト。完了通知の実績（`TransferUndoInfo`）と
+    /// 突き合わせて成功分だけを記録するため、途中キャンセル・部分失敗でも半分改名された
+    /// 状態がそのまま Ctrl+Z で戻せる（成功時のみ記録にすると履歴に穴が空き、次の Undo が
+    /// 1 つ前の操作を取り消してしまう）。
+    pub(super) fn submit_batch_rename(
+        state: &mut WindowState,
+        plan: crate::application::batch_rename::RenamePlan,
+        undo: BatchRenameUndo,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        let label = state.ui.current_op_label.take();
+        let pending =
+            crate::presentation::windows::window_state::undo_controller::PendingBatchRename {
+                fs: active_fs.clone(),
+                undo,
+            };
+        let job_id = state
+            .services
+            .job_manager
+            .as_ref()
+            .and_then(|jm| jm.request_batch_rename(plan, active_fs));
+        if let Some(id) = job_id {
+            state.ui.processing_tasks_count += 1;
+            if let Some(label) = label {
+                state.ui.pending_op_labels.insert(id, label);
+            }
+            UndoController::register_forward_batch_rename(state, id, pending);
+            StatusUiController::update_status_bar(state);
+            Self::refresh_active_dialog_label(state);
+        }
     }
 
     /// アクティブペインを転送ソース FS として解決する（#657 レビュー）。

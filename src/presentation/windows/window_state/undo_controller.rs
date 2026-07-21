@@ -161,6 +161,46 @@ pub struct PendingDelete {
     pub names: Vec<String>,
 }
 
+/// 一括リネーム投入時に保持し、完了通知の `TransferUndoInfo`（実際に改名できた対）と
+/// 突き合わせて `BatchRename` レコードを確定するための文脈（#935）。
+///
+/// `undo` は投入時のプランから作った「全件成功すればこうなる」リスト。完了時に実績と
+/// 突き合わせて成功分だけへ絞る。表示名（`old_name` / `new_name`）はこちらが持つものを使い、
+/// 実績側のパスから作り直さない（ID ベース FS で実名を失わないため）。
+pub struct PendingBatchRename {
+    pub fs: Arc<dyn FileSystem>,
+    pub undo: BatchRenameUndo,
+}
+
+/// `PendingBatchRename` と完了時の `TransferUndoInfo` から `BatchRename` レコードを確定する（#935）。
+///
+/// `undo_info.items` は実際に rename が成功した `(旧パス, 新パス)` 対。全件成功なら投入時の
+/// リストと一致し、途中キャンセル・部分失敗ならその前半だけになる。1 件も成功していなければ
+/// `None` を返し、記録せず古い Undo を塞がない。WindowState を介さない純粋ロジック。
+fn build_batch_rename_record(
+    pending: PendingBatchRename,
+    undo_info: Option<TransferUndoInfo>,
+) -> Option<OperationRecord> {
+    let info = undo_info?;
+    if info.items.is_empty() {
+        return None;
+    }
+    let done: std::collections::HashSet<(PathBuf, PathBuf)> = info.items.into_iter().collect();
+    let entries: Vec<_> = pending
+        .undo
+        .entries
+        .into_iter()
+        .filter(|e| done.contains(&(e.old_path.clone(), e.new_path.clone())))
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    Some(OperationRecord::BatchRename {
+        fs: pending.fs,
+        undo: BatchRenameUndo { entries },
+    })
+}
+
 /// `PendingDelete` と完了時の `TransferUndoInfo` から Delete レコードを確定する（#563）。
 ///
 /// 削除時に全トップレベル項目のごみ箱内パスを捕捉でき（`clean`）、復元能力を持つローカル FS の
@@ -462,6 +502,10 @@ pub enum JobHistoryContext {
     /// delete の前向き操作（#563）。成功時に完了通知のごみ箱内パス（`TransferUndoInfo`）と
     /// 突き合わせて可逆/非可逆の Delete を確定し `undo_stack` へ push、`redo_stack` をクリアする。
     ForwardDelete(PendingDelete),
+    /// 一括リネームの前向き操作（#935）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
+    /// 突き合わせ、実際に改名できた分だけの `BatchRename` を `undo_stack` へ push する。
+    /// 途中キャンセル・部分失敗でも成功分を 1 バッチとして取り消せるようにするため。
+    ForwardBatchRename(PendingBatchRename),
     /// Undo の逆操作。成功で `redo_stack` へ、失敗で `undo_stack` へ戻す。
     Undo(OperationRecord),
     /// Redo の再適用。成功で `undo_stack` へ、失敗で `redo_stack` へ戻す。
@@ -528,6 +572,16 @@ impl UndoState {
                     // ごみ箱内パスを全件捕捉できたなら可逆な Delete、できなければ非可逆な Delete
                     // （`trash_paths` 空）を積む（厳密逆順を維持）。
                     self.undo_stack.push(build_delete_record(pd, undo_info));
+                    self.redo_stack.clear();
+                }
+            }
+            JobHistoryContext::ForwardBatchRename(pb) => {
+                // 成功・部分失敗・キャンセルのいずれでも、実際に改名できた分があれば 1 バッチ
+                // として記録する。成功時のみ記録にすると、途中キャンセルで半分改名された状態が
+                // 履歴に載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう
+                // （厳密逆順の破れ）。1 件も改名できていなければ実変更が無いので記録しない。
+                if let Some(record) = build_batch_rename_record(pb, undo_info) {
+                    self.undo_stack.push(record);
                     self.redo_stack.clear();
                 }
             }
@@ -628,6 +682,21 @@ impl UndoController {
             .undo
             .pending
             .insert(job_id, JobHistoryContext::ForwardDelete(pending));
+    }
+
+    /// 一括リネーム投入時に `ForwardBatchRename` 文脈を pending 登録する（#935）。完了時に
+    /// 実際に改名できた対（`TransferUndoInfo`）と突き合わせ、成功分だけの `BatchRename` を
+    /// `undo_stack` へ積む（途中キャンセル・部分失敗でも成功分を取り消せるようにする）。
+    pub fn register_forward_batch_rename(
+        state: &mut WindowState,
+        job_id: JobId,
+        pending: PendingBatchRename,
+    ) {
+        state
+            .ui
+            .undo
+            .pending
+            .insert(job_id, JobHistoryContext::ForwardBatchRename(pending));
     }
 
     /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate は
@@ -1063,6 +1132,104 @@ mod tests {
             undo: BatchRenameUndo::default(),
         };
         assert!(!rec.is_undoable());
+    }
+
+    /// 投入時の「全件成功すればこうなる」リスト（old{n} -> new{n} を n 件）。
+    fn pending_batch(fs: Arc<dyn FileSystem>, n: u32) -> PendingBatchRename {
+        use crate::application::batch_rename::RenamedEntry;
+        PendingBatchRename {
+            fs,
+            undo: BatchRenameUndo {
+                entries: (1..=n)
+                    .map(|i| RenamedEntry {
+                        old_path: PathBuf::from(format!("C:\\d\\old{i}.txt")),
+                        old_name: format!("old{i}.txt"),
+                        new_path: PathBuf::from(format!("C:\\d\\new{i}.txt")),
+                        new_name: format!("new{i}.txt"),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// 実績（実際に改名できた対）を載せた完了通知。
+    fn renamed_info(n: u32, clean: bool) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: (1..=n)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("C:\\d\\old{i}.txt")),
+                        PathBuf::from(format!("C:\\d\\new{i}.txt")),
+                    )
+                })
+                .collect(),
+            clean,
+            overwrote: false,
+            move_source_retained: false,
+        }
+    }
+
+    #[test]
+    fn batch_rename_full_success_records_all_entries() {
+        let rec =
+            build_batch_rename_record(pending_batch(local_fs(), 3), Some(renamed_info(3, true)))
+                .expect("record");
+        match &rec {
+            OperationRecord::BatchRename { undo, .. } => assert_eq!(undo.len(), 3),
+            _ => panic!("BatchRename が返るべき"),
+        }
+    }
+
+    /// 途中キャンセル・部分失敗でも、実際に改名できた分だけを 1 バッチとして記録する。
+    /// これが無いと半分改名された状態が履歴に載らず、次の Undo が 1 つ前の操作を取り消す。
+    #[test]
+    fn batch_rename_partial_records_only_completed_entries() {
+        // 3 件投入・2 件成功（キャンセル相当で clean=false）。
+        let rec =
+            build_batch_rename_record(pending_batch(local_fs(), 3), Some(renamed_info(2, false)))
+                .expect("部分成功でも記録されるべき");
+        match &rec {
+            OperationRecord::BatchRename { undo, .. } => {
+                assert_eq!(undo.len(), 2);
+                assert_eq!(undo.entries[0].new_name, "new1.txt");
+                assert_eq!(undo.entries[1].new_name, "new2.txt");
+            }
+            _ => panic!("BatchRename が返るべき"),
+        }
+        assert!(rec.is_undoable(), "成功分は取り消せるべき");
+    }
+
+    #[test]
+    fn batch_rename_nothing_renamed_records_nothing() {
+        // 1 件も改名できていない（即キャンセル等）なら実変更が無いので記録しない
+        // （古い Undo を塞がない）。
+        assert!(
+            build_batch_rename_record(pending_batch(local_fs(), 3), Some(renamed_info(0, false)))
+                .is_none()
+        );
+        assert!(build_batch_rename_record(pending_batch(local_fs(), 3), None).is_none());
+    }
+
+    /// 完了通知の実績が届けば、ジョブ失敗（キャンセル）でも `undo_stack` へ積まれる。
+    #[test]
+    fn forward_batch_rename_pushes_on_cancelled_job() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque());
+        let id = JobId::from_raw(40);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardBatchRename(pending_batch(local_fs(), 3)),
+        );
+
+        // success = false（OperationCancelled 相当）でも 2 件は改名済み。
+        s.apply_completion(id, false, Some(renamed_info(2, false)));
+
+        assert_eq!(s.undo_stack.len(), 1, "成功分が履歴へ積まれるべき");
+        assert!(s.undo_stack[0].is_undoable());
+        assert!(
+            s.redo_stack.is_empty(),
+            "新たな前向き変更なので redo は無効化"
+        );
     }
 
     #[test]

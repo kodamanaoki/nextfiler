@@ -627,14 +627,15 @@ mod tests {
         FileOperationController::handle_batch_rename(&mut state, window);
 
         assert_eq!(state.ui.processing_tasks_count, 1);
-        // 2 件分の逆操作を持つ BatchRename レコードが 1 件だけ pending 登録される。
+        // 2 件分の逆操作を持つ ForwardBatchRename 文脈が 1 件だけ pending 登録される
+        // （実際に積まれるレコードは、完了時に実績と突き合わせて確定する）。
         assert_eq!(state.ui.undo.pending.len(), 1);
         let ctx = state.ui.undo.pending.values().next().unwrap();
         match ctx {
-            crate::presentation::windows::window_state::undo_controller::JobHistoryContext::Forward(
-                crate::presentation::windows::window_state::undo_controller::OperationRecord::BatchRename { undo, .. },
-            ) => assert_eq!(undo.len(), 2),
-            _ => panic!("BatchRename の Forward 文脈が登録されるべき"),
+            crate::presentation::windows::window_state::undo_controller::JobHistoryContext::ForwardBatchRename(pb) => {
+                assert_eq!(pb.undo.len(), 2)
+            }
+            _ => panic!("ForwardBatchRename 文脈が登録されるべき"),
         }
     }
 
