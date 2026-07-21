@@ -6,9 +6,10 @@
 //! 呼び出し口（F2 複数選択・ダイアログ）を持つ #935 側が本モジュールの成果物を流用して行う。
 //!
 //! 設計方針:
-//! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。固定文字列置換に加え、
-//!   正規表現とワイルドカード(#936) を [`build_replace_rule`] で切り替える。
-//!   連番/桁揃え(#937)・大文字小文字(#938) は後続で追加する。
+//! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。置換系は固定文字列・
+//!   ワイルドカード・正規表現を [`build_replace_rule`] で切り替え(#936)、数値系は連番付与
+//!   [`SequenceNumber`] と既存数値の桁揃え [`PadNumbers`] を持つ(#937)。
+//!   大文字小文字(#938) は後続で追加する。
 //! - [`build_plan`] は FS を直接触らず、存在確認だけをクロージャで注入する純粋関数。
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
@@ -309,6 +310,183 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
             message: concise_regex_error(&e),
         })?;
     Ok(Box::new(RegexReplace { re, replacement }))
+}
+
+/// 連番付与ルール（#937）。元の名前を捨て、`prefix` + ゼロ埋め連番 + `suffix` を合成する。
+///
+/// 採番はバッチ内順序 `index`（0 始まり）に従い、`start + step * index`。呼び出し側
+/// （[`build_plan`]）へ渡す `items` は一覧の表示順なので、そのままソート順の採番になる。
+///
+/// `input` を無視するのは仕様どおり（Issue #937「プレフィックス + ゼロ埋め連番 + サフィックス
+/// の合成」）。拡張子を残したい場合は [`ExtensionScope::Stem`] を使う（[`build_plan`] が
+/// 拡張子を再結合する）。
+///
+/// `width` はゼロ埋めの最小桁数で、`0` ならゼロ埋めしない。値が `width` より多い桁になる場合は
+/// 切り詰めず、そのままの桁数で出力する。[`MAX_ZERO_PAD_WIDTH`] で頭打ちにする。
+pub struct SequenceNumber {
+    pub prefix: String,
+    pub suffix: String,
+    pub start: u64,
+    pub step: u64,
+    pub width: usize,
+}
+
+impl RenameRule for SequenceNumber {
+    fn apply(&self, _input: &str, index: usize) -> String {
+        // 巨大な start/step で panic させない（UI 側でも桁数を制限するが、ここでも飽和させる）。
+        let n = self
+            .start
+            .saturating_add(self.step.saturating_mul(index as u64));
+        let width = self.width.min(MAX_ZERO_PAD_WIDTH);
+        format!("{}{:0width$}{}", self.prefix, n, self.suffix, width = width)
+    }
+}
+
+/// ゼロ埋め桁数の上限（[`SequenceNumber`] / [`PadNumbers`] 共通）。
+///
+/// ゼロ埋めは指定桁数ぶんの文字を実際に確保するため、上限が無いと呼び出し側が
+/// `usize::MAX` 相当を渡しただけでメモリを食い潰す。UI 側でも入力を制限しているが、
+/// application は presentation に依存しない層なので、ここでも頭打ちにしておく
+/// （`start`/`step` を `saturating_*` で守っているのと同じ趣旨）。
+/// ファイル名に現実的な桁数として 32 を採る。
+pub const MAX_ZERO_PAD_WIDTH: usize = 32;
+
+/// 名前の中に数値が複数あるとき、桁揃えの対象をどれにするか（#937）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NumberTarget {
+    /// 全ての数値。
+    All,
+    /// 先頭（左端）の数値のみ。
+    First,
+    /// 末尾（右端）の数値のみ。
+    Last,
+    /// 左から n 番目の数値のみ（**1 始まり**）。`0` や範囲外は対象なし。
+    Nth(usize),
+}
+
+/// 既存の名前に含まれる数値の桁をゼロパディングで揃えるルール（#937）。
+///
+/// 対象の数字列を「**先頭ゼロを落として `width` までゼロ埋め**」で正規化する
+/// （`img1` → `img01`、`img007` を `width = 2` なら `img07`）。`width` 以上の桁を持つ数値は
+/// 切り詰めず、そのまま残す。`width == 0` は無変換。
+///
+/// 数値としてパースせず文字列のまま扱うのは、`u64` に収まらない長さの数字列
+/// （`20250722123456789012345`）で桁が壊れるのを避けるため。
+pub struct PadNumbers {
+    pub target: NumberTarget,
+    pub width: usize,
+}
+
+/// 文字列中の ASCII 数字の連なりをバイト範囲で列挙する。
+///
+/// ASCII 数字は UTF-8 で 1 バイトなので、返す範囲は常に文字境界に一致する
+/// （マルチバイト文字の途中を指すことはない）。
+fn digit_runs(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            runs.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+/// 数字列から先頭ゼロを除いた「有効桁」の部分を返す。全て `0` なら `"0"`。
+fn significant_digits(digits: &str) -> &str {
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() { "0" } else { trimmed }
+}
+
+/// [`NumberTarget`] が選ぶ数字ランの添字を返す。対象が無ければ空。
+fn selected_runs(run_count: usize, target: NumberTarget) -> Vec<usize> {
+    if run_count == 0 {
+        return Vec::new();
+    }
+    match target {
+        NumberTarget::All => (0..run_count).collect(),
+        NumberTarget::First => vec![0],
+        NumberTarget::Last => vec![run_count - 1],
+        // Nth は 1 始まり。0 と範囲外は対象なし。
+        NumberTarget::Nth(n) if n >= 1 && n <= run_count => vec![n - 1],
+        NumberTarget::Nth(_) => Vec::new(),
+    }
+}
+
+impl RenameRule for PadNumbers {
+    fn apply(&self, input: &str, _index: usize) -> String {
+        let width = self.width.min(MAX_ZERO_PAD_WIDTH);
+        if width == 0 {
+            return input.to_string();
+        }
+        let runs = digit_runs(input);
+        let targets = selected_runs(runs.len(), self.target);
+        if targets.is_empty() {
+            return input.to_string();
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0;
+        for idx in targets {
+            let (start, end) = runs[idx];
+            out.push_str(&input[cursor..start]);
+            let sig = significant_digits(&input[start..end]);
+            for _ in sig.len()..width {
+                out.push('0');
+            }
+            out.push_str(sig);
+            cursor = end;
+        }
+        out.push_str(&input[cursor..]);
+        out
+    }
+}
+
+/// ルールが実際に見る範囲（[`ExtensionScope`] で切り出した部分）を返す。
+fn scoped_part(name: &str, scope: ExtensionScope) -> &str {
+    match scope {
+        ExtensionScope::FullName => name,
+        ExtensionScope::Stem => split_stem_ext(name).0,
+    }
+}
+
+/// 「バッチ内の最大桁に自動で合わせる」ための桁数を求める（#937）。
+///
+/// [`RenameRule::apply`] は 1 件ずつしか見られないため、バッチ全体を要する自動桁揃えは
+/// **ルールを組み立てる前に**この関数で幅を確定し、[`PadNumbers`] の `width` へ渡す。
+/// トレイトに「事前にバッチ全体を渡す」段階を足すと他ルール（#936/#938）へ波及するため、
+/// 呼び出し側の 1 パスに寄せている。
+///
+/// 返すのは対象数値の**有効桁（先頭ゼロを除いた桁数）の最大**。対象の数値が 1 つも無ければ
+/// `0`（＝[`PadNumbers`] は無変換）。
+///
+/// 見るのは名前だけなので、[`build_plan`] の `items` からは
+/// `items.iter().map(|(_, name)| name.as_str())` で渡す。
+pub fn auto_pad_width<'a, I>(names: I, scope: ExtensionScope, target: NumberTarget) -> usize
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    names
+        .into_iter()
+        .flat_map(|name| {
+            let part = scoped_part(name, scope);
+            let runs = digit_runs(part);
+            selected_runs(runs.len(), target)
+                .into_iter()
+                .map(move |idx| {
+                    let (start, end) = runs[idx];
+                    significant_digits(&part[start..end]).len()
+                })
+                .collect::<Vec<_>>()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// ルールを名前のどの範囲に適用するか（拡張子の扱い）。
@@ -1039,6 +1217,319 @@ mod tests {
             plan.entries[0].status,
             EntryStatus::Conflict(ConflictKind::Invalid)
         );
+    }
+
+    // ---- SequenceNumber（#937 連番付与） ----
+
+    fn seq(prefix: &str, suffix: &str, start: u64, step: u64, width: usize) -> SequenceNumber {
+        SequenceNumber {
+            prefix: prefix.to_string(),
+            suffix: suffix.to_string(),
+            start,
+            step,
+            width,
+        }
+    }
+
+    #[test]
+    fn sequence_composes_prefix_number_suffix() {
+        let rule = seq("photo_", "", 1, 1, 3);
+        // 元の名前は捨てて合成する。index がそのまま採番に効く。
+        assert_eq!(rule.apply("whatever", 0), "photo_001");
+        assert_eq!(rule.apply("whatever", 1), "photo_002");
+        assert_eq!(rule.apply("whatever", 9), "photo_010");
+    }
+
+    #[test]
+    fn sequence_honors_start_and_step() {
+        let rule = seq("", "", 10, 5, 0);
+        assert_eq!(rule.apply("a", 0), "10");
+        assert_eq!(rule.apply("a", 1), "15");
+        assert_eq!(rule.apply("a", 3), "25");
+    }
+
+    #[test]
+    fn sequence_width_zero_does_not_pad() {
+        let rule = seq("v", "", 7, 1, 0);
+        assert_eq!(rule.apply("a", 0), "v7");
+    }
+
+    #[test]
+    fn sequence_keeps_digits_beyond_width() {
+        // 桁数指定より大きい値は切り詰めない。
+        let rule = seq("", "", 1234, 1, 2);
+        assert_eq!(rule.apply("a", 0), "1234");
+    }
+
+    #[test]
+    fn sequence_appends_suffix() {
+        let rule = seq("shot", "_final", 1, 1, 2);
+        assert_eq!(rule.apply("a", 0), "shot01_final");
+    }
+
+    /// ゼロ埋め桁数は上限で頭打ちにする。上限が無いと呼び出し側の 1 値でメモリを食い潰す。
+    #[test]
+    fn zero_pad_width_is_capped() {
+        let rule = seq("", "", 1, 1, usize::MAX);
+        assert_eq!(rule.apply("a", 0).len(), MAX_ZERO_PAD_WIDTH);
+
+        let rule = pad(NumberTarget::All, usize::MAX);
+        assert_eq!(rule.apply("x1", 0).len(), 1 + MAX_ZERO_PAD_WIDTH);
+    }
+
+    #[test]
+    fn sequence_saturates_on_overflow() {
+        // 巨大な start/step でも panic しない（飽和させる）。
+        let rule = seq("", "", u64::MAX, 10, 0);
+        assert_eq!(rule.apply("a", 5), u64::MAX.to_string());
+    }
+
+    #[test]
+    fn plan_sequence_stem_scope_keeps_extension() {
+        // Stem スコープなら build_plan が拡張子を再結合するので photo_001.jpg になる。
+        let rule = seq("photo_", "", 1, 1, 3);
+        let plan = build_plan(
+            &items(&[
+                ("C:\\d\\a.jpg", "a.jpg"),
+                ("C:\\d\\b.jpg", "b.jpg"),
+                ("C:\\d\\c.png", "c.png"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let names: Vec<&str> = plan.entries.iter().map(|e| e.new_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["photo_001.jpg", "photo_002.jpg", "photo_003.png"]
+        );
+        assert!(plan.entries.iter().all(|e| e.status == EntryStatus::Ok));
+    }
+
+    #[test]
+    fn plan_sequence_fullname_scope_drops_extension() {
+        // 拡張子も対象にすると拡張子ごと置き換わる（suffix で補うのはユーザーの責任）。
+        let rule = seq("photo_", ".jpg", 1, 1, 2);
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.png", "a.png")]),
+            &rule,
+            ExtensionScope::FullName,
+            |_| false,
+        );
+        assert_eq!(plan.entries[0].new_name, "photo_01.jpg");
+    }
+
+    #[test]
+    fn plan_sequence_step_zero_collides_in_batch() {
+        // 増分 0 は全件同名になるため、バッチ内重複として弾かれる。
+        let rule = seq("x", "", 1, 0, 2);
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\b.txt", "b.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        assert!(
+            plan.entries
+                .iter()
+                .all(|e| e.status == EntryStatus::Conflict(ConflictKind::DuplicateInBatch))
+        );
+    }
+
+    // ---- digit_runs / significant_digits ----
+
+    #[test]
+    fn digit_runs_finds_maximal_ascii_runs() {
+        assert_eq!(digit_runs("img1"), vec![(3, 4)]);
+        assert_eq!(digit_runs("a12b345"), vec![(1, 3), (4, 7)]);
+        assert_eq!(digit_runs("noDigits"), vec![]);
+        assert_eq!(digit_runs("007"), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn digit_runs_skips_multibyte_characters() {
+        // 全角数字や日本語は対象外（ASCII 数字のみ）。範囲は文字境界に一致する。
+        let s = "写真１２3";
+        let runs = digit_runs(s);
+        assert_eq!(runs.len(), 1);
+        let (start, end) = runs[0];
+        assert_eq!(&s[start..end], "3");
+    }
+
+    #[test]
+    fn significant_digits_strips_leading_zeros() {
+        assert_eq!(significant_digits("007"), "7");
+        assert_eq!(significant_digits("0"), "0");
+        assert_eq!(significant_digits("000"), "0");
+        assert_eq!(significant_digits("120"), "120");
+    }
+
+    // ---- PadNumbers（#937 既存数値の桁揃え） ----
+
+    fn pad(target: NumberTarget, width: usize) -> PadNumbers {
+        PadNumbers { target, width }
+    }
+
+    #[test]
+    fn pad_zero_fills_to_width() {
+        let rule = pad(NumberTarget::All, 2);
+        assert_eq!(rule.apply("img1", 0), "img01");
+        assert_eq!(rule.apply("img10", 0), "img10");
+    }
+
+    #[test]
+    fn pad_renormalizes_existing_zero_padding() {
+        // 既存のゼロ埋めも一度剥がしてから揃え直す（桁の「統一」が目的）。
+        let rule = pad(NumberTarget::All, 2);
+        assert_eq!(rule.apply("img007", 0), "img07");
+        assert_eq!(rule.apply("img000", 0), "img00");
+    }
+
+    #[test]
+    fn pad_keeps_numbers_longer_than_width() {
+        let rule = pad(NumberTarget::All, 2);
+        assert_eq!(rule.apply("img12345", 0), "img12345");
+    }
+
+    #[test]
+    fn pad_width_zero_is_identity() {
+        let rule = pad(NumberTarget::All, 0);
+        assert_eq!(rule.apply("img007", 0), "img007");
+    }
+
+    #[test]
+    fn pad_without_digits_is_identity() {
+        let rule = pad(NumberTarget::All, 3);
+        assert_eq!(rule.apply("readme", 0), "readme");
+    }
+
+    #[test]
+    fn pad_targets_select_expected_run() {
+        let name = "a1b2c3";
+        assert_eq!(pad(NumberTarget::All, 2).apply(name, 0), "a01b02c03");
+        assert_eq!(pad(NumberTarget::First, 2).apply(name, 0), "a01b2c3");
+        assert_eq!(pad(NumberTarget::Last, 2).apply(name, 0), "a1b2c03");
+        assert_eq!(pad(NumberTarget::Nth(2), 2).apply(name, 0), "a1b02c3");
+    }
+
+    #[test]
+    fn pad_nth_out_of_range_is_identity() {
+        let name = "a1b2";
+        // 1 始まりなので 0 は対象なし。件数を超える指定も対象なし。
+        assert_eq!(pad(NumberTarget::Nth(0), 3).apply(name, 0), "a1b2");
+        assert_eq!(pad(NumberTarget::Nth(3), 3).apply(name, 0), "a1b2");
+    }
+
+    #[test]
+    fn pad_preserves_surrounding_text() {
+        // 区切り文字・空白はそのまま。幅を超える 2026 は切り詰めない。
+        let rule = pad(NumberTarget::All, 3);
+        assert_eq!(rule.apply("2026-7-8 report", 0), "2026-007-008 report");
+    }
+
+    // ---- auto_pad_width ----
+
+    /// `auto_pad_width` は名前だけを見るので、テストもパスを組み立てず名前の列で渡す。
+    fn widths(names: &[&str], scope: ExtensionScope, target: NumberTarget) -> usize {
+        auto_pad_width(names.iter().copied(), scope, target)
+    }
+
+    #[test]
+    fn auto_pad_width_uses_batch_max_significant_digits() {
+        assert_eq!(
+            widths(
+                &["img1.jpg", "img10.jpg", "img9.jpg"],
+                ExtensionScope::Stem,
+                NumberTarget::All
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn auto_pad_width_ignores_existing_zero_padding() {
+        // 既存の 007 は有効桁 1 桁として数える（見かけの桁数に引きずられない）。
+        assert_eq!(
+            widths(
+                &["img007.jpg", "img10.jpg"],
+                ExtensionScope::Stem,
+                NumberTarget::All
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn auto_pad_width_respects_scope() {
+        // FullName なら拡張子内の数字（mp3 の 3）も数える。Stem なら数えない。
+        assert_eq!(
+            widths(&["a.mp3"], ExtensionScope::Stem, NumberTarget::All),
+            0
+        );
+        assert_eq!(
+            widths(&["a.mp3"], ExtensionScope::FullName, NumberTarget::All),
+            1
+        );
+    }
+
+    #[test]
+    fn auto_pad_width_respects_target() {
+        // 先頭だけ見れば 1 桁、末尾だけ見れば 3 桁、2 番目は 2 桁。
+        let batch = ["1-22-100.txt"];
+        assert_eq!(widths(&batch, ExtensionScope::Stem, NumberTarget::First), 1);
+        assert_eq!(widths(&batch, ExtensionScope::Stem, NumberTarget::Last), 3);
+        assert_eq!(
+            widths(&batch, ExtensionScope::Stem, NumberTarget::Nth(2)),
+            2
+        );
+        // 範囲外の n はどの数値も選ばないので 0（＝無変換）。
+        assert_eq!(
+            widths(&batch, ExtensionScope::Stem, NumberTarget::Nth(9)),
+            0
+        );
+    }
+
+    #[test]
+    fn auto_pad_width_is_zero_without_digits() {
+        assert_eq!(
+            widths(&["readme.txt"], ExtensionScope::Stem, NumberTarget::All),
+            0
+        );
+    }
+
+    /// 拡張子も対象にすると拡張子内の数字まで書き換わる（`a.mp3` → `a.mp03`）。
+    /// 意図した挙動なのでテストで固定しておく。
+    #[test]
+    fn plan_pad_fullname_scope_touches_extension_digits() {
+        let rule = pad(NumberTarget::All, 2);
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.mp3", "a.mp3")]),
+            &rule,
+            ExtensionScope::FullName,
+            |_| false,
+        );
+        assert_eq!(plan.entries[0].new_name, "a.mp03");
+    }
+
+    #[test]
+    fn plan_auto_pad_unifies_batch_digits() {
+        // 自動桁揃えの典型: img1/img10 -> img01/img10。
+        let batch = items(&[
+            ("C:\\d\\img1.jpg", "img1.jpg"),
+            ("C:\\d\\img10.jpg", "img10.jpg"),
+        ]);
+        let width = auto_pad_width(
+            batch.iter().map(|(_, n)| n.as_str()),
+            ExtensionScope::Stem,
+            NumberTarget::All,
+        );
+        let rule = pad(NumberTarget::All, width);
+        let plan = build_plan(&batch, &rule, ExtensionScope::Stem, |_| false);
+        assert_eq!(plan.entries[0].new_name, "img01.jpg");
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+        // 既に最大桁の項目は変化なし。
+        assert_eq!(plan.entries[1].new_name, "img10.jpg");
+        assert_eq!(plan.entries[1].status, EntryStatus::Unchanged);
     }
 
     // ---- split_stem_ext ----
