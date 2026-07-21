@@ -7,6 +7,7 @@ use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
+use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use std::sync::Arc;
 
 /// パスの種別に応じて適切な `FileSystem` 実装を選択する。
@@ -30,6 +31,7 @@ impl FileSystemRouter {
         auth_services: Arc<AuthServices>,
         sftp_connections: Arc<SftpConnections>,
         ftp_connections: Arc<FtpConnections>,
+        webdav_connections: Arc<WebDavConnections>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -42,6 +44,7 @@ impl FileSystemRouter {
             auth_services,
             sftp_connections,
             ftp_connections,
+            webdav_connections,
             archive_fs_factory,
             providers,
         );
@@ -220,6 +223,7 @@ mod tests {
             Arc::new(AuthServices::new()),
             SftpConnections::for_test(),
             FtpConnections::for_test(),
+            WebDavConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -325,6 +329,7 @@ mod tests {
             Arc::new(AuthServices::new()),
             SftpConnections::for_test(),
             FtpConnections::for_test(),
+            WebDavConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -361,6 +366,7 @@ mod tests {
             Arc::new(AuthServices::new()),
             SftpConnections::for_test(),
             FtpConnections::for_test(),
+            WebDavConnections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -456,6 +462,7 @@ mod tests {
             Arc::new(auth_services),
             SftpConnections::for_test(),
             FtpConnections::for_test(),
+            WebDavConnections::for_test(),
             Box::new(MockFactory),
             vec![],
         );
@@ -574,6 +581,7 @@ mod tests {
                 Arc::new(AuthServices::new()),
                 SftpConnections::for_test(),
                 FtpConnections::for_test(),
+                WebDavConnections::for_test(),
                 Box::new(MockFactory),
                 vec![Arc::new(MockArchiveProvider)],
             )
@@ -592,5 +600,55 @@ mod tests {
             "共有ホルダー経由なら同一アカウントは別ルーターでも同一インスタンスに解決されるべき"
         );
         assert!(Arc::ptr_eq(&a, &mock_gd));
+    }
+
+    // ─── WebDAV（#870）──────────────────────────────────────────────────
+
+    /// `davs://` / `webdav://` が WebDAV プロバイダーへ振り分けられること。
+    ///
+    /// 未接続エンドポイントの解決は失敗するが、その失敗の種類で判定できる:
+    /// プロバイダーに届いていれば [`AppError::CredentialsNotConfigured`]（＝接続ダイアログへ
+    /// 誘導すべき状態）、どのプロバイダーにも一致しなければ [`AppError::InvalidPath`] になる。
+    #[test]
+    fn webdav_dispatches_to_webdav_provider() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        for secure in [true, false] {
+            let path = VirtualPath::WebDav {
+                host: "cloud.example.com".to_string(),
+                port: if secure { 443 } else { 80 },
+                user: "alice".to_string(),
+                path: "/dav".to_string(),
+                secure,
+            };
+            let err = router
+                .resolve(&path, &local, &dummy_physical())
+                .err()
+                .expect("未接続エンドポイントは解決できない");
+            assert!(
+                matches!(err, AppError::CredentialsNotConfigured(_)),
+                "WebDAV プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
+            );
+        }
+    }
+
+    /// WebDAV は他スキームのプロバイダーに横取りされないこと（先頭一致の順序回帰）。
+    #[test]
+    fn webdav_is_not_captured_by_local_provider() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::WebDav {
+            host: "nas.local".to_string(),
+            port: 5006,
+            user: String::new(),
+            path: "/".to_string(),
+            secure: true,
+        };
+        let result = router.resolve(&path, &local, &dummy_physical());
+        // Local へ落ちていれば Ok(local_fs) になってしまう。
+        assert!(
+            result.is_err(),
+            "WebDAV パスが LocalSchemeProvider に取られている"
+        );
     }
 }

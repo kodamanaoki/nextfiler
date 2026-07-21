@@ -19,6 +19,7 @@ use crate::domain::FileSystem;
 use crate::domain::config::{ConfigStore, ViewProperties};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
+use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -54,6 +55,9 @@ pub struct WindowServices {
     /// 全ペイン/タブのルーターと共有する FTP/FTPS 接続保管庫（ftp:// / ftps://）。
     /// 証明書 TOFU ストア・接続キャッシュを持ち、接続ダイアログ確立とスキーム解決で共有する。
     pub ftp_connections: Arc<FtpConnections>,
+    /// 全ペイン/タブのルーターと共有する WebDAV 接続保管庫（webdav:// / davs://）。
+    /// 証明書 TOFU ストア・接続キャッシュを持ち、接続ダイアログ確立とスキーム解決で共有する。
+    pub webdav_connections: Arc<WebDavConnections>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     /// list view のディレクトリ列挙ジョブ専用の通知先。`file_operation_notifier` と
     /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。

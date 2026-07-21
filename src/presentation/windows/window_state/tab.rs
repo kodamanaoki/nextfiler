@@ -7,6 +7,7 @@ use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider}
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
+use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::presentation::components::specs::ListViewOperation;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +59,7 @@ impl Tab {
         auth_services: Arc<AuthServices>,
         sftp_connections: Arc<SftpConnections>,
         ftp_connections: Arc<FtpConnections>,
+        webdav_connections: Arc<WebDavConnections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -68,6 +70,7 @@ impl Tab {
             auth_services,
             sftp_connections,
             ftp_connections,
+            webdav_connections,
             factory,
             providers,
             start_path,

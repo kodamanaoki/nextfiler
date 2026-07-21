@@ -115,6 +115,12 @@ impl WebDavConnections {
         }
     }
 
+    /// テスト用: 既定パスのホルダーを `Arc` で返す（配線テストのダミー用）。
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
     /// 証明書 TOFU に使う信頼ストアを借用する。
     pub fn trusted_certs(&self) -> &Arc<TrustedCertsStore> {
         &self.trusted_certs

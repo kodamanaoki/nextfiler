@@ -33,6 +33,7 @@ use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
 use crate::infrastructure::sharepoint_root_filesystem::{
     SHAREPOINT_ROOT_PATH, SHAREPOINT_SITE_PREFIX, SharePointRootFileSystem,
 };
+use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -454,6 +455,38 @@ impl SchemeProvider for FtpSchemeProvider {
     }
 }
 
+/// WebDAV（`webdav://` / `davs://`）を接続ホルダー（[`WebDavConnections`]）経由で解決する。
+///
+/// エンドポイント (secure, host, port) の [`FileSystem`] をホルダーから引く。未接続
+/// （プロファイルが未保存）なら [`AppError::CredentialsNotConfigured`] を返し、UI 層
+/// （ナビゲーション）が接続ダイアログへ誘導する。HTTP 接続の再利用と証明書 TOFU は
+/// ホルダーとクライアントが担う。
+struct WebDavSchemeProvider {
+    connections: Arc<WebDavConnections>,
+}
+
+impl SchemeProvider for WebDavSchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        path.is_webdav()
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        match path {
+            VirtualPath::WebDav {
+                host, port, secure, ..
+            } => self.connections.resolve(host, *port, *secure),
+            other => Err(AppError::InvalidPath(format!(
+                "not a webdav path: {}",
+                other.to_string_lossy()
+            ))),
+        }
+    }
+}
+
 /// スキーム解決プロバイダーの登録済みベクタを構築する。
 ///
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
@@ -470,6 +503,7 @@ pub(super) fn build_scheme_providers(
     auth_services: Arc<AuthServices>,
     sftp_connections: Arc<SftpConnections>,
     ftp_connections: Arc<FtpConnections>,
+    webdav_connections: Arc<WebDavConnections>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> Vec<Arc<dyn SchemeProvider>> {
@@ -495,12 +529,15 @@ pub(super) fn build_scheme_providers(
             archive_fs_factory,
         }),
         Arc::new(ShellSchemeProvider { shell_fs }),
-        // ── SFTP / FTP（接続型、エンドポイント単位で遅延生成）──
+        // ── SFTP / FTP / WebDAV（リモート接続、エンドポイント単位で遅延生成）──
         Arc::new(SftpSchemeProvider {
             connections: sftp_connections,
         }),
         Arc::new(FtpSchemeProvider {
             connections: ftp_connections,
+        }),
+        Arc::new(WebDavSchemeProvider {
+            connections: webdav_connections,
         }),
         // ── クラウド（遅延生成、汎用実装の 6 インスタンス）──
         Arc::new(CloudSchemeProvider {

@@ -104,6 +104,11 @@ impl WindowState {
         let ftp_connections =
             Arc::new(crate::infrastructure::ftp_filesystem::FtpConnections::new());
 
+        // WebDAV（webdav:// / davs://）接続の共有ホルダー。証明書 TOFU ストア・接続キャッシュを
+        // 全ペイン/タブで共有する。HTTP のため接続プールは reqwest 内部に委ねる。
+        let webdav_connections =
+            Arc::new(crate::infrastructure::webdav_filesystem::WebDavConnections::new());
+
         // ... (existing pane initialization logic)
         let start_path = config
             .window
@@ -124,6 +129,7 @@ impl WindowState {
                 auth_services.clone(),
                 sftp_connections.clone(),
                 ftp_connections.clone(),
+                webdav_connections.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -147,6 +153,7 @@ impl WindowState {
                 auth_services.clone(),
                 sftp_connections.clone(),
                 ftp_connections.clone(),
+                webdav_connections.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -174,6 +181,7 @@ impl WindowState {
                     auth_services.clone(),
                     sftp_connections.clone(),
                     ftp_connections.clone(),
+                    webdav_connections.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -195,6 +203,7 @@ impl WindowState {
                     auth_services.clone(),
                     sftp_connections.clone(),
                     ftp_connections.clone(),
+                    webdav_connections.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -266,6 +275,7 @@ impl WindowState {
             cloud_fs,
             sftp_connections,
             ftp_connections,
+            webdav_connections,
             file_operation_notifier: notifier,
             list_directory_notifier,
             tree_expansion_notifier,

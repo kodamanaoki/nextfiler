@@ -1980,6 +1980,8 @@ mod tests {
         let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
         let sftp_connections = crate::infrastructure::sftp_filesystem::SftpConnections::for_test();
         let ftp_connections = crate::infrastructure::ftp_filesystem::FtpConnections::for_test();
+        let webdav_connections =
+            crate::infrastructure::webdav_filesystem::WebDavConnections::for_test();
 
         let pane = Pane::new(
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -1989,6 +1991,7 @@ mod tests {
             Arc::new(crate::application::auth_services::AuthServices::new()),
             sftp_connections.clone(),
             ftp_connections.clone(),
+            webdav_connections.clone(),
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -2030,6 +2033,7 @@ mod tests {
                 cloud_fs,
                 sftp_connections,
                 ftp_connections,
+                webdav_connections,
                 file_operation_notifier: notifier,
                 list_directory_notifier: Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,

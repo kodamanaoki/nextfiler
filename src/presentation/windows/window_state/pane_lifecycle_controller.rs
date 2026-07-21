@@ -20,6 +20,7 @@ impl PaneLifecycleController {
                 let auth_services = state.services.auth_services.clone();
                 let sftp_connections = state.services.sftp_connections.clone();
                 let ftp_connections = state.services.ftp_connections.clone();
+                let webdav_connections = state.services.webdav_connections.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
@@ -30,6 +31,7 @@ impl PaneLifecycleController {
                     auth_services,
                     sftp_connections,
                     ftp_connections,
+                    webdav_connections,
                     factory,
                     providers,
                 );
