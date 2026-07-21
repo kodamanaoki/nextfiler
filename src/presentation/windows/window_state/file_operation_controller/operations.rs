@@ -377,6 +377,14 @@ impl FileOperationController {
     /// 含む。Undo は **1 バッチ = 1 操作**として、実行対象の逆操作リスト（#934 の
     /// [`BatchRenameUndo`]）をレコード化して積む（ジョブ成功で `undo_stack` へ昇格）。
     fn open_batch_rename(state: &mut WindowState, items: Vec<(PathBuf, String)>, window: HWND) {
+        // 親ディレクトリ（`..`）を対象から外す。`..` の `FileItem` は **path が親ディレクトリ
+        // 自身**（`local_filesystem/query.rs` の合成）なので、これを通すとカレントの親フォルダー
+        // を改名できてしまう。チェックでは `..` を選べない（`select_all` / `toggle_selection` が
+        // 除外する）が、`get_selected_items` はチェック 0 件のときフォーカス行へフォールバック
+        // するため、`..` にフォーカスがあるとここへ到達する。この UI の対象は「カレント
+        // フォルダー内の選択ファイル」なので、入口で落とす。
+        let items: Vec<(PathBuf, String)> =
+            items.into_iter().filter(|(_, name)| name != "..").collect();
         if items.is_empty() {
             LayoutController::restore_focus(state);
             return;

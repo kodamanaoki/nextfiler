@@ -13,12 +13,13 @@
 //! （#937）・大文字小文字（#938）は本ダイアログにルール行を足す形で拡張する。
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT,
@@ -38,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::application::batch_rename::{
-    ConflictKind, EntryStatus, ExtensionScope, FixedStringReplace, RenamePlan, build_plan,
+    self, ConflictKind, EntryStatus, ExtensionScope, FixedStringReplace, RenamePlan, build_plan,
 };
 use crate::domain::FileSystem;
 use crate::presentation::constants::id;
@@ -105,6 +106,35 @@ fn edit_text(window: HWND, ctrl_id: i32) -> String {
     }
 }
 
+/// 対象フォルダーを 1 度だけ列挙し、既存パスの集合（[`batch_rename::path_key`] 正規化）を作る。
+///
+/// 全項目が同一フォルダー配下でなければ `None`（この UI の対象は「カレントフォルダー内の選択
+/// ファイル」なので通常は同一だが、そうでない入力を静かに誤判定しないため）。列挙に失敗した
+/// 場合も `None` を返し、呼び出し側は `fs.exists` の逐次問い合わせへ落ちる。
+///
+/// 集合はダイアログを開いた時点のスナップショットで、表示中に外部でファイルが増減しても
+/// 追随しない。プレビューの衝突表示が実態とずれ得るが、実行時の `rename` 自体は失敗として
+/// 通常のエラー経路に乗るため、取り返しのつかない結果にはならない。
+fn collect_existing(
+    fs: &Arc<dyn FileSystem>,
+    items: &[(PathBuf, String)],
+) -> Option<HashSet<String>> {
+    let parent = items.first()?.0.parent()?.to_path_buf();
+    if items
+        .iter()
+        .any(|(p, _)| p.parent() != Some(parent.as_path()))
+    {
+        return None;
+    }
+    let entries = crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok()?;
+    Some(
+        entries
+            .iter()
+            .map(|item| batch_rename::path_key(&item.path))
+            .collect(),
+    )
+}
+
 /// プランを実行してよいか。変更対象が 1 件以上あり、かつ衝突が 1 件も無いときだけ実行を許す。
 ///
 /// 衝突を抱えたまま実行して一部だけ改名される状態を作らせないための、実行ボタンの有効条件
@@ -131,8 +161,17 @@ fn status_text(status: &EntryStatus) -> String {
 struct DialogState {
     /// リネーム対象の `(パス, 表示名)`。呼び出し側の選択順を保つ。
     items: Vec<(PathBuf, String)>,
-    /// 既存ファイル衝突の判定に使う FS。
+    /// 既存ファイル衝突の判定に使う FS。[`existing`](Self::existing) を作れなかったときの
+    /// フォールバック（1 件ずつ `exists` を問い合わせる）に使う。
     fs: Arc<dyn FileSystem>,
+    /// 対象フォルダーの既存パス集合（[`batch_rename::path_key`] 正規化済み）。
+    ///
+    /// 既存ファイル衝突の判定を**ダイアログを開いた時点の 1 回の列挙**で賄うためのキャッシュ。
+    /// 入力 1 文字ごとに選択件数ぶんの `fs.exists` を UI スレッドで叩くと、大量選択や
+    /// ネットワーク FS（`sftp://` / `ftp://` / クラウド）で入力が固まるため事前に読む。
+    /// 列挙できなかった場合（対象が複数フォルダーにまたがる・列挙失敗）は `None` とし、
+    /// 従来どおり `fs.exists` へ落とす。
+    existing: Option<HashSet<String>>,
     search: String,
     replace: String,
     scope: ExtensionScope,
@@ -141,7 +180,6 @@ struct DialogState {
     /// OK で確定したプラン。キャンセル時は `None` のまま。
     result: Option<RenamePlan>,
     h_font: HFONT,
-    owned_font: Option<HFONT>,
     dpi: u32,
 }
 
@@ -277,13 +315,21 @@ impl DialogState {
         Ok(())
     }
 
-    /// 現在の入力からプランを算出し直す。既存ファイル衝突の判定に `fs.exists` を使うため、
-    /// 入力 1 文字ごとに選択件数ぶんの存在確認が走る（ローカル FS の stat 相当）。
+    /// 現在の入力からプランを算出し直す。
+    ///
+    /// 既存ファイル衝突の判定は、可能なら事前列挙した [`existing`](Self::existing) の集合引きで
+    /// 済ませ、I/O を伴わないようにする（入力のたびに走るため）。集合を作れなかったときのみ
+    /// `fs.exists` へ落とす。
     fn recompute(&mut self) {
-        let plan = {
-            let rule = FixedStringReplace::new(self.search.as_str(), self.replace.as_str());
-            let fs = &self.fs;
-            build_plan(&self.items, &rule, self.scope, |p| fs.exists(p))
+        let rule = FixedStringReplace::new(self.search.as_str(), self.replace.as_str());
+        let plan = match &self.existing {
+            Some(set) => build_plan(&self.items, &rule, self.scope, |p| {
+                set.contains(&batch_rename::path_key(p))
+            }),
+            None => {
+                let fs = &self.fs;
+                build_plan(&self.items, &rule, self.scope, |p| fs.exists(p))
+            }
         };
         self.plan = plan;
     }
@@ -470,15 +516,6 @@ impl DialogHandler for DialogState {
         None
     }
 
-    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
-        if let Some(font) = self.owned_font.take() {
-            unsafe {
-                let _ = DeleteObject(font.into());
-            }
-        }
-        LRESULT(0)
-    }
-
     fn button_area_top(&self) -> Option<i32> {
         Some(s(BUTTON_Y - 12, self.dpi))
     }
@@ -503,16 +540,18 @@ impl BatchRenameDialog {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
+        // 既存衝突判定用のスナップショットは、ウィンドウを作る前に 1 度だけ取る。
+        let existing = collect_existing(&fs, &items);
         let state = Rc::new(RefCell::new(DialogState {
             items,
             fs,
+            existing,
             search: String::new(),
             replace: String::new(),
             scope: ExtensionScope::Stem,
             plan: RenamePlan::default(),
             result: None,
             h_font,
-            owned_font: None,
             dpi,
         }));
         let state_ptr = Rc::into_raw(state);

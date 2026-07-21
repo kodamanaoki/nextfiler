@@ -296,10 +296,13 @@ impl FileJob for BatchRenameJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 進捗を通知しないと進捗ダイアログが生成されず、そこにあるキャンセルボタンも出ない
+        // （＝大量件数の一括リネームを中断できない）ため、必ず ctx.progress を渡す。
         let outcome = crate::application::batch_rename::apply_plan(
             &self.fs,
             &self.plan,
             Some(ctx.cancellation_token),
+            Some(ctx.progress),
         );
         match outcome.error {
             Some(err) => Err(err),

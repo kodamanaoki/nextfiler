@@ -659,6 +659,49 @@ mod tests {
         assert!(state.ui.undo.pending.is_empty());
     }
 
+    /// 親ディレクトリ（`..`）は一括リネームの対象にしない（レビュー指摘の blocking）。
+    ///
+    /// `..` の `FileItem` は path が親ディレクトリ自身なので、対象に混ざると親フォルダーを
+    /// 改名できてしまう。チェックでは選べないが、チェック 0 件時のフォーカス行フォールバック
+    /// で `get_selected_items` が返し得るため、入口で落とす必要がある。
+    #[test]
+    fn test_batch_rename_excludes_parent_dir_entry() {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::components::specs::ListViewOperation;
+
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // `..`（path = 親ディレクトリ）だけにフォーカスがあり、チェックは 0 件。
+        let items = vec![crate::domain::file_system::FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\parent"),
+            crate::domain::file_system::FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        // フォーカス行のみ（チェックは 0 件）。`get_focused_item_index` はこの値を返す。
+        mock_lv.selected_index.lock().unwrap().replace(0);
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        FileOperationController::handle_batch_rename(&mut state, window);
+
+        // `..` は除外されて対象が空になるため、ダイアログもジョブも起きない。
+        assert!(
+            dialog_service.batch_rename_items.lock().unwrap().is_empty(),
+            "`..` だけの選択で一括リネームダイアログを開いてはならない"
+        );
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
     /// 選択が無ければダイアログ自体を開かない。
     #[test]
     fn test_batch_rename_without_selection_does_not_open_dialog() {
