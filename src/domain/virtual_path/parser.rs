@@ -87,6 +87,16 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → Ftp branch");
             return parse_ftp(rest, false);
         }
+        // WebDAV（#870）。`davs://` が HTTPS、`webdav://` が平文 HTTP。両者は接頭辞を
+        // 共有しないため順序依存は無いが、FTP と同じく secure を明示して解析する。
+        if let Some(rest) = path_str.strip_prefix("davs://") {
+            debug!("[VirtualPath::from_string] → WebDav(secure) branch");
+            return parse_webdav(rest, true);
+        }
+        if let Some(rest) = path_str.strip_prefix("webdav://") {
+            debug!("[VirtualPath::from_string] → WebDav branch");
+            return parse_webdav(rest, false);
+        }
         if let Some(body) = path_str.strip_prefix("file://") {
             debug!("[VirtualPath::from_string] → file:// (Physical)");
             return Self::Physical(url_body_to_physical(body));
@@ -354,6 +364,55 @@ fn parse_ftp(rest: &str, secure: bool) -> VirtualPath {
             .join("/")
     };
     VirtualPath::Ftp {
+        host,
+        port,
+        user,
+        path: decoded_path,
+        secure,
+    }
+}
+
+/// WebDAV の既定ポート。`davs://`（HTTPS）は 443、`webdav://`（平文 HTTP）は 80。
+fn webdav_default_port(secure: bool) -> u16 {
+    if secure { 443 } else { 80 }
+}
+
+/// `webdav://` / `davs://` を除いた本体 `[user@]host[:port][/path]` を `VirtualPath::WebDav`
+/// へ解析する。`secure` は `davs://`（HTTPS）か `webdav://`（平文 HTTP）かを表す。
+/// `parse_ftp` と同じ規則:
+/// - `user@` は省略可（省略時は空ユーザー。接続時にプロファイル／ダイアログで補完する）
+/// - `:port` は省略可（省略時は HTTPS 443 / HTTP 80）
+/// - `/path` は省略可（省略時はサーバールート `/`）。各セグメントはパーセントデコードする
+///
+/// Nextcloud/ownCloud の `/remote.php/dav/files/USER` のような深いベースパスも、そのまま
+/// `path` として保持する（サーバー上の絶対パスモデル）。
+fn parse_webdav(rest: &str, secure: bool) -> VirtualPath {
+    let default_port = webdav_default_port(secure);
+    // authority（最初の `/` まで）と path を分割する。
+    let (authority, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    // `user@` を分離する（`@` は最後のものを境界とし、ユーザー名中の `@` は非対応）。
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (u.to_string(), hp),
+        None => (String::new(), authority),
+    };
+    // `host:port` を分離する（最後の `:` を境界とする。IPv6 角括弧表記は非対応）。
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+        None => (host_port.to_string(), default_port),
+    };
+    // path の各セグメントをデコードして格納する（絶対パスの先頭 `/` を保つ）。
+    let decoded_path = if path.is_empty() || path == "/" {
+        "/".to_string()
+    } else {
+        path.split('/')
+            .map(decode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    VirtualPath::WebDav {
         host,
         port,
         user,

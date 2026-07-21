@@ -3,7 +3,7 @@
 //! suppaftp の**同期** `RustlsFtpStream` でホストへ接続し、`ftps://` のときは
 //! `into_secure`（Explicit AUTH TLS）で TLS へ昇格する。TLS のサーバー証明書は公的 CA
 //! チェーン検証ではなく、[`TrustedCertsStore`] による**指紋 TOFU**
-//! （[`super::cert_trust`]）で検証する（自己署名・社内 CA サーバーにも繋ぐため）。
+//! （[`crate::infrastructure::cert_tofu`]）で検証する（自己署名・社内 CA サーバーにも繋ぐため）。
 //!
 //! `RustlsFtpStream` は `into_secure` を呼ばなければ内部の `DataStream::Tcp`（平文ソケット）で
 //! 動くため、平文 FTP と FTPS を**単一の Session 型**で扱える（enum 分岐が不要）。
@@ -13,28 +13,15 @@
 
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::infrastructure::ftp_filesystem::cert_trust::{
-    CapturedCert, CertStatus, TrustedCertsStore, fingerprint_of_der,
+use crate::infrastructure::cert_tofu::{
+    CapturedCert, CertMode, TrustedCertsStore, build_tofu_tls_config,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use suppaftp::types::{FileType as FtpFileType, Response};
 use suppaftp::{FtpError, Mode, RustlsConnector, RustlsFtpStream, Status};
-
-/// 証明書検証ポリシー。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CertMode {
-    /// 記録済みかつ一致する証明書のみ受理する（通常接続）。
-    Strict,
-    /// どの証明書も受理し、提示証明書と評価結果を捕捉するだけにする（TOFU プローブ）。
-    CaptureOnly,
-}
 
 /// 確立済みの FTP / FTPS セッション（1 本の制御接続）。
 ///
@@ -57,104 +44,6 @@ impl FtpSession {
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut RustlsFtpStream) -> R) -> R {
         f(&mut self.ftp.borrow_mut())
     }
-}
-
-/// ring を crypto backend にした共有 CryptoProvider を返す（TLS 署名検証に使う）。
-fn ring_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
-/// 指紋 TOFU でサーバー証明書を検証する rustls の [`ServerCertVerifier`]。
-///
-/// 公的 CA チェーンやホスト名は検証せず（TOFU がそれを置き換える）、リーフ証明書の SHA256
-/// 指紋を [`TrustedCertsStore`] と照合する。ハンドシェイク署名（サーバーが秘密鍵を保持する
-/// 証明）は crypto provider の既定アルゴリズムで検証し、なりすましを防ぐ。
-#[derive(Debug)]
-struct TofuCertVerifier {
-    store: Arc<TrustedCertsStore>,
-    host: String,
-    port: u16,
-    mode: CertMode,
-    /// 検証中に捕捉した提示証明書と評価結果（接続後に呼び出し側が参照する）。
-    captured: Arc<Mutex<Option<CapturedCert>>>,
-    provider: Arc<CryptoProvider>,
-}
-
-impl ServerCertVerifier for TofuCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let fingerprint = fingerprint_of_der(end_entity.as_ref());
-        let status = self.store.evaluate(&self.host, self.port, &fingerprint);
-        *self.captured.lock().unwrap() = Some(CapturedCert {
-            fingerprint,
-            status: status.clone(),
-        });
-        match self.mode {
-            // TOFU プローブはどの証明書も受理して指紋を捕捉するだけ。
-            CertMode::CaptureOnly => Ok(ServerCertVerified::assertion()),
-            CertMode::Strict => match status {
-                CertStatus::Match => Ok(ServerCertVerified::assertion()),
-                CertStatus::New => Err(rustls::Error::General(
-                    "unknown FTPS server certificate (not yet trusted)".to_string(),
-                )),
-                CertStatus::Mismatch { .. } => Err(rustls::Error::General(
-                    "FTPS server certificate mismatch (possible man-in-the-middle)".to_string(),
-                )),
-            },
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-/// TOFU 検証器を組み込んだ rustls `ClientConfig` を構築する。
-fn build_tls_config(verifier: Arc<TofuCertVerifier>) -> Arc<ClientConfig> {
-    let provider = verifier.provider.clone();
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring provider supports safe default protocol versions")
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    Arc::new(config)
 }
 
 /// `host:port` を最初の [`SocketAddr`] へ解決する。DNS 失敗は [`AppError::Io`] にする。
@@ -226,19 +115,14 @@ pub(crate) fn establish(
     ftp.set_mode(Mode::ExtendedPassive);
     ftp = ftp.passive_stream_builder(passive_builder(connect_timeout, op_timeout));
 
-    let captured = Arc::new(Mutex::new(None));
+    let mut captured = None;
     if secure {
-        let verifier = Arc::new(TofuCertVerifier {
-            store: trusted_certs,
-            host: host.to_string(),
-            port,
-            mode: cert_mode,
-            captured: captured.clone(),
-            provider: ring_provider(),
-        });
-        let connector = RustlsConnector::from(build_tls_config(verifier));
+        let (tls_config, captured_cell) =
+            build_tofu_tls_config(trusted_certs, host, port, cert_mode);
+        let connector = RustlsConnector::from(tls_config);
         // AUTH TLS → TLS ハンドシェイク（ここで verify_server_cert が呼ばれ指紋を捕捉）→ PBSZ/PROT。
         ftp = ftp.into_secure(connector, host).map_err(map_ftp_error)?;
+        captured = captured_cell.lock().unwrap().clone();
     }
 
     if authenticate_after {
@@ -248,12 +132,11 @@ pub(crate) fn establish(
             .map_err(map_ftp_error)?;
     }
 
-    let cap = captured.lock().unwrap().clone();
     Ok((
         FtpSession {
             ftp: std::cell::RefCell::new(ftp),
         },
-        cap,
+        captured,
     ))
 }
 
@@ -451,23 +334,5 @@ mod tests {
         // 証明書 TOFU 拒否（SecureError）は認証エラーとして提示する。
         let mapped = map_ftp_error(FtpError::SecureError("cert rejected".to_string()));
         assert!(matches!(mapped, AppError::AuthenticationError(_)));
-    }
-
-    #[test]
-    fn test_ring_provider_supports_default_versions() {
-        // build_tls_config が期待する「ring provider が安全既定バージョンを持つ」不変条件。
-        let verifier = Arc::new(TofuCertVerifier {
-            store: Arc::new(TrustedCertsStore::with_path(
-                std::env::temp_dir().join("nextfiler_ftp_certs_test_never_written.json"),
-            )),
-            host: "h".to_string(),
-            port: 21,
-            mode: CertMode::CaptureOnly,
-            captured: Arc::new(Mutex::new(None)),
-            provider: ring_provider(),
-        });
-        // パニックせず構築できること（署名スキームも空でない）。
-        assert!(!verifier.supported_verify_schemes().is_empty());
-        let _config = build_tls_config(verifier);
     }
 }

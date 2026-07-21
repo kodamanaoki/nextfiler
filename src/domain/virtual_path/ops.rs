@@ -254,6 +254,31 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            Self::WebDav {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // サーバー上の絶対パスの親。ルート `/` に親は無い。
+                if path == "/" || path.is_empty() {
+                    None
+                } else {
+                    let trimmed = path.trim_end_matches('/');
+                    let parent_path = match trimmed.rfind('/') {
+                        Some(0) | None => "/".to_string(),
+                        Some(pos) => trimmed[..pos].to_string(),
+                    };
+                    Some(Self::WebDav {
+                        host: host.clone(),
+                        port: *port,
+                        user: user.clone(),
+                        path: parent_path,
+                        secure: *secure,
+                    })
+                }
+            }
             // 検索結果の親は検索を開始したフォルダー（base）
             Self::Search { base, .. } => Some((**base).clone()),
         }
@@ -342,6 +367,22 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            Self::WebDav {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                let base = path.trim_end_matches('/');
+                Self::WebDav {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    path: format!("{}/{}", base, child),
+                    secure: *secure,
+                }
+            }
             // 検索結果内の子は base 配下の実体を指す（検索は読み取り専用ビュー）
             Self::Search { base, .. } => base.join(child),
         }
@@ -412,7 +453,9 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
-            Self::Sftp { host, path, .. } | Self::Ftp { host, path, .. } => {
+            Self::Sftp { host, path, .. }
+            | Self::Ftp { host, path, .. }
+            | Self::WebDav { host, path, .. } => {
                 let trimmed = path.trim_end_matches('/');
                 if trimmed.is_empty() {
                     // サーバールート `/` の表示名はホスト名（タブ名等に使う）。
@@ -541,6 +584,23 @@ impl VirtualPathOps for VirtualPath {
                 // サーバー上の POSIX パスの `.` / `..` を解決し、先頭 `/` を復元する。
                 let normalized = normalize_url_path(path);
                 Self::Ftp {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    path: format!("/{}", normalized),
+                    secure: *secure,
+                }
+            }
+            Self::WebDav {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // サーバー上の絶対パスの `.` / `..` を解決し、先頭 `/` を復元する。
+                let normalized = normalize_url_path(path);
+                Self::WebDav {
                     host: host.clone(),
                     port: *port,
                     user: user.clone(),

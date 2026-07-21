@@ -73,10 +73,30 @@ pub enum VirtualPath {
     /// 平文 FTP（`ftp://`）。正規 URL は `ftp://user@host:port/path` /
     /// `ftps://user@host:port/path`。認証情報（パスワード）は URL に含めず、接続リポジトリ
     /// （DPAPI 暗号化）が保持する。FTPS のサーバー証明書は指紋 TOFU
-    /// （`ftp_filesystem::cert_trust`）で検証する。SFTP（#539、SSH ベース）とは別プロトコル。
+    /// （`infrastructure::cert_tofu`）で検証する。SFTP（#539、SSH ベース）とは別プロトコル。
     /// 例: Ftp { host: "example.com".into(), port: 21, user: "alice".into(),
     ///          path: "/home/alice".into(), secure: true }
     Ftp {
+        host: String,
+        port: u16,
+        user: String,
+        path: String,
+        secure: bool,
+    },
+    /// WebDAV サーバー上のパス（#870）。
+    /// host / port / user はサーバー identity、path はサーバー上の絶対パス
+    /// （`/` 区切り、ルートは `/`）。`secure` が真なら HTTPS（`davs://`）、偽なら
+    /// 平文 HTTP（`webdav://`）。正規 URL は `davs://user@host:port/path` /
+    /// `webdav://user@host:port/path`。認証情報（パスワード）は URL に含めず、接続リポジトリ
+    /// （DPAPI 暗号化）が保持する。`davs://` のサーバー証明書は指紋 TOFU
+    /// （`infrastructure::cert_tofu`）で検証するため、自己署名証明書の NAS にも接続できる。
+    ///
+    /// Nextcloud/ownCloud のようにベース URL が `/remote.php/dav/files/USER` の階層下にある
+    /// 場合も、その絶対パスをそのまま `path` に持つ（FTP/SFTP と同じ「サーバー上の絶対パス」
+    /// モデル）。
+    /// 例: WebDav { host: "cloud.example.com".into(), port: 443, user: "alice".into(),
+    ///             path: "/remote.php/dav/files/alice".into(), secure: true }
+    WebDav {
         host: String,
         port: u16,
         user: String,
@@ -143,6 +163,22 @@ impl PartialEq for VirtualPath {
                     secure: s1,
                 },
                 Self::Ftp {
+                    host: h2,
+                    port: p2,
+                    user: u2,
+                    path: pa2,
+                    secure: s2,
+                },
+            ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2 && s1 == s2,
+            (
+                Self::WebDav {
+                    host: h1,
+                    port: p1,
+                    user: u1,
+                    path: pa1,
+                    secure: s1,
+                },
+                Self::WebDav {
                     host: h2,
                     port: p2,
                     user: u2,
@@ -265,6 +301,11 @@ impl VirtualPath {
         matches!(self, Self::Ftp { .. })
     }
 
+    /// WebDAV（`webdav://` / `davs://`）かどうか
+    pub fn is_webdav(&self) -> bool {
+        matches!(self, Self::WebDav { .. })
+    }
+
     /// 検索結果ロケーション（`search://`）かどうか
     pub fn is_search(&self) -> bool {
         matches!(self, Self::Search { .. })
@@ -300,6 +341,7 @@ impl VirtualPath {
             | Self::Shell(_)
             | Self::Sftp { .. }
             | Self::Ftp { .. }
+            | Self::WebDav { .. }
             | Self::Search { .. } => false,
         }
     }
@@ -319,10 +361,11 @@ impl VirtualPath {
             Self::GoogleDrive { .. } => Some(ServiceType::GoogleDrive),
             Self::Dropbox { .. } => Some(ServiceType::Dropbox),
             Self::Box { .. } => Some(ServiceType::Box),
-            // SFTP / FTP は接続型（ConnectionProfile + Credential）で認証し、OAuth 前提の
+            // SFTP / FTP / WebDAV は接続型（ConnectionProfile + Credential）で認証し、OAuth 前提の
             // ServiceType とは別系統のため None。
             Self::Sftp { .. }
             | Self::Ftp { .. }
+            | Self::WebDav { .. }
             | Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -343,6 +386,7 @@ impl VirtualPath {
             | Self::Dropbox { .. }
             | Self::Sftp { .. }
             | Self::Ftp { .. }
+            | Self::WebDav { .. }
             | Self::Search { .. } => false,
         }
     }
@@ -357,8 +401,10 @@ impl VirtualPath {
             Self::Physical(p) => p.clone(),
             Self::SharePoint { url } => PathBuf::from(url),
             Self::Archive { internal_path, .. } => internal_path.clone(),
-            // SFTP / FTP は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
-            Self::Sftp { path, .. } | Self::Ftp { path, .. } => PathBuf::from(path),
+            // SFTP / FTP / WebDAV は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
+            Self::Sftp { path, .. } | Self::Ftp { path, .. } | Self::WebDav { path, .. } => {
+                PathBuf::from(path)
+            }
             Self::GoogleDrive { .. }
             | Self::Box { .. }
             | Self::OneDrive { .. }
@@ -398,6 +444,7 @@ impl VirtualPath {
             | VirtualPath::Box { .. }
             | VirtualPath::Sftp { .. }
             | VirtualPath::Ftp { .. }
+            | VirtualPath::WebDav { .. }
             | VirtualPath::Search { .. } => None,
         }
     }
@@ -492,8 +539,10 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
-            // SFTP / FTP は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
-            VirtualPath::Sftp { path, .. } | VirtualPath::Ftp { path, .. } => PathBuf::from(path),
+            // SFTP / FTP / WebDAV は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
+            VirtualPath::Sftp { path, .. }
+            | VirtualPath::Ftp { path, .. }
+            | VirtualPath::WebDav { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
@@ -543,7 +592,7 @@ impl VirtualPath {
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_else(|| PathBuf::from("0")),
             // URL 系クラウドと同じく正規 URL を丸ごと保持する（表示・ログ用）。
-            VirtualPath::Sftp { .. } | VirtualPath::Ftp { .. } => {
+            VirtualPath::Sftp { .. } | VirtualPath::Ftp { .. } | VirtualPath::WebDav { .. } => {
                 PathBuf::from(self.to_canonical_url())
             }
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),

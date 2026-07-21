@@ -4,7 +4,7 @@
 //! 接続プロファイル／資格情報の永続化・証明書 TOFU を集約する。SFTP の
 //! [`SftpConnections`](crate::infrastructure::sftp_filesystem::SftpConnections) と同型だが、
 //! suppaftp は**同期**のため tokio ランタイムを持たず、ホスト鍵の代わりに FTPS 証明書 TOFU
-//! （[`TrustedCertsStore`]）を扱う。
+//! （[`TrustedCertsStore`]、[`crate::infrastructure::cert_tofu`]）を扱う。
 //!
 //! # エンドポイント同一性
 //!
@@ -15,8 +15,8 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
+use crate::infrastructure::cert_tofu::{CapturedCert, TrustedCertsStore};
 use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
-use crate::infrastructure::ftp_filesystem::cert_trust::{CapturedCert, TrustedCertsStore};
 use crate::infrastructure::ftp_filesystem::provider::FtpProvider;
 use crate::infrastructure::ftp_filesystem::repository::FtpConnectionRepository;
 use std::collections::HashMap;
@@ -68,7 +68,7 @@ impl FtpConnections {
     /// 既定パスのストア／リポジトリでホルダーを構築する。
     pub fn new() -> Self {
         Self {
-            trusted_certs: Arc::new(TrustedCertsStore::new()),
+            trusted_certs: Arc::new(TrustedCertsStore::for_scheme("ftp")),
             repository: FtpConnectionRepository::new(),
             cache: RwLock::new(HashMap::new()),
         }

@@ -371,7 +371,7 @@ impl NetworkHandler {
         initial_user: Option<&str>,
         initial_secure: Option<bool>,
     ) {
-        use crate::infrastructure::ftp_filesystem::CertStatus;
+        use crate::infrastructure::cert_tofu::CertStatus;
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let Some(result) = FtpConnectDialog::show(
             window,

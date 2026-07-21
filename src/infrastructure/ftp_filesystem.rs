@@ -8,13 +8,14 @@
 //!
 //! - [`provider`] — `ConnectionProvider` の FTP/FTPS 実装（接続・列挙・読み書き）。
 //! - [`session`] — 接続確立・TLS 昇格・証明書 TOFU 検証・エラー写像。
-//! - [`cert_trust`] — 信頼済み証明書の永続化と TOFU 判定（rustls 非依存・単体テスト可）。
 //! - [`transfer`] — データ接続を同期 `Read`/`Write` へ橋渡しする転送ストリーム。
+//!
+//! 証明書 TOFU（信頼ストア・rustls 検証器）は WebDAV over HTTPS（#870）と共用するため
+//! [`crate::infrastructure::cert_tofu`] に置く。
 //!
 //! [`ConnectionPool`]: crate::infrastructure::connection_filesystem::ConnectionPool
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem
 
-pub mod cert_trust;
 mod connections;
 mod provider;
 mod repository;
@@ -25,7 +26,6 @@ mod transfer;
 #[cfg(test)]
 mod live_server_test;
 
-pub use cert_trust::{CapturedCert, CertStatus, TrustedCertsStore};
 pub use connections::FtpConnections;
 pub use provider::{FTP_DEFAULT_PORT, FtpProvider};
 pub use repository::FtpConnectionRepository;

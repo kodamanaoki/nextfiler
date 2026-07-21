@@ -4,7 +4,7 @@
 //! 資格情報（パスワード）は汎用 [`DpapiCredentialStore`]（`<credential_key>.dat`）へ DPAPI 暗号化
 //! して委譲する。`ftp://` と `ftps://` の両プロファイルは 1 つの JSON に同居し、各要素の
 //! `scheme`（`"ftp"` / `"ftps"`）と `credential_key`（scheme を含む）で区別する。SFTP のリポジトリ
-//! と同型（known_hosts の代わりに証明書 TOFU は [`super::cert_trust`] が別途担う）。
+//! と同型（known_hosts の代わりに証明書 TOFU は [`crate::infrastructure::cert_tofu`] が別途担う）。
 
 use crate::domain::connection_profile::{ConnectionProfile, ConnectionProfileStore};
 use crate::domain::credential::{Credential, CredentialStore};
