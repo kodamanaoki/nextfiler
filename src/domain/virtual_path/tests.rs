@@ -3022,3 +3022,30 @@ fn test_webdav_address_bar_path_is_human_readable() {
         "davs://alice@cloud.example.com:443/dav/My Docs"
     );
 }
+
+#[test]
+fn test_webdav_fs_boundary_differs_from_to_path_buf() {
+    // 回帰防止（#870 GUI 検証で発覚）: 接続型（sftp/ftp/webdav）は
+    // `to_path_buf()` が**正規 URL**、`fs_boundary_path()` が**サーバー上の絶対パス**を返す。
+    //
+    // FS 操作へ渡すのは後者でなければならない。前者を渡すと WebDAV では
+    // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する
+    // （実サーバーのログで確認済み）。両者が同一だと取り違えても顕在化しないため、
+    // **異なること**をここで固定する。
+    let vp = sample_webdav("/dav/docs", true);
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/dav/docs"));
+    assert_eq!(
+        vp.to_path_buf(),
+        PathBuf::from("davs://alice@cloud.example.com:443/dav/docs")
+    );
+    assert_ne!(
+        vp.fs_boundary_path(),
+        vp.to_path_buf(),
+        "FS 境界のパスと表示用の正規 URL は別物である必要がある"
+    );
+
+    // FTP / SFTP も同じ性質（同じ取り違えが起こり得る）。
+    let ftp = sample_ftp("/pub", false);
+    assert_eq!(ftp.fs_boundary_path(), PathBuf::from("/pub"));
+    assert_ne!(ftp.fs_boundary_path(), ftp.to_path_buf());
+}
