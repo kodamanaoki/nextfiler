@@ -108,9 +108,9 @@ fn concise_regex_error(err: &regex::Error) -> String {
     if let Some(line) = text
         .lines()
         .rev()
-        .find(|l| l.trim_start().starts_with("error: "))
+        .find_map(|l| l.trim_start().strip_prefix("error: "))
     {
-        return line.trim_start().trim_start_matches("error: ").to_string();
+        return line.to_string();
     }
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -151,7 +151,8 @@ impl RenameRule for IdentityRule {
 /// ワイルドカードパターンを正規表現へ変換し、`(正規表現, ワイルドカードの個数)` を返す。
 ///
 /// - `*` → `(.*)`、`?` → `(.)`：置換側から位置参照できるようキャプチャにする。
-/// - `[...]` → 文字集合（非キャプチャ）。先頭の `!` / `^` は否定。閉じ `]` が無ければ
+/// - `[...]` → 文字集合（非キャプチャ）。先頭の `!` / `^` は否定。閉じ `]` が無い場合と、
+///   中身が正規表現の文字集合として成立しない場合（`[9-0]` のような逆順レンジ）は
 ///   `[` をリテラルとして扱う（利用者がエラーで詰まるより、素直に literal 検索にする）。
 /// - それ以外の文字は [`regex::escape`] でリテラル化する。
 /// - 全体を `^...$` でアンカーし、**対象範囲の全体一致**とする。部分一致にすると `*` が
@@ -194,10 +195,16 @@ fn wildcard_to_regex(pattern: &str) -> (String, usize) {
 }
 
 /// `chars[start]` が `[` のとき、対応する `]` までを正規表現の文字集合へ変換し、
-/// `(変換結果, 次に読む位置)` を返す。閉じられていなければ `None`。
+/// `(変換結果, 次に読む位置)` を返す。閉じられていない場合と、変換結果が正規表現として
+/// 成立しない場合は `None`（呼び出し側は `[` をリテラルへフォールバックする）。
 ///
 /// 集合内では `*` / `?` はワイルドカードではなくその文字自身を意味する（glob 慣習）。
 /// `\` と `^` と `]` は正規表現側で意味を持つためエスケープする。
+///
+/// 中身は素通しなので `[9-0]` のような**逆順レンジ**は正規表現としてコンパイルに失敗する。
+/// ワイルドカードしか知らない利用者に `invalid character class range` のような正規表現の
+/// 内部用語を見せないため、ここで試験コンパイルして弾き、未閉じ `[` と同じリテラル扱いに
+/// 揃える。パターンは常に短くコンパイル自体は軽いので、入力ごとに実行して問題ない。
 fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
     let mut i = start + 1;
     let mut negated = false;
@@ -230,6 +237,10 @@ fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
         }
     }
     class.push(']');
+    // 文字集合単体でコンパイルできなければ、この `[` は集合として使えない。
+    if regex::Regex::new(&class).is_err() {
+        return None;
+    }
     Some((class, i + 1))
 }
 
@@ -859,6 +870,20 @@ mod tests {
         );
     }
 
+    /// 文字集合として成立しない `[...]`（逆順レンジ）も、正規表現のエラーを見せずに
+    /// リテラル `[` へフォールバックする。未閉じ `[` と同じ扱い。
+    #[test]
+    fn wildcard_invalid_class_range_falls_back_to_literal() {
+        let s = spec(SearchMode::Wildcard, "img[9-0].txt", "ok", false);
+        assert!(
+            build_replace_rule(&s).is_ok(),
+            "逆順レンジで PatternError になっている"
+        );
+        // リテラル扱いなので、その名前そのものだけに一致する。
+        assert_eq!(rename_with(&s, "img[9-0].txt"), "ok");
+        assert_eq!(rename_with(&s, "img5.txt"), "img5.txt");
+    }
+
     /// 置換側の `$` はリテラル。ワイルドカードの位置参照は `*` / `?` で書くため、
     /// `$1` のような記法をユーザーが書いても展開しない。
     #[test]
@@ -952,11 +977,14 @@ mod tests {
         );
     }
 
-    /// ワイルドカードと固定文字列はどんな入力でもパターンエラーにならない
-    /// （メタ文字はエスケープ済み・未閉じ `[` はリテラル扱い）。
+    /// 正規表現のメタ文字を含む入力でも、ワイルドカード/固定文字列はパターンエラーに
+    /// ならない（メタ文字はエスケープ済み・成立しない `[...]` はリテラル扱い）。
+    ///
+    /// なお「絶対に失敗しない」ことまでは主張しない。極端に多数の `*` を並べれば変換後の
+    /// 正規表現がコンパイルサイズ上限に触れ得る（ファイル名パターンとしては非現実的）。
     #[test]
-    fn wildcard_and_fixed_never_fail_to_build() {
-        for pat in ["a(", "*[", r"\", "+++", "[a-", "$1"] {
+    fn wildcard_and_fixed_tolerate_regex_metacharacters() {
+        for pat in ["a(", "*[", r"\", "+++", "[a-", "$1", "[9-0]", "x[b-a]y"] {
             for mode in [SearchMode::Fixed, SearchMode::Wildcard] {
                 assert!(
                     build_replace_rule(&spec(mode, pat, "x", true)).is_ok(),

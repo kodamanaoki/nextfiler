@@ -98,10 +98,16 @@ const MODE_Y: i32 = REPLACE_Y + 32;
 const CHECK_Y: i32 = MODE_Y + 28;
 const LIST_Y: i32 = CHECK_Y + 30;
 /// 検索モードのラジオ 3 個の `(x オフセット, 幅)`。`FIELD_X` からの相対で、合計は
-/// `FIELD_W`（444）に収まる。
-const MODE_RADIOS: [(i32, i32); 3] = [(0, 130), (134, 150), (288, 120)];
+/// `FIELD_W`（444）を使い切る。
+///
+/// 幅はラベル文字列の実描画幅で決まるため、**日本語だけで見て詰めてはいけない**。
+/// 当初 3 列目を 120 にしていたところ、英語の `Regular expression(&E)` が
+/// `Regular express` で切れて記憶子ごと消えた。文言を短く保ちつつ、余りは
+/// 全て列幅へ配っておく。
+const MODE_RADIOS: [(i32, i32); 3] = [(0, 140), (144, 160), (308, 136)];
 /// 拡張子スコープ / 大文字小文字のチェックボックス 2 個の `(x オフセット, 幅)`。
-const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 172), (178, 200)];
+/// 同じ理由（英語の `Include file extension` が 172 では余裕が無い）で `FIELD_W` を使い切る。
+const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 190), (196, 248)];
 const LIST_H: i32 = 220;
 const LIST_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
@@ -832,7 +838,13 @@ mod tests {
         }
     }
 
-    /// 追加した行（モード・チェック）がダイアログ幅からはみ出さないこと。
+    /// 追加した行（モード・チェック）の**スロット配置**が、ダイアログ幅に収まり互いに
+    /// 重ならないこと。
+    ///
+    /// 検証しているのは座標と幅だけで、**ラベル文字列がスロット幅に収まるかは見ていない**
+    /// （実描画幅の測定に `HFONT` と DC が要り、ロケールごとに変わるため）。文言を追加・
+    /// 変更したときは日本語と英語の両方で実機表示を確認すること。実際、当初この検証を
+    /// 通過した状態で英語の `Regular expression(&E)` が切れていた。
     #[test]
     fn added_rows_fit_within_dialog_width() {
         for (dx, width) in MODE_RADIOS.iter().chain(CHECK_COLUMNS.iter()) {

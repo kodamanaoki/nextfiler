@@ -277,9 +277,11 @@ batch-rename-replace-label = Replace with:
 batch-rename-include-extension = Include file extension
 # Search mode (#936)
 batch-rename-mode-label = Mode:
-batch-rename-mode-fixed = Plain text(&F)
-batch-rename-mode-wildcard = Wildcard(&W)
-batch-rename-mode-regex = Regular expression(&E)
+# 記憶子は英語慣習のインライン `&`（同ダイアログの `&Rename` に合わせる）。
+# `&Regex` は実行ボタンの `&Rename` と衝突するため `Rege&x`。
+batch-rename-mode-fixed = &Plain text
+batch-rename-mode-wildcard = &Wildcard
+batch-rename-mode-regex = Rege&x
 batch-rename-ignore-case = Ignore case
 batch-rename-invalid-pattern = Invalid search pattern: {$detail}
 batch-rename-col-old = Current Name
