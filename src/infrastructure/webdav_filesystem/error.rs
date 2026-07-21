@@ -35,6 +35,28 @@ pub fn map_status(status: StatusCode, context: &str) -> AppError {
     }
 }
 
+/// 失敗ステータスを [`std::io::Error`] へ写像する（`Read` / `Write` 契約用）。
+///
+/// 転送ストリームは [`std::io::Read`] / [`std::io::Write`] を実装するため
+/// [`AppError`] をそのまま返せない。メッセージは [`AppError`] の `Display`
+/// （`thiserror` 由来。例: `Authentication error: ...`）を使い、`Debug` 表記が
+/// そのままユーザーへ出るのを避ける。
+///
+/// あわせて種別を近い [`ErrorKind`](std::io::ErrorKind) へ落とす。上位で
+/// `AppError::Io` に畳まれても、権限・不在の区別だけは保てるようにするため。
+pub fn status_to_io_error(status: StatusCode, context: &str) -> std::io::Error {
+    use std::io::ErrorKind;
+    let kind = match status {
+        StatusCode::UNAUTHORIZED
+        | StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        | StatusCode::FORBIDDEN
+        | StatusCode::LOCKED => ErrorKind::PermissionDenied,
+        StatusCode::NOT_FOUND | StatusCode::GONE => ErrorKind::NotFound,
+        _ => ErrorKind::Other,
+    };
+    std::io::Error::new(kind, map_status(status, context).to_string())
+}
+
 /// reqwest のエラーを [`AppError`] へ写像する。
 ///
 /// 接続断・タイムアウトは [`AppError::Io`] の切断系 [`std::io::ErrorKind`] を保って返し、
@@ -131,6 +153,51 @@ mod tests {
         let err = map_status(StatusCode::NOT_FOUND, "PROPFIND /dav/docs");
         let text = format!("{err:?}");
         assert!(text.contains("PROPFIND /dav/docs"), "got {text}");
+    }
+
+    #[test]
+    fn test_status_to_io_error_uses_display_not_debug() {
+        // `{:?}`（Debug）だと `AuthenticationError("...")` のように型名が漏れる。
+        // Display（thiserror の #[error(...)]）を使うこと。
+        let err = status_to_io_error(StatusCode::UNAUTHORIZED, "GET /a");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("Authentication error:"),
+            "Display 表記であること: {text}"
+        );
+        assert!(
+            !text.contains("AuthenticationError("),
+            "Debug 表記が混ざらないこと: {text}"
+        );
+        assert!(text.contains("GET /a"), "文脈が含まれること: {text}");
+    }
+
+    #[test]
+    fn test_status_to_io_error_preserves_kind() {
+        use std::io::ErrorKind;
+        // 上位で AppError::Io に畳まれても、権限・不在の区別は ErrorKind に残す。
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::LOCKED,
+        ] {
+            assert_eq!(
+                status_to_io_error(status, "PUT /a").kind(),
+                ErrorKind::PermissionDenied,
+                "{status} は PermissionDenied"
+            );
+        }
+        for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+            assert_eq!(
+                status_to_io_error(status, "GET /a").kind(),
+                ErrorKind::NotFound,
+                "{status} は NotFound"
+            );
+        }
+        assert_eq!(
+            status_to_io_error(StatusCode::INSUFFICIENT_STORAGE, "PUT /a").kind(),
+            ErrorKind::Other
+        );
     }
 
     #[test]

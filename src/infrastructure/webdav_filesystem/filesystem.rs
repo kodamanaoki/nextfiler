@@ -12,6 +12,12 @@
 //! 共通層のクロス FS ストリーミング経路へ落ちないようにする（FTP はサーバーサイド copy が
 //! 無いため `false` のままだった点が対照的）。
 //!
+//! その代償として、**同一サーバー内 copy/move の衝突解決は本 FS の責務**になる。ジョブ層
+//! （`job_manager::jobs`）はネイティブ転送経路では自ら解決せず `ConflictResolver` を
+//! `copy_items` / `move_items` へ渡すだけなので、ここで宛先の存在を確かめて
+//! `Overwrite` / `Skip` / `Cancel` を尊重しないと既存ファイルを無確認で上書きしてしまう
+//! （`GraphFileSystem` と同じ責務分担）。
+//!
 //! [`block_on_async`]: crate::infrastructure::async_utils::block_on_async
 
 use crate::domain::error::AppError;
@@ -20,7 +26,9 @@ use crate::domain::file_system::{
     WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::webdav_filesystem::client::{WebDavClient, href_to_server_path};
+use crate::infrastructure::webdav_filesystem::client::{
+    WebDavClient, href_to_server_path, normalize_server_path,
+};
 use crate::infrastructure::webdav_filesystem::propfind::DavEntry;
 use crate::infrastructure::webdav_filesystem::transfer::{WebDavWriter, open_read};
 use reqwest::Method;
@@ -63,6 +71,26 @@ impl WebDavFileSystem {
     /// （ファイルとして扱う。`DELETE` / `COPY` の末尾 `/` 付与にのみ影響する）。
     fn is_collection(&self, path: &Path) -> bool {
         self.stat(path).map(|item| item.is_dir()).unwrap_or(false)
+    }
+
+    /// 転送先が既存なら [`ConflictResolver`] に判断を仰ぎ、`COPY` / `MOVE` の `Overwrite`
+    /// ヘッダーに渡す真偽値を返す。`Skip` なら `Ok(None)`（この項目を飛ばす）。
+    ///
+    /// 本 FS は [`supports_native_transfer`](WritableFileSystem::supports_native_transfer) が
+    /// `true` のため、同一サーバー内の copy/move は共通層のストリーミング経路を通らず
+    /// **ここが唯一の衝突判定点**になる。ここを省くと既存ファイルを無確認で上書きしてしまう
+    /// （`GraphFileSystem` の copy_items / move_items と同じ責務分担）。
+    ///
+    /// [`ConflictResolver`]: crate::domain::job_ui::ConflictResolver
+    fn resolve_overwrite(
+        &self,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        target: &str,
+        name: &str,
+    ) -> Result<Option<bool>, AppError> {
+        // 宛先の存在確認（PROPFIND）だけをここで行い、判断そのものは純粋関数へ委ねる
+        // （ネットワーク無しで単体テストできるようにするため）。
+        decide_overwrite(conflict, self.exists(Path::new(target)), name)
     }
 }
 
@@ -131,6 +159,28 @@ fn to_file_item(entry: &DavEntry, server_path: &str) -> FileItem {
     )
 }
 
+/// 宛先の存在有無から `COPY` / `MOVE` の `Overwrite` ヘッダー値を決める（純粋関数）。
+///
+/// - 宛先が無い → `Ok(Some(false))`（`Overwrite: F` で送る。競合しない）
+/// - 宛先あり + `Overwrite` → `Ok(Some(true))`
+/// - 宛先あり + `Skip` → `Ok(None)`（この項目を飛ばす）
+/// - 宛先あり + `Cancel` → `Err(OperationCancelled)`
+fn decide_overwrite(
+    conflict: &mut crate::domain::job_ui::ConflictResolver,
+    dest_exists: bool,
+    name: &str,
+) -> Result<Option<bool>, AppError> {
+    use crate::domain::job_ui::ConflictResolution;
+    if !dest_exists {
+        return Ok(Some(false));
+    }
+    match conflict.resolve(name) {
+        ConflictResolution::Overwrite => Ok(Some(true)),
+        ConflictResolution::Skip => Ok(None),
+        ConflictResolution::Cancel => Err(AppError::OperationCancelled),
+    }
+}
+
 fn is_cancelled(token: Option<&AtomicBool>) -> bool {
     token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
 }
@@ -171,7 +221,9 @@ impl FileSystem for WebDavFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
-        let dir_normalized = href_to_server_path(&dir);
+        // `dir` は既にデコード済みのサーバーパスなので、デコードせず末尾 `/` だけを揃える
+        // （`href_to_server_path` を通すと二重デコードになり、名前に `%` を含む項目で一致しない）。
+        let dir_normalized = normalize_server_path(&dir);
         let mut items = Vec::with_capacity(entries.len());
         for entry in &entries {
             let child = href_to_server_path(&entry.href);
@@ -281,7 +333,7 @@ impl WritableFileSystem for WebDavFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
@@ -292,9 +344,16 @@ impl WritableFileSystem for WebDavFileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let src_path = to_server_path(src);
-            let target = join_server_path(&dest_dir, &base_name(&src_path));
+            let name = base_name(&src_path);
+            let target = join_server_path(&dest_dir, &name);
+            let Some(overwrite) = self.resolve_overwrite(conflict, &target, &name)? else {
+                continue; // Skip
+            };
             let is_collection = self.is_collection(src);
-            block_on_async(self.client.copy(&src_path, &target, is_collection, true))??;
+            block_on_async(
+                self.client
+                    .copy(&src_path, &target, is_collection, overwrite),
+            )??;
             emit_progress(progress_callback, src, i, total);
         }
         // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
@@ -307,7 +366,7 @@ impl WritableFileSystem for WebDavFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
@@ -318,9 +377,13 @@ impl WritableFileSystem for WebDavFileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let src_path = to_server_path(src);
-            let target = join_server_path(&dest_dir, &base_name(&src_path));
+            let name = base_name(&src_path);
+            let target = join_server_path(&dest_dir, &name);
+            let Some(overwrite) = self.resolve_overwrite(conflict, &target, &name)? else {
+                continue; // Skip
+            };
             let is_collection = self.is_collection(src);
-            block_on_async(self.client.mv(&src_path, &target, is_collection, true))??;
+            block_on_async(self.client.mv(&src_path, &target, is_collection, overwrite))??;
             emit_progress(progress_callback, src, i, total);
         }
         Ok(Vec::new())
@@ -478,6 +541,104 @@ mod tests {
         };
         emit_progress(Some(&cb), Path::new("/dav/a.txt"), 0, 3);
         assert_eq!(*seen.lock().unwrap(), vec![(1, 3, "a.txt".to_string())]);
+    }
+
+    /// 指定した選択を返すだけの `JobUiDelegate`（衝突解決の分岐を固定するため）。
+    struct StubUi(crate::domain::job_ui::OverwriteChoice);
+
+    impl crate::domain::job_ui::JobUiDelegate for StubUi {
+        fn ask_overwrite(
+            &self,
+            _file_name: &str,
+            _multiple: bool,
+        ) -> crate::domain::job_ui::OverwriteChoice {
+            self.0
+        }
+    }
+
+    #[test]
+    fn test_decide_overwrite_no_conflict_does_not_ask() {
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        // 宛先が無ければ UI に尋ねず Overwrite: F で送る。
+        let ui = StubUi(OverwriteChoice::Cancel);
+        let mut conflict = ConflictResolver::new(&ui, false);
+        assert_eq!(
+            decide_overwrite(&mut conflict, false, "a.txt").unwrap(),
+            Some(false)
+        );
+        assert!(
+            !conflict.overwrote(),
+            "尋ねていないので上書き記録も立たない"
+        );
+    }
+
+    #[test]
+    fn test_decide_overwrite_honors_overwrite_choice() {
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        let ui = StubUi(OverwriteChoice::Overwrite);
+        let mut conflict = ConflictResolver::new(&ui, false);
+        assert_eq!(
+            decide_overwrite(&mut conflict, true, "a.txt").unwrap(),
+            Some(true)
+        );
+        assert!(conflict.overwrote(), "上書きしたことが記録される");
+    }
+
+    #[test]
+    fn test_decide_overwrite_honors_skip_choice() {
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        // Skip は「この項目を飛ばす」= Ok(None)。上書きしてはならない。
+        let ui = StubUi(OverwriteChoice::Skip);
+        let mut conflict = ConflictResolver::new(&ui, false);
+        assert_eq!(
+            decide_overwrite(&mut conflict, true, "a.txt").unwrap(),
+            None
+        );
+        assert!(!conflict.overwrote());
+    }
+
+    #[test]
+    fn test_decide_overwrite_honors_cancel_choice() {
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        let ui = StubUi(OverwriteChoice::Cancel);
+        let mut conflict = ConflictResolver::new(&ui, false);
+        assert!(matches!(
+            decide_overwrite(&mut conflict, true, "a.txt"),
+            Err(AppError::OperationCancelled)
+        ));
+    }
+
+    #[test]
+    fn test_decide_overwrite_never_silently_overwrites() {
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        // 回帰防止: 既存の宛先に対して、UI が Skip/Cancel を返したのに true（上書き）を
+        // 返してはならない（#870 レビュー指摘。以前は overwrite=true 固定だった）。
+        for choice in [OverwriteChoice::Skip, OverwriteChoice::Cancel] {
+            let ui = StubUi(choice);
+            let mut conflict = ConflictResolver::new(&ui, false);
+            let decided = decide_overwrite(&mut conflict, true, "a.txt");
+            assert_ne!(
+                decided.ok().flatten(),
+                Some(true),
+                "{choice:?} で上書きしてはならない"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decide_overwrite_applies_all_choice_across_items() {
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        // 「すべてスキップ」は 2 件目以降も UI に尋ねず維持される。
+        let ui = StubUi(OverwriteChoice::SkipAll);
+        let mut conflict = ConflictResolver::new(&ui, true);
+        assert_eq!(
+            decide_overwrite(&mut conflict, true, "a.txt").unwrap(),
+            None
+        );
+        assert_eq!(
+            decide_overwrite(&mut conflict, true, "b.txt").unwrap(),
+            None
+        );
     }
 
     #[test]

@@ -52,7 +52,8 @@ pub const IDM_NET_SMB_CONNECT: usize = 157;
 pub const IDM_NET_SMB_CONNECTIONS: usize = 158;
 pub const IDM_NET_SFTP_CONNECT: usize = 159;
 pub const IDM_NET_FTP_CONNECT: usize = 160;
-/// WebDAV 接続（#870）。160 以降が埋まっているため未使用の 192 を割り当てる。
+/// WebDAV 接続（#870）。ネットワーク系（157-160）の直後は既に別用途で埋まっているため、
+/// 末尾の空き番 192 を割り当てる。
 pub const IDM_NET_WEBDAV_CONNECT: usize = 192;
 pub const IDM_NET_GD_LOGIN: usize = 162;
 pub const IDM_NET_GD_LOGOUT: usize = 163;

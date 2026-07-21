@@ -12,7 +12,7 @@
 //!   [`reqwest::Body::wrap_stream`] のストリームとして消費する。
 
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
-use crate::infrastructure::webdav_filesystem::error::map_status;
+use crate::infrastructure::webdav_filesystem::error::status_to_io_error;
 use reqwest::RequestBuilder;
 use std::io::{self, Read, Write};
 use std::pin::Pin;
@@ -35,10 +35,7 @@ pub(crate) fn open_read(request: RequestBuilder, context: String) -> Box<dyn Rea
         if status.is_success() {
             Ok(response)
         } else {
-            Err(io::Error::other(format!(
-                "{:?}",
-                map_status(status, &context)
-            )))
+            Err(status_to_io_error(status, &context))
         }
     })
 }
@@ -117,10 +114,7 @@ impl WebDavWriter {
                         if status.is_success() {
                             Ok(())
                         } else {
-                            Err(io::Error::other(format!(
-                                "{:?}",
-                                map_status(status, &context)
-                            )))
+                            Err(status_to_io_error(status, &context))
                         }
                     }
                     Err(e) => Err(io::Error::other(format!("{context}: {e}"))),

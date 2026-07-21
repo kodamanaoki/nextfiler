@@ -373,10 +373,25 @@ pub fn encode_path(path: &str) -> String {
         .join("/")
 }
 
+/// サーバーパスを比較用に正規化する（末尾 `/` を落とす。ルートは `/` のまま）。
+///
+/// **デコードは行わない**。既にデコード済みのサーバーパス（`VirtualPath::WebDav` の `path`）へ
+/// 適用するためのもので、ここでデコードすると名前に `%` を含む項目を壊す
+/// （実名 `100%20off` が `100 off` になり、href 由来のパスと一致しなくなる）。
+pub fn normalize_server_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// `<href>` の値を、サーバー上の絶対パス（デコード済み・末尾 `/` なし）へ正規化する。
 ///
 /// href は絶対 URL（`https://host:port/dav/a`）と絶対パス（`/dav/a`）のどちらもあり得る
-/// （IIS は前者を返す）。ルートだけは `/` を保つ。
+/// （IIS は前者を返す）。ルートだけは `/` を保つ。**href はパーセントエンコードされている前提**
+/// なのでデコードする。デコード済みのパスには [`normalize_server_path`] を使うこと。
 pub fn href_to_server_path(href: &str) -> String {
     // 絶対 URL ならスキーム＋オーソリティを取り除く。
     let path_part = match href.find("://") {
@@ -409,12 +424,7 @@ pub fn href_to_server_path(href: &str) -> String {
         .collect::<Vec<_>>()
         .join("/");
 
-    let trimmed = decoded.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    normalize_server_path(&decoded)
 }
 
 #[cfg(test)]
@@ -546,6 +556,30 @@ mod tests {
         ] {
             assert_eq!(href_to_server_path(&encode_path(path)), path);
         }
+    }
+
+    #[test]
+    fn test_normalize_server_path_does_not_decode() {
+        // デコード済みパスへ適用する関数なので、`%` を含む実名を壊さないこと。
+        assert_eq!(normalize_server_path("/100%20off"), "/100%20off");
+        assert_eq!(normalize_server_path("/dav/docs/"), "/dav/docs");
+        assert_eq!(normalize_server_path("/"), "/");
+        assert_eq!(normalize_server_path(""), "/");
+    }
+
+    #[test]
+    fn test_href_and_normalize_agree_for_percent_in_real_name() {
+        // 実名が `100%20off`（リテラルの % を含む）のフォルダー。
+        // サーバーは href を二重エンコードして返す。
+        let decoded_path = "/100%20off";
+        let href = encode_path(decoded_path); // "/100%2520off"
+        assert_eq!(href, "/100%2520off");
+        // href 経由とデコード済みパス経由が同じ文字列に揃うこと
+        // （揃わないと Depth:1 の自己エントリを除外できない）。
+        assert_eq!(
+            href_to_server_path(&href),
+            normalize_server_path(decoded_path)
+        );
     }
 
     #[test]
