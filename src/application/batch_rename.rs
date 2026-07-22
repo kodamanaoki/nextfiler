@@ -488,9 +488,16 @@ impl RenameRule for ConvertCase {
 
 /// 単語頭のみ大文字・残りは小文字へ変換する（[`CaseMode::Title`]）。
 ///
-/// 単語の残りは 1 文字ずつではなく**文字列としてまとめて** [`str::to_lowercase`] へ渡す。
-/// [`char::to_lowercase`] は文脈非依存でギリシャ語の語末シグマを扱えず、`ΟΔΟΣ` が
-/// `Οδοσ`（正しくは `Οδος`）になって [`CaseMode::Lower`] の結果と食い違うため。
+/// 小文字化は 1 文字ずつではなく**単語全体を** [`str::to_lowercase`] に通してから、先頭 1 文字だけを
+/// 大文字へ戻す。[`char::to_lowercase`] は文脈非依存でギリシャ語の語末シグマを扱えず、`ΟΔΟΣ` が
+/// `Οδοσ`（正しくは `Οδος`）になって [`CaseMode::Lower`] の結果と食い違うため。「先頭を除いた残り」を
+/// 小文字化するのでも不十分で、`ΑΣ` のような 2 文字語では Σ の直前に文字が無くなり語末条件が成立
+/// しない（同じ理由で 1 巡目の実装が破れた）。
+///
+/// 既知の制限: 結合文字（NFD の `e` + U+0301 など）は [`char::is_alphanumeric`] が false なので
+/// 区切り扱いになり、`école` が NFD のままだと `ÉCole` になる。std だけでは Unicode の Mark
+/// カテゴリを判定できず、専用クレートを足す価値がこの頻度に見合わないため未対応とする
+/// （Windows のファイル名は通常 NFC で、[`CaseMode::Upper`] / [`CaseMode::Lower`] は影響を受けない）。
 fn to_title_case(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
@@ -507,12 +514,12 @@ fn to_title_case(input: &str) -> String {
         while i < chars.len() && (chars[i].is_alphanumeric() || is_word_apostrophe(&chars, i)) {
             i += 1;
         }
-        let word: String = chars[start..i].iter().collect();
+        let word = chars[start..i].iter().collect::<String>().to_lowercase();
         let mut rest = word.chars();
         // `next()` は単語の先頭 1 文字。上のループは英数字でしか単語を開始しないので必ず Some。
         if let Some(first) = rest.next() {
             out.extend(first.to_uppercase());
-            out.push_str(&rest.as_str().to_lowercase());
+            out.push_str(rest.as_str());
         }
     }
     out
@@ -643,6 +650,13 @@ impl RenamePlan {
 
 /// Windows のファイルシステム（大文字小文字を区別しない）に合わせた比較キー。
 /// バッチ内重複・既存衝突・自分自身判定はこのキーで行う。
+///
+/// **既知の限界**: 大小を区別する FS（`sftp://` / `ftp://` / `webdav://` のサーバー側）でも同じキーを
+/// 使うため、[`build_plan`] の 3rd pass が「大小のみ違う新名 ＝ 自分自身」とみなして既存衝突の検査を
+/// 飛ばす。`readme.txt` と `README.TXT` が共存するリモートで前者を大文字化すると、プレビューは
+/// 衝突なしと出るのに実行時に rename が失敗する（FTP のサーバーによっては上書きになり得る）。
+/// [`ConvertCase`] (#938) はこの経路をほぼ全件通るため踏みやすい。根治には `FileSystem` 側の
+/// 大小区別の能力表明が要り層をまたぐので、別 Issue とする。
 ///
 /// [`build_plan`] の `exists` クロージャを「1 度だけディレクトリを列挙した集合」で組む
 /// 呼び出し側（プレビュー UI）が同じキーで引けるよう公開する。ここと呼び出し側で正規化が
@@ -1623,7 +1637,9 @@ mod tests {
         assert_eq!(convert(CaseMode::Lower, "My File-01"), "my file-01");
     }
 
-    /// タイトルケースの単語頭は「直前が英数字でない位置」。`_`・`-`・空白・記号のいずれでも切れる。
+    /// タイトルケースは「英数字の連なりが 1 単語」。`_`・`-`・空白・記号のいずれでも切れる
+    /// （語中アポストロフィだけが例外で、`convert_case_title_keeps_words_together_across_apostrophes`
+    /// が見ている）。
     #[test]
     fn convert_case_title_capitalizes_word_heads() {
         assert_eq!(
@@ -1672,6 +1688,10 @@ mod tests {
     fn convert_case_title_matches_lower_for_final_sigma() {
         assert_eq!(convert(CaseMode::Lower, "ΟΔΟΣ"), "οδος");
         assert_eq!(convert(CaseMode::Title, "ΟΔΟΣ ΑΘΗΝΑΣ"), "Οδος Αθηνας");
+        // 2 文字語。先頭を除いた残りだけを小文字化すると、Σ の直前に文字が無くなって
+        // 語末条件が成立せず `Ασ` になる（ギリシャ語では `ως` `ας` `ος` 等が頻出）。
+        assert_eq!(convert(CaseMode::Lower, "ΩΣ ΑΣ"), "ως ας");
+        assert_eq!(convert(CaseMode::Title, "ΩΣ ΑΣ"), "Ως Ας");
     }
 
     /// 非 ASCII は Unicode の規則に従う。1 文字が複数文字へ展開されるケース（`ß` → `SS`）も
