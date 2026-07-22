@@ -366,8 +366,14 @@ fn expect_success(response: &Response, context: &str) -> Result<(), AppError> {
 /// リダイレクト先が「同じパスに末尾 `/` を足しただけ」か（＝コレクションを `/` なしで叩いた）。
 ///
 /// **判定できないときは真**とする（手掛かりが無い以上、従来どおり `/` 付きで一度試すのが
-/// 最も有用）。該当するのは `Location` を返さないサーバーと、相対参照（`docs/`）で返す
-/// サーバー（RFC 9110 §10.2.2 は許している）。
+/// 最も有用）。該当するのは `Location` を返さないサーバーと、相対参照（`docs/`）・
+/// スキーム相対参照（`//host/path`）で返すサーバー（RFC 9110 §10.2.2 はどちらも許している）。
+///
+/// **見るのはパスだけ**でスキーム・ホスト・ポートは比較しない。再試行先は `Location` ではなく
+/// 常に自オリジンの `{url}/` なので、転送先のオリジンが違っても再試行自体は無害だからである。
+/// むしろ比較すると害がある: TLS 終端プロキシの背後にいる Apache は `davs://` で叩いても
+/// `Location` を `http://…/` で組み立てるため、スキーム差で弾くと**末尾 `/` を補えば通る操作が
+/// 失敗する**。逆に純粋な http→https 昇格なら再試行も同じ 3xx を返すだけで、診断は保たれる。
 ///
 /// 比較は**セグメント単位でパーセントデコードしてから**行う。エスケープする文字の集合は
 /// クライアントとサーバーで一致しない（こちらの `encode_path` は unreserved 以外を全て
@@ -377,20 +383,10 @@ fn is_trailing_slash_redirect(location: Option<&str>, url: &str) -> bool {
     let Some(location) = location else {
         return true;
     };
-    // スキーム相対参照（`//host/path`）は基準 URL 無しでは解決できないので判定不能扱い。
+    // スキーム相対参照（`//host/path`）はパス扱いすると必ず不一致になる。基準 URL 無しでは
+    // 解決できないので判定不能扱い。
     if location.starts_with("//") {
         return true;
-    }
-    let same_scheme = match (scheme_of(location), scheme_of(url)) {
-        (Some(target), Some(base)) => target.eq_ignore_ascii_case(base),
-        // スキームを持たない `Location` は同一オリジン（相対参照）を指す。
-        (None, _) => true,
-        (Some(_), None) => false,
-    };
-    if !same_scheme {
-        // http→https 昇格。末尾 `/` の話ではないので再試行しない
-        // （ホスト・ポートの違いは見ない。再試行先は常に自分のオリジンで、無害なため）。
-        return false;
     }
     let target = url_path(location);
     if !target.starts_with('/') {
@@ -400,23 +396,20 @@ fn is_trailing_slash_redirect(location: Option<&str>, url: &str) -> bool {
     decode_path_segments(target) == format!("{}/", decode_path_segments(url_path(url)))
 }
 
-/// URL のスキーム（`http`）を返す。スキームを持たない相対参照なら `None`。
-fn scheme_of(url: &str) -> Option<&str> {
-    url.split_once("://").map(|(scheme, _)| scheme)
-}
-
 /// URL からパス部分（スキーム・オーソリティ・クエリ・フラグメントを除く）を返す。
 /// 相対 URL（`/dav/docs/`）はそのまま。オーソリティのみなら `/`。
 fn url_path(url: &str) -> &str {
+    // スキーム区切りとみなすのは、パス・クエリ・フラグメントが始まる**前**に現れた `://` だけ
+    // （`/dav/docs/?next=http://x/y` のクエリ内の `://` をスキームと取り違えない）。
     let path = match url.find("://") {
-        Some(scheme_end) => {
+        Some(scheme_end) if !url[..scheme_end].contains(['/', '?', '#']) => {
             let after_scheme = &url[scheme_end + 3..];
             match after_scheme.find('/') {
                 Some(slash) => &after_scheme[slash..],
                 None => "/",
             }
         }
-        None => url,
+        _ => url,
     };
     let path = path.split('?').next().unwrap_or(path);
     path.split('#').next().unwrap_or(path)
@@ -686,6 +679,8 @@ mod tests {
         // オーソリティのみ（パス無し）。
         assert_eq!(url_path("https://nas.local"), "/");
         assert_eq!(url_path("/dav/a?x=1#frag"), "/dav/a");
+        // クエリの中の `://` をスキーム区切りと取り違えない（mod_dir はクエリを引き継ぐ）。
+        assert_eq!(url_path("/dav/docs/?next=http://x/y"), "/dav/docs/");
     }
 
     #[test]
@@ -698,7 +693,7 @@ mod tests {
             Some("http://nas.local:80/dav/docs/"),
             url
         ));
-        // http→https 昇格（パスは同じ・`/` は付かない）→ 再試行しない。
+        // パスが変わらない転送（http→https 昇格など。`/` は付かない）→ 再試行しない。
         assert!(!is_trailing_slash_redirect(
             Some("https://nas.local/dav/docs"),
             url
@@ -745,13 +740,22 @@ mod tests {
     }
 
     #[test]
-    fn test_scheme_change_is_not_a_trailing_slash_redirect() {
-        let url = "http://nas.local:80/dav/docs";
-        // 昇格と `/` 付与を同時に行うサーバーもある。末尾 `/` の話ではないので再試行せず、
-        // `Location` 付きのメッセージで「スキーム/ベース URL を確認」へ誘導する。
-        assert!(!is_trailing_slash_redirect(
+    fn test_scheme_difference_does_not_block_the_retry() {
+        // 判定はパスだけを見る。再試行先は `Location` ではなく常に自オリジンの `{url}/` なので、
+        // 転送先のオリジンが違っても再試行は無害。
+        //
+        // TLS 終端プロキシの背後にいる Apache は `davs://` で叩いても `Location` を
+        // `http://…/` で組み立てる。ここでスキーム差を理由に弾くと、末尾 `/` を補えば通る
+        // DELETE / COPY / MOVE が失敗するようになる。
+        assert!(is_trailing_slash_redirect(
+            Some("http://nas.local/dav/docs/"),
+            "https://nas.local:443/dav/docs"
+        ));
+        // 逆向き（昇格しつつ `/` も付ける）も同様に再試行する。純粋な昇格なら再試行も
+        // 同じ 3xx を返すだけで診断は保たれる。
+        assert!(is_trailing_slash_redirect(
             Some("https://nas.local/dav/docs/"),
-            url
+            "http://nas.local:80/dav/docs"
         ));
     }
 
