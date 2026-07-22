@@ -496,12 +496,19 @@ impl RenameRule for ConvertCase {
 /// 先頭の大文字化は、小文字化した結果からではなく**元の 1 文字**から作る。`İ`(U+0130) は小文字化で
 /// `i` + U+0307 の 2 文字へ伸びる唯一の文字で、そこから大文字へ戻すと `İ` ではなく `I` + U+0307 に
 /// なる。見た目は同じでもこの結合文字は次の変換で単語区切りとして読まれ、もう一度タイトルケースを
-/// 掛けると `İstanbul` → `İStanbul` と割れてしまう（冪等でなくなる）。
+/// 掛けると `İstanbul` → `İStanbul` と割れてしまう（冪等でなくなる）。語中の `İ` は小文字化で
+/// 分解されたまま残るため、[`COMBINING_DOT_ABOVE`] を単語の一部として扱って同じ割れ方を塞ぐ
+/// （`ŞEHİR` → `Şehi̇r` が再変換で `Şehi̇R` にならない）。
 ///
-/// 既知の制限: 結合文字（NFD の `e` + U+0301 など）は [`char::is_alphanumeric`] が false なので
-/// 区切り扱いになり、`école` が NFD のままだと `ÉCole` になる。std だけでは Unicode の Mark
-/// カテゴリを判定できず、専用クレートを足す価値がこの頻度に見合わないため未対応とする
-/// （Windows のファイル名は通常 NFC で、[`CaseMode::Upper`] / [`CaseMode::Lower`] は影響を受けない）。
+/// 既知の制限:
+/// - 結合文字（NFD の `e` + U+0301 など）は [`char::is_alphanumeric`] が false なので区切り扱いに
+///   なり、`école` が NFD のままだと `ÉCole` になる。std だけでは Unicode の Mark カテゴリを判定
+///   できず、専用クレートを足す価値がこの頻度に見合わないため未対応とする（Windows のファイル名は
+///   通常 NFC で、[`CaseMode::Upper`] / [`CaseMode::Lower`] は影響を受けない）。
+/// - 語頭には Uppercase_Mapping（[`char::to_uppercase`]）を使う。std に Titlecase_Mapping が無い
+///   ためで、両者が異なる 98 文字（`ß` → `SS`／正しくは `Ss`、`ǰ` → `J` + U+030C 等）では 1 回目の
+///   出力が Unicode 既定のタイトルケースと異なり、再変換でも安定しない。いずれもドイツ語・
+///   ギリシャ語の綴り規則上、語頭には現れない文字。
 fn to_title_case(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
@@ -515,7 +522,11 @@ fn to_title_case(input: &str) -> String {
         }
         let start = i;
         i += 1;
-        while i < chars.len() && (chars[i].is_alphanumeric() || is_word_apostrophe(&chars, i)) {
+        while i < chars.len()
+            && (chars[i].is_alphanumeric()
+                || is_word_apostrophe(&chars, i)
+                || chars[i] == COMBINING_DOT_ABOVE)
+        {
             i += 1;
         }
         // `chars[start]` は単語の先頭 1 文字。上のループは英数字でしか単語を開始しないので必ずある。
@@ -529,6 +540,11 @@ fn to_title_case(input: &str) -> String {
     }
     out
 }
+
+/// 結合文字 COMBINING DOT ABOVE。[`str::to_lowercase`] が結合文字を生むのは `İ`(U+0130) →
+/// `i` + この文字だけなので、単語の一部として扱う対象もこれだけでよい（[`to_title_case`] が
+/// 自分の出力を再入力されたときに単語を割らないための最小限の例外）。
+const COMBINING_DOT_ABOVE: char = '\u{307}';
 
 /// `chars[i]` が語中のアポストロフィか（両隣が英数字）。`john's` を 1 単語として扱うための例外。
 /// タイプライター用の `'` と、テキストからコピーされがちな約物 `’` の双方を見る。
@@ -1699,17 +1715,23 @@ mod tests {
         assert_eq!(convert(CaseMode::Title, "ΩΣ ΑΣ"), "Ως Ας");
     }
 
-    /// タイトルケースは繰り返し掛けても結果が変わらない（冪等）。`İ`(U+0130) は小文字化で
-    /// `i` + 結合文字へ伸びるため、そこから大文字へ戻すと結合文字が残り、2 度目の変換で
-    /// 単語が割れて `İStanbul` になっていた。
+    /// タイトルケースは繰り返し掛けても結果が変わらない（冪等）。同じフォルダーを二度処理する、
+    /// プレビューの結果に再度掛ける、といった操作で名前が変質しないことを保証する。
+    ///
+    /// `İ`(U+0130) は小文字化で `i` + 結合文字へ伸びるため、素朴に書くと 2 度目の変換でそこから
+    /// 単語が割れる（語頭なら `İStanbul`、語中なら `Şehi̇R`）。例外は
+    /// `convert_case_title_is_not_idempotent_for_word_initial_sharp_s` を参照。
     #[test]
     fn convert_case_title_is_idempotent() {
         for input in [
             "İSTANBUL",
+            "ŞEHİR REHBERİ",
             "ΟΔΟΣ ΑΘΗΝΑΣ",
+            "ΩΣ ΑΣ",
             "john's photo",
             "straße",
             "IMG_001",
+            "写真 photo",
         ] {
             let once = convert(CaseMode::Title, input);
             assert_eq!(
@@ -1719,6 +1741,17 @@ mod tests {
             );
         }
         assert_eq!(convert(CaseMode::Title, "İSTANBUL"), "İstanbul");
+    }
+
+    /// 冪等性の既知の例外: 語頭に Uppercase_Mapping と Titlecase_Mapping が異なる文字が来る場合。
+    /// std に Titlecase_Mapping が無いため `ß` は `SS`（Unicode 既定は `Ss`）になり、その `SS` を
+    /// 再変換すると `Ss` に落ちる。ドイツ語で語頭に `ß` は現れないので実害はないが、限界を
+    /// テストで見えるようにしておく（塞いだらこのテストが落ちるので、そのとき更新すればよい）。
+    #[test]
+    fn convert_case_title_is_not_idempotent_for_word_initial_sharp_s() {
+        let once = convert(CaseMode::Title, "ßeta");
+        assert_eq!(once, "SSeta");
+        assert_eq!(convert(CaseMode::Title, &once), "Sseta");
     }
 
     /// 非 ASCII は Unicode の規則に従う。1 文字が複数文字へ展開されるケース（`ß` → `SS`）も
