@@ -375,15 +375,18 @@ fn test_normalize_path_buf_preserves_other_forms() {
         normalize_path_buf(Path::new(r"\foo\bar")),
         PathBuf::from(r"\foo\bar")
     );
-    // 疑似ルートは素通し（components を通すと `://` が `:` に畳まれて壊れる）
+    // 疑似ルートは素通し（components を通すと `://` が `:` に畳まれて壊れる）。
+    // `PathBuf` 同士の `==` は components の比較なので `drives://` と `drives:` が
+    // 等しくなってしまう。素通しが壊れたことを検出するため文字列として比較する。
     for pseudo in [
         "onedrive-root://",
         "sharepoint-root://",
         "drives://",
         "cloud://",
         "pinned://",
+        "onedrive-root://a/b",
     ] {
-        assert_eq!(normalize_path_buf(Path::new(pseudo)), PathBuf::from(pseudo));
+        assert_eq!(normalize_path_buf(Path::new(pseudo)).as_os_str(), pseudo);
     }
 }
 

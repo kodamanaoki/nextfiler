@@ -106,6 +106,9 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
 
 pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
     validation::validate_file_name(base_name)?;
+    // 他の crud 操作と同じく入口で正規化する。ドライブ相対（`X:`）のまま join すると
+    // 戻り値が `X:name`（区切り無し）になり、新規項目に対する後続操作が壊れる（#958）。
+    let parent_path = crate::domain::virtual_path::normalize_path_buf(parent_path);
     let target_path = parent_path.join(base_name);
     std::fs::File::create(&target_path).map_err(AppError::Io)?;
     Ok(target_path)

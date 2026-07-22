@@ -137,7 +137,11 @@ pub fn normalize_path_buf(path: &Path) -> PathBuf {
                 normalized.push(component);
                 // ドライブレター（`X:`）はルート区切りを含まないため、ここで補う。
                 // 続く components に RootDir があっても push は冪等（`X:\` のまま）。
-                // UNC / `\\?\` プレフィックスは必ず RootDir を伴うので対象外。
+                //
+                // 対象を `Prefix::Disk` に限るのは、区切りを省く `Path::join` の特例が
+                // ドライブレター固有だから。`\\?\C:` や `\\?\UNC\server\share` も
+                // components に `RootDir` を持たないが、`join` は区切りを入れるので
+                // 補完は不要（足すと verbatim パスの表記を変えてしまう）。
                 if matches!(prefix.kind(), Prefix::Disk(_)) {
                     normalized.push(Component::RootDir);
                 }

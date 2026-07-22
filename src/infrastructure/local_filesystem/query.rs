@@ -64,7 +64,15 @@ pub fn list_directory(
     // ドライブ相対パス（`X:`）で呼ばれると、列挙パターンは `X:\*`（ルート絶対）なのに
     // 項目パスは `X:name`（ドライブ相対）になり、一覧の中で解釈が食い違う。入口で
     // 正規化して以降を単一のパス表現で扱う（#958）。
-    let path = crate::domain::virtual_path::normalize_path_buf(path);
+    // ただし `.` / `..` 単独は正規化すると空になり、カレントディレクトリではなく
+    // カレントドライブのルート（パターン `\*`）を列挙してしまう。元の意味を保つため
+    // 空になった場合は入力をそのまま使う。
+    let normalized = crate::domain::virtual_path::normalize_path_buf(path);
+    let path = if normalized.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        normalized
+    };
 
     // パスの各コンポーネントを検証
     for component in path.components() {

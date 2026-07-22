@@ -143,7 +143,9 @@ X:foo\bar   →  X:\foo\bar
 
 Windows のドライブ相対パスは本来「そのドライブのカレントディレクトリ」を指すが、ファイラーはドライブごとのカレントを持たないためルートと解釈する。Explorer のアドレスバーと同じ挙動であり、§4.3 のアドレスバー入力補完とも一致する。
 
-補完しないと `X:` から `Path::join()` したパスが `X:name`（区切り無し）になり、一覧は正しく表示されるのに、そこから取った `FileItem::path` を使う操作（リネーム・削除・コピー/移動）がすべて失敗する。判定は components ベースで、`Component::Prefix` が `Prefix::Disk` かつ後続に `RootDir` が無い形だけを対象とする。UNC（`\\server\share`）・`\\?\` プレフィックス・ルート相対（`\foo`。ドライブレターは `PathResolver`（`src/application/navigator/path_resolver.rs`）がカレントパスから補完する）は影響を受けない。
+補完しないと `X:` から `Path::join()` したパスが `X:name`（区切り無し）になり、一覧は正しく表示されるのに、そこから取った `FileItem::path` を使う操作（リネーム・削除・コピー/移動）がすべて失敗する。
+
+判定は components ベースで、`Component::Prefix` が `Prefix::Disk` のとき直後に `RootDir` を push する（すでにルートがある場合も `PathBuf::push` は冪等なので二重にはならない）。`Prefix::Disk` だけを対象にするのは、区切りを省く `Path::join()` の特例がドライブレター固有だから。`\\?\C:` や `\\?\UNC\server\share` も components に `RootDir` を持たないが、`join()` は区切りを入れるため補完は不要（足すと verbatim パスの表記を変えてしまう）。UNC（`\\server\share`）とルート相対（`\foo`。ドライブレターは `PathResolver`（`src/application/navigator/path_resolver.rs`）がカレントパスから補完する）も影響を受けない。
 
 クラウド疑似ルート（`onedrive-root://` 等）は `://` を含み、`Path::components()` を通すと区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする（通常の物理パスに `://` は現れない）。このガードは `normalize_path_buf()` 自身が持つので、`VirtualPath::normalize()` を経由しない infrastructure からの直接呼び出しでも保たれる。
 
