@@ -488,11 +488,15 @@ impl RenameRule for ConvertCase {
 
 /// 単語頭のみ大文字・残りは小文字へ変換する（[`CaseMode::Title`]）。
 ///
-/// 小文字化は 1 文字ずつではなく**単語全体を** [`str::to_lowercase`] に通してから、先頭 1 文字だけを
-/// 大文字へ戻す。[`char::to_lowercase`] は文脈非依存でギリシャ語の語末シグマを扱えず、`ΟΔΟΣ` が
-/// `Οδοσ`（正しくは `Οδος`）になって [`CaseMode::Lower`] の結果と食い違うため。「先頭を除いた残り」を
-/// 小文字化するのでも不十分で、`ΑΣ` のような 2 文字語では Σ の直前に文字が無くなり語末条件が成立
-/// しない（同じ理由で 1 巡目の実装が破れた）。
+/// 小文字化は 1 文字ずつではなく**単語全体を** [`str::to_lowercase`] に通す。[`char::to_lowercase`] は
+/// 文脈非依存でギリシャ語の語末シグマを扱えず、`ΟΔΟΣ` が `Οδοσ`（正しくは `Οδος`）になって
+/// [`CaseMode::Lower`] の結果と食い違うため。「先頭を除いた残り」を小文字化するのでも不十分で、
+/// `ΑΣ` のような 2 文字語では Σ の直前に文字が無くなり語末条件が成立しない。
+///
+/// 先頭の大文字化は、小文字化した結果からではなく**元の 1 文字**から作る。`İ`(U+0130) は小文字化で
+/// `i` + U+0307 の 2 文字へ伸びる唯一の文字で、そこから大文字へ戻すと `İ` ではなく `I` + U+0307 に
+/// なる。見た目は同じでもこの結合文字は次の変換で単語区切りとして読まれ、もう一度タイトルケースを
+/// 掛けると `İstanbul` → `İStanbul` と割れてしまう（冪等でなくなる）。
 ///
 /// 既知の制限: 結合文字（NFD の `e` + U+0301 など）は [`char::is_alphanumeric`] が false なので
 /// 区切り扱いになり、`école` が NFD のままだと `ÉCole` になる。std だけでは Unicode の Mark
@@ -514,13 +518,14 @@ fn to_title_case(input: &str) -> String {
         while i < chars.len() && (chars[i].is_alphanumeric() || is_word_apostrophe(&chars, i)) {
             i += 1;
         }
-        let word = chars[start..i].iter().collect::<String>().to_lowercase();
-        let mut rest = word.chars();
-        // `next()` は単語の先頭 1 文字。上のループは英数字でしか単語を開始しないので必ず Some。
-        if let Some(first) = rest.next() {
-            out.extend(first.to_uppercase());
-            out.push_str(rest.as_str());
-        }
+        // `chars[start]` は単語の先頭 1 文字。上のループは英数字でしか単語を開始しないので必ずある。
+        let first = chars[start];
+        let lowered = chars[start..i].iter().collect::<String>().to_lowercase();
+        out.extend(first.to_uppercase());
+        // 小文字化された先頭文字が占める分だけ読み飛ばして残りを繋ぐ。単語の先頭には「直前の
+        // cased 文字」が無く語末シグマの条件も絡まないので、`lowered` の頭は必ず
+        // `first.to_lowercase()` と一致する。
+        out.extend(lowered.chars().skip(first.to_lowercase().count()));
     }
     out
 }
@@ -1692,6 +1697,28 @@ mod tests {
         // 語末条件が成立せず `Ασ` になる（ギリシャ語では `ως` `ας` `ος` 等が頻出）。
         assert_eq!(convert(CaseMode::Lower, "ΩΣ ΑΣ"), "ως ας");
         assert_eq!(convert(CaseMode::Title, "ΩΣ ΑΣ"), "Ως Ας");
+    }
+
+    /// タイトルケースは繰り返し掛けても結果が変わらない（冪等）。`İ`(U+0130) は小文字化で
+    /// `i` + 結合文字へ伸びるため、そこから大文字へ戻すと結合文字が残り、2 度目の変換で
+    /// 単語が割れて `İStanbul` になっていた。
+    #[test]
+    fn convert_case_title_is_idempotent() {
+        for input in [
+            "İSTANBUL",
+            "ΟΔΟΣ ΑΘΗΝΑΣ",
+            "john's photo",
+            "straße",
+            "IMG_001",
+        ] {
+            let once = convert(CaseMode::Title, input);
+            assert_eq!(
+                convert(CaseMode::Title, &once),
+                once,
+                "{input:?} の 2 度目の変換で結果が変わった"
+            );
+        }
+        assert_eq!(convert(CaseMode::Title, "İSTANBUL"), "İstanbul");
     }
 
     /// 非 ASCII は Unicode の規則に従う。1 文字が複数文字へ展開されるケース（`ß` → `SS`）も
