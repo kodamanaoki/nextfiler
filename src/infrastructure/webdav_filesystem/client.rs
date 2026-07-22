@@ -178,9 +178,16 @@ impl WebDavClient {
         self.request(method, url)
     }
 
-    /// リクエストを送り、リダイレクト応答なら末尾 `/` を補って 1 回だけ再試行する。
+    /// リクエストを送り、**末尾 `/` の不足を指しているリダイレクト**なら `/` を補って
+    /// 1 回だけ再試行する。
     ///
     /// `build` は同じリクエストを URL 違いで 2 度組み立てるためのファクトリ。
+    ///
+    /// 再試行は転送先が「同じパス＋`/`」のときに限る。3xx は末尾 `/` 以外の理由でも返る
+    /// （http→https 昇格、パス書き換え等）ため、無条件に再試行すると
+    /// **本来の 3xx とその `Location` が 2 回目の応答で上書きされて診断が消える**うえ、
+    /// ファイル相手に `/` 付き URL を投げることになる（COPY/MOVE では `Depth: infinity` まで
+    /// 付いてしまう）。判定は [`is_trailing_slash_redirect`]。
     async fn send_with_slash_retry<F>(
         &self,
         url: &str,
@@ -194,7 +201,10 @@ impl WebDavClient {
             .send()
             .await
             .map_err(|e| map_reqwest_error(e, context))?;
-        if is_redirect(response.status()) && !url.ends_with('/') {
+        if is_redirect(response.status())
+            && !url.ends_with('/')
+            && is_trailing_slash_redirect(location_header(&response), url)
+        {
             // コレクションを末尾 `/` なしで叩いた典型例。メソッドを保ったまま再試行する。
             let with_slash = format!("{url}/");
             return build(&with_slash)
@@ -353,6 +363,35 @@ fn expect_success(response: &Response, context: &str) -> Result<(), AppError> {
     }
 }
 
+/// リダイレクト先が「同じパスに末尾 `/` を足しただけ」か（＝コレクションを `/` なしで叩いた）。
+///
+/// `Location` を返さないサーバーもあるため、**転送先が分からないときは真**とする
+/// （手掛かりが無い以上、従来どおり `/` 付きで一度試すのが最も有用）。比較はパス部分のみ・
+/// パーセントエンコードは解かない（両辺とも同じ表現のまま突き合わせられればよい）。
+fn is_trailing_slash_redirect(location: Option<&str>, url: &str) -> bool {
+    let Some(location) = location else {
+        return true;
+    };
+    url_path(location) == format!("{}/", url_path(url))
+}
+
+/// URL からパス部分（スキーム・オーソリティ・クエリ・フラグメントを除く）を返す。
+/// 相対 URL（`/dav/docs/`）はそのまま。オーソリティのみなら `/`。
+fn url_path(url: &str) -> &str {
+    let path = match url.find("://") {
+        Some(scheme_end) => {
+            let after_scheme = &url[scheme_end + 3..];
+            match after_scheme.find('/') {
+                Some(slash) => &after_scheme[slash..],
+                None => "/",
+            }
+        }
+        None => url,
+    };
+    let path = path.split('?').next().unwrap_or(path);
+    path.split('#').next().unwrap_or(path)
+}
+
 /// リダイレクト応答か（末尾 `/` 補完の再試行判定に使う）。
 fn is_redirect(status: StatusCode) -> bool {
     matches!(
@@ -420,28 +459,9 @@ pub fn normalize_server_path(path: &str) -> String {
 /// （IIS は前者を返す）。ルートだけは `/` を保つ。**href はパーセントエンコードされている前提**
 /// なのでデコードする。デコード済みのパスには [`normalize_server_path`] を使うこと。
 pub fn href_to_server_path(href: &str) -> String {
-    // 絶対 URL ならスキーム＋オーソリティを取り除く。
-    let path_part = match href.find("://") {
-        Some(scheme_end) => {
-            let after_scheme = &href[scheme_end + 3..];
-            match after_scheme.find('/') {
-                Some(slash) => &after_scheme[slash..],
-                // オーソリティのみ（`https://host`）＝ルート。
-                None => "/",
-            }
-        }
-        None => href,
-    };
-    // クエリ・フラグメントは href には現れない想定だが、念のため落とす。
-    let path_part = path_part
-        .split('?')
-        .next()
-        .unwrap_or(path_part)
-        .split('#')
-        .next()
-        .unwrap_or(path_part);
-
-    let decoded = path_part
+    // 絶対 URL（`https://host:port/dav/a`）ならスキーム＋オーソリティを取り除く。
+    // クエリ・フラグメントは href には現れない想定だが、`url_path` が併せて落とす。
+    let decoded = url_path(href)
         .split('/')
         .map(|seg| {
             urlencoding::decode(seg)
@@ -624,6 +644,36 @@ mod tests {
     }
 
     #[test]
+    fn test_url_path_strips_authority_query_and_fragment() {
+        assert_eq!(url_path("https://nas.local:5006/dav/docs/"), "/dav/docs/");
+        assert_eq!(url_path("/dav/docs"), "/dav/docs");
+        // オーソリティのみ（パス無し）。
+        assert_eq!(url_path("https://nas.local"), "/");
+        assert_eq!(url_path("/dav/a?x=1#frag"), "/dav/a");
+    }
+
+    #[test]
+    fn test_is_trailing_slash_redirect_distinguishes_causes() {
+        let url = "http://nas.local:80/dav/docs";
+        // 同じパス＋`/`（コレクションを `/` なしで叩いた）→ 再試行する。
+        assert!(is_trailing_slash_redirect(Some("/dav/docs/"), url));
+        // 絶対 URL で返すサーバー（IIS 等）でも同じ判定になること。
+        assert!(is_trailing_slash_redirect(
+            Some("http://nas.local:80/dav/docs/"),
+            url
+        ));
+        // http→https 昇格（パスは同じ・`/` は付かない）→ 再試行しない。
+        assert!(!is_trailing_slash_redirect(
+            Some("https://nas.local/dav/docs"),
+            url
+        ));
+        // 別パスへの書き換え → 再試行しない。
+        assert!(!is_trailing_slash_redirect(Some("/dav2/docs/"), url));
+        // `Location` を返さないサーバーもある。手掛かりが無いので従来どおり試す。
+        assert!(is_trailing_slash_redirect(None, url));
+    }
+
+    #[test]
     fn test_webdav_methods_are_valid_tokens() {
         assert_eq!(propfind_method().as_str(), "PROPFIND");
         assert_eq!(mkcol_method().as_str(), "MKCOL");
@@ -698,6 +748,7 @@ mod tests {
             .mock("COPY", "/dav/src")
             .match_header("Destination", format!("{base}/dav/dst").as_str())
             .match_header("Depth", "0")
+            .match_header("Overwrite", "T")
             .with_status(301)
             .with_header("Location", "/dav/src/")
             .expect(1)
@@ -707,6 +758,8 @@ mod tests {
             .mock("COPY", "/dav/src/")
             .match_header("Destination", format!("{base}/dav/dst/").as_str())
             .match_header("Depth", "infinity")
+            // 再試行でも Overwrite の指示（＝衝突解決でユーザーが選んだ結果）は保つ。
+            .match_header("Overwrite", "T")
             .with_status(201)
             .expect(1)
             .create_async()
@@ -720,6 +773,117 @@ mod tests {
 
         redirected.assert_async().await;
         succeeded.assert_async().await;
+    }
+
+    /// MOVE も同じ経路を通ること、`Overwrite: F`（上書きしない）が正しくワイヤへ出ること。
+    /// メソッド指定の取り違え（COPY と MOVE の入れ替え）はここでしか捕まらない。
+    #[tokio::test]
+    async fn test_move_sends_move_method_and_overwrite_false() {
+        let mut server = mockito::Server::new_async().await;
+        let base = format!("http://{}", server.host_with_port());
+        let moved = server
+            .mock("MOVE", "/dav/a.txt")
+            .match_header("Destination", format!("{base}/dav/b.txt").as_str())
+            .match_header("Overwrite", "F")
+            .match_header("Depth", "0")
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client
+            .mv("/dav/a.txt", "/dav/b.txt", false, false)
+            .await
+            .expect("MOVE が成功する");
+
+        moved.assert_async().await;
+    }
+
+    /// 末尾 `/` と無関係なリダイレクト（http→https 昇格等）では再試行しないこと。
+    ///
+    /// 無条件に再試行すると、本来の 3xx と `Location` が 2 回目の応答で上書きされ、
+    /// #962 で載せた診断が消える（さらにファイル相手に `/` 付き URL を投げてしまう）。
+    #[tokio::test]
+    async fn test_no_retry_when_redirect_is_not_about_trailing_slash() {
+        let mut server = mockito::Server::new_async().await;
+        let promoted = server
+            .mock("DELETE", "/dav/a.txt")
+            .with_status(301)
+            .with_header("Location", "https://nas.local/dav/a.txt")
+            .expect(1)
+            .create_async()
+            .await;
+        // 再試行してしまうと、こちらの 404 で診断が上書きされる。
+        let must_not_hit = server
+            .mock("DELETE", "/dav/a.txt/")
+            .with_status(404)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client
+            .delete("/dav/a.txt", false)
+            .await
+            .expect_err("転送先が別ホストなのでリダイレクトのまま失敗する");
+
+        promoted.assert_async().await;
+        must_not_hit.assert_async().await;
+        let text = err.to_string();
+        assert!(text.contains("redirected"), "got {text}");
+        assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
+    }
+
+    /// 既に `/` 終端の URL では再試行しないこと（`//` の二重スラッシュを送らない）。
+    #[tokio::test]
+    async fn test_no_retry_when_url_already_ends_with_slash() {
+        let mut server = mockito::Server::new_async().await;
+        let redirected = server
+            .mock("DELETE", "/dav/docs/")
+            .with_status(301)
+            .with_header("Location", "https://nas.local/dav/docs/")
+            .expect(1)
+            .create_async()
+            .await;
+        let doubled = server
+            .mock("DELETE", "/dav/docs//")
+            .with_status(404)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client
+            .delete("/dav/docs", true)
+            .await
+            .expect_err("リダイレクトのまま失敗する");
+
+        redirected.assert_async().await;
+        doubled.assert_async().await;
+    }
+
+    /// `Location` が ASCII として読めないときは転送先を省き、手掛かりの文面だけ残すこと
+    /// （ヘッダー値の取り出しで panic しない）。
+    #[tokio::test]
+    async fn test_non_ascii_location_is_dropped_not_fatal() {
+        let mut server = mockito::Server::new_async().await;
+        let _redirected = server
+            .mock("PUT", "/dav/a.txt")
+            .with_status(301)
+            // 生 UTF-8 のヘッダー値（日本語名を返す NAS を想定）。
+            .with_header("Location", "/dav/資料.txt")
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client
+            .put_empty("/dav/a.txt")
+            .await
+            .expect_err("リダイレクトは失敗として表面化する");
+        let text = err.to_string();
+        assert!(text.contains("redirected"), "got {text}");
+        assert!(!text.contains(" -> "), "転送先は省かれる: {text}");
     }
 
     /// 再試行しても 301 のままなら、原因の手掛かりを伴うエラーになること。

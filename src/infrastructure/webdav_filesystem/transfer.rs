@@ -314,4 +314,90 @@ mod tests {
         assert_eq!(writer.write(b"").unwrap(), 0);
         assert_eq!(writer.written, 0);
     }
+
+    // ─── リダイレクトの表面化（#962） ────────────────────────────────────
+    //
+    // GET / PUT は対象がファイルのため末尾 `/` 再試行が効かない。3xx をそのまま失敗にし、
+    // `Location` を添えて表面化させる配線をモックサーバーで固定する。
+    // 転送は自前スレッド＋ランタイムで走るので、テストは同期（非 `#[tokio::test]`）で書く。
+
+    /// モックサーバーへ向いた平文クライアントを作る。
+    fn mock_client(
+        server: &mockito::Server,
+    ) -> crate::infrastructure::webdav_filesystem::WebDavClient {
+        use crate::infrastructure::cert_tofu::{CertMode, TrustedCertsStore};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_with_port = server.host_with_port();
+        let (host, port) = host_with_port
+            .rsplit_once(':')
+            .expect("mockito returns host:port");
+        crate::infrastructure::webdav_filesystem::WebDavClient::new(
+            host,
+            port.parse().expect("port is numeric"),
+            false,
+            "alice",
+            Some("secret"),
+            Arc::new(TrustedCertsStore::with_path(
+                dir.path().join("trusted_certs.json"),
+            )),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            CertMode::Strict,
+        )
+        .expect("client builds")
+    }
+
+    #[test]
+    fn test_download_surfaces_redirect_with_location() {
+        let mut server = mockito::Server::new();
+        let _redirected = server
+            .mock("GET", "/dav/a.txt")
+            .with_status(301)
+            .with_header("Location", "https://nas.local/dav/a.txt")
+            .create();
+
+        let client = mock_client(&server);
+        let url = client.url_for("/dav/a.txt", false);
+        let mut reader = open_read(
+            client.authorized_request(reqwest::Method::GET, &url),
+            "GET /dav/a.txt".to_string(),
+        );
+
+        let mut buf = Vec::new();
+        let err = reader
+            .read_to_end(&mut buf)
+            .expect_err("3xx はボディを読ませず失敗させる");
+        let text = err.to_string();
+        assert!(text.contains("redirected"), "got {text}");
+        assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
+    }
+
+    #[test]
+    fn test_upload_surfaces_redirect_with_location() {
+        let mut server = mockito::Server::new();
+        let _redirected = server
+            .mock("PUT", "/dav/a.txt")
+            .with_status(301)
+            .with_header("Location", "https://nas.local/dav/a.txt")
+            .create();
+
+        let client = mock_client(&server);
+        let url = client.url_for("/dav/a.txt", false);
+        let mut writer = WebDavWriter::start(
+            client.authorized_request(reqwest::Method::PUT, &url),
+            Some(5),
+            None,
+            None,
+            "PUT /dav/a.txt".to_string(),
+        );
+
+        // サーバー側のエラーは flush（確定）で初めて分かる。
+        let _ = writer.write(b"hello");
+        let err = writer.flush().expect_err("3xx は確定時に伝播する");
+        let text = err.to_string();
+        assert!(text.contains("redirected"), "got {text}");
+        assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
+    }
 }

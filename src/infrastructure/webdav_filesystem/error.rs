@@ -24,7 +24,9 @@ pub fn location_header(response: &Response) -> Option<&str> {
 /// （例: `"PROPFIND /dav/docs"`）。`location` は 3xx 応答の `Location` ヘッダー
 /// （持っていない呼び出し元は `None`）。
 pub fn map_status(status: StatusCode, location: Option<&str>, context: &str) -> AppError {
-    let message = if status.is_redirection() {
+    // 304 は転送先を持たず「リダイレクトされた」わけではないので通常の文面にする（本クライアントは
+    // 条件付き要求を送らないため実際には来ないが、来たときに誤誘導しないため）。
+    let message = if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
         redirect_message(status, location, context)
     } else {
         format!("{context}: HTTP {status}")
@@ -48,10 +50,9 @@ pub fn map_status(status: StatusCode, location: Option<&str>, context: &str) -> 
         StatusCode::LOCKED => AppError::PermissionDenied(message),
         // 507: 容量不足。
         StatusCode::INSUFFICIENT_STORAGE => AppError::Io(std::io::Error::other(message)),
-        // 3xx: リダイレクトは自動追従しない（モジュールドキュメント参照）ためここまで届く。
-        // パス指定の誤りとは限らない（http→https 昇格等）ので種別は Io のまま、
+        // 3xx もここへ落ちる（リダイレクトは自動追従しないためクライアントまで届く）。
+        // パス指定の誤りとは限らない（http→https 昇格等）ので種別は Io のままにし、
         // 切り分けの手掛かりはメッセージ側（[`redirect_message`]）に載せる。
-        s if s.is_redirection() => AppError::Io(std::io::Error::other(message)),
         _ => AppError::Io(std::io::Error::other(message)),
     }
 }
@@ -233,6 +234,13 @@ mod tests {
         let text = err.to_string();
         // 転送先が分かると「末尾 `/`」か「スキーム/ベース URL」かをその場で切り分けられる。
         assert!(text.contains("https://nas.local/dav/docs/"), "got {text}");
+    }
+
+    #[test]
+    fn test_not_modified_is_not_described_as_a_redirect() {
+        // 3xx だが転送先を持たない。「末尾 / を確認せよ」は無関係な誘導になる。
+        let text = map_status(StatusCode::NOT_MODIFIED, None, "GET /a").to_string();
+        assert!(!text.contains("redirected"), "got {text}");
     }
 
     #[test]
