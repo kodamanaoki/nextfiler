@@ -466,10 +466,12 @@ pub enum CaseMode {
 /// 複数文字へ展開される場合（`ß` → `SS`）もそのまま通し、長さが変わることを許容する
 /// （ファイル名として妥当なら [`build_plan`] が通し、そうでなければ衝突として弾かれる）。
 ///
-/// [`CaseMode::Title`] の単語頭は「**直前が英数字でない位置**」とする（[`char::is_alphanumeric`]）。
-/// `my_file-name 2nd.txt` → `My_File-Name 2nd`（`2` の直後の `n` は英数字の続きなので小文字のまま）。
-/// 区切り記号を列挙する方式ではなく「英数字の連なりが単語」と定義することで、`_`・`-`・空白・
-/// 記号のいずれでも同じ規則で切れる。
+/// [`CaseMode::Title`] は「**英数字の連なりが 1 単語**」と定義する（[`char::is_alphanumeric`]）。
+/// `my_file-name 2nd.txt` → `My_File-Name 2nd`（`2` の直後の `n` は同じ単語なので小文字のまま）。
+/// 区切り記号を列挙する方式ではなく英数字の側を定義することで、`_`・`-`・空白・記号のいずれでも
+/// 同じ規則で切れる。例外は語中のアポストロフィだけで、両隣が英数字なら単語をまたぐ
+/// （`john's` → `John's`。これが無いと `John'S` になる）。裏返しに `o'brien` は `O'brien` に
+/// しかならないが、人名だけを大文字化するには辞書が要るため、誤変換が目立つ所有格・短縮形の側を採る。
 pub struct ConvertCase {
     pub mode: CaseMode,
 }
@@ -485,19 +487,44 @@ impl RenameRule for ConvertCase {
 }
 
 /// 単語頭のみ大文字・残りは小文字へ変換する（[`CaseMode::Title`]）。
+///
+/// 単語の残りは 1 文字ずつではなく**文字列としてまとめて** [`str::to_lowercase`] へ渡す。
+/// [`char::to_lowercase`] は文脈非依存でギリシャ語の語末シグマを扱えず、`ΟΔΟΣ` が
+/// `Οδοσ`（正しくは `Οδος`）になって [`CaseMode::Lower`] の結果と食い違うため。
 fn to_title_case(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
-    // 直前の文字が英数字なら「単語の途中」。先頭は単語頭として扱う。
-    let mut prev_alnum = false;
-    for c in input.chars() {
-        if prev_alnum {
-            out.extend(c.to_lowercase());
-        } else {
-            out.extend(c.to_uppercase());
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_alphanumeric() {
+            // 単語の外（区切り記号）。大小を持たないのでそのまま通す。
+            out.push(chars[i]);
+            i += 1;
+            continue;
         }
-        prev_alnum = c.is_alphanumeric();
+        let start = i;
+        i += 1;
+        while i < chars.len() && (chars[i].is_alphanumeric() || is_word_apostrophe(&chars, i)) {
+            i += 1;
+        }
+        let word: String = chars[start..i].iter().collect();
+        let mut rest = word.chars();
+        // `next()` は単語の先頭 1 文字。上のループは英数字でしか単語を開始しないので必ず Some。
+        if let Some(first) = rest.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(&rest.as_str().to_lowercase());
+        }
     }
     out
+}
+
+/// `chars[i]` が語中のアポストロフィか（両隣が英数字）。`john's` を 1 単語として扱うための例外。
+/// タイプライター用の `'` と、テキストからコピーされがちな約物 `’` の双方を見る。
+fn is_word_apostrophe(chars: &[char], i: usize) -> bool {
+    matches!(chars[i], '\'' | '\u{2019}')
+        && i > 0
+        && chars[i - 1].is_alphanumeric()
+        && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
 }
 
 /// ルールが実際に見る範囲（[`ExtensionScope`] で切り出した部分）を返す。
@@ -1624,6 +1651,29 @@ mod tests {
         assert_eq!(convert(CaseMode::Title, ""), "");
     }
 
+    /// 語中のアポストロフィは単語を切らない（`John'S` にならない）。所有格・短縮形は
+    /// ファイル名で普通に出るため、ここを取り違えると目立つ誤変換になる。
+    #[test]
+    fn convert_case_title_keeps_words_together_across_apostrophes() {
+        assert_eq!(convert(CaseMode::Title, "john's photo"), "John's Photo");
+        assert_eq!(convert(CaseMode::Title, "don't stop"), "Don't Stop");
+        // 約物のアポストロフィ（U+2019）も同じ扱い。
+        assert_eq!(
+            convert(CaseMode::Title, "it\u{2019}s fine"),
+            "It\u{2019}s Fine"
+        );
+        // 単語の外にあるアポストロフィは区切り。次の英数字が単語頭になる。
+        assert_eq!(convert(CaseMode::Title, "'quoted word'"), "'Quoted Word'");
+    }
+
+    /// タイトルケースの小文字化も、小文字モードと同じ文脈規則に従う（ギリシャ語の語末シグマ）。
+    /// 文字単位に小文字化すると `Οδοσ` になり、同じダイアログ内で結果が食い違う。
+    #[test]
+    fn convert_case_title_matches_lower_for_final_sigma() {
+        assert_eq!(convert(CaseMode::Lower, "ΟΔΟΣ"), "οδος");
+        assert_eq!(convert(CaseMode::Title, "ΟΔΟΣ ΑΘΗΝΑΣ"), "Οδος Αθηνας");
+    }
+
     /// 非 ASCII は Unicode の規則に従う。1 文字が複数文字へ展開されるケース（`ß` → `SS`）も
     /// そのまま通し、日本語のように大小の無い文字は素通しする。
     #[test]
@@ -1649,6 +1699,8 @@ mod tests {
 
     /// 大小だけが変わる改名は「自分自身」なので、既存パスが全て存在する状況でも
     /// [`ConflictKind::ExistsOnDisk`] にしない（[`path_key`] が大小無視のキーで判定する）。
+    /// 置換ルールでの同じ性質は `plan_case_only_rename_is_ok_despite_exists` が見ている。
+    /// [`ConvertCase`] は**ほぼ全件がこの経路**を通るため、変換ルール側でも固定しておく。
     #[test]
     fn plan_case_only_change_is_not_existing_conflict() {
         let plan = build_plan(

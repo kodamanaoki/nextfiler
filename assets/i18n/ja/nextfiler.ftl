@@ -293,7 +293,8 @@ batch-rename-pad-target-all = すべて
 batch-rename-pad-target-first = 先頭
 batch-rename-pad-target-last = 末尾
 batch-rename-pad-target-nth = n 番目
-# 大文字小文字変換（#938）。ラジオの文言自体を変換後の見た目にして、説明なしで結果が分かるようにする。
+# 大文字小文字変換（#938）。英語版はラジオの文言自体を変換後の見た目（UPPERCASE / lowercase /
+# Title Case）にしているが、日本語には大小の別が無いのでそれができない。説明的な文言を使う。
 batch-rename-case-label = 変換:
 batch-rename-case-upper = すべて大文字
 batch-rename-case-lower = すべて小文字

@@ -304,7 +304,16 @@ const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_H: i32 = 30;
 const BUTTON_Y: i32 = SUMMARY_Y + 20 + 12;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
-const LIST_COL_WIDTHS: [i32; 3] = [210, 210, 150];
+const LIST_COL_WIDTHS: [i32; 3] = [200, 200, 140];
+/// ListView の幅のうち列に使えない分。枠（`WS_BORDER` の左右 1px）と縦スクロールバー
+/// （96dpi の `SM_CXVSCROLL` = 17px）。列幅もこの余白も DPI で同率に伸びるため、論理座標で見ればよい。
+///
+/// 列幅の合計がこれを食うと、選択件数が表示域を越えて縦スクロールバーが出た瞬間に**横**
+/// スクロールバーまで現れ、プレビューが 1 行ぶん潰れる。実行時には使わない（列幅は
+/// [`LIST_COL_WIDTHS`] のまま渡す）不変条件なので、`list_columns_leave_room_for_scrollbar`
+/// のためだけに置く。
+#[cfg(test)]
+const LIST_CHROME_W: i32 = 2 + 17;
 
 /// 連番の開始値・増分の上限。名前が非現実的に長くなるのを防ぐ。
 const MAX_SEQ_VALUE: u64 = 999_999_999_999;
@@ -334,6 +343,28 @@ enum Operation {
     Pad,
     /// 大文字小文字変換（#938）。変換の種類は [`CaseMode`] で選ぶ。
     Case,
+}
+
+/// 選べる操作の全て。パラメータ行の出し分けと、操作を横断するテストの網羅に使う。
+const ALL_OPERATIONS: [Operation; 4] = [
+    Operation::Replace,
+    Operation::Sequence,
+    Operation::Pad,
+    Operation::Case,
+];
+
+/// 操作ごとの「その操作のときだけ表示するコントロール」の ID 群。
+///
+/// `match` で引くことで、操作を足したときに ID 群を用意し忘れるとビルドが落ちる。
+/// `show_controls(..., op == Operation::X)` を操作の数だけ並べていた形だと、行を書き忘れても
+/// コンパイラもテストも気づかず、その操作を選んだときに前の操作のパラメータが残る。
+fn op_control_ids(op: Operation) -> &'static [i32] {
+    match op {
+        Operation::Replace => REPLACE_IDS,
+        Operation::Sequence => SEQ_IDS,
+        Operation::Pad => PAD_IDS,
+        Operation::Case => CASE_IDS,
+    }
 }
 
 /// ルール構築に必要な入力値だけを集めたもの。
@@ -574,7 +605,7 @@ fn pad_nth_value(target: NumberTarget) -> u64 {
 
 /// 選択中の操作をラジオの実状態から読む。どれも立っていなければ既定の置換。
 fn read_op(window: HWND) -> Operation {
-    [Operation::Sequence, Operation::Pad, Operation::Case]
+    ALL_OPERATIONS
         .into_iter()
         .find(|&op| is_checked(window, op_ctrl_id(op)))
         .unwrap_or(Operation::Replace)
@@ -1157,10 +1188,9 @@ impl DialogState {
     fn apply_op_visibility(&mut self, window: HWND) {
         let op = self.inputs.op;
         if self.shown_op != Some(op) {
-            show_controls(window, REPLACE_IDS, op == Operation::Replace);
-            show_controls(window, SEQ_IDS, op == Operation::Sequence);
-            show_controls(window, PAD_IDS, op == Operation::Pad);
-            show_controls(window, CASE_IDS, op == Operation::Case);
+            for other in ALL_OPERATIONS {
+                show_controls(window, op_control_ids(other), other == op);
+            }
             set_control_text(window, ID_EXT_CHECK, &ext_check_label(op));
             self.shown_op = Some(op);
         }
@@ -1529,15 +1559,7 @@ mod tests {
     /// 対応が崩れると切り替えてもプレビューが変わらない（無言の不一致）。
     #[test]
     fn radio_ctrl_ids_are_distinct_per_variant() {
-        let op_ids: Vec<i32> = [
-            Operation::Replace,
-            Operation::Sequence,
-            Operation::Pad,
-            Operation::Case,
-        ]
-        .into_iter()
-        .map(op_ctrl_id)
-        .collect();
+        let op_ids: Vec<i32> = ALL_OPERATIONS.into_iter().map(op_ctrl_id).collect();
         let mode_ids: Vec<i32> = [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex]
             .into_iter()
             .map(mode_ctrl_id)
@@ -1636,17 +1658,13 @@ mod tests {
     /// 操作ごとの表示 ID 群は互いに重ならない（表示/非表示が打ち消し合わない）。
     #[test]
     fn operation_control_groups_are_disjoint() {
-        let groups: [(&str, &[i32]); 4] = [
-            ("REPLACE", REPLACE_IDS),
-            ("SEQ", SEQ_IDS),
-            ("PAD", PAD_IDS),
-            ("CASE", CASE_IDS),
-        ];
-        for (i, (name_a, a)) in groups.iter().enumerate() {
-            for (name_b, b) in &groups[i + 1..] {
+        for (i, &a) in ALL_OPERATIONS.iter().enumerate() {
+            for &b in &ALL_OPERATIONS[i + 1..] {
                 assert!(
-                    a.iter().all(|v| !b.contains(v)),
-                    "{name_a}_IDS と {name_b}_IDS が重なる"
+                    op_control_ids(a)
+                        .iter()
+                        .all(|v| !op_control_ids(b).contains(v)),
+                    "{a:?} と {b:?} の表示 ID 群が重なる"
                 );
             }
         }
@@ -1656,18 +1674,8 @@ mod tests {
     /// 選んだときに前の操作のパラメータが出たままになる。
     #[test]
     fn every_operation_has_a_control_group() {
-        for op in [
-            Operation::Replace,
-            Operation::Sequence,
-            Operation::Pad,
-            Operation::Case,
-        ] {
-            let ids: &[i32] = match op {
-                Operation::Replace => REPLACE_IDS,
-                Operation::Sequence => SEQ_IDS,
-                Operation::Pad => PAD_IDS,
-                Operation::Case => CASE_IDS,
-            };
+        for op in ALL_OPERATIONS {
+            let ids = op_control_ids(op);
             assert!(!ids.is_empty(), "{op:?} の表示 ID 群が空");
             // 操作ラジオ自体は常時表示なので、パラメータ群に混ざっていてはいけない。
             assert!(
@@ -1675,6 +1683,18 @@ mod tests {
                 "{op:?} の操作ラジオがパラメータ群に入っている"
             );
         }
+    }
+
+    /// ListView の列幅が枠と縦スクロールバーのぶんを残していること。食い潰すと、行が
+    /// 表示域を越えたときに横スクロールバーまで出る（#938 でダイアログ幅を広げた際の回帰）。
+    #[test]
+    fn list_columns_leave_room_for_scrollbar() {
+        let total: i32 = LIST_COL_WIDTHS.iter().sum();
+        assert!(
+            total + LIST_CHROME_W <= LIST_W,
+            "列幅の合計 {total} が上限 {} を超える",
+            LIST_W - LIST_CHROME_W
+        );
     }
 
     /// フォント適用漏れを防ぐため、全コントロールが `ALL_CONTROL_IDS` に載っていること。
@@ -1754,7 +1774,10 @@ mod tests {
     /// 置換以外の操作は検索パターンを見ないので、不正な正規表現が残っていても失敗しない。
     #[test]
     fn build_rule_ignores_pattern_for_non_replace_operations() {
-        for op in [Operation::Sequence, Operation::Pad, Operation::Case] {
+        for op in ALL_OPERATIONS
+            .into_iter()
+            .filter(|&op| op != Operation::Replace)
+        {
             let inputs = RuleInputs {
                 op,
                 mode: SearchMode::Regex,

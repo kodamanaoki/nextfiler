@@ -658,6 +658,39 @@ fn test_rename_collision_auto_renames() {
 }
 
 #[test]
+fn test_rename_case_only_change_succeeds() {
+    // 大小だけが変わる改名（`photo.jpg` -> `PHOTO.JPG`）。Windows のファイルシステムは大小を
+    // 区別しないので、宛先は「自分自身」であり衝突ではない。ここが `FOF_RENAMEONCOLLISION`
+    // の衝突と判定されると `PHOTO (2).JPG` が出来てしまい、一括リネームの大文字小文字変換
+    // （#938）が丸ごと壊れる。その回帰を FS 層で固定する。
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let source = temp_path.join("photo.jpg");
+    std::fs::write(&source, b"content").expect("Failed to create source file");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.rename(&source, "PHOTO.JPG", None);
+    assert!(
+        result.is_ok(),
+        "case-only rename should succeed: {:?}",
+        result
+    );
+
+    let entries: Vec<_> = std::fs::read_dir(temp_path)
+        .expect("Failed to read dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["PHOTO.JPG".to_string()],
+        "case-only rename must not produce an extra auto-renamed copy"
+    );
+}
+
+#[test]
 fn test_rename_nonexistent_source_returns_error() {
     let _com = ComGuard::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
