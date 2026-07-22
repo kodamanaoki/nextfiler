@@ -31,7 +31,11 @@ pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
     }
 }
 
-pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
+/// ディレクトリを作成し、**実際に作成したパス**を返す。
+///
+/// 戻り値は入力ではなく正規化後のパス。呼び出し側で正規化をやり直すと、この関数の
+/// 正規化を変えたときに作成先と戻り値が黙って食い違うため、単一のソースにする（#958）。
+pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -101,7 +105,7 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
             return Err(AppError::Io(e.into()));
         }
     }
-    Ok(())
+    Ok(path)
 }
 
 pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {

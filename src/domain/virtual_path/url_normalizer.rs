@@ -120,10 +120,15 @@ pub(super) fn normalize_url_path(path: &str) -> String {
 /// 表示されるのに、そこから取ったパスを使う操作がすべて失敗する（#958）。
 ///
 /// `onedrive-root://` 等のクラウド疑似ルートは `://` を含み、そのまま components を
-/// たどると区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする
-/// （通常の物理パスに `://` が現れることはない）。
+/// たどると区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする。
+/// ただし `C://Windows` はドライブレター + 二重スラッシュの物理パスなので、スキーム名が
+/// 2 文字以上のときだけ疑似ルートとみなす（1 文字ならドライブレター）。
 pub fn normalize_path_buf(path: &Path) -> PathBuf {
-    if path.to_string_lossy().contains("://") {
+    if path
+        .to_string_lossy()
+        .find("://")
+        .is_some_and(|scheme_len| scheme_len >= 2)
+    {
         return path.to_path_buf();
     }
     let mut normalized = PathBuf::new();

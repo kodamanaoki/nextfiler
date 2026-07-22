@@ -126,6 +126,18 @@ fn test_local_fs_copy() {
     uninit_com();
 }
 
+/// 絶対パス `X:\a\b` からルート区切りだけを落として、ドライブ相対形 `X:a\b` を作る（#958）。
+fn to_drive_relative(path: &std::path::Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy().into_owned();
+    let bytes = s.as_bytes();
+    assert!(
+        bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\',
+        "`X:\\` 形式ではないパス: {}",
+        s
+    );
+    std::path::PathBuf::from(format!("{}{}", &s[..2], &s[3..]))
+}
+
 // #958: ドライブ相対パス（`X:foo\bar`）で列挙しても、項目パスがドライブルート基準の
 // 絶対パスになること。修正前は列挙パターンだけが `X:\*` 相当に解決される一方、項目パスは
 // `path.join(name)` で `X:name`（区切り無し）になっていたため、一覧は正しく出るのに
@@ -140,16 +152,7 @@ fn test_list_directory_drive_relative_path() {
     fs::write(root.join("a.txt"), "a").unwrap();
     fs::create_dir(root.join("sub")).unwrap();
 
-    // 絶対パスからルート区切りだけを落としてドライブ相対形を作る
-    // （`C:\Users\...\tmpXXXX` → `C:Users\...\tmpXXXX`）。
-    let root_str = root.to_string_lossy().into_owned();
-    let bytes = root_str.as_bytes();
-    assert!(
-        bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\',
-        "一時ディレクトリが `X:\\` 形式ではない: {}",
-        root_str
-    );
-    let drive_relative = PathBuf::from(format!("{}{}", &root_str[..2], &root_str[3..]));
+    let drive_relative = to_drive_relative(&root);
 
     let fs_impl = LocalFileSystem::new();
     let items = collect_directory(&fs_impl, &drive_relative)
@@ -196,5 +199,30 @@ fn test_list_directory_drive_letter_only() {
             path
         );
     }
+    uninit_com();
+}
+
+// #958: ドライブ相対パスで作成しても、戻り値がドライブルート基準の絶対パスになること。
+// `create_dir` の戻り値はクロス FS コピーで子項目の親パスとして伝播するため、区切りを
+// 欠いたまま返すと下流の書き込みが壊れる。
+#[test]
+fn test_create_returns_normalized_path() {
+    init_com();
+    let dir = tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fs_impl = LocalFileSystem::new();
+
+    let new_dir = root.join("created");
+    let created_dir = fs_impl
+        .create_dir(&to_drive_relative(&new_dir), None)
+        .expect("Failed to create dir");
+    assert_eq!(created_dir, new_dir);
+    assert!(new_dir.is_dir());
+
+    let created_file = fs_impl
+        .create_file(&to_drive_relative(&root), "n.txt")
+        .expect("Failed to create file");
+    assert_eq!(created_file, root.join("n.txt"));
+    assert!(created_file.is_file());
     uninit_com();
 }

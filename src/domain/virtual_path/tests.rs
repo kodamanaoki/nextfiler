@@ -360,7 +360,7 @@ fn test_normalize_path_buf_preserves_other_forms() {
         normalize_path_buf(Path::new(r"C:\a\b\..\.\c")),
         PathBuf::from(r"C:\a\c")
     );
-    // UNC / `\\?\` プレフィックスは RootDir を伴うため補完対象外
+    // UNC / `\\?\` プレフィックスは補完対象外（判定が `Prefix::Disk` 限定であるため）
     assert_eq!(
         normalize_path_buf(Path::new(r"\\server\share\foo")),
         PathBuf::from(r"\\server\share\foo")
@@ -368,6 +368,21 @@ fn test_normalize_path_buf_preserves_other_forms() {
     assert_eq!(
         normalize_path_buf(Path::new(r"\\?\C:\Very\Long")),
         PathBuf::from(r"\\?\C:\Very\Long")
+    );
+    // verbatim ドライブ単独形。判定を `VerbatimDisk` へ広げると `\\?\C:\` になって
+    // verbatim パスの表記が変わる。`PathBuf` の `==` は components 比較で末尾区切りの
+    // 差を吸収してしまうので、ここは文字列として比較する。
+    assert_eq!(
+        normalize_path_buf(Path::new(r"\\?\C:")).as_os_str(),
+        r"\\?\C:"
+    );
+    // ドライブレター + 二重スラッシュは物理パス。疑似ルートの素通しに巻き込まれず、
+    // 通常どおり `\` 区切りへ直る（`SHCreateItemFromParsingName` は `/` 混じりを拒否する）。
+    // ここも `PathBuf` の `==` では `C://Windows` と `C:\Windows` が等しくなるため
+    // 文字列として比較する。
+    assert_eq!(
+        normalize_path_buf(Path::new("C://Windows")).as_os_str(),
+        r"C:\Windows"
     );
     // ルート相対（`\foo`）はドライブを持たない。PathResolver によるドライブ補完に
     // 委ねるため、ここでは絶対パス化しない。
