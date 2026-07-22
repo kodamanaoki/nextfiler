@@ -276,6 +276,7 @@ batch-rename-op-label = Operation:
 batch-rename-op-replace = Replace
 batch-rename-op-sequence = Numbering
 batch-rename-op-pad = Pad digits
+batch-rename-op-case = Change case
 batch-rename-search-label = Find:
 batch-rename-replace-label = Replace with:
 # Sequential numbering (#937)
@@ -292,6 +293,12 @@ batch-rename-pad-target-all = All
 batch-rename-pad-target-first = First
 batch-rename-pad-target-last = Last
 batch-rename-pad-target-nth = Nth
+# Case conversion (#938). Each label is written in the case it produces, so the
+# result is obvious without further explanation.
+batch-rename-case-label = Convert:
+batch-rename-case-upper = UPPERCASE
+batch-rename-case-lower = lowercase
+batch-rename-case-title = Title Case
 batch-rename-include-extension = Include file extension
 # Numbering discards the original name, so including the extension drops it.
 # Use a different wording for numbering so this is not a surprise (#937).

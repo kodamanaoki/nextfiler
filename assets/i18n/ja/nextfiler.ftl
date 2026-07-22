@@ -276,6 +276,7 @@ batch-rename-op-label = 操作:
 batch-rename-op-replace = 置換
 batch-rename-op-sequence = 連番
 batch-rename-op-pad = 桁揃え
+batch-rename-op-case = 大文字小文字
 batch-rename-search-label = 検索:
 batch-rename-replace-label = 置換:
 # 連番付与（#937）
@@ -292,6 +293,12 @@ batch-rename-pad-target-all = すべて
 batch-rename-pad-target-first = 先頭
 batch-rename-pad-target-last = 末尾
 batch-rename-pad-target-nth = n 番目
+# 大文字小文字変換（#938）。英語版はラジオの文言自体を変換後の見た目（UPPERCASE / lowercase /
+# Title Case）にしているが、日本語には大小の別が無いのでそれができない。説明的な文言を使う。
+batch-rename-case-label = 変換:
+batch-rename-case-upper = すべて大文字
+batch-rename-case-lower = すべて小文字
+batch-rename-case-title = タイトルケース
 batch-rename-include-extension = 拡張子も対象にする
 # 連番では元の名前を捨てて合成するため、拡張子を含めると拡張子が消える。
 # 誤操作を避けるため、連番のときだけこの文言に差し替える（#937）。

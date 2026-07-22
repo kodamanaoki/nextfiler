@@ -8,8 +8,8 @@
 //! 設計方針:
 //! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。置換系は固定文字列・
 //!   ワイルドカード・正規表現を [`build_replace_rule`] で切り替え(#936)、数値系は連番付与
-//!   [`SequenceNumber`] と既存数値の桁揃え [`PadNumbers`] を持つ(#937)。
-//!   大文字小文字(#938) は後続で追加する。
+//!   [`SequenceNumber`] と既存数値の桁揃え [`PadNumbers`] を持つ(#937)。大文字小文字は
+//!   [`ConvertCase`] (#938)。
 //! - [`build_plan`] は FS を直接触らず、存在確認だけをクロージャで注入する純粋関数。
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
@@ -448,6 +448,113 @@ impl RenameRule for PadNumbers {
     }
 }
 
+/// 大文字小文字変換の種類（#938）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CaseMode {
+    /// すべて大文字。
+    #[default]
+    Upper,
+    /// すべて小文字。
+    Lower,
+    /// 単語の先頭だけ大文字、残りは小文字。
+    Title,
+}
+
+/// 大文字小文字を変換するルール（#938）。
+///
+/// 変換は Unicode 対応の [`str::to_uppercase`] / [`str::to_lowercase`] に委ねる。1 文字が
+/// 複数文字へ展開される場合（`ß` → `SS`）もそのまま通し、長さが変わることを許容する
+/// （ファイル名として妥当なら [`build_plan`] が通し、そうでなければ衝突として弾かれる）。
+///
+/// [`CaseMode::Title`] は「**英数字の連なりが 1 単語**」と定義する（[`char::is_alphanumeric`]）。
+/// `my_file-name 2nd.txt` → `My_File-Name 2nd`（`2` の直後の `n` は同じ単語なので小文字のまま）。
+/// 区切り記号を列挙する方式ではなく英数字の側を定義することで、`_`・`-`・空白・記号のいずれでも
+/// 同じ規則で切れる。例外は語中のアポストロフィだけで、両隣が英数字なら単語をまたぐ
+/// （`john's` → `John's`。これが無いと `John'S` になる）。裏返しに `o'brien` は `O'brien` に
+/// しかならないが、人名だけを大文字化するには辞書が要るため、誤変換が目立つ所有格・短縮形の側を採る。
+pub struct ConvertCase {
+    pub mode: CaseMode,
+}
+
+impl RenameRule for ConvertCase {
+    fn apply(&self, input: &str, _index: usize) -> String {
+        match self.mode {
+            CaseMode::Upper => input.to_uppercase(),
+            CaseMode::Lower => input.to_lowercase(),
+            CaseMode::Title => to_title_case(input),
+        }
+    }
+}
+
+/// 単語頭のみ大文字・残りは小文字へ変換する（[`CaseMode::Title`]）。
+///
+/// 小文字化は 1 文字ずつではなく**単語全体を** [`str::to_lowercase`] に通す。[`char::to_lowercase`] は
+/// 文脈非依存でギリシャ語の語末シグマを扱えず、`ΟΔΟΣ` が `Οδοσ`（正しくは `Οδος`）になって
+/// [`CaseMode::Lower`] の結果と食い違うため。「先頭を除いた残り」を小文字化するのでも不十分で、
+/// `ΑΣ` のような 2 文字語では Σ の直前に文字が無くなり語末条件が成立しない。
+///
+/// 先頭の大文字化は、小文字化した結果からではなく**元の 1 文字**から作る。`İ`(U+0130) は小文字化で
+/// `i` + U+0307 の 2 文字へ伸びる唯一の文字で、そこから大文字へ戻すと `İ` ではなく `I` + U+0307 に
+/// なる。見た目は同じでもこの結合文字は次の変換で単語区切りとして読まれ、もう一度タイトルケースを
+/// 掛けると `İstanbul` → `İStanbul` と割れてしまう（冪等でなくなる）。語中の `İ` は小文字化で
+/// 分解されたまま残るため、[`COMBINING_DOT_ABOVE`] を単語の一部として扱って同じ割れ方を塞ぐ
+/// （`ŞEHİR` → `Şehi̇r` が再変換で `Şehi̇R` にならない）。
+///
+/// 既知の制限:
+/// - 結合文字（NFD の `e` + U+0301 など）は [`char::is_alphanumeric`] が false なので区切り扱いに
+///   なり、`école` が NFD のままだと `ÉCole` になる。std だけでは Unicode の Mark カテゴリを判定
+///   できず、専用クレートを足す価値がこの頻度に見合わないため未対応とする（Windows のファイル名は
+///   通常 NFC で、[`CaseMode::Upper`] / [`CaseMode::Lower`] は影響を受けない）。
+/// - 語頭には Uppercase_Mapping（[`char::to_uppercase`]）を使う。std に Titlecase_Mapping が無い
+///   ためで、両者が異なる 98 文字（`ß` → `SS`／正しくは `Ss`、`ǰ` → `J` + U+030C 等）では 1 回目の
+///   出力が Unicode 既定のタイトルケースと異なり、再変換でも安定しない。いずれもドイツ語・
+///   ギリシャ語の綴り規則上、語頭には現れない文字。
+fn to_title_case(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_alphanumeric() {
+            // 単語の外（区切り記号）。大小を持たないのでそのまま通す。
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < chars.len()
+            && (chars[i].is_alphanumeric()
+                || is_word_apostrophe(&chars, i)
+                || chars[i] == COMBINING_DOT_ABOVE)
+        {
+            i += 1;
+        }
+        // `chars[start]` は単語の先頭 1 文字。上のループは英数字でしか単語を開始しないので必ずある。
+        let first = chars[start];
+        let lowered = chars[start..i].iter().collect::<String>().to_lowercase();
+        out.extend(first.to_uppercase());
+        // 小文字化された先頭文字が占める分だけ読み飛ばして残りを繋ぐ。単語の先頭には「直前の
+        // cased 文字」が無く語末シグマの条件も絡まないので、`lowered` の頭は必ず
+        // `first.to_lowercase()` と一致する。
+        out.extend(lowered.chars().skip(first.to_lowercase().count()));
+    }
+    out
+}
+
+/// 結合文字 COMBINING DOT ABOVE。[`str::to_lowercase`] が結合文字を生むのは `İ`(U+0130) →
+/// `i` + この文字だけなので、単語の一部として扱う対象もこれだけでよい（[`to_title_case`] が
+/// 自分の出力を再入力されたときに単語を割らないための最小限の例外）。
+const COMBINING_DOT_ABOVE: char = '\u{307}';
+
+/// `chars[i]` が語中のアポストロフィか（両隣が英数字）。`john's` を 1 単語として扱うための例外。
+/// タイプライター用の `'` と、テキストからコピーされがちな約物 `’` の双方を見る。
+fn is_word_apostrophe(chars: &[char], i: usize) -> bool {
+    matches!(chars[i], '\'' | '\u{2019}')
+        && i > 0
+        && chars[i - 1].is_alphanumeric()
+        && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
+}
+
 /// ルールが実際に見る範囲（[`ExtensionScope`] で切り出した部分）を返す。
 fn scoped_part(name: &str, scope: ExtensionScope) -> &str {
     match scope {
@@ -564,6 +671,13 @@ impl RenamePlan {
 
 /// Windows のファイルシステム（大文字小文字を区別しない）に合わせた比較キー。
 /// バッチ内重複・既存衝突・自分自身判定はこのキーで行う。
+///
+/// **既知の限界**: 大小を区別する FS（`sftp://` / `ftp://` / `webdav://` のサーバー側）でも同じキーを
+/// 使うため、[`build_plan`] の 3rd pass が「大小のみ違う新名 ＝ 自分自身」とみなして既存衝突の検査を
+/// 飛ばす。`readme.txt` と `README.TXT` が共存するリモートで前者を大文字化すると、プレビューは
+/// 衝突なしと出るのに実行時に rename が失敗する（FTP のサーバーによっては上書きになり得る）。
+/// [`ConvertCase`] (#938) はこの経路をほぼ全件通るため踏みやすい。根治には `FileSystem` 側の
+/// 大小区別の能力表明が要り層をまたぐので、別 Issue とする。
 ///
 /// [`build_plan`] の `exists` クロージャを「1 度だけディレクトリを列挙した集合」で組む
 /// 呼び出し側（プレビュー UI）が同じキーで引けるよう公開する。ここと呼び出し側で正規化が
@@ -1530,6 +1644,176 @@ mod tests {
         // 既に最大桁の項目は変化なし。
         assert_eq!(plan.entries[1].new_name, "img10.jpg");
         assert_eq!(plan.entries[1].status, EntryStatus::Unchanged);
+    }
+
+    // ---- ConvertCase（#938 大文字小文字変換） ----
+
+    fn convert(mode: CaseMode, input: &str) -> String {
+        ConvertCase { mode }.apply(input, 0)
+    }
+
+    #[test]
+    fn convert_case_upper_and_lower() {
+        assert_eq!(convert(CaseMode::Upper, "My File-01"), "MY FILE-01");
+        assert_eq!(convert(CaseMode::Lower, "My File-01"), "my file-01");
+    }
+
+    /// タイトルケースは「英数字の連なりが 1 単語」。`_`・`-`・空白・記号のいずれでも切れる
+    /// （語中アポストロフィだけが例外で、`convert_case_title_keeps_words_together_across_apostrophes`
+    /// が見ている）。
+    #[test]
+    fn convert_case_title_capitalizes_word_heads() {
+        assert_eq!(
+            convert(CaseMode::Title, "my_file-name report(final)"),
+            "My_File-Name Report(Final)"
+        );
+    }
+
+    /// 単語の途中は必ず小文字へ落とす（元が大文字でも揃える）。
+    #[test]
+    fn convert_case_title_lowercases_rest_of_word() {
+        assert_eq!(convert(CaseMode::Title, "IMG_FILE"), "Img_File");
+    }
+
+    /// 数字は英数字なので単語の一部。数字の直後の文字は単語頭にならない。
+    #[test]
+    fn convert_case_title_treats_digits_as_word_characters() {
+        assert_eq!(convert(CaseMode::Title, "file 2nd draft"), "File 2nd Draft");
+    }
+
+    /// 先頭が区切り文字でも落ちない。空文字も同様。
+    #[test]
+    fn convert_case_title_handles_leading_delimiter_and_empty() {
+        assert_eq!(convert(CaseMode::Title, "_abc"), "_Abc");
+        assert_eq!(convert(CaseMode::Title, ""), "");
+    }
+
+    /// 語中のアポストロフィは単語を切らない（`John'S` にならない）。所有格・短縮形は
+    /// ファイル名で普通に出るため、ここを取り違えると目立つ誤変換になる。
+    #[test]
+    fn convert_case_title_keeps_words_together_across_apostrophes() {
+        assert_eq!(convert(CaseMode::Title, "john's photo"), "John's Photo");
+        assert_eq!(convert(CaseMode::Title, "don't stop"), "Don't Stop");
+        // 約物のアポストロフィ（U+2019）も同じ扱い。
+        assert_eq!(
+            convert(CaseMode::Title, "it\u{2019}s fine"),
+            "It\u{2019}s Fine"
+        );
+        // 単語の外にあるアポストロフィは区切り。次の英数字が単語頭になる。
+        assert_eq!(convert(CaseMode::Title, "'quoted word'"), "'Quoted Word'");
+    }
+
+    /// タイトルケースの小文字化も、小文字モードと同じ文脈規則に従う（ギリシャ語の語末シグマ）。
+    /// 文字単位に小文字化すると `Οδοσ` になり、同じダイアログ内で結果が食い違う。
+    #[test]
+    fn convert_case_title_matches_lower_for_final_sigma() {
+        assert_eq!(convert(CaseMode::Lower, "ΟΔΟΣ"), "οδος");
+        assert_eq!(convert(CaseMode::Title, "ΟΔΟΣ ΑΘΗΝΑΣ"), "Οδος Αθηνας");
+        // 2 文字語。先頭を除いた残りだけを小文字化すると、Σ の直前に文字が無くなって
+        // 語末条件が成立せず `Ασ` になる（ギリシャ語では `ως` `ας` `ος` 等が頻出）。
+        assert_eq!(convert(CaseMode::Lower, "ΩΣ ΑΣ"), "ως ας");
+        assert_eq!(convert(CaseMode::Title, "ΩΣ ΑΣ"), "Ως Ας");
+    }
+
+    /// タイトルケースは繰り返し掛けても結果が変わらない（冪等）。同じフォルダーを二度処理する、
+    /// プレビューの結果に再度掛ける、といった操作で名前が変質しないことを保証する。
+    ///
+    /// `İ`(U+0130) は小文字化で `i` + 結合文字へ伸びるため、素朴に書くと 2 度目の変換でそこから
+    /// 単語が割れる（語頭なら `İStanbul`、語中なら `Şehi̇R`）。例外は
+    /// `convert_case_title_is_not_idempotent_for_word_initial_sharp_s` を参照。
+    #[test]
+    fn convert_case_title_is_idempotent() {
+        for input in [
+            "İSTANBUL",
+            "ŞEHİR REHBERİ",
+            "ΟΔΟΣ ΑΘΗΝΑΣ",
+            "ΩΣ ΑΣ",
+            "john's photo",
+            "straße",
+            "IMG_001",
+            "写真 photo",
+        ] {
+            let once = convert(CaseMode::Title, input);
+            assert_eq!(
+                convert(CaseMode::Title, &once),
+                once,
+                "{input:?} の 2 度目の変換で結果が変わった"
+            );
+        }
+        assert_eq!(convert(CaseMode::Title, "İSTANBUL"), "İstanbul");
+    }
+
+    /// 冪等性の既知の例外: 語頭に Uppercase_Mapping と Titlecase_Mapping が異なる文字が来る場合。
+    /// std に Titlecase_Mapping が無いため `ß` は `SS`（Unicode 既定は `Ss`）になり、その `SS` を
+    /// 再変換すると `Ss` に落ちる。ドイツ語で語頭に `ß` は現れないので実害はないが、限界を
+    /// テストで見えるようにしておく（塞いだらこのテストが落ちるので、そのとき更新すればよい）。
+    #[test]
+    fn convert_case_title_is_not_idempotent_for_word_initial_sharp_s() {
+        let once = convert(CaseMode::Title, "ßeta");
+        assert_eq!(once, "SSeta");
+        assert_eq!(convert(CaseMode::Title, &once), "Sseta");
+    }
+
+    /// 非 ASCII は Unicode の規則に従う。1 文字が複数文字へ展開されるケース（`ß` → `SS`）も
+    /// そのまま通し、日本語のように大小の無い文字は素通しする。
+    #[test]
+    fn convert_case_handles_non_ascii() {
+        assert_eq!(convert(CaseMode::Upper, "straße"), "STRASSE");
+        assert_eq!(convert(CaseMode::Upper, "café"), "CAFÉ");
+        assert_eq!(convert(CaseMode::Lower, "ÉCOLE"), "école");
+        assert_eq!(convert(CaseMode::Title, "写真 photo"), "写真 Photo");
+    }
+
+    /// 名前部だけのスコープでは拡張子の大小が変わらない（[`ExtensionScope`] は共通の枠組み）。
+    #[test]
+    fn plan_case_conversion_respects_extension_scope() {
+        let batch = items(&[("C:\\d\\Photo.JPG", "Photo.JPG")]);
+        let rule = ConvertCase {
+            mode: CaseMode::Lower,
+        };
+        let stem = build_plan(&batch, &rule, ExtensionScope::Stem, |_| false);
+        assert_eq!(stem.entries[0].new_name, "photo.JPG");
+        let full = build_plan(&batch, &rule, ExtensionScope::FullName, |_| false);
+        assert_eq!(full.entries[0].new_name, "photo.jpg");
+    }
+
+    /// 大小だけが変わる改名は「自分自身」なので、既存パスが全て存在する状況でも
+    /// [`ConflictKind::ExistsOnDisk`] にしない（[`path_key`] が大小無視のキーで判定する）。
+    /// 置換ルールでの同じ性質は `plan_case_only_rename_is_ok_despite_exists` が見ている。
+    /// [`ConvertCase`] は**ほぼ全件がこの経路**を通るため、変換ルール側でも固定しておく。
+    #[test]
+    fn plan_case_only_change_is_not_existing_conflict() {
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt")]),
+            &ConvertCase {
+                mode: CaseMode::Upper,
+            },
+            ExtensionScope::FullName,
+            |_| true,
+        );
+        assert_eq!(plan.entries[0].new_name, "A.TXT");
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+    }
+
+    /// 大小違いで共存していた名前を同じ大小へ寄せると、Windows では同名になるため衝突。
+    #[test]
+    fn plan_case_conversion_detects_batch_duplicates() {
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\A.txt", "A.txt")]),
+            &ConvertCase {
+                mode: CaseMode::Upper,
+            },
+            ExtensionScope::FullName,
+            |_| false,
+        );
+        for e in &plan.entries {
+            assert_eq!(
+                e.status,
+                EntryStatus::Conflict(ConflictKind::DuplicateInBatch),
+                "{} が衝突扱いになっていない",
+                e.old_name
+            );
+        }
     }
 
     // ---- split_stem_ext ----
