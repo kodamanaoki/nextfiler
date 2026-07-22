@@ -232,6 +232,10 @@ const ROW1_Y: i32 = OP_Y + 32;
 /// 操作ごとのパラメータ 2 行目。
 const ROW2_Y: i32 = ROW1_Y + 32;
 /// 検索モードの行（置換操作専用の 3 行目）。
+///
+/// **置換のときだけ埋まる行**で、連番・桁揃えではここが空白になる（パラメータ行と
+/// `CHECK_Y` の間に 1 行ぶんの隙間が見える）。レイアウトのバグではなく、操作を切り替えても
+/// 下段のコントロールを動かさない（`MoveWindow` を増やさない）ためのトレードオフ。
 const MODE_Y: i32 = ROW2_Y + 32;
 const CHECK_Y: i32 = MODE_Y + 28;
 const LIST_Y: i32 = CHECK_Y + 30;
@@ -246,7 +250,13 @@ const OP_RADIOS: [(i32, i32); 3] = [(0, 140), (144, 140), (288, 156)];
 /// 検索モードのラジオ 3 個（#936）。
 const MODE_RADIOS: [(i32, i32); 3] = [(0, 140), (144, 160), (308, 136)];
 /// 共通チェックボックス（拡張子スコープ / 大文字小文字）2 個。
-const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 190), (196, 248)];
+///
+/// 実測（Segoe UI Variable Text / Yu Gothic UI 14px、チェックのグリフ 21px 込み）:
+/// 1 列目は `Replace file extension too` の 180px が最長（#937 で追加した連番用の文言。
+/// 日本語の「拡張子も置き換える」は 140px）、2 列目は「大文字小文字を区別しない」の 185px が
+/// 最長（英語の `Ignore case` は 92px）。もとは 190/248 で 1 列目の余裕が 10px しか無かったため、
+/// 余っていた 2 列目から融通して両方に 30px 以上の余裕を持たせている。
+const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 224), (230, 214)];
 /// 連番 1 行目: 前置き欄 / 後置きラベル / 後置き欄。
 const SEQ_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (176, 64), (248, 196)];
 /// 連番 2 行目: 開始欄 / 増分ラベル / 増分欄 / 桁数ラベル / 桁数欄。
@@ -494,6 +504,24 @@ fn mode_ctrl_id(mode: SearchMode) -> i32 {
     }
 }
 
+/// 桁揃えの対象に対応するラジオボタンのコントロール ID。
+fn pad_target_ctrl_id(target: NumberTarget) -> i32 {
+    match target {
+        NumberTarget::All => ID_PAD_TARGET_ALL,
+        NumberTarget::First => ID_PAD_TARGET_FIRST,
+        NumberTarget::Last => ID_PAD_TARGET_LAST,
+        NumberTarget::Nth(_) => ID_PAD_TARGET_NTH,
+    }
+}
+
+/// 「n 番目」欄に入れる値。対象が `Nth` ならその n、それ以外は既定値。
+fn pad_nth_value(target: NumberTarget) -> u64 {
+    match target {
+        NumberTarget::Nth(n) => n as u64,
+        _ => DEFAULT_NTH,
+    }
+}
+
 /// 選択中の操作をラジオの実状態から読む。どれも立っていなければ既定の置換。
 fn read_op(window: HWND) -> Operation {
     [Operation::Sequence, Operation::Pad]
@@ -682,10 +710,18 @@ impl DialogState {
         };
         // ラジオ群の先頭だけ `WS_GROUP | WS_TABSTOP`、2 つ目以降は素の自動ラジオにする
         // （矢印キーで群内を移動でき、Tab は群をまたがない Win32 の作法）。
+        //
+        // スロットとラジオは `zip` で組む。添字引きだと、スロット表を伸ばさずにラジオを足した
+        // ときに範囲外で落ちるか、スライスして渡している行（桁揃えの 2 行目は 5 番目が
+        // 「n 番目」の EDIT 用）で黙って隣のスロットを食う。長さ不一致は debug ビルドで落とす。
         let radios =
             |y: i32, slots: &[(i32, i32)], entries: &[(i32, String)]| -> anyhow::Result<()> {
-                for (i, (ctrl_id, text)) in entries.iter().enumerate() {
-                    let (dx, width) = slots[i];
+                debug_assert_eq!(
+                    slots.len(),
+                    entries.len(),
+                    "ラジオの数とスロット数が一致しない"
+                );
+                for (i, ((ctrl_id, text), (dx, width))) in entries.iter().zip(slots).enumerate() {
                     let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON);
                     if i == 0 {
                         style |= WS_GROUP | WS_TABSTOP;
@@ -694,7 +730,7 @@ impl DialogState {
                         .class(w!("BUTTON"))
                         .text(text)
                         .style(style)
-                        .rect(FIELD_X + dx, y + 2, width, 20)
+                        .rect(FIELD_X + dx, y + 2, *width, 20)
                         .id(*ctrl_id)
                         .build()?;
                 }
@@ -896,7 +932,7 @@ impl DialogState {
             ],
         )?;
         edit(
-            &DEFAULT_NTH.to_string(),
+            &pad_nth_value(self.inputs.pad_target).to_string(),
             PAD_ROW2_SLOTS[4],
             ROW2_Y,
             ID_PAD_NTH_EDIT,
@@ -986,11 +1022,13 @@ impl DialogState {
             .id(id::ID_CANCEL)
             .build()?;
 
-        // 既定の選択状態をコントロールへ反映する（以後は読み取りのみ）。
+        // 既定の選択状態をコントロールへ反映する（以後は読み取りのみ）。いずれも
+        // [`RuleInputs`] から導出する。ID を直書きすると、既定値を変えても
+        // `read_inputs` がコントロール側を読み直すため黙って無視される。
         set_checked(window, op_ctrl_id(self.inputs.op), true);
         set_checked(window, mode_ctrl_id(self.inputs.mode), true);
         set_checked(window, ID_PAD_AUTO_CHECK, self.inputs.pad_auto);
-        set_checked(window, ID_PAD_TARGET_ALL, true);
+        set_checked(window, pad_target_ctrl_id(self.inputs.pad_target), true);
 
         DialogHelper::apply_font_to_controls(window, ALL_CONTROL_IDS, self.h_font);
         Ok(())
@@ -1407,8 +1445,8 @@ mod tests {
         assert!(!can_execute_state(Some(&err), &plan));
     }
 
-    /// 操作・検索モードとラジオのコントロール ID が 1 対 1 に対応する。対応が崩れると
-    /// 切り替えてもプレビューが変わらない（無言の不一致）。
+    /// 操作・検索モード・桁揃え対象とラジオのコントロール ID が 1 対 1 に対応する。
+    /// 対応が崩れると切り替えてもプレビューが変わらない（無言の不一致）。
     #[test]
     fn radio_ctrl_ids_are_distinct_per_variant() {
         let op_ids: Vec<i32> = [Operation::Replace, Operation::Sequence, Operation::Pad]
@@ -1419,12 +1457,41 @@ mod tests {
             .into_iter()
             .map(mode_ctrl_id)
             .collect();
-        for ids in [&op_ids, &mode_ids] {
+        let target_ids: Vec<i32> = [
+            NumberTarget::All,
+            NumberTarget::First,
+            NumberTarget::Last,
+            NumberTarget::Nth(1),
+        ]
+        .into_iter()
+        .map(pad_target_ctrl_id)
+        .collect();
+        for ids in [&op_ids, &mode_ids, &target_ids] {
             let unique: HashSet<i32> = ids.iter().copied().collect();
             assert_eq!(unique.len(), ids.len(), "{ids:?} に重複がある");
         }
-        // 操作ラジオと検索モードラジオが混ざらないこと。
-        assert!(op_ids.iter().all(|v| !mode_ids.contains(v)));
+        // 3 つのラジオ群が互いに混ざらないこと。
+        for (a, b) in [
+            (&op_ids, &mode_ids),
+            (&op_ids, &target_ids),
+            (&mode_ids, &target_ids),
+        ] {
+            assert!(a.iter().all(|v| !b.contains(v)), "{a:?} と {b:?} が重なる");
+        }
+        // `Nth` の n は ID に影響しない（どの n でも同じラジオ）。
+        assert_eq!(
+            pad_target_ctrl_id(NumberTarget::Nth(1)),
+            pad_target_ctrl_id(NumberTarget::Nth(7))
+        );
+    }
+
+    /// 「n 番目」欄の初期値は対象から導出する（`Nth` 以外は既定値）。
+    #[test]
+    fn pad_nth_value_follows_target() {
+        assert_eq!(pad_nth_value(NumberTarget::Nth(7)), 7);
+        assert_eq!(pad_nth_value(NumberTarget::All), DEFAULT_NTH);
+        assert_eq!(pad_nth_value(NumberTarget::First), DEFAULT_NTH);
+        assert_eq!(pad_nth_value(NumberTarget::Last), DEFAULT_NTH);
     }
 
     /// コントロール ID の重複が無いこと。`GetDlgItem` は先に作られた方を返すので、
