@@ -272,9 +272,30 @@ progress-operation-batch-rename = 一括リネーム中...
 
 # 一括リネームダイアログ（#935・親 #43）
 batch-rename-title = 一括リネーム
+batch-rename-op-label = 操作:
+batch-rename-op-replace = 置換
+batch-rename-op-sequence = 連番
+batch-rename-op-pad = 桁揃え
 batch-rename-search-label = 検索:
 batch-rename-replace-label = 置換:
+# 連番付与（#937）
+batch-rename-seq-prefix = 前置き:
+batch-rename-seq-suffix = 後置き:
+batch-rename-seq-start = 開始:
+batch-rename-seq-step = 増分:
+batch-rename-seq-width = 桁数:
+# 既存数値の桁揃え（#937）
+batch-rename-pad-width = 桁数:
+batch-rename-pad-auto = 自動（最大桁に合わせる）
+batch-rename-pad-target = 対象:
+batch-rename-pad-target-all = すべて
+batch-rename-pad-target-first = 先頭
+batch-rename-pad-target-last = 末尾
+batch-rename-pad-target-nth = n 番目
 batch-rename-include-extension = 拡張子も対象にする
+# 連番では元の名前を捨てて合成するため、拡張子を含めると拡張子が消える。
+# 誤操作を避けるため、連番のときだけこの文言に差し替える（#937）。
+batch-rename-replace-extension = 拡張子も置き換える
 # 検索モード（#936）
 batch-rename-mode-label = モード:
 batch-rename-mode-fixed = 固定文字列(&F)

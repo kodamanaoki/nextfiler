@@ -272,9 +272,30 @@ progress-operation-batch-rename = Renaming files...
 
 # Batch rename dialog (#935, parent #43)
 batch-rename-title = Batch Rename
+batch-rename-op-label = Operation:
+batch-rename-op-replace = Replace
+batch-rename-op-sequence = Numbering
+batch-rename-op-pad = Pad digits
 batch-rename-search-label = Find:
 batch-rename-replace-label = Replace with:
+# Sequential numbering (#937)
+batch-rename-seq-prefix = Prefix:
+batch-rename-seq-suffix = Suffix:
+batch-rename-seq-start = Start:
+batch-rename-seq-step = Step:
+batch-rename-seq-width = Digits:
+# Re-padding existing numbers (#937)
+batch-rename-pad-width = Digits:
+batch-rename-pad-auto = Auto (match longest)
+batch-rename-pad-target = Target:
+batch-rename-pad-target-all = All
+batch-rename-pad-target-first = First
+batch-rename-pad-target-last = Last
+batch-rename-pad-target-nth = Nth
 batch-rename-include-extension = Include file extension
+# Numbering discards the original name, so including the extension drops it.
+# Use a different wording for numbering so this is not a surprise (#937).
+batch-rename-replace-extension = Replace file extension too
 # Search mode (#936)
 batch-rename-mode-label = Mode:
 # Mnemonics use the inline `&` convention, matching `&Rename` in this dialog.
