@@ -12,7 +12,7 @@
 //!   [`reqwest::Body::wrap_stream`] のストリームとして消費する。
 
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
-use crate::infrastructure::webdav_filesystem::error::status_to_io_error;
+use crate::infrastructure::webdav_filesystem::error::{location_header, status_to_io_error};
 use reqwest::RequestBuilder;
 use std::io::{self, Read, Write};
 use std::pin::Pin;
@@ -28,14 +28,19 @@ const UPLOAD_CHANNEL_CAPACITY: usize = 4;
 /// `GET` のレスポンスボディを同期 [`Read`] として返す。
 ///
 /// 非 2xx はボディを読む前にエラーへ写像する（HTML のエラーページを中身として
-/// 掴まされるのを防ぐ）。
+/// 掴まされるのを防ぐ）。3xx も同様に失敗扱い（リダイレクトは自動追従しない。
+/// 対象はファイルのため末尾 `/` の補完も効かないので、`Location` を添えて表面化させる）。
 pub(crate) fn open_read(request: RequestBuilder, context: String) -> Box<dyn Read + Send> {
     spawn_streaming_download(request, move |response| async move {
         let status = response.status();
         if status.is_success() {
             Ok(response)
         } else {
-            Err(status_to_io_error(status, &context))
+            Err(status_to_io_error(
+                status,
+                location_header(&response),
+                &context,
+            ))
         }
     })
 }
@@ -114,7 +119,11 @@ impl WebDavWriter {
                         if status.is_success() {
                             Ok(())
                         } else {
-                            Err(status_to_io_error(status, &context))
+                            Err(status_to_io_error(
+                                status,
+                                location_header(&response),
+                                &context,
+                            ))
                         }
                     }
                     Err(e) => Err(io::Error::other(format!("{context}: {e}"))),
@@ -304,5 +313,65 @@ mod tests {
         let (mut writer, _rx, _done_tx) = writer_with_channels();
         assert_eq!(writer.write(b"").unwrap(), 0);
         assert_eq!(writer.written, 0);
+    }
+
+    // ─── リダイレクトの表面化（#962） ────────────────────────────────────
+    //
+    // GET / PUT は対象がファイルのため末尾 `/` 再試行が効かない。3xx をそのまま失敗にし、
+    // `Location` を添えて表面化させる配線をモックサーバーで固定する。
+    // 転送は自前スレッド＋ランタイムで走るので、テストは同期（非 `#[tokio::test]`）で書く。
+
+    use crate::infrastructure::webdav_filesystem::test_support::mock_client;
+
+    #[test]
+    fn test_download_surfaces_redirect_with_location() {
+        let mut server = mockito::Server::new();
+        let _redirected = server
+            .mock("GET", "/dav/a.txt")
+            .with_status(301)
+            .with_header("Location", "https://nas.local/dav/a.txt")
+            .create();
+
+        let client = mock_client(&server);
+        let url = client.url_for("/dav/a.txt", false);
+        let mut reader = open_read(
+            client.authorized_request(reqwest::Method::GET, &url),
+            "GET /dav/a.txt".to_string(),
+        );
+
+        let mut buf = Vec::new();
+        let err = reader
+            .read_to_end(&mut buf)
+            .expect_err("3xx はボディを読ませず失敗させる");
+        let text = err.to_string();
+        assert!(text.contains("redirected"), "got {text}");
+        assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
+    }
+
+    #[test]
+    fn test_upload_surfaces_redirect_with_location() {
+        let mut server = mockito::Server::new();
+        let _redirected = server
+            .mock("PUT", "/dav/a.txt")
+            .with_status(301)
+            .with_header("Location", "https://nas.local/dav/a.txt")
+            .create();
+
+        let client = mock_client(&server);
+        let url = client.url_for("/dav/a.txt", false);
+        let mut writer = WebDavWriter::start(
+            client.authorized_request(reqwest::Method::PUT, &url),
+            Some(5),
+            None,
+            None,
+            "PUT /dav/a.txt".to_string(),
+        );
+
+        // サーバー側のエラーは flush（確定）で初めて分かる。
+        let _ = writer.write(b"hello");
+        let err = writer.flush().expect_err("3xx は確定時に伝播する");
+        let text = err.to_string();
+        assert!(text.contains("redirected"), "got {text}");
+        assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
     }
 }

@@ -44,6 +44,9 @@ mod transfer;
 // 実 WebDAV サーバーに依存するライブ検証（`#[ignore]`、CI 非対象）。
 #[cfg(test)]
 mod live_server_test;
+// `client` / `transfer` のテストが共有するモックサーバー用ヘルパー。
+#[cfg(test)]
+mod test_support;
 
 pub use client::{WEBDAV_DEFAULT_PORT_HTTP, WEBDAV_DEFAULT_PORT_HTTPS, WebDavClient};
 pub use connections::WebDavConnections;
