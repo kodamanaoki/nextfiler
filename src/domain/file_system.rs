@@ -270,11 +270,13 @@ pub trait ShellActionFileSystem: Send + Sync {
 pub trait WritableFileSystem: Send + Sync {
     /// Create a new directory.
     ///
-    /// Returns the **real path / id** of the created directory. Path-based file
-    /// systems return the input path unchanged; id-based clouds (Google Drive)
-    /// return the newly assigned id, which callers must use as the parent of any
-    /// children copied into it (a synthesized `{parent}/{name}` path would be an
-    /// invalid id there).
+    /// Returns the **real path / id** of the created directory — never the input
+    /// echoed back. Path-based file systems return the path they actually created,
+    /// which may differ from the input (`LocalFileSystem` normalizes a drive-relative
+    /// `X:new` to `X:\new`, #958); id-based clouds (Google Drive) return the newly
+    /// assigned id. Callers must use this value as the parent of any children copied
+    /// into it (a synthesized `{parent}/{name}` path would be an invalid id there, and
+    /// an un-normalized one would carry a broken separator).
     fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError>;
 
     /// Whether a file entity must be created (to obtain a write handle / real id)

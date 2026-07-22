@@ -226,3 +226,37 @@ fn test_create_returns_normalized_path() {
     assert!(created_file.is_file());
     uninit_com();
 }
+
+// #958: プレフィックスを持たない相対パスは入口正規化の対象外にする。`normalize_path_buf`
+// は `..` を解決するため、無条件に通すと `..` がプロセスのカレントディレクトリ基準という
+// 意味を失い（`..` → 空 → パターン `\*`）、まったく別のディレクトリを列挙してしまう。
+#[test]
+fn test_list_directory_keeps_relative_path_meaning() {
+    use std::path::Path;
+
+    init_com();
+    let fs_impl = LocalFileSystem::new();
+
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(
+        cwd.parent().is_some(),
+        "カレントがドライブルートのためこのテストは成立しない: {:?}",
+        cwd
+    );
+
+    let items = collect_directory(&fs_impl, Path::new(".."))
+        .unwrap_or_else(|e| panic!(".. の列挙に失敗: {:?}", e));
+    // 先頭の `..` エントリ（親ディレクトリ自身）を除いた実項目を見る。
+    // カレント自身が必ず含まれるので空にはならない。
+    let entries: Vec<_> = items.iter().filter(|i| i.name != "..").collect();
+    assert!(!entries.is_empty(), ".. の列挙が空になった");
+    for item in entries {
+        let path = item.path.to_string_lossy();
+        assert!(
+            path.starts_with(r"..\"),
+            "相対パスの意味が失われている（`..` が解決された）: {}",
+            path
+        );
+    }
+    uninit_com();
+}

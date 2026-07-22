@@ -352,6 +352,31 @@ fn test_normalize_path_buf_drive_relative() {
     );
 }
 
+// #958: `C://Windows`（ドライブレター + 二重スラッシュ）は疑似ルートではなく物理パス。
+// 判定は `normalize_path_buf` と `parent()` で共有しているので、両方で物理パスとして
+// 扱われる。単純な `contains("://")` に戻すと `parent()` がセクション見出し扱いで
+// `None` を返すようになる。
+#[test]
+fn test_drive_letter_with_double_slash_is_not_pseudo_root() {
+    assert!(
+        !normalize_path_buf(Path::new("C://Windows"))
+            .as_os_str()
+            .is_empty()
+    );
+    assert!(super::is_pseudo_root_path(Path::new("onedrive-root://")));
+    assert!(!super::is_pseudo_root_path(Path::new("C://Windows")));
+
+    let parent = VirtualPath::Physical(PathBuf::from("C://Windows"))
+        .parent()
+        .expect("`C://Windows` の親が疑似ルート扱いで失われた");
+    match parent {
+        VirtualPath::Physical(p) => {
+            assert_eq!(normalize_path_buf(&p).as_os_str(), r"C:\");
+        }
+        other => panic!("物理パス以外の親が返った: {:?}", other),
+    }
+}
+
 // #958: ドライブ相対の補完が他のパス形を壊さないこと。
 #[test]
 fn test_normalize_path_buf_preserves_other_forms() {

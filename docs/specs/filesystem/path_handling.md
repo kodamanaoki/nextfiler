@@ -147,7 +147,9 @@ Windows のドライブ相対パスは本来「そのドライブのカレント
 
 判定は components ベースで、`Component::Prefix` が `Prefix::Disk` のとき直後に `RootDir` を push する（すでにルートがある場合も `PathBuf::push` は冪等なので二重にはならない）。`Prefix::Disk` だけを対象にするのは、区切りを省く `Path::join()` の特例がドライブレター固有だから。`\\?\C:` や `\\?\UNC\server\share` も components に `RootDir` を持たないが、`join()` は区切りを入れるため補完は不要（足すと verbatim パスの表記を変えてしまう）。UNC（`\\server\share`）とルート相対（`\foo`。ドライブレターは `PathResolver`（`src/application/navigator/path_resolver.rs`）がカレントパスから補完する）も影響を受けない。
 
-クラウド疑似ルート（`onedrive-root://` 等）は `://` を含み、`Path::components()` を通すと区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする（通常の物理パスに `://` は現れない）。このガードは `normalize_path_buf()` 自身が持つので、`VirtualPath::normalize()` を経由しない infrastructure からの直接呼び出しでも保たれる。
+クラウド疑似ルート（`onedrive-root://` 等）は `://` を含み、`Path::components()` を通すと区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする。このガードは `normalize_path_buf()` 自身が持つので、`VirtualPath::normalize()` を経由しない infrastructure からの直接呼び出しでも保たれる。
+
+疑似ルートかどうかの判定は `is_pseudo_root_path()` に集約し、`VirtualPath::parent()` とも共有する。判定は **`://` の前が 2 文字以上か** で行う。`C://Windows` はドライブレター + 二重スラッシュの物理パスであり、単純な「`://` を含むか」では疑似ルートと誤判定してしまう（素通しすると `SHCreateItemFromParsingName` が `/` 混じりを拒否してリネーム・削除が失敗する）。物理パスで `:` が現れるのは先頭のドライブレターだけなので、この条件で両者を分けられる。
 
 ### 4.2 ローカルファイルシステムの大文字小文字統一 (Issue #101)
 

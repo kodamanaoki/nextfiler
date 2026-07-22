@@ -107,6 +107,18 @@ pub(super) fn normalize_url_path(path: &str) -> String {
     segments.join("/")
 }
 
+/// `VirtualPath::Physical` に載るクラウド疑似ルート（`onedrive-root://` / `drives://` /
+/// `cloud://` / `pinned://` / `sharepoint-root://` / `sharepoint-site://`）かどうか。
+///
+/// `C://Windows` はドライブレター + 二重スラッシュの物理パスなので、スキーム名が 2 文字
+/// 以上のときだけ疑似ルートとみなす（1 文字ならドライブレター）。物理パスで `:` が現れる
+/// のは先頭のドライブレターだけなので、この判定で両者を分けられる。
+pub fn is_pseudo_root_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .find("://")
+        .is_some_and(|scheme_len| scheme_len >= 2)
+}
+
 /// PathBuf を正規化するヘルパー関数。
 ///
 /// - `.` を除去し、`..` を解決する（ルートを超える `..` はルートで止まる）
@@ -119,16 +131,10 @@ pub(super) fn normalize_url_path(path: &str) -> String {
 /// これを怠ると `X:` から `join` したパスが `X:name`（区切り無し）になり、一覧は正しく
 /// 表示されるのに、そこから取ったパスを使う操作がすべて失敗する（#958）。
 ///
-/// `onedrive-root://` 等のクラウド疑似ルートは `://` を含み、そのまま components を
-/// たどると区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする。
-/// ただし `C://Windows` はドライブレター + 二重スラッシュの物理パスなので、スキーム名が
-/// 2 文字以上のときだけ疑似ルートとみなす（1 文字ならドライブレター）。
+/// `onedrive-root://` 等のクラウド疑似ルート（[`is_pseudo_root_path`]）は、そのまま
+/// components をたどると区切りが畳まれて `onedrive-root:` に壊れるため素通しする。
 pub fn normalize_path_buf(path: &Path) -> PathBuf {
-    if path
-        .to_string_lossy()
-        .find("://")
-        .is_some_and(|scheme_len| scheme_len >= 2)
-    {
+    if is_pseudo_root_path(path) {
         return path.to_path_buf();
     }
     let mut normalized = PathBuf::new();

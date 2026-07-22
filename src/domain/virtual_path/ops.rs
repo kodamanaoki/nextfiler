@@ -22,8 +22,10 @@ impl VirtualPathOps for VirtualPath {
             Self::Physical(p) => {
                 // 疑似ルートはセクション階層（#656）に沿って親を返す。PathBuf::parent() は
                 // "xxx://" を 1 コンポーネント扱いして Some("") を返してしまうため、通常の
-                // パス処理に入る前にガードする（normalize と同じ判定イディオム）。
-                if p.to_string_lossy().contains("://") {
+                // パス処理に入る前にガードする。判定は `normalize_path_buf` と同じ
+                // `is_pseudo_root_path` を使い、`C://Windows` のような物理パスが疑似ルート扱い
+                // されて親なしになるのを防ぐ。
+                if super::is_pseudo_root_path(p) {
                     let s = p.to_string_lossy();
                     // クラウドサービスのトップは「クラウドドライブ」セクションへ、
                     // SharePoint サイトノードは SharePoint トップへ遡る（ツリー階層と一致）。
