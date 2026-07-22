@@ -8,8 +8,8 @@
 //! 設計方針:
 //! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。置換系は固定文字列・
 //!   ワイルドカード・正規表現を [`build_replace_rule`] で切り替え(#936)、数値系は連番付与
-//!   [`SequenceNumber`] と既存数値の桁揃え [`PadNumbers`] を持つ(#937)。
-//!   大文字小文字(#938) は後続で追加する。
+//!   [`SequenceNumber`] と既存数値の桁揃え [`PadNumbers`] を持つ(#937)。大文字小文字は
+//!   [`ConvertCase`] (#938)。
 //! - [`build_plan`] は FS を直接触らず、存在確認だけをクロージャで注入する純粋関数。
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
@@ -446,6 +446,58 @@ impl RenameRule for PadNumbers {
         out.push_str(&input[cursor..]);
         out
     }
+}
+
+/// 大文字小文字変換の種類（#938）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CaseMode {
+    /// すべて大文字。
+    #[default]
+    Upper,
+    /// すべて小文字。
+    Lower,
+    /// 単語の先頭だけ大文字、残りは小文字。
+    Title,
+}
+
+/// 大文字小文字を変換するルール（#938）。
+///
+/// 変換は Unicode 対応の [`str::to_uppercase`] / [`str::to_lowercase`] に委ねる。1 文字が
+/// 複数文字へ展開される場合（`ß` → `SS`）もそのまま通し、長さが変わることを許容する
+/// （ファイル名として妥当なら [`build_plan`] が通し、そうでなければ衝突として弾かれる）。
+///
+/// [`CaseMode::Title`] の単語頭は「**直前が英数字でない位置**」とする（[`char::is_alphanumeric`]）。
+/// `my_file-name 2nd.txt` → `My_File-Name 2nd`（`2` の直後の `n` は英数字の続きなので小文字のまま）。
+/// 区切り記号を列挙する方式ではなく「英数字の連なりが単語」と定義することで、`_`・`-`・空白・
+/// 記号のいずれでも同じ規則で切れる。
+pub struct ConvertCase {
+    pub mode: CaseMode,
+}
+
+impl RenameRule for ConvertCase {
+    fn apply(&self, input: &str, _index: usize) -> String {
+        match self.mode {
+            CaseMode::Upper => input.to_uppercase(),
+            CaseMode::Lower => input.to_lowercase(),
+            CaseMode::Title => to_title_case(input),
+        }
+    }
+}
+
+/// 単語頭のみ大文字・残りは小文字へ変換する（[`CaseMode::Title`]）。
+fn to_title_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    // 直前の文字が英数字なら「単語の途中」。先頭は単語頭として扱う。
+    let mut prev_alnum = false;
+    for c in input.chars() {
+        if prev_alnum {
+            out.extend(c.to_lowercase());
+        } else {
+            out.extend(c.to_uppercase());
+        }
+        prev_alnum = c.is_alphanumeric();
+    }
+    out
 }
 
 /// ルールが実際に見る範囲（[`ExtensionScope`] で切り出した部分）を返す。
@@ -1530,6 +1582,106 @@ mod tests {
         // 既に最大桁の項目は変化なし。
         assert_eq!(plan.entries[1].new_name, "img10.jpg");
         assert_eq!(plan.entries[1].status, EntryStatus::Unchanged);
+    }
+
+    // ---- ConvertCase（#938 大文字小文字変換） ----
+
+    fn convert(mode: CaseMode, input: &str) -> String {
+        ConvertCase { mode }.apply(input, 0)
+    }
+
+    #[test]
+    fn convert_case_upper_and_lower() {
+        assert_eq!(convert(CaseMode::Upper, "My File-01"), "MY FILE-01");
+        assert_eq!(convert(CaseMode::Lower, "My File-01"), "my file-01");
+    }
+
+    /// タイトルケースの単語頭は「直前が英数字でない位置」。`_`・`-`・空白・記号のいずれでも切れる。
+    #[test]
+    fn convert_case_title_capitalizes_word_heads() {
+        assert_eq!(
+            convert(CaseMode::Title, "my_file-name report(final)"),
+            "My_File-Name Report(Final)"
+        );
+    }
+
+    /// 単語の途中は必ず小文字へ落とす（元が大文字でも揃える）。
+    #[test]
+    fn convert_case_title_lowercases_rest_of_word() {
+        assert_eq!(convert(CaseMode::Title, "IMG_FILE"), "Img_File");
+    }
+
+    /// 数字は英数字なので単語の一部。数字の直後の文字は単語頭にならない。
+    #[test]
+    fn convert_case_title_treats_digits_as_word_characters() {
+        assert_eq!(convert(CaseMode::Title, "file 2nd draft"), "File 2nd Draft");
+    }
+
+    /// 先頭が区切り文字でも落ちない。空文字も同様。
+    #[test]
+    fn convert_case_title_handles_leading_delimiter_and_empty() {
+        assert_eq!(convert(CaseMode::Title, "_abc"), "_Abc");
+        assert_eq!(convert(CaseMode::Title, ""), "");
+    }
+
+    /// 非 ASCII は Unicode の規則に従う。1 文字が複数文字へ展開されるケース（`ß` → `SS`）も
+    /// そのまま通し、日本語のように大小の無い文字は素通しする。
+    #[test]
+    fn convert_case_handles_non_ascii() {
+        assert_eq!(convert(CaseMode::Upper, "straße"), "STRASSE");
+        assert_eq!(convert(CaseMode::Upper, "café"), "CAFÉ");
+        assert_eq!(convert(CaseMode::Lower, "ÉCOLE"), "école");
+        assert_eq!(convert(CaseMode::Title, "写真 photo"), "写真 Photo");
+    }
+
+    /// 名前部だけのスコープでは拡張子の大小が変わらない（[`ExtensionScope`] は共通の枠組み）。
+    #[test]
+    fn plan_case_conversion_respects_extension_scope() {
+        let batch = items(&[("C:\\d\\Photo.JPG", "Photo.JPG")]);
+        let rule = ConvertCase {
+            mode: CaseMode::Lower,
+        };
+        let stem = build_plan(&batch, &rule, ExtensionScope::Stem, |_| false);
+        assert_eq!(stem.entries[0].new_name, "photo.JPG");
+        let full = build_plan(&batch, &rule, ExtensionScope::FullName, |_| false);
+        assert_eq!(full.entries[0].new_name, "photo.jpg");
+    }
+
+    /// 大小だけが変わる改名は「自分自身」なので、既存パスが全て存在する状況でも
+    /// [`ConflictKind::ExistsOnDisk`] にしない（[`path_key`] が大小無視のキーで判定する）。
+    #[test]
+    fn plan_case_only_change_is_not_existing_conflict() {
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt")]),
+            &ConvertCase {
+                mode: CaseMode::Upper,
+            },
+            ExtensionScope::FullName,
+            |_| true,
+        );
+        assert_eq!(plan.entries[0].new_name, "A.TXT");
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+    }
+
+    /// 大小違いで共存していた名前を同じ大小へ寄せると、Windows では同名になるため衝突。
+    #[test]
+    fn plan_case_conversion_detects_batch_duplicates() {
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\A.txt", "A.txt")]),
+            &ConvertCase {
+                mode: CaseMode::Upper,
+            },
+            ExtensionScope::FullName,
+            |_| false,
+        );
+        for e in &plan.entries {
+            assert_eq!(
+                e.status,
+                EntryStatus::Conflict(ConflictKind::DuplicateInBatch),
+                "{} が衝突扱いになっていない",
+                e.old_name
+            );
+        }
     }
 
     // ---- split_stem_ext ----
