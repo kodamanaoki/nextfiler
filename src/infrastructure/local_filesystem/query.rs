@@ -62,16 +62,17 @@ pub fn list_directory(
     cancel: Option<&AtomicBool>,
 ) -> Result<(), AppError> {
     // ドライブ相対パス（`X:`）で呼ばれると、列挙パターンは `X:\*`（ルート絶対）なのに
-    // 項目パスは `X:name`（ドライブ相対）になり、一覧の中で解釈が食い違う。入口で
-    // 正規化して以降を単一のパス表現で扱う（#958）。
-    // ただし `.` / `..` 単独は正規化すると空になり、カレントディレクトリではなく
-    // カレントドライブのルート（パターン `\*`）を列挙してしまう。元の意味を保つため
-    // 空になった場合は入力をそのまま使う。
-    let normalized = crate::domain::virtual_path::normalize_path_buf(path);
-    let path = if normalized.as_os_str().is_empty() {
-        path.to_path_buf()
-    } else {
-        normalized
+    // 項目パスは `X:name`（ドライブ相対）になり、一覧の中で解釈が食い違う。プレフィックス
+    // （ドライブレター / UNC）を持つパスだけ正規化して解釈を単一化する（#958）。
+    //
+    // プレフィックスの無い相対パス（`.` / `..` / `..\foo`）はプロセスのカレント
+    // ディレクトリ基準という意味を持ち、`normalize_path_buf` の `.` / `..` 解決は
+    // その基準を失わせる（`..\foo` → `foo`）。触らずにそのまま通す。
+    let path = match path.components().next() {
+        Some(std::path::Component::Prefix(_)) => {
+            crate::domain::virtual_path::normalize_path_buf(path)
+        }
+        _ => path.to_path_buf(),
     };
 
     // パスの各コンポーネントを検証
