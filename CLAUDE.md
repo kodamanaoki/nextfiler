@@ -22,11 +22,22 @@ All work must be Issue-based. **Direct commits or pushes to `main` are prohibite
 | --- | --- | --- |
 | `/start-issue <number>` | Start of task | Fetch Issue and `EnterWorktree` into a work worktree — this session continues there |
 | `/checkpoint` | At each code milestone | `cargo check` → local commit (no push) |
-| `/send-pr` | Task complete | Full CI (fmt/check/clippy/test) → push → open PR |
+| `/self-review` | Auto-run — implementation done & inside `/send-pr` | Multi-agent review of the diff vs `origin/main` → verify findings → auto-fix all confirmed ones, looping until clean (max 3 rounds) |
+| `/send-pr` | Task complete | Self-review → full CI (fmt/check/clippy/test) → push → open PR |
 | `/merge-pr` | After review | Squash-merge → `ExitWorktree` (remove) → update `main` — all in the same session |
 | `/worktrees` | Housekeeping | Clean up stale/leftover worktrees only |
 
 Worktree naming: pass `<issue-number>-<short-description>` as the `EnterWorktree` name (e.g. `163-progress-fix`); the harness creates it under `.claude/worktrees/` on branch `worktree-<issue-number>-<short-description>` (e.g. `worktree-163-progress-fix`), branched from the latest `origin/main`.
+
+### Self review (automatic — no manual invocation needed)
+
+When the implementation for an issue is complete — before reporting completion to the user —
+read `.claude/commands/self-review.md` and execute its procedure **without waiting for user
+input**: multi-agent review of the diff, verify each finding against the actual code, auto-fix
+all confirmed findings, and re-review until clean (max 3 rounds; if still unconverged,
+`/send-pr` stops before push and asks the user). `/send-pr` runs the same procedure again
+before the full CI if the code changed since the last review. Nobody types `/self-review` by
+hand; it exists only as an optional manual re-run.
 
 ### Finishing a task
 
