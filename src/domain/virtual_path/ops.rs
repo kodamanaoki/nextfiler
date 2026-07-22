@@ -473,16 +473,9 @@ impl VirtualPathOps for VirtualPath {
 
     fn normalize(&self) -> VirtualPath {
         match self {
-            Self::Physical(p) => {
-                // `onedrive-root://` 等のクラウド疑似ルートは `://` を含む。これを
-                // `normalize_path_buf` に通すと区切りが畳まれて `onedrive-root:` に
-                // 壊れるため、疑似ルートは正規化せず素通しする（通常の物理パスに `://`
-                // が現れることはない）。
-                if p.to_string_lossy().contains("://") {
-                    return self.clone();
-                }
-                Self::Physical(normalize_path_buf(p))
-            }
+            // `onedrive-root://` 等のクラウド疑似ルートの素通しは `normalize_path_buf`
+            // 側が担う（この関数を経由しない infrastructure からの呼び出しも守るため）。
+            Self::Physical(p) => Self::Physical(normalize_path_buf(p)),
             Self::Archive {
                 archive_path,
                 internal_path,

@@ -125,3 +125,44 @@ fn test_local_fs_copy() {
     assert!(dest_dir.join("original.txt").exists());
     uninit_com();
 }
+
+// #958: ドライブ相対パス（`C:`）で列挙しても、項目パスがドライブルート基準になること。
+// 修正前は列挙パターンだけが `C:\*`（ルート絶対）に解決される一方、項目パスは
+// `path.join(name)` で `C:name`（区切り無し）になっていたため、一覧は正しく出るのに
+// そこから取ったパスを使う操作（リネーム・削除・コピー）がすべて失敗していた。
+#[test]
+fn test_list_directory_drive_relative_root() {
+    use std::path::{Component, Path};
+
+    init_com();
+    let fs = LocalFileSystem::new();
+
+    // 実行環境のドライブレターを使う（CI 固有のドライブ構成に依存しない）
+    let cwd = std::env::current_dir().expect("current_dir");
+    let drive = match cwd.components().next() {
+        Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().into_owned(),
+        other => panic!("ドライブレターを持たないカレントパス: {:?}", other),
+    };
+    let drive_root = format!("{}\\", drive);
+
+    // ドライブ相対（`C:`）で列挙する
+    let items = collect_directory(&fs, Path::new(&drive))
+        .unwrap_or_else(|e| panic!("{} の列挙に失敗: {:?}", drive, e));
+    assert!(!items.is_empty(), "{} の列挙が空になった", drive);
+    for item in &items {
+        let path = item.path.to_string_lossy();
+        assert!(
+            path.starts_with(&drive_root),
+            "ドライブ相対パスが項目パスに漏れている: {}",
+            path
+        );
+    }
+
+    // ルート絶対（`C:\`）でも同じ形になる
+    let root_items = collect_directory(&fs, Path::new(&drive_root))
+        .unwrap_or_else(|e| panic!("{} の列挙に失敗: {:?}", drive_root, e));
+    for item in &root_items {
+        assert!(item.path.to_string_lossy().starts_with(&drive_root));
+    }
+    uninit_com();
+}

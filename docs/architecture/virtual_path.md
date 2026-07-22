@@ -264,7 +264,7 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 
 | パス | 処理 |
 |------|------|
-| `Physical` | `.` / `..` セグメントを解決（`normalize_path_buf()`） |
+| `Physical` | `.` / `..` セグメントを解決し、ドライブ相対パス（`X:` / `X:foo`）を `X:\` 基準へ揃える（`normalize_path_buf()`） |
 | `Archive` | `archive_path` と `internal_path` の両方を正規化 |
 | `Shell` | クローンのみ（変更なし） |
 | `SharePoint` / `OneDrive` | 共有リンク → スキップ / 通常 URL → `normalize_https_url_for_input()` |

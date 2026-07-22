@@ -61,6 +61,11 @@ pub fn list_directory(
     sink: &mut dyn ListingSink,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), AppError> {
+    // ドライブ相対パス（`X:`）で呼ばれると、列挙パターンは `X:\*`（ルート絶対）なのに
+    // 項目パスは `X:name`（ドライブ相対）になり、一覧の中で解釈が食い違う。入口で
+    // 正規化して以降を単一のパス表現で扱う（#958）。
+    let path = crate::domain::virtual_path::normalize_path_buf(path);
+
     // パスの各コンポーネントを検証
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {

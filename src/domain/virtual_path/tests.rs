@@ -1,5 +1,6 @@
 use super::VirtualPath;
-use std::path::PathBuf;
+use super::normalize_path_buf;
+use std::path::{Path, PathBuf};
 
 trait VirtualPathExt {
     fn expect_parent(&self, msg: &str) -> VirtualPath;
@@ -316,15 +317,74 @@ fn test_boundary_conditions() {
     let normalized = p_empty.normalize();
     assert_eq!(normalized.to_canonical_url(), "file:///");
 
-    // ドライブレターのみ
+    // ドライブレターのみ（`C:` はドライブ相対パスなので `C:\` へ補完される）
     let p_drive = VirtualPath::Physical(PathBuf::from("C:"));
     let normalized_drive = p_drive.normalize();
-    assert_eq!(normalized_drive.to_canonical_url(), "file:///C:");
+    assert_eq!(normalized_drive.to_canonical_url(), "file:///C:/");
 
     // カレントディレクトリのみ
     let p_dot = VirtualPath::Physical(PathBuf::from("."));
     let normalized_dot = p_dot.normalize();
     assert_eq!(normalized_dot.to_canonical_url(), "file:///");
+}
+
+// #958: ドライブ相対パス（ルート区切り `\` を欠く `X:` / `X:foo`）を
+// ドライブルート基準の絶対パスへ揃える。
+#[test]
+fn test_normalize_path_buf_drive_relative() {
+    // ドライブレター単独 → ドライブルート
+    assert_eq!(normalize_path_buf(Path::new("W:")), PathBuf::from(r"W:\"));
+    // 既にルートならそのまま（冪等）
+    assert_eq!(normalize_path_buf(Path::new(r"W:\")), PathBuf::from(r"W:\"));
+    // ドライブ直下の項目パス（一覧生成で `join` した結果に相当）
+    assert_eq!(
+        normalize_path_buf(Path::new("W:img_01.txt")),
+        PathBuf::from(r"W:\img_01.txt")
+    );
+    assert_eq!(
+        normalize_path_buf(Path::new(r"W:foo\bar")),
+        PathBuf::from(r"W:\foo\bar")
+    );
+    // ドライブ相対の `..` もルート基準で解決する
+    assert_eq!(
+        normalize_path_buf(Path::new(r"W:..\x")),
+        PathBuf::from(r"W:\x")
+    );
+}
+
+// #958: ドライブ相対の補完が他のパス形を壊さないこと。
+#[test]
+fn test_normalize_path_buf_preserves_other_forms() {
+    // 通常の絶対パス（`.` / `..` の解決は従来どおり）
+    assert_eq!(
+        normalize_path_buf(Path::new(r"C:\a\b\..\.\c")),
+        PathBuf::from(r"C:\a\c")
+    );
+    // UNC / `\\?\` プレフィックスは RootDir を伴うため補完対象外
+    assert_eq!(
+        normalize_path_buf(Path::new(r"\\server\share\foo")),
+        PathBuf::from(r"\\server\share\foo")
+    );
+    assert_eq!(
+        normalize_path_buf(Path::new(r"\\?\C:\Very\Long")),
+        PathBuf::from(r"\\?\C:\Very\Long")
+    );
+    // ルート相対（`\foo`）はドライブを持たない。PathResolver によるドライブ補完に
+    // 委ねるため、ここでは絶対パス化しない。
+    assert_eq!(
+        normalize_path_buf(Path::new(r"\foo\bar")),
+        PathBuf::from(r"\foo\bar")
+    );
+    // 疑似ルートは素通し（components を通すと `://` が `:` に畳まれて壊れる）
+    for pseudo in [
+        "onedrive-root://",
+        "sharepoint-root://",
+        "drives://",
+        "cloud://",
+        "pinned://",
+    ] {
+        assert_eq!(normalize_path_buf(Path::new(pseudo)), PathBuf::from(pseudo));
+    }
 }
 
 #[test]

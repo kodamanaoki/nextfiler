@@ -1,4 +1,4 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// ユーザー入力の https:// URL を正規化する。
 /// エンコード済み・未エンコードのどちらの入力も受け入れ、
@@ -107,14 +107,40 @@ pub(super) fn normalize_url_path(path: &str) -> String {
     segments.join("/")
 }
 
-/// PathBuf を正規化するヘルパー関数
+/// PathBuf を正規化するヘルパー関数。
+///
+/// - `.` を除去し、`..` を解決する（ルートを超える `..` はルートで止まる）
+/// - ドライブ相対パス（`X:` / `X:foo` のようにルート区切り `\` を欠く形）を
+///   ドライブルート基準の絶対パスへ揃える（`X:\` / `X:\foo`）
+///
+/// ドライブ相対パスは本来「そのドライブのカレントディレクトリ」を指すが、ファイラーは
+/// ドライブごとのカレントを持たないためルートと解釈する。Explorer のアドレスバーと同じ
+/// 挙動であり、`normalize_drive_letter_input` によるアドレスバー入力の補完とも一致する。
+/// これを怠ると `X:` から `join` したパスが `X:name`（区切り無し）になり、一覧は正しく
+/// 表示されるのに、そこから取ったパスを使う操作がすべて失敗する（#958）。
+///
+/// `onedrive-root://` 等のクラウド疑似ルートは `://` を含み、そのまま components を
+/// たどると区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする
+/// （通常の物理パスに `://` が現れることはない）。
 pub fn normalize_path_buf(path: &Path) -> PathBuf {
+    if path.to_string_lossy().contains("://") {
+        return path.to_path_buf();
+    }
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
                 normalized.pop();
+            }
+            Component::Prefix(prefix) => {
+                normalized.push(component);
+                // ドライブレター（`X:`）はルート区切りを含まないため、ここで補う。
+                // 続く components に RootDir があっても push は冪等（`X:\` のまま）。
+                // UNC / `\\?\` プレフィックスは必ず RootDir を伴うので対象外。
+                if matches!(prefix.kind(), Prefix::Disk(_)) {
+                    normalized.push(Component::RootDir);
+                }
             }
             _ => normalized.push(component),
         }
