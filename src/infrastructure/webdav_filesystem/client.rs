@@ -10,13 +10,20 @@
 //! Apache `mod_dav` 等はコレクションを末尾 `/` なしで叩くと 301 を返す。reqwest の既定
 //! ポリシーはリダイレクト時にメソッドを GET へ落とすため、`PROPFIND` が壊れる。そこで
 //! 自動追従を無効化し、**末尾 `/` を補って 1 回だけ再試行**する（[`WebDavClient::send_with_slash_retry`]）。
+//!
+//! 再試行を掛けるのは、対象がコレクションであり得る動詞（`PROPFIND` / `DELETE` / `COPY` /
+//! `MOVE`）だけ。`MKCOL` の URL は常に `/` 終端で、`PUT` / `GET` の対象はファイルのため、
+//! `/` を補うこと自体が意味を成さない。それらで 3xx を受けたときは追従せず、
+//! [`map_status`] が原因の手掛かり（末尾 `/` かベース URL か）を載せたエラーにする（#962）。
 
 use crate::domain::error::AppError;
 use crate::infrastructure::cert_tofu::{
     CapturedCert, CertMode, TrustedCertsStore, build_tofu_tls_config,
 };
 use crate::infrastructure::http_client::ensure_crypto_provider;
-use crate::infrastructure::webdav_filesystem::error::{map_reqwest_error, map_status};
+use crate::infrastructure::webdav_filesystem::error::{
+    location_header, map_reqwest_error, map_status,
+};
 use crate::infrastructure::webdav_filesystem::propfind::{DavEntry, parse_multistatus};
 use base64::Engine as _;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -219,7 +226,7 @@ impl WebDavClient {
 
         let status = response.status();
         if !status.is_success() {
-            return Err(map_status(status, &context));
+            return Err(map_status(status, location_header(&response), &context));
         }
         let body = response
             .text()
@@ -231,19 +238,20 @@ impl WebDavClient {
     /// `MKCOL`（コレクション作成）。
     pub async fn mkcol(&self, path: &str) -> Result<(), AppError> {
         let context = format!("MKCOL {path}");
-        // MKCOL の対象は必ずコレクション。
+        // MKCOL の対象は必ずコレクション。URL が既に `/` 終端のため末尾 `/` 再試行は効かない。
         let url = self.url_for(path, true);
         let response = self
             .request(mkcol_method(), &url)
             .send()
             .await
             .map_err(|e| map_reqwest_error(e, &context))?;
-        expect_success(response.status(), &context)
+        expect_success(&response, &context)
     }
 
     /// `PUT` で空ファイルを作る（touch 相当）。
     pub async fn put_empty(&self, path: &str) -> Result<(), AppError> {
         let context = format!("PUT {path}");
+        // 対象はファイルのため末尾 `/` 再試行は行わない（`/` 終端 URL への PUT は別物）。
         let url = self.url_for(path, false);
         let response = self
             .request(Method::PUT, &url)
@@ -252,19 +260,21 @@ impl WebDavClient {
             .send()
             .await
             .map_err(|e| map_reqwest_error(e, &context))?;
-        expect_success(response.status(), &context)
+        expect_success(&response, &context)
     }
 
     /// `DELETE`。コレクションに対しては（RFC 4918 §9.6 により）再帰削除になる。
+    ///
+    /// `is_collection` は [`is_collection`](super::filesystem) の PROPFIND が失敗すると
+    /// `false` に倒れる。その取りこぼしでコレクションを `/` 無しで叩いても、リダイレクト応答から
+    /// 末尾 `/` を補って再試行するので実害は出ない（#962）。
     pub async fn delete(&self, path: &str, is_collection: bool) -> Result<(), AppError> {
         let context = format!("DELETE {path}");
         let url = self.url_for(path, is_collection);
         let response = self
-            .request(Method::DELETE, &url)
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(e, &context))?;
-        expect_success(response.status(), &context)
+            .send_with_slash_retry(&url, &context, |u| self.request(Method::DELETE, u))
+            .await?;
+        expect_success(&response, &context)
     }
 
     /// `COPY`（サーバーサイドコピー）。`overwrite` が偽で宛先が既存なら 412 になる。
@@ -293,6 +303,11 @@ impl WebDavClient {
 
     /// `COPY` / `MOVE` の共通実装。宛先は `Destination` ヘッダーに**絶対 URL**で渡す
     /// （RFC 4918 §10.3）。
+    ///
+    /// `DELETE` と同様、`is_collection` の取りこぼしはリダイレクト応答からの末尾 `/` 再試行で
+    /// 救う（#962）。ただし本動詞は「コレクションか否か」が送信元 URL だけでなく `Destination`
+    /// と `Depth` にも現れるため、**3 つとも送信元 URL の末尾 `/` から一貫して導く**
+    /// （片方だけコレクション扱いの要求を送らないため）。
     async fn copy_or_move(
         &self,
         method: Method,
@@ -303,26 +318,38 @@ impl WebDavClient {
     ) -> Result<(), AppError> {
         let context = format!("{method} {src} -> {dest}");
         let src_url = self.url_for(src, is_collection);
-        let dest_url = self.url_for(dest, is_collection);
+        let dest_as_file = self.url_for(dest, false);
+        let dest_as_collection = self.url_for(dest, true);
         let response = self
-            .request(method, &src_url)
-            .header("Destination", &dest_url)
-            .header("Overwrite", if overwrite { "T" } else { "F" })
-            // コレクションの COPY は配下ごと（RFC 4918 §9.8.3 の既定 infinity）。
-            .header("Depth", if is_collection { "infinity" } else { "0" })
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(e, &context))?;
-        expect_success(response.status(), &context)
+            .send_with_slash_retry(&src_url, &context, |u| {
+                // 再試行で `/` が補われた＝サーバーがコレクションだと示したのと同じ。
+                let as_collection = u.ends_with('/');
+                let dest_url = if as_collection {
+                    &dest_as_collection
+                } else {
+                    &dest_as_file
+                };
+                self.request(method.clone(), u)
+                    .header("Destination", dest_url)
+                    .header("Overwrite", if overwrite { "T" } else { "F" })
+                    // コレクションの COPY は配下ごと（RFC 4918 §9.8.3 の既定 infinity）。
+                    .header("Depth", if as_collection { "infinity" } else { "0" })
+            })
+            .await?;
+        expect_success(&response, &context)
     }
 }
 
 /// 成功ステータス以外を [`AppError`] にする。
-fn expect_success(status: StatusCode, context: &str) -> Result<(), AppError> {
+///
+/// ステータスではなくレスポンスを受け取るのは、3xx のときに `Location` を診断メッセージへ
+/// 載せるため（#962）。
+fn expect_success(response: &Response, context: &str) -> Result<(), AppError> {
+    let status = response.status();
     if status.is_success() {
         Ok(())
     } else {
-        Err(map_status(status, context))
+        Err(map_status(status, location_header(response), context))
     }
 }
 
@@ -604,10 +631,165 @@ mod tests {
         assert_eq!(move_method().as_str(), "MOVE");
     }
 
-    #[test]
-    fn test_expect_success_maps_failures() {
-        assert!(expect_success(StatusCode::CREATED, "MKCOL /d").is_ok());
-        assert!(expect_success(StatusCode::NO_CONTENT, "DELETE /d").is_ok());
-        assert!(expect_success(StatusCode::NOT_FOUND, "DELETE /d").is_err());
+    // ─── リダイレクト応答の扱い（#962） ──────────────────────────────────
+    //
+    // 実サーバー無しで検証するため mockito の HTTP モックを使う。`webdav://`（平文）で
+    // 繋ぐので TLS/TOFU は絡まない。
+
+    /// モックサーバーへ向いた平文クライアントを作る。
+    fn mock_client(server: &mockito::Server) -> WebDavClient {
+        let dir = tempfile::tempdir().unwrap();
+        let host_with_port = server.host_with_port();
+        let (host, port) = host_with_port
+            .rsplit_once(':')
+            .expect("mockito returns host:port");
+        WebDavClient::new(
+            host,
+            port.parse().expect("port is numeric"),
+            false,
+            "alice",
+            Some("secret"),
+            Arc::new(TrustedCertsStore::with_path(
+                dir.path().join("trusted_certs.json"),
+            )),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            CertMode::Strict,
+        )
+        .expect("client builds")
+    }
+
+    /// コレクションを末尾 `/` 無しで DELETE して 301 になっても、`/` を補って成功すること。
+    /// （`is_collection()` は PROPFIND が失敗すると `false` に倒れるため実際に起こる。）
+    #[tokio::test]
+    async fn test_delete_retries_with_trailing_slash_on_redirect() {
+        let mut server = mockito::Server::new_async().await;
+        let redirected = server
+            .mock("DELETE", "/dav/docs")
+            .with_status(301)
+            .with_header("Location", "/dav/docs/")
+            .expect(1)
+            .create_async()
+            .await;
+        let succeeded = server
+            .mock("DELETE", "/dav/docs/")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client
+            .delete("/dav/docs", false)
+            .await
+            .expect("末尾 / を補った再試行で成功する");
+
+        redirected.assert_async().await;
+        succeeded.assert_async().await;
+    }
+
+    /// COPY の再試行では `Destination` と `Depth` もコレクション扱いへ揃うこと。
+    /// （送信元だけ `/` を補うと、宛先・深さと食い違う要求になる。）
+    #[tokio::test]
+    async fn test_copy_retry_aligns_destination_and_depth() {
+        let mut server = mockito::Server::new_async().await;
+        let base = format!("http://{}", server.host_with_port());
+        let redirected = server
+            .mock("COPY", "/dav/src")
+            .match_header("Destination", format!("{base}/dav/dst").as_str())
+            .match_header("Depth", "0")
+            .with_status(301)
+            .with_header("Location", "/dav/src/")
+            .expect(1)
+            .create_async()
+            .await;
+        let succeeded = server
+            .mock("COPY", "/dav/src/")
+            .match_header("Destination", format!("{base}/dav/dst/").as_str())
+            .match_header("Depth", "infinity")
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client
+            .copy("/dav/src", "/dav/dst", false, true)
+            .await
+            .expect("再試行で成功する");
+
+        redirected.assert_async().await;
+        succeeded.assert_async().await;
+    }
+
+    /// 再試行しても 301 のままなら、原因の手掛かりを伴うエラーになること。
+    #[tokio::test]
+    async fn test_delete_reports_redirect_after_failed_retry() {
+        let mut server = mockito::Server::new_async().await;
+        let _first = server
+            .mock("DELETE", "/dav/docs")
+            .with_status(301)
+            .with_header("Location", "/dav/docs/")
+            .create_async()
+            .await;
+        let _retry = server
+            .mock("DELETE", "/dav/docs/")
+            .with_status(301)
+            .with_header("Location", "https://nas.local/dav/docs/")
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client
+            .delete("/dav/docs", false)
+            .await
+            .expect_err("2 回目も 301 なら失敗する");
+        let text = err.to_string();
+        assert!(text.contains("redirected"), "got {text}");
+        assert!(text.contains("https://nas.local/dav/docs/"), "got {text}");
+    }
+
+    /// 成功でも 3xx でもない応答は従来どおり種別へ写像されること（`expect_success` の回帰）。
+    #[tokio::test]
+    async fn test_failure_status_still_maps_to_kind() {
+        let mut server = mockito::Server::new_async().await;
+        let _gone = server
+            .mock("DELETE", "/dav/gone")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client
+            .delete("/dav/gone", false)
+            .await
+            .expect_err("404 は失敗");
+        assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
+    }
+
+    /// PUT は末尾 `/` を補う再試行をしない（対象はファイル）。1 回だけ送り、
+    /// 転送先付きのメッセージで失敗すること。
+    #[tokio::test]
+    async fn test_put_does_not_retry_with_trailing_slash() {
+        let mut server = mockito::Server::new_async().await;
+        let redirected = server
+            .mock("PUT", "/dav/a.txt")
+            .with_status(301)
+            .with_header("Location", "https://nas.local/dav/a.txt")
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client
+            .put_empty("/dav/a.txt")
+            .await
+            .expect_err("リダイレクトは失敗として表面化する");
+
+        // 再試行していない＝ヒットは 1 回だけ。
+        redirected.assert_async().await;
+        let text = err.to_string();
+        assert!(text.contains("redirected"), "got {text}");
+        assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
     }
 }

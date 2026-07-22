@@ -12,7 +12,7 @@
 //!   [`reqwest::Body::wrap_stream`] のストリームとして消費する。
 
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
-use crate::infrastructure::webdav_filesystem::error::status_to_io_error;
+use crate::infrastructure::webdav_filesystem::error::{location_header, status_to_io_error};
 use reqwest::RequestBuilder;
 use std::io::{self, Read, Write};
 use std::pin::Pin;
@@ -28,14 +28,19 @@ const UPLOAD_CHANNEL_CAPACITY: usize = 4;
 /// `GET` のレスポンスボディを同期 [`Read`] として返す。
 ///
 /// 非 2xx はボディを読む前にエラーへ写像する（HTML のエラーページを中身として
-/// 掴まされるのを防ぐ）。
+/// 掴まされるのを防ぐ）。3xx も同様に失敗扱い（リダイレクトは自動追従しない。
+/// 対象はファイルのため末尾 `/` の補完も効かないので、`Location` を添えて表面化させる）。
 pub(crate) fn open_read(request: RequestBuilder, context: String) -> Box<dyn Read + Send> {
     spawn_streaming_download(request, move |response| async move {
         let status = response.status();
         if status.is_success() {
             Ok(response)
         } else {
-            Err(status_to_io_error(status, &context))
+            Err(status_to_io_error(
+                status,
+                location_header(&response),
+                &context,
+            ))
         }
     })
 }
@@ -114,7 +119,11 @@ impl WebDavWriter {
                         if status.is_success() {
                             Ok(())
                         } else {
-                            Err(status_to_io_error(status, &context))
+                            Err(status_to_io_error(
+                                status,
+                                location_header(&response),
+                                &context,
+                            ))
                         }
                     }
                     Err(e) => Err(io::Error::other(format!("{context}: {e}"))),
