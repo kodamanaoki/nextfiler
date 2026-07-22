@@ -22,8 +22,8 @@ All work must be Issue-based. **Direct commits or pushes to `main` are prohibite
 | --- | --- | --- |
 | `/start-issue <number>` | Start of task | Fetch Issue and `EnterWorktree` into a work worktree — this session continues there |
 | `/checkpoint` | At each code milestone | `cargo check` → local commit (no push) |
-| `/self-review` | Auto-run — implementation done & inside `/send-pr` | Multi-agent review of the diff vs `origin/main` → verify findings → auto-fix all confirmed ones, looping until clean (max 3 rounds) |
-| `/send-pr` | Task complete | Self-review → full CI (fmt/check/clippy/test) → push → open PR |
+| `/self-review` | Auto-run — implementation done & inside `/send-pr` | Full CI first, then a single-pass review of the diff vs `origin/main` by the main session (no subagents) → fix high/medium findings only; low findings are reported, not fixed |
+| `/send-pr` | Task complete | Full CI (fmt/check/clippy/test) → self-review → push → open PR |
 | `/merge-pr` | After review | Squash-merge → `ExitWorktree` (remove) → update `main` — all in the same session |
 | `/worktrees` | Housekeeping | Clean up stale/leftover worktrees only |
 
@@ -33,11 +33,12 @@ Worktree naming: pass `<issue-number>-<short-description>` as the `EnterWorktree
 
 When the implementation for an issue is complete — before reporting completion to the user —
 read `.claude/commands/self-review.md` and execute its procedure **without waiting for user
-input**: multi-agent review of the diff, verify each finding against the actual code, auto-fix
-all confirmed findings, and re-review until clean (max 3 rounds; if still unconverged,
-`/send-pr` stops before push and asks the user). `/send-pr` runs the same procedure again
-before the full CI if the code changed since the last review. Nobody types `/self-review` by
-hand; it exists only as an optional manual re-run.
+input**: run the full CI first, then review the diff in a single pass in the main session (no
+subagents), classify each verified finding as high / medium / low, fix only high and medium
+(re-running CI after fixes), and list unfixed low findings in the report. There is no re-review
+loop. `/send-pr` runs the same procedure again after its full CI step if the code changed since
+the last review. Nobody types `/self-review` by hand; it exists only as an optional manual
+re-run.
 
 ### Finishing a task
 
