@@ -377,12 +377,32 @@ fn is_trailing_slash_redirect(location: Option<&str>, url: &str) -> bool {
     let Some(location) = location else {
         return true;
     };
+    // スキーム相対参照（`//host/path`）は基準 URL 無しでは解決できないので判定不能扱い。
+    if location.starts_with("//") {
+        return true;
+    }
+    let same_scheme = match (scheme_of(location), scheme_of(url)) {
+        (Some(target), Some(base)) => target.eq_ignore_ascii_case(base),
+        // スキームを持たない `Location` は同一オリジン（相対参照）を指す。
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    if !same_scheme {
+        // http→https 昇格。末尾 `/` の話ではないので再試行しない
+        // （ホスト・ポートの違いは見ない。再試行先は常に自分のオリジンで、無害なため）。
+        return false;
+    }
     let target = url_path(location);
     if !target.starts_with('/') {
         // 相対参照。基準 URL 無しでは解決できないので判定不能扱い。
         return true;
     }
     decode_path_segments(target) == format!("{}/", decode_path_segments(url_path(url)))
+}
+
+/// URL のスキーム（`http`）を返す。スキームを持たない相対参照なら `None`。
+fn scheme_of(url: &str) -> Option<&str> {
+    url.split_once("://").map(|(scheme, _)| scheme)
 }
 
 /// URL からパス部分（スキーム・オーソリティ・クエリ・フラグメントを除く）を返す。
@@ -476,8 +496,9 @@ pub fn href_to_server_path(href: &str) -> String {
 
 /// URL のパスをセグメント単位でパーセントデコードする（区切りと末尾 `/` は保つ）。
 ///
-/// セグメント単位なのは、名前に含まれる `/` のエスケープ（`%2F`）を区切りへ昇格させないため。
-/// デコードできないセグメントはそのまま残す（表示・比較の材料であって失敗させる価値はない）。
+/// セグメント単位なのは、デコードに失敗したセグメント（不正な UTF-8 等）の影響をそこだけに
+/// 留め、残りのパスを保つため（そのセグメントはエンコードされたまま残す。表示・比較の材料で
+/// あって失敗させる価値はない）。**`%2F` は区切りの `/` へ戻る**点は全体デコードと変わらない。
 fn decode_path_segments(path: &str) -> String {
     path.split('/')
         .map(|seg| {
@@ -715,6 +736,22 @@ mod tests {
         assert!(is_trailing_slash_redirect(
             Some("docs/"),
             "http://nas.local:80/dav/docs"
+        ));
+        // スキーム相対（`//host/path`）も同じく判定不能。
+        assert!(is_trailing_slash_redirect(
+            Some("//nas.local/dav/docs/"),
+            "http://nas.local:80/dav/docs"
+        ));
+    }
+
+    #[test]
+    fn test_scheme_change_is_not_a_trailing_slash_redirect() {
+        let url = "http://nas.local:80/dav/docs";
+        // 昇格と `/` 付与を同時に行うサーバーもある。末尾 `/` の話ではないので再試行せず、
+        // `Location` 付きのメッセージで「スキーム/ベース URL を確認」へ誘導する。
+        assert!(!is_trailing_slash_redirect(
+            Some("https://nas.local/dav/docs/"),
+            url
         ));
     }
 
