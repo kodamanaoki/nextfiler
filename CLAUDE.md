@@ -34,7 +34,8 @@ Worktree naming: pass `<issue-number>-<short-description>` as the `EnterWorktree
 When the implementation for an issue is complete — before reporting completion to the user —
 read `.claude/commands/self-review.md` and execute its procedure **without waiting for user
 input**: multi-agent review of the diff, verify each finding against the actual code, auto-fix
-all confirmed findings, and re-review until clean. `/send-pr` runs the same procedure again
+all confirmed findings, and re-review until clean (max 3 rounds; if still unconverged,
+`/send-pr` stops before push and asks the user). `/send-pr` runs the same procedure again
 before the full CI if the code changed since the last review. Nobody types `/self-review` by
 hand; it exists only as an optional manual re-run.
 
