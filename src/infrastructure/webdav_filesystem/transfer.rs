@@ -321,33 +321,7 @@ mod tests {
     // `Location` を添えて表面化させる配線をモックサーバーで固定する。
     // 転送は自前スレッド＋ランタイムで走るので、テストは同期（非 `#[tokio::test]`）で書く。
 
-    /// モックサーバーへ向いた平文クライアントを作る。
-    fn mock_client(
-        server: &mockito::Server,
-    ) -> crate::infrastructure::webdav_filesystem::WebDavClient {
-        use crate::infrastructure::cert_tofu::{CertMode, TrustedCertsStore};
-        use std::time::Duration;
-
-        let dir = tempfile::tempdir().unwrap();
-        let host_with_port = server.host_with_port();
-        let (host, port) = host_with_port
-            .rsplit_once(':')
-            .expect("mockito returns host:port");
-        crate::infrastructure::webdav_filesystem::WebDavClient::new(
-            host,
-            port.parse().expect("port is numeric"),
-            false,
-            "alice",
-            Some("secret"),
-            Arc::new(TrustedCertsStore::with_path(
-                dir.path().join("trusted_certs.json"),
-            )),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            CertMode::Strict,
-        )
-        .expect("client builds")
-    }
+    use crate::infrastructure::webdav_filesystem::test_support::mock_client;
 
     #[test]
     fn test_download_surfaces_redirect_with_location() {

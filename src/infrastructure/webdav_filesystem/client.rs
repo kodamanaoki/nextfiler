@@ -365,14 +365,24 @@ fn expect_success(response: &Response, context: &str) -> Result<(), AppError> {
 
 /// リダイレクト先が「同じパスに末尾 `/` を足しただけ」か（＝コレクションを `/` なしで叩いた）。
 ///
-/// `Location` を返さないサーバーもあるため、**転送先が分からないときは真**とする
-/// （手掛かりが無い以上、従来どおり `/` 付きで一度試すのが最も有用）。比較はパス部分のみ・
-/// パーセントエンコードは解かない（両辺とも同じ表現のまま突き合わせられればよい）。
+/// **判定できないときは真**とする（手掛かりが無い以上、従来どおり `/` 付きで一度試すのが
+/// 最も有用）。該当するのは `Location` を返さないサーバーと、相対参照（`docs/`）で返す
+/// サーバー（RFC 9110 §10.2.2 は許している）。
+///
+/// 比較は**セグメント単位でパーセントデコードしてから**行う。エスケープする文字の集合は
+/// クライアントとサーバーで一致しない（こちらの `encode_path` は unreserved 以外を全て
+/// エスケープするが、Apache は `(` `)` `+` `,` `&` 等を素通しする）ため、素の文字列一致では
+/// `Report (final)` のような実在する名前で再試行が効かなくなる。16 進の大小差も同様。
 fn is_trailing_slash_redirect(location: Option<&str>, url: &str) -> bool {
     let Some(location) = location else {
         return true;
     };
-    url_path(location) == format!("{}/", url_path(url))
+    let target = url_path(location);
+    if !target.starts_with('/') {
+        // 相対参照。基準 URL 無しでは解決できないので判定不能扱い。
+        return true;
+    }
+    decode_path_segments(target) == format!("{}/", decode_path_segments(url_path(url)))
 }
 
 /// URL からパス部分（スキーム・オーソリティ・クエリ・フラグメントを除く）を返す。
@@ -461,17 +471,22 @@ pub fn normalize_server_path(path: &str) -> String {
 pub fn href_to_server_path(href: &str) -> String {
     // 絶対 URL（`https://host:port/dav/a`）ならスキーム＋オーソリティを取り除く。
     // クエリ・フラグメントは href には現れない想定だが、`url_path` が併せて落とす。
-    let decoded = url_path(href)
-        .split('/')
+    normalize_server_path(&decode_path_segments(url_path(href)))
+}
+
+/// URL のパスをセグメント単位でパーセントデコードする（区切りと末尾 `/` は保つ）。
+///
+/// セグメント単位なのは、名前に含まれる `/` のエスケープ（`%2F`）を区切りへ昇格させないため。
+/// デコードできないセグメントはそのまま残す（表示・比較の材料であって失敗させる価値はない）。
+fn decode_path_segments(path: &str) -> String {
+    path.split('/')
         .map(|seg| {
             urlencoding::decode(seg)
                 .map(|s| s.into_owned())
                 .unwrap_or_else(|_| seg.to_string())
         })
         .collect::<Vec<_>>()
-        .join("/");
-
-    normalize_server_path(&decoded)
+        .join("/")
 }
 
 #[cfg(test)]
@@ -674,6 +689,36 @@ mod tests {
     }
 
     #[test]
+    fn test_is_trailing_slash_redirect_tolerates_escaping_differences() {
+        // こちらは unreserved 以外を全てエスケープするが、サーバーの集合はもっと緩い
+        // （Apache は `(` `)` `+` 等を素通しする）。素の文字列一致では実在する名前で
+        // 再試行が効かなくなるため、デコードしてから突き合わせる。
+        assert_eq!(
+            encode_path("/dav/Report (final)"),
+            "/dav/Report%20%28final%29"
+        );
+        assert!(is_trailing_slash_redirect(
+            Some("/dav/Report%20(final)/"),
+            "http://nas.local:80/dav/Report%20%28final%29"
+        ));
+        assert_eq!(encode_path("/dav/plus+dir"), "/dav/plus%2Bdir");
+        assert!(is_trailing_slash_redirect(
+            Some("/dav/plus+dir/"),
+            "http://nas.local:80/dav/plus%2Bdir"
+        ));
+        // 16 進の大小差も吸収する。
+        assert!(is_trailing_slash_redirect(
+            Some("/dav/%e8%b3%87/"),
+            "http://nas.local:80/dav/%E8%B3%87"
+        ));
+        // 相対参照（RFC 9110 §10.2.2）は基準 URL 無しで解決できない → 判定不能として試す。
+        assert!(is_trailing_slash_redirect(
+            Some("docs/"),
+            "http://nas.local:80/dav/docs"
+        ));
+    }
+
+    #[test]
     fn test_webdav_methods_are_valid_tokens() {
         assert_eq!(propfind_method().as_str(), "PROPFIND");
         assert_eq!(mkcol_method().as_str(), "MKCOL");
@@ -686,28 +731,7 @@ mod tests {
     // 実サーバー無しで検証するため mockito の HTTP モックを使う。`webdav://`（平文）で
     // 繋ぐので TLS/TOFU は絡まない。
 
-    /// モックサーバーへ向いた平文クライアントを作る。
-    fn mock_client(server: &mockito::Server) -> WebDavClient {
-        let dir = tempfile::tempdir().unwrap();
-        let host_with_port = server.host_with_port();
-        let (host, port) = host_with_port
-            .rsplit_once(':')
-            .expect("mockito returns host:port");
-        WebDavClient::new(
-            host,
-            port.parse().expect("port is numeric"),
-            false,
-            "alice",
-            Some("secret"),
-            Arc::new(TrustedCertsStore::with_path(
-                dir.path().join("trusted_certs.json"),
-            )),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            CertMode::Strict,
-        )
-        .expect("client builds")
-    }
+    use crate::infrastructure::webdav_filesystem::test_support::mock_client;
 
     /// コレクションを末尾 `/` 無しで DELETE して 301 になっても、`/` を補って成功すること。
     /// （`is_collection()` は PROPFIND が失敗すると `false` に倒れるため実際に起こる。）
@@ -836,13 +860,15 @@ mod tests {
     }
 
     /// 既に `/` 終端の URL では再試行しないこと（`//` の二重スラッシュを送らない）。
+    ///
+    /// `Location` を返さない 301 を使う。転送先が分かるときは「同じパス＋`/`」判定でも
+    /// 止まってしまい、末尾 `/` ガードそのものを検証できないため。
     #[tokio::test]
     async fn test_no_retry_when_url_already_ends_with_slash() {
         let mut server = mockito::Server::new_async().await;
         let redirected = server
             .mock("DELETE", "/dav/docs/")
             .with_status(301)
-            .with_header("Location", "https://nas.local/dav/docs/")
             .expect(1)
             .create_async()
             .await;
@@ -861,6 +887,34 @@ mod tests {
 
         redirected.assert_async().await;
         doubled.assert_async().await;
+    }
+
+    /// `Location` を返さない 301 でも、`/` 無しの URL なら従来どおり 1 回だけ再試行すること
+    /// （転送先が分からない以上、試すのが最も有用）。
+    #[tokio::test]
+    async fn test_retry_when_redirect_has_no_location() {
+        let mut server = mockito::Server::new_async().await;
+        let redirected = server
+            .mock("DELETE", "/dav/docs")
+            .with_status(301)
+            .expect(1)
+            .create_async()
+            .await;
+        let succeeded = server
+            .mock("DELETE", "/dav/docs/")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client
+            .delete("/dav/docs", false)
+            .await
+            .expect("転送先不明でも `/` 付きで一度試す");
+
+        redirected.assert_async().await;
+        succeeded.assert_async().await;
     }
 
     /// `Location` が ASCII として読めないときは転送先を省き、手掛かりの文面だけ残すこと
