@@ -45,7 +45,9 @@ registered_folders = [
 serde のデシリアライズで両書式を区別なく扱うため、旧来のテーブル配列形式の設定ファイルも
 そのまま読み込める。
 
-保存先は設定リポジトリ（`config_repository`）の実装に従う（通常 `%APPDATA%\NextFiler\` 配下）。
+保存先は実行ファイル（`nextfiler.exe`）と同じディレクトリの `config.toml`。`src/main.rs` が
+`current_exe()` の親ディレクトリに `config.toml` を結合してパスを決め、`ConfigRepository` へ渡す。
+詳細は [設定仕様](configuration.md) を参照。
 
 ---
 
@@ -91,14 +93,14 @@ enum AddressBarMode {
 
 | 操作 | 動作 |
 | --- | --- |
-| `Normal` 状態で ↑（VK_UP） | `RegisteredFolder` モードへ遷移し、先頭の登録フォルダーを表示 |
-| `RegisteredFolder` 中の ↑ / ↓ | 前 / 次の登録フォルダーへ。先頭でさらに戻ると `Normal` に復帰 |
+| `Normal` 状態で ↓（VK_DOWN） | `RegisteredFolder` モードへ遷移し、先頭の登録フォルダーを表示（登録 0 件なら何もしない） |
+| `RegisteredFolder` 中の ↓ / ↑ | 次 / 前の登録フォルダーへ。末尾では停止（循環しない）。先頭でさらに ↑ を押すと `Normal` に復帰 |
 | Enter（VK_RETURN） | 表示中のパスを確定してナビゲーション |
 | Esc（VK_ESCAPE） | 元のテキストを復元して `Normal` に戻る |
 
 > [!NOTE]
-> アドレスバーの ↓（VK_DOWN）は入力履歴（`History`）の呼び出しに割り当てられている。登録フォルダーは
-> ↑（VK_UP）側に対応する。詳細は [keyboard.md](keyboard.md) を参照。
+> アドレスバーの ↑（VK_UP）は入力履歴（`History`）の呼び出しに割り当てられている。登録フォルダーは
+> ↓（VK_DOWN）側に対応する。詳細は [keyboard.md](keyboard.md) を参照。
 
 ### 3.2 登録フォルダーダイアログ
 
