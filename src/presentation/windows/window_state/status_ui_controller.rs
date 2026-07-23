@@ -174,8 +174,9 @@ impl StatusUiController {
 
         // Part 2: コマンドバーのボタン可否（#677）。ナビゲーション・ファイル操作の完了など、
         // 状態が動いた後の再描画点は事実上ここへ集まっているため、可否もここで追随させる。
-        // 選択操作だけはこの経路を通らないので、リストから `ILVN_SELECTION_CHANGED` を受けた
-        // 側でも同じ更新を呼ぶ。
+        // 選択の変化とツリーへのフォーカス移動だけはこの経路を通らないので、リストから
+        // `ILVN_COMMAND_TARGET_CHANGED`、ツリーから `ILVN_GOT_FOCUS` を受けた側でも
+        // `update_command_states` を直接呼ぶ。
         StatusUiController::update_command_states(state);
     }
 
