@@ -29,6 +29,14 @@ impl LayoutController {
             dark_mode::flush_menu_themes();
         }
 
+        // ダイアログ群（#903）はメインウィンドウの `Theme` を持たないため、設定モードと
+        // アクセントをここから流し込む。実効モード（System の解決）はダイアログ側が
+        // 表示のたびに読み直すので、ここでは設定値をそのまま渡せばよい。
+        crate::presentation::dialogs::dialog_theme::publish(
+            state.ui.theme_state.theme.mode,
+            state.ui.theme_state.theme.colors().accent,
+        );
+
         // メインウィンドウのフレームへダークモードと Mica を適用（DWM）。帯（#822）へ
         // Mica を透かすため、ヘッダー帯の高さぶんフレームを延長する。延長できたか（＝Mica
         // 有効か）を保持し、帯スキップ・グラス描画の切替に使う。

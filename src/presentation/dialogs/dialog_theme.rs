@@ -1,0 +1,557 @@
+//! ダイアログ共通のテーマ配色（#903）。
+//!
+//! `src/presentation/dialogs/` のダイアログはいずれも真の Win32 ダイアログではなく、
+//! [`DialogHelper::register_and_create_window`](super::dialog_helper::DialogHelper::register_and_create_window)
+//! で登録した自前クラスのポップアップウィンドウである。したがって `WM_CTLCOLORDLG` は飛ばず、
+//! 背景は `WNDCLASS.hbrBackground`（`COLOR_WINDOW+1` 固定）で塗られる。ダークモードは
+//! 共通 wnd_proc（[`super::handler::dialog_wnd_proc`]）が
+//!
+//! 1. `WM_ERASEBKGND` を自前で塗る
+//! 2. `WM_CTLCOLOR*` へ暗色ブラシを返す（[`on_ctl_color`]）
+//! 3. `WM_CREATE` 後に子コントロールへ `SetWindowTheme` を配る（[`apply_to_dialog`]）
+//!
+//! の 3 点で実現する。本モジュールはその配色（[`DialogPalette`]）とブラシを一元管理する。
+//!
+//! # ライトモードは現状維持
+//!
+//! 受け入れ条件はダークテーマのみを要求しており、19 種のダイアログのレイアウトは白地
+//! （`COLOR_WINDOW`）前提で組まれている。ライトのパレットは現行の描画が使っている
+//! システム色そのものを入れ、共通 wnd_proc もライト時は従来経路へ落とす。
+//! ハイコントラスト（#905）は本パレットへ 3 本目の分岐として載せる想定。
+//!
+//! # 追随のタイミング
+//!
+//! テーマ設定は [`publish`] で `LayoutController::apply_theme_all`（起動時・
+//! `WM_SETTINGCHANGE "ImmersiveColorSet"`・設定適用のすべてが通る唯一の点）から流し込む。
+//! 加えて [`palette`] は問い合わせのたびに `ThemeMode::System` を再解決するため、
+//! publish が届く前にシステム側が切り替わっていても「次回表示時」には追随する。
+//! 表示中のダイアログを塗り替える経路は持たない（受け入れ条件も次回表示時の追随のみ）。
+
+use std::sync::Mutex;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+    CreateSolidBrush, DeleteObject, GetSysColor, HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT,
+};
+use windows::Win32::UI::Controls::SetWindowTheme;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GW_CHILD, GW_HWNDNEXT, GetClassNameW, GetWindow, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::presentation::dark_mode;
+use crate::presentation::theme::color_tokens::{self, AccentColors};
+use crate::presentation::theme::{ColorTokens, ThemeMode, is_system_dark_mode};
+
+/// ダイアログとその子コントロールの配色。
+///
+/// ダークは #671 のカラートークンから、ライトは現行描画が使っているシステム色から導く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogPalette {
+    /// ダークテーマか。共通 wnd_proc はこれで従来経路と暗色経路を分ける。
+    pub is_dark: bool,
+    /// ダイアログの地。`WM_ERASEBKGND` と `WM_CTLCOLORSTATIC` の戻りブラシ。
+    pub window_bg: COLORREF,
+    /// ラベル等の文字色。
+    pub text: COLORREF,
+    /// 無効・読み取り専用の文字色。
+    pub text_disabled: COLORREF,
+    /// 入力欄（EDIT / LISTBOX）の地。
+    pub field_bg: COLORREF,
+    /// 入力欄の文字色。
+    pub field_text: COLORREF,
+    /// ボタン帯（[`DialogHandler::button_area_top`](super::handler::DialogHandler::button_area_top)）の地。
+    pub button_area_bg: COLORREF,
+    /// ボタン帯上辺の区切り線。
+    pub separator: COLORREF,
+}
+
+impl DialogPalette {
+    /// 実効モードから配色を組み立てる。
+    fn build(is_dark: bool, accent: AccentColors) -> Self {
+        if is_dark {
+            let t = ColorTokens::new(true, accent);
+            Self {
+                is_dark: true,
+                window_bg: t.solid_background_base,
+                text: t.text_primary,
+                text_disabled: t.text_disabled,
+                // 入力欄はダイアログの地より一段前へ出るコンテンツレイヤーに載せる。
+                field_bg: t.layer_fill_default,
+                field_text: t.text_primary,
+                // ライトの `COLOR_BTNFACE` が `COLOR_WINDOW` からわずかに沈むのと同じ関係を、
+                // ダークでは地より一段持ち上げて作る。
+                button_area_bg: t.subtle_fill_secondary,
+                separator: t.divider_stroke_default,
+            }
+        } else {
+            // ライトは現行描画と同じシステム色。見た目を一切変えないための写しであり、
+            // ここをカラートークンへ寄せる変更は本 Issue の範囲外。
+            let sys = |i| COLORREF(unsafe { GetSysColor(i) });
+            Self {
+                is_dark: false,
+                window_bg: sys(COLOR_WINDOW),
+                text: sys(COLOR_WINDOWTEXT),
+                text_disabled: sys(COLOR_GRAYTEXT),
+                field_bg: sys(COLOR_WINDOW),
+                field_text: sys(COLOR_WINDOWTEXT),
+                button_area_bg: sys(COLOR_BTNFACE),
+                separator: sys(COLOR_BTNSHADOW),
+            }
+        }
+    }
+}
+
+/// 設定されたテーマと、そこから導いた配色・ブラシのキャッシュ。
+///
+/// `HBRUSH` は `Send` でないため `isize` で保持する（UI スレッド単一で使う）。
+struct ThemeCache {
+    mode: ThemeMode,
+    accent: AccentColors,
+    is_dark: bool,
+    palette: DialogPalette,
+    window_brush: isize,
+    field_brush: isize,
+}
+
+impl ThemeCache {
+    fn new(mode: ThemeMode, accent: AccentColors) -> Self {
+        let is_dark = resolve_is_dark(mode);
+        let mut cache = Self {
+            mode,
+            accent,
+            is_dark,
+            palette: DialogPalette::build(is_dark, accent),
+            window_brush: 0,
+            field_brush: 0,
+        };
+        cache.rebuild_brushes();
+        cache
+    }
+
+    /// 実効モードが変わっていれば配色とブラシを作り直す。
+    fn refresh(&mut self) {
+        let is_dark = resolve_is_dark(self.mode);
+        if is_dark == self.is_dark {
+            return;
+        }
+        self.is_dark = is_dark;
+        self.palette = DialogPalette::build(is_dark, self.accent);
+        self.rebuild_brushes();
+    }
+
+    fn rebuild_brushes(&mut self) {
+        unsafe {
+            for old in [self.window_brush, self.field_brush] {
+                if old != 0 {
+                    let _ = DeleteObject(HBRUSH(old as *mut _).into());
+                }
+            }
+            self.window_brush = CreateSolidBrush(self.palette.window_bg).0 as isize;
+            self.field_brush = CreateSolidBrush(self.palette.field_bg).0 as isize;
+        }
+    }
+}
+
+static CACHE: Mutex<Option<ThemeCache>> = Mutex::new(None);
+
+/// `ThemeMode` を実効的な明暗へ解決する。`System` はレジストリを読む。
+fn resolve_is_dark(mode: ThemeMode) -> bool {
+    match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => is_system_dark_mode(),
+    }
+}
+
+/// アプリのテーマ設定をダイアログ側へ流し込む。
+///
+/// `LayoutController::apply_theme_all` から呼ぶ。`accent` を受け取るのは、問い合わせのたびに
+/// WinRT の `UISettings` を叩かずにトークンを組み直せるようにするため。
+pub fn publish(mode: ThemeMode, accent: AccentColors) {
+    let Ok(mut guard) = CACHE.lock() else {
+        return;
+    };
+    match guard.as_mut() {
+        Some(cache) if cache.mode == mode && cache.accent == accent => cache.refresh(),
+        _ => *guard = Some(ThemeCache::new(mode, accent)),
+    }
+}
+
+/// キャッシュを最新化したうえで参照する。未初期化ならシステム設定から組み立てる。
+fn with_cache<R>(f: impl FnOnce(&ThemeCache) -> R) -> R {
+    let mut guard = match CACHE.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let cache = guard
+        .get_or_insert_with(|| ThemeCache::new(ThemeMode::System, color_tokens::system_accent()));
+    cache.refresh();
+    f(cache)
+}
+
+/// 現在のダイアログ配色。
+pub fn palette() -> DialogPalette {
+    with_cache(|c| c.palette)
+}
+
+/// ダイアログの地を塗るブラシ。`WM_ERASEBKGND` / `WM_CTLCOLOR*` の戻り値に使う。
+pub fn window_brush() -> HBRUSH {
+    with_cache(|c| HBRUSH(c.window_brush as *mut _))
+}
+
+/// 入力欄の地を塗るブラシ。
+pub fn field_brush() -> HBRUSH {
+    with_cache(|c| HBRUSH(c.field_brush as *mut _))
+}
+
+// ============================================================
+// WM_CTLCOLOR*
+// ============================================================
+
+/// `WM_CTLCOLOR*` へ暗色の配色を与える。
+///
+/// ライトテーマ、または対象外のメッセージでは `None` を返し、呼び出し元の従来経路へ落とす。
+/// 共通 wnd_proc とコンテナ用サブクラス（[`install_container_subclass`]）の双方から使う。
+pub fn on_ctl_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let p = palette();
+    if !p.is_dark {
+        return None;
+    }
+    let hdc = HDC(wparam.0 as *mut _);
+    let ctl = HWND(lparam.0 as *mut _);
+
+    match message {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => Some(fill_field(hdc, &p, true)),
+        // 読み取り専用／無効な EDIT は WM_CTLCOLORSTATIC で来る。ダイアログの地に溶けると
+        // 入力欄に見えなくなるため、EDIT だけはフィールド色へ振り分ける。
+        WM_CTLCOLORSTATIC if class_name_of(ctl).eq_ignore_ascii_case("EDIT") => {
+            Some(fill_field(hdc, &p, is_enabled(ctl)))
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            unsafe {
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(
+                    hdc,
+                    if is_enabled(ctl) {
+                        p.text
+                    } else {
+                        p.text_disabled
+                    },
+                );
+                SetBkColor(hdc, p.window_bg);
+            }
+            Some(LRESULT(window_brush().0 as isize))
+        }
+        _ => None,
+    }
+}
+
+fn fill_field(hdc: HDC, p: &DialogPalette, enabled: bool) -> LRESULT {
+    unsafe {
+        SetTextColor(
+            hdc,
+            if enabled {
+                p.field_text
+            } else {
+                p.text_disabled
+            },
+        );
+        SetBkColor(hdc, p.field_bg);
+    }
+    LRESULT(field_brush().0 as isize)
+}
+
+fn is_enabled(hwnd: HWND) -> bool {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool() }
+}
+
+// ============================================================
+// SetWindowTheme の配布
+// ============================================================
+
+/// ダイアログ本体と全子孫コントロールへテーマを適用する。
+///
+/// `WM_CREATE`（＝各ダイアログの `on_create` でコントロールを作り切ったあと）から 1 回呼ぶ。
+/// ライトテーマでは何もしない（ウィンドウは毎回作り直されるため、暗色を戻す必要がない）。
+pub fn apply_to_dialog(window: HWND) {
+    let p = palette();
+    set_immersive_dark_titlebar(window, p.is_dark);
+    if !p.is_dark {
+        return;
+    }
+    dark_mode::allow_dark_mode_for_window(window, true);
+    theme_children(window, &p);
+}
+
+/// タイトルバーの明暗をテーマへ揃える。
+fn set_immersive_dark_titlebar(window: HWND, is_dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let dark: u32 = u32::from(is_dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// 直下の子を左から順に辿ってテーマを適用する。
+fn theme_children(parent: HWND, p: &DialogPalette) {
+    let mut child = unsafe { GetWindow(parent, GW_CHILD) }.unwrap_or_default();
+    while !child.0.is_null() {
+        theme_control(child, p);
+        child = unsafe { GetWindow(child, GW_HWNDNEXT) }.unwrap_or_default();
+    }
+}
+
+/// コントロール 1 個へクラス別のダークテーマを適用する。
+fn theme_control(hwnd: HWND, p: &DialogPalette) {
+    let class = class_name_of(hwnd);
+    dark_mode::allow_dark_mode_for_window(hwnd, true);
+
+    match class.as_str() {
+        // 押しボタン・チェック・ラジオ。グリフと文字色はテーマが暗色で描く。
+        "Button" | "BUTTON" | "ListBox" | "LISTBOX" | "ScrollBar" | "SCROLLBAR" => {
+            set_theme(hwnd, w!("DarkMode_Explorer"));
+        }
+        // 枠付き入力欄。`CFD`（Common File Dialog）のダーク枠を借りる。
+        "Edit" | "EDIT" | "ComboBox" | "COMBOBOX" | "ComboBoxEx32" | "SysDateTimePick32" => {
+            set_theme(hwnd, w!("DarkMode_CFD"));
+        }
+        "SysListView32" => {
+            set_theme(hwnd, w!("DarkMode_Explorer"));
+            use windows::Win32::UI::Controls::{
+                LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+            };
+            send_color(hwnd, LVM_SETBKCOLOR, p.field_bg);
+            send_color(hwnd, LVM_SETTEXTBKCOLOR, p.field_bg);
+            send_color(hwnd, LVM_SETTEXTCOLOR, p.field_text);
+        }
+        "SysTreeView32" => {
+            set_theme(hwnd, w!("DarkMode_Explorer"));
+            use windows::Win32::UI::Controls::{TVM_SETBKCOLOR, TVM_SETTEXTCOLOR};
+            send_color(hwnd, TVM_SETBKCOLOR, p.field_bg);
+            send_color(hwnd, TVM_SETTEXTCOLOR, p.field_text);
+        }
+        // プログレスバーには OS のダークテーマが無い（`DarkMode_*` クラスが存在しない）。
+        // 素の見た目のままにする。
+        "msctls_progress32" => {}
+        _ => {}
+    }
+
+    if is_composite(&class) {
+        // COMBOBOX の内側 EDIT へ `SetWindowTheme` を掛けると `WM_CTLCOLOREDIT` が飛ばなくなり
+        // 暗色ブラシを返せない（#833 実測）。ListView のヘッダー等も同様に内部構造なので、
+        // 複合コントロールの内側へは降りない。
+        return;
+    }
+    if has_children(hwnd) {
+        // 設定ダイアログのパネルのように、子を抱える STATIC は「コンテナ」として振る舞う。
+        // 子の `WM_CTLCOLOR*` はダイアログではなくこのコンテナへ飛ぶため、
+        // サブクラスして暗色ブラシを返させる。
+        install_container_subclass(hwnd);
+        theme_children(hwnd, p);
+    }
+}
+
+/// 内部に自前の子ウィンドウを持ち、外から触ってはいけないコントロールか。
+fn is_composite(class: &str) -> bool {
+    matches!(
+        class,
+        "ComboBox"
+            | "COMBOBOX"
+            | "ComboBoxEx32"
+            | "SysListView32"
+            | "SysTreeView32"
+            | "SysDateTimePick32"
+            | "SysHeader32"
+            | "msctls_updown32"
+    )
+}
+
+fn set_theme(hwnd: HWND, name: PCWSTR) {
+    unsafe {
+        let _ = SetWindowTheme(hwnd, name, PCWSTR::null());
+    }
+}
+
+fn send_color(hwnd: HWND, message: u32, color: COLORREF) {
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+    unsafe {
+        SendMessageW(hwnd, message, None, Some(LPARAM(color.0 as isize)));
+    }
+}
+
+fn has_children(hwnd: HWND) -> bool {
+    !unsafe { GetWindow(hwnd, GW_CHILD) }
+        .unwrap_or_default()
+        .0
+        .is_null()
+}
+
+/// ウィンドウクラス名を取得する。取得できなければ空文字列。
+fn class_name_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+// ============================================================
+// コンテナ用サブクラス
+// ============================================================
+
+/// サブクラス前の wnd_proc を退避するプロパティ名。
+const PROP_OLD_PROC: PCWSTR = w!("nextfiler_dlg_theme_old_proc");
+
+/// 子を抱えるコンテナへ `WM_CTLCOLOR*` を処理するサブクラスを掛ける。
+///
+/// 二重適用は退避プロパティの有無で防ぐ。既存のサブクラス（設定ダイアログの
+/// `bm_panel_subclass_proc` 等）が居ても、その手前に挟まって残りを転送するだけなので壊さない。
+fn install_container_subclass(hwnd: HWND) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWLP_WNDPROC, GetPropW, SetPropW, SetWindowLongPtrW,
+    };
+
+    unsafe {
+        if !GetPropW(hwnd, PROP_OLD_PROC).is_invalid() {
+            return;
+        }
+        let old = SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            container_subclass_proc as *const () as usize as isize,
+        );
+        if old == 0 {
+            return;
+        }
+        let _ = SetPropW(hwnd, PROP_OLD_PROC, Some(HANDLE(old as *mut _)));
+    }
+}
+
+unsafe extern "system" fn container_subclass_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, GWLP_WNDPROC, GetPropW, RemovePropW, SetWindowLongPtrW, WM_NCDESTROY,
+    };
+
+    let old_proc = unsafe { GetPropW(window, PROP_OLD_PROC).0 } as isize;
+    if old_proc == 0 {
+        return unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(window, message, wparam, lparam)
+        };
+    }
+
+    if matches!(
+        message,
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+    ) && let Some(res) = on_ctl_color(message, wparam, lparam)
+    {
+        return res;
+    }
+
+    if message == WM_NCDESTROY {
+        unsafe {
+            SetWindowLongPtrW(window, GWLP_WNDPROC, old_proc);
+            let _ = RemovePropW(window, PROP_OLD_PROC);
+        }
+    }
+
+    // SAFETY: `old_proc` は `SetWindowLongPtrW(GWLP_WNDPROC)` が返した直前の wnd_proc であり、
+    //         同一シグネチャの関数ポインタとして呼び出せる。
+    unsafe {
+        CallWindowProcW(
+            Some(std::mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(old_proc)),
+            window,
+            message,
+            wparam,
+            lparam,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_modes_ignore_the_system_setting() {
+        assert!(resolve_is_dark(ThemeMode::Dark));
+        assert!(!resolve_is_dark(ThemeMode::Light));
+    }
+
+    #[test]
+    fn system_mode_follows_the_registry() {
+        assert_eq!(resolve_is_dark(ThemeMode::System), is_system_dark_mode());
+    }
+
+    #[test]
+    fn dark_palette_comes_from_the_color_tokens() {
+        let accent = AccentColors::DEFAULT;
+        let tokens = ColorTokens::new(true, accent);
+        let p = DialogPalette::build(true, accent);
+
+        assert!(p.is_dark);
+        assert_eq!(p.window_bg, tokens.solid_background_base);
+        assert_eq!(p.text, tokens.text_primary);
+        assert_eq!(p.field_bg, tokens.layer_fill_default);
+        assert_eq!(p.separator, tokens.divider_stroke_default);
+    }
+
+    #[test]
+    fn dark_palette_separates_the_field_from_the_dialog_ground() {
+        // 入力欄が地に溶けると枠のない EDIT が見えなくなる。面が分かれていることを固定する。
+        let p = DialogPalette::build(true, AccentColors::DEFAULT);
+        assert_ne!(p.field_bg, p.window_bg);
+        assert_ne!(p.button_area_bg, p.window_bg);
+    }
+
+    #[test]
+    fn light_palette_keeps_the_current_system_colors() {
+        // ライトは現行描画の写し。ここが崩れると既存ダイアログの見た目が変わる。
+        let p = DialogPalette::build(false, AccentColors::DEFAULT);
+        assert!(!p.is_dark);
+        assert_eq!(p.window_bg, COLORREF(unsafe { GetSysColor(COLOR_WINDOW) }));
+        assert_eq!(p.field_bg, p.window_bg);
+        assert_eq!(
+            p.button_area_bg,
+            COLORREF(unsafe { GetSysColor(COLOR_BTNFACE) })
+        );
+        assert_eq!(
+            p.separator,
+            COLORREF(unsafe { GetSysColor(COLOR_BTNSHADOW) })
+        );
+    }
+
+    #[test]
+    fn composite_controls_are_not_descended_into() {
+        // COMBOBOX の内側 EDIT へテーマを掛けると WM_CTLCOLOREDIT が止まる（#833）。
+        for class in [
+            "COMBOBOX",
+            "ComboBoxEx32",
+            "SysListView32",
+            "SysTreeView32",
+            "SysDateTimePick32",
+        ] {
+            assert!(is_composite(class), "{class} は複合コントロール扱いのはず");
+        }
+        for class in ["EDIT", "BUTTON", "STATIC", "LISTBOX"] {
+            assert!(!is_composite(class), "{class} は複合コントロールではない");
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::dialog_theme;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 
@@ -62,7 +63,7 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
 ) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, WM_CLOSE, WM_COMMAND, WM_CREATE,
-        WM_DESTROY,
+        WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
     };
 
     if message == WM_CREATE {
@@ -71,20 +72,54 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         if let Some(state_ref) = unsafe { state_ptr.as_ref() }
             && let Ok(mut state) = state_ref.try_borrow_mut()
         {
-            return state.on_create(window);
+            let res = state.on_create(window);
+            // 各ダイアログは on_create でコントロールを作り切るため、ここが全ダイアログ共通の
+            // 「子が揃った直後」になる。テーマの配布はこの 1 点で済ませる（#903）。
+            if res.0 != -1 {
+                drop(state);
+                dialog_theme::apply_to_dialog(window);
+            }
+            return res;
         }
         return LRESULT(-1);
     }
 
-    // WM_CTLCOLORSTATIC: ラベル等の静的コントロールの背景をダイアログ背景色と統一する
-    if message == windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC {
-        use windows::Win32::Graphics::Gdi::{
-            COLOR_WINDOW, GetSysColorBrush, HDC, SetBkMode, TRANSPARENT,
-        };
-        let hdc = HDC(wparam.0 as *mut _);
-        unsafe {
-            let _ = SetBkMode(hdc, TRANSPARENT);
-            return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+    // WM_CTLCOLOR*: ダークテーマでは暗色ブラシを返す（#903）。
+    // ライトテーマでは従来どおり、ラベル等の背景をダイアログ背景色（COLOR_WINDOW）に統一する。
+    if matches!(
+        message,
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+    ) {
+        if let Some(res) = dialog_theme::on_ctl_color(message, wparam, lparam) {
+            return res;
+        }
+        if message == WM_CTLCOLORSTATIC {
+            use windows::Win32::Graphics::Gdi::{
+                COLOR_WINDOW, GetSysColorBrush, HDC, SetBkMode, TRANSPARENT,
+            };
+            let hdc = HDC(wparam.0 as *mut _);
+            unsafe {
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+            }
+        }
+    }
+
+    // WM_ERASEBKGND: ウィンドウクラスの hbrBackground は COLOR_WINDOW 固定なので、
+    // ダークテーマでは地を自前で塗る（#903）。ライトは従来どおりクラスのブラシに任せる。
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
+        let palette = dialog_theme::palette();
+        if palette.is_dark {
+            use windows::Win32::Foundation::RECT;
+            use windows::Win32::Graphics::Gdi::{FillRect, HDC};
+            use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+            let hdc = HDC(wparam.0 as *mut _);
+            let mut rect = RECT::default();
+            unsafe {
+                let _ = GetClientRect(window, &mut rect);
+                let _ = FillRect(hdc, &rect, dialog_theme::window_brush());
+            }
+            return LRESULT(1);
         }
     }
 
@@ -113,13 +148,15 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
             }
             windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
                 if let Some(area_top) = state.button_area_top() {
-                    use windows::Win32::Foundation::{COLORREF, RECT};
+                    use windows::Win32::Foundation::RECT;
                     use windows::Win32::Graphics::Gdi::{
-                        BeginPaint, COLOR_BTNFACE, COLOR_BTNSHADOW, CreatePen, DeleteObject,
-                        EndPaint, FillRect, GetSysColor, GetSysColorBrush, LineTo, MoveToEx,
-                        PAINTSTRUCT, PS_SOLID, SelectObject,
+                        BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+                        LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SelectObject,
                     };
                     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+                    // ボタン帯もテーマ配色に従う（#903）。ライトのパレットは従来と同じ
+                    // COLOR_BTNFACE / COLOR_BTNSHADOW なので、ライト時の見た目は変わらない。
+                    let palette = dialog_theme::palette();
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = unsafe { BeginPaint(window, &mut ps) };
                     let mut client_rect = RECT::default();
@@ -127,7 +164,7 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
                         let _ = GetClientRect(window, &mut client_rect);
                     }
 
-                    // ボタンエリアをCOLOR_BTNFACEで塗りつぶす
+                    // ボタンエリアを塗りつぶす
                     let button_rect = RECT {
                         left: client_rect.left,
                         top: area_top,
@@ -135,12 +172,13 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
                         bottom: client_rect.bottom,
                     };
                     unsafe {
-                        let _ = FillRect(hdc, &button_rect, GetSysColorBrush(COLOR_BTNFACE));
+                        let brush = CreateSolidBrush(palette.button_area_bg);
+                        let _ = FillRect(hdc, &button_rect, brush);
+                        let _ = DeleteObject(brush.into());
                     }
 
                     // 区切り線を描画する
-                    let shadow_color = COLORREF(unsafe { GetSysColor(COLOR_BTNSHADOW) });
-                    let pen = unsafe { CreatePen(PS_SOLID, 1, shadow_color) };
+                    let pen = unsafe { CreatePen(PS_SOLID, 1, palette.separator) };
                     let old_pen = unsafe { SelectObject(hdc, pen.into()) };
                     unsafe {
                         let _ = MoveToEx(hdc, client_rect.left, area_top, None);
