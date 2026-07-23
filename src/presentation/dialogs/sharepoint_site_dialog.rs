@@ -37,8 +37,9 @@ const MARGIN_LEFT: i32 = 20;
 /// 単語ごと 2 行目へ送られ、高さ 20 の枠外に消える。
 ///
 /// [`DIALOG_WIDTH`] は 10 個のダイアログで共有する定数なので広げられない。ラベル列を広げたぶんは
-/// そのまま入力欄が縮み、しかもこの EDIT は `ES_AUTOHSCROLL` を付けていない（＝表示幅を超えた入力を
-/// 受け付けない）ため、幅を大きく削ると URL の入力可能文字数が減る。そこで拡大は +12 に留め、
+/// そのまま入力欄が縮み、しかもこの EDIT は `ES_AUTOHSCROLL` を付けていない（＝表示幅を超える入力を
+/// 受け付けない、というのが単一行 EDIT の Win32 既定の挙動）ため、幅を大きく削ると URL の入力可能
+/// 文字数がそのまま減る。そこで拡大は +12 に留め、
 /// 残りは文言側で稼ぐ（英語 `Name (optional):` 101px / 日本語「表示名（任意）:」101px、いずれも
 /// 枠 132px に対して 2 割以上の余裕）。折り返し判定は実測幅より厳しいので、数 % では足りない
 /// （`batch_rename_dialog` の `LABEL_W` と同じ根拠。#967 の実機実測）。
@@ -336,5 +337,47 @@ impl SharepointSiteDialog {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ラベル列に置く文言の実測最大幅（96 DPI・Segoe UI Variable Text 14px・
+    /// `GetTextExtentPoint32W`）。英語 `Name (optional):` と日本語「表示名（任意）:」がどちらも
+    /// 101px で最長（`Site URL:` は 54px、「サイト URL:」は 63px）。
+    const WIDEST_LABEL_PX: i32 = 101;
+
+    /// ラベル列が最長文言に対して十分な余裕を持つこと（#967）。
+    ///
+    /// ラベルの STATIC は既定 `SS_LEFT` ＝ ワードラップなので、幅を超えると末尾が切れるのではなく
+    /// 単語ごと 2 行目へ送られ、高さ 20 の枠外に消える。折り返し判定は実測幅より厳しく、数 % の
+    /// 余裕では足りない（旧 120px は英語 149px で常に、日本語 115px も 150% で折り返していた）。
+    #[test]
+    fn label_column_has_headroom_for_longest_label() {
+        let required = WIDEST_LABEL_PX * 12 / 10;
+        assert!(
+            LABEL_WIDTH >= required,
+            "LABEL_WIDTH {LABEL_WIDTH} が最長ラベル {WIDEST_LABEL_PX}px に対して 2 割の余裕（{required}）を持たない"
+        );
+    }
+
+    /// ラベル列を広げても入力欄に食い込まず、入力欄が右余白を超えないこと（#967）。
+    ///
+    /// [`LABEL_WIDTH`] と [`EDIT_X`] は連動して動かす必要があり、片方だけ変えるとラベルが
+    /// 入力欄の下に潜り込む（重なっても Win32 は何も言わない）。
+    #[test]
+    fn label_and_edit_columns_do_not_overlap() {
+        let label_right = MARGIN_LEFT + LABEL_WIDTH;
+        assert!(
+            label_right <= EDIT_X,
+            "ラベル右端 {label_right} が入力欄の左端 {EDIT_X} に食い込む"
+        );
+        let edit_right = EDIT_X + EDIT_WIDTH;
+        assert!(
+            edit_right <= DIALOG_WIDTH - 12,
+            "入力欄右端 {edit_right} が右余白を超える"
+        );
     }
 }
