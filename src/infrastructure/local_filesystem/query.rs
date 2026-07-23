@@ -61,6 +61,20 @@ pub fn list_directory(
     sink: &mut dyn ListingSink,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), AppError> {
+    // ドライブ相対パス（`X:`）で呼ばれると、列挙パターンは `X:\*`（ルート絶対）なのに
+    // 項目パスは `X:name`（ドライブ相対）になり、一覧の中で解釈が食い違う。プレフィックス
+    // （ドライブレター / UNC）を持つパスだけ正規化して解釈を単一化する（#958）。
+    //
+    // プレフィックスの無い相対パス（`.` / `..` / `..\foo`）はプロセスのカレント
+    // ディレクトリ基準という意味を持ち、`normalize_path_buf` の `.` / `..` 解決は
+    // その基準を失わせる（`..\foo` → `foo`）。触らずにそのまま通す。
+    let path = match path.components().next() {
+        Some(std::path::Component::Prefix(_)) => {
+            crate::domain::virtual_path::normalize_path_buf(path)
+        }
+        _ => path.to_path_buf(),
+    };
+
     // パスの各コンポーネントを検証
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {

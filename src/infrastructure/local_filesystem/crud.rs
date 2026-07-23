@@ -31,7 +31,11 @@ pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
     }
 }
 
-pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
+/// ディレクトリを作成し、**実際に作成したパス**を返す。
+///
+/// 戻り値は入力ではなく正規化後のパス。呼び出し側で正規化をやり直すと、この関数の
+/// 正規化を変えたときに作成先と戻り値が黙って食い違うため、単一のソースにする（#958）。
+pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -101,11 +105,14 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
             return Err(AppError::Io(e.into()));
         }
     }
-    Ok(())
+    Ok(path)
 }
 
 pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
     validation::validate_file_name(base_name)?;
+    // 他の crud 操作と同じく入口で正規化する。ドライブ相対（`X:`）のまま join すると
+    // 戻り値が `X:name`（区切り無し）になり、新規項目に対する後続操作が壊れる（#958）。
+    let parent_path = crate::domain::virtual_path::normalize_path_buf(parent_path);
     let target_path = parent_path.join(base_name);
     std::fs::File::create(&target_path).map_err(AppError::Io)?;
     Ok(target_path)

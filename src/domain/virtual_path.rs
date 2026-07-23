@@ -9,7 +9,7 @@ mod url_normalizer;
 pub use display::VirtualPathDisplay;
 pub use ops::VirtualPathOps;
 pub use search_query::{FileTypeGroup, SearchMatcher, SearchQuery, TypeFilter};
-pub use url_normalizer::normalize_path_buf;
+pub use url_normalizer::{is_pseudo_root_path, normalize_path_buf};
 
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う

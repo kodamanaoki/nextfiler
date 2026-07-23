@@ -149,7 +149,10 @@ impl WritableFileSystem for LocalFileSystem {
     }
 
     fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
-        crud::create_dir(parent_path, owner).map(|()| parent_path.to_path_buf())
+        // `crud::create_dir` が実際に作成したパス（正規化済み）をそのまま返す。ドライブ相対
+        // （`X:new`）のまま返すと、クロス FS コピーで子項目の親パスとして伝播し、区切りを
+        // 欠いたパスへ書きに行って壊れる（#958）。
+        crud::create_dir(parent_path, owner)
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {

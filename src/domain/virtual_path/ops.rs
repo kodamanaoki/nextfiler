@@ -12,7 +12,8 @@ pub trait VirtualPathOps {
     /// ファイル名（ディレクトリ名）を取得する
     fn file_name(&self) -> Option<String>;
 
-    /// `.` / `..` を解決してパスを正規化した新しいインスタンスを返す
+    /// パスを正規化した新しいインスタンスを返す。`.` / `..` を解決し、Physical では
+    /// ドライブ相対パス（`X:` / `X:foo`）をドライブルート基準へ揃える（`X:\` / `X:\foo`、#958）
     fn normalize(&self) -> VirtualPath;
 }
 
@@ -22,8 +23,10 @@ impl VirtualPathOps for VirtualPath {
             Self::Physical(p) => {
                 // 疑似ルートはセクション階層（#656）に沿って親を返す。PathBuf::parent() は
                 // "xxx://" を 1 コンポーネント扱いして Some("") を返してしまうため、通常の
-                // パス処理に入る前にガードする（normalize と同じ判定イディオム）。
-                if p.to_string_lossy().contains("://") {
+                // パス処理に入る前にガードする。判定は `normalize_path_buf` と同じ
+                // `is_pseudo_root_path` を使い、`C://Windows` のような物理パスが疑似ルート扱い
+                // されて親なしになるのを防ぐ。
+                if super::is_pseudo_root_path(p) {
                     let s = p.to_string_lossy();
                     // クラウドサービスのトップは「クラウドドライブ」セクションへ、
                     // SharePoint サイトノードは SharePoint トップへ遡る（ツリー階層と一致）。
@@ -473,16 +476,9 @@ impl VirtualPathOps for VirtualPath {
 
     fn normalize(&self) -> VirtualPath {
         match self {
-            Self::Physical(p) => {
-                // `onedrive-root://` 等のクラウド疑似ルートは `://` を含む。これを
-                // `normalize_path_buf` に通すと区切りが畳まれて `onedrive-root:` に
-                // 壊れるため、疑似ルートは正規化せず素通しする（通常の物理パスに `://`
-                // が現れることはない）。
-                if p.to_string_lossy().contains("://") {
-                    return self.clone();
-                }
-                Self::Physical(normalize_path_buf(p))
-            }
+            // `onedrive-root://` 等のクラウド疑似ルートの素通しは `normalize_path_buf`
+            // 側が担う（この関数を経由しない infrastructure からの呼び出しも守るため）。
+            Self::Physical(p) => Self::Physical(normalize_path_buf(p)),
             Self::Archive {
                 archive_path,
                 internal_path,

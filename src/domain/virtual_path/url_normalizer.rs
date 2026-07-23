@@ -1,4 +1,4 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// ユーザー入力の https:// URL を正規化する。
 /// エンコード済み・未エンコードのどちらの入力も受け入れ、
@@ -107,14 +107,55 @@ pub(super) fn normalize_url_path(path: &str) -> String {
     segments.join("/")
 }
 
-/// PathBuf を正規化するヘルパー関数
+/// `VirtualPath::Physical` に載るクラウド疑似ルート（`onedrive-root://` / `drives://` /
+/// `cloud://` / `pinned://` / `sharepoint-root://` / `sharepoint-site://`）かどうか。
+///
+/// `C://Windows` はドライブレター + 二重スラッシュの物理パスなので、スキーム名が 2 文字
+/// 以上のときだけ疑似ルートとみなす（1 文字ならドライブレター）。物理パスで `:` が現れる
+/// のは先頭のドライブレターだけなので、この判定で両者を分けられる。
+pub fn is_pseudo_root_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .find("://")
+        .is_some_and(|scheme_len| scheme_len >= 2)
+}
+
+/// PathBuf を正規化するヘルパー関数。
+///
+/// - `.` を除去し、`..` を解決する（ルートを超える `..` はルートで止まる）
+/// - ドライブ相対パス（`X:` / `X:foo` のようにルート区切り `\` を欠く形）を
+///   ドライブルート基準の絶対パスへ揃える（`X:\` / `X:\foo`）
+///
+/// ドライブ相対パスは本来「そのドライブのカレントディレクトリ」を指すが、ファイラーは
+/// ドライブごとのカレントを持たないためルートと解釈する。Explorer のアドレスバーと同じ
+/// 挙動であり、`normalize_drive_letter_input` によるアドレスバー入力の補完とも一致する。
+/// これを怠ると `X:` から `join` したパスが `X:name`（区切り無し）になり、一覧は正しく
+/// 表示されるのに、そこから取ったパスを使う操作がすべて失敗する（#958）。
+///
+/// `onedrive-root://` 等のクラウド疑似ルート（[`is_pseudo_root_path`]）は、そのまま
+/// components をたどると区切りが畳まれて `onedrive-root:` に壊れるため素通しする。
 pub fn normalize_path_buf(path: &Path) -> PathBuf {
+    if is_pseudo_root_path(path) {
+        return path.to_path_buf();
+    }
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
                 normalized.pop();
+            }
+            Component::Prefix(prefix) => {
+                normalized.push(component);
+                // ドライブレター（`X:`）はルート区切りを含まないため、ここで補う。
+                // 続く components に RootDir があっても push は冪等（`X:\` のまま）。
+                //
+                // 対象を `Prefix::Disk` に限るのは、区切りを省く `Path::join` の特例が
+                // ドライブレター固有だから。`\\?\C:` や `\\?\UNC\server\share` も
+                // components に `RootDir` を持たないが、`join` は区切りを入れるので
+                // 補完は不要（足すと verbatim パスの表記を変えてしまう）。
+                if matches!(prefix.kind(), Prefix::Disk(_)) {
+                    normalized.push(Component::RootDir);
+                }
             }
             _ => normalized.push(component),
         }
