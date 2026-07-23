@@ -30,8 +30,9 @@ pub trait DialogHandler: Sized {
     }
 
     /// Returns true if the dialog is modal. If false, the state pointer
-    /// in `GWLP_USERDATA` will be re-acquired and dropped automatically
-    /// during `WM_DESTROY`.
+    /// in `GWLP_USERDATA` will be re-acquired (`Rc::from_raw`) and dropped
+    /// automatically during `WM_DESTROY`, then `GWLP_USERDATA` is cleared to 0
+    /// so the following `WM_NCDESTROY` cannot touch the freed state.
     fn is_modal(&self) -> bool {
         true
     }
@@ -202,10 +203,18 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
                 let res = state.on_destroy(window);
                 let is_modal = state.is_modal();
                 drop(state);
+                // 所有権の扱いがモーダル／非モーダルで分かれる:
+                // - モーダル: 呼び出し側（run_modal_loop の外）が `Rc` を保持し続けるので、
+                //   ここでは解放しない。GWLP_USERDATA はそのまま生きたポインタを指す。
+                // - 非モーダル: このウィンドウが唯一の所有者なので、ここで `Rc::from_raw` して解放する。
+                //   解放後に GWLP_USERDATA を 0 クリアしないと、Win32 が続けて送る WM_NCDESTROY が
+                //   解放済みポインタを読んで try_borrow_mut() を呼ぶ UAF になる（null チェックは
+                //   ポインタ値が残っているため通過してしまう）。
                 if !is_modal {
                     unsafe {
                         let _ = Rc::from_raw(state_ptr as *mut std::cell::RefCell<T>);
                     }
+                    DialogHelper::clear_state_ptr(window);
                 }
                 return res;
             }
