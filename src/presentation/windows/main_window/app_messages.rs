@@ -94,9 +94,6 @@ struct ByoCredentialsSpec {
     secret_key: &'static str,
     /// `(client_id, client_secret)` から `AuthConfig` を生成する。
     make_config: fn(Option<String>, Option<String>) -> AuthConfig,
-    /// 資格情報変更時にステータスバー part3 をクリアするか。Google Drive のみ接続状態を
-    /// part3 に表示するため、その残存表示を消す（`handle_gd_logout` と挙動を一致させる）。
-    clears_status_part3: bool,
 }
 
 /// BYO 資格情報サービスの定義列（Google Drive → Box。[`on_settings_changed`] の反映順）。
@@ -110,14 +107,12 @@ fn byo_credentials_specs() -> [ByoCredentialsSpec; 2] {
             client_id_from_config: |c| c.google_drive.as_ref().and_then(|g| g.client_id.clone()),
             secret_key: SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
             make_config: AuthConfig::for_google_drive,
-            clears_status_part3: true,
         },
         ByoCredentialsSpec {
             service: ServiceType::Box,
             client_id_from_config: |c| c.box_storage.as_ref().and_then(|b| b.client_id.clone()),
             secret_key: SECRET_KEY_BOX_CLIENT_SECRET,
             make_config: AuthConfig::for_box,
-            clears_status_part3: false,
         },
     ]
 }
@@ -170,11 +165,6 @@ unsafe fn apply_byo_credentials(
                 service_refresh_timer_id(spec.service),
             )
         };
-        if spec.clears_status_part3
-            && let Some(sb) = &state.ui.ui_components.status_bar
-        {
-            sb.set_part_text(3, "");
-        }
         clear_service_fs(state, spec.service);
         StatusUiController::update_status_bar(state);
         log::info!(

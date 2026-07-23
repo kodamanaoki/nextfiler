@@ -69,9 +69,12 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         ILVN_COMMAND_TARGET_CHANGED => {
-            // 非アクティブペインの選択変化でも届くが、可否はアクティブペインだけを見て
-            // 決まるため（`command_context`）、そのまま再計算して構わない。
+            // 非アクティブペインの選択変化でも届くが、可否・選択サマリはアクティブペインだけを
+            // 見て決まるため（`command_context` / `update_status_info`）、そのまま再計算してよい。
             StatusUiController::update_command_states(state);
+            // 選択が変わったのでステータスバーの「M 個選択 (サイズ)」を追随させる（#680）。
+            // Part 0 のみ更新する軽量経路を使い、クラウドアイコンの認証問い合わせは走らせない。
+            StatusUiController::update_status_info(state);
             // 選択（フォーカス）が変わったので、表示中ならプレビューを追随させる（#795）。
             crate::presentation::windows::window_state::PreviewController::update_for_selection(
                 state, pane_index,

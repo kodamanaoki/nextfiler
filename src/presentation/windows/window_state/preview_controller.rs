@@ -13,6 +13,7 @@ use crate::application::preview::{MetaReason, PreviewRequest, PreviewResult};
 use crate::domain::FileType;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::utils::format_size;
 use crate::presentation::components::preview_host::{PreviewContent, PreviewDetails, PreviewHost};
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
@@ -419,18 +420,3 @@ impl PreviewController {
     }
 }
 
-/// バイト数を人間可読な文字列へ整形する（プレビューのメタ行用）。
-fn format_size(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} {}", UNITS[0])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}

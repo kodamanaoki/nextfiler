@@ -1,10 +1,144 @@
 use super::WindowState;
 use super::{state::FocusedPane, tree_controller::TreeController};
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toolbar::CommandContext;
+use crate::presentation::utils::{format_size, local_disk_query_path};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+/// ステータスバー Part 0 のセグメント間の区切り（#680）。ネイティブのくぼみ枠を持つ
+/// マルチパートではなく 1 パートへフラットに合成するため（#670 Fluent 方針）、視覚的な
+/// 間隔で区切る。
+const STATUS_SEGMENT_SEP: &str = "    ";
+
+/// ハイライト選択（`is_selected`）の要約（#680）。`..` を除く選択件数、ファイルのみのサイズ
+/// 合計、ファイルを 1 つ以上含むか。フォルダーはサイズに含めない（Explorer 準拠・再帰計算
+/// しない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SelectionSummary {
+    count: usize,
+    size: u64,
+    has_file: bool,
+}
+
+/// ステータスバー Part 0 に並べる情報セグメント（#680）。
+///
+/// 表示テキストへの変換は [`render_segment`] が `fl!` で行い、ここでは「どのセグメントを
+/// 出すか」だけを純粋に決める。`fl!` はローダー未初期化時に message-id をそのまま返すため、
+/// セグメントの取捨選択ロジックはこの型の上でテストする（合成後の文字列では検証できない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusSegment {
+    Items { visible: usize },
+    ItemsFiltered { visible: usize, total: usize },
+    Selection { count: usize, size: u64 },
+    SelectionSimple { count: usize },
+    Disk { free: u64, total: u64 },
+}
+
+/// 選択された `FileItem` 群から要約を作る（#680）。`..`（ParentDir）は件数にもサイズにも
+/// 含めない。サイズはファイルのみ合算（フォルダーは Explorer 同様に加算しない）。
+fn summarize_selection(selected: &[FileItem]) -> SelectionSummary {
+    let mut s = SelectionSummary::default();
+    for item in selected {
+        if item.file_type == FileType::ParentDir {
+            continue;
+        }
+        s.count += 1;
+        if !item.is_dir() {
+            s.size += item.size;
+            s.has_file = true;
+        }
+    }
+    s
+}
+
+/// Part 0 に出すセグメント列を決める（#680・純粋）。件数は常に先頭、選択は 1 件以上で追加、
+/// ディスクは取得できたときのみ追加する。
+fn build_status_segments(
+    visible: usize,
+    filtered: bool,
+    total: usize,
+    sel: SelectionSummary,
+    disk: Option<(u64, u64)>,
+) -> Vec<StatusSegment> {
+    let mut segments = vec![if filtered {
+        StatusSegment::ItemsFiltered { visible, total }
+    } else {
+        StatusSegment::Items { visible }
+    }];
+    if sel.count > 0 {
+        segments.push(if sel.has_file {
+            StatusSegment::Selection {
+                count: sel.count,
+                size: sel.size,
+            }
+        } else {
+            StatusSegment::SelectionSimple { count: sel.count }
+        });
+    }
+    if let Some((free, total)) = disk {
+        segments.push(StatusSegment::Disk { free, total });
+    }
+    segments
+}
+
+/// セグメント 1 個をローカライズ文字列へ変換する（#680）。
+fn render_segment(segment: &StatusSegment) -> String {
+    match *segment {
+        StatusSegment::Items { visible } => crate::fl!("status-items", count = visible),
+        StatusSegment::ItemsFiltered { visible, total } => {
+            crate::fl!("status-items-filtered", visible = visible, total = total)
+        }
+        StatusSegment::Selection { count, size } => {
+            crate::fl!("status-selection", count = count, size = format_size(size))
+        }
+        StatusSegment::SelectionSimple { count } => {
+            crate::fl!("status-selection-simple", count = count)
+        }
+        StatusSegment::Disk { free, total } => crate::fl!(
+            "status-disk",
+            free = format_size(free),
+            total = format_size(total)
+        ),
+    }
+}
+
+/// セグメント列を区切り付きで 1 本の文字列へ合成する（#680）。
+fn compose_status_text(segments: &[StatusSegment]) -> String {
+    segments
+        .iter()
+        .map(render_segment)
+        .collect::<Vec<_>>()
+        .join(STATUS_SEGMENT_SEP)
+}
+
+/// `GetDiskFreeSpaceExW` で `(空き, 総容量)` バイトを問い合わせる（#680）。取得失敗は `None`。
+/// 空きは呼び出し元に割り当て可能な量（クォータ反映）を使う。
+fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_to_caller = 0u64;
+    let mut total = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_to_caller),
+            Some(&mut total),
+            None,
+        )
+        .ok()?;
+    }
+    Some((free_to_caller, total))
+}
 
 pub struct StatusUiController;
 
@@ -132,52 +266,78 @@ impl StatusUiController {
     }
 
     pub fn update_status_bar(state: &mut WindowState) {
-        if let Some(pane) = state
-            .ui
-            .pane_manager
-            .panes
-            .get(state.ui.pane_manager.active_pane_index)
-            && let Some(sb) = &state.ui.ui_components.status_bar
-        {
-            // Part 0: Item count or processing status
-            if state.ui.processing_tasks_count > 0 {
-                let text = crate::fl!("status-processing", count = state.ui.processing_tasks_count);
-                sb.set_text(&text);
-            } else {
-                // 単一ソース化 (#625): 件数はモデルから数える（`..` を除く）。
-                let mut count = 0usize;
-                let mut filtered = false;
-                let mut total = 0usize;
-                if let Some(lv) = &pane.active_tab().list_view {
-                    lv.for_each_item(&mut |_i, _id, item| {
-                        if item.file_type != crate::domain::file_system::FileType::ParentDir {
-                            count += 1;
-                        }
-                    });
-                    // 即時フィルタ有効時は「N / M 件」を出す（#642）。N=可視, M=全件（`..` 除く）。
-                    filtered = lv.filter_active();
-                    total = lv.total_item_count();
-                }
-                let text = if filtered {
-                    crate::fl!("status-items-filtered", visible = count, total = total)
-                } else {
-                    crate::fl!("status-items", count = count)
-                };
-                sb.set_text(&text);
-            }
-        }
+        // Part 0: 件数 / 選択 / ディスク空き容量（または処理中）。
+        StatusUiController::update_status_info(state);
 
         // Part 1: クラウドサービス接続アイコン（オーナードロー）
         if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
             icons.update_state(&state.services);
         }
 
-        // Part 2: コマンドバーのボタン可否（#677）。ナビゲーション・ファイル操作の完了など、
+        // コマンドバーのボタン可否（#677）。ナビゲーション・ファイル操作の完了など、
         // 状態が動いた後の再描画点は事実上ここへ集まっているため、可否もここで追随させる。
         // 選択の変化とツリーへのフォーカス移動だけはこの経路を通らないので、リストから
         // `ILVN_COMMAND_TARGET_CHANGED`、ツリーから `ILVN_GOT_FOCUS` を受けた側でも
         // `update_command_states` を直接呼ぶ。
         StatusUiController::update_command_states(state);
+    }
+
+    /// ステータスバー Part 0（件数 / 選択 / ディスク空き容量）だけを更新する（#680）。
+    ///
+    /// クラウドアイコン（Part 1）の更新は認証状態の問い合わせ（I/O を伴い得る）を含むため、
+    /// 選択が変わるたびに走らせたくない。選択変更（`ILVN_COMMAND_TARGET_CHANGED`）からは
+    /// この軽量経路だけを呼び、フル更新 [`Self::update_status_bar`] は使わない。
+    ///
+    /// 処理中（バックグラウンドジョブ）は件数より優先して表示する（従来挙動）。検索・ネット
+    /// ワーク系の一時メッセージも Part 0 を直接書くため、それらは次にここが走るまで残る。
+    pub fn update_status_info(state: &WindowState) {
+        let Some(pane) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+        else {
+            return;
+        };
+        let Some(sb) = &state.ui.ui_components.status_bar else {
+            return;
+        };
+
+        if state.ui.processing_tasks_count > 0 {
+            let text = crate::fl!("status-processing", count = state.ui.processing_tasks_count);
+            sb.set_text(&text);
+            return;
+        }
+
+        // 単一ソース化 (#625): 件数はモデルから数える（`..` を除く）。
+        let mut visible = 0usize;
+        let mut filtered = false;
+        let mut total = 0usize;
+        let mut selected: Vec<FileItem> = Vec::new();
+        if let Some(lv) = &pane.active_tab().list_view {
+            lv.for_each_item(&mut |_i, _id, item| {
+                if item.file_type != FileType::ParentDir {
+                    visible += 1;
+                }
+            });
+            // 即時フィルタ有効時は「N / M 件」を出す（#642）。N=可視, M=全件（`..` 除く）。
+            filtered = lv.filter_active();
+            total = lv.total_item_count();
+            // ハイライト選択（`is_selected`）の件数とサイズ。表示 index から `FileItem` を引く。
+            for idx in lv.get_selected_item_indices() {
+                if let Some(item) = lv.item_at(idx as usize) {
+                    selected.push(item);
+                }
+            }
+        }
+        let sel = summarize_selection(&selected);
+
+        // ディスク空き容量はローカルドライブ配下のときだけ。UNC/クラウド/疑似 FS では出さない。
+        let disk =
+            local_disk_query_path(pane.get_current_path()).and_then(|p| disk_free_total(&p));
+
+        let segments = build_status_segments(visible, filtered, total, sel, disk);
+        sb.set_text(&compose_status_text(&segments));
     }
 
     /// アクティブペインの状態からコマンドバーのボタン可否を更新する（#677）。
@@ -630,5 +790,106 @@ mod tests {
             Some("C:\\".to_string()),
             "the drive bar sync sits behind the same guard, so it stays put too"
         );
+    }
+
+    // ─── ステータスバー情報セグメント（#680） ───────────────────────────────────
+
+    fn file_item(name: &str, size: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    fn folder_item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn parent_item() -> FileItem {
+        FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// サイズはファイルのみ合算し、フォルダーは件数には入るがサイズには効かないこと。
+    #[test]
+    fn summarize_selection_sums_files_only() {
+        let sel = summarize_selection(&[file_item("a.txt", 100), folder_item("dir"), file_item("b.bin", 924)]);
+        assert_eq!(sel.count, 3, "folders are counted in the selection total");
+        assert_eq!(sel.size, 1024, "only file sizes are summed; folders add nothing");
+        assert!(sel.has_file);
+    }
+
+    /// フォルダーだけの選択は `has_file=false`（サイズを出さない側へ倒す）。
+    #[test]
+    fn summarize_selection_folders_only_reports_no_file() {
+        let sel = summarize_selection(&[folder_item("a"), folder_item("b")]);
+        assert_eq!(sel.count, 2);
+        assert_eq!(sel.size, 0);
+        assert!(!sel.has_file);
+    }
+
+    /// `..`（ParentDir）は件数にもサイズにも含めない。
+    #[test]
+    fn summarize_selection_excludes_parent_dir() {
+        let sel = summarize_selection(&[parent_item(), file_item("a.txt", 10)]);
+        assert_eq!(sel.count, 1);
+        assert_eq!(sel.size, 10);
+    }
+
+    /// 非選択・非フィルタ・非ディスクなら件数セグメントのみ。
+    #[test]
+    fn build_segments_items_only_when_nothing_else() {
+        let segs = build_status_segments(5, false, 5, SelectionSummary::default(), None);
+        assert_eq!(segs, vec![StatusSegment::Items { visible: 5 }]);
+    }
+
+    /// フィルタ中は件数セグメントが「N / M」になる。
+    #[test]
+    fn build_segments_uses_filtered_count() {
+        let segs = build_status_segments(2, true, 5, SelectionSummary::default(), None);
+        assert_eq!(segs[0], StatusSegment::ItemsFiltered { visible: 2, total: 5 });
+    }
+
+    /// ファイルを含む選択はサイズ付きセグメントを追加する。
+    #[test]
+    fn build_segments_adds_selection_with_size() {
+        let sel = SelectionSummary { count: 2, size: 2048, has_file: true };
+        let segs = build_status_segments(5, false, 5, sel, None);
+        assert_eq!(segs[1], StatusSegment::Selection { count: 2, size: 2048 });
+    }
+
+    /// フォルダーのみの選択はサイズ無しセグメントを追加する。
+    #[test]
+    fn build_segments_adds_simple_selection_for_folders_only() {
+        let sel = SelectionSummary { count: 3, size: 0, has_file: false };
+        let segs = build_status_segments(5, false, 5, sel, None);
+        assert_eq!(segs[1], StatusSegment::SelectionSimple { count: 3 });
+    }
+
+    /// ディスク容量は取得できたときだけ末尾に付き、None なら出ない（非対応FSで非表示）。
+    #[test]
+    fn build_segments_disk_only_when_available() {
+        let with = build_status_segments(5, false, 5, SelectionSummary::default(), Some((100, 200)));
+        assert_eq!(with.last(), Some(&StatusSegment::Disk { free: 100, total: 200 }));
+
+        let without = build_status_segments(5, false, 5, SelectionSummary::default(), None);
+        assert!(!without.iter().any(|s| matches!(s, StatusSegment::Disk { .. })));
     }
 }
