@@ -582,7 +582,7 @@ login-confirm-message = You are not logged in to { $service }. Would you like to
 # SharePoint site registration dialog
 sharepoint-site-dialog-title = Add SharePoint Site
 sharepoint-site-url-label = Site URL:
-sharepoint-site-name-label = Display Name (optional):
+sharepoint-site-name-label = Name (optional):
 sharepoint-site-dialog-error-empty-url = Please enter the SharePoint site URL.
 
 # Cloud connections management dialog
