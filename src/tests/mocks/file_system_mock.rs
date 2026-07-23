@@ -33,6 +33,9 @@ pub struct MockFileSystem {
     pub flat_id_children: Arc<Mutex<HashMap<PathBuf, Vec<String>>>>,
     /// `requires_create_before_write()` の戻り値。フラットID系模擬では `true`。
     pub requires_create: bool,
+    /// `list_drives()` が返すドライブ一覧。既定は本番ローカル FS と同じ**末尾 `\` 付き**の
+    /// 1 台構成（`"C:\"`）。複数台やホットプラグ後の一覧は `with_drives` で差し替える。
+    pub drives: Arc<Mutex<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,7 +95,15 @@ impl MockFileSystem {
             shell_actionable: false,
             flat_id_children: Arc::new(Mutex::new(HashMap::new())),
             requires_create: false,
+            drives: Arc::new(Mutex::new(vec!["C:\\".to_string()])),
         }
+    }
+
+    /// `list_drives()` が返す一覧を差し替える。値は供給元の実装（`LocalFileSystem`）に
+    /// 合わせて `"C:\"` 形式で渡すこと（#972 はこの末尾 `\` の不一致で起きた）。
+    pub fn with_drives(self, drives: Vec<&str>) -> Self {
+        *self.drives.lock().unwrap() = drives.into_iter().map(String::from).collect();
+        self
     }
 
     /// `as_shell_actionable()` が `Some` を返す（ローカル FS 相当）モックにする。
@@ -208,7 +219,7 @@ impl FileSystem for MockFileSystem {
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown("Mock error: list_drives".to_string()));
         }
-        Ok(vec!["C:\\".to_string()])
+        Ok(self.drives.lock().unwrap().clone())
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
