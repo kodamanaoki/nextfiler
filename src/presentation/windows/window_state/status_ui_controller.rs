@@ -333,8 +333,7 @@ impl StatusUiController {
         let sel = summarize_selection(&selected);
 
         // ディスク空き容量はローカルドライブ配下のときだけ。UNC/クラウド/疑似 FS では出さない。
-        let disk =
-            local_disk_query_path(pane.get_current_path()).and_then(|p| disk_free_total(&p));
+        let disk = local_disk_query_path(pane.get_current_path()).and_then(|p| disk_free_total(&p));
 
         let segments = build_status_segments(visible, filtered, total, sel, disk);
         sb.set_text(&compose_status_text(&segments));
@@ -830,9 +829,16 @@ mod tests {
     /// サイズはファイルのみ合算し、フォルダーは件数には入るがサイズには効かないこと。
     #[test]
     fn summarize_selection_sums_files_only() {
-        let sel = summarize_selection(&[file_item("a.txt", 100), folder_item("dir"), file_item("b.bin", 924)]);
+        let sel = summarize_selection(&[
+            file_item("a.txt", 100),
+            folder_item("dir"),
+            file_item("b.bin", 924),
+        ]);
         assert_eq!(sel.count, 3, "folders are counted in the selection total");
-        assert_eq!(sel.size, 1024, "only file sizes are summed; folders add nothing");
+        assert_eq!(
+            sel.size, 1024,
+            "only file sizes are summed; folders add nothing"
+        );
         assert!(sel.has_file);
     }
 
@@ -864,21 +870,41 @@ mod tests {
     #[test]
     fn build_segments_uses_filtered_count() {
         let segs = build_status_segments(2, true, 5, SelectionSummary::default(), None);
-        assert_eq!(segs[0], StatusSegment::ItemsFiltered { visible: 2, total: 5 });
+        assert_eq!(
+            segs[0],
+            StatusSegment::ItemsFiltered {
+                visible: 2,
+                total: 5
+            }
+        );
     }
 
     /// ファイルを含む選択はサイズ付きセグメントを追加する。
     #[test]
     fn build_segments_adds_selection_with_size() {
-        let sel = SelectionSummary { count: 2, size: 2048, has_file: true };
+        let sel = SelectionSummary {
+            count: 2,
+            size: 2048,
+            has_file: true,
+        };
         let segs = build_status_segments(5, false, 5, sel, None);
-        assert_eq!(segs[1], StatusSegment::Selection { count: 2, size: 2048 });
+        assert_eq!(
+            segs[1],
+            StatusSegment::Selection {
+                count: 2,
+                size: 2048
+            }
+        );
     }
 
     /// フォルダーのみの選択はサイズ無しセグメントを追加する。
     #[test]
     fn build_segments_adds_simple_selection_for_folders_only() {
-        let sel = SelectionSummary { count: 3, size: 0, has_file: false };
+        let sel = SelectionSummary {
+            count: 3,
+            size: 0,
+            has_file: false,
+        };
         let segs = build_status_segments(5, false, 5, sel, None);
         assert_eq!(segs[1], StatusSegment::SelectionSimple { count: 3 });
     }
@@ -886,10 +912,21 @@ mod tests {
     /// ディスク容量は取得できたときだけ末尾に付き、None なら出ない（非対応FSで非表示）。
     #[test]
     fn build_segments_disk_only_when_available() {
-        let with = build_status_segments(5, false, 5, SelectionSummary::default(), Some((100, 200)));
-        assert_eq!(with.last(), Some(&StatusSegment::Disk { free: 100, total: 200 }));
+        let with =
+            build_status_segments(5, false, 5, SelectionSummary::default(), Some((100, 200)));
+        assert_eq!(
+            with.last(),
+            Some(&StatusSegment::Disk {
+                free: 100,
+                total: 200
+            })
+        );
 
         let without = build_status_segments(5, false, 5, SelectionSummary::default(), None);
-        assert!(!without.iter().any(|s| matches!(s, StatusSegment::Disk { .. })));
+        assert!(
+            !without
+                .iter()
+                .any(|s| matches!(s, StatusSegment::Disk { .. }))
+        );
     }
 }

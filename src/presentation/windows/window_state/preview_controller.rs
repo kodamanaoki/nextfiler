@@ -13,8 +13,8 @@ use crate::application::preview::{MetaReason, PreviewRequest, PreviewResult};
 use crate::domain::FileType;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::utils::format_size;
 use crate::presentation::components::preview_host::{PreviewContent, PreviewDetails, PreviewHost};
+use crate::presentation::utils::format_size;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 
@@ -419,4 +419,3 @@ impl PreviewController {
         }
     }
 }
-
