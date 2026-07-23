@@ -13,6 +13,15 @@ use std::time::Duration;
 ///
 /// 平文のため TLS / TOFU は絡まない（`trusted_certs` は使われない）。
 pub(crate) fn mock_client(server: &mockito::Server) -> WebDavClient {
+    mock_client_with_password(server, Some("secret"))
+}
+
+/// 資格情報を持たない（匿名）クライアント。`Authorization` を一切送らない経路の検証用。
+pub(crate) fn anonymous_mock_client(server: &mockito::Server) -> WebDavClient {
+    mock_client_with_password(server, None)
+}
+
+fn mock_client_with_password(server: &mockito::Server, password: Option<&str>) -> WebDavClient {
     let dir = tempfile::tempdir().expect("tempdir");
     let host_with_port = server.host_with_port();
     let (host, port) = host_with_port
@@ -23,7 +32,7 @@ pub(crate) fn mock_client(server: &mockito::Server) -> WebDavClient {
         port.parse().expect("port is numeric"),
         false,
         "alice",
-        Some("secret"),
+        password,
         Arc::new(TrustedCertsStore::with_path(
             dir.path().join("trusted_certs.json"),
         )),

@@ -20,7 +20,8 @@
 //! # モジュール構成
 //!
 //! - [`client`] — reqwest 上の薄い WebDAV クライアント（PROPFIND / GET / PUT / MKCOL /
-//!   DELETE / COPY / MOVE、Basic 認証、`davs://` の証明書 TOFU）。
+//!   DELETE / COPY / MOVE、Basic / Digest 認証、`davs://` の証明書 TOFU）。
+//! - [`digest`] — Digest 認証（RFC 7616）のチャレンジ解析とレスポンス算出（HTTP 非依存）。
 //! - [`propfind`] — マルチステータス XML の解析（HTTP 非依存・単体テスト可）。
 //! - [`transfer`] — 同期 `Read`/`Write` と非同期 HTTP を橋渡しする転送ストリーム。
 //! - [`error`] — HTTP ステータス／reqwest エラーの [`AppError`](crate::domain::error::AppError) 写像。
@@ -33,6 +34,7 @@
 //! [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
 
 pub mod client;
+pub mod digest;
 pub mod error;
 pub mod filesystem;
 pub mod propfind;

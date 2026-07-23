@@ -221,12 +221,12 @@ HTTP 接続の再利用は reqwest の内部プールが担うため、接続プ
 | 要素 | 実装 |
 |------|----------|
 | クレート | 既存の `reqwest`（rustls）+ `quick-xml`（PROPFIND 解析）。WebDAV 高水準クレートは使わない（証明書 TOFU 用のカスタム `ClientConfig` 適用とストリーミング制御の自由度を優先） |
-| 接続単位 | `WebDavClient`（オリジン + Basic 認証ヘッダー）。エンドポイント同一性は **(scheme, host, port)**（`webdav://` と `davs://` は別） |
-| 認証 | Basic のみ（`Credential::UsernamePassword`）。資格情報なしなら `Authorization` を送らない（匿名）。**Digest は初回スコープ外**（既定の `davs://` は TLS 上のため Basic で保護される） |
+| 接続単位 | `WebDavClient`（オリジン + 資格情報 + 学習済み Digest チャレンジ）。エンドポイント同一性は **(scheme, host, port)**（`webdav://` と `davs://` は別） |
+| 認証 | Basic / Digest（`Credential::UsernamePassword`）。資格情報なしなら `Authorization` を送らない（匿名）。**方式はサーバーの提示に従って自動選択**する: まず Basic で送り、`401` + `WWW-Authenticate: Digest` を受けたらチャレンジを学習して 1 回だけ再送する（#961）。Digest は MD5 / SHA-256 / SHA-512-256 と各 `-sess`、`qop=auth` と qop 無し（RFC 2069）に対応。`auth-int` はストリーミング `PUT` のボディハッシュを払えないため採用しない |
 | TLS | `davs://` はサーバー証明書を**指紋 TOFU**（`infrastructure::cert_tofu`、FTPS と共用）で検証。`use_preconfigured_tls` で rustls の `ClientConfig` を差し込む |
 | `list_directory` / `get_item` | `PROPFIND`（Depth:1 / Depth:0）。名前空間接頭辞は無視しローカル名で判定、**2xx の propstat のプロパティだけ**採用（404 側の空値で潰さない）。表示名は `displayname` ではなく href から導く（パスの一貫性を優先） |
-| `open_read` | `GET` を共通の `spawn_streaming_download`（クラウドと同じヘルパー）でストリーミング |
-| `open_write` | `PUT`。素の WebDAV にチャンクアップロードセッションは無い（Nextcloud 固有拡張はスコープ外）ため 1 回の `PUT` で送るが、有界チャンネル + `Body::wrap_stream` で**全体をメモリに載せない**。`size_hint` 既知なら `Content-Length` を明示（chunked 非対応サーバー対策）。`flush` でサーバー応答を検査（FTP のライターと同じ契約） |
+| `open_read` | `GET` を共通の `spawn_streaming_download`（クラウドと同じヘルパー）でストリーミング。ストリーミングは 401 を受けても再送できないため、転送前に `OPTIONS` で認証を整える（Digest 利用時は nonce の取り直し、まだ一度も認証を通せていないときは方式の確定。Basic で通ると分かっているサーバーと匿名では往復ゼロ） |
+| `open_write` | `PUT`。素の WebDAV にチャンクアップロードセッションは無い（Nextcloud 固有拡張はスコープ外）ため 1 回の `PUT` で送るが、有界チャンネル + `Body::wrap_stream` で**全体をメモリに載せない**。`size_hint` 既知なら `Content-Length` を明示（chunked 非対応サーバー対策）。`flush` でサーバー応答を検査（FTP のライターと同じ契約）。`open_read` と同じく転送前に認証を整える |
 | `create_dir` / `create_file` / `rename` | `MKCOL` / 空ボディの `PUT` / `MOVE`（同一ディレクトリ内） |
 | `delete_one` | `DELETE`。コレクションは RFC 4918 §9.6 によりサーバー側で再帰削除される |
 | `copy_one` / native | **`COPY` / `MOVE` の双方をサーバーサイドで実装**し `supports_native_transfer = true` で opt-in。同一サーバー内のコピー・移動が download+upload なしに完結する（FTP が `false` だった点と対照的） |
