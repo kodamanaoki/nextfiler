@@ -224,6 +224,23 @@ impl WritableFileSystem for LocalFileSystem {
         crud::update_timestamps(path, created, modified, accessed, owner)
     }
 
+    fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
+        // ローカル FS は SetFileTime で作成/更新/アクセスの 3 種すべて設定できる（#939）。
+        crate::domain::file_system::TimestampSupport::All
+    }
+
+    fn supports_attribute_change(&self) -> bool {
+        // ローカル FS のみ SetFileAttributes で属性を変更できる（#939）。
+        true
+    }
+
+    fn read_timestamps(
+        &self,
+        path: &Path,
+    ) -> Result<crate::domain::file_system::FileTimestamps, AppError> {
+        crud::read_timestamps(path)
+    }
+
     fn open_write(
         &self,
         path: &Path,

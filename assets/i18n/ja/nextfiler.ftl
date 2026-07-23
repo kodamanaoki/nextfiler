@@ -11,6 +11,8 @@ toast-pinned-removed = ピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-compress-unsupported = この場所は圧縮に対応していません
 toast-extract-unsupported = この場所は展開に対応していません
+toast-attr-unsupported = この場所は属性変更に対応していません
+toast-timestamp-unsupported = この場所はタイムスタンプ変更に対応していません
 toast-undo-nothing = これ以上取り消す操作はありません
 toast-redo-nothing = これ以上やり直す操作はありません
 toast-undo-not-reversible = 直前の操作は取り消せません
@@ -164,6 +166,10 @@ common-cancel = キャンセル
 common-close = 閉じる
 
 dialog-timestamp-title = タイムスタンプ変更
+dialog-timestamp-created = 作成日時を変更
+dialog-timestamp-modified = 更新日時を変更
+dialog-timestamp-accessed = アクセス日時を変更
+dialog-attr-target-multiple = {$count} 個の項目
 
 dialog-registered-folders-title = 登録フォルダー
 dialog-registered-folders-btn-go = 移動
@@ -188,6 +194,7 @@ op-extract-title = 展開
 op-restore-title = 復元
 op-create-file = ファイル作成
 op-change-attributes = 属性変更
+op-update-timestamps = タイムスタンプ変更
 
 error-io = 入出力エラーが発生しました: {$message}
 error-io-title = 入出力エラー

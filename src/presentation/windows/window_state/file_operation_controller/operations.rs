@@ -30,7 +30,10 @@ impl FileOperationController {
     /// `with_job_manager` に加えて、可逆操作の場合は Undo 履歴へ前向きレコードを登録する版（#541）。
     /// `record` が `Some` のとき、採番された `JobId` に `Forward` 文脈で紐付け、完了成功で
     /// `undo_stack` へ昇格させる。
-    pub(super) fn with_job_manager_recorded<F>(
+    ///
+    /// 属性/タイムスタンプ一括変更（#939）も同じ Forward 経路で登録するため、`window_state`
+    /// 配下の他コントローラ（`FilePropertiesController`）からも呼べるよう可視性を広げている。
+    pub(in crate::presentation::windows::window_state) fn with_job_manager_recorded<F>(
         state: &mut WindowState,
         record: Option<OperationRecord>,
         f: F,

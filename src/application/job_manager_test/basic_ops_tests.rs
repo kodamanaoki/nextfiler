@@ -329,7 +329,7 @@ fn test_request_change_attributes() {
 
     let target = PathBuf::from("C:\\test\\file.txt");
     let attrs = 123;
-    service.request_change_attributes(target.clone(), attrs, fs.clone());
+    service.request_change_attributes(vec![(target.clone(), attrs)], fs.clone());
 
     thread::sleep(Duration::from_millis(100));
 

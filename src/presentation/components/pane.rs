@@ -117,6 +117,31 @@ impl Pane {
             .collect()
     }
 
+    /// 選択中アイテムの完全な [`FileItem`] を返す（#939）。属性・更新日時を含むため、属性/
+    /// タイムスタンプ一括変更の対象収集と旧値捕捉に使う。選択が無いときはフォーカス行 1 件へ
+    /// フォールバックする（`get_selected_items` と同じ規則）。
+    pub fn get_selected_file_items(&self) -> Vec<crate::domain::FileItem> {
+        let mut items = Vec::new();
+        let tab = self.active_tab();
+        if let Some(lv) = &tab.list_view {
+            let count = lv.get_item_count();
+            for i in 0..count {
+                if lv.is_selected(i)
+                    && let Some(item) = lv.item_at(i as usize)
+                {
+                    items.push(item);
+                }
+            }
+            if items.is_empty()
+                && let Some(index) = lv.get_focused_item_index()
+                && let Some(item) = lv.item_at(index as usize)
+            {
+                items.push(item);
+            }
+        }
+        items
+    }
+
     pub fn get_focused_index(&self) -> Option<i32> {
         self.active_tab()
             .list_view

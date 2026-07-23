@@ -1,6 +1,6 @@
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::ProgressInfo;
+use crate::domain::file_system::{FileTimestamps, ProgressInfo};
 use crate::domain::job_ui::{
     ConflictResolution, ConflictResolver, JobUiDelegate, NoopJobUiDelegate,
 };
@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
-use std::time::SystemTime;
 
 use crate::infrastructure::com_scope::ComScope;
 
@@ -541,17 +540,18 @@ impl JobManager {
         Some(self.submit(Box::new(BatchRenameJob { plan, fs })))
     }
 
+    /// 複数対象の属性を一括変更する（#939）。`entries` は各 `(パス, 設定する完全な属性値)`。
+    /// 付与/解除のマスク計算は呼び出し側（UI スレッド、旧属性が既知）で済ませておく。空なら
+    /// ジョブを起こさず `None`。
     pub fn request_change_attributes(
         &self,
-        target: PathBuf,
-        attributes: u32,
+        entries: Vec<(PathBuf, u32)>,
         fs: Arc<dyn FileSystem>,
     ) -> Option<JobId> {
-        Some(self.submit(Box::new(ChangeAttributesJob {
-            target,
-            attributes,
-            fs,
-        })))
+        if entries.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(ChangeAttributesJob { entries, fs })))
     }
 
     pub fn request_delete_items(
@@ -681,20 +681,20 @@ impl JobManager {
         })))
     }
 
+    /// 複数対象のタイムスタンプを一括変更する（#939）。`entries` は各 `(パス, 設定する日時)`。
+    /// 各 `FileTimestamps` は `Some` の種別のみ設定し `None` は据え置く。空ならジョブを起こさず
+    /// `None`。
     pub fn request_update_timestamps(
         &self,
-        path: PathBuf,
-        created: Option<SystemTime>,
-        modified: Option<SystemTime>,
-        accessed: Option<SystemTime>,
+        entries: Vec<(PathBuf, FileTimestamps)>,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
+        if entries.is_empty() {
+            return None;
+        }
         Some(self.submit(Box::new(UpdateTimestampsJob {
-            path,
-            created,
-            modified,
-            accessed,
+            entries,
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))

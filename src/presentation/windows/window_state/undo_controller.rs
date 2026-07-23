@@ -16,7 +16,7 @@ use crate::application::batch_rename::BatchRenameUndo;
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
-use crate::domain::file_system::is_same_filesystem;
+use crate::domain::file_system::{FileTimestamps, is_same_filesystem};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::StatusUiController;
@@ -35,6 +35,24 @@ pub enum CreateKind {
     File { parent: PathBuf },
     /// `duplicate_item(source, dest_dir, name)` で再生成。
     Duplicate { source: PathBuf, dest_dir: PathBuf },
+}
+
+/// 属性一括変更（#939）の 1 項目。旧値 = Undo、新値 = Redo に使う。いずれも「設定する完全な
+/// 属性 u32」で、ジョブは絶対値を書くだけ。
+#[derive(Clone)]
+pub struct AttrChangeItem {
+    pub path: PathBuf,
+    pub old_attributes: u32,
+    pub new_attributes: u32,
+}
+
+/// タイムスタンプ一括変更（#939）の 1 項目。`new` は変更する種別のみ `Some`、`old` は同じ種別の
+/// 変更前の値を `Some` で保持する。変更しなかった種別は両者とも `None`（ジョブが据え置く）。
+#[derive(Clone)]
+pub struct TimestampChangeItem {
+    pub path: PathBuf,
+    pub old: FileTimestamps,
+    pub new: FileTimestamps,
 }
 
 /// すべてのファイル操作を記録する統一履歴レコード。
@@ -104,6 +122,19 @@ pub enum OperationRecord {
         fs: Arc<dyn FileSystem>,
         undo: BatchRenameUndo,
     },
+    /// 属性一括変更（#939）。**1 ダイアログ適用 = 1 操作**。Undo = 各項目を `old_attributes` へ、
+    /// Redo = `new_attributes` へ絶対値設定する。属性ビットを持つのはローカル FS のみ。逆適用は
+    /// 削除を伴わない絶対値設定なので、部分失敗しても未変更項目への再設定は無害（冪等的）。
+    SetAttributes {
+        fs: Arc<dyn FileSystem>,
+        items: Vec<AttrChangeItem>,
+    },
+    /// タイムスタンプ一括変更（#939）。**1 ダイアログ適用 = 1 操作**。Undo = 各項目を `old`
+    /// （変更した種別の旧値）へ、Redo = `new` へ設定する。変更しなかった種別は据え置く。
+    UpdateTimestamps {
+        fs: Arc<dyn FileSystem>,
+        items: Vec<TimestampChangeItem>,
+    },
     /// 記録のみ（現状 Undo 不可）。種別は `op_type` で保持し将来の reverse 実装で拡張する。
     Opaque { op_type: usize },
 }
@@ -133,6 +164,10 @@ impl OperationRecord {
             } => !trash_paths.is_empty() && fs.as_shell_actionable().is_some(),
             // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
             OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
+            // 属性/タイムスタンプ一括変更（#939）は旧値を絶対値で書き戻すだけで削除を伴わない
+            // （ごみ箱能力は不要）。対象が 1 件でもあれば可逆。
+            OperationRecord::SetAttributes { items, .. } => !items.is_empty(),
+            OperationRecord::UpdateTimestamps { items, .. } => !items.is_empty(),
             OperationRecord::Opaque { .. } => false,
         }
     }
@@ -328,6 +363,13 @@ fn target_paths(
             fs,
             undo.entries.iter().map(|e| e.old_path.clone()).collect(),
         )),
+        // 属性/タイムスタンプ一括変更（#939）: Undo/Redo とも各項目のパスがその場に在ることが条件。
+        (OperationRecord::SetAttributes { fs, items }, _) => {
+            Some((fs, items.iter().map(|i| i.path.clone()).collect()))
+        }
+        (OperationRecord::UpdateTimestamps { fs, items }, _) => {
+            Some((fs, items.iter().map(|i| i.path.clone()).collect()))
+        }
         (OperationRecord::Opaque { .. }, _) => None,
     }
 }
@@ -703,18 +745,14 @@ impl UndoController {
             .insert(job_id, JobHistoryContext::ForwardBatchRename(pending));
     }
 
-    /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate は
-    /// pending 経由で記録されるためここには含めない）。
+    /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate と、
+    /// #939 の属性/タイムスタンプ一括変更は pending 経由で実レコードを記録するためここには
+    /// 含めない）。
     fn is_recordable_mutation(op_type: usize) -> bool {
         use crate::application::job_manager::file_op as op;
         matches!(
             op_type,
-            op::COPY_ITEMS
-                | op::MOVE_ITEMS
-                | op::COMPRESS_ITEMS
-                | op::EXTRACT_ITEMS
-                | op::CHANGE_ATTRIBUTES
-                | op::UPDATE_TIMESTAMPS
+            op::COPY_ITEMS | op::MOVE_ITEMS | op::COMPRESS_ITEMS | op::EXTRACT_ITEMS
         )
     }
 
@@ -847,6 +885,19 @@ impl UndoController {
             OperationRecord::BatchRename { fs, undo } => {
                 jm.request_batch_rename(undo.to_undo_plan(), fs.clone())
             }
+            // 属性一括変更の Undo: 各項目を旧属性へ絶対値設定する（#939）。
+            OperationRecord::SetAttributes { fs, items } => {
+                let entries = items
+                    .iter()
+                    .map(|i| (i.path.clone(), i.old_attributes))
+                    .collect();
+                jm.request_change_attributes(entries, fs.clone())
+            }
+            // タイムスタンプ一括変更の Undo: 各項目を旧日時（変更した種別のみ）へ戻す（#939）。
+            OperationRecord::UpdateTimestamps { fs, items } => {
+                let entries = items.iter().map(|i| (i.path.clone(), i.old)).collect();
+                jm.request_update_timestamps(entries, fs.clone(), hwnd)
+            }
             OperationRecord::Opaque { .. } => None,
         });
         Self::finish_submit(
@@ -931,6 +982,19 @@ impl UndoController {
             // 一括リネームの Redo: 前向きのプラン（old_path → new_name）を再適用する（#935）。
             OperationRecord::BatchRename { fs, undo } => {
                 jm.request_batch_rename(undo.to_redo_plan(), fs.clone())
+            }
+            // 属性一括変更の Redo: 各項目を新属性へ絶対値設定する（#939）。
+            OperationRecord::SetAttributes { fs, items } => {
+                let entries = items
+                    .iter()
+                    .map(|i| (i.path.clone(), i.new_attributes))
+                    .collect();
+                jm.request_change_attributes(entries, fs.clone())
+            }
+            // タイムスタンプ一括変更の Redo: 各項目を新日時（変更した種別のみ）へ設定する（#939）。
+            OperationRecord::UpdateTimestamps { fs, items } => {
+                let entries = items.iter().map(|i| (i.path.clone(), i.new)).collect();
+                jm.request_update_timestamps(entries, fs.clone(), hwnd)
             }
             OperationRecord::Opaque { .. } => None,
         });

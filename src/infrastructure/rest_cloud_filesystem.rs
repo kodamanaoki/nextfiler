@@ -171,6 +171,13 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         Ok(())
     }
 
+    /// タイムスタンプ変更の対応範囲（#939）。既定は [`TimestampSupport::None`]（非対応）。
+    /// Google Drive は `update_modified_time` の PATCH に対応するため `ModifiedOnly` を返す。
+    /// 一括タイムスタンプ変更ダイアログの日時フィールド活性制御に使う。
+    fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
+        crate::domain::file_system::TimestampSupport::None
+    }
+
     /// 上書き対象の実 id 解決（既定 `Ok(None)`）。フラット id 系（Box / GD）が
     /// `fs` の一覧 API を使って override する。
     fn resolve_existing(
@@ -517,6 +524,11 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
 
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         self.provider.set_attributes(path, attributes)
+    }
+
+    fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
+        // provider 固有（GD=ModifiedOnly、その他=None, #939）。
+        self.provider.timestamp_change_support()
     }
 
     fn open_write(
