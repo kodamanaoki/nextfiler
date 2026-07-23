@@ -56,7 +56,10 @@ impl DigestAlgorithm {
 
     /// HA1 に nonce / cnonce を混ぜる `-sess` 派生か。
     fn is_sess(self) -> bool {
-        matches!(self, Self::Md5Sess | Self::Sha256Sess | Self::Sha512_256Sess)
+        matches!(
+            self,
+            Self::Md5Sess | Self::Sha256Sess | Self::Sha512_256Sess
+        )
     }
 
     /// 強度の序列。サーバーが複数のチャレンジを並べたときに強いものを選ぶ。
@@ -124,7 +127,10 @@ impl DigestChallenge {
 
         let nc_hex = format!("{nc:08x}");
         let response = if self.qop_auth {
-            alg.hash(&format!("{ha1}:{}:{nc_hex}:{cnonce}:auth:{ha2}", self.nonce))
+            alg.hash(&format!(
+                "{ha1}:{}:{nc_hex}:{cnonce}:auth:{ha2}",
+                self.nonce
+            ))
         } else {
             alg.hash(&format!("{ha1}:{}:{ha2}", self.nonce))
         };
@@ -138,7 +144,10 @@ impl DigestChallenge {
             alg.as_str(),
         );
         if self.qop_auth {
-            header.push_str(&format!(", qop=auth, nc={nc_hex}, cnonce=\"{}\"", quote_escape(cnonce)));
+            header.push_str(&format!(
+                ", qop=auth, nc={nc_hex}, cnonce=\"{}\"",
+                quote_escape(cnonce)
+            ));
         }
         header.push_str(&format!(", response=\"{response}\""));
         if let Some(opaque) = &self.opaque {
@@ -219,7 +228,9 @@ fn challenge_from_params(params: &[(String, String)]) -> Option<DigestChallenge>
     let qop_auth = match find("qop") {
         // `qop="auth, auth-int"` のようにカンマ区切りで並ぶ。
         Some(list) => {
-            let has_auth = list.split(',').any(|q| q.trim().eq_ignore_ascii_case("auth"));
+            let has_auth = list
+                .split(',')
+                .any(|q| q.trim().eq_ignore_ascii_case("auth"));
             if !has_auth {
                 return None;
             }
@@ -266,7 +277,9 @@ fn split_challenges(value: &str) -> Vec<RawChallenge> {
             // 素のパラメータ。直前のチャレンジに属する（先頭に来たら捨てる）。
             None => {
                 if let Some(current) = challenges.last_mut() {
-                    current.params.push((name_part.trim().to_string(), value_part));
+                    current
+                        .params
+                        .push((name_part.trim().to_string(), value_part));
                 }
             }
         }
@@ -382,7 +395,9 @@ mod tests {
     #[test]
     fn test_challenge_without_nonce_is_rejected() {
         // nonce が無ければ検算のしようがない。採用せず 401 を表面化させる。
-        assert!(select_digest_challenge(std::iter::once(r#"Digest realm="r", qop="auth""#)).is_none());
+        assert!(
+            select_digest_challenge(std::iter::once(r#"Digest realm="r", qop="auth""#)).is_none()
+        );
     }
 
     #[test]
@@ -553,7 +568,10 @@ mod tests {
         let ha1 = DigestAlgorithm::Md5.hash("alice:r:secret");
         let ha2 = DigestAlgorithm::Md5.hash("PROPFIND:/dav/");
         let expected = DigestAlgorithm::Md5.hash(&format!("{ha1}:n:{ha2}"));
-        assert!(header.contains(&format!(r#"response="{expected}""#)), "got {header}");
+        assert!(
+            header.contains(&format!(r#"response="{expected}""#)),
+            "got {header}"
+        );
     }
 
     #[test]
@@ -563,9 +581,11 @@ mod tests {
         let base = DigestAlgorithm::Md5.hash("alice:r:secret");
         let ha1 = DigestAlgorithm::Md5.hash(&format!("{base}:n:cnonce1"));
         let ha2 = DigestAlgorithm::Md5.hash("GET:/a");
-        let expected =
-            DigestAlgorithm::Md5.hash(&format!("{ha1}:n:00000002:cnonce1:auth:{ha2}"));
-        assert!(header.contains(&format!(r#"response="{expected}""#)), "got {header}");
+        let expected = DigestAlgorithm::Md5.hash(&format!("{ha1}:n:00000002:cnonce1:auth:{ha2}"));
+        assert!(
+            header.contains(&format!(r#"response="{expected}""#)),
+            "got {header}"
+        );
         assert!(header.contains("algorithm=MD5-sess"), "got {header}");
     }
 
@@ -586,7 +606,10 @@ mod tests {
         let ha1 = DigestAlgorithm::Md5.hash("alice:r:secret");
         let ha2 = DigestAlgorithm::Md5.hash(&format!("PROPFIND:{uri}"));
         let expected = DigestAlgorithm::Md5.hash(&format!("{ha1}:n:00000001:cn:auth:{ha2}"));
-        assert!(header.contains(&format!(r#"response="{expected}""#)), "got {header}");
+        assert!(
+            header.contains(&format!(r#"response="{expected}""#)),
+            "got {header}"
+        );
         assert!(header.contains(&format!(r#"uri="{uri}""#)), "got {header}");
     }
 
@@ -602,7 +625,10 @@ mod tests {
         let a = generate_cnonce();
         let b = generate_cnonce();
         assert_eq!(a.len(), 32);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
         assert_ne!(a, b, "毎回同じ cnonce ではリプレイ耐性が無い");
     }
 }

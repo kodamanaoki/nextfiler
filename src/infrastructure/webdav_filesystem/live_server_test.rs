@@ -17,6 +17,7 @@
 //! set NEXTFILER_WEBDAV_USER=alice          # 省略時は認証なしで接続
 //! set NEXTFILER_WEBDAV_PASS=app-password
 //! set NEXTFILER_WEBDAV_PLAIN=1             # 指定時は webdav://（平文 HTTP）
+//! set NEXTFILER_WEBDAV_EXPECT_DIGEST=1     # 指定時は Digest への切替を必須とする（#961）
 //! cargo test --lib webdav_filesystem::live_server_test -- --ignored --nocapture
 //! ```
 //!
@@ -24,13 +25,19 @@
 //! 流したときに、設定していない開発者の手元で失敗させないため）。書き込み系テストは
 //! `NEXTFILER_WEBDAV_PATH` 配下に一時ディレクトリを作り、最後に削除する。
 //!
-//! # 検証済みのサーバー（2026-07-21）
+//! # 検証済みのサーバー（2026-07-21、Digest 行は 2026-07-23）
 //!
 //! | サーバー | 構成 | 結果 |
 //! |---|---|---|
 //! | wsgidav 4.3.5 | 平文 HTTP（`webdav://localhost:8080/`） | 5/5 成功 |
 //! | wsgidav 4.3.5 | HTTPS・自己署名（`davs://localhost:8443/`、証明書 TOFU 経路） | 5/5 成功 |
 //! | Nextcloud 33.0.6 | 平文 HTTP・ベースパス `/remote.php/dav/files/alice/...` | 5/5 成功 |
+//! | wsgidav 4.3.5 | 平文 HTTP・**Digest のみ**（`accept_basic: false`、ポート 8081） | 6/6 成功 |
+//! | wsgidav 4.3.5 | HTTPS 自己署名・**Digest のみ**（ポート 8444、証明書 TOFU と併用） | 6/6 成功 |
+//!
+//! Digest の 2 行は「Basic を一切受け付けないサーバー」で、列挙・1 MiB のストリーミング往復・
+//! サーバーサイド COPY/MOVE・衝突解決までを含めて通ることを確認したもの（#961）。
+//! チャレンジは `Digest realm="/", nonce="...", algorithm=MD5, qop="auth"`。
 //!
 //! 実運用サーバー特有の点として、Nextcloud の**深いベースパス**（`/remote.php/dav/files/<user>`）
 //! でも一覧・往復・衝突解決が通ることを確認した。パーセントエンコードの往復は、共有直下に
@@ -39,12 +46,15 @@
 
 use crate::domain::credential::Credential;
 use crate::domain::file_system::{FileSystem, collect_directory};
-use crate::infrastructure::cert_tofu::TrustedCertsStore;
+use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::cert_tofu::{CertMode, TrustedCertsStore};
+use crate::infrastructure::webdav_filesystem::client::WebDavClient;
 use crate::infrastructure::webdav_filesystem::connections::WebDavConnections;
 use crate::infrastructure::webdav_filesystem::repository::WebDavConnectionRepository;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// 環境変数から読んだ接続設定。
 struct LiveConfig {
@@ -544,4 +554,86 @@ fn live_large_file_streaming_and_progress() {
     assert_eq!(downloaded, payload, "内容が一致すること（バイナリ安全性）");
 
     // 後片付けは `WorkDirGuard` の Drop に任せる。
+}
+
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_digest_authentication_is_negotiated() {
+    // Digest（#961）は**サーバーの提示に従って自動選択される**ため、上の各テストは
+    // Basic のサーバーでも Digest のサーバーでもそのまま通ってしまう。つまり
+    // 「Digest を要求するサーバーへ繋がること」は上の結果だけでは分からない。
+    // ここでは学習結果そのものを見て、どちらが選ばれたかを表に出す。
+    //
+    // Basic を受け付けるサーバーで Digest へ切り替わらないのは**正しい**挙動なので、
+    // 既定では選ばれた方式を報告するだけにする。Digest 専用サーバーへ向けたときは
+    // `NEXTFILER_WEBDAV_EXPECT_DIGEST=1` を付けて、切り替わったことを失敗で守る。
+    let Some(cfg) = live_config() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+    let Some(Credential::UsernamePassword { password, .. }) = cfg.credential.clone() else {
+        eprintln!("NEXTFILER_WEBDAV_USER/PASS not set; skipping digest test");
+        return;
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = Arc::new(TrustedCertsStore::with_path(
+        dir.path().join("webdav_trusted_certs.json"),
+    ));
+    let build = |user: &str, password: Option<&str>, mode: CertMode| {
+        WebDavClient::new(
+            &cfg.host,
+            cfg.port,
+            cfg.secure,
+            user,
+            password,
+            trusted.clone(),
+            Duration::from_secs(20),
+            Duration::from_secs(30),
+            mode,
+        )
+        .expect("client builds without network access")
+    };
+
+    // HTTPS なら TOFU で受理してから本接続する（`connect()` と同じ手順）。
+    if cfg.secure {
+        let probe = build("", None, CertMode::CaptureOnly);
+        block_on_async(probe.probe_handshake())
+            .expect("probe runtime")
+            .expect("probe handshake");
+        let captured = probe.captured_cert().expect("captured certificate");
+        trusted
+            .insert(&cfg.host, cfg.port, &captured.fingerprint)
+            .expect("trust server certificate");
+    }
+
+    let client = build(&cfg.user, Some(&password), CertMode::Strict);
+    // 資格情報が通ること自体は Basic でも Digest でも同じように成功する。
+    block_on_async(client.validate_access(&cfg.base_path))
+        .expect("validate runtime")
+        .expect("PROPFIND with the configured credentials");
+    let negotiated_digest = client.uses_digest();
+    eprintln!(
+        "negotiated authentication scheme against {}: {}",
+        cfg.host,
+        if negotiated_digest { "Digest" } else { "Basic" }
+    );
+    if std::env::var("NEXTFILER_WEBDAV_EXPECT_DIGEST").is_ok() {
+        assert!(
+            negotiated_digest,
+            "Digest を要求するサーバーのはずが 401 + WWW-Authenticate: Digest を受けていない"
+        );
+    } else if !negotiated_digest {
+        eprintln!("server accepts Basic; set NEXTFILER_WEBDAV_EXPECT_DIGEST=1 to require Digest");
+        return;
+    }
+
+    // 転送前の nonce 取り直しが実サーバーで害を出さないこと（`OPTIONS` を投げるだけなので
+    // 対象が存在しなくてもよい）。この後の PUT/GET が通るかは他のライブテストが見ている。
+    let url = client.url_for(&format!("{}/nonexistent.bin", cfg.base_path), false);
+    block_on_async(client.refresh_auth_for_transfer(&url)).expect("refresh runtime");
+    assert!(
+        client.uses_digest(),
+        "取り直しの後も Digest のままであるべき"
+    );
 }
