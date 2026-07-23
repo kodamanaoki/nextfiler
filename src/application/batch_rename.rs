@@ -1827,6 +1827,61 @@ mod tests {
         assert!(plan.has_conflicts(), "プレビューは衝突ありになる");
     }
 
+    /// #970: リモート FS（`/` 区切り）でも既存衝突を引けること。
+    ///
+    /// `build_plan` の新パスは `Path::join` 由来で `\` を含む（`/d` + `README.TXT` →
+    /// `/d\README.TXT`）ため、ダイアログと同じく [`CaseSensitivity::key`] で正規化した集合で
+    /// 引かないと、区切りの違いだけで衝突を取りこぼす。`sftp://` / `webdav://` は
+    /// まさにこの形のパスを扱うので、本 Issue の受け入れ条件そのもの。
+    #[test]
+    fn plan_detects_existing_conflict_on_slash_separated_remote_paths() {
+        use std::collections::HashSet;
+        let case = CaseSensitivity::Sensitive;
+        // ダイアログの `collect_existing` 相当（列挙結果を同じキーで正規化した集合）。
+        let existing: HashSet<String> = ["/d/readme.txt", "/d/README.TXT"]
+            .iter()
+            .map(|p| case.key(Path::new(p)))
+            .collect();
+        let plan = build_plan(
+            &items(&[("/d/readme.txt", "readme.txt")]),
+            &ConvertCase {
+                mode: CaseMode::Upper,
+            },
+            ExtensionScope::FullName,
+            case,
+            |p| existing.contains(&case.key(p)),
+        );
+        assert_eq!(plan.entries[0].new_name, "README.TXT");
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::ExistsOnDisk)
+        );
+    }
+
+    /// 区切りの正規化は大小非区別の判定にも効く。リモート FS 上の**通常の**改名でも、
+    /// 同名の既存ファイルを既存衝突として引けること（#970 の副産物として塞いだ穴）。
+    #[test]
+    fn plan_detects_existing_conflict_on_remote_paths_when_case_insensitive() {
+        use std::collections::HashSet;
+        let case = CaseSensitivity::Insensitive;
+        let existing: HashSet<String> = ["/d/a.txt", "/d/b.txt"]
+            .iter()
+            .map(|p| case.key(Path::new(p)))
+            .collect();
+        let plan = build_plan(
+            &items(&[("/d/a.txt", "a.txt")]),
+            &FixedStringReplace::new("a", "b"),
+            ExtensionScope::Stem,
+            case,
+            |p| existing.contains(&case.key(p)),
+        );
+        assert_eq!(plan.entries[0].new_name, "b.txt");
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::ExistsOnDisk)
+        );
+    }
+
     /// #970: 区別する FS でも、大小違いの既存ファイルが**無ければ**従来どおり実行できる。
     /// 「区別する FS では case-only 改名を一律に禁止する」実装になっていないことを固定する。
     #[test]

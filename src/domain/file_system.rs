@@ -40,14 +40,20 @@ pub enum CaseSensitivity {
 impl CaseSensitivity {
     /// パスを同一性比較用のキーへ正規化する。
     ///
-    /// 大小を区別しない FS では小文字化し、区別する FS ではパス文字列をそのまま使う。
-    /// 同じ集合を作る側と引く側が別々に正規化するとキーがずれて既存パスを取りこぼすため、
-    /// 双方が必ずこのメソッドを通ること。
+    /// 区切りは `/` に揃え、大小を区別しない FS ではさらに小文字化する。同じ集合を作る側と
+    /// 引く側が別々に正規化するとキーがずれて既存パスを取りこぼすため、双方が必ずこの
+    /// メソッドを通ること。
+    ///
+    /// **区切りを揃えるのは必須**: リモート FS（`sftp://` / `ftp://` / `webdav://`）のパスは
+    /// `/` 区切りだが、`Path::join` は Windows の区切り `\` を挿入する
+    /// （`/d/a.txt` の親へ `B.TXT` を足すと `/d\B.TXT`）。`Path` 同士の比較は区切りを同一視
+    /// するので気づきにくいが、**文字列キーはこれで必ず食い違う**。揃えないと、リモート FS
+    /// では既存ファイル衝突をどのキーでも引けない。
     pub fn key(self, path: &Path) -> String {
-        let s = path.to_string_lossy();
+        let s = path.to_string_lossy().replace('\\', "/");
         match self {
             Self::Insensitive => s.to_lowercase(),
-            Self::Sensitive => s.into_owned(),
+            Self::Sensitive => s,
         }
     }
 }
@@ -534,9 +540,29 @@ mod tests {
         );
         assert_eq!(
             CaseSensitivity::Sensitive.key(upper),
-            "C:\\d\\README.TXT",
-            "区別する FS は表記を変えない"
+            "C:/d/README.TXT",
+            "区別する FS は大小を変えない（区切りだけ揃える）"
         );
+    }
+
+    /// #970: 区切りは `/` に揃える。`Path::join` は `/` 区切りのリモートパスにも Windows の
+    /// `\` を挿入するため、揃えないと同じ位置を指すパスが別キーになり衝突を引けない。
+    #[test]
+    fn case_sensitivity_key_normalizes_separators() {
+        // `Path::join` が実際に作る形（`/d` + `B.TXT` → `/d\B.TXT`）と、列挙が返す形。
+        let joined = Path::new("/d").join("B.TXT");
+        assert_eq!(
+            joined.to_string_lossy(),
+            "/d\\B.TXT",
+            "Windows の join は `\\` を挿入する（この前提が崩れたら本テストを見直す）"
+        );
+        for case in [CaseSensitivity::Sensitive, CaseSensitivity::Insensitive] {
+            assert_eq!(
+                case.key(&joined),
+                case.key(Path::new("/d/B.TXT")),
+                "区切り違いは同一キー: {case:?}"
+            );
+        }
     }
 
     // Two minimal stub types with different Rust types to simulate Local vs SharePoint.
