@@ -268,8 +268,10 @@ mod tests {
     use super::*;
     use crate::domain::FileItem;
     use crate::presentation::components::specs::TreeViewOperation;
-    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
-    use crate::tests::mocks::{MockToolbar, MockTreeView};
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, create_test_state_with_fs,
+    };
+    use crate::tests::mocks::{MockDriveBar, MockFileSystem, MockToolbar, MockTreeView};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
@@ -384,6 +386,111 @@ mod tests {
             contexts.lock().unwrap().last().map(|c| c.has_target),
             Some(false),
             "the target follows the focus back to the (empty) list"
+        );
+    }
+
+    // ─── refresh_drive_bar_items（ホットプラグ再構築 #661 / 経路の結線 #976） ─────────
+
+    /// `drives` を返す FS と DriveBar 付き `MockToolbar` を据え、現在パスを `current` にした
+    /// state を作る。返す `MockDriveBar` は `Box` 化した後も中身を共有する観測用ハンドル。
+    fn state_with_drive_bar(
+        drives: Vec<&str>,
+        current: VirtualPath,
+    ) -> (WindowState, MockDriveBar) {
+        let fs = Arc::new(MockFileSystem::new(vec![]).with_drives(drives));
+        let mut state = create_test_state_with_fs(fs);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(current);
+
+        let toolbar = MockToolbar::new();
+        let drive_bar = toolbar.drive_bar.clone();
+        state.ui.ui_components.toolbar = Some(Box::new(toolbar));
+        (state, drive_bar)
+    }
+
+    /// 再構築後、現在パスのドライブが選択されること。あわせて項目が `list_drives()` の文字列
+    /// **そのまま**（末尾 `\` 付き）であることを固定する。ここに正規化を挟むと、表示文字列も
+    /// `select_drive_from_path` の照合対象も変わる（#972 はこの供給形式の取り違えで起きた）。
+    #[test]
+    fn refresh_drive_bar_items_selects_current_drive() {
+        let (mut state, drive_bar) = state_with_drive_bar(
+            vec!["C:\\", "D:\\"],
+            VirtualPath::from_physical(PathBuf::from("D:\\work")),
+        );
+
+        StatusUiController::refresh_drive_bar_items(&mut state);
+
+        assert_eq!(
+            drive_bar.added_drives(),
+            vec!["C:\\".to_string(), "D:\\".to_string()],
+            "items must be the strings list_drives() returned, verbatim"
+        );
+        assert_eq!(
+            drive_bar.selected_drive(),
+            Some("D:\\".to_string()),
+            "the current path is on D:, so D: must be the selected item"
+        );
+    }
+
+    /// 再構築を繰り返しても項目が積み上がらないこと（`clear_drives` が `add_drive` ループの
+    /// **前**にあること）。ホットプラグは `WM_DEVICECHANGE` ごとに何度でも走る。
+    #[test]
+    fn refresh_drive_bar_items_rebuilds_without_duplicating() {
+        let (mut state, drive_bar) = state_with_drive_bar(
+            vec!["C:\\", "D:\\"],
+            VirtualPath::from_physical(PathBuf::from("D:\\work")),
+        );
+
+        StatusUiController::refresh_drive_bar_items(&mut state);
+        StatusUiController::refresh_drive_bar_items(&mut state);
+
+        assert_eq!(
+            drive_bar.added_drives(),
+            vec!["C:\\".to_string(), "D:\\".to_string()],
+            "a rebuild must clear the old items instead of appending"
+        );
+        assert_eq!(drive_bar.selected_drive(), Some("D:\\".to_string()));
+    }
+
+    /// 現在パスがディスク配下でない（セクション/ホーム/クラウド）ときは `C:` へフォールバック
+    /// すること。`clear_drives` で選択が外れたまま空表示になるのを防ぐ既定（#661）。
+    #[test]
+    fn refresh_drive_bar_items_falls_back_to_c_for_non_disk_path() {
+        let (mut state, drive_bar) = state_with_drive_bar(
+            vec!["C:\\", "D:\\"],
+            VirtualPath::from_physical(PathBuf::from(
+                crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+            )),
+        );
+
+        StatusUiController::refresh_drive_bar_items(&mut state);
+
+        assert_eq!(
+            drive_bar.selected_drive(),
+            Some("C:\\".to_string()),
+            "a non-disk path must fall back to C:"
+        );
+    }
+
+    /// `C:` が一覧に無い構成では先頭ドライブへフォールバックすること（`set_cur_sel(0)`）。
+    #[test]
+    fn refresh_drive_bar_items_falls_back_to_first_drive_without_c() {
+        let (mut state, drive_bar) = state_with_drive_bar(
+            vec!["D:\\", "E:\\"],
+            VirtualPath::from_physical(PathBuf::from(
+                crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH,
+            )),
+        );
+
+        StatusUiController::refresh_drive_bar_items(&mut state);
+
+        assert_eq!(drive_bar.selected_index(), Some(0));
+        assert_eq!(
+            drive_bar.selected_drive(),
+            Some("D:\\".to_string()),
+            "without C: the first drive is the default"
         );
     }
 }

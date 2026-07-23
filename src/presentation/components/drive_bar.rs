@@ -47,7 +47,10 @@ use state::DriveBarState;
 /// 作れるのは `"C:"` なので、素の完全一致では永久に噛み合わない（#972）。自前描画化（#832）
 /// 以前は `CB_FINDSTRING` の**前方一致**が `"C:"` を `"C:\"` に噛み合わせており、完全一致へ
 /// 置き換えた時点でこの正規化が必要になっていた。
-fn drive_index_for_path(drives: &[String], path: &str) -> Option<usize> {
+///
+/// テストモック `MockDriveBar`（#976）もこの関数をそのまま使う。モック側で規則を書き直すと
+/// 本番と乖離し、乖離そのものを検出できないテストになるため。
+pub(crate) fn drive_index_for_path(drives: &[String], path: &str) -> Option<usize> {
     let path = std::path::Path::new(path);
     let std::path::Component::Prefix(prefix) = path.components().next()? else {
         return None;

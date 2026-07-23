@@ -400,7 +400,48 @@ impl AddressBarOperation for MockAddressBar {
     fn delete_word_backwards(&self) {}
 }
 
-pub struct MockDriveBar;
+/// DriveBar（#832）のモック。項目列と選択インデックスを保持し、`refresh_drive_bar_items`
+/// （#661 のホットプラグ再構築）が「`list_drives()` の文字列をそのまま項目にし、現在パスの
+/// ドライブを選び直す」結線を守っているか検証できるようにする（#976）。
+///
+/// 選択規則は本番 [`DriveBar`] と**同じ** `drive_index_for_path` を呼ぶ。ここで規則を書き
+/// 直すと本番との乖離をテストが検出できなくなるため。
+///
+/// `Clone` は内部状態を**共有**する。`Box<dyn ToolbarOperation>` へ入れた後は中を覗けない
+/// ので、差し込む前に観測用ハンドルを取っておく用途（`MockToolbar::contexts` と同じ流儀）。
+///
+/// [`DriveBar`]: crate::presentation::components::drive_bar::DriveBar
+#[derive(Clone, Default)]
+pub struct MockDriveBar {
+    /// `add_drive` に渡された文字列を受け取った順に保持する。`clear_drives` で空になる。
+    drives: Arc<Mutex<Vec<String>>>,
+    /// 選択中の項目インデックス。未選択は `None`。
+    selected: Arc<Mutex<Option<usize>>>,
+}
+
+impl MockDriveBar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 現在の項目列（`add_drive` に渡された文字列そのもの）。
+    pub fn added_drives(&self) -> Vec<String> {
+        self.drives.lock().unwrap().clone()
+    }
+
+    /// 選択中の項目インデックス。
+    pub fn selected_index(&self) -> Option<usize> {
+        *self.selected.lock().unwrap()
+    }
+
+    /// 選択中の項目文字列。トレイトの `get_selected_drive` と同じ値を、
+    /// トレイトを import せずに読むための別名。
+    pub fn selected_drive(&self) -> Option<String> {
+        let index = (*self.selected.lock().unwrap())?;
+        self.drives.lock().unwrap().get(index).cloned()
+    }
+}
+
 impl DriveBarOperation for MockDriveBar {
     fn get_handle(&self) -> HWND {
         HWND(null_mut())
@@ -408,12 +449,31 @@ impl DriveBarOperation for MockDriveBar {
     fn set_focus(&self) {}
     fn invalidate(&self) {}
     fn resize(&self, _: i32, _: i32, _: i32, _: i32) {}
-    fn add_drive(&self, _: &str) {}
-    fn get_selected_drive(&self) -> Option<String> {
-        None
+    fn add_drive(&self, drive: &str) {
+        self.drives.lock().unwrap().push(drive.to_string());
     }
-    fn select_drive_from_path(&self, _: &str) {}
-    fn set_cur_sel(&self, _: usize) {}
+    fn clear_drives(&self) {
+        self.drives.lock().unwrap().clear();
+        *self.selected.lock().unwrap() = None;
+    }
+    fn get_selected_drive(&self) -> Option<String> {
+        self.selected_drive()
+    }
+    fn select_drive_from_path(&self, path: &str) {
+        // 本番と同じく、ディスク配下でないパスや一覧に無いドライブでは選択を変えない。
+        let index = {
+            let drives = self.drives.lock().unwrap();
+            crate::presentation::components::drive_bar::drive_index_for_path(&drives, path)
+        };
+        if let Some(index) = index {
+            *self.selected.lock().unwrap() = Some(index);
+        }
+    }
+    fn set_cur_sel(&self, index: usize) {
+        if index < self.drives.lock().unwrap().len() {
+            *self.selected.lock().unwrap() = Some(index);
+        }
+    }
     fn set_item_height(&self, _: i32, _: i32) {}
     fn apply_font(&self, _: HFONT) {}
 }
@@ -442,6 +502,9 @@ impl StatusBarOperation for MockStatusBar {
 pub struct MockToolbar {
     /// `set_command_context` に渡された文脈を受け取った順に保持する。
     pub contexts: Arc<Mutex<Vec<CommandContext>>>,
+    /// 本番と同じく DriveBar を内包する（#976）。観測したいテストは `Box` へ入れる前に
+    /// `toolbar.drive_bar.clone()` でハンドルを取る。
+    pub drive_bar: MockDriveBar,
 }
 
 impl MockToolbar {
@@ -460,7 +523,7 @@ impl ToolbarOperation for MockToolbar {
         HWND(std::ptr::null_mut())
     }
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation> {
-        None
+        Some(&self.drive_bar)
     }
     fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
     fn apply_theme(
