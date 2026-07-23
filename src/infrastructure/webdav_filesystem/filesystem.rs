@@ -26,6 +26,7 @@ use crate::domain::file_system::{
     TrashedItem, WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::webdav_filesystem::client::{
     WebDavClient, href_to_server_path, normalize_server_path,
 };
@@ -99,23 +100,12 @@ impl WebDavFileSystem {
 /// # 呼び出し規約
 ///
 /// 渡すのは **`VirtualPath::fs_boundary_path()` 由来のサーバー絶対パス**（`/dav/docs`）であって、
-/// 正規 URL（`webdav://user@host:port/dav/docs`）ではない。
-///
-/// この区別は実際に事故になった: コントローラが `to_path_buf()`（接続型では正規 URL を返す）を
-/// 渡していたため `MKCOL /webdav://alice@host:8080/new` が送られ、症状がサーバーの 409 としてしか
-/// 出ず、原因特定にアクセスログが必要だった。本関数は先頭に `/` を足すだけなので、URL を渡されても
-/// **それらしいサーバーパスに化けてしまう**。そこで規約違反をここで検出して鳴らす。
+/// 正規 URL（`webdav://user@host:port/dav/docs`）ではない。本関数は先頭に `/` を足すだけなので、
+/// URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
+/// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
 fn to_server_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    // スキーム付き URL が紛れ込んだら呼び出し側のパス取り違え。開発・テスト時は落として即座に
-    // 気づけるようにし、リリースではログに残して続行する（黙って 409 になるより原因を追える）。
-    debug_assert!(
-        !raw.contains("://"),
-        "WebDAV FS へ正規 URL が渡された（fs_boundary_path() を使うこと）: {raw}"
-    );
-    if raw.contains("://") {
-        log::warn!("WebDAV FS received a URL instead of a server path: {raw}");
-    }
+    debug_assert_server_path("WebDAV", &raw);
     if raw.is_empty() {
         return "/".to_string();
     }

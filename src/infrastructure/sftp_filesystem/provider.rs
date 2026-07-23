@@ -24,6 +24,7 @@ use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
+use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
 use crate::infrastructure::sftp_filesystem::session::{
     SftpSession, establish, map_sftp_error, probe_host_key,
@@ -328,8 +329,16 @@ impl ConnectionProvider for SftpProvider {
 /// [`ConnectionProvider`] へ渡される `&Path`（サーバー上の絶対パス）を、SFTP が使う
 /// `/` 区切りの文字列へ変換する。Windows で `PathBuf` を経由してもセパレーターが
 /// 混ざらないよう `\` を `/` へ正規化し、空なら root `/` にする。
+///
+/// # 呼び出し規約
+///
+/// 渡すのは **`VirtualPath::fs_boundary_path()` 由来のサーバー絶対パス**（`/upload/sub`）で
+/// あって、正規 URL（`sftp://user@host:22/upload/sub`）ではない。本関数は区切りを揃えるだけ
+/// なので、URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
+/// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
 fn to_remote_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
+    debug_assert_server_path("SFTP", &s);
     if s.is_empty() { "/".to_string() } else { s }
 }
 
@@ -413,6 +422,16 @@ mod tests {
         // Windows で PathBuf 経由に `\` が混ざっても `/` へ直す。
         assert_eq!(to_remote_path(Path::new(r"\home\user")), "/home/user");
         assert_eq!(to_remote_path(Path::new("")), "/");
+    }
+
+    /// 呼び出し規約（#963）: 正規 URL を渡されたらデバッグビルドで落ちる。コントローラが
+    /// `fs_boundary_path()` ではなく `to_path_buf()` を渡した取り違えを、サーバーのエラーでは
+    /// なくここで検出するため。リリースでは `log::warn!` のみで続行する。
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "正規 URL が渡された")]
+    fn test_to_remote_path_rejects_canonical_url() {
+        let _ = to_remote_path(Path::new("sftp://tester@127.0.0.1:2222/upload"));
     }
 
     #[test]
