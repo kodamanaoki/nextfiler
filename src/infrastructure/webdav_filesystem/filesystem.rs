@@ -14,9 +14,22 @@
 //!
 //! その代償として、**同一サーバー内 copy/move の衝突解決は本 FS の責務**になる。ジョブ層
 //! （`job_manager::jobs`）はネイティブ転送経路では自ら解決せず `ConflictResolver` を
-//! `copy_items` / `move_items` へ渡すだけなので、ここで宛先の存在を確かめて
+//! `copy_items` / `move_items` へ渡すだけなので、ここで宛先の衝突を検出して
 //! `Overwrite` / `Skip` / `Cancel` を尊重しないと既存ファイルを無確認で上書きしてしまう
 //! （`GraphFileSystem` と同じ責務分担）。
+//!
+//! # 項目ごとの往復は 1 回（#960）
+//!
+//! 削除・コピー・移動・改名・複製は、**対象 1 件につきリクエスト 1 本**で完結させる。
+//! 以前は本命のリクエストの前に `PROPFIND` を足していた（対象がコレクションかの判定と、
+//! 転送先の存在確認）が、どちらも他の手段で代替できる:
+//!
+//! - **種別判定** → 不要にした。末尾 `/` はリダイレクト応答から補い（#962）、`Depth` は
+//!   送らずに RFC の既定（コレクションなら infinity）へ委ねる。
+//! - **宛先の存在確認** → `Overwrite: F` で投げたときの 412 で知る（RFC 4918 §9.8.5 /
+//!   §9.9.4）。衝突したときだけ上書き再送の 1 往復を足す。
+//!
+//! リモート相手ではレイテンシが件数倍で効くため、多数選択時の体感差が大きい。
 //!
 //! [`block_on_async`]: crate::infrastructure::async_utils::block_on_async
 
@@ -28,7 +41,7 @@ use crate::domain::file_system::{
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::webdav_filesystem::client::{
-    WebDavClient, href_to_server_path, normalize_server_path,
+    CopyMoveOutcome, WebDavClient, href_to_server_path, normalize_server_path,
 };
 use crate::infrastructure::webdav_filesystem::propfind::DavEntry;
 use crate::infrastructure::webdav_filesystem::transfer::{WebDavWriter, open_read};
@@ -68,30 +81,47 @@ impl WebDavFileSystem {
         Ok(to_file_item(&entry, &server_path))
     }
 
-    /// 対象がコレクション（ディレクトリ）かを調べる。判定できなければ `false`
-    /// （ファイルとして扱う。`DELETE` / `COPY` の末尾 `/` 付与にのみ影響する）。
-    fn is_collection(&self, path: &Path) -> bool {
-        self.stat(path).map(|item| item.is_dir()).unwrap_or(false)
-    }
-
-    /// 転送先が既存なら [`ConflictResolver`] に判断を仰ぎ、`COPY` / `MOVE` の `Overwrite`
-    /// ヘッダーに渡す真偽値を返す。`Skip` なら `Ok(None)`（この項目を飛ばす）。
+    /// `COPY` / `MOVE` を `Overwrite: F` で一度投げ、宛先が既存（412）なら
+    /// [`ConflictResolver`] の判断に従って上書き再送する。`Skip` なら `Ok(false)`（飛ばした）。
     ///
     /// 本 FS は [`supports_native_transfer`](WritableFileSystem::supports_native_transfer) が
     /// `true` のため、同一サーバー内の copy/move は共通層のストリーミング経路を通らず
     /// **ここが唯一の衝突判定点**になる。ここを省くと既存ファイルを無確認で上書きしてしまう
     /// （`GraphFileSystem` の copy_items / move_items と同じ責務分担）。
     ///
+    /// 宛先の存在は PROPFIND で先に確かめず、`Overwrite: F` の 412 で知る（#960）。衝突が
+    /// 無い通常ケースで往復が 1 回減り、衝突時だけ再送の 1 往復を足す形になる。
+    ///
+    /// この形は**サーバーが `Overwrite: F` を守ること**に全面的に依存する。守らないサーバーは
+    /// 既存の宛先を上書きしたうえで 2xx を返すため、ユーザーに尋ねる機会ごと消える。RFC 4918
+    /// §10.6 は「宛先が存在し `Overwrite: F` なら操作は**失敗しなければならない**」と定めており、
+    /// ライブ検証でも wsgidav と Nextcloud（SabreDAV）の双方で `Skip` が宛先を保つことを確かめて
+    /// いる（`live_copy_conflict_respects_skip_and_overwrite`）。この前提を疑うことになったら、
+    /// 削れるのは往復ではなく安全性のほうなので、PROPFIND を戻す判断になる。
+    ///
+    /// `attempt` は同じ転送を `Overwrite` 違いで 2 度投げるためのクロージャ。
+    ///
     /// [`ConflictResolver`]: crate::domain::job_ui::ConflictResolver
-    fn resolve_overwrite(
+    fn transfer_resolving_conflict(
         &self,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
-        target: &str,
         name: &str,
-    ) -> Result<Option<bool>, AppError> {
-        // 宛先の存在確認（PROPFIND）だけをここで行い、判断そのものは純粋関数へ委ねる
-        // （ネットワーク無しで単体テストできるようにするため）。
-        decide_overwrite(conflict, self.exists(Path::new(target)), name)
+        attempt: impl Fn(bool) -> Result<CopyMoveOutcome, AppError>,
+    ) -> Result<bool, AppError> {
+        if attempt(false)? == CopyMoveOutcome::Completed {
+            return Ok(true);
+        }
+        // 宛先が既存。判断そのものは純粋関数へ委ねる（ネットワーク無しで単体テストできるよう
+        // にするため）。
+        let Some(overwrite) = decide_overwrite(conflict, true, name)? else {
+            return Ok(false); // Skip
+        };
+        debug_assert!(
+            overwrite,
+            "宛先が既存で続行するなら上書き以外に選択肢は無い"
+        );
+        attempt(overwrite)?;
+        Ok(true)
     }
 }
 
@@ -163,6 +193,18 @@ fn to_file_item(entry: &DavEntry, server_path: &str) -> FileItem {
         entry.last_modified,
         0,
     )
+}
+
+/// 衝突解決を持たない転送（改名・複製）の結果を [`Result`] へ畳む。
+///
+/// `Overwrite: F` の 412 は転送の失敗ではなく「宛先が既存」を表す通常の結果になった（#960）
+/// ため、衝突を尋ねる相手がいない呼び出しでは**ここでエラーへ戻す**。省くと、何もしていない
+/// のに成功したことになってしまう。
+fn expect_completed(outcome: CopyMoveOutcome, dest: &str) -> Result<(), AppError> {
+    match outcome {
+        CopyMoveOutcome::Completed => Ok(()),
+        CopyMoveOutcome::DestinationExists => Err(AppError::AlreadyExists(dest.to_string())),
+    }
 }
 
 /// 宛先の存在有無から `COPY` / `MOVE` の `Overwrite` ヘッダー値を決める（純粋関数）。
@@ -315,9 +357,9 @@ impl WritableFileSystem for WebDavFileSystem {
             Some(pos) => src.trim_end_matches('/')[..pos].to_string(),
         };
         let dest = join_server_path(&parent, new_name);
-        let is_collection = self.is_collection(target);
         // 改名は既存を上書きしない（衝突は呼び出し側が解決する）。
-        block_on_async(self.client.mv(&src, &dest, is_collection, false))?
+        let outcome = block_on_async(self.client.mv(&src, &dest, false))??;
+        expect_completed(outcome, &dest)
     }
 
     fn delete_items(
@@ -334,9 +376,9 @@ impl WritableFileSystem for WebDavFileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let server_path = to_server_path(path);
-            let is_collection = self.is_collection(path);
-            // コレクションの DELETE は配下ごと削除される（RFC 4918 §9.6）。
-            block_on_async(self.client.delete(&server_path, is_collection))??;
+            // コレクションの DELETE は配下ごと削除される（RFC 4918 §9.6）。種別は問わないので
+            // 事前の PROPFIND は要らない（#960）。
+            block_on_async(self.client.delete(&server_path))??;
             emit_progress(progress_callback, path, i, total);
         }
         // WebDAV にごみ箱の標準は無い（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
@@ -362,14 +404,12 @@ impl WritableFileSystem for WebDavFileSystem {
             let src_path = to_server_path(src);
             let name = base_name(&src_path);
             let target = join_server_path(&dest_dir, &name);
-            let Some(overwrite) = self.resolve_overwrite(conflict, &target, &name)? else {
+            let copied = self.transfer_resolving_conflict(conflict, &name, |overwrite| {
+                block_on_async(self.client.copy(&src_path, &target, overwrite))?
+            })?;
+            if !copied {
                 continue; // Skip
-            };
-            let is_collection = self.is_collection(src);
-            block_on_async(
-                self.client
-                    .copy(&src_path, &target, is_collection, overwrite),
-            )??;
+            }
             emit_progress(progress_callback, src, i, total);
         }
         // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
@@ -395,11 +435,12 @@ impl WritableFileSystem for WebDavFileSystem {
             let src_path = to_server_path(src);
             let name = base_name(&src_path);
             let target = join_server_path(&dest_dir, &name);
-            let Some(overwrite) = self.resolve_overwrite(conflict, &target, &name)? else {
+            let moved = self.transfer_resolving_conflict(conflict, &name, |overwrite| {
+                block_on_async(self.client.mv(&src_path, &target, overwrite))?
+            })?;
+            if !moved {
                 continue; // Skip
-            };
-            let is_collection = self.is_collection(src);
-            block_on_async(self.client.mv(&src_path, &target, is_collection, overwrite))??;
+            }
             emit_progress(progress_callback, src, i, total);
         }
         Ok(Vec::new())
@@ -414,9 +455,9 @@ impl WritableFileSystem for WebDavFileSystem {
     ) -> Result<(), AppError> {
         let src_path = to_server_path(src);
         let target = join_server_path(&to_server_path(dest_dir), new_name);
-        let is_collection = self.is_collection(src);
         // 複製先は新規名のため上書きしない。
-        block_on_async(self.client.copy(&src_path, &target, is_collection, false))?
+        let outcome = block_on_async(self.client.copy(&src_path, &target, false))??;
+        expect_completed(outcome, &target)
     }
 
     fn update_timestamps(
@@ -676,5 +717,285 @@ mod tests {
         assert!(!is_cancelled(None));
         assert!(!is_cancelled(Some(&AtomicBool::new(false))));
         assert!(is_cancelled(Some(&AtomicBool::new(true))));
+    }
+
+    #[test]
+    fn test_expect_completed_turns_existing_destination_into_error() {
+        assert!(expect_completed(CopyMoveOutcome::Completed, "/dav/b.txt").is_ok());
+        // 衝突を尋ねる相手がいない経路（改名・複製）では、何もしていないのに成功と
+        // report してはならない。
+        assert!(matches!(
+            expect_completed(CopyMoveOutcome::DestinationExists, "/dav/b.txt"),
+            Err(AppError::AlreadyExists(p)) if p == "/dav/b.txt"
+        ));
+    }
+
+    // ─── 追加 PROPFIND の削減（#960） ─────────────────────────────────────
+    //
+    // 「PROPFIND を送っていない」は実サーバー相手だとアクセスログを読まないと分からないため、
+    // mockito に PROPFIND のモックを `expect(0)` で置いて回帰を捕まえる。
+    //
+    // 同期の FS メソッドは内部で `block_on_async` を使うので、current-thread ランタイム上で
+    // 直接呼ぶとドライバを塞ぐ。本番と同じくランタイムスレッドの外（`spawn_blocking`）から
+    // 呼ぶ（`box_filesystem` のテストと同型）。
+
+    fn mock_fs(server: &mockito::Server) -> WebDavFileSystem {
+        WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::mock_client(server),
+            server.host_with_port(),
+        )
+    }
+
+    /// 送られたら失敗する PROPFIND モック（種別判定・宛先確認の復活を検出する）。
+    async fn forbid_propfind(server: &mut mockito::Server) -> mockito::Mock {
+        server
+            .mock("PROPFIND", mockito::Matcher::Any)
+            .with_status(207)
+            .expect(0)
+            .create_async()
+            .await
+    }
+
+    /// 削除は項目ごとに DELETE 1 本だけを送ること（種別を調べる PROPFIND を挟まない）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_delete_items_sends_one_request_per_item() {
+        let mut server = mockito::Server::new_async().await;
+        let no_propfind = forbid_propfind(&mut server).await;
+        let first = server
+            .mock("DELETE", "/dav/a.txt")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+        let second = server
+            .mock("DELETE", "/dav/docs")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        tokio::task::spawn_blocking(move || {
+            let paths = [PathBuf::from("/dav/a.txt"), PathBuf::from("/dav/docs")];
+            fs.delete_items(&paths, None, None, None, None)
+                .expect("削除が成功する");
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        no_propfind.assert_async().await;
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    /// 衝突が無いコピーは COPY 1 本で済むこと（宛先確認の PROPFIND を挟まない）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_copy_items_does_not_probe_destination() {
+        let mut server = mockito::Server::new_async().await;
+        let no_propfind = forbid_propfind(&mut server).await;
+        let copied = server
+            .mock("COPY", "/dav/a.txt")
+            .match_header("Overwrite", "F")
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        tokio::task::spawn_blocking(move || {
+            let ui = StubUi(crate::domain::job_ui::OverwriteChoice::Cancel);
+            let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+            fs.copy_items(
+                &[PathBuf::from("/dav/a.txt")],
+                None,
+                Path::new("/dav/docs"),
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+            .expect("コピーが成功する");
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        no_propfind.assert_async().await;
+        copied.assert_async().await;
+    }
+
+    /// 宛先が既存（412）なら UI に尋ね、`Overwrite` を選べば上書きで再送すること。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_copy_items_retries_with_overwrite_after_412() {
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("COPY", "/dav/a.txt")
+            .match_header("Overwrite", "F")
+            .with_status(412)
+            .expect(1)
+            .create_async()
+            .await;
+        let overwritten = server
+            .mock("COPY", "/dav/a.txt")
+            .match_header("Overwrite", "T")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        let overwrote = tokio::task::spawn_blocking(move || {
+            let ui = StubUi(crate::domain::job_ui::OverwriteChoice::Overwrite);
+            let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+            fs.copy_items(
+                &[PathBuf::from("/dav/a.txt")],
+                None,
+                Path::new("/dav/docs"),
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+            .expect("上書きコピーが成功する");
+            conflict.overwrote()
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        assert!(overwrote, "上書きしたことがジョブ層へ伝わる");
+        refused.assert_async().await;
+        overwritten.assert_async().await;
+    }
+
+    /// `Skip` を選んだら上書き再送をしないこと（412 を握り潰して上書きしないための回帰）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_copy_items_skip_does_not_overwrite() {
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("COPY", "/dav/a.txt")
+            .match_header("Overwrite", "F")
+            .with_status(412)
+            .expect(1)
+            .create_async()
+            .await;
+        let must_not_hit = server
+            .mock("COPY", "/dav/a.txt")
+            .match_header("Overwrite", "T")
+            .with_status(204)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        tokio::task::spawn_blocking(move || {
+            let ui = StubUi(crate::domain::job_ui::OverwriteChoice::Skip);
+            let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+            fs.copy_items(
+                &[PathBuf::from("/dav/a.txt")],
+                None,
+                Path::new("/dav/docs"),
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+            .expect("スキップはジョブ全体の失敗ではない");
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        refused.assert_async().await;
+        must_not_hit.assert_async().await;
+    }
+
+    /// `Cancel` を選んだらジョブごと中止すること（移動経路でも 412 が解決点になる）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_move_items_cancel_on_conflict() {
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("MOVE", "/dav/a.txt")
+            .match_header("Overwrite", "F")
+            .with_status(412)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        tokio::task::spawn_blocking(move || {
+            let ui = StubUi(crate::domain::job_ui::OverwriteChoice::Cancel);
+            let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+            let err = fs
+                .move_items(
+                    &[PathBuf::from("/dav/a.txt")],
+                    None,
+                    Path::new("/dav/docs"),
+                    None,
+                    &mut conflict,
+                    None,
+                    None,
+                )
+                .expect_err("Cancel はジョブの中止");
+            assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        refused.assert_async().await;
+    }
+
+    /// 改名は衝突解決を持たないので、宛先が既存（412）ならエラーにすること。
+    /// （412 を「宛先が既存」という通常の結果として受けるようになった分、ここで戻し損ねると
+    /// 何もしていないのに改名成功として表示されてしまう。）
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_rename_reports_already_exists_on_412() {
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("MOVE", "/dav/a.txt")
+            .match_header("Overwrite", "F")
+            .with_status(412)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        tokio::task::spawn_blocking(move || {
+            let err = fs
+                .rename(Path::new("/dav/a.txt"), "b.txt", None)
+                .expect_err("既存名への改名は失敗する");
+            assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        refused.assert_async().await;
+    }
+
+    /// 複製も同じく、宛先が既存ならエラーにすること。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_duplicate_item_reports_already_exists_on_412() {
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("COPY", "/dav/a.txt")
+            .match_header("Overwrite", "F")
+            .with_status(412)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        tokio::task::spawn_blocking(move || {
+            let err = fs
+                .duplicate_item(
+                    Path::new("/dav/a.txt"),
+                    Path::new("/dav"),
+                    "a - コピー.txt",
+                    None,
+                )
+                .expect_err("既存名への複製は失敗する");
+            assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        refused.assert_async().await;
     }
 }

@@ -16,6 +16,10 @@
 //! `/` を補うこと自体が意味を成さない。それらで 3xx を受けたときは追従せず、
 //! [`map_status`] が原因の手掛かり（末尾 `/` かベース URL か）を載せたエラーにする（#962）。
 //!
+//! `DELETE` / `COPY` / `MOVE` はこの再試行に**依存している**。対象がコレクションかを
+//! 事前に調べる `PROPFIND` を廃した（#960）ため、末尾 `/` を要求するサーバーへの対応は
+//! この経路しか無い。
+//!
 //! # 認証（Basic / Digest の自動選択）
 //!
 //! 資格情報があれば、まず `Basic` を載せて送る。サーバーが `401` に
@@ -446,28 +450,25 @@ impl WebDavClient {
 
     /// `DELETE`。コレクションに対しては（RFC 4918 §9.6 により）再帰削除になる。
     ///
-    /// `is_collection` は [`is_collection`](super::filesystem) の PROPFIND が失敗すると
-    /// `false` に倒れる。その取りこぼしでコレクションを `/` 無しで叩いても、リダイレクト応答から
-    /// 末尾 `/` を補って再試行するので実害は出ない（#962）。
-    pub async fn delete(&self, path: &str, is_collection: bool) -> Result<(), AppError> {
+    /// 対象がコレクションかを**事前に調べない**（#960）。末尾 `/` を要求するサーバーには
+    /// リダイレクト応答から `/` を補って再試行する（#962）ため、種別を知る必要が無い。
+    pub async fn delete(&self, path: &str) -> Result<(), AppError> {
         let context = format!("DELETE {path}");
-        let url = self.url_for(path, is_collection);
+        let url = self.url_for(path, false);
         let response = self
             .send_with_slash_retry(&url, &context, |u| self.request(Method::DELETE, u))
             .await?;
         expect_success(&response, &context)
     }
 
-    /// `COPY`（サーバーサイドコピー）。`overwrite` が偽で宛先が既存なら 412 になる。
+    /// `COPY`（サーバーサイドコピー）。
     pub async fn copy(
         &self,
         src: &str,
         dest: &str,
-        is_collection: bool,
         overwrite: bool,
-    ) -> Result<(), AppError> {
-        self.copy_or_move(copy_method(), src, dest, is_collection, overwrite)
-            .await
+    ) -> Result<CopyMoveOutcome, AppError> {
+        self.copy_or_move(copy_method(), src, dest, overwrite).await
     }
 
     /// `MOVE`（サーバーサイド移動・改名）。
@@ -475,37 +476,43 @@ impl WebDavClient {
         &self,
         src: &str,
         dest: &str,
-        is_collection: bool,
         overwrite: bool,
-    ) -> Result<(), AppError> {
-        self.copy_or_move(move_method(), src, dest, is_collection, overwrite)
-            .await
+    ) -> Result<CopyMoveOutcome, AppError> {
+        self.copy_or_move(move_method(), src, dest, overwrite).await
     }
 
     /// `COPY` / `MOVE` の共通実装。宛先は `Destination` ヘッダーに**絶対 URL**で渡す
     /// （RFC 4918 §10.3）。
     ///
-    /// `DELETE` と同様、`is_collection` の取りこぼしはリダイレクト応答からの末尾 `/` 再試行で
-    /// 救う（#962）。ただし本動詞は「コレクションか否か」が送信元 URL だけでなく `Destination`
-    /// と `Depth` にも現れるため、**3 つとも送信元 URL の末尾 `/` から一貫して導く**
-    /// （片方だけコレクション扱いの要求を送らないため）。
+    /// # `Depth` を送らない理由（#960）
+    ///
+    /// 以前は対象がコレクションかを PROPFIND で確かめ、`Depth: infinity` / `0` を出し分けて
+    /// いた。しかし RFC 4918 §9.8.3（COPY）・§9.9.2（MOVE）は **`Depth` 省略時の既定を
+    /// infinity** と定めており、非コレクションでは意味を持たない。つまり送らなければ両方とも
+    /// 正しく、種別を知るための往復が丸ごと不要になる。
+    ///
+    /// 出し分けは危険でもあった: `Depth: 0` はコレクションの COPY では「配下を含めない」という
+    /// **別の操作**を意味し（§9.8.3）、MOVE では 400 になる（§9.9.2 が infinity 以外を禁じる）。
+    /// 種別判定を外した以上、既定に委ねるのが唯一安全な選択になる。
+    ///
+    /// 送信元 URL も `/` なしで送り、必要なら末尾 `/` 再試行で救う（#962）。ただし
+    /// `Destination` は**送信元 URL の末尾 `/` から一貫して導く**（片方だけコレクション扱いの
+    /// 要求を送らないため）。
     async fn copy_or_move(
         &self,
         method: Method,
         src: &str,
         dest: &str,
-        is_collection: bool,
         overwrite: bool,
-    ) -> Result<(), AppError> {
+    ) -> Result<CopyMoveOutcome, AppError> {
         let context = format!("{method} {src} -> {dest}");
-        let src_url = self.url_for(src, is_collection);
+        let src_url = self.url_for(src, false);
         let dest_as_file = self.url_for(dest, false);
         let dest_as_collection = self.url_for(dest, true);
         let response = self
             .send_with_slash_retry(&src_url, &context, |u| {
                 // 再試行で `/` が補われた＝サーバーがコレクションだと示したのと同じ。
-                let as_collection = u.ends_with('/');
-                let dest_url = if as_collection {
+                let dest_url = if u.ends_with('/') {
                     &dest_as_collection
                 } else {
                     &dest_as_file
@@ -513,12 +520,28 @@ impl WebDavClient {
                 self.request(method.clone(), u)
                     .header("Destination", dest_url)
                     .header("Overwrite", if overwrite { "T" } else { "F" })
-                    // コレクションの COPY は配下ごと（RFC 4918 §9.8.3 の既定 infinity）。
-                    .header("Depth", if as_collection { "infinity" } else { "0" })
             })
             .await?;
-        expect_success(&response, &context)
+        // `Overwrite: F` の 412 は「宛先が既存」だけを意味する（RFC 4918 §9.8.5 / §9.9.4。
+        // 本クライアントは `If` ヘッダーを送らないので他の前提条件は絡まない）。エラーにせず
+        // 呼び出し側へ返し、衝突解決の判断材料にしてもらう（#960）。
+        if !overwrite && response.status() == StatusCode::PRECONDITION_FAILED {
+            return Ok(CopyMoveOutcome::DestinationExists);
+        }
+        expect_success(&response, &context).map(|()| CopyMoveOutcome::Completed)
     }
+}
+
+/// `COPY` / `MOVE` を投げた結果（#960）。
+///
+/// 宛先の存在確認に PROPFIND を使わず、`Overwrite: F` で投げて 412 が返るかで判定するため、
+/// 「失敗」ではなく通常の結果として区別する必要がある。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyMoveOutcome {
+    /// 転送が完了した。
+    Completed,
+    /// 宛先が既存で、`Overwrite: F` のため実行されなかった（412）。
+    DestinationExists,
 }
 
 /// 成功ステータス以外を [`AppError`] にする。
@@ -954,7 +977,7 @@ mod tests {
     use crate::infrastructure::webdav_filesystem::test_support::mock_client;
 
     /// コレクションを末尾 `/` 無しで DELETE して 301 になっても、`/` を補って成功すること。
-    /// （`is_collection()` は PROPFIND が失敗すると `false` に倒れるため実際に起こる。）
+    /// （種別を事前に調べなくなった（#960）ため、コレクションは常にこの経路を通る。）
     #[tokio::test]
     async fn test_delete_retries_with_trailing_slash_on_redirect() {
         let mut server = mockito::Server::new_async().await;
@@ -974,7 +997,7 @@ mod tests {
 
         let client = mock_client(&server);
         client
-            .delete("/dav/docs", false)
+            .delete("/dav/docs")
             .await
             .expect("末尾 / を補った再試行で成功する");
 
@@ -982,16 +1005,15 @@ mod tests {
         succeeded.assert_async().await;
     }
 
-    /// COPY の再試行では `Destination` と `Depth` もコレクション扱いへ揃うこと。
-    /// （送信元だけ `/` を補うと、宛先・深さと食い違う要求になる。）
+    /// COPY の再試行では `Destination` も `/` 終端へ揃うこと。
+    /// （送信元だけ `/` を補うと、宛先と食い違う要求になる。）
     #[tokio::test]
-    async fn test_copy_retry_aligns_destination_and_depth() {
+    async fn test_copy_retry_aligns_destination() {
         let mut server = mockito::Server::new_async().await;
         let base = format!("http://{}", server.host_with_port());
         let redirected = server
             .mock("COPY", "/dav/src")
             .match_header("Destination", format!("{base}/dav/dst").as_str())
-            .match_header("Depth", "0")
             .match_header("Overwrite", "T")
             .with_status(301)
             .with_header("Location", "/dav/src/")
@@ -1001,7 +1023,6 @@ mod tests {
         let succeeded = server
             .mock("COPY", "/dav/src/")
             .match_header("Destination", format!("{base}/dav/dst/").as_str())
-            .match_header("Depth", "infinity")
             // 再試行でも Overwrite の指示（＝衝突解決でユーザーが選んだ結果）は保つ。
             .match_header("Overwrite", "T")
             .with_status(201)
@@ -1011,12 +1032,44 @@ mod tests {
 
         let client = mock_client(&server);
         client
-            .copy("/dav/src", "/dav/dst", false, true)
+            .copy("/dav/src", "/dav/dst", true)
             .await
             .expect("再試行で成功する");
 
         redirected.assert_async().await;
         succeeded.assert_async().await;
+    }
+
+    /// COPY / MOVE が `Depth` ヘッダーを送らないこと（#960）。
+    ///
+    /// 送るには対象がコレクションかを知る必要があり、そのための PROPFIND が項目ごとの
+    /// 追加往復になっていた。RFC 4918 §9.8.3 / §9.9.2 は省略時の既定を infinity と定めるので、
+    /// **送らない**のが種別を知らずに済ませる唯一の正しい形になる。`Depth: 0` を送ると
+    /// コレクションの COPY は配下を落とし、MOVE は 400 になる。
+    #[tokio::test]
+    async fn test_copy_and_move_send_no_depth_header() {
+        let mut server = mockito::Server::new_async().await;
+        let copied = server
+            .mock("COPY", "/dav/src")
+            .match_header("Depth", mockito::Matcher::Missing)
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+        let moved = server
+            .mock("MOVE", "/dav/src")
+            .match_header("Depth", mockito::Matcher::Missing)
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client.copy("/dav/src", "/dav/dst", true).await.unwrap();
+        client.mv("/dav/src", "/dav/dst", true).await.unwrap();
+
+        copied.assert_async().await;
+        moved.assert_async().await;
     }
 
     /// MOVE も同じ経路を通ること、`Overwrite: F`（上書きしない）が正しくワイヤへ出ること。
@@ -1029,19 +1082,61 @@ mod tests {
             .mock("MOVE", "/dav/a.txt")
             .match_header("Destination", format!("{base}/dav/b.txt").as_str())
             .match_header("Overwrite", "F")
-            .match_header("Depth", "0")
             .with_status(201)
             .expect(1)
             .create_async()
             .await;
 
         let client = mock_client(&server);
-        client
-            .mv("/dav/a.txt", "/dav/b.txt", false, false)
-            .await
-            .expect("MOVE が成功する");
+        assert_eq!(
+            client.mv("/dav/a.txt", "/dav/b.txt", false).await.unwrap(),
+            CopyMoveOutcome::Completed
+        );
 
         moved.assert_async().await;
+    }
+
+    /// `Overwrite: F` の 412 は失敗ではなく「宛先が既存」として返ること（#960）。
+    ///
+    /// 宛先の存在確認 PROPFIND を廃した代わりの判定経路なので、ここがエラーに倒れると
+    /// 衝突解決の問い合わせごと消える（ユーザーに尋ねずに転送が失敗する）。
+    #[tokio::test]
+    async fn test_copy_reports_destination_exists_on_412() {
+        let mut server = mockito::Server::new_async().await;
+        let attempted = server
+            .mock("COPY", "/dav/src")
+            .match_header("Overwrite", "F")
+            .with_status(412)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        assert_eq!(
+            client.copy("/dav/src", "/dav/dst", false).await.unwrap(),
+            CopyMoveOutcome::DestinationExists
+        );
+
+        attempted.assert_async().await;
+    }
+
+    /// `Overwrite: T` で送ったのに 412 が返るのは前提条件の違反ではない（本クライアントは
+    /// `If` ヘッダーを送らない）ので、宛先既存として飲み込まずエラーにすること。
+    #[tokio::test]
+    async fn test_412_with_overwrite_true_is_an_error() {
+        let mut server = mockito::Server::new_async().await;
+        let _attempted = server
+            .mock("MOVE", "/dav/src")
+            .with_status(412)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client
+            .mv("/dav/src", "/dav/dst", true)
+            .await
+            .expect_err("上書き指示付きの 412 は説明が付かないので表面化させる");
+        assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
     }
 
     /// 末尾 `/` と無関係なリダイレクト（http→https 昇格等）では再試行しないこと。
@@ -1068,7 +1163,7 @@ mod tests {
 
         let client = mock_client(&server);
         let err = client
-            .delete("/dav/a.txt", false)
+            .delete("/dav/a.txt")
             .await
             .expect_err("転送先が別ホストなのでリダイレクトのまま失敗する");
 
@@ -1083,6 +1178,9 @@ mod tests {
     ///
     /// `Location` を返さない 301 を使う。転送先が分かるときは「同じパス＋`/`」判定でも
     /// 止まってしまい、末尾 `/` ガードそのものを検証できないため。
+    ///
+    /// 呼び出し側の `to_server_path` は `/` 終端を作らないが、本メソッドはパス文字列を
+    /// そのまま受ける（末尾 `/` 再試行の 2 回目も同じ経路を通る）ので、ガードは要る。
     #[tokio::test]
     async fn test_no_retry_when_url_already_ends_with_slash() {
         let mut server = mockito::Server::new_async().await;
@@ -1101,7 +1199,7 @@ mod tests {
 
         let client = mock_client(&server);
         client
-            .delete("/dav/docs", true)
+            .delete("/dav/docs/")
             .await
             .expect_err("リダイレクトのまま失敗する");
 
@@ -1129,7 +1227,7 @@ mod tests {
 
         let client = mock_client(&server);
         client
-            .delete("/dav/docs", false)
+            .delete("/dav/docs")
             .await
             .expect("転送先不明でも `/` 付きで一度試す");
 
@@ -1179,7 +1277,7 @@ mod tests {
 
         let client = mock_client(&server);
         let err = client
-            .delete("/dav/docs", false)
+            .delete("/dav/docs")
             .await
             .expect_err("2 回目も 301 なら失敗する");
         let text = err.to_string();
@@ -1198,10 +1296,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server);
-        let err = client
-            .delete("/dav/gone", false)
-            .await
-            .expect_err("404 は失敗");
+        let err = client.delete("/dav/gone").await.expect_err("404 は失敗");
         assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
     }
 
@@ -1275,7 +1370,7 @@ mod tests {
 
         let client = mock_client(&server);
         client
-            .delete("/dav/a.txt", false)
+            .delete("/dav/a.txt")
             .await
             .expect("Digest で再送して成功する");
 
@@ -1320,8 +1415,8 @@ mod tests {
             .await;
 
         let client = mock_client(&server);
-        client.delete("/dav/a.txt", false).await.unwrap();
-        client.delete("/dav/b.txt", false).await.unwrap();
+        client.delete("/dav/a.txt").await.unwrap();
+        client.delete("/dav/b.txt").await.unwrap();
         client.mkcol("/dav/sub").await.unwrap();
 
         first.assert_async().await;
@@ -1343,7 +1438,7 @@ mod tests {
 
         let client = mock_client(&server);
         let err = client
-            .delete("/dav/a.txt", false)
+            .delete("/dav/a.txt")
             .await
             .expect_err("401 のまま失敗する");
 
@@ -1369,7 +1464,7 @@ mod tests {
 
         let client = mock_client(&server);
         let err = client
-            .delete("/dav/a.txt", false)
+            .delete("/dav/a.txt")
             .await
             .expect_err("資格情報が誤っていれば失敗する");
 
@@ -1396,7 +1491,7 @@ mod tests {
 
         let client = anonymous_mock_client(&server);
         client
-            .delete("/dav/a.txt", false)
+            .delete("/dav/a.txt")
             .await
             .expect_err("匿名では 401 のまま");
 
@@ -1421,7 +1516,7 @@ mod tests {
 
         let client = mock_client(&server);
         // Basic のまま 204 が返る＝方式が確定した。
-        client.delete("/dav/a.txt", false).await.unwrap();
+        client.delete("/dav/a.txt").await.unwrap();
         let url = client.url_for("/dav/b.txt", false);
         client.refresh_auth_for_transfer(&url).await;
 
@@ -1536,7 +1631,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server);
-        client.delete("/dav/a.txt", false).await.unwrap();
+        client.delete("/dav/a.txt").await.unwrap();
         let url = client.url_for("/dav/big.bin", false);
         client.refresh_auth_for_transfer(&url).await;
         client.put_empty("/dav/big.bin").await.unwrap();

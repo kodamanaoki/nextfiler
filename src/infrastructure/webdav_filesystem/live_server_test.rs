@@ -25,19 +25,24 @@
 //! 流したときに、設定していない開発者の手元で失敗させないため）。書き込み系テストは
 //! `NEXTFILER_WEBDAV_PATH` 配下に一時ディレクトリを作り、最後に削除する。
 //!
-//! # 検証済みのサーバー（2026-07-21、Digest 行は 2026-07-23）
+//! # 検証済みのサーバー（最終確認 2026-07-23、#960 の 7 本目を含む）
 //!
 //! | サーバー | 構成 | 結果 |
 //! |---|---|---|
-//! | wsgidav 4.3.5 | 平文 HTTP（`webdav://localhost:8080/`） | 5/5 成功 |
-//! | wsgidav 4.3.5 | HTTPS・自己署名（`davs://localhost:8443/`、証明書 TOFU 経路） | 5/5 成功 |
-//! | Nextcloud 33.0.6 | 平文 HTTP・ベースパス `/remote.php/dav/files/alice/...` | 5/5 成功 |
-//! | wsgidav 4.3.5 | 平文 HTTP・**Digest のみ**（`accept_basic: false`、ポート 8082） | 6/6 成功 |
-//! | wsgidav 4.3.5 | HTTPS 自己署名・**Digest のみ**（ポート 8444、証明書 TOFU と併用） | 6/6 成功 |
+//! | wsgidav 4.3.5 | 平文 HTTP（`webdav://localhost:8080/`） | 7/7 成功 |
+//! | wsgidav 4.3.5 | HTTPS・自己署名（`davs://localhost:8443/`、証明書 TOFU 経路） | 7/7 成功 |
+//! | Nextcloud 33.0.6 | 平文 HTTP・ベースパス `/remote.php/dav/files/alice/...` | 7/7 成功 |
+//! | wsgidav 4.3.5 | 平文 HTTP・**Digest のみ**（`accept_basic: false`、ポート 8082） | 7/7 成功 |
+//! | wsgidav 4.3.5 | HTTPS 自己署名・**Digest のみ**（ポート 8444、証明書 TOFU と併用） | 7/7 成功 |
 //!
 //! Digest の 2 行は「Basic を一切受け付けないサーバー」で、列挙・1 MiB のストリーミング往復・
 //! サーバーサイド COPY/MOVE・衝突解決までを含めて通ることを確認したもの（#961）。
 //! チャレンジは `Digest realm="/", nonce="...", algorithm=MD5, qop="auth"`。
+//!
+//! 5 構成とも、種別判定の `PROPFIND` を廃した後（#960）のコレクション COPY / MOVE / 改名 /
+//! 再帰 DELETE が配下ごと正しく処理されることを確認している。wsgidav のアクセスログでは
+//! `COPY` / `MOVE` / `DELETE` が先行 `PROPFIND` なしの単発リクエストとして届き、`Depth` を
+//! 送っていないにもかかわらずサーバー側が `depth=infinity` と解釈していた。
 //!
 //! 実運用サーバー特有の点として、Nextcloud の**深いベースパス**（`/remote.php/dav/files/<user>`）
 //! でも一覧・往復・衝突解決が通ることを確認した。パーセントエンコードの往復は、共有直下に
@@ -257,6 +262,108 @@ fn live_roundtrip_create_upload_copy_move_delete() {
         .delete_items(std::slice::from_ref(&work_path), None, None, None, None)
         .expect("DELETE work dir");
     assert!(!fs.exists(&work_path), "削除後は存在しないこと");
+}
+
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_collection_copy_move_keeps_children() {
+    // コレクションの COPY / MOVE で**配下が付いてくる**ことを実サーバーで確かめる（#960）。
+    //
+    // 対象がコレクションかを事前に調べるのをやめ、`Depth` を送らずに RFC 4918 §9.8.3 /
+    // §9.9.2 の既定（infinity）へ委ねている。ここが `Depth: 0` へ退行すると、**サーバーは
+    // 201 を返すのに中身が空のディレクトリができる**という静かな取りこぼしになる。
+    // モックでは「送ったヘッダー」しか見られないので、実サーバーでしか捕まらない。
+    let Some((_d, fs, base)) = connect() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+    let writable = fs.as_writable().expect("webdav is writable");
+
+    let work = format!(
+        "{}/nextfiler-tree-{}",
+        base.trim_end_matches('/'),
+        std::process::id()
+    );
+    let work_path = PathBuf::from(&work);
+    let _guard = WorkDirGuard::create(&fs, work_path.clone());
+
+    // work/tree/leaf.txt と、コピー・移動の受け皿を用意する。
+    let tree = PathBuf::from(format!("{work}/tree"));
+    writable.create_dir(&tree, None).expect("MKCOL tree");
+    let leaf = PathBuf::from(format!("{work}/tree/leaf.txt"));
+    {
+        let payload = b"leaf";
+        let mut writer = writable
+            .open_write(&leaf, Some(payload.len() as u64), None, None)
+            .expect("open_write leaf");
+        writer.write_all(payload).expect("write leaf");
+        writer.flush().expect("flush leaf");
+    }
+    let copy_dest = PathBuf::from(format!("{work}/copy-dest"));
+    writable
+        .create_dir(&copy_dest, None)
+        .expect("MKCOL copy-dest");
+    let move_dest = PathBuf::from(format!("{work}/move-dest"));
+    writable
+        .create_dir(&move_dest, None)
+        .expect("MKCOL move-dest");
+
+    let delegate = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&delegate, false);
+
+    // COPY: 配下ごと複製されること（コピー元も残ること）。
+    writable
+        .copy_items(
+            std::slice::from_ref(&tree),
+            None,
+            &copy_dest,
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .expect("server-side COPY of a collection");
+    assert!(
+        fs.exists(&PathBuf::from(format!("{work}/copy-dest/tree/leaf.txt"))),
+        "コレクションの COPY は配下ごと複製されること（Depth の取りこぼし検出）"
+    );
+    assert!(fs.exists(&leaf), "COPY 後もコピー元の配下が残ること");
+
+    // MOVE: 配下ごと移り、元が消えること。
+    writable
+        .move_items(
+            std::slice::from_ref(&tree),
+            None,
+            &move_dest,
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .expect("server-side MOVE of a collection");
+    assert!(
+        fs.exists(&PathBuf::from(format!("{work}/move-dest/tree/leaf.txt"))),
+        "コレクションの MOVE は配下ごと移ること"
+    );
+    assert!(!fs.exists(&tree), "MOVE 後は移動元が消えていること");
+
+    // 改名（コレクション相手の MOVE）。
+    let moved = PathBuf::from(format!("{work}/move-dest/tree"));
+    writable
+        .rename(&moved, "renamed-tree", None)
+        .expect("MOVE rename of a collection");
+    assert!(
+        fs.exists(&PathBuf::from(format!(
+            "{work}/move-dest/renamed-tree/leaf.txt"
+        ))),
+        "改名後も配下が付いてくること"
+    );
+
+    // 削除（コレクションの再帰 DELETE）。
+    writable
+        .delete_items(std::slice::from_ref(&move_dest), None, None, None, None)
+        .expect("DELETE collection");
+    assert!(!fs.exists(&move_dest), "削除後は存在しないこと");
 }
 
 /// 指定した選択を返すだけの `JobUiDelegate`（衝突解決の分岐を実サーバーで確かめるため）。
