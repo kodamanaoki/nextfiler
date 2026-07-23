@@ -78,6 +78,13 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 
 - `open_read(path)` — 読み取りストリーム。既定は `Unsupported` エラー。**読めるなら実装必須**。
 - `preserves_listing_order()` — 合成リスティングで表示順を固定したいとき `true`。
+- `case_sensitivity()` — パスの大小を区別するなら `CaseSensitivity::Sensitive`（#970）。既定は
+  `Insensitive`（Windows ローカル FS の挙動）。一括リネームの衝突検出がこの宣言でキーの
+  正規化を切り替えるため、区別するサーバー（`sftp://` / `ftp://` / `webdav://`）は必ず宣言する。
+  宣言し忘れると `readme.txt` → `README.TXT` が「自分自身への改名」と誤認され、既存ファイルとの
+  衝突を検出できない（サーバー次第では黙って上書きになる）。大小非区別のクラウド
+  （OneDrive / SharePoint / Dropbox / Box）は既定のままでよい。Google Drive は同名共存を許すため
+  パスキーでは扱えず、能力ベースの一意名解決（`resolve_existing`）の領分。
 - `parent(path)` / `get_display_name(path)` / `canonicalize_path(path)` /
   `resolve_canonical_path(path)` / `resolve_virtual_path(path)` — 必要に応じて。
 
@@ -131,7 +138,13 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 - `is_fatal_disconnect(err)` — セッション断の判定。既定の `is_disconnect_io_error`（ソケット由来の
   `ConnectionReset` / `BrokenPipe` / `UnexpectedEof` / `TimedOut` 等）をそのまま使える。
 - ポリシー hook — `finalize_listing` / `progress_name` / `requires_create_before_write` /
-  `supports_native_transfer`。
+  `supports_native_transfer` / `case_sensitivity`。
+- `case_sensitivity()` — **既定は `Sensitive`**（接続型プロトコルの相手は POSIX 系サーバーが大半で
+  `readme.txt` と `README.TXT` が共存しうる、#970）。`ConnectionFileSystem` がこの宣言を
+  `FileSystem::case_sensitivity` としてそのまま公開する。非区別のサーバー（Windows 上の FTP
+  サーバー等）で宣言がずれても、衝突判定がディレクトリ列挙の実表記と突き合わせる限り
+  （一括リネームの通常経路）大小のみ変える改名は従来どおり通る。誤検出に出るのは 1 件ずつ
+  サーバーへ存在確認するフォールバック経路だけで、見逃して既存ファイルを失う側より安全。
 
 **基盤が保証する契約（provider が前提にしてよい点）:**
 
@@ -218,6 +231,7 @@ HTTP 接続の再利用は reqwest の内部プールが担うため、接続プ
 | `delete_one` | `DELETE`。コレクションは RFC 4918 §9.6 によりサーバー側で再帰削除される |
 | `copy_one` / native | **`COPY` / `MOVE` の双方をサーバーサイドで実装**し `supports_native_transfer = true` で opt-in。同一サーバー内のコピー・移動が download+upload なしに完結する（FTP が `false` だった点と対照的） |
 | リダイレクト | 自動追従を**無効化**（reqwest 既定はメソッドを GET へ落とし `PROPFIND` が壊れる）。末尾 `/` を補って 1 回だけ再試行する |
+| `case_sensitivity` | `Sensitive`（#970）。リソースパスの大小を区別する前提で、一括リネームが「大小のみ変わる新名」を既存リソースと突き合わせる |
 | タイムアウト | リクエスト全体の上限は置かない（大きな転送を打ち切らないため）。`connect_timeout` と `read_timeout`（無通信時間）のみ |
 
 ロック（`LOCK`/`UNLOCK`）・版管理（DeltaV）・Nextcloud 固有拡張（共有 API・チャンクアップロード）・

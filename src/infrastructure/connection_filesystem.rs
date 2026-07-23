@@ -25,7 +25,8 @@ pub use pool::ConnectionPool;
 use crate::domain::connection_provider::ConnectionProvider;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, ListingSink, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
+    CaseSensitivity, FileItem, FileSystem, ListingSink, ProgressInfo, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,6 +103,11 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
         self.pool
             .with_session_read(|s| self.pool.provider().stat(s, path))
             .is_ok()
+    }
+
+    /// 大小区別はプロトコル固有点なので provider の宣言をそのまま公開する（#970）。
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.pool.provider().case_sensitivity()
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -311,6 +317,14 @@ mod tests {
         let mut names: Vec<_> = sink.items.iter().map(|i| i.name.clone()).collect();
         names.sort();
         assert_eq!(names, vec!["a.txt", "sub"]);
+    }
+
+    /// #970: 接続型プロトコルは既定で大小を区別する。ここがずれると一括リネームの
+    /// 衝突検出が `readme.txt` → `README.TXT` を「自分自身」と誤認する。
+    #[test]
+    fn test_case_sensitivity_follows_provider() {
+        let fs = fs_with(MockRemote::with_dirs(&["/"]));
+        assert_eq!(fs.case_sensitivity(), CaseSensitivity::Sensitive);
     }
 
     #[test]

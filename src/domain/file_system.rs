@@ -22,6 +22,42 @@ impl FileType {
     }
 }
 
+/// ファイルシステムがパスの大文字小文字を区別するか（#970）。
+///
+/// [`FileSystem::case_sensitivity`] が宣言し、パス同士の同一性を判定する側
+/// （一括リネームの衝突検出など）が [`key`](Self::key) で比較キーを作る。判定側が独自に
+/// 小文字化すると FS の実態とずれるため、正規化はこの型に集約する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseSensitivity {
+    /// 大小を区別しない（Windows ローカル、および大小非区別のクラウド）。
+    /// `readme.txt` と `README.TXT` は同一のパスを指す。
+    Insensitive,
+    /// 大小を区別する（`sftp://` / `ftp://` / `webdav://` のサーバー側）。
+    /// `readme.txt` と `README.TXT` は別々に共存できる。
+    Sensitive,
+}
+
+impl CaseSensitivity {
+    /// パスを同一性比較用のキーへ正規化する。
+    ///
+    /// 区切りは `/` に揃え、大小を区別しない FS ではさらに小文字化する。同じ集合を作る側と
+    /// 引く側が別々に正規化するとキーがずれて既存パスを取りこぼすため、双方が必ずこの
+    /// メソッドを通ること。
+    ///
+    /// **区切りを揃えるのは必須**: リモート FS（`sftp://` / `ftp://` / `webdav://`）のパスは
+    /// `/` 区切りだが、`Path::join` は Windows の区切り `\` を挿入する
+    /// （`/d/a.txt` の親へ `B.TXT` を足すと `/d\B.TXT`）。`Path` 同士の比較は区切りを同一視
+    /// するので気づきにくいが、**文字列キーはこれで必ず食い違う**。揃えないと、リモート FS
+    /// では既存ファイル衝突をどのキーでも引けない。
+    pub fn key(self, path: &Path) -> String {
+        let s = path.to_string_lossy().replace('\\', "/");
+        match self {
+            Self::Insensitive => s.to_lowercase(),
+            Self::Sensitive => s,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProgressInfo {
     pub total_items: usize,
@@ -179,6 +215,20 @@ pub trait FileSystem: Send + Sync {
     /// 対応していないファイルシステムでは入力をそのまま返す。
     fn canonicalize_path(&self, path: &Path) -> PathBuf {
         path.to_path_buf()
+    }
+
+    /// パスの大文字小文字を区別する FS か（#970）。
+    ///
+    /// 既定は [`CaseSensitivity::Insensitive`]（Windows ローカル FS の挙動）。大小を区別する
+    /// サーバー（`sftp://` / `ftp://` / `webdav://`）が [`CaseSensitivity::Sensitive`] を返し、
+    /// パス同一性を判定する側（一括リネームの衝突検出）が判定を切り替える。これが実態と
+    /// ずれると、大小のみ変わる改名で既存ファイルとの衝突を検出できない。
+    ///
+    /// 大小非区別のクラウド（OneDrive / SharePoint / Dropbox / Box）は既定のままでよい。
+    /// Google Drive は同名ファイルの共存自体を許すため、パスキーによる衝突検出では扱えず
+    /// 能力ベースの一意名解決（#774）の領分となる。ここでは既定のままとする。
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        CaseSensitivity::Insensitive
     }
 
     /// Open a path for reading bytes
@@ -473,6 +523,48 @@ mod tests {
         assert!(!mk(0x10, FileType::ParentDir).is_hidden());
     }
 
+    #[test]
+    fn case_sensitivity_key_normalizes_only_when_insensitive() {
+        // #970: 区別しない FS は小文字化、区別する FS は表記をそのまま比較キーにする。
+        let upper = Path::new("C:\\d\\README.TXT");
+        let lower = Path::new("C:\\d\\readme.txt");
+        assert_eq!(
+            CaseSensitivity::Insensitive.key(upper),
+            CaseSensitivity::Insensitive.key(lower),
+            "非区別では大小違いは同一キー"
+        );
+        assert_ne!(
+            CaseSensitivity::Sensitive.key(upper),
+            CaseSensitivity::Sensitive.key(lower),
+            "区別する FS では別キー"
+        );
+        assert_eq!(
+            CaseSensitivity::Sensitive.key(upper),
+            "C:/d/README.TXT",
+            "区別する FS は大小を変えない（区切りだけ揃える）"
+        );
+    }
+
+    /// #970: 区切りは `/` に揃える。`Path::join` は `/` 区切りのリモートパスにも Windows の
+    /// `\` を挿入するため、揃えないと同じ位置を指すパスが別キーになり衝突を引けない。
+    #[test]
+    fn case_sensitivity_key_normalizes_separators() {
+        // `Path::join` が実際に作る形（`/d` + `B.TXT` → `/d\B.TXT`）と、列挙が返す形。
+        let joined = Path::new("/d").join("B.TXT");
+        assert_eq!(
+            joined.to_string_lossy(),
+            "/d\\B.TXT",
+            "Windows の join は `\\` を挿入する（この前提が崩れたら本テストを見直す）"
+        );
+        for case in [CaseSensitivity::Sensitive, CaseSensitivity::Insensitive] {
+            assert_eq!(
+                case.key(&joined),
+                case.key(Path::new("/d/B.TXT")),
+                "区切り違いは同一キー: {case:?}"
+            );
+        }
+    }
+
     // Two minimal stub types with different Rust types to simulate Local vs SharePoint.
     struct FsA;
     struct FsB;
@@ -515,6 +607,13 @@ mod tests {
         fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
             unimplemented!()
         }
+    }
+
+    #[test]
+    fn case_sensitivity_defaults_to_insensitive() {
+        // #970: 既定は Windows ローカル FS の挙動。宣言しない FS は従来どおり非区別。
+        let fs: Arc<dyn FileSystem> = Arc::new(FsA);
+        assert_eq!(fs.case_sensitivity(), CaseSensitivity::Insensitive);
     }
 
     #[test]

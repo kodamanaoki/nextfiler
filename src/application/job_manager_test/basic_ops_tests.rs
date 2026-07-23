@@ -243,6 +243,7 @@ fn test_request_rename() {
 #[test]
 fn test_request_batch_rename() {
     use crate::application::batch_rename::{ExtensionScope, FixedStringReplace, build_plan};
+    use crate::domain::file_system::CaseSensitivity;
 
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -254,7 +255,13 @@ fn test_request_batch_rename() {
         (PathBuf::from("C:\\d\\keep.txt"), "keep.txt".to_string()), // Unchanged
         (PathBuf::from("C:\\d\\old2.txt"), "old2.txt".to_string()),
     ];
-    let plan = build_plan(&items, &rule, ExtensionScope::Stem, |_| false);
+    let plan = build_plan(
+        &items,
+        &rule,
+        ExtensionScope::Stem,
+        CaseSensitivity::Insensitive,
+        |_| false,
+    );
     service.request_batch_rename(plan, fs.clone());
 
     thread::sleep(Duration::from_millis(100));
@@ -289,6 +296,7 @@ fn test_request_batch_rename() {
 #[test]
 fn test_request_batch_rename_no_applicable_returns_none() {
     use crate::application::batch_rename::{ExtensionScope, FixedStringReplace, build_plan};
+    use crate::domain::file_system::CaseSensitivity;
 
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -297,7 +305,13 @@ fn test_request_batch_rename_no_applicable_returns_none() {
     // ヒットしないルール → 全項目 Unchanged → 実行対象 0 件。
     let rule = FixedStringReplace::new("zzz", "yyy");
     let items = vec![(PathBuf::from("C:\\d\\a.txt"), "a.txt".to_string())];
-    let plan = build_plan(&items, &rule, ExtensionScope::Stem, |_| false);
+    let plan = build_plan(
+        &items,
+        &rule,
+        ExtensionScope::Stem,
+        CaseSensitivity::Insensitive,
+        |_| false,
+    );
     let job_id = service.request_batch_rename(plan, fs.clone());
 
     thread::sleep(Duration::from_millis(100));
