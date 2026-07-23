@@ -1,4 +1,4 @@
-//! DriveBar（#832）。利用可能なドライブ（`C:` 等）を選択する自前描画コントロール。
+//! DriveBar（#832）。利用可能なドライブ（`C:\` 等）を選択する自前描画コントロール。
 //!
 //! 以前は素の `WC_COMBOBOX`（`CBS_DROPDOWNLIST`）だったが、ヘッダー帯へ Mica を広げた
 //! （#822）結果、システム COMBOBOX の描画がグラス面でアルファ 0 を残して**退色**した
@@ -11,8 +11,10 @@
 //!
 //! トレイト [`DriveBarOperation`](crate::presentation::components::specs::DriveBarOperation) の
 //! 契約（`add_drive` / `get_selected_drive` / `select_drive_from_path` 等）と、選択時に親へ
-//! 送る `WM_COMMAND(id, CBN_SELCHANGE)` は従来どおりのため、呼び出し側（`pane_controller` /
-//! `control.rs` / 初期化）とナビゲーション経路は無変更。
+//! 送る `WM_COMMAND(id, CBN_SELCHANGE)` は #832 の置換時点では従来どおりで、呼び出し側
+//! （`pane_controller` / `control.rs` / 初期化）とナビゲーション経路は無変更だった。ただし
+//! 通知の**条件**だけはその後システム COMBOBOX から意図的に外している（#972。同一項目の
+//! 再選択でも通知する。[`event_handler`] 参照）。
 
 use crate::presentation::theme::DriveBarColors;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -38,8 +40,13 @@ use state::DriveBarState;
 
 /// `path` のドライブレター（`X:`）に一致する `drives` 内のインデックスを返す。
 ///
-/// ディスク配下でないパス（ホーム/セクション/クラウド）や一致なしでは `None`。比較は
-/// 大文字小文字を無視する（`list_drives` は `"C:"`、パスは `C:\...` を渡してくる）。
+/// ディスク配下でないパス（ホーム/セクション/クラウド）や一致なしでは `None`。
+///
+/// 比較は大文字小文字を無視し、**項目側の末尾区切り（`\` / `/`）を落としてから**行う。
+/// 項目の供給元 `FileSystem::list_drives()` はローカルで `"C:\"` 形式を返す一方、パスから
+/// 作れるのは `"C:"` なので、素の完全一致では永久に噛み合わない（#972）。自前描画化（#832）
+/// 以前は `CB_FINDSTRING` の**前方一致**が `"C:"` を `"C:\"` に噛み合わせており、完全一致へ
+/// 置き換えた時点でこの正規化が必要になっていた。
 fn drive_index_for_path(drives: &[String], path: &str) -> Option<usize> {
     let path = std::path::Path::new(path);
     let std::path::Component::Prefix(prefix) = path.components().next()? else {
@@ -49,9 +56,10 @@ fn drive_index_for_path(drives: &[String], path: &str) -> Option<usize> {
         return None;
     };
     let drive_str = format!("{}:", (disk_byte as char).to_ascii_uppercase());
-    drives
-        .iter()
-        .position(|d| d.eq_ignore_ascii_case(&drive_str))
+    drives.iter().position(|d| {
+        d.trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(&drive_str)
+    })
 }
 
 pub struct DriveBar {
@@ -255,8 +263,11 @@ impl Drop for DriveBar {
 mod tests {
     use super::drive_index_for_path;
 
+    /// 項目は実際の供給元 `FileSystem::list_drives()` と同じ **末尾 `\` 付き**の形式。
+    /// 以前のフィクスチャは `"C:"` 形式で実データと乖離しており、#972（末尾 `\` の不一致で
+    /// 一切選択されない）を緑のまま通していた。
     fn drives() -> Vec<String> {
-        vec!["C:".to_string(), "D:".to_string(), "Z:".to_string()]
+        vec!["C:\\".to_string(), "D:\\".to_string(), "Z:\\".to_string()]
     }
 
     #[test]
@@ -265,9 +276,29 @@ mod tests {
     }
 
     #[test]
+    fn matches_drive_root_path() {
+        // ドライブ直下（起動引数 / IPC で開く典型）でも一致する。
+        assert_eq!(drive_index_for_path(&drives(), r"Z:\"), Some(2));
+    }
+
+    #[test]
     fn match_is_case_insensitive() {
-        // list_drives の "C:" に対しパスが小文字ドライブでも一致する。
+        // list_drives の "C:\" に対しパスが小文字ドライブでも一致する。
         assert_eq!(drive_index_for_path(&drives(), r"c:\users"), Some(0));
+    }
+
+    #[test]
+    fn matches_regardless_of_item_trailing_separator() {
+        // 項目側の末尾区切りは正規化する。"C:\" / "C:/" / "C:" のいずれの供給形式でも一致する
+        // （#972: `list_drives` は "C:\" を返すが、素の完全一致は "C:" としか噛み合わなかった）。
+        let variants = ["C:\\".to_string(), "C:/".to_string(), "C:".to_string()];
+        for d in variants {
+            assert_eq!(
+                drive_index_for_path(std::slice::from_ref(&d), r"C:\Windows"),
+                Some(0),
+                "item {d:?} should match"
+            );
+        }
     }
 
     #[test]

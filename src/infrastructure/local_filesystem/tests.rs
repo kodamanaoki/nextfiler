@@ -819,3 +819,27 @@ fn as_watchable_watch_detects_real_file_creation() {
         "shared buffer should contain Added(created.txt); got {collected:?}"
     );
 }
+
+/// `list_drives()` の返り値形式（`"X:\"`）を固定する。
+///
+/// この文字列はドライブバーの項目としてそのまま `add_drive` へ渡り、
+/// `presentation::components::drive_bar::drive_index_for_path` の照合対象になる。形式が
+/// 変わると照合が静かに一致しなくなり、ドライブバーが現在パスに追随しなくなる（#972 の再発）。
+/// 照合側の単体テストは自前フィクスチャを使うため供給元の変更を検出できないので、
+/// ここで供給元の側から形式を固定する。
+#[test]
+fn test_list_drives_returns_drive_root_form() {
+    let fs = LocalFileSystem::new();
+    let drives = fs.list_drives().expect("list_drives should succeed");
+    assert!(!drives.is_empty(), "at least one drive must exist");
+    for d in &drives {
+        let chars: Vec<char> = d.chars().collect();
+        assert_eq!(chars.len(), 3, "drive entry must be 3 chars: {d:?}");
+        assert!(
+            chars[0].is_ascii_uppercase(),
+            "drive letter must be uppercase: {d:?}"
+        );
+        assert_eq!(chars[1], ':', "second char must be a colon: {d:?}");
+        assert_eq!(chars[2], '\\', "entry must end with a separator: {d:?}");
+    }
+}
