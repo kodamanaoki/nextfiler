@@ -23,9 +23,15 @@
 //!
 //! テーマ設定は [`publish`] で `LayoutController::apply_theme_all`（起動時・
 //! `WM_SETTINGCHANGE "ImmersiveColorSet"`・設定適用のすべてが通る唯一の点）から流し込む。
-//! 加えて [`palette`] は問い合わせのたびに `ThemeMode::System` を再解決するため、
-//! publish が届く前にシステム側が切り替わっていても「次回表示時」には追随する。
-//! 表示中のダイアログを塗り替える経路は持たない（受け入れ条件も次回表示時の追随のみ）。
+//!
+//! 実効モード（`ThemeMode::System` の解決）を決めるのは [`apply_to_dialog`] ただ 1 点で、
+//! 決めた値はそのダイアログが閉じるまでウィンドウプロパティへ凍結される（[`palette_for`]）。
+//! ここを問い合わせのたびに解決し直す作りにすると、開いたままのダイアログで背景と
+//! `WM_CTLCOLOR*` だけが新モードへ動き、`SetWindowTheme` やサブクラスを作成時にしか
+//! 掛けていない子（ネストしたパネル・ボタン・入力欄の枠）が旧モードのまま取り残されて
+//! 混在する。凍結しておけば、開いている窓は最後まで一貫し、次に開いた窓が新しいモードで
+//! 出る（受け入れ条件も「次回表示時に追随」）。設定より先にシステム側が切り替わっていても、
+//! 解決はダイアログ生成時に走るので追随する。
 
 use std::sync::Mutex;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -109,54 +115,65 @@ impl DialogPalette {
     }
 }
 
-/// 設定されたテーマと、そこから導いた配色・ブラシのキャッシュ。
+/// 明暗いずれか一方ぶんの配色と、その色で塗るブラシ。
 ///
 /// `HBRUSH` は `Send` でないため `isize` で保持する（UI スレッド単一で使う）。
-struct ThemeCache {
-    mode: ThemeMode,
-    accent: AccentColors,
-    is_dark: bool,
+struct Surface {
     palette: DialogPalette,
     window_brush: isize,
     field_brush: isize,
 }
 
-impl ThemeCache {
-    fn new(mode: ThemeMode, accent: AccentColors) -> Self {
-        let is_dark = resolve_is_dark(mode);
-        let mut cache = Self {
-            mode,
-            accent,
-            is_dark,
-            palette: DialogPalette::build(is_dark, accent),
-            window_brush: 0,
-            field_brush: 0,
-        };
-        cache.rebuild_brushes();
-        cache
-    }
-
-    /// 実効モードが変わっていれば配色とブラシを作り直す。
-    fn refresh(&mut self) {
-        let is_dark = resolve_is_dark(self.mode);
-        if is_dark == self.is_dark {
-            return;
-        }
-        self.is_dark = is_dark;
-        self.palette = DialogPalette::build(is_dark, self.accent);
-        self.rebuild_brushes();
-    }
-
-    fn rebuild_brushes(&mut self) {
+impl Surface {
+    fn new(is_dark: bool, accent: AccentColors) -> Self {
+        let palette = DialogPalette::build(is_dark, accent);
         unsafe {
-            for old in [self.window_brush, self.field_brush] {
-                if old != 0 {
-                    let _ = DeleteObject(HBRUSH(old as *mut _).into());
+            Self {
+                window_brush: CreateSolidBrush(palette.window_bg).0 as isize,
+                field_brush: CreateSolidBrush(palette.field_bg).0 as isize,
+                palette,
+            }
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            for h in [self.window_brush, self.field_brush] {
+                if h != 0 {
+                    let _ = DeleteObject(HBRUSH(h as *mut _).into());
                 }
             }
-            self.window_brush = CreateSolidBrush(self.palette.window_bg).0 as isize;
-            self.field_brush = CreateSolidBrush(self.palette.field_bg).0 as isize;
         }
+    }
+}
+
+/// 設定されたテーマと、明暗ぶんの配色キャッシュ。
+///
+/// 明暗を**両方**保持するのが要点で、表示中のダイアログが自分の作成時モードを凍結したまま
+/// （[`palette_for`]）塗り続けられるようにする。1 面だけ持って実効モードで差し替える作りだと、
+/// 開いたままのダイアログが背景だけ新モードに変わり、`SetWindowTheme` 済みの子は旧モードの
+/// まま、という混在が起きる。
+struct ThemeCache {
+    mode: ThemeMode,
+    accent: AccentColors,
+    dark: Surface,
+    light: Surface,
+}
+
+impl ThemeCache {
+    fn new(mode: ThemeMode, accent: AccentColors) -> Self {
+        Self {
+            mode,
+            accent,
+            dark: Surface::new(true, accent),
+            light: Surface::new(false, accent),
+        }
+    }
+
+    fn surface(&self, is_dark: bool) -> &Surface {
+        if is_dark { &self.dark } else { &self.light }
     }
 }
 
@@ -176,40 +193,89 @@ fn resolve_is_dark(mode: ThemeMode) -> bool {
 /// `LayoutController::apply_theme_all` から呼ぶ。`accent` を受け取るのは、問い合わせのたびに
 /// WinRT の `UISettings` を叩かずにトークンを組み直せるようにするため。
 pub fn publish(mode: ThemeMode, accent: AccentColors) {
-    let Ok(mut guard) = CACHE.lock() else {
-        return;
-    };
-    match guard.as_mut() {
-        Some(cache) if cache.mode == mode && cache.accent == accent => cache.refresh(),
-        _ => *guard = Some(ThemeCache::new(mode, accent)),
-    }
+    with_cache_mut(|cache| {
+        if cache.accent != accent {
+            *cache = ThemeCache::new(mode, accent);
+        } else {
+            cache.mode = mode;
+        }
+    });
 }
 
-/// キャッシュを最新化したうえで参照する。未初期化ならシステム設定から組み立てる。
-fn with_cache<R>(f: impl FnOnce(&ThemeCache) -> R) -> R {
+fn with_cache_mut<R>(f: impl FnOnce(&mut ThemeCache) -> R) -> R {
+    // 毒された Mutex でも配色を返せないと描画が壊れるため、中身を取り出して続行する。
+    // クリティカルセクションは色の組み立てだけで、途中で panic する経路は無い。
     let mut guard = match CACHE.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
     let cache = guard
         .get_or_insert_with(|| ThemeCache::new(ThemeMode::System, color_tokens::system_accent()));
-    cache.refresh();
     f(cache)
 }
 
-/// 現在のダイアログ配色。
-pub fn palette() -> DialogPalette {
-    with_cache(|c| c.palette)
+/// 設定モードから実効モードを解決する。**ダイアログを作る瞬間にだけ**呼ぶこと
+/// （表示中のダイアログはこれを呼ばず、凍結済みの値を使う）。
+fn resolve_current() -> bool {
+    with_cache_mut(|c| resolve_is_dark(c.mode))
+}
+
+/// 指定モードの配色。
+fn palette_of(is_dark: bool) -> DialogPalette {
+    with_cache_mut(|c| c.surface(is_dark).palette)
+}
+
+/// `window` に凍結された配色。凍結されていなければ現在の実効モードで解決する
+/// （[`apply_to_dialog`] より前に届いた描画メッセージ向けのフォールバック）。
+pub fn palette_for(window: HWND) -> DialogPalette {
+    palette_of(frozen_is_dark(window).unwrap_or_else(resolve_current))
 }
 
 /// ダイアログの地を塗るブラシ。`WM_ERASEBKGND` / `WM_CTLCOLOR*` の戻り値に使う。
-pub fn window_brush() -> HBRUSH {
-    with_cache(|c| HBRUSH(c.window_brush as *mut _))
+pub fn window_brush(is_dark: bool) -> HBRUSH {
+    with_cache_mut(|c| HBRUSH(c.surface(is_dark).window_brush as *mut _))
 }
 
 /// 入力欄の地を塗るブラシ。
-pub fn field_brush() -> HBRUSH {
-    with_cache(|c| HBRUSH(c.field_brush as *mut _))
+pub fn field_brush(is_dark: bool) -> HBRUSH {
+    with_cache_mut(|c| HBRUSH(c.surface(is_dark).field_brush as *mut _))
+}
+
+// ============================================================
+// モードの凍結
+// ============================================================
+
+/// 作成時に解決した明暗を保持するプロパティ名。
+///
+/// 値は 0 と「未設定」を区別するため 1（ライト）/ 2（ダーク）で入れる。
+const PROP_IS_DARK: PCWSTR = w!("nextfiler_dlg_theme_is_dark");
+
+/// `window` に作成時のモードを焼き付ける。以後この窓の描画は設定変更やシステムの
+/// 明暗切替に追随しない（受け入れ条件は「次回表示時に追随」）。
+fn freeze_is_dark(window: HWND, is_dark: bool) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let value = if is_dark { 2usize } else { 1usize };
+    unsafe {
+        let _ = SetPropW(window, PROP_IS_DARK, Some(HANDLE(value as *mut _)));
+    }
+}
+
+fn frozen_is_dark(window: HWND) -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    match unsafe { GetPropW(window, PROP_IS_DARK).0 } as usize {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// 焼き付けたモードを外す。ウィンドウ破棄時（`WM_NCDESTROY`）に呼ぶこと。
+pub fn release(window: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::RemovePropW;
+    unsafe {
+        let _ = RemovePropW(window, PROP_IS_DARK);
+    }
 }
 
 // ============================================================
@@ -218,10 +284,12 @@ pub fn field_brush() -> HBRUSH {
 
 /// `WM_CTLCOLOR*` へ暗色の配色を与える。
 ///
-/// ライトテーマ、または対象外のメッセージでは `None` を返し、呼び出し元の従来経路へ落とす。
-/// 共通 wnd_proc とコンテナ用サブクラス（[`install_container_subclass`]）の双方から使う。
-pub fn on_ctl_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    let p = palette();
+/// `host` はメッセージを受け取った側（ダイアログ本体、またはコンテナ）で、そこに凍結された
+/// モードで塗る。ライトテーマ、または対象外のメッセージでは `None` を返し、呼び出し元の
+/// 従来経路へ落とす。共通 wnd_proc とコンテナ用サブクラス（[`install_container_subclass`]）の
+/// 双方から使う。
+pub fn on_ctl_color(host: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let p = palette_for(host);
     if !p.is_dark {
         return None;
     }
@@ -248,7 +316,7 @@ pub fn on_ctl_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRES
                 );
                 SetBkColor(hdc, p.window_bg);
             }
-            Some(LRESULT(window_brush().0 as isize))
+            Some(LRESULT(window_brush(p.is_dark).0 as isize))
         }
         _ => None,
     }
@@ -266,7 +334,7 @@ fn fill_field(hdc: HDC, p: &DialogPalette, enabled: bool) -> LRESULT {
         );
         SetBkColor(hdc, p.field_bg);
     }
-    LRESULT(field_brush().0 as isize)
+    LRESULT(field_brush(p.is_dark).0 as isize)
 }
 
 fn is_enabled(hwnd: HWND) -> bool {
@@ -280,15 +348,18 @@ fn is_enabled(hwnd: HWND) -> bool {
 /// ダイアログ本体と全子孫コントロールへテーマを適用する。
 ///
 /// `WM_CREATE`（＝各ダイアログの `on_create` でコントロールを作り切ったあと）から 1 回呼ぶ。
-/// ライトテーマでは何もしない（ウィンドウは毎回作り直されるため、暗色を戻す必要がない）。
+/// ここが実効モードを解決する唯一の点で、解決した値はこのダイアログが閉じるまで凍結される
+/// （[`freeze_is_dark`]）。ライトテーマではモードを焼き付けるだけで何もしない（ウィンドウは
+/// 毎回作り直されるため、暗色を戻す必要がない）。
 pub fn apply_to_dialog(window: HWND) {
-    let p = palette();
-    set_immersive_dark_titlebar(window, p.is_dark);
-    if !p.is_dark {
+    let is_dark = resolve_current();
+    freeze_is_dark(window, is_dark);
+    set_immersive_dark_titlebar(window, is_dark);
+    if !is_dark {
         return;
     }
     dark_mode::allow_dark_mode_for_window(window, true);
-    theme_children(window, &p);
+    theme_children(window, &palette_of(true));
 }
 
 /// タイトルバーの明暗をテーマへ揃える。
@@ -475,6 +546,7 @@ fn forward(hwnd: HWND, prop: PCWSTR, message: u32, wparam: WPARAM, lparam: LPARA
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, old_proc);
             let _ = RemovePropW(hwnd, prop);
         }
+        release(hwnd);
     }
     // SAFETY: `old_proc` は `SetWindowLongPtrW(GWLP_WNDPROC)` が返した直前の wnd_proc であり、
     //         同一シグネチャの関数ポインタとして呼び出せる。
@@ -516,6 +588,8 @@ fn install_field_border_subclass(hwnd: HWND) {
     if subclass(hwnd, PROP_FIELD_OLD_PROC, field_border_subclass_proc) == 0 {
         return;
     }
+    // 枠を描くのは自分の `WM_NCPAINT` なので、モードもこのコントロール自身へ焼き付ける。
+    freeze_is_dark(hwnd, true);
     // 枠を描き直させる（サブクラス前に描かれた明色の窪み枠を消す）。
     unsafe {
         let _ = SetWindowPos(
@@ -553,7 +627,7 @@ fn paint_field_border(window: HWND) {
     use windows::Win32::Graphics::Gdi::{FrameRect, GetWindowDC, ReleaseDC};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-    let p = palette();
+    let p = palette_for(window);
     if !p.is_dark {
         return;
     }
@@ -583,7 +657,7 @@ fn paint_field_border(window: HWND) {
             right: outer.right - 1,
             bottom: outer.bottom - 1,
         };
-        let _ = FrameRect(hdc, &inner, field_brush());
+        let _ = FrameRect(hdc, &inner, field_brush(true));
         ReleaseDC(Some(window), hdc);
     }
 }
@@ -593,7 +667,11 @@ fn paint_field_border(window: HWND) {
 /// 二重適用は退避プロパティの有無で防ぐ。既存のサブクラス（設定ダイアログの
 /// `bm_panel_subclass_proc` 等）が居ても、その手前に挟まって残りを転送するだけなので壊さない。
 fn install_container_subclass(hwnd: HWND) {
-    subclass(hwnd, PROP_OLD_PROC, container_subclass_proc);
+    if subclass(hwnd, PROP_OLD_PROC, container_subclass_proc) == 0 {
+        return;
+    }
+    // 子の `WM_CTLCOLOR*` に答えるのはこのコンテナなので、モードもここへ焼き付ける。
+    freeze_is_dark(hwnd, true);
 }
 
 unsafe extern "system" fn container_subclass_proc(
@@ -605,7 +683,7 @@ unsafe extern "system" fn container_subclass_proc(
     if matches!(
         message,
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
-    ) && let Some(res) = on_ctl_color(message, wparam, lparam)
+    ) && let Some(res) = on_ctl_color(window, message, wparam, lparam)
     {
         return res;
     }
@@ -625,6 +703,21 @@ mod tests {
     #[test]
     fn system_mode_follows_the_registry() {
         assert_eq!(resolve_is_dark(ThemeMode::System), is_system_dark_mode());
+    }
+
+    #[test]
+    fn both_surfaces_stay_available_at_once() {
+        // 表示中のダイアログが作成時モードのまま塗り続けられるよう、明暗の配色とブラシは
+        // 同時に生きている必要がある（片方を実効モードで差し替える作りだと混在する）。
+        let dark = palette_of(true);
+        let light = palette_of(false);
+        assert!(dark.is_dark);
+        assert!(!light.is_dark);
+        assert_ne!(dark.window_bg, light.window_bg);
+        assert!(!window_brush(true).is_invalid());
+        assert!(!window_brush(false).is_invalid());
+        assert_ne!(window_brush(true), window_brush(false));
+        assert_ne!(field_brush(true), field_brush(false));
     }
 
     #[test]

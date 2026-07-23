@@ -90,7 +90,7 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         message,
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
     ) {
-        if let Some(res) = dialog_theme::on_ctl_color(message, wparam, lparam) {
+        if let Some(res) = dialog_theme::on_ctl_color(window, message, wparam, lparam) {
             return res;
         }
         if message == WM_CTLCOLORSTATIC {
@@ -108,7 +108,7 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     // WM_ERASEBKGND: ウィンドウクラスの hbrBackground は COLOR_WINDOW 固定なので、
     // ダークテーマでは地を自前で塗る（#903）。ライトは従来どおりクラスのブラシに任せる。
     if message == windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
-        let palette = dialog_theme::palette();
+        let palette = dialog_theme::palette_for(window);
         if palette.is_dark {
             use windows::Win32::Foundation::RECT;
             use windows::Win32::Graphics::Gdi::{FillRect, HDC};
@@ -117,10 +117,15 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
             let mut rect = RECT::default();
             unsafe {
                 let _ = GetClientRect(window, &mut rect);
-                let _ = FillRect(hdc, &rect, dialog_theme::window_brush());
+                let _ = FillRect(hdc, &rect, dialog_theme::window_brush(true));
             }
             return LRESULT(1);
         }
+    }
+
+    // 焼き付けたテーマ（`apply_to_dialog`）をウィンドウと一緒に片付ける。
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY {
+        dialog_theme::release(window);
     }
 
     let state_ptr =
@@ -156,7 +161,7 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
                     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
                     // ボタン帯もテーマ配色に従う（#903）。ライトのパレットは従来と同じ
                     // COLOR_BTNFACE / COLOR_BTNSHADOW なので、ライト時の見た目は変わらない。
-                    let palette = dialog_theme::palette();
+                    let palette = dialog_theme::palette_for(window);
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = unsafe { BeginPaint(window, &mut ps) };
                     let mut client_rect = RECT::default();
