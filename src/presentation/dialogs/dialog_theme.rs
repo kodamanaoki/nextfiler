@@ -62,6 +62,9 @@ pub struct DialogPalette {
     pub field_bg: COLORREF,
     /// 入力欄の文字色。
     pub field_text: COLORREF,
+    /// 入力欄の 1px 枠（[`install_field_border_subclass`] が `WS_EX_CLIENTEDGE` の窪み枠に
+    /// 上描きする色）。
+    pub field_border: COLORREF,
     /// ボタン帯（[`DialogHandler::button_area_top`](super::handler::DialogHandler::button_area_top)）の地。
     pub button_area_bg: COLORREF,
     /// ボタン帯上辺の区切り線。
@@ -81,6 +84,7 @@ impl DialogPalette {
                 // 入力欄はダイアログの地より一段前へ出るコンテンツレイヤーに載せる。
                 field_bg: t.layer_fill_default,
                 field_text: t.text_primary,
+                field_border: t.control_stroke_on_layer,
                 // ライトの `COLOR_BTNFACE` が `COLOR_WINDOW` からわずかに沈むのと同じ関係を、
                 // ダークでは地より一段持ち上げて作る。
                 button_area_bg: t.subtle_fill_secondary,
@@ -97,6 +101,7 @@ impl DialogPalette {
                 text_disabled: sys(COLOR_GRAYTEXT),
                 field_bg: sys(COLOR_WINDOW),
                 field_text: sys(COLOR_WINDOWTEXT),
+                field_border: sys(COLOR_BTNSHADOW),
                 button_area_bg: sys(COLOR_BTNFACE),
                 separator: sys(COLOR_BTNSHADOW),
             }
@@ -316,21 +321,33 @@ fn theme_control(hwnd: HWND, p: &DialogPalette) {
 
     match class.as_str() {
         // 押しボタン・チェック・ラジオ。グリフと文字色はテーマが暗色で描く。
-        "Button" | "BUTTON" | "ListBox" | "LISTBOX" | "ScrollBar" | "SCROLLBAR" => {
+        "Button" | "BUTTON" | "ScrollBar" | "SCROLLBAR" => {
             set_theme(hwnd, w!("DarkMode_Explorer"));
         }
-        // 枠付き入力欄。`CFD`（Common File Dialog）のダーク枠を借りる。
-        "Edit" | "EDIT" | "ComboBox" | "COMBOBOX" | "ComboBoxEx32" | "SysDateTimePick32" => {
+        // 枠付き入力欄。`CFD`（Common File Dialog）のダーク枠を借りる。LISTBOX もファイル
+        // ダイアログの一覧と同じ扱いで、`DarkMode_Explorer` では `WS_EX_CLIENTEDGE` が
+        // 明色のまま残る（実測）。
+        "Edit" | "EDIT" | "ListBox" | "LISTBOX" | "ComboBox" | "COMBOBOX" | "ComboBoxEx32"
+        | "SysDateTimePick32" => {
             set_theme(hwnd, w!("DarkMode_CFD"));
+            install_field_border_subclass(hwnd);
         }
         "SysListView32" => {
             set_theme(hwnd, w!("DarkMode_Explorer"));
             use windows::Win32::UI::Controls::{
-                LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+                LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
             };
             send_color(hwnd, LVM_SETBKCOLOR, p.field_bg);
             send_color(hwnd, LVM_SETTEXTBKCOLOR, p.field_bg);
             send_color(hwnd, LVM_SETTEXTCOLOR, p.field_text);
+            // ヘッダーは ListView が内部で作る別ウィンドウで、親のテーマを継がない。
+            // 明示的に取りに行かないと白いまま残る（実測）。
+            let header = send_message(hwnd, LVM_GETHEADER);
+            if !header.0.is_null() {
+                dark_mode::allow_dark_mode_for_window(header, true);
+                set_theme(header, w!("DarkMode_ItemsView"));
+            }
+            install_field_border_subclass(hwnd);
         }
         "SysTreeView32" => {
             set_theme(hwnd, w!("DarkMode_Explorer"));
@@ -387,6 +404,12 @@ fn send_color(hwnd: HWND, message: u32, color: COLORREF) {
     }
 }
 
+/// 戻り値がウィンドウハンドルのメッセージ（`LVM_GETHEADER` 等）を送る。
+fn send_message(hwnd: HWND, message: u32) -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+    HWND(unsafe { SendMessageW(hwnd, message, None, None) }.0 as *mut _)
+}
+
 fn has_children(hwnd: HWND) -> bool {
     !unsafe { GetWindow(hwnd, GW_CHILD) }
         .unwrap_or_default()
@@ -408,67 +431,51 @@ fn class_name_of(hwnd: HWND) -> String {
 // コンテナ用サブクラス
 // ============================================================
 
-/// サブクラス前の wnd_proc を退避するプロパティ名。
+/// サブクラス前の wnd_proc を退避するプロパティ名。コンテナ用。
 const PROP_OLD_PROC: PCWSTR = w!("nextfiler_dlg_theme_old_proc");
+/// 同上。入力欄の枠描画用。
+const PROP_FIELD_OLD_PROC: PCWSTR = w!("nextfiler_dlg_field_old_proc");
 
-/// 子を抱えるコンテナへ `WM_CTLCOLOR*` を処理するサブクラスを掛ける。
-///
-/// 二重適用は退避プロパティの有無で防ぐ。既存のサブクラス（設定ダイアログの
-/// `bm_panel_subclass_proc` 等）が居ても、その手前に挟まって残りを転送するだけなので壊さない。
-fn install_container_subclass(hwnd: HWND) {
+/// サブクラスを掛け、退避した wnd_proc を返す。すでに掛かっていれば 0 を返す。
+fn subclass(
+    hwnd: HWND,
+    prop: PCWSTR,
+    proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) -> isize {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::UI::WindowsAndMessaging::{
         GWLP_WNDPROC, GetPropW, SetPropW, SetWindowLongPtrW,
     };
 
     unsafe {
-        if !GetPropW(hwnd, PROP_OLD_PROC).is_invalid() {
-            return;
+        if !GetPropW(hwnd, prop).is_invalid() {
+            return 0;
         }
-        let old = SetWindowLongPtrW(
-            hwnd,
-            GWLP_WNDPROC,
-            container_subclass_proc as *const () as usize as isize,
-        );
-        if old == 0 {
-            return;
+        let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as *const () as usize as isize);
+        if old != 0 {
+            let _ = SetPropW(hwnd, prop, Some(HANDLE(old as *mut _)));
         }
-        let _ = SetPropW(hwnd, PROP_OLD_PROC, Some(HANDLE(old as *mut _)));
+        old
     }
 }
 
-unsafe extern "system" fn container_subclass_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+/// 退避した wnd_proc へ転送する。`WM_NCDESTROY` ではサブクラスを外す。
+fn forward(hwnd: HWND, prop: PCWSTR, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GWLP_WNDPROC, GetPropW, RemovePropW, SetWindowLongPtrW, WM_NCDESTROY,
+        CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetPropW, RemovePropW, SetWindowLongPtrW,
+        WM_NCDESTROY,
     };
 
-    let old_proc = unsafe { GetPropW(window, PROP_OLD_PROC).0 } as isize;
+    let old_proc = unsafe { GetPropW(hwnd, prop).0 } as isize;
     if old_proc == 0 {
-        return unsafe {
-            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(window, message, wparam, lparam)
-        };
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
-
-    if matches!(
-        message,
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
-    ) && let Some(res) = on_ctl_color(message, wparam, lparam)
-    {
-        return res;
-    }
-
     if message == WM_NCDESTROY {
         unsafe {
-            SetWindowLongPtrW(window, GWLP_WNDPROC, old_proc);
-            let _ = RemovePropW(window, PROP_OLD_PROC);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, old_proc);
+            let _ = RemovePropW(hwnd, prop);
         }
     }
-
     // SAFETY: `old_proc` は `SetWindowLongPtrW(GWLP_WNDPROC)` が返した直前の wnd_proc であり、
     //         同一シグネチャの関数ポインタとして呼び出せる。
     unsafe {
@@ -477,12 +484,132 @@ unsafe extern "system" fn container_subclass_proc(
                 isize,
                 unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
             >(old_proc)),
-            window,
+            hwnd,
             message,
             wparam,
             lparam,
         )
     }
+}
+
+// ============================================================
+// 入力欄の枠
+// ============================================================
+
+/// 入力欄の `WS_EX_CLIENTEDGE` の窪み枠をテーマ色の 1px 枠へ差し替えるサブクラスを掛ける。
+///
+/// 窪み枠は非クライアント領域で `DefWindowProc` が描き、そこはダークテーマを一切見ない
+/// （実測: コントロールによって純白 #FFFFFF や #9B9B9B が残る）。かといって
+/// `WS_EX_CLIENTEDGE` を外すと枠が完全に消えて入力欄に見えなくなる（`DarkMode_CFD` は
+/// 枠なしの EDIT に枠を描かない）ため、窪み枠は残したまま上から塗り替える。
+fn install_field_border_subclass(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowPos, WS_EX_CLIENTEDGE,
+    };
+
+    // 窪み枠を持たないコントロール（枠なしで置かれている入力欄）は塗る場所が無い。
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if ex & WS_EX_CLIENTEDGE.0 as isize == 0 {
+        return;
+    }
+    if subclass(hwnd, PROP_FIELD_OLD_PROC, field_border_subclass_proc) == 0 {
+        return;
+    }
+    // 枠を描き直させる（サブクラス前に描かれた明色の窪み枠を消す）。
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+unsafe extern "system" fn field_border_subclass_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::WM_NCPAINT;
+
+    let res = forward(window, PROP_FIELD_OLD_PROC, message, wparam, lparam);
+    if message == WM_NCPAINT {
+        // 既定の描画（窪み枠とスクロールバー）を通したうえで、外周 2px だけ塗り替える。
+        // スクロールバーは枠の内側なので潰さない。
+        paint_field_border(window);
+    }
+    res
+}
+
+/// 非クライアント領域の外周 2px を、テーマの枠色（外側 1px）と入力欄の地（内側 1px）で塗る。
+fn paint_field_border(window: HWND) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{FrameRect, GetWindowDC, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let p = palette();
+    if !p.is_dark {
+        return;
+    }
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(window, &mut wr).is_err() {
+            return;
+        }
+        let hdc = GetWindowDC(Some(window));
+        if hdc.is_invalid() {
+            return;
+        }
+        // GetWindowDC の原点はウィンドウ左上なので、矩形もウィンドウ相対へ畳む。
+        let outer = RECT {
+            left: 0,
+            top: 0,
+            right: wr.right - wr.left,
+            bottom: wr.bottom - wr.top,
+        };
+        let border = CreateSolidBrush(p.field_border);
+        let _ = FrameRect(hdc, &outer, border);
+        let _ = DeleteObject(border.into());
+
+        let inner = RECT {
+            left: outer.left + 1,
+            top: outer.top + 1,
+            right: outer.right - 1,
+            bottom: outer.bottom - 1,
+        };
+        let _ = FrameRect(hdc, &inner, field_brush());
+        ReleaseDC(Some(window), hdc);
+    }
+}
+
+/// 子を抱えるコンテナへ `WM_CTLCOLOR*` を処理するサブクラスを掛ける。
+///
+/// 二重適用は退避プロパティの有無で防ぐ。既存のサブクラス（設定ダイアログの
+/// `bm_panel_subclass_proc` 等）が居ても、その手前に挟まって残りを転送するだけなので壊さない。
+fn install_container_subclass(hwnd: HWND) {
+    subclass(hwnd, PROP_OLD_PROC, container_subclass_proc);
+}
+
+unsafe extern "system" fn container_subclass_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if matches!(
+        message,
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+    ) && let Some(res) = on_ctl_color(message, wparam, lparam)
+    {
+        return res;
+    }
+    forward(window, PROP_OLD_PROC, message, wparam, lparam)
 }
 
 #[cfg(test)]
@@ -519,6 +646,10 @@ mod tests {
         let p = DialogPalette::build(true, AccentColors::DEFAULT);
         assert_ne!(p.field_bg, p.window_bg);
         assert_ne!(p.button_area_bg, p.window_bg);
+        // 枠は入力欄の地からも背景からも見分けが付くこと（`WS_EX_CLIENTEDGE` の窪み枠を
+        // これで塗り替える。同色だと入力欄の輪郭が消える）。
+        assert_ne!(p.field_border, p.field_bg);
+        assert_ne!(p.field_border, p.window_bg);
     }
 
     #[test]
