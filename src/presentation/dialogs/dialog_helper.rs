@@ -295,6 +295,18 @@ impl DialogHelper {
         unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *const std::cell::RefCell<T> }
     }
 
+    /// 状態ポインタを 0 にクリアする。
+    ///
+    /// 非モーダルダイアログを `WM_DESTROY` で解放した後に呼び、`GWLP_USERDATA` に
+    /// 解放済みポインタが残らないようにする。後続の `WM_NCDESTROY` は 0 を読んで
+    /// null チェックで弾かれるため、解放済みメモリに触れない。
+    pub fn clear_state_ptr(window: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, SetWindowLongPtrW};
+        unsafe {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        }
+    }
+
     /// モーダルメッセージループを実行する
     pub fn run_modal_loop(parent: HWND, handle: HWND) {
         unsafe {
