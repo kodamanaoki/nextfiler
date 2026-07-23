@@ -92,6 +92,13 @@ impl WebDavFileSystem {
     /// 宛先の存在は PROPFIND で先に確かめず、`Overwrite: F` の 412 で知る（#960）。衝突が
     /// 無い通常ケースで往復が 1 回減り、衝突時だけ再送の 1 往復を足す形になる。
     ///
+    /// この形は**サーバーが `Overwrite: F` を守ること**に全面的に依存する。守らないサーバーは
+    /// 既存の宛先を上書きしたうえで 2xx を返すため、ユーザーに尋ねる機会ごと消える。RFC 4918
+    /// §10.6 は「宛先が存在し `Overwrite: F` なら操作は**失敗しなければならない**」と定めており、
+    /// ライブ検証でも wsgidav と Nextcloud（SabreDAV）の双方で `Skip` が宛先を保つことを確かめて
+    /// いる（`live_copy_conflict_respects_skip_and_overwrite`）。この前提を疑うことになったら、
+    /// 削れるのは往復ではなく安全性のほうなので、PROPFIND を戻す判断になる。
+    ///
     /// `attempt` は同じ転送を `Overwrite` 違いで 2 度投げるためのクロージャ。
     ///
     /// [`ConflictResolver`]: crate::domain::job_ui::ConflictResolver
