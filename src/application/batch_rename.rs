@@ -16,7 +16,7 @@
 
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::ProgressInfo;
+use crate::domain::file_system::{CaseSensitivity, ProgressInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -669,23 +669,6 @@ impl RenamePlan {
     }
 }
 
-/// Windows のファイルシステム（大文字小文字を区別しない）に合わせた比較キー。
-/// バッチ内重複・既存衝突・自分自身判定はこのキーで行う。
-///
-/// **既知の限界**: 大小を区別する FS（`sftp://` / `ftp://` / `webdav://` のサーバー側）でも同じキーを
-/// 使うため、[`build_plan`] の 3rd pass が「大小のみ違う新名 ＝ 自分自身」とみなして既存衝突の検査を
-/// 飛ばす。`readme.txt` と `README.TXT` が共存するリモートで前者を大文字化すると、プレビューは
-/// 衝突なしと出るのに実行時に rename が失敗する（FTP のサーバーによっては上書きになり得る）。
-/// [`ConvertCase`] (#938) はこの経路をほぼ全件通るため踏みやすい。根治には `FileSystem` 側の
-/// 大小区別の能力表明が要り層をまたぐので、別 Issue とする。
-///
-/// [`build_plan`] の `exists` クロージャを「1 度だけディレクトリを列挙した集合」で組む
-/// 呼び出し側（プレビュー UI）が同じキーで引けるよう公開する。ここと呼び出し側で正規化が
-/// ずれると、大小違いの既存ファイルを取りこぼす。
-pub fn path_key(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
-}
-
 /// `name` を（名前部, 拡張子）へ分割する。拡張子は最後の `.` 以降（`.` を含む）。
 /// 先頭ドットのみ（`.gitignore`）や末尾ドット（`a.`）は拡張子扱いしない。
 fn split_stem_ext(name: &str) -> (&str, &str) {
@@ -736,7 +719,14 @@ fn is_invalid_name(name: &str) -> bool {
 /// 選択項目とルールから [`RenamePlan`] を算出する純粋関数。
 ///
 /// `items` は `(旧パス, 旧名)` の列。`exists` は「そのパスが既に FS 上に存在するか」を返す
-/// クロージャで、既存ファイル衝突検出に使う（テストは任意集合、presentation は `fs.exists`）。
+/// クロージャで、既存ファイル衝突検出に使う（テストは任意集合、presentation は
+/// ディレクトリ列挙のスナップショットか `fs.exists`）。
+///
+/// `case` は対象 FS の大小区別（[`FileSystem::case_sensitivity`]）。バッチ内重複・既存衝突・
+/// 「自分自身への改名か」の判定はすべて [`CaseSensitivity::key`] のキーで行うため、
+/// 区別する FS では `readme.txt` → `README.TXT` が別パスとして扱われ、既存衝突の検査対象に
+/// なる（#970）。`exists` を集合引きで組む呼び出し側は、その集合も**同じ `case`** で正規化
+/// すること。ずれると大小違いの既存ファイルを取りこぼす。
 ///
 /// 衝突検出は保守的に行う:
 /// - **[`ConflictKind::Invalid`]**: 生成名が無効。
@@ -749,6 +739,7 @@ pub fn build_plan<E>(
     items: &[(PathBuf, String)],
     rule: &dyn RenameRule,
     scope: ExtensionScope,
+    case: CaseSensitivity,
     exists: E,
 ) -> RenamePlan
 where
@@ -784,21 +775,23 @@ where
     let mut counts: HashMap<String, usize> = HashMap::new();
     for e in &entries {
         if matches!(e.status, EntryStatus::Ok | EntryStatus::Unchanged) {
-            *counts.entry(path_key(&e.new_path)).or_insert(0) += 1;
+            *counts.entry(case.key(&e.new_path)).or_insert(0) += 1;
         }
     }
     for e in entries.iter_mut() {
         if e.status == EntryStatus::Ok
-            && counts.get(&path_key(&e.new_path)).copied().unwrap_or(0) > 1
+            && counts.get(&case.key(&e.new_path)).copied().unwrap_or(0) > 1
         {
             e.status = EntryStatus::Conflict(ConflictKind::DuplicateInBatch);
         }
     }
 
     // 3rd pass: 既存ディスク衝突。自分自身（無変化の位置）を除く既存パスと衝突する Ok を弾く。
+    // 大小を区別する FS では「大小のみ違う新名」は自分自身ではないため、ここで exists の
+    // 検査対象に入る（#970）。
     for e in entries.iter_mut() {
         if e.status == EntryStatus::Ok
-            && path_key(&e.new_path) != path_key(&e.old_path)
+            && case.key(&e.new_path) != case.key(&e.old_path)
             && exists(&e.new_path)
         {
             e.status = EntryStatus::Conflict(ConflictKind::ExistsOnDisk);
@@ -1022,6 +1015,20 @@ mod tests {
             .iter()
             .map(|(p, n)| (PathBuf::from(p), n.to_string()))
             .collect()
+    }
+
+    /// 大小非区別（Windows ローカル FS 相当）でプランを組む。大半のテストはこの前提なので、
+    /// 能力を明示したい #970 系のテストだけが [`build_plan`] を直接呼ぶ。
+    fn plan_ci<E>(
+        items: &[(PathBuf, String)],
+        rule: &dyn RenameRule,
+        scope: ExtensionScope,
+        exists: E,
+    ) -> RenamePlan
+    where
+        E: Fn(&Path) -> bool,
+    {
+        build_plan(items, rule, scope, CaseSensitivity::Insensitive, exists)
     }
 
     // ---- RenameRule / FixedStringReplace ----
@@ -1292,7 +1299,7 @@ mod tests {
     fn plan_applies_wildcard_within_extension_scope() {
         let stem_rule =
             build_replace_rule(&spec(SearchMode::Wildcard, "IMG_*", "photo_*", false)).unwrap();
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\IMG_001.jpg", "IMG_001.jpg")]),
             stem_rule.as_ref(),
             ExtensionScope::Stem,
@@ -1308,7 +1315,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\IMG_001.jpg", "IMG_001.jpg")]),
             full_rule.as_ref(),
             ExtensionScope::FullName,
@@ -1321,7 +1328,7 @@ mod tests {
     #[test]
     fn plan_flags_invalid_name_produced_by_regex() {
         let rule = build_replace_rule(&spec(SearchMode::Regex, "_", "\\\\", false)).unwrap();
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a_b.txt", "a_b.txt")]),
             rule.as_ref(),
             ExtensionScope::Stem,
@@ -1402,7 +1409,7 @@ mod tests {
     fn plan_sequence_stem_scope_keeps_extension() {
         // Stem スコープなら build_plan が拡張子を再結合するので photo_001.jpg になる。
         let rule = seq("photo_", "", 1, 1, 3);
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[
                 ("C:\\d\\a.jpg", "a.jpg"),
                 ("C:\\d\\b.jpg", "b.jpg"),
@@ -1424,7 +1431,7 @@ mod tests {
     fn plan_sequence_fullname_scope_drops_extension() {
         // 拡張子も対象にすると拡張子ごと置き換わる（suffix で補うのはユーザーの責任）。
         let rule = seq("photo_", ".jpg", 1, 1, 2);
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a.png", "a.png")]),
             &rule,
             ExtensionScope::FullName,
@@ -1437,7 +1444,7 @@ mod tests {
     fn plan_sequence_step_zero_collides_in_batch() {
         // 増分 0 は全件同名になるため、バッチ内重複として弾かれる。
         let rule = seq("x", "", 1, 0, 2);
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\b.txt", "b.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -1616,7 +1623,7 @@ mod tests {
     #[test]
     fn plan_pad_fullname_scope_touches_extension_digits() {
         let rule = pad(NumberTarget::All, 2);
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a.mp3", "a.mp3")]),
             &rule,
             ExtensionScope::FullName,
@@ -1638,7 +1645,7 @@ mod tests {
             NumberTarget::All,
         );
         let rule = pad(NumberTarget::All, width);
-        let plan = build_plan(&batch, &rule, ExtensionScope::Stem, |_| false);
+        let plan = plan_ci(&batch, &rule, ExtensionScope::Stem, |_| false);
         assert_eq!(plan.entries[0].new_name, "img01.jpg");
         assert_eq!(plan.entries[0].status, EntryStatus::Ok);
         // 既に最大桁の項目は変化なし。
@@ -1771,19 +1778,20 @@ mod tests {
         let rule = ConvertCase {
             mode: CaseMode::Lower,
         };
-        let stem = build_plan(&batch, &rule, ExtensionScope::Stem, |_| false);
+        let stem = plan_ci(&batch, &rule, ExtensionScope::Stem, |_| false);
         assert_eq!(stem.entries[0].new_name, "photo.JPG");
-        let full = build_plan(&batch, &rule, ExtensionScope::FullName, |_| false);
+        let full = plan_ci(&batch, &rule, ExtensionScope::FullName, |_| false);
         assert_eq!(full.entries[0].new_name, "photo.jpg");
     }
 
-    /// 大小だけが変わる改名は「自分自身」なので、既存パスが全て存在する状況でも
-    /// [`ConflictKind::ExistsOnDisk`] にしない（[`path_key`] が大小無視のキーで判定する）。
+    /// 大小を区別しない FS では、大小だけが変わる改名は「自分自身」なので、既存パスが全て
+    /// 存在する状況でも [`ConflictKind::ExistsOnDisk`] にしない
+    /// （[`CaseSensitivity::Insensitive`] のキーが大小を無視する）。
     /// 置換ルールでの同じ性質は `plan_case_only_rename_is_ok_despite_exists` が見ている。
     /// [`ConvertCase`] は**ほぼ全件がこの経路**を通るため、変換ルール側でも固定しておく。
     #[test]
     fn plan_case_only_change_is_not_existing_conflict() {
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a.txt", "a.txt")]),
             &ConvertCase {
                 mode: CaseMode::Upper,
@@ -1795,10 +1803,51 @@ mod tests {
         assert_eq!(plan.entries[0].status, EntryStatus::Ok);
     }
 
+    /// #970: 大小を区別する FS（`sftp://` 等）では、大小だけが変わる新名は自分自身ではない。
+    /// 同名（大小違い）の既存ファイルがあるなら [`ConflictKind::ExistsOnDisk`] として弾き、
+    /// 実行時に rename が失敗する（FTP のサーバーによっては黙って上書きする）のを防ぐ。
+    #[test]
+    fn plan_case_only_change_is_existing_conflict_when_case_sensitive() {
+        let existing = PathBuf::from("C:\\d\\A.TXT");
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt")]),
+            &ConvertCase {
+                mode: CaseMode::Upper,
+            },
+            ExtensionScope::FullName,
+            CaseSensitivity::Sensitive,
+            |p| p == existing,
+        );
+        assert_eq!(plan.entries[0].new_name, "A.TXT");
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::ExistsOnDisk)
+        );
+        assert!(!plan.entries[0].is_applicable(), "実行対象から外れる");
+        assert!(plan.has_conflicts(), "プレビューは衝突ありになる");
+    }
+
+    /// #970: 区別する FS でも、大小違いの既存ファイルが**無ければ**従来どおり実行できる。
+    /// 「区別する FS では case-only 改名を一律に禁止する」実装になっていないことを固定する。
+    #[test]
+    fn plan_case_only_change_is_ok_when_case_sensitive_and_target_absent() {
+        let plan = build_plan(
+            &items(&[("C:\\d\\a.txt", "a.txt")]),
+            &ConvertCase {
+                mode: CaseMode::Upper,
+            },
+            ExtensionScope::FullName,
+            CaseSensitivity::Sensitive,
+            // 旧パス自身は存在するが、新名（大小違い）は存在しない。
+            |p| p == Path::new("C:\\d\\a.txt"),
+        );
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+    }
+
     /// 大小違いで共存していた名前を同じ大小へ寄せると、Windows では同名になるため衝突。
     #[test]
     fn plan_case_conversion_detects_batch_duplicates() {
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\A.txt", "A.txt")]),
             &ConvertCase {
                 mode: CaseMode::Upper,
@@ -1832,7 +1881,7 @@ mod tests {
     #[test]
     fn plan_stem_scope_preserves_extension() {
         let rule = FixedStringReplace::new("photo", "image");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\photo.jpg", "photo.jpg")]),
             &rule,
             ExtensionScope::Stem,
@@ -1847,7 +1896,7 @@ mod tests {
     fn plan_fullname_scope_touches_extension() {
         // 全体対象なら拡張子内の一致も置換する。
         let rule = FixedStringReplace::new("jpg", "jpeg");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a.jpg", "a.jpg")]),
             &rule,
             ExtensionScope::FullName,
@@ -1861,7 +1910,7 @@ mod tests {
     #[test]
     fn plan_marks_unchanged_when_name_is_identical() {
         let rule = FixedStringReplace::new("zzz", "yyy"); // ヒットしない
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -1875,7 +1924,7 @@ mod tests {
     fn plan_marks_invalid_name() {
         // 置換で `/` が混入 → 無効名。
         let rule = FixedStringReplace::new("_", "/");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a_b.txt", "a_b.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -1892,7 +1941,7 @@ mod tests {
     fn plan_detects_duplicate_in_batch() {
         // 改名項目 report_old.txt -> report.txt が、無変化で同位置に留まる report.txt と衝突する。
         let rule = FixedStringReplace::new("_old", "");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[
                 ("C:\\d\\report_old.txt", "report_old.txt"),
                 ("C:\\d\\report.txt", "report.txt"),
@@ -1913,7 +1962,7 @@ mod tests {
     fn plan_detects_two_ok_entries_colliding() {
         // 2 件とも改名され、同一の新名になるケース。
         let rule = FixedStringReplace::new("_draft", "");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[
                 ("C:\\d\\a_draft.txt", "a_draft.txt"),
                 ("C:\\d\\a.txt", "a.txt"),
@@ -1933,7 +1982,7 @@ mod tests {
     fn plan_detects_exists_on_disk() {
         let rule = FixedStringReplace::new("draft", "final");
         let existing = PathBuf::from("C:\\d\\final.txt");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\draft.txt", "draft.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -1949,7 +1998,7 @@ mod tests {
     fn plan_identical_name_is_unchanged_even_if_exists() {
         // 新名 == 旧名 は Unchanged（Ok ではないため 3rd pass の exists チェックの対象外）。
         let rule = FixedStringReplace::new("a", "a"); // 実質無変化
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -1962,10 +2011,10 @@ mod tests {
     fn plan_case_only_rename_is_ok_despite_exists() {
         // case のみ変える改名（FILE.txt -> file.txt）は Ok 分岐を通る（新名 != 旧名）。
         // 新パスは case 無視では自分の旧パスと一致するため、exists(new)=true でも
-        // 3rd pass の `path_key(new) != path_key(old)` ガードで ExistsOnDisk にならない。
+        // 3rd pass の `case.key(new) != case.key(old)` ガードで ExistsOnDisk にならない。
         let rule = FixedStringReplace::new("FILE", "file");
         let new_path = PathBuf::from("C:\\d\\file.txt");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\FILE.txt", "FILE.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -1981,7 +2030,7 @@ mod tests {
     fn plan_case_insensitive_duplicate() {
         // Windows は大文字小文字を区別しないため A.txt と a.txt は重複。
         let rule = FixedStringReplace::new("X", ""); // 片方だけ変える
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\AX.txt", "AX.txt"), ("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -1992,6 +2041,23 @@ mod tests {
             plan.entries[0].status,
             EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
         );
+    }
+
+    /// #970: 大小を区別する FS では `A.txt` と `a.txt` は別物なのでバッチ内重複にしない。
+    /// 3rd pass だけでなく 2nd pass（バッチ内重複）も能力依存であることを固定する。
+    #[test]
+    fn plan_case_differing_names_are_not_batch_duplicates_when_case_sensitive() {
+        let rule = FixedStringReplace::new("X", "");
+        let plan = build_plan(
+            &items(&[("C:\\d\\AX.txt", "AX.txt"), ("C:\\d\\a.txt", "a.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            CaseSensitivity::Sensitive,
+            |_| false,
+        );
+        assert_eq!(plan.entries[0].new_name, "A.txt");
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+        assert_eq!(plan.entries[1].status, EntryStatus::Unchanged);
     }
 
     // ---- apply_plan: execution ----
@@ -2017,7 +2083,7 @@ mod tests {
         let mock = arc_mock(vec![]);
         let fs: Arc<dyn FileSystem> = mock.clone();
         let rule = FixedStringReplace::new("old", "new");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[
                 ("C:\\d\\old1.txt", "old1.txt"),
                 ("C:\\d\\keep.txt", "keep.txt"), // Unchanged
@@ -2047,7 +2113,7 @@ mod tests {
         mock.set_error(PathBuf::from("C:\\d\\b_old.txt"), "boom".to_string());
         let fs: Arc<dyn FileSystem> = mock.clone();
         let rule = FixedStringReplace::new("_old", "");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[
                 ("C:\\d\\a_old.txt", "a_old.txt"),
                 ("C:\\d\\b_old.txt", "b_old.txt"),
@@ -2074,7 +2140,7 @@ mod tests {
         let mock = arc_mock(vec![]);
         let fs: Arc<dyn FileSystem> = mock.clone();
         let rule = FixedStringReplace::new("old", "new");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[
                 ("C:\\d\\old1.txt", "old1.txt"),
                 ("C:\\d\\keep.txt", "keep.txt"), // Unchanged: 進捗の分母に含めない
@@ -2112,7 +2178,7 @@ mod tests {
         let fs: Arc<dyn FileSystem> = arc_mock(vec![]);
         let cancel = AtomicBool::new(true);
         let rule = FixedStringReplace::new("old", "new");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\old.txt", "old.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -2130,7 +2196,7 @@ mod tests {
         let mock = arc_mock(vec![]);
         let fs: Arc<dyn FileSystem> = mock.clone();
         let rule = FixedStringReplace::new("old", "new");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[
                 ("C:\\d\\old1.txt", "old1.txt"),
                 ("C:\\d\\old2.txt", "old2.txt"),
@@ -2162,7 +2228,7 @@ mod tests {
         let mock = arc_mock(vec![]);
         let fs: Arc<dyn FileSystem> = mock.clone();
         let rule = FixedStringReplace::new("old", "new");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[("C:\\d\\old1.txt", "old1.txt")]),
             &rule,
             ExtensionScope::Stem,
@@ -2188,7 +2254,7 @@ mod tests {
         let mock = arc_mock(vec![]);
         let fs: Arc<dyn FileSystem> = mock.clone();
         let rule = FixedStringReplace::new("old", "new");
-        let plan = build_plan(
+        let plan = plan_ci(
             &items(&[
                 ("C:\\d\\old1.txt", "old1.txt"),
                 ("C:\\d\\old2.txt", "old2.txt"),

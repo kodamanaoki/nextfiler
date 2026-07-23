@@ -22,8 +22,8 @@
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest, TrashedItem,
-    WritableFileSystem,
+    CaseSensitivity, FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest,
+    TrashedItem, WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::webdav_filesystem::client::{
@@ -264,6 +264,13 @@ impl FileSystem for WebDavFileSystem {
         self.stat(path).is_ok()
     }
 
+    /// WebDAV のリソースパスは大小を区別する（#970）。サーバー実装によっては非区別のことも
+    /// あるが、区別する側を既定にして「大小のみ変える改名が既存リソースを上書きする」経路を
+    /// 塞ぐ（`MOVE` は `Overwrite: F` で 412 になるが、衝突は実行前に検出したい）。
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        CaseSensitivity::Sensitive
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(Vec::new())
     }
@@ -471,6 +478,18 @@ mod tests {
         assert_eq!(to_server_path(Path::new("dav/docs")), "/dav/docs");
         assert_eq!(to_server_path(Path::new("")), "/");
         assert_eq!(to_server_path(Path::new("/")), "/");
+    }
+
+    /// #970: WebDAV のリソースパスは大小を区別する。一括リネームの衝突検出はこの宣言を見て
+    /// 「大小のみ変わる新名」を既存リソースと突き合わせる。
+    #[tokio::test]
+    async fn test_case_sensitivity_is_sensitive() {
+        let server = mockito::Server::new_async().await;
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::mock_client(&server),
+            server.host_with_port(),
+        );
+        assert_eq!(fs.case_sensitivity(), CaseSensitivity::Sensitive);
     }
 
     #[test]

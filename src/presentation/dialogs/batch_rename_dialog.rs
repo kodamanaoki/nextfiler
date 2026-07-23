@@ -46,11 +46,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::application::batch_rename::{
-    self, CaseMode, ConflictKind, ConvertCase, EntryStatus, ExtensionScope, NumberTarget,
-    PadNumbers, RenamePlan, RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width,
-    build_plan, build_replace_rule,
+    CaseMode, ConflictKind, ConvertCase, EntryStatus, ExtensionScope, NumberTarget, PadNumbers,
+    RenamePlan, RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width, build_plan,
+    build_replace_rule,
 };
 use crate::domain::FileSystem;
+use crate::domain::file_system::CaseSensitivity;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
@@ -319,7 +320,8 @@ const LIST_CHROME_W: i32 = 2 + 17;
 /// 連番の開始値・増分の上限。名前が非現実的に長くなるのを防ぐ。
 const MAX_SEQ_VALUE: u64 = 999_999_999_999;
 /// ゼロ埋め桁数（連番・桁揃えで共通）の上限。application 側にも最終防衛線として
-/// [`batch_rename::MAX_ZERO_PAD_WIDTH`] があり、こちらはそれより手前で入力を丸める。
+/// [`crate::application::batch_rename::MAX_ZERO_PAD_WIDTH`] があり、こちらはそれより手前で
+/// 入力を丸める。
 const MAX_DIGIT_WIDTH: u64 = 12;
 /// 「n 番目」で指定できる最大の n。
 const MAX_NTH: u64 = 99;
@@ -641,7 +643,7 @@ fn read_pad_target(window: HWND) -> NumberTarget {
     }
 }
 
-/// 対象フォルダーを 1 度だけ列挙し、既存パスの集合（[`batch_rename::path_key`] 正規化）を作る。
+/// 対象フォルダーを 1 度だけ列挙し、既存パスの集合（`case` で正規化）を作る。
 ///
 /// 全項目が同一フォルダー配下でなければ `None`（この UI の対象は「カレントフォルダー内の選択
 /// ファイル」なので通常は同一だが、そうでない入力を静かに誤判定しないため）。列挙に失敗した
@@ -659,6 +661,7 @@ fn read_pad_target(window: HWND) -> NumberTarget {
 fn collect_existing(
     fs: &Arc<dyn FileSystem>,
     items: &[(PathBuf, String)],
+    case: CaseSensitivity,
 ) -> Option<HashSet<String>> {
     let parent = items.first()?.0.parent()?.to_path_buf();
     if items
@@ -668,12 +671,7 @@ fn collect_existing(
         return None;
     }
     let entries = crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok()?;
-    Some(
-        entries
-            .iter()
-            .map(|item| batch_rename::path_key(&item.path))
-            .collect(),
-    )
+    Some(entries.iter().map(|item| case.key(&item.path)).collect())
 }
 
 /// プランを実行してよいか。変更対象が 1 件以上あり、かつ衝突が 1 件も無いときだけ実行を許す。
@@ -725,7 +723,10 @@ struct DialogState {
     /// 既存ファイル衝突の判定に使う FS。[`existing`](Self::existing) を作れなかったときの
     /// フォールバック（1 件ずつ `exists` を問い合わせる）に使う。
     fs: Arc<dyn FileSystem>,
-    /// 対象フォルダーの既存パス集合（[`batch_rename::path_key`] 正規化済み）。
+    /// 対象 FS がパスの大小を区別するか（#970）。[`existing`](Self::existing) の集合を作った
+    /// ときと同じ値を [`build_plan`] へ渡し、衝突判定のキーを一致させる。
+    case: CaseSensitivity,
+    /// 対象フォルダーの既存パス集合（[`case`](Self::case) で正規化済み）。
     ///
     /// 既存ファイル衝突の判定を**ダイアログを開いた時点の 1 回の列挙**で賄うためのキャッシュ。
     /// 入力 1 文字ごとに選択件数ぶんの `fs.exists` を UI スレッドで叩くと、大量選択や
@@ -1225,13 +1226,16 @@ impl DialogState {
                 return;
             }
         };
+        let case = self.case;
         let plan = match &self.existing {
-            Some(set) => build_plan(&self.items, rule.as_ref(), self.scope, |p| {
-                set.contains(&batch_rename::path_key(p))
+            Some(set) => build_plan(&self.items, rule.as_ref(), self.scope, case, |p| {
+                set.contains(&case.key(p))
             }),
             None => {
                 let fs = &self.fs;
-                build_plan(&self.items, rule.as_ref(), self.scope, |p| fs.exists(p))
+                build_plan(&self.items, rule.as_ref(), self.scope, case, |p| {
+                    fs.exists(p)
+                })
             }
         };
         self.plan = plan;
@@ -1431,11 +1435,15 @@ impl BatchRenameDialog {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
+        // 衝突判定のキーは対象 FS の大小区別に従う（#970）。スナップショットの集合も
+        // プラン算出も同じ値で正規化しないと、大小違いの既存ファイルを取りこぼす。
+        let case = fs.case_sensitivity();
         // 既存衝突判定用のスナップショットは、ウィンドウを作る前に 1 度だけ取る。
-        let existing = collect_existing(&fs, &items);
+        let existing = collect_existing(&fs, &items, case);
         let state = Rc::new(RefCell::new(DialogState {
             items,
             fs,
+            case,
             existing,
             inputs: RuleInputs::default(),
             scope: ExtensionScope::Stem,

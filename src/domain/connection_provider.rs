@@ -26,7 +26,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::FileItem;
+use crate::domain::file_system::{CaseSensitivity, FileItem};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -166,6 +166,19 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     /// [`is_disconnect_io_error`] をそのまま使える。
     fn is_fatal_disconnect(&self, error: &AppError) -> bool {
         is_disconnect_io_error(error)
+    }
+
+    /// サーバー側のパスが大文字小文字を区別するか（#970）。
+    /// [`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)
+    /// が [`FileSystem::case_sensitivity`](crate::domain::file_system::FileSystem::case_sensitivity)
+    /// としてそのまま公開する。
+    ///
+    /// 既定は [`CaseSensitivity::Sensitive`]。接続型プロトコルの相手は POSIX 系サーバーが
+    /// 大半で、`readme.txt` と `README.TXT` が共存しうるため。非区別のサーバー（Windows 上の
+    /// FTP サーバー等）では大小のみ変える改名が衝突として弾かれる誤検出が起き得るが、
+    /// 区別するサーバーで衝突を見逃して既存ファイルを失う側より安全なため既定を区別ありとする。
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        CaseSensitivity::Sensitive
     }
 
     // ─── データ面（`&Session` を借用する単位操作）─────────────────────────────
