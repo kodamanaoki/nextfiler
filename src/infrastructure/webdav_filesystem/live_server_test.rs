@@ -32,7 +32,7 @@
 //! | wsgidav 4.3.5 | 平文 HTTP（`webdav://localhost:8080/`） | 5/5 成功 |
 //! | wsgidav 4.3.5 | HTTPS・自己署名（`davs://localhost:8443/`、証明書 TOFU 経路） | 5/5 成功 |
 //! | Nextcloud 33.0.6 | 平文 HTTP・ベースパス `/remote.php/dav/files/alice/...` | 5/5 成功 |
-//! | wsgidav 4.3.5 | 平文 HTTP・**Digest のみ**（`accept_basic: false`、ポート 8081） | 6/6 成功 |
+//! | wsgidav 4.3.5 | 平文 HTTP・**Digest のみ**（`accept_basic: false`、ポート 8082） | 6/6 成功 |
 //! | wsgidav 4.3.5 | HTTPS 自己署名・**Digest のみ**（ポート 8444、証明書 TOFU と併用） | 6/6 成功 |
 //!
 //! Digest の 2 行は「Basic を一切受け付けないサーバー」で、列挙・1 MiB のストリーミング往復・
