@@ -45,8 +45,8 @@ registered_folders = [
 serde のデシリアライズで両書式を区別なく扱うため、旧来のテーブル配列形式の設定ファイルも
 そのまま読み込める。
 
-保存先は設定リポジトリ（`config_repository`）の実装に従う。既定では実行ファイル（`nextfiler.exe`）と
-同じディレクトリの `config.toml`（`src/main.rs` が `current_exe()` の親ディレクトリに結合して決定）。
+保存先は実行ファイル（`nextfiler.exe`）と同じディレクトリの `config.toml`。`src/main.rs` が
+`current_exe()` の親ディレクトリに `config.toml` を結合してパスを決め、`ConfigRepository` へ渡す。
 詳細は [設定仕様](configuration.md) を参照。
 
 ---
