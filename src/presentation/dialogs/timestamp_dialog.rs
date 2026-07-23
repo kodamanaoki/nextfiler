@@ -51,11 +51,10 @@ fn row_y(idx: usize) -> i32 {
 
 /// 行インデックス（0=作成, 1=更新, 2=アクセス）がこの FS 能力で変更可能か（#939）。
 fn field_enabled(support: TimestampSupport, idx: usize) -> bool {
-    match (support, idx) {
-        (TimestampSupport::All, _) => true,
-        (TimestampSupport::ModifiedOnly, 1) => true,
-        _ => false,
-    }
+    matches!(
+        (support, idx),
+        (TimestampSupport::All, _) | (TimestampSupport::ModifiedOnly, 1)
+    )
 }
 
 fn chk_label(idx: usize) -> String {
@@ -180,8 +179,8 @@ impl DialogHandler for DialogState {
             }
         };
         self.dtp = dtps;
-        for idx in 0..ROW_COUNT {
-            if let Ok(chk) = unsafe { GetDlgItem(Some(window), CHK_IDS[idx]) } {
+        for (idx, &chk_id) in CHK_IDS.iter().enumerate() {
+            if let Ok(chk) = unsafe { GetDlgItem(Some(window), chk_id) } {
                 self.chk[idx] = chk;
             }
             // 初期はすべて未チェック（据え置き）。能力に応じてチェックボックスを活性化。
@@ -264,9 +263,9 @@ impl DialogHandler for DialogState {
 
         // チェックボックスと DTP を再配置。
         unsafe {
-            for idx in 0..ROW_COUNT {
+            for (idx, &chk_id) in CHK_IDS.iter().enumerate() {
                 let y = row_y(idx);
-                if let Ok(chk) = GetDlgItem(Some(window), CHK_IDS[idx]) {
+                if let Ok(chk) = GetDlgItem(Some(window), chk_id) {
                     let _ = SetWindowPos(
                         chk,
                         None,
@@ -278,14 +277,22 @@ impl DialogHandler for DialogState {
                     );
                 }
                 if let Some(dtp) = self.dtp.get(idx) {
-                    dtp.resize(s(DTP_X, dpi), s(y, dpi), s(DTP_WIDTH, dpi), s(ROW_HEIGHT, dpi));
+                    dtp.resize(
+                        s(DTP_X, dpi),
+                        s(y, dpi),
+                        s(DTP_WIDTH, dpi),
+                        s(ROW_HEIGHT, dpi),
+                    );
                 }
             }
 
             // ボタン再配置（右揃え）。
             let btn_xs =
                 DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
-            for (btn_id, x) in [(const_id::ID_OK, btn_xs[0]), (const_id::ID_CANCEL, btn_xs[1])] {
+            for (btn_id, x) in [
+                (const_id::ID_OK, btn_xs[0]),
+                (const_id::ID_CANCEL, btn_xs[1]),
+            ] {
                 if let Ok(ctrl) = GetDlgItem(Some(window), btn_id) {
                     let _ = SetWindowPos(
                         ctrl,

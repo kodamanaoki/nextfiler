@@ -354,6 +354,71 @@ fn test_request_change_attributes() {
 }
 
 #[test]
+fn test_request_change_attributes_multi() {
+    // 複数対象を 1 ジョブで処理し、各パスへ set_attributes が呼ばれる（#939）。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    service.request_change_attributes(vec![(a.clone(), 1), (b.clone(), 2)], fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], CallLog::SetAttributes(a, 1));
+    assert_eq!(calls[1], CallLog::SetAttributes(b, 2));
+
+    // 空 entries はジョブを起こさない。
+    assert!(
+        service
+            .request_change_attributes(vec![], fs.clone())
+            .is_none()
+    );
+}
+
+#[test]
+fn test_request_update_timestamps_multi() {
+    // 複数対象を 1 ジョブで処理し、各パスへ update_timestamps が呼ばれる（#939）。
+    use crate::domain::file_system::FileTimestamps;
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let ts = FileTimestamps {
+        modified: Some(std::time::UNIX_EPOCH),
+        ..Default::default()
+    };
+    service.request_update_timestamps(vec![(a.clone(), ts), (b.clone(), ts)], fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], CallLog::UpdateTimestamps(a));
+    assert_eq!(calls[1], CallLog::UpdateTimestamps(b));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::application::job_manager::file_op::UPDATE_TIMESTAMPS
+    );
+    assert!(completions[0].1.is_ok());
+
+    // 空 entries はジョブを起こさない。
+    assert!(
+        service
+            .request_update_timestamps(vec![], fs.clone(), None)
+            .is_none()
+    );
+}
+
+#[test]
 fn test_request_duplicate_item() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());

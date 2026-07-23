@@ -2242,4 +2242,97 @@ mod tests {
             "新規ジョブは投入されず pending は in-flight ジョブ 1 件のまま"
         );
     }
+
+    // ─── 属性/タイムスタンプ一括変更（#939）───────────────────────────────
+
+    fn attr_item(path: &str, old: u32, new: u32) -> AttrChangeItem {
+        AttrChangeItem {
+            path: PathBuf::from(path),
+            old_attributes: old,
+            new_attributes: new,
+        }
+    }
+
+    #[test]
+    fn set_attributes_undoable_only_when_nonempty() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let nonempty = OperationRecord::SetAttributes {
+            fs: fs.clone(),
+            items: vec![attr_item("C:\\a.txt", 0, 1)],
+        };
+        assert!(nonempty.is_undoable());
+
+        let empty = OperationRecord::SetAttributes { fs, items: vec![] };
+        assert!(!empty.is_undoable());
+    }
+
+    #[test]
+    fn update_timestamps_undoable_only_when_nonempty() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let nonempty = OperationRecord::UpdateTimestamps {
+            fs: fs.clone(),
+            items: vec![TimestampChangeItem {
+                path: PathBuf::from("C:\\a.txt"),
+                old: FileTimestamps::default(),
+                new: FileTimestamps {
+                    modified: Some(std::time::UNIX_EPOCH),
+                    ..Default::default()
+                },
+            }],
+        };
+        assert!(nonempty.is_undoable());
+
+        let empty = OperationRecord::UpdateTimestamps { fs, items: vec![] };
+        assert!(!empty.is_undoable());
+    }
+
+    #[test]
+    fn bulk_change_target_paths_are_item_paths_both_directions() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::SetAttributes {
+            fs,
+            items: vec![attr_item("C:\\a.txt", 0, 1), attr_item("C:\\b.txt", 0, 2)],
+        };
+        let expected = vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")];
+        for dir in [HistoryDirection::Undo, HistoryDirection::Redo] {
+            let (_, paths) = target_paths(&rec, dir).expect("bulk change は対象パスを返す");
+            assert_eq!(paths, expected);
+        }
+    }
+
+    #[test]
+    fn set_attributes_lifecycle_forward_then_undo_then_redo() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::SetAttributes {
+            fs,
+            items: vec![attr_item("C:\\a.txt", 0, 1)],
+        };
+        let mut s = UndoState::default();
+
+        // Forward 成功 → undo_stack へ昇格（Opaque ではなく実レコード）。
+        let fwd = JobId::from_raw(940);
+        s.pending.insert(fwd, JobHistoryContext::Forward(rec));
+        s.apply_completion(fwd, true, None);
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(matches!(
+            s.undo_stack.last(),
+            Some(OperationRecord::SetAttributes { .. })
+        ));
+
+        // Undo 成功 → redo_stack へ移動。
+        let undo_id = JobId::from_raw(941);
+        let popped = s.undo_stack.pop().unwrap();
+        s.pending.insert(undo_id, JobHistoryContext::Undo(popped));
+        s.apply_completion(undo_id, true, None);
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(s.redo_stack.len(), 1);
+
+        // Redo 成功 → undo_stack へ戻る。
+        let redo_id = JobId::from_raw(942);
+        let popped = s.redo_stack.pop().unwrap();
+        s.pending.insert(redo_id, JobHistoryContext::Redo(popped));
+        s.apply_completion(redo_id, true, None);
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(s.redo_stack.is_empty());
+    }
 }

@@ -7,9 +7,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTO3STATE, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTO3STATE, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -93,10 +93,26 @@ struct DialogState {
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
         let checkbox_defs = [
-            (crate::fl!("dialog-property-readonly"), CHECKBOX_Y0, ID_CHK_READONLY),
-            (crate::fl!("dialog-property-hidden"), CHECKBOX_Y1, ID_CHK_HIDDEN),
-            (crate::fl!("dialog-property-system"), CHECKBOX_Y2, ID_CHK_SYSTEM),
-            (crate::fl!("dialog-property-archive"), CHECKBOX_Y3, ID_CHK_ARCHIVE),
+            (
+                crate::fl!("dialog-property-readonly"),
+                CHECKBOX_Y0,
+                ID_CHK_READONLY,
+            ),
+            (
+                crate::fl!("dialog-property-hidden"),
+                CHECKBOX_Y1,
+                ID_CHK_HIDDEN,
+            ),
+            (
+                crate::fl!("dialog-property-system"),
+                CHECKBOX_Y2,
+                ID_CHK_SYSTEM,
+            ),
+            (
+                crate::fl!("dialog-property-archive"),
+                CHECKBOX_Y3,
+                ID_CHK_ARCHIVE,
+            ),
         ];
 
         for (text, y, id) in checkbox_defs.iter() {
@@ -235,7 +251,10 @@ impl DialogHandler for DialogState {
 
             let btn_xs =
                 DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
-            for (btn_id, x) in [(const_id::ID_OK, btn_xs[0]), (const_id::ID_CANCEL, btn_xs[1])] {
+            for (btn_id, x) in [
+                (const_id::ID_OK, btn_xs[0]),
+                (const_id::ID_CANCEL, btn_xs[1]),
+            ] {
                 if let Ok(ctrl) = GetDlgItem(Some(window), btn_id) {
                     let _ = SetWindowPos(
                         ctrl,

@@ -153,12 +153,22 @@ impl FilePropertiesController {
     }
 
     /// 対象ペインの現在 FS と選択項目（フォーカス行フォールバック込み）をまとめて取り出す。
+    ///
+    /// 親ディレクトリ擬似エントリ（`..`）は対象から除外する。`..` の `FileItem` は path が親
+    /// ディレクトリ自身を指すため、フォーカスフォールバックで拾うとカレントの親フォルダーの属性/
+    /// 日時を変えてしまう（batch_rename と同じ入口ガード, #939）。
     fn collect_targets(
         state: &WindowState,
         pane_index: usize,
     ) -> (Arc<dyn FileSystem>, Vec<FileItem>) {
+        use crate::domain::file_system::FileType;
         let pane = &state.ui.pane_manager.panes[pane_index];
-        (pane.get_current_fs(), pane.get_selected_file_items())
+        let items = pane
+            .get_selected_file_items()
+            .into_iter()
+            .filter(|item| item.file_type != FileType::ParentDir)
+            .collect();
+        (pane.get_current_fs(), items)
     }
 
     /// ダイアログの初期値。更新日時はフォーカス項目の `last_modified`、作成/アクセス日時は

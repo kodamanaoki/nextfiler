@@ -369,7 +369,10 @@ impl FileJob for ChangeAttributesJob {
         };
         let total = self.entries.len();
         for (i, (path, attributes)) in self.entries.iter().enumerate() {
-            if ctx.cancellation_token.load(std::sync::atomic::Ordering::Relaxed) {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 break;
             }
             report_item_progress(ctx, total, i, path);
@@ -739,7 +742,10 @@ impl FileJob for UpdateTimestampsJob {
         };
         let total = self.entries.len();
         for (i, (path, ts)) in self.entries.iter().enumerate() {
-            if ctx.cancellation_token.load(std::sync::atomic::Ordering::Relaxed) {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 break;
             }
             report_item_progress(ctx, total, i, path);

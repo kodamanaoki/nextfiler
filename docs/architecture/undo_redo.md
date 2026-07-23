@@ -49,6 +49,8 @@ Application   JobManager (job_manager.rs)
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
 | `Move` | 上記に加え `src_parent`（戻し先） | `dest` 群を `src_parent` へ move | `src` 群を `dest_dir` へ再 move |
 | `BatchRename` | `fs` / `undo`（`BatchRenameUndo` = 実行した全リネームの列） | 各項目を `new_path → old_name` へ**逆順**で戻す | `old_path → new_name` を前向き順で再適用 |
+| `SetAttributes` | `fs` / `items`（`(path, 旧属性, 新属性)` の列） | 各項目を旧属性へ絶対値設定 | 各項目を新属性へ絶対値設定 |
+| `UpdateTimestamps` | `fs` / `items`（`(path, 旧日時, 新日時)` の列） | 各項目を旧日時（変更した種別のみ）へ | 各項目を新日時へ |
 | `Opaque` | `op_type` のみ | なし（記録のみ・Undo 不可） | なし |
 
 - **`CreateKind`** は `Create` レコードが「どの前向き操作で生成されたか」を保持し、Redo の再生成に使う。
@@ -56,9 +58,14 @@ Application   JobManager (job_manager.rs)
   - `Dir` → `create_dir(created)`
   - `File { parent }` → `create_file(parent, name)`
   - `Duplicate { source, dest_dir }` → `duplicate_item(source, dest_dir, name)`
-- **`Opaque`** は「記録はするが現状 Undo できない」操作（圧縮・展開・属性変更・タイムスタンプ更新、および
-  可逆条件を満たさなかった copy/move）の置き場。これがあることで全操作が履歴に乗り、`Opaque` が
-  先頭にあるときの Undo は「何もしない」＝厳密な逆順を保ち、古い可逆操作を飛び越えない。
+- **`Opaque`** は「記録はするが現状 Undo できない」操作（圧縮・展開、および可逆条件を満たさなかった
+  copy/move）の置き場。これがあることで全操作が履歴に乗り、`Opaque` が先頭にあるときの Undo は
+  「何もしない」＝厳密な逆順を保ち、古い可逆操作を飛び越えない。
+- **`SetAttributes` / `UpdateTimestamps`**（#939）は属性/タイムスタンプの一括変更を **1 ダイアログ適用 =
+  1 操作**として記録する。旧値は投入前（UI スレッド、属性はキャッシュ済み `FileItem.attributes`、日時は
+  `read_timestamps` / `last_modified`）に確定できるため、copy/move のような完了時確定ではなく Rename/Create
+  と同じ `Forward` 経路で登録する。逆適用は削除を伴わない絶対値設定なので、部分失敗しても未変更項目への
+  再設定は無害（冪等的）。
 - `Move` は同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向・別アカウント間, #542）の
   双方を 1 種別で表す。逆操作の `request_move_items` が `is_same_filesystem` でネイティブ move と
   戻し転送を自動選択する。
@@ -83,6 +90,7 @@ Application   JobManager (job_manager.rs)
 | `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ |
 | `Delete` | `trash_paths` が非空（捕捉成功）かつ `fs` がごみ箱能力を持つ |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
+| `SetAttributes` / `UpdateTimestamps` | `items` が非空。逆適用は絶対値設定で削除を伴わないため、ごみ箱能力は不要（#939） |
 | `Opaque` | 常に `false` |
 
 `Copy`/`Move`/`Delete` は「レコードを作る時点」で可逆条件を判定し、満たさなければ別物
@@ -117,6 +125,7 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | 経路 | 投入側 | pending 文脈 | 完了時の確定 |
 | --- | --- | --- | --- |
 | 可逆な単純操作 | `with_job_manager_recorded(record)` | `Forward(record)` | 成功で `record` をそのまま push |
+| 属性/タイムスタンプ一括変更 | `with_job_manager_recorded(SetAttributes / UpdateTimestamps)` | `Forward(record)` | 成功で `record` をそのまま push（旧値は投入前に捕捉済み, #939） |
 | copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
@@ -125,8 +134,9 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 `UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。
 
 - どの pending にも該当せず（`apply_completion` が `false`）成功し、かつ変更系の非可逆操作
-  （copy/move/compress/extract/属性/timestamp）なら `record_opaque` で `Opaque` を積む。
-  可逆系（create/rename/delete/duplicate）は pending 経由で記録されるためここには含めない。
+  （copy/move/compress/extract）なら `record_opaque` で `Opaque` を積む。可逆系
+  （create/rename/delete/duplicate）と #939 の属性/タイムスタンプ一括変更は `Forward` 経由で実
+  レコードを記録するためここには含めない（含めると `record_opaque` と二重記録になる）。
 - 新規前向き操作が `undo_stack` に積まれると `redo_stack` をクリアする（標準的な undo セマンティクス）。
 - **失敗でも実ファイルが変わったとき**（完了済み項目あり／上書き／move 出所残存）は履歴の分岐
   破壊を防ぐために対応する。完了済みの可逆な部分集合があれば `build_partial_transfer_record` で
@@ -199,6 +209,7 @@ FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」
 | `Create` | `created` | 親ディレクトリ／複製元（`CreateKind` 別） |
 | `Delete` | `trash_paths`（ごみ箱内） | 復元済み `paths` |
 | `Copy` / `Move` | 生成 `dest` 群 | `src` 群 |
+| `SetAttributes` / `UpdateTimestamps` | 全項目の `path`（向きに依らず同じ） | 全項目の `path` |
 
 ### スタック間の移動（`apply_completion`）
 

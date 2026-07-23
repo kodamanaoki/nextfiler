@@ -510,6 +510,42 @@ fn test_update_last_modified() {
 }
 
 #[test]
+fn test_read_timestamps_roundtrips_created_and_modified() {
+    // update_timestamps で設定した作成/更新日時を read_timestamps で読み戻せる（#939）。
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file_path = temp_dir.path().join("ts.txt");
+    File::create(&file_path).expect("Failed to create file");
+
+    let fs = LocalFileSystem::new();
+    let created = SystemTime::now() - std::time::Duration::from_secs(7200);
+    let modified = SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs.update_timestamps(&file_path, Some(created), Some(modified), None, None)
+        .expect("Failed to set timestamps");
+
+    let read = fs
+        .read_timestamps(&file_path)
+        .expect("Failed to read timestamps");
+
+    let c_diff = read
+        .created
+        .expect("created should be present")
+        .duration_since(created)
+        .unwrap_or_else(|e| e.duration());
+    assert!(c_diff.as_secs() < 2, "created diff too large: {:?}", c_diff);
+
+    let m_diff = read
+        .modified
+        .expect("modified should be present")
+        .duration_since(modified)
+        .unwrap_or_else(|e| e.duration());
+    assert!(
+        m_diff.as_secs() < 2,
+        "modified diff too large: {:?}",
+        m_diff
+    );
+}
+
+#[test]
 fn test_duplicate_item() {
     let _com = ComGuard::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

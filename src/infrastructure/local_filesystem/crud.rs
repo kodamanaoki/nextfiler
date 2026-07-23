@@ -329,7 +329,9 @@ pub fn update_timestamps(
 /// `FileItem` は `last_modified` しか保持しないため、作成/アクセス日時を含む全種を得る唯一の
 /// 経路。ダイアログの初期値表示と Undo の旧値捕捉に使う。個々の日時が取得できない場合
 /// （プラットフォーム非対応等）は該当種別のみ `None`。
-pub fn read_timestamps(path: &Path) -> Result<crate::domain::file_system::FileTimestamps, AppError> {
+pub fn read_timestamps(
+    path: &Path,
+) -> Result<crate::domain::file_system::FileTimestamps, AppError> {
     let path = crate::domain::virtual_path::normalize_path_buf(path);
     let meta = std::fs::metadata(&path).map_err(AppError::Io)?;
     Ok(crate::domain::file_system::FileTimestamps {
