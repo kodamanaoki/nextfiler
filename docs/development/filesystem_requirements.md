@@ -230,7 +230,8 @@ HTTP 接続の再利用は reqwest の内部プールが担うため、接続プ
 | `create_dir` / `create_file` / `rename` | `MKCOL` / 空ボディの `PUT` / `MOVE`（同一ディレクトリ内） |
 | `delete_one` | `DELETE`。コレクションは RFC 4918 §9.6 によりサーバー側で再帰削除される |
 | `copy_one` / native | **`COPY` / `MOVE` の双方をサーバーサイドで実装**し `supports_native_transfer = true` で opt-in。同一サーバー内のコピー・移動が download+upload なしに完結する（FTP が `false` だった点と対照的） |
-| リダイレクト | 自動追従を**無効化**（reqwest 既定はメソッドを GET へ落とし `PROPFIND` が壊れる）。末尾 `/` を補って 1 回だけ再試行する |
+| 往復回数 | 削除・コピー・移動・改名・複製は**対象 1 件につき 1 リクエスト**（#960）。対象がコレクションかは調べない（`Depth` を送らず RFC 4918 §9.8.3 / §9.9.2 の既定 infinity に委ね、末尾 `/` はリダイレクト再試行で補う）。宛先の存在も先に確かめず、`Overwrite: F` の 412 で検出して衝突時だけ上書き再送する |
+| リダイレクト | 自動追従を**無効化**（reqwest 既定はメソッドを GET へ落とし `PROPFIND` が壊れる）。末尾 `/` を補って 1 回だけ再試行する。`DELETE` / `COPY` / `MOVE` はこの再試行に依存する（種別を調べないため） |
 | `case_sensitivity` | `Sensitive`（#970）。リソースパスの大小を区別する前提で、一括リネームが「大小のみ変わる新名」を既存リソースと突き合わせる |
 | タイムアウト | リクエスト全体の上限は置かない（大きな転送を打ち切らないため）。`connect_timeout` と `read_timeout`（無通信時間）のみ |
 
