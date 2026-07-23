@@ -124,6 +124,10 @@ pub struct ItemRoles {
     /// 行に重ねるオーバーレイ/バッジのリスト（#887 拡張基盤）。既定は空。状態オーバーレイ（#479）・
     /// フォルダ比較マーク（#861）等の [`RowDecorator`] が記述子を積むと renderer が隅へ描く。
     pub overlays: Vec<RowOverlay>,
+    /// 薄表示（Explorer の `LVIS_CUT` 相当）にするか（#872）。クリップボードへ切り取り中の項目を
+    /// [`RowDecorator`] が `true` にすると、renderer はアイコンを半透明・ラベルをグレーで描く。
+    /// クリップボード内容が変わると解除される。既定 `false`（無装飾）。
+    pub dimmed: bool,
 }
 
 /// 行の描画属性（テキスト色・オーバーレイ）を後付けで解決する拡張点（#887）。
@@ -140,8 +144,8 @@ pub struct ItemRoles {
 /// 安定 ID（source index 等）をキーに事前計算した結果を参照するだけに留め、`decorate` 内で
 /// 同期 I/O や重い計算を行わないこと。
 pub trait RowDecorator: Send + Sync {
-    /// `item` に対応する `roles` の `text_color` / `overlays` を必要に応じて埋める。
-    /// 何もしなければ既定の描画（単色・オーバーレイ無し）になる。可視行ごと・再描画ごとに
+    /// `item` に対応する `roles` の `text_color` / `overlays` / `dimmed` を必要に応じて埋める。
+    /// 何もしなければ既定の描画（単色・オーバーレイ無し・非薄表示）になる。可視行ごと・再描画ごとに
     /// 呼ばれるため軽量に保つこと（詳細はトレイトのドキュメント参照）。
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles);
 }
@@ -793,9 +797,11 @@ pub fn file_item_roles(
         level,
         expandable,
         expanded,
-        // 基本ロールは無装飾。色・オーバーレイは（設定されていれば）`RowDecorator` が上書きする（#887）。
+        // 基本ロールは無装飾。色・オーバーレイ・薄表示は（設定されていれば）`RowDecorator` が
+        // 上書きする（#887 / #872）。
         text_color: None,
         overlays: Vec::new(),
+        dimmed: false,
     }
 }
 

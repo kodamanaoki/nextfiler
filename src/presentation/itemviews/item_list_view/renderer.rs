@@ -474,11 +474,15 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             let row_h = row_rect.height;
 
             // 行テキスト色: デコレータ（#887）が `text_color` を上書きしていればそれを、
-            // 無ければ既定パレットを使う。行内の全列に効く。
-            SetTextColor(
-                hdc,
-                roles.text_color.map(COLORREF).unwrap_or(state.palette.text),
-            );
+            // 無ければ既定パレットを使う。行内の全列に効く。切り取り中（#872）は背景へ 50% 寄せて
+            // グレーアウトする（アイコンの半透明ゴーストと歩調を合わせる）。
+            let base_text = roles.text_color.map(COLORREF).unwrap_or(state.palette.text);
+            let row_text = if roles.dimmed {
+                dim_toward(base_text, state.palette.bg)
+            } else {
+                base_text
+            };
+            SetTextColor(hdc, row_text);
 
             let mut x = 0;
             for spec in &state.metrics.columns {
@@ -519,9 +523,19 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         ImageList_GetIcon(state.image_list, icon_index, ILD_TRANSPARENT)
                     };
                     if !icon.is_invalid() {
+                        // 切り取り中（#872）はアイコンを半透明ゴーストで描く（描画前の背景を控え、
+                        // 描画後に 50% で戻す）。
+                        let ghost = if roles.dimmed {
+                            dim_begin(hdc, icon_x, icon_y, icon_w, icon_h)
+                        } else {
+                            None
+                        };
                         let _ = DrawIconEx(
                             hdc, icon_x, icon_y, icon, icon_w, icon_h, 0, None, DI_NORMAL,
                         );
+                        if let Some(g) = ghost {
+                            dim_end(hdc, g);
+                        }
                         let _ = DestroyIcon(icon);
                     }
                     // 行オーバーレイ/バッジ（#887）をアイコン枠の隅へ描く。既定は空＝現行描画。
@@ -691,11 +705,21 @@ fn draw_grid_cell(
     let stable_id = state.model.as_deref().and_then(|m| m.stable_id(index));
     let thumb_raw = stable_id.and_then(|sid| state.thumbnails.peek_raw(sid));
 
+    // 切り取り中（#872）はサムネイル/アイコンを半透明ゴーストで描く（描画前の背景を控え、
+    // 描画後に 50% で戻す）。サムネイル・大アイコンのどちらでも同じ経路でゴースト化する。
+    let ghost = if roles.dimmed {
+        dim_begin(hdc, box_x, box_y, thumb, thumb)
+    } else {
+        None
+    };
     if let Some(raw) = thumb_raw {
         blit_thumbnail(hdc, raw, box_x, box_y, thumb, thumb);
     } else {
         // 未解決: 大アイコン（システム/カスタムイメージリスト）を枠へスケール描画する。
         draw_grid_placeholder_icon(hdc, state, index, roles, box_x, box_y, thumb);
+    }
+    if let Some(g) = ghost {
+        dim_end(hdc, g);
     }
 
     // 行オーバーレイ/バッジ（#887）をサムネイル/アイコン枠の隅へ描く。既定は空＝現行描画。
@@ -710,10 +734,14 @@ fn draw_grid_cell(
     };
     unsafe {
         // ラベル色: デコレータ（#887）の `text_color` があればそれを、無ければ既定パレット。
-        SetTextColor(
-            hdc,
-            roles.text_color.map(COLORREF).unwrap_or(state.palette.text),
-        );
+        // 切り取り中（#872）は背景へ 50% 寄せてグレーアウトする。
+        let base_text = roles.text_color.map(COLORREF).unwrap_or(state.palette.text);
+        let label_color = if roles.dimmed {
+            dim_toward(base_text, state.palette.bg)
+        } else {
+            base_text
+        };
+        SetTextColor(hdc, label_color);
         let mut buf: Vec<u16> = roles.name.encode_utf16().collect();
         let mut r = label_rect;
         DrawTextW(
@@ -816,6 +844,77 @@ fn blit_thumbnail(
         SelectObject(mem, old);
         let _ = DeleteDC(mem);
     }
+}
+
+/// 切り取り薄表示（#872）のゴースト化に使う、描画前後 2 段のヘルパの前段が控える背景。
+///
+/// アイコン/サムネイルを描く前の背景（選択バックプレート含む）をメモリ DC へ取り込んでおき、
+/// 内容を描いた後 [`dim_end`] で 50% 定数アルファで戻す。結果は「実際の背景に対してアイコンが
+/// 50% 不透明」＝ Explorer の `LVIS_CUT` 相当のゴーストで、行の選択状態に依らず正しく溶け込む。
+struct DimGhost {
+    mem: windows::Win32::Graphics::Gdi::HDC,
+    bmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    old: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// 矩形 `(x,y,w,h)` の現在の背景をメモリ DC へ控える（#872）。失敗時 `None`（＝ゴースト無しで
+/// 通常描画にフォールバック）。呼び出し側は内容を描いた後 [`dim_end`] を必ず呼ぶこと。
+fn dim_begin(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Option<DimGhost> {
+    unsafe {
+        let mem = CreateCompatibleDC(Some(hdc));
+        if mem.is_invalid() {
+            return None;
+        }
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        if bmp.is_invalid() {
+            let _ = DeleteDC(mem);
+            return None;
+        }
+        let old = SelectObject(mem, bmp.into());
+        let _ = BitBlt(mem, 0, 0, w, h, Some(hdc), x, y, SRCCOPY);
+        Some(DimGhost {
+            mem,
+            bmp,
+            old,
+            x,
+            y,
+            w,
+            h,
+        })
+    }
+}
+
+/// 控えた背景を 50% で戻してゴースト化を完成させ、メモリ DC を解放する（#872）。
+fn dim_end(hdc: windows::Win32::Graphics::Gdi::HDC, g: DimGhost) {
+    unsafe {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 128,
+            AlphaFormat: 0,
+        };
+        let _ = AlphaBlend(hdc, g.x, g.y, g.w, g.h, g.mem, 0, 0, g.w, g.h, blend);
+        SelectObject(g.mem, g.old);
+        let _ = DeleteObject(g.bmp.into());
+        let _ = DeleteDC(g.mem);
+    }
+}
+
+/// 切り取り薄表示（#872）のラベル色: `color` を背景 `bg` へ 50% 寄せて弱める（グレーアウト）。
+fn dim_toward(color: COLORREF, bg: COLORREF) -> COLORREF {
+    let (c, b) = (color.0, bg.0);
+    let mix = |shift: u32| (((c >> shift) & 0xFF) + ((b >> shift) & 0xFF)) / 2;
+    COLORREF(mix(0) | (mix(8) << 8) | (mix(16) << 16))
 }
 
 /// 角丸バックプレートの塗り（#675）。`canvas` があれば GDI+ でアンチエイリアス描画し、
@@ -1034,6 +1133,31 @@ fn draw_text(
             &mut buf,
             &mut rect,
             align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dim_toward;
+    use windows::Win32::Foundation::COLORREF;
+
+    #[test]
+    fn dim_toward_blends_each_channel_at_50_percent() {
+        // 白を黒背景へ 50% 寄せると各チャンネル 0x7F。
+        assert_eq!(
+            dim_toward(COLORREF(0x00FF_FFFF), COLORREF(0)).0,
+            0x007F_7F7F
+        );
+        // 同色どうしは不変（自分自身への 50% ブレンド）。
+        assert_eq!(
+            dim_toward(COLORREF(0x0012_3456), COLORREF(0x0012_3456)).0,
+            0x0012_3456
+        );
+        // COLORREF は 0x00BBGGRR。R=0xFF のみを黒背景へ寄せると 0x7F が R チャンネルへ入る。
+        assert_eq!(
+            dim_toward(COLORREF(0x0000_00FF), COLORREF(0)).0,
+            0x0000_007F
         );
     }
 }

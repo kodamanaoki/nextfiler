@@ -151,6 +151,11 @@ pub struct UIState {
     /// 「送る」等のサブメニュー遅延生成・オーナードローを `IContextMenu2/3` に委ねる。
     pub active_shell_menu:
         Option<crate::presentation::itemviews::shell_context_menu::ShellContextMenu>,
+
+    /// クリップボードへ切り取り中の表示状態 (#872)。切り取った項目の絶対パス集合と、載せた
+    /// データオブジェクトを保持する。各リストモデルへ差した `CutDecorator` が集合内の行を薄表示し、
+    /// `WM_CLIPBOARDUPDATE` でクリップボードが差し替わったら解除する。
+    pub clipboard_cut: crate::presentation::itemviews::clipboard::ClipboardCutState,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着

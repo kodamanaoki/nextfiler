@@ -144,6 +144,15 @@ pub const IDM_TAB_NEXT: usize = 186;
 /// 一括リネームを開くための明示コマンド。
 pub const IDM_BATCH_RENAME: usize = 187;
 
+/// 選択ローカルファイルを Windows クリップボードへコピーする（#872）。既存の
+/// [`IDM_EDIT_COPY`]（`C`＝ペイン間転送）とは別動作で、`OleSetClipboard` に載せて
+/// Explorer など他アプリへ渡す。ローカル FS 限定。
+pub const IDM_CLIPBOARD_COPY: usize = 188;
+/// 選択ローカルファイルを Windows クリップボードへ切り取る（#872）。コピーに加えて
+/// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与し、貼り付け側に移動を指示する。
+/// 既存の [`IDM_EDIT_CUT`]（`M`＝ペイン間転送）とは別動作。ローカル FS 限定。
+pub const IDM_CLIPBOARD_CUT: usize = 189;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {
@@ -208,6 +217,9 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_EDIT_DELETE),
             MenuNode::Item(IDM_EDIT_RENAME),
             MenuNode::Item(IDM_BATCH_RENAME),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_CLIPBOARD_COPY),
+            MenuNode::Item(IDM_CLIPBOARD_CUT),
             MenuNode::Separator,
             MenuNode::Item(IDM_EDIT_SELECT_ALL),
         ],

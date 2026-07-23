@@ -154,6 +154,18 @@ impl MainWindowActions {
                                     &crate::fl!("menu-edit-move"),
                                     glyph::MOVE,
                                 )
+                                // クリップボード（OS）へのコピー/切り取り（#872）。ペイン間転送の
+                                // 上記 2 項目とは別動作で、Explorer など他アプリへ渡す。
+                                .add_icon_item(
+                                    menu::IDM_CLIPBOARD_COPY,
+                                    &crate::fl!("menu-clipboard-copy"),
+                                    glyph::COPY,
+                                )
+                                .add_icon_item(
+                                    menu::IDM_CLIPBOARD_CUT,
+                                    &crate::fl!("menu-clipboard-cut"),
+                                    glyph::CUT,
+                                )
                                 .add_separator()
                         };
                         let builder = builder

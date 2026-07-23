@@ -2019,6 +2019,7 @@ mod tests {
                 tree_watch: Default::default(),
                 undo: Default::default(),
                 active_shell_menu: None,
+                clipboard_cut: Default::default(),
             },
             services: WindowServices {
                 job_manager: None,

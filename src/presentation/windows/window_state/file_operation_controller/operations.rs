@@ -1037,6 +1037,60 @@ impl FileOperationController {
         Some(items.into_iter().map(|(p, _)| p).collect())
     }
 
+    /// 選択ローカルファイルを Windows クリップボードへコピー / 切り取りする（#872）。
+    ///
+    /// `cut` のとき `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与し、切り取った項目を
+    /// 薄表示にする（Explorer の `LVIS_CUT` 相当）。ソースはローカル FS 限定
+    /// （[`drag_source_local_paths`](Self::drag_source_local_paths) が保証）で、クラウド／
+    /// アーカイブ選択や選択なしのときは警告トーストを出して no-op。既存のペイン間転送
+    /// （`IDM_EDIT_COPY` / `IDM_EDIT_CUT`）とは別動作で、クリップボードにだけ載せる。
+    pub fn handle_clipboard_transfer(state: &mut WindowState, cut: bool) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::itemviews::clipboard;
+
+        let Some(paths) = Self::drag_source_local_paths(state) else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-clipboard-local-only"
+                )));
+            }
+            return;
+        };
+
+        // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
+        // 変わったかを覚えておき、コピー時でも再描画が要るなら描き直す。
+        let had_prev_cut = state.ui.clipboard_cut.clear();
+
+        if !clipboard::set_clipboard_paths(&paths, cut) {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!("toast-clipboard-failed")));
+            }
+            if had_prev_cut {
+                Self::invalidate_all_list_views(state);
+            }
+            return;
+        }
+
+        if cut {
+            // OleSetClipboard 成功直後にシーケンス番号を記録する（自分のカット投入後の値）。
+            state.ui.clipboard_cut.mark_cut(&paths);
+            Self::invalidate_all_list_views(state);
+        } else if had_prev_cut {
+            // コピーでも、以前のカット表示は解除したので描き直す（`data` は保持しない）。
+            Self::invalidate_all_list_views(state);
+        }
+    }
+
+    /// 全コンテンツペインのリストビューを再描画させる（#872）。カット表示の付与 / 解除で
+    /// 薄表示を反映するために使う。左ツリーは独自装飾を持たないため対象外。
+    pub fn invalidate_all_list_views(state: &WindowState) {
+        for pane in &state.ui.pane_manager.panes {
+            if let Some(lv) = pane.active_tab().list_view.as_ref() {
+                lv.invalidate();
+            }
+        }
+    }
+
     /// 非ローカル（クラウド／アーカイブ）→ 外部ドラッグ（#597）のソース。選択が非ローカル FS の
     /// ときだけ、遅延レンダリング用エントリ群（FS と各エントリのパス・相対表示名・サイズ・種別）を
     /// 返す。ローカルは `CF_HDROP` 経路（`drag_source_local_paths`）が担うため対象外（`None`）。

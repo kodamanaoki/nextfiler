@@ -24,6 +24,7 @@ impl DirectoryListingController {
         items: Vec<FileItem>,
         path: &VirtualPath,
         saved_sort: Option<(SortRole, bool)>,
+        cut_decorator: crate::presentation::itemviews::clipboard::CutDecorator,
     ) -> Box<dyn ItemModel> {
         let location_base = path
             .search_base()
@@ -37,6 +38,8 @@ impl DirectoryListingController {
                 model.set_sort(role, descending);
             }
         }
+        // 切り取り中の項目を薄表示にする装飾（#872）。カット中でなければ集合は空で無装飾。
+        model.set_decorator(Some(std::sync::Arc::new(cut_decorator)));
         Box::new(model)
     }
 
@@ -304,6 +307,8 @@ impl DirectoryListingController {
         // #478: 保存済みソートの解決には config_repository（＝state 不変借用）が要るが、直後に
         // pane を可変借用するため、Arc を先に clone して借用を切っておく（clone は refcount++ で安価）。
         let config_repo = state.services.config_repository.clone();
+        // #872: 切り取り薄表示の装飾ハンドルも、pane を可変借用する前に取り出しておく。
+        let cut_decorator = state.ui.clipboard_cut.decorator();
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             // 新しいモデルで一覧を差し替えるので、進行中の背景ソートは陳腐化する（#540 経路B）。
@@ -343,6 +348,7 @@ impl DirectoryListingController {
                     items,
                     &current_path,
                     saved_sort,
+                    cut_decorator,
                 ));
 
                 if !is_empty {
@@ -500,12 +506,17 @@ impl DirectoryListingController {
                 .get_current_path()
                 .clone();
             let saved_sort = DirectoryListingController::resolve_saved_sort(state, &current_path);
+            let cut_decorator = state.ui.clipboard_cut.decorator();
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
                 // navigator は確定パスを指す。
-                let model =
-                    DirectoryListingController::build_list_model(items, &current_path, saved_sort);
+                let model = DirectoryListingController::build_list_model(
+                    items,
+                    &current_path,
+                    saved_sort,
+                    cut_decorator,
+                );
                 lv.set_model(model);
                 // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
                 DirectoryListingController::apply_cloud_section_icons(tab);
@@ -673,6 +684,8 @@ impl DirectoryListingController {
             (None, None, None, None)
         };
 
+        // #872: 切り取り薄表示の装飾ハンドルを、pane を可変借用する前に取り出しておく。
+        let cut_decorator = state.ui.clipboard_cut.decorator();
         let pane = &mut state.ui.pane_manager.panes[pane_idx];
         let tab = &mut pane.tabs[tab_idx];
         let Some(lv) = tab.list_view.as_ref() else {
@@ -685,13 +698,17 @@ impl DirectoryListingController {
             // （#653）を有効化する。確定パスは begin_navigation 前のため NavCommit から引く（navigator
             // はまだ遷移元を指す, #557）。nav が無い refresh 系は現在パスへフォールバックする。
             let model = match nav.as_ref() {
-                Some(commit) => {
-                    DirectoryListingController::build_list_model(items, &commit.path, saved_sort)
-                }
+                Some(commit) => DirectoryListingController::build_list_model(
+                    items,
+                    &commit.path,
+                    saved_sort,
+                    cut_decorator,
+                ),
                 None => DirectoryListingController::build_list_model(
                     items,
                     tab.navigator.get_current_path(),
                     saved_sort,
+                    cut_decorator,
                 ),
             };
             lv.set_model(model);

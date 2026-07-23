@@ -457,6 +457,7 @@ mod tests {
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,
+            clipboard_cut: Default::default(),
         };
 
         (WindowState { ui, services }, dialog_service, file_system)
