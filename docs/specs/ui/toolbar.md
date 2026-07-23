@@ -1,11 +1,15 @@
-# Toolbar 仕様
+# Toolbar（コマンドバー）仕様
 
 ## 1. 概要
 
-`Toolbar` はコピー・移動・削除・リネーム・フォルダ作成・上へ の 6 つのボタンを提供します。`DriveBar` を左側に組み込み、ツールバー全体として管理します。
+`Toolbar` は Windows 11 Explorer のコマンドバー相当の帯です（#677）。**帯そのものが 1 枚の自前描画ウィンドウ**で、ボタンごとの子ウィンドウを持ちません。頻出コマンドを主ボタンとして帯へ直接並べ、低頻度コマンドは末尾の「…」オーバーフローメニューへ収めます。`DriveBar` を左端に組み込み、ヘッダー帯全体として管理します。
 
-- **ウィンドウクラス:** `BS_PUSHBUTTON`（ボタン × 6）
-- **実装ファイル:** `src/presentation/components/toolbar.rs`
+以前は素の `BS_PUSHBUTTON` を 6 個並べていましたが、#677 で自前描画へ置換しました。子ウィンドウを持たないのは見た目のためだけではありません。ヘッダー帯へ Mica を広げる（#822）には、帯を覆う GDI の子コントロールが居ないことが前提になります。`DriveBar` だけは機能・位置を維持するため子のまま残しています（それ自体も #832 で自前描画化済み。[drive_bar.md](drive_bar.md) 参照）。
+
+コマンドの実体は [`menu`](../../../src/presentation/components/menu.rs) の `IDM_*` で、クリック時は `WM_COMMAND(IDM_*)` を親へ送るだけです。メニューバー・コマンドパレット（#42）と同じディスパッチへ合流するため、**コマンドバー専用の ID 空間も専用の実行経路も持ちません**。
+
+- **ウィンドウクラス:** 自前登録 `NextfilerCommandBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP`）
+- **実装ファイル:** `src/presentation/components/toolbar.rs` ＋ `toolbar/{commands,state,renderer,event_handler}.rs`
 
 ---
 
@@ -13,74 +17,200 @@
 
 ```rust
 pub struct Toolbar {
-    buttons: Vec<(HWND, i32)>,
-    icons: Vec<HICON>,
+    handle: HWND,
+    state: Box<CommandBarState>,
     drive_bar: Option<DriveBar>,
-    dpi: u32,
+    tooltip: Option<Tooltip>,
 }
 ```
 
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
-| `buttons` | `Vec<(HWND, i32)>` | ボタンハンドルと ID のペア（6 個） |
-| `icons` | `Vec<HICON>` | 各ボタンに設定中の `HICON` |
-| `drive_bar` | `Option<DriveBar>` | 組み込まれた `DriveBar` |
-| `dpi` | `u32` | DPI スケーリング値（デフォルト 96） |
+| `handle` | `HWND` | 自前ウィンドウクラス `NextfilerCommandBar` のハンドル |
+| `state` | `Box<CommandBarState>` | `GWLP_USERDATA` 経由で `wnd_proc` と共有する可変状態 |
+| `drive_bar` | `Option<DriveBar>` | 帯の左端に置く `DriveBar`（親の子ウィンドウ） |
+| `tooltip` | `Option<Tooltip>` | 矩形単位のツールチップ（子 HWND が無いため「HWND ごと」ではなく「矩形ごと」に登録する） |
+
+`CommandBarState`（`toolbar/state.rs`）はボタン実体（`Vec<ButtonItem>` と「…」の `overflow`）、配置（`Vec<ButtonLayout>` と `primary_shown` / `separator`）、hover / pressed / focused、コマンド可否の文脈（`CommandContext`）、配色（`CommandBarColors`）、DPI、Mica 可否（`mica_active`）を保持します。
+
+| 型 | 役割 |
+| --- | --- |
+| `ButtonItem` | `id`（`IDM_*`）・`enabled`・有効時 / 無効時の `HICON` 2 枚 |
+| `ButtonLayout` | バーのクライアント座標での `rect`（ヒットテスト・バックプレート）と `icon_rect`（グリフ） |
 
 ---
 
-## 3. ボタン定義
+## 3. 掲載コマンド
 
-| 定数 | 値 | 操作 | SVG リソース ID |
-| --- | --- | --- | --- |
-| `ID_BTN_COPY` | 1001 | コピー | 101 |
-| `ID_BTN_MOVE` | 1002 | 移動 | 102 |
-| `ID_BTN_DELETE` | 1003 | 削除 | 103 |
-| `ID_BTN_RENAME` | 1004 | リネーム | 104 |
-| `ID_BTN_MKDIR` | 1005 | フォルダ作成 | 105 |
-| `ID_BTN_UP` | 1006 | 上へ | 106 |
+id・表示名・グリフ・ショートカット表記・有効条件は [`command_registry`](../../../src/presentation/command_registry.rs)（#876）が単一ソースとして持ちます。`toolbar/commands.rs` は**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを宣言します。
+
+### 主ボタン（`commands::PRIMARY`）
+
+帯へ直接並ぶ 4 個。Explorer のコマンドバーに倣い、選択に対する頻出操作だけを置きます。
+
+| 定数 | グリフ |
+| --- | --- |
+| `menu::IDM_EDIT_COPY` | `glyph::COPY` |
+| `menu::IDM_EDIT_MOVE` | `glyph::MOVE` |
+| `menu::IDM_EDIT_RENAME` | `glyph::RENAME` |
+| `menu::IDM_EDIT_DELETE` | `glyph::DELETE` |
+
+### オーバーフロー（`commands::OVERFLOW`）
+
+「…」メニューへ収める低頻度コマンド。`IDM_DIR_NEW` / `IDM_NAV_UP` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_EDIT_SELECT_ALL` / `IDM_FILE_PROPERTIES`。
+
+アイコンは SVG リソースではなく **Fluent グリフフォント**（`glyph_icon::render_hicon`）で描きます。テキスト色をそのまま適用できるため、テーマ切替と DPI スケールに追従します（`"Segoe Fluent Icons"` 優先、Windows 10 では `"Segoe MDL2 Assets"` へフォールバック）。有効時・無効時で色が違うため、各ボタンは `HICON` を 2 枚持ちます。
 
 ---
 
 ## 4. 公開メソッド
 
+### トレイト `ToolbarOperation`
+
+#677 で帯を単一ウィンドウにしたため、ボタンごとの `HWND` を返す `get_buttons` は廃止されました。`UIComponents` は `Option<Box<dyn ToolbarOperation>>` として保持し、テストでは `MockToolbar` を差し込みます。
+
 | メソッド | 説明 |
 | --- | --- |
-| `new(parent, drive_bar_id)` | ツールバーを生成する |
-| `update_icons(dpi)` | SVG アイコンをロードしてボタンに設定する |
-| `get_drive_bar()` | `DriveBar` の参照を返す |
-| `resize(x, y, _width, height)` | ボタンと `DriveBar` をレイアウトする |
-| `set_font(font)` | `DriveBar` にフォントを適用する |
+| `get_handle()` | バーの `HWND` を返す |
+| `get_drive_bar()` | `Option<&dyn DriveBarOperation>` を返す |
+| `resize(x, y, w, h)` | バー・`DriveBar` を配置し、ボタンのレイアウトを再計算する |
+| `apply_theme(colors, drive_colors, dpi, font)` | 配色・DPI・フォントを反映する（テーマ切替と DPI 変更の双方から呼ばれる） |
+| `set_command_context(context)` | コマンドの実行可否を更新する |
+| `overflow_items()` | 「…」に載せるコマンドを `(IDM_*, 有効)` の並びで返す |
+| `set_mica_active(active)` | ヘッダー帯の Mica 延長可否（#822）を反映する。既定は no-op（モック用） |
+
+`apply_theme` が `&Theme` ではなく Copy な導出値（`CommandBarColors` / `DriveBarColors`）を受け取るのは、呼び出し側の `LayoutController` が `theme_state` と `ui_components.toolbar` を同時に借りるためです（テーマへの参照を持ったままバーを可変借用できない）。`drive_colors` は `DriveBar` 用の別配色で、Mica 帯上の不透明な島として描くため導出が異なります（#832）。
 
 ---
 
-## 5. DPI スケーリング
+## 5. レイアウト
 
-`update_icons(dpi)` でアイコンサイズとボタン間隔を `dpi * px / 96` でスケーリングします。`WM_DPICHANGED` を受け取った `MainWindow` から呼び出されます。
+並びは `[DriveBar] 主ボタン… │ 「…」` です。すべてバーのクライアント座標で組み立てます（`recompute_layout`）。
+
+- `DriveBar` は**バーの外**（親の座標系）へ置き、島の高さはボタンと揃えて帯の縦中央に配置します。主ボタンの開始 X は `COMMAND_BAR_DRIVE_WIDTH + COMMAND_BAR_BUTTON_GAP`。
+- 主ボタンの右には「区切り線 +「…」」の幅を**先に確保**します。幅が足りなければ入るところまでのボタンだけを配置し、残りは落とします（はみ出して描くよりは落とす）。落とした分は「…」から実行できます。
+- 主ボタンが 1 個も入らないほど狭ければ「…」も置きません。
+- 「…」の配置インデックスは `primary_shown`（＝**実際に並べた個数**）であって `buttons.len()` ではありません。ボタンを落としたとき両者はずれ、`buttons.len()` を使うと「…」のクリックが別コマンドへずれます（`CommandBarState::overflow_index`）。
+
+### 寸法定数（`constants::layout`、96dpi 基準）
+
+| 定数 | 値 | 用途 |
+| --- | --- | --- |
+| `COMMAND_BAR_BUTTON_SIZE` | 32 | ボタンの一辺（正方形）。バー高（`TOOLBAR_HEIGHT - TOOLBAR_INNER_TRIM` = 36）に収まる 4px グリッド値 |
+| `COMMAND_BAR_ICON_SIZE` | 16 | ボタン内のグリフキャンバス寸法 |
+| `COMMAND_BAR_BUTTON_GAP` | 4 | ボタン間の間隔 |
+| `COMMAND_BAR_CORNER_RADIUS` | 4 | hover / pressed バックプレートの角丸半径 |
+| `COMMAND_BAR_SEPARATOR_MARGIN` | 4 | 区切り線の左右の余白 |
+| `COMMAND_BAR_SEPARATOR_HEIGHT` | 16 | 区切り線の高さ（ボタンより短くして帯に馴染ませる） |
+| `COMMAND_BAR_DRIVE_WIDTH` | 200 | `DriveBar` の幅 |
 
 ---
 
-## 6. Win32 メッセージ
+## 6. DPI スケーリング
+
+すべての寸法は `Toolbar::scale`（`px * dpi / 96`）でスケールします。DPI は `apply_theme(_, _, dpi, _)` で受け取り、`WM_DPICHANGED` とテーマ切替の双方がこの 1 点を通ります。DPI が変わるとグリフ `HICON` も現在の色・サイズで描き直します（`rebuild_icons`）。
+
+---
+
+## 7. コマンドの実行可否
+
+`CommandContext`（`command_registry`）は `has_target` / `has_items` / `writable` / `has_parent` の 4 つで、`StatusUiController::command_context` がアクティブペインの状態から組み立てます。「操作対象があるか」は `Pane::get_selected_items` と同じ規則で数えます（チェック集合が空ならフォーカス行が対象。フォーカスがツリーにあればツリーのノード）。ここがずれると「押せるのに何も起きない／押せないのにメニューからは実行できる」不一致になります。
+
+更新の入口は `StatusUiController::update_command_states` で、状態表示の更新点（ナビゲーション・ファイル操作の完了）に加え、`ILVN_SELECTION_CHANGED` を受けるリスト／ツリーの通知ハンドラーからも呼ばれます。
+
+- `set_command_context` は文脈が同じなら再描画しません。
+- 無効になったボタンからは hover / 押下 / フォーカスを外します（押しても何も起きないボタンがフォーカス枠を持ったままになるのを防ぐ）。
+- 生成直後は**可否が届くまで全ボタン無効**です（押せてしまうより、押せないほうが害が小さい）。
+
+---
+
+## 8. オーバーフローメニュー
+
+「…」を押すと、`AppMessage::ShowCommandOverflow { x, y }`（「…」の左下の画面座標）を親へ送ります。メニューの構築には i18n 文言とコマンド可否が要り、それらは `WindowState` 側の責務のため、バーは座標を渡すだけです。
+
+親側（`StatusUiController::show_command_overflow`）は `overflow_items()` の並びから `MenuBuilder` でポップアップを組み、`TrackPopupMenu(TPM_RETURNCMD)` で選択を受け取り、`WM_COMMAND` としてメインウィンドウへ送り直します（`TPM_RETURNCMD` は自動送出しないため）。これでメニューバー・コマンドパレットと同じディスパッチへ合流します。
+
+---
+
+## 9. 描画
+
+WinUI の `AppBarButton` に倣い、通常時はボタンの枠も塗りも描かず帯と一体にします。hover / pressed のときだけ角丸バックプレートを敷き、その上へグリフを載せます。角丸は #675 で導入した `AaCanvas`（GDI+）でアンチエイリアス描画します（GDI の `RoundRect` は角が階段状に濁る）。GDI+ が使えない場合は角丸なしの矩形へフォールバックします。
+
+- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描き、背景を塗らず Mica を透かす。アイコン（`DrawIconEx`）と角丸バックプレート（GDI+）はアルファを持つためグラス上でもそのまま載る。区切り線もアルファ付きの GDI+ で描く（GDI の `FillRect` はアルファ 0 で消える）。
+- **Mica 無効時:** 従来どおり DDB ＋不透明背景（`bar_bg`）へフォールバックする。`bar_bg` は親の `WM_PAINT` と同色のため、境目が見えないまま溶け込む。
+
+無効なボタンは hover / pressed のバックプレートを敷きません（触れないことを見た目で示す）。キーボードフォーカスの枠だけは hover / pressed や有効・無効に関わらず描きます（フォーカスがどこにあるか分からなくなるのを防ぐ）。
+
+配色 `CommandBarColors` は `theme.rs` でカラートークンから導出します（`bar_bg` / `button_hover_bg` / `button_pressed_bg` / `icon` / `icon_disabled` / `separator` / `focus_stroke`）。
+
+---
+
+## 10. 入力
+
+### マウス
+
+押下したボタンの上で離されたときだけコマンドを実行します（`WM_LBUTTONDOWN` でキャプチャを取り、`WM_LBUTTONUP` で押下位置と一致を確認）。ヒットテストは**有効なボタンだけ**を対象にするため、無効ボタンは hover も押下もしません。
+
+### キーボード
+
+`WM_GETDLGCODE` で `DLGC_WANTARROWS | DLGC_WANTCHARS` を返し、←→ でフォーカス移動、Space / Enter で実行します。移動は**有効なボタンだけ**を辿り、端で止まります（巡回しない）。主ボタンが全部無効（選択なし）でも、常に有効な「…」へは到達できます。
+
+帯のどこを押してもフォーカスを取ります。ボタン上でしかフォーカスしないと、キーボード操作へ入る唯一の手段が「まずコマンドを 1 個実行すること」になるためです。
+
+**このバーはまだ Tab 巡回に入っていません**（`WS_TABSTOP` は付いていますが、メインウィンドウは `IsDialogMessage` を通しません）。Tab キーによる到達は #827 として分離されています。
+
+#### `WM_CHAR` の破棄
+
+Space / Enter による実行の直前に、キューへ積まれた `WM_CHAR` を `PeekMessageW(PM_REMOVE)` で 1 件捨てます。メッセージループの `TranslateMessage` は `WM_KEYDOWN(VK_SPACE / VK_RETURN)` から `WM_CHAR` を生成しますが、こちらはその `WM_KEYDOWN` の処理中にメニュー（`TrackPopupMenu`）やダイアログという**入れ子のモーダルループ**へ入るため、残った `WM_CHAR` がそちらへ流れ込みます。実機で確認した症状（どちらもこの 1 行で消える）:
+
+- 「…」を Space / Enter で開くと、メニューが `WM_CHAR` をニーモニック不一致とみなして警告音を鳴らす
+- コピー等を Space で実行すると、開いたダイアログの入力欄へ空白が入る
+
+---
+
+## 11. ツールチップ
+
+主ボタン + 「…」ぶんのツールを `Tooltip`（`TTF_SUBCLASS`）へ事前登録し、`resize` / `apply_theme` のたびに矩形と文言を張り替えます。
+
+- ツールはバー自身へ紐づけているため、矩形は**バーのクライアント座標**で渡します（親の座標へ換算してはいけない）。
+- 幅が足りず落としたボタンのツールは矩形を空にして当たらなくします（前回の矩形が残ると、そこに居ないボタンのツールチップが出る）。
+- 文言は `command_registry` の `name_key` を `tr()` で解決し、ショートカットがあるコマンドは `名前 (キー)` の形で併記します。言語切替でも文言が変わるため `apply_theme` から張り替えます。
+
+---
+
+## 12. Win32 メッセージ
 
 | メッセージ | 用途 |
 | --- | --- |
-| `BM_SETIMAGE` | ボタンにアイコン（`IMAGE_ICON`）を設定 |
-| `WM_SETFONT` | `DriveBar` にフォント適用 |
-| `SetWindowPos` | ボタンと `DriveBar` の位置・サイズ設定 |
+| `WM_PAINT` / `WM_ERASEBKGND` | 帯全体の自前描画（背景消去は抑止） |
+| `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡（`TrackMouseEvent(TME_LEAVE)`） |
+| `WM_LBUTTONDOWN` / `WM_LBUTTONUP` | 押下・実行（`SetCapture` / `ReleaseCapture`） |
+| `WM_GETDLGCODE` | ←→ と Space / Enter を自前処理すると宣言 |
+| `WM_KEYDOWN` | フォーカス移動・実行 |
+| `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |
+| `WM_COMMAND`（親へ送出） | コマンド実行（`code` = 0、メニュー選択と同じ形） |
 
 ---
 
-## 7. 依存関係
+## 13. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
-| `window_state/ui_components.rs` | `UIComponents` 内で `Option<Toolbar>` として保持 |
-| `components/drive_bar.rs` | `DriveBar` を組み込み |
-| `presentation/image_loader` | SVG をリソース ID から `HICON` に変換 |
+| `window_state/ui_components.rs` | `UIComponents` 内で `Option<Box<dyn ToolbarOperation>>` として保持 |
+| `components/drive_bar.rs` | `DriveBar` を組み込み、配置・配色・Mica 可否を伝播 |
+| `components/menu.rs` | コマンド id（`IDM_*`）の正典 |
+| `command_registry.rs` | 表示名・グリフ・ショートカット表記・有効条件（#876） |
+| `glyph_icon.rs` | Fluent グリフを `HICON` へ描画 |
+| `gdiplus::AaCanvas` | 角丸バックプレート・フォーカス枠 |
+| `glass_buffer::GlassBuffer` | Mica 面への 32bpp DIB 描画（#822） |
+| `components/tooltip.rs` | 矩形単位のツールチップ |
+| `main_window/app_message.rs` | `ShowCommandOverflow` で親へメニュー表示を依頼 |
+| `window_state/status_ui_controller.rs` | `CommandContext` の供給とオーバーフローメニューの構築 |
 
 ---
 
-## 8. リソース管理
+## 14. リソース管理
 
-- ボタンの `HWND` は親ウィンドウの破棄に伴い自動破棄されます。
-- `HICON` は `Toolbar` の `Drop` 時に `DestroyIcon` で解放します。
+- `state` は `GWLP_USERDATA` へ生ポインタで登録し、`Drop` で**先に切り離してから** `DestroyWindow` します（破棄後に `wnd_proc` が dangling を触らないため）。
+- グリフ `HICON` は主ボタン・「…」の有効時 / 無効時ぶんすべてを `Drop` で `DestroyIcon` します。描き直し（`rebuild_icons`）のたびに古いアイコンも破棄します。
+- `handle` は自前ウィンドウとして `Drop` で破棄します。
