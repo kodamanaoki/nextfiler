@@ -16,7 +16,7 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | AddressBar | [address_bar.md](address_bar.md) | `WC_COMBOBOX`（`CBS_DROPDOWN`） | `AddressBarOperation` |
 | DriveBar | [drive_bar.md](drive_bar.md) | カスタム `NextfilerDriveBar`（自前描画） | `DriveBarOperation` |
 | StatusBar | [status_bar.md](status_bar.md) | `STATUSCLASSNAMEW` | `StatusBarOperation` |
-| Toolbar | [toolbar.md](toolbar.md) | `BS_PUSHBUTTON` × 6 | `ToolbarOperation` |
+| Toolbar | [toolbar.md](toolbar.md) | カスタム `NextfilerCommandBar`（自前描画） | `ToolbarOperation` |
 | ToastNotification | [toast_notification.md](toast_notification.md) | カスタム `NextFilerToast` | なし |
 
 ---
