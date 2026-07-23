@@ -1,4 +1,4 @@
-//! DriveBar（#832）。利用可能なドライブ（`C:` 等）を選択する自前描画コントロール。
+//! DriveBar（#832）。利用可能なドライブ（`C:\` 等）を選択する自前描画コントロール。
 //!
 //! 以前は素の `WC_COMBOBOX`（`CBS_DROPDOWNLIST`）だったが、ヘッダー帯へ Mica を広げた
 //! （#822）結果、システム COMBOBOX の描画がグラス面でアルファ 0 を残して**退色**した
@@ -11,8 +11,10 @@
 //!
 //! トレイト [`DriveBarOperation`](crate::presentation::components::specs::DriveBarOperation) の
 //! 契約（`add_drive` / `get_selected_drive` / `select_drive_from_path` 等）と、選択時に親へ
-//! 送る `WM_COMMAND(id, CBN_SELCHANGE)` は従来どおりのため、呼び出し側（`pane_controller` /
-//! `control.rs` / 初期化）とナビゲーション経路は無変更。
+//! 送る `WM_COMMAND(id, CBN_SELCHANGE)` は #832 の置換時点では従来どおりで、呼び出し側
+//! （`pane_controller` / `control.rs` / 初期化）とナビゲーション経路は無変更だった。ただし
+//! 通知の**条件**だけはその後システム COMBOBOX から意図的に外している（#972。同一項目の
+//! 再選択でも通知する。[`event_handler`] 参照）。
 
 use crate::presentation::theme::DriveBarColors;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};

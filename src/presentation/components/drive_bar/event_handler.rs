@@ -141,11 +141,14 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
             return; // キャンセル
         }
         let idx = cmd - 1;
-        if selected == Some(idx) {
-            return; // 変化なし。再ナビゲートしない。
+        // 明示的に項目が選ばれた以上、選択が同じでも必ず親へ通知してドライブルートへ移動する。
+        // 選択は現在パスのドライブへ追随する（#972）ため、`C:\Windows` から `C:` を選ぶ操作は
+        // 「同じ選択」になるが、ユーザーの意図はドライブ直下へ戻ること。ここで早期 return すると
+        // その導線が無反応になる。再描画だけは選択が変わったときに限る。
+        if selected != Some(idx) {
+            state.selected.set(Some(idx));
+            invalidate(window);
         }
-        state.selected.set(Some(idx));
-        invalidate(window);
         notify_parent(window);
     }
 }

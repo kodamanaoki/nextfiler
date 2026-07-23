@@ -11,7 +11,9 @@ use windows::Win32::Graphics::Gdi::HFONT;
 
 /// ウィンドウプロシージャが `GWLP_USERDATA` 経由で触る可変状態。
 pub(crate) struct DriveBarState {
-    /// 表示するドライブ文字列（`"C:"` 等）。`add_drive` / `clear_drives` で更新する。
+    /// 表示するドライブ文字列。`add_drive` / `clear_drives` で更新する。値は供給元
+    /// `FileSystem::list_drives()` の返り値そのままで、ローカルでは **`"C:\"` 形式**
+    /// （末尾区切り付き）。照合時はこの末尾区切りを落として比較する（#972）。
     pub(crate) drives: RefCell<Vec<String>>,
     /// 選択中のインデックス。`set_cur_sel` / `select_drive_from_path` で更新する。
     /// これらは表示同期のみで、親へ `CBN_SELCHANGE` を送らない（`CB_SETCURSEL` と同じ意味論）。
