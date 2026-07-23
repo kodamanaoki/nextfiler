@@ -406,7 +406,7 @@ impl MainWindowInitializer {
         if let Ok(ab) = address_bar {
             // 履歴・登録フォルダーの投入は OmnibarController に集約（#42: コマンドモード終了時の
             // 復元と同じ手順を共用する）。
-            state.ui.ui_components.address_bar = Some(ab);
+            state.ui.ui_components.address_bar = Some(Box::new(ab));
             crate::presentation::windows::window_state::OmnibarController::rebuild_history_items(
                 state,
             );

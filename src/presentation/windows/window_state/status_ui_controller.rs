@@ -1,7 +1,7 @@
 use super::WindowState;
 use super::{state::FocusedPane, tree_controller::TreeController};
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
+use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toolbar::CommandContext;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -271,7 +271,9 @@ mod tests {
     use crate::presentation::windows::window_state::pane_test_support::{
         create_test_state, create_test_state_with_fs,
     };
-    use crate::tests::mocks::{MockDriveBar, MockFileSystem, MockToolbar, MockTreeView};
+    use crate::tests::mocks::{
+        MockAddressBar, MockDriveBar, MockFileSystem, MockToolbar, MockTreeView,
+    };
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
@@ -491,6 +493,141 @@ mod tests {
             drive_bar.selected_drive(),
             Some("D:\\".to_string()),
             "without C: the first drive is the default"
+        );
+    }
+
+    // ─── refresh_address_drive_bar（ナビゲーション時のドライブ追随 #983） ───────────────
+    //
+    // ここの DriveBar 同期はアドレスバー更新の**内側**にあるため、`address_bar` が無いと
+    // 一度も走らない。本物の `AddressBar` は `CreateWindowExW` で実 HWND を要求するので、
+    // `MockAddressBar` を差し込める形（trait object）にしたうえで検証する。
+    //
+    // どのテストも `force = true` で呼ぶ。`force = false` の「編集中はスキップ」は、
+    // テストスレッドでは `GetFocus()` が NULL を返し `MockAddressBar::get_handle()` も NULL の
+    // ため常に「編集中」と判定され、意図どおり止まったのかモックの都合で止まったのかを
+    // 区別できない。ここでは検証対象にしない。
+
+    /// `state_with_drive_bar` に `MockAddressBar` を足し、ドライブバーへ項目を投入した state を
+    /// 作る。`refresh_address_drive_bar` は項目を作らず選択し直すだけなので、起動時の静的投入
+    /// （`refresh_drive_bar_items` 相当）をここで済ませておく。
+    fn state_with_address_and_drive_bar(
+        drives: Vec<&str>,
+        current: VirtualPath,
+    ) -> (WindowState, MockAddressBar, MockDriveBar) {
+        use crate::presentation::components::specs::DriveBarOperation;
+
+        let (mut state, drive_bar) = state_with_drive_bar(drives.clone(), current);
+        for d in &drives {
+            drive_bar.add_drive(d);
+        }
+        let address_bar = MockAddressBar::new();
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+        (state, address_bar, drive_bar)
+    }
+
+    /// アクティブペインのパスを差し替える（ナビゲーション完了後の状態を作る）。
+    fn navigate_to(state: &mut WindowState, path: VirtualPath) {
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(path);
+    }
+
+    /// 別ドライブへ移動したら、アドレスバーの表示だけでなくドライブバーの選択も追随すること。
+    /// #972（DriveBar が現在ドライブに追随しない）の症状がそのまま出る主経路。
+    ///
+    /// `select_drive_from_path` へ渡すのは canonical URL ではなく**ネイティブパス**である必要が
+    /// ある。`&path.to_canonical_url()` へ差し替えると `file:///D:/work` にディスク接頭辞が
+    /// 無いため選択が動かず、このテストが落ちる。
+    #[test]
+    fn refresh_address_drive_bar_follows_navigation_to_another_drive() {
+        let (mut state, address_bar, drive_bar) = state_with_address_and_drive_bar(
+            vec!["C:\\", "D:\\"],
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
+
+        StatusUiController::refresh_address_drive_bar(&mut state, true);
+        assert_eq!(drive_bar.selected_drive(), Some("C:\\".to_string()));
+
+        navigate_to(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from("D:\\work")),
+        );
+        StatusUiController::refresh_address_drive_bar(&mut state, true);
+
+        assert_eq!(
+            address_bar.path(),
+            "D:\\work",
+            "the address bar shows the native path of the new location"
+        );
+        assert_eq!(
+            drive_bar.selected_drive(),
+            Some("D:\\".to_string()),
+            "the drive bar must follow the current path onto D:"
+        );
+    }
+
+    /// 非ディスクパス（`drives://` 等）では選択を**変えない**こと。項目を消さないこの経路では
+    /// 選択が外れて空表示になることが無いため、`refresh_drive_bar_items` のような `C:` への
+    /// フォールバックは行わない（本番 `DriveBar::select_drive_from_path` の「ディスク配下でない
+    /// パスでは選択を変えない」に対応）。
+    #[test]
+    fn refresh_address_drive_bar_keeps_selection_for_non_disk_path() {
+        let (mut state, _address_bar, drive_bar) = state_with_address_and_drive_bar(
+            vec!["C:\\", "D:\\"],
+            VirtualPath::from_physical(PathBuf::from("D:\\work")),
+        );
+
+        StatusUiController::refresh_address_drive_bar(&mut state, true);
+        assert_eq!(drive_bar.selected_drive(), Some("D:\\".to_string()));
+
+        navigate_to(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from(
+                crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+            )),
+        );
+        StatusUiController::refresh_address_drive_bar(&mut state, true);
+
+        assert_eq!(
+            drive_bar.selected_drive(),
+            Some("D:\\".to_string()),
+            "a non-disk path leaves the previous selection in place (no C: fallback here)"
+        );
+    }
+
+    /// フィルタモード中は `force` に関わらず全体が抑止され、DriveBar 同期も走らないこと。
+    /// COMBOBOX が保持している照合語を現在パスで上書きしないための抑止（#531 と同型）に
+    /// ドライブバーも巻き込まれる、という現仕様の固定。
+    #[test]
+    fn refresh_address_drive_bar_suppressed_in_filter_mode() {
+        use crate::presentation::components::omnibar::OmnibarMode;
+
+        let (mut state, address_bar, drive_bar) = state_with_address_and_drive_bar(
+            vec!["C:\\", "D:\\"],
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
+
+        StatusUiController::refresh_address_drive_bar(&mut state, true);
+        assert_eq!(address_bar.path(), "C:\\");
+        assert_eq!(drive_bar.selected_drive(), Some("C:\\".to_string()));
+
+        state.ui.ui_components.omnibar_mode = OmnibarMode::Filter;
+        navigate_to(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from("D:\\work")),
+        );
+        StatusUiController::refresh_address_drive_bar(&mut state, true);
+
+        assert_eq!(
+            address_bar.path(),
+            "C:\\",
+            "the filter query must not be overwritten by the current path"
+        );
+        assert_eq!(
+            drive_bar.selected_drive(),
+            Some("C:\\".to_string()),
+            "the drive bar sync sits behind the same guard, so it stays put too"
         );
     }
 }

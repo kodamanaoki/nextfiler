@@ -99,14 +99,16 @@ impl AddressBar {
             Ok(Self { handle, theme })
         }
     }
+}
 
+impl crate::presentation::components::specs::AddressBarOperation for AddressBar {
     /// システム COMBOBOX をダークモードへ追随させる（#833）。編集モードでヘッダー帯を不透明化
     /// （案A）しても、COMBOBOX 自体はダークテーマ未適用だと白背景黒文字のままになる。
     /// `DarkMode_CFD` テーマと `AllowDarkModeForWindow` を COMBOBOX 本体・EDIT 子・ドロップダウン
     /// リストへ適用して非クライアント（ドロップダウンボタン／枠／スクロールバー）を暗くし、
     /// EDIT／リストのクライアント背景色・文字色はサブクラスの `WM_CTLCOLOR*` が返す暗色ブラシで与える。
     /// ライト時はブラシ `None`＝既定描画へフォールバックする（白背景黒文字＝Explorer 同等）。
-    pub fn apply_dark_mode(&self, is_dark: bool, text: COLORREF, bg: COLORREF) {
+    fn apply_dark_mode(&self, is_dark: bool, text: COLORREF, bg: COLORREF) {
         use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, InvalidateRect};
         use windows::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo, SetWindowTheme};
         unsafe {
@@ -155,9 +157,7 @@ impl AddressBar {
             let _ = InvalidateRect(Some(self.handle), None, true);
         }
     }
-}
 
-impl crate::presentation::components::specs::AddressBarOperation for AddressBar {
     fn get_handle(&self) -> HWND {
         self.handle
     }

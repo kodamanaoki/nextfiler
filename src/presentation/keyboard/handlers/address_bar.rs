@@ -1,6 +1,5 @@
 use super::{KeyHandler, KeyboardStateProvider};
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use std::sync::Mutex;

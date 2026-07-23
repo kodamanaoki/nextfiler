@@ -1,15 +1,18 @@
-use crate::presentation::components::address_bar::AddressBar;
 use crate::presentation::components::breadcrumb_bar::BreadcrumbBar;
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::preview_host::PreviewHost;
-use crate::presentation::components::specs::ToolbarOperation;
+use crate::presentation::components::specs::{AddressBarOperation, ToolbarOperation};
 use crate::presentation::components::status_bar::StatusBar;
 
 #[derive(Default)]
 pub struct UIComponents {
-    /// Omnibar 本体（#644）。パス入力/フィルタ等を単一 COMBOBOX で扱う。
-    pub address_bar: Option<AddressBar>,
+    /// Omnibar 本体（#644）。パス入力/フィルタ等を単一 COMBOBOX で扱う。実装は
+    /// [`AddressBar`](crate::presentation::components::address_bar::AddressBar)、
+    /// テストでは `MockAddressBar`。`toolbar` と同じ理由で trait object にする
+    /// （具象型のままだと HWND を必要とする本物しか置けず、`refresh_address_drive_bar` の
+    /// アドレスバー／ドライブバー同期を回帰テストで固定できない #983）。
+    pub address_bar: Option<Box<dyn AddressBarOperation>>,
     /// パンくずバー（#676）。`address_bar` と同じ矩形に重なり、
     /// [`OmnibarMode::Breadcrumb`] のときだけ可視になる（編集時は COMBOBOX と入れ替わる）。
     pub breadcrumb_bar: Option<BreadcrumbBar>,

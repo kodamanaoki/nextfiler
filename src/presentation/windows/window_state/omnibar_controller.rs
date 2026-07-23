@@ -26,7 +26,7 @@
 use super::{LayoutController, WindowState};
 use crate::presentation::command_registry;
 use crate::presentation::components::omnibar::OmnibarMode;
-use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
+use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::windows::window_state::{
     NavigationController, RolesController, StatusUiController,
 };

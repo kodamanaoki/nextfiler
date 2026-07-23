@@ -1,6 +1,6 @@
 use super::WindowState;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
+use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::windows::window_state::{FocusedPane, TreeController};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect};

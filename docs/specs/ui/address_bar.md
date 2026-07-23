@@ -29,6 +29,8 @@ pub struct AddressBar {
 
 ## 3. 公開メソッド
 
+いずれも `AddressBarOperation`（`components/specs.rs`）のメソッドです。`UIComponents` は本トレイトの trait object として保持するため、UI 層からの呼び出しはすべてここを通ります。
+
 | メソッド | 説明 |
 | --- | --- |
 | `get_handle()` | `HWND` を返す |
@@ -75,7 +77,7 @@ Win32 の `EM_GETSEL` / `EM_SETSEL` でカーソル位置を操作します。
 
 | 依存先 | 用途 |
 | --- | --- |
-| `window_state/ui_components.rs` | `UIComponents` 内で `Option<AddressBar>` として保持 |
+| `window_state/ui_components.rs` | `UIComponents` 内で `Option<Box<dyn AddressBarOperation>>` として保持（#983。本物は実 HWND を要求するため、テストでは `MockAddressBar` を差し込む） |
 | `presentation/theme` | フォント情報 |
 
 ---

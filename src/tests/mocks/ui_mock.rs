@@ -374,9 +374,30 @@ impl TreeViewOperation for MockTreeView {
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
 }
 
+/// アドレスバー（Omnibar #644）のモック。`set_path` に渡された文字列を保持し、
+/// `refresh_address_drive_bar` が表示名とドライブバー選択を現在パスへ同期する結線を
+/// 検証できるようにする（#983）。本物は `CreateWindowExW` で実 HWND を要求するため、
+/// `UIComponents::address_bar` は trait object で持つ。
+///
+/// `Clone` は内部状態を**共有**する（`MockDriveBar` と同じ流儀）。`Box<dyn AddressBarOperation>`
+/// へ入れた後は中を覗けないので、差し込む前に観測用ハンドルを取っておく。
+#[derive(Clone, Default)]
 pub struct MockAddressBar {
-    pub path: Arc<Mutex<String>>,
+    path: Arc<Mutex<String>>,
 }
+
+impl MockAddressBar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 最後に `set_path` で設定された文字列。トレイトの `get_path` と同じ値を、
+    /// トレイトを import せずに読むための別名。
+    pub fn path(&self) -> String {
+        self.path.lock().unwrap().clone()
+    }
+}
+
 impl AddressBarOperation for MockAddressBar {
     fn get_handle(&self) -> HWND {
         HWND(null_mut())

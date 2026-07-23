@@ -5,7 +5,6 @@ use crate::domain::FileItem;
 use crate::domain::config::ConfigStore;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::HWND;
 
