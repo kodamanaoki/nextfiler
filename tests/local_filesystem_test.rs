@@ -158,7 +158,7 @@ fn test_list_directory_drive_relative_path() {
     let items = collect_directory(&fs_impl, &drive_relative)
         .unwrap_or_else(|e| panic!("{:?} の列挙に失敗: {:?}", drive_relative, e));
 
-    // `..` は親ディレクトリ自身を指すエントリなので実項目だけを見る
+    // `..` は親ディレクトリ自身を指すエントリなので実項目とは分けて見る
     let mut paths: Vec<PathBuf> = items
         .iter()
         .filter(|i| i.name != "..")
@@ -168,6 +168,18 @@ fn test_list_directory_drive_relative_path() {
     let mut expected = vec![root.join("a.txt"), root.join("sub")];
     expected.sort();
     assert_eq!(paths, expected, "ドライブ相対パスが項目パスに漏れている");
+
+    // `..` エントリも正規化済みパスを指すこと。ここが未正規化だと、遡った先で
+    // 同じ問題（`X:` から join した子項目が `X:name` になる）が再発する。
+    let parent_entry = items
+        .iter()
+        .find(|i| i.name == "..")
+        .expect("`..` エントリが無い");
+    assert_eq!(
+        parent_entry.path,
+        root.parent().expect("一時ディレクトリに親が無い"),
+        "`..` エントリにドライブ相対パスが漏れている"
+    );
     uninit_com();
 }
 

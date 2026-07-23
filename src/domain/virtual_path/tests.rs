@@ -358,13 +358,12 @@ fn test_normalize_path_buf_drive_relative() {
 // `None` を返すようになる。
 #[test]
 fn test_drive_letter_with_double_slash_is_not_pseudo_root() {
-    assert!(
-        !normalize_path_buf(Path::new("C://Windows"))
-            .as_os_str()
-            .is_empty()
-    );
     assert!(super::is_pseudo_root_path(Path::new("onedrive-root://")));
     assert!(!super::is_pseudo_root_path(Path::new("C://Windows")));
+    assert_eq!(
+        normalize_path_buf(Path::new("C://Windows")).as_os_str(),
+        r"C:\Windows"
+    );
 
     let parent = VirtualPath::Physical(PathBuf::from("C://Windows"))
         .parent()

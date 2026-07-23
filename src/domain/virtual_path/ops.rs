@@ -12,7 +12,8 @@ pub trait VirtualPathOps {
     /// ファイル名（ディレクトリ名）を取得する
     fn file_name(&self) -> Option<String>;
 
-    /// `.` / `..` を解決してパスを正規化した新しいインスタンスを返す
+    /// パスを正規化した新しいインスタンスを返す。`.` / `..` を解決し、Physical では
+    /// ドライブ相対パス（`X:` / `X:foo`）をドライブルート基準へ揃える（`X:\` / `X:\foo`、#958）
     fn normalize(&self) -> VirtualPath;
 }
 
