@@ -249,9 +249,21 @@ const ALL_CONTROL_IDS: &[i32] = &[
 /// クライアント幅。#938 で操作が 4 つになり、560 では操作ラジオ 1 個あたり 108px しか
 /// 取れず、日本語の「大文字小文字」（チェックのグリフ込みで約 111px）が入らなくなったため
 /// 広げた。行スロットは `FIELD_X` からの相対なので、既存行は触らずに余白が増えるだけ。
-const DIALOG_CLIENT_WIDTH: i32 = 600;
+///
+/// #967 でさらに 600 → 620 へ。[`LABEL_W`] を広げるぶんだけ増やして [`FIELD_W`] を 484 に
+/// 保つ（行スロット表はどれも `FIELD_W` を使い切っているため、幅が縮むと全行の詰め直しが要る）。
+const DIALOG_CLIENT_WIDTH: i32 = 620;
 const MARGIN_H: i32 = 12;
-const LABEL_W: i32 = 84;
+/// 左ラベル列の幅。
+///
+/// もとは 84 だったが、英語の `Replace with:`（`WIDEST_LABEL_PX` = 96 DPI 実測 79px）に対して
+/// 余裕が 5px しかなく、実機（150%・枠 126px / 実測 123px）で折り返して切れていた（#967）。
+/// ラベルの STATIC は既定 `SS_LEFT` ＝**ワードラップする**ので、幅を超えると末尾が切れるのではなく
+/// 単語ごと 2 行目へ送られ、高さ 20 の枠外に消えて `Replace` だけが残る。しかも STATIC の折り返し
+/// 判定は実測幅より厳しい（実機 150% は枠 126px・実測 123px でも折り返した。同条件の
+/// `DrawText(DT_WORDBREAK)` 単体では折り返さないので、実測の数 % 差では安全側を判断できない）。
+/// `label_column_has_headroom_for_longest_label` で 2 割の余裕を不変条件にしている。
+const LABEL_W: i32 = 104;
 const FIELD_X: i32 = MARGIN_H + LABEL_W + 8;
 const FIELD_W: i32 = DIALOG_CLIENT_WIDTH - FIELD_X - MARGIN_H;
 const ROW_H: i32 = 24;
@@ -315,6 +327,14 @@ const LIST_COL_WIDTHS: [i32; 3] = [200, 200, 140];
 /// のためだけに置く。
 #[cfg(test)]
 const LIST_CHROME_W: i32 = 2 + 17;
+
+/// 左ラベル列に置く文言の実測最大幅（96 DPI・Segoe UI Variable Text 14px・
+/// `GetTextExtentPoint32W`）。英語の `Replace with:` が 79px で最長、日本語は `前置き:` の 42px。
+///
+/// [`LABEL_W`] を詰めるときの根拠として残す。文言を足す・変えるときはここも測り直すこと
+/// （`label_column_has_headroom_for_longest_label` が [`LABEL_W`] との差を見る）。
+#[cfg(test)]
+const WIDEST_LABEL_PX: i32 = 79;
 
 /// 連番の開始値・増分の上限。名前が非現実的に長くなるのを防ぐ。
 const MAX_SEQ_VALUE: u64 = 999_999_999_999;
@@ -1654,6 +1674,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 左ラベル列が最長文言に対して十分な余裕を持つこと（#967）。
+    ///
+    /// ラベルの STATIC は既定 `SS_LEFT` ＝ ワードラップなので、幅を超えると末尾が切れるのでは
+    /// なく単語ごと 2 行目へ送られ、高さ 20 の枠外に消える（`Replace with:` が `Replace` だけに
+    /// なる）。しかも折り返し判定は実測幅より厳しく、実機（150%）では枠 126px・実測 123px でも
+    /// 折り返した。実測比 2 割の余裕を不変条件にして、次に文言を足すときの安全域を残す。
+    #[test]
+    fn label_column_has_headroom_for_longest_label() {
+        let required = WIDEST_LABEL_PX * 12 / 10;
+        assert!(
+            LABEL_W >= required,
+            "LABEL_W {LABEL_W} が最長ラベル {WIDEST_LABEL_PX}px に対して 2 割の余裕（{required}）を持たない"
+        );
+    }
+
+    /// ラベル列を広げてもフィールド列の幅は変わらないこと（#967）。
+    ///
+    /// 行スロット表（[`OP_RADIOS`] など）は `FIELD_X` からの相対で、いずれも [`FIELD_W`] を
+    /// 使い切っている。[`LABEL_W`] だけを広げると `FIELD_W` が縮んで全行の詰め直しが要るため、
+    /// [`DIALOG_CLIENT_WIDTH`] を同じだけ広げて `FIELD_W` を保つ、という関係を固定する。
+    #[test]
+    fn widening_the_label_column_keeps_the_field_column_width() {
+        assert_eq!(
+            FIELD_W, 484,
+            "FIELD_W が変わると行スロット表の詰め直しが要る"
+        );
+        assert_eq!(FIELD_X + FIELD_W, DIALOG_CLIENT_WIDTH - MARGIN_H);
     }
 
     /// 操作ごとの表示 ID 群は互いに重ならない（表示/非表示が打ち消し合わない）。

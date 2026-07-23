@@ -579,7 +579,7 @@ login-confirm-message = { $service } にログインしていません。ログ�
 # SharePoint サイト登録ダイアログ
 sharepoint-site-dialog-title = SharePoint サイトの追加
 sharepoint-site-url-label = サイト URL:
-sharepoint-site-name-label = 表示名（省略可）:
+sharepoint-site-name-label = 表示名（任意）:
 sharepoint-site-dialog-error-empty-url = SharePoint サイトの URL を入力してください。
 
 # クラウドストレージ接続先管理ダイアログ

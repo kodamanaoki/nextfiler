@@ -30,8 +30,20 @@ const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
 // レイアウト定数（96 DPI 基準）
 const MARGIN_LEFT: i32 = 20;
-const LABEL_WIDTH: i32 = 120;
-const EDIT_X: i32 = 148;
+/// ラベル列の幅。#967 の横断確認で、120 では 2 行目のラベルが**両ロケールとも**収まらないと
+/// 分かった（96 DPI 実測: 英語 `Display Name (optional):` 149px / 日本語「表示名（省略可）:」115px。
+/// 日本語は 100% では収まるが、150% では枠 180px に対して 181px とわずかに溢れる）。
+/// ラベルの STATIC は既定 `SS_LEFT` ＝ **ワードラップする**ので、溢れると末尾が切れるのではなく
+/// 単語ごと 2 行目へ送られ、高さ 20 の枠外に消える。
+///
+/// [`DIALOG_WIDTH`] は 10 個のダイアログで共有する定数なので広げられない。ラベル列を広げたぶんは
+/// そのまま入力欄が縮み、しかもこの EDIT は `ES_AUTOHSCROLL` を付けていない（＝表示幅を超えた入力を
+/// 受け付けない）ため、幅を大きく削ると URL の入力可能文字数が減る。そこで拡大は +12 に留め、
+/// 残りは文言側で稼ぐ（英語 `Name (optional):` 101px / 日本語「表示名（任意）:」101px、いずれも
+/// 枠 132px に対して 2 割以上の余裕）。折り返し判定は実測幅より厳しいので、数 % では足りない
+/// （`batch_rename_dialog` の `LABEL_W` と同じ根拠。#967 の実機実測）。
+const LABEL_WIDTH: i32 = 132;
+const EDIT_X: i32 = 160;
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X;
 const EDIT_HEIGHT: i32 = 22;
 const URL_Y: i32 = 20;
