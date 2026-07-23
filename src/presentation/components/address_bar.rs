@@ -99,7 +99,6 @@ impl AddressBar {
             Ok(Self { handle, theme })
         }
     }
-
 }
 
 impl crate::presentation::components::specs::AddressBarOperation for AddressBar {
