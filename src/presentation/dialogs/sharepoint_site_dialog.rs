@@ -6,9 +6,9 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -37,9 +37,8 @@ const MARGIN_LEFT: i32 = 20;
 /// 単語ごと 2 行目へ送られ、高さ 20 の枠外に消える。
 ///
 /// [`DIALOG_WIDTH`] は 10 個のダイアログで共有する定数なので広げられない。ラベル列を広げたぶんは
-/// そのまま入力欄が縮み、しかもこの EDIT は `ES_AUTOHSCROLL` を付けていない（＝表示幅を超える入力を
-/// 受け付けない、というのが単一行 EDIT の Win32 既定の挙動）ため、幅を大きく削ると URL の入力可能
-/// 文字数がそのまま減る。そこで拡大は +12 に留め、
+/// そのまま入力欄が縮む。EDIT には `ES_AUTOHSCROLL` を付けた（#985）ので入力可能な文字数自体は
+/// 表示幅に縛られないが、幅を削るほど一度に見渡せる URL は短くなる。そこで拡大は +12 に留め、
 /// 残りは文言側で稼ぐ（英語 `Name (optional):` 101px / 日本語「表示名（任意）:」101px、いずれも
 /// 枠 132px に対して 2 割以上の余裕）。折り返し判定は実測幅より厳しいので、数 % では足りない
 /// （`batch_rename_dialog` の `LABEL_W` と同じ根拠。#967 の実機実測）。
@@ -71,7 +70,9 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+        // ES_AUTOHSCROLL: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（Win32 既定）。
+        // URL 欄は表示幅より長い文字列を受け付ける必要があるため必須（#985）。
+        let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
 
         // URL 行
         ControlBuilder::new(window, dpi)
