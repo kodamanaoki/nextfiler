@@ -2102,6 +2102,7 @@ dependencies = [
  "i18n-embed-fl",
  "log",
  "lz4_flex",
+ "md5",
  "mockito",
  "quick-xml",
  "rand 0.10.1",

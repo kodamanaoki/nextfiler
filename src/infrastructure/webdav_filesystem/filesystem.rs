@@ -282,6 +282,9 @@ impl FileSystem for WebDavFileSystem {
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         let server_path = to_server_path(path);
         let url = self.client.url_for(&server_path, false);
+        // ストリーミングは 401 を受けても再送できない。Digest 利用時のみ nonce を取り直す
+        // （匿名・Basic では往復ゼロ）。
+        block_on_async(self.client.refresh_auth_for_transfer(&url))?;
         let request = self.client.authorized_request(Method::GET, &url);
         Ok(open_read(request, format!("GET {server_path}")))
     }
@@ -454,6 +457,9 @@ impl WritableFileSystem for WebDavFileSystem {
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let server_path = to_server_path(path);
         let url = self.client.url_for(&server_path, false);
+        // `open_read` と同じ理由（Digest 利用時のみ nonce を取り直す）。アップロードは
+        // 送り終えてからの 401 が特に高くつく。
+        block_on_async(self.client.refresh_auth_for_transfer(&url))?;
         let request = self.client.authorized_request(Method::PUT, &url);
         Ok(Box::new(WebDavWriter::start(
             request,

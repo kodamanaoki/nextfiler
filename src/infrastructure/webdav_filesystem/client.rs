@@ -15,12 +15,25 @@
 //! `MOVE`）だけ。`MKCOL` の URL は常に `/` 終端で、`PUT` / `GET` の対象はファイルのため、
 //! `/` を補うこと自体が意味を成さない。それらで 3xx を受けたときは追従せず、
 //! [`map_status`] が原因の手掛かり（末尾 `/` かベース URL か）を載せたエラーにする（#962）。
+//!
+//! # 認証（Basic / Digest の自動選択）
+//!
+//! 資格情報があれば、まず `Basic` を載せて送る。サーバーが `401` に
+//! `WWW-Authenticate: Digest` を添えて返したら、そのチャレンジを学習して**同じ要求を 1 回だけ
+//! 再送**する（[`WebDavClient::send_authorized`]）。以降のリクエストは学習済みチャレンジから
+//! Digest ヘッダーを毎回算出する。接続ダイアログに方式の選択欄は無く、サーバーの提示に従う（#961）。
+//!
+//! Digest の `Authorization` はメソッドと request-target を含むため、Basic のように
+//! **固定ヘッダー値を使い回せない**。そのためリクエスト組み立て時に毎回計算する。
 
 use crate::domain::error::AppError;
 use crate::infrastructure::cert_tofu::{
     CapturedCert, CertMode, TrustedCertsStore, build_tofu_tls_config,
 };
 use crate::infrastructure::http_client::ensure_crypto_provider;
+use crate::infrastructure::webdav_filesystem::digest::{
+    DigestChallenge, generate_cnonce, select_digest_challenge,
+};
 use crate::infrastructure::webdav_filesystem::error::{
     location_header, map_reqwest_error, map_status,
 };
@@ -51,14 +64,32 @@ pub struct WebDavClient {
     http: reqwest::Client,
     /// `https://host:port` 形式のオリジン（末尾 `/` なし）。
     origin: String,
-    /// `Basic base64(user:password)` 形式の認証ヘッダー値。匿名アクセスなら `None`。
+    /// ユーザー名とパスワード。匿名アクセスなら `None`（`Authorization` を送らない）。
+    credentials: Option<Credentials>,
+    /// サーバーから学習した Digest チャレンジと nonce カウンタ。未学習なら `None`（＝Basic）。
     ///
-    /// Digest 認証は本 Issue のスコープ外（既定スキーム `davs://` は TLS 上のため Basic で
-    /// 資格情報は保護される）。
-    auth: Option<String>,
+    /// `Clone` した複製と**状態を共有する**（`WebDavClient` は転送のたびに clone されるため、
+    /// 学習を共有しないと接続ごとに 401 往復を繰り返すことになる）。
+    digest: Arc<Mutex<Option<DigestState>>>,
     /// TLS ハンドシェイクで捕捉したサーバー証明書（`davs://` のときのみ）。
     /// TOFU プローブ（[`CertMode::CaptureOnly`]）が受理判断のために読む。
     captured: Option<Arc<Mutex<Option<CapturedCert>>>>,
+}
+
+/// 接続 1 つ分の資格情報。
+#[derive(Clone)]
+struct Credentials {
+    user: String,
+    password: String,
+    /// `Basic base64(user:password)` 形式のヘッダー値（RFC 7617）。値が固定なので事前に作る。
+    basic: String,
+}
+
+/// 学習済み Digest チャレンジと、その nonce に対する通し番号。
+struct DigestState {
+    challenge: DigestChallenge,
+    /// 直近に送った `nc`。次のリクエストで 1 増やしてから使う（1 始まり）。
+    nc: u32,
 }
 
 impl WebDavClient {
@@ -110,16 +141,21 @@ impl WebDavClient {
             .build()
             .map_err(|e| map_reqwest_error(e, "build WebDAV HTTP client"))?;
 
-        let auth = password.map(|pass| {
+        let credentials = password.map(|pass| {
             let raw = format!("{user}:{pass}");
             let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
-            format!("Basic {encoded}")
+            Credentials {
+                user: user.to_string(),
+                password: pass.to_string(),
+                basic: format!("Basic {encoded}"),
+            }
         });
 
         Ok(Self {
             http,
             origin,
-            auth,
+            credentials,
+            digest: Arc::new(Mutex::new(None)),
             captured,
         })
     }
@@ -135,11 +171,11 @@ impl WebDavClient {
     /// 目的は果たせるため（認証の検証は [`validate_access`](Self::validate_access) が担う）。
     pub async fn probe_handshake(&self) -> Result<(), AppError> {
         let url = format!("{}/", self.origin);
-        self.request(Method::OPTIONS, &url)
-            .send()
-            .await
-            .map(|_| ())
-            .map_err(|e| map_reqwest_error(e, "OPTIONS /"))
+        self.send_authorized(&url, "OPTIONS /", &|u: &str| {
+            self.request(Method::OPTIONS, u)
+        })
+        .await
+        .map(|_| ())
     }
 
     /// 資格情報とパスの妥当性を事前検証する（`PROPFIND Depth: 0`）。
@@ -165,17 +201,127 @@ impl WebDavClient {
     }
 
     /// 認証ヘッダーを載せたリクエストビルダーを作る。
+    ///
+    /// Digest を学習済みなら**ここで毎回**ヘッダーを算出する（値がメソッドと request-target に
+    /// 依存するため）。未学習なら Basic の固定値、資格情報が無ければ何も載せない。
     fn request(&self, method: Method, url: &str) -> RequestBuilder {
+        let value = self.authorization_value(&method, url);
         let builder = self.http.request(method, url);
-        match &self.auth {
+        match value {
             Some(value) => builder.header(reqwest::header::AUTHORIZATION, value),
             None => builder,
         }
     }
 
+    /// このリクエストに載せる `Authorization` の値。匿名なら `None`。
+    fn authorization_value(&self, method: &Method, url: &str) -> Option<String> {
+        let credentials = self.credentials.as_ref()?;
+        let mut guard = self.digest.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return Some(credentials.basic.clone());
+        };
+        // 同じ nonce を使い回す間は nc を単調増加させる（サーバーのリプレイ検出のため）。
+        state.nc += 1;
+        Some(state.challenge.authorization(
+            &credentials.user,
+            &credentials.password,
+            method.as_str(),
+            // Digest の `uri` はワイヤ上の request-target と一致していなければならない。
+            url_path(url),
+            state.nc,
+            &generate_cnonce(),
+        ))
+    }
+
+    /// 401 応答から Digest チャレンジを学習する。学習して**再送する価値がある**なら真。
+    ///
+    /// 同じ nonce を学習し直しても結果は変わらない（パスワード違いが典型）。その場合は偽を返し、
+    /// 401 をそのまま表面化させる — さもないと毎リクエストが 2 往復に増えるだけになる。
+    fn learn_digest_challenge(&self, response: &Response) -> bool {
+        if self.credentials.is_none() {
+            // 匿名アクセスに Digest チャレンジを返されても払える資格情報が無い。
+            return false;
+        }
+        let values = response
+            .headers()
+            .get_all(reqwest::header::WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|value| value.to_str().ok());
+        let Some(challenge) = select_digest_challenge(values) else {
+            return false;
+        };
+        let mut guard = self.digest.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|state| state.challenge.nonce() == challenge.nonce())
+        {
+            return false;
+        }
+        *guard = Some(DigestState { challenge, nc: 0 });
+        true
+    }
+
+    /// 学習済みの Digest を使っているか（転送前の nonce 取り直しが要るかの判定）。
+    fn uses_digest(&self) -> bool {
+        self.digest.lock().unwrap().is_some()
+    }
+
+    /// リクエストを送り、`401` に Digest チャレンジが付いていたら学習して 1 回だけ再送する。
+    ///
+    /// `build` は同じ要求を組み立て直すためのファクトリ。再組み立てで
+    /// [`request`](Self::request) が走り、学習したばかりのチャレンジから `Authorization` が
+    /// 作り直される。再送は 1 回限りで、2 回目の 401 はそのまま返す。
+    async fn send_authorized<F>(
+        &self,
+        url: &str,
+        context: &str,
+        build: &F,
+    ) -> Result<Response, AppError>
+    where
+        F: Fn(&str) -> RequestBuilder,
+    {
+        let response = build(url)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(e, context))?;
+        if response.status() == StatusCode::UNAUTHORIZED && self.learn_digest_challenge(&response) {
+            return build(url)
+                .send()
+                .await
+                .map_err(|e| map_reqwest_error(e, context));
+        }
+        Ok(response)
+    }
+
     /// 認証ヘッダー付きのリクエストビルダーを外部へ渡す（ストリーミング転送用）。
+    ///
+    /// ストリーミングは 401 を受けても再送できないため、事前に
+    /// [`refresh_auth_for_transfer`](Self::refresh_auth_for_transfer) を通しておくこと。
     pub fn authorized_request(&self, method: Method, url: &str) -> RequestBuilder {
         self.request(method, url)
+    }
+
+    /// ストリーミング転送（`GET` / `PUT`）の直前に、Digest の nonce を取り直す。
+    ///
+    /// 転送は 401 を受けても再送できない（`PUT` はボディを送信ストリームから消費済みで、`GET` は
+    /// 共通ダウンロード層がビルダーを 1 本しか持たない）。一方 Digest の nonce には寿命があり
+    /// （Apache `mod_auth_digest` の既定は 300 秒）、長時間のコピージョブ中に失効すると
+    /// **大きなアップロードが最後まで送り終えてから 401 で捨てられる**。
+    ///
+    /// そこで転送前に `OPTIONS` を 1 往復投げ、失効していれば新しい nonce を学習しておく。
+    /// **Digest を使っていないとき（匿名・Basic）は何もしない**ので追加の往復は発生しない。
+    /// 初回の Digest 学習は、転送に先立つ列挙・stat（`PROPFIND`）が済ませている。
+    ///
+    /// 応答は捨てる。ここでの目的は nonce の更新だけで、対象の存在や権限は転送本体が判定する。
+    pub async fn refresh_auth_for_transfer(&self, url: &str) {
+        if !self.uses_digest() {
+            return;
+        }
+        let _ = self
+            .send_authorized(url, "OPTIONS (digest refresh)", &|u: &str| {
+                self.request(Method::OPTIONS, u)
+            })
+            .await;
     }
 
     /// リクエストを送り、**末尾 `/` の不足を指しているリダイレクト**なら `/` を補って
@@ -197,20 +343,14 @@ impl WebDavClient {
     where
         F: Fn(&str) -> RequestBuilder,
     {
-        let response = build(url)
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(e, context))?;
+        let response = self.send_authorized(url, context, &build).await?;
         if is_redirect(response.status())
             && !url.ends_with('/')
             && is_trailing_slash_redirect(location_header(&response), url)
         {
             // コレクションを末尾 `/` なしで叩いた典型例。メソッドを保ったまま再試行する。
             let with_slash = format!("{url}/");
-            return build(&with_slash)
-                .send()
-                .await
-                .map_err(|e| map_reqwest_error(e, context));
+            return self.send_authorized(&with_slash, context, &build).await;
         }
         Ok(response)
     }
@@ -251,10 +391,8 @@ impl WebDavClient {
         // MKCOL の対象は必ずコレクション。URL が既に `/` 終端のため末尾 `/` 再試行は効かない。
         let url = self.url_for(path, true);
         let response = self
-            .request(mkcol_method(), &url)
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(e, &context))?;
+            .send_authorized(&url, &context, &|u: &str| self.request(mkcol_method(), u))
+            .await?;
         expect_success(&response, &context)
     }
 
@@ -264,12 +402,12 @@ impl WebDavClient {
         // 対象はファイルのため末尾 `/` 再試行は行わない（`/` 終端 URL への PUT は別物）。
         let url = self.url_for(path, false);
         let response = self
-            .request(Method::PUT, &url)
-            .header(reqwest::header::CONTENT_LENGTH, "0")
-            .body(Vec::<u8>::new())
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(e, &context))?;
+            .send_authorized(&url, &context, &|u: &str| {
+                self.request(Method::PUT, u)
+                    .header(reqwest::header::CONTENT_LENGTH, "0")
+                    .body(Vec::<u8>::new())
+            })
+            .await?;
         expect_success(&response, &context)
     }
 
@@ -578,14 +716,22 @@ mod tests {
         .unwrap();
         assert_eq!(c.url_for("/dav", false), "http://nas.local:80/dav");
         // 資格情報なし（匿名）なら Authorization ヘッダーを付けない。
-        assert!(c.auth.is_none());
+        assert!(c.credentials.is_none());
+        assert!(
+            c.authorization_value(&Method::GET, "http://nas.local:80/dav")
+                .is_none()
+        );
     }
 
     #[test]
     fn test_basic_auth_header_is_rfc7617_base64() {
         let c = client();
-        // "alice:secret" の base64。
-        assert_eq!(c.auth.as_deref(), Some("Basic YWxpY2U6c2VjcmV0"));
+        // "alice:secret" の base64。Digest 未学習のうちは Basic を載せる。
+        assert_eq!(
+            c.authorization_value(&Method::GET, "https://cloud.example.com:443/dav")
+                .as_deref(),
+            Some("Basic YWxpY2U6c2VjcmV0")
+        );
     }
 
     #[test]
@@ -1050,5 +1196,250 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("redirected"), "got {text}");
         assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
+    }
+
+    // ─── Digest 認証（#961） ─────────────────────────────────────────────
+    //
+    // チャレンジの解析とレスポンス算出そのものは `digest` モジュールの単体テストが
+    // RFC のテストベクタで固定している。ここで固定するのは**配線**、すなわち
+    // 「401 を受けて 1 回だけ再送する」「nc を増やしながら送り続ける」「無駄な再送をしない」。
+
+    use crate::infrastructure::webdav_filesystem::test_support::anonymous_mock_client;
+    use mockito::Matcher;
+
+    /// Digest チャレンジ（`qop=auth` / MD5）。テスト間で使い回す。
+    fn digest_challenge(nonce: &str) -> String {
+        format!(r#"Digest realm="dav", qop="auth", nonce="{nonce}", opaque="op4que""#)
+    }
+
+    fn auth_matches(pattern: &str) -> Matcher {
+        Matcher::Regex(pattern.to_string())
+    }
+
+    /// Basic で送った要求が 401 + Digest チャレンジで弾かれたら、学習して 1 回だけ再送すること。
+    /// 再送の `Authorization` にはメソッド固有の値（`uri` は request-target）が載る。
+    #[tokio::test]
+    async fn test_retries_once_with_digest_after_401() {
+        let mut server = mockito::Server::new_async().await;
+        let challenged = server
+            .mock("DELETE", "/dav/a.txt")
+            .match_header("authorization", auth_matches("^Basic "))
+            .with_status(401)
+            .with_header("WWW-Authenticate", &digest_challenge("n0nce"))
+            .expect(1)
+            .create_async()
+            .await;
+        let accepted = server
+            .mock("DELETE", "/dav/a.txt")
+            .match_header(
+                "authorization",
+                auth_matches(r#"^Digest .*username="alice".*nonce="n0nce".*uri="/dav/a\.txt".*opaque="op4que""#),
+            )
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client
+            .delete("/dav/a.txt", false)
+            .await
+            .expect("Digest で再送して成功する");
+
+        challenged.assert_async().await;
+        accepted.assert_async().await;
+    }
+
+    /// 学習後は以降のリクエストも Digest で送り、同じ nonce の間 `nc` を単調増加させること
+    /// （サーバーのリプレイ検出は nc の重複を拒む）。
+    #[tokio::test]
+    async fn test_nc_increments_while_the_nonce_is_reused() {
+        let mut server = mockito::Server::new_async().await;
+        let _challenged = server
+            .mock("DELETE", "/dav/a.txt")
+            .match_header("authorization", auth_matches("^Basic "))
+            .with_status(401)
+            .with_header("WWW-Authenticate", &digest_challenge("n0nce"))
+            .create_async()
+            .await;
+        // 学習直後の再送が 1 本目。
+        let first = server
+            .mock("DELETE", "/dav/a.txt")
+            .match_header("authorization", auth_matches("nc=00000001"))
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+        // 2 本目以降は 401 を経ずに最初から Digest で送る（往復は増えない）。
+        let second = server
+            .mock("DELETE", "/dav/b.txt")
+            .match_header("authorization", auth_matches("nc=00000002"))
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+        let third = server
+            .mock("MKCOL", "/dav/sub/")
+            .match_header("authorization", auth_matches("nc=00000003"))
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client.delete("/dav/a.txt", false).await.unwrap();
+        client.delete("/dav/b.txt", false).await.unwrap();
+        client.mkcol("/dav/sub").await.unwrap();
+
+        first.assert_async().await;
+        second.assert_async().await;
+        third.assert_async().await;
+    }
+
+    /// `Basic` しか提示しないサーバーの 401 では再送しないこと（従来どおり認証エラー）。
+    #[tokio::test]
+    async fn test_no_retry_when_server_offers_only_basic() {
+        let mut server = mockito::Server::new_async().await;
+        let challenged = server
+            .mock("DELETE", "/dav/a.txt")
+            .with_status(401)
+            .with_header("WWW-Authenticate", r#"Basic realm="dav""#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client
+            .delete("/dav/a.txt", false)
+            .await
+            .expect_err("401 のまま失敗する");
+
+        challenged.assert_async().await;
+        assert!(matches!(err, AppError::AuthenticationError(_)), "got {err:?}");
+    }
+
+    /// パスワード違いで 401 が続くとき、同じ nonce を学習し直して往復を増やさないこと。
+    /// （再送は 1 回で打ち切られ、合計 2 往復で失敗する。）
+    #[tokio::test]
+    async fn test_same_nonce_does_not_cause_further_retries() {
+        let mut server = mockito::Server::new_async().await;
+        let challenged = server
+            .mock("DELETE", "/dav/a.txt")
+            .with_status(401)
+            .with_header("WWW-Authenticate", &digest_challenge("n0nce"))
+            .expect(2)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client
+            .delete("/dav/a.txt", false)
+            .await
+            .expect_err("資格情報が誤っていれば失敗する");
+
+        // Basic での 1 回 + Digest での再送 1 回。3 回目は無い。
+        challenged.assert_async().await;
+        assert!(matches!(err, AppError::AuthenticationError(_)), "got {err:?}");
+    }
+
+    /// 匿名（資格情報なし）では Digest チャレンジを受けても再送しないこと。
+    /// 払える資格情報が無いので 2 回目は同じ 401 になるだけ。
+    #[tokio::test]
+    async fn test_anonymous_client_does_not_retry() {
+        let mut server = mockito::Server::new_async().await;
+        let challenged = server
+            .mock("DELETE", "/dav/a.txt")
+            .with_status(401)
+            .with_header("WWW-Authenticate", &digest_challenge("n0nce"))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = anonymous_mock_client(&server);
+        client
+            .delete("/dav/a.txt", false)
+            .await
+            .expect_err("匿名では 401 のまま");
+
+        challenged.assert_async().await;
+    }
+
+    /// Digest を使っていないうちは、転送前の nonce 取り直しで往復を発生させないこと
+    /// （匿名・Basic のサーバーに余計な `OPTIONS` を投げない）。
+    #[tokio::test]
+    async fn test_transfer_refresh_is_a_noop_without_digest() {
+        let mut server = mockito::Server::new_async().await;
+        let untouched = server
+            .mock("OPTIONS", Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let url = client.url_for("/dav/a.txt", false);
+        client.refresh_auth_for_transfer(&url).await;
+
+        untouched.assert_async().await;
+    }
+
+    /// Digest 利用中は転送前の `OPTIONS` で nonce を取り直し、以降のリクエストが
+    /// 新しい nonce（と 1 から数え直した nc）で送られること。
+    ///
+    /// これが無いと、長時間のコピージョブ中に nonce が失効したとき、アップロードを
+    /// 最後まで送り終えてから 401 で捨てられる（ストリーミングは再送できない）。
+    #[tokio::test]
+    async fn test_transfer_refresh_picks_up_a_new_nonce() {
+        let mut server = mockito::Server::new_async().await;
+        // 1) 初回の DELETE で Digest を学習する。
+        let _challenged = server
+            .mock("DELETE", "/dav/a.txt")
+            .match_header("authorization", auth_matches("^Basic "))
+            .with_status(401)
+            .with_header("WWW-Authenticate", &digest_challenge("old"))
+            .create_async()
+            .await;
+        let _accepted = server
+            .mock("DELETE", "/dav/a.txt")
+            .match_header("authorization", auth_matches(r#"nonce="old""#))
+            .with_status(204)
+            .create_async()
+            .await;
+        // 2) 転送前の OPTIONS。古い nonce は失効していて、新しいものが返る。
+        let stale = server
+            .mock("OPTIONS", "/dav/big.bin")
+            .match_header("authorization", auth_matches(r#"nonce="old""#))
+            .with_status(401)
+            .with_header(
+                "WWW-Authenticate",
+                r#"Digest realm="dav", qop="auth", nonce="fresh", stale=true"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let refreshed = server
+            .mock("OPTIONS", "/dav/big.bin")
+            .match_header("authorization", auth_matches(r#"nonce="fresh""#))
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        // 3) 実際の転送は新しい nonce で送られる（nc は取り直し後の 2 本目なので 2）。
+        let uploaded = server
+            .mock("PUT", "/dav/big.bin")
+            .match_header("authorization", auth_matches(r#"nonce="fresh".*nc=00000002"#))
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client.delete("/dav/a.txt", false).await.unwrap();
+        let url = client.url_for("/dav/big.bin", false);
+        client.refresh_auth_for_transfer(&url).await;
+        client.put_empty("/dav/big.bin").await.unwrap();
+
+        stale.assert_async().await;
+        refreshed.assert_async().await;
+        uploaded.assert_async().await;
     }
 }
