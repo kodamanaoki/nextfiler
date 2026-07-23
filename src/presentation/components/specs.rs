@@ -5,7 +5,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::breadcrumb::BreadcrumbSegment;
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::theme::{CommandBarColors, DriveBarColors, Theme};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -382,6 +382,9 @@ pub trait AddressBarOperation {
     fn get_cur_sel(&self) -> Option<usize> {
         None
     }
+    /// システム COMBOBOX をダークモードへ追随させる（#833）。テーマ適用時に呼ばれる。
+    /// デフォルトは何もしない（テストモック等の後方互換）。
+    fn apply_dark_mode(&self, _is_dark: bool, _text: COLORREF, _bg: COLORREF) {}
 }
 
 /// DateTimePicker操作の抽象インターフェース
