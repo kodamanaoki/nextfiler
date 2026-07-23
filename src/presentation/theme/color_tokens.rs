@@ -204,6 +204,11 @@ pub struct ColorTokens {
     pub subtle_fill_tertiary: COLORREF,
     /// コントロールの枠線。
     pub control_stroke_default: COLORREF,
+    /// コンテンツレイヤー（[`layer_fill_default`](Self::layer_fill_default)）の上に置く
+    /// コントロールの枠線。入力欄のようにレイヤー色で塗った面を縁取るときは、地（base）へ
+    /// 合成した [`control_stroke_default`](Self::control_stroke_default) では面に沈むため、
+    /// 同じ半透明トークンをレイヤー色へ合成したこちらを使う（#903）。
+    pub control_stroke_on_layer: COLORREF,
     /// 区切り線（ヘッダー下辺・列境界・タブ下辺）。
     pub divider_stroke_default: COLORREF,
     /// 破棄系の強調色。
@@ -349,6 +354,14 @@ impl ColorTokens {
                 },
                 base,
             ),
+            control_stroke_on_layer: composite(
+                if is_dark {
+                    CONTROL_STROKE_DARK
+                } else {
+                    CONTROL_STROKE_LIGHT
+                },
+                layer_rgb,
+            ),
             divider_stroke_default: composite(
                 if is_dark {
                     DIVIDER_STROKE_DARK
@@ -427,6 +440,18 @@ mod tests {
     fn colorref_is_bgr_ordered() {
         // COLORREF は 0x00BBGGRR。
         assert_eq!(to_colorref(0x112233), COLORREF(0x00_33_22_11));
+    }
+
+    #[test]
+    fn control_stroke_reads_against_the_surface_it_sits_on() {
+        // 同じ半透明の枠トークンでも、合成する下地が違えば別の実効色になる。レイヤー上の枠
+        // （#903 のダイアログ入力欄）を地の上の枠で代用すると面に沈むことを固定する。
+        for is_dark in [false, true] {
+            let t = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            assert_ne!(t.control_stroke_on_layer, t.control_stroke_default);
+            // 枠は自分が縁取る面（レイヤー）から見分けが付かなければ意味がない。
+            assert_ne!(t.control_stroke_on_layer, t.layer_fill_default);
+        }
     }
 
     #[test]
