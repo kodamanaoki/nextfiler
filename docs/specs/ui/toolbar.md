@@ -116,7 +116,13 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 `CommandContext`（`command_registry`）は `has_target` / `has_items` / `writable` / `has_parent` の 4 つで、`StatusUiController::command_context` がアクティブペインの状態から組み立てます。「操作対象があるか」は `Pane::get_selected_items` と同じ規則で数えます（チェック集合が空ならフォーカス行が対象。フォーカスがツリーにあればツリーのノード）。ここがずれると「押せるのに何も起きない／押せないのにメニューからは実行できる」不一致になります。
 
-更新の入口は `StatusUiController::update_command_states` で、状態表示の更新点（ナビゲーション・ファイル操作の完了）に加え、`ILVN_SELECTION_CHANGED` を受けるリスト／ツリーの通知ハンドラーからも呼ばれます。
+更新の入口は `StatusUiController::update_command_states` です。呼び出し経路は 3 本あります。
+
+| 経路 | 契機 |
+| --- | --- |
+| `StatusUiController::update_status_bar` の末尾 | ナビゲーション・ファイル操作の完了など、状態が動いた後の再描画点（事実上ここへ集まっている） |
+| `listview_notify_handler`（`ILVN_COMMAND_TARGET_CHANGED`） | リストの操作対象（チェック集合 / フォーカス行）が変わったとき。非アクティブペインからも届くが、可否はアクティブペインだけで決まるためそのまま再計算してよい |
+| `treeview_notify_handler`（`ILVN_GOT_FOCUS`） | ツリーがフォーカスを得たとき。対象は「フォーカスのあるペイン」で決まるため、選択そのものが動かなくても計算し直す（リスト側はフォーカス獲得が `PanelHost::url_changed` → `update_status_bar` へ流れるので明示呼び出しを持たない） |
 
 - `set_command_context` は文脈が同じなら再描画しません。
 - 無効になったボタンからは hover / 押下 / フォーカスを外します（押しても何も起きないボタンがフォーカス枠を持ったままになるのを防ぐ）。
