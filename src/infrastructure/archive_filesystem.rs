@@ -124,7 +124,9 @@ impl FileSystem for ArchiveFileSystem {
     /// `list_directory` は暗黙的ディレクトリも明示的ディレクトリも末尾スラッシュ無しの `path`
     /// で返すため、末尾スラッシュの有無で判定すると暗黙的ディレクトリを File と誤判定する。
     /// 親エントリ参照なら `list_directory` と構造的に一致し、全 provider で齟齬が出ない。
-    /// サイズ・更新日時は取得コストを避けるため 0 / `None` を返す。
+    /// サイズ・更新日時も同じ `ArchiveEntry`（既に列挙済み）から反映するため追加 I/O は無く、
+    /// `list_directory` と同一の値を返す。仮想ファイルのドラッグ／クリップボード時に
+    /// `FILEDESCRIPTORW` のサイズが埋まる（#1009）。
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダになる）
         // ただし、list_directory で ".." を作っているのと整合性を取る
@@ -167,8 +169,8 @@ impl FileSystem for ArchiveFileSystem {
             name,
             path.to_path_buf(),
             file_type,
-            0,
-            None,
+            entry.size,
+            entry.last_modified,
             0,
         ))
     }
