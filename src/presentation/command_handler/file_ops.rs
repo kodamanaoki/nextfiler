@@ -43,6 +43,11 @@ impl FileOpsHandler {
             FileOperationController::handle_clipboard_transfer(state, true);
             return Some(LRESULT(0));
         }
+        // クリップボードからの貼り付け（#873）。外部ドロップと同じ転送経路へ流す。
+        if id_val == menu::IDM_CLIPBOARD_PASTE {
+            FileOperationController::handle_clipboard_paste(state, window);
+            return Some(LRESULT(0));
+        }
 
         // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。
         {

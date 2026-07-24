@@ -32,6 +32,8 @@ pub mod glyph {
     pub const COPY: u16 = 0xE8C8;
     /// クリップボードへ切り取り（`Cut`＝はさみ）。クリップボード切り取り（#872）。
     pub const CUT: u16 = 0xE8C6;
+    /// クリップボードから貼り付け（`Paste`＝クリップボード）。#873。
+    pub const PASTE: u16 = 0xE77F;
     /// フォルダーへ移動。
     pub const MOVE: u16 = 0xE8DE;
     pub const DELETE: u16 = 0xE74D;

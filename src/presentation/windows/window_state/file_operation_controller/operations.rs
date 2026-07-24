@@ -9,7 +9,7 @@ use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, Selecte
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
-use crate::presentation::windows::window_state::state::WindowState;
+use crate::presentation::windows::window_state::state::{PendingPasteMove, WindowState};
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
     CreateKind, JobHistoryContext, OperationRecord, UndoController,
@@ -97,6 +97,9 @@ impl FileOperationController {
     /// `undo_src_dir` は move の Undo 戻し先（FS 境界形）。`None` は戻し先を一意に定められない
     /// ことを表し、その move は非可逆（`Opaque`）として記録される。外部ドロップ（#588）で
     /// CF_HDROP が複数の親を含む場合に `None` を渡す。copy では使われない。
+    ///
+    /// 採番された `JobId` を返す（投入できなければ `None`）。完了通知と紐付けたい呼び出し側
+    /// （クリップボード貼り付け #873 の move 申告）が使う。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_transfer(
         state: &mut WindowState,
@@ -108,7 +111,7 @@ impl FileOperationController {
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
         undo_src_dir: Option<PathBuf>,
-    ) {
+    ) -> Option<crate::application::job_manager::JobId> {
         let label = state.ui.current_op_label.take();
         let src_dir = undo_src_dir;
         let pending =
@@ -149,6 +152,7 @@ impl FileOperationController {
             StatusUiController::update_status_bar(state);
             Self::refresh_active_dialog_label(state);
         }
+        job_id
     }
 
     /// delete を投入し、Undo 基盤（#563）へ `ForwardDelete` 文脈を登録する。完了通知の
@@ -1165,6 +1169,142 @@ impl FileOperationController {
         }
     }
 
+    /// Windows クリップボードのファイルをアクティブペインのカレントへ貼り付ける（#873）。
+    ///
+    /// 入口が座標ではなくクリップボードというだけで、以降は外部ドロップ（#588,
+    /// [`handle_external_drop`](Self::handle_external_drop)）と同じ
+    /// `evaluate_drop` → `submit_transfer` の経路に乗る。copy / move は修飾キーではなく
+    /// `CFSTR_PREFERREDDROPEFFECT`（＝切り取り元アプリの指定）で決まる。
+    ///
+    /// 宛先は書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用の
+    /// アーカイブ／疑似 FS は `evaluate_drop` が `DestReadOnly` で弾く）。ソースは `CF_HDROP`
+    /// ＝ローカル物理パスに限られるため `src_fs` はローカル FS 固定。
+    ///
+    /// move の完了申告（`CFSTR_PERFORMEDDROPEFFECT`）はここでは行わない。`submit_transfer` は
+    /// 非同期ジョブをキューへ入れるだけなので、この時点で申告すると後で転送が失敗・キャンセル
+    /// されても切り取り元アプリには「移動完了」と伝わったままになる。データオブジェクトを
+    /// `JobId` と紐付けて預け、完了通知（[`finish_paste_move`](Self::finish_paste_move)）で
+    /// 成功が確定してから申告する。
+    pub fn handle_clipboard_paste(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::itemviews::clipboard;
+
+        let Some(paste) = clipboard::get_clipboard_transfer() else {
+            return;
+        };
+        let clipboard::ClipboardPaste {
+            paths,
+            is_move,
+            data,
+        } = paste;
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let pane = &state.ui.pane_manager.panes[active_idx];
+        // 検索結果ロケーション（#482）は実体を持たないため貼り付け先にできない
+        // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。メニュー側でも同条件で
+        // 無効化してあり（`CommandContext::has_real_dest`）、ここは最後の砦。
+        let is_search_listing = pane.get_current_path().is_search();
+        let target_dir = pane.get_current_path().fs_boundary_path();
+        let dest_fs = pane.get_current_fs();
+        let src_fs = state.services.file_system.clone();
+
+        if is_search_listing {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-clipboard-paste-failed"
+                )));
+            }
+            return;
+        }
+
+        match evaluate_drop(
+            is_move,
+            &paths,
+            &target_dir,
+            src_fs.as_ref(),
+            dest_fs.as_ref(),
+        ) {
+            DropEligibility::Eligible => {}
+            // 同じフォルダーへの貼り付けは実質何も起きない。D&D と同じく黙って諦める。
+            DropEligibility::Redundant => return,
+            _ => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!(
+                        "toast-clipboard-paste-failed"
+                    )));
+                }
+                return;
+            }
+        }
+
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        // move の Undo 戻し先は元の親。複数親を含むときは一意に定まらないため `None`
+        // （外部ドロップと同じ扱いで、その move は非可逆として記録される）。
+        let undo_src_dir = common_parent(&paths);
+        // 完了申告の判定に使うトップレベル項目数（`paths` はこの後 submit へ移動する）。
+        let top_level = paths.len();
+
+        state.ui.current_op_label = Some(if is_move {
+            crate::fl!("progress-operation-move")
+        } else {
+            crate::fl!("progress-operation-copy")
+        });
+        let job_id = Self::submit_transfer(
+            state,
+            is_move,
+            paths,
+            names,
+            src_fs,
+            target_dir,
+            dest_fs,
+            window,
+            undo_src_dir,
+        );
+
+        // 投入できた move だけを完了通知の対象として預ける。投入自体が失敗（`None`）した場合は
+        // 何も起きていないので、切り取り元アプリの状態も触らない。
+        if is_move && let Some(id) = job_id {
+            state
+                .ui
+                .pending_paste_move
+                .insert(id, PendingPasteMove { data, top_level });
+        }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 貼り付け（#873）で投入した move ジョブの完了処理。**全トップレベル項目の move が確認
+    /// できたときだけ**呼ぶこと（判定は [`paste_move_completed`]）。
+    ///
+    /// `CFSTR_PERFORMEDDROPEFFECT = DROPEFFECT_MOVE` を切り取り元アプリへ書き戻し、
+    /// 「移動は元の削除まで含めて貼り付け側で完了した」と申告する。元アプリは自分では削除せず
+    /// 切り取り表示だけを解除するため、二重削除にならない。自前の切り取り（#872）だった場合の
+    /// 薄表示もここで解除する（Explorer と同じ挙動）。
+    ///
+    /// 書き戻しは失敗し得るが、その戻り値は見ない。`SetData` が通るのは切り取り元アプリの
+    /// データオブジェクトが**生きている**ときで（実測: Explorer と同型のシェル製データ
+    /// オブジェクトに対しては成功）、`OleFlushClipboard` 済みの静的データが載っている場合は
+    /// 失敗する。後者は元アプリが既に居らず伝える相手が存在しないケースなので、失敗しても
+    /// 実害はない（薄表示の解除だけを行う）。
+    pub(in crate::presentation::windows::window_state) fn finish_paste_move(
+        state: &mut WindowState,
+        data: &windows::Win32::System::Com::IDataObject,
+    ) {
+        crate::presentation::itemviews::clipboard::set_performed_drop_effect(
+            data,
+            windows::Win32::System::Ole::DROPEFFECT_MOVE,
+        );
+        if state.ui.clipboard.clear_cut() {
+            Self::invalidate_all_list_views(state);
+        }
+    }
+
     /// 全コンテンツペインのリストビューを再描画させる（#872）。カット表示の付与 / 解除で
     /// 薄表示を反映するために使う。左ツリーは独自装飾を持たないため対象外。
     pub fn invalidate_all_list_views(state: &WindowState) {
@@ -1727,6 +1867,32 @@ fn default_is_move(same_fs: bool, src: Option<&PathBuf>, dst: &std::path::Path) 
     }
 }
 
+/// 貼り付け（#873）の move が **全トップレベル項目について完了したか**（Win32 非依存・純粋）。
+///
+/// ジョブ結果が `Ok` でも「全部 move された」とは限らない。ストリーミング経路は競合の
+/// `Skipped` やディレクトリの `CopiedPartial` があっても `Ok(())` を返し、ネイティブ経路も
+/// 一部スキップは実宛先件数の不足になるだけでジョブ自体は成功する。どちらの経路でも
+/// **完全に転送できたトップレベル項目だけ** `TransferUndoInfo.items` に積まれるため、件数が
+/// 投入時の `top_level` と一致することが「全件の宛先ができた」ことの根拠になる。
+///
+/// 加えて `move_source_retained`（出所削除に失敗し「コピー済みだが出所も残る」中間状態）を
+/// 弾く。この状態は move が完了していないので、切り取り元へ完了を申告してはいけない。
+///
+/// 上書き（`overwrote`）は Undo できないだけで move 自体は成立しているため、ここでは見ない
+/// （`clean` を条件にすると通常の上書き貼り付けで申告できなくなる）。
+///
+/// 判定できないとき（`transfer_undo` が無い）は **申告しない**。取りこぼしても切り取り元の
+/// 表示が残るだけだが、誤って申告すると移動されていない項目まで完了扱いになる。
+pub(super) fn paste_move_completed(
+    top_level: usize,
+    info: Option<&crate::application::job_manager::TransferUndoInfo>,
+) -> bool {
+    match info {
+        Some(i) => i.items.len() == top_level && !i.move_source_retained,
+        None => false,
+    }
+}
+
 /// パス先頭のボリューム（ドライブ）プレフィックス文字列。ローカル絶対パス以外は `None`。
 fn volume_of(p: &std::path::Path) -> Option<String> {
     use std::path::Component;
@@ -1739,6 +1905,54 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `TransferUndoInfo` を作る（#873 の完了申告テスト用）。`items` は実際に宛先ができた
+    /// トップレベル項目数ぶんだけ積む。
+    fn transfer_undo(
+        moved: usize,
+        move_source_retained: bool,
+    ) -> crate::application::job_manager::TransferUndoInfo {
+        crate::application::job_manager::TransferUndoInfo {
+            items: (0..moved)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("C:\\src\\{i}.txt")),
+                        PathBuf::from(format!("C:\\dst\\{i}.txt")),
+                    )
+                })
+                .collect(),
+            // 部分スキップでは false になるが、判定はあくまで件数で行う（上書きでも false に
+            // なるため、clean を条件にすると通常の上書き貼り付けで申告できなくなる）。
+            clean: moved > 0,
+            overwrote: false,
+            move_source_retained,
+        }
+    }
+
+    #[test]
+    fn paste_move_completed_when_every_top_level_item_moved() {
+        assert!(paste_move_completed(3, Some(&transfer_undo(3, false))));
+    }
+
+    #[test]
+    fn paste_move_not_completed_on_partial_skip() {
+        // 競合スキップ・ディレクトリの部分コピーはジョブ結果 Ok のまま items に載らない。
+        // 移動されず残った項目があるのに完了申告してはいけない（#873 レビュー P1 再指摘）。
+        assert!(!paste_move_completed(3, Some(&transfer_undo(2, false))));
+        assert!(!paste_move_completed(1, Some(&transfer_undo(0, false))));
+    }
+
+    #[test]
+    fn paste_move_not_completed_when_source_retained() {
+        // 出所削除に失敗した中間状態は move が完了していない（#544 Phase 2）。
+        assert!(!paste_move_completed(2, Some(&transfer_undo(2, true))));
+    }
+
+    #[test]
+    fn paste_move_not_completed_without_transfer_info() {
+        // 実績が分からないときは申告しない（取りこぼしは切り取り表示が残るだけで済む）。
+        assert!(!paste_move_completed(1, None));
+    }
 
     #[test]
     fn common_parent_single_when_all_share_parent() {

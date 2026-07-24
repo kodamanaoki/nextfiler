@@ -16,6 +16,13 @@
 //! 終了時は [`flush_if_owned`] で、**自分が載せたデータがまだクリップボード上にあるときだけ**
 //! `OleFlushClipboard` する（アプリ終了後も貼り付けられるようにするため）。
 //!
+//! 受け取り側（貼り付け, #873）は [`get_clipboard_transfer`]。`OleGetClipboard` で得た
+//! データオブジェクトから [`shell_binding::hdrop_paths`](super::shell_binding::hdrop_paths) で
+//! `CF_HDROP` を取り出し、`CFSTR_PREFERREDDROPEFFECT` で copy / move を決める（外部ドロップ
+//! #588 と同じパス群・同じ判定材料になるので、以降は `evaluate_drop` → `submit_transfer` の
+//! 既存経路へそのまま流せる）。move を実行したら [`set_performed_drop_effect`] で
+//! `CFSTR_PERFORMEDDROPEFFECT` を書き戻し、切り取り元アプリへ完了を伝える。
+//!
 //! パス文字列のテキストコピー（#863）は [`set_clipboard_text`] が担い、載せる文字列の組み立ては
 //! [`path_text`] にある。
 
@@ -31,14 +38,15 @@ use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_MOVE, OleFlushClipboard, OleSetClipboard,
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_MOVE, OleFlushClipboard, OleGetClipboard,
+    OleSetClipboard, ReleaseStgMedium,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::application::item_model::{ItemRoles, RowDecorator};
 use crate::domain::FileItem;
@@ -70,11 +78,26 @@ pub fn set_clipboard_paths(paths: &[PathBuf], cut: bool) -> bool {
 }
 
 /// `data` に `CFSTR_PREFERREDDROPEFFECT`（=`effect`）を `SetData` する。成功で `true`。
+fn set_preferred_drop_effect(data: &IDataObject, effect: DROPEFFECT) -> bool {
+    set_effect_format(data, w!("Preferred DropEffect"), effect)
+}
+
+/// `data` に `CFSTR_PERFORMEDDROPEFFECT`（=`effect`）を `SetData` する（#873）。成功で `true`。
+///
+/// 貼り付け先（＝こちら）が **実際に何をしたか** を切り取り元アプリへ伝えるための形式。
+/// `DROPEFFECT_MOVE` は「移動は元の削除まで含めて貼り付け側で完了した」の意味で、元アプリは
+/// 自分では削除せず、切り取り表示（Explorer の薄表示）だけを解除する。NextFiler の move ジョブは
+/// 外部ドロップ（#588）と同じく copy + delete を自前で行うため、これが正しい申告になる。
+pub fn set_performed_drop_effect(data: &IDataObject, effect: DROPEFFECT) -> bool {
+    set_effect_format(data, w!("Performed DropEffect"), effect)
+}
+
+/// `DROPEFFECT` 1 個を値に持つクリップボード形式（`name` で登録）を `data` へ `SetData` する。
 ///
 /// 4 バイトの `HGLOBAL`（`DWORD` = `DROPEFFECT`）を作り、`fRelease = TRUE` で所有権をデータ
 /// オブジェクトへ渡す。`SetData` が失敗したときは所有権が移らないため `HGLOBAL` を解放する。
-fn set_preferred_drop_effect(data: &IDataObject, effect: DROPEFFECT) -> bool {
-    let cf = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) } as u16;
+fn set_effect_format(data: &IDataObject, name: PCWSTR, effect: DROPEFFECT) -> bool {
+    let cf = unsafe { RegisterClipboardFormatW(name) } as u16;
     if cf == 0 {
         return false;
     }
@@ -203,6 +226,89 @@ fn alloc_dword(value: u32) -> Option<HGLOBAL> {
         let _ = GlobalUnlock(h);
         Some(h)
     }
+}
+
+/// クリップボードから取り出した貼り付け 1 回分（#873）。
+pub struct ClipboardPaste {
+    /// `CF_HDROP` のローカル絶対パス群（空にはならない）。
+    pub paths: Vec<PathBuf>,
+    /// 切り取り由来（`CFSTR_PREFERREDDROPEFFECT` に `DROPEFFECT_MOVE`）か。
+    pub is_move: bool,
+    /// 取り出し元のデータオブジェクト。move 実行後の [`set_performed_drop_effect`] 書き戻しに使う。
+    pub data: IDataObject,
+}
+
+/// クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っているか（#873）。メニューの
+/// 活性判定から呼ぶため、クリップボードを開かない `IsClipboardFormatAvailable` で確かめる。
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
+}
+
+/// クリップボードから貼り付け 1 回分を取り出す（#873）。ファイルが載っていなければ `None`。
+///
+/// # Safety 前提
+///
+/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleGetClipboard` は STA COM を要求する）。
+pub fn get_clipboard_transfer() -> Option<ClipboardPaste> {
+    let data = unsafe { OleGetClipboard() }.ok()?;
+    let paths = unsafe { super::shell_binding::hdrop_paths(&data) };
+    if paths.is_empty() {
+        return None;
+    }
+    // 形式が無い（＝Explorer の「コピー」など）ときはコピー扱い。Explorer も既定はコピー。
+    let is_move = read_drop_effect(&data, w!("Preferred DropEffect")).is_some_and(effect_is_move);
+    Some(ClipboardPaste {
+        paths,
+        is_move,
+        data,
+    })
+}
+
+/// `name` で登録されるクリップボード形式（`DWORD` = `DROPEFFECT`）を `data` から読む。
+/// 形式が無い・取得できない・中身が `DWORD` 未満なら `None`。
+///
+/// 中身は他アプリが作ったブロックなので、`DWORD` として読む前に **媒体種別とサイズを必ず確認**
+/// する。`GetData` は要求した `tymed` 以外を返し得るし、4 バイト未満のブロックを無検査で
+/// `*const u32` として読むと領域外参照になる。
+fn read_drop_effect(data: &IDataObject, name: PCWSTR) -> Option<u32> {
+    let cf = unsafe { RegisterClipboardFormatW(name) } as u16;
+    if cf == 0 {
+        return None;
+    }
+    let fmt = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        let mut medium = data.GetData(&fmt).ok()?;
+        let value = if medium.tymed == TYMED_HGLOBAL.0 as u32
+            && GlobalSize(medium.u.hGlobal) >= size_of::<u32>()
+        {
+            let p = GlobalLock(medium.u.hGlobal) as *const u32;
+            if p.is_null() {
+                None
+            } else {
+                let v = *p;
+                let _ = GlobalUnlock(medium.u.hGlobal);
+                Some(v)
+            }
+        } else {
+            None
+        };
+        ReleaseStgMedium(&mut medium);
+        value
+    }
+}
+
+/// `DROPEFFECT` のビット列が移動を指しているか（#873）。
+///
+/// 元アプリは複数ビット（例 `COPY | MOVE`）を立てられる。Explorer は移動ビットが立っていれば
+/// 移動として扱うため、それに合わせる。
+fn effect_is_move(bits: u32) -> bool {
+    bits & DROPEFFECT_MOVE.0 != 0
 }
 
 /// アプリ全体で 1 つのクリップボード関連状態（#872）。
@@ -421,6 +527,20 @@ mod tests {
         // 記録直後はクリップボードが動いていないので所有したまま。
         assert!(state.owns_clipboard());
         assert!(!state.is_superseded());
+    }
+
+    #[test]
+    fn preferred_effect_move_bit_decides_paste_mode() {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE};
+
+        // 切り取り（Explorer / #872 いずれも MOVE 単独）。
+        assert!(effect_is_move(DROPEFFECT_MOVE.0));
+        // 元アプリは候補を複数立てられる。MOVE が含まれていれば移動として扱う（Explorer 準拠）。
+        assert!(effect_is_move(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0));
+        // コピー・リンク・効果なしは移動ではない＝コピー貼り付け。
+        assert!(!effect_is_move(DROPEFFECT_COPY.0));
+        assert!(!effect_is_move(DROPEFFECT_LINK.0));
+        assert!(!effect_is_move(DROPEFFECT_NONE.0));
     }
 
     #[test]

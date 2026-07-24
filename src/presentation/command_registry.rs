@@ -61,6 +61,13 @@ pub struct CommandContext {
     pub writable: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
+    /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
+    /// `WM_CLIPBOARDUPDATE` を機に文脈を取り直すことで、他アプリのコピーにも追随する。
+    pub clipboard_has_files: bool,
+    /// アクティブペインのカレントが**実体のあるディレクトリ**（#873）。検索結果ロケーション
+    /// （#482）は複数の実フォルダーの寄せ集めで書き込み先になる実体を持たないが、
+    /// `SearchFileSystem::as_writable()` は base FS へ委譲するため `writable` だけでは弾けない。
+    pub has_real_dest: bool,
 }
 
 // ===== 有効条件の述語 =====
@@ -92,6 +99,16 @@ fn needs_parent(ctx: &CommandContext) -> bool {
 /// 一覧に項目があるときだけ有効（すべて選択）。
 fn needs_items(ctx: &CommandContext) -> bool {
     ctx.has_items
+}
+/// クリップボードにファイルがあり、かつ貼り付け先（アクティブペインのカレント）が実体のある
+/// 書き込み可能なディレクトリのときだけ有効（クリップボードから貼り付け, #873）。
+///
+/// 貼り付け先は座標ではなく常にアクティブペインのカレントなので、ここでの `writable` /
+/// `has_real_dest` は実際の宛先とずれない（コピー / 移動 / 削除で書き込み可否を見ない理由は
+/// [`needs_writable`] のコメントを参照）。`has_real_dest` まで見るのは、検索結果ロケーションが
+/// `writable == true` になりつつ実行時には必ず拒否されるため（有効なのに押すと警告、を防ぐ）。
+fn needs_paste(ctx: &CommandContext) -> bool {
+    ctx.clipboard_has_files && ctx.writable && ctx.has_real_dest
 }
 
 /// 全コマンドの単一ソース（3 画面の和集合）。
@@ -248,6 +265,17 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["copyparentpath", "copyfolderpath", "folderpath", "dirpath"],
         in_palette: true,
         enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_CLIPBOARD_PASTE,
+        name_key: "cmd-clipboard-paste",
+        menu_key: Some("menu-clipboard-paste"),
+        glyph: Some(glyph::PASTE),
+        // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #873）。
+        accel_key: None,
+        aliases: &["clipboardpaste", "clippaste", "paste"],
+        in_palette: true,
+        enabled: needs_paste,
     },
     Command {
         id: menu::IDM_EDIT_SELECT_ALL,
@@ -835,6 +863,8 @@ mod tests {
             has_items: true,
             writable: true,
             has_parent: true,
+            clipboard_has_files: true,
+            has_real_dest: true,
         }
     }
 
@@ -889,14 +919,15 @@ mod tests {
     }
 
     #[test]
-    fn read_only_pane_only_blocks_new_folder() {
+    fn read_only_pane_blocks_new_folder_and_paste() {
         // アーカイブ等の読み取り専用ペインでも、対象があるコマンドは塞がない。カレントへ
-        // 直接作る新規フォルダーだけが確実に不可能。
+        // 直接書き込む新規フォルダーと貼り付け（#873）だけが確実に不可能。
         let ctx = CommandContext {
             writable: false,
             ..full()
         };
         assert!(!enabled(menu::IDM_DIR_NEW, &ctx));
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
         for id in [
             menu::IDM_EDIT_COPY,
             menu::IDM_EDIT_MOVE,
@@ -916,6 +947,34 @@ mod tests {
             ..full()
         };
         assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+    }
+
+    #[test]
+    fn paste_needs_files_on_the_clipboard() {
+        // クリップボードにファイルが無ければ貼り付けは無効（#873）。他のコマンドは影響を受けない。
+        let ctx = CommandContext {
+            clipboard_has_files: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
+        assert!(enabled(menu::IDM_CLIPBOARD_COPY, &ctx));
+        assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+        // 揃っていれば有効。
+        assert!(enabled(menu::IDM_CLIPBOARD_PASTE, &full()));
+    }
+
+    #[test]
+    fn paste_needs_a_real_destination() {
+        // 検索結果ロケーション（#482）は base FS 由来で writable == true になるが、書き込み先の
+        // 実体を持たない。実行時は必ず拒否されるので、メニュー側でも無効にする（#873 レビュー P2）。
+        let ctx = CommandContext {
+            has_real_dest: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
+        // 実体のある宛先を要求するのは貼り付けだけ。他は影響を受けない。
+        assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+        assert!(enabled(menu::IDM_CLIPBOARD_COPY, &ctx));
     }
 
     #[test]

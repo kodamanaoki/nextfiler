@@ -3,7 +3,9 @@ use crate::presentation::components::menu;
 use crate::presentation::itemviews::shell_context_menu::ShellContextMenu;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{FileOperationController, WindowState};
-use crate::presentation::windows::window_state::{NavigationController, PaneLifecycleController};
+use crate::presentation::windows::window_state::{
+    NavigationController, PaneLifecycleController, StatusUiController,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -275,6 +277,26 @@ impl MainWindowActions {
                             )
                         } else {
                             builder
+                        };
+                        // クリップボードからの貼り付け（#873）。このコンテキストメニューは
+                        // `apply_menu_enable`（WM_INITMENUPOPUP 経由）を通らないため、Explorer と
+                        // 同じく「常に出して不可なら淡色」を自前で出し分ける。可否はメニューバー・
+                        // コマンドバーと同じレジストリの判定を引き、条件がずれないようにする
+                        // （`command_context` はアクティブペイン基準。上で `idx` をアクティブ化済み）。
+                        let paste_label = crate::fl!("menu-clipboard-paste");
+                        let can_paste = crate::presentation::command_registry::enabled(
+                            menu::IDM_CLIPBOARD_PASTE,
+                            &StatusUiController::command_context(state),
+                        );
+                        let builder = builder.add_separator();
+                        let builder = if can_paste {
+                            builder.add_icon_item(
+                                menu::IDM_CLIPBOARD_PASTE,
+                                &paste_label,
+                                glyph::PASTE,
+                            )
+                        } else {
+                            builder.add_disabled_item(menu::IDM_CLIPBOARD_PASTE, &paste_label)
                         };
                         builder
                             .add_separator()

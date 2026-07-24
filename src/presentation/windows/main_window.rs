@@ -416,6 +416,7 @@ impl MainWindow {
                         // もうクリップボード上に無い（別アプリ／自前のコピー等で差し替わった）なら
                         // 薄表示を解除する。自前の OleSetClipboard 直後もこの通知は飛ぶが、その
                         // ときは当のデータがまだ current のため解除されない。
+                        use crate::presentation::windows::window_state::StatusUiController;
                         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
                         if !state_ptr.is_null() {
                             let state = &mut *state_ptr;
@@ -425,6 +426,10 @@ impl MainWindow {
                                 state.ui.clipboard.clear_cut();
                                 FileOperationController::invalidate_all_list_views(state);
                             }
+                            // 貼り付け（#873）の可否はクリップボードの中身で変わる。コマンド
+                            // バーのボタンへ即時反映する（メニューは WM_INITMENUPOPUP で毎回
+                            // 取り直すため、ここでの更新は要らない）。
+                            StatusUiController::update_command_states(state);
                         }
                         LRESULT(0)
                     }

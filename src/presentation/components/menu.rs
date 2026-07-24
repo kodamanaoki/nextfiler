@@ -152,6 +152,10 @@ pub const IDM_CLIPBOARD_COPY: usize = 188;
 /// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与し、貼り付け側に移動を指示する。
 /// 既存の [`IDM_EDIT_CUT`]（`M`＝ペイン間転送）とは別動作。ローカル FS 限定。
 pub const IDM_CLIPBOARD_CUT: usize = 189;
+/// Windows クリップボードのファイルをアクティブペインのカレントへ貼り付ける（#873）。
+/// `CFSTR_PREFERREDDROPEFFECT` に従ってコピー／移動を決め、外部ドロップ（#588）と同じ
+/// 転送経路へ流す。クリップボードに `CF_HDROP` があるときだけ有効。
+pub const IDM_CLIPBOARD_PASTE: usize = 190;
 
 /// 選択項目のフルパスをテキストとしてクリップボードへコピーする（#863）。ファイルの実体を
 /// 載せる [`IDM_CLIPBOARD_COPY`] とは別で、載せるのは文字列（`CF_UNICODETEXT`）のみ。
@@ -229,6 +233,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Separator,
             MenuNode::Item(IDM_CLIPBOARD_COPY),
             MenuNode::Item(IDM_CLIPBOARD_CUT),
+            MenuNode::Item(IDM_CLIPBOARD_PASTE),
             MenuNode::Separator,
             MenuNode::Item(IDM_COPY_PATH),
             MenuNode::Item(IDM_COPY_NAME),
