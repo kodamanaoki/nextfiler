@@ -131,7 +131,7 @@ src/
 │   ├── components/                # UIコンポーネント
 │   │   ├── address_bar.rs         # アドレス入力バー
 │   │   ├── cloud_status_icons.rs  # クラウド接続状態アイコン
-│   │   ├── date_time_picker.rs    # 日時ピッカー
+│   │   ├── date_time_field.rs     # 日時入力欄（自前描画）
 │   │   ├── drive_bar.rs           # ドライブ選択ドロップダウン
 │   │   ├── menu.rs / menu_builder.rs # メニューバー
 │   │   ├── pane.rs / pane_test.rs # ペイン管理
@@ -339,7 +339,7 @@ src/
 | `menu.rs` / `menu_builder.rs` | メニューバー                                         |
 | `status_bar.rs`         | ステータスバー                                             |
 | `cloud_status_icons.rs` | クラウド接続状態アイコン                                   |
-| `date_time_picker.rs`   | 日時ピッカー                                               |
+| `date_time_field.rs`    | 日時入力欄。自前描画でダークテーマへ追随（`date_time_field/` に model/renderer/state を分割） |
 | `pane.rs`               | ペイン管理                                                 |
 | `tab_control.rs`        | タブコントロール（`tab_control/` に event_handler/renderer/state を分割） |
 | `toast_notification.rs` | トースト通知                                               |
