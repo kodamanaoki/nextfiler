@@ -28,6 +28,19 @@ use std::sync::{Arc, Mutex};
 /// 収集バッファと、適用するビュー設定スナップショット。完了通知でこの組を引いて config へ適用する。
 pub type ApplyViewPropsPending = (Arc<Mutex<Vec<String>>>, ViewProperties);
 
+/// クリップボード貼り付け（#873）の move 1 件分の申告待ち状態。
+///
+/// `top_level` は投入時の**トップレベル項目数**。完了通知の `TransferUndoInfo.items`（実際に
+/// 宛先ができたトップレベル項目）と突き合わせ、全件そろったときだけ完了を申告する。ジョブ結果は
+/// 競合スキップやディレクトリの部分コピーがあっても `Ok` になり得るため、`result.is_ok()` だけでは
+/// 「全部 move された」ことにならない。
+pub struct PendingPasteMove {
+    /// 取り出し元のクリップボードデータオブジェクト（申告の書き戻し先）。
+    pub data: windows::Win32::System::Com::IDataObject,
+    /// 投入時のトップレベル項目数。
+    pub top_level: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusedPane {
     ListView,
@@ -122,11 +135,12 @@ pub struct UIState {
     /// このエントリを引き、UI スレッド上で config へ一括適用・保存する（config 書き込みを
     /// UI スレッド単独に保つため、走査ジョブ自身は config に触れない）。
     pub pending_apply_view_props: HashMap<JobId, ApplyViewPropsPending>,
-    /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの、取り出し元
-    /// データオブジェクト。完了通知で転送成功が確定してから `CFSTR_PERFORMEDDROPEFFECT` を
-    /// 書き戻すために保持する。投入時点で申告してしまうと、後で転送が失敗・キャンセルされても
-    /// 切り取り元アプリには「移動完了」と伝わったままになる。
-    pub pending_paste_move: HashMap<JobId, windows::Win32::System::Com::IDataObject>,
+    /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの申告待ち情報。
+    /// 完了通知で「全トップレベル項目が実際に move された」ことを確認してから
+    /// `CFSTR_PERFORMEDDROPEFFECT` を書き戻すために保持する。投入時点で申告してしまうと、
+    /// 後で転送が失敗・キャンセル・一部スキップされても切り取り元アプリには「移動完了」と
+    /// 伝わったままになる。
+    pub pending_paste_move: HashMap<JobId, PendingPasteMove>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。

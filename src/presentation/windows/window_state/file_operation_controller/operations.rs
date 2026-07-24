@@ -9,7 +9,7 @@ use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, Selecte
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
-use crate::presentation::windows::window_state::state::WindowState;
+use crate::presentation::windows::window_state::state::{PendingPasteMove, WindowState};
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
     CreateKind, JobHistoryContext, OperationRecord, UndoController,
@@ -1248,6 +1248,8 @@ impl FileOperationController {
         // move の Undo 戻し先は元の親。複数親を含むときは一意に定まらないため `None`
         // （外部ドロップと同じ扱いで、その move は非可逆として記録される）。
         let undo_src_dir = common_parent(&paths);
+        // 完了申告の判定に使うトップレベル項目数（`paths` はこの後 submit へ移動する）。
+        let top_level = paths.len();
 
         state.ui.current_op_label = Some(if is_move {
             crate::fl!("progress-operation-move")
@@ -1269,17 +1271,27 @@ impl FileOperationController {
         // 投入できた move だけを完了通知の対象として預ける。投入自体が失敗（`None`）した場合は
         // 何も起きていないので、切り取り元アプリの状態も触らない。
         if is_move && let Some(id) = job_id {
-            state.ui.pending_paste_move.insert(id, data);
+            state
+                .ui
+                .pending_paste_move
+                .insert(id, PendingPasteMove { data, top_level });
         }
         LayoutController::restore_focus(state);
     }
 
-    /// 貼り付け（#873）で投入した move ジョブの完了処理。**転送が成功したときだけ**呼ぶこと。
+    /// 貼り付け（#873）で投入した move ジョブの完了処理。**全トップレベル項目の move が確認
+    /// できたときだけ**呼ぶこと（判定は [`paste_move_completed`]）。
     ///
     /// `CFSTR_PERFORMEDDROPEFFECT = DROPEFFECT_MOVE` を切り取り元アプリへ書き戻し、
     /// 「移動は元の削除まで含めて貼り付け側で完了した」と申告する。元アプリは自分では削除せず
     /// 切り取り表示だけを解除するため、二重削除にならない。自前の切り取り（#872）だった場合の
     /// 薄表示もここで解除する（Explorer と同じ挙動）。
+    ///
+    /// 書き戻しは失敗し得るが、その戻り値は見ない。`SetData` が通るのは切り取り元アプリの
+    /// データオブジェクトが**生きている**ときで（実測: Explorer と同型のシェル製データ
+    /// オブジェクトに対しては成功）、`OleFlushClipboard` 済みの静的データが載っている場合は
+    /// 失敗する。後者は元アプリが既に居らず伝える相手が存在しないケースなので、失敗しても
+    /// 実害はない（薄表示の解除だけを行う）。
     pub(in crate::presentation::windows::window_state) fn finish_paste_move(
         state: &mut WindowState,
         data: &windows::Win32::System::Com::IDataObject,
@@ -1855,6 +1867,32 @@ fn default_is_move(same_fs: bool, src: Option<&PathBuf>, dst: &std::path::Path) 
     }
 }
 
+/// 貼り付け（#873）の move が **全トップレベル項目について完了したか**（Win32 非依存・純粋）。
+///
+/// ジョブ結果が `Ok` でも「全部 move された」とは限らない。ストリーミング経路は競合の
+/// `Skipped` やディレクトリの `CopiedPartial` があっても `Ok(())` を返し、ネイティブ経路も
+/// 一部スキップは実宛先件数の不足になるだけでジョブ自体は成功する。どちらの経路でも
+/// **完全に転送できたトップレベル項目だけ** `TransferUndoInfo.items` に積まれるため、件数が
+/// 投入時の `top_level` と一致することが「全件の宛先ができた」ことの根拠になる。
+///
+/// 加えて `move_source_retained`（出所削除に失敗し「コピー済みだが出所も残る」中間状態）を
+/// 弾く。この状態は move が完了していないので、切り取り元へ完了を申告してはいけない。
+///
+/// 上書き（`overwrote`）は Undo できないだけで move 自体は成立しているため、ここでは見ない
+/// （`clean` を条件にすると通常の上書き貼り付けで申告できなくなる）。
+///
+/// 判定できないとき（`transfer_undo` が無い）は **申告しない**。取りこぼしても切り取り元の
+/// 表示が残るだけだが、誤って申告すると移動されていない項目まで完了扱いになる。
+pub(super) fn paste_move_completed(
+    top_level: usize,
+    info: Option<&crate::application::job_manager::TransferUndoInfo>,
+) -> bool {
+    match info {
+        Some(i) => i.items.len() == top_level && !i.move_source_retained,
+        None => false,
+    }
+}
+
 /// パス先頭のボリューム（ドライブ）プレフィックス文字列。ローカル絶対パス以外は `None`。
 fn volume_of(p: &std::path::Path) -> Option<String> {
     use std::path::Component;
@@ -1867,6 +1905,54 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `TransferUndoInfo` を作る（#873 の完了申告テスト用）。`items` は実際に宛先ができた
+    /// トップレベル項目数ぶんだけ積む。
+    fn transfer_undo(
+        moved: usize,
+        move_source_retained: bool,
+    ) -> crate::application::job_manager::TransferUndoInfo {
+        crate::application::job_manager::TransferUndoInfo {
+            items: (0..moved)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("C:\\src\\{i}.txt")),
+                        PathBuf::from(format!("C:\\dst\\{i}.txt")),
+                    )
+                })
+                .collect(),
+            // 部分スキップでは false になるが、判定はあくまで件数で行う（上書きでも false に
+            // なるため、clean を条件にすると通常の上書き貼り付けで申告できなくなる）。
+            clean: moved > 0,
+            overwrote: false,
+            move_source_retained,
+        }
+    }
+
+    #[test]
+    fn paste_move_completed_when_every_top_level_item_moved() {
+        assert!(paste_move_completed(3, Some(&transfer_undo(3, false))));
+    }
+
+    #[test]
+    fn paste_move_not_completed_on_partial_skip() {
+        // 競合スキップ・ディレクトリの部分コピーはジョブ結果 Ok のまま items に載らない。
+        // 移動されず残った項目があるのに完了申告してはいけない（#873 レビュー P1 再指摘）。
+        assert!(!paste_move_completed(3, Some(&transfer_undo(2, false))));
+        assert!(!paste_move_completed(1, Some(&transfer_undo(0, false))));
+    }
+
+    #[test]
+    fn paste_move_not_completed_when_source_retained() {
+        // 出所削除に失敗した中間状態は move が完了していない（#544 Phase 2）。
+        assert!(!paste_move_completed(2, Some(&transfer_undo(2, true))));
+    }
+
+    #[test]
+    fn paste_move_not_completed_without_transfer_info() {
+        // 実績が分からないときは申告しない（取りこぼしは切り取り表示が残るだけで済む）。
+        assert!(!paste_move_completed(1, None));
+    }
 
     #[test]
     fn common_parent_single_when_all_share_parent() {

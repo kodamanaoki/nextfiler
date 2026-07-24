@@ -57,13 +57,16 @@ impl FileOperationController {
             Self::handle_error(state, window, op_type, &save_err);
         }
 
-        // クリップボード貼り付け（#873）の move 完了。転送が成功して初めて切り取り元アプリへ
-        // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセル時は申告せず、元アプリの
-        // 切り取り状態を残す（ユーザーが貼り直せる）。エントリはどちらの結末でも取り除く。
-        if let Some(data) = state.ui.pending_paste_move.remove(&job_id)
+        // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
+        // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
+        // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセルはもちろん、ジョブ結果が `Ok`
+        // でも競合スキップや部分コピーで残った項目があれば申告しない（元アプリの切り取り状態を
+        // 残し、ユーザーが貼り直せるようにする）。エントリはどの結末でも取り除く。
+        if let Some(pending) = state.ui.pending_paste_move.remove(&job_id)
             && result.is_ok()
+            && operations::paste_move_completed(pending.top_level, transfer_undo.as_ref())
         {
-            Self::finish_paste_move(state, &data);
+            Self::finish_paste_move(state, &pending.data);
         }
 
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
