@@ -184,13 +184,16 @@ fn test_archive_fs_nested_archive_is_typed_as_archive() {
 
 #[test]
 fn test_archive_fs_get_item() {
+    // get_item は列挙済み ArchiveEntry の size / last_modified を反映する（#1009）。
+    // 仮想ファイルのドラッグ／クリップボード時に FILEDESCRIPTORW のサイズが埋まる根拠。
+    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let entries = vec![ArchiveEntry {
         name: "file1.txt".to_string(),
         path: "file1.txt".to_string(),
         is_dir: false,
         size: 100,
         compressed_size: 50,
-        last_modified: None,
+        last_modified: Some(mtime),
     }];
     let provider = Arc::new(MockArchiveProvider { entries });
     let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
@@ -201,11 +204,25 @@ fn test_archive_fs_get_item() {
         .expect("Failed to get item");
     assert_eq!(item.name, "file1.txt");
     assert_eq!(item.file_type, FileType::File);
+    // サイズ・更新日時が 0 / None 固定ではなく、エントリの値を返すこと。
+    assert_eq!(item.size, 100);
+    assert_eq!(item.last_modified, Some(mtime));
 
-    // Parent item
+    // get_item と list_directory が同一エントリで一致すること。
+    let listed = collect_directory(&fs, Path::new("")).expect("list root");
+    let listed_file = listed
+        .iter()
+        .find(|i| i.name == "file1.txt")
+        .expect("file1.txt present");
+    assert_eq!(item.size, listed_file.size);
+    assert_eq!(item.last_modified, listed_file.last_modified);
+
+    // Parent item（".." は従来どおり 0 / None）
     let parent = fs.get_item(Path::new("..")).expect("Failed to get parent");
     assert_eq!(parent.name, "..");
     assert_eq!(parent.file_type, FileType::ParentDir);
+    assert_eq!(parent.size, 0);
+    assert_eq!(parent.last_modified, None);
 
     // Non-existent item
     assert!(fs.get_item(Path::new("nonexistent")).is_err());
