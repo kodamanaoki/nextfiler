@@ -276,6 +276,26 @@ impl MainWindowActions {
                         } else {
                             builder
                         };
+                        // クリップボードからの貼り付け（#873）。このコンテキストメニューは
+                        // `apply_menu_enable`（WM_INITMENUPOPUP 経由）を通らないため、Explorer と
+                        // 同じく「常に出して不可なら淡色」を自前で出し分ける。
+                        let paste_label = crate::fl!("menu-clipboard-paste");
+                        let can_paste =
+                            crate::presentation::itemviews::clipboard::clipboard_has_files()
+                                && state.ui.pane_manager.panes[idx]
+                                    .get_current_fs()
+                                    .as_writable()
+                                    .is_some();
+                        let builder = builder.add_separator();
+                        let builder = if can_paste {
+                            builder.add_icon_item(
+                                menu::IDM_CLIPBOARD_PASTE,
+                                &paste_label,
+                                glyph::PASTE,
+                            )
+                        } else {
+                            builder.add_disabled_item(menu::IDM_CLIPBOARD_PASTE, &paste_label)
+                        };
                         builder
                             .add_separator()
                             .add_disabled_item(0, &crate::fl!("menu-file-properties"))

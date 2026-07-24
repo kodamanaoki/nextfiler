@@ -61,6 +61,9 @@ pub struct CommandContext {
     pub writable: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
+    /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
+    /// `WM_CLIPBOARDUPDATE` を機に文脈を取り直すことで、他アプリのコピーにも追随する。
+    pub clipboard_has_files: bool,
 }
 
 // ===== 有効条件の述語 =====
@@ -92,6 +95,15 @@ fn needs_parent(ctx: &CommandContext) -> bool {
 /// 一覧に項目があるときだけ有効（すべて選択）。
 fn needs_items(ctx: &CommandContext) -> bool {
     ctx.has_items
+}
+/// クリップボードにファイルがあり、かつ貼り付け先（アクティブペインのカレント）が書き込み
+/// 可能なときだけ有効（クリップボードから貼り付け, #873）。
+///
+/// 貼り付け先は座標ではなく常にアクティブペインのカレントなので、ここでの `writable` は
+/// 実際の宛先とずれない（コピー / 移動 / 削除で書き込み可否を見ない理由は
+/// [`needs_writable`] のコメントを参照）。
+fn needs_paste(ctx: &CommandContext) -> bool {
+    ctx.clipboard_has_files && ctx.writable
 }
 
 /// 全コマンドの単一ソース（3 画面の和集合）。
@@ -248,6 +260,17 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["copyparentpath", "copyfolderpath", "folderpath", "dirpath"],
         in_palette: true,
         enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_CLIPBOARD_PASTE,
+        name_key: "cmd-clipboard-paste",
+        menu_key: Some("menu-clipboard-paste"),
+        glyph: Some(glyph::PASTE),
+        // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #873）。
+        accel_key: None,
+        aliases: &["clipboardpaste", "clippaste", "paste"],
+        in_palette: true,
+        enabled: needs_paste,
     },
     Command {
         id: menu::IDM_EDIT_SELECT_ALL,
@@ -835,6 +858,7 @@ mod tests {
             has_items: true,
             writable: true,
             has_parent: true,
+            clipboard_has_files: true,
         }
     }
 
@@ -889,14 +913,15 @@ mod tests {
     }
 
     #[test]
-    fn read_only_pane_only_blocks_new_folder() {
+    fn read_only_pane_blocks_new_folder_and_paste() {
         // アーカイブ等の読み取り専用ペインでも、対象があるコマンドは塞がない。カレントへ
-        // 直接作る新規フォルダーだけが確実に不可能。
+        // 直接書き込む新規フォルダーと貼り付け（#873）だけが確実に不可能。
         let ctx = CommandContext {
             writable: false,
             ..full()
         };
         assert!(!enabled(menu::IDM_DIR_NEW, &ctx));
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
         for id in [
             menu::IDM_EDIT_COPY,
             menu::IDM_EDIT_MOVE,
@@ -916,6 +941,20 @@ mod tests {
             ..full()
         };
         assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+    }
+
+    #[test]
+    fn paste_needs_files_on_the_clipboard() {
+        // クリップボードにファイルが無ければ貼り付けは無効（#873）。他のコマンドは影響を受けない。
+        let ctx = CommandContext {
+            clipboard_has_files: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
+        assert!(enabled(menu::IDM_CLIPBOARD_COPY, &ctx));
+        assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+        // 揃っていれば有効。
+        assert!(enabled(menu::IDM_CLIPBOARD_PASTE, &full()));
     }
 
     #[test]

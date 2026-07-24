@@ -1165,6 +1165,103 @@ impl FileOperationController {
         }
     }
 
+    /// Windows クリップボードのファイルをアクティブペインのカレントへ貼り付ける（#873）。
+    ///
+    /// 入口が座標ではなくクリップボードというだけで、以降は外部ドロップ（#588,
+    /// [`handle_external_drop`](Self::handle_external_drop)）と同じ
+    /// `evaluate_drop` → `submit_transfer` の経路に乗る。copy / move は修飾キーではなく
+    /// `CFSTR_PREFERREDDROPEFFECT`（＝切り取り元アプリの指定）で決まる。
+    ///
+    /// 宛先は書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用の
+    /// アーカイブ／疑似 FS は `evaluate_drop` が `DestReadOnly` で弾く）。ソースは `CF_HDROP`
+    /// ＝ローカル物理パスに限られるため `src_fs` はローカル FS 固定。
+    pub fn handle_clipboard_paste(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::itemviews::clipboard;
+
+        let Some(paste) = clipboard::get_clipboard_transfer() else {
+            return;
+        };
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let pane = &state.ui.pane_manager.panes[active_idx];
+        // 検索結果ロケーション（#482）は実体を持たないため貼り付け先にできない
+        // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。
+        let is_search_listing = pane.get_current_path().is_search();
+        let target_dir = pane.get_current_path().fs_boundary_path();
+        let dest_fs = pane.get_current_fs();
+        let src_fs = state.services.file_system.clone();
+
+        let eligibility = if is_search_listing {
+            DropEligibility::DestReadOnly
+        } else {
+            evaluate_drop(
+                paste.is_move,
+                &paste.paths,
+                &target_dir,
+                src_fs.as_ref(),
+                dest_fs.as_ref(),
+            )
+        };
+        match eligibility {
+            DropEligibility::Eligible => {}
+            // 同じフォルダーへの貼り付けは実質何も起きない。D&D と同じく黙って諦める。
+            DropEligibility::Redundant => return,
+            _ => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!(
+                        "toast-clipboard-paste-failed"
+                    )));
+                }
+                return;
+            }
+        }
+
+        let names: Vec<String> = paste
+            .paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        // move の Undo 戻し先は元の親。複数親を含むときは一意に定まらないため `None`
+        // （外部ドロップと同じ扱いで、その move は非可逆として記録される）。
+        let undo_src_dir = common_parent(&paste.paths);
+
+        state.ui.current_op_label = Some(if paste.is_move {
+            crate::fl!("progress-operation-move")
+        } else {
+            crate::fl!("progress-operation-copy")
+        });
+        Self::submit_transfer(
+            state,
+            paste.is_move,
+            paste.paths,
+            names,
+            src_fs,
+            target_dir,
+            dest_fs,
+            window,
+            undo_src_dir,
+        );
+
+        if paste.is_move {
+            // 「移動は削除まで含めてこちらで完了する」ことを切り取り元アプリへ伝える。元アプリは
+            // 自分では削除せず切り取り表示だけを解除する（二重削除にならない）。
+            clipboard::set_performed_drop_effect(
+                &paste.data,
+                windows::Win32::System::Ole::DROPEFFECT_MOVE,
+            );
+            // 自前の切り取り（#872）だった場合の薄表示もここで解除する（Explorer と同じ挙動）。
+            if state.ui.clipboard.clear_cut() {
+                Self::invalidate_all_list_views(state);
+            }
+        }
+        LayoutController::restore_focus(state);
+    }
+
     /// 全コンテンツペインのリストビューを再描画させる（#872）。カット表示の付与 / 解除で
     /// 薄表示を反映するために使う。左ツリーは独自装飾を持たないため対象外。
     pub fn invalidate_all_list_views(state: &WindowState) {

@@ -9,17 +9,64 @@
 //! - [`shell_data_object_of`]（**親が揃っていなくてよい**）: 絶対 PIDL 群から `IShellItemArray` を作り
 //!   `BindToHandler(BHID_DataObject)` でデータオブジェクトを得る。`pinned://` 一覧のように別々の親の
 //!   項目を複数選択し得るクリップボード投入（#872, [`super::clipboard`]）が使う。
+//!
+//! 逆方向（データオブジェクト → パス群）の [`hdrop_paths`] もここに置く。外部ドロップ
+//! （#588, [`super::external_drop_target`]）とクリップボードからの貼り付け（#873,
+//! [`super::clipboard`]）が同じ抽出を使う。
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{IBindCtx, IDataObject};
+use windows::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, IBindCtx, IDataObject, TYMED_HGLOBAL,
+};
+use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, ILCreateFromPathW, ILFree, IShellFolder, SHCreateShellItemArrayFromIDLists,
-    SHGetDesktopFolder,
+    BHID_DataObject, DragQueryFileW, HDROP, ILCreateFromPathW, ILFree, IShellFolder,
+    SHCreateShellItemArrayFromIDLists, SHGetDesktopFolder,
 };
 use windows::core::{Interface, PCWSTR};
+
+/// `IDataObject` から `CF_HDROP` のローカルパス群を取り出す。非ファイルドラッグや取得失敗は空。
+///
+/// 外部ドロップ（#588）とクリップボードからの貼り付け（#873）が共有する。どちらも入口が
+/// `IDataObject`（前者は `IDropTarget::DragEnter` の引数、後者は `OleGetClipboard` の戻り）と
+/// いうだけで、以降の扱いは同じ。
+///
+/// # Safety
+///
+/// COM 初期化済みスレッド（本アプリのメイン UI スレッド）から呼ぶこと。
+pub(crate) unsafe fn hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
+    let fmt = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        let Ok(mut medium) = data.GetData(&fmt) else {
+            return Vec::new();
+        };
+        let hdrop = HDROP(medium.u.hGlobal.0);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, None);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+            paths.push(PathBuf::from(String::from_utf16_lossy(
+                &buf[..written as usize],
+            )));
+        }
+        ReleaseStgMedium(&mut medium);
+        paths
+    }
+}
 
 /// ワイド文字列（NUL 終端）へ変換する。
 pub(crate) fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {

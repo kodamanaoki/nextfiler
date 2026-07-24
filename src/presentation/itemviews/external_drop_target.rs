@@ -19,17 +19,15 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, POINT, POINTL};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
-    IDropTarget, IDropTarget_Impl, ReleaseStgMedium,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
+    IDropTarget_Impl,
 };
 use windows::Win32::System::SystemServices::{
     MK_CONTROL, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
 };
-use windows::Win32::UI::Shell::{CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper};
+use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper};
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetParent, GetWindowLongPtrW};
 use windows::core::{Ref, implement};
 
@@ -193,38 +191,6 @@ impl ExternalDropTarget {
     }
 }
 
-/// `IDataObject` から `CF_HDROP` のローカルパス群を取り出す。非ファイルドラッグや取得失敗は空。
-fn extract_hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
-    let fmt = FORMATETC {
-        cfFormat: CF_HDROP.0,
-        ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-    };
-    unsafe {
-        let Ok(mut medium) = data.GetData(&fmt) else {
-            return Vec::new();
-        };
-        let hdrop = HDROP(medium.u.hGlobal.0);
-        let count = DragQueryFileW(hdrop, u32::MAX, None);
-        let mut paths = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let len = DragQueryFileW(hdrop, i, None);
-            if len == 0 {
-                continue;
-            }
-            let mut buf = vec![0u16; len as usize + 1];
-            let written = DragQueryFileW(hdrop, i, Some(&mut buf));
-            paths.push(PathBuf::from(String::from_utf16_lossy(
-                &buf[..written as usize],
-            )));
-        }
-        ReleaseStgMedium(&mut medium);
-        paths
-    }
-}
-
 /// `DropEffectKind` を OLE の `DROPEFFECT` ビットへ変換する。`Default` は呼び出し側で具体化済み
 /// （ここには来ない）だが、保守的に Copy を返す。
 fn effect_to_dropeffect(kind: DropEffectKind) -> DROPEFFECT {
@@ -252,7 +218,8 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         let paths = if is_virtual {
             Vec::new()
         } else {
-            data.map(extract_hdrop_paths).unwrap_or_default()
+            data.map(|d| unsafe { super::shell_binding::hdrop_paths(d) })
+                .unwrap_or_default()
         };
         *self.paths.borrow_mut() = paths;
         let effect = self.update_effect(grfkeystate, pt, pdweffect);

@@ -374,6 +374,9 @@ impl StatusUiController {
             // FS 次第でこことは一致しないことがあるため、書き込み可否では絞らない。
             writable: pane.get_current_fs().as_writable().is_some(),
             has_parent: pane.get_current_path().parent().is_some(),
+            // 貼り付け（#873）の可否。クリップボードを開かない軽量な形式問い合わせなので、
+            // メニューを開くたび・`WM_CLIPBOARDUPDATE` のたびに取り直してよい。
+            clipboard_has_files: crate::presentation::itemviews::clipboard::clipboard_has_files(),
         }
     }
 
