@@ -66,6 +66,7 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
     }
 
     let temp_dir = create_temp_dir()?;
+    let single = entries.len() == 1;
     let mut ok = true;
     for (index, entry) in entries.iter().enumerate() {
         let dest = temp_dir.join(&entry.rel_path);
@@ -73,7 +74,7 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
             ok = fs::create_dir_all(&dest).is_ok();
         } else {
             ok = dest.parent().is_none_or(|p| fs::create_dir_all(p).is_ok())
-                && write_contents(&data, index, &dest);
+                && write_contents(&data, index, single, &dest);
         }
         if !ok {
             log::warn!(
@@ -206,7 +207,13 @@ fn top_level_names(entries: &[GroupEntry]) -> Vec<PathBuf> {
 ///
 /// 媒体は送り手が選ぶため 3 種すべて要求する。`IStream`（一般的なファイル）、`HGLOBAL`（小さい
 /// データ）、`IStorage`（Outlook のメール本体など複合ドキュメント）。
-fn write_contents(data: &IDataObject, index: usize, dest: &Path) -> bool {
+///
+/// `single`（グループが 1 件だけ）のときは `lindex = -1` での再取得も試す。`lindex` は本来
+/// グループ内の何番目かを指すが、単一データとして載せる送り手（.NET の `DataObject` や
+/// `OleFlushClipboard` 後の静的データ）は添字付き要求を `DV_E_FORMATETC` で断り、
+/// 「全体」を指す `-1` でしか渡さない。複数件のときは同じ中身を全エントリへ書いてしまうため
+/// フォールバックしない。
+fn write_contents(data: &IDataObject, index: usize, single: bool, dest: &Path) -> bool {
     let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16;
     if cf == 0 {
         return false;
@@ -219,7 +226,14 @@ fn write_contents(data: &IDataObject, index: usize, dest: &Path) -> bool {
         tymed: (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0) as u32,
     };
     unsafe {
-        let Ok(mut medium) = data.GetData(&fmt) else {
+        let fetched = data.GetData(&fmt).or_else(|e| {
+            if single {
+                data.GetData(&FORMATETC { lindex: -1, ..fmt })
+            } else {
+                Err(e)
+            }
+        });
+        let Ok(mut medium) = fetched else {
             return false;
         };
         let tymed = medium.tymed;
@@ -348,6 +362,59 @@ mod tests {
         assert_eq!(sanitize_rel_path("\\evil.txt"), None);
         assert_eq!(sanitize_rel_path("dir\\.\\a.txt"), None);
         assert_eq!(sanitize_rel_path(""), None);
+    }
+
+    /// `FILEGROUPDESCRIPTORW`（`cItems` + 記述子配列）のバイト列を組み立てる。送り手アプリが
+    /// 載せてくるブロックの再現。
+    fn group_bytes(items: &[(&str, bool)]) -> Vec<u8> {
+        let fd_size = std::mem::size_of::<FILEDESCRIPTORW>();
+        let mut buf = Vec::with_capacity(4 + items.len() * fd_size);
+        buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for (name, is_dir) in items {
+            let mut fd = FILEDESCRIPTORW::default();
+            if *is_dir {
+                fd.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY.0;
+            }
+            let mut chars = [0u16; 260];
+            for (i, c) in name.encode_utf16().take(259).enumerate() {
+                chars[i] = c;
+            }
+            fd.cFileName = chars;
+            let bytes =
+                unsafe { std::slice::from_raw_parts(&fd as *const _ as *const u8, fd_size) };
+            buf.extend_from_slice(bytes);
+        }
+        buf
+    }
+
+    #[test]
+    fn parses_names_and_directory_flag_from_group_descriptor() {
+        let buf = group_bytes(&[("dir", true), ("dir\\a.txt", false)]);
+        let parsed = unsafe { parse_group_descriptor(buf.as_ptr(), buf.len()) }.expect("parsed");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].rel_path, PathBuf::from("dir"));
+        assert!(parsed[0].is_dir);
+        assert_eq!(parsed[1].rel_path, PathBuf::from("dir").join("a.txt"));
+        assert!(!parsed[1].is_dir);
+    }
+
+    #[test]
+    fn rejects_group_descriptor_shorter_than_declared_count() {
+        // 件数だけ大きく宣言されたブロックを信じると、確保外を記述子として読んでしまう。
+        let buf = group_bytes(&[("a.txt", false)]);
+        let truncated = &buf[..buf.len() - 1];
+        assert!(unsafe { parse_group_descriptor(truncated.as_ptr(), truncated.len()) }.is_none());
+        // ヘッダーだけ・空グループも受け付けない。
+        assert!(unsafe { parse_group_descriptor(buf.as_ptr(), 2) }.is_none());
+        let empty = group_bytes(&[]);
+        assert!(unsafe { parse_group_descriptor(empty.as_ptr(), empty.len()) }.is_none());
+    }
+
+    #[test]
+    fn rejects_whole_group_when_any_name_escapes_the_temp_dir() {
+        // 1 件でも危険な名前があれば、安全な残りだけ展開して成功に見せず全体を諦める。
+        let buf = group_bytes(&[("ok.txt", false), ("..\\evil.txt", false)]);
+        assert!(unsafe { parse_group_descriptor(buf.as_ptr(), buf.len()) }.is_none());
     }
 
     #[test]

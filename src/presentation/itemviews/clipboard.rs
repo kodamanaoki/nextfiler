@@ -642,6 +642,45 @@ mod tests {
         assert!(!effect_is_move(DROPEFFECT_NONE.0));
     }
 
+    fn mock_fs() -> Arc<dyn FileSystem> {
+        Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]))
+    }
+
+    #[test]
+    fn virtual_copy_records_source_without_dimming() {
+        // 仮想データ（#874）はコピーのみ。薄表示は付けず、貼り付け用にソースだけ覚える。
+        let mut state = ClipboardState::new();
+        state.mark_virtual_copy(
+            mock_fs(),
+            vec![(PathBuf::from("gdrive://1"), "a.txt".to_string())],
+        );
+        assert!(!state.is_cut_active());
+        assert!(!dimmed(&state.decorator(), "gdrive://1"));
+        let source = state.own_virtual_source().expect("記録されている");
+        assert_eq!(source.items.len(), 1);
+        assert_eq!(source.items[0].1, "a.txt");
+    }
+
+    #[test]
+    fn local_copy_or_cut_replaces_the_virtual_source() {
+        // ローカルを載せ直した後も仮想ソースが残っていると、貼り付けが古いクラウド項目を
+        // 転送してしまう（クリップボードの中身と食い違う）。
+        let mut state = ClipboardState::new();
+        state.mark_virtual_copy(
+            mock_fs(),
+            vec![(PathBuf::from("gdrive://1"), "a.txt".to_string())],
+        );
+        state.mark_copy();
+        assert!(state.own_virtual_source().is_none());
+
+        state.mark_virtual_copy(
+            mock_fs(),
+            vec![(PathBuf::from("gdrive://1"), "a.txt".to_string())],
+        );
+        state.mark_cut(&[PathBuf::from("C:\\dir\\a.txt")]);
+        assert!(state.own_virtual_source().is_none());
+    }
+
     #[test]
     fn clear_cut_keeps_ownership_record() {
         // 薄表示の解除と「自分が載せたか」は別軸。カット解除後も所有記録は残す

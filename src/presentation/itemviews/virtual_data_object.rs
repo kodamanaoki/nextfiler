@@ -777,6 +777,68 @@ mod tests {
         assert_eq!(name, "hello.txt");
     }
 
+    /// テスト用のデータオブジェクトを作る（中身は引かないので FS は空モックでよい）。
+    fn clipboard_object() -> IDataObject {
+        use crate::tests::mocks::MockFileSystem;
+        make_virtual_clipboard_data_object(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![file_entry("a.txt", 3)],
+        )
+    }
+
+    /// `TYMED_HGLOBAL` の形式を `data` から引いて `DWORD` として読む。
+    fn read_dword_format(data: &IDataObject, cf: u16) -> Option<u32> {
+        let fmt = hglobal_format(cf);
+        unsafe {
+            let mut medium = data.GetData(&fmt).ok()?;
+            let p = GlobalLock(medium.u.hGlobal) as *const u32;
+            let value = if p.is_null() {
+                None
+            } else {
+                let v = *p;
+                let _ = GlobalUnlock(medium.u.hGlobal);
+                Some(v)
+            };
+            ReleaseStgMedium(&mut medium);
+            value
+        }
+    }
+
+    #[test]
+    fn clipboard_object_advertises_copy_as_preferred_effect() {
+        // クリップボードの貼り付け側は `dwOKEffects` を見られないため、この形式が唯一の手がかり。
+        // 仮想データはコピー固定（カットは扱わない）。
+        let data = clipboard_object();
+        let cf = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) } as u16;
+        assert_eq!(unsafe { data.QueryGetData(&hglobal_format(cf)) }, S_OK);
+        assert_eq!(read_dword_format(&data, cf), Some(DROPEFFECT_COPY.0));
+    }
+
+    #[test]
+    fn drag_object_does_not_advertise_preferred_effect() {
+        // D&D は効果を `DoDragDrop` の `dwOKEffects` で伝えるため、この形式は供給しない
+        // （供給するとドロップ先が修飾キーより優先して読み、Ctrl / Shift が効かなくなり得る）。
+        let data: IDataObject = VirtualFileDataObject::new(
+            Arc::new(crate::tests::mocks::MockFileSystem::new(vec![])),
+            vec![file_entry("a.txt", 3)],
+            Vec::new(),
+            HWND::default(),
+            false,
+            None,
+        )
+        .into();
+        let cf = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) } as u16;
+        assert_eq!(unsafe { data.QueryGetData(&hglobal_format(cf)) }, S_FALSE);
+        assert_eq!(read_dword_format(&data, cf), None);
+    }
+
+    #[test]
+    fn clipboard_object_is_recognized_as_own_virtual_source() {
+        // 自インスタンス由来と分かるからこそ、貼り付け側は遅延レンダリングを経由せず
+        // 記録済みソースからのクロス FS 転送へ合流できる（#874）。
+        assert!(is_own_virtual_source(&clipboard_object()));
+    }
+
     #[test]
     fn directory_descriptor_has_directory_attribute() {
         let entry = VirtualEntry {
