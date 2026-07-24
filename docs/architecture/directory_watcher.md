@@ -4,37 +4,88 @@
 仕組みの設計。
 
 > [!IMPORTANT]
-> 監視対象は実体のあるローカルディレクトリ（`VirtualPath::Physical`）のみ。クラウド / アーカイブ /
-> シェルネームスペースなどの仮想ファイルシステムは監視対象外で、表示が非ローカルパスへ切り替わると監視は
-> 解除される。
+> 監視できるかどうかは `FileSystem::as_watchable()`（ケイパビリティ, #693）が決める。現在これに応じるのは
+> ローカル FS だけで、実体のあるローカルディレクトリ（`VirtualPath::Physical` かつ絶対パス）のみ監視できる。
+> クラウド / アーカイブ / シェルネームスペースなどの仮想ファイルシステムは既定の `None` を返すため監視対象外で、
+> 表示が非ローカルパスへ切り替わると監視は解除される。
 
 ---
 
-## 1. DirectoryWatcher
+## 1. 監視のケイパビリティ抽象（#693）
 
-`src/infrastructure/directory_watcher.rs`。単一ディレクトリを**非再帰**で監視するコンポーネント。
+`src/domain/watcher.rs`。「フォルダーの外部変更を監視できる」能力を FS ごとの任意実装として切り出した受け皿。
+presentation は Win32 の監視実装へ直接依存せず、この抽象越しに監視を張る。
+
+```rust
+// src/domain/file_system.rs — 既定は None（監視不可）。ローカル FS のみ Some を返す。
+fn as_watchable(&self) -> Option<&dyn WatchableFileSystem> { None }
+
+// src/domain/watcher.rs
+pub trait WatchableFileSystem: Send + Sync {
+    fn watch(
+        &self,
+        path: &Path,
+        on_change: Box<dyn Fn() + Send + 'static>,
+        events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+    ) -> Result<Box<dyn DirectoryWatch>, AppError>;
+}
+
+/// 稼働中の監視ハンドル。`Drop` で確実に停止する。
+pub trait DirectoryWatch: Send {}
+```
+
+- `on_change`: 変更検知時（デバウンス満了時）に呼ばれるコールバック。**UI メッセージを組み立てるのは
+  presentation 側**で、infra 層は `WM_APP` を知らない（#685）。
+- `events`: `Some` のとき、変更内容を正規化済みの [`FsEvent`](#22-監視フィルタとイベント) 列として蓄積する。
+  `None` なら解析せず `on_change` を呼ぶだけで、その通知をどう扱うかは呼び出し側次第（現在の唯一の利用先は
+  表示フォルダー自身の消失を検知する親ディレクトリ監視 #552 で、受信側は存在確認のきっかけに使う）。
+- 監視を開始できない（実体のないパス・アクセス不可・未対応）場合は `Err`。呼び出し側は監視なしへ
+  フォールバックする。
+
+実装は現在 `LocalFileSystem` のみ（`src/infrastructure/local_filesystem.rs`）で、`watch()` は
+[`DirectoryWatcher`](#2-directorywatcher) を生成して `Box<dyn DirectoryWatch>` として返す。クラウドは将来
+Microsoft Graph delta query / Dropbox longpoll+cursor / Google Drive changes API をこの trait の実装として
+差し込める。
+
+---
+
+## 2. DirectoryWatcher
+
+`src/infrastructure/directory_watcher.rs`。上記ケイパビリティのローカル実装で、単一ディレクトリを
+**非再帰**で監視するコンポーネント。
 
 ```rust
 pub struct DirectoryWatcher {
     stop_event: isize,            // ワーカースレッドへ停止を伝える手動リセットイベント
     thread: Option<JoinHandle<()>>,
 }
+
+pub fn new(
+    path: &Path,
+    on_change: Box<dyn Fn() + Send + 'static>,
+    events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+) -> windows::core::Result<Self>
 ```
 
-### 1.1 使用する Win32 API
+`impl DirectoryWatch for DirectoryWatcher` により稼働ハンドルとして抽象へ接続する。どのペインの更新かと
+いった UI 側の識別子は `on_change` クロージャが捕捉するため、監視側は保持しない。
+
+### 2.1 使用する Win32 API
 
 | API | 用途 |
 | --- | --- |
-| `CreateFileW`（`FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED`） | 監視対象ディレクトリのハンドルを開く |
+| `CreateFileW`（`FILE_FLAG_BACKUP_SEMANTICS \| FILE_FLAG_OVERLAPPED`） | 監視対象ディレクトリのハンドルを開く |
 | `ReadDirectoryChangesW` | オーバーラップド非同期 I/O で変更を継続監視（`bWatchSubtree = FALSE`） |
-| `CreateEventW` | 停止用の手動リセットイベント |
+| `CreateEventW` | 停止用の手動リセットイベント / overlapped 完了用の自動リセットイベント |
 | `WaitForMultipleObjects` | 変更通知イベントと停止イベントを待機 |
+| `GetOverlappedResult` | 完了した監視 I/O の結果とバイト数を取得 |
 | `CancelIoEx` | 停止時に保留中 I/O を中断 |
 
-### 1.2 監視フィルタとイベント
+### 2.2 監視フィルタとイベント
 
 `FILE_NOTIFY_CHANGE_FILE_NAME` / `DIR_NAME` / `SIZE` / `LAST_WRITE` / `ATTRIBUTES` を監視する。
-監視スレッドは `FILE_NOTIFY_INFORMATION` を解析し、正規化済みの `FsEvent` 列に変換する:
+`events` を渡した場合、監視スレッドは `FILE_NOTIFY_INFORMATION` を解析し、監視ルート直下の**基底名**を運ぶ
+正規化済みの `FsEvent`（`src/domain/watcher.rs`）列へ変換する:
 
 ```rust
 pub enum FsEvent {
@@ -46,54 +97,81 @@ pub enum FsEvent {
 }
 ```
 
-リネームの OLD/NEW は監視スレッド側でペアリングしてから通知する。
+リネームの OLD/NEW は監視スレッド側でペアリングしてから通知する。デバウンス窓内に NEW が来なかった OLD は
+削除として確定する。
 
----
+### 2.3 停止
 
-## 2. ライフサイクルと張り替え
-
-```rust
-pub fn new(path, hwnd, msg, token, events) -> windows::core::Result<DirectoryWatcher>
-```
-
-- `token` には**ペイン index** を渡し、通知時にどのペインの更新かを識別する
-- `Drop` 実装で停止イベントを `SetEvent` → スレッドを `join` → ハンドルを `CloseHandle` し、リークなく停止する
-
-ナビゲーション時の張り替えは `window_state/pane_controller.rs` の `reattach_watcher()` が担う:
-
-- 新しいパスへ監視を付け替える（旧監視は `None` 代入で自動 `Drop`）
-- 同一パスへの遷移では張り替えをスキップして無駄を避ける
-- 非ローカルパス（クラウド等）では監視を解除する
+`Drop` 実装で停止イベントを `SetEvent` → スレッドを `join` → ハンドルを `CloseHandle` し、リークなく停止する。
 
 > [!NOTE]
-> リストビューの単一フォルダー監視に加え、ツリービューは展開中の各ノードごとに非再帰監視を張り
-> （`tree_controller.rs`）、また表示フォルダー自体の削除/リネームを検知するため親ディレクトリも監視する。
+> 監視対象ディレクトリ自身が削除/リネームされて `GetOverlappedResult` がエラーを返した場合、監視スレッドは
+> I/O を再発行せずループを抜ける。再発行すると即時エラー完了で `stop_event` が飢餓状態になり、`Overflow` を
+> 蓄積し続けるタイトループ（`Drop` の `join()` も永久ブロック）に陥るため（#572）。自身の削除/リネームは
+> [親ディレクトリ監視と存在確認タイマー](#3-ライフサイクルと張り替え)が検知する。
 
 ---
 
-## 3. 変更検知から UI 更新まで
+## 3. ライフサイクルと張り替え
 
-### 3.1 通知経路
+ナビゲーション時の張り替えは `window_state/dir_watcher_controller.rs` の
+`DirWatcherController::reattach_watcher()` が担う（#889 のコントローラ分割前は `PaneController` にあった）:
+
+- `fs.as_watchable()` 経由で新しいパスへ監視を付け替える（旧監視は `None` 代入で自動 `Drop`）
+- 同一パスへの遷移では張り替えをスキップして無駄を避ける
+- 非ローカルパス（クラウド等）、および疑似 Physical パス（`onedrive-root://` 等、`is_absolute()==false`）では
+  監視を解除する
+- 表示フォルダー**自身**の削除/リネームは自分の監視では報告できないため、親ディレクトリにも監視を張る
+  （#552、`events = None` で「変化あり」通知のみ）。この通知は `handle_self_deletion()` による存在確認の
+  きっかけとして働く（差分適用がドレインするのは self-watcher 側の `events` 列だけで、親の通知そのものが
+  フル再列挙を起こすわけではない）。親が無いドライブルート等では親監視なしへフォールバックする
+- ペイン追加/削除時は `reattach_all_watchers()` が全ペインの監視先を index に対応させ直す
+
+> [!NOTE]
+> リストビューの単一フォルダー監視に加え、ツリービューは展開中の各ノードごとに非再帰監視を張る
+> （`tree_controller.rs` の `reconcile_tree_watchers()`）。対象は「可視ツリー上にあり、かつ展開中」の
+> 実ローカルディレクトリで、折りたたみ・別ルート移動で不要になった監視は `Drop` で停止する。
+
+---
+
+## 4. 変更検知から UI 更新まで
+
+### 4.1 通知経路
+
+全 `WM_APP` 通知は型付き `AppMessage` + 単一ディスパッチ `WM_APP_DISPATCH` へ集約されている（#685）。
+監視もこの経路に乗る。
 
 ```text
-監視ワーカースレッド
+監視ワーカースレッド（infrastructure）
   ReadDirectoryChangesW で変更検知
-  → FsEvent に正規化（150ms のデバウンスで連続変更を集約）
+  → FsEvent に正規化（rename ペアリング込み）
   → events バッファ（Arc<Mutex<Vec<FsEvent>>>）に push
-  → PostMessageW(hwnd, WM_APP + WM_APP_OFFSET_FS_CHANGED, WPARAM(pane_index), 0)
+  → 150ms のデバウンス窓が満了したら on_change() を 1 回呼ぶ
 
-UI スレッド（main_window/app_messages.rs）
-  WM_APP_OFFSET_FS_CHANGED を受信
-  → PaneController::handle_self_deletion(...)  # 表示フォルダー自身の消失を確認
-  → PaneController::apply_fs_events(state, pane_index)  # 差分適用
+on_change クロージャ（presentation: dir_watcher_controller.rs で生成）
+  → post_app_message(hwnd, AppMessage::FsChanged { pane_index })
+     ※ HWND は Send でないため isize でキャプチャして復元する
+
+UI スレッド（main_window/app_messages.rs の handle）
+  AppMessage::FsChanged { pane_index } を受信
+  → DirWatcherController::handle_self_deletion(...)  # 表示フォルダー自身の消失を確認
+  → 消えていなければ DirWatcherController::apply_fs_events(state, pane_index)  # 差分適用
 ```
 
-大量の変更（一括コピー/削除など）は 150ms（`DEBOUNCE_MS`）のデバウンスで 1 回の通知にまとめる。
+大量の変更（一括コピー/削除など）は 150ms（`DEBOUNCE_MS`）のデバウンスで 1 回の通知にまとめる。デバウンスは
+監視スレッド側のみに集約されている。
 
-### 3.2 差分適用
+ツリービューの監視は同じ仕組みで `AppMessage::TreeFsChanged` を post し、`TreeController::handle_tree_fs_change()`
+が受ける。
 
-`apply_fs_events()`（`pane_controller.rs`）は溜まった `FsEvent` をドレインし、種別ごとに `ListDiff` へ変換
-してリストモデル（一覧の唯一の保持先, #625）と `roles_updater` に適用する:
+なお、親より上の階層が丸ごと削除された場合は監視自体が届かないため、存在確認タイマー（`WM_TIMER`）からも
+`DirWatcherController::check_panes_self_deletion()` を定期実行し、表示中フォルダーが消えていれば最寄りの
+存在する祖先へフォールバックナビする（#552）。
+
+### 4.2 差分適用
+
+`apply_fs_events()`（`dir_watcher_controller.rs`）は溜まった `FsEvent` をドレインし、種別ごとに `ListDiff` へ
+変換してリストモデル（一覧の唯一の保持先, #625）と `roles_updater` に適用する:
 
 | FsEvent | 処理 |
 | --- | --- |
@@ -103,12 +181,17 @@ UI スレッド（main_window/app_messages.rs）
 | `Renamed { old, new }` | `ListDiff::Rename` |
 | `Overflow` | 情報欠落のためフォルダーをフル再列挙してフォールバック |
 
-新規に可視となったアイテムにはアイコン解決ジョブを投入する。列挙ジョブが進行中（in-flight）の場合は
-適用を保留し、列挙結果と競合しないようにする。
+新規に可視となったアイテムにはロール（アイコン等）解決ジョブを投入する。stat 失敗や監視先とアクティブタブの
+不一致もフル再列挙へフォールバックする。フォールバック時、フォーカス中アイテムがそのバッチでリネームされて
+いれば新名を渡して選択を追従させる（#546）。
+
+列挙ジョブが進行中（in-flight）の場合は、イベントを**ドレインせず監視バッファに残したまま**適用を見送る
+（#533）。ストリーミング中のモデルは未ソートで、ソート済みを前提とする差分適用が不変条件を破るため。列挙完了時
+（`handle_list_dir_complete`）に本関数が再度呼ばれ、保留分が取りこぼしなく反映される。
 
 ---
 
-## 4. 関連ドキュメント
+## 5. 関連ドキュメント
 
-- [非同期メッセージフロー](async_message_flow.md) — `WM_APP_*` メッセージとメインウィンドウの連携
+- [非同期メッセージフロー](async_message_flow.md) — `AppMessage` の集約と単一ディスパッチ（#685）
 - [ファイル操作ジョブ](file_operation_jobs.md)
