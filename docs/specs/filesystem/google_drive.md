@@ -12,13 +12,28 @@ NextFiler における Google Drive ファイルシステムへのアクセス�
 
 ### 1.1 ドメインモデル
 
+Google Drive は簡易 REST 三種（Dropbox / Box / Google Drive）の共通基盤
+`RestCloudFileSystem<P>` に載っており、`GoogleDriveFileSystem` は**型エイリアス**である
+（`google_drive_filesystem.rs`）:
+
+```rust
+pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
+```
+
 `src/infrastructure/google_drive_filesystem.rs` および `google_drive_filesystem/` 配下に定義される主要型:
 
-| 型 | 用途 |
-| --- | --- |
-| `GoogleDriveFileSystem` | `FileSystem` / `WritableFileSystem` トレイトの実装本体。`auth_service` / `reqwest::Client` / `base_url` を保持 |
-| `GoogleDriveWriter` | アップロードの `Write` 実装（Simple media / 再開可能セッションを内包） |
-| `DriveStreamingReader` | ダウンロードのストリーミング `Read` 実装 |
+| 型 | 所在 | 用途 |
+| --- | --- | --- |
+| `RestCloudFileSystem<P>` | `rest_cloud_filesystem.rs` | `FileSystem` / `WritableFileSystem` トレイトの実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url` と provider を保持し、全ページ収集ループ・件数ベースの cancel/progress ループ・トレイトブリッジを担う |
+| `GoogleDriveProvider` | `google_drive_filesystem/provider.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Google Drive 固有ポリシー（フラット id・複製先導出・進捗表示名・`TimestampSupport::ModifiedOnly` など）のみを持つ |
+| `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
+| `GoogleDriveWriter` | `google_drive_filesystem/writer.rs` | アップロードの `Write` 実装（Simple media / 再開可能セッションを内包）。モジュール内の非公開型で、`open_write()` が `Box<dyn Write + Send>` として返す |
+
+`CloudProvider` トレイトに切り出されている provider 固有点は `list_page` / `get_metadata` /
+`create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` /
+`update_modified_time` の単位操作と、`open_read` / `open_write` の橋渡し、および
+`progress_name` / `duplicate_parent` / `requires_create_before_write` / `resolve_existing`
+などのポリシー hook である。
 
 REST API レスポンスのデシリアライズに使用する内部 serde 型（`google_drive_filesystem/models.rs`）:
 
@@ -32,7 +47,10 @@ REST API レスポンスのデシリアライズに使用する内部 serde 型�
 
 ### 1.2 ベース URL
 
-既定値は `https://www.googleapis.com/drive/v3`。テスト時は `with_base_url()` で差し替え可能。
+既定値は `https://www.googleapis.com/drive/v3`（`google_drive_filesystem/provider.rs` の `BASE_URL`）。
+`GoogleDriveProvider::base_url()` が返した値を共通基盤側が `base_url` フィールドに保持し、各操作へ
+`CloudHttp { client, base_url, token }` として引き回す。テスト時は `with_base_url()`
+（`#[cfg(test)]`）でモックサーバー URL に差し替える。
 
 ---
 
@@ -201,7 +219,9 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 
 ## 5. ファイル操作
 
-`GoogleDriveFileSystem` は `FileSystem` / `WritableFileSystem` トレイトを実装する。
+`GoogleDriveFileSystem`（= `RestCloudFileSystem<GoogleDriveProvider>`）は `FileSystem` /
+`WritableFileSystem` トレイトを実装する。トレイトメソッドの本体は共通基盤側にあり、下表の
+各 API 呼び出しは `GoogleDriveProvider` の単位操作として実装される。
 
 ### 5.1 実装状況
 
@@ -230,8 +250,11 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 
 ### 5.3 ダウンロード（`open_read`）
 
+`GoogleDriveProvider::open_read()` は共通プリミティブ `spawn_streaming_download()`
+（`cloud_primitives.rs`）へリクエストと Drive 固有のレスポンス検証を渡すだけの薄い橋渡しである:
+
 1. `GET /files/{id}?alt=media` をバックグラウンドスレッドの専用 Tokio ランタイムで実行
-2. `response.chunk()` で逐次受信し、`sync_channel`（バッファ 4）経由で `DriveStreamingReader` に送信
+2. `response.chunk()` で逐次受信し、`sync_channel`（バッファ 4）経由で `CloudStreamingReader` に送信
 3. 呼び出し元は `Read::read()` で消費し、実ネットワーク速度に律速される
 
 ### 5.4 アップロード（`open_write`）

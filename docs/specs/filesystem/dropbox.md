@@ -14,13 +14,21 @@ NextFiler における Dropbox ファイルシステムへのアクセス機能�
 
 ### 1.1 ドメインモデル
 
+Dropbox は簡易 REST 三種（Dropbox / Box / Google Drive）の共通基盤 `RestCloudFileSystem<P>`
+に載っており、`DropboxFileSystem` は**型エイリアス**である（`dropbox_filesystem.rs`）:
+
+```rust
+pub type DropboxFileSystem = RestCloudFileSystem<DropboxProvider>;
+```
+
 `src/infrastructure/dropbox_filesystem.rs` および `dropbox_filesystem/` 配下に定義される主要型:
 
-| 型 | 用途 |
-| --- | --- |
-| `DropboxFileSystem` | `FileSystem` / `WritableFileSystem` の実装本体。`auth_service` / `reqwest::Client` / `api_base_url` / `content_base_url` を保持 |
-| `DropboxWriter` | Upload Session を用いた段階的アップロードの `Write` 実装（4 MB チャンク） |
-| `DropboxStreamingReader` | ダウンロードのストリーミング `Read` 実装 |
+| 型 | 所在 | 用途 |
+| --- | --- | --- |
+| `RestCloudFileSystem<P>` | `rest_cloud_filesystem.rs` | `FileSystem` / `WritableFileSystem` の実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url`（= RPC 側 `API_BASE_URL`）と provider を保持し、全ページ収集ループ・件数ベースの cancel/progress ループ・トレイトブリッジを担う |
+| `DropboxProvider` | `dropbox_filesystem.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Dropbox 固有ポリシー（階層パスの複製先 `src.parent()`・`file_name()` 由来の進捗表示名・`finalize_listing` のクライアント側ソート）を持つ。コンテンツ系の追加ベース URL `content_base_url` は provider 側フィールド |
+| `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
+| `DropboxWriter` | `dropbox_filesystem/writer.rs` | Upload Session を用いた段階的アップロードの `Write` 実装（4 MB チャンク）。モジュール内の非公開型で、`open_write()` が `Box<dyn Write + Send>` として返す |
 
 レスポンスのデシリアライズに使う内部 serde 型（`dropbox_filesystem/models.rs`）:
 
@@ -33,10 +41,12 @@ NextFiler における Dropbox ファイルシステムへのアクセス機能�
 
 ### 1.2 ベース URL
 
-| 定数 | 値 | 用途 |
-| --- | --- | --- |
-| `API_BASE_URL` | `https://api.dropboxapi.com/2` | RPC 系（一覧・メタデータ・コピー・移動・削除・作成） |
-| `CONTENT_BASE_URL` | `https://content.dropboxapi.com/2` | コンテンツ系（ダウンロード・アップロード） |
+いずれも `dropbox_filesystem.rs` の `pub const`。
+
+| 定数 | 値 | 用途 | 保持先 |
+| --- | --- | --- | --- |
+| `API_BASE_URL` | `https://api.dropboxapi.com/2` | RPC 系（一覧・メタデータ・コピー・移動・削除・作成） | 共通基盤の `base_url`（`CloudProvider::base_url()` が返す） |
+| `CONTENT_BASE_URL` | `https://content.dropboxapi.com/2` | コンテンツ系（ダウンロード・アップロード） | `DropboxProvider::content_base_url` |
 
 ---
 
@@ -161,7 +171,9 @@ POST /files/list_folder
 
 ## 5. ファイル操作
 
-`DropboxFileSystem` は `FileSystem` / `WritableFileSystem` を実装する。
+`DropboxFileSystem`（= `RestCloudFileSystem<DropboxProvider>`）は `FileSystem` /
+`WritableFileSystem` を実装する。トレイトメソッドの本体は共通基盤側にあり、下表の各 API
+呼び出しは `DropboxProvider` の単位操作として実装される。
 
 ### 5.1 実装状況
 
@@ -184,8 +196,11 @@ POST /files/list_folder
 
 ### 5.2 ダウンロード（`open_read`）
 
+`DropboxProvider::open_read()` は共通プリミティブ `spawn_streaming_download()`
+（`cloud_primitives.rs`）へリクエストと Dropbox 固有のレスポンス検証を渡すだけの薄い橋渡しである:
+
 1. バックグラウンドスレッドで Tokio ランタイムを生成し `POST /files/download` を実行
-2. `response.chunk()` で逐次受信し、`sync_channel`（バッファ 4）経由で `DropboxStreamingReader` に送信
+2. `response.chunk()` で逐次受信し、`sync_channel`（バッファ 4）経由で `CloudStreamingReader` に送信
 3. 呼び出し元は `Read::read()` で消費し、実ネットワーク速度に律速
 
 ### 5.3 アップロード（`open_write`）
