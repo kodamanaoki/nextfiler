@@ -141,6 +141,10 @@ pub struct UIState {
     /// 後で転送が失敗・キャンセル・一部スキップされても切り取り元アプリには「移動完了」と
     /// 伝わったままになる。
     pub pending_paste_move: HashMap<JobId, PendingPasteMove>,
+    /// 他アプリの仮想ファイル（`CFSTR_FILEDESCRIPTORW`）の貼り付け（#874）で使った一時
+    /// ディレクトリ。実体化 → 転送の 2 段構えなので、転送ジョブの完了（成功・失敗・キャンセルの
+    /// いずれでも）を待って削除する。
+    pub pending_paste_temp: HashMap<JobId, std::path::PathBuf>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。

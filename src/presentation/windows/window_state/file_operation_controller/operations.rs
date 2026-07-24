@@ -1060,51 +1060,90 @@ impl FileOperationController {
         Some(items.into_iter().map(|(p, _)| p).collect())
     }
 
-    /// 選択ローカルファイルを Windows クリップボードへコピー / 切り取りする（#872）。
+    /// 選択項目を Windows クリップボードへコピー / 切り取りする（#872, #874）。
     ///
-    /// `cut` のとき `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与し、切り取った項目を
-    /// 薄表示にする（Explorer の `LVIS_CUT` 相当）。ソースはローカル FS 限定
-    /// （[`drag_source_local_paths`](Self::drag_source_local_paths) が保証）で、クラウド／
-    /// アーカイブ選択や選択なしのときは警告トーストを出して no-op。既存のペイン間転送
-    /// （`IDM_EDIT_COPY` / `IDM_EDIT_CUT`）とは別動作で、クリップボードにだけ載せる。
+    /// ローカル選択（[`drag_source_local_paths`](Self::drag_source_local_paths)）はシェル製
+    /// `IDataObject`（実体を持つ `CF_HDROP`）で載せ、`cut` のとき
+    /// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与して切り取った項目を薄表示にする
+    /// （Explorer の `LVIS_CUT` 相当）。
+    ///
+    /// 非ローカル選択（クラウド／アーカイブ,
+    /// [`drag_source_virtual_entries`](Self::drag_source_virtual_entries)）は遅延レンダリングの
+    /// 独自 `IDataObject`（#597 と同じ実装）で載せる（#874）。こちらは**コピーのみ**で、切り取りは
+    /// 警告トーストを出して no-op（遅延レンダリングでは貼り付けの回数も時点も確定しないため、
+    /// 元削除の契機を定義できない）。
+    ///
+    /// どちらのソースにもならない選択（疑似 FS・選択なし・列挙失敗）は警告トーストで no-op。
+    /// 既存のペイン間転送（`IDM_EDIT_COPY` / `IDM_EDIT_CUT`）とは別動作で、クリップボードにだけ載せる。
     pub fn handle_clipboard_transfer(state: &mut WindowState, cut: bool) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
 
-        let Some(paths) = Self::drag_source_local_paths(state) else {
+        if let Some(paths) = Self::drag_source_local_paths(state) {
+            // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
+            // 変わったかを覚えておき、コピー時でも再描画が要るなら描き直す。
+            let had_prev_cut = state.ui.clipboard.clear_cut();
+
+            if !clipboard::set_clipboard_paths(&paths, cut) {
+                Self::warn_clipboard_set_failed(state, had_prev_cut);
+                return;
+            }
+
+            // OleSetClipboard 成功直後にシーケンス番号を記録する（自分の投入後の値）。終了時の
+            // フラッシュ可否（`flush_if_owned`）と薄表示の解除判定の両方がこの番号を見る。
+            if cut {
+                state.ui.clipboard.mark_cut(&paths);
+                Self::invalidate_all_list_views(state);
+            } else {
+                state.ui.clipboard.mark_copy();
+                if had_prev_cut {
+                    // コピーでも、以前のカット表示は解除したので描き直す。
+                    Self::invalidate_all_list_views(state);
+                }
+            }
+            return;
+        }
+
+        if cut {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-clipboard-local-only"
+                    "toast-clipboard-cut-local-only"
+                )));
+            }
+            return;
+        }
+
+        let Some((src_fs, entries, items)) = Self::drag_source_virtual_entries(state) else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-clipboard-copy-unsupported"
                 )));
             }
             return;
         };
 
-        // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
-        // 変わったかを覚えておき、コピー時でも再描画が要るなら描き直す。
         let had_prev_cut = state.ui.clipboard.clear_cut();
-
-        if !clipboard::set_clipboard_paths(&paths, cut) {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!("toast-clipboard-failed")));
-            }
-            if had_prev_cut {
-                Self::invalidate_all_list_views(state);
-            }
+        if !clipboard::set_clipboard_virtual(src_fs.clone(), entries) {
+            Self::warn_clipboard_set_failed(state, had_prev_cut);
             return;
         }
-
-        // OleSetClipboard 成功直後にシーケンス番号を記録する（自分の投入後の値）。終了時の
-        // フラッシュ可否（`flush_if_owned`）と薄表示の解除判定の両方がこの番号を見る。
-        if cut {
-            state.ui.clipboard.mark_cut(&paths);
+        // 自インスタンス内で貼り付けたときに遅延レンダリングを経由せず既存のクロス FS 転送へ
+        // 合流できるよう、投入時点のソース（FS と top-level 項目）を記録する。
+        state.ui.clipboard.mark_virtual_copy(src_fs, items);
+        if had_prev_cut {
             Self::invalidate_all_list_views(state);
-        } else {
-            state.ui.clipboard.mark_copy();
-            if had_prev_cut {
-                // コピーでも、以前のカット表示は解除したので描き直す。
-                Self::invalidate_all_list_views(state);
-            }
+        }
+    }
+
+    /// クリップボード投入に失敗したときの警告トーストと、解除済みカット表示の描き直し（#872）。
+    fn warn_clipboard_set_failed(state: &mut WindowState, had_prev_cut: bool) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!("toast-clipboard-failed")));
+        }
+        if had_prev_cut {
+            Self::invalidate_all_list_views(state);
         }
     }
 
@@ -1185,57 +1224,50 @@ impl FileOperationController {
     /// されても切り取り元アプリには「移動完了」と伝わったままになる。データオブジェクトを
     /// `JobId` と紐付けて預け、完了通知（[`finish_paste_move`](Self::finish_paste_move)）で
     /// 成功が確定してから申告する。
+    ///
+    /// クリップボードの中身により 3 経路に分かれる（#874 で後 2 者を追加）。
+    ///
+    /// 1. **自前の仮想データ**（クラウド／アーカイブを自分で載せたもの）: 遅延レンダリングを
+    ///    経由せず、投入時に記録したソース（[`VirtualClipboardSource`]）から直接クロス FS 転送する。
+    /// 2. `CF_HDROP`: 上記のとおりローカル物理パスをソースとする従来経路。
+    /// 3. **`CFSTR_FILEDESCRIPTORW`**（Outlook 添付・他アプリの仮想ファイル）: 一時ディレクトリへ
+    ///    実体化してからローカルソースとして同じ転送経路に乗せる（
+    ///    [`paste_file_group`](Self::paste_file_group)）。
+    ///
+    /// [`VirtualClipboardSource`]: crate::presentation::itemviews::clipboard::VirtualClipboardSource
     pub fn handle_clipboard_paste(state: &mut WindowState, window: HWND) {
-        use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
 
-        let Some(paste) = clipboard::get_clipboard_transfer() else {
+        // 自前の仮想データ（#874）。アプリ側の記録とクリップボード実体のマーカーが揃うときだけ、
+        // IStream 実体化を経由しない効率経路に入る（別アプリのコピーで差し替わっていれば通常経路）。
+        if state.ui.clipboard.own_virtual_source().is_some()
+            && clipboard::clipboard_is_own_virtual()
+        {
+            Self::paste_own_virtual(state, window);
             return;
-        };
+        }
+
+        if let Some(paste) = clipboard::get_clipboard_transfer() {
+            Self::paste_hdrop(state, window, paste);
+            return;
+        }
+
+        Self::paste_file_group(state, window);
+    }
+
+    /// `CF_HDROP`（ローカル物理パス）のクリップボード貼り付け（#873）。
+    fn paste_hdrop(
+        state: &mut WindowState,
+        window: HWND,
+        paste: crate::presentation::itemviews::clipboard::ClipboardPaste,
+    ) {
+        use crate::presentation::itemviews::clipboard;
+
         let clipboard::ClipboardPaste {
             paths,
             is_move,
             data,
         } = paste;
-
-        let active_idx = state.ui.pane_manager.active_pane_index;
-        let pane = &state.ui.pane_manager.panes[active_idx];
-        // 検索結果ロケーション（#482）は実体を持たないため貼り付け先にできない
-        // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。メニュー側でも同条件で
-        // 無効化してあり（`CommandContext::has_real_dest`）、ここは最後の砦。
-        let is_search_listing = pane.get_current_path().is_search();
-        let target_dir = pane.get_current_path().fs_boundary_path();
-        let dest_fs = pane.get_current_fs();
-        let src_fs = state.services.file_system.clone();
-
-        if is_search_listing {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-clipboard-paste-failed"
-                )));
-            }
-            return;
-        }
-
-        match evaluate_drop(
-            is_move,
-            &paths,
-            &target_dir,
-            src_fs.as_ref(),
-            dest_fs.as_ref(),
-        ) {
-            DropEligibility::Eligible => {}
-            // 同じフォルダーへの貼り付けは実質何も起きない。D&D と同じく黙って諦める。
-            DropEligibility::Redundant => return,
-            _ => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::warning(crate::fl!(
-                        "toast-clipboard-paste-failed"
-                    )));
-                }
-                return;
-            }
-        }
 
         let names: Vec<String> = paths
             .iter()
@@ -1250,21 +1282,15 @@ impl FileOperationController {
         let undo_src_dir = common_parent(&paths);
         // 完了申告の判定に使うトップレベル項目数（`paths` はこの後 submit へ移動する）。
         let top_level = paths.len();
+        let src_fs = state.services.file_system.clone();
 
-        state.ui.current_op_label = Some(if is_move {
-            crate::fl!("progress-operation-move")
-        } else {
-            crate::fl!("progress-operation-copy")
-        });
-        let job_id = Self::submit_transfer(
+        let job_id = Self::submit_clipboard_paste(
             state,
+            window,
             is_move,
+            src_fs,
             paths,
             names,
-            src_fs,
-            target_dir,
-            dest_fs,
-            window,
             undo_src_dir,
         );
 
@@ -1277,6 +1303,155 @@ impl FileOperationController {
                 .insert(id, PendingPasteMove { data, top_level });
         }
         LayoutController::restore_focus(state);
+    }
+
+    /// 自前で載せた仮想データ（クラウド／アーカイブ, #874）の貼り付け。
+    ///
+    /// クリップボード上の `IDataObject` からは引かず、投入時に記録した `(FS, top-level 項目)` を
+    /// そのまま既存のクロス FS 転送へ渡す。遅延レンダリング経由（記述子 → `IStream` →
+    /// 一時ファイル → 転送）に比べて往復が減り、宛先がクラウドでもストリーム中継で完結する。
+    /// D&D の内部ドロップを `handle_internal_drop` へ合流させるのと同じ判断（#597）。
+    ///
+    /// クリップボードのコピーは常に copy（[`set_clipboard_virtual`] がカットを扱わない）なので
+    /// move 経路も完了申告も無い。
+    ///
+    /// [`set_clipboard_virtual`]: crate::presentation::itemviews::clipboard::set_clipboard_virtual
+    fn paste_own_virtual(state: &mut WindowState, window: HWND) {
+        let Some(source) = state.ui.clipboard.own_virtual_source().cloned() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = source.items.iter().map(|(p, _)| p.clone()).collect();
+        let names: Vec<String> = source.items.iter().map(|(_, n)| n.clone()).collect();
+
+        // copy なので Undo の戻し先（move 用）は不要。
+        Self::submit_clipboard_paste(state, window, false, source.fs, paths, names, None);
+        LayoutController::restore_focus(state);
+    }
+
+    /// 他アプリの仮想ファイル（`CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS`）の貼り付け（#874）。
+    ///
+    /// Outlook の添付など実体パスを持たないデータを一時ディレクトリへ実体化し、以降はローカル
+    /// ファイルの貼り付けと同じ経路（宛先がクラウドでもよい）に乗せる。一時ディレクトリは転送
+    /// ジョブの完了時に削除する（`pending_paste_temp`）。投入できなかったときはこの場で消す。
+    ///
+    /// 実体化はクリップボードのデータオブジェクトが載っていないときも呼ばれる（貼り付け可能な
+    /// 形式が何も無い場合）。そのときは `None` が返るので黙って何もしない。
+    fn paste_file_group(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::itemviews::clipboard::file_group;
+
+        if !file_group::clipboard_has_file_group() {
+            return;
+        }
+        let Some(group) = file_group::materialize_clipboard_file_group() else {
+            // 形式はあるのに引けなかった（送り手が既に居ない・媒体が非対応）。黙ると
+            // 「押したのに何も起きない」になるので明示する。
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-clipboard-paste-fetch-failed"
+                )));
+            }
+            return;
+        };
+
+        let names: Vec<String> = group
+            .paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let src_fs = state.services.file_system.clone();
+        // 実体化物のコピー。元は一時ディレクトリなので move にはせず（元削除は temp 掃除が担う）、
+        // Undo の戻し先（move 用）も持たない。
+        let job_id =
+            Self::submit_clipboard_paste(state, window, false, src_fs, group.paths, names, None);
+
+        match job_id {
+            Some(id) => {
+                state.ui.pending_paste_temp.insert(id, group.temp_dir);
+            }
+            None => {
+                // 貼り付け先が不適格などで投入できなかった。実体化物をそのまま残さない。
+                if let Err(e) = std::fs::remove_dir_all(&group.temp_dir) {
+                    log::warn!(
+                        "failed to remove paste temp dir {}: {e}",
+                        group.temp_dir.display()
+                    );
+                }
+            }
+        }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 貼り付け先（アクティブペインのカレント）を解決し、可否を判定してから転送を投入する（#873）。
+    ///
+    /// 3 経路（`CF_HDROP` / 自前の仮想データ / FileGroupDescriptor）で共通の後半部分。宛先は
+    /// 書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用のアーカイブ／
+    /// 疑似 FS は `evaluate_drop` が `DestReadOnly` で弾く）。投入できたら `JobId` を返す。
+    fn submit_clipboard_paste(
+        state: &mut WindowState,
+        window: HWND,
+        is_move: bool,
+        src_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+        undo_src_dir: Option<PathBuf>,
+    ) -> Option<crate::application::job_manager::JobId> {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let pane = &state.ui.pane_manager.panes[active_idx];
+        // 検索結果ロケーション（#482）は実体を持たないため貼り付け先にできない
+        // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。メニュー側でも同条件で
+        // 無効化してあり（`CommandContext::has_real_dest`）、ここは最後の砦。
+        let is_search_listing = pane.get_current_path().is_search();
+        let target_dir = pane.get_current_path().fs_boundary_path();
+        let dest_fs = pane.get_current_fs();
+
+        let eligible = if is_search_listing {
+            DropEligibility::DestReadOnly
+        } else {
+            evaluate_drop(
+                is_move,
+                &paths,
+                &target_dir,
+                src_fs.as_ref(),
+                dest_fs.as_ref(),
+            )
+        };
+        match eligible {
+            DropEligibility::Eligible => {}
+            // 同じフォルダーへの貼り付けは実質何も起きない。D&D と同じく黙って諦める。
+            DropEligibility::Redundant => return None,
+            _ => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!(
+                        "toast-clipboard-paste-failed"
+                    )));
+                }
+                return None;
+            }
+        }
+
+        state.ui.current_op_label = Some(if is_move {
+            crate::fl!("progress-operation-move")
+        } else {
+            crate::fl!("progress-operation-copy")
+        });
+        Self::submit_transfer(
+            state,
+            is_move,
+            paths,
+            names,
+            src_fs,
+            target_dir,
+            dest_fs,
+            window,
+            undo_src_dir,
+        )
     }
 
     /// 貼り付け（#873）で投入した move ジョブの完了処理。**全トップレベル項目の move が確認
