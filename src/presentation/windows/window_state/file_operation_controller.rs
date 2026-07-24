@@ -57,6 +57,15 @@ impl FileOperationController {
             Self::handle_error(state, window, op_type, &save_err);
         }
 
+        // クリップボード貼り付け（#873）の move 完了。転送が成功して初めて切り取り元アプリへ
+        // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセル時は申告せず、元アプリの
+        // 切り取り状態を残す（ユーザーが貼り直せる）。エントリはどちらの結末でも取り除く。
+        if let Some(data) = state.ui.pending_paste_move.remove(&job_id)
+            && result.is_ok()
+        {
+            Self::finish_paste_move(state, &data);
+        }
+
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
         // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
         // Opaque を記録し、全操作の厳密逆順を保つ。
@@ -450,6 +459,7 @@ mod tests {
             current_op_label: None,
             pending_op_labels: Default::default(),
             pending_apply_view_props: Default::default(),
+            pending_paste_move: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),

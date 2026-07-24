@@ -97,6 +97,9 @@ impl FileOperationController {
     /// `undo_src_dir` は move の Undo 戻し先（FS 境界形）。`None` は戻し先を一意に定められない
     /// ことを表し、その move は非可逆（`Opaque`）として記録される。外部ドロップ（#588）で
     /// CF_HDROP が複数の親を含む場合に `None` を渡す。copy では使われない。
+    ///
+    /// 採番された `JobId` を返す（投入できなければ `None`）。完了通知と紐付けたい呼び出し側
+    /// （クリップボード貼り付け #873 の move 申告）が使う。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_transfer(
         state: &mut WindowState,
@@ -108,7 +111,7 @@ impl FileOperationController {
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
         undo_src_dir: Option<PathBuf>,
-    ) {
+    ) -> Option<crate::application::job_manager::JobId> {
         let label = state.ui.current_op_label.take();
         let src_dir = undo_src_dir;
         let pending =
@@ -149,6 +152,7 @@ impl FileOperationController {
             StatusUiController::update_status_bar(state);
             Self::refresh_active_dialog_label(state);
         }
+        job_id
     }
 
     /// delete を投入し、Undo 基盤（#563）へ `ForwardDelete` 文脈を登録する。完了通知の
@@ -1175,6 +1179,12 @@ impl FileOperationController {
     /// 宛先は書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用の
     /// アーカイブ／疑似 FS は `evaluate_drop` が `DestReadOnly` で弾く）。ソースは `CF_HDROP`
     /// ＝ローカル物理パスに限られるため `src_fs` はローカル FS 固定。
+    ///
+    /// move の完了申告（`CFSTR_PERFORMEDDROPEFFECT`）はここでは行わない。`submit_transfer` は
+    /// 非同期ジョブをキューへ入れるだけなので、この時点で申告すると後で転送が失敗・キャンセル
+    /// されても切り取り元アプリには「移動完了」と伝わったままになる。データオブジェクトを
+    /// `JobId` と紐付けて預け、完了通知（[`finish_paste_move`](Self::finish_paste_move)）で
+    /// 成功が確定してから申告する。
     pub fn handle_clipboard_paste(state: &mut WindowState, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
@@ -1182,28 +1192,38 @@ impl FileOperationController {
         let Some(paste) = clipboard::get_clipboard_transfer() else {
             return;
         };
+        let clipboard::ClipboardPaste {
+            paths,
+            is_move,
+            data,
+        } = paste;
 
         let active_idx = state.ui.pane_manager.active_pane_index;
         let pane = &state.ui.pane_manager.panes[active_idx];
         // 検索結果ロケーション（#482）は実体を持たないため貼り付け先にできない
-        // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。
+        // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。メニュー側でも同条件で
+        // 無効化してあり（`CommandContext::has_real_dest`）、ここは最後の砦。
         let is_search_listing = pane.get_current_path().is_search();
         let target_dir = pane.get_current_path().fs_boundary_path();
         let dest_fs = pane.get_current_fs();
         let src_fs = state.services.file_system.clone();
 
-        let eligibility = if is_search_listing {
-            DropEligibility::DestReadOnly
-        } else {
-            evaluate_drop(
-                paste.is_move,
-                &paste.paths,
-                &target_dir,
-                src_fs.as_ref(),
-                dest_fs.as_ref(),
-            )
-        };
-        match eligibility {
+        if is_search_listing {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-clipboard-paste-failed"
+                )));
+            }
+            return;
+        }
+
+        match evaluate_drop(
+            is_move,
+            &paths,
+            &target_dir,
+            src_fs.as_ref(),
+            dest_fs.as_ref(),
+        ) {
             DropEligibility::Eligible => {}
             // 同じフォルダーへの貼り付けは実質何も起きない。D&D と同じく黙って諦める。
             DropEligibility::Redundant => return,
@@ -1217,8 +1237,7 @@ impl FileOperationController {
             }
         }
 
-        let names: Vec<String> = paste
-            .paths
+        let names: Vec<String> = paths
             .iter()
             .map(|p| {
                 p.file_name()
@@ -1228,17 +1247,17 @@ impl FileOperationController {
             .collect();
         // move の Undo 戻し先は元の親。複数親を含むときは一意に定まらないため `None`
         // （外部ドロップと同じ扱いで、その move は非可逆として記録される）。
-        let undo_src_dir = common_parent(&paste.paths);
+        let undo_src_dir = common_parent(&paths);
 
-        state.ui.current_op_label = Some(if paste.is_move {
+        state.ui.current_op_label = Some(if is_move {
             crate::fl!("progress-operation-move")
         } else {
             crate::fl!("progress-operation-copy")
         });
-        Self::submit_transfer(
+        let job_id = Self::submit_transfer(
             state,
-            paste.is_move,
-            paste.paths,
+            is_move,
+            paths,
             names,
             src_fs,
             target_dir,
@@ -1247,19 +1266,31 @@ impl FileOperationController {
             undo_src_dir,
         );
 
-        if paste.is_move {
-            // 「移動は削除まで含めてこちらで完了する」ことを切り取り元アプリへ伝える。元アプリは
-            // 自分では削除せず切り取り表示だけを解除する（二重削除にならない）。
-            clipboard::set_performed_drop_effect(
-                &paste.data,
-                windows::Win32::System::Ole::DROPEFFECT_MOVE,
-            );
-            // 自前の切り取り（#872）だった場合の薄表示もここで解除する（Explorer と同じ挙動）。
-            if state.ui.clipboard.clear_cut() {
-                Self::invalidate_all_list_views(state);
-            }
+        // 投入できた move だけを完了通知の対象として預ける。投入自体が失敗（`None`）した場合は
+        // 何も起きていないので、切り取り元アプリの状態も触らない。
+        if is_move && let Some(id) = job_id {
+            state.ui.pending_paste_move.insert(id, data);
         }
         LayoutController::restore_focus(state);
+    }
+
+    /// 貼り付け（#873）で投入した move ジョブの完了処理。**転送が成功したときだけ**呼ぶこと。
+    ///
+    /// `CFSTR_PERFORMEDDROPEFFECT = DROPEFFECT_MOVE` を切り取り元アプリへ書き戻し、
+    /// 「移動は元の削除まで含めて貼り付け側で完了した」と申告する。元アプリは自分では削除せず
+    /// 切り取り表示だけを解除するため、二重削除にならない。自前の切り取り（#872）だった場合の
+    /// 薄表示もここで解除する（Explorer と同じ挙動）。
+    pub(in crate::presentation::windows::window_state) fn finish_paste_move(
+        state: &mut WindowState,
+        data: &windows::Win32::System::Com::IDataObject,
+    ) {
+        crate::presentation::itemviews::clipboard::set_performed_drop_effect(
+            data,
+            windows::Win32::System::Ole::DROPEFFECT_MOVE,
+        );
+        if state.ui.clipboard.clear_cut() {
+            Self::invalidate_all_list_views(state);
+        }
     }
 
     /// 全コンテンツペインのリストビューを再描画させる（#872）。カット表示の付与 / 解除で

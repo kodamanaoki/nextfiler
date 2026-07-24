@@ -64,6 +64,10 @@ pub struct CommandContext {
     /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
     /// `WM_CLIPBOARDUPDATE` を機に文脈を取り直すことで、他アプリのコピーにも追随する。
     pub clipboard_has_files: bool,
+    /// アクティブペインのカレントが**実体のあるディレクトリ**（#873）。検索結果ロケーション
+    /// （#482）は複数の実フォルダーの寄せ集めで書き込み先になる実体を持たないが、
+    /// `SearchFileSystem::as_writable()` は base FS へ委譲するため `writable` だけでは弾けない。
+    pub has_real_dest: bool,
 }
 
 // ===== 有効条件の述語 =====
@@ -96,14 +100,15 @@ fn needs_parent(ctx: &CommandContext) -> bool {
 fn needs_items(ctx: &CommandContext) -> bool {
     ctx.has_items
 }
-/// クリップボードにファイルがあり、かつ貼り付け先（アクティブペインのカレント）が書き込み
-/// 可能なときだけ有効（クリップボードから貼り付け, #873）。
+/// クリップボードにファイルがあり、かつ貼り付け先（アクティブペインのカレント）が実体のある
+/// 書き込み可能なディレクトリのときだけ有効（クリップボードから貼り付け, #873）。
 ///
-/// 貼り付け先は座標ではなく常にアクティブペインのカレントなので、ここでの `writable` は
-/// 実際の宛先とずれない（コピー / 移動 / 削除で書き込み可否を見ない理由は
-/// [`needs_writable`] のコメントを参照）。
+/// 貼り付け先は座標ではなく常にアクティブペインのカレントなので、ここでの `writable` /
+/// `has_real_dest` は実際の宛先とずれない（コピー / 移動 / 削除で書き込み可否を見ない理由は
+/// [`needs_writable`] のコメントを参照）。`has_real_dest` まで見るのは、検索結果ロケーションが
+/// `writable == true` になりつつ実行時には必ず拒否されるため（有効なのに押すと警告、を防ぐ）。
 fn needs_paste(ctx: &CommandContext) -> bool {
-    ctx.clipboard_has_files && ctx.writable
+    ctx.clipboard_has_files && ctx.writable && ctx.has_real_dest
 }
 
 /// 全コマンドの単一ソース（3 画面の和集合）。
@@ -859,6 +864,7 @@ mod tests {
             writable: true,
             has_parent: true,
             clipboard_has_files: true,
+            has_real_dest: true,
         }
     }
 
@@ -955,6 +961,20 @@ mod tests {
         assert!(enabled(menu::IDM_DIR_NEW, &ctx));
         // 揃っていれば有効。
         assert!(enabled(menu::IDM_CLIPBOARD_PASTE, &full()));
+    }
+
+    #[test]
+    fn paste_needs_a_real_destination() {
+        // 検索結果ロケーション（#482）は base FS 由来で writable == true になるが、書き込み先の
+        // 実体を持たない。実行時は必ず拒否されるので、メニュー側でも無効にする（#873 レビュー P2）。
+        let ctx = CommandContext {
+            has_real_dest: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
+        // 実体のある宛先を要求するのは貼り付けだけ。他は影響を受けない。
+        assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+        assert!(enabled(menu::IDM_CLIPBOARD_COPY, &ctx));
     }
 
     #[test]

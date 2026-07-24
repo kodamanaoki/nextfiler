@@ -377,6 +377,9 @@ impl StatusUiController {
             // 貼り付け（#873）の可否。クリップボードを開かない軽量な形式問い合わせなので、
             // メニューを開くたび・`WM_CLIPBOARDUPDATE` のたびに取り直してよい。
             clipboard_has_files: crate::presentation::itemviews::clipboard::clipboard_has_files(),
+            // 検索結果ロケーション（#482）は書き込み可否が base FS 由来で `writable == true` に
+            // なるが、実体のある宛先を持たない。`handle_clipboard_paste` の拒否条件と揃える。
+            has_real_dest: !pane.get_current_path().is_search(),
         }
     }
 

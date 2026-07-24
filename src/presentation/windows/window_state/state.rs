@@ -122,6 +122,11 @@ pub struct UIState {
     /// このエントリを引き、UI スレッド上で config へ一括適用・保存する（config 書き込みを
     /// UI スレッド単独に保つため、走査ジョブ自身は config に触れない）。
     pub pending_apply_view_props: HashMap<JobId, ApplyViewPropsPending>,
+    /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの、取り出し元
+    /// データオブジェクト。完了通知で転送成功が確定してから `CFSTR_PERFORMEDDROPEFFECT` を
+    /// 書き戻すために保持する。投入時点で申告してしまうと、後で転送が失敗・キャンセルされても
+    /// 切り取り元アプリには「移動完了」と伝わったままになる。
+    pub pending_paste_move: HashMap<JobId, windows::Win32::System::Com::IDataObject>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。
