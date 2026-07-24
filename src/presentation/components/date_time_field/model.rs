@@ -5,6 +5,7 @@
 //! ただのフィールド束なので、境界の変換もここに置く。
 
 use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 
 /// 扱える最小の年。`SYSTEMTIME` → `FILETIME` 変換の下限に合わせる。
 const MIN_YEAR: u16 = 1601;
@@ -392,6 +393,34 @@ impl Editor {
     }
 }
 
+/// ホイールの回転量を溜め、`WHEEL_DELTA` に達したぶんだけ段数へ換算する。
+///
+/// `WM_MOUSEWHEEL` の delta は ±`WHEEL_DELTA` とは限らない。高分解能ホイールは 1 ノッチを
+/// 数回に分けて（+40 × 3 など）送り、速い回転では 1 通知に複数ノッチ（+240）が乗る。
+/// 符号だけを見て ±1 すると前者は 1 ノッチで 3 増え、後者は 2 ノッチで 1 しか増えない。
+#[derive(Debug, Default)]
+pub struct WheelAccumulator {
+    /// まだ 1 段に満たない端数。
+    remainder: i32,
+}
+
+impl WheelAccumulator {
+    /// 回転量を足し込み、増減すべき段数を返す（1 段に満たなければ 0）。
+    pub fn accumulate(&mut self, delta: i32) -> i32 {
+        let notch = WHEEL_DELTA as i32;
+        self.remainder += delta;
+        // 除算は 0 方向へ切り捨てるので、逆回転の端数もそのまま残る。
+        let steps = self.remainder / notch;
+        self.remainder -= steps * notch;
+        steps
+    }
+
+    /// 溜めた端数を捨てる（フォーカスが外れたときなど）。
+    pub fn reset(&mut self) {
+        self.remainder = 0;
+    }
+}
+
 fn field_indices(segments: &[Segment]) -> Vec<usize> {
     segments
         .iter()
@@ -617,6 +646,39 @@ mod tests {
         let p = DateTimeParts::from_system_time(st);
         assert_eq!((p.month, p.day), (2, 28));
         assert_eq!(p.hour, 23);
+    }
+
+    #[test]
+    fn wheel_accumulates_partial_notches() {
+        // 高分解能ホイール: 40 が 3 回で 1 段。
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.accumulate(40), 0);
+        assert_eq!(w.accumulate(40), 0);
+        assert_eq!(w.accumulate(40), 1);
+        assert_eq!(w.accumulate(40), 0, "端数は持ち越さず 0 から溜め直す");
+    }
+
+    #[test]
+    fn wheel_reports_every_notch_of_a_fast_spin() {
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.accumulate(240), 2);
+        assert_eq!(w.accumulate(-120), -1);
+    }
+
+    #[test]
+    fn wheel_cancels_out_when_the_direction_reverses() {
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.accumulate(80), 0);
+        assert_eq!(w.accumulate(-80), 0, "行って戻れば 1 段にならない");
+        assert_eq!(w.accumulate(120), 1);
+    }
+
+    #[test]
+    fn wheel_reset_drops_the_pending_fraction() {
+        let mut w = WheelAccumulator::default();
+        w.accumulate(80);
+        w.reset();
+        assert_eq!(w.accumulate(80), 0);
     }
 
     #[test]

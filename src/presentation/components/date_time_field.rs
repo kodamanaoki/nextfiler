@@ -139,6 +139,7 @@ impl DateTimeField {
                 WM_KILLFOCUS => {
                     state.focused = false;
                     state.editor.reset_typing();
+                    state.wheel.reset();
                     redraw(window);
                     LRESULT(0)
                 }
@@ -257,9 +258,10 @@ fn on_mouse_wheel(window: HWND, state: &mut FieldState, wparam: WPARAM) -> LRESU
     if !state.enabled {
         return LRESULT(0);
     }
-    let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-    let step = if delta > 0 { 1 } else { -1 };
-    if state.editor.step(step) {
+    let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    // delta は ±WHEEL_DELTA とは限らないので、1 段ぶん溜まってから動かす。
+    let steps = state.wheel.accumulate(delta);
+    if steps != 0 && state.editor.step(steps) {
         redraw(window);
     }
     LRESULT(0)
