@@ -21,6 +21,39 @@ fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
     }
 }
 
+/// コンテキストメニューの「パスのコピー」サブメニュー（#863）を組み立てる。
+///
+/// フルパス / 名前 / フォルダーパスの 3 項目。`icon_color` と `icon_px` は親メニューと同じ
+/// テーマ追従色・DPI スケールで、アイコンの所有権は `add_submenu` 時に親へ移る。`HMENU` の
+/// 確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
+fn copy_path_submenu(
+    icon_color: windows::Win32::Foundation::COLORREF,
+    icon_px: i32,
+) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
+    use crate::presentation::components::menu_builder::MenuBuilder;
+    use crate::presentation::glyph_icon::glyph;
+    Some(
+        MenuBuilder::new_popup()
+            .ok()?
+            .with_icon_style(icon_color, icon_px)
+            .add_icon_item(
+                menu::IDM_COPY_PATH,
+                &crate::fl!("menu-copy-path"),
+                glyph::COPY,
+            )
+            .add_icon_item(
+                menu::IDM_COPY_NAME,
+                &crate::fl!("menu-copy-name"),
+                glyph::COPY,
+            )
+            .add_icon_item(
+                menu::IDM_COPY_PARENT_PATH,
+                &crate::fl!("menu-copy-parent-path"),
+                glyph::COPY,
+            ),
+    )
+}
+
 pub struct MainWindowActions;
 
 impl MainWindowActions {
@@ -143,7 +176,7 @@ impl MainWindowActions {
                                 )
                                 .add_separator()
                         } else {
-                            builder
+                            let builder = builder
                                 .add_icon_item(
                                     menu::IDM_EDIT_COPY,
                                     &crate::fl!("menu-edit-copy"),
@@ -165,8 +198,16 @@ impl MainWindowActions {
                                     menu::IDM_CLIPBOARD_CUT,
                                     &crate::fl!("menu-clipboard-cut"),
                                     glyph::CUT,
-                                )
-                                .add_separator()
+                                );
+                            // パス文字列のコピー（#863）。3 種あるのでサブメニューにまとめ、
+                            // コンテキストメニューの縦を伸ばさない。HMENU の確保に失敗したら
+                            // 黙って省く（他の項目は通常どおり使える）。
+                            let builder = match copy_path_submenu(icon_color, icon_px) {
+                                Some(submenu) => builder
+                                    .add_submenu(submenu, &crate::fl!("menu-copy-path-submenu")),
+                                None => builder,
+                            };
+                            builder.add_separator()
                         };
                         let builder = builder
                             .add_icon_item(

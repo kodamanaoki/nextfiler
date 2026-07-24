@@ -90,19 +90,21 @@ dispatch()  特殊段 → 束縛テーブル の順
 
 ## 新しいコマンドを追加する手順
 
-例として「選択アイテムのパスをクリップボードへコピー」するコマンドを `V` キーに割り当てます。
+例として「選択アイテムのハッシュ値を表示」するコマンドを `G` キーに割り当てます。
 
 ### ステップ 1: Command ID を用意する
 
 `src/presentation/components/menu.rs` に `IDM_*` を採番します（`IDM_*` の定義はここが正典）。
-既存のメニュー/コマンドに相当するものがあれば再利用します。
+既存のメニュー/コマンドに相当するものがあれば再利用します。**採番は末尾の最大値 + 1** にしてください
+（値の重複はコンパイルでは検出されず、`command_registry` の `ids_are_unique` テストが
+レジストリ掲載コマンドについてのみ落とします）。
 
 ### ステップ 2: 仮想キーコード定数を追加する
 
 [src/presentation/keyboard/constants.rs](../../src/presentation/keyboard/constants.rs) に定数を追加します。
 
 ```rust
-pub const KEY_V: u16 = 0x56;
+pub const KEY_G: u16 = 0x47;
 ```
 
 ### ステップ 3: 束縛テーブルへ登録する
@@ -112,10 +114,16 @@ pub const KEY_V: u16 = 0x56;
 
 ```rust
 // BINDINGS へ:
-b(Chord::plain(KEY_V), Scope::List, menu::IDM_COPY_PATH),
+b(Chord::plain(KEY_G), Scope::List, menu::IDM_FILE_HASH),
 // COMMAND_CATALOG へ:
-c("copy_path", Scope::List, menu::IDM_COPY_PATH),
+c("file_hash", Scope::List, menu::IDM_FILE_HASH),
 ```
+
+既定キーを持たせない（メニュー / コマンドパレット専用にする）場合は、`BINDINGS` にも
+`COMMAND_CATALOG` にも載せません。カタログは「既定表に現れるコマンド」の一覧である
+（`catalog_entries_all_appear_in_defaults` が強制）ため、既定キーの無いコマンドは
+`config.toml` の `[keybindings]` でも割り当てられません。例:
+`IDM_BATCH_RENAME`・`IDM_COPY_PARENT_PATH`。
 
 これだけで横取り判定（`intercept_in_view`）とディスパッチ（`command_for`）の両方に反映されます。
 かつて必要だった `is_command_key` / `should_handle_in_list_view` / 用途別 `match` への個別登録は
@@ -123,7 +131,7 @@ c("copy_path", Scope::List, menu::IDM_COPY_PATH),
 
 ### ステップ 4: `CommandHandler` に実装を配線する
 
-`WM_COMMAND(IDM_COPY_PATH)` を受ける先を `src/presentation/command_handler/` の該当サブモジュールへ
+`WM_COMMAND(IDM_FILE_HASH)` を受ける先を `src/presentation/command_handler/` の該当サブモジュールへ
 追加します。実際の IO は `application/` 層が担当します。
 
 ### ステップ 5: i18n 文字列 / パレット掲載（任意）

@@ -168,6 +168,10 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_CARET), Scope::Any, menu::IDM_PIN_FOLDER),
     b(Chord::plain(KEY_Z), Scope::Any, menu::IDM_EDIT_UNDO),
     b(Chord::plain(KEY_Y), Scope::Any, menu::IDM_EDIT_REDO),
+    // パス / 名前のテキストコピー（#863）。フォルダーパス（`IDM_COPY_PARENT_PATH`）は
+    // 既定キーを持たない（英字 1 文字あたりの枠が単独と `Shift+` の 2 つしか無いため）。
+    b(Chord::plain(KEY_V), Scope::Any, menu::IDM_COPY_PATH),
+    b(Chord::shift(KEY_V), Scope::Any, menu::IDM_COPY_NAME),
     // 表示モード / Omnibar。
     b(Chord::plain(KEY_1), Scope::Any, menu::IDM_VIEW_SINGLE_PANE),
     b(Chord::plain(KEY_2), Scope::Any, menu::IDM_VIEW_DUAL_PANE),
@@ -253,6 +257,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     c("pin_folder", Scope::Any, menu::IDM_PIN_FOLDER),
     c("undo", Scope::Any, menu::IDM_EDIT_UNDO),
     c("redo", Scope::Any, menu::IDM_EDIT_REDO),
+    c("copy_path", Scope::Any, menu::IDM_COPY_PATH),
+    c("copy_name", Scope::Any, menu::IDM_COPY_NAME),
     c("view_single_pane", Scope::Any, menu::IDM_VIEW_SINGLE_PANE),
     c("view_dual_pane", Scope::Any, menu::IDM_VIEW_DUAL_PANE),
     c("view_tree", Scope::Any, menu::IDM_VIEW_TREE),
@@ -565,6 +571,35 @@ mod tests {
         for key in [VK_PRIOR.0, VK_NEXT.0] {
             assert!(!intercept_in_view(key), "key {key:#x} must pass through");
         }
+    }
+
+    #[test]
+    fn path_copy_keys_resolve_in_both_scopes() {
+        // V / Shift+V はフォーカス非依存（#863）。ツリーフォーカス時は選択ノードが対象になる。
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::plain(KEY_V), scope),
+                Some(menu::IDM_COPY_PATH)
+            );
+            // Shift 専用束縛が完全一致で先に決まり、修飾フォールバックで V へ落ちない。
+            assert_eq!(
+                command_for(Chord::shift(KEY_V), scope),
+                Some(menu::IDM_COPY_NAME)
+            );
+        }
+        // 横取り対象（リストの型入力へ流さない）。
+        assert!(intercept_in_view(KEY_V));
+    }
+
+    #[test]
+    fn parent_path_copy_has_no_default_binding() {
+        // フォルダーパスのコピーはメニュー / パレット専用（#863）。既定表に現れないことを保証する
+        // （現れたらカタログ未掲載との不整合になり catalog_covers_every_default_binding が落ちる）。
+        assert!(
+            !BINDINGS
+                .iter()
+                .any(|b| b.command == menu::IDM_COPY_PARENT_PATH)
+        );
     }
 
     #[test]

@@ -15,20 +15,28 @@
 //!
 //! 終了時は [`flush_if_owned`] で、**自分が載せたデータがまだクリップボード上にあるときだけ**
 //! `OleFlushClipboard` する（アプリ終了後も貼り付けられるようにするため）。
+//!
+//! パス文字列のテキストコピー（#863）は [`set_clipboard_text`] が担い、載せる文字列の組み立ては
+//! [`path_text`] にある。
+
+pub mod path_text;
 
 use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::Win32::System::DataExchange::{GetClipboardSequenceNumber, RegisterClipboardFormatW};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_MOVE, OleFlushClipboard, OleSetClipboard,
+    CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_MOVE, OleFlushClipboard, OleSetClipboard,
 };
 use windows::core::w;
 
@@ -94,6 +102,92 @@ fn set_preferred_drop_effect(data: &IDataObject, effect: DROPEFFECT) -> bool {
         }
     }
     ok
+}
+
+/// テキストを `CF_UNICODETEXT` としてクリップボードへ載せる（#863）。成功で `true`。
+///
+/// #872 の [`set_clipboard_paths`] が OLE 経路（`OleSetClipboard` + シェル製 `IDataObject`）なのに対し、
+/// こちらは古典 API（`OpenClipboard` → `EmptyClipboard` → `SetClipboardData`）を使う。テキストは
+/// 遅延レンダリングが要らず実体（`HGLOBAL`）をそのまま置けるので、OLE を挟む理由が無く、
+/// アプリ終了時のフラッシュ（[`flush_if_owned`]）も不要になる。
+///
+/// [`ClipboardState`] の所有記録（`own_seq`）は**更新しない**。これによりクリップボードの
+/// シーケンス番号が進んだままになり、`WM_CLIPBOARDUPDATE` で [`ClipboardState::is_superseded`] が
+/// `true` を返してカット薄表示が解除される（クリップボードの中身を実際に置き換えたのだから正しい）。
+///
+/// # Safety 前提
+///
+/// UI スレッドから呼ぶこと。`owner` はクリップボードの所有者になるウィンドウ。
+pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
+    // 確保は **クリップボードを開く前** に済ませる。`EmptyClipboard` の後で確保に失敗すると、
+    // ユーザーの以前のクリップボード内容を消しただけで何も載らない状態になるため。
+    let Some(hglobal) = alloc_utf16(text) else {
+        return false;
+    };
+
+    // 他アプリがクリップボードを開いている間は失敗するため、短時間だけ再試行する。
+    if !open_clipboard_with_retry(owner) {
+        log::warn!("OpenClipboard failed; clipboard is busy");
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        return false;
+    }
+
+    let ok = unsafe { EmptyClipboard() }.is_ok()
+        // 成功時はクリップボードが HGLOBAL の所有者になるので解放しない。
+        && match unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hglobal.0))) } {
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("SetClipboardData(CF_UNICODETEXT) failed: {:?}", e);
+                false
+            }
+        };
+    if !ok {
+        // 所有権が移っていないので自分で解放する（リーク防止）。
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+    }
+
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
+/// `text` を UTF-16 + 終端 NUL にした移動可能 `HGLOBAL` を確保する。失敗時 `None`。
+fn alloc_utf16(text: &str) -> Option<HGLOBAL> {
+    let mut utf16: Vec<u16> = text.encode_utf16().collect();
+    utf16.push(0);
+    unsafe {
+        let h = GlobalAlloc(GHND, std::mem::size_of_val(&utf16[..])).ok()?;
+        let p = GlobalLock(h) as *mut u16;
+        if p.is_null() {
+            let _ = GlobalFree(Some(h));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), p, utf16.len());
+        let _ = GlobalUnlock(h);
+        Some(h)
+    }
+}
+
+/// `OpenClipboard` を短時間だけ再試行する。他プロセスが開いている間は失敗するため。
+///
+/// 合計待ち時間は 100ms 未満に抑える（UI スレッドを止めるため）。それでも取れなければ諦める。
+fn open_clipboard_with_retry(owner: HWND) -> bool {
+    const ATTEMPTS: u32 = 5;
+    const WAIT_MS: u32 = 20;
+    for attempt in 0..ATTEMPTS {
+        if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+            return true;
+        }
+        if attempt + 1 < ATTEMPTS {
+            unsafe { windows::Win32::System::Threading::Sleep(WAIT_MS) };
+        }
+    }
+    false
 }
 
 /// `DWORD` 1 個ぶんの移動可能・ゼロ初期化 `HGLOBAL` を確保し、`value` を書き込む。失敗時 `None`。

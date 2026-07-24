@@ -214,6 +214,41 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_target,
     },
+    // パス文字列のテキストコピー（#863）。上の 2 件がファイルの実体を載せるのに対し、
+    // こちらは `CF_UNICODETEXT` に文字列だけを載せる。
+    Command {
+        id: menu::IDM_COPY_PATH,
+        name_key: "cmd-copy-path",
+        menu_key: Some("menu-copy-path"),
+        glyph: Some(glyph::COPY),
+        accel_key: Some("accel-copy-path"),
+        aliases: &["copypath", "fullpath", "path"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_COPY_NAME,
+        name_key: "cmd-copy-name",
+        menu_key: Some("menu-copy-name"),
+        glyph: Some(glyph::COPY),
+        accel_key: Some("accel-copy-name"),
+        aliases: &["copyname", "filename", "name"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_COPY_PARENT_PATH,
+        name_key: "cmd-copy-parent-path",
+        menu_key: Some("menu-copy-parent-path"),
+        glyph: Some(glyph::COPY),
+        // 既定のキー割当を持たないコマンド（#863）。英字キーは 1 文字あたり単独と `Shift+` の
+        // 2 枠しか無く（`Ctrl`+英字はインクリメンタルサーチ予約）、フルパスと名前のみで
+        // `V` / `Shift+V` を使い切るため、こちらはメニュー / パレット専用にする。
+        accel_key: None,
+        aliases: &["copyparentpath", "copyfolderpath", "folderpath", "dirpath"],
+        in_palette: true,
+        enabled: needs_target,
+    },
     Command {
         id: menu::IDM_EDIT_SELECT_ALL,
         name_key: "cmd-edit-select-all",

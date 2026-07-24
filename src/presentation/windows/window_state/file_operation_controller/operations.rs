@@ -5,6 +5,7 @@ use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_tr
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
+use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, SelectedEntry};
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
@@ -1100,6 +1101,67 @@ impl FileOperationController {
                 // コピーでも、以前のカット表示は解除したので描き直す。
                 Self::invalidate_all_list_views(state);
             }
+        }
+    }
+
+    /// 選択項目のパス / 名前をテキストとしてクリップボードへコピーする（#863）。
+    ///
+    /// ファイルの実体を載せる [`handle_clipboard_transfer`](Self::handle_clipboard_transfer) と違い
+    /// `CF_UNICODETEXT` に文字列だけを載せるため、ローカル FS 限定の制約は無い。クラウド / アーカイブ
+    /// など仮想パスの表現は [`path_text`] が FS ごとに決める（ブラウザで開ける URL か、NextFiler の
+    /// アドレスバーへ貼り戻せる正規 URL か）。
+    ///
+    /// [`path_text`]: crate::presentation::itemviews::clipboard::path_text
+    pub fn handle_copy_path_text(state: &mut WindowState, window: HWND, kind: PathTextKind) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::itemviews::clipboard;
+
+        let entries = Self::selected_path_entries(state);
+        // 選択が無い、または対象がすべてルート（親が無い）で 1 行も作れない場合は何もしない。
+        let Some(copied) = clipboard::path_text::build_text(&entries, kind) else {
+            return;
+        };
+
+        if !clipboard::set_clipboard_text(window, &copied.text) {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!("toast-clipboard-failed")));
+            }
+            return;
+        }
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::success(crate::fl!(
+                "toast-path-copied",
+                count = copied.count
+            )));
+        }
+    }
+
+    /// クリップボードへのパステキスト化（#863）に必要な選択エントリを集める。
+    ///
+    /// [`get_selected_items`](Self::get_selected_items) と同じ対象規則（フォーカスがツリーなら
+    /// 選択ノード、リストならチェック集合／フォーカス行）だが、`is_dir` を併せて返す。Box の
+    /// Web URL がファイルとフォルダーで別経路（`/file/{id}` と `/folder/{id}`）なため必要になる。
+    /// ツリーのノードは常にフォルダー。
+    fn selected_path_entries(state: &WindowState) -> Vec<SelectedEntry> {
+        match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => Self::get_selected_items(state)
+                .into_iter()
+                .map(|(path, name)| SelectedEntry {
+                    path: VirtualPath::from_string(&path.to_string_lossy()),
+                    name,
+                    is_dir: true,
+                })
+                .collect(),
+            FocusedPane::ListView => state.ui.pane_manager.panes
+                [state.ui.pane_manager.active_pane_index]
+                .get_selected_file_items()
+                .into_iter()
+                .map(|item| SelectedEntry {
+                    path: VirtualPath::from_string(&item.path.to_string_lossy()),
+                    name: item.name,
+                    is_dir: item.file_type.is_dir(),
+                })
+                .collect(),
         }
     }
 
