@@ -21,22 +21,35 @@ impl ItemListView {
 
     /// ハイライト選択の要約（件数 / ファイルのみのサイズ合計 / ファイルを含むか, #680）。
     ///
-    /// ステータスバーが選択変更のたびに呼ぶ経路のため、`item_at` の複製も
-    /// `selected_indices` の `Vec` 確保もせず、モデル上の参照だけで畳み込む。走査量は
-    /// 選択件数ぶんで、一覧の総件数には依存しない。
+    /// ステータスバーが選択変更のたびに呼ぶ経路のため、次の 2 段で総件数にも選択件数にも
+    /// 引きずられないようにしている:
+    ///
+    /// - 集計そのものは `item_at` の複製も `selected_indices` の `Vec` 確保もせず、モデル上の
+    ///   参照だけで畳み込む（走査量は選択件数ぶんで、一覧の総件数には依存しない）。
+    /// - さらに選択集合の `epoch` をキーにキャッシュする。`ILVN_COMMAND_TARGET_CHANGED` は
+    ///   フォーカスが動くだけでも発火するため、10 万件を全選択したまま Ctrl+矢印で focus だけを
+    ///   動かすようなケースでは、キャッシュに当たって再集計自体が起きない。
     pub fn selection_summary(&self) -> SelectionSummary {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return SelectionSummary::default();
         };
+        let epoch = state.selection.epoch();
+        if let Some((cached_epoch, cached)) = state.selection_summary_cache
+            && cached_epoch == epoch
+        {
+            return cached;
+        }
         let Some(model) = state.model.as_deref() else {
             return SelectionSummary::default();
         };
-        summarize_selection(
+        let summary = summarize_selection(
             state
                 .selection
                 .selected_iter()
                 .filter_map(|i| model.item_at(i)),
-        )
+        );
+        state.selection_summary_cache = Some((epoch, summary));
+        summary
     }
 
     /// ハイライト選択されている先頭インデックス。ネイティブ ListView の

@@ -493,6 +493,14 @@ struct ViewState {
     hover: HoverState,
     /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
     last_command_target: CommandTargetSummary,
+    /// ステータスバー向け選択サマリのキャッシュ `(集計時の選択 epoch, 結果)`（#680）。
+    ///
+    /// `ILVN_COMMAND_TARGET_CHANGED` はフォーカスが動くだけでも発火するため、選択集合が
+    /// 変わっていない通知で選択件数ぶんの再集計をやり直さないよう、
+    /// [`SelectionManager::epoch`](crate::presentation::itemviews::selection_manager::SelectionManager::epoch)
+    /// をキーに保持する。一覧の差し替え・差分適用・フィルタ・並べ替えも選択集合への書き込みを
+    /// 伴うため epoch が進み、内容が変わったときは自然に無効化される。
+    selection_summary_cache: Option<(u64, crate::presentation::utils::SelectionSummary)>,
     /// 列幅上書き・列リサイズの進行状態（#834）。
     columns: ColumnState,
 }
@@ -843,6 +851,7 @@ impl ItemListView {
             filter_sel_backup: None,
             hover: HoverState::default(),
             last_command_target: CommandTargetSummary::default(),
+            selection_summary_cache: None,
             columns: ColumnState::default(),
         });
 

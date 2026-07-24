@@ -24,16 +24,43 @@ pub struct SelectionManager {
     current: Option<usize>,
     /// Shift 範囲選択の起点。クリック・Ctrl クリック・修飾なし矢印で更新される。
     anchor: Option<usize>,
-    /// ハイライト選択集合。
-    selected: BTreeSet<usize>,
+    /// ハイライト選択集合。**直接触らず [`Self::sel`] / [`Self::sel_mut`] を通すこと**
+    /// （書き込み経路を 1 本にして `epoch` の進め忘れを防ぐため, #680）。
+    selected_set: BTreeSet<usize>,
     /// チェック集合（ファイル操作の対象）。
     checked: BTreeSet<usize>,
+    /// ハイライト選択集合が変わるたびに進むカウンタ（#680）。
+    ///
+    /// ステータスバーの選択サマリ（合計サイズ）は集計が選択件数に比例するため、フォーカスが
+    /// 動いただけの再計算を避けたい。消費側はこの値をキーにキャッシュし、変わったときだけ
+    /// 集計し直す。一覧の差し替え・差分適用・フィルタ・並べ替えもすべて `set_count` /
+    /// `remap`（＝選択集合への書き込み）を通るため、モデル内容が変わったケースもここで捉えられる。
+    epoch: u64,
 }
 
 impl SelectionManager {
     /// 空の状態を作る。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// ハイライト選択集合の読み取り。
+    fn sel(&self) -> &BTreeSet<usize> {
+        &self.selected_set
+    }
+
+    /// ハイライト選択集合の書き込み。触れた時点で [`Self::epoch`] を進める。
+    ///
+    /// 実際に中身が変わったかは見ずに常に進める（保守的側に倒す）。取りこぼすと選択サマリが
+    /// 古い値のまま残るが、余分に進めても再集計が 1 回増えるだけで正しさは損なわれない。
+    fn sel_mut(&mut self) -> &mut BTreeSet<usize> {
+        self.epoch = self.epoch.wrapping_add(1);
+        &mut self.selected_set
+    }
+
+    /// ハイライト選択集合の版数（#680）。値が同じなら選択集合は変わっていない。
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// アイテム総数を設定する。範囲外になった状態は破棄する。
@@ -44,7 +71,7 @@ impl SelectionManager {
         self.count = count;
         self.current = self.current.filter(|&i| i < count);
         self.anchor = self.anchor.filter(|&i| i < count);
-        self.selected.retain(|&i| i < count);
+        self.sel_mut().retain(|&i| i < count);
         self.checked.retain(|&i| i < count);
     }
 
@@ -61,7 +88,7 @@ impl SelectionManager {
         anchor: Option<usize>,
     ) {
         self.count = count;
-        self.selected = selected.into_iter().filter(|&i| i < count).collect();
+        *self.sel_mut() = selected.into_iter().filter(|&i| i < count).collect();
         self.checked = checked.into_iter().filter(|&i| i < count).collect();
         self.current = current.filter(|&i| i < count);
         self.anchor = anchor.filter(|&i| i < count);
@@ -76,7 +103,7 @@ impl SelectionManager {
     pub fn reset(&mut self) {
         self.current = None;
         self.anchor = None;
-        self.selected.clear();
+        self.sel_mut().clear();
         self.checked.clear();
     }
 
@@ -98,12 +125,12 @@ impl SelectionManager {
 
     /// `index` がハイライト選択されているか。
     pub fn is_selected(&self, index: usize) -> bool {
-        self.selected.contains(&index)
+        self.sel().contains(&index)
     }
 
     /// ハイライト選択されているインデックス（昇順）。
     pub fn selected_indices(&self) -> Vec<usize> {
-        self.selected.iter().copied().collect()
+        self.sel().iter().copied().collect()
     }
 
     /// ハイライト選択インデックスを昇順で走査する（`Vec` を確保しない, #680）。
@@ -112,12 +139,12 @@ impl SelectionManager {
     /// 全選択した状態では [`Self::selected_indices`] の `Vec` 確保だけで無視できない。
     /// 集計のように結果を持ち回らない用途はこちらを使う。
     pub fn selected_iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.selected.iter().copied()
+        self.sel().iter().copied()
     }
 
     /// ハイライト選択されている件数（`BTreeSet::len` で O(1)）。要約の差分検知に使う。
     pub fn selected_count(&self) -> usize {
-        self.selected.len()
+        self.sel().len()
     }
 
     /// 修飾なしクリック相当: `index` 単独を選択し、フォーカスとアンカーを `index` に置く。
@@ -125,8 +152,8 @@ impl SelectionManager {
         if !self.in_range(index) {
             return;
         }
-        self.selected.clear();
-        self.selected.insert(index);
+        self.sel_mut().clear();
+        self.sel_mut().insert(index);
         self.current = Some(index);
         self.anchor = Some(index);
     }
@@ -136,8 +163,8 @@ impl SelectionManager {
         if !self.in_range(index) {
             return;
         }
-        if !self.selected.remove(&index) {
-            self.selected.insert(index);
+        if !self.sel_mut().remove(&index) {
+            self.sel_mut().insert(index);
         }
         self.current = Some(index);
         self.anchor = Some(index);
@@ -152,14 +179,14 @@ impl SelectionManager {
             return;
         }
         let anchor = self.anchor.unwrap_or(index);
-        self.selected.clear();
+        self.sel_mut().clear();
         let (lo, hi) = if anchor <= index {
             (anchor, index)
         } else {
             (index, anchor)
         };
         for i in lo..=hi {
-            self.selected.insert(i);
+            self.sel_mut().insert(i);
         }
         self.anchor = Some(anchor);
         self.current = Some(index);
@@ -188,7 +215,7 @@ impl SelectionManager {
 
     /// ハイライト選択とフォーカス・アンカーをすべて解除する（チェックは保持）。
     pub fn clear_selection(&mut self) {
-        self.selected.clear();
+        self.sel_mut().clear();
         self.current = None;
         self.anchor = None;
     }
@@ -198,7 +225,7 @@ impl SelectionManager {
     /// `index` がフォーカス行・アンカーなら併せて解除する。ネイティブ ListView の
     /// `remove_selection_and_focus`（`LVIS_SELECTED | LVIS_FOCUSED` を 1 行ぶん落とす）相当。
     pub fn deselect(&mut self, index: usize) {
-        self.selected.remove(&index);
+        self.sel_mut().remove(&index);
         if self.current == Some(index) {
             self.current = None;
         }
@@ -402,5 +429,78 @@ mod tests {
         assert!(!m.is_checked(7));
         // current(=8) は範囲外なので消える。
         assert_eq!(m.current(), None);
+    }
+
+    // ─── 選択 epoch（#680 ステータスバーの選択サマリのキャッシュキー） ─────────────
+    //
+    // 消費側（`ItemListView::selection_summary`）は epoch が同じ間キャッシュを返す。
+    // 「選択集合が変わったのに epoch が据え置き」は表示が古いまま残る不整合になるため、
+    // 変化する側／しない側の双方をここで固定する。
+
+    #[test]
+    fn epoch_advances_when_the_selection_changes() {
+        let mut m = SelectionManager::new();
+        m.set_count(10);
+
+        let mut prev = m.epoch();
+        let mut assert_advanced = |m: &SelectionManager, what: &str| {
+            assert_ne!(m.epoch(), prev, "epoch must advance on {what}");
+            prev = m.epoch();
+        };
+
+        m.select_single(1);
+        assert_advanced(&m, "select_single");
+        m.toggle_select(2);
+        assert_advanced(&m, "toggle_select");
+        m.select_range_to(5);
+        assert_advanced(&m, "select_range_to");
+        m.deselect(5);
+        assert_advanced(&m, "deselect");
+        m.clear_selection();
+        assert_advanced(&m, "clear_selection");
+        m.remap(10, [1, 2], [], Some(1), Some(1));
+        assert_advanced(&m, "remap");
+        m.set_count(3);
+        assert_advanced(&m, "set_count");
+        m.reset();
+        assert_advanced(&m, "reset");
+    }
+
+    /// フォーカスだけの移動では epoch を進めない。ここが進むと、選択が変わっていない通知
+    /// （`ILVN_COMMAND_TARGET_CHANGED` は focus 変化でも飛ぶ）のたびに選択件数ぶんの再集計が
+    /// 走り、#680 のキャッシュが意味を失う。
+    #[test]
+    fn epoch_is_stable_for_focus_only_moves() {
+        let mut m = SelectionManager::new();
+        m.set_count(10);
+        m.select_single(1);
+
+        let before = m.epoch();
+        m.set_focus(4);
+        assert_eq!(m.current(), Some(4), "focus moved");
+        assert_eq!(m.selected_indices(), vec![1], "the selection is untouched");
+        assert_eq!(
+            m.epoch(),
+            before,
+            "a focus-only move must not invalidate the selection summary"
+        );
+    }
+
+    /// チェック集合だけの操作でも epoch は進めない（ハイライト選択は変わらないため）。
+    /// Space のチェック切替は通知を飛ばすが、選択サマリは据え置きでよい。
+    #[test]
+    fn epoch_is_stable_for_check_only_changes() {
+        let mut m = SelectionManager::new();
+        m.set_count(10);
+        m.select_single(1);
+
+        let before = m.epoch();
+        m.set_checked(3, true);
+        m.toggle_check(4);
+        assert_eq!(
+            m.epoch(),
+            before,
+            "the check set is independent of the highlight selection"
+        );
     }
 }
