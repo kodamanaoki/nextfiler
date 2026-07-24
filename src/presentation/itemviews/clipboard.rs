@@ -49,7 +49,11 @@ use windows::Win32::System::Ole::{
 use windows::core::{PCWSTR, w};
 
 use crate::application::item_model::{ItemRoles, RowDecorator};
-use crate::domain::FileItem;
+use crate::domain::{FileItem, FileSystem};
+
+use super::virtual_data_object::{
+    VirtualEntry, is_own_virtual_source, make_virtual_clipboard_data_object,
+};
 
 /// 選択ローカルパス群をシェル製 `IDataObject` にしてクリップボードへ載せる。`cut` のとき
 /// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与する。成功で `true`、失敗で `false`。
@@ -74,6 +78,27 @@ pub fn set_clipboard_paths(paths: &[PathBuf], cut: bool) -> bool {
     }
     // OleSetClipboard はデータオブジェクトへの参照を内部保持するため、投入後にこの `data` を
     // 手放してもクリップボード内容は生き続ける（カット表示の追跡はシーケンス番号で行う）。
+    unsafe { OleSetClipboard(&data) }.is_ok()
+}
+
+/// 非ローカル（クラウド／アーカイブ）の選択エントリを遅延レンダリングの `IDataObject`
+/// （#597 と同じ実装）でクリップボードへ載せる（#874）。成功で `true`。
+///
+/// 実体は載せず、貼り付け側が `CFSTR_FILECONTENTS` を要求した時点で `open_read` が走る。
+/// つまり**このデータはアプリが生きている間だけ有効**で、終了時の扱いは [`flush_if_owned`] が
+/// 決める（仮想データは flush しない）。
+///
+/// カット（move）は扱わない。[`make_virtual_clipboard_data_object`] のとおり効果はコピー固定で、
+/// 呼び出し側（`handle_clipboard_transfer`）が非ローカルのカットを先に弾く。
+///
+/// # Safety 前提
+///
+/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleSetClipboard` は STA COM を要求する）。
+pub fn set_clipboard_virtual(fs: Arc<dyn FileSystem>, entries: Vec<VirtualEntry>) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let data = make_virtual_clipboard_data_object(fs, entries);
     unsafe { OleSetClipboard(&data) }.is_ok()
 }
 
@@ -328,6 +353,25 @@ pub struct ClipboardState {
     paths: Arc<Mutex<HashSet<PathBuf>>>,
     /// 自前の最後の `OleSetClipboard` 直後のシーケンス番号。まだ載せていなければ `None`。
     own_seq: Option<u32>,
+    /// 直近の投入が仮想データ（#874）だったときの元ソース。ローカル投入では `None`。
+    /// 有効なのは `own_seq` が現在値と一致する間だけで、参照は
+    /// [`own_virtual_source`](Self::own_virtual_source) を通す。
+    virtual_source: Option<VirtualClipboardSource>,
+}
+
+/// 自前でクリップボードへ載せた仮想データ（#874）の元ソース。
+///
+/// 自インスタンス内での貼り付けを、遅延レンダリング（`IStream` 経由の実体化）ではなく既存の
+/// クロス FS 転送ジョブへ合流させるために持つ。D&D 側で内部ドロップを `handle_internal_drop` へ
+/// 合流させるのと同じ意図だが、あちらがソースを「アクティブペインの選択」で復元できるのに対し、
+/// クリップボードはコピーから貼り付けまでの間に選択もペインも変わるため、投入時点の値を記録する。
+#[derive(Clone)]
+pub struct VirtualClipboardSource {
+    /// コピー元の FS。
+    pub fs: Arc<dyn FileSystem>,
+    /// top-level の（パス, 表示名）。フラット ID の FS（Google Drive）では名前をパスから
+    /// 復元できないため、選択時点の表示名を併せて持つ（#467 と同じ理由）。
+    pub items: Vec<(PathBuf, String)>,
 }
 
 impl ClipboardState {
@@ -350,6 +394,7 @@ impl ClipboardState {
     /// 自前のコピー投入を記録する（薄表示はしない）。`OleSetClipboard` 成功の**直後**に呼ぶこと。
     pub fn mark_copy(&mut self) {
         self.own_seq = Some(unsafe { GetClipboardSequenceNumber() });
+        self.virtual_source = None;
     }
 
     /// 切り取り集合を `paths` に設定し、投入を記録する。`OleSetClipboard` 成功の**直後**に呼ぶこと
@@ -361,6 +406,25 @@ impl ClipboardState {
             set.extend(paths.iter().cloned());
         }
         self.own_seq = Some(unsafe { GetClipboardSequenceNumber() });
+        self.virtual_source = None;
+    }
+
+    /// 仮想データ（クラウド／アーカイブ, #874）のコピー投入を記録する。`OleSetClipboard` 成功の
+    /// **直後**に呼ぶこと。カットは無いので薄表示は扱わない。
+    pub fn mark_virtual_copy(&mut self, fs: Arc<dyn FileSystem>, items: Vec<(PathBuf, String)>) {
+        self.own_seq = Some(unsafe { GetClipboardSequenceNumber() });
+        self.virtual_source = Some(VirtualClipboardSource { fs, items });
+    }
+
+    /// 自分が載せた仮想データがまだクリップボード上にあるときだけ、その元ソースを返す（#874）。
+    ///
+    /// 別アプリのコピーで差し替わっていれば `None`。呼び出し側（貼り付け）はさらに
+    /// [`clipboard_is_own_virtual`] でクリップボード実体側のマーカーも確かめる。
+    pub fn own_virtual_source(&self) -> Option<&VirtualClipboardSource> {
+        if !self.owns_clipboard() {
+            return None;
+        }
+        self.virtual_source.as_ref()
     }
 
     /// カット薄表示だけを解除する（集合を空にする）。表示状態が変わったら `true`。
@@ -400,12 +464,36 @@ impl ClipboardState {
 /// 何もしない」API ではなく、現在のクリップボード上のデータオブジェクトをレンダリングしてポインタを
 /// 解放する。無条件に呼ぶと、ユーザーが他アプリでコピーしてから NextFiler を閉じた場合に、その
 /// **別アプリの遅延データまで** こちらが flush してしまう。そのため所有判定を必ず挟む。
+///
+/// 載せたのが仮想データ（クラウド／アーカイブ, #874）のときは **flush しない**。flush は載っている
+/// 記述子すべての本体を実体化する動作なので、選択次第では終了時にクラウドからの全ダウンロード
+/// （＝アプリが終わらない・通信量が発生する）を招く。この場合はアプリの終了とともにクリップボード
+/// 上のデータが無効になり、以後の貼り付けは失敗する（遅延レンダリングの性質どおりの挙動）。
 pub fn flush_if_owned(state: &ClipboardState) {
     if !state.owns_clipboard() {
         return;
     }
+    if state.own_virtual_source().is_some() {
+        log::debug!("skipping OleFlushClipboard: clipboard holds virtual (lazy) data");
+        return;
+    }
     if let Err(e) = unsafe { OleFlushClipboard() } {
         log::warn!("OleFlushClipboard failed on shutdown: {:?}", e);
+    }
+}
+
+/// クリップボード上のデータが「このプロセス自身が載せた仮想データ」か（#874）。
+///
+/// [`ClipboardState::own_virtual_source`] がアプリ側の記録なのに対し、こちらはクリップボード実体を
+/// 見る。両方を満たすときだけ内部貼り付けの効率経路（記録済みソースからのクロス FS 転送）へ入る。
+///
+/// # Safety 前提
+///
+/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleGetClipboard` は STA COM を要求する）。
+pub fn clipboard_is_own_virtual() -> bool {
+    match unsafe { OleGetClipboard() } {
+        Ok(data) => is_own_virtual_source(&data),
+        Err(_) => false,
     }
 }
 

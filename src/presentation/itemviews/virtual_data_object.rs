@@ -14,6 +14,13 @@
 //! 行わせ、`DoDragDrop` を即座に返して UI スレッドを固めない。`windows` の `#[implement]` は既定で
 //! アジャイル（フリースレッドマーシャラ）のため、クロスプロセスの `IStream::Read` は OS の RPC
 //! ワーカースレッド上で実行され、UI スレッドを巻き込まない。
+//!
+//! 同じデータオブジェクトをクリップボードへも載せる（#874,
+//! [`make_virtual_clipboard_data_object`]）。D&D との違いは 2 点で、(1) 効果の伝え方が
+//! `DoDragDrop` の `dwOKEffects` ではなく `CFSTR_PREFERREDDROPEFFECT`（貼り付け側が読む形式）に
+//! なるため自前で供給する、(2) move（カット）は扱わない。遅延レンダリングのまま元を消すと、
+//! 貼り付けが起きる前・複数回貼り付け・そもそも貼り付けられずに終わる、のいずれとも整合しない
+//! ため、クリップボードはコピー固定にする（`allow_move = false`, `move_sources` 空）。
 
 use crate::domain::FileSystem;
 use std::ffi::c_void;
@@ -47,16 +54,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
 
-/// 「Nextfiler 自身が起こした仮想ドラッグ」を識別する私的クリップボード形式。内部ペインへ
-/// ドロップされたとき、ドロップ先（[`super::external_drop_target`]）が遅延レンダリングではなく
-/// 効率的なクロス FS 転送（`handle_internal_drop`）へ合流できるよう、データには自プロセス ID を
-/// 載せて同一インスタンス由来かを確認する。
+/// 「Nextfiler 自身が載せた仮想データ」を識別する私的クリップボード形式。内部ペインへ
+/// ドロップ（#597）／貼り付け（#874）されたとき、受け側が遅延レンダリングではなく効率的な
+/// クロス FS 転送（`handle_internal_drop` / `submit_transfer`）へ合流できるよう、データには
+/// 自プロセス ID を載せて同一インスタンス由来かを確認する。
 const VIRTUAL_SOURCE_FORMAT: PCWSTR = w!("NextfilerVirtualSource");
 
-/// 渡された `IDataObject` が「このプロセス自身の」仮想ファイルドラッグか判定する。マーカー形式の
-/// データ（自プロセス ID）が現在のプロセス ID と一致するときだけ `true`。別アプリ／別インスタンスの
-/// 仮想ファイルドラッグでは `false`（アクティブペインをソースに誤用しないため）。
-pub fn is_own_virtual_drag(data: &IDataObject) -> bool {
+/// 渡された `IDataObject` が「このプロセス自身の」仮想ファイルのドラッグ／クリップボード投入か
+/// 判定する。マーカー形式のデータ（自プロセス ID）が現在のプロセス ID と一致するときだけ `true`。
+/// 別アプリ／別インスタンスの仮想データでは `false`（自分の選択・自分の記録をソースに誤用しない
+/// ため）。
+pub fn is_own_virtual_source(data: &IDataObject) -> bool {
     let cf = unsafe { RegisterClipboardFormatW(VIRTUAL_SOURCE_FORMAT) } as u16;
     let fmt = FORMATETC {
         cfFormat: cf,
@@ -292,8 +300,12 @@ struct VirtualFileDataObject {
     main_hwnd: isize,
     /// 書き込み可能ソースか（move 元削除が可能か）。読み取り専用アーカイブは false。
     allow_move: bool,
+    /// `CFSTR_PREFERREDDROPEFFECT` として供給する効果（#874）。クリップボード投入時のみ
+    /// `Some(DROPEFFECT_COPY)`。D&D は効果を `DoDragDrop` の `dwOKEffects` で伝えるため `None`。
+    preferred_effect: Option<u32>,
     cf_filedescriptor: u16,
     cf_filecontents: u16,
+    cf_preferred: u16,
     cf_performed: u16,
     cf_marker: u16,
     performed_effect: Arc<AtomicU32>,
@@ -313,6 +325,7 @@ impl VirtualFileDataObject {
         move_sources: Vec<(PathBuf, String)>,
         main_hwnd: HWND,
         allow_move: bool,
+        preferred_effect: Option<DROPEFFECT>,
     ) -> Self {
         let reg = |s: PCWSTR| unsafe { RegisterClipboardFormatW(s) } as u16;
         Self {
@@ -321,8 +334,10 @@ impl VirtualFileDataObject {
             move_sources,
             main_hwnd: main_hwnd.0 as isize,
             allow_move,
+            preferred_effect: preferred_effect.map(|e| e.0),
             cf_filedescriptor: reg(CFSTR_FILEDESCRIPTORW),
             cf_filecontents: reg(CFSTR_FILECONTENTS),
+            cf_preferred: reg(w!("Preferred DropEffect")),
             cf_performed: reg(w!("Performed DropEffect")),
             cf_marker: reg(VIRTUAL_SOURCE_FORMAT),
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
@@ -406,6 +421,17 @@ fn make_descriptor(entry: &VirtualEntry) -> FILEDESCRIPTORW {
     fd
 }
 
+/// `TYMED_HGLOBAL` の `FORMATETC`（`DVASPECT_CONTENT` / 全体）を作る。
+fn hglobal_format(cf: u16) -> FORMATETC {
+    FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
 /// `HGLOBAL` を保持する `STGMEDIUM`（受領側が `ReleaseStgMedium` で解放）を作る。
 fn hglobal_medium(h: HGLOBAL) -> STGMEDIUM {
     STGMEDIUM {
@@ -467,9 +493,17 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             let stream: IStream = ReadStream::new(reader, entry.size).into();
             Ok(istream_medium(stream))
         } else if f.cfFormat == self.cf_marker && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
-            // 自インスタンス識別用に自プロセス ID を載せる（内部ドロップ判定用）。
+            // 自インスタンス識別用に自プロセス ID を載せる（内部ドロップ／内部貼り付け判定用）。
             let pid = unsafe { GetCurrentProcessId() };
             let h = unsafe { alloc_hglobal(&pid.to_ne_bytes())? };
+            Ok(hglobal_medium(h))
+        } else if let Some(effect) = self.preferred_effect
+            && f.cfFormat == self.cf_preferred
+            && f.tymed & TYMED_HGLOBAL.0 as u32 != 0
+        {
+            // クリップボード（#874）の貼り付け側は `dwOKEffects` を見られないため、この形式で
+            // コピー／移動を知る。仮想データはコピー固定（`make_virtual_clipboard_data_object`）。
+            let h = unsafe { alloc_hglobal(&effect.to_ne_bytes())? };
             Ok(hglobal_medium(h))
         } else {
             Err(DV_E_FORMATETC.into())
@@ -489,7 +523,10 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         let descr = f.cfFormat == self.cf_filedescriptor && f.tymed & TYMED_HGLOBAL.0 as u32 != 0;
         let cont = f.cfFormat == self.cf_filecontents && f.tymed & TYMED_ISTREAM.0 as u32 != 0;
         let marker = f.cfFormat == self.cf_marker && f.tymed & TYMED_HGLOBAL.0 as u32 != 0;
-        if descr || cont || marker {
+        let preferred = self.preferred_effect.is_some()
+            && f.cfFormat == self.cf_preferred
+            && f.tymed & TYMED_HGLOBAL.0 as u32 != 0;
+        if descr || cont || marker || preferred {
             S_OK
         } else {
             S_FALSE
@@ -534,14 +571,10 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         if dwdirection != DATADIR_GET.0 as u32 {
             return Err(E_NOTIMPL.into());
         }
-        let fmts = [
-            FORMATETC {
-                cfFormat: self.cf_filedescriptor,
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as u32,
-            },
+        // マーカーも列挙に載せる。クリップボード経由（#874）では受け側が `GetData` を試す前に
+        // `IsClipboardFormatAvailable` で自前データかを判定でき、そちらは列挙結果に基づくため。
+        let mut fmts = vec![
+            hglobal_format(self.cf_filedescriptor),
             FORMATETC {
                 cfFormat: self.cf_filecontents,
                 ptd: std::ptr::null_mut(),
@@ -549,7 +582,11 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                 lindex: -1,
                 tymed: TYMED_ISTREAM.0 as u32,
             },
+            hglobal_format(self.cf_marker),
         ];
+        if self.preferred_effect.is_some() {
+            fmts.push(hglobal_format(self.cf_preferred));
+        }
         unsafe { SHCreateStdEnumFmtEtc(&fmts) }
     }
 
@@ -645,7 +682,8 @@ pub fn run_virtual_file_drag(
         return false;
     }
     let allow_move = fs.as_writable().is_some();
-    let obj = VirtualFileDataObject::new(fs, entries, move_sources, main_hwnd, allow_move);
+    // 効果は `dwOKEffects` で伝わるため `CFSTR_PREFERREDDROPEFFECT` は供給しない（None）。
+    let obj = VirtualFileDataObject::new(fs, entries, move_sources, main_hwnd, allow_move, None);
     let performed = obj.performed_effect.clone();
     let async_started = obj.async_started.clone();
     let data: IDataObject = obj.into();
@@ -673,6 +711,29 @@ pub fn run_virtual_file_drag(
         effect
     };
     allow_move && effective == DROPEFFECT_MOVE
+}
+
+/// 非ローカルソース（クラウド／アーカイブ）の選択エントリを、クリップボードへ載せられる
+/// `IDataObject` にする（#874）。中身は D&D（[`run_virtual_file_drag`]）と同じ遅延レンダリングで、
+/// 貼り付け側が `CFSTR_FILECONTENTS` を要求した瞬間に [`FileSystem::open_read`] が走る。
+///
+/// 効果は `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_COPY` 固定。move（カット）を扱わないのは、
+/// 遅延レンダリングでは「いつ・何回貼り付けられるか」が確定せず、元削除の契機を定義できない
+/// ため（Issue #874 の方針）。`allow_move = false` なので `EndOperation` からの元削除要求も出ない。
+pub fn make_virtual_clipboard_data_object(
+    fs: Arc<dyn FileSystem>,
+    entries: Vec<VirtualEntry>,
+) -> IDataObject {
+    VirtualFileDataObject::new(
+        fs,
+        entries,
+        // 元削除はしない（コピー固定）ため、削除対象も投函先ウィンドウも持たない。
+        Vec::new(),
+        HWND::default(),
+        false,
+        Some(DROPEFFECT_COPY),
+    )
+    .into()
 }
 
 #[cfg(test)]

@@ -1060,51 +1060,90 @@ impl FileOperationController {
         Some(items.into_iter().map(|(p, _)| p).collect())
     }
 
-    /// 選択ローカルファイルを Windows クリップボードへコピー / 切り取りする（#872）。
+    /// 選択項目を Windows クリップボードへコピー / 切り取りする（#872, #874）。
     ///
-    /// `cut` のとき `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与し、切り取った項目を
-    /// 薄表示にする（Explorer の `LVIS_CUT` 相当）。ソースはローカル FS 限定
-    /// （[`drag_source_local_paths`](Self::drag_source_local_paths) が保証）で、クラウド／
-    /// アーカイブ選択や選択なしのときは警告トーストを出して no-op。既存のペイン間転送
-    /// （`IDM_EDIT_COPY` / `IDM_EDIT_CUT`）とは別動作で、クリップボードにだけ載せる。
+    /// ローカル選択（[`drag_source_local_paths`](Self::drag_source_local_paths)）はシェル製
+    /// `IDataObject`（実体を持つ `CF_HDROP`）で載せ、`cut` のとき
+    /// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与して切り取った項目を薄表示にする
+    /// （Explorer の `LVIS_CUT` 相当）。
+    ///
+    /// 非ローカル選択（クラウド／アーカイブ,
+    /// [`drag_source_virtual_entries`](Self::drag_source_virtual_entries)）は遅延レンダリングの
+    /// 独自 `IDataObject`（#597 と同じ実装）で載せる（#874）。こちらは**コピーのみ**で、切り取りは
+    /// 警告トーストを出して no-op（遅延レンダリングでは貼り付けの回数も時点も確定しないため、
+    /// 元削除の契機を定義できない）。
+    ///
+    /// どちらのソースにもならない選択（疑似 FS・選択なし・列挙失敗）は警告トーストで no-op。
+    /// 既存のペイン間転送（`IDM_EDIT_COPY` / `IDM_EDIT_CUT`）とは別動作で、クリップボードにだけ載せる。
     pub fn handle_clipboard_transfer(state: &mut WindowState, cut: bool) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
 
-        let Some(paths) = Self::drag_source_local_paths(state) else {
+        if let Some(paths) = Self::drag_source_local_paths(state) {
+            // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
+            // 変わったかを覚えておき、コピー時でも再描画が要るなら描き直す。
+            let had_prev_cut = state.ui.clipboard.clear_cut();
+
+            if !clipboard::set_clipboard_paths(&paths, cut) {
+                Self::warn_clipboard_set_failed(state, had_prev_cut);
+                return;
+            }
+
+            // OleSetClipboard 成功直後にシーケンス番号を記録する（自分の投入後の値）。終了時の
+            // フラッシュ可否（`flush_if_owned`）と薄表示の解除判定の両方がこの番号を見る。
+            if cut {
+                state.ui.clipboard.mark_cut(&paths);
+                Self::invalidate_all_list_views(state);
+            } else {
+                state.ui.clipboard.mark_copy();
+                if had_prev_cut {
+                    // コピーでも、以前のカット表示は解除したので描き直す。
+                    Self::invalidate_all_list_views(state);
+                }
+            }
+            return;
+        }
+
+        if cut {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-clipboard-local-only"
+                    "toast-clipboard-cut-local-only"
+                )));
+            }
+            return;
+        }
+
+        let Some((src_fs, entries, items)) = Self::drag_source_virtual_entries(state) else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-clipboard-copy-unsupported"
                 )));
             }
             return;
         };
 
-        // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
-        // 変わったかを覚えておき、コピー時でも再描画が要るなら描き直す。
         let had_prev_cut = state.ui.clipboard.clear_cut();
-
-        if !clipboard::set_clipboard_paths(&paths, cut) {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!("toast-clipboard-failed")));
-            }
-            if had_prev_cut {
-                Self::invalidate_all_list_views(state);
-            }
+        if !clipboard::set_clipboard_virtual(src_fs.clone(), entries) {
+            Self::warn_clipboard_set_failed(state, had_prev_cut);
             return;
         }
-
-        // OleSetClipboard 成功直後にシーケンス番号を記録する（自分の投入後の値）。終了時の
-        // フラッシュ可否（`flush_if_owned`）と薄表示の解除判定の両方がこの番号を見る。
-        if cut {
-            state.ui.clipboard.mark_cut(&paths);
+        // 自インスタンス内で貼り付けたときに遅延レンダリングを経由せず既存のクロス FS 転送へ
+        // 合流できるよう、投入時点のソース（FS と top-level 項目）を記録する。
+        state.ui.clipboard.mark_virtual_copy(src_fs, items);
+        if had_prev_cut {
             Self::invalidate_all_list_views(state);
-        } else {
-            state.ui.clipboard.mark_copy();
-            if had_prev_cut {
-                // コピーでも、以前のカット表示は解除したので描き直す。
-                Self::invalidate_all_list_views(state);
-            }
+        }
+    }
+
+    /// クリップボード投入に失敗したときの警告トーストと、解除済みカット表示の描き直し（#872）。
+    fn warn_clipboard_set_failed(state: &mut WindowState, had_prev_cut: bool) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!("toast-clipboard-failed")));
+        }
+        if had_prev_cut {
+            Self::invalidate_all_list_views(state);
         }
     }
 

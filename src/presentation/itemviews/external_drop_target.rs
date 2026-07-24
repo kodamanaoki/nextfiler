@@ -212,7 +212,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         let data: Option<&IDataObject> = pdataobj.ok().ok();
         // 自インスタンス由来の仮想ドラッグ（#597）はソースをアクティブペインの選択に切り替える。
         let is_virtual = data
-            .map(crate::presentation::itemviews::virtual_data_object::is_own_virtual_drag)
+            .map(crate::presentation::itemviews::virtual_data_object::is_own_virtual_source)
             .unwrap_or(false);
         self.virtual_drag.set(is_virtual);
         let paths = if is_virtual {
