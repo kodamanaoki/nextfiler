@@ -27,7 +27,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{OleGetClipboard, ReleaseStgMedium};
-use windows::Win32::UI::Shell::{CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FILEDESCRIPTORW};
+use windows::Win32::UI::Shell::{
+    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FILEDESCRIPTORW,
+};
 use windows::core::HSTRING;
 
 /// クリップボードの仮想ファイル群を一時ディレクトリへ実体化した結果（#874）。
@@ -162,9 +164,13 @@ unsafe fn parse_group_descriptor(p: *const u8, size: usize) -> Option<Vec<GroupE
         let end = name_chars.iter().position(|&c| c == 0).unwrap_or(260);
         let name = String::from_utf16_lossy(&name_chars[..end]);
         let rel_path = sanitize_rel_path(&name)?;
+        // 属性は `FD_ATTRIBUTES` が立っているときだけ意味を持つ。フラグを見ずに読むと、
+        // 属性を埋めない送り手の未初期化値をディレクトリ指定と誤読し、本体のあるファイルを
+        // 空フォルダーとして作ってしまう。
+        let has_attrs = fd.dwFlags & FD_ATTRIBUTES.0 as u32 != 0;
         out.push(GroupEntry {
             rel_path,
-            is_dir: fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            is_dir: has_attrs && fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
         });
     }
     Some(out)
@@ -371,10 +377,15 @@ mod tests {
         let mut buf = Vec::with_capacity(4 + items.len() * fd_size);
         buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
         for (name, is_dir) in items {
-            let mut fd = FILEDESCRIPTORW::default();
-            if *is_dir {
-                fd.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY.0;
-            }
+            let mut fd = FILEDESCRIPTORW {
+                dwFlags: FD_ATTRIBUTES.0 as u32,
+                dwFileAttributes: if *is_dir {
+                    FILE_ATTRIBUTE_DIRECTORY.0
+                } else {
+                    0
+                },
+                ..Default::default()
+            };
             let mut chars = [0u16; 260];
             for (i, c) in name.encode_utf16().take(259).enumerate() {
                 chars[i] = c;
@@ -396,6 +407,17 @@ mod tests {
         assert!(parsed[0].is_dir);
         assert_eq!(parsed[1].rel_path, PathBuf::from("dir").join("a.txt"));
         assert!(!parsed[1].is_dir);
+    }
+
+    #[test]
+    fn directory_attribute_is_ignored_without_the_attributes_flag() {
+        // `FD_ATTRIBUTES` を立てない送り手の `dwFileAttributes` は未初期化値であり得る。
+        // それをディレクトリ指定と誤読すると、本体のあるファイルを空フォルダーとして作ってしまう。
+        let mut buf = group_bytes(&[("a.txt", true)]);
+        let flags_at = 4; // cItems の直後が dwFlags
+        buf[flags_at..flags_at + 4].copy_from_slice(&0u32.to_le_bytes());
+        let parsed = unsafe { parse_group_descriptor(buf.as_ptr(), buf.len()) }.expect("parsed");
+        assert!(!parsed[0].is_dir);
     }
 
     #[test]
