@@ -263,6 +263,7 @@ impl WindowState {
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,
+            clipboard: Default::default(),
         };
 
         let services = WindowServices {

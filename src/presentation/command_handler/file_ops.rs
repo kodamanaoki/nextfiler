@@ -33,6 +33,17 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        // クリップボード（OS）へのコピー / 切り取り（#872）。上のペイン間転送とは別動作で、
+        // シェル製 IDataObject を OleSetClipboard に載せて Explorer 等へ渡す。
+        if id_val == menu::IDM_CLIPBOARD_COPY {
+            FileOperationController::handle_clipboard_transfer(state, false);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_CLIPBOARD_CUT {
+            FileOperationController::handle_clipboard_transfer(state, true);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_EDIT_DELETE {
             FileOperationController::handle_delete_paths(state, window);
             return Some(LRESULT(0));

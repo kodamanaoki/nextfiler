@@ -20,8 +20,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
-    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY,
-    WM_TIMER, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DRAWITEM,
+    WM_NOTIFY, WM_TIMER, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -223,6 +223,14 @@ impl MainWindow {
 
             notifier.set_hwnd(handle);
 
+            // クリップボード変更通知（#872）を購読する。切り取り表示中に別アプリ／自前のコピーで
+            // クリップボードが差し替わったら `WM_CLIPBOARDUPDATE` で薄表示を解除する。リスナーは
+            // ウィンドウ破棄時に OS が自動解除するため、明示的な解除は行わない。
+            if let Err(e) = windows::Win32::System::DataExchange::AddClipboardFormatListener(handle)
+            {
+                log::warn!("AddClipboardFormatListener failed: {:?}", e);
+            }
+
             // 初期ビューのロール解決（アイコン）を HWND 確定後に再シードする。
             // 初期表示は WM_CREATE 内で同期構築されるが、その時点では ListView が未サイズで
             // viewport が空のためジョブが投入されない。続く WM_SIZE で投入されたジョブは
@@ -278,6 +286,8 @@ impl MainWindow {
                 crate::presentation::gdiplus::shutdown(token);
             }
             // OleInitialize が成功した（このスレッドが OLE 初期化を所有する）場合のみ呼ぶ。
+            // クリップボードのフラッシュ（#872）は `WindowState` が生きている `WM_DESTROY`
+            // （`handle_wm_destroy`）で所有判定つきに済ませてある。
             if self.ole_initialized {
                 windows::Win32::System::Ole::OleUninitialize();
             }
@@ -398,6 +408,23 @@ impl MainWindow {
                         use crate::presentation::command_handler::CommandHandler;
                         if !state_ptr.is_null() {
                             CommandHandler::handle(hwnd, &mut *state_ptr, wparam, lparam);
+                        }
+                        LRESULT(0)
+                    }
+                    WM_CLIPBOARDUPDATE => {
+                        // クリップボード内容が変わった（#872）。切り取り表示中で、載せたデータが
+                        // もうクリップボード上に無い（別アプリ／自前のコピー等で差し替わった）なら
+                        // 薄表示を解除する。自前の OleSetClipboard 直後もこの通知は飛ぶが、その
+                        // ときは当のデータがまだ current のため解除されない。
+                        use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+                        if !state_ptr.is_null() {
+                            let state = &mut *state_ptr;
+                            if state.ui.clipboard.is_cut_active()
+                                && state.ui.clipboard.is_superseded()
+                            {
+                                state.ui.clipboard.clear_cut();
+                                FileOperationController::invalidate_all_list_views(state);
+                            }
                         }
                         LRESULT(0)
                     }

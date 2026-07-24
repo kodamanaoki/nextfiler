@@ -194,6 +194,27 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
     },
     Command {
+        id: menu::IDM_CLIPBOARD_COPY,
+        name_key: "cmd-clipboard-copy",
+        menu_key: Some("menu-clipboard-copy"),
+        glyph: Some(glyph::COPY),
+        // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #872）。
+        accel_key: None,
+        aliases: &["clipboardcopy", "clipcopy", "oscopy"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
+        id: menu::IDM_CLIPBOARD_CUT,
+        name_key: "cmd-clipboard-cut",
+        menu_key: Some("menu-clipboard-cut"),
+        glyph: Some(glyph::CUT),
+        accel_key: None,
+        aliases: &["clipboardcut", "clipcut", "oscut"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
         id: menu::IDM_EDIT_SELECT_ALL,
         name_key: "cmd-edit-select-all",
         menu_key: Some("menu-edit-select-all"),
