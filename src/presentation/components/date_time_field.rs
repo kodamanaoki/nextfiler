@@ -24,10 +24,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, GWLP_USERDATA,
     GetWindowLongPtrW, HMENU, IDC_IBEAM, LoadCursorW, RegisterClassExW, SWP_NOZORDER, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WM_CHAR, WM_ENABLE, WM_ERASEBKGND,
-    WM_GETDLGCODE, WM_GETFONT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WNDCLASSEXW, WS_CHILD,
-    WS_TABSTOP, WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_ENABLE,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_GETFONT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WNDCLASSEXW,
+    WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -159,6 +159,14 @@ impl DateTimeField {
                 WM_CHAR => on_char(window, state, wparam),
                 WM_LBUTTONDOWN => on_lbutton_down(window, state, lparam),
                 WM_LBUTTONUP => on_lbutton_up(window, state),
+                // キャプチャを他所へ奪われると WM_LBUTTONUP は来ない。押下表示のまま
+                // 固まらないよう、ここでも解除する。
+                WM_CAPTURECHANGED => {
+                    if state.spin_pressed.take().is_some() {
+                        redraw(window);
+                    }
+                    LRESULT(0)
+                }
                 WM_MOUSEWHEEL => on_mouse_wheel(window, state, wparam),
                 _ => DefWindowProcW(window, message, wparam, lparam),
             }
