@@ -25,7 +25,7 @@
 //! アドレスバーへ貼り戻せる正規表現を採る。OneDrive / SharePoint / Dropbox は
 //! [`VirtualPath`] が保持している値がそもそも webUrl なので両立する。
 
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 
 /// クリップボードへ載せるパステキストの種類（#863）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,15 +67,25 @@ pub struct CopiedText {
 /// 同じパスが並ぶのを避ける。`search://` の結果のように複数フォルダーへまたがる選択では
 /// 複数行になる）。親を持たない項目（ルート）は行を作らない。
 ///
+/// パスとして出す 2 種（[`PathTextKind::Full`] / [`PathTextKind::Parent`]）は
+/// [`is_navigation_pseudo_path`] に当たる項目を飛ばす。名前は表示ラベルとして意味を持つので
+/// [`PathTextKind::Name`] は飛ばさない。
+///
 /// 生成できる行が 1 つも無いときは `None`（呼び出し側はクリップボードを触らない）。
 pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<CopiedText> {
     let mut lines: Vec<String> = Vec::with_capacity(entries.len());
     for entry in entries {
         match kind {
-            PathTextKind::Full => lines.push(path_text(&entry.path, entry.is_dir)),
+            PathTextKind::Full => {
+                if !is_navigation_pseudo_path(&entry.path) {
+                    lines.push(path_text(&entry.path, entry.is_dir));
+                }
+            }
             PathTextKind::Name => lines.push(entry.name.clone()),
             PathTextKind::Parent => {
-                if let Some(parent) = entry.path.parent() {
+                if let Some(parent) = entry.path.parent()
+                    && !is_navigation_pseudo_path(&parent)
+                {
                     // 親は必ずフォルダー。
                     let text = path_text(&parent, true);
                     if !lines.contains(&text) {
@@ -94,14 +104,26 @@ pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<Copie
     })
 }
 
+/// ツリーのナビゲーション階層専用の疑似パス（`drives://` / `cloud://` / `pinned://` /
+/// `onedrive-root://` / `sharepoint-root://` / `sharepoint-site://`）か。
+///
+/// [`VirtualPath::parent`] が返すのは**ファイルシステム上の親ではなくツリー階層の親**で、
+/// `C:\` の親は `drives://`、クラウドのサービスルートの親は `cloud://` になる（#656 のセクション
+/// 階層）。これらはセクション見出しであってパスではないため、貼り付けても使えない文字列が
+/// クリップボードへ入ってしまう。`V` / `Shift+V` を `Scope::Any` にしてツリー選択も対象にした
+/// 結果、ツリーで「ドライブ」等を選ぶだけで到達できるので、パスとして出す経路から除外する。
+fn is_navigation_pseudo_path(vpath: &VirtualPath) -> bool {
+    matches!(vpath, VirtualPath::Physical(p) if is_pseudo_root_path(p))
+}
+
 /// 1 つの [`VirtualPath`] を貼り付け用の文字列にする。`is_dir` はフォルダーか（Box のみ使用）。
 ///
 /// 方針はモジュール冒頭の表を参照。
 pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
     match vpath {
         // ローカル / UNC はネイティブ物理パス。Explorer やコマンドラインへそのまま貼れる形が
-        // 圧倒的に多い用途なので、`file:///C:/…` にはしない。疑似ルート（`pinned://` 等）は
-        // `to_string_lossy` がそのまま生の文字列を返す。
+        // 圧倒的に多い用途なので、`file:///C:/…` にはしない。ナビゲーション用の疑似パス
+        // （`pinned://` 等）はここへ来る前に [`build_text`] が弾く。
         VirtualPath::Physical(p) => p.to_string_lossy().to_string(),
         // アーカイブ内はネイティブ表記（`C:\a.zip\f.txt`）にすると存在しないパスになるため、
         // アドレスバーへ貼り戻せる正規 URL を使う。
@@ -445,6 +467,89 @@ mod tests {
             text(&entries, PathTextKind::Parent),
             "https://drive.google.com/open?id=0B1x"
         );
+    }
+
+    #[test]
+    fn parent_of_drive_root_is_not_copied() {
+        // `VirtualPath::parent()` はツリー階層を返すため、`C:\` の親は `drives://`（セクション
+        // 見出し）。貼り付け先で使えないので行を作らない。
+        let drive_root = vec![SelectedEntry {
+            path: VirtualPath::Physical(PathBuf::from("C:\\")),
+            name: "C:\\".into(),
+            is_dir: true,
+        }];
+        assert!(
+            VirtualPath::Physical(PathBuf::from("C:\\"))
+                .parent()
+                .is_some(),
+            "前提: ドライブルートはツリー階層上の親を持つ"
+        );
+        assert!(build_text(&drive_root, PathTextKind::Parent).is_none());
+    }
+
+    #[test]
+    fn parent_of_cloud_service_root_is_not_copied() {
+        // クラウドのサービスルートの親も `cloud://` セクション。
+        let gdrive_root = vec![SelectedEntry {
+            path: VirtualPath::GoogleDrive {
+                segments: vec![("root".into(), "Google Drive".into())],
+            },
+            name: "Google Drive".into(),
+            is_dir: true,
+        }];
+        assert!(build_text(&gdrive_root, PathTextKind::Parent).is_none());
+
+        let box_root = vec![SelectedEntry {
+            path: VirtualPath::Box {
+                segments: vec![("0".into(), "Box".into())],
+            },
+            name: "Box".into(),
+            is_dir: true,
+        }];
+        assert!(build_text(&box_root, PathTextKind::Parent).is_none());
+
+        let dropbox_root = vec![SelectedEntry {
+            path: VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home".into(),
+            },
+            name: "Dropbox".into(),
+            is_dir: true,
+        }];
+        assert!(build_text(&dropbox_root, PathTextKind::Parent).is_none());
+    }
+
+    #[test]
+    fn section_pseudo_root_itself_is_not_copied_as_path() {
+        // ツリーで「ドライブ」「クラウドドライブ」等のセクションを選んだ場合、その "パス" は
+        // 内部トークンなのでフルパスコピーの対象にしない。名前は表示ラベルとして意味を持つので残す。
+        for pseudo in ["drives://", "cloud://", "pinned://", "onedrive-root://"] {
+            let entries = vec![SelectedEntry {
+                path: VirtualPath::Physical(PathBuf::from(pseudo)),
+                name: "セクション".into(),
+                is_dir: true,
+            }];
+            assert!(
+                build_text(&entries, PathTextKind::Full).is_none(),
+                "{pseudo} がフルパスとしてコピーされている"
+            );
+            assert_eq!(text(&entries, PathTextKind::Name), "セクション");
+        }
+    }
+
+    #[test]
+    fn pseudo_paths_are_skipped_without_dropping_real_ones() {
+        // 疑似パスと実パスが混在する選択では、実パスだけが残る（件数もその数になる）。
+        let entries = vec![
+            SelectedEntry {
+                path: VirtualPath::Physical(PathBuf::from("C:\\")),
+                name: "C:\\".into(),
+                is_dir: true,
+            },
+            local("C:\\dir\\a.txt", "a.txt"),
+        ];
+        let copied = build_text(&entries, PathTextKind::Parent).unwrap();
+        assert_eq!(copied.text, "C:\\dir");
+        assert_eq!(copied.count, 1);
     }
 
     #[test]
