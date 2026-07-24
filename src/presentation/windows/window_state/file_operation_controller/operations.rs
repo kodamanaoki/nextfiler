@@ -1118,12 +1118,11 @@ impl FileOperationController {
 
         let entries = Self::selected_path_entries(state);
         // 選択が無い、または対象がすべてルート（親が無い）で 1 行も作れない場合は何もしない。
-        let Some(text) = clipboard::path_text::build_text(&entries, kind) else {
+        let Some(copied) = clipboard::path_text::build_text(&entries, kind) else {
             return;
         };
-        let line_count = text.lines().count();
 
-        if !clipboard::set_clipboard_text(window, &text) {
+        if !clipboard::set_clipboard_text(window, &copied.text) {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!("toast-clipboard-failed")));
             }
@@ -1132,7 +1131,7 @@ impl FileOperationController {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::success(crate::fl!(
                 "toast-path-copied",
-                count = line_count
+                count = copied.count
             )));
         }
     }

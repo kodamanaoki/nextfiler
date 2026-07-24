@@ -50,6 +50,16 @@ pub struct SelectedEntry {
     pub is_dir: bool,
 }
 
+/// クリップボードへ載せる文字列と、実際にコピーした件数。
+pub struct CopiedText {
+    /// クリップボードへ載せる CRLF 区切りの文字列。
+    pub text: String,
+    /// コピーした項目数（トーストの表示に使う）。`text` の改行を数え直すと、名前に改行を
+    /// 含む項目（クラウド FS では作れてしまう）や空文字の名前で件数が狂うため、行を組み立てた
+    /// 時点の数をそのまま持つ。
+    pub count: usize,
+}
+
 /// 選択エントリ群をクリップボード用の 1 本のテキストにする。
 ///
 /// 区切りは **CRLF**（Windows のテキスト貼り付け先に合わせる）、引用符は付けず、末尾改行も
@@ -58,7 +68,7 @@ pub struct SelectedEntry {
 /// 複数行になる）。親を持たない項目（ルート）は行を作らない。
 ///
 /// 生成できる行が 1 つも無いときは `None`（呼び出し側はクリップボードを触らない）。
-pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<String> {
+pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<CopiedText> {
     let mut lines: Vec<String> = Vec::with_capacity(entries.len());
     for entry in entries {
         match kind {
@@ -78,7 +88,10 @@ pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<Strin
     if lines.is_empty() {
         return None;
     }
-    Some(lines.join("\r\n"))
+    Some(CopiedText {
+        count: lines.len(),
+        text: lines.join("\r\n"),
+    })
 }
 
 /// 1 つの [`VirtualPath`] を貼り付け用の文字列にする。`is_dir` はフォルダーか（Box のみ使用）。
@@ -148,6 +161,8 @@ fn box_web_url(segments: &[(String, String)], is_dir: bool) -> String {
 ///   ブラウザが解釈できない NextFiler 内部の呼び名）。
 /// - ポート: 既定（443 / 80）のときは省く。
 /// - ユーザー名: `https://user@host/` はブラウザ側で警告・除去の対象になるため付けない。
+/// - パス: [`VirtualPath::WebDav`] の `path` はデコード済みなので、セグメントごとに
+///   パーセントエンコードし直す（空白を含む名前がそのままだと URL として壊れる）。
 fn webdav_web_url(host: &str, port: u16, path: &str, secure: bool) -> String {
     let scheme = if secure { "https" } else { "http" };
     let default_port = if secure { 443 } else { 80 };
@@ -156,7 +171,19 @@ fn webdav_web_url(host: &str, port: u16, path: &str, secure: bool) -> String {
     } else {
         format!("{}:{}", host, port)
     };
-    format!("{}://{}{}", scheme, authority, path)
+    // 先頭の空セグメント（絶対パスの `/`）は空のまま保ち、`/foo/bar` を維持する。
+    let encoded_path = path
+        .split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                String::new()
+            } else {
+                urlencoding::encode(seg).into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{}://{}{}", scheme, authority, encoded_path)
 }
 
 #[cfg(test)]
@@ -174,6 +201,11 @@ mod tests {
 
     fn local(path: &str, name: &str) -> SelectedEntry {
         entry(path, name, false)
+    }
+
+    /// 生成テキストだけを見るテスト用ヘルパー（件数は個別に検証する）。
+    fn text(entries: &[SelectedEntry], kind: PathTextKind) -> String {
+        build_text(entries, kind).unwrap().text
     }
 
     #[test]
@@ -299,6 +331,18 @@ mod tests {
             secure: false,
         };
         assert_eq!(path_text(&plain, false), "http://example.com/dav/f.txt");
+        // path はデコード済みなので、URL として壊れないようセグメント単位で再エンコードする。
+        let spaced = VirtualPath::WebDav {
+            host: "example.com".into(),
+            port: 443,
+            user: String::new(),
+            path: "/dav/my file.txt".into(),
+            secure: true,
+        };
+        assert_eq!(
+            path_text(&spaced, false),
+            "https://example.com/dav/my%20file.txt"
+        );
     }
 
     #[test]
@@ -323,12 +367,35 @@ mod tests {
             local("C:\\dir\\b.txt", "b.txt"),
         ];
         assert_eq!(
-            build_text(&entries, PathTextKind::Full).unwrap(),
+            text(&entries, PathTextKind::Full),
             "C:\\dir\\a.txt\r\nC:\\dir\\b.txt"
         );
+        assert_eq!(text(&entries, PathTextKind::Name), "a.txt\r\nb.txt");
+    }
+
+    #[test]
+    fn count_is_line_count_not_derived_from_text() {
+        // 件数はテキストの改行から数え直さない。クラウド FS では名前に改行を含む項目を作れ、
+        // 数え直すと 2 件が 3 件に化ける。
+        let entries = vec![
+            local("C:\\dir\\a.txt", "a\nb.txt"),
+            local("C:\\dir\\c.txt", "c.txt"),
+        ];
+        assert_eq!(build_text(&entries, PathTextKind::Name).unwrap().count, 2);
+        // 空の名前でも 1 件として数える（数え直すと 0 件になる）。
+        let empty_name = vec![local("C:\\dir\\a.txt", "")];
         assert_eq!(
-            build_text(&entries, PathTextKind::Name).unwrap(),
-            "a.txt\r\nb.txt"
+            build_text(&empty_name, PathTextKind::Name).unwrap().count,
+            1
+        );
+        // 親の重複除去後は「行数」＝実際にコピーしたフォルダー数。
+        let same_dir = vec![
+            local("C:\\dir\\a.txt", "a.txt"),
+            local("C:\\dir\\b.txt", "b.txt"),
+        ];
+        assert_eq!(
+            build_text(&same_dir, PathTextKind::Parent).unwrap().count,
+            1
         );
     }
 
@@ -345,10 +412,7 @@ mod tests {
             name: "memo.txt".into(),
             is_dir: false,
         }];
-        assert_eq!(
-            build_text(&entries, PathTextKind::Name).unwrap(),
-            "memo.txt"
-        );
+        assert_eq!(text(&entries, PathTextKind::Name), "memo.txt");
     }
 
     #[test]
@@ -360,10 +424,7 @@ mod tests {
             local("C:\\y\\b.txt", "b.txt"),
             local("C:\\x\\c.txt", "c.txt"),
         ];
-        assert_eq!(
-            build_text(&entries, PathTextKind::Parent).unwrap(),
-            "C:\\x\r\nC:\\y"
-        );
+        assert_eq!(text(&entries, PathTextKind::Parent), "C:\\x\r\nC:\\y");
     }
 
     #[test]
@@ -381,7 +442,7 @@ mod tests {
             is_dir: false,
         }];
         assert_eq!(
-            build_text(&entries, PathTextKind::Parent).unwrap(),
+            text(&entries, PathTextKind::Parent),
             "https://drive.google.com/open?id=0B1x"
         );
     }

@@ -119,47 +119,58 @@ fn set_preferred_drop_effect(data: &IDataObject, effect: DROPEFFECT) -> bool {
 ///
 /// UI スレッドから呼ぶこと。`owner` はクリップボードの所有者になるウィンドウ。
 pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
-    // UTF-16 + 終端 NUL。
-    let mut utf16: Vec<u16> = text.encode_utf16().collect();
-    utf16.push(0);
-    let bytes = std::mem::size_of_val(&utf16[..]);
+    // 確保は **クリップボードを開く前** に済ませる。`EmptyClipboard` の後で確保に失敗すると、
+    // ユーザーの以前のクリップボード内容を消しただけで何も載らない状態になるため。
+    let Some(hglobal) = alloc_utf16(text) else {
+        return false;
+    };
 
     // 他アプリがクリップボードを開いている間は失敗するため、短時間だけ再試行する。
     if !open_clipboard_with_retry(owner) {
         log::warn!("OpenClipboard failed; clipboard is busy");
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
         return false;
     }
 
-    let result = (|| {
-        unsafe { EmptyClipboard() }.ok()?;
-        let hglobal = unsafe {
-            let h = GlobalAlloc(GHND, bytes).ok()?;
-            let p = GlobalLock(h) as *mut u16;
-            if p.is_null() {
-                let _ = GlobalFree(Some(h));
-                return None;
-            }
-            std::ptr::copy_nonoverlapping(utf16.as_ptr(), p, utf16.len());
-            let _ = GlobalUnlock(h);
-            h
-        };
-        // 成功時はクリップボードが HGLOBAL の所有者になるので解放しない。失敗時のみ自分で解放する。
-        match unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hglobal.0))) } {
-            Ok(_) => Some(()),
+    let ok = unsafe { EmptyClipboard() }.is_ok()
+        // 成功時はクリップボードが HGLOBAL の所有者になるので解放しない。
+        && match unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hglobal.0))) } {
+            Ok(_) => true,
             Err(e) => {
                 log::warn!("SetClipboardData(CF_UNICODETEXT) failed: {:?}", e);
-                unsafe {
-                    let _ = GlobalFree(Some(hglobal));
-                }
-                None
+                false
             }
+        };
+    if !ok {
+        // 所有権が移っていないので自分で解放する（リーク防止）。
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
         }
-    })();
+    }
 
     unsafe {
         let _ = CloseClipboard();
     }
-    result.is_some()
+    ok
+}
+
+/// `text` を UTF-16 + 終端 NUL にした移動可能 `HGLOBAL` を確保する。失敗時 `None`。
+fn alloc_utf16(text: &str) -> Option<HGLOBAL> {
+    let mut utf16: Vec<u16> = text.encode_utf16().collect();
+    utf16.push(0);
+    unsafe {
+        let h = GlobalAlloc(GHND, std::mem::size_of_val(&utf16[..])).ok()?;
+        let p = GlobalLock(h) as *mut u16;
+        if p.is_null() {
+            let _ = GlobalFree(Some(h));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), p, utf16.len());
+        let _ = GlobalUnlock(h);
+        Some(h)
+    }
 }
 
 /// `OpenClipboard` を短時間だけ再試行する。他プロセスが開いている間は失敗するため。
