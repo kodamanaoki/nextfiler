@@ -205,29 +205,47 @@ fn sanitize_rel_path(name: &str) -> Option<PathBuf> {
 }
 
 /// 各エントリを top-level 単位のバケットへ割り当てる。返り値は `(エントリ→バケット番号,
-/// バケット順の top-level 名)`。バケット数は `top_names.len()`。
+/// バケット順の top-level 名)`。バケット数は `top_names.len()`。各エントリは必ずどれかのバケットに
+/// 属し、その top-level が返却 `paths` に含まれる（＝どの記述子も転送から漏れない）。
 ///
-/// `FILEGROUPDESCRIPTORW` は親フォルダー記述子の直後にその子孫を並べる慣習なので、単一
-/// コンポーネントの記述子を**新しい top-level の開始**（＝新バケット）とみなし、複数コンポーネント
-/// の子は直近バケットへ入れる。これで同名の top-level（同名フォルダー 2 つ・同名ファイル 2 つ）も
-/// 別バケットに分離され、実体化時に上書きされない。
+/// 新しいバケットを開始する条件は次のいずれか。`FILEGROUPDESCRIPTORW` の記述子順（親→子の慣習）に
+/// 依存せず、先頭コンポーネントだけで判定する。
 ///
-/// 防御的に、先頭が子（複数コンポーネント）から始まる異常な並びでもバケットを 1 つ開始する
-/// （その子の先頭コンポーネントを top-level 名とみなす）。
+/// - 単一コンポーネント（`a.txt` / `dir`）: それ自身が top-level。同名が連続しても必ず分ける。
+/// - 先頭コンポーネントが直前バケットの top-level 名と異なる（`dir1\a` の次に `dir2\b`）:
+///   親ディレクトリ記述子を持たないグループでも各 top-level を取りこぼさない。
+/// - 同じ `rel_path` が現在のバケットに既出（`dir\a` の次にまた `dir\a`）: 親記述子の無い同名
+///   フォルダー 2 つを別バケットに分け、実体化時の上書きを防ぐ。
+///
+/// 先頭が子から始まる異常な並びでも、その子の先頭コンポーネントを top-level 名としてバケットを
+/// 開始する（黙って捨てない）。
 fn assign_buckets(entries: &[GroupEntry]) -> (Vec<usize>, Vec<PathBuf>) {
+    use std::collections::HashSet;
+
     let mut bucket_of = Vec::with_capacity(entries.len());
     let mut top_names: Vec<PathBuf> = Vec::new();
+    // 現在のバケットに実体化済みの rel_path（完全同一パスの再出現で新バケットへ割る判定用）。
+    let mut seen_in_bucket: HashSet<PathBuf> = HashSet::new();
     for entry in entries {
-        let is_top = entry.rel_path.components().count() == 1;
-        if is_top || top_names.is_empty() {
-            // `sanitize_rel_path` を通っているので先頭コンポーネントは必ず存在する。
-            let first = entry
+        // `sanitize_rel_path` を通っているので先頭コンポーネントは必ず存在する。
+        let first = PathBuf::from(
+            entry
                 .rel_path
                 .components()
                 .next()
-                .expect("sanitized rel_path has at least one component");
-            top_names.push(PathBuf::from(first.as_os_str()));
+                .expect("sanitized rel_path has at least one component")
+                .as_os_str(),
+        );
+        let is_top = entry.rel_path.components().count() == 1;
+        let start_new = top_names.is_empty()
+            || is_top
+            || top_names.last() != Some(&first)
+            || seen_in_bucket.contains(&entry.rel_path);
+        if start_new {
+            top_names.push(first);
+            seen_in_bucket.clear();
         }
+        seen_in_bucket.insert(entry.rel_path.clone());
         bucket_of.push(top_names.len() - 1);
     }
     (bucket_of, top_names)
@@ -509,5 +527,28 @@ mod tests {
         let (bucket_of, top_names) = assign_buckets(&[entry("dir\\a.txt", false)]);
         assert_eq!(bucket_of, vec![0]);
         assert_eq!(top_names, vec![PathBuf::from("dir")]);
+    }
+
+    #[test]
+    fn distinct_top_levels_without_parent_descriptors_are_all_returned() {
+        // 親ディレクトリ記述子を持たないグループ（先頭コンポーネントが違う子だけ）でも、
+        // 各 top-level を取りこぼさない。記述子順の親→子慣習に依存しないことの回帰テスト。
+        let entries = vec![entry("dir1\\a.txt", false), entry("dir2\\b.txt", false)];
+        let (bucket_of, top_names) = assign_buckets(&entries);
+        assert_eq!(bucket_of, vec![0, 1]);
+        assert_eq!(
+            top_names,
+            vec![PathBuf::from("dir1"), PathBuf::from("dir2")]
+        );
+    }
+
+    #[test]
+    fn same_path_children_without_parent_descriptors_split_into_buckets() {
+        // 親記述子の無い同名フォルダー 2 つ（完全同一 rel_path が再出現）も別バケットへ分け、
+        // 実体化時に上書きしない。
+        let entries = vec![entry("dir\\a.txt", false), entry("dir\\a.txt", false)];
+        let (bucket_of, top_names) = assign_buckets(&entries);
+        assert_eq!(bucket_of, vec![0, 1]);
+        assert_eq!(top_names, vec![PathBuf::from("dir"), PathBuf::from("dir")]);
     }
 }
