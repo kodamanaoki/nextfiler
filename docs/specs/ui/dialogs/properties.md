@@ -76,10 +76,16 @@ subset だけが 1 操作として積まれる（`ForwardBulkChange`）。適用
 `src/presentation/dialogs/timestamp_dialog.rs` の `TimestampDialog`。作成/更新/アクセスの
 **3 日時を個別に**編集する独自ダイアログ（#939）。
 
-- 3 行構成。各行 = 「変更する」チェックボックス + `DateTimePicker`
-  - `DateTimePicker`（`components/date_time_picker.rs`）は Win32 `SysDateTimePick32` のラッパー
-  - 書式は `"yyyy-MM-dd HH:mm:ss"`
-  - チェックした行のみ適用対象。ピッカーはチェック時だけ有効化される
+- 3 行構成。各行 = 「変更する」チェックボックス + `DateTimeField`
+  - `DateTimeField`（`components/date_time_field.rs`）は自前描画の日時入力欄（#996）。
+    値・書式・選択フィールドを自分で持ち、配色は `dialog_theme` のパレットから取るため
+    ダークテーマへ追随する（Win32 `SysDateTimePick32` は `DarkMode_*` のテーマクラスが無く、
+    `WM_CTLCOLOR*` も `NM_CUSTOMDRAW` も使えないため暗色化できなかった）
+  - 書式は `"yyyy-MM-dd HH:mm:ss"`。←→ でフィールド送り、↑↓／ホイール／右端のスピンボタンで増減、
+    数字キーで直接入力（桁が埋まると次のフィールドへ送る）、Home/End で下限/上限。
+    TAB・ENTER・ESC はダイアログマネージャへ渡す
+  - 年月を動かすと日は月末へ丸める（3/31 → 4/30、うるう年の 2/29 → 2/28）
+  - チェックした行のみ適用対象。入力欄はチェック時だけ有効化される
 - 初期値はフォーカス中アイテムの各日時（更新日時は `last_modified`、作成/アクセス日時は
   3 種対応 FS でのみ `read_timestamps` で読み取る。取得できない場合は現在時刻）
 - `show(initial, support, font)` は「チェックした種別のみ `Some`」の `FileTimestamps` を

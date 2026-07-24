@@ -14,8 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::domain::file_system::{FileTimestamps, TimestampSupport};
-use crate::presentation::components::date_time_picker::DateTimePicker;
-use crate::presentation::components::specs::DateTimePickerOperation;
+use crate::presentation::components::date_time_field::DateTimeField;
+use crate::presentation::components::specs::DateTimeFieldOperation;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
@@ -77,7 +77,7 @@ fn initial_for(initial: &FileTimestamps, idx: usize) -> Option<SystemTime> {
 struct DialogState {
     window: HWND,
     chk: [HWND; ROW_COUNT],
-    dtp: Vec<DateTimePicker>,
+    dtp: Vec<DateTimeField>,
     initial: FileTimestamps,
     support: TimestampSupport,
     result: Option<FileTimestamps>,
@@ -87,7 +87,7 @@ struct DialogState {
 }
 
 impl DialogState {
-    fn create_controls(&self, window: HWND) -> anyhow::Result<Vec<DateTimePicker>> {
+    fn create_controls(&self, window: HWND) -> anyhow::Result<Vec<DateTimeField>> {
         let dpi = self.dpi;
         let mut dtps = Vec::with_capacity(ROW_COUNT);
 
@@ -103,7 +103,7 @@ impl DialogState {
                 .build()?;
 
             // 日時ピッカー。
-            let dtp = DateTimePicker::new(
+            let dtp = DateTimeField::new(
                 window,
                 DTP_IDS[idx],
                 s(DTP_X, dpi),
