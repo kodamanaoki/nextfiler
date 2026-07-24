@@ -69,9 +69,18 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
 
     let temp_dir = create_temp_dir()?;
     let single = entries.len() == 1;
+    // top-level 単位でバケット（一時サブディレクトリ `temp_dir/<n>/`）へ分離する。
+    // `FILEGROUPDESCRIPTORW` は同名エントリを複数含み得る（Outlook で同名添付を複数コピー等）。
+    // 全部を `temp_dir/<name>` へ書くと後のエントリが先を無言で上書きし、`top_level_names` の
+    // 重複排除で「成功扱いのまま 1 件だけ転送」になる。バケットで分ければ欠落なく転送できる
+    // （宛先での同名衝突は既存のクロス FS 転送が上書き確認で捌く）。
+    let (bucket_of, top_names) = assign_buckets(&entries);
+
     let mut ok = true;
     for (index, entry) in entries.iter().enumerate() {
-        let dest = temp_dir.join(&entry.rel_path);
+        let dest = temp_dir
+            .join(bucket_of[index].to_string())
+            .join(&entry.rel_path);
         if entry.is_dir {
             ok = fs::create_dir_all(&dest).is_ok();
         } else {
@@ -92,9 +101,10 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
         return None;
     }
 
-    let paths: Vec<PathBuf> = top_level_names(&entries)
-        .into_iter()
-        .map(|name| temp_dir.join(name))
+    let paths: Vec<PathBuf> = top_names
+        .iter()
+        .enumerate()
+        .map(|(bucket, name)| temp_dir.join(bucket.to_string()).join(name))
         .collect();
     if paths.is_empty() {
         let _ = fs::remove_dir_all(&temp_dir);
@@ -194,19 +204,33 @@ fn sanitize_rel_path(name: &str) -> Option<PathBuf> {
     if components == 0 { None } else { Some(out) }
 }
 
-/// 記述子から top-level（グループ直下）の名前を、記述子の順序を保って重複なく取り出す。
-fn top_level_names(entries: &[GroupEntry]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
+/// 各エントリを top-level 単位のバケットへ割り当てる。返り値は `(エントリ→バケット番号,
+/// バケット順の top-level 名)`。バケット数は `top_names.len()`。
+///
+/// `FILEGROUPDESCRIPTORW` は親フォルダー記述子の直後にその子孫を並べる慣習なので、単一
+/// コンポーネントの記述子を**新しい top-level の開始**（＝新バケット）とみなし、複数コンポーネント
+/// の子は直近バケットへ入れる。これで同名の top-level（同名フォルダー 2 つ・同名ファイル 2 つ）も
+/// 別バケットに分離され、実体化時に上書きされない。
+///
+/// 防御的に、先頭が子（複数コンポーネント）から始まる異常な並びでもバケットを 1 つ開始する
+/// （その子の先頭コンポーネントを top-level 名とみなす）。
+fn assign_buckets(entries: &[GroupEntry]) -> (Vec<usize>, Vec<PathBuf>) {
+    let mut bucket_of = Vec::with_capacity(entries.len());
+    let mut top_names: Vec<PathBuf> = Vec::new();
     for entry in entries {
-        let Some(first) = entry.rel_path.components().next() else {
-            continue;
-        };
-        let name = PathBuf::from(first.as_os_str());
-        if !out.contains(&name) {
-            out.push(name);
+        let is_top = entry.rel_path.components().count() == 1;
+        if is_top || top_names.is_empty() {
+            // `sanitize_rel_path` を通っているので先頭コンポーネントは必ず存在する。
+            let first = entry
+                .rel_path
+                .components()
+                .next()
+                .expect("sanitized rel_path has at least one component");
+            top_names.push(PathBuf::from(first.as_os_str()));
         }
+        bucket_of.push(top_names.len() - 1);
     }
-    out
+    (bucket_of, top_names)
 }
 
 /// `lindex = index` の `CFSTR_FILECONTENTS` を `dest` へ書き出す。成功で `true`。
@@ -440,16 +464,50 @@ mod tests {
     }
 
     #[test]
-    fn top_level_names_dedupe_and_keep_descriptor_order() {
+    fn buckets_group_a_folder_with_its_descendants() {
+        // フォルダーとその子孫は 1 バケットにまとまり、次の top-level から新バケットになる。
         let entries = vec![
             entry("dir", true),
             entry("dir\\a.txt", false),
             entry("dir\\sub\\b.txt", false),
             entry("c.txt", false),
         ];
+        let (bucket_of, top_names) = assign_buckets(&entries);
+        assert_eq!(bucket_of, vec![0, 0, 0, 1]);
         assert_eq!(
-            top_level_names(&entries),
+            top_names,
             vec![PathBuf::from("dir"), PathBuf::from("c.txt")]
         );
+    }
+
+    #[test]
+    fn same_named_top_levels_land_in_separate_buckets() {
+        // ここが本 Issue の肝: 同名の top-level を同じパスへ上書きせず、別バケットへ分離する。
+        // 同名ファイル 2 つ。
+        let (bucket_of, top_names) =
+            assign_buckets(&[entry("a.txt", false), entry("a.txt", false)]);
+        assert_eq!(bucket_of, vec![0, 1]);
+        assert_eq!(top_names.len(), 2);
+        assert_eq!(top_names[0], PathBuf::from("a.txt"));
+        assert_eq!(top_names[1], PathBuf::from("a.txt"));
+
+        // 同名フォルダー 2 つ（各々に子）。子は直近の top-level バケットへ入る。
+        let entries = vec![
+            entry("dir", true),
+            entry("dir\\a.txt", false),
+            entry("dir", true),
+            entry("dir\\a.txt", false),
+        ];
+        let (bucket_of, top_names) = assign_buckets(&entries);
+        assert_eq!(bucket_of, vec![0, 0, 1, 1]);
+        assert_eq!(top_names.len(), 2);
+    }
+
+    #[test]
+    fn bucket_starts_even_if_a_child_comes_first() {
+        // 異常な並び（先頭が子）でも 1 バケットは開始する（黙って捨てない）。
+        let (bucket_of, top_names) = assign_buckets(&[entry("dir\\a.txt", false)]);
+        assert_eq!(bucket_of, vec![0]);
+        assert_eq!(top_names, vec![PathBuf::from("dir")]);
     }
 }
