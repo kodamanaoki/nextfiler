@@ -394,8 +394,8 @@ pub trait AddressBarOperation {
     fn apply_dark_mode(&self, _is_dark: bool, _text: COLORREF, _bg: COLORREF) {}
 }
 
-/// DateTimePicker操作の抽象インターフェース
-pub trait DateTimePickerOperation {
+/// 日時入力欄（`DateTimeField`）操作の抽象インターフェース
+pub trait DateTimeFieldOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
     fn invalidate(&self);

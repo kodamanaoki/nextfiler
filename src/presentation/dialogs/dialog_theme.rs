@@ -36,9 +36,9 @@
 use std::sync::Mutex;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-    CreateSolidBrush, DeleteObject, GetSysColor, HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
+    COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DeleteObject, GetSysColor, HBRUSH, HDC,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -71,6 +71,10 @@ pub struct DialogPalette {
     /// 入力欄の 1px 枠（[`install_field_border_subclass`] が `WS_EX_CLIENTEDGE` の窪み枠に
     /// 上描きする色）。
     pub field_border: COLORREF,
+    /// 入力欄の中で選択されている部分の地（日時入力欄の選択フィールド #996）。
+    pub field_selection: COLORREF,
+    /// 同上の文字色。
+    pub field_selection_text: COLORREF,
     /// ボタン帯（[`DialogHandler::button_area_top`](super::handler::DialogHandler::button_area_top)）の地。
     pub button_area_bg: COLORREF,
     /// ボタン帯上辺の区切り線。
@@ -91,6 +95,10 @@ impl DialogPalette {
                 field_bg: t.layer_fill_default,
                 field_text: t.text_primary,
                 field_border: t.control_stroke_on_layer,
+                // 選択部分はアクセントで塗る（OS の入力欄が `COLOR_HIGHLIGHT` を使うのと同じ
+                // 役割）。アクセントは利用者が変えられるため、文字は明度から選ぶ。
+                field_selection: t.accent_fill_default,
+                field_selection_text: readable_on(t.accent_fill_default),
                 // ライトの `COLOR_BTNFACE` が `COLOR_WINDOW` からわずかに沈むのと同じ関係を、
                 // ダークでは地より一段持ち上げて作る。
                 button_area_bg: t.subtle_fill_secondary,
@@ -108,10 +116,29 @@ impl DialogPalette {
                 field_bg: sys(COLOR_WINDOW),
                 field_text: sys(COLOR_WINDOWTEXT),
                 field_border: sys(COLOR_BTNSHADOW),
+                field_selection: sys(COLOR_HIGHLIGHT),
+                field_selection_text: sys(COLOR_HIGHLIGHTTEXT),
                 button_area_bg: sys(COLOR_BTNFACE),
                 separator: sys(COLOR_BTNSHADOW),
             }
         }
+    }
+}
+
+/// `bg` の上で読める文字色（黒か白）を返す。
+///
+/// アクセント由来の面は利用者の設定で明るくも暗くもなるため、固定の白／黒では潰れる。
+/// 係数は ITU-R BT.601 の輝度。
+fn readable_on(bg: COLORREF) -> COLORREF {
+    // COLORREF は 0x00BBGGRR。
+    let r = bg.0 & 0xFF;
+    let g = (bg.0 >> 8) & 0xFF;
+    let b = (bg.0 >> 16) & 0xFF;
+    let luma = (299 * r + 587 * g + 114 * b) / 1000;
+    if luma > 140 {
+        COLORREF(0x000000)
+    } else {
+        COLORREF(0x00FFFFFF)
     }
 }
 
@@ -746,12 +773,32 @@ mod tests {
     }
 
     #[test]
+    fn dark_field_selection_stays_readable() {
+        // 日時入力欄の選択フィールド（#996）。地と同色だと選択が見えず、文字が地に沈むと
+        // 値が読めなくなる。どちらも起きないことを固定する。
+        let p = DialogPalette::build(true, AccentColors::DEFAULT);
+        assert_ne!(p.field_selection, p.field_bg);
+        assert_ne!(p.field_selection_text, p.field_selection);
+    }
+
+    #[test]
+    fn readable_text_follows_the_background_brightness() {
+        // 明るいアクセントには黒、暗いアクセントには白。
+        assert_eq!(readable_on(COLORREF(0x00FFFFFF)), COLORREF(0x000000));
+        assert_eq!(readable_on(COLORREF(0x00000000)), COLORREF(0x00FFFFFF));
+    }
+
+    #[test]
     fn light_palette_keeps_the_current_system_colors() {
         // ライトは現行描画の写し。ここが崩れると既存ダイアログの見た目が変わる。
         let p = DialogPalette::build(false, AccentColors::DEFAULT);
         assert!(!p.is_dark);
         assert_eq!(p.window_bg, COLORREF(unsafe { GetSysColor(COLOR_WINDOW) }));
         assert_eq!(p.field_bg, p.window_bg);
+        assert_eq!(
+            p.field_selection,
+            COLORREF(unsafe { GetSysColor(COLOR_HIGHLIGHT) })
+        );
         assert_eq!(
             p.button_area_bg,
             COLORREF(unsafe { GetSysColor(COLOR_BTNFACE) })
