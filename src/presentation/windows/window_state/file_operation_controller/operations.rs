@@ -1059,7 +1059,7 @@ impl FileOperationController {
 
         // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
         // 変わったかを覚えておき、コピー時でも再描画が要るなら描き直す。
-        let had_prev_cut = state.ui.clipboard_cut.clear();
+        let had_prev_cut = state.ui.clipboard.clear_cut();
 
         if !clipboard::set_clipboard_paths(&paths, cut) {
             if let Some(toast) = &mut state.ui.toast_manager {
@@ -1071,13 +1071,17 @@ impl FileOperationController {
             return;
         }
 
+        // OleSetClipboard 成功直後にシーケンス番号を記録する（自分の投入後の値）。終了時の
+        // フラッシュ可否（`flush_if_owned`）と薄表示の解除判定の両方がこの番号を見る。
         if cut {
-            // OleSetClipboard 成功直後にシーケンス番号を記録する（自分のカット投入後の値）。
-            state.ui.clipboard_cut.mark_cut(&paths);
+            state.ui.clipboard.mark_cut(&paths);
             Self::invalidate_all_list_views(state);
-        } else if had_prev_cut {
-            // コピーでも、以前のカット表示は解除したので描き直す（`data` は保持しない）。
-            Self::invalidate_all_list_views(state);
+        } else {
+            state.ui.clipboard.mark_copy();
+            if had_prev_cut {
+                // コピーでも、以前のカット表示は解除したので描き直す。
+                Self::invalidate_all_list_views(state);
+            }
         }
     }
 

@@ -286,14 +286,9 @@ impl MainWindow {
                 crate::presentation::gdiplus::shutdown(token);
             }
             // OleInitialize が成功した（このスレッドが OLE 初期化を所有する）場合のみ呼ぶ。
+            // クリップボードのフラッシュ（#872）は `WindowState` が生きている `WM_DESTROY`
+            // （`handle_wm_destroy`）で所有判定つきに済ませてある。
             if self.ole_initialized {
-                // OLE を落とす前に、自前で載せたクリップボードデータを実体化する（#872）。
-                // `OleSetClipboard` はデータオブジェクトへの参照を残すだけなので、flush しないと
-                // コピー／カット後に NextFiler を終了した時点で提供元が消え、Explorer 等から
-                // 貼り付けられなくなる。自分がクリップボード所有者でなければ何もしない（no-op）。
-                if let Err(e) = windows::Win32::System::Ole::OleFlushClipboard() {
-                    log::warn!("OleFlushClipboard failed on shutdown: {:?}", e);
-                }
                 windows::Win32::System::Ole::OleUninitialize();
             }
         }
@@ -424,10 +419,10 @@ impl MainWindow {
                         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
                         if !state_ptr.is_null() {
                             let state = &mut *state_ptr;
-                            if state.ui.clipboard_cut.is_active()
-                                && state.ui.clipboard_cut.is_superseded()
+                            if state.ui.clipboard.is_cut_active()
+                                && state.ui.clipboard.is_superseded()
                             {
-                                state.ui.clipboard_cut.clear();
+                                state.ui.clipboard.clear_cut();
                                 FileOperationController::invalidate_all_list_views(state);
                             }
                         }

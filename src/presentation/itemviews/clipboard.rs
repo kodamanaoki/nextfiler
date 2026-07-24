@@ -8,10 +8,13 @@
 //! [`drag_source_local_paths`](crate::presentation::windows::window_state::file_operation_controller::FileOperationController::drag_source_local_paths)
 //! で保証）。
 //!
-//! カット表示（薄表示）の寿命は [`ClipboardCutState`] が持つ。切り取った項目の絶対パス集合を
+//! カット表示（薄表示）の寿命は [`ClipboardState`] が持つ。切り取った項目の絶対パス集合を
 //! 保持し、各リストモデルへ差した [`CutDecorator`] がその集合に含まれる行を薄表示にする。
 //! クリップボード内容が別アプリ／自前のコピー等で変わったら `WM_CLIPBOARDUPDATE` を機に
-//! [`ClipboardCutState::is_superseded`] で確認し、差し替わっていれば解除する。
+//! [`ClipboardState::is_superseded`] で確認し、差し替わっていれば解除する。
+//!
+//! 終了時は [`flush_if_owned`] で、**自分が載せたデータがまだクリップボード上にあるときだけ**
+//! `OleFlushClipboard` する（アプリ終了後も貼り付けられるようにするため）。
 
 use std::collections::HashSet;
 use std::mem::ManuallyDrop;
@@ -24,7 +27,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::{GetClipboardSequenceNumber, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_MOVE, OleSetClipboard};
+use windows::Win32::System::Ole::{
+    DROPEFFECT, DROPEFFECT_MOVE, OleFlushClipboard, OleSetClipboard,
+};
 use windows::core::w;
 
 use crate::application::item_model::{ItemRoles, RowDecorator};
@@ -36,7 +41,7 @@ use crate::domain::FileItem;
 /// # Safety 前提
 ///
 /// COM/OLE 初期化済みの UI スレッドから呼ぶこと（本アプリのメインウィンドウは `OleInitialize`
-/// 済み）。`shell_ui_object_of` / `OleSetClipboard` は STA COM を要求する。
+/// 済み）。`shell_data_object_of` / `OleSetClipboard` は STA COM を要求する。
 pub fn set_clipboard_paths(paths: &[PathBuf], cut: bool) -> bool {
     if paths.is_empty() {
         return false;
@@ -106,22 +111,26 @@ fn alloc_dword(value: u32) -> Option<HGLOBAL> {
     }
 }
 
-/// アプリ全体で 1 つの「クリップボードへ切り取り中」の表示状態（#872）。
+/// アプリ全体で 1 つのクリップボード関連状態（#872）。
 ///
-/// `paths` はモデルへ差す [`CutDecorator`] と `Arc` 共有し、renderer が薄表示に使う。`cut_seq` は
-/// カット投入直後のクリップボードシーケンス番号で、`WM_CLIPBOARDUPDATE` 受信時に現在値と比べて
-/// 「自分のカット以降にクリップボードが差し替わったか」を判定する（別アプリのコピーや自前の
-/// コピー投入で番号が進んだら解除する）。`OleIsCurrentClipboard` は windows-rs では S_OK/S_FALSE を
-/// `Result` に潰してしまい両者を区別できないため、シーケンス番号方式を採る。
+/// - `paths`: 切り取り中（薄表示中）のローカル絶対パス集合。モデルへ差す [`CutDecorator`] と
+///   `Arc` 共有し、renderer が薄表示に使う。空＝薄表示なし。
+/// - `own_seq`: **自前の最後の `OleSetClipboard` 直後**のクリップボードシーケンス番号（コピー／
+///   カット共通）。現在値と比べることで「自分が載せたものがまだクリップボード上か」を判定する。
+///   薄表示の解除（`WM_CLIPBOARDUPDATE`）と、終了時フラッシュの可否判定の両方に使う。
+///
+/// シーケンス番号方式を採るのは、`OleIsCurrentClipboard` が windows-rs では `Result<()>` を返し
+/// S_OK（current）と S_FALSE（not current）を潰してしまい両者を区別できないため。番号が一致する
+/// ことと自分のデータが載ったままであることは等価（クリップボードが変わるたび番号は進む）。
 #[derive(Default)]
-pub struct ClipboardCutState {
-    /// 切り取り中のローカル絶対パス集合。空＝カット表示なし。
+pub struct ClipboardState {
+    /// 切り取り中のローカル絶対パス集合。空＝カット薄表示なし。
     paths: Arc<Mutex<HashSet<PathBuf>>>,
-    /// カット投入直後のクリップボードシーケンス番号。`None` はカット表示なし。
-    cut_seq: Option<u32>,
+    /// 自前の最後の `OleSetClipboard` 直後のシーケンス番号。まだ載せていなければ `None`。
+    own_seq: Option<u32>,
 }
 
-impl ClipboardCutState {
+impl ClipboardState {
     pub fn new() -> Self {
         Self::default()
     }
@@ -133,46 +142,76 @@ impl ClipboardCutState {
         }
     }
 
-    /// カット表示中の項目があるか。
-    pub fn is_active(&self) -> bool {
-        self.cut_seq.is_some()
+    /// カット薄表示中の項目があるか。
+    pub fn is_cut_active(&self) -> bool {
+        !self.paths.lock().unwrap().is_empty()
     }
 
-    /// 切り取り集合を `paths` に設定し、そのときのクリップボードシーケンス番号を記録する。
-    /// `OleSetClipboard` 成功の**直後**に呼ぶこと（記録する番号が自分のカット投入後の値になる）。
+    /// 自前のコピー投入を記録する（薄表示はしない）。`OleSetClipboard` 成功の**直後**に呼ぶこと。
+    pub fn mark_copy(&mut self) {
+        self.own_seq = Some(unsafe { GetClipboardSequenceNumber() });
+    }
+
+    /// 切り取り集合を `paths` に設定し、投入を記録する。`OleSetClipboard` 成功の**直後**に呼ぶこと
+    /// （記録する番号が自分の投入後の値になる）。
     pub fn mark_cut(&mut self, paths: &[PathBuf]) {
         {
             let mut set = self.paths.lock().unwrap();
             set.clear();
             set.extend(paths.iter().cloned());
         }
-        self.cut_seq = Some(unsafe { GetClipboardSequenceNumber() });
+        self.own_seq = Some(unsafe { GetClipboardSequenceNumber() });
     }
 
-    /// カット表示を解除する（集合を空にしシーケンス番号を忘れる）。表示状態が変わったら `true`。
-    pub fn clear(&mut self) -> bool {
-        let had_seq = self.cut_seq.take().is_some();
+    /// カット薄表示だけを解除する（集合を空にする）。表示状態が変わったら `true`。
+    /// `own_seq`（クリップボード所有の記録）は薄表示とは独立なので触らない。
+    pub fn clear_cut(&mut self) -> bool {
         let mut set = self.paths.lock().unwrap();
         let was_nonempty = !set.is_empty();
         set.clear();
-        had_seq || was_nonempty
+        was_nonempty
     }
 
-    /// 自分のカット投入以降にクリップボードが差し替わったか。カット中でなければ `false`。
+    /// 自前の投入以降にクリップボードが差し替わったか。まだ何も載せていなければ `false`。
     ///
     /// `WM_CLIPBOARDUPDATE` は自前の `OleSetClipboard` でも飛ぶが、そのときは記録済み番号と現在値が
-    /// 一致するため `false`（解除しない）。別アプリのコピーや自前のコピー投入で番号が進むと `true`。
+    /// 一致するため `false`（薄表示を解除しない）。別アプリのコピーで番号が進むと `true`。
     pub fn is_superseded(&self) -> bool {
-        match self.cut_seq {
+        match self.own_seq {
             Some(seq) => (unsafe { GetClipboardSequenceNumber() }) != seq,
+            None => false,
+        }
+    }
+
+    /// 自分が載せたデータがまだクリップボード上にあるか（終了時フラッシュの可否判定, #872）。
+    pub fn owns_clipboard(&self) -> bool {
+        match self.own_seq {
+            Some(seq) => (unsafe { GetClipboardSequenceNumber() }) == seq,
             None => false,
         }
     }
 }
 
+/// 終了時に、**自分が載せたデータがまだクリップボード上にある場合だけ** OLE クリップボードを
+/// フラッシュする（#872）。
+///
+/// `OleSetClipboard` はデータオブジェクトへの参照しか残さないため、flush せずにプロセスが終わると
+/// コピー／カットした内容を他アプリで貼り付けられなくなる。一方 `OleFlushClipboard` は「非所有なら
+/// 何もしない」API ではなく、現在のクリップボード上のデータオブジェクトをレンダリングしてポインタを
+/// 解放する。無条件に呼ぶと、ユーザーが他アプリでコピーしてから NextFiler を閉じた場合に、その
+/// **別アプリの遅延データまで** こちらが flush してしまう。そのため所有判定を必ず挟む。
+pub fn flush_if_owned(state: &ClipboardState) {
+    if !state.owns_clipboard() {
+        return;
+    }
+    if let Err(e) = unsafe { OleFlushClipboard() } {
+        log::warn!("OleFlushClipboard failed on shutdown: {:?}", e);
+    }
+}
+
 /// 切り取り中パス集合を参照して該当行を薄表示にする [`RowDecorator`]（#872）。
 ///
-/// [`ClipboardCutState`] と `Arc` 共有した集合を読むだけの軽量な装飾で、`data()`（可視行ごと・
+/// [`ClipboardState`] と `Arc` 共有した集合を読むだけの軽量な装飾で、`data()`（可視行ごと・
 /// 再描画ごと）から呼ばれても問題ない。集合が空なら常に無装飾＝現行描画と一致する。
 #[derive(Clone)]
 pub struct CutDecorator {
@@ -219,20 +258,20 @@ mod tests {
 
     #[test]
     fn default_state_is_inactive_and_never_dims() {
-        let state = ClipboardCutState::new();
-        assert!(!state.is_active());
+        let state = ClipboardState::new();
+        assert!(!state.is_cut_active());
         // 集合が空なら、どのパスも薄表示にしない（＝現行描画と一致）。
         assert!(!dimmed(&state.decorator(), "C:\\a.txt"));
     }
 
     #[test]
     fn mark_cut_dims_only_cut_paths() {
-        let mut state = ClipboardCutState::new();
+        let mut state = ClipboardState::new();
         state.mark_cut(&[
             PathBuf::from("C:\\dir\\a.txt"),
             PathBuf::from("C:\\dir\\b.txt"),
         ]);
-        assert!(state.is_active());
+        assert!(state.is_cut_active());
         let dec = state.decorator();
         // 切り取り集合に含まれるパスだけ薄表示。
         assert!(dimmed(&dec, "C:\\dir\\a.txt"));
@@ -243,29 +282,63 @@ mod tests {
 
     #[test]
     fn clear_removes_dim_and_deactivates() {
-        let mut state = ClipboardCutState::new();
+        let mut state = ClipboardState::new();
         state.mark_cut(&[PathBuf::from("C:\\dir\\a.txt")]);
         // 既存モデルへ差した装飾ハンドルは、clear 後に同じ集合を見て薄表示をやめる（Arc 共有）。
         let dec = state.decorator();
         assert!(dimmed(&dec, "C:\\dir\\a.txt"));
 
-        let changed = state.clear();
+        let changed = state.clear_cut();
         assert!(changed, "カット中からの clear は表示状態を変える");
-        assert!(!state.is_active());
+        assert!(!state.is_cut_active());
         assert!(!dimmed(&dec, "C:\\dir\\a.txt"));
 
         // 既に無装飾なら clear は何も変えない。
-        assert!(!state.clear());
+        assert!(!state.clear_cut());
     }
 
     #[test]
     fn re_marking_replaces_previous_cut_set() {
-        let mut state = ClipboardCutState::new();
+        let mut state = ClipboardState::new();
         state.mark_cut(&[PathBuf::from("C:\\dir\\a.txt")]);
         state.mark_cut(&[PathBuf::from("C:\\dir\\b.txt")]);
         let dec = state.decorator();
         // 旧集合は置き換わる。
         assert!(!dimmed(&dec, "C:\\dir\\a.txt"));
         assert!(dimmed(&dec, "C:\\dir\\b.txt"));
+    }
+
+    #[test]
+    fn nothing_placed_means_not_owner_and_not_superseded() {
+        // 一度もクリップボードへ載せていなければ、終了時フラッシュも薄表示解除も走らせない。
+        // （無条件フラッシュは他アプリの遅延データを巻き込むため、既定は「所有していない」）
+        let state = ClipboardState::new();
+        assert!(!state.owns_clipboard());
+        assert!(!state.is_superseded());
+    }
+
+    #[test]
+    fn mark_copy_records_ownership_without_dimming() {
+        // コピーは薄表示しないが、終了時フラッシュのために所有は記録する。
+        let mut state = ClipboardState::new();
+        state.mark_copy();
+        assert!(!state.is_cut_active());
+        assert!(!dimmed(&state.decorator(), "C:\\dir\\a.txt"));
+        // 記録直後はクリップボードが動いていないので所有したまま。
+        assert!(state.owns_clipboard());
+        assert!(!state.is_superseded());
+    }
+
+    #[test]
+    fn clear_cut_keeps_ownership_record() {
+        // 薄表示の解除と「自分が載せたか」は別軸。カット解除後も所有記録は残す
+        // （解除は WM_CLIPBOARDUPDATE でも走るが、そこで所有まで失わせると
+        //   自前カット直後の通知で終了時フラッシュが効かなくなる）。
+        let mut state = ClipboardState::new();
+        state.mark_cut(&[PathBuf::from("C:\\dir\\a.txt")]);
+        assert!(state.owns_clipboard());
+        state.clear_cut();
+        assert!(!state.is_cut_active());
+        assert!(state.owns_clipboard());
     }
 }

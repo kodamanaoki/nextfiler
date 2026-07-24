@@ -78,7 +78,7 @@ pub(crate) fn create_test_state_with_fs(fs: Arc<MockFileSystem>) -> WindowState 
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,
-            clipboard_cut: Default::default(),
+            clipboard: Default::default(),
         },
         services: WindowServices {
             job_manager: None,

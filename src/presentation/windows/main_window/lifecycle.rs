@@ -441,6 +441,13 @@ unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
             LayoutController::save_config(state, Some(window));
         }
 
+        // 自前で載せたクリップボードデータを実体化してから状態を捨てる（#872）。`OleSetClipboard`
+        // は参照しか残さないため、flush しないとコピー／カット後に NextFiler を閉じた時点で
+        // 貼り付けられなくなる。所有判定は `flush_if_owned` 側（他アプリのデータを巻き込まない）。
+        // ここで行うのは `WindowState`（所有判定に要る）が生きている最後の地点であり、かつ
+        // `OleUninitialize`（メッセージループ終了後）より前だから。
+        crate::presentation::itemviews::clipboard::flush_if_owned(&state.ui.clipboard);
+
         let _ = unsafe { Box::from_raw(state_ptr) };
         unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
     }

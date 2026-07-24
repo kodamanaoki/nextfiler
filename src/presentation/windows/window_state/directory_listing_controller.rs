@@ -308,7 +308,7 @@ impl DirectoryListingController {
         // pane を可変借用するため、Arc を先に clone して借用を切っておく（clone は refcount++ で安価）。
         let config_repo = state.services.config_repository.clone();
         // #872: 切り取り薄表示の装飾ハンドルも、pane を可変借用する前に取り出しておく。
-        let cut_decorator = state.ui.clipboard_cut.decorator();
+        let cut_decorator = state.ui.clipboard.decorator();
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             // 新しいモデルで一覧を差し替えるので、進行中の背景ソートは陳腐化する（#540 経路B）。
@@ -506,7 +506,7 @@ impl DirectoryListingController {
                 .get_current_path()
                 .clone();
             let saved_sort = DirectoryListingController::resolve_saved_sort(state, &current_path);
-            let cut_decorator = state.ui.clipboard_cut.decorator();
+            let cut_decorator = state.ui.clipboard.decorator();
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
@@ -685,7 +685,7 @@ impl DirectoryListingController {
         };
 
         // #872: 切り取り薄表示の装飾ハンドルを、pane を可変借用する前に取り出しておく。
-        let cut_decorator = state.ui.clipboard_cut.decorator();
+        let cut_decorator = state.ui.clipboard.decorator();
         let pane = &mut state.ui.pane_manager.panes[pane_idx];
         let tab = &mut pane.tabs[tab_idx];
         let Some(lv) = tab.list_view.as_ref() else {
