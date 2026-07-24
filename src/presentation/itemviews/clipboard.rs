@@ -1,7 +1,8 @@
 //! 選択ローカルファイルの Windows クリップボード連携（#872）。
 //!
-//! D&D（#589）と共通の [`shell_binding::shell_ui_object_of`](super::shell_binding::shell_ui_object_of)
-//! でシェル製 `IDataObject` を作り、`OleSetClipboard` でクリップボードへ載せる。カットは
+//! [`shell_binding::shell_data_object_of`](super::shell_binding::shell_data_object_of)（絶対 PIDL 経路。
+//! D&D #589 と違い親フォルダーが揃っていなくてもよい）でシェル製 `IDataObject` を作り、
+//! `OleSetClipboard` でクリップボードへ載せる。カットは
 //! `CFSTR_PREFERREDDROPEFFECT` に `DROPEFFECT_MOVE` を積み、貼り付け側（Explorer 等）へ移動を
 //! 指示する（Explorer 準拠）。ローカル FS 限定（呼び出し側が
 //! [`drag_source_local_paths`](crate::presentation::windows::window_state::file_operation_controller::FileOperationController::drag_source_local_paths)
@@ -40,8 +41,9 @@ pub fn set_clipboard_paths(paths: &[PathBuf], cut: bool) -> bool {
     if paths.is_empty() {
         return false;
     }
-    let Some(data) = (unsafe { super::shell_binding::shell_ui_object_of::<IDataObject>(paths) })
-    else {
+    // 親フォルダーが揃っていなくてもよい絶対 PIDL 経路を使う。`pinned://` 一覧のピンは別々の親に
+    // あり得るため、単一親前提の `shell_ui_object_of`（ドラッグ元と共通）では作れない選択がある。
+    let Some(data) = (unsafe { super::shell_binding::shell_data_object_of(paths) }) else {
         return false;
     };
     if cut && !set_preferred_drop_effect(&data, DROPEFFECT_MOVE) {

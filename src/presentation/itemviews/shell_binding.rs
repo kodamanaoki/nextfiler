@@ -1,17 +1,24 @@
-//! 選択ローカルパス群（**同一フォルダ内前提**）を親フォルダの `IShellFolder` へバインドし、
-//! 子（単一階層）の相対 PIDL 群に対するシェル UI オブジェクト（`IDataObject` / `IContextMenu` 等）を
-//! `GetUIObjectOf` で取得する共有ヘルパー。
+//! 選択ローカルパス群からシェル製オブジェクト（`IDataObject` / `IContextMenu` 等）を得る共有ヘルパー。
+//! 対象の親フォルダーが揃っているかで 2 つの経路を使い分ける。
 //!
-//! ファイルマネージャのドラッグ元・右クリック対象は常にアクティブペインの現在ディレクトリ＝単一の
-//! 親フォルダのため、親フォルダにバインドして子（単一階層）の PIDL を `GetUIObjectOf` へ渡す
-//! Explorer と同じ手順で得る。ドラッグ元（#589, [`super::drag_source`]）とシェルコンテキストメニュー
-//! （#797, [`super::shell_context_menu`]）が同一手順を共有する。
+//! - [`shell_ui_object_of`]（**同一フォルダ内前提**）: 親フォルダの `IShellFolder` へバインドし、
+//!   子（単一階層）の相対 PIDL 群を `GetUIObjectOf` へ渡す Explorer と同じ手順。ファイルマネージャの
+//!   ドラッグ元・右クリック対象は常にアクティブペインの現在ディレクトリ＝単一の親フォルダのため、
+//!   ドラッグ元（#589, [`super::drag_source`]）とシェルコンテキストメニュー（#797,
+//!   [`super::shell_context_menu`]）がこれを共有する。
+//! - [`shell_data_object_of`]（**親が揃っていなくてよい**）: 絶対 PIDL 群から `IShellItemArray` を作り
+//!   `BindToHandler(BHID_DataObject)` でデータオブジェクトを得る。`pinned://` 一覧のように別々の親の
+//!   項目を複数選択し得るクリップボード投入（#872, [`super::clipboard`]）が使う。
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{IBindCtx, IDataObject};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, IShellFolder, SHGetDesktopFolder};
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, ILCreateFromPathW, ILFree, IShellFolder, SHCreateShellItemArrayFromIDLists,
+    SHGetDesktopFolder,
+};
 use windows::core::{Interface, PCWSTR};
 
 /// ワイド文字列（NUL 終端）へ変換する。
@@ -19,6 +26,59 @@ pub(crate) fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_wide().collect();
     v.push(0);
     v
+}
+
+/// 選択ローカルパス群から、**親フォルダーが揃っていなくても** シェル製 `IDataObject` を作る（#872）。
+///
+/// 各パスの**絶対** PIDL から `SHCreateShellItemArrayFromIDLists` で `IShellItemArray` を作り、
+/// `BindToHandler(BHID_DataObject)` でデータオブジェクトを得る。単一の親へバインドする
+/// [`shell_ui_object_of`] と違い、`pinned://` 一覧のように別々の親にあるピンを複数選択した場合でも
+/// 1 つのデータオブジェクトへまとめられる。全パスが同一親のときも同じ結果（`CF_HDROP` /
+/// `Shell IDList Array` を備えたシェル標準のデータオブジェクト）になるため、クリップボード投入は
+/// こちらを使う（ドラッグ元 [`super::drag_source`] は Explorer と同一手順を保つため従来どおり
+/// [`shell_ui_object_of`]）。失敗時 `None`。
+///
+/// なお `SHCreateDataObject` に `pidlFolder = NULL` と絶対 PIDL を渡す形は使えない。`apidl` は
+/// `pidlFolder` からの**相対** PIDL 前提のため、エラーにはならないがファイル形式を一切持たない
+/// 空のデータオブジェクトができてしまう（実測: クリップボードに `CF_HDROP` が載らない）。
+///
+/// # Safety
+///
+/// COM 初期化済みスレッド（本アプリのメイン UI スレッド）から呼ぶこと。
+pub(crate) unsafe fn shell_data_object_of(paths: &[PathBuf]) -> Option<IDataObject> {
+    if paths.is_empty() {
+        return None;
+    }
+    unsafe {
+        // 絶対 PIDL を集める。1 つでも作れなければ全部解放して諦める。
+        let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+        let mut ok = true;
+        for p in paths {
+            let wide = to_wide(p.as_os_str());
+            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+            if pidl.is_null() {
+                ok = false;
+                break;
+            }
+            pidls.push(pidl);
+        }
+
+        let result = if ok {
+            let apidl: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
+            SHCreateShellItemArrayFromIDLists(&apidl)
+                .ok()
+                .and_then(|a| {
+                    a.BindToHandler::<Option<&IBindCtx>, IDataObject>(None, &BHID_DataObject)
+                        .ok()
+                })
+        } else {
+            None
+        };
+        for pidl in pidls {
+            ILFree(Some(pidl as *const _));
+        }
+        result
+    }
 }
 
 /// 選択ローカルパス群（同一フォルダ内前提）から、その親フォルダの `IShellFolder` 経由で
