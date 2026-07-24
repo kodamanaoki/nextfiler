@@ -25,7 +25,14 @@
 //!
 //! パス文字列のテキストコピー（#863）は [`set_clipboard_text`] が担い、載せる文字列の組み立ては
 //! [`path_text`] にある。
+//!
+//! 仮想ファイル（クラウド／アーカイブ, #874）は実体パスが無く `CF_HDROP` に載らないため、
+//! 送り出しは [`set_clipboard_virtual`]（遅延レンダリングの独自 `IDataObject`。D&D #597 と同じ
+//! 実装）、受け入れは [`file_group`]（`CFSTR_FILEDESCRIPTORW` を一時ディレクトリへ実体化）が担う。
+//! 自前で載せた仮想データを自インスタンスで貼り付けるときだけは、遅延レンダリングを経由せず
+//! [`ClipboardState::own_virtual_source`] の記録から直接クロス FS 転送へ合流する。
 
+pub mod file_group;
 pub mod path_text;
 
 use std::collections::HashSet;
@@ -263,10 +270,14 @@ pub struct ClipboardPaste {
     pub data: IDataObject,
 }
 
-/// クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っているか（#873）。メニューの
-/// 活性判定から呼ぶため、クリップボードを開かない `IsClipboardFormatAvailable` で確かめる。
+/// クリップボードに貼り付け可能なファイルが載っているか（#873, #874）。メニューの活性判定から
+/// 呼ぶため、クリップボードを開かない `IsClipboardFormatAvailable` で確かめる。
+///
+/// 実体パスの `CF_HDROP` に加え、仮想ファイル（`CFSTR_FILEDESCRIPTORW`。他アプリの添付も、
+/// 自前で載せたクラウド／アーカイブも同じ形式）も貼り付けられる（#874）。
 pub fn clipboard_has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
+        || file_group::clipboard_has_file_group()
 }
 
 /// クリップボードから貼り付け 1 回分を取り出す（#873）。ファイルが載っていなければ `None`。

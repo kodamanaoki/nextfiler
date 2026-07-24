@@ -69,6 +69,17 @@ impl FileOperationController {
             Self::finish_paste_move(state, &pending.data);
         }
 
+        // 他アプリの仮想ファイルの貼り付け（#874）で使った一時ディレクトリを片付ける。転送の
+        // 成否に依らず消す（失敗した転送の残骸を temp に積み上げない）。
+        if let Some(temp_dir) = state.ui.pending_paste_temp.remove(&job_id)
+            && let Err(e) = std::fs::remove_dir_all(&temp_dir)
+        {
+            log::warn!(
+                "failed to remove paste temp dir {}: {e}",
+                temp_dir.display()
+            );
+        }
+
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
         // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
         // Opaque を記録し、全操作の厳密逆順を保つ。
@@ -463,6 +474,7 @@ mod tests {
             pending_op_labels: Default::default(),
             pending_apply_view_props: Default::default(),
             pending_paste_move: Default::default(),
+            pending_paste_temp: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),

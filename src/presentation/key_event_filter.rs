@@ -421,6 +421,7 @@ mod tests {
                 pending_op_labels: Default::default(),
                 pending_apply_view_props: Default::default(),
                 pending_paste_move: Default::default(),
+                pending_paste_temp: Default::default(),
                 last_focused_hwnd: None,
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),

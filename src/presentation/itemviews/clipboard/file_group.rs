@@ -1,0 +1,366 @@
+//! 他アプリの仮想ファイル（`CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS`）の受け入れ（#874）。
+//!
+//! Outlook の添付やメール本体、圧縮ソフトのプレビューなど、実体パスを持たないデータは `CF_HDROP`
+//! では渡らず、記述子（何が何バイトあるか）と本体（`lindex` 指定で 1 件ずつ引く）に分かれて
+//! クリップボードへ載る。ここでは記述子を読んで**一時ディレクトリへ実体化**し、以降は
+//! ローカルファイルの貼り付け（#873）と同じ `evaluate_drop` → `submit_transfer` の経路へ流す。
+//! 宛先がクラウドでも既存のクロス FS 転送がそのまま使えるのが、この形に寄せる理由。
+//!
+//! 実体化は **UI スレッド上で同期的に**行う。`IDataObject` は取得したアパートメントに属し、
+//! ワーカースレッドへ渡すにはマーシャリング（`CoMarshalInterThreadInterfaceInStream`）が要る一方、
+//! この経路の実データはメール添付が主で小さいため、複雑さに見合わないと判断した。巨大なデータを
+//! 載せるアプリからの貼り付けでは、実体化の間 UI が止まる。
+//!
+//! 逆向き（Nextfiler のクラウド／アーカイブを他アプリへ渡す側）は
+//! [`super::set_clipboard_virtual`] と [`virtual_data_object`](crate::presentation::itemviews::virtual_data_object)。
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::System::Com::StructuredStorage::{IStorage, StgCreateDocfile};
+use windows::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, IDataObject, IStream, STGM_CREATE, STGM_READWRITE,
+    STGM_SHARE_EXCLUSIVE, TYMED_HGLOBAL, TYMED_ISTORAGE, TYMED_ISTREAM,
+};
+use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{OleGetClipboard, ReleaseStgMedium};
+use windows::Win32::UI::Shell::{CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FILEDESCRIPTORW};
+use windows::core::HSTRING;
+
+/// クリップボードの仮想ファイル群を一時ディレクトリへ実体化した結果（#874）。
+pub struct MaterializedGroup {
+    /// 実体化先の一時ディレクトリ。転送ジョブの完了後に呼び出し側が削除する。
+    pub temp_dir: PathBuf,
+    /// 転送のソースになる top-level の絶対パス（`temp_dir` 直下）。空にはならない。
+    pub paths: Vec<PathBuf>,
+}
+
+/// 記述子 1 件分（実体化に必要な情報だけ）。
+struct GroupEntry {
+    /// グループ内の相対パス（区切り正規化・安全性検証済み）。
+    rel_path: PathBuf,
+    is_dir: bool,
+}
+
+/// クリップボードに仮想ファイル群（`CFSTR_FILEDESCRIPTORW`）が載っているか。メニューの活性
+/// 判定から呼ぶため、クリップボードを開かない `IsClipboardFormatAvailable` で確かめる。
+pub fn clipboard_has_file_group() -> bool {
+    let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) };
+    cf != 0 && unsafe { IsClipboardFormatAvailable(cf) }.is_ok()
+}
+
+/// クリップボードの仮想ファイル群を一時ディレクトリへ実体化する（#874）。載っていない・記述子が
+/// 読めない・1 件も実体化できなかったときは `None`（作りかけの一時ディレクトリは消す）。
+///
+/// # Safety 前提
+///
+/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleGetClipboard` は STA COM を要求する）。
+pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
+    let data = unsafe { OleGetClipboard() }.ok()?;
+    let entries = read_descriptors(&data)?;
+    if entries.is_empty() {
+        return None;
+    }
+
+    let temp_dir = create_temp_dir()?;
+    let mut ok = true;
+    for (index, entry) in entries.iter().enumerate() {
+        let dest = temp_dir.join(&entry.rel_path);
+        if entry.is_dir {
+            ok = fs::create_dir_all(&dest).is_ok();
+        } else {
+            ok = dest.parent().is_none_or(|p| fs::create_dir_all(p).is_ok())
+                && write_contents(&data, index, &dest);
+        }
+        if !ok {
+            log::warn!(
+                "clipboard file group: failed to materialize {}",
+                entry.rel_path.display()
+            );
+            break;
+        }
+    }
+    if !ok {
+        // 一部だけ貼り付いた状態は「成功したように見えて中身が欠けている」ため作らない。
+        let _ = fs::remove_dir_all(&temp_dir);
+        return None;
+    }
+
+    let paths: Vec<PathBuf> = top_level_names(&entries)
+        .into_iter()
+        .map(|name| temp_dir.join(name))
+        .collect();
+    if paths.is_empty() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return None;
+    }
+    Some(MaterializedGroup { temp_dir, paths })
+}
+
+/// `CFSTR_FILEDESCRIPTORW`（`FILEGROUPDESCRIPTORW`）を読んで記述子一覧にする。
+///
+/// 中身は他アプリが作ったブロックなので、宣言された件数を鵜呑みにせず**実サイズと突き合わせる**。
+/// 相対名の検証（[`sanitize_rel_path`]）に 1 件でも落ちたら、一部だけ展開して残りを黙って捨てる
+/// のではなくグループ全体を諦める（`None`）。
+fn read_descriptors(data: &IDataObject) -> Option<Vec<GroupEntry>> {
+    let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) } as u16;
+    if cf == 0 {
+        return None;
+    }
+    let fmt = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        let mut medium = data.GetData(&fmt).ok()?;
+        let entries = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let size = GlobalSize(medium.u.hGlobal);
+            let p = GlobalLock(medium.u.hGlobal) as *const u8;
+            if p.is_null() {
+                None
+            } else {
+                let parsed = parse_group_descriptor(p, size);
+                let _ = GlobalUnlock(medium.u.hGlobal);
+                parsed
+            }
+        } else {
+            None
+        };
+        ReleaseStgMedium(&mut medium);
+        entries
+    }
+}
+
+/// `FILEGROUPDESCRIPTORW`（`cItems` + `FILEDESCRIPTORW` 配列, ともに `packed(1)`）を解釈する。
+/// `size` はブロックの実バイト数で、宣言件数がこれを超えていたら壊れたデータとして `None`。
+///
+/// # Safety
+///
+/// `p` は少なくとも `size` バイト読める有効なポインタであること。
+unsafe fn parse_group_descriptor(p: *const u8, size: usize) -> Option<Vec<GroupEntry>> {
+    let fd_size = std::mem::size_of::<FILEDESCRIPTORW>();
+    if size < 4 {
+        return None;
+    }
+    let count = unsafe { std::ptr::read_unaligned(p as *const u32) } as usize;
+    if count == 0 || size < 4 + count.checked_mul(fd_size)? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        // packed 構造体なので未アライン読みで丸ごとコピーしてから参照する。
+        let fd: FILEDESCRIPTORW =
+            unsafe { std::ptr::read_unaligned(p.add(4 + i * fd_size) as *const FILEDESCRIPTORW) };
+        let name_chars = fd.cFileName;
+        let end = name_chars.iter().position(|&c| c == 0).unwrap_or(260);
+        let name = String::from_utf16_lossy(&name_chars[..end]);
+        let rel_path = sanitize_rel_path(&name)?;
+        out.push(GroupEntry {
+            rel_path,
+            is_dir: fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+        });
+    }
+    Some(out)
+}
+
+/// グループ内相対名を検証して `PathBuf` にする。想定外なら `None`。
+///
+/// `cFileName` は送り手のアプリが自由に書ける文字列なので、そのまま一時ディレクトリへ join すると
+/// `..\..\` や `C:\` で**ディレクトリ外へ書き出せてしまう**。区切りは `\` / `/` の両方を受け、
+/// 各成分が空・`.`・`..`・ドライブ指定（`:` を含む）のいずれかなら弾く。
+fn sanitize_rel_path(name: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut components = 0usize;
+    for part in name.split(['\\', '/']) {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+            return None;
+        }
+        out.push(part);
+        components += 1;
+    }
+    if components == 0 { None } else { Some(out) }
+}
+
+/// 記述子から top-level（グループ直下）の名前を、記述子の順序を保って重複なく取り出す。
+fn top_level_names(entries: &[GroupEntry]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let Some(first) = entry.rel_path.components().next() else {
+            continue;
+        };
+        let name = PathBuf::from(first.as_os_str());
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// `lindex = index` の `CFSTR_FILECONTENTS` を `dest` へ書き出す。成功で `true`。
+///
+/// 媒体は送り手が選ぶため 3 種すべて要求する。`IStream`（一般的なファイル）、`HGLOBAL`（小さい
+/// データ）、`IStorage`（Outlook のメール本体など複合ドキュメント）。
+fn write_contents(data: &IDataObject, index: usize, dest: &Path) -> bool {
+    let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16;
+    if cf == 0 {
+        return false;
+    }
+    let fmt = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: index as i32,
+        tymed: (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0) as u32,
+    };
+    unsafe {
+        let Ok(mut medium) = data.GetData(&fmt) else {
+            return false;
+        };
+        let tymed = medium.tymed;
+        let ok = if tymed == TYMED_ISTREAM.0 as u32 {
+            match medium.u.pstm.as_ref() {
+                Some(stream) => write_stream(stream, dest),
+                None => false,
+            }
+        } else if tymed == TYMED_HGLOBAL.0 as u32 {
+            let size = GlobalSize(medium.u.hGlobal);
+            let p = GlobalLock(medium.u.hGlobal) as *const u8;
+            if p.is_null() {
+                false
+            } else {
+                let bytes = std::slice::from_raw_parts(p, size);
+                let ok = fs::write(dest, bytes).is_ok();
+                let _ = GlobalUnlock(medium.u.hGlobal);
+                ok
+            }
+        } else if tymed == TYMED_ISTORAGE.0 as u32 {
+            match medium.u.pstg.as_ref() {
+                Some(storage) => write_storage(storage, dest),
+                None => false,
+            }
+        } else {
+            false
+        };
+        ReleaseStgMedium(&mut medium);
+        ok
+    }
+}
+
+/// `IStream` の残り全体を `dest` へ書き出す。成功で `true`。
+///
+/// `Read` は要求より少なく返してよい（`S_FALSE`）。0 バイト返却を終端とみなす。
+fn write_stream(stream: &IStream, dest: &Path) -> bool {
+    let Ok(mut file) = fs::File::create(dest) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut read: u32 = 0;
+        let hr = unsafe {
+            stream.Read(
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len() as u32,
+                Some(&mut read),
+            )
+        };
+        if hr.is_err() {
+            return false;
+        }
+        if read == 0 {
+            break;
+        }
+        if file.write_all(&buf[..read as usize]).is_err() {
+            return false;
+        }
+    }
+    file.flush().is_ok()
+}
+
+/// `IStorage`（複合ドキュメント）を `dest` へ複合ファイルとして書き出す。成功で `true`。
+fn write_storage(storage: &IStorage, dest: &Path) -> bool {
+    let path = HSTRING::from(dest.as_os_str());
+    let mode = STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+    let Ok(dest_storage) = (unsafe { StgCreateDocfile(&path, mode, None) }) else {
+        return false;
+    };
+    unsafe {
+        if storage.CopyTo(None, None, &dest_storage).is_err() {
+            return false;
+        }
+        dest_storage.Commit(0).is_ok()
+    }
+}
+
+/// 実体化先の一時ディレクトリを作る。他プロセス・同プロセスの連続貼り付けと衝突しないよう、
+/// プロセス ID・時刻・単調増加のカウンターを混ぜた名前にする。
+fn create_temp_dir() -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("nextfiler-paste-{pid}-{stamp}-{seq}"));
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(rel: &str, is_dir: bool) -> GroupEntry {
+        GroupEntry {
+            rel_path: sanitize_rel_path(rel).expect("valid rel path"),
+            is_dir,
+        }
+    }
+
+    #[test]
+    fn sanitize_accepts_nested_names_and_normalizes_separators() {
+        assert_eq!(
+            sanitize_rel_path("dir\\sub\\a.txt"),
+            Some(PathBuf::from("dir").join("sub").join("a.txt"))
+        );
+        // 送り手が `/` 区切りで書いてくることもある。
+        assert_eq!(
+            sanitize_rel_path("dir/a.txt"),
+            Some(PathBuf::from("dir").join("a.txt"))
+        );
+    }
+
+    #[test]
+    fn sanitize_rejects_escapes_out_of_the_temp_dir() {
+        // 親への遡上・絶対パス・ドライブ指定は一時ディレクトリの外へ書けてしまう。
+        assert_eq!(sanitize_rel_path(".."), None);
+        assert_eq!(sanitize_rel_path("..\\..\\evil.txt"), None);
+        assert_eq!(sanitize_rel_path("C:\\evil.txt"), None);
+        assert_eq!(sanitize_rel_path("\\evil.txt"), None);
+        assert_eq!(sanitize_rel_path("dir\\.\\a.txt"), None);
+        assert_eq!(sanitize_rel_path(""), None);
+    }
+
+    #[test]
+    fn top_level_names_dedupe_and_keep_descriptor_order() {
+        let entries = vec![
+            entry("dir", true),
+            entry("dir\\a.txt", false),
+            entry("dir\\sub\\b.txt", false),
+            entry("c.txt", false),
+        ];
+        assert_eq!(
+            top_level_names(&entries),
+            vec![PathBuf::from("dir"), PathBuf::from("c.txt")]
+        );
+    }
+}
