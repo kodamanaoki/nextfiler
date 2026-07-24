@@ -153,6 +153,15 @@ pub const IDM_CLIPBOARD_COPY: usize = 188;
 /// 既存の [`IDM_EDIT_CUT`]（`M`＝ペイン間転送）とは別動作。ローカル FS 限定。
 pub const IDM_CLIPBOARD_CUT: usize = 189;
 
+/// 選択項目のフルパスをテキストとしてクリップボードへコピーする（#863）。ファイルの実体を
+/// 載せる [`IDM_CLIPBOARD_COPY`] とは別で、載せるのは文字列（`CF_UNICODETEXT`）のみ。
+pub const IDM_COPY_PATH: usize = 193;
+/// 選択項目の名前（拡張子込み）だけをテキストとしてクリップボードへコピーする（#863）。
+pub const IDM_COPY_NAME: usize = 194;
+/// 選択項目が属するフォルダーのパスをテキストとしてクリップボードへコピーする（#863）。
+/// 既定のキー割当は持たず、コンテキストメニュー / メニューバー / コマンドパレットから実行する。
+pub const IDM_COPY_PARENT_PATH: usize = 195;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {
@@ -220,6 +229,10 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Separator,
             MenuNode::Item(IDM_CLIPBOARD_COPY),
             MenuNode::Item(IDM_CLIPBOARD_CUT),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_COPY_PATH),
+            MenuNode::Item(IDM_COPY_NAME),
+            MenuNode::Item(IDM_COPY_PARENT_PATH),
             MenuNode::Separator,
             MenuNode::Item(IDM_EDIT_SELECT_ALL),
         ],

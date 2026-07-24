@@ -44,6 +44,24 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。
+        {
+            use crate::presentation::itemviews::clipboard::path_text::PathTextKind;
+            let kind = if id_val == menu::IDM_COPY_PATH {
+                Some(PathTextKind::Full)
+            } else if id_val == menu::IDM_COPY_NAME {
+                Some(PathTextKind::Name)
+            } else if id_val == menu::IDM_COPY_PARENT_PATH {
+                Some(PathTextKind::Parent)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                FileOperationController::handle_copy_path_text(state, window, kind);
+                return Some(LRESULT(0));
+            }
+        }
+
         if id_val == menu::IDM_EDIT_DELETE {
             FileOperationController::handle_delete_paths(state, window);
             return Some(LRESULT(0));

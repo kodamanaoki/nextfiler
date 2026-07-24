@@ -22,6 +22,8 @@ pub const KEY_P: u16 = 0x50;
 pub const KEY_U: u16 = 0x55;
 pub const KEY_BACKSLASH: u16 = 0xDC;
 pub const KEY_F: u16 = 0x46;
+/// `V`。パス（`V`）/ 名前（`Shift+V`）のクリップボードコピー（#863）。
+pub const KEY_V: u16 = 0x56;
 /// `S`。Omnibar 検索モード（Search モード）の起動キー（#649）。
 pub const KEY_S: u16 = 0x53;
 pub const KEY_Q: u16 = 0x51;
