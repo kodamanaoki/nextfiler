@@ -6,7 +6,7 @@ use crate::presentation::dialogs::property_dialog::PropertyDialog;
 use crate::presentation::dialogs::timestamp_dialog::TimestampDialog;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::undo_controller::{
-    AttrChangeItem, OperationRecord, TimestampChangeItem,
+    AttrChangeItem, JobHistoryContext, OperationRecord, TimestampChangeItem,
 };
 use crate::presentation::windows::window_state::{FileOperationController, NavigationController};
 use std::path::PathBuf;
@@ -74,14 +74,18 @@ impl FilePropertiesController {
             entries.push((item.path.clone(), new));
         }
 
+        // 途中キャンセル・部分失敗でも「実際に適用できた分」だけが履歴へ載るよう、専用の
+        // ForwardBulkChange 文脈で登録する（#939）。
         let record = OperationRecord::SetAttributes {
             fs: active_fs.clone(),
             items: undo_items,
         };
         state.ui.current_op_label = Some(crate::fl!("op-change-attributes"));
-        FileOperationController::with_job_manager_recorded(state, Some(record), |jm| {
-            jm.request_change_attributes(entries, active_fs)
-        });
+        FileOperationController::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardBulkChange(record)),
+            |jm| jm.request_change_attributes(entries, active_fs),
+        );
         LayoutController::restore_focus(state);
     }
 
@@ -141,14 +145,17 @@ impl FilePropertiesController {
             entries.push((item.path.clone(), spec));
         }
 
+        // 属性変更と同じく、実際に適用できた subset だけを履歴へ載せる（#939）。
         let record = OperationRecord::UpdateTimestamps {
             fs: active_fs.clone(),
             items: undo_items,
         };
         state.ui.current_op_label = Some(crate::fl!("op-update-timestamps"));
-        FileOperationController::with_job_manager_recorded(state, Some(record), |jm| {
-            jm.request_update_timestamps(entries, active_fs, Some(window.into()))
-        });
+        FileOperationController::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardBulkChange(record)),
+            |jm| jm.request_update_timestamps(entries, active_fs, Some(window.into())),
+        );
         LayoutController::restore_focus(state);
     }
 

@@ -194,6 +194,25 @@ fn report_item_progress(ctx: &JobContext, total: usize, processed: usize, path: 
     });
 }
 
+/// 一括変更ジョブ（属性/タイムスタンプ）が「実際に適用できた対象」を Undo 基盤へ運ぶ（#939）。
+///
+/// **成否に関わらず**書き出すのが要点で、途中キャンセル・部分失敗のときに適用済み分だけを
+/// 取り消せるようにする。これを載せないと、半分だけ変更された状態が履歴に残らず、次の Undo が
+/// 「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。`run_job` が `execute` の戻り値に
+/// 関わらず `ctx.transfer_undo` を `take()` して完了通知へ載せる契約に乗っている。
+///
+/// `TransferUndoInfo.items` は copy/move 用の `(src, dest)` 対の枠なので、対象が 1 パスしかない
+/// 本ジョブでは同じパスを両側に入れて「適用できたパス」の集合として使う。
+fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
+    *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        items: applied.into_iter().map(|p| (p.clone(), p)).collect(),
+        clean,
+        // 属性/タイムスタンプ変更は上書きも move の出所残存も伴わない。
+        overwrote: false,
+        move_source_retained: false,
+    });
+}
+
 fn unsupported_write_err() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -368,17 +387,30 @@ impl FileJob for ChangeAttributesJob {
             return Err(unsupported_write_err());
         };
         let total = self.entries.len();
+        let mut applied: Vec<PathBuf> = Vec::new();
+        let mut error = None;
         for (i, (path, attributes)) in self.entries.iter().enumerate() {
             if ctx
                 .cancellation_token
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
+                error = Some(AppError::OperationCancelled);
                 break;
             }
             report_item_progress(ctx, total, i, path);
-            w.set_attributes(path, *attributes)?;
+            match w.set_attributes(path, *attributes) {
+                Ok(()) => applied.push(path.clone()),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
         }
-        Ok(())
+        write_applied_subset(ctx, applied, error.is_none());
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -741,17 +773,30 @@ impl FileJob for UpdateTimestampsJob {
             return Err(unsupported_write_err());
         };
         let total = self.entries.len();
+        let mut applied: Vec<PathBuf> = Vec::new();
+        let mut error = None;
         for (i, (path, ts)) in self.entries.iter().enumerate() {
             if ctx
                 .cancellation_token
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
+                error = Some(AppError::OperationCancelled);
                 break;
             }
             report_item_progress(ctx, total, i, path);
-            w.update_timestamps(path, ts.created, ts.modified, ts.accessed, self.hwnd)?;
+            match w.update_timestamps(path, ts.created, ts.modified, ts.accessed, self.hwnd) {
+                Ok(()) => applied.push(path.clone()),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
         }
-        Ok(())
+        write_applied_subset(ctx, applied, error.is_none());
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 

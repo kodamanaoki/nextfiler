@@ -11,6 +11,9 @@ pub type CompletionLog = (usize, Result<(), String>);
 pub struct CapturingFileOperationNotifier {
     pub progress: Arc<Mutex<Vec<ProgressInfo>>>,
     pub completions: Arc<Mutex<Vec<CompletionLog>>>,
+    /// 完了通知に載った `TransferUndoInfo`（実績）。ジョブが「実際に適用/転送できた分」を
+    /// 成否に関わらず正しく報告しているかを検証するために保持する（#939）。
+    pub transfer_undos: Arc<Mutex<Vec<Option<crate::application::job_manager::TransferUndoInfo>>>>,
 }
 
 impl Default for CapturingFileOperationNotifier {
@@ -24,6 +27,7 @@ impl CapturingFileOperationNotifier {
         Self {
             progress: Arc::new(Mutex::new(Vec::new())),
             completions: Arc::new(Mutex::new(Vec::new())),
+            transfer_undos: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -41,10 +45,11 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         _job_id: JobId,
         op_type: usize,
         result: Result<(), AppError>,
-        _transfer_undo: Option<crate::application::job_manager::TransferUndoInfo>,
+        transfer_undo: Option<crate::application::job_manager::TransferUndoInfo>,
     ) {
         let res: Result<(), String> = result.map_err(|e| e.to_string());
         self.completions.lock().unwrap().push((op_type, res));
+        self.transfer_undos.lock().unwrap().push(transfer_undo);
     }
 }
 

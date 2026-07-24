@@ -207,6 +207,48 @@ pub struct PendingBatchRename {
     pub undo: BatchRenameUndo,
 }
 
+/// 属性/タイムスタンプ一括変更の前向きレコードを、完了通知が返した「実際に適用できたパス」だけへ
+/// 絞り込む（#939）。
+///
+/// `undo_info.items` は適用に成功したパスの集合（対象が 1 パスなので `(p, p)` 対で運ばれる）。
+/// 全件成功なら投入時のリストと一致し、途中キャンセル・部分失敗ならその前半だけになる。成否に
+/// 関わらず呼ばれ、1 件も適用できていなければ実変更が無いので `None`（記録せず古い Undo を塞がない）。
+/// WindowState を介さない純粋ロジック。
+fn build_bulk_change_record(
+    record: OperationRecord,
+    undo_info: Option<TransferUndoInfo>,
+) -> Option<OperationRecord> {
+    let applied: std::collections::HashSet<PathBuf> = undo_info
+        .map(|i| i.items.into_iter().map(|(p, _)| p).collect())
+        .unwrap_or_default();
+    match record {
+        OperationRecord::SetAttributes { fs, items } => {
+            let items: Vec<AttrChangeItem> = items
+                .into_iter()
+                .filter(|i| applied.contains(&i.path))
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                Some(OperationRecord::SetAttributes { fs, items })
+            }
+        }
+        OperationRecord::UpdateTimestamps { fs, items } => {
+            let items: Vec<TimestampChangeItem> = items
+                .into_iter()
+                .filter(|i| applied.contains(&i.path))
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                Some(OperationRecord::UpdateTimestamps { fs, items })
+            }
+        }
+        // 投入側で一括変更レコードと対にしているため他種別は来ない。念のため素通しする。
+        other => Some(other),
+    }
+}
+
 /// `PendingBatchRename` と完了時の `TransferUndoInfo` から `BatchRename` レコードを確定する（#935）。
 ///
 /// `undo_info.items` は実際に rename が成功した `(旧パス, 新パス)` 対。全件成功なら投入時の
@@ -552,6 +594,11 @@ pub enum JobHistoryContext {
     /// 突き合わせ、実際に改名できた分だけの `BatchRename` を `undo_stack` へ push する。
     /// 途中キャンセル・部分失敗でも成功分を 1 バッチとして取り消せるようにするため。
     ForwardBatchRename(PendingBatchRename),
+    /// 属性/タイムスタンプ一括変更の前向き操作（#939）。**成否に関わらず**完了通知の実績
+    /// （`TransferUndoInfo` = 実際に適用できたパス）と突き合わせ、その subset だけの
+    /// `SetAttributes` / `UpdateTimestamps` を `undo_stack` へ push する。途中キャンセル・
+    /// 部分失敗でも適用済み分を正確に取り消せるようにするため。
+    ForwardBulkChange(OperationRecord),
     /// Undo の逆操作。成功で `redo_stack` へ、失敗で `undo_stack` へ戻す。
     Undo(OperationRecord),
     /// Redo の再適用。成功で `undo_stack` へ、失敗で `redo_stack` へ戻す。
@@ -631,6 +678,16 @@ impl UndoState {
                     self.redo_stack.clear();
                 }
             }
+            JobHistoryContext::ForwardBulkChange(record) => {
+                // 成功・部分失敗・キャンセルのいずれでも、実際に適用できた分だけを記録する（#939）。
+                // 成功時のみ記録にすると、途中でエラー／キャンセルして数件だけ変更が残ったときに
+                // 履歴へ載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                // 逆に全件を記録すると、適用されなかった項目まで Redo で変更してしまう。
+                if let Some(record) = build_bulk_change_record(record, undo_info) {
+                    self.undo_stack.push(record);
+                    self.redo_stack.clear();
+                }
+            }
             JobHistoryContext::Undo(record) => {
                 if success {
                     self.redo_stack.push(record);
@@ -681,11 +738,13 @@ impl UndoController {
     /// 前向き操作の投入時にレコードを pending 登録する。`with_job_manager_recorded` 経由で
     /// 採番された `JobId` に紐付ける。完了成功で `undo_stack` へ昇格する。
     pub fn register_forward(state: &mut WindowState, job_id: JobId, record: OperationRecord) {
-        state
-            .ui
-            .undo
-            .pending
-            .insert(job_id, JobHistoryContext::Forward(record));
+        Self::register_pending(state, job_id, JobHistoryContext::Forward(record));
+    }
+
+    /// 任意の履歴文脈を pending 登録する。`Forward` 以外の文脈（#939 の
+    /// [`JobHistoryContext::ForwardBulkChange`] など）を投入側から登録するための入口。
+    pub fn register_pending(state: &mut WindowState, job_id: JobId, ctx: JobHistoryContext) {
+        state.ui.undo.pending.insert(job_id, ctx);
     }
 
     /// 完了通知受信時の履歴解決。
@@ -2300,6 +2359,19 @@ mod tests {
         }
     }
 
+    /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
+    fn applied_info(paths: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: paths
+                .iter()
+                .map(|p| (PathBuf::from(p), PathBuf::from(p)))
+                .collect(),
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+        }
+    }
+
     #[test]
     fn set_attributes_lifecycle_forward_then_undo_then_redo() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -2311,8 +2383,9 @@ mod tests {
 
         // Forward 成功 → undo_stack へ昇格（Opaque ではなく実レコード）。
         let fwd = JobId::from_raw(940);
-        s.pending.insert(fwd, JobHistoryContext::Forward(rec));
-        s.apply_completion(fwd, true, None);
+        s.pending
+            .insert(fwd, JobHistoryContext::ForwardBulkChange(rec));
+        s.apply_completion(fwd, true, Some(applied_info(&["C:\\a.txt"])));
         assert_eq!(s.undo_stack.len(), 1);
         assert!(matches!(
             s.undo_stack.last(),
@@ -2334,5 +2407,88 @@ mod tests {
         s.apply_completion(redo_id, true, None);
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn bulk_change_records_only_applied_subset_on_partial_failure() {
+        // 3 件投入し 2 件だけ適用できて失敗したケース。**失敗でも**適用済み 2 件だけを記録する。
+        // 記録しないと部分変更が履歴に残らず次の Undo が 1 つ前の操作を取り消し、全件記録すると
+        // 適用されなかった項目まで Redo で変更してしまう（#939）。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::SetAttributes {
+            fs,
+            items: vec![
+                attr_item("C:\\a.txt", 0, 1),
+                attr_item("C:\\b.txt", 0, 1),
+                attr_item("C:\\c.txt", 0, 1),
+            ],
+        };
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(950);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBulkChange(rec));
+
+        s.apply_completion(id, false, Some(applied_info(&["C:\\a.txt", "C:\\b.txt"])));
+
+        assert_eq!(s.undo_stack.len(), 1, "失敗でも適用済み分は記録する");
+        match s.undo_stack.last() {
+            Some(OperationRecord::SetAttributes { items, .. }) => {
+                let paths: Vec<&PathBuf> = items.iter().map(|i| &i.path).collect();
+                assert_eq!(
+                    paths,
+                    vec![&PathBuf::from("C:\\a.txt"), &PathBuf::from("C:\\b.txt")],
+                    "適用できた 2 件だけに絞られる"
+                );
+            }
+            other => panic!("unexpected record: {}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn bulk_change_records_nothing_when_no_item_applied() {
+        // 1 件も適用できていなければ実変更が無いので記録しない（古い Undo を塞がない）。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::UpdateTimestamps {
+            fs,
+            items: vec![TimestampChangeItem {
+                path: PathBuf::from("C:\\a.txt"),
+                old: FileTimestamps::default(),
+                new: FileTimestamps {
+                    modified: Some(std::time::UNIX_EPOCH),
+                    ..Default::default()
+                },
+            }],
+        };
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(951);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBulkChange(rec));
+
+        s.apply_completion(id, false, Some(applied_info(&[])));
+
+        assert!(s.undo_stack.is_empty());
+        assert!(s.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn bulk_change_cancelled_keeps_applied_subset_undoable() {
+        // 途中キャンセル（成功扱いでない完了）でも適用済み分は取り消せる（#939）。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::SetAttributes {
+            fs,
+            items: vec![attr_item("C:\\a.txt", 0, 1), attr_item("C:\\b.txt", 0, 1)],
+        };
+        let mut s = UndoState::default();
+        // 既存の redo 系列は新たな前向き変更で無効化される。
+        s.redo_stack.push(opaque());
+        let id = JobId::from_raw(952);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBulkChange(rec));
+
+        s.apply_completion(id, false, Some(applied_info(&["C:\\a.txt"])));
+
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(s.undo_stack[0].is_undoable());
+        assert!(s.redo_stack.is_empty(), "実変更があったので redo は無効化");
     }
 }

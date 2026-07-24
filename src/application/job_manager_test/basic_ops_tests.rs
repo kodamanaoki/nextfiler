@@ -419,6 +419,51 @@ fn test_request_update_timestamps_multi() {
 }
 
 #[test]
+fn test_update_timestamps_partial_failure_reports_applied_subset() {
+    // 途中で失敗しても「実際に適用できた分」を完了通知へ載せる（#939）。これが無いと部分変更が
+    // Undo 履歴に残らず、次の Ctrl+Z が 1 つ前の無関係な操作を取り消してしまう。
+    use crate::domain::file_system::FileTimestamps;
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let c = PathBuf::from("C:\\test\\c.txt");
+    // 2 件目で失敗させる。
+    fs.set_error(b.clone(), "boom".to_string());
+
+    let ts = FileTimestamps {
+        modified: Some(std::time::UNIX_EPOCH),
+        ..Default::default()
+    };
+    service.request_update_timestamps(
+        vec![(a.clone(), ts), (b.clone(), ts), (c.clone(), ts)],
+        fs.clone(),
+        None,
+    );
+
+    thread::sleep(Duration::from_millis(100));
+
+    // 失敗した 2 件目で停止し、3 件目は試行しない。
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], CallLog::UpdateTimestamps(a.clone()));
+    assert_eq!(calls[1], CallLog::UpdateTimestamps(b));
+
+    // 完了通知はエラー。ただし適用済みの 1 件目だけが実績として載る。
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績が載っていること");
+    assert!(!info.clean, "部分失敗なので clean=false");
+    let applied: Vec<&PathBuf> = info.items.iter().map(|(p, _)| p).collect();
+    assert_eq!(applied, vec![&a], "成功した 1 件目だけが適用済み");
+}
+
+#[test]
 fn test_request_duplicate_item() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());

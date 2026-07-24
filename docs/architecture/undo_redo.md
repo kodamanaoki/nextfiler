@@ -63,9 +63,12 @@ Application   JobManager (job_manager.rs)
   「何もしない」＝厳密な逆順を保ち、古い可逆操作を飛び越えない。
 - **`SetAttributes` / `UpdateTimestamps`**（#939）は属性/タイムスタンプの一括変更を **1 ダイアログ適用 =
   1 操作**として記録する。旧値は投入前（UI スレッド、属性はキャッシュ済み `FileItem.attributes`、日時は
-  `read_timestamps` / `last_modified`）に確定できるため、copy/move のような完了時確定ではなく Rename/Create
-  と同じ `Forward` 経路で登録する。逆適用は削除を伴わない絶対値設定なので、部分失敗しても未変更項目への
-  再設定は無害（冪等的）。
+  `read_timestamps` / `last_modified`）に確定できるので投入時にレコードを組み立てるが、**確定は完了時**に
+  `ForwardBulkChange` 文脈で行い、ジョブが報告した「実際に適用できたパス」の subset だけへ絞る
+  （batch rename と同じ扱い）。全件をそのまま記録すると、途中キャンセルで適用されなかった項目まで Redo が
+  変更してしまい、逆に成功時のみ記録すると、部分失敗で数件だけ変わった状態が履歴に載らず次の Undo が
+  「その 1 つ前の操作」を取り消してしまう。逆適用は削除を伴わない絶対値設定なので冪等的で、subset に対して
+  安全に適用できる。
 - `Move` は同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向・別アカウント間, #542）の
   双方を 1 種別で表す。逆操作の `request_move_items` が `is_same_filesystem` でネイティブ move と
   戻し転送を自動選択する。
@@ -125,7 +128,7 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | 経路 | 投入側 | pending 文脈 | 完了時の確定 |
 | --- | --- | --- | --- |
 | 可逆な単純操作 | `with_job_manager_recorded(record)` | `Forward(record)` | 成功で `record` をそのまま push |
-| 属性/タイムスタンプ一括変更 | `with_job_manager_recorded(SetAttributes / UpdateTimestamps)` | `Forward(record)` | 成功で `record` をそのまま push（旧値は投入前に捕捉済み, #939） |
+| 属性/タイムスタンプ一括変更 | `with_job_manager_history` → `register_pending` | `ForwardBulkChange(record)` | `build_bulk_change_record` で**実際に適用できた分だけ**に絞って確定（成否を問わない, #939） |
 | copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
