@@ -1,7 +1,9 @@
 //! プレゼンテーション層のユーティリティ
 
 use crate::application::job_manager::WindowHandle;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
+use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
 /// Win32 の `HWND` を application 境界の [`WindowHandle`] へ変換する。JobManager の
@@ -121,6 +123,71 @@ pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
     true
 }
 
+/// ハイライト選択（`is_selected`）の要約（#680）。`..` を除く選択件数、ファイルのみのサイズ
+/// 合計、ファイルを 1 つ以上含むか。フォルダーはサイズに含めない（Explorer 準拠・再帰計算
+/// しない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SelectionSummary {
+    pub count: usize,
+    pub size: u64,
+    pub has_file: bool,
+}
+
+/// 選択項目の参照列から要約を集計する（#680）。`..`（ParentDir）は件数にもサイズにも含めない。
+///
+/// ステータスバーは選択が変わるたびにこれを呼ぶため、`FileItem` を複製せず参照のまま畳み込む。
+/// 呼び出し側（ビュー）はモデル上の参照をそのまま渡せる。
+pub fn summarize_selection<'a>(items: impl Iterator<Item = &'a FileItem>) -> SelectionSummary {
+    let mut s = SelectionSummary::default();
+    for item in items {
+        if item.file_type == FileType::ParentDir {
+            continue;
+        }
+        s.count += 1;
+        if !item.is_dir() {
+            s.size = s.size.saturating_add(item.size);
+            s.has_file = true;
+        }
+    }
+    s
+}
+
+/// バイト数を人間可読な文字列へ整形する（ステータスバーの選択サイズ・ディスク容量、
+/// プレビューのメタ行で共有 #680）。1024 進で B/KB/MB/GB/TB、B のみ整数、他は小数第1位。
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[0])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// `GetDiskFreeSpaceExW` で空き/総容量を問い合わせられるローカルディスクパスなら、その物理
+/// パスを返す（ステータスバーのドライブ空き容量表示 #680）。
+///
+/// 対象はドライブレター配下（`C:\...` の [`std::path::Prefix::Disk`] / `VerbatimDisk`）のみ。
+/// UNC（`\\server\share`）・クラウド・アーカイブ内・疑似 FS セクションは `None`（`as_physical_path`
+/// が `Physical` のみ `Some` を返すため、Disk 接頭辞判定と併せて非ディスクを弾く）。
+pub fn local_disk_query_path(vpath: &VirtualPath) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let path = vpath.as_physical_path()?;
+    match path.components().next() {
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            Some(path.clone())
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +246,132 @@ mod tests {
         assert!(!supports_apply_view_props(&VirtualPath::from_physical(
             PathBuf::from(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_PERSONAL_PATH)
         )));
+    }
+
+    // ─── 選択サマリ（#680） ─────────────────────────────────────────────────
+
+    fn file_item(name: &str, size: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    fn folder_item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn parent_item() -> FileItem {
+        FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// サイズはファイルのみ合算し、フォルダーは件数には入るがサイズには効かないこと。
+    #[test]
+    fn test_summarize_selection_sums_files_only() {
+        let items = [
+            file_item("a.txt", 100),
+            folder_item("dir"),
+            file_item("b.bin", 924),
+        ];
+        let sel = summarize_selection(items.iter());
+        assert_eq!(sel.count, 3, "folders are counted in the selection total");
+        assert_eq!(
+            sel.size, 1024,
+            "only file sizes are summed; folders add nothing"
+        );
+        assert!(sel.has_file);
+    }
+
+    /// フォルダーだけの選択は `has_file=false`（サイズを出さない側へ倒す）。
+    #[test]
+    fn test_summarize_selection_folders_only_reports_no_file() {
+        let items = [folder_item("a"), folder_item("b")];
+        let sel = summarize_selection(items.iter());
+        assert_eq!(sel.count, 2);
+        assert_eq!(sel.size, 0);
+        assert!(!sel.has_file);
+    }
+
+    /// `..`（ParentDir）は件数にもサイズにも含めない。
+    #[test]
+    fn test_summarize_selection_excludes_parent_dir() {
+        let items = [parent_item(), file_item("a.txt", 10)];
+        let sel = summarize_selection(items.iter());
+        assert_eq!(sel.count, 1);
+        assert_eq!(sel.size, 10);
+    }
+
+    /// 選択なしは空要約（セグメントを出さない側へ倒す）。
+    #[test]
+    fn test_summarize_selection_empty() {
+        let sel = summarize_selection([].iter());
+        assert_eq!(sel, SelectionSummary::default());
+    }
+
+    #[test]
+    fn test_format_size_units() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn test_local_disk_query_path_accepts_drive_letters() {
+        // ドライブレター配下は物理パスをそのまま返す（空き容量問い合わせ対象）。
+        assert_eq!(
+            local_disk_query_path(&VirtualPath::from_physical(PathBuf::from(r"C:\Users\foo"))),
+            Some(PathBuf::from(r"C:\Users\foo"))
+        );
+        assert_eq!(
+            local_disk_query_path(&VirtualPath::from_physical(PathBuf::from(r"D:\"))),
+            Some(PathBuf::from(r"D:\"))
+        );
+    }
+
+    #[test]
+    fn test_local_disk_query_path_rejects_unc_and_non_physical() {
+        // UNC（\\server\share）は取得対象外（受け入れ条件: 非対応FSでは出ない）。
+        assert_eq!(
+            local_disk_query_path(&VirtualPath::from_physical(PathBuf::from(
+                r"\\server\share\dir"
+            ))),
+            None
+        );
+        // クラウド（非 Physical）は対象外。
+        assert_eq!(
+            local_disk_query_path(&VirtualPath::GoogleDrive {
+                segments: vec![("root".into(), "Google Drive".into())],
+            }),
+            None
+        );
+        // 疑似 FS セクション見出しは Physical だがドライブレターを持たないため対象外。
+        assert_eq!(
+            local_disk_query_path(&VirtualPath::from_physical(PathBuf::from(
+                crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH
+            ))),
+            None
+        );
     }
 
     #[test]

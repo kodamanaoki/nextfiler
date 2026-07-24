@@ -89,6 +89,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn get_focused_item_index(&self) -> Option<i32> {
         self.focused_index().map(|i| i as i32)
     }
+    fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
+        self.selection_summary()
+    }
     fn ensure_visible(&self, index: i32) {
         if index >= 0 {
             self.ensure_visible(index as usize);

@@ -157,11 +157,6 @@ impl NetworkHandler {
             };
             log::info!("Token refresh timer stopped on Microsoft 365 logout");
 
-            if let Some(sb) = &state.ui.ui_components.status_bar {
-                sb.set_part_text(1, "");
-                sb.set_part_text(2, "");
-            }
-
             state.services.cloud_fs.set_sharepoint(None);
             state.services.cloud_fs.set_onedrive_business(None);
 
@@ -661,10 +656,6 @@ impl NetworkHandler {
             };
             log::info!("OneDrive Personal token refresh timer stopped on logout");
 
-            if let Some(sb) = &state.ui.ui_components.status_bar {
-                sb.set_part_text(3, "");
-            }
-
             state.services.cloud_fs.set_onedrive_personal(None);
 
             StatusUiController::update_status_bar(state);
@@ -775,10 +766,6 @@ impl NetworkHandler {
                 )
             };
             log::info!("Google Drive token refresh timer stopped on logout");
-
-            if let Some(sb) = &state.ui.ui_components.status_bar {
-                sb.set_part_text(3, "");
-            }
 
             state.services.cloud_fs.set_google_drive(None);
 
