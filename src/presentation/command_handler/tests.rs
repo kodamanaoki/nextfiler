@@ -100,6 +100,29 @@ impl TestSetup {
         self.state.ui.ui_components.toolbar = Some(Box::new(toolbar));
     }
 
+    /// 2 ペイン表示にし、逆ペイン（index 1）を `other_path` へ寄せる（#869）。
+    ///
+    /// `view_factory` を差し替えるのは、既定の `WindowsViewFactory` が null 親ウィンドウでは
+    /// 子ウィンドウを生成できないため。逆ペインを別パスへ動かすのは同期テストの前提で、
+    /// `set_dual_mode` は新ペインをアクティブペインと同じパスで作る（そのままでは
+    /// 「同期した」と「元から同じ」を区別できない）。`attach_job_manager` より先に呼ぶこと
+    /// （ここでの refresh がテスト対象の列挙要求に混ざらないようにする）。
+    fn make_dual_panes(&mut self, other_path: &str) {
+        use crate::presentation::windows::window_state::{
+            NavigationController, PaneLifecycleController,
+        };
+        self.state.services.view_factory = Arc::new(crate::tests::mocks::MockViewFactory);
+        PaneLifecycleController::set_dual_mode(&mut self.state, true, HWND(std::ptr::null_mut()));
+        assert_eq!(self.state.ui.pane_manager.panes.len(), 2);
+        NavigationController::set_path(&mut self.state, 1, VirtualPath::from_string(other_path))
+            .expect("逆ペインを別パスへ寄せられるべき");
+        assert_ne!(
+            self.state.ui.pane_manager.panes[0].get_current_path(),
+            self.state.ui.pane_manager.panes[1].get_current_path(),
+            "同期テストの前提として 2 ペインは別パスを開いているべき"
+        );
+    }
+
     /// 列挙ジョブを実行する `JobManager` を据え、投入パスの受信口を返す（#977）。
     ///
     /// `WindowState::new` は `job_manager: None` で始まるため、これが無いと
@@ -266,6 +289,160 @@ fn test_handle_control_events_address_bar() {
     assert!(res.is_some());
     assert_eq!(res.unwrap(), LRESULT(0));
 }
+/// `O`（[`menu::IDM_PANE_SYNC_TO_OTHER`]）で逆ペインがアクティブペインのパスへナビゲートし、
+/// アクティブペイン自身は動かないこと（#869）。
+#[test]
+fn pane_sync_to_other_navigates_the_other_pane_to_the_active_path() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+    let active_path = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .clone();
+
+    let res = NavigationHandler::handle(
+        window,
+        &mut setup.state,
+        menu::IDM_PANE_SYNC_TO_OTHER as u32,
+    );
+    assert_eq!(res, Some(LRESULT(0)));
+
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("逆ペインへの列挙要求が投入されるべき");
+    assert_eq!(
+        requested, active_path,
+        "逆ペインはアクティブペインと同じパスへナビゲートすべき"
+    );
+    assert!(
+        setup.state.ui.pane_manager.panes[1]
+            .active_tab()
+            .in_flight_listing
+            .is_some(),
+        "逆ペインのアクティブタブに列挙ジョブが載るべき"
+    );
+    assert!(
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .is_none(),
+        "同期元のアクティブペインは動かないべき"
+    );
+    assert_eq!(
+        setup.state.ui.pane_manager.active_pane_index, 0,
+        "同期でアクティブペインは移らないべき"
+    );
+}
+
+/// `Shift+O`（[`menu::IDM_PANE_SYNC_FROM_OTHER`]）は逆方向で、アクティブペインが逆ペインの
+/// パスへナビゲートすること（#869）。`O` と取り違えていないことを固定する。
+#[test]
+fn pane_sync_from_other_navigates_the_active_pane_to_the_other_path() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+    let other_path = setup.state.ui.pane_manager.panes[1]
+        .get_current_path()
+        .clone();
+
+    let res = NavigationHandler::handle(
+        window,
+        &mut setup.state,
+        menu::IDM_PANE_SYNC_FROM_OTHER as u32,
+    );
+    assert_eq!(res, Some(LRESULT(0)));
+
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("アクティブペインへの列挙要求が投入されるべき");
+    assert_eq!(
+        requested, other_path,
+        "アクティブペインは逆ペインと同じパスへナビゲートすべき"
+    );
+    assert!(
+        setup.state.ui.pane_manager.panes[1]
+            .active_tab()
+            .in_flight_listing
+            .is_none(),
+        "同期元の逆ペインは動かないべき"
+    );
+}
+
+/// 既に同じパスを開いている 2 ペインでは、同期しても列挙を投入しないこと（#869）。
+/// 同一パスの履歴を積まないための短絡を固定する。
+#[test]
+fn pane_sync_does_nothing_when_both_panes_are_already_on_the_same_path() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    // アクティブペインを逆ペインと同じパスへ寄せる（初期パス `C:\` は `MockFileSystem` に
+    // 実体が無く列挙できないため、両ペインを実体のある `C:\test_dir` で揃える）。
+    let other_path = setup.state.ui.pane_manager.panes[1]
+        .get_current_path()
+        .clone();
+    crate::presentation::windows::window_state::NavigationController::set_path(
+        &mut setup.state,
+        0,
+        other_path,
+    )
+    .expect("アクティブペインを逆ペインと同じパスへ寄せられるべき");
+    assert_eq!(
+        setup.state.ui.pane_manager.panes[0].get_current_path(),
+        setup.state.ui.pane_manager.panes[1].get_current_path(),
+    );
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = NavigationHandler::handle(
+        window,
+        &mut setup.state,
+        menu::IDM_PANE_SYNC_TO_OTHER as u32,
+    );
+    assert_eq!(res, Some(LRESULT(0)));
+    assert!(
+        setup.state.ui.pane_manager.panes[1]
+            .active_tab()
+            .in_flight_listing
+            .is_none(),
+        "同一パスなら列挙を投入しないべき"
+    );
+    assert!(
+        requested_paths
+            .recv_timeout(Duration::from_millis(200))
+            .is_err(),
+        "同一パスなら列挙要求は飛ばないべき"
+    );
+}
+
+/// シングルペイン表示では同期先が無いため、コマンドは消費するがナビゲートしないこと（#869）。
+#[test]
+fn pane_sync_does_nothing_in_single_pane_view() {
+    let mut setup = TestSetup::new();
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+    assert_eq!(setup.state.ui.pane_manager.panes.len(), 1);
+
+    for id in [menu::IDM_PANE_SYNC_TO_OTHER, menu::IDM_PANE_SYNC_FROM_OTHER] {
+        let res = NavigationHandler::handle(window, &mut setup.state, id as u32);
+        assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    }
+
+    assert!(
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .is_none(),
+        "シングルペインでは列挙を投入しないべき"
+    );
+    assert!(
+        requested_paths
+            .recv_timeout(Duration::from_millis(200))
+            .is_err(),
+        "シングルペインでは列挙要求は飛ばないべき"
+    );
+}
+
 #[test]
 fn test_handle_navigation_unknown_id() {
     let mut setup = TestSetup::new();

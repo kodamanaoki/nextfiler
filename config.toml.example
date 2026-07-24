@@ -139,6 +139,7 @@ mode = "system"
 #   フォーカス非依存:
 #     new_folder new_file execute duplicate delete copy move rename
 #     toggle_registered_folder pin_folder undo redo copy_path copy_name
+#     pane_sync_to_other pane_sync_from_other
 #     view_single_pane view_dual_pane view_tree omnibar_edit
 #     nav_end_reserved nav_goto registered_folders_dialog nav_root
 #     tab_new tab_close tab_prev tab_next

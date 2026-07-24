@@ -23,6 +23,7 @@ toast-clipboard-local-only = クリップボードにはローカルファイル
 toast-clipboard-failed = クリップボードへの設定に失敗しました
 toast-path-copied = クリップボードにコピーしました ({$count} 件)
 toast-clipboard-paste-failed = この場所には貼り付けできません
+toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要です
 menu-file-exit = 終了(&X)
 menu-file-open = 開く(&O)
 menu-file-properties = 属性の変更(&A)
@@ -149,6 +150,8 @@ cmd-box-logout = Box からログアウト
 cmd-cloud-manage = クラウド接続の管理
 cmd-nav-up = 上へ
 cmd-edit-select-all = すべて選択
+cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
+cmd-pane-sync-from-other = このペインを逆ペインに合わせる
 
 # コマンドバー（#677）
 cmd-overflow = その他のコマンド
@@ -165,6 +168,8 @@ accel-edit-select-all = Home
 accel-nav-up = Backspace
 accel-copy-path = V
 accel-copy-name = Shift+V
+accel-pane-sync-to-other = O
+accel-pane-sync-from-other = Shift+O
 
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: 接続済み

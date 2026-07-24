@@ -23,6 +23,7 @@ toast-clipboard-local-only = Only local files can be copied to the clipboard
 toast-clipboard-failed = Failed to set the clipboard
 toast-path-copied = Copied to the clipboard ({$count})
 toast-clipboard-paste-failed = Cannot paste into this location
+toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
 menu-file-properties = Properties(&A)
@@ -149,6 +150,8 @@ cmd-box-logout = Sign out of Box
 cmd-cloud-manage = Manage Cloud Connections
 cmd-nav-up = Up
 cmd-edit-select-all = Select All
+cmd-pane-sync-to-other = Sync Other Pane to This One
+cmd-pane-sync-from-other = Sync This Pane to the Other One
 
 # Command bar (#677)
 cmd-overflow = More commands
@@ -165,6 +168,8 @@ accel-edit-select-all = Home
 accel-nav-up = Backspace
 accel-copy-path = V
 accel-copy-name = Shift+V
+accel-pane-sync-to-other = O
+accel-pane-sync-from-other = Shift+O
 
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: Connected

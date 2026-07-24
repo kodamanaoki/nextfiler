@@ -172,6 +172,18 @@ pub const BINDINGS: &[Binding] = &[
     // 既定キーを持たない（英字 1 文字あたりの枠が単独と `Shift+` の 2 つしか無いため）。
     b(Chord::plain(KEY_V), Scope::Any, menu::IDM_COPY_PATH),
     b(Chord::shift(KEY_V), Scope::Any, menu::IDM_COPY_NAME),
+    // 2 ペインのパス同期（#869）。`Shift+O` は明示束縛が必須で、無いと Shift フォールバックで
+    // `O`（逆方向）へ落ちる。
+    b(
+        Chord::plain(KEY_O),
+        Scope::Any,
+        menu::IDM_PANE_SYNC_TO_OTHER,
+    ),
+    b(
+        Chord::shift(KEY_O),
+        Scope::Any,
+        menu::IDM_PANE_SYNC_FROM_OTHER,
+    ),
     // 表示モード / Omnibar。
     b(Chord::plain(KEY_1), Scope::Any, menu::IDM_VIEW_SINGLE_PANE),
     b(Chord::plain(KEY_2), Scope::Any, menu::IDM_VIEW_DUAL_PANE),
@@ -259,6 +271,16 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     c("redo", Scope::Any, menu::IDM_EDIT_REDO),
     c("copy_path", Scope::Any, menu::IDM_COPY_PATH),
     c("copy_name", Scope::Any, menu::IDM_COPY_NAME),
+    c(
+        "pane_sync_to_other",
+        Scope::Any,
+        menu::IDM_PANE_SYNC_TO_OTHER,
+    ),
+    c(
+        "pane_sync_from_other",
+        Scope::Any,
+        menu::IDM_PANE_SYNC_FROM_OTHER,
+    ),
     c("view_single_pane", Scope::Any, menu::IDM_VIEW_SINGLE_PANE),
     c("view_dual_pane", Scope::Any, menu::IDM_VIEW_DUAL_PANE),
     c("view_tree", Scope::Any, menu::IDM_VIEW_TREE),
@@ -600,6 +622,25 @@ mod tests {
                 .iter()
                 .any(|b| b.command == menu::IDM_COPY_PARENT_PATH)
         );
+    }
+
+    #[test]
+    fn pane_sync_keys_resolve_in_both_scopes() {
+        // O / Shift+O はフォーカス非依存（#869）。同期はアクティブペイン基準で、ツリーに
+        // フォーカスがあっても同じコマンドになる。
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::plain(KEY_O), scope),
+                Some(menu::IDM_PANE_SYNC_TO_OTHER)
+            );
+            // Shift 専用束縛が完全一致で先に決まり、修飾フォールバックで O（逆方向）へ落ちない。
+            assert_eq!(
+                command_for(Chord::shift(KEY_O), scope),
+                Some(menu::IDM_PANE_SYNC_FROM_OTHER)
+            );
+        }
+        // 横取り対象（リストの型入力へ流さない）。
+        assert!(intercept_in_view(KEY_O));
     }
 
     #[test]
