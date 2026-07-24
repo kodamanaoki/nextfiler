@@ -244,6 +244,7 @@ impl WindowState {
             // If the intent was to remove `search_state`, please provide a snippet that
             // correctly removes it or replaces it with a valid field.
             search_state,
+            disk_space: None,
             processing_tasks_count: 0,
             progress_dialog: None,
             progress_dialog_job: None,

@@ -106,6 +106,15 @@ impl SelectionManager {
         self.selected.iter().copied().collect()
     }
 
+    /// ハイライト選択インデックスを昇順で走査する（`Vec` を確保しない, #680）。
+    ///
+    /// ステータスバーの選択サマリは選択・フォーカスが動くたびに集計し直すため、10 万件を
+    /// 全選択した状態では [`Self::selected_indices`] の `Vec` 確保だけで無視できない。
+    /// 集計のように結果を持ち回らない用途はこちらを使う。
+    pub fn selected_iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.selected.iter().copied()
+    }
+
     /// ハイライト選択されている件数（`BTreeSet::len` で O(1)）。要約の差分検知に使う。
     pub fn selected_count(&self) -> usize {
         self.selected.len()

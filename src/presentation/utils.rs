@@ -1,6 +1,7 @@
 //! プレゼンテーション層のユーティリティ
 
 use crate::application::job_manager::WindowHandle;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -122,6 +123,35 @@ pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
     true
 }
 
+/// ハイライト選択（`is_selected`）の要約（#680）。`..` を除く選択件数、ファイルのみのサイズ
+/// 合計、ファイルを 1 つ以上含むか。フォルダーはサイズに含めない（Explorer 準拠・再帰計算
+/// しない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SelectionSummary {
+    pub count: usize,
+    pub size: u64,
+    pub has_file: bool,
+}
+
+/// 選択項目の参照列から要約を集計する（#680）。`..`（ParentDir）は件数にもサイズにも含めない。
+///
+/// ステータスバーは選択が変わるたびにこれを呼ぶため、`FileItem` を複製せず参照のまま畳み込む。
+/// 呼び出し側（ビュー）はモデル上の参照をそのまま渡せる。
+pub fn summarize_selection<'a>(items: impl Iterator<Item = &'a FileItem>) -> SelectionSummary {
+    let mut s = SelectionSummary::default();
+    for item in items {
+        if item.file_type == FileType::ParentDir {
+            continue;
+        }
+        s.count += 1;
+        if !item.is_dir() {
+            s.size = s.size.saturating_add(item.size);
+            s.has_file = true;
+        }
+    }
+    s
+}
+
 /// バイト数を人間可読な文字列へ整形する（ステータスバーの選択サイズ・ディスク容量、
 /// プレビューのメタ行で共有 #680）。1024 進で B/KB/MB/GB/TB、B のみ整数、他は小数第1位。
 pub fn format_size(bytes: u64) -> String {
@@ -216,6 +246,84 @@ mod tests {
         assert!(!supports_apply_view_props(&VirtualPath::from_physical(
             PathBuf::from(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_PERSONAL_PATH)
         )));
+    }
+
+    // ─── 選択サマリ（#680） ─────────────────────────────────────────────────
+
+    fn file_item(name: &str, size: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    fn folder_item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn parent_item() -> FileItem {
+        FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// サイズはファイルのみ合算し、フォルダーは件数には入るがサイズには効かないこと。
+    #[test]
+    fn test_summarize_selection_sums_files_only() {
+        let items = [
+            file_item("a.txt", 100),
+            folder_item("dir"),
+            file_item("b.bin", 924),
+        ];
+        let sel = summarize_selection(items.iter());
+        assert_eq!(sel.count, 3, "folders are counted in the selection total");
+        assert_eq!(
+            sel.size, 1024,
+            "only file sizes are summed; folders add nothing"
+        );
+        assert!(sel.has_file);
+    }
+
+    /// フォルダーだけの選択は `has_file=false`（サイズを出さない側へ倒す）。
+    #[test]
+    fn test_summarize_selection_folders_only_reports_no_file() {
+        let items = [folder_item("a"), folder_item("b")];
+        let sel = summarize_selection(items.iter());
+        assert_eq!(sel.count, 2);
+        assert_eq!(sel.size, 0);
+        assert!(!sel.has_file);
+    }
+
+    /// `..`（ParentDir）は件数にもサイズにも含めない。
+    #[test]
+    fn test_summarize_selection_excludes_parent_dir() {
+        let items = [parent_item(), file_item("a.txt", 10)];
+        let sel = summarize_selection(items.iter());
+        assert_eq!(sel.count, 1);
+        assert_eq!(sel.size, 10);
+    }
+
+    /// 選択なしは空要約（セグメントを出さない側へ倒す）。
+    #[test]
+    fn test_summarize_selection_empty() {
+        let sel = summarize_selection([].iter());
+        assert_eq!(sel, SelectionSummary::default());
     }
 
     #[test]

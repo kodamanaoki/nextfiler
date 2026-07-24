@@ -1,10 +1,10 @@
 use super::WindowState;
 use super::{state::FocusedPane, tree_controller::TreeController};
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toolbar::CommandContext;
-use crate::presentation::utils::{format_size, local_disk_query_path};
+use crate::presentation::utils::{SelectionSummary, format_size, local_disk_query_path};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
@@ -12,16 +12,6 @@ use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 /// マルチパートではなく 1 パートへフラットに合成するため（#670 Fluent 方針）、視覚的な
 /// 間隔で区切る。
 const STATUS_SEGMENT_SEP: &str = "    ";
-
-/// ハイライト選択（`is_selected`）の要約（#680）。`..` を除く選択件数、ファイルのみのサイズ
-/// 合計、ファイルを 1 つ以上含むか。フォルダーはサイズに含めない（Explorer 準拠・再帰計算
-/// しない）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct SelectionSummary {
-    count: usize,
-    size: u64,
-    has_file: bool,
-}
 
 /// ステータスバー Part 0 に並べる情報セグメント（#680）。
 ///
@@ -35,23 +25,6 @@ enum StatusSegment {
     Selection { count: usize, size: u64 },
     SelectionSimple { count: usize },
     Disk { free: u64, total: u64 },
-}
-
-/// 選択された `FileItem` 群から要約を作る（#680）。`..`（ParentDir）は件数にもサイズにも
-/// 含めない。サイズはファイルのみ合算（フォルダーは Explorer 同様に加算しない）。
-fn summarize_selection(selected: &[FileItem]) -> SelectionSummary {
-    let mut s = SelectionSummary::default();
-    for item in selected {
-        if item.file_type == FileType::ParentDir {
-            continue;
-        }
-        s.count += 1;
-        if !item.is_dir() {
-            s.size += item.size;
-            s.has_file = true;
-        }
-    }
-    s
 }
 
 /// Part 0 に出すセグメント列を決める（#680・純粋）。件数は常に先頭、選択は 1 件以上で追加、
@@ -266,6 +239,11 @@ impl StatusUiController {
     }
 
     pub fn update_status_bar(state: &mut WindowState) {
+        // ディスク空き容量はここでだけ問い合わせる（#680）。`GetDiskFreeSpaceExW` は UI スレッド
+        // 上の同期呼び出しなので、選択が動くたびではなく、ナビゲーション・ファイル操作完了など
+        // この経路を通る節目に限って更新する。値は `update_status_info` が読む。
+        StatusUiController::refresh_disk_space(state);
+
         // Part 0: 件数 / 選択 / ディスク空き容量（または処理中）。
         StatusUiController::update_status_info(state);
 
@@ -282,14 +260,36 @@ impl StatusUiController {
         StatusUiController::update_command_states(state);
     }
 
+    /// アクティブペインの現在パスから `state.ui.disk_space` を取り直す（#680）。
+    /// ローカルドライブ配下でなければ `None`（UNC/クラウド/疑似 FS では容量を出さない）。
+    fn refresh_disk_space(state: &mut WindowState) {
+        let disk = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .and_then(|pane| local_disk_query_path(pane.get_current_path()))
+            .and_then(|p| disk_free_total(&p));
+        state.ui.disk_space = disk;
+    }
+
     /// ステータスバー Part 0（件数 / 選択 / ディスク空き容量）だけを更新する（#680）。
     ///
-    /// クラウドアイコン（Part 1）の更新は認証状態の問い合わせ（I/O を伴い得る）を含むため、
-    /// 選択が変わるたびに走らせたくない。選択変更（`ILVN_COMMAND_TARGET_CHANGED`）からは
-    /// この軽量経路だけを呼び、フル更新 [`Self::update_status_bar`] は使わない。
+    /// **項目総数に依存しない処理だけで構成すること。** この関数は選択変更
+    /// （`ILVN_COMMAND_TARGET_CHANGED`）から呼ばれ、その通知は矢印キー移動のような
+    /// フォーカス移動ごとにも同期送信される。10 万件フォルダーで一覧を全走査したり
+    /// `FileItem` を複製したりすると、キー操作のたびに固まる。したがって:
+    /// - 件数は `..` の有無を先頭 1 件だけ見て総数から引く（O(1)）。
+    /// - 選択集計はビュー側の [`selection_summary`] に委ね、複製せず選択件数ぶんだけ走る。
+    /// - ディスク容量は問い合わせず、[`Self::refresh_disk_space`] が更新した値を読むだけ。
+    ///
+    /// クラウドアイコン（Part 1）の更新も認証状態の問い合わせ（I/O を伴い得る）を含むため
+    /// ここには置かず、フル更新 [`Self::update_status_bar`] 側に残す。
     ///
     /// 処理中（バックグラウンドジョブ）は件数より優先して表示する（従来挙動）。検索・ネット
     /// ワーク系の一時メッセージも Part 0 を直接書くため、それらは次にここが走るまで残る。
+    ///
+    /// [`selection_summary`]: crate::presentation::components::specs::ItemListViewOperation::selection_summary
     pub fn update_status_info(state: &WindowState) {
         let Some(pane) = state
             .ui
@@ -309,33 +309,26 @@ impl StatusUiController {
             return;
         }
 
-        // 単一ソース化 (#625): 件数はモデルから数える（`..` を除く）。
         let mut visible = 0usize;
         let mut filtered = false;
         let mut total = 0usize;
-        let mut selected: Vec<FileItem> = Vec::new();
+        let mut sel = SelectionSummary::default();
         if let Some(lv) = &pane.active_tab().list_view {
-            lv.for_each_item(&mut |_i, _id, item| {
-                if item.file_type != FileType::ParentDir {
-                    visible += 1;
-                }
-            });
+            // 単一ソース化 (#625): 件数はモデルから引く（`..` を除く）。`..` があれば必ず先頭
+            // なので、総数から先頭分だけ差し引けば全走査は要らない（O(1)）。
+            let n = lv.get_item_count().max(0) as usize;
+            let has_parent = lv
+                .item_at(0)
+                .map(|it| it.file_type == FileType::ParentDir)
+                .unwrap_or(false);
+            visible = n.saturating_sub(has_parent as usize);
             // 即時フィルタ有効時は「N / M 件」を出す（#642）。N=可視, M=全件（`..` 除く）。
             filtered = lv.filter_active();
             total = lv.total_item_count();
-            // ハイライト選択（`is_selected`）の件数とサイズ。表示 index から `FileItem` を引く。
-            for idx in lv.get_selected_item_indices() {
-                if let Some(item) = lv.item_at(idx as usize) {
-                    selected.push(item);
-                }
-            }
+            sel = lv.selection_summary();
         }
-        let sel = summarize_selection(&selected);
 
-        // ディスク空き容量はローカルドライブ配下のときだけ。UNC/クラウド/疑似 FS では出さない。
-        let disk = local_disk_query_path(pane.get_current_path()).and_then(|p| disk_free_total(&p));
-
-        let segments = build_status_segments(visible, filtered, total, sel, disk);
+        let segments = build_status_segments(visible, filtered, total, sel, state.ui.disk_space);
         sb.set_text(&compose_status_text(&segments));
     }
 
@@ -792,72 +785,9 @@ mod tests {
     }
 
     // ─── ステータスバー情報セグメント（#680） ───────────────────────────────────
-
-    fn file_item(name: &str, size: u64) -> FileItem {
-        FileItem::new(
-            name.to_string(),
-            PathBuf::from(format!("C:\\{name}")),
-            FileType::File,
-            size,
-            None,
-            0,
-        )
-    }
-
-    fn folder_item(name: &str) -> FileItem {
-        FileItem::new(
-            name.to_string(),
-            PathBuf::from(format!("C:\\{name}")),
-            FileType::Directory,
-            0,
-            None,
-            0,
-        )
-    }
-
-    fn parent_item() -> FileItem {
-        FileItem::new(
-            "..".to_string(),
-            PathBuf::from("C:\\"),
-            FileType::ParentDir,
-            0,
-            None,
-            0,
-        )
-    }
-
-    /// サイズはファイルのみ合算し、フォルダーは件数には入るがサイズには効かないこと。
-    #[test]
-    fn summarize_selection_sums_files_only() {
-        let sel = summarize_selection(&[
-            file_item("a.txt", 100),
-            folder_item("dir"),
-            file_item("b.bin", 924),
-        ]);
-        assert_eq!(sel.count, 3, "folders are counted in the selection total");
-        assert_eq!(
-            sel.size, 1024,
-            "only file sizes are summed; folders add nothing"
-        );
-        assert!(sel.has_file);
-    }
-
-    /// フォルダーだけの選択は `has_file=false`（サイズを出さない側へ倒す）。
-    #[test]
-    fn summarize_selection_folders_only_reports_no_file() {
-        let sel = summarize_selection(&[folder_item("a"), folder_item("b")]);
-        assert_eq!(sel.count, 2);
-        assert_eq!(sel.size, 0);
-        assert!(!sel.has_file);
-    }
-
-    /// `..`（ParentDir）は件数にもサイズにも含めない。
-    #[test]
-    fn summarize_selection_excludes_parent_dir() {
-        let sel = summarize_selection(&[parent_item(), file_item("a.txt", 10)]);
-        assert_eq!(sel.count, 1);
-        assert_eq!(sel.size, 10);
-    }
+    //
+    // 選択集計そのもの（`summarize_selection`）は `presentation::utils` 側でテストする。
+    // ここではセグメントの取捨選択だけを固定する。
 
     /// 非選択・非フィルタ・非ディスクなら件数セグメントのみ。
     #[test]

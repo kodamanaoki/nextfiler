@@ -97,6 +97,14 @@ pub struct UIState {
     pub theme_state: ThemeState,
     pub search_state: SearchState,
 
+    /// アクティブペインの現在パスがあるドライブの `(空き, 総容量)` バイト（#680）。
+    /// `GetDiskFreeSpaceExW` は同期呼び出しのため、ナビゲーション・ファイル操作完了など
+    /// [`StatusUiController::update_status_bar`] を通る節目でだけ更新し、選択変更のたびに
+    /// 問い合わせ直さない。ローカルドライブ配下でない（UNC/クラウド/疑似FS）ときは `None`。
+    ///
+    /// [`StatusUiController::update_status_bar`]: super::StatusUiController::update_status_bar
+    pub disk_space: Option<(u64, u64)>,
+
     // File Operation Status
     pub processing_tasks_count: usize,
     /// 進捗ダイアログ（同時に表示するのは常に 1 つ。Exclusive レーンは直列実行のため）。

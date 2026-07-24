@@ -2004,6 +2004,7 @@ mod tests {
                 ui_components: UIComponents::default(),
                 theme_state: ThemeState::new(Theme::new(&None)),
                 search_state: SearchState::default(),
+                disk_space: None,
                 processing_tasks_count: 0,
                 progress_dialog: None,
                 progress_dialog_job: None,
