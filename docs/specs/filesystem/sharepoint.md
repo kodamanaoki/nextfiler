@@ -38,6 +38,27 @@ SharePoint Online のリソース階層を NextFiler のファイルシステム
 | `SharePointDrive` | `id`, `name`, `drive_type` | ドライブ情報の保持 |
 | `SharePointItem` | `id`, `name`, `size`, `is_folder`, `last_modified`, `web_url: Option<String>` | ファイル/フォルダーのメタデータ |
 
+### 1.4 ファイルシステムの型構成
+
+SharePoint は Graph 双子（OneDrive / SharePoint）の共通基盤 `GraphFileSystem<P>` に載っており、
+`SharePointFileSystem` は**型エイリアス**である（`sharepoint_filesystem.rs`）:
+
+```rust
+pub type SharePointFileSystem = GraphFileSystem<SharePointProvider>;
+```
+
+| 型 | 所在 | 用途 |
+| --- | --- | --- |
+| `GraphFileSystem<P>` | `graph_filesystem.rs` | `FileSystem` / `WritableFileSystem` トレイトの実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url` / `sharing_url_cache` と provider を保持し、delete/copy/move の外側ループと 202 Accepted → monitor URL ポーリングを担う |
+| `SharePointProvider` | `sharepoint_filesystem.rs` | `GraphProvider` 実装。SharePoint 固有の差分（`/drives/{drive_id}` ルート・site/drive の非同期解決・`{driveId, id}` の parentReference・ドライブ跨ぎ禁止・401 再試行・共有リンク解決）を担う。`drive_id_cache` を provider 内状態として保持 |
+| `SharePointCtx` | `sharepoint_filesystem.rs` | パス解決コンテキスト。`parse_drive_path()` の結果（`site_url` / `drive_id_or_name` / `item_path`）に解決済み `drive_id` を加えたもの |
+| `GraphWriter` | `graph_filesystem/writer.rs` | アップロードの `Write` 実装（`GraphUploadMode::SimplePut` / `UploadSession` を内包）。OneDrive と共通 |
+| `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
+
+`GraphProvider` トレイトに切り出されている provider 固有点は `resolve_context` / `item_path` /
+`content_root` / `build_result_path` / `dest_parent_reference` / `is_sharing_url` /
+`list_sharing_url` / `should_refresh_on_unauthorized` / `make_error` である。
+
 ---
 
 ## 2. アクセス方法
@@ -71,7 +92,7 @@ https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports/2024
 
 SharePoint の「リンクのコピー」で生成される共有リンク（`/:f:/s/` や `/:g:/s/` 等を含む URL）をアドレスバーに貼り付けることでアクセスできる。
 
-**判定条件** (`SharePointFileSystem::is_sharing_url`): `/:` と `:/s/` または `:/g/` を含む文字列。
+**判定条件** (`sharing::is_sharing_url`、`GraphProvider::is_sharing_url` 経由で共通基盤から呼ばれる): `/:` と `:/s/` または `:/g/` を含む文字列。
 
 **解決フロー**:
 
@@ -135,11 +156,15 @@ VirtualPath::parse_sharepoint_url_parts(&url)
 
 ### 3.3 drive_id の解決フロー
 
-`VirtualPath::SharePoint` は drive_id を保持しない。Graph API 呼び出し時に `SharePointFileSystem` がライブラリ名から都度解決し、`(site_url, library_name)` をキーとして `drive_id_cache` にキャッシュする:
+`VirtualPath::SharePoint` は drive_id を保持しない。Graph API 呼び出し時に
+`SharePointProvider::resolve_context()` がライブラリ名から都度解決し、`(site_url, library_name)`
+をキーとして `SharePointProvider::drive_id_cache` にキャッシュする（キャッシュは provider 内状態で、
+共通基盤 `GraphFileSystem<P>` は provider 非依存のフィールドのみを持つ）。解決の実体は
+`sharepoint_filesystem/sharing.rs` の関数群:
 
 ```text
 1. parse_sharepoint_url_parts(url) → (site_url, library_name, item_path)
-2. SharePointFileSystem.resolve_drive_id_cached(site_url, library_name)
+2. sharing::resolve_drive_id_cached(fs, site_url, library_name)
    └── キャッシュヒット時はそのまま返す
    └── キャッシュミス時:
        a. resolve_site_id(site_url) → site_id
@@ -168,7 +193,7 @@ VirtualPath::SharePoint { url } => {
 }
 ```
 
-`SharePointFileSystem.parse_drive_path()` が `https://` URL を検出して `parse_sharepoint_url_parts()` に委譲し、`(site_url, library_name, item_path)` タプルを返す。
+`sharing::parse_drive_path()`（`sharepoint_filesystem/sharing.rs`）が `https://` URL を検出して `parse_sharepoint_url_parts()` に委譲し、`(site_url, library_name, item_path)` タプルを返す。
 
 ### 3.6 共有リンクの正規パス解決
 
@@ -226,7 +251,10 @@ VirtualPath::SharePoint { url } => {
 
 ## 5. ファイルシステム要素の操作
 
-`SharePointFileSystem` は `FileSystem` トレイトと `WritableFileSystem` トレイトを実装する。
+`SharePointFileSystem`（= `GraphFileSystem<SharePointProvider>`）は `FileSystem` トレイトと
+`WritableFileSystem` トレイトを実装する。トレイトメソッドの本体は共通基盤側にあり、
+`SharePointProvider` は URL ルート（`/drives/{driveId}`）と site/drive 解決・結果パス構築・
+parentReference の組み立てだけを差し込む。
 
 ### 5.1 実装状況
 
@@ -242,26 +270,29 @@ VirtualPath::SharePoint { url } => {
 | コピー | `copy_items` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /drives/{id}/root:/{path}` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
-| フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /drives/{id}/items/{parentId}/children` |
+| フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /drives/{id}/root:/{parentPath}:/children`（ライブラリルート直下は `POST /drives/{id}/root/children`） |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /drives/{id}/root:/{path}:/content` |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
 
 ### 5.2 ファイルのダウンロード（`open_read`）
 
-ダウンロードはバックグラウンドスレッドでストリーミング実行される:
+ダウンロードは Graph 双子共通の `graph_filesystem/download.rs` から、クラウド FS 共通プリミティブ
+`spawn_streaming_download()`（`cloud_primitives.rs`）を呼んでバックグラウンドスレッドで
+ストリーミング実行される:
 
-1. メタデータ解決（`drive_id` キャッシュ検索）を同期的に実行
+1. パス解決（`resolve_context` = `drive_id` キャッシュ検索を含む）を同期的に実行
 2. バックグラウンドスレッドに専用のシングルスレッド Tokio ランタイムを生成
 3. `GET /drives/{driveId}/root:/{path}:/content` から `response.chunk()` で逐次受信
-4. 受信チャンクを `sync_channel(4)` 経由で `SharePointStreamingReader` に送信
+4. 受信チャンクを `sync_channel(4)` 経由で `CloudStreamingReader` に送信
 5. 呼び出し元は `Read::read()` でチャンクを消費し、実際のネットワーク速度に律速される
 
 これにより `cross_fs_copy_items` がリアルなダウンロード進捗を報告できる。
 
 ### 5.3 ファイルのアップロード（`open_write`）
 
-`SharePointWriter` はファイルサイズに応じて2つのアップロード戦略を切り替える:
+Graph 双子共通の `GraphWriter`（`graph_filesystem/writer.rs`）がファイルサイズに応じて
+2つのアップロード戦略（`GraphUploadMode`）を切り替える:
 
 | サイズ | 戦略 | 定数 |
 | --- | --- | --- |
@@ -281,7 +312,7 @@ VirtualPath::SharePoint { url } => {
 4. チャンク失敗時は最大 `MAX_CHUNK_RETRIES = 3` 回リトライ
 5. キャンセル要求 (`AtomicBool`) はチャンク送信前に確認
 
-`conflictBehavior = "replace"` はセッション作成時のボディで指定する。
+`conflictBehavior = "replace"` はセッション作成ボディの `item` オブジェクト内で指定する。
 
 ### 5.4 コピー操作（`copy_items`）
 
@@ -302,7 +333,8 @@ POST /drives/{driveId}/root:/{srcPath}:/copy?@microsoft.graph.conflictBehavior=r
 
 **制約**:
 
-- 同一ドライブ内のみ対応。クロスドライブコピーは `"Cross-drive copy is not supported"` エラー
+- 同一ドライブ内のみ対応。クロスドライブコピーは `AppError::SharePointError("Cross-drive copy/move is not supported")`
+  （コピー/移動で共通の判定。`SharePointProvider::dest_parent_reference` が `src_ctx.drive_id != dest_ctx.drive_id` を検出して返す）
 - 複数アイテム選択時に競合（同名ファイルが宛先に存在）した場合はダイアログで確認
 
 ### 5.5 移動操作（`move_items`）
@@ -316,7 +348,9 @@ PATCH /drives/{driveId}/root:/{srcPath}
 }
 ```
 
-**制約**: 同一ドライブ内のみ対応。クロスドライブ移動は `"Cross-drive move is not supported"` エラー。競合チェックはコピーと同様のダイアログを使用。
+**制約**: 同一ドライブ内のみ対応。クロスドライブ移動はコピーと同じ
+`"Cross-drive copy/move is not supported"` エラー（判定は `dest_parent_reference` に統合されている）。
+競合チェックはコピーと同様のダイアログを使用。
 
 ### 5.6 複製操作（`duplicate_item`）
 
@@ -382,12 +416,12 @@ fn block_on_async<F, R>(future: F) -> R { ... }
 
 Graph API レスポンスのデシリアライズに使用する内部 `serde` 構造体:
 
-| 型 | 用途 |
-| --- | --- |
-| `GraphResponse<T>` | `{ "value": [...] }` の汎用ラッパー |
-| `GraphItem` | ファイル/フォルダーのメタデータ |
-| `GraphDrive` | ドライブのメタデータ |
-| `GraphMonitorResponse` | コピー非同期操作の進捗監視レスポンス |
+| 型 | 所在 | 用途 |
+| --- | --- | --- |
+| `GraphResponse<T>` | `graph_api_utils.rs` | `{ "value": [...], "@odata.nextLink": "..." }` の汎用ラッパー（OneDrive と共通） |
+| `GraphItem` | `graph_api_utils.rs` | ファイル/フォルダーのメタデータ（OneDrive と共通） |
+| `GraphMonitorResponse` | `graph_api_utils.rs` | コピー非同期操作の進捗監視レスポンス（OneDrive と共通） |
+| `GraphDrive` | `sharepoint_filesystem/models.rs` | ドライブのメタデータ（`id` / `name` / `webUrl`）。`resolve_drive_id` の照合に使う SharePoint 固有型 |
 
 ---
 

@@ -8,7 +8,7 @@ NextFiler における OneDrive（個人用 / OneDrive for Business）ファイ�
 
 ### 1.1 OneDrive の種別
 
-NextFiler は2種類の OneDrive を `OneDriveType` enum で区別する。実装は `OneDriveFileSystem` として共通化されており、内部的に種別を参照して挙動を切り替える。
+NextFiler は2種類の OneDrive を `OneDriveType` enum で区別する。実装は `OneDriveFileSystem` として共通化されており、種別は `OneDriveProvider` が構築時に受け取って保持する（Graph API のルートはどちらも `/me/drive` で、URL 分解の分岐はホスト名で行う）。
 
 | 種別 | enum 値 | ホスト | 説明 |
 | --- | --- | --- | --- |
@@ -42,23 +42,36 @@ Business では `/personal/{username}` がユーザーコンテナ、その下�
 
 ### 1.3 ドメインモデル
 
-`src/infrastructure/onedrive_filesystem.rs` に定義される主要型:
+OneDrive は Graph 双子（OneDrive / SharePoint）の共通基盤 `GraphFileSystem<P>` に載っており、
+`OneDriveFileSystem` は**型エイリアス**である（`onedrive_filesystem.rs`）:
 
-| 型 | 用途 |
-| --- | --- |
-| `OneDriveFileSystem` | `FileSystem` / `WritableFileSystem` トレイトの実装本体 |
-| `OneDriveType` | Personal / Business の種別を保持する enum |
-| `OneDriveWriter` | アップロード処理の Write 実装（SimplePut / UploadSession を内包） |
-| `OneDriveStreamingReader` | ダウンロードのストリーミング Read 実装 |
+```rust
+pub type OneDriveFileSystem = GraphFileSystem<OneDriveProvider>;
+```
+
+主要型:
+
+| 型 | 所在 | 用途 |
+| --- | --- | --- |
+| `GraphFileSystem<P>` | `graph_filesystem.rs` | `FileSystem` / `WritableFileSystem` トレイトの実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url` / `sharing_url_cache` と provider を保持し、delete/copy/move の外側ループと 202 Accepted → monitor URL ポーリングを担う |
+| `OneDriveProvider` | `onedrive_filesystem.rs` | `GraphProvider` 実装。OneDrive 固有の差分（`/me/drive` ルート・3系統のパス分解・`1drv.ms` 共有リンク・`items/{id}` 正規化）のみを持つ。`OneDriveType` を保持 |
+| `OneDriveCtx` | `onedrive_filesystem.rs` | パス解決コンテキスト（`{url_prefix, item_path}`）。`GraphProvider::resolve_context()` の戻り値で、`items/{id}` 形式は canonical パスへ正規化済み |
+| `OneDriveType` | `onedrive_filesystem.rs` | Personal / Business の種別を保持する enum |
+| `GraphWriter` | `graph_filesystem/writer.rs` | アップロードの `Write` 実装（`GraphUploadMode::SimplePut` / `UploadSession` を内包）。SharePoint と共通 |
+| `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
+
+`GraphProvider` トレイトに切り出されている provider 固有点は `resolve_context` / `item_path` /
+`content_root` / `build_result_path` / `dest_parent_reference` / `is_sharing_url` /
+`list_sharing_url` / `should_refresh_on_unauthorized` / `make_error` である。
 
 Graph API レスポンスのデシリアライズに使用する内部 serde 型:
 
-| 型 | 用途 |
-| --- | --- |
-| `GraphResponse<T>` | `{ "value": [...], "@odata.nextLink": "..." }` の汎用ラッパー |
-| `GraphItem` | ファイル/フォルダーのメタデータ |
-| `GraphDriveItem` | 共有アイテムのメタデータ（`webUrl`, `parentReference` を含む） |
-| `GraphMonitorResponse` | コピー非同期操作の進捗監視レスポンス |
+| 型 | 所在 | 用途 |
+| --- | --- | --- |
+| `GraphResponse<T>` | `graph_api_utils.rs` | `{ "value": [...], "@odata.nextLink": "..." }` の汎用ラッパー（SharePoint と共通） |
+| `GraphItem` | `graph_api_utils.rs` | ファイル/フォルダーのメタデータ（SharePoint と共通） |
+| `GraphMonitorResponse` | `graph_api_utils.rs` | コピー非同期操作の進捗監視レスポンス（SharePoint と共通） |
+| `GraphDriveItem` | `onedrive_filesystem.rs` | 共有アイテムのメタデータ（`id` / `webUrl`）。OneDrive 固有 |
 
 ---
 
@@ -252,7 +265,10 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 
 ## 5. ファイル操作
 
-`OneDriveFileSystem` は `FileSystem` トレイトと `WritableFileSystem` トレイトを実装する。
+`OneDriveFileSystem`（= `GraphFileSystem<OneDriveProvider>`）は `FileSystem` トレイトと
+`WritableFileSystem` トレイトを実装する。トレイトメソッドの本体は共通基盤側にあり、
+`OneDriveProvider` は URL ルート（`/me/drive`）とパス解決・結果パス構築・parentReference の
+組み立てだけを差し込む。
 
 ### 5.1 実装状況
 
@@ -275,19 +291,23 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 
 ### 5.2 ファイルのダウンロード（`open_read`）
 
-ダウンロードはバックグラウンドスレッドでストリーミング実行される:
+ダウンロードは Graph 双子共通の `graph_filesystem/download.rs` から、クラウド FS 共通プリミティブ
+`spawn_streaming_download()`（`cloud_primitives.rs`）を呼んでバックグラウンドスレッドで
+ストリーミング実行される:
 
-1. `GET /me/drive/root:/{path}:/content` リクエストを送信
+1. パス解決（`resolve_context`）を同期的に済ませ、`GET /me/drive/root:/{path}:/content` の
+   リクエストを組み立てる（ドライブルートは `/me/drive/root/content`）
 2. バックグラウンドスレッドに専用のシングルスレッド Tokio ランタイムを生成
 3. `response.chunk()` で逐次受信
-4. 受信チャンクを `sync_channel(4)` 経由で `OneDriveStreamingReader` に送信
+4. 受信チャンクを `sync_channel(4)` 経由で `CloudStreamingReader` に送信
 5. 呼び出し元は `Read::read()` でチャンクを消費し、実際のネットワーク速度に律速される
 
 これにより `cross_fs_copy_items` がリアルなダウンロード進捗を報告できる。
 
 ### 5.3 ファイルのアップロード（`open_write`）
 
-`OneDriveWriter` はファイルサイズに応じて2つのアップロード戦略を切り替える:
+Graph 双子共通の `GraphWriter`（`graph_filesystem/writer.rs`）がファイルサイズに応じて
+2つのアップロード戦略（`GraphUploadMode`）を切り替える:
 
 | サイズ | 戦略 | 定数 |
 | --- | --- | --- |
@@ -405,14 +425,16 @@ fn block_on_async<F, R>(future: F) -> R { ... }
 
 `open_read` はシングルスレッド Tokio ランタイムを持つ専用のバックグラウンドスレッドを起動し、`sync_channel(4)` でチャンクをストリーミング転送する。
 
-### 6.3 アップロードセッションのランタイム管理
+### 6.3 アップロードタスクのランタイム管理
 
-`open_write` (Upload Session) では Tokio ランタイムの有無に応じて挙動が異なる:
+`open_write` はアップロードタスクを `graph_filesystem.rs` の `spawn_upload_task()` で起動する。
+Simple PUT / Upload Session のいずれも Tokio ランタイムの有無に応じて挙動が異なる:
 
 - Tokio コンテキストが存在する場合: 既存のランタイムで `handle.spawn()` する（ランタイム所有権は `None`）
-- Tokio コンテキストが存在しない場合: `new_multi_thread` でランタイムを生成し `OneDriveWriter` に所有させる
+- Tokio コンテキストが存在しない場合: `new_multi_thread` でランタイムを生成し `GraphWriter` に所有させる
+  （`GraphUploadMode` の `_runtime` フィールド）
 
-`OneDriveWriter` がドロップされる際にランタイムも同時に解放される。
+`GraphWriter` がドロップされる際にランタイムも同時に解放される。
 
 ---
 

@@ -13,12 +13,21 @@ NextFiler における Box ファイルシステムへのアクセス機能の�
 
 ### 1.1 ドメインモデル
 
+Box は簡易 REST 三種（Dropbox / Box / Google Drive）の共通基盤 `RestCloudFileSystem<P>`
+に載っており、`BoxFileSystem` は**型エイリアス**である（`box_filesystem.rs`）:
+
+```rust
+pub type BoxFileSystem = RestCloudFileSystem<BoxProvider>;
+```
+
 `src/infrastructure/box_filesystem.rs` および `box_filesystem/` 配下に定義される主要型:
 
-| 型 | 用途 |
-| --- | --- |
-| `BoxFileSystem` | `FileSystem` / `WritableFileSystem` トレイトの実装本体。`auth_service` / `reqwest::Client` / `base_url` を保持 |
-| `BoxWriter` | アップロードの `Write` 実装（Simple multipart / chunked upload セッションを内包） |
+| 型 | 所在 | 用途 |
+| --- | --- | --- |
+| `RestCloudFileSystem<P>` | `rest_cloud_filesystem.rs` | `FileSystem` / `WritableFileSystem` トレイトの実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url` と provider を保持し、全ページ収集ループ・件数ベースの cancel/progress ループ・トレイトブリッジを担う |
+| `BoxProvider` | `box_filesystem/provider.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Box 固有ポリシー（フラット id・`/folders`↔`/files` の 404 フォールバック・複製先導出・進捗表示名・`requires_create_before_write() == true`）のみを持つ |
+| `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
+| `BoxWriter` | `box_filesystem/writer.rs` | アップロードの `Write` 実装（Simple multipart / chunked upload セッションを内包）。モジュール内の非公開型で、`open_write()` が `Box<dyn Write + Send>` として返す |
 
 REST API レスポンスのデシリアライズに使用する内部 serde 型（`box_filesystem/models.rs`）:
 
@@ -222,7 +231,9 @@ Box は ID だけでは file/folder を判別できず取得エンドポイン�
 
 ## 5. ファイル操作
 
-`BoxFileSystem` は `FileSystem` / `WritableFileSystem` トレイトを実装する。
+`BoxFileSystem`（= `RestCloudFileSystem<BoxProvider>`）は `FileSystem` / `WritableFileSystem`
+トレイトを実装する。トレイトメソッドの本体は共通基盤側にあり、下表の各 API 呼び出しは
+`BoxProvider` の単位操作として実装される。
 
 ### 5.1 実装状況
 
@@ -252,6 +263,9 @@ Box は ID だけでは file/folder を判別できず取得エンドポイン�
 ### 5.3 ダウンロード（`open_read`）
 
 `GET /files/{id}/content` を呼び、`302` リダイレクト（実体の配信 URL）を追従してストリーミング受信する。
+`BoxProvider::open_read()` は共通プリミティブ `spawn_streaming_download()`（`cloud_primitives.rs`）へ
+リクエストと Box 固有のレスポンス検証を渡すだけの薄い橋渡しで、実体の `Read` は共通の
+`CloudStreamingReader`（バックグラウンドスレッド + `sync_channel` バッファ 4）である。
 
 ### 5.4 アップロード（`open_write`）
 
