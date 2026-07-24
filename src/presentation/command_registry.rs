@@ -147,6 +147,29 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_parent,
     },
+    // 2 ペインのパス同期（#869）。メニューバーには載せない（ペインモード切替の `1` / `2` と同じく
+    // キーボード / パレット専用）。単一ペイン時は実行しても警告トーストで済むため、`CommandContext`
+    // にペイン数を持たせず `always` にする（迷ったら有効にする方針）。
+    Command {
+        id: menu::IDM_PANE_SYNC_TO_OTHER,
+        name_key: "cmd-pane-sync-to-other",
+        menu_key: None,
+        glyph: None,
+        accel_key: Some("accel-pane-sync-to-other"),
+        aliases: &["syncother", "syncpane", "sync"],
+        in_palette: true,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_PANE_SYNC_FROM_OTHER,
+        name_key: "cmd-pane-sync-from-other",
+        menu_key: None,
+        glyph: None,
+        accel_key: Some("accel-pane-sync-from-other"),
+        aliases: &["syncfromother", "syncself", "syncactive"],
+        in_palette: true,
+        enabled: always,
+    },
     Command {
         id: menu::IDM_FILE_EXIT,
         name_key: "cmd-file-exit",

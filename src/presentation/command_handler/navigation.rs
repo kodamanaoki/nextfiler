@@ -31,6 +31,16 @@ impl NavigationHandler {
             return Some(LRESULT(0));
         }
 
+        // ===== 2 ペインのパス同期（#869）=====
+        if id_val == menu::IDM_PANE_SYNC_TO_OTHER {
+            NavigationController::sync_pane_path(state, window, true);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_PANE_SYNC_FROM_OTHER {
+            NavigationController::sync_pane_path(state, window, false);
+            return Some(LRESULT(0));
+        }
+
         // ===== タブ操作（#878 キーボード束縛）=====
         if id_val == menu::IDM_TAB_NEW {
             unsafe { crate::presentation::keyboard::tab_ops::open_new_tab(state, window) };

@@ -135,6 +135,51 @@ impl NavigationController {
         }
     }
 
+    /// 2 ペインのパスを同期する（#869、あふw の `O` / `Shift+O` 相当）。
+    ///
+    /// `to_other` が `true` なら逆ペインをアクティブペインのパスへ、`false` ならアクティブペインを
+    /// 逆ペインのパスへ合わせる。遷移は [`navigate_to_path`](Self::navigate_to_path) 経由の通常
+    /// ナビゲーション（`NavKind::Push`）なので、同期先ペインの履歴に積まれ、監視の張り替えも
+    /// 列挙完了時に自動で行われる。フォーカスとアクティブペインは動かさない（同期は表示位置を
+    /// 合わせるだけで、操作対象のペインを変えない）。
+    ///
+    /// 単一ペイン表示では同期先が無いため、警告トーストを出して何もしない。既に同じパスを開いて
+    /// いる場合も何もしない（同一パスの履歴を積まない）。
+    pub fn sync_pane_path(state: &mut WindowState, window: HWND, to_other: bool) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let active_index = state.ui.pane_manager.active_pane_index;
+        if state.ui.pane_manager.panes.len() < 2 {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-pane-sync-needs-dual"
+                )));
+            }
+            return;
+        }
+        let other_index = if active_index == 0 { 1 } else { 0 };
+        let (source_index, dest_index) = if to_other {
+            (active_index, other_index)
+        } else {
+            (other_index, active_index)
+        };
+
+        let source_path = state.ui.pane_manager.panes[source_index]
+            .get_current_path()
+            .clone();
+        if state.ui.pane_manager.panes[dest_index].get_current_path() == &source_path {
+            return;
+        }
+
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            dest_index,
+            source_path,
+            Some(String::new()),
+        );
+    }
+
     /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
     /// 全 Panel 通知 → レイアウト再計算までを 1 本にまとめる。`target_name` は
     /// [`navigate_to_path`](Self::navigate_to_path) へそのまま渡され、`Some(name)` なら列挙完了後に

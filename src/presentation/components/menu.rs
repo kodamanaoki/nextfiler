@@ -166,6 +166,13 @@ pub const IDM_COPY_NAME: usize = 194;
 /// 既定のキー割当は持たず、コンテキストメニュー / メニューバー / コマンドパレットから実行する。
 pub const IDM_COPY_PARENT_PATH: usize = 195;
 
+/// `O`: 逆ペインをアクティブペインのパスへ合わせる（#869）。2 ペイン表示時のみ有効で、
+/// 遷移は通常のナビゲーション（履歴に積む）として行い、フォーカスとアクティブペインは動かさない。
+pub const IDM_PANE_SYNC_TO_OTHER: usize = 196;
+/// `Shift+O`: アクティブペインを逆ペインのパスへ合わせる（#869）。
+/// [`IDM_PANE_SYNC_TO_OTHER`] の逆方向。
+pub const IDM_PANE_SYNC_FROM_OTHER: usize = 197;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {
