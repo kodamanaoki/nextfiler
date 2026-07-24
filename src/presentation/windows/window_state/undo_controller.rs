@@ -16,7 +16,7 @@ use crate::application::batch_rename::BatchRenameUndo;
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
-use crate::domain::file_system::is_same_filesystem;
+use crate::domain::file_system::{FileTimestamps, is_same_filesystem};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::StatusUiController;
@@ -35,6 +35,24 @@ pub enum CreateKind {
     File { parent: PathBuf },
     /// `duplicate_item(source, dest_dir, name)` で再生成。
     Duplicate { source: PathBuf, dest_dir: PathBuf },
+}
+
+/// 属性一括変更（#939）の 1 項目。旧値 = Undo、新値 = Redo に使う。いずれも「設定する完全な
+/// 属性 u32」で、ジョブは絶対値を書くだけ。
+#[derive(Clone)]
+pub struct AttrChangeItem {
+    pub path: PathBuf,
+    pub old_attributes: u32,
+    pub new_attributes: u32,
+}
+
+/// タイムスタンプ一括変更（#939）の 1 項目。`new` は変更する種別のみ `Some`、`old` は同じ種別の
+/// 変更前の値を `Some` で保持する。変更しなかった種別は両者とも `None`（ジョブが据え置く）。
+#[derive(Clone)]
+pub struct TimestampChangeItem {
+    pub path: PathBuf,
+    pub old: FileTimestamps,
+    pub new: FileTimestamps,
 }
 
 /// すべてのファイル操作を記録する統一履歴レコード。
@@ -104,6 +122,19 @@ pub enum OperationRecord {
         fs: Arc<dyn FileSystem>,
         undo: BatchRenameUndo,
     },
+    /// 属性一括変更（#939）。**1 ダイアログ適用 = 1 操作**。Undo = 各項目を `old_attributes` へ、
+    /// Redo = `new_attributes` へ絶対値設定する。属性ビットを持つのはローカル FS のみ。逆適用は
+    /// 削除を伴わない絶対値設定なので、部分失敗しても未変更項目への再設定は無害（冪等的）。
+    SetAttributes {
+        fs: Arc<dyn FileSystem>,
+        items: Vec<AttrChangeItem>,
+    },
+    /// タイムスタンプ一括変更（#939）。**1 ダイアログ適用 = 1 操作**。Undo = 各項目を `old`
+    /// （変更した種別の旧値）へ、Redo = `new` へ設定する。変更しなかった種別は据え置く。
+    UpdateTimestamps {
+        fs: Arc<dyn FileSystem>,
+        items: Vec<TimestampChangeItem>,
+    },
     /// 記録のみ（現状 Undo 不可）。種別は `op_type` で保持し将来の reverse 実装で拡張する。
     Opaque { op_type: usize },
 }
@@ -133,6 +164,10 @@ impl OperationRecord {
             } => !trash_paths.is_empty() && fs.as_shell_actionable().is_some(),
             // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
             OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
+            // 属性/タイムスタンプ一括変更（#939）は旧値を絶対値で書き戻すだけで削除を伴わない
+            // （ごみ箱能力は不要）。対象が 1 件でもあれば可逆。
+            OperationRecord::SetAttributes { items, .. } => !items.is_empty(),
+            OperationRecord::UpdateTimestamps { items, .. } => !items.is_empty(),
             OperationRecord::Opaque { .. } => false,
         }
     }
@@ -170,6 +205,48 @@ pub struct PendingDelete {
 pub struct PendingBatchRename {
     pub fs: Arc<dyn FileSystem>,
     pub undo: BatchRenameUndo,
+}
+
+/// 属性/タイムスタンプ一括変更の前向きレコードを、完了通知が返した「実際に適用できたパス」だけへ
+/// 絞り込む（#939）。
+///
+/// `undo_info.items` は適用に成功したパスの集合（対象が 1 パスなので `(p, p)` 対で運ばれる）。
+/// 全件成功なら投入時のリストと一致し、途中キャンセル・部分失敗ならその前半だけになる。成否に
+/// 関わらず呼ばれ、1 件も適用できていなければ実変更が無いので `None`（記録せず古い Undo を塞がない）。
+/// WindowState を介さない純粋ロジック。
+fn build_bulk_change_record(
+    record: OperationRecord,
+    undo_info: Option<TransferUndoInfo>,
+) -> Option<OperationRecord> {
+    let applied: std::collections::HashSet<PathBuf> = undo_info
+        .map(|i| i.items.into_iter().map(|(p, _)| p).collect())
+        .unwrap_or_default();
+    match record {
+        OperationRecord::SetAttributes { fs, items } => {
+            let items: Vec<AttrChangeItem> = items
+                .into_iter()
+                .filter(|i| applied.contains(&i.path))
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                Some(OperationRecord::SetAttributes { fs, items })
+            }
+        }
+        OperationRecord::UpdateTimestamps { fs, items } => {
+            let items: Vec<TimestampChangeItem> = items
+                .into_iter()
+                .filter(|i| applied.contains(&i.path))
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                Some(OperationRecord::UpdateTimestamps { fs, items })
+            }
+        }
+        // 投入側で一括変更レコードと対にしているため他種別は来ない。念のため素通しする。
+        other => Some(other),
+    }
 }
 
 /// `PendingBatchRename` と完了時の `TransferUndoInfo` から `BatchRename` レコードを確定する（#935）。
@@ -328,6 +405,13 @@ fn target_paths(
             fs,
             undo.entries.iter().map(|e| e.old_path.clone()).collect(),
         )),
+        // 属性/タイムスタンプ一括変更（#939）: Undo/Redo とも各項目のパスがその場に在ることが条件。
+        (OperationRecord::SetAttributes { fs, items }, _) => {
+            Some((fs, items.iter().map(|i| i.path.clone()).collect()))
+        }
+        (OperationRecord::UpdateTimestamps { fs, items }, _) => {
+            Some((fs, items.iter().map(|i| i.path.clone()).collect()))
+        }
         (OperationRecord::Opaque { .. }, _) => None,
     }
 }
@@ -510,6 +594,11 @@ pub enum JobHistoryContext {
     /// 突き合わせ、実際に改名できた分だけの `BatchRename` を `undo_stack` へ push する。
     /// 途中キャンセル・部分失敗でも成功分を 1 バッチとして取り消せるようにするため。
     ForwardBatchRename(PendingBatchRename),
+    /// 属性/タイムスタンプ一括変更の前向き操作（#939）。**成否に関わらず**完了通知の実績
+    /// （`TransferUndoInfo` = 実際に適用できたパス）と突き合わせ、その subset だけの
+    /// `SetAttributes` / `UpdateTimestamps` を `undo_stack` へ push する。途中キャンセル・
+    /// 部分失敗でも適用済み分を正確に取り消せるようにするため。
+    ForwardBulkChange(OperationRecord),
     /// Undo の逆操作。成功で `redo_stack` へ、失敗で `undo_stack` へ戻す。
     Undo(OperationRecord),
     /// Redo の再適用。成功で `undo_stack` へ、失敗で `redo_stack` へ戻す。
@@ -589,6 +678,16 @@ impl UndoState {
                     self.redo_stack.clear();
                 }
             }
+            JobHistoryContext::ForwardBulkChange(record) => {
+                // 成功・部分失敗・キャンセルのいずれでも、実際に適用できた分だけを記録する（#939）。
+                // 成功時のみ記録にすると、途中でエラー／キャンセルして数件だけ変更が残ったときに
+                // 履歴へ載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                // 逆に全件を記録すると、適用されなかった項目まで Redo で変更してしまう。
+                if let Some(record) = build_bulk_change_record(record, undo_info) {
+                    self.undo_stack.push(record);
+                    self.redo_stack.clear();
+                }
+            }
             JobHistoryContext::Undo(record) => {
                 if success {
                     self.redo_stack.push(record);
@@ -639,11 +738,13 @@ impl UndoController {
     /// 前向き操作の投入時にレコードを pending 登録する。`with_job_manager_recorded` 経由で
     /// 採番された `JobId` に紐付ける。完了成功で `undo_stack` へ昇格する。
     pub fn register_forward(state: &mut WindowState, job_id: JobId, record: OperationRecord) {
-        state
-            .ui
-            .undo
-            .pending
-            .insert(job_id, JobHistoryContext::Forward(record));
+        Self::register_pending(state, job_id, JobHistoryContext::Forward(record));
+    }
+
+    /// 任意の履歴文脈を pending 登録する。`Forward` 以外の文脈（#939 の
+    /// [`JobHistoryContext::ForwardBulkChange`] など）を投入側から登録するための入口。
+    pub fn register_pending(state: &mut WindowState, job_id: JobId, ctx: JobHistoryContext) {
+        state.ui.undo.pending.insert(job_id, ctx);
     }
 
     /// 完了通知受信時の履歴解決。
@@ -703,18 +804,14 @@ impl UndoController {
             .insert(job_id, JobHistoryContext::ForwardBatchRename(pending));
     }
 
-    /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate は
-    /// pending 経由で記録されるためここには含めない）。
+    /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate と、
+    /// #939 の属性/タイムスタンプ一括変更は pending 経由で実レコードを記録するためここには
+    /// 含めない）。
     fn is_recordable_mutation(op_type: usize) -> bool {
         use crate::application::job_manager::file_op as op;
         matches!(
             op_type,
-            op::COPY_ITEMS
-                | op::MOVE_ITEMS
-                | op::COMPRESS_ITEMS
-                | op::EXTRACT_ITEMS
-                | op::CHANGE_ATTRIBUTES
-                | op::UPDATE_TIMESTAMPS
+            op::COPY_ITEMS | op::MOVE_ITEMS | op::COMPRESS_ITEMS | op::EXTRACT_ITEMS
         )
     }
 
@@ -847,6 +944,19 @@ impl UndoController {
             OperationRecord::BatchRename { fs, undo } => {
                 jm.request_batch_rename(undo.to_undo_plan(), fs.clone())
             }
+            // 属性一括変更の Undo: 各項目を旧属性へ絶対値設定する（#939）。
+            OperationRecord::SetAttributes { fs, items } => {
+                let entries = items
+                    .iter()
+                    .map(|i| (i.path.clone(), i.old_attributes))
+                    .collect();
+                jm.request_change_attributes(entries, fs.clone())
+            }
+            // タイムスタンプ一括変更の Undo: 各項目を旧日時（変更した種別のみ）へ戻す（#939）。
+            OperationRecord::UpdateTimestamps { fs, items } => {
+                let entries = items.iter().map(|i| (i.path.clone(), i.old)).collect();
+                jm.request_update_timestamps(entries, fs.clone(), hwnd)
+            }
             OperationRecord::Opaque { .. } => None,
         });
         Self::finish_submit(
@@ -931,6 +1041,19 @@ impl UndoController {
             // 一括リネームの Redo: 前向きのプラン（old_path → new_name）を再適用する（#935）。
             OperationRecord::BatchRename { fs, undo } => {
                 jm.request_batch_rename(undo.to_redo_plan(), fs.clone())
+            }
+            // 属性一括変更の Redo: 各項目を新属性へ絶対値設定する（#939）。
+            OperationRecord::SetAttributes { fs, items } => {
+                let entries = items
+                    .iter()
+                    .map(|i| (i.path.clone(), i.new_attributes))
+                    .collect();
+                jm.request_change_attributes(entries, fs.clone())
+            }
+            // タイムスタンプ一括変更の Redo: 各項目を新日時（変更した種別のみ）へ設定する（#939）。
+            OperationRecord::UpdateTimestamps { fs, items } => {
+                let entries = items.iter().map(|i| (i.path.clone(), i.new)).collect();
+                jm.request_update_timestamps(entries, fs.clone(), hwnd)
             }
             OperationRecord::Opaque { .. } => None,
         });
@@ -2177,5 +2300,195 @@ mod tests {
             1,
             "新規ジョブは投入されず pending は in-flight ジョブ 1 件のまま"
         );
+    }
+
+    // ─── 属性/タイムスタンプ一括変更（#939）───────────────────────────────
+
+    fn attr_item(path: &str, old: u32, new: u32) -> AttrChangeItem {
+        AttrChangeItem {
+            path: PathBuf::from(path),
+            old_attributes: old,
+            new_attributes: new,
+        }
+    }
+
+    #[test]
+    fn set_attributes_undoable_only_when_nonempty() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let nonempty = OperationRecord::SetAttributes {
+            fs: fs.clone(),
+            items: vec![attr_item("C:\\a.txt", 0, 1)],
+        };
+        assert!(nonempty.is_undoable());
+
+        let empty = OperationRecord::SetAttributes { fs, items: vec![] };
+        assert!(!empty.is_undoable());
+    }
+
+    #[test]
+    fn update_timestamps_undoable_only_when_nonempty() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let nonempty = OperationRecord::UpdateTimestamps {
+            fs: fs.clone(),
+            items: vec![TimestampChangeItem {
+                path: PathBuf::from("C:\\a.txt"),
+                old: FileTimestamps::default(),
+                new: FileTimestamps {
+                    modified: Some(std::time::UNIX_EPOCH),
+                    ..Default::default()
+                },
+            }],
+        };
+        assert!(nonempty.is_undoable());
+
+        let empty = OperationRecord::UpdateTimestamps { fs, items: vec![] };
+        assert!(!empty.is_undoable());
+    }
+
+    #[test]
+    fn bulk_change_target_paths_are_item_paths_both_directions() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::SetAttributes {
+            fs,
+            items: vec![attr_item("C:\\a.txt", 0, 1), attr_item("C:\\b.txt", 0, 2)],
+        };
+        let expected = vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")];
+        for dir in [HistoryDirection::Undo, HistoryDirection::Redo] {
+            let (_, paths) = target_paths(&rec, dir).expect("bulk change は対象パスを返す");
+            assert_eq!(paths, expected);
+        }
+    }
+
+    /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
+    fn applied_info(paths: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: paths
+                .iter()
+                .map(|p| (PathBuf::from(p), PathBuf::from(p)))
+                .collect(),
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+        }
+    }
+
+    #[test]
+    fn set_attributes_lifecycle_forward_then_undo_then_redo() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::SetAttributes {
+            fs,
+            items: vec![attr_item("C:\\a.txt", 0, 1)],
+        };
+        let mut s = UndoState::default();
+
+        // Forward 成功 → undo_stack へ昇格（Opaque ではなく実レコード）。
+        let fwd = JobId::from_raw(940);
+        s.pending
+            .insert(fwd, JobHistoryContext::ForwardBulkChange(rec));
+        s.apply_completion(fwd, true, Some(applied_info(&["C:\\a.txt"])));
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(matches!(
+            s.undo_stack.last(),
+            Some(OperationRecord::SetAttributes { .. })
+        ));
+
+        // Undo 成功 → redo_stack へ移動。
+        let undo_id = JobId::from_raw(941);
+        let popped = s.undo_stack.pop().unwrap();
+        s.pending.insert(undo_id, JobHistoryContext::Undo(popped));
+        s.apply_completion(undo_id, true, None);
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(s.redo_stack.len(), 1);
+
+        // Redo 成功 → undo_stack へ戻る。
+        let redo_id = JobId::from_raw(942);
+        let popped = s.redo_stack.pop().unwrap();
+        s.pending.insert(redo_id, JobHistoryContext::Redo(popped));
+        s.apply_completion(redo_id, true, None);
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(s.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn bulk_change_records_only_applied_subset_on_partial_failure() {
+        // 3 件投入し 2 件だけ適用できて失敗したケース。**失敗でも**適用済み 2 件だけを記録する。
+        // 記録しないと部分変更が履歴に残らず次の Undo が 1 つ前の操作を取り消し、全件記録すると
+        // 適用されなかった項目まで Redo で変更してしまう（#939）。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::SetAttributes {
+            fs,
+            items: vec![
+                attr_item("C:\\a.txt", 0, 1),
+                attr_item("C:\\b.txt", 0, 1),
+                attr_item("C:\\c.txt", 0, 1),
+            ],
+        };
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(950);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBulkChange(rec));
+
+        s.apply_completion(id, false, Some(applied_info(&["C:\\a.txt", "C:\\b.txt"])));
+
+        assert_eq!(s.undo_stack.len(), 1, "失敗でも適用済み分は記録する");
+        match s.undo_stack.last() {
+            Some(OperationRecord::SetAttributes { items, .. }) => {
+                let paths: Vec<&PathBuf> = items.iter().map(|i| &i.path).collect();
+                assert_eq!(
+                    paths,
+                    vec![&PathBuf::from("C:\\a.txt"), &PathBuf::from("C:\\b.txt")],
+                    "適用できた 2 件だけに絞られる"
+                );
+            }
+            other => panic!("unexpected record: {}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn bulk_change_records_nothing_when_no_item_applied() {
+        // 1 件も適用できていなければ実変更が無いので記録しない（古い Undo を塞がない）。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::UpdateTimestamps {
+            fs,
+            items: vec![TimestampChangeItem {
+                path: PathBuf::from("C:\\a.txt"),
+                old: FileTimestamps::default(),
+                new: FileTimestamps {
+                    modified: Some(std::time::UNIX_EPOCH),
+                    ..Default::default()
+                },
+            }],
+        };
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(951);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBulkChange(rec));
+
+        s.apply_completion(id, false, Some(applied_info(&[])));
+
+        assert!(s.undo_stack.is_empty());
+        assert!(s.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn bulk_change_cancelled_keeps_applied_subset_undoable() {
+        // 途中キャンセル（成功扱いでない完了）でも適用済み分は取り消せる（#939）。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::SetAttributes {
+            fs,
+            items: vec![attr_item("C:\\a.txt", 0, 1), attr_item("C:\\b.txt", 0, 1)],
+        };
+        let mut s = UndoState::default();
+        // 既存の redo 系列は新たな前向き変更で無効化される。
+        s.redo_stack.push(opaque());
+        let id = JobId::from_raw(952);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBulkChange(rec));
+
+        s.apply_completion(id, false, Some(applied_info(&["C:\\a.txt"])));
+
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(s.undo_stack[0].is_undoable());
+        assert!(s.redo_stack.is_empty(), "実変更があったので redo は無効化");
     }
 }

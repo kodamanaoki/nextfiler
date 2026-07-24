@@ -11,7 +11,7 @@ use crate::presentation::windows::window_state::layout_controller::LayoutControl
 use crate::presentation::windows::window_state::state::WindowState;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
-    CreateKind, OperationRecord, UndoController,
+    CreateKind, JobHistoryContext, OperationRecord, UndoController,
 };
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use std::path::PathBuf;
@@ -30,9 +30,27 @@ impl FileOperationController {
     /// `with_job_manager` に加えて、可逆操作の場合は Undo 履歴へ前向きレコードを登録する版（#541）。
     /// `record` が `Some` のとき、採番された `JobId` に `Forward` 文脈で紐付け、完了成功で
     /// `undo_stack` へ昇格させる。
-    pub(super) fn with_job_manager_recorded<F>(
+    ///
+    /// 属性/タイムスタンプ一括変更（#939）も同じ Forward 経路で登録するため、`window_state`
+    /// 配下の他コントローラ（`FilePropertiesController`）からも呼べるよう可視性を広げている。
+    pub(in crate::presentation::windows::window_state) fn with_job_manager_recorded<F>(
         state: &mut WindowState,
         record: Option<OperationRecord>,
+        f: F,
+    ) where
+        F: FnOnce(
+            &crate::application::job_manager::JobManager,
+        ) -> Option<crate::application::job_manager::JobId>,
+    {
+        Self::with_job_manager_history(state, record.map(JobHistoryContext::Forward), f);
+    }
+
+    /// `with_job_manager_recorded` の一般化版。前向きレコードを `Forward` 固定ではなく任意の
+    /// [`JobHistoryContext`] として pending 登録する（#939 の一括変更は「実際に適用できた
+    /// subset だけを記録する」ため専用文脈 `ForwardBulkChange` が要る）。
+    pub(in crate::presentation::windows::window_state) fn with_job_manager_history<F>(
+        state: &mut WindowState,
+        ctx: Option<JobHistoryContext>,
         f: F,
     ) where
         F: FnOnce(
@@ -47,8 +65,8 @@ impl FileOperationController {
             if let Some(label) = label {
                 state.ui.pending_op_labels.insert(id, label);
             }
-            if let Some(record) = record {
-                UndoController::register_forward(state, id, record);
+            if let Some(ctx) = ctx {
+                UndoController::register_pending(state, id, ctx);
             }
             StatusUiController::update_status_bar(state);
             // 表示中ダイアログがあれば、増えた残り件数を反映する。

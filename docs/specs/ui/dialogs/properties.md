@@ -12,10 +12,14 @@
 | キー | 動作 | 経路 | 実体 |
 | --- | --- | --- | --- |
 | **I** | ファイル情報表示 | `handle_show_file_properties` → `handle_show_path_properties` | Windows シェルの**ネイティブ**プロパティシート |
-| **A** | 属性変更 | `handle_show_properties` | 独自の `PropertyDialog`（属性チェックボックス） |
-| **T** | タイムスタンプ変更 | `handle_update_timestamp` | 独自の `TimestampDialog`（日時ピッカー） |
+| **A** | 属性の一括変更 | `handle_show_properties` | 独自の `PropertyDialog`（3 状態属性チェックボックス） |
+| **T** | タイムスタンプの一括変更 | `handle_update_timestamp` | 独自の `TimestampDialog`（3 日時ピッカー） |
 
 > 各キーは [キーボードショートカット](../../operations/keyboard.md) の「ファイル操作」に対応する。
+
+A / T はいずれも**複数選択**（`get_selected_file_items`、選択なしはフォーカス行 1 件）を対象とし、
+変更は JobManager 経由で非同期に適用され、**統一 Undo 履歴（#541）**に載る（#939）。非対応 FS では
+該当項目が無効化され、まったく対応しない FS では toast を出してダイアログを開かない。
 
 ---
 
@@ -32,66 +36,82 @@
 
 ## 3. 属性変更ダイアログ（A キー）
 
-`src/presentation/dialogs/property_dialog.rs` の `PropertyDialog`。フォーカス中アイテムのファイル属性を
-チェックボックスで表示する独自ダイアログ。
+`src/presentation/dialogs/property_dialog.rs` の `PropertyDialog`。選択項目のファイル属性を
+**3 状態チェックボックス**（`BS_AUTO3STATE`）で一括変更する独自ダイアログ（#939）。
 
-- タイトルにファイル名を表示
+- タイトルに対象名（単一なら実名、複数なら「N 個の項目」）を表示
 - 編集対象の属性（チェックボックス 4 種）:
   - 読み取り専用（`FILE_ATTRIBUTE_READONLY`）
   - 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）
   - システム（`FILE_ATTRIBUTE_SYSTEM`）
   - アーカイブ（`FILE_ATTRIBUTE_ARCHIVE`）
-- `show(name, attributes, font)` は変更後の属性値を `Option<u32>` で返す
+- 各チェックボックスの 3 状態: **中間（変更しない）／チェック（付与）／未チェック（解除）**。
+  複数選択の一括変更に合わせ、初期状態はすべて中間（触った属性だけ変える）。
+- `show(target_label, font)` は付与/解除マスク（`AttributeChange { set_mask, clear_mask }`）を
+  `Option` で返す。全属性が中間なら空（`is_empty()`）で、その場合は何もしない。
 
-> [!WARNING]
-> 現状、ダイアログが返した新しい属性値は**まだ適用されていない**。`handle_show_properties` 内に
-> `// TODO: Apply attributes change if needed` のコメントがあり、`FileSystem::set_attributes`
-> への配線は未実装。したがって A キーの属性ダイアログは現時点では**表示専用**である。
-> 属性適用の本実装は今後の課題。
+### 3.1 適用フロー（非同期ジョブ・Undo 対応）
+
+```text
+PropertyDialog.show() で付与/解除マスクを確定
+  → 各対象の新属性 = (現在属性 | set_mask) & !clear_mask を UI スレッドで算出（旧属性は Undo 用に捕捉）
+  → OperationRecord::SetAttributes を Forward 文脈で Undo 履歴へ登録
+  → JobManager::request_change_attributes(entries: Vec<(path, 新属性)>, fs)
+  → ChangeAttributesJob を Exclusive レーンに投入（進捗通知＋キャンセル対応）
+  → ワーカースレッドで各 entry に fs.as_writable().set_attributes(...) を実行
+```
+
+属性ビットを持つのはローカル FS のみのため、`WritableFileSystem::supports_attribute_change()` が
+`false` の FS（クラウド/アーカイブ）では toast を出してダイアログを開かない。Undo は各項目を旧属性へ、
+Redo は新属性へ絶対値で書き戻す（削除を伴わないため部分失敗でも冪等的で安全）。
+
+途中キャンセル・部分失敗のときは、ジョブが「実際に適用できたパス」を完了通知へ載せ、履歴にはその
+subset だけが 1 操作として積まれる（`ForwardBulkChange`）。適用されなかった項目は Undo/Redo の対象に
+ならない。詳細は [Undo/Redo](../../../architecture/undo_redo.md) を参照。
 
 ---
 
 ## 4. タイムスタンプ変更ダイアログ（T キー）
 
-`src/presentation/dialogs/timestamp_dialog.rs` の `TimestampDialog`。日時を 1 つ編集する独自ダイアログ。
+`src/presentation/dialogs/timestamp_dialog.rs` の `TimestampDialog`。作成/更新/アクセスの
+**3 日時を個別に**編集する独自ダイアログ（#939）。
 
-- `DateTimePicker`（`components/date_time_picker.rs`）コンポーネントを 1 つ配置
-  - Win32 コモンコントロール `SysDateTimePick32` のラッパー
+- 3 行構成。各行 = 「変更する」チェックボックス + `DateTimePicker`
+  - `DateTimePicker`（`components/date_time_picker.rs`）は Win32 `SysDateTimePick32` のラッパー
   - 書式は `"yyyy-MM-dd HH:mm:ss"`
-- 初期値はフォーカス中アイテムの**更新日時**（取得できない場合は現在時刻）
-- `show(name, current_time, font)` は変更後の `SystemTime` を `Option` で返す
+  - チェックした行のみ適用対象。ピッカーはチェック時だけ有効化される
+- 初期値はフォーカス中アイテムの各日時（更新日時は `last_modified`、作成/アクセス日時は
+  3 種対応 FS でのみ `read_timestamps` で読み取る。取得できない場合は現在時刻）
+- `show(initial, support, font)` は「チェックした種別のみ `Some`」の `FileTimestamps` を
+  `Option` で返す
 
-> [!NOTE]
-> UI で編集できるのは 1 つの日時で、これは**更新日時（modified）として適用**される。作成日時・アクセス
-> 日時を個別に選んで編集する UI は現状なく、`handle_update_timestamp` は `created = None` /
-> `accessed = None` で呼び出す。
-
-### 4.1 適用フロー（非同期ジョブ）
-
-タイムスタンプ変更はジョブ経由で非同期に適用される:
+### 4.1 適用フロー（非同期ジョブ・Undo 対応）
 
 ```text
-TimestampDialog.show() で新しい日時を確定
-  → FilePropertiesController::handle_update_path_timestamp(... modified = Some(new_time) ...)
-  → JobManager::request_update_timestamps(path, created, modified, accessed, fs, hwnd)
-  → UpdateTimestampsJob を Exclusive レーンに投入
-  → ワーカースレッドで fs.as_writable().update_timestamps(...) を実行
+TimestampDialog.show() で変更する日時（種別ごと）を確定
+  → 旧日時（変更する種別のみ）を read_timestamps / last_modified で捕捉（Undo 用）
+  → OperationRecord::UpdateTimestamps を Forward 文脈で Undo 履歴へ登録
+  → JobManager::request_update_timestamps(entries: Vec<(path, FileTimestamps)>, fs, hwnd)
+  → UpdateTimestampsJob を Exclusive レーンに投入（進捗通知＋キャンセル対応）
+  → ワーカースレッドで各 entry に fs.as_writable().update_timestamps(...) を実行
 ```
 
-`created` / `modified` / `accessed` がすべて `None` の場合は何もせず early return する。
+3 種すべて未チェック（＝変更なし）の場合は何もせず early return する。Undo は各項目の旧日時（変更した
+種別のみ）へ、Redo は新日時へ書き戻す。
 
-### 4.2 FileSystem 側の対応
+### 4.2 FileSystem 側の対応（能力照会）
 
-`update_timestamps` の対応状況は FS ごとに異なる:
+`WritableFileSystem` の能力照会でダイアログのフィールド活性を制御する（#939）:
 
-| ファイルシステム | 対応 | 実装 |
+| ファイルシステム | `timestamp_change_support()` | 実装 |
 | --- | --- | --- |
-| ローカル | ✅ | `CreateFileW` + `SetFileTime`（`local_filesystem/crud.rs`） |
-| Google Drive | ⚠️ 更新日時のみ | `PATCH /files/{id}` `{ "modifiedTime": ... }` |
-| OneDrive / SharePoint / Dropbox | ❌ 非サポート | `AppError::Unsupported`（Dropbox は no-op で `Ok(())`） |
+| ローカル | `All`（作成/更新/アクセス） | `CreateFileW` + `SetFileTime`（`local_filesystem/crud.rs`） |
+| Google Drive | `ModifiedOnly`（更新日時のみ） | `PATCH /files/{id}` `{ "modifiedTime": ... }` |
+| OneDrive / SharePoint / Dropbox / Box / WebDAV / 接続型 | `None`（非対応） | ダイアログの日時フィールドを全無効化 |
 
-ローカル FS では作成 / 更新 / アクセス日時の 3 種を `SetFileTime` で設定できるが、前述のとおり現状 UI から
-渡されるのは更新日時のみ。
+`All` 未満の FS では未対応の日時フィールド（作成/アクセス）が無効化され、`None` の FS では T キーが
+toast を出してダイアログを開かない。作成/更新/アクセス日時の読み取り（初期値・Undo 旧値）は
+`WritableFileSystem::read_timestamps()`（ローカルは `std::fs::metadata`）で行う。
 
 ---
 

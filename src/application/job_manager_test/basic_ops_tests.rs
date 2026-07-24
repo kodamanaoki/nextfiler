@@ -329,7 +329,7 @@ fn test_request_change_attributes() {
 
     let target = PathBuf::from("C:\\test\\file.txt");
     let attrs = 123;
-    service.request_change_attributes(target.clone(), attrs, fs.clone());
+    service.request_change_attributes(vec![(target.clone(), attrs)], fs.clone());
 
     thread::sleep(Duration::from_millis(100));
 
@@ -351,6 +351,116 @@ fn test_request_change_attributes() {
         crate::application::job_manager::file_op::CHANGE_ATTRIBUTES
     );
     assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_change_attributes_multi() {
+    // 複数対象を 1 ジョブで処理し、各パスへ set_attributes が呼ばれる（#939）。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    service.request_change_attributes(vec![(a.clone(), 1), (b.clone(), 2)], fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], CallLog::SetAttributes(a, 1));
+    assert_eq!(calls[1], CallLog::SetAttributes(b, 2));
+
+    // 空 entries はジョブを起こさない。
+    assert!(
+        service
+            .request_change_attributes(vec![], fs.clone())
+            .is_none()
+    );
+}
+
+#[test]
+fn test_request_update_timestamps_multi() {
+    // 複数対象を 1 ジョブで処理し、各パスへ update_timestamps が呼ばれる（#939）。
+    use crate::domain::file_system::FileTimestamps;
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let ts = FileTimestamps {
+        modified: Some(std::time::UNIX_EPOCH),
+        ..Default::default()
+    };
+    service.request_update_timestamps(vec![(a.clone(), ts), (b.clone(), ts)], fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], CallLog::UpdateTimestamps(a));
+    assert_eq!(calls[1], CallLog::UpdateTimestamps(b));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::application::job_manager::file_op::UPDATE_TIMESTAMPS
+    );
+    assert!(completions[0].1.is_ok());
+
+    // 空 entries はジョブを起こさない。
+    assert!(
+        service
+            .request_update_timestamps(vec![], fs.clone(), None)
+            .is_none()
+    );
+}
+
+#[test]
+fn test_update_timestamps_partial_failure_reports_applied_subset() {
+    // 途中で失敗しても「実際に適用できた分」を完了通知へ載せる（#939）。これが無いと部分変更が
+    // Undo 履歴に残らず、次の Ctrl+Z が 1 つ前の無関係な操作を取り消してしまう。
+    use crate::domain::file_system::FileTimestamps;
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let c = PathBuf::from("C:\\test\\c.txt");
+    // 2 件目で失敗させる。
+    fs.set_error(b.clone(), "boom".to_string());
+
+    let ts = FileTimestamps {
+        modified: Some(std::time::UNIX_EPOCH),
+        ..Default::default()
+    };
+    service.request_update_timestamps(
+        vec![(a.clone(), ts), (b.clone(), ts), (c.clone(), ts)],
+        fs.clone(),
+        None,
+    );
+
+    thread::sleep(Duration::from_millis(100));
+
+    // 失敗した 2 件目で停止し、3 件目は試行しない。
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], CallLog::UpdateTimestamps(a.clone()));
+    assert_eq!(calls[1], CallLog::UpdateTimestamps(b));
+
+    // 完了通知はエラー。ただし適用済みの 1 件目だけが実績として載る。
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績が載っていること");
+    assert!(!info.clean, "部分失敗なので clean=false");
+    let applied: Vec<&PathBuf> = info.items.iter().map(|(p, _)| p).collect();
+    assert_eq!(applied, vec![&a], "成功した 1 件目だけが適用済み");
 }
 
 #[test]

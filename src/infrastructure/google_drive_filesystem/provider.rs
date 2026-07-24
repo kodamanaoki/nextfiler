@@ -400,6 +400,11 @@ impl CloudProvider for GoogleDriveProvider {
         Err(AppError::Unsupported)
     }
 
+    fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
+        // Google Drive は modifiedTime の PATCH に対応（作成/アクセス日時は不可, #939）。
+        crate::domain::file_system::TimestampSupport::ModifiedOnly
+    }
+
     fn resolve_existing(
         &self,
         fs: &RestCloudFileSystem<Self>,

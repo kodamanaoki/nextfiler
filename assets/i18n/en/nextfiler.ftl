@@ -11,6 +11,8 @@ toast-pinned-removed = Pin removed
 toast-no-registered-folders = No registered folders
 toast-compress-unsupported = Compression is not supported in this location
 toast-extract-unsupported = Extraction is not supported in this location
+toast-attr-unsupported = Attribute change is not supported in this location
+toast-timestamp-unsupported = Timestamp change is not supported in this location
 toast-undo-nothing = Nothing left to undo
 toast-redo-nothing = Nothing left to redo
 toast-undo-not-reversible = The last operation cannot be undone
@@ -167,6 +169,10 @@ common-cancel = Cancel
 common-close = Close
 
 dialog-timestamp-title = Change Timestamp
+dialog-timestamp-created = Change created
+dialog-timestamp-modified = Change modified
+dialog-timestamp-accessed = Change accessed
+dialog-attr-target-multiple = {$count} items
 
 dialog-registered-folders-title = Bookmarks
 dialog-registered-folders-btn-go = Go
@@ -191,6 +197,7 @@ op-extract-title = Extract
 op-restore-title = Restore
 op-create-file = Create File
 op-change-attributes = Change Attributes
+op-update-timestamps = Change Timestamps
 
 error-io = I/O error occurred: {$message}
 error-io-title = I/O error

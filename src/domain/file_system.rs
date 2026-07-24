@@ -110,6 +110,31 @@ impl FileItem {
     }
 }
 
+/// FS がタイムスタンプ変更をどこまで受け付けるか（#939）。
+///
+/// 一括タイムスタンプ変更ダイアログは、この能力で各日時フィールドの有効/無効を切り替える。
+/// ローカルは 3 種すべて、Google Drive は更新日時のみ、その他クラウド/アーカイブは非対応。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampSupport {
+    /// タイムスタンプ変更に非対応（該当フィールドはすべて無効化）。
+    None,
+    /// 更新日時（modified）のみ変更可能。作成/アクセス日時は無効化。
+    ModifiedOnly,
+    /// 作成/更新/アクセスの 3 種すべて変更可能。
+    All,
+}
+
+/// ファイルの 3 種タイムスタンプ（#939）。
+///
+/// `FileItem` は `last_modified` しか持たないため、作成/アクセス日時を含む全種を
+/// 取得する用途（ダイアログの初期値・Undo の旧値捕捉）に使う。取得できない種別は `None`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileTimestamps {
+    pub created: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+}
+
 /// 列挙された項目のバッチ受け取り先。
 ///
 /// `list_directory` は走査を進めながら、得られた項目を 1 回以上の
@@ -453,6 +478,31 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// Set file attributes
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
+
+    /// この FS がタイムスタンプ変更をどこまで受け付けるか（#939）。
+    ///
+    /// 既定は [`TimestampSupport::None`]（非対応）。ローカル FS は `All`、Google Drive は
+    /// `ModifiedOnly` を返す。一括タイムスタンプ変更ダイアログのフィールド活性制御に使う。
+    fn timestamp_change_support(&self) -> TimestampSupport {
+        TimestampSupport::None
+    }
+
+    /// この FS が属性（読み取り専用/隠し/システム/アーカイブ）の変更を受け付けるか（#939）。
+    ///
+    /// 既定 `false`。ローカル FS のみ `true`。クラウド/アーカイブは属性ビットを持たないため非対応。
+    fn supports_attribute_change(&self) -> bool {
+        false
+    }
+
+    /// 指定パスの 3 種タイムスタンプを読み取る（#939）。
+    ///
+    /// ダイアログの初期値表示と Undo の旧値捕捉に使う。`FileItem` が持たない作成/アクセス日時を
+    /// 得る唯一の経路。既定は [`AppError::Unsupported`]。ローカル FS のみ実装し、
+    /// [`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外を返す FS は
+    /// 該当種別を `Some` で返すべき。
+    fn read_timestamps(&self, _path: &Path) -> Result<FileTimestamps, AppError> {
+        Err(AppError::Unsupported)
+    }
 
     /// Open a path for writing bytes.
     /// `size_hint` is the expected total byte count of the file being written;

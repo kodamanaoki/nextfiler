@@ -1,9 +1,16 @@
 use super::WindowState;
+use crate::domain::FileItem;
+use crate::domain::FileSystem;
+use crate::domain::file_system::{FileTimestamps, TimestampSupport};
 use crate::presentation::dialogs::property_dialog::PropertyDialog;
 use crate::presentation::dialogs::timestamp_dialog::TimestampDialog;
-use crate::presentation::windows::window_state::NavigationController;
+use crate::presentation::windows::window_state::layout_controller::LayoutController;
+use crate::presentation::windows::window_state::undo_controller::{
+    AttrChangeItem, JobHistoryContext, OperationRecord, TimestampChangeItem,
+};
+use crate::presentation::windows::window_state::{FileOperationController, NavigationController};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
 pub struct FilePropertiesController;
@@ -18,18 +25,68 @@ impl FilePropertiesController {
         }
     }
 
+    /// 属性変更ダイアログ（A キー, #939）。複数選択したローカル項目の属性（読み取り専用/隠し/
+    /// システム/アーカイブ）を 3 状態で一括変更する。属性を持たない FS（クラウド/アーカイブ）では
+    /// toast で通知して開かない。
     pub fn handle_show_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
-        let item_data = NavigationController::get_focused_item(state, pane_index)
-            .map(|item| (item.path.clone(), item.name.clone(), item.attributes));
+        let (active_fs, items) = Self::collect_targets(state, pane_index);
 
-        if let Some((_path, name, attributes)) = item_data {
-            let dialog = PropertyDialog::new(window);
-            let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
-
-            if let Ok(Some(_new_attributes)) = dialog.show(&name, attributes, h_font) {
-                // TODO: Apply attributes change if needed
-            }
+        let supported = active_fs
+            .as_writable()
+            .is_some_and(|w| w.supports_attribute_change());
+        if !supported {
+            Self::toast_warn(state, crate::fl!("toast-attr-unsupported"));
+            return;
         }
+        if items.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let target_label = if items.len() == 1 {
+            items[0].name.clone()
+        } else {
+            crate::fl!("dialog-attr-target-multiple", count = items.len())
+        };
+        let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
+
+        let dialog = PropertyDialog::new(window);
+        let Ok(Some(change)) = dialog.show(&target_label, h_font) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        if change.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        // 各項目の新属性は現在の属性に付与/解除マスクを適用して求める。旧属性は Undo に使う。
+        let mut undo_items = Vec::with_capacity(items.len());
+        let mut entries: Vec<(PathBuf, u32)> = Vec::with_capacity(items.len());
+        for item in &items {
+            let old = item.attributes;
+            let new = (old | change.set_mask) & !change.clear_mask;
+            undo_items.push(AttrChangeItem {
+                path: item.path.clone(),
+                old_attributes: old,
+                new_attributes: new,
+            });
+            entries.push((item.path.clone(), new));
+        }
+
+        // 途中キャンセル・部分失敗でも「実際に適用できた分」だけが履歴へ載るよう、専用の
+        // ForwardBulkChange 文脈で登録する（#939）。
+        let record = OperationRecord::SetAttributes {
+            fs: active_fs.clone(),
+            items: undo_items,
+        };
+        state.ui.current_op_label = Some(crate::fl!("op-change-attributes"));
+        FileOperationController::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardBulkChange(record)),
+            |jm| jm.request_change_attributes(entries, active_fs),
+        );
+        LayoutController::restore_focus(state);
     }
 
     pub fn handle_show_path_properties(state: &mut WindowState, path: PathBuf, window: HWND) {
@@ -42,54 +99,138 @@ impl FilePropertiesController {
         // TODO: Implement
     }
 
+    /// タイムスタンプ変更ダイアログ（T キー, #939）。複数選択した項目の作成/更新/アクセス日時を
+    /// 個別に「変更する/しない」指定して一括変更する。FS の対応範囲（ローカル=3 種, GD=更新のみ,
+    /// その他=非対応）に応じて日時フィールドを無効化する。
     pub fn handle_update_timestamp(state: &mut WindowState, pane_index: usize, window: HWND) {
-        let active_fs = state.ui.pane_manager.panes[pane_index].get_current_fs();
-        let item = NavigationController::get_focused_item(state, pane_index)
-            .map(|item| (item.path.clone(), item.name.clone(), item.last_modified));
+        let (active_fs, items) = Self::collect_targets(state, pane_index);
 
-        if let Some((path, name, modified_time)) = item {
-            let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
-            let dialog = TimestampDialog::new(window);
-
-            // Assume we update modified time by default
-            let current_time = modified_time.unwrap_or_else(SystemTime::now);
-
-            if let Ok(Some(new_time)) = dialog.show(&name, current_time, h_font) {
-                Self::handle_update_path_timestamp(
-                    state,
-                    path,
-                    active_fs,
-                    None,           // created
-                    Some(new_time), // modified
-                    None,           // accessed
-                    window,
-                );
-            }
+        let support = active_fs
+            .as_writable()
+            .map(|w| w.timestamp_change_support())
+            .unwrap_or(TimestampSupport::None);
+        if matches!(support, TimestampSupport::None) {
+            Self::toast_warn(state, crate::fl!("toast-timestamp-unsupported"));
+            return;
         }
-    }
-
-    pub fn handle_update_path_timestamp(
-        state: &mut WindowState,
-        path: PathBuf,
-        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        created: Option<SystemTime>,
-        modified: Option<SystemTime>,
-        accessed: Option<SystemTime>,
-        window: HWND,
-    ) {
-        if created.is_none() && modified.is_none() && accessed.is_none() {
+        if items.is_empty() {
+            LayoutController::restore_focus(state);
             return;
         }
 
-        if let Some(jm) = &state.services.job_manager {
-            jm.request_update_timestamps(
-                path,
-                created,
-                modified,
-                accessed,
-                active_fs,
-                Some(window.into()),
-            );
+        let focused = NavigationController::get_focused_item(state, pane_index);
+        let initial = Self::prefill_timestamps(&active_fs, focused.as_ref(), support);
+        let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
+
+        let dialog = TimestampDialog::new(window);
+        let Ok(Some(spec)) = dialog.show(initial, support, h_font) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        if spec.created.is_none() && spec.modified.is_none() && spec.accessed.is_none() {
+            LayoutController::restore_focus(state);
+            return;
         }
+
+        // 各項目に一様な新日時を適用する。旧日時は変更する種別のみ捕捉して Undo に使う。
+        let mut undo_items = Vec::with_capacity(items.len());
+        let mut entries: Vec<(PathBuf, FileTimestamps)> = Vec::with_capacity(items.len());
+        for item in &items {
+            let old = Self::capture_old_timestamps(&active_fs, item, &spec);
+            undo_items.push(TimestampChangeItem {
+                path: item.path.clone(),
+                old,
+                new: spec,
+            });
+            entries.push((item.path.clone(), spec));
+        }
+
+        // 属性変更と同じく、実際に適用できた subset だけを履歴へ載せる（#939）。
+        let record = OperationRecord::UpdateTimestamps {
+            fs: active_fs.clone(),
+            items: undo_items,
+        };
+        state.ui.current_op_label = Some(crate::fl!("op-update-timestamps"));
+        FileOperationController::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardBulkChange(record)),
+            |jm| jm.request_update_timestamps(entries, active_fs, Some(window.into())),
+        );
+        LayoutController::restore_focus(state);
+    }
+
+    /// 対象ペインの現在 FS と選択項目（フォーカス行フォールバック込み）をまとめて取り出す。
+    ///
+    /// 親ディレクトリ擬似エントリ（`..`）は対象から除外する。`..` の `FileItem` は path が親
+    /// ディレクトリ自身を指すため、フォーカスフォールバックで拾うとカレントの親フォルダーの属性/
+    /// 日時を変えてしまう（batch_rename と同じ入口ガード, #939）。
+    fn collect_targets(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> (Arc<dyn FileSystem>, Vec<FileItem>) {
+        use crate::domain::file_system::FileType;
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let items = pane
+            .get_selected_file_items()
+            .into_iter()
+            .filter(|item| item.file_type != FileType::ParentDir)
+            .collect();
+        (pane.get_current_fs(), items)
+    }
+
+    /// ダイアログの初期値。更新日時はフォーカス項目の `last_modified`、作成/アクセス日時は
+    /// 3 種対応 FS（ローカル）のときだけ実ファイルから読み取る。
+    fn prefill_timestamps(
+        fs: &Arc<dyn FileSystem>,
+        focused: Option<&FileItem>,
+        support: TimestampSupport,
+    ) -> FileTimestamps {
+        let mut ft = FileTimestamps::default();
+        let Some(item) = focused else {
+            return ft;
+        };
+        ft.modified = item.last_modified;
+        if matches!(support, TimestampSupport::All)
+            && let Some(w) = fs.as_writable()
+            && let Ok(read) = w.read_timestamps(&item.path)
+        {
+            ft.created = read.created;
+            ft.accessed = read.accessed;
+            if read.modified.is_some() {
+                ft.modified = read.modified;
+            }
+        }
+        ft
+    }
+
+    /// Undo 用の旧日時を、変更する種別だけ捕捉する。ローカルは実ファイルから 3 種読み取り、
+    /// 読めない種別（GD の更新日時など）はフォーカス項目相当の `last_modified` にフォールバックする。
+    fn capture_old_timestamps(
+        fs: &Arc<dyn FileSystem>,
+        item: &FileItem,
+        spec: &FileTimestamps,
+    ) -> FileTimestamps {
+        let read = fs
+            .as_writable()
+            .and_then(|w| w.read_timestamps(&item.path).ok());
+        let mut old = FileTimestamps::default();
+        if spec.created.is_some() {
+            old.created = read.and_then(|r| r.created);
+        }
+        if spec.modified.is_some() {
+            old.modified = read.and_then(|r| r.modified).or(item.last_modified);
+        }
+        if spec.accessed.is_some() {
+            old.accessed = read.and_then(|r| r.accessed);
+        }
+        old
+    }
+
+    fn toast_warn(state: &mut WindowState, message: String) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
+        LayoutController::restore_focus(state);
     }
 }

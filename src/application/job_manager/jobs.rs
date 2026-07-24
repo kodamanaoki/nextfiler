@@ -1,12 +1,11 @@
 use super::file_op;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{ProgressInfo, is_same_filesystem};
+use crate::domain::file_system::{FileTimestamps, ProgressInfo, is_same_filesystem};
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::SystemTime;
 
 use super::{ItemOutcome, ItemOutcomeKind, TransferUndoInfo, cross_fs_copy_items};
 use crate::domain::file_system::TransferDest;
@@ -177,6 +176,43 @@ pub trait FileJob: Send {
     }
 }
 
+/// 件数ベースのジョブ（属性/タイムスタンプ一括変更）の進捗を 1 件分通知する（#939）。
+///
+/// 進捗を通知しないと進捗ダイアログ（＝キャンセルボタン）が生成されず、大量件数を中断できない。
+/// バイト量は扱わないため 0 のままとし、件数のみで進捗を表す。
+fn report_item_progress(ctx: &JobContext, total: usize, processed: usize, path: &std::path::Path) {
+    let current_item_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (ctx.progress)(ProgressInfo {
+        total_items: total,
+        processed_items: processed,
+        total_bytes: 0,
+        processed_bytes: 0,
+        current_item_name,
+    });
+}
+
+/// 一括変更ジョブ（属性/タイムスタンプ）が「実際に適用できた対象」を Undo 基盤へ運ぶ（#939）。
+///
+/// **成否に関わらず**書き出すのが要点で、途中キャンセル・部分失敗のときに適用済み分だけを
+/// 取り消せるようにする。これを載せないと、半分だけ変更された状態が履歴に残らず、次の Undo が
+/// 「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。`run_job` が `execute` の戻り値に
+/// 関わらず `ctx.transfer_undo` を `take()` して完了通知へ載せる契約に乗っている。
+///
+/// `TransferUndoInfo.items` は copy/move 用の `(src, dest)` 対の枠なので、対象が 1 パスしかない
+/// 本ジョブでは同じパスを両側に入れて「適用できたパス」の集合として使う。
+fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
+    *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        items: applied.into_iter().map(|p| (p.clone(), p)).collect(),
+        clean,
+        // 属性/タイムスタンプ変更は上書きも move の出所残存も伴わない。
+        overwrote: false,
+        move_source_retained: false,
+    });
+}
+
 fn unsupported_write_err() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -331,9 +367,13 @@ impl FileJob for BatchRenameJob {
     }
 }
 
+/// 複数対象の属性を一括変更するジョブ（#939）。
+///
+/// 各 `(パス, 属性値)` は「そのパスへ設定する完全な属性 u32」。付与/解除のマスク計算は投入側
+/// （UI スレッド、旧属性が既知）で済ませ、ジョブは絶対値を書くだけにする。これにより Undo/Redo
+/// も同じジョブを旧値/新値の entries で呼ぶだけで対称に扱える。
 pub struct ChangeAttributesJob {
-    pub target: PathBuf,
-    pub attributes: u32,
+    pub entries: Vec<(PathBuf, u32)>,
     pub fs: Arc<dyn FileSystem>,
 }
 
@@ -342,11 +382,35 @@ impl FileJob for ChangeAttributesJob {
         file_op::CHANGE_ATTRIBUTES
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        self.fs
-            .as_writable()
-            .map(|w| w.set_attributes(&self.target, self.attributes))
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        let total = self.entries.len();
+        let mut applied: Vec<PathBuf> = Vec::new();
+        let mut error = None;
+        for (i, (path, attributes)) in self.entries.iter().enumerate() {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                error = Some(AppError::OperationCancelled);
+                break;
+            }
+            report_item_progress(ctx, total, i, path);
+            match w.set_attributes(path, *attributes) {
+                Ok(()) => applied.push(path.clone()),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        write_applied_subset(ctx, applied, error.is_none());
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -688,11 +752,13 @@ impl FileJob for ExtractJob {
     }
 }
 
+/// 複数対象のタイムスタンプを一括変更するジョブ（#939）。
+///
+/// 各 `(パス, FileTimestamps)` の `Some` の種別のみ設定し、`None` は据え置く。forward は全 entries
+/// が同一の日時（ダイアログで指定した一様値）を持ち、Undo は項目ごとの旧値を持つ。ジョブ側は
+/// どちらも「指定された値を書く」だけなので対称に扱える。
 pub struct UpdateTimestampsJob {
-    pub path: PathBuf,
-    pub created: Option<SystemTime>,
-    pub modified: Option<SystemTime>,
-    pub accessed: Option<SystemTime>,
+    pub entries: Vec<(PathBuf, FileTimestamps)>,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
 }
@@ -702,19 +768,35 @@ impl FileJob for UpdateTimestampsJob {
         file_op::UPDATE_TIMESTAMPS
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        self.fs
-            .as_writable()
-            .map(|w| {
-                w.update_timestamps(
-                    &self.path,
-                    self.created,
-                    self.modified,
-                    self.accessed,
-                    self.hwnd,
-                )
-            })
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        let total = self.entries.len();
+        let mut applied: Vec<PathBuf> = Vec::new();
+        let mut error = None;
+        for (i, (path, ts)) in self.entries.iter().enumerate() {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                error = Some(AppError::OperationCancelled);
+                break;
+            }
+            report_item_progress(ctx, total, i, path);
+            match w.update_timestamps(path, ts.created, ts.modified, ts.accessed, self.hwnd) {
+                Ok(()) => applied.push(path.clone()),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        write_applied_subset(ctx, applied, error.is_none());
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
