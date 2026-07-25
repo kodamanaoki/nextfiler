@@ -309,7 +309,7 @@ Graph 双子共通の `GraphWriter`（`graph_filesystem/writer.rs`）がファ�
 1. `open_write()` 時に `POST .../root:/{path}:/createUploadSession` でセッション URL を取得
 2. バックグラウンド Tokio タスクがチャンク (`SESSION_CHUNK_SIZE` 単位) を `Content-Range` ヘッダ付きで順次 PUT
 3. `write()` は `tx.blocking_send()` 後に `ack_rx.recv()` でブロックし、実アップロード速度に律速
-4. チャンク失敗時は最大 `MAX_CHUNK_RETRIES = 3` 回リトライ
+4. チャンク失敗時は最大 `MAX_CHUNK_ATTEMPTS = 3` 回試行（初回 + リトライ 2 回）
 5. キャンセル要求 (`AtomicBool`) はチャンク送信前に確認
 
 `conflictBehavior = "replace"` はセッション作成ボディの `item` オブジェクト内で指定する。

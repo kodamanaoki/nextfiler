@@ -48,7 +48,7 @@ Graph 双子で 1 系統に統合されている（provider 別の Writer は存
 |---|---|---|
 | `SIMPLE_UPLOAD_LIMIT` | 4 MiB | Graph API の単純 PUT エンドポイントの上限 |
 | `SESSION_CHUNK_SIZE` | 1.25 MiB (4 × 320 KiB) | Graph API 仕様: チャンクは 320 KiB の倍数でなければならない。4 倍数にすることで HTTP ラウンドトリップを抑えつつ進捗の粒度を確保する |
-| `MAX_CHUNK_RETRIES` | 3 回 | ネットワーク瞬断や 5xx に対する最大リトライ回数 |
+| `MAX_CHUNK_ATTEMPTS` | 3 回 | ネットワーク瞬断や 5xx に対する最大試行回数（初回 + リトライ 2 回） |
 
 ファイルサイズが `SIMPLE_UPLOAD_LIMIT` 以下の場合は単純 PUT (`SimplePut` モード)、超える場合はアップロードセッション (`UploadSession` モード) を使用する。
 
@@ -110,13 +110,13 @@ Graph API はチャンクごとに `Content-Range: bytes {start}-{end}/{total}` 
 
 | 条件 | 挙動 |
 |---|---|
-| ネットワークエラー (`reqwest::Error`) | 最大 `MAX_CHUNK_RETRIES` 回リトライ |
-| HTTP 5xx (サーバーエラー) | 最大 `MAX_CHUNK_RETRIES` 回リトライ |
+| ネットワークエラー (`reqwest::Error`) | 最大 `MAX_CHUNK_ATTEMPTS` 回試行（初回 + リトライ 2 回） |
+| HTTP 5xx (サーバーエラー) | 最大 `MAX_CHUNK_ATTEMPTS` 回試行（初回 + リトライ 2 回） |
 | HTTP 4xx またはその他 | 即座に失敗 (リトライしない) |
 
 バックオフ: `500ms × attempt` の線形バックオフ（attempt は 1 始まり）。
 
-リトライ上限を超えた場合、`ChunkUploader::run` はチャネルを枯渇させて `result_tx` にエラーを送信し、`flush()` でエラーが返る。
+試行上限（`MAX_CHUNK_ATTEMPTS` 回）まで成功しなかった場合、`ChunkUploader::run` はチャネルを枯渇させて `result_tx` にエラーを送信し、`flush()` でエラーが返る。
 
 ---
 

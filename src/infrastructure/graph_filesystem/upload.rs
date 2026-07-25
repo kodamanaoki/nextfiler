@@ -1,6 +1,6 @@
 use crate::application::auth_service::AuthService;
 use crate::infrastructure::chunk_uploader::{ChunkUploader, GraphApiChunkStrategy};
-use crate::infrastructure::upload_config::MAX_CHUNK_RETRIES;
+use crate::infrastructure::upload_config::MAX_CHUNK_ATTEMPTS;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -110,7 +110,7 @@ pub(crate) async fn background_upload_task(
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancellation_token: Option<Arc<AtomicBool>>,
 ) {
-    let strategy = GraphApiChunkStrategy::new(client, upload_url, MAX_CHUNK_RETRIES);
+    let strategy = GraphApiChunkStrategy::new(client, upload_url, MAX_CHUNK_ATTEMPTS);
     let uploader = ChunkUploader::new(strategy);
     uploader
         .run(

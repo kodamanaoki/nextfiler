@@ -3,7 +3,7 @@ use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::chunk_uploader::{BoxChunkStrategy, ChunkUploader};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
-use crate::infrastructure::upload_config::MAX_CHUNK_RETRIES;
+use crate::infrastructure::upload_config::MAX_CHUNK_ATTEMPTS;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -155,7 +155,7 @@ async fn background_upload_task(
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancellation_token: Option<Arc<AtomicBool>>,
 ) {
-    let strategy = BoxChunkStrategy::new(client, token, part_url, commit_url, MAX_CHUNK_RETRIES);
+    let strategy = BoxChunkStrategy::new(client, token, part_url, commit_url, MAX_CHUNK_ATTEMPTS);
     let uploader = ChunkUploader::new(strategy);
     uploader
         .run(
