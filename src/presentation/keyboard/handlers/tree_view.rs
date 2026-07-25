@@ -60,3 +60,166 @@ impl KeyHandler for TreeViewKeyHandler {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::keyboard::constants::*;
+    use crate::presentation::keyboard::handlers::test_support::{
+        Outcome, RecordingProvider, key_msg, outcome_of, test_hwnd,
+    };
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F6, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+        VK_SPACE, VK_UP,
+    };
+
+    /// ツリーにフォーカスがある状態でキー 1 打を通す。
+    fn press(vkey: u16, ctrl: bool, is_searching: bool) -> Outcome {
+        let main_hwnd = test_hwnd(1);
+        let tree_hwnd = test_hwnd(3);
+        let mut state = create_test_state();
+        state.ui.search_state.is_searching = is_searching;
+
+        let provider = RecordingProvider::new();
+        let handler = TreeViewKeyHandler::new(main_hwnd);
+        let msg = key_msg(tree_hwnd, vkey);
+        let consumed = handler.handle(vkey, ctrl, &state, &msg, &provider);
+        outcome_of(consumed, provider.take_sent())
+    }
+
+    /// 同じ [`crate::presentation::keyboard::key_mapping::should_handle_in_list_view`] を使うが、
+    /// 素通しさせる集合（`is_tree_navigation_key`）とフォールスルーの扱いがリストと異なる（#895）。
+    #[test]
+    fn tree_view_key_routing_table() {
+        // (vkey, ctrl, 検索中, 期待, 説明)
+        let cases: &[(u16, bool, bool, Outcome, &str)] = &[
+            // --- ツリーの既定（展開・選択・ページ移動）を優先 ---
+            (VK_UP.0, false, false, Outcome::PassThrough, "↑ は選択移動"),
+            (
+                VK_DOWN.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "↓ は選択移動",
+            ),
+            (VK_LEFT.0, false, false, Outcome::PassThrough, "← は折畳み"),
+            (VK_RIGHT.0, false, false, Outcome::PassThrough, "→ は展開"),
+            (
+                VK_PRIOR.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "PageUp は 1 ページ移動",
+            ),
+            (
+                VK_NEXT.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "PageDown も同様",
+            ),
+            (
+                VK_RETURN.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "Enter はツリー側へ渡す（リストの is_navigation_key と違い、束縛も無いので結果的に素通し）",
+            ),
+            // --- 束縛テーブルにコマンドを持つキーは転送 ---
+            (
+                KEY_K,
+                false,
+                false,
+                Outcome::Forward(KEY_K),
+                "K = 新規フォルダー（フォーカス非依存）",
+            ),
+            (
+                VK_DELETE.0,
+                false,
+                false,
+                Outcome::Forward(VK_DELETE.0),
+                "Delete = 削除",
+            ),
+            (
+                KEY_I,
+                false,
+                false,
+                Outcome::Forward(KEY_I),
+                "I はツリーでは別コマンドへ解決される（振り分けは dispatch 側）",
+            ),
+            (
+                KEY_E,
+                false,
+                false,
+                Outcome::Forward(KEY_E),
+                "List 専用の E も横取りは共通（転送先で未束縛＝握り潰し）",
+            ),
+            (
+                VK_SPACE.0,
+                false,
+                false,
+                Outcome::Forward(VK_SPACE.0),
+                "Space も横取りは共通",
+            ),
+            (
+                VK_ESCAPE.0,
+                false,
+                false,
+                Outcome::Forward(VK_ESCAPE.0),
+                "Esc は特殊段へ転送",
+            ),
+            // --- インクリメンタルサーチ ---
+            (
+                KEY_F,
+                true,
+                false,
+                Outcome::Forward(KEY_F),
+                "Ctrl+英字はインクリメンタルサーチ開始",
+            ),
+            (
+                KEY_F,
+                false,
+                true,
+                Outcome::Forward(KEY_F),
+                "検索中の英字は照合語へ追加",
+            ),
+            // --- 未束縛キー ---
+            (
+                KEY_F,
+                false,
+                false,
+                Outcome::PassThrough,
+                "未束縛の英字はツリーへ素通しする（リストと違い消費しない）",
+            ),
+            (
+                VK_F6.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "未割当 chord は飲み込まずツリーの既定へフォールスルーする",
+            ),
+        ];
+
+        for (vkey, ctrl, is_searching, expected, why) in cases {
+            let got = press(*vkey, *ctrl, *is_searching);
+            assert_eq!(
+                got, *expected,
+                "vkey={vkey:#x} ctrl={ctrl} searching={is_searching}: {why}"
+            );
+        }
+    }
+
+    /// Ctrl+英字はツリーフォーカス時もインクリメンタルサーチの予約（#895）。
+    #[test]
+    fn ctrl_alpha_is_always_forwarded_for_incremental_search() {
+        for vkey in KEY_A..=KEY_Z {
+            assert_eq!(
+                press(vkey, true, false),
+                Outcome::Forward(vkey),
+                "Ctrl+{} が検索へ届いていない",
+                char::from(vkey as u8)
+            );
+        }
+    }
+}

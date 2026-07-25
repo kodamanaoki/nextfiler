@@ -189,3 +189,8 @@ c("file_hash", Scope::List, menu::IDM_FILE_HASH),
   特殊段が優先します。
 - **ビルド確認**: 変更後は必ず `cargo check` と `cargo test` でエラーが無いことを確認して
   ください（束縛テーブルとカタログの整合はテストが検証します）。
+- **テストの所在**: 「chord × フォーカス状態 → Command ID」は `handler.rs` の
+  `chord_and_focus_resolve_to_command_id_table`、既定表全件の引き当ては `binding.rs` の
+  `every_default_binding_resolves_to_itself`、「どのキーを横取りしてメインウィンドウへ送るか」は
+  `handlers/*.rs` 各ファイルの `*_key_routing_table` が表として持ちます（#895）。キーを増やしたら
+  該当する表へ 1 行足してください。

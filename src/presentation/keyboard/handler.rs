@@ -38,6 +38,32 @@ impl KeyEventContext {
             is_tree_focused,
         }
     }
+
+    /// フォーカス文脈 → 束縛テーブルの [`Scope`](binding::Scope)。
+    /// ツリーにフォーカスが無ければリスト扱いにする（アドレスバー / Omnibar 上のキーは
+    /// そもそも [`KeyEventFilter`](crate::presentation::key_event_filter) が別ハンドラへ
+    /// 振り分けるため、ここへは届かない）。
+    fn scope(&self) -> binding::Scope {
+        if self.is_tree_focused {
+            binding::Scope::Tree
+        } else {
+            binding::Scope::List
+        }
+    }
+
+    /// 押下中の修飾 + 仮想キー → chord。
+    fn chord(&self) -> binding::Chord {
+        binding::Chord {
+            key: self.vkey,
+            ctrl: self.ctrl_pressed,
+            shift: self.shift_pressed,
+        }
+    }
+
+    /// この文脈で解決される Command ID（`IDM_*`）。未束縛なら `None`。
+    fn command(&self) -> Option<usize> {
+        binding::command_for(self.chord(), self.scope())
+    }
 }
 
 /// キーボードイベントハンドラー構造体
@@ -110,17 +136,7 @@ impl KeyboardHandler {
         //    3 層（横取り判定 / 順序依存パイプライン / 用途別 match）を置き換える単一の引き当て。
         //    フォーカスで scope を決め、Command ID を引いて WM_COMMAND 経路へ合流させる。
         //    未束縛（ツリーでの E/P/U 等）は下の LRESULT(0) で消費のみ＝現状の「握り潰し」と等価。
-        let scope = if ctx.is_tree_focused {
-            binding::Scope::Tree
-        } else {
-            binding::Scope::List
-        };
-        let chord = binding::Chord {
-            key: ctx.vkey,
-            ctrl: ctx.ctrl_pressed,
-            shift: ctx.shift_pressed,
-        };
-        if let Some(id) = binding::command_for(chord, scope) {
+        if let Some(id) = ctx.command() {
             unsafe {
                 let _ = SendMessageW(window, WM_COMMAND, Some(WPARAM(id)), Some(LPARAM(0)));
             }
@@ -128,5 +144,218 @@ impl KeyboardHandler {
         }
 
         LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::components::menu;
+    use crate::presentation::keyboard::constants::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_F6, VK_INSERT, VK_SPACE};
+
+    /// フォーカス位置 ＋ 修飾から、束縛テーブルが解決する Command ID までを一続きで引く（#895）。
+    /// `dispatch` の 3 段目（`WM_COMMAND` へ載せる直前）と同じ経路。
+    fn resolve(vkey: u16, ctrl: bool, shift: bool, tree_focused: bool) -> Option<usize> {
+        KeyEventContext {
+            vkey,
+            ctrl_pressed: ctrl,
+            shift_pressed: shift,
+            is_tree_focused: tree_focused,
+        }
+        .command()
+    }
+
+    /// 表の 1 行: `(vkey, ctrl, shift, ツリーフォーカス, 期待する Command ID, 説明)`。
+    type Case = (u16, bool, bool, bool, Option<usize>, &'static str);
+
+    /// 「chord × フォーカス状態 → 解決される Command ID」の表（#895）。
+    /// 同じキーがフォーカスで別コマンドになること・片方でのみ束縛されることを 1 つの表で押さえる。
+    #[test]
+    fn chord_and_focus_resolve_to_command_id_table() {
+        let cases: &[Case] = &[
+            // --- フォーカスで別コマンドになるキー ---
+            (
+                KEY_I,
+                false,
+                false,
+                false,
+                Some(menu::IDM_FILE_INFO),
+                "リストの I はファイル情報",
+            ),
+            (
+                KEY_I,
+                false,
+                false,
+                true,
+                Some(menu::IDM_TREE_INFO),
+                "ツリーの I はフォルダー情報",
+            ),
+            (
+                KEY_A,
+                false,
+                false,
+                false,
+                Some(menu::IDM_FILE_PROPERTIES),
+                "リストの A はプロパティ",
+            ),
+            (
+                KEY_A,
+                false,
+                false,
+                true,
+                Some(menu::IDM_TREE_ATTRIBUTES),
+                "ツリーの A は属性",
+            ),
+            (
+                KEY_T,
+                false,
+                false,
+                false,
+                Some(menu::IDM_FILE_TIMESTAMP),
+                "リストの T はタイムスタンプ",
+            ),
+            (
+                KEY_T,
+                false,
+                false,
+                true,
+                Some(menu::IDM_TREE_TIMESTAMP),
+                "ツリーの T もタイムスタンプ（別コマンド）",
+            ),
+            // --- フォーカス非依存のキー ---
+            (
+                KEY_K,
+                false,
+                false,
+                false,
+                Some(menu::IDM_DIR_NEW),
+                "K は新規フォルダー",
+            ),
+            (
+                KEY_K,
+                false,
+                false,
+                true,
+                Some(menu::IDM_DIR_NEW),
+                "ツリーでも同じ",
+            ),
+            (
+                VK_DELETE.0,
+                false,
+                false,
+                true,
+                Some(menu::IDM_EDIT_DELETE),
+                "Delete はフォーカスに依らず削除",
+            ),
+            (
+                VK_DELETE.0,
+                false,
+                true,
+                false,
+                Some(menu::IDM_EDIT_DELETE_PERMANENT),
+                "Shift+Delete は完全削除",
+            ),
+            (
+                KEY_K,
+                false,
+                true,
+                false,
+                Some(menu::IDM_DIR_NEW),
+                "Shift 専用束縛の無いキーは Shift を無視する",
+            ),
+            (
+                KEY_C,
+                false,
+                true,
+                false,
+                Some(menu::IDM_TRANSFER_REGISTERED_COPY),
+                "リストの Shift+C は登録フォルダーへ転送",
+            ),
+            (
+                KEY_C,
+                false,
+                true,
+                true,
+                Some(menu::IDM_EDIT_COPY),
+                "ツリーでは List 専用に一致せず C（コピー）へ落ちる",
+            ),
+            (
+                VK_INSERT.0,
+                true,
+                false,
+                false,
+                Some(menu::IDM_TAB_NEW),
+                "Ctrl+Insert はタブ追加",
+            ),
+            // --- 片方のフォーカスでのみ束縛（もう片方は消費のみの no-op）---
+            (
+                KEY_E,
+                false,
+                false,
+                false,
+                Some(menu::IDM_FILE_EDIT),
+                "E はリスト専用",
+            ),
+            (
+                KEY_E,
+                false,
+                false,
+                true,
+                None,
+                "ツリーの E は未束縛（横取りはされるが何も起きない）",
+            ),
+            (
+                VK_SPACE.0,
+                false,
+                false,
+                false,
+                Some(menu::IDM_SELECT_TOGGLE),
+                "Space はリスト専用",
+            ),
+            (
+                VK_SPACE.0,
+                false,
+                false,
+                true,
+                None,
+                "ツリーの Space は未束縛",
+            ),
+            // --- 未割当 ---
+            (
+                VK_F6.0,
+                false,
+                false,
+                false,
+                None,
+                "未割当 chord はどのフォーカスでも解決しない",
+            ),
+            (VK_F6.0, false, false, true, None, "ツリーでも同様"),
+        ];
+
+        for (vkey, ctrl, shift, tree_focused, expected, why) in cases {
+            assert_eq!(
+                resolve(*vkey, *ctrl, *shift, *tree_focused),
+                *expected,
+                "vkey={vkey:#x} ctrl={ctrl} shift={shift} tree={tree_focused}: {why}"
+            );
+        }
+    }
+
+    /// フォーカス文脈 → scope の対応（表の前提）。
+    #[test]
+    fn focus_selects_the_binding_scope() {
+        let ctx = |tree| KeyEventContext {
+            vkey: KEY_K,
+            ctrl_pressed: false,
+            shift_pressed: false,
+            is_tree_focused: tree,
+        };
+        assert_eq!(ctx(true).scope(), binding::Scope::Tree);
+        assert_eq!(
+            ctx(false).scope(),
+            binding::Scope::List,
+            "ツリー以外のフォーカスはリスト扱い"
+        );
     }
 }

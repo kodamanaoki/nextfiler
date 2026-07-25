@@ -46,3 +46,88 @@ impl KeyHandler for CommandInputKeyHandler {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::keyboard::constants::{KEY_A, KEY_COLON};
+    use crate::presentation::keyboard::handlers::test_support::{
+        Outcome, RecordingProvider, key_msg, outcome_of, test_hwnd,
+    };
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_F4, VK_UP};
+
+    fn press(vkey: u16, ctrl: bool) -> Outcome {
+        let main_hwnd = test_hwnd(1);
+        let omnibar_hwnd = test_hwnd(4);
+        let state = create_test_state();
+        let provider = RecordingProvider::new();
+        let handler = CommandInputKeyHandler::new(main_hwnd);
+        let msg = key_msg(omnibar_hwnd, vkey);
+        let consumed = handler.handle(vkey, ctrl, &state, &msg, &provider);
+        outcome_of(consumed, provider.take_sent())
+    }
+
+    /// コマンドパレットモードの Omnibar 上での振り分け表（#895）。
+    /// フィルタモードと違い `↑` / `↓` / `F4` を握り潰さないことが要点。
+    #[test]
+    fn command_input_key_routing_table() {
+        // (vkey, ctrl, 期待, 説明)
+        let cases: &[(u16, bool, Outcome, &str)] = &[
+            (
+                VK_ESCAPE.0,
+                false,
+                Outcome::Forward(VK_ESCAPE.0),
+                "Esc = パレット解除（アプリ側で処理）",
+            ),
+            (
+                VK_RETURN.0,
+                false,
+                Outcome::Forward(VK_RETURN.0),
+                "Enter = 選択コマンドの実行（アプリ側で処理）",
+            ),
+            (
+                VK_UP.0,
+                false,
+                Outcome::PassThrough,
+                "↑ は候補選択のため素通し（フィルタモードは握り潰す）",
+            ),
+            (VK_DOWN.0, false, Outcome::PassThrough, "↓ も同様"),
+            (
+                VK_F4.0,
+                false,
+                Outcome::PassThrough,
+                "F4 も握り潰さない（フィルタモードとの差）",
+            ),
+            (
+                KEY_A,
+                false,
+                Outcome::PassThrough,
+                "文字は EDIT 部へ素通し（候補の絞り込み）",
+            ),
+            (
+                KEY_COLON,
+                false,
+                Outcome::PassThrough,
+                "起動キーの : もパレット中は文字として入る",
+            ),
+            (
+                VK_BACK.0,
+                false,
+                Outcome::PassThrough,
+                "Backspace は EDIT の文字削除へ",
+            ),
+            (
+                KEY_A,
+                true,
+                Outcome::PassThrough,
+                "Ctrl 併用も素通し（本ハンドラは ctrl を見ない）",
+            ),
+        ];
+
+        for (vkey, ctrl, expected, why) in cases {
+            let got = press(*vkey, *ctrl);
+            assert_eq!(got, *expected, "vkey={vkey:#x} ctrl={ctrl}: {why}");
+        }
+    }
+}

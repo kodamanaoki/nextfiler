@@ -82,3 +82,239 @@ impl KeyHandler for GlobalKeyHandler {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::keyboard::constants::{
+        KEY_1, KEY_2, KEY_3, KEY_4, KEY_A, KEY_K, KEY_Z,
+    };
+    use crate::presentation::keyboard::handlers::test_support::{
+        Outcome, RecordingProvider, key_msg, outcome_of, test_hwnd,
+    };
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use crate::tests::mocks::MockListView;
+
+    /// メッセージの送信元。`1`〜`4` はリストビュー由来のときだけ横取りされる。
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum From {
+        ListView,
+        Other,
+    }
+
+    fn press(vkey: u16, ctrl: bool, shift: bool, from: From) -> Outcome {
+        let main_hwnd = test_hwnd(1);
+        let list_hwnd = test_hwnd(2);
+        let other_hwnd = test_hwnd(9);
+
+        let mut state = create_test_state();
+        let mut list_view = MockListView::new();
+        list_view.handle = list_hwnd;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(list_view));
+
+        let provider = RecordingProvider::new();
+        if shift {
+            provider.press_shift();
+        }
+        let handler = GlobalKeyHandler::new(main_hwnd);
+        let msg = key_msg(
+            match from {
+                From::ListView => list_hwnd,
+                From::Other => other_hwnd,
+            },
+            vkey,
+        );
+        let consumed = handler.handle(vkey, ctrl, &state, &msg, &provider);
+        outcome_of(consumed, provider.take_sent())
+    }
+
+    /// 表の 1 行: `(vkey, ctrl, shift, 送信元, 期待する振り分け, 説明)`。
+    type Case = (u16, bool, bool, From, Outcome, &'static str);
+
+    /// フォーカスに依らず先に走るグローバル段の振り分け表（#895）。
+    /// 通らなかったキーは `false` を返してフォーカス別ハンドラへ落ちる。
+    #[test]
+    fn global_key_routing_table() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
+
+        let cases: &[Case] = &[
+            // --- テーブルを経由せず固定コマンドを送るキー ---
+            (
+                KEY_Q,
+                false,
+                true,
+                From::Other,
+                Outcome::Command(IDM_CLOUD_MANAGE),
+                "Shift+Q = クラウド管理",
+            ),
+            (
+                KEY_Q,
+                false,
+                false,
+                From::Other,
+                Outcome::PassThrough,
+                "単独 Q は束縛テーブル側（登録フォルダートグル）へ落とす",
+            ),
+            (
+                KEY_Q,
+                true,
+                true,
+                From::Other,
+                Outcome::PassThrough,
+                "Ctrl 併用は除外（Ctrl+英字はインクリメンタルサーチの予約）",
+            ),
+            (
+                VK_F11.0,
+                false,
+                false,
+                From::Other,
+                Outcome::Command(IDM_VIEW_PREVIEW),
+                "F11 = プレビュー切替",
+            ),
+            (
+                VK_F11.0,
+                true,
+                true,
+                From::Other,
+                Outcome::Command(IDM_VIEW_PREVIEW),
+                "F11 は修飾非依存",
+            ),
+            // --- メインウィンドウへ転送するキー ---
+            (
+                VK_TAB.0,
+                false,
+                false,
+                From::Other,
+                Outcome::Forward(VK_TAB.0),
+                "Tab = ペイン間フォーカス移動",
+            ),
+            (
+                KEY_1,
+                false,
+                false,
+                From::ListView,
+                Outcome::Forward(KEY_1),
+                "1 = 単一ペイン（リストビュー由来のときのみ）",
+            ),
+            (
+                KEY_4,
+                false,
+                false,
+                From::ListView,
+                Outcome::Forward(KEY_4),
+                "4 = Omnibar 編集",
+            ),
+            (
+                KEY_1,
+                false,
+                false,
+                From::Other,
+                Outcome::PassThrough,
+                "リストビュー以外からの 1 はグローバル段では拾わない",
+            ),
+            // --- タブ操作は Ctrl 併用が条件 ---
+            (
+                VK_INSERT.0,
+                true,
+                false,
+                From::Other,
+                Outcome::Forward(VK_INSERT.0),
+                "Ctrl+Insert = タブ追加",
+            ),
+            (
+                VK_F4.0,
+                true,
+                false,
+                From::Other,
+                Outcome::Forward(VK_F4.0),
+                "Ctrl+F4 = タブを閉じる",
+            ),
+            (
+                VK_PRIOR.0,
+                true,
+                false,
+                From::Other,
+                Outcome::Forward(VK_PRIOR.0),
+                "Ctrl+PageUp = 前のタブ",
+            ),
+            (
+                VK_NEXT.0,
+                true,
+                false,
+                From::Other,
+                Outcome::Forward(VK_NEXT.0),
+                "Ctrl+PageDown = 次のタブ",
+            ),
+            (
+                VK_INSERT.0,
+                false,
+                false,
+                From::Other,
+                Outcome::PassThrough,
+                "単独 Insert はグローバル段では拾わない",
+            ),
+            (
+                VK_PRIOR.0,
+                false,
+                false,
+                From::ListView,
+                Outcome::PassThrough,
+                "単独 PageUp はコントロールのページ移動へ",
+            ),
+            // --- グローバル段に無いキーはフォーカス別ハンドラへ落ちる ---
+            (
+                KEY_K,
+                false,
+                false,
+                From::ListView,
+                Outcome::PassThrough,
+                "通常のコマンドキーは per-control ハンドラの担当",
+            ),
+            (
+                VK_F5.0,
+                false,
+                false,
+                From::ListView,
+                Outcome::PassThrough,
+                "F5 はグローバル段に無い",
+            ),
+        ];
+
+        for (vkey, ctrl, shift, from, expected, why) in cases {
+            let got = press(*vkey, *ctrl, *shift, *from);
+            assert_eq!(
+                got, *expected,
+                "vkey={vkey:#x} ctrl={ctrl} shift={shift} from={from:?}: {why}"
+            );
+        }
+    }
+
+    /// Ctrl+英字はインクリメンタルサーチの予約なので、グローバル段はどの文字も消費しない（#895）。
+    /// `Q` だけは `Shift+Q`（クラウド管理）を持つが、Ctrl 併用時は除外される。
+    #[test]
+    fn ctrl_alpha_is_never_consumed_globally() {
+        for vkey in KEY_A..=KEY_Z {
+            for shift in [false, true] {
+                assert_eq!(
+                    press(vkey, true, shift, From::ListView),
+                    Outcome::PassThrough,
+                    "Ctrl+{}{} をグローバル段が消費している",
+                    if shift { "Shift+" } else { "" },
+                    char::from(vkey as u8)
+                );
+            }
+        }
+    }
+
+    /// `2` / `3` もリストビュー由来のときだけ転送される（表の代表 2 件と同じ規則）。
+    #[test]
+    fn view_mode_digits_require_list_view_origin() {
+        for vkey in [KEY_1, KEY_2, KEY_3, KEY_4] {
+            assert_eq!(
+                press(vkey, false, false, From::ListView),
+                Outcome::Forward(vkey)
+            );
+            assert_eq!(press(vkey, false, false, From::Other), Outcome::PassThrough);
+        }
+    }
+}
