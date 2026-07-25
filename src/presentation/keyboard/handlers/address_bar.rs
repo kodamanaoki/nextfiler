@@ -279,3 +279,197 @@ fn set_address_bar_text(state: &WindowState, path: &str) {
         ab.set_path(path);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::components::specs::AddressBarOperation;
+    use crate::presentation::keyboard::constants::KEY_A;
+    use crate::presentation::keyboard::handlers::test_support::{
+        Outcome, RecordingProvider, key_msg, outcome_of, test_hwnd,
+    };
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use crate::tests::mocks::MockAddressBar;
+
+    /// アドレスバー（Omnibar のパス編集モード）にフォーカスがある状態を再現する。
+    /// ハンドラは履歴 / 登録フォルダー循環のモードを内部に持つので、1 つの `Fixture` で
+    /// 連続したキー操作を通す。
+    struct Fixture {
+        state: WindowState,
+        address_bar: MockAddressBar,
+        provider: RecordingProvider,
+        handler: AddressBarKeyHandler,
+        omnibar_hwnd: HWND,
+    }
+
+    impl Fixture {
+        /// `history` は**表示順（新しい順）**、`registered` は登録順で与える。
+        fn new(history: &[&str], registered: &[&str], initial_text: &str) -> Self {
+            let state = create_test_state();
+            // add_history は先頭へ積むため、表示順の逆から入れる。
+            for path in history.iter().rev() {
+                state
+                    .services
+                    .history_manager
+                    .add_history((*path).to_string())
+                    .unwrap();
+            }
+            for path in registered {
+                state
+                    .services
+                    .registered_folder_manager
+                    .add((*path).to_string());
+            }
+            let address_bar = MockAddressBar::new();
+            address_bar.set_path(initial_text);
+
+            let mut state = state;
+            state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+
+            Self {
+                state,
+                address_bar,
+                provider: RecordingProvider::new(),
+                handler: AddressBarKeyHandler::new(test_hwnd(1)),
+                omnibar_hwnd: test_hwnd(4),
+            }
+        }
+
+        fn press(&self, vkey: u16, ctrl: bool) -> Outcome {
+            let msg = key_msg(self.omnibar_hwnd, vkey);
+            let consumed = self
+                .handler
+                .handle(vkey, ctrl, &self.state, &msg, &self.provider);
+            outcome_of(consumed, self.provider.take_sent())
+        }
+
+        /// 現在アドレスバーに表示されている文字列。
+        fn text(&self) -> String {
+            self.address_bar.path()
+        }
+    }
+
+    /// `↑` で履歴モードへ入り、古い方へ辿って末尾で止まり、`↓` で戻って通常テキストへ復帰する。
+    #[test]
+    fn arrow_up_walks_history_and_returns_to_saved_text() {
+        let f = Fixture::new(&["C:\\newer", "C:\\older"], &[], "C:\\current");
+
+        assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\newer", "↑ で最新の履歴へ");
+        assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\older", "さらに ↑ で 1 つ古い履歴へ");
+        assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\older", "末尾では停止する（循環しない）");
+        assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\newer", "↓ で新しい方へ戻る");
+        assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\current", "先頭からさらに ↓ で元テキストへ復帰");
+    }
+
+    /// `↓` で登録フォルダーモードへ入り、末尾で止まり、`↑` で戻って通常テキストへ復帰する。
+    #[test]
+    fn arrow_down_walks_registered_folders_and_returns_to_saved_text() {
+        let f = Fixture::new(&[], &["C:\\reg1", "C:\\reg2"], "C:\\current");
+
+        assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\reg1", "↓ で最初の登録フォルダーへ");
+        assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\reg2");
+        assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\reg2", "末尾では停止する");
+        assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\reg1");
+        assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\current", "先頭からさらに ↑ で元テキストへ復帰");
+    }
+
+    /// 履歴 0 件 / 登録フォルダー 0 件でも消費はするが、テキストは動かさない。
+    #[test]
+    fn empty_sources_keep_the_text_untouched() {
+        let f = Fixture::new(&[], &[], "C:\\current");
+
+        assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\current", "履歴 0 件なら履歴モードへ入らない");
+        assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
+        assert_eq!(
+            f.text(),
+            "C:\\current",
+            "登録フォルダー 0 件なら登録モードへ入らない"
+        );
+    }
+
+    /// 循環中の `Esc` は元テキストを復元したうえでメインウィンドウへ転送する。
+    #[test]
+    fn escape_restores_saved_text_and_forwards() {
+        let f = Fixture::new(&["C:\\newer"], &[], "C:\\current");
+
+        f.press(VK_UP.0, false);
+        assert_eq!(f.text(), "C:\\newer");
+        assert_eq!(f.press(VK_ESCAPE.0, false), Outcome::Forward(VK_ESCAPE.0));
+        assert_eq!(f.text(), "C:\\current", "Esc で編集前のテキストへ戻す");
+    }
+
+    /// 循環中の `Enter` は、表示用文字列ではなく `from_string()` でパースできる**生パス**を
+    /// 書き戻してから転送する（メインウィンドウ側の `handle_return_key` がパースするため）。
+    #[test]
+    fn enter_writes_back_the_raw_nav_path_and_forwards() {
+        // 表示名（"OneDrive"）と生パス（"onedrive-root://"）が食い違う疑似ルートで、
+        // 書き戻されるのが生パスの側であることを確かめる。
+        let f = Fixture::new(&["onedrive-root://"], &[], "C:\\current");
+
+        f.press(VK_UP.0, false);
+        assert_eq!(f.text(), "OneDrive", "循環中の表示はフレンドリ名");
+        assert_eq!(f.press(VK_RETURN.0, false), Outcome::Forward(VK_RETURN.0));
+        assert_eq!(
+            f.text(),
+            "onedrive-root://",
+            "Enter ではパース可能な生パスへ差し替える"
+        );
+    }
+
+    /// `Tab` はモードをリセットしてから転送する（リセット漏れがあると次の `↓` が
+    /// 履歴モードの続きとして振る舞ってしまう）。
+    #[test]
+    fn tab_resets_the_mode_and_forwards() {
+        let f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\current");
+
+        f.press(VK_UP.0, false);
+        assert_eq!(f.text(), "C:\\newer");
+        assert_eq!(f.press(VK_TAB.0, false), Outcome::Forward(VK_TAB.0));
+        // リセット済みなら、次の ↓ は通常モードからの遷移＝登録フォルダーモードになる。
+        f.press(VK_DOWN.0, false);
+        assert_eq!(f.text(), "C:\\reg1");
+    }
+
+    /// `Ctrl+Backspace`（アドレスバーの単語削除）もモードをリセットして転送する。
+    #[test]
+    fn ctrl_backspace_forwards() {
+        let f = Fixture::new(&["C:\\newer"], &[], "C:\\current");
+
+        assert_eq!(f.press(VK_BACK.0, true), Outcome::Forward(VK_BACK.0));
+        // Ctrl なしの Backspace は COMBOBOX の既定（1 文字削除）へ素通しする。
+        assert_eq!(f.press(VK_BACK.0, false), Outcome::PassThrough);
+    }
+
+    /// 印字可能キーは COMBOBOX へ素通ししつつモードをリセットする。
+    #[test]
+    fn printable_key_passes_through_and_resets_the_mode() {
+        let f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\current");
+
+        f.press(VK_UP.0, false);
+        assert_eq!(f.press(KEY_A, false), Outcome::PassThrough);
+        // リセット済みなら、次の ↓ は登録フォルダーモードへの遷移になる。
+        f.press(VK_DOWN.0, false);
+        assert_eq!(f.text(), "C:\\reg1");
+    }
+
+    /// `Ctrl+↑` / `Ctrl+↓` は循環に使わず COMBOBOX の既定へ素通しする。
+    #[test]
+    fn ctrl_arrow_keys_pass_through() {
+        let f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\current");
+
+        assert_eq!(f.press(VK_UP.0, true), Outcome::PassThrough);
+        assert_eq!(f.press(VK_DOWN.0, true), Outcome::PassThrough);
+        assert_eq!(f.text(), "C:\\current", "テキストは動かない");
+    }
+}

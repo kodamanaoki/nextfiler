@@ -757,6 +757,91 @@ mod tests {
         assert!(intercept_in_view(KEY_O));
     }
 
+    /// 既定表の **全件** を表として引き直す（#895）。上の各テストは意味のある代表 chord を
+    /// 個別に押さえるが、ここは「表に載っている束縛は必ず自分自身を引き当てる」ことを全件で
+    /// 保証する。同じ chord を後から重ねて先頭の束縛を影に隠してしまう追加をここで検出する。
+    #[test]
+    fn every_default_binding_resolves_to_itself() {
+        for bnd in BINDINGS {
+            let scopes: &[Scope] = match bnd.scope {
+                // フォーカス非依存の束縛は、リスト / ツリーどちらのフォーカスでも同じコマンド。
+                Scope::Any => &[Scope::List, Scope::Tree],
+                Scope::List => &[Scope::List],
+                Scope::Tree => &[Scope::Tree],
+            };
+            for scope in scopes {
+                assert_eq!(
+                    command_for(bnd.chord, *scope),
+                    Some(bnd.command),
+                    "既定束縛 {:?} (scope={:?}) が scope={:?} で自分自身を引けない",
+                    bnd.chord,
+                    bnd.scope,
+                    scope
+                );
+            }
+        }
+    }
+
+    /// 未割当 chord は Command を引かず、横取り対象にもならない（#895）。
+    /// 横取りだけして dispatch に処理が無いと、キーが無反応で飲み込まれる（no-op）ことになる。
+    #[test]
+    fn unbound_chords_fall_through_to_the_control() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_BACK, VK_DOWN, VK_F5, VK_F6, VK_F7, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+        };
+        for key in [
+            VK_UP.0,
+            VK_DOWN.0,
+            VK_LEFT.0,
+            VK_RIGHT.0,
+            VK_RETURN.0,
+            VK_TAB.0,
+            VK_BACK.0,
+            VK_F5.0,
+            VK_F6.0,
+            VK_F7.0,
+            KEY_F,
+        ] {
+            for scope in [Scope::List, Scope::Tree] {
+                assert_eq!(
+                    command_for(Chord::plain(key), scope),
+                    None,
+                    "key {key:#x} は未割当のはず"
+                );
+            }
+            assert!(
+                !intercept_in_view(key),
+                "key {key:#x} は横取りせずコントロール既定へ渡すべき"
+            );
+        }
+    }
+
+    /// `Ctrl`+英字はインクリメンタルサーチの予約（#895 / 既存方針の回帰ガード）。
+    /// 既定表がこの領域を一切使わず、設定ファイルからも割り当てられないことを A–Z 全件で押さえる。
+    #[test]
+    fn ctrl_alpha_is_reserved_for_incremental_search() {
+        for bnd in BINDINGS {
+            assert!(
+                !(bnd.chord.ctrl && (0x41..=0x5A).contains(&bnd.chord.key)),
+                "既定束縛 {:?} が Ctrl+英字（インクリメンタルサーチ予約）を奪っている",
+                bnd.chord
+            );
+        }
+        for key in 0x41..=0x5Au16 {
+            for shift in [false, true] {
+                let chord = Chord {
+                    key,
+                    ctrl: true,
+                    shift,
+                };
+                assert!(
+                    parse::is_reserved(chord),
+                    "{chord:?} は設定ファイルからも割り当て不可であるべき"
+                );
+            }
+        }
+    }
+
     #[test]
     fn catalog_covers_every_default_binding() {
         // 既定表の各束縛は (scope, command) がカタログに 1 件以上ある（設定でその
