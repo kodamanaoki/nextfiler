@@ -52,9 +52,9 @@ pub(crate) enum Sent {
 /// 記録されたままの生メッセージ。`WM_APP_DISPATCH` の `LPARAM` は
 /// `Box::into_raw(Box<AppMessage>)` の生ポインタなので、回収は [`Inner::drain`] に一本化する。
 ///
-/// `HWND` をそのまま持つと `Send`/`Sync` にならないため、ポインタ値（`isize`）で保持する。
+/// 宛先 `HWND` は保持しない。各ハンドラは構築時に受け取った `main_hwnd` へしか送らないため、
+/// 記録しても検証力が増えない。
 struct RawMessage {
-    hwnd: isize,
     msg: u32,
     wparam: usize,
     lparam: isize,
@@ -76,7 +76,11 @@ impl Inner {
     /// 記録を空にし、`WM_APP_DISPATCH` に載った `Box<AppMessage>` を回収しながらデコードする。
     /// 搬送 1 件につきちょうど 1 回だけ `Box::from_raw` するため、回収はこの関数に集約する。
     fn drain(&self) -> Vec<Sent> {
-        let raw: Vec<RawMessage> = std::mem::take(&mut *self.sent.lock().unwrap());
+        // Drop からも呼ぶため、ロック汚染で二重 panic（＝abort）にならないようにする。
+        // abort するとアサート失敗の本当の原因が見えなくなる。
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let raw: Vec<RawMessage> = std::mem::take(&mut *sent);
+        drop(sent);
         raw.into_iter()
             .map(|m| {
                 if m.msg == WM_APP_DISPATCH {
@@ -173,7 +177,13 @@ impl KeyboardStateProvider for RecordingProvider {
     }
 
     fn get_key_state(&self, vkey: i32) -> i16 {
-        *self.inner.key_states.lock().unwrap().get(&vkey).unwrap_or(&0)
+        *self
+            .inner
+            .key_states
+            .lock()
+            .unwrap()
+            .get(&vkey)
+            .unwrap_or(&0)
     }
 
     fn is_child(&self, parent: HWND, child: HWND) -> bool {
@@ -207,9 +217,8 @@ impl KeyboardStateProvider for RecordingProvider {
             .unwrap_or(0)
     }
 
-    fn send_message(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    fn send_message(&self, _hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         self.inner.sent.lock().unwrap().push(RawMessage {
-            hwnd: hwnd.0 as isize,
             msg,
             wparam: wparam.0,
             lparam: lparam.0,

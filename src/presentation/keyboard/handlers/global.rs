@@ -86,7 +86,9 @@ impl KeyHandler for GlobalKeyHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::keyboard::constants::{KEY_1, KEY_2, KEY_3, KEY_4, KEY_A, KEY_K, KEY_Z};
+    use crate::presentation::keyboard::constants::{
+        KEY_1, KEY_2, KEY_3, KEY_4, KEY_A, KEY_K, KEY_Z,
+    };
     use crate::presentation::keyboard::handlers::test_support::{
         Outcome, RecordingProvider, key_msg, outcome_of, test_hwnd,
     };
@@ -126,14 +128,16 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
+    /// 表の 1 行: `(vkey, ctrl, shift, 送信元, 期待する振り分け, 説明)`。
+    type Case = (u16, bool, bool, From, Outcome, &'static str);
+
     /// フォーカスに依らず先に走るグローバル段の振り分け表（#895）。
     /// 通らなかったキーは `false` を返してフォーカス別ハンドラへ落ちる。
     #[test]
     fn global_key_routing_table() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
 
-        // (vkey, ctrl, shift, 送信元, 期待, 説明)
-        let cases: &[(u16, bool, bool, From, Outcome, &str)] = &[
+        let cases: &[Case] = &[
             // --- テーブルを経由せず固定コマンドを送るキー ---
             (
                 KEY_Q,
@@ -306,7 +310,10 @@ mod tests {
     #[test]
     fn view_mode_digits_require_list_view_origin() {
         for vkey in [KEY_1, KEY_2, KEY_3, KEY_4] {
-            assert_eq!(press(vkey, false, false, From::ListView), Outcome::Forward(vkey));
+            assert_eq!(
+                press(vkey, false, false, From::ListView),
+                Outcome::Forward(vkey)
+            );
             assert_eq!(press(vkey, false, false, From::Other), Outcome::PassThrough);
         }
     }

@@ -105,12 +105,7 @@ mod tests {
                 Outcome::Swallow,
                 "↓ は履歴走査を防ぐため握り潰す",
             ),
-            (
-                VK_UP.0,
-                false,
-                Outcome::Swallow,
-                "↑ も同様",
-            ),
+            (VK_UP.0, false, Outcome::Swallow, "↑ も同様"),
             (
                 KEY_A,
                 false,

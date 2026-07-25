@@ -111,20 +111,8 @@ mod tests {
                 Outcome::PassThrough,
                 "↓ は選択移動",
             ),
-            (
-                VK_LEFT.0,
-                false,
-                false,
-                Outcome::PassThrough,
-                "← は列移動",
-            ),
-            (
-                VK_RIGHT.0,
-                false,
-                false,
-                Outcome::PassThrough,
-                "→ は列移動",
-            ),
+            (VK_LEFT.0, false, false, Outcome::PassThrough, "← は列移動"),
+            (VK_RIGHT.0, false, false, Outcome::PassThrough, "→ は列移動"),
             (
                 VK_PRIOR.0,
                 false,

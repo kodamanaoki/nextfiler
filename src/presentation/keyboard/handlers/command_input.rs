@@ -92,12 +92,7 @@ mod tests {
                 Outcome::PassThrough,
                 "↑ は候補選択のため素通し（フィルタモードは握り潰す）",
             ),
-            (
-                VK_DOWN.0,
-                false,
-                Outcome::PassThrough,
-                "↓ も同様",
-            ),
+            (VK_DOWN.0, false, Outcome::PassThrough, "↓ も同様"),
             (
                 VK_F4.0,
                 false,

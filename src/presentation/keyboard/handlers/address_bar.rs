@@ -305,7 +305,7 @@ mod tests {
     impl Fixture {
         /// `history` は**表示順（新しい順）**、`registered` は登録順で与える。
         fn new(history: &[&str], registered: &[&str], initial_text: &str) -> Self {
-            let state = create_test_state();
+            let mut state = create_test_state();
             // add_history は先頭へ積むため、表示順の逆から入れる。
             for path in history.iter().rev() {
                 state
@@ -322,8 +322,6 @@ mod tests {
             }
             let address_bar = MockAddressBar::new();
             address_bar.set_path(initial_text);
-
-            let mut state = state;
             state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
 
             Self {
@@ -363,7 +361,11 @@ mod tests {
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
         assert_eq!(f.text(), "C:\\newer", "↓ で新しい方へ戻る");
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\current", "先頭からさらに ↓ で元テキストへ復帰");
+        assert_eq!(
+            f.text(),
+            "C:\\current",
+            "先頭からさらに ↓ で元テキストへ復帰"
+        );
     }
 
     /// `↓` で登録フォルダーモードへ入り、末尾で止まり、`↑` で戻って通常テキストへ復帰する。
@@ -380,7 +382,11 @@ mod tests {
         assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
         assert_eq!(f.text(), "C:\\reg1");
         assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\current", "先頭からさらに ↑ で元テキストへ復帰");
+        assert_eq!(
+            f.text(),
+            "C:\\current",
+            "先頭からさらに ↑ で元テキストへ復帰"
+        );
     }
 
     /// 履歴 0 件 / 登録フォルダー 0 件でも消費はするが、テキストは動かさない。
