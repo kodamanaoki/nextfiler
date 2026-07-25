@@ -63,6 +63,8 @@ fn test_local_fs_basic_ops() {
 /// 完全削除（#862）はごみ箱を経由せずファイル・フォルダーを消す。
 #[test]
 fn test_local_fs_delete_items_permanently() {
+    // ローカル FS は FOF_ALLOWUNDO を外せるため恒久削除を宣言する。
+    assert!(LocalFileSystem::new().supports_permanent_delete());
     init_com();
     let dir = tempdir().unwrap();
     let root_path = dir.path().to_path_buf();

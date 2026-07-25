@@ -720,3 +720,9 @@ fn open_write_large_uses_upload_session() {
     append.assert();
     finish.assert();
 }
+
+/// Dropbox の `files/delete_v2` は trash 行きのため、恒久削除は宣言しない（#862）。
+#[test]
+fn test_does_not_declare_permanent_delete() {
+    assert!(!DropboxProvider::create().deletes_permanently());
+}

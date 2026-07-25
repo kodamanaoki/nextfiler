@@ -362,6 +362,11 @@ impl WritableFileSystem for WebDavFileSystem {
         expect_completed(outcome, &dest)
     }
 
+    /// WebDAV にはごみ箱の概念が無く `DELETE` は常に恒久削除（#862）。
+    fn supports_permanent_delete(&self) -> bool {
+        true
+    }
+
     fn delete_items(
         &self,
         paths: &[PathBuf],

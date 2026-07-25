@@ -12,6 +12,9 @@ pub struct MockFileSystem {
     pub existing_paths: Vec<PathBuf>,
     pub calls: Arc<Mutex<Vec<CallLog>>>,
     pub should_fail: Arc<Mutex<bool>>,
+    /// 恒久削除に対応すると宣言するか（#862）。既定は `true`（ローカル FS 相当）。
+    /// クラウド相当（ごみ箱送り）の挙動を再現したいテストは `set_permanent_delete_support(false)`。
+    pub permanent_delete_supported: Arc<Mutex<bool>>,
     pub errors: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// Pre-populated byte data served by `open_read()`.
     pub read_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
@@ -88,6 +91,7 @@ impl MockFileSystem {
             existing_paths: paths.iter().map(PathBuf::from).collect(),
             calls: Arc::new(Mutex::new(Vec::new())),
             should_fail: Arc::new(Mutex::new(false)),
+            permanent_delete_supported: Arc::new(Mutex::new(true)),
             errors: Arc::new(Mutex::new(HashMap::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
             write_data: Arc::new(Mutex::new(HashMap::new())),
@@ -134,6 +138,11 @@ impl MockFileSystem {
 
     pub fn set_should_fail(&self, fail: bool) {
         *self.should_fail.lock().unwrap() = fail;
+    }
+
+    /// 恒久削除の対応可否を切り替える（#862）。
+    pub fn set_permanent_delete_support(&self, supported: bool) {
+        *self.permanent_delete_supported.lock().unwrap() = supported;
     }
 
     pub fn set_error(&self, path: PathBuf, error: String) {
@@ -424,6 +433,10 @@ impl WritableFileSystem for MockFileSystem {
         }
         // 捕捉非対応のモック（ごみ箱内パスを持たない）は空 Vec を返す（Undo 対象外）。
         Ok(Vec::new())
+    }
+
+    fn supports_permanent_delete(&self) -> bool {
+        *self.permanent_delete_supported.lock().unwrap()
     }
 
     fn delete_items_permanently(

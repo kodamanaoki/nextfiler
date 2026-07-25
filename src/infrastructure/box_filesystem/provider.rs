@@ -342,6 +342,8 @@ impl CloudProvider for BoxProvider {
         update_item(http, &id, &body, "rename").await
     }
 
+    // `deletes_permanently` は既定の false のまま。Box の `DELETE /files|folders/{id}` は
+    // trash 行き（enterprise 設定次第）で、恒久削除には trash の purge が別途要るため（#862）。
     async fn delete_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,

@@ -1057,3 +1057,11 @@ fn test_delete_items_async_non_success_is_silent() {
         "delete_items should silently swallow HTTP errors and return Ok"
     );
 }
+
+/// SharePoint / OneDrive の `DELETE driveItem` は recycle bin 行きのため、恒久削除は
+/// 宣言しない（#862）。UI 側はこの宣言を見て通常削除へ倒す。
+#[test]
+fn test_does_not_declare_permanent_delete() {
+    let fs = create_test_fs("http://localhost:1");
+    assert!(!fs.supports_permanent_delete());
+}

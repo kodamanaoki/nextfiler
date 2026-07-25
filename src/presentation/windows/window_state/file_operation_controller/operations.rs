@@ -312,7 +312,8 @@ impl FileOperationController {
         Self::handle_delete_paths_direct(state, items, window, false);
     }
 
-    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。
+    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。恒久削除を保証できない
+    /// FS（`supports_permanent_delete` が false）では通常削除として扱う。
     pub fn handle_delete_paths_permanently(state: &mut WindowState, window: HWND) {
         let items = Self::get_selected_items(state);
         Self::handle_delete_paths_direct(state, items, window, true);
@@ -338,6 +339,14 @@ impl FileOperationController {
 
         let active_fs =
             state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
+
+        // 恒久削除を保証できない FS では通常削除へ倒す（#862）。OneDrive / SharePoint / Box /
+        // Dropbox の削除はサーバー側のごみ箱行きで復元できてしまうため、そのまま恒久削除として
+        // 扱うと UI が「元に戻せません」と嘘をつき、Undo 文脈も無駄に捨てることになる。
+        let permanent = permanent
+            && active_fs
+                .as_writable()
+                .is_some_and(|w| w.supports_permanent_delete());
 
         let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
 

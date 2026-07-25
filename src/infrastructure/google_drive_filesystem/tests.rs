@@ -612,3 +612,9 @@ fn test_delete_items_falls_back_to_file_id_without_names() {
 
     assert_eq!(captured.lock().unwrap().as_slice(), &["ABC".to_string()]);
 }
+
+/// `DELETE /files/{id}` は trash をバイパスするため、恒久削除を宣言する（#862）。
+#[test]
+fn test_declares_permanent_delete() {
+    assert!(GoogleDriveProvider::create().deletes_permanently());
+}

@@ -140,6 +140,10 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 `Delete` レコードも `Opaque` も積まれない（`DELETE_ITEMS` は `is_recordable_mutation` の
 対象外）。取り消せない操作は履歴に見せないという方針。
 
+ただしこの扱いになるのは `supports_permanent_delete` を宣言した FS だけで、宣言していない FS
+（OneDrive / SharePoint / Box / Dropbox — 削除がサーバー側のごみ箱行き）では
+`handle_delete_paths_direct` が通常削除へ倒すため、従来どおり `ForwardDelete` を登録する。
+
 完了通知は `FileOperationController::handle_*`（`file_operation_controller.rs`）が受け、
 `UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。
 

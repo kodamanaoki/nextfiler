@@ -175,6 +175,11 @@ impl WritableFileSystem for LocalFileSystem {
         delete_items_with_logging(paths, owner, progress_callback, cancellation_token)
     }
 
+    /// `FOF_ALLOWUNDO` を外して削除するため恒久削除を保証できる（#862）。
+    fn supports_permanent_delete(&self) -> bool {
+        true
+    }
+
     fn delete_items_permanently(
         &self,
         paths: &[PathBuf],
