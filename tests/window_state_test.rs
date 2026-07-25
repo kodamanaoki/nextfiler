@@ -199,6 +199,38 @@ fn test_handle_delete_paths_permanent_uses_permanent_delete() {
     );
 }
 
+/// `..`（親フォルダー自身を指す）は削除対象から落とす。恒久削除ではごみ箱にも残らないため
+/// 特に致命的（#862 / 穴の出所は #935 と同じ `get_selected_items` のフォールバック）。
+#[test]
+fn test_delete_skips_parent_dir_entry() {
+    let (mut state, fs, dialog_service) = setup_window_state();
+    // `..` の FileItem は path が親フォルダー自身になる。
+    let items = vec![(PathBuf::from("C:\\test"), "..".to_string())];
+
+    dialog_service.push_delete_confirm_result(true);
+
+    FileOperationController::handle_delete_paths_direct(
+        &mut state,
+        items,
+        HWND(std::ptr::null_mut()),
+        true,
+    );
+
+    // 確認ダイアログすら出さず、ジョブも投入しない。
+    assert!(
+        dialog_service
+            .delete_confirm_permanent
+            .lock()
+            .unwrap()
+            .is_none(),
+        "`..` だけの選択では確認ダイアログを出さない"
+    );
+    assert_eq!(state.ui.processing_tasks_count, 0);
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(fs.get_calls().is_empty(), "`..` を FS へ渡してはいけない");
+}
+
 /// 恒久削除は復元できないため `ForwardDelete` 文脈を登録しない（＝Undo 対象外。#862）。
 #[test]
 fn test_permanent_delete_registers_no_undo_context() {

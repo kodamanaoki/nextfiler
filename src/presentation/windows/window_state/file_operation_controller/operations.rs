@@ -324,6 +324,13 @@ impl FileOperationController {
         window: HWND,
         permanent: bool,
     ) {
+        // `..`（`ParentDir`）を落とす。`..` の `FileItem` は **path が親フォルダー自身**なので、
+        // 通すとカレントの親フォルダーを削除してしまう。チェックでは `..` を選べないが、
+        // `get_selected_items` はチェック 0 件のときフォーカス行へフォールバックするため、
+        // `..` にフォーカスがあるとここへ到達する（#935 の一括リネームと同じ穴）。恒久削除
+        // （#862）ではごみ箱にも残らず取り返しがつかないため、入口で落とす。
+        let items: Vec<(PathBuf, String)> =
+            items.into_iter().filter(|(_, name)| name != "..").collect();
         if items.is_empty() {
             LayoutController::restore_focus(state);
             return;
