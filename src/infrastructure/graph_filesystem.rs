@@ -59,16 +59,25 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// 共有リンク（`1drv.ms` / `/:x:/s/` 等）かどうかを判定する。
     fn is_sharing_url(url: &str) -> bool;
 
-    /// `build_result_path` が返す項目パスが、外部アプリ（デスクトップ Office / ブラウザ）で
-    /// そのまま開ける **ドキュメントの直リンク** かどうか（#857）。
+    /// 項目を **デスクトップ Office で開く**ための直リンクを返す（#858）。
     ///
-    /// 既定 `true`。SharePoint と OneDrive for Business は `https://{site}/{library}/{path}`
-    /// という実在の URL を組み立てるためそのまま外部オープンに使える。
+    /// 既定は「`build_result_path` が返す項目パスがそのまま直リンク」。SharePoint と
+    /// OneDrive for Business は `https://{site}/{library}/{path}` という実在の URL を
+    /// 組み立てるため、この既定で足りる。
+    ///
     /// 個人用 OneDrive だけは `https://onedrive.live.com/{path}` という **NextFiler 内部の
-    /// ナビゲーション locator**（実 URL は `?cid=…&id=…` 形式で、CID / アイテム ID を持たない
-    /// このパスからは復元できない）を返すため `false` を返し、外部オープン能力を公開しない。
-    fn provides_direct_document_url(&self) -> bool {
-        true
+    /// ナビゲーション locator**（実 URL は `?cid=…&id=…` 形式）を返すため、CID を解決して
+    /// `https://d.docs.live.net/{CID}/{path}` を組み立てる override を持つ。
+    fn document_url(&self, _fs: &GraphFileSystem<Self>, path: &Path) -> Result<String, AppError> {
+        item_path_as_url::<Self>(path)
+    }
+
+    /// 項目を **既定ブラウザで表示する**ための URL を返す（#858）。
+    ///
+    /// 既定は項目パスそのもの。SharePoint / OneDrive for Business の直リンクはブラウザで
+    /// 開けば Web ビューアーへリダイレクトされるため、Office 用と同じ URL でよい。
+    fn browser_url(&self, _fs: &GraphFileSystem<Self>, path: &Path) -> Result<String, AppError> {
+        item_path_as_url::<Self>(path)
     }
 
     /// パスからコンテキストを解決する。
@@ -122,7 +131,7 @@ pub struct GraphFileSystem<P: GraphProvider> {
 }
 
 /// `{content_root}/root` または `{content_root}/root:/{encoded_item_path}` を返す。
-fn item_url(content_root: &str, item_path: &str) -> String {
+pub(crate) fn item_url(content_root: &str, item_path: &str) -> String {
     if item_path.is_empty() {
         format!("{}/root", content_root)
     } else {
@@ -717,12 +726,11 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         Some(self)
     }
 
-    /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する（#857）。
-    /// 項目パスが直リンクにならない個人用 OneDrive では公開しない（実行は従来どおり無反応）。
+    /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する
+    /// （#857 / #858）。Graph 双子はすべてブラウザ用 URL を用意できるため無条件に公開し、
+    /// Office 直リンクを持つかどうかは `document_url()` 側で判断する。
     fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
-        self.provider
-            .provides_direct_document_url()
-            .then_some(self as &dyn WebOpenableFileSystem)
+        Some(self)
     }
 
     fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
@@ -737,26 +745,37 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
     }
 }
 
-// ─── WebOpenableFileSystem 実装（#857）────────────────────────────────────
+// ─── WebOpenableFileSystem 実装（#857 / #858）─────────────────────────────
+
+/// 項目パスをそのまま Web URL として返す。`https://` / `http://` で始まらないパス
+/// （＝ URL ではない内部表現）は `Err`。
+///
+/// Graph 双子のパスは `build_result_path` が組み立てた **ドキュメントの直リンク**
+/// （`https://{site}/{library}/{item_path}`）そのものなので、API 往復なしで済む。
+///
+/// Graph の `webUrl` フィールドは使わない。テナント／ライブラリの設定次第で
+/// `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default` という
+/// **Web ビューアーの URL** を返すことがあり、Office URI（`ofe|u|`）は直リンクしか
+/// 受け付けないため「指定されたコマンドを認識できなかった」で失敗する（実機で確認）。
+///
+/// 共有リンク経由の一覧（`list_sharing_url`）だけは項目パスが Graph の `webUrl` 由来の
+/// ため同じ制約を受けうる。その場合も URL としては有効なので、ブラウザ経路は機能する。
+pub(crate) fn item_path_as_url<P: GraphProvider>(path: &Path) -> Result<String, AppError> {
+    let url = path.to_string_lossy();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Ok(url.into_owned())
+    } else {
+        Err(P::make_error(format!("Not a web URL: {url}")))
+    }
+}
 
 impl<P: GraphProvider> WebOpenableFileSystem for GraphFileSystem<P> {
-    /// Graph 双子のパスは `build_result_path` が組み立てた **ドキュメントの直リンク**
-    /// （`https://{site}/{library}/{item_path}`）そのもの。API 往復なしでそれを返す。
-    ///
-    /// Graph の `webUrl` フィールドは使わない。テナント／ライブラリの設定次第で
-    /// `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default` という
-    /// **Web ビューアーの URL** を返すことがあり、Office URI（`ofe|u|`）は直リンクしか
-    /// 受け付けないため「指定されたコマンドを認識できなかった」で失敗する（実機で確認）。
-    ///
-    /// 共有リンク経由の一覧（`list_sharing_url`）だけは項目パスが Graph の `webUrl` 由来の
-    /// ため同じ制約を受けうる。その場合も URL としては有効なので、ブラウザ経路は機能する。
-    fn web_url(&self, path: &Path) -> Result<String, AppError> {
-        let url = path.to_string_lossy();
-        if url.starts_with("https://") || url.starts_with("http://") {
-            Ok(url.into_owned())
-        } else {
-            Err(P::make_error(format!("Not a web URL: {url}")))
-        }
+    fn browser_url(&self, path: &Path) -> Result<String, AppError> {
+        self.provider.browser_url(self, path)
+    }
+
+    fn document_url(&self, path: &Path) -> Result<String, AppError> {
+        self.provider.document_url(self, path)
     }
 }
 

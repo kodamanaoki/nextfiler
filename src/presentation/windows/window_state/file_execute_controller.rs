@@ -17,7 +17,7 @@ impl FileExecuteController {
         }
     }
 
-    /// 非ディレクトリ項目を「実行」する（Enter / ダブルクリック共通の唯一の経路、#857）。
+    /// 非ディレクトリ項目を「実行」する（Enter / ダブルクリック共通の唯一の経路、#857 / #858）。
     ///
     /// 判定は**アクティブペインの FS の能力**で行う（従来はペインに関わらずローカル FS を
     /// 使っていたため、クラウド上の項目でもローカル FS の `ShellExecuteW` に落ちていた）:
@@ -25,14 +25,16 @@ impl FileExecuteController {
     /// 1. [`ShellActionFileSystem`](crate::domain::file_system::ShellActionFileSystem) —
     ///    ローカル / シェル名前空間 / 検索結果。従来どおり OS シェルへ委ねる。
     /// 2. [`WebOpenableFileSystem`](crate::domain::file_system::WebOpenableFileSystem) —
-    ///    OS シェルで実行できないクラウド（OneDrive / SharePoint）。Office ファイルは
-    ///    Office URI スキームでデスクトップ Office を直接開き（＝編集・保存が本体へ反映
-    ///    される）、対象外の拡張子は Web URL を既定ハンドラー（ブラウザ）へ渡す。
-    /// 3. どちらの能力も持たない FS（アーカイブ内、ID ベースのクラウド）は従来どおり無反応。
-    ///    Google Drive / Dropbox / Box への拡張は #858。
+    ///    OS シェルで実行できないクラウド。まず `document_url()` の直リンクを Office URI
+    ///    スキームに包めるか試し（＝編集・保存が本体へ反映される）、包めなければ
+    ///    `browser_url()` を既定ハンドラー（ブラウザ）へ渡す。
+    /// 3. どちらの能力も持たない FS（アーカイブ内など）は開く先が無い旨をトーストで知らせる。
     ///
-    /// 起動に失敗したときは無反応にせず、トースト（`ExternalOpenFailed` は Recoverable）で
-    /// 知らせる。
+    /// Office 経路は「Office 対象拡張子」「直リンクである」の両方を満たしたときだけ選ばれる
+    /// （判定は [`office_open_uri`](crate::domain::office_uri::office_open_uri) に集約）。
+    /// `document_url()` の失敗はブラウザ経路が残っているため通知せず、フォールバックする。
+    ///
+    /// 起動に失敗したときは無反応にせず、トースト（`ExternalOpen*` は Recoverable）で知らせる。
     pub fn open_file_item(
         state: &mut WindowState,
         pane_index: usize,
@@ -56,13 +58,24 @@ impl FileExecuteController {
         }
 
         let Some(web_fs) = fs.as_web_openable() else {
+            Self::notify_error(state, window, &AppError::ExternalOpenUnavailable);
             return;
         };
-        let result = web_fs.web_url(path).and_then(|url| {
-            // Office 対象なら `ms-excel:ofe|u|<url>` 等、そうでなければ URL をそのまま開く。
-            let uri = crate::domain::office_uri::office_open_uri(name, &url).unwrap_or(url);
-            crate::infrastructure::external_open::open_uri(&uri, Some(window.0 as isize))
-        });
+
+        // Office 対象拡張子かつ直リンクが取れたときだけ `ms-excel:ofe|u|<url>` 等に包む。
+        let office_uri = web_fs
+            .document_url(path)
+            .ok()
+            .and_then(|url| crate::domain::office_uri::office_open_uri(name, &url));
+
+        let result = match office_uri {
+            Some(uri) => {
+                crate::infrastructure::external_open::open_uri(&uri, Some(window.0 as isize))
+            }
+            None => web_fs.browser_url(path).and_then(|url| {
+                crate::infrastructure::external_open::open_uri(&url, Some(window.0 as isize))
+            }),
+        };
 
         if let Err(error) = result {
             Self::notify_error(state, window, &error);
@@ -201,7 +214,10 @@ mod tests {
     }
 
     /// シェル能力が無い FS（クラウド）は Web URL 能力へフォールバックする。
-    /// URL 取得に失敗しても無反応にせずエラーを通知する（トースト未設定時はダイアログ）。
+    ///
+    /// Office 対象拡張子なのでまず `document_url()` を試し、取れなければ `browser_url()`
+    /// へ落ちる（#858）。どちらも失敗したら無反応にせずエラーを通知する
+    /// （トースト未設定時はダイアログ）。
     #[test]
     fn open_file_item_falls_back_to_web_openable_and_reports_failure() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
@@ -211,8 +227,17 @@ mod tests {
         FileExecuteController::open_file_item(&mut state, 0, &path, "a.xlsx", null_window());
 
         assert!(
-            pane_fs.get_calls().contains(&CallLog::WebUrl(path.clone())),
-            "Web URL 能力へフォールバックするべき: {:?}",
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::DocumentUrl(path.clone())),
+            "Office 対象拡張子はまず直リンクを試すべき: {:?}",
+            pane_fs.get_calls()
+        );
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::BrowserUrl(path.clone())),
+            "直リンクが取れなければブラウザ URL へ落ちるべき: {:?}",
             pane_fs.get_calls()
         );
         assert_eq!(
@@ -222,24 +247,47 @@ mod tests {
         );
     }
 
-    /// どちらの能力も持たない FS（アーカイブ内・ID ベースのクラウド）は従来どおり無反応。
-    /// 通知も出さない（#858 でブラウザ経路が入るまでの現状維持）。
+    /// Office 対象外の拡張子では直リンクを問い合わせず、ブラウザ経路へ直行する（#858）。
+    /// `document_url()` は API 往復を伴う FS があるため、無駄な往復を作らないこと。
     #[test]
-    fn open_file_item_is_noop_without_capabilities() {
+    fn open_file_item_skips_document_url_for_non_office_extension() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let (mut state, _dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+
+        let path = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/a.pdf");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "a.pdf", null_window());
+
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::BrowserUrl(path.clone())),
+            "ブラウザ URL を使うべき: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// どちらの能力も持たない FS（アーカイブ内など）は開く先が無いので、無反応にせず
+    /// その旨を通知する（#858 の受け入れ条件）。
+    #[test]
+    fn open_file_item_reports_when_no_capability() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]));
         let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
 
-        let path = PathBuf::from("gdrive://abc123");
+        let path = PathBuf::from("archive://a.zip/a.xlsx");
         FileExecuteController::open_file_item(&mut state, 0, &path, "a.xlsx", null_window());
 
         assert!(
             !pane_fs
                 .get_calls()
                 .iter()
-                .any(|c| matches!(c, CallLog::Execute(_) | CallLog::WebUrl(_))),
-            "能力が無ければ何も起こらないべき: {:?}",
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "能力が無ければ実行はされないべき: {:?}",
             pane_fs.get_calls()
         );
-        assert!(dialog.error_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "開く先が無いことを通知するべき"
+        );
     }
 }

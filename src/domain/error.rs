@@ -71,6 +71,13 @@ pub enum AppError {
     #[error("Failed to open externally: {0}")]
     ExternalOpenFailed(String),
 
+    /// 外部アプリ／ブラウザで開くための URL をそもそも用意できない（#858）。
+    /// アーカイブ内など Web URL を持たない場所の項目や、URL を解決できなかった項目。
+    /// 「起動を試みて失敗した」[`AppError::ExternalOpenFailed`] とは区別する。
+    /// 実行が無反応に見えるのを防ぐための通知専用で、操作自体はブロックしない。
+    #[error("No external open target available")]
+    ExternalOpenUnavailable,
+
     #[error("SMB connection error: {message}")]
     SmbConnectionError {
         message: String,
@@ -124,6 +131,7 @@ impl AppError {
             AppError::BoxError(_) => "error-box",
             AppError::Unsupported => "error-unsupported",
             AppError::ExternalOpenFailed(_) => "error-external-open",
+            AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
@@ -161,6 +169,7 @@ impl AppError {
             AppError::BoxError(m) => vec![("message", m.clone())],
             AppError::Unsupported => vec![],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
+            AppError::ExternalOpenUnavailable => vec![],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone())],
             AppError::SmbTimeout { server } => vec![("server", server.clone())],
@@ -179,7 +188,8 @@ impl AppError {
             }
             AppError::AlreadyExists(_)
             | AppError::Unsupported
-            | AppError::ExternalOpenFailed(_) => ErrorSeverity::Recoverable,
+            | AppError::ExternalOpenFailed(_)
+            | AppError::ExternalOpenUnavailable => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
     }

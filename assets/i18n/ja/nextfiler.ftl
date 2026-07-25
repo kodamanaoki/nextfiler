@@ -293,6 +293,7 @@ error-invalid-file-name = 無効なファイル名です: {$name}
 error-title-default = エラー
 error-unsupported = サポートされていない操作です。
 error-external-open = 外部アプリで開けませんでした（{$scheme}）。対応するアプリがインストールされているか確認してください。
+error-external-open-unavailable = このファイルを開くための URL を取得できませんでした。
 error-smb-connection = SMB接続エラー: {$message}
 error-smb-connection-title = SMB接続エラー
 error-smb-auth = 認証に失敗しました: {$server}
