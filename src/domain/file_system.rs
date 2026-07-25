@@ -108,6 +108,18 @@ impl FileItem {
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
         self.attributes & FILE_ATTRIBUTE_HIDDEN != 0
     }
+
+    /// reparse point（ディレクトリジャンクション / シンボリックリンク / ボリュームマウント
+    /// ポイント）か。
+    ///
+    /// `LocalFileSystem` はジャンクションも通常の `Directory` として返すため、再帰走査は
+    /// これで弾かないと junction cycle（例: `C:\Users\...\Application Data`）に入って
+    /// 終わらなくなる。`is_hidden` と同じ理由で定数値
+    /// （`FILE_ATTRIBUTE_REPARSE_POINT == 0x400`）を直接照合する。
+    pub fn is_reparse_point(&self) -> bool {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
 }
 
 /// FS がタイムスタンプ変更をどこまで受け付けるか（#939）。

@@ -1269,10 +1269,7 @@ impl ApplyViewPropsJob {
             // reparse point（directory junction / symlink / volume mount point）は再帰しない。
             // LocalFileSystem は junction も Directory として返すため、属性で弾かないと
             // junction cycle（例: C:\Users\...\Application Data）へ入り無限走査になる。
-            let is_reparse = item.attributes
-                & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
-                != 0;
-            if is_reparse {
+            if item.is_reparse_point() {
                 continue;
             }
             // 子 VirtualPath はダブルクリック・ナビゲートと同一導出（キー整合の単一ソース）。
