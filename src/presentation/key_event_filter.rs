@@ -121,7 +121,8 @@ impl KeyEventFilter {
                 match state.ui.ui_components.omnibar_mode {
                     // 検索モード（#649）のキー処理はフィルタと同一（Esc/Enter を横取りして
                     // アプリ側処理へ、F4/↑/↓ は履歴走査を防ぐため握り潰し）なので共用する。
-                    OmnibarMode::Filter | OmnibarMode::Search => {
+                    // マークモード（#860）も同様（Enter で確定・Esc で解除）。
+                    OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark => {
                         return ActiveControl::FilterInput;
                     }
                     OmnibarMode::Command => return ActiveControl::CommandInput,

@@ -15,6 +15,7 @@
 //! - ダーク/ライトはテーマモードに応じた配色 [`Palette`] を使う。
 
 use crate::application::item_model::{ItemModel, SortRole};
+use crate::application::name_matcher::NameMatcher;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::presentation::components::specs::{

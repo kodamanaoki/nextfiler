@@ -168,6 +168,15 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_filter(&self, query: Option<&str>) {
         self.set_filter(query);
     }
+    fn mark_by_pattern(&self, pattern: &str) {
+        self.mark_by_pattern(pattern);
+    }
+    fn toggle_mark_by_pattern(&self, pattern: &str) {
+        self.toggle_mark_by_pattern(pattern);
+    }
+    fn invert_checks(&self) {
+        self.invert_checks();
+    }
     fn filter_active(&self) -> bool {
         self.filter_active()
     }

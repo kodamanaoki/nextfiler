@@ -11,9 +11,8 @@
 //! ([roles_updater](crate::application::roles_updater)) が担い、本モジュールは列挙直後に
 //! 表示する仮アイコン (placeholder) までを `data()` で返す。
 
-use crate::application::wildcard::wildcard_to_regex;
+use crate::application::name_matcher::NameMatcher;
 use crate::domain::file_system::{FileItem, FileType};
-use regex::Regex;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -398,67 +397,6 @@ pub fn sort_in_display_order(items: &mut [FileItem]) {
     });
 }
 
-/// 即時フィルタの照合方法（#642 / #859）。入力に `*` か `?` が含まれるかで自動的に切り替わる。
-enum FilterMatcher {
-    /// 部分一致（#642, 従来）。照合語は [`Filter::query`] をそのまま使う。
-    /// `report` と打てば `monthly_report.txt` も残る。
-    Substring,
-    /// ワイルドカードマスクの**全体一致**（#859）。`*.txt` は拡張子 txt のみに絞る。
-    /// `*.jpg;*.png` のようにセミコロンで区切った複数マスクは OR で、いずれかに
-    /// 一致すれば表示する。
-    Mask(Vec<Regex>),
-}
-
-/// 即時フィルタの状態（#642 / #859）。
-struct Filter {
-    /// trim + 小文字化した入力そのもの。[`FileItemModel::filter_query`] が返す。
-    /// 照合相手の [`SortKey::name_lower`] も小文字化済みなので、この形のまま突き合わせる。
-    query: String,
-    matcher: FilterMatcher,
-}
-
-impl Filter {
-    /// trim + 小文字化済みの空でない `query` から照合器を組む。
-    ///
-    /// マスクとして解釈するのは `*` / `?` を含むときだけ。角括弧しか含まない入力
-    /// （`[2024]report` 等）を勝手に文字集合と読むと、そういう名前のファイルを部分一致で
-    /// 探せなくなるため、モード切替の目印は伝統的ファイラーのマスクと同じ `*` / `?` に限る。
-    fn new(query: String) -> Self {
-        let masks = query
-            .contains(['*', '?'])
-            .then(|| compile_masks(&query))
-            .filter(|masks: &Vec<Regex>| !masks.is_empty());
-        let matcher = match masks {
-            Some(masks) => FilterMatcher::Mask(masks),
-            None => FilterMatcher::Substring,
-        };
-        Self { query, matcher }
-    }
-
-    /// 小文字化済みの表示名 `name_lower` がこのフィルタに該当するか。
-    fn matches(&self, name_lower: &str) -> bool {
-        match &self.matcher {
-            FilterMatcher::Substring => name_lower.contains(&self.query),
-            FilterMatcher::Mask(masks) => masks.iter().any(|mask| mask.is_match(name_lower)),
-        }
-    }
-}
-
-/// セミコロン区切りのマスク群を全体一致の正規表現へコンパイルする（#859）。
-///
-/// 空要素（`*.jpg;` の末尾や区切りの重複）は読み飛ばす。個々のマスクの解釈は一括リネームの
-/// ワイルドカードモード（#936）と共通（[`wildcard_to_regex`]）。同変換は不正な文字集合を
-/// リテラルへ倒すので `Regex::new` は事実上失敗しないが、万一失敗したマスクは無視する
-/// （全滅した場合は呼び出し側が部分一致へフォールバックする）。
-fn compile_masks(query: &str) -> Vec<Regex> {
-    query
-        .split(';')
-        .map(str::trim)
-        .filter(|mask| !mask.is_empty())
-        .filter_map(|mask| Regex::new(&wildcard_to_regex(mask).0).ok())
-        .collect()
-}
-
 /// `FileItem` 列を `ItemModel` として具象化する。
 ///
 /// `items` は **追加専用のアリーナ**で、各エントリの位置（source index）はモデルの生存期間中
@@ -494,7 +432,7 @@ pub struct FileItemModel {
     expanded: HashSet<usize>,
     /// 即時フィルタ（#642 / #859）。`None` はフィルタ無効。大文字小文字無視で
     /// `keys[*].name_lower` と照合する（部分一致 or ワイルドカードマスクの全体一致）。
-    filter: Option<Filter>,
+    filter: Option<NameMatcher>,
     /// フィルタ該当アイテムの表示順 source index 列（#642）。`None` はフィルタ無効＝`order` をそのまま使う。
     /// `order` から該当分だけを抜き出すため `order` のソート順をそのまま保つ。`..`（ParentDir）は常に含む。
     view: Option<Vec<usize>>,
@@ -576,18 +514,16 @@ impl FileItemModel {
     /// `..`（ParentDir）は照合語に依らず常に表示する（上位フォルダーへの移動導線を残すため）。
     ///
     /// `*` / `?` を含む入力はワイルドカードマスクとして**全体一致**で判定する（#859,
-    /// `*.txt` / `*.jpg;*.png`）。含まない入力は従来どおりの部分一致。詳細は [`Filter`]。
+    /// `*.txt` / `*.jpg;*.png`）。含まない入力は従来どおりの部分一致。照合規則は
+    /// パターン一括マーク（#860）と共通の [`NameMatcher`] が持つ。
     pub fn set_filter(&mut self, query: Option<&str>) {
-        self.filter = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .map(|q| Filter::new(q.to_lowercase()));
+        self.filter = query.and_then(NameMatcher::parse);
         self.rebuild_view();
     }
 
     /// 現在の照合語（trim + 小文字化済みの入力そのもの）。フィルタ無効なら `None`（#642）。
     pub fn filter_query(&self) -> Option<&str> {
-        self.filter.as_ref().map(|f| f.query.as_str())
+        self.filter.as_ref().map(NameMatcher::query)
     }
 
     /// フィルタが有効か（#642）。

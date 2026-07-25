@@ -59,7 +59,7 @@ pub enum Scope {
     Tree,
     /// フォーカス非依存（リスト / ツリー両方）。実行先コントローラがフォーカス（`last_focused_pane`）
     /// に応じて対象を選ぶコマンド（削除 / コピー / 移動 / 名前の変更 等）や、表示モード・タブ操作・
-    /// `L` / `\` / `End` のようにフォーカスに依らないコマンドに使う。
+    /// `L` / `\` のようにフォーカスに依らないコマンドに使う。
     Any,
 }
 
@@ -142,7 +142,7 @@ const fn c(name: &'static str, scope: Scope, command: usize) -> CommandSpec {
 /// スコープ規則（#878 の忠実再現）:
 /// - **Any**: 実行先がフォーカス依存で対象を選ぶ、またはフォーカス非依存のコマンド。
 /// - **List**: リストフォーカス時のみ。ツリーでは横取りされるが未束縛のため no-op（現状の
-///   「握り潰し」と等価）。`Space` / `Home` はツリーでブロックされる現状に対応。
+///   「握り潰し」と等価）。`Space` / `Home` / `End` はツリーでブロックされる現状に対応。
 /// - **Tree**: ツリーフォーカス時のみで、リストとは別動作（`I` / `A` / `T`）。
 pub const BINDINGS: &[Binding] = &[
     // ===== フォーカス非依存（Any）=====
@@ -202,11 +202,6 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_3), Scope::Any, menu::IDM_VIEW_TREE),
     b(Chord::plain(KEY_4), Scope::Any, menu::IDM_OMNIBAR_EDIT),
     // ナビゲーション。
-    b(
-        Chord::plain(VK_END.0),
-        Scope::Any,
-        menu::IDM_NAV_END_RESERVED,
-    ),
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
     b(
         Chord::shift(KEY_L),
@@ -230,6 +225,17 @@ pub const BINDINGS: &[Binding] = &[
         Scope::List,
         menu::IDM_SELECT_ALL_TOGGLE,
     ),
+    // パターン一括マーク（#860）。`G` で入力、`End` は直前パターンのトグル、`Shift+Home` は反転。
+    // `Shift+Home` は明示束縛が必須で、無いと shift フォールバックで `Home`（全マークトグル）へ落ちる。
+    // `End` は旧 `IDM_NAV_END_RESERVED`（抑止のみの予約）を置き換える。List 専用なのでツリーでは
+    // 未束縛だが、`intercept_in_view` は scope を見ないため既定の末尾移動の抑止は保たれる。
+    b(Chord::plain(KEY_G), Scope::List, menu::IDM_MARK_PATTERN),
+    b(
+        Chord::plain(VK_END.0),
+        Scope::List,
+        menu::IDM_MARK_PATTERN_TOGGLE,
+    ),
+    b(Chord::shift(VK_HOME.0), Scope::List, menu::IDM_MARK_INVERT),
     b(Chord::plain(KEY_E), Scope::List, menu::IDM_FILE_EDIT),
     b(Chord::plain(KEY_I), Scope::List, menu::IDM_FILE_INFO),
     b(Chord::plain(KEY_A), Scope::List, menu::IDM_FILE_PROPERTIES),
@@ -302,7 +308,6 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     c("view_dual_pane", Scope::Any, menu::IDM_VIEW_DUAL_PANE),
     c("view_tree", Scope::Any, menu::IDM_VIEW_TREE),
     c("omnibar_edit", Scope::Any, menu::IDM_OMNIBAR_EDIT),
-    c("nav_end_reserved", Scope::Any, menu::IDM_NAV_END_RESERVED),
     c("nav_goto", Scope::Any, menu::IDM_NAV_GOTO),
     c(
         "registered_folders_dialog",
@@ -321,6 +326,13 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         Scope::List,
         menu::IDM_SELECT_ALL_TOGGLE,
     ),
+    c("mark_pattern", Scope::List, menu::IDM_MARK_PATTERN),
+    c(
+        "mark_pattern_toggle",
+        Scope::List,
+        menu::IDM_MARK_PATTERN_TOGGLE,
+    ),
+    c("mark_invert", Scope::List, menu::IDM_MARK_INVERT),
     c("edit", Scope::List, menu::IDM_FILE_EDIT),
     c("info", Scope::List, menu::IDM_FILE_INFO),
     c("properties", Scope::List, menu::IDM_FILE_PROPERTIES),
@@ -532,6 +544,40 @@ mod tests {
             command_for(Chord::shift(KEY_M), Scope::Tree),
             Some(menu::IDM_EDIT_MOVE)
         );
+    }
+
+    /// パターン一括マーク（#860）。`G` / `End` / `Shift+Home` はリスト専用で、ツリーでは未束縛。
+    #[test]
+    fn mark_keys_are_bound_in_the_list_scope_only() {
+        for (chord, id) in [
+            (Chord::plain(KEY_G), menu::IDM_MARK_PATTERN),
+            (Chord::plain(VK_END.0), menu::IDM_MARK_PATTERN_TOGGLE),
+            (Chord::shift(VK_HOME.0), menu::IDM_MARK_INVERT),
+        ] {
+            assert_eq!(command_for(chord, Scope::List), Some(id));
+            assert_eq!(command_for(chord, Scope::Tree), None);
+        }
+    }
+
+    /// `Shift+Home`（マーク反転）は明示束縛。無いと shift フォールバックで `Home`
+    /// （全マークトグル）へ落ち、反転が全解除になってしまう。
+    #[test]
+    fn shift_home_does_not_fall_back_to_select_all_toggle() {
+        assert_eq!(
+            command_for(Chord::shift(VK_HOME.0), Scope::List),
+            Some(menu::IDM_MARK_INVERT)
+        );
+        assert_eq!(
+            command_for(Chord::plain(VK_HOME.0), Scope::List),
+            Some(menu::IDM_SELECT_ALL_TOGGLE)
+        );
+    }
+
+    /// `End` はリスト専用束縛になったが、横取り判定は scope を見ないため、ツリーでも
+    /// コントロール既定の末尾移動は抑止されたまま（旧 `IDM_NAV_END_RESERVED` の役割）。
+    #[test]
+    fn end_is_still_intercepted_in_the_view() {
+        assert!(intercept_in_view(VK_END.0));
     }
 
     #[test]

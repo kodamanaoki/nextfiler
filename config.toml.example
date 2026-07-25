@@ -142,10 +142,11 @@ mode = "system"
 #     toggle_registered_folder pin_folder undo redo copy_path copy_name
 #     pane_sync_to_other pane_sync_from_other
 #     view_single_pane view_dual_pane view_tree omnibar_edit
-#     nav_end_reserved nav_goto registered_folders_dialog nav_root
+#     nav_goto registered_folders_dialog nav_root
 #     tab_new tab_close tab_prev tab_next
 #   リストフォーカス専用:
-#     select_toggle select_all_toggle edit info properties timestamp
+#     select_toggle select_all_toggle mark_pattern mark_pattern_toggle mark_invert
+#     edit info properties timestamp
 #     compress extract registered_copy registered_move
 #   ツリーフォーカス専用（リスト版とは別動作）:
 #     tree_info tree_attributes tree_timestamp

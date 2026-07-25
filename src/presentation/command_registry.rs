@@ -322,6 +322,38 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_items,
     },
+    // パターン一括マーク（#860）。3 つとも `FileOpsHandler` が配線済みなのでパレットにも載せる。
+    // 有効条件は `needs_items`（項目のある文脈でのみ意味を持つ）。
+    Command {
+        id: menu::IDM_MARK_PATTERN,
+        name_key: "cmd-mark-pattern",
+        menu_key: Some("menu-mark-pattern"),
+        glyph: None,
+        accel_key: Some("accel-mark-pattern"),
+        aliases: &["markpattern", "mark", "group"],
+        in_palette: true,
+        enabled: needs_items,
+    },
+    Command {
+        id: menu::IDM_MARK_PATTERN_TOGGLE,
+        name_key: "cmd-mark-pattern-toggle",
+        menu_key: Some("menu-mark-pattern-toggle"),
+        glyph: None,
+        accel_key: Some("accel-mark-pattern-toggle"),
+        aliases: &["markpatterntoggle", "remark"],
+        in_palette: true,
+        enabled: needs_items,
+    },
+    Command {
+        id: menu::IDM_MARK_INVERT,
+        name_key: "cmd-mark-invert",
+        menu_key: Some("menu-mark-invert"),
+        glyph: None,
+        accel_key: Some("accel-mark-invert"),
+        aliases: &["markinvert", "invert"],
+        in_palette: true,
+        enabled: needs_items,
+    },
     Command {
         id: menu::IDM_EDIT_RESTORE,
         name_key: "cmd-edit-restore",

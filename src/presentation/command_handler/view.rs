@@ -132,11 +132,6 @@ impl ViewHandler {
             );
             return Some(LRESULT(0));
         }
-        if id_val == menu::IDM_NAV_END_RESERVED {
-            // `End`: 予約キー（現状 no-op）。ItemListView 既定の末尾移動を横取りして無効化する。
-            // 将来 End へ別コマンドを割り当てる場合はここに処理を追加する。
-            return Some(LRESULT(0));
-        }
 
         None
     }
