@@ -73,6 +73,7 @@ impl OmnibarController {
         Self::dismiss_if_active(state, window);
         Self::dismiss_command_if_active(state, window);
         Self::dismiss_search_if_active(state, window);
+        Self::dismiss_mark_if_active(state, window);
 
         Self::set_mode(state, window, OmnibarMode::Edit);
         // 編集開始時点の現在パスを流し込む（mode==Edit は refresh のパス書き込みを許すモード）。
@@ -238,6 +239,7 @@ impl OmnibarController {
         if Self::is_active(state) {
             Self::deactivate(state, window);
         }
+        Self::dismiss_mark_if_active(state, window);
         Self::set_mode(state, window, OmnibarMode::Command);
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_path("");
@@ -328,6 +330,7 @@ impl OmnibarController {
         // （activate_command と同じ理由: フィルタ解除やコマンド候補の片付けを飛ばさない）。
         Self::dismiss_if_active(state, window);
         Self::dismiss_command_if_active(state, window);
+        Self::dismiss_mark_if_active(state, window);
         let already = Self::is_search_active(state);
         Self::set_mode(state, window, OmnibarMode::Search);
         // 同一ディレクトリ refresh で検索語を維持するための基準ディレクトリを記録する。
@@ -383,6 +386,93 @@ impl OmnibarController {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_search_origin = None;
         Self::restore_path_mode(state);
+    }
+
+    // ===== パターン一括マーク（#860 / OmnibarMode::Mark）=====
+
+    /// マークモード（#860）が有効か。
+    pub fn is_mark_active(state: &WindowState) -> bool {
+        state.ui.ui_components.omnibar_mode == OmnibarMode::Mark
+    }
+
+    /// マークモードを起動する（`G`）。**直前に確定したパターンを入力欄へ復元し全選択**して
+    /// おく。そのまま Enter で再適用でき、打ち始めれば 1 打鍵目で置き換わる。
+    ///
+    /// 記憶したパターンを入力欄という見える場所へ出すことで、`End`（トグル）が何に効くかを
+    /// ここで確認できる。既にマークモードなら入力欄へフォーカスを戻すだけ（入力中の
+    /// パターンを保持する）。
+    pub fn activate_mark(state: &mut WindowState, window: HWND) {
+        // 他モードから直接来た場合に前モードの後始末を飛ばさない（activate_search と同方針）。
+        Self::dismiss_if_active(state, window);
+        Self::dismiss_command_if_active(state, window);
+        Self::dismiss_search_if_active(state, window);
+
+        let already = Self::is_mark_active(state);
+        Self::set_mode(state, window, OmnibarMode::Mark);
+        if !already {
+            state.ui.ui_components.omnibar_mark_origin = Self::active_pane_canonical(state);
+        }
+        let previous = state.ui.ui_components.omnibar_mark_pattern.clone();
+        let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
+            return;
+        };
+        if !already {
+            ab.set_path(previous.as_deref().unwrap_or(""));
+            ab.set_cue_banner(Some(&crate::fl!("omnibar-mark-placeholder")));
+            // パターン入力中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
+            ab.close_dropdown();
+        }
+        ab.set_focus();
+        ab.select_all();
+    }
+
+    /// 入力中のパターンでマークを確定する（Enter）。該当行を**必ずマークし**、パターンを
+    /// 記憶してからモードを畳む。空入力なら何も適用せず解除だけ行う（記憶も変えない）。
+    pub fn execute_mark(state: &mut WindowState, window: HWND) {
+        let pattern = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .map(|ab| ab.get_path())
+            .unwrap_or_default();
+        let pattern = pattern.trim().to_string();
+        if pattern.is_empty() {
+            Self::deactivate_mark(state, window);
+            return;
+        }
+        if let Some(lv) = Self::active_list_view(state) {
+            lv.mark_by_pattern(&pattern);
+        }
+        state.ui.ui_components.omnibar_mark_pattern = Some(pattern);
+        Self::deactivate_mark(state, window);
+        StatusUiController::update_status_bar(state);
+    }
+
+    /// 直前に確定したパターンでマークをトグルする（`End`）。該当行が全てマーク済みなら解除、
+    /// そうでなければ付与。記憶が無ければ何もしない（モードにも入らない）。
+    pub fn toggle_mark_with_last_pattern(state: &mut WindowState) {
+        let Some(pattern) = state.ui.ui_components.omnibar_mark_pattern.clone() else {
+            return;
+        };
+        if let Some(lv) = Self::active_list_view(state) {
+            lv.toggle_mark_by_pattern(&pattern);
+        }
+        StatusUiController::update_status_bar(state);
+    }
+
+    /// マークモードを抜けてパンくずモードへ戻す。
+    pub fn deactivate_mark(state: &mut WindowState, window: HWND) {
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
+        state.ui.ui_components.omnibar_mark_origin = None;
+        Self::restore_path_mode(state);
+    }
+
+    /// マークモード中なら無条件でパンくずへ戻す（`dismiss_if_active` のマーク版）。
+    pub fn dismiss_mark_if_active(state: &mut WindowState, window: HWND) {
+        if Self::is_mark_active(state) {
+            Self::deactivate_mark(state, window);
+        }
     }
 
     /// レジストリをファジー絞り込みして COMBOBOX の候補リストを差し替え、`omnibar_command_results`
@@ -460,6 +550,16 @@ impl OmnibarController {
             let current = Self::active_pane_canonical(state);
             if !(current.is_some() && current == state.ui.ui_components.omnibar_search_origin) {
                 Self::deactivate_search(state, window);
+            }
+            return;
+        }
+        // マークモード（#860）: 検索と同じ扱い。同一ディレクトリの refresh なら入力中の
+        // パターンを保持し、別ディレクトリへのナビゲーションなら畳む（確定前のパターンを
+        // 別フォルダーへ持ち越すと、意図しない対象へ適用されかねないため）。
+        if Self::is_mark_active(state) {
+            let current = Self::active_pane_canonical(state);
+            if !(current.is_some() && current == state.ui.ui_components.omnibar_mark_origin) {
+                Self::deactivate_mark(state, window);
             }
             return;
         }

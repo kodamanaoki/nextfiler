@@ -4,6 +4,7 @@ pub mod batch_rename;
 pub mod history_manager;
 pub mod item_model;
 pub mod job_manager;
+pub mod name_matcher;
 pub mod navigator;
 pub mod pinned_folder_manager;
 pub mod preview;

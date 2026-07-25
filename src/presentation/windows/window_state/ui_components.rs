@@ -26,6 +26,16 @@ pub struct UIComponents {
     /// refresh では入力中の検索語を保持し、別ディレクトリへのナビゲーションでのみ畳むための
     /// 基準（`omnibar_filter_origin` と同型）。
     pub omnibar_search_origin: Option<String>,
+    /// パターン一括マーク（#860）のモードに入ったときのディレクトリ（canonical URL）。
+    /// `omnibar_filter_origin` と同型で、別ディレクトリへ移ったらモードを畳む。
+    pub omnibar_mark_origin: Option<String>,
+    /// 直前に確定したマークパターン（#860）。`End`（トグル）が対象を決めるのに使い、`G` で
+    /// モードへ入るときは入力欄へ復元する（記憶を入力欄という見える場所に置き、「今 `End` を
+    /// 押したら何が起きるか」を確認できるようにするため）。
+    ///
+    /// フォルダーを移動しても捨てない。`End` は「記憶したパターンを今のリストへ適用する」
+    /// 意味なので、別フォルダーで同じマスクを使い回せた方が有用で、陳腐化もしない。
+    pub omnibar_mark_pattern: Option<String>,
     /// コマンドパレット（#42）で現在ドロップダウンに並んでいるコマンドの ID 列（表示順）。
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）からコマンド ID を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。

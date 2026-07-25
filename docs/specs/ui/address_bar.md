@@ -91,7 +91,7 @@ Win32 の `EM_GETSEL` / `EM_SETSEL` でカーソル位置を操作します。
 
 ## 8. Mica ヘッダー帯上の編集モードとダーク追随（#822 / #833）
 
-`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（Path 編集 / Filter / Command / Search）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
+`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（Path 編集 / Filter / Command / Search / Mark）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
 
 ### 8.1 退色（案A：編集中はフレーム延長を 0 に畳む）
 

@@ -171,8 +171,10 @@ define_menu_ids! {
     IDM_SELECT_TOGGLE = 178;
     /// `Home`: 全選択トグル（全選択 ⇄ 全解除）。常時全選択の [`IDM_EDIT_SELECT_ALL`] とは別。
     IDM_SELECT_ALL_TOGGLE = 179;
-    /// `End`: 予約キー（現状 no-op）。ItemListView 既定の末尾移動を横取りして無効化する。
-    IDM_NAV_END_RESERVED = 180;
+    /// `End`: 直前に確定したパターンでマークをトグルする（#860）。該当行が全てマーク済みなら
+    /// 解除、そうでなければ付与。パターン未確定なら no-op。ItemListView 既定の末尾移動を
+    /// 横取りして無効化する役割（旧 `IDM_NAV_END_RESERVED`）も兼ねる。
+    IDM_MARK_PATTERN_TOGGLE = 180;
     /// `L`: 移動先ダイアログ（Goto）を開く。
     IDM_NAV_GOTO = 181;
     /// `\`（BACKSLASH）: カレントドライブのルートへ移動。
@@ -221,6 +223,13 @@ define_menu_ids! {
     /// `Shift+O`: アクティブペインを逆ペインのパスへ合わせる（#869）。
     /// [`IDM_PANE_SYNC_TO_OTHER`] の逆方向。
     IDM_PANE_SYNC_FROM_OTHER = 197;
+
+    /// `G`: パターン一括マーク（#860）。Omnibar のマークモードを起動し、確定した
+    /// ワイルドカードパターンに該当する行をまとめてマークする。既存のマークは保持する。
+    IDM_MARK_PATTERN = 199;
+    /// `Shift+Home`: マーク反転（#860）。`..` を除く全行のマークを各々反転する。
+    /// 全マークトグルの [`IDM_SELECT_ALL_TOGGLE`]（`Home`）と対になる。
+    IDM_MARK_INVERT = 200;
 }
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
@@ -298,6 +307,9 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_COPY_PARENT_PATH),
             MenuNode::Separator,
             MenuNode::Item(IDM_EDIT_SELECT_ALL),
+            MenuNode::Item(IDM_MARK_PATTERN),
+            MenuNode::Item(IDM_MARK_PATTERN_TOGGLE),
+            MenuNode::Item(IDM_MARK_INVERT),
         ],
     },
     MenuSection {

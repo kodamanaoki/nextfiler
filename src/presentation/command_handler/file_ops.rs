@@ -152,6 +152,28 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        // パターン一括マーク（#860）。`G` で Omnibar のマークモードへ入り、確定した
+        // パターンで該当行をマークする。`End` は直前のパターンでトグル、`Shift+Home` は反転。
+        if id_val == menu::IDM_MARK_PATTERN {
+            use crate::presentation::windows::window_state::OmnibarController;
+            OmnibarController::activate_mark(state, window);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_MARK_PATTERN_TOGGLE {
+            use crate::presentation::windows::window_state::OmnibarController;
+            OmnibarController::toggle_mark_with_last_pattern(state);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_MARK_INVERT {
+            if let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
+                && let Some(lv) = &pane.active_tab().list_view
+            {
+                lv.invert_checks();
+            }
+            StatusUiController::update_status_bar(state);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_EDIT_RENAME {
             FileOperationController::handle_rename_path(state, window);
             return Some(LRESULT(0));

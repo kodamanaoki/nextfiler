@@ -1,0 +1,149 @@
+//! 表示名の照合規則（#642 / #859 / #860）。
+//!
+//! 即時フィルタ（#642 / #859）とパターン一括マーク（#860）が共用する。入力に `*` / `?` が
+//! 含まれるかで「ワイルドカードマスクの全体一致」と「部分一致」を自動で切り替え、`;` 区切りの
+//! 複数マスクを OR で判定する。
+//!
+//! フィルタとマークで別々に持つと、同じ `img[0-9]?.txt` が「絞り込みでは残るのにマークは
+//! 付かない」といった食い違いを生む。読み方をこの 1 か所に固定して、利用者から見た
+//! パターンの意味をアプリ全体で 1 つに保つ（個々のワイルドカードの解釈自体は、一括リネーム
+//! （#936）とも共通の [`wildcard_to_regex`] が持つ）。
+
+use crate::application::wildcard::wildcard_to_regex;
+use regex::Regex;
+
+/// 照合方法（#642 / #859）。入力に `*` か `?` が含まれるかで自動的に切り替わる。
+enum Matcher {
+    /// 部分一致（#642, 従来）。照合語は [`NameMatcher::query`] をそのまま使う。
+    /// `report` と打てば `monthly_report.txt` も該当する。
+    Substring,
+    /// ワイルドカードマスクの**全体一致**（#859）。`*.txt` は拡張子 txt のみに絞る。
+    /// `*.jpg;*.png` のようにセミコロンで区切った複数マスクは OR で、いずれかに
+    /// 一致すれば該当する。
+    Mask(Vec<Regex>),
+}
+
+/// 表示名に対する照合器（#642 / #859 / #860）。
+pub struct NameMatcher {
+    /// trim + 小文字化した入力そのもの。照合相手の表示名も小文字化済みを前提とし、
+    /// この形のまま突き合わせる。
+    query: String,
+    matcher: Matcher,
+}
+
+impl NameMatcher {
+    /// 生の入力から照合器を作る。trim して空（空白のみを含む）なら `None`。
+    ///
+    /// 大文字小文字は無視するため、ここで小文字化して保持する。
+    pub fn parse(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        (!trimmed.is_empty()).then(|| Self::new(trimmed.to_lowercase()))
+    }
+
+    /// trim + 小文字化済みの空でない `query` から照合器を組む。
+    ///
+    /// マスクとして解釈するのは `*` / `?` を含むときだけ。角括弧しか含まない入力
+    /// （`[2024]report` 等）を勝手に文字集合と読むと、そういう名前のファイルを部分一致で
+    /// 探せなくなるため、モード切替の目印は伝統的ファイラーのマスクと同じ `*` / `?` に限る。
+    fn new(query: String) -> Self {
+        let masks = query
+            .contains(['*', '?'])
+            .then(|| compile_masks(&query))
+            .filter(|masks: &Vec<Regex>| !masks.is_empty());
+        let matcher = match masks {
+            Some(masks) => Matcher::Mask(masks),
+            None => Matcher::Substring,
+        };
+        Self { query, matcher }
+    }
+
+    /// trim + 小文字化済みの入力そのもの。
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// 小文字化済みの表示名 `name_lower` が該当するか。
+    pub fn matches(&self, name_lower: &str) -> bool {
+        match &self.matcher {
+            Matcher::Substring => name_lower.contains(&self.query),
+            Matcher::Mask(masks) => masks.iter().any(|mask| mask.is_match(name_lower)),
+        }
+    }
+}
+
+/// セミコロン区切りのマスク群を全体一致の正規表現へコンパイルする（#859）。
+///
+/// 空要素（`*.jpg;` の末尾や区切りの重複）は読み飛ばす。個々のマスクの解釈は一括リネームの
+/// ワイルドカードモード（#936）と共通（[`wildcard_to_regex`]）。同変換は不正な文字集合を
+/// リテラルへ倒すので `Regex::new` は事実上失敗しないが、万一失敗したマスクは無視する
+/// （全滅した場合は [`NameMatcher::new`] が部分一致へフォールバックする）。
+fn compile_masks(query: &str) -> Vec<Regex> {
+    query
+        .split(';')
+        .map(str::trim)
+        .filter(|mask| !mask.is_empty())
+        .filter_map(|mask| Regex::new(&wildcard_to_regex(mask).0).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 生入力から照合器を作り、小文字化済みの名前に対して判定する。
+    fn matches(input: &str, name_lower: &str) -> bool {
+        NameMatcher::parse(input)
+            .expect("空でない入力")
+            .matches(name_lower)
+    }
+
+    #[test]
+    fn blank_input_yields_no_matcher() {
+        assert!(NameMatcher::parse("").is_none());
+        assert!(NameMatcher::parse("   ").is_none());
+    }
+
+    #[test]
+    fn query_is_trimmed_and_lowercased() {
+        let m = NameMatcher::parse("  *.TXT  ").expect("空でない入力");
+        assert_eq!(m.query(), "*.txt");
+    }
+
+    #[test]
+    fn plain_input_matches_as_substring() {
+        // `*` / `?` を含まない入力は部分一致（#642 の従来挙動）。
+        assert!(matches("report", "monthly_report.txt"));
+        assert!(!matches("report", "notes.txt"));
+    }
+
+    #[test]
+    fn wildcard_input_matches_whole_name() {
+        // `*` / `?` を含めばマスクの全体一致（#859）。
+        assert!(matches("*.txt", "notes.txt"));
+        assert!(!matches("*.txt", "notes.txt.bak"));
+        assert!(matches("?.txt", "a.txt"));
+        assert!(!matches("?.txt", "ab.txt"));
+    }
+
+    #[test]
+    fn semicolon_separated_masks_are_ored() {
+        assert!(matches("*.jpg;*.png", "photo.jpg"));
+        assert!(matches("*.jpg;*.png", "photo.png"));
+        assert!(!matches("*.jpg;*.png", "photo.gif"));
+        // 空要素・前後の空白は読み飛ばす。
+        assert!(matches(" *.jpg ; ; *.png ;", "photo.png"));
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        // 照合語は小文字化され、照合相手も小文字化済みの名前を受け取る前提。
+        assert!(matches("*.TXT", "notes.txt"));
+        assert!(matches("REPORT", "monthly_report.txt"));
+    }
+
+    #[test]
+    fn brackets_alone_stay_substring() {
+        // 角括弧だけの入力を文字集合と読むと、そういう名前のファイルを探せなくなる。
+        assert!(matches("[2024]report", "x[2024]report.txt"));
+    }
+}

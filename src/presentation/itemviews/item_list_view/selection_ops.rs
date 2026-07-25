@@ -106,6 +106,51 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// パターンに該当する行をまとめてチェックする（#860、`G` の確定）。既存のチェックは保持する。
+    /// `pattern` が空白のみなら何もしない。
+    pub fn mark_by_pattern(&self, pattern: &str) {
+        self.with_matcher(pattern, ItemListController::on_mark_by_pattern);
+    }
+
+    /// パターンに該当する行のチェックをトグルする（#860、`End`）。該当が全てチェック済みなら
+    /// 解除、そうでなければ付与。`pattern` が空白のみなら何もしない。
+    pub fn toggle_mark_by_pattern(&self, pattern: &str) {
+        self.with_matcher(pattern, ItemListController::on_toggle_mark_by_pattern);
+    }
+
+    /// [`mark_by_pattern`](Self::mark_by_pattern) /
+    /// [`toggle_mark_by_pattern`](Self::toggle_mark_by_pattern) の共通部。照合器を組み、
+    /// モデルとともにコントローラの `op` へ渡して再描画する。
+    fn with_matcher(
+        &self,
+        pattern: &str,
+        op: fn(&mut SelectionManager, &dyn ItemModel, &NameMatcher),
+    ) {
+        let Some(matcher) = NameMatcher::parse(pattern) else {
+            return;
+        };
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        op(&mut state.selection, model, &matcher);
+        self.invalidate();
+    }
+
+    /// `..` を除く全行のチェックを反転する（#860、`Shift+Home`）。
+    pub fn invert_checks(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        ItemListController::on_invert_checks(&mut state.selection, model);
+        self.invalidate();
+    }
+
     /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。
     pub fn toggle_selection(&self, index: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {

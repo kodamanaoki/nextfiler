@@ -202,6 +202,14 @@ pub trait ListViewOperation {
     /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
     /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
     fn set_filter(&self, _query: Option<&str>) {}
+    /// パターン一括マーク（#860）。`pattern` に該当する表示中の行をまとめてチェックする
+    /// （既存のチェックは保持）。照合規則は即時フィルタと共通。既定 no-op。
+    fn mark_by_pattern(&self, _pattern: &str) {}
+    /// パターン一括マークのトグル（#860）。該当行が全てチェック済みなら解除、そうでなければ
+    /// 付与する。既定 no-op。
+    fn toggle_mark_by_pattern(&self, _pattern: &str) {}
+    /// チェック反転（#860）。`..` を除く全行のチェックを各々反転する。既定 no-op。
+    fn invert_checks(&self) {}
     /// 即時フィルタが有効か（#642）。既定 `false`。
     fn filter_active(&self) -> bool {
         false

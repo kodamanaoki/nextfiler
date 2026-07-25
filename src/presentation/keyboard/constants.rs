@@ -22,6 +22,9 @@ pub const KEY_P: u16 = 0x50;
 pub const KEY_U: u16 = 0x55;
 pub const KEY_BACKSLASH: u16 = 0xDC;
 pub const KEY_F: u16 = 0x46;
+/// `G`。パターン一括マーク（Omnibar の Mark モード）の起動キー（#860）。
+/// Norton 系ファイラーの "select **G**roup" に由来する。
+pub const KEY_G: u16 = 0x47;
 /// `V`。パス（`V`）/ 名前（`Shift+V`）のクリップボードコピー（#863）。
 pub const KEY_V: u16 = 0x56;
 /// `S`。Omnibar 検索モード（Search モード）の起動キー（#649）。
