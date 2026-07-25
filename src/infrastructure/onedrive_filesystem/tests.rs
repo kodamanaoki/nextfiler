@@ -499,3 +499,106 @@ async fn test_list_directory_429_returns_error() {
     }
     _mock.assert_async().await;
 }
+
+// ─── web_url（外部オープン用 URL、#857）───────────────────────────────────
+
+// 実行時の外部オープンでは、一覧結果の合成パスではなく Graph の webUrl を使う。
+// `GET {content_root}/root:/{item_path}` の `webUrl` がそのまま返ること。
+#[tokio::test]
+async fn test_web_url_returns_graph_web_url() {
+    let mut server = Server::new_async().await;
+
+    let _mock = server
+        .mock("GET", "/me/drive/root:/work/report.xlsx")
+        .match_header("authorization", "Bearer dummy_token")
+        .with_status(200)
+        .with_body(
+            r#"{
+                "name": "report.xlsx",
+                "size": 1024,
+                "lastModifiedDateTime": "2026-03-01T00:00:00Z",
+                "webUrl": "https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx"
+            }"#,
+        )
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let path =
+        PathBuf::from("https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx");
+    let url = fs.web_url_async(&path).await.unwrap();
+
+    assert_eq!(
+        url,
+        "https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx"
+    );
+    _mock.assert_async().await;
+}
+
+// webUrl を持たない項目は Ok("") ではなくエラーにする
+// （空 URL を Office URI へ埋め込むと不可解な起動失敗になるため）。
+#[tokio::test]
+async fn test_web_url_missing_field_returns_error() {
+    let mut server = Server::new_async().await;
+
+    let _mock = server
+        .mock("GET", "/me/drive/root:/work/report.xlsx")
+        .with_status(200)
+        .with_body(
+            r#"{
+                "name": "report.xlsx",
+                "size": 1024,
+                "lastModifiedDateTime": "2026-03-01T00:00:00Z"
+            }"#,
+        )
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let path =
+        PathBuf::from("https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx");
+    let result = fs.web_url_async(&path).await;
+
+    assert!(
+        matches!(result, Err(AppError::OneDriveError(ref m)) if m.contains("webUrl")),
+        "webUrl 欠落はエラーにするべき: {result:?}"
+    );
+    _mock.assert_async().await;
+}
+
+// 存在しない項目（404）は PathNotFound になること。
+#[tokio::test]
+async fn test_web_url_not_found() {
+    let mut server = Server::new_async().await;
+
+    let _mock = server
+        .mock("GET", "/me/drive/root:/work/report.xlsx")
+        .with_status(404)
+        .with_body(r#"{"error": {"code": "itemNotFound"}}"#)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let path =
+        PathBuf::from("https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx");
+    let result = fs.web_url_async(&path).await;
+
+    assert!(
+        matches!(result, Err(AppError::PathNotFound(_))),
+        "404 は PathNotFound になるべき: {result:?}"
+    );
+    _mock.assert_async().await;
+}
+
+// クラウド FS は外部オープン能力（#857）を宣言すること。
+// これが None だと実行（Enter / ダブルクリック）が無反応になる。
+#[test]
+fn test_declares_web_openable_capability() {
+    use crate::domain::FileSystem;
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
+    assert!(fs.as_web_openable().is_some());
+    assert!(
+        fs.as_shell_actionable().is_none(),
+        "OS シェルでは直接実行できないため None のままであるべき"
+    );
+}
