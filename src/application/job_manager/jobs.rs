@@ -1482,11 +1482,12 @@ impl SyncApplyJob {
         progress: &(dyn Fn(ProgressInfo) + Send + Sync),
         done: &AtomicUsize,
     ) -> Result<(), AppError> {
-        // 上書きの可否はプレビューで承認済みなので、ここでは尋ねずに上書きする
-        // （`NoopJobUiDelegate` は常に `Overwrite`）。ジョブ全体で 1 つ共有するのは
-        // copy/move ジョブと同じ。
+        // 上書きの可否はプレビューで承認済みなので、ここでは尋ねずに上書きする。
+        // `preapproved` は OS のネイティブ確認 UI（ローカル FS の `IFileOperation`）も
+        // 抑止する意思表示で、これが無いと承認したはずの上書きで OS ダイアログが出て
+        // 応答が無いまま同期が止まる。ジョブ全体で 1 つ共有するのは copy/move と同じ。
         let ui = NoopJobUiDelegate;
-        let mut conflict = ConflictResolver::new(&ui, true);
+        let mut conflict = ConflictResolver::preapproved(&ui);
         for (dest_dir, items) in group_by_dest(&self.plan.copies) {
             let srcs: Vec<PathBuf> = items.iter().map(|c| c.source.to_fs_path()).collect();
             let names: Vec<String> = items
