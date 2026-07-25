@@ -203,13 +203,27 @@ impl VirtualPathDisplay for VirtualPath {
                 }
             }
             Self::Search { base, query } => {
+                // base 自身がクエリを持つ（`?e=xxxx` を保持する SharePoint / OneDrive の
+                // 共有リンク、クエリ付き Dropbox URL、入れ子の search://）と、生の `?` が
+                // クエリ境界と衝突して往復が壊れる（#1026）。その場合だけ base を丸ごと
+                // パーセントエンコードして `base=` キーへ退避し、URL 中の `?` を 1 個に保つ。
+                // base に `?` が無い通常のケースは従来の位置指定形式のままにする（後述）。
+                let base_url = base.to_canonical_url();
                 // 未指定のフィルタはキーごと省く。条件が term だけなら #482 当時の
                 // URL と一字一句同じになり、保存済みの search:// がそのまま通る。
-                let mut url = format!(
-                    "search://{}?q={}",
-                    base.to_canonical_url(),
-                    urlencoding::encode(&query.term)
-                );
+                let mut url = if base_url.contains('?') {
+                    format!(
+                        "search://?base={}&q={}",
+                        urlencoding::encode(&base_url),
+                        urlencoding::encode(&query.term)
+                    )
+                } else {
+                    format!(
+                        "search://{}?q={}",
+                        base_url,
+                        urlencoding::encode(&query.term)
+                    )
+                };
                 if let Some(filter) = &query.file_type {
                     url.push_str(&format!("&type={}", urlencoding::encode(filter.as_value())));
                 }

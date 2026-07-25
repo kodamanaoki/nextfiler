@@ -148,6 +148,16 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 - 条件は名前の部分一致 `q` / 種類 `type` / 更新日時 `modified_since` / 内容の部分一致 `content` の 4 つ。
   Omnibar のトークン文法（`report type:pdf after:2026-01-01 content:VirtualPath`）と相互変換できる。
 - 読み取り専用のビュー。`parent()` は `base` へ戻り、`join()` した子は `base` 配下の実体を指す。
+- base の正規 URL 自身が `?` を含むとき（`?e=xxxx` を保持する SharePoint / OneDrive の共有リンク、
+  クエリ付き Dropbox URL、入れ子の `search://`）だけ、base を丸ごとパーセントエンコードして
+  `base=` キーへ退避する（#1026）。生の `?` がクエリ境界と衝突して往復が壊れるのを防ぐため。
+
+  ```text
+  search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report
+  ```
+
+  復元側は**位置指定の base が空のときだけ** `base=` を base として採用する（非空なら未知キーとして
+  捨てる）ため、`search://file:///C:/foo?base=x&q=a` のような手打ち URL が乗っ取られることはない。
 - 検索の実行側は [search_backends.md](../../development/search_backends.md)。
 
 ---
@@ -174,15 +184,17 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 | -------- | ---- |
 | `gdrive://` / `box://` | `/` でセグメント分割し、各セグメントを `id:name`（`name` はパーセントデコード）または `id` のみとして解釈する。空（`box://`）はルート扱い |
 | `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` | 最初の `/` までを authority、以降を path とする。authority は**最後の** `@` で `user`、**最後の** `:` で `port` を切る（ユーザー名中の `@`・IPv6 角括弧表記は非対応）。`user@` / `:port` / `/path` はすべて省略可（省略時は空ユーザー・スキーム既定ポート・ルート `/`）。path の各セグメントはパーセントデコードして格納する |
-| `search://` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。未知のキーと不正な値は黙って捨てる（手打ち URL でも解決を止めない） |
+| `search://` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。未知のキーと不正な値は黙って捨てる（手打ち URL でも解決を止めない）。境界より前が空（`search://?...`）のときだけ `base=` キーの値をパーセントデコードして base とする（§2.9 の退避形式、#1026） |
 
-> [!WARNING]
-> `search://` の base は最初の `?` までとして切り出すため、**base 自身がクエリを持つ場合は往復できない**。
-> 該当するのは SharePoint / OneDrive の共有リンク（正規化をスキップして `?e=xxxx` を保持する）と、
-> クエリを含んだまま格納された Dropbox URL。例えば
-> `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }` の正規 URL は
-> `search://https://.../XXXX?e=abcd?q=report` になり、`from_string()` は base を `?e=abcd` 抜きで復元し、
-> `e` を未知キーとして捨てるため検索語も失われる。base をエンコードして衝突を無くす修正は #1026 で扱う。
+> [!NOTE]
+> `search://` の base を最初の `?` までとして切り出す規則は、**base 自身がクエリを持つ場合**に衝突する。
+> 該当するのは SharePoint / OneDrive の共有リンク（正規化をスキップして `?e=xxxx` を保持する）、
+> クエリを含んだまま格納された Dropbox URL、入れ子の `search://`。例えば
+> `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }` を素直に並べた
+> `search://https://.../XXXX?e=abcd?q=report` からは、base が `?e=abcd` 抜きで復元され、`e` が
+> 未知キーとして捨てられて検索語まで失われていた（#1026）。現在は書き出し側がこのケースだけ
+> base を `base=` へエンコードして退避するため往復できる。base に `?` が無い通常のケースは
+> 従来の位置指定形式のままで、保存済み URL もそのまま通る。
 
 ### 3.2 コード内での直接生成
 
@@ -298,7 +310,7 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 
 | メソッド | 動作 |
 | -------- | ---- |
-| `to_canonical_url()` | 永続化・シリアライズ用の正規 URL（`scheme://path`）を返す。`file://` / `archive://` / `shell://` / `https://` / `gdrive://` / `box://` / `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `search://`。`from_string()` との往復が保証される（例外: base がクエリを持つ `search://` — §3.1 の警告と #1026） |
+| `to_canonical_url()` | 永続化・シリアライズ用の正規 URL（`scheme://path`）を返す。`file://` / `archive://` / `shell://` / `https://` / `gdrive://` / `box://` / `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `search://`。`from_string()` との往復が保証される（base がクエリを持つ `search://` は `base=` への退避形式を使う — §2.9 / §3.1 と #1026） |
 | `address_bar_path()` | アドレスバー表示用。ローカル/アーカイブ/シェルはネイティブ表記、リモートはデコード済み実 URL |
 | `parent()` | 親パスを返す。ルートの場合は `None` またはシェルパス |
 | `join(child)` | 子パスを連結。URL 系は `child` をエンコードしてから連結 |

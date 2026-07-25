@@ -132,17 +132,22 @@ impl VirtualPath {
         if let Some(rest) = path_str.strip_prefix("search://") {
             debug!("[VirtualPath::from_string] → search://");
             // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}][&content={内容語}]
+            //       または search://?base={エンコード済み base}&q={term}[&...]（#1026）
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
             // 最初の `?` をクエリ境界とする。ほとんどの base はセグメントがパーセント
             // エンコード済みで生の `?` を含まないが、共有リンク（`?e=xxxx` を保持する
-            // SharePoint / OneDrive）やクエリ付き Dropbox URL は例外で、その場合は
-            // base のクエリと検索条件の双方を取りこぼす（往復が壊れる、#1026）。
+            // SharePoint / OneDrive）・クエリ付き Dropbox URL・入れ子の search:// は
+            // 例外で、生の `?` がこの境界と衝突する。そのため書き出し側（display.rs）は
+            // それらの base を `base=` キーへエンコードして退避する。
             let (base_str, query_str) = match rest.find('?') {
                 Some(pos) => (&rest[..pos], &rest[pos + 1..]),
                 None => (rest, ""),
             };
             // 未知のキーと不正な値は黙って捨てる（手打ち URL でも解決を止めない）。
             let mut query = super::SearchQuery::default();
+            // `base=` は位置指定の base が空のときだけ採用する。手打ちの
+            // `search://file:///C:/foo?base=x&q=a` を誤って乗っ取らないための条件。
+            let mut encoded_base: Option<String> = None;
             for kv in query_str.split('&') {
                 let Some((key, value)) = kv.split_once('=') else {
                     continue;
@@ -155,11 +160,13 @@ impl VirtualPath {
                             super::search_query::parse_date(&decode_segment(value))
                     }
                     "content" => query.content = decode_segment(value),
+                    "base" if base_str.is_empty() => encoded_base = Some(decode_segment(value)),
                     _ => {}
                 }
             }
+            let base = encoded_base.as_deref().unwrap_or(base_str);
             return Self::Search {
-                base: Box::new(Self::from_string(base_str)),
+                base: Box::new(Self::from_string(base)),
                 query,
             };
         }
