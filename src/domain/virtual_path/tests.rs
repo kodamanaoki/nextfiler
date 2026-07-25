@@ -2378,6 +2378,104 @@ fn test_from_string_search_decodes_encoded_content_value() {
     );
 }
 
+// ─── base 自身がクエリを持つ場合（#1026） ──────────────────────────────
+
+#[test]
+fn test_roundtrip_search_sharepoint_sharing_link_base() {
+    // SharePoint 共有リンクは `?e=xxxx` を保持するため、位置指定のままだと base の
+    // クエリが検索条件の境界と衝突する。base を `base=` へ退避して往復させる。
+    let base = VirtualPath::from_string("https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd");
+    assert!(
+        matches!(base, VirtualPath::SharePoint { .. }),
+        "共有リンクは正規化されず SharePoint として保持されること: {:?}",
+        base
+    );
+    let vp = VirtualPath::Search {
+        base: Box::new(base),
+        query: super::SearchQuery::new("report"),
+    };
+    let url = vp.to_canonical_url();
+    assert_eq!(
+        url,
+        "search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report"
+    );
+    assert_eq!(url.matches('?').count(), 1, "生の `?` は境界の 1 個だけ");
+    assert_eq!(VirtualPath::from_string(&url), vp);
+}
+
+#[test]
+fn test_roundtrip_search_sharing_link_base_with_all_filters() {
+    // 退避形式でも詳細フィルタ（#650 / #800）が後続し、往復できる。
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::from_string(
+            "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd",
+        )),
+        query: super::SearchQuery::parse_omnibar_text(
+            "report type:pdf after:2026-01-01 content:VirtualPath",
+        ),
+    };
+    let url = vp.to_canonical_url();
+    assert!(url.starts_with("search://?base=https%3A%2F%2Fcontoso.sharepoint.com"));
+    assert!(url.ends_with("&q=report&type=pdf&modified_since=2026-01-01&content=VirtualPath"));
+    assert_eq!(VirtualPath::from_string(&url), vp);
+}
+
+#[test]
+fn test_roundtrip_search_dropbox_base_with_query() {
+    // Dropbox URL は入力文字列をそのまま格納するため、クエリ付きのまま base になり得る。
+    let base = VirtualPath::from_string("https://www.dropbox.com/home/Work?role=personal");
+    assert!(
+        matches!(base, VirtualPath::Dropbox { .. }),
+        "Dropbox URL として保持されること: {:?}",
+        base
+    );
+    let vp = VirtualPath::Search {
+        base: Box::new(base),
+        query: super::SearchQuery::new("報告 書"),
+    };
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_search_nested_search_base() {
+    // 入れ子の search:// も base が必ず `?q=` を含むため退避形式になる。
+    let inner = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
+        query: super::SearchQuery::new("report"),
+    };
+    let vp = VirtualPath::Search {
+        base: Box::new(inner),
+        query: super::SearchQuery::new("draft"),
+    };
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_search_url_keeps_positional_form_for_query_free_base() {
+    // base にクエリが無ければ従来の位置指定形式のまま（#482 当時の URL と一字一句同じ）。
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
+        query: super::SearchQuery::parse_omnibar_text("report type:pdf"),
+    };
+    let url = vp.to_canonical_url();
+    assert_eq!(url, "search://file:///C:/Users/foo?q=report&type=pdf");
+    assert!(!url.contains("base="), "退避形式に切り替わっていないこと");
+}
+
+#[test]
+fn test_from_string_search_ignores_base_key_when_positional_base_present() {
+    // 手打ち URL の `base=` は位置指定の base を乗っ取らない（未知キーとして捨てる）。
+    let vp =
+        VirtualPath::from_string("search://file:///C:/foo?base=file%3A%2F%2F%2FC%3A%2Fbar&q=a");
+    assert_eq!(
+        vp,
+        VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\foo"))),
+            query: super::SearchQuery::new("a"),
+        }
+    );
+}
+
 // ─── 構造的判別子・ケイパビリティ（#777） ───────────────────────────────
 
 use crate::domain::auth::ServiceType;

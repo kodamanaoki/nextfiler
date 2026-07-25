@@ -186,7 +186,8 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
   ├─ starts_with("file://")    → Physical（/C:/.. → C:\.. / authority → \\..）
   ├─ starts_with("archive://") → Archive（"!/" で archive_path と internal_path に分割）
   ├─ starts_with("shell://")   → Shell（プレフィックス除去後の文字列が parsing name）
-  ├─ starts_with("search://")  → Search（最初の "?" でクエリ境界、base は再帰的に from_string）
+  ├─ starts_with("search://")  → Search（最初の "?" でクエリ境界、base は再帰的に from_string。
+  │                                       base が空なら "base=" の退避形式を使う）
   │
   ├─ is_dropbox_url(s) (https://www.dropbox.com/) → Dropbox
   ├─ starts_with("::{") または starts_with("shell:") → Shell(s)
@@ -213,13 +214,18 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
 | `box://{id}:{name}/{id}:{name}/...` | `/` でセグメント分割し、`id:name`（`name` はパーセントデコード）または `id` のみとして解釈する。空（`box://`）はルート `[("0", "Box")]`。`:` を含まない後方互換形式では ID が `"0"` のときだけ表示名を `"Box"` に補う |
 | `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` | 最初の `/` までを authority、以降を path とする。authority は**最後の** `@` で `user` を、**最後の** `:` で `port` を切る（ユーザー名中の `@`・IPv6 の角括弧表記は非対応）。`user@` / `:port` / `/path` はいずれも省略可（省略時は空ユーザー・スキーム既定ポート・ルート `/`）。port が数値でなければ既定ポートに落とす。path の各セグメントはパーセントデコードして格納する |
 | `search://{base}?q={term}[&type=..][&modified_since=..][&content=..]` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。未知のキーと不正な値（解釈できない日付など）は黙って捨てる（手打ち URL でも解決を止めない） |
+| `search://?base={エンコード済み base}&q={term}[&...]` | base 自身がクエリを持つ場合の退避形式（#1026）。**位置指定の base が空のときだけ** `base=` を base として採用し、パーセントデコードしてから再帰的に `from_string()` で復元する。base が非空なら `base=` は未知キーとして捨てる（手打ち URL が乗っ取られない） |
 
-> [!WARNING]
-> base 自身がクエリを持つ場合、この分割では往復できない。該当するのは SharePoint / OneDrive の
-> 共有リンク（正規化をスキップして `?e=xxxx` を保持する）と、クエリを含んだまま格納された Dropbox URL。
-> `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }` の正規 URL は
-> `search://https://.../XXXX?e=abcd?q=report` となり、`from_string()` は base を `?e=abcd` 抜きで復元し、
-> `e` を未知キーとして捨てるため検索語も失われる。base をエンコードして衝突を無くす修正は #1026 で扱う。
+> [!NOTE]
+> base 自身がクエリを持つ場合、位置指定形式では生の `?` がクエリ境界と衝突して往復できない。
+> 該当するのは SharePoint / OneDrive の共有リンク（正規化をスキップして `?e=xxxx` を保持する）、
+> クエリを含んだまま格納された Dropbox URL、そして入れ子の `search://`（base が必ず `?q=` を含む）。
+> `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }` を素直に並べると
+> `search://https://.../XXXX?e=abcd?q=report` となり、base は `?e=abcd` 抜きで復元され、`e` が
+> 未知キーとして捨てられて検索語まで失われていた（#1026）。現在は書き出し側が
+> `base.to_canonical_url()` に `?` が含まれるときだけ base を丸ごとパーセントエンコードして
+> `base=` へ退避するため、URL 中の生の `?` は境界の 1 個だけになる。base に `?` が無い通常の
+> ケースは位置指定形式のまま（#482 当時の URL と一字一句同じ）で、保存済み URL もそのまま通る。
 
 ### SharePoint URL の構造解析
 
@@ -384,13 +390,13 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 | `Sftp` | `sftp://alice@example.com:22/home/alice` |
 | `Ftp` | `ftp://alice@example.com:21/pub`（`secure: true` なら `ftps://...`） |
 | `WebDav` | `davs://alice@cloud.example.com:443/remote.php/dav/files/alice`（`secure: false` なら `webdav://...`） |
-| `Search` | `search://file:///C:/Users/foo?q=report&type=pdf` |
+| `Search` | `search://file:///C:/Users/foo?q=report&type=pdf`（base 自身がクエリを持つときのみ `search://?base=https%3A%2F%2F...%3Fe%3Dabcd&q=report`） |
 
 - `file://` のローカルパスはセパレータを `/` に変換するのみで、パーセントエンコードは行わない（`from_string()` 側はプレフィックス除去とセパレータ復元で逆変換するため、エンコードなしでも往復が保証される）。
 - SharePoint / OneDrive / Dropbox は `https://`（https も正当なスキーム）であり、現状の URL をそのまま正規形とする。
 - `Sftp` / `Ftp` / `WebDav` は `path` の各セグメントをパーセントエンコードし、ポートは既定値でも省略せず常に出力する。ユーザーが空のとき `Ftp` / `WebDav` は `user@` を省くが、`Sftp` は `@` を残す（`sftp://@example.com:22/`）。いずれも `from_string()` が同じ値へ復元するため往復は保たれる。
-- `Search` は未指定のフィルタをキーごと省く。条件が `term` だけなら #482 当時の URL と一字一句同じになり、保存済みの `search://` がそのまま通る。
-- `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。唯一の例外は base 自身がクエリを持つ `Search`（共有リンク等。上記の警告と #1026）。
+- `Search` は未指定のフィルタをキーごと省く。条件が `term` だけなら #482 当時の URL と一字一句同じになり、保存済みの `search://` がそのまま通る。base の正規 URL が `?` を含むときだけ `base=` への退避形式に切り替える（#1026。上記の NOTE）。
+- `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。
 
 ### `address_bar_path()` — アドレスバー表示用
 
@@ -407,7 +413,7 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 | `GoogleDrive` | `Google Drive/Folder1`（パンくず名） |
 | `Box` | `Box/Folder1`（パンくず名） |
 | `Sftp` / `Ftp` / `WebDav` | `sftp://alice@example.com:22/home/alice`（`path` はデコード済みなのでそのまま。ユーザーが空なら `user@` を省く） |
-| `Search` | 正規 URL と同じ `search://...`。アドレスバーで Enter すると `from_string()` が同じ検索を復元する（例外: base 自身がクエリを持つ共有リンク等では base のクエリと検索語を失う。上記の警告と #1026） |
+| `Search` | 正規 URL と同じ `search://...`。アドレスバーで Enter すると `from_string()` が同じ検索を復元する（base 自身がクエリを持つ共有リンク等では退避形式のため base がパーセントエンコードされて見える。#1026） |
 
 ```
 正規形:        https://contoso.sharepoint.com/Shared%20Documents/Reports
