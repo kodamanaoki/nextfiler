@@ -2,7 +2,8 @@ use super::control::ControlEventHandler;
 use super::file_ops::FileOpsHandler;
 use super::navigation::NavigationHandler;
 use super::view::ViewHandler;
-use crate::application::folder_compare::CompareCriteria;
+use crate::application::folder_compare::{CompareCriteria, ItemDiff};
+use crate::application::folder_sync::{SyncEntry, SyncMode, SyncPlan, SyncScan};
 use crate::application::item_model::FileItemModel;
 use crate::application::job_manager::{JobManager, ListDirCompletion, ListDirectoryNotifier};
 use crate::domain::config::AppConfig;
@@ -11,7 +12,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{DriveBarOperation, ListViewOperation};
 
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{FolderSyncController, PendingSync, WindowState};
 use crate::tests::mocks::{MockDialogService, MockFactory, MockFileSystem, MockToolbar};
 
 use std::sync::{Arc, Mutex, mpsc};
@@ -649,6 +650,157 @@ fn compare_mark_is_inert_in_single_pane_view() {
     assert!(
         dialogs.compare_other_path.lock().unwrap().is_none(),
         "シングルペインでは条件ダイアログを出さないべき"
+    );
+}
+
+// ---- フォルダーの同期（#940） ----
+
+/// 走査ジョブの完了待ち情報を、走査済みの差分で組む。
+///
+/// 走査そのものは `SyncScanJob` 側でテストしてあるので、ここは「差分が揃ったあと」の
+/// プレビュー → 実行の経路だけを見る。
+fn pending_sync(setup: &TestSetup, scan: SyncScan) -> PendingSync {
+    let panes = &setup.state.ui.pane_manager.panes;
+    PendingSync {
+        collected: Arc::new(Mutex::new(scan)),
+        source_root: panes[0].get_current_path().clone(),
+        target_root: panes[1].get_current_path().clone(),
+        source_fs: panes[0].get_current_fs(),
+        target_fs: panes[1].get_current_fs(),
+    }
+}
+
+/// 「左にしか無い a.txt」だけの走査結果。
+fn one_difference(setup: &TestSetup) -> SyncScan {
+    let target_parent = setup.state.ui.pane_manager.panes[1]
+        .get_current_path()
+        .clone();
+    SyncScan {
+        entries: vec![SyncEntry {
+            relative: "a.txt".to_string(),
+            is_dir: false,
+            size: 10,
+            source: Some(
+                setup.state.ui.pane_manager.panes[0]
+                    .get_current_path()
+                    .join("a.txt"),
+            ),
+            target: None,
+            target_parent,
+            diff: ItemDiff {
+                missing: true,
+                ..ItemDiff::default()
+            },
+        }],
+        skipped_links: 0,
+    }
+}
+
+#[test]
+fn folder_sync_needs_two_panes() {
+    // 単一ペインでは同期相手が無い。走査ジョブを投げてはならない。
+    let mut setup = TestSetup::new();
+    setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FOLDER_SYNC as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    assert!(setup.state.ui.pending_folder_sync.is_empty());
+}
+
+#[test]
+fn folder_sync_scans_from_the_active_pane_toward_the_other() {
+    // 向きはアクティブペイン → 逆ペイン。逆だと同期のたびに上書きの向きが入れ替わる。
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FOLDER_SYNC as u32);
+    let pending = setup
+        .state
+        .ui
+        .pending_folder_sync
+        .values()
+        .next()
+        .expect("走査ジョブの待ち情報が登録されるべき");
+    let panes = &setup.state.ui.pane_manager.panes;
+    assert_eq!(&pending.source_root, panes[0].get_current_path());
+    assert_eq!(&pending.target_root, panes[1].get_current_path());
+}
+
+#[test]
+fn folder_sync_shows_no_preview_when_there_are_no_differences() {
+    // 空の一覧を閉じるだけの操作をさせない。結果は toast で返す。
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    let pending = pending_sync(&setup, SyncScan::default());
+    let window = HWND(std::ptr::null_mut());
+
+    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    assert!(dialogs.sync_preview_scan.lock().unwrap().is_none());
+}
+
+#[test]
+fn folder_sync_previews_the_scanned_differences_with_both_paths() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    let scan = one_difference(&setup);
+    let pending = pending_sync(&setup, scan.clone());
+    dialogs.push_sync_preview_result(None);
+    let window = HWND(std::ptr::null_mut());
+
+    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    assert_eq!(
+        dialogs.sync_preview_scan.lock().unwrap().as_ref(),
+        Some(&scan)
+    );
+    let panes = &setup.state.ui.pane_manager.panes;
+    assert_eq!(
+        dialogs.sync_preview_paths.lock().unwrap().clone(),
+        Some((
+            panes[0].get_current_path().address_bar_path(),
+            panes[1].get_current_path().address_bar_path()
+        ))
+    );
+}
+
+#[test]
+fn folder_sync_remembers_the_approved_mode_for_the_next_run() {
+    // 同じモードで別フォルダーを同期していくのが主用途。次回の初期値に使う。
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+    let pending = pending_sync(&setup, one_difference(&setup));
+    let plan = SyncPlan::from_scan(&one_difference(&setup), SyncMode::Mirror);
+    dialogs.push_sync_preview_result(Some(plan));
+    let window = HWND(std::ptr::null_mut());
+
+    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    assert_eq!(
+        setup.state.ui.ui_components.sync_mode,
+        Some(SyncMode::Mirror)
+    );
+}
+
+#[test]
+fn folder_sync_keeps_the_previous_mode_when_the_preview_is_cancelled() {
+    // キャンセルは「このモードでよい」という意思表示ではない。前回の選択を上書きしない。
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.state.ui.ui_components.sync_mode = Some(SyncMode::Mirror);
+    let pending = pending_sync(&setup, one_difference(&setup));
+    dialogs.push_sync_preview_result(None);
+    let window = HWND(std::ptr::null_mut());
+
+    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    assert_eq!(
+        setup.state.ui.ui_components.sync_mode,
+        Some(SyncMode::Mirror)
     );
 }
 

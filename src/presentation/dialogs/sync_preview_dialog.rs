@@ -495,6 +495,7 @@ mod tests {
 
     fn plan() -> SyncPlan {
         SyncPlan {
+            mode: SyncMode::Mirror,
             deletes: vec![SyncDelete {
                 target: vpath(r"D:\dst\gone.txt"),
                 relative: "gone.txt".to_string(),

@@ -133,6 +133,13 @@ impl MockDialogService {
         self.compare_results.lock().unwrap().push_back(result);
     }
 
+    pub fn push_sync_preview_result(
+        &self,
+        result: Option<crate::application::folder_sync::SyncPlan>,
+    ) {
+        self.sync_preview_results.lock().unwrap().push_back(result);
+    }
+
     pub fn push_batch_rename_result(
         &self,
         result: Option<crate::application::batch_rename::RenamePlan>,

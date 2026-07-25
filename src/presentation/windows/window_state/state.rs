@@ -135,6 +135,11 @@ pub struct UIState {
     /// このエントリを引き、UI スレッド上で config へ一括適用・保存する（config 書き込みを
     /// UI スレッド単独に保つため、走査ジョブ自身は config に触れない）。
     pub pending_apply_view_props: HashMap<JobId, ApplyViewPropsPending>,
+    /// 実行中のフォルダー同期の走査ジョブ（#940）ごとの、収集先と左右の素性。完了通知
+    /// （`op_type=SYNC_SCAN`）でこのエントリを引き、プレビュー → 実行ジョブ投入へ繋ぐ。
+    /// 走査中にペインが動いても投入時の対象へ同期するため、パスと FS をここに抱えておく。
+    pub pending_folder_sync:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingSync>,
     /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの申告待ち情報。
     /// 完了通知で「全トップレベル項目が実際に move された」ことを確認してから
     /// `CFSTR_PERFORMEDDROPEFFECT` を書き戻すために保持する。投入時点で申告してしまうと、

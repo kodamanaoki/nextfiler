@@ -57,6 +57,11 @@ impl FileOperationController {
             Self::handle_error(state, window, op_type, &save_err);
         }
 
+        // フォルダー同期（#940）の走査完了。プレビューはこの関数の末尾（進捗ダイアログを
+        // 閉じたあと）で出すため、ここでは待ち情報を取り出すだけにする。取り出しはどの結末
+        // （成功・失敗・キャンセル）でも行い、エントリを残さない。
+        let scanned = state.ui.pending_folder_sync.remove(&job_id);
+
         // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
         // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
         // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセルはもちろん、ジョブ結果が `Ok`
@@ -103,6 +108,15 @@ impl FileOperationController {
             Self::refresh_active_dialog_label(state);
         }
         Self::refresh_ui_after_op(state, window);
+
+        // 同期の走査が終わっていればプレビューを出し、承認されたら実行を投入する（#940）。
+        // 進捗ダイアログを閉じた**後**に出す（先に出すと走査の進捗ダイアログの上に重なる）。
+        // 走査が失敗・キャンセルで終わった場合は差分が揃っていないので出さない。
+        if let Some(pending) = scanned
+            && result.is_ok()
+        {
+            super::FolderSyncController::on_scan_complete(state, window, pending);
+        }
     }
 
     /// 表示中の進捗ダイアログがあれば、現在の残り件数に合わせて操作ラベルを再構成する。
@@ -473,6 +487,7 @@ mod tests {
             current_op_label: None,
             pending_op_labels: Default::default(),
             pending_apply_view_props: Default::default(),
+            pending_folder_sync: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             last_focused_hwnd: None,

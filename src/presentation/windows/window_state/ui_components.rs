@@ -44,6 +44,12 @@ pub struct UIComponents {
     ///
     /// [`CompareCriteria::default`]: crate::application::folder_compare::CompareCriteria::default
     pub compare_criteria: Option<crate::application::folder_compare::CompareCriteria>,
+    /// 直前にプレビューで選んだ同期モード（#940）。次回プレビューを開いたときの初期選択に使う。
+    ///
+    /// `compare_criteria` と同じ扱いで、フォルダーを移動しても捨てず、config へは永続化しない。
+    /// `None`（まだ一度も使っていない）なら削除を伴わない
+    /// [`SyncMode::default`](crate::application::folder_sync::SyncMode::default) で開く。
+    pub sync_mode: Option<crate::application::folder_sync::SyncMode>,
     /// コマンドパレット（#42）で現在ドロップダウンに並んでいるコマンドの ID 列（表示順）。
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）からコマンド ID を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。

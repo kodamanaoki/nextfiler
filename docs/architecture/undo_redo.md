@@ -133,6 +133,7 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
 | 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 履歴に積まない（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
+| フォルダー同期（#940） | `with_job_manager_history(None)` | 登録しない | 履歴に積まない（下記） |
 
 完全削除（`Shift+Delete` / `Shift+D`, #862）は `WritableFileSystem::delete_items_permanently`
 （ローカル FS は `FOF_ALLOWUNDO` を外す）で実行し、ごみ箱内パスが生まれない。`DeleteJob` は
@@ -146,6 +147,11 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 なお登録はされるが、これらの FS の `delete_items` はごみ箱内パスを捕捉できず空 `Vec` を返すため、
 確定する `Delete` レコードは `trash_paths` が空＝**Undo 不可**（記録のみ）になる。サーバー側の
 ごみ箱から復元できることと、Nextfiler の `Z` で戻せることは別物なので混同しないこと。
+
+フォルダー同期（#940）は 1 ジョブ（`SyncApplyJob`）の中でコピーと削除が混在するため、逆操作を
+1 つの Undo エントリで表せない（コピーを消して削除を戻す、を 1 手で正しくやる手段が無い）。
+`SyncApplyJob` は `TransferUndoInfo` を書かず、投入側も `JobHistoryContext` を登録しないので
+履歴には何も積まれない。ミラーの削除はごみ箱経由なので、そこからの復元で戻す。
 
 完了通知は `FileOperationController::handle_*`（`file_operation_controller.rs`）が受け、
 `UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。

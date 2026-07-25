@@ -170,6 +170,12 @@ impl FileOpsHandler {
             FolderCompareController::mark_differences(state, window);
             return Some(LRESULT(0));
         }
+        // フォルダーの同期（#940）。走査ジョブを投げ、完了通知でプレビュー → 実行へ繋ぐ。
+        if id_val == menu::IDM_FOLDER_SYNC {
+            use crate::presentation::windows::window_state::FolderSyncController;
+            FolderSyncController::start(state);
+            return Some(LRESULT(0));
+        }
         if id_val == menu::IDM_MARK_INVERT {
             if let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
                 && let Some(lv) = &pane.active_tab().list_view

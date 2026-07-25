@@ -212,6 +212,11 @@ pub struct SyncDelete {
 /// 実行する内容。プレビューに出すものと実行するものが同一であることを型で担保する。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncPlan {
+    /// このプランを組んだモード。
+    ///
+    /// 実行そのものには要らない（プランは既にモードを織り込んだ結果）が、プレビューで
+    /// 最後に選ばれたモードを呼び出し側が次回の初期値として覚えるために持たせる。
+    pub mode: SyncMode,
     /// 削除。ミラーで「右にしか無い」項目。
     pub deletes: Vec<SyncDelete>,
     /// コピー。
@@ -223,7 +228,10 @@ impl SyncPlan {
     ///
     /// 走査をやり直さないため、プレビューでのモード切り替えはこの関数を引き直すだけで済む。
     pub fn from_scan(scan: &SyncScan, mode: SyncMode) -> Self {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            mode,
+            ..Self::default()
+        };
         for entry in &scan.entries {
             match &entry.source {
                 Some(source) => {
@@ -536,5 +544,19 @@ mod tests {
     fn default_mode_is_the_one_without_deletions() {
         // 既定で削除を伴うモードにしない（取り消しの効かない操作を初期値にしない）。
         assert_eq!(SyncMode::default(), SyncMode::Update);
+    }
+
+    #[test]
+    fn plan_remembers_the_mode_it_was_built_with() {
+        // 呼び出し側が「最後に選ばれたモード」を次回の初期値にするために読む。
+        let scan = scan(vec![file("a.txt", 10, 100)], vec![]);
+        assert_eq!(
+            SyncPlan::from_scan(&scan, SyncMode::Mirror).mode,
+            SyncMode::Mirror
+        );
+        assert_eq!(
+            SyncPlan::from_scan(&scan, SyncMode::Update).mode,
+            SyncMode::Update
+        );
     }
 }

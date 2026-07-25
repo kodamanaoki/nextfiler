@@ -234,6 +234,10 @@ define_menu_ids! {
     /// （欠落 / 新しい / サイズ相違）に該当する行をまとめてマークする。既存のマークは保持する。
     /// 2 ペイン表示時のみ有効。
     IDM_COMPARE_MARK = 201;
+    /// フォルダーの同期（#940）。アクティブペインから逆ペインへ、差分をプレビューしてから
+    /// 転送する（ミラー / 更新）。既定キーは持たない（メニューとコマンドパレットから起動）。
+    /// 2 ペイン表示時のみ有効。
+    IDM_FOLDER_SYNC = 202;
 }
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
@@ -315,6 +319,8 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_MARK_PATTERN_TOGGLE),
             MenuNode::Item(IDM_MARK_INVERT),
             MenuNode::Item(IDM_COMPARE_MARK),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_FOLDER_SYNC),
         ],
     },
     MenuSection {

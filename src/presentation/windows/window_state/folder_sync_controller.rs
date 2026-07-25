@@ -1,0 +1,126 @@
+//! フォルダーの同期（#940）のコマンド本体。
+//!
+//! アクティブペイン（左）から逆ペイン（右）へ、差分をプレビューしてから転送する。
+//! 走査 → プレビュー → 実行の 3 段で、走査と実行はジョブ（進捗・キャンセル付き）に出す。
+//!
+//! 走査は非同期なので、コマンドは走査ジョブを投げるところまでで一旦戻る。続きは走査の完了
+//! 通知（`op_type = SYNC_SCAN`）を受けた [`on_scan_complete`] が担う。走査を UI スレッドで
+//! 同期実行すると、深いフォルダーで固まってキャンセルもできない。
+//!
+//! 判定は [`folder_sync`](crate::application::folder_sync) が持ち、ここは「どちらをどちらへ
+//! 同期するか」「ダイアログをどう挟むか」だけを担う。
+//!
+//! [`on_scan_complete`]: FolderSyncController::on_scan_complete
+
+use super::{FileOperationController, WindowState};
+use crate::application::folder_sync::SyncScan;
+use crate::domain::FileSystem;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::toast_notification::ToastOptions;
+use std::sync::{Arc, Mutex};
+use windows::Win32::Foundation::HWND;
+
+/// 走査ジョブの完了で引く情報。走査ワーカーと共有する収集先と、実行に必要な左右の素性。
+///
+/// 走査中にユーザーがペインを動かしても投入時の対象へ同期できるよう、パスと FS はここで
+/// 抱えておく（完了時にペインから読み直すと、別のフォルダーを同期してしまう）。
+pub struct PendingSync {
+    pub collected: Arc<Mutex<SyncScan>>,
+    pub source_root: VirtualPath,
+    pub target_root: VirtualPath,
+    pub source_fs: Arc<dyn FileSystem>,
+    pub target_fs: Arc<dyn FileSystem>,
+}
+
+pub struct FolderSyncController;
+
+impl FolderSyncController {
+    /// `IDM_FOLDER_SYNC` の本体。左右の走査ジョブを投入する。
+    ///
+    /// 2 ペイン表示でなければ toast で知らせて何もしない（同期相手が無いため）。ダイアログは
+    /// この段では出さない（プレビューは走査の完了後）ため、親ウィンドウは要らない。
+    pub fn start(state: &mut WindowState) {
+        if state.ui.pane_manager.panes.len() < 2 {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!("toast-sync-needs-dual")));
+            }
+            return;
+        }
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let other_index = if active_index == 0 { 1 } else { 0 };
+        let source = &state.ui.pane_manager.panes[active_index];
+        let target = &state.ui.pane_manager.panes[other_index];
+        let pending = PendingSync {
+            collected: Arc::new(Mutex::new(SyncScan::default())),
+            source_root: source.get_current_path().clone(),
+            target_root: target.get_current_path().clone(),
+            source_fs: source.get_current_fs(),
+            target_fs: target.get_current_fs(),
+        };
+
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-sync-scan"));
+        let collected = pending.collected.clone();
+        let source_root = pending.source_root.clone();
+        let target_root = pending.target_root.clone();
+        let source_fs = pending.source_fs.clone();
+        let target_fs = pending.target_fs.clone();
+        // 採番された JobId に `pending` を紐付ける必要があるため、投入したものをクロージャの
+        // 外へ持ち出す。Undo 文脈は登録しない（同期はコピーと削除が混在し 1 手で戻せない）。
+        let mut submitted = None;
+        FileOperationController::with_job_manager_history(state, None, |jm| {
+            let id =
+                jm.request_sync_scan(source_root, target_root, source_fs, target_fs, collected);
+            submitted = Some(id);
+            Some(id)
+        });
+        if let Some(id) = submitted {
+            state.ui.pending_folder_sync.insert(id, pending);
+        }
+    }
+
+    /// 走査ジョブ（#940）の完了で、集まった差分をプレビューし、承認されたら実行を投入する。
+    ///
+    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。閉じる前に
+    /// 呼ぶと、走査の進捗ダイアログの上にプレビューが重なる。
+    pub fn on_scan_complete(state: &mut WindowState, window: HWND, pending: PendingSync) {
+        let scan = pending
+            .collected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // 差分ゼロでプレビューを出すと、空の一覧を閉じるだけの操作になる。結果は toast で返す。
+        if scan.entries.is_empty() {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!("toast-sync-no-differences")));
+            }
+            return;
+        }
+
+        let initial = state.ui.ui_components.sync_mode.unwrap_or_default();
+        let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
+        let dialog_service = state.services.dialog_service.clone();
+        let Some(plan) = dialog_service.show_sync_preview_dialog(
+            window,
+            scan,
+            &pending.source_root.address_bar_path(),
+            &pending.target_root.address_bar_path(),
+            initial,
+            h_font,
+        ) else {
+            return;
+        };
+        // 選んだモードはセッション内で覚え、次回の初期値にする（同じモードで別フォルダーを
+        // 同期していくのが主用途。#861 の比較条件と同じ扱いで、config へは永続化しない）。
+        state.ui.ui_components.sync_mode = Some(plan.mode);
+
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-sync-apply"));
+        FileOperationController::with_job_manager_history(state, None, |jm| {
+            jm.request_sync_apply(
+                plan,
+                pending.source_fs,
+                pending.target_fs,
+                Some(window.into()),
+            )
+        });
+    }
+}
