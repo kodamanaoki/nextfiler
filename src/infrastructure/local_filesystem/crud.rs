@@ -132,8 +132,11 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
         if !owner_hwnd.0.is_null() {
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
+        // FOF_SILENT でシェル標準の進捗ダイアログを抑止する（#1021）。衝突は
+        // FOF_RENAMEONCOLLISION で自動解決するため確認 UI は不要で、Explorer も単一
+        // リネームでは進捗を出さない。エラー UI（FOF_NOERRORUI）は付けず従来どおり出す。
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION)
+            .SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_SILENT)
             .map_err(|e| AppError::Io(e.into()))?;
 
         let path_str = target.to_string_lossy();
