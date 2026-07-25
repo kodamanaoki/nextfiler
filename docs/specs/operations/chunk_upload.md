@@ -12,16 +12,24 @@ Application 層
   cross_fs_copy_items         ファイル転送ループ（進捗コールバック付き）
 
 Infrastructure 層
-  SharePointWriter / OneDriveWriter   std::io::Write 実装（UI スレッドから呼ばれる）
+  GraphFileSystem<P>          Graph 双子（SharePoint / OneDrive）の共通基盤。
+                              open_write でモードを判定しバックグラウンドタスクをスポーン
+  GraphWriter                 std::io::Write 実装（UI スレッド / ジョブワーカーから呼ばれる）。
+                              GraphUploadMode::SimplePut / UploadSession を内包
   ChunkUploader               チャンク送信オーケストレーター（バックグラウンド Tokio タスク）
   GraphApiChunkStrategy       Graph API 向け HTTP 送信（ChunkUploadStrategy 実装）
 ```
 
+SharePoint / OneDrive は共通基盤 `GraphFileSystem<P>` に載っており、アップロード経路の型とファイルは
+Graph 双子で 1 系統に統合されている（provider 別の Writer は存在しない）。クラスタ構成の詳細は
+[`docs/development/cloud_storage_providers.md`](../../development/cloud_storage_providers.md) を参照。
+
 実装ファイル:
 - [`src/infrastructure/chunk_uploader.rs`](../../../src/infrastructure/chunk_uploader.rs) — オーケストレーター・ストラテジートレイト
 - [`src/infrastructure/upload_config.rs`](../../../src/infrastructure/upload_config.rs) — サイズ定数
-- [`src/infrastructure/sharepoint_filesystem/writer.rs`](../../../src/infrastructure/sharepoint_filesystem/writer.rs) — SharePoint Writer
-- [`src/infrastructure/onedrive_filesystem/upload.rs`](../../../src/infrastructure/onedrive_filesystem/upload.rs) — OneDrive アップロードタスク
+- [`src/infrastructure/graph_filesystem.rs`](../../../src/infrastructure/graph_filesystem.rs) — `open_write`（モード判定・タスクのスポーン）
+- [`src/infrastructure/graph_filesystem/writer.rs`](../../../src/infrastructure/graph_filesystem/writer.rs) — Graph 双子共通の Writer（`GraphWriter` / `GraphUploadMode`）
+- [`src/infrastructure/graph_filesystem/upload.rs`](../../../src/infrastructure/graph_filesystem/upload.rs) — Graph 双子共通のセッション作成・バックグラウンドタスク
 - [`src/infrastructure/box_filesystem/writer.rs`](../../../src/infrastructure/box_filesystem/writer.rs) — Box Writer
 
 > [!NOTE]
@@ -52,15 +60,15 @@ Infrastructure 層
 呼び出し元 (cross_fs_copy_items)
   │
   ▼
-Writer::open_writer()
-  ├─ ファイルサイズ ≤ 4 MiB  → SimplePut モード (flush 時に単純 PUT)
-  └─ ファイルサイズ > 4 MiB  → UploadSession モード
+GraphFileSystem::open_write()
+  ├─ ファイルサイズ ≤ 4 MiB      → SimplePut モード (flush 時に単純 PUT)
+  └─ ファイルサイズ > 4 MiB / 不明 → UploadSession モード
        │
        ├─ POST .../createUploadSession  →  uploadUrl を取得
        ├─ mpsc チャネル (tx/rx) と ACK チャネル (ack_tx/ack_rx) を作成
        └─ background_upload_task を Tokio でスポーン
 
-Writer::write(buf)                        ← UI スレッド / JobManager ワーカー
+GraphWriter::write(buf)                   ← UI スレッド / JobManager ワーカー
   │
   ├─ chunk_buf に追記
   └─ chunk_buf.len() >= SESSION_CHUNK_SIZE になったら:
@@ -75,7 +83,7 @@ background_upload_task (Tokio)
        ├─ 成功 → offset 更新 → progress_callback(chunk_len) → ack_tx.send(())
        └─ 失敗 → チャネルを枯渇させて result_tx にエラーを送信
 
-Writer::flush()
+GraphWriter::flush()
   ├─ 残余バイトを tx で送信
   ├─ tx を Drop (EOF 通知)
   └─ result_rx.recv() でバックグラウンドタスクの最終結果を待機
@@ -143,15 +151,19 @@ ACK 方式により `write()` は実際のアップロード速度でブロッ�
 
 ## 8. SharePoint と OneDrive の差異
 
+共通基盤 `GraphFileSystem<P>` への統合により、アップロード経路の型とファイルはすべて Graph 双子で
+共通になった（`GraphWriter` / `graph_filesystem/upload.rs::background_upload_task` /
+`GraphApiChunkStrategy` / `ChunkUploader`）。残る provider 差は `GraphProvider` の実装差だけである。
+
 | 項目 | SharePoint | OneDrive (Business / Personal) |
 |---|---|---|
-| エンドポイント変換 | `.../root:/{path}:/content` → `.../createUploadSession` | 同上 |
+| コンテンツ URL の起点 (`GraphProvider::content_root`) | `{base_url}/drives/{drive_id}` | `{base_url}/me/drive` |
+| パス解決 (`GraphProvider::resolve_context`) | site/library → `drive_id` を解決（provider 内キャッシュ付き） | URL prefix と `items/{id}` の正規パス解決 |
 | 認証トークン | `AuthService` (Business OAuth) | Business: `AuthService` / Personal: 専用 `AuthService` |
-| Writer 実装 | `SharePointWriter` (`writer.rs`) | `OneDriveWriter` (`onedrive_filesystem/writer.rs`) |
-| バックグラウンドタスク | `sharepoint_filesystem/writer.rs::background_upload_task` | `onedrive_filesystem/upload.rs::background_upload_task` |
-| ストラテジー | `GraphApiChunkStrategy` (共通) | `GraphApiChunkStrategy` (共通) |
 
-どちらも同一の `GraphApiChunkStrategy` と `ChunkUploader` を使用するため、HTTP 送信ロジックは共有されている。
+いずれも `open_write` が URL を組み立てるまでの差異にとどまる。`:/content` →
+`:/createUploadSession` の変換（`create_upload_session`）以降は、チャンク送信・リトライ・進捗通知・
+キャンセルまで完全に共通の実装であり、HTTP 送信ロジックに provider 差はない。
 
 ---
 
