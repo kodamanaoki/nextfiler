@@ -358,9 +358,9 @@ async fn graph_retries_server_error_then_succeeds() {
     assert!(result.is_ok());
 }
 
-/// 5xx が続くと max_retries 回でリトライを打ち切り Err になる。
+/// 5xx が続くと max_attempts 回の試行で打ち切り Err になる。
 #[tokio::test]
-async fn graph_gives_up_after_max_retries_on_server_error() {
+async fn graph_gives_up_after_max_attempts_on_server_error() {
     let mut server = Server::new_async().await;
     let mock = server
         .mock("PUT", "/upload")
@@ -377,7 +377,7 @@ async fn graph_gives_up_after_max_retries_on_server_error() {
     let result = strategy.upload_chunk(b"hello", 0, true, Some(5)).await;
 
     assert!(result.is_err());
-    mock.assert_async().await; // リクエスト数 = max_retries
+    mock.assert_async().await; // リクエスト数 = max_attempts（初回 + リトライ）
 }
 
 /// 4xx はリトライせず即失敗する。
@@ -503,13 +503,13 @@ fn expected_digest(bytes: &[u8]) -> String {
     )
 }
 
-fn box_strategy(server_url: &str, max_retries: u32) -> BoxChunkStrategy {
+fn box_strategy(server_url: &str, max_attempts: u32) -> BoxChunkStrategy {
     BoxChunkStrategy::new(
         crate::infrastructure::http_client::new_client(),
         "test_token".to_string(),
         format!("{}/part", server_url),
         format!("{}/commit", server_url),
-        max_retries,
+        max_attempts,
     )
 }
 

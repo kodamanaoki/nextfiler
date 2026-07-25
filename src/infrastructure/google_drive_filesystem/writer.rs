@@ -4,7 +4,7 @@ use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::chunk_uploader::{ChunkUploader, GoogleDriveChunkStrategy};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::upload_config::{
-    MAX_CHUNK_RETRIES, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT,
+    MAX_CHUNK_ATTEMPTS, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -170,7 +170,7 @@ async fn background_upload_task(
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancellation_token: Option<Arc<AtomicBool>>,
 ) {
-    let strategy = GoogleDriveChunkStrategy::new(client, session_url, MAX_CHUNK_RETRIES);
+    let strategy = GoogleDriveChunkStrategy::new(client, session_url, MAX_CHUNK_ATTEMPTS);
     let uploader = ChunkUploader::new(strategy);
     uploader
         .run(

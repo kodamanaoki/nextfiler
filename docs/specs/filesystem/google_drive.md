@@ -268,7 +268,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 
 - Resumable はセッション URL（`Location` ヘッダ）取得後、`Content-Range` 付きでチャンク（`SESSION_CHUNK_SIZE = 1.25 MiB`）を順次 PUT
 - 中間チャンクは `308 Resume Incomplete`、最終チャンクで `200/201`
-- チャンク失敗時は最大 `MAX_CHUNK_RETRIES = 3` 回リトライ。チャンク送信は `ChunkUploader` が統一的にオーケストレーションする
+- チャンク失敗時は最大 `MAX_CHUNK_ATTEMPTS = 3` 回試行（初回 + リトライ 2 回）。チャンク送信は `ChunkUploader` が統一的にオーケストレーションする
 - `write()` は ACK 待ちでバックプレッシャーをかけ、実アップロード速度に律速
 
 ### 5.5 コピー（`copy_items`）

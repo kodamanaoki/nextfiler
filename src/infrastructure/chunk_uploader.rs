@@ -158,15 +158,15 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
 pub(crate) struct GraphApiChunkStrategy {
     client: reqwest::Client,
     upload_url: String,
-    max_retries: u32,
+    max_attempts: u32,
 }
 
 impl GraphApiChunkStrategy {
-    pub(crate) fn new(client: reqwest::Client, upload_url: String, max_retries: u32) -> Self {
+    pub(crate) fn new(client: reqwest::Client, upload_url: String, max_attempts: u32) -> Self {
         Self {
             client,
             upload_url,
-            max_retries,
+            max_attempts,
         }
     }
 
@@ -213,7 +213,7 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
 
             match resp {
                 // ネットワークエラー: リトライ可能
-                Err(_e) if attempt < self.max_retries => {
+                Err(_e) if attempt < self.max_attempts => {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
                 }
@@ -222,7 +222,7 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
                     let status = r.status();
                     if status.is_success() {
                         return Ok(());
-                    } else if status.is_server_error() && attempt < self.max_retries {
+                    } else if status.is_server_error() && attempt < self.max_attempts {
                         // 5xx: リトライ可能
                         tokio::time::sleep(std::time::Duration::from_millis(
                             500 * u64::from(attempt),
@@ -258,15 +258,15 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
 pub(crate) struct GoogleDriveChunkStrategy {
     client: reqwest::Client,
     session_url: String,
-    max_retries: u32,
+    max_attempts: u32,
 }
 
 impl GoogleDriveChunkStrategy {
-    pub(crate) fn new(client: reqwest::Client, session_url: String, max_retries: u32) -> Self {
+    pub(crate) fn new(client: reqwest::Client, session_url: String, max_attempts: u32) -> Self {
         Self {
             client,
             session_url,
-            max_retries,
+            max_attempts,
         }
     }
 }
@@ -302,7 +302,7 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
 
             match resp {
                 // ネットワークエラー: リトライ可能
-                Err(_e) if attempt < self.max_retries => {
+                Err(_e) if attempt < self.max_attempts => {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
                 }
@@ -316,7 +316,7 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                         // 308 Resume Incomplete: 中間チャンク受理 → 継続。
                         // 最終チャンクの 308 は未完了を意味するため成功扱いせず、下の失敗分岐へ。
                         return Ok(());
-                    } else if status.is_server_error() && attempt < self.max_retries {
+                    } else if status.is_server_error() && attempt < self.max_attempts {
                         // 5xx: リトライ可能
                         tokio::time::sleep(std::time::Duration::from_millis(
                             500 * u64::from(attempt),
@@ -357,7 +357,7 @@ pub(crate) struct BoxChunkStrategy {
     part_url: String,
     /// commit 先（`{upload}/files/upload_sessions/{session_id}/commit`）。
     commit_url: String,
-    max_retries: u32,
+    max_attempts: u32,
     /// パート PUT で返る `part` オブジェクトを送信順に収集する（commit 用）。
     parts: std::sync::Mutex<Vec<serde_json::Value>>,
     /// ファイル全体の SHA-1（commit の `Digest` ヘッダー用）。パートを送るたびに更新する。
@@ -370,14 +370,14 @@ impl BoxChunkStrategy {
         token: String,
         part_url: String,
         commit_url: String,
-        max_retries: u32,
+        max_attempts: u32,
     ) -> Self {
         Self {
             client,
             token,
             part_url,
             commit_url,
-            max_retries,
+            max_attempts,
             parts: std::sync::Mutex::new(Vec::new()),
             whole_sha1: std::sync::Mutex::new(Sha1::new()),
         }
@@ -428,7 +428,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
 
             match resp {
                 // ネットワークエラー: リトライ可能
-                Err(_e) if attempt < self.max_retries => {
+                Err(_e) if attempt < self.max_attempts => {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
                 }
@@ -448,7 +448,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                             parts.push(part);
                         }
                         return Ok(());
-                    } else if status.is_server_error() && attempt < self.max_retries {
+                    } else if status.is_server_error() && attempt < self.max_attempts {
                         // 5xx: リトライ可能
                         tokio::time::sleep(std::time::Duration::from_millis(
                             500 * u64::from(attempt),
@@ -497,7 +497,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                 .await;
 
             match resp {
-                Err(_e) if attempt < self.max_retries => {
+                Err(_e) if attempt < self.max_attempts => {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
                 }
@@ -507,7 +507,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                     if status.is_success() {
                         // 201 Created: 確定完了。
                         return Ok(());
-                    } else if status == reqwest::StatusCode::ACCEPTED && attempt < self.max_retries
+                    } else if status == reqwest::StatusCode::ACCEPTED && attempt < self.max_attempts
                     {
                         // 202 Accepted: 非同期処理中。Retry-After 後に commit を再試行する。
                         let retry_after = r
@@ -517,7 +517,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                             .and_then(|s| s.parse::<u64>().ok())
                             .unwrap_or(1);
                         tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
-                    } else if status.is_server_error() && attempt < self.max_retries {
+                    } else if status.is_server_error() && attempt < self.max_attempts {
                         tokio::time::sleep(std::time::Duration::from_millis(
                             500 * u64::from(attempt),
                         ))

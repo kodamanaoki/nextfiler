@@ -287,7 +287,7 @@ Box は ID だけでは file/folder を判別できず取得エンドポイン�
   （リージョン等で upload ホストが変わり得るため）。
 - chunked はセッション作成時に総サイズが必須のため、**サイズ不明時は simple にフォールバック**する。
 - `write()` は ACK 待ちでバックプレッシャーをかけ、実アップロード速度に律速。
-- チャンク失敗時は最大 `MAX_CHUNK_RETRIES = 3` 回リトライ。
+- チャンク失敗時は最大 `MAX_CHUNK_ATTEMPTS = 3` 回試行（初回 + リトライ 2 回）。
 
 > [!NOTE]
 > chunked upload は共有の `ChunkUploader`（`chunk_uploader.rs`）にオーケストレーションを委譲する。
