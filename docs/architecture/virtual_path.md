@@ -179,7 +179,7 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
   ├─ starts_with("gdrive://")  → GoogleDrive
   ├─ starts_with("box://")     → Box（"/" 区切り、各セグメントは "id:name" または "id" のみ）
   ├─ starts_with("sftp://")    → Sftp（[user@]host[:port][/path]、既定ポート 22）
-  ├─ starts_with("ftps://")    → Ftp { secure: true }   ← ftp:// より先に判定（接頭辞が重なる）
+  ├─ starts_with("ftps://")    → Ftp { secure: true }（既定ポート 21）
   ├─ starts_with("ftp://")     → Ftp { secure: false }（既定ポート 21）
   ├─ starts_with("davs://")    → WebDav { secure: true }（既定ポート 443）
   ├─ starts_with("webdav://")  → WebDav { secure: false }（既定ポート 80）
@@ -212,7 +212,14 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
 |---------|------|
 | `box://{id}:{name}/{id}:{name}/...` | `/` でセグメント分割し、`id:name`（`name` はパーセントデコード）または `id` のみとして解釈する。空（`box://`）はルート `[("0", "Box")]`。`:` を含まない後方互換形式では ID が `"0"` のときだけ表示名を `"Box"` に補う |
 | `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` | 最初の `/` までを authority、以降を path とする。authority は**最後の** `@` で `user` を、**最後の** `:` で `port` を切る（ユーザー名中の `@`・IPv6 の角括弧表記は非対応）。`user@` / `:port` / `/path` はいずれも省略可（省略時は空ユーザー・スキーム既定ポート・ルート `/`）。port が数値でなければ既定ポートに落とす。path の各セグメントはパーセントデコードして格納する |
-| `search://{base}?q={term}[&type=..][&modified_since=..][&content=..]` | 最初の `?` をクエリ境界とし（base のセグメントはエンコード済みで生の `?` を含まない）、base を再帰的に `from_string()` で復元する。未知のキーと不正な値（解釈できない日付など）は黙って捨てる（手打ち URL でも解決を止めない） |
+| `search://{base}?q={term}[&type=..][&modified_since=..][&content=..]` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。未知のキーと不正な値（解釈できない日付など）は黙って捨てる（手打ち URL でも解決を止めない） |
+
+> [!WARNING]
+> base 自身がクエリを持つ場合、この分割では往復できない。該当するのは SharePoint / OneDrive の
+> 共有リンク（正規化をスキップして `?e=xxxx` を保持する）と、クエリを含んだまま格納された Dropbox URL。
+> `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }` の正規 URL は
+> `search://https://.../XXXX?e=abcd?q=report` となり、`from_string()` は base を `?e=abcd` 抜きで復元し、
+> `e` を未知キーとして捨てるため検索語も失われる。base をエンコードして衝突を無くす修正は #1026 で扱う。
 
 ### SharePoint URL の構造解析
 
@@ -383,7 +390,7 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 - SharePoint / OneDrive / Dropbox は `https://`（https も正当なスキーム）であり、現状の URL をそのまま正規形とする。
 - `Sftp` / `Ftp` / `WebDav` は `path` の各セグメントをパーセントエンコードし、ポートは既定値でも省略せず常に出力する。ユーザーが空のとき `Ftp` / `WebDav` は `user@` を省くが、`Sftp` は `@` を残す（`sftp://@example.com:22/`）。いずれも `from_string()` が同じ値へ復元するため往復は保たれる。
 - `Search` は未指定のフィルタをキーごと省く。条件が `term` だけなら #482 当時の URL と一字一句同じになり、保存済みの `search://` がそのまま通る。
-- `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。
+- `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。唯一の例外は base 自身がクエリを持つ `Search`（共有リンク等。上記の警告と #1026）。
 
 ### `address_bar_path()` — アドレスバー表示用
 

@@ -78,7 +78,8 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → Sftp branch");
             return parse_sftp(rest);
         }
-        // `ftps://` は `ftp://` の前に判定する（`ftps` は `ftp` を接頭に持つため）。
+        // `ftps://` と `ftp://` は `://` まで含めて比較するため互いに一致せず、順序依存は無い
+        // （scheme 名だけを見て `ftps` が `ftp` を接頭に持つと考えないこと）。
         if let Some(rest) = path_str.strip_prefix("ftps://") {
             debug!("[VirtualPath::from_string] → Ftp(secure) branch");
             return parse_ftp(rest, true);
@@ -132,8 +133,10 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → search://");
             // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}][&content={内容語}]
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
-            // base のセグメントはパーセントエンコード済みで生の `?` を含まないため、
-            // 最初の `?` が必ずクエリ境界になる。
+            // 最初の `?` をクエリ境界とする。ほとんどの base はセグメントがパーセント
+            // エンコード済みで生の `?` を含まないが、共有リンク（`?e=xxxx` を保持する
+            // SharePoint / OneDrive）やクエリ付き Dropbox URL は例外で、その場合は
+            // base のクエリと検索条件の双方を取りこぼす（往復が壊れる、#1026）。
             let (base_str, query_str) = match rest.find('?') {
                 Some(pos) => (&rest[..pos], &rest[pos + 1..]),
                 None => (rest, ""),
