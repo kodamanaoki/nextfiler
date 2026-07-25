@@ -14,6 +14,7 @@
 //! - DPI は `GetDpiForWindow` で取得し、レイアウト・フォントをスケールする。
 //! - ダーク/ライトはテーマモードに応じた配色 [`Palette`] を使う。
 
+use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::{ItemModel, SortRole};
 use crate::application::name_matcher::NameMatcher;
 use crate::application::roles_updater::ViewportRange;

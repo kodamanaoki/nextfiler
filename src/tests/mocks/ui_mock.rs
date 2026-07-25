@@ -176,6 +176,29 @@ impl ListViewOperation for MockListView {
     fn has_any_checked(&self) -> bool {
         !self.checked_indices.lock().unwrap().is_empty()
     }
+    fn mark_by_compare(
+        &self,
+        other: &crate::application::folder_compare::FolderIndex,
+        criteria: crate::application::folder_compare::CompareCriteria,
+    ) {
+        // 本番（`ItemListController::on_mark_by_compare`）と同じく `..` を除外し、既存の
+        // チェックを保持したまま該当分を足す。
+        self.calls
+            .lock()
+            .unwrap()
+            .push("mark_by_compare".to_string());
+        let items = self.model_items.lock().unwrap();
+        let mut checked = self.checked_indices.lock().unwrap();
+        for (i, item) in items.iter().enumerate() {
+            if item.file_type == crate::domain::file_system::FileType::ParentDir {
+                continue;
+            }
+            let index = i as i32;
+            if other.diff_of(item).matches(criteria) && !checked.contains(&index) {
+                checked.push(index);
+            }
+        }
+    }
     fn clear_all_selection_and_focus(&self) {
         self.calls
             .lock()

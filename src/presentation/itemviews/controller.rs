@@ -8,6 +8,7 @@
 //!
 //! `..`（親フォルダー, 表示順 0）は **チェック対象から除外**する。
 
+use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::ItemModel;
 use crate::application::name_matcher::NameMatcher;
 use crate::presentation::itemviews::selection_manager::SelectionManager;
@@ -277,6 +278,34 @@ impl ItemListController {
         for index in 0..sel.count() {
             if !is_protected(model, index) {
                 sel.toggle_check(index);
+            }
+        }
+    }
+
+    /// フォルダ比較マーク（#861、`W`）。逆ペインの索引 `other` と突き合わせ、`criteria` に
+    /// 該当する行をチェックする。
+    ///
+    /// 付与は加算的で、既存のチェックも該当しなかった行のチェックも外さない（パターン一括マーク
+    /// [`on_mark_by_pattern`](Self::on_mark_by_pattern) と同じ意味論）。条件を変えて 2 回実行すれば
+    /// 和集合が得られ、取り消しは `Home`（全マークトグル）が担う。
+    ///
+    /// 照合対象は**表示中の行だけ**（[`matched_indices`] と同じ理由で、即時フィルタに隠れている
+    /// 行はマークしない）。`..` は常に対象外。
+    pub fn on_mark_by_compare(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        other: &FolderIndex,
+        criteria: CompareCriteria,
+    ) {
+        for index in 0..sel.count() {
+            if is_protected(model, index) {
+                continue;
+            }
+            let Some(item) = model.item_at(index) else {
+                continue;
+            };
+            if other.diff_of(item).matches(criteria) {
+                sel.set_checked(index, true);
             }
         }
     }
@@ -750,6 +779,114 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 3]);
         // 2 度で元に戻る。`..` は一度もマークされない。
         ItemListController::on_invert_checks(&mut sel, &m);
+        assert_eq!(sel.checked_indices(), vec![2]);
+    }
+
+    // ---- フォルダ比較マーク（#861）----
+    //
+    // 比較の判定そのものは application 層（[`FolderIndex`]）の単体テストが担う。ここでは
+    // 「判定結果をチェック集合へどう反映するか」＝ `..` の保護・加算的な付与・非該当行の
+    // 据え置きだけを固定する。判定に本物の `FileItem` が要るため、モデルは名前だけのスタブ
+    // ではなく実物の `FileItemModel` を使う。
+
+    use crate::application::item_model::FileItemModel;
+    use crate::domain::file_system::{FileItem, FileType};
+    use std::path::PathBuf;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn cmp_file(name: &str, size: u64, mtime_secs: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(name),
+            FileType::File,
+            size,
+            Some(UNIX_EPOCH + Duration::from_secs(mtime_secs)),
+            0,
+        )
+    }
+
+    /// 表示順 0 に `..` を置いた実モデルと、その件数に合わせた選択状態。
+    fn setup_compare(items: &[FileItem]) -> (SelectionManager, FileItemModel) {
+        let mut all = vec![FileItem::new(
+            "..".to_string(),
+            PathBuf::from(".."),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        all.extend(items.iter().cloned());
+        let mut sel = SelectionManager::new();
+        sel.set_count(all.len());
+        (sel, FileItemModel::new(all))
+    }
+
+    fn folder_index(items: &[FileItem]) -> FolderIndex {
+        let mut index = FolderIndex::default();
+        for item in items {
+            index.add(item);
+        }
+        index
+    }
+
+    /// 既定条件（欠落＋新しい）。
+    fn default_criteria() -> CompareCriteria {
+        CompareCriteria::default()
+    }
+
+    #[test]
+    fn compare_marks_missing_and_newer_items() {
+        // 1: only.txt（逆側に無い）/ 2: new.txt（逆側より新しい）/ 3: same.txt（同一）
+        let (mut sel, m) = setup_compare(&[
+            cmp_file("only.txt", 10, 100),
+            cmp_file("new.txt", 10, 300),
+            cmp_file("same.txt", 10, 100),
+        ]);
+        let other = folder_index(&[cmp_file("new.txt", 10, 100), cmp_file("same.txt", 10, 100)]);
+        ItemListController::on_mark_by_compare(&mut sel, &m, &other, default_criteria());
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+    }
+
+    #[test]
+    fn compare_never_marks_the_parent_dir() {
+        // `..` は逆ペインに同名が無い＝欠落だが、マーク対象にしてはならない。
+        let (mut sel, m) = setup_compare(&[cmp_file("a.txt", 10, 100)]);
+        let other = folder_index(&[cmp_file("a.txt", 10, 100)]);
+        ItemListController::on_mark_by_compare(&mut sel, &m, &other, default_criteria());
+        assert!(!sel.has_any_checked());
+    }
+
+    #[test]
+    fn compare_adds_to_existing_marks_and_keeps_non_matching_ones() {
+        // 1: same.txt（同一・手でマーク済み）/ 2: only.txt（欠落）
+        let (mut sel, m) =
+            setup_compare(&[cmp_file("same.txt", 10, 100), cmp_file("only.txt", 10, 100)]);
+        sel.set_checked(1, true);
+        let other = folder_index(&[cmp_file("same.txt", 10, 100)]);
+        ItemListController::on_mark_by_compare(&mut sel, &m, &other, default_criteria());
+        // 非該当の手動マークは外さず、該当分を足すだけ（付与は加算的）。
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+    }
+
+    #[test]
+    fn compare_honors_the_selected_criteria() {
+        // 1: only.txt（欠落）/ 2: resized.txt（同時刻でサイズ違い）
+        let (mut sel, m) = setup_compare(&[
+            cmp_file("only.txt", 10, 100),
+            cmp_file("resized.txt", 20, 100),
+        ]);
+        let other = folder_index(&[cmp_file("resized.txt", 10, 100)]);
+        // サイズ相違だけを選ぶと、欠落は対象外。
+        ItemListController::on_mark_by_compare(
+            &mut sel,
+            &m,
+            &other,
+            CompareCriteria {
+                missing: false,
+                newer: false,
+                size_differs: true,
+            },
+        );
         assert_eq!(sel.checked_indices(), vec![2]);
     }
 }

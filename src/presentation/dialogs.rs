@@ -8,6 +8,7 @@ pub mod dialog_helper;
 pub mod dialog_theme;
 pub mod file_operation_dialog;
 pub mod file_progress_dialog;
+pub mod folder_compare_dialog;
 pub mod ftp_connect_dialog;
 pub mod handler;
 pub mod layout_constants;

@@ -236,6 +236,9 @@ pub const BINDINGS: &[Binding] = &[
         menu::IDM_MARK_PATTERN_TOGGLE,
     ),
     b(Chord::shift(VK_HOME.0), Scope::List, menu::IDM_MARK_INVERT),
+    // フォルダ比較マーク（#861）。逆ペインとの差分をまとめてマークする。List 専用
+    // （ツリーには比較相手にあたる「逆ペイン」が無い）。
+    b(Chord::plain(KEY_W), Scope::List, menu::IDM_COMPARE_MARK),
     b(Chord::plain(KEY_E), Scope::List, menu::IDM_FILE_EDIT),
     b(Chord::plain(KEY_I), Scope::List, menu::IDM_FILE_INFO),
     b(Chord::plain(KEY_A), Scope::List, menu::IDM_FILE_PROPERTIES),
@@ -333,6 +336,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         menu::IDM_MARK_PATTERN_TOGGLE,
     ),
     c("mark_invert", Scope::List, menu::IDM_MARK_INVERT),
+    c("compare_mark", Scope::List, menu::IDM_COMPARE_MARK),
     c("edit", Scope::List, menu::IDM_FILE_EDIT),
     c("info", Scope::List, menu::IDM_FILE_INFO),
     c("properties", Scope::List, menu::IDM_FILE_PROPERTIES),
@@ -557,6 +561,16 @@ mod tests {
             assert_eq!(command_for(chord, Scope::List), Some(id));
             assert_eq!(command_for(chord, Scope::Tree), None);
         }
+    }
+
+    /// フォルダ比較マーク（#861）。`W` はリスト専用（ツリーには比較相手の逆ペインが無い）。
+    #[test]
+    fn compare_mark_key_is_bound_in_the_list_scope_only() {
+        assert_eq!(
+            command_for(Chord::plain(KEY_W), Scope::List),
+            Some(menu::IDM_COMPARE_MARK)
+        );
+        assert_eq!(command_for(Chord::plain(KEY_W), Scope::Tree), None);
     }
 
     /// `Shift+Home`（マーク反転）は明示束縛。無いと shift フォールバックで `Home`

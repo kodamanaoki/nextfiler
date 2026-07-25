@@ -177,6 +177,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn invert_checks(&self) {
         self.invert_checks();
     }
+    fn mark_by_compare(&self, other: &FolderIndex, criteria: CompareCriteria) {
+        self.mark_by_compare(other, criteria);
+    }
     fn filter_active(&self) -> bool {
         self.filter_active()
     }

@@ -230,6 +230,10 @@ define_menu_ids! {
     /// `Shift+Home`: マーク反転（#860）。`..` を除く全行のマークを各々反転する。
     /// 全マークトグルの [`IDM_SELECT_ALL_TOGGLE`]（`Home`）と対になる。
     IDM_MARK_INVERT = 200;
+    /// `W`: フォルダ比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分
+    /// （欠落 / 新しい / サイズ相違）に該当する行をまとめてマークする。既存のマークは保持する。
+    /// 2 ペイン表示時のみ有効。
+    IDM_COMPARE_MARK = 201;
 }
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
@@ -310,6 +314,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_MARK_PATTERN),
             MenuNode::Item(IDM_MARK_PATTERN_TOGGLE),
             MenuNode::Item(IDM_MARK_INVERT),
+            MenuNode::Item(IDM_COMPARE_MARK),
         ],
     },
     MenuSection {
