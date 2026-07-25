@@ -271,6 +271,7 @@ error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
 error-title-default = Error
 error-unsupported = Unsupported operation.
+error-external-open = Could not open with an external app ({$scheme}). Check that the corresponding app is installed.
 error-smb-connection = SMB connection error: {$message}
 error-smb-connection-title = SMB Connection Error
 error-smb-auth = Authentication failed: {$server}

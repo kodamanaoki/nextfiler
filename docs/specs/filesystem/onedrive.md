@@ -286,8 +286,17 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /me/drive/root:/{path}:/copy` |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /me/drive/root:/{path}:/children` |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /me/drive/root:/{path}:/content` |
+| Web URL 取得 | `web_url` | ✅ 実装済 | `GET /me/drive/root:/{path}` の `webUrl` |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
+
+### 5.1.1 ファイルの実行（外部オープン、#857）
+
+OneDrive 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
+`WebOpenableFileSystem` を提供する。Office ファイルは Office URI スキーム
+（`ms-excel:ofe|u|{webUrl}` 等）でデスクトップ Office を直接開き、それ以外は `webUrl` を
+既定ハンドラー（ブラウザ）へ渡す。SharePoint と完全に同一の経路で、詳細は
+[sharepoint.md](sharepoint.md) の 5.1.1 を参照（Graph 双子共通の `GraphFileSystem` 実装）。
 
 ### 5.2 ファイルのダウンロード（`open_read`）
 

@@ -272,8 +272,27 @@ parentReference の組み立てだけを差し込む。
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /drives/{id}/root:/{parentPath}:/children`（ライブラリルート直下は `POST /drives/{id}/root/children`） |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /drives/{id}/root:/{path}:/content` |
+| Web URL 取得 | `web_url` | ✅ 実装済 | `GET /drives/{id}/root:/{path}` の `webUrl` |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
+
+### 5.1.1 ファイルの実行（外部オープン、#857）
+
+SharePoint 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
+`WebOpenableFileSystem` を提供し、`web_url()` が返す正規 URL 経由で外部アプリへ渡す。
+実行（Enter / ダブルクリック）時の分岐は presentation 側
+（`FileExecuteController::open_file_item`）が行う:
+
+- Office ファイル（xlsx/docx/pptx 等）→ Office URI スキーム
+  `ms-excel:ofe|u|{webUrl}` / `ms-word:` / `ms-powerpoint:` を `ShellExecuteW` で起動する。
+  デスクトップ Office が直接開き、認証・保存同期は Office 側が担う（NextFiler のトークンは
+  渡さない）。拡張子→スキームの対応表は `domain/office_uri.rs`。
+- それ以外 → `webUrl` をそのまま既定ハンドラー（ブラウザ）へ渡す。
+
+URL は一覧結果の合成パス（`build_sharepoint_url`）ではなく **Graph の `webUrl`** を使う。
+合成パスはライブラリ名の表記次第で実 URL と一致しないことがあり、Office 側が開けないため。
+起動に失敗した場合（Office 未インストール等でスキーム未登録）は `ExternalOpenFailed` を
+トーストで通知し、無反応にしない。
 
 ### 5.2 ファイルのダウンロード（`open_read`）
 

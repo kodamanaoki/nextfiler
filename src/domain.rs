@@ -13,6 +13,7 @@ pub use job_ui::{
     ConflictResolution, ConflictResolver, JobUiDelegate, NoopJobUiDelegate, OverwriteChoice,
 };
 pub mod archive_provider;
+pub mod office_uri;
 pub mod onedrive_models;
 pub mod search_backend;
 pub mod sharepoint_models;

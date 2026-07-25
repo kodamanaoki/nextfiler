@@ -14,7 +14,7 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest, TrashedItem,
-    WritableFileSystem,
+    WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils::{
@@ -331,6 +331,50 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             last_modified,
             0,
         ))
+    }
+
+    // ─── web_url（#857）──────────────────────────────────────────────────
+
+    /// 項目の `webUrl`（ブラウザ／デスクトップ Office が解釈できる正規 URL）を取得する。
+    ///
+    /// リスト結果の `FileItem.path` は `build_result_path` による**合成 URL** であり、
+    /// ライブラリ名の表記ゆれなどで実際の `webUrl` と一致するとは限らない。Office に
+    /// 確実に開かせるため、ここは合成せず Graph の値をそのまま返す。
+    pub(crate) async fn web_url_async(&self, path: &Path) -> Result<String, AppError> {
+        let ctx = self.provider.resolve_context(self, path).await?;
+        let content_root = P::content_root(self, &ctx);
+        let token = self.get_token()?;
+
+        let url = item_url(&content_root, P::item_path(&ctx));
+
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        if P::should_refresh_on_unauthorized()
+            && response.status() == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(AppError::Unauthorized);
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::PathNotFound(path.display().to_string()));
+        }
+        let response =
+            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
+                .await?;
+
+        let gi: GraphItem = response
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        gi.web_url
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| P::make_error(format!("Item has no webUrl: {}", path.display())))
     }
 
     // ─── exists ──────────────────────────────────────────────────────────
@@ -705,6 +749,11 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         Some(self)
     }
 
+    /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する（#857）。
+    fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
+        Some(self)
+    }
+
     fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
         let url_str = path.to_string_lossy();
         if !P::is_sharing_url(url_str.as_ref()) {
@@ -714,6 +763,21 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
             .read()
             .ok()
             .and_then(|cache| cache.get(url_str.as_ref()).map(PathBuf::from))
+    }
+}
+
+// ─── WebOpenableFileSystem 実装（#857）────────────────────────────────────
+
+impl<P: GraphProvider> WebOpenableFileSystem for GraphFileSystem<P> {
+    /// 401 を受けたら（SharePoint のみ）リフレッシュして 1 回だけ再試行する。
+    /// `list_directory` と同型の再試行で、`block_in_place` を使わない同期文脈で行う。
+    fn web_url(&self, path: &Path) -> Result<String, AppError> {
+        let result = block_on_async(self.web_url_async(path))?;
+        if P::should_refresh_on_unauthorized() && matches!(result, Err(AppError::Unauthorized)) {
+            self.auth_service.force_refresh()?;
+            return block_on_async(self.web_url_async(path))?;
+        }
+        result
     }
 }
 
