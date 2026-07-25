@@ -11,7 +11,9 @@
 //! ([roles_updater](crate::application::roles_updater)) が担い、本モジュールは列挙直後に
 //! 表示する仮アイコン (placeholder) までを `data()` で返す。
 
+use crate::application::wildcard::wildcard_to_regex;
 use crate::domain::file_system::{FileItem, FileType};
+use regex::Regex;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -396,6 +398,67 @@ pub fn sort_in_display_order(items: &mut [FileItem]) {
     });
 }
 
+/// 即時フィルタの照合方法（#642 / #859）。入力に `*` か `?` が含まれるかで自動的に切り替わる。
+enum FilterMatcher {
+    /// 部分一致（#642, 従来）。照合語は [`Filter::query`] をそのまま使う。
+    /// `report` と打てば `monthly_report.txt` も残る。
+    Substring,
+    /// ワイルドカードマスクの**全体一致**（#859）。`*.txt` は拡張子 txt のみに絞る。
+    /// `*.jpg;*.png` のようにセミコロンで区切った複数マスクは OR で、いずれかに
+    /// 一致すれば表示する。
+    Mask(Vec<Regex>),
+}
+
+/// 即時フィルタの状態（#642 / #859）。
+struct Filter {
+    /// trim + 小文字化した入力そのもの。[`FileItemModel::filter_query`] が返す。
+    /// 照合相手の [`SortKey::name_lower`] も小文字化済みなので、この形のまま突き合わせる。
+    query: String,
+    matcher: FilterMatcher,
+}
+
+impl Filter {
+    /// trim + 小文字化済みの空でない `query` から照合器を組む。
+    ///
+    /// マスクとして解釈するのは `*` / `?` を含むときだけ。角括弧しか含まない入力
+    /// （`[2024]report` 等）を勝手に文字集合と読むと、そういう名前のファイルを部分一致で
+    /// 探せなくなるため、モード切替の目印は伝統的ファイラーのマスクと同じ `*` / `?` に限る。
+    fn new(query: String) -> Self {
+        let masks = query
+            .contains(['*', '?'])
+            .then(|| compile_masks(&query))
+            .filter(|masks: &Vec<Regex>| !masks.is_empty());
+        let matcher = match masks {
+            Some(masks) => FilterMatcher::Mask(masks),
+            None => FilterMatcher::Substring,
+        };
+        Self { query, matcher }
+    }
+
+    /// 小文字化済みの表示名 `name_lower` がこのフィルタに該当するか。
+    fn matches(&self, name_lower: &str) -> bool {
+        match &self.matcher {
+            FilterMatcher::Substring => name_lower.contains(&self.query),
+            FilterMatcher::Mask(masks) => masks.iter().any(|mask| mask.is_match(name_lower)),
+        }
+    }
+}
+
+/// セミコロン区切りのマスク群を全体一致の正規表現へコンパイルする（#859）。
+///
+/// 空要素（`*.jpg;` の末尾や区切りの重複）は読み飛ばす。個々のマスクの解釈は一括リネームの
+/// ワイルドカードモード（#936）と共通（[`wildcard_to_regex`]）。同変換は不正な文字集合を
+/// リテラルへ倒すので `Regex::new` は事実上失敗しないが、万一失敗したマスクは無視する
+/// （全滅した場合は呼び出し側が部分一致へフォールバックする）。
+fn compile_masks(query: &str) -> Vec<Regex> {
+    query
+        .split(';')
+        .map(str::trim)
+        .filter(|mask| !mask.is_empty())
+        .filter_map(|mask| Regex::new(&wildcard_to_regex(mask).0).ok())
+        .collect()
+}
+
 /// `FileItem` 列を `ItemModel` として具象化する。
 ///
 /// `items` は **追加専用のアリーナ**で、各エントリの位置（source index）はモデルの生存期間中
@@ -429,9 +492,9 @@ pub struct FileItemModel {
     descending: bool,
     /// 展開済みアイテムの source index 集合（ツリー表示時に使用）。
     expanded: HashSet<usize>,
-    /// 即時フィルタの照合語（小文字化済み、#642）。`None` はフィルタ無効。
-    /// 部分一致・大文字小文字無視で `keys[*].name_lower` と照合する。
-    filter: Option<String>,
+    /// 即時フィルタ（#642 / #859）。`None` はフィルタ無効。大文字小文字無視で
+    /// `keys[*].name_lower` と照合する（部分一致 or ワイルドカードマスクの全体一致）。
+    filter: Option<Filter>,
     /// フィルタ該当アイテムの表示順 source index 列（#642）。`None` はフィルタ無効＝`order` をそのまま使う。
     /// `order` から該当分だけを抜き出すため `order` のソート順をそのまま保つ。`..`（ParentDir）は常に含む。
     view: Option<Vec<usize>>,
@@ -509,20 +572,22 @@ impl FileItemModel {
     }
 
     /// 即時フィルタの照合語を設定する（#642）。`query` が空白のみ / `None` のときは解除する。
-    /// 部分一致・大文字小文字無視。ソート順（`order`）は保ったまま該当分だけを `view` に集める。
+    /// 大文字小文字は無視。ソート順（`order`）は保ったまま該当分だけを `view` に集める。
     /// `..`（ParentDir）は照合語に依らず常に表示する（上位フォルダーへの移動導線を残すため）。
+    ///
+    /// `*` / `?` を含む入力はワイルドカードマスクとして**全体一致**で判定する（#859,
+    /// `*.txt` / `*.jpg;*.png`）。含まない入力は従来どおりの部分一致。詳細は [`Filter`]。
     pub fn set_filter(&mut self, query: Option<&str>) {
-        let normalized = query
+        self.filter = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .map(str::to_lowercase);
-        self.filter = normalized;
+            .map(|q| Filter::new(q.to_lowercase()));
         self.rebuild_view();
     }
 
-    /// 現在の照合語（小文字化済み）。フィルタ無効なら `None`（#642）。
+    /// 現在の照合語（trim + 小文字化済みの入力そのもの）。フィルタ無効なら `None`（#642）。
     pub fn filter_query(&self) -> Option<&str> {
-        self.filter.as_deref()
+        self.filter.as_ref().map(|f| f.query.as_str())
     }
 
     /// フィルタが有効か（#642）。
@@ -535,11 +600,11 @@ impl FileItemModel {
     /// フィルタ無効時は `view` を `None`（＝`order` 直参照）に戻す。
     fn rebuild_view(&mut self) {
         let keys = &self.keys;
-        self.view = self.filter.as_ref().map(|q| {
+        self.view = self.filter.as_ref().map(|f| {
             self.order
                 .iter()
                 .copied()
-                .filter(|&aid| keys[aid].is_parent || keys[aid].name_lower.contains(q))
+                .filter(|&aid| keys[aid].is_parent || f.matches(&keys[aid].name_lower))
                 .collect()
         });
     }
@@ -630,8 +695,8 @@ impl FileItemModel {
             // フィルタ有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
             // `order` と同じ到着順を保つため `view` へも末尾追記でよい。
             if let Some(view) = &mut self.view
-                && let Some(q) = &self.filter
-                && (key.is_parent || key.name_lower.contains(q))
+                && let Some(f) = &self.filter
+                && (key.is_parent || f.matches(&key.name_lower))
             {
                 view.push(arena_id);
             }
@@ -1651,6 +1716,131 @@ mod tests {
         // 解除で全件（非該当含む）。
         model.set_filter(None);
         assert_eq!(names(&model), vec!["apex.txt", "banana.txt", "cherry.txt"]);
+    }
+
+    // ---- ワイルドカードマスク（#859）----
+
+    /// マスク検証用の定番セット（拡張子違い・階層なし）。
+    fn mask_model() -> FileItemModel {
+        let mut items = vec![
+            item("notes.txt", FileType::File, 0, 0),
+            item("readme.txt", FileType::File, 0, 0),
+            item("photo.jpg", FileType::File, 0, 0),
+            item("photo.png", FileType::File, 0, 0),
+            item("a.txt.bak", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        FileItemModel::new(items)
+    }
+
+    #[test]
+    fn mask_filters_by_extension() {
+        let mut model = mask_model();
+        model.set_filter(Some("*.txt"));
+        // 全体一致なので "a.txt.bak" は残らない。
+        assert_eq!(names(&model), vec!["notes.txt", "readme.txt"]);
+        assert_eq!(model.count(), 2);
+    }
+
+    #[test]
+    fn mask_question_mark_matches_single_char() {
+        let mut items = vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("ab.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_filter(Some("?.txt"));
+        assert_eq!(names(&model), vec!["a.txt"]);
+    }
+
+    /// `*` / `?` を含まない入力は従来どおりの部分一致（受け入れ基準）。
+    #[test]
+    fn input_without_wildcard_stays_substring() {
+        let mut model = mask_model();
+        model.set_filter(Some(".txt"));
+        // 部分一致なので "a.txt.bak" も残る。
+        assert_eq!(names(&model), vec!["a.txt.bak", "notes.txt", "readme.txt"]);
+    }
+
+    #[test]
+    fn mask_is_case_insensitive() {
+        let mut model = mask_model();
+        model.set_filter(Some("*.TXT"));
+        assert_eq!(names(&model), vec!["notes.txt", "readme.txt"]);
+    }
+
+    #[test]
+    fn semicolon_separated_masks_are_ored() {
+        let mut model = mask_model();
+        model.set_filter(Some("*.jpg;*.png"));
+        assert_eq!(names(&model), vec!["photo.jpg", "photo.png"]);
+    }
+
+    /// 区切りの前後空白と空要素（末尾 `;` 等）は読み飛ばす。
+    #[test]
+    fn semicolon_masks_tolerate_blanks_and_empty_segments() {
+        let mut model = mask_model();
+        model.set_filter(Some(" *.jpg ; ; *.png ;"));
+        assert_eq!(names(&model), vec!["photo.jpg", "photo.png"]);
+    }
+
+    /// セミコロンで区切っても各要素は全体一致マスク。ワイルドカードを含まない要素は完全一致。
+    #[test]
+    fn semicolon_segment_without_wildcard_is_exact_match() {
+        let mut model = mask_model();
+        model.set_filter(Some("*.png;notes.txt"));
+        assert_eq!(names(&model), vec!["notes.txt", "photo.png"]);
+    }
+
+    /// 角括弧は一括リネームのワイルドカード（#936）と同じく文字集合として解釈する。
+    #[test]
+    fn mask_supports_char_class() {
+        let mut items = vec![
+            item("img1.jpg", FileType::File, 0, 0),
+            item("img2.jpg", FileType::File, 0, 0),
+            item("imgx.jpg", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_filter(Some("img[0-9]*"));
+        assert_eq!(names(&model), vec!["img1.jpg", "img2.jpg"]);
+    }
+
+    /// マスクでも `..` は常に残る（#642 の挙動を踏襲）。
+    #[test]
+    fn mask_always_keeps_parent_dir() {
+        let mut items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("notes.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_filter(Some("*.zzz"));
+        assert_eq!(names(&model), vec![".."]);
+    }
+
+    /// ストリーミング列挙で到着した分にもマスクが効く（部分一致と同じ経路）。
+    #[test]
+    fn mask_applies_to_streamed_arrivals() {
+        let mut model = FileItemModel::new(vec![item("notes.txt", FileType::File, 0, 0)]);
+        model.set_filter(Some("*.txt"));
+        model.append_items(vec![
+            item("photo.jpg", FileType::File, 0, 0), // 非該当
+            item("readme.txt", FileType::File, 0, 0),
+        ]);
+        assert_eq!(names(&model), vec!["notes.txt", "readme.txt"]);
+    }
+
+    /// マスクは解除・切り替えできる（`filter_query` は入力そのものを返す）。
+    #[test]
+    fn mask_query_is_reported_and_clearable() {
+        let mut model = mask_model();
+        model.set_filter(Some("  *.TXT  "));
+        assert_eq!(model.filter_query(), Some("*.txt"));
+        model.set_filter(None);
+        assert_eq!(model.filter_query(), None);
+        assert_eq!(model.count(), 5);
     }
 
     // ---- 検索結果の「場所」列（#653）----

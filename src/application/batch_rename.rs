@@ -14,6 +14,7 @@
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
 
+use crate::application::wildcard::wildcard_to_regex;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{CaseSensitivity, ProgressInfo};
@@ -66,7 +67,8 @@ pub enum SearchMode {
     #[default]
     Fixed,
     /// ワイルドカード。`*`（0 文字以上）・`?`（任意 1 文字）・`[...]`（文字集合）を解釈し、
-    /// **対象範囲の全体一致**で判定する。置換側の `*` / `?` は検索側の `*` / `?` に
+    /// **対象範囲の全体一致**で判定する。パターンの読み方は [`crate::application::wildcard`]
+    /// に集約してあり、即時フィルタのファイルマスク（#859）と同一。置換側の `*` / `?` は検索側の `*` / `?` に
     /// 出現順で対応し、一致した実文字列へ差し替わる（DOS の `ren *.txt *.bak` と同じ感覚）。
     /// 一致しない名前は無変換（＝プレビュー上「変更なし」）。
     Wildcard,
@@ -147,102 +149,6 @@ impl RenameRule for IdentityRule {
     fn apply(&self, input: &str, _index: usize) -> String {
         input.to_string()
     }
-}
-
-/// ワイルドカードパターンを正規表現へ変換し、`(正規表現, ワイルドカードの個数)` を返す。
-///
-/// - `*` → `(.*)`、`?` → `(.)`：置換側から位置参照できるようキャプチャにする。
-/// - `[...]` → 文字集合（非キャプチャ）。先頭の `!` / `^` は否定。閉じ `]` が無い場合と、
-///   中身が正規表現の文字集合として成立しない場合（`[9-0]` のような逆順レンジ）は
-///   `[` をリテラルとして扱う（利用者がエラーで詰まるより、素直に literal 検索にする）。
-/// - それ以外の文字は [`regex::escape`] でリテラル化する。
-/// - 全体を `^...$` でアンカーし、**対象範囲の全体一致**とする。部分一致にすると `*` が
-///   空文字にも一致して末尾に余分な置換が入る等、直感に反する結果になるため。
-fn wildcard_to_regex(pattern: &str) -> (String, usize) {
-    let mut out = String::from("^");
-    let mut groups = 0usize;
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '*' => {
-                out.push_str("(.*)");
-                groups += 1;
-                i += 1;
-            }
-            '?' => {
-                out.push_str("(.)");
-                groups += 1;
-                i += 1;
-            }
-            '[' => match parse_char_class(&chars, i) {
-                Some((class, next)) => {
-                    out.push_str(&class);
-                    i = next;
-                }
-                None => {
-                    out.push_str(&regex::escape("["));
-                    i += 1;
-                }
-            },
-            c => {
-                out.push_str(&regex::escape(&c.to_string()));
-                i += 1;
-            }
-        }
-    }
-    out.push('$');
-    (out, groups)
-}
-
-/// `chars[start]` が `[` のとき、対応する `]` までを正規表現の文字集合へ変換し、
-/// `(変換結果, 次に読む位置)` を返す。閉じられていない場合と、変換結果が正規表現として
-/// 成立しない場合は `None`（呼び出し側は `[` をリテラルへフォールバックする）。
-///
-/// 集合内では `*` / `?` はワイルドカードではなくその文字自身を意味する（glob 慣習）。
-/// `\` と `^` と `]` は正規表現側で意味を持つためエスケープする。
-///
-/// 中身は素通しなので `[9-0]` のような**逆順レンジ**は正規表現としてコンパイルに失敗する。
-/// ワイルドカードしか知らない利用者に `invalid character class range` のような正規表現の
-/// 内部用語を見せないため、ここで試験コンパイルして弾き、未閉じ `[` と同じリテラル扱いに
-/// 揃える。パターンは常に短くコンパイル自体は軽いので、入力ごとに実行して問題ない。
-fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
-    let mut i = start + 1;
-    let mut negated = false;
-    if matches!(chars.get(i), Some('!') | Some('^')) {
-        negated = true;
-        i += 1;
-    }
-    let body_start = i;
-    // 先頭の `]` は文字として扱う（glob 慣習）。
-    if chars.get(i) == Some(&']') {
-        i += 1;
-    }
-    while i < chars.len() && chars[i] != ']' {
-        i += 1;
-    }
-    if i >= chars.len() {
-        return None; // 閉じていない
-    }
-    let mut class = String::from("[");
-    if negated {
-        class.push('^');
-    }
-    for &c in &chars[body_start..i] {
-        match c {
-            '\\' | '^' | ']' | '[' => {
-                class.push('\\');
-                class.push(c);
-            }
-            other => class.push(other),
-        }
-    }
-    class.push(']');
-    // 文字集合単体でコンパイルできなければ、この `[` は集合として使えない。
-    if regex::Regex::new(&class).is_err() {
-        return None;
-    }
-    Some((class, i + 1))
 }
 
 /// ワイルドカードの置換文字列を、[`wildcard_to_regex`] が作ったキャプチャを参照する

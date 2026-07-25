@@ -11,3 +11,4 @@ pub mod registered_folder_manager;
 pub mod roles_updater;
 pub mod smb_connection_service;
 pub mod tree_item_model;
+pub mod wildcard;
