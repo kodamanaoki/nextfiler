@@ -1311,3 +1311,265 @@ impl FileJob for ApplyViewPropsJob {
         self.walk(&self.start, ctx, true)
     }
 }
+
+use crate::application::folder_compare::compare_case;
+use crate::application::folder_sync::{SyncCopy, SyncPlan, SyncScan, classify_level};
+use crate::domain::file_system::{CaseSensitivity, VecSink};
+use crate::domain::job_ui::NoopJobUiDelegate;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// 2 フォルダーを再帰的に突き合わせて差分を集める走査ジョブ（#940）。
+///
+/// 判定は [`classify_level`] に閉じており、ここは列挙と再帰だけを担う。集めた差分は
+/// モード非依存で、ミラー / 更新の別はプレビュー側が [`SyncPlan::from_scan`] で決める。
+pub struct SyncScanJob {
+    /// 左（アクティブペイン）の起点。
+    pub source_root: VirtualPath,
+    /// 右（逆ペイン）の起点。
+    pub target_root: VirtualPath,
+    pub source_fs: Arc<dyn FileSystem>,
+    pub target_fs: Arc<dyn FileSystem>,
+    /// 収集先。UI スレッドが完了時に読み出してプレビューへ渡す。
+    pub collected: Arc<Mutex<SyncScan>>,
+}
+
+impl SyncScanJob {
+    fn walk(
+        &self,
+        source: &VirtualPath,
+        target: &VirtualPath,
+        prefix: &str,
+        case: CaseSensitivity,
+        ctx: &JobContext,
+        is_root: bool,
+    ) -> Result<(), AppError> {
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let (Some(source_items), Some(target_items)) = (
+            self.list(&self.source_fs, source, ctx, is_root)?,
+            self.list(&self.target_fs, target, ctx, is_root)?,
+        ) else {
+            return Ok(());
+        };
+        let out = classify_level(source, target, prefix, &source_items, &target_items, case);
+        let found = {
+            let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entries.extend(out.entries);
+            guard.skipped_links += out.skipped_links;
+            guard.entries.len()
+        };
+        // 総数は走査完了まで未知のため、単一ダイアログ（件数バー無し）で見つけた差分の件数を
+        // 出す（`ApplyViewPropsJob` と同じ形。total_items=1・processed_items>0 で reveal）。
+        (ctx.progress)(ProgressInfo {
+            total_items: 1,
+            processed_items: found.max(1),
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: crate::fl!("sync-scan-progress", count = found),
+        });
+        for (source_child, target_child, relative) in out.descend {
+            self.walk(&source_child, &target_child, &relative, case, ctx, false)?;
+        }
+        Ok(())
+    }
+
+    /// 1 フォルダーを列挙する。
+    ///
+    /// 起点自身が読めないのはジョブの失敗（比較相手が無い）。配下が読めない場合は `None` を
+    /// 返してその枝を飛ばす。片側だけ読めた状態で突き合わせると、読めなかった側が丸ごと
+    /// 「相手に無い」に見え、ミラーがそのフォルダーを消しにかかるため、**両側が読めた枝しか
+    /// 差分にしない**。
+    fn list(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+        dir: &VirtualPath,
+        ctx: &JobContext,
+        is_root: bool,
+    ) -> Result<Option<Vec<FileItem>>, AppError> {
+        let mut sink = VecSink::default();
+        match fs.list_directory(&dir.to_fs_path(), &mut sink, Some(ctx.cancellation_token)) {
+            Ok(()) => Ok(Some(sink.items)),
+            Err(AppError::OperationCancelled) => Err(AppError::OperationCancelled),
+            Err(e) if is_root => Err(e),
+            Err(e) => {
+                log::warn!("同期の走査で列挙に失敗（この枝は飛ばす）: {dir:?}: {e}");
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl FileJob for SyncScanJob {
+    fn op_type(&self) -> usize {
+        file_op::SYNC_SCAN
+    }
+
+    /// 走査は読み取りのみで、他のファイル操作をブロックすべきでない（`ApplyViewPropsJob`
+    /// と同じ理由）。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 名前照合の大小区別は両側の FS 能力から決める（#970 / #861 と同じ規約）。
+        let case = compare_case(
+            self.source_fs.case_sensitivity(),
+            self.target_fs.case_sensitivity(),
+        );
+        self.walk(&self.source_root, &self.target_root, "", case, ctx, true)
+    }
+}
+
+/// 走査で確定した [`SyncPlan`] を実行するジョブ（#940）。
+///
+/// **Undo 情報（`transfer_undo`）は書かない。** 1 ジョブの中でコピーと削除が混在するため、
+/// 逆操作を 1 つの Undo エントリで表せない（コピーを消して削除を戻す、を 1 手で正しくやる
+/// 手段が無い）。恒久削除（#862）と同じく、呼び出し側も Undo 文脈を登録しない。ミラーの
+/// 削除はごみ箱経由なので、そこからの復元で戻せる。
+pub struct SyncApplyJob {
+    pub plan: SyncPlan,
+    pub source_fs: Arc<dyn FileSystem>,
+    pub target_fs: Arc<dyn FileSystem>,
+    pub hwnd: Option<isize>,
+}
+
+impl SyncApplyJob {
+    /// ミラーで右にしか無い項目をごみ箱へ送る。
+    fn delete_extras(
+        &self,
+        ctx: &JobContext,
+        progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+        done: &AtomicUsize,
+    ) -> Result<(), AppError> {
+        if self.plan.deletes.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<PathBuf> = self
+            .plan
+            .deletes
+            .iter()
+            .map(|d| d.target.to_fs_path())
+            .collect();
+        let names: Vec<String> = self
+            .plan
+            .deletes
+            .iter()
+            .map(|d| d.target.file_name().unwrap_or_default())
+            .collect();
+        self.target_fs
+            .as_writable()
+            .map(|w| {
+                w.delete_items(
+                    &paths,
+                    Some(&names),
+                    self.hwnd,
+                    Some(progress),
+                    Some(ctx.cancellation_token),
+                )
+            })
+            .unwrap_or_else(|| Err(unsupported_write_err()))?;
+        done.fetch_add(paths.len(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 差分を右へ転送する。宛先ディレクトリごとにまとめて 1 回の転送にする。
+    fn copy_differences(
+        &self,
+        ctx: &JobContext,
+        progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+        done: &AtomicUsize,
+    ) -> Result<(), AppError> {
+        // 上書きの可否はプレビューで承認済みなので、ここでは尋ねずに上書きする
+        // （`NoopJobUiDelegate` は常に `Overwrite`）。ジョブ全体で 1 つ共有するのは
+        // copy/move ジョブと同じ。
+        let ui = NoopJobUiDelegate;
+        let mut conflict = ConflictResolver::new(&ui, true);
+        for (dest_dir, items) in group_by_dest(&self.plan.copies) {
+            let srcs: Vec<PathBuf> = items.iter().map(|c| c.source.to_fs_path()).collect();
+            let names: Vec<String> = items
+                .iter()
+                .map(|c| c.source.file_name().unwrap_or_default())
+                .collect();
+            let dest = dest_dir.to_fs_path();
+            if use_native_transfer(self.source_fs.as_ref(), self.target_fs.as_ref()) {
+                self.source_fs
+                    .as_writable()
+                    .map(|w| {
+                        w.copy_items(
+                            &srcs,
+                            Some(&names),
+                            &dest,
+                            self.hwnd,
+                            &mut conflict,
+                            Some(progress),
+                            Some(ctx.cancellation_token),
+                        )
+                    })
+                    .unwrap_or_else(|| Err(unsupported_write_err()))?;
+            } else {
+                let count = srcs.len();
+                let (_, res) = cross_fs_copy_items(
+                    srcs,
+                    self.source_fs.clone(),
+                    dest,
+                    self.target_fs.clone(),
+                    progress,
+                    Some(ctx.cancellation_token),
+                    &mut conflict,
+                );
+                res?;
+                done.fetch_add(count, Ordering::Relaxed);
+                continue;
+            }
+            done.fetch_add(srcs.len(), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+impl FileJob for SyncApplyJob {
+    fn op_type(&self) -> usize {
+        file_op::SYNC_APPLY
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let total = self.plan.total();
+        // 各 `copy_items` / `delete_items` は自分が受け取った分だけを 0 から数えるため、
+        // そのまま流すと宛先が変わるたびに件数バーが巻き戻る。完了済み件数を足して
+        // ジョブ全体の通し番号に直す。
+        let done = AtomicUsize::new(0);
+        let outer = ctx.progress;
+        let report = |info: ProgressInfo| {
+            outer(ProgressInfo {
+                total_items: total,
+                processed_items: done.load(Ordering::Relaxed) + info.processed_items,
+                ..info
+            });
+        };
+        // 削除を先に流す。種別違い（右のディレクトリを左の同名ファイルで置き換える）で
+        // 順序が逆になると、置いたばかりのファイルを削除が持っていってしまう。
+        self.delete_extras(ctx, &report, &done)?;
+        self.copy_differences(ctx, &report, &done)
+    }
+}
+
+/// コピーを宛先ディレクトリごとにまとめる。`copy_items` は宛先 1 つに複数の元を渡す形の
+/// ため、階層をまたぐ同期はこの単位に割り直す必要がある。最初に現れた順序を保つ
+/// （プレビューの並びと実行順を一致させる）。
+fn group_by_dest(copies: &[SyncCopy]) -> Vec<(VirtualPath, Vec<&SyncCopy>)> {
+    let mut groups: Vec<(VirtualPath, Vec<&SyncCopy>)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for copy in copies {
+        match index.get(&copy.dest_dir.to_canonical_url()) {
+            Some(&at) => groups[at].1.push(copy),
+            None => {
+                index.insert(copy.dest_dir.to_canonical_url(), groups.len());
+                groups.push((copy.dest_dir.clone(), vec![copy]));
+            }
+        }
+    }
+    groups
+}

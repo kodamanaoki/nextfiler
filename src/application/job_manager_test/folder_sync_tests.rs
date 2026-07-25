@@ -1,0 +1,376 @@
+//! フォルダー同期（#940）のジョブ。走査（`SyncScanJob`）と実行（`SyncApplyJob`）を、
+//! 判定ロジック単体ではなく **列挙と FS 呼び出しを通した経路**で押さえる。
+
+use super::super::*;
+use crate::application::folder_sync::{SyncMode, SyncPlan, SyncScan};
+use crate::domain::file_system::{FileItem, FileType, ProgressInfo};
+use crate::domain::virtual_path::VirtualPath;
+use crate::tests::mocks::{CallLog, MockFileSystem};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+fn noop_progress(_: ProgressInfo) {}
+
+/// ジョブを単体で（ワーカースレッドを介さず）実行し、書き出された Undo 情報も返す。
+fn run_job(job: &dyn FileJob) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
+    run_job_with_cancel(job, &AtomicBool::new(false))
+}
+
+fn run_job_with_cancel(
+    job: &dyn FileJob,
+    token: &AtomicBool,
+) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
+    let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &noop_progress;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress,
+        cancellation_token: token,
+        ui: &ui,
+        transfer_undo: std::cell::RefCell::new(None),
+    };
+    let result = job.execute(&ctx);
+    (result, ctx.transfer_undo.into_inner())
+}
+
+fn file(name: &str, dir: &str, size: u64, mtime_secs: u64) -> FileItem {
+    FileItem::new(
+        name.to_string(),
+        PathBuf::from(dir).join(name),
+        FileType::File,
+        size,
+        Some(UNIX_EPOCH + Duration::from_secs(mtime_secs)),
+        0,
+    )
+}
+
+fn dir(name: &str, parent: &str) -> FileItem {
+    FileItem::new(
+        name.to_string(),
+        PathBuf::from(parent).join(name),
+        FileType::Directory,
+        0,
+        Some(UNIX_EPOCH + Duration::from_secs(100)),
+        0,
+    )
+}
+
+fn vpath(path: &str) -> VirtualPath {
+    VirtualPath::from_physical(PathBuf::from(path))
+}
+
+/// 左右を 1 つの FS 上（`C:\src` と `C:\dst`）に置いた走査ジョブ。同一インスタンスなので
+/// 実行側はネイティブ転送経路（`copy_items`）を通る。
+fn scan_job(fs: &Arc<MockFileSystem>, collected: &Arc<Mutex<SyncScan>>) -> SyncScanJob {
+    SyncScanJob {
+        source_root: vpath(r"C:\src"),
+        target_root: vpath(r"C:\dst"),
+        source_fs: fs.clone(),
+        target_fs: fs.clone(),
+        collected: collected.clone(),
+    }
+}
+
+fn scan(fs: &Arc<MockFileSystem>) -> SyncScan {
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    let job = scan_job(fs, &collected);
+    assert_eq!(job.op_type(), file_op::SYNC_SCAN);
+    assert!(run_job(&job).0.is_ok());
+    collected.lock().unwrap().clone()
+}
+
+fn relatives(scan: &SyncScan, mode: SyncMode) -> (Vec<String>, Vec<String>) {
+    let plan = SyncPlan::from_scan(scan, mode);
+    (
+        plan.copies.into_iter().map(|c| c.relative).collect(),
+        plan.deletes.into_iter().map(|d| d.relative).collect(),
+    )
+}
+
+#[test]
+fn sync_scan_job_walks_both_sides_recursively() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    // 左右にある `sub` は中へ降り、片側だけの `only-left` / `only-right` は 1 件で扱う。
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![
+            dir("sub", r"C:\src"),
+            dir("only-left", r"C:\src"),
+            file("same.txt", r"C:\src", 10, 100),
+        ],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![
+            dir("sub", r"C:\dst"),
+            dir("only-right", r"C:\dst"),
+            file("same.txt", r"C:\dst", 10, 100),
+        ],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src\sub"),
+        vec![file("deep.txt", r"C:\src\sub", 10, 300)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst\sub"),
+        vec![file("deep.txt", r"C:\dst\sub", 10, 100)],
+    );
+
+    let scan = scan(&fs);
+    // 同一の `same.txt` は差分に出ない。深い階層の差分は相対パスで積み上がる。
+    assert_eq!(
+        relatives(&scan, SyncMode::Mirror),
+        (
+            vec!["only-left".to_string(), "sub/deep.txt".to_string()],
+            vec!["only-right".to_string()]
+        )
+    );
+    // 片側だけのディレクトリの中は列挙しない（丸ごと運ぶ / 丸ごと消すため）。
+    assert!(
+        !fs.get_calls()
+            .contains(&CallLog::ListDirectory(PathBuf::from(r"C:\src\only-left"))),
+    );
+}
+
+#[test]
+fn sync_scan_job_skips_branches_that_cannot_be_listed() {
+    // 右の枝が読めないとき、その中身を「左にしか無い」とみなすと、逆にミラーが
+    // 右の実体を消しにかかる。両側が読めた枝だけを差分にする。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![dir("sub", r"C:\src")]);
+    fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![dir("sub", r"C:\dst")]);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src\sub"),
+        vec![file("a.txt", r"C:\src\sub", 10, 100)],
+    );
+    // `C:\dst\sub` は listing 未登録＝列挙エラー。
+
+    let scan = scan(&fs);
+    assert!(scan.entries.is_empty());
+}
+
+#[test]
+fn sync_scan_job_fails_when_a_root_cannot_be_listed() {
+    // 起点が読めないのは「差分ゼロ」ではなくジョブの失敗。成功扱いにすると、ミラーが
+    // 空のプレビューを出して「同期済み」に見えてしまう。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![]);
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    assert!(run_job(&scan_job(&fs, &collected)).0.is_err());
+}
+
+#[test]
+fn sync_scan_job_stops_on_cancellation() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![]);
+    fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![]);
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    let token = AtomicBool::new(true);
+    assert!(matches!(
+        run_job_with_cancel(&scan_job(&fs, &collected), &token).0,
+        Err(AppError::OperationCancelled)
+    ));
+}
+
+/// 走査 → プレビュー承認 → 実行、を通しで組む。
+fn apply_job(fs: &Arc<MockFileSystem>, mode: SyncMode) -> SyncApplyJob {
+    SyncApplyJob {
+        plan: SyncPlan::from_scan(&scan(fs), mode),
+        source_fs: fs.clone(),
+        target_fs: fs.clone(),
+        hwnd: None,
+    }
+}
+
+/// 左に `new.txt` と `sub/deep.txt`、右に `gone.txt` がある構成。
+fn mixed_tree() -> Arc<MockFileSystem> {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![dir("sub", r"C:\src"), file("new.txt", r"C:\src", 10, 100)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![dir("sub", r"C:\dst"), file("gone.txt", r"C:\dst", 10, 100)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src\sub"),
+        vec![file("deep.txt", r"C:\src\sub", 10, 100)],
+    );
+    fs.set_directory_listing(PathBuf::from(r"C:\dst\sub"), vec![]);
+    fs
+}
+
+#[test]
+fn sync_apply_job_deletes_before_copying() {
+    let fs = mixed_tree();
+    let job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!(job.op_type(), file_op::SYNC_APPLY);
+    assert!(run_job(&job).0.is_ok());
+
+    // 削除が先。種別違い（右のディレクトリを左の同名ファイルで置き換える）で順序が逆だと、
+    // 置いたばかりのファイルを削除が持っていく。
+    let ops: Vec<CallLog> = fs
+        .get_calls()
+        .into_iter()
+        .filter(|c| matches!(c, CallLog::DeleteItems(_) | CallLog::CopyItems(_, _)))
+        .collect();
+    assert_eq!(
+        ops,
+        vec![
+            CallLog::DeleteItems(vec![PathBuf::from(r"C:\dst\gone.txt")]),
+            // 宛先ごとに 1 回ずつ。`copy_items` は宛先 1 つに複数の元を渡す形のため。
+            CallLog::CopyItems(
+                vec![PathBuf::from(r"C:\src\new.txt")],
+                PathBuf::from(r"C:\dst")
+            ),
+            CallLog::CopyItems(
+                vec![PathBuf::from(r"C:\src\sub\deep.txt")],
+                PathBuf::from(r"C:\dst\sub")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn sync_apply_job_in_update_mode_never_deletes() {
+    let fs = mixed_tree();
+    assert!(run_job(&apply_job(&fs, SyncMode::Update)).0.is_ok());
+    assert!(
+        !fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::DeleteItems(_))),
+        "更新モードは右の余剰に触らない"
+    );
+}
+
+#[test]
+fn sync_apply_job_groups_copies_that_share_a_destination() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![
+            file("a.txt", r"C:\src", 10, 100),
+            file("b.txt", r"C:\src", 10, 100),
+        ],
+    );
+    fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![]);
+    assert!(run_job(&apply_job(&fs, SyncMode::Update)).0.is_ok());
+
+    // 同じ宛先の 2 件は 1 回の転送にまとまる（1 件ずつ呼ぶと FS 往復が件数分になる）。
+    let copies: Vec<CallLog> = fs
+        .get_calls()
+        .into_iter()
+        .filter(|c| matches!(c, CallLog::CopyItems(_, _)))
+        .collect();
+    assert_eq!(
+        copies,
+        vec![CallLog::CopyItems(
+            vec![
+                PathBuf::from(r"C:\src\a.txt"),
+                PathBuf::from(r"C:\src\b.txt")
+            ],
+            PathBuf::from(r"C:\dst")
+        )]
+    );
+}
+
+#[test]
+fn sync_apply_job_reports_no_undo_info() {
+    // コピーと削除が混在するため 1 つの逆操作で表せない。Undo 基盤へ載せず、ミラーの削除は
+    // ごみ箱からの復元で戻す。中途半端な Undo 情報を載せると履歴の厳密逆順が壊れる。
+    let fs = mixed_tree();
+    let (result, undo) = run_job(&apply_job(&fs, SyncMode::Mirror));
+    assert!(result.is_ok());
+    assert!(undo.is_none());
+}
+
+#[test]
+fn sync_apply_job_sends_deletions_to_the_trash() {
+    // ミラーの削除は復元できる必要がある（受け入れ基準）。恒久削除経路へ落ちていないこと。
+    let fs = mixed_tree();
+    assert!(run_job(&apply_job(&fs, SyncMode::Mirror)).0.is_ok());
+    assert!(
+        !fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::DeleteItemsPermanently(_)))
+    );
+}
+
+#[test]
+fn sync_apply_job_propagates_cancellation() {
+    let fs = mixed_tree();
+    let token = AtomicBool::new(true);
+    let job = apply_job(&fs, SyncMode::Mirror);
+    assert!(matches!(
+        run_job_with_cancel(&job, &token).0,
+        Err(AppError::OperationCancelled)
+    ));
+}
+
+#[test]
+fn sync_apply_job_reports_progress_as_a_running_total() {
+    // 各 `copy_items` は自分の分を 0 から数える。そのまま流すと宛先が変わるたびに件数バーが
+    // 巻き戻るため、ジョブ全体の通し番号へ直していることを押さえる。
+    let fs = mixed_tree();
+    let job = apply_job(&fs, SyncMode::Mirror);
+    let seen: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    let record = |info: ProgressInfo| {
+        seen.lock()
+            .unwrap()
+            .push((info.total_items, info.processed_items));
+    };
+    let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let token = AtomicBool::new(false);
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        transfer_undo: std::cell::RefCell::new(None),
+    };
+    assert!(job.execute(&ctx).is_ok());
+    let seen = seen.lock().unwrap();
+    assert!(
+        !seen.is_empty(),
+        "進捗が 1 度も流れないとキャンセルできない"
+    );
+    // 分母はプラン全体（削除 1 + コピー 2）で固定。通し番号は単調増加。
+    assert!(seen.iter().all(|(total, _)| *total == 3));
+    assert!(seen.windows(2).all(|w| w[0].1 <= w[1].1));
+}
+
+#[test]
+fn sync_apply_job_is_not_submitted_when_nothing_differs() {
+    // 差分ゼロでジョブを起こすと、何も起きない進捗ダイアログだけが出る。
+    let manager = JobManager::new(Arc::new(
+        crate::tests::mocks::CapturingFileOperationNotifier::new(),
+    ));
+    let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+    assert!(
+        manager
+            .request_sync_apply(SyncPlan::default(), fs.clone(), fs, None)
+            .is_none()
+    );
+}
+
+/// 走査ジョブは他のファイル操作をブロックしない（読み取りのみ）。
+#[test]
+fn sync_scan_runs_on_the_concurrent_lane_and_apply_on_the_exclusive_one() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    assert_eq!(scan_job(&fs, &collected).lane(), JobLane::Concurrent);
+    assert_eq!(
+        SyncApplyJob {
+            plan: SyncPlan::default(),
+            source_fs: fs.clone(),
+            target_fs: fs.clone(),
+            hwnd: None,
+        }
+        .lane(),
+        JobLane::Exclusive
+    );
+}

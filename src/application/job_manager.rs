@@ -18,7 +18,8 @@ pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext,
     JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob,
-    SortJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    SortJob, SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer,
+    UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -61,6 +62,10 @@ pub mod file_op {
     pub const PREVIEW: usize = 20;
     // 一括リネームジョブ（#934, 親 #43）。プランの実行対象を 1 ジョブで順次 rename する。
     pub const BATCH_RENAME: usize = 21;
+    // フォルダー同期の走査ジョブ（#940。Concurrent レーン）。差分を集めるだけで何も変えない。
+    pub const SYNC_SCAN: usize = 22;
+    // フォルダー同期の実行ジョブ（#940）。走査で確定したプランを削除 → コピーの順に流す。
+    pub const SYNC_APPLY: usize = 23;
 }
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -838,6 +843,52 @@ impl JobManager {
             start,
             fs,
             collected,
+        })))
+    }
+
+    /// フォルダー同期の走査を Concurrent レーンに投入する（#940）。
+    ///
+    /// 左右の起点以下を再帰的に突き合わせ、差分を `collected`（UI スレッドと共有）へ積む。
+    /// 進捗ダイアログ・キャンセルは汎用の通知機構が扱う（`op_type=SYNC_SCAN`）。UI スレッドは
+    /// 完了時に `collected` を読み出してプレビューを出し、そこで選ばれたモードから
+    /// [`SyncPlan`](crate::application::folder_sync::SyncPlan) を組んで
+    /// [`request_sync_apply`](Self::request_sync_apply) へ渡す。
+    pub fn request_sync_scan(
+        &self,
+        source_root: crate::domain::virtual_path::VirtualPath,
+        target_root: crate::domain::virtual_path::VirtualPath,
+        source_fs: Arc<dyn FileSystem>,
+        target_fs: Arc<dyn FileSystem>,
+        collected: Arc<std::sync::Mutex<crate::application::folder_sync::SyncScan>>,
+    ) -> JobId {
+        self.submit(Box::new(SyncScanJob {
+            source_root,
+            target_root,
+            source_fs,
+            target_fs,
+            collected,
+        }))
+    }
+
+    /// フォルダー同期の実行を投入する（#940）。プレビューで承認されたプランをそのまま流す。
+    ///
+    /// 何も変えるものが無ければジョブを起こさず `None`。コピーと削除が混在するため Undo 情報は
+    /// 載らない（[`SyncApplyJob`] 参照）。
+    pub fn request_sync_apply(
+        &self,
+        plan: crate::application::folder_sync::SyncPlan,
+        source_fs: Arc<dyn FileSystem>,
+        target_fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+    ) -> Option<JobId> {
+        if plan.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(SyncApplyJob {
+            plan,
+            source_fs,
+            target_fs,
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 

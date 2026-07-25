@@ -20,6 +20,8 @@ impl FileOperationLogic {
             op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
             op::RESTORE_ITEMS => crate::fl!("op-restore-title"),
             op::APPLY_VIEW_PROPS => crate::fl!("progress-operation-apply-viewprops"),
+            op::SYNC_SCAN => crate::fl!("progress-operation-sync-scan"),
+            op::SYNC_APPLY => crate::fl!("progress-operation-sync-apply"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
     }

@@ -75,6 +75,31 @@ pub enum CallLog {
     WebUrl(PathBuf),
 }
 
+/// 本物の FS と同じく、処理した項目ごとに進捗を 1 回ずつ通知する。
+///
+/// 進捗を流さないと、進捗をジョブ全体の通し番号へ組み直しているか（#940）のような
+/// 「呼び出しの積み重ね方」をテストから確かめられない。件数のみで、バイト量は扱わない。
+fn report_item_progress(
+    progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+    paths: &[PathBuf],
+) {
+    let Some(progress) = progress else {
+        return;
+    };
+    for (index, path) in paths.iter().enumerate() {
+        progress(ProgressInfo {
+            total_items: paths.len(),
+            processed_items: index + 1,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+    }
+}
+
 /// In-memory writer that accumulates bytes and commits them to `MockFileSystem::write_data`
 /// on `flush()`.
 struct MockWriter {
@@ -479,6 +504,7 @@ impl WritableFileSystem for MockFileSystem {
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown("Mock error: delete_items".to_string()));
         }
+        report_item_progress(_progress, paths);
         // 捕捉非対応のモック（ごみ箱内パスを持たない）は空 Vec を返す（Undo 対象外）。
         Ok(Vec::new())
     }
@@ -554,6 +580,7 @@ impl WritableFileSystem for MockFileSystem {
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown("Mock error: copy_items".to_string()));
         }
+        report_item_progress(_progress, driver_srcs);
         // 実宛先を捕捉しないモックは空 Vec を返す（Undo 対象外）。
         Ok(Vec::new())
     }

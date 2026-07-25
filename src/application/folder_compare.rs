@@ -352,7 +352,9 @@ mod tests {
         let mut item = file("ReadMe.TXT", 10, 100);
         item.path = PathBuf::from(r"D:\dst\ReadMe.TXT");
         let other = index(std::slice::from_ref(&item));
-        let found = other.counterpart_of("readme.txt").expect("同名の相手が居る");
+        let found = other
+            .counterpart_of("readme.txt")
+            .expect("同名の相手が居る");
         assert_eq!(found.name, "ReadMe.TXT");
         assert_eq!(found.path, Path::new(r"D:\dst\ReadMe.TXT"));
         assert!(!found.is_dir);
