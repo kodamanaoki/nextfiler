@@ -831,6 +831,9 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         block_on_async(self.rename_async(target, new_name))?
     }
 
+    // `supports_permanent_delete` は既定の false のまま。OneDrive / SharePoint の
+    // `DELETE driveItem` は recycle bin 行きで復元可能なため、恒久削除としては使えない
+    // （恒久削除には `POST .../permanentDelete` が別途要る）。UI 側は通常削除へ倒す（#862）。
     fn delete_items(
         &self,
         paths: &[PathBuf],

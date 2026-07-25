@@ -139,6 +139,7 @@ fn test_handle_delete_paths_triggers_service() {
         &mut state,
         items.clone(),
         HWND(std::ptr::null_mut()),
+        false,
     );
 
     assert_eq!(state.ui.processing_tasks_count, 1);
@@ -153,6 +154,164 @@ fn test_handle_delete_paths_triggers_service() {
             .iter()
             .any(|c| matches!(c, nextfiler::tests::mocks::CallLog::DeleteItems(_)))
     );
+}
+
+/// 恒久削除（#862）は確認ダイアログへ permanent を伝え、`delete_items_permanently` を呼ぶ。
+#[test]
+fn test_handle_delete_paths_permanent_uses_permanent_delete() {
+    let (mut state, fs, dialog_service) = setup_window_state();
+    let items = vec![(
+        PathBuf::from("C:\\test\\file1.txt"),
+        "file1.txt".to_string(),
+    )];
+
+    dialog_service.push_delete_confirm_result(true);
+
+    FileOperationController::handle_delete_paths_direct(
+        &mut state,
+        items.clone(),
+        HWND(std::ptr::null_mut()),
+        true,
+    );
+
+    // 通常削除とは別文言の確認ダイアログが出ていること
+    assert_eq!(
+        *dialog_service.delete_confirm_permanent.lock().unwrap(),
+        Some(true)
+    );
+
+    // JobManager の非同期実行を待つ
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let calls = fs.get_calls();
+    assert!(
+        calls.iter().any(|c| matches!(
+            c,
+            nextfiler::tests::mocks::CallLog::DeleteItemsPermanently(_)
+        )),
+        "恒久削除は delete_items_permanently を呼ぶべき"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, nextfiler::tests::mocks::CallLog::DeleteItems(_))),
+        "恒久削除でごみ箱送りの delete_items を呼んではいけない"
+    );
+}
+
+/// 恒久削除を保証できない FS（OneDrive/SharePoint/Box/Dropbox のように削除がサーバー側の
+/// ごみ箱行き）では、Shift+Delete を通常削除へ倒す（#862）。「元に戻せません」と嘘をつかない。
+#[test]
+fn test_permanent_delete_falls_back_on_unsupported_fs() {
+    let (mut state, fs, dialog_service) = setup_window_state();
+    fs.set_permanent_delete_support(false);
+    let items = vec![(
+        PathBuf::from("C:\\test\\file1.txt"),
+        "file1.txt".to_string(),
+    )];
+
+    dialog_service.push_delete_confirm_result(true);
+
+    FileOperationController::handle_delete_paths_direct(
+        &mut state,
+        items,
+        HWND(std::ptr::null_mut()),
+        true,
+    );
+
+    // 確認ダイアログは通常削除の文言で出す。
+    assert_eq!(
+        *dialog_service.delete_confirm_permanent.lock().unwrap(),
+        Some(false)
+    );
+    // Undo 文脈も通常削除として登録される（ただし完了時に確定する `Delete` レコードは
+    // これらの FS ではごみ箱内パスを捕捉できず `trash_paths` 空＝Undo 不可になる）。
+    assert_eq!(state.ui.undo.pending.len(), 1);
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let calls = fs.get_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, nextfiler::tests::mocks::CallLog::DeleteItems(_))),
+        "非対応 FS では通常の delete_items を呼ぶ"
+    );
+    assert!(
+        !calls.iter().any(|c| matches!(
+            c,
+            nextfiler::tests::mocks::CallLog::DeleteItemsPermanently(_)
+        )),
+        "非対応 FS へ delete_items_permanently を投げてはいけない"
+    );
+}
+
+/// `..`（親フォルダー自身を指す）は削除対象から落とす。恒久削除ではごみ箱にも残らないため
+/// 特に致命的（#862 / 穴の出所は #935 と同じ `get_selected_items` のフォールバック）。
+#[test]
+fn test_delete_skips_parent_dir_entry() {
+    let (mut state, fs, dialog_service) = setup_window_state();
+    // `..` の FileItem は path が親フォルダー自身になる。
+    let items = vec![(PathBuf::from("C:\\test"), "..".to_string())];
+
+    dialog_service.push_delete_confirm_result(true);
+
+    FileOperationController::handle_delete_paths_direct(
+        &mut state,
+        items,
+        HWND(std::ptr::null_mut()),
+        true,
+    );
+
+    // 確認ダイアログすら出さず、ジョブも投入しない。
+    assert!(
+        dialog_service
+            .delete_confirm_permanent
+            .lock()
+            .unwrap()
+            .is_none(),
+        "`..` だけの選択では確認ダイアログを出さない"
+    );
+    assert_eq!(state.ui.processing_tasks_count, 0);
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(fs.get_calls().is_empty(), "`..` を FS へ渡してはいけない");
+}
+
+/// 恒久削除は復元できないため `ForwardDelete` 文脈を登録しない（＝Undo 対象外。#862）。
+#[test]
+fn test_permanent_delete_registers_no_undo_context() {
+    let (mut state, _fs, dialog_service) = setup_window_state();
+    let items = vec![(
+        PathBuf::from("C:\\test\\file1.txt"),
+        "file1.txt".to_string(),
+    )];
+
+    dialog_service.push_delete_confirm_result(true);
+    dialog_service.push_delete_confirm_result(true);
+
+    // まず通常削除では Undo 文脈が積まれることを確かめ、対比の基準とする。
+    FileOperationController::handle_delete_paths_direct(
+        &mut state,
+        items.clone(),
+        HWND(std::ptr::null_mut()),
+        false,
+    );
+    assert_eq!(state.ui.undo.pending.len(), 1);
+    state.ui.undo.pending.clear();
+
+    FileOperationController::handle_delete_paths_direct(
+        &mut state,
+        items,
+        HWND(std::ptr::null_mut()),
+        true,
+    );
+
+    assert!(
+        state.ui.undo.pending.is_empty(),
+        "恒久削除は Undo 文脈を登録しないべき"
+    );
+    assert!(state.ui.undo.undo_stack.is_empty());
 }
 
 #[test]

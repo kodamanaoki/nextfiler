@@ -612,3 +612,9 @@ async fn test_open_write_chunked_session_commit() {
 
     commit.assert_async().await;
 }
+
+/// Box の `DELETE /files|folders/{id}` は trash 行きのため、恒久削除は宣言しない（#862）。
+#[test]
+fn test_does_not_declare_permanent_delete() {
+    assert!(!BoxProvider::create().deletes_permanently());
+}

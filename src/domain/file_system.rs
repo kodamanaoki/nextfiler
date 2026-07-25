@@ -413,6 +413,54 @@ pub trait WritableFileSystem: Send + Sync {
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError>;
 
+    /// この FS が「ごみ箱を経由しない恒久削除」を保証できるか（#862）。
+    ///
+    /// **既定は `false`（保証できない）**。`true` を宣言してよいのは、
+    /// [`delete_items_permanently`](Self::delete_items_permanently) が確実に復元不能な削除に
+    /// なる FS だけ:
+    ///
+    /// - `LocalFileSystem`: `FOF_ALLOWUNDO` を外して削除する（override 済み）
+    /// - WebDAV / SFTP / FTP: プロトコルにごみ箱の概念が無く、削除は常に恒久
+    /// - Google Drive: `DELETE /files/{id}` は trash をバイパスして完全削除する
+    ///
+    /// 逆に、通常の削除がサーバー側のごみ箱送りになる FS は `false` のままにすること
+    /// （OneDrive / SharePoint の `DELETE driveItem` は recycle bin 行き、Box の
+    /// `DELETE /files|folders/{id}` と Dropbox の `files/delete_v2` は trash 行き）。
+    /// ここで嘘をつくと、UI が「元に戻せません」と断言し Undo 文脈も捨てる一方で実際には
+    /// 復元可能、というズレが生じる。呼び出し側（UI）はこの宣言が `false` の FS では
+    /// 恒久削除を要求せず、通常削除へ倒す。
+    fn supports_permanent_delete(&self) -> bool {
+        false
+    }
+
+    /// ごみ箱を経由しない恒久削除（#862）。引数の意味は
+    /// [`delete_items`](Self::delete_items) と同じ。
+    ///
+    /// 復元手段が残らないため [`TrashedItem`] は返さない。戻り値が `()` であること自体が
+    /// 「この削除は Undo 対象外」を表す。
+    ///
+    /// 既定実装は [`supports_permanent_delete`](Self::supports_permanent_delete) を宣言済みの
+    /// FS についてのみ `delete_items` へ委譲する（それらは通常の削除が元から恒久削除のため）。
+    /// 未宣言の FS では未対応エラーを返し、ごみ箱送りを恒久削除として通してしまうことを防ぐ。
+    /// `LocalFileSystem` は `FOF_ALLOWUNDO` を外すためこれを override する。
+    fn delete_items_permanently(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        if !self.supports_permanent_delete() {
+            return Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "File system does not support permanent delete",
+            )));
+        }
+        self.delete_items(paths, names, owner, progress_callback, cancellation_token)
+            .map(|_| ())
+    }
+
     /// batch copy
     ///
     /// `owner` はネイティブ操作（Win32 `IFileOperation` 等）へ渡す親ウィンドウハンドル。

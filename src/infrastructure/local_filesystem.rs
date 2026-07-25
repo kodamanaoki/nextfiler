@@ -175,6 +175,23 @@ impl WritableFileSystem for LocalFileSystem {
         delete_items_with_logging(paths, owner, progress_callback, cancellation_token)
     }
 
+    /// `FOF_ALLOWUNDO` を外して削除するため恒久削除を保証できる（#862）。
+    fn supports_permanent_delete(&self) -> bool {
+        true
+    }
+
+    fn delete_items_permanently(
+        &self,
+        paths: &[PathBuf],
+        // ローカル FS は paths から file_name() で実名を導けるため names は使わない（#467）
+        _names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        delete_items_permanently_with_logging(paths, owner, progress_callback, cancellation_token)
+    }
+
     fn copy_items(
         &self,
         srcs: &[PathBuf],
@@ -315,6 +332,28 @@ fn delete_items_with_logging(
         }
         Err(e) => {
             log::error!("LocalFileSystem::delete_items: Failed - {}", e);
+            Err(e)
+        }
+    }
+}
+
+fn delete_items_permanently_with_logging(
+    paths: &[PathBuf],
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
+    log::info!(
+        "LocalFileSystem::delete_items_permanently: paths={:?}",
+        paths
+    );
+    match crud::delete_items_permanently(paths, owner, progress_callback, cancellation_token) {
+        Ok(()) => {
+            log::info!("LocalFileSystem::delete_items_permanently: Success");
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("LocalFileSystem::delete_items_permanently: Failed - {}", e);
             Err(e)
         }
     }

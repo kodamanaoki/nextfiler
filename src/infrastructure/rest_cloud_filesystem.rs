@@ -96,6 +96,19 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         new_name: &'a str,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
+    /// [`delete_one`](Self::delete_one) がサーバー側のごみ箱を経由せず完全に削除するか（#862）。
+    ///
+    /// 既定は `false`（＝ごみ箱送りかもしれない）。`true` にできるのは Google Drive の
+    /// `DELETE /files/{id}`（trash をバイパスする）のみで、Box の `DELETE /files|folders/{id}`
+    /// と Dropbox の `files/delete_v2` はいずれも trash 行きのため既定のままにすること。
+    /// この宣言は [`WritableFileSystem::supports_permanent_delete`] としてそのまま UI へ伝わる。
+    ///
+    /// [`WritableFileSystem::supports_permanent_delete`]:
+    ///     crate::domain::file_system::WritableFileSystem::supports_permanent_delete
+    fn deletes_permanently(&self) -> bool {
+        false
+    }
+
     /// 単一アイテムを削除する。
     fn delete_one<'a>(
         &'a self,
@@ -442,6 +455,11 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             let http = self.http(&token);
             self.provider.rename(&http, target, new_name).await
         })?
+    }
+
+    /// 恒久削除の可否は provider の削除 API 次第（#862）。宣言は provider へ委譲する。
+    fn supports_permanent_delete(&self) -> bool {
+        self.provider.deletes_permanently()
     }
 
     fn delete_items(

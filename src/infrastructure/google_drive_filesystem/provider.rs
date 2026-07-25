@@ -238,6 +238,11 @@ impl CloudProvider for GoogleDriveProvider {
         Ok(())
     }
 
+    /// `DELETE /files/{id}` は trash を経由せず完全に削除する（#862）。
+    fn deletes_permanently(&self) -> bool {
+        true
+    }
+
     async fn delete_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,

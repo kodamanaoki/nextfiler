@@ -156,6 +156,11 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             .with_session_write(|s| self.pool.provider().rename(s, target, new_name))
     }
 
+    /// 接続型 FS（SFTP / FTP）はごみ箱を持たず、削除は常に恒久（#862）。
+    fn supports_permanent_delete(&self) -> bool {
+        true
+    }
+
     fn delete_items(
         &self,
         paths: &[PathBuf],

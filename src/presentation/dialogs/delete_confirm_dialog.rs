@@ -37,9 +37,19 @@ fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
     scale(ICON_X) + icon_size + scale(ICON_LABEL_GAP)
 }
 
-fn calc_label_y(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+/// ラベルの高さ（96 DPI 基準）。恒久削除（#862）は「元に戻せません」の警告を足すぶん
+/// 文が長く 1 行に収まらないため 2 行分確保する（STATIC は既定で折り返す）。
+fn label_height(permanent: bool) -> i32 {
+    if permanent {
+        LABEL_HEIGHT * 2
+    } else {
+        LABEL_HEIGHT
+    }
+}
+
+fn calc_label_y(icon_size: i32, permanent: bool, scale: &impl Fn(i32) -> i32) -> i32 {
     // アイコンとラベルを垂直センター揃え
-    scale(ICON_Y) + icon_size / 2 - scale(LABEL_HEIGHT) / 2
+    scale(ICON_Y) + icon_size / 2 - scale(label_height(permanent)) / 2
 }
 
 fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
@@ -81,6 +91,8 @@ pub struct DeleteConfirmDialog {
 struct DialogState {
     result: bool,
     items: Vec<String>,
+    /// ごみ箱を経由しない恒久削除か（#862）。警告文言とラベル高さを切り替える。
+    permanent: bool,
     h_font: HFONT,
     owned_font: Option<HFONT>, // DPI変更時に自前で生成したフォント（on_destroyで解放）
     icon_size: i32,
@@ -92,6 +104,7 @@ impl DialogState {
     unsafe fn create_controls(
         window: HWND,
         items: &[String],
+        permanent: bool,
         h_font: HFONT,
         dpi: u32,
     ) -> anyhow::Result<(i32, HWND)> {
@@ -101,18 +114,25 @@ impl DialogState {
         let (icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
 
         // ラベル（アイコンと垂直センター揃え）
-        let label_text = if items.len() == 1 {
-            crate::fl!("confirmation-delete-single", name = items[0].as_str())
-        } else {
-            crate::fl!("confirmation-delete-multiple", count = items.len())
+        let label_text = match (permanent, items.len() == 1) {
+            (false, true) => crate::fl!("confirmation-delete-single", name = items[0].as_str()),
+            (false, false) => crate::fl!("confirmation-delete-multiple", count = items.len()),
+            (true, true) => crate::fl!(
+                "confirmation-delete-permanent-single",
+                name = items[0].as_str()
+            ),
+            (true, false) => crate::fl!(
+                "confirmation-delete-permanent-multiple",
+                count = items.len()
+            ),
         };
         ControlBuilder::new(window, dpi)
             .text(&label_text)
             .rect_raw(
                 calc_label_x(icon_size, &scale),
-                calc_label_y(icon_size, &scale),
+                calc_label_y(icon_size, permanent, &scale),
                 calc_label_width(icon_size, &scale),
-                scale(LABEL_HEIGHT),
+                scale(label_height(permanent)),
             )
             .id(ID_LABEL)
             .build()?;
@@ -187,7 +207,7 @@ impl DialogState {
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
         let (items, h_font, dpi) = (self.items.clone(), self.h_font, self.dpi);
-        match unsafe { Self::create_controls(window, &items, h_font, dpi) } {
+        match unsafe { Self::create_controls(window, &items, self.permanent, h_font, dpi) } {
             Ok((icon_size, icon_hwnd)) => {
                 self.icon_size = icon_size;
                 self.icon_hwnd = icon_hwnd;
@@ -274,9 +294,9 @@ impl DialogHandler for DialogState {
                 let _ = MoveWindow(
                     label,
                     calc_label_x(new_icon_size, &scale),
-                    calc_label_y(new_icon_size, &scale),
+                    calc_label_y(new_icon_size, self.permanent, &scale),
                     calc_label_width(new_icon_size, &scale),
-                    scale(LABEL_HEIGHT),
+                    scale(label_height(self.permanent)),
                     true,
                 );
             }
@@ -346,7 +366,7 @@ impl DeleteConfirmDialog {
         Self { parent }
     }
 
-    pub fn show(&self, items: &[String], h_font: HFONT) -> bool {
+    pub fn show(&self, items: &[String], h_font: HFONT, permanent: bool) -> bool {
         let class_name = w!("NextFilerDeleteConfirmDialog");
 
         let dpi = unsafe {
@@ -360,6 +380,7 @@ impl DeleteConfirmDialog {
         let state = Rc::new(RefCell::new(DialogState {
             result: false,
             items: items.to_vec(),
+            permanent,
             h_font,
             owned_font: None,
             icon_size: 0,               // on_create で更新される
@@ -369,7 +390,11 @@ impl DeleteConfirmDialog {
 
         let state_ptr = Rc::into_raw(state.clone());
 
-        let title = crate::fl!("confirmation-title");
+        let title = if permanent {
+            crate::fl!("confirmation-title-delete-permanent")
+        } else {
+            crate::fl!("confirmation-title")
+        };
         let handle = DialogHelper::register_and_create_window(
             crate::presentation::dialogs::dialog_helper::WindowCreateParams {
                 parent: self.parent,

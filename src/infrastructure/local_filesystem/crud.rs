@@ -171,6 +171,58 @@ pub fn delete_items(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<crate::domain::file_system::TrashedItem>, AppError> {
+    let (src_keys, captured) = run_delete(
+        paths,
+        DeleteMode::Trash,
+        owner,
+        progress_callback,
+        cancellation_token,
+    )?;
+    Ok(build_trashed_items(src_keys, &captured))
+}
+
+/// ごみ箱を経由せず恒久削除する（#862）。`FOF_ALLOWUNDO` を外す点だけが
+/// [`delete_items`] との違い。復元手段が残らないため捕捉結果は返さない。
+pub fn delete_items_permanently(
+    paths: &[PathBuf],
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
+    run_delete(
+        paths,
+        DeleteMode::Permanent,
+        owner,
+        progress_callback,
+        cancellation_token,
+    )?;
+    Ok(())
+}
+
+/// 削除の可逆性。`IFileOperation` の `FOF_ALLOWUNDO` の有無に対応する。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeleteMode {
+    /// ごみ箱送り（可逆）。ProgressSink がごみ箱内パスを捕捉する。
+    Trash,
+    /// 恒久削除（非可逆）。ごみ箱内パスは生まれないため捕捉結果は空になる。
+    Permanent,
+}
+
+/// 削除前にスナップショットしたトップレベル項目の `(元パス, 照合キー)`。
+type DeleteSrcKeys = Vec<(PathBuf, String)>;
+
+/// ProgressSink が捕捉した `(元パス, ごみ箱内パス)`。恒久削除では常に空。
+type CapturedTrash = Vec<(PathBuf, PathBuf)>;
+
+/// 削除の実体。削除前のトップレベル項目の照合キー（スナップショット）と、
+/// ProgressSink が捕捉した `(元パス, ごみ箱内パス)` を返す。
+fn run_delete(
+    paths: &[PathBuf],
+    mode: DeleteMode,
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(DeleteSrcKeys, CapturedTrash), AppError> {
     use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
     use crate::infrastructure::local_filesystem::transfer::match_key;
     use std::cell::RefCell;
@@ -202,8 +254,13 @@ pub fn delete_items(
         if !owner_hwnd.0.is_null() {
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
+        let base_flags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+        let flags = match mode {
+            DeleteMode::Trash => base_flags | FOF_ALLOWUNDO,
+            DeleteMode::Permanent => base_flags,
+        };
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT)
+            .SetOperationFlags(flags)
             .map_err(|e| AppError::Io(e.into()))?;
 
         let cancel_ptr = cancellation_token.map(|t| t as *const _);
@@ -244,8 +301,8 @@ pub fn delete_items(
         }
     }
 
-    let captured = captured.borrow();
-    Ok(build_trashed_items(src_keys, &captured))
+    let captured = captured.borrow().clone();
+    Ok((src_keys, captured))
 }
 
 /// `src_keys`（削除前スナップショット）と `captured`（全 PostDeleteItem の元パス・ごみ箱内パス）

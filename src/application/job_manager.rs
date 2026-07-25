@@ -561,6 +561,28 @@ impl JobManager {
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
+        self.submit_delete(paths, names, fs, hwnd, false)
+    }
+
+    /// ごみ箱を経由しない恒久削除を投入する（#862）。Undo 対象外。
+    pub fn request_delete_items_permanently(
+        &self,
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+    ) -> Option<JobId> {
+        self.submit_delete(paths, names, fs, hwnd, true)
+    }
+
+    fn submit_delete(
+        &self,
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+        permanent: bool,
+    ) -> Option<JobId> {
         if paths.is_empty() {
             return None;
         }
@@ -569,6 +591,7 @@ impl JobManager {
             names,
             fs,
             hwnd: hwnd.map(|h| h.0),
+            permanent,
         })))
     }
 

@@ -130,6 +130,38 @@ fn test_request_delete_items() {
     assert!(completions[0].1.is_ok());
 }
 
+/// 恒久削除（#862）は `delete_items_permanently` を呼び、完了通知は通常削除と同じ
+/// `DELETE_ITEMS` で流す（進捗ダイアログの振り分けを分けないため）。
+#[test]
+fn test_request_delete_items_permanently() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let targets = vec![
+        PathBuf::from("C:\\test\\file1.txt"),
+        PathBuf::from("C:\\test\\file2.txt"),
+    ];
+    service.request_delete_items_permanently(targets.clone(), vec![], fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::DeleteItemsPermanently(p) => assert_eq!(p, &targets),
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::application::job_manager::file_op::DELETE_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
+}
+
 #[test]
 fn test_request_copy_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));

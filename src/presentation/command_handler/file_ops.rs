@@ -72,6 +72,11 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_EDIT_DELETE_PERMANENT {
+            FileOperationController::handle_delete_paths_permanently(state, window);
+            return Some(LRESULT(0));
+        }
+
         // ===== キーボード束縛（#878）で付与した list ファイル操作 =====
         if id_val == menu::IDM_FILE_NEW {
             FileOperationController::handle_create_file(state, active_idx);
