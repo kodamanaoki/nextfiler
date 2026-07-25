@@ -96,6 +96,13 @@ pub struct MockDialogService {
         Arc<Mutex<VecDeque<Option<crate::application::folder_compare::CompareCriteria>>>>,
     /// 直近のフォルダ比較ダイアログに渡された逆ペインのパス（比較相手の検証用）。
     pub compare_other_path: Arc<Mutex<Option<String>>>,
+    /// 同期プレビュー（#940）の戻り値。`None` を積むとキャンセル相当。
+    pub sync_preview_results:
+        Arc<Mutex<VecDeque<Option<crate::application::folder_sync::SyncPlan>>>>,
+    /// 直近の同期プレビューに渡された走査結果（差分の検証用）。
+    pub sync_preview_scan: Arc<Mutex<Option<crate::application::folder_sync::SyncScan>>>,
+    /// 直近の同期プレビューに渡された `(左, 右)` の表示パス（向きの検証用）。
+    pub sync_preview_paths: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl MockDialogService {
@@ -113,6 +120,9 @@ impl MockDialogService {
             batch_rename_items: Arc::new(Mutex::new(Vec::new())),
             compare_results: Arc::new(Mutex::new(VecDeque::new())),
             compare_other_path: Arc::new(Mutex::new(None)),
+            sync_preview_results: Arc::new(Mutex::new(VecDeque::new())),
+            sync_preview_scan: Arc::new(Mutex::new(None)),
+            sync_preview_paths: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -243,6 +253,25 @@ impl DialogService for MockDialogService {
     ) -> Option<crate::application::folder_compare::CompareCriteria> {
         *self.compare_other_path.lock().unwrap() = Some(other_path.to_string());
         self.compare_results.lock().unwrap().pop_front().flatten()
+    }
+
+    fn show_sync_preview_dialog(
+        &self,
+        _parent: HWND,
+        scan: crate::application::folder_sync::SyncScan,
+        source_path: &str,
+        target_path: &str,
+        _initial: crate::application::folder_sync::SyncMode,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::folder_sync::SyncPlan> {
+        *self.sync_preview_scan.lock().unwrap() = Some(scan);
+        *self.sync_preview_paths.lock().unwrap() =
+            Some((source_path.to_string(), target_path.to_string()));
+        self.sync_preview_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
     }
 
     fn show_delete_confirm_dialog(
