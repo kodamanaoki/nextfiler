@@ -199,6 +199,10 @@ pub trait ListViewOperation {
     /// 借用になるため、roles 登録に必要な安定 ID は引数で渡す。object-safe にするため
     /// `&mut dyn FnMut` を取る。既定 no-op。
     fn for_each_item(&self, _f: &mut dyn FnMut(usize, usize, &FileItem)) {}
+    /// 即時フィルタ（#642）を無視して全アイテムを走査する（#861 フォルダ比較）。比較の相手側は
+    /// 「表示中の行」ではなく「フォルダーに実在する項目」でなければならないため、`for_each_item`
+    /// とは別の入口にしてある。既定 no-op。
+    fn for_each_unfiltered_item(&self, _f: &mut dyn FnMut(&FileItem)) {}
     /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
     /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
     fn set_filter(&self, _query: Option<&str>) {}

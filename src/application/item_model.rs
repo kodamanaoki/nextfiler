@@ -169,6 +169,22 @@ pub trait ItemModel {
         None
     }
 
+    /// 即時フィルタ（#642）を無視して全アイテムを走査する（#861 フォルダ比較）。
+    ///
+    /// 「今表示されている行」ではなく「そのフォルダーに実在する項目」を必要とする消費側の
+    /// ための入口。比較の相手側をフィルタ後の一覧で見ると、隠れているだけの項目が「相手側に
+    /// 無い」と判定され、そのまま差分コピーへ進んでしまう。
+    ///
+    /// 既定はフィルタ非対応（ツリー・テストスタブ）につき可視分の走査と同じ。フラットモデル
+    /// だけがフィルタ前の表示順（`order`）を直接辿る。
+    fn for_each_unfiltered(&self, f: &mut dyn FnMut(&FileItem)) {
+        for index in 0..self.count() {
+            if let Some(item) = self.item_at(index) {
+                f(item);
+            }
+        }
+    }
+
     /// 現在のソートロール。
     fn sort_role(&self) -> SortRole;
 
@@ -826,6 +842,13 @@ impl ItemModel for FileItemModel {
         self.items.get(src_idx)
     }
 
+    fn for_each_unfiltered(&self, f: &mut dyn FnMut(&FileItem)) {
+        // `view`（フィルタ後）ではなく `order`（生存中の全項目）を辿る（#861）。
+        for &src_idx in &self.order {
+            f(&self.items[src_idx]);
+        }
+    }
+
     fn stable_id(&self, index: usize) -> Option<usize> {
         // フラットモデルの安定 ID は source index（アリーナ ID）。差分で表示 index がずれても不変。
         self.source_index(index)
@@ -1044,6 +1067,22 @@ mod tests {
         assert!(roles.expandable);
         assert_eq!(roles.level, 0);
         assert!(!roles.expanded);
+    }
+
+    #[test]
+    fn for_each_unfiltered_yields_rows_hidden_by_the_filter() {
+        // #861: フォルダ比較の相手側は「表示中の行」ではなく実在する項目でなければならない。
+        // フィルタ後の一覧で見ると、隠れているだけの項目が「相手側に無い」と誤判定される。
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("b.jpg", FileType::File, 0, 0),
+        ]);
+        model.set_filter(Some("*.jpg"));
+        // 可視分は絞り込まれている。
+        assert_eq!(model.count(), 1);
+        let mut seen = Vec::new();
+        model.for_each_unfiltered(&mut |it| seen.push(it.name.clone()));
+        assert_eq!(seen, vec!["a.txt", "b.jpg"]);
     }
 
     #[test]

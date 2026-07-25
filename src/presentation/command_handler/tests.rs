@@ -142,9 +142,22 @@ impl TestSetup {
     /// `WindowState::new` の時点では本物の `ViewFactory` が null 親ウィンドウで ListView を
     /// 生成できないため、比較対象の一覧を持つビューはテスト側で明示的に用意する。
     fn attach_list_views(&mut self, active: Vec<FileItem>, other: Vec<FileItem>) {
-        for (index, items) in [(0usize, active), (1usize, other)] {
+        self.attach_list_views_filtered(active, other, None);
+    }
+
+    /// [`attach_list_views`](Self::attach_list_views) に加え、逆ペインへ即時フィルタ（#642）を
+    /// 適用する。フォルダ比較の相手側が絞り込まれていても実在項目で比較されることの検証用。
+    fn attach_list_views_filtered(
+        &mut self,
+        active: Vec<FileItem>,
+        other: Vec<FileItem>,
+        other_filter: Option<&str>,
+    ) {
+        for (index, items, filter) in [(0usize, active, None), (1usize, other, other_filter)] {
             let view = crate::tests::mocks::MockListView::new();
-            view.set_model(Box::new(FileItemModel::new(items)));
+            let mut model = FileItemModel::new(items);
+            model.set_filter(filter);
+            view.set_model(Box::new(model));
             self.state.ui.pane_manager.panes[index]
                 .active_tab_mut()
                 .list_view = Some(Box::new(view));
@@ -563,6 +576,32 @@ fn compare_mark_checks_items_missing_or_newer_than_the_other_pane() {
     );
     // 逆ペイン側のマークは触らない。
     assert!(!is_checked(&setup, 1, 1));
+}
+
+#[test]
+fn compare_mark_sees_rows_hidden_by_the_other_panes_filter() {
+    // 逆ペインで絞り込み中でも、比較の相手は「実在する項目」。隠れているだけの same.txt を
+    // 「逆ペインに無い」とマークすると、そのまま差分コピーへ進んで上書き事故になる。
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views_filtered(
+        vec![parent_dir_item(), compare_item("same.txt", 10, 100)],
+        vec![
+            parent_dir_item(),
+            compare_item("same.txt", 10, 100),
+            compare_item("photo.jpg", 10, 100),
+        ],
+        Some("*.jpg"),
+    );
+    dialogs.push_compare_result(Some(CompareCriteria::default()));
+    let window = HWND(std::ptr::null_mut());
+
+    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    assert!(
+        !is_checked(&setup, 0, 1),
+        "逆ペインのフィルタで隠れているだけの同名項目を欠落扱いにしてはならない"
+    );
 }
 
 #[test]

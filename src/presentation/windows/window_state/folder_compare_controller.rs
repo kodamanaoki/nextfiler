@@ -36,8 +36,8 @@ impl FolderCompareController {
         let active_index = state.ui.pane_manager.active_pane_index;
         let other_index = if active_index == 0 { 1 } else { 0 };
 
-        // 逆ペインの一覧を索引へ畳む。`for_each_item` は複製を作らずモデル上の参照を渡すため、
-        // 大きなフォルダーでも `FileItem` の全件クローンは起きない。
+        // 逆ペインの一覧を索引へ畳む。走査はモデル上の参照を渡すため、大きなフォルダーでも
+        // `FileItem` の全件クローンは起きない。
         let other_pane = &state.ui.pane_manager.panes[other_index];
         let Some(other_view) = &other_pane.active_tab().list_view else {
             return;
@@ -51,7 +51,11 @@ impl FolderCompareController {
             other_pane.get_current_fs().case_sensitivity(),
         );
         let mut index = FolderIndex::new(case);
-        other_view.for_each_item(&mut |_, _, item| index.add(item));
+        // 相手側は**フィルタを無視した全項目**で索引する。逆ペインで `*.jpg` を絞り込んだまま
+        // 比較すると、隠れているだけの `a.txt` が索引に無く「逆ペインに無い」と誤マークされ、
+        // そのまま差分コピーへ進んでしまうため（自ペイン側は逆に、見えている行だけをマークする
+        // ＝操作対象が画面から読み取れる状態を保つ）。
+        other_view.for_each_unfiltered_item(&mut |item| index.add(item));
         let other_path = other_pane.get_current_path().address_bar_path();
 
         let initial = state.ui.ui_components.compare_criteria.unwrap_or_default();

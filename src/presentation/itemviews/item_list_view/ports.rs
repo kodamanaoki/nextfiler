@@ -165,6 +165,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         self.for_each_item(f);
     }
+    fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {
+        self.for_each_unfiltered_item(f);
+    }
     fn set_filter(&self, query: Option<&str>) {
         self.set_filter(query);
     }

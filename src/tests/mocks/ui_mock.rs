@@ -18,8 +18,11 @@ pub struct MockListView {
     pub handle: HWND,
     pub items: Arc<Mutex<Vec<String>>>,
     /// `set_model` で取り込んだ表示順の `FileItem`（#625 単一ソース化で `item_at`/`for_each_item`
-    /// を提供するため保持する）。
+    /// を提供するため保持する）。即時フィルタ有効時は**可視分のみ**（本物のビューと同じ）。
     pub model_items: Arc<Mutex<Vec<FileItem>>>,
+    /// `set_model` で取り込んだフィルタ非適用の全 `FileItem`（#861）。フォルダ比較の相手側は
+    /// 隠れている項目も含めて索引する必要があるため、可視分とは別に保持する。
+    pub unfiltered_items: Arc<Mutex<Vec<FileItem>>>,
     pub calls: Arc<Mutex<Vec<String>>>,
     pub item_count: Arc<Mutex<i32>>,
     pub selected_index: Arc<Mutex<Option<i32>>>,
@@ -33,6 +36,7 @@ impl MockListView {
             handle: HWND(null_mut()),
             items: Arc::new(Mutex::new(Vec::new())),
             model_items: Arc::new(Mutex::new(Vec::new())),
+            unfiltered_items: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             item_count: Arc::new(Mutex::new(0)),
             selected_index: Arc::new(Mutex::new(None)),
@@ -95,6 +99,10 @@ impl ListViewOperation for MockListView {
                 model_items.push(item.clone());
             }
         }
+        // フィルタ非適用の全項目も別に控える（#861 フォルダ比較の相手側用）。
+        let mut unfiltered = self.unfiltered_items.lock().unwrap();
+        unfiltered.clear();
+        model.for_each_unfiltered(&mut |item| unfiltered.push(item.clone()));
         *self.item_count.lock().unwrap() = model.count() as i32;
         *self.selected_index.lock().unwrap() = None;
         self.checked_indices.lock().unwrap().clear();
@@ -106,6 +114,13 @@ impl ListViewOperation for MockListView {
         // モックは安定 ID を表示 index 恒等として渡す（実モデルの source index 相当）。
         for (i, item) in self.model_items.lock().unwrap().iter().enumerate() {
             f(i, i, item);
+        }
+    }
+    fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {
+        // 可視分（`model_items`）ではなく `set_model` 時に控えた全項目を返す。フィルタ済みの
+        // モデルを渡したテストで、両者の食い違いがそのまま観測できる。
+        for item in self.unfiltered_items.lock().unwrap().iter() {
+            f(item);
         }
     }
     fn apply_resolved_icon(&self, index: usize, icon: i32) {
