@@ -407,7 +407,7 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 | `GoogleDrive` | `Google Drive/Folder1`（パンくず名） |
 | `Box` | `Box/Folder1`（パンくず名） |
 | `Sftp` / `Ftp` / `WebDav` | `sftp://alice@example.com:22/home/alice`（`path` はデコード済みなのでそのまま。ユーザーが空なら `user@` を省く） |
-| `Search` | 正規 URL と同じ `search://...`。アドレスバーで Enter すると `from_string()` が同じ検索を復元する |
+| `Search` | 正規 URL と同じ `search://...`。アドレスバーで Enter すると `from_string()` が同じ検索を復元する（例外: base 自身がクエリを持つ共有リンク等では base のクエリと検索語を失う。上記の警告と #1026） |
 
 ```
 正規形:        https://contoso.sharepoint.com/Shared%20Documents/Reports
