@@ -392,6 +392,24 @@ mod tests {
         }
     }
 
+    /// `IDM_*` がマクロの外で定義されていないこと（#1015）。
+    ///
+    /// マクロの外に `pub const IDM_FOO: usize = 126;` と書くと [`ALL_MENU_IDS`] に載らず、
+    /// 上の重複検査をすり抜けたまま既存 id と衝突しうる（まさに #862 の再現）。定義箇所は
+    /// 本ファイルに閉じているため、自身のソースを読んで直接見張る。
+    #[test]
+    fn no_menu_ids_are_defined_outside_the_macro() {
+        // `define_menu_ids!` の展開テンプレート行は `pub const $name:` なのでここには掛からない。
+        let strays: Vec<&str> = include_str!("menu.rs")
+            .lines()
+            .filter(|l| l.trim_start().starts_with("pub const IDM_"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "IDM_* は define_menu_ids! の中で定義すること（マクロ外の定義は重複検査に載らない）: {strays:?}"
+        );
+    }
+
     /// 一覧が空でない（マクロの展開が壊れていない）ことの番人。上の 2 テストは
     /// [`ALL_MENU_IDS`] が空でも通ってしまうため。
     #[test]
