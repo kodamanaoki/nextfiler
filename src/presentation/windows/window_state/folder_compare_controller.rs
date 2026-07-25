@@ -8,7 +8,7 @@
 //! 「どのペインを比較相手にするか」「ダイアログをどう挟むか」だけを担う。
 
 use super::{StatusUiController, WindowState};
-use crate::application::folder_compare::FolderIndex;
+use crate::application::folder_compare::{FolderIndex, compare_case};
 use crate::domain::file_system::FileType;
 use windows::Win32::Foundation::HWND;
 
@@ -42,7 +42,15 @@ impl FolderCompareController {
         let Some(other_view) = &other_pane.active_tab().list_view else {
             return;
         };
-        let mut index = FolderIndex::default();
+        // 名前照合の大小区別は両ペインの FS 能力から決める（#970 の規約に従い、判定側で
+        // 独自に小文字化しない）。ペインごとに別の FS を開いていることがあるため両方見る。
+        let case = compare_case(
+            state.ui.pane_manager.panes[active_index]
+                .get_current_fs()
+                .case_sensitivity(),
+            other_pane.get_current_fs().case_sensitivity(),
+        );
+        let mut index = FolderIndex::new(case);
         other_view.for_each_item(&mut |_, _, item| index.add(item));
         let other_path = other_pane.get_current_path().address_bar_path();
 

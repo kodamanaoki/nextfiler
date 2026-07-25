@@ -9,8 +9,9 @@
 //! 判定の対象外（`..`）を弾くのは呼び出し側の責務。[`FolderIndex`] は `..` を索引に入れないため、
 //! `..` をそのまま [`FolderIndex::diff_of`] へ渡すと `missing` になる。
 
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::{CaseSensitivity, FileItem, FileType};
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 /// 更新日時の比較で「同時刻」とみなす許容差。
@@ -73,16 +74,44 @@ struct Facts {
     modified: Option<SystemTime>,
 }
 
+/// 比較する 2 つのフォルダーの FS 能力から、名前照合に使う大小区別を決める。
+///
+/// どちらか一方でも区別するなら区別する側へ倒す。区別する FS（`sftp://` / `ftp://` /
+/// `webdav://`）では `README` と `readme` が別ファイルとして共存でき、小文字化して索引を
+/// 作ると片方が上書きで消えて残りが「欠落」に見えてしまうため。
+pub fn compare_case(a: CaseSensitivity, b: CaseSensitivity) -> CaseSensitivity {
+    if a == CaseSensitivity::Sensitive || b == CaseSensitivity::Sensitive {
+        CaseSensitivity::Sensitive
+    } else {
+        CaseSensitivity::Insensitive
+    }
+}
+
 /// 逆ペイン側の一覧を「名前 → 属性」に畳んだ索引。
 ///
-/// 名前は小文字化して引く。Windows のローカル FS もクラウドの多くも大文字小文字を区別せず、
-/// `Readme.txt` と `readme.txt` を別物として扱うと同じファイルが「欠落」に見えてしまうため。
-#[derive(Default)]
+/// 名前の正規化は [`CaseSensitivity::key`] に委ねる（#970）。判定側が独自に小文字化すると
+/// FS の実態とずれるため、大小の扱いはこの型に集約するのがプロジェクトの規約。索引を作る側と
+/// 引く側が同じ `case` を通ることでキーが食い違わない。
 pub struct FolderIndex {
+    case: CaseSensitivity,
     by_name: HashMap<String, Facts>,
 }
 
 impl FolderIndex {
+    /// 名前照合の大小区別を決めて空の索引を作る。`case` は [`compare_case`] で両ペインの
+    /// FS 能力から求める。
+    pub fn new(case: CaseSensitivity) -> Self {
+        Self {
+            case,
+            by_name: HashMap::new(),
+        }
+    }
+
+    /// 表示名を照合キーへ正規化する。索引を作る側と引く側で必ず同じ変換を通す。
+    fn key_of(&self, name: &str) -> String {
+        self.case.key(Path::new(name))
+    }
+
     /// 逆ペインの 1 項目を索引へ加える。`..` は比較対象ではないので取り込まない。
     ///
     /// ビュー側の走査（`for_each_item`）が押し込む形なのでイテレータではなく 1 件ずつ受ける。
@@ -91,7 +120,7 @@ impl FolderIndex {
             return;
         }
         self.by_name.insert(
-            item.name.to_lowercase(),
+            self.key_of(&item.name),
             Facts {
                 is_dir: item.file_type.is_dir(),
                 size: item.size,
@@ -107,7 +136,7 @@ impl FolderIndex {
     /// ため。ディレクトリ同士は存在の有無だけを見る（サイズは常に 0、更新日時は直下エントリの
     /// 増減で動くだけで、中身が新しいことを意味しない）。
     pub fn diff_of(&self, item: &FileItem) -> ItemDiff {
-        let Some(other) = self.by_name.get(&item.name.to_lowercase()) else {
+        let Some(other) = self.by_name.get(&self.key_of(&item.name)) else {
             return ItemDiff {
                 missing: true,
                 ..ItemDiff::default()
@@ -171,8 +200,13 @@ mod tests {
         )
     }
 
+    /// 既定は大小非区別（Windows ローカル相当）。
     fn index(items: &[FileItem]) -> FolderIndex {
-        let mut index = FolderIndex::default();
+        index_with(CaseSensitivity::Insensitive, items)
+    }
+
+    fn index_with(case: CaseSensitivity, items: &[FileItem]) -> FolderIndex {
+        let mut index = FolderIndex::new(case);
         for item in items {
             index.add(item);
         }
@@ -200,13 +234,36 @@ mod tests {
     }
 
     #[test]
-    fn name_matching_ignores_case() {
+    fn name_matching_ignores_case_on_insensitive_filesystems() {
         // 大小違いを別物と扱うと同じファイルが「欠落」に見えてしまう。
         let other = index(&[file("ReadMe.TXT", 10, 100)]);
         assert_eq!(
             other.diff_of(&file("readme.txt", 10, 100)),
             ItemDiff::default()
         );
+    }
+
+    #[test]
+    fn name_matching_respects_case_on_sensitive_filesystems() {
+        // sftp:// 等では README と readme が別ファイルとして共存する。小文字化すると索引で
+        // 片方が上書きされ、残った方も誤った相手と突き合わされる。
+        let other = index_with(
+            CaseSensitivity::Sensitive,
+            &[file("README", 10, 100), file("readme", 999, 100)],
+        );
+        assert_eq!(other.diff_of(&file("README", 10, 100)), ItemDiff::default());
+        assert!(other.diff_of(&file("readme", 10, 100)).size_differs);
+        // 逆側に無い大小違いは欠落として見える。
+        assert!(other.diff_of(&file("ReadMe", 10, 100)).missing);
+    }
+
+    #[test]
+    fn compare_case_falls_back_to_sensitive_when_either_side_is() {
+        use CaseSensitivity::{Insensitive, Sensitive};
+        assert_eq!(compare_case(Insensitive, Insensitive), Insensitive);
+        assert_eq!(compare_case(Sensitive, Insensitive), Sensitive);
+        assert_eq!(compare_case(Insensitive, Sensitive), Sensitive);
+        assert_eq!(compare_case(Sensitive, Sensitive), Sensitive);
     }
 
     #[test]

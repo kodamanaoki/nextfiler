@@ -822,7 +822,7 @@ mod tests {
     }
 
     fn folder_index(items: &[FileItem]) -> FolderIndex {
-        let mut index = FolderIndex::default();
+        let mut index = FolderIndex::new(crate::domain::file_system::CaseSensitivity::Insensitive);
         for item in items {
             index.add(item);
         }
