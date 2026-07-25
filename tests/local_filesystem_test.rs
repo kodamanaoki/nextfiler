@@ -60,6 +60,30 @@ fn test_local_fs_basic_ops() {
     uninit_com();
 }
 
+/// 完全削除（#862）はごみ箱を経由せずファイル・フォルダーを消す。
+#[test]
+fn test_local_fs_delete_items_permanently() {
+    init_com();
+    let dir = tempdir().unwrap();
+    let root_path = dir.path().to_path_buf();
+    let fs = LocalFileSystem::new();
+
+    let file_path = root_path.join("permanent.txt");
+    fs::write(&file_path, "bye").unwrap();
+
+    let subdir = root_path.join("permanent_dir");
+    fs::create_dir(&subdir).unwrap();
+    let child = subdir.join("child.txt");
+    fs::write(&child, "bye").unwrap();
+
+    fs.delete_items_permanently(&[file_path.clone(), subdir.clone()], None, None, None, None)
+        .expect("Failed to permanently delete");
+
+    assert!(!file_path.exists());
+    assert!(!subdir.exists());
+    uninit_com();
+}
+
 #[test]
 fn test_local_fs_rename_and_move() {
     init_com();

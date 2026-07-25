@@ -133,11 +133,12 @@ mode = "system"
 # "K"           = "new_folder"        # 例: 既定どおり（明示しても可）
 # "F2"          = "rename"            # 既定（R と F2 の 2 キー）
 # "Delete"      = "delete"            # 既定（D と Delete の 2 キー）
+# "Shift+Delete" = "delete_permanent" # 既定（Shift+D と Shift+Delete の 2 キー・完全削除）
 # "Backspace"   = ""                  # （※ Backspace は予約のため実際には無効）
 #
 # 使えるコマンド名の一覧（値に指定できる名前）:
 #   フォーカス非依存:
-#     new_folder new_file execute duplicate delete copy move rename
+#     new_folder new_file execute duplicate delete delete_permanent copy move rename
 #     toggle_registered_folder pin_folder undo redo copy_path copy_name
 #     pane_sync_to_other pane_sync_from_other
 #     view_single_pane view_dual_pane view_tree omnibar_edit

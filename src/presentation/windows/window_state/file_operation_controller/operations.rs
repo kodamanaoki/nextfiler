@@ -157,12 +157,16 @@ impl FileOperationController {
 
     /// delete を投入し、Undo 基盤（#563）へ `ForwardDelete` 文脈を登録する。完了通知の
     /// ごみ箱内パス（`TransferUndoInfo`）と突き合わせて、捕捉できた削除のみ可逆 Delete を記録する。
+    ///
+    /// `permanent` が true の恒久削除（#862）はごみ箱内パスが生まれず復元できないため、
+    /// `ForwardDelete` 文脈を登録せず Undo 履歴にも積まない。
     pub(super) fn submit_delete(
         state: &mut WindowState,
         paths: Vec<PathBuf>,
         names: Vec<String>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
+        permanent: bool,
     ) {
         let label = state.ui.current_op_label.take();
         let pending = crate::presentation::windows::window_state::undo_controller::PendingDelete {
@@ -170,16 +174,21 @@ impl FileOperationController {
             paths: paths.clone(),
             names: names.clone(),
         };
-        let job_id =
-            state.services.job_manager.as_ref().and_then(|jm| {
+        let job_id = state.services.job_manager.as_ref().and_then(|jm| {
+            if permanent {
+                jm.request_delete_items_permanently(paths, names, active_fs, Some(window.into()))
+            } else {
                 jm.request_delete_items(paths, names, active_fs, Some(window.into()))
-            });
+            }
+        });
         if let Some(id) = job_id {
             state.ui.processing_tasks_count += 1;
             if let Some(label) = label {
                 state.ui.pending_op_labels.insert(id, label);
             }
-            UndoController::register_forward_delete(state, id, pending);
+            if !permanent {
+                UndoController::register_forward_delete(state, id, pending);
+            }
             StatusUiController::update_status_bar(state);
             Self::refresh_active_dialog_label(state);
         }
@@ -295,18 +304,25 @@ impl FileOperationController {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        Self::handle_delete_paths_direct(state, vec![(path, name)], window);
+        Self::handle_delete_paths_direct(state, vec![(path, name)], window, false);
     }
 
     pub fn handle_delete_paths(state: &mut WindowState, window: HWND) {
         let items = Self::get_selected_items(state);
-        Self::handle_delete_paths_direct(state, items, window);
+        Self::handle_delete_paths_direct(state, items, window, false);
+    }
+
+    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。
+    pub fn handle_delete_paths_permanently(state: &mut WindowState, window: HWND) {
+        let items = Self::get_selected_items(state);
+        Self::handle_delete_paths_direct(state, items, window, true);
     }
 
     pub fn handle_delete_paths_direct(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
         window: HWND,
+        permanent: bool,
     ) {
         if items.is_empty() {
             LayoutController::restore_focus(state);
@@ -320,16 +336,22 @@ impl FileOperationController {
 
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
-        if !dialog_service.show_delete_confirm_dialog(window, &names, h_font) {
+        // 恒久削除は取り消せないため、通常削除とは文言の異なる確認ダイアログを出す（#862）。
+        if !dialog_service.show_delete_confirm_dialog(window, &names, h_font, permanent) {
             LayoutController::restore_focus(state);
             return;
         }
 
         let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
-        state.ui.current_op_label = Some(crate::fl!("progress-operation-delete"));
+        state.ui.current_op_label = Some(if permanent {
+            crate::fl!("progress-operation-delete-permanent")
+        } else {
+            crate::fl!("progress-operation-delete")
+        });
         // Delete の Undo（#563）。完了時にごみ箱内パスの捕捉結果と突き合わせて Delete レコードを
         // 確定するため、投入時は元 paths/names を `ForwardDelete` 文脈として登録する。
-        Self::submit_delete(state, paths, names, active_fs, window);
+        // 恒久削除（#862）は復元できないため `submit_delete` 側で登録しない。
+        Self::submit_delete(state, paths, names, active_fs, window, permanent);
         LayoutController::restore_focus(state);
     }
 
@@ -1580,7 +1602,7 @@ impl FileOperationController {
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         state.ui.current_op_label = Some(crate::fl!("progress-operation-move"));
-        Self::submit_delete(state, paths, names, src_fs, window);
+        Self::submit_delete(state, paths, names, src_fs, window, false);
     }
 
     /// `AppMessage::VirtualMoveDelete`（非同期転送完了からの元削除要求）のハンドラ。

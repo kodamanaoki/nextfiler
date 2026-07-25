@@ -185,6 +185,7 @@ mod tests {
             _parent: HWND,
             _items: &[String],
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _permanent: bool,
         ) -> bool {
             false
         }

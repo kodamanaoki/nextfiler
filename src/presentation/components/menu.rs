@@ -4,7 +4,7 @@
 //!
 //! - `IDM_*` は必ず `define_menu_ids!` の中で定義する。マクロが定数と全 id 一覧
 //!   [`ALL_MENU_IDS`] を同じ入力から生成するため、一覧への載せ忘れが起きない。
-//! - **新しい id は `ALL_MENU_IDS` の最大値 + 1**（2026-07-25 時点の使用済み最大は 197）。
+//! - **新しい id は `ALL_MENU_IDS` の最大値 + 1**（2026-07-25 時点の使用済み最大は 198）。
 //!   欠番（同時点で 102-103 / 105-110 / 117-120 / 127 / 153-154）は過去の削除跡で、
 //!   意味の近い並びに寄せたいときは埋めても構わない。どちらにせよ重複は
 //!   `menu_ids_are_unique` テストが落とす。
@@ -62,6 +62,8 @@ define_menu_ids! {
     IDM_EDIT_COPY = 121;
     IDM_EDIT_MOVE = 122;
     IDM_EDIT_DELETE = 123;
+    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。Undo 対象外。
+    IDM_EDIT_DELETE_PERMANENT = 198;
     IDM_EDIT_RENAME = 124;
     IDM_EDIT_SELECT_ALL = 125;
     IDM_EDIT_UNDO = 129;
@@ -283,6 +285,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_EDIT_COPY),
             MenuNode::Item(IDM_EDIT_MOVE),
             MenuNode::Item(IDM_EDIT_DELETE),
+            MenuNode::Item(IDM_EDIT_DELETE_PERMANENT),
             MenuNode::Item(IDM_EDIT_RENAME),
             MenuNode::Item(IDM_BATCH_RENAME),
             MenuNode::Separator,

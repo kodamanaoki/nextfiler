@@ -123,7 +123,7 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 
 ## 前向き操作の配線（履歴への記録）
 
-投入時に文脈を `pending` 登録し、完了通知で確定する。3 つの経路がある。
+投入時に文脈を `pending` 登録し、完了通知で確定する。以下の経路がある。
 
 | 経路 | 投入側 | pending 文脈 | 完了時の確定 |
 | --- | --- | --- | --- |
@@ -131,7 +131,14 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | 属性/タイムスタンプ一括変更 | `with_job_manager_history` → `register_pending` | `ForwardBulkChange(record)` | `build_bulk_change_record` で**実際に適用できた分だけ**に絞って確定（成否を問わない, #939） |
 | copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
+| 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 履歴に積まない（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
+
+完全削除（`Shift+Delete` / `Shift+D`, #862）は `WritableFileSystem::delete_items_permanently`
+（ローカル FS は `FOF_ALLOWUNDO` を外す）で実行し、ごみ箱内パスが生まれない。`DeleteJob` は
+`TransferUndoInfo` を書かず、`submit_delete` も `ForwardDelete` を登録しないため、履歴には
+`Delete` レコードも `Opaque` も積まれない（`DELETE_ITEMS` は `is_recordable_mutation` の
+対象外）。取り消せない操作は履歴に見せないという方針。
 
 完了通知は `FileOperationController::handle_*`（`file_operation_controller.rs`）が受け、
 `UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。

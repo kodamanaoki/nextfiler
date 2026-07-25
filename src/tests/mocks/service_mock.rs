@@ -80,6 +80,8 @@ pub struct MockDialogService {
     pub delete_confirm_results: Arc<Mutex<VecDeque<bool>>>,
     /// 直近の削除確認ダイアログに渡された表示名一覧（実名が渡ることの検証用）。
     pub delete_confirm_names: Arc<Mutex<Vec<String>>>,
+    /// 直近の削除確認ダイアログが恒久削除として呼ばれたか（#862）。
+    pub delete_confirm_permanent: Arc<Mutex<Option<bool>>>,
     pub overwrite_results: Arc<
         Mutex<VecDeque<crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice>>,
     >,
@@ -99,6 +101,7 @@ impl MockDialogService {
             rename_results: Arc::new(Mutex::new(VecDeque::new())),
             delete_confirm_results: Arc::new(Mutex::new(VecDeque::new())),
             delete_confirm_names: Arc::new(Mutex::new(Vec::new())),
+            delete_confirm_permanent: Arc::new(Mutex::new(None)),
             overwrite_results: Arc::new(Mutex::new(VecDeque::new())),
             registered_folder_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -222,8 +225,10 @@ impl DialogService for MockDialogService {
         _parent: HWND,
         items: &[String],
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        permanent: bool,
     ) -> bool {
         *self.delete_confirm_names.lock().unwrap() = items.to_vec();
+        *self.delete_confirm_permanent.lock().unwrap() = Some(permanent);
         self.delete_confirm_results
             .lock()
             .unwrap()

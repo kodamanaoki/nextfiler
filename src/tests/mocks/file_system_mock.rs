@@ -47,6 +47,8 @@ pub enum CallLog {
     CreateFile(PathBuf, String),
     Rename(PathBuf, String),
     DeleteItems(Vec<PathBuf>),
+    /// ごみ箱を経由しない恒久削除（#862）。
+    DeleteItemsPermanently(Vec<PathBuf>),
     CopyItems(Vec<PathBuf>, PathBuf),
     MoveItems(Vec<PathBuf>, PathBuf),
     DuplicateItem(PathBuf, String),
@@ -422,6 +424,39 @@ impl WritableFileSystem for MockFileSystem {
         }
         // 捕捉非対応のモック（ごみ箱内パスを持たない）は空 Vec を返す（Undo 対象外）。
         Ok(Vec::new())
+    }
+
+    fn delete_items_permanently(
+        &self,
+        paths: &[PathBuf],
+        _names: Option<&[String]>,
+        _: Option<isize>,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(AppError::OperationCancelled);
+        }
+
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::DeleteItemsPermanently(paths.to_vec()));
+
+        let errors = self.errors.lock().unwrap();
+        for path in paths {
+            if let Some(err) = errors.get(path) {
+                return Err(AppError::Unknown(err.clone()));
+            }
+        }
+        drop(errors);
+
+        if *self.should_fail.lock().unwrap() {
+            return Err(AppError::Unknown(
+                "Mock error: delete_items_permanently".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn copy_items(

@@ -76,11 +76,15 @@ pub trait DialogService: Send + Sync {
     ) -> Option<crate::application::batch_rename::RenamePlan>;
 
     /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
+    ///
+    /// `permanent` はごみ箱を経由しない恒久削除か（#862）。取り消せない操作であることを
+    /// 伝えるため、通常削除とは別の文言を出す。
     fn show_delete_confirm_dialog(
         &self,
         parent: HWND,
         items: &[String],
         h_font: windows::Win32::Graphics::Gdi::HFONT,
+        permanent: bool,
     ) -> bool;
 
     /// 登録フォルダー一覧ダイアログを表示する。
@@ -215,13 +219,14 @@ impl DialogService for WindowsDialogService {
         parent: HWND,
         items: &[String],
         h_font: windows::Win32::Graphics::Gdi::HFONT,
+        permanent: bool,
     ) -> bool {
         if items.is_empty() {
             return false;
         }
         let dialog =
             crate::presentation::dialogs::delete_confirm_dialog::DeleteConfirmDialog::new(parent);
-        dialog.show(items, h_font)
+        dialog.show(items, h_font, permanent)
     }
 
     fn show_registered_folder_dialog(

@@ -420,6 +420,9 @@ pub struct DeleteJob {
     pub names: Vec<String>,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
+    /// ごみ箱を経由しない恒久削除か（#862）。true なら復元手段が残らないため
+    /// Undo 情報（`transfer_undo`）を一切書かない。
+    pub permanent: bool,
 }
 
 impl FileJob for DeleteJob {
@@ -428,6 +431,23 @@ impl FileJob for DeleteJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        if self.permanent {
+            // 恒久削除（#862）。ごみ箱内パスは生まれないため `transfer_undo` は書かず、
+            // 呼び出し側（UI）も Undo 文脈を登録しない。
+            return self
+                .fs
+                .as_writable()
+                .map(|w| {
+                    w.delete_items_permanently(
+                        &self.paths,
+                        Some(&self.names),
+                        self.hwnd,
+                        Some(ctx.progress),
+                        Some(ctx.cancellation_token),
+                    )
+                })
+                .unwrap_or_else(|| Err(unsupported_write_err()));
+        }
         // `delete_items` は削除したトップレベル項目ごとに `(元パス, ごみ箱内パス)` を返す。ごみ箱内
         // パスを捕捉できるローカル FS は全件を返し（可逆）、捕捉非対応の FS（クラウド等）は空 Vec を
         // 返す（非可逆）。捕捉件数が全件に満たなければ非可逆として Undo 基盤（#563）へ載せる。

@@ -153,6 +153,18 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_B), Scope::Any, menu::IDM_FILE_DUPLICATE),
     b(Chord::plain(KEY_D), Scope::Any, menu::IDM_EDIT_DELETE),
     b(Chord::plain(VK_DELETE.0), Scope::Any, menu::IDM_EDIT_DELETE),
+    // 完全削除（#862）。`Shift+Delete` は Explorer 準拠、`Shift+D` はあふw 準拠。どちらも
+    // shift 完全一致で先に確定するため、shift フォールバックで通常削除へ落ちなくなる。
+    b(
+        Chord::shift(VK_DELETE.0),
+        Scope::Any,
+        menu::IDM_EDIT_DELETE_PERMANENT,
+    ),
+    b(
+        Chord::shift(KEY_D),
+        Scope::Any,
+        menu::IDM_EDIT_DELETE_PERMANENT,
+    ),
     b(Chord::plain(KEY_C), Scope::Any, menu::IDM_EDIT_COPY),
     b(Chord::plain(KEY_M), Scope::Any, menu::IDM_EDIT_MOVE),
     b(Chord::plain(KEY_R), Scope::Any, menu::IDM_EDIT_RENAME),
@@ -258,6 +270,11 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     c("execute", Scope::Any, menu::IDM_FILE_EXECUTE),
     c("duplicate", Scope::Any, menu::IDM_FILE_DUPLICATE),
     c("delete", Scope::Any, menu::IDM_EDIT_DELETE),
+    c(
+        "delete_permanent",
+        Scope::Any,
+        menu::IDM_EDIT_DELETE_PERMANENT,
+    ),
     c("copy", Scope::Any, menu::IDM_EDIT_COPY),
     c("move", Scope::Any, menu::IDM_EDIT_MOVE),
     c("rename", Scope::Any, menu::IDM_EDIT_RENAME),
@@ -433,6 +450,30 @@ mod tests {
         }
     }
 
+    /// 完全削除（#862）。`Shift+Delete` / `Shift+D` は shift 完全一致で恒久削除へ確定し、
+    /// 修飾なしの `Delete` / `D` は従来どおりごみ箱送りのまま。
+    #[test]
+    fn shift_delete_maps_to_permanent_delete() {
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::shift(VK_DELETE.0), scope),
+                Some(menu::IDM_EDIT_DELETE_PERMANENT)
+            );
+            assert_eq!(
+                command_for(Chord::shift(KEY_D), scope),
+                Some(menu::IDM_EDIT_DELETE_PERMANENT)
+            );
+            assert_eq!(
+                command_for(Chord::plain(VK_DELETE.0), scope),
+                Some(menu::IDM_EDIT_DELETE)
+            );
+            assert_eq!(
+                command_for(Chord::plain(KEY_D), scope),
+                Some(menu::IDM_EDIT_DELETE)
+            );
+        }
+    }
+
     #[test]
     fn scope_specific_keys_differ_by_focus() {
         // I / A / T はリストとツリーで別コマンド。
@@ -554,7 +595,10 @@ mod tests {
             command_for(ctrl(VK_INSERT.0), Scope::List),
             Some(menu::IDM_TAB_NEW)
         );
-        // Ctrl+Shift でも（Shift→Ctrl の順で外し）plain コマンドへ到達する。
+        // Ctrl+Shift も修飾を外して束縛へ到達する。`Delete` は Shift 専用束縛（完全削除、#862）を
+        // 持つため、Shift を外した `Ctrl+Delete` に一致が無く、次に Ctrl を外した `Shift+Delete`
+        // ＝完全削除へ落ちる。Shift 付きが完全削除という規則と一致する（そもそも Ctrl+Shift+Delete
+        // は OS が横取りするため実機では到達しない）。
         let ctrl_shift_delete = Chord {
             key: VK_DELETE.0,
             ctrl: true,
@@ -562,7 +606,17 @@ mod tests {
         };
         assert_eq!(
             command_for(ctrl_shift_delete, Scope::List),
-            Some(menu::IDM_EDIT_DELETE)
+            Some(menu::IDM_EDIT_DELETE_PERMANENT)
+        );
+        // Shift を持たない `Ctrl+Space` 等は従来どおり plain コマンドへ到達する。
+        let ctrl_shift_space = Chord {
+            key: VK_SPACE.0,
+            ctrl: true,
+            shift: true,
+        };
+        assert_eq!(
+            command_for(ctrl_shift_space, Scope::List),
+            Some(menu::IDM_SELECT_TOGGLE)
         );
     }
 

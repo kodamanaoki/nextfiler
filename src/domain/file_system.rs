@@ -413,6 +413,28 @@ pub trait WritableFileSystem: Send + Sync {
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError>;
 
+    /// ごみ箱を経由しない恒久削除（#862）。引数の意味は
+    /// [`delete_items`](Self::delete_items) と同じ。
+    ///
+    /// 復元手段が残らないため [`TrashedItem`] は返さない。戻り値が `()` であること自体が
+    /// 「この削除は Undo 対象外」を表す。
+    ///
+    /// 既定実装は `delete_items` へ委譲して結果を捨てる。ごみ箱の概念を持たない FS
+    /// （クラウド・WebDAV・SFTP 等）では通常の削除が元から恒久削除であり、既定のままで
+    /// 正しい。ごみ箱送りを行う FS（`LocalFileSystem`）だけがこれを override して
+    /// `FOF_ALLOWUNDO` を外す。
+    fn delete_items_permanently(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.delete_items(paths, names, owner, progress_callback, cancellation_token)
+            .map(|_| ())
+    }
+
     /// batch copy
     ///
     /// `owner` はネイティブ操作（Win32 `IFileOperation` 等）へ渡す親ウィンドウハンドル。

@@ -212,6 +212,16 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
     },
     Command {
+        id: menu::IDM_EDIT_DELETE_PERMANENT,
+        name_key: "cmd-edit-delete-permanent",
+        menu_key: Some("menu-edit-delete-permanent"),
+        glyph: Some(glyph::DELETE),
+        accel_key: Some("accel-edit-delete-permanent"),
+        aliases: &["delete permanently", "permanent delete", "wipe"],
+        in_palette: true,
+        enabled: needs_target,
+    },
+    Command {
         id: menu::IDM_EDIT_RENAME,
         name_key: "cmd-edit-rename",
         menu_key: Some("menu-edit-rename"),
