@@ -345,10 +345,11 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
             );
         }
         _ => {
-            // Handle file execution
-            if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
-                let _ = shell_fs.execute(&item.path, Some(window.0 as isize));
-            }
+            // ファイルの実行。Enter キー経路（`handle_execute_file`）と同じ能力ベースの
+            // 分岐へ合流する（ローカルはシェル、クラウドは Office URI / Web URL、#857）。
+            crate::presentation::windows::window_state::FileExecuteController::open_file_item(
+                state, active_idx, &item.path, &item.name, window,
+            );
         }
     }
 }

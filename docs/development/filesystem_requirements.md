@@ -93,7 +93,13 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 - `as_writable()` → `Option<&dyn WritableFileSystem>`（変更操作に対応するなら `Some(self)`）
 - `as_compressible()` → 圧縮/展開
 - `as_shell_actionable()` → OS シェルの実行/プロパティ
+- `as_web_openable()` → 外部オープン用 Web URL の提供（#857）
 - `as_watchable()` → 外部変更監視（#693）
+
+`as_shell_actionable()` と `as_web_openable()` は**実行（Enter / ダブルクリック）の受け皿**で、
+`FileExecuteController::open_file_item` がアクティブペインの FS に対して
+シェル能力 → Web URL 能力 の順に評価する。どちらも `None` の FS では実行が無反応になるため、
+OS シェルで直接開けない FS（クラウド）は `as_web_openable()` を実装すること。
 
 ### 3.4 `WritableFileSystem`（`as_writable` で `Some` を返すなら）
 

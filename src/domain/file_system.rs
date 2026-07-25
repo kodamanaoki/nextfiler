@@ -281,6 +281,14 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// 外部アプリ／ブラウザで開くための Web URL を提供できる FS を返す（#857）。既定 `None`
+    /// （＝ローカル実体を持たず Web URL も持たない FS）。OS シェルで直接実行できない
+    /// クラウド FS が `Some` を返し、実行経路は `as_shell_actionable()` が `None` のときの
+    /// フォールバックとしてここを使う。
+    fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
+        None
+    }
+
     /// フォルダーの外部変更を監視できる FS を返す（#693）。監視の受け皿（ケイパビリティ）で、
     /// presentation はこれ経由で監視を張る（Win32 watcher への直接依存を排除）。既定 `None`
     /// （監視不可＝呼び出し側は監視なしへフォールバック）。ローカル FS のみ Some を返し、
@@ -339,6 +347,20 @@ pub trait ShellActionFileSystem: Send + Sync {
 
     /// ごみ箱内のアイテムを元のパスへ復元します（IContextMenu 経由）
     fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError>;
+}
+
+/// ファイルを外部アプリ／ブラウザで開くための Web URL を提供する能力（#857）。
+///
+/// OS シェルで直接実行できない FS（クラウド）が実装する。実行（Enter / ダブルクリック）は
+/// まず [`ShellActionFileSystem`] を試し、無ければこの能力へフォールバックする。
+/// 得られた URL は Office URI スキーム（`ms-excel:ofe|u|<url>` 等、[`crate::domain::office_uri`]）
+/// での起動、または既定ブラウザでの表示に使う。
+pub trait WebOpenableFileSystem: Send + Sync {
+    /// `path`（FS 境界のパス）に対応する `https://` URL を返す。
+    ///
+    /// 取得に API 呼び出しを要する FS もあるため、失敗しうる同期メソッドとする。
+    /// URL を持たない項目は `Err` を返す（`Ok("")` は返さない）。
+    fn web_url(&self, path: &Path) -> Result<String, AppError>;
 }
 
 /// Operations that modify the file system

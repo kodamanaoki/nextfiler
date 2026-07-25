@@ -65,6 +65,12 @@ pub enum AppError {
     #[error("Unsupported operation")]
     Unsupported,
 
+    /// 外部アプリ（デスクトップ Office / 既定ブラウザ）の起動に失敗した（#857）。
+    /// 文字列は起動しようとした URI スキーム（`ms-excel` 等）。スキーム未登録＝
+    /// 対象アプリ未インストールが主因のため、操作はブロックせずトーストで知らせる。
+    #[error("Failed to open externally: {0}")]
+    ExternalOpenFailed(String),
+
     #[error("SMB connection error: {message}")]
     SmbConnectionError {
         message: String,
@@ -117,6 +123,7 @@ impl AppError {
             AppError::DropboxError(_) => "error-dropbox",
             AppError::BoxError(_) => "error-box",
             AppError::Unsupported => "error-unsupported",
+            AppError::ExternalOpenFailed(_) => "error-external-open",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
@@ -153,6 +160,7 @@ impl AppError {
             AppError::DropboxError(m) => vec![("message", m.clone())],
             AppError::BoxError(m) => vec![("message", m.clone())],
             AppError::Unsupported => vec![],
+            AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone())],
             AppError::SmbTimeout { server } => vec![("server", server.clone())],
@@ -169,7 +177,9 @@ impl AppError {
             AppError::OperationCancelled | AppError::AuthenticationCancelled => {
                 ErrorSeverity::Notice
             }
-            AppError::AlreadyExists(_) | AppError::Unsupported => ErrorSeverity::Recoverable,
+            AppError::AlreadyExists(_)
+            | AppError::Unsupported
+            | AppError::ExternalOpenFailed(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
     }

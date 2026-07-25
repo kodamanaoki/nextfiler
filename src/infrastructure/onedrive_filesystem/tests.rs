@@ -499,3 +499,60 @@ async fn test_list_directory_429_returns_error() {
     }
     _mock.assert_async().await;
 }
+
+// ─── web_url（外部オープン用 URL、#857）───────────────────────────────────
+
+// 外部オープン用 URL は API 往復なしで**項目パスそのもの**（ドキュメントの直リンク）。
+//
+// Graph の `webUrl` フィールドは使わない。テナント設定次第で
+// `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&…` という Web ビューアー URL を返すことがあり、
+// Office URI（`ofe|u|`）は直リンクしか受け付けないため実機で開けなかった。
+#[test]
+fn test_web_url_is_the_item_path_itself() {
+    use crate::domain::file_system::WebOpenableFileSystem;
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
+    let url = "https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx";
+    assert_eq!(fs.web_url(&PathBuf::from(url)).unwrap(), url);
+}
+
+// http(s) でないパスは外部オープンに使えないためエラーにする
+// （空文字や内部表現を Office URI へ埋め込むと不可解な起動失敗になる）。
+#[test]
+fn test_web_url_rejects_non_http_path() {
+    use crate::domain::file_system::WebOpenableFileSystem;
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
+    for p in ["", r"C:\tmp\a.xlsx", "onedrive-root://"] {
+        assert!(
+            fs.web_url(&PathBuf::from(p)).is_err(),
+            "{p} は Web URL ではない"
+        );
+    }
+}
+
+// Business は項目パスが実在の SharePoint URL なので外部オープン能力（#857）を宣言する。
+// これが None だと実行（Enter / ダブルクリック）が無反応になる。
+#[test]
+fn test_business_declares_web_openable_capability() {
+    use crate::domain::FileSystem;
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
+    assert!(fs.as_web_openable().is_some());
+    assert!(
+        fs.as_shell_actionable().is_none(),
+        "OS シェルでは直接実行できないため None のままであるべき"
+    );
+}
+
+// 個人用 OneDrive は能力を宣言しない。
+//
+// 項目パス `https://onedrive.live.com/{path}` は NextFiler 内部のナビゲーション locator で、
+// 実 URL（`?cid=…&id=…`）を復元できない。これを Office URI に渡すと存在しない URL を
+// 掴ませることになるため、直リンクを用意できるまで能力自体を公開しない（実行は無反応のまま）。
+#[test]
+fn test_personal_does_not_declare_web_openable_capability() {
+    use crate::domain::FileSystem;
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
+    assert!(
+        fs.as_web_openable().is_none(),
+        "個人用の合成パスは直リンクではないため公開しない"
+    );
+}

@@ -1,7 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
-    ShellActionFileSystem, TransferDest, TrashedItem, WritableFileSystem,
+    ShellActionFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,15 @@ pub struct MockFileSystem {
     /// When true, `as_shell_actionable()` returns `Some(self)`（ローカル FS 相当の
     /// ごみ箱能力を持つとみなす）。Undo 基盤（#560）の可逆判定テスト用。
     pub shell_actionable: bool,
+    /// When true, `as_web_openable()` returns `Some(self)`（クラウド相当、#857）。
+    /// `web_url()` は `web_urls` に登録が無ければ `PathNotFound` を返す。
+    ///
+    /// 注意: `web_urls` に URL を登録して実行経路を通すと、presentation 側は実際に
+    /// `ShellExecuteW` を呼ぶ。CI で外部アプリを起動しないよう、分岐の検証は
+    /// **未登録（＝失敗）**のまま行うこと。
+    pub web_openable: bool,
+    /// `web_url()` が返す URL。パス→URL。
+    pub web_urls: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// フラットID系クラウド(Box/GD)模擬（#774）: `dir` → その直下に存在する名前の集合。
     /// `resolve_existing` がこの集合を名前照合し、一致すれば実 id 相当のパスを返す。合成パスは
     /// 有効な id にならないため、フラットID系では `exists` は（別途登録しない限り）false のまま。
@@ -60,6 +69,10 @@ pub enum CallLog {
     ExtractItems(PathBuf, PathBuf),
     OpenRead(PathBuf),
     OpenWrite(PathBuf),
+    /// `ShellActionFileSystem::execute`（実行経路の分岐検証用、#857）。
+    Execute(PathBuf),
+    /// `WebOpenableFileSystem::web_url`（実行経路の分岐検証用、#857）。
+    WebUrl(PathBuf),
 }
 
 /// In-memory writer that accumulates bytes and commits them to `MockFileSystem::write_data`
@@ -99,6 +112,8 @@ impl MockFileSystem {
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
             dir_paths: Arc::new(Mutex::new(Vec::new())),
             shell_actionable: false,
+            web_openable: false,
+            web_urls: Arc::new(Mutex::new(HashMap::new())),
             flat_id_children: Arc::new(Mutex::new(HashMap::new())),
             requires_create: false,
             drives: Arc::new(Mutex::new(vec!["C:\\".to_string()])),
@@ -115,6 +130,14 @@ impl MockFileSystem {
     /// `as_shell_actionable()` が `Some` を返す（ローカル FS 相当）モックにする。
     pub fn shell_actionable(mut self) -> Self {
         self.shell_actionable = true;
+        self
+    }
+
+    /// `as_web_openable()` が `Some` を返す（クラウド相当）モックにする（#857）。
+    /// URL は既定で未登録＝`web_url()` は失敗するため、実行経路が外部アプリを
+    /// 起動しないまま分岐だけを検証できる。
+    pub fn web_openable(mut self) -> Self {
+        self.web_openable = true;
         self
     }
 
@@ -304,11 +327,36 @@ impl FileSystem for MockFileSystem {
         self.shell_actionable
             .then_some(self as &dyn ShellActionFileSystem)
     }
+
+    fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
+        self.web_openable
+            .then_some(self as &dyn WebOpenableFileSystem)
+    }
+}
+
+/// 実行経路（#857）テスト用。`web_urls` に登録された URL を返し、未登録なら失敗する。
+impl WebOpenableFileSystem for MockFileSystem {
+    fn web_url(&self, path: &Path) -> Result<String, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::WebUrl(path.to_path_buf()));
+        self.web_urls
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| AppError::PathNotFound(path.to_string_lossy().to_string()))
+    }
 }
 
 /// 可逆判定（#560）テスト用の no-op 実装。実際のシェル操作は行わない。
 impl ShellActionFileSystem for MockFileSystem {
-    fn execute(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+    fn execute(&self, path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::Execute(path.to_path_buf()));
         Ok(())
     }
 

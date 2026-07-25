@@ -272,8 +272,43 @@ parentReference の組み立てだけを差し込む。
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /drives/{id}/root:/{parentPath}:/children`（ライブラリルート直下は `POST /drives/{id}/root/children`） |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /drives/{id}/root:/{path}:/content` |
+| Web URL 取得 | `web_url` | ✅ 実装済 | （API 呼び出しなし。項目パスがそのまま直リンク） |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
+
+### 5.1.1 ファイルの実行（外部オープン、#857）
+
+SharePoint 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
+`WebOpenableFileSystem` を提供し、`web_url()` が返す正規 URL 経由で外部アプリへ渡す。
+実行（Enter / ダブルクリック）時の分岐は presentation 側
+（`FileExecuteController::open_file_item`）が行う:
+
+- Office ファイル（xlsx/docx/pptx 等）で、かつ URL が**そのファイルの直リンク**のとき
+  → Office URI スキーム `ms-excel:ofe|u|{url}` / `ms-word:` / `ms-powerpoint:` を
+  `ShellExecuteW` で起動する。デスクトップ Office が直接開き、認証・保存同期は Office 側が
+  担う（NextFiler のトークンは渡さない）。拡張子→スキームの対応表は `domain/office_uri.rs`。
+- それ以外 → URL をそのまま既定ハンドラー（ブラウザ）へ渡す。
+
+直リンク判定は「クエリ／フラグメントを除いた URL の末尾が項目の拡張子で終わること」
+（`office_uri::office_open_uri`）。共有リンク経由の一覧（`list_sharing_url`）では項目パスが
+Graph の `webUrl` 由来のため下記 `Doc.aspx` 形式になりうるが、拡張子だけで Office URI に
+包むと失敗するため、この判定で弾いてブラウザ経路へ流す。
+
+URL には **`build_sharepoint_url` が組み立てた項目パスそのもの**（`https://{site}/{library}/{item_path}`）
+を使い、Graph API は呼ばない。
+
+Graph の `webUrl` フィールドは使わないこと。テナント／ライブラリの設定次第で
+
+```
+https://{site}/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default&mobileredirect=true
+```
+
+という **Web ビューアーの URL** を返すことがあり、Office URI（`ofe|u|`）は直リンクしか
+受け付けないため「Office は指定されたコマンドを認識できなかったため、この操作は実行できません
+でした。」で失敗する（実機で確認）。同じ URL でも直リンク形式なら Excel が開く。
+
+起動に失敗した場合（Office 未インストール等でスキーム未登録）は `ExternalOpenFailed` を
+トーストで通知し、無反応にしない。
 
 ### 5.2 ファイルのダウンロード（`open_read`）
 

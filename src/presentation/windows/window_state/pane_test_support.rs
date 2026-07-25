@@ -31,6 +31,15 @@ use std::sync::Arc;
 
 /// 指定した `MockFileSystem` を Pane / WindowServices の両方に据えたテスト用 `WindowState` を作る。
 pub(crate) fn create_test_state_with_fs(fs: Arc<MockFileSystem>) -> WindowState {
+    create_test_state_observing_dialogs(fs).0
+}
+
+/// [`create_test_state_with_fs`] と同じ状態を作り、据えた `MockDialogService` も返す。
+/// エラー通知（`ErrorPresenter::notify` は `toast_manager` 未設定ならダイアログへ落ちる）を
+/// 観測したいテスト用。
+pub(crate) fn create_test_state_observing_dialogs(
+    fs: Arc<MockFileSystem>,
+) -> (WindowState, Arc<MockDialogService>) {
     let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let dialog_service = Arc::new(MockDialogService::new());
@@ -55,7 +64,7 @@ pub(crate) fn create_test_state_with_fs(fs: Arc<MockFileSystem>) -> WindowState 
         Vec::new(),
     );
 
-    WindowState {
+    let state = WindowState {
         ui: UIState {
             pane_manager: PaneManager::new(pane),
             tree_view_state: TreeViewState::default(),
@@ -118,10 +127,11 @@ pub(crate) fn create_test_state_with_fs(fs: Arc<MockFileSystem>) -> WindowState 
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             archive_factory,
             archive_providers: Vec::new(),
-            dialog_service,
+            dialog_service: dialog_service.clone(),
             view_factory,
         },
-    }
+    };
+    (state, dialog_service)
 }
 
 /// 空の `MockFileSystem` を据えたテスト用 `WindowState` を作る（アクティブは `C:\`）。
