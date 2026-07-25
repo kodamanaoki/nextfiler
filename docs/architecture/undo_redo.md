@@ -143,6 +143,9 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 ただしこの扱いになるのは `supports_permanent_delete` を宣言した FS だけで、宣言していない FS
 （OneDrive / SharePoint / Box / Dropbox — 削除がサーバー側のごみ箱行き）では
 `handle_delete_paths_direct` が通常削除へ倒すため、従来どおり `ForwardDelete` を登録する。
+なお登録はされるが、これらの FS の `delete_items` はごみ箱内パスを捕捉できず空 `Vec` を返すため、
+確定する `Delete` レコードは `trash_paths` が空＝**Undo 不可**（記録のみ）になる。サーバー側の
+ごみ箱から復元できることと、Nextfiler の `Z` で戻せることは別物なので混同しないこと。
 
 完了通知は `FileOperationController::handle_*`（`file_operation_controller.rs`）が受け、
 `UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。

@@ -224,7 +224,8 @@ fn test_permanent_delete_falls_back_on_unsupported_fs() {
         *dialog_service.delete_confirm_permanent.lock().unwrap(),
         Some(false)
     );
-    // Undo 文脈も通常削除として登録される。
+    // Undo 文脈も通常削除として登録される（ただし完了時に確定する `Delete` レコードは
+    // これらの FS ではごみ箱内パスを捕捉できず `trash_paths` 空＝Undo 不可になる）。
     assert_eq!(state.ui.undo.pending.len(), 1);
 
     std::thread::sleep(std::time::Duration::from_millis(50));
