@@ -1,177 +1,225 @@
+//! メニューバーのレイアウトと、コマンド id（`IDM_*`）の正典。
+//!
+//! # コマンド id の採番規約（#1015）
+//!
+//! - `IDM_*` は必ず `define_menu_ids!` の中で定義する。マクロが定数と全 id 一覧
+//!   [`ALL_MENU_IDS`] を同じ入力から生成するため、一覧への載せ忘れが起きない。
+//! - **新しい id は `ALL_MENU_IDS` の最大値 + 1**（2026-07-25 時点の使用済み最大は 197）。
+//!   欠番（同時点で 102-103 / 105-110 / 117-120 / 127 / 153-154）は過去の削除跡で、
+//!   意味の近い並びに寄せたいときは埋めても構わない。どちらにせよ重複は
+//!   `menu_ids_are_unique` テストが落とす。
+//! - `0x8000` 以降はシェルコンテキストメニュー（#797）に貸し出している帯
+//!   （[`SHELL_CMD_FIRST`](crate::presentation::itemviews::shell_context_menu::SHELL_CMD_FIRST)
+//!   ..=`SHELL_CMD_LAST`）。`IDM_*` はこの帯へ踏み込まない（`menu_ids_stay_below_shell_band`）。
+//!
+//! id の重複は**コンパイルもテストも通り、実機で初めて誤動作として現れる**。#862 では
+//! 新設の完全削除 id が離れた場所の [`IDM_EDIT_CUT`]（126）と衝突し、Shift+Delete が
+//! 「切り取り」を実行して移動先ダイアログが開いた。この再発を防ぐのが上記のテスト。
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::SetMenu;
 
-// Menu Command IDs
-pub const IDM_FILE_OPEN: usize = 100;
-pub const IDM_FILE_EXIT: usize = 101;
-pub const IDM_DIR_NEW: usize = 111;
-pub const IDM_TOGGLE_REGISTERED_FOLDER: usize = 112;
-pub const IDM_SHOW_REGISTERED_FOLDER_DIALOG: usize = 113;
-pub const IDM_TOGGLE_REGISTERED_FOLDER_ITEM: usize = 114;
-/// リスト選択フォルダーをピン留めにトグル追加/解除（#657）。
-pub const IDM_TOGGLE_PINNED_ITEM: usize = 115;
-/// ツリーのピンノードをピン留め解除（#657）。
-pub const IDM_UNPIN: usize = 116;
-pub const IDM_EDIT_COPY: usize = 121;
-pub const IDM_EDIT_MOVE: usize = 122;
-pub const IDM_EDIT_DELETE: usize = 123;
-pub const IDM_EDIT_RENAME: usize = 124;
-pub const IDM_EDIT_SELECT_ALL: usize = 125;
-pub const IDM_EDIT_UNDO: usize = 129;
-pub const IDM_EDIT_REDO: usize = 130;
-pub const IDM_VIEW_REFRESH: usize = 131;
-pub const IDM_VIEW_TREE: usize = 132;
-/// コンテンツペインを詳細/グリッド（大アイコン）表示でトグルする（#535）。
-pub const IDM_VIEW_GRID: usize = 135;
-/// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
-/// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
-pub const IDM_VIEW_SHOW_HIDDEN: usize = 136;
-/// 列ヘッダー右クリックの「表示する列」メニュー項目（#836）。詳細表示の各列の表示/非表示を
-/// トグルし、フォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
-/// Name 列は必須のため無効項目（チェック済・トグル不可）として表示する。
-pub const IDM_VIEW_COL_NAME: usize = 137;
-pub const IDM_VIEW_COL_SIZE: usize = 138;
-pub const IDM_VIEW_COL_TYPE: usize = 139;
-pub const IDM_VIEW_COL_MODIFIED: usize = 140;
-/// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
-/// Dolphin ApplyViewPropsJob 相当）。「表示」メニューとファイル一覧の右クリックから呼ぶ。
-pub const IDM_VIEW_APPLY_VIEWPROPS: usize = 141;
-/// プレビューペインの表示切替（#795）。右ドッキングのプレビュー領域を ON/OFF する。
-pub const IDM_VIEW_PREVIEW: usize = 142;
-/// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
-/// メニューバーには載せない（Backspace と重複するため）。
-pub const IDM_NAV_UP: usize = 134;
-/// Omnibar 検索モード起動（#649）。メニューバーには載せず、コマンドパレット（#42）から呼ぶ。
-pub const IDM_OMNIBAR_SEARCH: usize = 133;
-pub const IDM_SETTINGS_OPEN: usize = 161;
-pub const IDM_NET_M365_LOGIN: usize = 151;
-pub const IDM_NET_M365_LOGOUT: usize = 152;
-pub const IDM_NET_ODP_LOGIN: usize = 155;
-pub const IDM_NET_ODP_LOGOUT: usize = 156;
-pub const IDM_NET_SMB_CONNECT: usize = 157;
-pub const IDM_NET_SMB_CONNECTIONS: usize = 158;
-pub const IDM_NET_SFTP_CONNECT: usize = 159;
-pub const IDM_NET_FTP_CONNECT: usize = 160;
-/// WebDAV 接続（#870）。ネットワーク系（157-160）の直後は既に別用途で埋まっているため、
-/// 末尾の空き番 192 を割り当てる。
-pub const IDM_NET_WEBDAV_CONNECT: usize = 192;
-pub const IDM_NET_GD_LOGIN: usize = 162;
-pub const IDM_NET_GD_LOGOUT: usize = 163;
-pub const IDM_CLOUD_MANAGE: usize = 164;
-pub const IDM_NET_DROPBOX_LOGIN: usize = 165;
-pub const IDM_NET_DROPBOX_LOGOUT: usize = 166;
-pub const IDM_NET_BOX_LOGIN: usize = 167;
-pub const IDM_NET_BOX_LOGOUT: usize = 168;
-pub const IDM_HELP_ABOUT: usize = 191;
+/// コマンド id（`IDM_*`）を定義し、同時に全 id 一覧 [`ALL_MENU_IDS`] を生成する（#1015）。
+///
+/// 定義と一覧が同じ入力から導出されるので、「定数は足したが一覧に載せ忘れて検査をすり抜ける」が
+/// 構造的に起きない。各定数のドキュメントコメントはそのまま書ける。
+///
+/// ```ignore
+/// define_menu_ids! {
+///     /// 説明。
+///     IDM_FILE_OPEN = 100;
+/// }
+/// ```
+macro_rules! define_menu_ids {
+    ($(
+        $(#[$attr:meta])*
+        $name:ident = $value:expr;
+    )*) => {
+        $(
+            $(#[$attr])*
+            pub const $name: usize = $value;
+        )*
 
-// Context Menu Specific IDs
-pub const IDM_FILE_PROPERTIES: usize = 104;
-pub const IDM_EDIT_CUT: usize = 126;
-// pub const IDM_EDIT_PASTE: usize = 127;
-pub const IDM_EDIT_RESTORE: usize = 128;
+        /// 定義済みコマンド id の全一覧（定数名, 値）。`define_menu_ids!` が定数定義と同時に
+        /// 生成するため、手で保守する必要はない。重複検査と採番（最大値 + 1）の基準になる。
+        pub const ALL_MENU_IDS: &[(&str, usize)] = &[$((stringify!($name), $name)),*];
+    };
+}
 
-// ===== キーボードアクション用コマンド ID（#878）=====
-//
-// 従来キーボードの match で直接コントローラを呼んでいたアクションへ Command ID を付与し、
-// chord→Command ID 束縛テーブル（[`keyboard::binding`](crate::presentation::keyboard::binding)）
-// と `WM_COMMAND` ディスパッチへ合流させる。空き ID 帯（143-150 / 169-186）から採番する。
+define_menu_ids! {
 
-// -- list ファイル操作 --
-/// `N`: 空ファイルを新規作成。
-pub const IDM_FILE_NEW: usize = 143;
-/// `E`: 選択ファイルをエディタで開く。
-pub const IDM_FILE_EDIT: usize = 144;
-/// `I`: リスト選択項目のファイル情報（プロパティ）。`A`=[`IDM_FILE_PROPERTIES`] とは別動作。
-pub const IDM_FILE_INFO: usize = 145;
-/// `B`: 選択ファイルを複製。
-pub const IDM_FILE_DUPLICATE: usize = 146;
-/// `X`: 選択ファイルを実行。
-pub const IDM_FILE_EXECUTE: usize = 147;
-/// `P`: 選択項目を圧縮（アーカイブ作成）。
-pub const IDM_FILE_COMPRESS: usize = 148;
-/// `U`: 選択アーカイブを展開。
-pub const IDM_FILE_EXTRACT: usize = 149;
-/// `T`: 選択項目のタイムスタンプを更新。
-pub const IDM_FILE_TIMESTAMP: usize = 150;
-/// `^`（CARET）: カレントフォルダーをピン留めにトグル（#657）。`Q`=登録フォルダーと対。
-/// リスト選択項目の [`IDM_TOGGLE_PINNED_ITEM`] とは別（カレント自身が対象）。
-pub const IDM_PIN_FOLDER: usize = 169;
-/// `Shift+C`: 選択項目を登録フォルダーへコピー転送。
-pub const IDM_TRANSFER_REGISTERED_COPY: usize = 170;
-/// `Shift+M`: 選択項目を登録フォルダーへ移動転送。
-pub const IDM_TRANSFER_REGISTERED_MOVE: usize = 171;
+    // Menu Command IDs
+    IDM_FILE_OPEN = 100;
+    IDM_FILE_EXIT = 101;
+    IDM_DIR_NEW = 111;
+    IDM_TOGGLE_REGISTERED_FOLDER = 112;
+    IDM_SHOW_REGISTERED_FOLDER_DIALOG = 113;
+    IDM_TOGGLE_REGISTERED_FOLDER_ITEM = 114;
+    /// リスト選択フォルダーをピン留めにトグル追加/解除（#657）。
+    IDM_TOGGLE_PINNED_ITEM = 115;
+    /// ツリーのピンノードをピン留め解除（#657）。
+    IDM_UNPIN = 116;
+    IDM_EDIT_COPY = 121;
+    IDM_EDIT_MOVE = 122;
+    IDM_EDIT_DELETE = 123;
+    IDM_EDIT_RENAME = 124;
+    IDM_EDIT_SELECT_ALL = 125;
+    IDM_EDIT_UNDO = 129;
+    IDM_EDIT_REDO = 130;
+    IDM_VIEW_REFRESH = 131;
+    IDM_VIEW_TREE = 132;
+    /// コンテンツペインを詳細/グリッド（大アイコン）表示でトグルする（#535）。
+    IDM_VIEW_GRID = 135;
+    /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
+    /// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
+    IDM_VIEW_SHOW_HIDDEN = 136;
+    /// 列ヘッダー右クリックの「表示する列」メニュー項目（#836）。詳細表示の各列の表示/非表示を
+    /// トグルし、フォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
+    /// Name 列は必須のため無効項目（チェック済・トグル不可）として表示する。
+    IDM_VIEW_COL_NAME = 137;
+    IDM_VIEW_COL_SIZE = 138;
+    IDM_VIEW_COL_TYPE = 139;
+    IDM_VIEW_COL_MODIFIED = 140;
+    /// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
+    /// Dolphin ApplyViewPropsJob 相当）。「表示」メニューとファイル一覧の右クリックから呼ぶ。
+    IDM_VIEW_APPLY_VIEWPROPS = 141;
+    /// プレビューペインの表示切替（#795）。右ドッキングのプレビュー領域を ON/OFF する。
+    IDM_VIEW_PREVIEW = 142;
+    /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
+    /// メニューバーには載せない（Backspace と重複するため）。
+    IDM_NAV_UP = 134;
+    /// Omnibar 検索モード起動（#649）。メニューバーには載せず、コマンドパレット（#42）から呼ぶ。
+    IDM_OMNIBAR_SEARCH = 133;
+    IDM_SETTINGS_OPEN = 161;
+    IDM_NET_M365_LOGIN = 151;
+    IDM_NET_M365_LOGOUT = 152;
+    IDM_NET_ODP_LOGIN = 155;
+    IDM_NET_ODP_LOGOUT = 156;
+    IDM_NET_SMB_CONNECT = 157;
+    IDM_NET_SMB_CONNECTIONS = 158;
+    IDM_NET_SFTP_CONNECT = 159;
+    IDM_NET_FTP_CONNECT = 160;
+    /// WebDAV 接続（#870）。ネットワーク系（157-160）の直後は既に別用途で埋まっているため、
+    /// 末尾の空き番 192 を割り当てる。
+    IDM_NET_WEBDAV_CONNECT = 192;
+    IDM_NET_GD_LOGIN = 162;
+    IDM_NET_GD_LOGOUT = 163;
+    IDM_CLOUD_MANAGE = 164;
+    IDM_NET_DROPBOX_LOGIN = 165;
+    IDM_NET_DROPBOX_LOGOUT = 166;
+    IDM_NET_BOX_LOGIN = 167;
+    IDM_NET_BOX_LOGOUT = 168;
+    IDM_HELP_ABOUT = 191;
 
-// -- ツリーフォーカス版（同キーだが list と別動作）--
-/// ツリー `I`: ツリー選択パスのプロパティ。list `I`=[`IDM_FILE_INFO`] とは別経路（パス指定）。
-pub const IDM_TREE_INFO: usize = 172;
-/// ツリー `A`: ツリー選択パスの属性。list `A`=[`IDM_FILE_PROPERTIES`] とは別経路（パス指定）。
-pub const IDM_TREE_ATTRIBUTES: usize = 173;
-/// ツリー `T`: ツリー選択パスのタイムスタンプ更新（現状は未実装の予約 no-op）。
-pub const IDM_TREE_TIMESTAMP: usize = 174;
+    // Context Menu Specific IDs
+    IDM_FILE_PROPERTIES = 104;
+    IDM_EDIT_CUT = 126;
+    // IDM_EDIT_PASTE = 127;（未使用のまま欠番。再利用可）
+    IDM_EDIT_RESTORE = 128;
 
-// -- 表示モード / Omnibar --
-/// `1`: 単一ペイン表示へ。
-pub const IDM_VIEW_SINGLE_PANE: usize = 175;
-/// `2`: 2 ペイン表示へ。
-pub const IDM_VIEW_DUAL_PANE: usize = 176;
-/// `4`: アドレスバー（Omnibar）編集モードへフォーカス（#676）。
-pub const IDM_OMNIBAR_EDIT: usize = 177;
+    // ===== キーボードアクション用コマンド ID（#878）=====
+    //
+    // 従来キーボードの match で直接コントローラを呼んでいたアクションへ Command ID を付与し、
+    // chord→Command ID 束縛テーブル（[`keyboard::binding`](crate::presentation::keyboard::binding)）
+    // と `WM_COMMAND` ディスパッチへ合流させる。空き ID 帯（143-150 / 169-186）から採番する。
 
-// -- 選択 / ナビゲーション --
-/// `Space`: フォーカス項目の選択トグル＋次項目へ移動。
-pub const IDM_SELECT_TOGGLE: usize = 178;
-/// `Home`: 全選択トグル（全選択 ⇄ 全解除）。常時全選択の [`IDM_EDIT_SELECT_ALL`] とは別。
-pub const IDM_SELECT_ALL_TOGGLE: usize = 179;
-/// `End`: 予約キー（現状 no-op）。ItemListView 既定の末尾移動を横取りして無効化する。
-pub const IDM_NAV_END_RESERVED: usize = 180;
-/// `L`: 移動先ダイアログ（Goto）を開く。
-pub const IDM_NAV_GOTO: usize = 181;
-/// `\`（BACKSLASH）: カレントドライブのルートへ移動。
-pub const IDM_NAV_ROOT: usize = 182;
+    // -- list ファイル操作 --
+    /// `N`: 空ファイルを新規作成。
+    IDM_FILE_NEW = 143;
+    /// `E`: 選択ファイルをエディタで開く。
+    IDM_FILE_EDIT = 144;
+    /// `I`: リスト選択項目のファイル情報（プロパティ）。`A`=[`IDM_FILE_PROPERTIES`] とは別動作。
+    IDM_FILE_INFO = 145;
+    /// `B`: 選択ファイルを複製。
+    IDM_FILE_DUPLICATE = 146;
+    /// `X`: 選択ファイルを実行。
+    IDM_FILE_EXECUTE = 147;
+    /// `P`: 選択項目を圧縮（アーカイブ作成）。
+    IDM_FILE_COMPRESS = 148;
+    /// `U`: 選択アーカイブを展開。
+    IDM_FILE_EXTRACT = 149;
+    /// `T`: 選択項目のタイムスタンプを更新。
+    IDM_FILE_TIMESTAMP = 150;
+    /// `^`（CARET）: カレントフォルダーをピン留めにトグル（#657）。`Q`=登録フォルダーと対。
+    /// リスト選択項目の [`IDM_TOGGLE_PINNED_ITEM`] とは別（カレント自身が対象）。
+    IDM_PIN_FOLDER = 169;
+    /// `Shift+C`: 選択項目を登録フォルダーへコピー転送。
+    IDM_TRANSFER_REGISTERED_COPY = 170;
+    /// `Shift+M`: 選択項目を登録フォルダーへ移動転送。
+    IDM_TRANSFER_REGISTERED_MOVE = 171;
 
-// -- タブ操作（Ctrl 併用）--
-/// `Ctrl+Insert`: カレントパスを新規タブで開く。
-pub const IDM_TAB_NEW: usize = 183;
-/// `Ctrl+F4`: アクティブタブを閉じる。
-pub const IDM_TAB_CLOSE: usize = 184;
-/// `Ctrl+PageUp`: 前のタブへ。
-pub const IDM_TAB_PREV: usize = 185;
-/// `Ctrl+PageDown`: 次のタブへ。
-pub const IDM_TAB_NEXT: usize = 186;
+    // -- ツリーフォーカス版（同キーだが list と別動作）--
+    /// ツリー `I`: ツリー選択パスのプロパティ。list `I`=[`IDM_FILE_INFO`] とは別経路（パス指定）。
+    IDM_TREE_INFO = 172;
+    /// ツリー `A`: ツリー選択パスの属性。list `A`=[`IDM_FILE_PROPERTIES`] とは別経路（パス指定）。
+    IDM_TREE_ATTRIBUTES = 173;
+    /// ツリー `T`: ツリー選択パスのタイムスタンプ更新（現状は未実装の予約 no-op）。
+    IDM_TREE_TIMESTAMP = 174;
 
-/// 選択項目の一括リネームダイアログを開く（#935、親 #43）。単一/複数で分岐する
-/// [`IDM_EDIT_RENAME`]（`F2` / `R`）とは別に、メニュー・コマンドパレットから常に
-/// 一括リネームを開くための明示コマンド。
-pub const IDM_BATCH_RENAME: usize = 187;
+    // -- 表示モード / Omnibar --
+    /// `1`: 単一ペイン表示へ。
+    IDM_VIEW_SINGLE_PANE = 175;
+    /// `2`: 2 ペイン表示へ。
+    IDM_VIEW_DUAL_PANE = 176;
+    /// `4`: アドレスバー（Omnibar）編集モードへフォーカス（#676）。
+    IDM_OMNIBAR_EDIT = 177;
 
-/// 選択ローカルファイルを Windows クリップボードへコピーする（#872）。既存の
-/// [`IDM_EDIT_COPY`]（`C`＝ペイン間転送）とは別動作で、`OleSetClipboard` に載せて
-/// Explorer など他アプリへ渡す。ローカル FS 限定。
-pub const IDM_CLIPBOARD_COPY: usize = 188;
-/// 選択ローカルファイルを Windows クリップボードへ切り取る（#872）。コピーに加えて
-/// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与し、貼り付け側に移動を指示する。
-/// 既存の [`IDM_EDIT_CUT`]（`M`＝ペイン間転送）とは別動作。ローカル FS 限定。
-pub const IDM_CLIPBOARD_CUT: usize = 189;
-/// Windows クリップボードのファイルをアクティブペインのカレントへ貼り付ける（#873）。
-/// `CFSTR_PREFERREDDROPEFFECT` に従ってコピー／移動を決め、外部ドロップ（#588）と同じ
-/// 転送経路へ流す。クリップボードに `CF_HDROP` があるときだけ有効。
-pub const IDM_CLIPBOARD_PASTE: usize = 190;
+    // -- 選択 / ナビゲーション --
+    /// `Space`: フォーカス項目の選択トグル＋次項目へ移動。
+    IDM_SELECT_TOGGLE = 178;
+    /// `Home`: 全選択トグル（全選択 ⇄ 全解除）。常時全選択の [`IDM_EDIT_SELECT_ALL`] とは別。
+    IDM_SELECT_ALL_TOGGLE = 179;
+    /// `End`: 予約キー（現状 no-op）。ItemListView 既定の末尾移動を横取りして無効化する。
+    IDM_NAV_END_RESERVED = 180;
+    /// `L`: 移動先ダイアログ（Goto）を開く。
+    IDM_NAV_GOTO = 181;
+    /// `\`（BACKSLASH）: カレントドライブのルートへ移動。
+    IDM_NAV_ROOT = 182;
 
-/// 選択項目のフルパスをテキストとしてクリップボードへコピーする（#863）。ファイルの実体を
-/// 載せる [`IDM_CLIPBOARD_COPY`] とは別で、載せるのは文字列（`CF_UNICODETEXT`）のみ。
-pub const IDM_COPY_PATH: usize = 193;
-/// 選択項目の名前（拡張子込み）だけをテキストとしてクリップボードへコピーする（#863）。
-pub const IDM_COPY_NAME: usize = 194;
-/// 選択項目が属するフォルダーのパスをテキストとしてクリップボードへコピーする（#863）。
-/// 既定のキー割当は持たず、コンテキストメニュー / メニューバー / コマンドパレットから実行する。
-pub const IDM_COPY_PARENT_PATH: usize = 195;
+    // -- タブ操作（Ctrl 併用）--
+    /// `Ctrl+Insert`: カレントパスを新規タブで開く。
+    IDM_TAB_NEW = 183;
+    /// `Ctrl+F4`: アクティブタブを閉じる。
+    IDM_TAB_CLOSE = 184;
+    /// `Ctrl+PageUp`: 前のタブへ。
+    IDM_TAB_PREV = 185;
+    /// `Ctrl+PageDown`: 次のタブへ。
+    IDM_TAB_NEXT = 186;
 
-/// `O`: 逆ペインをアクティブペインのパスへ合わせる（#869）。2 ペイン表示時のみ有効で、
-/// 遷移は通常のナビゲーション（履歴に積む）として行い、フォーカスとアクティブペインは動かさない。
-pub const IDM_PANE_SYNC_TO_OTHER: usize = 196;
-/// `Shift+O`: アクティブペインを逆ペインのパスへ合わせる（#869）。
-/// [`IDM_PANE_SYNC_TO_OTHER`] の逆方向。
-pub const IDM_PANE_SYNC_FROM_OTHER: usize = 197;
+    /// 選択項目の一括リネームダイアログを開く（#935、親 #43）。単一/複数で分岐する
+    /// [`IDM_EDIT_RENAME`]（`F2` / `R`）とは別に、メニュー・コマンドパレットから常に
+    /// 一括リネームを開くための明示コマンド。
+    IDM_BATCH_RENAME = 187;
+
+    /// 選択ローカルファイルを Windows クリップボードへコピーする（#872）。既存の
+    /// [`IDM_EDIT_COPY`]（`C`＝ペイン間転送）とは別動作で、`OleSetClipboard` に載せて
+    /// Explorer など他アプリへ渡す。ローカル FS 限定。
+    IDM_CLIPBOARD_COPY = 188;
+    /// 選択ローカルファイルを Windows クリップボードへ切り取る（#872）。コピーに加えて
+    /// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与し、貼り付け側に移動を指示する。
+    /// 既存の [`IDM_EDIT_CUT`]（`M`＝ペイン間転送）とは別動作。ローカル FS 限定。
+    IDM_CLIPBOARD_CUT = 189;
+    /// Windows クリップボードのファイルをアクティブペインのカレントへ貼り付ける（#873）。
+    /// `CFSTR_PREFERREDDROPEFFECT` に従ってコピー／移動を決め、外部ドロップ（#588）と同じ
+    /// 転送経路へ流す。クリップボードに `CF_HDROP` があるときだけ有効。
+    IDM_CLIPBOARD_PASTE = 190;
+
+    /// 選択項目のフルパスをテキストとしてクリップボードへコピーする（#863）。ファイルの実体を
+    /// 載せる [`IDM_CLIPBOARD_COPY`] とは別で、載せるのは文字列（`CF_UNICODETEXT`）のみ。
+    IDM_COPY_PATH = 193;
+    /// 選択項目の名前（拡張子込み）だけをテキストとしてクリップボードへコピーする（#863）。
+    IDM_COPY_NAME = 194;
+    /// 選択項目が属するフォルダーのパスをテキストとしてクリップボードへコピーする（#863）。
+    /// 既定のキー割当は持たず、コンテキストメニュー / メニューバー / コマンドパレットから実行する。
+    IDM_COPY_PARENT_PATH = 195;
+
+    /// `O`: 逆ペインをアクティブペインのパスへ合わせる（#869）。2 ペイン表示時のみ有効で、
+    /// 遷移は通常のナビゲーション（履歴に積む）として行い、フォーカスとアクティブペインは動かさない。
+    IDM_PANE_SYNC_TO_OTHER = 196;
+    /// `Shift+O`: アクティブペインを逆ペインのパスへ合わせる（#869）。
+    /// [`IDM_PANE_SYNC_TO_OTHER`] の逆方向。
+    IDM_PANE_SYNC_FROM_OTHER = 197;
+}
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
@@ -302,4 +350,79 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         SetMenu(window, Some(builder.build()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::itemviews::shell_context_menu::SHELL_CMD_FIRST;
+    use std::collections::HashMap;
+
+    /// コマンド id の重複を検出する（#1015）。
+    ///
+    /// `IDM_*` は離れた場所に群ごとに宣言されるうえ、値の重複はコンパイルエラーにならない。
+    /// #862 では新設の完全削除 id が [`IDM_EDIT_CUT`]（126）と衝突し、Shift+Delete が
+    /// 「切り取り」を実行するという形で**実機で初めて**露見した。検査対象は
+    /// [`ALL_MENU_IDS`]（`define_menu_ids!` が定義と同時に生成する）なので取りこぼしがない。
+    #[test]
+    fn menu_ids_are_unique() {
+        let mut seen: HashMap<usize, &str> = HashMap::new();
+        for &(name, id) in ALL_MENU_IDS {
+            if let Some(prev) = seen.insert(id, name) {
+                panic!(
+                    "コマンド id {id} が {prev} と {name} で重複している。\
+                     新しい id は ALL_MENU_IDS の最大値 + 1 を採ること（menu.rs 冒頭の採番規約）"
+                );
+            }
+        }
+    }
+
+    /// 独自コマンド id がシェルコンテキストメニュー帯（#797）へ踏み込まないこと。
+    ///
+    /// 踏み込むと `TrackPopupMenu` の戻り値からシェル項目と区別できなくなり、右クリック
+    /// メニューの選択が別コマンドとして実行される。
+    #[test]
+    fn menu_ids_stay_below_shell_band() {
+        let shell_first = SHELL_CMD_FIRST as usize;
+        for &(name, id) in ALL_MENU_IDS {
+            assert!(
+                id < shell_first,
+                "{name} = {id} がシェル帯（{shell_first:#x} 以降）に入っている"
+            );
+        }
+    }
+
+    /// `IDM_*` がマクロの外で定義されていないこと（#1015）。
+    ///
+    /// マクロの外に `pub const IDM_FOO: usize = 126;` と書くと [`ALL_MENU_IDS`] に載らず、
+    /// 上の重複検査をすり抜けたまま既存 id と衝突しうる（まさに #862 の再現）。定義箇所は
+    /// 本ファイルに閉じているため、自身のソースを読んで直接見張る。
+    #[test]
+    fn no_menu_ids_are_defined_outside_the_macro() {
+        // `define_menu_ids!` の展開テンプレート行は `pub const $name:` なのでここには掛からない。
+        let strays: Vec<&str> = include_str!("menu.rs")
+            .lines()
+            .filter(|l| l.trim_start().starts_with("pub const IDM_"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "IDM_* は define_menu_ids! の中で定義すること（マクロ外の定義は重複検査に載らない）: {strays:?}"
+        );
+    }
+
+    /// 一覧が空でない（マクロの展開が壊れていない）ことの番人。上の 2 テストは
+    /// [`ALL_MENU_IDS`] が空でも通ってしまうため。
+    #[test]
+    fn all_menu_ids_is_populated() {
+        assert!(
+            ALL_MENU_IDS.len() > 50,
+            "ALL_MENU_IDS の件数が想定より少ない: {}",
+            ALL_MENU_IDS.len()
+        );
+        assert!(
+            ALL_MENU_IDS
+                .iter()
+                .any(|&(name, id)| { name == "IDM_EDIT_CUT" && id == IDM_EDIT_CUT })
+        );
+    }
 }

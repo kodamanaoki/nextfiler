@@ -899,13 +899,36 @@ mod tests {
             .collect()
     }
 
+    /// 同じ id を 2 度掲載していないこと。
+    ///
+    /// **`IDM_*` 定数どうしの値の衝突はここでは検出できない**（レジストリ未掲載の
+    /// [`menu::IDM_EDIT_CUT`] のような定数が対象外になるため）。定数側の重複は
+    /// `menu` モジュールの `menu_ids_are_unique` が [`menu::ALL_MENU_IDS`] 全体を見て落とす。
     #[test]
     fn ids_are_unique() {
-        let mut ids: Vec<usize> = COMMANDS.iter().map(|c| c.id).collect();
-        ids.sort_unstable();
-        let len = ids.len();
-        ids.dedup();
-        assert_eq!(ids.len(), len, "コマンド id は重複しない");
+        let mut seen = std::collections::HashSet::new();
+        for c in COMMANDS {
+            assert!(
+                seen.insert(c.id),
+                "コマンド id {} が COMMANDS に重複掲載されている",
+                c.id
+            );
+        }
+    }
+
+    /// レジストリの id がすべて `menu.rs` 由来であること（#1015）。
+    ///
+    /// `Command { id: 198, .. }` のように定数を介さず生の数値を書くと、`menu` 側の重複検査を
+    /// すり抜けたまま既存 id と衝突しうる。ここで両者を突き合わせて塞ぐ。
+    #[test]
+    fn registry_ids_are_defined_in_menu() {
+        for c in COMMANDS {
+            assert!(
+                menu::ALL_MENU_IDS.iter().any(|&(_, id)| id == c.id),
+                "レジストリの id={} に対応する IDM_* 定数が menu.rs に無い",
+                c.id
+            );
+        }
     }
 
     #[test]
