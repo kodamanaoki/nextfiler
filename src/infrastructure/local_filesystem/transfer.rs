@@ -11,8 +11,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
-    SHCreateItemFromParsingName,
+    FOF_ALLOWUNDO, FOF_SILENT, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -107,8 +107,13 @@ pub fn move_items(
 /// スナップショットと突き合わせて `Vec<TransferDest>` を返す（Undo 基盤 #560）。
 ///
 /// 競合（同名宛先）は OS のネイティブ確認ダイアログ（置換/スキップ/比較）とフォルダーマージに
-/// 委ねる（`FOF_ALLOWUNDO` のみ指定し `FOF_NOCONFIRMATION` は付けない）。これにより Explorer と
-/// 同一の上書き挙動になる（#576）。上書きが起きた項目は逆操作で旧内容を失うため Undo 対象外。
+/// 委ねる（`FOF_NOCONFIRMATION` は付けない）。これにより Explorer と同一の上書き挙動になる
+/// （#576）。上書きが起きた項目は逆操作で旧内容を失うため Undo 対象外。
+///
+/// 一方 `FOF_SILENT` は指定し、シェル標準の進捗ダイアログは抑止する（#1021）。進捗表示と
+/// キャンセルは上の `ProgressSink` 経由で自前の進捗ダイアログが担っており、シェル側を出すと
+/// 二重表示になるため。`FOF_SILENT` は確認 UI・エラー UI とは独立したフラグなので、上記の
+/// 上書き確認は従来どおり出る。
 fn transfer_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -160,7 +165,7 @@ fn transfer_items(
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO)
+            .SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT)
             .map_err(|e| AppError::Io(e.into()))?;
 
         let cancel_ptr = cancellation_token.map(|t| t as *const _);
@@ -273,6 +278,12 @@ fn build_outcomes(
         .collect()
 }
 
+/// 単一項目を同じ親フォルダーへ別名でコピーする（複製）。
+///
+/// copy/move と違い `FOF_SILENT` は**付けない**（#1021）。`DuplicateJob` は `JobContext` を
+/// 使わず、この関数も `ProgressSink` を `Advise` しないため進捗通知が一切発生せず、自前の
+/// 進捗ダイアログは生成されない（生成条件は最初の進捗通知受信。`docs/specs/ui/dialogs/progress.md`）。
+/// ここでシェル進捗まで消すと、大きなファイルの複製中に進捗もキャンセル手段も無くなる。
 pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
     validation::validate_file_name(new_name)?;
     let src = crate::domain::virtual_path::normalize_path_buf(src);
