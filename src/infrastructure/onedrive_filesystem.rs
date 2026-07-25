@@ -418,13 +418,19 @@ impl GraphFileSystem<OneDriveProvider> {
 /// （項目パスのパーセントエンコードが `build_graph_url` と同じ規則のため）。
 const PERSONAL_DOCS_HOST: &str = "https://d.docs.live.net";
 
-/// CID として使える文字列（16進のみ）なら小文字化して返す。
+/// CID として解釈できる文字列なら小文字化して返す。
 ///
 /// Graph の `/me/drive` が返す個人用ドライブ ID は CID そのもの。アイテム ID 由来だと
-/// `155619F8C0A76AC3!123` のように大文字になりうるため、実機で確定した小文字形へ揃える。
+/// `155619F8C0A76AC3!123` のように大文字＋サフィックス付きになりうるため、`!` 以降を
+/// 落として実機で確定した小文字形へ揃える。
+///
+/// CID は 64bit 値の 16 進表記なので長さで Business のドライブ ID（`b!Ci8…`）と切り分ける。
+/// `!` で切るだけだと Business の `b!…` が「1 桁の 16 進」として通ってしまう。
 fn normalize_cid(raw: &str) -> Option<String> {
+    const CID_HEX_LEN: std::ops::RangeInclusive<usize> = 8..=16;
+
     let candidate = raw.split('!').next().unwrap_or(raw);
-    if !candidate.is_empty() && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+    if CID_HEX_LEN.contains(&candidate.len()) && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
         Some(candidate.to_ascii_lowercase())
     } else {
         None

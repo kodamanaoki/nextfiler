@@ -25,6 +25,7 @@
 //! アドレスバーへ貼り戻せる正規表現を採る。OneDrive / SharePoint / Dropbox は
 //! [`VirtualPath`] が保持している値がそもそも webUrl なので両立する。
 
+use crate::domain::cloud_web_url::{box_web_url, google_drive_web_url};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 
 /// クリップボードへ載せるパステキストの種類（#863）。
@@ -133,8 +134,8 @@ pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
         VirtualPath::OneDrive { url }
         | VirtualPath::SharePoint { url }
         | VirtualPath::Dropbox { url } => url.clone(),
-        VirtualPath::GoogleDrive { segments } => google_drive_web_url(segments),
-        VirtualPath::Box { segments } => box_web_url(segments, is_dir),
+        VirtualPath::GoogleDrive { segments } => google_drive_web_url(last_segment_id(segments)),
+        VirtualPath::Box { segments } => box_web_url(last_segment_id(segments), is_dir),
         // WebDAV は中身が素の HTTP(S) なので、ブラウザで開ける URL へ戻す。
         VirtualPath::WebDav {
             host,
@@ -149,32 +150,10 @@ pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
     }
 }
 
-/// Google Drive の項目 ID からブラウザで開ける URL を作る。
-///
-/// `open?id=` はファイル・フォルダーのどちらでも Google 側が適切なビューへ振り分けるため、
-/// 種別を知らなくてよい。ルート（`root`）だけは ID を持たないマイドライブなので固定 URL。
-fn google_drive_web_url(segments: &[(String, String)]) -> String {
-    match segments.last() {
-        Some((id, _)) if id != "root" => {
-            format!("https://drive.google.com/open?id={}", id)
-        }
-        _ => "https://drive.google.com/drive/my-drive".to_string(),
-    }
-}
-
-/// Box の項目 ID からブラウザで開ける URL を作る。Box の Web URL はファイルとフォルダーで
-/// 経路が異なるため `is_dir` で分岐する。ルートフォルダーの ID は `0`。
-fn box_web_url(segments: &[(String, String)], is_dir: bool) -> String {
-    let id = segments
-        .last()
-        .map(|(id, _)| id.as_str())
-        .unwrap_or("0")
-        .to_string();
-    if is_dir || id == "0" {
-        format!("https://app.box.com/folder/{}", id)
-    } else {
-        format!("https://app.box.com/file/{}", id)
-    }
+/// ID チェーン（`(id, 表示名)` の並び）の末尾＝その項目自身の ID。空なら `""`
+/// （URL 合成側がサービスごとのルート扱いへ落とす）。
+fn last_segment_id(segments: &[(String, String)]) -> &str {
+    segments.last().map(|(id, _)| id.as_str()).unwrap_or("")
 }
 
 /// WebDAV の接続情報をブラウザで開ける HTTP(S) URL にする。

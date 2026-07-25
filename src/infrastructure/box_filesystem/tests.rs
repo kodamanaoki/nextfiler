@@ -2,7 +2,9 @@ use super::*;
 use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, FileType, WritableFileSystem, collect_directory};
+use crate::domain::file_system::{
+    FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
+};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
@@ -617,4 +619,24 @@ async fn test_open_write_chunked_session_commit() {
 #[test]
 fn test_does_not_declare_permanent_delete() {
     assert!(!BoxProvider::create().deletes_permanently());
+}
+
+// ─── 外部オープン（#858）─────────────────────────────────────────────────────
+
+/// Box の Web URL は id だけで決まるため API 往復なしで合成する。実行経路から渡るのは
+/// 非ディレクトリ項目なのでファイル URL（`/file/{id}`）になる。
+#[test]
+fn browser_url_is_synthesized_from_the_item_id() {
+    let fs = create_test_fs("https://api.box.com/2.0");
+    assert_eq!(
+        fs.browser_url(&PathBuf::from("box://123456")).unwrap(),
+        "https://app.box.com/file/123456"
+    );
+}
+
+/// Box は Office 直リンクを持たないため、実行は必ずブラウザ経路へ落ちる（#858）。
+#[test]
+fn document_url_is_unavailable() {
+    let fs = create_test_fs("https://api.box.com/2.0");
+    assert!(fs.document_url(&PathBuf::from("box://123456")).is_err());
 }

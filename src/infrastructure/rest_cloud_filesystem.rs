@@ -210,6 +210,23 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     ) -> VirtualPath {
         path
     }
+
+    /// 項目を既定ブラウザで表示するための Web URL（#858）。
+    ///
+    /// 既定は「開く先が無い」。簡易REST三種はいずれもこれを実装し、Enter / ダブルクリック
+    /// での実行をブラウザ表示へつなげる。デスクトップ Office 用の直リンクは 3 者とも
+    /// 持たないため、[`WebOpenableFileSystem::document_url`](crate::domain::file_system::WebOpenableFileSystem::document_url)
+    /// は既定（`Err`）のままで、実行は必ずこちらへ落ちる。
+    ///
+    /// `resolve_existing` 同様、API 往復が要る provider は `fs` から HTTP コンテキストを
+    /// 組んで `block_on_async` する。
+    fn browser_url(
+        &self,
+        _fs: &RestCloudFileSystem<Self>,
+        _path: &Path,
+    ) -> Result<String, AppError> {
+        Err(AppError::ExternalOpenUnavailable)
+    }
 }
 
 /// 簡易REST三種共通の汎用ファイルシステム。provider 固有点を [`CloudProvider`] に委ね、
@@ -415,8 +432,25 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         Some(self)
     }
 
+    /// OS シェルで直接実行できない代わりに、ブラウザ経由の外部オープンに対応する（#858）。
+    /// 実際に URL を出せるかは provider の [`CloudProvider::browser_url`] 次第で、
+    /// 出せない場合は実行時に「開く先が無い」旨が通知される。
+    fn as_web_openable(&self) -> Option<&dyn crate::domain::file_system::WebOpenableFileSystem> {
+        Some(self)
+    }
+
     fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
         self.provider.resolve_virtual_path(self, path)
+    }
+}
+
+// ─── WebOpenableFileSystem トレイト実装（#858）────────────────────────────
+
+impl<P: CloudProvider> crate::domain::file_system::WebOpenableFileSystem
+    for RestCloudFileSystem<P>
+{
+    fn browser_url(&self, path: &Path) -> Result<String, AppError> {
+        self.provider.browser_url(self, path)
     }
 }
 

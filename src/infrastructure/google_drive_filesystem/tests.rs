@@ -2,7 +2,9 @@ use super::*;
 use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, FileType, WritableFileSystem, collect_directory};
+use crate::domain::file_system::{
+    FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
+};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
 use mockito::{Matcher, Server};
@@ -617,4 +619,58 @@ fn test_delete_items_falls_back_to_file_id_without_names() {
 #[test]
 fn test_declares_permanent_delete() {
     assert!(GoogleDriveProvider::create().deletes_permanently());
+}
+
+// ─── 外部オープン（#858）─────────────────────────────────────────────────────
+
+/// ブラウザ用 URL は `files.get` の `webViewLink` をそのまま使う。
+/// ID からの合成（`open?id=`）ではドキュメント種別ごとの正しいエディター URL にならない。
+#[test]
+fn browser_url_uses_web_view_link() {
+    let mut server = Server::new();
+    let m = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
+        .match_query(Matcher::UrlEncoded(
+            "fields".into(),
+            "id,name,mimeType,webViewLink".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{"id":"ABC","name":"q4.xlsx","mimeType":"application/vnd.ms-excel",
+                "webViewLink":"https://docs.google.com/spreadsheets/d/ABC/edit?usp=drivesdk"}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let url = fs.browser_url(&PathBuf::from("gdrive://ABC")).unwrap();
+
+    assert_eq!(
+        url,
+        "https://docs.google.com/spreadsheets/d/ABC/edit?usp=drivesdk"
+    );
+    m.assert();
+}
+
+/// `webViewLink` が返らない項目は無反応にせずエラーにする（呼び出し元がトーストで知らせる）。
+#[test]
+fn browser_url_errors_without_web_view_link() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"id":"ABC","name":"q4.xlsx","mimeType":"application/vnd.ms-excel"}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    assert!(fs.browser_url(&PathBuf::from("gdrive://ABC")).is_err());
+}
+
+/// Google Drive は Office 直リンクを持たないため、実行は必ずブラウザ経路へ落ちる（#858）。
+/// `document_url` は API を叩かずに即 `Err` であること（無駄な往復を作らない）。
+#[test]
+fn document_url_is_unavailable() {
+    let fs = create_test_fs("https://www.googleapis.com/drive/v3");
+    assert!(fs.document_url(&PathBuf::from("gdrive://ABC")).is_err());
 }

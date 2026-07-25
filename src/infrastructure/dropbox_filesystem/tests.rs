@@ -11,7 +11,9 @@ use super::{DropboxFileSystem, DropboxProvider, header_safe_json};
 use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, FileType, WritableFileSystem, collect_directory};
+use crate::domain::file_system::{
+    FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
+};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use mockito::{Matcher, Server};
@@ -725,4 +727,42 @@ fn open_write_large_uses_upload_session() {
 #[test]
 fn test_does_not_declare_permanent_delete() {
     assert!(!DropboxProvider::create().deletes_permanently());
+}
+
+// ─── 外部オープン（#858）─────────────────────────────────────────────────────
+
+/// Dropbox Web はフォルダーを開いて 1 件をプレビューする作りなので、項目 URL を
+/// `…/home/{親}?preview={名前}` へ整える。API 往復は不要。
+#[test]
+fn browser_url_points_at_the_file_preview() {
+    let fs = create_test_fs("https://api.dropboxapi.com/2");
+    let url = fs
+        .browser_url(&PathBuf::from(
+            "https://www.dropbox.com/home/Work/Reports/q4.xlsx",
+        ))
+        .unwrap();
+    assert_eq!(
+        url,
+        "https://www.dropbox.com/home/Work/Reports?preview=q4.xlsx"
+    );
+}
+
+/// ルート直下のファイルでも親は `…/home` になり、形が崩れない。
+#[test]
+fn browser_url_handles_root_level_file() {
+    let fs = create_test_fs("https://api.dropboxapi.com/2");
+    let url = fs
+        .browser_url(&PathBuf::from("https://www.dropbox.com/home/q4.xlsx"))
+        .unwrap();
+    assert_eq!(url, "https://www.dropbox.com/home?preview=q4.xlsx");
+}
+
+/// Dropbox は Office 直リンクを持たないため、実行は必ずブラウザ経路へ落ちる（#858）。
+#[test]
+fn document_url_is_unavailable() {
+    let fs = create_test_fs("https://api.dropboxapi.com/2");
+    assert!(
+        fs.document_url(&PathBuf::from("https://www.dropbox.com/home/q4.xlsx"))
+            .is_err()
+    );
 }

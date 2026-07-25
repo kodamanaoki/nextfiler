@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod cloud_web_url;
 pub mod config;
 pub mod connection_profile;
 pub mod connection_provider;

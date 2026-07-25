@@ -1,6 +1,7 @@
 use super::*;
 use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
+use crate::domain::file_system::WebOpenableFileSystem;
 use crate::infrastructure::graph_api_utils;
 use mockito::Server;
 use std::sync::Arc;
@@ -510,7 +511,6 @@ async fn test_list_directory_429_returns_error() {
 // Office URI（`ofe|u|`）は直リンクしか受け付けないため実機で開けなかった。
 #[test]
 fn test_business_urls_are_the_item_path_itself() {
-    use crate::domain::file_system::WebOpenableFileSystem;
     let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
     let url = "https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx";
     assert_eq!(fs.document_url(&PathBuf::from(url)).unwrap(), url);
@@ -521,7 +521,6 @@ fn test_business_urls_are_the_item_path_itself() {
 // （空文字や内部表現を Office URI へ埋め込むと不可解な起動失敗になる）。
 #[test]
 fn test_business_urls_reject_non_http_path() {
-    use crate::domain::file_system::WebOpenableFileSystem;
     let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
     for p in ["", r"C:\tmp\a.xlsx", "onedrive-root://"] {
         assert!(
@@ -546,6 +545,158 @@ fn test_business_declares_web_openable_capability() {
         fs.as_shell_actionable().is_none(),
         "OS シェルでは直接実行できないため None のままであるべき"
     );
+}
+
+// ─── 個人用 OneDrive の直リンク（#858）───────────────────────────────────
+
+// CID は実機で確定した**小文字 16 進**へ揃える。アイテム ID 由来だと
+// `155619F8C0A76AC3!123` のように大文字＋サフィックス付きで来るため、`!` 以降を落として
+// 小文字化する。16 進以外（Business のドライブ ID 等）は CID ではないので弾く。
+#[test]
+fn test_normalize_cid() {
+    assert_eq!(
+        normalize_cid("155619F8C0A76AC3!123").as_deref(),
+        Some("155619f8c0a76ac3")
+    );
+    assert_eq!(
+        normalize_cid("155619f8c0a76ac3").as_deref(),
+        Some("155619f8c0a76ac3")
+    );
+    // Business のドライブ ID。`!` で切るだけだと "b" が 16 進として通ってしまうため、
+    // 長さでも弾いていることを押さえる。
+    assert_eq!(normalize_cid("b!x-9Zk2QWEQ").as_deref(), None);
+    assert_eq!(normalize_cid("").as_deref(), None);
+}
+
+// `/me/drive` の `id` が CID として読めないときのフォールバック経路。
+#[test]
+fn test_cid_from_web_url() {
+    assert_eq!(
+        cid_from_web_url("https://onedrive.live.com/?cid=155619F8C0A76AC3").as_deref(),
+        Some("155619f8c0a76ac3")
+    );
+    assert_eq!(
+        cid_from_web_url("https://onedrive.live.com/").as_deref(),
+        None
+    );
+}
+
+// 個人用の Office 直リンクは `https://d.docs.live.net/{CID}/{item_path}`。
+//
+// パス部の組み立ては項目パスと同じ `build_graph_url` なので、非 ASCII のフォルダー名は
+// Excel の「パスのコピー」が返す URL とバイト単位で一致する（"ドキュメント" →
+// `%E3%83%89%E3%82%AD%E3%83%A5%E3%83%A1%E3%83%B3%E3%83%88`）。
+// 注: `document_url` / `browser_url` は同期メソッドで内部が `block_on_async` のため、
+// `#[tokio::test]` の中で呼ぶとランタイムの二重駆動でハングする。同期テスト＋同期
+// `Server::new()` で書くこと。
+#[test]
+fn test_personal_document_url_uses_docs_live_net() {
+    let mut server = Server::new();
+    let drive = server
+        .mock("GET", "/me/drive")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"id":"155619f8c0a76ac3","webUrl":"https://onedrive.live.com/?cid=155619f8c0a76ac3"}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let url = fs
+        .document_url(&PathBuf::from(
+            "https://onedrive.live.com/%E3%83%89%E3%82%AD%E3%83%A5%E3%83%A1%E3%83%B3%E3%83%88/Book.xlsx",
+        ))
+        .unwrap();
+
+    assert_eq!(
+        url,
+        "https://d.docs.live.net/155619f8c0a76ac3/%E3%83%89%E3%82%AD%E3%83%A5%E3%83%A1%E3%83%B3%E3%83%88/Book.xlsx"
+    );
+    drive.assert();
+}
+
+// CID はログイン中不変なので、2 回目以降は `/me/drive` を叩き直さない。
+// 実行のたびに往復すると UI スレッドが毎回待たされる。
+#[test]
+fn test_personal_cid_is_cached_across_calls() {
+    let mut server = Server::new();
+    let drive = server
+        .mock("GET", "/me/drive")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"id":"155619f8c0a76ac3"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let path = PathBuf::from("https://onedrive.live.com/Documents/Book.xlsx");
+    let first = fs.document_url(&path).unwrap();
+    let second = fs.document_url(&path).unwrap();
+
+    assert_eq!(first, second);
+    drive.assert();
+}
+
+// `/me/drive` の `id` が CID として読めなければ、同じ応答の `webUrl` の `cid=` を使う。
+#[test]
+fn test_personal_cid_falls_back_to_web_url() {
+    let mut server = Server::new();
+    let drive = server
+        .mock("GET", "/me/drive")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{"id":"b!not-a-cid","webUrl":"https://onedrive.live.com/?cid=155619F8C0A76AC3"}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let url = fs
+        .document_url(&PathBuf::from("https://onedrive.live.com/Book.xlsx"))
+        .unwrap();
+
+    assert_eq!(url, "https://d.docs.live.net/155619f8c0a76ac3/Book.xlsx");
+    drive.assert();
+}
+
+// ドライブルート自身には開くべきドキュメントが無い。CID を取りに行く前に弾く。
+#[test]
+fn test_personal_document_url_rejects_drive_root() {
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
+    assert!(
+        fs.document_url(&PathBuf::from("https://onedrive.live.com"))
+            .is_err()
+    );
+}
+
+// ブラウザ用は Graph の `webUrl`（実 URL）。`d.docs.live.net` の直リンクはブラウザで
+// 開くと認証を求められるため流用できない。
+#[test]
+fn test_personal_browser_url_uses_graph_web_url() {
+    let mut server = Server::new();
+    let item = server
+        .mock("GET", "/me/drive/root:/Documents/Book.xlsx")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "select".into(),
+            "id,webUrl".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{"id":"155619F8C0A76AC3!123","webUrl":"https://onedrive.live.com/?cid=155619f8c0a76ac3&id=155619F8C0A76AC3%21123"}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let url = fs
+        .browser_url(&PathBuf::from(
+            "https://onedrive.live.com/Documents/Book.xlsx",
+        ))
+        .unwrap();
+
+    assert_eq!(
+        url,
+        "https://onedrive.live.com/?cid=155619f8c0a76ac3&id=155619F8C0A76AC3%21123"
+    );
+    item.assert();
 }
 
 // 個人用 OneDrive も能力を宣言する（#858）。

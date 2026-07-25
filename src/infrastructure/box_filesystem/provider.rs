@@ -483,6 +483,25 @@ impl CloudProvider for BoxProvider {
         Err(AppError::Unsupported)
     }
 
+    /// `box://{id}` から Box Web の URL を合成する（#858）。
+    ///
+    /// Box の Web URL は id だけで決まるため API 往復は要らない。実行経路から呼ばれるのは
+    /// 非ディレクトリ項目だけなのでファイル URL（`/file/{id}`）を組む。
+    fn browser_url(
+        &self,
+        _fs: &RestCloudFileSystem<Self>,
+        path: &Path,
+    ) -> Result<String, AppError> {
+        let id = extract_file_id(path);
+        if id.is_empty() {
+            return Err(AppError::BoxError(format!(
+                "No Box item id in path: {}",
+                path.display()
+            )));
+        }
+        Ok(crate::domain::cloud_web_url::box_web_url(&id, false))
+    }
+
     fn resolve_existing(
         &self,
         fs: &RestCloudFileSystem<Self>,
