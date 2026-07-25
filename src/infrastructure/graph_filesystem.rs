@@ -333,50 +333,6 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         ))
     }
 
-    // ─── web_url（#857）──────────────────────────────────────────────────
-
-    /// 項目の `webUrl`（ブラウザ／デスクトップ Office が解釈できる正規 URL）を取得する。
-    ///
-    /// リスト結果の `FileItem.path` は `build_result_path` による**合成 URL** であり、
-    /// ライブラリ名の表記ゆれなどで実際の `webUrl` と一致するとは限らない。Office に
-    /// 確実に開かせるため、ここは合成せず Graph の値をそのまま返す。
-    pub(crate) async fn web_url_async(&self, path: &Path) -> Result<String, AppError> {
-        let ctx = self.provider.resolve_context(self, path).await?;
-        let content_root = P::content_root(self, &ctx);
-        let token = self.get_token()?;
-
-        let url = item_url(&content_root, P::item_path(&ctx));
-
-        let response = self
-            .client
-            .get(&url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| P::make_error(e.to_string()))?;
-
-        if P::should_refresh_on_unauthorized()
-            && response.status() == reqwest::StatusCode::UNAUTHORIZED
-        {
-            return Err(AppError::Unauthorized);
-        }
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(AppError::PathNotFound(path.display().to_string()));
-        }
-        let response =
-            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
-                .await?;
-
-        let gi: GraphItem = response
-            .json()
-            .await
-            .map_err(|e| P::make_error(e.to_string()))?;
-
-        gi.web_url
-            .filter(|u| !u.is_empty())
-            .ok_or_else(|| P::make_error(format!("Item has no webUrl: {}", path.display())))
-    }
-
     // ─── exists ──────────────────────────────────────────────────────────
 
     pub(crate) async fn exists_async(&self, path: &Path) -> Result<bool, AppError> {
@@ -769,15 +725,23 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
 // ─── WebOpenableFileSystem 実装（#857）────────────────────────────────────
 
 impl<P: GraphProvider> WebOpenableFileSystem for GraphFileSystem<P> {
-    /// 401 を受けたら（SharePoint のみ）リフレッシュして 1 回だけ再試行する。
-    /// `list_directory` と同型の再試行で、`block_in_place` を使わない同期文脈で行う。
+    /// Graph 双子のパスは `build_result_path` が組み立てた **ドキュメントの直リンク**
+    /// （`https://{site}/{library}/{item_path}`）そのもの。API 往復なしでそれを返す。
+    ///
+    /// Graph の `webUrl` フィールドは使わない。テナント／ライブラリの設定次第で
+    /// `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default` という
+    /// **Web ビューアーの URL** を返すことがあり、Office URI（`ofe|u|`）は直リンクしか
+    /// 受け付けないため「指定されたコマンドを認識できなかった」で失敗する（実機で確認）。
+    ///
+    /// 共有リンク経由の一覧（`list_sharing_url`）だけは項目パスが Graph の `webUrl` 由来の
+    /// ため同じ制約を受けうる。その場合も URL としては有効なので、ブラウザ経路は機能する。
     fn web_url(&self, path: &Path) -> Result<String, AppError> {
-        let result = block_on_async(self.web_url_async(path))?;
-        if P::should_refresh_on_unauthorized() && matches!(result, Err(AppError::Unauthorized)) {
-            self.auth_service.force_refresh()?;
-            return block_on_async(self.web_url_async(path))?;
+        let url = path.to_string_lossy();
+        if url.starts_with("https://") || url.starts_with("http://") {
+            Ok(url.into_owned())
+        } else {
+            Err(P::make_error(format!("Not a web URL: {url}")))
         }
-        result
     }
 }
 

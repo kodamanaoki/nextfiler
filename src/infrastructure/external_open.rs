@@ -4,6 +4,9 @@
 //! （`ms-excel:ofe|u|…`、[`crate::domain::office_uri`]）やその Web URL で開くための
 //! 最小ヘルパー。ファイルパスの実行はシェル能力（`ShellActionFileSystem`）の担当で、
 //! こちらは **URI 専用**。
+//!
+//! Office URI が区切りに使うパイプ `|` は `ShellExecuteW` をそのまま通り、登録ハンドラー
+//! （`protocolhandler.exe "%1"`）へ届く（実機で確認済み）。URI 側を細工する必要はない。
 
 use crate::domain::error::AppError;
 use windows::Win32::Foundation::HWND;
@@ -18,6 +21,8 @@ use windows::core::PCWSTR;
 /// [`AppError::ExternalOpenFailed`] にしてスキーム名を添えて返す。呼び出し側は
 /// トーストで通知し、無反応にしないこと。
 pub fn open_uri(uri: &str, window: Option<isize>) -> Result<(), AppError> {
+    log::info!("open_uri: {uri}");
+
     let uri_wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
     let hwnd = window.map(|w| HWND(w as *mut _));
 

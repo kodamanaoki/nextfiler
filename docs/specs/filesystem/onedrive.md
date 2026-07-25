@@ -286,7 +286,7 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /me/drive/root:/{path}:/copy` |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /me/drive/root:/{path}:/children` |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /me/drive/root:/{path}:/content` |
-| Web URL 取得 | `web_url` | ✅ 実装済 | `GET /me/drive/root:/{path}` の `webUrl` |
+| Web URL 取得 | `web_url` | ✅ 実装済 | （API 呼び出しなし。項目パスがそのまま直リンク） |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
 

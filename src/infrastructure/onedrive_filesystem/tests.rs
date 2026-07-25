@@ -502,92 +502,31 @@ async fn test_list_directory_429_returns_error() {
 
 // ─── web_url（外部オープン用 URL、#857）───────────────────────────────────
 
-// 実行時の外部オープンでは、一覧結果の合成パスではなく Graph の webUrl を使う。
-// `GET {content_root}/root:/{item_path}` の `webUrl` がそのまま返ること。
-#[tokio::test]
-async fn test_web_url_returns_graph_web_url() {
-    let mut server = Server::new_async().await;
-
-    let _mock = server
-        .mock("GET", "/me/drive/root:/work/report.xlsx")
-        .match_header("authorization", "Bearer dummy_token")
-        .with_status(200)
-        .with_body(
-            r#"{
-                "name": "report.xlsx",
-                "size": 1024,
-                "lastModifiedDateTime": "2026-03-01T00:00:00Z",
-                "webUrl": "https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx"
-            }"#,
-        )
-        .create_async()
-        .await;
-
-    let fs = create_test_fs(&server.url(), OneDriveType::Business);
-    let path =
-        PathBuf::from("https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx");
-    let url = fs.web_url_async(&path).await.unwrap();
-
-    assert_eq!(
-        url,
-        "https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx"
-    );
-    _mock.assert_async().await;
+// 外部オープン用 URL は API 往復なしで**項目パスそのもの**（ドキュメントの直リンク）。
+//
+// Graph の `webUrl` フィールドは使わない。テナント設定次第で
+// `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&…` という Web ビューアー URL を返すことがあり、
+// Office URI（`ofe|u|`）は直リンクしか受け付けないため実機で開けなかった。
+#[test]
+fn test_web_url_is_the_item_path_itself() {
+    use crate::domain::file_system::WebOpenableFileSystem;
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
+    let url = "https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx";
+    assert_eq!(fs.web_url(&PathBuf::from(url)).unwrap(), url);
 }
 
-// webUrl を持たない項目は Ok("") ではなくエラーにする
-// （空 URL を Office URI へ埋め込むと不可解な起動失敗になるため）。
-#[tokio::test]
-async fn test_web_url_missing_field_returns_error() {
-    let mut server = Server::new_async().await;
-
-    let _mock = server
-        .mock("GET", "/me/drive/root:/work/report.xlsx")
-        .with_status(200)
-        .with_body(
-            r#"{
-                "name": "report.xlsx",
-                "size": 1024,
-                "lastModifiedDateTime": "2026-03-01T00:00:00Z"
-            }"#,
-        )
-        .create_async()
-        .await;
-
-    let fs = create_test_fs(&server.url(), OneDriveType::Business);
-    let path =
-        PathBuf::from("https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx");
-    let result = fs.web_url_async(&path).await;
-
-    assert!(
-        matches!(result, Err(AppError::OneDriveError(ref m)) if m.contains("webUrl")),
-        "webUrl 欠落はエラーにするべき: {result:?}"
-    );
-    _mock.assert_async().await;
-}
-
-// 存在しない項目（404）は PathNotFound になること。
-#[tokio::test]
-async fn test_web_url_not_found() {
-    let mut server = Server::new_async().await;
-
-    let _mock = server
-        .mock("GET", "/me/drive/root:/work/report.xlsx")
-        .with_status(404)
-        .with_body(r#"{"error": {"code": "itemNotFound"}}"#)
-        .create_async()
-        .await;
-
-    let fs = create_test_fs(&server.url(), OneDriveType::Business);
-    let path =
-        PathBuf::from("https://contoso-my.sharepoint.com/personal/user/Documents/work/report.xlsx");
-    let result = fs.web_url_async(&path).await;
-
-    assert!(
-        matches!(result, Err(AppError::PathNotFound(_))),
-        "404 は PathNotFound になるべき: {result:?}"
-    );
-    _mock.assert_async().await;
+// http(s) でないパスは外部オープンに使えないためエラーにする
+// （空文字や内部表現を Office URI へ埋め込むと不可解な起動失敗になる）。
+#[test]
+fn test_web_url_rejects_non_http_path() {
+    use crate::domain::file_system::WebOpenableFileSystem;
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
+    for p in ["", r"C:\tmp\a.xlsx", "onedrive-root://"] {
+        assert!(
+            fs.web_url(&PathBuf::from(p)).is_err(),
+            "{p} は Web URL ではない"
+        );
+    }
 }
 
 // クラウド FS は外部オープン能力（#857）を宣言すること。

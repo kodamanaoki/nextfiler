@@ -272,7 +272,7 @@ parentReference の組み立てだけを差し込む。
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /drives/{id}/root:/{parentPath}:/children`（ライブラリルート直下は `POST /drives/{id}/root/children`） |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /drives/{id}/root:/{path}:/content` |
-| Web URL 取得 | `web_url` | ✅ 実装済 | `GET /drives/{id}/root:/{path}` の `webUrl` |
+| Web URL 取得 | `web_url` | ✅ 実装済 | （API 呼び出しなし。項目パスがそのまま直リンク） |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
 
@@ -289,8 +289,19 @@ SharePoint 上のファイルは OS シェルで直接実行できないため�
   渡さない）。拡張子→スキームの対応表は `domain/office_uri.rs`。
 - それ以外 → `webUrl` をそのまま既定ハンドラー（ブラウザ）へ渡す。
 
-URL は一覧結果の合成パス（`build_sharepoint_url`）ではなく **Graph の `webUrl`** を使う。
-合成パスはライブラリ名の表記次第で実 URL と一致しないことがあり、Office 側が開けないため。
+URL には **`build_sharepoint_url` が組み立てた項目パスそのもの**（`https://{site}/{library}/{item_path}`）
+を使い、Graph API は呼ばない。
+
+Graph の `webUrl` フィールドは使わないこと。テナント／ライブラリの設定次第で
+
+```
+https://{site}/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default&mobileredirect=true
+```
+
+という **Web ビューアーの URL** を返すことがあり、Office URI（`ofe|u|`）は直リンクしか
+受け付けないため「Office は指定されたコマンドを認識できなかったため、この操作は実行できません
+でした。」で失敗する（実機で確認）。同じ URL でも直リンク形式なら Excel が開く。
+
 起動に失敗した場合（Office 未インストール等でスキーム未登録）は `ExternalOpenFailed` を
 トーストで通知し、無反応にしない。
 
