@@ -294,9 +294,20 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 
 OneDrive 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
 `WebOpenableFileSystem` を提供する。Office ファイルは Office URI スキーム
-（`ms-excel:ofe|u|{webUrl}` 等）でデスクトップ Office を直接開き、それ以外は `webUrl` を
-既定ハンドラー（ブラウザ）へ渡す。SharePoint と完全に同一の経路で、詳細は
+（`ms-excel:ofe|u|{直リンク}` 等）でデスクトップ Office を直接開き、それ以外は URL を
+既定ハンドラー（ブラウザ）へ渡す。経路は SharePoint と共通で、詳細は
 [sharepoint.md](sharepoint.md) の 5.1.1 を参照（Graph 双子共通の `GraphFileSystem` 実装）。
+
+**種別による差**: この能力を公開するのは **Business のみ**（`GraphProvider::provides_direct_document_url`）。
+
+| 種別 | 項目パス | 外部オープン |
+| --- | --- | --- |
+| Business | `https://{tenant}-my.sharepoint.com/personal/{user}/Documents/{path}` — 実在の URL | ✅ 対応 |
+| Personal | `https://onedrive.live.com/{path}` — NextFiler 内部のナビゲーション locator | ❌ 非対応（`as_web_openable()` が `None`。実行は無反応） |
+
+個人用 OneDrive の実 URL は `?cid={cid}&id={resid}` 形式で、CID / アイテム ID を持たない
+合成パスからは復元できない。無効な URL を Office に掴ませないよう、直リンクを用意できるまで
+能力自体を公開しない。
 
 ### 5.2 ファイルのダウンロード（`open_read`）
 

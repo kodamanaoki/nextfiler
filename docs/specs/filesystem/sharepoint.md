@@ -283,11 +283,16 @@ SharePoint 上のファイルは OS シェルで直接実行できないため�
 実行（Enter / ダブルクリック）時の分岐は presentation 側
 （`FileExecuteController::open_file_item`）が行う:
 
-- Office ファイル（xlsx/docx/pptx 等）→ Office URI スキーム
-  `ms-excel:ofe|u|{webUrl}` / `ms-word:` / `ms-powerpoint:` を `ShellExecuteW` で起動する。
-  デスクトップ Office が直接開き、認証・保存同期は Office 側が担う（NextFiler のトークンは
-  渡さない）。拡張子→スキームの対応表は `domain/office_uri.rs`。
-- それ以外 → `webUrl` をそのまま既定ハンドラー（ブラウザ）へ渡す。
+- Office ファイル（xlsx/docx/pptx 等）で、かつ URL が**そのファイルの直リンク**のとき
+  → Office URI スキーム `ms-excel:ofe|u|{url}` / `ms-word:` / `ms-powerpoint:` を
+  `ShellExecuteW` で起動する。デスクトップ Office が直接開き、認証・保存同期は Office 側が
+  担う（NextFiler のトークンは渡さない）。拡張子→スキームの対応表は `domain/office_uri.rs`。
+- それ以外 → URL をそのまま既定ハンドラー（ブラウザ）へ渡す。
+
+直リンク判定は「クエリ／フラグメントを除いた URL の末尾が項目の拡張子で終わること」
+（`office_uri::office_open_uri`）。共有リンク経由の一覧（`list_sharing_url`）では項目パスが
+Graph の `webUrl` 由来のため下記 `Doc.aspx` 形式になりうるが、拡張子だけで Office URI に
+包むと失敗するため、この判定で弾いてブラウザ経路へ流す。
 
 URL には **`build_sharepoint_url` が組み立てた項目パスそのもの**（`https://{site}/{library}/{item_path}`）
 を使い、Graph API は呼ばない。

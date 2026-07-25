@@ -529,15 +529,30 @@ fn test_web_url_rejects_non_http_path() {
     }
 }
 
-// クラウド FS は外部オープン能力（#857）を宣言すること。
+// Business は項目パスが実在の SharePoint URL なので外部オープン能力（#857）を宣言する。
 // これが None だと実行（Enter / ダブルクリック）が無反応になる。
 #[test]
-fn test_declares_web_openable_capability() {
+fn test_business_declares_web_openable_capability() {
     use crate::domain::FileSystem;
-    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
     assert!(fs.as_web_openable().is_some());
     assert!(
         fs.as_shell_actionable().is_none(),
         "OS シェルでは直接実行できないため None のままであるべき"
+    );
+}
+
+// 個人用 OneDrive は能力を宣言しない。
+//
+// 項目パス `https://onedrive.live.com/{path}` は NextFiler 内部のナビゲーション locator で、
+// 実 URL（`?cid=…&id=…`）を復元できない。これを Office URI に渡すと存在しない URL を
+// 掴ませることになるため、直リンクを用意できるまで能力自体を公開しない（実行は無反応のまま）。
+#[test]
+fn test_personal_does_not_declare_web_openable_capability() {
+    use crate::domain::FileSystem;
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
+    assert!(
+        fs.as_web_openable().is_none(),
+        "個人用の合成パスは直リンクではないため公開しない"
     );
 }

@@ -59,6 +59,18 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// 共有リンク（`1drv.ms` / `/:x:/s/` 等）かどうかを判定する。
     fn is_sharing_url(url: &str) -> bool;
 
+    /// `build_result_path` が返す項目パスが、外部アプリ（デスクトップ Office / ブラウザ）で
+    /// そのまま開ける **ドキュメントの直リンク** かどうか（#857）。
+    ///
+    /// 既定 `true`。SharePoint と OneDrive for Business は `https://{site}/{library}/{path}`
+    /// という実在の URL を組み立てるためそのまま外部オープンに使える。
+    /// 個人用 OneDrive だけは `https://onedrive.live.com/{path}` という **NextFiler 内部の
+    /// ナビゲーション locator**（実 URL は `?cid=…&id=…` 形式で、CID / アイテム ID を持たない
+    /// このパスからは復元できない）を返すため `false` を返し、外部オープン能力を公開しない。
+    fn provides_direct_document_url(&self) -> bool {
+        true
+    }
+
     /// パスからコンテキストを解決する。
     ///
     /// OneDrive は同期 parse 相当（`items/{id}` 正規化のみ非同期）、
@@ -706,8 +718,11 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
     }
 
     /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する（#857）。
+    /// 項目パスが直リンクにならない個人用 OneDrive では公開しない（実行は従来どおり無反応）。
     fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
-        Some(self)
+        self.provider
+            .provides_direct_document_url()
+            .then_some(self as &dyn WebOpenableFileSystem)
     }
 
     fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {

@@ -415,6 +415,13 @@ impl GraphProvider for OneDriveProvider {
         is_sharing_url_impl(url)
     }
 
+    /// Business は `https://{tenant}-my.sharepoint.com/personal/{user}/Documents/{path}` という
+    /// 実在の URL になるため直リンクとして使える。個人用は `https://onedrive.live.com/{path}` が
+    /// 内部 locator でしかない（実 URL は `?cid=…&id=…`）ため `false`（#857）。
+    fn provides_direct_document_url(&self) -> bool {
+        self.drive_type == OneDriveType::Business
+    }
+
     // trait は `block_on_async` の Send 制約のため `-> impl Future + Send` で宣言する。
     // impl 側は `async fn` で書けば Send は自動検証され、記述も簡潔になる。
     async fn resolve_context(
