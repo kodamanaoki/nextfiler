@@ -7,9 +7,12 @@
 //!
 //! # コマンド ID 空間
 //!
-//! 独自コマンド `IDM_*`（100〜191, すべて `< 0x8000`）と衝突しないよう、シェル項目には
+//! 独自コマンド `IDM_*`（100 番台〜、すべて `< 0x8000`）と衝突しないよう、シェル項目には
 //! `SHELL_CMD_FIRST..=SHELL_CMD_LAST`（`0x8000..=0xFFFF`）を割り当てる。`TrackPopupMenu` の戻り値が
 //! この帯なら [`ShellContextMenu::invoke`] で実行し、それ以外は従来どおり `WM_COMMAND` へ回す。
+//! 独自 ID がこの帯へ踏み込んでいないことは、`menu` モジュールの
+//! `menu_ids_stay_below_shell_band` テストが [`ALL_MENU_IDS`](crate::presentation::components::menu::ALL_MENU_IDS)
+//! 全件について検査する（#1015）。
 //!
 //! # IContextMenu2/3 メッセージ転送
 //!
@@ -29,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCSTR};
 
-/// シェル項目に割り当てるコマンド ID 帯の下限。独自 `IDM_*`（100〜191, すべて `< 0x8000`）と衝突しない。
+/// シェル項目に割り当てるコマンド ID 帯の下限。独自 `IDM_*`（100 番台〜、すべて `< 0x8000`）と衝突しない。
 pub const SHELL_CMD_FIRST: u32 = 0x8000;
 /// シェル項目に割り当てるコマンド ID 帯の上限。
 pub const SHELL_CMD_LAST: u32 = 0xFFFF;
