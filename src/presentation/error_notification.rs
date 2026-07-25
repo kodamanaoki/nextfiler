@@ -180,6 +180,16 @@ mod tests {
             None
         }
 
+        fn show_folder_compare_dialog(
+            &self,
+            _parent: HWND,
+            _other_path: &str,
+            _initial: crate::application::folder_compare::CompareCriteria,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<crate::application::folder_compare::CompareCriteria> {
+            None
+        }
+
         fn show_delete_confirm_dialog(
             &self,
             _parent: HWND,

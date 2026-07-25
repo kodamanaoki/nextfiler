@@ -232,6 +232,21 @@ impl ItemListView {
     /// （#625 単一ソース化）。全件複製を避けて反復消費（roles 登録・名前解決・件数集計）する
     /// ための入口。`f` 内で再度ビューを触ると `state_mut` の二重借用になるため、roles 登録に
     /// 要る安定 ID（フラットモデルは source index）を引数で渡す。
+    /// 即時フィルタ（#642）を無視して全アイテムを走査する（#861 フォルダ比較）。
+    ///
+    /// フォルダ比較の**相手側**は、絞り込みで隠れているかどうかに関わらずフォルダーに実在する
+    /// 項目でなければならない（[`ItemModel::for_each_unfiltered`] 参照）。表示中の行だけが要る
+    /// 用途は [`for_each_item`](Self::for_each_item) を使うこと。
+    pub fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        model.for_each_unfiltered(f);
+    }
+
     pub fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;

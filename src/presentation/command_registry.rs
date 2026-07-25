@@ -354,6 +354,18 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_items,
     },
+    // フォルダ比較マーク（#861）。2 ペイン表示でなければハンドラが toast で知らせるため、
+    // 有効条件は他のマーク系と同じ `needs_items` に揃える。
+    Command {
+        id: menu::IDM_COMPARE_MARK,
+        name_key: "cmd-compare-mark",
+        menu_key: Some("menu-compare-mark"),
+        glyph: None,
+        accel_key: Some("accel-compare-mark"),
+        aliases: &["compare", "comparemark", "diff"],
+        in_palette: true,
+        enabled: needs_items,
+    },
     Command {
         id: menu::IDM_EDIT_RESTORE,
         name_key: "cmd-edit-restore",

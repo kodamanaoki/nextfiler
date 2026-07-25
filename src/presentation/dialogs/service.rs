@@ -75,6 +75,18 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::application::batch_rename::RenamePlan>;
 
+    /// フォルダ比較マークの条件選択ダイアログを表示する（#861）。
+    ///
+    /// `other_path` は比較相手（逆ペイン）の表示用パス、`initial` はチェックボックスの初期値。
+    /// OK なら選ばれた条件、キャンセルなら `None`。
+    fn show_folder_compare_dialog(
+        &self,
+        parent: HWND,
+        other_path: &str,
+        initial: crate::application::folder_compare::CompareCriteria,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::folder_compare::CompareCriteria>;
+
     /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
     ///
     /// `permanent` はごみ箱を経由しない恒久削除か（#862）。取り消せない操作であることを
@@ -212,6 +224,22 @@ impl DialogService for WindowsDialogService {
         crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialog::show(
             parent, items, fs, h_font,
         )
+    }
+
+    fn show_folder_compare_dialog(
+        &self,
+        parent: HWND,
+        other_path: &str,
+        initial: crate::application::folder_compare::CompareCriteria,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::folder_compare::CompareCriteria> {
+        let dialog =
+            crate::presentation::dialogs::folder_compare_dialog::FolderCompareDialog::new(parent);
+        dialog
+            .show(other_path, initial, h_font)
+            .inspect_err(|e| log::error!("フォルダ比較ダイアログの表示に失敗: {e}"))
+            .ok()
+            .flatten()
     }
 
     fn show_delete_confirm_dialog(

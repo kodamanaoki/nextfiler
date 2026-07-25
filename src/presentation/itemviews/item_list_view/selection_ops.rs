@@ -139,6 +139,19 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// 逆ペインとの比較で `criteria` に該当する行をまとめてチェックする（#861、`W`）。
+    /// 既存のチェックは保持する（付与は加算的）。
+    pub fn mark_by_compare(&self, other: &FolderIndex, criteria: CompareCriteria) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        ItemListController::on_mark_by_compare(&mut state.selection, model, other, criteria);
+        self.invalidate();
+    }
+
     /// `..` を除く全行のチェックを反転する（#860、`Shift+Home`）。
     pub fn invert_checks(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {

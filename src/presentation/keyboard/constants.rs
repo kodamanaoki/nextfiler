@@ -27,6 +27,8 @@ pub const KEY_F: u16 = 0x46;
 pub const KEY_G: u16 = 0x47;
 /// `V`。パス（`V`）/ 名前（`Shift+V`）のクリップボードコピー（#863）。
 pub const KEY_V: u16 = 0x56;
+/// `W`。フォルダ比較マークの起動キー（#861）。あふw の同名ファイル比較マークに揃えた。
+pub const KEY_W: u16 = 0x57;
 /// `S`。Omnibar 検索モード（Search モード）の起動キー（#649）。
 pub const KEY_S: u16 = 0x53;
 /// `O`。2 ペインのパス同期（`O` = 逆ペインへ / `Shift+O` = 自ペインへ）の起動キー（#869）。

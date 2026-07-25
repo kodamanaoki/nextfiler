@@ -1,11 +1,15 @@
 use super::control::ControlEventHandler;
+use super::file_ops::FileOpsHandler;
 use super::navigation::NavigationHandler;
 use super::view::ViewHandler;
+use crate::application::folder_compare::CompareCriteria;
+use crate::application::item_model::FileItemModel;
 use crate::application::job_manager::{JobManager, ListDirCompletion, ListDirectoryNotifier};
 use crate::domain::config::AppConfig;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
-use crate::presentation::components::specs::DriveBarOperation;
+use crate::presentation::components::specs::{DriveBarOperation, ListViewOperation};
 
 use crate::presentation::windows::window_state::WindowState;
 use crate::tests::mocks::{MockDialogService, MockFactory, MockFileSystem, MockToolbar};
@@ -121,6 +125,43 @@ impl TestSetup {
             self.state.ui.pane_manager.panes[1].get_current_path(),
             "同期テストの前提として 2 ペインは別パスを開いているべき"
         );
+    }
+
+    /// 観測可能な `MockDialogService` へ差し替え、そのハンドルを返す（#861）。
+    ///
+    /// `TestSetup::new` が据えるモックは握られていないため、戻り値を積んだり引数を検証したり
+    /// できない。ダイアログの戻り値でコマンドの挙動が変わる経路はこれで差し替える。
+    fn attach_dialog_service(&mut self) -> Arc<MockDialogService> {
+        let service = Arc::new(MockDialogService::new());
+        self.state.services.dialog_service = service.clone();
+        service
+    }
+
+    /// 両ペインへ `MockListView` を据え、それぞれの一覧を流し込む（#861）。
+    ///
+    /// `WindowState::new` の時点では本物の `ViewFactory` が null 親ウィンドウで ListView を
+    /// 生成できないため、比較対象の一覧を持つビューはテスト側で明示的に用意する。
+    fn attach_list_views(&mut self, active: Vec<FileItem>, other: Vec<FileItem>) {
+        self.attach_list_views_filtered(active, other, None);
+    }
+
+    /// [`attach_list_views`](Self::attach_list_views) に加え、逆ペインへ即時フィルタ（#642）を
+    /// 適用する。フォルダ比較の相手側が絞り込まれていても実在項目で比較されることの検証用。
+    fn attach_list_views_filtered(
+        &mut self,
+        active: Vec<FileItem>,
+        other: Vec<FileItem>,
+        other_filter: Option<&str>,
+    ) {
+        for (index, items, filter) in [(0usize, active, None), (1usize, other, other_filter)] {
+            let view = crate::tests::mocks::MockListView::new();
+            let mut model = FileItemModel::new(items);
+            model.set_filter(filter);
+            view.set_model(Box::new(model));
+            self.state.ui.pane_manager.panes[index]
+                .active_tab_mut()
+                .list_view = Some(Box::new(view));
+        }
     }
 
     /// 列挙ジョブを実行する `JobManager` を据え、投入パスの受信口を返す（#977）。
@@ -440,6 +481,174 @@ fn pane_sync_does_nothing_in_single_pane_view() {
             .recv_timeout(Duration::from_millis(200))
             .is_err(),
         "シングルペインでは列挙要求は飛ばないべき"
+    );
+}
+
+// ---- フォルダ比較マーク（#861）----
+//
+// 比較判定そのものは `folder_compare` の、チェック集合への反映は `ItemListController` の単体
+// テストが押さえる。ここでは「コマンド id → 逆ペインの一覧を索引化 → ダイアログ → アクティブ
+// ペインのマーク」という実経路が繋がっていること（比較の向きを取り違えていないこと）を見る。
+
+/// 表示順を自分で決めるため、モデルへ渡す順に並べる前提のヘルパ。
+fn compare_item(name: &str, size: u64, mtime_secs: u64) -> FileItem {
+    FileItem::new(
+        name.to_string(),
+        std::path::PathBuf::from(name),
+        FileType::File,
+        size,
+        Some(std::time::UNIX_EPOCH + Duration::from_secs(mtime_secs)),
+        0,
+    )
+}
+
+fn parent_dir_item() -> FileItem {
+    FileItem::new(
+        "..".to_string(),
+        std::path::PathBuf::from(".."),
+        FileType::ParentDir,
+        0,
+        None,
+        0,
+    )
+}
+
+/// アクティブペイン: 0=`..` / 1=only.txt（逆ペインに無い）/ 2=new.txt（逆ペインより新しい）/
+/// 3=same.txt（同一）。逆ペインは new.txt（古い）と same.txt。
+fn setup_compare_panes() -> (TestSetup, Arc<MockDialogService>) {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(
+        vec![
+            parent_dir_item(),
+            compare_item("only.txt", 10, 100),
+            compare_item("new.txt", 10, 300),
+            compare_item("same.txt", 10, 100),
+        ],
+        vec![
+            parent_dir_item(),
+            compare_item("new.txt", 10, 100),
+            compare_item("same.txt", 10, 100),
+        ],
+    );
+    (setup, dialogs)
+}
+
+/// アクティブペインの `list_view` の表示順 `index` がチェックされているか。
+fn is_checked(setup: &TestSetup, pane: usize, index: i32) -> bool {
+    setup.state.ui.pane_manager.panes[pane]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .expect("ビューが据えられているべき")
+        .is_selected(index)
+}
+
+#[test]
+fn compare_mark_checks_items_missing_or_newer_than_the_other_pane() {
+    let (mut setup, dialogs) = setup_compare_panes();
+    dialogs.push_compare_result(Some(CompareCriteria::default()));
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+
+    assert!(!is_checked(&setup, 0, 0), "`..` はマークしないべき");
+    assert!(
+        is_checked(&setup, 0, 1),
+        "逆ペインに無い項目はマークされるべき"
+    );
+    assert!(
+        is_checked(&setup, 0, 2),
+        "逆ペインより新しい項目はマークされるべき"
+    );
+    assert!(!is_checked(&setup, 0, 3), "同一の項目はマークしないべき");
+    // 比較相手は逆ペイン。ダイアログに渡ったパスで向きを固定する。
+    assert_eq!(
+        dialogs.compare_other_path.lock().unwrap().as_deref(),
+        Some(
+            setup.state.ui.pane_manager.panes[1]
+                .get_current_path()
+                .address_bar_path()
+                .as_str()
+        )
+    );
+    // 逆ペイン側のマークは触らない。
+    assert!(!is_checked(&setup, 1, 1));
+}
+
+#[test]
+fn compare_mark_sees_rows_hidden_by_the_other_panes_filter() {
+    // 逆ペインで絞り込み中でも、比較の相手は「実在する項目」。隠れているだけの same.txt を
+    // 「逆ペインに無い」とマークすると、そのまま差分コピーへ進んで上書き事故になる。
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views_filtered(
+        vec![parent_dir_item(), compare_item("same.txt", 10, 100)],
+        vec![
+            parent_dir_item(),
+            compare_item("same.txt", 10, 100),
+            compare_item("photo.jpg", 10, 100),
+        ],
+        Some("*.jpg"),
+    );
+    dialogs.push_compare_result(Some(CompareCriteria::default()));
+    let window = HWND(std::ptr::null_mut());
+
+    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    assert!(
+        !is_checked(&setup, 0, 1),
+        "逆ペインのフィルタで隠れているだけの同名項目を欠落扱いにしてはならない"
+    );
+}
+
+#[test]
+fn compare_mark_does_nothing_when_the_dialog_is_cancelled() {
+    let (mut setup, dialogs) = setup_compare_panes();
+    dialogs.push_compare_result(None);
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    for index in 0..4 {
+        assert!(
+            !is_checked(&setup, 0, index),
+            "キャンセル時はマークしないべき"
+        );
+    }
+}
+
+#[test]
+fn compare_mark_remembers_the_last_criteria_for_the_next_run() {
+    // 選んだ条件は次回ダイアログの初期値として覚える（同じ条件で別フォルダーを見ていく用途）。
+    let (mut setup, dialogs) = setup_compare_panes();
+    let chosen = CompareCriteria {
+        missing: false,
+        newer: false,
+        size_differs: true,
+    };
+    dialogs.push_compare_result(Some(chosen));
+    let window = HWND(std::ptr::null_mut());
+
+    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    assert_eq!(setup.state.ui.ui_components.compare_criteria, Some(chosen));
+}
+
+#[test]
+fn compare_mark_is_inert_in_single_pane_view() {
+    // シングルペインでは比較相手が無い。ダイアログも出さずにコマンドだけ消費する。
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    assert_eq!(setup.state.ui.pane_manager.panes.len(), 1);
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    assert!(
+        dialogs.compare_other_path.lock().unwrap().is_none(),
+        "シングルペインでは条件ダイアログを出さないべき"
     );
 }
 

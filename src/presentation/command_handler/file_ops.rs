@@ -164,6 +164,12 @@ impl FileOpsHandler {
             OmnibarController::toggle_mark_with_last_pattern(state);
             return Some(LRESULT(0));
         }
+        // フォルダ比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分をマークする。
+        if id_val == menu::IDM_COMPARE_MARK {
+            use crate::presentation::windows::window_state::FolderCompareController;
+            FolderCompareController::mark_differences(state, window);
+            return Some(LRESULT(0));
+        }
         if id_val == menu::IDM_MARK_INVERT {
             if let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
                 && let Some(lv) = &pane.active_tab().list_view

@@ -91,6 +91,11 @@ pub struct MockDialogService {
         Arc<Mutex<VecDeque<Option<crate::application::batch_rename::RenamePlan>>>>,
     /// 直近の一括リネームダイアログに渡された `(パス, 表示名)` 一覧（対象の検証用）。
     pub batch_rename_items: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
+    /// フォルダ比較ダイアログ（#861）の戻り値。`None` を積むとキャンセル相当。
+    pub compare_results:
+        Arc<Mutex<VecDeque<Option<crate::application::folder_compare::CompareCriteria>>>>,
+    /// 直近のフォルダ比較ダイアログに渡された逆ペインのパス（比較相手の検証用）。
+    pub compare_other_path: Arc<Mutex<Option<String>>>,
 }
 
 impl MockDialogService {
@@ -106,7 +111,16 @@ impl MockDialogService {
             registered_folder_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_items: Arc::new(Mutex::new(Vec::new())),
+            compare_results: Arc::new(Mutex::new(VecDeque::new())),
+            compare_other_path: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn push_compare_result(
+        &self,
+        result: Option<crate::application::folder_compare::CompareCriteria>,
+    ) {
+        self.compare_results.lock().unwrap().push_back(result);
     }
 
     pub fn push_batch_rename_result(
@@ -218,6 +232,17 @@ impl DialogService for MockDialogService {
             .unwrap()
             .pop_front()
             .flatten()
+    }
+
+    fn show_folder_compare_dialog(
+        &self,
+        _parent: HWND,
+        other_path: &str,
+        _initial: crate::application::folder_compare::CompareCriteria,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::folder_compare::CompareCriteria> {
+        *self.compare_other_path.lock().unwrap() = Some(other_path.to_string());
+        self.compare_results.lock().unwrap().pop_front().flatten()
     }
 
     fn show_delete_confirm_dialog(

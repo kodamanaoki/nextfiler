@@ -36,6 +36,14 @@ pub struct UIComponents {
     /// フォルダーを移動しても捨てない。`End` は「記憶したパターンを今のリストへ適用する」
     /// 意味なので、別フォルダーで同じマスクを使い回せた方が有用で、陳腐化もしない。
     pub omnibar_mark_pattern: Option<String>,
+    /// 直前に選んだフォルダ比較の条件（#861）。次に `W` を押したときのチェックボックス初期値に
+    /// 使う。`None`（まだ一度も使っていない）なら [`CompareCriteria::default`] で開く。
+    ///
+    /// `omnibar_mark_pattern` と同じく、フォルダーを移動しても捨てない（同じ条件で別フォルダーを
+    /// 比較していくのが主用途のため）。config へは永続化せず、セッション内でのみ覚える。
+    ///
+    /// [`CompareCriteria::default`]: crate::application::folder_compare::CompareCriteria::default
+    pub compare_criteria: Option<crate::application::folder_compare::CompareCriteria>,
     /// コマンドパレット（#42）で現在ドロップダウンに並んでいるコマンドの ID 列（表示順）。
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）からコマンド ID を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。

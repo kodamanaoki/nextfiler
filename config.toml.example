@@ -146,6 +146,7 @@ mode = "system"
 #     tab_new tab_close tab_prev tab_next
 #   リストフォーカス専用:
 #     select_toggle select_all_toggle mark_pattern mark_pattern_toggle mark_invert
+#     compare_mark
 #     edit info properties timestamp
 #     compress extract registered_copy registered_move
 #   ツリーフォーカス専用（リスト版とは別動作）:

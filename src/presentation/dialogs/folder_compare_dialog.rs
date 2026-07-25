@@ -1,0 +1,327 @@
+//! フォルダ比較マーク（#861）の条件選択ダイアログ。
+//!
+//! 逆ペインのパスを示したうえで、マーク対象にする差分（欠落 / 新しい / サイズ相違）を
+//! チェックボックスで選ばせる。判定そのものは
+//! [`folder_compare`](crate::application::folder_compare) が持ち、ここは
+//! [`CompareCriteria`] を組み立てるだけ。
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+};
+use windows::core::w;
+
+use crate::application::folder_compare::CompareCriteria;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+
+// レイアウト定数（96 DPI 基準）
+const DIALOG_CLIENT_WIDTH: i32 = 400;
+const MARGIN_LEFT: i32 = 20;
+const MARGIN_RIGHT: i32 = 12; // ボタン右端マージン（dialog_helper と同値）
+const CONTENT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - MARGIN_RIGHT;
+const LABEL_Y: i32 = 16;
+const LABEL_HEIGHT: i32 = 20;
+const ROW0_Y: i32 = LABEL_Y + LABEL_HEIGHT + 14;
+const ROW_HEIGHT: i32 = 22;
+const ROW_SPACING: i32 = 26;
+const BUTTON_AREA_TOP: i32 = ROW0_Y + ROW_SPACING * (ROW_COUNT as i32 - 1) + ROW_HEIGHT + 16;
+const BUTTON_AREA_TOP_MARGIN: i32 = 12;
+const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN;
+const BUTTON_WIDTH: i32 = 96;
+const BUTTON_HEIGHT: i32 = 30;
+const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
+
+/// 行の順序は [`CompareCriteria`] のフィールド順（欠落 / 新しい / サイズ相違）に対応する。
+const ROW_COUNT: usize = 3;
+const CHK_IDS: [i32; ROW_COUNT] = [101, 102, 103];
+const LABEL_ID: i32 = 100;
+
+/// `SS_PATHELLIPSIS`。長いパスを途中で省略し、末尾（どのフォルダーかを判別しやすい部分）を
+/// 残す STATIC スタイル。windows crate が定数を公開していないため実値で持つ。
+const SS_PATHELLIPSIS: u32 = 0x0000_8000;
+
+fn s(v: i32, dpi: u32) -> i32 {
+    v * dpi as i32 / 96
+}
+
+fn row_y(idx: usize) -> i32 {
+    ROW0_Y + ROW_SPACING * idx as i32
+}
+
+fn chk_label(idx: usize) -> String {
+    match idx {
+        0 => crate::fl!("dialog-compare-missing"),
+        1 => crate::fl!("dialog-compare-newer"),
+        _ => crate::fl!("dialog-compare-size-differs"),
+    }
+}
+
+/// 行インデックスに対応する条件の初期値を取り出す。
+fn initial_for(criteria: CompareCriteria, idx: usize) -> bool {
+    match idx {
+        0 => criteria.missing,
+        1 => criteria.newer,
+        _ => criteria.size_differs,
+    }
+}
+
+fn is_checked(hwnd: HWND) -> bool {
+    unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None).0 != 0 }
+}
+
+fn set_checked(hwnd: HWND, checked: bool) {
+    let v = if checked { 1 } else { 0 };
+    unsafe {
+        SendMessageW(hwnd, BM_SETCHECK, Some(WPARAM(v)), Some(LPARAM(0)));
+    }
+}
+
+struct DialogState {
+    chk: [HWND; ROW_COUNT],
+    /// 逆ペインのパス（見出しに出すだけ）。
+    other_path: String,
+    initial: CompareCriteria,
+    result: Option<CompareCriteria>,
+    h_font: HFONT,
+    owned_font: Option<HFONT>,
+    dpi: u32,
+}
+
+impl DialogState {
+    fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
+        let dpi = self.dpi;
+
+        // 見出し: どのフォルダーと比較するのかを示す。長いパスは SS_PATHELLIPSIS で
+        // 途中を省略し、末尾（＝どのフォルダーかを判別しやすい部分）を残す。
+        ControlBuilder::new(window, dpi)
+            .text(&crate::fl!(
+                "dialog-compare-other-pane",
+                path = self.other_path.clone()
+            ))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
+            .rect(MARGIN_LEFT, LABEL_Y, CONTENT_WIDTH, LABEL_HEIGHT)
+            .id(LABEL_ID)
+            .build()?;
+
+        for (idx, &chk_id) in CHK_IDS.iter().enumerate() {
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(&chk_label(idx))
+                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32))
+                .rect(MARGIN_LEFT, row_y(idx), CONTENT_WIDTH, ROW_HEIGHT)
+                .id(chk_id)
+                .build()?;
+        }
+
+        // OK/Cancel ボタン（右揃え）。
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        DialogHelper::create_ok_cancel_buttons(
+            window,
+            btn_xs[0],
+            s(BUTTON_Y, dpi),
+            btn_xs[1],
+            s(BUTTON_Y, dpi),
+            self.h_font,
+            dpi,
+        )?;
+
+        let mut ids = vec![LABEL_ID];
+        ids.extend_from_slice(&CHK_IDS);
+        DialogHelper::apply_font_to_controls(window, &ids, self.h_font);
+        Ok(())
+    }
+
+    /// 現在のチェック状態から条件を読み取る。
+    fn read_criteria(&self) -> CompareCriteria {
+        CompareCriteria {
+            missing: is_checked(self.chk[0]),
+            newer: is_checked(self.chk[1]),
+            size_differs: is_checked(self.chk[2]),
+        }
+    }
+}
+
+impl DialogHandler for DialogState {
+    fn on_create(&mut self, window: HWND) -> LRESULT {
+        if let Err(e) = self.create_controls(window) {
+            log::error!("{}", e);
+            return LRESULT(-1);
+        }
+        for (idx, &chk_id) in CHK_IDS.iter().enumerate() {
+            if let Ok(chk) = unsafe { GetDlgItem(Some(window), chk_id) } {
+                self.chk[idx] = chk;
+            }
+            set_checked(self.chk[idx], initial_for(self.initial, idx));
+        }
+        LRESULT(0)
+    }
+
+    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+        use crate::presentation::constants::id as const_id;
+
+        if id == const_id::ID_OK {
+            self.result = Some(self.read_criteria());
+            DialogHelper::restore_parent_and_close(window);
+        } else if id == const_id::ID_CANCEL {
+            self.result = None;
+            DialogHelper::restore_parent_and_close(window);
+        }
+        LRESULT(0)
+    }
+
+    fn button_area_top(&self) -> Option<i32> {
+        Some(s(BUTTON_AREA_TOP, self.dpi))
+    }
+
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        use crate::presentation::constants::id as const_id;
+        self.dpi = new_dpi;
+        let dpi = new_dpi;
+
+        if let Some(new_font) = DialogHelper::create_dialog_font(dpi) {
+            let mut ids = vec![LABEL_ID];
+            ids.extend_from_slice(&CHK_IDS);
+            ids.push(const_id::ID_OK);
+            ids.push(const_id::ID_CANCEL);
+            DialogHelper::apply_font_to_controls(window, &ids, new_font);
+            if let Some(old) = self.owned_font.replace(new_font) {
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        }
+
+        unsafe {
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+
+            let mut placements = vec![(LABEL_ID, LABEL_Y, LABEL_HEIGHT, CONTENT_WIDTH)];
+            for (idx, &chk_id) in CHK_IDS.iter().enumerate() {
+                placements.push((chk_id, row_y(idx), ROW_HEIGHT, CONTENT_WIDTH));
+            }
+            for (ctrl_id, y, h, w) in placements {
+                if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                    let _ = SetWindowPos(
+                        ctrl,
+                        None,
+                        s(MARGIN_LEFT, dpi),
+                        s(y, dpi),
+                        s(w, dpi),
+                        s(h, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+
+            let btn_xs =
+                DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+            for (btn_id, x) in [
+                (const_id::ID_OK, btn_xs[0]),
+                (const_id::ID_CANCEL, btn_xs[1]),
+            ] {
+                if let Ok(ctrl) = GetDlgItem(Some(window), btn_id) {
+                    let _ = SetWindowPos(
+                        ctrl,
+                        None,
+                        x,
+                        s(BUTTON_Y, dpi),
+                        s(BUTTON_WIDTH, dpi),
+                        s(BUTTON_HEIGHT, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, true);
+        }
+
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
+    }
+}
+
+pub struct FolderCompareDialog {
+    parent: HWND,
+}
+
+impl FolderCompareDialog {
+    pub fn new(parent: HWND) -> Self {
+        Self { parent }
+    }
+
+    /// 比較条件の選択ダイアログを表示する（#861）。
+    ///
+    /// `other_path` は比較相手（逆ペイン）の表示用パス、`initial` はチェックボックスの初期値
+    /// （呼び出し側が前回選んだ条件を渡す）。戻り値は OK 時に選ばれた [`CompareCriteria`]、
+    /// キャンセル時は `None`。
+    pub fn show(
+        &self,
+        other_path: &str,
+        initial: CompareCriteria,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<CompareCriteria>> {
+        let class_name = w!("NextFilerFolderCompareDialog");
+        let title_str = crate::fl!("dialog-compare-title");
+
+        let dpi = unsafe { GetDpiForWindow(self.parent) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+
+        let state = Rc::new(RefCell::new(DialogState {
+            chk: [HWND(std::ptr::null_mut()); ROW_COUNT],
+            other_path: other_path.to_string(),
+            initial,
+            result: None,
+            h_font,
+            owned_font: None,
+            dpi,
+        }));
+
+        let state_ptr = Rc::into_raw(state.clone());
+
+        let handle = DialogHelper::register_and_create_window(
+            crate::presentation::dialogs::dialog_helper::WindowCreateParams {
+                parent: self.parent,
+                class_name,
+                title: &title_str,
+                width: s(DIALOG_CLIENT_WIDTH, dpi),
+                height: s(DIALOG_CLIENT_HEIGHT, dpi),
+                style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+                ex_style: WINDOW_EX_STYLE::default(),
+                wnd_proc: dialog_wnd_proc::<DialogState>,
+                state_ptr: state_ptr as *mut _,
+                dpi,
+            },
+        )
+        .inspect_err(|_| unsafe {
+            let _ = Rc::from_raw(state_ptr);
+        })?;
+
+        DialogHelper::run_modal_loop(self.parent, handle);
+
+        let state = unsafe { Rc::from_raw(state_ptr) };
+        let result = state.borrow().result;
+        Ok(result)
+    }
+}
