@@ -48,6 +48,12 @@ pub struct MockFileSystem {
     /// `list_drives()` が返すドライブ一覧。既定は本番ローカル FS と同じ**末尾 `\` 付き**の
     /// 1 台構成（`"C:\"`）。複数台やホットプラグ後の一覧は `with_drives` で差し替える。
     pub drives: Arc<Mutex<Vec<String>>>,
+    /// `copy_items` が受け取った `ConflictResolver` が事前承認済みだったか（#940）。
+    ///
+    /// 本番のローカル FS はこの宣言で OS の上書き確認 UI を出すかどうかを決める。ここを
+    /// 記録しておかないと「同期が承認済みとして転送しているか」をテストで固定できず、
+    /// 実機でしか気付けない（承認したはずの上書きで OS ダイアログが出て同期が止まる）。
+    pub copy_preapproved: Arc<Mutex<Vec<bool>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +148,7 @@ impl MockFileSystem {
             flat_id_children: Arc::new(Mutex::new(HashMap::new())),
             requires_create: false,
             drives: Arc::new(Mutex::new(vec!["C:\\".to_string()])),
+            copy_preapproved: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -552,7 +559,7 @@ impl WritableFileSystem for MockFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         _: Option<isize>,
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
@@ -560,6 +567,12 @@ impl WritableFileSystem for MockFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
+        // 本番のローカル FS はこの宣言で OS の確認 UI の有無を決めるため、記録して
+        // テストから検証できるようにする（#940）。
+        self.copy_preapproved
+            .lock()
+            .unwrap()
+            .push(conflict.is_preapproved());
         self.calls
             .lock()
             .unwrap()

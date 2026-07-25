@@ -278,6 +278,21 @@ fn sync_apply_job_groups_copies_that_share_a_destination() {
 }
 
 #[test]
+fn sync_apply_job_transfers_as_preapproved() {
+    // 上書きはプレビューで承認済みなので、転送は「事前承認済み」として行う。ここが
+    // 通常の解決に戻ると、ローカル FS では OS の上書き確認が出て応答が無いまま同期が
+    // 止まり、後続の宛先への転送も実行されない（実機で発生した回帰）。
+    let fs = mixed_tree();
+    assert!(run_job(&apply_job(&fs, SyncMode::Mirror)).0.is_ok());
+    let flags = fs.copy_preapproved.lock().unwrap().clone();
+    assert!(!flags.is_empty(), "転送が 1 度も走っていない");
+    assert!(
+        flags.iter().all(|&preapproved| preapproved),
+        "全ての転送が事前承認済みで行われるべき: {flags:?}"
+    );
+}
+
+#[test]
 fn sync_apply_job_reports_no_undo_info() {
     // コピーと削除が混在するため 1 つの逆操作で表せない。Undo 基盤へ載せず、ミラーの削除は
     // ごみ箱からの復元で戻す。中途半端な Undo 情報を載せると履歴の厳密逆順が壊れる。
