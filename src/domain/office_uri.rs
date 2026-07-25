@@ -44,6 +44,16 @@ fn scheme_for(file_name: &str) -> Option<&'static str> {
         .map(|(_, scheme)| *scheme)
 }
 
+/// `file_name` がデスクトップ Office で開ける拡張子か（#858）。
+///
+/// URL を用意する**前**に呼ぶための軽い判定。直リンクの取得に API 往復を要する FS
+/// （個人用 OneDrive）があるため、Office 対象外のファイルでその往復を発生させないよう
+/// 呼び出し側が先にこれで振り分ける。実際に Office URI へ包めるかは、URL も見る
+/// [`office_open_uri`] が最終判定する。
+pub fn is_office_document(file_name: &str) -> bool {
+    scheme_for(file_name).is_some()
+}
+
 /// `file_name` が Office ファイルで、かつ `web_url` が**そのファイルの直リンク**なら、
 /// デスクトップ Office で編集用に開く URI（`ms-excel:ofe|u|<web_url>` 等）を返す。
 /// 条件を満たさなければ `None`（呼び出し側はブラウザ表示などへフォールバックする）。

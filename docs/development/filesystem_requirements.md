@@ -115,6 +115,10 @@ Office に渡すべき URL とブラウザに渡すべき URL が別物になる
 持たないサービス（Google Drive / Dropbox / Box）は `document_url()` を既定の `Err` のままに
 しておけばよい。
 
+拡張子の判定（`office_uri::is_office_document`）は `document_url()` を**呼ぶ前**に行う。
+直リンクの取得に API 往復を要する FS があるため、結果を捨てると分かっている呼び出しで
+UI スレッドを待たせないこと。
+
 ### 3.4 `WritableFileSystem`（`as_writable` で `Some` を返すなら）
 
 `create_dir` / `create_file` / `rename` / `delete_items` / `copy_items` / `move_items` /

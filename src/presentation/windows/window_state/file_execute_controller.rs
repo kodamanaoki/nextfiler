@@ -63,9 +63,11 @@ impl FileExecuteController {
         };
 
         // Office 対象拡張子かつ直リンクが取れたときだけ `ms-excel:ofe|u|<url>` 等に包む。
-        let office_uri = web_fs
-            .document_url(path)
-            .ok()
+        // 拡張子の判定を先に済ませるのは、直リンクの取得に API 往復を要する FS
+        // （個人用 OneDrive）で、Office 対象外のファイルまで UI スレッドを待たせないため。
+        let office_uri = crate::domain::office_uri::is_office_document(name)
+            .then(|| web_fs.document_url(path).ok())
+            .flatten()
             .and_then(|url| crate::domain::office_uri::office_open_uri(name, &url));
 
         let result = match office_uri {
@@ -248,7 +250,9 @@ mod tests {
     }
 
     /// Office 対象外の拡張子では直リンクを問い合わせず、ブラウザ経路へ直行する（#858）。
-    /// `document_url()` は API 往復を伴う FS があるため、無駄な往復を作らないこと。
+    ///
+    /// `document_url()` は API 往復を伴う FS（個人用 OneDrive）があるため、結果を捨てると
+    /// 分かっている呼び出しで UI スレッドを待たせてはいけない。
     #[test]
     fn open_file_item_skips_document_url_for_non_office_extension() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
@@ -257,6 +261,14 @@ mod tests {
         let path = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/a.pdf");
         FileExecuteController::open_file_item(&mut state, 0, &path, "a.pdf", null_window());
 
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::DocumentUrl(_))),
+            "Office 対象外では直リンクを問い合わせないべき: {:?}",
+            pane_fs.get_calls()
+        );
         assert!(
             pane_fs
                 .get_calls()
