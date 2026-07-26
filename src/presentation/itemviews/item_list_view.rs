@@ -1253,6 +1253,10 @@ impl ItemListView {
     }
 
     fn set_children_impl(&self, node: usize, children: Vec<FileItem>, ordered: bool) -> Vec<usize> {
+        // 子の取り付けで下の行の表示 index がずれる。編集中のインラインリネーム（#1050）は
+        // 畳む（放っておくと EDIT が無関係な行の上に浮いたまま残る）。遅延ロードは非同期
+        // 完了で届くため、編集中に別ノードの populate が着地する経路が実在する。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
         };
