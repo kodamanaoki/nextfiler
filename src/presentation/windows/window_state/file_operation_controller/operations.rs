@@ -492,7 +492,15 @@ impl FileOperationController {
         };
         // 編集開始から確定までの間に一覧が入れ替わった場合に備え、確定時点の行を真とする。
         // 一覧差分（`apply_diff`）はインライン編集を畳むため、ここへ来るのは同一行のまま。
-        Self::submit_single_rename(state, window, item.path.clone(), item.name, new_name, fs);
+        Self::submit_single_rename(
+            state,
+            window,
+            pane_index,
+            item.path.clone(),
+            item.name,
+            new_name,
+            fs,
+        );
     }
 
     /// ツリーのインラインリネーム（#1050）の確定。ノードハンドルからパス・表示名・FS を解決し、
@@ -532,9 +540,12 @@ impl FileOperationController {
                 return;
             }
         };
+        // カーソル追従（#1049）の対象はアクティブペイン。ツリーで改名したフォルダーが一覧にも
+        // 見えている場合はその行へ、見えていなければ一覧の元のカーソル位置が保たれる。
         Self::submit_single_rename(
             state,
             window,
+            active_idx,
             vpath.to_path_buf(),
             current_name,
             new_name,
@@ -585,7 +596,8 @@ impl FileOperationController {
             })
         {
             let fs = ctx.active_fs.clone();
-            Self::submit_single_rename(state, window, path, current_name, new_name, fs);
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            Self::submit_single_rename(state, window, active_idx, path, current_name, new_name, fs);
         }
         LayoutController::restore_focus(state);
     }
@@ -594,11 +606,14 @@ impl FileOperationController {
     /// （[`Self::handle_rename_path`]）とインライン経路（#899）の共通の合流点。
     ///
     /// `fs` は改名先のファイルシステム。呼び出し側が「その項目を持つペイン」の FS を渡す
-    /// （アクティブペインとは限らない。[`Self::commit_inline_rename`] 参照）。
+    /// （アクティブペインとは限らない。[`Self::commit_inline_rename`] 参照）。`pane_index` も
+    /// 同じペイン。改名後の完了 refresh でそのペインのカーソルを新しい名前へ追従させる（#1049）。
     /// 前後空白を落として空・無変更なら何もしない。
+    #[allow(clippy::too_many_arguments)]
     fn submit_single_rename(
         state: &mut WindowState,
         window: HWND,
+        pane_index: usize,
         path: PathBuf,
         current_name: String,
         new_name: String,
@@ -609,6 +624,12 @@ impl FileOperationController {
             return;
         }
         let new_name = new_name_trimmed.to_string();
+        // #1049: 完了後の再列挙でカーソルを**改名後の名前**へ合わせる。リネームは並び順も変える
+        // ため index 復帰では別のファイルを指してしまう。新しい名前を知っているのはこの投入時点
+        // だけ（完了時の一覧はまだ旧名を表示している）なので、対象ペインのタブへ持ち越す。
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            pane.active_tab_mut().select_after_op = Some(new_name.clone());
+        }
         // 逆操作の宛先（リネーム後パス）。階層パス FS は親配下の new_name、それ以外（GD の
         // ように id を保つ FS）は元パスのまま。Undo は new_path を old_name へ戻す。
         let new_path = match path.parent() {
@@ -2526,6 +2547,64 @@ mod tests {
                     "{entry_name}: {why}（リネームダイアログの呼び出し）"
                 );
             }
+        }
+    }
+
+    /// リネーム確定は「改名後の名前」を対象ペインのタブへ積む（#1049）。完了後の再列挙で
+    /// カーソルをその行へ追従させるための唯一の手掛かりで、投入時点でしか分からない
+    /// （完了時の一覧はまだ旧名を表示している）。
+    ///
+    /// 無変更・空白のみのリネームでは積まない（そもそもジョブを投入しないので、残すと後続の
+    /// 無関係な再列挙がそれを消費してしまう）。
+    #[test]
+    fn inline_rename_commit_records_new_name_for_cursor_follow() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockListView;
+        use windows::Win32::Foundation::HWND;
+
+        // (確定した名前, 積まれる値, 説明)
+        let cases: &[(&str, Option<&str>, &str)] = &[
+            ("renamed.txt", Some("renamed.txt"), "改名後の名前を持ち越す"),
+            (
+                "  spaced.txt  ",
+                Some("spaced.txt"),
+                "前後空白は落とした名前で持ち越す（実際に作られる名前と一致させる）",
+            ),
+            ("old.txt", None, "無変更なら何も積まない"),
+            ("   ", None, "空白のみなら何も積まない"),
+        ];
+
+        for (typed, expected, why) in cases {
+            let mut state = create_test_state();
+            let lv = MockListView::new();
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                "old.txt".to_string(),
+                PathBuf::from("C:\\old.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            ));
+            *lv.item_count.lock().unwrap() = 1;
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+            FileOperationController::commit_inline_rename(
+                &mut state,
+                HWND::default(),
+                0,
+                0,
+                typed.to_string(),
+            );
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .select_after_op
+                    .as_deref(),
+                *expected,
+                "{why}"
+            );
         }
     }
 

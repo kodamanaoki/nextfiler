@@ -1,4 +1,5 @@
 use super::WindowState;
+use super::tab::SelectionRestore;
 use super::{DirWatcherController, RolesController, StatusUiController};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
 use crate::domain::FileItem;
@@ -363,6 +364,11 @@ impl DirectoryListingController {
             // 世代を進めて完了通知を破棄させ、in_flight_sort もクリアする（ジョブは結果破棄で十分）。
             tab.bump_sort_generation();
             tab.in_flight_sort = None;
+            // #1049: 選択復帰ヒントは 1 回だけ使う。ここへ来るまでにストリーミング初回バッチの
+            // `set_model` が選択を先頭行へ潰しているため、**一覧から読み直してはいけない**
+            // （潰れた 0 を「復帰先」と誤認して `..` にカーソルが戻る）。陳腐化したヒントは
+            // `handle_list_dir_complete` の入口で既に捨てられている。
+            let restore = tab.pending_selection.take().map(|p| p.restore);
             if let Some(lv) = &tab.list_view {
                 // Determine selection strategy
                 let strategy = if let Some(target) = target_name {
@@ -374,7 +380,7 @@ impl DirectoryListingController {
                 } else if let Some(idx) = tab.temp_focused_index {
                     SelectionStrategy::TempIndex(idx)
                 } else {
-                    SelectionStrategy::Restore(lv.get_selected_item_index())
+                    SelectionStrategy::Restore(restore.unwrap_or_default())
                 };
 
                 // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。選択位置は
@@ -511,6 +517,16 @@ impl DirectoryListingController {
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].in_flight_listing = None;
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing = None;
 
+        // #1049: 選択復帰ヒントはこのジョブに紐づいたものだけが有効。別ジョブのもの（refresh を
+        // 投入した直後に別フォルダーへ遷移した等）はここで捨て、`apply_items_to_pane` が
+        // 遷移先で誤って復帰させないようにする。
+        {
+            let tab = &mut state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
+            if !matches!(&tab.pending_selection, Some(p) if p.job == job_id) {
+                tab.pending_selection = None;
+            }
+        }
+
         let prepared = match result {
             Ok(p) => p,
             Err(AppError::OperationCancelled) => return,
@@ -575,6 +591,9 @@ impl DirectoryListingController {
         let is_active_pane = state.ui.pane_manager.active_pane_index == pane_idx;
 
         if !is_active_tab_in_pane {
+            // #1049: 復帰させる UI が無い（隠れたタブ）ので、ヒントは使わず捨てる。残すと、
+            // 後でこのタブへ切り替えて再列挙したときに古い位置へカーソルが飛ぶ。
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].pending_selection = None;
             // 非アクティブタブ: 隠れた ListView のモデルだけ更新する（単一ソース化 #625）。
             // items はワーカー側（list_for_request）で整列済みのため再整列は不要（#540 Phase 2b）。
             // index アクセスの整合と差分挿入前提（表示順ソート済み）はそのまま保たれる (#538)。
@@ -773,6 +792,20 @@ impl DirectoryListingController {
             return;
         };
 
+        // #1049: 初回バッチの `set_model` は選択を先頭行へ潰す。復帰したい行がこのバッチに既に
+        // 含まれていれば、その場で取り戻してカーソルの往復を見せない。ここは到着順の部分列挙
+        // なので **index による復帰は別のアイテムを指す**（使わない）。名前がまだ現れていなければ
+        // 沈黙し、完了時（`apply_items_to_pane`）の最終モデルで確定させる。
+        let restore_index = if is_first {
+            tab.pending_selection
+                .as_ref()
+                .filter(|p| p.job == job_id)
+                .and_then(|p| p.restore.name.as_deref())
+                .and_then(|name| items.iter().position(|item| item.name == name))
+        } else {
+            None
+        };
+
         if is_first {
             // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する
             // （単一ソース化 #625: 一覧の保持先はモデルのみ）。検索結果（`search://`）なら「場所」列
@@ -814,6 +847,11 @@ impl DirectoryListingController {
                     .as_ref()
                     .unwrap_or(&std::collections::BTreeMap::new()),
             );
+            // 表示モード・列構成が確定してから選択を戻す（`ensure_visible` の行高が確定する）。
+            if let Some(index) = restore_index {
+                lv.set_selected_item(index as i32);
+                lv.ensure_visible(index as i32);
+            }
             tab.streaming_listing = Some(job_id);
             // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
             // 履歴）を遷移先へ確定する (#557)。これで列挙完了を待たずに新規作成・貼り付け等の
@@ -875,7 +913,8 @@ enum SelectionStrategy {
     Name(String),
     TempIndex(i32),
     Index(i32),
-    Restore(Option<i32>),
+    /// 再列挙前の表示から採ったヒントでカーソルを戻す（#1049）。
+    Restore(SelectionRestore),
 }
 
 impl SelectionStrategy {
@@ -892,23 +931,30 @@ impl SelectionStrategy {
                 0 // Default to 0 if not found
             }
             SelectionStrategy::TempIndex(idx) | SelectionStrategy::Index(idx) => {
-                let idx = *idx;
-                let count = items.len() as i32;
-                if idx >= count {
-                    count - 1
-                } else if idx < 0 {
-                    0
-                } else {
-                    idx
+                clamp_index(*idx, items.len())
+            }
+            // 名前が第一候補（#1049）。リネームやソート順の変化で行が動いても、同じアイテムへ
+            // カーソルを戻せる。見つからなければ位置へ落ちる: 削除で消えた場合、その index は
+            // 繰り上がった**次の行**を指し、末尾が消えていれば直前の行へクランプされる
+            // （Explorer 準拠。差分適用経路 `apply_diff` と同じ操作感）。
+            SelectionStrategy::Restore(restore) => {
+                if let Some(name) = &restore.name
+                    && let Some(idx) = items.iter().position(|item| &item.name == name)
+                {
+                    return idx as i32;
+                }
+                match restore.index {
+                    Some(idx) => clamp_index(idx, items.len()),
+                    None => 0,
                 }
             }
-            SelectionStrategy::Restore(Some(idx)) => {
-                let idx = *idx;
-                if (idx as usize) < items.len() { idx } else { 0 }
-            }
-            SelectionStrategy::Restore(None) => 0,
         }
     }
+}
+
+/// `index` を `[0, len - 1]` へ収める。`len == 0` は呼び出し前に弾かれている。
+fn clamp_index(index: i32, len: usize) -> i32 {
+    index.clamp(0, len as i32 - 1)
 }
 
 #[cfg(test)]
@@ -1327,5 +1373,218 @@ mod tests {
         // 旧結果は破棄され、navigator は現在パスのまま・in_flight も新ジョブのまま。
         assert_eq!(tab.navigator.get_current_path(), &path_before);
         assert_eq!(tab.in_flight_listing, Some(job_new));
+    }
+
+    // ─── 選択復帰（#1049） ────────────────────────────────────────────────
+
+    use crate::presentation::windows::window_state::tab::PendingSelection;
+
+    /// アクティブタブの現在の選択行。
+    fn selected(state: &WindowState) -> Option<i32> {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .and_then(|lv| lv.get_selected_item_index())
+    }
+
+    /// ヒントを `job` に紐づけてアクティブタブへ据える。
+    fn set_hint(state: &mut WindowState, job: JobId, name: Option<&str>, index: Option<i32>) {
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_selection = Some(PendingSelection {
+            job,
+            restore: SelectionRestore {
+                name: name.map(str::to_string),
+                index,
+            },
+        });
+    }
+
+    /// 名前が第一候補。並び順が変わっても同じアイテムへ戻る（リネーム後の追従の核）。
+    #[test]
+    fn restore_prefers_name_over_index() {
+        let items = vec![mk_item("a.txt"), mk_item("m.txt"), mk_item("z.txt")];
+        let strategy = SelectionStrategy::Restore(SelectionRestore {
+            name: Some("z.txt".to_string()),
+            // 位置は改名前のもの（先頭）で、名前の側と食い違っている。
+            index: Some(0),
+        });
+        assert_eq!(strategy.determine_index(&items), 2);
+    }
+
+    /// 名前が消えていたら位置へ落ちる。削除された行の index は繰り上がった**次の行**を
+    /// 指すので、Explorer と同じ「次の行が選ばれる」になる。
+    #[test]
+    fn restore_falls_back_to_next_row_when_name_is_gone() {
+        // 削除前は [a, b, c]。`b.txt`（index 1）を削除した後の一覧。
+        let items = vec![mk_item("a.txt"), mk_item("c.txt")];
+        let strategy = SelectionStrategy::Restore(SelectionRestore {
+            name: Some("b.txt".to_string()),
+            index: Some(1),
+        });
+        assert_eq!(
+            strategy.determine_index(&items),
+            1,
+            "繰り上がった次の行 (c.txt) が選ばれること"
+        );
+    }
+
+    /// 末尾の行を削除したら直前の行へクランプする。旧実装は範囲外 index を 0 に落としていたため、
+    /// 末尾削除で先頭（`..`）まで飛んでいた。
+    #[test]
+    fn restore_clamps_to_last_row_when_tail_is_gone() {
+        let items = vec![parent_dir_item(), mk_item("a.txt")];
+        let strategy = SelectionStrategy::Restore(SelectionRestore {
+            name: Some("b.txt".to_string()),
+            index: Some(2),
+        });
+        assert_eq!(strategy.determine_index(&items), 1);
+    }
+
+    /// ヒントが空（初期表示など）なら従来どおり先頭。
+    #[test]
+    fn restore_defaults_to_first_row_without_hint() {
+        let items = vec![parent_dir_item(), mk_item("a.txt")];
+        assert_eq!(
+            SelectionStrategy::Restore(SelectionRestore::default()).determine_index(&items),
+            0
+        );
+    }
+
+    /// #1049 の核: ストリーミング初回バッチの `set_model` が選択を先頭行へ潰しても、最終的な
+    /// カーソルは復帰ヒントの名前の行に落ち着くこと。
+    ///
+    /// 投入前に採ったヒントを使う実装でなければ通らない。完了時に一覧から選択を読み直す実装
+    /// （旧 `Restore(lv.get_selected_item_index())`）では、初回バッチで 0 に潰れた値を「元の位置」
+    /// と誤認して `..` にカーソルが戻る。
+    #[test]
+    fn selection_survives_streaming_set_model() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+        let job = JobId::from_raw(7);
+
+        // `b.txt` にカーソルを置いた状態から refresh を投入した、という状況を作る。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        set_hint(&mut state, job, Some("b.txt"), Some(2));
+
+        // 初回バッチ（到着順・部分列挙）。`set_model` がここで選択を先頭へ潰す。
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: vec![mk_item("c.txt"), mk_item("b.txt")],
+                nav: None,
+            },
+        );
+        // 潰れたまま放置せず、バッチ内に居る `b.txt`（到着順で index 1）へ戻している。
+        assert_eq!(
+            selected(&state),
+            Some(1),
+            "初回バッチで潰れた選択をその場で取り戻すこと"
+        );
+
+        // 列挙完了。最終モデルは表示順に整列済み: [.., b.txt, c.txt]。
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                result: Ok(PreparedListing {
+                    path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                    fs,
+                    items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("c.txt")],
+                    kind: NavKind::Replace,
+                    target_name: None,
+                }),
+            },
+        );
+
+        assert_eq!(selected(&state), Some(1), "`b.txt` の行に留まること");
+        // ヒントは 1 回で使い切る。
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_selection
+                .is_none()
+        );
+    }
+
+    /// リネーム後は並び順が変わる。改名後の名前で引き直せていれば、行が移動しても追従する。
+    #[test]
+    fn restore_follows_renamed_row_across_reorder() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let job = JobId::from_raw(8);
+
+        // `b.txt`（改名前は index 1）を `z.txt` へ改名した直後の再列挙。
+        set_hint(&mut state, job, Some("z.txt"), Some(1));
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), mk_item("a.txt"), mk_item("z.txt")],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert_eq!(
+            selected(&state),
+            Some(2),
+            "改名後の名前の行へ移っていること"
+        );
+    }
+
+    /// 別ジョブのヒントは完了通知の入口で捨てる。refresh を投入した直後に別フォルダーへ
+    /// 移った場合、遷移先で「元フォルダーの位置」へカーソルを飛ばしてはならない。
+    #[test]
+    fn stale_hint_is_discarded_on_completion() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let job_refresh = JobId::from_raw(1);
+        let job_nav = JobId::from_raw(2);
+        // refresh のヒントが残ったまま、別フォルダーへの遷移ジョブを待っている状態。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job_nav);
+        set_hint(&mut state, job_refresh, Some("b.txt"), Some(2));
+
+        let dest = VirtualPath::from_physical(PathBuf::from("C:\\dest"));
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job_nav,
+                pane_index: 0,
+                path: dest.clone(),
+                result: Ok(PreparedListing {
+                    path: dest,
+                    fs,
+                    items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("x.txt")],
+                    kind: NavKind::Push,
+                    target_name: None,
+                }),
+            },
+        );
+
+        // 遷移先では先頭から。同名の `b.txt` があっても、そこへ飛ばない。
+        assert_eq!(selected(&state), Some(0));
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_selection
+                .is_none()
+        );
     }
 }

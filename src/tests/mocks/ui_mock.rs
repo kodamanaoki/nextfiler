@@ -112,7 +112,11 @@ impl ListViewOperation for MockListView {
         unfiltered.clear();
         model.for_each_unfiltered(&mut |item| unfiltered.push(item.clone()));
         *self.item_count.lock().unwrap() = model.count() as i32;
-        *self.selected_index.lock().unwrap() = None;
+        // 実ビューと同じく、一覧を差し替えたら選択・フォーカスは**先頭行**へ落ちる
+        // （`ItemListView::set_model` の `selection.reset()` → `select_single(0)`）。ここを `None`
+        // にしていたため、ストリーミング初回バッチが選択を潰す #1049 の不具合をテストで
+        // 再現できていなかった。0 件のときだけ選択なし。
+        *self.selected_index.lock().unwrap() = (model.count() > 0).then_some(0);
         self.checked_indices.lock().unwrap().clear();
     }
     fn item_at(&self, index: usize) -> Option<FileItem> {
