@@ -202,18 +202,11 @@ impl KeyEventFilter {
                     ActiveControl::ListView | ActiveControl::TreeView
                 )
             {
-                // 先に既定処理へ 1 度通す。user32 は「Alt 押下後に他キーの WM_SYSKEYDOWN が
-                // DefWindowProc を通ったか」でメニューバー活性化の要否を決めるため、黙って
-                // 飲み込むと Alt を離した瞬間にメニューバーが開いてしまう。Alt+← / Alt+→ に
-                // 対する DefWindowProc の処理はこのフラグ更新だけで、副作用は無い。
-                // TranslateMessage は通さないので WM_SYSCHAR（未対応ニーモニックの警告音）も
-                // 生じない。ナビゲーションで送信元ウィンドウが変化し得るので、転送より先に呼ぶ。
-                self.provider.def_window_proc(
-                    message.hwnd,
-                    message.message,
-                    message.wParam,
-                    message.lParam,
-                );
+                // ここで消費して構わない。DefWindowProc へ通さないと Alt 解放でメニューバーが
+                // 開くのでは、という懸念があるが、実機で確認したところ開かない（Windows は
+                // メニュー活性化の要否を入力キュー側で追跡しており、他キーの打鍵自体で解除
+                // される）。TranslateMessage も通らないため、未対応ニーモニックの WM_SYSCHAR
+                // による警告音も鳴らない。
                 send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
                 return true;
             }
@@ -359,9 +352,8 @@ mod tests {
         }
     }
 
-    /// リストにフォーカスがある状態で `MSG` を通し、`(消費したか, 送信記録, 既定処理へ委譲した
-    /// メッセージ)` を返す（#1037）。
-    fn press_in_list(msg_of: fn(HWND, u16) -> MSG, vkey: u16) -> (bool, Vec<Sent>, Vec<u32>) {
+    /// リストにフォーカスがある状態で `MSG` を通し、`(消費したか, 送信記録)` を返す（#1037）。
+    fn press_in_list(msg_of: fn(HWND, u16) -> MSG, vkey: u16) -> (bool, Vec<Sent>) {
         let main_hwnd = test_hwnd(1);
         let lv_hwnd = test_hwnd(2);
         let provider = RecordingProvider::new();
@@ -378,23 +370,18 @@ mod tests {
 
         let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
         let consumed = unsafe { filter.process_keydown(&msg_of(lv_hwnd, vkey)) };
-        (
-            consumed,
-            provider.take_sent(),
-            provider.take_def_window_procs(),
-        )
+        (consumed, provider.take_sent())
     }
 
-    /// 履歴移動（#1037）: `Alt+←` / `Alt+→` はリストフォーカス時に横取りして転送する。
-    /// 併せて `DefWindowProc` へ 1 度通す（飲み込むだけだと Alt 解放でメニューバーが開く）。
+    /// 履歴移動（#1037）: `Alt+←` / `Alt+→` はリストフォーカス時に横取りしてメインウィンドウへ
+    /// 転送する（chord → Command ID の解決は転送先の dispatch が行う）。
     #[test]
     fn alt_arrows_are_forwarded_from_the_list_view() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
         for vkey in [VK_LEFT.0, VK_RIGHT.0] {
-            let (consumed, sent, def_procs) = press_in_list(syskey_msg, vkey);
+            let (consumed, sent) = press_in_list(syskey_msg, vkey);
             assert!(consumed, "Alt+{vkey:#x} は消費されるべき");
             assert_eq!(sent, vec![Sent::KeyEvent(vkey)]);
-            assert_eq!(def_procs, vec![WM_SYSKEYDOWN]);
         }
     }
 
@@ -403,10 +390,9 @@ mod tests {
     fn plain_arrows_still_pass_through() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
         for vkey in [VK_LEFT.0, VK_RIGHT.0] {
-            let (consumed, sent, def_procs) = press_in_list(key_msg, vkey);
+            let (consumed, sent) = press_in_list(key_msg, vkey);
             assert!(!consumed, "修飾なしの {vkey:#x} は素通しすべき");
             assert!(sent.is_empty());
-            assert!(def_procs.is_empty());
         }
     }
 
@@ -415,10 +401,9 @@ mod tests {
     fn other_alt_keys_are_left_to_the_default_menu_handling() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_MENU};
         for vkey in [VK_F.0, VK_F4.0, VK_MENU.0] {
-            let (consumed, sent, def_procs) = press_in_list(syskey_msg, vkey);
+            let (consumed, sent) = press_in_list(syskey_msg, vkey);
             assert!(!consumed, "Alt+{vkey:#x} は既定処理へ委ねるべき");
             assert!(sent.is_empty());
-            assert!(def_procs.is_empty());
         }
     }
 }

@@ -70,9 +70,6 @@ struct Inner {
     children: Mutex<HashMap<isize, Vec<isize>>>,
     window_long_ptrs: Mutex<HashMap<(isize, i32), isize>>,
     sent: Mutex<Vec<RawMessage>>,
-    /// [`KeyboardStateProvider::def_window_proc`] へ渡されたメッセージ ID の列（#1037）。
-    /// `sent` とは別に持つ（メインウィンドウへの送信ではなく、既定処理への委譲のため）。
-    def_window_procs: Mutex<Vec<u32>>,
 }
 
 impl Inner {
@@ -172,11 +169,6 @@ impl RecordingProvider {
     pub(crate) fn take_sent(&self) -> Vec<Sent> {
         self.inner.drain()
     }
-
-    /// 既定処理へ委譲されたメッセージ ID の列を取り出して空にする（#1037）。
-    pub(crate) fn take_def_window_procs(&self) -> Vec<u32> {
-        std::mem::take(&mut *self.inner.def_window_procs.lock().unwrap())
-    }
 }
 
 impl KeyboardStateProvider for RecordingProvider {
@@ -231,11 +223,6 @@ impl KeyboardStateProvider for RecordingProvider {
             wparam: wparam.0,
             lparam: lparam.0,
         });
-        LRESULT(0)
-    }
-
-    fn def_window_proc(&self, _hwnd: HWND, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
-        self.inner.def_window_procs.lock().unwrap().push(msg);
         LRESULT(0)
     }
 }

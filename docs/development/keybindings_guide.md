@@ -77,10 +77,10 @@ dispatch()  特殊段 → 束縛テーブル の順
 `binding::intercept_alt_in_view` を `KeyEventFilter` が直接引き、リスト / ツリーにフォーカスが
 あるときだけメインウィンドウへ転送します。
 
-転送時は `DefWindowProc` へ 1 度だけ通してから消費します。user32 は「`Alt` 押下後に他キーの
-`WM_SYSKEYDOWN` が `DefWindowProc` を通ったか」でメニューバー活性化の要否を決めるため、黙って
-飲み込むと `Alt` を離した瞬間にメニューバーが開いてしまうからです（`TranslateMessage` は通さない
-ので、未対応ニーモニックの `WM_SYSCHAR` 警告音は鳴りません）。
+横取りしたメッセージはそのまま消費して構いません（`DefWindowProc` へ通す必要はない）。「`Alt`
+併用キーを飲み込むと `Alt` 解放でメニューバーが開くのでは」という懸念は実機で否定済みで、
+Windows はメニュー活性化の要否を入力キュー側で追跡しており、他キーの打鍵自体で解除されます。
+`TranslateMessage` も通らないため、未対応ニーモニックの `WM_SYSCHAR` 警告音も鳴りません。
 
 ---
 
