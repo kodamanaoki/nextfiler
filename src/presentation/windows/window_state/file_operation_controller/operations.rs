@@ -18,6 +18,17 @@ use crate::presentation::windows::window_state::{NavigationController, StatusUiC
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
+/// インラインリネーム（#899）の開始判断。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InlineRenameStart {
+    /// その場編集を開始した。
+    Started,
+    /// 改名してよい対象ではないので何もしない（`..`）。ダイアログへも落とさない。
+    Ignored,
+    /// その場編集はできないので従来のダイアログ経路へ。
+    Fallback,
+}
+
 impl FileOperationController {
     pub(super) fn with_job_manager<F>(state: &mut WindowState, f: F)
     where
@@ -375,9 +386,13 @@ impl FileOperationController {
     /// 開始する。
     ///
     /// 開始できるのは「コンテンツペインの List / Grid で、単一選択（またはチェック無しの
-    /// フォーカス行）」のとき。複数選択は一括リネーム、ツリー・`..`・ビュー不在は従来の
-    /// ダイアログへ、いずれも [`Self::handle_rename_path`] に委ねてフォールバックする。
+    /// フォーカス行）」のとき。複数選択は一括リネーム、ツリーフォーカス・ビュー不在は従来の
+    /// ダイアログへ [`Self::handle_rename_path`] に委ねてフォールバックする。
     /// 確定は `ILVN_RENAME_COMMIT` 経由で [`Self::commit_inline_rename`] へ戻ってくる。
+    ///
+    /// **`..`（親ディレクトリ）は空振りさせる**。指しているのはカレントの親そのもので、改名して
+    /// よい対象ではない。ダイアログへ落としても「親フォルダーの改名ダイアログ」が出るだけで
+    /// 意味が無いため、フォールバックもしない。
     pub fn handle_inline_rename(state: &mut WindowState, window: HWND) {
         // 複数選択のときは一括リネーム側の判断に従う（インラインは単一の UI）。
         if Self::get_selected_items(state).len() > 1 {
@@ -385,22 +400,42 @@ impl FileOperationController {
             return;
         }
         let active_idx = state.ui.pane_manager.active_pane_index;
-        let started = match state
+        let outcome = match state
             .ui
             .pane_manager
             .panes
             .get(active_idx)
             .and_then(|pane| pane.active_tab().list_view.as_ref())
         {
-            Some(lv) => match lv.get_focused_item_index() {
-                Some(index) if index >= 0 => lv.begin_inline_rename(index as usize),
-                _ => false,
+            Some(lv) => match lv.get_focused_item_index().filter(|&i| i >= 0) {
+                Some(index) => Self::start_inline_rename_at(lv.as_ref(), index as usize),
+                None => InlineRenameStart::Fallback,
             },
-            None => false,
+            None => InlineRenameStart::Fallback,
         };
-        if !started {
-            // ツリーフォーカス・グリッド外・`..` など、その場編集できないケース。
+        if outcome == InlineRenameStart::Fallback {
+            // ツリーフォーカス・ビュー不在など、その場編集できないケース。
             Self::handle_rename_path(state, window);
+        }
+    }
+
+    /// フォーカス行 `index` でその場編集を開始できるか判断し、可能なら開始する。
+    fn start_inline_rename_at(
+        lv: &dyn crate::presentation::components::specs::ListViewOperation,
+        index: usize,
+    ) -> InlineRenameStart {
+        // `..` の `FileItem` は **path が親ディレクトリ自身**（`local_filesystem/query.rs` の合成）
+        // なので、これを通すと親フォルダーを改名できてしまう。一括リネーム（#935）と同じく入口で落とす。
+        if lv
+            .item_at(index)
+            .is_some_and(|item| item.file_type == crate::domain::FileType::ParentDir)
+        {
+            return InlineRenameStart::Ignored;
+        }
+        if lv.begin_inline_rename(index) {
+            InlineRenameStart::Started
+        } else {
+            InlineRenameStart::Fallback
         }
     }
 
@@ -2201,6 +2236,73 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// インラインリネーム（#899）の開始判断。フォーカス行が何かで 3 通りに分かれる。
+    ///
+    /// `..` は「その場編集もダイアログも行わない（空振り）」— 指しているのはカレントの親
+    /// そのもので改名対象ではなく、ダイアログへ落としても親フォルダーの改名 UI が出るだけ。
+    /// **ビューへ開始要求すら出さない**ことも併せて押さえる。
+    #[test]
+    fn inline_rename_start_decision_table() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::tests::mocks::MockListView;
+
+        // (行の種類, 期待する判断, ビューへ開始要求が出るか, 説明)
+        let cases: &[(FileType, InlineRenameStart, bool, &str)] = &[
+            (
+                FileType::ParentDir,
+                InlineRenameStart::Ignored,
+                false,
+                "`..` は空振り（ダイアログへも落とさない）",
+            ),
+            (
+                FileType::File,
+                InlineRenameStart::Started,
+                true,
+                "通常のファイルはその場編集を開始する",
+            ),
+            (
+                FileType::Directory,
+                InlineRenameStart::Started,
+                true,
+                "フォルダーも対象",
+            ),
+        ];
+
+        for (file_type, expected, should_request, why) in cases {
+            let lv = MockListView::new();
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                "target".to_string(),
+                PathBuf::from("C:\\dir\\target"),
+                *file_type,
+                0,
+                None,
+                0,
+            ));
+            assert_eq!(
+                FileOperationController::start_inline_rename_at(&lv, 0),
+                *expected,
+                "{why}"
+            );
+            assert_eq!(
+                lv.inline_rename_at.lock().unwrap().is_some(),
+                *should_request,
+                "{why}（ビューへの開始要求の有無）"
+            );
+        }
+    }
+
+    /// 行が取れないとき（モデル未設定・範囲外）は従来のダイアログ経路へ落とす（#899）。
+    #[test]
+    fn inline_rename_falls_back_when_row_is_unavailable() {
+        use crate::tests::mocks::MockListView;
+        let lv = MockListView::new();
+        assert_eq!(
+            FileOperationController::start_inline_rename_at(&lv, 0),
+            InlineRenameStart::Started,
+            "行が取れなくてもビューが開始できると答えたならそれに従う"
+        );
+    }
 
     /// `TransferUndoInfo` を作る（#873 の完了申告テスト用）。`items` は実際に宛先ができた
     /// トップレベル項目数ぶんだけ積む。

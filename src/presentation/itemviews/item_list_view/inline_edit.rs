@@ -31,6 +31,12 @@ const EDIT_CTRL_ID: i32 = 1;
 /// 名前セルの矩形から EDIT を左右へ広げる量（96 DPI 基準）。テキストの左端が枠に張り付かない
 /// ようにする。上下は行高いっぱいを使うため広げない。
 const EDIT_PAD_X: i32 = 2;
+/// 編集中の行がスクロールでヘッダーの下へ潜り込んだときに EDIT を退避させる y 座標。
+///
+/// `ShowWindow(SW_HIDE)` は使えない。**フォーカスを持つウィンドウを隠すとフォーカスが外れ**、
+/// フォーカス喪失＝確定の経路を誘発して編集が勝手に終わってしまう（実機で確認）。位置を動かす
+/// だけならフォーカスは保たれる。
+const PARKED_Y: i32 = -30000;
 
 /// インラインリネームの進行状態（[`ViewState`] が 1 つ持つ）。
 #[derive(Default)]
@@ -98,8 +104,14 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
     };
-    // ツリーはノードの改名 UI を持たない。編集中の再入も無視する。
-    if state.mode == ViewMode::Tree || state.inline.hwnd.is_some() {
+    // 既に編集中なら「その場編集が効いている」として `true` を返す。`false`（＝開始できない）に
+    // すると呼び出し側がダイアログへフォールバックし、`F2` の二度押しで編集中の EDIT の上に
+    // 改名ダイアログが開いてしまう（実機で確認）。
+    if state.inline.hwnd.is_some() {
+        return true;
+    }
+    // ツリーはノードの改名 UI を持たない。
+    if state.mode == ViewMode::Tree {
         return false;
     }
     let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {
@@ -179,19 +191,18 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
 
 /// スクロール・リサイズで行が動いたとき EDIT を追従させる。編集していなければ何もしない。
 ///
-/// ヘッダーより上・ビューポート外へ出た行では EDIT を隠す（編集自体は続き、戻れば再表示する）。
-/// 隠している間もフォーカスは EDIT にあるため入力は失われない。
+/// 行が Explorer と同じくスクロールアウトしても編集は続く。ビューポート下端より下へ出た分は
+/// 親のクライアント領域で自然にクリップされるが、**ヘッダーより上**へ来た行はそのままだと
+/// 列ヘッダーの上に EDIT が重なって見えるため、[`PARKED_Y`] へ退避させる。
 pub(super) fn reposition(hwnd: HWND) {
     // 位置の算出までで [`ViewState`] の借用を閉じる（ウィンドウ操作は借用の外で行う）。
-    let Some((edit, rect, visible)) = ({
+    let Some((edit, rect, parked)) = ({
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
         state.inline.hwnd.and_then(|edit| {
             let rect = edit_rect(state, state.inline.index)?;
-            let visible =
-                rect.top >= state.metrics.header_height && rect.bottom <= state.viewport_height;
-            Some((edit, rect, visible))
+            Some((edit, rect, rect.top < state.metrics.header_height))
         })
     }) else {
         return;
@@ -200,12 +211,11 @@ pub(super) fn reposition(hwnd: HWND) {
         let _ = MoveWindow(
             edit,
             rect.left,
-            rect.top,
+            if parked { PARKED_Y } else { rect.top },
             rect.right - rect.left,
             rect.bottom - rect.top,
             true,
         );
-        let _ = ShowWindow(edit, if visible { SW_SHOW } else { SW_HIDE });
     }
 }
 
@@ -364,8 +374,21 @@ unsafe extern "system" fn edit_subclass_proc(
             }
             // CR / ESC の文字入力は握り潰す（警告音の抑止）。
             WM_CHAR if wparam.0 == 0x0D || wparam.0 == 0x1B => LRESULT(0),
+            // ホイールは**フォーカスのある窓**へ届くため、編集中はすべてこの EDIT が受け取る。
+            // 単一行 EDIT は縦スクロールを持たず何も起きないので、一覧へ回して従来どおり
+            // スクロールさせる（一覧側の処理が `reposition` で EDIT を行に追従させる）。
+            WM_MOUSEWHEEL => match GetParent(hwnd) {
+                Ok(parent) => SendMessageW(parent, msg, Some(wparam), Some(lparam)),
+                Err(_) => LRESULT(0),
+            },
             WM_KILLFOCUS => {
-                post_finish(hwnd, true);
+                // `wparam` はフォーカスを受け取る窓。**別アプリへ切り替わった（Alt+Tab 等）ときは
+                // NULL** で、これで確定してしまうと「ちょっと他のウィンドウを見て戻る」だけで
+                // 改名が走る。アプリ内の他コントロールへ移ったときだけ確定する（Explorer も
+                // 非アクティブ化では編集を閉じない）。
+                if wparam.0 != 0 {
+                    post_finish(hwnd, true);
+                }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
             WM_NCDESTROY => {
