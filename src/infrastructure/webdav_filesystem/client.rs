@@ -73,7 +73,8 @@ pub struct WebDavClient {
     /// [`web_url`](WebDavClient::web_url) が別に組み立てる。
     origin: String,
     /// オリジンの構成要素。外部アプリ／ブラウザ用 URL（#1030）が既定ポートを省くために持つ
-    /// （`origin` からの逆算はホスト名に `:` を含む IPv6 リテラルで壊れる）。
+    /// （`origin` を作るときに手元にある値をそのまま残す。文字列から逆に切り出すと、区切りの
+    /// `:` がホスト名側にも現れうるぶんだけ壊れやすい）。
     host: String,
     port: u16,
     secure: bool,
@@ -235,7 +236,10 @@ impl WebDavClient {
 
     /// 資格情報を持つ接続か（匿名なら偽）。外部アプリへ URL を渡してよいかの判断に使う
     /// （#1030）— NextFiler の資格情報は Office / ブラウザへ引き継がれない。
-    pub fn is_authenticated(&self) -> bool {
+    ///
+    /// **「認証が通ったか」ではない**（それは `auth_settled` の担当で、こちらは設定の有無だけを
+    /// 見る。ネットワークに触れないので実行の分岐に使える）。
+    pub fn has_credentials(&self) -> bool {
         self.credentials.is_some()
     }
 

@@ -366,7 +366,7 @@ impl WebOpenableFileSystem for WebDavFileSystem {
     }
 
     fn document_url(&self, path: &Path) -> Result<String, AppError> {
-        if self.client.is_authenticated() && !self.client.is_secure() {
+        if self.client.has_credentials() && !self.client.is_secure() {
             return Err(AppError::ExternalOpenUnavailable);
         }
         Ok(self.client.web_url(&to_server_path(path)))
