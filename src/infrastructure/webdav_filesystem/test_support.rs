@@ -21,6 +21,26 @@ pub(crate) fn anonymous_mock_client(server: &mockito::Server) -> WebDavClient {
     mock_client_with_password(server, None)
 }
 
+/// 実在しない HTTPS 接続先へ向いた（＝接続はしない）クライアント。`davs://` でだけ変わる
+/// 判断を、TLS サーバーを立てずに検証するためのもの。
+pub(crate) fn secure_client(host: &str, port: u16) -> WebDavClient {
+    let dir = tempfile::tempdir().expect("tempdir");
+    WebDavClient::new(
+        host,
+        port,
+        true,
+        "alice",
+        Some("secret"),
+        Arc::new(TrustedCertsStore::with_path(
+            dir.path().join("trusted_certs.json"),
+        )),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        CertMode::Strict,
+    )
+    .expect("client builds without network access")
+}
+
 fn mock_client_with_password(server: &mockito::Server, password: Option<&str>) -> WebDavClient {
     let dir = tempfile::tempdir().expect("tempdir");
     let host_with_port = server.host_with_port();

@@ -36,7 +36,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CaseSensitivity, FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest,
-    TrashedItem, WritableFileSystem,
+    TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
@@ -324,6 +324,55 @@ impl FileSystem for WebDavFileSystem {
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
     }
+
+    /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する（#1030）。
+    /// 接続先はどの項目でも同じ形の直リンクを組み立てられるため無条件に公開する。
+    fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
+        Some(self)
+    }
+}
+
+// ─── WebOpenableFileSystem トレイト実装（#1030）───────────────────────────
+
+/// WebDAV の項目 URL は `https://{host}[:{port}]/{path}` という**拡張子で終わる直リンク**
+/// なので、ブラウザ用（`browser_url`）とデスクトップ Office 用（`document_url`）が同じ
+/// URL になる（SharePoint / OneDrive for Business と同型）。
+///
+/// Office のデスクトップ版は WebDAV エンドポイントを直接開いて編集・保存まで行える
+/// （個人用 OneDrive の直リンク `d.docs.live.net` がまさに WebDAV エンドポイントで、
+/// #858 でこの経路が成立している）。
+///
+/// ただし **`document_url` は「Office が開けると分かっている接続」でしか出さない**。
+/// NextFiler の資格情報も TOFU で受理した証明書も Office へは引き継がれず、Office が自分で
+/// 認証・検証をやり直すため、こちらの接続が成立していても向こうが失敗しうる。しかも
+/// `ShellExecuteW` は URI を渡した時点で成功を返すので、**失敗を検出してフォールバックする術が
+/// 無い**（空の Excel が起動して終わる ＝ 無反応と区別が付かない）。実機で確かめた挙動:
+///
+/// | 接続 | Office |
+/// | --- | --- |
+/// | 平文 HTTP + 匿名 | **開ける**。`OPTIONS` → `LOCK` → `GET` → `PROPFIND` → `UNLOCK`（保護ビュー） |
+/// | 平文 HTTP + Basic | 401 のまま**認証を試みない**（Windows 既定の `BasicAuthLevel = 1` ＝ Basic は SSL 限定） |
+/// | 平文 HTTP + Digest | 同じく 401 のまま何も尋ねずに諦める |
+/// | HTTPS + 自己署名 | **TLS ハンドシェイクで切断**。サーバーへリクエストが 1 本も届かない |
+///
+/// そこで唯一成立を確認できた「平文 HTTP + 匿名」だけを Office 経路に載せ、他はすべて
+/// `browser_url` へ倒す。ブラウザは 401 なら認証を尋ね、証明書が怪しければ警告を出すので、
+/// **どう転んでも画面に何かが出る**（実機で確認）。
+///
+/// `davs://` を落とすのは安全性の話ではなく**判別できないから**で、本 FS の証明書検証は
+/// 指紋 TOFU（`infrastructure::cert_tofu`）のみ ＝ 公的 CA / Windows 証明書ストアで検証できる
+/// 証明書かを知らない。ここを判定できるようにすれば HTTPS でも Office 経路を復活できる（#1035）。
+impl WebOpenableFileSystem for WebDavFileSystem {
+    fn browser_url(&self, path: &Path) -> Result<String, AppError> {
+        Ok(self.client.web_url(&to_server_path(path)))
+    }
+
+    fn document_url(&self, path: &Path) -> Result<String, AppError> {
+        if self.client.has_credentials() || self.client.is_secure() {
+            return Err(AppError::ExternalOpenUnavailable);
+        }
+        Ok(self.client.web_url(&to_server_path(path)))
+    }
 }
 
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
@@ -531,6 +580,110 @@ mod tests {
             server.host_with_port(),
         );
         assert_eq!(fs.case_sensitivity(), CaseSensitivity::Sensitive);
+    }
+
+    /// #1030: シェル能力を持たない代わりに Web URL 能力を公開する。ここが `None` だと
+    /// 実行が「開く先が無い」トーストで終わる。
+    #[tokio::test]
+    async fn test_exposes_web_openable_capability() {
+        let server = mockito::Server::new_async().await;
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::mock_client(&server),
+            server.host_with_port(),
+        );
+        assert!(fs.as_shell_actionable().is_none(), "OS シェルでは開けない");
+        assert!(fs.as_web_openable().is_some());
+    }
+
+    /// ブラウザ用 URL は接続の形に関わらず出す（401 ならブラウザが認証を尋ねて開ける）。
+    /// 資格情報は URL に載せない（`https://user@host/` はブラウザ側で警告・除去の対象）。
+    #[tokio::test]
+    async fn test_browser_url_is_a_direct_link_without_credentials() {
+        let server = mockito::Server::new_async().await;
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::mock_client(&server),
+            server.host_with_port(),
+        );
+
+        let browser = fs.browser_url(Path::new("/dav/Book 1.xlsx")).unwrap();
+        assert_eq!(
+            browser,
+            format!("http://{}/dav/Book%201.xlsx", server.host_with_port())
+        );
+        // `alice:secret` のクライアントだが、URL には資格情報を載せない。
+        assert!(
+            !browser.contains("alice"),
+            "資格情報が漏れている: {browser}"
+        );
+    }
+
+    /// 匿名サーバーでは Office 直リンクを出す。実機で平文 HTTP + 匿名の WebDAV を
+    /// Excel が `LOCK` → `GET` → `PROPFIND` → `UNLOCK` で開けることを確認済み（#1030）。
+    ///
+    /// 併せて、その URL が Office URI へ包める形であることも押さえる（包めなければ
+    /// 実行はブラウザ経路へ落ち、#1030 の目的である「デスクトップ Office で開く」が消える）。
+    #[tokio::test]
+    async fn test_document_url_is_offered_for_anonymous_server() {
+        let server = mockito::Server::new_async().await;
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::anonymous_mock_client(&server),
+            server.host_with_port(),
+        );
+
+        let expected = format!("http://{}/dav/Book%201.xlsx", server.host_with_port());
+        let document = fs.document_url(Path::new("/dav/Book 1.xlsx")).unwrap();
+        assert_eq!(document, expected);
+        assert_eq!(
+            crate::domain::office_uri::office_open_uri("Book 1.xlsx", &document),
+            Some(format!("ms-excel:ofe|u|{expected}"))
+        );
+    }
+
+    /// 平文 HTTP かつ資格情報ありのときは Office 直リンクを伏せ、ブラウザ経路へ倒す（#1030）。
+    ///
+    /// Windows の WebDAV クライアントは既定（`BasicAuthLevel = 1`）で平文 HTTP に Basic を
+    /// 送らず、Digest も尋ねずに諦める。`ShellExecuteW` は成功してしまうので失敗を検出できず、
+    /// 空の Excel が出て終わる（実機で確認）。ブラウザなら 401 で認証を尋ねて開ける。
+    #[tokio::test]
+    async fn test_document_url_is_suppressed_for_authenticated_plain_http() {
+        let server = mockito::Server::new_async().await;
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::mock_client(&server),
+            server.host_with_port(),
+        );
+
+        let path = Path::new("/dav/Book 1.xlsx");
+        assert!(
+            fs.document_url(path).is_err(),
+            "平文 HTTP + 認証では Office 経路を出さない"
+        );
+        assert!(
+            fs.browser_url(path).is_ok(),
+            "ブラウザ経路は残す（無反応にしない）"
+        );
+    }
+
+    /// `davs://` も Office 経路には載せない（#1030 のレビュー指摘）。
+    ///
+    /// 本 FS の証明書検証は指紋 TOFU だけなので、**Windows / Office が検証できる証明書か
+    /// 判別できない**。自己署名だと Office は TLS ハンドシェイクで切り、`ShellExecuteW` は
+    /// 成功を返すため空の Office が起動して終わる（実機で確認）。判別できるようになるまでは
+    /// ブラウザへ倒す（#1035）。`browser_url` は残るので無反応にはならない。
+    #[test]
+    fn test_document_url_is_suppressed_over_https_until_trust_is_known() {
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::secure_client(
+                "nas.local",
+                8443,
+            ),
+            "nas.local:8443".to_string(),
+        );
+        let path = Path::new("/dav/Book 1.xlsx");
+        assert!(fs.document_url(path).is_err());
+        assert_eq!(
+            fs.browser_url(path).unwrap(),
+            "https://nas.local:8443/dav/Book%201.xlsx"
+        );
     }
 
     #[test]

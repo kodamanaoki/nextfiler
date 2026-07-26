@@ -25,7 +25,7 @@
 //! アドレスバーへ貼り戻せる正規表現を採る。OneDrive / SharePoint / Dropbox は
 //! [`VirtualPath`] が保持している値がそもそも webUrl なので両立する。
 
-use crate::domain::cloud_web_url::{box_web_url, google_drive_web_url};
+use crate::domain::cloud_web_url::{box_web_url, google_drive_web_url, webdav_web_url};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 
 /// クリップボードへ載せるパステキストの種類（#863）。
@@ -154,37 +154,6 @@ pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
 /// （URL 合成側がサービスごとのルート扱いへ落とす）。
 fn last_segment_id(segments: &[(String, String)]) -> &str {
     segments.last().map(|(id, _)| id.as_str()).unwrap_or("")
-}
-
-/// WebDAV の接続情報をブラウザで開ける HTTP(S) URL にする。
-///
-/// - スキーム: `secure` なら `https`、でなければ `http`（`davs://` / `webdav://` は
-///   ブラウザが解釈できない NextFiler 内部の呼び名）。
-/// - ポート: 既定（443 / 80）のときは省く。
-/// - ユーザー名: `https://user@host/` はブラウザ側で警告・除去の対象になるため付けない。
-/// - パス: [`VirtualPath::WebDav`] の `path` はデコード済みなので、セグメントごとに
-///   パーセントエンコードし直す（空白を含む名前がそのままだと URL として壊れる）。
-fn webdav_web_url(host: &str, port: u16, path: &str, secure: bool) -> String {
-    let scheme = if secure { "https" } else { "http" };
-    let default_port = if secure { 443 } else { 80 };
-    let authority = if port == default_port {
-        host.to_string()
-    } else {
-        format!("{}:{}", host, port)
-    };
-    // 先頭の空セグメント（絶対パスの `/`）は空のまま保ち、`/foo/bar` を維持する。
-    let encoded_path = path
-        .split('/')
-        .map(|seg| {
-            if seg.is_empty() {
-                String::new()
-            } else {
-                urlencoding::encode(seg).into_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    format!("{}://{}{}", scheme, authority, encoded_path)
 }
 
 #[cfg(test)]
