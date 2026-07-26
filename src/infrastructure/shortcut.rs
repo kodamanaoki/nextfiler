@@ -84,48 +84,43 @@ const PATH_BUF_LEN: usize = 1024;
 ///
 /// `GetPath` は名前空間項目を指す `.lnk` に対して S_FALSE（＝成功扱い）で空文字を返すので、
 /// HRESULT ではなくバッファの内容で判定する。
+///
+/// ディレクトリ／ファイル／リンク切れの判定は **`Resolve` の戻り値ではなく参照先の実体**で行う。
+/// `Resolve` は追跡による参照先の更新が仕事で、失敗しても `GetPath` は保存済みのパスを返す。
+/// 戻り値で切ると、追跡が効かなかっただけで実体はある `.lnk` をリンク切れ扱いして開けなくなる。
 pub fn resolve_shortcut(lnk_path: &Path) -> ShortcutTarget {
+    let Some(target) = read_link_target(lnk_path) else {
+        return ShortcutTarget::Unresolved;
+    };
+    match std::fs::metadata(&target) {
+        Ok(meta) if meta.is_dir() => ShortcutTarget::Directory(target),
+        Ok(_) => ShortcutTarget::File,
+        Err(_) => ShortcutTarget::Broken(target.display().to_string()),
+    }
+}
+
+/// `.lnk` が指す参照先パスを読む。`.lnk` として読めない場合とパスを持たない場合は `None`。
+fn read_link_target(lnk_path: &Path) -> Option<PathBuf> {
     let lnk_w = wide(lnk_path.as_os_str());
     unsafe {
-        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
-        else {
-            return ShortcutTarget::Unresolved;
-        };
-        let Ok(persist) = link.cast::<IPersistFile>() else {
-            return ShortcutTarget::Unresolved;
-        };
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
         // 読み取り専用で開く。`.lnk` でないファイルはここで失敗する。
-        if persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ).is_err() {
-            return ShortcutTarget::Unresolved;
-        }
+        persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ).ok()?;
 
+        // 参照先が移動していれば追跡して更新する。失敗しても保存済みのパスは読めるので無視する。
         let flags = (SLR_NO_UI.0 | SLR_NOUPDATE.0) as u32 | (RESOLVE_TIMEOUT_MS << 16);
-        let resolved = link.Resolve(HWND::default(), flags).is_ok();
+        let _ = link.Resolve(HWND::default(), flags);
 
         let mut buf = vec![0u16; PATH_BUF_LEN];
-        if link
-            .GetPath(&mut buf, std::ptr::null_mut(), SLGP_UNCPRIORITY.0 as u32)
-            .is_err()
-        {
-            return ShortcutTarget::Unresolved;
-        }
+        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_UNCPRIORITY.0 as u32)
+            .ok()?;
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         if len == 0 {
             // 名前空間項目（「コントロール パネル」等）を指す `.lnk`。パスが無いので判定できない。
-            return ShortcutTarget::Unresolved;
+            return None;
         }
-        let target = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
-
-        // `Resolve` が失敗しても参照先パスは読める。到達できない＝リンク切れとして扱い、
-        // シェルへ渡さずこちらで通知する。
-        if !resolved {
-            return ShortcutTarget::Broken(target.display().to_string());
-        }
-        match std::fs::metadata(&target) {
-            Ok(meta) if meta.is_dir() => ShortcutTarget::Directory(target),
-            Ok(_) => ShortcutTarget::File,
-            Err(_) => ShortcutTarget::Broken(target.display().to_string()),
-        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
     }
 }
 
