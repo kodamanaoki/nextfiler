@@ -383,10 +383,8 @@ impl DirectoryListingController {
                     SelectionStrategy::Restore(restore.unwrap_or_default())
                 };
 
-                // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。選択位置は
-                // モデルへ移す前の items から決め、複製せずそのまま渡す（旧 current_items への
-                // 二重保持・全件クローンを廃止）。
-                let index_to_select = strategy.determine_index(&items);
+                // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。items は
+                // 複製せずそのままモデルへ渡す（旧 current_items への二重保持・全件クローンを廃止）。
                 let is_empty = items.is_empty();
 
                 // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
@@ -408,7 +406,11 @@ impl DirectoryListingController {
                     cut_decorator,
                 ));
 
+                // 復帰先は**モデル反映後の表示順**で決める。保存済みソート（#478）は
+                // `build_list_model` がモデルへ適用するため、列挙側の items（Name 昇順）で決めると
+                // 非既定ソートのフォルダーで別の行を選んでしまう（PR #1053 レビュー P2）。
                 if !is_empty {
+                    let index_to_select = strategy.resolve_in_view(lv.as_ref());
                     lv.set_selected_item(index_to_select);
                     lv.ensure_visible(index_to_select);
                 }
@@ -794,14 +796,13 @@ impl DirectoryListingController {
 
         // #1049: 初回バッチの `set_model` は選択を先頭行へ潰す。復帰したい行がこのバッチに既に
         // 含まれていれば、その場で取り戻してカーソルの往復を見せない。ここは到着順の部分列挙
-        // なので **index による復帰は別のアイテムを指す**（使わない）。名前がまだ現れていなければ
-        // 沈黙し、完了時（`apply_items_to_pane`）の最終モデルで確定させる。
-        let restore_index = if is_first {
+        // なので **index による復帰は別のアイテムを指す**（使わない）。パス/名前がまだ現れて
+        // いなければ沈黙し、完了時（`apply_items_to_pane`）の最終モデルで確定させる。
+        let restore = if is_first {
             tab.pending_selection
                 .as_ref()
                 .filter(|p| p.job == job_id)
-                .and_then(|p| p.restore.name.as_deref())
-                .and_then(|name| items.iter().position(|item| item.name == name))
+                .map(|p| p.restore.clone())
         } else {
             None
         };
@@ -848,9 +849,13 @@ impl DirectoryListingController {
                     .unwrap_or(&std::collections::BTreeMap::new()),
             );
             // 表示モード・列構成が確定してから選択を戻す（`ensure_visible` の行高が確定する）。
-            if let Some(index) = restore_index {
-                lv.set_selected_item(index as i32);
-                lv.ensure_visible(index as i32);
+            // 探索はモデル反映後の表示順で行う（保存済みソートは初回バッチにも適用される）。
+            if let Some(index) = restore
+                .as_ref()
+                .and_then(|r| find_row(lv.as_ref(), r.path.as_deref(), r.name.as_deref()))
+            {
+                lv.set_selected_item(index);
+                lv.ensure_visible(index);
             }
             tab.streaming_listing = Some(job_id);
             // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
@@ -918,38 +923,63 @@ enum SelectionStrategy {
 }
 
 impl SelectionStrategy {
-    fn determine_index(&self, items: &[crate::domain::FileItem]) -> i32 {
-        if items.is_empty() {
+    /// 選択する行を、**モデル反映後の表示順**で決める。
+    ///
+    /// 判定材料をビューから引くのが要点。保存済みソート（#478）は `build_list_model` がモデルへ
+    /// 適用するので、列挙側の `items`（Name 昇順）で index を決めると、Size/日時順や降順の
+    /// フォルダーでは別の行を指してしまう（PR #1053 レビュー P2）。
+    fn resolve_in_view(
+        &self,
+        lv: &dyn crate::presentation::components::specs::ListViewOperation,
+    ) -> i32 {
+        let count = lv.get_item_count();
+        if count <= 0 {
             return 0;
         }
-
+        let len = count as usize;
         match self {
             SelectionStrategy::Name(name) => {
-                if let Some(idx) = items.iter().position(|item| &item.name == name) {
-                    return idx as i32;
-                }
-                0 // Default to 0 if not found
+                find_row(lv, None, Some(name)).unwrap_or(0) // Default to 0 if not found
             }
             SelectionStrategy::TempIndex(idx) | SelectionStrategy::Index(idx) => {
-                clamp_index(*idx, items.len())
+                clamp_index(*idx, len)
             }
-            // 名前が第一候補（#1049）。リネームやソート順の変化で行が動いても、同じアイテムへ
-            // カーソルを戻せる。見つからなければ位置へ落ちる: 削除で消えた場合、その index は
-            // 繰り上がった**次の行**を指し、末尾が消えていれば直前の行へクランプされる
-            // （Explorer 準拠。差分適用経路 `apply_diff` と同じ操作感）。
+            // 実体パスが第一候補、次に名前（#1049）。パスで引ければ、検索結果（`search://`）に
+            // 別フォルダー由来の同名ファイルが並んでいても取り違えない。名前は**リネーム後**の
+            // 追従に要る（改名で旧パスは消えるため）。どちらも見つからなければ位置へ落ちる:
+            // 削除で消えた場合、その index は繰り上がった**次の行**を指し、末尾が消えていれば
+            // 直前の行へクランプされる（Explorer 準拠。差分適用経路 `apply_diff` と同じ操作感）。
             SelectionStrategy::Restore(restore) => {
-                if let Some(name) = &restore.name
-                    && let Some(idx) = items.iter().position(|item| &item.name == name)
-                {
-                    return idx as i32;
-                }
-                match restore.index {
-                    Some(idx) => clamp_index(idx, items.len()),
-                    None => 0,
-                }
+                find_row(lv, restore.path.as_deref(), restore.name.as_deref())
+                    .unwrap_or_else(|| restore.index.map_or(0, |idx| clamp_index(idx, len)))
             }
         }
     }
+}
+
+/// 表示順の一覧から `path`（優先）または `name` に一致する行を 1 パスで探す。
+///
+/// 一覧は巨大になり得るので、パス用と名前用で 2 回走査しない。`path` が一致した行が見つかれば
+/// それを返し、無ければ最初に `name` が一致した行を返す。
+fn find_row(
+    lv: &dyn crate::presentation::components::specs::ListViewOperation,
+    path: Option<&std::path::Path>,
+    name: Option<&str>,
+) -> Option<i32> {
+    if path.is_none() && name.is_none() {
+        return None;
+    }
+    let mut by_path: Option<i32> = None;
+    let mut by_name: Option<i32> = None;
+    lv.for_each_item(&mut |index, _stable_id, item| {
+        if by_path.is_none() && path.is_some_and(|p| item.path == p) {
+            by_path = Some(index as i32);
+        }
+        if by_name.is_none() && name.is_some_and(|n| item.name == n) {
+            by_name = Some(index as i32);
+        }
+    });
+    by_path.or(by_name)
 }
 
 /// `index` を `[0, len - 1]` へ収める。`len == 0` は 0 を返す。
@@ -1394,41 +1424,94 @@ mod tests {
 
     /// ヒントを `job` に紐づけてアクティブタブへ据える。
     fn set_hint(state: &mut WindowState, job: JobId, name: Option<&str>, index: Option<i32>) {
-        state.ui.pane_manager.panes[0]
-            .active_tab_mut()
-            .pending_selection = Some(PendingSelection {
+        set_hint_restore(
+            state,
             job,
-            restore: SelectionRestore {
+            SelectionRestore {
+                path: None,
                 name: name.map(str::to_string),
                 index,
             },
-        });
+        );
     }
 
-    /// 名前が第一候補。並び順が変わっても同じアイテムへ戻る（リネーム後の追従の核）。
+    fn set_hint_restore(state: &mut WindowState, job: JobId, restore: SelectionRestore) {
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_selection = Some(PendingSelection { job, restore });
+    }
+
+    /// `items` をモデルとして持つ観測可能なビューを作る。復帰先の同定は**モデル反映後の表示順**で
+    /// 行うため、判定は素の `Vec` ではなくモデル越しに確かめる。
+    fn lv_with(items: Vec<FileItem>) -> crate::tests::mocks::MockListView {
+        let lv = crate::tests::mocks::MockListView::new();
+        crate::presentation::components::specs::ListViewOperation::set_model(
+            &lv,
+            Box::new(FileItemModel::new(items)),
+        );
+        lv
+    }
+
+    fn restore_of(path: Option<&str>, name: Option<&str>, index: Option<i32>) -> SelectionRestore {
+        SelectionRestore {
+            path: path.map(PathBuf::from),
+            name: name.map(str::to_string),
+            index,
+        }
+    }
+
+    /// 名前は index より優先される。並び順が変わっても同じアイテムへ戻る（リネーム後の追従の核）。
     #[test]
     fn restore_prefers_name_over_index() {
-        let items = vec![mk_item("a.txt"), mk_item("m.txt"), mk_item("z.txt")];
-        let strategy = SelectionStrategy::Restore(SelectionRestore {
-            name: Some("z.txt".to_string()),
-            // 位置は改名前のもの（先頭）で、名前の側と食い違っている。
-            index: Some(0),
-        });
-        assert_eq!(strategy.determine_index(&items), 2);
+        let lv = lv_with(vec![mk_item("a.txt"), mk_item("m.txt"), mk_item("z.txt")]);
+        // 位置は改名前のもの（先頭）で、名前の側と食い違っている。
+        let strategy = SelectionStrategy::Restore(restore_of(None, Some("z.txt"), Some(0)));
+        assert_eq!(strategy.resolve_in_view(&lv), 2);
     }
 
-    /// 名前が消えていたら位置へ落ちる。削除された行の index は繰り上がった**次の行**を
+    /// 同名行が複数あるとき（`search://` の再帰検索結果）は、**実体パス**で同定する。名前だけで
+    /// 引くと最初の一致へ飛び、2 件目を選んでいたカーソルが 1 件目へ移ってしまう
+    /// （PR #1053 レビュー P2）。
+    #[test]
+    fn restore_disambiguates_same_name_rows_by_path() {
+        let mut first = mk_item("report.txt");
+        first.path = PathBuf::from("C:\\docs\\2025\\report.txt");
+        let mut second = mk_item("report.txt");
+        second.path = PathBuf::from("C:\\docs\\2026\\report.txt");
+        let lv = lv_with(vec![first, second]);
+
+        let strategy = SelectionStrategy::Restore(restore_of(
+            Some("C:\\docs\\2026\\report.txt"),
+            Some("report.txt"),
+            Some(1),
+        ));
+        assert_eq!(
+            strategy.resolve_in_view(&lv),
+            1,
+            "2 件目（パスが一致する行）に留まること"
+        );
+    }
+
+    /// パスが消えていても名前で引ければ追従する（リネーム。改名で旧パスは消える）。
+    #[test]
+    fn restore_falls_back_to_name_when_path_is_gone() {
+        let lv = lv_with(vec![parent_dir_item(), mk_item("a.txt"), mk_item("z.txt")]);
+        // `b.txt` を `z.txt` へ改名した直後: 旧パスは消え、ヒントの名前は改名後のもの。
+        let strategy =
+            SelectionStrategy::Restore(restore_of(Some("C:\\b.txt"), Some("z.txt"), Some(1)));
+        assert_eq!(strategy.resolve_in_view(&lv), 2);
+    }
+
+    /// パスも名前も消えていたら位置へ落ちる。削除された行の index は繰り上がった**次の行**を
     /// 指すので、Explorer と同じ「次の行が選ばれる」になる。
     #[test]
-    fn restore_falls_back_to_next_row_when_name_is_gone() {
+    fn restore_falls_back_to_next_row_when_row_is_gone() {
         // 削除前は [a, b, c]。`b.txt`（index 1）を削除した後の一覧。
-        let items = vec![mk_item("a.txt"), mk_item("c.txt")];
-        let strategy = SelectionStrategy::Restore(SelectionRestore {
-            name: Some("b.txt".to_string()),
-            index: Some(1),
-        });
+        let lv = lv_with(vec![mk_item("a.txt"), mk_item("c.txt")]);
+        let strategy =
+            SelectionStrategy::Restore(restore_of(Some("C:\\b.txt"), Some("b.txt"), Some(1)));
         assert_eq!(
-            strategy.determine_index(&items),
+            strategy.resolve_in_view(&lv),
             1,
             "繰り上がった次の行 (c.txt) が選ばれること"
         );
@@ -1438,20 +1521,17 @@ mod tests {
     /// 末尾削除で先頭（`..`）まで飛んでいた。
     #[test]
     fn restore_clamps_to_last_row_when_tail_is_gone() {
-        let items = vec![parent_dir_item(), mk_item("a.txt")];
-        let strategy = SelectionStrategy::Restore(SelectionRestore {
-            name: Some("b.txt".to_string()),
-            index: Some(2),
-        });
-        assert_eq!(strategy.determine_index(&items), 1);
+        let lv = lv_with(vec![parent_dir_item(), mk_item("a.txt")]);
+        let strategy = SelectionStrategy::Restore(restore_of(None, Some("b.txt"), Some(2)));
+        assert_eq!(strategy.resolve_in_view(&lv), 1);
     }
 
     /// ヒントが空（初期表示など）なら従来どおり先頭。
     #[test]
     fn restore_defaults_to_first_row_without_hint() {
-        let items = vec![parent_dir_item(), mk_item("a.txt")];
+        let lv = lv_with(vec![parent_dir_item(), mk_item("a.txt")]);
         assert_eq!(
-            SelectionStrategy::Restore(SelectionRestore::default()).determine_index(&items),
+            SelectionStrategy::Restore(SelectionRestore::default()).resolve_in_view(&lv),
             0
         );
     }
@@ -1544,6 +1624,55 @@ mod tests {
             selected(&state),
             Some(2),
             "改名後の名前の行へ移っていること"
+        );
+    }
+
+    /// **非既定ソートのフォルダーでも正しい行へ戻す**（PR #1053 レビュー P2）。
+    ///
+    /// `apply_items_to_pane` に来る items は列挙側の Name 昇順だが、`build_list_model` は保存済み
+    /// ソート（#478）をモデルへ適用して表示順を変える。復帰先を items の側で決めると、Size 昇順の
+    /// ような並びでは別の行を選んでしまう。
+    #[test]
+    fn restore_uses_display_order_under_non_default_sort() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        // このフォルダーは「サイズ昇順」で表示する設定。
+        let config = crate::domain::config::AppConfig {
+            view_defaults: Some(crate::domain::config::ViewProperties {
+                sort_role: Some("size".to_string()),
+                sort_descending: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+
+        // Name 昇順（列挙順）: a(100), b(1), c(50) / サイズ昇順（表示順）: b, c, a
+        let sized = |name: &str, size: u64| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!("C:\\{name}")),
+                crate::domain::file_system::FileType::File,
+                size,
+                None,
+                0,
+            )
+        };
+        let items = vec![sized("a.txt", 100), sized("b.txt", 1), sized("c.txt", 50)];
+        set_hint_restore(
+            &mut state,
+            JobId::from_raw(1),
+            restore_of(Some("C:\\b.txt"), Some("b.txt"), Some(1)),
+        );
+
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+            .expect("apply should succeed");
+
+        // 表示順では `b.txt` は先頭。items 側の index（1）で決めると `c.txt` を選んでしまう。
+        assert_eq!(
+            selected(&state),
+            Some(0),
+            "サイズ昇順の表示で `b.txt` の行（先頭）が選ばれること"
         );
     }
 

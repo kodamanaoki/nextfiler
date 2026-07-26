@@ -330,17 +330,23 @@ impl NavigationController {
 
     /// 再列挙後にカーソルを戻す先を、いま表示している一覧から採る（#1049）。
     ///
-    /// 名前の優先順は次のとおり。位置は常に現在のフォーカス行（＝カーソル）で、名前が見つから
-    /// なかったときのフォールバックになる。
+    /// **実体パスが第一候補**で、現在のフォーカス行のパスを常に載せる。名前だけで同定すると、
+    /// 検索結果（`search://`）に別フォルダー由来の同名ファイルが並んでいるとき最初の一致へ
+    /// 飛んでしまう（PR #1053 レビュー P2）。
+    ///
+    /// 名前は第二候補で、優先順は次のとおり。**改名でパスが消える経路の追従に要る**。
     ///
     /// 1. `target_name`（呼び出し側の明示指定。監視差分のリネーム追従 #546 等）
     /// 2. [`Tab::select_after_op`](super::tab::Tab::select_after_op)（直前に投入したリネームの
     ///    **改名後の名前**）
-    /// 3. 現在のフォーカス行の名前（通常の refresh。並び順が変わっても同じアイテムに留まる）
+    /// 3. 現在のフォーカス行の名前（通常の refresh）
     ///
-    /// 空文字列の `target_name` は「先頭を選択」という既存規約なので、名前も位置も復帰させない
-    /// 空のヒントを返す（`apply_items_to_pane` は `SelectionStrategy::Index(0)` を選ぶためヒント
-    /// 自体を見ないが、意図をここで閉じておく）。
+    /// 位置は最後の砦で、常に現在のフォーカス行（＝カーソル）。パスも名前も見つからないとき
+    /// （＝その行が消えたとき）に使う。
+    ///
+    /// 空文字列の `target_name` は「先頭を選択」という既存規約なので、何も復帰させない空のヒントを
+    /// 返す（`apply_items_to_pane` は `SelectionStrategy::Index(0)` を選ぶためヒント自体を見ないが、
+    /// 意図をここで閉じておく）。
     fn capture_selection_restore(
         state: &mut WindowState,
         pane_index: usize,
@@ -357,7 +363,7 @@ impl NavigationController {
         if matches!(target_name.as_deref(), Some("")) {
             return SelectionRestore::default();
         }
-        let focused = NavigationController::get_focused_item(state, pane_index).map(|i| i.name);
+        let focused = NavigationController::get_focused_item(state, pane_index);
         let index = state
             .ui
             .pane_manager
@@ -365,7 +371,8 @@ impl NavigationController {
             .get(pane_index)
             .and_then(|pane| pane.get_focused_index());
         SelectionRestore {
-            name: target_name.or(after_op).or(focused),
+            path: focused.as_ref().map(|i| i.path.clone()),
+            name: target_name.or(after_op).or_else(|| focused.map(|i| i.name)),
             index,
         }
     }
