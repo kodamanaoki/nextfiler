@@ -378,6 +378,19 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: always,
     },
+    // 空フォルダーの検索（#941）。現在フォルダー配下が対象なので選択の有無に依らず常に有効。
+    // 基底がローカルフォルダーでなければ（クラウド等）ナビゲーションが通常のエラーになる。
+    // 同じ制約を持つ検索モード起動（[`menu::IDM_OMNIBAR_SEARCH`]）と扱いを揃える。
+    Command {
+        id: menu::IDM_TOOLS_FIND_EMPTY_FOLDERS,
+        name_key: "cmd-find-empty-folders",
+        menu_key: Some("menu-find-empty-folders"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["empty", "emptyfolders", "cleanup"],
+        in_palette: true,
+        enabled: always,
+    },
     Command {
         id: menu::IDM_EDIT_RESTORE,
         name_key: "cmd-edit-restore",

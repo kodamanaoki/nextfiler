@@ -131,7 +131,7 @@ impl VirtualPath {
         }
         if let Some(rest) = path_str.strip_prefix("search://") {
             debug!("[VirtualPath::from_string] → search://");
-            // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}][&content={内容語}]
+            // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}][&content={内容語}][&empty=folders]
             //       または search://?base={エンコード済み base}&q={term}[&...]（#1026）
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
             // 最初の `?` をクエリ境界とする。ほとんどの base はセグメントがパーセント
@@ -160,6 +160,10 @@ impl VirtualPath {
                             super::search_query::parse_date(&decode_segment(value))
                     }
                     "content" => query.content = decode_segment(value),
+                    "empty" => {
+                        query.empty_folders =
+                            super::search_query::parse_empty(&decode_segment(value))
+                    }
                     "base" if base_str.is_empty() => encoded_base = Some(decode_segment(value)),
                     _ => {}
                 }

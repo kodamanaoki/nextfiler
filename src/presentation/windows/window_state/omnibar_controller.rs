@@ -381,6 +381,30 @@ impl OmnibarController {
         }
     }
 
+    /// 現在フォルダー配下の空フォルダーを検索する（#941）。ツールメニュー / コマンドパレット
+    /// から起動し、`search://{現在フォルダー}?empty=folders` へ直接ナビゲートする（Omnibar へは
+    /// 入らない。条件が固定で打ち込む余地がないため）。
+    ///
+    /// 結果は最外殻の空フォルダーだけで、実体パスを持つ。そのまま複数選択して削除できる。
+    pub fn search_empty_folders(state: &mut WindowState, window: HWND) {
+        let query = crate::domain::virtual_path::SearchQuery {
+            empty_folders: true,
+            ..Default::default()
+        };
+        let idx = state.ui.pane_manager.active_pane_index;
+        // 現在地が既に検索結果なら base を引き継ぐ（`search://` の入れ子を防ぐ）。
+        let Some(target) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(idx)
+            .map(|p| search_target(p.get_current_path(), query))
+        else {
+            return;
+        };
+        NavigationController::navigate_to_path(state, window, idx, target, None);
+    }
+
     /// 検索モードを抜けてパスモードへ戻す。Omnibar へ現在パスを復元し、リストへフォーカスを戻す。
     pub fn deactivate_search(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);

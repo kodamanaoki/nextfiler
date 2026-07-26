@@ -4,6 +4,11 @@
 //! base フォルダー配下を再帰走査して `SearchQuery` の全条件（名前の部分一致・種類・
 //! 更新日時）を満たす項目を列挙する。結果の `FileItem.path` は実体の絶対パスを保持する。
 //!
+//! **空フォルダー条件（`empty=folders`, #941）** だけは列挙の形が変わる。「実質空」は配下を
+//! 見終えるまで決まらないため走査は後順になり、結果は**最外殻の空フォルダーだけ**になる
+//! （親が実質空なら、その配下の空フォルダーは列挙しない）。列挙結果をまとめて削除したとき、
+//! 親をゴミ箱へ入れた後に子のパスが消えていて失敗する、という事態を避けるための規約。
+//!
 //! **path 引数のディスパッチ規約**: `FileSystem` の各メソッドは、渡されたパスが
 //! `search://` の検索ロケーション自身なら合成応答（検索の実行・合成 Directory 項目）、
 //! それ以外（検索結果項目の実体パス）なら `base_fs` へ委譲する。委譲しないと
@@ -68,6 +73,11 @@ impl SearchFileSystem {
     /// `dir` 配下を深さ優先で走査し、条件を満たす項目を sink へ流す。
     /// `is_root` のとき（検索起点 base 自身）の列挙エラーは呼び出し元へ伝播し、
     /// 配下のエラー（アクセス拒否等）は黙ってスキップして走査を続ける。
+    ///
+    /// 戻り値は「`dir` が**実質空**か」（#941）。実質空 ＝ ファイルを 1 つも含まず、含む
+    /// サブフォルダーがすべて実質空。空フォルダー条件が無いときも値は返るが使われない。
+    /// 中身を確認できないもの（reparse point・列挙に失敗したサブフォルダー）を含むフォルダーは
+    /// **非空**として扱う。「空」と言えないものを削除候補に出さないための安全側の倒し方。
     fn walk(
         &self,
         dir: &Path,
@@ -75,7 +85,7 @@ impl SearchFileSystem {
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
         is_root: bool,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(AppError::OperationCancelled);
         }
@@ -86,12 +96,16 @@ impl SearchFileSystem {
             Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
             // 検索起点自身が読めない場合は「0件」と区別するためエラーを返す
             Err(e) if is_root => return Err(e),
-            Err(_) => return Ok(()),
+            // 読めないフォルダーは中身を確認できない＝空と言い切れないため非空を返す。
+            Err(_) => return Ok(false),
         }
 
+        let empty_only = matcher.empty_folders_only();
         let content_needle = matcher.content_needle();
         let mut matches: Vec<FileItem> = Vec::new();
-        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut subdirs: Vec<FileItem> = Vec::new();
+        // 自身が実質空になり得ないと確定させる要因（ファイル・reparse point の存在）。
+        let mut has_blocker = false;
         for item in dir_sink.items {
             if item.file_type == FileType::ParentDir {
                 continue;
@@ -104,32 +118,71 @@ impl SearchFileSystem {
             let is_reparse = item.attributes
                 & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
                 != 0;
-            if item.file_type == FileType::Directory && !is_reparse {
-                subdirs.push(item.path.clone());
+            let walkable = item.file_type == FileType::Directory && !is_reparse;
+            if !walkable {
+                // ファイル、および中身を辿らない reparse point。どちらも「空でない」根拠になる。
+                has_blocker = true;
             }
-            // まずメタデータ条件（名前・種類・更新日時）で絞る。
-            if !matcher.matches(&item) {
-                continue;
-            }
-            // 内容条件（content）があれば、ファイル中身を読んで追加の AND として照合する。
-            // 読み取りは重いので、ファイルごとにキャンセルを確認して即応する。
-            if let Some(needle) = content_needle {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(AppError::OperationCancelled);
+            // 空フォルダー条件があるときは、ここでの項目照合を行わない（`empty_only` で短絡）。
+            // 候補はサブフォルダーの走査結果から決まり（後順）、条件の照合はその時点で適用する。
+            let hit = !empty_only
+                // まずメタデータ条件（名前・種類・更新日時）で絞る。
+                && matcher.matches(&item)
+                // 内容条件（content）があれば、ファイル中身を読んで追加の AND として照合する。
+                // 読み取りは重いので、ファイルごとにキャンセルを確認して即応する。
+                && match content_needle {
+                    Some(needle) => {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(AppError::OperationCancelled);
+                        }
+                        self.content_matches(&item, needle)
+                    }
+                    None => true,
+                };
+            // 再帰する項目は所有権を `subdirs` へ渡す。結果にも載る（＝条件一致した
+            // フォルダー）ときだけ複製する。
+            if walkable {
+                if hit {
+                    matches.push(item.clone());
                 }
-                if !self.content_matches(&item, needle) {
-                    continue;
-                }
+                subdirs.push(item);
+            } else if hit {
+                matches.push(item);
             }
-            matches.push(item);
         }
         if !matches.is_empty() {
             sink.push_batch(matches);
         }
+
+        let mut all_children_empty = true;
+        // 実質空だったサブフォルダー。自身が非空と分かった時点で、これらが「最外殻の空フォルダー」
+        // になる。自身も空なら親へ判断を委ね、ここでは列挙しない（親ごと削除されるため）。
+        let mut empty_children: Vec<FileItem> = Vec::new();
         for subdir in subdirs {
-            self.walk(&subdir, matcher, sink, cancel, false)?;
+            if self.walk(&subdir.path, matcher, sink, cancel, false)? {
+                empty_children.push(subdir);
+            } else {
+                all_children_empty = false;
+            }
         }
-        Ok(())
+        let self_empty = !has_blocker && all_children_empty;
+
+        // 検索起点自身は結果に含めない（列挙対象は配下）。起点が実質空でも、その配下の
+        // 空フォルダーはここで出し切る必要があるため is_root を非空と同じ扱いにする。
+        //
+        // 内容条件（content）との併用は 0 件になる。候補はフォルダーだけで、フォルダーは
+        // 中身照合の対象外（`content_matches` はディレクトリを常に不一致とする）。条件を
+        // 黙って落とさず、AND のまま成立しないことを明示する。
+        if empty_only && content_needle.is_none() && (!self_empty || is_root) {
+            let batch: Vec<FileItem> = empty_children
+                .into_iter()
+                .filter(|item| matcher.matches(item))
+                .collect();
+            if !batch.is_empty() {
+                sink.push_batch(batch);
+            }
+        }
+        Ok(self_empty)
     }
 
     /// 内容条件（`content=`, #800）の照合。項目のファイル中身に `needle_lower`
@@ -200,7 +253,9 @@ impl FileSystem for SearchFileSystem {
             return Ok(());
         }
         let matcher = self.query.matcher();
-        self.walk(&self.base_path, &matcher, sink, cancel, true)
+        // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
+        self.walk(&self.base_path, &matcher, sink, cancel, true)?;
+        Ok(())
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -654,6 +709,170 @@ mod tests {
         let mut sink = VecSink::default();
         let result = search_fs.list_directory(&search_url(), &mut sink, Some(&cancel));
         assert!(matches!(result, Err(AppError::OperationCancelled)));
+    }
+
+    // ─── 空フォルダー検索（empty, #941） ───────────────────────────────
+
+    /// `base` からの相対パス（`\` 区切り）で結果を集める。空フォルダー検索は階層の位置が
+    /// 本質なので、名前だけでは検証にならない。
+    fn found_relative(search_fs: &SearchFileSystem, base: &Path) -> Vec<String> {
+        let mut paths: Vec<String> = collect_directory(search_fs, &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| {
+                i.path
+                    .strip_prefix(base)
+                    .expect("結果は base 配下の実体パス")
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn test_empty_search_lists_only_the_outermost_empty_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // 空フォルダーだけを含む親も「実質空」。親ごと消せるので子は列挙しない。
+        fs::create_dir_all(base.join("outer").join("middle").join("inner")).unwrap();
+        // 兄弟の非空フォルダー（配下にファイルがある）は列挙されない。
+        fs::create_dir(base.join("kept")).unwrap();
+        fs::write(base.join("kept").join("a.txt"), b"x").unwrap();
+
+        assert_eq!(
+            found_relative(&make_filtered_fs(base, "empty:folders"), base),
+            vec!["outer"]
+        );
+    }
+
+    #[test]
+    fn test_empty_search_lists_empty_children_of_a_non_empty_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // 親はファイルを持つので非空。その直下の空フォルダーが最外殻になる。
+        fs::create_dir(base.join("parent")).unwrap();
+        fs::write(base.join("parent").join("keep.txt"), b"x").unwrap();
+        fs::create_dir(base.join("parent").join("empty_a")).unwrap();
+        fs::create_dir_all(base.join("parent").join("empty_b").join("nested")).unwrap();
+
+        assert_eq!(
+            found_relative(&make_filtered_fs(base, "empty:folders"), base),
+            vec![r"parent\empty_a", r"parent\empty_b"]
+        );
+    }
+
+    #[test]
+    fn test_empty_search_never_returns_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("lonely.txt"), b"").unwrap();
+        fs::create_dir(base.join("void")).unwrap();
+
+        // 0 バイトのファイルも「空フォルダー」ではない。
+        assert_eq!(
+            found_relative(&make_filtered_fs(base, "empty:folders"), base),
+            vec!["void"]
+        );
+    }
+
+    #[test]
+    fn test_empty_search_treats_hidden_files_as_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // 隠しファイルは FS 層では除外されない（除外は presentation 層 #835）。
+        // これを取りこぼすと、中身のあるフォルダーを削除候補に出してしまう。
+        fs::create_dir(base.join("has_hidden")).unwrap();
+        let hidden = base.join("has_hidden").join("desktop.ini");
+        fs::write(&hidden, b"x").unwrap();
+        set_hidden(&hidden);
+
+        assert!(
+            found_relative(&make_filtered_fs(base, "empty:folders"), base).is_empty(),
+            "隠しファイルを持つフォルダーは空ではない"
+        );
+    }
+
+    #[test]
+    fn test_empty_search_excludes_the_search_base_itself() {
+        // base 自身が空でも結果は 0 件（列挙対象は配下であり、起点は消せない）。
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            found_relative(&make_filtered_fs(temp.path(), "empty:folders"), temp.path()).is_empty()
+        );
+    }
+
+    #[test]
+    fn test_empty_search_with_content_filter_yields_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("void")).unwrap();
+        fs::write(base.join("needle.txt"), b"needle").unwrap();
+
+        // 内容条件はフォルダーには成立しない（AND なので 0 件）。空フォルダーだけを返して
+        // content を黙って落とす退行を検出する。
+        assert!(
+            found_relative(
+                &make_filtered_fs(base, "content:needle empty:folders"),
+                base
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_empty_search_combines_with_name_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("tmp_old")).unwrap();
+        fs::create_dir(base.join("keep_me")).unwrap();
+
+        // 名前条件は最外殻の空フォルダーに対して AND で効く。
+        assert_eq!(
+            found_relative(&make_filtered_fs(base, "tmp empty:folders"), base),
+            vec!["tmp_old"]
+        );
+    }
+
+    #[test]
+    fn test_empty_search_treats_reparse_points_as_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("real")).unwrap();
+        fs::write(base.join("real").join("target.txt"), b"x").unwrap();
+        // `holder` は junction しか持たない。中身は辿らないので「空」と言い切れず、
+        // 削除候補に出してはいけない（junction を消してしまう）。
+        fs::create_dir(base.join("holder")).unwrap();
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(base.join("holder").join("link"))
+            .arg(base.join("real"))
+            .status()
+            .unwrap();
+        if !status.success() {
+            // junction を作成できない環境ではテストをスキップする
+            return;
+        }
+
+        // holder も、その中の junction 自身も列挙されない。
+        assert!(found_relative(&make_filtered_fs(base, "empty:folders"), base).is_empty());
+    }
+
+    /// ファイルへ `FILE_ATTRIBUTE_HIDDEN` を付ける。
+    fn set_hidden(path: &Path) {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetFileAttributesW(windows::core::PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN)
+                .unwrap();
+        }
     }
 
     // ─── path 引数ディスパッチ（実体パスは base_fs へ委譲）───────────────

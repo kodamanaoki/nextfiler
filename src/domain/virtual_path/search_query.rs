@@ -1,7 +1,8 @@
 //! `search://` の検索条件と、その照合ロジック（#650 / #800）。
 //!
 //! 条件は「名前の部分一致（term）」「種類（type）」「更新日時（modified_since）」
-//! 「内容の部分一致（content）」の 4 つ。同じ条件を 2 つの表記で表す:
+//! 「内容の部分一致（content）」「空フォルダーのみ（empty）」の 5 つ。同じ条件を 2 つの
+//! 表記で表す:
 //!
 //! - URL クエリ: `search://{base}?q=report&type=rs&modified_since=2026-01-01&content=VirtualPath`
 //! - Omnibar のトークン文法: `report type:rs after:2026-01-01 content:VirtualPath`
@@ -10,9 +11,11 @@
 //! 検索結果ロケーションの表示名にも Omnibar 表記を使うため、ユーザーが打った文法が
 //! そのままタブ名に現れる。
 //!
-//! 内容一致（content）はファイルの中身を読む必要があり I/O を伴うため、この型では
-//! 前処理済みの検索語（小文字化）を [`SearchMatcher::content_needle`] で公開するだけに
-//! とどめ、実際の読み取り・照合は infrastructure 層（`SearchFileSystem`）が行う。
+//! 内容一致（content）と空フォルダー（empty, #941）は、この型だけでは判定できない。
+//! 前者はファイルの中身、後者は配下の再帰的な構成を読む必要があり、いずれも I/O を伴う。
+//! そのためここでは条件の有無を [`SearchMatcher::content_needle`] /
+//! [`SearchMatcher::empty_folders_only`] で公開するだけにとどめ、実際の読み取り・判定は
+//! infrastructure 層（`SearchFileSystem`）が行う。
 
 use crate::domain::file_system::FileItem;
 use chrono::{Local, NaiveDate, TimeZone};
@@ -28,6 +31,11 @@ const KEY_AFTER: &str = "after";
 const KEY_MODIFIED_SINCE: &str = "modified_since";
 /// 内容検索のキー（#800）。URL クエリのキー名と同一。
 const KEY_CONTENT: &str = "content";
+/// 空フォルダー検索のキー（#941）。URL クエリのキー名と同一。
+const KEY_EMPTY: &str = "empty";
+/// [`KEY_EMPTY`] に指定できる唯一の値。将来 `empty:files`（0 バイトファイル）等を足せるよう、
+/// 値を取る形にしておく（値が違えば条件なし扱い）。
+const EMPTY_VALUE_FOLDERS: &str = "folders";
 
 /// 拡張子グループ（`type=image` 等）。Dolphin の DolphinQuery 相当。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +175,10 @@ pub struct SearchQuery {
     /// ファイル内容の部分一致（大文字小文字を区別しない literal）。空なら内容で絞らない（#800）。
     /// 照合には中身の読み取りが必要なため、判定は infrastructure 層が担う。
     pub content: String,
+    /// 「実質空のフォルダー」だけを対象にする（#941）。真なら結果はフォルダーのみになり、
+    /// ファイルは一切現れない。「実質空」＝ファイルを 1 つも含まず、含むサブフォルダーが
+    /// すべて実質空であること。判定には配下の再帰走査が必要なため infrastructure 層が担う。
+    pub empty_folders: bool,
 }
 
 impl SearchQuery {
@@ -185,6 +197,7 @@ impl SearchQuery {
             && self.file_type.is_none()
             && self.modified_since.is_none()
             && self.content.is_empty()
+            && !self.empty_folders
     }
 
     /// 1 回の走査で使い回す照合器を作る。検索語・内容語の小文字化と日付の絶対時刻への解決を、
@@ -224,6 +237,10 @@ impl SearchQuery {
                         query.content = value.to_string();
                         continue;
                     }
+                    KEY_EMPTY => {
+                        query.empty_folders = parse_empty(value);
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -247,6 +264,9 @@ impl SearchQuery {
         }
         if !self.content.is_empty() {
             parts.push(format!("{KEY_CONTENT}:{}", self.content));
+        }
+        if self.empty_folders {
+            parts.push(format!("{KEY_EMPTY}:{EMPTY_VALUE_FOLDERS}"));
         }
         parts.join(" ")
     }
@@ -296,6 +316,20 @@ impl SearchMatcher<'_> {
             Some(&self.content_lower)
         }
     }
+
+    /// 「実質空のフォルダーのみ」条件が指定されているか（#941）。
+    ///
+    /// 真なら呼び出し側（infrastructure）は配下を後順に走査して実質空のフォルダーを求め、
+    /// それだけを候補にしたうえで [`Self::matches`] の条件を追加の AND として適用する。
+    pub fn empty_folders_only(&self) -> bool {
+        self.query.empty_folders
+    }
+}
+
+/// `empty` の値を解釈する。`folders`（大文字小文字を区別しない）のときだけ条件ありとみなし、
+/// それ以外（未知の値・空）は条件なし扱いにする。URL クエリ側（`parser`）と共用する。
+pub fn parse_empty(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case(EMPTY_VALUE_FOLDERS)
 }
 
 /// `YYYY-MM-DD` を解釈する。不正な表記なら `None`（条件なし扱い）。
@@ -456,8 +490,7 @@ mod tests {
         let q = SearchQuery {
             term: "report".into(),
             file_type: Some(TypeFilter::Group(FileTypeGroup::Image)),
-            modified_since: None,
-            content: String::new(),
+            ..Default::default()
         };
         let m = q.matcher();
         assert!(m.matches(&file("report.png")));
@@ -503,7 +536,7 @@ mod tests {
                 term: "report".into(),
                 file_type: Some(TypeFilter::Group(FileTypeGroup::Image)),
                 modified_since: Some(date("2026-01-01")),
-                content: String::new(),
+                ..Default::default()
             }
         );
     }
@@ -593,6 +626,52 @@ mod tests {
         );
     }
 
+    // ===== 空フォルダー検索（empty, #941） =====
+
+    #[test]
+    fn omnibar_text_parses_empty_folders_token() {
+        let q = SearchQuery::parse_omnibar_text("tmp empty:folders");
+        assert_eq!(q.term, "tmp");
+        assert!(q.empty_folders);
+    }
+
+    #[test]
+    fn omnibar_text_empty_key_accepts_only_folders_value() {
+        // 既知キーだが値が `folders` でなければ条件なし（トークンは消費され term に残らない）。
+        for text in ["empty:files", "empty:", "empty:1"] {
+            let q = SearchQuery::parse_omnibar_text(text);
+            assert!(!q.empty_folders, "should reject {text:?}");
+            assert_eq!(q.term, "", "token should be consumed for {text:?}");
+        }
+        // 値の大文字小文字は区別しない。
+        assert!(SearchQuery::parse_omnibar_text("empty:Folders").empty_folders);
+    }
+
+    #[test]
+    fn empty_folders_condition_makes_query_non_empty() {
+        // 空フォルダー条件だけでも走査対象になる（is_empty で打ち切らない）。
+        let q = SearchQuery {
+            empty_folders: true,
+            ..Default::default()
+        };
+        assert!(!q.is_empty());
+        assert!(q.matcher().empty_folders_only());
+        assert!(!SearchQuery::default().matcher().empty_folders_only());
+    }
+
+    #[test]
+    fn empty_folders_does_not_change_metadata_matching() {
+        // 空判定は infrastructure 層の担当で、matcher は名前・種類・更新日時だけを見る。
+        // `empty:folders` 単独ならフォルダーもファイルも素通りする（絞り込みは走査側が行う）。
+        let q = SearchQuery {
+            empty_folders: true,
+            ..Default::default()
+        };
+        let m = q.matcher();
+        assert!(m.matches(&dir("anything")));
+        assert!(m.matches(&file("anything.txt")));
+    }
+
     #[test]
     fn omnibar_text_roundtrips() {
         for text in [
@@ -604,6 +683,8 @@ mod tests {
             "content:VirtualPath",
             "report type:rs content:TODO",
             "report type:rs after:2026-01-01 content:VirtualPath",
+            "empty:folders",
+            "tmp after:2026-01-01 empty:folders",
         ] {
             let q = SearchQuery::parse_omnibar_text(text);
             assert_eq!(q.to_omnibar_text(), text, "round-trip failed for {text:?}");
@@ -640,6 +721,13 @@ mod tests {
         assert!(
             !SearchQuery {
                 content: "foo".into(),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !SearchQuery {
+                empty_folders: true,
                 ..Default::default()
             }
             .is_empty()

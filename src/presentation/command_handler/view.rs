@@ -37,6 +37,14 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_TOOLS_FIND_EMPTY_FOLDERS {
+            // 現在フォルダー配下の空フォルダーを検索結果として開く（#941）。条件が固定のため
+            // Omnibar へは入らず、そのまま `search://...?empty=folders` へナビゲートする。
+            use crate::presentation::windows::window_state::OmnibarController;
+            OmnibarController::search_empty_folders(state, window);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_VIEW_GRID {
             // アクティブコンテンツペインを詳細 ⇄ グリッド（大アイコン）でトグルし、サムネイル
             // 生成ゲートを連動させる（#535）。

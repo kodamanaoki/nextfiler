@@ -65,6 +65,7 @@ menu-view-show-hidden = 隠しファイルを表示(&H)
 menu-view-preview = プレビュー(&P)
 menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
+menu-find-empty-folders = 空フォルダーを検索(&E)
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
 menu-help = ヘルプ(&H)
@@ -167,6 +168,7 @@ cmd-mark-pattern-toggle = 直前パターンのマークを切り替え
 cmd-mark-invert = マークを反転
 cmd-compare-mark = フォルダ比較でマーク
 cmd-folder-sync = フォルダーの同期
+cmd-find-empty-folders = 空フォルダーを検索
 cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
 cmd-pane-sync-from-other = このペインを逆ペインに合わせる
 

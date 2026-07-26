@@ -65,6 +65,7 @@ menu-view-show-hidden = Show Hidden Files(&H)
 menu-view-preview = Preview Pane(&P)
 menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
+menu-find-empty-folders = Find &Empty Folders
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
 menu-help = Help(&H)
@@ -167,6 +168,7 @@ cmd-mark-pattern-toggle = Toggle last pattern mark
 cmd-mark-invert = Invert marks
 cmd-compare-mark = Mark by folder comparison
 cmd-folder-sync = Synchronize folders
+cmd-find-empty-folders = Find empty folders
 cmd-pane-sync-to-other = Sync Other Pane to This One
 cmd-pane-sync-from-other = Sync This Pane to the Other One
 
