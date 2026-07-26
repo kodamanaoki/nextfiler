@@ -22,7 +22,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
-| `version` | `u32` | 設定スキーマのバージョン番号。欠如時は `0`（version 導入前）とみなす。詳細は [3.3](#33-スキーマバージョニング) |
+| `version` | `u32` | 設定スキーマのバージョン番号。欠如時は `0`（version 導入前）とみなす。詳細は [2.3](#23-スキーマバージョニング) |
 | `window` | `WindowConfig` | ウィンドウの位置・サイズ・ペイン／タブの状態 |
 | `language` | `Option<String>` | UI 言語コード（`"ja"` / `"en"`）。`None` ならシステムロケールから決定 |
 | `theme` | `Option<ThemeConfig>` | テーマ（配色モード）とフォント設定 |
@@ -31,7 +31,12 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `onedrive` | `Option<OneDriveConfig>` | OneDrive の OAuth クライアント情報 |
 | `google_drive` | `Option<GoogleDriveConfig>` | Google Drive の OAuth クライアント情報 |
 | `dropbox` | `Option<DropboxConfig>` | Dropbox の OAuth クライアント情報 |
+| `box` | `Option<BoxConfig>` | Box の OAuth クライアント情報。`box` は Rust の予約語のためフィールド名は `box_storage` とし、`#[serde(rename = "box")]` で TOML セクション名を `[box]` にしている |
 | `registered_folders` | `Option<Vec<RegisteredFolder>>` | 登録フォルダー（ブックマーク）。詳細は [登録フォルダー仕様](registered_folders.md) |
+| `pinned_folders` | `Option<Vec<String>>` | 左ペイン「ピン留め」セクションのピン一覧（`VirtualPath` の正規 URL 文字列）。登録フォルダーとは独立した別管理。詳細は [1.2](#12-サブ構造体) |
+| `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | フォルダー単位のビュー設定。キーは `VirtualPath::to_canonical_url()`。詳細は [1.2](#12-サブ構造体) |
+| `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
+| `keybindings` | `Option<BTreeMap<String, String>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"` のマップで既定の割当を上書きする。詳細は [キーボード操作仕様](keyboard.md) |
 | `zip_filename_encoding` | `Option<u32>` | ZIP エントリ名復号に使う Windows コードページ番号。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
@@ -55,6 +60,8 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `left_pane_path` / `right_pane_path` | `Option<String>` | `None` | 各ペインの表示パス |
 | `left_tabs` / `right_tabs` | `Option<Vec<String>>` | `None` | 各ペインのタブ一覧（パス） |
 | `left_active_tab_index` / `right_active_tab_index` | `Option<usize>` | `None` | 各ペインのアクティブタブ |
+| `preview_visible` | `bool` | `false` | プレビュー / 詳細情報ペインの表示状態（F11 でトグル） |
+| `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
 | `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"`）。ここに無いセクションは展開扱い |
 
 #### ThemeConfig
@@ -62,8 +69,8 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `mode` | `String` | 配色モード（`"system"` / `"light"` / `"dark"`） |
-| `font_family` | `Option<String>` | フォント名。`None` ならシステム既定 |
-| `font_size` | `Option<i32>` | フォントサイズ（pt）。`None` なら既定（11） |
+| `font_family` | `Option<String>` | フォント名。`None` ならタイプランプ既定の面（`Segoe UI Variable Text` / `Small`。非搭載環境は `Segoe UI` へフォールバック） |
+| `font_size` | `Option<i32>` | フォントサイズ（pt）。`None` ならタイプランプ既定（`TextStyle` ごとの px サイズ）。詳細は [テーマ仕様](../ui/theme.md) |
 
 #### HistoryConfig
 
@@ -75,15 +82,30 @@ TOML へ直接シリアライズ／デシリアライズされる。
 
 #### クラウドストレージ設定
 
-`SharePointConfig` / `OneDriveConfig` / `GoogleDriveConfig` / `DropboxConfig` は、
-各サービスの OAuth クライアント情報を保持する。Microsoft 系（SharePoint / OneDrive）は
-`client_id` / `tenant_id` を持つ。
+`SharePointConfig` / `OneDriveConfig` / `GoogleDriveConfig` / `DropboxConfig` / `BoxConfig` は、
+各サービスの OAuth クライアント情報を保持する。
+
+| 構造体 | フィールド | 備考 |
+| --- | --- | --- |
+| `SharePointConfig` | `client_id` / `tenant_id` / `enabled` | `tenant_id` 未設定・空は `common`（マルチテナント） |
+| `OneDriveConfig` | `client_id` / `tenant_id` / `enabled` | OneDrive for Business の tenant は `[sharepoint].tenant_id` で決まる |
+| `GoogleDriveConfig` | `client_id` / `client_secret` / `enabled` | Bring-your-own credentials。`client_secret` は移行用の読み取り専用 |
+| `DropboxConfig` | `client_id` / `enabled` | パブリッククライアント＋PKCE のため secret を持たない |
+| `BoxConfig` | `client_id` / `client_secret` / `enabled` | confidential client（PKCE 非対応）のため Bring-your-own credentials |
+
 Dropbox はパブリッククライアント＋PKCE フローのため `client_id`（app key）のみを持ち、
 `client_secret` は使用しない（過去に書かれた値は読み込み時に無視される）。
-Google Drive は Bring-your-own credentials 方式で、`client_id` を `config.toml` に保持するが、
-`client_secret` は **DPAPI 暗号化ファイル**（`google_drive_client_secret.dat`）に保存し
-`config.toml` には書き込まない（`#[serde(skip_serializing)]`。旧 toml の平文 secret は起動時に
-DPAPI へ移行）。登録手順は [Google Drive 仕様](../filesystem/google_drive.md#30-認証情報の登録bring-your-own-credentials) を参照。
+Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を `config.toml` に保持するが、
+`client_secret` は **DPAPI 暗号化ファイル**に保存し `config.toml` には書き込まない
+（`#[serde(skip_serializing)]`。旧 toml の平文 secret は起動時に DPAPI へ移行し、toml から除去する）。
+登録手順は [Google Drive 仕様](../filesystem/google_drive.md#30-認証情報の登録bring-your-own-credentials) /
+[Box 仕様](../filesystem/box.md#30-認証情報の登録bring-your-own-credentials) を参照。
+
+`enabled` は左ペインのツリールートへそのサービスを表示するかのトグルで、
+`None`（未設定）は**無効扱い＝既定オフ**。判定は `AppConfig` のヘルパー
+（`sharepoint_enabled()` / `onedrive_enabled()` / `google_drive_enabled()` /
+`dropbox_enabled()` / `box_enabled()`）が行い、設定ダイアログの「クラウド」＞「全般」パネル
+（[3.2](#32-各パネルの責務)）から切り替える。
 
 > これらは OAuth の**アプリ登録情報**であり、取得済みのアクセストークンは設定ファイルではなく
 > DPAPI で別途保護して保存する。認証の全体像は [認証 / OAuth 仕様](../auth/oauth.md) を参照。
@@ -92,6 +114,54 @@ DPAPI へ移行）。登録手順は [Google Drive 仕様](../filesystem/google_
 
 登録フォルダー（ブックマーク）の 1 件分。`path` と任意の `label` を持つ。
 データモデルと UI の詳細は [登録フォルダー仕様](registered_folders.md) を参照。
+
+#### ViewProperties
+
+フォルダー単位・グローバル既定のビュー設定。`folder_views`（フォルダー個別）と
+`view_defaults`（グローバル既定）の双方が同じ構造体を使い、同一スキーマで階層を表現する。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `view_mode` | `Option<String>` | 表示モード（`"details"` / `"grid"`） |
+| `sort_role` | `Option<String>` | ソート基準（`"name"` / `"size"` / `"modified"` / `"type"`） |
+| `sort_descending` | `Option<bool>` | ソートが降順か |
+| `show_hidden` | `Option<bool>` | 隠しファイルを表示するか |
+| `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び） |
+| `column_widths` | `Option<BTreeMap<String, i32>>` | 列名 → 幅（96 DPI 論理ピクセル） |
+
+各フィールドは `Option` で、未指定は上位のフォールバックへ委ねる。解決順は
+**フォルダー個別（`folder_views[canonical_url]`）→ グローバル既定（`view_defaults`）→
+ハードコード既定**。`AppConfig` が項目ごとに解決／更新のヘルパーを持つ。
+
+| 用途 | メソッド |
+| --- | --- |
+| 解決 | `resolved_sort` / `resolved_view_mode` / `resolved_show_hidden` / `resolved_visible_columns` / `resolved_column_widths` |
+| 更新（部分 upsert） | `set_folder_sort` / `set_folder_view_mode` / `set_folder_show_hidden` / `set_folder_visible_columns` / `set_folder_column_widths` |
+| サブツリー一括適用 | `resolved_view_properties`（スナップショット）/ `apply_view_properties_to`（エントリ全置換） |
+
+- `sort_role` / `view_mode` などは domain 層が application / presentation 層の enum に依存しない
+  よう**文字列**で保持し、`SortRole::from_config_str` などが相互変換する。
+- `column_widths` だけは**列単位のオーバーレイ**（グローバル既定に個別を列ごとに重ねる）で、
+  他の項目は「個別があれば個別、無ければ既定」のフォールバックになる。
+- `folder_views` のキーは `VirtualPath::to_canonical_url()` の文字列。`#[serde(flatten)]` は
+  `toml::Value::try_into`（`ConfigRepository::load` の経路）でフィールドを取りこぼすため使わず、
+  `BTreeMap` で「キー → ネストしたテーブル」として保持する（キー順が安定し TOML 差分も抑えられる）。
+- `set_folder_*` は指定項目だけを upsert して他フィールドを保持するのに対し、
+  `apply_view_properties_to` はエントリ全体を置き換える（サブツリー一括適用で、開始フォルダーで
+  未設定＝`None` の項目を子孫でも `None` に揃え、同じ上位フォールバックへ寄せるため）。
+
+#### pinned_folders
+
+左ペインの「ピン留め」セクションに並ぶパスの一覧。登録フォルダー（`registered_folders`）とは
+独立した別管理で、Explorer のクイックアクセスとも非連動。`VirtualPath` の正規 URL 文字列で
+保持するため、クラウドパス（`gdrive://` 等）もピン留めできる。
+
+- `None`（キー未存在）は「一度も初期化されていない」状態で、初回起動時に既定セット
+  （デスクトップ / ダウンロード / ドキュメント）を seed する。
+- `Some([])`（空リスト）はユーザーが全ピンを解除した状態で、再 seed しない
+  （両者を区別するため、空でも `Some([])` を書き出す）。
+- ピンはラベルを持たない（表示名はパスから解決）ため、`pinned_folders = ["...", "..."]` の
+  文字列配列 1 個で保存する。読み込みは旧形式（`{ path = ... }` のテーブル配列）も許容する。
 
 ### 1.3 zip_filename_encoding の初回確定
 
@@ -120,6 +190,11 @@ TOML 表現の例:
 ```toml
 version = 1
 language = "ja"
+registered_folders = [
+    { path = "C:\\Users\\user\\Documents", label = "ドキュメント" },
+    { path = "D:\\Archive" },
+]
+pinned_folders = ["file:///C:/Users/user/Desktop", "gdrive://root:Google%20Drive"]
 zip_filename_encoding = 932
 
 [window]
@@ -131,6 +206,8 @@ is_maximized = false
 is_dual_pane = true
 show_tree_view = true
 splitter_pos = 0.5
+preview_visible = true
+preview_width = 320
 collapsed_tree_sections = ["drives://"]
 
 [theme]
@@ -138,9 +215,19 @@ mode = "dark"
 font_family = "Consolas"
 font_size = 12
 
-[[registered_folders]]
-path = "C:\\Users\\user\\Documents"
-label = "ドキュメント"
+[view_defaults]
+sort_role = "name"
+sort_descending = false
+
+[folder_views."file:///C:/Users/user/Pictures"]
+view_mode = "grid"
+show_hidden = true
+
+[keybindings]
+"F2" = "rename"
+
+[box]
+enabled = true
 ```
 
 > **TOML レイアウト上の注意**: トップレベルのスカラー値（`version`、`language` など）は、
@@ -156,13 +243,18 @@ label = "ドキュメント"
 
 1. ファイルが存在しなければ `AppConfig::default()` を返す（初回起動時の正常系）。
 2. ファイルをまず生の `toml::Value` として読み込む。
-3. トップレベルの `version` を先読みし、`migrate` で現行スキーマへ段階的に変換する（[3.3](#33-スキーマバージョニング)）。
+3. トップレベルの `version` を先読みし、`migrate` で現行スキーマへ段階的に変換する（[2.3](#23-スキーマバージョニング)）。
 4. 変換後の値を `AppConfig` へデシリアライズして返す。
 
 **save**:
 
 1. 渡された設定の `version` を常に `CURRENT_CONFIG_VERSION` で上書きする。
-2. TOML へシリアライズしてファイルへ書き込む。
+2. TOML へシリアライズしてファイルへ書き込む。このとき `registered_folders` だけは
+   `toml_edit` でインラインテーブルの配列（`registered_folders = [ { path = ... }, ... ]`）へ
+   整形し直す。`toml::to_string` 既定のテーブル配列（`[[registered_folders]]`）は
+   1 エントリ 1 ブロックで冗長になるため。他のセクション（`[window]` など）の書式は変えない。
+   読み込み側は serde のデシリアライズで両書式を区別なく扱うので、旧来のテーブル配列形式の
+   設定ファイルもそのまま読み込める。
 
 #### エラーハンドリング方針
 
@@ -188,8 +280,8 @@ load 時、ファイル読み込み・TOML パース・デシリアライズの�
 
 ### 3.1 全体構成
 
-左ペインのツリーは 7 カテゴリで構成される（`layout.rs` の `CATEGORY_KEYS`）。
-ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
+左ペインのツリーは 11 カテゴリで構成される（`layout.rs` の `CATEGORY_KEYS`。要素数は同ファイルの
+`PANEL_COUNT` と一致する）。ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
 ```text
 一般 (idx=0)
@@ -199,39 +291,75 @@ load 時、ファイル読み込み・TOML パース・デシリアライズの�
   ├── テーマ (idx=4)
   └── フォント (idx=5)
 登録フォルダー (idx=6)
+クラウド (idx=9)
+  ├── 全般 (idx=10)
+  ├── Google Drive (idx=7)
+  └── Box (idx=8)
 ```
+
+> インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORY_KEYS` の並び順に対応する。
+> クラウド配下は**表示順とインデックス順が一致しない**（表示は 全般 → Google Drive → Box、
+> インデックスは 7=Google Drive / 8=Box / 9=クラウド親 / 10=全般）。これは OK 時の書き込み順
+> （[3.3](#33-保存フロー)）が同じインデックス順で走り、`client_id` を書く Google Drive / Box を
+> `enabled` を書く「全般」より先に置く必要があるためで、意図的な不一致である。
 
 各パネルは右ペインに重ねて生成され、選択中のものだけを `ShowWindow` で表示する。
 レイアウト定数（ダイアログサイズ・左ペイン幅など）は `layout.rs` に集約され、DPI に応じてスケールする。
 
 ### 3.2 各パネルの責務
 
+各パネルは `panel.rs` の `SettingsPanel` トレイトを実装し、自身のコントロール HWND を内部に
+保持する。ダイアログ本体（`settings_dialog.rs`）は `Vec<Box<dyn SettingsPanel>>` を持ち、
+OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイテレートする。
+
+| メソッド | 役割 |
+| --- | --- |
+| `container()` | コンテナパネルの HWND（ツリー選択時の show/hide 切替に使う） |
+| `write_to_config(&mut AppConfig)` | OK 押下時にコントロールの値を `config`（および DPAPI）へ書き出す |
+| `reposition(dpi)` | DPI 変更時にパネル内コントロールを再配置する |
+| `apply_font(font)` | DPI 変更で作り直したフォントを自パネルのコントロールへ適用する |
+| `on_command(window, id)` | パネル固有の `WM_COMMAND` を処理する（処理したら `true`） |
+
 | カテゴリ | ファイル | コントロール | 対応する設定 |
 | --- | --- | --- | --- |
-| 一般 (0) | — | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 2 種（2 画面分割 / ツリービュー） | `window.is_dual_pane` / `window.show_tree_view` |
-| 外観 (3) | `panel_appearance.rs` | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 外観 (3) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | テーマ (4) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
 | フォント (5) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
 | 登録フォルダー (6) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| Google Drive (7) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
+| Box (8) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| クラウド (9) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (10) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
 
-> 「一般」「外観」はツリーの親ノードとして機能するのみで、専用コントロールを持たない。
-> パネル自体は他と同様に生成されるが内容は空。
+> 「一般」「外観」「クラウド」はツリーの親ノードとして機能するのみで、専用コントロールを持たない。
+> パネル自体は他と同様に生成されるが `EmptyPanel`（`panel.rs`）で中身は空。
+> `panel_appearance.rs` はこの事情を記した説明コメントだけのファイルで、コードを持たない。
 
-各パネルの `create` はダイアログ生成時に現在の `config` を読んでコントロールの初期状態を設定し、
-`read_*` 関数で確定時に値を読み取る。登録フォルダーパネルは `RegisteredFolderManager` を介して
-追加・削除・並べ替えを行い、ダイアログ内で即座にリストへ反映する。
+各パネルの `create` はダイアログ生成時に現在の `config`（Google Drive / Box は加えて DPAPI ストア）を
+読んでコントロールの初期状態を設定し、確定時は `write_to_config` で値を書き出す。登録フォルダー
+パネルは `RegisteredFolderManager` を介して追加・削除・並べ替えを行い、ダイアログ内で即座にリストへ
+反映する（ボタンを持つため、このパネルだけコンテナをサブクラス化して `WM_COMMAND` をダイアログ本体へ
+転送する）。
 
 ### 3.3 保存フロー
 
 OK ボタン押下時（`on_command` の `ID_OK`）の処理:
 
 1. `config_store.load()` で現在の設定を読み込む。
-2. 各パネルの `read_*` で UI の値を取得し、`config` の該当フィールドへ反映する。
-3. 登録フォルダーは `RegisteredFolderManager::to_vec()` で取得して `registered_folders` へ設定する。
-4. `config_store.save(&config)` で TOML へ保存する。
-5. 保存成功時、メインウィンドウへ `WM_APP + WM_APP_OFFSET_SETTINGS_CHANGED` を `PostMessageW` する。
+2. 全パネルを**インデックス順に**走査し、`write_to_config(&mut config)` で UI の値を反映する。
+   登録フォルダーは `RegisteredFolderManager::to_vec()` の結果が入り、Google Drive / Box の
+   `client_secret` はこの時点で DPAPI ストアへ保存される（`config` には残さない）。
+3. `config_store.save(&config)` で TOML へ保存する。
+4. 保存成功時、メインウィンドウへ `AppMessage::SettingsChanged` を `post_app_message` で投函する
+   （搬送は `WM_APP_DISPATCH` 1 本。詳細は [非同期メッセージフロー](../../architecture/async_message_flow.md)）。
+
+> **書き込み順の依存**: パネルは `CATEGORY_KEYS` のインデックス順に `write_to_config` される。
+> Google Drive (7) / Box (8) が `client_id` を書いた後にクラウド全般 (10) が同じセクションの
+> `enabled` を書くため、`enabled` の書き込みが `client_id` を破壊しない。パネルの並び順を
+> 変えるときはこの依存に注意する。
 
 キャンセル時は何も保存せずダイアログを閉じる。
 
@@ -244,19 +372,24 @@ OK ボタン押下時（`on_command` の `ID_OK`）の処理:
 ```text
 設定ダイアログ OK
   → config_store.save(&config)
-  → PostMessageW(main_window, WM_APP + WM_APP_OFFSET_SETTINGS_CHANGED)
+  → post_app_message(main_window, AppMessage::SettingsChanged)   // WM_APP_DISPATCH で搬送
   → メインウィンドウ（main_window/app_messages.rs）が受信
        config を再ロードし、差分を反映
 ```
 
-受信側（`app_messages.rs` の `wm_app_settings_changed` 分岐）が行う反映:
+受信側（`app_messages.rs` の `on_settings_changed`）が行う反映:
 
 | 設定 | 反映内容 |
 | --- | --- |
+| クラウドの有効/無効 | 現在のツリールートの有無と `config` の `enabled` に差があるときだけ `MainWindowInitializer::rebuild_tree_roots` でツリールートを再構築（テーマ変更等で毎回ツリーを畳まないための差分判定） |
 | テーマ / フォント | `Theme::new(&config.theme)` で再構築し `LayoutController::apply_theme_all` で全コントロールへ適用 |
-| 2 画面分割 | 現状と異なれば `PaneController::set_dual_mode` で切り替え |
+| 2 画面分割 | 現状と異なれば `PaneLifecycleController::set_dual_mode` で切り替え |
 | ツリービュー | 現状と異なれば表示状態を更新し、レイアウト再計算後にパネルを再同期 |
 | 言語 | 変更があれば `i18n::change_language` で切り替え、メニューを再構築 |
+
+> クラウドの差分判定は、統合スキームレジストリのクラウド記述子（`navigator::cloud_services()`）を
+> 反復し、各サービスのツリールートが現在表示されているかと `config` 上の有効/無効を突き合わせる。
+> サービスを増やしてもこの判定コードは変わらない。
 
 テーマ反映の詳細なステップ（ダークタイトルバー・フォント再生成・各コントロールへの配色適用）は
 [テーマ仕様](../ui/theme.md) を参照。
@@ -266,10 +399,15 @@ OK ボタン押下時（`on_command` の `ID_OK`）の処理:
 ## 5. テスト
 
 - **シリアライズ往復**: `src/domain/config.rs` の `#[cfg(test)]` ブロックで、`AppConfig` と
-  各サブ構造体が TOML を往復できることを検証する。
+  各サブ構造体が TOML を往復できることを検証する。`box` セクション名の rename・`client_secret` を
+  書き出さないこと・`pinned_folders` の旧形式読み込みなど、serde 属性に依存する挙動も含む。
+- **ビュー設定の解決規則**: 同ブロックで `resolved_*` / `set_folder_*` / `apply_view_properties_to`
+  の階層フォールバック（フォルダー個別 → グローバル既定、`column_widths` は列単位オーバーレイ）と
+  部分 upsert が他フィールドを壊さないことを検証する。
 - **読み書きと回帰**: `src/infrastructure/config_repository.rs` の `#[cfg(test)]` ブロックで、
   save/load の往復、存在しないファイル・不正な TOML でのデフォルト継続、旧バージョン固定 TOML の
-  読み込み（migration 回帰）を検証する。
+  読み込み（migration 回帰）、`registered_folders` がインライン配列で書き出されること
+  （旧テーブル配列形式も読めること）を検証する。
 
 CI は `windows-latest` で動作するが、これらのテストは Win32 API に依存しないため
 すべてのプラットフォームで実行可能である。
@@ -278,7 +416,7 @@ CI は `windows-latest` で動作するが、これらのテストは Win32 API 
 
 ## 6. 認証情報の登録（初期セットアップ）
 
-クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox）を使うには、各サービスの
+クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox / Box）を使うには、各サービスの
 OAuth クライアント情報（`client_id` など）を `config.toml` に設定する。リポジトリには
 プレースホルダのみの **`config.toml.example`** を同梱しており、これをコピーして使う。
 
@@ -289,13 +427,17 @@ Copy-Item config.toml.example config.toml
 
 `config.toml.example` の `client_id` 行はすべて**コメントアウト済みの例**になっている。
 そのままコピーすると、SharePoint / OneDrive / Dropbox は Nextfiler 既定の `client_id` で動作し、
-Google Drive のみ未構成（要登録）の状態になる。独自アプリを使うサービスだけ、対応する行の
+Google Drive と Box は未構成（要登録）の状態になる。独自アプリを使うサービスだけ、対応する行の
 コメントを外して実値に置き換える。プレースホルダ文字列（`YOUR_...`）を有効化したままにすると、
 それが実際の `client_id` として送られてログインに失敗するため注意する。
 
 `client_id` は公開識別子のため `config.toml` に平文で保持する。一方、`client_secret`・
 特定テナントの `tenant_id`（GUID）・個人の URL 履歴は配布物に含めない（[1.1](#11-appconfig) /
 [認証 / OAuth 仕様](../auth/oauth.md) の方針）。`config.toml` 自体は `.gitignore` 済み。
+
+なお、クラウドサービスは `client_id` を設定しても**既定では左ペインに表示されない**。
+利用するサービスの `enabled = true` を設定するか、設定ダイアログの「クラウド」＞「全般」で
+チェックを入れる（[1.2](#12-サブ構造体) / [3.2](#32-各パネルの責務)）。
 
 ### 6.1 Microsoft（SharePoint / OneDrive for Business）
 
@@ -326,8 +468,8 @@ GCP プロジェクトで「デスクトップアプリ」型 OAuth クライア
 [Google Drive 仕様 §3.0](../filesystem/google_drive.md#30-認証情報の登録bring-your-own-credentials) を参照。
 
 - `client_id` は `config.toml` の `[google_drive].client_id` に設定する。
-- `client_secret` は **`config.toml` に書かない**。設定ダイアログ →「Google Drive」から入力すると
-  DPAPI で暗号化したファイルに保存される。
+- `client_secret` は **`config.toml` に書かない**。設定ダイアログ →「クラウド」＞「Google Drive」から
+  入力すると DPAPI で暗号化したファイルに保存される。
 
 ### 6.3 Dropbox
 
@@ -339,12 +481,27 @@ PKCE フローのため **App secret は不要**。手順の詳細は
   `client_id` を使用。Microsoft 系と異なり、空文字 `""` は既定へフォールバックしないので注意）。
 - リダイレクト URI として `http://localhost:48484` を登録する（Dropbox は完全一致が必要なため固定ポート）。
 
+### 6.4 Box
+
+[Box Developer Console](https://app.box.com/developers/console) で**カスタムアプリ**を作成し、認証方式に
+**ユーザー認証（OAuth 2.0）** を選んで `client_id` / `client_secret` を取得する。Box の OAuth 2.0 は confidential client
+（token 交換に `client_secret` が必須）で PKCE 非対応のため、Google Drive と同じ
+Bring-your-own credentials 方式を採る。手順の詳細は
+[Box 仕様 §3.0](../filesystem/box.md#30-認証情報の登録bring-your-own-credentials) を参照。
+
+- `client_id` は `config.toml` の `[box].client_id` に設定する。
+- `client_secret` は **`config.toml` に書かない**。設定ダイアログ →「クラウド」＞「Box」から入力すると
+  DPAPI で暗号化したファイルに保存される。
+- リダイレクト URI として `http://localhost:48485` を登録する（Box はポートを含む完全一致で照合するため
+  固定ポート）。
+
 ---
 
 ## 7. 関連ドキュメント
 
 - [Config Migration ガイド](../../development/config_migration.md) — スキーマバージョニングと移行手順
 - [登録フォルダー仕様](registered_folders.md) — ブックマークのデータモデルと UI
+- [キーボード操作仕様](keyboard.md) — 既定のキー割当と `[keybindings]` によるカスタマイズ
 - [テーマ仕様](../ui/theme.md) — テーマ／フォント／言語の即時反映フロー
 - [認証 / OAuth 仕様](../auth/oauth.md) — クラウドストレージの認証とトークン保存
 - [非同期メッセージフロー](../../architecture/async_message_flow.md) — `WM_APP_*` メッセージ一覧

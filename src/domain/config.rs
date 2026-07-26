@@ -157,7 +157,7 @@ pub struct AppConfig {
     /// `None`（キー未存在）はまだ 1 件も保存されていない状態。
     ///
     /// TOML ではパス文字列をクオートキーにしたテーブルになる
-    /// （`[folder_views."file://C:/..."]` の下に `sort_role` 等）。`#[serde(flatten)]` は
+    /// （`[folder_views."file:///C:/..."]` の下に `sort_role` 等）。`#[serde(flatten)]` は
     /// `toml::Value::try_into`（`ConfigRepository::load` の経路）でフィールドを取りこぼすため
     /// 使わず、`BTreeMap<String, ViewProperties>` で「キー → ネストしたテーブル」として持つ
     /// （BTreeMap によりキー順が安定し TOML 差分も抑えられる）。

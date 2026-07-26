@@ -24,8 +24,8 @@ language = "ja"
 [theme]
 # 配色モード: "system" / "light" / "dark"
 mode = "system"
-# font_family = "Consolas"   # 省略時はシステム既定フォント
-# font_size = 11             # 省略時は 11pt
+# font_family = "Consolas"   # 省略時はタイプランプ既定の面（Segoe UI Variable 系）
+# font_size = 11             # pt 指定。省略時はタイプランプ既定（用途ごとの px サイズ）
 
 # --- クラウドストレージの OAuth クライアント情報 ---------------------------
 # client_id は公開識別子のため平文で保存します。
