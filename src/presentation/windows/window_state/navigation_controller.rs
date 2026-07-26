@@ -1,5 +1,6 @@
 use super::WindowState;
 use super::pane_controller::PaneController;
+use super::tab::{PendingSelection, SelectionRestore};
 use super::{DirWatcherController, DirectoryListingController};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
@@ -308,10 +309,72 @@ impl NavigationController {
                 return;
             }
             let mut req = pane.active_tab().navigator.prepare_refresh();
-            req.target_name = target_name;
+            req.target_name = target_name.clone();
             req
         };
+        // #1049: 復帰ヒントは**投入前の表示**から採る。ストリーミング列挙（#533）の初回バッチが
+        // `set_model` で選択を先頭行へ潰すため、完了時に一覧を読み直すと必ず 0（`..`）になっており、
+        // 「元の位置へ戻す」はずが毎回先頭へ飛んでいた。
+        let restore =
+            NavigationController::capture_selection_restore(state, pane_index, target_name);
         NavigationController::request_navigation(state, pane_index, req);
+        // 投入できたジョブに紐づける。投入できなければヒントは意味を持たないので None を入れて
+        // 前回の残りごと捨てる（別ジョブの結果に流用されないようにする）。
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            let tab = pane.active_tab_mut();
+            tab.pending_selection = tab
+                .in_flight_listing
+                .map(|job| PendingSelection { job, restore });
+        }
+    }
+
+    /// 再列挙後にカーソルを戻す先を、いま表示している一覧から採る（#1049）。
+    ///
+    /// **実体パスが第一候補**で、現在のフォーカス行のパスを常に載せる。名前だけで同定すると、
+    /// 検索結果（`search://`）に別フォルダー由来の同名ファイルが並んでいるとき最初の一致へ
+    /// 飛んでしまう（PR #1053 レビュー P2）。
+    ///
+    /// 名前は第二候補で、優先順は次のとおり。**改名でパスが消える経路の追従に要る**。
+    ///
+    /// 1. `target_name`（呼び出し側の明示指定。監視差分のリネーム追従 #546 等）
+    /// 2. [`Tab::select_after_op`](super::tab::Tab::select_after_op)（直前に投入したリネームの
+    ///    **改名後の名前**）
+    /// 3. 現在のフォーカス行の名前（通常の refresh）
+    ///
+    /// 位置は最後の砦で、常に現在のフォーカス行（＝カーソル）。パスも名前も見つからないとき
+    /// （＝その行が消えたとき）に使う。
+    ///
+    /// 空文字列の `target_name` は「先頭を選択」という既存規約なので、何も復帰させない空のヒントを
+    /// 返す（`apply_items_to_pane` は `SelectionStrategy::Index(0)` を選ぶためヒント自体を見ないが、
+    /// 意図をここで閉じておく）。
+    fn capture_selection_restore(
+        state: &mut WindowState,
+        pane_index: usize,
+        target_name: Option<String>,
+    ) -> SelectionRestore {
+        // 積まれた改名後の名前は、使わない場合でも 1 回で使い切る（後続の無関係な再列挙が
+        // 拾って別のファイルへカーソルを飛ばさないように）。
+        let after_op = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .and_then(|pane| pane.active_tab_mut().select_after_op.take());
+        if matches!(target_name.as_deref(), Some("")) {
+            return SelectionRestore::default();
+        }
+        let focused = NavigationController::get_focused_item(state, pane_index);
+        let index = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.get_focused_index());
+        SelectionRestore {
+            path: focused.as_ref().map(|i| i.path.clone()),
+            name: target_name.or(after_op).or_else(|| focused.map(|i| i.name)),
+            index,
+        }
     }
 
     fn dispatch_prepared(
@@ -646,5 +709,134 @@ mod tests {
         NavigationController::request_navigation(&mut state, 0, req);
 
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::EmptyFolder);
+    }
+
+    /// カーソル行 `index` に置いた一覧をアクティブタブへ差し込む（#1049 の復帰ヒント検証用）。
+    fn attach_list_with_cursor(state: &mut WindowState, names: &[&str], index: i32) {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::FileType;
+        use crate::tests::mocks::MockListView;
+
+        let lv = MockListView::new();
+        {
+            let mut items = lv.model_items.lock().unwrap();
+            for name in names {
+                items.push(FileItem::new(
+                    name.to_string(),
+                    PathBuf::from(format!("C:\\{name}")),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ));
+            }
+        }
+        *lv.item_count.lock().unwrap() = names.len() as i32;
+        *lv.selected_index.lock().unwrap() = Some(index);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+    }
+
+    /// `navigate_refresh` は復帰ヒントを**投入前の表示**から採り、採番されたジョブへ紐づける
+    /// （#1049）。名前は「明示指定 → リネームの改名後の名前 → 現在のカーソル行」の優先順で、
+    /// 位置は常に現在のカーソル行（名前が見つからないときのフォールバック）。
+    #[test]
+    fn navigate_refresh_captures_selection_restore_before_dispatch() {
+        struct Case {
+            /// 呼び出し側の明示指定。
+            target: Option<&'static str>,
+            /// リネーム確定で積まれた改名後の名前。
+            after_op: Option<&'static str>,
+            expected_name: Option<&'static str>,
+            expected_index: Option<i32>,
+            why: &'static str,
+        }
+        let cases = &[
+            Case {
+                target: None,
+                after_op: None,
+                expected_name: Some("b.txt"),
+                expected_index: Some(2),
+                why: "通常の refresh はカーソル行の名前で追従する",
+            },
+            Case {
+                target: None,
+                after_op: Some("z.txt"),
+                expected_name: Some("z.txt"),
+                expected_index: Some(2),
+                why: "リネーム直後は改名後の名前が優先される（並び順が変わるため）",
+            },
+            Case {
+                target: Some("w.txt"),
+                after_op: Some("z.txt"),
+                expected_name: Some("w.txt"),
+                expected_index: Some(2),
+                why: "呼び出し側の明示指定が最優先（監視差分のリネーム追従 #546）",
+            },
+            Case {
+                target: Some(""),
+                after_op: None,
+                expected_name: None,
+                expected_index: None,
+                why: "空文字列は「先頭を選択」の既存規約。何も復帰させない",
+            },
+        ];
+
+        for Case {
+            target,
+            after_op,
+            expected_name,
+            expected_index,
+            why,
+        } in cases
+        {
+            let mut state = create_test_state();
+            install_noop_job_manager(&mut state);
+            attach_list_with_cursor(&mut state, &["..", "a.txt", "b.txt"], 2);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .select_after_op = after_op.map(str::to_string);
+
+            NavigationController::navigate_refresh(&mut state, 0, target.map(str::to_string));
+
+            let tab = state.ui.pane_manager.panes[0].active_tab();
+            let pending = tab
+                .pending_selection
+                .as_ref()
+                .expect("ジョブを投入できたらヒントが紐づくこと");
+            assert_eq!(
+                pending.job,
+                tab.in_flight_listing.expect("in_flight が立つこと"),
+                "ヒントは投入したジョブに紐づくこと（他ジョブの結果へ流用させない）"
+            );
+            assert_eq!(pending.restore.name.as_deref(), *expected_name, "{why}");
+            assert_eq!(
+                pending.restore.index, *expected_index,
+                "位置は投入前のカーソル行（完了時に読み直すと 0 に潰れている）: {why}"
+            );
+            assert!(
+                tab.select_after_op.is_none(),
+                "改名後の名前は 1 回で使い切ること"
+            );
+        }
+    }
+
+    /// 進行中の列挙があって refresh を投入できなかったときは、`select_after_op` を消費しない。
+    /// 消費すると、ユーザーの移動が終わったあとの再列挙でリネーム追従の手掛かりが失われる。
+    #[test]
+    fn navigate_refresh_keeps_pending_name_when_skipped() {
+        let mut state = create_test_state();
+        install_noop_job_manager(&mut state);
+        attach_list_with_cursor(&mut state, &["..", "a.txt"], 1);
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(crate::application::job_manager::JobId::from_raw(1));
+            tab.select_after_op = Some("z.txt".to_string());
+        }
+
+        NavigationController::navigate_refresh(&mut state, 0, None);
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert_eq!(tab.select_after_op.as_deref(), Some("z.txt"));
+        assert!(tab.pending_selection.is_none());
     }
 }

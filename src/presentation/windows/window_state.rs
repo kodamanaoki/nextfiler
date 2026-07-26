@@ -52,6 +52,7 @@ pub use roles_controller::RolesController;
 pub use search_controller::SearchController;
 pub use state::{FocusedPane, UIState, WindowServices, WindowState};
 pub use status_ui_controller::StatusUiController;
+pub use tab::{PendingSelection, SelectionRestore};
 pub use tree_controller::TreeController;
 pub use undo_controller::{OperationRecord, UndoController};
 pub use view_settings_controller::ViewSettingsController;

@@ -39,6 +39,43 @@ pub struct Tab {
     /// 別フォルダー/別検索へ遷移すると自動的に失効する（明示クリア不要）。通常フォルダーのトグルは
     /// config へ永続化し、ここは `None` にクリアする。
     pub show_hidden_override: Option<(String, bool)>,
+    /// 次の再列挙のあとカーソルを合わせたい名前（#1049）。リネーム確定時に**改名後の名前**を
+    /// 積み、直後の再列挙（`navigate_refresh`）が 1 回だけ取り出して復帰ヒントへ載せる。
+    ///
+    /// リネームは並び順も変わるため index による復帰では別のファイルを指してしまう。かつ
+    /// 「改名後の名前」は操作を投入した時点でしか分からない（完了時の一覧はまだ旧名を表示して
+    /// いる）ので、投入から再列挙までここで持ち越す。取り出されずに残った値（投入したジョブが
+    /// 失敗・キャンセルされた等）は次の再列挙で消費され、名前が見つからず index 復帰へ落ちる。
+    pub select_after_op: Option<String>,
+    /// 投入済みの列挙ジョブに紐づく選択復帰ヒント（#1049）。
+    ///
+    /// ヒントは**列挙を投入する前**の表示から採る。ストリーミングの初回バッチ（#533）が
+    /// `set_model` で選択を先頭行へ潰すため、完了時に一覧から読み直すと必ず先頭になっている。
+    pub pending_selection: Option<PendingSelection>,
+}
+
+/// 列挙ジョブに紐づけた選択復帰ヒント（#1049）。`in_flight_listing` / `streaming_listing` と
+/// 同じく job_id で束ね、別のナビゲーションの結果へ流用されないようにする。
+#[derive(Debug, Clone)]
+pub struct PendingSelection {
+    /// このヒントを載せた列挙ジョブ。完了/逐次通知の `job_id` と一致しなければ陳腐化として捨てる。
+    pub job: JobId,
+    /// 復帰先。
+    pub restore: SelectionRestore,
+}
+
+/// 再列挙後にカーソルを戻す先（#1049）。実体パスが第一候補、次に名前、最後に位置。
+#[derive(Debug, Clone, Default)]
+pub struct SelectionRestore {
+    /// 追随したい行の実体パス。名前だけだと、検索結果（`search://`）に別フォルダー由来の同名
+    /// ファイルが並んでいるときに最初の一致へ飛んでしまうため、同定はまずこれで行う。
+    pub path: Option<std::path::PathBuf>,
+    /// 追随したい行の名前。並び順が変わっても名前で引き直せる。**リネーム後の追従にはこちらが
+    /// 要る**（改名で旧パスは消えるため）。
+    pub name: Option<String>,
+    /// 名前が見つからないときの位置。削除で消えていれば繰り上がった**次の行**を指し、
+    /// 末尾が消えていれば直前の行へクランプされる（Explorer 準拠）。
+    pub index: Option<i32>,
 }
 
 /// `Tab` 生成時に発行する `ViewId` のグローバルカウンタ。LV と TV で名前空間を分けるため
@@ -85,6 +122,8 @@ impl Tab {
             in_flight_sort: None,
             sort_generation: 0,
             show_hidden_override: None,
+            select_after_op: None,
+            pending_selection: None,
         }
     }
 
