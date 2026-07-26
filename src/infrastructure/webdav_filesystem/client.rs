@@ -233,6 +233,17 @@ impl WebDavClient {
         crate::domain::cloud_web_url::webdav_web_url(&self.host, self.port, path, self.secure)
     }
 
+    /// 資格情報を持つ接続か（匿名なら偽）。外部アプリへ URL を渡してよいかの判断に使う
+    /// （#1030）— NextFiler の資格情報は Office / ブラウザへ引き継がれない。
+    pub fn is_authenticated(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    /// HTTPS 接続か（`davs://`）。
+    pub fn is_secure(&self) -> bool {
+        self.secure
+    }
+
     /// 認証ヘッダーを載せたリクエストビルダーを作る。
     ///
     /// Digest を学習済みなら**ここで毎回**ヘッダーを算出する（値がメソッドと request-target に
