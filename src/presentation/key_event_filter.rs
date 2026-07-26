@@ -2,18 +2,20 @@
 // メッセージループ内でキーイベントをフィルタリングし、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
+use crate::presentation::keyboard::binding;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
     address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
     filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
     tree_view::TreeViewKeyHandler,
 };
+use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWLP_USERDATA, GetDlgItem, MSG, WM_KEYDOWN, WM_SYSKEYDOWN,
+    GWLP_USERDATA, GetDlgItem, KF_ALTDOWN, MSG, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
 /// フォーカスが当たっているコントロールの種別
@@ -175,8 +177,9 @@ impl KeyEventFilter {
         }
         let state = unsafe { &*state_ptr };
 
-        // Alt 併用キー（WM_SYSKEYDOWN）: フィルタモードの Omnibar 上でのドロップダウン起動キーだけ
-        // 消費する。それ以外（Alt メニュー・Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
+        // Alt 併用キー（WM_SYSKEYDOWN）: Omnibar のドロップダウン起動キーの抑止と、束縛テーブルの
+        // Alt 束縛（履歴移動 Alt+←/→、#1037）だけを消費する。それ以外（Alt メニュー・Alt+F4 の
+        // 通常ウィンドウ処理など）は既定へ委ねる。
         if is_syskey {
             // Alt+↓ / Alt+↑ のみ抑止。Alt+F4（ウィンドウを閉じる標準ショートカット）は含めない。
             let is_dropdown_key = vkey == VK_DOWN.0 || vkey == VK_UP.0;
@@ -186,6 +189,32 @@ impl KeyEventFilter {
                     ActiveControl::FilterInput
                 )
             {
+                return true;
+            }
+
+            // Alt 束縛のあるキーは、リスト / ツリーにフォーカスがあるときだけ横取りして
+            // メインウィンドウへ転送する（per-control ハンドラと同じ経路。scope 別の解決は
+            // 転送先の dispatch が chord の alt 込みで行う）。テキスト入力中の Omnibar 等では
+            // 横取りしない。
+            //
+            // WM_SYSKEYDOWN は Alt 併用時だけでなく **単独の F10** でも届くため、lParam の
+            // KF_ALTDOWN（bit 29）で Alt 押下を確かめてから横取りする。見ないと、設定
+            // （#41）で `Alt+F10` を割り当てたときに単独 F10 まで消費してしまい、転送先では
+            // Alt 非押下でコマンドにも解決されず、F10 の既定動作だけが失われる。
+            let alt_down = (message.lParam.0 as u32) & (KF_ALTDOWN << 16) != 0;
+            if alt_down
+                && binding::intercept_alt_in_view(vkey)
+                && matches!(
+                    unsafe { self.determine_active_control(state, focus_hwnd, message) },
+                    ActiveControl::ListView | ActiveControl::TreeView
+                )
+            {
+                // ここで消費して構わない。DefWindowProc へ通さないと Alt 解放でメニューバーが
+                // 開くのでは、という懸念があるが、実機で確認したところ開かない（Windows は
+                // メニュー活性化の要否を入力キュー側で追跡しており、他キーの打鍵自体で解除
+                // される）。TranslateMessage も通らないため、未対応ニーモニックの WM_SYSCHAR
+                // による警告音も鳴らない。
+                send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
                 return true;
             }
             return false;
@@ -254,8 +283,9 @@ mod tests {
     };
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use crate::tests::mocks::MockListView;
+    use windows::Win32::Foundation::LPARAM;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_F, VK_TAB};
-    use windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
+    use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, MSG, WM_SYSKEYDOWN};
 
     #[test]
     fn test_navigation_keys_pass_through() {
@@ -320,5 +350,90 @@ mod tests {
         assert!(result); // Ctrl+F should be consumed
 
         assert_eq!(provider.take_sent(), vec![Sent::KeyEvent(VK_F.0)]);
+    }
+
+    /// `WM_SYSKEYDOWN` の `MSG`。`lParam` に Alt 押下（`KF_ALTDOWN`）を立てる。
+    fn syskey_msg(hwnd: HWND, vkey: u16) -> MSG {
+        MSG {
+            message: WM_SYSKEYDOWN,
+            lParam: LPARAM((KF_ALTDOWN << 16) as isize),
+            ..key_msg(hwnd, vkey)
+        }
+    }
+
+    /// Alt を伴わない `WM_SYSKEYDOWN`（単独 `F10` がこの形で届く）。
+    fn syskey_msg_without_alt(hwnd: HWND, vkey: u16) -> MSG {
+        MSG {
+            message: WM_SYSKEYDOWN,
+            ..key_msg(hwnd, vkey)
+        }
+    }
+
+    /// リストにフォーカスがある状態で `MSG` を通し、`(消費したか, 送信記録)` を返す（#1037）。
+    fn press_in_list(msg_of: fn(HWND, u16) -> MSG, vkey: u16) -> (bool, Vec<Sent>) {
+        let main_hwnd = test_hwnd(1);
+        let lv_hwnd = test_hwnd(2);
+        let provider = RecordingProvider::new();
+        provider.set_focus(lv_hwnd);
+        provider.set_parent(lv_hwnd, main_hwnd);
+
+        let mut state = create_test_state();
+        let mut mock_lv = MockListView::new();
+        mock_lv.handle = lv_hwnd;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
+
+        let state_box = Box::new(state);
+        provider.set_window_long_ptr(main_hwnd, GWLP_USERDATA.0, &*state_box as *const _ as isize);
+
+        let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+        let consumed = unsafe { filter.process_keydown(&msg_of(lv_hwnd, vkey)) };
+        (consumed, provider.take_sent())
+    }
+
+    /// 履歴移動（#1037）: `Alt+←` / `Alt+→` はリストフォーカス時に横取りしてメインウィンドウへ
+    /// 転送する（chord → Command ID の解決は転送先の dispatch が行う）。
+    #[test]
+    fn alt_arrows_are_forwarded_from_the_list_view() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+        for vkey in [VK_LEFT.0, VK_RIGHT.0] {
+            let (consumed, sent) = press_in_list(syskey_msg, vkey);
+            assert!(consumed, "Alt+{vkey:#x} は消費されるべき");
+            assert_eq!(sent, vec![Sent::KeyEvent(vkey)]);
+        }
+    }
+
+    /// `Alt` 無しの `←` / `→` は従来どおりリストの既定（列移動）へ素通しする（#1037）。
+    #[test]
+    fn plain_arrows_still_pass_through() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+        for vkey in [VK_LEFT.0, VK_RIGHT.0] {
+            let (consumed, sent) = press_in_list(key_msg, vkey);
+            assert!(!consumed, "修飾なしの {vkey:#x} は素通しすべき");
+            assert!(sent.is_empty());
+        }
+    }
+
+    /// Alt を伴わない `WM_SYSKEYDOWN` は、Alt 束縛のあるキーでも横取りしない（#1037）。
+    /// 単独の `F10` がこの形で届くため、`lParam` の `KF_ALTDOWN` を見ずに vkey だけで判定すると、
+    /// 設定（#41）で `Alt+F10` を割り当てたときに単独 `F10` の既定動作まで消えてしまう。
+    #[test]
+    fn syskeydown_without_alt_context_is_not_intercepted() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+        for vkey in [VK_LEFT.0, VK_RIGHT.0] {
+            let (consumed, sent) = press_in_list(syskey_msg_without_alt, vkey);
+            assert!(!consumed, "Alt 非押下の {vkey:#x} は既定処理へ委ねるべき");
+            assert!(sent.is_empty());
+        }
+    }
+
+    /// Alt 束縛の無いキーの `WM_SYSKEYDOWN`（メニューバーのニーモニック等）は横取りしない。
+    #[test]
+    fn other_alt_keys_are_left_to_the_default_menu_handling() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_MENU};
+        for vkey in [VK_F.0, VK_F4.0, VK_MENU.0] {
+            let (consumed, sent) = press_in_list(syskey_msg, vkey);
+            assert!(!consumed, "Alt+{vkey:#x} は既定処理へ委ねるべき");
+            assert!(sent.is_empty());
+        }
     }
 }

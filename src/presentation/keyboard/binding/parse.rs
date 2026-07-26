@@ -1,8 +1,9 @@
 //! chord 文字列（`"Ctrl+Shift+N"` / `"Delete"` / `"\\"` 等）と [`Chord`] の相互変換（#41）。
 //!
 //! 設定ファイル `[keybindings]` のキーはこの文字列表現で書く。パーサは
-//! 「`Ctrl+` / `Shift+`（大小無視）の修飾子 + キートークン」を解釈する。`Alt` は
-//! どのコマンドも使わないため未対応（明示的にエラーにする）。
+//! 「`Ctrl+` / `Alt+` / `Shift+`（大小無視）の修飾子 + キートークン」を解釈する。
+//! `Alt` は履歴移動（`Alt+Left` / `Alt+Right`、#1037）で使う。`Meta` / `Win` 等は未対応
+//! （明示的にエラーにする）。
 //!
 //! ## 物理配列の注意
 //!
@@ -14,8 +15,8 @@
 use super::Chord;
 use crate::presentation::keyboard::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_F1, VK_F5, VK_F11, VK_HOME, VK_INSERT, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F4, VK_F5, VK_F11, VK_HOME,
+    VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 /// 名前付きキー（複数文字トークン）→ 仮想キーコード。小文字で照合する。別名を含む。
@@ -33,6 +34,10 @@ const NAMED_KEYS: &[(&str, u16)] = &[
     ("pagedown", VK_NEXT.0),
     ("pgdn", VK_NEXT.0),
     ("next", VK_NEXT.0),
+    ("left", VK_LEFT.0),
+    ("right", VK_RIGHT.0),
+    ("up", VK_UP.0),
+    ("down", VK_DOWN.0),
     ("tab", VK_TAB.0),
     ("enter", VK_RETURN.0),
     ("return", VK_RETURN.0),
@@ -82,11 +87,13 @@ fn key_to_vk(token: &str) -> Option<u16> {
 
 /// chord 文字列を [`Chord`] へパースする。失敗時は警告に使う説明メッセージを返す。
 ///
-/// 受理例: `"K"` / `"Shift+C"` / `"Ctrl+Insert"` / `"Delete"` / `"F2"` / `"\\"` / `":"`。
-/// 修飾子は `Ctrl` / `Shift`（大小無視）のみ。`Alt` 等は未対応でエラー。
+/// 受理例: `"K"` / `"Shift+C"` / `"Ctrl+Insert"` / `"Alt+Left"` / `"Delete"` / `"F2"` /
+/// `"\\"` / `":"`。修飾子は `Ctrl` / `Alt` / `Shift`（大小無視）のみ。`Meta` / `Win` 等は
+/// 未対応でエラー。
 pub fn parse_chord(s: &str) -> Result<Chord, String> {
     let mut ctrl = false;
     let mut shift = false;
+    let mut alt = false;
     // 注意: `+` を区切りにして「修飾子 + キー」を分離する。現行の対応キー集合（英数字・
     // F1-24・named/symbol キー `\` `:` `^` `/`）は `+` を含まないため安全だが、将来 `+`
     // （`VK_OEM_PLUS`）や `;`（ANSI 配列での `VK_OEM_1` 刻印）のように `+` を含む／紛らわしい
@@ -99,15 +106,21 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
         match m.trim().to_ascii_lowercase().as_str() {
             "ctrl" | "control" => ctrl = true,
             "shift" => shift = true,
+            "alt" => alt = true,
             "" => return Err(format!("空の修飾子があります: '{s}'")),
-            "alt" | "meta" | "win" | "super" | "cmd" => {
+            "meta" | "win" | "super" | "cmd" => {
                 return Err(format!("未対応の修飾子 '{}': '{s}'", m.trim()));
             }
             other => return Err(format!("不明な修飾子 '{other}': '{s}'")),
         }
     }
     let key = key_to_vk(key_tok).ok_or_else(|| format!("不明なキー名 '{key_tok}': '{s}'"))?;
-    Ok(Chord { key, ctrl, shift })
+    Ok(Chord {
+        key,
+        ctrl,
+        shift,
+        alt,
+    })
 }
 
 /// 仮想キーコード → 表示用のキー名（正規形）。[`format_chord`] と往復するための逆引き。
@@ -132,6 +145,10 @@ fn vk_to_name(vk: u16) -> String {
         x if x == VK_END.0 => "End".into(),
         x if x == VK_PRIOR.0 => "PageUp".into(),
         x if x == VK_NEXT.0 => "PageDown".into(),
+        x if x == VK_LEFT.0 => "Left".into(),
+        x if x == VK_RIGHT.0 => "Right".into(),
+        x if x == VK_UP.0 => "Up".into(),
+        x if x == VK_DOWN.0 => "Down".into(),
         x if x == VK_TAB.0 => "Tab".into(),
         x if x == VK_RETURN.0 => "Enter".into(),
         x if x == VK_ESCAPE.0 => "Escape".into(),
@@ -140,11 +157,15 @@ fn vk_to_name(vk: u16) -> String {
     }
 }
 
-/// [`Chord`] を正規形の chord 文字列へ。`Ctrl+` → `Shift+` → キー名の順で連結する。
+/// [`Chord`] を正規形の chord 文字列へ。`Ctrl+` → `Alt+` → `Shift+` → キー名の順で連結する
+/// （Windows の慣習的な並び）。
 pub fn format_chord(chord: Chord) -> String {
     let mut s = String::new();
     if chord.ctrl {
         s.push_str("Ctrl+");
+    }
+    if chord.alt {
+        s.push_str("Alt+");
     }
     if chord.shift {
         s.push_str("Shift+");
@@ -155,7 +176,7 @@ pub fn format_chord(chord: Chord) -> String {
 
 /// この chord が「束縛テーブルへ到達せず効かない」予約キーか（#41）。
 ///
-/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。3 系統ある:
+/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。4 系統ある:
 ///
 /// **A. `dispatch` の特殊段が先に消費する**（[`dispatch`](super::super::handler)）:
 /// - 単独（非 `Ctrl`）の `/`（即時フィルタ）・`:`（コマンドパレット）・`S`（検索モード）
@@ -174,6 +195,11 @@ pub fn format_chord(chord: Chord) -> String {
 /// - `F11`（プレビュー切替。修飾に依らず）
 /// - `Shift+Q`（クラウド管理）。単独 `Q`（登録フォルダートグル）は束縛可能なので `Shift` 限定
 ///   （`Ctrl+Q` は上の `Ctrl`+英字で予約済み）。
+///
+/// **D. OS がウィンドウ操作に使う `Alt` 併用キー**（#1037）:
+/// - `Alt+F4`（ウィンドウを閉じる）・`Alt+Space`（システムメニュー）。横取りするとこれらが
+///   効かなくなるため、[`KeyEventFilter`](crate::presentation::key_event_filter) は
+///   既定処理へ委ねる。
 pub fn is_reserved(chord: Chord) -> bool {
     let k = chord.key;
     // A. 特殊段。
@@ -201,6 +227,10 @@ pub fn is_reserved(chord: Chord) -> bool {
     if k == KEY_Q && chord.shift && !chord.ctrl {
         return true;
     }
+    // D. OS がウィンドウ操作に使う Alt 併用キー。
+    if chord.alt && (k == VK_F4.0 || k == VK_SPACE.0) {
+        return true;
+    }
     false
 }
 
@@ -226,7 +256,8 @@ mod tests {
             Chord {
                 key: KEY_N,
                 ctrl: true,
-                shift: true
+                shift: true,
+                alt: false
             }
         );
     }
@@ -250,10 +281,28 @@ mod tests {
 
     #[test]
     fn rejects_invalid() {
-        assert!(parse_chord("Alt+X").is_err());
         assert!(parse_chord("Ctrl+Nope").is_err());
         assert!(parse_chord("").is_err());
         assert!(parse_chord("Meta+A").is_err());
+        assert!(parse_chord("Win+L").is_err());
+    }
+
+    /// `Alt` 修飾と矢印キー名（#1037）。順不同・大小無視は他の修飾子と同じ。
+    #[test]
+    fn parses_alt_and_arrow_keys() {
+        assert_eq!(parse_chord("Alt+Left").unwrap(), Chord::alt(VK_LEFT.0));
+        assert_eq!(parse_chord("alt+right").unwrap(), Chord::alt(VK_RIGHT.0));
+        assert_eq!(parse_chord("Up").unwrap(), Chord::plain(VK_UP.0));
+        assert_eq!(parse_chord("Down").unwrap(), Chord::plain(VK_DOWN.0));
+        assert_eq!(
+            parse_chord("shift+alt+ctrl+K").unwrap(),
+            Chord {
+                key: KEY_K,
+                ctrl: true,
+                shift: true,
+                alt: true
+            }
+        );
     }
 
     #[test]
@@ -269,6 +318,11 @@ mod tests {
             "End",
             "PageUp",
             "PageDown",
+            "Alt+Left",
+            "Alt+Right",
+            "Up",
+            "Down",
+            "Ctrl+Alt+Shift+K",
             "F2",
             "\\",
             ":",
@@ -309,6 +363,12 @@ mod tests {
         assert!(is_reserved(Chord::plain(VK_F11.0)));
         assert!(is_reserved(Chord::ctrl(VK_F11.0)));
         assert!(is_reserved(Chord::shift(KEY_Q)));
+        // OS がウィンドウ操作に使う Alt 併用キー（#1037）。
+        assert!(is_reserved(Chord::alt(VK_F4.0)));
+        assert!(is_reserved(Chord::alt(VK_SPACE.0)));
+        // Alt なしの F4 / Space は従来どおり（Ctrl+F4 はタブを閉じる実束縛、Space は選択トグル）。
+        assert!(!is_reserved(Chord::ctrl(VK_F4.0)));
+        assert!(!is_reserved(Chord::plain(VK_SPACE.0)));
     }
 
     #[test]
@@ -324,6 +384,9 @@ mod tests {
             Chord::ctrl(VK_PRIOR.0),
             Chord::ctrl(VK_NEXT.0),
             Chord::plain(KEY_Q),
+            // 履歴移動の既定（#1037）。
+            Chord::alt(VK_LEFT.0),
+            Chord::alt(VK_RIGHT.0),
         ] {
             assert!(!is_reserved(c), "{c:?} を予約扱いしてはいけない");
         }

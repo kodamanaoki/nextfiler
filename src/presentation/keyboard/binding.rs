@@ -47,7 +47,8 @@ use crate::domain::config::AppConfig;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_END, VK_F2, VK_F4, VK_HOME, VK_INSERT, VK_NEXT, VK_PRIOR, VK_SPACE,
+    VK_DELETE, VK_END, VK_F2, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT,
+    VK_SPACE,
 };
 
 /// フォーカス文脈。同じ chord がフォーカス位置で別コマンドになる現状を表現する。
@@ -63,13 +64,17 @@ pub enum Scope {
     Any,
 }
 
-/// 修飾キー + 仮想キーの組。`ctrl` / `shift` は押下有無。`alt` は現状コマンドに使わないため持たない。
+/// 修飾キー + 仮想キーの組。`ctrl` / `shift` / `alt` は押下有無。
+///
+/// `alt` 併用キーは `WM_KEYDOWN` ではなく `WM_SYSKEYDOWN` で届くため、受け口は
+/// [`KeyEventFilter`](crate::presentation::key_event_filter) 側に別経路がある（#1037）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Chord {
     /// 仮想キーコード（`VK_*` / [`constants`](super::constants) の `KEY_*`）。
     pub key: u16,
     pub ctrl: bool,
     pub shift: bool,
+    pub alt: bool,
 }
 
 impl Chord {
@@ -79,6 +84,7 @@ impl Chord {
             key,
             ctrl: false,
             shift: false,
+            alt: false,
         }
     }
     /// `Shift` のみ。
@@ -87,6 +93,7 @@ impl Chord {
             key,
             ctrl: false,
             shift: true,
+            alt: false,
         }
     }
     /// `Ctrl` のみ。
@@ -95,6 +102,16 @@ impl Chord {
             key,
             ctrl: true,
             shift: false,
+            alt: false,
+        }
+    }
+    /// `Alt` のみ。
+    const fn alt(key: u16) -> Self {
+        Self {
+            key,
+            ctrl: false,
+            shift: false,
+            alt: true,
         }
     }
 }
@@ -209,6 +226,11 @@ pub const BINDINGS: &[Binding] = &[
         menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
     ),
     b(Chord::plain(KEY_BACKSLASH), Scope::Any, menu::IDM_NAV_ROOT),
+    // 履歴の戻る / 進む（#1037）。Explorer / ブラウザ標準の `Alt+←` / `Alt+→`。実行先は
+    // マウスのサイドボタン（#900）と同じ `IDM_NAV_BACK` / `IDM_NAV_FORWARD` で、対象は
+    // アクティブペイン。Alt 併用のため `WM_SYSKEYDOWN` 経由で届く（[`intercept_alt_in_view`]）。
+    b(Chord::alt(VK_LEFT.0), Scope::Any, menu::IDM_NAV_BACK),
+    b(Chord::alt(VK_RIGHT.0), Scope::Any, menu::IDM_NAV_FORWARD),
     // タブ操作（Ctrl 併用。GlobalKeyHandler が横取りして dispatch へ転送する）。
     b(Chord::ctrl(VK_INSERT.0), Scope::Any, menu::IDM_TAB_NEW),
     b(Chord::ctrl(VK_F4.0), Scope::Any, menu::IDM_TAB_CLOSE),
@@ -318,6 +340,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
     ),
     c("nav_root", Scope::Any, menu::IDM_NAV_ROOT),
+    c("nav_back", Scope::Any, menu::IDM_NAV_BACK),
+    c("nav_forward", Scope::Any, menu::IDM_NAV_FORWARD),
     c("tab_new", Scope::Any, menu::IDM_TAB_NEW),
     c("tab_close", Scope::Any, menu::IDM_TAB_CLOSE),
     c("tab_prev", Scope::Any, menu::IDM_TAB_PREV),
@@ -404,6 +428,10 @@ fn lookup_exact(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize> 
 ///
 /// フォールバックは修飾を**外すだけ**で足さないため、単独キー（`Insert` 単独等）が `Ctrl` 専用束縛
 /// （`Ctrl+Insert`）を誤って引くことはない。
+///
+/// **`Alt` は外さない**（#1037）。外すと `Alt+K` が `K`（新規フォルダー）に化け、メニューバーの
+/// ニーモニック（`Alt`+英字）を全部奪ってしまう。同じ理由で、`Ctrl+Alt`+英字（国際配列の AltGr）が
+/// 素の英字コマンドへ落ちることも無くなる。
 pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
     command_for_in(table(), chord, scope)
 }
@@ -433,14 +461,32 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 }
 
 /// このキーをリスト / ツリービューのフォーカス時に横取り（コントロール既定を抑止して dispatch へ
-/// 送る）すべきか。**非 Ctrl 束縛が 1 つでもあるキー**を対象にする。
+/// 送る）すべきか。**非 Ctrl・非 Alt 束縛が 1 つでもあるキー**を対象にする。
 ///
 /// Ctrl 専用束縛（タブ操作の `Insert` / `F4` / `PageUp` / `PageDown`）は除外する。これらの単独
 /// 押下はコントロールのページ移動等に使わせ、Ctrl 併用は [`GlobalKeyHandler`] が横取りするため。
 ///
+/// Alt 専用束縛（履歴移動の `←` / `→`、#1037）も除外する。本関数を引くのは `WM_KEYDOWN` 経路
+/// （[`should_handle_in_list_view`]）で、そこには Alt 併用キーが来ない。含めてしまうと修飾なしの
+/// `←` / `→` までコントロール既定（列移動・展開/折りたたみ）から奪ってしまう。Alt 併用側の
+/// 横取りは [`intercept_alt_in_view`] が担う。
+///
 /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
+/// [`should_handle_in_list_view`]: super::key_mapping::should_handle_in_list_view
 pub fn intercept_in_view(vkey: u16) -> bool {
-    table().iter().any(|b| b.chord.key == vkey && !b.chord.ctrl)
+    table()
+        .iter()
+        .any(|b| b.chord.key == vkey && !b.chord.ctrl && !b.chord.alt)
+}
+
+/// このキーを **`Alt` 併用**（`WM_SYSKEYDOWN`）でリスト / ツリービューから横取りすべきか（#1037）。
+///
+/// [`intercept_in_view`] の Alt 版で、Alt 束縛のあるキーだけを対象にする。該当キーは
+/// [`KeyEventFilter`](crate::presentation::key_event_filter) がメインウィンドウへ転送し、
+/// [`dispatch`](super::handler::KeyboardHandler) が `alt` 込みの chord で
+/// [`command_for`] を引く（scope 別の解決はそちらの担当）。
+pub fn intercept_alt_in_view(vkey: u16) -> bool {
+    table().iter().any(|b| b.chord.key == vkey && b.chord.alt)
 }
 
 #[cfg(test)]
@@ -594,6 +640,49 @@ mod tests {
         assert!(intercept_in_view(VK_END.0));
     }
 
+    /// 履歴の戻る / 進む（#1037）。`Alt+←` / `Alt+→` はフォーカス非依存で、修飾なしの
+    /// `←` / `→` はコントロール既定（列移動・展開/折りたたみ）のまま未束縛。
+    #[test]
+    fn alt_arrows_are_bound_to_history_navigation() {
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::alt(VK_LEFT.0), scope),
+                Some(menu::IDM_NAV_BACK)
+            );
+            assert_eq!(
+                command_for(Chord::alt(VK_RIGHT.0), scope),
+                Some(menu::IDM_NAV_FORWARD)
+            );
+            assert_eq!(command_for(Chord::plain(VK_LEFT.0), scope), None);
+            assert_eq!(command_for(Chord::plain(VK_RIGHT.0), scope), None);
+        }
+        // WM_KEYDOWN 経路の横取りには載せない（載せると素の ←/→ をコントロールから奪う）。
+        // Alt 併用（WM_SYSKEYDOWN）側だけが横取り対象。
+        assert!(!intercept_in_view(VK_LEFT.0));
+        assert!(!intercept_in_view(VK_RIGHT.0));
+        assert!(intercept_alt_in_view(VK_LEFT.0));
+        assert!(intercept_alt_in_view(VK_RIGHT.0));
+        // Alt 束縛の無いコマンドキーは Alt 経路の横取り対象にならない。
+        assert!(!intercept_alt_in_view(KEY_K));
+    }
+
+    /// 修飾フォールバックは `Alt` を**外さない**（#1037）。外すと `Alt`+英字がメニューバーの
+    /// ニーモニックを奪い、`Ctrl+Alt`+英字（国際配列の AltGr）も素の英字コマンドへ化ける。
+    #[test]
+    fn alt_is_never_relaxed_away() {
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(command_for(Chord::alt(KEY_K), scope), None);
+            assert_eq!(command_for(Chord::alt(VK_DELETE.0), scope), None);
+            let ctrl_alt_k = Chord {
+                key: KEY_K,
+                ctrl: true,
+                shift: false,
+                alt: true,
+            };
+            assert_eq!(command_for(ctrl_alt_k, scope), None);
+        }
+    }
+
     #[test]
     fn shift_l_is_registered_dialog_in_both_scopes() {
         for scope in [Scope::List, Scope::Tree] {
@@ -629,6 +718,7 @@ mod tests {
             key,
             ctrl: true,
             shift: false,
+            alt: false,
         };
         assert_eq!(
             command_for(ctrl(VK_DELETE.0), Scope::List),
@@ -663,6 +753,7 @@ mod tests {
             key: VK_DELETE.0,
             ctrl: true,
             shift: true,
+            alt: false,
         };
         assert_eq!(
             command_for(ctrl_shift_delete, Scope::List),
@@ -673,6 +764,7 @@ mod tests {
             key: VK_SPACE.0,
             ctrl: true,
             shift: true,
+            alt: false,
         };
         assert_eq!(
             command_for(ctrl_shift_space, Scope::List),
@@ -833,6 +925,7 @@ mod tests {
                     key,
                     ctrl: true,
                     shift,
+                    alt: false,
                 };
                 assert!(
                     parse::is_reserved(chord),
