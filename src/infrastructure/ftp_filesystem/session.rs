@@ -117,8 +117,10 @@ pub(crate) fn establish(
 
     let mut captured = None;
     if secure {
+        // OS の信頼判定（#1035）は要らない: FTPS の URL を外部アプリへ引き渡す経路が無く、
+        // 判定はハンドシェイクごとのチェーン構築ぶんだけ費用がかかる。
         let (tls_config, captured_cell) =
-            build_tofu_tls_config(trusted_certs, host, port, cert_mode);
+            build_tofu_tls_config(trusted_certs, host, port, cert_mode, None);
         let connector = RustlsConnector::from(tls_config);
         // AUTH TLS → TLS ハンドシェイク（ここで verify_server_cert が呼ばれ指紋を捕捉）→ PBSZ/PROT。
         ftp = ftp.into_secure(connector, host).map_err(map_ftp_error)?;

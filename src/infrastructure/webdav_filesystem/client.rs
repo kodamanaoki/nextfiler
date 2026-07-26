@@ -31,6 +31,7 @@
 //! **固定ヘッダー値を使い回せない**。そのためリクエスト組み立て時に毎回計算する。
 
 use crate::domain::error::AppError;
+use crate::infrastructure::cert_tofu::platform_trust::WindowsChainVerifier;
 use crate::infrastructure::cert_tofu::{
     CapturedCert, CertMode, TrustedCertsStore, build_tofu_tls_config,
 };
@@ -149,8 +150,15 @@ impl WebDavClient {
             .redirect(reqwest::redirect::Policy::none());
         let mut captured = None;
         if secure {
-            let (tls_config, captured_cell) =
-                build_tofu_tls_config(trusted_certs, host, port, cert_mode);
+            // TOFU に加えて Windows 証明書ストアでも検証し、Office 直リンクを出してよいかの
+            // 材料にする（#1035）。判定はハンドシェイク中に済み、追加の往復は発生しない。
+            let (tls_config, captured_cell) = build_tofu_tls_config(
+                trusted_certs,
+                host,
+                port,
+                cert_mode,
+                Some(Arc::new(WindowsChainVerifier)),
+            );
             // Arc<ClientConfig> の中身を取り出す（TOFU 構築直後のため参照は 1 つ）。
             let config = Arc::try_unwrap(tls_config).unwrap_or_else(|arc| (*arc).clone());
             builder = builder.use_preconfigured_tls(config);
@@ -186,6 +194,27 @@ impl WebDavClient {
     /// TLS ハンドシェイクで捕捉したサーバー証明書を返す（未接続・平文なら `None`）。
     pub fn captured_cert(&self) -> Option<CapturedCert> {
         self.captured.as_ref()?.lock().unwrap().clone()
+    }
+
+    /// **Windows の証明書ストアで検証できた**証明書で TLS が張られているか（#1035）。
+    ///
+    /// 直近のハンドシェイクの判定結果を読むだけで、ネットワークにも触れず待ちも発生しない
+    /// （実行のたびに呼ばれる `document_url` から使う）。平文接続・未ハンドシェイク・判定失敗は
+    /// すべて偽 ＝ 外部アプリへ渡さない側へ倒れる。項目を実行できる時点で列挙のために
+    /// ハンドシェイクは済んでいるため、実運用で「未ハンドシェイクだから偽」にはならない。
+    pub fn has_platform_trusted_cert(&self) -> bool {
+        self.captured_cert()
+            .is_some_and(|captured| captured.platform_trusted)
+    }
+
+    /// テスト用: ハンドシェイクの捕捉結果を差し込む（TLS サーバーを立てずに判定を検証する）。
+    #[cfg(test)]
+    pub(crate) fn set_captured_cert_for_test(&self, captured: CapturedCert) {
+        let cell = self
+            .captured
+            .as_ref()
+            .expect("捕捉セルを持つのは secure なクライアントだけ");
+        *cell.lock().unwrap() = Some(captured);
     }
 
     /// ルートへ `OPTIONS` を投げて TLS ハンドシェイクだけを成立させる（TOFU プローブ用）。

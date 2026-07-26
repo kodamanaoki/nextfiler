@@ -4,7 +4,7 @@
 //! 構築引数（証明書 TOFU ストア・タイムアウト・[`CertMode`]）を 1 箇所に置き、
 //! 片方だけ前提がずれるのを防ぐ。
 
-use crate::infrastructure::cert_tofu::{CertMode, TrustedCertsStore};
+use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, CertStatus, TrustedCertsStore};
 use crate::infrastructure::webdav_filesystem::client::WebDavClient;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +39,25 @@ pub(crate) fn secure_client(host: &str, port: u16) -> WebDavClient {
         CertMode::Strict,
     )
     .expect("client builds without network access")
+}
+
+/// [`secure_client`] に、TLS ハンドシェイクの捕捉結果を差し込んだもの（#1035）。
+///
+/// `platform_trusted` は「Windows 証明書ストアで検証できた証明書か」。TLS サーバーを立てずに
+/// `davs://` の分岐だけを確かめるためのもので、TOFU の照合結果は接続が成立した状態に合わせて
+/// [`CertStatus::Match`] にしておく。
+pub(crate) fn secure_client_with_platform_trust(
+    host: &str,
+    port: u16,
+    platform_trusted: bool,
+) -> WebDavClient {
+    let client = secure_client(host, port);
+    client.set_captured_cert_for_test(CapturedCert {
+        fingerprint: "SHA256:AA".to_string(),
+        status: CertStatus::Match,
+        platform_trusted,
+    });
+    client
 }
 
 fn mock_client_with_password(server: &mockito::Server, password: Option<&str>) -> WebDavClient {
