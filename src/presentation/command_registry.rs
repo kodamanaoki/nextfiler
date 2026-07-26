@@ -1184,7 +1184,10 @@ mod tests {
             ..full()
         };
         assert!(!enabled(menu::IDM_NAV_UP, &ctx));
-        assert!(enabled(menu::IDM_NAV_BACK, &ctx), "親が無くても履歴は辿れる");
+        assert!(
+            enabled(menu::IDM_NAV_BACK, &ctx),
+            "親が無くても履歴は辿れる"
+        );
 
         let up = by_id(menu::IDM_NAV_UP).expect("上へ は登録済み");
         assert!(

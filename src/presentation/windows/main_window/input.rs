@@ -84,6 +84,11 @@ pub unsafe fn handle(
         // 先に受け取るためで、代わりに子の `DefWindowProc` が生成する `WM_APPCOMMAND` を待つ。
         // `WM_APPCOMMAND` は `DefWindowProc` が親へ送り上げるので、フォーカスがどこにあっても
         // ここへ届く。両方を処理すると、メインウィンドウ上で押したときだけ二重に動く。
+        //
+        // 2 ペイン時の対象は**カーソル下のペインではなくアクティブペイン**。`wparam` には発生元の
+        // ウィンドウが入るので逆ペインを狙うこともできるが、同じコマンドをパレット（#42）や
+        // キーボード（#1037）から実行したときは対象がアクティブペインしかなく、入口ごとに
+        // 対象が変わる方が分かりにくい。パンくずとタブの強調もアクティブペインを指している。
         WM_APPCOMMAND => history_command_from_appcommand(lparam).map(|id| {
             unsafe {
                 crate::presentation::command_handler::CommandHandler::handle(
@@ -160,9 +165,8 @@ mod tests {
     #[test]
     fn low_word_is_ignored() {
         use windows::Win32::UI::WindowsAndMessaging::FAPPCOMMAND_MOUSE;
-        let with_low_bits = LPARAM(
-            (((APPCOMMAND_BROWSER_BACKWARD.0 | FAPPCOMMAND_MOUSE) as isize) << 16) | 0xFFFF,
-        );
+        let with_low_bits =
+            LPARAM((((APPCOMMAND_BROWSER_BACKWARD.0 | FAPPCOMMAND_MOUSE) as isize) << 16) | 0xFFFF);
         assert_eq!(
             history_command_from_appcommand(with_low_bits),
             Some(menu::IDM_NAV_BACK)
