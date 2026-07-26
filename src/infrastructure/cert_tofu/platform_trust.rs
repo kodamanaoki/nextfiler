@@ -24,10 +24,11 @@ use windows::Win32::Security::Cryptography::{
     AUTHTYPE_SERVER, CERT_CHAIN_CACHE_END_CERT, CERT_CHAIN_CONTEXT, CERT_CHAIN_DISABLE_AIA,
     CERT_CHAIN_PARA, CERT_CHAIN_POLICY_BASE, CERT_CHAIN_POLICY_FLAGS, CERT_CHAIN_POLICY_PARA,
     CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS, CERT_CONTEXT, CERT_OPEN_STORE_FLAGS,
-    CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY, CertAddEncodedCertificateToStore, CertCloseStore,
-    CertCreateCertificateContext, CertFreeCertificateChain, CertFreeCertificateContext,
-    CertGetCertificateChain, CertOpenStore, CertVerifyCertificateChainPolicy, HCERTSTORE,
-    HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0, X509_ASN_ENCODING,
+    CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY, CertAddEncodedCertificateToStore,
+    CertCloseStore, CertCreateCertificateContext, CertFreeCertificateChain,
+    CertFreeCertificateContext, CertGetCertificateChain, CertOpenStore,
+    CertVerifyCertificateChainPolicy, HCERTSTORE, HTTPSPolicyCallbackData,
+    HTTPSPolicyCallbackData_0, X509_ASN_ENCODING,
 };
 use windows_core::PWSTR;
 
