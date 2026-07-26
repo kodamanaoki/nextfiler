@@ -236,6 +236,9 @@ impl VirtualPathDisplay for VirtualPath {
                 if !query.content.is_empty() {
                     url.push_str(&format!("&content={}", urlencoding::encode(&query.content)));
                 }
+                if query.empty_folders {
+                    url.push_str("&empty=folders");
+                }
                 url
             }
         }

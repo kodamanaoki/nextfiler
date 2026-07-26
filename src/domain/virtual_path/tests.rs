@@ -2378,6 +2378,50 @@ fn test_from_string_search_decodes_encoded_content_value() {
     );
 }
 
+// ─── 空フォルダー検索（empty, #941） ───────────────────────────────────
+
+#[test]
+fn test_roundtrip_search_empty_folders_only() {
+    // 空フォルダー条件だけ（term なし）でも往復できる。
+    let vp = VirtualPath::from_string("search://file:///C:/work?q=&empty=folders");
+    assert_eq!(
+        vp,
+        VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\work"))),
+            query: super::SearchQuery {
+                empty_folders: true,
+                ..Default::default()
+            },
+        }
+    );
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_search_empty_folders_with_other_filters() {
+    // empty= は他条件と併用でき、URL の末尾に付く。
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\work"))),
+        query: super::SearchQuery::parse_omnibar_text("tmp after:2026-01-01 empty:folders"),
+    };
+    assert_eq!(
+        vp.to_canonical_url(),
+        "search://file:///C:/work?q=tmp&modified_since=2026-01-01&empty=folders"
+    );
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_from_string_search_ignores_unknown_empty_value() {
+    // `folders` 以外の値は条件なし扱い（URL からもキーごと消える）。
+    let vp = VirtualPath::from_string("search://file:///C:/work?q=a&empty=files");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(!query.empty_folders);
+    assert_eq!(vp.to_canonical_url(), "search://file:///C:/work?q=a");
+}
+
 // ─── base 自身がクエリを持つ場合（#1026） ──────────────────────────────
 
 #[test]

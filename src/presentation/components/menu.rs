@@ -238,6 +238,11 @@ define_menu_ids! {
     /// 転送する（ミラー / 更新）。既定キーは持たない（メニューとコマンドパレットから起動）。
     /// 2 ペイン表示時のみ有効。
     IDM_FOLDER_SYNC = 202;
+    /// 空フォルダーの検索（#941）。現在フォルダー配下を再帰走査し、実質空のフォルダーを
+    /// `search://{現在フォルダー}?empty=folders` の検索結果として列挙する。結果は実体パスを
+    /// 持つため、そのまま複数選択して削除（ゴミ箱・Undo 可）できる。既定キーは持たない
+    /// （メニューとコマンドパレットから起動）。
+    IDM_TOOLS_FIND_EMPTY_FOLDERS = 203;
 }
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
@@ -335,10 +340,9 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_APPLY_VIEWPROPS),
         ],
     },
-    // ツール（現状は空）。
     MenuSection {
         title_key: "menu-tools",
-        items: &[],
+        items: &[MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS)],
     },
     MenuSection {
         title_key: "menu-settings",
