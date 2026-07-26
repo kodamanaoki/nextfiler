@@ -12,31 +12,43 @@
 src/presentation/keyboard/
 ├── constants.rs       # 仮想キーコード定数 (KEY_K, KEY_C, …)
 ├── handler.rs         # KeyboardHandler::dispatch (エントリポイント)
+├── navigation.rs      # Enter / Backspace / Tab / Esc の特殊段 (dispatch から呼ぶ)
+├── search.rs          # インクリメンタルサーチの特殊段 (dispatch から呼ぶ)
+├── tab_ops.rs         # タブ操作の実装
 ├── key_mapping.rs     # ナビゲーションキー判定 / 横取り判定 (should_handle_in_list_view)
 ├── binding.rs         # chord→Command ID 束縛テーブル (単一ソース) + 実効表の解決
 ├── binding/
 │   ├── parse.rs       # chord 文字列 ("Ctrl+Shift+N") ⇔ Chord の相互変換
 │   └── merge.rs       # config [keybindings] を既定表へ重ねて実効表を作る (#41)
-├── search.rs          # インクリメンタルサーチの実装
-├── tab_ops.rs         # タブ操作の実装
-└── handlers/          # KeyHandler トレイト実装 (address_bar / global / list_view / tree_view)
-    ├── address_bar.rs
+├── handlers.rs        # KeyHandler / KeyboardStateProvider トレイト定義 + サブモジュール宣言
+└── handlers/          # KeyHandler 実装 (フォーカス先ごとの前段)
     ├── global.rs
     ├── list_view.rs
-    └── tree_view.rs
+    ├── tree_view.rs
+    ├── address_bar.rs
+    ├── filter_input.rs    # Omnibar の Filter / Search / Mark モード
+    ├── command_input.rs   # Omnibar の Command モード
+    └── test_support.rs    # #[cfg(test)]。記録用プロバイダと Outcome (#895)
 ```
+
+（モジュール定義は `module.rs` + `module/` 規約どおり `keyboard.rs` / `binding.rs` / `handlers.rs`
+が担う。`mod.rs` は使わない。）
 
 ### 各ファイルの役割
 
 | ファイル | 役割 |
 |---|---|
 | `constants.rs` | `u16` 仮想キーコード定数を集約。新しいキーはここに追加する。 |
-| `handler.rs` | `KeyboardHandler::dispatch` が全キーイベントを受け取り、特殊段（Omnibar 起動・検索・Enter/Esc/Tab/Backspace）を処理したのち、束縛テーブルで Command ID を引いて `WM_COMMAND` を送る。 |
-| `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名カタログ `COMMAND_CATALOG`、引き当て `command_for` / 横取り判定 `intercept_in_view`、実効表の解決 `init_from_config` / `table()`。 |
+| `handler.rs` | `KeyboardHandler::dispatch` が転送されたキーイベントを受け取り、特殊段（Omnibar 起動・検索・Enter/Esc/Tab/Backspace）を順に通したのち、束縛テーブルで Command ID を引いて `WM_COMMAND` を送る。特殊段の実体は `search.rs` / `navigation.rs` にある。 |
+| `navigation.rs` | `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（`handle_navigation`）。Omnibar 各モード連携・アドレス入力の正規化・SMB 接続・D&D 中止・ペイン間フォーカス移動などのフォーカス文脈カスケードを持つ。 |
+| `search.rs` | インクリメンタルサーチの特殊段（`handle_search`）と、前方 / 後方への再ジャンプ。 |
+| `tab_ops.rs` | タブの追加 / クローズ / 切替の実処理。`Ctrl` 併用のタブ操作コマンドの実行先。 |
+| `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名カタログ `COMMAND_CATALOG`、引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。 |
 | `binding/parse.rs` | chord 文字列 ⇔ `Chord` の相互変換と、予約キー判定 `is_reserved`。 |
-| `binding/merge.rs` | `config.toml` の `[keybindings]` を既定表へ重ねて実効束縛表を作る。バリデーションと警告。 |
-| `key_mapping.rs` | ナビゲーションキー判定と、「そのキーをコマンドとして横取りするか」の判定（束縛テーブルから導出）。 |
-| `handlers/` | `KeyHandler` トレイトを実装した個別ハンドラー。ウィジェット固有の前処理に使用。 |
+| `binding/merge.rs` | `config.toml` の `[keybindings]` を既定表へ重ねて実効束縛表を作る（`build_effective`）。バリデーションと警告。 |
+| `key_mapping.rs` | 「コントロール既定へ素通しするキー」（`is_navigation_key` / `is_tree_navigation_key`）と、「そのキーをコマンドとして横取りするか」（`should_handle_in_list_view`、束縛テーブルから導出）の判定。 |
+| `handlers.rs` | `KeyHandler`（キーイベント処理の共通インターフェース）と `KeyboardStateProvider`（フォーカス / キー状態の注入点。テストで差し替える）のトレイト定義。 |
+| `handlers/` | `KeyHandler` を実装したフォーカス先ごとの前段。`KeyEventFilter` がフォーカスから 1 つ選んで呼ぶ。 |
 
 ---
 
@@ -44,19 +56,35 @@ src/presentation/keyboard/
 
 ```
 WM_KEYDOWN  /  WM_SYSKEYDOWN（Alt 併用キー, #1037）
-    │           └ KeyEventFilter が binding::intercept_alt_in_view で横取り判定し、
-    │             リスト / ツリーにフォーカスがあるときだけ転送する
     ▼
-KeyboardHandler::handle_app_key_event   (handler.rs)
+KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
+    │  ① GlobalKeyHandler（フォーカス非依存で最初に走る）
+    │       Shift+Q / F11 はテーブルを経由せず固定コマンドを送る。
+    │       Tab と Ctrl+タブ操作はメインウィンドウへ転送。1〜4 も転送するが、
+    │       メッセージがリストビュー由来のときだけ。
+    │  ② フォーカス先（ActiveControl）を判定して 1 つの KeyHandler へ委譲
+    │       ListView / TreeView / AddressBar / FilterInput / CommandInput
+    │       各ハンドラは「素通し / 転送 / 消費のみ」の 3 択に振り分ける。
+    │       リスト・ツリーは is_(tree_)navigation_key を先に見て素通しし、
+    │       残りを should_handle_in_list_view（束縛テーブル由来）で横取りする。
+    │  ※ WM_SYSKEYDOWN はどちらのハンドラへも渡さず、手前で打ち切る。フォーカス判定だけは
+    │     使い、binding::intercept_alt_in_view に載るキーをリスト / ツリーから直接転送する
+    │     （Omnibar のフィルタ系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
+    │
+    │  転送 = send_key_event_via → WM_APP_DISPATCH(AppMessage::KeyEvent)
+    ▼
+KeyboardHandler::handle_app_key_event   (app_messages.rs 経由で handler.rs へ)
     │  KeyEventContext を構築 (vkey / ctrl / shift / alt / is_tree_focused)
     │
     ▼
 dispatch()  特殊段 → 束縛テーブル の順
     │
     ├─ 特殊段（固定 chord→command に馴染まないもの。テーブルには載せない）
-    │    ├ '/'・':'・'S'    Omnibar 起動（即時フィルタ / コマンドパレット / 検索モード）
-    │    ├ インクリメンタルサーチ（英字のテキスト入力）
-    │    └ Enter / Esc / Tab / Backspace（モード遷移・テキスト消費）
+    │    ├ '/'        即時フィルタ起動（#642）
+    │    ├ ':'        コマンドパレット起動（#42）
+    │    ├ 英字       インクリメンタルサーチ（search.rs）
+    │    ├ 'S'        検索モード起動（#649）
+    │    └ Enter / Backspace / Tab / Esc（navigation.rs。モード遷移・テキスト消費）
     │
     └─ 束縛テーブル（#878）
          chord = {vkey, ctrl, shift, alt} と scope = {List, Tree} を作り、
@@ -65,6 +93,11 @@ dispatch()  特殊段 → 束縛テーブル の順
          CommandHandler の 5 段ディスパッチへ合流する。
          未束縛（ツリーでの E/P/U 等）は LRESULT(0) で消費のみ＝「握り潰し」。
 ```
+
+特殊段の**並び順には意味があります**。`S` は Omnibar 起動キーですが英字なので、`/`・`:` と違って
+インクリメンタルサーチより**後**に判定します（先に置くと検索中の `s` 入力が照合語へ届かず、
+検索モードが起動してしまう）。`/`・`:`・`S` はいずれも `Shift` を見ません（`key_mapping` が修飾
+なしで横取りするため、`Shift` 限定にすると `Shift+S` が死にキーになる）。
 
 `command_for` はフォーカス文脈（scope）専用 → `Any` の順で完全一致を引き、無ければ修飾を
 段階的に外して再試行する（完全一致 → Shift 除去 → Ctrl 除去 → 両方除去）。**`Alt` は外しません**
@@ -103,15 +136,18 @@ Windows はメニュー活性化の要否を入力キュー側で追跡してお
 
 ## 新しいコマンドを追加する手順
 
-例として「選択アイテムのハッシュ値を表示」するコマンドを `G` キーに割り当てます。
+例として「選択アイテムのハッシュ値を表示」するコマンドを `H` キーに割り当てます（`H` は
+`BINDINGS` にも `constants.rs` にも現れない空きキーです。既存キーを選ぶと `BINDINGS` の
+重複になるため、先に空きであることを確かめてください）。
 
 ### ステップ 1: Command ID を用意する
 
 `src/presentation/components/menu.rs` の `define_menu_ids!` ブロック内に `IDM_*` を採番します
 （`IDM_*` の定義はここが正典。マクロの外に `pub const` で書くと重複検査から漏れます）。
 既存のメニュー/コマンドに相当するものがあれば再利用します。**採番は `ALL_MENU_IDS` の最大値 + 1**
-にしてください。欠番（102-103 / 105-110 / 117-120 / 127 / 153-154 など、2026-07-25 時点）を埋めても
-構いません。`0x8000` 以降はシェルコンテキストメニュー用の帯なので使いません。
+にしてください（欠番を埋めても構いませんが、空きは `ALL_MENU_IDS` を見て確かめること。ここに
+一覧を書き写すと採番のたびに古くなります）。`0x8000` 以降はシェルコンテキストメニュー用の帯なので
+使いません。
 
 値の重複はコンパイルでは検出されませんが、`menu` モジュールの `menu_ids_are_unique` テストが
 `define_menu_ids!` の生成する `ALL_MENU_IDS` 全件を検査して落とします（#1015。#862 では
@@ -123,7 +159,7 @@ Windows はメニュー活性化の要否を入力キュー側で追跡してお
 [src/presentation/keyboard/constants.rs](../../src/presentation/keyboard/constants.rs) に定数を追加します。
 
 ```rust
-pub const KEY_G: u16 = 0x47;
+pub const KEY_H: u16 = 0x48;
 ```
 
 ### ステップ 3: 束縛テーブルへ登録する
@@ -133,7 +169,7 @@ pub const KEY_G: u16 = 0x47;
 
 ```rust
 // BINDINGS へ:
-b(Chord::plain(KEY_G), Scope::List, menu::IDM_FILE_HASH),
+b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 // COMMAND_CATALOG へ:
 c("file_hash", Scope::List, menu::IDM_FILE_HASH),
 ```
@@ -147,6 +183,16 @@ c("file_hash", Scope::List, menu::IDM_FILE_HASH),
 これだけで横取り判定（`intercept_in_view`）とディスパッチ（`command_for`）の両方に反映されます。
 かつて必要だった `is_command_key` / `should_handle_in_list_view` / 用途別 `match` への個別登録は
 不要です（#878 で束縛テーブル 1 か所へ集約済み）。
+
+> **例外: 素通し集合に載っているキーは束縛しても動きません（#1044）。**
+> `key_mapping.rs` の `is_navigation_key` / `is_tree_navigation_key` に載るキーは、
+> `ListViewKeyHandler` / `TreeViewKeyHandler` が横取り判定より**手前**で無条件に `false` を返して
+> コントロール既定へ素通しさせます。ここに載ったキーは `dispatch` へ転送されないため、
+> `BINDINGS` に足しても無反応になります。実際に `F5` がこの状態で、「更新が効かない」不具合として
+> 現れました（#1044 で素通し集合から外して解決）。**束縛を足したら、そのキーが素通し集合に
+> 載っていないことも確認してください。** 逆に、コントロール既定（`↑`/`↓`/`PageUp`/`PageDown` 等）を
+> 残したいキーはここへ載せます。`is_(tree_)navigation_key` は「コマンドを持たせないキー」の集合
+> だと考えるのが正確です。
 
 ### ステップ 4: `CommandHandler` に実装を配線する
 
@@ -198,13 +244,23 @@ c("file_hash", Scope::List, menu::IDM_FILE_HASH),
 
 ## 注意事項
 
-- **検索モードとの競合**: アルファベットキーは検索モード中に文字入力として扱われます。
-  束縛テーブルのキーは横取りされますが、`S` のように特殊段で使うキーは `handler.rs` の
-  特殊段が優先します。
+- **検索モードとの競合**: 英字キーの意味はインクリメンタルサーチの状態で変わります。
+  - **非検索中**: 束縛テーブルに非 `Ctrl` 束縛のある英字だけが横取りされてコマンドになります
+    （`S` は束縛ではなく特殊段で Omnibar の検索モードを起動）。残りの英字はリストでは消費のみ
+    （組み込みタイプアヘッドの抑止）、ツリーでは素通しです。
+  - **検索中**: 英字はすべて照合語へ追加されます。`dispatch` の検索段（`search.rs` の
+    `handle_search`）が `S` の特殊段より手前で `Some` を返して消費するため、`S` も `K` のような
+    コマンドキーも**この間はコマンドとして働きません**（`s` は検索語の 1 文字として届きます）。
+    コマンドを使いたいときは検索を終えてから打ちます。
+  - `Ctrl`+英字は常に検索（開始 / 次候補）に予約されており、コマンドへは割り当てられません
+    （`parse::is_reserved`）。
 - **ビルド確認**: 変更後は必ず `cargo check` と `cargo test` でエラーが無いことを確認して
   ください（束縛テーブルとカタログの整合はテストが検証します）。
 - **テストの所在**: 「chord × フォーカス状態 → Command ID」は `handler.rs` の
   `chord_and_focus_resolve_to_command_id_table`、既定表全件の引き当ては `binding.rs` の
   `every_default_binding_resolves_to_itself`、「どのキーを横取りしてメインウィンドウへ送るか」は
-  `handlers/*.rs` 各ファイルの `*_key_routing_table` が表として持ちます（#895）。キーを増やしたら
-  該当する表へ 1 行足してください。
+  `handlers/` の `global.rs` / `list_view.rs` / `tree_view.rs` / `filter_input.rs` /
+  `command_input.rs` にある `*_key_routing_table` が表として持ちます（#895。`address_bar.rs` だけは
+  履歴走査など状態を持つ操作が主なので、表ではなく個別のテストです）。素通し集合は
+  `key_mapping.rs` の `test_f5_is_not_a_navigation_key` などが押さえます。キーを増やしたら該当する
+  表へ 1 行足してください。
