@@ -1963,15 +1963,13 @@ fn show_info_tip(hwnd: HWND) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
     };
-    let index = cursor_hot_index(hwnd, state);
-    if index.is_none() || index != state.hover.hot_index {
+    let Some(index) = cursor_hot_index(hwnd, state) else {
+        return;
+    };
+    if Some(index) != state.hover.hot_index {
         return;
     }
-    let Some(roles) = state
-        .model
-        .as_deref()
-        .and_then(|m| m.data(index.unwrap_or_default()))
-    else {
+    let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {
         return;
     };
     let Some(content) = info_tip::build_content(&roles) else {

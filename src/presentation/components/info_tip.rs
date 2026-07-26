@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect,
     FrameRect, GetDC, GetMonitorInfoW, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -186,6 +187,8 @@ impl InfoTip {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            // 表示直後に同期描画する。ここを溜めると、内容の無いポップアップが一瞬見える。
+            let _ = UpdateWindow(hwnd);
         }
     }
 
@@ -330,12 +333,11 @@ fn measure(content: &InfoTipContent, name_font: HFONT, detail_font: HFONT, dpi: 
         y += name_h + name_gap;
 
         let mut details = Vec::with_capacity(measured.len());
-        for (i, (label_w, _, line_h)) in measured.iter().enumerate() {
+        for (i, (label_w, value_w, line_h)) in measured.iter().enumerate() {
             if i > 0 {
                 y += line_gap;
             }
-            // ラベルが 1 行を占め切ると値が消えるため、ラベル幅は内容幅の半分までに抑える。
-            let label_w = (*label_w).min(content_w / 2);
+            let label_w = split_label_width(*label_w, *value_w, content_w);
             let label_rect = RECT {
                 left: pad_x,
                 top: y,
@@ -389,6 +391,19 @@ unsafe fn measure_text(hdc: HDC, text: &str, max_w: i32, wrap: bool) -> (i32, i3
 /// ラベルに区切りを付けた表示文字列（`種類` → `種類: `）。
 fn label_text(label: &str) -> String {
     format!("{label}: ")
+}
+
+/// 詳細 1 行のうちラベルが取る幅を決める。
+///
+/// ラベルと値が内容幅に収まるならラベルは実測どおり（値は残り全部）。収まらないのは
+/// 内容幅が [`MAX_CONTENT_WIDTH`] で切られた行だけで、そのときはラベルが行を占め切って値が
+/// 消えないよう、値へ内容幅の 1/3 を残す。
+fn split_label_width(label_w: i32, value_w: i32, content_w: i32) -> i32 {
+    if label_w + value_w <= content_w {
+        label_w
+    } else {
+        label_w.min(content_w - content_w / 3)
+    }
 }
 
 /// `anchor` のあるモニターの作業領域（スクリーン座標）。取得に失敗したら仮想画面全体扱いで
@@ -624,6 +639,21 @@ mod tests {
             .expect("種類だけでもチップを出す");
         let values: Vec<&str> = content.details.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(values, vec!["BIN ファイル"]);
+    }
+
+    #[test]
+    fn label_keeps_measured_width_when_line_fits() {
+        // 収まる行はラベルを削らない。内容幅の半分を超えるラベルでも実測どおり。
+        assert_eq!(split_label_width(70, 30, 200), 70);
+        assert_eq!(split_label_width(52, 8, 60), 52);
+    }
+
+    #[test]
+    fn label_yields_a_third_to_the_value_when_line_overflows() {
+        // 上限で切られた行だけラベルを削り、値に 1/3 を残す。
+        assert_eq!(split_label_width(300, 200, 420), 420 - 140);
+        // 削っても実測幅を超えては広げない。
+        assert_eq!(split_label_width(100, 400, 420), 100);
     }
 
     const WORK: RECT = RECT {
