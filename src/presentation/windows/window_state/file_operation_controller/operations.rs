@@ -387,28 +387,33 @@ impl FileOperationController {
     ///
     /// 開始できるのは「コンテンツペインの List / Grid で、単一選択（またはチェック無しの
     /// フォーカス行）」または「ツリーの実ディレクトリノード（#1050）」のとき。複数選択は一括
-    /// リネーム、疑似ノード・ビュー不在は従来のダイアログへ [`Self::handle_rename_path`] に
-    /// 委ねてフォールバックする（`R` と同じ挙動）。確定は `ILVN_RENAME_COMMIT` 経由で
+    /// リネーム、ビュー不在は従来のダイアログへ [`Self::handle_rename_path`] に委ねて
+    /// フォールバックする。確定は `ILVN_RENAME_COMMIT` 経由で
     /// [`Self::commit_inline_rename`] / [`Self::commit_inline_rename_tree`] へ戻ってくる。
     ///
-    /// **`..`（親ディレクトリ）は空振りさせる**。指しているのはカレントの親そのもので、改名して
-    /// よい対象ではない。ダイアログへ落としても「親フォルダーの改名ダイアログ」が出るだけで
-    /// 意味が無いため、フォールバックもしない。
+    /// **`..`（親ディレクトリ）とツリーの疑似ノードは空振りさせる**。`..` が指しているのは
+    /// カレントの親そのもの、疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）は
+    /// 改名できる実体を持たない。どちらもダイアログへ落としても意味が無い（むしろピン留めは
+    /// 参照先の実フォルダーを改名できてしまう）ため、フォールバックもしない。
     pub fn handle_inline_rename(state: &mut WindowState, window: HWND) {
         // ツリーにフォーカスがあるときの対象は**ツリーの選択フォルダー**（[`Self::get_selected_items`]
         // と同じ規則）。一覧には常にフォーカス行が残っているため、ここで分けないと「ツリー上の
         // フォルダーを改名しようとして F2 を押したら、無関係な一覧項目のその場編集が始まる」に
         // なる。
         if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
-            let started = TreeController::renamable_selected_tree_node(state).is_some_and(|node| {
-                state
-                    .ui
-                    .tree_view_state
-                    .view
-                    .as_ref()
-                    .is_some_and(|tv| tv.begin_inline_rename_node(node))
-            });
+            // 疑似ノードは改名対象ではないので何もしない。ダイアログ経路（`R`）も同じ規則で
+            // 弾くため、入口が違っても「改名できる対象」は一致する。
+            let Some(node) = TreeController::renamable_selected_tree_node(state) else {
+                return;
+            };
+            let started = state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .is_some_and(|tv| tv.begin_inline_rename_node(node));
             if !started {
+                // 対象ではあるが（折り畳み等で）その場編集を開始できないときだけダイアログへ。
                 Self::handle_rename_path(state, window);
             }
             return;
@@ -538,6 +543,16 @@ impl FileOperationController {
     }
 
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
+        // ツリーが対象のとき、疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）は
+        // 改名できない（#1050）。特に**ピン留め項目は実フォルダーのパスを持つ**ため、ここで弾か
+        // ないとダイアログ経由でピンの参照先そのものを改名できてしまう。`F2` のその場編集と
+        // 判定を共有し、入口による差を作らない。
+        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView
+            && TreeController::renamable_selected_tree_node(state).is_none()
+        {
+            LayoutController::restore_focus(state);
+            return;
+        }
         let items = Self::get_selected_items(state);
         // 複数選択は一括リネームダイアログへ分岐する（#935）。単一選択はダイアログでの
         // 単一リネーム。`F2` のインラインリネーム（#899）は `handle_inline_rename` が入口で、
@@ -2411,17 +2426,21 @@ mod tests {
         }
     }
 
-    /// ツリーフォーカス時の `F2`（#1050）。実ディレクトリのノードならその場編集を開始し、
-    /// 疑似ノード（ここではセクション見出し）へは**開始要求すら出さず**、`R` と同じダイアログ
-    /// 経路へ落とす。
+    /// ツリーフォーカス時の名前変更（#1050）。実ディレクトリのノードだけが対象で、疑似ノード
+    /// （セクション見出し・ピン留め項目）は `F2`・`R` のどちらでも**空振り**する。
+    ///
+    /// ピン留め項目は実フォルダーのパスを持つため、ダイアログ経路へ落とすとピンの参照先その
+    /// ものを改名できてしまう。入口（その場編集／ダイアログ）で対象が食い違わないことを、
+    /// 「ビューへ開始要求が出るか」と「リネームダイアログが呼ばれるか」の両方で押さえる。
     #[test]
-    fn inline_rename_starts_on_tree_node_but_not_on_pseudo_node() {
+    fn tree_rename_targets_only_real_directory_nodes() {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::domain::virtual_path::VirtualPath;
-        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         use crate::presentation::components::specs::TreeViewOperation;
-        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
-        use crate::tests::mocks::MockTreeView;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::mocks::{MockFileSystem, MockTreeView};
+        use std::sync::Arc;
         use windows::Win32::Foundation::HWND;
 
         let dir_item = |path: &str, name: &str| {
@@ -2435,43 +2454,78 @@ mod tests {
             )
         };
 
-        // (選択するノードの添字, 開始要求が出るか, 説明)
+        // (選択するノードの添字, その場編集を始めるか, 説明)
         let cases: &[(usize, bool, &str)] = &[
-            (0, false, "「ドライブ」セクション見出しはダイアログ経路へ"),
-            (2, true, "実フォルダーのノードはその場編集"),
+            (0, false, "「ピン留め」セクション見出しは対象外"),
+            (
+                1,
+                false,
+                "ピン留め項目は実フォルダーのパスを持つが対象外（ダイアログへも落とさない）",
+            ),
+            (3, true, "実階層のフォルダーはその場編集"),
+        ];
+        // `F2`（その場編集の入口）と `R`（ダイアログの入口）の双方で同じ対象判定になること。
+        type RenameEntry = (&'static str, fn(&mut WindowState, HWND));
+        let entries: &[RenameEntry] = &[
+            ("F2", FileOperationController::handle_inline_rename),
+            ("R", FileOperationController::handle_rename_path),
         ];
 
-        for (selected, should_request, why) in cases {
-            let mut state = create_test_state();
-            state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        for (entry_name, entry) in entries {
+            for (selected, starts_inline, why) in cases {
+                let (mut state, dialog_service) =
+                    create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+                state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
 
-            // ルート: [drives:// 見出し, C:\dir]。C:\dir を展開して C:\dir\sub を子に持たせる。
-            let tv = MockTreeView::new(vec![
-                dir_item(DRIVES_ROOT_PATH, "Drives"),
-                dir_item("C:\\dir", "dir"),
-            ]);
-            tv.expand_node(1);
-            let children =
-                TreeViewOperation::set_children(&tv, 1, vec![dir_item("C:\\dir\\sub", "sub")]);
-            let nodes = [0usize, 1, children[0]];
-            TreeViewOperation::select_node(&tv, nodes[*selected]);
-            let observed = tv.inline_rename_at.clone();
-            state.ui.tree_view_state.view = Some(Box::new(tv));
-            for (node, path) in [
-                (0usize, DRIVES_ROOT_PATH),
-                (1, "C:\\dir"),
-                (children[0], "C:\\dir\\sub"),
-            ] {
-                state
-                    .ui
-                    .tree_view_state
-                    .item_map
-                    .insert(node, VirtualPath::Physical(PathBuf::from(path)));
+                // ルート: [pinned:// 見出し（子＝ピン留めの実フォルダー）, C:\dir（子＝C:\dir\sub）]。
+                let tv = MockTreeView::new(vec![
+                    dir_item(PINNED_ROOT_PATH, "Pinned"),
+                    dir_item("C:\\dir", "dir"),
+                ]);
+                tv.expand_node(0);
+                tv.expand_node(1);
+                let pinned = TreeViewOperation::set_children(
+                    &tv,
+                    0,
+                    vec![dir_item("C:\\Users\\me\\Documents", "Documents")],
+                );
+                let real =
+                    TreeViewOperation::set_children(&tv, 1, vec![dir_item("C:\\dir\\sub", "sub")]);
+                let nodes = [0usize, pinned[0], 1, real[0]];
+                TreeViewOperation::select_node(&tv, nodes[*selected]);
+                let observed = tv.inline_rename_at.clone();
+                state.ui.tree_view_state.view = Some(Box::new(tv));
+                for (node, path) in [
+                    (nodes[0], PINNED_ROOT_PATH),
+                    (nodes[1], "C:\\Users\\me\\Documents"),
+                    (nodes[2], "C:\\dir"),
+                    (nodes[3], "C:\\dir\\sub"),
+                ] {
+                    state
+                        .ui
+                        .tree_view_state
+                        .item_map
+                        .insert(node, VirtualPath::Physical(PathBuf::from(path)));
+                }
+                // ダイアログが呼ばれれば取り出される（＝キューが空になる）。
+                dialog_service.push_rename_result(None);
+
+                entry(&mut state, HWND::default());
+
+                if *entry_name == "F2" {
+                    assert_eq!(
+                        observed.lock().unwrap().is_some(),
+                        *starts_inline,
+                        "{entry_name}: {why}（その場編集の開始要求）"
+                    );
+                }
+                assert_eq!(
+                    dialog_service.rename_results.lock().unwrap().is_empty(),
+                    // 対象ノードは `R` ならダイアログが開く。`F2` はその場編集で完結する。
+                    *starts_inline && *entry_name == "R",
+                    "{entry_name}: {why}（リネームダイアログの呼び出し）"
+                );
             }
-
-            FileOperationController::handle_inline_rename(&mut state, HWND::default());
-
-            assert_eq!(observed.lock().unwrap().is_some(), *should_request, "{why}");
         }
     }
 
