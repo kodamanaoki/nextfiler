@@ -276,7 +276,7 @@ mod tests {
                 false,
                 From::ListView,
                 Outcome::PassThrough,
-                "F5 はグローバル段に無い",
+                "F5（更新）もグローバル段には無く、束縛テーブル側（per-control ハンドラ）の担当",
             ),
         ];
 

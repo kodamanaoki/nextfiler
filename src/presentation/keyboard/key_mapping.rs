@@ -1,10 +1,16 @@
 use super::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
     VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 
 /// ナビゲーションキーかどうかを判定
+///
+/// ここに載せたキーは [`ListViewKeyHandler`] が無条件で `false` を返し、リストの既定動作へ
+/// 素通しする。**束縛テーブルより先に効く**ため、コマンドを持つキーを載せてはいけない
+/// （かつて `F5` がここにあり、更新コマンドが無反応になっていた・#1044）。
+///
+/// [`ListViewKeyHandler`]: super::handlers::list_view::ListViewKeyHandler
 pub fn is_navigation_key(vkey: u16) -> bool {
     vkey == VK_UP.0
         || vkey == VK_DOWN.0
@@ -16,7 +22,6 @@ pub fn is_navigation_key(vkey: u16) -> bool {
         || vkey == VK_CONTROL.0
         || vkey == VK_MENU.0
         || vkey == VK_TAB.0
-        || vkey == VK_F5.0
         || vkey == VK_RETURN.0
         || vkey == VK_BACK.0
 }
@@ -97,6 +102,16 @@ mod tests {
         assert!(is_navigation_key(VK_DOWN.0));
         assert!(is_navigation_key(VK_RETURN.0));
         assert!(!is_navigation_key(KEY_A));
+    }
+
+    /// `F5` は更新コマンドの実束縛（#1044）。素通し集合に戻すと束縛より先に効いて
+    /// 更新が無反応になるため、ここで固定する。
+    #[test]
+    fn test_f5_is_not_a_navigation_key() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
+        assert!(!is_navigation_key(VK_F5.0));
+        assert!(should_handle_in_list_view(VK_F5.0, false, false, false));
+        assert!(should_handle_in_tree_view(VK_F5.0, false, false, false));
     }
 
     #[test]

@@ -70,8 +70,8 @@ mod tests {
     };
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F6, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-        VK_SPACE, VK_UP,
+        VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F5, VK_F6, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_RIGHT, VK_SPACE, VK_UP,
     };
 
     /// ツリーにフォーカスがある状態でキー 1 打を通す。
@@ -161,6 +161,13 @@ mod tests {
                 false,
                 Outcome::Forward(VK_SPACE.0),
                 "Space も横取りは共通",
+            ),
+            (
+                VK_F5.0,
+                false,
+                false,
+                Outcome::Forward(VK_F5.0),
+                "F5 = 最新の情報に更新（フォーカス非依存, #1044）",
             ),
             (
                 VK_ESCAPE.0,

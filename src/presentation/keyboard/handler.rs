@@ -160,7 +160,7 @@ mod tests {
     use crate::presentation::components::menu;
     use crate::presentation::keyboard::constants::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_DELETE, VK_F2, VK_F6, VK_INSERT, VK_SPACE,
+        VK_DELETE, VK_F2, VK_F5, VK_F6, VK_INSERT, VK_SPACE,
     };
 
     /// フォーカス位置 ＋ 修飾から、束縛テーブルが解決する Command ID までを一続きで引く（#895）。
@@ -368,6 +368,23 @@ mod tests {
                 true,
                 Some(menu::IDM_EDIT_RENAME_INLINE),
                 "ツリーフォーカスでも同じコマンド（開始できずダイアログへ落ちるのは実行側の判断）",
+            ),
+            // --- 更新（#1044）---
+            (
+                VK_F5.0,
+                false,
+                false,
+                false,
+                Some(menu::IDM_VIEW_REFRESH),
+                "F5 は最新の情報に更新（アクティブペインの再列挙）",
+            ),
+            (
+                VK_F5.0,
+                false,
+                false,
+                true,
+                Some(menu::IDM_VIEW_REFRESH),
+                "ツリーフォーカスでも同じコマンド（対象はアクティブペイン）",
             ),
             // --- 未割当 ---
             (
