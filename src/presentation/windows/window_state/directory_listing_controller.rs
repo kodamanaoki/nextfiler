@@ -952,9 +952,13 @@ impl SelectionStrategy {
     }
 }
 
-/// `index` を `[0, len - 1]` へ収める。`len == 0` は呼び出し前に弾かれている。
+/// `index` を `[0, len - 1]` へ収める。`len == 0` は 0 を返す。
+///
+/// 上限を `len as i32 - 1` と素直に書くと `len == 0` で `clamp(0, -1)` になり **panic する**
+/// （`min > max`）。呼び出し元の [`SelectionStrategy::determine_index`] は空一覧を先に弾いて
+/// いるので現状は到達しないが、上限計算をここで飽和させて前提に依存しないようにする。
 fn clamp_index(index: i32, len: usize) -> i32 {
-    index.clamp(0, len as i32 - 1)
+    index.clamp(0, len.saturating_sub(1) as i32)
 }
 
 #[cfg(test)]
