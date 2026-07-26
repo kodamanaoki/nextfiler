@@ -112,17 +112,16 @@ pub(super) fn content_row_count(model: &dyn ItemModel) -> usize {
     count.saturating_sub(has_parent as usize)
 }
 
-/// 種別に対応する Fluent グリフ（Segoe Fluent Icons / Segoe MDL2 Assets 共通のコードポイント）。
+/// 種別に対応する Fluent グリフ。コードポイントは [`glyph_icon::glyph`] を単一の真実源とする。
 fn glyph_for(visual: PlaceholderVisual) -> u16 {
+    use glyph_icon::glyph;
     match visual {
-        // Sync: 進行中を表す循環矢印。アニメーションはしない（静止画で十分な短時間の表示）。
-        PlaceholderVisual::Loading => 0xE895,
-        // FolderOpen: 中身の無いフォルダー。
-        PlaceholderVisual::EmptyFolder => 0xE838,
-        // Search: 検索・絞り込みの結果が無い。
-        PlaceholderVisual::NoSearchResults | PlaceholderVisual::NoFilterMatch => 0xE721,
-        // Error: 列挙失敗。
-        PlaceholderVisual::Error => 0xE783,
+        // 循環矢印。アニメーションはしない（静止画で十分な短時間の表示）。
+        PlaceholderVisual::Loading => glyph::SYNC,
+        PlaceholderVisual::EmptyFolder => glyph::FOLDER,
+        // 検索・絞り込みのどちらも「探したが無い」なので同じ虫めがね。
+        PlaceholderVisual::NoSearchResults | PlaceholderVisual::NoFilterMatch => glyph::SEARCH,
+        PlaceholderVisual::Error => glyph::ERROR,
     }
 }
 

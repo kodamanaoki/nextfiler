@@ -65,6 +65,14 @@ pub mod glyph {
     pub const FAVORITE_FOLDER: u16 = 0xE734;
     /// 元に戻す/復元（`Undo`）。ごみ箱からの「元に戻す」（#678）。
     pub const RESTORE: u16 = 0xE7A7;
+    /// 進行中（`Sync`＝循環矢印）。ビュー内プレースホルダーの「読み込み中」（#897）。
+    pub const SYNC: u16 = 0xE895;
+    /// フォルダー（`FolderFill`）。ビュー内プレースホルダーの「空フォルダー」（#897）。
+    pub const FOLDER: u16 = 0xE838;
+    /// 検索（`Search`＝虫めがね）。ビュー内プレースホルダーの「該当なし」（#897）。
+    pub const SEARCH: u16 = 0xE721;
+    /// エラー（`StatusErrorFull` 相当の丸に「!」）。ビュー内プレースホルダーの列挙失敗（#897）。
+    pub const ERROR: u16 = 0xE783;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
