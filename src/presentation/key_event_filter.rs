@@ -140,6 +140,24 @@ impl KeyEventFilter {
         ActiveControl::Unknown
     }
 
+    /// フォーカスがインラインリネーム（#899）の EDIT にあるか。
+    ///
+    /// EDIT はリストビューの子として重ねられており、リストビューが子ウィンドウを持つのは
+    /// この編集中だけ。したがって「フォーカスの親がいずれかのリストビュー」＝編集中と判定できる。
+    fn is_inline_rename_edit(&self, state: &WindowState, focus_hwnd: HWND) -> bool {
+        let parent = self.provider.get_parent(focus_hwnd);
+        if parent.is_invalid() {
+            return false;
+        }
+        state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .filter_map(|pane| pane.active_tab().list_view.as_ref())
+            .any(|lv| lv.get_handle() == parent)
+    }
+
     /// WM_KEYDOWN メッセージを処理
     /// 戻り値: true = メッセージを消費 (continue)、false = 通常処理 (Dispatch)
     /// # Safety
@@ -217,6 +235,14 @@ impl KeyEventFilter {
                 send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
                 return true;
             }
+            return false;
+        }
+
+        // インラインリネーム（#899）中は一切横取りしない。重ねた EDIT はリストビューの子
+        // ウィンドウで、`determine_active_control` はどれにも当たらず素通しになるが、その手前の
+        // グローバルハンドラが `Shift+Q` / `F11` / `Tab` を奪ってしまう（`Q` を打つとクラウド管理
+        // ダイアログが開く）。編集中はここで打ち切り、EDIT の既定処理へ全部渡す。
+        if self.is_inline_rename_edit(state, focus_hwnd) {
             return false;
         }
 
@@ -350,6 +376,56 @@ mod tests {
         assert!(result); // Ctrl+F should be consumed
 
         assert_eq!(provider.take_sent(), vec![Sent::KeyEvent(VK_F.0)]);
+    }
+
+    /// インラインリネーム（#899）中は、グローバルショートカットも含めて一切横取りしない。
+    ///
+    /// 重ねた EDIT はリストビューの子なので、素通しにしないと `Q`（`Shift+Q` = クラウド管理）や
+    /// `Tab` を打っただけでコマンドが走ってしまう。編集していないとき（フォーカスがリストビュー
+    /// 自身）は従来どおり横取りされることも同じ表で押さえる。
+    #[test]
+    fn inline_rename_edit_passes_every_key_through() {
+        let main_hwnd = test_hwnd(1);
+        let lv_hwnd = test_hwnd(2);
+        let edit_hwnd = test_hwnd(3);
+
+        let mut state = create_test_state();
+        let mut mock_lv = MockListView::new();
+        mock_lv.handle = lv_hwnd;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
+        let state_box = Box::new(state);
+
+        // (フォーカス先, 期待する消費, 説明)
+        let cases: &[(HWND, bool, &str)] = &[
+            (
+                edit_hwnd,
+                false,
+                "編集中の EDIT 上では Shift+Q を横取りしない",
+            ),
+            (lv_hwnd, true, "編集していなければ従来どおりクラウド管理へ"),
+        ];
+        for (focus, expected, why) in cases {
+            let provider = RecordingProvider::new();
+            provider.set_focus(*focus);
+            provider.set_parent(lv_hwnd, main_hwnd);
+            provider.set_parent(edit_hwnd, lv_hwnd);
+            provider.press_shift();
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+
+            let consumed = unsafe {
+                filter.process_keydown(&key_msg(
+                    *focus,
+                    crate::presentation::keyboard::constants::KEY_Q,
+                ))
+            };
+            assert_eq!(consumed, *expected, "{why}");
+            let _ = provider.take_sent();
+        }
     }
 
     /// `WM_SYSKEYDOWN` の `MSG`。`lParam` に Alt 押下（`KF_ALTDOWN`）を立てる。

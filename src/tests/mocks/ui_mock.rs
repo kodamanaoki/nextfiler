@@ -32,6 +32,8 @@ pub struct MockListView {
     /// `set_placeholder` で設定されたビュー内プレースホルダーの状態（#897）。実ビューと同じく
     /// 「最後に設定された値」を保持し、列挙のライフサイクルに沿って遷移したかを検証できる。
     pub placeholder: Arc<Mutex<ViewPlaceholder>>,
+    /// `begin_inline_rename` が要求された表示 index（#899）。未要求は `None`。
+    pub inline_rename_at: Arc<Mutex<Option<usize>>>,
 }
 
 impl MockListView {
@@ -47,6 +49,7 @@ impl MockListView {
             checked_indices: Arc::new(Mutex::new(Vec::new())),
             visible: Arc::new(Mutex::new(true)),
             placeholder: Arc::new(Mutex::new(ViewPlaceholder::None)),
+            inline_rename_at: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -127,6 +130,16 @@ impl ListViewOperation for MockListView {
         for item in self.unfiltered_items.lock().unwrap().iter() {
             f(item);
         }
+    }
+    /// インラインリネーム（#899）の開始要求を記録し、開始できたことにする。呼ばれたか / どの
+    /// 行かを `inline_rename_at` で検証できる（`..` では**そもそも呼ばれない**ことも見たい）。
+    fn begin_inline_rename(&self, index: usize) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("begin_inline_rename({index})"));
+        *self.inline_rename_at.lock().unwrap() = Some(index);
+        true
     }
     fn set_placeholder(&self, placeholder: ViewPlaceholder) {
         self.calls

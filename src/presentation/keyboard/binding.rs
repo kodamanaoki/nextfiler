@@ -185,10 +185,14 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_C), Scope::Any, menu::IDM_EDIT_COPY),
     b(Chord::plain(KEY_M), Scope::Any, menu::IDM_EDIT_MOVE),
     b(Chord::plain(KEY_R), Scope::Any, menu::IDM_EDIT_RENAME),
-    // `F2` は Windows 標準の名前変更キー。`R` と同じコマンドへ束縛し、選択が複数なら
-    // 一括リネームダイアログへ分岐する（#935）。将来のインラインリネーム（#899）も
-    // この分岐の単一選択側に載る。
-    b(Chord::plain(VK_F2.0), Scope::Any, menu::IDM_EDIT_RENAME),
+    // `F2` は Windows 標準の名前変更キー。Explorer と同じく**その場編集**（#899）へ束縛する。
+    // `R`・メニューのダイアログ経路は併存で、インラインを開始できないとき（ツリー・複数選択・
+    // `..`）は `IDM_EDIT_RENAME` と同じ動作へフォールバックする。
+    b(
+        Chord::plain(VK_F2.0),
+        Scope::Any,
+        menu::IDM_EDIT_RENAME_INLINE,
+    ),
     b(
         Chord::plain(KEY_Q),
         Scope::Any,
@@ -309,6 +313,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     c("copy", Scope::Any, menu::IDM_EDIT_COPY),
     c("move", Scope::Any, menu::IDM_EDIT_MOVE),
     c("rename", Scope::Any, menu::IDM_EDIT_RENAME),
+    c("rename_inline", Scope::Any, menu::IDM_EDIT_RENAME_INLINE),
     c(
         "toggle_registered_folder",
         Scope::Any,

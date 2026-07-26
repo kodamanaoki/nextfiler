@@ -11,7 +11,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS,
-    ILVN_HEADER_CLICK, ILVN_ITEM_ACTIVATED, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
+    ILVN_HEADER_CLICK, ILVN_ITEM_ACTIVATED, ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
     ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
@@ -101,8 +101,29 @@ pub unsafe fn handle(
             handle_column_resized(state, pane_index);
             Some(LRESULT(0))
         }
+        ILVN_RENAME_COMMIT => {
+            handle_rename_commit(state, window, pane_index);
+            Some(LRESULT(0))
+        }
         _ => None,
     }
+}
+
+/// インラインリネーム（#899）の確定（`ILVN_RENAME_COMMIT`）。通知元ペインのビューから
+/// `(表示 index, 新しい名前)` を引き取り、ダイアログ経路と同じ改名ジョブ投入（Undo 登録込み）
+/// へ流す。
+fn handle_rename_commit(state: &mut WindowState, window: HWND, pane_index: usize) {
+    let Some((index, new_name)) = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .and_then(|lv| lv.take_pending_rename())
+    else {
+        return;
+    };
+    crate::presentation::windows::window_state::FileOperationController::commit_inline_rename(
+        state, window, pane_index, index, new_name,
+    );
 }
 
 /// 列ヘッダードラッグでの列幅変更確定（`ILVN_COLUMN_RESIZED`、#834）。通知元ペインのビューから

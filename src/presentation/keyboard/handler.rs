@@ -159,7 +159,9 @@ mod tests {
     use super::*;
     use crate::presentation::components::menu;
     use crate::presentation::keyboard::constants::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_F6, VK_INSERT, VK_SPACE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_DELETE, VK_F2, VK_F6, VK_INSERT, VK_SPACE,
+    };
 
     /// フォーカス位置 ＋ 修飾から、束縛テーブルが解決する Command ID までを一続きで引く（#895）。
     /// `dispatch` の 3 段目（`WM_COMMAND` へ載せる直前）と同じ経路。
@@ -341,6 +343,31 @@ mod tests {
                 true,
                 None,
                 "ツリーの Space は未束縛",
+            ),
+            // --- リネームは入口が 2 つ（#899）---
+            (
+                VK_F2.0,
+                false,
+                false,
+                false,
+                Some(menu::IDM_EDIT_RENAME_INLINE),
+                "F2 はその場編集（Explorer 準拠）",
+            ),
+            (
+                KEY_R,
+                false,
+                false,
+                false,
+                Some(menu::IDM_EDIT_RENAME),
+                "R は従来のダイアログ（併存）",
+            ),
+            (
+                VK_F2.0,
+                false,
+                false,
+                true,
+                Some(menu::IDM_EDIT_RENAME_INLINE),
+                "ツリーフォーカスでも同じコマンド（開始できずダイアログへ落ちるのは実行側の判断）",
             ),
             // --- 未割当 ---
             (

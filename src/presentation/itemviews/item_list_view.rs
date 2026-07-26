@@ -66,14 +66,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
     SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW, SetCursor,
     SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
-    WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER,
-    WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
+    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_TIMER, WM_USER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
 mod dnd;
+mod inline_edit;
 mod input;
 mod node_ops;
 mod placeholder;
@@ -217,6 +219,11 @@ pub const ILVN_HEADER_CLICK: u32 = 0x1B0A;
 /// フォルダーの `ViewProperties.columns.widths`（#478 経路）へ保存する。
 pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 
+/// インラインリネーム（#899）が確定した。親は通知元ビューから
+/// [`ItemListView::take_pending_rename`] で `(表示 index, 新しい名前)` を引き取り、既存の
+/// 改名ジョブ経路（Undo 登録込み）へ流す。無変更・空入力・`Esc` では送らない。
+pub const ILVN_RENAME_COMMIT: u32 = 0x1B0D;
+
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
 // ソースビューがマウスキャプチャ中に、カーソル直下の対象ビューへ送る。同一ウィンドウクラスの
@@ -226,6 +233,11 @@ pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 const ILVM_DRAG_OVER: u32 = WM_USER + 0x100;
 /// ドラッグがビューから外れた / 終了した。対象はハイライトを消去する。
 const ILVM_DRAG_LEAVE: u32 = WM_USER + 0x101;
+
+/// インラインリネーム（#899）の終了要求。重ねた EDIT のサブクラスが `Enter` / `Esc` /
+/// フォーカス喪失で**自ビューへポスト**する（`wparam != 0` で確定、0 で取消）。EDIT を自身の
+/// メッセージハンドラ内で破棄しないための緩衝。
+const ILVM_INLINE_FINISH: u32 = WM_USER + 0x102;
 
 /// 内部 D&D（#587）のドロップ先ハイライト状態。ドラッグがこのビュー上にあるとき設定される。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -535,6 +547,8 @@ struct ViewState {
     /// 行が 1 件も無いときだけ [`placeholder::draw`] が中央へ描く。フィルタ 0 件はここではなく
     /// モデルの `is_filtered()` から導出する。
     placeholder: ViewPlaceholder,
+    /// インラインリネーム（#899）の進行状態。定義は [`inline_edit::InlineEdit`]。
+    inline: inline_edit::InlineEdit,
 }
 
 /// ヘッダー境界ドラッグ中の列リサイズ状態（#834）。すべて device px。
@@ -888,11 +902,19 @@ impl ItemListView {
             selection_summary_cache: None,
             columns: ColumnState::default(),
             placeholder: ViewPlaceholder::default(),
+            inline: inline_edit::InlineEdit::default(),
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
         // ペイン境界が背景と同化しないようにするため）。
-        let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_CLIPSIBLINGS.0 | WS_BORDER.0;
+        // WS_CLIPCHILDREN はインラインリネーム（#899）の EDIT を守るため。無いと自前描画の
+        // `BitBlt` が子の上を塗り潰し、EDIT が再描画されるまで消えて見える。
+        let style = WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_VSCROLL.0
+            | WS_CLIPSIBLINGS.0
+            | WS_CLIPCHILDREN.0
+            | WS_BORDER.0;
         let handle = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -937,6 +959,8 @@ impl ItemListView {
     ///
     /// 新規一覧の表示としてスクロール位置は先頭へ戻す。
     pub fn set_model(&self, model: Box<dyn ItemModel>) {
+        // 一覧が入れ替わると編集中の表示 index は別項目を指す。編集は破棄する（#899）。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -1013,6 +1037,18 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// インラインリネーム（#899）を表示順 `index` の行で開始する。開始できたら `true`。
+    /// ツリーモード・範囲外・`..` では `false` を返し、呼び出し側はダイアログへフォールバックする。
+    pub fn begin_inline_rename(&self, index: usize) -> bool {
+        inline_edit::begin(self.handle, index)
+    }
+
+    /// インラインリネームが確定した `(表示 index, 新しい名前)` を取り出す（取り出すとクリア）。
+    pub fn take_pending_rename(&self) -> Option<(usize, String)> {
+        let state = unsafe { state_mut(self.handle) }?;
+        inline_edit::take_pending(state)
+    }
+
     /// 親レイアウトに合わせて位置・サイズを変更する。
     pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
@@ -1022,6 +1058,8 @@ impl ItemListView {
 
     /// テーマ（DPI・ダーク/ライト・フォント・言語）を再適用する。
     pub fn apply_theme(&self, theme: &Theme) {
+        // 編集中の EDIT は現在のフォント・配色を握っている。作り直す前に畳む（#899）。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -1085,6 +1123,8 @@ impl ItemListView {
     /// モード間で異なり px 位置の保存が無意味なため）。列定義・セル寸法を作り直し再描画する。
     /// 生成ゲート（`thumbnails_enabled`）の ON/OFF と再投入は呼び出し側（PaneController）が行う。
     pub fn set_view_mode(&self, mode: ViewMode) {
+        // 名前セルの幾何がモードで変わるため、編集中なら畳む（#899）。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -1389,6 +1429,26 @@ unsafe extern "system" fn dispatch(
                 }
                 LRESULT(0)
             }
+            // インラインリネーム（#899）の EDIT 背景・文字色。EDIT は自前描画しないため、
+            // ダーク/ライトの追随はこのブラシと文字色で行う。
+            WM_CTLCOLOREDIT => {
+                let colors = state_mut(hwnd)
+                    .and_then(|s| inline_edit::brush(s).map(|b| (b, s.palette.text, s.palette.bg)));
+                match colors {
+                    Some((brush, text, bg)) => {
+                        let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                        SetTextColor(hdc, text);
+                        windows::Win32::Graphics::Gdi::SetBkColor(hdc, bg);
+                        LRESULT(brush.0 as isize)
+                    }
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+            // インラインリネームの終了要求（EDIT のサブクラスがポストする）。
+            ILVM_INLINE_FINISH => {
+                inline_edit::finish(hwnd, wparam.0 != 0);
+                LRESULT(0)
+            }
             WM_SIZE => {
                 if let Some(state) = state_mut(hwnd) {
                     let width = (lparam.0 & 0xFFFF) as i32;
@@ -1402,6 +1462,8 @@ unsafe extern "system" fn dispatch(
                     sync_grid_layout(state);
                     update_scrollbar(hwnd, state);
                 }
+                // 編集中のインラインリネーム（#899）を新しい行位置へ追従させる。
+                inline_edit::reposition(hwnd);
                 // リサイズで可視範囲が変わる。スクロールではないので scrolling は触らない。
                 notify_viewport_changed(hwnd);
                 LRESULT(0)
@@ -1410,6 +1472,7 @@ unsafe extern "system" fn dispatch(
                 if let Some(state) = state_mut(hwnd) {
                     handle_vscroll(hwnd, state, (wparam.0 & 0xFFFF) as u32);
                 }
+                inline_edit::reposition(hwnd);
                 on_scroll_activity(hwnd);
                 LRESULT(0)
             }
@@ -1428,6 +1491,7 @@ unsafe extern "system" fn dispatch(
                     state.layouter.set_scroll_offset(new_offset);
                     sync_scroll_pos(hwnd, state);
                 }
+                inline_edit::reposition(hwnd);
                 on_scroll_activity(hwnd);
                 LRESULT(0)
             }
@@ -1632,6 +1696,12 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_SETFOCUS => {
+                // インラインリネーム（#899）中にアプリが非アクティブ化され、復帰でフォーカスが
+                // 一覧へ戻された場合は EDIT へ引き渡す（そのままだとキー入力が一覧のコマンドとして
+                // 食われる）。委譲したらここで終わり。
+                if inline_edit::refocus_if_parked(hwnd) {
+                    return LRESULT(0);
+                }
                 // ネイティブ ListView の NM_SETFOCUS 相当。親がアクティブペイン切替に使う。
                 // 即時フィルタ中（#642）で可視のフォーカス行が無ければ先頭可視行を選ぶ
                 // （フィルタ前のフォーカス行が隠れているケースの起点作り）。
@@ -1767,8 +1837,13 @@ unsafe extern "system" fn dispatch(
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    let state = Box::from_raw(ptr);
+                    let mut state = Box::from_raw(ptr);
                     let _ = DeleteObject(state.font.into());
+                    // 編集中に破棄された場合の EDIT 背景ブラシ（#899）。子ウィンドウ自体は
+                    // 親の破棄で消えるが、GDI ブラシは明示解放しないとリークする。
+                    if let Some(brush) = inline_edit::take_brush(&mut state) {
+                        let _ = DeleteObject(brush.into());
+                    }
                     // image_list（システム共有）は破棄しない。自前生成の custom_image_list のみ破棄する。
                     if let Some(list) = state.custom_image_list {
                         let _ = ImageList_Destroy(Some(list));

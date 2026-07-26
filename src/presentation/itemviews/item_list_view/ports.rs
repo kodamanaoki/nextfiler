@@ -141,6 +141,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         self.take_pending_sort()
     }
+    fn begin_inline_rename(&self, index: usize) -> bool {
+        self.begin_inline_rename(index)
+    }
+    fn take_pending_rename(&self) -> Option<(usize, String)> {
+        self.take_pending_rename()
+    }
     fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
         self.apply_saved_column_widths(widths);
     }
