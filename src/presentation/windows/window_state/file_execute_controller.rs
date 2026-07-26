@@ -74,9 +74,21 @@ impl FileExecuteController {
             Some(uri) => {
                 crate::infrastructure::external_open::open_uri(&uri, Some(window.0 as isize))
             }
-            None => web_fs.browser_url(path).and_then(|url| {
-                crate::infrastructure::external_open::open_uri(&url, Some(window.0 as isize))
-            }),
+            None => match web_fs.browser_url(path) {
+                Ok(url) => {
+                    crate::infrastructure::external_open::open_uri(&url, Some(window.0 as isize))
+                }
+                // URL を解決できない理由は provider 固有エラー（`GoogleDriveError` 等）で
+                // 返ってくるが、それらは `Blocking` 扱いなのでモーダルダイアログになる。
+                // ユーザーにとっては「開く先が無い」以上の意味を持たないため、能力を
+                // 持たない FS と同じ `ExternalOpenUnavailable`（Recoverable ＝トースト）へ
+                // 正規化し、原因はログに残す。`open_uri()` 自体の失敗
+                // （`ExternalOpenFailed` ＝対象アプリ未インストール等）とは区別を保つ。
+                Err(error) => {
+                    log::warn!("browser_url failed for {}: {error}", path.display());
+                    Err(AppError::ExternalOpenUnavailable)
+                }
+            },
         };
 
         if let Err(error) = result {
@@ -300,6 +312,40 @@ mod tests {
             dialog.error_calls.lock().unwrap().len(),
             1,
             "開く先が無いことを通知するべき"
+        );
+    }
+
+    /// URL 解決の失敗は、能力を持たない FS と**同じ**「開く先が無い」通知にする（#858）。
+    ///
+    /// provider 固有エラー（`GoogleDriveError` 等）のまま通知すると `severity()` が
+    /// `Blocking` になり、URL を引けなかっただけでモーダルダイアログが出てしまう
+    /// （受け入れ条件は「トーストが出る」）。生のエラー文言を見せないことも併せて押さえる。
+    #[test]
+    fn open_file_item_normalizes_url_resolution_failure() {
+        // URL 未登録の web_openable FS ＝ browser_url() が provider エラーで失敗する状況。
+        let resolving_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let (mut state, resolving_dialog) =
+            create_test_state_observing_dialogs(resolving_fs.clone());
+        let path = PathBuf::from("gdrive://abc123");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "a.pdf", null_window());
+
+        // 能力そのものが無い場合（＝確実に ExternalOpenUnavailable）の文言。
+        let no_capability_fs = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, no_capability_dialog) =
+            create_test_state_observing_dialogs(no_capability_fs);
+        FileExecuteController::open_file_item(&mut state, 0, &path, "a.pdf", null_window());
+
+        let resolving = resolving_dialog.error_calls.lock().unwrap();
+        let no_capability = no_capability_dialog.error_calls.lock().unwrap();
+        assert_eq!(resolving.len(), 1, "URL 解決失敗は通知するべき");
+        assert_eq!(
+            resolving[0].1, no_capability[0].1,
+            "URL を解決できない場合も『開く先が無い』と同じ通知にするべき"
+        );
+        assert!(
+            !resolving[0].1.contains("gdrive://abc123"),
+            "provider 固有エラーの生文言を見せるべきではない: {}",
+            resolving[0].1
         );
     }
 }
