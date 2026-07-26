@@ -183,6 +183,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 | （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す |
 | I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
 | ポリシー hook | `progress_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する |
+| 外部オープン | `browser_url(fs, path)` | 実行（Enter / ダブルクリック）でブラウザへ渡す URL（#858）。既定は「開く先が無い」。3 provider とも実装するが、デスクトップ Office 用の直リンクは持たないため実行は必ずブラウザ経路へ落ちる |
 
 ### 3 provider の固有点
 
@@ -236,6 +237,7 @@ OneDrive / SharePoint の差分を最小フックに切り出す。
 |------|------|
 | 関連型・定数 | `type Ctx`（パス解決済みコンテキスト）/ `const SERVICE_NAME` |
 | フック | `make_error` / `should_refresh_on_unauthorized` / `is_sharing_url` / `resolve_context` / `item_path` / `content_root` / `build_result_path` / `dest_parent_reference` / `list_sharing_url` |
+| 外部オープン（#858） | `document_url(fs, path)` / `browser_url(fs, path)` — 既定はどちらも項目パスそのもの（SharePoint / OneDrive for Business はこれで足りる）。個人用 OneDrive だけが両方を override する |
 
 ### 2 provider の固有点と定義場所
 
@@ -244,7 +246,7 @@ Graph 双子は provider を**メインファイル内に直接実装**してお
 
 | provider | 定義場所 | 固有点 |
 |----------|---------|--------|
-| `OneDriveProvider` | `onedrive_filesystem.rs`（本体内 `impl GraphProvider`） | `/me/drive` ルート・3 系統のパス分解（Personal / Business / ポータル URL）・`1drv.ms` 共有リンク・`items/{id}` 正規化。`should_refresh_on_unauthorized` = `false`。種別（Personal/Business）を保持。 |
+| `OneDriveProvider` | `onedrive_filesystem.rs`（本体内 `impl GraphProvider`） | `/me/drive` ルート・3 系統のパス分解（Personal / Business / ポータル URL）・`1drv.ms` 共有リンク・`items/{id}` 正規化。`should_refresh_on_unauthorized` = `false`。種別（Personal/Business）を保持。個人用は外部オープン URL を override し、CID（`GET /me/drive` から解決してキャッシュ）で `d.docs.live.net` の直リンクを組む（#858）。 |
 | `SharePointProvider` | `sharepoint_filesystem.rs`（本体内 `impl GraphProvider`）＋ `sharepoint_filesystem/sharing.rs`（パス解析・drive 解決・共有リンク） | 全操作前に **site → drive の解決**（追加状態＋非同期 I/O）を要し `resolve_context` に吸収。`drive_id_cache` を **provider 内状態**として保持。`/drives/{drive_id}` ルート・parentReference の `{driveId, id}`・ドライブ跨ぎ copy/move 禁止。`should_refresh_on_unauthorized` = `true`。 |
 
 型エイリアスは簡易REST と同様:

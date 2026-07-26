@@ -7,12 +7,15 @@
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
+use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
-use crate::infrastructure::graph_filesystem::{GraphFileSystem, GraphProvider};
+use crate::infrastructure::graph_filesystem::{
+    GraphFileSystem, GraphProvider, item_path_as_url, item_url,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 #[cfg(test)]
@@ -31,6 +34,18 @@ pub enum OneDriveType {
 /// OneDrive の [`GraphProvider`]。種別を保持する。
 pub struct OneDriveProvider {
     pub drive_type: OneDriveType,
+    /// 個人用 OneDrive の CID（`d.docs.live.net` の直リンクに要る、#858）。
+    /// ログイン中は不変なので初回解決時にキャッシュする。Business では使わない。
+    cid: RwLock<Option<String>>,
+}
+
+impl OneDriveProvider {
+    pub fn new(drive_type: OneDriveType) -> Self {
+        Self {
+            drive_type,
+            cid: RwLock::new(None),
+        }
+    }
 }
 
 /// OneDrive のパス解決コンテキスト。`parse_onedrive_path` の結果に相当し、
@@ -150,7 +165,7 @@ impl GraphFileSystem<OneDriveProvider> {
         auth_service: Arc<crate::application::auth_service::AuthService>,
         drive_type: OneDriveType,
     ) -> Self {
-        GraphFileSystem::with_provider(auth_service, OneDriveProvider { drive_type })
+        GraphFileSystem::with_provider(auth_service, OneDriveProvider::new(drive_type))
     }
 
     /// OneDrive URL を `(url_prefix, item_path)` に分解する。
@@ -396,6 +411,118 @@ impl GraphFileSystem<OneDriveProvider> {
     }
 }
 
+// ─── 個人用 OneDrive の外部オープン URL（#858）───────────────────────────
+
+/// 個人用 OneDrive の Office 直リンクのホスト。ここに `/{CID}/{item_path}` を続けたものが
+/// Excel の「ファイル > 情報 > パスのコピー」が返す URL と**バイト単位で一致**する
+/// （項目パスのパーセントエンコードが `build_graph_url` と同じ規則のため）。
+const PERSONAL_DOCS_HOST: &str = "https://d.docs.live.net";
+
+/// CID として解釈できる文字列なら小文字化して返す。
+///
+/// Graph の `/me/drive` が返す個人用ドライブ ID は CID そのもの。アイテム ID 由来だと
+/// `155619F8C0A76AC3!123` のように大文字＋サフィックス付きになりうるため、`!` 以降を
+/// 落として実機で確定した小文字形へ揃える。
+///
+/// CID は 64bit 値の 16 進表記なので長さで Business のドライブ ID（`b!Ci8…`）と切り分ける。
+/// `!` で切るだけだと Business の `b!…` が「1 桁の 16 進」として通ってしまう。
+fn normalize_cid(raw: &str) -> Option<String> {
+    const CID_HEX_LEN: std::ops::RangeInclusive<usize> = 8..=16;
+
+    let candidate = raw.split('!').next().unwrap_or(raw);
+    if CID_HEX_LEN.contains(&candidate.len()) && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(candidate.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// `https://onedrive.live.com/?cid=155619f8c0a76ac3` 形式の URL から CID を取り出す。
+fn cid_from_web_url(web_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(web_url).ok()?;
+    let raw = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "cid")
+        .map(|(_, value)| value.into_owned())?;
+    normalize_cid(&raw)
+}
+
+impl OneDriveProvider {
+    /// 個人用ドライブの CID を解決する（初回のみ API、以降はキャッシュ）。
+    ///
+    /// `GET /me/drive` の `id` を第一候補とし、CID として解釈できなければ同じ応答の
+    /// `webUrl` の `cid=` クエリへフォールバックする。1 回の往復で両方を試せる。
+    fn resolve_cid(&self, fs: &GraphFileSystem<Self>) -> Result<String, AppError> {
+        if let Ok(cached) = self.cid.read()
+            && let Some(cid) = cached.as_ref()
+        {
+            return Ok(cid.clone());
+        }
+
+        let cid = block_on_async(fetch_personal_cid(fs))??;
+        if let Ok(mut slot) = self.cid.write() {
+            *slot = Some(cid.clone());
+        }
+        Ok(cid)
+    }
+}
+
+/// `GET /me/drive` から個人用ドライブの CID を取得する。
+async fn fetch_personal_cid(fs: &GraphFileSystem<OneDriveProvider>) -> Result<String, AppError> {
+    let token = fs.get_token()?;
+    let url = format!("{}/me/drive", fs.base_url);
+    let response = fs
+        .client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+    let response =
+        graph_api_utils::check_graph_response(response, "Graph API error", AppError::OneDriveError)
+            .await?;
+    let drive: GraphDriveItem = response
+        .json()
+        .await
+        .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+    normalize_cid(&drive.id)
+        .or_else(|| drive.web_url.as_deref().and_then(cid_from_web_url))
+        .ok_or_else(|| {
+            AppError::OneDriveError(format!(
+                "Could not determine the personal OneDrive CID (drive id: {})",
+                drive.id
+            ))
+        })
+}
+
+/// 項目の Graph `webUrl`（ブラウザ表示用の実 URL）を取得する。
+async fn fetch_item_web_url(
+    fs: &GraphFileSystem<OneDriveProvider>,
+    item_path: &str,
+) -> Result<String, AppError> {
+    let token = fs.get_token()?;
+    let content_root = format!("{}/me/drive", fs.base_url);
+    let url = format!("{}?select=id,webUrl", item_url(&content_root, item_path));
+    let response = fs
+        .client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+    let response =
+        graph_api_utils::check_graph_response(response, "Graph API error", AppError::OneDriveError)
+            .await?;
+    let item: GraphDriveItem = response
+        .json()
+        .await
+        .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+    item.web_url
+        .ok_or_else(|| AppError::OneDriveError(format!("No webUrl for item: {item_path}")))
+}
+
 // ─── GraphProvider 実装 ──────────────────────────────────────────────────
 
 impl GraphProvider for OneDriveProvider {
@@ -416,10 +543,40 @@ impl GraphProvider for OneDriveProvider {
     }
 
     /// Business は `https://{tenant}-my.sharepoint.com/personal/{user}/Documents/{path}` という
-    /// 実在の URL になるため直リンクとして使える。個人用は `https://onedrive.live.com/{path}` が
-    /// 内部 locator でしかない（実 URL は `?cid=…&id=…`）ため `false`（#857）。
-    fn provides_direct_document_url(&self) -> bool {
-        self.drive_type == OneDriveType::Business
+    /// 実在の URL になるため項目パスをそのまま直リンクとして使える（既定のまま）。
+    ///
+    /// 個人用は `https://onedrive.live.com/{path}` が内部 locator でしかない（実 URL は
+    /// `?cid=…&id=…`）ため、CID を解決して `https://d.docs.live.net/{CID}/{item_path}` を
+    /// 組み立てる。パス部の組み立ては項目パスと同じ `build_graph_url` を使う（#858）。
+    fn document_url(&self, fs: &GraphFileSystem<Self>, path: &Path) -> Result<String, AppError> {
+        if self.drive_type == OneDriveType::Business {
+            return item_path_as_url::<Self>(path);
+        }
+
+        let ctx = block_on_async(self.resolve_context(fs, path))??;
+        if ctx.item_path.is_empty() {
+            return Err(AppError::OneDriveError(
+                "The drive root has no document URL".to_string(),
+            ));
+        }
+        let cid = self.resolve_cid(fs)?;
+        Ok(graph_api_utils::build_graph_url(
+            &format!("{PERSONAL_DOCS_HOST}/{cid}"),
+            &ctx.item_path,
+        ))
+    }
+
+    /// Business / SharePoint は項目パスがそのままブラウザで開ける（既定のまま）。
+    ///
+    /// 個人用の項目パスは内部 locator なので、Graph の `webUrl` を取りに行く（#858）。
+    /// `d.docs.live.net` の直リンクはブラウザで開くと認証を求められるため流用できない。
+    fn browser_url(&self, fs: &GraphFileSystem<Self>, path: &Path) -> Result<String, AppError> {
+        if self.drive_type == OneDriveType::Business {
+            return item_path_as_url::<Self>(path);
+        }
+
+        let ctx = block_on_async(self.resolve_context(fs, path))??;
+        block_on_async(fetch_item_web_url(fs, &ctx.item_path))?
     }
 
     // trait は `block_on_async` の Send 制約のため `-> impl Future + Send` で宣言する。

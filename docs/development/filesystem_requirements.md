@@ -93,13 +93,31 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 - `as_writable()` → `Option<&dyn WritableFileSystem>`（変更操作に対応するなら `Some(self)`）
 - `as_compressible()` → 圧縮/展開
 - `as_shell_actionable()` → OS シェルの実行/プロパティ
-- `as_web_openable()` → 外部オープン用 Web URL の提供（#857）
+- `as_web_openable()` → 外部オープン用 Web URL の提供（#857 / #858）
 - `as_watchable()` → 外部変更監視（#693）
 
 `as_shell_actionable()` と `as_web_openable()` は**実行（Enter / ダブルクリック）の受け皿**で、
 `FileExecuteController::open_file_item` がアクティブペインの FS に対して
-シェル能力 → Web URL 能力 の順に評価する。どちらも `None` の FS では実行が無反応になるため、
-OS シェルで直接開けない FS（クラウド）は `as_web_openable()` を実装すること。
+シェル能力 → Web URL 能力 の順に評価する。どちらも `None` の FS では開く先が無いため
+`ExternalOpenUnavailable` をトーストで知らせる（無反応にはしない）。OS シェルで直接開けない
+FS（クラウド）は `as_web_openable()` を実装すること。
+
+`WebOpenableFileSystem` は用途別に 2 メソッドを持つ（#858）。同じ項目でもデスクトップ
+Office に渡すべき URL とブラウザに渡すべき URL が別物になるサービスがあるため:
+
+| メソッド | 必須 | 返すもの |
+| --- | --- | --- |
+| `browser_url(path)` | ✅ | 既定ブラウザで表示するための URL |
+| `document_url(path)` | 既定 `Err` | デスクトップ Office で開くための**ドキュメント直リンク** |
+
+実行時は「Office 対象拡張子かつ `document_url()` が直リンクを返す」ときだけ Office URI
+（`ms-excel:ofe|u|{url}` 等）へ包み、それ以外は `browser_url()` をブラウザへ渡す。直リンクを
+持たないサービス（Google Drive / Dropbox / Box）は `document_url()` を既定の `Err` のままに
+しておけばよい。
+
+拡張子の判定（`office_uri::is_office_document`）は `document_url()` を**呼ぶ前**に行う。
+直リンクの取得に API 往復を要する FS があるため、結果を捨てると分かっている呼び出しで
+UI スレッドを待たせないこと。
 
 ### 3.4 `WritableFileSystem`（`as_writable` で `Some` を返すなら）
 

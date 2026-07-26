@@ -46,6 +46,7 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `BoxError(String)` | エラーメッセージ | Box REST API エラー |
 | `Unsupported` | — | このファイルシステムで未実装の操作 |
 | `ExternalOpenFailed(String)` | URI スキーム | 外部アプリ／ブラウザの起動失敗（Office 未インストール等、#857） |
+| `ExternalOpenUnavailable` | — | 外部オープン先の URL をそもそも用意できない（Web URL を持たない FS、URL 解決失敗、#858） |
 | `SmbConnectionError` | `message: String, win32_code: Option<u32>` | SMB 接続失敗（Win32 エラーコード付き） |
 | `SmbAuthError` | `server: String` | SMB 認証失敗 |
 | `SmbTimeout` | `server: String` | SMB 接続タイムアウト |
@@ -172,7 +173,7 @@ ErrorPresenter::notify(
 | severity | 対象バリアント | 表示経路 | 理由 |
 |----------|--------------|---------|------|
 | `Notice` | `OperationCancelled`, `AuthenticationCancelled` | 情報トースト | ユーザー起因のキャンセル。失敗ではなく操作をブロックしない |
-| `Recoverable` | `AlreadyExists`, `Unsupported`, `ExternalOpenFailed` | エラートースト | 別名再試行や非対応の通知。操作をブロックしない |
+| `Recoverable` | `AlreadyExists`, `Unsupported`, `ExternalOpenFailed`, `ExternalOpenUnavailable` | エラートースト | 別名再試行や非対応の通知。操作をブロックしない |
 | `Blocking` | 上記以外（`Io` / `PermissionDenied` / `PathNotFound` / 認証系 / クラウド・SMB 等） | モーダルダイアログ | 操作が続行不能でユーザーの確認・対応を要する |
 
 トースト自体の実装は

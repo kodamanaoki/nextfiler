@@ -81,6 +81,24 @@ pub fn path_display_to_url(path_display: &str) -> String {
     }
 }
 
+/// ファイルの項目 URL（`…/home/A/B/c.xlsx`）を、Dropbox Web がプレビューを開く形
+/// （`…/home/A/B?preview=c.xlsx`）へ整える（#858）。
+///
+/// Dropbox Web はフォルダーを表示して中の 1 件をプレビューする作りで、`/home/{親}` +
+/// `?preview={ファイル名}` がその deep link。項目 URL の各セグメントは
+/// [`path_display_to_url`] でパーセントエンコード済みなので、クエリ値としてもそのまま使える。
+pub fn file_preview_url(item_url: &str) -> String {
+    // Windows の PathBuf::join が "\" を挿入することがあるため "/" に正規化する。
+    let item_url = item_url.replace('\\', "/");
+    match item_url.rsplit_once('/') {
+        // ルート直下のファイルでは親が `https://www.dropbox.com/home` そのものになる。
+        Some((parent, name)) if !name.is_empty() && parent.starts_with(DROPBOX_HOME_URL) => {
+            format!("{}?preview={}", parent, name)
+        }
+        _ => item_url,
+    }
+}
+
 /// Dropbox Web URL から Dropbox API パスを取得する。
 /// "https://www.dropbox.com/home/Work/Projects" → "/Work/Projects"
 /// "https://www.dropbox.com/home" → ""

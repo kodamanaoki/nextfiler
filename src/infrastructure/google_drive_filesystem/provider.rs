@@ -18,6 +18,9 @@ pub const BASE_URL: &str = "https://www.googleapis.com/drive/v3";
 const FIELDS: &str = "id,name,mimeType,size,modifiedTime";
 /// resolve_virtual_path 用に親フォルダー情報を含めたフィールド。
 const FIELDS_WITH_PARENTS: &str = "id,name,mimeType,size,modifiedTime,parents";
+/// ブラウザで開く URL を取るためのフィールド（#858）。`DriveFile` は `name` / `mimeType` を
+/// 必須で持つため、`webViewLink` だけを要求すると復元に失敗する。
+const FIELDS_WITH_WEB_VIEW_LINK: &str = "id,name,mimeType,webViewLink";
 /// 1 ページあたりの取得件数（Google Drive の上限）。
 const PAGE_SIZE: u64 = 1000;
 
@@ -519,5 +522,23 @@ impl CloudProvider for GoogleDriveProvider {
         VirtualPath::GoogleDrive {
             segments: vec![(parent_id, parent_name), (folder_id, current_name)],
         }
+    }
+
+    /// `files.get` の `webViewLink`（Google が発行するブラウザ用の正式な URL）を返す（#858）。
+    ///
+    /// ID から `https://drive.google.com/open?id={id}` を合成することもできる（クリップボード
+    /// コピーの [`crate::domain::cloud_web_url::google_drive_web_url`] はそうしている）が、
+    /// あちらは API 往復を許さない best-effort。実行経路は 1 往復を許せるので、
+    /// ドキュメント種別ごとの正しいエディター URL を返す `webViewLink` を使う。
+    fn browser_url(&self, fs: &RestCloudFileSystem<Self>, path: &Path) -> Result<String, AppError> {
+        let file_id = extract_file_id(path);
+        let file = block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            fetch_drive_file(&http, &file_id, FIELDS_WITH_WEB_VIEW_LINK).await
+        })??;
+
+        file.web_view_link
+            .ok_or_else(|| AppError::GoogleDriveError(format!("No webViewLink for: {file_id}")))
     }
 }

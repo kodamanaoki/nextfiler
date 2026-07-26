@@ -1,12 +1,14 @@
 use super::models::{
-    DropboxEntry, ListFolderContinueResponse, ListFolderResponse, path_display_to_url,
-    url_to_api_path,
+    DropboxEntry, ListFolderContinueResponse, ListFolderResponse, file_preview_url,
+    path_display_to_url, url_to_api_path,
 };
 use super::{API_BASE_URL, CONTENT_BASE_URL, DropboxProvider, header_safe_json};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
-use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, sort_folders_first};
+use crate::infrastructure::rest_cloud_filesystem::{
+    CloudHttp, CloudProvider, RestCloudFileSystem, sort_folders_first,
+};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -368,5 +370,19 @@ impl CloudProvider for DropboxProvider {
     fn finalize_listing(&self, items: &mut Vec<FileItem>) {
         // フォルダー優先、次に名前順でソート
         sort_folders_first(items);
+    }
+
+    /// Dropbox の項目パスは元々 `https://www.dropbox.com/home/{path}` なので、API 往復なしで
+    /// プレビューを開く形へ整えるだけでよい（#858）。
+    fn browser_url(
+        &self,
+        _fs: &RestCloudFileSystem<Self>,
+        path: &Path,
+    ) -> Result<String, AppError> {
+        let url = path.to_string_lossy();
+        if !url.starts_with("https://") {
+            return Err(AppError::DropboxError(format!("Not a web URL: {url}")));
+        }
+        Ok(file_preview_url(&url))
     }
 }

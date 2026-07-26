@@ -253,6 +253,19 @@ Box は ID だけでは file/folder を判別できず取得エンドポイン�
 | ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`） |
 | タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PUT /files/{id}` `{ "content_modified_at": ... }`（更新日時のみ） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
+| ブラウザ URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。`box://{id}` から合成） |
+| Office 直リンク取得 | `document_url` | ❌ 非サポート | Box にデスクトップ Office 用の直リンクは無い |
+
+### 5.1.1 ファイルの実行（外部オープン、#858）
+
+Box 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
+`WebOpenableFileSystem` を提供する。デスクトップ Office 用の直リンクは持たないので
+`document_url` は既定の `Err` のままで、実行（Enter / ダブルクリック）は**必ずブラウザ経路**
+に落ちる。
+
+Box の Web URL は id だけで決まるため API 往復は要らない（`domain/cloud_web_url.rs`）。
+ファイルとフォルダーで経路が異なる（`/file/{id}` と `/folder/{id}`）が、実行経路から渡るのは
+非ディレクトリ項目だけなのでファイル URL を組む。
 
 ### 5.2 create-before-write
 

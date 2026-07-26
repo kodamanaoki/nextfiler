@@ -286,28 +286,43 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /me/drive/root:/{path}:/copy` |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /me/drive/root:/{path}:/children` |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /me/drive/root:/{path}:/content` |
-| Web URL 取得 | `web_url` | ✅ 実装済 | （API 呼び出しなし。項目パスがそのまま直リンク） |
+| Office 直リンク取得 | `document_url` | ✅ 実装済 | Business は項目パスそのもの（API 呼び出しなし）／Personal は `d.docs.live.net`（下記） |
+| ブラウザ URL 取得 | `browser_url` | ✅ 実装済 | Business は項目パスそのもの（API 呼び出しなし）／Personal は `GET /me/drive/root:/{path}?select=id,webUrl` |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
 
-### 5.1.1 ファイルの実行（外部オープン、#857）
+### 5.1.1 ファイルの実行（外部オープン、#857 / #858）
 
 OneDrive 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
 `WebOpenableFileSystem` を提供する。Office ファイルは Office URI スキーム
-（`ms-excel:ofe|u|{直リンク}` 等）でデスクトップ Office を直接開き、それ以外は URL を
-既定ハンドラー（ブラウザ）へ渡す。経路は SharePoint と共通で、詳細は
+（`ms-excel:ofe|u|{直リンク}` 等）でデスクトップ Office を直接開き、それ以外は
+ブラウザ URL を既定ハンドラーへ渡す。経路は SharePoint と共通で、詳細は
 [sharepoint.md](sharepoint.md) の 5.1.1 を参照（Graph 双子共通の `GraphFileSystem` 実装）。
 
-**種別による差**: この能力を公開するのは **Business のみ**（`GraphProvider::provides_direct_document_url`）。
+**種別による差**: Business は項目パスがそのまま両用途に使えるのに対し、Personal は
+`document_url` / `browser_url` を個別に組み立てる（`OneDriveProvider` が override）。
 
-| 種別 | 項目パス | 外部オープン |
-| --- | --- | --- |
-| Business | `https://{tenant}-my.sharepoint.com/personal/{user}/Documents/{path}` — 実在の URL | ✅ 対応 |
-| Personal | `https://onedrive.live.com/{path}` — NextFiler 内部のナビゲーション locator | ❌ 非対応（`as_web_openable()` が `None`。実行は無反応） |
+| 種別 | 項目パス | `document_url` | `browser_url` |
+| --- | --- | --- | --- |
+| Business | `https://{tenant}-my.sharepoint.com/personal/{user}/Documents/{path}` — 実在の URL | 項目パスそのもの | 項目パスそのもの |
+| Personal | `https://onedrive.live.com/{path}` — NextFiler 内部のナビゲーション locator | `https://d.docs.live.net/{CID}/{item_path}` | Graph の `webUrl` |
 
-個人用 OneDrive の実 URL は `?cid={cid}&id={resid}` 形式で、CID / アイテム ID を持たない
-合成パスからは復元できない。無効な URL を Office に掴ませないよう、直リンクを用意できるまで
-能力自体を公開しない。
+#### 個人用 OneDrive の直リンク（#858）
+
+個人用の項目パスはナビゲーション locator でしかなく、実 URL（`?cid={cid}&id={resid}`）を
+復元できない。そこで Office 用には **WebDAV エンドポイント**
+`https://d.docs.live.net/{CID}/{item_path}` を組み立てる。これは Excel の
+「ファイル > 情報 > パスのコピー」が返す URL と一致する形式で、パス部の組み立ては項目パスと
+同じ `build_graph_url`（セグメントごとのパーセントエンコード）なので、非 ASCII を含む
+フォルダー名でもバイト単位で一致する。
+
+CID の解決は `GET /me/drive` の 1 往復で、`id` を第一候補、同じ応答の `webUrl` の `cid=`
+クエリをフォールバックとする。実機で確定した表記に合わせて**小文字 16 進**へ正規化し
+（アイテム ID 由来だと `155619F8C0A76AC3!123` のように大文字＋サフィックスが付く）、
+ログイン中は不変なので `OneDriveProvider` にキャッシュして 2 回目以降の往復を省く。
+
+ブラウザ用にこの直リンクは使えない（`d.docs.live.net` はブラウザで開くと認証を求められる）
+ため、`browser_url` は Graph の `webUrl` を別途取得する。
 
 ### 5.2 ファイルのダウンロード（`open_read`）
 
