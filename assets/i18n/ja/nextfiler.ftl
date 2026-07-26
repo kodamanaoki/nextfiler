@@ -125,6 +125,12 @@ cmd-view-tree = ツリー表示の切替
 cmd-view-grid = グリッド/詳細表示の切替
 cmd-view-show-hidden = 隠しファイルの表示切替
 cmd-view-preview = プレビューの表示切替
+# ビュー内プレースホルダー（#897）
+placeholder-loading = 読み込み中…
+placeholder-empty-folder = このフォルダーは空です
+placeholder-no-filter-match = フィルターに一致する項目はありません
+placeholder-no-search-results = 検索条件に一致する項目はありません
+placeholder-listing-error = 一覧を取得できませんでした: { $reason }
 # プレビューペイン（#795）
 preview-empty = プレビューする項目がありません
 preview-loading = 読み込み中…

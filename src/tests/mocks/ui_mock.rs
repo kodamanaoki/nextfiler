@@ -6,6 +6,7 @@ use crate::presentation::components::specs::{
 };
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::components::view_factory::ViewFactory;
+use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
 use crate::presentation::theme::Theme;
 use std::cell::RefCell;
 use std::ptr::null_mut;
@@ -28,6 +29,9 @@ pub struct MockListView {
     pub selected_index: Arc<Mutex<Option<i32>>>,
     pub checked_indices: Arc<Mutex<Vec<i32>>>,
     pub visible: Arc<Mutex<bool>>,
+    /// `set_placeholder` で設定されたビュー内プレースホルダーの状態（#897）。実ビューと同じく
+    /// 「最後に設定された値」を保持し、列挙のライフサイクルに沿って遷移したかを検証できる。
+    pub placeholder: Arc<Mutex<ViewPlaceholder>>,
 }
 
 impl MockListView {
@@ -42,6 +46,7 @@ impl MockListView {
             selected_index: Arc::new(Mutex::new(None)),
             checked_indices: Arc::new(Mutex::new(Vec::new())),
             visible: Arc::new(Mutex::new(true)),
+            placeholder: Arc::new(Mutex::new(ViewPlaceholder::None)),
         }
     }
 }
@@ -122,6 +127,13 @@ impl ListViewOperation for MockListView {
         for item in self.unfiltered_items.lock().unwrap().iter() {
             f(item);
         }
+    }
+    fn set_placeholder(&self, placeholder: ViewPlaceholder) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_placeholder({:?})", placeholder));
+        *self.placeholder.lock().unwrap() = placeholder;
     }
     fn apply_resolved_icon(&self, index: usize, icon: i32) {
         self.calls

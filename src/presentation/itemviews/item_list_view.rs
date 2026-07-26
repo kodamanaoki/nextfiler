@@ -76,10 +76,13 @@ use windows::core::{PCWSTR, w};
 mod dnd;
 mod input;
 mod node_ops;
+mod placeholder;
 mod ports;
 mod renderer;
 mod selection_ops;
 mod view_ops;
+
+pub use placeholder::ViewPlaceholder;
 
 // ---- レイアウト定数（96 DPI 基準の論理ピクセル値）----
 const ROW_HEIGHT: i32 = 20;
@@ -406,6 +409,9 @@ struct Palette {
     focus_stroke: COLORREF,
     /// アクセント色。ツリーの選択インジケーターとドロップ先ハイライトに使う。
     accent: COLORREF,
+    /// ビュー内プレースホルダー（#897）のグリフ・本文色。行が無いときの説明文なので、
+    /// 実データの行テキストより一段弱い副次色を使う。
+    placeholder_text: COLORREF,
 }
 
 impl Palette {
@@ -429,6 +435,7 @@ impl Palette {
             tree_sel_hover_bg_inactive: tokens.tree_selection_hover_fill_inactive,
             focus_stroke: tokens.focus_stroke,
             accent: tokens.accent_fill_default,
+            placeholder_text: tokens.text_secondary,
         }
     }
 }
@@ -524,6 +531,10 @@ struct ViewState {
     selection_summary_cache: Option<(u64, crate::presentation::utils::SelectionSummary)>,
     /// 列幅上書き・列リサイズの進行状態（#834）。
     columns: ColumnState,
+    /// ビュー内プレースホルダー（#897）。コントローラーが列挙の開始/完了/失敗に応じて設定し、
+    /// 行が 1 件も無いときだけ [`placeholder::draw`] が中央へ描く。フィルタ 0 件はここではなく
+    /// モデルの `is_filtered()` から導出する。
+    placeholder: ViewPlaceholder,
 }
 
 /// ヘッダー境界ドラッグ中の列リサイズ状態（#834）。すべて device px。
@@ -876,6 +887,7 @@ impl ItemListView {
             last_command_target: CommandTargetSummary::default(),
             selection_summary_cache: None,
             columns: ColumnState::default(),
+            placeholder: ViewPlaceholder::default(),
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の

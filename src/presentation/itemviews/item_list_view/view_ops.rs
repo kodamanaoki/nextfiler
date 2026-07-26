@@ -471,4 +471,23 @@ impl ItemListView {
         };
         state.model.as_deref().map_or(0, |m| m.total_count())
     }
+
+    /// ビュー内プレースホルダー（#897）の状態を設定する。
+    ///
+    /// コントローラーが列挙のライフサイクル（開始 → `Loading`、完了 → `EmptyFolder` /
+    /// `NoSearchResults` / `None`、失敗 → `Error`）に応じて呼ぶ。行が 1 件でもあれば
+    /// 描画側が黙るため、件数を気にせず「状態」だけを伝えてよい。フィルタ 0 件は
+    /// ビュー側がモデルから導出するのでここでは扱わない。
+    ///
+    /// 値が変わったときだけ再描画する（自動 refresh のたびに全面再描画しない）。
+    pub fn set_placeholder(&self, placeholder: ViewPlaceholder) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        if state.placeholder == placeholder {
+            return;
+        }
+        state.placeholder = placeholder;
+        self.invalidate();
+    }
 }

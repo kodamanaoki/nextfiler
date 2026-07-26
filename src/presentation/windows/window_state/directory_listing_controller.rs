@@ -5,8 +5,56 @@ use crate::domain::FileItem;
 use crate::domain::config::ConfigStore;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::HWND;
+
+/// 列挙が確定した一覧 `items` と表示先 `path` から、ビュー内プレースホルダー（#897）の状態を決める。
+///
+/// 中身の有無は `..`（ParentDir）を除いて数える。ローカル FS の一覧は空フォルダーでも `..` を
+/// 1 件含むため、`items.is_empty()` では「空フォルダー」を判定できない。
+fn placeholder_for_listing(items: &[FileItem], path: &VirtualPath) -> ViewPlaceholder {
+    let has_content = items
+        .iter()
+        .any(|item| item.file_type != crate::domain::file_system::FileType::ParentDir);
+    placeholder_for_content(has_content, path)
+}
+
+/// 「列挙は確定した」前提で、中身の有無と表示先 `path` から状態を決める（#897）。
+/// [`placeholder_for_listing`] と [`placeholder_for_displayed`] が空/検索の場合分けを共有する。
+fn placeholder_for_content(has_content: bool, path: &VirtualPath) -> ViewPlaceholder {
+    if has_content {
+        ViewPlaceholder::None
+    } else if path.search_base().is_some() {
+        // 検索結果（`search://`）の 0 件は「空フォルダー」ではなく「ヒットなし」。
+        ViewPlaceholder::NoSearchResults
+    } else {
+        ViewPlaceholder::EmptyFolder
+    }
+}
+
+/// タブのビューが**今表示している内容**に対する確定状態を求める（#897）。
+///
+/// 別の場所へ移ろうとして列挙が失敗したときに使う。navigator はコミットされず表示は元のまま
+/// なので、立てた「読み込み中」をここで畳んで元の説明へ戻す。畳まないと、空フォルダーを
+/// 表示中に移動が失敗すると「読み込み中…」が永久に残る。
+///
+/// 件数は `..` を除いて数える（ステータスバーと同じ O(1) の数え方）。フィルタ中に 0 件なら
+/// ビュー側が `EmptyFolder` よりフィルタ由来のメッセージを優先するため、ここでは考慮不要。
+fn placeholder_for_displayed(
+    tab: &crate::presentation::windows::window_state::tab::Tab,
+) -> ViewPlaceholder {
+    let Some(lv) = &tab.list_view else {
+        return ViewPlaceholder::None;
+    };
+    let visible = lv.get_item_count().max(0) as usize;
+    let has_parent = lv
+        .item_at(0)
+        .map(|item| item.file_type == crate::domain::file_system::FileType::ParentDir)
+        .unwrap_or(false);
+    let content = visible.saturating_sub(has_parent as usize);
+    placeholder_for_content(content > 0, tab.navigator.get_current_path())
+}
 
 pub struct DirectoryListingController;
 
@@ -344,6 +392,9 @@ impl DirectoryListingController {
                 let saved_sort = config_repo.as_ref().and_then(|repo| {
                     DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), &current_path)
                 });
+                // #897: 列挙が確定したので「読み込み中」を畳み、0 件なら理由を出す。items が
+                // モデルへ move される前に判定する。
+                lv.set_placeholder(placeholder_for_listing(&items, &current_path));
                 lv.set_model(DirectoryListingController::build_list_model(
                     items,
                     &current_path,
@@ -425,7 +476,12 @@ impl DirectoryListingController {
         window: HWND,
         completion: crate::application::job_manager::ListDirCompletion,
     ) {
-        let crate::application::job_manager::ListDirCompletion { job_id, result, .. } = completion;
+        let crate::application::job_manager::ListDirCompletion {
+            job_id,
+            path: requested_path,
+            result,
+            ..
+        } = completion;
 
         // 全 pane/tab を走査し、in_flight_listing == Some(job_id) のタブを特定する。
         let target = state
@@ -465,6 +521,28 @@ impl DirectoryListingController {
                 // どおりエラー表示する。
                 if DirWatcherController::handle_self_deletion(state, window, pane_idx) {
                     return;
+                }
+                // #897: 「読み込み中」のまま固まらないよう、失敗の事実と要因をビューへ渡す。
+                // ただし出すのは**失敗した列挙がそのタブの表示中パスのものだったとき**だけ
+                // （新規タブで開いた直後・表示中フォルダーの再列挙が失敗した場合）。別の場所へ
+                // 移ろうとして失敗したケースでは navigator をコミットしないので表示中の一覧は
+                // 健在で、そこへエラーを重ねると「見えているフォルダーが壊れた」と誤解させる。
+                // 実害のある取り違えなので、パス一致を条件にする。同定は config 層と同じ
+                // canonical URL で行う（`VirtualPath` の直接比較はドライブ相対表記などで
+                // 取りこぼす, #958）。
+                let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
+                let displays_failed_path = tab.navigator.get_current_path().to_canonical_url()
+                    == requested_path.to_canonical_url();
+                let placeholder = if displays_failed_path {
+                    ViewPlaceholder::Error(
+                        crate::presentation::error_notification::ErrorPresenter::localize(&e),
+                    )
+                } else {
+                    // 移動失敗。表示は元のフォルダーのままなので、その確定状態へ戻す。
+                    placeholder_for_displayed(tab)
+                };
+                if let Some(lv) = &tab.list_view {
+                    lv.set_placeholder(placeholder);
                 }
                 let title = crate::fl!("error-title-default");
                 crate::presentation::error_notification::ErrorPresenter::notify(
@@ -511,6 +589,9 @@ impl DirectoryListingController {
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
                 // navigator は確定パスを指す。
+                // #897: 非アクティブタブでも状態を揃えておく（後でこのタブへ切り替えたとき、
+                // 空フォルダーが説明無しの空白に見えないように）。
+                lv.set_placeholder(placeholder_for_listing(&items, &current_path));
                 let model = DirectoryListingController::build_list_model(
                     items,
                     &current_path,
@@ -711,6 +792,10 @@ impl DirectoryListingController {
                     cut_decorator,
                 ),
             };
+            // #897: 初回バッチが着いた時点で「読み込み中」を畳む（Issue の「初回バッチ未着の
+            // 期間に限定」）。ここではまだ列挙途中なので「空です」とは言い切らず沈黙し、
+            // 0 件の確定は完了時（`apply_items_to_pane`）に任せる。
+            lv.set_placeholder(ViewPlaceholder::None);
             lv.set_model(model);
             // #535: 確定先フォルダーの保存済み表示モードを初回バッチで適用する（詳細⇄グリッド）。
             // これで列挙完了を待たず正しい幾何で描画が始まる。gate は下でこのモードに合わせる。
@@ -832,11 +917,257 @@ mod tests {
     use crate::application::job_manager::{JobId, ListDirCompletion, ListDirPartial};
     use crate::application::navigator::{NavKind, PreparedListing};
     use crate::presentation::windows::window_state::pane_test_support::{
-        FixedConfigStore, attach_mock_list_view, create_test_state, mk_item, nav_commit,
+        FixedConfigStore, attach_mock_list_view, attach_mock_list_view_observed, create_test_state,
+        mk_item, nav_commit,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
     use windows::Win32::Foundation::HWND;
+
+    /// `..`（ParentDir）のみの一覧を作る（ローカル FS の空フォルダー相当）。
+    fn parent_dir_item() -> FileItem {
+        FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\"),
+            crate::domain::file_system::FileType::ParentDir,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 空フォルダーの判定は `..` を数えない。`items.is_empty()` で判定すると、`..` を 1 件
+    /// 含むローカル FS の空フォルダーが「空でない」と誤判定される。
+    #[test]
+    fn placeholder_for_listing_ignores_parent_dir() {
+        let folder = VirtualPath::from_physical(PathBuf::from("C:\\empty"));
+        assert_eq!(
+            placeholder_for_listing(&[], &folder),
+            ViewPlaceholder::EmptyFolder
+        );
+        assert_eq!(
+            placeholder_for_listing(&[parent_dir_item()], &folder),
+            ViewPlaceholder::EmptyFolder
+        );
+        assert_eq!(
+            placeholder_for_listing(&[parent_dir_item(), mk_item("a.txt")], &folder),
+            ViewPlaceholder::None
+        );
+    }
+
+    /// 検索結果（`search://`）の 0 件は「空フォルダー」ではなく「ヒットなし」。
+    #[test]
+    fn placeholder_for_listing_distinguishes_search() {
+        let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
+        assert!(
+            search.search_base().is_some(),
+            "search:// を構築できていること"
+        );
+        assert_eq!(
+            placeholder_for_listing(&[], &search),
+            ViewPlaceholder::NoSearchResults
+        );
+        // ヒットがあれば通常どおり沈黙する。
+        assert_eq!(
+            placeholder_for_listing(&[mk_item("report.txt")], &search),
+            ViewPlaceholder::None
+        );
+    }
+
+    /// 列挙完了で 0 件だったら、ビューへ「このフォルダーは空です」を出すよう伝わること。
+    #[test]
+    fn apply_items_to_pane_reports_empty_folder() {
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item()],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::EmptyFolder);
+    }
+
+    /// 項目があれば、直前に立っていた状態（読み込み中等）が確実に畳まれること。
+    #[test]
+    fn apply_items_to_pane_clears_placeholder_when_items_arrive() {
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
+            lv.set_placeholder(ViewPlaceholder::Loading);
+        }
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), mk_item("a.txt")],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::None);
+    }
+
+    /// ストリーミング初回バッチの到着で「読み込み中」が畳まれること（#533 の「初回バッチ未着」
+    /// 期間に限定する、という #897 の条件）。列挙途中なので「空です」とは言わない。
+    #[test]
+    fn handle_list_dir_partial_clears_loading_on_first_batch() {
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        let fs = state.services.file_system.clone();
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
+            lv.set_placeholder(ViewPlaceholder::Loading);
+        }
+
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: vec![mk_item("a.txt")],
+                nav: Some(nav_commit("C:\\target", fs, NavKind::Push)),
+            },
+        );
+
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::None);
+    }
+
+    /// 表示中フォルダー自身の再列挙が失敗したら、要因つきのエラー状態がビューへ渡ること。
+    /// ナビゲーション自体は従来どおりコミットされない。
+    #[test]
+    fn handle_list_dir_complete_reports_error_cause_for_displayed_path() {
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
+            lv.set_placeholder(ViewPlaceholder::Loading);
+        }
+        // 失敗した列挙が「今表示しているフォルダー」のものである状況を作る。
+        let displayed = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: displayed.clone(),
+                result: Err(AppError::PermissionDenied("C:\\".to_string())),
+            },
+        );
+
+        // 要因つきのエラー状態になっている（文言は i18n 未初期化ならキー、初期化済みなら訳文
+        // だが、いずれにせよ空でない要因が載る）。
+        match &*placeholder.lock().unwrap() {
+            ViewPlaceholder::Error(reason) => assert!(
+                !reason.is_empty(),
+                "エラー要因が空だと「読み込み中」との区別が付かない"
+            ),
+            other => panic!("expected Error placeholder, got {other:?}"),
+        }
+        // 失敗時はナビゲーションをコミットしない（従来どおり）。
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .navigator
+                .get_current_path(),
+            &displayed
+        );
+    }
+
+    /// **別の場所へ移ろうとして**失敗したときは、表示中フォルダーへエラーを重ねない。
+    /// navigator はコミットされず一覧は元のまま健在なので、そこへエラーを出すと
+    /// 「見えているフォルダーが壊れた」と誤解させる。同時に「読み込み中」は必ず畳む
+    /// （残すと空フォルダー表示中の移動失敗で「読み込み中…」が消えなくなる）。
+    #[test]
+    fn handle_list_dir_complete_restores_displayed_state_when_navigation_fails() {
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        // 表示中フォルダーは「`..` のみ＝空」。ここから別の場所へ移ろうとして失敗する。
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item()],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::EmptyFolder);
+
+        let job = JobId::from_raw(2);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
+            lv.set_placeholder(ViewPlaceholder::Loading);
+        }
+
+        let elsewhere = VirtualPath::from_physical(PathBuf::from("C:\\denied"));
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: elsewhere.clone(),
+                result: Err(AppError::PermissionDenied("C:\\denied".to_string())),
+            },
+        );
+
+        // エラーではなく、表示中フォルダーの確定状態（空フォルダー）へ戻っている。
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::EmptyFolder);
+    }
+
+    /// キャンセル（新ナビが旧ジョブを潰した）の完了通知でプレースホルダーを触らないこと。
+    /// ここで畳むと、後続ナビが立てた「読み込み中」を遅延到着した旧通知が消してしまう。
+    #[test]
+    fn handle_list_dir_complete_leaves_placeholder_on_cancel() {
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
+            lv.set_placeholder(ViewPlaceholder::Loading);
+        }
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\x")),
+                result: Err(AppError::OperationCancelled),
+            },
+        );
+
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::Loading);
+    }
 
     #[test]
     fn resolve_saved_view_mode_skips_search_even_with_global_default_grid() {
