@@ -7,7 +7,7 @@ use super::constants;
 use crate::presentation::windows::window_state::StatusUiController;
 use crate::presentation::windows::window_state::{SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
 
 /// キーイベント処理に必要なコンテキスト情報をまとめた構造体
@@ -15,6 +15,10 @@ pub struct KeyEventContext {
     pub vkey: u16,
     pub ctrl_pressed: bool,
     pub shift_pressed: bool,
+    /// `Alt` 押下（#1037）。`Alt` 併用キーは `WM_SYSKEYDOWN` で届き、
+    /// [`KeyEventFilter`](crate::presentation::key_event_filter) が同期 `SendMessage` で
+    /// ここへ転送するため、転送先で読む [`GetKeyState`] はその打鍵時の状態のまま。
+    pub alt_pressed: bool,
     pub is_tree_focused: bool,
 }
 
@@ -22,6 +26,7 @@ impl KeyEventContext {
     fn new(state: &WindowState, vkey: u16) -> Self {
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
         let shift_pressed = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        let alt_pressed = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
         use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
         let focus_hwnd = unsafe { GetFocus() };
         let is_tree_focused = state
@@ -35,6 +40,7 @@ impl KeyEventContext {
             vkey,
             ctrl_pressed,
             shift_pressed,
+            alt_pressed,
             is_tree_focused,
         }
     }
@@ -57,6 +63,7 @@ impl KeyEventContext {
             key: self.vkey,
             ctrl: self.ctrl_pressed,
             shift: self.shift_pressed,
+            alt: self.alt_pressed,
         }
     }
 
@@ -161,6 +168,20 @@ mod tests {
             vkey,
             ctrl_pressed: ctrl,
             shift_pressed: shift,
+            alt_pressed: false,
+            is_tree_focused: tree_focused,
+        }
+        .command()
+    }
+
+    /// [`resolve`] の `Alt` 併用版（#1037）。`Alt` 併用キーは `WM_SYSKEYDOWN` で届き、
+    /// [`KeyEventFilter`](crate::presentation::key_event_filter) の転送を経てここへ来る。
+    fn resolve_with_alt(vkey: u16, tree_focused: bool) -> Option<usize> {
+        KeyEventContext {
+            vkey,
+            ctrl_pressed: false,
+            shift_pressed: false,
+            alt_pressed: true,
             is_tree_focused: tree_focused,
         }
         .command()
@@ -342,6 +363,28 @@ mod tests {
         }
     }
 
+    /// 履歴の戻る / 進む（#1037）。`Alt+←` / `Alt+→` はリスト / ツリーどちらのフォーカスでも
+    /// 同じコマンドへ解決され、`Alt` の無い `←` / `→` はコントロール既定のまま未束縛。
+    /// `Alt`+コマンドキーもフォールバックで素のコマンドへ化けない。
+    #[test]
+    fn alt_arrows_resolve_to_history_commands() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+        for tree_focused in [false, true] {
+            assert_eq!(
+                resolve_with_alt(VK_LEFT.0, tree_focused),
+                Some(menu::IDM_NAV_BACK)
+            );
+            assert_eq!(
+                resolve_with_alt(VK_RIGHT.0, tree_focused),
+                Some(menu::IDM_NAV_FORWARD)
+            );
+            assert_eq!(resolve(VK_LEFT.0, false, false, tree_focused), None);
+            assert_eq!(resolve(VK_RIGHT.0, false, false, tree_focused), None);
+            // Alt+K がメニューバーのニーモニックを奪わない（K = 新規フォルダーへ化けない）。
+            assert_eq!(resolve_with_alt(KEY_K, tree_focused), None);
+        }
+    }
+
     /// フォーカス文脈 → scope の対応（表の前提）。
     #[test]
     fn focus_selects_the_binding_scope() {
@@ -349,6 +392,7 @@ mod tests {
             vkey: KEY_K,
             ctrl_pressed: false,
             shift_pressed: false,
+            alt_pressed: false,
             is_tree_focused: tree,
         };
         assert_eq!(ctx(true).scope(), binding::Scope::Tree);

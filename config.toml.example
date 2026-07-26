@@ -105,9 +105,10 @@ mode = "system"
 # 記載のない chord は既定のまま。設定を変えたら再起動で反映されます。
 #
 # chord の書式:
-#   - 修飾子は "Ctrl+" / "Shift+"（大小無視）。Alt は非対応。
+#   - 修飾子は "Ctrl+" / "Alt+" / "Shift+"（大小無視・順不同）。
 #   - キー名: 英字 A-Z / 数字 0-9 / F1-F12 /
 #             Space, Delete(Del), Insert(Ins), Home, End, PageUp, PageDown /
+#             Left, Right, Up, Down /
 #             記号 \ : ^ /（Backslash, Colon, Caret, Slash とも書けます）。
 #   - 記号キー（\ : ^）は日本語(JIS)配列の刻印が前提です。英語(ANSI)配列では
 #     同じ物理キーの刻印が異なる場合があります。
@@ -128,10 +129,15 @@ mode = "system"
 #     ただし Ctrl+PageUp / Ctrl+PageDown はタブ切替として割当可）
 #   - F5（更新）・F11（プレビュー切替）・Shift+Q（クラウド管理）は固定の内部処理が
 #     先に握るため割当不可
+#   - Alt+F4（ウィンドウを閉じる）・Alt+Space（システムメニュー）は OS が使うため割当不可
+#
+# 注意: Alt+英字 はメニューバーのニーモニックと競合します（割り当てると、そのメニューは
+# Alt から開けなくなります）。Alt 併用は Alt+←/→ のような非英字キーを推奨します。
 #
 # [keybindings]
 # "K"           = "new_folder"        # 例: 既定どおり（明示しても可）
 # "F2"          = "rename"            # 既定（R と F2 の 2 キー）
+# "Alt+Left"    = "nav_back"          # 既定（履歴を戻る。Alt+Right が進む）
 # "Delete"      = "delete"            # 既定（D と Delete の 2 キー）
 # "Shift+Delete" = "delete_permanent" # 既定（Shift+D と Shift+Delete の 2 キー・完全削除）
 # "Backspace"   = ""                  # （※ Backspace は予約のため実際には無効）
@@ -142,7 +148,7 @@ mode = "system"
 #     toggle_registered_folder pin_folder undo redo copy_path copy_name
 #     pane_sync_to_other pane_sync_from_other
 #     view_single_pane view_dual_pane view_tree omnibar_edit
-#     nav_goto registered_folders_dialog nav_root
+#     nav_goto registered_folders_dialog nav_root nav_back nav_forward
 #     tab_new tab_close tab_prev tab_next
 #   リストフォーカス専用:
 #     select_toggle select_all_toggle mark_pattern mark_pattern_toggle mark_invert

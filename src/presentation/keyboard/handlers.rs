@@ -10,6 +10,9 @@ pub trait KeyboardStateProvider {
     fn get_parent(&self, hwnd: HWND) -> HWND;
     fn get_window_long_ptr(&self, hwnd: HWND, index: i32) -> isize;
     fn send_message(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    /// `DefWindowProcW`。横取りして消費するキーでも、ウィンドウ既定の内部状態だけは
+    /// 更新させたいときに使う（`WM_SYSKEYDOWN` のメニュー活性化フラグ、#1037）。
+    fn def_window_proc(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
 }
 
 /// Windows API を使用するデフォルトの実装
@@ -49,6 +52,12 @@ impl KeyboardStateProvider for DefaultKeyboardStateProvider {
                 Some(wparam),
                 Some(lparam),
             )
+        }
+    }
+
+    fn def_window_proc(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
         }
     }
 }

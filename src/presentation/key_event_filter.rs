@@ -2,12 +2,14 @@
 // メッセージループ内でキーイベントをフィルタリングし、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
+use crate::presentation::keyboard::binding;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
     address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
     filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
     tree_view::TreeViewKeyHandler,
 };
+use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::HWND;
@@ -175,8 +177,9 @@ impl KeyEventFilter {
         }
         let state = unsafe { &*state_ptr };
 
-        // Alt 併用キー（WM_SYSKEYDOWN）: フィルタモードの Omnibar 上でのドロップダウン起動キーだけ
-        // 消費する。それ以外（Alt メニュー・Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
+        // Alt 併用キー（WM_SYSKEYDOWN）: Omnibar のドロップダウン起動キーの抑止と、束縛テーブルの
+        // Alt 束縛（履歴移動 Alt+←/→、#1037）だけを消費する。それ以外（Alt メニュー・Alt+F4 の
+        // 通常ウィンドウ処理など）は既定へ委ねる。
         if is_syskey {
             // Alt+↓ / Alt+↑ のみ抑止。Alt+F4（ウィンドウを閉じる標準ショートカット）は含めない。
             let is_dropdown_key = vkey == VK_DOWN.0 || vkey == VK_UP.0;
@@ -186,6 +189,32 @@ impl KeyEventFilter {
                     ActiveControl::FilterInput
                 )
             {
+                return true;
+            }
+
+            // Alt 束縛のあるキーは、リスト / ツリーにフォーカスがあるときだけ横取りして
+            // メインウィンドウへ転送する（per-control ハンドラと同じ経路。scope 別の解決は
+            // 転送先の dispatch が chord の alt 込みで行う）。テキスト入力中の Omnibar 等では
+            // 横取りしない。
+            if binding::intercept_alt_in_view(vkey)
+                && matches!(
+                    unsafe { self.determine_active_control(state, focus_hwnd, message) },
+                    ActiveControl::ListView | ActiveControl::TreeView
+                )
+            {
+                // 先に既定処理へ 1 度通す。user32 は「Alt 押下後に他キーの WM_SYSKEYDOWN が
+                // DefWindowProc を通ったか」でメニューバー活性化の要否を決めるため、黙って
+                // 飲み込むと Alt を離した瞬間にメニューバーが開いてしまう。Alt+← / Alt+→ に
+                // 対する DefWindowProc の処理はこのフラグ更新だけで、副作用は無い。
+                // TranslateMessage は通さないので WM_SYSCHAR（未対応ニーモニックの警告音）も
+                // 生じない。ナビゲーションで送信元ウィンドウが変化し得るので、転送より先に呼ぶ。
+                self.provider.def_window_proc(
+                    message.hwnd,
+                    message.message,
+                    message.wParam,
+                    message.lParam,
+                );
+                send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
                 return true;
             }
             return false;
@@ -255,7 +284,7 @@ mod tests {
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use crate::tests::mocks::MockListView;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_F, VK_TAB};
-    use windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
+    use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, MSG, WM_SYSKEYDOWN};
 
     #[test]
     fn test_navigation_keys_pass_through() {
@@ -320,5 +349,76 @@ mod tests {
         assert!(result); // Ctrl+F should be consumed
 
         assert_eq!(provider.take_sent(), vec![Sent::KeyEvent(VK_F.0)]);
+    }
+
+    /// `WM_SYSKEYDOWN` の `MSG`（Alt 併用キー）。
+    fn syskey_msg(hwnd: HWND, vkey: u16) -> MSG {
+        MSG {
+            message: WM_SYSKEYDOWN,
+            ..key_msg(hwnd, vkey)
+        }
+    }
+
+    /// リストにフォーカスがある状態で `MSG` を通し、`(消費したか, 送信記録, 既定処理へ委譲した
+    /// メッセージ)` を返す（#1037）。
+    fn press_in_list(msg_of: fn(HWND, u16) -> MSG, vkey: u16) -> (bool, Vec<Sent>, Vec<u32>) {
+        let main_hwnd = test_hwnd(1);
+        let lv_hwnd = test_hwnd(2);
+        let provider = RecordingProvider::new();
+        provider.set_focus(lv_hwnd);
+        provider.set_parent(lv_hwnd, main_hwnd);
+
+        let mut state = create_test_state();
+        let mut mock_lv = MockListView::new();
+        mock_lv.handle = lv_hwnd;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
+
+        let state_box = Box::new(state);
+        provider.set_window_long_ptr(main_hwnd, GWLP_USERDATA.0, &*state_box as *const _ as isize);
+
+        let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+        let consumed = unsafe { filter.process_keydown(&msg_of(lv_hwnd, vkey)) };
+        (
+            consumed,
+            provider.take_sent(),
+            provider.take_def_window_procs(),
+        )
+    }
+
+    /// 履歴移動（#1037）: `Alt+←` / `Alt+→` はリストフォーカス時に横取りして転送する。
+    /// 併せて `DefWindowProc` へ 1 度通す（飲み込むだけだと Alt 解放でメニューバーが開く）。
+    #[test]
+    fn alt_arrows_are_forwarded_from_the_list_view() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+        for vkey in [VK_LEFT.0, VK_RIGHT.0] {
+            let (consumed, sent, def_procs) = press_in_list(syskey_msg, vkey);
+            assert!(consumed, "Alt+{vkey:#x} は消費されるべき");
+            assert_eq!(sent, vec![Sent::KeyEvent(vkey)]);
+            assert_eq!(def_procs, vec![WM_SYSKEYDOWN]);
+        }
+    }
+
+    /// `Alt` 無しの `←` / `→` は従来どおりリストの既定（列移動）へ素通しする（#1037）。
+    #[test]
+    fn plain_arrows_still_pass_through() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+        for vkey in [VK_LEFT.0, VK_RIGHT.0] {
+            let (consumed, sent, def_procs) = press_in_list(key_msg, vkey);
+            assert!(!consumed, "修飾なしの {vkey:#x} は素通しすべき");
+            assert!(sent.is_empty());
+            assert!(def_procs.is_empty());
+        }
+    }
+
+    /// Alt 束縛の無いキーの `WM_SYSKEYDOWN`（メニューバーのニーモニック等）は横取りしない。
+    #[test]
+    fn other_alt_keys_are_left_to_the_default_menu_handling() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_MENU};
+        for vkey in [VK_F.0, VK_F4.0, VK_MENU.0] {
+            let (consumed, sent, def_procs) = press_in_list(syskey_msg, vkey);
+            assert!(!consumed, "Alt+{vkey:#x} は既定処理へ委ねるべき");
+            assert!(sent.is_empty());
+            assert!(def_procs.is_empty());
+        }
     }
 }

@@ -43,11 +43,12 @@ src/presentation/keyboard/
 ## キーバインディング解決フロー
 
 ```
-WM_KEYDOWN
-    │
+WM_KEYDOWN  /  WM_SYSKEYDOWN（Alt 併用キー, #1037）
+    │           └ KeyEventFilter が binding::intercept_alt_in_view で横取り判定し、
+    │             リスト / ツリーにフォーカスがあるときだけ転送する
     ▼
 KeyboardHandler::handle_app_key_event   (handler.rs)
-    │  KeyEventContext を構築 (vkey / ctrl / shift / is_tree_focused)
+    │  KeyEventContext を構築 (vkey / ctrl / shift / alt / is_tree_focused)
     │
     ▼
 dispatch()  特殊段 → 束縛テーブル の順
@@ -58,7 +59,7 @@ dispatch()  特殊段 → 束縛テーブル の順
     │    └ Enter / Esc / Tab / Backspace（モード遷移・テキスト消費）
     │
     └─ 束縛テーブル（#878）
-         chord = {vkey, ctrl, shift} と scope = {List, Tree} を作り、
+         chord = {vkey, ctrl, shift, alt} と scope = {List, Tree} を作り、
          binding::command_for(chord, scope) で Command ID を引く。
          見つかれば SendMessageW(WM_COMMAND, id) を送り、
          CommandHandler の 5 段ディスパッチへ合流する。
@@ -66,8 +67,20 @@ dispatch()  特殊段 → 束縛テーブル の順
 ```
 
 `command_for` はフォーカス文脈（scope）専用 → `Any` の順で完全一致を引き、無ければ修飾を
-段階的に外して再試行する（完全一致 → Shift 除去 → Ctrl 除去 → 両方除去）。詳細は
-`binding.rs` の doc コメント参照。
+段階的に外して再試行する（完全一致 → Shift 除去 → Ctrl 除去 → 両方除去）。**`Alt` は外しません**
+（外すと `Alt`+英字がメニューバーのニーモニックを奪うため）。詳細は `binding.rs` の doc コメント参照。
+
+### Alt 併用キー（#1037）
+
+`Alt` 併用キーは `WM_KEYDOWN` ではなく **`WM_SYSKEYDOWN`** で届くため、`WM_KEYDOWN` 用の
+横取り判定（`intercept_in_view` → `should_handle_in_list_view`）には載せません。代わりに
+`binding::intercept_alt_in_view` を `KeyEventFilter` が直接引き、リスト / ツリーにフォーカスが
+あるときだけメインウィンドウへ転送します。
+
+転送時は `DefWindowProc` へ 1 度だけ通してから消費します。user32 は「`Alt` 押下後に他キーの
+`WM_SYSKEYDOWN` が `DefWindowProc` を通ったか」でメニューバー活性化の要否を決めるため、黙って
+飲み込むと `Alt` を離した瞬間にメニューバーが開いてしまうからです（`TranslateMessage` は通さない
+ので、未対応ニーモニックの `WM_SYSCHAR` 警告音は鳴りません）。
 
 ---
 
@@ -75,7 +88,7 @@ dispatch()  特殊段 → 束縛テーブル の順
 
 `binding.rs` の 2 つの const が正典です。
 
-- **`BINDINGS: &[Binding]`** — 既定のキー割当。`Binding { chord: Chord{key, ctrl, shift}, scope, command: IDM_* }`。
+- **`BINDINGS: &[Binding]`** — 既定のキー割当。`Binding { chord: Chord{key, ctrl, shift, alt}, scope, command: IDM_* }`。
 - **`COMMAND_CATALOG: &[CommandSpec]`** — `CommandSpec { name, scope, command: IDM_* }`。
   `name` は設定ファイルでユーザーが書く安定したコマンド名（snake_case）。
 
@@ -170,11 +183,12 @@ c("file_hash", Scope::List, menu::IDM_FILE_HASH),
 
 ### 設計上の注意
 
-- **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。3 系統:
+- **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。4 系統:
   (A) 特殊段が消費する `/`・`:`・`S`（単独）・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`、
   (B) per-control ハンドラが素通しする単独の `PageUp`/`PageDown`（`Ctrl` 版はタブ操作の実束縛
   なので対象外）と `F5`（修飾非依存）、(C) `GlobalKeyHandler` がテーブルを経由せず固定コマンドを
-  送る `F11`（プレビュー）・`Shift+Q`（クラウド管理、単独 `Q` は束縛可）。
+  送る `F11`（プレビュー）・`Shift+Q`（クラウド管理、単独 `Q` は束縛可）、(D) OS がウィンドウ操作に
+  使う `Alt+F4`・`Alt+Space`。
 - **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
   刻印です。束縛テーブルが持つのは仮想キーコードで、UI/設定で刻印を提示する際は配列差に注意。
 - **同一キーのフォーカス別動作**: 既定の `I`/`A`/`T`（リスト/ツリーで別コマンド）を*カスタム*で

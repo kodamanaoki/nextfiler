@@ -162,15 +162,15 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_parent,
     },
-    // ナビゲーション履歴の戻る / 進む（#900）。主な入口はマウスのサイドボタン（XBUTTON1/2）で、
-    // メニューバーには載せない（`IDM_NAV_UP` と同じくキーボード / パレット / マウス専用）。
-    // 既定のキー割当が無いため `accel_key` も持たない（付けるのは #1037）。
+    // ナビゲーション履歴の戻る / 進む（#900）。入口はマウスのサイドボタン（XBUTTON1/2）と
+    // キーボードの `Alt+←` / `Alt+→`（#1037）で、メニューバーには載せない（`IDM_NAV_UP` と
+    // 同じくキーボード / パレット / マウス専用）。
     Command {
         id: menu::IDM_NAV_BACK,
         name_key: "cmd-nav-back",
         menu_key: None,
         glyph: None,
-        accel_key: None,
+        accel_key: Some("accel-nav-back"),
         aliases: &["back", "history"],
         in_palette: true,
         enabled: needs_history_back,
@@ -180,7 +180,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-nav-forward",
         menu_key: None,
         glyph: None,
-        accel_key: None,
+        accel_key: Some("accel-nav-forward"),
         aliases: &["forward", "history"],
         in_palette: true,
         enabled: needs_history_forward,
