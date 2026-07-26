@@ -453,7 +453,7 @@ fn test_request_update_timestamps_multi() {
 #[test]
 fn test_update_timestamps_partial_failure_reports_applied_subset() {
     // 途中で失敗しても「実際に適用できた分」を完了通知へ載せる（#939）。これが無いと部分変更が
-    // Undo 履歴に残らず、次の Ctrl+Z が 1 つ前の無関係な操作を取り消してしまう。
+    // Undo 履歴に残らず、次の `Z`（Undo）が 1 つ前の無関係な操作を取り消してしまう。
     use crate::domain::file_system::FileTimestamps;
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());

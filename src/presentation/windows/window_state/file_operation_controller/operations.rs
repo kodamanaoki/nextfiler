@@ -714,7 +714,7 @@ impl FileOperationController {
     ///
     /// `undo` は「全件成功すればこうなる」リスト。完了通知の実績（`TransferUndoInfo`）と
     /// 突き合わせて成功分だけを記録するため、途中キャンセル・部分失敗でも半分改名された
-    /// 状態がそのまま Ctrl+Z で戻せる（成功時のみ記録にすると履歴に穴が空き、次の Undo が
+    /// 状態がそのまま `Z`（Undo）で戻せる（成功時のみ記録にすると履歴に穴が空き、次の Undo が
     /// 1 つ前の操作を取り消してしまう）。
     pub(super) fn submit_batch_rename(
         state: &mut WindowState,

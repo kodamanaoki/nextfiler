@@ -530,7 +530,7 @@ fn build_transfer_record(
 /// Copy/Move レコードを組む。`build_transfer_record` と異なり `clean` を要求しない（失敗時は
 /// 常に非 clean だが、`info.items` は完全コピー済みのトップレベル項目のみを含むため）。
 ///
-/// Explorer 準拠で部分結果は保持し、取り消したいユーザーが Ctrl+Z で消せるようにするのが目的。
+/// Explorer 準拠で部分結果は保持し、取り消したいユーザーが `Z`（Undo）で消せるようにするのが目的。
 /// 安全のため上書きを伴った操作（`overwrote`）は対象外とする（上書きで消えた旧ファイルの復元は
 /// Phase 2）。可逆条件（copy=同一 FS＋ごみ箱能力／move=同一 FS はごみ箱能力／FS 跨ぎは戻し転送で
 /// 可）を満たさない、または完了済み項目が無いときは `None`（記録せず古い Undo を塞がない）。
@@ -649,7 +649,7 @@ impl UndoState {
                         !i.items.is_empty() || i.overwrote || i.move_source_retained
                     });
                     if let Some(record) = build_partial_transfer_record(pt, undo_info) {
-                        // 完了済みの可逆な部分集合は手動 Undo（Ctrl+Z）で取り消せるよう記録する
+                        // 完了済みの可逆な部分集合は手動 Undo（`Z`）で取り消せるよう記録する
                         // （#544, Explorer 準拠: 部分結果は保持し取り消しはユーザー起動）。可逆なレコードが
                         // 得られたときのみ積み、Opaque は積まない（古い Undo を塞がない）。
                         self.undo_stack.push(record);
@@ -712,7 +712,7 @@ impl UndoState {
 
     /// Undo/Redo の逆操作・再適用ジョブが現在 in-flight か（#561）。
     ///
-    /// in-flight 中の連続 Ctrl+Z/Y を抑止して履歴ナビゲーションを 1 件ずつ逐次適用させ、
+    /// in-flight 中の連続 `Z`/`Y` を抑止して履歴ナビゲーションを 1 件ずつ逐次適用させ、
     /// 並行投入による厳密逆順の乱れ・失敗時の押し戻し競合（スタック破綻）を防ぐ。前向き操作
     /// （Forward*）は履歴ナビゲーションではないため対象外。
     pub fn has_inflight_history_job(&self) -> bool {
@@ -1829,7 +1829,7 @@ mod tests {
     #[test]
     fn forward_transfer_failure_with_completed_items_records_undoable_copy() {
         // 途中失敗でも完了済みの可逆な部分集合（clean_info の items）は手動 Undo 用に Copy として
-        // 記録し、Ctrl+Z で取り消せるようにする（#544, Explorer 準拠）。
+        // 記録し、`Z`（Undo）で取り消せるようにする（#544, Explorer 準拠）。
         let mut s = UndoState::default();
         let fs = local_fs();
         let id = JobId::from_raw(12);
