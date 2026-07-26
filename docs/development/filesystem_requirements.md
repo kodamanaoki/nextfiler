@@ -215,7 +215,7 @@ UI スレッドを待たせないこと。
 |------|----------|
 | クレート | `suppaftp` 10（純 Rust・同期・`rustls-ring` feature で既存 `ring` を再利用し新規 C 依存なし） |
 | `Session` | 制御コネクション 1 本（`RustlsFtpStream`）。`ftp://`（平文）と `ftps://`（Explicit TLS）を**単一型**で扱う（`into_secure` を呼ばなければ内部 `DataStream::Tcp` で平文動作）。データ転送は都度データコネクションを張る（**2 チャネル**）。既定 **EPSV**（拡張パッシブ、単一ポート・IPv6 対応で NAT 越えが安定） |
-| `connect` | `Credential::UsernamePassword`（匿名は user=`anonymous`）。`ftps://` は AUTH TLS で昇格し、サーバー証明書を**指紋 TOFU**（`cert_trust`、公的 CA チェーン検証でなく SHA256 指紋を信頼ストアと照合。自己署名・社内 CA サーバーにも接続可能） |
+| `connect` | `Credential::UsernamePassword`（匿名は user=`anonymous`）。`ftps://` は AUTH TLS で昇格し、サーバー証明書を**指紋 TOFU**（`infrastructure::cert_tofu`、公的 CA チェーン検証でなく SHA256 指紋を信頼ストアと照合。自己署名・社内 CA サーバーにも接続可能） |
 | `list_dir` / `stat` | `LIST` を `suppaftp::list::ListParser`（POSIX→DOS フォールバック）で解析。単一 stat コマンドが無いため `stat` は親を LIST して名前一致で引く |
 | `open_read` | `RETR`（`retr_as_stream`）の `DataStream` を `FtpReader`（`Read`）で包み `SessionLease` で 1 本占有。EOF で `finalize_retr_stream`（制御チャネルの 226 を読む）、途中終了は `poison` |
 | `open_write` | `STOR`（`put_with_stream`）の `DataStream` を `FtpWriter`（`Write`）で包む。`flush`/drop で `finalize_put_stream` により転送確定＋エラー検出。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |
@@ -225,9 +225,9 @@ UI スレッドを待たせないこと。
 | `is_fatal_disconnect` | 既定（ソケット断） |
 
 証明書 TOFU の資産は SFTP のホスト鍵 TOFU（`sftp_filesystem::host_key`）を証明書向けに写像したもの
-（`cert_trust`、rustls 非依存で単体テスト可）。公的 CA 検証（webpki-roots 等）は採らず、あらゆる FTPS
-サーバー（自己署名含む）へ TOFU で接続できることを優先した。非 UTF-8 ファイル名・アクティブモード
-（PORT）・FXP・REST レジュームは初回スコープ外（必要時に別 Issue）。
+（`infrastructure::cert_tofu`、rustls 非依存で単体テスト可）。公的 CA 検証（webpki-roots 等）は採らず、
+あらゆる FTPS サーバー（自己署名含む）へ TOFU で接続できることを優先した。非 UTF-8 ファイル名・
+アクティブモード（PORT）・FXP・REST レジュームは初回スコープ外（必要時に別 Issue）。
 
 ### WebDAV（#870）の写像
 

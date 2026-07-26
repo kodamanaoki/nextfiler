@@ -104,7 +104,7 @@ russh = { version = "0.62.2", default-features = false, features = [
 russh-sftp = "2.3.0"
 # FTP / FTPS（#871）。同期 API を使い（`ConnectionProvider` は同期契約）、TLS backend は
 # SFTP と同じく ring を選ぶ（aws-lc-rs の C 依存を避ける）。FTPS の証明書検証は
-# 指紋 TOFU（`ftp_filesystem::cert_trust`）へ差し替えるため webpki-roots は使わない。
+# 指紋 TOFU（`infrastructure::cert_tofu`）へ差し替えるため webpki-roots は使わない。
 suppaftp = { version = "10.0.1", default-features = false, features = [
     "rustls-ring",
 ] }
