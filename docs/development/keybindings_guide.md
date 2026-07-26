@@ -186,7 +186,7 @@ c("file_hash", Scope::List, menu::IDM_FILE_HASH),
 - **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。4 系統:
   (A) 特殊段が消費する `/`・`:`・`S`（単独）・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`、
   (B) per-control ハンドラが素通しする単独の `PageUp`/`PageDown`（`Ctrl` 版はタブ操作の実束縛
-  なので対象外）と `F5`（修飾非依存）、(C) `GlobalKeyHandler` がテーブルを経由せず固定コマンドを
+  なので対象外）、(C) `GlobalKeyHandler` がテーブルを経由せず固定コマンドを
   送る `F11`（プレビュー）・`Shift+Q`（クラウド管理、単独 `Q` は束縛可）、(D) OS がウィンドウ操作に
   使う `Alt+F4`・`Alt+Space`。
 - **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の

@@ -127,7 +127,7 @@ mode = "system"
 #   - Enter / Esc / Tab / Backspace
 #   - 単独の PageUp / PageDown（コンポーネント既定のページ移動へ素通し。
 #     ただし Ctrl+PageUp / Ctrl+PageDown はタブ切替として割当可）
-#   - F5（更新）・F11（プレビュー切替）・Shift+Q（クラウド管理）は固定の内部処理が
+#   - F11（プレビュー切替）・Shift+Q（クラウド管理）は固定の内部処理が
 #     先に握るため割当不可
 #   - Alt+F4（ウィンドウを閉じる）・Alt+Space（システムメニュー）は OS が使うため割当不可
 #
@@ -148,7 +148,7 @@ mode = "system"
 #     rename rename_inline
 #     toggle_registered_folder pin_folder undo redo copy_path copy_name
 #     pane_sync_to_other pane_sync_from_other
-#     view_single_pane view_dual_pane view_tree omnibar_edit
+#     view_single_pane view_dual_pane view_tree omnibar_edit refresh
 #     nav_goto registered_folders_dialog nav_root nav_back nav_forward
 #     tab_new tab_close tab_prev tab_next
 #   リストフォーカス専用:

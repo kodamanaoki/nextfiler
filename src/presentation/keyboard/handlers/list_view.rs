@@ -128,13 +128,6 @@ mod tests {
                 "PageDown も同様",
             ),
             (
-                VK_F5.0,
-                false,
-                false,
-                Outcome::PassThrough,
-                "F5 は is_navigation_key が修飾を無視して素通しする",
-            ),
-            (
                 VK_RETURN.0,
                 false,
                 false,
@@ -197,7 +190,14 @@ mod tests {
                 false,
                 false,
                 Outcome::Forward(VK_F2.0),
-                "F2 = 名前の変更（F5 と違い横取りする）",
+                "F2 = 名前の変更",
+            ),
+            (
+                VK_F5.0,
+                false,
+                false,
+                Outcome::Forward(VK_F5.0),
+                "F5 = 最新の情報に更新（#1044 で is_navigation_key の素通しから外した）",
             ),
             (
                 KEY_BACKSLASH,

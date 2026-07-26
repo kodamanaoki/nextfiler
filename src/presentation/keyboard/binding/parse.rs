@@ -15,8 +15,8 @@
 use super::Chord;
 use crate::presentation::keyboard::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F4, VK_F5, VK_F11, VK_HOME,
-    VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F4, VK_F11, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 /// 名前付きキー（複数文字トークン）→ 仮想キーコード。小文字で照合する。別名を含む。
@@ -188,8 +188,6 @@ pub fn format_chord(chord: Chord) -> String {
 /// - 単独（非 `Ctrl`）の `PageUp` / `PageDown`。#878 で「単独押下のページ移動を温存」する
 ///   ため素通しされる。`Ctrl+PageUp` / `Ctrl+PageDown`（タブ操作）は
 ///   [`GlobalKeyHandler`](super::super::handlers::global) が先に拾って dispatch へ転送するため予約しない。
-/// - `F5`（修飾に依らず）。`list_view` の `is_navigation_key` が修飾を無視して素通しし、
-///   Ctrl 版の実束縛も無いため全修飾を予約する。
 ///
 /// **C. [`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず固定コマンドを送る**:
 /// - `F11`（プレビュー切替。修飾に依らず）
@@ -213,11 +211,8 @@ pub fn is_reserved(chord: Chord) -> bool {
         return true;
     }
     // B. per-control ハンドラが素通しするキー。PageUp/PageDown は単独のみ（Ctrl 版は
-    //    タブ操作の実束縛）。F5 は修飾非依存で素通しされる。
+    //    タブ操作の実束縛）。`F5` はかつてここにあったが、#1044 で更新コマンドの実束縛になった。
     if !chord.ctrl && (k == VK_PRIOR.0 || k == VK_NEXT.0) {
-        return true;
-    }
-    if k == VK_F5.0 {
         return true;
     }
     // C. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。
@@ -353,12 +348,9 @@ mod tests {
         assert!(is_reserved(Chord::plain(VK_ESCAPE.0)));
         assert!(is_reserved(Chord::plain(VK_TAB.0)));
         // 単独のページ移動キー（per-control ハンドラが素通しする）。
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_F11, VK_NEXT, VK_PRIOR};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F11, VK_NEXT, VK_PRIOR};
         assert!(is_reserved(Chord::plain(VK_PRIOR.0)));
         assert!(is_reserved(Chord::plain(VK_NEXT.0)));
-        // F5 は修飾非依存で予約（list_view が修飾を無視して素通しする）。
-        assert!(is_reserved(Chord::plain(VK_F5.0)));
-        assert!(is_reserved(Chord::ctrl(VK_F5.0)));
         // GlobalKeyHandler が固定コマンドを送る F11（修飾非依存）と Shift+Q。
         assert!(is_reserved(Chord::plain(VK_F11.0)));
         assert!(is_reserved(Chord::ctrl(VK_F11.0)));
@@ -373,7 +365,7 @@ mod tests {
 
     #[test]
     fn non_reserved_defaults_pass() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NEXT, VK_PRIOR};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_NEXT, VK_PRIOR};
         // 既定で使う通常のコマンドキーは予約に該当しない。
         // Ctrl+PageUp/PageDown（タブ操作の実束縛）と単独 Q（登録フォルダートグル）も予約しない。
         for c in [
@@ -387,6 +379,10 @@ mod tests {
             // 履歴移動の既定（#1037）。
             Chord::alt(VK_LEFT.0),
             Chord::alt(VK_RIGHT.0),
+            // 更新の既定（#1044）。かつては予約だったが実束縛になった。Ctrl 併用も
+            // 修飾フォールバックで更新へ落ちるため予約しない。
+            Chord::plain(VK_F5.0),
+            Chord::ctrl(VK_F5.0),
         ] {
             assert!(!is_reserved(c), "{c:?} を予約扱いしてはいけない");
         }

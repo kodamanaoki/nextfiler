@@ -47,8 +47,8 @@ use crate::domain::config::AppConfig;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_END, VK_F2, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT,
-    VK_SPACE,
+    VK_DELETE, VK_END, VK_F2, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RIGHT, VK_SPACE,
 };
 
 /// フォーカス文脈。同じ chord がフォーカス位置で別コマンドになる現状を表現する。
@@ -222,6 +222,10 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_2), Scope::Any, menu::IDM_VIEW_DUAL_PANE),
     b(Chord::plain(KEY_3), Scope::Any, menu::IDM_VIEW_TREE),
     b(Chord::plain(KEY_4), Scope::Any, menu::IDM_OMNIBAR_EDIT),
+    // 最新の情報に更新（#1044）。Explorer / 一般的なファイラー標準の `F5`。実行先は
+    // メニュー「表示 > 最新の情報に更新」と同じ `IDM_VIEW_REFRESH`（アクティブペインの再列挙）で、
+    // ツリーフォーカス時も対象はアクティブペインなので `Any`。
+    b(Chord::plain(VK_F5.0), Scope::Any, menu::IDM_VIEW_REFRESH),
     // ナビゲーション。
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
     b(
@@ -338,6 +342,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     c("view_dual_pane", Scope::Any, menu::IDM_VIEW_DUAL_PANE),
     c("view_tree", Scope::Any, menu::IDM_VIEW_TREE),
     c("omnibar_edit", Scope::Any, menu::IDM_OMNIBAR_EDIT),
+    c("refresh", Scope::Any, menu::IDM_VIEW_REFRESH),
     c("nav_goto", Scope::Any, menu::IDM_NAV_GOTO),
     c(
         "registered_folders_dialog",
@@ -688,6 +693,28 @@ mod tests {
         }
     }
 
+    /// 最新の情報に更新（#1044）。`F5` はフォーカス非依存で、修飾フォールバックにより
+    /// `Ctrl+F5` / `Shift+F5` も同じ更新コマンドへ落ちる（Explorer と同じ体感）。
+    /// 横取り対象でもあること（リストの既定へ素通しさせない）を併せて押さえる。
+    #[test]
+    fn f5_is_bound_to_refresh_in_both_scopes() {
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::plain(VK_F5.0), scope),
+                Some(menu::IDM_VIEW_REFRESH)
+            );
+            assert_eq!(
+                command_for(Chord::ctrl(VK_F5.0), scope),
+                Some(menu::IDM_VIEW_REFRESH)
+            );
+            assert_eq!(
+                command_for(Chord::shift(VK_F5.0), scope),
+                Some(menu::IDM_VIEW_REFRESH)
+            );
+        }
+        assert!(intercept_in_view(VK_F5.0));
+    }
+
     #[test]
     fn shift_l_is_registered_dialog_in_both_scopes() {
         for scope in [Scope::List, Scope::Tree] {
@@ -884,7 +911,7 @@ mod tests {
     #[test]
     fn unbound_chords_fall_through_to_the_control() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            VK_BACK, VK_DOWN, VK_F5, VK_F6, VK_F7, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+            VK_BACK, VK_DOWN, VK_F6, VK_F7, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
         };
         for key in [
             VK_UP.0,
@@ -894,7 +921,6 @@ mod tests {
             VK_RETURN.0,
             VK_TAB.0,
             VK_BACK.0,
-            VK_F5.0,
             VK_F6.0,
             VK_F7.0,
             KEY_F,
