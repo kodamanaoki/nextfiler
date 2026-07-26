@@ -460,6 +460,113 @@ fn pane_sync_does_nothing_when_both_panes_are_already_on_the_same_path() {
     );
 }
 
+/// 履歴を 2 段積んでからアクティブペインを `C:\test_dir` へ戻す（#900 のテスト前提）。
+///
+/// 初期パス `C:\` は `MockFileSystem` に実体が無く列挙できないため、履歴の起点には使えない。
+/// 実体のある 2 フォルダーを経由して積む。
+fn setup_with_history() -> TestSetup {
+    use crate::presentation::windows::window_state::NavigationController;
+
+    let mut setup = TestSetup::new();
+    for path in ["C:\\test_dir", "C:\\other_dir"] {
+        NavigationController::set_path(&mut setup.state, 0, VirtualPath::from_string(path))
+            .expect("履歴を積めるべき");
+    }
+    setup
+}
+
+/// マウスの戻るボタン（[`menu::IDM_NAV_BACK`]）で、アクティブペインが履歴の一つ前へ
+/// ナビゲートすること（#900）。投入された列挙要求のパスで結線を観測する。
+#[test]
+fn nav_back_navigates_the_active_pane_to_the_previous_history_entry() {
+    let mut setup = setup_with_history();
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_NAV_BACK as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("履歴の一つ前への列挙要求が投入されるべき");
+    assert_eq!(
+        requested,
+        VirtualPath::from_string("C:\\test_dir"),
+        "一つ前の履歴へ戻るべき"
+    );
+    assert!(
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .is_some(),
+        "アクティブタブに列挙ジョブが載るべき"
+    );
+}
+
+/// マウスの進むボタン（[`menu::IDM_NAV_FORWARD`]）は逆方向へ進むこと（#900）。
+/// 戻ると取り違えていないことを固定する。
+#[test]
+fn nav_forward_navigates_the_active_pane_to_the_next_history_entry() {
+    let mut setup = setup_with_history();
+    // 進み先を作る。同期 `go_back` は列挙成功時のみ index を確定するため、実体のある
+    // `C:\test_dir` へ戻ることで履歴位置が 1 つ手前に確定する。
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .go_back()
+        .expect("実体のあるフォルダーへは戻れるべき");
+    assert!(
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .can_go_forward(),
+        "戻った直後は進み先があるべき"
+    );
+
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_NAV_FORWARD as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("履歴の一つ先への列挙要求が投入されるべき");
+    assert_eq!(
+        requested,
+        VirtualPath::from_string("C:\\other_dir"),
+        "一つ先の履歴へ進むべき"
+    );
+}
+
+/// 進み先が無い状態で「進む」を実行しても落ちず、現在パスの再列挙へフォールバックすること
+/// （#900）。`prepare_go_forward` の `peek_forward == None` 分岐を固定する。
+#[test]
+fn nav_forward_without_history_falls_back_to_refreshing_the_current_path() {
+    let mut setup = setup_with_history();
+    let current = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .clone();
+    assert!(
+        !setup.state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .can_go_forward(),
+        "履歴の末尾に居るので進み先は無いはず"
+    );
+
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_NAV_FORWARD as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("再列挙の要求が投入されるべき");
+    assert_eq!(requested, current, "現在パスの再列挙にとどまるべき");
+}
+
 /// シングルペイン表示では同期先が無いため、コマンドは消費するがナビゲートしないこと（#869）。
 #[test]
 fn pane_sync_does_nothing_in_single_pane_view() {
