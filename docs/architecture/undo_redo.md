@@ -78,7 +78,7 @@ Application   JobManager (job_manager.rs)
   `plan.applicable()` から「全件成功すればこうなる」リストを `PendingBatchRename` として持ち、
   完了時に**実際に改名できた対**（`TransferUndoInfo`）と突き合わせて成功分だけを確定する。
   進捗ダイアログからキャンセルできる（#935）ため部分完了は通常に起こり得るが、その場合も
-  半分改名された状態をそのまま Ctrl+Z で戻せる。
+  半分改名された状態をそのまま `Z`（Undo）で戻せる。
 
 ## 可逆性の判定（`is_undoable`）
 
@@ -246,7 +246,8 @@ FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」
 
 ## キーバインドと UI 連携
 
-- **キー**: コマンドキー方式で `Z` = Undo、`Y` = Redo（`keyboard/file_ops.rs`、`KEY_Z`/`KEY_Y`）。
+- **キー**: コマンドキー方式で `Z` = Undo、`Y` = Redo（`keyboard/binding.rs` の `BINDINGS`、
+  `KEY_Z`/`KEY_Y`）。`Ctrl`+英字はインクリメンタルサーチの予約なので `Ctrl+Z`/`Ctrl+Y` は無い。
   ツリーフォーカス時はリストへ流さないコマンドキー扱い。
 - **メニュー**: Edit メニューの「取り消し(Z)」/「やり直し(Y)」（`IDM_EDIT_UNDO` = 129 /
   `IDM_EDIT_REDO` = 130）。`command_handler/file_ops.rs` が同じ `perform_undo`/`perform_redo` を呼ぶ。
