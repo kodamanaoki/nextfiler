@@ -51,6 +51,13 @@ pub(super) struct InlineEdit {
     brush: Option<HBRUSH>,
     /// 終了処理の再入防止。`DestroyWindow` が誘発する `WM_KILLFOCUS` で二重に走らせない。
     finishing: bool,
+    /// アプリの非アクティブ化でフォーカスを手放したまま編集を続けている状態。
+    ///
+    /// 別アプリへ切り替えると EDIT は `WM_KILLFOCUS`（`wparam` = NULL）を受けるが、編集は
+    /// 畳まない。戻ってきたとき Windows がフォーカスを**リストビュー側**へ戻すことがあり、
+    /// そのままだとキー入力が一覧のコマンド（`A` = 属性変更 等）として食われる。この旗が
+    /// 立っている間の `WM_SETFOCUS` は EDIT へ委譲する（[`refocus_if_parked`]）。
+    focus_parked: bool,
     /// 確定した `(表示 index, 新しい名前)`。親が `take_pending_rename` で引き取る。
     pending: Option<(usize, String)>,
 }
@@ -241,6 +248,7 @@ pub(super) fn finish(hwnd: HWND, commit: bool) {
     let index = state.inline.index;
     let original = std::mem::take(&mut state.inline.original);
     state.inline.hwnd = None;
+    state.inline.focus_parked = false;
     let brush = state.inline.brush.take();
 
     unsafe {
@@ -388,6 +396,8 @@ unsafe extern "system" fn edit_subclass_proc(
                 // 非アクティブ化では編集を閉じない）。
                 if wparam.0 != 0 {
                     post_finish(hwnd, true);
+                } else {
+                    park_focus(hwnd);
                 }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
@@ -397,6 +407,48 @@ unsafe extern "system" fn edit_subclass_proc(
             }
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+/// アプリの非アクティブ化でフォーカスを手放したことを親ビューへ記録する。
+///
+/// 戻ってきたときにフォーカスを EDIT へ引き戻すための目印（[`refocus_if_parked`]）。
+fn park_focus(edit: HWND) {
+    let Ok(parent) = (unsafe { GetParent(edit) }) else {
+        return;
+    };
+    if let Some(state) = unsafe { state_mut(parent) }
+        && state.inline.hwnd == Some(edit)
+    {
+        state.inline.focus_parked = true;
+    }
+}
+
+/// リストビューがフォーカスを得たとき、それが「アプリ復帰でフォーカスが一覧へ戻された」ものなら
+/// EDIT へ委譲する。委譲したら `true`（呼び出し側は以降のフォーカス処理を行わない）。
+///
+/// EDIT は破棄していないため、フォーカスを戻すだけで**キャレット位置と選択範囲はそのまま**
+/// 復元される。ユーザーが一覧をクリックした場合はこの旗が立たない（EDIT の `WM_KILLFOCUS` の
+/// `wparam` に移動先が入るため確定側へ進む）ので、クリックでの確定を妨げない。
+pub(super) fn refocus_if_parked(hwnd: HWND) -> bool {
+    let edit = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return false;
+        };
+        if !state.inline.focus_parked {
+            return false;
+        }
+        state.inline.focus_parked = false;
+        state.inline.hwnd
+    };
+    match edit {
+        Some(edit) => {
+            unsafe {
+                let _ = SetFocus(Some(edit));
+            }
+            true
+        }
+        None => false,
     }
 }
 

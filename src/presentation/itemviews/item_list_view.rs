@@ -1696,6 +1696,12 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_SETFOCUS => {
+                // インラインリネーム（#899）中にアプリが非アクティブ化され、復帰でフォーカスが
+                // 一覧へ戻された場合は EDIT へ引き渡す（そのままだとキー入力が一覧のコマンドとして
+                // 食われる）。委譲したらここで終わり。
+                if inline_edit::refocus_if_parked(hwnd) {
+                    return LRESULT(0);
+                }
                 // ネイティブ ListView の NM_SETFOCUS 相当。親がアクティブペイン切替に使う。
                 // 即時フィルタ中（#642）で可視のフォーカス行が無ければ先頭可視行を選ぶ
                 // （フィルタ前のフォーカス行が隠れているケースの起点作り）。
