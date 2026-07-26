@@ -382,13 +382,14 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// インラインリネーム（#899、`F2`）の入口。アクティブペインのフォーカス行でその場編集を
+    /// インラインリネーム（#899、`F2`）の入口。フォーカスのあるペインの対象でその場編集を
     /// 開始する。
     ///
     /// 開始できるのは「コンテンツペインの List / Grid で、単一選択（またはチェック無しの
-    /// フォーカス行）」のとき。複数選択は一括リネーム、ツリーフォーカス・ビュー不在は従来の
-    /// ダイアログへ [`Self::handle_rename_path`] に委ねてフォールバックする。
-    /// 確定は `ILVN_RENAME_COMMIT` 経由で [`Self::commit_inline_rename`] へ戻ってくる。
+    /// フォーカス行）」または「ツリーの実ディレクトリノード（#1050）」のとき。複数選択は一括
+    /// リネーム、疑似ノード・ビュー不在は従来のダイアログへ [`Self::handle_rename_path`] に
+    /// 委ねてフォールバックする（`R` と同じ挙動）。確定は `ILVN_RENAME_COMMIT` 経由で
+    /// [`Self::commit_inline_rename`] / [`Self::commit_inline_rename_tree`] へ戻ってくる。
     ///
     /// **`..`（親ディレクトリ）は空振りさせる**。指しているのはカレントの親そのもので、改名して
     /// よい対象ではない。ダイアログへ落としても「親フォルダーの改名ダイアログ」が出るだけで
@@ -397,9 +398,19 @@ impl FileOperationController {
         // ツリーにフォーカスがあるときの対象は**ツリーの選択フォルダー**（[`Self::get_selected_items`]
         // と同じ規則）。一覧には常にフォーカス行が残っているため、ここで分けないと「ツリー上の
         // フォルダーを改名しようとして F2 を押したら、無関係な一覧項目のその場編集が始まる」に
-        // なる。ツリーのノードはインライン編集の UI を持たないのでダイアログへ委ねる。
+        // なる。
         if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
-            Self::handle_rename_path(state, window);
+            let started = TreeController::renamable_selected_tree_node(state).is_some_and(|node| {
+                state
+                    .ui
+                    .tree_view_state
+                    .view
+                    .as_ref()
+                    .is_some_and(|tv| tv.begin_inline_rename_node(node))
+            });
+            if !started {
+                Self::handle_rename_path(state, window);
+            }
             return;
         }
         // 複数選択のときは一括リネーム側の判断に従う（インラインは単一の UI）。
@@ -477,6 +488,53 @@ impl FileOperationController {
         // 編集開始から確定までの間に一覧が入れ替わった場合に備え、確定時点の行を真とする。
         // 一覧差分（`apply_diff`）はインライン編集を畳むため、ここへ来るのは同一行のまま。
         Self::submit_single_rename(state, window, item.path.clone(), item.name, new_name, fs);
+    }
+
+    /// ツリーのインラインリネーム（#1050）の確定。ノードハンドルからパス・表示名・FS を解決し、
+    /// ダイアログ経路と同じ [`Self::submit_single_rename`] へ合流する（Undo も同一）。
+    ///
+    /// 対象は**表示 index ではなくノードハンドル**で受け取る。編集中に差分更新や遅延ロードが
+    /// 走ると表示順は動くが、ハンドルは展開/折り畳みを跨いで不変のため別ノードを改名しない。
+    pub fn commit_inline_rename_tree(
+        state: &mut WindowState,
+        window: HWND,
+        node: usize,
+        new_name: String,
+    ) {
+        let Some(vpath) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
+            return;
+        };
+        let Some(current_name) = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .and_then(|tv| tv.node_text(node))
+        else {
+            return;
+        };
+        // FS は **ノードのパス**から解決する。ツリーはアクティブペインと別の場所を指しうるため
+        //（ローカルを開いたままクラウドのノードを改名する等）、ペインの FS では別 FS へ投げる。
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let fs = match state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(&vpath)
+        {
+            Ok(fs) => fs,
+            Err(e) => {
+                log::error!("Failed to resolve filesystem for tree rename: {}", e);
+                return;
+            }
+        };
+        Self::submit_single_rename(
+            state,
+            window,
+            vpath.to_path_buf(),
+            current_name,
+            new_name,
+            fs,
+        );
     }
 
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
@@ -2346,6 +2404,70 @@ mod tests {
             // 観測用のハンドルを控えてから差し込む（`Box<dyn ...>` へ入れた後は中を覗けない）。
             let observed = lv.inline_rename_at.clone();
             state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert_eq!(observed.lock().unwrap().is_some(), *should_request, "{why}");
+        }
+    }
+
+    /// ツリーフォーカス時の `F2`（#1050）。実ディレクトリのノードならその場編集を開始し、
+    /// 疑似ノード（ここではセクション見出し）へは**開始要求すら出さず**、`R` と同じダイアログ
+    /// 経路へ落とす。
+    #[test]
+    fn inline_rename_starts_on_tree_node_but_not_on_pseudo_node() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockTreeView;
+        use windows::Win32::Foundation::HWND;
+
+        let dir_item = |path: &str, name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+
+        // (選択するノードの添字, 開始要求が出るか, 説明)
+        let cases: &[(usize, bool, &str)] = &[
+            (0, false, "「ドライブ」セクション見出しはダイアログ経路へ"),
+            (2, true, "実フォルダーのノードはその場編集"),
+        ];
+
+        for (selected, should_request, why) in cases {
+            let mut state = create_test_state();
+            state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+            // ルート: [drives:// 見出し, C:\dir]。C:\dir を展開して C:\dir\sub を子に持たせる。
+            let tv = MockTreeView::new(vec![
+                dir_item(DRIVES_ROOT_PATH, "Drives"),
+                dir_item("C:\\dir", "dir"),
+            ]);
+            tv.expand_node(1);
+            let children =
+                TreeViewOperation::set_children(&tv, 1, vec![dir_item("C:\\dir\\sub", "sub")]);
+            let nodes = [0usize, 1, children[0]];
+            TreeViewOperation::select_node(&tv, nodes[*selected]);
+            let observed = tv.inline_rename_at.clone();
+            state.ui.tree_view_state.view = Some(Box::new(tv));
+            for (node, path) in [
+                (0usize, DRIVES_ROOT_PATH),
+                (1, "C:\\dir"),
+                (children[0], "C:\\dir\\sub"),
+            ] {
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .insert(node, VirtualPath::Physical(PathBuf::from(path)));
+            }
 
             FileOperationController::handle_inline_rename(&mut state, HWND::default());
 

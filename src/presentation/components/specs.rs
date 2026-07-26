@@ -320,6 +320,12 @@ pub trait TreeViewOperation {
     fn node_children(&self, node: usize) -> Vec<usize>;
     /// ノード `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持）。
     fn node_text(&self, node: usize) -> Option<String>;
+    /// ノード `node` の親ハンドル（ルートは `None`）。ノードの性質にはパスからは判別できず
+    /// **所属セクションで決まる**ものがある（`pinned://` 直下のピン留め項目は実フォルダーの
+    /// パスを持つが改名させない #1050）。その判定に使う。既定 `None`。
+    fn node_parent(&self, _node: usize) -> Option<usize> {
+        None
+    }
     /// ノード `node` が子取得済みか（未ロードのコンテナ展開時に遅延ロードが要る判定）。
     fn is_node_loaded(&self, node: usize) -> bool;
     /// ノード `node` が現在展開されているか（ツリー監視の対象収集に使う #537）。
@@ -349,6 +355,20 @@ pub trait TreeViewOperation {
     }
     /// 展開され子取得待ちのノードハンドルを取り出す（`ILVN_EXPAND_NEEDED` 受信時）。
     fn take_pending_expand(&self) -> Option<usize>;
+    /// インラインリネーム（#1050）をノード `node` の行で開始する。名前セルの矩形に `EDIT` を
+    /// 重ね、拡張子を除く basename を選択した状態でフォーカスを移す。開始できたら `true`。
+    /// 折り畳まれていて可視でない場合などは `false` を返し、呼び出し側は従来のリネーム
+    /// ダイアログへフォールバックする。**改名してよいノードかの判断は呼び出し側の責務**
+    /// （ビューは FS もセクション構成も知らない）。既定 `false`。
+    fn begin_inline_rename_node(&self, _node: usize) -> bool {
+        false
+    }
+    /// インラインリネームが確定した `(ノードハンドル, 入力された新しい名前)` を取り出す
+    /// （取り出すとクリアする）。`ILVN_RENAME_COMMIT` 受信時に呼ぶ。表示 index ではなく
+    /// ノードハンドルで返すのは、編集中の差分適用・遅延ロードで表示順が動くため。既定 `None`。
+    fn take_pending_rename_node(&self) -> Option<(usize, String)> {
+        None
+    }
     /// 現在可視なノードハンドル列（ロール解決の対象収集に使う）。
     fn visible_nodes(&self) -> Vec<usize>;
     /// 現在の可視範囲（既定 default。将来の拡張用）。

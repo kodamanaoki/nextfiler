@@ -1,9 +1,11 @@
-//! リストビュー内のインラインリネーム（#899）。
+//! ビュー内のインラインリネーム（#899 リスト/グリッド、#1050 ツリー）。
 //!
 //! Explorer の `F2` 相当。名前セルの矩形へ `EDIT` コントロールを重ね、拡張子を除く basename を
 //! 選択した状態で編集させる。確定すると親へ [`ILVN_RENAME_COMMIT`] を送り、親が
 //! [`ItemListView::take_pending_rename`](super::ItemListView::take_pending_rename) で
 //! `(表示 index, 新しい名前)` を引き取って既存の改名ジョブ経路（Undo 登録込み）へ流す。
+//! ツリーモードでは表示 index の代わりに**安定なノードハンドル**を返す
+//! （[`ItemListView::take_pending_rename_node`](super::ItemListView::take_pending_rename_node)）。
 //! ビュー側はファイルシステムを一切知らない。
 //!
 //! 設計上のポイント:
@@ -45,6 +47,11 @@ pub(super) struct InlineEdit {
     hwnd: Option<HWND>,
     /// 編集対象の表示 index。
     index: usize,
+    /// 編集対象のノードハンドル（ツリーモードのみ `Some`, #1050）。
+    ///
+    /// ツリーは差分更新（#549）や遅延ロードで表示 index が動くため、確定を表示 index で親へ
+    /// 渡すと別ノードを改名しかねない。展開/折り畳みで不変なアリーナ index を確定キーにする。
+    node: Option<usize>,
     /// 編集開始時の名前。無変更なら改名を投げないための基準。
     original: String,
     /// EDIT の背景ブラシ（`WM_CTLCOLOREDIT` で返す）。編集終了時に破棄する。
@@ -58,8 +65,9 @@ pub(super) struct InlineEdit {
     /// そのままだとキー入力が一覧のコマンド（`A` = 属性変更 等）として食われる。この旗が
     /// 立っている間の `WM_SETFOCUS` は EDIT へ委譲する（[`refocus_if_parked`]）。
     focus_parked: bool,
-    /// 確定した `(表示 index, 新しい名前)`。親が `take_pending_rename` で引き取る。
-    pending: Option<(usize, String)>,
+    /// 確定した `(表示 index, ノードハンドル, 新しい名前)`。親が `take_pending_rename`
+    /// （リスト/グリッド）または `take_pending_rename_node`（ツリー）で引き取る。
+    pending: Option<(usize, Option<usize>, String)>,
 }
 
 // ============================================================
@@ -94,9 +102,29 @@ pub(super) fn frame_rect(state: &ViewState) -> Option<RECT> {
     })
 }
 
-/// 確定した `(表示 index, 新しい名前)` を取り出す（取り出すとクリアする）。
+/// 確定した `(表示 index, 新しい名前)` を取り出す（取り出すとクリアする）。ツリーの確定
+/// （ノードハンドル基準）はここでは返さない（[`take_pending_node`] が受け持つ）。
 pub(super) fn take_pending(state: &mut ViewState) -> Option<(usize, String)> {
-    state.inline.pending.take()
+    match state.inline.pending.take()? {
+        (index, None, name) => Some((index, name)),
+        // ツリーの確定を表示 index で流すと別ノードを改名しかねない。取り違えても捨てず戻す。
+        other => {
+            state.inline.pending = Some(other);
+            None
+        }
+    }
+}
+
+/// 確定した `(ノードハンドル, 新しい名前)` を取り出す（取り出すとクリアする、#1050）。
+/// ツリーモード以外の確定はここでは返さない。
+pub(super) fn take_pending_node(state: &mut ViewState) -> Option<(usize, String)> {
+    match state.inline.pending.take()? {
+        (_, Some(node), name) => Some((node, name)),
+        other => {
+            state.inline.pending = Some(other);
+            None
+        }
+    }
 }
 
 // ============================================================
@@ -105,8 +133,9 @@ pub(super) fn take_pending(state: &mut ViewState) -> Option<(usize, String)> {
 
 /// 表示順 `index` の行でインライン編集を開始する。開始できたら `true`。
 ///
-/// ツリーモード・範囲外・`..`（親ディレクトリ）では開始しない（呼び出し側がダイアログへ
-/// フォールバックする）。
+/// 範囲外・`..`（親ディレクトリ）では開始しない（呼び出し側がダイアログへフォールバックする）。
+/// ツリーモードでは確定キーにするノードハンドルを控える（#1050）。**改名してよいノードかの
+/// 判断はここでは行わない**（ビューは FS もセクション構成も知らない）。呼び出し側の責務。
 pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
@@ -117,10 +146,20 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     if state.inline.hwnd.is_some() {
         return true;
     }
-    // ツリーはノードの改名 UI を持たない。
-    if state.mode == ViewMode::Tree {
-        return false;
-    }
+    let node = if state.mode == ViewMode::Tree {
+        // ツリーは確定までにノードが動き得るのでハンドルが要る。引けないなら開始しない。
+        let Some(node) = state
+            .model
+            .as_deref()
+            .and_then(|m| m.as_tree())
+            .and_then(|t| t.node_at_visible(index))
+        else {
+            return false;
+        };
+        Some(node)
+    } else {
+        None
+    };
     let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {
         return false;
     };
@@ -183,6 +222,7 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
 
     state.inline.hwnd = Some(edit);
     state.inline.index = index;
+    state.inline.node = node;
     state.inline.original = roles.name;
     state.inline.finishing = false;
     state.inline.brush = Some(unsafe { CreateSolidBrush(state.palette.bg) });
@@ -246,6 +286,7 @@ pub(super) fn finish(hwnd: HWND, commit: bool) {
         None
     };
     let index = state.inline.index;
+    let node = state.inline.node.take();
     let original = std::mem::take(&mut state.inline.original);
     state.inline.hwnd = None;
     state.inline.focus_parked = false;
@@ -276,7 +317,7 @@ pub(super) fn finish(hwnd: HWND, commit: bool) {
     };
     state.inline.finishing = false;
     if let Some(name) = commit_name {
-        state.inline.pending = Some((index, name));
+        state.inline.pending = Some((index, node, name));
         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_RENAME_COMMIT);
     }
 }

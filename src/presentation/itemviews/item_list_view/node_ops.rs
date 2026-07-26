@@ -34,6 +34,15 @@ impl ItemListView {
             .and_then(|t| t.node_text(node))
     }
 
+    /// ノード `node` の親ハンドル（ルートは `None`）。所属セクションで決まる性質（`pinned://`
+    /// 直下は改名不可 #1050）を駆動側が判定するのに使う。
+    pub fn node_parent(&self, node: usize) -> Option<usize> {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.model.as_deref())
+            .and_then(|m| m.as_tree())
+            .and_then(|t| t.node_parent(node))
+    }
+
     /// ノード `node` が子取得済みか。未ロードのコンテナ展開時に遅延ロードが要る判定に使う
     /// （ネイティブ TreeView の「ダミー子あり」判定の置き換え）。
     pub fn is_node_loaded(&self, node: usize) -> bool {
@@ -107,6 +116,8 @@ impl ItemListView {
     }
 
     fn set_node_expanded(&self, node: usize, expanded: bool) {
+        // 展開/折り畳みで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -155,6 +166,8 @@ impl ItemListView {
     /// 展開済みノード `parent` へ子 `item` を 1 件追加し、そのハンドルを返す（既存子は保持）。
     /// ネイティブ TreeView の単発 `insert_item` 相当（SharePoint サイト/ライブラリの動的追加用）。
     pub fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
+        // 挿入で表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        inline_edit::cancel(self.handle);
         let state = (unsafe { state_mut(self.handle) })?;
         let prev_selected = current_selected_node(state);
         let (handle, count) = {
@@ -173,6 +186,8 @@ impl ItemListView {
     /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルートの refresh 用）。
     /// ネイティブ TreeView の `delete_children` + ダミー再挿入の置き換え。
     pub fn reset_node_children(&self, node: usize) {
+        // 子ごと消えるため編集中の行が別ノードを指しうる。畳む（#1050）。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -194,6 +209,8 @@ impl ItemListView {
     /// ノード `parent` の子 `child` を取り除く（ツリー差分更新の REMOVED 用 #549）。除去できたら
     /// `true`。子削除で表示 index がズレても選択を同じノードへ維持する。
     pub fn remove_child(&self, parent: usize, child: usize) -> bool {
+        // 除去で表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
         };
@@ -219,6 +236,9 @@ impl ItemListView {
     /// ノード `parent` の子 `child` の表示元データを `item` へ差し替え、表示位置を再ソートする
     /// （ツリー差分更新の RENAMED 用 #549）。並び替えで表示 index がズレても選択を同じノードへ維持する。
     pub fn update_child(&self, parent: usize, child: usize, item: FileItem) {
+        // 並べ替えで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        // 自分の改名結果が差分で返ってくる経路もここを通るが、そのときは既に編集は終わっている。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };

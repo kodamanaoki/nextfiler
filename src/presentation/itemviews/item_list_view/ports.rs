@@ -247,6 +247,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn node_text(&self, node: usize) -> Option<String> {
         self.node_text(node)
     }
+    fn node_parent(&self, node: usize) -> Option<usize> {
+        self.node_parent(node)
+    }
     fn is_node_loaded(&self, node: usize) -> bool {
         self.is_node_loaded(node)
     }
@@ -282,6 +285,12 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn take_pending_expand(&self) -> Option<usize> {
         self.take_pending_expand()
+    }
+    fn begin_inline_rename_node(&self, node: usize) -> bool {
+        self.begin_inline_rename_node(node)
+    }
+    fn take_pending_rename_node(&self) -> Option<(usize, String)> {
+        self.take_pending_rename_node()
     }
     fn visible_nodes(&self) -> Vec<usize> {
         self.visible_nodes()

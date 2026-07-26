@@ -140,14 +140,23 @@ impl KeyEventFilter {
         ActiveControl::Unknown
     }
 
-    /// フォーカスがインラインリネーム（#899）の EDIT にあるか。
+    /// フォーカスがインラインリネーム（#899 リスト / #1050 ツリー）の EDIT にあるか。
     ///
-    /// EDIT はリストビューの子として重ねられており、リストビューが子ウィンドウを持つのは
-    /// この編集中だけ。したがって「フォーカスの親がいずれかのリストビュー」＝編集中と判定できる。
+    /// EDIT はビューの子として重ねられており、リストビュー・ツリービューが子ウィンドウを持つのは
+    /// この編集中だけ。したがって「フォーカスの親がいずれかのビュー」＝編集中と判定できる。
     fn is_inline_rename_edit(&self, state: &WindowState, focus_hwnd: HWND) -> bool {
         let parent = self.provider.get_parent(focus_hwnd);
         if parent.is_invalid() {
             return false;
+        }
+        if state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .is_some_and(|tv| tv.get_handle() == parent)
+        {
+            return true;
         }
         state
             .ui
@@ -409,6 +418,61 @@ mod tests {
             provider.set_focus(*focus);
             provider.set_parent(lv_hwnd, main_hwnd);
             provider.set_parent(edit_hwnd, lv_hwnd);
+            provider.press_shift();
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+
+            let consumed = unsafe {
+                filter.process_keydown(&key_msg(
+                    *focus,
+                    crate::presentation::keyboard::constants::KEY_Q,
+                ))
+            };
+            assert_eq!(consumed, *expected, "{why}");
+            let _ = provider.take_sent();
+        }
+    }
+
+    /// ツリーのインラインリネーム（#1050）中も同じく一切横取りしない。
+    ///
+    /// EDIT はツリービューの子として重なる。リストビューだけを見ていると、ツリーで名前を
+    /// 打っている最中の `Q` がクラウド管理ダイアログを開いてしまう。
+    #[test]
+    fn tree_inline_rename_edit_passes_every_key_through() {
+        use crate::tests::mocks::MockTreeView;
+
+        let main_hwnd = test_hwnd(1);
+        let tree_hwnd = test_hwnd(4);
+        let edit_hwnd = test_hwnd(5);
+
+        let mut state = create_test_state();
+        let mut mock_tv = MockTreeView::new(Vec::new());
+        mock_tv.handle = tree_hwnd;
+        state.ui.tree_view_state.view = Some(Box::new(mock_tv));
+        let state_box = Box::new(state);
+
+        // (フォーカス先, 期待する消費, 説明)
+        let cases: &[(HWND, bool, &str)] = &[
+            (
+                edit_hwnd,
+                false,
+                "ツリーで編集中の EDIT 上では Shift+Q を横取りしない",
+            ),
+            (
+                tree_hwnd,
+                true,
+                "編集していなければ従来どおりクラウド管理へ",
+            ),
+        ];
+        for (focus, expected, why) in cases {
+            let provider = RecordingProvider::new();
+            provider.set_focus(*focus);
+            provider.set_parent(tree_hwnd, main_hwnd);
+            provider.set_parent(edit_hwnd, tree_hwnd);
             provider.press_shift();
             provider.set_window_long_ptr(
                 main_hwnd,

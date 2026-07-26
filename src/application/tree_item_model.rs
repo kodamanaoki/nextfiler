@@ -24,6 +24,10 @@ struct Node {
     item: FileItem,
     /// 子ノードのアリーナ index 列（表示順 = ソート適用後）。
     children: Vec<usize>,
+    /// 親ノードのアリーナ index（ルートは `None`）。ツリー上の所属セクションを引くために持つ
+    /// （`pinned://` 直下のピン留め項目は改名不可 #1050 のように、**パスだけでは判別できない**
+    /// 親由来の性質がある）。`children` の逆引き走査を避けるため実体で保持する。
+    parent: Option<usize>,
     /// 階層（ルートが 0）。インデント描画に使う。
     level: u16,
     /// 子を持ち得るノードか（ディレクトリ）。展開トグルを表示するか。
@@ -67,7 +71,7 @@ impl TreeItemModel {
         };
         let root_indices: Vec<usize> = roots
             .into_iter()
-            .map(|item| model.push_node(item, 0))
+            .map(|item| model.push_node(item, 0, None))
             .collect();
         model.roots = root_indices;
         model.sort_all();
@@ -76,12 +80,13 @@ impl TreeItemModel {
     }
 
     /// 新規ノードをアリーナに積み、その index を返す。子・展開状態は空で初期化する。
-    fn push_node(&mut self, item: FileItem, level: u16) -> usize {
+    fn push_node(&mut self, item: FileItem, level: u16, parent: Option<usize>) -> usize {
         let expandable = item.file_type.is_dir();
         let idx = self.nodes.len();
         self.nodes.push(Node {
             item,
             children: Vec::new(),
+            parent,
             level,
             expandable,
             expanded: false,
@@ -161,7 +166,7 @@ impl TreeItemModel {
         // 入力順でアリーナへ積む（戻り値はこの順）。
         let pushed: Vec<usize> = children
             .into_iter()
-            .map(|item| self.push_node(item, level))
+            .map(|item| self.push_node(item, level, Some(node)))
             .collect();
         // 表示用の子リストはソート順で保持する（固定順ノードは入力順のまま, #656）。
         let mut sorted = pushed.clone();
@@ -199,6 +204,15 @@ impl TreeItemModel {
     /// ノード `node` の表示テキスト（`FileItem.name`）。範囲外なら `None`。
     pub fn node_text(&self, node: usize) -> Option<String> {
         self.nodes.get(node).map(|n| n.item.name.clone())
+    }
+
+    /// ノード `node` の親ハンドル（ルートは `None`）。
+    ///
+    /// ノードの性質にはパスからは判別できず**所属セクションで決まる**ものがある（`pinned://`
+    /// 直下のピン留め項目は実フォルダーのパスを持つが改名させたくない #1050）。駆動側がそれを
+    /// 判定するための入口。
+    pub fn node_parent(&self, node: usize) -> Option<usize> {
+        self.nodes.get(node).and_then(|n| n.parent)
     }
 
     /// ノード `node` が子取得済みか。`expandable && !loaded` のとき展開で遅延ロードが要る。
@@ -264,7 +278,7 @@ impl TreeItemModel {
     pub fn append_child(&mut self, parent: usize, item: FileItem) -> Option<usize> {
         let p = self.nodes.get(parent)?;
         let level = p.level.saturating_add(1);
-        let idx = self.push_node(item, level);
+        let idx = self.push_node(item, level, Some(parent));
         let n = &mut self.nodes[parent];
         n.children.push(idx);
         n.loaded = true;

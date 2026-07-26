@@ -1915,6 +1915,60 @@ impl TreeController {
         let node = tv.selected_node()?;
         state.ui.tree_view_state.item_map.get(&node).cloned()
     }
+
+    /// 選択中ノードがその場改名（#1050）の対象なら、そのノードハンドルを返す。
+    ///
+    /// 対象外（疑似ノード・未選択・ツリー不在）は `None`。呼び出し側は従来のリネームダイアログへ
+    /// フォールバックする（`R` と同じ挙動に揃える）。
+    pub fn renamable_selected_tree_node(state: &WindowState) -> Option<NodeHandle> {
+        let tv = state.ui.tree_view_state.view.as_ref()?;
+        let node = tv.selected_node()?;
+        let item_map = &state.ui.tree_view_state.item_map;
+        let vpath = item_map.get(&node)?;
+        let parent = tv
+            .node_parent(node)
+            .and_then(|parent| item_map.get(&parent));
+        is_renamable_tree_node(vpath, parent).then_some(node)
+    }
+}
+
+/// ツリーのノードをその場で改名してよいか（#1050）。`tree_parent` は**ツリー上の親ノード**の
+/// パス（ルートノードは `None`）で、`vpath.parent()`（パス上の親）とは別物。
+///
+/// ツリーには実ディレクトリのほかに疑似ノードが混ざる。いずれも改名できない:
+/// - セクション見出し（`pinned://` / `drives://` / `cloud://`）とクラウドの疑似ルート
+///   （`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://…`）
+/// - ドライブ（`C:\`）とクラウドサービスのルート（`gdrive://root` 等）。いずれもパス上の親が
+///   セクション見出しになる（`VirtualPath::parent()`、#656）
+/// - ピン留め項目（`pinned://` **直下**）。実フォルダーのパスを持つためパスだけでは実階層の
+///   ノードと区別できず、ツリー上の親で判別するほかない
+/// - シェル名前空間（ごみ箱・ネットワーク）とアーカイブ内（読み取り専用 FS）
+fn is_renamable_tree_node(vpath: &VirtualPath, tree_parent: Option<&VirtualPath>) -> bool {
+    // ルートノードはセクション見出しやホーム等の特殊ノードで、改名の対象にならない。
+    let Some(tree_parent) = tree_parent else {
+        return false;
+    };
+    // 見出し直下（ドライブ・クラウドルート・ピン留め）はノード自身のパスが実体と一致しない。
+    if is_pseudo_root_vpath(tree_parent) {
+        return false;
+    }
+    if is_pseudo_root_vpath(vpath) || vpath.is_shell() || vpath.is_in_archive() || vpath.is_search()
+    {
+        return false;
+    }
+    // パス上の親を持たない（あるいは親がセクション見出し＝ドライブ/クラウドのルート）なら不可。
+    match vpath.parent() {
+        Some(parent) => !is_pseudo_root_vpath(&parent),
+        None => false,
+    }
+}
+
+/// `VirtualPath` が疑似ルート（`pinned://` 等のセクション見出し・クラウド疑似ルート）か。
+fn is_pseudo_root_vpath(vpath: &VirtualPath) -> bool {
+    match vpath {
+        VirtualPath::Physical(p) => crate::domain::virtual_path::is_pseudo_root_path(p),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -2579,5 +2633,133 @@ mod tests {
         let (state, _fs) = create_test_state();
         assert!(state.ui.tree_view_state.view.is_none());
         assert!(TreeController::collect_collapsed_sections(&state).is_empty());
+    }
+
+    /// ツリーのその場改名（#1050）の可否。実ディレクトリのノードだけが対象で、疑似ノードは
+    /// すべて弾く。**ピン留め項目は実フォルダーのパスを持つ**ため、パスだけでは実階層の
+    /// ノードと区別できず、ツリー上の親（`pinned://`）でしか判別できないのが要点。
+    #[test]
+    fn tree_node_renamability_decision_table() {
+        use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let physical = |s: &str| VirtualPath::Physical(PathBuf::from(s));
+        let gdrive = |segs: &[&str]| VirtualPath::GoogleDrive {
+            segments: segs
+                .iter()
+                .map(|s| (s.to_string(), s.to_string()))
+                .collect(),
+        };
+
+        // (ノード, ツリー上の親, 改名できるか, 説明)
+        let cases: Vec<(VirtualPath, Option<VirtualPath>, bool, &str)> = vec![
+            (
+                physical(PINNED_ROOT_PATH),
+                None,
+                false,
+                "セクション見出しはルートノードで改名対象ではない",
+            ),
+            (
+                physical("C:\\"),
+                Some(physical(DRIVES_ROOT_PATH)),
+                false,
+                "ドライブは「ドライブ」セクション直下",
+            ),
+            (
+                gdrive(&["root"]),
+                Some(physical(CLOUD_ROOT_PATH)),
+                false,
+                "クラウドサービスのルートは「クラウドドライブ」セクション直下",
+            ),
+            (
+                physical(ONEDRIVE_ROOT_PATH),
+                Some(physical(CLOUD_ROOT_PATH)),
+                false,
+                "クラウドの疑似ルートも不可",
+            ),
+            (
+                physical("C:\\Users\\me\\Documents"),
+                Some(physical(PINNED_ROOT_PATH)),
+                false,
+                "ピン留め項目は実パスを持つがツリー上の親で弾く",
+            ),
+            (
+                VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()),
+                Some(physical("C:\\")),
+                false,
+                "シェル名前空間（ごみ箱）は改名できない",
+            ),
+            (
+                physical("C:\\dir\\sub"),
+                Some(physical("C:\\dir")),
+                true,
+                "実階層のフォルダーは対象",
+            ),
+            (
+                gdrive(&["root", "folder"]),
+                Some(gdrive(&["root"])),
+                true,
+                "クラウドのルート配下のフォルダーも対象",
+            ),
+            (
+                physical("C:\\dir\\sub"),
+                None,
+                false,
+                "ツリー上の親を持たない（ルートに据えた）ノードは対象外",
+            ),
+        ];
+
+        for (vpath, parent, expected, why) in cases {
+            assert_eq!(
+                is_renamable_tree_node(&vpath, parent.as_ref()),
+                expected,
+                "{why}"
+            );
+        }
+    }
+
+    /// 選択ノードからの可否判定（#1050）。同じ実フォルダーでも、ピン留めセクション配下の
+    /// ノードを選んでいるときは対象にならない。
+    #[test]
+    fn renamable_selected_tree_node_rejects_pinned_entry() {
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(PINNED_ROOT_PATH),
+                (
+                    VirtualPath::Physical(PathBuf::from("C:\\dir")),
+                    dir_item("C:\\dir"),
+                ),
+            ],
+        );
+        let pinned = expand_and_load(&mut state, roots[0], vec![dir_item("C:\\dir\\sub")]);
+        let real = expand_and_load(&mut state, roots[1], vec![dir_item("C:\\dir\\sub")]);
+
+        // (選択するノード, 対象になるか, 説明)
+        let cases: &[(NodeHandle, bool, &str)] = &[
+            (roots[0], false, "セクション見出し自体は対象外"),
+            (pinned[0], false, "ピン留め配下は同じパスでも対象外"),
+            (real[0], true, "実階層の同じフォルダーは対象"),
+        ];
+
+        for (node, expected, why) in cases {
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .select_node(*node);
+            assert_eq!(
+                TreeController::renamable_selected_tree_node(&state).is_some(),
+                *expected,
+                "{why}"
+            );
+        }
     }
 }
