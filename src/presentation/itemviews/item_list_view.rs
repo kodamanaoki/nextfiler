@@ -1038,15 +1038,44 @@ impl ItemListView {
     }
 
     /// インラインリネーム（#899）を表示順 `index` の行で開始する。開始できたら `true`。
-    /// ツリーモード・範囲外・`..` では `false` を返し、呼び出し側はダイアログへフォールバックする。
+    /// 範囲外・`..` では `false` を返し、呼び出し側はダイアログへフォールバックする。
     pub fn begin_inline_rename(&self, index: usize) -> bool {
         inline_edit::begin(self.handle, index)
     }
 
+    /// インラインリネーム（#1050）をノードハンドル `node` の行で開始する。開始できたら `true`。
+    /// 折り畳まれていて可視でないノード・ツリーモード以外では `false`。
+    pub fn begin_inline_rename_node(&self, node: usize) -> bool {
+        let Some(index) = ({
+            let Some(state) = (unsafe { state_mut(self.handle) }) else {
+                return false;
+            };
+            if state.mode != ViewMode::Tree {
+                return false;
+            }
+            state
+                .model
+                .as_deref()
+                .and_then(|m| m.as_tree())
+                .and_then(|t| t.visible_index_of(node))
+        }) else {
+            return false;
+        };
+        inline_edit::begin(self.handle, index)
+    }
+
     /// インラインリネームが確定した `(表示 index, 新しい名前)` を取り出す（取り出すとクリア）。
+    /// ツリーの確定は表示 index では返らない（[`Self::take_pending_rename_node`] を使う）。
     pub fn take_pending_rename(&self) -> Option<(usize, String)> {
         let state = unsafe { state_mut(self.handle) }?;
         inline_edit::take_pending(state)
+    }
+
+    /// ツリーのインラインリネームが確定した `(ノードハンドル, 新しい名前)` を取り出す
+    /// （取り出すとクリア、#1050）。
+    pub fn take_pending_rename_node(&self) -> Option<(usize, String)> {
+        let state = unsafe { state_mut(self.handle) }?;
+        inline_edit::take_pending_node(state)
     }
 
     /// 親レイアウトに合わせて位置・サイズを変更する。
@@ -1224,6 +1253,10 @@ impl ItemListView {
     }
 
     fn set_children_impl(&self, node: usize, children: Vec<FileItem>, ordered: bool) -> Vec<usize> {
+        // 子の取り付けで下の行の表示 index がずれる。編集中のインラインリネーム（#1050）は
+        // 畳む（放っておくと EDIT が無関係な行の上に浮いたまま残る）。遅延ロードは非同期
+        // 完了で届くため、編集中に別ノードの populate が着地する経路が実在する。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
         };

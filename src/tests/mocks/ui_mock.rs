@@ -345,6 +345,12 @@ pub struct MockTreeView {
     pub handle: HWND,
     pub model: RefCell<crate::application::tree_item_model::TreeItemModel>,
     pub selected: RefCell<Option<usize>>,
+    /// `begin_inline_rename_node` が要求されたノードハンドル（#1050）。未要求は `None`。
+    /// 疑似ノードでは**そもそも要求されない**ことも検証できる。`Box<dyn ...>` へ入れた後は
+    /// 中を覗けないため、差し込む前にこのハンドルを複製して観測する（`MockListView` と同じ流儀）。
+    pub inline_rename_at: Arc<Mutex<Option<usize>>>,
+    /// `take_pending_rename_node` が返す確定内容（#1050）。確定経路のテストが仕込む。
+    pub pending_rename: Arc<Mutex<Option<(usize, String)>>>,
 }
 
 impl MockTreeView {
@@ -356,6 +362,8 @@ impl MockTreeView {
                 roots,
             )),
             selected: RefCell::new(None),
+            inline_rename_at: Arc::new(Mutex::new(None)),
+            pending_rename: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -395,6 +403,9 @@ impl TreeViewOperation for MockTreeView {
     fn node_text(&self, node: usize) -> Option<String> {
         self.model.borrow().node_text(node)
     }
+    fn node_parent(&self, node: usize) -> Option<usize> {
+        self.model.borrow().node_parent(node)
+    }
     fn is_node_loaded(&self, node: usize) -> bool {
         self.model.borrow().is_node_loaded(node)
     }
@@ -427,6 +438,14 @@ impl TreeViewOperation for MockTreeView {
     }
     fn take_pending_expand(&self) -> Option<usize> {
         None
+    }
+    /// インラインリネーム（#1050）の開始要求を記録し、可視ノードなら開始できたことにする。
+    fn begin_inline_rename_node(&self, node: usize) -> bool {
+        *self.inline_rename_at.lock().unwrap() = Some(node);
+        self.model.borrow().visible_index_of(node).is_some()
+    }
+    fn take_pending_rename_node(&self) -> Option<(usize, String)> {
+        self.pending_rename.lock().unwrap().take()
     }
     fn visible_nodes(&self) -> Vec<usize> {
         let model = self.model.borrow();

@@ -614,6 +614,80 @@ mod tests {
         assert!(dialog_service.rename_results.lock().unwrap().is_empty());
     }
 
+    /// ツリーのその場改名（#1050）の確定は、**ノードハンドル**からパスと現在名を解決して
+    /// ダイアログ経路と同じ改名ジョブ・Undo 登録へ合流する。一覧に残っているフォーカス行
+    /// （無関係なパス）に引きずられないことも併せて押さえる。
+    #[test]
+    fn tree_inline_rename_commit_uses_the_node_not_the_list_row() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        use crate::tests::mocks::MockTreeView;
+
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // 一覧には無関係のフォーカス行が残っている（取り違えるならこの名前が出る）。
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(single_selected_lv("list.txt", "C:\\list.txt"));
+
+        let dir_item = |path: &str, name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+        let tv = MockTreeView::new(vec![dir_item("C:\\dir", "dir")]);
+        tv.expand_node(0);
+        let children =
+            TreeViewOperation::set_children(&tv, 0, vec![dir_item("C:\\dir\\sub", "sub")]);
+        let sub = children[0];
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::Physical(PathBuf::from("C:\\dir")));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(sub, VirtualPath::Physical(PathBuf::from("C:\\dir\\sub")));
+
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        FileOperationController::commit_inline_rename_tree(
+            &mut state,
+            window,
+            sub,
+            "renamed".to_string(),
+        );
+
+        assert_eq!(state.ui.processing_tasks_count, 1);
+        match state.ui.undo.pending.values().next().expect("Undo 文脈が要る") {
+            JobHistoryContext::Forward(crate::presentation::windows::window_state::undo_controller::OperationRecord::Rename {
+                old_path,
+                old_name,
+                new_path,
+                new_name,
+                ..
+            }) => {
+                assert_eq!(old_path, &PathBuf::from("C:\\dir\\sub"));
+                assert_eq!(old_name, "sub", "現在名はノードの表示テキストから取る");
+                assert_eq!(new_path, &PathBuf::from("C:\\dir\\renamed"));
+                assert_eq!(new_name, "renamed");
+            }
+            _ => panic!("単一リネームの Forward 文脈が登録されるべき"),
+        }
+    }
+
     // ─── #935 一括リネーム導線 ────────────────────────────────────────────────
 
     /// 2 件以上を選択して名前変更（`F2` / `R` = `IDM_EDIT_RENAME`）を実行すると、単一

@@ -11,8 +11,8 @@
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED,
-    ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
+    ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_RENAME_COMMIT,
+    ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
@@ -63,6 +63,9 @@ pub unsafe fn handle(
     } else if code == ILVN_DROP {
         handle_drop(state, window);
         Some(LRESULT(0))
+    } else if code == ILVN_RENAME_COMMIT {
+        handle_rename_commit(state, window);
+        Some(LRESULT(0))
     } else if code == ILVN_BACKSPACE {
         // ツリーフォーカス時の BackSpace はハイライト中の選択ノードの親へ移動する（#656）。
         // current_path 基準ではなく選択ノード基準にすることで、未認証クラウドノード選択
@@ -101,6 +104,24 @@ fn handle_drop(state: &mut WindowState, window: windows::Win32::Foundation::HWND
     };
     crate::presentation::windows::window_state::FileOperationController::handle_internal_drop(
         state, window, drop,
+    );
+}
+
+/// ツリーのインラインリネーム（#1050）の確定（`ILVN_RENAME_COMMIT`）。ビューから
+/// `(ノードハンドル, 新しい名前)` を引き取り、ダイアログ経路と同じ改名ジョブ投入（Undo 登録
+/// 込み）へ流す。
+fn handle_rename_commit(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
+    let Some((node, new_name)) = state
+        .ui
+        .tree_view_state
+        .view
+        .as_ref()
+        .and_then(|tv| tv.take_pending_rename_node())
+    else {
+        return;
+    };
+    crate::presentation::windows::window_state::FileOperationController::commit_inline_rename_tree(
+        state, window, node, new_name,
     );
 }
 
