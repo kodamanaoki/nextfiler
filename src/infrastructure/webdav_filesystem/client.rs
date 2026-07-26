@@ -67,8 +67,16 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 #[derive(Clone)]
 pub struct WebDavClient {
     http: reqwest::Client,
-    /// `https://host:port` 形式のオリジン（末尾 `/` なし）。
+    /// `https://host:port` 形式のオリジン（末尾 `/` なし）。リクエスト用なので**ポートは常に
+    /// 明示する**（Digest の `uri` はワイヤ上の request-target と一致していなければならず、
+    /// 省略の有無で揺らすと算出値が合わなくなる）。外部アプリへ渡す URL は
+    /// [`web_url`](WebDavClient::web_url) が別に組み立てる。
     origin: String,
+    /// オリジンの構成要素。外部アプリ／ブラウザ用 URL（#1030）が既定ポートを省くために持つ
+    /// （`origin` からの逆算はホスト名に `:` を含む IPv6 リテラルで壊れる）。
+    host: String,
+    port: u16,
+    secure: bool,
     /// ユーザー名とパスワード。匿名アクセスなら `None`（`Authorization` を送らない）。
     credentials: Option<Credentials>,
     /// サーバーから学習した Digest チャレンジと nonce カウンタ。未学習なら `None`（＝Basic）。
@@ -164,6 +172,9 @@ impl WebDavClient {
         Ok(Self {
             http,
             origin,
+            host: host.to_string(),
+            port,
+            secure,
             credentials,
             digest: Arc::new(Mutex::new(None)),
             auth_settled: Arc::new(AtomicBool::new(false)),
@@ -209,6 +220,17 @@ impl WebDavClient {
             url.push('/');
         }
         url
+    }
+
+    /// サーバー上の絶対パス（デコード済み）から、**外部アプリ／ブラウザへ渡す** URL を作る
+    /// （#1030）。
+    ///
+    /// [`url_for`](Self::url_for) と違い既定ポート（443 / 80）を省く。NextFiler 自身の
+    /// リクエストではないため request-target の一致という制約が無く、人間が見る URL でもある
+    /// （`https://host:443/…` は貼り付け先で不審に見える）。資格情報は載せない — Office /
+    /// ブラウザは NextFiler の資格情報を共有しないので、自分で尋ねる必要がある。
+    pub fn web_url(&self, path: &str) -> String {
+        crate::domain::cloud_web_url::webdav_web_url(&self.host, self.port, path, self.secure)
     }
 
     /// 認証ヘッダーを載せたリクエストビルダーを作る。
@@ -639,21 +661,12 @@ fn move_method() -> Method {
 }
 
 /// サーバー上の絶対パス（デコード済み）の各セグメントをパーセントエンコードする。
-/// 区切りの `/` は保つ。
+/// 区切りの `/` は保つ。空パスはリクエスト対象が要るのでルート `/` へ寄せる。
 pub fn encode_path(path: &str) -> String {
     if path.is_empty() {
         return "/".to_string();
     }
-    path.split('/')
-        .map(|seg| {
-            if seg.is_empty() {
-                String::new()
-            } else {
-                urlencoding::encode(seg).into_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+    crate::domain::cloud_web_url::encode_url_path(path)
 }
 
 /// サーバーパスを比較用に正規化する（末尾 `/` を落とす。ルートは `/` のまま）。

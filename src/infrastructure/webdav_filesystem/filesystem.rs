@@ -36,7 +36,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CaseSensitivity, FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest,
-    TrashedItem, WritableFileSystem,
+    TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
@@ -324,6 +324,37 @@ impl FileSystem for WebDavFileSystem {
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
     }
+
+    /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する（#1030）。
+    /// 接続先はどの項目でも同じ形の直リンクを組み立てられるため無条件に公開する。
+    fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
+        Some(self)
+    }
+}
+
+// ─── WebOpenableFileSystem トレイト実装（#1030）───────────────────────────
+
+/// WebDAV の項目 URL は `https://{host}[:{port}]/{path}` という**拡張子で終わる直リンク**
+/// なので、ブラウザ用（`browser_url`）とデスクトップ Office 用（`document_url`）が同じ
+/// URL になる（SharePoint / OneDrive for Business と同型）。
+///
+/// Office のデスクトップ版は WebDAV エンドポイントを直接開いて編集・保存まで行える
+/// （個人用 OneDrive の直リンク `d.docs.live.net` がまさに WebDAV エンドポイントで、
+/// #858 でこの経路が成立している）。
+///
+/// **資格情報は渡らない**。NextFiler の Basic / Digest 認証は Office / ブラウザと共有されない
+/// ため、保護されたサーバーでは開いた先で改めて資格情報を尋ねられる。TLS も同様で、
+/// 自己署名証明書は NextFiler が指紋 TOFU で通していても Office / ブラウザは独自に検証する。
+/// どちらも「開けない」ではなく「相手側が尋ねる／警告する」に留まるため、URL は無条件に返し、
+/// 判断は開いた先のアプリへ委ねる。
+impl WebOpenableFileSystem for WebDavFileSystem {
+    fn browser_url(&self, path: &Path) -> Result<String, AppError> {
+        Ok(self.client.web_url(&to_server_path(path)))
+    }
+
+    fn document_url(&self, path: &Path) -> Result<String, AppError> {
+        Ok(self.client.web_url(&to_server_path(path)))
+    }
 }
 
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
@@ -531,6 +562,46 @@ mod tests {
             server.host_with_port(),
         );
         assert_eq!(fs.case_sensitivity(), CaseSensitivity::Sensitive);
+    }
+
+    /// #1030: シェル能力を持たない代わりに Web URL 能力を公開する。ここが `None` だと
+    /// 実行が「開く先が無い」トーストで終わる。
+    #[tokio::test]
+    async fn test_exposes_web_openable_capability() {
+        let server = mockito::Server::new_async().await;
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::mock_client(&server),
+            server.host_with_port(),
+        );
+        assert!(fs.as_shell_actionable().is_none(), "OS シェルでは開けない");
+        assert!(fs.as_web_openable().is_some());
+    }
+
+    /// ブラウザ用と Office 用は同じ直リンク（SharePoint と同型）。資格情報は URL に載せない。
+    ///
+    /// 併せて、その URL が Office URI へ包める形であることも押さえる（包めなければ
+    /// 実行はブラウザ経路へ落ち、#1030 の目的である「デスクトップ Office で開く」が消える）。
+    #[tokio::test]
+    async fn test_web_urls_are_direct_links_without_credentials() {
+        let server = mockito::Server::new_async().await;
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::mock_client(&server),
+            server.host_with_port(),
+        );
+
+        let path = Path::new("/dav/Book 1.xlsx");
+        let expected = format!("http://{}/dav/Book%201.xlsx", server.host_with_port());
+        let browser = fs.browser_url(path).expect("browser_url");
+        let document = fs.document_url(path).expect("document_url");
+
+        assert_eq!(browser, expected);
+        assert_eq!(document, expected, "両者は同じ直リンク");
+        // `alice:secret` のクライアントだが、URL には資格情報を載せない。
+        assert!(!browser.contains("alice"), "資格情報が漏れている: {browser}");
+        assert_eq!(
+            crate::domain::office_uri::office_open_uri("Book 1.xlsx", &document),
+            Some(format!("ms-excel:ofe|u|{expected}"))
+        );
     }
 
     #[test]
