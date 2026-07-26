@@ -342,31 +342,33 @@ impl FileSystem for WebDavFileSystem {
 /// （個人用 OneDrive の直リンク `d.docs.live.net` がまさに WebDAV エンドポイントで、
 /// #858 でこの経路が成立している）。
 ///
-/// **NextFiler の資格情報は渡らない**。Basic / Digest 認証も TOFU で受理した証明書も
-/// Office / ブラウザとは共有されず、相手は自分で認証し直す。ブラウザは 401 を受ければ
-/// 入力を求めるので開ける（実機で確認）が、**Office は平文 HTTP では認証すら試みない**:
+/// ただし **`document_url` は「Office が開けると分かっている接続」でしか出さない**。
+/// NextFiler の資格情報も TOFU で受理した証明書も Office へは引き継がれず、Office が自分で
+/// 認証・検証をやり直すため、こちらの接続が成立していても向こうが失敗しうる。しかも
+/// `ShellExecuteW` は URI を渡した時点で成功を返すので、**失敗を検出してフォールバックする術が
+/// 無い**（空の Excel が起動して終わる ＝ 無反応と区別が付かない）。実機で確かめた挙動:
 ///
-/// - 平文 HTTP + Basic: Windows の WebDAV クライアントは既定
-///   （`HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\BasicAuthLevel = 1`
-///   ＝ SSL のときだけ Basic を許す）で Basic を送らず、資格情報も尋ねない
-/// - 平文 HTTP + Digest: 同じく 401 のまま何も尋ねずに諦める
+/// | 接続 | Office |
+/// | --- | --- |
+/// | 平文 HTTP + 匿名 | **開ける**。`OPTIONS` → `LOCK` → `GET` → `PROPFIND` → `UNLOCK`（保護ビュー） |
+/// | 平文 HTTP + Basic | 401 のまま**認証を試みない**（Windows 既定の `BasicAuthLevel = 1` ＝ Basic は SSL 限定） |
+/// | 平文 HTTP + Digest | 同じく 401 のまま何も尋ねずに諦める |
+/// | HTTPS + 自己署名 | **TLS ハンドシェイクで切断**。サーバーへリクエストが 1 本も届かない |
 ///
-/// どちらも `ShellExecuteW` は成功して Excel は起動するので、**失敗を検出して知らせる術が無い**
-/// （空の Excel が出て終わる）。そこで平文 HTTP かつ資格情報ありのときだけ `document_url` を
-/// 伏せ、実行を `browser_url` 経路（＝認証を尋ねてから表示できる）へ倒す。
+/// そこで唯一成立を確認できた「平文 HTTP + 匿名」だけを Office 経路に載せ、他はすべて
+/// `browser_url` へ倒す。ブラウザは 401 なら認証を尋ね、証明書が怪しければ警告を出すので、
+/// **どう転んでも画面に何かが出る**（実機で確認）。
 ///
-/// 匿名サーバーと HTTPS では Office に任せる。匿名 + 平文 HTTP は実機で
-/// `LOCK` → `GET` → `PROPFIND` → `UNLOCK` を確認済み（保護ビューで開き、編集して保存も戻る）。
-/// HTTPS は証明書が公的に検証できれば Office が資格情報を尋ねて開ける経路が残る
-/// （自己署名だと TLS ハンドシェイクの時点で切られるが、NextFiler の TOFU 記録からは
-/// 公的に検証できる証明書かを判別できないため、ここでは分けない）。
+/// `davs://` を落とすのは安全性の話ではなく**判別できないから**で、本 FS の証明書検証は
+/// 指紋 TOFU（`infrastructure::cert_tofu`）のみ ＝ 公的 CA / Windows 証明書ストアで検証できる
+/// 証明書かを知らない。ここを判定できるようにすれば HTTPS でも Office 経路を復活できる（#1035）。
 impl WebOpenableFileSystem for WebDavFileSystem {
     fn browser_url(&self, path: &Path) -> Result<String, AppError> {
         Ok(self.client.web_url(&to_server_path(path)))
     }
 
     fn document_url(&self, path: &Path) -> Result<String, AppError> {
-        if self.client.has_credentials() && !self.client.is_secure() {
+        if self.client.has_credentials() || self.client.is_secure() {
             return Err(AppError::ExternalOpenUnavailable);
         }
         Ok(self.client.web_url(&to_server_path(path)))
@@ -661,10 +663,14 @@ mod tests {
         );
     }
 
-    /// HTTPS では資格情報があっても Office に任せる。証明書が公的に検証できるサーバーでは
-    /// Office 自身が資格情報を尋ねて開ける経路が残るため（#1030）。
+    /// `davs://` も Office 経路には載せない（#1030 のレビュー指摘）。
+    ///
+    /// 本 FS の証明書検証は指紋 TOFU だけなので、**Windows / Office が検証できる証明書か
+    /// 判別できない**。自己署名だと Office は TLS ハンドシェイクで切り、`ShellExecuteW` は
+    /// 成功を返すため空の Office が起動して終わる（実機で確認）。判別できるようになるまでは
+    /// ブラウザへ倒す（#1035）。`browser_url` は残るので無反応にはならない。
     #[test]
-    fn test_document_url_is_offered_over_https() {
+    fn test_document_url_is_suppressed_over_https_until_trust_is_known() {
         let fs = WebDavFileSystem::new(
             crate::infrastructure::webdav_filesystem::test_support::secure_client(
                 "nas.local",
@@ -672,8 +678,10 @@ mod tests {
             ),
             "nas.local:8443".to_string(),
         );
+        let path = Path::new("/dav/Book 1.xlsx");
+        assert!(fs.document_url(path).is_err());
         assert_eq!(
-            fs.document_url(Path::new("/dav/Book 1.xlsx")).unwrap(),
+            fs.browser_url(path).unwrap(),
             "https://nas.local:8443/dav/Book%201.xlsx"
         );
     }
