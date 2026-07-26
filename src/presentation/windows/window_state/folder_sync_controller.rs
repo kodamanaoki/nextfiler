@@ -13,8 +13,10 @@
 //! [`on_scan_complete`]: FolderSyncController::on_scan_complete
 
 use super::{FileOperationController, WindowState};
-use crate::application::folder_sync::SyncScan;
+use crate::application::folder_compare::compare_case;
+use crate::application::folder_sync::{SyncScan, paths_overlap};
 use crate::domain::FileSystem;
+use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
 use std::sync::{Arc, Mutex};
@@ -50,6 +52,26 @@ impl FolderSyncController {
         let other_index = if active_index == 0 { 1 } else { 0 };
         let source = &state.ui.pane_manager.panes[active_index];
         let target = &state.ui.pane_manager.panes[other_index];
+
+        // 同じ場所・入れ子になっている組み合わせは走査すら始めない。ミラーは「右にしか
+        // 無い」項目を消すので、先が元の親だと**同期元そのものをごみ箱へ送って**しまう
+        // （実行は削除が先）。判定は同一 FS のときだけ意味を持つ（別 FS ならパスが一致
+        // しても別の場所）。
+        let source_fs = source.get_current_fs();
+        let target_fs = target.get_current_fs();
+        if is_same_filesystem(source_fs.as_ref(), target_fs.as_ref())
+            && paths_overlap(
+                source.get_current_path(),
+                target.get_current_path(),
+                compare_case(source_fs.case_sensitivity(), target_fs.case_sensitivity()),
+            )
+        {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!("toast-sync-overlapping")));
+            }
+            return;
+        }
+
         let pending = PendingSync {
             collected: Arc::new(Mutex::new(SyncScan::default())),
             source_root: source.get_current_path().clone(),
@@ -89,7 +111,11 @@ impl FolderSyncController {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         // 差分ゼロでプレビューを出すと、空の一覧を閉じるだけの操作になる。結果は toast で返す。
-        if scan.entries.is_empty() {
+        //
+        // ただし読めなかったフォルダーがあるなら「差分はありません」で終えてはいけない。
+        // 走査できなかった枝の分だけプレビューは不完全で、同期済みだと誤解させるため、
+        // 件数を示すプレビューを出す（実行対象が無いので実行ボタンは無効のまま）。
+        if scan.entries.is_empty() && scan.unreadable == 0 {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::info(crate::fl!("toast-sync-no-differences")));
             }

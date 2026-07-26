@@ -363,23 +363,30 @@ impl DialogState {
     }
 }
 
-/// 件数サマリ。除外した reparse point があるときだけその件数を添える。
+/// 件数サマリ。走査で飛ばしたもの（reparse point / 読めなかったフォルダー）があれば添える。
 ///
-/// 黙って飛ばすと「同期したのに中身が違う」に見えるため、0 件でない限り必ず出す。
+/// 黙って飛ばすと「同期したのに中身が違う」に見えるため、0 件でない限り必ず出す。とくに
+/// 読めなかったフォルダーは**プレビューが不完全である**ことの表明で、これが出ている間は
+/// 一覧が同期対象の全体像ではない。
 pub fn summary_text(plan: &SyncPlan, scan: &SyncScan) -> String {
-    let base = crate::fl!(
+    let mut text = crate::fl!(
         "sync-preview-summary",
         copies = plan.copies.len(),
         deletes = plan.deletes.len()
     );
-    if scan.skipped_links == 0 {
-        base
-    } else {
-        format!(
-            "{base}{}",
-            crate::fl!("sync-preview-skipped-links", count = scan.skipped_links)
-        )
+    if scan.unreadable > 0 {
+        text.push_str(&crate::fl!(
+            "sync-preview-unreadable",
+            count = scan.unreadable
+        ));
     }
+    if scan.skipped_links > 0 {
+        text.push_str(&crate::fl!(
+            "sync-preview-skipped-links",
+            count = scan.skipped_links
+        ));
+    }
+    text
 }
 
 impl DialogHandler for DialogState {
@@ -571,5 +578,33 @@ mod tests {
         );
         assert!(with_links.starts_with(&plain));
         assert!(with_links.len() > plain.len());
+    }
+
+    #[test]
+    fn summary_reports_folders_that_could_not_be_read() {
+        // 読めなかった枝がある間、この一覧は同期対象の全体像ではない。必ず添える。
+        // （文言そのものは i18n が持つため、ここでは「件数の行が増える」ことだけを見る）
+        let plain = summary_text(&plan(), &SyncScan::default());
+        let with_unreadable = summary_text(
+            &plan(),
+            &SyncScan {
+                unreadable: 3,
+                ..SyncScan::default()
+            },
+        );
+        assert!(with_unreadable.starts_with(&plain));
+        assert!(with_unreadable.len() > plain.len());
+
+        // 読めなかった枝とリンクの除外は同時にも起こる。片方が他方を隠さないこと。
+        let with_both = summary_text(
+            &plan(),
+            &SyncScan {
+                unreadable: 3,
+                skipped_links: 2,
+                ..SyncScan::default()
+            },
+        );
+        assert!(with_both.starts_with(&with_unreadable));
+        assert!(with_both.len() > with_unreadable.len());
     }
 }

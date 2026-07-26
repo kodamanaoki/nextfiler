@@ -278,18 +278,80 @@ fn sync_apply_job_groups_copies_that_share_a_destination() {
 }
 
 #[test]
-fn sync_apply_job_transfers_as_preapproved() {
-    // 上書きはプレビューで承認済みなので、転送は「事前承認済み」として行う。ここが
-    // 通常の解決に戻ると、ローカル FS では OS の上書き確認が出て応答が無いまま同期が
-    // 止まり、後続の宛先への転送も実行されない（実機で発生した回帰）。
-    let fs = mixed_tree();
-    assert!(run_job(&apply_job(&fs, SyncMode::Mirror)).0.is_ok());
-    let flags = fs.copy_preapproved.lock().unwrap().clone();
-    assert!(!flags.is_empty(), "転送が 1 度も走っていない");
-    assert!(
-        flags.iter().all(|&preapproved| preapproved),
-        "全ての転送が事前承認済みで行われるべき: {flags:?}"
+fn sync_apply_job_transfers_overwrites_as_preapproved() {
+    // 上書きはプレビューで承認済みなので「事前承認済み」として転送する。ここが通常の
+    // 解決に戻ると、ローカル FS では OS の上書き確認が出て応答が無いまま同期が止まり、
+    // 後続の宛先への転送も実行されない（実機で発生した回帰）。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("upd.txt", r"C:\src", 10, 300)],
     );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("upd.txt", r"C:\dst", 10, 100)],
+    );
+    assert!(run_job(&apply_job(&fs, SyncMode::Mirror)).0.is_ok());
+    assert_eq!(*fs.copy_preapproved.lock().unwrap(), vec![true]);
+}
+
+#[test]
+fn sync_apply_job_does_not_preapprove_new_copies() {
+    // 走査時に宛先が無かった項目はプレビューに「コピー」と出ており、ユーザーはそれを
+    // 上書きの承認として見ていない。承認から実行までに別プロセスが同名を作った場合に
+    // 無確認で消さないよう、新規コピーは通常の確認経路へ回す。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("new.txt", r"C:\src", 10, 100)],
+    );
+    fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![]);
+    assert!(run_job(&apply_job(&fs, SyncMode::Update)).0.is_ok());
+    assert_eq!(*fs.copy_preapproved.lock().unwrap(), vec![false]);
+}
+
+#[test]
+fn sync_apply_job_separates_overwrites_from_new_copies_in_one_destination() {
+    // 同じ宛先に上書きと新規が混ざるときは転送を分ける。まとめてしまうと、事前承認が
+    // 新規コピー側の予期せぬ競合にも及ぶ。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![
+            file("upd.txt", r"C:\src", 10, 300),
+            file("new.txt", r"C:\src", 10, 100),
+        ],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("upd.txt", r"C:\dst", 10, 100)],
+    );
+    assert!(run_job(&apply_job(&fs, SyncMode::Update)).0.is_ok());
+    let mut flags = fs.copy_preapproved.lock().unwrap().clone();
+    flags.sort_unstable();
+    assert_eq!(
+        flags,
+        vec![false, true],
+        "上書きと新規は別々の転送になるべき"
+    );
+}
+
+#[test]
+fn sync_scan_job_counts_branches_it_could_not_read() {
+    // 読めなかった枝を握りつぶすと、差分が他に無いとき「差分はありません」と出て、
+    // 走査できなかった部分まで同期済みだと誤解させる。件数として残す。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![dir("sub", r"C:\src")]);
+    fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![dir("sub", r"C:\dst")]);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src\sub"),
+        vec![file("a.txt", r"C:\src\sub", 10, 100)],
+    );
+    // `C:\dst\sub` は listing 未登録＝列挙エラー。
+
+    let scan = scan(&fs);
+    assert!(scan.entries.is_empty());
+    assert_eq!(scan.unreadable, 1);
 }
 
 #[test]

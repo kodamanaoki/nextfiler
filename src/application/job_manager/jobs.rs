@@ -1382,6 +1382,10 @@ impl SyncScanJob {
     /// 返してその枝を飛ばす。片側だけ読めた状態で突き合わせると、読めなかった側が丸ごと
     /// 「相手に無い」に見え、ミラーがそのフォルダーを消しにかかるため、**両側が読めた枝しか
     /// 差分にしない**。
+    ///
+    /// 飛ばした枝は握りつぶさず [`SyncScan::unreadable`] に数える。その枝には何も起きない
+    /// （コピーも削除もされない）が、プレビューはその分だけ不完全なので、件数を必ず提示して
+    /// 「差分はありません」と誤解させないようにする。
     fn list(
         &self,
         fs: &Arc<dyn FileSystem>,
@@ -1396,6 +1400,10 @@ impl SyncScanJob {
             Err(e) if is_root => Err(e),
             Err(e) => {
                 log::warn!("同期の走査で列挙に失敗（この枝は飛ばす）: {dir:?}: {e}");
+                self.collected
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .unreadable += 1;
                 Ok(None)
             }
         }
@@ -1482,13 +1490,21 @@ impl SyncApplyJob {
         progress: &(dyn Fn(ProgressInfo) + Send + Sync),
         done: &AtomicUsize,
     ) -> Result<(), AppError> {
-        // 上書きの可否はプレビューで承認済みなので、ここでは尋ねずに上書きする。
-        // `preapproved` は OS のネイティブ確認 UI（ローカル FS の `IFileOperation`）も
-        // 抑止する意思表示で、これが無いと承認したはずの上書きで OS ダイアログが出て
-        // 応答が無いまま同期が止まる。ジョブ全体で 1 つ共有するのは copy/move と同じ。
-        let ui = NoopJobUiDelegate;
-        let mut conflict = ConflictResolver::preapproved(&ui);
-        for (dest_dir, items) in group_by_dest(&self.plan.copies) {
+        // 事前承認は「プレビューで**上書きと示した**項目」だけに限る。
+        //
+        // 走査時に宛先が無かった項目はプレビューに「コピー」と出ており、ユーザーはそれを
+        // 上書きの承認として見ていない。承認から実行までの間に別プロセスが同名を作った場合、
+        // 一括で事前承認していると未提示のファイルを無確認で消してしまう（受け入れ基準
+        // 「プレビューに反映されない変更は起きない」に反する）。そちらは通常どおり確認へ回す。
+        let silent = NoopJobUiDelegate;
+        let mut preapproved = ConflictResolver::preapproved(&silent);
+        let mut unexpected = ConflictResolver::new(ctx.ui, true);
+        for (dest_dir, overwrite, items) in group_by_dest(&self.plan.copies) {
+            let conflict: &mut ConflictResolver = if overwrite {
+                &mut preapproved
+            } else {
+                &mut unexpected
+            };
             let srcs: Vec<PathBuf> = items.iter().map(|c| c.source.to_fs_path()).collect();
             let names: Vec<String> = items
                 .iter()
@@ -1504,7 +1520,7 @@ impl SyncApplyJob {
                             Some(&names),
                             &dest,
                             self.hwnd,
-                            &mut conflict,
+                            conflict,
                             Some(progress),
                             Some(ctx.cancellation_token),
                         )
@@ -1519,7 +1535,7 @@ impl SyncApplyJob {
                     self.target_fs.clone(),
                     progress,
                     Some(ctx.cancellation_token),
-                    &mut conflict,
+                    conflict,
                 );
                 res?;
                 done.fetch_add(count, Ordering::Relaxed);
@@ -1557,18 +1573,23 @@ impl FileJob for SyncApplyJob {
     }
 }
 
-/// コピーを宛先ディレクトリごとにまとめる。`copy_items` は宛先 1 つに複数の元を渡す形の
-/// ため、階層をまたぐ同期はこの単位に割り直す必要がある。最初に現れた順序を保つ
-/// （プレビューの並びと実行順を一致させる）。
-fn group_by_dest(copies: &[SyncCopy]) -> Vec<(VirtualPath, Vec<&SyncCopy>)> {
-    let mut groups: Vec<(VirtualPath, Vec<&SyncCopy>)> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
+/// コピーを「宛先ディレクトリ × 上書きかどうか」でまとめる。
+///
+/// 宛先でまとめるのは `copy_items` が宛先 1 つに複数の元を渡す形のため（階層をまたぐ同期は
+/// この単位に割り直す必要がある）。上書きかどうかでも分けるのは、事前承認できるのが
+/// 「プレビューで上書きと示した項目」だけで、同じ呼び出しに新規コピーを混ぜると
+/// そちらまで無確認で上書きしてしまうため。最初に現れた順序を保つ（プレビューの並びと
+/// 実行順を一致させる）。
+fn group_by_dest(copies: &[SyncCopy]) -> Vec<(VirtualPath, bool, Vec<&SyncCopy>)> {
+    let mut groups: Vec<(VirtualPath, bool, Vec<&SyncCopy>)> = Vec::new();
+    let mut index: HashMap<(String, bool), usize> = HashMap::new();
     for copy in copies {
-        match index.get(&copy.dest_dir.to_canonical_url()) {
-            Some(&at) => groups[at].1.push(copy),
+        let key = (copy.dest_dir.to_canonical_url(), copy.overwrite);
+        match index.get(&key) {
+            Some(&at) => groups[at].2.push(copy),
             None => {
-                index.insert(copy.dest_dir.to_canonical_url(), groups.len());
-                groups.push((copy.dest_dir.clone(), vec![copy]));
+                index.insert(key, groups.len());
+                groups.push((copy.dest_dir.clone(), copy.overwrite, vec![copy]));
             }
         }
     }

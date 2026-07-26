@@ -62,6 +62,12 @@ pub struct SyncScan {
     /// 黙って飛ばすと「同期したのに中身が違う」に見えるため、プレビューに件数を出して
     /// 気付けるようにする。
     pub skipped_links: usize,
+    /// 列挙に失敗して走査できなかったフォルダーの件数（アクセス拒否・一時的な通信障害など）。
+    ///
+    /// その枝は左右どちらの差分にも入らない（＝コピーも削除も起きない）が、**プレビューは
+    /// その分だけ不完全**になる。0 件でない限り必ず提示する。黙っていると、差分が他に無い
+    /// ときに「差分はありません」と出て、読めなかった枝ごと同期済みだと誤解させる。
+    pub unreadable: usize,
 }
 
 /// 1 階層を突き合わせた結果。
@@ -73,6 +79,33 @@ pub struct LevelOutcome {
     pub descend: Vec<(VirtualPath, VirtualPath, String)>,
     /// この階層で除外した reparse point の件数。
     pub skipped_links: usize,
+}
+
+/// 同期元と同期先が同じ場所、または一方が他方の配下か。
+///
+/// **重なったまま同期してはならない。** 例えば元 `C:\root\src` / 先 `C:\root` のミラーでは、
+/// 先の一覧にある `src` が「右にしか無い」と分類され、実行は削除を先に流すので**同期元
+/// そのものをごみ箱へ送ってから**コピーしようとする。逆向き（元 `C:\root` / 先
+/// `C:\root\src`）でも、宛先を自分自身の配下へ複製する計画になる。
+///
+/// 判定は FS 上のパスで行い、大小の扱いは [`CaseSensitivity::key`] に委ねる（#970 の規約）。
+/// 呼び出し側は**同一 FS のときだけ**この判定を使うこと。別 FS なら文字列が一致しても
+/// 別の場所であり、重なりは起こらない。
+pub fn paths_overlap(source: &VirtualPath, target: &VirtualPath, case: CaseSensitivity) -> bool {
+    let source = case.key(&source.to_fs_path());
+    let target = case.key(&target.to_fs_path());
+    is_within(&source, &target) || is_within(&target, &source)
+}
+
+/// `inner` が `outer` 自身か、その配下か。
+///
+/// 末尾の区切りは落としてから比較する。落とさないと、ドライブ直下（`C:/`）を `outer` に
+/// したとき `C:/src` の残りが `/` で始まらず、配下と判定できない。逆に境界を見ないと
+/// `C:/root` と `C:/rootx` を親子と誤判定する。
+fn is_within(inner: &str, outer: &str) -> bool {
+    let outer = outer.trim_end_matches('/');
+    let inner = inner.trim_end_matches('/');
+    inner == outer || (inner.starts_with(outer) && inner[outer.len()..].starts_with('/'))
 }
 
 /// 1 階層分の左右一覧を突き合わせる。
@@ -325,12 +358,16 @@ mod tests {
         items
     }
 
+    fn vpath(path: &str) -> VirtualPath {
+        VirtualPath::from_physical(PathBuf::from(path))
+    }
+
     fn left() -> VirtualPath {
-        VirtualPath::from_physical(PathBuf::from(r"C:\src"))
+        vpath(r"C:\src")
     }
 
     fn right() -> VirtualPath {
-        VirtualPath::from_physical(PathBuf::from(r"D:\dst"))
+        vpath(r"D:\dst")
     }
 
     fn classify(source: Vec<FileItem>, target: Vec<FileItem>) -> LevelOutcome {
@@ -349,7 +386,53 @@ mod tests {
         SyncScan {
             entries: out.entries,
             skipped_links: out.skipped_links,
+            unreadable: 0,
         }
+    }
+
+    #[test]
+    fn overlapping_roots_are_detected_in_both_directions() {
+        // 元が先の配下（元 C:\root\src / 先 C:\root）だと、ミラーは先の一覧にある `src` を
+        // 「右のみ」として消しにかかる＝同期元が消える。逆向きも自分自身の配下への複製になる。
+        let outer = vpath(r"C:\root");
+        let inner = vpath(r"C:\root\src");
+        for case in [CaseSensitivity::Insensitive, CaseSensitivity::Sensitive] {
+            assert!(paths_overlap(&inner, &outer, case), "case={case:?}");
+            assert!(paths_overlap(&outer, &inner, case), "case={case:?}");
+            assert!(paths_overlap(&outer, &outer, case), "同一も重なり");
+        }
+    }
+
+    #[test]
+    fn sibling_roots_do_not_overlap() {
+        // 名前が接頭辞になっているだけの兄弟を親子と誤判定しない。
+        let case = CaseSensitivity::Insensitive;
+        assert!(!paths_overlap(
+            &vpath(r"C:\root"),
+            &vpath(r"C:\rootx"),
+            case
+        ));
+        assert!(!paths_overlap(
+            &vpath(r"C:\a\src"),
+            &vpath(r"C:\b\dst"),
+            case
+        ));
+    }
+
+    #[test]
+    fn drive_root_contains_its_children() {
+        // 末尾の区切りを落とさないと `C:\` の配下を配下と判定できない。
+        let case = CaseSensitivity::Insensitive;
+        assert!(paths_overlap(&vpath(r"C:\src"), &vpath(r"C:\"), case));
+    }
+
+    #[test]
+    fn overlap_follows_the_case_sensitivity_rule() {
+        // 大小を区別する FS では `SRC` と `src` は別フォルダー。区別しない FS では同じ。
+        let upper = vpath(r"C:\root\SRC");
+        let lower = vpath(r"C:\root\src");
+        assert!(paths_overlap(&upper, &lower, CaseSensitivity::Insensitive));
+        assert!(!paths_overlap(&upper, &lower, CaseSensitivity::Sensitive));
     }
 
     fn relatives(plan: &SyncPlan) -> (Vec<&str>, Vec<&str>) {

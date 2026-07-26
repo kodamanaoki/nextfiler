@@ -42,6 +42,9 @@ impl TestSetup {
     fn new() -> Self {
         let fs = Arc::new(MockFileSystem::new(vec![
             "C:\\test_dir",
+            // `C:\test_dir` と親子にならない別フォルダー。同期（#940）は入れ子の組み合わせを
+            // 入口で拒否するため、重なりを伴わない 2 ペイン構成を作るのに要る。
+            "C:\\other_dir",
             "C:\\test_file.txt",
         ]));
         let config = AppConfig::default();
@@ -693,6 +696,7 @@ fn one_difference(setup: &TestSetup) -> SyncScan {
             },
         }],
         skipped_links: 0,
+        unreadable: 0,
     }
 }
 
@@ -712,7 +716,15 @@ fn folder_sync_needs_two_panes() {
 fn folder_sync_scans_from_the_active_pane_toward_the_other() {
     // 向きはアクティブペイン → 逆ペイン。逆だと同期のたびに上書きの向きが入れ替わる。
     let mut setup = TestSetup::new();
-    setup.make_dual_panes("C:\\test_dir");
+    setup.make_dual_panes("C:\\other_dir");
+    // アクティブペインの初期位置はドライブ直下で、逆ペインを配下に持つ＝入口で拒否される
+    // 構成になる。重なりの無い 2 フォルダーへ寄せてから走査させる。
+    crate::presentation::windows::window_state::NavigationController::set_path(
+        &mut setup.state,
+        0,
+        VirtualPath::from_string("C:\\test_dir"),
+    )
+    .expect("アクティブペインを別フォルダーへ寄せられるべき");
     setup.attach_job_manager();
     let window = HWND(std::ptr::null_mut());
 
@@ -727,6 +739,46 @@ fn folder_sync_scans_from_the_active_pane_toward_the_other() {
     let panes = &setup.state.ui.pane_manager.panes;
     assert_eq!(&pending.source_root, panes[0].get_current_path());
     assert_eq!(&pending.target_root, panes[1].get_current_path());
+}
+
+#[test]
+fn folder_sync_refuses_overlapping_folders() {
+    // 逆ペインがアクティブペインの親だと、ミラーは「右にしか無い」項目としてアクティブ
+    // ペイン自身を消しにかかる（実行は削除が先）。走査すら始めてはいけない。
+    // アクティブペインはドライブ直下（初期位置）、逆ペインはその配下という入れ子の構成。
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FOLDER_SYNC as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    assert!(
+        setup.state.ui.pending_folder_sync.is_empty(),
+        "入れ子の組み合わせでは走査を投入しないべき"
+    );
+}
+
+#[test]
+fn folder_sync_previews_unreadable_branches_even_without_differences() {
+    // 走査できなかった枝がある以上、プレビューは不完全。「差分はありません」で終えると
+    // 読めなかった部分まで同期済みだと誤解させるため、件数を示すプレビューを出す。
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    let scan = SyncScan {
+        unreadable: 2,
+        ..SyncScan::default()
+    };
+    let pending = pending_sync(&setup, scan.clone());
+    dialogs.push_sync_preview_result(None);
+    let window = HWND(std::ptr::null_mut());
+
+    FolderSyncController::on_scan_complete(&mut setup.state, window, pending);
+    assert_eq!(
+        dialogs.sync_preview_scan.lock().unwrap().as_ref(),
+        Some(&scan)
+    );
 }
 
 #[test]
