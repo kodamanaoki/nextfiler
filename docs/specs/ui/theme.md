@@ -27,8 +27,8 @@ pub enum ThemeMode {
 ```rust
 pub struct ThemeConfig {
     pub mode: String,                // "system" | "light" | "dark"
-    pub font_family: Option<String>, // 既定: "Segoe UI"
-    pub font_size: Option<i32>,      // 既定: 11pt
+    pub font_family: Option<String>, // None ならタイプランプ既定の面
+    pub font_size: Option<i32>,      // pt 指定。None ならタイプランプ既定の px サイズ
 }
 ```
 
@@ -42,6 +42,13 @@ font_size = 12
 ```
 
 `theme` が `None` の場合は既定値（`mode="system"`, フォント未指定）で動作する。
+
+`font_family` / `font_size` が未指定のときは Windows 11 のタイプランプ既定を使う
+（`presentation/theme/typography.rs`）。面は用途に応じて `Segoe UI Variable Text`（本文・
+リスト・ツリー）/ `Segoe UI Variable Small`（補助情報・ステータスバー）で、これらが搭載されない
+環境（Windows 10 等）では `Segoe UI` へフォールバックする。サイズは 96 DPI 基準の px 指定で
+本文 14px / 補助 12px。ユーザーが `font_size` を指定した場合のみ **pt** として解釈する
+（px 既定と pt 指定で換算式が異なる）。
 
 ### 1.3 実行時の Theme / TabColors
 
