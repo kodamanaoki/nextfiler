@@ -105,8 +105,14 @@ Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を 
 - **DPAPI に保存済みの値がある**場合はそれを優先し、平文は読まれず**移行も行われない**。
   この場合 toml に平文が残っていても除去されない（次回起動でも残る）。
 - **DPAPI が未保存**で平文がある場合のみ DPAPI へ移行し、`main.rs` が `client_secret = None` に
-  してから config を再保存する（`skip_serializing` と併せて toml から平文が消える）。
-  DPAPI への保存に失敗した場合はそのセッションで平文を使うだけで、再保存はしない。
+  してから config を再保存する。**この再保存に成功したときだけ**（`skip_serializing` と併せて）
+  toml から平文が消える。再保存に失敗した場合は `warn` ログを出すだけで平文は残る。
+  DPAPI への保存自体に失敗した場合はそのセッションで平文を使うだけで、再保存も行わない。
+
+> **平文が残り続けるケース**: 移行後は DPAPI に値があるため、次回以降の起動は 1 つ目の分岐
+> （既存値を優先し移行しない）へ入る。したがって移行時の config 再保存に失敗すると、その平文は
+> 以後の起動でも除去されない。手元の `config.toml` から `client_secret` 行を手動で削除するか、
+> 設定ダイアログで入力し直して保存する（DPAPI へ書き直され、toml には出力されない）。
 登録手順は [Google Drive 仕様](../filesystem/google_drive.md#30-認証情報の登録bring-your-own-credentials) /
 [Box 仕様](../filesystem/box.md#30-認証情報の登録bring-your-own-credentials) を参照。
 
