@@ -41,6 +41,10 @@ pub mod glyph {
     /// 新規フォルダー作成。
     pub const NEW_FOLDER: u16 = 0xE8F4;
     pub const UP: u16 = 0xE74A;
+    /// 履歴を戻る（`Back`）。コマンドバーのナビゲーションボタン（#1038）。
+    pub const BACK: u16 = 0xE72B;
+    /// 履歴を進む（`Forward`）。[`BACK`] と対。
+    pub const FORWARD: u16 = 0xE72A;
     /// オーバーフロー（`More`）。コマンドバーの「…」ボタン（#677）。
     pub const MORE: u16 = 0xE712;
     /// グリッド/大アイコン表示（`Tiles`）。詳細⇄グリッド切替ボタン（#535）。

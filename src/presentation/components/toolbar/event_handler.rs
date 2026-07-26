@@ -329,7 +329,7 @@ mod tests {
             },
             layouts,
             primary_shown: enabled.len(),
-            separator: None,
+            separators: Vec::new(),
             hovered: None,
             pressed: None,
             focused: None,

@@ -70,7 +70,7 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &CommandBarState, glas
         // AaCanvas は WM_PAINT につき 1 枚（行ごとに作ると生成コストが乗る）。
         let canvas = AaCanvas::new(hdc);
 
-        if let Some(sep) = state.separator {
+        for &sep in &state.separators {
             // グラス上ではアルファを持つ GDI+ で描く（GDI の FillRect はアルファ 0 で消える）。
             match canvas.as_ref() {
                 Some(c) if glass => c.fill_round_rect(sep, 0, state.colors.separator),
