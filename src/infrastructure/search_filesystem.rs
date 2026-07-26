@@ -118,32 +118,37 @@ impl SearchFileSystem {
             let is_reparse = item.attributes
                 & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
                 != 0;
-            if item.file_type == FileType::Directory && !is_reparse {
-                subdirs.push(item.clone());
-            } else {
+            let walkable = item.file_type == FileType::Directory && !is_reparse;
+            if !walkable {
                 // ファイル、および中身を辿らない reparse point。どちらも「空でない」根拠になる。
                 has_blocker = true;
             }
-            // 空フォルダー条件があるときは、ここでの項目照合を行わない。候補はサブフォルダーの
-            // 走査結果から決まり（後順）、名前・更新日時の照合はその時点で適用する。
-            if empty_only {
-                continue;
-            }
-            // まずメタデータ条件（名前・種類・更新日時）で絞る。
-            if !matcher.matches(&item) {
-                continue;
-            }
-            // 内容条件（content）があれば、ファイル中身を読んで追加の AND として照合する。
-            // 読み取りは重いので、ファイルごとにキャンセルを確認して即応する。
-            if let Some(needle) = content_needle {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(AppError::OperationCancelled);
+            // 空フォルダー条件があるときは、ここでの項目照合を行わない（`empty_only` で短絡）。
+            // 候補はサブフォルダーの走査結果から決まり（後順）、条件の照合はその時点で適用する。
+            let hit = !empty_only
+                // まずメタデータ条件（名前・種類・更新日時）で絞る。
+                && matcher.matches(&item)
+                // 内容条件（content）があれば、ファイル中身を読んで追加の AND として照合する。
+                // 読み取りは重いので、ファイルごとにキャンセルを確認して即応する。
+                && match content_needle {
+                    Some(needle) => {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(AppError::OperationCancelled);
+                        }
+                        self.content_matches(&item, needle)
+                    }
+                    None => true,
+                };
+            // 再帰する項目は所有権を `subdirs` へ渡す。結果にも載る（＝条件一致した
+            // フォルダー）ときだけ複製する。
+            if walkable {
+                if hit {
+                    matches.push(item.clone());
                 }
-                if !self.content_matches(&item, needle) {
-                    continue;
-                }
+                subdirs.push(item);
+            } else if hit {
+                matches.push(item);
             }
-            matches.push(item);
         }
         if !matches.is_empty() {
             sink.push_batch(matches);
@@ -164,7 +169,11 @@ impl SearchFileSystem {
 
         // 検索起点自身は結果に含めない（列挙対象は配下）。起点が実質空でも、その配下の
         // 空フォルダーはここで出し切る必要があるため is_root を非空と同じ扱いにする。
-        if empty_only && (!self_empty || is_root) {
+        //
+        // 内容条件（content）との併用は 0 件になる。候補はフォルダーだけで、フォルダーは
+        // 中身照合の対象外（`content_matches` はディレクトリを常に不一致とする）。条件を
+        // 黙って落とさず、AND のまま成立しないことを明示する。
+        if empty_only && content_needle.is_none() && (!self_empty || is_root) {
             let batch: Vec<FileItem> = empty_children
                 .into_iter()
                 .filter(|item| matcher.matches(item))
@@ -791,6 +800,24 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         assert!(
             found_relative(&make_filtered_fs(temp.path(), "empty:folders"), temp.path()).is_empty()
+        );
+    }
+
+    #[test]
+    fn test_empty_search_with_content_filter_yields_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("void")).unwrap();
+        fs::write(base.join("needle.txt"), b"needle").unwrap();
+
+        // 内容条件はフォルダーには成立しない（AND なので 0 件）。空フォルダーだけを返して
+        // content を黙って落とす退行を検出する。
+        assert!(
+            found_relative(
+                &make_filtered_fs(base, "content:needle empty:folders"),
+                base
+            )
+            .is_empty()
         );
     }
 
