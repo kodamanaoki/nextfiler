@@ -279,10 +279,10 @@ impl FileExecuteController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::job_manager::{JobManager, ListDirCompletion, ListDirectoryNotifier};
     use crate::presentation::windows::window_state::pane_test_support::{
         create_test_state_observing_dialogs, create_test_state_with_fs,
     };
-    use crate::application::job_manager::{JobManager, ListDirCompletion, ListDirectoryNotifier};
     use crate::tests::mocks::MockFileSystem;
     use crate::tests::mocks::file_system_mock::CallLog;
     use std::path::PathBuf;
