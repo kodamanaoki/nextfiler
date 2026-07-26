@@ -10,7 +10,10 @@ impl ErrorPresenter {
     /// `AppError` をローカライズ済みメッセージへ変換する。
     /// バリアント→(キー, 引数) の写像は `AppError::message_key()` / `message_args()` を
     /// 唯一の源とし、ここでは再列挙しない。
-    fn localize(error: &AppError) -> String {
+    ///
+    /// ダイアログ／トースト以外の見せ方（ビュー内プレースホルダーの要因表示, #897）でも
+    /// 同じ文言を使うため公開している。
+    pub fn localize(error: &AppError) -> String {
         crate::infrastructure::i18n::tr_args(error.message_key(), &error.message_args())
     }
 

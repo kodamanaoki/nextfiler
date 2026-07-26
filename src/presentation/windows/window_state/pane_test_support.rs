@@ -170,10 +170,22 @@ pub(crate) fn mk_item(name: &str) -> FileItem {
 pub(crate) fn attach_mock_list_view(
     state: &mut WindowState,
 ) -> Arc<std::sync::Mutex<Vec<FileItem>>> {
+    attach_mock_list_view_observed(state).0
+}
+
+/// [`attach_mock_list_view`] と同じ差し込みを行い、ビュー内プレースホルダー（#897）の状態を
+/// 覗く Arc も返す。列挙のライフサイクルに沿った遷移を検証するテスト用。
+pub(crate) fn attach_mock_list_view_observed(
+    state: &mut WindowState,
+) -> (
+    Arc<std::sync::Mutex<Vec<FileItem>>>,
+    Arc<std::sync::Mutex<crate::presentation::itemviews::item_list_view::ViewPlaceholder>>,
+) {
     let mock = MockListView::new();
     let model_items = mock.model_items.clone();
+    let placeholder = mock.placeholder.clone();
     state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
-    model_items
+    (model_items, placeholder)
 }
 
 pub(crate) fn nav_commit(

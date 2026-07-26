@@ -168,6 +168,9 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         } else {
             draw_rows(mem_dc, state, has_focus);
         }
+        // 行が 1 件も無いときは「なぜ空なのか」を中央へ描く（#897）。行と同じクリップ内で
+        // 描き、ヘッダーへはみ出さないようにする。行があれば内部で早期 return する。
+        placeholder::draw(mem_dc, state, width, height);
         SelectClipRgn(mem_dc, None);
 
         // 内部 D&D（#587）のドロップ先ハイライト（行枠 / ビュー外周枠）。

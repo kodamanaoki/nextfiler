@@ -222,6 +222,15 @@ pub trait ListViewOperation {
         _criteria: crate::application::folder_compare::CompareCriteria,
     ) {
     }
+    /// ビュー内プレースホルダー（#897）の状態を設定する。行が 1 件も無いときだけ、対応する
+    /// グリフとメッセージがビュー中央へ描かれる（1 件でもあれば描画側が黙るため、呼び出し側は
+    /// 件数を気にせず「状態」だけ伝えてよい）。即時フィルタ 0 件はビュー側がモデルから導出する
+    /// ためここでは扱わない。既定 no-op。
+    fn set_placeholder(
+        &self,
+        _placeholder: crate::presentation::itemviews::item_list_view::ViewPlaceholder,
+    ) {
+    }
     /// 即時フィルタが有効か（#642）。既定 `false`。
     fn filter_active(&self) -> bool {
         false

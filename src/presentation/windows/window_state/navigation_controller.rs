@@ -3,6 +3,7 @@ use super::pane_controller::PaneController;
 use super::{DirWatcherController, DirectoryListingController};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::HWND;
 
@@ -362,6 +363,10 @@ impl NavigationController {
         req.show_hidden = override_val.unwrap_or_else(|| {
             DirectoryListingController::resolve_saved_show_hidden(state, &req.path)
         });
+        // #897: 「読み込み中」を出すのは**別の場所へ移る**列挙だけ。同一パスの再列挙（Replace＝
+        // 手動更新・ファイル操作後の refresh・監視由来）でも出すと、空フォルダーの表示が
+        // 「空です → 読み込み中 → 空です」と点滅する。要求は下で move されるため先に控える。
+        let announce_loading = req.kind != crate::application::navigator::NavKind::Replace;
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
@@ -377,6 +382,11 @@ impl NavigationController {
         tab.streaming_listing = None;
         if let Some(job_id) = jm.request_list_directory(req, pane_index) {
             tab.in_flight_listing = Some(job_id);
+            // 投入できたときだけ通知する。ジョブが作られなければ列挙は始まらず、
+            // 「読み込み中」が消えないまま残ってしまう。
+            if announce_loading && let Some(lv) = &tab.list_view {
+                lv.set_placeholder(ViewPlaceholder::Loading);
+            }
         }
     }
 
@@ -571,5 +581,70 @@ mod tests {
         assert!(tab.in_flight_listing.is_some());
         assert_ne!(tab.in_flight_listing, Some(old_id));
         assert_eq!(tab.streaming_listing, None);
+    }
+
+    /// 実ジョブを投入できる `JobManager` を据える（完了通知は捨てる）。列挙は別スレッドで走り、
+    /// Noop 通知のため UI へは戻らないので、`request_navigation` が立てた状態がそのまま観測できる。
+    fn install_noop_job_manager(state: &mut WindowState) {
+        let jm = JobManager::new_with_ui_delegate(
+            Arc::new(CapturingFileOperationNotifier::new()),
+            Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+            Arc::new(crate::application::job_manager::NoopListDirectoryNotifier),
+            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+            Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+            Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+        );
+        state.services.job_manager = Some(jm);
+    }
+
+    fn nav_request(
+        state: &WindowState,
+        path: &str,
+        kind: crate::application::navigator::NavKind,
+    ) -> crate::application::navigator::NavigationRequest {
+        crate::application::navigator::NavigationRequest {
+            path: VirtualPath::from_physical(PathBuf::from(path)),
+            fs: state.services.file_system.clone(),
+            kind,
+            target_name: None,
+            show_hidden: false,
+        }
+    }
+
+    /// 別の場所へ移る列挙（Push）では「読み込み中」を出す（#897）。
+    #[test]
+    fn request_navigation_announces_loading_for_new_location() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_mock_list_view_observed;
+
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        install_noop_job_manager(&mut state);
+
+        let req = nav_request(&state, "C:\\target", NavKind::Push);
+        NavigationController::request_navigation(&mut state, 0, req);
+
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::Loading);
+    }
+
+    /// 同一パスの再列挙（Replace＝手動更新・ファイル操作後の refresh・監視由来）では
+    /// 「読み込み中」を出さない。出すと空フォルダーの表示が
+    /// 「空です → 読み込み中 → 空です」と点滅する（#897 のちらつき条件）。
+    #[test]
+    fn request_navigation_keeps_placeholder_on_same_path_refresh() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_mock_list_view_observed;
+
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        install_noop_job_manager(&mut state);
+        // 空フォルダーを表示中という状態から始める。
+        if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
+            lv.set_placeholder(ViewPlaceholder::EmptyFolder);
+        }
+
+        let req = nav_request(&state, "C:\\", NavKind::Replace);
+        NavigationController::request_navigation(&mut state, 0, req);
+
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::EmptyFolder);
     }
 }
