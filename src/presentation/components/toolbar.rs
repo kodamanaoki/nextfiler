@@ -85,7 +85,7 @@ impl Toolbar {
             },
             layouts: Vec::new(),
             primary_shown: 0,
-            separator: None,
+            separators: Vec::new(),
             hovered: None,
             pressed: None,
             focused: None,
@@ -313,8 +313,9 @@ impl Toolbar {
 
     /// ボタン・区切り線の配置を計算する。バーのクライアント座標で組み立てる。
     ///
-    /// 並びは `[ドライブコンボの右] 主ボタン… | 「…」`。区切り線と「…」を置く幅が無ければ、
-    /// 入るところまでのボタンだけを配置する（はみ出して描くよりは落とす）。
+    /// 並びは `[ドライブコンボの右] ナビ群 | ファイル操作群… | 「…」`。群の境目は
+    /// [`commands::PRIMARY_GROUP_BREAKS`] が宣言する（#1038）。区切り線と「…」を置く幅が
+    /// 無ければ、入るところまでのボタンだけを配置する（はみ出して描くよりは落とす）。
     fn recompute_layout(
         &mut self,
         start_x: i32,
@@ -325,7 +326,7 @@ impl Toolbar {
         icon_px: i32,
     ) {
         self.state.layouts.clear();
-        self.state.separator = None;
+        self.state.separators.clear();
         self.state.primary_shown = 0;
 
         let top = (height - btn) / 2;
@@ -333,6 +334,14 @@ impl Toolbar {
         let sep_height = self.scale(COMMAND_BAR_SEPARATOR_HEIGHT);
         // 主ボタンの右に「区切り線 + 「…」」を必ず置けるよう、その分の幅を先に確保する。
         let reserved = sep_margin * 2 + 1 + btn;
+
+        // `left` から始まる 1px の罫線。高さはボタンより短くして帯に馴染ませる。
+        let sep_rect = |left: i32| RECT {
+            left,
+            top: top + (btn - sep_height) / 2,
+            right: left + 1,
+            bottom: top + (btn - sep_height) / 2 + sep_height,
+        };
 
         let mut cursor = start_x;
         let push = |state: &mut CommandBarState, left: i32| {
@@ -348,27 +357,34 @@ impl Toolbar {
             });
         };
 
-        for _ in 0..self.state.buttons.len() {
-            if cursor + btn + reserved > width {
+        for i in 0..self.state.buttons.len() {
+            // 群の境目（#1038）では、ボタン間の間隔を「余白 + 罫線 + 余白」へ置き換える。
+            let group_break = i > 0 && commands::PRIMARY_GROUP_BREAKS.contains(&i);
+            let (sep_x, left) = if group_break {
+                let x = cursor - gap + sep_margin;
+                (Some(x), x + 1 + sep_margin)
+            } else {
+                (None, cursor)
+            };
+            // 幅が足りなければ罫線ごと落とす（ボタンの無い罫線が宙に浮くのを防ぐ）。
+            if left + btn + reserved > width {
                 break;
             }
-            push(&mut self.state, cursor);
-            cursor += btn + gap;
+            if let Some(x) = sep_x {
+                self.state.separators.push(sep_rect(x));
+            }
+            push(&mut self.state, left);
+            cursor = left + btn + gap;
         }
         self.state.primary_shown = self.state.layouts.len();
 
-        // 主ボタンが 1 個も入らないほど狭ければ「…」も置かない。
+        // 主ボタンが 1 個も入らないほど狭ければ「…」も置かない（罫線もこの時点で空）。
         if self.state.layouts.is_empty() {
             return;
         }
 
         let sep_x = cursor - gap + sep_margin;
-        self.state.separator = Some(RECT {
-            left: sep_x,
-            top: top + (btn - sep_height) / 2,
-            right: sep_x + 1,
-            bottom: top + (btn - sep_height) / 2 + sep_height,
-        });
+        self.state.separators.push(sep_rect(sep_x));
 
         push(&mut self.state, sep_x + 1 + sep_margin);
     }
@@ -546,7 +562,7 @@ mod tests {
                 },
                 layouts: Vec::new(),
                 primary_shown: 0,
-                separator: None,
+                separators: Vec::new(),
                 hovered: None,
                 pressed: None,
                 focused: None,
@@ -575,7 +591,11 @@ mod tests {
 
         // 主ボタン全部 + 「…」
         assert_eq!(tb.state.layouts.len(), commands::PRIMARY.len() + 1);
-        assert!(tb.state.separator.is_some());
+        // 群の境目（#1038）ぶん + 「…」の手前の 1 本。
+        assert_eq!(
+            tb.state.separators.len(),
+            commands::PRIMARY_GROUP_BREAKS.len() + 1
+        );
         assert_eq!(tb.state.overflow_index(), commands::PRIMARY.len());
     }
 
@@ -593,16 +613,20 @@ mod tests {
     fn buttons_are_evenly_spaced_and_square() {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 800, 36);
-        for w in tb
+        for (i, w) in tb
             .state
             .layouts
             .windows(2)
             .take(commands::PRIMARY.len() - 1)
+            .enumerate()
         {
-            assert_eq!(
-                w[1].rect.left - w[0].rect.left,
+            // 群の境目（#1038）だけは、間隔が「余白 + 罫線 + 余白」へ広がる。
+            let expected = if commands::PRIMARY_GROUP_BREAKS.contains(&(i + 1)) {
+                COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_SEPARATOR_MARGIN * 2 + 1
+            } else {
                 COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_BUTTON_GAP
-            );
+            };
+            assert_eq!(w[1].rect.left - w[0].rect.left, expected);
         }
         for l in &tb.state.layouts {
             assert_eq!(l.rect.right - l.rect.left, COMMAND_BAR_BUTTON_SIZE);
@@ -614,7 +638,8 @@ mod tests {
     fn separator_sits_between_last_button_and_overflow() {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 800, 36);
-        let sep = tb.state.separator.expect("separator");
+        // 「…」の手前の 1 本は常に最後（群の境目より右）。
+        let sep = *tb.state.separators.last().expect("separator");
         let last_primary = tb.state.layouts[commands::PRIMARY.len() - 1].rect;
         let overflow = tb.state.layouts[tb.state.overflow_index()].rect;
 
@@ -628,6 +653,55 @@ mod tests {
         );
         assert_eq!(sep.right - sep.left, 1, "separator is a hairline");
         assert_eq!(sep.bottom - sep.top, COMMAND_BAR_SEPARATOR_HEIGHT);
+    }
+
+    /// 群の境目の罫線が、左隣のボタンと右隣のボタンの間に入ること（#1038）。
+    #[test]
+    fn group_separator_sits_between_the_two_groups() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+
+        for (n, &brk) in commands::PRIMARY_GROUP_BREAKS.iter().enumerate() {
+            let sep = tb.state.separators[n];
+            let left_of = tb.state.layouts[brk - 1].rect;
+            let right_of = tb.state.layouts[brk].rect;
+            assert!(sep.left >= left_of.right, "罫線は左の群より右");
+            assert!(sep.right <= right_of.left, "罫線は右の群より左");
+            assert_eq!(sep.right - sep.left, 1, "罫線は 1px");
+            assert_eq!(sep.bottom - sep.top, COMMAND_BAR_SEPARATOR_HEIGHT);
+        }
+    }
+
+    /// 群の境目のボタンが幅不足で落ちたら、その罫線も出さないこと（#1038）。
+    /// 罫線だけが宙に浮くと「ここにボタンがあるはず」という誤読になる。
+    #[test]
+    fn dropped_group_break_does_not_leave_a_dangling_separator() {
+        let brk = commands::PRIMARY_GROUP_BREAKS[0];
+        // 境目の直前まで（brk 個）はちょうど入り、境目のボタンは入らない幅。
+        let start = COMMAND_BAR_DRIVE_WIDTH + COMMAND_BAR_BUTTON_GAP;
+        let stride = COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_BUTTON_GAP;
+        let reserved = COMMAND_BAR_SEPARATOR_MARGIN * 2 + 1 + COMMAND_BAR_BUTTON_SIZE;
+        // 境目のボタンの左端 = 直前のボタンの右端 + 余白 + 罫線 + 余白。
+        let break_left = start + stride * brk as i32 - COMMAND_BAR_BUTTON_GAP
+            + COMMAND_BAR_SEPARATOR_MARGIN * 2
+            + 1;
+        let width = break_left + COMMAND_BAR_BUTTON_SIZE + reserved - 1;
+
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, width, 36);
+
+        assert_eq!(tb.state.primary_shown, brk, "境目のボタンは落ちる");
+        assert_eq!(
+            tb.state.separators.len(),
+            1,
+            "残るのは「…」の手前の 1 本だけ"
+        );
+
+        // 1px 広ければ境目のボタンと罫線がそろって出る。
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, width + 1, 36);
+        assert_eq!(tb.state.primary_shown, brk + 1);
+        assert_eq!(tb.state.separators.len(), 2);
     }
 
     #[test]
@@ -685,7 +759,7 @@ mod tests {
         assert!(count >= 2, "at least one button and the overflow fit");
         assert!(count < commands::PRIMARY.len() + 1, "not everything fits");
         // 「…」は必ず最後に残り、バーの外へはみ出さない。
-        assert!(tb.state.separator.is_some());
+        assert!(!tb.state.separators.is_empty());
         assert!(tb.state.layouts[count - 1].rect.right <= COMMAND_BAR_DRIVE_WIDTH + 130);
     }
 
@@ -725,7 +799,7 @@ mod tests {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 0, 36);
         assert!(tb.state.layouts.is_empty());
-        assert!(tb.state.separator.is_none());
+        assert!(tb.state.separators.is_empty());
     }
 
     #[test]

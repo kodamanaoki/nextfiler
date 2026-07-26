@@ -39,8 +39,10 @@ pub(crate) struct CommandBarState {
     pub(crate) layouts: Vec<ButtonLayout>,
     /// `layouts` の先頭のうち、`buttons` へ対応づく個数。`overflow` の位置でもある。
     pub(crate) primary_shown: usize,
-    /// 区切り線（主ボタン群と「…」の間）。幅が足りず描けないときは `None`。
-    pub(crate) separator: Option<RECT>,
+    /// 区切り線。群の境目（[`PRIMARY_GROUP_BREAKS`](super::commands::PRIMARY_GROUP_BREAKS)、
+    /// #1038）と「主ボタン群と「…」の間」の 1 本を左から順に持つ。幅が足りず 1 個も
+    /// 並べられないときは空。
+    pub(crate) separators: Vec<RECT>,
     /// hover 中のボタン（`layouts` のインデックス）。
     pub(crate) hovered: Option<usize>,
     /// 押下中のボタン（`layouts` のインデックス）。

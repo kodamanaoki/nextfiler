@@ -31,7 +31,7 @@ pub struct Toolbar {
 | `drive_bar` | `Option<DriveBar>` | 帯の左端に置く `DriveBar`（親の子ウィンドウ） |
 | `tooltip` | `Option<Tooltip>` | 矩形単位のツールチップ（子 HWND が無いため「HWND ごと」ではなく「矩形ごと」に登録する） |
 
-`CommandBarState`（`toolbar/state.rs`）はボタン実体（`Vec<ButtonItem>` と「…」の `overflow`）、配置（`Vec<ButtonLayout>` と `primary_shown` / `separator`）、hover / pressed / focused、コマンド可否の文脈（`CommandContext`）、配色（`CommandBarColors`）、DPI、Mica 可否（`mica_active`）を保持します。
+`CommandBarState`（`toolbar/state.rs`）はボタン実体（`Vec<ButtonItem>` と「…」の `overflow`）、配置（`Vec<ButtonLayout>` と `primary_shown` / `separators`）、hover / pressed / focused、コマンド可否の文脈（`CommandContext`）、配色（`CommandBarColors`）、DPI、Mica 可否（`mica_active`）を保持します。
 
 | 型 | 役割 |
 | --- | --- |
@@ -46,18 +46,25 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 ### 主ボタン（`commands::PRIMARY`）
 
-帯へ直接並ぶ 4 個。Explorer のコマンドバーに倣い、選択に対する頻出操作だけを置きます。
+帯へ直接並ぶ 7 個。Explorer のコマンドバーに倣い、先頭にナビゲーション群（#1038）を置き、続けて選択に対する頻出操作を並べます。
 
-| 定数 | グリフ |
-| --- | --- |
-| `menu::IDM_EDIT_COPY` | `glyph::COPY` |
-| `menu::IDM_EDIT_MOVE` | `glyph::MOVE` |
-| `menu::IDM_EDIT_RENAME` | `glyph::RENAME` |
-| `menu::IDM_EDIT_DELETE` | `glyph::DELETE` |
+| 群 | 定数 | グリフ |
+| --- | --- | --- |
+| ナビゲーション | `menu::IDM_NAV_BACK` | `glyph::BACK` |
+| ナビゲーション | `menu::IDM_NAV_FORWARD` | `glyph::FORWARD` |
+| ナビゲーション | `menu::IDM_NAV_UP` | `glyph::UP` |
+| ファイル操作 | `menu::IDM_EDIT_COPY` | `glyph::COPY` |
+| ファイル操作 | `menu::IDM_EDIT_MOVE` | `glyph::MOVE` |
+| ファイル操作 | `menu::IDM_EDIT_RENAME` | `glyph::RENAME` |
+| ファイル操作 | `menu::IDM_EDIT_DELETE` | `glyph::DELETE` |
+
+戻る / 進むの実体は #900 で新設した履歴移動コマンドで、マウスのサイドボタン・`Alt+←` / `Alt+→`（#1037）と同じ `IDM_*` です。グレーアウトは `CommandContext` の `can_go_back` / `can_go_forward` で決まるため、ボタン側に専用の判定はありません。
+
+群の境目は `commands::PRIMARY_GROUP_BREAKS`（`PRIMARY` のインデックス）が宣言し、その位置の直前に区切り線が入ります。主ボタンはレジストリに `glyph` を持つことが前提です（欠けると `rebuild_icons` が「…」グリフへ黙ってフォールバックするため、`commands.rs` のテストで宣言時点で落とします）。
 
 ### オーバーフロー（`commands::OVERFLOW`）
 
-「…」メニューへ収める低頻度コマンド。`IDM_DIR_NEW` / `IDM_NAV_UP` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_EDIT_SELECT_ALL` / `IDM_FILE_PROPERTIES`。
+「…」メニューへ収める低頻度コマンド。`IDM_DIR_NEW` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_EDIT_SELECT_ALL` / `IDM_FILE_PROPERTIES`。
 
 アイコンは SVG リソースではなく **Fluent グリフフォント**（`glyph_icon::render_hicon`）で描きます。テキスト色をそのまま適用できるため、テーマ切替と DPI スケールに追従します（`"Segoe Fluent Icons"` 優先、Windows 10 では `"Segoe MDL2 Assets"` へフォールバック）。有効時・無効時で色が違うため、各ボタンは `HICON` を 2 枚持ちます。
 
@@ -85,10 +92,12 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 ## 5. レイアウト
 
-並びは `[DriveBar] 主ボタン… │ 「…」` です。すべてバーのクライアント座標で組み立てます（`recompute_layout`）。
+並びは `[DriveBar] ナビ群 │ ファイル操作群… │ 「…」` です。すべてバーのクライアント座標で組み立てます（`recompute_layout`）。
 
 - `DriveBar` は**バーの外**（親の座標系）へ置き、島の高さはボタンと揃えて帯の縦中央に配置します。主ボタンの開始 X は `COMMAND_BAR_DRIVE_WIDTH + COMMAND_BAR_BUTTON_GAP`。
-- 主ボタンの右には「区切り線 +「…」」の幅を**先に確保**します。幅が足りなければ入るところまでのボタンだけを配置し、残りは落とします（はみ出して描くよりは落とす）。落とした分は「…」から実行できます。
+- 群の境目（`PRIMARY_GROUP_BREAKS`）では、ボタン間の間隔 `COMMAND_BAR_BUTTON_GAP` を「余白 + 罫線 + 余白」へ置き換えます。区切り線は左から順に `CommandBarState::separators` へ積み、末尾が常に「…」の手前の 1 本です。
+- 主ボタンの右には「区切り線 +「…」」の幅を**先に確保**します。幅が足りなければ入るところまでのボタンだけを配置し、残りは落とします（はみ出して描くよりは落とす）。**落としたボタンのコマンドは「…」からは実行できません**（`overflow_items()` は `OVERFLOW` 固定）。キーボード・メニュー・パレットからは従来どおり実行できます。
+- 群の境目のボタンを落とすときは、その区切り線も出しません（ボタンの無い罫線が宙に浮くのを防ぐ）。
 - 主ボタンが 1 個も入らないほど狭ければ「…」も置きません。
 - 「…」の配置インデックスは `primary_shown`（＝**実際に並べた個数**）であって `buttons.len()` ではありません。ボタンを落としたとき両者はずれ、`buttons.len()` を使うと「…」のクリックが別コマンドへずれます（`CommandBarState::overflow_index`）。
 
@@ -114,7 +123,7 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 ## 7. コマンドの実行可否
 
-`CommandContext`（`command_registry`）は `has_target` / `has_items` / `writable` / `has_parent` の 4 つで、`StatusUiController::command_context` がアクティブペインの状態から組み立てます。「操作対象があるか」は `Pane::get_selected_items` と同じ規則で数えます（チェック集合が空ならフォーカス行が対象。フォーカスがツリーにあればツリーのノード）。ここがずれると「押せるのに何も起きない／押せないのにメニューからは実行できる」不一致になります。
+`CommandContext`（`command_registry`）は `has_target` / `has_items` / `writable` / `has_parent` / `clipboard_has_files` / `has_real_dest` / `can_go_back` / `can_go_forward` で、`StatusUiController::command_context` がアクティブペインの状態から組み立てます。履歴の 2 つはペインではなく**アクティブタブ**の `Navigator` から取ります（タブを切り替えれば履歴も切り替わる）。「操作対象があるか」は `Pane::get_selected_items` と同じ規則で数えます（チェック集合が空ならフォーカス行が対象。フォーカスがツリーにあればツリーのノード）。ここがずれると「押せるのに何も起きない／押せないのにメニューからは実行できる」不一致になります。
 
 更新の入口は `StatusUiController::update_command_states` です。呼び出し経路は 3 本あります。
 
