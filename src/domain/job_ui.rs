@@ -53,6 +53,8 @@ pub struct ConflictResolver<'a> {
     /// 1 度でも上書き（`Overwrite`）を解決したか。Undo 基盤（#560）が可逆性判定に使う
     /// （上書きが起きたコピー/移動は逆操作で既存を失うため Undo 対象にしない）。
     overwrote: bool,
+    /// 上書きの可否が**この操作を始める前に**ユーザーへ提示され、承認されているか（#940）。
+    preapproved: bool,
 }
 
 impl<'a> ConflictResolver<'a> {
@@ -64,7 +66,34 @@ impl<'a> ConflictResolver<'a> {
             overwrite_all: false,
             skip_all: false,
             overwrote: false,
+            preapproved: false,
         }
+    }
+
+    /// 上書きを**事前承認済み**として解決するリゾルバ（フォルダー同期 #940）。
+    ///
+    /// 同期は「何を上書きするか」を一覧で見せて承認を得てから実行するので、実行中にもう一度
+    /// 尋ねるのは二重確認になる。しかもプレビューに出した内容と実際に起きることの間に、
+    /// ユーザーの追加判断という差が挟まってしまう（受け入れ基準「プレビュー＝実行内容」）。
+    ///
+    /// [`is_preapproved`](Self::is_preapproved) を FS 側が読み、OS のネイティブ確認 UI を
+    /// 持つ FS（ローカル）もそれを抑止する。
+    pub fn preapproved(delegate: &'a dyn JobUiDelegate) -> Self {
+        Self {
+            delegate,
+            multiple: true,
+            // delegate へ尋ねる経路も塞いでおく（クラウド FS はこちらを通る）。
+            overwrite_all: true,
+            skip_all: false,
+            overwrote: false,
+            preapproved: true,
+        }
+    }
+
+    /// 上書きが事前承認済みか。ネイティブ転送を行う FS が、OS の上書き確認ダイアログを
+    /// 出すかどうかの判断に使う。
+    pub fn is_preapproved(&self) -> bool {
+        self.preapproved
     }
 
     /// このリゾルバ経由で 1 度でも上書きが解決されたか（#560）。
@@ -194,6 +223,26 @@ mod tests {
         r.resolve("a");
         r.resolve("b");
         assert!(!r.overwrote(), "Skip のみなら上書きは発生していない");
+    }
+
+    #[test]
+    fn preapproved_overwrites_without_asking() {
+        // 事前承認済み（#940）は delegate へ一切尋ねない。尋ねると二重確認になり、
+        // プレビューに出した内容と実際に起きることの間にユーザーの追加判断が挟まる。
+        let d = delegate(OverwriteChoice::Cancel);
+        let mut r = ConflictResolver::preapproved(&d);
+        assert!(r.is_preapproved());
+        assert_eq!(r.resolve("a"), ConflictResolution::Overwrite);
+        assert_eq!(r.resolve("b"), ConflictResolution::Overwrite);
+        assert_eq!(d.calls.load(Ordering::Relaxed), 0);
+        assert!(r.overwrote());
+    }
+
+    #[test]
+    fn plain_resolver_is_not_preapproved() {
+        // 通常のコピー/移動は Explorer 準拠の確認を出す（#576）。既定で抑止してはならない。
+        let d = delegate(OverwriteChoice::Overwrite);
+        assert!(!ConflictResolver::new(&d, true).is_preapproved());
     }
 
     #[test]

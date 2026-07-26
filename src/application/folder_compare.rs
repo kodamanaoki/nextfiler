@@ -11,7 +11,7 @@
 
 use crate::domain::file_system::{CaseSensitivity, FileItem, FileType};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// 更新日時の比較で「同時刻」とみなす許容差。
@@ -53,6 +53,13 @@ pub struct ItemDiff {
     pub missing: bool,
     /// 相手より新しい（[`MTIME_TOLERANCE`] を超えて）。
     pub newer: bool,
+    /// 相手より古い（[`MTIME_TOLERANCE`] を超えて）。
+    ///
+    /// ミラー同期（#940）が「左を正として右を完全複製する」ために使う。同サイズで右だけが
+    /// 新しいファイルは `newer` も `size_differs` も立たず、これが無いと差分なしに見えてしまう。
+    /// マーク（#861）側の [`CompareCriteria`] には対応する条件が無いため、
+    /// [`matches`](Self::matches) はこのフラグを見ない。
+    pub older: bool,
     /// 相手とサイズが異なる。
     pub size_differs: bool,
 }
@@ -67,11 +74,29 @@ impl ItemDiff {
 }
 
 /// 比較に使う 1 項目の属性。`FileItem` 全体を持たずこれだけを索引に残す。
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct Facts {
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
+    /// 索引に入れたときの実名と実パス。
+    ///
+    /// 判定だけなら不要だが、フォルダー同期（#940）は突き合わせた相手そのものを転送先・削除
+    /// 対象として扱うため実体が要る。照合キーは大小を潰していることがあり（`CaseSensitivity`）、
+    /// 自ペイン側の名前から相手のパスを組み立て直すと実在しないパスになりうる。
+    name: String,
+    path: PathBuf,
+}
+
+/// 索引の中で `item` と突き合わされた相手そのもの（#940）。
+#[derive(Copy, Clone, Debug)]
+pub struct Counterpart<'a> {
+    /// 相手側での実名（大小が自ペイン側と異なることがある）。
+    pub name: &'a str,
+    /// 相手側での実パス。
+    pub path: &'a Path,
+    /// 相手がディレクトリか。
+    pub is_dir: bool,
 }
 
 /// 比較する 2 つのフォルダーの FS 能力から、名前照合に使う大小区別を決める。
@@ -125,8 +150,26 @@ impl FolderIndex {
                 is_dir: item.file_type.is_dir(),
                 size: item.size,
                 modified: item.last_modified,
+                name: item.name.clone(),
+                path: item.path.clone(),
             },
         );
+    }
+
+    /// `name` と突き合わされる相手を返す（#940）。同名が無ければ `None`。
+    ///
+    /// [`diff_of`](Self::diff_of) が「どう違うか」を返すのに対し、こちらは「誰と比べたか」を
+    /// 返す。種別違いも `Some` を返す（[`diff_of`] では `missing` 扱いだが、同期側は右の
+    /// ディレクトリを消してから左のファイルを置くために相手の実体を知る必要がある）。
+    ///
+    /// [`diff_of`]: Self::diff_of
+    pub fn counterpart_of(&self, name: &str) -> Option<Counterpart<'_>> {
+        let facts = self.by_name.get(&self.key_of(name))?;
+        Some(Counterpart {
+            name: &facts.name,
+            path: &facts.path,
+            is_dir: facts.is_dir,
+        })
     }
 
     /// 自ペインの `item` を索引と突き合わせる。
@@ -155,6 +198,7 @@ impl FolderIndex {
         ItemDiff {
             missing: false,
             newer: is_newer(item.last_modified, other.modified),
+            older: is_newer(other.modified, item.last_modified),
             size_differs: item.size != other.size,
         }
     }
@@ -221,8 +265,7 @@ mod tests {
             diff,
             ItemDiff {
                 missing: true,
-                newer: false,
-                size_differs: false
+                ..ItemDiff::default()
             }
         );
     }
@@ -269,9 +312,63 @@ mod tests {
     #[test]
     fn newer_and_older_are_distinguished() {
         let other = index(&[file("a.txt", 10, 100)]);
-        assert!(other.diff_of(&file("a.txt", 10, 200)).newer);
-        // 逆ペインの方が新しい場合は自ペイン側に差分は立たない。
-        assert!(!other.diff_of(&file("a.txt", 10, 50)).newer);
+        let newer = other.diff_of(&file("a.txt", 10, 200));
+        assert!(newer.newer);
+        assert!(!newer.older);
+        // 逆ペインの方が新しい場合は `newer` ではなく `older` が立つ（#940 のミラーが使う）。
+        let older = other.diff_of(&file("a.txt", 10, 50));
+        assert!(!older.newer);
+        assert!(older.older);
+    }
+
+    #[test]
+    fn older_ignores_tolerance_and_unknown_time_like_newer() {
+        let other = index(&[file("a.txt", 10, 100)]);
+        // 許容差内は「同時刻」。
+        assert!(!other.diff_of(&file("a.txt", 10, 98)).older);
+        assert!(other.diff_of(&file("a.txt", 10, 97)).older);
+        // 日時が不明な側があれば古いとも判定しない。
+        let mut unknown = file("a.txt", 10, 0);
+        unknown.last_modified = None;
+        assert!(!other.diff_of(&unknown).older);
+    }
+
+    #[test]
+    fn older_is_not_a_mark_criterion() {
+        // #861 のマークは「相手より古い」を条件に持たない。全条件を選んでも該当しない。
+        let other = index(&[file("a.txt", 10, 100)]);
+        let diff = other.diff_of(&file("a.txt", 10, 50));
+        assert!(diff.older);
+        assert!(!diff.matches(CompareCriteria {
+            missing: true,
+            newer: true,
+            size_differs: true
+        }));
+    }
+
+    #[test]
+    fn counterpart_returns_the_actual_matched_item() {
+        // 大小非区別の索引でも、返るのは相手側の実名・実パス（自分側の表記ではない）。
+        let mut item = file("ReadMe.TXT", 10, 100);
+        item.path = PathBuf::from(r"D:\dst\ReadMe.TXT");
+        let other = index(std::slice::from_ref(&item));
+        let found = other
+            .counterpart_of("readme.txt")
+            .expect("同名の相手が居る");
+        assert_eq!(found.name, "ReadMe.TXT");
+        assert_eq!(found.path, Path::new(r"D:\dst\ReadMe.TXT"));
+        assert!(!found.is_dir);
+        assert!(other.counterpart_of("absent.txt").is_none());
+    }
+
+    #[test]
+    fn counterpart_is_returned_even_when_kinds_mismatch() {
+        // 種別違いは `diff_of` では欠落扱いだが、同期は「右のディレクトリを消してから左の
+        // ファイルを置く」ために相手の実体を知る必要がある。
+        let other = index(&[dir("data")]);
+        assert!(other.diff_of(&file("data", 10, 100)).missing);
+        let found = other.counterpart_of("data").expect("同名の相手は居る");
+        assert!(found.is_dir);
     }
 
     #[test]

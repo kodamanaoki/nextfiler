@@ -198,12 +198,21 @@ impl WritableFileSystem for LocalFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
-        // ローカル FS は Win32 IFileOperation が自前で競合 UI を表示するため delegate は使わない
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        // 上書きの選択そのものは Win32 IFileOperation が自前の競合 UI で行うため delegate は
+        // 使わない。ただし「実行前に承認済みか」（#940）だけは読み、承認済みならその確認 UI を
+        // 抑止する（プレビューで承認した先で OS ダイアログが待ち続けるのを避ける）。
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        copy_items_with_logging(srcs, dest, owner, progress_callback, cancellation_token)
+        copy_items_with_logging(
+            srcs,
+            dest,
+            owner,
+            progress_callback,
+            cancellation_token,
+            conflict.is_preapproved(),
+        )
     }
 
     fn move_items(
@@ -212,11 +221,18 @@ impl WritableFileSystem for LocalFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        move_items_with_logging(srcs, dest, owner, progress_callback, cancellation_token)
+        move_items_with_logging(
+            srcs,
+            dest,
+            owner,
+            progress_callback,
+            cancellation_token,
+            conflict.is_preapproved(),
+        )
     }
 
     fn duplicate_item(
@@ -365,13 +381,21 @@ fn copy_items_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    preapproved: bool,
 ) -> Result<Vec<TransferDest>, AppError> {
     log::info!(
         "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
-    match transfer::copy_items(srcs, dest, owner, progress_callback, cancellation_token) {
+    match transfer::copy_items(
+        srcs,
+        dest,
+        owner,
+        progress_callback,
+        cancellation_token,
+        preapproved,
+    ) {
         Ok(dests) => {
             log::info!("LocalFileSystem::copy_items: Success");
             Ok(dests)
@@ -389,13 +413,21 @@ fn move_items_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    preapproved: bool,
 ) -> Result<Vec<TransferDest>, AppError> {
     log::info!(
         "LocalFileSystem::move_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
-    match transfer::move_items(srcs, dest, owner, progress_callback, cancellation_token) {
+    match transfer::move_items(
+        srcs,
+        dest,
+        owner,
+        progress_callback,
+        cancellation_token,
+        preapproved,
+    ) {
         Ok(dests) => {
             log::info!("LocalFileSystem::move_items: Success");
             Ok(dests)

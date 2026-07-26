@@ -366,6 +366,18 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_items,
     },
+    // フォルダーの同期（#940）。選択ではなくフォルダー全体が対象なので、選択の有無に依らず
+    // 常に有効。2 ペイン表示でなければハンドラが toast で知らせる（比較マークと同じ扱い）。
+    Command {
+        id: menu::IDM_FOLDER_SYNC,
+        name_key: "cmd-folder-sync",
+        menu_key: Some("menu-folder-sync"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["sync", "foldersync", "mirror"],
+        in_palette: true,
+        enabled: always,
+    },
     Command {
         id: menu::IDM_EDIT_RESTORE,
         name_key: "cmd-edit-restore",

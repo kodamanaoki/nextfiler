@@ -11,8 +11,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_SILENT, FileOperation, IFileOperation, IFileOperationProgressSink,
-    IShellItem, SHCreateItemFromParsingName,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_SILENT, FileOperation,
+    IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -68,12 +68,16 @@ enum TransferMode {
 }
 
 /// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
+///
+/// `preapproved` は「上書きの可否をユーザーが実行前に承認済み」か（#940）。詳細は
+/// [`transfer_items`] のドキュメントを参照。
 pub fn copy_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    preapproved: bool,
 ) -> Result<Vec<TransferDest>, AppError> {
     transfer_items(
         srcs,
@@ -82,6 +86,7 @@ pub fn copy_items(
         progress_callback,
         cancellation_token,
         TransferMode::Copy,
+        preapproved,
     )
 }
 
@@ -92,6 +97,7 @@ pub fn move_items(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    preapproved: bool,
 ) -> Result<Vec<TransferDest>, AppError> {
     transfer_items(
         srcs,
@@ -100,20 +106,28 @@ pub fn move_items(
         progress_callback,
         cancellation_token,
         TransferMode::Move,
+        preapproved,
     )
 }
 
 /// copy/move の共通実装。ProgressSink でトップレベル項目の実宛先を捕捉し、事前存在
 /// スナップショットと突き合わせて `Vec<TransferDest>` を返す（Undo 基盤 #560）。
 ///
-/// 競合（同名宛先）は OS のネイティブ確認ダイアログ（置換/スキップ/比較）とフォルダーマージに
-/// 委ねる（`FOF_NOCONFIRMATION` は付けない）。これにより Explorer と同一の上書き挙動になる
-/// （#576）。上書きが起きた項目は逆操作で旧内容を失うため Undo 対象外。
+/// 競合（同名宛先）は既定では OS のネイティブ確認ダイアログ（置換/スキップ/比較）と
+/// フォルダーマージに委ねる（`FOF_NOCONFIRMATION` は付けない）。これにより Explorer と同一の
+/// 上書き挙動になる（#576）。上書きが起きた項目は逆操作で旧内容を失うため Undo 対象外。
 ///
-/// 一方 `FOF_SILENT` は指定し、シェル標準の進捗ダイアログは抑止する（#1021）。進捗表示と
+/// `preapproved` が `true` のときだけ `FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR` を足して確認を
+/// 抑止する。フォルダー同期（#940）は「何を上書きするか」を一覧で見せて承認を得てから実行する
+/// ため、ここでもう一度尋ねると二重確認になるうえ、無応答のまま操作が止まる（プレビューを
+/// 承認した先で OS ダイアログが待ち続ける）。呼び出し側の意思表示は
+/// [`ConflictResolver::is_preapproved`](crate::domain::job_ui::ConflictResolver::is_preapproved)
+/// で運ぶ。通常のコピー/移動は従来どおり確認が出る。
+///
+/// 一方 `FOF_SILENT` は常に指定し、シェル標準の進捗ダイアログは抑止する（#1021）。進捗表示と
 /// キャンセルは上の `ProgressSink` 経由で自前の進捗ダイアログが担っており、シェル側を出すと
-/// 二重表示になるため。`FOF_SILENT` は確認 UI・エラー UI とは独立したフラグなので、上記の
-/// 上書き確認は従来どおり出る。
+/// 二重表示になるため。`FOF_SILENT` は確認 UI・エラー UI とは独立したフラグなので、これだけでは
+/// 上書き確認は消えない。
 fn transfer_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -121,6 +135,7 @@ fn transfer_items(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     mode: TransferMode,
+    preapproved: bool,
 ) -> Result<Vec<TransferDest>, AppError> {
     let srcs: Vec<PathBuf> = srcs
         .iter()
@@ -164,8 +179,12 @@ fn transfer_items(
         if !owner_hwnd.0.is_null() {
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
+        let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
+        if preapproved {
+            flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
+        }
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT)
+            .SetOperationFlags(flags)
             .map_err(|e| AppError::Io(e.into()))?;
 
         let cancel_ptr = cancellation_token.map(|t| t as *const _);

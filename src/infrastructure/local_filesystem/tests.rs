@@ -352,6 +352,7 @@ fn test_copy_items_tracked_reports_dest_without_overwrite() {
         None,
         None,
         None,
+        false,
     )
     .expect("tracked copy");
 
@@ -367,9 +368,44 @@ fn test_copy_items_tracked_reports_dest_without_overwrite() {
     assert!(dest_dir.join("tracked.txt").exists());
 }
 
-// 上書き判定（事前存在ありの宛先へコピー）は Win32 が OS の確認ダイアログを出し、
-// テストがブロックされるため、ここでは行わない。判定ロジックは transfer.rs の
+// 上書き判定（事前存在ありの宛先へコピー）は既定では Win32 が OS の確認ダイアログを出し、
+// テストがブロックされるため、`preapproved = false` では行わない。判定ロジックは transfer.rs の
 // `build_outcomes` 純粋関数の単体テスト（build_outcomes_existing_dest_is_overwrite 等）で検証する。
+
+#[test]
+fn copy_items_preapproved_overwrites_without_a_confirmation_dialog() {
+    // フォルダー同期（#940）は上書きを実行前に承認済みなので、OS の確認ダイアログを抑止する
+    // （`FOF_NOCONFIRMATION`）。抑止できていないとここでテストがブロックし、実アプリでは
+    // 「プレビューを承認したのに応答待ちで同期が止まる」状態になる。
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("source");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    let file_path = source_dir.join("dup.txt");
+    std::fs::write(&file_path, b"NEW").expect("write src");
+    let dest_dir = temp_path.join("dest");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+    std::fs::write(dest_dir.join("dup.txt"), b"OLD").expect("write dest");
+
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("preapproved copy");
+
+    assert_eq!(
+        std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
+        b"NEW",
+        "事前承認済みの上書きは確認を挟まず実行されるべき"
+    );
+    assert_eq!(dests.len(), 1);
+    assert!(dests[0].overwrote, "上書きが起きたことを報告するべき");
+}
 
 #[test]
 fn test_move_items_tracked_reports_dest() {
@@ -389,6 +425,7 @@ fn test_move_items_tracked_reports_dest() {
         None,
         None,
         None,
+        false,
     )
     .expect("tracked move");
 
@@ -424,6 +461,7 @@ fn copy_tracked_existing_folder_merges_keeping_dest_only_files() {
         None,
         None,
         None,
+        false,
     )
     .expect("tracked copy");
 

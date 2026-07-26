@@ -87,6 +87,22 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::application::folder_compare::CompareCriteria>;
 
+    /// フォルダー同期の実行前プレビューを表示する（#940）。
+    ///
+    /// `scan` は走査済みの差分（モード非依存）。`initial` は最初に選ばれるモード。実行が
+    /// 選ばれたらそのとき表示していた [`SyncPlan`](crate::application::folder_sync::SyncPlan)
+    /// をそのまま返し、キャンセルなら `None`。返ったプランがそのまま実行されることで
+    /// 「プレビュー＝実行内容」が保たれる。
+    fn show_sync_preview_dialog(
+        &self,
+        parent: HWND,
+        scan: crate::application::folder_sync::SyncScan,
+        source_path: &str,
+        target_path: &str,
+        initial: crate::application::folder_sync::SyncMode,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::folder_sync::SyncPlan>;
+
     /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
     ///
     /// `permanent` はごみ箱を経由しない恒久削除か（#862）。取り消せない操作であることを
@@ -238,6 +254,22 @@ impl DialogService for WindowsDialogService {
         dialog
             .show(other_path, initial, h_font)
             .inspect_err(|e| log::error!("フォルダ比較ダイアログの表示に失敗: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    fn show_sync_preview_dialog(
+        &self,
+        parent: HWND,
+        scan: crate::application::folder_sync::SyncScan,
+        source_path: &str,
+        target_path: &str,
+        initial: crate::application::folder_sync::SyncMode,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::application::folder_sync::SyncPlan> {
+        crate::presentation::dialogs::sync_preview_dialog::SyncPreviewDialog::new(parent)
+            .show(scan, source_path, target_path, initial, h_font)
+            .inspect_err(|e| log::error!("同期プレビューダイアログの表示に失敗: {e}"))
             .ok()
             .flatten()
     }

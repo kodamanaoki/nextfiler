@@ -2,6 +2,8 @@
 mod basic_ops_tests;
 #[path = "job_manager_test/conflict_resolution_tests.rs"]
 mod conflict_resolution_tests;
+#[path = "job_manager_test/folder_sync_tests.rs"]
+mod folder_sync_tests;
 #[path = "job_manager_test/google_drive_copy_tests.rs"]
 mod google_drive_copy_tests;
 #[path = "job_manager_test/id_based_cross_fs_tests.rs"]
