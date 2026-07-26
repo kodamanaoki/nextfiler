@@ -171,6 +171,13 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         // 行が 1 件も無いときは「なぜ空なのか」を中央へ描く（#897）。行と同じクリップ内で
         // 描き、ヘッダーへはみ出さないようにする。行があれば内部で早期 return する。
         placeholder::draw(mem_dc, state, width, height);
+        // インラインリネーム（#899）の EDIT を縁取る 1px 枠。EDIT 自身には枠を付けない
+        // （非クライアント枠は OS 既定色でダークモードに追随しないため）。枠は EDIT の外側
+        // 1px なので `WS_CLIPCHILDREN` に削られず残る。プレースホルダーは行 0 件のときだけ、
+        // インライン編集は行があるときだけなので、両者が同時に出ることはない。
+        if let Some(rect) = inline_edit::frame_rect(state) {
+            draw_frame(mem_dc, rect, state.palette.accent);
+        }
         SelectClipRgn(mem_dc, None);
 
         // 内部 D&D（#587）のドロップ先ハイライト（行枠 / ビュー外周枠）。
@@ -490,9 +497,10 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             let mut x = 0;
             for spec in &state.metrics.columns {
                 if spec.column == columns::NAME {
-                    // 名前列の先頭: List はチェックボックス、Tree は展開トグル。
-                    let indent = state.layouter.indent_x(roles.level);
-                    let glyph = checkbox_rect(state, x, row_y, row_h, indent);
+                    // 名前列の先頭: List はチェックボックス、Tree は展開トグル。矩形の算出は
+                    // インラインリネーム（#899）と共有する（同じ位置に EDIT を重ねるため）。
+                    let geom = name_cell_geometry(state, x, row_y, row_h, spec.width, roles.level);
+                    let glyph = geom.glyph;
                     if state.mode == ViewMode::Tree {
                         if roles.expandable {
                             draw_expander(hdc, glyph, roles.expanded, state.palette);
@@ -500,9 +508,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     } else {
                         draw_checkbox(hdc, glyph, state.selection.is_checked(index), state.palette);
                     }
-                    let cb = glyph;
-                    let icon_x = cb.right + CELL_PADDING;
-                    let icon_y = row_y + (row_h - icon_h) / 2;
+                    let (icon_x, icon_y) = (geom.icon_x, geom.icon_y);
                     // 実 HICON を取り出し DrawIconEx で icon_w×icon_h（ウィンドウ DPI 基準）へ
                     // スケール描画する。GDI の補間が効き、ソースサイズに関わらず欠けずに収まる。
                     // 解決済み override は安定 ID（source index）キー。差分で表示 index が
@@ -551,14 +557,10 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         icon_h,
                         state.dpi,
                     );
-                    let text_left = icon_x + icon_w + CELL_PADDING;
-                    let cell = RECT {
-                        left: text_left,
-                        top: row_y,
-                        right: x + spec.width - CELL_PADDING,
-                        bottom: row_y + row_h,
-                    };
-                    draw_text(hdc, &roles.name, cell, false);
+                    // インライン編集中の行（#899）は EDIT が名前を表示しているため描かない。
+                    if !inline_edit::is_editing_index(state, index) {
+                        draw_text(hdc, &roles.name, geom.text, false);
+                    }
                 } else {
                     let cell = RECT {
                         left: x + CELL_PADDING,
@@ -696,9 +698,6 @@ fn draw_grid_cell(
     let scale = |v: i32| v * state.dpi as i32 / 96;
     let thumb = scale(GRID_THUMB_SIZE);
     let top_pad = scale(GRID_CELL_TOP_PADDING);
-    let gap = scale(GRID_THUMB_LABEL_GAP);
-    let label_h = scale(GRID_LABEL_HEIGHT);
-    let pad = scale(CELL_PADDING);
 
     // サムネイル/アイコン枠（セル内で水平中央・上寄せ）。
     let box_x = cell.x + (cell.width - thumb) / 2;
@@ -728,13 +727,12 @@ fn draw_grid_cell(
     // 行オーバーレイ/バッジ（#887）をサムネイル/アイコン枠の隅へ描く。既定は空＝現行描画。
     draw_overlays(hdc, &roles.overlays, box_x, box_y, thumb, thumb, state.dpi);
 
-    // ファイル名ラベル（セル下部・中央寄せ・2 行折り返し・末尾省略）。
-    let label_rect = RECT {
-        left: cell.x + pad,
-        top: box_y + thumb + gap,
-        right: cell.x + cell.width - pad,
-        bottom: box_y + thumb + gap + label_h,
-    };
+    // ファイル名ラベル（セル下部・中央寄せ・2 行折り返し・末尾省略）。インライン編集中（#899）は
+    // EDIT が名前を表示しているため描かない。
+    let label_rect = grid_label_rect(state, cell);
+    if inline_edit::is_editing_index(state, index) {
+        return;
+    }
     unsafe {
         // ラベル色: デコレータ（#887）の `text_color` があればそれを、無ければ既定パレット。
         // 切り取り中（#872）は背景へ 50% 寄せてグレーアウトする。
@@ -954,6 +952,66 @@ fn frame_backplate(
         None => unsafe {
             let _ = FrameRect(hdc, &rect, fallback_brush);
         },
+    }
+}
+
+/// 名前列の内訳矩形。行の描画とインラインリネーム（#899）が**同じ幾何**を使うための単一の
+/// 計算元。名前列は「チェックボックス（ツリーは展開トグル）→ アイコン → テキスト」の順に並ぶ。
+pub(super) struct NameCellGeometry {
+    /// チェックボックス / 展開トグルの glyph 矩形。
+    pub glyph: RECT,
+    /// アイコンの左上。サイズは [`icon_extent`]。
+    pub icon_x: i32,
+    pub icon_y: i32,
+    /// 名前テキストの矩形。
+    pub text: RECT,
+}
+
+/// アイコンの一辺（ウィンドウ DPI 基準。100% で [`ICON_SIZE`]）。
+pub(super) fn icon_extent(dpi: u32) -> i32 {
+    ICON_SIZE * dpi as i32 / 96
+}
+
+/// 名前列（`col_x` が左端・幅 `col_width`）の内訳矩形を求める。`level` はツリーのインデント段数。
+pub(super) fn name_cell_geometry(
+    state: &ViewState,
+    col_x: i32,
+    row_y: i32,
+    row_h: i32,
+    col_width: i32,
+    level: u16,
+) -> NameCellGeometry {
+    let icon = icon_extent(state.dpi);
+    let indent = state.layouter.indent_x(level);
+    let glyph = checkbox_rect(state, col_x, row_y, row_h, indent);
+    let icon_x = glyph.right + CELL_PADDING;
+    let icon_y = row_y + (row_h - icon) / 2;
+    let text = RECT {
+        left: icon_x + icon + CELL_PADDING,
+        top: row_y,
+        right: col_x + col_width - CELL_PADDING,
+        bottom: row_y + row_h,
+    };
+    NameCellGeometry {
+        glyph,
+        icon_x,
+        icon_y,
+        text,
+    }
+}
+
+/// グリッドセル（#535）のファイル名ラベル矩形。行と同じく、描画とインラインリネーム（#899）で
+/// 共有する。
+pub(super) fn grid_label_rect(state: &ViewState, cell: Rect) -> RECT {
+    let scale = |v: i32| v * state.dpi as i32 / 96;
+    let thumb = scale(GRID_THUMB_SIZE);
+    let pad = scale(CELL_PADDING);
+    let top = cell.y + scale(GRID_CELL_TOP_PADDING) + thumb + scale(GRID_THUMB_LABEL_GAP);
+    RECT {
+        left: cell.x + pad,
+        top,
+        right: cell.x + cell.width - pad,
+        bottom: top + scale(GRID_LABEL_HEIGHT),
     }
 }
 

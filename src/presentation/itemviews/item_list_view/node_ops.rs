@@ -356,6 +356,9 @@ impl ItemListView {
     /// 基準）を保持する。フラットモデル以外（ツリー）や対象不在時は `None` を返す。受信側は戻り値の
     /// 表示位置で `roles_updater` を増分更新する。
     pub fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
+        // 追加/削除で表示 index がずれる。編集中のインラインリネーム（#899）は畳む。
+        // 自分の改名結果が差分で返ってくる経路もここを通り、そのときは既に編集は終わっている。
+        inline_edit::cancel(self.handle);
         let state = unsafe { state_mut(self.handle) }?;
 
         // 変更前のハイライト選択・チェック集合・フォーカス・アンカーを **安定 ID** で退避する。

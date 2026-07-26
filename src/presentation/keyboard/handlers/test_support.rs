@@ -64,10 +64,8 @@ struct RawMessage {
 struct Inner {
     focus: Mutex<isize>,
     key_states: Mutex<HashMap<i32, i16>>,
-    /// 子 → 親。
+    /// 子 → 親。`is_child` はここを親方向へ辿る（Win32 の `IsChild` と同じく再帰的）。
     parents: Mutex<HashMap<isize, isize>>,
-    /// 親 → 子の列（`is_child` 用）。
-    children: Mutex<HashMap<isize, Vec<isize>>>,
     window_long_ptrs: Mutex<HashMap<(isize, i32), isize>>,
     sent: Mutex<Vec<RawMessage>>,
 }
@@ -148,13 +146,6 @@ impl RecordingProvider {
             .lock()
             .unwrap()
             .insert(child.0 as isize, parent.0 as isize);
-        self.inner
-            .children
-            .lock()
-            .unwrap()
-            .entry(parent.0 as isize)
-            .or_default()
-            .push(child.0 as isize);
     }
 
     pub(crate) fn set_window_long_ptr(&self, hwnd: HWND, index: i32, value: isize) {
@@ -186,13 +177,21 @@ impl KeyboardStateProvider for RecordingProvider {
             .unwrap_or(&0)
     }
 
+    /// Win32 の `IsChild` と同じく**子孫**なら真。孫（インラインリネームの EDIT は
+    /// メインウィンドウ → リストビュー → EDIT の 2 段下）も含める。
     fn is_child(&self, parent: HWND, child: HWND) -> bool {
-        self.inner
-            .children
-            .lock()
-            .unwrap()
-            .get(&(parent.0 as isize))
-            .is_some_and(|c| c.contains(&(child.0 as isize)))
+        let parents = self.inner.parents.lock().unwrap();
+        let target = parent.0 as isize;
+        let mut cur = child.0 as isize;
+        // 循環したリンクを張られても止まるよう、辿る段数に上限を設ける。
+        for _ in 0..16 {
+            match parents.get(&cur) {
+                Some(&p) if p == target => return true,
+                Some(&p) => cur = p,
+                None => return false,
+            }
+        }
+        false
     }
 
     fn get_parent(&self, hwnd: HWND) -> HWND {

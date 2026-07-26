@@ -191,6 +191,13 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        // `F2` のインラインリネーム（#899）。その場編集を開始できないときは
+        // `handle_rename_path`（ダイアログ）へフォールバックする。
+        if id_val == menu::IDM_EDIT_RENAME_INLINE {
+            FileOperationController::handle_inline_rename(state, window);
+            return Some(LRESULT(0));
+        }
+
         // 一括リネーム（#935）。`IDM_EDIT_RENAME` が選択数で分岐するのに対し、こちらは選択が
         // 1 件でも常に一括ダイアログを開く（メニュー・コマンドパレットからの明示経路）。
         if id_val == menu::IDM_BATCH_RENAME {

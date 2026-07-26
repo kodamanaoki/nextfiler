@@ -163,6 +163,18 @@ pub trait ListViewOperation {
     fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         None
     }
+    /// インラインリネーム（#899）を表示順 `index` の行で開始する。名前セルの矩形に `EDIT` を
+    /// 重ね、拡張子を除く basename を選択した状態でフォーカスを移す。開始できたら `true`。
+    /// ツリーモード・範囲外・`..` など開始できない場合は `false` を返し、呼び出し側は従来の
+    /// リネームダイアログへフォールバックする。既定 `false`（インライン編集を持たないビュー）。
+    fn begin_inline_rename(&self, _index: usize) -> bool {
+        false
+    }
+    /// インラインリネームが確定した `(表示 index, 入力された新しい名前)` を取り出す（取り出すと
+    /// クリアする）。`ILVN_RENAME_COMMIT` 受信時に呼ぶ。既定 `None`。
+    fn take_pending_rename(&self) -> Option<(usize, String)> {
+        None
+    }
     /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）を適用する。`widths` は列
     /// config キー（"name" 等）→ 96dpi 論理 px。未対応ビューは no-op。既定 no-op。
     fn apply_saved_column_widths(&self, _widths: &std::collections::BTreeMap<String, i32>) {}

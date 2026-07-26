@@ -270,6 +270,8 @@ impl ItemListView {
     where
         F: FnOnce(&mut dyn ItemModel) -> bool,
     {
+        // 並べ替えで全 index がずれる。編集中のインラインリネーム（#899）は畳む。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -363,6 +365,8 @@ impl ItemListView {
     /// 落とすと解除時に復元できない（隠した選択が失われる）。そこでフィルタ中は「フィルタが無い
     /// ものとした全選択」を `filter_sel_backup` に安定 ID で保ち、解除時に全件へ復元する。
     pub fn set_filter(&self, query: Option<&str>) {
+        // 絞り込みで行が隠れると編集中の表示 index が別項目を指す。畳む（#899）。
+        inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };

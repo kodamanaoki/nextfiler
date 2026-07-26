@@ -371,10 +371,76 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
+    /// インラインリネーム（#899、`F2`）の入口。アクティブペインのフォーカス行でその場編集を
+    /// 開始する。
+    ///
+    /// 開始できるのは「コンテンツペインの List / Grid で、単一選択（またはチェック無しの
+    /// フォーカス行）」のとき。複数選択は一括リネーム、ツリー・`..`・ビュー不在は従来の
+    /// ダイアログへ、いずれも [`Self::handle_rename_path`] に委ねてフォールバックする。
+    /// 確定は `ILVN_RENAME_COMMIT` 経由で [`Self::commit_inline_rename`] へ戻ってくる。
+    pub fn handle_inline_rename(state: &mut WindowState, window: HWND) {
+        // 複数選択のときは一括リネーム側の判断に従う（インラインは単一の UI）。
+        if Self::get_selected_items(state).len() > 1 {
+            Self::handle_rename_path(state, window);
+            return;
+        }
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let started = match state
+            .ui
+            .pane_manager
+            .panes
+            .get(active_idx)
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+        {
+            Some(lv) => match lv.get_focused_item_index() {
+                Some(index) if index >= 0 => lv.begin_inline_rename(index as usize),
+                _ => false,
+            },
+            None => false,
+        };
+        if !started {
+            // ツリーフォーカス・グリッド外・`..` など、その場編集できないケース。
+            Self::handle_rename_path(state, window);
+        }
+    }
+
+    /// インラインリネーム（#899）の確定。ビューから受け取った新しい名前で改名ジョブを投入する。
+    ///
+    /// ダイアログ経路（[`Self::handle_rename_path`]）と同じ [`Self::submit_single_rename`] へ
+    /// 合流するため、Undo（#541 系）の扱いも同一。
+    ///
+    /// 対象パスと FS は **通知元ペイン**（`pane_index`）から取る。フォーカス喪失で確定する経路では
+    /// ユーザーが既に別ペインを選んでいることがあり、アクティブペインの FS を使うと別 FS へ改名を
+    /// 投げてしまう。
+    pub fn commit_inline_rename(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        index: usize,
+        new_name: String,
+    ) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let fs = pane.get_current_fs();
+        let Some(item) = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .and_then(|lv| lv.item_at(index))
+        else {
+            return;
+        };
+        // 編集開始から確定までの間に一覧が入れ替わった場合に備え、確定時点の行を真とする。
+        // 一覧差分（`apply_diff`）はインライン編集を畳むため、ここへ来るのは同一行のまま。
+        Self::submit_single_rename(state, window, item.path.clone(), item.name, new_name, fs);
+    }
+
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
         let items = Self::get_selected_items(state);
-        // 複数選択は一括リネームダイアログへ分岐する（#935）。単一選択は従来どおりの単一
-        // リネームで、将来のインラインリネーム（#899）もこの単一側に載る。
+        // 複数選択は一括リネームダイアログへ分岐する（#935）。単一選択はダイアログでの
+        // 単一リネーム。`F2` のインラインリネーム（#899）は `handle_inline_rename` が入口で、
+        // その場編集できないときだけここへ落ちてくる。
         if items.len() > 1 {
             Self::open_batch_rename(state, items, window);
             return;
@@ -402,30 +468,47 @@ impl FileOperationController {
                 None
             })
         {
-            let new_name_trimmed = new_name.trim();
-            if new_name_trimmed.is_empty() || new_name_trimmed == current_name {
-                LayoutController::restore_focus(state);
-                return;
-            }
-            let new_name = new_name_trimmed.to_string();
-            // 逆操作の宛先（リネーム後パス）。階層パス FS は親配下の new_name、それ以外（GD の
-            // ように id を保つ FS）は元パスのまま。Undo は new_path を old_name へ戻す。
-            let new_path = match path.parent() {
-                Some(parent) => parent.join(&new_name),
-                None => path.clone(),
-            };
-            let record = OperationRecord::Rename {
-                fs: ctx.active_fs.clone(),
-                old_path: path.clone(),
-                old_name: current_name.clone(),
-                new_path,
-                new_name: new_name.clone(),
-            };
-            Self::with_job_manager_recorded(state, Some(record), |fs| {
-                fs.request_rename(path, new_name, ctx.active_fs, Some(window.into()))
-            });
+            let fs = ctx.active_fs.clone();
+            Self::submit_single_rename(state, window, path, current_name, new_name, fs);
         }
         LayoutController::restore_focus(state);
+    }
+
+    /// 単一項目の改名ジョブを投入し、Undo 履歴（#541 系）へ登録する。ダイアログ経路
+    /// （[`Self::handle_rename_path`]）とインライン経路（#899）の共通の合流点。
+    ///
+    /// `fs` は改名先のファイルシステム。呼び出し側が「その項目を持つペイン」の FS を渡す
+    /// （アクティブペインとは限らない。[`Self::commit_inline_rename`] 参照）。
+    /// 前後空白を落として空・無変更なら何もしない。
+    fn submit_single_rename(
+        state: &mut WindowState,
+        window: HWND,
+        path: PathBuf,
+        current_name: String,
+        new_name: String,
+        fs: std::sync::Arc<dyn crate::domain::file_system::FileSystem>,
+    ) {
+        let new_name_trimmed = new_name.trim();
+        if new_name_trimmed.is_empty() || new_name_trimmed == current_name {
+            return;
+        }
+        let new_name = new_name_trimmed.to_string();
+        // 逆操作の宛先（リネーム後パス）。階層パス FS は親配下の new_name、それ以外（GD の
+        // ように id を保つ FS）は元パスのまま。Undo は new_path を old_name へ戻す。
+        let new_path = match path.parent() {
+            Some(parent) => parent.join(&new_name),
+            None => path.clone(),
+        };
+        let record = OperationRecord::Rename {
+            fs: fs.clone(),
+            old_path: path.clone(),
+            old_name: current_name,
+            new_path,
+            new_name: new_name.clone(),
+        };
+        Self::with_job_manager_recorded(state, Some(record), |jm| {
+            jm.request_rename(path, new_name, fs, Some(window.into()))
+        });
     }
 
     /// 一括リネーム（#935、親 #43）の入口。現在の選択を対象にダイアログを開く。
