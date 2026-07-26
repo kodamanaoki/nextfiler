@@ -19,6 +19,7 @@ use crate::application::item_model::{ItemModel, SortRole};
 use crate::application::name_matcher::NameMatcher;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
+use crate::presentation::components::info_tip::{self, InfoTip, TipPalette};
 use crate::presentation::components::specs::{
     DropEffectKind, ListDiff, ListDiffApplied, PendingDrop,
 };
@@ -59,9 +60,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DrawIconEx, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos,
-    GetDlgCtrlID, GetParent, GetWindowLongPtrW, HCURSOR, HICON, HMENU, IDC_ARROW, IDC_NO,
-    IDC_SIZEWE, KillTimer, LoadCursorW, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN,
+    DestroyWindow, DrawIconEx, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect,
+    GetCursorPos, GetDlgCtrlID, GetParent, GetWindowLongPtrW, HCURSOR, HICON, HMENU, IDC_ARROW,
+    IDC_NO, IDC_SIZEWE, KillTimer, LoadCursorW, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN,
     SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
     SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW, SetCursor,
     SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
@@ -313,6 +314,19 @@ const AUTOSCROLL_INTERVAL_MS: u32 = 80;
 const AUTOEXPAND_TIMER_ID: usize = 3;
 /// フォルダ上にドラッグ滞留してから自動展開するまでの遅延（ミリ秒）。
 const AUTOEXPAND_DELAY_MS: u32 = 700;
+/// インフォチップ（#896）の表示待ち `SetTimer` の ID。
+const INFOTIP_TIMER_ID: usize = 4;
+/// 行に hover してからインフォチップを出すまでの遅延（ミリ秒）。素通りしただけの行で
+/// 出さない程度に置き、Explorer の infotip と同程度の待ちにする。
+const INFOTIP_DELAY_MS: u32 = 500;
+/// インフォチップを自動的に消す `SetTimer` の ID（#896）。
+const INFOTIP_AUTOPOP_TIMER_ID: usize = 5;
+/// インフォチップを出してから自動的に消すまでの時間（ミリ秒）。
+///
+/// チップは最前面のポップアップなので、出しっぱなしにすると他アプリへ切り替えたあとも
+/// 画面に残る。マウスが動かない限り `WM_MOUSELEAVE` は来ないため、ネイティブツールチップと
+/// 同じく時間で畳む。
+const INFOTIP_AUTOPOP_MS: u32 = 8000;
 
 /// ビューの表示モード。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -493,6 +507,11 @@ struct ViewState {
     filter_sel_backup: Option<FilterSelBackup>,
     /// hover 行とマウス追跡購読の状態（#731）。
     hover: HoverState,
+    /// hover 滞留で名前/種類/サイズ/更新日時を出すインフォチップ（#896）。List/Grid モードの
+    /// ときだけ使う（ツリーは対象外）。ウィンドウは初回表示時に生成される。
+    info_tip: InfoTip,
+    /// インフォチップの配色。`palette` と同じくテーマ再適用で更新する。
+    tip_palette: TipPalette,
     /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
     last_command_target: CommandTargetSummary,
     /// ステータスバー向け選択サマリのキャッシュ `(集計時の選択 epoch, 結果)`（#680）。
@@ -852,6 +871,8 @@ impl ItemListView {
             sort: SortRequest::default(),
             filter_sel_backup: None,
             hover: HoverState::default(),
+            info_tip: InfoTip::default(),
+            tip_palette: TipPalette::from_tokens(theme.colors()),
             last_command_target: CommandTargetSummary::default(),
             selection_summary_cache: None,
             columns: ColumnState::default(),
@@ -939,8 +960,10 @@ impl ItemListView {
         state.sort.requested = None;
         // 新規一覧では即時フィルタの選択バックアップも破棄する（#642）。
         state.filter_sel_backup = None;
-        // 旧一覧の hover 行は無効（次の WM_MOUSEMOVE で追従し直す）。
+        // 旧一覧の hover 行は無効（次の WM_MOUSEMOVE で追従し直す）。インフォチップ（#896）も
+        // 旧一覧の項目を指しているため畳む。
         state.hover.hot_index = None;
+        cancel_info_tip(self.handle, state);
         state.selection.reset();
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
@@ -1018,6 +1041,9 @@ impl ItemListView {
         state.layouter = layouter;
         state.dpi = dpi;
         state.palette = Palette::from_tokens(theme.colors());
+        // 表示中のチップは旧配色・旧 DPI のまま残るため畳む（次の hover で作り直す）。
+        state.tip_palette = TipPalette::from_tokens(theme.colors());
+        cancel_info_tip(self.handle, state);
         // ツリーモードは名前列をクライアント幅へ追従させる（DPI 変更で列幅が変わるため）。
         sync_tree_column_width(state);
         // グリッドモードはセル寸法・列数を新 DPI/幅で作り直す（#535）。
@@ -1315,6 +1341,25 @@ unsafe extern "system" fn dispatch(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        // インフォチップ（#896）は「マウスが行の上で止まっている」間だけのもの。ユーザーが
+        // 何か操作した合図（クリック・キー入力・スクロール・フォーカス喪失・リサイズ・離脱）は
+        // すべてここで一括して畳む。行の移動そのものは apply_hot が扱う。
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_RBUTTONDOWN
+                | WM_KEYDOWN
+                | WM_MOUSEWHEEL
+                | WM_VSCROLL
+                | WM_KILLFOCUS
+                | WM_CONTEXTMENU
+                | WM_SIZE
+                | WM_MOUSELEAVE
+        ) && let Some(state) = state_mut(hwnd)
+        {
+            cancel_info_tip(hwnd, state);
+        }
         match msg {
             WM_NCCREATE => {
                 let create = &*(lparam.0 as *const CREATESTRUCTW);
@@ -1384,6 +1429,17 @@ unsafe extern "system" fn dispatch(
             }
             WM_TIMER if wparam.0 == AUTOEXPAND_TIMER_ID => {
                 dnd::on_autoexpand_tick(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == INFOTIP_TIMER_ID => {
+                // hover 滞留が閾値を超えた（#896）。
+                show_info_tip(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == INFOTIP_AUTOPOP_TIMER_ID => {
+                if let Some(state) = state_mut(hwnd) {
+                    cancel_info_tip(hwnd, state);
+                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -1692,6 +1748,8 @@ unsafe extern "system" fn dispatch(
                 let _ = KillTimer(Some(hwnd), SCROLL_END_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), INFOTIP_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), INFOTIP_AUTOPOP_TIMER_ID);
                 // 外部ドロップ（#588）の IDropTarget 登録を解除する（new_with_mode と対称）。
                 let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState;
@@ -1863,9 +1921,18 @@ fn ensure_mouse_leave_tracked(hwnd: HWND, state: &mut ViewState) {
 }
 
 /// hover 行を `hot` へ更新し、変化した行（旧・新）だけ部分再描画する（#731）。同一なら何もしない。
+///
+/// 行が変わったらインフォチップ（#896）を畳み、新しい行の上なら表示待ちタイマーを張り直す。
+/// 同一行内でマウスが動いただけでは張り直さない（滞留判定が永久にリセットされないように）。
 fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
     if hot == state.hover.hot_index {
         return;
+    }
+    cancel_info_tip(hwnd, state);
+    if hot.is_some() && matches!(state.mode, ViewMode::List | ViewMode::Grid) {
+        unsafe {
+            SetTimer(Some(hwnd), INFOTIP_TIMER_ID, INFOTIP_DELAY_MS, None);
+        }
     }
     let old = std::mem::replace(&mut state.hover.hot_index, hot);
     if let Some(old) = old {
@@ -1873,6 +1940,56 @@ fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
     }
     if let Some(new) = hot {
         invalidate_row(hwnd, state, new);
+    }
+}
+
+/// インフォチップ（#896）を畳み、表示待ち・自動消灯タイマーも止める。
+fn cancel_info_tip(hwnd: HWND, state: &mut ViewState) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), INFOTIP_TIMER_ID);
+        let _ = KillTimer(Some(hwnd), INFOTIP_AUTOPOP_TIMER_ID);
+    }
+    state.info_tip.hide();
+}
+
+/// 表示待ちタイマーの発火。カーソル直下の行を測り直してインフォチップを出す（#896）。
+///
+/// タイマーを張ってから発火までの間にカーソルがビュー外へ出た／別の行へ移ったケースがあるため、
+/// hover 行を信じずここで取り直して突き合わせる。
+fn show_info_tip(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), INFOTIP_TIMER_ID);
+    }
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return;
+    };
+    let Some(index) = cursor_hot_index(hwnd, state) else {
+        return;
+    };
+    if Some(index) != state.hover.hot_index {
+        return;
+    }
+    let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {
+        return;
+    };
+    let Some(content) = info_tip::build_content(&roles) else {
+        return;
+    };
+    let mut anchor = POINT::default();
+    if unsafe { GetCursorPos(&mut anchor) }.is_err() {
+        return;
+    }
+    // ポップアップのオーナーはトップレベルウィンドウでなければならない（このビューは子窓）。
+    let owner = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let (palette, dpi) = (state.tip_palette, state.dpi);
+    state.info_tip.show(owner, &content, palette, dpi, anchor);
+    unsafe {
+        SetTimer(
+            Some(hwnd),
+            INFOTIP_AUTOPOP_TIMER_ID,
+            INFOTIP_AUTOPOP_MS,
+            None,
+        );
     }
 }
 
