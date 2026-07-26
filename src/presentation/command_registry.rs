@@ -68,6 +68,10 @@ pub struct CommandContext {
     /// （#482）は複数の実フォルダーの寄せ集めで書き込み先になる実体を持たないが、
     /// `SearchFileSystem::as_writable()` は base FS へ委譲するため `writable` だけでは弾けない。
     pub has_real_dest: bool,
+    /// アクティブタブのナビゲーション履歴に戻り先がある（#900）。
+    pub can_go_back: bool,
+    /// アクティブタブのナビゲーション履歴に進み先がある（#900）。
+    pub can_go_forward: bool,
 }
 
 // ===== 有効条件の述語 =====
@@ -110,6 +114,15 @@ fn needs_items(ctx: &CommandContext) -> bool {
 fn needs_paste(ctx: &CommandContext) -> bool {
     ctx.clipboard_has_files && ctx.writable && ctx.has_real_dest
 }
+/// 履歴に戻り先があるときだけ有効（戻る, #900）。履歴が空でも `prepare_go_back` は再列挙へ
+/// フォールバックするので実害は無いが、押しても何も起きないボタンは出さない。
+fn needs_history_back(ctx: &CommandContext) -> bool {
+    ctx.can_go_back
+}
+/// 履歴に進み先があるときだけ有効（進む, #900）。
+fn needs_history_forward(ctx: &CommandContext) -> bool {
+    ctx.can_go_forward
+}
 
 /// 全コマンドの単一ソース（3 画面の和集合）。
 ///
@@ -143,9 +156,34 @@ pub const COMMANDS: &[Command] = &[
         menu_key: None,
         glyph: Some(glyph::UP),
         accel_key: Some("accel-nav-up"),
-        aliases: &["up", "parent", "back"],
+        // 「back」は履歴の戻る（[`menu::IDM_NAV_BACK`]、#900）へ譲る。親移動と履歴移動は
+        // 別物なので、同じ語で両方が候補に出ると選び分けられない。
+        aliases: &["up", "parent"],
         in_palette: true,
         enabled: needs_parent,
+    },
+    // ナビゲーション履歴の戻る / 進む（#900）。主な入口はマウスのサイドボタン（XBUTTON1/2）で、
+    // メニューバーには載せない（`IDM_NAV_UP` と同じくキーボード / パレット / マウス専用）。
+    // 既定のキー割当が無いため `accel_key` も持たない（付けるのは #1037）。
+    Command {
+        id: menu::IDM_NAV_BACK,
+        name_key: "cmd-nav-back",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["back", "history"],
+        in_palette: true,
+        enabled: needs_history_back,
+    },
+    Command {
+        id: menu::IDM_NAV_FORWARD,
+        name_key: "cmd-nav-forward",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["forward", "history"],
+        in_palette: true,
+        enabled: needs_history_forward,
     },
     // 2 ペインのパス同期（#869）。メニューバーには載せない（ペインモード切替の `1` / `2` と同じく
     // キーボード / パレット専用）。単一ペイン時は実行しても警告トーストで済むため、`CommandContext`
@@ -967,6 +1005,8 @@ mod tests {
             has_parent: true,
             clipboard_has_files: true,
             has_real_dest: true,
+            can_go_back: true,
+            can_go_forward: true,
         }
     }
 
@@ -1110,6 +1150,50 @@ mod tests {
             ..full()
         };
         assert!(!enabled(menu::IDM_NAV_UP, &ctx));
+    }
+
+    /// 履歴の戻る / 進む（#900）は、その方向に履歴があるときだけ有効。片方だけ崩して
+    /// 「戻ると進むを取り違えていない」ことも固定する。
+    #[test]
+    fn history_commands_need_history_in_that_direction() {
+        assert!(enabled(menu::IDM_NAV_BACK, &full()));
+        assert!(enabled(menu::IDM_NAV_FORWARD, &full()));
+
+        let no_back = CommandContext {
+            can_go_back: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_NAV_BACK, &no_back));
+        assert!(enabled(menu::IDM_NAV_FORWARD, &no_back));
+
+        let no_forward = CommandContext {
+            can_go_forward: false,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_NAV_BACK, &no_forward));
+        assert!(!enabled(menu::IDM_NAV_FORWARD, &no_forward));
+    }
+
+    /// 「上へ」（親移動）と履歴の戻るは別コマンドで、有効条件も独立していること（#900）。
+    /// 以前は `IDM_NAV_UP` が `back` エイリアスを持っていたため、パレットで `back` を打つと
+    /// 親移動が出ていた。
+    #[test]
+    fn up_and_history_back_are_distinct() {
+        let ctx = CommandContext {
+            has_parent: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_NAV_UP, &ctx));
+        assert!(
+            enabled(menu::IDM_NAV_BACK, &ctx),
+            "親が無くても履歴は辿れる"
+        );
+
+        let up = by_id(menu::IDM_NAV_UP).expect("上へ は登録済み");
+        assert!(
+            !up.aliases.contains(&"back"),
+            "`back` は履歴の戻る専用のエイリアス"
+        );
     }
 
     #[test]

@@ -31,6 +31,20 @@ impl NavigationHandler {
             return Some(LRESULT(0));
         }
 
+        // ===== ナビゲーション履歴（#900）=====
+        // 主な入口はマウスのサイドボタン（`WM_APPCOMMAND`、`main_window/input.rs`）。
+        // 履歴が空なら `prepare_go_back` / `prepare_go_forward` が再列挙へフォールバックする。
+        if id_val == menu::IDM_NAV_BACK {
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            NavigationController::navigate_go_back(state, window, active_idx);
+            return Some(LRESULT(0));
+        }
+        if id_val == menu::IDM_NAV_FORWARD {
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            NavigationController::navigate_go_forward(state, window, active_idx);
+            return Some(LRESULT(0));
+        }
+
         // ===== 2 ペインのパス同期（#869）=====
         if id_val == menu::IDM_PANE_SYNC_TO_OTHER {
             NavigationController::sync_pane_path(state, window, true);
