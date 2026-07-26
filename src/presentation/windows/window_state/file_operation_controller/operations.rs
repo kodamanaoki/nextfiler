@@ -394,6 +394,14 @@ impl FileOperationController {
     /// よい対象ではない。ダイアログへ落としても「親フォルダーの改名ダイアログ」が出るだけで
     /// 意味が無いため、フォールバックもしない。
     pub fn handle_inline_rename(state: &mut WindowState, window: HWND) {
+        // ツリーにフォーカスがあるときの対象は**ツリーの選択フォルダー**（[`Self::get_selected_items`]
+        // と同じ規則）。一覧には常にフォーカス行が残っているため、ここで分けないと「ツリー上の
+        // フォルダーを改名しようとして F2 を押したら、無関係な一覧項目のその場編集が始まる」に
+        // なる。ツリーのノードはインライン編集の UI を持たないのでダイアログへ委ねる。
+        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+            Self::handle_rename_path(state, window);
+            return;
+        }
         // 複数選択のときは一括リネーム側の判断に従う（インラインは単一の UI）。
         if Self::get_selected_items(state).len() > 1 {
             Self::handle_rename_path(state, window);
@@ -2289,6 +2297,59 @@ mod tests {
                 *should_request,
                 "{why}（ビューへの開始要求の有無）"
             );
+        }
+    }
+
+    /// フォーカスがツリーにあるとき、`F2` は**一覧のフォーカス行を編集しない**（#899 レビュー指摘）。
+    ///
+    /// `F2` の束縛は `Scope::Any` なのでツリーフォーカスでもこの入口へ来る。一覧には常に
+    /// フォーカス行が残っているため、`last_focused_pane` を見ないと「ツリーのフォルダーを
+    /// 改名しようとしたのに一覧の項目が編集され始める」ことになる。対象解決の規則は
+    /// [`FileOperationController::get_selected_items`] と揃える。
+    #[test]
+    fn inline_rename_ignores_list_row_when_tree_has_focus() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockListView;
+        use windows::Win32::Foundation::HWND;
+
+        // (フォーカス, 一覧へ開始要求が出るか, 説明)
+        let cases: &[(FocusedPane, bool, &str)] = &[
+            (
+                FocusedPane::TreeView,
+                false,
+                "ツリーフォーカスでは一覧を編集しない（ダイアログ経路へ）",
+            ),
+            (
+                FocusedPane::ListView,
+                true,
+                "一覧フォーカスならフォーカス行をその場編集する",
+            ),
+        ];
+
+        for (focus, should_request, why) in cases {
+            let mut state = create_test_state();
+            state.ui.layout_state.last_focused_pane = *focus;
+
+            // 一覧にはフォーカス行が残っている状態を作る（これがあるから取り違えが起きる）。
+            let lv = MockListView::new();
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                "list-item.txt".to_string(),
+                PathBuf::from("C:\\dir\\list-item.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            ));
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.selected_index.lock().unwrap() = Some(0);
+            // 観測用のハンドルを控えてから差し込む（`Box<dyn ...>` へ入れた後は中を覗けない）。
+            let observed = lv.inline_rename_at.clone();
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert_eq!(observed.lock().unwrap().is_some(), *should_request, "{why}");
         }
     }
 
