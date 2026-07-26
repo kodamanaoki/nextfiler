@@ -8,8 +8,8 @@
 //! ここは自前描画のポップアップウィンドウ（[`super::toast_notification`] と同型）にしている。
 //! 自前描画にすることで [`ColorTokens`] 由来の配色がそのまま効き、ダークモードに確実に追随する。
 //!
-//! マウスは奪わない（`WS_EX_TRANSPARENT`）。チップがカーソル下に出て一覧が `WM_MOUSELEAVE` を
-//! 受け、チップが消えてまた出る……というちらつきループを避けるため。
+//! マウスは奪わない（`WM_NCHITTEST` で `HTTRANSPARENT` を返す）。チップがカーソル下に出て
+//! 一覧が `WM_MOUSELEAVE` を受け、チップが消えてまた出る……というちらつきループを避けるため。
 
 use std::sync::Once;
 
@@ -24,10 +24,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CS_SAVEBITS, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_TOPMOST, IsWindow, RegisterClassW,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_DESTROY, WM_NCCREATE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IsWindow,
+    RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WM_DESTROY, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -45,8 +45,6 @@ const LINE_GAP: i32 = 2;
 const NAME_GAP: i32 = 4;
 /// 内容（パディングを除く）の最大幅。これを超える名前は折り返す。
 const MAX_CONTENT_WIDTH: i32 = 420;
-/// 名前行の最大行数。超える分は末尾を省略記号にする。
-const MAX_NAME_LINES: i32 = 4;
 /// カーソルからチップ左上へのオフセット。カーソル本体に重ならない位置へ置く。
 const CURSOR_OFFSET_X: i32 = 16;
 const CURSOR_OFFSET_Y: i32 = 22;
@@ -88,7 +86,8 @@ impl TipPalette {
 /// チップに表示する内容。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfoTipContent {
-    /// 1 行目に太字で出す名前。一覧で省略（…）されていても、ここは全文。
+    /// 先頭に太字で出す名前。一覧で省略（…）されていても、ここは常に全文（幅上限で
+    /// 折り返すだけで、行数は切らない）。
     pub name: String,
     /// 2 行目以降の「ラベル」「値」。空になることはない（[`build_content`] が `None` を返す）。
     pub details: Vec<(String, String)>,
@@ -295,10 +294,12 @@ fn measure(content: &InfoTipContent, name_font: HFONT, detail_font: HFONT, dpi: 
         let hdc = GetDC(None);
 
         let old = SelectObject(hdc, name_font.into());
-        let (name_w, name_line_h) = measure_text(hdc, &content.name, max_w, false);
+        // 幅は 1 行として測り（折り返し時は上限幅に張り付く）、高さは折り返し後の実測を
+        // そのまま使う。行数は切らない — 名前を省略なしで見せることがこのチップの目的
+        // （#896 受け入れ条件）で、上限を設けると幅広文字が続く名前で再び省略されてしまう。
+        // ファイル名長は有限（NTFS で 255 文字）なので、折り返しても高さは知れている。
+        let (name_w, _) = measure_text(hdc, &content.name, max_w, false);
         let (_, name_h) = measure_text(hdc, &content.name, max_w, true);
-        // 極端に長い名前で画面を埋めないよう行数を上限で切る（末尾は省略記号になる）。
-        let name_h = name_h.min(name_line_h.max(1) * MAX_NAME_LINES);
 
         SelectObject(hdc, detail_font.into());
         // ラベル幅・値幅を個別に測る（ラベルは淡色、値は通常色で 2 回に分けて描くため）。
@@ -495,6 +496,14 @@ unsafe extern "system" fn tip_wnd_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            // カーソルはこのチップを素通りして背後の一覧へ届く（同一 UI スレッド）。
+            // `WS_EX_TRANSPARENT` は本来 sibling 間の描画順を決める style で、トップレベルの
+            // ポップアップを hit-test から外すことは保証されない。ここで明示的に
+            // `HTTRANSPARENT` を返さないと、カーソルがチップへ入った時点でチップがマウス
+            // ターゲットになり、一覧が `WM_MOUSELEAVE` を受けてチップを畳む→行が再び hover
+            // され 500ms 後に再表示、という消滅/再表示ループになる（チップ上のクリックも
+            // 一覧へ届かなくなる）。
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_PAINT => {
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TipWindowState;
                 let mut ps = PAINTSTRUCT::default();
@@ -534,11 +543,13 @@ fn paint_tip(hwnd: HWND, hdc: HDC, state: &TipWindowState) {
 
         let old = SelectObject(hdc, state.name_font.into());
         SetTextColor(hdc, state.palette.text);
+        // 名前は省略しない（`DT_END_ELLIPSIS` を付けない）。矩形は折り返し後の実測高で、
+        // 全行が収まる。
         draw_text(
             hdc,
             &state.content.name,
             state.layout.name,
-            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
         );
 
         SelectObject(hdc, state.detail_font.into());
