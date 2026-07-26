@@ -22,8 +22,13 @@
 //!   ネットワーク・TLS なしに単体テストできる。
 //! - [`TofuCertVerifier`] / [`build_tofu_tls_config`] — 上記を rustls の
 //!   [`ServerCertVerifier`] へ接続する層。プロトコル（FTPS / HTTPS）を問わず共用する。
+//! - [`platform_trust`] — TOFU とは**別に**、Windows の証明書ストアでも検証できるかを見る層
+//!   （#1035）。接続の可否はここでは変わらず、外部アプリへ URL を引き渡してよいかの材料になる。
+
+pub mod platform_trust;
 
 use crate::domain::error::AppError;
+use crate::infrastructure::cert_tofu::platform_trust::ChainVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -52,6 +57,12 @@ pub struct CapturedCert {
     pub fingerprint: String,
     /// 記録済みとの照合結果。
     pub status: CertStatus,
+    /// 提示チェーンを **Windows の証明書ストア**でも検証できたか（#1035）。
+    ///
+    /// TOFU の可否（`status`）とは独立で、接続の成否には影響しない。**外部アプリ
+    /// （デスクトップ Office）へ URL を引き渡してよいか**の判断材料で、判定器を渡していない
+    /// 接続（FTPS）や検証できなかった場合は偽になる。
+    pub platform_trusted: bool,
 }
 
 /// リーフ証明書（DER）の SHA256 フィンガープリントを `SHA256:HEX`（大文字16進）で返す。
@@ -201,22 +212,34 @@ pub struct TofuCertVerifier {
     /// 検証中に捕捉した提示証明書と評価結果（接続後に呼び出し側が参照する）。
     captured: Arc<Mutex<Option<CapturedCert>>>,
     provider: Arc<CryptoProvider>,
+    /// OS の信頼設定でもチェーンを検証する判定器（#1035）。`None` なら判定しない
+    /// （＝ `platform_trusted` は常に偽）。
+    chain_verifier: Option<Arc<dyn ChainVerifier>>,
 }
 
 impl ServerCertVerifier for TofuCertVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let fingerprint = fingerprint_of_der(end_entity.as_ref());
         let status = self.store.evaluate(&self.host, self.port, &fingerprint);
+        // OS 側の検証はここ（ハンドシェイク中）で済ませる。提示チェーンが手元にあるのは
+        // この瞬間だけで、後から判定しようとすると接続をやり直す羽目になる（#1035）。
+        let platform_trusted = self.chain_verifier.as_ref().is_some_and(|verifier| {
+            let mut chain: Vec<&[u8]> = Vec::with_capacity(1 + intermediates.len());
+            chain.push(end_entity.as_ref());
+            chain.extend(intermediates.iter().map(|der| der.as_ref()));
+            verifier.is_trusted(&chain, &self.host)
+        });
         *self.captured.lock().unwrap() = Some(CapturedCert {
             fingerprint,
             status: status.clone(),
+            platform_trusted,
         });
         match self.mode {
             // TOFU プローブはどの証明書も受理して指紋を捕捉するだけ。
@@ -273,11 +296,17 @@ impl ServerCertVerifier for TofuCertVerifier {
 /// 戻り値の 2 番目は、ハンドシェイク中に捕捉した提示証明書を受け取るための共有セル。
 /// 接続後に参照して TOFU ダイアログの提示内容（指紋・照合結果）に使う
 /// （[`CertMode::CaptureOnly`] のプローブでは必ず埋まる）。
+///
+/// `chain_verifier` を渡すと、TOFU とは別に OS の信頼設定でも検証して結果を
+/// [`CapturedCert::platform_trusted`] に載せる（#1035）。接続の可否は変わらない。外部アプリへ
+/// URL を引き渡す経路を持つプロトコルだけが渡す（WebDAV は
+/// [`WindowsChainVerifier`](platform_trust::WindowsChainVerifier)、FTPS は `None`）。
 pub fn build_tofu_tls_config(
     store: Arc<TrustedCertsStore>,
     host: &str,
     port: u16,
     mode: CertMode,
+    chain_verifier: Option<Arc<dyn ChainVerifier>>,
 ) -> (Arc<ClientConfig>, Arc<Mutex<Option<CapturedCert>>>) {
     let captured = Arc::new(Mutex::new(None));
     let provider = ring_provider();
@@ -288,6 +317,7 @@ pub fn build_tofu_tls_config(
         mode,
         captured: captured.clone(),
         provider: provider.clone(),
+        chain_verifier,
     });
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -423,24 +453,91 @@ mod tests {
             dir.path().join("trusted_certs.json"),
         ));
         let (_config, captured) =
-            build_tofu_tls_config(store, "example.com", 443, CertMode::CaptureOnly);
+            build_tofu_tls_config(store, "example.com", 443, CertMode::CaptureOnly, None);
         // ハンドシェイク前は未捕捉。
         assert!(captured.lock().unwrap().is_none());
     }
 
     #[test]
     fn test_tofu_verifier_supports_signature_schemes() {
+        let verifier = verifier_with_chain_verifier(CertMode::CaptureOnly, None);
+        assert!(!verifier.supported_verify_schemes().is_empty());
+    }
+
+    // ─── OS 信頼判定の捕捉（#1035）──────────────────────────────────────
+
+    /// 常に決まった答えを返す [`ChainVerifier`]。Win32 を呼ばずに捕捉経路だけを検証する。
+    #[derive(Debug)]
+    struct FixedChainVerifier(bool);
+
+    impl ChainVerifier for FixedChainVerifier {
+        fn is_trusted(&self, _chain: &[&[u8]], _host: &str) -> bool {
+            self.0
+        }
+    }
+
+    fn verifier_with_chain_verifier(
+        mode: CertMode,
+        chain_verifier: Option<Arc<dyn ChainVerifier>>,
+    ) -> TofuCertVerifier {
         let dir = tempfile::tempdir().unwrap();
-        let verifier = TofuCertVerifier {
+        TofuCertVerifier {
             store: Arc::new(TrustedCertsStore::with_path(
                 dir.path().join("trusted_certs.json"),
             )),
-            host: "h".to_string(),
+            host: "nas.local".to_string(),
             port: 443,
-            mode: CertMode::CaptureOnly,
+            mode,
             captured: Arc::new(Mutex::new(None)),
             provider: ring_provider(),
-        };
-        assert!(!verifier.supported_verify_schemes().is_empty());
+            chain_verifier,
+        }
+    }
+
+    /// ハンドシェイクを 1 回通し、捕捉された [`CapturedCert`] を返す。
+    fn capture_through_handshake(verifier: &TofuCertVerifier) -> CapturedCert {
+        verifier
+            .verify_server_cert(
+                &CertificateDer::from(b"leaf-der".to_vec()),
+                &[CertificateDer::from(b"intermediate-der".to_vec())],
+                &ServerName::try_from("nas.local").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect("CaptureOnly はどの証明書も受理する");
+        verifier
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("ハンドシェイクで捕捉される")
+    }
+
+    #[test]
+    fn test_platform_trust_is_captured_during_handshake() {
+        // 判定器が真を返せば platform_trusted も真。TOFU の照合結果（未知 = New）とは独立。
+        let verifier = verifier_with_chain_verifier(
+            CertMode::CaptureOnly,
+            Some(Arc::new(FixedChainVerifier(true))),
+        );
+        let captured = capture_through_handshake(&verifier);
+        assert!(captured.platform_trusted);
+        assert_eq!(captured.status, CertStatus::New);
+    }
+
+    #[test]
+    fn test_platform_trust_is_false_when_chain_is_rejected() {
+        let verifier = verifier_with_chain_verifier(
+            CertMode::CaptureOnly,
+            Some(Arc::new(FixedChainVerifier(false))),
+        );
+        assert!(!capture_through_handshake(&verifier).platform_trusted);
+    }
+
+    #[test]
+    fn test_platform_trust_is_false_without_a_chain_verifier() {
+        // 判定器を渡さないプロトコル（FTPS）は「判定していない」＝偽に倒す。
+        let verifier = verifier_with_chain_verifier(CertMode::CaptureOnly, None);
+        assert!(!capture_through_handshake(&verifier).platform_trusted);
     }
 }

@@ -744,3 +744,66 @@ fn live_digest_authentication_is_negotiated() {
         "取り直しの後も Digest のままであるべき"
     );
 }
+
+/// #1035: Office 直リンク（`document_url`）の出し分けが、実サーバー相手でも実機で確かめた
+/// 判定表どおりになることを確かめる。
+///
+/// HTTPS では「証明書を Windows の証明書ストアで検証できるか」がハンドシェイク中に決まり、
+/// そこへ「資格情報が要るか」（Office は認証を試みない）が重なる。期待値は環境変数で宣言する
+/// （省略時は報告のみ。任意のサーバーへ向けても落ちないようにするため）:
+///
+/// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=1` — 直リンクを出すはず（HTTPS なら検証できる証明書
+///   ＋匿名、平文なら匿名）
+/// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=0` — ブラウザへ倒すはず（TOFU でだけ受理した証明書、
+///   または資格情報が要るサーバー）
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_platform_trust_gates_the_office_direct_link() {
+    let Some(cfg) = live_config() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+    let Some((_d, fs, base)) = connect() else {
+        return;
+    };
+
+    // 実行より先に列挙が走る（＝判定材料はハンドシェイクで揃っている）という前提そのものを
+    // 再現する。ここを飛ばすと未ハンドシェイクで必ず伏せる側に落ちる。
+    collect_directory(fs.as_ref(), Path::new(&base)).expect("list base path");
+
+    let web = fs
+        .as_web_openable()
+        .expect("webdav exposes the web-open capability");
+    let sample = PathBuf::from(format!("{}/Book 1.xlsx", base.trim_end_matches('/')));
+    let document = web.document_url(&sample);
+    eprintln!(
+        "document_url over {}://{}:{} ({}) => {:?}",
+        if cfg.secure { "davs" } else { "webdav" },
+        cfg.host,
+        cfg.port,
+        if cfg.credential.is_some() {
+            "authenticated"
+        } else {
+            "anonymous"
+        },
+        document
+    );
+    assert!(
+        web.browser_url(&sample).is_ok(),
+        "ブラウザ経路は接続の形に関わらず残る（無反応にしない）"
+    );
+
+    match std::env::var("NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK").as_deref() {
+        Ok("1") => assert!(
+            document.is_ok(),
+            "Office が開けると実機で確かめた構成では直リンクを出すべき"
+        ),
+        Ok("0") => assert!(
+            document.is_err(),
+            "Office が開けない構成で直リンクを出すと、空の Office が起動して終わる"
+        ),
+        _ => {
+            eprintln!("set NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=1/0 to assert the expected verdict")
+        }
+    }
+}

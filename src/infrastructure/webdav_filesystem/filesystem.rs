@@ -351,28 +351,54 @@ impl FileSystem for WebDavFileSystem {
 /// | 接続 | Office |
 /// | --- | --- |
 /// | 平文 HTTP + 匿名 | **開ける**。`OPTIONS` → `LOCK` → `GET` → `PROPFIND` → `UNLOCK`（保護ビュー） |
-/// | 平文 HTTP + Basic | 401 のまま**認証を試みない**（Windows 既定の `BasicAuthLevel = 1` ＝ Basic は SSL 限定） |
-/// | 平文 HTTP + Digest | 同じく 401 のまま何も尋ねずに諦める |
-/// | HTTPS + 自己署名 | **TLS ハンドシェイクで切断**。サーバーへリクエストが 1 本も届かない |
+/// | 平文 HTTP + Basic / Digest | 401 のまま**認証を試みない**（#1030） |
+/// | HTTPS（Windows が検証できる証明書）+ 匿名 | **開ける**。平文匿名と同じ列が届く（#1035） |
+/// | HTTPS（同上）+ Basic | 401 のまま諦める。`Authorization` を一度も送らない（#1035） |
+/// | HTTPS + TOFU でだけ受理した証明書 | **TLS ハンドシェイクで切断**。サーバーへリクエストが 1 本も届かない |
 ///
-/// そこで唯一成立を確認できた「平文 HTTP + 匿名」だけを Office 経路に載せ、他はすべて
-/// `browser_url` へ倒す。ブラウザは 401 なら認証を尋ね、証明書が怪しければ警告を出すので、
-/// **どう転んでも画面に何かが出る**（実機で確認）。
+/// 成立する側だけを Office 経路に載せ、他はすべて `browser_url` へ倒す。ブラウザは 401 なら
+/// 認証を尋ね、証明書が怪しければ警告を出すので、**どう転んでも画面に何かが出る**（実機で確認）。
 ///
-/// `davs://` を落とすのは安全性の話ではなく**判別できないから**で、本 FS の証明書検証は
-/// 指紋 TOFU（`infrastructure::cert_tofu`）のみ ＝ 公的 CA / Windows 証明書ストアで検証できる
-/// 証明書かを知らない。ここを判定できるようにすれば HTTPS でも Office 経路を復活できる（#1035）。
+/// HTTPS を判別できるのは、TOFU とは別に Windows 証明書ストアでの連鎖検証をハンドシェイク中に
+/// 済ませているため（#1035、`infrastructure::cert_tofu::platform_trust`）。Office / schannel と
+/// 同じストアを見るので判定が食い違わない。
+///
+/// **資格情報が要るサーバーはスキームに関わらず開けない**。#1035 の起票時は「Windows 既定の
+/// `BasicAuthLevel = 1` ＝ Basic は SSL 限定」から HTTPS なら認証も通ると見込んでいたが、実機では
+/// TLS を越えた後も `Authorization` を一度も送らずに諦めた（Windows の WebDAV 資格情報が
+/// キャッシュ済みでも同じ。`net use` 経由なら同じサーバーへ Basic で認証できるので、TLS でも
+/// Basic でもなく Office の `ofe|u|` 経路が資格情報を尋ねないことが原因）。
 impl WebOpenableFileSystem for WebDavFileSystem {
     fn browser_url(&self, path: &Path) -> Result<String, AppError> {
         Ok(self.client.web_url(&to_server_path(path)))
     }
 
     fn document_url(&self, path: &Path) -> Result<String, AppError> {
-        if self.client.has_credentials() || self.client.is_secure() {
+        if !office_can_open(
+            self.client.is_secure(),
+            self.client.has_credentials(),
+            self.client.has_platform_trusted_cert(),
+        ) {
             return Err(AppError::ExternalOpenUnavailable);
         }
         Ok(self.client.web_url(&to_server_path(path)))
     }
+}
+
+/// デスクトップ Office が自力で開けると分かっている接続か（#1030 / #1035）。
+///
+/// 上の表を式にしたもの。判断材料はすべて接続時に確定済みの値で、ネットワークにも触れない。
+/// 迷ったら偽（＝ブラウザ経路）に倒す — 誤って真を返すと、失敗を検出できないまま空の Office が
+/// 起動して終わる。
+fn office_can_open(secure: bool, has_credentials: bool, platform_trusted: bool) -> bool {
+    // 認証が要るサーバーはスキームを問わず開けない。Office の `ofe|u|` 経路は
+    // `Authorization` を送らず、資格情報を尋ねもしない（HTTPS でも同じ。実機で確認）。
+    if has_credentials {
+        return false;
+    }
+    // HTTPS は Windows が検証できる証明書のときだけ。TOFU でだけ受理した証明書は
+    // Office 側が TLS ハンドシェイクで切る。
+    !secure || platform_trusted
 }
 
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
@@ -663,18 +689,19 @@ mod tests {
         );
     }
 
-    /// `davs://` も Office 経路には載せない（#1030 のレビュー指摘）。
+    /// TOFU でだけ受理した証明書（自己署名の NAS が典型）の `davs://` は Office 経路に
+    /// 載せない（#1030 / #1035）。
     ///
-    /// 本 FS の証明書検証は指紋 TOFU だけなので、**Windows / Office が検証できる証明書か
-    /// 判別できない**。自己署名だと Office は TLS ハンドシェイクで切り、`ShellExecuteW` は
-    /// 成功を返すため空の Office が起動して終わる（実機で確認）。判別できるようになるまでは
-    /// ブラウザへ倒す（#1035）。`browser_url` は残るので無反応にはならない。
+    /// Office は TLS ハンドシェイクで切るが、`ShellExecuteW` は成功を返すため空の Office が
+    /// 起動して終わる（実機で確認）。`browser_url` は残るので無反応にはならない。
     #[test]
-    fn test_document_url_is_suppressed_over_https_until_trust_is_known() {
+    fn test_document_url_is_suppressed_over_https_without_platform_trust() {
         let fs = WebDavFileSystem::new(
-            crate::infrastructure::webdav_filesystem::test_support::secure_client(
+            crate::infrastructure::webdav_filesystem::test_support::secure_client_with_platform_trust(
                 "nas.local",
                 8443,
+                None,
+                false,
             ),
             "nas.local:8443".to_string(),
         );
@@ -684,6 +711,80 @@ mod tests {
             fs.browser_url(path).unwrap(),
             "https://nas.local:8443/dav/Book%201.xlsx"
         );
+    }
+
+    /// ハンドシェイク前（＝判定材料が無い）は伏せる（#1035）。TLS を張っていない以上、
+    /// Office が開けるかは分からないため安全側へ倒す。
+    #[test]
+    fn test_document_url_is_suppressed_over_https_before_handshake() {
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::secure_client(
+                "nas.local",
+                8443,
+            ),
+            "nas.local:8443".to_string(),
+        );
+        assert!(fs.document_url(Path::new("/dav/Book 1.xlsx")).is_err());
+    }
+
+    /// Windows 証明書ストアで検証できた HTTPS + 匿名では Office 直リンクを出す（#1035）。
+    ///
+    /// 実機では平文匿名と同じ列（`OPTIONS` → `HEAD` → `LOCK` → `GET` → `PROPFIND` → `UNLOCK`）が
+    /// サーバーへ届き、Excel が保護ビューで開いた。
+    #[test]
+    fn test_document_url_is_offered_over_https_with_platform_trusted_cert() {
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::secure_client_with_platform_trust(
+                "cloud.example.com",
+                443,
+                None,
+                true,
+            ),
+            "cloud.example.com:443".to_string(),
+        );
+
+        let expected = "https://cloud.example.com/dav/Book%201.xlsx";
+        let document = fs.document_url(Path::new("/dav/Book 1.xlsx")).unwrap();
+        assert_eq!(document, expected, "既定ポートは省く");
+        assert_eq!(
+            crate::domain::office_uri::office_open_uri("Book 1.xlsx", &document),
+            Some(format!("ms-excel:ofe|u|{expected}")),
+            "Office URI へ包める形でないとデスクトップ Office では開かない"
+        );
+    }
+
+    /// 証明書が検証できても**資格情報が要る**サーバーは伏せる（#1035 の実機結果）。
+    ///
+    /// TLS は越えるが Office は `Authorization` を一度も送らずに諦め、空の Excel が残る。
+    /// Windows 側に資格情報がキャッシュされていても変わらなかった。
+    #[test]
+    fn test_document_url_is_suppressed_over_https_when_credentials_are_required() {
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::secure_client_with_platform_trust(
+                "cloud.example.com",
+                443,
+                Some("secret"),
+                true,
+            ),
+            "cloud.example.com:443".to_string(),
+        );
+        let path = Path::new("/dav/Book 1.xlsx");
+        assert!(fs.document_url(path).is_err());
+        assert!(fs.browser_url(path).is_ok(), "ブラウザ経路は残す");
+    }
+
+    /// 判定表（#1030 / #1035）をそのまま固定する。実機で確かめた組み合わせなので、
+    /// ここが変わるときは実機の再確認が要る。
+    #[test]
+    fn test_office_can_open_matches_the_verified_matrix() {
+        // 資格情報が要るサーバーはスキーム・証明書に関わらず開けない。
+        assert!(!office_can_open(false, true, false));
+        assert!(!office_can_open(true, true, true));
+        assert!(!office_can_open(true, true, false));
+        // 匿名なら、平文はそのまま・HTTPS は Windows で検証できる証明書のときだけ。
+        assert!(office_can_open(false, false, false));
+        assert!(office_can_open(true, false, true));
+        assert!(!office_can_open(true, false, false));
     }
 
     #[test]

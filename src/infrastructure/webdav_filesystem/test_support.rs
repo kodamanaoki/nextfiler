@@ -4,7 +4,7 @@
 //! 構築引数（証明書 TOFU ストア・タイムアウト・[`CertMode`]）を 1 箇所に置き、
 //! 片方だけ前提がずれるのを防ぐ。
 
-use crate::infrastructure::cert_tofu::{CertMode, TrustedCertsStore};
+use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, CertStatus, TrustedCertsStore};
 use crate::infrastructure::webdav_filesystem::client::WebDavClient;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,13 +24,38 @@ pub(crate) fn anonymous_mock_client(server: &mockito::Server) -> WebDavClient {
 /// 実在しない HTTPS 接続先へ向いた（＝接続はしない）クライアント。`davs://` でだけ変わる
 /// 判断を、TLS サーバーを立てずに検証するためのもの。
 pub(crate) fn secure_client(host: &str, port: u16) -> WebDavClient {
+    secure_client_with_password(host, port, Some("secret"))
+}
+
+/// [`secure_client`] に、TLS ハンドシェイクの捕捉結果を差し込んだもの（#1035）。
+///
+/// `platform_trusted` は「Windows 証明書ストアで検証できた証明書か」。TLS サーバーを立てずに
+/// `davs://` の分岐だけを確かめるためのもので、TOFU の照合結果は接続が成立した状態に合わせて
+/// [`CertStatus::Match`] にしておく。`password` が `None` なら匿名接続（Office 直リンクを
+/// 出しうるのは匿名のときだけ）。
+pub(crate) fn secure_client_with_platform_trust(
+    host: &str,
+    port: u16,
+    password: Option<&str>,
+    platform_trusted: bool,
+) -> WebDavClient {
+    let client = secure_client_with_password(host, port, password);
+    client.set_captured_cert_for_test(CapturedCert {
+        fingerprint: "SHA256:AA".to_string(),
+        status: CertStatus::Match,
+        platform_trusted,
+    });
+    client
+}
+
+fn secure_client_with_password(host: &str, port: u16, password: Option<&str>) -> WebDavClient {
     let dir = tempfile::tempdir().expect("tempdir");
     WebDavClient::new(
         host,
         port,
         true,
         "alice",
-        Some("secret"),
+        password,
         Arc::new(TrustedCertsStore::with_path(
             dir.path().join("trusted_certs.json"),
         )),
