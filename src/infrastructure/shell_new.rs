@@ -22,13 +22,11 @@
 //! キャッシュを持つため実用上の差は無い。
 
 use crate::domain::error::AppError;
+use crate::infrastructure::registry::{RegKey, enum_subkeys};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CLASSES_ROOT, KEY_READ, REG_BINARY, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-};
-use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+use windows::core::PCWSTR;
 
 use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
 
@@ -284,120 +282,6 @@ fn expand_env(s: &str) -> String {
         rest = &after[close + 1..];
     }
     out.push_str(rest);
-    out
-}
-
-// ============================================================
-// レジストリの薄いラッパ
-// ============================================================
-
-/// `HKEY` の RAII ラッパ。`Drop` で確実に閉じる（早期 return が多いので手で閉じると漏れる）。
-struct RegKey(HKEY);
-
-impl Drop for RegKey {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = RegCloseKey(self.0);
-        }
-    }
-}
-
-impl RegKey {
-    fn open(root: HKEY, subkey: &str) -> Option<Self> {
-        let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let mut hkey = HKEY::default();
-            RegOpenKeyExW(root, PCWSTR(w.as_ptr()), Some(0), KEY_READ, &mut hkey)
-                .is_ok()
-                .then_some(RegKey(hkey))
-        }
-    }
-
-    /// 値の有無だけを見る（`NullFile` / `Command` は中身に意味が無い）。
-    fn value_exists(&self, name: &str) -> bool {
-        self.query(name, None).is_some()
-    }
-
-    /// `REG_SZ` / `REG_EXPAND_SZ` を文字列として読む。`name` が空文字なら既定値。
-    fn read_string(&self, name: &str) -> Option<String> {
-        let (ty, size) = self.query(name, None)?;
-        if ty != REG_SZ && ty != REG_EXPAND_SZ {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize + 2];
-        let (_, read) = self.query(name, Some(&mut buf))?;
-        let units: Vec<u16> = buf[..read as usize]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-        let s = String::from_utf16_lossy(&units[..end]).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    }
-
-    /// `REG_BINARY` をバイト列として読む。
-    fn read_binary(&self, name: &str) -> Option<Vec<u8>> {
-        let (ty, size) = self.query(name, None)?;
-        if ty != REG_BINARY || size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize];
-        let (_, read) = self.query(name, Some(&mut buf))?;
-        buf.truncate(read as usize);
-        Some(buf)
-    }
-
-    /// `RegQueryValueExW` の共通部分。`buf` が `None` なら型とサイズだけを問い合わせる。
-    fn query(&self, name: &str, buf: Option<&mut [u8]>) -> Option<(REG_VALUE_TYPE, u32)> {
-        use windows::Win32::Foundation::ERROR_SUCCESS;
-        let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut ty = REG_VALUE_TYPE::default();
-        let mut size = buf.as_ref().map_or(0, |b| b.len() as u32);
-        let ptr = buf.map(|b| b.as_mut_ptr());
-        unsafe {
-            let res = RegQueryValueExW(
-                self.0,
-                PCWSTR(w.as_ptr()),
-                None,
-                Some(&mut ty),
-                ptr,
-                Some(&mut size),
-            );
-            (res == ERROR_SUCCESS).then_some((ty, size))
-        }
-    }
-}
-
-/// `root\subkey` 直下のサブキー名を列挙する。開けない場合は空。
-fn enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
-    let Some(key) = RegKey::open(root, subkey) else {
-        return Vec::new();
-    };
-    // レジストリのキー名長上限は 255 文字。終端ぶんを足して固定長で回す。
-    const NAME_MAX: usize = 256;
-    let mut out = Vec::new();
-    let mut index = 0u32;
-    loop {
-        let mut buf = [0u16; NAME_MAX];
-        let mut len = NAME_MAX as u32;
-        let res = unsafe {
-            RegEnumKeyExW(
-                key.0,
-                index,
-                Some(PWSTR(buf.as_mut_ptr())),
-                &mut len,
-                None,
-                None,
-                None,
-                None,
-            )
-        };
-        if res.is_err() {
-            break;
-        }
-        out.push(String::from_utf16_lossy(&buf[..len as usize]));
-        index += 1;
-    }
     out
 }
 

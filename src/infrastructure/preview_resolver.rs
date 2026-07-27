@@ -21,6 +21,7 @@ use crate::application::preview::{
     TEXT_PREVIEW_LIMIT_BYTES,
 };
 use crate::domain::error::AppError;
+use crate::infrastructure::registry::RegKey;
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -270,70 +271,10 @@ fn resolve_preview_handler_clsid(ext_with_dot: &str) -> Option<u128> {
 }
 
 /// レジストリキーの既定値（`REG_SZ`）を文字列として読む。存在しない/読めない場合は `None`。
+///
+/// [`RegKey::read_string`] は名前が空文字のときキーの既定値を読む。
 fn read_reg_default(root: windows::Win32::System::Registry::HKEY, subkey: &str) -> Option<String> {
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{
-        KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
-    use windows::core::PCWSTR;
-
-    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        if RegOpenKeyExW(
-            root,
-            PCWSTR(subkey_w.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_err()
-        {
-            return None;
-        }
-
-        // まず必要バイト数を問い合わせる（既定値 = 名前 None）。
-        let mut value_type = REG_VALUE_TYPE::default();
-        let mut size: u32 = 0;
-        let query = RegQueryValueExW(
-            hkey,
-            PCWSTR::null(),
-            None,
-            Some(&mut value_type),
-            None,
-            Some(&mut size),
-        );
-        if query != ERROR_SUCCESS || size == 0 {
-            let _ = RegCloseKey(hkey);
-            return None;
-        }
-
-        // size はバイト数。UTF-16 単位数へ切り上げ、末尾に余裕を持たせて読む。
-        let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
-        let mut read_size = (buf.len() * 2) as u32;
-        let res = RegQueryValueExW(
-            hkey,
-            PCWSTR::null(),
-            None,
-            Some(&mut value_type),
-            Some(buf.as_mut_ptr() as *mut u8),
-            Some(&mut read_size),
-        );
-        let _ = RegCloseKey(hkey);
-        if res != ERROR_SUCCESS {
-            return None;
-        }
-
-        // 終端 NUL より前を文字列化する。
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..len]);
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    }
+    RegKey::open(root, subkey).and_then(|k| k.read_string(""))
 }
 
 /// GUID 文字列（`"{8895B1C6-...}"` / ハイフン有無・大小問わず）を `u128` へ変換する。
