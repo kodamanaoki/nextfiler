@@ -1003,6 +1003,63 @@ impl FileJob for PreviewJob {
     }
 }
 
+// ─── ShortcutResolveJob (Concurrent レーン) ───────────────────────────────
+// `.lnk` の参照先を非同期に解決する（#1054）。結果は専用の `ShortcutResolvedNotifier` 経由で
+// カスタムウィンドウメッセージとして UI へ送る。
+
+use crate::domain::shortcut::ShortcutResolver;
+
+/// ショートカット（`.lnk`）の参照先解決ジョブ。Concurrent レーンで `thread::spawn` 実行される
+/// （各スレッドは `ComScope` で STA COM 初期化済みのため `IShellLinkW` を利用できる）。
+///
+/// UI スレッドから外す理由は解決が**止まりうる**こと。`IShellLinkW::Resolve` の追跡と
+/// 参照先の実体確認（`std::fs::metadata`）はどちらもネットワーク I/O を伴い、応答しない
+/// UNC 共有ではタイムアウトまで戻らない。
+pub struct ShortcutResolveJob {
+    pub pane_index: usize,
+    pub lnk_path: PathBuf,
+    pub resolver: Arc<dyn ShortcutResolver>,
+    pub shortcut_notifier: Arc<dyn super::ShortcutResolvedNotifier>,
+}
+
+impl FileJob for ShortcutResolveJob {
+    fn op_type(&self) -> usize {
+        file_op::RESOLVE_SHORTCUT
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系ジョブなので Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 実行直前のキャンセル確認。投入後に別の場所へ移った要求を走らせない。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        let target = self.resolver.resolve(&self.lnk_path);
+        // 解決後の二度目の確認。応答しない参照先で長く待った後の結果は、その間にユーザーが
+        // 移動していれば捨てる（通知すると意図しない遷移やトーストになる）。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        self.shortcut_notifier
+            .notify_shortcut_resolved(super::ShortcutResolvedPayload {
+                job_id: ctx.job_id,
+                pane_index: self.pane_index,
+                lnk_path: self.lnk_path.clone(),
+                target,
+            });
+        Ok(())
+    }
+}
+
 // ─── ListDirectoryJob (Concurrent レーン) ─────────────────────────────────
 // list view のディレクトリ列挙を JobManager の Concurrent レーンで実行する。
 // 結果データ (Vec<FileItem>) は execute の戻り値では運べないため、専用の

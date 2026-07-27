@@ -1,7 +1,7 @@
 use super::{WindowState, layout_controller::LayoutController};
 use crate::domain::error::AppError;
+use crate::domain::shortcut::ShortcutTarget;
 use crate::domain::virtual_path::VirtualPath;
-use crate::infrastructure::shortcut::ShortcutTarget;
 use crate::presentation::windows::window_state::NavigationController;
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
@@ -54,33 +54,14 @@ impl FileExecuteController {
     ///
     /// シェル経路にはもう一段、**ショートカット（`.lnk`）の参照先解決**が挟まる（#1054）。
     /// 参照先がフォルダーの `.lnk` をシェルへ丸投げするとエクスプローラーが別プロセスで
-    /// 起動してしまうため、ファイラーとして自分のペインで遷移する。
+    /// 起動してしまうため、ファイラーとして自分のペインで遷移する。解決は
+    /// [`handle_shortcut_resolved`](Self::handle_shortcut_resolved) へ**非同期に続く**。
     pub fn open_file_item(
         state: &mut WindowState,
         pane_index: usize,
         path: &Path,
         name: &str,
         window: HWND,
-    ) {
-        Self::open_file_item_with(
-            state,
-            pane_index,
-            path,
-            name,
-            window,
-            crate::infrastructure::shortcut::resolve_shortcut,
-        );
-    }
-
-    /// [`open_file_item`](Self::open_file_item) の本体。`.lnk` の解決は `IShellLinkW`
-    /// （Win32 依存）なので、テストから差し替えられるよう関数として注入する。
-    fn open_file_item_with(
-        state: &mut WindowState,
-        pane_index: usize,
-        path: &Path,
-        name: &str,
-        window: HWND,
-        resolve_shortcut: impl Fn(&Path) -> ShortcutTarget,
     ) {
         let Some(fs) = state
             .ui
@@ -95,22 +76,9 @@ impl FileExecuteController {
         if let Some(shell_fs) = fs.as_shell_actionable() {
             // シェルへ渡す前にリンク項目を解決する。クラウド FS はそもそもシェル能力を
             // 持たないため、この枝に入るのはローカル／シェル名前空間／検索結果に限られる。
-            match Self::resolve_link_open(path, resolve_shortcut) {
-                Some(LinkOpen::Navigate(target)) => {
-                    NavigationController::navigate_to_path(
-                        state,
-                        window,
-                        pane_index,
-                        target,
-                        Some(String::new()),
-                    );
-                    return;
-                }
-                Some(LinkOpen::Report(error)) => {
-                    Self::notify_error(state, window, &error);
-                    return;
-                }
-                Some(LinkOpen::ShellExecute) | None => {}
+            // 解決は止まりうるので背景ジョブへ投げ、ここでは実行を保留して戻る。
+            if Self::request_link_resolution(state, pane_index, path) {
+                return;
             }
             let _ = shell_fs.execute(path, Some(window.0 as isize));
             return;
@@ -155,31 +123,95 @@ impl FileExecuteController {
         }
     }
 
-    /// リンク項目（`.lnk`）なら参照先を解決して行き先を決める。リンク項目でなければ `None`
-    /// を返し、呼び出し側は従来経路をそのまま続ける。
+    /// リンク項目（`.lnk`）なら参照先解決を背景ジョブへ投入し、`true`（＝実行を保留した）を
+    /// 返す。リンク項目でなければ何もせず `false` を返し、呼び出し側は従来経路を続ける。
     ///
     /// 拡張子ごとの分岐はここに集約する（`.url` のリンク先解決 #1055 も同じ位置に並ぶ）。
-    /// `.lnk` の扱いは次の 3 通り:
     ///
-    /// - ディレクトリ参照先 → ペイン内で遷移する（エクスプローラーを起動しない）。
-    /// - 参照先が読めない（`.lnk` でない／シェル名前空間項目）→ 従来経路へフォールバック。
-    ///   無反応にはしない。
-    /// - リンク切れ → シェルへ渡すと修復ダイアログが出るので、こちらでトースト通知する。
+    /// **解決を UI スレッドで行わない理由**: `IShellLinkW::Resolve` の追跡も参照先の実体確認も
+    /// ネットワーク I/O を伴い、応答しない UNC 共有ではタイムアウトまで戻らない。同期で呼ぶと
+    /// 「開く」を押した瞬間にウィンドウが固まる。
     ///
-    /// ファイル参照先も**従来経路**（＝`.lnk` 自体をシェルで実行）。`.lnk` は引数・作業
-    /// ディレクトリ・表示状態を保持しており、それらを効かせるには解決後のパスではなく
-    /// ショートカット自体を実行する必要がある。
-    fn resolve_link_open(
-        path: &Path,
-        resolve_shortcut: impl Fn(&Path) -> ShortcutTarget,
-    ) -> Option<LinkOpen> {
+    /// 直前の解決が未完了なら破棄する。応答しない参照先を開いた後に別の `.lnk` を開いたとき、
+    /// 古い結果が後から届いて意図しない遷移を起こすのを防ぐ。
+    ///
+    /// `JobManager` が無い場合（テスト・ヘッドレス）は投入できないので `false` を返し、
+    /// 従来経路（`.lnk` をそのままシェルへ委譲）へ落とす。無反応にはしない。
+    fn request_link_resolution(state: &mut WindowState, pane_index: usize, path: &Path) -> bool {
         let is_lnk = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
         if !is_lnk {
-            return None;
+            return false;
         }
-        Some(match resolve_shortcut(path) {
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return false;
+        };
+        if let Some(old) = state.ui.in_flight_shortcut.take() {
+            jm.request_cancel(old);
+        }
+        let job_id = jm.request_resolve_shortcut(
+            pane_index,
+            path.to_path_buf(),
+            state.services.shortcut_resolver.clone(),
+        );
+        state.ui.in_flight_shortcut = Some(job_id);
+        true
+    }
+
+    /// 背景ジョブが解決した `.lnk` の参照先を受け取り、行き先へ振り分ける（#1054）。
+    ///
+    /// - ディレクトリ参照先 → ペイン内で遷移する（エクスプローラーを起動しない）。
+    /// - リンク切れ → シェルへ渡すと修復ダイアログが出るので、こちらでトースト通知する。
+    /// - 参照先が読めない（`.lnk` でない／シェル名前空間項目）→ 従来経路（`.lnk` をそのまま
+    ///   シェルへ委譲）へフォールバック。無反応にはしない。
+    ///
+    /// ファイル参照先も**従来経路**（＝`.lnk` 自体をシェルで実行）。`.lnk` は引数・作業
+    /// ディレクトリ・表示状態を保持しており、それらを効かせるには解決後のパスではなく
+    /// ショートカット自体を実行する必要がある。
+    ///
+    /// 投入時に保持した `JobId` と一致しない結果は捨てる（キャンセル済みの古い解決）。
+    pub fn handle_shortcut_resolved(
+        state: &mut WindowState,
+        window: HWND,
+        payload: crate::application::job_manager::ShortcutResolvedPayload,
+    ) {
+        if state.ui.in_flight_shortcut != Some(payload.job_id) {
+            return;
+        }
+        state.ui.in_flight_shortcut = None;
+
+        match Self::link_open_for(payload.target) {
+            LinkOpen::Navigate(target) => {
+                NavigationController::navigate_to_path(
+                    state,
+                    window,
+                    payload.pane_index,
+                    target,
+                    Some(String::new()),
+                );
+            }
+            LinkOpen::Report(error) => Self::notify_error(state, window, &error),
+            LinkOpen::ShellExecute => {
+                let Some(fs) = state
+                    .ui
+                    .pane_manager
+                    .panes
+                    .get(payload.pane_index)
+                    .map(|pane| pane.get_current_fs())
+                else {
+                    return;
+                };
+                if let Some(shell_fs) = fs.as_shell_actionable() {
+                    let _ = shell_fs.execute(&payload.lnk_path, Some(window.0 as isize));
+                }
+            }
+        }
+    }
+
+    /// 解決結果を行き先へ写す。UI 状態に触れない純関数なので単体で検証できる。
+    fn link_open_for(target: ShortcutTarget) -> LinkOpen {
+        match target {
             ShortcutTarget::Directory(target) => {
                 LinkOpen::Navigate(VirtualPath::from_physical(target))
             }
@@ -187,7 +219,7 @@ impl FileExecuteController {
                 LinkOpen::Report(AppError::ShortcutTargetNotFound(shown))
             }
             ShortcutTarget::File | ShortcutTarget::Unresolved => LinkOpen::ShellExecute,
-        })
+        }
     }
 
     fn notify_error(state: &mut WindowState, window: HWND, error: &AppError) {
@@ -293,17 +325,44 @@ mod tests {
         HWND(std::ptr::null_mut())
     }
 
-    /// `.lnk` を実行したときの解決結果を固定し、解決を求められたパスを記録する差し替え。
-    fn stub_resolver(
+    /// 解決結果を固定し、解決を求められたパスを記録する `ShortcutResolver` の差し替え。
+    struct StubShortcutResolver {
         target: ShortcutTarget,
-    ) -> (impl Fn(&Path) -> ShortcutTarget, Arc<Mutex<Vec<PathBuf>>>) {
+        asked: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl crate::domain::shortcut::ShortcutResolver for StubShortcutResolver {
+        fn resolve(&self, lnk_path: &Path) -> ShortcutTarget {
+            self.asked.lock().unwrap().push(lnk_path.to_path_buf());
+            self.target.clone()
+        }
+    }
+
+    /// `state` の解決バックエンドを差し替え、問い合わせ記録を覗く Arc を返す。
+    fn stub_resolver(state: &mut WindowState, target: ShortcutTarget) -> Arc<Mutex<Vec<PathBuf>>> {
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let recorder = asked.clone();
-        let resolver = move |path: &Path| {
-            recorder.lock().unwrap().push(path.to_path_buf());
-            target.clone()
-        };
-        (resolver, asked)
+        state.services.shortcut_resolver = Arc::new(StubShortcutResolver {
+            target,
+            asked: asked.clone(),
+        });
+        asked
+    }
+
+    /// 解決完了メッセージを組み立てる。`job_id` は投入時に UI が保持したものと一致させる。
+    fn resolved_payload(
+        state: &WindowState,
+        lnk: &Path,
+        target: ShortcutTarget,
+    ) -> crate::application::job_manager::ShortcutResolvedPayload {
+        crate::application::job_manager::ShortcutResolvedPayload {
+            job_id: state
+                .ui
+                .in_flight_shortcut
+                .expect("解決ジョブが投入済みのはず"),
+            pane_index: 0,
+            lnk_path: lnk.to_path_buf(),
+            target,
+        }
     }
 
     struct CapturingListNotifier {
@@ -330,6 +389,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+            Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
         ));
         rx
     }
@@ -486,26 +546,123 @@ mod tests {
         );
     }
 
-    /// フォルダーを指す `.lnk` は**シェルへ渡さず**、アクティブペインを参照先へ遷移させる
-    /// （#1054）。シェルに丸投げするとエクスプローラーが別プロセスで起動してしまう。
+    /// `.lnk` を開いたとき、解決は**その場で行わず**背景ジョブへ投げる（#1054）。
+    ///
+    /// 解決はネットワーク I/O を伴い、応答しない UNC 共有では戻らない。UI スレッドで
+    /// 走らせると「開く」を押した瞬間にウィンドウが固まる。投入した時点でシェル実行は
+    /// 保留され、結果待ちになる。
     #[test]
-    fn open_file_item_navigates_to_directory_shortcut_target() {
+    fn open_file_item_defers_shortcut_resolution_to_background() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let _requested_paths = attach_job_manager(&mut state);
+        let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let lnk = PathBuf::from("C:\\folder.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "folder.lnk", null_window());
+
+        assert!(
+            state.ui.in_flight_shortcut.is_some(),
+            "解決ジョブを投入して待ちに入るべき"
+        );
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "解決前にシェルへ渡すべきではない: {:?}",
+            pane_fs.get_calls()
+        );
+        // 解決はワーカースレッドで走るので、問い合わせが届くまで待つ。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while asked.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![lnk],
+            "背景ジョブが `.lnk` の解決を要求するべき"
+        );
+    }
+
+    /// `.lnk` 以外では解決を挟まず、その場でシェル実行する。無関係な拡張子で背景ジョブを
+    /// 起こさない。
+    #[test]
+    fn open_file_item_skips_shortcut_resolution_for_other_extensions() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let _requested_paths = attach_job_manager(&mut state);
+        let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let path = PathBuf::from("C:\\a.txt");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "a.txt", null_window());
+
+        assert!(
+            state.ui.in_flight_shortcut.is_none(),
+            "`.lnk` 以外では解決ジョブを投入しないべき"
+        );
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "`.lnk` 以外では解決を呼ばないべき: {:?}",
+            asked.lock().unwrap()
+        );
+        assert!(
+            pane_fs.get_calls().contains(&CallLog::Execute(path)),
+            "従来どおりその場でシェル実行されるべき: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// 拡張子の判定は大文字小文字を区別しない（`SHORTCUT.LNK` も対象）。
+    #[test]
+    fn open_file_item_resolves_shortcut_case_insensitively() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let lnk = PathBuf::from("C:\\SHORTCUT.LNK");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "SHORTCUT.LNK", null_window());
+
+        assert!(
+            state.ui.in_flight_shortcut.is_some(),
+            "大文字の `.LNK` も解決対象にするべき"
+        );
+    }
+
+    /// `JobManager` が無い（ヘッドレス）ときは投入できないので、従来経路へ落として
+    /// 無反応にしない。
+    #[test]
+    fn open_file_item_falls_back_to_shell_without_job_manager() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        assert!(state.services.job_manager.is_none());
+
+        let lnk = PathBuf::from("C:\\app.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+
+        assert!(
+            pane_fs.get_calls().contains(&CallLog::Execute(lnk)),
+            "投入できないなら `.lnk` をそのままシェルへ委ねるべき: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// フォルダー参照先の解決結果を受けたら、**シェルへ渡さず**アクティブペインを参照先へ
+    /// 遷移させる（#1054）。シェルに丸投げするとエクスプローラーが別プロセスで起動する。
+    #[test]
+    fn shortcut_resolved_navigates_to_directory_target() {
         let target = PathBuf::from("C:\\link_target");
         let pane_fs =
             Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\link_target"]).shell_actionable());
         let mut state = create_test_state_with_fs(pane_fs.clone());
         let requested_paths = attach_job_manager(&mut state);
-        let (resolver, _asked) = stub_resolver(ShortcutTarget::Directory(target.clone()));
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\folder.lnk");
-        FileExecuteController::open_file_item_with(
-            &mut state,
-            0,
-            &lnk,
-            "folder.lnk",
-            null_window(),
-            resolver,
-        );
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "folder.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::Directory(target.clone()));
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
 
         let requested = requested_paths
             .recv_timeout(Duration::from_secs(5))
@@ -525,23 +682,19 @@ mod tests {
         );
     }
 
-    /// ファイルを指す `.lnk` は従来どおりシェルへ委ねる。実行対象は解決後のパスではなく
-    /// **`.lnk` 自体**（引数・作業ディレクトリ・表示状態を効かせるため）。
+    /// ファイル参照先はシェルへ委ねる。実行対象は解決後のパスではなく **`.lnk` 自体**
+    /// （引数・作業ディレクトリ・表示状態を効かせるため）。
     #[test]
-    fn open_file_item_executes_shortcut_itself_for_file_target() {
+    fn shortcut_resolved_executes_shortcut_itself_for_file_target() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         let mut state = create_test_state_with_fs(pane_fs.clone());
-        let (resolver, _asked) = stub_resolver(ShortcutTarget::File);
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\app.lnk");
-        FileExecuteController::open_file_item_with(
-            &mut state,
-            0,
-            &lnk,
-            "app.lnk",
-            null_window(),
-            resolver,
-        );
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::File);
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::Execute(lnk)),
@@ -553,20 +706,22 @@ mod tests {
     /// 参照先を判定できない `.lnk`（シェル名前空間項目など）は従来経路へフォールバックする。
     /// 無反応にしてはいけない。
     #[test]
-    fn open_file_item_falls_back_when_shortcut_unresolved() {
+    fn shortcut_resolved_falls_back_when_unresolved() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         let mut state = create_test_state_with_fs(pane_fs.clone());
-        let (resolver, _asked) = stub_resolver(ShortcutTarget::Unresolved);
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         let lnk = PathBuf::from("C:\\control-panel.lnk");
-        FileExecuteController::open_file_item_with(
+        FileExecuteController::open_file_item(
             &mut state,
             0,
             &lnk,
             "control-panel.lnk",
             null_window(),
-            resolver,
         );
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::Unresolved);
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::Execute(lnk)),
@@ -578,11 +733,11 @@ mod tests {
     /// リンク切れの `.lnk` はシェルへ渡さない（渡すとシェルの修復ダイアログが出る）。
     /// 代わりに参照先パスつきで通知する。
     #[test]
-    fn open_file_item_reports_broken_shortcut_without_shell_execute() {
+    fn shortcut_resolved_reports_broken_without_shell_execute() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
-        let (resolver, _asked) =
-            stub_resolver(ShortcutTarget::Broken("C:\\gone\\target.txt".to_string()));
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
 
         // 参照先パスが文言へ差し込まれることを見るので i18n を実際に読み込む
         // （未初期化だとメッセージキーがそのまま返り、差し込みを検証できない）。
@@ -592,14 +747,13 @@ mod tests {
         });
 
         let lnk = PathBuf::from("C:\\broken.lnk");
-        FileExecuteController::open_file_item_with(
-            &mut state,
-            0,
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "broken.lnk", null_window());
+        let payload = resolved_payload(
+            &state,
             &lnk,
-            "broken.lnk",
-            null_window(),
-            resolver,
+            ShortcutTarget::Broken("C:\\gone\\target.txt".to_string()),
         );
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
 
         assert!(
             !pane_fs
@@ -618,6 +772,43 @@ mod tests {
         );
     }
 
+    /// 投入中の解決を上書きしたら、古い結果は捨てる（#1054）。
+    ///
+    /// 応答しない参照先を開いた後に別の `.lnk` を開くと、先の結果が後から届く。採用すると
+    /// ユーザーが最後に指示していない場所へ勝手に遷移してしまう。
+    #[test]
+    fn shortcut_resolved_discards_stale_result() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\stale"]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let first = PathBuf::from("C:\\slow.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &first, "slow.lnk", null_window());
+        let stale = resolved_payload(
+            &state,
+            &first,
+            ShortcutTarget::Directory(PathBuf::from("C:\\stale")),
+        );
+
+        // 2 本目の解決要求で in-flight が差し替わる（1 本目はキャンセル済み）。
+        let second = PathBuf::from("C:\\other.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &second, "other.lnk", null_window());
+
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), stale);
+
+        assert!(
+            requested_paths
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "古い解決結果で遷移してはいけない"
+        );
+        assert!(
+            state.ui.in_flight_shortcut.is_some(),
+            "新しい要求の待ちは残っているべき"
+        );
+    }
+
     /// リンク切れの通知はトースト（Recoverable）で、モーダルにはしない。
     #[test]
     fn broken_shortcut_error_is_recoverable() {
@@ -625,59 +816,6 @@ mod tests {
         assert_eq!(
             AppError::ShortcutTargetNotFound("C:\\x".into()).severity(),
             ErrorSeverity::Recoverable
-        );
-    }
-
-    /// `.lnk` 以外は解決を試みない。無関係な拡張子で COM 呼び出しを走らせない。
-    #[test]
-    fn open_file_item_skips_shortcut_resolution_for_other_extensions() {
-        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
-        let mut state = create_test_state_with_fs(pane_fs.clone());
-        let (resolver, asked) = stub_resolver(ShortcutTarget::Unresolved);
-
-        let path = PathBuf::from("C:\\a.txt");
-        FileExecuteController::open_file_item_with(
-            &mut state,
-            0,
-            &path,
-            "a.txt",
-            null_window(),
-            resolver,
-        );
-
-        assert!(
-            asked.lock().unwrap().is_empty(),
-            "`.lnk` 以外では解決を呼ばないべき: {:?}",
-            asked.lock().unwrap()
-        );
-        assert!(
-            pane_fs.get_calls().contains(&CallLog::Execute(path)),
-            "従来どおりシェル実行されるべき: {:?}",
-            pane_fs.get_calls()
-        );
-    }
-
-    /// 拡張子の判定は大文字小文字を区別しない（`SHORTCUT.LNK` も対象）。
-    #[test]
-    fn open_file_item_resolves_shortcut_case_insensitively() {
-        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
-        let mut state = create_test_state_with_fs(pane_fs);
-        let (resolver, asked) = stub_resolver(ShortcutTarget::Unresolved);
-
-        let lnk = PathBuf::from("C:\\SHORTCUT.LNK");
-        FileExecuteController::open_file_item_with(
-            &mut state,
-            0,
-            &lnk,
-            "SHORTCUT.LNK",
-            null_window(),
-            resolver,
-        );
-
-        assert_eq!(
-            *asked.lock().unwrap(),
-            vec![lnk],
-            "大文字の `.LNK` も解決対象にするべき"
         );
     }
 }

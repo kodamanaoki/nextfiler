@@ -7,6 +7,7 @@
 //! の URL 形パスは不可）。
 
 use crate::domain::error::AppError;
+use crate::domain::shortcut::{ShortcutResolver, ShortcutTarget};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -46,35 +47,28 @@ pub fn create_shortcut(target: &Path, lnk_path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-/// `.lnk` の参照先を解決した結果（#1054）。
-///
-/// 「開く」の分岐は呼び出し側（`FileExecuteController`）が行う。ここは Win32 の読み取りだけを
-/// 担い、`Unresolved`（＝判定できないので従来どおりシェルへ委ねるべき）と `Broken`（＝参照先は
-/// 判るが実体が無い）を明確に分ける。両者を混ぜるとリンク切れをシェルへ渡してしまい、抑止したい
-/// 修復ダイアログが出る。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShortcutTarget {
-    /// 参照先がディレクトリ。ファイラーとしてはペイン内で遷移する対象。
-    Directory(PathBuf),
-    /// 参照先がファイル。`.lnk` は引数・作業ディレクトリ・表示状態を保持しているため、
-    /// 解決後のパスではなく **`.lnk` 自体**をシェルで実行するのが正しい（＝パスは返さない）。
-    File,
-    /// 参照先パスは読めたが実体が存在しない（リンク切れ）。`0` は表示用の参照先パス。
-    Broken(String),
-    /// `.lnk` として読めない、またはシェル名前空間項目を指していてパスが得られない。
-    /// 呼び出し側は従来経路（`.lnk` をそのままシェルへ委譲）へフォールバックする。
-    Unresolved,
-}
-
 /// `IShellLinkW::Resolve` に渡すタイムアウト（ミリ秒）。
 ///
 /// `SLR_NO_UI` は上位 16bit をタイムアウトとして解釈し、0 なら既定の 3000ms になる。解決は
-/// UI スレッドから同期で呼ぶため、リンク切れのたびに 3 秒固まるのを避けて短縮する。
+/// 背景ジョブで走るので UI は止まらないが、応答しない参照先で待ち続けても得るものは無いため
+/// 短めに切る。
 const RESOLVE_TIMEOUT_MS: u32 = 1000;
 
 /// `GetPath` 用バッファ長。`.lnk` が保持する参照先は実質 `MAX_PATH` 止まりだが、
 /// 長い UNC パスに備えて広めに取る（`GetPath` は `cch` を超えて書かない）。
 const PATH_BUF_LEN: usize = 1024;
+
+/// `IShellLinkW` による [`ShortcutResolver`] の実装（#1054）。
+///
+/// 参照先の実体確認（`std::fs::metadata`）を含むため、応答しないネットワーク共有では長時間
+/// ブロックしうる。UI スレッドではなく背景ジョブから呼ぶこと。
+pub struct NativeShortcutResolver;
+
+impl ShortcutResolver for NativeShortcutResolver {
+    fn resolve(&self, lnk_path: &Path) -> ShortcutTarget {
+        resolve_shortcut(lnk_path)
+    }
+}
 
 /// `lnk_path` が指す `.lnk` の参照先を解決する（#1054）。
 ///

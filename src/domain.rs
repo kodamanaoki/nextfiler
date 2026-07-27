@@ -18,6 +18,7 @@ pub mod office_uri;
 pub mod onedrive_models;
 pub mod search_backend;
 pub mod sharepoint_models;
+pub mod shortcut;
 pub mod virtual_path;
 pub mod watcher;
 

@@ -583,6 +583,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+            Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
         );
         state.services.job_manager = Some(jm);
 
@@ -657,6 +658,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+            Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
         );
         state.services.job_manager = Some(jm);
     }

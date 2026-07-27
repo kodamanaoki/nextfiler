@@ -58,6 +58,9 @@ impl WindowState {
         role_resolved_notifier: Arc<dyn crate::application::job_manager::RoleResolvedNotifier>,
         sort_done_notifier: Arc<dyn crate::application::job_manager::SortDoneNotifier>,
         preview_ready_notifier: Arc<dyn crate::application::job_manager::PreviewReadyNotifier>,
+        shortcut_resolved_notifier: Arc<
+            dyn crate::application::job_manager::ShortcutResolvedNotifier,
+        >,
         auth_services: Arc<AuthServices>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
@@ -267,6 +270,7 @@ impl WindowState {
             undo: Default::default(),
             active_shell_menu: None,
             clipboard: Default::default(),
+            in_flight_shortcut: None,
         };
 
         let services = WindowServices {
@@ -287,11 +291,13 @@ impl WindowState {
             role_resolved_notifier,
             sort_done_notifier,
             preview_ready_notifier,
+            shortcut_resolved_notifier,
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),
+            shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             archive_factory: factory,
             archive_providers: providers,
             dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),

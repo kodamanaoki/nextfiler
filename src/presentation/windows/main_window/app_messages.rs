@@ -4,7 +4,7 @@ use crate::domain::error::AppError;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
-    DirWatcherController, DirectoryListingController, NavigationController,
+    DirWatcherController, DirectoryListingController, FileExecuteController, NavigationController,
     PaneLifecycleController, RolesController, StatusUiController,
 };
 use crate::presentation::windows::window_state::{
@@ -280,6 +280,15 @@ pub unsafe fn handle(
             AppMessage::PreviewReady(payload) => {
                 if !state_ptr.is_null() {
                     PreviewController::handle_preview_ready(unsafe { &mut *state_ptr }, payload);
+                }
+            }
+            AppMessage::ShortcutResolved(payload) => {
+                if !state_ptr.is_null() {
+                    FileExecuteController::handle_shortcut_resolved(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        payload,
+                    );
                 }
             }
             AppMessage::TreeExpandComplete(completion) => {

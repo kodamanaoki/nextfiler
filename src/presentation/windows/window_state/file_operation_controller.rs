@@ -446,9 +446,13 @@ mod tests {
             preview_ready_notifier: Arc::new(
                 crate::application::job_manager::NoopPreviewReadyNotifier,
             ),
+            shortcut_resolved_notifier: Arc::new(
+                crate::application::job_manager::NoopShortcutResolvedNotifier,
+            ),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),
+            shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             archive_factory: Box::new(
@@ -499,6 +503,7 @@ mod tests {
             undo: Default::default(),
             active_shell_menu: None,
             clipboard: Default::default(),
+            in_flight_shortcut: None,
         };
 
         (WindowState { ui, services }, dialog_service, file_system)
