@@ -108,6 +108,23 @@ impl ItemListView {
         pt.y >= 0 && pt.y < header_h && pt.x >= 0 && pt.x < state.layouter.total_columns_width()
     }
 
+    /// スクリーン座標の下にある行の表示 index（#884）。行が無い余白なら `None`。
+    ///
+    /// コンテキストメニューを「項目に対するもの」と「フォルダーに対するもの（新規作成・貼り付け）」の
+    /// どちらで出すかの判定に使う。選択・フォーカスでは代用できない——余白を右クリックしても
+    /// フォーカス行は動かないため（Explorer は余白なら常にフォルダー向けメニューを出す）。
+    pub fn index_at_point(&self, screen_x: i32, screen_y: i32) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        if unsafe { ScreenToClient(self.handle, &mut pt) }.0 == 0 {
+            return None;
+        }
+        state.layouter.hit_test(pt.x, pt.y)
+    }
+
     /// 列ヘッダーのラベルだけを現在のロケールで作り直して再描画する。
     ///
     /// ネイティブ ListView の `update_column_headers(theme)` 相当（ロケール切替時）。列幅・列構成は

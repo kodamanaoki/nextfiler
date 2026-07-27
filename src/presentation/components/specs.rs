@@ -135,6 +135,14 @@ pub trait ListViewOperation {
     fn point_in_header(&self, _screen_x: i32, _screen_y: i32) -> bool {
         false
     }
+    /// スクリーン座標の下にある行の表示 index（#884）。行の無い余白なら `None`。
+    ///
+    /// コンテキストメニューを「項目向け」と「フォルダー向け（新規作成・貼り付け）」のどちらで
+    /// 出すかの判定に使う。フォーカス行では代用できない——余白を右クリックしてもフォーカスは
+    /// 動かないので、常に項目向けメニューになってしまう。未対応ビューは `None`（＝余白扱い）。
+    fn index_at_point(&self, _screen_x: i32, _screen_y: i32) -> Option<usize> {
+        None
+    }
     fn get_selected_item_index(&self) -> Option<i32>;
     fn get_selected_item_indices(&self) -> Vec<i32>;
     fn get_focused_item_index(&self) -> Option<i32>;

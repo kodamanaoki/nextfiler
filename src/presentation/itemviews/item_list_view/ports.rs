@@ -77,6 +77,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn point_in_header(&self, screen_x: i32, screen_y: i32) -> bool {
         self.point_in_header(screen_x, screen_y)
     }
+    fn index_at_point(&self, screen_x: i32, screen_y: i32) -> Option<usize> {
+        self.index_at_point(screen_x, screen_y)
+    }
     fn get_selected_item_index(&self) -> Option<i32> {
         self.selected_index().map(|i| i as i32)
     }

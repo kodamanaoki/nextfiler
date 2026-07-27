@@ -310,6 +310,170 @@ impl FileOperationController {
         });
     }
 
+    /// シェルの「新規作成」テンプレートからカレントフォルダーへファイルを作る（#884）。
+    ///
+    /// `menu_index` は [`shell_new::templates`](crate::infrastructure::shell_new::templates) に
+    /// おける位置（サブメニューは同じ並びの先頭 n 件を載せるので、メニュー上の位置と一致する）。
+    /// 生成名は Explorer 準拠で、衝突時は `(2)`, `(3)` … と送る（[`Self::unique_template_name`]）。
+    ///
+    /// テンプレートの実体はローカルのファイルシステムへ直接書くため、カレントがローカルの物理
+    /// フォルダーでなければ作れない。非ローカルではメニューにテンプレートを並べないが、メニューを
+    /// 開いたあとにペインが変わることもあるのでここでも判定する（`.lnk` 作成 #882 と同じ扱い）。
+    pub fn handle_create_from_template(state: &mut WindowState, menu_index: usize) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let Some(template) = crate::infrastructure::shell_new::templates()
+            .get(menu_index)
+            .cloned()
+        else {
+            return;
+        };
+        if !Self::local_physical_dest_ok(state, active_idx) {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!("toast-new-local-only")));
+            }
+            return;
+        }
+
+        let pane = &state.ui.pane_manager.panes[active_idx];
+        let active_fs = pane.get_current_fs();
+        let current_path = pane.get_current_path().fs_boundary_path();
+        // 一意名を投入前に確定させる（生成パスを決定的にして Undo が対象を特定できるようにする。
+        // #541 の `handle_create_file` と同じ規約）。
+        let name = {
+            let fs = active_fs.clone();
+            let parent = current_path.clone();
+            Self::unique_template_name(&template, move |n| {
+                FileOperationLogic::name_exists(fs.as_ref(), &parent, n)
+            })
+        };
+        let created = current_path.join(&name);
+        let record = Self::template_create_record(
+            active_fs.clone(),
+            &current_path,
+            &created,
+            &name,
+            &template,
+        );
+        Self::with_job_manager_recorded(state, Some(record), |jm| {
+            jm.request_create_from_template(template, created)
+        });
+        // 一覧に現れ次第その場編集へ入る（#899 経由）。Explorer の「新規作成」と同じ操作感で、
+        // 生成直後に名前を打ち換えられる。
+        state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .pending_create_rename = Some(name);
+    }
+
+    /// テンプレート作成（#884）の Undo/Redo レコードを組み立てる。
+    ///
+    /// **`CreateKind::File` にしてはいけない**。あちらの Redo は空ファイルの作成なので、
+    /// `.zip`（`Data`）や Office のひな形（`FileName`）が Undo → Redo で 0 バイトに化ける
+    /// （PR #1067 レビュー P1）。テンプレートは値なのでそのまま記録に持てる。
+    fn template_create_record(
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        parent: &std::path::Path,
+        created: &std::path::Path,
+        name: &str,
+        template: &crate::domain::shell_new::ShellNewTemplate,
+    ) -> OperationRecord {
+        OperationRecord::Create {
+            fs,
+            created: created.to_path_buf(),
+            name: name.to_string(),
+            kind: CreateKind::FromTemplate {
+                parent: parent.to_path_buf(),
+                template: template.clone(),
+            },
+        }
+    }
+
+    /// テンプレートから作るファイルの一意名を決める（#884）。
+    ///
+    /// 基底名はレジストリの `ShellNew\ItemName`（`.zip` の「新しい圧縮された (ZIP) フォルダー」等）を
+    /// 優先し、無ければ種別名から「新しい&lt;種別名&gt;」を i18n で組み立てる。連番の付け方は
+    /// [`Self::unique_name_with_stem`]。
+    fn unique_template_name<F>(
+        template: &crate::domain::shell_new::ShellNewTemplate,
+        exists: F,
+    ) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
+        let stem = template.item_name.clone().unwrap_or_else(|| {
+            crate::fl!("shellnew-item-name", kind = template.display_name.clone())
+        });
+        Self::unique_name_with_stem(&stem, &template.extension, exists)
+    }
+
+    /// `<stem><ext>` を基底に、衝突していれば Explorer と同じく「…… (2)」「…… (3)」と
+    /// **拡張子の手前**へ連番を入れる（末尾に付けると拡張子が変わって関連付けが外れる）。
+    ///
+    /// i18n に触れない純関数として切り出してある（[`Self::unique_template_name`] は基底名の
+    /// 決め方だけを持つ）。連番規則のテストがグローバルな翻訳ローダーの初期化順に左右されない
+    /// ようにするため——`fl!` はローダー未初期化だとキー文字列を返し、単体実行だけ落ちる。
+    fn unique_name_with_stem<F>(stem: &str, ext: &str, exists: F) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut name = format!("{stem}{ext}");
+        let mut counter = 2;
+        while exists(&name) {
+            name = format!("{stem} ({counter}){ext}");
+            counter += 1;
+        }
+        name
+    }
+
+    /// 一覧が更新されたとき、新規作成物（#884）が現れていればその場編集を開始する。
+    ///
+    /// 呼ぶのは列挙完了処理（`handle_list_dir_complete`）の**末尾**だけ。一覧が動く経路は他にも
+    /// あるが、そのどれで始めても直後に踏み潰されて編集が消える——実機で確認した:
+    ///
+    /// - ファイル監視の差分（`apply_fs_events`）は最も早く行を挿すが、続く作成ジョブ完了後の
+    ///   再列挙が `set_model` でモデルごと作り直す。
+    /// - その再列挙の反映直後（`apply_items_to_pane`）も早すぎる。列挙中に保留されていた監視
+    ///   イベントが直後に `apply_fs_events` で適用され、差分がモデルを触って編集を畳む。
+    ///
+    /// 再列挙は作成ジョブの完了時（`refresh_ui_after_op`）に必ず走る。行がまだ無ければ保留値は
+    /// 消費せず、次の再列挙に持ち越す（作成の完了と一覧更新の順序は保証されないため）。
+    pub(in crate::presentation::windows::window_state) fn try_begin_pending_create_rename(
+        state: &mut WindowState,
+        pane_index: usize,
+    ) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab();
+        let Some(name) = tab.pending_create_rename.clone() else {
+            return;
+        };
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+        let mut found: Option<i32> = None;
+        lv.for_each_item(&mut |index, _stable_id, item| {
+            if found.is_none() && item.name == name {
+                found = Some(index as i32);
+            }
+        });
+        let Some(index) = found else {
+            return;
+        };
+        lv.set_selected_item(index);
+        lv.ensure_visible(index);
+        let started = Self::start_inline_rename_at(lv.as_ref(), index as usize);
+        // 行は見つかったので、開始できてもできなくても保留は使い切る。残すと次の再列挙で
+        // 何度も編集が始まってしまう。
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            pane.active_tab_mut().pending_create_rename = None;
+        }
+        if started != InlineRenameStart::Started {
+            log::debug!("新規作成物 {name} のその場編集を開始できなかった（選択のみ）");
+        }
+    }
+
     pub fn handle_delete_path(state: &mut WindowState, path: PathBuf, window: HWND) {
         let name = path
             .file_name()
@@ -1044,7 +1208,8 @@ impl FileOperationController {
         items
     }
 
-    /// `pane_index` のカレントがショートカット（`.lnk`）の生成先になれるか（#882）。
+    /// `pane_index` のカレントが「ローカル実体フォルダーへの書き込み」の宛先になれるか
+    /// （#882 のショートカット生成、#884 のテンプレート作成）。
     ///
     /// `VirtualPath::Physical` だけでは足りない。疑似ルート（`drives://` / `pinned://` /
     /// `onedrive-root://` 等）も `Physical` で表されるため、**FS がローカル実体 FS そのものか**
@@ -1052,7 +1217,7 @@ impl FileOperationController {
     ///
     /// コマンドの有効条件（`CommandContext::local_dest`）・コンテキストメニューへの掲載・実行時の
     /// 最終判定がこの 1 か所を共有する。分かれていると「メニューには出るが押すと警告」がずれて出る。
-    pub(crate) fn shortcut_dest_ok(state: &WindowState, pane_index: usize) -> bool {
+    pub(crate) fn local_physical_dest_ok(state: &WindowState, pane_index: usize) -> bool {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
         };
@@ -1082,7 +1247,7 @@ impl FileOperationController {
 
         // 対象が非ローカル（クラウド／アーカイブ／疑似 FS）なら `plan_shortcuts` が空を返す。
         // 宛先不可と合わせて、同じ「ローカル限定」の警告で返す。
-        let items = if Self::shortcut_dest_ok(state, active_idx) {
+        let items = if Self::local_physical_dest_ok(state, active_idx) {
             let targets = Self::get_selected_items(state);
             Self::plan_shortcuts(dest_fs.as_ref(), &dest_dir, &targets)
         } else {
@@ -2461,6 +2626,188 @@ mod tests {
         );
     }
 
+    /// テンプレートから作るファイル名の連番規則（#884）。連番は**拡張子の手前**へ入れること。
+    ///
+    /// 末尾に付けると `新しいテキスト ドキュメント.txt (2)` になり、拡張子が変わって関連付けが
+    /// 外れる（Explorer は `... (2).txt`）。i18n には触れない純関数を直接検証する——`fl!` は
+    /// 翻訳ローダー未初期化だとキー文字列を返すため、基底名込みで検証するとテストの単体実行が
+    /// 他テストによるローダー初期化の有無で揺れる（PR #1067 レビュー P2）。
+    #[test]
+    fn unique_name_with_stem_inserts_counter_before_extension() {
+        let stem = "新しいテキスト ドキュメント";
+        let base = FileOperationController::unique_name_with_stem(stem, ".txt", |_| false);
+        assert_eq!(base, "新しいテキスト ドキュメント.txt");
+
+        // 基底と (2) が既存なら (3) まで送る。
+        let taken = [base.clone(), format!("{stem} (2).txt")];
+        let next = FileOperationController::unique_name_with_stem(stem, ".txt", |n| {
+            taken.iter().any(|t| t == n)
+        });
+        assert_eq!(next, "新しいテキスト ドキュメント (3).txt");
+    }
+
+    /// 拡張子の無い基底名でも壊れないこと（`ShellNew` は拡張子キー配下にしか無いので実際には
+    /// 起きないが、命名規則が拡張子の有無に依存していないことを示す）。
+    #[test]
+    fn unique_name_with_stem_handles_dotless_extension() {
+        let first = FileOperationController::unique_name_with_stem("Thing", "", |_| false);
+        assert_eq!(first, "Thing");
+        let second =
+            FileOperationController::unique_name_with_stem("Thing", "", |n| n == first.as_str());
+        assert_eq!(second, "Thing (2)");
+    }
+
+    /// 基底名は `ShellNew\ItemName` を優先すること（#884）。i18n の「新しい〜」は
+    /// `ItemName` が無いときのフォールバック。
+    #[test]
+    fn unique_template_name_prefers_registry_item_name() {
+        use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
+
+        let template = ShellNewTemplate {
+            extension: ".zip".to_string(),
+            display_name: "圧縮 (zip 形式) フォルダー".to_string(),
+            item_name: Some("新しい圧縮された (ZIP) フォルダー".to_string()),
+            content: ShellNewContent::Data(vec![]),
+        };
+        assert_eq!(
+            FileOperationController::unique_template_name(&template, |_| false),
+            "新しい圧縮された (ZIP) フォルダー.zip",
+            "メニュー表示名（display_name）ではなく ItemName を使う"
+        );
+    }
+
+    /// テンプレート作成の履歴は中身を保持すること（#884、PR #1067 レビュー P1）。
+    ///
+    /// `CreateKind::File` で記録すると Redo が `request_create_file`（空ファイル作成）へ落ち、
+    /// `.zip` や Office のひな形が Undo → Redo で 0 バイトに化ける。`submit_forward` 側の
+    /// 取り違えは列挙が網羅的なのでコンパイルが防ぐが、**どちらの種別で記録するか**は防げない。
+    #[test]
+    fn template_create_record_keeps_template_for_redo() {
+        use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
+        use crate::presentation::windows::window_state::undo_controller::CreateKind;
+        use crate::tests::mocks::MockFileSystem;
+
+        let template = ShellNewTemplate {
+            extension: ".zip".to_string(),
+            display_name: "圧縮 (zip 形式) フォルダー".to_string(),
+            item_name: Some("新しい圧縮された (ZIP) フォルダー".to_string()),
+            content: ShellNewContent::Data(vec![0x50, 0x4B, 0x05, 0x06]),
+        };
+        let record = FileOperationController::template_create_record(
+            std::sync::Arc::new(MockFileSystem::new(vec![])),
+            std::path::Path::new("C:\\dir"),
+            std::path::Path::new("C:\\dir\\new.zip"),
+            "new.zip",
+            &template,
+        );
+
+        let OperationRecord::Create { kind, .. } = record else {
+            panic!("Create レコードで記録すること");
+        };
+        match kind {
+            CreateKind::FromTemplate {
+                parent,
+                template: kept,
+            } => {
+                assert_eq!(parent, PathBuf::from("C:\\dir"));
+                assert_eq!(
+                    kept.content,
+                    ShellNewContent::Data(vec![0x50, 0x4B, 0x05, 0x06]),
+                    "Redo が同じ中身を書き戻せるようテンプレートごと持つ"
+                );
+            }
+            _ => panic!("FromTemplate で記録すること（Redo が空ファイルになる）"),
+        }
+    }
+
+    /// 新規作成物が一覧に現れたら、その行を選んでその場編集を始める（#884）。
+    #[test]
+    fn pending_create_rename_starts_inline_edit_when_row_appears() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockListView;
+
+        let mut state = create_test_state();
+        let lv = MockListView::new();
+        let started = lv.inline_rename_at.clone();
+        for (i, name) in ["..", "a.txt", "新しいテキスト ドキュメント.txt"]
+            .iter()
+            .enumerate()
+        {
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!("C:\\{name}")),
+                if i == 0 {
+                    FileType::ParentDir
+                } else {
+                    FileType::File
+                },
+                0,
+                None,
+                0,
+            ));
+        }
+        *lv.item_count.lock().unwrap() = 3;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_create_rename = Some("新しいテキスト ドキュメント.txt".to_string());
+
+        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+
+        assert_eq!(
+            *started.lock().unwrap(),
+            Some(2),
+            "作成物の行で編集が始まる"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_create_rename,
+            None,
+            "保留は使い切る（次の再列挙で再び編集が始まらないように）"
+        );
+    }
+
+    /// 作成物がまだ一覧に無いうちは保留を消費しない（#884）。
+    ///
+    /// 作成ジョブの完了と一覧更新の順序は保証されない。ここで消費すると、監視差分が行を挿す前に
+    /// 走った再列挙で保留が消え、編集が始まらないまま終わる。
+    #[test]
+    fn pending_create_rename_survives_until_the_row_shows_up() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockListView;
+
+        let mut state = create_test_state();
+        let lv = MockListView::new();
+        let started = lv.inline_rename_at.clone();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "a.txt".to_string(),
+            PathBuf::from("C:\\a.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        ));
+        *lv.item_count.lock().unwrap() = 1;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_create_rename = Some("新しいテキスト ドキュメント.txt".to_string());
+
+        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+
+        assert_eq!(*started.lock().unwrap(), None, "編集は始まらない");
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_create_rename
+                .is_some(),
+            "保留は残る"
+        );
+    }
+
     /// 生成先の可否判定（#882）。疑似ルートを実体フォルダーと取り違えないこと。
     ///
     /// `drives://` は `VirtualPath::Physical("drives://")` として表されるため、パス種別だけを見ると
@@ -2476,7 +2823,7 @@ mod tests {
         let fs = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test"]));
         let mut state = create_test_state_with_fs(fs);
         assert!(
-            FileOperationController::shortcut_dest_ok(&state, 0),
+            FileOperationController::local_physical_dest_ok(&state, 0),
             "ローカルの実体フォルダー（C:\\）は生成先になれる"
         );
 
@@ -2488,7 +2835,7 @@ mod tests {
             "前提: 疑似ルートも Physical で表される"
         );
         assert!(
-            !FileOperationController::shortcut_dest_ok(&state, 0),
+            !FileOperationController::local_physical_dest_ok(&state, 0),
             "疑似 FS のロケーションは生成先にできない"
         );
     }

@@ -279,6 +279,24 @@ impl FileJob for CreateFileJob {
     }
 }
 
+/// シェルの「新規作成」テンプレートからファイルを生成するジョブ（#884）。ローカル物理パス専用
+/// （テンプレートの実体書き込みは `infrastructure::shell_new` が `std::fs` で行う）。`dest` は
+/// 呼び出し側で一意化済みのフルパス。
+pub struct CreateFromTemplateJob {
+    pub template: crate::domain::shell_new::ShellNewTemplate,
+    pub dest: PathBuf,
+}
+
+impl FileJob for CreateFromTemplateJob {
+    fn op_type(&self) -> usize {
+        file_op::CREATE_FROM_TEMPLATE
+    }
+
+    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+        crate::infrastructure::shell_new::create_from_template(&self.template, &self.dest)
+    }
+}
+
 /// ショートカット（`.lnk`）を生成するジョブ（#590）。`items` は `(リンク先, 生成する .lnk のフルパス)`。
 /// ローカル物理パス専用。COM はワーカースレッドの `ComGuard` で初期化済み。
 pub struct CreateShortcutsJob {

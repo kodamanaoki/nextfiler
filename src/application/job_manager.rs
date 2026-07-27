@@ -16,10 +16,10 @@ use crate::infrastructure::com_scope::ComScope;
 mod jobs;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
-    CreateFileJob, CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext,
-    JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob,
-    ShortcutResolveJob, SortJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
-    TreeExpansionProducer, UpdateTimestampsJob,
+    CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob,
+    FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
+    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, SortJob, SyncApplyJob, SyncScanJob,
+    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -68,6 +68,8 @@ pub mod file_op {
     pub const SYNC_APPLY: usize = 23;
     // ショートカット（.lnk）の参照先解決ジョブ（#1054。Concurrent レーン）。
     pub const RESOLVE_SHORTCUT: usize = 24;
+    // シェルの「新規作成」テンプレートからのファイル生成ジョブ（#884）。
+    pub const CREATE_FROM_TEMPLATE: usize = 25;
 }
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -549,6 +551,16 @@ impl JobManager {
             name,
             fs,
         })))
+    }
+
+    /// シェルの「新規作成」テンプレートからファイルを作るジョブを投入する（#884）。生成パスは
+    /// 呼び出し側で一意化済み（`request_create_file` と同じく Undo 対象を決定的にするため）。
+    pub fn request_create_from_template(
+        &self,
+        template: crate::domain::shell_new::ShellNewTemplate,
+        dest: PathBuf,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(CreateFromTemplateJob { template, dest })))
     }
 
     /// ショートカット（`.lnk`）作成ジョブを投入する（#590）。`items` は `(リンク先, .lnk フルパス)`。

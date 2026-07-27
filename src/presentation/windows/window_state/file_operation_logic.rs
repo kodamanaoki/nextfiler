@@ -9,6 +9,7 @@ impl FileOperationLogic {
         match op_type {
             op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
             op::CREATE_FILE => crate::fl!("op-create-file"),
+            op::CREATE_FROM_TEMPLATE => crate::fl!("op-create-from-template"),
             op::RENAME => crate::fl!("toolbar-rename"),
             op::BATCH_RENAME => crate::fl!("batch-rename-title"),
             op::CHANGE_ATTRIBUTES => crate::fl!("op-change-attributes"),

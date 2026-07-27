@@ -24,6 +24,13 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        // 「新規作成」テンプレート（#884）。id は固定ではなくテンプレート一覧の並び順に振った
+        // 動的帯なので、index へ戻して同じ一覧を引く（メニューはその一覧の先頭 n 件を載せる）。
+        if let Some(index) = menu::shellnew_cmd_index(id_val) {
+            FileOperationController::handle_create_from_template(state, index);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_EDIT_COPY {
             FileOperationController::handle_transfer_paths(state, window, false);
             return Some(LRESULT(0));
