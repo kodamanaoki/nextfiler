@@ -283,7 +283,7 @@ impl FileJob for CreateFileJob {
 /// （テンプレートの実体書き込みは `infrastructure::shell_new` が `std::fs` で行う）。`dest` は
 /// 呼び出し側で一意化済みのフルパス。
 pub struct CreateFromTemplateJob {
-    pub template: crate::infrastructure::shell_new::ShellNewTemplate,
+    pub template: crate::domain::shell_new::ShellNewTemplate,
     pub dest: PathBuf,
 }
 

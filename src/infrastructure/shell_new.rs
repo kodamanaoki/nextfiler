@@ -30,33 +30,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-/// テンプレートが生成するファイルの中身。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShellNewContent {
-    /// 0 バイトのファイル（`NullFile`）。
-    NullFile,
-    /// ひな形ファイルをコピーする（`FileName`）。パスは解決・環境変数展開済み。
-    FileName(PathBuf),
-    /// バイト列をそのまま書き出す（`Data`）。
-    Data(Vec<u8>),
-}
-
-/// 「新規作成」サブメニューへ並べる 1 テンプレート。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShellNewTemplate {
-    /// 先頭ドット付きの拡張子（`".txt"`）。
-    pub extension: String,
-    /// メニューに出す種別名（`"Microsoft Word 文書"`）。レジストリ側が既にローカライズ済み。
-    pub display_name: String,
-    /// レジストリが指定する生成物の既定名（`ShellNew\ItemName`。拡張子は含まない）。
-    ///
-    /// **メニューの文言とは別物**。`.zip` はメニューが「圧縮フォルダー」なのに対しこちらは
-    /// 「新しい圧縮された (ZIP) フォルダー」で、Explorer が実際に作るファイル名はこちら。
-    /// 指定が無ければ呼び出し側が [`display_name`](Self::display_name) から組み立てる。
-    pub item_name: Option<String>,
-    /// 生成する中身。
-    pub content: ShellNewContent,
-}
+use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
 
 /// 登録済みテンプレートの一覧（表示名の昇順）。初回呼び出しでレジストリを走査し、以降は
 /// キャッシュを返す。

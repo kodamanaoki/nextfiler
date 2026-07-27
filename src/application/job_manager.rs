@@ -555,7 +555,7 @@ impl JobManager {
     /// 呼び出し側で一意化済み（`request_create_file` と同じく Undo 対象を決定的にするため）。
     pub fn request_create_from_template(
         &self,
-        template: crate::infrastructure::shell_new::ShellNewTemplate,
+        template: crate::domain::shell_new::ShellNewTemplate,
         dest: PathBuf,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(CreateFromTemplateJob { template, dest })))

@@ -317,8 +317,8 @@ impl FileOperationController {
     /// 生成名は Explorer 準拠で、衝突時は `(2)`, `(3)` … と送る（[`Self::unique_template_name`]）。
     ///
     /// テンプレートの実体はローカルのファイルシステムへ直接書くため、カレントがローカルの物理
-    /// フォルダーでなければ作れない。メニューには載せていないが、開いたあとにペインが変わる
-    /// こともあるのでここでも判定する（`.lnk` 作成 #882 と同じ扱い）。
+    /// フォルダーでなければ作れない。非ローカルではメニューにテンプレートを並べないが、メニューを
+    /// 開いたあとにペインが変わることもあるのでここでも判定する（`.lnk` 作成 #882 と同じ扱い）。
     pub fn handle_create_from_template(state: &mut WindowState, menu_index: usize) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -374,7 +374,7 @@ impl FileOperationController {
     /// 同じく「…… (2)」と**拡張子の手前**へ連番を入れる（末尾に付けると拡張子が変わって
     /// 関連付けが外れる）。
     fn unique_template_name<F>(
-        template: &crate::infrastructure::shell_new::ShellNewTemplate,
+        template: &crate::domain::shell_new::ShellNewTemplate,
         exists: F,
     ) -> String
     where
@@ -395,9 +395,13 @@ impl FileOperationController {
 
     /// 一覧が更新されたとき、新規作成物（#884）が現れていればその場編集を開始する。
     ///
-    /// 呼ぶのは**フル再列挙の反映後**（`apply_items_to_pane`）だけ。ファイル監視の差分
-    /// （`apply_fs_events`）はより早く行を挿すが、そこで始めた編集は作成ジョブ完了後の再列挙
-    /// （`set_model` が選択とスクロールを作り直す）に踏み潰されて消える——実機で確認した。
+    /// 呼ぶのは列挙完了処理（`handle_list_dir_complete`）の**末尾**だけ。一覧が動く経路は他にも
+    /// あるが、そのどれで始めても直後に踏み潰されて編集が消える——実機で確認した:
+    ///
+    /// - ファイル監視の差分（`apply_fs_events`）は最も早く行を挿すが、続く作成ジョブ完了後の
+    ///   再列挙が `set_model` でモデルごと作り直す。
+    /// - その再列挙の反映直後（`apply_items_to_pane`）も早すぎる。列挙中に保留されていた監視
+    ///   イベントが直後に `apply_fs_events` で適用され、差分がモデルを触って編集を畳む。
     ///
     /// 再列挙は作成ジョブの完了時（`refresh_ui_after_op`）に必ず走る。行がまだ無ければ保留値は
     /// 消費せず、次の再列挙に持ち越す（作成の完了と一覧更新の順序は保証されないため）。
@@ -2595,7 +2599,7 @@ mod tests {
     /// 外れる（Explorer は `... (2).txt`）。
     #[test]
     fn unique_template_name_inserts_counter_before_extension() {
-        use crate::infrastructure::shell_new::{ShellNewContent, ShellNewTemplate};
+        use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
 
         let template = ShellNewTemplate {
             extension: ".txt".to_string(),
@@ -2623,7 +2627,7 @@ mod tests {
     /// 実際には起きないが、命名規則が拡張子の有無に依存していないことを示す）。
     #[test]
     fn unique_template_name_handles_dotless_extension() {
-        use crate::infrastructure::shell_new::{ShellNewContent, ShellNewTemplate};
+        use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
 
         let template = ShellNewTemplate {
             extension: String::new(),
