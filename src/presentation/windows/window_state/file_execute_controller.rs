@@ -144,6 +144,15 @@ impl FileExecuteController {
         if !is_lnk {
             return false;
         }
+        let Some(view_id) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| pane.active_tab().view_id)
+        else {
+            return false;
+        };
         let Some(jm) = state.services.job_manager.as_ref() else {
             return false;
         };
@@ -152,6 +161,7 @@ impl FileExecuteController {
         }
         let job_id = jm.request_resolve_shortcut(
             pane_index,
+            view_id,
             path.to_path_buf(),
             state.services.shortcut_resolver.clone(),
         );
@@ -170,7 +180,13 @@ impl FileExecuteController {
     /// ディレクトリ・表示状態を保持しており、それらを効かせるには解決後のパスではなく
     /// ショートカット自体を実行する必要がある。
     ///
-    /// 投入時に保持した `JobId` と一致しない結果は捨てる（キャンセル済みの古い解決）。
+    /// 陳腐化した結果は捨てる。判定は 2 段:
+    ///
+    /// 1. 投入時に保持した `JobId` と一致すること（一致しなければ**より新しい**要求が走って
+    ///    いるので、その待ちを壊さないよう何も触らずに戻る）。
+    /// 2. 投入元のタブが今もそのペインの active tab であること。タブ切替は `refresh_pane()`
+    ///    ＝`NavKind::Replace` なのでナビゲーション側のキャンセル対象外で、これが無いと
+    ///    解決の完了前に切り替えた／閉じた場合に別のタブへ結果を適用してしまう。
     pub fn handle_shortcut_resolved(
         state: &mut WindowState,
         window: HWND,
@@ -179,7 +195,16 @@ impl FileExecuteController {
         if state.ui.in_flight_shortcut != Some(payload.job_id) {
             return;
         }
+        let current_view = state
+            .ui
+            .pane_manager
+            .panes
+            .get(payload.pane_index)
+            .map(|pane| pane.active_tab().view_id);
         state.ui.in_flight_shortcut = None;
+        if current_view != Some(payload.view_id) {
+            return;
+        }
 
         match Self::link_open_for(payload.target) {
             LinkOpen::Navigate(target) => {
@@ -348,7 +373,7 @@ mod tests {
         asked
     }
 
-    /// 解決完了メッセージを組み立てる。`job_id` は投入時に UI が保持したものと一致させる。
+    /// 解決完了メッセージを組み立てる。`job_id` / `view_id` は投入時のものと一致させる。
     fn resolved_payload(
         state: &WindowState,
         lnk: &Path,
@@ -360,6 +385,7 @@ mod tests {
                 .in_flight_shortcut
                 .expect("解決ジョブが投入済みのはず"),
             pane_index: 0,
+            view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
             lnk_path: lnk.to_path_buf(),
             target,
         }
@@ -856,6 +882,7 @@ mod tests {
         let stale = crate::application::job_manager::ShortcutResolvedPayload {
             job_id: pending,
             pane_index: 0,
+            view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
             lnk_path: lnk,
             target: ShortcutTarget::Directory(PathBuf::from("C:\\link_target")),
         };
@@ -863,6 +890,55 @@ mod tests {
         assert!(
             state.ui.in_flight_shortcut.is_none(),
             "捨てた解決で状態を書き換えないべき"
+        );
+    }
+
+    /// 解決の完了前に同じペインの別タブへ切り替えたら、結果を適用しない（#1054）。
+    ///
+    /// タブ切替は `active_tab_index` を変えて `refresh_pane()` するだけで、その要求は
+    /// `NavKind::Replace` なのでナビゲーション側のキャンセル対象外。`JobId` だけで照合すると
+    /// タブ A で開いた `.lnk` の参照先へタブ B が飛ばされる。
+    #[test]
+    fn shortcut_resolved_discards_result_after_tab_switch() {
+        let pane_fs =
+            Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\link_target"]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let lnk = PathBuf::from("C:\\slow.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "slow.lnk", null_window());
+        let payload = resolved_payload(
+            &state,
+            &lnk,
+            ShortcutTarget::Directory(PathBuf::from("C:\\link_target")),
+        );
+
+        // 別タブへ切り替える（`view_id` が変わる。`JobId` は変わらない）。
+        let switched = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\")));
+        state.ui.pane_manager.panes[0].active_tab_index = switched;
+        assert_ne!(
+            state.ui.pane_manager.panes[0].active_tab().view_id,
+            payload.view_id,
+            "切替後は別タブを指しているべき"
+        );
+
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            requested_paths
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "投入元でないタブを参照先へ飛ばしてはいけない"
+        );
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "切替後のタブの FS で実行してもいけない: {:?}",
+            pane_fs.get_calls()
         );
     }
 }

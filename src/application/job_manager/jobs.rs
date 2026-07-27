@@ -1017,6 +1017,8 @@ use crate::domain::shortcut::ShortcutResolver;
 /// UNC 共有ではタイムアウトまで戻らない。
 pub struct ShortcutResolveJob {
     pub pane_index: usize,
+    /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
+    pub view_id: crate::application::roles_updater::ViewId,
     pub lnk_path: PathBuf,
     pub resolver: Arc<dyn ShortcutResolver>,
     pub shortcut_notifier: Arc<dyn super::ShortcutResolvedNotifier>,
@@ -1053,6 +1055,7 @@ impl FileJob for ShortcutResolveJob {
             .notify_shortcut_resolved(super::ShortcutResolvedPayload {
                 job_id: ctx.job_id,
                 pane_index: self.pane_index,
+                view_id: self.view_id,
                 lnk_path: self.lnk_path.clone(),
                 target,
             });

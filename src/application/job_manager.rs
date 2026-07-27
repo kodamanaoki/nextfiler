@@ -283,11 +283,14 @@ pub trait ShortcutResolvedNotifier: Send + Sync {
 
 /// ショートカット解決結果のペイロード（#1054）。
 ///
-/// `pane_index` と `lnk_path` は受信時の陳腐化判定に使う（解決中にユーザーが別の場所へ
-/// 移動していれば結果は捨てる）。`job_id` は投入時に UI 側が保持した in-flight ID との照合用。
+/// 受信時の陳腐化判定に 2 つの識別子を使う。`job_id` は UI 側が保持した in-flight ID との
+/// 照合用。`view_id` は**投入元のタブ**で、これが無いと解決の完了前にタブを切り替えた／
+/// 閉じた場合に、同じペインの別のタブへ結果を適用してしまう（タブ切替は `refresh_pane()`
+/// ＝`NavKind::Replace` なのでナビゲーション側のキャンセル対象外）。
 pub struct ShortcutResolvedPayload {
     pub job_id: JobId,
     pub pane_index: usize,
+    pub view_id: crate::application::roles_updater::ViewId,
     pub lnk_path: PathBuf,
     pub target: crate::domain::shortcut::ShortcutTarget,
 }
@@ -958,11 +961,13 @@ impl JobManager {
     pub fn request_resolve_shortcut(
         &self,
         pane_index: usize,
+        view_id: crate::application::roles_updater::ViewId,
         lnk_path: PathBuf,
         resolver: Arc<dyn crate::domain::shortcut::ShortcutResolver>,
     ) -> JobId {
         self.submit(Box::new(ShortcutResolveJob {
             pane_index,
+            view_id,
             lnk_path,
             resolver,
             shortcut_notifier: self.shortcut_notifier.clone(),
