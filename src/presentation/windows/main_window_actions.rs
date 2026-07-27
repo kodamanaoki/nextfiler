@@ -209,6 +209,19 @@ impl MainWindowActions {
                                     .add_submenu(submenu, &crate::fl!("menu-copy-path-submenu")),
                                 None => builder,
                             };
+                            // ショートカット（`.lnk`）作成（#882）。ローカルのカレント以外では
+                            // 作れないため、その場合は項目ごと出さない（グレー表示の代わり。
+                            // このメニューは `WM_INITMENUPOPUP` によるレジストリ連動の外にある）。
+                            // 判定はコマンドの有効条件と同じ 1 か所を共有する。
+                            let builder = if FileOperationController::shortcut_dest_ok(state, idx) {
+                                builder.add_icon_item(
+                                    menu::IDM_FILE_CREATE_SHORTCUT,
+                                    &crate::fl!("menu-create-shortcut"),
+                                    glyph::LINK,
+                                )
+                            } else {
+                                builder
+                            };
                             builder.add_separator()
                         };
                         let builder = builder

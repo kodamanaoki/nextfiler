@@ -68,6 +68,10 @@ pub struct CommandContext {
     /// （#482）は複数の実フォルダーの寄せ集めで書き込み先になる実体を持たないが、
     /// `SearchFileSystem::as_writable()` は base FS へ委譲するため `writable` だけでは弾けない。
     pub has_real_dest: bool,
+    /// アクティブペインのカレントが**ローカル物理フォルダー**（#882）。ショートカット
+    /// （`.lnk`）はシェルのローカルパスを指す仕組みなので、クラウド／アーカイブ／疑似 FS を
+    /// 開いているときは生成先にできない。`writable` では弾けない（クラウドは書き込み可）。
+    pub local_dest: bool,
     /// アクティブタブのナビゲーション履歴に戻り先がある（#900）。
     pub can_go_back: bool,
     /// アクティブタブのナビゲーション履歴に進み先がある（#900）。
@@ -113,6 +117,16 @@ fn needs_items(ctx: &CommandContext) -> bool {
 /// `writable == true` になりつつ実行時には必ず拒否されるため（有効なのに押すと警告、を防ぐ）。
 fn needs_paste(ctx: &CommandContext) -> bool {
     ctx.clipboard_has_files && ctx.writable && ctx.has_real_dest
+}
+/// 操作対象があり、かつカレントがローカル物理フォルダーのときだけ有効
+/// （ショートカット作成, #882）。
+///
+/// ここで宛先の種別まで見るのは、`.lnk` がローカルパスを指す Windows シェルの仕組みで、
+/// クラウド／アーカイブ／疑似 FS では**原理的に**作れないため（「迷ったら有効にする」の例外）。
+/// 選択側がローカルかどうかは実行時に判定して警告トーストで返す（ツリーフォーカス時の対象や
+/// pinned:// のローカルピンなど、カレントの FS だけでは決まらないため）。
+fn needs_local_dest(ctx: &CommandContext) -> bool {
+    ctx.has_target && ctx.local_dest
 }
 /// 履歴に戻り先があるときだけ有効（戻る, #900）。履歴が空でも `prepare_go_back` は再列挙へ
 /// フォールバックするので実害は無いが、押しても何も起きないボタンは出さない。
@@ -301,6 +315,19 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["clipboardcut", "clipcut", "oscut"],
         in_palette: true,
         enabled: needs_target,
+    },
+    // ショートカット（`.lnk`）作成（#882）。生成先はアクティブペインのカレントで、Ctrl+Shift
+    // ドロップ（#590）と同じジョブ・同じ命名規則へ合流する。
+    Command {
+        id: menu::IDM_FILE_CREATE_SHORTCUT,
+        name_key: "cmd-create-shortcut",
+        menu_key: Some("menu-create-shortcut"),
+        glyph: Some(glyph::LINK),
+        // 既定のキー割当は持たない（`Ctrl`+英字はインクリメンタルサーチ予約, 単独英字も空きが無い）。
+        accel_key: None,
+        aliases: &["createshortcut", "shortcut", "link", "lnk"],
+        in_palette: true,
+        enabled: needs_local_dest,
     },
     // パス文字列のテキストコピー（#863）。上の 2 件がファイルの実体を載せるのに対し、
     // こちらは `CF_UNICODETEXT` に文字列だけを載せる。
@@ -1005,6 +1032,7 @@ mod tests {
             has_parent: true,
             clipboard_has_files: true,
             has_real_dest: true,
+            local_dest: true,
             can_go_back: true,
             can_go_forward: true,
         }
@@ -1126,6 +1154,32 @@ mod tests {
         assert!(enabled(menu::IDM_DIR_NEW, &ctx));
         // 揃っていれば有効。
         assert!(enabled(menu::IDM_CLIPBOARD_PASTE, &full()));
+    }
+
+    /// ショートカット作成（#882）はローカルの物理フォルダーを開いているときだけ有効。
+    ///
+    /// `.lnk` はローカルパスを指すシェルの仕組みで、クラウド／アーカイブ／疑似 FS では
+    /// 原理的に作れない。`writable` では弾けない（クラウドは書き込み可）ため、専用の
+    /// `local_dest` を見る。
+    #[test]
+    fn create_shortcut_needs_a_local_destination() {
+        assert!(enabled(menu::IDM_FILE_CREATE_SHORTCUT, &full()));
+
+        let cloud = CommandContext {
+            local_dest: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_FILE_CREATE_SHORTCUT, &cloud));
+        // ローカル限定を要求するのはショートカット作成だけ。他は影響を受けない。
+        assert!(enabled(menu::IDM_DIR_NEW, &cloud));
+        assert!(enabled(menu::IDM_CLIPBOARD_COPY, &cloud));
+
+        // 対象が無ければローカルでも無効（コピー / 削除と同じ）。
+        let no_target = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_FILE_CREATE_SHORTCUT, &no_target));
     }
 
     #[test]

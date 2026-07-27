@@ -256,6 +256,11 @@ define_menu_ids! {
     /// ナビゲーション履歴を一つ進む（#900）。マウスの進むボタン（`XBUTTON2`）とコマンド
     /// パレットから呼ぶ。[`IDM_NAV_BACK`] と対。
     IDM_NAV_FORWARD = 205;
+
+    /// 選択項目を指すショートカット（`.lnk`）をカレントフォルダーへ作成する（#882）。
+    /// Ctrl+Shift ドロップ（#590）と同じ生成経路・同じ命名規則（`<元名> - ショートカット.lnk`、
+    /// 衝突時は連番）で、宛先だけが「アクティブペインのカレント」に固定される。ローカル FS 限定。
+    IDM_FILE_CREATE_SHORTCUT = 207;
 }
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
@@ -282,7 +287,11 @@ struct MenuSection {
 const MENUBAR: &[MenuSection] = &[
     MenuSection {
         title_key: "menu-file",
-        items: &[MenuNode::Item(IDM_FILE_EXIT)],
+        items: &[
+            MenuNode::Item(IDM_FILE_CREATE_SHORTCUT),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_FILE_EXIT),
+        ],
     },
     MenuSection {
         title_key: "menu-dir",
