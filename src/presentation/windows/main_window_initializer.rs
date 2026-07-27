@@ -107,20 +107,37 @@ impl MainWindowInitializer {
                             crate::infrastructure::pinned_root_filesystem::pinned_display_name(
                                 path,
                             );
-                        let (icon, resolved) =
-                            match crate::application::navigator::service_svg_id(path) {
-                                Some(res_id) => (load_cloud_icon(res_id), true),
-                                None if matches!(vpath, VirtualPath::Physical(_)) => {
-                                    (get_file_icon_index(&vpath.to_path_buf()), false)
-                                }
-                                None => (
+                        let (icon, resolved) = match crate::application::navigator::service_svg_id(
+                            path,
+                        ) {
+                            Some(res_id) => (load_cloud_icon(res_id), true),
+                            // WSL のディストリビューション共有をピン留めしている場合は、
+                            // 実 UNC をシェル API へ渡さず固定フォルダーアイコンにする
+                            // （`SHGetFileInfoW` が 9P マウントを起こしてディストリビュー
+                            // ションを起動してしまう。ロール解決も外す, #658）。
+                            None if crate::domain::virtual_path::is_wsl_distro_root(
+                                &vpath.to_path_buf(),
+                            ) =>
+                            {
+                                (
                                     crate::infrastructure::system_icon::get_file_icon_index_virtual(
                                         &FileType::Directory,
                                         "",
                                     ),
                                     true,
+                                )
+                            }
+                            None if matches!(vpath, VirtualPath::Physical(_)) => {
+                                (get_file_icon_index(&vpath.to_path_buf()), false)
+                            }
+                            None => (
+                                crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                                    &FileType::Directory,
+                                    "",
                                 ),
-                            };
+                                true,
+                            ),
+                        };
                         RootSpec {
                             item: FileItem::new(
                                 name,
