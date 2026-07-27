@@ -149,9 +149,11 @@ pub struct JobContext<'a> {
 /// ジョブを実行するレーン。`JobManager` が振り分けに使用する。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JobLane {
-    /// 直列キューで 1 件ずつ実行する（進捗ダイアログを伴う長時間操作向け）。
+    /// 直列キューで 1 件ずつ実行する（ファイル操作全般。書き込みを跨いで順序を保つ）。
     Exclusive,
-    /// ジョブごとにスレッドを生成して並列実行する（進捗ダイアログを伴わない読み取り系向け）。
+    /// ジョブごとにスレッドを生成して並列実行する（読み取り系、および読み取り主体で他の
+    /// ファイル操作をブロックすべきでない走査向け）。進捗ダイアログの有無はレーンではなく
+    /// `op_type` で決まる（`ApplyViewPropsJob` / `SyncScanJob` は本レーンでもダイアログを出す）。
     Concurrent,
 }
 
@@ -160,7 +162,7 @@ pub enum JobLane {
 /// 各操作種別ごとに実装が存在し、`execute` 内で対応する `FileSystem` 操作を呼び出す。
 /// KIO の `CopyJob` / `DeleteOrTrashJob` 等に相当する。
 pub trait FileJob: Send {
-    /// 完了通知 (`WM_APP_FILE_OP_COMPLETE`) に載せる操作種別 (`file_op::*`)。
+    /// 完了通知 (`AppMessage::FileOpComplete`) に載せる操作種別 (`file_op::*`)。
     fn op_type(&self) -> usize;
 
     /// ジョブを実行する。
@@ -168,9 +170,10 @@ pub trait FileJob: Send {
 
     /// 実行レーン。デフォルトは `Exclusive`（直列キュー）。
     ///
-    /// ファイル操作はクラウドストレージ等で時間がかかり得るため、現状の実装はすべて
-    /// `Exclusive` を採用する。`Concurrent` は読み取り系ジョブ（一覧取得・ツリー展開など）
-    /// の追加時に使用する。
+    /// ファイル操作はクラウドストレージ等で時間がかかり得るため、書き込み系はすべて
+    /// `Exclusive` を採用する。読み取り系（一覧取得・ツリー展開・ロール解決・並べ替え計算・
+    /// プレビュー生成・ショートカット解決）と、読み取り主体の走査（ビュー設定のサブツリー
+    /// 適用・フォルダー同期の走査）は `Concurrent` を返す。
     fn lane(&self) -> JobLane {
         JobLane::Exclusive
     }
