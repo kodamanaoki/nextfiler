@@ -66,6 +66,12 @@ pub fn parse_internet_shortcut(content: &str) -> Option<String> {
 /// 共有リンク（`/:f:/s/…` / `1drv.ms/f/…`）は**そのまま**返す。正規 URL への解決は
 /// ナビゲーション側（`list_sharing_url` → `SharingUrlResolver`）が担うので、ここで先回りして
 /// 解決する必要はない（アドレスバーに共有リンクを貼ったときと同じ経路に乗る）。
+///
+/// **戻り値は「候補」で、フォルダーだと確定したわけではない。** 構文でファイルと判る共有
+/// リンク（`/:x:/` 等）だけはここで落とすが、正規 URL がフォルダーかファイルかは URL からは
+/// 決められない（[`is_definitely_file`] のコメント参照）。実体の確認は
+/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) が
+/// リンク先の FS へ `get_item()` を投げて行う。
 pub fn cloud_location_for_url(url: &str) -> Option<VirtualPath> {
     if !is_cloud_host(url) {
         return None;
@@ -77,7 +83,7 @@ pub fn cloud_location_for_url(url: &str) -> Option<VirtualPath> {
         | VirtualPath::Dropbox { url } => url,
         _ => return None,
     };
-    points_to_folder(target_url).then_some(vpath)
+    (!is_definitely_file(target_url)).then_some(vpath)
 }
 
 /// URL の**実ホスト**が対応クラウドのものか（`contains()` ではなく `Url::host_str()` で照合）。
@@ -103,27 +109,21 @@ fn is_cloud_host(url: &str) -> bool {
         || host.ends_with(".sharepoint.com")
 }
 
-/// クラウド URL がフォルダーを指していそうか。判定は 2 段:
+/// クラウド URL が**ファイルだと構文から確定できる**か。
 ///
-/// 1. 共有リンクの種別マーカー。SharePoint / OneDrive の共有リンクは `/:f:/` `/:x:/` `/:w:/`
-///    のようにパス先頭で対象種別を明示しており、`f` がフォルダー。1drv.ms 短縮リンクも
-///    ホスト直下の 1 文字セグメントが同じ役割を持つ。**構文だけで確実に判る唯一の手掛かり**。
-/// 2. マーカーが無ければ末尾セグメントの拡張子で**推測**する。拡張子があればファイル、
-///    無ければフォルダー（`Reports` はフォルダー、`Q1.xlsx` はファイル）。
+/// 確定できるのは共有リンクだけ。SharePoint / OneDrive の共有リンクは `/:f:/` `/:x:/` `/:w:/`
+/// のようにパス先頭で対象種別を明示しており、`f` がフォルダー、それ以外はドキュメント。
+/// 1drv.ms 短縮リンクもホスト直下の 1 文字セグメントが同じ役割を持つ。共有リンクは
+/// `get_item()` で実体を引けない（Graph の共有リンク API は別経路）ので、**この構文が唯一の
+/// 手掛かり**。
 ///
-/// 2 は当て推量で、**誤りは両方向に起きる**:
-///
-/// - `2026.Q1` のようなドット付きフォルダー名 → ファイルと誤判定してブラウザへ落ちる。
-///   軽い劣化（リンク先はブラウザで見られる）。
-/// - `README` のような拡張子なしファイル → フォルダーと誤判定して遷移し、列挙エラーの
-///   トーストになる。ブラウザへは落ちない。
-///
-/// 拡張子なしをファイル側に倒せば後者は消えるが、**フォルダー名は拡張子を持たないのが普通**
-/// なので本Issue（クラウドのフォルダーへ遷移する）の主目的がほぼ達成できなくなる。構文だけで
-/// これ以上は詰められず、確実に分けるにはリンク先の FS へ問い合わせる（`get_item()` の
-/// `is_dir()`）しかない。その配線は #1063 が入れるので、そこで本関数を「種別を返す」形へ
-/// 差し替えて解消する。
-fn points_to_folder(url: &str) -> bool {
+/// 正規 URL については何も判定しない（`false` を返す）。末尾セグメントの拡張子で推測する手も
+/// あるが、`README` のような拡張子なしファイルをフォルダーと誤判定し、遷移して列挙エラーに
+/// なる。逆に拡張子なしをファイル扱いにすると**拡張子を持たない通常のフォルダー**が軒並み
+/// ブラウザ行きになり本機能が成立しない。構文では決着しないため、正規 URL は
+/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) が
+/// リンク先の FS へ `get_item()` を投げて実体で確定させる。
+fn is_definitely_file(url: &str) -> bool {
     let path = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -139,18 +139,7 @@ fn points_to_folder(url: &str) -> bool {
     let host = segments.next().unwrap_or("");
     let segments: Vec<&str> = segments.collect();
 
-    if let Some(kind) = sharing_kind_marker(host, &segments) {
-        return kind == "f";
-    }
-    let Some(last) = segments.last() else {
-        // ホストのみ（`https://www.dropbox.com/` / `https://onedrive.live.com/`）は
-        // ブラウズできるフォルダーではない。各サービスのルートはパスを持つ
-        // （Dropbox は `/home`、OneDrive は疑似 FS `onedrive-root://`）ので、ここへ来るのは
-        // サービスのトップページや `?id=` を解決できなかった URL。遷移させると列挙エラーに
-        // なるだけなので、ブラウザで開かせる。
-        return false;
-    };
-    !has_file_extension(&decode_segment(last))
+    sharing_kind_marker(host, &segments).is_some_and(|kind| kind != "f")
 }
 
 /// 共有リンクの対象種別マーカー（`f` = フォルダー、`x`/`w`/`b` 等 = ファイル）を返す。
@@ -169,22 +158,6 @@ fn sharing_kind_marker<'a>(host: &str, segments: &[&'a str]) -> Option<&'a str> 
         .strip_prefix(':')
         .and_then(|s| s.strip_suffix(':'))
         .filter(|s| !s.is_empty())
-}
-
-/// セグメントが拡張子つき（＝ファイルらしい）か。`.` の後ろが 1〜8 文字の英数字なら拡張子。
-fn has_file_extension(segment: &str) -> bool {
-    segment.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty()
-            && (1..=8).contains(&ext.len())
-            && ext.chars().all(|c| c.is_ascii_alphanumeric())
-    })
-}
-
-/// URL パスセグメントをパーセントデコードする（`Q1%20Report.xlsx` → `Q1 Report.xlsx`）。
-fn decode_segment(segment: &str) -> String {
-    urlencoding::decode(segment)
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|_| segment.to_string())
 }
 
 #[cfg(test)]
@@ -354,29 +327,29 @@ mod tests {
         assert_eq!(cloud_location_for_url("not a url at all"), None);
     }
 
-    /// 拡張子の無い末尾セグメントはフォルダーとみなす（**既知の限界**）。
+    /// 正規 URL は**拡張子で種別を決めない**。フォルダーもファイルも等しく候補として返し、
+    /// 確定は `ShortcutResolveJob` の `get_item()` に委ねる。
     ///
-    /// `README` のようなクラウド上の拡張子なしファイルを指す `.url` は、ここでフォルダーと
-    /// 誤判定されて遷移し、列挙エラーのトーストになる（ブラウザへ落ちない）。逆に倒すと
-    /// 拡張子を持たない**通常のフォルダー**が軒並みブラウザ行きになり本機能が成立しないため、
-    /// 構文だけではここが限界。確実に分けるにはリンク先 FS への問い合わせが要り、#1063 の
-    /// 配線で解消する。現状の挙動をここで固定しておく。
+    /// 以前は末尾セグメントの拡張子で推測していたが、`README` のような拡張子なしファイルを
+    /// フォルダーと誤判定して遷移し、列挙エラーになった。逆に拡張子なしをファイル扱いにすると
+    /// 拡張子を持たない**通常のフォルダー**が軒並みブラウザ行きになり本機能が成立しない。
+    /// 構文では決着しないので推測そのものをやめた。
     #[test]
-    fn treats_extensionless_segment_as_folder_known_limitation() {
-        assert!(
-            cloud_location_for_url(
-                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
-            )
-            .is_some(),
-            "拡張子なし＝通常のフォルダーは遷移対象（本機能の主目的）"
-        );
-        assert!(
-            cloud_location_for_url(
-                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/README"
-            )
-            .is_some(),
-            "拡張子なしファイルも現状はフォルダー扱い（#1063 で解消予定の既知の限界）"
-        );
+    fn returns_canonical_urls_as_candidates_regardless_of_extension() {
+        for url in [
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports",
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/README",
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Q1%20Report.xlsx",
+            "https://www.dropbox.com/home/Projects/notes.txt",
+            // ホストのみ（個人用 OneDrive のルート locator はこの形）も候補に残す。
+            "https://onedrive.live.com/",
+            "https://www.dropbox.com/",
+        ] {
+            assert!(
+                cloud_location_for_url(url).is_some(),
+                "正規 URL は候補として返し、種別の確定は FS へ委ねるべき: {url}"
+            );
+        }
     }
 
     /// 共有リンクは種別マーカーで判定する。`:f:` / `1drv.ms/f/` がフォルダー。
@@ -405,42 +378,19 @@ mod tests {
         );
     }
 
-    /// 正規 URL は末尾セグメントの拡張子でファイルを弾く。
+    /// ブラウザのアドレスバーから取った `?id=` 付きポータル URL は、正規のパスへ解決した
+    /// 形で候補にする（`from_string` の `resolve_onedrive_id_query`）。生の `?id=` のまま
+    /// 渡すと FS 側が項目を引けない。
     #[test]
-    fn rejects_cloud_file_urls_by_extension() {
-        assert_eq!(
-            cloud_location_for_url(
-                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Q1%20Report.xlsx"
-            ),
-            None
-        );
-        assert_eq!(
-            cloud_location_for_url("https://www.dropbox.com/home/Projects/notes.txt"),
-            None
-        );
-        // 拡張子らしくない長い末尾（8 文字超）はフォルダー扱いのまま。
-        assert!(
-            cloud_location_for_url("https://www.dropbox.com/home/2026.Quarterly").is_some(),
-            "8 文字超の末尾は拡張子とみなさない"
-        );
-    }
-
-    /// サービスの登録ルート（パスを持つ）は遷移対象。ホストのみの URL は対象外。
-    ///
-    /// `https://onedrive.live.com/` や `https://contoso-my.sharepoint.com/` は
-    /// ブラウズできるフォルダーではなくサービスのトップページで、遷移させると列挙エラーに
-    /// なる。ブラウザなら正しく開けるので従来経路へ落とす。
-    #[test]
-    fn treats_only_pathful_urls_as_folders() {
-        assert!(cloud_location_for_url("https://www.dropbox.com/home").is_some());
-        assert!(cloud_location_for_url("https://www.dropbox.com/").is_none());
-        assert!(cloud_location_for_url("https://onedrive.live.com/").is_none());
-        assert!(cloud_location_for_url("https://contoso-my.sharepoint.com/").is_none());
-        assert!(cloud_location_for_url("https://contoso.sharepoint.com/").is_none());
-        // `?id=` 付きのポータル URL は正規のパスへ解決されるので遷移できる。
-        assert!(
-            cloud_location_for_url("https://onedrive.live.com/?id=%2FDocuments%2FPhotos").is_some(),
-            "`?id=` はパスへ解決されるので対象"
-        );
+    fn resolves_onedrive_portal_id_query() {
+        match cloud_location_for_url("https://onedrive.live.com/?id=%2FDocuments%2FPhotos") {
+            Some(VirtualPath::OneDrive { url }) => {
+                assert!(
+                    url.ends_with("/Documents/Photos"),
+                    "`?id=` をパスへ解決するべき: {url}"
+                );
+            }
+            other => panic!("OneDrive の候補になるべき: {other:?}"),
+        }
     }
 }

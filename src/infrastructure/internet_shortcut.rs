@@ -20,14 +20,18 @@ const MAX_URL_FILE_BYTES: u64 = 64 * 1024;
 
 /// `.url` のリンク先を解決する（#1055）。
 ///
-/// NextFiler でブラウズできるクラウドのフォルダーを指していれば
-/// [`ShortcutTarget::Location`]、それ以外（一般 Web URL / クラウド上のファイル / `URL=` を
-/// 欠く・壊れた `.url` / 読めない）はすべて [`ShortcutTarget::Unresolved`] を返し、呼び出し側は
-/// 従来どおり `.url` 自体をシェルへ委譲する（＝既定ブラウザが開く）。
+/// NextFiler でブラウズできるクラウドを指していれば [`ShortcutTarget::Location`]、それ以外
+/// （一般 Web URL / 構文でファイルと判る共有リンク / `URL=` を欠く・壊れた `.url` / 読めない）は
+/// [`ShortcutTarget::Unresolved`] を返し、呼び出し側は従来どおり `.url` 自体をシェルへ委譲する
+/// （＝既定ブラウザが開く）。
 ///
-/// `.lnk` と違い [`ShortcutTarget::Broken`] は返さない。リンク先の実在確認には API 往復が要り、
-/// 「開く」の前に毎回クラウドへ問い合わせる価値がない。到達できないリンクはブラウザ側で
-/// エラーページになる。
+/// **`Location` は「候補」であって、フォルダーだと確定したわけではない。** 正規 URL が
+/// フォルダーかファイルかは URL の構文からは決められないため、確定は
+/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) が
+/// リンク先の FS へ `get_item()` を投げて行う（ここは FS を持たない）。
+///
+/// `.lnk` と違い [`ShortcutTarget::Broken`] は返さない。リンク切れかどうかもリンク先の FS しか
+/// 知らず、到達できないリンクはジョブ側で `Unresolved` へ落ちてブラウザで開かれる。
 pub fn resolve_internet_shortcut(url_path: &Path) -> ShortcutTarget {
     let Some(content) = read_shortcut_text(url_path) else {
         return ShortcutTarget::Unresolved;

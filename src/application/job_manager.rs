@@ -968,12 +968,14 @@ impl JobManager {
         view_id: crate::application::roles_updater::ViewId,
         link_path: PathBuf,
         resolver: Arc<dyn crate::domain::shortcut::ShortcutResolver>,
+        cloud_fs: Arc<crate::application::navigator::CloudFileSystems>,
     ) -> JobId {
         self.submit(Box::new(ShortcutResolveJob {
             pane_index,
             view_id,
             link_path,
             resolver,
+            cloud_fs,
             shortcut_notifier: self.shortcut_notifier.clone(),
         }))
     }

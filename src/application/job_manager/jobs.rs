@@ -1010,21 +1010,70 @@ impl FileJob for PreviewJob {
 // リンクファイル（`.lnk` / `.url`）の参照先を非同期に解決する（#1054 / #1055）。結果は専用の
 // `ShortcutResolvedNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
 
-use crate::domain::shortcut::ShortcutResolver;
+use crate::application::navigator::CloudFileSystems;
+use crate::domain::shortcut::{ShortcutResolver, ShortcutTarget};
 
 /// リンクファイル（`.lnk` / `.url`）の参照先解決ジョブ。Concurrent レーンで `thread::spawn`
 /// 実行される（各スレッドは `ComScope` で STA COM 初期化済みのため `IShellLinkW` を利用できる）。
 ///
 /// UI スレッドから外す理由は解決が**止まりうる**こと。`IShellLinkW::Resolve` の追跡・参照先の
-/// 実体確認（`std::fs::metadata`）・`.url` の読み取りはいずれもネットワーク I/O を伴い、応答
-/// しない UNC 共有ではタイムアウトまで戻らない。
+/// 実体確認（`std::fs::metadata`）・`.url` の読み取り・クラウドへの `get_item()` はいずれも
+/// ネットワーク I/O を伴い、応答しない共有やサーバーではタイムアウトまで戻らない。
 pub struct ShortcutResolveJob {
     pub pane_index: usize,
     /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
     pub view_id: crate::application::roles_updater::ViewId,
     pub link_path: PathBuf,
     pub resolver: Arc<dyn ShortcutResolver>,
+    /// `.url` のリンク先がフォルダーか確かめるためのクラウド FS 保管庫（#1055）。
+    /// 全ペイン/タブと共有する `Arc`。未ログイン等でスロットが空なら確認できないので、
+    /// 候補はフォルダー扱いにせず従来経路（ブラウザ）へ落とす。
+    pub cloud_fs: Arc<CloudFileSystems>,
     pub shortcut_notifier: Arc<dyn super::ShortcutResolvedNotifier>,
+}
+
+impl ShortcutResolveJob {
+    /// `.url` の解決が返した**候補**のクラウドロケーションを、実体で確定させる（#1055）。
+    ///
+    /// `cloud_location_for_url()` は URL の構文だけを見ており、正規 URL については
+    /// フォルダーかファイルかを決められない（拡張子で推測すると `README` のような拡張子なし
+    /// ファイルをフォルダーと誤判定し、遷移して列挙エラーになる）。ここでリンク先の FS へ
+    /// `get_item()` を投げ、**ディレクトリだと確認できたときだけ**遷移対象として通す。
+    ///
+    /// 確認できない場合（FS 未投入＝未ログイン／項目が無い／API エラー）は
+    /// [`ShortcutTarget::Unresolved`] へ落とし、呼び出し側が `.url` 自体をシェルへ委譲する
+    /// （＝ブラウザで開く）。無反応にはしない。
+    ///
+    /// 共有リンクは `get_item()` で引けない（Graph の共有リンク API は別経路）ため確認を
+    /// 飛ばす。共有リンクは URL の種別マーカー（`/:f:/`）で既に判別済み。
+    fn confirm_directory(&self, target: ShortcutTarget) -> ShortcutTarget {
+        let ShortcutTarget::Location(vpath) = target else {
+            return target;
+        };
+        let url = match &vpath {
+            VirtualPath::SharePoint { url }
+            | VirtualPath::OneDrive { url }
+            | VirtualPath::Dropbox { url } => url.clone(),
+            _ => return ShortcutTarget::Unresolved,
+        };
+        if VirtualPath::is_sharepoint_sharing_url(&url) {
+            return ShortcutTarget::Location(vpath);
+        }
+        let Some(fs) = vpath
+            .service_type()
+            .and_then(|service| self.cloud_fs.fs_for_service(service))
+        else {
+            return ShortcutTarget::Unresolved;
+        };
+        match fs.get_item(&vpath.to_fs_path()) {
+            Ok(item) if item.file_type.is_dir() => ShortcutTarget::Location(vpath),
+            Ok(_) => ShortcutTarget::Unresolved,
+            Err(error) => {
+                log::debug!("`.url` link target check failed for {url}: {error}");
+                ShortcutTarget::Unresolved
+            }
+        }
+    }
 }
 
 impl FileJob for ShortcutResolveJob {
@@ -1045,7 +1094,8 @@ impl FileJob for ShortcutResolveJob {
         {
             return Ok(());
         }
-        let target = self.resolver.resolve(&self.link_path);
+        // `.url` の候補は URL の構文だけで選ばれているので、リンク先の実体で確定させる。
+        let target = self.confirm_directory(self.resolver.resolve(&self.link_path));
         // 解決後の二度目の確認。応答しない参照先で長く待った後の結果は、その間にユーザーが
         // 移動していれば捨てる（通知すると意図しない遷移やトーストになる）。
         if ctx

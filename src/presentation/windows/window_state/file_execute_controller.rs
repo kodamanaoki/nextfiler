@@ -163,6 +163,7 @@ impl FileExecuteController {
             view_id,
             path.to_path_buf(),
             state.services.shortcut_resolver.clone(),
+            state.services.cloud_fs.clone(),
         );
         state.ui.in_flight_shortcut = Some(job_id);
         true
