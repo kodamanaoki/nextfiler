@@ -90,8 +90,9 @@ pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
 /// ルート（や site）以外を `PathNotFound` にする疑似 FS を起点にすると走査が直下で破綻し、
 /// 子孫を全置換だけしてサブツリーには適用しない不整合が起きる。以下は対象外とする:
 /// - 検索結果（`search://`）: 一時ビュー。
-/// - セクション見出し（`pinned://` / `drives://` / `cloud://`）: `SectionRootFileSystem` は
-///   ルート以外を `PathNotFound` にする。
+/// - セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`）: `SectionRootFileSystem`
+///   はルート以外を `PathNotFound` にする。判定はスキームレジストリ（`is_section_root`）へ委ねる
+///   ので、セクションが増えてもここは変更不要（#658）。
 /// - 合成ルート（`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://{url}` /
 ///   各クラウドサービスルート・OneDrive ログインプレースホルダー）: 子で実 FS へ切り替わるため、
 ///   開始時の疑似 FS ではルート/site 以外（実ドライブ/ライブラリ URL）を列挙できない。
@@ -100,14 +101,12 @@ pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
     if vpath.search_base().is_some() {
         return false;
     }
-    if is_pinned_root(vpath) || is_drives_root(vpath) || is_cloud_root(vpath) {
-        return false;
-    }
-    // 合成ルート（子で実 FS へ切り替わる疑似 FS）。いずれも `VirtualPath::Physical` の
-    // 疑似パス文字列で表現される（section roots と同様）。
+    // セクション見出しと、合成ルート（子で実 FS へ切り替わる疑似 FS）。いずれも
+    // `VirtualPath::Physical` の疑似パス文字列で表現される。
     if let VirtualPath::Physical(p) = vpath {
         let s = p.to_string_lossy();
-        if s == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH
+        if crate::application::navigator::is_section_root(&s)
+            || s == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH
             || s == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH
             || is_synthetic_container_path(&s)
         {
@@ -208,18 +207,34 @@ mod tests {
         }));
     }
 
+    /// セクション疑似ルートは SectionRootFileSystem がルートしか列挙できず走査が破綻するため
+    /// 対象外（#485 レビュー P1）。判定はレジストリ駆動なので、**登録済みの全セクション**を
+    /// 総なめして 1 つも取りこぼしていないことを確かめる（#658 で `wsl://` を追加した際、
+    /// 個別列挙のままだと追加漏れに気づけなかった）。
     #[test]
     fn test_supports_apply_view_props_rejects_section_roots() {
-        // セクション疑似ルート（pinned/drives/cloud）は SectionRootFileSystem がルートしか
-        // 列挙できず走査が破綻するため対象外（#485 レビュー P1）。
-        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
-            PathBuf::from(crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH)
+        let sections = crate::application::navigator::section_specs();
+        assert!(!sections.is_empty(), "セクションが 1 つも登録されていない");
+        for spec in sections {
+            assert!(
+                !supports_apply_view_props(&VirtualPath::from_physical(PathBuf::from(
+                    spec.root_path
+                ))),
+                "section root={}",
+                spec.root_path
+            );
+        }
+    }
+
+    /// WSL の**実体**（`\\wsl.localhost\Ubuntu`）は UNC の実ディレクトリなので対象に含める。
+    /// セクション見出し `wsl://` を弾く判定が、配下の実パスまで巻き込まないことの確認（#658）。
+    #[test]
+    fn test_supports_apply_view_props_allows_wsl_distribution_paths() {
+        assert!(supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(r"\\wsl.localhost\Ubuntu")
         )));
-        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
-            PathBuf::from(crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH)
-        )));
-        assert!(!supports_apply_view_props(&VirtualPath::from_physical(
-            PathBuf::from(crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH)
+        assert!(supports_apply_view_props(&VirtualPath::from_physical(
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user")
         )));
     }
 

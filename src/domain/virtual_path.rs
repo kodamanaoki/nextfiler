@@ -5,11 +5,13 @@ mod ops;
 mod parser;
 mod search_query;
 mod url_normalizer;
+mod wsl;
 
 pub use display::VirtualPathDisplay;
 pub use ops::VirtualPathOps;
 pub use search_query::{FileTypeGroup, SearchMatcher, SearchQuery, TypeFilter};
 pub use url_normalizer::{is_pseudo_root_path, normalize_path_buf};
+pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root};
 
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う

@@ -659,6 +659,7 @@ tree-home = Home
 tree-section-pinned = Pinned
 tree-section-drives = Drives
 tree-section-cloud = Cloud Drives
+tree-section-wsl = WSL
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive

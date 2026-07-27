@@ -1,6 +1,6 @@
 //! 統合スキームレジストリ（#777, 親 #743 P1）。
 //!
-//! セクション疑似ルート（`drives://` / `cloud://` / `pinned://`）とクラウドサービス
+//! セクション疑似ルート（`drives://` / `cloud://` / `pinned://` / `wsl://`）とクラウドサービス
 //! （SharePoint / OneDrive / Google Drive / Dropbox / Box）の記述子を **単一のテーブル**
 //! [`scheme_descriptors`] に集約する。以前は `SectionSpec`（application）と
 //! `CloudServiceSpec`（infrastructure）に二重管理され、「クラウドか」「セクションか」の
@@ -26,6 +26,7 @@ use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
 use crate::infrastructure::drives_root_filesystem::{DRIVES_ROOT_PATH, build_drives_children};
 use crate::infrastructure::pinned_root_filesystem::{PINNED_ROOT_PATH, build_pinned_children};
 use crate::infrastructure::section_root_filesystem::SectionRootFileSystem;
+use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, build_wsl_children};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -78,7 +79,7 @@ pub struct SchemeDescriptor {
     pub requires_login: bool,
 }
 
-/// セクション見出し（表示順: ピン留め→ドライブ→クラウドドライブ）＋クラウドサービス
+/// セクション見出し（表示順: ピン留め→ドライブ→クラウドドライブ→WSL）＋クラウドサービス
 /// （SharePoint→OneDrive→Google Drive→Dropbox→Box）の統合定義列。**唯一の記述子ソース**。
 ///
 /// スキーム／サービスの追加・変更はここ 1 箇所で完結する（ルート解決・ツリー展開・見出し名・
@@ -142,6 +143,27 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
                     CLOUD_ROOT_PATH,
                     || crate::fl!("tree-section-cloud"),
                     Box::new(move || build_cloud_children(&config_store)),
+                ))
+            }),
+            is_cloud: false,
+            is_section: true,
+            id_based: false,
+            requires_login: false,
+        },
+        SchemeDescriptor {
+            root_path: WSL_ROOT_PATH,
+            display_name: || crate::fl!("tree-section-wsl"),
+            kind: SchemeKind::Section,
+            service_type: None,
+            svg_res_id: None,
+            root_vpath: None,
+            enabled: None,
+            // 子はレジストリの登録内容だけで決まり、ローカル FS もクラウド FS も要らない。
+            make_fs: Some(|_local_fs, _cloud_fs| {
+                Arc::new(SectionRootFileSystem::new(
+                    WSL_ROOT_PATH,
+                    || crate::fl!("tree-section-wsl"),
+                    Box::new(build_wsl_children),
                 ))
             }),
             is_cloud: false,
@@ -472,8 +494,11 @@ mod tests {
         assert!(is_section_root("pinned://"));
         assert!(is_section_root("drives://"));
         assert!(is_section_root("cloud://"));
+        assert!(is_section_root("wsl://"));
         assert!(!is_section_root("C:\\"));
         assert!(!is_section_root("gdrive://root"));
+        // WSL の実体は UNC パスで、セクション見出しではない。
+        assert!(!is_section_root("\\\\wsl.localhost\\Ubuntu"));
     }
 
     #[test]
@@ -484,9 +509,12 @@ mod tests {
         assert!(section_spec_for("C:\\").is_none());
     }
 
+    /// セクション見出しは表示順（ピン留め→ドライブ→クラウドドライブ→WSL）で射影される。
+    /// 件数だけを見ていると、追加したセクションが末尾以外へ紛れ込んでも気づけない。
     #[test]
-    fn test_section_specs_are_three() {
-        assert_eq!(section_specs().len(), 3);
+    fn test_section_specs_are_in_display_order() {
+        let roots: Vec<_> = section_specs().iter().map(|s| s.root_path).collect();
+        assert_eq!(roots, vec!["pinned://", "drives://", "cloud://", "wsl://"]);
     }
 
     // ─── クラウド射影 ───────────────────────────────────────────────────

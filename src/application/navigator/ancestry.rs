@@ -132,10 +132,29 @@ mod tests {
         );
     }
 
+    /// WSL の実体は UNC の実パスなので、`parent()` を辿るだけで「WSL」セクションまで繋がる
+    /// （クラウドのような補完は要らない）。#658。
+    #[test]
+    fn wsl_path_chains_up_to_wsl_section() {
+        let path = VirtualPath::from_string(r"\\wsl.localhost\Ubuntu\home\user");
+        let chain = ancestor_chain(&path);
+
+        assert_eq!(
+            chain.first().map(|p| p.to_canonical_url()),
+            Some("wsl://".to_string()),
+            "最上位は WSL セクション: {:?}",
+            urls(&path)
+        );
+        assert_eq!(chain.last(), Some(&path));
+        // wsl:// > \\wsl.localhost\Ubuntu > ...\home > ...\home\user
+        assert_eq!(chain.len(), 4, "chain={:?}", urls(&path));
+        assert_no_duplicates(&path);
+    }
+
     #[test]
     fn section_root_is_its_own_chain() {
         // セクション見出し自身は親を持たない（ops.rs で None）
-        for root in ["drives://", "cloud://", "pinned://"] {
+        for root in ["drives://", "cloud://", "pinned://", "wsl://"] {
             let path = VirtualPath::from_string(root);
             assert_eq!(urls(&path), vec![root.to_string()], "root={root}");
         }

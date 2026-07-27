@@ -40,6 +40,12 @@ impl VirtualPathOps for VirtualPath {
                         // セクション見出し自体（drives:// / cloud://）やプレースホルダーに親はない。
                         None
                     }
+                } else if super::is_wsl_distro_root(p) {
+                    // WSL ディストリビューションの共有ルート（`\\wsl.localhost\Ubuntu`）の親は
+                    // 「WSL」セクション（#658）。UNC 共有ルートは `Path::parent()` が `None` を
+                    // 返すため、下のドライブ直下と同じ枝へ落ちて `drives://` になってしまう。
+                    // 判定順が逆だとパンくず・ツリー同期が WSL をドライブ配下に置く。
+                    Some(Self::Physical(std::path::PathBuf::from("wsl://")))
                 } else if let Some(parent) = p.parent() {
                     Some(Self::Physical(parent.to_path_buf()))
                 } else if p.is_absolute() && p.components().next().is_some() {
