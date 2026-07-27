@@ -30,18 +30,31 @@ Infrastructure
 
 Application
   FileSystemRouter                 src/application/navigator/filesystem_router.rs
-    └── Arc<dyn ArchiveProvider> のリストを保持し、拡張子でプロバイダーを選択。
-    └── プロバイダー一覧は src/main.rs でインスタンス化してコンストラクタ注入される。
+    └── スキーム→FS の解決は SchemeProvider レジストリ（#691）へ委譲する。
+    └── プロバイダー一覧は src/main.rs でインスタンス化してコンストラクタ注入され、
+        build_scheme_providers 経由で ArchiveSchemeProvider へ渡される。
+  ArchiveSchemeProvider            src/application/navigator/scheme_provider.rs
+    └── Arc<dyn ArchiveProvider> のリストと ArchiveFileSystemFactory を保持し、
+        VirtualPath::Archive を担当する。拡張子でプロバイダーを選択（find_archive_provider）。
 ```
 
 ### データフロー
 
 ユーザーがアーカイブファイルを開いたとき:
 
-1. `FileSystemRouter` がパスの拡張子を見て、対応する `ArchiveProvider` を選択する。
-2. `ArchiveFileSystemFactory::create` で `ArchiveFileSystem` を生成する。
-3. `Navigator` が `ArchiveFileSystem` を通じてエントリを列挙・表示する。
-4. アーカイブ内を移動する際も `ArchiveFileSystem::list_directory` を呼ぶ（プロバイダーへ委譲）。
+1. `FileSystemRouter::resolve` が `SchemeProvider` を先頭一致で評価し、`VirtualPath::Archive`
+   を `ArchiveSchemeProvider` が引き受ける。
+2. `ArchiveSchemeProvider::find_archive_provider` がアーカイブファイル名の拡張子（`supports()`）
+   から `ArchiveProvider` を選択する。
+3. `ArchiveFileSystemFactory::create` で `ArchiveFileSystem` を生成する。
+4. `Navigator` が `ArchiveFileSystem` を通じてエントリを列挙・表示する。
+5. アーカイブ内を移動する際も `ArchiveFileSystem::list_directory` を呼ぶ（プロバイダーへ委譲）。
+   同一アーカイブ内の移動では FS を作り直さず `ctx.current_fs` を再利用する。
+
+アーカイブ内アーカイブ（ネスト、#526）の場合は、親アーカイブの `FileSystem` を再帰的に開いて
+内側アーカイブのバイトを読み出し、**元のファイル名のまま**一時ディレクトリへ書き出してから
+プロバイダーを選択する（拡張子で decoder を選ぶ tar / gz 系のため）。一時ディレクトリは
+`ArchiveFileSystemFactory::create` の `temp_guards` として生成先の `FileSystem` が保持する。
 
 ### 読み取り専用
 
@@ -56,6 +69,10 @@ Application
 - **対応拡張子**: `.zip`
 - **依存クレート**: `zip`
 - **特記事項**: macOS メタデータ（`__MACOSX/`）を自動的に除外する。
+  唯一コンストラクタ引数を取るプロバイダーで、`ZipArchiveProvider::new(code_page)` に
+  UTF-8 フラグ未設定エントリ名の復号用コードページ番号を渡す。値は設定
+  `zip_filename_encoding`（初回起動時に `GetACP()` を保存。[configuration.md 1.3](../specs/operations/configuration.md#13-zip_filename_encoding-の初回確定)）から
+  `main.rs` が供給する。`Default` 実装は `CP_UTF8`（65001）を仮定するテスト・後方互換用。
 
 ### RarArchiveProvider
 
@@ -66,14 +83,15 @@ Application
 ### SevenZArchiveProvider
 
 - **対応拡張子**: `.7z`
-- **依存クレート**: `sevenz_rust2`
+- **依存クレート**: `sevenz-rust2`
 
 ### TarArchiveProvider
 
-- **対応拡張子**: `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tar.lz4`, `.tlz4`
+- **対応拡張子**: `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tar.lz4`, `.tlz4`
 - **依存クレート**: `tar`, `flate2`, `bzip2`, `xz2`, `zstd`, `lz4_flex`
 - **特記事項**: 複合拡張子（`.tar.gz` 等）を処理するため `supports()` をオーバーライドしている。
-  末尾の単純拡張子だけでなくパス全体を検査する実装になっている。
+  デフォルト実装の `path.extension()`（末尾の単純拡張子のみ）ではなく、ファイル名全体
+  （`path.file_name()`）に対して各拡張子の `ends_with` を試す実装になっている。
 
 ### GzArchiveProvider
 
@@ -106,16 +124,19 @@ Application
 ### CabArchiveProvider
 
 - **対応拡張子**: `.cab`
+- **依存クレート**: `cab`
 - **特記事項**: Microsoft Cabinet 形式。複数エントリを内包できる。
 
 ### IsoArchiveProvider
 
 - **対応拡張子**: `.iso`
+- **依存クレート**: `hadris-iso`
 - **特記事項**: ISO 9660 イメージをディレクトリツリーとして列挙する。
 
 ### LzhArchiveProvider
 
 - **対応拡張子**: `.lzh`, `.lha`
+- **依存クレート**: `delharc`（`lhx` feature 有効）
 - **特記事項**: LZH / LHA 形式。複数エントリを内包できる。
 
 ---
@@ -200,9 +221,19 @@ let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
     tar_provider,
     rar_provider,
     gz_provider,
+    xz_provider,
+    zst_provider,
+    lz4_provider,
+    cab_provider,
+    iso_provider,
+    lzh_provider,
     xar_provider, // 追加
 ];
 ```
+
+プロバイダーは `supports()` が真を返した**先頭のもの**が選ばれる。`TarArchiveProvider` のように
+複合拡張子を扱うプロバイダーと、`GzArchiveProvider` のように単体拡張子を扱うプロバイダーが
+競合する場合は、`supports()` の側で除外条件を書いて排他にする（現行の順序に依存しない）。
 
 ### 4. ファイルタイプ判定に拡張子を追加する（必須）
 
@@ -219,7 +250,13 @@ pub fn is_archive_extension(name: &str) -> bool {
 }
 ```
 
-複合拡張子（`.tar.xar` など）がある場合は、単純拡張子より**前**に記述すること（`ends_with` は最初にマッチしたものを使うため、`.tar.xar` を `.xar` より前に書かないと `.tar.xar` が単体扱いになる）。
+この関数は「アーカイブ拡張子か否か」の `bool` を返すだけで、**どの拡張子でマッチしたかは区別しない**。
+`||` の連鎖なので**記述順は判定結果に影響しない**（実際、既存の実装では `.tar` が `.tar.gz` より前にある）。
+
+複合拡張子（`.tar.xar` など）は、後半が単体としても列挙されていれば（この例なら `.xar`）
+追加不要で、単体非対応の場合のみ明示的に列挙する。どのプロバイダーが担当するかの排他は
+この関数ではなく、各プロバイダーの `supports()` オーバーライドで決まる
+（`TarArchiveProvider` が複合拡張子を拾い、`GzArchiveProvider` 等が `.tar.*` を除外する）。
 
 ### 5. Cargo.toml に依存クレートを追加する
 
@@ -238,30 +275,46 @@ xar = "x.y.z"  # 実際の xar クレート名・バージョンに合わせる
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::PathBuf;
+
+    fn fixture_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name)
+    }
 
     #[test]
     fn test_xar_provider_integration() {
         // テストフィクスチャを使う
         let provider = XarArchiveProvider;
-        let archive = Path::new("tests/fixtures/test.xar");
-        let entries = provider.list_entries(archive).unwrap();
+        let entries = provider.list_entries(&fixture_path("test.xar")).unwrap();
         assert!(!entries.is_empty());
     }
 }
 ```
 
-#### テストフィクスチャの配置
+フィクスチャは相対パスではなく `env!("CARGO_MANIFEST_DIR")` 起点で組み立てること
+（カレントディレクトリに依存しない）。`RarArchiveProvider` のテストを参照。
 
-実際のアーカイブファイルを `tests/fixtures/` に配置する:
+#### テストフィクスチャの用意
+
+依存クレートで書き出せる形式（ZIP / 7z / tar 系 / gz / xz / zst / lz4）は、テスト内で
+`tempfile::tempdir()` にアーカイブを生成する方式を採る。リポジトリにバイナリを置かずに済み、
+期待値もテストから読める。新しい形式もこちらを優先すること。
+
+生成できない（または生成が煩雑な）形式だけ、実ファイルを `tests/fixtures/` に置く。
+現在フィクスチャを持つのは以下の 3 形式:
 
 ```
-tests/fixtures/test.xar            # 基本的なファイル・ディレクトリ構成
-tests/fixtures/implicit_dirs.xar   # 暗黙的ディレクトリを含む構成（必要な場合）
+tests/fixtures/test.rar            # 基本的なファイル・ディレクトリ構成
+tests/fixtures/implicit_dirs.rar   # 暗黙的ディレクトリを含む構成
+tests/fixtures/test.lzh
+tests/fixtures/test.iso
 ```
 
-既存のフィクスチャ生成方法については `tests/archive_filesystem_test.rs` の
-`make_test_7z` や `zip_provider.rs` の `make_zip` ヘルパー関数を参照のこと。
+既存の生成ヘルパーは `src/infrastructure/sevenz_provider.rs` の `make_test_7z` と
+`tests/archive_filesystem_test.rs` の `make_test_zip` / `make_inner_tar_gz` を参照のこと。
 
 #### 統合テスト（任意）
 
@@ -291,8 +344,8 @@ cargo clippy -- -D warnings
 
 ## テスト戦略
 
-- **ユニットテスト**: 各プロバイダーファイル内の `#[cfg(test)]` ブロック。実ファイルまたはメモリ上で生成したアーカイブを使用する。
-- **統合テスト**: `tests/archive_filesystem_test.rs`。`ArchiveFileSystem` + プロバイダーの組み合わせを検証する。
-- **モック**: `src/tests/mocks/` の `MockArchiveProvider` はドメイン・アプリケーション層のテストで使用する。
+- **ユニットテスト**: 各プロバイダーファイル内の `#[cfg(test)]` ブロック。`tempfile::tempdir()` に生成したアーカイブ、または `tests/fixtures/` の実ファイルを使用する（上記「テストフィクスチャの用意」を参照）。
+- **統合テスト**: `tests/archive_filesystem_test.rs`。`ArchiveFileSystem` + プロバイダーの組み合わせ、ネストアーカイブを検証する。
+- **モック**: `src/tests/mocks/archive_mock.rs` の `MockArchiveProvider` / `MockFactory` はドメイン・アプリケーション層のテスト（`filesystem_router.rs` のスキーム解決テストなど）で使用する。
 
 CI は `windows-latest` のみで動作するため、Win32 API に依存しない純粋なアーカイブ操作のテストはすべてのプラットフォームで実行可能である。
