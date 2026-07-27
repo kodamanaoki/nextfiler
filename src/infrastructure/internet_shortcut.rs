@@ -92,18 +92,22 @@ mod tests {
             "web.url",
             "[InternetShortcut]\r\nURL=https://example.com/\r\n",
         );
-        assert_eq!(
-            resolve_internet_shortcut(&path),
-            ShortcutTarget::Unresolved
-        );
+        assert_eq!(resolve_internet_shortcut(&path), ShortcutTarget::Unresolved);
     }
 
     /// `URL=` を欠く／壊れた `.url`、存在しないパスも従来経路へ落とす（無反応にしない）。
     #[test]
     fn resolves_broken_url_file_as_unresolved() {
         let dir = tempfile::tempdir().unwrap();
-        let no_key = write_url_file(dir.path(), "no_key.url", "[InternetShortcut]\r\nIconIndex=0\r\n");
-        assert_eq!(resolve_internet_shortcut(&no_key), ShortcutTarget::Unresolved);
+        let no_key = write_url_file(
+            dir.path(),
+            "no_key.url",
+            "[InternetShortcut]\r\nIconIndex=0\r\n",
+        );
+        assert_eq!(
+            resolve_internet_shortcut(&no_key),
+            ShortcutTarget::Unresolved
+        );
 
         let garbage = write_url_file(dir.path(), "garbage.url", "\u{0}\u{1}\u{2}not an ini");
         assert_eq!(

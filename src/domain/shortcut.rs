@@ -40,9 +40,8 @@ pub enum ShortcutTarget {
 /// 単一ソース。片方だけに拡張子を足すと、解決ジョブへ投げたのに `Unresolved` しか返らない
 /// （＝無駄な往復）か、逆に解決されないまま従来経路へ落ちる。
 pub fn is_link_file(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url")
-    })
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"))
 }
 
 /// リンクファイル（`.lnk` / `.url`）の参照先解決バックエンド。背景ジョブ（Concurrent レーン）

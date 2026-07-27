@@ -206,8 +206,9 @@ impl FileExecuteController {
             return;
         }
 
-        let open =
-            Self::link_open_for(payload.target, |target| Self::can_open_location(state, target));
+        let open = Self::link_open_for(payload.target, |target| {
+            Self::can_open_location(state, target)
+        });
         match open {
             LinkOpen::Navigate(target) => {
                 NavigationController::navigate_to_path(
@@ -984,8 +985,9 @@ mod tests {
     #[test]
     fn link_open_for_keeps_cloud_virtual_path() {
         let cloud = VirtualPath::from_string("https://www.dropbox.com/home/Projects");
-        match FileExecuteController::link_open_for(ShortcutTarget::Location(cloud.clone()), |_| true)
-        {
+        match FileExecuteController::link_open_for(ShortcutTarget::Location(cloud.clone()), |_| {
+            true
+        }) {
             LinkOpen::Navigate(target) => assert_eq!(target, cloud),
             other => panic!("ペイン内遷移になるべき: {other:?}"),
         }

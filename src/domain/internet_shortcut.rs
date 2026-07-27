@@ -107,8 +107,12 @@ fn points_to_folder(url: &str) -> bool {
         return kind == "f";
     }
     let Some(last) = segments.last() else {
-        // ホストのみ（`https://www.dropbox.com`）はサービスのルート＝フォルダー。
-        return true;
+        // ホストのみ（`https://www.dropbox.com/` / `https://onedrive.live.com/`）は
+        // ブラウズできるフォルダーではない。各サービスのルートはパスを持つ
+        // （Dropbox は `/home`、OneDrive は疑似 FS `onedrive-root://`）ので、ここへ来るのは
+        // サービスのトップページや `?id=` を解決できなかった URL。遷移させると列挙エラーに
+        // なるだけなので、ブラウザで開かせる。
+        return false;
     };
     !has_file_extension(&decode_segment(last))
 }
@@ -133,13 +137,11 @@ fn sharing_kind_marker<'a>(host: &str, segments: &[&'a str]) -> Option<&'a str> 
 
 /// セグメントが拡張子つき（＝ファイルらしい）か。`.` の後ろが 1〜8 文字の英数字なら拡張子。
 fn has_file_extension(segment: &str) -> bool {
-    segment
-        .rsplit_once('.')
-        .is_some_and(|(stem, ext)| {
-            !stem.is_empty()
-                && (1..=8).contains(&ext.len())
-                && ext.chars().all(|c| c.is_ascii_alphanumeric())
-        })
+    segment.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (1..=8).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 /// URL パスセグメントをパーセントデコードする（`Q1%20Report.xlsx` → `Q1 Report.xlsx`）。
@@ -200,7 +202,10 @@ mod tests {
         let content = "[InternetShortcut]\r\nIconIndex=0\r\n";
         assert_eq!(parse_internet_shortcut(content), None);
         // 値が空のものも「取り出せなかった」扱いにする。
-        assert_eq!(parse_internet_shortcut("[InternetShortcut]\r\nURL=\r\n"), None);
+        assert_eq!(
+            parse_internet_shortcut("[InternetShortcut]\r\nURL=\r\n"),
+            None
+        );
         // そもそも INI でないファイル。
         assert_eq!(parse_internet_shortcut("not a shortcut at all"), None);
     }
@@ -240,7 +245,9 @@ mod tests {
     #[test]
     fn maps_cloud_folder_urls_to_virtual_path() {
         assert!(matches!(
-            cloud_location_for_url("https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"),
+            cloud_location_for_url(
+                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
+            ),
             Some(VirtualPath::SharePoint { .. })
         ));
         assert!(matches!(
@@ -259,14 +266,20 @@ mod tests {
     #[test]
     fn rejects_generic_web_urls() {
         assert_eq!(cloud_location_for_url("https://example.com"), None);
-        assert_eq!(cloud_location_for_url("https://example.com/docs/index"), None);
+        assert_eq!(
+            cloud_location_for_url("https://example.com/docs/index"),
+            None
+        );
         assert_eq!(cloud_location_for_url("http://intranet/share"), None);
         // Google Drive / Box の https URL は対象外（`from_string` もクラウドへは解釈しない）。
         assert_eq!(
             cloud_location_for_url("https://drive.google.com/drive/folders/abc123"),
             None
         );
-        assert_eq!(cloud_location_for_url("https://app.box.com/folder/123"), None);
+        assert_eq!(
+            cloud_location_for_url("https://app.box.com/folder/123"),
+            None
+        );
     }
 
     /// 共有リンクは種別マーカーで判定する。`:f:` / `1drv.ms/f/` がフォルダー。
@@ -289,7 +302,10 @@ mod tests {
             cloud_location_for_url("https://contoso.sharepoint.com/:x:/s/Team/Ec_AbC123?e=xYz"),
             None
         );
-        assert_eq!(cloud_location_for_url("https://1drv.ms/w/c/1a2b3c/AbCdEf"), None);
+        assert_eq!(
+            cloud_location_for_url("https://1drv.ms/w/c/1a2b3c/AbCdEf"),
+            None
+        );
     }
 
     /// 正規 URL は末尾セグメントの拡張子でファイルを弾く。
@@ -312,10 +328,22 @@ mod tests {
         );
     }
 
-    /// サービスのルート URL（パス無し／ホストのみ）はフォルダー扱い。
+    /// サービスの登録ルート（パスを持つ）は遷移対象。ホストのみの URL は対象外。
+    ///
+    /// `https://onedrive.live.com/` や `https://contoso-my.sharepoint.com/` は
+    /// ブラウズできるフォルダーではなくサービスのトップページで、遷移させると列挙エラーに
+    /// なる。ブラウザなら正しく開けるので従来経路へ落とす。
     #[test]
-    fn treats_service_root_as_folder() {
+    fn treats_only_pathful_urls_as_folders() {
         assert!(cloud_location_for_url("https://www.dropbox.com/home").is_some());
-        assert!(cloud_location_for_url("https://www.dropbox.com/").is_some());
+        assert!(cloud_location_for_url("https://www.dropbox.com/").is_none());
+        assert!(cloud_location_for_url("https://onedrive.live.com/").is_none());
+        assert!(cloud_location_for_url("https://contoso-my.sharepoint.com/").is_none());
+        assert!(cloud_location_for_url("https://contoso.sharepoint.com/").is_none());
+        // `?id=` 付きのポータル URL は正規のパスへ解決されるので遷移できる。
+        assert!(
+            cloud_location_for_url("https://onedrive.live.com/?id=%2FDocuments%2FPhotos").is_some(),
+            "`?id=` はパスへ解決されるので対象"
+        );
     }
 }
