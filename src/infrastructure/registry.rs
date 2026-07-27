@@ -210,6 +210,23 @@ mod tests {
         assert_eq!(key.read_binary("NextfilerNoSuchValue"), None);
     }
 
+    /// 空の値名でキーの**既定値**が読めること。`preview_resolver` の CLSID 解決はこの規約に
+    /// 乗っているため（`HKCR\.ext` の既定値 = ProgID、`shellex\{...}` の既定値 = CLSID）、
+    /// ここが崩れるとプレビューハンドラが一切引けなくなる。
+    ///
+    /// どの拡張子が既定値を持つかは環境依存なので特定のキーは指定せず、「HKCR の拡張子キーの
+    /// うち既定値を持つものが在る」ことだけを主張する。
+    #[test]
+    fn read_string_reads_key_default_value() {
+        let with_default = enum_subkeys(HKEY_CLASSES_ROOT, "")
+            .into_iter()
+            .filter(|k| k.starts_with('.'))
+            .filter_map(|k| RegKey::open(HKEY_CLASSES_ROOT, &k)?.read_string(""))
+            .next();
+        let progid = with_default.expect("HKCR の拡張子キーに既定値(ProgID)を持つものが在る");
+        assert!(!progid.is_empty());
+    }
+
     /// 列挙は開けたキーで結果を返し、開けないキーでは空（`Err` を投げず既定へ落ちる）。
     #[test]
     fn enum_subkeys_returns_empty_for_missing_key() {
