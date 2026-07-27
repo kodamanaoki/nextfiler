@@ -258,6 +258,12 @@ impl VirtualPath {
 
     // ─── 型チェック ───────────────────────────────────────────────────────
 
+    /// ローカルの物理パスかどうか（#882）。ショートカット（`.lnk`）の生成先や
+    /// リンク先のように、シェルが実体のパスを要求する操作の可否判定に使う。
+    pub fn is_physical(&self) -> bool {
+        matches!(self, Self::Physical(_))
+    }
+
     /// 圧縮ファイル内かどうか
     pub fn is_in_archive(&self) -> bool {
         matches!(self, Self::Archive { .. })

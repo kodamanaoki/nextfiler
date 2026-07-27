@@ -49,6 +49,13 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        // ショートカット（`.lnk`）作成（#882）。Ctrl+Shift ドロップ（#590）と同じ生成ジョブへ
+        // 合流し、宛先だけがアクティブペインのカレントに固定される。
+        if id_val == menu::IDM_FILE_CREATE_SHORTCUT {
+            FileOperationController::handle_create_shortcuts(state);
+            return Some(LRESULT(0));
+        }
+
         // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。
         {
             use crate::presentation::itemviews::clipboard::path_text::PathTextKind;

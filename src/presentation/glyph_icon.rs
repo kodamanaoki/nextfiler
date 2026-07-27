@@ -40,6 +40,8 @@ pub mod glyph {
     pub const RENAME: u16 = 0xE8AC;
     /// 新規フォルダー作成。
     pub const NEW_FOLDER: u16 = 0xE8F4;
+    /// ショートカット作成（`Link`＝鎖）。選択項目への `.lnk` を作る（#882）。
+    pub const LINK: u16 = 0xE71B;
     pub const UP: u16 = 0xE74A;
     /// 履歴を戻る（`Back`）。コマンドバーのナビゲーションボタン（#1038）。
     pub const BACK: u16 = 0xE72B;

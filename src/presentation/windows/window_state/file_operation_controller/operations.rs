@@ -997,14 +997,18 @@ impl FileOperationController {
         target_dir: PathBuf,
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     ) {
-        // 生成パスを投入前に一意化して確定させる（Undo が生成物を特定できるようにする, #541 と同方針）。
-        let mut items: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(paths.len());
-        let mut taken: Vec<PathBuf> = Vec::new();
-        for (src, name) in paths.iter().zip(names.iter()) {
-            let lnk = Self::unique_shortcut_path(dest_fs.as_ref(), &target_dir, name, &taken);
-            taken.push(lnk.clone());
-            items.push((src.clone(), lnk));
-        }
+        let targets: Vec<(PathBuf, String)> = paths.into_iter().zip(names).collect();
+        let items = Self::plan_shortcuts(dest_fs.as_ref(), &target_dir, &targets);
+        Self::submit_shortcuts(state, items, dest_fs);
+    }
+
+    /// 生成計画 `items`（`(リンク先, .lnk フルパス)`）をジョブへ投入し、Undo（生成物削除）も
+    /// 記録する（#590, #882）。空なら何もしない。ドロップ（#590）とコマンド（#882）の共通後段。
+    fn submit_shortcuts(
+        state: &mut WindowState,
+        items: Vec<(PathBuf, PathBuf)>,
+        dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -1018,9 +1022,82 @@ impl FileOperationController {
         });
     }
 
+    /// 選択項目 `targets`（`(リンク先, 表示名)`）から、`dir` 直下へ作る `.lnk` の生成計画
+    /// `(リンク先, .lnk フルパス)` を組む（#590, #882）。
+    ///
+    /// 生成パスは**投入前に**一意化して確定させる（Undo が生成物を特定できるようにする,
+    /// #541 と同方針）。`..` はカレントの親そのものなので作成対象にしない。リンク先にできるのは
+    /// ローカルの実体パス（絶対パス）だけで、クラウドの合成パス（`gdrive://{id}` 等）は落とす
+    /// （`IShellLinkW::SetPath` はローカル物理パスしか受け付けない）。
+    fn plan_shortcuts(
+        fs: &dyn crate::domain::FileSystem,
+        dir: &std::path::Path,
+        targets: &[(PathBuf, String)],
+    ) -> Vec<(PathBuf, PathBuf)> {
+        let mut items: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(targets.len());
+        let mut taken: Vec<PathBuf> = Vec::new();
+        for (src, name) in targets.iter().filter(|(p, n)| n != ".." && p.is_absolute()) {
+            let lnk = Self::unique_shortcut_path(fs, dir, name, &taken);
+            taken.push(lnk.clone());
+            items.push((src.clone(), lnk));
+        }
+        items
+    }
+
+    /// 選択項目へのショートカット（`.lnk`）をカレントフォルダーへ作成する（#882）。
+    ///
+    /// 生成先はアクティブペインのカレントで、Ctrl+Shift ドロップ（#590）と同じジョブ・同じ
+    /// 命名規則（`<元名> - ショートカット.lnk`、衝突時は連番）へ合流する。したがって Undo /
+    /// Redo もドロップ版とまったく同じに効く。
+    ///
+    /// カレントがローカルの物理フォルダーでなければ作れない（`.lnk` はローカルパスを指す
+    /// シェルの仕組み）。コマンドはレジストリの `local_dest` で既にグレーアウトしているが、
+    /// メニューを開いたあとにペインが変わることもあるため、ここでも判定してトーストで返す。
+    pub fn handle_create_shortcuts(state: &mut WindowState) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let dest_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+        let dest_path = state.ui.pane_manager.panes[active_idx].get_current_path();
+        let dest_dir = dest_path.fs_boundary_path();
+        let dest_ok = dest_path.is_physical()
+            && is_same_filesystem(dest_fs.as_ref(), state.services.file_system.as_ref())
+            && dest_fs.as_writable().is_some();
+
+        // 対象が非ローカル（クラウド／アーカイブ／疑似 FS）なら `plan_shortcuts` が空を返す。
+        // 宛先不可と合わせて、同じ「ローカル限定」の警告で返す。
+        let items = if dest_ok {
+            let targets = Self::get_selected_items(state);
+            Self::plan_shortcuts(dest_fs.as_ref(), &dest_dir, &targets)
+        } else {
+            Vec::new()
+        };
+        if items.is_empty() {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-shortcut-local-only"
+                )));
+            }
+            return;
+        }
+
+        // 完了後の再列挙で、作成した `.lnk` へカーソルを合わせる（#1049 の既存機構）。名前は
+        // いま確定した生成パスからしか分からないので、投入時に積んでおく。
+        if let Some(name) = items
+            .first()
+            .and_then(|(_, lnk)| lnk.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+        {
+            state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .select_after_op = Some(name);
+        }
+        Self::submit_shortcuts(state, items, dest_fs);
+    }
+
     /// 宛先ディレクトリ内で衝突しないショートカット `.lnk` のフルパスを決める。基底は Explorer 準拠で
-    /// 「`<元名> - ショートカット.lnk`」（元の拡張子を名前に残す）。既存または同一ドロップ内で衝突
-    /// する場合は「 (2)」「 (3)」… を付す。`taken` は同一ドロップで既に確定した分。
+    /// 「`<元名> - ショートカット.lnk`」（元の拡張子を名前に残す）。既存または同一操作内で衝突
+    /// する場合は「 (2)」「 (3)」… を付す。`taken` は同一操作で既に確定した分。
     fn unique_shortcut_path(
         fs: &dyn crate::domain::FileSystem,
         dir: &std::path::Path,
@@ -2338,6 +2415,72 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ショートカット生成計画（#882, #590）の一意化。基底名は Explorer 準拠の
+    /// 「`<元名> - ショートカット.lnk`」で、**既存の `.lnk`** とも **同一操作内で確定済みの分**
+    /// とも衝突させない。連番は投入前に確定させる必要がある（Undo が生成物を特定できるように
+    /// するため, #541 と同方針）ので、`fs.exists` だけでは足りず `taken` も見る。
+    #[test]
+    fn plan_shortcuts_numbers_around_existing_and_planned() {
+        use crate::tests::mocks::MockFileSystem;
+
+        // 接尾辞は i18n（`shortcut-name-suffix`）由来なので、期待値も同じ値から組む。
+        let suffix = crate::fl!("shortcut-name-suffix");
+        let existing = format!("C:\\dir\\a.txt{suffix}.lnk");
+        let fs = MockFileSystem::new(vec![existing.as_str()]);
+
+        let targets = vec![
+            (PathBuf::from("C:\\src\\a.txt"), "a.txt".to_string()),
+            // 同じ名前をもう 1 件。まだ実体は無いが `taken` で衝突を避ける。
+            (PathBuf::from("C:\\other\\a.txt"), "a.txt".to_string()),
+        ];
+        let plan =
+            FileOperationController::plan_shortcuts(&fs, std::path::Path::new("C:\\dir"), &targets);
+
+        assert_eq!(
+            plan,
+            vec![
+                (
+                    PathBuf::from("C:\\src\\a.txt"),
+                    PathBuf::from(format!("C:\\dir\\a.txt{suffix} (2).lnk")),
+                ),
+                (
+                    PathBuf::from("C:\\other\\a.txt"),
+                    PathBuf::from(format!("C:\\dir\\a.txt{suffix} (3).lnk")),
+                ),
+            ],
+            "既存 `.lnk` と計画済みの分の両方を避けて連番が付くべき"
+        );
+    }
+
+    /// リンク先にできない選択は計画から落とす（#882）。
+    ///
+    /// `..` はカレントの親そのもので作成対象ではない（#862 の完全削除で同じ穴が空いていた）。
+    /// クラウドの合成パス（`gdrive://{id}` 等）は `IShellLinkW::SetPath` が受け付けない。
+    /// どちらも「対象が 1 件も残らない ＝ 警告して no-op」へ落ちる入口になる。
+    #[test]
+    fn plan_shortcuts_skips_parent_entry_and_non_local_targets() {
+        use crate::tests::mocks::MockFileSystem;
+
+        let fs = MockFileSystem::new(vec![]);
+        let targets = vec![
+            (PathBuf::from("C:\\"), "..".to_string()),
+            (PathBuf::from("gdrive://file-id"), "cloud.txt".to_string()),
+            (PathBuf::from("C:\\src\\ok.txt"), "ok.txt".to_string()),
+        ];
+        let plan =
+            FileOperationController::plan_shortcuts(&fs, std::path::Path::new("C:\\dir"), &targets);
+
+        let suffix = crate::fl!("shortcut-name-suffix");
+        assert_eq!(
+            plan,
+            vec![(
+                PathBuf::from("C:\\src\\ok.txt"),
+                PathBuf::from(format!("C:\\dir\\ok.txt{suffix}.lnk")),
+            )],
+            "`..` とクラウド項目は落とし、ローカルの実体だけを残すべき"
+        );
+    }
 
     /// インラインリネーム（#899）の開始判断。フォーカス行が何かで 3 通りに分かれる。
     ///

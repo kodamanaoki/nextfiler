@@ -380,6 +380,14 @@ impl StatusUiController {
             // 検索結果ロケーション（#482）は書き込み可否が base FS 由来で `writable == true` に
             // なるが、実体のある宛先を持たない。`handle_clipboard_paste` の拒否条件と揃える。
             has_real_dest: !pane.get_current_path().is_search(),
+            // ショートカット作成（#882）の生成先になれるのはローカルの物理フォルダーだけ。
+            // FS の同一性だけでなくパス種別も見るのは、ごみ箱（`VirtualPath::Shell`）のように
+            // ローカル FS を共有しつつ実体のフォルダーではないロケーションがあるため。
+            local_dest: pane.get_current_path().is_physical()
+                && crate::domain::file_system::is_same_filesystem(
+                    pane.get_current_fs().as_ref(),
+                    state.services.file_system.as_ref(),
+                ),
             // 履歴の戻る / 進む（#900）はタブごとの Navigator が持つ。ペインではなく
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
             can_go_back: pane.active_tab().navigator.can_go_back(),
