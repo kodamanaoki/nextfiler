@@ -1,4 +1,5 @@
 use super::WindowState;
+use super::file_operation_controller::FileOperationController;
 use super::tab::SelectionRestore;
 use super::{DirWatcherController, RolesController, StatusUiController};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
@@ -426,10 +427,6 @@ impl DirectoryListingController {
             }
         }
 
-        // 新規作成物（#884）が載っていればその場編集を開始する。監視差分が先に行を挿していれば
-        // そちらで消費済みで、ここは監視が張れない/溢れた場合の受け皿になる。
-        crate::presentation::windows::window_state::file_operation_controller::FileOperationController::try_begin_pending_create_rename(state, pane_index);
-
         if pane_index == state.ui.pane_manager.active_pane_index {
             // モデル再構築後のフィルタモード処理（#644）。同一ディレクトリの refresh（ファイル操作
             // 完了・監視）なら未フィルタの新モデルへ照合語を再適用して維持し、別ディレクトリへの
@@ -720,6 +717,10 @@ impl DirectoryListingController {
                 lv.set_focus();
             }
         }
+
+        // 一覧が落ち着いた**最後**に、新規作成物（#884）のその場編集を始める。ここより前だと
+        // 直後の `apply_fs_events`（作成イベントの遅延適用）が差分でモデルを触って編集を畳む。
+        FileOperationController::try_begin_pending_create_rename(state, pane_idx);
     }
 
     /// `WM_APP_LIST_DIR_PARTIAL` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。

@@ -56,23 +56,23 @@ fn copy_path_submenu(
     )
 }
 
-/// コンテキストメニューの「新規作成」サブメニュー（#884）を組み立て、載せたテンプレートの
-/// 並びを返す。
+/// コンテキストメニューの「新規作成」サブメニュー（#884）を組み立てる。
 ///
-/// 中身は「フォルダー」「空のファイル」＋シェルのテンプレート（`ShellNew`, `.txt` / `.docx` …）。
+/// 中身は「フォルダー」「空のファイル」＋シェルのテンプレート（`ShellNew`, `.docx` / `.zip` …）。
 /// テンプレートは実体をローカルへ直接書くため、カレントがローカルの物理フォルダーでないときは
-/// 並べない（`local_ok` が false）。id はメニュー内の並び順から `SHELLNEW_CMD_FIRST + index` で
-/// 振り、帯（256 枠）に収まらない分は載せない。
+/// 並べない（`local_ok` が false）。
+///
+/// id は [`shell_new::templates`](crate::infrastructure::shell_new::templates) の並び順から
+/// `SHELLNEW_CMD_FIRST + index` で振る。**実行側も同じ関数を index で引く**ので、対応表を
+/// どこかへ控える必要はない（あの一覧はプロセス内で不変な `OnceLock` キャッシュ）。帯
+/// （256 枠）に収まらない分は載せない。
 ///
 /// `HMENU` の確保に失敗したときは `None`（呼び出し側はフラットな「新規作成」項目へ戻す）。
 fn new_item_submenu(
     icon_color: windows::Win32::Foundation::COLORREF,
     icon_px: i32,
     local_ok: bool,
-) -> Option<(
-    crate::presentation::components::menu_builder::MenuBuilder,
-    Vec<crate::infrastructure::shell_new::ShellNewTemplate>,
-)> {
+) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
     use crate::presentation::components::menu_builder::MenuBuilder;
     use crate::presentation::glyph_icon::glyph;
 
@@ -86,22 +86,17 @@ fn new_item_submenu(
         )
         .add_item(menu::IDM_FILE_NEW, &crate::fl!("menu-new-file-item"));
 
-    let templates: Vec<_> = if local_ok {
-        crate::infrastructure::shell_new::templates()
-            .iter()
-            .take(menu::SHELLNEW_CMD_CAPACITY)
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if !templates.is_empty() {
-        builder = builder.add_separator();
-        for (index, t) in templates.iter().enumerate() {
-            builder = builder.add_item(menu::SHELLNEW_CMD_FIRST + index, &t.display_name);
+    if local_ok {
+        let templates = crate::infrastructure::shell_new::templates();
+        let shown = templates.len().min(menu::SHELLNEW_CMD_CAPACITY);
+        if shown > 0 {
+            builder = builder.add_separator();
+            for (index, t) in templates[..shown].iter().enumerate() {
+                builder = builder.add_item(menu::SHELLNEW_CMD_FIRST + index, &t.display_name);
+            }
         }
     }
-    Some((builder, templates))
+    Some(builder)
 }
 
 pub struct MainWindowActions;
@@ -157,17 +152,22 @@ impl MainWindowActions {
                     return LRESULT(0);
                 }
 
-                // 選択状態を確認
+                // 項目向けメニューか、フォルダー向け（新規作成・貼り付け）メニューか。
+                //
+                // 判定は**カーソルの下に行があるか**（#884）。フォーカス行の有無では代用できない:
+                // 一覧には列挙直後から必ずフォーカス行があり、余白を右クリックしてもそれは動かない
+                // ため、常に項目向けメニューになって「新規作成」へ辿り着けなかった（実機で確認）。
+                // Explorer と同じく、余白の右クリックはフォルダー向けメニューを出す。行の上での
+                // 右クリックは `WM_RBUTTONDOWN` / `WM_RBUTTONUP` が既にその行を単独選択している。
                 let mut has_selection = false;
                 let mut selected_is_dir = false;
                 let mut selected_is_registered = false;
                 let mut selected_is_pinned = false;
                 if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
-                    && let Some(index) = lv.get_focused_item_index()
-                    && index >= 0
+                    && let Some(index) = lv.index_at_point(point.x, point.y)
                 {
                     has_selection = true;
-                    if let Some(item) = lv.item_at(index as usize)
+                    if let Some(item) = lv.item_at(index)
                         && item.file_type == crate::domain::FileType::Directory
                     {
                         selected_is_dir = true;
@@ -316,23 +316,18 @@ impl MainWindowActions {
                         // 選択なし: 新規作成・更新メニュー
                         //
                         // 「新規作成」はサブメニュー（#884）。フォルダー / 空ファイルに加えて、
-                        // ローカルならシェルのテンプレート（`ShellNew`）を並べる。載せた並びは
-                        // `WM_COMMAND` の id → テンプレート解決に要るので state へ控える
-                        // （`HMENU` 確保に失敗したらフラットな従来項目へ戻す）。
+                        // ローカルならシェルのテンプレート（`ShellNew`）を並べる（`HMENU` 確保に
+                        // 失敗したらフラットな従来項目へ戻す）。
                         let local_ok = FileOperationController::local_physical_dest_ok(state, idx);
                         let builder = match new_item_submenu(icon_color, icon_px, local_ok) {
-                            Some((submenu, templates)) => {
-                                state.ui.shell_new_menu = templates;
+                            Some(submenu) => {
                                 builder.add_submenu(submenu, &crate::fl!("menu-new-submenu"))
                             }
-                            None => {
-                                state.ui.shell_new_menu.clear();
-                                builder.add_icon_item(
-                                    menu::IDM_DIR_NEW,
-                                    &crate::fl!("menu-dir-new"),
-                                    glyph::NEW_FOLDER,
-                                )
-                            }
+                            None => builder.add_icon_item(
+                                menu::IDM_DIR_NEW,
+                                &crate::fl!("menu-dir-new"),
+                                glyph::NEW_FOLDER,
+                            ),
                         };
                         let builder = builder.add_separator().add_icon_item(
                             menu::IDM_VIEW_REFRESH,

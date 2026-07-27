@@ -24,8 +24,8 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
-        // 「新規作成」テンプレート（#884）。id は固定ではなく、直前に組み立てたサブメニューの
-        // 並び順に振った動的帯なので、index へ戻して `shell_new_menu` から引く。
+        // 「新規作成」テンプレート（#884）。id は固定ではなくテンプレート一覧の並び順に振った
+        // 動的帯なので、index へ戻して同じ一覧を引く（メニューはその一覧の先頭 n 件を載せる）。
         if let Some(index) = menu::shellnew_cmd_index(id_val) {
             FileOperationController::handle_create_from_template(state, index);
             return Some(LRESULT(0));

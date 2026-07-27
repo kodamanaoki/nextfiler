@@ -350,10 +350,6 @@ impl DirWatcherController {
             DirWatcherController::apply_one_list_diff(state, pane_index, view_id, diff, item);
         }
 
-        // 差分で新規作成物（#884）の行が現れていれば、そこでその場編集を開始する。ローカルでは
-        // 通常この経路が最速で行を挿す（フル再列挙側にも同じ受け皿がある）。
-        crate::presentation::windows::window_state::file_operation_controller::FileOperationController::try_begin_pending_create_rename(state, pane_index);
-
         // 新規に可視となったアイテムのロール解決を投入する（既存の解決済みは安定キーで保持）。
         let viewport = state.ui.pane_manager.panes[pane_index]
             .active_tab()

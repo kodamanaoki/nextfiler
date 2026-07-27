@@ -312,9 +312,9 @@ impl FileOperationController {
 
     /// シェルの「新規作成」テンプレートからカレントフォルダーへファイルを作る（#884）。
     ///
-    /// `menu_index` は直前に組み立てたサブメニューの並び（`state.ui.shell_new_menu`）における
-    /// 位置。生成名は Explorer 準拠で「新しい&lt;種別名&gt;.&lt;拡張子&gt;」、衝突時は `(2)`, `(3)` … と
-    /// 送る（[`Self::unique_template_name`]）。
+    /// `menu_index` は [`shell_new::templates`](crate::infrastructure::shell_new::templates) に
+    /// おける位置（サブメニューは同じ並びの先頭 n 件を載せるので、メニュー上の位置と一致する）。
+    /// 生成名は Explorer 準拠で、衝突時は `(2)`, `(3)` … と送る（[`Self::unique_template_name`]）。
     ///
     /// テンプレートの実体はローカルのファイルシステムへ直接書くため、カレントがローカルの物理
     /// フォルダーでなければ作れない。メニューには載せていないが、開いたあとにペインが変わる
@@ -323,7 +323,10 @@ impl FileOperationController {
         use crate::presentation::components::toast_notification::ToastOptions;
 
         let active_idx = state.ui.pane_manager.active_pane_index;
-        let Some(template) = state.ui.shell_new_menu.get(menu_index).cloned() else {
+        let Some(template) = crate::infrastructure::shell_new::templates()
+            .get(menu_index)
+            .cloned()
+        else {
             return;
         };
         if !Self::local_physical_dest_ok(state, active_idx) {
@@ -392,9 +395,12 @@ impl FileOperationController {
 
     /// 一覧が更新されたとき、新規作成物（#884）が現れていればその場編集を開始する。
     ///
-    /// 監視差分（`apply_fs_events`）とフル再列挙（`apply_items_to_pane`）の**両方**から呼ぶ。
-    /// ローカルでは通常前者が先に行を挿し、監視が張れていない・溢れた場合は後者が拾う。
-    /// 見つかるまで保留値は消費しない（作成ジョブの完了と一覧更新の順序は保証されないため）。
+    /// 呼ぶのは**フル再列挙の反映後**（`apply_items_to_pane`）だけ。ファイル監視の差分
+    /// （`apply_fs_events`）はより早く行を挿すが、そこで始めた編集は作成ジョブ完了後の再列挙
+    /// （`set_model` が選択とスクロールを作り直す）に踏み潰されて消える——実機で確認した。
+    ///
+    /// 再列挙は作成ジョブの完了時（`refresh_ui_after_op`）に必ず走る。行がまだ無ければ保留値は
+    /// 消費せず、次の再列挙に持ち越す（作成の完了と一覧更新の順序は保証されないため）。
     pub(in crate::presentation::windows::window_state) fn try_begin_pending_create_rename(
         state: &mut WindowState,
         pane_index: usize,
