@@ -818,4 +818,51 @@ mod tests {
             ErrorSeverity::Recoverable
         );
     }
+
+    /// 解決の途中でユーザーが別の場所へ移動したら、その解決は捨てる（#1054）。
+    ///
+    /// 応答しない参照先の解決は数秒かかる。その間に移動したユーザーを、後から届いた結果で
+    /// 引き戻してはいけない。ナビゲーションの唯一の入口 `request_navigation` で捨てる。
+    #[test]
+    fn navigation_cancels_pending_shortcut_resolution() {
+        let pane_fs =
+            Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\elsewhere"]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let lnk = PathBuf::from("C:\\slow.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "slow.lnk", null_window());
+        let pending = state
+            .ui
+            .in_flight_shortcut
+            .expect("解決ジョブが投入済みのはず");
+
+        // ユーザーが別の場所へ移動する。
+        NavigationController::navigate_to_path(
+            &mut state,
+            null_window(),
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+
+        assert!(
+            state.ui.in_flight_shortcut.is_none(),
+            "移動したら解決待ちは捨てるべき"
+        );
+
+        // 遅れて届いた結果は採用しない（`job_id` が一致しない）。
+        let stale = crate::application::job_manager::ShortcutResolvedPayload {
+            job_id: pending,
+            pane_index: 0,
+            lnk_path: lnk,
+            target: ShortcutTarget::Directory(PathBuf::from("C:\\link_target")),
+        };
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), stale);
+        assert!(
+            state.ui.in_flight_shortcut.is_none(),
+            "捨てた解決で状態を書き換えないべき"
+        );
+    }
 }

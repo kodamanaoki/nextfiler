@@ -201,7 +201,9 @@ pub struct UIState {
     pub clipboard: crate::presentation::itemviews::clipboard::ClipboardState,
 
     /// 進行中のショートカット（`.lnk`）参照先解決ジョブ（#1054）。解決は応答しない参照先で
-    /// 待たされうるため、次の「開く」やペイン離脱の際にこれをキャンセルして古い結果を捨てる。
+    /// 待たされうるので、次の「開く」と**あらゆるナビゲーション**
+    /// （`NavigationController::request_navigation`）でキャンセルし、古い結果を捨てる。
+    /// 受信側は本値と `job_id` が一致する結果だけを採用する。
     pub in_flight_shortcut: Option<crate::application::job_manager::JobId>,
 }
 

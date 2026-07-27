@@ -433,6 +433,18 @@ impl NavigationController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
+        // #1054: 進行中の `.lnk` 参照先解決を捨てる。応答しない参照先を開いた後にユーザーが
+        // 別の場所へ移動した場合、後から届いた解決結果でそこへ引き戻してしまうため。
+        //
+        // 対象は**場所が変わる**ナビゲーションだけ。同一パスの再列挙（`Replace` ＝手動更新・
+        // 監視由来の refresh）で捨てると、解決待ちの最中にフォルダーが更新されただけで
+        // 「開く」が無反応に終わる。解決結果による遷移自体は投入前に in-flight を空にして
+        // いるので、ここで自分をキャンセルすることはない。
+        if req.kind != crate::application::navigator::NavKind::Replace
+            && let Some(pending) = state.ui.in_flight_shortcut.take()
+        {
+            jm.request_cancel(pending);
+        }
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
             return;
         };
