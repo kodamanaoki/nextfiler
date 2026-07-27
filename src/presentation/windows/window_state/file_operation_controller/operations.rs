@@ -349,14 +349,13 @@ impl FileOperationController {
             })
         };
         let created = current_path.join(&name);
-        let record = OperationRecord::Create {
-            fs: active_fs.clone(),
-            created: created.clone(),
-            name: name.clone(),
-            kind: CreateKind::File {
-                parent: current_path.clone(),
-            },
-        };
+        let record = Self::template_create_record(
+            active_fs.clone(),
+            &current_path,
+            &created,
+            &name,
+            &template,
+        );
         Self::with_job_manager_recorded(state, Some(record), |jm| {
             jm.request_create_from_template(template, created)
         });
@@ -367,12 +366,34 @@ impl FileOperationController {
             .pending_create_rename = Some(name);
     }
 
+    /// テンプレート作成（#884）の Undo/Redo レコードを組み立てる。
+    ///
+    /// **`CreateKind::File` にしてはいけない**。あちらの Redo は空ファイルの作成なので、
+    /// `.zip`（`Data`）や Office のひな形（`FileName`）が Undo → Redo で 0 バイトに化ける
+    /// （PR #1067 レビュー P1）。テンプレートは値なのでそのまま記録に持てる。
+    fn template_create_record(
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        parent: &std::path::Path,
+        created: &std::path::Path,
+        name: &str,
+        template: &crate::domain::shell_new::ShellNewTemplate,
+    ) -> OperationRecord {
+        OperationRecord::Create {
+            fs,
+            created: created.to_path_buf(),
+            name: name.to_string(),
+            kind: CreateKind::FromTemplate {
+                parent: parent.to_path_buf(),
+                template: template.clone(),
+            },
+        }
+    }
+
     /// テンプレートから作るファイルの一意名を決める（#884）。
     ///
     /// 基底名はレジストリの `ShellNew\ItemName`（`.zip` の「新しい圧縮された (ZIP) フォルダー」等）を
-    /// 優先し、無ければ種別名から「新しい&lt;種別名&gt;」を組み立てる。既存と衝突したら Explorer と
-    /// 同じく「…… (2)」と**拡張子の手前**へ連番を入れる（末尾に付けると拡張子が変わって
-    /// 関連付けが外れる）。
+    /// 優先し、無ければ種別名から「新しい&lt;種別名&gt;」を i18n で組み立てる。連番の付け方は
+    /// [`Self::unique_name_with_stem`]。
     fn unique_template_name<F>(
         template: &crate::domain::shell_new::ShellNewTemplate,
         exists: F,
@@ -383,7 +404,19 @@ impl FileOperationController {
         let stem = template.item_name.clone().unwrap_or_else(|| {
             crate::fl!("shellnew-item-name", kind = template.display_name.clone())
         });
-        let ext = &template.extension;
+        Self::unique_name_with_stem(&stem, &template.extension, exists)
+    }
+
+    /// `<stem><ext>` を基底に、衝突していれば Explorer と同じく「…… (2)」「…… (3)」と
+    /// **拡張子の手前**へ連番を入れる（末尾に付けると拡張子が変わって関連付けが外れる）。
+    ///
+    /// i18n に触れない純関数として切り出してある（[`Self::unique_template_name`] は基底名の
+    /// 決め方だけを持つ）。連番規則のテストがグローバルな翻訳ローダーの初期化順に左右されない
+    /// ようにするため——`fl!` はローダー未初期化だとキー文字列を返し、単体実行だけ落ちる。
+    fn unique_name_with_stem<F>(stem: &str, ext: &str, exists: F) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut name = format!("{stem}{ext}");
         let mut counter = 2;
         while exists(&name) {
@@ -2593,52 +2626,98 @@ mod tests {
         );
     }
 
-    /// テンプレートから作るファイル名（#884）。連番は**拡張子の手前**へ入れること。
+    /// テンプレートから作るファイル名の連番規則（#884）。連番は**拡張子の手前**へ入れること。
     ///
     /// 末尾に付けると `新しいテキスト ドキュメント.txt (2)` になり、拡張子が変わって関連付けが
-    /// 外れる（Explorer は `... (2).txt`）。
+    /// 外れる（Explorer は `... (2).txt`）。i18n には触れない純関数を直接検証する——`fl!` は
+    /// 翻訳ローダー未初期化だとキー文字列を返すため、基底名込みで検証するとテストの単体実行が
+    /// 他テストによるローダー初期化の有無で揺れる（PR #1067 レビュー P2）。
     #[test]
-    fn unique_template_name_inserts_counter_before_extension() {
-        use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
-
-        let template = ShellNewTemplate {
-            extension: ".txt".to_string(),
-            display_name: "テキスト ドキュメント".to_string(),
-            item_name: None,
-            content: ShellNewContent::NullFile,
-        };
-        let base = FileOperationController::unique_template_name(&template, |_| false);
-        assert!(base.ends_with(".txt"), "拡張子が付く: {base}");
-        assert!(
-            base.contains("テキスト ドキュメント"),
-            "種別名が入る: {base}"
-        );
+    fn unique_name_with_stem_inserts_counter_before_extension() {
+        let stem = "新しいテキスト ドキュメント";
+        let base = FileOperationController::unique_name_with_stem(stem, ".txt", |_| false);
+        assert_eq!(base, "新しいテキスト ドキュメント.txt");
 
         // 基底と (2) が既存なら (3) まで送る。
-        let stem = base.trim_end_matches(".txt").to_string();
         let taken = [base.clone(), format!("{stem} (2).txt")];
-        let next = FileOperationController::unique_template_name(&template, |n| {
+        let next = FileOperationController::unique_name_with_stem(stem, ".txt", |n| {
             taken.iter().any(|t| t == n)
         });
-        assert_eq!(next, format!("{stem} (3).txt"));
+        assert_eq!(next, "新しいテキスト ドキュメント (3).txt");
     }
 
-    /// 拡張子の無いテンプレート名でも壊れないこと（`ShellNew` は拡張子キー配下にしか無いので
-    /// 実際には起きないが、命名規則が拡張子の有無に依存していないことを示す）。
+    /// 拡張子の無い基底名でも壊れないこと（`ShellNew` は拡張子キー配下にしか無いので実際には
+    /// 起きないが、命名規則が拡張子の有無に依存していないことを示す）。
     #[test]
-    fn unique_template_name_handles_dotless_extension() {
+    fn unique_name_with_stem_handles_dotless_extension() {
+        let first = FileOperationController::unique_name_with_stem("Thing", "", |_| false);
+        assert_eq!(first, "Thing");
+        let second =
+            FileOperationController::unique_name_with_stem("Thing", "", |n| n == first.as_str());
+        assert_eq!(second, "Thing (2)");
+    }
+
+    /// 基底名は `ShellNew\ItemName` を優先すること（#884）。i18n の「新しい〜」は
+    /// `ItemName` が無いときのフォールバック。
+    #[test]
+    fn unique_template_name_prefers_registry_item_name() {
         use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
 
         let template = ShellNewTemplate {
-            extension: String::new(),
-            display_name: "Thing".to_string(),
-            item_name: None,
-            content: ShellNewContent::NullFile,
+            extension: ".zip".to_string(),
+            display_name: "圧縮 (zip 形式) フォルダー".to_string(),
+            item_name: Some("新しい圧縮された (ZIP) フォルダー".to_string()),
+            content: ShellNewContent::Data(vec![]),
         };
-        let first = FileOperationController::unique_template_name(&template, |_| false);
-        let second =
-            FileOperationController::unique_template_name(&template, |n| n == first.as_str());
-        assert_eq!(second, format!("{first} (2)"));
+        assert_eq!(
+            FileOperationController::unique_template_name(&template, |_| false),
+            "新しい圧縮された (ZIP) フォルダー.zip",
+            "メニュー表示名（display_name）ではなく ItemName を使う"
+        );
+    }
+
+    /// テンプレート作成の履歴は中身を保持すること（#884、PR #1067 レビュー P1）。
+    ///
+    /// `CreateKind::File` で記録すると Redo が `request_create_file`（空ファイル作成）へ落ち、
+    /// `.zip` や Office のひな形が Undo → Redo で 0 バイトに化ける。`submit_forward` 側の
+    /// 取り違えは列挙が網羅的なのでコンパイルが防ぐが、**どちらの種別で記録するか**は防げない。
+    #[test]
+    fn template_create_record_keeps_template_for_redo() {
+        use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
+        use crate::presentation::windows::window_state::undo_controller::CreateKind;
+        use crate::tests::mocks::MockFileSystem;
+
+        let template = ShellNewTemplate {
+            extension: ".zip".to_string(),
+            display_name: "圧縮 (zip 形式) フォルダー".to_string(),
+            item_name: Some("新しい圧縮された (ZIP) フォルダー".to_string()),
+            content: ShellNewContent::Data(vec![0x50, 0x4B, 0x05, 0x06]),
+        };
+        let record = FileOperationController::template_create_record(
+            std::sync::Arc::new(MockFileSystem::new(vec![])),
+            std::path::Path::new("C:\\dir"),
+            std::path::Path::new("C:\\dir\\new.zip"),
+            "new.zip",
+            &template,
+        );
+
+        let OperationRecord::Create { kind, .. } = record else {
+            panic!("Create レコードで記録すること");
+        };
+        match kind {
+            CreateKind::FromTemplate {
+                parent,
+                template: kept,
+            } => {
+                assert_eq!(parent, PathBuf::from("C:\\dir"));
+                assert_eq!(
+                    kept.content,
+                    ShellNewContent::Data(vec![0x50, 0x4B, 0x05, 0x06]),
+                    "Redo が同じ中身を書き戻せるようテンプレートごと持つ"
+                );
+            }
+            _ => panic!("FromTemplate で記録すること（Redo が空ファイルになる）"),
+        }
     }
 
     /// 新規作成物が一覧に現れたら、その行を選んでその場編集を始める（#884）。

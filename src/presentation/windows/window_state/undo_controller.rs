@@ -33,6 +33,15 @@ pub enum CreateKind {
     Dir,
     /// `create_file(parent, name)` で再生成。
     File { parent: PathBuf },
+    /// シェルの「新規作成」テンプレート（#884）から再生成。
+    ///
+    /// [`File`](Self::File) と分けるのは **Redo のため**。あちらの再生成は空ファイルの作成なので、
+    /// 混ぜると `.zip`（`Data`）や Office のひな形（`FileName`）が Undo → Redo で 0 バイトに
+    /// 化ける。テンプレートは値（レジストリ由来のバイト列かひな形パス）なので記録に持てる。
+    FromTemplate {
+        parent: PathBuf,
+        template: crate::domain::shell_new::ShellNewTemplate,
+    },
     /// `duplicate_item(source, dest_dir, name)` で再生成。
     Duplicate { source: PathBuf, dest_dir: PathBuf },
 }
@@ -377,7 +386,9 @@ fn target_paths(
             // 再生成は「容れ物」が要る: Dir/File は親ディレクトリ、Duplicate は複製元。
             let needed = match kind {
                 CreateKind::Dir => created.parent().map(|p| p.to_path_buf()),
-                CreateKind::File { parent } => Some(parent.clone()),
+                CreateKind::File { parent } | CreateKind::FromTemplate { parent, .. } => {
+                    Some(parent.clone())
+                }
                 CreateKind::Duplicate { source, .. } => Some(source.clone()),
             };
             Some((fs, needed.into_iter().collect()))
@@ -986,6 +997,11 @@ impl UndoController {
                 CreateKind::Dir => jm.request_create_dir(created.clone(), fs.clone(), hwnd),
                 CreateKind::File { parent } => {
                     jm.request_create_file(parent.clone(), name.clone(), fs.clone())
+                }
+                // テンプレート（#884）は中身ごと再生成する。`request_create_file` に流すと
+                // 内容が失われて 0 バイトになる。
+                CreateKind::FromTemplate { template, .. } => {
+                    jm.request_create_from_template(template.clone(), created.clone())
                 }
                 CreateKind::Duplicate { source, dest_dir } => jm.request_duplicate_item(
                     source.clone(),
