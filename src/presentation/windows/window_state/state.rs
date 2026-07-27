@@ -212,7 +212,7 @@ pub struct UIState {
 pub struct ActiveDirWatcher {
     pub path: std::path::PathBuf,
     pub watcher: Box<dyn crate::domain::watcher::DirectoryWatch>,
-    /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#548)。`WM_APP_FS_CHANGED`
+    /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#548)。`AppMessage::FsChanged`
     /// 受信時に受信側がドレインし、リストへ差分適用する（Overflow ならフル再列挙へフォールバック）。
     pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::domain::watcher::FsEvent>>>,
     /// 表示フォルダーの **親ディレクトリ** の監視 (#552)。self-watcher は自分自身の削除/リネームを
@@ -236,7 +236,7 @@ pub struct TreeWatch {
 /// 子の名前に直接対応する。
 pub struct TreeNodeWatcher {
     pub watcher: Box<dyn crate::domain::watcher::DirectoryWatch>,
-    /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#549)。`WM_APP_TREE_FS_CHANGED`
+    /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#549)。`AppMessage::TreeFsChanged`
     /// 受信時に受信側がドレインし、子ノードへ差分適用する（Overflow ならフル再列挙へフォールバック）。
     pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::domain::watcher::FsEvent>>>,
 }

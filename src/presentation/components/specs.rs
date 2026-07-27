@@ -79,11 +79,11 @@ pub trait ListViewOperation {
     /// ストリーミング列挙のバッチを到着順のまま末尾へ追記する (#533)。スクロール・選択を
     /// 保持し件数だけ増やす。フラットモデル以外では no-op。既定は no-op。
     fn append_streaming_batch(&self, _items: Vec<FileItem>) {}
-    /// 非同期に解決された実アイコンを 1 行へ反映する（`WM_APP_ROLE_RESOLVED` 受信時）。
+    /// 非同期に解決された実アイコンを 1 行へ反映する（`AppMessage::RoleResolved` 受信時）。
     /// `source_id` はモデルの安定 ID（差分で表示 index がずれても正しい行へ反映, #548）。
     fn apply_resolved_icon(&self, source_id: usize, icon: i32);
     /// 非同期に生成されたサムネイル（`HBITMAP` 所有ハンドル）を 1 行へ反映する
-    /// （`WM_APP_ROLE_RESOLVED` の Thumbnail 受信時, #534）。`source_id` はモデルの安定 ID。
+    /// （`AppMessage::RoleResolved` の Thumbnail 受信時, #534）。`source_id` はモデルの安定 ID。
     /// ビュー側のサムネイル LRU キャッシュへ格納するところまで（実描画は #535）。`_thumb` を
     /// 受理して格納も破棄もされる場合、`Box` の drop で `HBITMAP` は解放される。
     ///

@@ -403,7 +403,7 @@ impl NavigationController {
     /// ナビゲーション要求を Concurrent レーンに投入する（非同期）。
     ///
     /// active tab の `in_flight_listing` を取得して旧ジョブをキャンセルし、新ジョブの JobId を
-    /// 保存する。完了は `WM_APP_LIST_DIR_COMPLETE` → `handle_list_dir_complete` で受信する。
+    /// 保存する。完了は `AppMessage::ListDirComplete` → `handle_list_dir_complete` で受信する。
     pub fn request_navigation(
         state: &mut WindowState,
         pane_index: usize,
@@ -470,7 +470,7 @@ impl NavigationController {
         pane_index: usize,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
-        // refresh は Concurrent レーンで非同期に列挙する。完了は `WM_APP_LIST_DIR_COMPLETE`
+        // refresh は Concurrent レーンで非同期に列挙する。完了は `AppMessage::ListDirComplete`
         // 経由で `apply_items_to_pane` に流れる。戻り値 `Ok(())` は投入の成否のみで、
         // 描画完了は意味しない（呼び出し側はすべて結果を破棄している）。
         NavigationController::navigate_refresh(state, pane_index, target_name.map(String::from));

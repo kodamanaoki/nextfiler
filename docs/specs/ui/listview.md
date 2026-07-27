@@ -44,7 +44,7 @@
 
 ### 非同期アイコン解決
 
-実アイコンは可視範囲に対する **ロール解決ジョブ**（`roles_updater`）で非同期に解決され、`WM_APP_ROLE_RESOLVED` 受信時に `apply_resolved_icon(source_id, icon)` で 1 行へ反映されます。可視範囲は `viewport_range()` で取得します。
+実アイコンは可視範囲に対する **ロール解決ジョブ**（`roles_updater`）で非同期に解決され、`AppMessage::RoleResolved` 受信時に `apply_resolved_icon(source_id, icon)` で 1 行へ反映されます。可視範囲は `viewport_range()` で取得します。
 
 ---
 

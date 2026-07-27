@@ -403,7 +403,7 @@ impl TreeController {
     }
 
     /// 指定されたツリー項目の子要素を Concurrent レーンのジョブとして非同期に読み込む。
-    /// 完了後、`WM_APP_TREE_EXPAND_COMPLETE` メッセージで UI スレッドに通知する。
+    /// 完了後、`AppMessage::TreeExpandComplete` メッセージで UI スレッドに通知する。
     pub fn populate_tree_children(
         state: &mut WindowState,
         hwnd: HWND,
@@ -561,7 +561,7 @@ impl TreeController {
     }
 
     /// `TreeExpansionJob` から届いた子要素リストをツリーに挿入する。
-    /// `WM_APP_TREE_EXPAND_COMPLETE` ハンドラから呼ばれる。
+    /// `AppMessage::TreeExpandComplete` ハンドラから呼ばれる。
     ///
     /// 挿入後、sync_tree_with_current_path が中断中であればリトライして
     /// 深い階層のノードまで展開・選択を完了させる。
@@ -644,7 +644,7 @@ impl TreeController {
         }
 
         // 新規挿入された子ノード群のアイコンを Concurrent レーンで非同期解決する。
-        // 解決結果は `WM_APP_ROLE_RESOLVED` 経由で `apply_resolved_icon_to_tree` に届き、
+        // 解決結果は `AppMessage::RoleResolved` 経由で `apply_resolved_icon_to_tree` に届き、
         // HTREEITEM 経由でアイコンを差し替える（#477）。
         Self::submit_role_resolves_for_children(state, h_item);
 
@@ -740,7 +740,7 @@ impl TreeController {
         }
     }
 
-    /// `WM_APP_TV_VIEWPORT_CHANGED`（TreeView のスクロール/ホイール）受信時に呼ばれる。
+    /// TreeView の `ILVN_VIEWPORT_CHANGED`（スクロール/リサイズ）通知時に呼ばれる。
     /// 現在の可視 HTREEITEM 集合に対して、未解決ノードのロール解決ジョブを追加投入し、
     /// 範囲外の in-flight をキャンセルする。
     pub fn submit_role_resolves_for_visible_tree_nodes(state: &mut WindowState) {
@@ -842,7 +842,7 @@ impl TreeController {
         }
     }
 
-    /// `WM_APP_ROLE_RESOLVED` から TreeView 用ペイロードを受け取り、HTREEITEM の
+    /// `AppMessage::RoleResolved` から TreeView 用ペイロードを受け取り、HTREEITEM の
     /// アイコンを差し替える。`index` には HTREEITEM の `isize` を `usize` キャストした値が
     /// 入っているのでそのまま戻して使う。
     pub fn apply_resolved_icon_to_tree(state: &mut WindowState, index: usize, icon: i32) {

@@ -126,7 +126,7 @@ impl RolesController {
         DirectoryListingController::persist_sort_for_pane(state, pane_index, role, descending);
     }
 
-    /// 背景ソートジョブ完了（`WM_APP_SORT_DONE`、#540 Phase 2b 経路B）。算出された新しい表示順を
+    /// 背景ソートジョブ完了（`AppMessage::SortDone`、#540 Phase 2b 経路B）。算出された新しい表示順を
     /// 適用する。`view_id` でアクティブタブを照合し、`in_flight_sort == job_id` かつ世代一致のときだけ
     /// `order` を適用する。世代不一致（ソート中にファイル監視差分等でモデルが変化）なら破棄して
     /// 同期で再ソートする。古い/上書き済み（job_id 不一致）・タブ非アクティブ化は破棄。
@@ -234,7 +234,7 @@ impl RolesController {
         }
     }
 
-    /// `WM_APP_ROLE_RESOLVED` を受けて 1 アイテムのアイコンを更新する。
+    /// `AppMessage::RoleResolved` を受けて 1 アイテムのアイコンを更新する。
     pub fn handle_role_resolved(
         state: &mut WindowState,
         payload: crate::application::job_manager::RoleResolvedPayload,

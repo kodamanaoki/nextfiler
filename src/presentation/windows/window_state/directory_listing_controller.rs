@@ -389,7 +389,7 @@ impl DirectoryListingController {
 
                 // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
                 // (#480)。列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
-                // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で実アイコンへ
+                // (`RoleResolveJob`) が完了したら `AppMessage::RoleResolved` 経由で実アイコンへ
                 // 差し替える（#477）。検索結果（`search://`）なら「場所」列（#653）を有効化する。
                 let current_path = tab.navigator.get_current_path().clone();
                 // #478: このフォルダーの保存済みソートを解決して初期適用する（無ければ Name 昇順）。
@@ -474,7 +474,7 @@ impl DirectoryListingController {
         }
     }
 
-    /// `WM_APP_LIST_DIR_COMPLETE` を受けて、対象タブに列挙結果を反映する。
+    /// `AppMessage::ListDirComplete` を受けて、対象タブに列挙結果を反映する。
     ///
     /// `Tab.in_flight_listing == Some(job_id)` のタブを全ペイン/タブから特定し、
     /// 一致が無ければ古い結果として破棄する (タブ削除済み・別ジョブで上書き・キャンセル後通知)。
@@ -718,7 +718,7 @@ impl DirectoryListingController {
         }
     }
 
-    /// `WM_APP_LIST_DIR_PARTIAL` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。
+    /// `AppMessage::ListDirPartial` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。
     ///
     /// `job_id` で対象タブを照合し（complete と同一ロジック）、そのタブが**アクティブ可視タブ**
     /// のときのみ描画する（非可視タブは完了時に一括反映）。初回バッチでモデルを到着順の新規

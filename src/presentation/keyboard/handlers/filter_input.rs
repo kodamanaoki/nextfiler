@@ -2,7 +2,7 @@
 //!
 //! 文字入力は COMBOBOX の EDIT 部へ素通しさせ（`CBN_EDITCHANGE` で絞り込みを反映）、
 //! `Escape`（フィルタ解除）と `Enter`（リストへフォーカス移動）だけを横取りして
-//! メインウィンドウへ `WM_APP_KEY_EVENT` として転送する。これらは
+//! メインウィンドウへ `AppMessage::KeyEvent` として転送する。これらは
 //! [`KeyboardHandler`](crate::presentation::keyboard::handler::KeyboardHandler) の
 //! `handle_escape_key` / `handle_return_key` が処理する。
 //!

@@ -140,7 +140,7 @@ pub trait ListDirectoryNotifier: Send + Sync {
     fn notify_list_partial(&self, _partial: ListDirPartial) {}
 }
 
-/// `WM_APP_LIST_DIR_COMPLETE` のペイロード。
+/// `AppMessage::ListDirComplete` のペイロード。
 ///
 /// 受信側 (UI スレッド) は `pane_index` と `job_id` で対象タブを照合し、
 /// 一致したタブにのみ `Navigator::commit_navigation` と描画を適用する
@@ -153,7 +153,7 @@ pub struct ListDirCompletion {
     pub result: Result<crate::application::navigator::PreparedListing, AppError>,
 }
 
-/// `WM_APP_LIST_DIR_PARTIAL` のペイロード (#533)。
+/// `AppMessage::ListDirPartial` のペイロード (#533)。
 ///
 /// 受信側 (UI スレッド) は `pane_index` と `job_id` で対象タブを照合し、アクティブ可視
 /// タブにのみバッチを逐次描画する（`Tab.in_flight_listing != Some(job_id)` の場合は
@@ -182,7 +182,7 @@ pub trait TreeExpansionNotifier: Send + Sync {
     fn notify_tree_expansion_complete(&self, completion: TreeExpansionCompletion);
 }
 
-/// `WM_APP_TREE_EXPAND_COMPLETE` のペイロード。
+/// `AppMessage::TreeExpandComplete` のペイロード。
 ///
 /// 受信側 (UI スレッド) は `h_item` から対象ツリーアイテムを特定し、
 /// `tree_view_state.in_flight_expansions[h_item] == job_id` の場合のみ
@@ -206,7 +206,7 @@ pub trait RoleResolvedNotifier: Send + Sync {
     fn notify_role_resolved(&self, payload: RoleResolvedPayload);
 }
 
-/// `WM_APP_ROLE_RESOLVED` のペイロード。
+/// `AppMessage::RoleResolved` のペイロード。
 pub struct RoleResolvedPayload {
     pub view_id: crate::application::roles_updater::ViewId,
     pub index: usize,
@@ -226,7 +226,7 @@ pub trait SortDoneNotifier: Send + Sync {
     fn notify_sort_done(&self, completion: SortDoneCompletion);
 }
 
-/// `WM_APP_SORT_DONE` のペイロード（#540 Phase 2b 経路B）。
+/// `AppMessage::SortDone` のペイロード（#540 Phase 2b 経路B）。
 ///
 /// 受信側（UI スレッド）は `view_id` で対象タブを特定し、`in_flight_sort == Some(job_id)` かつ
 /// `generation == Tab.sort_generation` のときだけ `order` を適用する。世代不一致（ソート中に
@@ -772,7 +772,7 @@ impl JobManager {
     /// list view のディレクトリ列挙を Concurrent レーンに投入する。
     ///
     /// `req` は UI スレッドで `Navigator::prepare_*` から得たもの。完了結果は
-    /// `list_notifier.notify_list_complete` 経由で `WM_APP_LIST_DIR_COMPLETE`
+    /// `list_notifier.notify_list_complete` 経由で `AppMessage::ListDirComplete`
     /// として UI スレッドへ通知される。古いナビゲーション要求は `request_cancel`
     /// で中断できる。
     pub fn request_list_directory(
@@ -790,7 +790,7 @@ impl JobManager {
     /// tree view の子要素展開（標準的なディレクトリ列挙）を Concurrent レーンに投入する。
     ///
     /// 完了結果は `tree_notifier.notify_tree_expansion_complete` 経由で
-    /// `WM_APP_TREE_EXPAND_COMPLETE` として UI スレッドへ通知される。
+    /// `AppMessage::TreeExpandComplete` として UI スレッドへ通知される。
     /// 古い展開要求は `request_cancel` で中断できる。
     pub fn request_tree_expansion(
         &self,
@@ -825,7 +825,7 @@ impl JobManager {
 
     /// 1 アイテム × 1 ロールの解決を Concurrent レーンに投入する。
     ///
-    /// 完了は `role_notifier.notify_role_resolved` → `WM_APP_ROLE_RESOLVED` で UI へ通知される。
+    /// 完了は `role_notifier.notify_role_resolved` → `AppMessage::RoleResolved` で UI へ通知される。
     /// スクロールで範囲外に出た要求は `request_cancel` で中断できる。
     pub fn request_role_resolve(
         &self,
@@ -846,7 +846,7 @@ impl JobManager {
     /// 列ヘッダー再ソートを Concurrent レーンに投入する（#540 Phase 2b 経路B）。
     ///
     /// `snapshot` はモデルから O(1) で取得したキー＋表示順。ワーカーが新しい表示順を算出し、
-    /// `sort_notifier.notify_sort_done` → `WM_APP_SORT_DONE` で UI へ通知する。`generation` は
+    /// `sort_notifier.notify_sort_done` → `AppMessage::SortDone` で UI へ通知する。`generation` は
     /// 投入時のモデル世代で、適用時に陳腐化判定に使う。返す `JobId` を `Tab.in_flight_sort` に
     /// 保持し、再クリック時に `request_cancel` で旧ソートを破棄する。
     pub fn request_sort(

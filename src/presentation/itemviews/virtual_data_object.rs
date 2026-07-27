@@ -272,7 +272,7 @@ impl IStream_Impl for ReadStream_Impl {
 
 // ===================== IDataObject（仮想ファイルの記述子＋本体供給） =====================
 
-/// 非ローカル→外部 move 完了後の元削除要求のペイロード（`WM_APP_VIRTUAL_MOVE_DELETE`）。
+/// 非ローカル→外部 move 完了後の元削除要求のペイロード（`AppMessage::VirtualMoveDelete`）。
 /// `EndOperation`（非同期転送完了）がワーカースレッドから投函し、UI スレッドのハンドラが
 /// `submit_delete` で FS-aware・Undo 連携の削除を投入する。
 pub struct VirtualMoveDeletePayload {
@@ -289,7 +289,7 @@ pub struct VirtualMoveDeletePayload {
 /// `IDataObjectAsyncCapability` で非同期転送を有効化（`async_mode` 既定 true）するため、ドロップ
 /// 完了（`DoDragDrop` 復帰）後も `GetData`/`open_read` がワーカースレッドで継続し得る。よって外部
 /// move の元削除は転送中の読み取りと衝突しないよう `EndOperation` まで遅延し、`main_hwnd` へ
-/// `WM_APP_VIRTUAL_MOVE_DELETE` を投函して UI スレッドに委ねる。
+/// `AppMessage::VirtualMoveDelete` を投函して UI スレッドに委ねる。
 #[implement(IDataObject, IDataObjectAsyncCapability)]
 struct VirtualFileDataObject {
     fs: Arc<dyn FileSystem>,

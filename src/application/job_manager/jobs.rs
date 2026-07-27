@@ -1101,7 +1101,7 @@ impl FileJob for ListDirectoryJob {
         let result = if cancelled_before {
             Err(AppError::OperationCancelled)
         } else {
-            // 各バッチ到着ごとに WM_APP_LIST_DIR_PARTIAL を UI へ送り、巨大ディレクトリでも
+            // 各バッチ到着ごとに AppMessage::ListDirPartial を UI へ送り、巨大ディレクトリでも
             // 全件スキャン完了を待たずに行を逐次表示する (#533)。確定は notify_list_complete。
             let on_batch =
                 |items: Vec<FileItem>, nav: Option<crate::application::navigator::NavCommit>| {

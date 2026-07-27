@@ -139,7 +139,7 @@ pub struct ThemeState {
 1. 設定ダイアログ OK
      panel_theme::read_theme_mode(...) で "system"|"light"|"dark" を取得
      config.theme.mode を更新 → config_repository で TOML 保存
-2. PostMessageW(main_window, WM_APP + WM_APP_OFFSET_SETTINGS_CHANGED)
+2. post_app_message(main_window, AppMessage::SettingsChanged)   // WM_APP_DISPATCH で搬送
 3. メインウィンドウ（main_window/app_messages.rs）が受信
      config を再ロード → Theme::new(&config.theme) で再構築
      ThemeState.theme に反映
