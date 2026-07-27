@@ -34,8 +34,13 @@ pub fn wsl_distro_name(path: &Path) -> Option<String> {
     let s = path.to_string_lossy();
     let distro = [WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY]
         .iter()
-        .find(|prefix| s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
-        .map(|prefix| &s[prefix.len()..])?;
+        .find_map(|prefix| {
+            // 非 ASCII のサーバー名（`\\サーバー\共有`）だと `prefix.len()` バイト目が文字境界に
+            // 当たらず、`&s[..prefix.len()]` は panic する。`get` なら境界外は `None` に落ちる。
+            let head = s.get(..prefix.len())?;
+            head.eq_ignore_ascii_case(prefix)
+                .then(|| &s[prefix.len()..])
+        })?;
     // 末尾の区切りは共有ルートの表記ゆれ（`\\wsl.localhost\Ubuntu\`）として許容する。
     let distro = distro.trim_end_matches('\\');
     (!distro.is_empty() && !distro.contains('\\')).then(|| distro.to_string())
@@ -87,6 +92,11 @@ mod tests {
             r"C:\Users",
             "wsl://",
             "drives://",
+            // 非 ASCII のサーバー名。接頭辞長のバイト位置が文字境界に当たらないため、
+            // 素朴な `&s[..n]` だと **panic** する（`\\サ` の 2 文字目の途中で切る）。
+            r"\\サーバー\共有",
+            r"\\日本語サーバ\share\folder",
+            "あ",
         ] {
             assert!(!is_wsl_distro_root(&PathBuf::from(p)), "{p}");
             assert_eq!(wsl_distro_name(&PathBuf::from(p)), None, "{p}");
