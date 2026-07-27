@@ -97,7 +97,7 @@ For the full list of supported formats and how to add a new one, see `docs/devel
 
 - **Module structure:** Use `module.rs` + `module/` subdirectory pattern. Never use `mod.rs`.
 - **Win32 only:** All UI must use the `windows` crate for Win32 API calls directly.
-- **Async:** File operations are async via Tokio; the UI thread dispatches work and receives progress via custom window messages (`app_messages.rs`).
+- **Async:** File operations run on `JobManager`'s own threads (a serial `Exclusive` worker plus per-job `Concurrent` threads), not on a Tokio executor — Tokio only bridges the cloud filesystems' async HTTP into the synchronous `FileSystem` trait (`async_utils::block_on_async`). The UI thread dispatches work and receives progress via one custom window message, `WM_APP_DISPATCH` carrying an `AppMessage` (`app_message.rs`).
 - **Path abstraction:** `VirtualPath` unifies local paths and remote/virtual locations (cloud services, archives, search, pseudo-filesystems) — use it instead of `std::path::PathBuf` for cross-filesystem compatibility.
 - **Error handling:** Use `AppError` (in `src/domain/error.rs`) with `anyhow`/`thiserror`. Propagate with `?`.
 - **i18n:** All user-visible strings must go through the Fluent i18n system (`assets/i18n/en/nextfiler.ftl` and `ja/nextfiler.ftl`).
