@@ -19,24 +19,47 @@ Application  JobManager (job_manager.rs)
                         │ holds / executes
              FileJob (trait, job_manager/jobs.rs)
                ├── lane() -> JobLane { Exclusive | Concurrent }
-               ├── CreateDirJob / CreateFileJob / RenameJob
-               ├── ChangeAttributesJob / DeleteJob
-               ├── CopyJob / MoveJob / DuplicateJob
-               ├── CompressJob / ExtractJob
-               └── UpdateTimestampsJob
+               ├── [Exclusive] CreateDirJob / CreateFileJob / CreateShortcutsJob
+               ├── [Exclusive] RenameJob / BatchRenameJob / ChangeAttributesJob
+               ├── [Exclusive] DeleteJob / RestoreItemsJob
+               ├── [Exclusive] CopyJob / MoveJob / DuplicateJob
+               ├── [Exclusive] CompressJob / ExtractJob / UpdateTimestampsJob
+               ├── [Exclusive] SyncApplyJob
+               ├── [Concurrent] ListDirectoryJob / TreeExpansionJob
+               ├── [Concurrent] RoleResolveJob / SortJob / PreviewJob
+               ├── [Concurrent] ShortcutResolveJob
+               └── [Concurrent] ApplyViewPropsJob / SyncScanJob
 ```
 
 ## 実行レーン（#445）
 
 ジョブは `FileJob::lane()` が返す `JobLane` に応じて 2 つのレーンへ振り分けられる。
 
-| レーン | 実行方式 | 進捗ダイアログ | 用途 |
-| --- | --- | --- | --- |
-| `Exclusive` | 単一ワーカー + キューで **直列**実行 | 表示する（同時に 1 つ） | ファイル操作全般（コピー/移動/削除/作成/リネーム/属性/圧縮/展開など）。クラウドストレージで時間がかかり得るため全て直列。 |
-| `Concurrent` | ジョブごとに `thread::spawn`（**無制限・並列**） | 表示しない | 一覧取得・ツリー展開など読み取り系（将来の #451 / #452 で追加）。 |
+| レーン | 実行方式 | 用途 |
+| --- | --- | --- |
+| `Exclusive`（既定） | 単一ワーカー + キューで **直列**実行 | ファイル操作全般（コピー/移動/削除/作成/リネーム/一括リネーム/属性/圧縮/展開/同期の実行など）。クラウドストレージで時間がかかり得るため全て直列。 |
+| `Concurrent` | ジョブごとに `thread::spawn`（**無制限・並列**） | 読み取り系（一覧取得・ツリー展開・ロール解決・並べ替え計算・プレビュー生成・ショートカット解決）と、読み取り主体で他のファイル操作をブロックすべきでない走査（ビュー設定のサブツリー適用・フォルダー同期の走査）。 |
 
-現状の `FileJob` 実装はすべて既定の `Exclusive` を返す。`Concurrent` レーンの実行経路と
-JobId 単位キャンセルは本 Issue で実装済みで、読み取り系ジョブの追加時にそのまま利用できる。
+`Concurrent` を返すジョブは以下のとおり。
+
+| ジョブ | `op_type` | 導入 |
+| --- | --- | --- |
+| `ListDirectoryJob` | `LIST_DIR` | #451 |
+| `TreeExpansionJob` | `TREE_EXPAND` | #452 |
+| `RoleResolveJob` | `ROLE_RESOLVE` | #477 |
+| `ApplyViewPropsJob` | `APPLY_VIEW_PROPS` | #485 |
+| `SortJob` | `SORT` | #540 |
+| `PreviewJob` | `PREVIEW` | #795 |
+| `SyncScanJob` | `SYNC_SCAN` | #940 |
+| `ShortcutResolveJob` | `RESOLVE_SHORTCUT` | #1054 |
+
+**進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** `FileOperationController::handle_file_op_complete`
+は `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `PREVIEW` / `RESOLVE_SHORTCUT` を汎用の完了経路（進捗
+ダイアログ・processing カウント・全ペイン再列挙）から除外する。これらは結果データを専用の `AppMessage`
+バリアントで運ぶうえ、完了で再列挙すると読み取り系ジョブが再投入されて無限ループになるため（#477 で
+`ROLE_RESOLVE` の漏れによりフリッカが発生した）。除外されない `APPLY_VIEW_PROPS` / `SYNC_SCAN` は
+Concurrent レーンでも進捗ダイアログに載り、そのキャンセルボタンで中断できる（総数が走査完了まで未知
+なので `total_items = 1` の件数バー無し表示で、走査済み件数を項目名欄に出す）。
 
 ## FileJob トレイト
 
@@ -50,9 +73,11 @@ pub trait FileJob: Send {
 }
 
 pub struct JobContext<'a> {
+    pub job_id: JobId,                                       // 結果通知へ自身の JobId を載せる用
     pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),  // 進捗コールバック
     pub cancellation_token: &'a AtomicBool,                  // キャンセルトークン
     pub ui: &'a dyn JobUiDelegate,                           // 上書き競合などの UI 委譲先（#446）
+    pub transfer_undo: RefCell<Option<TransferUndoInfo>>,    // copy/move が実宛先を書き戻す枠（#560）
 }
 ```
 
@@ -134,21 +159,22 @@ pub trait JobUiDelegate: Send + Sync {
   （OneDrive / SharePoint）の `copy_items` / `move_items` の各経路へ `&mut` で注入することで、
   状態をジョブ横断で共有する（#457。以前は各所に `overwrite_all` / `skip_all` を直書き、または経路ごとに
   resolver を個別生成していた重複ロジックを集約）。
-- **注入**: `JobManager::new_with_ui_delegate(notifier, ui_delegate)` で委譲先を受け取り、`JobContext.ui`
-  として各ジョブへ渡す。本番は presentation の `Win32JobUiDelegate`（`AtomicIsize` で保持した HWND と
-  `DialogService` 経由でダイアログ表示）を注入する。`JobManager::new()` は `NoopJobUiDelegate`（常に上書き）
-  既定で、HWND 不在のテスト・ヘッドレス向け。
+- **注入**: `JobManager::new_with_ui_delegate(notifier, ui_delegate, ...)` で委譲先を受け取り、`JobContext.ui`
+  として各ジョブへ渡す（残りの引数は読み取り系ジョブごとの結果通知先）。本番は presentation の
+  `Win32JobUiDelegate`（`AtomicIsize` で保持した HWND と `DialogService` 経由でダイアログ表示）を注入する。
+  `JobManager::new()` は `NoopJobUiDelegate`（常に上書き）と各 `Noop*Notifier` 既定で、HWND 不在の
+  テスト・ヘッドレス向け。
 - **`WritableFileSystem`**: `copy_items` / `move_items` は `owner: Option<isize>`（ネイティブ
   `IFileOperation` 用の親ウィンドウ）に加え `conflict: &mut ConflictResolver` を受け取る（#457。以前の
   `ui: Option<&dyn JobUiDelegate>` を置換）。ローカル FS は自前の競合 UI を持つため `conflict` を無視し、
   cloud FS は注入された `conflict` で競合を解決する。
-- **対象外**: エラー通知（`FileOperationNotifier` → `WM_APP_FILE_OP_COMPLETE` → `ErrorPresenter`）と
+- **対象外**: エラー通知（`FileOperationNotifier` → `AppMessage::FileOpComplete` → `ErrorPresenter`）と
   操作前の確認（削除確認など、UI スレッドで `DialogService` 経由）は既に疎結合のため delegate には含めない。
 
 ## JobManager
 
 ```rust
-let id: Option<JobId> = job_manager.request_copy_items(srcs, src_fs, dst, dest_fs, hwnd);
+let id: Option<JobId> = job_manager.request_copy_items(srcs, names, src_fs, dst, dest_fs, hwnd);
 let status: Option<JobStatus> = job_manager.job_status(id);
 ```
 
@@ -168,15 +194,25 @@ let status: Option<JobStatus> = job_manager.job_status(id);
 
 ## UI スレッドとの連携（Win32 互換）
 
-- 完了/進捗/キャンセルは `WM_APP_FILE_OP_COMPLETE` / `_PROGRESS` / `_CANCEL` で UI スレッドへ伝達。
-- 進捗・完了メッセージは `JobId` を含むペイロード（`ProgressPayload` / `CompletePayload`）を
-  `LPARAM` で転送し、UI 側がジョブを区別してダイアログへ振り分ける。
-- キャンセルメッセージは `WPARAM = JobId` を載せ、UI 側が `request_cancel(JobId)` を呼ぶ。
-- 進捗のスロットリングは `JobId` 単位で行う。
+- 完了/進捗/キャンセルは `AppMessage::FileOpComplete` / `FileOpProgress` / `FileOpCancel` で UI スレッドへ
+  伝達する。搬送は単一の `WM_APP_DISPATCH` で、`LPARAM` は常に `Box::into_raw(Box<AppMessage>)` の生
+  ポインタ、`WPARAM` は未使用（`0`）。#685 で旧 `WM_APP_FILE_OP_*` 等の個別メッセージから集約した。
+- 進捗・完了はペイロード（`ProgressPayload` / `CompletePayload`）をバリアントに内包し、含まれる `JobId` で
+  UI 側がジョブを区別してダイアログへ振り分ける。送信は `FileOperationNotifier` の本番実装
+  `FileOperationWindowsNotifier`（presentation）が `post_app_message` で行う。
+- キャンセルは進捗ダイアログのキャンセルボタンが `AppMessage::FileOpCancel { job_id }` を投函し、UI 側が
+  `request_cancel(JobId)` を呼ぶ。`job_id` はバリアントに内包する（旧方式の `WPARAM` 搬送は廃止）。
+- 進捗のスロットリング（100ms）は `JobId` 単位で行う。最終進捗（`total_items > 0` かつ
+  `processed_items >= total_items`）はスロットルをバイパスし、同時にそのジョブのスロットル状態を解放する。
+- 読み取り系ジョブは結果データ（`Vec<FileItem>` や解決値）を `Result<(), AppError>` に載せられないため、
+  `ListDirComplete` / `ListDirPartial` / `TreeExpandComplete` / `RoleResolved` / `SortDone` / `PreviewReady` /
+  `ShortcutResolved` の専用バリアントと、対応する専用 Notifier トレイトを持つ。
 - 詳細なメッセージフローは [`async_message_flow.md`](async_message_flow.md) を参照。
 
 ## 後続子 Issue のスコープ外
 
-- **読み取り系ジョブの Concurrent レーン移行**（一覧取得 #451 / ツリー展開 #452）— レーンの
-  実行経路は #445 で用意済み。実際のジョブ移行は各 Issue で行う。
-- **Undo/Redo**（`FileUndoManager` 相当）— Epic #443 の対象外。
+- **Undo/Redo**（`FileUndoManager` 相当）— Epic #443 の対象外。後に #541（コマンドスタック基盤）以降で
+  実装し、copy/move のジョブ側配線は #560 で入った（[Undo / Redo サブシステム](undo_redo.md)）。
+
+なお #445 で用意した Concurrent レーンへの読み取り系ジョブ移行（一覧取得 #451 / ツリー展開 #452）は
+完了済みで、その後も新規の読み取り系ジョブが同レーンへ追加されている（上記「実行レーン」の表を参照）。
