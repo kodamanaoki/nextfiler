@@ -1,0 +1,131 @@
+//! インターネットショートカット（`.url`）の読み取り（#1055）。
+//!
+//! `.url` は INI 形式のテキストファイルなので、`IUniformResourceLocatorW`（COM）を使わず
+//! 素直に読んで解釈する。解釈そのものは
+//! [`crate::domain::internet_shortcut`] にある純粋関数で、ここが担うのは
+//! **ファイルからバイト列を読むところだけ**。
+//!
+//! 読み取りは応答しないネットワーク共有でブロックしうるため、`.lnk` と同じく背景ジョブから
+//! 呼ぶこと（`ShortcutResolveJob`）。
+
+use crate::domain::internet_shortcut::{cloud_location_for_url, parse_internet_shortcut};
+use crate::domain::shortcut::ShortcutTarget;
+use std::path::Path;
+
+/// `.url` の中身に許す最大バイト数。
+///
+/// 実物は数百バイト。上限を設けるのは、拡張子だけ `.url` の巨大ファイルを掴まされたときに
+/// ワーカースレッドで丸ごと読み込まないため（読めなければ `Unresolved` ＝従来経路へ落ちる）。
+const MAX_URL_FILE_BYTES: u64 = 64 * 1024;
+
+/// `.url` のリンク先を解決する（#1055）。
+///
+/// NextFiler でブラウズできるクラウドのフォルダーを指していれば
+/// [`ShortcutTarget::Location`]、それ以外（一般 Web URL / クラウド上のファイル / `URL=` を
+/// 欠く・壊れた `.url` / 読めない）はすべて [`ShortcutTarget::Unresolved`] を返し、呼び出し側は
+/// 従来どおり `.url` 自体をシェルへ委譲する（＝既定ブラウザが開く）。
+///
+/// `.lnk` と違い [`ShortcutTarget::Broken`] は返さない。リンク先の実在確認には API 往復が要り、
+/// 「開く」の前に毎回クラウドへ問い合わせる価値がない。到達できないリンクはブラウザ側で
+/// エラーページになる。
+pub fn resolve_internet_shortcut(url_path: &Path) -> ShortcutTarget {
+    let Some(content) = read_shortcut_text(url_path) else {
+        return ShortcutTarget::Unresolved;
+    };
+    parse_internet_shortcut(&content)
+        .as_deref()
+        .and_then(cloud_location_for_url)
+        .map_or(ShortcutTarget::Unresolved, ShortcutTarget::Location)
+}
+
+/// `.url` をテキストとして読む。読めない／大きすぎる場合は `None`。
+///
+/// エンコードは UTF-8 とみなして lossy 変換する（`.url` の URL 部分は実質 ASCII）。BOM は
+/// 解釈側（`parse_internet_shortcut`）が落とす。
+fn read_shortcut_text(url_path: &Path) -> Option<String> {
+    let too_large = std::fs::metadata(url_path)
+        .map(|meta| meta.len() > MAX_URL_FILE_BYTES)
+        .unwrap_or(true);
+    if too_large {
+        return None;
+    }
+    let bytes = std::fs::read(url_path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::virtual_path::VirtualPath;
+
+    /// `.url` を書き出してパスを返す。
+    fn write_url_file(dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// SharePoint のフォルダー URL を持つ `.url` は遷移先として解決される。
+    #[test]
+    fn resolves_sharepoint_folder_url_to_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_url_file(
+            dir.path(),
+            "team.url",
+            "[InternetShortcut]\r\nURL=https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports\r\n",
+        );
+
+        match resolve_internet_shortcut(&path) {
+            ShortcutTarget::Location(VirtualPath::SharePoint { url }) => {
+                assert!(url.contains("/sites/Team/"), "解決した URL: {url}");
+            }
+            other => panic!("クラウドの場所として解決されるべき: {other:?}"),
+        }
+    }
+
+    /// 一般 Web URL の `.url` は従来経路（＝ブラウザ）へ落とす。
+    #[test]
+    fn resolves_generic_web_url_as_unresolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_url_file(
+            dir.path(),
+            "web.url",
+            "[InternetShortcut]\r\nURL=https://example.com/\r\n",
+        );
+        assert_eq!(
+            resolve_internet_shortcut(&path),
+            ShortcutTarget::Unresolved
+        );
+    }
+
+    /// `URL=` を欠く／壊れた `.url`、存在しないパスも従来経路へ落とす（無反応にしない）。
+    #[test]
+    fn resolves_broken_url_file_as_unresolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_key = write_url_file(dir.path(), "no_key.url", "[InternetShortcut]\r\nIconIndex=0\r\n");
+        assert_eq!(resolve_internet_shortcut(&no_key), ShortcutTarget::Unresolved);
+
+        let garbage = write_url_file(dir.path(), "garbage.url", "\u{0}\u{1}\u{2}not an ini");
+        assert_eq!(
+            resolve_internet_shortcut(&garbage),
+            ShortcutTarget::Unresolved
+        );
+
+        assert_eq!(
+            resolve_internet_shortcut(&dir.path().join("missing.url")),
+            ShortcutTarget::Unresolved
+        );
+    }
+
+    /// 拡張子だけ `.url` の巨大ファイルは読み込まずに従来経路へ落とす。
+    #[test]
+    fn skips_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut content =
+            String::from("[InternetShortcut]\r\nURL=https://www.dropbox.com/home/Projects\r\n");
+        content.push_str(&"x".repeat(MAX_URL_FILE_BYTES as usize + 1));
+        let path = write_url_file(dir.path(), "huge.url", &content);
+
+        assert_eq!(resolve_internet_shortcut(&path), ShortcutTarget::Unresolved);
+    }
+}

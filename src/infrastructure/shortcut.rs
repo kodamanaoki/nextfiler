@@ -1,5 +1,9 @@
 //! Windows ショートカット（`.lnk`）の生成（#590）と参照先の解決（#1054）。
 //!
+//! [`ShortcutResolver`] の実装（[`NativeShortcutResolver`]）はリンクファイル全般の入口でもあり、
+//! `.url`（インターネットショートカット、#1055）は
+//! [`crate::infrastructure::internet_shortcut`] へ振り分ける。
+//!
 //! `IShellLinkW` で対象パスを指す `.lnk` を作り、`IPersistFile::Save` で保存する。逆向きに
 //! `IPersistFile::Load` + `IShellLinkW::Resolve` で既存の `.lnk` が指す先を読み取る。COM
 //! （アパートメントスレッド）初期化済みのスレッドから呼ぶこと（ジョブ実行スレッドは `ComGuard`
@@ -58,15 +62,23 @@ const RESOLVE_TIMEOUT_MS: u32 = 1000;
 /// 長い UNC パスに備えて広めに取る（`GetPath` は `cch` を超えて書かない）。
 const PATH_BUF_LEN: usize = 1024;
 
-/// `IShellLinkW` による [`ShortcutResolver`] の実装（#1054）。
+/// リンクファイルの [`ShortcutResolver`] 実装。`.lnk` は `IShellLinkW`（#1054）、`.url` は
+/// INI テキストの読み取り（#1055）へ振り分ける。
 ///
-/// 参照先の実体確認（`std::fs::metadata`）を含むため、応答しないネットワーク共有では長時間
-/// ブロックしうる。UI スレッドではなく背景ジョブから呼ぶこと。
+/// 参照先の実体確認（`std::fs::metadata`）やリンクファイルの読み取りを含むため、応答しない
+/// ネットワーク共有では長時間ブロックしうる。UI スレッドではなく背景ジョブから呼ぶこと。
 pub struct NativeShortcutResolver;
 
 impl ShortcutResolver for NativeShortcutResolver {
-    fn resolve(&self, lnk_path: &Path) -> ShortcutTarget {
-        resolve_shortcut(lnk_path)
+    fn resolve(&self, link_path: &Path) -> ShortcutTarget {
+        let is_url = link_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("url"));
+        if is_url {
+            crate::infrastructure::internet_shortcut::resolve_internet_shortcut(link_path)
+        } else {
+            resolve_shortcut(link_path)
+        }
     }
 }
 
@@ -208,6 +220,29 @@ mod tests {
                 }
                 other => panic!("リンク切れとして解決されるべき: {other:?}"),
             }
+        });
+    }
+
+    /// リゾルバーは拡張子で `.lnk` と `.url` を振り分ける（#1055）。`.url` を `IShellLinkW` へ
+    /// 渡すと必ず `Load` で失敗し、クラウドの `.url` が永久に開けなくなる。
+    #[test]
+    fn dispatches_url_files_to_internet_shortcut_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let url_file = dir.path().join("team.url");
+        std::fs::write(
+            &url_file,
+            "[InternetShortcut]\r\nURL=https://www.dropbox.com/home/Projects\r\n",
+        )
+        .unwrap();
+
+        with_com(|| {
+            assert!(
+                matches!(
+                    NativeShortcutResolver.resolve(&url_file),
+                    ShortcutTarget::Location(_)
+                ),
+                "`.url` は INI 読み取りへ振り分けられるべき"
+            );
         });
     }
 

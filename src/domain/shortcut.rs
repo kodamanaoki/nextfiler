@@ -1,12 +1,12 @@
-//! ショートカット（`.lnk`）の参照先解決の抽象（#1054）。
+//! ショートカット（`.lnk` / `.url`）のリンク先解決の抽象（#1054 / #1055）。
 //!
-//! 解決は `IShellLinkW` + ファイルシステム走査を伴い、応答しないネットワーク共有では長時間
-//! ブロックしうる。そのため UI スレッドでは実行せず、[`ShortcutResolver`] を背景ジョブ
-//! （`ShortcutResolveJob`）から呼ぶ。実装は infrastructure 層に置く。
+//! 解決は `IShellLinkW` + ファイルシステム走査（`.lnk`）やリンクファイルの読み取り（`.url`）を
+//! 伴い、応答しないネットワーク共有では長時間ブロックしうる。そのため UI スレッドでは実行せず、
+//! [`ShortcutResolver`] を背景ジョブ（`ShortcutResolveJob`）から呼ぶ。実装は infrastructure 層に置く。
 
 use std::path::{Path, PathBuf};
 
-/// `.lnk` の参照先を解決した結果。
+/// リンクファイルの参照先を解決した結果。
 ///
 /// 「開く」の分岐は呼び出し側（`FileExecuteController`）が行う。解決側は判定材料だけを返す。
 /// `Unresolved`（＝判定できないので従来どおりシェルへ委ねるべき）と `Broken`（＝参照先は判るが
@@ -21,15 +21,54 @@ pub enum ShortcutTarget {
     File,
     /// 参照先パスは読めたが実体が存在しない（リンク切れ）。`0` は表示用の参照先パス。
     Broken(String),
-    /// `.lnk` として読めない、またはシェル名前空間項目を指していてパスが得られない。
-    /// 呼び出し側は従来経路（`.lnk` をそのままシェルへ委譲）へフォールバックする。
+    /// 参照先が NextFiler でブラウズできる場所（クラウドのフォルダー）。`.url` 由来（#1055）。
+    ///
+    /// ローカル参照先（`Directory`）と分けるのは、遷移の可否が**設定と認証状態に依存する**ため。
+    /// 対象サービスが無効／未ログインなら遷移できないので、呼び出し側がその判定を行ったうえで
+    /// 遷移かシェル委譲（＝ブラウザ）かを決める。
+    Location(crate::domain::virtual_path::VirtualPath),
+    /// リンクファイルとして読めない、またはシェル名前空間項目／一般 Web URL を指していて
+    /// ペイン内で開く先が得られない。呼び出し側は従来経路（リンク項目をそのままシェルへ
+    /// 委譲）へフォールバックする。
     Unresolved,
 }
 
-/// `.lnk` の参照先解決バックエンド。背景ジョブ（Concurrent レーン）から呼ばれる。
+/// パスが参照先解決の対象となるリンクファイル（`.lnk` / `.url`）か。
+///
+/// 「開く」時に解決を挟むかを決める [`FileExecuteController`](crate::presentation) 側の判定と、
+/// 実際にどう読むかを決める [`ShortcutResolver`] 実装側の振り分けが、同じ拡張子集合を見るための
+/// 単一ソース。片方だけに拡張子を足すと、解決ジョブへ投げたのに `Unresolved` しか返らない
+/// （＝無駄な往復）か、逆に解決されないまま従来経路へ落ちる。
+pub fn is_link_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url")
+    })
+}
+
+/// リンクファイル（`.lnk` / `.url`）の参照先解決バックエンド。背景ジョブ（Concurrent レーン）
+/// から呼ばれる。
 ///
 /// 実装は COM（アパートメントスレッド）初期化済みのスレッドで動く前提でよい
 /// （ジョブ実行スレッドは `ComScope` で初期化済み）。
 pub trait ShortcutResolver: Send + Sync {
-    fn resolve(&self, lnk_path: &Path) -> ShortcutTarget;
+    fn resolve(&self, link_path: &Path) -> ShortcutTarget;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 解決対象の拡張子は大小を問わない。それ以外は素通しする。
+    #[test]
+    fn detects_link_files_case_insensitively() {
+        assert!(is_link_file(Path::new("C:\\a.lnk")));
+        assert!(is_link_file(Path::new("C:\\A.LNK")));
+        assert!(is_link_file(Path::new("C:\\a.url")));
+        assert!(is_link_file(Path::new("C:\\A.Url")));
+        assert!(!is_link_file(Path::new("C:\\a.txt")));
+        assert!(!is_link_file(Path::new("C:\\a")));
+        // 拡張子ではなく名前に含むだけのものを拾わない。
+        assert!(!is_link_file(Path::new("C:\\url")));
+        assert!(!is_link_file(Path::new("C:\\a.url.txt")));
+    }
 }
