@@ -263,6 +263,31 @@ define_menu_ids! {
     IDM_FILE_CREATE_SHORTCUT = 207;
 }
 
+/// 「新規作成」テンプレート（#884）に貸し出すコマンド id 帯の先頭。
+///
+/// テンプレートはレジストリ（`HKCR\<拡張子>\ShellNew`）の内容で件数も並びも変わるため、
+/// `IDM_*` のように固定 id を振れない。メニュー構築時の並び順 index を
+/// `SHELLNEW_CMD_FIRST + index` として振り、`WM_COMMAND` 受信側が index へ戻して
+/// [`WindowState`](crate::presentation::windows::window_state::WindowState) が保持している
+/// テンプレート一覧を引く。
+///
+/// 帯は `IDM_*`（3 桁台）とシェルメニュー帯（`0x8000` 以降, #797）の**あいだ**に置く。どちらとも
+/// 重ならないことは `shellnew_band_is_disjoint_from_other_ids` が検査する。
+pub const SHELLNEW_CMD_FIRST: usize = 0x1000;
+/// 「新規作成」テンプレート帯の末尾（256 枠）。テンプレートは実測で数十件のため十分な余裕がある。
+/// 溢れた分はメニューに載せない（[`shellnew_cmd_index`] が `None` を返す id を作らない）。
+pub const SHELLNEW_CMD_LAST: usize = SHELLNEW_CMD_FIRST + 0xFF;
+
+/// コマンド id が「新規作成」テンプレート帯に属するなら、その index を返す（#884）。
+pub fn shellnew_cmd_index(id: usize) -> Option<usize> {
+    (SHELLNEW_CMD_FIRST..=SHELLNEW_CMD_LAST)
+        .contains(&id)
+        .then(|| id - SHELLNEW_CMD_FIRST)
+}
+
+/// 帯に載せられるテンプレートの最大件数（#884）。
+pub const SHELLNEW_CMD_CAPACITY: usize = SHELLNEW_CMD_LAST - SHELLNEW_CMD_FIRST + 1;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {
@@ -460,6 +485,37 @@ mod tests {
             strays.is_empty(),
             "IDM_* は define_menu_ids! の中で定義すること（マクロ外の定義は重複検査に載らない）: {strays:?}"
         );
+    }
+
+    /// 「新規作成」テンプレート帯（#884）が `IDM_*` ともシェル帯（#797）とも重ならないこと。
+    ///
+    /// 重なると、右クリックで選んだテンプレートが無関係なコマンドとして実行される（#862 と
+    /// 同じ壊れ方）。帯は動的に配るため、個々の id を重複検査に載せられない。境界で見張る。
+    #[test]
+    fn shellnew_band_is_disjoint_from_other_ids() {
+        for &(name, id) in ALL_MENU_IDS {
+            assert!(
+                id < SHELLNEW_CMD_FIRST,
+                "{name} = {id} が新規作成テンプレート帯（{SHELLNEW_CMD_FIRST:#x} 以降）に入っている"
+            );
+        }
+        assert!(
+            SHELLNEW_CMD_LAST < SHELL_CMD_FIRST as usize,
+            "新規作成テンプレート帯がシェル帯へ踏み込んでいる"
+        );
+    }
+
+    /// 帯の id ↔ index が往復すること。境界の外は `None`（他コマンドを取り違えない）。
+    #[test]
+    fn shellnew_cmd_index_round_trips() {
+        assert_eq!(shellnew_cmd_index(SHELLNEW_CMD_FIRST), Some(0));
+        assert_eq!(
+            shellnew_cmd_index(SHELLNEW_CMD_LAST),
+            Some(SHELLNEW_CMD_CAPACITY - 1)
+        );
+        assert_eq!(shellnew_cmd_index(SHELLNEW_CMD_FIRST - 1), None);
+        assert_eq!(shellnew_cmd_index(SHELLNEW_CMD_LAST + 1), None);
+        assert_eq!(shellnew_cmd_index(IDM_DIR_NEW), None);
     }
 
     /// 一覧が空でない（マクロの展開が壊れていない）ことの番人。上の 2 テストは

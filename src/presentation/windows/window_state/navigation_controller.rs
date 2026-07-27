@@ -426,29 +426,32 @@ impl NavigationController {
         req.show_hidden = override_val.unwrap_or_else(|| {
             DirectoryListingController::resolve_saved_show_hidden(state, &req.path)
         });
-        // #897: 「読み込み中」を出すのは**別の場所へ移る**列挙だけ。同一パスの再列挙（Replace＝
-        // 手動更新・ファイル操作後の refresh・監視由来）でも出すと、空フォルダーの表示が
-        // 「空です → 読み込み中 → 空です」と点滅する。要求は下で move されるため先に控える。
-        let announce_loading = req.kind != crate::application::navigator::NavKind::Replace;
+        // 「別の場所へ移る列挙か」。`Replace`（＝手動更新・ファイル操作後の refresh・監視由来）は
+        // 同一パスの再列挙なので false。以降の 3 つの分岐がこの区別を共有する。要求は下で move
+        // されるため先に控える。
+        //
+        // - #897: 「読み込み中」を出すのは別の場所へ移る列挙だけ。同一パスでも出すと、空フォルダーの
+        //   表示が「空です → 読み込み中 → 空です」と点滅する。
+        // - #1054: 進行中の `.lnk` 参照先解決を捨てる。応答しない参照先を開いた後にユーザーが別の
+        //   場所へ移動した場合、後から届いた解決結果でそこへ引き戻してしまうため。同一パスの再列挙で
+        //   捨てると、解決待ちの最中にフォルダーが更新されただけで「開く」が無反応に終わる。解決結果
+        //   による遷移自体は投入前に in-flight を空にしているので、ここで自分をキャンセルすることはない。
+        // - #884: 新規作成物のその場編集待ちを捨てる。移動先に同名のファイルがあると、無関係な項目の
+        //   編集が勝手に始まってしまう。同一パスの再列挙では作成物がこれから現れるので保持する。
+        let moves_elsewhere = req.kind != crate::application::navigator::NavKind::Replace;
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        // #1054: 進行中の `.lnk` 参照先解決を捨てる。応答しない参照先を開いた後にユーザーが
-        // 別の場所へ移動した場合、後から届いた解決結果でそこへ引き戻してしまうため。
-        //
-        // 対象は**場所が変わる**ナビゲーションだけ。同一パスの再列挙（`Replace` ＝手動更新・
-        // 監視由来の refresh）で捨てると、解決待ちの最中にフォルダーが更新されただけで
-        // 「開く」が無反応に終わる。解決結果による遷移自体は投入前に in-flight を空にして
-        // いるので、ここで自分をキャンセルすることはない。
-        if req.kind != crate::application::navigator::NavKind::Replace
-            && let Some(pending) = state.ui.in_flight_shortcut.take()
-        {
+        if moves_elsewhere && let Some(pending) = state.ui.in_flight_shortcut.take() {
             jm.request_cancel(pending);
         }
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
             return;
         };
         let tab = pane.active_tab_mut();
+        if moves_elsewhere {
+            tab.pending_create_rename = None;
+        }
         if let Some(old) = tab.in_flight_listing.take() {
             jm.request_cancel(old);
         }
@@ -459,7 +462,7 @@ impl NavigationController {
             tab.in_flight_listing = Some(job_id);
             // 投入できたときだけ通知する。ジョブが作られなければ列挙は始まらず、
             // 「読み込み中」が消えないまま残ってしまう。
-            if announce_loading && let Some(lv) = &tab.list_view {
+            if moves_elsewhere && let Some(lv) = &tab.list_view {
                 lv.set_placeholder(ViewPlaceholder::Loading);
             }
         }

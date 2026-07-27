@@ -426,6 +426,10 @@ impl DirectoryListingController {
             }
         }
 
+        // 新規作成物（#884）が載っていればその場編集を開始する。監視差分が先に行を挿していれば
+        // そちらで消費済みで、ここは監視が張れない/溢れた場合の受け皿になる。
+        crate::presentation::windows::window_state::file_operation_controller::FileOperationController::try_begin_pending_create_rename(state, pane_index);
+
         if pane_index == state.ui.pane_manager.active_pane_index {
             // モデル再構築後のフィルタモード処理（#644）。同一ディレクトリの refresh（ファイル操作
             // 完了・監視）なら未フィルタの新モデルへ照合語を再適用して維持し、別ディレクトリへの

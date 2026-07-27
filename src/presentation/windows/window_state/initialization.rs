@@ -269,6 +269,7 @@ impl WindowState {
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,
+            shell_new_menu: Vec::new(),
             clipboard: Default::default(),
             in_flight_shortcut: None,
         };

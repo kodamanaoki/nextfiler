@@ -384,8 +384,8 @@ impl StatusUiController {
             // なるが、実体のある宛先を持たない。`handle_clipboard_paste` の拒否条件と揃える。
             has_real_dest: !pane.get_current_path().is_search(),
             // ショートカット作成（#882）の生成先になれるのはローカルの実体フォルダーだけ。
-            // 判定は実行時・コンテキストメニューと同じ 1 か所（`shortcut_dest_ok`）へ委ねる。
-            local_dest: FileOperationController::shortcut_dest_ok(
+            // 判定は実行時・コンテキストメニューと同じ 1 か所（`local_physical_dest_ok`）へ委ねる。
+            local_dest: FileOperationController::local_physical_dest_ok(
                 state,
                 state.ui.pane_manager.active_pane_index,
             ),

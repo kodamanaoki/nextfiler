@@ -56,6 +56,54 @@ fn copy_path_submenu(
     )
 }
 
+/// コンテキストメニューの「新規作成」サブメニュー（#884）を組み立て、載せたテンプレートの
+/// 並びを返す。
+///
+/// 中身は「フォルダー」「空のファイル」＋シェルのテンプレート（`ShellNew`, `.txt` / `.docx` …）。
+/// テンプレートは実体をローカルへ直接書くため、カレントがローカルの物理フォルダーでないときは
+/// 並べない（`local_ok` が false）。id はメニュー内の並び順から `SHELLNEW_CMD_FIRST + index` で
+/// 振り、帯（256 枠）に収まらない分は載せない。
+///
+/// `HMENU` の確保に失敗したときは `None`（呼び出し側はフラットな「新規作成」項目へ戻す）。
+fn new_item_submenu(
+    icon_color: windows::Win32::Foundation::COLORREF,
+    icon_px: i32,
+    local_ok: bool,
+) -> Option<(
+    crate::presentation::components::menu_builder::MenuBuilder,
+    Vec<crate::infrastructure::shell_new::ShellNewTemplate>,
+)> {
+    use crate::presentation::components::menu_builder::MenuBuilder;
+    use crate::presentation::glyph_icon::glyph;
+
+    let mut builder = MenuBuilder::new_popup()
+        .ok()?
+        .with_icon_style(icon_color, icon_px)
+        .add_icon_item(
+            menu::IDM_DIR_NEW,
+            &crate::fl!("menu-new-folder-item"),
+            glyph::NEW_FOLDER,
+        )
+        .add_item(menu::IDM_FILE_NEW, &crate::fl!("menu-new-file-item"));
+
+    let templates: Vec<_> = if local_ok {
+        crate::infrastructure::shell_new::templates()
+            .iter()
+            .take(menu::SHELLNEW_CMD_CAPACITY)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !templates.is_empty() {
+        builder = builder.add_separator();
+        for (index, t) in templates.iter().enumerate() {
+            builder = builder.add_item(menu::SHELLNEW_CMD_FIRST + index, &t.display_name);
+        }
+    }
+    Some((builder, templates))
+}
+
 pub struct MainWindowActions;
 
 impl MainWindowActions {
@@ -213,15 +261,16 @@ impl MainWindowActions {
                             // 作れないため、その場合は項目ごと出さない（グレー表示の代わり。
                             // このメニューは `WM_INITMENUPOPUP` によるレジストリ連動の外にある）。
                             // 判定はコマンドの有効条件と同じ 1 か所を共有する。
-                            let builder = if FileOperationController::shortcut_dest_ok(state, idx) {
-                                builder.add_icon_item(
-                                    menu::IDM_FILE_CREATE_SHORTCUT,
-                                    &crate::fl!("menu-create-shortcut"),
-                                    glyph::LINK,
-                                )
-                            } else {
-                                builder
-                            };
+                            let builder =
+                                if FileOperationController::local_physical_dest_ok(state, idx) {
+                                    builder.add_icon_item(
+                                        menu::IDM_FILE_CREATE_SHORTCUT,
+                                        &crate::fl!("menu-create-shortcut"),
+                                        glyph::LINK,
+                                    )
+                                } else {
+                                    builder
+                                };
                             builder.add_separator()
                         };
                         let builder = builder
@@ -265,18 +314,31 @@ impl MainWindowActions {
                         }
                     } else {
                         // 選択なし: 新規作成・更新メニュー
-                        let builder = builder
-                            .add_icon_item(
-                                menu::IDM_DIR_NEW,
-                                &crate::fl!("menu-dir-new"),
-                                glyph::NEW_FOLDER,
-                            )
-                            .add_separator()
-                            .add_icon_item(
-                                menu::IDM_VIEW_REFRESH,
-                                &crate::fl!("menu-view-refresh-context"),
-                                glyph::REFRESH,
-                            );
+                        //
+                        // 「新規作成」はサブメニュー（#884）。フォルダー / 空ファイルに加えて、
+                        // ローカルならシェルのテンプレート（`ShellNew`）を並べる。載せた並びは
+                        // `WM_COMMAND` の id → テンプレート解決に要るので state へ控える
+                        // （`HMENU` 確保に失敗したらフラットな従来項目へ戻す）。
+                        let local_ok = FileOperationController::local_physical_dest_ok(state, idx);
+                        let builder = match new_item_submenu(icon_color, icon_px, local_ok) {
+                            Some((submenu, templates)) => {
+                                state.ui.shell_new_menu = templates;
+                                builder.add_submenu(submenu, &crate::fl!("menu-new-submenu"))
+                            }
+                            None => {
+                                state.ui.shell_new_menu.clear();
+                                builder.add_icon_item(
+                                    menu::IDM_DIR_NEW,
+                                    &crate::fl!("menu-dir-new"),
+                                    glyph::NEW_FOLDER,
+                                )
+                            }
+                        };
+                        let builder = builder.add_separator().add_icon_item(
+                            menu::IDM_VIEW_REFRESH,
+                            &crate::fl!("menu-view-refresh-context"),
+                            glyph::REFRESH,
+                        );
                         // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。実ディレクトリ
                         // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）では
                         // 走査が破綻するため出さない（#485 レビュー P1。トリガー側にもガードあり）。

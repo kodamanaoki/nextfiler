@@ -52,6 +52,16 @@ pub struct Tab {
     /// ヒントは**列挙を投入する前**の表示から採る。ストリーミングの初回バッチ（#533）が
     /// `set_model` で選択を先頭行へ潰すため、完了時に一覧から読み直すと必ず先頭になっている。
     pub pending_selection: Option<PendingSelection>,
+    /// 一覧に現れ次第その場編集（#899）を始めたい新規作成物の名前（#884）。
+    ///
+    /// 「新規作成」テンプレートからの作成は非同期ジョブなので、投入時点では対象の行がまだ無い。
+    /// 一覧が更新される 2 経路——監視差分（`apply_fs_events`）とフル再列挙
+    /// （`apply_items_to_pane`）——の**どちらでも**、この名前の行が現れたら選択して編集を開始する。
+    /// [`select_after_op`](Self::select_after_op) では代用できない: あちらは実体パスが第一候補で、
+    /// 作成では元のフォーカス行が消えないためカーソルが動かない。
+    ///
+    /// 現れないまま別フォルダーへ遷移したら破棄する（`request_navigation` の Push/Back/Forward）。
+    pub pending_create_rename: Option<String>,
 }
 
 /// 列挙ジョブに紐づけた選択復帰ヒント（#1049）。`in_flight_listing` / `streaming_listing` と
@@ -124,6 +134,7 @@ impl Tab {
             show_hidden_override: None,
             select_after_op: None,
             pending_selection: None,
+            pending_create_rename: None,
         }
     }
 

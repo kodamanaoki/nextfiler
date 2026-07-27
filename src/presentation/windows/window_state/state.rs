@@ -205,6 +205,14 @@ pub struct UIState {
     /// （`NavigationController::request_navigation`）でキャンセルし、古い結果を捨てる。
     /// 受信側は本値と `job_id` が一致する結果だけを採用する。
     pub in_flight_shortcut: Option<crate::application::job_manager::JobId>,
+
+    /// 直前に組み立てた「新規作成」サブメニューのテンプレート並び（#884）。`TrackPopupMenu` の
+    /// 戻り値（`SHELLNEW_CMD_FIRST + index`）を index へ戻して引くための対応表。
+    ///
+    /// メニューを開くたびに作り直す。[`shell_new::templates`](crate::infrastructure::shell_new::templates)
+    /// 自体はプロセス内キャッシュだが、**メニューに載せた並び**は掲載可否（ローカル判定）で
+    /// 変わりうるため、id と一対一で対応する並びをここへ写しておく。
+    pub shell_new_menu: Vec<crate::infrastructure::shell_new::ShellNewTemplate>,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着
