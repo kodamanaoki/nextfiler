@@ -14,7 +14,7 @@ Domain
   SearchBackendProvider (trait)     src/domain/search_backend.rs
     └── supports(base, query) / create(base, query) -> Arc<dyn FileSystem>
   SearchQuery (struct)              src/domain/virtual_path/search_query.rs
-    └── term / file_type / modified_since / content と照合ロジック（matcher）
+    └── term / file_type / modified_since / content / empty_folders と照合ロジック（matcher）
 
 Infrastructure
   SearchFileSystem                  src/infrastructure/search_filesystem.rs

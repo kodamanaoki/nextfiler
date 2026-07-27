@@ -106,9 +106,9 @@ pub enum VirtualPath {
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
-    /// 正規 URL 形式: `search://{base の正規 URL}?q={term}`。詳細フィルタ（#650 / #800）を
-    /// 指定した場合のみ `&type={種類}` / `&modified_since={YYYY-MM-DD}` / `&content={内容語}`
-    /// が続く。base の正規 URL 自身がクエリを持つとき（共有リンク等）のみ
+    /// 正規 URL 形式: `search://{base の正規 URL}?q={term}`。詳細フィルタ（#650 / #800 / #941）を
+    /// 指定した場合のみ `&type={種類}` / `&modified_since={YYYY-MM-DD}` / `&content={内容語}` /
+    /// `&empty=folders` が続く。base の正規 URL 自身がクエリを持つとき（共有リンク等）のみ
     /// `search://?base={エンコード済み base}&q={term}` 形式になる（#1026）。
     Search {
         base: Box<VirtualPath>,
