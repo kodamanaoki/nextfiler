@@ -78,6 +78,12 @@ pub enum AppError {
     #[error("No external open target available")]
     ExternalOpenUnavailable,
 
+    /// ショートカット（`.lnk`）の参照先に到達できない（リンク切れ、#1054）。
+    /// `0` は表示用の参照先パス。シェルへ委ねると修復ダイアログが出てしまうため、
+    /// 自前で通知する。開けなかっただけで操作はブロックしないのでトースト。
+    #[error("Shortcut target not found: {0}")]
+    ShortcutTargetNotFound(String),
+
     #[error("SMB connection error: {message}")]
     SmbConnectionError {
         message: String,
@@ -132,6 +138,7 @@ impl AppError {
             AppError::Unsupported => "error-unsupported",
             AppError::ExternalOpenFailed(_) => "error-external-open",
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
+            AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
@@ -170,6 +177,7 @@ impl AppError {
             AppError::Unsupported => vec![],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
             AppError::ExternalOpenUnavailable => vec![],
+            AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone())],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone())],
             AppError::SmbTimeout { server } => vec![("server", server.clone())],
@@ -189,7 +197,8 @@ impl AppError {
             AppError::AlreadyExists(_)
             | AppError::Unsupported
             | AppError::ExternalOpenFailed(_)
-            | AppError::ExternalOpenUnavailable => ErrorSeverity::Recoverable,
+            | AppError::ExternalOpenUnavailable
+            | AppError::ShortcutTargetNotFound(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
     }

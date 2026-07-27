@@ -87,6 +87,9 @@ pub struct WindowServices {
     /// プレビュー生成ジョブ専用の通知先（#795）。`file_operation_notifier` と同一の
     /// `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
     pub preview_ready_notifier: Arc<dyn PreviewReadyNotifier>,
+    /// `ShortcutResolveJob` の結果通知先（#1054）。`WM_APP` で UI スレッドへ運ぶ。
+    pub shortcut_resolved_notifier:
+        Arc<dyn crate::application::job_manager::ShortcutResolvedNotifier>,
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,
@@ -96,6 +99,9 @@ pub struct WindowServices {
     /// プレビュー解決のバックエンド（WIC 画像デコード + テキスト読み）。`PreviewController` が
     /// `JobManager::request_preview` 経由で使う（#795）。
     pub preview_resolver: Arc<dyn PreviewResolver>,
+    /// ショートカット（`.lnk`）の参照先解決バックエンド（`IShellLinkW`）。`FileExecuteController`
+    /// が `JobManager::request_resolve_shortcut` 経由で使う（#1054）。UI スレッドでは呼ばない。
+    pub shortcut_resolver: Arc<dyn crate::domain::shortcut::ShortcutResolver>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,
@@ -193,6 +199,12 @@ pub struct UIState {
     /// 行を薄表示し、`WM_CLIPBOARDUPDATE` でクリップボードが差し替わったら解除する。終了時は
     /// 自分が載せたデータがまだ current のときだけフラッシュする。
     pub clipboard: crate::presentation::itemviews::clipboard::ClipboardState,
+
+    /// 進行中のショートカット（`.lnk`）参照先解決ジョブ（#1054）。解決は応答しない参照先で
+    /// 待たされうるので、次の「開く」と**あらゆるナビゲーション**
+    /// （`NavigationController::request_navigation`）でキャンセルし、古い結果を捨てる。
+    /// 受信側は本値と `job_id` が一致する結果だけを採用する。
+    pub in_flight_shortcut: Option<crate::application::job_manager::JobId>,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着

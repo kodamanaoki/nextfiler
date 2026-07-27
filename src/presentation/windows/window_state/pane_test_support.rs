@@ -92,6 +92,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             undo: Default::default(),
             active_shell_menu: None,
             clipboard: Default::default(),
+            in_flight_shortcut: None,
         },
         services: WindowServices {
             job_manager: None,
@@ -121,6 +122,10 @@ pub(crate) fn create_test_state_observing_dialogs(
             preview_ready_notifier: Arc::new(
                 crate::application::job_manager::NoopPreviewReadyNotifier,
             ),
+            shortcut_resolved_notifier: Arc::new(
+                crate::application::job_manager::NoopShortcutResolvedNotifier,
+            ),
+            shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),

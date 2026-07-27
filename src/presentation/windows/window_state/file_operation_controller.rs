@@ -26,9 +26,10 @@ impl FileOperationController {
             transfer_undo,
         } = payload;
 
-        // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` / `PreviewJob` (Concurrent
-        // レーン) は専用経路 `WM_APP_LIST_DIR_COMPLETE` / `WM_APP_TREE_EXPAND_COMPLETE` /
-        // `WM_APP_ROLE_RESOLVED` / `WM_APP` PreviewReady で結果データを運ぶため、汎用の進捗
+        // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` / `PreviewJob` /
+        // `ShortcutResolveJob` (Concurrent レーン) は専用経路 `WM_APP_LIST_DIR_COMPLETE` /
+        // `WM_APP_TREE_EXPAND_COMPLETE` / `WM_APP_ROLE_RESOLVED` / `WM_APP` PreviewReady /
+        // `WM_APP` ShortcutResolved で結果データを運ぶため、汎用の進捗
         // ダイアログ・processing カウント・`refresh_ui_after_op` (= refresh_all_panes + sync_tree)
         // には載せない。(run_job が必ず notify_complete を呼ぶための無視ガード)。ここを抜くと、
         // 各読み取り系ジョブの完了で全ペイン再列挙が走り、その結果さらに読み取り系ジョブが投入
@@ -38,6 +39,7 @@ impl FileOperationController {
             || op_type == crate::application::job_manager::file_op::TREE_EXPAND
             || op_type == crate::application::job_manager::file_op::ROLE_RESOLVE
             || op_type == crate::application::job_manager::file_op::PREVIEW
+            || op_type == crate::application::job_manager::file_op::RESOLVE_SHORTCUT
         {
             return;
         }
@@ -446,9 +448,13 @@ mod tests {
             preview_ready_notifier: Arc::new(
                 crate::application::job_manager::NoopPreviewReadyNotifier,
             ),
+            shortcut_resolved_notifier: Arc::new(
+                crate::application::job_manager::NoopShortcutResolvedNotifier,
+            ),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),
+            shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             archive_factory: Box::new(
@@ -499,6 +505,7 @@ mod tests {
             undo: Default::default(),
             active_shell_menu: None,
             clipboard: Default::default(),
+            in_flight_shortcut: None,
         };
 
         (WindowState { ui, services }, dialog_service, file_system)

@@ -12,7 +12,7 @@
 
 use crate::application::job_manager::{
     JobId, ListDirCompletion, ListDirPartial, PreviewReadyPayload, RoleResolvedPayload,
-    SortDoneCompletion, TreeExpansionCompletion,
+    ShortcutResolvedPayload, SortDoneCompletion, TreeExpansionCompletion,
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
@@ -43,6 +43,9 @@ pub enum AppMessage {
     SortDone(SortDoneCompletion),
     /// 選択ファイルのプレビュー生成完了（#795）。`target` の世代が現在の選択と一致するときだけ採用する。
     PreviewReady(PreviewReadyPayload),
+    /// ショートカット（`.lnk`）の参照先解決完了（#1054）。参照先がフォルダーならペイン内で
+    /// 遷移し、リンク切れなら通知する。解決中に移動していれば結果は捨てる。
+    ShortcutResolved(ShortcutResolvedPayload),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 

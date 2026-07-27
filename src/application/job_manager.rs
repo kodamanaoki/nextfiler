@@ -18,8 +18,8 @@ pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext,
     JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob,
-    SortJob, SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer,
-    UpdateTimestampsJob,
+    ShortcutResolveJob, SortJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
+    TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -66,6 +66,8 @@ pub mod file_op {
     pub const SYNC_SCAN: usize = 22;
     // フォルダー同期の実行ジョブ（#940）。走査で確定したプランを削除 → コピーの順に流す。
     pub const SYNC_APPLY: usize = 23;
+    // ショートカット（.lnk）の参照先解決ジョブ（#1054。Concurrent レーン）。
+    pub const RESOLVE_SHORTCUT: usize = 24;
 }
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -270,6 +272,35 @@ impl PreviewReadyNotifier for NoopPreviewReadyNotifier {
     fn notify_preview_ready(&self, _payload: PreviewReadyPayload) {}
 }
 
+/// ショートカット解決ジョブ（`ShortcutResolveJob`、#1054）の完了をワーカースレッドから
+/// UI スレッドへ通知する。
+///
+/// 参照先の実体確認は応答しないネットワーク共有で長時間ブロックしうるため、UI スレッドでは
+/// 行わない。結果は `WM_APP` 経由でこの経路に乗せ、UI 側が遷移／通知へ振り分ける。
+pub trait ShortcutResolvedNotifier: Send + Sync {
+    fn notify_shortcut_resolved(&self, payload: ShortcutResolvedPayload);
+}
+
+/// ショートカット解決結果のペイロード（#1054）。
+///
+/// 受信時の陳腐化判定に 2 つの識別子を使う。`job_id` は UI 側が保持した in-flight ID との
+/// 照合用。`view_id` は**投入元のタブ**で、これが無いと解決の完了前にタブを切り替えた／
+/// 閉じた場合に、同じペインの別のタブへ結果を適用してしまう（タブ切替は `refresh_pane()`
+/// ＝`NavKind::Replace` なのでナビゲーション側のキャンセル対象外）。
+pub struct ShortcutResolvedPayload {
+    pub job_id: JobId,
+    pub pane_index: usize,
+    pub view_id: crate::application::roles_updater::ViewId,
+    pub lnk_path: PathBuf,
+    pub target: crate::domain::shortcut::ShortcutTarget,
+}
+
+/// テスト/ヘッドレス向けの no-op `ShortcutResolvedNotifier`。
+pub struct NoopShortcutResolvedNotifier;
+impl ShortcutResolvedNotifier for NoopShortcutResolvedNotifier {
+    fn notify_shortcut_resolved(&self, _payload: ShortcutResolvedPayload) {}
+}
+
 type CancellationTokenStore =
     Arc<std::sync::Mutex<HashMap<JobId, Arc<std::sync::atomic::AtomicBool>>>>;
 
@@ -370,6 +401,8 @@ pub struct JobManager {
     sort_notifier: Arc<dyn SortDoneNotifier>,
     // PreviewJob 専用の結果通知先。生成したプレビュー内容を UI へ運ぶ別経路（#795）。
     preview_notifier: Arc<dyn PreviewReadyNotifier>,
+    // ShortcutResolveJob 専用の結果通知先。`.lnk` の参照先を UI へ運ぶ別経路（#1054）。
+    shortcut_notifier: Arc<dyn ShortcutResolvedNotifier>,
 }
 
 impl JobManager {
@@ -383,10 +416,16 @@ impl JobManager {
             Arc::new(NoopRoleResolvedNotifier),
             Arc::new(NoopSortDoneNotifier),
             Arc::new(NoopPreviewReadyNotifier),
+            Arc::new(NoopShortcutResolvedNotifier),
         )
     }
 
-    /// 通知先・UI 委譲先・list/tree/role/sort/preview 通知先を指定して生成する。本番（presentation）はこちらを使う。
+    /// 通知先・UI 委譲先・list/tree/role/sort/preview/shortcut 通知先を指定して生成する。
+    /// 本番（presentation）はこちらを使う。
+    ///
+    /// 引数はジョブ種別ごとの結果通知先が 1 本ずつ並ぶだけで、束ねても呼び出し側の
+    /// 情報量は変わらないため列挙のままにする。
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_ui_delegate(
         notifier: Arc<dyn FileOperationNotifier>,
         ui_delegate: Arc<dyn JobUiDelegate>,
@@ -395,6 +434,7 @@ impl JobManager {
         role_notifier: Arc<dyn RoleResolvedNotifier>,
         sort_notifier: Arc<dyn SortDoneNotifier>,
         preview_notifier: Arc<dyn PreviewReadyNotifier>,
+        shortcut_notifier: Arc<dyn ShortcutResolvedNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
@@ -428,6 +468,7 @@ impl JobManager {
             role_notifier,
             sort_notifier,
             preview_notifier,
+            shortcut_notifier,
         }
     }
 
@@ -908,6 +949,28 @@ impl JobManager {
             request,
             resolver,
             preview_notifier: self.preview_notifier.clone(),
+        }))
+    }
+
+    /// ショートカット（`.lnk`）の参照先解決を Concurrent レーンに投入する（#1054）。
+    ///
+    /// 解決には `IShellLinkW::Resolve` と参照先の実体確認が含まれ、応答しないネットワーク共有
+    /// では長時間ブロックしうる。UI スレッドで行うと「開く」操作でウィンドウが固まるため、
+    /// ここへ逃がして結果を `shortcut_notifier` → `WM_APP` で UI へ返す。返す `JobId` を UI 側が
+    /// 保持し、次の要求や離脱時に `request_cancel` で破棄する。
+    pub fn request_resolve_shortcut(
+        &self,
+        pane_index: usize,
+        view_id: crate::application::roles_updater::ViewId,
+        lnk_path: PathBuf,
+        resolver: Arc<dyn crate::domain::shortcut::ShortcutResolver>,
+    ) -> JobId {
+        self.submit(Box::new(ShortcutResolveJob {
+            pane_index,
+            view_id,
+            lnk_path,
+            resolver,
+            shortcut_notifier: self.shortcut_notifier.clone(),
         }))
     }
 

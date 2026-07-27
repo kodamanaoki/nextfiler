@@ -308,6 +308,7 @@ error-title-default = Error
 error-unsupported = Unsupported operation.
 error-external-open = Could not open with an external app ({$scheme}). Check that the corresponding app is installed.
 error-external-open-unavailable = Could not determine a URL to open this file with.
+error-shortcut-target-not-found = The shortcut target could not be found: {$path}
 error-smb-connection = SMB connection error: {$message}
 error-smb-connection-title = SMB Connection Error
 error-smb-auth = Authentication failed: {$server}
