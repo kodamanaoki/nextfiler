@@ -291,7 +291,9 @@ pub struct ShortcutResolvedPayload {
     pub job_id: JobId,
     pub pane_index: usize,
     pub view_id: crate::application::roles_updater::ViewId,
-    pub lnk_path: PathBuf,
+    /// 解決を要求したリンクファイル（`.lnk` / `.url`）。従来経路へフォールバックするとき、
+    /// 実行対象になるのは解決後のパスではなく**このファイル自体**。
+    pub link_path: PathBuf,
     pub target: crate::domain::shortcut::ShortcutTarget,
 }
 
@@ -952,24 +954,28 @@ impl JobManager {
         }))
     }
 
-    /// ショートカット（`.lnk`）の参照先解決を Concurrent レーンに投入する（#1054）。
+    /// リンクファイル（`.lnk` / `.url`）の参照先解決を Concurrent レーンに投入する
+    /// （#1054 / #1055）。
     ///
-    /// 解決には `IShellLinkW::Resolve` と参照先の実体確認が含まれ、応答しないネットワーク共有
-    /// では長時間ブロックしうる。UI スレッドで行うと「開く」操作でウィンドウが固まるため、
+    /// 解決には `IShellLinkW::Resolve` と参照先の実体確認（`.lnk`）やリンクファイルの読み取り
+    /// （`.url`）が含まれ、応答しないネットワーク共有では長時間ブロックしうる。UI スレッドで
+    /// 行うと「開く」操作でウィンドウが固まるため、
     /// ここへ逃がして結果を `shortcut_notifier` → `WM_APP` で UI へ返す。返す `JobId` を UI 側が
     /// 保持し、次の要求や離脱時に `request_cancel` で破棄する。
     pub fn request_resolve_shortcut(
         &self,
         pane_index: usize,
         view_id: crate::application::roles_updater::ViewId,
-        lnk_path: PathBuf,
+        link_path: PathBuf,
         resolver: Arc<dyn crate::domain::shortcut::ShortcutResolver>,
+        cloud_fs: Arc<crate::application::navigator::CloudFileSystems>,
     ) -> JobId {
         self.submit(Box::new(ShortcutResolveJob {
             pane_index,
             view_id,
-            lnk_path,
+            link_path,
             resolver,
+            cloud_fs,
             shortcut_notifier: self.shortcut_notifier.clone(),
         }))
     }

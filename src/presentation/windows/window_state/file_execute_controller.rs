@@ -6,11 +6,11 @@ use crate::presentation::windows::window_state::NavigationController;
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
 
-/// リンク項目（`.lnk`）を実行したときの行き先（#1054）。
+/// リンク項目（`.lnk` / `.url`）を実行したときの行き先（#1054 / #1055）。
 ///
-/// 参照先の解決（Win32 依存）と、解決結果に対する UI の振る舞いを分けるための中間表現。
-/// `.url` のリンク先解決（#1055）も同じ表現に載る想定で、遷移先は物理パスではなく
-/// [`VirtualPath`] で持つ。
+/// 参照先の解決（Win32 依存・ファイル読み取り）と、解決結果に対する UI の振る舞いを分ける
+/// ための中間表現。`.lnk` のローカル参照先も `.url` のクラウド参照先も同じ表現に載るよう、
+/// 遷移先は物理パスではなく [`VirtualPath`] で持つ。
 #[derive(Debug)]
 enum LinkOpen {
     /// アクティブペインをこの場所へ遷移させる。
@@ -52,9 +52,10 @@ impl FileExecuteController {
     ///
     /// 起動に失敗したときは無反応にせず、トースト（`ExternalOpen*` は Recoverable）で知らせる。
     ///
-    /// シェル経路にはもう一段、**ショートカット（`.lnk`）の参照先解決**が挟まる（#1054）。
-    /// 参照先がフォルダーの `.lnk` をシェルへ丸投げするとエクスプローラーが別プロセスで
-    /// 起動してしまうため、ファイラーとして自分のペインで遷移する。解決は
+    /// シェル経路にはもう一段、**リンク項目（`.lnk` / `.url`）の参照先解決**が挟まる
+    /// （#1054 / #1055）。参照先がフォルダーの `.lnk` をシェルへ丸投げするとエクスプローラーが
+    /// 別プロセスで起動し、クラウドのフォルダーを指す `.url` はブラウザで開いてしまう。
+    /// どちらもファイラーとして自分のペインで遷移する。解決は
     /// [`handle_shortcut_resolved`](Self::handle_shortcut_resolved) へ**非同期に続く**。
     pub fn open_file_item(
         state: &mut WindowState,
@@ -123,25 +124,23 @@ impl FileExecuteController {
         }
     }
 
-    /// リンク項目（`.lnk`）なら参照先解決を背景ジョブへ投入し、`true`（＝実行を保留した）を
-    /// 返す。リンク項目でなければ何もせず `false` を返し、呼び出し側は従来経路を続ける。
+    /// リンク項目（`.lnk` / `.url`）なら参照先解決を背景ジョブへ投入し、`true`（＝実行を保留
+    /// した）を返す。リンク項目でなければ何もせず `false` を返し、呼び出し側は従来経路を続ける。
     ///
-    /// 拡張子ごとの分岐はここに集約する（`.url` のリンク先解決 #1055 も同じ位置に並ぶ）。
+    /// 対象拡張子の判定は [`is_link_file`](crate::domain::shortcut::is_link_file) が単一ソース
+    /// （解決バックエンド側の振り分けと同じ集合を見る）。
     ///
     /// **解決を UI スレッドで行わない理由**: `IShellLinkW::Resolve` の追跡も参照先の実体確認も
-    /// ネットワーク I/O を伴い、応答しない UNC 共有ではタイムアウトまで戻らない。同期で呼ぶと
-    /// 「開く」を押した瞬間にウィンドウが固まる。
+    /// `.url` の読み取りもネットワーク I/O を伴い、応答しない UNC 共有ではタイムアウトまで
+    /// 戻らない。同期で呼ぶと「開く」を押した瞬間にウィンドウが固まる。
     ///
-    /// 直前の解決が未完了なら破棄する。応答しない参照先を開いた後に別の `.lnk` を開いたとき、
+    /// 直前の解決が未完了なら破棄する。応答しない参照先を開いた後に別のリンク項目を開いたとき、
     /// 古い結果が後から届いて意図しない遷移を起こすのを防ぐ。
     ///
     /// `JobManager` が無い場合（テスト・ヘッドレス）は投入できないので `false` を返し、
-    /// 従来経路（`.lnk` をそのままシェルへ委譲）へ落とす。無反応にはしない。
+    /// 従来経路（リンク項目をそのままシェルへ委譲）へ落とす。無反応にはしない。
     fn request_link_resolution(state: &mut WindowState, pane_index: usize, path: &Path) -> bool {
-        let is_lnk = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
-        if !is_lnk {
+        if !crate::domain::shortcut::is_link_file(path) {
             return false;
         }
         let Some(view_id) = state
@@ -164,17 +163,19 @@ impl FileExecuteController {
             view_id,
             path.to_path_buf(),
             state.services.shortcut_resolver.clone(),
+            state.services.cloud_fs.clone(),
         );
         state.ui.in_flight_shortcut = Some(job_id);
         true
     }
 
-    /// 背景ジョブが解決した `.lnk` の参照先を受け取り、行き先へ振り分ける（#1054）。
+    /// 背景ジョブが解決したリンク項目の参照先を受け取り、行き先へ振り分ける（#1054 / #1055）。
     ///
     /// - ディレクトリ参照先 → ペイン内で遷移する（エクスプローラーを起動しない）。
+    /// - クラウドの場所（`.url`）→ 利用可能なら遷移、そうでなければ従来経路。
     /// - リンク切れ → シェルへ渡すと修復ダイアログが出るので、こちらでトースト通知する。
-    /// - 参照先が読めない（`.lnk` でない／シェル名前空間項目）→ 従来経路（`.lnk` をそのまま
-    ///   シェルへ委譲）へフォールバック。無反応にはしない。
+    /// - 参照先が読めない（リンクファイルでない／シェル名前空間項目／一般 Web URL）→ 従来経路
+    ///   （リンク項目をそのままシェルへ委譲）へフォールバック。無反応にはしない。
     ///
     /// ファイル参照先も**従来経路**（＝`.lnk` 自体をシェルで実行）。`.lnk` は引数・作業
     /// ディレクトリ・表示状態を保持しており、それらを効かせるには解決後のパスではなく
@@ -206,7 +207,10 @@ impl FileExecuteController {
             return;
         }
 
-        match Self::link_open_for(payload.target) {
+        let open = Self::link_open_for(payload.target, |target| {
+            Self::can_open_location(state, target)
+        });
+        match open {
             LinkOpen::Navigate(target) => {
                 NavigationController::navigate_to_path(
                     state,
@@ -228,23 +232,64 @@ impl FileExecuteController {
                     return;
                 };
                 if let Some(shell_fs) = fs.as_shell_actionable() {
-                    let _ = shell_fs.execute(&payload.lnk_path, Some(window.0 as isize));
+                    let _ = shell_fs.execute(&payload.link_path, Some(window.0 as isize));
                 }
             }
         }
     }
 
     /// 解決結果を行き先へ写す。UI 状態に触れない純関数なので単体で検証できる。
-    fn link_open_for(target: ShortcutTarget) -> LinkOpen {
+    ///
+    /// クラウドの場所（`.url`）だけは開けるかどうかが設定・認証状態に依存するため、その判定を
+    /// `can_open_location` として外から受け取る（状態参照を呼び出し側に閉じ込め、ここは表として
+    /// 検証できる形に保つ）。開けないときは従来経路＝`.url` をシェルへ渡してブラウザで開く。
+    fn link_open_for(
+        target: ShortcutTarget,
+        can_open_location: impl Fn(&VirtualPath) -> bool,
+    ) -> LinkOpen {
         match target {
             ShortcutTarget::Directory(target) => {
                 LinkOpen::Navigate(VirtualPath::from_physical(target))
+            }
+            ShortcutTarget::Location(target) => {
+                if can_open_location(&target) {
+                    LinkOpen::Navigate(target)
+                } else {
+                    LinkOpen::ShellExecute
+                }
             }
             ShortcutTarget::Broken(shown) => {
                 LinkOpen::Report(AppError::ShortcutTargetNotFound(shown))
             }
             ShortcutTarget::File | ShortcutTarget::Unresolved => LinkOpen::ShellExecute,
         }
+    }
+
+    /// `.url` のリンク先クラウドへペイン内で遷移してよいか（#1055）。
+    ///
+    /// 「設定で有効」かつ「ログイン済み」の両方を満たすときだけ遷移する。どちらかを欠く状態で
+    /// 遷移してもログイン確認ダイアログや列挙エラーになるだけで、ユーザーの目的（そのリンク先を
+    /// 見る）は果たせない。ブラウザへ落とせば少なくとも中身は見られる。
+    fn can_open_location(state: &WindowState, target: &VirtualPath) -> bool {
+        let Some(service) = target.service_type() else {
+            return false;
+        };
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+        if !crate::application::navigator::service_enabled(service, &config) {
+            return false;
+        }
+        state
+            .services
+            .auth_services
+            .get(service)
+            .as_ref()
+            .and_then(|auth| auth.is_authenticated().ok())
+            .unwrap_or(false)
     }
 
     fn notify_error(state: &mut WindowState, window: HWND, error: &AppError) {
@@ -357,8 +402,8 @@ mod tests {
     }
 
     impl crate::domain::shortcut::ShortcutResolver for StubShortcutResolver {
-        fn resolve(&self, lnk_path: &Path) -> ShortcutTarget {
-            self.asked.lock().unwrap().push(lnk_path.to_path_buf());
+        fn resolve(&self, link_path: &Path) -> ShortcutTarget {
+            self.asked.lock().unwrap().push(link_path.to_path_buf());
             self.target.clone()
         }
     }
@@ -376,7 +421,7 @@ mod tests {
     /// 解決完了メッセージを組み立てる。`job_id` / `view_id` は投入時のものと一致させる。
     fn resolved_payload(
         state: &WindowState,
-        lnk: &Path,
+        link: &Path,
         target: ShortcutTarget,
     ) -> crate::application::job_manager::ShortcutResolvedPayload {
         crate::application::job_manager::ShortcutResolvedPayload {
@@ -386,7 +431,7 @@ mod tests {
                 .expect("解決ジョブが投入済みのはず"),
             pane_index: 0,
             view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
-            lnk_path: lnk.to_path_buf(),
+            link_path: link.to_path_buf(),
             target,
         }
     }
@@ -608,6 +653,41 @@ mod tests {
             *asked.lock().unwrap(),
             vec![lnk],
             "背景ジョブが `.lnk` の解決を要求するべき"
+        );
+    }
+
+    /// `.url` も `.lnk` と同じく背景ジョブで解決する（#1055）。読み取り先がネットワーク共有の
+    /// ことがあり、UI スレッドで読むと固まる。
+    #[test]
+    fn open_file_item_defers_url_shortcut_resolution_to_background() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let _requested_paths = attach_job_manager(&mut state);
+        let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let url = PathBuf::from("C:\\team.url");
+        FileExecuteController::open_file_item(&mut state, 0, &url, "team.url", null_window());
+
+        assert!(
+            state.ui.in_flight_shortcut.is_some(),
+            "`.url` も解決ジョブを投入して待ちに入るべき"
+        );
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "解決前にブラウザへ渡すべきではない: {:?}",
+            pane_fs.get_calls()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while asked.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![url],
+            "背景ジョブが `.url` の解決を要求するべき"
         );
     }
 
@@ -835,6 +915,112 @@ mod tests {
         );
     }
 
+    /// [`LinkOpen`] の判別子。行き先そのものではなく「どの経路へ振り分けたか」を比べる。
+    #[derive(Debug, PartialEq, Eq)]
+    enum LinkOpenKind {
+        Navigate,
+        ShellExecute,
+        Report,
+    }
+
+    fn kind_of(open: &LinkOpen) -> LinkOpenKind {
+        match open {
+            LinkOpen::Navigate(_) => LinkOpenKind::Navigate,
+            LinkOpen::ShellExecute => LinkOpenKind::ShellExecute,
+            LinkOpen::Report(_) => LinkOpenKind::Report,
+        }
+    }
+
+    /// 解決結果 → 行き先の対応表（#1054 / #1055）。ここが崩れると「開く」の挙動が丸ごと変わる。
+    #[test]
+    fn link_open_for_maps_each_target_kind() {
+        let cloud = VirtualPath::from_string("https://www.dropbox.com/home/Projects");
+        // (説明, 解決結果, クラウドを開けるか, 期待する行き先)
+        let cases: Vec<(&str, ShortcutTarget, bool, LinkOpenKind)> = vec![
+            (
+                "ローカルのフォルダー参照先はペイン内遷移",
+                ShortcutTarget::Directory(PathBuf::from("C:\\link_target")),
+                false,
+                LinkOpenKind::Navigate,
+            ),
+            (
+                "有効かつログイン済みのクラウドはペイン内遷移",
+                ShortcutTarget::Location(cloud.clone()),
+                true,
+                LinkOpenKind::Navigate,
+            ),
+            (
+                "無効／未ログインのクラウドは従来経路（＝ブラウザ）",
+                ShortcutTarget::Location(cloud.clone()),
+                false,
+                LinkOpenKind::ShellExecute,
+            ),
+            (
+                "ファイル参照先は従来経路",
+                ShortcutTarget::File,
+                true,
+                LinkOpenKind::ShellExecute,
+            ),
+            (
+                "判定できないリンクは従来経路",
+                ShortcutTarget::Unresolved,
+                true,
+                LinkOpenKind::ShellExecute,
+            ),
+            (
+                "リンク切れは通知（シェルへ渡さない）",
+                ShortcutTarget::Broken("C:\\gone\\target.txt".to_string()),
+                true,
+                LinkOpenKind::Report,
+            ),
+        ];
+
+        for (desc, target, can_open, expected) in cases {
+            let actual = FileExecuteController::link_open_for(target, |_| can_open);
+            assert_eq!(kind_of(&actual), expected, "{desc}: {actual:?}");
+        }
+    }
+
+    /// 開けるクラウドの遷移先は**クラウドの `VirtualPath` そのまま**（#1055）。
+    /// 物理パスへ落とすと `https://…` がローカルパス扱いになり、列挙先が消える。
+    #[test]
+    fn link_open_for_keeps_cloud_virtual_path() {
+        let cloud = VirtualPath::from_string("https://www.dropbox.com/home/Projects");
+        match FileExecuteController::link_open_for(ShortcutTarget::Location(cloud.clone()), |_| {
+            true
+        }) {
+            LinkOpen::Navigate(target) => assert_eq!(target, cloud),
+            other => panic!("ペイン内遷移になるべき: {other:?}"),
+        }
+    }
+
+    /// 対象サービスが無効／未ログインのときは無反応にせず、`.url` 自体をシェルへ渡す（#1055）。
+    /// テスト用 `WindowState` は設定も認証も未投入なので、この「利用不可」状態そのもの。
+    #[test]
+    fn shortcut_resolved_executes_url_file_when_cloud_unavailable() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let url = PathBuf::from("C:\\team.url");
+        FileExecuteController::open_file_item(&mut state, 0, &url, "team.url", null_window());
+        let payload = resolved_payload(
+            &state,
+            &url,
+            ShortcutTarget::Location(VirtualPath::from_string(
+                "https://www.dropbox.com/home/Projects",
+            )),
+        );
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            pane_fs.get_calls().contains(&CallLog::Execute(url)),
+            "利用できないクラウドは `.url` 自体をシェルへ委ねるべき: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
     /// リンク切れの通知はトースト（Recoverable）で、モーダルにはしない。
     #[test]
     fn broken_shortcut_error_is_recoverable() {
@@ -883,7 +1069,7 @@ mod tests {
             job_id: pending,
             pane_index: 0,
             view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
-            lnk_path: lnk,
+            link_path: lnk,
             target: ShortcutTarget::Directory(PathBuf::from("C:\\link_target")),
         };
         FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), stale);

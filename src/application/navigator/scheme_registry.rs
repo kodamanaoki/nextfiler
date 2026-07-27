@@ -287,6 +287,17 @@ fn descriptor_for_service_folded(service: ServiceType) -> Option<SchemeDescripto
     })
 }
 
+/// クラウド認証サービス種別が設定上有効か（#639。未登録の非クラウドは `false`）。
+///
+/// OneDrive Personal/Business は合成 OneDrive ルート記述子の `onedrive_enabled` へ畳み込む
+/// （設定項目が OneDrive でひとまとめのため）。`build_cloud_children` が持っていた
+/// 「記述子の `enabled` を引く」判定を、`ServiceType` 起点でも使えるようにした入口（#1055）。
+pub fn service_enabled(service: ServiceType, config: &AppConfig) -> bool {
+    descriptor_for_service_folded(service)
+        .and_then(|d| d.enabled)
+        .is_some_and(|f| f(config))
+}
+
 /// クラウド認証サービス種別に対応する表示ラベル（統合テーブルの `display_name`）を返す。
 ///
 /// OneDrive Personal/Business は合成 OneDrive ルート記述子のラベルへ集約する。非クラウドは `None`。
@@ -452,7 +463,7 @@ pub fn build_cloud_children(config_store: &Option<Arc<dyn ConfigStore>>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::{BoxConfig, SharePointConfig};
+    use crate::domain::config::{BoxConfig, OneDriveConfig, SharePointConfig};
 
     // ─── セクション射影 ─────────────────────────────────────────────────
 
@@ -550,6 +561,44 @@ mod tests {
         let store: Option<Arc<dyn ConfigStore>> =
             Some(Arc::new(FixedConfigStore(AppConfig::default())));
         assert!(build_cloud_children(&store).is_empty());
+    }
+
+    /// `ServiceType` 起点の有効判定（#1055）。未設定は無効、非クラウドは常に無効。
+    #[test]
+    fn test_service_enabled_reads_descriptor_flag() {
+        let config = AppConfig {
+            sharepoint: Some(SharePointConfig {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(service_enabled(ServiceType::SharePoint, &config));
+        assert!(!service_enabled(ServiceType::Dropbox, &config));
+        // 未設定（既定）は無効扱い。
+        assert!(!service_enabled(
+            ServiceType::SharePoint,
+            &AppConfig::default()
+        ));
+    }
+
+    /// OneDrive Personal/Business は合成 OneDrive ルートの `onedrive_enabled` へ畳み込む。
+    /// 記述子側は `service_type: None` なので、畳み込まないと常に無効になってしまう。
+    #[test]
+    fn test_service_enabled_folds_onedrive_variants() {
+        let config = AppConfig {
+            onedrive: Some(OneDriveConfig {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(service_enabled(ServiceType::OneDrivePersonal, &config));
+        assert!(service_enabled(ServiceType::OneDriveBusiness, &config));
+        assert!(!service_enabled(
+            ServiceType::OneDrivePersonal,
+            &AppConfig::default()
+        ));
     }
 
     // ─── 統合テーブル・ケイパビリティ ───────────────────────────────────

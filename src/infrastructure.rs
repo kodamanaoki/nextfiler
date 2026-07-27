@@ -26,6 +26,7 @@ pub mod graph_filesystem;
 pub mod gz_provider;
 pub mod http_client;
 pub mod i18n;
+pub mod internet_shortcut;
 pub mod iso_provider;
 pub mod local_filesystem;
 pub mod lz4_provider;
