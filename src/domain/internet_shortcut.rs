@@ -55,13 +55,21 @@ pub fn parse_internet_shortcut(content: &str) -> Option<String> {
 /// その [`VirtualPath`] を返す。
 ///
 /// 対象は SharePoint / OneDrive / Dropbox の 3 つ（Google Drive / Box は本モジュール冒頭の
-/// とおり対象外）。一般 Web URL（`https://example.com`）は `VirtualPath::from_string` が
-/// `Physical` に落とすため、ここで `None` になる。
+/// とおり対象外）。一般 Web URL は `None` になり、呼び出し側はブラウザへ落とす。
+///
+/// **`from_string` に渡す前に URL の実ホストを照合する**（[`is_cloud_host`]）。`from_string` の
+/// クラウド判定は URL 全体への `contains()` なので、
+/// `https://example.com/r?to=https://onedrive.live.com/Docs` のようなリダイレクト URL まで
+/// OneDrive と解釈してしまう。`.url` の中身は他人が作ったファイルから来るため、ここで
+/// ホストを固めておかないと一般 Web URL がペイン遷移（→ 列挙エラー）へ流れる。
 ///
 /// 共有リンク（`/:f:/s/…` / `1drv.ms/f/…`）は**そのまま**返す。正規 URL への解決は
 /// ナビゲーション側（`list_sharing_url` → `SharingUrlResolver`）が担うので、ここで先回りして
 /// 解決する必要はない（アドレスバーに共有リンクを貼ったときと同じ経路に乗る）。
 pub fn cloud_location_for_url(url: &str) -> Option<VirtualPath> {
+    if !is_cloud_host(url) {
+        return None;
+    }
     let vpath = VirtualPath::from_string(url);
     let target_url = match &vpath {
         VirtualPath::SharePoint { url }
@@ -72,21 +80,49 @@ pub fn cloud_location_for_url(url: &str) -> Option<VirtualPath> {
     points_to_folder(target_url).then_some(vpath)
 }
 
-/// クラウド URL がフォルダーを指していそうか。
+/// URL の**実ホスト**が対応クラウドのものか（`contains()` ではなく `Url::host_str()` で照合）。
 ///
-/// ファイルを指す `.url` まで遷移させると、ペインが開けない場所へ飛んで列挙エラーになる。
-/// ブラウザで開けば少なくともユーザーの意図（そのリンクを見る）は果たせるので、**迷ったら
-/// ファイル扱い**にしてブラウザへ落とす向きに倒す。
-///
-/// 判定は 2 段:
+/// `https` 以外は無条件に対象外。3 サービスとも https のみを扱い、`VirtualPath` 側の判定も
+/// `https://` 始まりを要求している。
+fn is_cloud_host(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    // SharePoint / OneDrive for Business はテナント固有のサブドメイン。末尾一致で見る
+    // （`.` を含めないと `evilsharepoint.com` を通してしまう）。
+    host == "www.dropbox.com"
+        || host == "onedrive.live.com"
+        || host == "1drv.ms"
+        || host.ends_with(".sharepoint.com")
+}
+
+/// クラウド URL がフォルダーを指していそうか。判定は 2 段:
 ///
 /// 1. 共有リンクの種別マーカー。SharePoint / OneDrive の共有リンクは `/:f:/` `/:x:/` `/:w:/`
 ///    のようにパス先頭で対象種別を明示しており、`f` がフォルダー。1drv.ms 短縮リンクも
 ///    ホスト直下の 1 文字セグメントが同じ役割を持つ。**構文だけで確実に判る唯一の手掛かり**。
-/// 2. マーカーが無ければ末尾セグメントの拡張子。`Reports` はフォルダー、`Q1.xlsx` はファイル。
+/// 2. マーカーが無ければ末尾セグメントの拡張子で**推測**する。拡張子があればファイル、
+///    無ければフォルダー（`Reports` はフォルダー、`Q1.xlsx` はファイル）。
 ///
-/// 2 は当て推量なので、`2026.Q1` のようなドット付きフォルダー名はファイルと誤判定して
-/// ブラウザへ落ちる。上記のとおり安全側の誤りなので許容する。
+/// 2 は当て推量で、**誤りは両方向に起きる**:
+///
+/// - `2026.Q1` のようなドット付きフォルダー名 → ファイルと誤判定してブラウザへ落ちる。
+///   軽い劣化（リンク先はブラウザで見られる）。
+/// - `README` のような拡張子なしファイル → フォルダーと誤判定して遷移し、列挙エラーの
+///   トーストになる。ブラウザへは落ちない。
+///
+/// 拡張子なしをファイル側に倒せば後者は消えるが、**フォルダー名は拡張子を持たないのが普通**
+/// なので本Issue（クラウドのフォルダーへ遷移する）の主目的がほぼ達成できなくなる。構文だけで
+/// これ以上は詰められず、確実に分けるにはリンク先の FS へ問い合わせる（`get_item()` の
+/// `is_dir()`）しかない。その配線は #1063 が入れるので、そこで本関数を「種別を返す」形へ
+/// 差し替えて解消する。
 fn points_to_folder(url: &str) -> bool {
     let path = url
         .strip_prefix("https://")
@@ -279,6 +315,67 @@ mod tests {
         assert_eq!(
             cloud_location_for_url("https://app.box.com/folder/123"),
             None
+        );
+    }
+
+    /// ホストが対応クラウドでない URL は、クラウド名を**含んでいても**対象にしない。
+    ///
+    /// `VirtualPath::from_string` のクラウド判定は URL 全体への `contains()` なので、
+    /// リダイレクト URL のクエリに OneDrive の URL が入っているだけで OneDrive と解釈される。
+    /// `.url` の中身は他人が作ったファイルから来るため、ここを通すと一般 Web URL が
+    /// ペイン遷移（→ 列挙エラー）へ流れ、「一般 Web URL はブラウザ」の受け入れ条件が壊れる。
+    #[test]
+    fn rejects_urls_whose_host_is_not_cloud() {
+        assert_eq!(
+            cloud_location_for_url("https://example.com/r?to=https://onedrive.live.com/Documents"),
+            None,
+            "クエリに OneDrive URL を埋めたリダイレクトを OneDrive 扱いしてはいけない"
+        );
+        assert_eq!(
+            cloud_location_for_url("https://example.com/1drv.ms/f/AbCdEf"),
+            None,
+            "パスに 1drv.ms を含むだけの URL を共有リンク扱いしてはいけない"
+        );
+        assert_eq!(
+            cloud_location_for_url("https://example.com/x/-my.sharepoint.com/Documents"),
+            None
+        );
+        // ドメイン末尾一致は `.` 込みで見る（`evilsharepoint.com` を通さない）。
+        assert_eq!(
+            cloud_location_for_url("https://evilsharepoint.com/sites/T/Docs/Reports"),
+            None
+        );
+        // https 以外は対象外。
+        assert_eq!(
+            cloud_location_for_url("http://contoso.sharepoint.com/sites/T/Docs/Reports"),
+            None
+        );
+        // URL として解釈できないものも落とす。
+        assert_eq!(cloud_location_for_url("not a url at all"), None);
+    }
+
+    /// 拡張子の無い末尾セグメントはフォルダーとみなす（**既知の限界**）。
+    ///
+    /// `README` のようなクラウド上の拡張子なしファイルを指す `.url` は、ここでフォルダーと
+    /// 誤判定されて遷移し、列挙エラーのトーストになる（ブラウザへ落ちない）。逆に倒すと
+    /// 拡張子を持たない**通常のフォルダー**が軒並みブラウザ行きになり本機能が成立しないため、
+    /// 構文だけではここが限界。確実に分けるにはリンク先 FS への問い合わせが要り、#1063 の
+    /// 配線で解消する。現状の挙動をここで固定しておく。
+    #[test]
+    fn treats_extensionless_segment_as_folder_known_limitation() {
+        assert!(
+            cloud_location_for_url(
+                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
+            )
+            .is_some(),
+            "拡張子なし＝通常のフォルダーは遷移対象（本機能の主目的）"
+        );
+        assert!(
+            cloud_location_for_url(
+                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/README"
+            )
+            .is_some(),
+            "拡張子なしファイルも現状はフォルダー扱い（#1063 で解消予定の既知の限界）"
         );
     }
 
