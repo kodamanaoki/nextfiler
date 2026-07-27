@@ -212,10 +212,8 @@ impl MainWindowActions {
                             // ショートカット（`.lnk`）作成（#882）。ローカルのカレント以外では
                             // 作れないため、その場合は項目ごと出さない（グレー表示の代わり。
                             // このメニューは `WM_INITMENUPOPUP` によるレジストリ連動の外にある）。
-                            let builder = if state.ui.pane_manager.panes[idx]
-                                .get_current_path()
-                                .is_physical()
-                            {
+                            // 判定はコマンドの有効条件と同じ 1 か所を共有する。
+                            let builder = if FileOperationController::shortcut_dest_ok(state, idx) {
                                 builder.add_icon_item(
                                     menu::IDM_FILE_CREATE_SHORTCUT,
                                     &crate::fl!("menu-create-shortcut"),

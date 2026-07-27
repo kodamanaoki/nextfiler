@@ -1044,6 +1044,24 @@ impl FileOperationController {
         items
     }
 
+    /// `pane_index` のカレントがショートカット（`.lnk`）の生成先になれるか（#882）。
+    ///
+    /// `VirtualPath::Physical` だけでは足りない。疑似ルート（`drives://` / `pinned://` /
+    /// `onedrive-root://` 等）も `Physical` で表されるため、**FS がローカル実体 FS そのものか**
+    /// まで見る。ごみ箱（`VirtualPath::Shell`）はローカル FS を共有するのでパス種別の方で外れる。
+    ///
+    /// コマンドの有効条件（`CommandContext::local_dest`）・コンテキストメニューへの掲載・実行時の
+    /// 最終判定がこの 1 か所を共有する。分かれていると「メニューには出るが押すと警告」がずれて出る。
+    pub(crate) fn shortcut_dest_ok(state: &WindowState, pane_index: usize) -> bool {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let fs = pane.get_current_fs();
+        pane.get_current_path().is_physical()
+            && is_same_filesystem(fs.as_ref(), state.services.file_system.as_ref())
+            && fs.as_writable().is_some()
+    }
+
     /// 選択項目へのショートカット（`.lnk`）をカレントフォルダーへ作成する（#882）。
     ///
     /// 生成先はアクティブペインのカレントで、Ctrl+Shift ドロップ（#590）と同じジョブ・同じ
@@ -1058,15 +1076,13 @@ impl FileOperationController {
 
         let active_idx = state.ui.pane_manager.active_pane_index;
         let dest_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-        let dest_path = state.ui.pane_manager.panes[active_idx].get_current_path();
-        let dest_dir = dest_path.fs_boundary_path();
-        let dest_ok = dest_path.is_physical()
-            && is_same_filesystem(dest_fs.as_ref(), state.services.file_system.as_ref())
-            && dest_fs.as_writable().is_some();
+        let dest_dir = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .fs_boundary_path();
 
         // 対象が非ローカル（クラウド／アーカイブ／疑似 FS）なら `plan_shortcuts` が空を返す。
         // 宛先不可と合わせて、同じ「ローカル限定」の警告で返す。
-        let items = if dest_ok {
+        let items = if Self::shortcut_dest_ok(state, active_idx) {
             let targets = Self::get_selected_items(state);
             Self::plan_shortcuts(dest_fs.as_ref(), &dest_dir, &targets)
         } else {
@@ -1081,17 +1097,9 @@ impl FileOperationController {
             return;
         }
 
-        // 完了後の再列挙で、作成した `.lnk` へカーソルを合わせる（#1049 の既存機構）。名前は
-        // いま確定した生成パスからしか分からないので、投入時に積んでおく。
-        if let Some(name) = items
-            .first()
-            .and_then(|(_, lnk)| lnk.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-        {
-            state.ui.pane_manager.panes[active_idx]
-                .active_tab_mut()
-                .select_after_op = Some(name);
-        }
+        // 完了後の再列挙ではカーソルは元の項目に留まる（#1049 の復帰は実体パスが第一候補で、
+        // リンク先は消えていないため）。作成物へ移す仕掛け（`select_after_op`）は入れない
+        // ——「コピー元は選択されたまま」で Explorer とも揃う。
         Self::submit_shortcuts(state, items, dest_fs);
     }
 
@@ -2450,6 +2458,38 @@ mod tests {
                 ),
             ],
             "既存 `.lnk` と計画済みの分の両方を避けて連番が付くべき"
+        );
+    }
+
+    /// 生成先の可否判定（#882）。疑似ルートを実体フォルダーと取り違えないこと。
+    ///
+    /// `drives://` は `VirtualPath::Physical("drives://")` として表されるため、パス種別だけを見ると
+    /// 「ローカルの物理フォルダー」に見えてしまう（そこへ `.lnk` は作れない）。FS がローカル実体
+    /// FS そのものかまで見て初めて外れる。
+    #[test]
+    fn shortcut_dest_rejects_pseudo_root_that_looks_physical() {
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::windows::window_state::NavigationController;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+
+        let fs = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test"]));
+        let mut state = create_test_state_with_fs(fs);
+        assert!(
+            FileOperationController::shortcut_dest_ok(&state, 0),
+            "ローカルの実体フォルダー（C:\\）は生成先になれる"
+        );
+
+        // `C:\` から一段上がるとドライブ一覧セクション（drives://, #656）。
+        NavigationController::go_up(&mut state, 0).expect("go_up should succeed");
+        assert_eq!(
+            state.ui.pane_manager.panes[0].get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("drives://")),
+            "前提: 疑似ルートも Physical で表される"
+        );
+        assert!(
+            !FileOperationController::shortcut_dest_ok(&state, 0),
+            "疑似 FS のロケーションは生成先にできない"
         );
     }
 
