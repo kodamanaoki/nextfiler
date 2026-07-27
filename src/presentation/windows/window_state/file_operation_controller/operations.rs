@@ -1910,7 +1910,7 @@ impl FileOperationController {
     /// （アーカイブ）は何もしない（コピー固定）。`items` はドラッグ起動時に確定した top-level。
     ///
     /// 同期フォールバック経路（`run_virtual_file_drag` が true）と、非同期転送完了の
-    /// `WM_APP_VIRTUAL_MOVE_DELETE` 経路の両方から呼ばれる。
+    /// `AppMessage::VirtualMoveDelete` 経路の両方から呼ばれる。
     pub fn submit_virtual_move_delete(
         state: &mut WindowState,
         window: HWND,

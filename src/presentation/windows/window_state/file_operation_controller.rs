@@ -27,9 +27,9 @@ impl FileOperationController {
         } = payload;
 
         // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` / `PreviewJob` /
-        // `ShortcutResolveJob` (Concurrent レーン) は専用経路 `WM_APP_LIST_DIR_COMPLETE` /
-        // `WM_APP_TREE_EXPAND_COMPLETE` / `WM_APP_ROLE_RESOLVED` / `WM_APP` PreviewReady /
-        // `WM_APP` ShortcutResolved で結果データを運ぶため、汎用の進捗
+        // `ShortcutResolveJob` (Concurrent レーン) は専用経路 `AppMessage::ListDirComplete` /
+        // `AppMessage::TreeExpandComplete` / `AppMessage::RoleResolved` /
+        // `AppMessage::PreviewReady` / `AppMessage::ShortcutResolved` で結果データを運ぶため、汎用の進捗
         // ダイアログ・processing カウント・`refresh_ui_after_op` (= refresh_all_panes + sync_tree)
         // には載せない。(run_job が必ず notify_complete を呼ぶための無視ガード)。ここを抜くと、
         // 各読み取り系ジョブの完了で全ペイン再列挙が走り、その結果さらに読み取り系ジョブが投入

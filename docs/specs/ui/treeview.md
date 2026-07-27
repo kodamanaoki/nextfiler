@@ -89,12 +89,12 @@
 
 1. ユーザーがコンテナノードを展開 → ビューが展開待ちノードを保持し、`ILVN_EXPAND_NEEDED` を通知。
 2. `treeview_notify_handler` → `tree_controller` が `take_pending_expand()` で対象ノードを取得し、`VirtualPath` を解決して子をバックグラウンドで取得。
-3. 取得完了後、`WM_APP_TREE_EXPAND_COMPLETE` を `PostMessageW` で親ウィンドウへ通知。
+3. 取得完了後、`AppMessage::TreeExpandComplete` を `post_app_message`（`PostMessageW`）で親ウィンドウへ通知。
 4. 受信側が `set_children()` で子を取り付ける。
 
 ノード選択時は `selected_node()`／選択変化通知から `VirtualPath` を解決し、`PaneController::set_path()` でペインのナビゲーションと連動します。
 
-ローカルツリーの再帰監視（#537）は「可視ツリー上かつ展開中」のノードを対象に外部変更を検知し、`WM_APP_TREE_FS_CHANGED` で該当ノードを再取得します。
+ローカルツリーの再帰監視（#537）は「可視ツリー上かつ展開中」のノードを対象に外部変更を検知し、`AppMessage::TreeFsChanged` で該当ノードを再取得します。
 
 ---
 

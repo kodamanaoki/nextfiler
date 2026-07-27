@@ -519,4 +519,4 @@ Bring-your-own credentials 方式を採る。手順の詳細は
 - [キーボード操作仕様](keyboard.md) — 既定のキー割当と `[keybindings]` によるカスタマイズ
 - [テーマ仕様](../ui/theme.md) — テーマ／フォント／言語の即時反映フロー
 - [認証 / OAuth 仕様](../auth/oauth.md) — クラウドストレージの認証とトークン保存
-- [非同期メッセージフロー](../../architecture/async_message_flow.md) — `WM_APP_*` メッセージ一覧
+- [非同期メッセージフロー](../../architecture/async_message_flow.md) — `AppMessage` バリアント一覧

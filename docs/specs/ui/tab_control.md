@@ -162,14 +162,14 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 `WM_LBUTTONDOWN` で押下タブを記録し、`WM_LBUTTONUP` で同一タブ上でリリースされた場合に選択を確定します。
 
-- クローズボタン上でなければ → タブ選択（`WM_APP_TAB_SELECTED` を親に送信）
-- クローズボタン上であれば → タブを閉じる（`WM_APP_CLOSE_TAB` を親に送信）
+- クローズボタン上でなければ → タブ選択（`AppMessage::TabSelected` を親に送信）
+- クローズボタン上であれば → タブを閉じる（`AppMessage::CloseTab` を親に送信）
 
 `SetCapture` / `ReleaseCapture` でドラッグアウト時のリリース漏れを防ぎます。
 
 ### 8.2 タブを閉じる（中クリック）
 
-`WM_MBUTTONUP` でカーソル下のタブに `WM_APP_CLOSE_TAB` を送信します。
+`WM_MBUTTONUP` でカーソル下のタブに `AppMessage::CloseTab` を送信します。
 
 ### 8.3 ホバー
 
@@ -180,17 +180,18 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 ## 9. 親ウィンドウへの通知メッセージ
 
-`SendMessageW` で親ウィンドウ（メインウィンドウ）に非同期通知します。
+`send_app_message`（`SendMessageW`）で親ウィンドウ（メインウィンドウ）へ**同期**通知します。
+搬送は `WM_APP_DISPATCH` 1 本で、値は `AppMessage` のバリアントに内包されます（`WPARAM` は未使用）。
 
-| メッセージ | WPARAM | LPARAM | タイミング |
-| --- | --- | --- | --- |
-| `WM_APP_TAB_SELECTED` | `pane_idx` | `tab_idx` | タブがクリックで選択された |
-| `WM_APP_CLOSE_TAB` | `pane_idx` | `tab_idx` | ×クリックまたは中クリックで閉じた |
+| メッセージ | ペイロード | タイミング |
+| --- | --- | --- |
+| `AppMessage::TabSelected` | `{ pane_index, tab_index }` | タブがクリックで選択された |
+| `AppMessage::CloseTab` | `{ pane_index, tab_index }` | ×クリックまたは中クリックで閉じた |
 
-- `pane_idx`: ペインのインデックス（0 = 左/単独, 1 = 右）
-- `tab_idx`: タブのインデックス
+- `pane_index`: ペインのインデックス（0 = 左/単独, 1 = 右）
+- `tab_index`: タブのインデックス
 
-`pane_idx` はコントロール ID から `ctrl_id_to_pane_idx` で算出します（`TAB_CONTROL_1` → 0、`TAB_CONTROL_2` → 1）。
+`pane_index` はコントロール ID から `ctrl_id_to_pane_idx` で算出します（`TAB_CONTROL_1` → 0、`TAB_CONTROL_2` → 1）。
 
 ---
 

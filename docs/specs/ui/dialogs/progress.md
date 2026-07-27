@@ -154,7 +154,7 @@ pub struct ProgressInfo {
 
 キャンセルボタンを押すと以下の処理が行われます。
 
-1. `WM_APP_FILE_OP_CANCEL`（`WPARAM = JobId`）を親ウィンドウへ `PostMessageW` で送信
+1. `AppMessage::FileOpCancel { job_id }` を親ウィンドウへ `post_app_message`（`PostMessageW`）で送信
 2. ファイル名テキストを i18n 文字列 `progress-dialog-cancelling` に変更
 3. `FileOperationController::handle_file_op_cancel(JobId)` が `JobManager::request_cancel(JobId)` を呼び出し、当該ジョブのキャンセルトークンに `true` をセット
 4. バックグラウンドスレッドがトークンを確認して処理を中断
@@ -172,17 +172,17 @@ pub struct ProgressInfo {
 ```
 UI スレッド                       バックグラウンドスレッド (JobManager)
      │                                         │
-     │ ←── WM_APP_FILE_OP_PROGRESS ───────── │ (進捗通知)
+     │ ←── AppMessage::FileOpProgress ──────── │ (進捗通知)
      │        handle_file_op_progress()        │
      │        ダイアログ生成 / set_progress()  │
      │                                         │
-     │ ←── WM_APP_FILE_OP_PROGRESS ───────── │ (進捗更新)
+     │ ←── AppMessage::FileOpProgress ──────── │ (進捗更新)
      │        set_progress()                   │
      │                                         │
-     │ ──── WM_APP_FILE_OP_CANCEL ──────────→ │ (キャンセル要求)
+     │ ──── AppMessage::FileOpCancel ────────→ │ (キャンセル要求)
      │        handle_file_op_cancel()          │
      │                                         │
-     │ ←── WM_APP_FILE_OP_COMPLETE ──────── │ (完了通知)
+     │ ←── AppMessage::FileOpComplete ──────── │ (完了通知)
      │        handle_file_op_complete()        │
      │        dialog.close()                   │
 ```
@@ -207,4 +207,5 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | [src/presentation/dialogs/service.rs](../../../../src/presentation/dialogs/service.rs) | `ProgressDialog` トレイト / `DialogService::create_progress_dialog()` |
 | [src/presentation/windows/window_state/file_operation_controller.rs](../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了・キャンセルハンドラ |
 | [src/domain/file_system.rs](../../../../src/domain/file_system.rs) | `ProgressInfo` 構造体 |
-| [src/application/job_manager.rs](../../../../src/application/job_manager.rs) | 進捗コールバック / `WM_APP_FILE_OP_*` 定数 |
+| [src/application/job_manager.rs](../../../../src/application/job_manager.rs) | 進捗コールバック（`FileOperationNotifier` トレイト）/ `request_cancel()` |
+| [src/presentation/windows/main_window/app_message.rs](../../../../src/presentation/windows/main_window/app_message.rs) | `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` の定義と搬送 |

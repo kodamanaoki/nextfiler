@@ -50,7 +50,7 @@ User clicks tab
   ↓
 TabControl WM_LBUTTONUP → SendMessageW
   ↓
-MainWindow WM_APP_TAB_SELECTED
+MainWindow WM_APP_DISPATCH → AppMessage::TabSelected
   ↓
 PaneController::on_tab_selected()
   ↓
@@ -117,8 +117,8 @@ DPI 変更は `WM_DPICHANGED` で検出し、各コンポーネントの `set_dp
 | `src/presentation/theme.rs` | テーマ・カラー・フォント管理 |
 | `src/presentation/icon_helper.rs` | シェルアイコン取得ユーティリティ |
 | `src/presentation/dark_mode.rs` | ダークモード API ラッパー |
-| `src/presentation/constants.rs` | カスタムウィンドウメッセージのオフセット定数 |
-| `src/presentation/windows/main_window/app_messages.rs` | WM_APP_* メッセージの処理 |
+| `src/presentation/windows/main_window/app_message.rs` | `AppMessage` enum の定義と `WM_APP_DISPATCH` による搬送 |
+| `src/presentation/windows/main_window/app_messages.rs` | `AppMessage` の受信ディスパッチ |
 | `src/presentation/windows/window_state/ui_components.rs` | UIComponents 構造体 |
 | `src/presentation/windows/window_state/tab.rs` | Tab 構造体（ListView を保持） |
 | `src/presentation/components/pane.rs` | Pane 構造体（TabControl・ListView を保持） |

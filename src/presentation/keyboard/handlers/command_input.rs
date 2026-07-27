@@ -3,7 +3,7 @@
 //!
 //! 文字入力は COMBOBOX の EDIT 部へ素通しし（`CBN_EDITCHANGE` で候補を絞り込む）、`Escape`
 //! （パレット解除）と `Enter`（選択コマンド実行）だけを横取りしてメインウィンドウへ
-//! `WM_APP_KEY_EVENT` として転送する。処理は
+//! `AppMessage::KeyEvent` として転送する。処理は
 //! [`KeyboardHandler`](crate::presentation::keyboard::handler::KeyboardHandler) の
 //! `handle_escape_key` / `handle_return_key` が行う。
 //!

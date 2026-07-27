@@ -125,7 +125,7 @@ Graph API はチャンクごとに `Content-Range: bytes {start}-{end}/{total}` 
 `ChunkUploader::run` はチャンクの送信前に `cancellation_token` の `AtomicBool` を確認する。
 `true` が検出された場合、`ErrorKind::Interrupted` を `result_tx` に送信してループを抜ける。
 
-キャンセルは `JobManager::request_cancel()` から `WM_APP_FILE_OP_CANCEL` メッセージ経由で UI スレッドから要求される。
+キャンセルは UI スレッドから `AppMessage::FileOpCancel { job_id }` を経て `JobManager::request_cancel()` が呼ばれることで要求される。
 
 ---
 
@@ -137,10 +137,10 @@ ChunkUploader::run
 
 cross_fs_copy_items の progress_callback
   └─ FileOperationNotifier::notify_progress(ProgressInfo)
-       └─ PostMessage(hwnd, WM_APP_FILE_OP_PROGRESS, ...)
+       └─ post_app_message(hwnd, AppMessage::FileOpProgress(ProgressPayload))
 
 UI スレッド (WndProc)
-  └─ WM_APP_FILE_OP_PROGRESS
+  └─ WM_APP_DISPATCH → AppMessage::FileOpProgress
        └─ FileOperationController::handle_file_op_progress()
             └─ 進捗ダイアログ・ステータスバーを更新
 ```

@@ -105,7 +105,7 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
         })
     {
         // move_sources（top-level）は外部 move 完了時の元削除対象。非同期転送なら EndOperation が
-        // WM_APP_VIRTUAL_MOVE_DELETE を投函し、同期フォールバックなら戻り値 true でここで投入する。
+        // AppMessage::VirtualMoveDelete を投函し、同期フォールバックなら戻り値 true でここで投入する。
         let fallback_fs = fs.clone();
         let fallback_items = items.clone();
         let moved_out = crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
