@@ -89,7 +89,7 @@ The layer responsibilities are stable; the specific files within each are not. D
 
 ## Archive File System Architecture
 
-Nextfiler browses inside archive files as if they were directories, following the same Clean Architecture layering. Each supported format has an `ArchiveProvider` implementation; `FileSystemRouter` holds them all and selects one by file extension. The resulting `ArchiveFileSystem` is read-only.
+Nextfiler browses inside archive files as if they were directories, following the same Clean Architecture layering. Each supported format has an `ArchiveProvider` implementation; `FileSystemRouter` delegates archive paths to `ArchiveSchemeProvider` (in the `SchemeProvider` registry), which holds them all and selects one by file extension. The resulting `ArchiveFileSystem` is read-only.
 
 For the full list of supported formats and how to add a new one, see `docs/development/archive_providers.md`.
 
