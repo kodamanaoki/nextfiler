@@ -22,22 +22,28 @@ pub const WSL_UNC_PREFIX: &str = r"\\wsl.localhost\";
 pub const WSL_UNC_PREFIX_LEGACY: &str = r"\\wsl$\";
 
 /// `path` が WSL ディストリビューションの共有ルート **ちょうど**（`\\wsl.localhost\Ubuntu` /
-/// `\\wsl$\Ubuntu`）なら `true`。配下（`...\Ubuntu\home`）や接頭辞だけ（`\\wsl.localhost\`）は
-/// `false`。
+/// `\\wsl$\Ubuntu`）ならディストリビューション名を返す。配下（`...\Ubuntu\home`）や接頭辞だけ
+/// （`\\wsl.localhost\`）は `None`。
 ///
 /// UNC のサーバー名・共有名は大小を区別しないため、接頭辞の照合も大小無視で行う。
-pub fn is_wsl_distro_root(path: &Path) -> bool {
+///
+/// 共有ルートは `Path::file_name()` が `None` を返す（プレフィックス＋ルートで終わるため）ので、
+/// 表示名を出す側は生の UNC 文字列へ落ちてしまう。ここが「Ubuntu」というフレンドリ名の
+/// 単一ソースになる（タブ名・パンくず）。
+pub fn wsl_distro_name(path: &Path) -> Option<String> {
     let s = path.to_string_lossy();
-    let Some(distro) = [WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY]
+    let distro = [WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY]
         .iter()
         .find(|prefix| s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
-        .map(|prefix| &s[prefix.len()..])
-    else {
-        return false;
-    };
+        .map(|prefix| &s[prefix.len()..])?;
     // 末尾の区切りは共有ルートの表記ゆれ（`\\wsl.localhost\Ubuntu\`）として許容する。
     let distro = distro.trim_end_matches('\\');
-    !distro.is_empty() && !distro.contains('\\')
+    (!distro.is_empty() && !distro.contains('\\')).then(|| distro.to_string())
+}
+
+/// `path` が WSL ディストリビューションの共有ルートちょうどか（[`wsl_distro_name`] の述語版）。
+pub fn is_wsl_distro_root(path: &Path) -> bool {
+    wsl_distro_name(path).is_some()
 }
 
 #[cfg(test)]
@@ -47,19 +53,21 @@ mod tests {
 
     #[test]
     fn accepts_share_root_of_both_prefixes() {
-        for p in [
-            r"\\wsl.localhost\Ubuntu",
-            r"\\wsl.localhost\Ubuntu-24.04",
-            r"\\wsl.localhost\docker-desktop",
-            r"\\wsl$\Ubuntu",
+        for (p, name) in [
+            (r"\\wsl.localhost\Ubuntu", "Ubuntu"),
+            (r"\\wsl.localhost\Ubuntu-24.04", "Ubuntu-24.04"),
+            (r"\\wsl.localhost\docker-desktop", "docker-desktop"),
+            (r"\\wsl$\Ubuntu", "Ubuntu"),
             // 末尾区切り付きも共有ルート。
-            r"\\wsl.localhost\Ubuntu\",
-            r"\\wsl$\Ubuntu\",
-            // UNC のサーバー名・共有名は大小を区別しない。
-            r"\\WSL.LOCALHOST\Ubuntu",
-            r"\\WSL$\Ubuntu",
+            (r"\\wsl.localhost\Ubuntu\", "Ubuntu"),
+            (r"\\wsl$\Ubuntu\", "Ubuntu"),
+            // UNC のサーバー名・共有名は大小を区別しない。ディストリビューション名そのものは
+            // レジストリ登録どおりの綴りで返す（表示に使うため）。
+            (r"\\WSL.LOCALHOST\Ubuntu", "Ubuntu"),
+            (r"\\WSL$\Ubuntu", "Ubuntu"),
         ] {
             assert!(is_wsl_distro_root(&PathBuf::from(p)), "{p}");
+            assert_eq!(wsl_distro_name(&PathBuf::from(p)).as_deref(), Some(name));
         }
     }
 
@@ -81,6 +89,7 @@ mod tests {
             "drives://",
         ] {
             assert!(!is_wsl_distro_root(&PathBuf::from(p)), "{p}");
+            assert_eq!(wsl_distro_name(&PathBuf::from(p)), None, "{p}");
         }
     }
 }

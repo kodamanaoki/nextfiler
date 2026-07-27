@@ -399,7 +399,13 @@ impl VirtualPathOps for VirtualPath {
 
     fn file_name(&self) -> Option<String> {
         match self {
-            Self::Physical(p) => p.file_name().map(|s| s.to_string_lossy().to_string()),
+            // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は `Path::file_name()` が `None` に
+            // なるため、フレンドリ名（ディストリビューション名）へフォールバックする。
+            // 無いとパンくずの末尾が生の UNC 文字列になる（#658）。
+            Self::Physical(p) => p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .or_else(|| super::wsl_distro_name(p)),
             Self::Archive {
                 archive_path,
                 internal_path,
