@@ -56,6 +56,7 @@ pub mod thumbnail;
 pub(crate) mod transfer_utils;
 pub(crate) mod upload_config;
 pub mod webdav_filesystem;
+pub mod wsl_root_filesystem;
 pub mod xz_provider;
 pub mod zip_provider;
 pub mod zip_utils;

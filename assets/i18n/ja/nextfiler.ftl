@@ -656,6 +656,7 @@ tree-home = ホーム
 tree-section-pinned = ピン留め
 tree-section-drives = ドライブ
 tree-section-cloud = クラウドドライブ
+tree-section-wsl = WSL
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive

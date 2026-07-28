@@ -27,6 +27,7 @@ impl MainWindowInitializer {
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         use crate::infrastructure::system_icon::get_file_icon_index;
+        use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, wsl_distributions};
 
         // 再構築（設定変更等）に備え、旧モデルに紐づくノードの台帳を掃除する。
         // `set_model` でアリーナ index が振り直されるため、古いハンドルを残すと
@@ -106,20 +107,37 @@ impl MainWindowInitializer {
                             crate::infrastructure::pinned_root_filesystem::pinned_display_name(
                                 path,
                             );
-                        let (icon, resolved) =
-                            match crate::application::navigator::service_svg_id(path) {
-                                Some(res_id) => (load_cloud_icon(res_id), true),
-                                None if matches!(vpath, VirtualPath::Physical(_)) => {
-                                    (get_file_icon_index(&vpath.to_path_buf()), false)
-                                }
-                                None => (
+                        let (icon, resolved) = match crate::application::navigator::service_svg_id(
+                            path,
+                        ) {
+                            Some(res_id) => (load_cloud_icon(res_id), true),
+                            // WSL のディストリビューション共有をピン留めしている場合は、
+                            // 実 UNC をシェル API へ渡さず固定フォルダーアイコンにする
+                            // （`SHGetFileInfoW` が 9P マウントを起こしてディストリビュー
+                            // ションを起動してしまう。ロール解決も外す, #658）。
+                            None if crate::domain::virtual_path::is_wsl_distro_root(
+                                &vpath.to_path_buf(),
+                            ) =>
+                            {
+                                (
                                     crate::infrastructure::system_icon::get_file_icon_index_virtual(
                                         &FileType::Directory,
                                         "",
                                     ),
                                     true,
+                                )
+                            }
+                            None if matches!(vpath, VirtualPath::Physical(_)) => {
+                                (get_file_icon_index(&vpath.to_path_buf()), false)
+                            }
+                            None => (
+                                crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                                    &FileType::Directory,
+                                    "",
                                 ),
-                            };
+                                true,
+                            ),
+                        };
                         RootSpec {
                             item: FileItem::new(
                                 name,
@@ -241,7 +259,45 @@ impl MainWindowInitializer {
             Some(idx)
         };
 
-        // 4) ネットワーク / 5) ごみ箱 — 単独シェルノードのまま末尾配置。
+        // 4) WSL — セクション見出し（wsl:// 疑似 FS, #658）。子は登録済みディストリビューション。
+        //    WSL 未導入（＝ 0 件）ならセクション自体を出さない（クラウド全無効と同じ扱い）。
+        //    列挙はレジストリ読み取りだけなので、未導入環境でも起動時間に効かない。
+        //    子ノードは resolved=true ＋汎用フォルダーアイコンにする。実 UNC パスへ
+        //    シェル API を投げるとロール解決が 9P マウントを起こし、docker-desktop まで
+        //    含めた全ディストリビューションが起動時に立ち上がってしまう。
+        let wsl_children: Vec<RootSpec> = wsl_distributions()
+            .into_iter()
+            .map(|d| RootSpec {
+                item: FileItem::new(d.name, d.unc_path.clone(), FileType::Directory, 0, None, 0),
+                vpath: VirtualPath::Physical(d.unc_path),
+                icon: crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                    &FileType::Directory,
+                    "",
+                ),
+                resolved: true,
+            })
+            .collect();
+        let wsl_idx = if wsl_children.is_empty() {
+            None
+        } else {
+            let idx = specs.len();
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-section-wsl"),
+                    std::path::PathBuf::from(WSL_ROOT_PATH),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from(WSL_ROOT_PATH)),
+                icon: header_icon(WSL_ROOT_PATH),
+                resolved: true,
+            });
+            Some(idx)
+        };
+
+        // 5) ネットワーク / 6) ごみ箱 — 単独シェルノードのまま末尾配置。
         let shell_tail_roots: [(&str, String); 2] = [
             (
                 "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
@@ -353,6 +409,19 @@ impl MainWindowInitializer {
                 register(state, *node, spec);
             }
             expand_section(CLOUD_ROOT_PATH, cloud_node);
+        }
+
+        // WSL セクション直下にディストリビューションを展開済みで追加する（#658）。
+        // 並び（名前昇順）は wsl_distributions() 側で決まっているため名前ソートしない。
+        if let Some(idx) = wsl_idx
+            && let Some(&wsl_node) = root_handles.get(idx)
+        {
+            let items: Vec<FileItem> = wsl_children.iter().map(|s| s.item.clone()).collect();
+            let handles = tv.set_children_ordered(wsl_node, items);
+            for (node, spec) in handles.iter().zip(wsl_children.iter()) {
+                register(state, *node, spec);
+            }
+            expand_section(WSL_ROOT_PATH, wsl_node);
         }
     }
 

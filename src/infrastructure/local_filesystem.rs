@@ -65,6 +65,10 @@ impl FileSystem for LocalFileSystem {
     fn get_display_name(&self, path: &Path) -> Option<String> {
         if let Some(name) = path.file_name() {
             Some(name.to_string_lossy().to_string())
+        } else if let Some(distro) = crate::domain::virtual_path::wsl_distro_name(path) {
+            // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は file_name() が None なので、
+            // 下の分岐だと生の UNC 文字列がタブ名になる。ディストリビューション名を出す（#658）。
+            Some(distro)
         } else if path.is_absolute() {
             // C:\ のようなパスの場合、末尾の \ を除いた名前（C:）を返すか、そのまま返す
             let s = path.to_string_lossy().to_string();

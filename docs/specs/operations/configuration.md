@@ -62,7 +62,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `left_active_tab_index` / `right_active_tab_index` | `Option<usize>` | `None` | 各ペインのアクティブタブ |
 | `preview_visible` | `bool` | `false` | プレビュー / 詳細情報ペインの表示状態（F11 でトグル） |
 | `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
-| `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"`）。ここに無いセクションは展開扱い |
+| `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
 
 #### ThemeConfig
 

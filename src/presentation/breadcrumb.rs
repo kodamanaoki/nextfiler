@@ -68,6 +68,16 @@ pub fn build_segments(current: &VirtualPath) -> Vec<BreadcrumbSegment> {
 mod tests {
     use super::*;
 
+    /// WSL は「WSL > Ubuntu > home」と出す（#658）。共有ルートは `Path::file_name()` が
+    /// `None` なので、フレンドリ名が無いと末尾が `\\wsl.localhost\Ubuntu` の生表示に落ちる。
+    #[test]
+    fn wsl_segments_use_distribution_name() {
+        let path = VirtualPath::from_string(r"\\wsl.localhost\Ubuntu\home");
+        let labels: Vec<String> = build_segments(&path).into_iter().map(|s| s.label).collect();
+        // fl! はテスト環境ではキー文字列を返す（i18n 未ロード）。
+        assert_eq!(labels, vec!["tree-section-wsl", "Ubuntu", "home"]);
+    }
+
     #[test]
     fn local_path_segments_are_clickable_ancestors() {
         let path = VirtualPath::from_string(r"C:\Users\test\Documents");

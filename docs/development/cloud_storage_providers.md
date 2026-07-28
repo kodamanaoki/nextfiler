@@ -83,6 +83,7 @@ Infrastructure（疑似ルート／セクション）
   cloud_root_filesystem.rs            CLOUD_ROOT_PATH 定数（cloud:// 見出し。記述子は scheme_registry へ集約 #777）
   drives_root_filesystem.rs           「ドライブ」セクション
   pinned_root_filesystem.rs           「ピン留め」セクション
+  wsl_root_filesystem.rs              「WSL」セクション（wsl://。Lxss レジストリ列挙 #658）
   onedrive_root_filesystem.rs         OneDrive トップ（Personal/Business 合成ビュー #608）
   sharepoint_root_filesystem.rs       SharePoint トップ／サイト（合成ビュー #609）
   shell_filesystem.rs                 シェルネームスペース（PC / ごみ箱等）
@@ -533,7 +534,7 @@ SchemeDescriptor {
     display_name: || crate::fl!("tree-my-service"),
     kind: SchemeKind::Cloud,
     service_type: Some(ServiceType::MyService), // Step 4 で追加するバリアント
-    svg_res_id: Some(115),                      // resources.rc の ID（下記 Step 8）
+    svg_res_id: Some(116),                      // resources.rc の ID（下記 Step 8。107-115 は使用済み）
     root_vpath: Some(|| VirtualPath::MyService { /* ルートの正規形 */ }),
     enabled: Some(AppConfig::my_service_enabled), // Step 3 のトグル
     make_fs: None,                              // クラウドは None（疑似 FS ファクトリはセクションのみ）
@@ -549,7 +550,10 @@ SchemeDescriptor {
 単一ソースとして読むため、ツリーノードを手書きで追加する必要はない。新しい**セクション見出し**そのものを
 増やす場合は、同じ `scheme_descriptors()` に `kind: SchemeKind::Section` の記述子（疑似 FS ファクトリを
 `make_fs: Some(...)` で与え、`svg_res_id` / `root_vpath` / `enabled` は `None`）を追加する（通常のサービス
-追加では不要）。
+追加では不要）。直近の実例は「WSL」セクション（#658）で、記述子のほかに必要だったのは
+`icon_helper::section_header_icon` の見出しアイコン・`build_tree_roots` の子ノード投入・
+`display.rs` の英語フォールバック名・i18n キーの 4 点だけ（ルート解決・ツリー展開・折りたたみ永続化・
+一括適用の除外はレジストリ駆動なので無変更）。
 
 ### Step 7: ログイン / ログアウトのコマンドハンドラー
 

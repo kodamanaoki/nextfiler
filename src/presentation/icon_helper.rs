@@ -159,7 +159,7 @@ fn load_svg_icon_or_stock(resource_id: u16, fallback: SHSTOCKICONID) -> HICON {
         .unwrap_or_else(|_| unsafe { load_stock_icon_copy(fallback) })
 }
 
-/// セクション見出し（`pinned://` / `drives://` / `cloud://`）のアイコン指定（#664）。
+/// セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`）のアイコン指定（#664）。
 ///
 /// タブ（`HICON`）とツリー見出し（イメージリスト索引）で解決方法は異なるが、
 /// 「どのリソースを使うか」の対応はここへ集約し、両呼び出し元が
@@ -177,6 +177,7 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
     use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
     use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+    use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
     if path_str == PINNED_ROOT_PATH {
         // 「ピン留め」は専用の押しピン SVG（res 114）。
         Some(SectionHeaderIcon::Svg {
@@ -192,6 +193,13 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
         Some(SectionHeaderIcon::ShellFolder(
             "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
         ))
+    } else if path_str == WSL_ROOT_PATH {
+        // 「WSL」はペンギン SVG（res 115, #658）。実 UNC パスのシェルアイコンを引くと
+        // 9P マウントでディストリビューションが起動してしまうため、パスには触らない。
+        Some(SectionHeaderIcon::Svg {
+            res_id: 115,
+            stock: SIID_FOLDER,
+        })
     } else {
         None
     }

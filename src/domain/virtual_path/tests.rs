@@ -423,6 +423,7 @@ fn test_normalize_path_buf_preserves_other_forms() {
         "drives://",
         "cloud://",
         "pinned://",
+        "wsl://",
         "onedrive-root://a/b",
     ] {
         assert_eq!(normalize_path_buf(Path::new(pseudo)).as_os_str(), pseudo);
@@ -1795,6 +1796,33 @@ fn test_parent_physical_drive_root() {
     );
 }
 
+// #658: WSL ディストリビューションの共有ルートの parent() は「WSL」セクション。
+#[test]
+fn test_parent_wsl_distribution_share_root() {
+    let wsl_section = VirtualPath::Physical(PathBuf::from("wsl://"));
+    // UNC 共有ルートは `Path::parent()` が None を返すため、対策が無いとドライブ直下と
+    // 同じ枝に落ちて `drives://` が返る。新旧どちらの接頭辞でも WSL セクションへ繋ぐ。
+    for raw in [r"\\wsl.localhost\Ubuntu", r"\\wsl$\Ubuntu-24.04"] {
+        assert_eq!(
+            VirtualPath::Physical(PathBuf::from(raw)).parent(),
+            Some(wsl_section.clone()),
+            "{raw} の parent() は wsl:// セクション"
+        );
+    }
+    // 共有ルート配下は通常どおり 1 段上のディレクトリ（セクションへ飛ばさない）。
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from(r"\\wsl.localhost\Ubuntu\home")).parent(),
+        Some(VirtualPath::Physical(PathBuf::from(
+            r"\\wsl.localhost\Ubuntu"
+        ))),
+    );
+    // WSL 以外の UNC 共有ルートは従来どおり（既存挙動を変えていないことの確認）。
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from(r"\\server\share")).parent(),
+        Some(VirtualPath::Physical(PathBuf::from("drives://"))),
+    );
+}
+
 #[test]
 fn test_parent_onedrive_business_sharing_link_nested() {
     // Business 形式の共有リンク URL（/:f:/g/ プレフィックス）の深いパスから
@@ -1987,13 +2015,15 @@ fn test_sharepoint_root_pseudo_path() {
     assert_eq!(VirtualPath::from_string(&canonical), root);
 }
 
-// #656/#657: セクション疑似ルート（pinned:// / drives:// / cloud://）の正規化・表示・round-trip。
+// #656/#657/#658: セクション疑似ルート（pinned:// / drives:// / cloud:// / wsl://）の
+// 正規化・表示・round-trip。
 #[test]
 fn test_section_pseudo_paths() {
     for (raw, display) in [
         ("pinned://", "Pinned"),
         ("drives://", "Drives"),
         ("cloud://", "Cloud Drives"),
+        ("wsl://", "WSL"),
     ] {
         let root = VirtualPath::Physical(PathBuf::from(raw));
 

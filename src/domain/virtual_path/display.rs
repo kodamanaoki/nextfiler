@@ -267,6 +267,7 @@ impl VirtualPathDisplay for VirtualPath {
                     "pinned://" => Some("Pinned"),
                     "drives://" => Some("Drives"),
                     "cloud://" => Some("Cloud Drives"),
+                    "wsl://" => Some("WSL"),
                     _ => None,
                 };
                 if let Some(name) = section_english {

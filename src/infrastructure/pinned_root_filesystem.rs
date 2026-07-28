@@ -60,11 +60,18 @@ pub fn default_pinned_paths() -> Vec<String> {
 /// で包むこと。
 pub fn pinned_display_name(path: &str) -> String {
     let vpath = VirtualPath::from_string(path);
-    if let VirtualPath::Physical(p) = &vpath
-        && let Some(name) =
+    if let VirtualPath::Physical(p) = &vpath {
+        // WSL のディストリビューション共有（`\\wsl.localhost\Ubuntu`）はシェル解決に
+        // 掛けない。`SHGetFileInfoW` が 9P マウントを起こしてディストリビューションを
+        // 起動してしまうため、レジストリ登録名と同じディストリビューション名を返す（#658）。
+        if let Some(distro) = crate::domain::virtual_path::wsl_distro_name(p) {
+            return distro;
+        }
+        if let Some(name) =
             crate::infrastructure::drives_root_filesystem::shell_display_name(&p.to_string_lossy())
-    {
-        return name;
+        {
+            return name;
+        }
     }
     let display = vpath.address_bar_path();
     display
@@ -147,6 +154,24 @@ mod tests {
             pinned_display_name("file://C:/no/such/dir/MyFolder"),
             "MyFolder"
         );
+    }
+
+    /// WSL のディストリビューション共有をピン留めした場合、表示名はシェル解決に掛けず
+    /// レジストリ登録名（＝ディストリビューション名）を返すこと（#658 レビュー P1）。
+    ///
+    /// `shell_display_name` を通すと `SHGetFileInfoW` が 9P マウントを起こし、ピンが 1 件
+    /// あるだけで起動時にディストリビューションが立ち上がる。実在しない名前でも同じ経路を
+    /// 通るので、シェル解決に落ちていれば末尾セグメント以外は返らない。
+    #[test]
+    fn test_wsl_pin_display_name_skips_shell_resolution() {
+        for (canonical, expected) in [
+            (r"file://wsl.localhost/Ubuntu", "Ubuntu"),
+            (r"file://wsl.localhost/Ubuntu-24.04", "Ubuntu-24.04"),
+            // 未登録の名前でも同じ規則（シェルへ問い合わせない）。
+            (r"file://wsl.localhost/NoSuchDistro", "NoSuchDistro"),
+        ] {
+            assert_eq!(pinned_display_name(canonical), expected, "{canonical}");
+        }
     }
 
     #[test]

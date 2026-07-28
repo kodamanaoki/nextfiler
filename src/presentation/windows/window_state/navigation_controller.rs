@@ -67,7 +67,10 @@ impl NavigationController {
     /// - Google Drive / Box 一覧: 項目は ID アドレス型。`join(&name)` は表示名を ID として
     ///   連結してしまう（API が 404 を返す）ため、`item.path` の ID から child を作る
     ///   （ダブルクリックのナビゲーションと同じ規則）。
-    /// - シェル/セクション疑似ルート（drives:// / cloud://）のカレント: 対象外（`None`）。
+    /// - シェル/その他のセクション見出し（`drives://` / `cloud://` / `wsl://`）のカレント:
+    ///   対象外（`None`）。これらの一覧項目は `join` で子を導出できず（`"drives://\C:"` の
+    ///   ようなゴミパスになる）、判定はスキームレジストリ（`is_section_root`）へ委ねるので
+    ///   セクションが増えてもここは変更不要（#658）。
     ///
     /// フォーカスが無い・項目がディレクトリでない場合も `None`。
     pub fn focused_dir_canonical_url(state: &WindowState, pane_index: usize) -> Option<String> {
@@ -86,7 +89,10 @@ impl NavigationController {
         if utils::is_pinned_root(current) {
             return Some(VirtualPath::from_string(&item.path.to_string_lossy()).to_canonical_url());
         }
-        if current.is_shell() || utils::is_drives_root(current) || utils::is_cloud_root(current) {
+        if current.is_shell()
+            || matches!(current, VirtualPath::Physical(p)
+                if crate::application::navigator::is_section_root(&p.to_string_lossy()))
+        {
             return None;
         }
         let child = match current {

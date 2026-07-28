@@ -1675,6 +1675,21 @@ impl TreeController {
                     let (icon, resolved) =
                         match crate::application::navigator::service_svg_id(pin_path) {
                             Some(res_id) => (tv.custom_icon_from_svg(res_id), true),
+                            // WSL のディストリビューション共有は実 UNC をシェル API へ渡さず
+                            // 固定フォルダーアイコンにする（`build_tree_roots` と同じ規則。
+                            // 9P マウントでディストリビューションが起動するのを避ける, #658）。
+                            None if crate::domain::virtual_path::is_wsl_distro_root(
+                                &vpath.to_path_buf(),
+                            ) =>
+                            {
+                                (
+                                    crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                                        &FileType::Directory,
+                                        "",
+                                    ),
+                                    true,
+                                )
+                            }
                             None if matches!(vpath, VirtualPath::Physical(_)) => (
                                 crate::infrastructure::system_icon::get_file_icon_index(
                                     &vpath.to_path_buf(),

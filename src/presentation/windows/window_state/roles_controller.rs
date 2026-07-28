@@ -1,6 +1,31 @@
 use super::DirectoryListingController;
 use super::WindowState;
 use crate::domain::virtual_path::VirtualPath;
+use std::path::Path;
+
+/// ロール解決（アイコン／サムネイル）で **実パスをシェル API に渡さない** 項目か
+/// （[`RoleItem::is_virtual`](crate::application::roles_updater::RoleItem::is_virtual)）。
+///
+/// 真なら `get_file_icon_index_virtual`（種別＋名前ベース）で解決し、`SHGetFileInfoW` /
+/// `IShellItemImageFactory` は呼ばない。対象は 3 種:
+///
+/// - クラウドの URL / ID アドレス（`https://` / `gdrive://`）— そもそもローカル実体が無い
+/// - **WSL のディストリビューション共有ルート**（`\\wsl.localhost\Ubuntu`）— 絶対パスだが
+///   シェル解決すると 9P マウントが起きてディストリビューションが起動する（#658）。可視項目
+///   ごとに走るため、`wsl://` 一覧を開くだけで `docker-desktop` まで立ち上がってしまう。
+///   共有ルート**ちょうど**だけが対象で、配下（`…\Ubuntu\home`）は列挙時点で既にマウント
+///   済みなので通常どおり実アイコンを解決する
+/// - 相対パス（アーカイブ内など）— シェルパースネーム（`::{GUID}`）は実解決できるので除く
+///
+/// `seed_roles_updater_for_pane` から切り出した純粋関数。判定漏れがそのまま
+/// 「意図せず実パスへ触る」バグになるため、ここを直接テストする。
+pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
+    let path_str = path.to_string_lossy();
+    path_str.starts_with("https://")
+        || path_str.starts_with("gdrive://")
+        || crate::domain::virtual_path::is_wsl_distro_root(path)
+        || (path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str))
+}
 
 pub struct RolesController;
 
@@ -75,9 +100,7 @@ impl RolesController {
                 {
                     return;
                 }
-                let is_virtual = path_str.starts_with("https://")
-                    || path_str.starts_with("gdrive://")
-                    || (item.path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str));
+                let is_virtual = resolves_as_virtual(&item.path);
                 role_items.push(crate::application::roles_updater::RoleItem {
                     index: stable_id,
                     path: item.path.clone(),
@@ -404,5 +427,65 @@ impl RolesController {
             },
             |id| jm.request_cancel(id),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// WSL のディストリビューション共有ルートは virtual 扱い＝シェル API に渡さない
+    /// （#658 レビュー P1）。`wsl://` セクション一覧とピン留め一覧の両方がこの判定を通る。
+    #[test]
+    fn wsl_distribution_share_root_resolves_as_virtual() {
+        for p in [
+            r"\\wsl.localhost\Ubuntu",
+            r"\\wsl.localhost\Ubuntu-24.04",
+            r"\\wsl.localhost\docker-desktop",
+            r"\\wsl$\Ubuntu",
+        ] {
+            assert!(resolves_as_virtual(&PathBuf::from(p)), "{p}");
+        }
+    }
+
+    /// 共有ルート**配下**は実アイコンを解決する。ここまで virtual にすると WSL 内の
+    /// ファイルが全部同じ汎用アイコンになってしまう（既に列挙でマウント済みなので
+    /// シェル解決の追加コストも無い）。
+    #[test]
+    fn paths_inside_a_distribution_resolve_for_real() {
+        for p in [
+            r"\\wsl.localhost\Ubuntu\home",
+            r"\\wsl.localhost\Ubuntu\etc\hosts",
+        ] {
+            assert!(!resolves_as_virtual(&PathBuf::from(p)), "{p}");
+        }
+    }
+
+    /// 既存の判定（クラウド URL / ID・相対パス・シェルパースネーム・ローカル実パス）を
+    /// 変えていないこと。
+    #[test]
+    fn existing_classification_is_unchanged() {
+        for virtual_path in [
+            "https://contoso.sharepoint.com/sites/Team",
+            "gdrive://abc123",
+            r"folder\file.txt", // アーカイブ内などの相対パス
+        ] {
+            assert!(
+                resolves_as_virtual(&PathBuf::from(virtual_path)),
+                "{virtual_path}"
+            );
+        }
+        for real_path in [
+            r"C:\Users\foo",
+            r"C:\",
+            r"\\server\share", // WSL 以外の UNC は従来どおり実解決
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // シェルパースネーム
+        ] {
+            assert!(
+                !resolves_as_virtual(&PathBuf::from(real_path)),
+                "{real_path}"
+            );
+        }
     }
 }

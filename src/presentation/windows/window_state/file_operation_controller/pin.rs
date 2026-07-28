@@ -112,12 +112,17 @@ fn refresh_pinned_listings(state: &mut WindowState) {
 }
 
 /// パスがピン留め可能か（シェルパス・セクション疑似ルートを除外）。
+///
+/// セクションの判定はスキームレジストリ（`is_section_root`）へ委ねるので、セクションが増えても
+/// ここは変更不要（#658）。除外対象は**見出しそのもの**だけで、その配下の実体
+/// （ドライブ `C:\`・WSL の `\\wsl.localhost\Ubuntu` 等）は通常どおりピン留めできる。
 fn is_pinnable(vpath: &crate::domain::virtual_path::VirtualPath) -> bool {
-    use crate::presentation::utils;
-    !vpath.is_shell()
-        && !utils::is_pinned_root(vpath)
-        && !utils::is_drives_root(vpath)
-        && !utils::is_cloud_root(vpath)
+    use crate::domain::virtual_path::VirtualPath;
+    if vpath.is_shell() {
+        return false;
+    }
+    !matches!(vpath, VirtualPath::Physical(p)
+        if crate::application::navigator::is_section_root(&p.to_string_lossy()))
 }
 
 /// ピン一覧を config へ即保存する（クラッシュ耐性・登録フォルダーと同じ即時保存方針）。
@@ -141,5 +146,42 @@ fn show_pin_toast(state: &mut WindowState, added: bool) {
             crate::fl!("toast-pinned-removed")
         };
         toast.show(ToastOptions::success(key));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::virtual_path::VirtualPath;
+    use std::path::PathBuf;
+
+    /// **登録済みの全セクション見出し**がピン留め対象外であること。個別列挙のままだと
+    /// セクション追加時に取りこぼす（#658 で `wsl://` を足したときに実際にすり抜けた）。
+    #[test]
+    fn section_roots_are_not_pinnable() {
+        let sections = crate::application::navigator::section_specs();
+        assert!(!sections.is_empty(), "セクションが 1 つも登録されていない");
+        for spec in sections {
+            assert!(
+                !is_pinnable(&VirtualPath::Physical(PathBuf::from(spec.root_path))),
+                "section root={}",
+                spec.root_path
+            );
+        }
+        // シェル名前空間（ごみ箱等）も対象外。
+        assert!(!is_pinnable(&VirtualPath::Shell(
+            "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()
+        )));
+    }
+
+    /// 見出し配下の**実体**はピン留めできる（除外はセクション見出しそのものに限る）。
+    #[test]
+    fn real_locations_under_sections_are_pinnable() {
+        for p in [r"C:\", r"C:\Users\foo", r"\\wsl.localhost\Ubuntu"] {
+            assert!(is_pinnable(&VirtualPath::Physical(PathBuf::from(p))), "{p}");
+        }
+        assert!(is_pinnable(&VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        }));
     }
 }
