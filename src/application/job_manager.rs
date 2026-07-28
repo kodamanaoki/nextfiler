@@ -1,6 +1,7 @@
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileTimestamps, ProgressInfo};
+use crate::domain::fs_boundary_path::join_child;
 use crate::domain::job_ui::{
     ConflictResolution, ConflictResolver, JobUiDelegate, NoopJobUiDelegate,
 };
@@ -538,17 +539,21 @@ impl JobManager {
         })))
     }
 
-    /// 指定名でファイルを作成するジョブを投入する。一意名の解決は呼び出し側（presentation）の
-    /// 責務（#541: 生成パスを決定的にして Undo 対象を特定するため）。
+    /// 空ファイルを作成するジョブを投入する。`base_name` は**基底名**で、同名が既にあれば
+    /// ジョブ側（ワーカースレッド）が `(2)`, `(3)` … を付けて解決する（#1079）。
+    ///
+    /// 一意名の解決を UI スレッドで行わないのが要点。クラウド FS では判定が同期 HTTP になり、
+    /// SharePoint は 1 回の判定で複数往復するため UI が固まっていた。生成された実パスは完了
+    /// 通知（`TransferUndoInfo`）で UI へ返り、そこで Undo レコードが確定する（#541）。
     pub fn request_create_file(
         &self,
         parent_path: PathBuf,
-        name: String,
+        base_name: String,
         fs: Arc<dyn FileSystem>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(CreateFileJob {
             parent_path,
-            name,
+            base_name,
             fs,
         })))
     }
@@ -1082,22 +1087,6 @@ impl JobManager {
     }
 }
 
-/// Join a destination path with a file name, handling SharePoint's `|`-delimited path format.
-///
-/// SharePoint paths use `site_url|drive_id|item_path` (with `/` inside `item_path`).
-/// A plain `PathBuf::join` would insert an OS path separator (`\`) before the name, which
-/// `parse_drive_path` cannot correctly handle.
-fn join_dest_path(dest: &std::path::Path, name: &str) -> PathBuf {
-    let s = dest.to_string_lossy();
-    if s.starts_with("https://") {
-        // https:// 形式の URL (SharePoint / OneDrive / Dropbox 等) — "/" で連結
-        PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), name))
-    } else {
-        // ローカルパスまたはアーカイブパス
-        dest.join(name)
-    }
-}
-
 /// コピー/移動 1 項目（ユーザーが選択したトップレベル項目）の結果。
 ///
 /// 履歴登録・Undo の基盤として記録する。`src` は出所のパス、`kind` は成否・宛先を表す。
@@ -1168,7 +1157,7 @@ fn copy_one_item(
         }
 
         let item = ctx.src_fs.get_item(&src_path)?;
-        let target_path = join_dest_path(&current_dest_dir, &item.name);
+        let target_path = join_child(&current_dest_dir, &item.name);
 
         if item.is_dir() {
             // ディレクトリを作成し、子の親には作成先の「実パス/実 id」を使う。
@@ -1300,7 +1289,7 @@ fn copy_one_item(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        join_dest_path(dest_dir, &name)
+        join_child(dest_dir, &name)
     });
     if skipped_descendant {
         Ok(ItemOutcomeKind::CopiedPartial { dest })

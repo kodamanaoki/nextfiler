@@ -1,4 +1,5 @@
 use super::file_op;
+use crate::application::unique_name::{name_exists, resolve_unique_name};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileTimestamps, ProgressInfo, is_same_filesystem};
@@ -216,6 +217,22 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
     });
 }
 
+/// 生成ジョブが「実際に作った 1 件」を Undo 基盤へ運ぶ（#1079）。
+///
+/// `TransferUndoInfo.items` は copy/move 用の `(src, dest)` 対の枠なので、生成では
+/// `(親ディレクトリ, 生成物の実パス)` を 1 対だけ入れて使う（#939 の一括変更が同じ枠を
+/// 「適用できたパス」の集合として再利用しているのと同じ扱い）。**成功時のみ**書き出す
+/// ——生成物が無いのに Undo レコードを積むと、`Z` が存在しないパスを削除しにいく。
+fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathBuf) {
+    *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        items: vec![(parent.to_path_buf(), created)],
+        clean: true,
+        // 生成は上書きも move の出所残存も伴わない。
+        overwrote: false,
+        move_source_retained: false,
+    });
+}
+
 fn unsupported_write_err() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -256,12 +273,20 @@ impl FileJob for CreateDirJob {
     }
 }
 
+/// 空ファイルを 1 つ作るジョブ。一意名（`New File (2)` …）の解決も**このジョブが行う**。
+///
+/// 解決は `exists` / `resolve_existing` の呼び出しで、クラウド FS では同期化された HTTP に
+/// なる。#541 で presentation 側（UI スレッド）へ出していたが、SharePoint では site/drive
+/// 解決込みで 1 回の判定が複数往復し、同名が増えるほどループするため UI が数秒固まっていた
+/// （#1079）。ワーカースレッドへ戻したうえで、**実際に作られたパスを完了通知へ載せる**
+/// （[`write_created_item`]）ことで、#541 の要件「Undo が生成物を特定できる」を保つ。
+/// 合成パスではなく FS が返した実パスなので、id 系クラウド（Box/GD）でも正確になった。
 pub struct CreateFileJob {
     pub parent_path: PathBuf,
-    /// 作成するファイル名。一意名の解決は呼び出し側（presentation）で行い、ここでは
-    /// 受け取った名前をそのまま作成する。これにより生成パスが決定的になり、Undo
-    /// （生成物の削除）が確実に対象を特定できる（#541）。
-    pub name: String,
+    /// 作成するファイルの**基底名**（通常 `New File`）。同名が既にあれば `(2)`, `(3)` … を
+    /// 付けて衝突を避ける。Redo（#541）も解決済みの名前を基底として渡すため、Undo 後に
+    /// 同名が再び現れていれば安全側で採番される。
+    pub base_name: String,
     pub fs: Arc<dyn FileSystem>,
 }
 
@@ -270,12 +295,16 @@ impl FileJob for CreateFileJob {
         file_op::CREATE_FILE
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        if let Some(w) = self.fs.as_writable() {
-            w.create_file(&self.parent_path, &self.name).map(|_| ())
-        } else {
-            Err(unsupported_write_err())
-        }
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        let name = resolve_unique_name(&self.base_name, |n| {
+            name_exists(self.fs.as_ref(), &self.parent_path, n)
+        });
+        let created = w.create_file(&self.parent_path, &name)?;
+        write_created_item(ctx, &self.parent_path, created);
+        Ok(())
     }
 }
 

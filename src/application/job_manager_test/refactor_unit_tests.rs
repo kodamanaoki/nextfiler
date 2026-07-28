@@ -66,6 +66,30 @@ fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
     job.execute(&ctx)
 }
 
+/// `run_job` に加えて、ジョブが `ctx.transfer_undo` へ書き出した実績も返す（#1079）。
+/// `JobManager::run_job` と同じく **成否に関わらず** `take()` する。
+fn run_job_capturing_undo(
+    job: &dyn FileJob,
+) -> (
+    Result<(), AppError>,
+    Option<crate::application::job_manager::TransferUndoInfo>,
+) {
+    let token = noop_token();
+    let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
+        &noop_progress;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        transfer_undo: std::cell::RefCell::new(None),
+    };
+    let result = job.execute(&ctx);
+    let undo = ctx.transfer_undo.borrow_mut().take();
+    (result, undo)
+}
+
 #[test]
 fn test_create_dir_job_calls_fs() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -91,13 +115,14 @@ fn test_create_dir_job_calls_fs() {
 }
 
 #[test]
-fn test_create_file_job_uses_explicit_name() {
-    // 一意名の解決は presentation 側へ移ったため、ジョブは渡された名前をそのまま作成する（#541）。
+fn test_create_file_job_resolves_unique_name() {
+    // #1079: 一意名の解決はジョブ（ワーカースレッド）の責務。既存の "New File" を避けて
+    // "New File (2)" で作成すること。
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
 
     let job = CreateFileJob {
         parent_path: PathBuf::from("C:\\test"),
-        name: "New File (2)".to_string(),
+        base_name: "New File".to_string(),
         fs: fs.clone(),
     };
 
@@ -111,9 +136,48 @@ fn test_create_file_job_uses_explicit_name() {
         calls
             .iter()
             .any(|c| matches!(c, CallLog::CreateFile(_, name) if name == "New File (2)")),
-        "渡した名前でファイルが作成されるべき: {:?}",
+        "既存名を避けて採番された名前で作成されるべき: {:?}",
         calls
     );
+}
+
+/// #1079: 生成物を Undo が特定できるよう、ジョブは **FS が返した実パス**を完了通知へ載せる。
+/// `(親ディレクトリ, 生成物)` の 1 対で運ぶ（presentation 側が `Create` レコードを組む）。
+#[test]
+fn test_create_file_job_reports_created_path() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
+    let job = CreateFileJob {
+        parent_path: PathBuf::from("C:\\test"),
+        base_name: "New File".to_string(),
+        fs,
+    };
+
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_ok());
+    let undo = undo.expect("生成ジョブは実績を載せるべき");
+    assert_eq!(
+        undo.items,
+        vec![(
+            PathBuf::from("C:\\test"),
+            PathBuf::from("C:\\test\\New File (2)")
+        )]
+    );
+}
+
+/// #1079: 作成に失敗したら実績を載せない。生成物が無いのにレコードを積むと、`Z` が存在しない
+/// パスを削除しにいく。
+#[test]
+fn test_create_file_job_reports_nothing_on_failure() {
+    let fs = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+    let job = CreateFileJob {
+        parent_path: PathBuf::from("C:\\test"),
+        base_name: "New File".to_string(),
+        fs,
+    };
+
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_err());
+    assert!(undo.is_none(), "失敗時に生成物の実績を載せてはいけない");
 }
 
 #[test]

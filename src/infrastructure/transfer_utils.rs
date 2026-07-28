@@ -1,6 +1,5 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 /// コールバック型エイリアス：進捗通知関数の `Option` ラッパー
@@ -34,16 +33,4 @@ pub fn check_cancellation(token: Option<&std::sync::atomic::AtomicBool>) -> Resu
         return Err(AppError::OperationCancelled);
     }
     Ok(())
-}
-
-/// `dest` と `item_name` を結合して転送先パスを作る。
-/// `dest` が `https://` で始まる URL の場合はスラッシュ結合、
-/// それ以外はローカルパス結合を使う。
-pub fn build_target_path(dest: &Path, item_name: &str) -> PathBuf {
-    let s = dest.to_string_lossy();
-    if s.starts_with("https://") {
-        PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), item_name))
-    } else {
-        dest.join(item_name)
-    }
 }
