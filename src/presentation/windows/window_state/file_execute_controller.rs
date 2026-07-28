@@ -15,6 +15,8 @@ use windows::Win32::Foundation::HWND;
 enum LinkOpen {
     /// アクティブペインをこの場所へ遷移させる。
     Navigate(VirtualPath),
+    /// 確定済みの URI を外部（デスクトップ Office ／ブラウザ）で開く（#1063）。
+    OpenUri(String),
     /// 従来経路（リンク項目自体をシェルへ委譲）を続行する。
     ShellExecute,
     /// 開く先へ到達できない旨を通知して終わる。
@@ -46,9 +48,10 @@ impl FileExecuteController {
     ///    `browser_url()` を既定ハンドラー（ブラウザ）へ渡す。
     /// 3. どちらの能力も持たない FS（アーカイブ内など）は開く先が無い旨をトーストで知らせる。
     ///
-    /// Office 経路は「Office 対象拡張子」「直リンクである」の両方を満たしたときだけ選ばれる
-    /// （判定は [`office_open_uri`](crate::domain::office_uri::office_open_uri) に集約）。
-    /// `document_url()` の失敗はブラウザ経路が残っているため通知せず、フォールバックする。
+    /// Office 経路は「Office 対象拡張子」「直リンクである」の両方を満たしたときだけ選ばれる。
+    /// この振り分け自体は [`web_open_uri`](crate::application::web_open::web_open_uri) に集約して
+    /// あり、`.url` のリンク先がクラウド上のファイルだった場合（#1063）も同じ関数を通るため、
+    /// 経路によって開き方が食い違わない。
     ///
     /// 起動に失敗したときは無反応にせず、トースト（`ExternalOpen*` は Recoverable）で知らせる。
     ///
@@ -90,34 +93,12 @@ impl FileExecuteController {
             return;
         };
 
-        // Office 対象拡張子かつ直リンクが取れたときだけ `ms-excel:ofe|u|<url>` 等に包む。
-        // 拡張子の判定を先に済ませるのは、直リンクの取得に API 往復を要する FS
-        // （個人用 OneDrive）で、Office 対象外のファイルまで UI スレッドを待たせないため。
-        let office_uri = crate::domain::office_uri::is_office_document(name)
-            .then(|| web_fs.document_url(path).ok())
-            .flatten()
-            .and_then(|url| crate::domain::office_uri::office_open_uri(name, &url));
-
-        let result = match office_uri {
-            Some(uri) => {
+        // Office URI かブラウザ URL かの振り分けは `.url` のリンク先を開く経路（#1063）と
+        // 共有する（同じファイルが経路によって違う開き方をしないため）。
+        let result =
+            crate::application::web_open::web_open_uri(web_fs, path, name).and_then(|uri| {
                 crate::infrastructure::external_open::open_uri(&uri, Some(window.0 as isize))
-            }
-            None => match web_fs.browser_url(path) {
-                Ok(url) => {
-                    crate::infrastructure::external_open::open_uri(&url, Some(window.0 as isize))
-                }
-                // URL を解決できない理由は provider 固有エラー（`GoogleDriveError` 等）で
-                // 返ってくるが、それらは `Blocking` 扱いなのでモーダルダイアログになる。
-                // ユーザーにとっては「開く先が無い」以上の意味を持たないため、能力を
-                // 持たない FS と同じ `ExternalOpenUnavailable`（Recoverable ＝トースト）へ
-                // 正規化し、原因はログに残す。`open_uri()` 自体の失敗
-                // （`ExternalOpenFailed` ＝対象アプリ未インストール等）とは区別を保つ。
-                Err(error) => {
-                    log::warn!("browser_url failed for {}: {error}", path.display());
-                    Err(AppError::ExternalOpenUnavailable)
-                }
-            },
-        };
+            });
 
         if let Err(error) = result {
             Self::notify_error(state, window, &error);
@@ -172,7 +153,9 @@ impl FileExecuteController {
     /// 背景ジョブが解決したリンク項目の参照先を受け取り、行き先へ振り分ける（#1054 / #1055）。
     ///
     /// - ディレクトリ参照先 → ペイン内で遷移する（エクスプローラーを起動しない）。
-    /// - クラウドの場所（`.url`）→ 利用可能なら遷移、そうでなければ従来経路。
+    /// - クラウドのフォルダー（`.url`）→ 利用可能なら遷移、そうでなければ従来経路。
+    /// - クラウドのファイル（`.url`、#1063）→ 利用可能なら解決済みの URI を外部で開く
+    ///   （デスクトップ Office ／ブラウザ）。ペイン内で同じファイルを開いたときと同じ結果になる。
     /// - リンク切れ → シェルへ渡すと修復ダイアログが出るので、こちらでトースト通知する。
     /// - 参照先が読めない（リンクファイルでない／シェル名前空間項目／一般 Web URL）→ 従来経路
     ///   （リンク項目をそのままシェルへ委譲）へフォールバック。無反応にはしない。
@@ -220,6 +203,13 @@ impl FileExecuteController {
                     Some(String::new()),
                 );
             }
+            LinkOpen::OpenUri(uri) => {
+                if let Err(error) =
+                    crate::infrastructure::external_open::open_uri(&uri, Some(window.0 as isize))
+                {
+                    Self::notify_error(state, window, &error);
+                }
+            }
             LinkOpen::Report(error) => Self::notify_error(state, window, &error),
             LinkOpen::ShellExecute => {
                 let Some(fs) = state
@@ -254,6 +244,15 @@ impl FileExecuteController {
             ShortcutTarget::Location(target) => {
                 if can_open_location(&target) {
                     LinkOpen::Navigate(target)
+                } else {
+                    LinkOpen::ShellExecute
+                }
+            }
+            // クラウド上のファイル（#1063）。開ける条件はフォルダーと同じ（設定で有効かつ
+            // ログイン済み）。満たさないときは `.url` をシェルへ渡し、ブラウザで開かせる。
+            ShortcutTarget::CloudFile { location, uri } => {
+                if can_open_location(&location) {
+                    LinkOpen::OpenUri(uri)
                 } else {
                     LinkOpen::ShellExecute
                 }
@@ -919,6 +918,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum LinkOpenKind {
         Navigate,
+        OpenUri,
         ShellExecute,
         Report,
     }
@@ -926,6 +926,7 @@ mod tests {
     fn kind_of(open: &LinkOpen) -> LinkOpenKind {
         match open {
             LinkOpen::Navigate(_) => LinkOpenKind::Navigate,
+            LinkOpen::OpenUri(_) => LinkOpenKind::OpenUri,
             LinkOpen::ShellExecute => LinkOpenKind::ShellExecute,
             LinkOpen::Report(_) => LinkOpenKind::Report,
         }
@@ -952,6 +953,24 @@ mod tests {
             (
                 "無効／未ログインのクラウドは従来経路（＝ブラウザ）",
                 ShortcutTarget::Location(cloud.clone()),
+                false,
+                LinkOpenKind::ShellExecute,
+            ),
+            (
+                "有効かつログイン済みのクラウド上のファイルは外部で開く（#1063）",
+                ShortcutTarget::CloudFile {
+                    location: cloud.clone(),
+                    uri: "ms-excel:ofe|u|https://contoso.sharepoint.com/a.xlsx".to_string(),
+                },
+                true,
+                LinkOpenKind::OpenUri,
+            ),
+            (
+                "無効／未ログインのクラウド上のファイルは従来経路（＝ブラウザ）",
+                ShortcutTarget::CloudFile {
+                    location: cloud.clone(),
+                    uri: "ms-excel:ofe|u|https://contoso.sharepoint.com/a.xlsx".to_string(),
+                },
                 false,
                 LinkOpenKind::ShellExecute,
             ),
@@ -991,6 +1010,23 @@ mod tests {
         }) {
             LinkOpen::Navigate(target) => assert_eq!(target, cloud),
             other => panic!("ペイン内遷移になるべき: {other:?}"),
+        }
+    }
+
+    /// クラウド上のファイルは**背景ジョブが確定させた URI をそのまま**外部へ渡す（#1063）。
+    /// UI 側で組み立て直すと、個人用 OneDrive の CID 往復が UI スレッドに戻ってしまう。
+    #[test]
+    fn link_open_for_keeps_resolved_uri() {
+        let uri = "ms-excel:ofe|u|https://contoso.sharepoint.com/sites/T/Docs/a.xlsx";
+        let target = ShortcutTarget::CloudFile {
+            location: VirtualPath::from_string(
+                "https://contoso.sharepoint.com/sites/T/Docs/a.xlsx",
+            ),
+            uri: uri.to_string(),
+        };
+        match FileExecuteController::link_open_for(target, |_| true) {
+            LinkOpen::OpenUri(actual) => assert_eq!(actual, uri),
+            other => panic!("外部で開く経路になるべき: {other:?}"),
         }
     }
 

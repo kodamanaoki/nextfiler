@@ -27,6 +27,20 @@ pub enum ShortcutTarget {
     /// 対象サービスが無効／未ログインなら遷移できないので、呼び出し側がその判定を行ったうえで
     /// 遷移かシェル委譲（＝ブラウザ）かを決める。
     Location(crate::domain::virtual_path::VirtualPath),
+    /// 参照先がクラウド上の**ファイル**で、外部で開くための URI が確定した。`.url` 由来（#1063）。
+    ///
+    /// `uri` はデスクトップ Office の URI（`ms-excel:ofe|u|<url>` 等）かブラウザ URL の
+    /// どちらかで、**振り分けは解決側で済んでいる**。個人用 OneDrive の直リンク取得は API 往復を
+    /// 伴い UI スレッドで呼べないため、URI の組み立てまで背景ジョブで行う
+    /// （[`web_open_uri`](crate::application::web_open::web_open_uri) が唯一の判断箇所）。
+    ///
+    /// `location` を併せて運ぶのは、呼び出し側が [`Location`](Self::Location) と**同じ条件**
+    /// （設定で有効かつログイン済み）で可否を判定するため。無効なサービスはペイン内で開いても
+    /// 到達できないので、`.url` だけを特別扱いしない。
+    CloudFile {
+        location: crate::domain::virtual_path::VirtualPath,
+        uri: String,
+    },
     /// リンクファイルとして読めない、またはシェル名前空間項目／一般 Web URL を指していて
     /// ペイン内で開く先が得られない。呼び出し側は従来経路（リンク項目をそのままシェルへ
     /// 委譲）へフォールバックする。

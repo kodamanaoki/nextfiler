@@ -115,6 +115,11 @@ Office に渡すべき URL とブラウザに渡すべき URL が別物になる
 持たないサービス（Google Drive / Dropbox / Box）は `document_url()` を既定の `Err` のままに
 しておけばよい。
 
+この振り分けは `application/web_open.rs` の `web_open_uri()` に集約してある。ペイン内の実行
+（`FileExecuteController::open_file_item`）と、`.url` のリンク先がクラウド上のファイルだった
+場合（`ShortcutResolveJob`、#1063）の両方がこの関数を通るため、経路によって開き方が
+食い違わない。
+
 拡張子の判定（`office_uri::is_office_document`）は `document_url()` を**呼ぶ前**に行う。
 直リンクの取得に API 往復を要する FS があるため、結果を捨てると分かっている呼び出しで
 UI スレッドを待たせないこと。
