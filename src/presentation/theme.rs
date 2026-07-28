@@ -4,11 +4,10 @@ pub mod typography;
 pub use color_tokens::{AccentColors, ColorTokens};
 pub use typography::TextStyle;
 
+use crate::infrastructure::registry::RegKey;
 use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Gdi::CreateFontIndirectW;
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::WindowsAndMessaging::{
     NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
 };
@@ -459,31 +458,15 @@ impl Theme {
 }
 
 /// システムがダークモードかどうかを判定する
+///
+/// `AppsUseLightTheme` は「ライトなら 1」なので 0 のときだけダーク。値が無い・型が違う・キーが
+/// 開けないといった読めない場合は**ライト扱い**（`false`）に落とす。この既定は Windows 側の
+/// 既定（値未設定＝ライト）と一致しており、崩すと初期状態のマシンでいきなり暗くなる。
 pub fn is_system_dark_mode() -> bool {
-    unsafe {
-        let mut hkey = HKEY::default();
-        let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut hkey).is_ok() {
-            let mut value_type = 0u32;
-            let mut data = 0u32;
-            let mut data_size = std::mem::size_of::<u32>() as u32;
-
-            let res = RegQueryValueExW(
-                hkey,
-                w!("AppsUseLightTheme"),
-                None,
-                Some(&mut value_type as *mut u32 as *mut REG_VALUE_TYPE),
-                Some(&mut data as *mut u32 as *mut u8),
-                Some(&mut data_size),
-            );
-
-            let _ = RegCloseKey(hkey);
-
-            if res.is_ok() {
-                return data == 0;
-            }
-        }
-    }
-    false
+    RegKey::open(
+        HKEY_CURRENT_USER,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+    )
+    .and_then(|k| k.read_dword("AppsUseLightTheme"))
+    .is_some_and(|v| v == 0)
 }
