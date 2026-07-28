@@ -40,3 +40,72 @@ pub unsafe fn draw_text_wide(
     }
     unsafe { DrawTextW(hdc, text, rect, format) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DeleteDC,
+    };
+
+    fn calc_format() -> DRAW_TEXT_FORMAT {
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX
+    }
+
+    /// 空文字列は `DrawTextW` を呼ばずに 0 を返し、矩形も触らない（#1073 の再発防止）。
+    /// 旧実装はここで空 `Vec<u16>` のダングリングポインタを Win32 へ渡していた。
+    #[test]
+    fn empty_text_is_not_drawn() {
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 0,
+            };
+            assert_eq!(draw_text(hdc, "", &mut rect, calc_format()), 0);
+            assert_eq!(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (0, 0, 100, 0),
+                "空文字列では矩形を書き換えない"
+            );
+            let _ = DeleteDC(hdc);
+        }
+    }
+
+    /// 空でなければ従来どおり `DrawTextW` へ委譲する（`DT_CALCRECT` で高さが入る）。
+    #[test]
+    fn non_empty_text_is_delegated() {
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 1000,
+                bottom: 0,
+            };
+            assert!(draw_text(hdc, "NextFiler", &mut rect, calc_format()) > 0);
+            assert!(rect.bottom > rect.top, "DT_CALCRECT が高さを返す");
+            let _ = DeleteDC(hdc);
+        }
+    }
+
+    /// バッファ版も同じく空スライスを弾く。
+    #[test]
+    fn empty_wide_buffer_is_not_drawn() {
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 0,
+            };
+            let mut empty: Vec<u16> = Vec::new();
+            assert_eq!(draw_text_wide(hdc, &mut empty, &mut rect, calc_format()), 0);
+            assert_eq!(rect.bottom, 0);
+            let _ = DeleteDC(hdc);
+        }
+    }
+}
