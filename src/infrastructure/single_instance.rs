@@ -15,6 +15,8 @@ pub use protocol::IpcCommand;
 
 use crate::domain::virtual_path::is_pseudo_root_path;
 use std::path::{Path, PathBuf};
+use windows::Win32::Storage::FileSystem::GetFullPathNameW;
+use windows::core::PCWSTR;
 
 /// コマンドライン引数（実行ファイル名を除いたパス群）を単一の [`IpcCommand`] へ分類する。
 ///
@@ -43,7 +45,7 @@ where
     }
 }
 
-/// 引数 1 件を `cwd`（起動プロセスのカレントディレクトリ）基準で絶対化する。
+/// 引数 1 件を送信側プロセスのパス解決状態で完全修飾する。
 ///
 /// 相対パスのまま先へ流すと 2 つ壊れる（#1073）:
 ///
@@ -51,16 +53,57 @@ where
 ///   [`show_items_target`] が「親なし」と誤認してファイル自体を開いてしまう（親を開いて選択する
 ///   という [`IpcCommand::ShowItems`] の契約を外れる）。
 /// - 第 2 インスタンスから転送された相対パスは、受け側（第 1 インスタンス）の異なるカレント
-///   ディレクトリで解決されてしまう。**送り側で絶対化する**のが正しい。
+///   ディレクトリで解決されてしまう。**送り側で完全修飾する**のが正しい。
 ///
-/// 疑似パス（`drives://` 等）は `is_absolute()` が false になるが実体のパスではないので素通しする。
-/// ドライブ相対（`X:foo`）・ルート相対（`\foo`）は [`Path::join`] が Windows の規則どおり扱う
-/// （前者はそのまま、後者はカレントのプレフィックスを残して差し替え）。
-pub fn absolutize_arg(path: PathBuf, cwd: &Path) -> PathBuf {
-    if path.is_absolute() || is_pseudo_root_path(&path) {
+/// 解決は自前の連結ではなく `GetFullPathNameW` に委ねる。Windows の相対パスには
+/// カレントディレクトリ相対（`foo`）・ルート相対（`\foo`）だけでなく **ドライブ相対
+/// （`X:foo` = X ドライブのプロセス固有カレント基準）** があり、[`Path::join`] は最後の形を
+/// 解決できずそのまま返す。それを転送すると受け側の別のドライブカレントで解決され、後段の
+/// `normalize_path_buf` に渡れば `X:\foo`（ドライブルート基準）と解釈されて元の指定先とずれる。
+/// `GetFullPathNameW` はこの 3 形すべてをプロセスのパス解決規則どおりに完全修飾する
+/// （ファイルシステムへは触れない純粋な字句 + カレント解決）。
+///
+/// 疑似パス（`drives://` 等）は `is_absolute()` が false になるが実体のパスではないので素通しする
+/// （[`needs_full_qualification`] が弾く）。解決に失敗した場合は入力をそのまま返す。
+pub fn absolutize_arg(path: PathBuf) -> PathBuf {
+    if !needs_full_qualification(&path) {
         return path;
     }
-    cwd.join(path)
+    full_path_name(&path).unwrap_or(path)
+}
+
+/// [`absolutize_arg`] が `GetFullPathNameW` へ渡すべきパスか。
+///
+/// [`Path::is_absolute`] は Windows では「プレフィックス + ルートを持つ（＝完全修飾）」の意味なので、
+/// `X:foo` / `\foo` はここで `true`（要解決）になる。
+pub fn needs_full_qualification(path: &Path) -> bool {
+    !path.is_absolute() && !is_pseudo_root_path(path)
+}
+
+/// `GetFullPathNameW` でパスを完全修飾する。失敗時は `None`。
+fn full_path_name(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: wide は null 終端済み。1 回目で必要長を得て確保し、2 回目で書き込む
+    // （`transfer::match_key` の GetLongPathNameW と同じ二段呼び出し）。
+    unsafe {
+        let len = GetFullPathNameW(PCWSTR(wide.as_ptr()), None, None);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let written = GetFullPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf), None);
+        if written == 0 || written as usize >= buf.len() {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_wide(
+            &buf[..written as usize],
+        )))
+    }
 }
 
 /// [`IpcCommand::ShowItems`] 1 件分の「開く場所」と「開いた後に選択する項目名」を決める。
@@ -89,17 +132,13 @@ pub fn show_items_target(path: &Path) -> (PathBuf, Option<String>) {
 
 /// 実行ファイル名を除いたコマンドライン引数を [`IpcCommand`] へ分類する（本番用）。
 ///
-/// 分類の前に [`absolutize_arg`] でカレントディレクトリ基準の絶対パスへ揃える。カレントが
-/// 取得できない場合（削除済みディレクトリ等）は絶対化を諦めて素通しする。
+/// 分類の前に [`absolutize_arg`] で完全修飾パスへ揃える（自プロセスで起動する場合も、
+/// 第 1 インスタンスへ転送する場合も、送り側のこの時点で解決しておく必要がある）。
 pub fn command_from_args() -> IpcCommand {
-    let cwd = std::env::current_dir().ok();
     let paths: Vec<PathBuf> = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
-        .map(|p| match &cwd {
-            Some(cwd) => absolutize_arg(p, cwd),
-            None => p,
-        })
+        .map(absolutize_arg)
         .collect();
     classify_paths(paths, |p| p.is_dir())
 }
@@ -210,66 +249,101 @@ mod tests {
         assert_eq!(name, None);
     }
 
-    /// 区切りを持たない相対ファイルはカレント基準で絶対化され、親（カレント）を開いて選択される
-    /// （#1073 レビュー指摘）。絶対化しないと `Path::parent()` が `Some("")` になり、
+    /// 解決対象の判定。Windows の相対パスは 3 形（カレント相対・ルート相対・ドライブ相対）あり、
+    /// `Path::is_absolute()` はそのいずれにも false を返す（＝すべて要解決）。
+    #[test]
+    fn needs_full_qualification_covers_all_relative_forms() {
+        for p in ["Cargo.toml", r"src\domain", r"\foo", r"X:foo", "."] {
+            assert!(
+                needs_full_qualification(Path::new(p)),
+                "{p} should be resolved"
+            );
+        }
+        for p in [
+            r"C:\Windows\notepad.exe",
+            r"\\server\share\f.txt",
+            "drives://",
+            "wsl://",
+            "cloud://",
+        ] {
+            assert!(
+                !needs_full_qualification(Path::new(p)),
+                "{p} should be passed through"
+            );
+        }
+    }
+
+    /// 区切りを持たない相対ファイルはカレント基準で完全修飾され、親（カレント）を開いて選択される
+    /// （#1073 レビュー指摘）。完全修飾しないと `Path::parent()` が `Some("")` になり、
     /// `show_items_target` が「親なし」と誤認してファイル自体を開いてしまう。
     #[test]
-    fn relative_file_is_absolutized_then_opens_parent() {
-        let cwd = Path::new(r"C:\work\proj");
-        let abs = absolutize_arg(PathBuf::from("Cargo.toml"), cwd);
-        assert_eq!(abs, PathBuf::from(r"C:\work\proj\Cargo.toml"));
+    fn relative_file_is_qualified_then_opens_parent() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let abs = absolutize_arg(PathBuf::from("Cargo.toml"));
+        assert_eq!(abs, cwd.join("Cargo.toml"));
 
         let (open, name) = show_items_target(&abs);
-        assert_eq!(open, PathBuf::from(r"C:\work\proj"));
+        assert_eq!(open, cwd);
         assert_eq!(name.as_deref(), Some("Cargo.toml"));
     }
 
-    /// 相対サブディレクトリも同様に絶対化される。
+    /// 相対サブディレクトリも同様。
     #[test]
-    fn relative_subdir_is_absolutized() {
-        let cwd = Path::new(r"C:\work");
+    fn relative_subdir_is_qualified() {
+        let cwd = std::env::current_dir().expect("cwd");
         assert_eq!(
-            absolutize_arg(PathBuf::from(r"src\domain"), cwd),
-            PathBuf::from(r"C:\work\src\domain")
+            absolutize_arg(PathBuf::from(r"src\domain")),
+            cwd.join(r"src\domain")
         );
     }
 
-    /// 疑似パスは `is_absolute()` が false でも絶対化しない（カレントと連結すると壊れる）。
+    /// **ドライブ相対（`X:foo`）も完全修飾される**（#1073 レビュー指摘 P2）。`Path::join` は
+    /// この形を解決できずそのまま返すため、転送すると受け側の別のドライブカレントで解決され得た。
+    /// X ドライブにカレントが設定されていない環境ではドライブルート基準になる。
     #[test]
-    fn pseudo_root_is_not_absolutized() {
-        let cwd = Path::new(r"C:\work");
-        for p in ["drives://", "wsl://", "cloud://"] {
-            assert_eq!(absolutize_arg(PathBuf::from(p), cwd), PathBuf::from(p));
-        }
-    }
-
-    /// 絶対パス・UNC はそのまま。
-    #[test]
-    fn absolute_and_unc_are_unchanged() {
-        let cwd = Path::new(r"C:\work");
-        for p in [r"C:\Windows\notepad.exe", r"\\server\share\f.txt"] {
-            assert_eq!(absolutize_arg(PathBuf::from(p), cwd), PathBuf::from(p));
-        }
-    }
-
-    /// ドライブ相対（`X:foo`）はプレフィックスを持つため `join` が差し替える＝そのまま残る。
-    /// 以後は `normalize_path_buf` がドライブルート基準へ揃える（#958）。
-    #[test]
-    fn drive_relative_keeps_its_own_prefix() {
-        let cwd = Path::new(r"C:\work");
-        assert_eq!(
-            absolutize_arg(PathBuf::from(r"X:foo"), cwd),
-            PathBuf::from(r"X:foo")
+    fn drive_relative_is_fully_qualified() {
+        let resolved = absolutize_arg(PathBuf::from(r"X:foo"));
+        assert!(
+            resolved.is_absolute(),
+            "ドライブ相対のまま残してはいけない: {resolved:?}"
+        );
+        assert!(
+            resolved
+                .to_string_lossy()
+                .to_uppercase()
+                .starts_with(r"X:\"),
+            "指定ドライブは変わらない: {resolved:?}"
+        );
+        assert!(
+            resolved.ends_with("foo"),
+            "末尾要素は保たれる: {resolved:?}"
         );
     }
 
-    /// ルート相対（`\foo`）はカレントのドライブを引き継ぐ（Windows の `join` 規則）。
+    /// ルート相対（`\foo`）はカレントのドライブを引き継ぐ。
     #[test]
     fn root_relative_inherits_current_drive() {
-        let cwd = Path::new(r"C:\work");
-        assert_eq!(
-            absolutize_arg(PathBuf::from(r"\foo"), cwd),
-            PathBuf::from(r"C:\foo")
-        );
+        let cwd = std::env::current_dir().expect("cwd");
+        let prefix = cwd.components().next().expect("prefix");
+        let mut expected = PathBuf::from(prefix.as_os_str());
+        expected.push(r"\");
+        expected.push("foo");
+        assert_eq!(absolutize_arg(PathBuf::from(r"\foo")), expected);
+    }
+
+    /// 疑似パスは `is_absolute()` が false でも解決しない（カレントと連結すると壊れる）。
+    #[test]
+    fn pseudo_root_is_not_qualified() {
+        for p in ["drives://", "wsl://", "cloud://"] {
+            assert_eq!(absolutize_arg(PathBuf::from(p)), PathBuf::from(p));
+        }
+    }
+
+    /// 完全修飾済みの絶対パス・UNC はそのまま。
+    #[test]
+    fn absolute_and_unc_are_unchanged() {
+        for p in [r"C:\Windows\notepad.exe", r"\\server\share\f.txt"] {
+            assert_eq!(absolutize_arg(PathBuf::from(p)), PathBuf::from(p));
+        }
     }
 }
