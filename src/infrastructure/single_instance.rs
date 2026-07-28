@@ -13,7 +13,7 @@ pub mod protocol;
 pub use pipe::{InstanceRole, PipeServer, acquire, pipe_name, send_command};
 pub use protocol::IpcCommand;
 
-use crate::domain::virtual_path::is_pseudo_root_path;
+use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::GetFullPathNameW;
 use windows::core::PCWSTR;
@@ -27,10 +27,14 @@ use windows::core::PCWSTR;
 /// ディレクトリ判定は `is_dir` クロージャに委譲し、純粋関数としてテスト可能にする
 /// （本番は [`std::path::Path::is_dir`] を渡す）。
 ///
-/// `drives://` / `wsl://` のような疑似パス（#1073）は実体を持たず `is_dir` が必ず false に
-/// なるが、これらは「親を開いて選択する対象」ではなく「開ける場所」なので `ShowFolders`
-/// 側へ入れる。これを怠ると、実ディレクトリと疑似パスを混ぜて渡したときに実ディレクトリ
-/// まで `ShowItems` に落ちる。
+/// `drives://` / `wsl://` のような疑似パス（#1073）や `https://` / `sftp://` のようなリモート
+/// パス（#1078）は、ローカルに実体が無いため `is_dir` が必ず false になる。しかしこれらは
+/// 「親を開いて選択する対象」ではなく「開ける場所」なので `ShowFolders` 側へ入れる。
+/// これを怠ると、実ディレクトリとスキーム付きパスを混ぜて渡したときに実ディレクトリまで
+/// `ShowItems` に落ちる。
+///
+/// リモートのディレクトリ判定は通信しないと分からないので、スキーム付きパスは種別を問わず
+/// 一律「開ける場所」に寄せる（ファイルを渡された場合の面倒は見ない）。
 pub fn classify_paths<F>(paths: Vec<PathBuf>, is_dir: F) -> IpcCommand
 where
     F: Fn(&PathBuf) -> bool,
@@ -106,27 +110,71 @@ fn full_path_name(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// argv / IPC で受け取った 1 件のパスを [`VirtualPath`] へ変換する。
+///
+/// [`IpcCommand`] は搬送形式として [`PathBuf`] を使うが、中身はローカルの物理パスとは限らない。
+/// `https://…`（SharePoint / OneDrive / Dropbox）・`gdrive://`・`sftp://`・`search://` などの
+/// スキーム付き文字列も同じ口から入って来る。これらを無条件に [`VirtualPath::from_physical`] で
+/// 包むと、`LocalFileSystem` の禁止文字チェックが `:` を見て「無効なファイル名です」で弾く
+/// （#1078。アドレスバー経路が動くのは、そちらが [`VirtualPath::from_string`] を通るため）。
+///
+/// スキーム付き（[`is_pseudo_root_path`]）とシェルパース名（`::{GUID}` / `shell:`）だけを
+/// `from_string` に解決させ、残りは従来どおり物理パスとして包む。ローカルパスをあえて
+/// `from_string` に通さないのは、[`Path::to_str`] が `None` になる非 UTF-8 パスを
+/// [`Path::to_string_lossy`] で潰さずに [`PathBuf`] のまま運ぶため。Windows のファイル名は
+/// `:` を禁止しているので、物理パスがこの分岐に迷い込むことはない。
+pub fn virtual_path_from_arg(path: &Path) -> VirtualPath {
+    match path.to_str() {
+        Some(s) if is_pseudo_root_path(path) || VirtualPath::is_shell_parsing_name(s) => {
+            VirtualPath::from_string(s)
+        }
+        _ => VirtualPath::from_physical(path.to_path_buf()),
+    }
+}
+
 /// [`IpcCommand::ShowItems`] 1 件分の「開く場所」と「開いた後に選択する項目名」を決める。
 ///
-/// 親があれば親を開いて対象を選択する。親が無ければ（ドライブ直下・疑似ルートなど）パス自体を開く。
+/// 親があれば親を開いて対象を選択する。親が無ければ（ドライブ直下・疑似ルート・サービスの
+/// ルートなど）パス自体を開く。
 ///
-/// [`Path::parent`] は `"drives://"` や `"foo"`（区切りを含まない相対名）に対して **`Some("")`**
-/// を返す。これをそのままナビゲーションへ渡すと空パスのタブが開き、タブ名が空文字列になって
-/// `DrawTextW` が空スライスで呼ばれ、プロセスごと落ちていた（#1073）。空の親は「親なし」として
-/// 扱い、パス自体を開く。
+/// 階層の辿り方は [`virtual_path_from_arg`] の変換結果で分ける:
 ///
-/// 実体のパスは [`absolutize_arg`] が入口で絶対化するため、ここへ空の親で到達するのは疑似ルートと
-/// ドライブ直下だけになる（相対ファイルはカレントディレクトリを親として持って来る）。
-pub fn show_items_target(path: &Path) -> (PathBuf, Option<String>) {
-    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => {
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (parent.to_path_buf(), Some(file_name))
+/// - [`VirtualPath::Physical`]（ローカル物理パスと疑似ルート）は [`Path`] ベースで親を取る。
+///   [`Path::parent`] は `"drives://"` や `"foo"`（区切りを含まない相対名）に対して **`Some("")`**
+///   を返す。これをそのままナビゲーションへ渡すと空パスのタブが開き、タブ名が空文字列になって
+///   `DrawTextW` が空スライスで呼ばれ、プロセスごと落ちていた（#1073）。空の親は「親なし」として
+///   扱い、パス自体を開く。実体のパスは [`absolutize_arg`] が入口で絶対化するため、ここへ空の親で
+///   到達するのは疑似ルートとドライブ直下だけになる（相対ファイルはカレントディレクトリを親として
+///   持って来る）。
+/// - スキーム付きのバリアントは [`VirtualPath::parent`] / [`VirtualPath::file_name`] という
+///   スキームごとの階層規則に委ねる（#1078）。`https://host` のようにパス部を持たない URL を
+///   [`Path::parent`] に通すと `https:` へ壊れるため、こちらを `Path` で扱ってはいけない。
+///   疑似ルートを同じ経路に流せないのも同じ理由で、`sharepoint-root://` が親 `cloud://` +
+///   選択名 `sharepoint-root:` に化ける（上の `Physical` 分岐が受け止める）。
+pub fn show_items_target(path: &Path) -> (VirtualPath, Option<String>) {
+    match virtual_path_from_arg(path) {
+        VirtualPath::Physical(physical) => {
+            // `parent()` の借用をここで畳んでおく（親なしの枝で physical を move するため）。
+            let parent = physical
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            match parent {
+                Some(parent) => {
+                    let file_name = physical
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (VirtualPath::from_physical(parent), Some(file_name))
+                }
+                None => (VirtualPath::from_physical(physical), None),
+            }
         }
-        None => (path.to_path_buf(), None),
+        // スキーム付き。親と名前の両方が取れたときだけ「親を開いて選択」する。
+        other => match (other.parent(), other.file_name()) {
+            (Some(parent), Some(name)) => (parent, Some(name)),
+            _ => (other, None),
+        },
     }
 }
 
@@ -227,7 +275,7 @@ mod tests {
     #[test]
     fn show_items_target_opens_parent_and_selects_file() {
         let (open, name) = show_items_target(Path::new(r"C:\dir\f.txt"));
-        assert_eq!(open, PathBuf::from(r"C:\dir"));
+        assert_eq!(open, VirtualPath::from_physical(PathBuf::from(r"C:\dir")));
         assert_eq!(name.as_deref(), Some("f.txt"));
     }
 
@@ -236,7 +284,28 @@ mod tests {
     fn show_items_target_treats_empty_parent_as_none() {
         for p in ["drives://", "wsl://", "foo"] {
             let (open, name) = show_items_target(Path::new(p));
-            assert_eq!(open, PathBuf::from(p), "{p} should open itself");
+            assert_eq!(
+                open,
+                VirtualPath::from_physical(PathBuf::from(p)),
+                "{p} should open itself"
+            );
+            assert_eq!(name, None, "{p} should not select anything");
+        }
+    }
+
+    /// 疑似ルートのうち `VirtualPath::parent()` が親を返すもの（`sharepoint-root://` →
+    /// `cloud://`）も、argv 経路では「開ける場所」として自分自身を開く（#1078）。スキーム付き
+    /// バリアントと同じ枝へ流すと、親 `cloud://` を開いて `sharepoint-root:` という壊れた名前を
+    /// 選択しようとしてしまう。
+    #[test]
+    fn show_items_target_pseudo_root_with_section_parent_opens_itself() {
+        for p in ["sharepoint-root://", "onedrive-root://", "cloud://"] {
+            let (open, name) = show_items_target(Path::new(p));
+            assert_eq!(
+                open,
+                VirtualPath::from_physical(PathBuf::from(p)),
+                "{p} should open itself"
+            );
             assert_eq!(name, None, "{p} should not select anything");
         }
     }
@@ -245,8 +314,56 @@ mod tests {
     #[test]
     fn show_items_target_drive_root_opens_itself() {
         let (open, name) = show_items_target(Path::new(r"C:\"));
-        assert_eq!(open, PathBuf::from(r"C:\"));
+        assert_eq!(open, VirtualPath::from_physical(PathBuf::from(r"C:\")));
         assert_eq!(name, None);
+    }
+
+    /// スキーム付きは `VirtualPath` 自身の階層で親を決める（#1078）。SharePoint のアイテムは
+    /// ライブラリ配下の親 URL を開き、末尾セグメントをデコードした名前で選択する。
+    #[test]
+    fn show_items_target_sharepoint_item_opens_parent_and_selects() {
+        let (open, name) = show_items_target(Path::new(
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/Q1.xlsx",
+        ));
+        assert_eq!(
+            open,
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
+                    .to_string(),
+            }
+        );
+        assert_eq!(name.as_deref(), Some("Q1.xlsx"));
+    }
+
+    /// SharePoint のライブラリルートは `parent()` が `None`。そのまま開く（選択なし）。
+    #[test]
+    fn show_items_target_sharepoint_library_root_opens_itself() {
+        let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
+        let (open, name) = show_items_target(Path::new(url));
+        assert_eq!(
+            open,
+            VirtualPath::SharePoint {
+                url: url.to_string()
+            }
+        );
+        assert_eq!(name, None);
+    }
+
+    /// SFTP も同様に POSIX 階層で親を取る。`Path::parent()` に通すと区切りが `\` へ化けて
+    /// 別物になるため、スキーム付きを `Path` で扱ってはいけないことの回帰テスト。
+    #[test]
+    fn show_items_target_sftp_opens_parent_and_selects() {
+        let (open, name) = show_items_target(Path::new("sftp://user@host:22/srv/data/f.txt"));
+        assert_eq!(
+            open,
+            VirtualPath::Sftp {
+                host: "host".to_string(),
+                port: 22,
+                user: "user".to_string(),
+                path: "/srv/data".to_string(),
+            }
+        );
+        assert_eq!(name.as_deref(), Some("f.txt"));
     }
 
     /// 解決対象の判定。Windows の相対パスは 3 形（カレント相対・ルート相対・ドライブ相対）あり、
@@ -283,7 +400,7 @@ mod tests {
         assert_eq!(abs, cwd.join("Cargo.toml"));
 
         let (open, name) = show_items_target(&abs);
-        assert_eq!(open, cwd);
+        assert_eq!(open, VirtualPath::from_physical(cwd));
         assert_eq!(name.as_deref(), Some("Cargo.toml"));
     }
 
@@ -344,6 +461,97 @@ mod tests {
     fn absolute_and_unc_are_unchanged() {
         for p in [r"C:\Windows\notepad.exe", r"\\server\share\f.txt"] {
             assert_eq!(absolutize_arg(PathBuf::from(p)), PathBuf::from(p));
+        }
+    }
+
+    /// スキーム付きの引数が期待どおりのバリアントへ解決されること（#1078）。ここが
+    /// `from_physical` 固定だったため、`LocalFileSystem` の禁止文字チェックが `:` を見て
+    /// 「無効なファイル名です」で弾いていた。
+    #[test]
+    fn virtual_path_from_arg_resolves_schemes() {
+        /// バリアント名だけを取り出す（フィールドの中身は各スキームの parser 側でテスト済み）。
+        fn variant(v: &VirtualPath) -> &'static str {
+            match v {
+                VirtualPath::Physical(_) => "Physical",
+                VirtualPath::Archive { .. } => "Archive",
+                VirtualPath::Shell(_) => "Shell",
+                VirtualPath::GoogleDrive { .. } => "GoogleDrive",
+                VirtualPath::Box { .. } => "Box",
+                VirtualPath::SharePoint { .. } => "SharePoint",
+                VirtualPath::OneDrive { .. } => "OneDrive",
+                VirtualPath::Dropbox { .. } => "Dropbox",
+                VirtualPath::Sftp { .. } => "Sftp",
+                VirtualPath::Ftp { .. } => "Ftp",
+                VirtualPath::WebDav { .. } => "WebDav",
+                VirtualPath::Search { .. } => "Search",
+            }
+        }
+
+        let cases = [
+            (
+                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+                "SharePoint",
+            ),
+            (
+                "https://contoso-my.sharepoint.com/personal/user/Documents",
+                "OneDrive",
+            ),
+            ("https://www.dropbox.com/home/Docs", "Dropbox"),
+            ("gdrive://root", "GoogleDrive"),
+            ("box://0", "Box"),
+            ("sftp://user@host:22/srv", "Sftp"),
+            ("ftp://host/pub", "Ftp"),
+            ("ftps://host/pub", "Ftp"),
+            ("webdav://host/dav", "WebDav"),
+            ("davs://host/dav", "WebDav"),
+            ("search://file:///C:/dir?q=foo", "Search"),
+            ("archive://C:/a.zip!/dir", "Archive"),
+            ("shell://Desktop", "Shell"),
+            ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "Shell"),
+        ];
+        for (input, expected) in cases {
+            let vpath = virtual_path_from_arg(Path::new(input));
+            assert_eq!(variant(&vpath), expected, "{input} の解決先: {vpath:?}");
+        }
+    }
+
+    /// スキームを持たない引数は従来どおり `Physical` のまま。疑似ルートも `from_string` が
+    /// `Physical` へ落とすので、ここでの見た目は変わらない（`\` 混じりのローカルパスを
+    /// URL として解釈し直したりしないことの確認）。
+    #[test]
+    fn virtual_path_from_arg_keeps_physical_paths() {
+        for p in [
+            r"C:\Windows\notepad.exe",
+            r"\\server\share\f.txt",
+            "C://Windows",
+            "drives://",
+            "wsl://",
+            r"\\wsl.localhost\Ubuntu\home",
+        ] {
+            assert_eq!(
+                virtual_path_from_arg(Path::new(p)),
+                VirtualPath::from_physical(PathBuf::from(p)),
+                "{p} should stay Physical"
+            );
+        }
+    }
+
+    /// リモートパスは `is_dir` が必ず false になるが「開ける場所」として `ShowFolders` へ入る
+    /// （#1078。ここが `ShowItems` に落ちると親を開いて選択しようとしてしまう）。
+    #[test]
+    fn remote_scheme_paths_are_show_folders() {
+        for p in [
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+            "gdrive://root",
+            "sftp://user@host:22/srv",
+            "davs://host/dav",
+        ] {
+            let paths = vec![PathBuf::from(p)];
+            assert_eq!(
+                classify_paths(paths.clone(), |_| false),
+                IpcCommand::ShowFolders(paths),
+                "{p} should be ShowFolders"
+            );
         }
     }
 }
