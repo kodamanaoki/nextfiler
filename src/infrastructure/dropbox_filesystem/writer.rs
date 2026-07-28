@@ -35,6 +35,7 @@ pub fn open_write(
         progress_callback,
         session_id: None,
         session_offset: 0,
+        uploaded: false,
     }))
 }
 
@@ -49,6 +50,12 @@ struct DropboxWriter {
     session_id: Option<String>,
     /// セッションに既にアップロード済みのバイト数。
     session_offset: u64,
+    /// これまでに 1 度でもアップロード要求を送ったか（#1080）。
+    ///
+    /// 0 バイトのファイルでも実体を作るため未送信なら空ボディでも送るが、`flush` は
+    /// `Drop` からも呼ばれるため、このフラグが無いと送信済みのファイルを空ボディで
+    /// 上書きしてしまう。
+    uploaded: bool,
 }
 
 impl DropboxWriter {
@@ -118,6 +125,7 @@ impl DropboxWriter {
 
         self.session_id = Some(new_session_id);
         self.session_offset += CHUNK_SIZE as u64;
+        self.uploaded = true;
         Ok(())
     }
 }
@@ -146,7 +154,12 @@ impl Write for DropboxWriter {
         let progress_callback = self.progress_callback.clone();
         let session_id = self.session_id.take();
 
-        if session_id.is_none() && data.is_empty() {
+        // 送るものが何も無い場合でも、**まだ 1 度も送っていなければ**空ボディを送る（#1080）。
+        // Dropbox は書き込み前の実体作成を要求しない（`requires_create_before_write` が false）
+        // ため、ここで送らないと 0 バイトのファイルをコピーしたときに HTTP を 1 度も出さず、
+        // Dropbox 側にファイルが作られないまま成功扱いになる。
+        // 送信済みの場合は `Drop` からの 2 度目の `flush` で空ボディ上書きになるため何もしない。
+        if session_id.is_none() && data.is_empty() && self.uploaded {
             return Ok(());
         }
 
@@ -155,7 +168,12 @@ impl Write for DropboxWriter {
             .build()
             .map_err(io::Error::other)?;
 
-        rt.block_on(async move {
+        // ボディの長さは明示する（#1080）。最後のチャンクは空になりうるが、reqwest は
+        // 長さ 0 のボディに長さヘッダーを付けないため、長さを要求するサーバーでは
+        // 411 Length Required になる（Graph の前段 IIS が実際にそうだった＝#1077）。
+        let body_len = data.len();
+
+        let result = rt.block_on(async move {
             if let Some(session_id) = session_id {
                 // セッションを終了して残りのデータをアップロードする
                 let arg = serde_json::json!({
@@ -173,6 +191,7 @@ impl Write for DropboxWriter {
                     .bearer_auth(&token)
                     .header("Dropbox-API-Arg", super::header_safe_json(&arg))
                     .header("Content-Type", "application/octet-stream")
+                    .header(reqwest::header::CONTENT_LENGTH, body_len)
                     .body(data)
                     .send()
                     .await
@@ -194,6 +213,7 @@ impl Write for DropboxWriter {
                     .bearer_auth(&token)
                     .header("Dropbox-API-Arg", super::header_safe_json(&arg))
                     .header("Content-Type", "application/octet-stream")
+                    .header(reqwest::header::CONTENT_LENGTH, body_len)
                     .body(data)
                     .send()
                     .await
@@ -207,7 +227,12 @@ impl Write for DropboxWriter {
                 cb(total);
             }
             Ok(())
-        })
+        });
+
+        if result.is_ok() {
+            self.uploaded = true;
+        }
+        result
     }
 }
 
