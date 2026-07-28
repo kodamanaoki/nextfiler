@@ -363,8 +363,15 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
 ///
 /// Delete の Redo（再削除）はごみ箱内に**新しい `$R` パス**を作るため、元レコードの古い
 /// `trash_paths` のままだと次の Undo が存在しないパスを復元しようとして失敗する。再削除で捕捉した
-/// ごみ箱内パスから `trash_paths` を作り直す。Delete 以外は宛先が変わらない（または Redo が
-/// ロッシーな既存制約のまま）ため、そのまま返す。WindowState を介さない純粋ロジック。
+/// ごみ箱内パスから `trash_paths` を作り直す。
+///
+/// 新規ファイル作成の Redo（再作成）も同じ理由で作り直す（#1079）。一意名の解決がジョブ側へ
+/// 移ったため、Undo と Redo の間にユーザーが同名ファイルを作っていると、再作成で生まれるのは
+/// `New File` ではなく `New File (2)` になる。古い `created` のままだと次の Undo が**ユーザーの
+/// ファイルの方**をごみ箱へ送ってしまう。
+///
+/// それ以外（Dir / テンプレート / Duplicate / copy / move …）は宛先が変わらない、あるいは
+/// そもそも実績を載せないため、そのまま返す。WindowState を介さない純粋ロジック。
 fn rebuild_redo_record(
     record: OperationRecord,
     undo_info: Option<TransferUndoInfo>,
@@ -373,6 +380,31 @@ fn rebuild_redo_record(
         OperationRecord::Delete {
             fs, paths, names, ..
         } => build_delete_record(PendingDelete { fs, paths, names }, undo_info),
+        OperationRecord::Create {
+            fs,
+            created,
+            name,
+            kind: CreateKind::File { parent },
+        } => {
+            // 実績が無ければ（通知を載せない経路）元のレコードを保つ。作り直しに失敗して
+            // `Opaque` へ落とすと、まだ生きている Undo 対象を履歴から取り落としてしまう。
+            if undo_info.is_none() {
+                return OperationRecord::Create {
+                    fs,
+                    created,
+                    name,
+                    kind: CreateKind::File { parent },
+                };
+            }
+            build_create_file_record(
+                PendingCreateFile {
+                    fs,
+                    parent,
+                    base_name: name,
+                },
+                undo_info,
+            )
+        }
         other => other,
     }
 }
@@ -2669,6 +2701,65 @@ mod tests {
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
         assert!(s.redo_stack.is_empty(), "前向き操作で redo 系列は無効化");
+    }
+
+    /// Redo（再作成）で別名になったら、レコードの `created` も追随すること（#1079）。
+    ///
+    /// Undo と Redo の間にユーザーが同名ファイルを作っていると、一意名の解決はジョブ側なので
+    /// 生まれるのは `New File (2)`。追随しないと次の `Z` が**ユーザーのファイルの方**を
+    /// ごみ箱へ送る。
+    #[test]
+    fn create_file_redo_follows_the_newly_resolved_name() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1081);
+        let record = OperationRecord::Create {
+            fs: local_fs(),
+            created: PathBuf::from("C:\\dir\\New File"),
+            name: "New File".to_string(),
+            kind: CreateKind::File {
+                parent: PathBuf::from("C:\\dir"),
+            },
+        };
+        s.pending.insert(id, JobHistoryContext::Redo(record));
+
+        // 再作成では既存の "New File" を避けて "New File (2)" が生まれた。
+        s.apply_completion(id, true, Some(created_info("C:\\dir\\New File (2)")));
+
+        match &s.undo_stack[0] {
+            OperationRecord::Create { created, name, .. } => {
+                assert_eq!(created, &PathBuf::from("C:\\dir\\New File (2)"));
+                assert_eq!(name, "New File (2)");
+            }
+            _ => panic!("Create が返るべき"),
+        }
+    }
+
+    /// 実績を載せない完了で Redo レコードを取り落とさないこと。`Opaque` へ落とすと、まだ
+    /// 生きている Undo 対象が履歴から消える。
+    #[test]
+    fn create_file_redo_without_outcome_keeps_original_record() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1082);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Redo(OperationRecord::Create {
+                fs: local_fs(),
+                created: PathBuf::from("C:\\dir\\New File"),
+                name: "New File".to_string(),
+                kind: CreateKind::File {
+                    parent: PathBuf::from("C:\\dir"),
+                },
+            }),
+        );
+
+        s.apply_completion(id, true, None);
+
+        match &s.undo_stack[0] {
+            OperationRecord::Create { created, .. } => {
+                assert_eq!(created, &PathBuf::from("C:\\dir\\New File"));
+            }
+            _ => panic!("元の Create が保たれるべき"),
+        }
     }
 
     /// 作成に失敗したら生成物は無いので何も積まない（`Z` が存在しないパスを消しにいかない）。
