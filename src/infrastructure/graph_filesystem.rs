@@ -449,10 +449,14 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             )
         };
 
+        // `Content-Length: 0` は必須（#1077）。reqwest 0.13 / hyper 1.9 は長さ 0 のボディに
+        // `Content-Length` も `Transfer-Encoding: chunked` も付けないため、明示しないと
+        // Graph の前段（IIS）が 411 Length Required で拒否し、新規ファイル作成が必ず失敗する。
         let response = self
             .client
             .put(&url)
             .bearer_auth(token)
+            .header(reqwest::header::CONTENT_LENGTH, 0)
             .body(vec![]) // 空ファイル
             .send()
             .await
