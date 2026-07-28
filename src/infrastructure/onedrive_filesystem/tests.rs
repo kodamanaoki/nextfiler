@@ -501,6 +501,49 @@ async fn test_list_directory_429_returns_error() {
     _mock.assert_async().await;
 }
 
+// ─── 新規ファイル作成（#1077）─────────────────────────────────────────────
+
+// 空ファイル作成の PUT に `Content-Length: 0` が付くこと。
+//
+// reqwest 0.13 / hyper 1.9 は長さ 0 のボディに `Content-Length` も
+// `Transfer-Encoding: chunked` も付けないため、明示しないと Graph の前段（IIS）が
+// 411 Length Required で拒否し、新規ファイル作成が必ず失敗する（#1077）。
+// ヘッダーが欠けると mock が不一致になり `assert_async()` が落ちる＝回帰を検出できる。
+//
+// `create_file_async` は `GraphFileSystem` の汎用 body なので、この検証は
+// OneDrive と SharePoint の両方をカバーする。
+#[tokio::test]
+async fn test_create_file_sends_content_length_zero() {
+    let mut server = Server::new_async().await;
+
+    let _mock = server
+        .mock("PUT", "/me/drive/root:/Documents/New%20File:/content")
+        .match_header("authorization", "Bearer dummy_token")
+        .match_header("content-length", "0")
+        .with_status(201)
+        .with_body(
+            r#"{
+                "name": "New File",
+                "size": 0,
+                "lastModifiedDateTime": "2026-07-28T00:00:00Z",
+                "webUrl": "https://onedrive.live.com/Documents/New File"
+            }"#,
+        )
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let parent = PathBuf::from("https://onedrive.live.com/Documents");
+    let created = fs.create_file_async(&parent, "New File").await.unwrap();
+
+    assert_eq!(
+        created,
+        PathBuf::from("https://onedrive.live.com/Documents/New%20File"),
+        "作成した項目のパスを返すこと"
+    );
+    _mock.assert_async().await;
+}
+
 // ─── 外部オープン用 URL（#857 / #858）─────────────────────────────────────
 
 // Business の外部オープン用 URL は API 往復なしで**項目パスそのもの**（ドキュメントの直リンク）。
