@@ -4,6 +4,10 @@ use crate::infrastructure::upload_config::MAX_CHUNK_ATTEMPTS;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+#[cfg(test)]
+#[path = "upload/tests.rs"]
+mod tests;
+
 /// 4 MB 以下のファイルを一括 PUT でアップロードする。
 pub(crate) async fn do_simple_put(
     client: &reqwest::Client,
@@ -11,9 +15,14 @@ pub(crate) async fn do_simple_put(
     url: &str,
     bytes: Vec<u8>,
 ) -> std::io::Result<()> {
+    // `Content-Length` は明示する（#1077）。reqwest 0.13 / hyper 1.9 は**長さ 0 の**ボディに
+    // `Content-Length` も `Transfer-Encoding: chunked` も付けないため、0 バイトのファイルを
+    // アップロードすると Graph の前段（IIS）が 411 Length Required で拒否する。
+    let len = bytes.len();
     let response = client
         .put(url)
         .bearer_auth(token)
+        .header(reqwest::header::CONTENT_LENGTH, len)
         .body(bytes)
         .send()
         .await
