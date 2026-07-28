@@ -68,14 +68,14 @@ fn test_request_create_file() {
     let service = JobManager::new(notifier.clone());
 
     let parent_path = PathBuf::from("C:\\test");
-    // 一意名の解決は呼び出し側の責務になったため、ジョブには明示名を渡す（#541）。
+    // 渡すのは基底名。衝突が無いのでそのまま使われる（#1079）。
     service.request_create_file(parent_path.clone(), "New File".to_string(), fs.clone());
 
     thread::sleep(Duration::from_millis(100));
 
     let calls = fs.get_calls();
 
-    // ジョブは受け取った名前をそのまま作成する。
+    // 衝突が無ければ基底名のまま作成される。
     let create_call = calls
         .iter()
         .find(|c| matches!(c, CallLog::CreateFile(_, _)));
@@ -599,15 +599,15 @@ fn test_request_extract_items() {
 }
 
 #[test]
-fn test_request_create_file_uses_explicit_name() {
-    // 一意名の解決は presentation 側（FileOperationLogic::resolve_new_file_name）へ移った。
-    // ジョブは渡された名前をそのまま作成することだけを保証する（#541）。
+fn test_request_create_file_resolves_unique_name() {
+    // #1079: 一意名の解決はジョブ（ワーカースレッド）が行う。既存の "New File" があれば
+    // "New File (2)" へ採番されること。
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
     let parent_path = PathBuf::from("C:\\test");
-    service.request_create_file(parent_path.clone(), "New File (2)".to_string(), fs.clone());
+    service.request_create_file(parent_path.clone(), "New File".to_string(), fs.clone());
 
     thread::sleep(Duration::from_millis(100));
 

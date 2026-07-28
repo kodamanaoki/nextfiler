@@ -16,13 +16,12 @@ use crate::domain::file_system::{
     FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest, TrashedItem,
     WebOpenableFileSystem, WritableFileSystem,
 };
+use crate::domain::fs_boundary_path::join_child;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils::{
     self, GraphItem, GraphMonitorResponse, GraphResponse,
 };
-use crate::infrastructure::transfer_utils::{
-    build_target_path, check_cancellation, notify_progress,
-};
+use crate::infrastructure::transfer_utils::{check_cancellation, notify_progress};
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::collections::HashMap;
 use std::future::Future;
@@ -961,7 +960,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     .to_string_lossy()
                     .to_string();
 
-                let target_path = build_target_path(dest, &item_name);
+                let target_path = join_child(dest, &item_name);
 
                 // block_on_async のネストを避けるため exists_async を直接 await する。
                 if self.exists_async(&target_path).await.unwrap_or(false) {
@@ -1013,7 +1012,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     .to_string_lossy()
                     .to_string();
 
-                let target_path = build_target_path(dest, &item_name);
+                let target_path = join_child(dest, &item_name);
 
                 if self.exists_async(&target_path).await.unwrap_or(false) {
                     match conflict.resolve(&item_name) {

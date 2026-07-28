@@ -12,7 +12,7 @@ use crate::presentation::windows::window_state::layout_controller::LayoutControl
 use crate::presentation::windows::window_state::state::{PendingPasteMove, WindowState};
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
-    CreateKind, JobHistoryContext, OperationRecord, UndoController,
+    CreateKind, JobHistoryContext, OperationRecord, PendingCreateFile, UndoController,
 };
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use std::path::PathBuf;
@@ -281,33 +281,34 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
+    /// カレントフォルダーへ空ファイル（`New File`）を作る（`N` / `IDM_FILE_NEW`）。
+    ///
+    /// **一意名の解決はここで行わない**（#1079）。判定は `exists` / `resolve_existing` の
+    /// 呼び出しで、クラウド FS では `block_on_async` の同期 HTTP になる。SharePoint は
+    /// site/drive 解決込みで 1 回の判定が複数往復し、同名が増えるほどループするため、UI
+    /// スレッドで回すとジョブ投入前に数百 ms〜数秒固まっていた。解決はジョブ（ワーカー
+    /// スレッド）へ委ね、ここは基底名を渡して投入するだけにする。
+    ///
+    /// #541 の「Undo が生成物を特定できる」は、`ForwardCreateFile` 文脈を登録しておき、
+    /// 完了通知が運ぶ**実際に作られたパス**でレコードを確定することで満たす（copy/move #560・
+    /// delete #563・一括リネーム #935 と同じ形）。
     pub fn handle_create_file(state: &mut WindowState, active_idx: usize) {
+        use crate::application::unique_name::NEW_FILE_BASE_NAME;
+
         let pane = &state.ui.pane_manager.panes[active_idx];
         // FS 境界のパスを渡す（接続型で正規 URL になるのを避ける。`handle_create_dir` 参照）。
         let current_path = pane.get_current_path().fs_boundary_path();
         let active_fs = pane.get_current_fs();
-        // 一意名を投入前に解決し、生成パスを確定させる（Undo が生成物を特定できるようにする。#541）。
-        // フラットID系クラウド(Box/GD)は `exists` が既存同名を検知できず 409 になるため、能力に応じて
-        // `resolve_existing` を使い分ける `name_exists` で判定する（#774）。
-        let name = {
-            let fs = active_fs.clone();
-            let parent = current_path.clone();
-            FileOperationLogic::resolve_new_file_name(move |n| {
-                FileOperationLogic::name_exists(fs.as_ref(), &parent, n)
-            })
-        };
-        let created = current_path.join(&name);
-        let record = OperationRecord::Create {
+        let pending = PendingCreateFile {
             fs: active_fs.clone(),
-            created,
-            name: name.clone(),
-            kind: CreateKind::File {
-                parent: current_path.clone(),
-            },
+            parent: current_path.clone(),
+            base_name: NEW_FILE_BASE_NAME.to_string(),
         };
-        Self::with_job_manager_recorded(state, Some(record), |fs| {
-            fs.request_create_file(current_path, name, active_fs)
-        });
+        Self::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardCreateFile(pending)),
+            |fs| fs.request_create_file(current_path, NEW_FILE_BASE_NAME.to_string(), active_fs),
+        );
     }
 
     /// シェルの「新規作成」テンプレートからカレントフォルダーへファイルを作る（#884）。
@@ -340,12 +341,14 @@ impl FileOperationController {
         let active_fs = pane.get_current_fs();
         let current_path = pane.get_current_path().fs_boundary_path();
         // 一意名を投入前に確定させる（生成パスを決定的にして Undo が対象を特定できるようにする。
-        // #541 の `handle_create_file` と同じ規約）。
+        // #541）。テンプレート作成は直前の `local_physical_dest_ok` でローカル実体フォルダーに
+        // 限定済みで、`exists` はローカルの syscall のため UI スレッドで解決してよい
+        // （クラウドで同期 HTTP になる新規ファイル作成はジョブ側へ移した。#1079）。
         let name = {
             let fs = active_fs.clone();
             let parent = current_path.clone();
             Self::unique_template_name(&template, move |n| {
-                FileOperationLogic::name_exists(fs.as_ref(), &parent, n)
+                crate::application::unique_name::name_exists(fs.as_ref(), &parent, n)
             })
         };
         let created = current_path.join(&name);
@@ -2718,6 +2721,33 @@ mod tests {
             }
             _ => panic!("FromTemplate で記録すること（Redo が空ファイルになる）"),
         }
+    }
+
+    /// 新規ファイル作成の投入では UI スレッドから FS を一切叩かないこと（#1079）。
+    ///
+    /// 旧実装は一意名の解決のため `resolve_existing` / `exists` をここで回しており、クラウド FS
+    /// では同期 HTTP になって UI が数秒固まっていた。解決はジョブ側の責務になったので、投入経路に
+    /// FS 呼び出しが 1 つでも現れたら退行。テスト用 `WindowState` は `job_manager` を持たないため、
+    /// ここで観測できる呼び出しは**すべて UI スレッド上のもの**（ジョブは走らない）。
+    #[test]
+    fn create_file_does_not_touch_filesystem_on_ui_thread() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+
+        // 同名が既にある状況（旧実装なら採番のため exists を複数回叩く）。
+        let fs = std::sync::Arc::new(MockFileSystem::new(vec![
+            "C:\\New File",
+            "C:\\New File (2)",
+        ]));
+        let mut state = create_test_state_with_fs(fs.clone());
+
+        FileOperationController::handle_create_file(&mut state, 0);
+
+        assert!(
+            fs.get_calls().is_empty(),
+            "投入経路で FS を叩いてはいけない（クラウドでは同期 HTTP になる）: {:?}",
+            fs.get_calls()
+        );
     }
 
     /// 新規作成物が一覧に現れたら、その行を選んでその場編集を始める（#884）。

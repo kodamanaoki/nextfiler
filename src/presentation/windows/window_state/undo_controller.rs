@@ -205,6 +205,54 @@ pub struct PendingDelete {
     pub names: Vec<String>,
 }
 
+/// 新規ファイル作成の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作られたパス）と
+/// 突き合わせて `Create` レコードを確定するための文脈（#1079）。
+///
+/// 一意名の解決がワーカースレッドへ移ったため、投入時点では生成パスも名前も分からない。
+/// #541 の要件「Undo が生成物を特定できる」は、**FS が返した実パス**を完了時に受け取ることで
+/// 満たす（合成した `dir.join(name)` より正確で、id 系クラウドでも有効なパスになる）。
+pub struct PendingCreateFile {
+    pub fs: Arc<dyn FileSystem>,
+    /// 生成先ディレクトリ（FS 境界形）。Redo の再作成に使う。
+    pub parent: PathBuf,
+    /// 投入時に渡した基底名（`New File`）。実パスから表示名を導けないとき（id 系クラウド）の
+    /// フォールバックに使う。
+    pub base_name: String,
+}
+
+/// `PendingCreateFile` と完了時の `TransferUndoInfo` から `Create` レコードを確定する（#1079）。
+///
+/// `undo_info.items` はジョブが載せた `(親ディレクトリ, 生成物の実パス)` の 1 対。実績が
+/// 取れなければ（ジョブが古い実装／通知が欠けた等）生成物を特定できないので、`Opaque` として
+/// 記録するにとどめる——**記録自体は落とさない**。落とすと履歴に穴が空き、次の `Z` が 1 つ前の
+/// 操作を取り消してしまう（厳密逆順の破れ）。
+///
+/// `name` は Redo（`request_create_file`）でしか読まれず、Redo は `is_undoable()` を通った
+/// ローカル FS でしか起きない。そこでは実パスの `file_name()` が正確なので、それを第一候補に
+/// し、取れないときだけ基底名へ落とす。WindowState を介さない純粋ロジック。
+fn build_create_file_record(
+    pc: PendingCreateFile,
+    undo_info: Option<TransferUndoInfo>,
+) -> OperationRecord {
+    let Some(created) = undo_info.and_then(|i| i.items.into_iter().next().map(|(_, dest)| dest))
+    else {
+        return OperationRecord::Opaque {
+            op_type: crate::application::job_manager::file_op::CREATE_FILE,
+        };
+    };
+    let name = created
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(pc.base_name);
+    OperationRecord::Create {
+        fs: pc.fs,
+        created,
+        name,
+        kind: CreateKind::File { parent: pc.parent },
+    }
+}
+
 /// 一括リネーム投入時に保持し、完了通知の `TransferUndoInfo`（実際に改名できた対）と
 /// 突き合わせて `BatchRename` レコードを確定するための文脈（#935）。
 ///
@@ -315,8 +363,15 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
 ///
 /// Delete の Redo（再削除）はごみ箱内に**新しい `$R` パス**を作るため、元レコードの古い
 /// `trash_paths` のままだと次の Undo が存在しないパスを復元しようとして失敗する。再削除で捕捉した
-/// ごみ箱内パスから `trash_paths` を作り直す。Delete 以外は宛先が変わらない（または Redo が
-/// ロッシーな既存制約のまま）ため、そのまま返す。WindowState を介さない純粋ロジック。
+/// ごみ箱内パスから `trash_paths` を作り直す。
+///
+/// 新規ファイル作成の Redo（再作成）も同じ理由で作り直す（#1079）。一意名の解決がジョブ側へ
+/// 移ったため、Undo と Redo の間にユーザーが同名ファイルを作っていると、再作成で生まれるのは
+/// `New File` ではなく `New File (2)` になる。古い `created` のままだと次の Undo が**ユーザーの
+/// ファイルの方**をごみ箱へ送ってしまう。
+///
+/// それ以外（Dir / テンプレート / Duplicate / copy / move …）は宛先が変わらない、あるいは
+/// そもそも実績を載せないため、そのまま返す。WindowState を介さない純粋ロジック。
 fn rebuild_redo_record(
     record: OperationRecord,
     undo_info: Option<TransferUndoInfo>,
@@ -325,6 +380,31 @@ fn rebuild_redo_record(
         OperationRecord::Delete {
             fs, paths, names, ..
         } => build_delete_record(PendingDelete { fs, paths, names }, undo_info),
+        OperationRecord::Create {
+            fs,
+            created,
+            name,
+            kind: CreateKind::File { parent },
+        } => {
+            // 実績が無ければ（通知を載せない経路）元のレコードを保つ。作り直しに失敗して
+            // `Opaque` へ落とすと、まだ生きている Undo 対象を履歴から取り落としてしまう。
+            if undo_info.is_none() {
+                return OperationRecord::Create {
+                    fs,
+                    created,
+                    name,
+                    kind: CreateKind::File { parent },
+                };
+            }
+            build_create_file_record(
+                PendingCreateFile {
+                    fs,
+                    parent,
+                    base_name: name,
+                },
+                undo_info,
+            )
+        }
         other => other,
     }
 }
@@ -601,6 +681,9 @@ pub enum JobHistoryContext {
     /// delete の前向き操作（#563）。成功時に完了通知のごみ箱内パス（`TransferUndoInfo`）と
     /// 突き合わせて可逆/非可逆の Delete を確定し `undo_stack` へ push、`redo_stack` をクリアする。
     ForwardDelete(PendingDelete),
+    /// 新規ファイル作成の前向き操作（#1079）。成功時に完了通知の生成パス（`TransferUndoInfo`）と
+    /// 突き合わせて `Create` を確定し `undo_stack` へ push、`redo_stack` をクリアする。
+    ForwardCreateFile(PendingCreateFile),
     /// 一括リネームの前向き操作（#935）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
     /// 突き合わせ、実際に改名できた分だけの `BatchRename` を `undo_stack` へ push する。
     /// 途中キャンセル・部分失敗でも成功分を 1 バッチとして取り消せるようにするため。
@@ -676,6 +759,14 @@ impl UndoState {
                     // ごみ箱内パスを全件捕捉できたなら可逆な Delete、できなければ非可逆な Delete
                     // （`trash_paths` 空）を積む（厳密逆順を維持）。
                     self.undo_stack.push(build_delete_record(pd, undo_info));
+                    self.redo_stack.clear();
+                }
+            }
+            JobHistoryContext::ForwardCreateFile(pc) => {
+                if success {
+                    // 実際に作られたパスから Create を確定して積む（実績が無ければ Opaque）。
+                    self.undo_stack
+                        .push(build_create_file_record(pc, undo_info));
                     self.redo_stack.clear();
                 }
             }
@@ -2507,5 +2598,183 @@ mod tests {
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
         assert!(s.redo_stack.is_empty(), "実変更があったので redo は無効化");
+    }
+
+    // ─── #1079 新規ファイル作成（完了時にレコード確定） ──────────────────────
+
+    fn pending_create(fs: Arc<dyn FileSystem>) -> PendingCreateFile {
+        PendingCreateFile {
+            fs,
+            parent: PathBuf::from("C:\\dir"),
+            base_name: "New File".to_string(),
+        }
+    }
+
+    /// ジョブが載せた `(親ディレクトリ, 生成物の実パス)` の実績。
+    fn created_info(created: &str) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+        }
+    }
+
+    /// 一意名の解決がワーカースレッドへ移っても、Undo は生成物を特定できること（#541 の要件）。
+    /// 特定するのは合成パスではなく **FS が返した実パス**。
+    #[test]
+    fn create_file_record_uses_path_reported_by_job() {
+        let rec = build_create_file_record(
+            pending_create(local_fs()),
+            Some(created_info("C:\\dir\\New File (2)")),
+        );
+        match &rec {
+            OperationRecord::Create {
+                created,
+                name,
+                kind,
+                ..
+            } => {
+                assert_eq!(created, &PathBuf::from("C:\\dir\\New File (2)"));
+                assert_eq!(name, "New File (2)", "Redo 用の名前は実パス由来");
+                assert!(
+                    matches!(kind, CreateKind::File { parent } if parent == &PathBuf::from("C:\\dir"))
+                );
+            }
+            _ => panic!("Create が返るべき"),
+        }
+        assert!(rec.is_undoable(), "ローカル FS の生成は取り消せるべき");
+    }
+
+    /// id 系クラウド（Box/GD）では実パスが id になる。`dir.join(name)` で合成していた旧実装は
+    /// `box://0\New File` という無効パスを記録していた（#774 / #1079）。
+    #[test]
+    fn create_file_record_keeps_id_based_path_intact() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = build_create_file_record(
+            PendingCreateFile {
+                fs,
+                parent: PathBuf::from("box://0"),
+                base_name: "New File".to_string(),
+            },
+            Some(TransferUndoInfo {
+                items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],
+                clean: true,
+                overwrote: false,
+                move_source_retained: false,
+            }),
+        );
+        match &rec {
+            OperationRecord::Create { created, .. } => {
+                assert_eq!(created, &PathBuf::from("box://12345"));
+            }
+            _ => panic!("Create が返るべき"),
+        }
+    }
+
+    /// 実績が取れなければ生成物を特定できないので `Opaque` にとどめる。**記録は落とさない**
+    /// ——落とすと履歴に穴が空き、次の `Z` が 1 つ前の操作を取り消す。
+    #[test]
+    fn create_file_without_outcome_records_opaque() {
+        let rec = build_create_file_record(pending_create(local_fs()), None);
+        assert!(matches!(
+            rec,
+            OperationRecord::Opaque {
+                op_type: crate::application::job_manager::file_op::CREATE_FILE
+            }
+        ));
+        assert!(!rec.is_undoable());
+    }
+
+    #[test]
+    fn create_file_success_pushes_record_and_clears_redo() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque());
+        let id = JobId::from_raw(1079);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardCreateFile(pending_create(local_fs())),
+        );
+
+        assert!(s.apply_completion(id, true, Some(created_info("C:\\dir\\New File"))));
+
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(s.undo_stack[0].is_undoable());
+        assert!(s.redo_stack.is_empty(), "前向き操作で redo 系列は無効化");
+    }
+
+    /// Redo（再作成）で別名になったら、レコードの `created` も追随すること（#1079）。
+    ///
+    /// Undo と Redo の間にユーザーが同名ファイルを作っていると、一意名の解決はジョブ側なので
+    /// 生まれるのは `New File (2)`。追随しないと次の `Z` が**ユーザーのファイルの方**を
+    /// ごみ箱へ送る。
+    #[test]
+    fn create_file_redo_follows_the_newly_resolved_name() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1081);
+        let record = OperationRecord::Create {
+            fs: local_fs(),
+            created: PathBuf::from("C:\\dir\\New File"),
+            name: "New File".to_string(),
+            kind: CreateKind::File {
+                parent: PathBuf::from("C:\\dir"),
+            },
+        };
+        s.pending.insert(id, JobHistoryContext::Redo(record));
+
+        // 再作成では既存の "New File" を避けて "New File (2)" が生まれた。
+        s.apply_completion(id, true, Some(created_info("C:\\dir\\New File (2)")));
+
+        match &s.undo_stack[0] {
+            OperationRecord::Create { created, name, .. } => {
+                assert_eq!(created, &PathBuf::from("C:\\dir\\New File (2)"));
+                assert_eq!(name, "New File (2)");
+            }
+            _ => panic!("Create が返るべき"),
+        }
+    }
+
+    /// 実績を載せない完了で Redo レコードを取り落とさないこと。`Opaque` へ落とすと、まだ
+    /// 生きている Undo 対象が履歴から消える。
+    #[test]
+    fn create_file_redo_without_outcome_keeps_original_record() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1082);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Redo(OperationRecord::Create {
+                fs: local_fs(),
+                created: PathBuf::from("C:\\dir\\New File"),
+                name: "New File".to_string(),
+                kind: CreateKind::File {
+                    parent: PathBuf::from("C:\\dir"),
+                },
+            }),
+        );
+
+        s.apply_completion(id, true, None);
+
+        match &s.undo_stack[0] {
+            OperationRecord::Create { created, .. } => {
+                assert_eq!(created, &PathBuf::from("C:\\dir\\New File"));
+            }
+            _ => panic!("元の Create が保たれるべき"),
+        }
+    }
+
+    /// 作成に失敗したら生成物は無いので何も積まない（`Z` が存在しないパスを消しにいかない）。
+    #[test]
+    fn create_file_failure_records_nothing() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1080);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardCreateFile(pending_create(local_fs())),
+        );
+
+        assert!(s.apply_completion(id, false, None));
+
+        assert!(s.undo_stack.is_empty());
+        assert!(s.redo_stack.is_empty());
     }
 }
