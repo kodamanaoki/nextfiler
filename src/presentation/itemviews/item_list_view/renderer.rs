@@ -743,11 +743,10 @@ fn draw_grid_cell(
             base_text
         };
         SetTextColor(hdc, label_color);
-        let mut buf: Vec<u16> = roles.name.encode_utf16().collect();
         let mut r = label_rect;
-        DrawTextW(
+        crate::presentation::text_draw::draw_text(
             hdc,
-            &mut buf,
+            &roles.name,
             &mut r,
             DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
@@ -1183,15 +1182,14 @@ fn draw_text(
     mut rect: RECT,
     right_aligned: bool,
 ) {
-    if text.is_empty() || rect.right <= rect.left {
+    if rect.right <= rect.left {
         return;
     }
     let align = if right_aligned { DT_RIGHT } else { DT_LEFT };
-    let mut buf: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        DrawTextW(
+        crate::presentation::text_draw::draw_text(
             hdc,
-            &mut buf,
+            text,
             &mut rect,
             align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
         );

@@ -19,10 +19,10 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE,
-    FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetStretchBltMode,
-    SetTextColor, TRANSPARENT,
+    DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, EndPaint, FF_DONTCARE, FF_MODERN,
+    FIXED_PITCH, FW_NORMAL, FillRect, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    OUT_TT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -575,13 +575,9 @@ unsafe fn draw_text_body(hdc: HDC, area: &RECT, body: &str, font: Option<HFONT>)
         let old = font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
         SetTextColor(hdc, TEXT_COLOR);
         let mut rc = *area;
-        let mut wide: Vec<u16> = body.encode_utf16().collect();
-        if wide.is_empty() {
-            wide.push(0);
-        }
-        DrawTextW(
+        crate::presentation::text_draw::draw_text(
             hdc,
-            &mut wide,
+            body,
             &mut rc,
             DT_LEFT | DT_TOP | DT_NOPREFIX | DT_EXPANDTABS | DT_WORDBREAK,
         );
@@ -671,13 +667,9 @@ unsafe fn draw_centered(hdc: HDC, area: &RECT, text: &str, color: COLORREF, font
         let old = font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
         SetTextColor(hdc, color);
         let mut rc = *area;
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        if wide.is_empty() {
-            wide.push(0);
-        }
-        DrawTextW(
+        crate::presentation::text_draw::draw_text(
             hdc,
-            &mut wide,
+            text,
             &mut rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
@@ -745,13 +737,9 @@ unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF)
     unsafe {
         SetTextColor(hdc, color);
         let mut rc = *area;
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        if wide.is_empty() {
-            wide.push(0);
-        }
-        DrawTextW(
+        crate::presentation::text_draw::draw_text(
             hdc,
-            &mut wide,
+            text,
             &mut rc,
             DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );

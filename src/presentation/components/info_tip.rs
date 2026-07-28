@@ -16,10 +16,9 @@ use std::sync::Once;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BACKGROUND_MODE, BeginPaint, CreateSolidBrush, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect,
-    FrameRect, GetDC, GetMonitorInfoW, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-    UpdateWindow,
+    DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, EndPaint, FillRect, FrameRect, GetDC,
+    GetMonitorInfoW, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -371,7 +370,6 @@ unsafe fn measure_text(hdc: HDC, text: &str, max_w: i32, wrap: bool) -> (i32, i3
     if text.is_empty() {
         return (0, 0);
     }
-    let mut buf: Vec<u16> = text.encode_utf16().collect();
     let mut rc = RECT {
         left: 0,
         top: 0,
@@ -384,7 +382,7 @@ unsafe fn measure_text(hdc: HDC, text: &str, max_w: i32, wrap: bool) -> (i32, i3
         DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX
     };
     unsafe {
-        DrawTextW(hdc, &mut buf, &mut rc, format);
+        crate::presentation::text_draw::draw_text(hdc, text, &mut rc, format);
     }
     ((rc.right - rc.left).min(max_w), rc.bottom - rc.top)
 }
@@ -581,13 +579,9 @@ fn draw_text(
     rect: RECT,
     format: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) {
-    if text.is_empty() {
-        return;
-    }
-    let mut buf: Vec<u16> = text.encode_utf16().collect();
     let mut rc = rect;
     unsafe {
-        DrawTextW(hdc, &mut buf, &mut rc, format);
+        crate::presentation::text_draw::draw_text(hdc, text, &mut rc, format);
     }
 }
 
