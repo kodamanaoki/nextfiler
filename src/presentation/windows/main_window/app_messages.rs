@@ -936,8 +936,8 @@ pub unsafe fn handle(
     ///
     /// 受け取るパスはローカルの物理パスとは限らず、`https://…` / `gdrive://` / `sftp://` などの
     /// スキーム付き文字列も同じ口から入る。`VirtualPath` への変換は
-    /// [`single_instance::virtual_path_from_arg`] に集約してあり（#1078）、ここで
-    /// `VirtualPath::from_physical` を直接呼んではいけない。
+    /// [`crate::infrastructure::single_instance::virtual_path_from_arg`] に集約してあり
+    /// （#1078）、ここで `VirtualPath::from_physical` を直接呼んではいけない。
     ///
     /// # Safety
     /// Win32 のウィンドウ操作（新規タブ生成・前面化）を行うため unsafe。

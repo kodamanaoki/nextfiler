@@ -151,6 +151,8 @@ pub fn virtual_path_from_arg(path: &Path) -> VirtualPath {
 ///   [`Path::parent`] に通すと `https:` へ壊れるため、こちらを `Path` で扱ってはいけない。
 ///   疑似ルートを同じ経路に流せないのも同じ理由で、`sharepoint-root://` が親 `cloud://` +
 ///   選択名 `sharepoint-root:` に化ける（上の `Physical` 分岐が受け止める）。
+/// - [`VirtualPath::Search`] だけは例外で、常にそのまま開く。検索結果は「場所」であって
+///   選択対象の項目ではなく、`file_name()` が返すのは検索条件の文字列だから。
 pub fn show_items_target(path: &Path) -> (VirtualPath, Option<String>) {
     match virtual_path_from_arg(path) {
         VirtualPath::Physical(physical) => {
@@ -170,6 +172,10 @@ pub fn show_items_target(path: &Path) -> (VirtualPath, Option<String>) {
                 None => (VirtualPath::from_physical(physical), None),
             }
         }
+        // 検索結果は「項目」ではなく「場所」。`parent()` は検索元フォルダー、`file_name()` は
+        // 検索条件の文字列（`SearchQuery::to_omnibar_text`）なので、下の枝へ流すと検索元を
+        // 開いて検索語という名前の項目を選択しようとしてしまう。
+        search @ VirtualPath::Search { .. } => (search, None),
         // スキーム付き。親と名前の両方が取れたときだけ「親を開いて選択」する。
         other => match (other.parent(), other.file_name()) {
             (Some(parent), Some(name)) => (parent, Some(name)),
@@ -345,6 +351,18 @@ mod tests {
             VirtualPath::SharePoint {
                 url: url.to_string()
             }
+        );
+        assert_eq!(name, None);
+    }
+
+    /// `search://` は「場所」なので、親（検索元フォルダー）へ降ろさずそのまま開く。`file_name()`
+    /// が返すのは検索条件の文字列なので、選択名として使うと検索語という名前の項目を探しに行く。
+    #[test]
+    fn show_items_target_search_opens_itself() {
+        let (open, name) = show_items_target(Path::new("search://file:///C:/dir?q=foo"));
+        assert!(
+            matches!(open, VirtualPath::Search { .. }),
+            "検索結果は自分自身を開く: {open:?}"
         );
         assert_eq!(name, None);
     }
