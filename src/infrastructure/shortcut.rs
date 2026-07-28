@@ -106,8 +106,12 @@ impl ShortcutResolver for NativeShortcutResolver {
             }
         };
         match kind {
+            // リモートでは一般 Web URL も結果として持ち帰る（`.url` 自体をシェルへ渡せないので
+            // `Unresolved` に落とすとリンク先ではなく `.url` 項目その物が開いてしまう）。
             LinkKind::Internet => {
-                crate::infrastructure::internet_shortcut::resolve_internet_shortcut(&temp_path)
+                crate::infrastructure::internet_shortcut::resolve_remote_internet_shortcut(
+                    &temp_path,
+                )
             }
             // 参照先がファイルでも一時コピーの `.lnk` は実行できない（`ShellExecuteW` は非同期に
             // 戻るため、直後に消える一時ディレクトリとレースする）。解決後のパスを返して
@@ -117,17 +121,44 @@ impl ShortcutResolver for NativeShortcutResolver {
     }
 }
 
-/// リモート実体を一時ファイルへ落とすときに読む最大バイト数。
+/// リモート実体を一時ファイルへ落とすときに扱う最大バイト数。
 ///
 /// 実物の `.lnk` は数 KB、`.url` は数百バイト。上限を設けるのは、拡張子だけ `.lnk` の巨大
-/// ファイルを掴まされたときにクラウドから丸ごとダウンロードしないため。ストリームは
-/// `take(上限 + 1)` で読むので、超過分は**そもそも転送されない**（`open_read()` の実装は
-/// クラウド／アーカイブとも途中 drop でダウンロードを打ち切れる）。
+/// ファイルを掴まされたときにクラウドから丸ごと引かない／アーカイブから丸ごと展開しないため。
 const MAX_REMOTE_LINK_BYTES: u64 = 1024 * 1024;
 
 /// リンクファイルの実体を [`MAX_REMOTE_LINK_BYTES`] まで読む。読めない／上限超過なら `None`
 /// （＝呼び出し側は `Unresolved` として従来経路へ落とす）。
+///
+/// 上限は **`open_read()` を呼ぶ前に `get_item()` のサイズで**効かせる。読み側の
+/// `take(上限 + 1)` だけでは足りないのは、`open_read()` がストリームを返すとは限らないため:
+/// [`ArchiveFileSystem::open_read`](crate::infrastructure::archive_filesystem) は
+/// `read_entry()` でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すので、戻ってきた
+/// 時点で高圧縮率のエントリが丸ごとメモリに載っている。
+///
+/// `take()` の方も残す。サイズを 0 や不正確な値で返す FS があっても、ストリーミング経路では
+/// 超過分が転送されない（途中 drop でダウンロードを打ち切れる）ようにするため。
+///
+/// `get_item()` が失敗する（未ログイン・項目が無い・API エラー）ときは読みに行かず `None`。
 fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
+    match fs.get_item(link_path) {
+        Ok(item) if item.size > MAX_REMOTE_LINK_BYTES => {
+            log::debug!(
+                "remote link file {} is {} bytes (> {MAX_REMOTE_LINK_BYTES}); falling back",
+                link_path.display(),
+                item.size
+            );
+            return None;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log::debug!(
+                "failed to stat remote link file {}: {error}",
+                link_path.display()
+            );
+            return None;
+        }
+    }
     let reader = match fs.open_read(link_path) {
         Ok(reader) => reader,
         Err(error) => {
@@ -463,12 +494,15 @@ mod tests {
         });
     }
 
-    /// 上限を超えるファイルはダウンロードせず `Unresolved`（＝従来経路）へ落とす（#1062）。
-    /// 拡張子だけ `.lnk` の巨大ファイルをクラウドから丸ごと引かないため。
+    /// 上限を超えるファイルは `Unresolved`（＝従来経路）へ落とす（#1062）。
+    ///
+    /// 判定は **`open_read()` を呼ぶ前**に行う。アーカイブの `open_read()` はエントリ全体を
+    /// メモリへ展開してから `Cursor` を返すため、読み側の `take()` では手遅れで、高圧縮率の
+    /// 巨大エントリを「開く」だけで大量のメモリを掴まされる。
     #[test]
-    fn falls_back_without_downloading_oversized_link_file() {
+    fn falls_back_without_opening_oversized_link_file() {
         with_com(|| {
-            let remote = "https://contoso.sharepoint.com/sites/T/Docs/huge.lnk";
+            let remote = "archive://links.zip/huge.lnk";
             let fs = remote_fs_serving(remote, vec![0u8; (MAX_REMOTE_LINK_BYTES + 1) as usize]);
 
             assert_eq!(
@@ -479,6 +513,87 @@ mod tests {
                 ),
                 ShortcutTarget::Unresolved,
                 "上限超過は従来経路へ落とすべき"
+            );
+            assert!(
+                !fs.get_calls().iter().any(|c| matches!(
+                    c,
+                    crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
+                )),
+                "上限超過なら open_read() を呼ぶ前に諦めるべき: {:?}",
+                fs.get_calls()
+            );
+        });
+    }
+
+    /// サイズを引けない（未ログイン・項目が無い・API エラー）ときも読みに行かない（#1062）。
+    #[test]
+    fn falls_back_without_opening_when_size_is_unknown() {
+        with_com(|| {
+            let remote = "https://contoso.sharepoint.com/sites/T/Docs/x.lnk";
+            let fs = Arc::new(MockFileSystem::new(vec![remote]));
+            fs.set_should_fail(true);
+
+            assert_eq!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Shell
+                ),
+                ShortcutTarget::Unresolved
+            );
+            assert!(
+                !fs.get_calls().iter().any(|c| matches!(
+                    c,
+                    crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
+                )),
+                "サイズを確かめられないなら読みに行かないべき: {:?}",
+                fs.get_calls()
+            );
+        });
+    }
+
+    /// リモート `.url` が一般 Web URL を指していたら、その URL を持ち帰る（#1062）。
+    ///
+    /// `Unresolved` に落とすと従来経路が開くのは `.url` 項目その物（クラウドならその
+    /// `browser_url()`、アーカイブなら「開く先が無い」）で、リンク先へ到達できない。
+    #[test]
+    fn resolves_remote_internet_shortcut_to_web_url() {
+        with_com(|| {
+            let remote = "archive://links.zip/site.url";
+            let fs = remote_fs_serving(
+                remote,
+                b"[InternetShortcut]\r\nURL=https://example.com/docs\r\n".to_vec(),
+            );
+
+            assert_eq!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Internet
+                ),
+                ShortcutTarget::WebUrl("https://example.com/docs".to_string())
+            );
+        });
+    }
+
+    /// Web リンクでないスキームは持ち帰らない（従来経路へ）。解析結果をこちらから
+    /// `ShellExecuteW` へ渡すのは `http` / `https` に限る。
+    #[test]
+    fn falls_back_for_non_web_scheme_in_remote_internet_shortcut() {
+        with_com(|| {
+            let remote = "archive://links.zip/evil.url";
+            let fs = remote_fs_serving(
+                remote,
+                b"[InternetShortcut]\r\nURL=file:///C:/Windows/System32\r\n".to_vec(),
+            );
+
+            assert_eq!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Internet
+                ),
+                ShortcutTarget::Unresolved
             );
         });
     }

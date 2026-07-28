@@ -8,7 +8,9 @@
 //! 読み取りは応答しないネットワーク共有でブロックしうるため、`.lnk` と同じく背景ジョブから
 //! 呼ぶこと（`ShortcutResolveJob`）。
 
-use crate::domain::internet_shortcut::{cloud_location_for_url, parse_internet_shortcut};
+use crate::domain::internet_shortcut::{
+    cloud_location_for_url, is_browser_openable_url, parse_internet_shortcut,
+};
 use crate::domain::shortcut::ShortcutTarget;
 use std::path::Path;
 
@@ -40,6 +42,33 @@ pub fn resolve_internet_shortcut(url_path: &Path) -> ShortcutTarget {
         .as_deref()
         .and_then(cloud_location_for_url)
         .map_or(ShortcutTarget::Unresolved, ShortcutTarget::Location)
+}
+
+/// リモート FS 上の `.url`（一時ファイルへ落としたもの）のリンク先を解決する（#1062）。
+///
+/// ローカル版との違いは**一般 Web URL の扱い**だけ。ローカルでは `Unresolved` を返して `.url`
+/// 自体をシェルへ委ねれば埋め込み URL がブラウザで開くが、リモートでは `.url` 自体をシェルへ
+/// 渡せないため、同じことをすると従来経路が開くのは**リンクファイルその物**（クラウドなら
+/// その `browser_url()`、アーカイブなら「開く先が無い」トースト）になり、リンク先へ到達
+/// できない。そこで解析した URL を [`ShortcutTarget::WebUrl`] として呼び出し側まで運ぶ。
+///
+/// ブラウザへ直接渡すのは `http` / `https` に限る（[`is_browser_openable_url`]）。それ以外は
+/// [`ShortcutTarget::Unresolved`] で従来経路へ落とす。
+pub fn resolve_remote_internet_shortcut(url_path: &Path) -> ShortcutTarget {
+    let Some(content) = read_shortcut_text(url_path) else {
+        return ShortcutTarget::Unresolved;
+    };
+    let Some(url) = parse_internet_shortcut(&content) else {
+        return ShortcutTarget::Unresolved;
+    };
+    if let Some(location) = cloud_location_for_url(&url) {
+        return ShortcutTarget::Location(location);
+    }
+    if is_browser_openable_url(&url) {
+        return ShortcutTarget::WebUrl(url);
+    }
+    log::debug!("remote `.url` target is not browser-openable: {url}");
+    ShortcutTarget::Unresolved
 }
 
 /// `.url` をテキストとして読む。読めない／大きすぎる場合は `None`。

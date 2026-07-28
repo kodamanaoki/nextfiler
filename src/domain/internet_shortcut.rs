@@ -86,6 +86,16 @@ pub fn cloud_location_for_url(url: &str) -> Option<VirtualPath> {
     (!is_definitely_file(target_url)).then_some(vpath)
 }
 
+/// 解析した URL を**そのままブラウザへ渡してよい**か（#1062）。
+///
+/// ローカルの `.url` はシェルに丸投げするのでスキームの選別も OS 任せでよいが、リモート上の
+/// `.url` は `.url` 自体をシェルへ渡せず、こちらが解析した URL を直接 `ShellExecuteW` に
+/// 渡すことになる。`.url` の中身は他人が作ったファイルから来るため、通常の Web リンク
+/// （`http` / `https`）に限る。それ以外は呼び出し側が `Unresolved`（＝従来経路）へ落とす。
+pub fn is_browser_openable_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+}
+
 /// URL の**実ホスト**が対応クラウドのものか（`contains()` ではなく `Url::host_str()` で照合）。
 ///
 /// `https` 以外は無条件に対象外。3 サービスとも https のみを扱い、`VirtualPath` 側の判定も
@@ -376,6 +386,20 @@ mod tests {
             cloud_location_for_url("https://1drv.ms/w/c/1a2b3c/AbCdEf"),
             None
         );
+    }
+
+    /// リモート `.url` から直接ブラウザへ渡してよいのは通常の Web リンクだけ（#1062）。
+    #[test]
+    fn accepts_only_http_urls_for_direct_browser_open() {
+        assert!(is_browser_openable_url("https://example.com/docs"));
+        assert!(is_browser_openable_url("http://intranet/share"));
+        // シェルを介さず ShellExecuteW へ渡すので、他スキームは通さない。
+        assert!(!is_browser_openable_url("file:///C:/Windows/System32"));
+        assert!(!is_browser_openable_url("javascript:alert(1)"));
+        assert!(!is_browser_openable_url(
+            "ms-excel:ofe|u|https://example.com/a.xlsx"
+        ));
+        assert!(!is_browser_openable_url("not a url at all"));
     }
 
     /// ブラウザのアドレスバーから取った `?id=` 付きポータル URL は、正規のパスへ解決した

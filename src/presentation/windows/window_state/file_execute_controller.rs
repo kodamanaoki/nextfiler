@@ -291,6 +291,9 @@ impl FileExecuteController {
             // リモート FS 上の `.lnk` のファイル参照先（#1062）。リンク項目自体はシェルへ
             // 渡せないので、解決済みのローカルパスを実行する。
             ShortcutTarget::LocalFile(target) => LinkOpen::ExecuteLocal(target),
+            // リモート FS 上の `.url` の一般 Web URL（#1062）。ローカルなら `.url` をシェルへ
+            // 渡せば済むが、リモートでは解析済みの URL を直接ブラウザへ渡すしかない。
+            ShortcutTarget::WebUrl(uri) => LinkOpen::OpenUri(uri),
             ShortcutTarget::Broken(shown) => {
                 LinkOpen::Report(AppError::ShortcutTargetNotFound(shown))
             }
@@ -1036,6 +1039,12 @@ mod tests {
                 ShortcutTarget::LocalFile(PathBuf::from("C:\\link_target\\app.exe")),
                 true,
                 LinkOpenKind::ExecuteLocal,
+            ),
+            (
+                "リモート上の `.url` の一般 Web URL はそのままブラウザへ（#1062）",
+                ShortcutTarget::WebUrl("https://example.com/docs".to_string()),
+                false,
+                LinkOpenKind::OpenUri,
             ),
             (
                 "判定できないリンクは従来経路",
