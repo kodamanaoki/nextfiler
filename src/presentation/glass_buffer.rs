@@ -17,8 +17,8 @@
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DeleteDC, DeleteObject, DrawTextW, HBITMAP, HDC, HGDIOBJ,
-    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     CloseThemeData, DTT_COMPOSITED, DTT_TEXTCOLOR, DTTOPTS, DrawThemeTextEx, HTHEME, OpenThemeData,
@@ -182,16 +182,27 @@ impl TextTheme {
     /// 従来どおり描ける。グラス面ではアルファ 0 で消えるが、Mica 有効環境ではテーマは常に
     /// 利用可能なため実質到達しない）。
     ///
+    /// 空文字列は描かずに返す。`DrawThemeTextEx` も空スライスの先頭ポインタをそのまま渡すため、
+    /// `DrawTextW` と同じくアクセス違反になる（#1073）。
+    ///
     /// # Safety
     /// `hdc` は有効な DC で、描画用フォントが選択済みであること。
     pub unsafe fn draw(&self, hdc: HDC, text: &str, rect: RECT, color: COLORREF, flags: u32) {
+        if text.is_empty() {
+            return;
+        }
         unsafe {
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             let mut rc = rect;
             if self.0.is_invalid() {
                 let _ = SetBkMode(hdc, TRANSPARENT);
                 let _ = SetTextColor(hdc, color);
-                let _ = DrawTextW(hdc, &mut wide, &mut rc, DRAW_TEXT_FORMAT(flags));
+                let _ = crate::presentation::text_draw::draw_text_wide(
+                    hdc,
+                    &mut wide,
+                    &mut rc,
+                    DRAW_TEXT_FORMAT(flags),
+                );
                 return;
             }
             let opts = DTTOPTS {

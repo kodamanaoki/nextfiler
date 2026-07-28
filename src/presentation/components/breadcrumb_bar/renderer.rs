@@ -177,11 +177,10 @@ unsafe fn draw_segment(
             Some(tt) => tt.draw(hdc, label, layout.text_rect, colors.text_color, label_flags),
             None => {
                 let _ = SetTextColor(hdc, colors.text_color);
-                let mut wide: Vec<u16> = label.encode_utf16().collect();
                 let mut text_rect = layout.text_rect;
-                let _ = DrawTextW(
+                let _ = crate::presentation::text_draw::draw_text(
                     hdc,
-                    &mut wide,
+                    label,
                     &mut text_rect,
                     DRAW_TEXT_FORMAT(label_flags),
                 );

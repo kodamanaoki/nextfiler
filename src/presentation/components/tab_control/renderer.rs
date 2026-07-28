@@ -5,10 +5,10 @@ use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BS_SOLID, BeginPaint, BeginPath, BitBlt, CombineRgn, CreateCompatibleBitmap,
     CreateCompatibleDC, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush,
-    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, EndPath, ExtCreatePen, FillRect, FillRgn, HDC, HFONT, HRGN, LOGBRUSH, LineTo,
-    MoveToEx, PAINTSTRUCT, PS_ENDCAP_SQUARE, PS_GEOMETRIC, PS_JOIN_MITER, PS_SOLID, RGN_OR,
-    SRCCOPY, SelectObject, SetBkMode, SetTextColor, StrokePath, TRANSPARENT,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, EndPaint,
+    EndPath, ExtCreatePen, FillRect, FillRgn, HDC, HFONT, HRGN, LOGBRUSH, LineTo, MoveToEx,
+    PAINTSTRUCT, PS_ENDCAP_SQUARE, PS_GEOMETRIC, PS_JOIN_MITER, PS_SOLID, RGN_OR, SRCCOPY,
+    SelectObject, SetBkMode, SetTextColor, StrokePath, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
 
@@ -150,11 +150,10 @@ pub(crate) unsafe fn draw_tab(
         }
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, colors.tab_text_color);
-        let mut caption_wide: Vec<u16> = item.caption.encode_utf16().collect();
         let mut text_rect = layout.text_rect;
-        let _ = DrawTextW(
+        let _ = crate::presentation::text_draw::draw_text(
             hdc,
-            &mut caption_wide,
+            &item.caption,
             &mut text_rect,
             DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );

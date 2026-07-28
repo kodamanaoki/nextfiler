@@ -13,8 +13,8 @@ use std::sync::Once;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BACKGROUND_MODE, BeginPaint, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, PAINTSTRUCT, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DT_VCENTER, DeleteObject, EndPaint, FillRect, FrameRect, PAINTSTRUCT, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -387,7 +387,7 @@ fn paint_toast(hwnd: HWND, state: &ToastState) {
             state.message.len()
         };
         let mut text_buf: Vec<u16> = state.message[..text_len].to_vec();
-        DrawTextW(
+        crate::presentation::text_draw::draw_text_wide(
             hdc,
             &mut text_buf,
             &mut text_rect,

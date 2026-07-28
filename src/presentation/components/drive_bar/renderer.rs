@@ -135,9 +135,13 @@ unsafe fn draw_label(
             Some(tt) => tt.draw(hdc, &label, layout.text, colors.text_color, flags),
             None => {
                 let _ = SetTextColor(hdc, colors.text_color);
-                let mut wide: Vec<u16> = label.encode_utf16().collect();
                 let mut r = layout.text;
-                let _ = DrawTextW(hdc, &mut wide, &mut r, DRAW_TEXT_FORMAT(flags));
+                let _ = crate::presentation::text_draw::draw_text(
+                    hdc,
+                    &label,
+                    &mut r,
+                    DRAW_TEXT_FORMAT(flags),
+                );
             }
         }
     }

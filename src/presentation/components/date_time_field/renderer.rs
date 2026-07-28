@@ -200,11 +200,10 @@ unsafe fn paint_into(hdc: HDC, window: HWND, client: &RECT, state: &FieldState) 
                     text_color
                 },
             );
-            let mut wide: Vec<u16> = state.editor.segment_text(index).encode_utf16().collect();
             let mut r = draw_rect;
-            let _ = DrawTextW(
+            let _ = crate::presentation::text_draw::draw_text(
                 hdc,
-                &mut wide,
+                &state.editor.segment_text(index),
                 &mut r,
                 DRAW_TEXT_FORMAT((DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0),
             );

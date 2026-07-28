@@ -960,35 +960,22 @@ pub unsafe fn handle(
                 }
                 unsafe { bring_to_front(hwnd) };
             }
-            // 親フォルダーを開き、対象アイテムを選択する。親が無い（ドライブ直下等）ならそのまま開く。
+            // 親フォルダーを開き、対象アイテムを選択する。親が無い（ドライブ直下・疑似パス等）
+            // ならそのまま開く（分岐は `show_items_target` に集約、#1073）。
             IpcCommand::ShowItems(paths) => {
                 let pane_index = state.ui.pane_manager.active_pane_index;
                 for path in paths {
-                    match path.parent() {
-                        Some(parent) => {
-                            let file_name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            let vpath = VirtualPath::from_physical(parent.to_path_buf());
-                            unsafe {
-                                NavigationController::open_path_in_new_tab(
-                                    state,
-                                    hwnd,
-                                    pane_index,
-                                    vpath,
-                                    Some(file_name),
-                                );
-                            }
-                        }
-                        None => {
-                            let vpath = VirtualPath::from_physical(path);
-                            unsafe {
-                                NavigationController::open_path_in_new_tab(
-                                    state, hwnd, pane_index, vpath, None,
-                                );
-                            }
-                        }
+                    let (open_path, target_name) =
+                        crate::infrastructure::single_instance::show_items_target(&path);
+                    let vpath = VirtualPath::from_physical(open_path);
+                    unsafe {
+                        NavigationController::open_path_in_new_tab(
+                            state,
+                            hwnd,
+                            pane_index,
+                            vpath,
+                            target_name,
+                        );
                     }
                 }
                 unsafe { bring_to_front(hwnd) };
