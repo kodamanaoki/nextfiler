@@ -234,7 +234,7 @@ Windows のドライブ相対パスは本来「そのドライブのカレント
 
 クラウド疑似ルート（`onedrive-root://` 等）は `://` を含み、`Path::components()` を通すと区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする。このガードは `normalize_path_buf()` 自身が持つので、`VirtualPath::normalize()` を経由しない infrastructure からの直接呼び出しでも保たれる。
 
-疑似ルートかどうかの判定は `is_pseudo_root_path()` として公開し、`normalize_path_buf()` と `VirtualPath::parent()` が共有する。判定は **`://` の前が 2 文字以上か** で行う。`C://Windows` はドライブレター + 二重スラッシュの物理パスであり、単純な「`://` を含むか」では疑似ルートと誤判定してしまう（素通しすると `SHCreateItemFromParsingName` が `/` 混じりを拒否してリネーム・削除が失敗する）。物理パスで `:` が現れるのは先頭のドライブレターだけなので、この条件で両者を分けられる。
+疑似ルートかどうかの判定は `is_pseudo_root_path()` として公開し、`normalize_path_buf()` と `VirtualPath::parent()` のほか、argv / IPC 入口（`single_instance` の `classify_paths()` / `needs_full_qualification()` / `virtual_path_from_arg()`）が共有する。後者はスキーム付き文字列全般（`https://` や `sftp://` を含む）を「物理パスとして扱ってはいけないもの」として見分けるために使っており、判定式が同じなので実装を共有している。判定は **`://` の前が 2 文字以上か** で行う。`C://Windows` はドライブレター + 二重スラッシュの物理パスであり、単純な「`://` を含むか」では疑似ルートと誤判定してしまう（素通しすると `SHCreateItemFromParsingName` が `/` 混じりを拒否してリネーム・削除が失敗する）。物理パスで `:` が現れるのは先頭のドライブレターだけなので、この条件で両者を分けられる。
 
 ### 4.2 ローカルファイルシステムの大文字小文字統一 (Issue #101)
 

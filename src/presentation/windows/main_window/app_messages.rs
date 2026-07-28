@@ -932,8 +932,12 @@ pub unsafe fn handle(
     }
 
     /// 外部連携 IPC コマンドを実行する（#487）。第 1 インスタンス自身の起動引数も、第 2
-    /// インスタンスから受信した要求も、同一のこの経路で処理する。いずれもローカルの物理パスを
-    /// 想定し、`VirtualPath::Physical` へ変換して既存のナビゲーション / プロパティ経路へ委譲する。
+    /// インスタンスから受信した要求も、同一のこの経路で処理する。
+    ///
+    /// 受け取るパスはローカルの物理パスとは限らず、`https://…` / `gdrive://` / `sftp://` などの
+    /// スキーム付き文字列も同じ口から入る。`VirtualPath` への変換は
+    /// [`crate::infrastructure::single_instance::virtual_path_from_arg`] に集約してあり
+    /// （#1078）、ここで `VirtualPath::from_physical` を直接呼んではいけない。
     ///
     /// # Safety
     /// Win32 のウィンドウ操作（新規タブ生成・前面化）を行うため unsafe。
@@ -942,8 +946,7 @@ pub unsafe fn handle(
         hwnd: HWND,
         command: crate::infrastructure::single_instance::IpcCommand,
     ) {
-        use crate::domain::virtual_path::VirtualPath;
-        use crate::infrastructure::single_instance::IpcCommand;
+        use crate::infrastructure::single_instance::{IpcCommand, virtual_path_from_arg};
         use crate::presentation::windows::window_state::file_ops_properties::FilePropertiesController;
 
         match command {
@@ -951,7 +954,7 @@ pub unsafe fn handle(
             IpcCommand::ShowFolders(paths) => {
                 let pane_index = state.ui.pane_manager.active_pane_index;
                 for path in paths {
-                    let vpath = VirtualPath::from_physical(path);
+                    let vpath = virtual_path_from_arg(&path);
                     unsafe {
                         NavigationController::open_path_in_new_tab(
                             state, hwnd, pane_index, vpath, None,
@@ -960,14 +963,14 @@ pub unsafe fn handle(
                 }
                 unsafe { bring_to_front(hwnd) };
             }
-            // 親フォルダーを開き、対象アイテムを選択する。親が無い（ドライブ直下・疑似パス等）
-            // ならそのまま開く（分岐は `show_items_target` に集約、#1073）。
+            // 親フォルダーを開き、対象アイテムを選択する。親が無い（ドライブ直下・疑似パス・
+            // サービスのルート等）ならそのまま開く（分岐は `show_items_target` に集約、
+            // #1073 / #1078）。
             IpcCommand::ShowItems(paths) => {
                 let pane_index = state.ui.pane_manager.active_pane_index;
                 for path in paths {
-                    let (open_path, target_name) =
+                    let (vpath, target_name) =
                         crate::infrastructure::single_instance::show_items_target(&path);
-                    let vpath = VirtualPath::from_physical(open_path);
                     unsafe {
                         NavigationController::open_path_in_new_tab(
                             state,
