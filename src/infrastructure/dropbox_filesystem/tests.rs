@@ -700,6 +700,33 @@ fn open_write_empty_file_uploads_once() {
     m.assert();
 }
 
+/// アップロードが失敗しても `Drop` が空ボディを送り直さない（#1080）。
+///
+/// `flush` は `Drop` からも呼ばれる。「1 度でも送ったか」を**成功時だけ**立てると、
+/// 転送が失敗したあとに `Drop` の 2 度目の `flush` が空ボディを送り、失敗したはずの
+/// 宛先に 0 バイトのファイルができてしまう。送信は 1 回だけであることを `expect(1)` で
+/// 検証する（2 度目が飛ぶと受信 2 件で `assert` が落ちる）。
+#[test]
+fn open_write_failure_does_not_resend_empty_body_on_drop() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/upload")
+        .expect(1)
+        .with_status(500)
+        .with_body("upstream error")
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut writer = fs
+        .open_write(&home_url("fail.txt"), Some(5), None, None)
+        .expect("open_write should succeed");
+    writer.write_all(b"hello").expect("write should buffer");
+    writer.flush().expect_err("flush should surface the 500");
+    drop(writer);
+
+    m.assert();
+}
+
 /// 4MB を超えるデータは Upload Session（start → append_v2 → finish）へ切り替える。
 ///
 /// 5MB を 2 回書くと、1 回目で start、2 回目で append_v2、flush で finish が呼ばれる。

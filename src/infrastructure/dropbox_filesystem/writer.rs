@@ -50,11 +50,13 @@ struct DropboxWriter {
     session_id: Option<String>,
     /// セッションに既にアップロード済みのバイト数。
     session_offset: u64,
-    /// これまでに 1 度でもアップロード要求を送ったか（#1080）。
+    /// これまでに 1 度でもアップロード要求を**送ったか**（成否は問わない、#1080）。
     ///
     /// 0 バイトのファイルでも実体を作るため未送信なら空ボディでも送るが、`flush` は
     /// `Drop` からも呼ばれるため、このフラグが無いと送信済みのファイルを空ボディで
-    /// 上書きしてしまう。
+    /// 上書きしてしまう。**失敗も「送った」に含める**のが要点で、成功時だけ立てると
+    /// 転送が失敗したあとに `Drop` が空ボディを送り、失敗したはずの宛先に 0 バイトの
+    /// ファイルができてしまう。
     uploaded: bool,
 }
 
@@ -72,6 +74,10 @@ impl DropboxWriter {
             .enable_all()
             .build()
             .map_err(io::Error::other)?;
+
+        // 送信を試みた時点で立てる（チャンクが失敗しても `Drop` の `flush` が空ボディを
+        // 送らないため）。
+        self.uploaded = true;
 
         let new_session_id = if let Some(sid) = self.session_id.take() {
             // 既存セッションにチャンクを追記する
@@ -125,7 +131,6 @@ impl DropboxWriter {
 
         self.session_id = Some(new_session_id);
         self.session_offset += CHUNK_SIZE as u64;
-        self.uploaded = true;
         Ok(())
     }
 }
@@ -173,7 +178,11 @@ impl Write for DropboxWriter {
         // 411 Length Required になる（Graph の前段 IIS が実際にそうだった＝#1077）。
         let body_len = data.len();
 
-        let result = rt.block_on(async move {
+        // 送信を試みた時点で立てる（失敗しても `Drop` の 2 度目の `flush` で空ボディを
+        // 送らないため）。
+        self.uploaded = true;
+
+        rt.block_on(async move {
             if let Some(session_id) = session_id {
                 // セッションを終了して残りのデータをアップロードする
                 let arg = serde_json::json!({
@@ -227,12 +236,7 @@ impl Write for DropboxWriter {
                 cb(total);
             }
             Ok(())
-        });
-
-        if result.is_ok() {
-            self.uploaded = true;
-        }
-        result
+        })
     }
 }
 
