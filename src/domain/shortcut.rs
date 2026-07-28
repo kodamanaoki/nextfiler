@@ -1,9 +1,15 @@
-//! ショートカット（`.lnk` / `.url`）のリンク先解決の抽象（#1054 / #1055）。
+//! ショートカット（`.lnk` / `.url`）のリンク先解決の抽象（#1054 / #1055 / #1062）。
 //!
 //! 解決は `IShellLinkW` + ファイルシステム走査（`.lnk`）やリンクファイルの読み取り（`.url`）を
 //! 伴い、応答しないネットワーク共有では長時間ブロックしうる。そのため UI スレッドでは実行せず、
 //! [`ShortcutResolver`] を背景ジョブ（`ShortcutResolveJob`）から呼ぶ。実装は infrastructure 層に置く。
+//!
+//! リンクファイルは**どの FS 上にも置かれうる**（#1062）。ローカル物理パスは
+//! [`ShortcutResolver::resolve`] がそのまま読めるが、クラウド／アーカイブ／リモートの実体は
+//! シェル API へパスを渡せないため [`ShortcutResolver::resolve_remote`] が担当する。
 
+use crate::domain::file_system::FileSystem;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// リンクファイルの参照先を解決した結果。
@@ -19,6 +25,17 @@ pub enum ShortcutTarget {
     /// 参照先がファイル。`.lnk` は引数・作業ディレクトリ・表示状態を保持しているため、
     /// 解決後のパスではなく **`.lnk` 自体**をシェルで実行するのが正しい（＝パスは返さない）。
     File,
+    /// 参照先がファイルで、**リンクファイル自体はシェルへ渡せない**ため解決後のパスを直接
+    /// 実行する（#1062）。クラウド／アーカイブ／リモート上の `.lnk` 専用。
+    ///
+    /// [`File`](Self::File) と分けるのは、そちらが「`.lnk` 自体を実行する」指示だから。
+    /// リモート上の `.lnk` はシェルが開けないパス（`https://…` 等）に置かれており、同じ扱いを
+    /// すると無反応になる。`.lnk` が保持する引数・作業ディレクトリ・表示状態は失われるが、
+    /// リモートのリンクファイル由来のコマンドラインをそのまま走らせないという意味でもある。
+    ///
+    /// `.lnk` が保持する参照先は常にローカル物理パス（`C:\…` / UNC）なので、実行は
+    /// ペインの FS ではなくローカル FS のシェル経路で行う。
+    LocalFile(PathBuf),
     /// 参照先パスは読めたが実体が存在しない（リンク切れ）。`0` は表示用の参照先パス。
     Broken(String),
     /// 参照先が NextFiler でブラウズできる場所（クラウドのフォルダー）。`.url` 由来（#1055）。
@@ -47,6 +64,39 @@ pub enum ShortcutTarget {
     Unresolved,
 }
 
+/// リンクファイルの種類（#1054 / #1055）。読み方が根本的に違うので型で分ける。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// Windows ショートカット（`.lnk`）。`IShellLinkW` で読む。
+    Shell,
+    /// インターネットショートカット（`.url`）。INI テキストとして読む。
+    Internet,
+}
+
+impl LinkKind {
+    /// 拡張子（ドット無し・小文字）。
+    ///
+    /// リモートの実体を一時ファイルへ書き出すとき（#1062）の名前もここから採る。表示名や
+    /// エントリ名のような**外から来た文字列を使わない**ため、`..\\..\\` のようなパス成分で
+    /// 一時ディレクトリの外へ書き出される余地が無い。
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Shell => "lnk",
+            Self::Internet => "url",
+        }
+    }
+
+    fn from_extension(ext: &OsStr) -> Option<Self> {
+        if ext.eq_ignore_ascii_case("lnk") {
+            Some(Self::Shell)
+        } else if ext.eq_ignore_ascii_case("url") {
+            Some(Self::Internet)
+        } else {
+            None
+        }
+    }
+}
+
 /// パスが参照先解決の対象となるリンクファイル（`.lnk` / `.url`）か。
 ///
 /// 「開く」時に解決を挟むかを決める [`FileExecuteController`](crate::presentation) 側の判定と、
@@ -54,8 +104,21 @@ pub enum ShortcutTarget {
 /// 単一ソース。片方だけに拡張子を足すと、解決ジョブへ投げたのに `Unresolved` しか返らない
 /// （＝無駄な往復）か、逆に解決されないまま従来経路へ落ちる。
 pub fn is_link_file(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"))
+    link_kind_of_path(path).is_some()
+}
+
+/// パスからリンクファイルの種類を判定する。
+pub fn link_kind_of_path(path: &Path) -> Option<LinkKind> {
+    path.extension().and_then(LinkKind::from_extension)
+}
+
+/// **表示名を優先して**リンクファイルの種類を判定する（#1062）。
+///
+/// パスだけでは足りないのは、Google Drive / Box のようにパスが不透明 ID
+/// （`gdrive://<id>`）でファイル名を含まない FS があるため。項目の表示名は必ず実名なので、
+/// そちらを先に見てからパスへフォールバックする（プレビューの `logical_extension` と同じ順）。
+pub fn link_kind(path: &Path, display_name: &str) -> Option<LinkKind> {
+    link_kind_of_path(Path::new(display_name)).or_else(|| link_kind_of_path(path))
 }
 
 /// リンクファイル（`.lnk` / `.url`）の参照先解決バックエンド。背景ジョブ（Concurrent レーン）
@@ -64,7 +127,26 @@ pub fn is_link_file(path: &Path) -> bool {
 /// 実装は COM（アパートメントスレッド）初期化済みのスレッドで動く前提でよい
 /// （ジョブ実行スレッドは `ComScope` で初期化済み）。
 pub trait ShortcutResolver: Send + Sync {
+    /// **ローカル物理パス**上のリンクファイルを解決する。シェル API へパスをそのまま渡せる
+    /// FS（ローカル／シェル名前空間／検索結果）専用。
     fn resolve(&self, link_path: &Path) -> ShortcutTarget;
+
+    /// **シェルへパスを渡せない FS**（クラウド／WebDAV／FTP／SFTP／アーカイブ）上のリンク
+    /// ファイルを解決する（#1062）。
+    ///
+    /// 実装は `fs.open_read()` で実体を読み、一時ファイルへ書き出してから
+    /// [`resolve`](Self::resolve) と同じ解釈にかける。読めない・大きすぎる場合は
+    /// [`ShortcutTarget::Unresolved`] を返し、呼び出し側が従来経路（クラウドならブラウザ）へ
+    /// フォールバックできるようにする。無反応にはしない。
+    ///
+    /// `kind` は投入側（`FileExecuteController`）が判定した種類をそのまま受け取る。ここで
+    /// 拡張子を見直すと、パスが不透明 ID の FS で判定が食い違う。
+    fn resolve_remote(
+        &self,
+        fs: &dyn FileSystem,
+        link_path: &Path,
+        kind: LinkKind,
+    ) -> ShortcutTarget;
 }
 
 #[cfg(test)]
@@ -83,5 +165,41 @@ mod tests {
         // 拡張子ではなく名前に含むだけのものを拾わない。
         assert!(!is_link_file(Path::new("C:\\url")));
         assert!(!is_link_file(Path::new("C:\\a.url.txt")));
+    }
+
+    /// 種類は `.lnk` / `.url` で分かれる。読み方が違うので混同すると必ず解決に失敗する。
+    #[test]
+    fn classifies_link_kind_by_extension() {
+        assert_eq!(
+            link_kind_of_path(Path::new("C:\\a.lnk")),
+            Some(LinkKind::Shell)
+        );
+        assert_eq!(
+            link_kind_of_path(Path::new("C:\\a.URL")),
+            Some(LinkKind::Internet)
+        );
+        assert_eq!(link_kind_of_path(Path::new("C:\\a.txt")), None);
+        assert_eq!(LinkKind::Shell.extension(), "lnk");
+        assert_eq!(LinkKind::Internet.extension(), "url");
+    }
+
+    /// パスが不透明 ID の FS（Google Drive / Box）では**表示名**で判定する（#1062）。
+    /// パスだけを見ると `gdrive://<id>` に拡張子が無く、`.lnk` が素通りしてしまう。
+    #[test]
+    fn classifies_link_kind_by_display_name_for_opaque_paths() {
+        assert_eq!(
+            link_kind(Path::new("gdrive://abc123"), "folder.lnk"),
+            Some(LinkKind::Shell)
+        );
+        assert_eq!(
+            link_kind(Path::new("box://42"), "team.url"),
+            Some(LinkKind::Internet)
+        );
+        assert_eq!(link_kind(Path::new("gdrive://abc123"), "notes.txt"), None);
+        // 表示名に拡張子が無ければパスへフォールバックする。
+        assert_eq!(
+            link_kind(Path::new("C:\\a.lnk"), "a"),
+            Some(LinkKind::Shell)
+        );
     }
 }

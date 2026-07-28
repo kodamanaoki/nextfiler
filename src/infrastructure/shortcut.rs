@@ -7,12 +7,19 @@
 //! `IShellLinkW` で対象パスを指す `.lnk` を作り、`IPersistFile::Save` で保存する。逆向きに
 //! `IPersistFile::Load` + `IShellLinkW::Resolve` で既存の `.lnk` が指す先を読み取る。COM
 //! （アパートメントスレッド）初期化済みのスレッドから呼ぶこと（ジョブ実行スレッドは `ComGuard`
-//! で初期化済み、UI スレッドは `OleInitialize` 済み）。ローカル物理パス専用（クラウド／アーカイブ
-//! の URL 形パスは不可）。
+//! で初期化済み、UI スレッドは `OleInitialize` 済み）。
+//!
+//! シェル API へ渡せるのはローカル物理パスだけ（クラウド／アーカイブの URL 形パスは不可）
+//! なので、それ以外の FS 上のリンクファイルは
+//! [`ShortcutResolver::resolve_remote`] が `open_read()` → 一時ファイル → 同じ解釈、という
+//! 経路で扱う（#1062）。
 
 use crate::domain::error::AppError;
-use crate::domain::shortcut::{ShortcutResolver, ShortcutTarget};
+use crate::domain::file_system::FileSystem;
+use crate::domain::shortcut::{LinkKind, ShortcutResolver, ShortcutTarget};
+use crate::infrastructure::temp_spill::spill_to_temp;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
@@ -80,6 +87,74 @@ impl ShortcutResolver for NativeShortcutResolver {
             resolve_shortcut(link_path)
         }
     }
+
+    fn resolve_remote(
+        &self,
+        fs: &dyn FileSystem,
+        link_path: &Path,
+        kind: LinkKind,
+    ) -> ShortcutTarget {
+        let Some(bytes) = read_link_bytes(fs, link_path) else {
+            return ShortcutTarget::Unresolved;
+        };
+        // 名前は `LinkKind` 由来の固定値だけで組み立てる（表示名は使わない）。
+        let (_guard, temp_path) = match spill_to_temp(&bytes, "link", kind.extension()) {
+            Ok(spilled) => spilled,
+            Err(error) => {
+                log::debug!("failed to spill remote link file to temp: {error}");
+                return ShortcutTarget::Unresolved;
+            }
+        };
+        match kind {
+            LinkKind::Internet => {
+                crate::infrastructure::internet_shortcut::resolve_internet_shortcut(&temp_path)
+            }
+            // 参照先がファイルでも一時コピーの `.lnk` は実行できない（`ShellExecuteW` は非同期に
+            // 戻るため、直後に消える一時ディレクトリとレースする）。解決後のパスを返して
+            // 呼び出し側に直接実行させる。
+            LinkKind::Shell => resolve_lnk(&temp_path, FileTargetMode::ExecuteTarget),
+        }
+    }
+}
+
+/// リモート実体を一時ファイルへ落とすときに読む最大バイト数。
+///
+/// 実物の `.lnk` は数 KB、`.url` は数百バイト。上限を設けるのは、拡張子だけ `.lnk` の巨大
+/// ファイルを掴まされたときにクラウドから丸ごとダウンロードしないため。ストリームは
+/// `take(上限 + 1)` で読むので、超過分は**そもそも転送されない**（`open_read()` の実装は
+/// クラウド／アーカイブとも途中 drop でダウンロードを打ち切れる）。
+const MAX_REMOTE_LINK_BYTES: u64 = 1024 * 1024;
+
+/// リンクファイルの実体を [`MAX_REMOTE_LINK_BYTES`] まで読む。読めない／上限超過なら `None`
+/// （＝呼び出し側は `Unresolved` として従来経路へ落とす）。
+fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
+    let reader = match fs.open_read(link_path) {
+        Ok(reader) => reader,
+        Err(error) => {
+            log::debug!(
+                "failed to read remote link file {}: {error}",
+                link_path.display()
+            );
+            return None;
+        }
+    };
+    let mut buf = Vec::new();
+    // 上限 + 1 バイトまで読み、読めてしまったら超過と判定する。
+    if let Err(error) = reader.take(MAX_REMOTE_LINK_BYTES + 1).read_to_end(&mut buf) {
+        log::debug!(
+            "failed to read remote link file {}: {error}",
+            link_path.display()
+        );
+        return None;
+    }
+    if buf.len() as u64 > MAX_REMOTE_LINK_BYTES {
+        log::debug!(
+            "remote link file {} exceeds {MAX_REMOTE_LINK_BYTES} bytes; falling back",
+            link_path.display()
+        );
+        return None;
+    }
+    Some(buf)
 }
 
 /// `lnk_path` が指す `.lnk` の参照先を解決する（#1054）。
@@ -95,12 +170,30 @@ impl ShortcutResolver for NativeShortcutResolver {
 /// `Resolve` は追跡による参照先の更新が仕事で、失敗しても `GetPath` は保存済みのパスを返す。
 /// 戻り値で切ると、追跡が効かなかっただけで実体はある `.lnk` をリンク切れ扱いして開けなくなる。
 pub fn resolve_shortcut(lnk_path: &Path) -> ShortcutTarget {
+    resolve_lnk(lnk_path, FileTargetMode::ExecuteLink)
+}
+
+/// ファイル参照先を「どう実行させるか」。`.lnk` の**置き場所**で決まる（#1062）。
+enum FileTargetMode {
+    /// `.lnk` 自体をシェルで実行する（引数・作業ディレクトリ・表示状態が効く）。
+    /// シェルへパスを渡せるローカル物理パス上の `.lnk` 用。
+    ExecuteLink,
+    /// 解決後の参照先パスを直接実行する。リモート FS 上の `.lnk` はシェルへ渡せないため、
+    /// こちらを使う（引数・作業ディレクトリは失われる）。
+    ExecuteTarget,
+}
+
+/// `.lnk` の参照先を読み、実体の種別で行き先を決める。
+fn resolve_lnk(lnk_path: &Path, file_mode: FileTargetMode) -> ShortcutTarget {
     let Some(target) = read_link_target(lnk_path) else {
         return ShortcutTarget::Unresolved;
     };
     match std::fs::metadata(&target) {
         Ok(meta) if meta.is_dir() => ShortcutTarget::Directory(target),
-        Ok(_) => ShortcutTarget::File,
+        Ok(_) => match file_mode {
+            FileTargetMode::ExecuteLink => ShortcutTarget::File,
+            FileTargetMode::ExecuteTarget => ShortcutTarget::LocalFile(target),
+        },
         Err(_) => ShortcutTarget::Broken(target.display().to_string()),
     }
 }
@@ -133,6 +226,8 @@ fn read_link_target(lnk_path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::mocks::MockFileSystem;
+    use std::sync::Arc;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
     /// テストスレッドで COM を初期化して `f` を実行する（既に初期化済みなら S_FALSE で無害）。
@@ -242,6 +337,185 @@ mod tests {
                     ShortcutTarget::Location(_)
                 ),
                 "`.url` は INI 読み取りへ振り分けられるべき"
+            );
+        });
+    }
+
+    /// リモート FS 上のリンクファイルを、指定した中身で配信するモックを作る（#1062）。
+    ///
+    /// パスはクラウド相当の URL 形にする（`IPersistFile::Load` へは渡せない形）。
+    fn remote_fs_serving(path: &str, bytes: Vec<u8>) -> Arc<MockFileSystem> {
+        let fs = Arc::new(MockFileSystem::new(vec![path]));
+        fs.set_read_data(PathBuf::from(path), bytes);
+        fs
+    }
+
+    /// クラウド上の `.lnk` がフォルダーを指していたら、一時ファイル経由で解決して
+    /// `Directory` を返す（#1062）。パスを直接 `IPersistFile::Load` へ渡す経路では解決できない。
+    #[test]
+    fn resolves_remote_shortcut_to_directory_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sub");
+        std::fs::create_dir(&target).unwrap();
+        let lnk = dir.path().join("sub - shortcut.lnk");
+
+        with_com(|| {
+            create_shortcut(&target, &lnk).expect("create_shortcut failed");
+            let remote = "https://contoso.sharepoint.com/sites/T/Docs/sub.lnk";
+            let fs = remote_fs_serving(remote, std::fs::read(&lnk).unwrap());
+
+            match NativeShortcutResolver.resolve_remote(
+                fs.as_ref(),
+                Path::new(remote),
+                LinkKind::Shell,
+            ) {
+                ShortcutTarget::Directory(resolved) => assert_eq!(
+                    resolved.canonicalize().unwrap(),
+                    target.canonicalize().unwrap()
+                ),
+                other => panic!("ディレクトリ参照先として解決されるべき: {other:?}"),
+            }
+        });
+    }
+
+    /// リモート上の `.lnk` のファイル参照先は**パス付き**で返す（#1062）。
+    ///
+    /// `File`（＝`.lnk` 自体を実行）を返すと、シェルへ渡せない `https://…` を実行しようとして
+    /// 無反応になる。
+    #[test]
+    fn resolves_remote_shortcut_to_local_file_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"hi").unwrap();
+        let lnk = dir.path().join("target.txt - shortcut.lnk");
+
+        with_com(|| {
+            create_shortcut(&target, &lnk).expect("create_shortcut failed");
+            let remote = "https://contoso.sharepoint.com/sites/T/Docs/target.lnk";
+            let fs = remote_fs_serving(remote, std::fs::read(&lnk).unwrap());
+
+            match NativeShortcutResolver.resolve_remote(
+                fs.as_ref(),
+                Path::new(remote),
+                LinkKind::Shell,
+            ) {
+                ShortcutTarget::LocalFile(resolved) => assert_eq!(
+                    resolved.canonicalize().unwrap(),
+                    target.canonicalize().unwrap()
+                ),
+                other => panic!("参照先パス付きで返すべき: {other:?}"),
+            }
+        });
+    }
+
+    /// クラウド上の `.lnk` は作成マシン固有のローカルパスを指していることが多く、リンク切れが
+    /// 常態（#1062 の注意点）。参照先パス付きの `Broken` にしてトーストで知らせる。
+    #[test]
+    fn resolves_remote_shortcut_with_missing_target_as_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("gone.txt");
+        std::fs::write(&target, b"hi").unwrap();
+        let lnk = dir.path().join("gone.txt - shortcut.lnk");
+
+        with_com(|| {
+            create_shortcut(&target, &lnk).expect("create_shortcut failed");
+            let bytes = std::fs::read(&lnk).unwrap();
+            std::fs::remove_file(&target).unwrap();
+            let remote = "https://contoso.sharepoint.com/sites/T/Docs/gone.lnk";
+            let fs = remote_fs_serving(remote, bytes);
+
+            match NativeShortcutResolver.resolve_remote(
+                fs.as_ref(),
+                Path::new(remote),
+                LinkKind::Shell,
+            ) {
+                ShortcutTarget::Broken(shown) => assert!(
+                    shown.contains("gone.txt"),
+                    "通知に出す参照先パスを含むべき: {shown}"
+                ),
+                other => panic!("リンク切れとして解決されるべき: {other:?}"),
+            }
+        });
+    }
+
+    /// リモート上の `.url` も同じ経路（一時ファイル）で読む（#1062）。`.lnk` と読み方が違うので
+    /// `LinkKind` で振り分けられていることの確認。
+    #[test]
+    fn resolves_remote_internet_shortcut() {
+        with_com(|| {
+            let remote = "https://contoso.sharepoint.com/sites/T/Docs/team.url";
+            let fs = remote_fs_serving(
+                remote,
+                b"[InternetShortcut]\r\nURL=https://www.dropbox.com/home/Projects\r\n".to_vec(),
+            );
+
+            assert!(
+                matches!(
+                    NativeShortcutResolver.resolve_remote(
+                        fs.as_ref(),
+                        Path::new(remote),
+                        LinkKind::Internet
+                    ),
+                    ShortcutTarget::Location(_)
+                ),
+                "`.url` は INI 読み取りへ振り分けられるべき"
+            );
+        });
+    }
+
+    /// 上限を超えるファイルはダウンロードせず `Unresolved`（＝従来経路）へ落とす（#1062）。
+    /// 拡張子だけ `.lnk` の巨大ファイルをクラウドから丸ごと引かないため。
+    #[test]
+    fn falls_back_without_downloading_oversized_link_file() {
+        with_com(|| {
+            let remote = "https://contoso.sharepoint.com/sites/T/Docs/huge.lnk";
+            let fs = remote_fs_serving(remote, vec![0u8; (MAX_REMOTE_LINK_BYTES + 1) as usize]);
+
+            assert_eq!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Shell
+                ),
+                ShortcutTarget::Unresolved,
+                "上限超過は従来経路へ落とすべき"
+            );
+        });
+    }
+
+    /// 読み取り自体が失敗する（未ログイン・API エラー）ときも `Unresolved` で無反応にしない。
+    #[test]
+    fn falls_back_when_remote_link_file_cannot_be_read() {
+        with_com(|| {
+            let remote = "https://contoso.sharepoint.com/sites/T/Docs/x.lnk";
+            let fs = Arc::new(MockFileSystem::new(vec![remote]));
+            fs.set_should_fail(true);
+
+            assert_eq!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Shell
+                ),
+                ShortcutTarget::Unresolved
+            );
+        });
+    }
+
+    /// `.lnk` として読めない中身（別形式のファイル）は `Unresolved`（＝従来経路 ＝ ブラウザ）。
+    #[test]
+    fn falls_back_when_remote_bytes_are_not_a_shortcut() {
+        with_com(|| {
+            let remote = "https://contoso.sharepoint.com/sites/T/Docs/fake.lnk";
+            let fs = remote_fs_serving(remote, b"not a shortcut".to_vec());
+
+            assert_eq!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Shell
+                ),
+                ShortcutTarget::Unresolved
             );
         });
     }

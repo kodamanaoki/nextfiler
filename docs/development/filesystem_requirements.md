@@ -102,6 +102,20 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 `ExternalOpenUnavailable` をトーストで知らせる（無反応にはしない）。OS シェルで直接開けない
 FS（クラウド）は `as_web_openable()` を実装すること。
 
+この評価の**前段**に、リンクファイル（`.lnk` / `.url`）の参照先解決が入る（#1054 / #1055 /
+#1062）。投入は FS 種別に依らず、`ShortcutResolveJob` が同じ `as_shell_actionable()` で解決の
+入口を選ぶ:
+
+| 置き場所の FS | 入口 | 読み方 |
+| --- | --- | --- |
+| シェル能力あり（ローカル / シェル名前空間 / 検索） | `ShortcutResolver::resolve` | パスをそのままシェル API へ渡す |
+| シェル能力なし（クラウド / WebDAV / FTP / SFTP / アーカイブ） | `ShortcutResolver::resolve_remote` | `open_read()` → 一時ファイル → 同じ解釈 |
+
+そのため**リンクファイルを載せうる FS は `open_read()` を実装していること**（読めない・上限
+超過なら `Unresolved` として上表の従来経路へフォールバックし、無反応にはしない）。リモート上の
+`.lnk` の参照先がファイルのときは、リンクファイル自体をシェルへ渡せないので解決後のローカル
+パスを実行する（`ShortcutTarget::LocalFile`。引数・作業ディレクトリは失われる）。
+
 `WebOpenableFileSystem` は用途別に 2 メソッドを持つ（#858）。同じ項目でもデスクトップ
 Office に渡すべき URL とブラウザに渡すべき URL が別物になるサービスがあるため:
 

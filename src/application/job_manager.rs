@@ -19,8 +19,8 @@ pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob,
     FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
-    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, SortJob, SyncApplyJob, SyncScanJob,
-    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
+    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -297,6 +297,9 @@ pub struct ShortcutResolvedPayload {
     /// 解決を要求したリンクファイル（`.lnk` / `.url`）。従来経路へフォールバックするとき、
     /// 実行対象になるのは解決後のパスではなく**このファイル自体**。
     pub link_path: PathBuf,
+    /// リンクファイルの表示名。従来経路がクラウドの Office URI / ブラウザ URL 振り分けに要る
+    /// （パスが不透明 ID の FS では `link_path` から実名を復元できない、#1062）。
+    pub link_name: String,
     pub target: crate::domain::shortcut::ShortcutTarget,
 }
 
@@ -972,25 +975,22 @@ impl JobManager {
     }
 
     /// リンクファイル（`.lnk` / `.url`）の参照先解決を Concurrent レーンに投入する
-    /// （#1054 / #1055）。
+    /// （#1054 / #1055 / #1062）。
     ///
     /// 解決には `IShellLinkW::Resolve` と参照先の実体確認（`.lnk`）やリンクファイルの読み取り
-    /// （`.url`）が含まれ、応答しないネットワーク共有では長時間ブロックしうる。UI スレッドで
+    /// （`.url`）が含まれ、応答しないネットワーク共有では長時間ブロックしうる。リモート FS 上の
+    /// リンクファイルは実体のダウンロード（`open_read()`）も加わる。UI スレッドで
     /// 行うと「開く」操作でウィンドウが固まるため、
     /// ここへ逃がして結果を `shortcut_notifier` → `WM_APP` で UI へ返す。返す `JobId` を UI 側が
     /// 保持し、次の要求や離脱時に `request_cancel` で破棄する。
     pub fn request_resolve_shortcut(
         &self,
-        pane_index: usize,
-        view_id: crate::application::roles_updater::ViewId,
-        link_path: PathBuf,
+        request: ShortcutResolveRequest,
         resolver: Arc<dyn crate::domain::shortcut::ShortcutResolver>,
         cloud_fs: Arc<crate::application::navigator::CloudFileSystems>,
     ) -> JobId {
         self.submit(Box::new(ShortcutResolveJob {
-            pane_index,
-            view_id,
-            link_path,
+            request,
             resolver,
             cloud_fs,
             shortcut_notifier: self.shortcut_notifier.clone(),

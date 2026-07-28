@@ -1054,11 +1054,31 @@ impl FileJob for PreviewJob {
 }
 
 // ─── ShortcutResolveJob (Concurrent レーン) ───────────────────────────────
-// リンクファイル（`.lnk` / `.url`）の参照先を非同期に解決する（#1054 / #1055）。結果は専用の
-// `ShortcutResolvedNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
+// リンクファイル（`.lnk` / `.url`）の参照先を非同期に解決する（#1054 / #1055 / #1062）。結果は
+// 専用の `ShortcutResolvedNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
 
 use crate::application::navigator::CloudFileSystems;
-use crate::domain::shortcut::{ShortcutResolver, ShortcutTarget};
+use crate::domain::shortcut::{LinkKind, ShortcutResolver, ShortcutTarget};
+
+/// 「どのリンクファイルを、どこから解決するか」（#1054 / #1055 / #1062）。
+///
+/// 完了通知の陳腐化判定に使う投入元の識別子（`pane_index` / `view_id`）も併せて運ぶ。
+#[derive(Clone)]
+pub struct ShortcutResolveRequest {
+    pub pane_index: usize,
+    /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
+    pub view_id: crate::application::roles_updater::ViewId,
+    pub link_path: PathBuf,
+    /// 表示名。従来経路へフォールバックするとき Office URI / ブラウザ URL の振り分けに要る
+    /// （パスが不透明 ID の FS では `link_path` から実名を復元できない）。
+    pub link_name: String,
+    /// 投入側が判定した種類。ここで拡張子を見直さないのは、パスが不透明 ID の FS
+    /// （Google Drive / Box）で判定が食い違わないようにするため（#1062）。
+    pub kind: LinkKind,
+    /// リンクファイルが**置かれている** FS（＝投入元ペインの FS、#1062）。シェルへパスを
+    /// 渡せる FS かどうかで、解決の入口（`resolve` / `resolve_remote`）が決まる。
+    pub source_fs: Arc<dyn FileSystem>,
+}
 
 /// リンクファイル（`.lnk` / `.url`）の参照先解決ジョブ。Concurrent レーンで `thread::spawn`
 /// 実行される（各スレッドは `ComScope` で STA COM 初期化済みのため `IShellLinkW` を利用できる）。
@@ -1067,10 +1087,8 @@ use crate::domain::shortcut::{ShortcutResolver, ShortcutTarget};
 /// 実体確認（`std::fs::metadata`）・`.url` の読み取り・クラウドへの `get_item()` はいずれも
 /// ネットワーク I/O を伴い、応答しない共有やサーバーではタイムアウトまで戻らない。
 pub struct ShortcutResolveJob {
-    pub pane_index: usize,
-    /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
-    pub view_id: crate::application::roles_updater::ViewId,
-    pub link_path: PathBuf,
+    /// 何を・どこから解決するか（投入元の識別子を含む）。
+    pub request: ShortcutResolveRequest,
     pub resolver: Arc<dyn ShortcutResolver>,
     /// `.url` のリンク先の種別を確かめ、ファイルなら開く URI を引くためのクラウド FS 保管庫
     /// （#1055 / #1063）。全ペイン/タブと共有する `Arc`。未ログイン等でスロットが空なら
@@ -1080,6 +1098,24 @@ pub struct ShortcutResolveJob {
 }
 
 impl ShortcutResolveJob {
+    /// リンクファイルの参照先を、**置き場所の FS に合わせた入口**で解決する（#1062）。
+    ///
+    /// 分岐の述語は `as_shell_actionable()` で、「開く」の振り分け
+    /// （`FileExecuteController::open_file_item`）と**同じもの**を使う。シェルへパスを渡せる FS
+    /// （ローカル／シェル名前空間／検索結果）はそのまま `IPersistFile::Load` へ渡せるが、
+    /// クラウド／WebDAV／FTP／SFTP／アーカイブは渡せないので、`open_read()` で一時ファイルへ
+    /// 落としてから解決する。ここだけ別の述語（例: パスの見た目）で判定すると、片方の経路が
+    /// 黙って空振りする。
+    fn resolve_target(&self) -> ShortcutTarget {
+        let req = &self.request;
+        if req.source_fs.as_shell_actionable().is_some() {
+            self.resolver.resolve(&req.link_path)
+        } else {
+            self.resolver
+                .resolve_remote(req.source_fs.as_ref(), &req.link_path, req.kind)
+        }
+    }
+
     /// `.url` の解決が返した**候補**のクラウドロケーションを、実体で確定させる
     /// （#1055 / #1063）。
     ///
@@ -1178,7 +1214,7 @@ impl FileJob for ShortcutResolveJob {
             return Ok(());
         }
         // `.url` の候補は URL の構文だけで選ばれているので、リンク先の実体で確定させる。
-        let target = self.confirm_cloud_target(self.resolver.resolve(&self.link_path));
+        let target = self.confirm_cloud_target(self.resolve_target());
         // 解決後の二度目の確認。応答しない参照先で長く待った後の結果は、その間にユーザーが
         // 移動していれば捨てる（通知すると意図しない遷移やトーストになる）。
         if ctx
@@ -1190,9 +1226,10 @@ impl FileJob for ShortcutResolveJob {
         self.shortcut_notifier
             .notify_shortcut_resolved(super::ShortcutResolvedPayload {
                 job_id: ctx.job_id,
-                pane_index: self.pane_index,
-                view_id: self.view_id,
-                link_path: self.link_path.clone(),
+                pane_index: self.request.pane_index,
+                view_id: self.request.view_id,
+                link_path: self.request.link_path.clone(),
+                link_name: self.request.link_name.clone(),
                 target,
             });
         Ok(())
