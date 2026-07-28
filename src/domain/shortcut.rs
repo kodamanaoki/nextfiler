@@ -97,22 +97,19 @@ impl LinkKind {
     }
 }
 
-/// パスが参照先解決の対象となるリンクファイル（`.lnk` / `.url`）か。
-///
-/// 「開く」時に解決を挟むかを決める [`FileExecuteController`](crate::presentation) 側の判定と、
-/// 実際にどう読むかを決める [`ShortcutResolver`] 実装側の振り分けが、同じ拡張子集合を見るための
-/// 単一ソース。片方だけに拡張子を足すと、解決ジョブへ投げたのに `Unresolved` しか返らない
-/// （＝無駄な往復）か、逆に解決されないまま従来経路へ落ちる。
-pub fn is_link_file(path: &Path) -> bool {
-    link_kind_of_path(path).is_some()
-}
-
-/// パスからリンクファイルの種類を判定する。
+/// パスの拡張子からリンクファイルの種類を判定する。リンクファイルでなければ `None`。
 pub fn link_kind_of_path(path: &Path) -> Option<LinkKind> {
     path.extension().and_then(LinkKind::from_extension)
 }
 
-/// **表示名を優先して**リンクファイルの種類を判定する（#1062）。
+/// 項目が参照先解決の対象となるリンクファイル（`.lnk` / `.url`）かを、**パスと表示名の両方**から
+/// 判定する（#1062）。
+///
+/// 「開く」時に解決を挟むかを決める [`FileExecuteController`](crate::presentation) 側の判定と、
+/// 実際にどう読むかを決める [`ShortcutResolver`] 実装側の振り分けが、同じ拡張子集合を見るための
+/// 単一ソース。片方だけに拡張子を足すと、解決ジョブへ投げたのに `Unresolved` しか返らない
+/// （＝無駄な往復）か、逆に解決されないまま従来経路へ落ちる。ここで判定した [`LinkKind`] は
+/// そのまま解決側へ渡し、拡張子を見直させない。
 ///
 /// パスだけでは足りないのは、Google Drive / Box のようにパスが不透明 ID
 /// （`gdrive://<id>`）でファイル名を含まない FS があるため。項目の表示名は必ず実名なので、
@@ -156,15 +153,16 @@ mod tests {
     /// 解決対象の拡張子は大小を問わない。それ以外は素通しする。
     #[test]
     fn detects_link_files_case_insensitively() {
-        assert!(is_link_file(Path::new("C:\\a.lnk")));
-        assert!(is_link_file(Path::new("C:\\A.LNK")));
-        assert!(is_link_file(Path::new("C:\\a.url")));
-        assert!(is_link_file(Path::new("C:\\A.Url")));
-        assert!(!is_link_file(Path::new("C:\\a.txt")));
-        assert!(!is_link_file(Path::new("C:\\a")));
+        let is_link = |p: &str| link_kind_of_path(Path::new(p)).is_some();
+        assert!(is_link("C:\\a.lnk"));
+        assert!(is_link("C:\\A.LNK"));
+        assert!(is_link("C:\\a.url"));
+        assert!(is_link("C:\\A.Url"));
+        assert!(!is_link("C:\\a.txt"));
+        assert!(!is_link("C:\\a"));
         // 拡張子ではなく名前に含むだけのものを拾わない。
-        assert!(!is_link_file(Path::new("C:\\url")));
-        assert!(!is_link_file(Path::new("C:\\a.url.txt")));
+        assert!(!is_link("C:\\url"));
+        assert!(!is_link("C:\\a.url.txt"));
     }
 
     /// 種類は `.lnk` / `.url` で分かれる。読み方が違うので混同すると必ず解決に失敗する。
