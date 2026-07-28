@@ -43,14 +43,37 @@ where
     }
 }
 
+/// 引数 1 件を `cwd`（起動プロセスのカレントディレクトリ）基準で絶対化する。
+///
+/// 相対パスのまま先へ流すと 2 つ壊れる（#1073）:
+///
+/// - `Cargo.toml` のような区切りを持たない相対ファイルは [`Path::parent`] が `Some("")` になり、
+///   [`show_items_target`] が「親なし」と誤認してファイル自体を開いてしまう（親を開いて選択する
+///   という [`IpcCommand::ShowItems`] の契約を外れる）。
+/// - 第 2 インスタンスから転送された相対パスは、受け側（第 1 インスタンス）の異なるカレント
+///   ディレクトリで解決されてしまう。**送り側で絶対化する**のが正しい。
+///
+/// 疑似パス（`drives://` 等）は `is_absolute()` が false になるが実体のパスではないので素通しする。
+/// ドライブ相対（`X:foo`）・ルート相対（`\foo`）は [`Path::join`] が Windows の規則どおり扱う
+/// （前者はそのまま、後者はカレントのプレフィックスを残して差し替え）。
+pub fn absolutize_arg(path: PathBuf, cwd: &Path) -> PathBuf {
+    if path.is_absolute() || is_pseudo_root_path(&path) {
+        return path;
+    }
+    cwd.join(path)
+}
+
 /// [`IpcCommand::ShowItems`] 1 件分の「開く場所」と「開いた後に選択する項目名」を決める。
 ///
-/// 親があれば親を開いて対象を選択する。親が無ければ（ドライブ直下など）パス自体を開く。
+/// 親があれば親を開いて対象を選択する。親が無ければ（ドライブ直下・疑似ルートなど）パス自体を開く。
 ///
 /// [`Path::parent`] は `"drives://"` や `"foo"`（区切りを含まない相対名）に対して **`Some("")`**
 /// を返す。これをそのままナビゲーションへ渡すと空パスのタブが開き、タブ名が空文字列になって
 /// `DrawTextW` が空スライスで呼ばれ、プロセスごと落ちていた（#1073）。空の親は「親なし」として
 /// 扱い、パス自体を開く。
+///
+/// 実体のパスは [`absolutize_arg`] が入口で絶対化するため、ここへ空の親で到達するのは疑似ルートと
+/// ドライブ直下だけになる（相対ファイルはカレントディレクトリを親として持って来る）。
 pub fn show_items_target(path: &Path) -> (PathBuf, Option<String>) {
     match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => {
@@ -65,8 +88,19 @@ pub fn show_items_target(path: &Path) -> (PathBuf, Option<String>) {
 }
 
 /// 実行ファイル名を除いたコマンドライン引数を [`IpcCommand`] へ分類する（本番用）。
+///
+/// 分類の前に [`absolutize_arg`] でカレントディレクトリ基準の絶対パスへ揃える。カレントが
+/// 取得できない場合（削除済みディレクトリ等）は絶対化を諦めて素通しする。
 pub fn command_from_args() -> IpcCommand {
-    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let cwd = std::env::current_dir().ok();
+    let paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .map(|p| match &cwd {
+            Some(cwd) => absolutize_arg(p, cwd),
+            None => p,
+        })
+        .collect();
     classify_paths(paths, |p| p.is_dir())
 }
 
@@ -174,5 +208,68 @@ mod tests {
         let (open, name) = show_items_target(Path::new(r"C:\"));
         assert_eq!(open, PathBuf::from(r"C:\"));
         assert_eq!(name, None);
+    }
+
+    /// 区切りを持たない相対ファイルはカレント基準で絶対化され、親（カレント）を開いて選択される
+    /// （#1073 レビュー指摘）。絶対化しないと `Path::parent()` が `Some("")` になり、
+    /// `show_items_target` が「親なし」と誤認してファイル自体を開いてしまう。
+    #[test]
+    fn relative_file_is_absolutized_then_opens_parent() {
+        let cwd = Path::new(r"C:\work\proj");
+        let abs = absolutize_arg(PathBuf::from("Cargo.toml"), cwd);
+        assert_eq!(abs, PathBuf::from(r"C:\work\proj\Cargo.toml"));
+
+        let (open, name) = show_items_target(&abs);
+        assert_eq!(open, PathBuf::from(r"C:\work\proj"));
+        assert_eq!(name.as_deref(), Some("Cargo.toml"));
+    }
+
+    /// 相対サブディレクトリも同様に絶対化される。
+    #[test]
+    fn relative_subdir_is_absolutized() {
+        let cwd = Path::new(r"C:\work");
+        assert_eq!(
+            absolutize_arg(PathBuf::from(r"src\domain"), cwd),
+            PathBuf::from(r"C:\work\src\domain")
+        );
+    }
+
+    /// 疑似パスは `is_absolute()` が false でも絶対化しない（カレントと連結すると壊れる）。
+    #[test]
+    fn pseudo_root_is_not_absolutized() {
+        let cwd = Path::new(r"C:\work");
+        for p in ["drives://", "wsl://", "cloud://"] {
+            assert_eq!(absolutize_arg(PathBuf::from(p), cwd), PathBuf::from(p));
+        }
+    }
+
+    /// 絶対パス・UNC はそのまま。
+    #[test]
+    fn absolute_and_unc_are_unchanged() {
+        let cwd = Path::new(r"C:\work");
+        for p in [r"C:\Windows\notepad.exe", r"\\server\share\f.txt"] {
+            assert_eq!(absolutize_arg(PathBuf::from(p), cwd), PathBuf::from(p));
+        }
+    }
+
+    /// ドライブ相対（`X:foo`）はプレフィックスを持つため `join` が差し替える＝そのまま残る。
+    /// 以後は `normalize_path_buf` がドライブルート基準へ揃える（#958）。
+    #[test]
+    fn drive_relative_keeps_its_own_prefix() {
+        let cwd = Path::new(r"C:\work");
+        assert_eq!(
+            absolutize_arg(PathBuf::from(r"X:foo"), cwd),
+            PathBuf::from(r"X:foo")
+        );
+    }
+
+    /// ルート相対（`\foo`）はカレントのドライブを引き継ぐ（Windows の `join` 規則）。
+    #[test]
+    fn root_relative_inherits_current_drive() {
+        let cwd = Path::new(r"C:\work");
+        assert_eq!(
+            absolutize_arg(PathBuf::from(r"\foo"), cwd),
+            PathBuf::from(r"C:\foo")
+        );
     }
 }
