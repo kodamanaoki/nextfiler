@@ -52,11 +52,13 @@ struct DropboxWriter {
     session_offset: u64,
     /// これまでに 1 度でもアップロード要求を**送ったか**（成否は問わない、#1080）。
     ///
-    /// 0 バイトのファイルでも実体を作るため未送信なら空ボディでも送るが、`flush` は
-    /// `Drop` からも呼ばれるため、このフラグが無いと送信済みのファイルを空ボディで
-    /// 上書きしてしまう。**失敗も「送った」に含める**のが要点で、成功時だけ立てると
-    /// 転送が失敗したあとに `Drop` が空ボディを送り、失敗したはずの宛先に 0 バイトの
-    /// ファイルができてしまう。
+    /// 0 バイトのファイルでも実体を作るため未送信なら空ボディでも送るが、確定処理は
+    /// `Drop` からも走るため、このフラグが無いと送信済みのファイルを空ボディで上書きして
+    /// しまう。**失敗も「送った」に含める**のが要点で、成功時だけ立てると転送が失敗した
+    /// あとに `Drop` が空ボディを送り、失敗したはずの宛先に 0 バイトのファイルができる。
+    ///
+    /// 「そもそも 1 度も書かれずに捨てられた writer」の判別は
+    /// [`finish`](Self::finish) の `explicit` が担う（役割が別なので両方要る）。
     uploaded: bool,
 }
 
@@ -149,6 +151,21 @@ impl Write for DropboxWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        // 明示的な `flush()`＝呼び出し元が「これで確定」と言った合図。空ファイルの確定を
+        // 許すのはこの経路だけで、`Drop` からの後始末では許さない（#1080）。
+        self.finish(true)
+    }
+}
+
+impl DropboxWriter {
+    /// `flush()` と `Drop` に共通する確定処理。
+    ///
+    /// `explicit` は明示的な `flush()` 由来かどうか。**未使用の writer が `Drop` される経路と
+    /// 区別するために必要**で、`cross_fs_copy_items` は writer を作った直後・最初の `write` の
+    /// 前にキャンセル判定と `reader.read()` を行うため、そこで中断すると 1 バイトも書かれない
+    /// まま `Drop` に来る。ここを送ってしまうと、新規コピーでは空の残骸が残り、既存ファイルへの
+    /// 上書きコピーでは**中断したはずの操作が宛先を 0 バイトにしてしまう**（`mode: overwrite`）。
+    fn finish(&mut self, explicit: bool) -> io::Result<()> {
         let data = std::mem::take(&mut self.buf);
         let session_offset = self.session_offset;
         let total = session_offset + data.len() as u64;
@@ -159,12 +176,13 @@ impl Write for DropboxWriter {
         let progress_callback = self.progress_callback.clone();
         let session_id = self.session_id.take();
 
-        // 送るものが何も無い場合でも、**まだ 1 度も送っていなければ**空ボディを送る（#1080）。
-        // Dropbox は書き込み前の実体作成を要求しない（`requires_create_before_write` が false）
-        // ため、ここで送らないと 0 バイトのファイルをコピーしたときに HTTP を 1 度も出さず、
-        // Dropbox 側にファイルが作られないまま成功扱いになる。
-        // 送信済みの場合は `Drop` からの 2 度目の `flush` で空ボディ上書きになるため何もしない。
-        if session_id.is_none() && data.is_empty() && self.uploaded {
+        // 送るものが何も無い場合でも、**明示的な `flush()` で、まだ 1 度も送っていなければ**
+        // 空ボディを送る（#1080）。Dropbox は書き込み前の実体作成を要求しない
+        // （`requires_create_before_write` が false）ため、ここで送らないと 0 バイトのファイルを
+        // コピーしたときに HTTP を 1 度も出さず、Dropbox 側にファイルが作られないまま成功扱いに
+        // なる。逆に送ってはいけないのが次の 2 つで、どちらも既存ファイルの 0 バイト上書きを招く:
+        // 送信済み（`Drop` からの 2 度目）と、明示的な `flush()` を経ていない未使用 writer の後始末。
+        if session_id.is_none() && data.is_empty() && (self.uploaded || !explicit) {
             return Ok(());
         }
 
@@ -242,6 +260,8 @@ impl Write for DropboxWriter {
 
 impl Drop for DropboxWriter {
     fn drop(&mut self) {
-        let _ = self.flush();
+        // 後始末なので `explicit = false`。書き残したデータやセッションがあれば確定するが、
+        // 1 バイトも書かれていない未使用 writer では何も送らない（#1080）。
+        let _ = self.finish(false);
     }
 }

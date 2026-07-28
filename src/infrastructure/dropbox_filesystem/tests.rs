@@ -700,6 +700,31 @@ fn open_write_empty_file_uploads_once() {
     m.assert();
 }
 
+/// 1 バイトも書かれず明示的な `flush()` も経ていない writer は、`Drop` で何も送らない（#1080）。
+///
+/// `cross_fs_copy_items` は writer を作った直後・最初の `write` の前にキャンセル判定と
+/// `reader.read()` を行うため、そこで中断すると未使用の writer が `Drop` される。ここで空ボディを
+/// 送ると `mode: overwrite` なので、**既存ファイルへの上書きコピーを中断しただけで宛先が
+/// 0 バイトになる**。空ファイルの確定を許すのは明示的な `flush()` だけ。
+#[test]
+fn open_write_unused_writer_sends_nothing_on_drop() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/upload")
+        .expect(0)
+        .with_status(200)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let writer = fs
+        .open_write(&home_url("victim.txt"), Some(5), None, None)
+        .expect("open_write should succeed");
+    // 書き込みも flush もせずに捨てる（キャンセル／読み取り失敗で中断した経路）。
+    drop(writer);
+
+    m.assert();
+}
+
 /// アップロードが失敗しても `Drop` が空ボディを送り直さない（#1080）。
 ///
 /// `flush` は `Drop` からも呼ばれる。「1 度でも送ったか」を**成功時だけ**立てると、
