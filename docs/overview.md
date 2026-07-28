@@ -128,8 +128,8 @@ cargo build --release
 
 | ドキュメント                              | 内容                             |
 | ----------------------------------------- | -------------------------------- |
-| [認証の概要](specs/auth/overview.md)      | サービス別の認証方式             |
-| [OAuth](specs/auth/oauth.md)              | OAuth 2.0 / PKCE のフロー        |
+| [認証の概要](specs/auth/overview.md)      | 認証スタックの全体像             |
+| [OAuth](specs/auth/oauth.md)              | 全サービス共通の OAuth フロー    |
 | [資格情報](specs/auth/credentials.md)     | トークン・パスワードの保護       |
 
 ### 内部機構
