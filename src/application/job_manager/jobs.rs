@@ -1043,28 +1043,37 @@ pub struct ShortcutResolveJob {
     pub view_id: crate::application::roles_updater::ViewId,
     pub link_path: PathBuf,
     pub resolver: Arc<dyn ShortcutResolver>,
-    /// `.url` のリンク先がフォルダーか確かめるためのクラウド FS 保管庫（#1055）。
-    /// 全ペイン/タブと共有する `Arc`。未ログイン等でスロットが空なら確認できないので、
-    /// 候補はフォルダー扱いにせず従来経路（ブラウザ）へ落とす。
+    /// `.url` のリンク先の種別を確かめ、ファイルなら開く URI を引くためのクラウド FS 保管庫
+    /// （#1055 / #1063）。全ペイン/タブと共有する `Arc`。未ログイン等でスロットが空なら
+    /// 確認できないので、候補はそのまま扱わず従来経路（ブラウザ）へ落とす。
     pub cloud_fs: Arc<CloudFileSystems>,
     pub shortcut_notifier: Arc<dyn super::ShortcutResolvedNotifier>,
 }
 
 impl ShortcutResolveJob {
-    /// `.url` の解決が返した**候補**のクラウドロケーションを、実体で確定させる（#1055）。
+    /// `.url` の解決が返した**候補**のクラウドロケーションを、実体で確定させる
+    /// （#1055 / #1063）。
     ///
     /// `cloud_location_for_url()` は URL の構文だけを見ており、正規 URL については
     /// フォルダーかファイルかを決められない（拡張子で推測すると `README` のような拡張子なし
     /// ファイルをフォルダーと誤判定し、遷移して列挙エラーになる）。ここでリンク先の FS へ
-    /// `get_item()` を投げ、**ディレクトリだと確認できたときだけ**遷移対象として通す。
+    /// `get_item()` を投げ、種別ごとに行き先を確定させる:
     ///
-    /// 確認できない場合（FS 未投入＝未ログイン／項目が無い／API エラー）は
+    /// - ディレクトリ → [`ShortcutTarget::Location`]（ペイン内で遷移する）
+    /// - ファイル → [`ShortcutTarget::CloudFile`]（外部で開く URI まで組み立てる、#1063）
+    ///
+    /// **ファイルの URI 組み立てをここで済ませる**のは、個人用 OneDrive の `document_url()` が
+    /// CID 解決の API 往復を伴い UI スレッドで呼べないため。振り分けそのものは
+    /// [`web_open_uri`](crate::application::web_open::web_open_uri) に集約してあり、ペイン内で
+    /// 同じファイルを開いたときと同一の結果になる（経路によって挙動が食い違わない）。
+    ///
+    /// 確認できない場合（FS 未投入＝未ログイン／項目が無い／API エラー／URL を引けない）は
     /// [`ShortcutTarget::Unresolved`] へ落とし、呼び出し側が `.url` 自体をシェルへ委譲する
     /// （＝ブラウザで開く）。無反応にはしない。
     ///
     /// 共有リンクは `get_item()` で引けない（Graph の共有リンク API は別経路）ため確認を
     /// 飛ばす。共有リンクは URL の種別マーカー（`/:f:/`）で既に判別済み。
-    fn confirm_directory(&self, target: ShortcutTarget) -> ShortcutTarget {
+    fn confirm_cloud_target(&self, target: ShortcutTarget) -> ShortcutTarget {
         let ShortcutTarget::Location(vpath) = target else {
             return target;
         };
@@ -1083,11 +1092,38 @@ impl ShortcutResolveJob {
         else {
             return ShortcutTarget::Unresolved;
         };
-        match fs.get_item(&vpath.to_fs_path()) {
+        let fs_path = vpath.to_fs_path();
+        match fs.get_item(&fs_path) {
             Ok(item) if item.file_type.is_dir() => ShortcutTarget::Location(vpath),
-            Ok(_) => ShortcutTarget::Unresolved,
+            Ok(item) => Self::cloud_file_target(fs.as_ref(), &fs_path, &item.name, vpath),
             Err(error) => {
                 log::debug!("`.url` link target check failed for {url}: {error}");
+                ShortcutTarget::Unresolved
+            }
+        }
+    }
+
+    /// リンク先のクラウド上のファイルを、外部で開く URI つきの [`ShortcutTarget::CloudFile`]
+    /// にする（#1063）。
+    ///
+    /// Web URL 能力を持たない FS（将来の追加や差し替えで起こりうる）や URL を引けない項目は
+    /// [`ShortcutTarget::Unresolved`] へ落とし、`.url` 自体をシェルへ委譲する。
+    fn cloud_file_target(
+        fs: &dyn crate::domain::file_system::FileSystem,
+        fs_path: &std::path::Path,
+        name: &str,
+        vpath: VirtualPath,
+    ) -> ShortcutTarget {
+        let Some(web_fs) = fs.as_web_openable() else {
+            return ShortcutTarget::Unresolved;
+        };
+        match crate::application::web_open::web_open_uri(web_fs, fs_path, name) {
+            Ok(uri) => ShortcutTarget::CloudFile {
+                location: vpath,
+                uri,
+            },
+            Err(error) => {
+                log::debug!("`.url` link target has no open URI for {name}: {error}");
                 ShortcutTarget::Unresolved
             }
         }
@@ -1113,7 +1149,7 @@ impl FileJob for ShortcutResolveJob {
             return Ok(());
         }
         // `.url` の候補は URL の構文だけで選ばれているので、リンク先の実体で確定させる。
-        let target = self.confirm_directory(self.resolver.resolve(&self.link_path));
+        let target = self.confirm_cloud_target(self.resolver.resolve(&self.link_path));
         // 解決後の二度目の確認。応答しない参照先で長く待った後の結果は、その間にユーザーが
         // 移動していれば捨てる（通知すると意図しない遷移やトーストになる）。
         if ctx

@@ -282,8 +282,8 @@ parentReference の組み立てだけを差し込む。
 SharePoint 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
 `WebOpenableFileSystem` を提供する。この能力は用途別に 2 メソッドを持ち（#858）、
 SharePoint では**どちらも項目パスそのもの**を返す（Graph API は呼ばない）。
-実行（Enter / ダブルクリック）時の分岐は presentation 側
-（`FileExecuteController::open_file_item`）が行う:
+実行（Enter / ダブルクリック）時の分岐は `application/web_open.rs` の
+`web_open_uri()` が行う:
 
 - Office ファイル（xlsx/docx/pptx 等）で、かつ `document_url()` が**そのファイルの直リンク**
   を返すとき → Office URI スキーム `ms-excel:ofe|u|{url}` / `ms-word:` / `ms-powerpoint:` を
@@ -291,6 +291,10 @@ SharePoint では**どちらも項目パスそのもの**を返す（Graph API �
   担う（NextFiler のトークンは渡さない）。拡張子→スキームの対応表は `domain/office_uri.rs`。
 - それ以外（Office 対象外の拡張子 `.pdf` 等、または直リンクでない URL）
   → `browser_url()` を既定ハンドラー（ブラウザ）へ渡す。
+
+この分岐は `.url`（インターネットショートカット）のリンク先が SharePoint 上のファイルだった
+場合（#1063）も同じ関数を通る。ペイン内で開いたときと `.url` 経由とで開き方が食い違わない
+ようにするため、判断はこの 1 か所だけに置く。
 
 直リンク判定は「クエリ／フラグメントを除いた URL の末尾が項目の拡張子で終わること」
 （`office_uri::office_open_uri`）。共有リンク経由の一覧（`list_sharing_url`）では項目パスが

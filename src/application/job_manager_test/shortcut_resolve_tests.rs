@@ -1,9 +1,10 @@
-//! `ShortcutResolveJob` が `.url` の候補を**リンク先の実体**で確定させることの検証（#1055）。
+//! `ShortcutResolveJob` が `.url` の候補を**リンク先の実体**で確定させることの検証
+//! （#1055 / #1063）。
 //!
 //! `cloud_location_for_url()` は URL の構文しか見ていないので、正規 URL がフォルダーか
-//! ファイルかを決められない。ジョブがリンク先の FS へ `get_item()` を投げ、ディレクトリだと
-//! 確認できたときだけ遷移対象として通す。確認できなければ `Unresolved`（＝`.url` 自体を
-//! シェルへ委譲＝ブラウザ）へ落とす。
+//! ファイルかを決められない。ジョブがリンク先の FS へ `get_item()` を投げ、ディレクトリなら
+//! 遷移対象（`Location`）、ファイルなら外部で開く URI つき（`CloudFile`）へ確定させる。
+//! どちらも確定できなければ `Unresolved`（＝`.url` 自体をシェルへ委譲＝ブラウザ）へ落とす。
 
 use crate::application::job_manager::{
     JobManager, NoopShortcutResolvedNotifier, ShortcutResolveJob, ShortcutResolvedNotifier,
@@ -81,20 +82,96 @@ fn confirms_directory_target_against_link_filesystem() {
     );
 }
 
-/// **拡張子を持たないファイル**でも、実体がディレクトリでなければ従来経路へ落とす。
+/// リンク先がファイルなら、**外部で開く URI まで確定させて**返す（#1063）。
+///
+/// Office 対象拡張子で直リンクが取れるので、ブラウザのダウンロードではなくデスクトップ
+/// Office の URI になる（ペイン内で同じファイルを Enter したときと同じ結果）。
+#[test]
+fn resolves_office_file_target_to_desktop_office_uri() {
+    let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/memo.xlsx";
+    // `mark_as_dir` しない ＝ `get_item()` はファイルとして返す。
+    let fs = Arc::new(MockFileSystem::new(vec![url]).web_openable());
+    fs.document_urls
+        .lock()
+        .unwrap()
+        .insert(std::path::PathBuf::from(url), url.to_string());
+
+    assert_eq!(
+        run_job(ShortcutTarget::Location(sharepoint(url)), Some(fs)),
+        ShortcutTarget::CloudFile {
+            location: sharepoint(url),
+            uri: format!("ms-excel:ofe|u|{url}"),
+        },
+        "Office 対象のリンク先はデスクトップ Office の URI にするべき"
+    );
+}
+
+/// Office 対象外の拡張子はブラウザ URL で開く（#1063）。
+#[test]
+fn resolves_non_office_file_target_to_browser_url() {
+    let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/spec.pdf";
+    let browser = "https://contoso.sharepoint.com/sites/Team/view/spec.pdf";
+    let fs = Arc::new(MockFileSystem::new(vec![url]).web_openable());
+    fs.browser_urls
+        .lock()
+        .unwrap()
+        .insert(std::path::PathBuf::from(url), browser.to_string());
+
+    assert_eq!(
+        run_job(ShortcutTarget::Location(sharepoint(url)), Some(fs)),
+        ShortcutTarget::CloudFile {
+            location: sharepoint(url),
+            uri: browser.to_string(),
+        }
+    );
+}
+
+/// **拡張子を持たないファイル**も、実体がファイルならファイルとして扱う（#1063）。
 ///
 /// 以前は末尾セグメントの拡張子で推測していたため、`README` のようなファイルがフォルダーと
-/// 誤判定されて遷移し、列挙エラーのトーストになっていた（ブラウザへ落ちなかった）。
+/// 誤判定されて遷移し、列挙エラーのトーストになっていた。実体で分けるので拡張子は要らない。
 #[test]
-fn falls_back_when_link_target_is_a_file() {
+fn resolves_extensionless_file_target_as_file() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/README";
-    // `mark_as_dir` しない ＝ `get_item()` はファイルとして返す。
+    let browser = "https://contoso.sharepoint.com/sites/Team/view/README";
+    let fs = Arc::new(MockFileSystem::new(vec![url]).web_openable());
+    fs.browser_urls
+        .lock()
+        .unwrap()
+        .insert(std::path::PathBuf::from(url), browser.to_string());
+
+    assert_eq!(
+        run_job(ShortcutTarget::Location(sharepoint(url)), Some(fs)),
+        ShortcutTarget::CloudFile {
+            location: sharepoint(url),
+            uri: browser.to_string(),
+        },
+        "拡張子が無くても実体がファイルならファイルとして開くべき"
+    );
+}
+
+/// リンク先はファイルだが URL を引けないときは従来経路へ落とす（無反応にしない）。
+#[test]
+fn falls_back_when_file_target_has_no_url() {
+    let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/memo.xlsx";
+    // web_openable だが URL 未登録 ＝ `document_url()` / `browser_url()` とも失敗する。
+    let fs = Arc::new(MockFileSystem::new(vec![url]).web_openable());
+
+    assert_eq!(
+        run_job(ShortcutTarget::Location(sharepoint(url)), Some(fs)),
+        ShortcutTarget::Unresolved
+    );
+}
+
+/// Web URL 能力を持たない FS のファイルも従来経路へ落とす。
+#[test]
+fn falls_back_when_link_filesystem_is_not_web_openable() {
+    let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/memo.xlsx";
     let fs = Arc::new(MockFileSystem::new(vec![url]));
 
     assert_eq!(
         run_job(ShortcutTarget::Location(sharepoint(url)), Some(fs)),
-        ShortcutTarget::Unresolved,
-        "拡張子が無くても実体がファイルならブラウザへ落とすべき"
+        ShortcutTarget::Unresolved
     );
 }
 
