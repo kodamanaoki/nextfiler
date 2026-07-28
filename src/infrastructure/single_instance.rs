@@ -27,13 +27,13 @@ use windows::core::PCWSTR;
 /// ディレクトリ判定は `is_dir` クロージャに委譲し、純粋関数としてテスト可能にする
 /// （本番は [`std::path::Path::is_dir`] を渡す）。
 ///
-/// `drives://` / `wsl://` のような疑似パス（#1073）や `https://` / `sftp://` のようなリモート
-/// パス（#1078）は、ローカルに実体が無いため `is_dir` が必ず false になる。しかしこれらは
+/// `drives://` / `wsl://` のような疑似パス（#1073）、`https://` / `sftp://` のようなリモート
+/// パス、`shell:` / `::{GUID}` のようなシェルパース名（#1078）は、ローカルに実体が無いため
+/// `is_dir` が必ず false になる（判定は [`is_non_physical_arg`]）。しかしこれらは
 /// 「親を開いて選択する対象」ではなく「開ける場所」なので `ShowFolders` 側へ入れる。
-/// これを怠ると、実ディレクトリとスキーム付きパスを混ぜて渡したときに実ディレクトリまで
-/// `ShowItems` に落ちる。
+/// これを怠ると、実ディレクトリと混ぜて渡したときに実ディレクトリまで `ShowItems` に落ちる。
 ///
-/// リモートのディレクトリ判定は通信しないと分からないので、スキーム付きパスは種別を問わず
+/// リモートのディレクトリ判定は通信しないと分からないので、物理パスでない引数は種別を問わず
 /// 一律「開ける場所」に寄せる（ファイルを渡された場合の面倒は見ない）。
 pub fn classify_paths<F>(paths: Vec<PathBuf>, is_dir: F) -> IpcCommand
 where
@@ -42,7 +42,7 @@ where
     if paths.is_empty() {
         return IpcCommand::Activate;
     }
-    if paths.iter().all(|p| is_dir(p) || is_pseudo_root_path(p)) {
+    if paths.iter().all(|p| is_dir(p) || is_non_physical_arg(p)) {
         IpcCommand::ShowFolders(paths)
     } else {
         IpcCommand::ShowItems(paths)
@@ -76,12 +76,35 @@ pub fn absolutize_arg(path: PathBuf) -> PathBuf {
     full_path_name(&path).unwrap_or(path)
 }
 
+/// argv / IPC の引数が「ローカルの物理パスではない」形か。
+///
+/// スキーム付き（`https://` / `sftp://` / `wsl://` …。判定は [`is_pseudo_root_path`]）と
+/// シェルパース名（`shell:` / `::{GUID}`）が該当する。
+///
+/// **この集合は 3 箇所で一致していなければならない**（PR#1083 レビュー P2）:
+///
+/// - [`needs_full_qualification`] — 物理パス向けのカレント基準解決を通してはいけないもの。
+/// - [`virtual_path_from_arg`] — [`VirtualPath::from_string`] に解決させるもの。
+/// - [`classify_paths`] — ローカルの `is_dir()` で判定できず「開ける場所」に寄せるもの。
+///
+/// ずれると、前処理が引数を物理パスへ変形した結果、後段の判定が空振りする。実際
+/// `shell:Desktop` は `is_pseudo_root_path` が false（`://` を含まない）なので
+/// `GetFullPathNameW` に渡され、`C:\<cwd>\shell:Desktop` になってから
+/// [`virtual_path_from_arg`] へ届いていた。
+fn is_non_physical_arg(path: &Path) -> bool {
+    is_pseudo_root_path(path)
+        || path
+            .to_str()
+            .is_some_and(VirtualPath::is_shell_parsing_name)
+}
+
 /// [`absolutize_arg`] が `GetFullPathNameW` へ渡すべきパスか。
 ///
 /// [`Path::is_absolute`] は Windows では「プレフィックス + ルートを持つ（＝完全修飾）」の意味なので、
-/// `X:foo` / `\foo` はここで `true`（要解決）になる。
+/// `X:foo` / `\foo` はここで `true`（要解決）になる。物理パスでないもの
+/// （[`is_non_physical_arg`]）はカレントと連結すると壊れるので素通しする。
 pub fn needs_full_qualification(path: &Path) -> bool {
-    !path.is_absolute() && !is_pseudo_root_path(path)
+    !path.is_absolute() && !is_non_physical_arg(path)
 }
 
 /// `GetFullPathNameW` でパスを完全修飾する。失敗時は `None`。
@@ -118,16 +141,14 @@ fn full_path_name(path: &Path) -> Option<PathBuf> {
 /// 包むと、`LocalFileSystem` の禁止文字チェックが `:` を見て「無効なファイル名です」で弾く
 /// （#1078。アドレスバー経路が動くのは、そちらが [`VirtualPath::from_string`] を通るため）。
 ///
-/// スキーム付き（[`is_pseudo_root_path`]）とシェルパース名（`::{GUID}` / `shell:`）だけを
-/// `from_string` に解決させ、残りは従来どおり物理パスとして包む。ローカルパスをあえて
-/// `from_string` に通さないのは、[`Path::to_str`] が `None` になる非 UTF-8 パスを
-/// [`Path::to_string_lossy`] で潰さずに [`PathBuf`] のまま運ぶため。Windows のファイル名は
-/// `:` を禁止しているので、物理パスがこの分岐に迷い込むことはない。
+/// 物理パスでないもの（[`is_non_physical_arg`]）だけを `from_string` に解決させ、残りは
+/// 従来どおり物理パスとして包む。ローカルパスをあえて `from_string` に通さないのは、
+/// [`Path::to_str`] が `None` になる非 UTF-8 パスを [`Path::to_string_lossy`] で潰さずに
+/// [`PathBuf`] のまま運ぶため。Windows のファイル名は `:` を禁止しているので、物理パスが
+/// この分岐に迷い込むことはない。
 pub fn virtual_path_from_arg(path: &Path) -> VirtualPath {
     match path.to_str() {
-        Some(s) if is_pseudo_root_path(path) || VirtualPath::is_shell_parsing_name(s) => {
-            VirtualPath::from_string(s)
-        }
+        Some(s) if is_non_physical_arg(path) => VirtualPath::from_string(s),
         _ => VirtualPath::from_physical(path.to_path_buf()),
     }
 }
@@ -400,6 +421,10 @@ mod tests {
             "drives://",
             "wsl://",
             "cloud://",
+            // シェルパース名は `://` を含まないので `is_pseudo_root_path` では拾えない
+            // （PR#1083 レビュー P2）。
+            "shell:Desktop",
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
         ] {
             assert!(
                 !needs_full_qualification(Path::new(p)),
@@ -471,6 +496,28 @@ mod tests {
     fn pseudo_root_is_not_qualified() {
         for p in ["drives://", "wsl://", "cloud://"] {
             assert_eq!(absolutize_arg(PathBuf::from(p)), PathBuf::from(p));
+        }
+    }
+
+    /// argv のシェルパース名（`shell:` / `::{GUID}`）は絶対化してはいけない（PR#1083 レビュー P2）。
+    /// `GetFullPathNameW` に渡すとカレントディレクトリ基準の物理パスへ変形され、
+    /// [`virtual_path_from_arg`] に届く頃には [`VirtualPath::is_shell_parsing_name`] が false に
+    /// なって `Shell` へ解決されなくなる（`absolutize_arg` を通らない IPC 直接指定でしか
+    /// シェル分岐が効かない、という不整合になる）。
+    #[test]
+    fn shell_parsing_name_arg_survives_absolutize() {
+        for p in [
+            "shell:Desktop",
+            "shell:MyComputerFolder",
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ] {
+            let abs = absolutize_arg(PathBuf::from(p));
+            assert_eq!(abs, PathBuf::from(p), "{p} は絶対化してはいけない");
+            assert!(
+                matches!(virtual_path_from_arg(&abs), VirtualPath::Shell(_)),
+                "{p} は Shell へ解決されるべき: {:?}",
+                virtual_path_from_arg(&abs)
+            );
         }
     }
 
@@ -569,6 +616,28 @@ mod tests {
                 classify_paths(paths.clone(), |_| false),
                 IpcCommand::ShowFolders(paths),
                 "{p} should be ShowFolders"
+            );
+        }
+    }
+
+    /// シェルパース名も「開ける場所」（PR#1083 レビュー P2）。実ディレクトリと混ぜたときに
+    /// 実ディレクトリまで `ShowItems` へ落とさないことまで確認する。
+    #[test]
+    fn shell_parsing_name_args_are_show_folders() {
+        for p in ["shell:Desktop", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"] {
+            let paths = vec![PathBuf::from(p)];
+            assert_eq!(
+                classify_paths(paths.clone(), |_| false),
+                IpcCommand::ShowFolders(paths),
+                "{p} should be ShowFolders"
+            );
+
+            let dir = PathBuf::from(r"C:\dir");
+            let mixed = vec![dir.clone(), PathBuf::from(p)];
+            assert_eq!(
+                classify_paths(mixed.clone(), move |q| *q == dir),
+                IpcCommand::ShowFolders(mixed),
+                "{p} と実ディレクトリの混在で ShowItems に落ちてはいけない"
             );
         }
     }
