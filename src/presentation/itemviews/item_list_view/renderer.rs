@@ -90,6 +90,23 @@ fn query_overlay_image(overlay: u8) -> Option<i32> {
     }
 }
 
+/// グリッド（#535）でシェルのオーバーレイ（#898）を重ねる矩形を求める。
+///
+/// `drawn` は実際に絵が乗った矩形（サムネイルはアスペクト比維持、大アイコンは枠の 2/3 で、
+/// どちらもセルの枠より小さくなり得る）。オーバーレイはその**左下**へ、短辺の半分の正方形で
+/// 置く。矩形いっぱいに重ねると矢印が巨大になるためで、下限は `min_size`（詳細表示と同じ
+/// 小アイコン 1 個分）、上限は `drawn` の短辺（絵からはみ出させない）。
+fn grid_overlay_rect(drawn: Rect, min_size: i32) -> Rect {
+    let short = drawn.width.min(drawn.height);
+    let size = (short / 2).max(min_size).min(short).max(1);
+    Rect {
+        x: drawn.x,
+        y: drawn.y + drawn.height - size,
+        width: size,
+        height: size,
+    }
+}
+
 /// シェル由来のオーバーレイ（#898）を枠 `(x, y, w, h)` へ重ねて描く。
 ///
 /// オーバーレイ画像はベースアイコンと同じ枠（16×16）の中に絵柄（左下の矢印等）が配置された
@@ -797,24 +814,27 @@ fn draw_grid_cell(
     } else {
         None
     };
-    if let Some(raw) = thumb_raw {
-        blit_thumbnail(hdc, raw, box_x, box_y, thumb, thumb);
+    // 実際に絵が乗った矩形を受け取る。サムネイルはアスペクト比維持、大アイコンは枠の 2/3 と、
+    // どちらも枠より小さくなり得るため、オーバーレイの位置は**枠でなく実描画矩形**を基準にする。
+    let drawn = if let Some(raw) = thumb_raw {
+        blit_thumbnail(hdc, raw, box_x, box_y, thumb, thumb)
     } else {
         // 未解決: 大アイコン（システム/カスタムイメージリスト）を枠へスケール描画する。
-        draw_grid_placeholder_icon(hdc, state, icon_ref, box_x, box_y, thumb);
+        draw_grid_placeholder_icon(hdc, state, icon_ref, box_x, box_y, thumb)
+    };
+    // シェルのオーバーレイ（#898）を実描画矩形の左下へ重ねる（矩形の算出は純関数へ分離）。
+    if let Some(r) = drawn {
+        let ov = grid_overlay_rect(r, scale(ICON_SIZE));
+        draw_shell_overlay(
+            hdc,
+            state.image_list,
+            icon_ref.overlay,
+            ov.x,
+            ov.y,
+            ov.width,
+            ov.height,
+        );
     }
-    // シェルのオーバーレイ（#898）をサムネイル/大アイコンの左下へ重ねる。枠いっぱいに重ねると
-    // 矢印が巨大になるため、枠の半分（ただし小アイコン 1 個分は確保）に収める（Explorer 準拠）。
-    let ov = (thumb / 2).max(scale(ICON_SIZE));
-    draw_shell_overlay(
-        hdc,
-        state.image_list,
-        icon_ref.overlay,
-        box_x,
-        box_y + thumb - ov,
-        ov,
-        ov,
-    );
     if let Some(g) = ghost {
         dim_end(hdc, g);
     }
@@ -851,6 +871,9 @@ fn draw_grid_cell(
 /// サムネイル未解決時のプレースホルダとして、大アイコンを枠へスケール描画する（#535）。
 /// 引くアイコン（解決済み override かモデルの仮アイコンか）の決定は呼び出し側が行う
 /// ＝シェルのオーバーレイ（#898）を重ねる側と同じ [`IconRef`] を使う。
+///
+/// 戻り値は**実際に描いた矩形**（枠より小さい）。呼び出し側がシェルのオーバーレイをその
+/// 左下へ重ねるために使う。描けなかった場合は `None`。
 fn draw_grid_placeholder_icon(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -858,7 +881,7 @@ fn draw_grid_placeholder_icon(
     box_x: i32,
     box_y: i32,
     thumb: i32,
-) {
+) -> Option<Rect> {
     unsafe {
         let icon = if icon_ref.index >= CUSTOM_ICON_BASE {
             match state.custom_image_list {
@@ -870,20 +893,30 @@ fn draw_grid_placeholder_icon(
         } else {
             ImageList_GetIcon(state.image_list, icon_ref.index, ILD_TRANSPARENT)
         };
-        if !icon.is_invalid() {
-            // 小アイコン（16px 相当）を大枠へ拡大すると粗いが、実サムネイル解決までの一時表示。
-            // 枠より小さめ（枠の 2/3）に中央配置して「アイコンらしさ」を残す。
-            let draw = (thumb * 2 / 3).max(1);
-            let dx = box_x + (thumb - draw) / 2;
-            let dy = box_y + (thumb - draw) / 2;
-            let _ = DrawIconEx(hdc, dx, dy, icon, draw, draw, 0, None, DI_NORMAL);
-            let _ = DestroyIcon(icon);
+        if icon.is_invalid() {
+            return None;
         }
+        // 小アイコン（16px 相当）を大枠へ拡大すると粗いが、実サムネイル解決までの一時表示。
+        // 枠より小さめ（枠の 2/3）に中央配置して「アイコンらしさ」を残す。
+        let draw = (thumb * 2 / 3).max(1);
+        let dx = box_x + (thumb - draw) / 2;
+        let dy = box_y + (thumb - draw) / 2;
+        let _ = DrawIconEx(hdc, dx, dy, icon, draw, draw, 0, None, DI_NORMAL);
+        let _ = DestroyIcon(icon);
+        Some(Rect {
+            x: dx,
+            y: dy,
+            width: draw,
+            height: draw,
+        })
     }
 }
 
 /// サムネイル `HBITMAP`（生ハンドル値）を枠 `(bx, by, bw, bh)` へアスペクト比維持で中央描画する。
 /// 32bpp は事前乗算アルファとして `AlphaBlend`、それ以外は `StretchBlt`（HALFTONE）で拡縮する。
+///
+/// 戻り値は**実際に描いた矩形**（アスペクト比維持のため枠より小さい辺がある）。呼び出し側が
+/// シェルのオーバーレイ（#898）をその左下へ重ねるために使う。描けなかった場合は `None`。
 fn blit_thumbnail(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     raw: isize,
@@ -891,7 +924,7 @@ fn blit_thumbnail(
     by: i32,
     bw: i32,
     bh: i32,
-) {
+) -> Option<Rect> {
     unsafe {
         let hbmp = HBITMAP(raw as *mut core::ffi::c_void);
         let mut bm = BITMAP::default();
@@ -903,7 +936,7 @@ fn blit_thumbnail(
             || bm.bmWidth <= 0
             || bm.bmHeight <= 0
         {
-            return;
+            return None;
         }
         let (sw, sh) = (bm.bmWidth, bm.bmHeight);
         // アスペクト比を保って **DPI スケール後の枠いっぱい** に収める（#535 P2）。枠は DPI に
@@ -933,6 +966,12 @@ fn blit_thumbnail(
         }
         SelectObject(mem, old);
         let _ = DeleteDC(mem);
+        Some(Rect {
+            x: dx,
+            y: dy,
+            width: dw,
+            height: dh,
+        })
     }
 }
 
@@ -1288,8 +1327,86 @@ fn draw_text(
 
 #[cfg(test)]
 mod tests {
-    use super::dim_toward;
+    use super::{Rect, dim_toward, grid_overlay_rect};
     use windows::Win32::Foundation::COLORREF;
+
+    #[test]
+    fn grid_overlay_sits_at_bottom_left_of_the_drawn_image() {
+        // 枠いっぱいのサムネイル（144×144）: 短辺の半分＝72 の正方形が左下へ。
+        let r = grid_overlay_rect(
+            Rect {
+                x: 10,
+                y: 20,
+                width: 144,
+                height: 144,
+            },
+            24,
+        );
+        assert_eq!(
+            (r.x, r.y, r.width, r.height),
+            (10, 20 + 144 - 72, 72, 72),
+            "左端は絵の左端、下端は絵の下端に揃う"
+        );
+    }
+
+    #[test]
+    fn grid_overlay_uses_short_side_of_non_square_image() {
+        // アスペクト比維持で横長になったサムネイル: 基準は短辺（高さ）。
+        let r = grid_overlay_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 144,
+                height: 80,
+            },
+            24,
+        );
+        assert_eq!((r.width, r.height), (40, 40));
+        // 下端は絵の下端（枠ではない）に揃う。
+        assert_eq!(r.y, 80 - 40);
+    }
+
+    #[test]
+    fn grid_overlay_respects_min_size_but_never_exceeds_the_image() {
+        // 絵が小さいと短辺の半分が下限を割るので下限まで持ち上げる。
+        let r = grid_overlay_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 40,
+            },
+            24,
+        );
+        assert_eq!((r.width, r.height), (24, 24));
+        // ただし絵そのものより大きくはしない（下限が短辺を超える場合）。
+        let r = grid_overlay_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+            24,
+        );
+        assert_eq!((r.width, r.height), (16, 16));
+        assert_eq!(r.y, 0, "絵と同じ大きさなら上端も一致する");
+    }
+
+    #[test]
+    fn grid_overlay_stays_positive_for_degenerate_rects() {
+        // 退化した矩形でも 0 以下の幅を `DrawIconEx` へ渡さない。
+        let r = grid_overlay_rect(
+            Rect {
+                x: 5,
+                y: 5,
+                width: 0,
+                height: 10,
+            },
+            0,
+        );
+        assert!(r.width >= 1 && r.height >= 1);
+    }
 
     #[test]
     fn dim_toward_blends_each_channel_at_50_percent() {

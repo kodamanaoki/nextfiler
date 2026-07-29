@@ -77,9 +77,11 @@
 
 | メソッド | 説明 |
 | --- | --- |
-| `apply_resolved_icon_for_node(node, icon)` | 解決済み実アイコンを反映（ロール解決完了時） |
+| `apply_resolved_icon_for_node(node, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引、#898）を反映（ロール解決完了時） |
 | `add_custom_icon(icon)` | カスタムアイコン（クラウドルートの SVG 等）をイメージリストへ追加し iIcon を返す（失敗時 -1） |
 | `apply_theme(theme, font)` | テーマとフォントを適用（ダークモード対応） |
+
+解決値はノードハンドルをキーに `TreeItemModel` が保持し、`data()` が仮アイコンへ優先適用します。シェルのオーバーレイ（ショートカットの矢印・ジャンクション等）は詳細表示と同じ経路で描かれます（[listview.md の「非同期アイコン解決」](listview.md) 参照）。カスタム（SVG）アイコンにオーバーレイは付きません。
 
 `get_handle()` / `set_focus()` / `invalidate()` / `resize()` / `set_visible()` も提供します。
 

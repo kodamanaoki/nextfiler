@@ -16,7 +16,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
 };
 use windows::Win32::UI::Shell::{
-    Common::ITEMIDLIST, SHFILEINFOW, SHGFI_OVERLAYINDEX, SHGFI_PIDL, SHGFI_SMALLICON,
+    Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_OVERLAYINDEX, SHGFI_PIDL, SHGFI_SMALLICON,
     SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHParseDisplayName,
 };
 use windows::core::PCWSTR;
@@ -31,6 +31,31 @@ fn split_overlay(raw: i32) -> IconRef {
         index: raw & 0x00FF_FFFF,
         overlay: ((raw >> 24) & 0xFF) as u8,
     }
+}
+
+/// 索引とオーバーレイの両方を得るための `SHGetFileInfoW` フラグ（#898）。
+///
+/// **`SHGFI_OVERLAYINDEX` は `SHGFI_ICON` と併用しないと効かない。** 実測（2026-07-29,
+/// `.lnk` に対して）で、`SHGFI_SYSICONINDEX | SHGFI_OVERLAYINDEX` だけだと `iIcon` は
+/// `0x00000032`（オーバーレイ 0）だが、`SHGFI_ICON` を足すと `0x02000032`（オーバーレイ 2
+/// ＝リンクの矢印）になった。MSDN の「requires that SHGFI_ICON be set as well」は正しい。
+///
+/// 代償として実 `HICON` も生成されるため、呼び出し側は必ず `DestroyIcon` する
+/// （[`icon_ref_from`] が担当）。この取得はロール解決ジョブ＝背景スレッドで走る。
+const ICON_QUERY_FLAGS: windows::Win32::UI::Shell::SHGFI_FLAGS =
+    windows::Win32::UI::Shell::SHGFI_FLAGS(
+        SHGFI_SYSICONINDEX.0 | SHGFI_SMALLICON.0 | SHGFI_OVERLAYINDEX.0 | SHGFI_ICON.0,
+    );
+
+/// [`ICON_QUERY_FLAGS`] で埋めた `SHFILEINFOW` から [`IconRef`] を作り、副産物の `HICON` を
+/// 解放する。`hIcon` を捨てないとロール解決のたびにアイコンハンドルがリークする。
+unsafe fn icon_ref_from(shfi: &SHFILEINFOW) -> IconRef {
+    if !shfi.hIcon.is_invalid() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(shfi.hIcon);
+        }
+    }
+    split_overlay(shfi.iIcon)
 }
 
 /// クラウド FS (SharePoint/OneDrive) など実ファイルが存在しない場合のアイコン取得。
@@ -101,10 +126,10 @@ pub fn get_file_icon(path: &Path) -> IconRef {
                     FILE_FLAGS_AND_ATTRIBUTES(0),
                     Some(&mut shfi),
                     std::mem::size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_OVERLAYINDEX,
+                    SHGFI_PIDL | ICON_QUERY_FLAGS,
                 );
                 windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
-                return split_overlay(shfi.iIcon);
+                return icon_ref_from(&shfi);
             }
             return IconRef::default();
         }
@@ -115,10 +140,10 @@ pub fn get_file_icon(path: &Path) -> IconRef {
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut shfi),
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_OVERLAYINDEX,
+            ICON_QUERY_FLAGS,
         );
 
-        split_overlay(shfi.iIcon)
+        icon_ref_from(&shfi)
     }
 }
 
