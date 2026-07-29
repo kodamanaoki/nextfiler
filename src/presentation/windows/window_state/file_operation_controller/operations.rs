@@ -1,6 +1,7 @@
 use super::FileOperationController;
 use super::context::OperationContext;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
+use crate::application::job_manager::DuplicateNameResolveRequest;
 use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::fs_boundary_path::join_child;
@@ -8,7 +9,6 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
 use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, SelectedEntry};
 use crate::presentation::windows::window_state::FocusedPane;
-use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::{PendingPasteMove, WindowState};
 use crate::presentation::windows::window_state::tree_controller::TreeController;
@@ -2302,57 +2302,102 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        let item = NavigationController::get_focused_item(state, active_idx)
-            .map(|item| (item.path.clone(), item.name.clone()));
-
-        if let Some((path, name)) = item {
-            // 複製先は「いま開いているフォルダー」。GD のフラット ID パス
-            // (`gdrive://{id}`) では `src.parent()` が複製先を導けないため、
-            // 現在ディレクトリを明示的に渡す。
-            // 複製先も FS 境界のパスで渡す（接続型で正規 URL になるのを避ける）。
-            let dest_dir = state.ui.pane_manager.panes[active_idx]
-                .get_current_path()
-                .fs_boundary_path();
-            Self::handle_duplicate_path(state, path, name, dest_dir, window);
-        } else {
+    /// フォーカス項目の複製を始める（`B` / `IDM_FILE_DUPLICATE`）。
+    ///
+    /// **一意名の解決はここで行わない**（#1087）。判定は `exists` / `resolve_existing` の
+    /// 呼び出しで、クラウド FS では `block_on_async` の同期 HTTP になる。しかも探索は既存の
+    /// `foo~1`, `foo~2` … を 1 つずつ潰していくので、**同じ項目を繰り返し複製するほど往復が
+    /// 増える**。UI スレッドで回すと入力ダイアログが出るまでウィンドウが固まり、応答しない
+    /// サーバーではタイムアウトまで戻らない。
+    ///
+    /// 解決は Concurrent レーンの [`DuplicateNameResolveJob`] へ出し、完了通知
+    /// （`AppMessage::DuplicateNameResolved`）を受けてから入力ダイアログを開く
+    /// （[`Self::handle_duplicate_name_resolved`]）。`.lnk` の参照先解決（#1054）と同じ形。
+    ///
+    /// 新規ファイル作成（#1079）のように解決ごとジョブへ委ねられないのは、複製名が**入力
+    /// ダイアログの初期値**だから。名前はユーザーが確定してから投入するので、Undo レコードは
+    /// 従来どおり投入時に組み立てられる（完了通知での確定は要らない）。
+    ///
+    /// `JobManager` が無い場合（テスト・ヘッドレス）は解決を投入できないので何もしない。
+    ///
+    /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
+    pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize) {
+        let Some((source, display_name)) =
+            NavigationController::get_focused_item(state, active_idx)
+                .map(|item| (item.path.clone(), item.name.clone()))
+        else {
             LayoutController::restore_focus(state);
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(active_idx) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        // 複製先は「いま開いているフォルダー」。GD のフラット ID パス (`gdrive://{id}`) では
+        // `src.parent()` が複製先を導けないため、現在ディレクトリを明示的に渡す。複製先も
+        // FS 境界のパスで渡す（接続型で正規 URL になるのを避ける）。
+        let dest_dir = pane.get_current_path().fs_boundary_path();
+        let (view_id, fs) = (pane.active_tab().view_id, pane.get_current_fs());
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        // 直前の解決が未完了なら破棄する（どのペインの分でも。待ちは 1 個しか持たないので、
+        // 残しても受信側で捨てられる）。連打で入力ダイアログが後から次々開くのを防ぐ。
+        if let Some((_, old)) = state.ui.in_flight_duplicate_name.take() {
+            jm.request_cancel(old);
         }
+        let job_id = jm.request_resolve_duplicate_name(DuplicateNameResolveRequest {
+            pane_index: active_idx,
+            view_id,
+            source,
+            display_name,
+            dest_dir,
+            fs,
+        });
+        state.ui.in_flight_duplicate_name = Some((active_idx, job_id));
     }
 
-    pub fn handle_duplicate_path(
+    /// 背景ジョブが解決した複製の一意名を受け取り、入力ダイアログを開いて複製を投入する
+    /// （#1087）。
+    ///
+    /// 陳腐化した結果は捨てる。判定は `.lnk` の参照先解決（#1054）と同じ 2 段:
+    ///
+    /// 1. 投入時に保持した `JobId` と一致すること（一致しなければ**より新しい**要求が走って
+    ///    いるので、その待ちを壊さないよう何も触らずに戻る）。
+    /// 2. 投入元のタブが今もそのペインの active tab であること。タブ切替は `refresh_pane()`
+    ///    ＝`NavKind::Replace` なのでナビゲーション側のキャンセル対象外で、これが無いと解決の
+    ///    完了前に切り替えた／閉じた場合に、別のタブを見ているユーザーの前にダイアログが開く。
+    ///
+    /// 複製先の FS とフォルダーはペイロードが運ぶものを使い、受信時のアクティブペインから
+    /// 引き直さない。完了までにアクティブペインが別へ移っていても、**投入元の場所へ**複製する。
+    pub fn handle_duplicate_name_resolved(
         state: &mut WindowState,
-        path: PathBuf,
-        display_name: String,
-        dest_dir: PathBuf,
         window: HWND,
+        payload: crate::application::job_manager::DuplicateNameResolvedPayload,
     ) {
-        let ctx = OperationContext::from_state(state);
-        // 一意名は実名 (`display_name`) と複製先フォルダーを基底に生成する。パス由来の
-        // `file_name()` を使うと GD では既定名が file_id になるため避ける。
-        let name_base = dest_dir.join(&display_name);
-        let unique_name = FileOperationLogic::generate_unique_name(&name_base, |dir, name| {
-            // ID ベース FS(GD) は resolve_existing で実体を引く。それ以外（パス/URL ベース）は
-            // 合成パスの exists で確認する。job_manager の存在判定と同じ規約。
-            match ctx.active_fs.as_writable() {
-                Some(w) => match w.resolve_existing(dir, name) {
-                    Ok(Some(_)) => true,
-                    Ok(None) if !w.requires_create_before_write() => {
-                        ctx.active_fs.exists(&dir.join(name))
-                    }
-                    _ => false,
-                },
-                None => ctx.active_fs.exists(&dir.join(name)),
-            }
-        });
-        let title = crate::fl!("op-duplicate-title");
+        if state.ui.in_flight_duplicate_name.map(|(_, id)| id) != Some(payload.job_id) {
+            return;
+        }
+        let current_view = state
+            .ui
+            .pane_manager
+            .panes
+            .get(payload.pane_index)
+            .map(|pane| pane.active_tab().view_id);
+        state.ui.in_flight_duplicate_name = None;
+        if current_view != Some(payload.view_id) {
+            return;
+        }
 
+        let ctx = OperationContext::from_state(state);
+        let title = crate::fl!("op-duplicate-title");
         if let Some(new_name) = ctx
             .dialog_service
             .show_input_dialog(
                 window,
                 title.as_str(),
-                &unique_name,
+                &payload.unique_name,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -2362,25 +2407,28 @@ impl FileOperationController {
                 log::error!("show_input_dialog failed: {}", e);
                 None
             })
-            .filter(|name| name != &display_name && !name.is_empty())
+            .filter(|name| name != &payload.display_name && !name.is_empty())
         {
             state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
-            let created = dest_dir.join(&new_name);
+            // FS 境界のパスは `join_child` で組み立てる。`dest_dir.join(name)` は Windows で
+            // `\` を挿し、URL / サーバー絶対パス / ID チェーンに対して規約を破る（#1086 と同型。
+            // ここは `OperationRecord::Create.created` ＝ Undo が消しに行く対象）。
+            let created = join_child(&payload.dest_dir, &new_name);
             let record = OperationRecord::Create {
-                fs: ctx.active_fs.clone(),
+                fs: payload.fs.clone(),
                 created,
                 name: new_name.clone(),
                 kind: CreateKind::Duplicate {
-                    source: path.clone(),
-                    dest_dir: dest_dir.clone(),
+                    source: payload.source.clone(),
+                    dest_dir: payload.dest_dir.clone(),
                 },
             };
-            Self::with_job_manager_recorded(state, Some(record), |fs| {
-                fs.request_duplicate_item(
-                    path,
-                    dest_dir,
+            Self::with_job_manager_recorded(state, Some(record), |jm| {
+                jm.request_duplicate_item(
+                    payload.source,
+                    payload.dest_dir,
                     new_name,
-                    ctx.active_fs,
+                    payload.fs,
                     Some(window.into()),
                 )
             });

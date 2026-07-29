@@ -27,9 +27,10 @@ impl FileOperationController {
         } = payload;
 
         // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` / `PreviewJob` /
-        // `ShortcutResolveJob` (Concurrent レーン) は専用経路 `AppMessage::ListDirComplete` /
-        // `AppMessage::TreeExpandComplete` / `AppMessage::RoleResolved` /
-        // `AppMessage::PreviewReady` / `AppMessage::ShortcutResolved` で結果データを運ぶため、汎用の進捗
+        // `ShortcutResolveJob` / `DuplicateNameResolveJob` (Concurrent レーン) は専用経路
+        // `AppMessage::ListDirComplete` / `AppMessage::TreeExpandComplete` /
+        // `AppMessage::RoleResolved` / `AppMessage::PreviewReady` / `AppMessage::ShortcutResolved` /
+        // `AppMessage::DuplicateNameResolved` で結果データを運ぶため、汎用の進捗
         // ダイアログ・processing カウント・`refresh_ui_after_op` (= refresh_all_panes + sync_tree)
         // には載せない。(run_job が必ず notify_complete を呼ぶための無視ガード)。ここを抜くと、
         // 各読み取り系ジョブの完了で全ペイン再列挙が走り、その結果さらに読み取り系ジョブが投入
@@ -40,6 +41,7 @@ impl FileOperationController {
             || op_type == crate::application::job_manager::file_op::ROLE_RESOLVE
             || op_type == crate::application::job_manager::file_op::PREVIEW
             || op_type == crate::application::job_manager::file_op::RESOLVE_SHORTCUT
+            || op_type == crate::application::job_manager::file_op::RESOLVE_DUPLICATE_NAME
         {
             return;
         }
@@ -451,6 +453,9 @@ mod tests {
             shortcut_resolved_notifier: Arc::new(
                 crate::application::job_manager::NoopShortcutResolvedNotifier,
             ),
+            duplicate_name_resolved_notifier: Arc::new(
+                crate::application::job_manager::NoopDuplicateNameResolvedNotifier,
+            ),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),
@@ -506,6 +511,7 @@ mod tests {
             active_shell_menu: None,
             clipboard: Default::default(),
             in_flight_shortcut: None,
+            in_flight_duplicate_name: None,
         };
 
         (WindowState { ui, services }, dialog_service, file_system)
@@ -997,6 +1003,221 @@ mod tests {
         assert_eq!(folders.len(), 1);
         // 登録フォルダーは canonical URL 形式で保存される
         assert_eq!(folders[0].path, "file:///C:/");
+    }
+
+    // ─── 複製（#1087）───────────────────────────────────────────────────
+    // 一意名の解決は UI スレッドで行わず、Concurrent レーンの `DuplicateNameResolveJob` へ
+    // 出して完了通知でダイアログを開く。ここでは「投入側が FS を触らないこと」と「受信側の
+    // 陳腐化判定・パス組み立て」を見る。
+
+    /// SharePoint 相当の FS 境界パス（URL）。`join_child` の検証に使う。
+    const CLOUD_DIR: &str = "https://example.sharepoint.com/Shared%20Documents/Folder1";
+
+    fn duplicate_payload(
+        state: &WindowState,
+        job_id: crate::application::job_manager::JobId,
+        fs: Arc<dyn crate::domain::FileSystem>,
+    ) -> crate::application::job_manager::DuplicateNameResolvedPayload {
+        crate::application::job_manager::DuplicateNameResolvedPayload {
+            job_id,
+            pane_index: 0,
+            view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
+            source: PathBuf::from(format!("{CLOUD_DIR}/foo.txt")),
+            display_name: "foo.txt".to_string(),
+            dest_dir: PathBuf::from(CLOUD_DIR),
+            fs,
+            unique_name: "foo~1.txt".to_string(),
+        }
+    }
+
+    /// #1087: 複製の投入側は一意名を解決しない（＝UI スレッドで FS を触らない）。
+    ///
+    /// 解決は `exists` / `resolve_existing` の呼び出しで、クラウド FS では同期 HTTP になる。
+    /// ここが FS を叩いていたら、入力ダイアログが出るまでウィンドウが固まる。
+    #[test]
+    fn duplicate_submits_resolution_without_touching_fs() {
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let lv = single_selected_lv("foo.txt", "C:\\foo.txt");
+        lv.selected_index.lock().unwrap().replace(0);
+        pane.active_tab_mut().list_view = Some(lv);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let calls_before = fs.get_calls().len();
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert!(
+            state.ui.in_flight_duplicate_name.is_some(),
+            "解決ジョブを投入して待ちに入るべき"
+        );
+        assert_eq!(
+            fs.get_calls().len(),
+            calls_before,
+            "投入側で存在判定を行ってはいけない（UI スレッドの同期 HTTP になる）: {:?}",
+            fs.get_calls()
+        );
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "名前が決まる前に入力ダイアログを開いてはいけない"
+        );
+    }
+
+    /// #1087: 解決結果を受け取ってからダイアログを開き、初期値に一意名を入れる。
+    /// 確定後の `OperationRecord::Create.created` は `join_child` で組み立てること
+    /// （`dest_dir.join(name)` は Windows で `\` を挿し、URL に対して規約を破る。#1086 と同型）。
+    #[test]
+    fn duplicate_opens_dialog_with_resolved_name_and_joins_with_slash() {
+        use crate::presentation::windows::window_state::undo_controller::{
+            CreateKind, JobHistoryContext, OperationRecord,
+        };
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        dialog_service.push_input_result(Some("foo~1.txt".to_string()));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = duplicate_payload(&state, job_id, fs.clone());
+
+        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+
+        let calls = dialog_service.input_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "解決結果を受けてダイアログを開くべき");
+        assert_eq!(calls[0].1, "foo~1.txt", "初期値は解決した一意名であるべき");
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "受理した解決は待ちから外すべき"
+        );
+
+        let created = state
+            .ui
+            .undo
+            .pending
+            .values()
+            .find_map(|ctx| match ctx {
+                JobHistoryContext::Forward(OperationRecord::Create {
+                    created,
+                    kind: CreateKind::Duplicate { .. },
+                    ..
+                }) => Some(created.clone()),
+                _ => None,
+            })
+            .expect("複製の Create レコードが pending にあるべき");
+        // `PathBuf` の `==` は Windows で `/` と `\` を同一視するため素通りする（#958 / #1086）。
+        // 文字列で見ること。
+        assert_eq!(
+            created.to_string_lossy(),
+            format!("{CLOUD_DIR}/foo~1.txt"),
+            "FS 境界のパスは `/` で組み立てるべき"
+        );
+    }
+
+    /// #1087: 古い解決結果（より新しい要求が走っている）は捨てる。ダイアログを開くと、待って
+    /// いる新しい解決の結果と二重にダイアログが出る。
+    #[test]
+    fn stale_duplicate_resolution_is_ignored() {
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+        let newer = crate::application::job_manager::JobId::from_raw(2);
+        state.ui.in_flight_duplicate_name = Some((0, newer));
+        let payload = duplicate_payload(
+            &state,
+            crate::application::job_manager::JobId::from_raw(1),
+            fs,
+        );
+
+        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "古い解決でダイアログを開いてはいけない"
+        );
+        assert_eq!(
+            state.ui.in_flight_duplicate_name,
+            Some((0, newer)),
+            "新しい要求の待ちを壊してはいけない"
+        );
+    }
+
+    /// #1087: 待ちを捨てるのは**投入元ペインの移動だけ**。待ちは UI 全体で 1 個なので、ペインを
+    /// 見ずに捨てると、ペイン 0 で複製の解決を待っている間にペイン 1 を移動しただけで、ペイン 0 の
+    /// 入力ダイアログが無言で開かなくなる（解決中も UI が応答するようになった #1087 以降、その
+    /// 操作は現実に可能）。
+    #[test]
+    fn other_panes_navigation_keeps_pending_duplicate_resolution() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let pane2 = crate::presentation::components::pane::Pane::new(
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+            state.services.file_system.clone(),
+            state.services.file_system.clone(),
+            state.services.cloud_fs.clone(),
+            state.services.auth_services.clone(),
+            state.services.sftp_connections.clone(),
+            state.services.ftp_connections.clone(),
+            state.services.webdav_connections.clone(),
+            Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
+            vec![],
+        );
+        state.ui.pane_manager.panes.push(pane2);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+
+        // ペイン 1 が別フォルダーへ移動する（ペイン 0 のタブは動いていない）。
+        NavigationController::navigate_to_path(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            1,
+            VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+        assert_eq!(
+            state.ui.in_flight_duplicate_name,
+            Some((0, job_id)),
+            "別ペインの移動で投入元ペインの解決待ちを捨ててはいけない"
+        );
+
+        // 投入元ペインが動いたときは捨てる。
+        NavigationController::navigate_to_path(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "投入元ペインが移動したら解決待ちは捨てるべき"
+        );
+    }
+
+    /// #1087: 解決の完了前にタブを切り替えたら結果を適用しない。タブ切替は `refresh_pane()`
+    /// ＝`NavKind::Replace` なのでナビゲーション側のキャンセル対象外で、`JobId` だけで照合すると
+    /// 別のタブを見ているユーザーの前にダイアログが開く。
+    #[test]
+    fn duplicate_resolution_from_another_tab_is_ignored() {
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let mut payload = duplicate_payload(&state, job_id, fs);
+        payload.view_id = crate::application::roles_updater::ViewId(u64::MAX);
+
+        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "投入元と別のタブでダイアログを開いてはいけない"
+        );
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "自分の解決は完了したので待ちからは外すべき"
+        );
     }
 
     #[test]

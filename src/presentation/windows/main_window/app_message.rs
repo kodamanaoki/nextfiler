@@ -11,8 +11,8 @@
 //! 揃うため、送信失敗時の自己回収が monomorphic な 1 本で済み、キャスト型消去の危険が消える。
 
 use crate::application::job_manager::{
-    JobId, ListDirCompletion, ListDirPartial, PreviewReadyPayload, RoleResolvedPayload,
-    ShortcutResolvedPayload, SortDoneCompletion, TreeExpansionCompletion,
+    DuplicateNameResolvedPayload, JobId, ListDirCompletion, ListDirPartial, PreviewReadyPayload,
+    RoleResolvedPayload, ShortcutResolvedPayload, SortDoneCompletion, TreeExpansionCompletion,
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
@@ -50,6 +50,9 @@ pub enum AppMessage {
     /// ファイルなら Office URI（#1063）、一般 Web URL ならブラウザへ渡す。
     /// 解決中に移動していれば結果は捨てる。
     ShortcutResolved(ShortcutResolvedPayload),
+    /// 複製の一意名解決完了（#1087）。受け取ってから複製の入力ダイアログを開く。解決中に
+    /// 移動していれば結果は捨てる（今いる場所と無関係なダイアログを開かない）。
+    DuplicateNameResolved(DuplicateNameResolvedPayload),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 

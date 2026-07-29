@@ -61,6 +61,9 @@ impl WindowState {
         shortcut_resolved_notifier: Arc<
             dyn crate::application::job_manager::ShortcutResolvedNotifier,
         >,
+        duplicate_name_resolved_notifier: Arc<
+            dyn crate::application::job_manager::DuplicateNameResolvedNotifier,
+        >,
         auth_services: Arc<AuthServices>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
@@ -271,6 +274,7 @@ impl WindowState {
             active_shell_menu: None,
             clipboard: Default::default(),
             in_flight_shortcut: None,
+            in_flight_duplicate_name: None,
         };
 
         let services = WindowServices {
@@ -292,6 +296,7 @@ impl WindowState {
             sort_done_notifier,
             preview_ready_notifier,
             shortcut_resolved_notifier,
+            duplicate_name_resolved_notifier,
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             preview_resolver: Arc::new(

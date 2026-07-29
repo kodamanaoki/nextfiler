@@ -1,5 +1,3 @@
-use std::path::Path;
-
 pub struct FileOperationLogic;
 
 impl FileOperationLogic {
@@ -24,45 +22,6 @@ impl FileOperationLogic {
             op::SYNC_APPLY => crate::fl!("progress-operation-sync-apply"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
-    }
-
-    pub fn generate_unique_name<F>(path: &Path, exists_check: F) -> String
-    where
-        F: Fn(&Path, &str) -> bool,
-    {
-        let file_name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let mut base_name = file_name.clone();
-        let mut extension = String::new();
-
-        if let Some(stem) = path.file_stem() {
-            base_name = stem.to_string_lossy().to_string();
-            if let Some(ext) = path.extension() {
-                extension = format!(".{}", ext.to_string_lossy());
-            }
-        }
-
-        let mut counter = 1;
-        if let Some(tilde_pos) = base_name.rfind('~') {
-            let suffix = &base_name[tilde_pos + 1..];
-            if let Ok(existing_num) = suffix.parse::<u32>() {
-                base_name = base_name[..tilde_pos].to_string();
-                counter = existing_num + 1;
-            }
-        }
-
-        let parent = path.parent().unwrap_or(path);
-        let mut unique_name = format!("{}~{}{}", base_name, counter, extension);
-
-        while exists_check(parent, &unique_name) {
-            counter += 1;
-            unique_name = format!("{}~{}{}", base_name, counter, extension);
-        }
-
-        unique_name
     }
 }
 
@@ -105,47 +64,5 @@ mod tests {
         // If it's the unknown fallback, it usually contains the op_type number
         // or the message key itself depending on how fl! is mocked or configured.
         assert!(name.contains("999") || name.contains("op-unknown"));
-    }
-
-    #[test]
-    fn test_generate_unique_name_no_conflict() {
-        let name = FileOperationLogic::generate_unique_name(
-            Path::new("/parent/foo.txt"),
-            |_dir, _name| false,
-        );
-        assert_eq!(name, "foo~1.txt");
-    }
-
-    #[test]
-    fn test_generate_unique_name_finds_next_free_slot() {
-        let existing: std::collections::HashSet<&str> =
-            ["foo~1.txt", "foo~2.txt"].into_iter().collect();
-        let name =
-            FileOperationLogic::generate_unique_name(Path::new("/parent/foo.txt"), |_dir, name| {
-                existing.contains(name)
-            });
-        assert_eq!(name, "foo~3.txt");
-    }
-
-    #[test]
-    fn test_generate_unique_name_single_existing() {
-        let existing: std::collections::HashSet<&str> = ["foo~1.txt"].into_iter().collect();
-        let name =
-            FileOperationLogic::generate_unique_name(Path::new("/parent/foo.txt"), |_dir, name| {
-                existing.contains(name)
-            });
-        assert_eq!(name, "foo~2.txt");
-    }
-
-    #[test]
-    fn test_generate_unique_name_input_already_has_tilde() {
-        // 入力が既にチルダ連番付き (`foo~1.txt`) の場合は次番号から探索し、
-        // 空きが埋まっていれば更に進める。
-        let existing: std::collections::HashSet<&str> = ["foo~2.txt"].into_iter().collect();
-        let name = FileOperationLogic::generate_unique_name(
-            Path::new("/parent/foo~1.txt"),
-            |_dir, name| existing.contains(name),
-        );
-        assert_eq!(name, "foo~3.txt");
     }
 }

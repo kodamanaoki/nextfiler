@@ -1,8 +1,9 @@
 use crate::application::job_manager::{
-    FileOperationNotifier, JobId, ListDirCompletion, ListDirPartial, ListDirectoryNotifier,
-    PreviewReadyNotifier, PreviewReadyPayload, RoleResolvedNotifier, RoleResolvedPayload,
-    ShortcutResolvedNotifier, ShortcutResolvedPayload, SortDoneCompletion, SortDoneNotifier,
-    TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier,
+    DuplicateNameResolvedNotifier, DuplicateNameResolvedPayload, FileOperationNotifier, JobId,
+    ListDirCompletion, ListDirPartial, ListDirectoryNotifier, PreviewReadyNotifier,
+    PreviewReadyPayload, RoleResolvedNotifier, RoleResolvedPayload, ShortcutResolvedNotifier,
+    ShortcutResolvedPayload, SortDoneCompletion, SortDoneNotifier, TransferUndoInfo,
+    TreeExpansionCompletion, TreeExpansionNotifier,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
@@ -179,6 +180,19 @@ impl ShortcutResolvedNotifier for FileOperationWindowsNotifier {
         post_app_message(
             HWND(hwnd_val as *mut _),
             AppMessage::ShortcutResolved(payload),
+        );
+    }
+}
+
+impl DuplicateNameResolvedNotifier for FileOperationWindowsNotifier {
+    fn notify_duplicate_name_resolved(&self, payload: DuplicateNameResolvedPayload) {
+        let hwnd_val = self.hwnd.load(Ordering::Relaxed);
+        if hwnd_val == 0 {
+            return;
+        }
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::DuplicateNameResolved(payload),
         );
     }
 }

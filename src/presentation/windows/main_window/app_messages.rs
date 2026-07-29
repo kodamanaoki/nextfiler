@@ -291,6 +291,15 @@ pub unsafe fn handle(
                     );
                 }
             }
+            AppMessage::DuplicateNameResolved(payload) => {
+                if !state_ptr.is_null() {
+                    FileOperationController::handle_duplicate_name_resolved(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        payload,
+                    );
+                }
+            }
             AppMessage::TreeExpandComplete(completion) => {
                 if !state_ptr.is_null() {
                     TreeController::handle_tree_expansion_complete(

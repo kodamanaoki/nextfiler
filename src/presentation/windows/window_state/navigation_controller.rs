@@ -451,6 +451,20 @@ impl NavigationController {
         if moves_elsewhere && let Some(pending) = state.ui.in_flight_shortcut.take() {
             jm.request_cancel(pending);
         }
+        // #1087: 進行中の複製一意名解決を捨てる。解決先は移動前のフォルダーなので、後から届いた
+        // 結果でダイアログを開くと、今いる場所と無関係な項目の複製が始まってしまう。同一パスの
+        // 再列挙（`Replace`）では複製先が変わらないので保持する。
+        //
+        // 捨てるのは**投入元ペインが移動したときだけ**。待ちは UI 全体で 1 個なので、ペインを
+        // 見ずに捨てると別ペインの移動が無関係な解決を巻き込み、投入元ペインの入力ダイアログが
+        // 無言で開かなくなる（解決中も UI が応答する #1087 以降、その操作は現実に可能）。
+        if moves_elsewhere
+            && let Some((owner, pending)) = state.ui.in_flight_duplicate_name
+            && owner == pane_index
+        {
+            state.ui.in_flight_duplicate_name = None;
+            jm.request_cancel(pending);
+        }
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
             return;
         };
@@ -605,6 +619,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
         );
         state.services.job_manager = Some(jm);
 
@@ -680,6 +695,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
         );
         state.services.job_manager = Some(jm);
     }

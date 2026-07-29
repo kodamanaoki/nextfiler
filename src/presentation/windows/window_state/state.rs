@@ -90,6 +90,9 @@ pub struct WindowServices {
     /// `ShortcutResolveJob` の結果通知先（#1054）。`WM_APP` で UI スレッドへ運ぶ。
     pub shortcut_resolved_notifier:
         Arc<dyn crate::application::job_manager::ShortcutResolvedNotifier>,
+    /// `DuplicateNameResolveJob` の結果通知先（#1087）。`WM_APP` で UI スレッドへ運ぶ。
+    pub duplicate_name_resolved_notifier:
+        Arc<dyn crate::application::job_manager::DuplicateNameResolvedNotifier>,
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,
@@ -205,6 +208,18 @@ pub struct UIState {
     /// （`NavigationController::request_navigation`）でキャンセルし、古い結果を捨てる。
     /// 受信側は本値と `job_id` が一致する結果だけを採用する。
     pub in_flight_shortcut: Option<crate::application::job_manager::JobId>,
+
+    /// 進行中の複製（duplicate）一意名解決ジョブ（#1087）。`(投入元ペイン, JobId)`。
+    ///
+    /// 解決はクラウド FS で同期 HTTP になり待たされうるので、次の複製と**投入元ペインの**
+    /// ナビゲーションでキャンセルし、古い結果を捨てる。受信側は `JobId` が一致する結果だけを
+    /// 採用する（一致しなければより新しい要求が走っているので、入力ダイアログを二重に開かない）。
+    ///
+    /// 投入元ペインを併せて持つのは、**別ペインの移動でこの解決を巻き込まないため**。UI 全体で
+    /// 1 個しか持たないので、ペインを見ずに捨てると「ペイン 0 で複製の解決を待っている間に
+    /// ペイン 1 を移動したら、ペイン 0 の入力ダイアログが無言で開かなくなる」が起きる
+    /// （解決中も UI が応答するようになった #1087 以降、その操作は現実に可能）。
+    pub in_flight_duplicate_name: Option<(usize, crate::application::job_manager::JobId)>,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着

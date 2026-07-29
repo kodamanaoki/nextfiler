@@ -512,6 +512,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
         ));
         rx
     }
