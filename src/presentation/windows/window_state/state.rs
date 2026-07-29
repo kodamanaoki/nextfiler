@@ -203,11 +203,20 @@ pub struct UIState {
     /// 自分が載せたデータがまだ current のときだけフラッシュする。
     pub clipboard: crate::presentation::itemviews::clipboard::ClipboardState,
 
-    /// 進行中のショートカット（`.lnk`）参照先解決ジョブ（#1054）。解決は応答しない参照先で
-    /// 待たされうるので、次の「開く」と**あらゆるナビゲーション**
-    /// （`NavigationController::request_navigation`）でキャンセルし、古い結果を捨てる。
-    /// 受信側は本値と `job_id` が一致する結果だけを採用する。
-    pub in_flight_shortcut: Option<crate::application::job_manager::JobId>,
+    /// 進行中のリンク項目（`.lnk` / `.url`）参照先解決ジョブ（#1054）。`(投入元ペイン, JobId)`。
+    ///
+    /// 解決は応答しない参照先で待たされうるので、次の「開く」と**投入元ペインの**ナビゲーション
+    /// （`NavigationController::request_navigation`）でキャンセルし、古い結果を捨てる。受信側は
+    /// 本値の `JobId` が一致する結果だけを採用する。
+    ///
+    /// 投入元ペインを併せて持つのは、**別ペインの移動でこの解決を巻き込まないため**（#1106）。
+    /// UI 全体で 1 個しか持たないので、ペインを見ずに捨てると「ペイン 0 でリンクの解決を
+    /// 待っている間にペイン 1 を移動したら、ペイン 0 の『開く』が無反応で終わる」が起きる
+    /// （解決を背景化した #1054 以降、その操作は現実に可能）。[`in_flight_duplicate_name`] と
+    /// 同じ形（#1087）。
+    ///
+    /// [`in_flight_duplicate_name`]: Self::in_flight_duplicate_name
+    pub in_flight_shortcut: Option<(usize, crate::application::job_manager::JobId)>,
 
     /// 進行中の複製（duplicate）一意名解決ジョブ（#1087）。`(投入元ペイン, JobId)`。
     ///

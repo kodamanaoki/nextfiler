@@ -142,6 +142,9 @@ impl FileExecuteController {
     /// 直前の解決が未完了なら破棄する。応答しない参照先を開いた後に別のリンク項目を開いたとき、
     /// 古い結果が後から届いて意図しない遷移を起こすのを防ぐ。
     ///
+    /// 待ちには**投入元ペイン**を併せて持たせる。別ペインの移動でこの解決が巻き込まれないように
+    /// するため（#1106。キャンセル判定は `NavigationController::request_navigation`）。
+    ///
     /// `JobManager` が無い場合（テスト・ヘッドレス）は投入できないので `false` を返し、
     /// 従来経路（リンク項目自体を開く）へ落とす。無反応にはしない。
     fn request_link_resolution(
@@ -160,7 +163,9 @@ impl FileExecuteController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return false;
         };
-        if let Some(old) = state.ui.in_flight_shortcut.take() {
+        // 新規投入では**どのペインの分でも**破棄する。待ちは 1 個しか持てないので、残しても
+        // 受信側で `JobId` 不一致として捨てられる分の往復が無駄になるだけ（#1087 と同じ扱い）。
+        if let Some((_, old)) = state.ui.in_flight_shortcut.take() {
             jm.request_cancel(old);
         }
         let job_id = jm.request_resolve_shortcut(
@@ -175,7 +180,7 @@ impl FileExecuteController {
             state.services.shortcut_resolver.clone(),
             state.services.cloud_fs.clone(),
         );
-        state.ui.in_flight_shortcut = Some(job_id);
+        state.ui.in_flight_shortcut = Some((pane_index, job_id));
         true
     }
 
@@ -207,7 +212,7 @@ impl FileExecuteController {
         window: HWND,
         payload: crate::application::job_manager::ShortcutResolvedPayload,
     ) {
-        if state.ui.in_flight_shortcut != Some(payload.job_id) {
+        if state.ui.in_flight_shortcut.map(|(_, id)| id) != Some(payload.job_id) {
             return;
         }
         let current_view = state
@@ -419,7 +424,7 @@ mod tests {
     use super::*;
     use crate::application::job_manager::{JobManager, ListDirCompletion, ListDirectoryNotifier};
     use crate::presentation::windows::window_state::pane_test_support::{
-        create_test_state_observing_dialogs, create_test_state_with_fs,
+        create_test_state_observing_dialogs, create_test_state_with_fs, push_second_pane,
     };
     use crate::tests::mocks::MockFileSystem;
     use crate::tests::mocks::file_system_mock::CallLog;
@@ -475,6 +480,7 @@ mod tests {
             job_id: state
                 .ui
                 .in_flight_shortcut
+                .map(|(_, id)| id)
                 .expect("解決ジョブが投入済みのはず"),
             pane_index: 0,
             view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
@@ -1298,6 +1304,7 @@ mod tests {
         let pending = state
             .ui
             .in_flight_shortcut
+            .map(|(_, id)| id)
             .expect("解決ジョブが投入済みのはず");
 
         // ユーザーが別の場所へ移動する。
@@ -1327,6 +1334,63 @@ mod tests {
         assert!(
             state.ui.in_flight_shortcut.is_none(),
             "捨てた解決で状態を書き換えないべき"
+        );
+    }
+
+    /// 捨てるのは**投入元ペインの移動だけ**（#1106）。待ちは UI 全体で 1 個なので、ペインを
+    /// 見ずに捨てると、ペイン 0 でリンクの解決を待っている間にペイン 1 を移動しただけで
+    /// ペイン 0 の「開く」が無反応で終わる（解決を背景化した #1054 以降、その操作は現実に可能）。
+    /// トーストもエラーも出ない無反応なので、実機では原因が分かりにくい。
+    ///
+    /// #1087 の `other_panes_navigation_keeps_pending_duplicate_resolution` と同型。
+    #[test]
+    fn other_panes_navigation_keeps_pending_shortcut_resolution() {
+        let pane_fs =
+            Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\elsewhere"]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        push_second_pane(&mut state);
+        let requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let lnk = PathBuf::from("C:\\slow.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "slow.lnk", null_window());
+        let pending = state
+            .ui
+            .in_flight_shortcut
+            .expect("解決ジョブが投入済みのはず");
+        assert_eq!(pending.0, 0, "投入元ペインを併せて保持するべき");
+
+        // ペイン 1 が別フォルダーへ移動する（ペイン 0 のタブは動いていない）。
+        NavigationController::navigate_to_path(
+            &mut state,
+            null_window(),
+            1,
+            VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+        // 移動が実際に `request_navigation` を通ったことを列挙要求で押さえる。これが無いと、
+        // ナビゲーション自体が空振りしていても下の assert が通ってしまう。
+        assert!(
+            requested_paths.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "ペイン 1 のナビゲーションが列挙まで到達しているべき"
+        );
+        assert_eq!(
+            state.ui.in_flight_shortcut,
+            Some(pending),
+            "別ペインの移動で投入元ペインの解決待ちを捨ててはいけない"
+        );
+
+        // 投入元ペインが動いたときは捨てる。
+        NavigationController::navigate_to_path(
+            &mut state,
+            null_window(),
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+        assert!(
+            state.ui.in_flight_shortcut.is_none(),
+            "投入元ペインが移動したら解決待ちは捨てるべき"
         );
     }
 

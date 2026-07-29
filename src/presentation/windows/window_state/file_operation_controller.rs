@@ -1149,19 +1149,7 @@ mod tests {
     #[test]
     fn other_panes_navigation_keeps_pending_duplicate_resolution() {
         let (mut state, _dialog_service, _fs) = setup_test_state();
-        let pane2 = crate::presentation::components::pane::Pane::new(
-            VirtualPath::from_physical(PathBuf::from("C:\\")),
-            state.services.file_system.clone(),
-            state.services.file_system.clone(),
-            state.services.cloud_fs.clone(),
-            state.services.auth_services.clone(),
-            state.services.sftp_connections.clone(),
-            state.services.ftp_connections.clone(),
-            state.services.webdav_connections.clone(),
-            Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
-            vec![],
-        );
-        state.ui.pane_manager.panes.push(pane2);
+        crate::presentation::windows::window_state::pane_test_support::push_second_pane(&mut state);
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
