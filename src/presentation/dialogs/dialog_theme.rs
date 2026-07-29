@@ -28,10 +28,11 @@
 //! 必要なのは 2 点だけ:
 //!
 //! 1. ハイコントラスト中は設定が `Dark` でも暗色経路へ行かせない（[`resolve_is_dark`]）
-//! 2. システム色が変わったら [`Surface`] を作り直す（[`publish`] と [`CacheKey`]）。`GetSysColor`
+//! 2. 配色が変わったら [`Surface`] を作り直す（[`publish`] と [`CacheKey`]）。`GetSysColor`
 //!    の値はブラシごとキャッシュへ焼き付いているので、作り直さないと旧配色のまま残る。
-//!    判定はハイコントラストの ON/OFF ではなく**システム色そのもの**で行う（ハイコントラストを
-//!    有効にしたままテーマだけ入れ替えると、ON/OFF もアクセントも変わらず色だけが変わるため）
+//!    判定はハイコントラストの ON/OFF ではなく**導出後のライトパレットそのもの**で行う
+//!    （ハイコントラストを有効にしたままテーマだけ入れ替えると、ON/OFF もアクセントも変わらず
+//!    色だけが変わるため。個々のシステム色を並べる作りは [`CacheKey`] の項を参照）
 //!
 //! # 追随のタイミング
 //!
@@ -63,7 +64,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::presentation::dark_mode;
 use crate::presentation::theme::color_tokens::{self, AccentColors};
-use crate::presentation::theme::{ColorTokens, SystemColors, ThemeMode, is_system_dark_mode};
+use crate::presentation::theme::{ColorTokens, ThemeMode, is_system_dark_mode};
 
 /// ダイアログとその子コントロールの配色。
 ///
@@ -206,17 +207,28 @@ struct ThemeCache {
 /// キャッシュした [`Surface`] が今も正しいかを決める入力一式（#905）。
 ///
 /// [`Surface`] は色を `HBRUSH` へ焼き込むので、**組み立ての元になった値が 1 つでも変われば
-/// 作り直す**。ハイコントラストの ON/OFF だけを見ると取りこぼす: ハイコントラストを有効に
-/// したまま黒系テーマから白系テーマへ移ると、`high_contrast` も accent も変わらないまま
-/// `GetSysColor` の値だけが変わり、ダイアログが旧配色のブラシで塗られ続ける。メイン UI 側は
-/// `Theme::refresh_colors()` が毎回システム色を読み直すため、ダイアログだけが取り残される。
+/// 作り直す**。メイン UI 側は `Theme::refresh_colors()` が毎回システム色を読み直すため、
+/// ここを取りこぼすとダイアログだけが旧配色で取り残される。
+///
+/// # なぜシステム色の一覧ではなくパレットそのものを持つのか
+///
+/// ライト面は `GetSysColor` を複数本読む（`COLOR_WINDOW` / `COLOR_WINDOWTEXT` / `COLOR_GRAYTEXT`
+/// / `COLOR_BTNSHADOW` / `COLOR_HIGHLIGHT` / `COLOR_HIGHLIGHTTEXT` / `COLOR_BTNFACE`）。キーに
+/// 「読んでいるはずの色」を並べる作りにすると、[`DialogPalette::build`] 側で色が増減するたびに
+/// 二重管理が生じ、片方を直し忘れた分がそのまま「作り直されないブラシ」になる。
+///
+/// そこで**導出後のパレットそのもの**を持つ。ライト面が読む色が何本であっても、値が変われば
+/// パレットが変わり、キーも変わる。取りこぼしが構造的に起こらない。
+///
+/// ダーク面は `ColorTokens::new(true, accent)` 由来でシステム色を一切読まないため、
+/// [`accent`](Self::accent) だけで十分に表せる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheKey {
     accent: AccentColors,
     /// ハイコントラストが有効か。[`resolve_is_dark`] が実効モードを決めるのに使う。
     high_contrast: bool,
-    /// ライト面の元になるシステム色（[`DialogPalette::build`] の非ダーク分岐がそのまま使う）。
-    system: SystemColors,
+    /// ライト面の実配色。システム色を読む唯一の面なので、これが変われば作り直す。
+    light: DialogPalette,
 }
 
 impl CacheKey {
@@ -225,7 +237,7 @@ impl CacheKey {
         Self {
             accent,
             high_contrast: crate::presentation::theme::is_high_contrast(),
-            system: SystemColors::query(),
+            light: DialogPalette::build(false, accent),
         }
     }
 }
@@ -801,37 +813,89 @@ mod tests {
         }
     }
 
-    /// ハイコントラスト黒に近い合成システム配色。
-    fn hc_black() -> SystemColors {
-        SystemColors {
-            window: COLORREF(0x00_00_00_00),
-            window_text: COLORREF(0x00_FF_FF_FF),
-            highlight: COLORREF(0x00_FF_EB_1A),
-            highlight_text: COLORREF(0x00_00_00_00),
-            gray_text: COLORREF(0x00_3F_F2_3F),
-            hotlight: COLORREF(0x00_00_FF_FF),
+    /// ハイコントラスト黒に近い合成ライトパレット。`GetSysColor` に依存せずキーの比較だけを見る。
+    fn hc_black_palette() -> DialogPalette {
+        DialogPalette {
+            is_dark: false,
+            window_bg: COLORREF(0x00_00_00_00),
+            text: COLORREF(0x00_FF_FF_FF),
+            text_disabled: COLORREF(0x00_3F_F2_3F),
+            field_bg: COLORREF(0x00_00_00_00),
+            field_text: COLORREF(0x00_FF_FF_FF),
+            field_border: COLORREF(0x00_FF_FF_FF),
+            field_selection: COLORREF(0x00_FF_EB_1A),
+            field_selection_text: COLORREF(0x00_00_00_00),
+            button_area_bg: COLORREF(0x00_00_00_00),
+            separator: COLORREF(0x00_FF_FF_FF),
+        }
+    }
+
+    fn hc_black_key() -> CacheKey {
+        CacheKey {
+            accent: AccentColors::DEFAULT,
+            high_contrast: true,
+            light: hc_black_palette(),
         }
     }
 
     #[test]
     fn cache_key_notices_a_palette_swap_within_high_contrast() {
         // ハイコントラストを有効にしたまま黒系→白系のテーマへ移ると、`high_contrast` も
-        // accent も変わらないままシステム色だけが変わる。ここを取りこぼすと、閉じて開き直した
+        // accent も変わらないまま配色だけが変わる。ここを取りこぼすと、閉じて開き直した
         // ダイアログまで旧配色のブラシで塗られ続ける（PR#1107 のレビュー指摘）。
-        let black = CacheKey {
-            accent: AccentColors::DEFAULT,
-            high_contrast: true,
-            system: hc_black(),
-        };
+        let black = hc_black_key();
         let white = CacheKey {
-            system: SystemColors {
-                window: COLORREF(0x00_FF_FF_FF),
-                window_text: COLORREF(0x00_00_00_00),
-                ..hc_black()
+            light: DialogPalette {
+                window_bg: COLORREF(0x00_EF_FA_FF),
+                text: COLORREF(0x00_3D_3D_3D),
+                ..hc_black_palette()
             },
             ..black
         };
-        assert_ne!(black, white, "システム色の入れ替えを検出できていない");
+        assert_ne!(black, white, "配色の入れ替えを検出できていない");
+    }
+
+    #[test]
+    fn cache_key_notices_the_button_area_colors_alone() {
+        // `COLOR_BTNFACE` / `COLOR_BTNSHADOW` は `window_bg` とは別に
+        // `button_area_bg` / `field_border` / `separator` へ焼き込まれる。キーへ「読んでいる
+        // はずのシステム色」を並べる作りだとこの 2 色を書き漏らし、ボタン帯と枠だけ旧色で
+        // 残る（PR#1107 レビューの再指摘）。パレットそのものをキーにしていれば検出できる。
+        let base = hc_black_key();
+        for changed in [
+            DialogPalette {
+                button_area_bg: COLORREF(0x00_12_34_56),
+                ..hc_black_palette()
+            },
+            DialogPalette {
+                field_border: COLORREF(0x00_12_34_56),
+                ..hc_black_palette()
+            },
+            DialogPalette {
+                separator: COLORREF(0x00_12_34_56),
+                ..hc_black_palette()
+            },
+        ] {
+            assert_ne!(
+                base,
+                CacheKey {
+                    light: changed,
+                    ..base
+                },
+                "ボタン帯／枠の色だけの変化を検出できていない: {changed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_key_covers_every_system_color_the_light_palette_reads() {
+        // キーが「導出後のパレットそのもの」であることを固定する。ここが個々のシステム色の
+        // 写しへ戻ると、`DialogPalette::build` が読む色が増えたときに取りこぼしが復活する。
+        let key = CacheKey::current(AccentColors::DEFAULT);
+        assert_eq!(
+            key.light,
+            DialogPalette::build(false, AccentColors::DEFAULT)
+        );
     }
 
     #[test]
@@ -839,9 +903,8 @@ mod tests {
         // 逆に、何も変わっていなければ作り直さない（開いているダイアログのブラシを
         // 差し替えてしまわないため）。
         let key = CacheKey {
-            accent: AccentColors::DEFAULT,
             high_contrast: false,
-            system: hc_black(),
+            ..hc_black_key()
         };
         assert_eq!(key, key);
         // 変わる入力それぞれで作り直しが起きること。
