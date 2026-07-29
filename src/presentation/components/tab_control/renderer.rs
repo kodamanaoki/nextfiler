@@ -98,11 +98,8 @@ pub(crate) unsafe fn draw_tab(
             let _ = FillRect(hdc, &layout.tab_rect, bg_brush);
             if is_hovered && !is_selected {
                 let hover_brush = CreateSolidBrush(colors.hover_stroke);
-                let _ = windows::Win32::Graphics::Gdi::FrameRect(
-                    hdc,
-                    &layout.tab_rect,
-                    hover_brush,
-                );
+                let _ =
+                    windows::Win32::Graphics::Gdi::FrameRect(hdc, &layout.tab_rect, hover_brush);
                 let _ = DeleteObject(hover_brush.into());
             }
         } else if is_selected || is_hovered {

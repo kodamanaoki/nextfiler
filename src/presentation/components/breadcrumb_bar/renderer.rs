@@ -167,12 +167,9 @@ unsafe fn draw_segment(
             };
             if colors.high_contrast {
                 match canvas {
-                    Some(c) => c.frame_round_rect(
-                        layout.segment_rect,
-                        radius,
-                        colors.hover_stroke,
-                        1.0,
-                    ),
+                    Some(c) => {
+                        c.frame_round_rect(layout.segment_rect, radius, colors.hover_stroke, 1.0)
+                    }
                     None => {
                         let brush = CreateSolidBrush(colors.hover_stroke);
                         let _ = windows::Win32::Graphics::Gdi::FrameRect(

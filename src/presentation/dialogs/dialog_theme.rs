@@ -770,7 +770,10 @@ mod tests {
         // ハイコントラストではライト経路（＝`GetSysColor` そのまま）だけを使う。設定が Dark でも
         // 暗色パレットへ行かせない（#905）。
         for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
-            assert!(!resolve_is_dark(mode, true), "{mode:?} でダークへ倒れている");
+            assert!(
+                !resolve_is_dark(mode, true),
+                "{mode:?} でダークへ倒れている"
+            );
         }
     }
 

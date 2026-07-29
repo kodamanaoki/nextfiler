@@ -50,12 +50,13 @@ font_size = 12
 本文 14px / 補助 12px。ユーザーが `font_size` を指定した場合のみ **pt** として解釈する
 （px 既定と pt 指定で換算式が異なる）。
 
-### 1.3 実行時の Theme / TabColors
+### 1.3 実行時の Theme / ColorTokens
 
 | 型 | 役割 |
 | --- | --- |
-| `Theme` | 実行時のテーマ情報（`mode`, `font_family`, `font_size`, `dpi`）。`ThemeConfig` から `Theme::new()` で構築 |
-| `TabColors` | タブの配色（選択/通常/ホバー背景・文字色・閉じるボタン色・区切り色）。`light()` / `dark()` で具体値を返す |
+| `Theme` | 実行時のテーマ情報（`mode`, `font_family`, `font_size`, `dpi`）と現在の `ColorTokens`。`ThemeConfig` から `Theme::new()` で構築 |
+| `ColorTokens` | **アプリ内の描画色の単一ソース**（`theme/color_tokens.rs`）。ライト/ダークは Fluent 実値を不透明な下地へ事前合成して作り、ハイコントラストは `SystemColors` から作る（§2.5） |
+| `TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` | 各コンポーネントの配色。いずれも `from_tokens(&ColorTokens)` による薄い導出ビュー |
 
 ---
 
@@ -68,16 +69,106 @@ font_size = 12
 | `Theme::new(config)` | `ThemeConfig` から実行時 `Theme` を構築 |
 | `scale(v)` | 96 DPI 基準値を現在 DPI へスケール |
 | `create_font(...)` | フォント・サイズ・DPI から `HFONT` を生成（テキスト用） |
+| `create_text_font(style)` | タイプランプの `TextStyle` に沿った `HFONT` を生成 |
 | `create_system_menu_font(...)` | システムメニューフォント（ツールバー用）を生成 |
-| `tab_colors()` | 現在モードに応じた `TabColors` を返す |
+| `colors()` | 現在の `ColorTokens`。アプリ内の描画色はすべてここから導出する |
+| `refresh_colors()` | モード・アクセント・ハイコントラストを読み直してトークンを再構築 |
+| `tab_colors()` / `command_bar_colors()` / `breadcrumb_colors()` / `drive_bar_colors()` | トークンから各コンポーネントの配色を導出 |
 | `apply_dark_mode_to_window(hwnd)` | `SetWindowTheme` でコントロールにダークモードを適用 |
-| `apply_dark_titlebar(hwnd)` | `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)` でタイトルバーを切替 |
-| `get_current_mode()` | `System` のときはレジストリから実際の設定を解決 |
+| `apply_window_frame_attributes(hwnd, header_height, extend)` | タイトルバーの明暗（`DWMWA_USE_IMMERSIVE_DARK_MODE`）と Mica（`DWMWA_SYSTEMBACKDROP_TYPE`）＋ヘッダー帯のフレーム延長。戻り値は Mica の受理可否 |
+| `get_current_mode()` | 実効モード。`System` はレジストリから解決し、ハイコントラスト中は常に `Light` |
+| `is_high_contrast()` | 最後の `refresh_colors()` 時点でハイコントラストだったか |
 
 `is_system_dark_mode()` は
 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の
 `AppsUseLightTheme`（0=ダーク, 1=ライト）を読み、OS のダークモード状態を判定する。`System` モードでは
 この値を**毎回動的に読む**。
+
+---
+
+## 2.5 ハイコントラスト（#905）
+
+`is_high_contrast()`（`SPI_GETHIGHCONTRAST` の `HCF_HIGHCONTRASTON`）が真のとき、アプリは
+Fluent の自前パレットを捨ててシステム配色へ切り替える。判定に `HCF_AVAILABLE`（＝切替可能）は
+使わない。問い合わせに失敗した場合は**無効扱い**へ落とす。
+
+### 2.5.1 パレット
+
+`ColorTokens::high_contrast(SystemColors)` が `GetSysColor` の写しだけからトークンを組む。
+規則はひとつ、**合成（半透明の重ね）を通さない**こと。淡色・ベール・アクセント淡色はいずれも
+コントラストを下げる方向の道具なので、経路ごと使わない。
+
+| トークン群 | ハイコントラストでの値 |
+| --- | --- |
+| 面（`solid_background_base` / `layer_fill_default`） | `COLOR_WINDOW` |
+| 文字（`text_primary` / `text_secondary`） | `COLOR_WINDOWTEXT`（補助テキストも弱めない） |
+| 無効な文字（`text_disabled`） | `COLOR_GRAYTEXT` |
+| 線（`divider_stroke_default` / `control_stroke_*` / `focus_stroke`） | `COLOR_WINDOWTEXT` |
+| 選択（`selection_fill` 系・`accent_fill_default`） | `COLOR_HIGHLIGHT` |
+| 選択の文字（`selection_text`） | `COLOR_HIGHLIGHTTEXT` |
+| hover の枠（`hover_stroke`） | `COLOR_HOTLIGHT` |
+| hover の面（`list_hover_fill` / `subtle_fill_*`） | 地と同色（＝塗っても何も出ない） |
+
+`SystemColors` を引数に切り出しているのは、`ColorTokens::high_contrast` を純関数に保って
+ハイコントラストでない開発機／CI でも導出規則を検証できるようにするため。
+
+選択はアクティブ／非アクティブペインを区別しない。ハイコントラストの配色は「見える／見えない」の
+2 値で組まれていて、淡くした中間色を作れないため。
+
+`selection_text` はライト／ダークでは `text_primary` と同値になる（Explorer 実測どおり選択で
+文字色を変えない, #731）。したがってこのトークンの追加でライト／ダークの見た目は変わらない。
+
+### 2.5.2 装飾の無効化
+
+| 装飾 | ハイコントラストでの扱い |
+| --- | --- |
+| Mica（`DWMWA_SYSTEMBACKDROP_TYPE` ＋フレーム延長） | 張らない。`apply_window_frame_attributes` が延長 0 で `false` を返し、非対応 OS と同じ不透明帯へ落ちる |
+| 角丸（バックプレート・タブ上辺・DriveBar の島） | 半径 0 |
+| hover / pressed のバックプレート（ツールバー・パンくず・タブ・DriveBar・一覧の未選択行） | 塗らず、`hover_stroke` の 1px 枠で示す |
+| 選択行 / 選択タブ | 面は残す（`COLOR_HIGHLIGHT`）。前景は `selection_text` / `tab_selected_text_color` へ切り替える |
+| フォーカス枠 | `COLOR_WINDOWTEXT` の実線・半径 0 |
+
+hover を枠にするのは、**前景色を差し替えられない箇所があるため**。ツールバーのアイコンは
+`apply_theme` の時点で色を焼き込んだ `HICON` で、面を `COLOR_HIGHLIGHT` で塗るとグリフだけ
+取り残されてコントラストが崩れる。一覧の行テキストも、デコレータ（#887）が色を上書きしうる以上、
+面に合わせて前景を選び直せる保証がない。選択だけは「どれを選んでいるか」を面でしか表せないため
+例外とし、前景を選択用の色へ切り替えて成立させる。
+
+### 2.5.3 システムコントロール
+
+`get_current_mode()` がハイコントラスト中に `Light` を返すことで、以下が一括で抑止される。
+結果としてアドレスバー（COMBOBOX）・ステータスバー・メニューは **OS のハイコントラストテーマ**で
+描かれる。
+
+- タイトルバーの `DWMWA_USE_IMMERSIVE_DARK_MODE`
+- `SetWindowTheme(DarkMode_*)`（`apply_dark_mode_to_window` / `AddressBar::apply_dark_mode`）
+- `SetPreferredAppMode`（`LayoutController` がハイコントラスト中は `FORCE_LIGHT` を渡す）
+
+ダイアログ群（#903）にハイコントラスト専用の分岐は無い。`DialogPalette` のライト分岐が
+`GetSysColor` の写しそのもので、ハイコントラストではその戻り値が正解の配色になるため。
+`dialog_theme` 側で要るのは 2 点だけ:
+
+1. `resolve_is_dark(mode, high_contrast)` がハイコントラスト中は設定が `Dark` でも `false` を返す
+2. `publish()` がハイコントラストの出入りで `Surface` を作り直す（ブラシに `GetSysColor` の値が
+   焼き付いているため、作り直さないと旧配色のまま残る）
+
+### 2.5.4 動的切替
+
+`main_window/layout.rs` が次の 3 経路から `LayoutController::apply_theme_all` を呼ぶ。
+`apply_theme_all` は冪等なので、同じ切替で複数届いても構わない。
+
+| メッセージ | 契機 |
+| --- | --- |
+| `WM_SETTINGCHANGE` + `wparam == SPI_SETHIGHCONTRAST` | ハイコントラストの切替（lparam に文字列は付かない） |
+| `WM_THEMECHANGED` | テーマ入れ替え（ハイコントラストの出入りに伴う） |
+| `WM_SETTINGCHANGE` + lparam `"ImmersiveColorSet"` | ライト/ダーク・アクセントの変更 |
+
+### 2.5.5 既知の限界
+
+- メニュー項目のアイコン（#678）は `text_primary` 色のビットマップを `MENUITEMINFO::hbmpItem` へ
+  渡すため、項目がハイライトされている間はコントラストが落ちうる。
+- トースト通知（`toast_notification.rs`）とプレビューペインのプレースホルダー
+  （`preview_host.rs`）は配色がハードコードで、ダークモードにも未対応。本 Issue の範囲外。
 
 ---
 
@@ -148,13 +239,17 @@ pub struct ThemeState {
 
 `apply_theme_all`（`window_state/layout_controller.rs`）が行う処理:
 
-1. `dark_mode::set_preferred_app_mode()` / `flush_menu_themes()` でアプリ全体ポリシーとメニューを更新
-2. `theme.apply_dark_titlebar()` でタイトルバーを切替
-3. 既存フォントを破棄し、`create_font()` / `create_system_menu_font()` で再生成
-4. 各コントロール（ListView / TabControl / TreeView / StatusBar / AddressBar / Toolbar / DriveBar）へ
-   配色・フォントを適用
+1. `theme.refresh_colors()` でカラートークンを組み直す（ダーク/ライト・アクセント・
+   ハイコントラストをここで読み直す）
+2. `dark_mode::set_preferred_app_mode()` / `flush_menu_themes()` でアプリ全体ポリシーとメニューを更新
+3. `dialog_theme::publish()` でダイアログ側（#903）へ設定モードとアクセントを流し込む
+4. `theme.apply_window_frame_attributes()` でタイトルバーの明暗と Mica（ヘッダー帯のフレーム延長）を切替
+5. 既存フォントを破棄し、`create_font()` / `create_system_menu_font()` / `create_text_font()` で再生成
+6. 各コントロール（ListView / TabControl / TreeView / StatusBar / AddressBar / Breadcrumb /
+   Toolbar / DriveBar）へ配色・フォントを適用
 
-これにより、再起動なしでアプリ全体のテーマが切り替わる。
+これにより、再起動なしでアプリ全体のテーマが切り替わる。**起動時・設定適用・システム設定変更
+（ライト/ダーク・アクセント・ハイコントラスト）・DPI 変更のすべてがこの 1 点を通る。**
 
 ---
 
