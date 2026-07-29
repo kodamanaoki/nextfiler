@@ -136,15 +136,22 @@ const MAX_REMOTE_LINK_BYTES: u64 = 1024 * 1024;
 /// `read_entry()` でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すので、戻ってきた
 /// 時点で高圧縮率のエントリが丸ごとメモリに載っている。
 ///
-/// `take()` の方も残す。サイズを 0 や不正確な値で返す FS があっても、ストリーミング経路では
-/// 超過分が転送されない（途中 drop でダウンロードを打ち切れる）ようにするため。
+/// **サイズ 0 も拒否する。** `FileItem::size` に「不明」を表す値が無く、`0` がそのまま
+/// 「サイズ情報を持たない」の意味で使われるため（単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は
+/// [`GzArchiveProvider`](crate::infrastructure::gz_provider) が `size = 0` で列挙する）、
+/// 通してしまうと上の上限判定を素通りして `open_read()` の全量展開に到達する。0 バイトの
+/// リンクファイルはそもそも解決できない（`IPersistFile::Load` は失敗し、`.url` に `URL=` も
+/// 無い）ので、拒否して従来経路へ落としても失うものは無い。
+///
+/// `take()` の方も残す。サイズが不正確な FS があっても、ストリーミング経路では超過分が
+/// 転送されない（途中 drop でダウンロードを打ち切れる）ようにするため。
 ///
 /// `get_item()` が失敗する（未ログイン・項目が無い・API エラー）ときは読みに行かず `None`。
 fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
     match fs.get_item(link_path) {
-        Ok(item) if item.size > MAX_REMOTE_LINK_BYTES => {
+        Ok(item) if item.size == 0 || item.size > MAX_REMOTE_LINK_BYTES => {
             log::debug!(
-                "remote link file {} is {} bytes (> {MAX_REMOTE_LINK_BYTES}); falling back",
+                "remote link file {} has unusable size {} (0 = unknown, cap = {MAX_REMOTE_LINK_BYTES}); falling back",
                 link_path.display(),
                 item.size
             );
@@ -520,6 +527,37 @@ mod tests {
                     crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
                 )),
                 "上限超過なら open_read() を呼ぶ前に諦めるべき: {:?}",
+                fs.get_calls()
+            );
+        });
+    }
+
+    /// **サイズ 0（＝「不明」の代用値）も読みに行かない**（#1062）。
+    ///
+    /// 単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は `GzArchiveProvider` が `size = 0` で
+    /// 列挙する。通すと上限判定を素通りして `open_read()` の全量展開（高圧縮率エントリなら
+    /// 展開爆弾）に到達する。0 バイトのリンクファイルはそもそも解決できないので損は無い。
+    #[test]
+    fn falls_back_without_opening_when_size_is_zero() {
+        with_com(|| {
+            let remote = "archive://bomb.bz2/evil.lnk";
+            // read_data が空 ＝ `get_item()` のサイズが 0（サイズ情報を持たない実装と同じ）。
+            let fs = remote_fs_serving(remote, Vec::new());
+
+            assert_eq!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Shell
+                ),
+                ShortcutTarget::Unresolved
+            );
+            assert!(
+                !fs.get_calls().iter().any(|c| matches!(
+                    c,
+                    crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
+                )),
+                "サイズ不明（0）なら展開させないべき: {:?}",
                 fs.get_calls()
             );
         });
