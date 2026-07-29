@@ -225,7 +225,7 @@ impl ArchiveProvider for XarArchiveProvider {
 | --- | --- |
 | エントリの `Read` が取れる（zip / gz 系 / tar / lzh / cab / 単体圧縮） | `read_prefix(reader, limit)` に渡す |
 | エントリを逐次コールバックで受け取る（7z の `for_each_entries`） | 対象の `Read` から `take(limit)` して打ち切る。ソリッドなら先行エントリは `io::sink()` へ捨てて位置を合わせる |
-| 一括でしか読めない（rar / iso） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプし、ISO の `read_file` は申告ぶんだけ読む）。先頭だけを返せないならエラーにしてよい（呼び出し側はフォールバックする） |
+| 一括でしか読めない（rar / iso） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプし、ISO の `read_file` は申告ぶんだけ読む）。先頭だけを返せないなら `AppError::ArchiveEntryTooLarge` を返す（#1094。汎用の `ArchiveError` に混ぜると呼び出し側が「上限超過」を破損等と区別できず、用途ごとの文言へ変換できない） |
 
 **`list_directory` の実装パターン（他プロバイダーと共通）:**
 

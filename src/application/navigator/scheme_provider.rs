@@ -299,7 +299,16 @@ impl ArchiveSchemeProvider {
                 // エントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すため、戻ってきた
                 // 時点で全量がメモリに載っている。`open_read_bounded()` は
                 // `read_entry_bounded()` へ委譲され、展開量そのものを抑える（#1091）。
-                let mut reader = parent_fs.open_read_bounded(internal_path, limit + 1)?;
+                let mut reader = match parent_fs.open_read_bounded(internal_path, limit + 1) {
+                    Ok(reader) => reader,
+                    // 逐次読みできない形式（RAR）は、先頭だけを取り出せないので provider が
+                    // 申告サイズで先に超過を弾く。下の `written > limit` には到達しないため、
+                    // ここで同じ文言へ揃える（揃えないと RAR だけ別のメッセージになる）。
+                    Err(AppError::ArchiveEntryTooLarge(_)) => {
+                        return Err(nested_too_large_error(internal_path, limit));
+                    }
+                    Err(error) => return Err(error),
+                };
                 // Seek を要する provider のため、内側アーカイブを実体ファイルへ展開する。
                 // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
                 // 一時ディレクトリ内へ書き出す。
@@ -315,12 +324,7 @@ impl ArchiveSchemeProvider {
                 // `temp_dir` はこの時点で drop され、書きかけの一時ファイルごと消える。
                 if written > limit {
                     drop(temp_dir);
-                    let limit_mb = (limit / (1024 * 1024)) as usize;
-                    return Err(AppError::ArchiveError(crate::fl!(
-                        "archive-nested-too-large",
-                        limit = limit_mb,
-                        name = internal_path.display().to_string()
-                    )));
+                    return Err(nested_too_large_error(internal_path, limit));
                 }
                 // provider 選択は内側アーカイブのファイル名（拡張子）で判定する。
                 let provider = self.find_archive_provider(&file_path)?;
@@ -670,6 +674,19 @@ pub(super) fn build_scheme_providers(
     ]
 }
 
+/// 内側アーカイブが上限を超えて進入できないことを伝えるエラー（#1094）。
+///
+/// 超過の検出経路は 2 つある（読み切ったら上限 + 1 バイトあった／provider が申告サイズで
+/// 先に弾いた）が、ユーザーから見れば同じ事象なので文言を 1 箇所に集約する。
+fn nested_too_large_error(internal_path: &Path, limit: u64) -> AppError {
+    let limit_mb = (limit / (1024 * 1024)) as usize;
+    AppError::ArchiveError(crate::fl!(
+        "archive-nested-too-large",
+        limit = limit_mb,
+        name = internal_path.display().to_string()
+    ))
+}
+
 /// 読み取りストリームを**最大 `max_bytes` バイトまで**、一時ディレクトリ内に `file_name` の
 /// 名前で書き出し、`(ディレクトリ guard, 書き出したファイルパス, 書き出したバイト数)` を返す。
 ///
@@ -891,6 +908,75 @@ mod tests {
                 PathBuf::from("inner.zip"),
                 MAX_NESTED_ARCHIVE_BYTES + 1
             )]
+        );
+    }
+
+    /// 逐次読みできない形式（RAR）の上限超過も、同じ文言になる（#1094）。
+    ///
+    /// RAR の provider は先頭だけを取り出せないので、申告サイズで先に
+    /// [`AppError::ArchiveEntryTooLarge`] を返す。これを素通しすると書き出し後の判定に
+    /// 到達せず、RAR だけ i18n されていない別のメッセージが出る。
+    #[test]
+    fn provider_side_limit_rejection_yields_the_same_message() {
+        /// bounded 読み取りが必ず「上限超過」で失敗する FS（RAR provider の再現）。
+        struct TooLargeFs;
+
+        impl FileSystem for TooLargeFs {
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &mut dyn crate::domain::file_system::ListingSink,
+                _: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn exists(&self, _: &Path) -> bool {
+                true
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(Vec::new())
+            }
+            fn get_item(&self, _: &Path) -> Result<crate::domain::FileItem, AppError> {
+                unimplemented!("この経路では引かれない")
+            }
+            fn open_read_bounded(
+                &self,
+                path: &Path,
+                _: u64,
+            ) -> Result<Box<dyn Read + Send>, AppError> {
+                Err(AppError::ArchiveEntryTooLarge(path.display().to_string()))
+            }
+        }
+
+        /// 常に同じ FS を返すだけのファクトリ。
+        struct FixedFactory(Arc<dyn FileSystem>);
+
+        impl ArchiveFileSystemFactory for FixedFactory {
+            fn create(
+                &self,
+                _: PathBuf,
+                _: Arc<dyn ArchiveProvider>,
+                _: Vec<tempfile::TempDir>,
+            ) -> Arc<dyn FileSystem> {
+                self.0.clone()
+            }
+            fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
+                Box::new(FixedFactory(self.0.clone()))
+            }
+        }
+
+        let provider = ArchiveSchemeProvider {
+            providers: vec![Arc::new(ZipOnlyProvider)],
+            archive_fs_factory: Box::new(FixedFactory(Arc::new(TooLargeFs))),
+        };
+
+        let Err(err) = provider.open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT) else {
+            panic!("上限超過は進入させない");
+        };
+
+        assert!(
+            matches!(&err, AppError::ArchiveError(m) if m.contains("archive-nested-too-large")),
+            "provider 側で弾かれた場合も同じ文言に揃えるべき: {err:?}"
         );
     }
 
