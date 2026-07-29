@@ -105,7 +105,9 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
         if id_val == menu::IDM_FILE_DUPLICATE {
-            FileOperationController::handle_duplicate_file(state, active_idx, window);
+            // 一意名の解決を投入するだけなので `window` は要らない（入力ダイアログは解決の
+            // 完了通知を受けてから開く。#1087）。
+            FileOperationController::handle_duplicate_file(state, active_idx);
             return Some(LRESULT(0));
         }
         if id_val == menu::IDM_FILE_EXECUTE {

@@ -2302,7 +2302,7 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// フォーカス項目の複製を始める（`D` / `IDM_FILE_DUPLICATE`）。
+    /// フォーカス項目の複製を始める（`B` / `IDM_FILE_DUPLICATE`）。
     ///
     /// **一意名の解決はここで行わない**（#1087）。判定は `exists` / `resolve_existing` の
     /// 呼び出しで、クラウド FS では `block_on_async` の同期 HTTP になる。しかも探索は既存の
@@ -2321,9 +2321,10 @@ impl FileOperationController {
     /// `JobManager` が無い場合（テスト・ヘッドレス）は解決を投入できないので何もしない。
     ///
     /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
-    pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize, _window: HWND) {
-        let Some((source, display_name)) = NavigationController::get_focused_item(state, active_idx)
-            .map(|item| (item.path.clone(), item.name.clone()))
+    pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize) {
+        let Some((source, display_name)) =
+            NavigationController::get_focused_item(state, active_idx)
+                .map(|item| (item.path.clone(), item.name.clone()))
         else {
             LayoutController::restore_focus(state);
             return;

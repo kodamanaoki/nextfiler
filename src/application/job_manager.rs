@@ -19,9 +19,9 @@ pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
     DuplicateNameResolveJob, DuplicateNameResolveRequest, ExtractJob, FileJob, JobContext, JobLane,
-    ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
-    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
-    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob,
+    ShortcutResolveJob, ShortcutResolveRequest, SortJob, SyncApplyJob, SyncScanJob,
+    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を

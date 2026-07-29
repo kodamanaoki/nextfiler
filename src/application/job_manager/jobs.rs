@@ -836,8 +836,8 @@ impl FileJob for DuplicateNameResolveJob {
         {
             return Ok(());
         }
-        self.duplicate_name_notifier
-            .notify_duplicate_name_resolved(super::DuplicateNameResolvedPayload {
+        self.duplicate_name_notifier.notify_duplicate_name_resolved(
+            super::DuplicateNameResolvedPayload {
                 job_id: ctx.job_id,
                 pane_index: req.pane_index,
                 view_id: req.view_id,
@@ -846,7 +846,8 @@ impl FileJob for DuplicateNameResolveJob {
                 dest_dir: req.dest_dir.clone(),
                 fs: req.fs.clone(),
                 unique_name,
-            });
+            },
+        );
         Ok(())
     }
 }

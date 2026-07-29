@@ -23,7 +23,6 @@ impl FileOperationLogic {
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
     }
-
 }
 
 #[cfg(test)]
@@ -66,5 +65,4 @@ mod tests {
         // or the message key itself depending on how fl! is mocked or configured.
         assert!(name.contains("999") || name.contains("op-unknown"));
     }
-
 }

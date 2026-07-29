@@ -27,7 +27,7 @@ Application  JobManager (job_manager.rs)
                ├── [Exclusive] SyncApplyJob
                ├── [Concurrent] ListDirectoryJob / TreeExpansionJob
                ├── [Concurrent] RoleResolveJob / SortJob / PreviewJob
-               ├── [Concurrent] ShortcutResolveJob
+               ├── [Concurrent] ShortcutResolveJob / DuplicateNameResolveJob
                └── [Concurrent] ApplyViewPropsJob / SyncScanJob
 ```
 
@@ -52,9 +52,11 @@ Application  JobManager (job_manager.rs)
 | `PreviewJob` | `PREVIEW` | #795 |
 | `SyncScanJob` | `SYNC_SCAN` | #940 |
 | `ShortcutResolveJob` | `RESOLVE_SHORTCUT` | #1054 |
+| `DuplicateNameResolveJob` | `RESOLVE_DUPLICATE_NAME` | #1087 |
 
 **進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** `FileOperationController::handle_file_op_complete`
-は `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `PREVIEW` / `RESOLVE_SHORTCUT` を汎用の完了経路（進捗
+は `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `PREVIEW` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME`
+を汎用の完了経路（進捗
 ダイアログ・processing カウント・全ペイン再列挙）から除外する。これらは結果データを専用の `AppMessage`
 バリアントで運ぶうえ、完了で再列挙すると読み取り系ジョブが再投入されて無限ループになるため（#477 で
 `ROLE_RESOLVE` の漏れによりフリッカが発生した）。除外されない `APPLY_VIEW_PROPS` / `SYNC_SCAN` は
@@ -206,7 +208,9 @@ let status: Option<JobStatus> = job_manager.job_status(id);
   `processed_items >= total_items`）はスロットルをバイパスし、同時にそのジョブのスロットル状態を解放する。
 - 読み取り系ジョブは結果データ（`Vec<FileItem>` や解決値）を `Result<(), AppError>` に載せられないため、
   `ListDirComplete` / `ListDirPartial` / `TreeExpandComplete` / `RoleResolved` / `SortDone` / `PreviewReady` /
-  `ShortcutResolved` の専用バリアントと、対応する専用 Notifier トレイトを持つ。
+  `ShortcutResolved` / `DuplicateNameResolved` の専用バリアントと、対応する専用 Notifier トレイトを持つ。
+  `DuplicateNameResolved`（#1087）だけは結果を表示に使うのではなく、受け取った UI が**そこで初めて入力
+  ダイアログを開く**（解決した一意名がダイアログの初期値になる）。
 - 詳細なメッセージフローは [`async_message_flow.md`](async_message_flow.md) を参照。
 
 ## 後続子 Issue のスコープ外

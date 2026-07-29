@@ -1037,7 +1037,6 @@ mod tests {
     #[test]
     fn duplicate_submits_resolution_without_touching_fs() {
         let (mut state, dialog_service, fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
         let pane = &mut state.ui.pane_manager.panes[0];
         let lv = single_selected_lv("foo.txt", "C:\\foo.txt");
         lv.selected_index.lock().unwrap().replace(0);
@@ -1047,7 +1046,7 @@ mod tests {
         ));
         let calls_before = fs.get_calls().len();
 
-        FileOperationController::handle_duplicate_file(&mut state, 0, window);
+        FileOperationController::handle_duplicate_file(&mut state, 0);
 
         assert!(
             state.ui.in_flight_duplicate_name.is_some(),

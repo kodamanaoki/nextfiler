@@ -171,9 +171,12 @@ mod tests {
     #[test]
     fn resolve_duplicate_name_keeps_dirless_name_intact() {
         // #1087: 名前は 1 セグメントの実名として渡る（フラット ID クラウドでも実名）。
-        // 拡張子なし・ドット始まりでも壊さないこと。
+        // 拡張子なしでも、ドット始まり（拡張子ではなく名前の一部）でも壊さないこと。
         assert_eq!(resolve_duplicate_name("README", |_n| false), "README~1");
-        assert_eq!(resolve_duplicate_name("Folder", |_n| false), "Folder~1");
+        assert_eq!(
+            resolve_duplicate_name(".gitignore", |_n| false),
+            ".gitignore~1"
+        );
     }
 
     #[test]
