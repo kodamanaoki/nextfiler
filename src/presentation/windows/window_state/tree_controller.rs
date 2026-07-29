@@ -294,8 +294,7 @@ impl TreeController {
     /// のドライブ投入と同じく、ドライブアイコンを同期解決して直接適用する（#661）。
     fn insert_drive_child(state: &mut WindowState, drives_node: NodeHandle, drive: &str) {
         let vpath = VirtualPath::Physical(PathBuf::from(drive));
-        let icon =
-            crate::infrastructure::system_icon::get_file_icon_index(std::path::Path::new(drive));
+        let icon = crate::infrastructure::system_icon::get_file_icon(std::path::Path::new(drive));
         let item = FileItem::new(
             drive.to_string(),
             PathBuf::from(drive),
@@ -308,7 +307,7 @@ impl TreeController {
             return;
         };
         if let Some(node) = tv.append_child(drives_node, item) {
-            if icon >= 0 {
+            if icon.index >= 0 {
                 tv.apply_resolved_icon_for_node(node, icon);
             }
             state.ui.tree_view_state.item_map.insert(node, vpath);
@@ -845,7 +844,11 @@ impl TreeController {
     /// `AppMessage::RoleResolved` から TreeView 用ペイロードを受け取り、HTREEITEM の
     /// アイコンを差し替える。`index` には HTREEITEM の `isize` を `usize` キャストした値が
     /// 入っているのでそのまま戻して使う。
-    pub fn apply_resolved_icon_to_tree(state: &mut WindowState, index: usize, icon: i32) {
+    pub fn apply_resolved_icon_to_tree(
+        state: &mut WindowState,
+        index: usize,
+        icon: crate::application::item_model::IconRef,
+    ) {
         // ロール解決の `RoleItem.index` にはノードハンドル（usize）をそのまま載せている。
         let node: NodeHandle = index;
         // in-flight から外し、resolved 集合に追加（item_map に既に存在しない場合は無視）。
@@ -1308,7 +1311,7 @@ impl TreeController {
         state: &mut WindowState,
         h_item: NodeHandle,
         items: Vec<(String, VirtualPath)>,
-        folder_icon: i32,
+        folder_icon: crate::application::item_model::IconRef,
     ) {
         let children: Vec<FileItem> = items
             .iter()
@@ -1471,9 +1474,11 @@ impl TreeController {
             }
         }
 
-        let folder_icon = crate::infrastructure::system_icon::get_file_icon_index_virtual(
-            &FileType::Directory,
-            "",
+        let folder_icon = crate::application::item_model::IconRef::plain(
+            crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                &FileType::Directory,
+                "",
+            ),
         );
         Self::clear_tree_subtree_state(state, h_item);
         Self::attach_cloud_children(state, h_item, items, folder_icon);
@@ -1528,9 +1533,11 @@ impl TreeController {
             items.push((label, library_root_vpath));
         }
 
-        let folder_icon = crate::infrastructure::system_icon::get_file_icon_index_virtual(
-            &FileType::Directory,
-            "",
+        let folder_icon = crate::application::item_model::IconRef::plain(
+            crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                &FileType::Directory,
+                "",
+            ),
         );
         Self::clear_tree_subtree_state(state, h_item);
         Self::attach_cloud_children(state, h_item, items, folder_icon);
@@ -1543,7 +1550,7 @@ impl TreeController {
         parent: NodeHandle,
         label: &str,
         vpath: VirtualPath,
-        folder_icon: i32,
+        folder_icon: crate::application::item_model::IconRef,
     ) {
         if let Some(tv) = &state.ui.tree_view_state.view {
             let item = FileItem::new(
@@ -1588,9 +1595,11 @@ impl TreeController {
         let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
         let library_root_vpath = VirtualPath::from_string(&library_root_url);
 
-        let folder_icon = crate::infrastructure::system_icon::get_file_icon_index_virtual(
-            &FileType::Directory,
-            "",
+        let folder_icon = crate::application::item_model::IconRef::plain(
+            crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                &FileType::Directory,
+                "",
+            ),
         );
         if !site_url.contains('/') {
             // デフォルトサイト: SP 直下にライブラリルートを追加
@@ -1672,43 +1681,48 @@ impl TreeController {
                     let name = crate::infrastructure::pinned_root_filesystem::pinned_display_name(
                         pin_path,
                     );
-                    let (icon, resolved) =
-                        match crate::application::navigator::service_svg_id(pin_path) {
-                            Some(res_id) => (tv.custom_icon_from_svg(res_id), true),
-                            // WSL のディストリビューション共有は実 UNC をシェル API へ渡さず
-                            // 固定フォルダーアイコンにする（`build_tree_roots` と同じ規則。
-                            // 9P マウントでディストリビューションが起動するのを避ける, #658）。
-                            None if crate::domain::virtual_path::is_wsl_distro_root(
-                                &vpath.to_path_buf(),
-                            ) =>
-                            {
-                                (
+                    use crate::application::item_model::IconRef;
+                    let (icon, resolved) = match crate::application::navigator::service_svg_id(
+                        pin_path,
+                    ) {
+                        Some(res_id) => (IconRef::plain(tv.custom_icon_from_svg(res_id)), true),
+                        // WSL のディストリビューション共有は実 UNC をシェル API へ渡さず
+                        // 固定フォルダーアイコンにする（`build_tree_roots` と同じ規則。
+                        // 9P マウントでディストリビューションが起動するのを避ける, #658）。
+                        None if crate::domain::virtual_path::is_wsl_distro_root(
+                            &vpath.to_path_buf(),
+                        ) =>
+                        {
+                            (
+                                IconRef::plain(
                                     crate::infrastructure::system_icon::get_file_icon_index_virtual(
                                         &FileType::Directory,
                                         "",
                                     ),
-                                    true,
-                                )
-                            }
-                            None if matches!(vpath, VirtualPath::Physical(_)) => (
-                                crate::infrastructure::system_icon::get_file_icon_index(
-                                    &vpath.to_path_buf(),
                                 ),
-                                false,
-                            ),
-                            None => (
+                                true,
+                            )
+                        }
+                        // 実パスのピンだけシェルのオーバーレイ（#898）が付き得る。
+                        None if matches!(vpath, VirtualPath::Physical(_)) => (
+                            crate::infrastructure::system_icon::get_file_icon(&vpath.to_path_buf()),
+                            false,
+                        ),
+                        None => (
+                            IconRef::plain(
                                 crate::infrastructure::system_icon::get_file_icon_index_virtual(
                                     &FileType::Directory,
                                     "",
                                 ),
-                                true,
                             ),
-                        };
+                            true,
+                        ),
+                    };
                     (name, icon, resolved)
                 });
             let item = FileItem::new(name, vpath.to_path_buf(), FileType::Directory, 0, None, 0);
             if let Some(node) = tv.append_child(h_pinned, item) {
-                if icon >= 0 {
+                if icon.index >= 0 {
                     tv.apply_resolved_icon_for_node(node, icon);
                 }
                 state.ui.tree_view_state.item_map.insert(node, vpath);

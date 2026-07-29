@@ -54,7 +54,7 @@ impl ViewportRange {
 /// ロールの種別。将来 DirItemCount 等を追加する余地を残す。
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum RoleKind {
-    /// `iIcon`（システムイメージリストのインデックス）。
+    /// `iIcon`（システムイメージリストのインデックス）とシェルのオーバーレイ索引（#898）。
     Icon,
     /// サムネイル（`IShellItemImageFactory::GetImage` で生成した `HBITMAP`）。ビュー単位ゲートが
     /// ON のビューだけ可視範囲へ投入される（#534）。
@@ -107,8 +107,8 @@ pub trait ThumbBitmap: Send + std::fmt::Debug {
 /// ロール解決結果の値。
 #[derive(Debug)]
 pub enum RoleValue {
-    /// アイコンインデックス（システムイメージリストの iIcon）。
-    Icon(i32),
+    /// アイコン参照（システムイメージリストの iIcon ＋ シェルのオーバーレイ索引, #898）。
+    Icon(crate::application::item_model::IconRef),
     /// 生成済みサムネイル（所有ハンドル）。ビュー側 LRU キャッシュが所有権を引き取り、
     /// 退避/クリア時に解放する（#534 Phase 3）。
     Thumbnail(Box<dyn ThumbBitmap>),

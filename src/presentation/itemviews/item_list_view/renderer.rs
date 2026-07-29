@@ -55,6 +55,73 @@ fn draw_drop_highlight(
     }
 }
 
+/// シェルのオーバーレイ索引 → システムイメージリスト内の画像索引（#898）。
+///
+/// シェルはオーバーレイ（ショートカットの矢印・同期状態バッジ等）を、アイコンと同じ
+/// システムイメージリストの中の 1 枚として持っている。その所在は
+/// [`IImageList::GetOverlayImage`] でしか引けないため、COM 呼び出しの結果を UI スレッド内で
+/// 覚えておく（索引の割り当てはシェル側で固定。失敗も `None` として覚え、毎描画で再試行しない）。
+fn overlay_image_index(overlay: u8) -> Option<i32> {
+    use std::cell::RefCell;
+    use std::collections::HashMap as StdHashMap;
+    thread_local! {
+        static CACHE: RefCell<StdHashMap<u8, Option<i32>>> = RefCell::new(StdHashMap::new());
+    }
+    if overlay == 0 {
+        return None;
+    }
+    CACHE.with(|cache| {
+        *cache
+            .borrow_mut()
+            .entry(overlay)
+            .or_insert_with(|| query_overlay_image(overlay))
+    })
+}
+
+/// [`overlay_image_index`] のキャッシュミス時に 1 回だけ走るシェル問い合わせ。
+fn query_overlay_image(overlay: u8) -> Option<i32> {
+    unsafe {
+        let list: windows::Win32::UI::Controls::IImageList =
+            windows::Win32::UI::Shell::SHGetImageList(windows::Win32::UI::Shell::SHIL_SMALL as i32)
+                .ok()?;
+        list.GetOverlayImage(overlay as i32)
+            .ok()
+            .filter(|&i| i >= 0)
+    }
+}
+
+/// シェル由来のオーバーレイ（#898）を枠 `(x, y, w, h)` へ重ねて描く。
+///
+/// オーバーレイ画像はベースアイコンと同じ枠（16×16）の中に絵柄（左下の矢印等）が配置された
+/// 透明画像としてイメージリストに入っているため、**ベースアイコンと同じ矩形へそのまま重ねる**
+/// のが正しい。グリッドのように枠が大きい場合は、呼び出し側が小さめの矩形を左下へ与える。
+///
+/// `overlay` が 0（既定）なら即 return し、現行描画と完全に一致する。アプリ独自の状態バッジ
+/// （#479）が使う隅バッジ [`draw_overlays`] とは表示口が別で、両方描いても衝突しない。
+fn draw_shell_overlay(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    image_list: HIMAGELIST,
+    overlay: u8,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let Some(image) = overlay_image_index(overlay) else {
+        return;
+    };
+    unsafe {
+        // オーバーレイもベースアイコンと同じく実 HICON を取り出して `DrawIconEx` でスケール
+        // 描画する（システムイメージリストはシステム DPI 依存でウィンドウ DPI と一致しない）。
+        let icon = ImageList_GetIcon(image_list, image, ILD_TRANSPARENT);
+        if icon.is_invalid() {
+            return;
+        }
+        let _ = DrawIconEx(hdc, x, y, icon, w, h, 0, None, DI_NORMAL);
+        let _ = DestroyIcon(icon);
+    }
+}
+
 /// 行オーバーレイ/バッジ（#887）をアイコン枠 `(ix, iy, iw, ih)` の隅へ描く。List/Grid 共通。
 ///
 /// `overlays` が空（既定）なら即 return し、現行描画と完全に一致する。状態オーバーレイ（#479）・
@@ -515,25 +582,25 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     // ずれても正しいアイテムのアイコンを引く (#548)。ツリーは stable_id 既定が
                     // index 恒等で icon_overrides は空のため placeholder（data() 畳み込み済み）を使う。
                     let icon_key = model.stable_id(index).unwrap_or(index);
-                    let icon_index =
-                        effective_icon(&state.icon_overrides, icon_key, roles.icon_index);
+                    let icon_ref = effective_icon(&state.icon_overrides, icon_key, roles.icon);
                     // CUSTOM_ICON_BASE 以上はカスタム（SVG）専用リスト、それ以外は
                     // システムイメージリストから引く（複製スナップショットは使わない）。
-                    let icon = if icon_index >= CUSTOM_ICON_BASE {
+                    let icon = if icon_ref.index >= CUSTOM_ICON_BASE {
                         match state.custom_image_list {
                             Some(list) => ImageList_GetIcon(
                                 list,
-                                icon_index - CUSTOM_ICON_BASE,
+                                icon_ref.index - CUSTOM_ICON_BASE,
                                 ILD_TRANSPARENT,
                             ),
                             None => HICON::default(),
                         }
                     } else {
-                        ImageList_GetIcon(state.image_list, icon_index, ILD_TRANSPARENT)
+                        ImageList_GetIcon(state.image_list, icon_ref.index, ILD_TRANSPARENT)
                     };
                     if !icon.is_invalid() {
                         // 切り取り中（#872）はアイコンを半透明ゴーストで描く（描画前の背景を控え、
-                        // 描画後に 50% で戻す）。
+                        // 描画後に 50% で戻す）。シェルのオーバーレイ（#898）もアイコンの一部
+                        // なので、同じゴースト区間の中で重ねる。
                         let ghost = if roles.dimmed {
                             dim_begin(hdc, icon_x, icon_y, icon_w, icon_h)
                         } else {
@@ -541,6 +608,16 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         };
                         let _ = DrawIconEx(
                             hdc, icon_x, icon_y, icon, icon_w, icon_h, 0, None, DI_NORMAL,
+                        );
+                        // シェルのオーバーレイはベースアイコンと同じ枠へ重ねる（#898）。
+                        draw_shell_overlay(
+                            hdc,
+                            state.image_list,
+                            icon_ref.overlay,
+                            icon_x,
+                            icon_y,
+                            icon_w,
+                            icon_h,
                         );
                         if let Some(g) = ghost {
                             dim_end(hdc, g);
@@ -706,6 +783,12 @@ fn draw_grid_cell(
     // 安定 ID キーでビュー側 LRU からサムネイル HBITMAP を引く（描画は LRU 順を変えない peek）。
     let stable_id = state.model.as_deref().and_then(|m| m.stable_id(index));
     let thumb_raw = stable_id.and_then(|sid| state.thumbnails.peek_raw(sid));
+    // 解決済み override（安定 ID キー）を優先し、無ければモデルの仮アイコン。サムネイルが
+    // 出ている間もシェルのオーバーレイ（#898）はここから引く。
+    let icon_ref = match stable_id {
+        Some(k) => effective_icon(&state.icon_overrides, k, roles.icon),
+        None => roles.icon,
+    };
 
     // 切り取り中（#872）はサムネイル/アイコンを半透明ゴーストで描く（描画前の背景を控え、
     // 描画後に 50% で戻す）。サムネイル・大アイコンのどちらでも同じ経路でゴースト化する。
@@ -718,8 +801,20 @@ fn draw_grid_cell(
         blit_thumbnail(hdc, raw, box_x, box_y, thumb, thumb);
     } else {
         // 未解決: 大アイコン（システム/カスタムイメージリスト）を枠へスケール描画する。
-        draw_grid_placeholder_icon(hdc, state, index, roles, box_x, box_y, thumb);
+        draw_grid_placeholder_icon(hdc, state, icon_ref, box_x, box_y, thumb);
     }
+    // シェルのオーバーレイ（#898）をサムネイル/大アイコンの左下へ重ねる。枠いっぱいに重ねると
+    // 矢印が巨大になるため、枠の半分（ただし小アイコン 1 個分は確保）に収める（Explorer 準拠）。
+    let ov = (thumb / 2).max(scale(ICON_SIZE));
+    draw_shell_overlay(
+        hdc,
+        state.image_list,
+        icon_ref.overlay,
+        box_x,
+        box_y + thumb - ov,
+        ov,
+        ov,
+    );
     if let Some(g) = ghost {
         dim_end(hdc, g);
     }
@@ -754,31 +849,26 @@ fn draw_grid_cell(
 }
 
 /// サムネイル未解決時のプレースホルダとして、大アイコンを枠へスケール描画する（#535）。
-/// 解決済み override（安定 ID キー）を優先し、無ければモデルの仮アイコンを使う。
+/// 引くアイコン（解決済み override かモデルの仮アイコンか）の決定は呼び出し側が行う
+/// ＝シェルのオーバーレイ（#898）を重ねる側と同じ [`IconRef`] を使う。
 fn draw_grid_placeholder_icon(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
-    index: usize,
-    roles: &crate::application::item_model::ItemRoles,
+    icon_ref: crate::application::item_model::IconRef,
     box_x: i32,
     box_y: i32,
     thumb: i32,
 ) {
     unsafe {
-        let icon_key = state.model.as_deref().and_then(|m| m.stable_id(index));
-        let icon_index = match icon_key {
-            Some(k) => effective_icon(&state.icon_overrides, k, roles.icon_index),
-            None => roles.icon_index,
-        };
-        let icon = if icon_index >= CUSTOM_ICON_BASE {
+        let icon = if icon_ref.index >= CUSTOM_ICON_BASE {
             match state.custom_image_list {
                 Some(list) => {
-                    ImageList_GetIcon(list, icon_index - CUSTOM_ICON_BASE, ILD_TRANSPARENT)
+                    ImageList_GetIcon(list, icon_ref.index - CUSTOM_ICON_BASE, ILD_TRANSPARENT)
                 }
                 None => HICON::default(),
             }
         } else {
-            ImageList_GetIcon(state.image_list, icon_index, ILD_TRANSPARENT)
+            ImageList_GetIcon(state.image_list, icon_ref.index, ILD_TRANSPARENT)
         };
         if !icon.is_invalid() {
             // 小アイコン（16px 相当）を大枠へ拡大すると粗いが、実サムネイル解決までの一時表示。

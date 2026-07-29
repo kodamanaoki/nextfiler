@@ -10,9 +10,10 @@
 //! (`COINIT_APARTMENTTHREADED`) で初期化済み（[`crate::infrastructure::com_scope::ComScope`]）
 //! のため、本モジュールでは追加の COM 初期化を行わない。
 
+use crate::application::item_model::IconRef;
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue, ThumbBitmap};
 use crate::domain::error::AppError;
-use crate::infrastructure::system_icon::{get_file_icon_index, get_file_icon_index_virtual};
+use crate::infrastructure::system_icon::{get_file_icon, get_file_icon_index_virtual};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
 use windows::Win32::UI::Shell::{
@@ -93,12 +94,12 @@ impl ThumbnailResolver {
 
     /// アイコン索引へのフォールバック値を返す。仮想パスは属性ベース、実ファイルはパスベース。
     fn icon_fallback(&self, item: &RoleItem) -> RoleValue {
-        let idx = if item.is_virtual {
-            get_file_icon_index_virtual(&item.file_type, &item.name)
+        let icon = if item.is_virtual {
+            IconRef::plain(get_file_icon_index_virtual(&item.file_type, &item.name))
         } else {
-            get_file_icon_index(&item.path)
+            get_file_icon(&item.path)
         };
-        RoleValue::Icon(idx)
+        RoleValue::Icon(icon)
     }
 }
 

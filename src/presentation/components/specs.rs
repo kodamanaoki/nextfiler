@@ -1,4 +1,4 @@
-use crate::application::item_model::{ItemModel, SortRole};
+use crate::application::item_model::{IconRef, ItemModel, SortRole};
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
@@ -81,7 +81,8 @@ pub trait ListViewOperation {
     fn append_streaming_batch(&self, _items: Vec<FileItem>) {}
     /// 非同期に解決された実アイコンを 1 行へ反映する（`AppMessage::RoleResolved` 受信時）。
     /// `source_id` はモデルの安定 ID（差分で表示 index がずれても正しい行へ反映, #548）。
-    fn apply_resolved_icon(&self, source_id: usize, icon: i32);
+    /// `icon` はアイコン索引とシェルのオーバーレイ索引の対（#898）。
+    fn apply_resolved_icon(&self, source_id: usize, icon: IconRef);
     /// 非同期に生成されたサムネイル（`HBITMAP` 所有ハンドル）を 1 行へ反映する
     /// （`AppMessage::RoleResolved` の Thumbnail 受信時, #534）。`source_id` はモデルの安定 ID。
     /// ビュー側のサムネイル LRU キャッシュへ格納するところまで（実描画は #535）。`_thumb` を
@@ -352,7 +353,8 @@ pub trait TreeViewOperation {
     /// 現在ユーザー選択されているノードハンドル。ネイティブ TreeView の `get_selected_item` 相当。
     fn selected_node(&self) -> Option<usize>;
     /// ノード `node` の解決済み実アイコンを反映する（ロール解決完了時に呼ぶ）。
-    fn apply_resolved_icon_for_node(&self, node: usize, icon: i32);
+    /// `icon` はアイコン索引とシェルのオーバーレイ索引の対（#898）。
+    fn apply_resolved_icon_for_node(&self, node: usize, icon: IconRef);
     /// カスタムアイコン（クラウドルートの SVG 等）を描画用イメージリストへ追加し iIcon を返す。
     /// `apply_resolved_icon_for_node` でこの iIcon をノードへ設定して使う。失敗時は -1。
     fn add_custom_icon(&self, icon: HICON) -> i32;

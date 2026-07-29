@@ -87,7 +87,7 @@ impl ItemListView {
     /// **View 側の index キー override（`icon_overrides`）は使わない**。ツリーは展開/折り畳みで
     /// 表示順 index が動き、index キーだと別ノードへ誤適用されるため。描画時は `data()` が
     /// モデルの node キー override を畳んで返す。
-    pub fn apply_resolved_icon_for_node(&self, node: usize, icon: i32) {
+    pub fn apply_resolved_icon_for_node(&self, node: usize, icon: IconRef) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -334,7 +334,7 @@ impl ItemListView {
     /// ネイティブ ListView の `set_list_view_icon`（`LVM_SETITEMW`）相当。`source_id` は
     /// モデルの安定 ID（[`ItemModel::stable_id`]）で、差分で表示 index がずれても正しい行へ
     /// 反映できる (#548)。override へ保存し、可視範囲のみ走査して該当行を部分再描画する。
-    pub fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
+    pub fn apply_resolved_icon(&self, source_id: usize, icon: IconRef) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };

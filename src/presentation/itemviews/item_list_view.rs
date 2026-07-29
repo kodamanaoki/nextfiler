@@ -15,7 +15,7 @@
 //! - ダーク/ライトはテーマモードに応じた配色 [`Palette`] を使う。
 
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
-use crate::application::item_model::{ItemModel, SortRole};
+use crate::application::item_model::{IconRef, ItemModel, SortRole};
 use crate::application::name_matcher::NameMatcher;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
@@ -116,6 +116,10 @@ const WHEEL_ROWS_PER_NOTCH: i32 = 3;
 /// カスタムアイコン（クラウド SVG 等）の iIcon オフセット。この値以上の iIcon は
 /// システムイメージリストではなく `custom_image_list` の `iIcon - CUSTOM_ICON_BASE`
 /// 番目を指す。システムリストの実 index（数千程度）と衝突しない十分大きな値。
+///
+/// シェルが `SHGFI_OVERLAYINDEX` で返す生の `iIcon` は上位 8bit にオーバーレイ索引を持ち
+/// この値と重なるため、オーバーレイは索引と分けて
+/// [`IconRef`](crate::application::item_model::IconRef) で持ち回る（#898）。
 const CUSTOM_ICON_BASE: i32 = 1 << 24;
 
 const MK_CONTROL_BIT: usize = 0x0008;
@@ -491,11 +495,12 @@ struct ViewState {
     /// SVG リソース ID → 登録済みカスタム iIcon のキャッシュ。同じ SVG を再表示のたびに
     /// ラスタライズ・追記してイメージリストが成長しないようにする（#656 レビュー）。
     svg_icon_cache: HashMap<u16, i32>,
-    /// 非同期に解決された実アイコン（**安定 ID（source index）** → iIcon, #548）。
+    /// 非同期に解決された実アイコン（**安定 ID（source index）** → iIcon ＋ シェルの
+    /// オーバーレイ索引, #548 / #898）。
     /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
     /// が解決した値をここへ上書き保持する。差分で表示 index がずれても安定 ID キーなので誤適用
     /// しない。`set_model` でクリアする。
-    icon_overrides: HashMap<usize, i32>,
+    icon_overrides: HashMap<usize, IconRef>,
     /// 非同期に生成されたサムネイル（**安定 ID** → 所有 `HBITMAP`）のビュー側 LRU キャッシュ
     /// （#534 Phase 3）。`icon_overrides` と対をなす。容量超過・`set_model`・破棄時に退避し、
     /// `Box<dyn ThumbBitmap>` の drop で `DeleteObject` される。実描画は #535。
@@ -819,7 +824,11 @@ fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles
 
 /// 行 `index` に実際に描くアイコンの iIcon。解決済み override があればそれを、
 /// なければモデルの仮アイコン `placeholder` を使う。
-fn effective_icon(overrides: &HashMap<usize, i32>, index: usize, placeholder: i32) -> i32 {
+fn effective_icon(
+    overrides: &HashMap<usize, IconRef>,
+    index: usize,
+    placeholder: IconRef,
+) -> IconRef {
     overrides.get(&index).copied().unwrap_or(placeholder)
 }
 
@@ -2691,7 +2700,7 @@ mod tests {
             type_text: "TXT".into(),
             modified_text: "2026/05/30 12:00".into(),
             location_text: "reports\\2024".into(),
-            icon_index: 0,
+            icon: IconRef::default(),
             is_dir: false,
             level: 0,
             expandable: false,
@@ -2708,13 +2717,18 @@ mod tests {
     #[test]
     fn effective_icon_prefers_override() {
         let mut overrides = HashMap::new();
-        // 未解決はモデルの仮アイコンを使う。
-        assert_eq!(effective_icon(&overrides, 3, 7), 7);
-        // 解決済みは override を使う。
-        overrides.insert(3, 42);
-        assert_eq!(effective_icon(&overrides, 3, 7), 42);
+        let placeholder = IconRef::plain(7);
+        // 未解決はモデルの仮アイコンを使う（仮アイコンはオーバーレイを持たない）。
+        assert_eq!(effective_icon(&overrides, 3, placeholder), placeholder);
+        // 解決済みは override を使う。シェルのオーバーレイ索引（#898）も一緒に運ばれる。
+        let resolved = IconRef {
+            index: 42,
+            overlay: 2,
+        };
+        overrides.insert(3, resolved);
+        assert_eq!(effective_icon(&overrides, 3, placeholder), resolved);
         // 別 index には影響しない。
-        assert_eq!(effective_icon(&overrides, 4, 7), 7);
+        assert_eq!(effective_icon(&overrides, 4, placeholder), placeholder);
     }
 
     #[test]

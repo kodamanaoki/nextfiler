@@ -359,7 +359,7 @@ mod tests {
                 type_text: String::new(),
                 modified_text: String::new(),
                 location_text: String::new(),
-                icon_index: 0,
+                icon: crate::application::item_model::IconRef::default(),
                 is_dir: index == 0,
                 level: 0,
                 expandable: false,
