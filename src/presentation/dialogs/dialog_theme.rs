@@ -28,8 +28,10 @@
 //! 必要なのは 2 点だけ:
 //!
 //! 1. ハイコントラスト中は設定が `Dark` でも暗色経路へ行かせない（[`resolve_is_dark`]）
-//! 2. ハイコントラストの切り替えで [`Surface`] を作り直す（[`publish`]）。`GetSysColor` の値は
-//!    ブラシごとキャッシュへ焼き付いているので、作り直さないと旧配色のまま残る
+//! 2. システム色が変わったら [`Surface`] を作り直す（[`publish`] と [`CacheKey`]）。`GetSysColor`
+//!    の値はブラシごとキャッシュへ焼き付いているので、作り直さないと旧配色のまま残る。
+//!    判定はハイコントラストの ON/OFF ではなく**システム色そのもの**で行う（ハイコントラストを
+//!    有効にしたままテーマだけ入れ替えると、ON/OFF もアクセントも変わらず色だけが変わるため）
 //!
 //! # 追随のタイミング
 //!
@@ -61,7 +63,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::presentation::dark_mode;
 use crate::presentation::theme::color_tokens::{self, AccentColors};
-use crate::presentation::theme::{ColorTokens, ThemeMode, is_system_dark_mode};
+use crate::presentation::theme::{ColorTokens, SystemColors, ThemeMode, is_system_dark_mode};
 
 /// ダイアログとその子コントロールの配色。
 ///
@@ -196,22 +198,45 @@ impl Drop for Surface {
 /// まま、という混在が起きる。
 struct ThemeCache {
     mode: ThemeMode,
-    accent: AccentColors,
-    /// キャッシュを組み立てた時点でハイコントラストだったか（#905）。ライト面は `GetSysColor` を
-    /// 焼き込むため、ハイコントラストの出入りで作り直す必要がある。
-    high_contrast: bool,
+    key: CacheKey,
     dark: Surface,
     light: Surface,
 }
 
+/// キャッシュした [`Surface`] が今も正しいかを決める入力一式（#905）。
+///
+/// [`Surface`] は色を `HBRUSH` へ焼き込むので、**組み立ての元になった値が 1 つでも変われば
+/// 作り直す**。ハイコントラストの ON/OFF だけを見ると取りこぼす: ハイコントラストを有効に
+/// したまま黒系テーマから白系テーマへ移ると、`high_contrast` も accent も変わらないまま
+/// `GetSysColor` の値だけが変わり、ダイアログが旧配色のブラシで塗られ続ける。メイン UI 側は
+/// `Theme::refresh_colors()` が毎回システム色を読み直すため、ダイアログだけが取り残される。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheKey {
+    accent: AccentColors,
+    /// ハイコントラストが有効か。[`resolve_is_dark`] が実効モードを決めるのに使う。
+    high_contrast: bool,
+    /// ライト面の元になるシステム色（[`DialogPalette::build`] の非ダーク分岐がそのまま使う）。
+    system: SystemColors,
+}
+
+impl CacheKey {
+    /// 現在の OS 状態と与えられたアクセントからキーを作る。
+    fn current(accent: AccentColors) -> Self {
+        Self {
+            accent,
+            high_contrast: crate::presentation::theme::is_high_contrast(),
+            system: SystemColors::query(),
+        }
+    }
+}
+
 impl ThemeCache {
-    fn new(mode: ThemeMode, accent: AccentColors, high_contrast: bool) -> Self {
+    fn new(mode: ThemeMode, key: CacheKey) -> Self {
         Self {
             mode,
-            accent,
-            high_contrast,
-            dark: Surface::new(true, accent),
-            light: Surface::new(false, accent),
+            key,
+            dark: Surface::new(true, key.accent),
+            light: Surface::new(false, key.accent),
         }
     }
 
@@ -242,12 +267,12 @@ fn resolve_is_dark(mode: ThemeMode, high_contrast: bool) -> bool {
 /// `LayoutController::apply_theme_all` から呼ぶ。`accent` を受け取るのは、問い合わせのたびに
 /// WinRT の `UISettings` を叩かずにトークンを組み直せるようにするため。
 pub fn publish(mode: ThemeMode, accent: AccentColors) {
-    let high_contrast = crate::presentation::theme::is_high_contrast();
+    let key = CacheKey::current(accent);
     with_cache_mut(|cache| {
-        // ライト面は `GetSysColor` を焼き込んでいるので、ハイコントラストの出入りでも作り直す
-        // （#905）。ここを漏らすと、切り替え後に開いたダイアログが旧配色のブラシで塗られる。
-        if cache.accent != accent || cache.high_contrast != high_contrast {
-            *cache = ThemeCache::new(mode, accent, high_contrast);
+        // 面はブラシへ色を焼き込んでいるので、組み立ての元（[`CacheKey`]）が変われば作り直す。
+        // ここを漏らすと、切り替え後に開き直したダイアログまで旧配色のまま出る（#905）。
+        if cache.key != key {
+            *cache = ThemeCache::new(mode, key);
         } else {
             cache.mode = mode;
         }
@@ -264,8 +289,7 @@ fn with_cache_mut<R>(f: impl FnOnce(&mut ThemeCache) -> R) -> R {
     let cache = guard.get_or_insert_with(|| {
         ThemeCache::new(
             ThemeMode::System,
-            color_tokens::system_accent(),
-            crate::presentation::theme::is_high_contrast(),
+            CacheKey::current(color_tokens::system_accent()),
         )
     });
     f(cache)
@@ -274,7 +298,7 @@ fn with_cache_mut<R>(f: impl FnOnce(&mut ThemeCache) -> R) -> R {
 /// 設定モードから実効モードを解決する。**ダイアログを作る瞬間にだけ**呼ぶこと
 /// （表示中のダイアログはこれを呼ばず、凍結済みの値を使う）。
 fn resolve_current() -> bool {
-    with_cache_mut(|c| resolve_is_dark(c.mode, c.high_contrast))
+    with_cache_mut(|c| resolve_is_dark(c.mode, c.key.high_contrast))
 }
 
 /// 指定モードの配色。
@@ -775,6 +799,69 @@ mod tests {
                 "{mode:?} でダークへ倒れている"
             );
         }
+    }
+
+    /// ハイコントラスト黒に近い合成システム配色。
+    fn hc_black() -> SystemColors {
+        SystemColors {
+            window: COLORREF(0x00_00_00_00),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        }
+    }
+
+    #[test]
+    fn cache_key_notices_a_palette_swap_within_high_contrast() {
+        // ハイコントラストを有効にしたまま黒系→白系のテーマへ移ると、`high_contrast` も
+        // accent も変わらないままシステム色だけが変わる。ここを取りこぼすと、閉じて開き直した
+        // ダイアログまで旧配色のブラシで塗られ続ける（PR#1107 のレビュー指摘）。
+        let black = CacheKey {
+            accent: AccentColors::DEFAULT,
+            high_contrast: true,
+            system: hc_black(),
+        };
+        let white = CacheKey {
+            system: SystemColors {
+                window: COLORREF(0x00_FF_FF_FF),
+                window_text: COLORREF(0x00_00_00_00),
+                ..hc_black()
+            },
+            ..black
+        };
+        assert_ne!(black, white, "システム色の入れ替えを検出できていない");
+    }
+
+    #[test]
+    fn cache_key_is_stable_when_nothing_changed() {
+        // 逆に、何も変わっていなければ作り直さない（開いているダイアログのブラシを
+        // 差し替えてしまわないため）。
+        let key = CacheKey {
+            accent: AccentColors::DEFAULT,
+            high_contrast: false,
+            system: hc_black(),
+        };
+        assert_eq!(key, key);
+        // 変わる入力それぞれで作り直しが起きること。
+        assert_ne!(
+            key,
+            CacheKey {
+                high_contrast: true,
+                ..key
+            }
+        );
+        assert_ne!(
+            key,
+            CacheKey {
+                accent: AccentColors {
+                    accent: 0xC30052,
+                    ..AccentColors::DEFAULT
+                },
+                ..key
+            }
+        );
     }
 
     #[test]
