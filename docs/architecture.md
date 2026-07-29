@@ -668,7 +668,10 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 ### 依存の原則
 
-1. **Domain 層は他のどの層にも依存しない** — `windows` クレートも含め、外部への `use` を持たない
+1. **Domain 層は他のどの層にも依存しない** — Application / Infrastructure / Presentation を
+   `use` せず、`windows` クレート（Win32 API）にも触れない。ただし外部クレートを一切使わない
+   わけではなく、シリアライズやエラー定義などプラットフォーム非依存のものは使う
+   （`serde` / `thiserror` / `chrono`）
 2. **Application 層は原則として Domain 層のトレイト越しに動く** — 具象の `FileSystem` 実装は
    `Arc<dyn FileSystem>` として受け取り、実装型を知らない
 3. **Infrastructure 層は Domain 層のトレイトを実装**
@@ -676,8 +679,9 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 #### 原則 2 の例外（意図された依存）
 
-Application 層のうち、**FS の生成・配線そのものを担う箇所**は具象型を知る必要があるため、
-Infrastructure 層へ意図的に依存している。
+Application 層のうち、**FS の生成・配線や OS 機能の実行そのものを担う箇所**は具象型を知る必要が
+あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 9 モジュール**
+（`src/application/` 内で `crate::infrastructure` を参照する production code の実測）。
 
 | 依存元                                     | 依存先と理由                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------- |
@@ -685,11 +689,15 @@ Infrastructure 層へ意図的に依存している。
 | `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV の接続ホルダー型（`SftpConnections` 等）を受け取る |
 | `navigator/ancestry.rs`                    | 疑似ルートのパス定数（`CLOUD_ROOT_PATH` 等）で祖先チェーンの断絶を埋める |
 | `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |
+| `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`） |
+| `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`） |
 | `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |
 
-これら以外の Application モジュール（`batch_rename` / `folder_compare` / `folder_sync` /
-`unique_name` / `name_matcher` / `wildcard` / `preview` / `web_open` など）は Domain のみに依存し、
-Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテストできる。
+上記以外の Application モジュール（`batch_rename` / `folder_compare` / `folder_sync` /
+`unique_name` / `name_matcher` / `wildcard` / `preview` / `web_open` / `roles_updater` など）は
+Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
+できる。`preview.rs` / `roles_updater.rs` に現れる `crate::infrastructure::...` は、既定バックエンド
+実装を指す **doc コメントのリンクだけ**でコード上の依存ではない。
 
 ---
 
@@ -699,6 +707,15 @@ Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユ�
 
 列挙は `Concurrent` レーンのジョブで実行され、結果は `ListingSink` へ**バッチで**流し込まれる
 （#533）。`list_directory` は `Vec<FileItem>` を返さず、走査の途中でキャンセルもできる。
+
+**navigator 状態（`current_path` / `current_fs` / 履歴）を確定する契機は 2 通りあり、排他である**
+（#557）。アクティブな可視タブでは `StreamingSink` が**初回バッチ**に `NavCommit` を載せ、
+`handle_list_dir_partial` が `begin_navigation()` を呼んで列挙完了を待たずに確定する
+（新規作成・貼り付け等の「現在ディレクトリ基準」の操作が、表示中のフォルダーを対象にするため）。
+このとき `streaming_listing` が立ち、完了時の `handle_list_dir_complete` は
+`early_committed` を見て `commit_navigation()` を**意図的にスキップ**する（履歴の二重 push 回避）。
+初回バッチを描画しない経路（背景タブなど）では早期確定が起きず、完了時の
+`commit_navigation()` が唯一の確定点になる。
 
 ```mermaid
 sequenceDiagram
@@ -715,9 +732,18 @@ sequenceDiagram
     Job->>FS: list_directory(path, sink, cancel)
     FS->>Impl: 実装を呼び出し
     Impl-->>Job: sink.push_batch(Vec<FileItem>) を 1 回以上
-    Job-->>UI: AppMessage を WM_APP_DISPATCH で通知
-    UI->>Nav: commit_navigation(結果)（履歴を確定）
-    UI->>UI: ItemModel を更新して再描画
+
+    Job-->>UI: ListDirPartial（初回バッチに NavCommit 同梱）
+    alt アクティブな可視タブ（逐次表示する）
+        UI->>Nav: begin_navigation(commit) で早期確定
+        UI->>UI: モデルを差し替え、以降のバッチは追記
+        Job-->>UI: ListDirComplete
+        UI->>UI: early_committed のため commit_navigation はスキップ
+    else 背景タブ等（初回バッチを描画しない）
+        Job-->>UI: ListDirComplete
+        UI->>Nav: commit_navigation(prepared) で確定
+    end
+    UI->>UI: 全件で最終モデルを作り直して再描画
 ```
 
 ### キーボードコマンド実行
