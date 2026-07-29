@@ -54,14 +54,25 @@ Application  JobManager (job_manager.rs)
 | `ShortcutResolveJob` | `RESOLVE_SHORTCUT` | #1054 |
 | `DuplicateNameResolveJob` | `RESOLVE_DUPLICATE_NAME` | #1087 |
 
-**進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** `FileOperationController::handle_file_op_complete`
-は `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `PREVIEW` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME`
-を汎用の完了経路（進捗
-ダイアログ・processing カウント・全ペイン再列挙）から除外する。これらは結果データを専用の `AppMessage`
-バリアントで運ぶうえ、完了で再列挙すると読み取り系ジョブが再投入されて無限ループになるため（#477 で
-`ROLE_RESOLVE` の漏れによりフリッカが発生した）。除外されない `APPLY_VIEW_PROPS` / `SYNC_SCAN` は
-Concurrent レーンでも進捗ダイアログに載り、そのキャンセルボタンで中断できる（総数が走査完了まで未知
-なので `total_items = 1` の件数バー無し表示で、走査済み件数を項目名欄に出す）。
+**進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** どちら扱いかは `op_type` 定数と同じ
+入力から `define_file_ops!` が宣言する `file_op::CompletionRoute` が正典で、
+`FileOperationController::handle_file_op_complete` は `completion_route(op_type)` だけを見る
+（列挙を受信側に持たないので、新しいジョブを足したときの載せ忘れが起きない）。
+
+| `CompletionRoute` | 扱い | 該当 `op_type` |
+| --- | --- | --- |
+| `Dedicated` | 汎用の完了経路（進捗ダイアログ・processing カウント・全ペイン再列挙）から除外し、結果データは専用の `AppMessage` バリアントが運ぶ | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `SORT` / `PREVIEW` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` |
+| `Generic` | 汎用の完了経路に載せる | 上記以外（書き込み系全般 ＋ `APPLY_VIEW_PROPS` / `SYNC_SCAN`） |
+
+`Dedicated` にする理由は 2 つある。完了で再列挙すると読み取り系ジョブが再投入されて無限ループになる
+こと（#477 で `ROLE_RESOLVE` の漏れによりフリッカが発生した）、そしてループにならなくても背景ソートは
+完了ごとに全ペイン再列挙を招き、重いソートを UI スレッドから外した #540 の意図をその再列挙が相殺する
+こと（#1098）。`Generic` 側は投入時に processing カウントを +1 していることが前提で、増やさずに完了
+すると減算だけが走り「処理中 N 件」が過少になる（#1098 で `SORT` が実際にそうなっていた）。
+
+Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` を `Generic` にしているのは意図的で、進捗
+ダイアログに載せてそのキャンセルボタンで中断できるようにするため（総数が走査完了まで未知なので
+`total_items = 1` の件数バー無し表示で、走査済み件数を項目名欄に出す）。
 
 ## FileJob トレイト
 

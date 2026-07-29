@@ -134,16 +134,19 @@ sequenceDiagram
     UI->>UI: FileOperationController::handle_file_op_complete()<br/>→ 当該ジョブのダイアログを閉じる<br/>→ 全ペーンをリフレッシュ
 ```
 
-- **注意:** 読み取り系の Concurrent ジョブ（`ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` /
-  `PreviewJob` / `ShortcutResolveJob`）も `run_job` が必ず `notify_complete` を呼ぶため
-  `FileOpComplete` は届くが、`handle_file_op_complete` は `op_type` を見て早期 return する。
-  これらは専用バリアントで結果データを運ぶため、進捗ダイアログにも全ペイン再列挙にも載せない
-  （載せると再列挙 → 読み取り系ジョブ再投入 → 完了 → 再列挙の無限ループになる）。
-- **注意:** 同じ Concurrent レーンでも `SortJob`（`op_type = SORT`、#540）は**この早期 return の
-  対象に入っていない**。結果は `SortDone` で運ばれる一方、`FileOpComplete(SORT)` は汎用完了経路を
-  最後まで通るため、列ヘッダーでの再ソートが終わるたびに `refresh_ui_after_op`（全ペイン再列挙＋
-  ツリー強制再同期）が走る。意図的な例外ではなく追加漏れとみられ、#1098 で追跡している
-  （修正の際はこの記述も更新すること）。
+- **注意:** 結果データを専用バリアントで運ぶジョブ（`ListDirectoryJob` / `TreeExpansionJob` /
+  `RoleResolveJob` / `SortJob` / `PreviewJob` / `ShortcutResolveJob` / `DuplicateNameResolveJob`）も
+  `run_job` が必ず `notify_complete` を呼ぶため `FileOpComplete` は届くが、
+  `handle_file_op_complete` は `op_type` を見て早期 return する。進捗ダイアログにも processing
+  カウントにも全ペイン再列挙にも載せない（載せると再列挙 → 読み取り系ジョブ再投入 → 完了 →
+  再列挙の無限ループになる。ループにならなくても、背景ソートは完了ごとに全ペイン再列挙を招き、
+  重いソートを UI スレッドから外した #540 の意図をその再列挙が相殺する ← #1098）。
+- **どちら扱いかの正典**は `file_op::CompletionRoute`（`Dedicated` = 早期 return /
+  `Generic` = 汎用完了経路）で、`define_file_ops!` が `op_type` 定数と同じ入力から宣言する
+  （[`src/application/job_manager.rs`](../../src/application/job_manager.rs)）。受信側は
+  `completion_route(op_type)` を見るだけで列挙を持たないため、新しいジョブを足したときの
+  載せ忘れ（#1098 で `SORT` が落ちた穴）が起きない。同じ Concurrent レーンでも
+  `ApplyViewPropsJob` / `SyncScanJob` は `Generic` で、進捗ダイアログとそのキャンセルを使う。
 
 - **関連ファイル:**
   - ディスパッチ: [`src/presentation/command_handler/file_ops.rs`](../../src/presentation/command_handler/file_ops.rs)
