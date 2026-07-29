@@ -6,6 +6,7 @@ mod pin;
 use super::file_operation_logic::FileOperationLogic;
 use super::undo_controller::UndoController;
 use super::{WindowState, layout_controller::LayoutController};
+use crate::application::job_manager::file_op::{self, CompletionRoute};
 use crate::domain::error::AppError;
 use crate::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
@@ -26,23 +27,20 @@ impl FileOperationController {
             transfer_undo,
         } = payload;
 
-        // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` / `PreviewJob` /
-        // `ShortcutResolveJob` / `DuplicateNameResolveJob` (Concurrent レーン) は専用経路
-        // `AppMessage::ListDirComplete` / `AppMessage::TreeExpandComplete` /
-        // `AppMessage::RoleResolved` / `AppMessage::PreviewReady` / `AppMessage::ShortcutResolved` /
-        // `AppMessage::DuplicateNameResolved` で結果データを運ぶため、汎用の進捗
-        // ダイアログ・processing カウント・`refresh_ui_after_op` (= refresh_all_panes + sync_tree)
-        // には載せない。(run_job が必ず notify_complete を呼ぶための無視ガード)。ここを抜くと、
-        // 各読み取り系ジョブの完了で全ペイン再列挙が走り、その結果さらに読み取り系ジョブが投入
-        // される無限ループに陥る (#477 で `ROLE_RESOLVE` の漏れにより発生したフリッカの原因。
-        // プレビューも refresh→選択リセット→再投入→完了→refresh のループになり得るため #795 で追加)。
-        if op_type == crate::application::job_manager::file_op::LIST_DIR
-            || op_type == crate::application::job_manager::file_op::TREE_EXPAND
-            || op_type == crate::application::job_manager::file_op::ROLE_RESOLVE
-            || op_type == crate::application::job_manager::file_op::PREVIEW
-            || op_type == crate::application::job_manager::file_op::RESOLVE_SHORTCUT
-            || op_type == crate::application::job_manager::file_op::RESOLVE_DUPLICATE_NAME
-        {
+        // 結果データを専用の `AppMessage` バリアントで運ぶジョブ（`CompletionRoute::Dedicated`）は
+        // 汎用の進捗ダイアログ・processing カウント・`refresh_ui_after_op`
+        // (= refresh_all_panes + sync_tree) には載せない。`run_job` が全ジョブについて必ず
+        // `notify_complete` を呼ぶため、ここが無視ガードになる。
+        //
+        // ここを抜けると各ジョブの完了で全ペイン再列挙が走り、その再列挙がさらに読み取り系ジョブを
+        // 投入する無限ループに陥る（#477 で `ROLE_RESOLVE` の漏れによりフリッカが発生。プレビューも
+        // refresh→選択リセット→再投入→完了→refresh のループになり得るため #795 で追加）。ループに
+        // ならなくても、背景ソート（#540）は完了ごとに全ペイン再列挙を招き、重いソートを UI
+        // スレッドから外した意図をその再列挙が相殺していた（#1098）。
+        //
+        // どの操作種別がどちら扱いかは `define_file_ops!`（application 層）が定数と同じ入力から
+        // 宣言する。ここに列挙を持たないので、新しいジョブを足したときの載せ忘れは起きない。
+        if file_op::completion_route(op_type) == CompletionRoute::Dedicated {
             return;
         }
 
@@ -50,7 +48,7 @@ impl FileOperationController {
         // この UI スレッドで適用・保存する（config 書き込みを UI スレッド単独に保つ）。成功時のみ
         // 適用し、キャンセル・エラー時は部分適用を避ける。ダイアログ close・processing カウント
         // デクリメント・refresh は以降の汎用完了経路に委ねる（早期 return しない）。
-        if op_type == crate::application::job_manager::file_op::APPLY_VIEW_PROPS
+        if op_type == file_op::APPLY_VIEW_PROPS
             && let Some((collected, snapshot)) = state.ui.pending_apply_view_props.remove(&job_id)
             && result.is_ok()
             && let Err(save_err) = Self::apply_collected_view_props(state, &collected, &snapshot)
@@ -1224,5 +1222,85 @@ mod tests {
         FileOperationController::handle_toggle_registered_folder(&mut state, window);
 
         assert!(state.services.registered_folder_manager.get().is_empty());
+    }
+
+    // ─── 完了通知の振り分け（#1098）─────────────────────────────────────────
+    // `run_job` は全ジョブについて必ず `notify_complete` を呼ぶため、結果を専用の `AppMessage`
+    // で運ぶジョブにも `FileOpComplete` が届く。これを汎用完了経路へ通すと、完了ごとに全ペイン
+    // 再列挙が走り、背景ソート（#540）の目的——重いソートを UI スレッドから外す——を相殺する。
+
+    /// 完了通知が汎用経路（processing カウント減算 ＋ 全ペイン再列挙）へ入ったかを、
+    /// `CompletionRoute` の宣言どおりに振り分けているかで確かめる。
+    ///
+    /// 再列挙が走ったかは `in_flight_listing`（`request_list_directory` の投入時に**同期で**
+    /// 入る）で見る。`Dedicated` 側だけを見ても、モックが何もしないせいで通ってしまうため
+    /// `Generic` 側を対照に置く（#1049 の教訓）。
+    #[test]
+    fn completion_routing_keeps_dedicated_results_off_the_generic_path() {
+        struct Case {
+            op_type: usize,
+            /// 汎用経路（カウント減算・全ペイン再列挙）へ入るか。
+            generic: bool,
+            why: &'static str,
+        }
+        let cases = &[
+            Case {
+                op_type: crate::application::job_manager::file_op::SORT,
+                generic: false,
+                why: "背景ソートの結果は SortDone が運ぶ。完了で再列挙してはいけない（#1098）",
+            },
+            Case {
+                op_type: crate::application::job_manager::file_op::LIST_DIR,
+                generic: false,
+                why: "列挙の結果は ListDirComplete が運ぶ。再列挙すると無限ループになる",
+            },
+            Case {
+                op_type: crate::application::job_manager::file_op::CREATE_DIR,
+                generic: true,
+                why: "書き込み系はツリー/一覧が変わるので汎用経路で再列挙する（対照）",
+            },
+            Case {
+                op_type: crate::application::job_manager::file_op::APPLY_VIEW_PROPS,
+                generic: true,
+                why: "サブツリー適用は Concurrent レーンでも汎用経路に載せるのが意図（対照）",
+            },
+        ];
+
+        for Case {
+            op_type,
+            generic,
+            why,
+        } in cases
+        {
+            let (mut state, _dialog_service, _fs) = setup_test_state();
+            let window = HWND(std::ptr::null_mut());
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+            // 同時進行のファイル操作が 2 件ある状態にしておく（過剰減算を検出するため）。
+            state.ui.processing_tasks_count = 2;
+
+            FileOperationController::handle_file_op_complete(
+                &mut state,
+                window,
+                CompletePayload {
+                    job_id: crate::application::job_manager::JobId::from_raw(1),
+                    op_type: *op_type,
+                    result: Ok(()),
+                    transfer_undo: None,
+                },
+            );
+
+            let relisted = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some();
+            assert_eq!(relisted, *generic, "全ペイン再列挙: {why}");
+            assert_eq!(
+                state.ui.processing_tasks_count,
+                if *generic { 1 } else { 2 },
+                "処理中件数: {why}"
+            );
+        }
     }
 }

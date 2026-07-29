@@ -34,46 +34,109 @@ pub struct WindowHandle(pub isize);
 /// 種別を返し、UI（presentation）側は受信時にこの値で分岐する。定義元は種別を発行する
 /// application 側に置く。
 pub mod file_op {
-    // JobManager の各ジョブが完了通知で送る操作種別
-    pub const CREATE_DIR: usize = 1;
-    pub const CREATE_FILE: usize = 2;
-    pub const RENAME: usize = 4;
-    pub const CHANGE_ATTRIBUTES: usize = 5;
-    pub const DELETE_ITEMS: usize = 6;
-    pub const COPY_ITEMS: usize = 7;
-    pub const MOVE_ITEMS: usize = 8;
-    pub const DUPLICATE_ITEM: usize = 9;
-    pub const COMPRESS_ITEMS: usize = 10;
-    pub const EXTRACT_ITEMS: usize = 11;
-    pub const UPDATE_TIMESTAMPS: usize = 12;
-    // list view のディレクトリ列挙ジョブ（Concurrent レーン）
-    pub const LIST_DIR: usize = 13;
-    // tree view の子要素展開ジョブ（Concurrent レーン）
-    pub const TREE_EXPAND: usize = 14;
-    // 可視範囲ロール解決ジョブ（Concurrent レーン）
-    pub const ROLE_RESOLVE: usize = 15;
-    // ごみ箱からの復元ジョブ（Undo の delete 逆操作。#541）
-    pub const RESTORE_ITEMS: usize = 16;
-    // ショートカット（.lnk）作成ジョブ（右ドラッグ／Ctrl+Shift D&D。#590）
-    pub const CREATE_SHORTCUTS: usize = 17;
-    // 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B。Concurrent レーン）
-    pub const SORT: usize = 18;
-    // サブツリーへビュー設定を一括適用する走査ジョブ（#485。Concurrent レーン）
-    pub const APPLY_VIEW_PROPS: usize = 19;
-    // 選択ファイルのプレビュー生成ジョブ（#795。Concurrent レーン）
-    pub const PREVIEW: usize = 20;
-    // 一括リネームジョブ（#934, 親 #43）。プランの実行対象を 1 ジョブで順次 rename する。
-    pub const BATCH_RENAME: usize = 21;
-    // フォルダー同期の走査ジョブ（#940。Concurrent レーン）。差分を集めるだけで何も変えない。
-    pub const SYNC_SCAN: usize = 22;
-    // フォルダー同期の実行ジョブ（#940）。走査で確定したプランを削除 → コピーの順に流す。
-    pub const SYNC_APPLY: usize = 23;
-    // ショートカット（.lnk）の参照先解決ジョブ（#1054。Concurrent レーン）。
-    pub const RESOLVE_SHORTCUT: usize = 24;
-    // シェルの「新規作成」テンプレートからのファイル生成ジョブ（#884）。
-    pub const CREATE_FROM_TEMPLATE: usize = 25;
-    // 複製の一意名解決ジョブ（#1087。Concurrent レーン）。名前を決めるだけで何も変えない。
-    pub const RESOLVE_DUPLICATE_NAME: usize = 26;
+    /// 完了通知 (`AppMessage::FileOpComplete`) を UI 側の汎用完了経路
+    /// (`FileOperationController::handle_file_op_complete`) に載せるかどうか。
+    ///
+    /// `run_job` は**全ジョブについて必ず** `notify_complete` を呼ぶため、結果を専用の
+    /// `AppMessage` バリアントで運ぶジョブにも `FileOpComplete` は届く。どちらの扱いなのかは
+    /// 実行レーン（`FileJob::lane`）では決まらない——`Concurrent` でも汎用経路に載せるものが
+    /// ある——ので、操作種別ごとに `define_file_ops!` の中で宣言する。
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum CompletionRoute {
+        /// 汎用完了経路に載せる。進捗ダイアログの開閉・processing カウントの減算・
+        /// `refresh_ui_after_op`（全ペイン再列挙＋ツリー強制再同期）が走る。
+        ///
+        /// 投入側が processing カウントを **+1 していること**が前提（`with_job_manager_history`
+        /// 等を通す）。増やさずにここへ来ると完了時の減算だけが走り、同時進行の操作の
+        /// 「処理中 N 件」表示が過少になる。
+        Generic,
+        /// 汎用完了経路には載せない（受信側で早期 return する）。結果データは専用の
+        /// `AppMessage` バリアントが運び、進捗ダイアログも processing カウントも使わない。
+        ///
+        /// 汎用経路へ載せると完了で全ペイン再列挙が走り、その再列挙がさらに読み取り系ジョブを
+        /// 投入して「完了 → 再列挙 → 完了」の無限ループになる（#477）。
+        Dedicated,
+    }
+
+    /// 操作種別 (`file_op::*`) を、完了通知の扱い（[`CompletionRoute`]）とともに定義する。
+    ///
+    /// 定数と分類が同じ入力から導出されるので、「定数は足したが早期 return の列挙に載せ忘れる」が
+    /// 構造的に起きない（#1098 で `SORT` がまさにこの穴に落ちた）。`define_menu_ids!`（#1015）と
+    /// 同じ型。値の重複は生成される `match` の腕が到達不能になるため `unreachable_patterns` が拾う。
+    macro_rules! define_file_ops {
+        ($(
+            $(#[$attr:meta])*
+            $name:ident = $value:expr => $route:ident;
+        )*) => {
+            $(
+                $(#[$attr])*
+                pub const $name: usize = $value;
+            )*
+
+            /// この操作種別の完了通知を UI 側でどう扱うか。
+            ///
+            /// 未知の値は `Generic`（従来どおりの汎用経路）とする。値はすべてこのモジュール内で
+            /// 定義されるため実際には到達しない。
+            pub fn completion_route(op_type: usize) -> CompletionRoute {
+                match op_type {
+                    $( $name => CompletionRoute::$route, )*
+                    _ => CompletionRoute::Generic,
+                }
+            }
+        };
+    }
+
+    // JobManager の各ジョブが完了通知で送る操作種別。`=>` の右は完了通知の扱い。
+    define_file_ops! {
+        CREATE_DIR = 1 => Generic;
+        CREATE_FILE = 2 => Generic;
+        RENAME = 4 => Generic;
+        CHANGE_ATTRIBUTES = 5 => Generic;
+        DELETE_ITEMS = 6 => Generic;
+        COPY_ITEMS = 7 => Generic;
+        MOVE_ITEMS = 8 => Generic;
+        DUPLICATE_ITEM = 9 => Generic;
+        COMPRESS_ITEMS = 10 => Generic;
+        EXTRACT_ITEMS = 11 => Generic;
+        UPDATE_TIMESTAMPS = 12 => Generic;
+        /// list view のディレクトリ列挙ジョブ（Concurrent レーン）。結果は
+        /// `AppMessage::ListDirComplete`。
+        LIST_DIR = 13 => Dedicated;
+        /// tree view の子要素展開ジョブ（Concurrent レーン）。結果は
+        /// `AppMessage::TreeExpandComplete`。
+        TREE_EXPAND = 14 => Dedicated;
+        /// 可視範囲ロール解決ジョブ（Concurrent レーン）。結果は `AppMessage::RoleResolved`。
+        ROLE_RESOLVE = 15 => Dedicated;
+        /// ごみ箱からの復元ジョブ（Undo の delete 逆操作。#541）
+        RESTORE_ITEMS = 16 => Generic;
+        /// ショートカット（.lnk）作成ジョブ（右ドラッグ／Ctrl+Shift D&D。#590）
+        CREATE_SHORTCUTS = 17 => Generic;
+        /// 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B。Concurrent レーン）。結果は
+        /// `AppMessage::SortDone`。
+        SORT = 18 => Dedicated;
+        /// サブツリーへビュー設定を一括適用する走査ジョブ（#485。Concurrent レーン）。走査結果は
+        /// 共有バッファに集め、config への適用は汎用経路の受信側（UI スレッド）で行うため
+        /// `Generic`。進捗ダイアログのキャンセルで中断できるのもこの経路による。
+        APPLY_VIEW_PROPS = 19 => Generic;
+        /// 選択ファイルのプレビュー生成ジョブ（#795。Concurrent レーン）。結果は
+        /// `AppMessage::PreviewReady`。
+        PREVIEW = 20 => Dedicated;
+        /// 一括リネームジョブ（#934, 親 #43）。プランの実行対象を 1 ジョブで順次 rename する。
+        BATCH_RENAME = 21 => Generic;
+        /// フォルダー同期の走査ジョブ（#940。Concurrent レーン）。差分を集めるだけで何も変えない。
+        /// 差分プレビューは汎用経路の受信側が進捗ダイアログを閉じた後に出すため `Generic`。
+        SYNC_SCAN = 22 => Generic;
+        /// フォルダー同期の実行ジョブ（#940）。走査で確定したプランを削除 → コピーの順に流す。
+        SYNC_APPLY = 23 => Generic;
+        /// ショートカット（.lnk）の参照先解決ジョブ（#1054。Concurrent レーン）。結果は
+        /// `AppMessage::ShortcutResolved`。
+        RESOLVE_SHORTCUT = 24 => Dedicated;
+        /// シェルの「新規作成」テンプレートからのファイル生成ジョブ（#884）。
+        CREATE_FROM_TEMPLATE = 25 => Generic;
+        /// 複製の一意名解決ジョブ（#1087。Concurrent レーン）。名前を決めるだけで何も変えない。
+        /// 結果は `AppMessage::DuplicateNameResolved`。
+        RESOLVE_DUPLICATE_NAME = 26 => Dedicated;
+    }
 }
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
