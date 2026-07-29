@@ -438,8 +438,8 @@ impl Theme {
         extend: bool,
     ) -> bool {
         use windows::Win32::Graphics::Dwm::{
-            DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+            DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         };
         use windows::Win32::UI::Controls::MARGINS;
 
@@ -456,7 +456,19 @@ impl Theme {
             // ハイコントラストでは Mica を張らない（#905）。壁紙を透かす半透明の地は、
             // システム配色が保証しようとしているコントラストをそのまま壊す。帯の延長も 0 へ畳み、
             // 非対応 OS と同じ「不透明な帯」へ落とす。
+            //
+            // `DWMSBT_NONE` を**明示的に**入れるのが要点。属性はウィンドウに残るので、
+            // Mica を張ったまま実行中にハイコントラストへ切り替わった場合、設定し直さないと
+            // 直前の `DWMSBT_MAINWINDOW` が生き続ける。DWM 自身もハイコントラストでは
+            // バックドロップを無効化するが、その暗黙の振る舞いに依存しない。
             if self.high_contrast {
+                let backdrop = DWMSBT_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &backdrop as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of_val(&backdrop) as u32,
+                );
                 let margins = MARGINS {
                     cxLeftWidth: 0,
                     cxRightWidth: 0,
@@ -523,19 +535,32 @@ impl Theme {
     /// [`colors`](Self::colors) が返すハイコントラストのトークンが担うため、ここが `Light` でも
     /// 自前描画の面が白くなることはない。
     pub fn get_current_mode(&self) -> ThemeMode {
+        // `System` の解決に要るレジストリ読みは、ハイコントラストで結果が捨てられる場合は
+        // そもそも走らせない。
         if self.high_contrast {
-            return ThemeMode::Light;
+            return effective_mode(self.mode, true, false);
         }
-        match self.mode {
-            ThemeMode::System => {
-                if is_system_dark_mode() {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                }
+        effective_mode(self.mode, false, is_system_dark_mode())
+    }
+}
+
+/// 設定モード・ハイコントラスト・システムのダーク設定から実効モードを決める（#905）。
+///
+/// `Theme` から切り出した純関数。ハイコントラストの状態は OS 設定なのでテストから作れないが、
+/// 決定規則そのものはここで固定できる。
+fn effective_mode(mode: ThemeMode, high_contrast: bool, system_dark: bool) -> ThemeMode {
+    if high_contrast {
+        return ThemeMode::Light;
+    }
+    match mode {
+        ThemeMode::System => {
+            if system_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
             }
-            m => m,
         }
+        m => m,
     }
 }
 
@@ -577,4 +602,76 @@ pub fn is_high_contrast() -> bool {
     }
     .is_ok();
     ok && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_mode_resolves_from_the_os_setting() {
+        assert_eq!(
+            effective_mode(ThemeMode::System, false, true),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            effective_mode(ThemeMode::System, false, false),
+            ThemeMode::Light
+        );
+    }
+
+    #[test]
+    fn explicit_modes_ignore_the_os_setting() {
+        for system_dark in [false, true] {
+            assert_eq!(
+                effective_mode(ThemeMode::Dark, false, system_dark),
+                ThemeMode::Dark
+            );
+            assert_eq!(
+                effective_mode(ThemeMode::Light, false, system_dark),
+                ThemeMode::Light
+            );
+        }
+    }
+
+    #[test]
+    fn high_contrast_forces_light_regardless_of_setting_or_os() {
+        // 実効モードが `Light` に落ちることが、タイトルバーのダーク属性・
+        // `SetWindowTheme(DarkMode_*)`・アドレスバー/ステータスバーのダーク化を一括で
+        // 抑止する仕組みそのもの（#905）。設定が Dark でも、OS がダークでも崩さない。
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            for system_dark in [false, true] {
+                assert_eq!(
+                    effective_mode(mode, true, system_dark),
+                    ThemeMode::Light,
+                    "mode={mode:?} system_dark={system_dark} でライトへ落ちていない"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_tab_colors_separate_the_selected_tab_from_the_rest() {
+        // ハイコントラストでは地とコンテンツレイヤーが同色なので、選択タブを面で区別できないと
+        // どのタブが選択中か分からなくなる（#905）。文字色も面に合わせて分かれること。
+        let sys = SystemColors {
+            window: COLORREF(0x00_00_00_00),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        };
+        let hc = TabColors::from_tokens(&ColorTokens::high_contrast(sys));
+        assert_ne!(hc.tab_selected_bg, hc.tab_normal_bg);
+        assert_ne!(hc.tab_selected_text_color, hc.tab_selected_bg);
+        assert!(hc.high_contrast);
+
+        // ライト/ダークでは選択タブの文字色は通常タブと同じ（見た目を変えない）。
+        for is_dark in [false, true] {
+            let t = TabColors::from_tokens(&ColorTokens::new(is_dark, AccentColors::DEFAULT));
+            assert_eq!(t.tab_selected_text_color, t.tab_text_color);
+            assert!(!t.high_contrast);
+        }
+    }
 }
