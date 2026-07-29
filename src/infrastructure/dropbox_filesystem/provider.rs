@@ -167,12 +167,19 @@ impl CloudProvider for DropboxProvider {
             "autorename": false,
             "mute": true,
         });
+        // 長さ 0 のボディには `Content-Length` を明示する（#1080）。reqwest 0.13 / hyper 1.9 は
+        // 長さ 0 のボディに `Content-Length` も `Transfer-Encoding: chunked` も付けず、
+        // HTTP/1.1 ではそれが「ボディ無し」を意味するため、長さを要求するサーバーは
+        // 411 Length Required で拒否する（Graph の前段 IIS が実際にそうだった＝#1077）。
+        // Dropbox の content エンドポイントは長さ無しでも受けることを実測で確認済みだが、
+        // サーバー実装差に依存しないよう明示しておく。
         let resp = http
             .client
             .post(format!("{}/files/upload", self.content_base_url))
             .bearer_auth(http.token)
             .header("Dropbox-API-Arg", header_safe_json(&arg))
             .header("Content-Type", "application/octet-stream")
+            .header(reqwest::header::CONTENT_LENGTH, 0)
             .body(vec![])
             .send()
             .await
