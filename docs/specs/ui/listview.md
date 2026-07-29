@@ -46,6 +46,12 @@
 
 実アイコンは可視範囲に対する **ロール解決ジョブ**（`roles_updater`）で非同期に解決され、`AppMessage::RoleResolved` 受信時に `apply_resolved_icon(source_id, icon)` で 1 行へ反映されます。可視範囲は `viewport_range()` で取得します。
 
+解決値は `IconRef { index, overlay }`（#898）で、`index` はイメージリストのアイコン索引、`overlay` はシェルのオーバーレイ索引（ショートカットの矢印・ジャンクション等。0 はオーバーレイ無し）です。renderer は `index` のアイコンを描いた上へ、`IImageList::GetOverlayImage` で引いたオーバーレイ画像を重ねます（詳細表示はアイコンと同じ枠、グリッドはサムネイル/大アイコンの左下）。
+
+シェル API の制約として、**`SHGFI_OVERLAYINDEX` は `SHGFI_ICON` と併用しないとオーバーレイ索引を返しません**（`infrastructure/system_icon.rs` の `ICON_QUERY_FLAGS`）。副産物の `HICON` は取得直後に破棄します。
+
+なお、シェル由来のこのオーバーレイと、`RowDecorator` が `ItemRoles::overlays` へ積むアプリ独自の隅バッジ（#887 の拡張基盤、状態オーバーレイ #479 が載る予定）は**別の表示口**で、同時に描かれます。
+
 ---
 
 ## 4. 列定義
@@ -84,7 +90,7 @@
 | `set_columns(theme)` / `update_column_headers(theme)` | 列の初期化／ヘッダー更新 |
 | `set_model(model)` | 表示するモデルを差し替える（ビューが所有） |
 | `append_streaming_batch(items)` | ストリーミングバッチを末尾追記（#533、既定 no-op） |
-| `apply_resolved_icon(source_id, icon)` | 解決済み実アイコンを 1 行へ反映 |
+| `apply_resolved_icon(source_id, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引、#898）を 1 行へ反映 |
 | `apply_diff(diff)` | 1 件の差分を反映し `Option<ListDiffApplied>` を返す（#548、既定 no-op） |
 | `viewport_range()` | 現在の可視範囲を返す |
 | `get_selected_item_index()` / `get_selected_item_indices()` | ハイライト選択のインデックス（単一／複数） |

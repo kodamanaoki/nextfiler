@@ -470,7 +470,11 @@ impl DirectoryListingController {
             // 同一リソースはビュー内でキャッシュされ 1 回だけ登録される（成長しない）。
             let icon = lv.custom_icon_from_svg(res_id);
             if icon >= 0 {
-                lv.apply_resolved_icon(stable_id, icon);
+                // カスタム（SVG）アイコンにシェルのオーバーレイは付かない（#898）。
+                lv.apply_resolved_icon(
+                    stable_id,
+                    crate::application::item_model::IconRef::plain(icon),
+                );
             }
         }
     }

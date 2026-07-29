@@ -13,7 +13,7 @@
 //! で戻す。ノードの同一性は折り畳んでも不変な不透明ハンドル（アリーナ index）で識別するため、
 //! 非同期完了が可視リストの並び替え後に届いても正しいノードへ反映できる。
 
-use crate::application::item_model::{ItemModel, ItemRoles, SortRole, file_item_roles};
+use crate::application::item_model::{IconRef, ItemModel, ItemRoles, SortRole, file_item_roles};
 use crate::domain::file_system::FileItem;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -51,11 +51,11 @@ pub struct TreeItemModel {
     visible: Vec<usize>,
     /// 兄弟の並び替え基準。
     sort: SortRole,
-    /// 非同期に解決された実アイコン（アリーナ index → iIcon）。
+    /// 非同期に解決された実アイコン（アリーナ index → iIcon ＋ シェルのオーバーレイ索引, #898）。
     ///
     /// ツリーは展開/折り畳みで表示順 index が動くため、List のような表示 index キーではなく
     /// **安定なノードハンドル（アリーナ index）キー**で保持する。`data()` が placeholder へ優先適用する。
-    icon_overrides: HashMap<usize, i32>,
+    icon_overrides: HashMap<usize, IconRef>,
 }
 
 impl TreeItemModel {
@@ -248,7 +248,7 @@ impl TreeItemModel {
     }
 
     /// ノード `node` の解決済み実アイコンを設定する（非同期ロール解決の反映）。
-    pub fn set_node_icon(&mut self, node: usize, icon: i32) {
+    pub fn set_node_icon(&mut self, node: usize, icon: IconRef) {
         if node < self.nodes.len() {
             self.icon_overrides.insert(node, icon);
         }
@@ -375,7 +375,7 @@ impl ItemModel for TreeItemModel {
         let mut roles = file_item_roles(&node.item, node.level, has_expander, node.expanded, None);
         // 非同期解決済みの実アイコンがあれば placeholder へ優先適用する。
         if let Some(&icon) = self.icon_overrides.get(&arena) {
-            roles.icon_index = icon;
+            roles.icon = icon;
         }
         Some(roles)
     }
@@ -697,9 +697,14 @@ mod tests {
     fn node_icon_override_applies_to_data() {
         let mut model = TreeItemModel::new(vec![dir("a")]);
         let node = model.root_nodes()[0];
-        let before = model.data(0).unwrap().icon_index;
-        model.set_node_icon(node, before + 999);
-        assert_eq!(model.data(0).unwrap().icon_index, before + 999);
+        let before = model.data(0).unwrap().icon;
+        let resolved = IconRef {
+            index: before.index + 999,
+            // シェルのオーバーレイ索引もノードキーで保持されること（#898）。
+            overlay: 3,
+        };
+        model.set_node_icon(node, resolved);
+        assert_eq!(model.data(0).unwrap().icon, resolved);
     }
 
     #[test]

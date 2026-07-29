@@ -23,10 +23,11 @@ impl MainWindowInitializer {
     /// 一括 `set_model` し、返ったノードハンドルへ VirtualPath・実アイコン・（クラウドは）
     /// カスタム SVG アイコンを割り当てる。クラウドルートはロール解決対象から外す (#477)。
     fn build_tree_roots(state: &mut WindowState, tv: &dyn TreeViewOperation) {
+        use crate::application::item_model::IconRef;
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
-        use crate::infrastructure::system_icon::get_file_icon_index;
+        use crate::infrastructure::system_icon::get_file_icon;
         use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, wsl_distributions};
 
         // 再構築（設定変更等）に備え、旧モデルに紐づくノードの台帳を掃除する。
@@ -42,7 +43,7 @@ impl MainWindowInitializer {
         struct RootSpec {
             item: FileItem,
             vpath: VirtualPath,
-            icon: i32,
+            icon: IconRef,
             resolved: bool,
         }
 
@@ -61,25 +62,31 @@ impl MainWindowInitializer {
                 0,
             ),
             vpath: VirtualPath::Shell(home_parsing.to_string()),
-            icon: get_file_icon_index(std::path::Path::new(home_parsing)),
+            icon: get_file_icon(std::path::Path::new(home_parsing)),
             resolved: false,
         });
 
         // SVG をカスタムアイコンとして追加する（ビュー内キャッシュ付き。再構築で成長しない）。
         // ピン留め見出し（114）・クラウド見出し/サービス（113/107-112）で共用する。
-        let load_cloud_icon = |res_id: u16| -> i32 { tv.custom_icon_from_svg(res_id) };
+        // カスタム（SVG）アイコンにシェルのオーバーレイ（#898）は付かない。
+        let load_cloud_icon =
+            |res_id: u16| -> IconRef { IconRef::plain(tv.custom_icon_from_svg(res_id)) };
         // セクション見出しのアイコン索引を section_header_icon の単一ソースから解決する
         // （タブアイコンと同じ対応表を共有 #664）。drives:// は PC シェルアイコンを流用する。
-        let header_icon = |path: &str| -> i32 {
+        let header_icon = |path: &str| -> IconRef {
             use crate::presentation::icon_helper::SectionHeaderIcon;
             match crate::presentation::icon_helper::section_header_icon(path) {
-                Some(SectionHeaderIcon::Svg { res_id, .. }) => tv.custom_icon_from_svg(res_id),
-                Some(SectionHeaderIcon::ShellFolder(parsing_name)) => {
-                    get_file_icon_index(std::path::Path::new(parsing_name))
+                Some(SectionHeaderIcon::Svg { res_id, .. }) => {
+                    IconRef::plain(tv.custom_icon_from_svg(res_id))
                 }
-                None => crate::infrastructure::system_icon::get_file_icon_index_virtual(
-                    &FileType::Directory,
-                    "",
+                Some(SectionHeaderIcon::ShellFolder(parsing_name)) => {
+                    get_file_icon(std::path::Path::new(parsing_name))
+                }
+                None => IconRef::plain(
+                    crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                        &FileType::Directory,
+                        "",
+                    ),
                 ),
             }
         };
@@ -120,20 +127,24 @@ impl MainWindowInitializer {
                             ) =>
                             {
                                 (
-                                    crate::infrastructure::system_icon::get_file_icon_index_virtual(
-                                        &FileType::Directory,
-                                        "",
+                                    IconRef::plain(
+                                        crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                                            &FileType::Directory,
+                                            "",
+                                        ),
                                     ),
                                     true,
                                 )
                             }
                             None if matches!(vpath, VirtualPath::Physical(_)) => {
-                                (get_file_icon_index(&vpath.to_path_buf()), false)
+                                (get_file_icon(&vpath.to_path_buf()), false)
                             }
                             None => (
-                                crate::infrastructure::system_icon::get_file_icon_index_virtual(
-                                    &FileType::Directory,
-                                    "",
+                                IconRef::plain(
+                                    crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                                        &FileType::Directory,
+                                        "",
+                                    ),
                                 ),
                                 true,
                             ),
@@ -270,9 +281,11 @@ impl MainWindowInitializer {
             .map(|d| RootSpec {
                 item: FileItem::new(d.name, d.unc_path.clone(), FileType::Directory, 0, None, 0),
                 vpath: VirtualPath::Physical(d.unc_path),
-                icon: crate::infrastructure::system_icon::get_file_icon_index_virtual(
-                    &FileType::Directory,
-                    "",
+                icon: IconRef::plain(
+                    crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                        &FileType::Directory,
+                        "",
+                    ),
                 ),
                 resolved: true,
             })
@@ -315,7 +328,7 @@ impl MainWindowInitializer {
                 .shell_fs
                 .get_display_name(&path)
                 .unwrap_or_else(|| fallback.clone());
-            let icon = get_file_icon_index(&path);
+            let icon = get_file_icon(&path);
             specs.push(RootSpec {
                 item: FileItem::new(display_name, path, FileType::Directory, 0, None, 0),
                 vpath: VirtualPath::Shell(parsing_name.to_string()),
@@ -331,7 +344,7 @@ impl MainWindowInitializer {
 
         // ノード台帳登録の共通処理（ルート/セクション子で同一）。
         let register = |state: &mut WindowState, node, spec: &RootSpec| {
-            if spec.icon >= 0 {
+            if spec.icon.index >= 0 {
                 tv.apply_resolved_icon_for_node(node, spec.icon);
             }
             state
@@ -366,9 +379,9 @@ impl MainWindowInitializer {
                     )
                 })
                 .collect();
-            let drive_icons: Vec<i32> = drives
+            let drive_icons: Vec<IconRef> = drives
                 .iter()
-                .map(|d| get_file_icon_index(std::path::Path::new(d)))
+                .map(|d| get_file_icon(std::path::Path::new(d)))
                 .collect();
             let drive_vpaths: Vec<VirtualPath> = drives
                 .iter()
@@ -376,7 +389,7 @@ impl MainWindowInitializer {
                 .collect();
             let handles = tv.set_children(drives_node, drive_items);
             for ((node, vpath), icon) in handles.iter().zip(drive_vpaths).zip(drive_icons) {
-                if icon >= 0 {
+                if icon.index >= 0 {
                     tv.apply_resolved_icon_for_node(*node, icon);
                 }
                 state.ui.tree_view_state.item_map.insert(*node, vpath);

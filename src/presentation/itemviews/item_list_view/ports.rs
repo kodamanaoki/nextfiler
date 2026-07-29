@@ -43,7 +43,7 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn append_streaming_batch(&self, items: Vec<FileItem>) {
         self.append_streaming_batch(items);
     }
-    fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
+    fn apply_resolved_icon(&self, source_id: usize, icon: IconRef) {
         self.apply_resolved_icon(source_id, icon);
     }
     fn apply_resolved_thumbnail(
@@ -277,7 +277,7 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn selected_node(&self) -> Option<usize> {
         self.selected_node()
     }
-    fn apply_resolved_icon_for_node(&self, node: usize, icon: i32) {
+    fn apply_resolved_icon_for_node(&self, node: usize, icon: IconRef) {
         self.apply_resolved_icon_for_node(node, icon);
     }
     fn add_custom_icon(&self, icon: HICON) -> i32 {

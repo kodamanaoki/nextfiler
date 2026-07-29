@@ -58,6 +58,33 @@ impl SortRole {
     }
 }
 
+/// イメージリストのアイコン参照（#898）。本体アイコン索引と、シェルが返すオーバーレイ索引
+/// （ショートカットの矢印・OneDrive 等の同期状態バッジ）の対。
+///
+/// シェルの `SHGFI_OVERLAYINDEX` は 1 つの `iIcon` の上位 8bit へオーバーレイ索引を詰めて
+/// 返すが、ビュー側がカスタム（SVG）イメージリストの目印に使う `CUSTOM_ICON_BASE`
+/// （`1 << 24`）がちょうどその領域と重なる。生の `iIcon` を持ち回るとカスタムアイコンと
+/// オーバーレイ索引 1 が区別できなくなるため、取得の時点で分解して保持する。
+///
+/// [`overlay`](Self::overlay) が 0（既定）ならオーバーレイ無し＝従来どおりの描画。
+/// シェル由来のオーバーレイはベースアイコンへ合成して描くもので、アプリ独自の状態バッジ
+/// （#479）が使う隅バッジ [`RowOverlay`] とは表示口が別（両立する）。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconRef {
+    /// システム/カスタムイメージリストのアイコン索引（`iIcon`）。
+    pub index: i32,
+    /// シェルのオーバーレイ索引（1..=15）。0 はオーバーレイ無し。
+    pub overlay: u8,
+}
+
+impl IconRef {
+    /// オーバーレイを持たないアイコン参照。カスタム（SVG）アイコンや仮アイコンのように、
+    /// そもそもシェルのオーバーレイが付き得ない経路で使う。
+    pub const fn plain(index: i32) -> Self {
+        Self { index, overlay: 0 }
+    }
+}
+
 /// 行に重ねるオーバーレイ/バッジ 1 個の描画記述子（#887 拡張基盤）。
 ///
 /// application 層に置き、Win32/GDI へ依存しない純粋な記述子とする。ビュー（renderer）が
@@ -107,9 +134,10 @@ pub struct ItemRoles {
     /// 検索起点 `base` 基準の相対パスで表す。通常のディレクトリ一覧・ツリーでは常に空。
     /// base 直下の項目は空（＝検索起点そのもの）。
     pub location_text: String,
-    /// 列挙直後に表示する仮アイコン（システムイメージリストの iIcon）。
-    /// 実アイコンは [roles_updater](crate::application::roles_updater) が非同期に差し替える。
-    pub icon_index: i32,
+    /// 列挙直後に表示する仮アイコン（システムイメージリストの iIcon）。オーバーレイは持たない。
+    /// 実アイコンは [roles_updater](crate::application::roles_updater) が非同期に差し替え、
+    /// そこで初めてシェルのオーバーレイ索引（#898）が入る。
+    pub icon: IconRef,
     /// ディレクトリ（`Directory` / `ParentDir`）か。
     pub is_dir: bool,
     /// ツリー表示時のインデント階層。フラットリストでは常に 0。
@@ -809,7 +837,9 @@ pub fn file_item_roles(
         type_text,
         modified_text,
         location_text,
-        icon_index: crate::infrastructure::system_icon::placeholder_icon_index(&item.file_type),
+        icon: IconRef::plain(crate::infrastructure::system_icon::placeholder_icon_index(
+            &item.file_type,
+        )),
         is_dir: item.file_type.is_dir(),
         level,
         expandable,

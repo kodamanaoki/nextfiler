@@ -152,11 +152,11 @@ impl ListViewOperation for MockListView {
             .push(format!("set_placeholder({:?})", placeholder));
         *self.placeholder.lock().unwrap() = placeholder;
     }
-    fn apply_resolved_icon(&self, index: usize, icon: i32) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("apply_resolved_icon({}, {})", index, icon));
+    fn apply_resolved_icon(&self, index: usize, icon: crate::application::item_model::IconRef) {
+        self.calls.lock().unwrap().push(format!(
+            "apply_resolved_icon({}, {}, overlay={})",
+            index, icon.index, icon.overlay
+        ));
     }
     fn get_selected_item_index(&self) -> Option<i32> {
         *self.selected_index.lock().unwrap()
@@ -434,7 +434,11 @@ impl TreeViewOperation for MockTreeView {
     fn selected_node(&self) -> Option<usize> {
         *self.selected.borrow()
     }
-    fn apply_resolved_icon_for_node(&self, node: usize, icon: i32) {
+    fn apply_resolved_icon_for_node(
+        &self,
+        node: usize,
+        icon: crate::application::item_model::IconRef,
+    ) {
         self.model.borrow_mut().set_node_icon(node, icon)
     }
     fn add_custom_icon(&self, _: HICON) -> i32 {
