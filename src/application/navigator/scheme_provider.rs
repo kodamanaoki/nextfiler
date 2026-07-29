@@ -315,9 +315,11 @@ impl ArchiveSchemeProvider {
                 // `temp_dir` はこの時点で drop され、書きかけの一時ファイルごと消える。
                 if written > limit {
                     drop(temp_dir);
-                    return Err(AppError::ArchiveError(format!(
-                        "内側アーカイブが上限（{limit} バイト）を超えるため開けません: {}",
-                        internal_path.display()
+                    let limit_mb = (limit / (1024 * 1024)) as usize;
+                    return Err(AppError::ArchiveError(crate::fl!(
+                        "archive-nested-too-large",
+                        limit = limit_mb,
+                        name = internal_path.display().to_string()
                     )));
                 }
                 // provider 選択は内側アーカイブのファイル名（拡張子）で判定する。
@@ -761,10 +763,15 @@ mod tests {
         }
     }
 
-    /// `outer.zip` の中の `inner.zip` を `inner_bytes` として持つ構成を組み立てる。
-    fn setup(inner_bytes: Vec<u8>) -> (ArchiveSchemeProvider, RecordingFactory) {
+    /// アーカイブ内エントリ名 → その中身を持つ構成を組み立てる。
+    ///
+    /// ファクトリはどの段でも同じ `MockFileSystem` を返すため、ネストの段数によらず
+    /// エントリ名で中身を引ける。
+    fn setup(entries: &[(&str, Vec<u8>)]) -> (ArchiveSchemeProvider, RecordingFactory) {
         let fs = Arc::new(MockFileSystem::new(vec![]));
-        fs.set_read_data(PathBuf::from("inner.zip"), inner_bytes);
+        for (name, bytes) in entries {
+            fs.set_read_data(PathBuf::from(name), bytes.clone());
+        }
         let factory = RecordingFactory {
             fs,
             created: Arc::new(Mutex::new(Vec::new())),
@@ -774,6 +781,11 @@ mod tests {
             archive_fs_factory: Box::new(factory.clone()),
         };
         (provider, factory)
+    }
+
+    /// `outer.zip` の中の `inner.zip` を指すだけの構成（1 段ネスト）。
+    fn setup_one_level(inner_bytes: Vec<u8>) -> (ArchiveSchemeProvider, RecordingFactory) {
+        setup(&[("inner.zip", inner_bytes)])
     }
 
     fn nested_zip_path() -> VirtualPath {
@@ -787,7 +799,7 @@ mod tests {
     /// そこを通ってしまうと後段でいくら切り詰めても全量がメモリに載る。
     #[test]
     fn nested_archive_is_read_through_the_bounded_entry_point() {
-        let (provider, factory) = setup(vec![b'a'; 8]);
+        let (provider, factory) = setup_one_level(vec![b'a'; 8]);
 
         provider
             .open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT)
@@ -808,14 +820,15 @@ mod tests {
     #[test]
     fn nested_archive_over_the_limit_is_rejected() {
         // 上限 + 1 バイト読めた ＝ まだ続きがある、が超過判定の条件。
-        let (provider, factory) = setup(vec![b'a'; TEST_LIMIT as usize + 1]);
+        let (provider, factory) = setup_one_level(vec![b'a'; TEST_LIMIT as usize + 1]);
 
         let Err(err) = provider.open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT) else {
             panic!("上限超過は進入させない");
         };
 
+        // `fl!` は i18n 未ロードのテスト環境ではキー文字列を返すので、訳文ではなくキーで見る。
         assert!(
-            matches!(&err, AppError::ArchiveError(m) if m.contains("上限")),
+            matches!(&err, AppError::ArchiveError(m) if m.contains("archive-nested-too-large")),
             "上限超過だと分かるエラーであるべき: {err:?}"
         );
         // 親（outer.zip）の FS は作られるが、内側アーカイブの FS は作られない。
@@ -833,7 +846,7 @@ mod tests {
     #[test]
     fn nested_archive_at_the_limit_is_accepted_and_read_once() {
         let bytes = vec![b'z'; TEST_LIMIT as usize];
-        let (provider, factory) = setup(bytes.clone());
+        let (provider, factory) = setup_one_level(bytes.clone());
 
         provider
             .open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT)
@@ -866,7 +879,7 @@ mod tests {
     /// ここで別途固定する。
     #[test]
     fn production_entry_point_passes_the_configured_limit() {
-        let (provider, factory) = setup(vec![b'a'; 4]);
+        let (provider, factory) = setup_one_level(vec![b'a'; 4]);
 
         provider
             .open_archive_fs(&nested_zip_path())
@@ -878,6 +891,37 @@ mod tests {
                 PathBuf::from("inner.zip"),
                 MAX_NESTED_ARCHIVE_BYTES + 1
             )]
+        );
+    }
+
+    /// 上限はネストの**段ごとに**効く（#1094）。
+    ///
+    /// `open_archive_fs_bounded` は再帰するので、上限を引き回し損ねると内側の段だけ
+    /// 素通りする。1 段だけのテストではその取りこぼしを検出できない。
+    #[test]
+    fn the_limit_applies_to_every_nesting_level() {
+        let (provider, factory) =
+            setup(&[("mid.zip", vec![b'm'; 8]), ("inner.zip", vec![b'i'; 8])]);
+        // outer.zip / mid.zip / inner.zip の 2 段ネスト。
+        let path = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_archive(
+                PathBuf::from("outer.zip"),
+                PathBuf::from("mid.zip"),
+            )),
+            internal_path: PathBuf::from("inner.zip"),
+        };
+
+        provider
+            .open_archive_fs_bounded(&path, TEST_LIMIT)
+            .expect("どちらの段も上限以下なので開ける");
+
+        assert_eq!(
+            *factory.fs.calls.lock().unwrap(),
+            vec![
+                CallLog::OpenReadBounded(PathBuf::from("mid.zip"), TEST_LIMIT + 1),
+                CallLog::OpenReadBounded(PathBuf::from("inner.zip"), TEST_LIMIT + 1),
+            ],
+            "外側から内側へ、どの段も同じ上限で読む"
         );
     }
 

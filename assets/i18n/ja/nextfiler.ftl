@@ -305,6 +305,7 @@ menu-dropbox-logout = Dropbox ログアウト(&D)
 menu-box-login = Box ログイン(&B)
 menu-box-logout = Box ログアウト(&B)
 error-archive = アーカイブエラーが発生しました: {$message}
+archive-nested-too-large = 内側のアーカイブが大きすぎて開けません（上限 {$limit} MB）: {$name}
 error-config = 設定エラーが発生しました: {$message}
 error-sharepoint = SharePointエラーが発生しました: {$message}
 error-onedrive = OneDriveエラーが発生しました: {$message}
