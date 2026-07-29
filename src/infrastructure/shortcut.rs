@@ -130,28 +130,28 @@ const MAX_REMOTE_LINK_BYTES: u64 = 1024 * 1024;
 /// リンクファイルの実体を [`MAX_REMOTE_LINK_BYTES`] まで読む。読めない／上限超過なら `None`
 /// （＝呼び出し側は `Unresolved` として従来経路へ落とす）。
 ///
-/// 上限は **`open_read()` を呼ぶ前に `get_item()` のサイズで**効かせる。読み側の
-/// `take(上限 + 1)` だけでは足りないのは、`open_read()` がストリームを返すとは限らないため:
-/// [`ArchiveFileSystem::open_read`](crate::infrastructure::archive_filesystem) は
-/// `read_entry()` でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すので、戻ってきた
-/// 時点で高圧縮率のエントリが丸ごとメモリに載っている。
+/// 上限は 2 段で効かせる。
 ///
-/// **サイズ 0 も拒否する。** `FileItem::size` に「不明」を表す値が無く、`0` がそのまま
-/// 「サイズ情報を持たない」の意味で使われるため（単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は
-/// [`GzArchiveProvider`](crate::infrastructure::gz_provider) が `size = 0` で列挙する）、
-/// 通してしまうと上の上限判定を素通りして `open_read()` の全量展開に到達する。0 バイトの
-/// リンクファイルはそもそも解決できない（`IPersistFile::Load` は失敗し、`.url` に `URL=` も
-/// 無い）ので、拒否して従来経路へ落としても失うものは無い。
+/// 1. **`get_item()` のサイズによる事前判定**（読みに行かずに済む速い経路）。ここで弾ければ
+///    クラウドへのダウンロード要求も、アーカイブの展開も起こさない。
+/// 2. **[`FileSystem::open_read_bounded`] による読み取り量の上限**。申告サイズは信用できない
+///    （zip はヘッダーの申告を見ずに読み切り、`.gz` の ISIZE は 2^32 の剰余、単体圧縮の
+///    `.bz2` / `.xz` / `.zst` / `.lz4` は列挙サイズが `0`）ため、非ゼロだが実際より小さい申告は
+///    前段を素通りする。`open_read()` + `take()` では手遅れになる FS があるので（アーカイブは
+///    エントリ全体を展開してから `Cursor` を返す）、上限は FS 側の入口に渡す（#1091）。
 ///
-/// `take()` の方も残す。サイズが不正確な FS があっても、ストリーミング経路では超過分が
-/// 転送されない（途中 drop でダウンロードを打ち切れる）ようにするため。
+/// **サイズ `0` は拒否しない。** `FileItem::size` に「不明」を表す値が無く `0` が代用される
+/// （単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は
+/// [`GzArchiveProvider`](crate::infrastructure::gz_provider) 等が `size = 0` で列挙する）が、
+/// 2. で展開量を抑えられるので読みに行っても安全で、そうしたアーカイブ直下のリンクファイルも
+/// 解決できる。
 ///
 /// `get_item()` が失敗する（未ログイン・項目が無い・API エラー）ときは読みに行かず `None`。
 fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
     match fs.get_item(link_path) {
-        Ok(item) if item.size == 0 || item.size > MAX_REMOTE_LINK_BYTES => {
+        Ok(item) if item.size > MAX_REMOTE_LINK_BYTES => {
             log::debug!(
-                "remote link file {} has unusable size {} (0 = unknown, cap = {MAX_REMOTE_LINK_BYTES}); falling back",
+                "remote link file {} is {} bytes, over the {MAX_REMOTE_LINK_BYTES} byte cap; falling back",
                 link_path.display(),
                 item.size
             );
@@ -166,7 +166,8 @@ fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
             return None;
         }
     }
-    let reader = match fs.open_read(link_path) {
+    // 上限 + 1 バイトまで読み、読めてしまったら超過と判定する。
+    let mut reader = match fs.open_read_bounded(link_path, MAX_REMOTE_LINK_BYTES + 1) {
         Ok(reader) => reader,
         Err(error) => {
             log::debug!(
@@ -177,8 +178,7 @@ fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
         }
     };
     let mut buf = Vec::new();
-    // 上限 + 1 バイトまで読み、読めてしまったら超過と判定する。
-    if let Err(error) = reader.take(MAX_REMOTE_LINK_BYTES + 1).read_to_end(&mut buf) {
+    if let Err(error) = reader.read_to_end(&mut buf) {
         log::debug!(
             "failed to read remote link file {}: {error}",
             link_path.display()
@@ -388,6 +388,48 @@ mod tests {
         fs
     }
 
+    /// `get_item()` のサイズを常に `0`（＝「不明」の代用値）で返す FS。中身は内側の
+    /// `MockFileSystem` が配信する。単体圧縮アーカイブ（`.bz2` / `.xz` / `.zst` / `.lz4`）の
+    /// 列挙を模す（#1091）。
+    struct ZeroSizedFs(Arc<MockFileSystem>);
+
+    impl FileSystem for ZeroSizedFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn crate::domain::file_system::ListingSink,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.0.list_directory(path, sink, cancel)
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.0.exists(path)
+        }
+
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            self.0.list_drives()
+        }
+
+        fn get_item(&self, path: &Path) -> Result<crate::domain::FileItem, AppError> {
+            let mut item = self.0.get_item(path)?;
+            item.size = 0;
+            Ok(item)
+        }
+
+        fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            self.0.open_read(path)
+        }
+
+        fn open_read_bounded(
+            &self,
+            path: &Path,
+            limit: u64,
+        ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            self.0.open_read_bounded(path, limit)
+        }
+    }
+
     /// クラウド上の `.lnk` がフォルダーを指していたら、一時ファイル経由で解決して
     /// `Directory` を返す（#1062）。パスを直接 `IPersistFile::Load` へ渡す経路では解決できない。
     #[test]
@@ -503,9 +545,8 @@ mod tests {
 
     /// 上限を超えるファイルは `Unresolved`（＝従来経路）へ落とす（#1062）。
     ///
-    /// 判定は **`open_read()` を呼ぶ前**に行う。アーカイブの `open_read()` はエントリ全体を
-    /// メモリへ展開してから `Cursor` を返すため、読み側の `take()` では手遅れで、高圧縮率の
-    /// 巨大エントリを「開く」だけで大量のメモリを掴まされる。
+    /// 申告サイズで弾ける場合は **`open_read*()` を呼ぶ前**に諦める（クラウドへのダウンロード
+    /// 要求もアーカイブの展開も起こさない速い経路）。
     #[test]
     fn falls_back_without_opening_oversized_link_file() {
         with_com(|| {
@@ -525,40 +566,85 @@ mod tests {
                 !fs.get_calls().iter().any(|c| matches!(
                     c,
                     crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
+                        | crate::tests::mocks::file_system_mock::CallLog::OpenReadBounded(_, _)
                 )),
-                "上限超過なら open_read() を呼ぶ前に諦めるべき: {:?}",
+                "上限超過なら読みに行く前に諦めるべき: {:?}",
                 fs.get_calls()
             );
         });
     }
 
-    /// **サイズ 0（＝「不明」の代用値）も読みに行かない**（#1062）。
+    /// 読むときは **`open_read_bounded()` に上限を渡す**（#1091）。
     ///
-    /// 単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は `GzArchiveProvider` が `size = 0` で
-    /// 列挙する。通すと上限判定を素通りして `open_read()` の全量展開（高圧縮率エントリなら
-    /// 展開爆弾）に到達する。0 バイトのリンクファイルはそもそも解決できないので損は無い。
+    /// 申告サイズは信用できない（zip はヘッダーを見ずに読み切り、`.gz` の ISIZE は 2^32 の
+    /// 剰余）。`open_read()` してから読み側で `take()` しても、アーカイブはエントリ全体を
+    /// 展開してから `Cursor` を返すため手遅れになる。
     #[test]
-    fn falls_back_without_opening_when_size_is_zero() {
+    fn reads_link_file_through_bounded_entry_point() {
         with_com(|| {
-            let remote = "archive://bomb.bz2/evil.lnk";
-            // read_data が空 ＝ `get_item()` のサイズが 0（サイズ情報を持たない実装と同じ）。
-            let fs = remote_fs_serving(remote, Vec::new());
+            let remote = "archive://links.zip/team.url";
+            let fs = remote_fs_serving(
+                remote,
+                b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec(),
+            );
 
-            assert_eq!(
-                NativeShortcutResolver.resolve_remote(
-                    fs.as_ref(),
-                    Path::new(remote),
-                    LinkKind::Shell
-                ),
-                ShortcutTarget::Unresolved
+            let _ = NativeShortcutResolver.resolve_remote(
+                fs.as_ref(),
+                Path::new(remote),
+                LinkKind::Internet,
+            );
+
+            assert!(
+                fs.get_calls().iter().any(|c| matches!(
+                    c,
+                    crate::tests::mocks::file_system_mock::CallLog::OpenReadBounded(
+                        _,
+                        limit
+                    ) if *limit == MAX_REMOTE_LINK_BYTES + 1
+                )),
+                "上限 + 1 を FS 側の入口へ渡すべき: {:?}",
+                fs.get_calls()
             );
             assert!(
                 !fs.get_calls().iter().any(|c| matches!(
                     c,
                     crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
                 )),
-                "サイズ不明（0）なら展開させないべき: {:?}",
+                "上限なしの open_read() を使ってはならない: {:?}",
                 fs.get_calls()
+            );
+        });
+    }
+
+    /// **サイズ 0（＝「不明」の代用値）でも読みに行く**（#1091）。
+    ///
+    /// 単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は `GzArchiveProvider` 等が `size = 0` で
+    /// 列挙する。上限は `open_read_bounded()` が展開量そのもので効かせるため、0 を理由に
+    /// 諦める必要は無く、そうしたアーカイブ直下のリンクファイルも解決できる。
+    #[test]
+    fn resolves_link_file_when_size_is_unknown_zero() {
+        with_com(|| {
+            let remote = "archive://single.bz2/team.url";
+            let fs = Arc::new(MockFileSystem::new(vec![remote]));
+            // `get_item()` のサイズは 0 のまま（read_data を後から差し替えても size は
+            // read_data 由来なので、ここでは中身を入れつつ 0 サイズ FS を模す代わりに
+            // ZeroSizedFs で包む）。
+            fs.set_read_data(
+                PathBuf::from(remote),
+                b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec(),
+            );
+            let fs = Arc::new(ZeroSizedFs(fs));
+
+            assert!(
+                matches!(
+                    NativeShortcutResolver.resolve_remote(
+                        fs.as_ref(),
+                        Path::new(remote),
+                        LinkKind::Internet
+                    ),
+                    ShortcutTarget::WebUrl(_)
+                ),
+                "サイズ不明（0）でも解決すべき"
             );
         });
     }

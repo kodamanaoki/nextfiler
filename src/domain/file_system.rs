@@ -276,6 +276,28 @@ pub trait FileSystem: Send + Sync {
         )))
     }
 
+    /// 先頭 `limit` バイトまでを読む読み取りストリームを返す（#1091）。
+    ///
+    /// 「先頭 N バイトだけ欲しい」用途（プレビュー・リンクファイルの解決・内容検索）はこちらを
+    /// 使う。`limit` を超えるバイトは**転送も展開もしない**のが契約で、返るストリームが
+    /// `limit` バイトを超えて読めてはならない。
+    ///
+    /// 既定実装は [`open_read`](Self::open_read) + [`take`](std::io::Read::take)。これで足りるのは
+    /// `open_read` が**遅延ストリーム**を返す FS（ローカル・クラウド・接続型）だけで、途中で
+    /// drop すれば以降の転送は起きない。`open_read` が実体を丸ごと構築してから返す FS
+    /// （[`ArchiveFileSystem`](crate::infrastructure::archive_filesystem::ArchiveFileSystem) は
+    /// エントリ全体を `Vec<u8>` へ展開してから `Cursor` を返す）は、戻ってきた時点で手遅れなので
+    /// **このメソッドを上書きすること**。他 FS へ `open_read` を委譲する FS
+    /// （[`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)）も、
+    /// 委譲先の上書きを殺さないよう同じく転送すること。
+    fn open_read_bounded(
+        &self,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        Ok(Box::new(std::io::Read::take(self.open_read(path)?, limit)))
+    }
+
     // ========== Capabilities (Accessors) ==========
 
     /// Get as writable file system if supported

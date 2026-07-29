@@ -1,4 +1,4 @@
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use std::collections::HashSet;
 use std::fs::File;
@@ -258,63 +258,78 @@ impl ArchiveProvider for CabArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let raw_names = read_raw_file_names(archive_path)?;
-        let target_path = normalize_cab_path(&entry_path.to_string_lossy());
-
-        // 正しくデコードした名前から、cab クレートが内部で保持するロッシー変換名を特定する
-        let cab_internal_name = {
-            let file = File::open(archive_path).map_err(AppError::Io)?;
-            let cabinet =
-                cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
-
-            let mut found: Option<String> = None;
-            let mut idx = 0;
-            'outer: for folder in cabinet.folder_entries() {
-                for file_entry in folder.file_entries() {
-                    if let Some((raw, is_utf8)) = raw_names.get(idx) {
-                        let decoded = normalize_cab_path(&decode_cab_name(raw, *is_utf8));
-                        if decoded == target_path {
-                            found = Some(file_entry.name().to_string());
-                            break 'outer;
-                        }
-                    }
-                    idx += 1;
-                }
-            }
-
-            let name = found.ok_or_else(|| {
-                AppError::ArchiveError(format!("File not found in archive: {}", target_path))
-            })?;
-
-            // OEM エンコーディングの lossy 変換後に同じ内部名になるファイルが複数存在すると
-            // read_file は最初のエントリを返し誤読みが起きるため、重複時はエラーにする
-            let duplicate_count = cabinet
-                .folder_entries()
-                .flat_map(|f| f.file_entries())
-                .filter(|fe| fe.name() == name)
-                .count();
-            if duplicate_count > 1 {
-                return Err(AppError::ArchiveError(format!(
-                    "Cannot read '{}': OEM-encoded names collide after UTF-8 conversion",
-                    target_path
-                )));
-            }
-
-            name
-        };
-
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let mut cabinet =
-            cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
-
-        let mut reader = cabinet
-            .read_file(&cab_internal_name)
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-
-        let mut buffer = Vec::new();
-        reader.read_to_end(&mut buffer).map_err(AppError::Io)?;
-        Ok(buffer)
+        read_entry_limited(archive_path, entry_path, u64::MAX)
     }
+
+    /// ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, limit)
+    }
+}
+
+/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+fn read_entry_limited(
+    archive_path: &Path,
+    entry_path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, AppError> {
+    let raw_names = read_raw_file_names(archive_path)?;
+    let target_path = normalize_cab_path(&entry_path.to_string_lossy());
+
+    // 正しくデコードした名前から、cab クレートが内部で保持するロッシー変換名を特定する
+    let cab_internal_name = {
+        let file = File::open(archive_path).map_err(AppError::Io)?;
+        let cabinet = cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        let mut found: Option<String> = None;
+        let mut idx = 0;
+        'outer: for folder in cabinet.folder_entries() {
+            for file_entry in folder.file_entries() {
+                if let Some((raw, is_utf8)) = raw_names.get(idx) {
+                    let decoded = normalize_cab_path(&decode_cab_name(raw, *is_utf8));
+                    if decoded == target_path {
+                        found = Some(file_entry.name().to_string());
+                        break 'outer;
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        let name = found.ok_or_else(|| {
+            AppError::ArchiveError(format!("File not found in archive: {}", target_path))
+        })?;
+
+        // OEM エンコーディングの lossy 変換後に同じ内部名になるファイルが複数存在すると
+        // read_file は最初のエントリを返し誤読みが起きるため、重複時はエラーにする
+        let duplicate_count = cabinet
+            .folder_entries()
+            .flat_map(|f| f.file_entries())
+            .filter(|fe| fe.name() == name)
+            .count();
+        if duplicate_count > 1 {
+            return Err(AppError::ArchiveError(format!(
+                "Cannot read '{}': OEM-encoded names collide after UTF-8 conversion",
+                target_path
+            )));
+        }
+
+        name
+    };
+
+    let file = File::open(archive_path).map_err(AppError::Io)?;
+    let mut cabinet = cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+    let reader = cabinet
+        .read_file(&cab_internal_name)
+        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+    read_prefix(reader, limit)
 }
 
 #[cfg(test)]
@@ -338,6 +353,42 @@ mod tests {
     fn test_normalize_cab_path_trailing_slash() {
         assert_eq!(normalize_cab_path("folder/"), "folder");
         assert_eq!(normalize_cab_path("a/b/"), "a/b");
+    }
+
+    /// 上限を超えるエントリは先頭 `limit` バイトだけ展開する（#1091）。
+    #[test]
+    fn bounded_read_returns_only_the_prefix() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cab_path = dir.path().join("prefix.cab");
+        let content: Vec<u8> = std::iter::repeat_n(b'c', 8192).collect();
+
+        let mut builder = cab::CabinetBuilder::new();
+        builder
+            .add_folder(cab::CompressionType::MsZip)
+            .add_file("big.bin");
+        let mut writer = builder
+            .build(File::create(&cab_path).unwrap())
+            .expect("build cabinet");
+        while let Some(mut file_writer) = writer.next_file().expect("next_file") {
+            file_writer.write_all(&content).unwrap();
+        }
+        writer.finish().expect("finish cabinet");
+
+        let provider = CabArchiveProvider;
+        assert_eq!(
+            provider
+                .read_entry_bounded(&cab_path, Path::new("big.bin"), 64)
+                .expect("read_entry_bounded"),
+            &content[..64]
+        );
+        assert_eq!(
+            provider
+                .read_entry_bounded(&cab_path, Path::new("big.bin"), 1 << 20)
+                .expect("read_entry_bounded"),
+            content
+        );
     }
 
     #[test]

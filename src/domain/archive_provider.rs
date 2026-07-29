@@ -1,5 +1,6 @@
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -115,7 +116,52 @@ pub trait ArchiveProvider: Send + Sync {
     ///
     /// ファイルビューア表示と、ネストしたアーカイブの一時展開（内側アーカイブの
     /// バイト取得）の双方で使用するため、常時コンパイルされる。
+    ///
+    /// **エントリ全体を展開する**。先頭の一部しか要らない用途では代わりに
+    /// [`read_entry_bounded`](Self::read_entry_bounded) を使うこと。
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
+
+    /// `entry_path` のエントリ内容を**先頭 `limit` バイトまで**読み取る（#1091）。
+    ///
+    /// 返すバイト列の長さは必ず `limit` 以下で、`limit` を超える分は**展開しない**のが契約。
+    /// 「上限を超えてまだ続きがあるか」を知りたい呼び出し側は `limit` に 1 を足して渡し、
+    /// 戻り値の長さで判断する。
+    ///
+    /// [`read_entry`](Self::read_entry) のサイズによる事前ガードでは防御が成立しない
+    /// （zip はヘッダーの申告サイズを見ずに読み切り、単体圧縮の `.bz2` / `.xz` / `.zst` /
+    /// `.lz4` は列挙サイズが `0`、`.gz` の ISIZE は 2^32 の剰余）ため、**展開量そのものを
+    /// 抑える**この入口を用意している。
+    ///
+    /// 逐次読みできない形式（RAR）は、エントリが `limit` を超えるとき先頭だけを取り出せない。
+    /// その場合は [`AppError::ArchiveError`] を返してよい（呼び出し側はフォールバックする）。
+    ///
+    /// 既定実装は**エラーを返す**。`read_entry` へフォールバックすると、bounded 化を忘れた
+    /// provider が黙って全量展開に戻ってしまうため。新しい provider は必ず上書きすること。
+    fn read_entry_bounded(
+        &self,
+        _archive_path: &Path,
+        entry_path: &Path,
+        _limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        Err(AppError::ArchiveError(format!(
+            "bounded read is not supported by this archive provider: {}",
+            entry_path.display()
+        )))
+    }
+}
+
+/// `reader` の先頭 `limit` バイトまでを読む。[`ArchiveProvider::read_entry_bounded`] を
+/// 逐次読み（[`Read`]）で実装する provider の共通ヘルパー。
+///
+/// 事前確保はしない（申告サイズを信じて `Vec::with_capacity` すると、嘘のヘッダーで
+/// 巨大な確保を起こせるため）。
+pub fn read_prefix(reader: impl Read, limit: u64) -> Result<Vec<u8>, AppError> {
+    let mut buffer = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut buffer)
+        .map_err(AppError::Io)?;
+    Ok(buffer)
 }
 
 /// `ArchiveFileSystem` を生成するファクトリトレイト。

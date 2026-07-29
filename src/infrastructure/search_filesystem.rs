@@ -202,16 +202,17 @@ impl SearchFileSystem {
         if item.size > MAX_CONTENT_SCAN_BYTES {
             return false;
         }
-        let Ok(reader) = self.base_fs.open_read(&item.path) else {
+        // サイズが未知/陳腐化していても上限で必ず打ち切る（+1 で超過を検出）。打ち切りは
+        // 読み側の `take()` ではなく `open_read_bounded()` で効かせる。アーカイブの
+        // `open_read()` はエントリ全体を展開してから返すため、読み側では手遅れ（#1091）。
+        let Ok(mut reader) = self
+            .base_fs
+            .open_read_bounded(&item.path, MAX_CONTENT_SCAN_BYTES + 1)
+        else {
             return false;
         };
-        // サイズが未知/陳腐化していても上限で必ず打ち切る（+1 で超過を検出）。
         let mut buf = Vec::new();
-        if reader
-            .take(MAX_CONTENT_SCAN_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
+        if reader.read_to_end(&mut buf).is_err() {
             return false;
         }
         // 実サイズが上限超だった（陳腐化した size でここまで来た）ならスキップ。
@@ -297,6 +298,16 @@ impl FileSystem for SearchFileSystem {
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.base_fs.open_read(path)
+    }
+
+    /// 委譲先へそのまま転送する（#1091）。既定実装（`open_read()` + `take()`）にしてしまうと、
+    /// `base_fs` がアーカイブのときに委譲先の bounded 実装が使われず、全量展開に戻る。
+    fn open_read_bounded(
+        &self,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.base_fs.open_read_bounded(path, limit)
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
@@ -665,6 +676,77 @@ mod tests {
         assert_eq!(
             found_names(&make_filtered_fs(base, "content:needle")),
             vec!["small.txt"]
+        );
+    }
+
+    /// 上限は `base_fs.open_read_bounded()` に渡す（#1091）。
+    ///
+    /// `open_read()` してから読み側で `take()` する形では、`base_fs` がアーカイブのときに
+    /// エントリ全体が展開済みで返ってくるので手遅れになる。読めたバイト数では区別できない
+    /// ため、呼び出しそのものを固定する。
+    #[test]
+    fn content_search_reads_through_bounded_entry_point() {
+        use crate::tests::mocks::file_system_mock::CallLog;
+        use crate::tests::mocks::file_system_mock::MockFileSystem;
+
+        let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
+        base.set_read_data(PathBuf::from("/base/a.txt"), b"needle here".to_vec());
+
+        let item = FileItem::new(
+            "a.txt".to_string(),
+            PathBuf::from("/base/a.txt"),
+            FileType::File,
+            11,
+            None,
+            0,
+        );
+        let fs = SearchFileSystem::new(
+            base.clone(),
+            PathBuf::from("/base"),
+            SearchQuery::parse_omnibar_text("content:needle"),
+        );
+
+        assert!(fs.content_matches(&item, "needle"));
+        assert!(
+            base.get_calls().iter().any(|c| matches!(
+                c,
+                CallLog::OpenReadBounded(_, limit) if *limit == MAX_CONTENT_SCAN_BYTES + 1
+            )),
+            "上限 + 1 を base_fs の入口へ渡すべき: {:?}",
+            base.get_calls()
+        );
+        assert!(
+            !base
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::OpenRead(_))),
+            "上限なしの open_read() を使ってはならない: {:?}",
+            base.get_calls()
+        );
+    }
+
+    /// `SearchFileSystem` は `open_read_bounded()` を委譲先へ**転送**する（#1091）。
+    ///
+    /// 既定実装（`open_read()` + `take()`）にしてしまうと、委譲先（アーカイブ）の bounded
+    /// 実装が呼ばれず全量展開に戻る。
+    #[test]
+    fn bounded_read_is_forwarded_to_base_fs() {
+        use crate::tests::mocks::file_system_mock::CallLog;
+        use crate::tests::mocks::file_system_mock::MockFileSystem;
+
+        let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
+        base.set_read_data(PathBuf::from("/base/a.txt"), b"hello".to_vec());
+        let fs = SearchFileSystem::new(base.clone(), PathBuf::from("/base"), SearchQuery::new(""));
+
+        fs.open_read_bounded(Path::new("/base/a.txt"), 3)
+            .expect("bounded read failed");
+
+        assert!(
+            base.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::OpenReadBounded(_, 3))),
+            "委譲先の open_read_bounded() を呼ぶべき: {:?}",
+            base.get_calls()
         );
     }
 

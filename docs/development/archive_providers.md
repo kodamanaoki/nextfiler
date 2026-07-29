@@ -79,6 +79,11 @@ Application
 - **対応拡張子**: `.rar`
 - **依存クレート**: `unrar`
 - **特記事項**: `unrar` クレートは libunrar のラッパー。`unrar` バイナリへの依存はない。
+  **唯一 `read_entry_bounded` で「先頭 N バイト」を返せない形式**（`unrar` は展開結果を `Vec<u8>`
+  で一括にしか返さず、データコールバックから中断する手段も公開していない）。ヘッダー申告の
+  展開サイズで事前に判定し、上限を超えるエントリはエラーにする。判定が健全なのは libunrar が
+  出力を申告値（`DestUnpSize`）でクランプするため。結果として、上限を超える RAR エントリの
+  プレビューはメタ表示に、その中の `.lnk` / `.url` は従来経路へフォールバックする。
 
 ### SevenZArchiveProvider
 
@@ -150,7 +155,7 @@ Application
 `src/infrastructure/xar_provider.rs` を新規作成する。
 
 ```rust
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use std::path::Path;
 
@@ -184,8 +189,35 @@ impl ArchiveProvider for XarArchiveProvider {
         // TODO: エントリ内容の読み取り（ビューア表示・ネストアーカイブ展開に使用）
         todo!()
     }
+
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        // TODO: 先頭 limit バイトまでの読み取り。エントリの Read が取れるなら
+        //       `read_prefix(reader, limit)` に渡すだけでよい。
+        todo!()
+    }
 }
 ```
+
+**`read_entry_bounded` は必ず実装する（#1091）**。プレビュー・リンクファイル解決・内容検索は
+「先頭 N バイトだけ」を要求するが、`read_entry` は上限を持たず、高圧縮率のエントリで大量の
+メモリを消費させられる。ヘッダーの申告サイズによる事前ガードは成立しない（zip は申告を見ずに
+読み切り、単体圧縮の列挙サイズは `0` や 2^32 の剰余）ため、**展開量そのもの**を抑える必要がある。
+トレイトの既定実装はエラーを返すだけで `read_entry` へはフォールバックしない（bounded 化を
+忘れた provider が黙って防御を無効化しないため）ので、実装しないとそれらの機能がこの形式で
+使えなくなる。
+
+実装の型は 3 つ:
+
+| 形式 | 実装 |
+| --- | --- |
+| エントリの `Read` が取れる（zip / gz 系 / tar / lzh / cab / 単体圧縮） | `read_prefix(reader, limit)` に渡す |
+| エントリを逐次コールバックで受け取る（7z の `for_each_entries`） | 対象の `Read` から `take(limit)` して打ち切る。ソリッドなら先行エントリは `io::sink()` へ捨てて位置を合わせる |
+| 一括でしか読めない（rar / iso） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプし、ISO の `read_file` は申告ぶんだけ読む）。先頭だけを返せないならエラーにしてよい（呼び出し側はフォールバックする） |
 
 **`list_directory` の実装パターン（他プロバイダーと共通）:**
 

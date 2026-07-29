@@ -1,4 +1,4 @@
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use std::io::{Read as _, Seek, SeekFrom};
 use std::path::Path;
@@ -180,20 +180,37 @@ impl ArchiveProvider for XzArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let expected = inner_name(archive_path);
-        let path_str = entry_path.to_string_lossy();
-        if path_str != expected {
-            return Err(AppError::ArchiveError(format!(
-                "Entry not found: {path_str}"
-            )));
-        }
-        let file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
-        // new_multi_decoder: 連結 XZ ストリームも正しく展開する
-        let mut decoder = xz2::read::XzDecoder::new_multi_decoder(file);
-        let mut buffer = Vec::new();
-        decoder.read_to_end(&mut buffer).map_err(AppError::Io)?;
-        Ok(buffer)
+        read_entry_limited(archive_path, entry_path, u64::MAX)
     }
+
+    /// 列挙時のサイズは常に `0`（未知）のため、展開するバイト数そのものを抑える（#1091）。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, limit)
+    }
+}
+
+/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+fn read_entry_limited(
+    archive_path: &Path,
+    entry_path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, AppError> {
+    let expected = inner_name(archive_path);
+    let path_str = entry_path.to_string_lossy();
+    if path_str != expected {
+        return Err(AppError::ArchiveError(format!(
+            "Entry not found: {path_str}"
+        )));
+    }
+    let file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
+    // new_multi_decoder: 連結 XZ ストリームも正しく展開する
+    let decoder = xz2::read::XzDecoder::new_multi_decoder(file);
+    read_prefix(decoder, limit)
 }
 
 #[cfg(test)]
@@ -217,6 +234,29 @@ mod tests {
         let mut enc2 = xz2::write::XzEncoder::new(file, 6);
         enc2.write_all(content2).unwrap();
         enc2.finish().unwrap();
+    }
+
+    /// 上限を超えるストリームは先頭 `limit` バイトだけ復号する（#1091）。
+    #[test]
+    fn bounded_read_returns_only_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.txt.xz");
+        let content: Vec<u8> = std::iter::repeat_n(b'x', 8192).collect();
+        create_xz(&path, &content);
+
+        let provider = XzArchiveProvider;
+        assert_eq!(
+            provider
+                .read_entry_bounded(&path, Path::new("data.txt"), 64)
+                .unwrap(),
+            &content[..64]
+        );
+        assert_eq!(
+            provider
+                .read_entry_bounded(&path, Path::new("data.txt"), 1 << 20)
+                .unwrap(),
+            content
+        );
     }
 
     #[test]

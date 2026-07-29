@@ -1,4 +1,4 @@
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
@@ -113,32 +113,50 @@ impl ArchiveProvider for GzArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let expected = inner_name(archive_path);
-        let path_str = entry_path.to_string_lossy();
-        if path_str != expected {
+        read_entry_limited(archive_path, entry_path, u64::MAX)
+    }
+
+    /// 列挙時のサイズは当てにならない（`.bz2` は `0`、`.gz` の ISIZE は 2^32 の剰余）ため、
+    /// 展開するバイト数そのものを `limit` で抑える（#1091）。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, limit)
+    }
+}
+
+/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+fn read_entry_limited(
+    archive_path: &Path,
+    entry_path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, AppError> {
+    let expected = inner_name(archive_path);
+    let path_str = entry_path.to_string_lossy();
+    if path_str != expected {
+        return Err(AppError::ArchiveError(format!(
+            "Entry not found: {path_str}"
+        )));
+    }
+    let file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
+    let ext = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let reader: Box<dyn Read> = match ext.as_str() {
+        "gz" => Box::new(GzDecoder::new(file)),
+        "bz2" => Box::new(BzDecoder::new(file)),
+        _ => {
             return Err(AppError::ArchiveError(format!(
-                "Entry not found: {path_str}"
+                "Unsupported extension: {ext}"
             )));
         }
-        let file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
-        let ext = archive_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let mut reader: Box<dyn Read> = match ext.as_str() {
-            "gz" => Box::new(GzDecoder::new(file)),
-            "bz2" => Box::new(BzDecoder::new(file)),
-            _ => {
-                return Err(AppError::ArchiveError(format!(
-                    "Unsupported extension: {ext}"
-                )));
-            }
-        };
-        let mut buffer = Vec::new();
-        reader.read_to_end(&mut buffer).map_err(AppError::Io)?;
-        Ok(buffer)
-    }
+    };
+    read_prefix(reader, limit)
 }
 
 #[cfg(test)]
@@ -173,6 +191,37 @@ mod tests {
         let mut enc = BzEncoder::new(file, Compression::default());
         enc.write_all(content).unwrap();
         enc.finish().unwrap();
+    }
+
+    /// `read_entry_bounded()` がストリームの末尾まで復号していないことを、**読み取りの境界**で
+    /// 検証する（#1091）。
+    ///
+    /// gzip の末尾を削った（CRC32 + ISIZE を欠いた）ファイルを作る。最後まで読む実装は
+    /// トレーラーに達して失敗するので、先頭だけ取る実装との違いがバイト数ではなく成否として
+    /// 現れる。単体圧縮は列挙サイズが当てにならないため、この経路の防御は上限のみが頼り。
+    #[test]
+    fn bounded_read_stops_before_the_end_of_the_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let gz_path = dir.path().join("data.txt.gz");
+        let content: Vec<u8> = std::iter::repeat_n(b'q', 64 * 1024).collect();
+        create_gz(&gz_path, &content);
+
+        // gzip トレーラー（CRC32 + ISIZE の 8 バイト）を落として「最後まで読めない」状態にする。
+        let raw = std::fs::read(&gz_path).unwrap();
+        std::fs::write(&gz_path, &raw[..raw.len() - 8]).unwrap();
+
+        let provider = GzArchiveProvider;
+        assert!(
+            provider
+                .read_entry(&gz_path, Path::new("data.txt"))
+                .is_err(),
+            "末尾まで復号する実装は失敗するはず（テストの前提の確認）"
+        );
+
+        let prefix = provider
+            .read_entry_bounded(&gz_path, Path::new("data.txt"), 32)
+            .expect("上限まで復号するだけなら末尾に達しないので成功するはず");
+        assert_eq!(prefix, &content[..32]);
     }
 
     #[test]

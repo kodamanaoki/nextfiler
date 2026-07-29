@@ -77,6 +77,10 @@ pub enum CallLog {
     CompressItems(Vec<PathBuf>, PathBuf),
     ExtractItems(PathBuf, PathBuf),
     OpenRead(PathBuf),
+    /// `FileSystem::open_read_bounded`（上限付き読み取り、#1091）。上限を検証できるよう
+    /// `OpenRead` とは別に記録する（呼び出し側が上限を FS へ渡しているかは、読んだバイト数
+    /// だけでは区別できない）。
+    OpenReadBounded(PathBuf, u64),
     OpenWrite(PathBuf),
     /// `ShellActionFileSystem::execute`（実行経路の分岐検証用、#857）。
     Execute(PathBuf),
@@ -351,6 +355,37 @@ impl FileSystem for MockFileSystem {
             })?;
 
         Ok(Box::new(std::io::Cursor::new(data)))
+    }
+
+    /// 上限付き読み取り（#1091）。`OpenRead` ではなく `OpenReadBounded` を記録し、実体は
+    /// 既定実装と同じく `take(limit)`（モックの `open_read` は Cursor なので遅延で足りる）。
+    fn open_read_bounded(
+        &self,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::OpenReadBounded(path.to_path_buf(), limit));
+
+        let data = self
+            .read_data
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("MockFileSystem: no read_data for {}", path.display()),
+                ))
+            })?;
+
+        Ok(Box::new(std::io::Read::take(
+            std::io::Cursor::new(data),
+            limit,
+        )))
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
@@ -761,6 +796,15 @@ impl FileSystem for MockReadOnlyFs {
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.0.open_read(path)
+    }
+
+    /// 委譲先へ転送する（#1091）。既定実装にすると内側の記録が `OpenRead` になってしまう。
+    fn open_read_bounded(
+        &self,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.0.open_read_bounded(path, limit)
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
