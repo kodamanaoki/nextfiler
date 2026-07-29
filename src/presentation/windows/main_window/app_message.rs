@@ -43,9 +43,12 @@ pub enum AppMessage {
     SortDone(SortDoneCompletion),
     /// 選択ファイルのプレビュー生成完了（#795）。`target` の世代が現在の選択と一致するときだけ採用する。
     PreviewReady(PreviewReadyPayload),
-    /// リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062）。参照先が
-    /// フォルダーならペイン内で遷移し、ファイルなら Office URI / ブラウザへ振り分け、リンク切れ
-    /// なら通知する。解決中に移動していれば結果は捨てる。
+    /// リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062）。フォルダーと
+    /// クラウドの場所はペイン内で遷移し、リンク切れは通知する。ファイル参照先の扱いは種別で
+    /// 分かれ、`.lnk` は引数・作業ディレクトリを保つためリンク自体をシェルへ渡す（リモート FS
+    /// 上ならシェルへ渡せないので、解決済みローカルパスを実行する, #1062）。`.url` はクラウド上の
+    /// ファイルなら Office URI（#1063）、一般 Web URL ならブラウザへ渡す。
+    /// 解決中に移動していれば結果は捨てる。
     ShortcutResolved(ShortcutResolvedPayload),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),

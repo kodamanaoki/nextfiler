@@ -139,6 +139,11 @@ sequenceDiagram
   `FileOpComplete` は届くが、`handle_file_op_complete` は `op_type` を見て早期 return する。
   これらは専用バリアントで結果データを運ぶため、進捗ダイアログにも全ペイン再列挙にも載せない
   （載せると再列挙 → 読み取り系ジョブ再投入 → 完了 → 再列挙の無限ループになる）。
+- **注意:** 同じ Concurrent レーンでも `SortJob`（`op_type = SORT`、#540）は**この早期 return の
+  対象に入っていない**。結果は `SortDone` で運ばれる一方、`FileOpComplete(SORT)` は汎用完了経路を
+  最後まで通るため、列ヘッダーでの再ソートが終わるたびに `refresh_ui_after_op`（全ペイン再列挙＋
+  ツリー強制再同期）が走る。意図的な例外ではなく追加漏れとみられ、#1098 で追跡している
+  （修正の際はこの記述も更新すること）。
 
 - **関連ファイル:**
   - ディスパッチ: [`src/presentation/command_handler/file_ops.rs`](../../src/presentation/command_handler/file_ops.rs)
