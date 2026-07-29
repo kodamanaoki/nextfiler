@@ -1218,6 +1218,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_handle_toggle_registered_folder_remove() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // 事前に C:\ を canonical URL 形式で登録しておく
+        state
+            .services
+            .registered_folder_manager
+            .add("file:///C:/".to_string());
+        assert_eq!(state.services.registered_folder_manager.get().len(), 1);
+
+        // 再度 Q キーで登録解除
+        FileOperationController::handle_toggle_registered_folder(&mut state, window);
+
+        assert!(state.services.registered_folder_manager.get().is_empty());
+    }
+
     // ─── 完了通知の振り分け（#1098）─────────────────────────────────────────
     // `run_job` は全ジョブについて必ず `notify_complete` を呼ぶため、結果を専用の `AppMessage`
     // で運ぶジョブにも `FileOpComplete` が届く。これを汎用完了経路へ通すと、完了ごとに全ペイン
@@ -1296,23 +1314,5 @@ mod tests {
                 "処理中件数: {why}"
             );
         }
-    }
-
-    #[test]
-    fn test_handle_toggle_registered_folder_remove() {
-        let (mut state, _dialog_service, _fs) = setup_test_state();
-        let window = HWND(std::ptr::null_mut());
-
-        // 事前に C:\ を canonical URL 形式で登録しておく
-        state
-            .services
-            .registered_folder_manager
-            .add("file:///C:/".to_string());
-        assert_eq!(state.services.registered_folder_manager.get().len(), 1);
-
-        // 再度 Q キーで登録解除
-        FileOperationController::handle_toggle_registered_folder(&mut state, window);
-
-        assert!(state.services.registered_folder_manager.get().is_empty());
     }
 }

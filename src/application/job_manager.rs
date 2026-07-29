@@ -40,7 +40,7 @@ pub mod file_op {
     /// `run_job` は**全ジョブについて必ず** `notify_complete` を呼ぶため、結果を専用の
     /// `AppMessage` バリアントで運ぶジョブにも `FileOpComplete` は届く。どちらの扱いなのかは
     /// 実行レーン（`FileJob::lane`）では決まらない——`Concurrent` でも汎用経路に載せるものが
-    /// ある——ので、操作種別ごとに [`define_file_ops!`] の中で宣言する。
+    /// ある——ので、操作種別ごとに `define_file_ops!` の中で宣言する。
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum CompletionRoute {
         /// 汎用完了経路に載せる。進捗ダイアログの開閉・processing カウントの減算・
