@@ -144,6 +144,27 @@ pub(crate) fn create_test_state_observing_dialogs(
     (state, dialog_service)
 }
 
+/// `state` へ 2 つ目のペインを追加する（アクティブは `C:\`、FS は 1 つ目と同じもの）。
+///
+/// 「別ペインの操作が投入元ペインの待ちを巻き込まない」ことを検証するテスト用
+/// （#1087 の複製一意名解決 / #1106 のリンク参照先解決）。単一ペインの状態では、ペインを
+/// 見ないキャンセルと見るキャンセルが区別できず、この種のバグが素通りする。
+pub(crate) fn push_second_pane(state: &mut WindowState) {
+    let pane = Pane::new(
+        VirtualPath::from_physical(PathBuf::from("C:\\")),
+        state.services.file_system.clone(),
+        state.services.file_system.clone(),
+        state.services.cloud_fs.clone(),
+        state.services.auth_services.clone(),
+        state.services.sftp_connections.clone(),
+        state.services.ftp_connections.clone(),
+        state.services.webdav_connections.clone(),
+        state.services.archive_factory.clone_box(),
+        Vec::new(),
+    );
+    state.ui.pane_manager.panes.push(pane);
+}
+
 /// 空の `MockFileSystem` を据えたテスト用 `WindowState` を作る（アクティブは `C:\`）。
 pub(crate) fn create_test_state() -> WindowState {
     create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])))

@@ -438,7 +438,7 @@ impl NavigationController {
         //
         // - #897: 「読み込み中」を出すのは別の場所へ移る列挙だけ。同一パスでも出すと、空フォルダーの
         //   表示が「空です → 読み込み中 → 空です」と点滅する。
-        // - #1054: 進行中の `.lnk` 参照先解決を捨てる。応答しない参照先を開いた後にユーザーが別の
+        // - #1054: 進行中のリンク項目参照先解決を捨てる。応答しない参照先を開いた後にユーザーが別の
         //   場所へ移動した場合、後から届いた解決結果でそこへ引き戻してしまうため。同一パスの再列挙で
         //   捨てると、解決待ちの最中にフォルダーが更新されただけで「開く」が無反応に終わる。解決結果
         //   による遷移自体は投入前に in-flight を空にしているので、ここで自分をキャンセルすることはない。
@@ -448,7 +448,14 @@ impl NavigationController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        if moves_elsewhere && let Some(pending) = state.ui.in_flight_shortcut.take() {
+        // 捨てるのは**投入元ペインが移動したときだけ**（#1106）。待ちは UI 全体で 1 個なので、
+        // ペインを見ずに捨てると別ペインの移動が無関係な解決を巻き込み、投入元ペインの「開く」が
+        // 無反応で終わる（解決を背景化した #1054 以降、その操作は現実に可能）。下の #1087 と同型。
+        if moves_elsewhere
+            && let Some((owner, pending)) = state.ui.in_flight_shortcut
+            && owner == pane_index
+        {
+            state.ui.in_flight_shortcut = None;
             jm.request_cancel(pending);
         }
         // #1087: 進行中の複製一意名解決を捨てる。解決先は移動前のフォルダーなので、後から届いた
