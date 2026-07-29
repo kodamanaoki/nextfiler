@@ -342,7 +342,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `navigator.rs`                 | ディレクトリ移動、親・子フォルダへのナビゲーションロジック。`navigator/` の構成は後述 |
 | `job_manager.rs`               | ファイル操作を `FileJob`（操作ごとのジョブ）として実体化し、`JobId` を払い出して実行・状態追跡する `JobManager`。UI スレッドとは別のバックグラウンドスレッドで実行され、UI のフリーズを回避する。詳細: [`architecture/file_operation_jobs.md`](architecture/file_operation_jobs.md) |
-| `history_manager.rs`           | 履歴（前へ/次へ）の管理。フォルダ履歴の永続化に対応。                                                                                |
+| `history_manager.rs`           | 入力履歴（ダイアログ等）の保持と、ナビゲーション履歴の**永続化**（設定への保存/復元）。移動中のスタック操作自体は `navigator/navigation_history.rs` が持つ |
 | `auth_service.rs` / `auth_services.rs` | OAuth 認証フロー・トークン取得/更新のユースケースと、サービス種別 → `AuthService` の保管庫 |
 | `item_model.rs` / `tree_item_model.rs` | リスト/ツリービュー用のアイテムモデル（UI ビューに供給するデータモデル）                                                     |
 | `roles_updater.rs`             | 可視範囲のロール（アイコン等）解決を更新する                                                                                          |
@@ -369,10 +369,10 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `scheme_provider.rs`     | `SchemeProvider` トレイトと各スキームの実装、および `build_scheme_providers()`（後述）    |
 | `scheme_registry.rs`     | 統合スキームレジストリ（#777）。セクション疑似ルートとクラウドサービスの記述子 `SchemeDescriptor` を**単一テーブル**に集約し、`SectionSpec` / `CloudServiceSpec` はその射影ビューに降格 |
 | `path_resolver.rs`       | パス文字列の解決・正規化                                                                  |
-| `cloud_file_systems.rs`  | 生成済みクラウド FS の保管庫（`CloudFileSystems`）                                        |
+| `cloud_file_systems.rs`  | 生成済みクラウド FS のスロット保管庫（`CloudFileSystems`）。疑似ルート FS の生成に要る依存（登録フォルダー・ピン留め・設定ストア）も起動時に投入され、ルーターがここから参照する |
 | `ancestry.rs`            | ある `VirtualPath` から「最上位の祖先 → … → 自分自身」の並びを組み立てる（#676）。ツリーの自動展開とパンくずが同じ並びを使う |
-| `navigation_history.rs`  | ナビゲーション履歴（前へ/次へ）の保持                                                     |
-| `sharing_url_resolver.rs`| 共有リンク URL の解決                                                                     |
+| `navigation_history.rs`  | ナビゲーションの前後移動スタック。永続化と入力履歴は `history_manager.rs` の担当で、ここでは扱わない |
+| `sharing_url_resolver.rs`| SharePoint / OneDrive の共有リンク URL を、FS 経由で正規 URL へ解決する（共有リンクでなければ素通し） |
 
 `build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 11 種
 （登録されるインスタンスは 16 個）で、**登録順がそのまま優先順**になる。「任意の `Physical` を
@@ -442,7 +442,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `credential.rs` (`credential/`) / `dpapi_crypto.rs` | 資格情報・接続プロファイルの永続化（DPAPI / JSON）と DPAPI 暗号化プリミティブ |
 | `cert_tofu.rs`                              | TLS サーバー証明書の TOFU 検証と信頼済み証明書の永続化（FTPS / `davs://`） |
 | `chunk_uploader.rs` / `upload_config.rs`    | クラウド向け分割アップロード。詳細: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
-| `directory_watcher.rs`                      | ローカルフォルダーの外部変更監視（`WatchableFileSystem` の実装先）。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
+| `directory_watcher.rs`                      | ローカルフォルダーの外部変更監視。監視ハンドルが `DirectoryWatch` を実装し、能力を公開する `WatchableFileSystem` 側は `LocalFileSystem` が実装する。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
 | `http_client.rs` / `graph_api_utils.rs`     | HTTP クライアントと Microsoft Graph API ユーティリティ       |
 | `async_utils.rs`                            | クラウド FS の非同期 HTTP を同期の `FileSystem` 契約へ橋渡しする（`block_on_async`） |
 | `fs_boundary.rs` / `transfer_utils.rs` / `temp_spill.rs` | FS 境界のパス規約の表明（#963）、クロスFS 転送の共通処理、仮想 FS の実体を一時ファイルへ書き出す処理（#849 / #1062） |
@@ -502,7 +502,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 ##### window_state/ サブモジュール
 
 `WindowState` は状態そのものを持つ `*_state.rs` と、それを操作する `*_controller.rs` に
-分かれている（#888 / #889）。
+分かれている（#889 で `pane_controller.rs` を関心軸別コントローラへ分割）。
 
 | モジュール                       | 責務                                 |
 | -------------------------------- | ------------------------------------ |
@@ -515,7 +515,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `ui_components.rs`               | UIコンポーネント参照管理             |
 | `navigation_controller.rs`       | ナビゲーション（移動・履歴・選択復帰）の制御 |
 | `directory_listing_controller.rs`| ディレクトリ列挙の投入と結果反映     |
-| `dir_watcher_controller.rs`      | フォルダー監視の張り替えと変更通知の反映（#693 / #909） |
+| `dir_watcher_controller.rs`      | フォルダー監視の張り替えと変更通知の反映（#693 の `as_watchable()` 経由） |
 | `roles_controller.rs`            | 可視範囲のロール（アイコン・サムネイル等）解決の制御 |
 | `search_controller.rs` / `search_state.rs` | インクリメンタルサーチ制御・状態 |
 | `omnibar_controller.rs`          | Omnibar（統合入力欄）のモード調停（#644） |
