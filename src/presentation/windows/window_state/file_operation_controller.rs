@@ -1079,7 +1079,7 @@ mod tests {
         ));
         dialog_service.push_input_result(Some("foo~1.txt".to_string()));
         let job_id = crate::application::job_manager::JobId::from_raw(1);
-        state.ui.in_flight_duplicate_name = Some(job_id);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
         let payload = duplicate_payload(&state, job_id, fs.clone());
 
         FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
@@ -1122,7 +1122,7 @@ mod tests {
         let (mut state, dialog_service, fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
         let newer = crate::application::job_manager::JobId::from_raw(2);
-        state.ui.in_flight_duplicate_name = Some(newer);
+        state.ui.in_flight_duplicate_name = Some((0, newer));
         let payload = duplicate_payload(
             &state,
             crate::application::job_manager::JobId::from_raw(1),
@@ -1137,8 +1137,62 @@ mod tests {
         );
         assert_eq!(
             state.ui.in_flight_duplicate_name,
-            Some(newer),
+            Some((0, newer)),
             "新しい要求の待ちを壊してはいけない"
+        );
+    }
+
+    /// #1087: 待ちを捨てるのは**投入元ペインの移動だけ**。待ちは UI 全体で 1 個なので、ペインを
+    /// 見ずに捨てると、ペイン 0 で複製の解決を待っている間にペイン 1 を移動しただけで、ペイン 0 の
+    /// 入力ダイアログが無言で開かなくなる（解決中も UI が応答するようになった #1087 以降、その
+    /// 操作は現実に可能）。
+    #[test]
+    fn other_panes_navigation_keeps_pending_duplicate_resolution() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let pane2 = crate::presentation::components::pane::Pane::new(
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+            state.services.file_system.clone(),
+            state.services.file_system.clone(),
+            state.services.cloud_fs.clone(),
+            state.services.auth_services.clone(),
+            state.services.sftp_connections.clone(),
+            state.services.ftp_connections.clone(),
+            state.services.webdav_connections.clone(),
+            Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
+            vec![],
+        );
+        state.ui.pane_manager.panes.push(pane2);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+
+        // ペイン 1 が別フォルダーへ移動する（ペイン 0 のタブは動いていない）。
+        NavigationController::navigate_to_path(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            1,
+            VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+        assert_eq!(
+            state.ui.in_flight_duplicate_name,
+            Some((0, job_id)),
+            "別ペインの移動で投入元ペインの解決待ちを捨ててはいけない"
+        );
+
+        // 投入元ペインが動いたときは捨てる。
+        NavigationController::navigate_to_path(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "投入元ペインが移動したら解決待ちは捨てるべき"
         );
     }
 
@@ -1150,7 +1204,7 @@ mod tests {
         let (mut state, dialog_service, fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
         let job_id = crate::application::job_manager::JobId::from_raw(1);
-        state.ui.in_flight_duplicate_name = Some(job_id);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
         let mut payload = duplicate_payload(&state, job_id, fs);
         payload.view_id = crate::application::roles_updater::ViewId(u64::MAX);
 

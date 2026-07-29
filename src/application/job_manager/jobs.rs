@@ -817,23 +817,27 @@ impl FileJob for DuplicateNameResolveJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let cancelled = || {
+            ctx.cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         // 実行直前のキャンセル確認。投入後に別の場所へ移った要求を走らせない。
-        if ctx
-            .cancellation_token
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if cancelled() {
             return Ok(());
         }
         let req = &self.request;
+        // **問い合わせ 1 回ごとに**キャンセルを確認する。採番は空き番号が見つかるまで
+        // `foo~1`, `foo~2` … を 1 つずつ潰していくので、開始時だけの確認では、捨てたはずの
+        // ジョブが残りの往復を最後まで続けてしまう（既存の複製が多いフォルダーで連打・移動を
+        // すると、捨てた解決の同期 HTTP が新しい解決と重なる）。キャンセル後は「空いている」と
+        // 答えて探索を打ち切り、結果はこの直後の確認で捨てる。
         let unique_name = resolve_duplicate_name(&req.display_name, |n| {
-            name_exists(req.fs.as_ref(), &req.dest_dir, n)
+            !cancelled() && name_exists(req.fs.as_ref(), &req.dest_dir, n)
         });
-        // 解決後の二度目の確認。応答しない FS で長く待った後の結果は、その間にユーザーが移動
-        // していれば捨てる（通知すると今いる場所と無関係な複製ダイアログが突然開く）。
-        if ctx
-            .cancellation_token
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        // 解決後の確認。応答しない FS で長く待った後の結果は、その間にユーザーが移動していれば
+        // 捨てる（通知すると今いる場所と無関係な複製ダイアログが突然開く）。打ち切った探索の
+        // 中途半端な名前を通知しないのも、この確認の役目。
+        if cancelled() {
             return Ok(());
         }
         self.duplicate_name_notifier.notify_duplicate_name_resolved(

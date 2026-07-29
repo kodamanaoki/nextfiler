@@ -2342,8 +2342,9 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
-        // 直前の解決が未完了なら破棄する。連打で入力ダイアログが後から次々開くのを防ぐ。
-        if let Some(old) = state.ui.in_flight_duplicate_name.take() {
+        // 直前の解決が未完了なら破棄する（どのペインの分でも。待ちは 1 個しか持たないので、
+        // 残しても受信側で捨てられる）。連打で入力ダイアログが後から次々開くのを防ぐ。
+        if let Some((_, old)) = state.ui.in_flight_duplicate_name.take() {
             jm.request_cancel(old);
         }
         let job_id = jm.request_resolve_duplicate_name(DuplicateNameResolveRequest {
@@ -2354,7 +2355,7 @@ impl FileOperationController {
             dest_dir,
             fs,
         });
-        state.ui.in_flight_duplicate_name = Some(job_id);
+        state.ui.in_flight_duplicate_name = Some((active_idx, job_id));
     }
 
     /// 背景ジョブが解決した複製の一意名を受け取り、入力ダイアログを開いて複製を投入する
@@ -2375,7 +2376,7 @@ impl FileOperationController {
         window: HWND,
         payload: crate::application::job_manager::DuplicateNameResolvedPayload,
     ) {
-        if state.ui.in_flight_duplicate_name != Some(payload.job_id) {
+        if state.ui.in_flight_duplicate_name.map(|(_, id)| id) != Some(payload.job_id) {
             return;
         }
         let current_view = state

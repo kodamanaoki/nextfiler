@@ -39,6 +39,18 @@ fn run_job(
     display_name: &str,
     cancelled: bool,
 ) -> Vec<DuplicateNameResolvedPayload> {
+    let token = AtomicBool::new(cancelled);
+    run_job_with_token(fs, dest_dir, display_name, &token)
+}
+
+/// 呼び出し側が用意したキャンセルトークンでジョブを実行する（解決の**途中で**キャンセルされる
+/// 状況を作るため）。
+fn run_job_with_token(
+    fs: Arc<dyn crate::domain::FileSystem>,
+    dest_dir: &str,
+    display_name: &str,
+    token: &AtomicBool,
+) -> Vec<DuplicateNameResolvedPayload> {
     let notifier = Arc::new(CapturingNotifier::default());
     let job = DuplicateNameResolveJob {
         request: DuplicateNameResolveRequest {
@@ -56,14 +68,13 @@ fn run_job(
     // 終わるまで入力ダイアログが開かない。
     assert_eq!(job.lane(), JobLane::Concurrent);
 
-    let token = AtomicBool::new(cancelled);
     let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
         &noop_progress;
     let ui = NoopJobUiDelegate;
     let ctx = JobContext {
         job_id: JobId::from_raw(7),
         progress,
-        cancellation_token: &token,
+        cancellation_token: token,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
     };
@@ -100,6 +111,86 @@ fn resolves_name_on_flat_id_cloud_via_resolve_existing() {
     let payloads = run_job(fs, "box://0", "foo.txt", false);
     assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0].unique_name, "foo~2.txt");
+}
+
+/// 1 回目の `exists` でキャンセルを立て、問い合わせ回数を数える FS。
+///
+/// 「解決の**途中で**ユーザーが移動した」状況を決定的に作るための細工。
+struct CancelOnFirstExists {
+    inner: MockFileSystem,
+    token: Arc<AtomicBool>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::domain::FileSystem for CancelOnFirstExists {
+    fn list_directory(
+        &self,
+        path: &std::path::Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), crate::domain::error::AppError> {
+        self.inner.list_directory(path, sink, cancel)
+    }
+
+    fn exists(&self, path: &std::path::Path) -> bool {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.token.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.inner.exists(path)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
+        self.inner.list_drives()
+    }
+
+    fn get_item(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::domain::FileItem, crate::domain::error::AppError> {
+        self.inner.get_item(path)
+    }
+
+    fn open_read(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Box<dyn std::io::Read + Send>, crate::domain::error::AppError> {
+        self.inner.open_read(path)
+    }
+
+    /// 階層パス系として扱わせる（`name_exists` が `exists` へ落ちる経路を通す）。
+    fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
+        None
+    }
+}
+
+#[test]
+fn cancellation_stops_further_probes_mid_search() {
+    // 採番は空き番号が見つかるまで `foo~1`, `foo~2` … を 1 つずつ潰す。開始時にしか
+    // キャンセルを見ないと、捨てたジョブが残りの往復（クラウドでは同期 HTTP）を最後まで
+    // 続けてしまう。1 回目の問い合わせでキャンセルが立ったら、そこで探索を止めること。
+    let token = Arc::new(AtomicBool::new(false));
+    let fs = Arc::new(CancelOnFirstExists {
+        inner: MockFileSystem::new(vec![
+            "C:\\dir\\foo.txt",
+            "C:\\dir\\foo~1.txt",
+            "C:\\dir\\foo~2.txt",
+            "C:\\dir\\foo~3.txt",
+            "C:\\dir\\foo~4.txt",
+        ]),
+        token: token.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let payloads = run_job_with_token(fs.clone(), "C:\\dir", "foo.txt", &token);
+
+    assert_eq!(
+        fs.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "キャンセル後は問い合わせを続けないこと（空き番号まで潰し続けてはいけない）"
+    );
+    assert!(
+        payloads.is_empty(),
+        "打ち切った探索の結果を通知してはいけない"
+    );
 }
 
 #[test]
