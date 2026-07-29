@@ -22,8 +22,8 @@ use crate::application::preview::{
 };
 use crate::domain::error::AppError;
 use crate::infrastructure::registry::RegKey;
+use crate::infrastructure::temp_spill::spill_to_temp;
 use std::io::Read;
-use std::path::PathBuf;
 
 /// WIC でデコードした 32bpp DIB（`HBITMAP`）を所有し、Drop で `DeleteObject` する。
 ///
@@ -127,7 +127,7 @@ impl NativePreviewResolver {
             if more {
                 return Ok(meta(request, MetaReason::TooLarge));
             }
-            match spill_to_temp(&bytes, &ext_bare) {
+            match spill_to_temp(&bytes, "preview", &ext_bare) {
                 Ok((dir, path)) => (path, Some(dir)),
                 // spill 失敗はメタ表示へ落とす（クラッシュしない）。
                 Err(_) => return Ok(meta(request, MetaReason::DecodeFailed)),
@@ -208,23 +208,6 @@ fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool
         buf.truncate(limit);
     }
     Ok((buf, more))
-}
-
-/// バイト列を一時ディレクトリ内に `preview.<ext>` の固定安全名で書き出し、
-/// `(ディレクトリ guard, 書き出したパス)` を返す。
-///
-/// IPreviewHandler は拡張子から自身の対象を判定するハンドラが多く、`SHCreateItemFromParsingName`
-/// や `IInitializeWithFile` も実ファイルパスを要求するため、`tempfile::NamedTempFile`（ランダム名で
-/// 拡張子が保てない）ではなく一時ディレクトリ内へ拡張子付きで書き出す。
-///
-/// ファイル名には仮想 FS 由来の名前を**使わない**。アーカイブのエントリ名等に `..\\..\\target` の
-/// ようなパス成分が含まれると tempdir 外へ書き出せてしまうため、固定 basename `preview` に呼び出し側で
-/// 検証済みの拡張子（`ext_bare`、ドット無し）だけを継ぎ、書き込み先を必ず tempdir 直下に閉じ込める。
-fn spill_to_temp(bytes: &[u8], ext_bare: &str) -> Result<(tempfile::TempDir, PathBuf), AppError> {
-    let dir = tempfile::tempdir().map_err(AppError::Io)?;
-    let file_path = dir.path().join(format!("preview.{ext_bare}"));
-    std::fs::write(&file_path, bytes).map_err(AppError::Io)?;
-    Ok((dir, file_path))
 }
 
 /// 拡張子（先頭ドット付き・小文字、例 `".pdf"`）に対応するプレビューハンドラの CLSID を
@@ -559,20 +542,6 @@ mod tests {
             PreviewResult::Text(t) => assert_eq!(t.text, "cloud text"),
             other => panic!("expected Text, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn spill_to_temp_uses_fixed_safe_basename_in_tempdir() {
-        // 悪意ある拡張子文字列でも（そもそも拡張子はドット無し・区切り無しだが）書き込み先は
-        // 必ず tempdir 直下の `preview.<ext>` に閉じ込められる。
-        let (dir, path) = spill_to_temp(b"data", "pdf").expect("spill ok");
-        assert_eq!(
-            path.file_name().unwrap(),
-            std::ffi::OsStr::new("preview.pdf")
-        );
-        assert_eq!(path.parent().unwrap(), dir.path());
-        assert!(path.starts_with(dir.path()));
-        assert_eq!(std::fs::read(&path).unwrap(), b"data");
     }
 
     #[test]

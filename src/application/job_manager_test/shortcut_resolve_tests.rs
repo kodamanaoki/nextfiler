@@ -7,23 +7,56 @@
 //! どちらも確定できなければ `Unresolved`（＝`.url` 自体をシェルへ委譲＝ブラウザ）へ落とす。
 
 use crate::application::job_manager::{
-    JobManager, NoopShortcutResolvedNotifier, ShortcutResolveJob, ShortcutResolvedNotifier,
-    ShortcutResolvedPayload,
+    JobManager, NoopShortcutResolvedNotifier, ShortcutResolveJob, ShortcutResolveRequest,
+    ShortcutResolvedNotifier, ShortcutResolvedPayload,
 };
 use crate::application::navigator::CloudFileSystems;
-use crate::domain::shortcut::{ShortcutResolver, ShortcutTarget};
+use crate::domain::file_system::FileSystem;
+use crate::domain::shortcut::{LinkKind, ShortcutResolver, ShortcutTarget};
 use crate::domain::virtual_path::VirtualPath;
 use crate::tests::mocks::MockFileSystem;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-/// 解決結果を固定する `ShortcutResolver` の差し替え。
-struct StubResolver(ShortcutTarget);
+/// リンクファイルをどちらの入口で解決したか（#1062）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolveEntry {
+    /// パスをそのままシェル API へ渡す経路（ローカル）。
+    Local,
+    /// `open_read()` → 一時ファイル経由の経路（クラウド／アーカイブ／リモート）。
+    Remote,
+}
+
+/// 解決結果を固定し、どちらの入口が呼ばれたかを記録する `ShortcutResolver` の差し替え。
+struct StubResolver {
+    target: ShortcutTarget,
+    entry: Mutex<Option<ResolveEntry>>,
+}
+
+impl StubResolver {
+    fn new(target: ShortcutTarget) -> Self {
+        Self {
+            target,
+            entry: Mutex::new(None),
+        }
+    }
+}
 
 impl ShortcutResolver for StubResolver {
     fn resolve(&self, _link_path: &Path) -> ShortcutTarget {
-        self.0.clone()
+        *self.entry.lock().unwrap() = Some(ResolveEntry::Local);
+        self.target.clone()
+    }
+
+    fn resolve_remote(
+        &self,
+        _fs: &dyn FileSystem,
+        _link_path: &Path,
+        _kind: LinkKind,
+    ) -> ShortcutTarget {
+        *self.entry.lock().unwrap() = Some(ResolveEntry::Remote);
+        self.target.clone()
     }
 }
 
@@ -42,6 +75,18 @@ fn run_job(
     candidate: ShortcutTarget,
     sharepoint_fs: Option<Arc<MockFileSystem>>,
 ) -> ShortcutTarget {
+    // `.url` の置き場所はローカル（シェル能力あり）＝ 従来どおりパスを直接解決する経路。
+    let source_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+    run_job_on(candidate, sharepoint_fs, source_fs).0
+}
+
+/// `source_fs`（リンクファイルの置き場所）を指定してジョブを走らせ、
+/// `(確定結果, 使われた解決の入口)` を返す。
+fn run_job_on(
+    candidate: ShortcutTarget,
+    sharepoint_fs: Option<Arc<MockFileSystem>>,
+    source_fs: Arc<MockFileSystem>,
+) -> (ShortcutTarget, Option<ResolveEntry>) {
     let cloud_fs = Arc::new(CloudFileSystems::new());
     if let Some(fs) = sharepoint_fs {
         cloud_fs.set_sharepoint(Some(fs));
@@ -50,16 +95,25 @@ fn run_job(
     let jm = JobManager::new(Arc::new(
         crate::tests::mocks::CapturingFileOperationNotifier::new(),
     ));
+    let resolver = Arc::new(StubResolver::new(candidate));
     jm.submit(Box::new(ShortcutResolveJob {
-        pane_index: 0,
-        view_id: crate::application::roles_updater::ViewId(1),
-        link_path: std::path::PathBuf::from("C:\\link.url"),
-        resolver: Arc::new(StubResolver(candidate)),
+        request: ShortcutResolveRequest {
+            pane_index: 0,
+            view_id: crate::application::roles_updater::ViewId(1),
+            link_path: std::path::PathBuf::from("C:\\link.url"),
+            link_name: "link.url".to_string(),
+            kind: LinkKind::Internet,
+            source_fs,
+        },
+        resolver: resolver.clone(),
         cloud_fs,
         shortcut_notifier: Arc::new(CapturingNotifier(Mutex::new(tx))),
     }));
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("解決完了が通知されるべき")
+    let target = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("解決完了が通知されるべき");
+    let entry = *resolver.entry.lock().unwrap();
+    (target, entry)
 }
 
 fn sharepoint(url: &str) -> VirtualPath {
@@ -222,6 +276,48 @@ fn leaves_local_shortcut_results_untouched() {
         ShortcutTarget::Directory(dir)
     );
     assert_eq!(run_job(ShortcutTarget::File, None), ShortcutTarget::File);
+}
+
+/// リンクファイルの**置き場所**でどちらの入口を使うかが決まる（#1062）。
+///
+/// 判定は「開く」の振り分けと同じ `as_shell_actionable()`。シェル能力を持たない FS
+/// （クラウド／WebDAV／FTP／SFTP／アーカイブ）でパスを直接シェル API へ渡すと必ず失敗し、
+/// リモート上の `.lnk` がショートカットとして機能しない。
+#[test]
+fn chooses_resolve_entry_by_source_filesystem_capability() {
+    let local = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+    assert_eq!(
+        run_job_on(ShortcutTarget::Unresolved, None, local).1,
+        Some(ResolveEntry::Local),
+        "シェルへパスを渡せる FS はそのまま解決するべき"
+    );
+
+    // クラウド相当（シェル能力なし・Web URL 能力あり）。
+    let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
+    assert_eq!(
+        run_job_on(ShortcutTarget::Unresolved, None, cloud).1,
+        Some(ResolveEntry::Remote),
+        "クラウド上のリンクファイルは一時ファイル経由で解決するべき"
+    );
+
+    // アーカイブ相当（どちらの能力も無い）。
+    let archive = Arc::new(MockFileSystem::new(vec![]));
+    assert_eq!(
+        run_job_on(ShortcutTarget::Unresolved, None, archive).1,
+        Some(ResolveEntry::Remote),
+        "アーカイブ内のリンクファイルも一時ファイル経由で解決するべき"
+    );
+}
+
+/// リモート経路の結果（`LocalFile`）は `.url` の確定処理の対象外でそのまま通る（#1062）。
+#[test]
+fn leaves_remote_shortcut_file_results_untouched() {
+    let target = std::path::PathBuf::from("C:\\link_target\\app.exe");
+    let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
+    assert_eq!(
+        run_job_on(ShortcutTarget::LocalFile(target.clone()), None, cloud).0,
+        ShortcutTarget::LocalFile(target)
+    );
 }
 
 /// no-op 通知先が公開されていることの確認（ヘッドレス構成の回帰）。

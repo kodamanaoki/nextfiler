@@ -6,7 +6,7 @@ use crate::presentation::windows::window_state::NavigationController;
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
 
-/// リンク項目（`.lnk` / `.url`）を実行したときの行き先（#1054 / #1055）。
+/// リンク項目（`.lnk` / `.url`）を実行したときの行き先（#1054 / #1055 / #1062）。
 ///
 /// 参照先の解決（Win32 依存・ファイル読み取り）と、解決結果に対する UI の振る舞いを分ける
 /// ための中間表現。`.lnk` のローカル参照先も `.url` のクラウド参照先も同じ表現に載るよう、
@@ -17,8 +17,12 @@ enum LinkOpen {
     Navigate(VirtualPath),
     /// 確定済みの URI を外部（デスクトップ Office ／ブラウザ）で開く（#1063）。
     OpenUri(String),
-    /// 従来経路（リンク項目自体をシェルへ委譲）を続行する。
-    ShellExecute,
+    /// 解決後のローカル参照先パスを実行する（#1062）。リンク項目自体がシェルへ渡せない
+    /// FS（クラウド等）にあるときの経路。
+    ExecuteLocal(std::path::PathBuf),
+    /// 従来経路（リンク項目自体を、置き場所の FS の能力どおりに開く）を続行する。
+    /// ローカルならシェル実行、クラウドならブラウザ／Office URI（#1062 以前は前者だけだった）。
+    OpenDirectly,
     /// 開く先へ到達できない旨を通知して終わる。
     Report(AppError),
 }
@@ -55,12 +59,35 @@ impl FileExecuteController {
     ///
     /// 起動に失敗したときは無反応にせず、トースト（`ExternalOpen*` は Recoverable）で知らせる。
     ///
-    /// シェル経路にはもう一段、**リンク項目（`.lnk` / `.url`）の参照先解決**が挟まる
-    /// （#1054 / #1055）。参照先がフォルダーの `.lnk` をシェルへ丸投げするとエクスプローラーが
-    /// 別プロセスで起動し、クラウドのフォルダーを指す `.url` はブラウザで開いてしまう。
-    /// どちらもファイラーとして自分のペインで遷移する。解決は
+    /// この振り分けの**前段**に、**リンク項目（`.lnk` / `.url`）の参照先解決**が挟まる
+    /// （#1054 / #1055 / #1062）。参照先がフォルダーの `.lnk` をシェルへ丸投げすると
+    /// エクスプローラーが別プロセスで起動し、クラウドのフォルダーを指す `.url` はブラウザで
+    /// 開いてしまう。どちらもファイラーとして自分のペインで遷移する。解決は
     /// [`handle_shortcut_resolved`](Self::handle_shortcut_resolved) へ**非同期に続く**。
+    ///
+    /// 解決の投入は FS 種別に依らない（#1062）。シェル経路の内側に置くと、クラウド／WebDAV／
+    /// FTP／SFTP／アーカイブ上の `.lnk` が素通りしてブラウザで Web URL が開くだけになる
+    /// （＝ショートカットとして機能しない）。読み方の違いは解決側が吸収する。
     pub fn open_file_item(
+        state: &mut WindowState,
+        pane_index: usize,
+        path: &Path,
+        name: &str,
+        window: HWND,
+    ) {
+        // 解決は止まりうるので背景ジョブへ投げ、ここでは実行を保留して戻る。
+        if Self::request_link_resolution(state, pane_index, path, name) {
+            return;
+        }
+        Self::open_directly(state, pane_index, path, name, window);
+    }
+
+    /// リンク解決を挟まず、項目を**置き場所の FS の能力どおりに**開く（上記 1〜3 の振り分け）。
+    ///
+    /// リンク項目でなかったときと、解決できずに従来経路へフォールバックするときの両方から
+    /// 呼ばれる。後者を「シェル実行」に固定してしまうと、シェル能力を持たないクラウド上の
+    /// `.lnk` が解決できなかったときに**無反応**になる（#1062）。
+    fn open_directly(
         state: &mut WindowState,
         pane_index: usize,
         path: &Path,
@@ -78,12 +105,6 @@ impl FileExecuteController {
         };
 
         if let Some(shell_fs) = fs.as_shell_actionable() {
-            // シェルへ渡す前にリンク項目を解決する。クラウド FS はそもそもシェル能力を
-            // 持たないため、この枝に入るのはローカル／シェル名前空間／検索結果に限られる。
-            // 解決は止まりうるので背景ジョブへ投げ、ここでは実行を保留して戻る。
-            if Self::request_link_resolution(state, pane_index, path) {
-                return;
-            }
             let _ = shell_fs.execute(path, Some(window.0 as isize));
             return;
         }
@@ -108,31 +129,34 @@ impl FileExecuteController {
     /// リンク項目（`.lnk` / `.url`）なら参照先解決を背景ジョブへ投入し、`true`（＝実行を保留
     /// した）を返す。リンク項目でなければ何もせず `false` を返し、呼び出し側は従来経路を続ける。
     ///
-    /// 対象拡張子の判定は [`is_link_file`](crate::domain::shortcut::is_link_file) が単一ソース
-    /// （解決バックエンド側の振り分けと同じ集合を見る）。
+    /// 対象拡張子の判定は [`link_kind`](crate::domain::shortcut::link_kind) が単一ソース
+    /// （解決バックエンド側の振り分けと同じ集合を見る）。**表示名を優先して見る**のは、
+    /// Google Drive / Box のようにパスが不透明 ID でファイル名を含まない FS があるため（#1062）。
+    /// 判定した種類はそのままジョブへ渡し、解決側で拡張子を見直さない。
     ///
     /// **解決を UI スレッドで行わない理由**: `IShellLinkW::Resolve` の追跡も参照先の実体確認も
     /// `.url` の読み取りもネットワーク I/O を伴い、応答しない UNC 共有ではタイムアウトまで
-    /// 戻らない。同期で呼ぶと「開く」を押した瞬間にウィンドウが固まる。
+    /// 戻らない。リモート FS 上のリンクファイルは実体のダウンロードも加わる。同期で呼ぶと
+    /// 「開く」を押した瞬間にウィンドウが固まる。
     ///
     /// 直前の解決が未完了なら破棄する。応答しない参照先を開いた後に別のリンク項目を開いたとき、
     /// 古い結果が後から届いて意図しない遷移を起こすのを防ぐ。
     ///
     /// `JobManager` が無い場合（テスト・ヘッドレス）は投入できないので `false` を返し、
-    /// 従来経路（リンク項目をそのままシェルへ委譲）へ落とす。無反応にはしない。
-    fn request_link_resolution(state: &mut WindowState, pane_index: usize, path: &Path) -> bool {
-        if !crate::domain::shortcut::is_link_file(path) {
-            return false;
-        }
-        let Some(view_id) = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .map(|pane| pane.active_tab().view_id)
-        else {
+    /// 従来経路（リンク項目自体を開く）へ落とす。無反応にはしない。
+    fn request_link_resolution(
+        state: &mut WindowState,
+        pane_index: usize,
+        path: &Path,
+        name: &str,
+    ) -> bool {
+        let Some(kind) = crate::domain::shortcut::link_kind(path, name) else {
             return false;
         };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let (view_id, source_fs) = (pane.active_tab().view_id, pane.get_current_fs());
         let Some(jm) = state.services.job_manager.as_ref() else {
             return false;
         };
@@ -140,9 +164,14 @@ impl FileExecuteController {
             jm.request_cancel(old);
         }
         let job_id = jm.request_resolve_shortcut(
-            pane_index,
-            view_id,
-            path.to_path_buf(),
+            crate::application::job_manager::ShortcutResolveRequest {
+                pane_index,
+                view_id,
+                link_path: path.to_path_buf(),
+                link_name: name.to_string(),
+                kind,
+                source_fs,
+            },
             state.services.shortcut_resolver.clone(),
             state.services.cloud_fs.clone(),
         );
@@ -158,11 +187,13 @@ impl FileExecuteController {
     ///   （デスクトップ Office ／ブラウザ）。ペイン内で同じファイルを開いたときと同じ結果になる。
     /// - リンク切れ → シェルへ渡すと修復ダイアログが出るので、こちらでトースト通知する。
     /// - 参照先が読めない（リンクファイルでない／シェル名前空間項目／一般 Web URL）→ 従来経路
-    ///   （リンク項目をそのままシェルへ委譲）へフォールバック。無反応にはしない。
+    ///   （リンク項目自体を置き場所の FS の能力どおりに開く）へフォールバック。無反応にはしない。
     ///
-    /// ファイル参照先も**従来経路**（＝`.lnk` 自体をシェルで実行）。`.lnk` は引数・作業
-    /// ディレクトリ・表示状態を保持しており、それらを効かせるには解決後のパスではなく
-    /// ショートカット自体を実行する必要がある。
+    /// ローカル上の `.lnk` のファイル参照先も**従来経路**（＝`.lnk` 自体をシェルで実行）。
+    /// `.lnk` は引数・作業ディレクトリ・表示状態を保持しており、それらを効かせるには解決後の
+    /// パスではなくショートカット自体を実行する必要がある。リモート FS 上の `.lnk`（#1062）は
+    /// リンク項目自体をシェルへ渡せないため、解決側が参照先パス付きの
+    /// [`ShortcutTarget::LocalFile`] を返し、そのパスをローカル FS で実行する。
     ///
     /// 陳腐化した結果は捨てる。判定は 2 段:
     ///
@@ -210,21 +241,21 @@ impl FileExecuteController {
                     Self::notify_error(state, window, &error);
                 }
             }
-            LinkOpen::Report(error) => Self::notify_error(state, window, &error),
-            LinkOpen::ShellExecute => {
-                let Some(fs) = state
-                    .ui
-                    .pane_manager
-                    .panes
-                    .get(payload.pane_index)
-                    .map(|pane| pane.get_current_fs())
-                else {
-                    return;
-                };
-                if let Some(shell_fs) = fs.as_shell_actionable() {
-                    let _ = shell_fs.execute(&payload.link_path, Some(window.0 as isize));
+            LinkOpen::ExecuteLocal(target) => {
+                // 参照先は常にローカル物理パス（`.lnk` が保持できるのは `C:\…` / UNC のみ）
+                // なので、リンク項目が置かれているペインの FS ではなくローカル FS で実行する。
+                if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
+                    let _ = shell_fs.execute(&target, Some(window.0 as isize));
                 }
             }
+            LinkOpen::Report(error) => Self::notify_error(state, window, &error),
+            LinkOpen::OpenDirectly => Self::open_directly(
+                state,
+                payload.pane_index,
+                &payload.link_path,
+                &payload.link_name,
+                window,
+            ),
         }
     }
 
@@ -245,7 +276,7 @@ impl FileExecuteController {
                 if can_open_location(&target) {
                     LinkOpen::Navigate(target)
                 } else {
-                    LinkOpen::ShellExecute
+                    LinkOpen::OpenDirectly
                 }
             }
             // クラウド上のファイル（#1063）。開ける条件はフォルダーと同じ（設定で有効かつ
@@ -254,13 +285,19 @@ impl FileExecuteController {
                 if can_open_location(&location) {
                     LinkOpen::OpenUri(uri)
                 } else {
-                    LinkOpen::ShellExecute
+                    LinkOpen::OpenDirectly
                 }
             }
+            // リモート FS 上の `.lnk` のファイル参照先（#1062）。リンク項目自体はシェルへ
+            // 渡せないので、解決済みのローカルパスを実行する。
+            ShortcutTarget::LocalFile(target) => LinkOpen::ExecuteLocal(target),
+            // リモート FS 上の `.url` の一般 Web URL（#1062）。ローカルなら `.url` をシェルへ
+            // 渡せば済むが、リモートでは解析済みの URL を直接ブラウザへ渡すしかない。
+            ShortcutTarget::WebUrl(uri) => LinkOpen::OpenUri(uri),
             ShortcutTarget::Broken(shown) => {
                 LinkOpen::Report(AppError::ShortcutTargetNotFound(shown))
             }
-            ShortcutTarget::File | ShortcutTarget::Unresolved => LinkOpen::ShellExecute,
+            ShortcutTarget::File | ShortcutTarget::Unresolved => LinkOpen::OpenDirectly,
         }
     }
 
@@ -405,6 +442,17 @@ mod tests {
             self.asked.lock().unwrap().push(link_path.to_path_buf());
             self.target.clone()
         }
+
+        /// リモート経路も同じ記録に載せる（どちらの入口を通ったかはジョブ側のテストで見る）。
+        fn resolve_remote(
+            &self,
+            _fs: &dyn crate::domain::file_system::FileSystem,
+            link_path: &Path,
+            _kind: crate::domain::shortcut::LinkKind,
+        ) -> ShortcutTarget {
+            self.asked.lock().unwrap().push(link_path.to_path_buf());
+            self.target.clone()
+        }
     }
 
     /// `state` の解決バックエンドを差し替え、問い合わせ記録を覗く Arc を返す。
@@ -431,6 +479,10 @@ mod tests {
             pane_index: 0,
             view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
             link_path: link.to_path_buf(),
+            link_name: link
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             target,
         }
     }
@@ -919,7 +971,8 @@ mod tests {
     enum LinkOpenKind {
         Navigate,
         OpenUri,
-        ShellExecute,
+        ExecuteLocal,
+        OpenDirectly,
         Report,
     }
 
@@ -927,7 +980,8 @@ mod tests {
         match open {
             LinkOpen::Navigate(_) => LinkOpenKind::Navigate,
             LinkOpen::OpenUri(_) => LinkOpenKind::OpenUri,
-            LinkOpen::ShellExecute => LinkOpenKind::ShellExecute,
+            LinkOpen::ExecuteLocal(_) => LinkOpenKind::ExecuteLocal,
+            LinkOpen::OpenDirectly => LinkOpenKind::OpenDirectly,
             LinkOpen::Report(_) => LinkOpenKind::Report,
         }
     }
@@ -954,7 +1008,7 @@ mod tests {
                 "無効／未ログインのクラウドは従来経路（＝ブラウザ）",
                 ShortcutTarget::Location(cloud.clone()),
                 false,
-                LinkOpenKind::ShellExecute,
+                LinkOpenKind::OpenDirectly,
             ),
             (
                 "有効かつログイン済みのクラウド上のファイルは外部で開く（#1063）",
@@ -972,19 +1026,31 @@ mod tests {
                     uri: "ms-excel:ofe|u|https://contoso.sharepoint.com/a.xlsx".to_string(),
                 },
                 false,
-                LinkOpenKind::ShellExecute,
+                LinkOpenKind::OpenDirectly,
             ),
             (
-                "ファイル参照先は従来経路",
+                "ローカル上の `.lnk` のファイル参照先は従来経路（＝`.lnk` 自体を実行）",
                 ShortcutTarget::File,
                 true,
-                LinkOpenKind::ShellExecute,
+                LinkOpenKind::OpenDirectly,
+            ),
+            (
+                "リモート上の `.lnk` のファイル参照先は解決後のパスを実行（#1062）",
+                ShortcutTarget::LocalFile(PathBuf::from("C:\\link_target\\app.exe")),
+                true,
+                LinkOpenKind::ExecuteLocal,
+            ),
+            (
+                "リモート上の `.url` の一般 Web URL はそのままブラウザへ（#1062）",
+                ShortcutTarget::WebUrl("https://example.com/docs".to_string()),
+                false,
+                LinkOpenKind::OpenUri,
             ),
             (
                 "判定できないリンクは従来経路",
                 ShortcutTarget::Unresolved,
                 true,
-                LinkOpenKind::ShellExecute,
+                LinkOpenKind::OpenDirectly,
             ),
             (
                 "リンク切れは通知（シェルへ渡さない）",
@@ -1057,6 +1123,153 @@ mod tests {
         );
     }
 
+    /// **シェル能力を持たない FS**（クラウド／WebDAV／FTP／SFTP／アーカイブ）上の `.lnk` も
+    /// 解決ジョブへ載せる（#1062）。
+    ///
+    /// 以前は解決の投入がシェル経路の内側にあったため、クラウド上の `.lnk` は素通りして
+    /// `browser_url()` が開くだけ＝ショートカットとして機能しなかった。
+    #[test]
+    fn open_file_item_resolves_shortcuts_on_non_shell_filesystem() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let _requested_paths = attach_job_manager(&mut state);
+        let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/folder.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "folder.lnk", null_window());
+
+        assert!(
+            state.ui.in_flight_shortcut.is_some(),
+            "クラウド上の `.lnk` も解決ジョブを投入して待ちに入るべき"
+        );
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::BrowserUrl(_) | CallLog::DocumentUrl(_))),
+            "解決前にブラウザへ渡すべきではない: {:?}",
+            pane_fs.get_calls()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while asked.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![lnk],
+            "背景ジョブがクラウド上の `.lnk` の解決を要求するべき"
+        );
+    }
+
+    /// パスが不透明 ID の FS（Google Drive / Box）では**表示名**で `.lnk` を見分ける（#1062）。
+    /// パスだけを見ると `gdrive://<id>` に拡張子が無く、解決が投入されない。
+    #[test]
+    fn open_file_item_detects_shortcut_by_display_name_on_opaque_path() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let path = PathBuf::from("gdrive://abc123");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "folder.lnk", null_window());
+
+        assert!(
+            state.ui.in_flight_shortcut.is_some(),
+            "表示名が `.lnk` なら解決対象にするべき"
+        );
+    }
+
+    /// 解決できなかったクラウド上のリンク項目は、**従来経路**（＝ブラウザ URL）へ落とす
+    /// （#1062）。従来経路をシェル実行に固定すると、シェル能力の無い FS では無反応になる。
+    #[test]
+    fn shortcut_resolved_falls_back_to_web_open_on_non_shell_filesystem() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/x.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "x.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::Unresolved);
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            pane_fs.get_calls().contains(&CallLog::BrowserUrl(lnk)),
+            "解決できないクラウド上の `.lnk` はブラウザ URL へ落とすべき: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// リモート上の `.lnk` のファイル参照先は、**ローカル FS** のシェル経路で実行する（#1062）。
+    ///
+    /// 参照先は必ずローカル物理パスなので、リンク項目が置かれているペインの FS
+    /// （シェル能力なし）では開けない。ここだけはグローバルのローカル FS を使う。
+    #[test]
+    fn shortcut_resolved_executes_local_file_target_via_local_filesystem() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        state.services.file_system = local_fs.clone();
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/app.lnk");
+        let target = PathBuf::from("C:\\Program Files\\app.exe");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target.clone()));
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            local_fs.get_calls().contains(&CallLog::Execute(target)),
+            "解決後のローカル参照先を実行するべき: {:?}",
+            local_fs.get_calls()
+        );
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "リンク項目の置き場所の FS では実行できない: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// 陳腐化判定は非シェル FS でも効く（#1062）。`JobId` の照合は FS 能力に依らない。
+    #[test]
+    fn shortcut_resolved_discards_stale_result_on_non_shell_filesystem() {
+        let pane_fs = Arc::new(
+            MockFileSystem::new(vec!["https://contoso.sharepoint.com/sites/T/Docs"]).web_openable(),
+        );
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+
+        let first = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/slow.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &first, "slow.lnk", null_window());
+        let stale = resolved_payload(
+            &state,
+            &first,
+            ShortcutTarget::Directory(PathBuf::from("C:\\stale")),
+        );
+
+        // 2 本目の解決要求で in-flight が差し替わる（1 本目はキャンセル済み）。
+        let second = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/other.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &second, "other.lnk", null_window());
+
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), stale);
+
+        assert!(
+            requested_paths
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "古い解決結果で遷移してはいけない"
+        );
+        assert!(
+            state.ui.in_flight_shortcut.is_some(),
+            "新しい要求の待ちは残っているべき"
+        );
+    }
+
     /// リンク切れの通知はトースト（Recoverable）で、モーダルにはしない。
     #[test]
     fn broken_shortcut_error_is_recoverable() {
@@ -1106,6 +1319,7 @@ mod tests {
             pane_index: 0,
             view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
             link_path: lnk,
+            link_name: "slow.lnk".to_string(),
             target: ShortcutTarget::Directory(PathBuf::from("C:\\link_target")),
         };
         FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), stale);

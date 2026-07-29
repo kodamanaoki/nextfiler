@@ -52,6 +52,7 @@ pub mod smb_connection_repository;
 pub mod smb_filesystem;
 pub mod system_icon;
 pub mod tar_provider;
+pub mod temp_spill;
 pub mod thumbnail;
 pub(crate) mod transfer_utils;
 pub(crate) mod upload_config;
