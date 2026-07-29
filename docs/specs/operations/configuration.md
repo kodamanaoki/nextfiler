@@ -38,6 +38,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
 | `keybindings` | `Option<BTreeMap<String, String>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"` のマップで既定の割当を上書きする。詳細は [キーボード操作仕様](keyboard.md) |
 | `zip_filename_encoding` | `Option<u32>` | ZIP エントリ名復号に使う Windows コードページ番号。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
+| `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -187,6 +188,44 @@ ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディン
 初回起動時に `zip_filename_encoding` が `None` の場合、`src/main.rs` がシステムの ANSI
 コードページ（`GetACP()`）を取得してこのフィールドへ書き込み、設定ファイルへ保存する。
 以後は保存済みの値を使う。例: `932`（CP932/Shift-JIS）、`1252`（Windows-1252）、`65001`（UTF-8）。
+
+### 1.4 更新チェック（update_check）
+
+起動時に GitHub Releases の最新リリースを確認し、新版があればトーストで知らせる（#803）。
+**通知と誘導のみ**で、ダウンロードや自己更新（self-update）は行わない。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `enabled` | `Option<bool>` | チェックを行うか。**未設定は有効**（既定オン）。`false` で完全に停止し、通信も行わない |
+| `last_checked` | `Option<String>` | 最後にチェックを**試みた**時刻（RFC 3339）。アプリが書き換える |
+
+```toml
+[update_check]
+enabled = true
+last_checked = "2026-07-29T09:00:00+00:00"
+```
+
+**通信先とタイミング**
+
+| 項目 | 内容 |
+| --- | --- |
+| 通信先 | `https://api.github.com/repos/kodamanaoki/nextfiler/releases/latest`（この 1 本のみ） |
+| 認証 | 不要（public リポジトリの匿名 API）。送信するのは `User-Agent: nextfiler/<version>` と `Accept` のみで、利用者を識別する情報は送らない |
+| タイミング | アプリ起動時。前回チェックから 24 時間未満なら問い合わせない |
+| 実行スレッド | 背景スレッド（UI スレッドでは HTTP を叩かない）。タイムアウトは 10 秒 |
+
+- `last_checked` は成否ではなく「試みた」時点で、**問い合わせの前に**保存する。オフラインや
+  レート制限で失敗しても、毎起動のたびに再試行しない。
+- 失敗（オフライン・レート制限・未リリース）はログに残すだけで通知しない。起動が遅くなったり
+  エラーが出たりしない。
+- 新版があるときだけトーストを出し、クリックでリリースページを既定ブラウザで開く
+  （[ToastNotification 仕様](../ui/toast_notification.md)）。
+- バージョン比較は `major.minor.patch` の 3 要素がそろったタグだけを対象にする。短縮タグ
+  （`v1` / `v1.2`）・プレリリースタグ（`-` を含む）・解釈できないタグは、いずれも「新版なし」
+  として扱う（欠けた要素を 0 で補うと、タグ付けミスのたびに誤ったリリースへ誘導してしまう）。
+
+実装: `src/domain/update_check.rs`（比較）・`src/application/update_check_service.rs`（頻度制限と
+判定）・`src/infrastructure/github_release_source.rs`（HTTP）・`src/main.rs`（起動時の起動）。
 
 ---
 

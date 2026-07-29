@@ -260,6 +260,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log::info!("Migrated Box client_secret from config.toml to DPAPI store");
         }
     }
+    // 起動時の更新チェック（#803）を今回行うか決める。config で無効化でき、前回から 24 時間は
+    // 再問い合わせしない。実際の問い合わせはウィンドウ生成後に背景スレッドで行うが、判定と
+    // 「試みた時刻」の保存は `MainWindow` が `config_store.load()` する前に済ませる
+    // （後から保存すると、ウィンドウ側が読んだ config と食い違い、次の保存で消える）。
+    //
+    // 時刻は問い合わせの成否ではなく「試みた」時点で記録する。オフラインやレート制限で
+    // 失敗したときに毎回起動のたび再試行しないため。
+    let update_check_due = {
+        let now = chrono::Utc::now();
+        let due = nextfiler::application::update_check_service::should_check(
+            config.update_check_enabled(),
+            config.update_check_last_checked(),
+            now,
+        );
+        if due {
+            config.set_update_check_last_checked(now.to_rfc3339());
+            if let Err(e) = config_store.save(&config) {
+                log::warn!("Failed to persist update_check.last_checked: {e:?}");
+            }
+        }
+        due
+    };
+
     let box_auth_config =
         nextfiler::domain::auth::AuthConfig::for_box(box_client_id, box_client_secret);
     let box_auth_service = make_auth_service(STORAGE_KEY_BOX, box_auth_config);
@@ -375,6 +398,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void);
                 post_app_message(hwnd, AppMessage::IpcCommand(cmd));
             });
+        });
+    }
+
+    // 更新チェック本体（#803）。HTTP を UI スレッドで叩かないよう背景スレッドで実行し、
+    // 新版が見つかったときだけ `UpdateAvailable` を投函する（トーストでリリースページへ誘導）。
+    // 失敗（オフライン・レート制限・未リリース）はサービス側でログに落として黙って終わる。
+    if update_check_due {
+        let hwnd_val = window.handle.0 as isize;
+        std::thread::spawn(move || {
+            use nextfiler::application::update_check_service;
+            use nextfiler::infrastructure::github_release_source::GitHubReleaseSource;
+            let source = GitHubReleaseSource::new();
+            if let Some(release) =
+                update_check_service::check_for_update(&source, env!("CARGO_PKG_VERSION"))
+            {
+                let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void);
+                post_app_message(hwnd, AppMessage::UpdateAvailable(release));
+            }
         });
     }
 

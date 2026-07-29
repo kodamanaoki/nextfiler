@@ -2,7 +2,7 @@
 
 ## 1. 概要
 
-`ToastManager` は操作結果（コピー完了・エラー等）をウィンドウ左下にポップアップ通知します。複数のトーストはスタック表示され、一定時間後に自動消去されます。クリックで即座に閉じることもできます。
+`ToastManager` は操作結果（コピー完了・エラー等）をウィンドウ左下にポップアップ通知します。複数のトーストはスタック表示され、一定時間後に自動消去されます。クリックで即座に閉じることもできます。クリック時に URI を開くこともできます（#803 の更新通知でリリースページへ誘導するのに使用）。
 
 - **ウィンドウクラス:** カスタム `NextFilerToast`（`WS_POPUP | WS_CLIPCHILDREN`）
 - **実装ファイル:** `src/presentation/components/toast_notification.rs`
@@ -23,6 +23,7 @@ pub struct ToastOptions {
     pub message: String,
     pub kind: ToastKind,
     pub duration_ms: Option<u32>,
+    pub click_uri: Option<String>,
 }
 
 pub enum ToastKind { Info, Success, Warning, Error }
@@ -85,6 +86,7 @@ pub enum ToastKind { Info, Success, Warning, Error }
 | `ToastOptions::warning(msg)` | Warning トーストのオプションを生成する |
 | `ToastOptions::error(msg)` | Error トーストのオプションを生成する |
 | `options.with_duration(ms)` | 表示時間を上書きする |
+| `options.with_click_uri(uri)` | クリック時に既定のハンドラーで開く URI を設定する（未設定ならクリックは閉じるだけ） |
 
 ---
 
@@ -95,7 +97,7 @@ pub enum ToastKind { Info, Success, Warning, Error }
 | `WM_NCCREATE` | `lpCreateParams`（`Box<ToastState>` ポインタ）を `GWLP_USERDATA` に保存 |
 | `WM_PAINT` | 背景・アクセントバー・テキスト・枠線を描画 |
 | `WM_TIMER` | タイマー満了時に `KillTimer` + `DestroyWindow` |
-| `WM_LBUTTONUP` | クリックで `KillTimer` + `DestroyWindow` |
+| `WM_LBUTTONUP` | `click_uri` があれば `external_open::open_uri` で開いてから `KillTimer` + `DestroyWindow`（閉じる前に開く。閉じた後では親ウィンドウが無効になるため） |
 | `WM_DESTROY` | `Box::from_raw` で `ToastState` を再構築して `drop` |
 
 ---
@@ -122,6 +124,7 @@ pub enum ToastKind { Info, Success, Warning, Error }
 | --- | --- |
 | `window_state/state.rs` | `UIState` 内に `ToastManager` を保持 |
 | `presentation/theme` | DPI 情報 |
+| `infrastructure/external_open.rs` | `click_uri` を既定のハンドラーで開く（`ShellExecuteW`） |
 
 ---
 

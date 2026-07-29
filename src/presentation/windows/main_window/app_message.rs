@@ -93,6 +93,10 @@ pub enum AppMessage {
     /// パンくずの空白部がクリックされた（#676）。編集モード（COMBOBOX）へ切り替える。
     BreadcrumbEditRequested,
 
+    /// 新しいリリースが見つかった（#803）。起動時の更新チェックを行った背景スレッドが
+    /// `post_app_message` で載せる。UI 側はクリックでリリースページを開くトーストを出す。
+    UpdateAvailable(crate::domain::update_check::ReleaseInfo),
+
     // --- 単発 ---
     SyncTree,
     ApplyTheme,

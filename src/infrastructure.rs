@@ -20,6 +20,7 @@ pub mod external_open;
 pub mod filetime_utils;
 pub(crate) mod fs_boundary;
 pub mod ftp_filesystem;
+pub mod github_release_source;
 pub mod google_drive_filesystem;
 pub(crate) mod graph_api_utils;
 pub mod graph_filesystem;

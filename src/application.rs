@@ -15,5 +15,6 @@ pub mod roles_updater;
 pub mod smb_connection_service;
 pub mod tree_item_model;
 pub mod unique_name;
+pub mod update_check_service;
 pub mod web_open;
 pub mod wildcard;

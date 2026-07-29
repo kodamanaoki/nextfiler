@@ -196,6 +196,10 @@ pub struct AppConfig {
     /// `None` の場合、初回起動時にシステムの ANSI コードページを取得してこのフィールドに
     /// 保存する。例: 932 (CP932/Shift-JIS), 437 (CP437), 1252 (Windows-1252), 65001 (UTF-8)。
     pub zip_filename_encoding: Option<u32>,
+    /// 起動時の更新チェック（#803）。セクションごと無い旧 config は既定（有効・未チェック）
+    /// として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_check: Option<UpdateCheckConfig>,
 }
 
 impl AppConfig {
@@ -237,6 +241,30 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.enabled)
             .unwrap_or(false)
+    }
+
+    /// 起動時に更新チェックを行うか（#803）。**未設定は有効**（クラウド連携と違い、
+    /// 追加の資格情報も UI 変化も伴わないオプトアウト設定）。
+    pub fn update_check_enabled(&self) -> bool {
+        self.update_check
+            .as_ref()
+            .and_then(|c| c.enabled)
+            .unwrap_or(true)
+    }
+
+    /// 前回の更新チェック時刻（RFC 3339）。未チェックなら `None`。
+    pub fn update_check_last_checked(&self) -> Option<&str> {
+        self.update_check
+            .as_ref()
+            .and_then(|c| c.last_checked.as_deref())
+    }
+
+    /// 更新チェックの実施時刻を記録する（RFC 3339）。**問い合わせの前に**呼び、保存する
+    /// こと。オフラインやレート制限で失敗しても次のチェックまで間隔を空けるため。
+    pub fn set_update_check_last_checked(&mut self, timestamp: String) {
+        self.update_check
+            .get_or_insert_with(UpdateCheckConfig::default)
+            .last_checked = Some(timestamp);
     }
 
     /// `canonical_url`（`VirtualPath::to_canonical_url()`）のフォルダー個別ビュー設定を返す（#478）。
@@ -440,6 +468,19 @@ pub struct ThemeConfig {
     pub mode: String, // "system", "light", "dark"
     pub font_family: Option<String>,
     pub font_size: Option<i32>,
+}
+
+/// 起動時の更新チェック設定（#803）。`[update_check]` セクション。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct UpdateCheckConfig {
+    /// チェックを行うか。`None`/未設定は**有効**（既定オン）。`false` で完全に停止し、
+    /// 通信も行わない。
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// 最後にチェックを試みた時刻（RFC 3339）。24 時間の間隔判定に使い、アプリが
+    /// 書き換える。成否ではなく「試みた」時刻なので、オフラインでも更新される。
+    #[serde(default)]
+    pub last_checked: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

@@ -721,3 +721,6 @@ sync-preview-summary = コピー {$copies} 件 / 削除 {$deletes} 件
 sync-preview-skipped-links = {" "}（リンク {$count} 件は対象外）
 sync-preview-unreadable = {" "}／ {$count} 個のフォルダーを読めず未走査
 sync-preview-execute = 実行(&R)
+
+# 更新チェック（#803）
+toast-update-available = 新しいバージョン {$version} があります（クリックで開く）

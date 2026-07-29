@@ -724,3 +724,6 @@ sync-preview-summary = {$copies} to copy / {$deletes} to delete
 sync-preview-skipped-links = {" "}({$count} link(s) skipped)
 sync-preview-unreadable = {" "}/ {$count} folder(s) could not be read and were not scanned
 sync-preview-execute = &Run
+
+# Update check (#803)
+toast-update-available = Update available: {$version} (click to open)

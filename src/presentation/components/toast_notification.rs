@@ -77,6 +77,9 @@ pub struct ToastOptions {
     pub kind: ToastKind,
     /// 表示時間 (ms)。`None` の場合はデフォルト値 (3000ms) を使用。
     pub duration_ms: Option<u32>,
+    /// クリックしたときに既定のハンドラーで開く URI（#803）。`None` ならクリックは
+    /// 「閉じる」だけ。
+    pub click_uri: Option<String>,
 }
 
 impl ToastOptions {
@@ -85,6 +88,7 @@ impl ToastOptions {
             message: message.into(),
             kind: ToastKind::Info,
             duration_ms: None,
+            click_uri: None,
         }
     }
 
@@ -93,6 +97,7 @@ impl ToastOptions {
             message: message.into(),
             kind: ToastKind::Success,
             duration_ms: None,
+            click_uri: None,
         }
     }
 
@@ -101,6 +106,7 @@ impl ToastOptions {
             message: message.into(),
             kind: ToastKind::Warning,
             duration_ms: None,
+            click_uri: None,
         }
     }
 
@@ -109,12 +115,20 @@ impl ToastOptions {
             message: message.into(),
             kind: ToastKind::Error,
             duration_ms: None,
+            click_uri: None,
         }
     }
 
     /// 表示時間を上書きする
     pub fn with_duration(mut self, ms: u32) -> Self {
         self.duration_ms = Some(ms);
+        self
+    }
+
+    /// クリック時に開く URI を設定する（#803 の更新通知でリリースページへ誘導する）。
+    /// 開いた後もトーストは閉じる（クリック＝了解、の既存挙動を保つ）。
+    pub fn with_click_uri(mut self, uri: impl Into<String>) -> Self {
+        self.click_uri = Some(uri.into());
         self
     }
 }
@@ -174,6 +188,7 @@ impl ToastManager {
             message: message_wide,
             kind: options.kind,
             dpi: self.dpi,
+            click_uri: options.click_uri,
         });
 
         let hwnd = unsafe {
@@ -247,6 +262,8 @@ struct ToastState {
     kind: ToastKind,
     /// 描画時に使う DPI
     dpi: u32,
+    /// クリックで開く URI（#803）。`None` ならクリックは閉じるだけ。
+    click_uri: Option<String>,
 }
 
 impl ToastKind {
@@ -308,7 +325,26 @@ unsafe extern "system" fn toast_wnd_proc(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                // クリックで即時閉じる
+                // クリック URI があれば開いてから閉じる（#803）。開く前に閉じると
+                // ShellExecuteW の親ウィンドウが無効になるため、順序は「開く → 閉じる」。
+                //
+                // URI は `ToastState` から**取り出してから**開く。`ShellExecuteW` は内部で
+                // メッセージを処理しうるため、その間に WM_TIMER / 2 度目のクリックが再入して
+                // `DestroyWindow` → `WM_DESTROY` で `ToastState` が解放されうる。借用のまま
+                // 渡すと解放済みメモリを指したままになる。
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ToastState;
+                let click_uri = if state_ptr.is_null() {
+                    None
+                } else {
+                    (*state_ptr).click_uri.clone()
+                };
+                if let Some(uri) = click_uri
+                    && let Err(e) =
+                        crate::infrastructure::external_open::open_uri(&uri, Some(hwnd.0 as isize))
+                {
+                    // 既定ブラウザが開けなくてもトーストは閉じる。ここで通知を重ねない。
+                    log::warn!("failed to open toast click uri {uri}: {e}");
+                }
                 let _ = KillTimer(Some(hwnd), TOAST_TIMER_ID);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
