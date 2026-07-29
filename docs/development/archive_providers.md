@@ -56,6 +56,13 @@ Application
 プロバイダーを選択する（拡張子で decoder を選ぶ tar / gz 系のため）。一時ディレクトリは
 `ArchiveFileSystemFactory::create` の `temp_guards` として生成先の `FileSystem` が保持する。
 
+この読み出しには**サイズ上限がある**（`MAX_NESTED_ARCHIVE_BYTES` = 256 MiB、#1094）。ネストの
+段ごとに独立して効き、超えるものは進入せずエラーになる。読み出しは `open_read()` ではなく
+`open_read_bounded(limit + 1)` で行い、戻り長が上限を超えたら超過と判定する（超えていなければ
+戻り長がそのまま全量なので、読み直しはしない）。`open_read()` を使うと `read_entry()` が
+エントリ全体を `Vec<u8>` へ展開してから返すため、呼び出し側で切り詰めても手遅れになる。
+書き出し側（`spill_to_temp`）でも同じ上限を独立に効かせ、一時ディスクの消費も抑える。
+
 ### 読み取り専用
 
 `ArchiveFileSystem` は読み取り専用である。`as_writable()` および `as_compressible()` は常に `None` を返す。アーカイブ内での書き込みは現時点では未サポート。
@@ -203,8 +210,9 @@ impl ArchiveProvider for XarArchiveProvider {
 }
 ```
 
-**`read_entry_bounded` は必ず実装する（#1091）**。プレビュー・リンクファイル解決・内容検索は
-「先頭 N バイトだけ」を要求するが、`read_entry` は上限を持たず、高圧縮率のエントリで大量の
+**`read_entry_bounded` は必ず実装する（#1091 / #1094）**。プレビュー・リンクファイル解決・
+内容検索は「先頭 N バイトだけ」を、ネストしたアーカイブへの進入は「上限までの全量」を
+この入口から取る。一方 `read_entry` は上限を持たず、高圧縮率のエントリで大量の
 メモリを消費させられる。ヘッダーの申告サイズによる事前ガードは成立しない（zip は申告を見ずに
 読み切り、単体圧縮の列挙サイズは `0` や 2^32 の剰余）ため、**展開量そのもの**を抑える必要がある。
 トレイトの既定実装はエラーを返すだけで `read_entry` へはフォールバックしない（bounded 化を
@@ -217,7 +225,7 @@ impl ArchiveProvider for XarArchiveProvider {
 | --- | --- |
 | エントリの `Read` が取れる（zip / gz 系 / tar / lzh / cab / 単体圧縮） | `read_prefix(reader, limit)` に渡す |
 | エントリを逐次コールバックで受け取る（7z の `for_each_entries`） | 対象の `Read` から `take(limit)` して打ち切る。ソリッドなら先行エントリは `io::sink()` へ捨てて位置を合わせる |
-| 一括でしか読めない（rar / iso） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプし、ISO の `read_file` は申告ぶんだけ読む）。先頭だけを返せないならエラーにしてよい（呼び出し側はフォールバックする） |
+| 一括でしか読めない（rar / iso） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプし、ISO の `read_file` は申告ぶんだけ読む）。先頭だけを返せないなら `AppError::ArchiveEntryTooLarge` を返す（#1094。汎用の `ArchiveError` に混ぜると呼び出し側が「上限超過」を破損等と区別できず、用途ごとの文言へ変換できない） |
 
 **`list_directory` の実装パターン（他プロバイダーと共通）:**
 

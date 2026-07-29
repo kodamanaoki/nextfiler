@@ -43,6 +43,18 @@ pub enum AppError {
     #[error("Archive error: {0}")]
     ArchiveError(String),
 
+    /// 上限付き読み取り（[`ArchiveProvider::read_entry_bounded`]）で、エントリが上限を
+    /// 超えていて先頭だけを取り出せなかった（#1094）。逐次読みできない形式（RAR）で発生する。
+    /// `0` はエントリのアーカイブ内パス。
+    ///
+    /// 「上限超過」であることを型で伝えるためだけの区別で、汎用の
+    /// [`AppError::ArchiveError`] とは分ける。呼び出し側は用途に応じた文言
+    /// （ネストしたアーカイブなら `archive-nested-too-large`）へ変換できる。
+    ///
+    /// [`ArchiveProvider::read_entry_bounded`]: crate::domain::archive_provider::ArchiveProvider::read_entry_bounded
+    #[error("Archive entry exceeds the read limit: {0}")]
+    ArchiveEntryTooLarge(String),
+
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
@@ -127,6 +139,7 @@ impl AppError {
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive",
+            AppError::ArchiveEntryTooLarge(_) => "error-archive-entry-too-large",
             AppError::ConfigError(_) => "error-config",
             AppError::Unknown(_) => "error-unknown",
             AppError::InternalError(_) => "error-internal",
@@ -166,6 +179,7 @@ impl AppError {
             AppError::InvalidFileName(n) => vec![("name", n.clone())],
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],
+            AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone())],
             AppError::ConfigError(m) => vec![("message", m.clone())],
             AppError::Unknown(m) => vec![("message", m.clone())],
             AppError::InternalError(m) => vec![("message", m.clone())],

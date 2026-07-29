@@ -133,7 +133,9 @@ pub trait ArchiveProvider: Send + Sync {
     /// 抑える**この入口を用意している。
     ///
     /// 逐次読みできない形式（RAR）は、エントリが `limit` を超えるとき先頭だけを取り出せない。
-    /// その場合は [`AppError::ArchiveError`] を返してよい（呼び出し側はフォールバックする）。
+    /// その場合は [`AppError::ArchiveEntryTooLarge`] を返すこと（#1094）。汎用の
+    /// [`AppError::ArchiveError`] に混ぜると、呼び出し側が「上限超過」を破損等と区別できず、
+    /// 用途に応じた文言（ネストしたアーカイブなら「大きすぎて開けません」）へ変換できない。
     ///
     /// 既定実装は**エラーを返す**。`read_entry` へフォールバックすると、bounded 化を忘れた
     /// provider が黙って全量展開に戻ってしまうため。新しい provider は必ず上書きすること。

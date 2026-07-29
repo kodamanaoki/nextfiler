@@ -232,10 +232,13 @@ fn read_entry_limited(
                     if let Some(limit) = limit
                         && unpacked_size > limit
                     {
-                        return Err(AppError::ArchiveError(format!(
+                        // 「上限超過」は型で伝える（#1094）。汎用の `ArchiveError` に混ぜると、
+                        // 呼び出し側が超過を破損等と区別できず、用途ごとの文言へ変換できない。
+                        log::debug!(
                             "rar entry {path_str} unpacks to {unpacked_size} bytes, over the {limit} byte limit; \
                              the unrar crate cannot yield only the first bytes"
-                        )));
+                        );
+                        return Err(AppError::ArchiveEntryTooLarge(path_str));
                     }
                     let (data, _) = header
                         .read()
