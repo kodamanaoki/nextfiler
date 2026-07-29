@@ -9,24 +9,29 @@ Win32カスタムウィンドウメッセージを介して行われる。全メ
 ```
 UIスレッド
   └── MainWindow::wnd_proc()
-        ├── ファイル操作要求 ──→ JobManager ワーカースレッド
-        │                              │
-        │        PostMessageW ←────────┘ (完了/進捗)
         │
-        ├── ツリー読み込み要求 ──→ 専用スレッド（per-expand）
-        │                              │
-        │        PostMessageW ←────────┘ (子要素データ)
+        ├─→ JobManager（Exclusive / Concurrent レーン）
+        │     要求: ファイル操作・ディレクトリ列挙(#533)・ツリー展開・ロール解決・
+        │           ソート(#540)・プレビュー(#795)・リンク解決(#1054)
+        │     通知: 完了 / 進捗 / 部分バッチ
         │
-        ├── 認証ログイン要求 ──→ 認証スレッド（二重ネスト）
-        │                              │
-        │        PostMessageW ←────────┘ (成功/失敗)
+        ├─→ 認証スレッド（二重ネスト）
+        │     要求: ログイン
+        │     通知: 成功 / 失敗、キャンセル・タイムアウト時はダイアログ閉
         │
-        └── WM_TIMER ──────────→ トークンリフレッシュスレッド
-                                       │
-                    PostMessageW ←─────┘ (成功/失敗)
+        ├─→ トークンリフレッシュスレッド
+        │     要求: WM_TIMER 発火ごとに spawn
+        │     通知: 成功 / 失敗
+        │
+        ├─→ フォルダー監視スレッド(#536 / #537)
+        │     要求: 表示フォルダー・ツリーノードへの監視装着
+        │     通知: 外部変更の検知
+        │
+        └─← IPC 受信スレッド(#487)
+              通知: 外部アプリ / コマンドライン / 二重起動からの要求（一方向）
 ```
 
-バックグラウンドスレッドから UIスレッドへの通知はすべて `PostMessageW()` で行われる。  
+バックグラウンドスレッドから UIスレッドへの通知はすべて `post_app_message()`（内部は `PostMessageW()`）で行われる。  
 UIスレッドから操作を開始する際も即座に戻り、結果はメッセージで受け取る（非ブロッキング）。
 
 ---
@@ -40,9 +45,12 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 - `LPARAM` は常に `Box::into_raw(Box<AppMessage>)` の生ポインタ、`WPARAM` は未使用（`0`）。
 - 送信は用途で 3 経路：
   - [`post_app_message`] … `PostMessageW`（非同期）。背景スレッド → UI の通知全般。
-  - [`send_app_message`] … `SendMessageW`（同期）。UIスレッド起点で宛先が常に有効な
-    `KeyEvent` / `CloseTab` / `TabSelected` 専用。
-  - [`send_key_event_via`] … `KeyboardStateProvider` 抽象経由でキーイベントを同期送信（テスト可能化）。
+  - [`send_app_message`] … `SendMessageW`（同期）。UIスレッド上の子ウィンドウ → 親ウィンドウの通知専用
+    （宛先が常に有効）。`CloseTab` / `TabSelected`（タブコントロール）・`ShowCommandOverflow`
+    （コマンドバー）・`BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`（パンくず）の
+    5 バリアントが使う。
+  - [`send_key_event_via`] … `KeyboardStateProvider` 抽象経由で `KeyEvent` を同期送信（テスト可能化）。
+    同じく `WM_APP_DISPATCH` の同期配送だが、モックへ差し替えられるよう [`send_app_message`] は経由しない。
 - 受信は `app_messages::handle` が [`from_lparam`] で所有権をちょうど 1 回だけ回収し、
   単一 `match` で分岐する。`match` の網羅性チェックが処理漏れをコンパイルエラー化する。
 
@@ -67,6 +75,8 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `ListDirPartial` | `ListDirPartial` | Post | ディレクトリ列挙の部分バッチ（逐次表示、#533） |
 | `RoleResolved` | `RoleResolvedPayload` | Post | 可視範囲ロール（アイコン等）解決ジョブ完了 |
 | `SortDone` | `SortDoneCompletion` | Post | 非同期ソート完了（#540） |
+| `PreviewReady` | `PreviewReadyPayload` | Post | 選択ファイルのプレビュー生成完了（#795。`target` の世代が現在の選択と一致するときだけ採用） |
+| `ShortcutResolved` | `ShortcutResolvedPayload` | Post | リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062） |
 | `TreeExpandComplete` | `TreeExpansionCompletion` | Post | ツリー子要素の非同期読み込み完了 |
 | `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |
 | `FsChanged` | `{ pane_index }` | Post | ローカルフォルダーの外部変更検知（リストビュー、#536） |
@@ -75,13 +85,17 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `LoginError` | `(ServiceType, AppError)` | Post | クラウドログイン失敗（実エラーを内包し `ErrorPresenter` で表示、#687） |
 | `TokenRefreshed` | `ServiceType` | Post | バックグラウンドトークンリフレッシュ成功（全サービス共通、#687） |
 | `TokenRefreshFailed` | `(ServiceType, AppError)` | Post | バックグラウンドトークンリフレッシュ失敗（全サービス共通、#687） |
-| `KeyEvent` | `{ vkey }` | Send | グローバルキーハンドラーからのキーイベント中継 |
+| `KeyEvent` | `{ vkey }` | Send | キーイベントのメインウィンドウへの中継。`KeyEventFilter` 自身（Alt 束縛、#1037）・グローバルハンドラー・per-control ハンドラー（リスト / ツリー / アドレスバー / フィルター入力 / コマンド入力）が送る |
 | `CloseTab` | `{ pane_index, tab_index }` | Send | タブクローズ要求 |
 | `TabSelected` | `{ pane_index, tab_index }` | Send | タブ選択イベント |
+| `ShowCommandOverflow` | `{ x, y }` | Send | コマンドバーの「…」押下（#677）。メニュー構築は i18n とコマンド可否を握る親側の責務のため、画面座標を添えて親へ依頼する |
+| `BreadcrumbSegmentClicked` | `{ segment_index }` | Send | パンくずのセグメントクリック（#676）。`BreadcrumbBarOperation::segment_target` で移動先を引く |
+| `BreadcrumbEditRequested` | — | Send | パンくずの空白部クリック（#676）。編集モード（COMBOBOX）へ切り替える |
 | `SyncTree` | — | Post | ツリービュー同期・リフレッシュ要求 |
 | `ApplyTheme` | — | Post | テーマ適用処理 |
 | `SettingsChanged` | — | Post | 設定変更の反映通知 |
-| `AuthDialogClosed` | — | Post | 認証ダイアログクローズ通知 |
+| `AuthDialogClosed` | — | Post | 認証ダイアログのキャンセル/タイムアウト通知（成功・失敗時は流れない） |
+| `IpcCommand` | `IpcCommand` | Post | 外部アプリ / コマンドライン / 二重起動からの要求（#487）。IPC 受信スレッドに加え、第 1 インスタンス自身の起動引数も同じ経路で処理する |
 
 > 認証系はサービス種別を `ServiceType` ペイロードで表現し、ログイン成功/失敗・トークン更新成功/失敗の
 > 4 バリアントへ集約している（#687）。受信側はサービス種別で処理を振り分け、タイマー ID・クリア対象 FS・
@@ -115,10 +129,16 @@ sequenceDiagram
         Notifier-->>UI: post_app_message(AppMessage::FileOpProgress(ProgressPayload{JobId, info}))
         UI->>UI: FileOperationController::handle_file_op_progress()<br/>→ JobId でダイアログを振り分け → set_progress()
     end
-    FS->>Notifier: notify_complete(JobId, op_type, result)
-    Notifier-->>UI: post_app_message(AppMessage::FileOpComplete(CompletePayload{JobId, op_type, result}))
+    FS->>Notifier: notify_complete(JobId, op_type, result, transfer_undo)
+    Notifier-->>UI: post_app_message(AppMessage::FileOpComplete(CompletePayload{JobId, op_type, result, transfer_undo}))
     UI->>UI: FileOperationController::handle_file_op_complete()<br/>→ 当該ジョブのダイアログを閉じる<br/>→ 全ペーンをリフレッシュ
 ```
+
+- **注意:** 読み取り系の Concurrent ジョブ（`ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` /
+  `PreviewJob` / `ShortcutResolveJob`）も `run_job` が必ず `notify_complete` を呼ぶため
+  `FileOpComplete` は届くが、`handle_file_op_complete` は `op_type` を見て早期 return する。
+  これらは専用バリアントで結果データを運ぶため、進捗ダイアログにも全ペイン再列挙にも載せない
+  （載せると再列挙 → 読み取り系ジョブ再投入 → 完了 → 再列挙の無限ループになる）。
 
 - **関連ファイル:**
   - ディスパッチ: [`src/presentation/command_handler/file_ops.rs`](../../src/presentation/command_handler/file_ops.rs)
@@ -137,19 +157,25 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant UI as UIスレッド
-    participant T as 読み込みスレッド<br/>（展開ごとに生成）
+    participant JM as JobManager<br/>Concurrent レーン
 
-    UI->>UI: TVN_ITEMEXPANDING 通知受信
-    UI->>T: std::thread::spawn()<br/>fs.list_directory() を実行
-    T->>T: ディレクトリスキャン
-    T-->>UI: post_app_message(AppMessage::TreeExpandComplete(TreeExpansionCompletion))
-    UI->>UI: TreeController が子要素を挿入<br/>→ sync_tree_with_current_path() でリトライ（必要時）
+    UI->>UI: ItemListView の ILVN_EXPAND_NEEDED 通知受信
+    UI->>JM: request_tree_expansion()<br/>TreeExpansionJob を投入（同一ノードの先行ジョブは request_cancel）
+    JM->>JM: fs.list_directory() でディレクトリスキャン
+    JM-->>UI: post_app_message(AppMessage::TreeExpandComplete(TreeExpansionCompletion))
+    UI->>UI: in_flight_expansions の JobId 照合で古い completion を破棄<br/>→ TreeController が子要素を挿入<br/>→ sync_tree_with_current_path() でリトライ（必要時）
 ```
 
 - **関連ファイル:**
+  - `ILVN_EXPAND_NEEDED` の受信: [`src/presentation/windows/treeview_notify_handler.rs`](../../src/presentation/windows/treeview_notify_handler.rs)
   - ディスパッチ・受信: [`src/presentation/windows/window_state/tree_controller.rs`](../../src/presentation/windows/window_state/tree_controller.rs)
+  - ジョブ投入・ジョブ定義: [`src/application/job_manager.rs`](../../src/application/job_manager.rs) / [`src/application/job_manager/jobs.rs`](../../src/application/job_manager/jobs.rs)
+  - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../src/presentation/windows/file_operation_notifier.rs)
 
 - **注意:** ペイロードは `AppMessage` バリアントへ内包され、受信側 `from_lparam` が所有権を回収する。
+- **注意:** `TreeExpansionJob` は同期 I/O 中は止められず、キャンセル後も `OperationCancelled` の
+  completion を送る。受信側は `in_flight_expansions` の `JobId` と一致しない completion を捨てる
+  （捨てないと空 Vec で子要素が消える）。
 
 ---
 
@@ -164,21 +190,26 @@ sequenceDiagram
 
     UI->>OA: std::thread::spawn()<br/>AuthenticationOrchestrator::run_login()
     OA->>DLG: AuthWaitDialog::show()（ブロッキング）
-    OA->>IA: std::thread::spawn()<br/>AuthService::start_login()
+    OA->>IA: show() のコールバック内で std::thread::spawn()<br/>AuthService::start_login()
     IA->>IA: OAuthフロー（ブラウザ起動・コールバック待機）
     IA-->>DLG: PostMessageW(WM_APP_AUTHORIZATION_COMPLETE)  %% 集約対象外の独立メッセージ
     DLG->>DLG: ダイアログを閉じる
-    OA->>OA: thread::join() で結果を受け取る
-    alt 成功
+    alt ダイアログ完了（成功）
+        OA->>OA: thread::join() で結果を受け取る
         OA-->>UI: post_app_message(AppMessage::LoginSuccess(service))
-        UI->>UI: FS初期化・タイマー開始（SetTimer）
-    else 失敗
+        UI->>UI: FS初期化・タイマー開始（SetTimer）<br/>→ LayoutController::restore_active_pane_focus()
+    else ダイアログ完了（失敗）
+        OA->>OA: thread::join() で結果を受け取る
         OA-->>UI: post_app_message(AppMessage::LoginError(service, err))
-        UI->>UI: ErrorPresenter::show_error()
+        UI->>UI: ErrorPresenter::notify()<br/>→ LayoutController::restore_active_pane_focus()
+    else キャンセル / タイムアウト
+        OA-->>UI: post_app_message(AppMessage::AuthDialogClosed)
+        UI->>UI: LayoutController::restore_active_pane_focus()
     end
-    OA-->>UI: post_app_message(AppMessage::AuthDialogClosed)
-    UI->>UI: LayoutController::restore_active_pane_focus()
 ```
+
+- **注意:** `AuthDialogClosed` はキャンセル / タイムアウト時のみ流れる。成功・失敗時のフォーカス復帰は
+  各ログイン成功ハンドラと `on_login_error` が直接行う。
 
 - **関連ファイル:**
   - オーケストレーター: [`src/presentation/command_handler/auth_orchestrator.rs`](../../src/presentation/command_handler/auth_orchestrator.rs)
@@ -200,10 +231,10 @@ sequenceDiagram
     T->>T: トークン有効期限チェック・リフレッシュ
     alt 成功
         T-->>UI: post_app_message(AppMessage::TokenRefreshed(service))
-        UI->>UI: PaneController::update_status_bar()
+        UI->>UI: StatusUiController::update_status_bar()
     else 失敗
         T-->>UI: post_app_message(AppMessage::TokenRefreshFailed(service, err))
-        UI->>UI: handle_token_refresh_failed()<br/>→ KillTimer()<br/>→ FS を無効化（fs = None）
+        UI->>UI: handle_token_refresh_failed()<br/>→ clear_service_fs()（FS ハンドルを None に）<br/>→ KillTimer()<br/>→ StatusUiController::update_status_bar()
     else リフレッシュ不要
         T->>T: （何もしない）
     end
@@ -261,22 +292,33 @@ match app_msg { /* バリアントごとに分岐 */ }
 
 ## キーボードイベントの中継
 
-グローバルキーフックからメインウィンドウへのイベント中継には `SendMessageW`（同期）を使う。  
+キーイベントのメインウィンドウへの中継には `SendMessageW`（同期）を使う。  
 `PostMessageW` と異なり、ハンドラーの処理が完了してから呼び出し元に戻る。
 
+中継の起点は `KeyEventFilter` で、低レベルキーボードフックではなく**メッセージループ内のフィルター**
+（`GetMessageW` → `process_keydown()` → `TranslateMessage` / `DispatchMessageW`）として動く。
+`true` を返したメッセージはディスパッチせず消費する。
+
 ```
-KeyEventFilter（低レベルキーボードフック）
-  └── GlobalKeyHandler::handle()
-        └── send_key_event_via(provider, hwnd, vkey)
-              └── SendMessageW(hwnd, WM_APP_DISPATCH, …, Box<AppMessage::KeyEvent { vkey }>)
-                    └── app_messages::handle() → KeyboardHandler::handle_app_key_event()
+メッセージループ（MainWindow::run）
+  └── KeyEventFilter::process_keydown(&MSG)
+        ├── 自身が処理（Alt 束縛の横取り、#1037）
+        ├── GlobalKeyHandler::handle()
+        └── per-control ハンドラー（ListView / TreeView / AddressBar /
+              FilterInput / CommandInput。determine_active_control で選択）
+                    │
+                    └── send_key_event_via(provider, hwnd, vkey)
+                          └── SendMessageW(hwnd, WM_APP_DISPATCH, …, Box<AppMessage::KeyEvent { vkey }>)
+                                └── app_messages::handle() → KeyboardHandler::handle_app_key_event()
 ```
 
 `send_key_event_via` は `KeyboardStateProvider` 抽象経由で送るため、テスト時はモックの
-`send_message` が送信を記録できる。UIスレッド起点の同期メッセージ（`CloseTab` / `TabSelected`）は
+`send_message` が送信を記録できる。子ウィンドウ起点の同期メッセージ（`CloseTab` / `TabSelected` /
+`ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`）は
 [`send_app_message`] を直接使う。
 
-**参照:** [`src/presentation/keyboard/handlers/global.rs`](../../src/presentation/keyboard/handlers/global.rs)
+**参照:** [`src/presentation/key_event_filter.rs`](../../src/presentation/key_event_filter.rs) /
+[`src/presentation/keyboard/handlers/global.rs`](../../src/presentation/keyboard/handlers/global.rs)
 
 [`AppMessage`]: ../../src/presentation/windows/main_window/app_message.rs
 [`post_app_message`]: ../../src/presentation/windows/main_window/app_message.rs
