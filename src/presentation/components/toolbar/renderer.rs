@@ -116,7 +116,14 @@ unsafe fn draw_button(
     dpi: u32,
 ) {
     unsafe {
-        let radius = COMMAND_BAR_CORNER_RADIUS * dpi as i32 / 96;
+        // ハイコントラストでは角丸を落とし、hover / pressed を塗りではなく 1px 枠で示す（#905）。
+        // アイコンは `apply_theme` の時点で色を焼き込んだ `HICON` なので、面を
+        // `COLOR_HIGHLIGHT` で塗ると前景だけ取り残されてコントラストが崩れる。
+        let radius = if colors.high_contrast {
+            0
+        } else {
+            COMMAND_BAR_CORNER_RADIUS * dpi as i32 / 96
+        };
 
         if button.enabled {
             let backplate = if is_pressed {
@@ -126,7 +133,11 @@ unsafe fn draw_button(
             } else {
                 None
             };
-            if let Some(color) = backplate {
+            if colors.high_contrast {
+                if backplate.is_some() {
+                    frame_backplate(hdc, canvas, layout.rect, radius, colors.hover_stroke);
+                }
+            } else if let Some(color) = backplate {
                 fill_backplate(hdc, canvas, layout.rect, radius, color);
             }
         }
@@ -178,15 +189,23 @@ unsafe fn fill_backplate(
     }
 }
 
-/// 角丸の 1px 枠。GDI+ が使えないときは描かない（枠なしでも操作は成立する）。
+/// 角丸の 1px 枠。GDI+ が使えないときは直角の `FrameRect` へフォールバックする。
+///
+/// ハイコントラスト（#905）では hover / pressed の表現そのものがこの枠なので、GDI+ 不在でも
+/// 描かないわけにいかない（塗りと違って「無くても分かる」装飾ではない）。
 unsafe fn frame_backplate(
-    _hdc: HDC,
+    hdc: HDC,
     canvas: Option<&AaCanvas>,
     rect: RECT,
     radius: i32,
     color: COLORREF,
 ) {
-    if let Some(c) = canvas {
-        c.frame_round_rect(rect, radius, color, 1.0);
+    match canvas {
+        Some(c) => c.frame_round_rect(rect, radius, color, 1.0),
+        None => unsafe {
+            let brush = CreateSolidBrush(color);
+            let _ = windows::Win32::Graphics::Gdi::FrameRect(hdc, &rect, brush);
+            let _ = DeleteObject(brush.into());
+        },
     }
 }

@@ -6,6 +6,13 @@
 //!
 //! アクセント色は WinRT の `UISettings::GetColorValue` から取得する（[`system_accent`]）。
 //! `DwmGetColorizationColor` はアクセントと一致しないため使わない。
+//!
+//! # ハイコントラスト（#905）
+//!
+//! ハイコントラストが有効なときは Fluent の実値も合成もいっさい使わず、
+//! [`ColorTokens::high_contrast`] が [`SystemColors`]（`GetSysColor` の写し）だけからトークンを
+//! 組み立てる。半透明の重ねは「淡い面」を作るための道具なので、コントラストを保証したい
+//! ハイコントラストでは経路ごと通さない。
 
 use windows::Win32::Foundation::COLORREF;
 
@@ -121,6 +128,50 @@ fn query_system_accent() -> windows::core::Result<AccentColors> {
 }
 
 // ============================================================
+// システム色（ハイコントラスト用）
+// ============================================================
+
+/// ハイコントラストのパレット元になるシステム色一式（#905）。
+///
+/// [`ColorTokens::high_contrast`] を `GetSysColor` から切り離して**純関数**に保つための入力。
+/// これによりハイコントラストでない開発機／CI でも、任意の配色を与えて導出規則を検証できる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemColors {
+    /// `COLOR_WINDOW` — ウィンドウ／コンテンツの地。
+    pub window: COLORREF,
+    /// `COLOR_WINDOWTEXT` — 地の上の文字・線。
+    pub window_text: COLORREF,
+    /// `COLOR_HIGHLIGHT` — 選択面。
+    pub highlight: COLORREF,
+    /// `COLOR_HIGHLIGHTTEXT` — 選択面の上の文字。
+    pub highlight_text: COLORREF,
+    /// `COLOR_GRAYTEXT` — 無効な要素の文字。
+    pub gray_text: COLORREF,
+    /// `COLOR_HOTLIGHT` — hover（ホット）の強調。
+    pub hotlight: COLORREF,
+}
+
+impl SystemColors {
+    /// 現在のシステム色を読む。
+    pub fn query() -> Self {
+        use windows::Win32::Graphics::Gdi::{
+            COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
+            COLOR_WINDOWTEXT, GetSysColor,
+        };
+        // SAFETY: `GetSysColor` は有効なシステム色インデックスを取り、失敗しない。
+        let sys = |i| COLORREF(unsafe { GetSysColor(i) });
+        Self {
+            window: sys(COLOR_WINDOW),
+            window_text: sys(COLOR_WINDOWTEXT),
+            highlight: sys(COLOR_HIGHLIGHT),
+            highlight_text: sys(COLOR_HIGHLIGHTTEXT),
+            gray_text: sys(COLOR_GRAYTEXT),
+            hotlight: sys(COLOR_HOTLIGHT),
+        }
+    }
+}
+
+// ============================================================
 // トークン実値（AARRGGBB）
 // ============================================================
 
@@ -188,6 +239,9 @@ const FOCUS_STROKE_DARK: u32 = 0xC3C3C3;
 /// （`Palette` / `TabColors`）はこのトークンの薄い導出ビューにすぎない。
 #[derive(Debug, Clone, Copy)]
 pub struct ColorTokens {
+    /// ハイコントラストのパレットか（#905）。真のとき、描画側は角丸・Mica・hover の淡色
+    /// バックプレートといった装飾を落とす（[`ColorTokens::high_contrast`] 参照）。
+    pub high_contrast: bool,
     /// ウィンドウ最下層の背景。
     pub solid_background_base: COLORREF,
     /// コンテンツレイヤーの背景（リスト本体・選択中タブなど）。
@@ -221,6 +275,12 @@ pub struct ColorTokens {
     /// （既定アクセントで ≈#CCE8FF、アクセント変更に追従）、ダークは無彩色 #505050。
     /// 文字色は [`text_primary`](Self::text_primary) のまま変えない。
     pub selection_fill: COLORREF,
+    /// 選択行（リスト・ツリー共通）の**文字色**。
+    ///
+    /// ライト／ダークでは選択で文字色を変えない（Explorer 実測, #731）ため
+    /// [`text_primary`](Self::text_primary) と同値になる。ハイコントラストでは選択面が
+    /// `COLOR_HIGHLIGHT` になるので、その上で読める `COLOR_HIGHLIGHTTEXT` を入れる。
+    pub selection_text: COLORREF,
     /// 選択行に hover したときのリスト背景（#675）。[`selection_fill`](Self::selection_fill) へ
     /// `SubtleFillColorSecondary` を重ねた色。Explorer は選択と selected+hover を区別しない
     /// （実機実測）ため、WinUI の重ね方に倣った導出値であり実測値ではない。
@@ -236,6 +296,10 @@ pub struct ColorTokens {
     pub list_hover_fill: COLORREF,
     /// キーボードフォーカス行（カレント行）の 1px 実線枠。ライト黒 / ダーク #C3C3C3（Explorer 実測）。
     pub focus_stroke: COLORREF,
+    /// hover を**枠**で示すときの線色（#905）。ハイコントラストでは hover の淡色バックプレートを
+    /// 敷けない（面を塗ると前景色を差し替えられない箇所でコントラストが崩れる）ため、塗りの
+    /// 代わりにこの色の 1px 枠を描く。ハイコントラストでない配色では使わない。
+    pub hover_stroke: COLORREF,
     /// ツリー（ナビゲーション相当）の選択・hover 背景。WinUI NavigationView 準拠の
     /// `SubtleFillColorSecondary` をコンテンツレイヤー上へ合成した控えめなグレー。
     /// Explorer のナビペインも同系の subtle 表現＋アクセントインジケーターのため現行を維持する。
@@ -303,17 +367,26 @@ impl ColorTokens {
             layer_rgb,
         );
 
+        // 選択の文字色とフォーカス枠は下でもう一度使うため先に決める。
+        let text_primary = composite(
+            if is_dark {
+                TEXT_PRIMARY_DARK
+            } else {
+                TEXT_PRIMARY_LIGHT
+            },
+            layer_rgb,
+        );
+        let focus_stroke = to_colorref(if is_dark {
+            FOCUS_STROKE_DARK
+        } else {
+            FOCUS_STROKE_LIGHT
+        });
+
         Self {
+            high_contrast: false,
             solid_background_base: to_colorref(base),
             layer_fill_default: to_colorref(layer_rgb),
-            text_primary: composite(
-                if is_dark {
-                    TEXT_PRIMARY_DARK
-                } else {
-                    TEXT_PRIMARY_LIGHT
-                },
-                layer_rgb,
-            ),
+            text_primary,
             text_secondary: composite(
                 if is_dark {
                     TEXT_SECONDARY_DARK
@@ -378,6 +451,8 @@ impl ColorTokens {
             accent_fill_default: to_colorref(accent_fill_rgb),
             // リスト選択・hover は Explorer 実測（#731）: ライトはアクセント淡色、ダークは無彩色。
             selection_fill: to_colorref(selection_rgb),
+            // ライト／ダークは選択しても文字色を変えない（Explorer 実測, #731）。
+            selection_text: text_primary,
             selection_hover_fill: composite(subtle_secondary, selection_rgb),
             selection_fill_inactive: to_colorref(selection_inactive_rgb),
             selection_hover_fill_inactive: composite(subtle_secondary, selection_inactive_rgb),
@@ -391,11 +466,10 @@ impl ColorTokens {
             } else {
                 accent_wash(accent.accent, LIST_HOVER_WASH_ALPHA)
             }),
-            focus_stroke: to_colorref(if is_dark {
-                FOCUS_STROKE_DARK
-            } else {
-                FOCUS_STROKE_LIGHT
-            }),
+            focus_stroke,
+            // hover は淡色バックプレートで示すので枠線は使わない。ハイコントラストで初めて
+            // 意味を持つトークンなので、ここではフォーカス枠と同値の無害な値を入れておく。
+            hover_stroke: focus_stroke,
             // ツリー選択はコンテンツレイヤーの上に載るため、subtle fill の下地もレイヤー色にする。
             tree_selection_fill: to_colorref(tree_selection_rgb),
             tree_selection_hover_fill: composite(subtle_secondary, tree_selection_rgb),
@@ -405,6 +479,53 @@ impl ColorTokens {
                 tree_selection_inactive_rgb,
             ),
             accent,
+        }
+    }
+
+    /// ハイコントラスト時のトークンを [`SystemColors`] だけから組み立てる（#905）。
+    ///
+    /// 規則はひとつ、**合成をしない**こと。淡色・ベール・アクセント淡色はすべてコントラストを
+    /// 下げる方向の道具なので、ここでは面はシステム色そのまま、線は `COLOR_WINDOWTEXT`、
+    /// 選択は `COLOR_HIGHLIGHT` ＋ `COLOR_HIGHLIGHTTEXT` で固定する。
+    ///
+    /// hover の面は**地と同色**に潰してある。ハイコントラストでは hover を面で示さず
+    /// [`hover_stroke`](Self::hover_stroke) の枠で描くのが本 Issue の方針で、この値を塗りへ使う
+    /// 描画箇所が残っていても「装飾が出ない」側へ倒れるようにするための保険でもある。
+    ///
+    /// 選択はアクティブ／非アクティブペインを区別しない。ハイコントラストの配色は
+    /// 「見える／見えない」の 2 値で組まれていて、淡くした中間色を作れないため。
+    pub fn high_contrast(sys: SystemColors) -> Self {
+        Self {
+            high_contrast: true,
+            solid_background_base: sys.window,
+            layer_fill_default: sys.window,
+            text_primary: sys.window_text,
+            // 補助テキストも弱めない（弱めた瞬間にハイコントラストの意味が消える）。
+            text_secondary: sys.window_text,
+            text_disabled: sys.gray_text,
+            subtle_fill_secondary: sys.window,
+            subtle_fill_tertiary: sys.window,
+            control_stroke_default: sys.window_text,
+            control_stroke_on_layer: sys.window_text,
+            divider_stroke_default: sys.window_text,
+            system_fill_critical: sys.hotlight,
+            accent_fill_default: sys.highlight,
+            selection_fill: sys.highlight,
+            selection_text: sys.highlight_text,
+            selection_hover_fill: sys.highlight,
+            selection_fill_inactive: sys.highlight,
+            selection_hover_fill_inactive: sys.highlight,
+            // 選択面の上に引く枠なので、面ではなく面の文字色から見分けが付く色を採る。
+            selection_stroke: sys.highlight_text,
+            list_hover_fill: sys.window,
+            focus_stroke: sys.window_text,
+            hover_stroke: sys.hotlight,
+            tree_selection_fill: sys.highlight,
+            tree_selection_hover_fill: sys.highlight,
+            tree_selection_fill_inactive: sys.highlight,
+            tree_selection_hover_fill_inactive: sys.highlight,
+            // アクセントはハイコントラストでは参照しない。既定値を置いて型を満たす。
+            accent: AccentColors::DEFAULT,
         }
     }
 }
@@ -574,6 +695,116 @@ mod tests {
             dark.selection_hover_fill,
             composite(SUBTLE_SECONDARY_DARK, LIST_SELECTION_FILL_DARK)
         );
+    }
+
+    // ------------------------------------------------------------
+    // ハイコントラスト（#905）
+    // ------------------------------------------------------------
+
+    /// ハイコントラスト黒に近い合成システム配色。`GetSysColor` に依存せず導出規則だけを見る。
+    fn hc_black() -> SystemColors {
+        SystemColors {
+            window: to_colorref(0x000000),
+            window_text: to_colorref(0xFFFFFF),
+            highlight: to_colorref(0x1AEBFF),
+            highlight_text: to_colorref(0x000000),
+            gray_text: to_colorref(0x3FF23F),
+            hotlight: to_colorref(0xFFFF00),
+        }
+    }
+
+    #[test]
+    fn high_contrast_uses_only_the_given_system_colors() {
+        // 合成（半透明の重ね）を 1 か所でも通すと、システム配色に無い中間色が生まれて
+        // コントラスト保証が崩れる。全トークンが入力のいずれかと一致することを固定する。
+        let sys = hc_black();
+        let t = ColorTokens::high_contrast(sys);
+        let allowed = [
+            sys.window,
+            sys.window_text,
+            sys.highlight,
+            sys.highlight_text,
+            sys.gray_text,
+            sys.hotlight,
+        ];
+        let tokens: [(&str, COLORREF); 22] = [
+            ("solid_background_base", t.solid_background_base),
+            ("layer_fill_default", t.layer_fill_default),
+            ("text_primary", t.text_primary),
+            ("text_secondary", t.text_secondary),
+            ("text_disabled", t.text_disabled),
+            ("subtle_fill_secondary", t.subtle_fill_secondary),
+            ("subtle_fill_tertiary", t.subtle_fill_tertiary),
+            ("control_stroke_default", t.control_stroke_default),
+            ("control_stroke_on_layer", t.control_stroke_on_layer),
+            ("divider_stroke_default", t.divider_stroke_default),
+            ("system_fill_critical", t.system_fill_critical),
+            ("accent_fill_default", t.accent_fill_default),
+            ("selection_fill", t.selection_fill),
+            ("selection_text", t.selection_text),
+            ("selection_hover_fill", t.selection_hover_fill),
+            ("selection_fill_inactive", t.selection_fill_inactive),
+            (
+                "selection_hover_fill_inactive",
+                t.selection_hover_fill_inactive,
+            ),
+            ("selection_stroke", t.selection_stroke),
+            ("list_hover_fill", t.list_hover_fill),
+            ("focus_stroke", t.focus_stroke),
+            ("hover_stroke", t.hover_stroke),
+            ("tree_selection_fill", t.tree_selection_fill),
+        ];
+        for (name, value) in tokens {
+            assert!(
+                allowed.contains(&value),
+                "{name} がシステム色に無い値 {:#08x} になっている（合成を通した疑い）",
+                value.0
+            );
+        }
+    }
+
+    #[test]
+    fn high_contrast_keeps_every_foreground_readable_on_its_own_surface() {
+        // 受け入れ条件の核心。面と、その面の上に載る文字が同色になっていないこと。
+        let t = ColorTokens::high_contrast(hc_black());
+        assert_ne!(t.text_primary, t.layer_fill_default);
+        assert_ne!(t.text_secondary, t.layer_fill_default);
+        assert_ne!(t.text_primary, t.solid_background_base);
+        // 選択面の上は選択用の文字色で描く（地の文字色を流用すると読めない）。
+        assert_ne!(t.selection_text, t.selection_fill);
+        assert_ne!(t.selection_text, t.text_primary);
+        // 線は自分が乗る面から見分けが付くこと。
+        assert_ne!(t.divider_stroke_default, t.layer_fill_default);
+        assert_ne!(t.focus_stroke, t.layer_fill_default);
+        assert_ne!(t.hover_stroke, t.layer_fill_default);
+        assert_ne!(t.selection_stroke, t.selection_fill);
+    }
+
+    #[test]
+    fn high_contrast_flattens_the_hover_backplate_into_the_ground() {
+        // hover は枠で示すため、面は地へ潰しておく（塗ってしまう描画箇所が残っていても
+        // 「装飾が出ない」側へ倒れる）。
+        let t = ColorTokens::high_contrast(hc_black());
+        assert_eq!(t.list_hover_fill, t.layer_fill_default);
+        assert_eq!(t.subtle_fill_secondary, t.solid_background_base);
+        assert_eq!(t.subtle_fill_tertiary, t.solid_background_base);
+    }
+
+    #[test]
+    fn high_contrast_flag_separates_the_two_palettes() {
+        assert!(ColorTokens::high_contrast(hc_black()).high_contrast);
+        for is_dark in [false, true] {
+            assert!(!ColorTokens::new(is_dark, AccentColors::DEFAULT).high_contrast);
+        }
+    }
+
+    #[test]
+    fn non_high_contrast_selection_does_not_recolor_text() {
+        // `selection_text` の追加でライト/ダークの見た目が変わっていないことを固定する。
+        for is_dark in [false, true] {
+            let t = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            assert_eq!(t.selection_text, t.text_primary);
+        }
     }
 
     #[test]

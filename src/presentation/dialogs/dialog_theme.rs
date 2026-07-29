@@ -17,7 +17,19 @@
 //! 受け入れ条件はダークテーマのみを要求しており、19 種のダイアログのレイアウトは白地
 //! （`COLOR_WINDOW`）前提で組まれている。ライトのパレットは現行の描画が使っている
 //! システム色そのものを入れ、共通 wnd_proc もライト時は従来経路へ落とす。
-//! ハイコントラスト（#905）は本パレットへ 3 本目の分岐として載せる想定。
+//!
+//! # ハイコントラスト（#905）
+//!
+//! **3 本目の分岐は要らない。** ライトのパレットは `GetSysColor` の写しそのもので、
+//! ハイコントラストではその戻り値がハイコントラストの配色になるため、ライト経路がそのまま
+//! 正解の配色を返す。`is_dark == false` なら [`on_ctl_color`] も `None` を返して OS の既定描画へ
+//! 落ちるので、システムコントロールも OS のハイコントラストテーマで描かれる。
+//!
+//! 必要なのは 2 点だけ:
+//!
+//! 1. ハイコントラスト中は設定が `Dark` でも暗色経路へ行かせない（[`resolve_is_dark`]）
+//! 2. ハイコントラストの切り替えで [`Surface`] を作り直す（[`publish`]）。`GetSysColor` の値は
+//!    ブラシごとキャッシュへ焼き付いているので、作り直さないと旧配色のまま残る
 //!
 //! # 追随のタイミング
 //!
@@ -185,15 +197,19 @@ impl Drop for Surface {
 struct ThemeCache {
     mode: ThemeMode,
     accent: AccentColors,
+    /// キャッシュを組み立てた時点でハイコントラストだったか（#905）。ライト面は `GetSysColor` を
+    /// 焼き込むため、ハイコントラストの出入りで作り直す必要がある。
+    high_contrast: bool,
     dark: Surface,
     light: Surface,
 }
 
 impl ThemeCache {
-    fn new(mode: ThemeMode, accent: AccentColors) -> Self {
+    fn new(mode: ThemeMode, accent: AccentColors, high_contrast: bool) -> Self {
         Self {
             mode,
             accent,
+            high_contrast,
             dark: Surface::new(true, accent),
             light: Surface::new(false, accent),
         }
@@ -207,7 +223,13 @@ impl ThemeCache {
 static CACHE: Mutex<Option<ThemeCache>> = Mutex::new(None);
 
 /// `ThemeMode` を実効的な明暗へ解決する。`System` はレジストリを読む。
-fn resolve_is_dark(mode: ThemeMode) -> bool {
+///
+/// `high_contrast` が真なら設定に関わらずライト（＝システム色をそのまま使う経路）へ倒す。
+/// 利用者がアクセシビリティのために選んだ配色を、アプリのテーマ設定で上書きしないため（#905）。
+fn resolve_is_dark(mode: ThemeMode, high_contrast: bool) -> bool {
+    if high_contrast {
+        return false;
+    }
     match mode {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
@@ -220,9 +242,12 @@ fn resolve_is_dark(mode: ThemeMode) -> bool {
 /// `LayoutController::apply_theme_all` から呼ぶ。`accent` を受け取るのは、問い合わせのたびに
 /// WinRT の `UISettings` を叩かずにトークンを組み直せるようにするため。
 pub fn publish(mode: ThemeMode, accent: AccentColors) {
+    let high_contrast = crate::presentation::theme::is_high_contrast();
     with_cache_mut(|cache| {
-        if cache.accent != accent {
-            *cache = ThemeCache::new(mode, accent);
+        // ライト面は `GetSysColor` を焼き込んでいるので、ハイコントラストの出入りでも作り直す
+        // （#905）。ここを漏らすと、切り替え後に開いたダイアログが旧配色のブラシで塗られる。
+        if cache.accent != accent || cache.high_contrast != high_contrast {
+            *cache = ThemeCache::new(mode, accent, high_contrast);
         } else {
             cache.mode = mode;
         }
@@ -236,15 +261,20 @@ fn with_cache_mut<R>(f: impl FnOnce(&mut ThemeCache) -> R) -> R {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let cache = guard
-        .get_or_insert_with(|| ThemeCache::new(ThemeMode::System, color_tokens::system_accent()));
+    let cache = guard.get_or_insert_with(|| {
+        ThemeCache::new(
+            ThemeMode::System,
+            color_tokens::system_accent(),
+            crate::presentation::theme::is_high_contrast(),
+        )
+    });
     f(cache)
 }
 
 /// 設定モードから実効モードを解決する。**ダイアログを作る瞬間にだけ**呼ぶこと
 /// （表示中のダイアログはこれを呼ばず、凍結済みの値を使う）。
 fn resolve_current() -> bool {
-    with_cache_mut(|c| resolve_is_dark(c.mode))
+    with_cache_mut(|c| resolve_is_dark(c.mode, c.high_contrast))
 }
 
 /// 指定モードの配色。
@@ -723,13 +753,37 @@ mod tests {
 
     #[test]
     fn explicit_modes_ignore_the_system_setting() {
-        assert!(resolve_is_dark(ThemeMode::Dark));
-        assert!(!resolve_is_dark(ThemeMode::Light));
+        assert!(resolve_is_dark(ThemeMode::Dark, false));
+        assert!(!resolve_is_dark(ThemeMode::Light, false));
     }
 
     #[test]
     fn system_mode_follows_the_registry() {
-        assert_eq!(resolve_is_dark(ThemeMode::System), is_system_dark_mode());
+        assert_eq!(
+            resolve_is_dark(ThemeMode::System, false),
+            is_system_dark_mode()
+        );
+    }
+
+    #[test]
+    fn high_contrast_overrides_every_theme_setting() {
+        // ハイコントラストではライト経路（＝`GetSysColor` そのまま）だけを使う。設定が Dark でも
+        // 暗色パレットへ行かせない（#905）。
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
+            assert!(!resolve_is_dark(mode, true), "{mode:?} でダークへ倒れている");
+        }
+    }
+
+    #[test]
+    fn light_palette_is_the_high_contrast_palette() {
+        // ハイコントラスト対応の土台は「ライト分岐がシステム色の写しであること」。ここが
+        // 固定値へ変わると、ハイコントラストでダイアログだけ白地に戻る（#905）。
+        let p = DialogPalette::build(false, AccentColors::DEFAULT);
+        let sys = |i| COLORREF(unsafe { GetSysColor(i) });
+        assert_eq!(p.window_bg, sys(COLOR_WINDOW));
+        assert_eq!(p.text, sys(COLOR_WINDOWTEXT));
+        assert_eq!(p.field_selection, sys(COLOR_HIGHLIGHT));
+        assert_eq!(p.field_selection_text, sys(COLOR_HIGHLIGHTTEXT));
     }
 
     #[test]

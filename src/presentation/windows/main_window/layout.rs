@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED,
-    WM_GETMINMAXINFO, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
+    GetClientRect, MINMAXINFO, SPI_SETHIGHCONTRAST, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
 };
 
 /// # Safety
@@ -154,8 +154,26 @@ pub unsafe fn handle(
 
             Some(LRESULT(0))
         }
+        // ハイコントラストの切り替えはテーマの入れ替えを伴い、`WM_THEMECHANGED` として届く
+        // （#905）。`WM_SETTINGCHANGE(SPI_SETHIGHCONTRAST)` と二重に来ることもあるが、
+        // `apply_theme_all` は冪等なので重ねて呼んで構わない。
+        WM_THEMECHANGED => {
+            if state_ptr.is_null() {
+                return None;
+            }
+            let state = unsafe { &mut *state_ptr };
+            LayoutController::apply_theme_all(state, hwnd);
+            None
+        }
         WM_SETTINGCHANGE => {
             if state_ptr.is_null() {
+                return None;
+            }
+            // ハイコントラストの切り替えは wparam が `SPI_SETHIGHCONTRAST`（#905）。
+            // lparam の文字列は付かないため、下の "ImmersiveColorSet" 判定では拾えない。
+            if wparam.0 as u32 == SPI_SETHIGHCONTRAST.0 {
+                let state = unsafe { &mut *state_ptr };
+                LayoutController::apply_theme_all(state, hwnd);
                 return None;
             }
             // lparam が "ImmersiveColorSet" を指す場合のみダークモード変更として処理する

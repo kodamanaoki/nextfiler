@@ -450,7 +450,10 @@ fn draw_row_backplates(
     };
     let total_width = state.layouter.total_columns_width();
     let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
-    let radius = scale(BACKPLATE_RADIUS);
+    // ハイコントラストでは角丸を落とす（#905）。丸めは面と地の境界をぼかす装飾で、
+    // コントラストを担保したい配色では邪魔にしかならない。
+    let hc = state.palette.high_contrast;
+    let radius = if hc { 0 } else { scale(BACKPLATE_RADIUS) };
     let inset = scale(BACKPLATE_INSET);
 
     unsafe {
@@ -462,6 +465,7 @@ fn draw_row_backplates(
         // フォールバック（GDI）専用のブラシ。GDI+ が使えるときは参照されない。
         let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
         let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
+        let hover_brush = CreateSolidBrush(state.palette.hover_stroke);
 
         for index in first..last {
             let Some(row_rect) = state.layouter.row_rect(index) else {
@@ -483,14 +487,28 @@ fn draw_row_backplates(
             };
             // hover / selected / selected+hover の 3 状態。選択が hover に優先し、
             // 選択中の hover はさらに一段濃い面で表す。
+            //
+            // ハイコントラストでは未選択行の hover を**塗らない**（#905）。塗ると行テキストが
+            // その面の上へ載るが、デコレータ（#887）が色を上書きしうる以上、面に合わせて
+            // 前景を選び直せる保証が無い。代わりに下で 1px 枠を描く。
             let fill = match (selected, hovered) {
                 (true, true) => Some(sel_hover_bg),
                 (true, false) => Some(sel_bg),
-                (false, true) => Some(hover_bg),
-                (false, false) => None,
+                (false, true) if !hc => Some(hover_bg),
+                _ => None,
             };
             if let Some(color) = fill {
                 fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
+            }
+            if hc && hovered && !selected {
+                frame_backplate(
+                    hdc,
+                    canvas.as_ref(),
+                    bg,
+                    radius,
+                    state.palette.hover_stroke,
+                    hover_brush,
+                );
             }
             if selected {
                 // リストの選択は Explorer 準拠でアクティブ時のみアクセント 1px 枠を重ね、
@@ -534,6 +552,7 @@ fn draw_row_backplates(
 
         let _ = DeleteObject(sel_stroke_brush.into());
         let _ = DeleteObject(focus_brush.into());
+        let _ = DeleteObject(hover_brush.into());
         // ここで `canvas` が drop され、HDC から GDI+ の Graphics が外れる。以降 GDI で描いてよい。
     }
 }
@@ -570,7 +589,16 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             // 行テキスト色: デコレータ（#887）が `text_color` を上書きしていればそれを、
             // 無ければ既定パレットを使う。行内の全列に効く。切り取り中（#872）は背景へ 50% 寄せて
             // グレーアウトする（アイコンの半透明ゴーストと歩調を合わせる）。
-            let base_text = roles.text_color.map(COLORREF).unwrap_or(state.palette.text);
+            //
+            // 選択行は `sel_text` を既定にする。ライト/ダークでは `text` と同値なので見た目は
+            // 変わらず、ハイコントラストでのみ選択面（`COLOR_HIGHLIGHT`）の上で読める色へ
+            // 分かれる（#905）。
+            let default_text = if state.selection.is_selected(index) {
+                state.palette.sel_text
+            } else {
+                state.palette.text
+            };
+            let base_text = roles.text_color.map(COLORREF).unwrap_or(default_text);
             let row_text = if roles.dimmed {
                 dim_toward(base_text, state.palette.bg)
             } else {
@@ -585,12 +613,14 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     // インラインリネーム（#899）と共有する（同じ位置に EDIT を重ねるため）。
                     let geom = name_cell_geometry(state, x, row_y, row_h, spec.width, roles.level);
                     let glyph = geom.glyph;
+                    // チェックのレ点も展開トグルも行の面の上に載るため、行テキストと同じ色で描く
+                    // （ハイコントラストの選択行では地が変わる, #905）。
                     if state.mode == ViewMode::Tree {
                         if roles.expandable {
-                            draw_expander(hdc, glyph, roles.expanded, state.palette);
+                            draw_expander(hdc, glyph, roles.expanded, row_text);
                         }
                     } else {
-                        draw_checkbox(hdc, glyph, state.selection.is_checked(index), state.palette);
+                        draw_checkbox(hdc, glyph, state.selection.is_checked(index), row_text);
                     }
                     let (icon_x, icon_y) = (geom.icon_x, geom.icon_y);
                     // 実 HICON を取り出し DrawIconEx で icon_w×icon_h（ウィンドウ DPI 基準）へ
@@ -722,13 +752,16 @@ fn draw_grid_backplates(
     };
     let hover_bg = state.palette.hover_bg;
     let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
-    let radius = scale(BACKPLATE_RADIUS);
+    // 行と同じ扱い: ハイコントラストは角丸なし・未選択 hover は枠のみ（#905）。
+    let hc = state.palette.high_contrast;
+    let radius = if hc { 0 } else { scale(BACKPLATE_RADIUS) };
     let inset = scale(BACKPLATE_INSET);
 
     unsafe {
         let canvas = AaCanvas::new(hdc);
         let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
         let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
+        let hover_brush = CreateSolidBrush(state.palette.hover_stroke);
 
         for index in first..last {
             let Some(cell) = state.layouter.cell_rect(index) else {
@@ -746,11 +779,21 @@ fn draw_grid_backplates(
             let fill = match (selected, hovered) {
                 (true, true) => Some(sel_hover_bg),
                 (true, false) => Some(sel_bg),
-                (false, true) => Some(hover_bg),
-                (false, false) => None,
+                (false, true) if !hc => Some(hover_bg),
+                _ => None,
             };
             if let Some(color) = fill {
                 fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
+            }
+            if hc && hovered && !selected {
+                frame_backplate(
+                    hdc,
+                    canvas.as_ref(),
+                    bg,
+                    radius,
+                    state.palette.hover_stroke,
+                    hover_brush,
+                );
             }
             // アクティブ選択はアクセント 1px 枠（Explorer 準拠, #731 と同じ合成）。
             if selected && has_focus {
@@ -778,6 +821,7 @@ fn draw_grid_backplates(
 
         let _ = DeleteObject(sel_stroke_brush.into());
         let _ = DeleteObject(focus_brush.into());
+        let _ = DeleteObject(hover_brush.into());
     }
 }
 
@@ -850,8 +894,14 @@ fn draw_grid_cell(
     }
     unsafe {
         // ラベル色: デコレータ（#887）の `text_color` があればそれを、無ければ既定パレット。
+        // 選択セルは行と同じく `sel_text` を既定にする（#905）。
         // 切り取り中（#872）は背景へ 50% 寄せてグレーアウトする。
-        let base_text = roles.text_color.map(COLORREF).unwrap_or(state.palette.text);
+        let default_text = if state.selection.is_selected(index) {
+            state.palette.sel_text
+        } else {
+            state.palette.text
+        };
+        let base_text = roles.text_color.map(COLORREF).unwrap_or(default_text);
         let label_color = if roles.dimmed {
             dim_toward(base_text, state.palette.bg)
         } else {
@@ -1212,7 +1262,7 @@ fn draw_checkbox(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     rect: RECT,
     checked: bool,
-    palette: Palette,
+    color: COLORREF,
 ) {
     if !checked {
         return;
@@ -1221,7 +1271,7 @@ fn draw_checkbox(
         // レ点。左中ほど → 下端 → 右上 の 2 線分。
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
-        let check_pen: HPEN = CreatePen(PS_SOLID, 2, palette.text);
+        let check_pen: HPEN = CreatePen(PS_SOLID, 2, color);
         let old = SelectObject(hdc, HGDIOBJ(check_pen.0));
         let pts = [
             POINT {
@@ -1250,7 +1300,7 @@ fn draw_expander(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     rect: RECT,
     expanded: bool,
-    palette: Palette,
+    color: COLORREF,
 ) {
     unsafe {
         let w = rect.right - rect.left;
@@ -1292,8 +1342,8 @@ fn draw_expander(
                 },
             ]
         };
-        let brush = CreateSolidBrush(palette.text);
-        let pen: HPEN = CreatePen(PS_SOLID, 1, palette.text);
+        let brush = CreateSolidBrush(color);
+        let pen: HPEN = CreatePen(PS_SOLID, 1, color);
         let old_brush = SelectObject(hdc, brush.into());
         let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
         let _ = Polygon(hdc, &pts);
