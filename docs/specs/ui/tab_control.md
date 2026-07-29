@@ -109,6 +109,8 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 選択中またはホバー中のタブは **上辺のみ角丸** で描画します。
 実装: `CreateRoundRectRgn` と `CreateRectRgn` を `RGN_OR` で合成し `FillRgn` で塗りつぶします。
 
+ハイコントラスト（#905）では角丸を落として直角で塗り、ホバーは面ではなく `hover_stroke` の 1px 枠で示します。選択タブだけは面（`COLOR_HIGHLIGHT`）を残します — 地とコンテンツレイヤーが同色になるため、面を作らないとどのタブが選択中か分からなくなるからです。
+
 ### 6.3 下辺区切り線
 
 非選択タブの下辺に `tab_separator_color` で 1px の区切り線を描画します。
@@ -140,19 +142,23 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 ## 7. カラー仕様
 
-`TabColors` 構造体で管理し、`apply_theme` 経由でテーマから設定されます。
+`TabColors` 構造体で管理し、`apply_theme` 経由でテーマから設定されます。実値はハードコードでは
+なく、`TabColors::from_tokens(&ColorTokens)` がカラートークン（#671）から導出します。
 
-| フィールド | ライト | ダーク | 説明 |
-| --- | --- | --- | --- |
-| `tab_selected_bg` | `#FFFFFF` | `#1E1E1E` | 選択中タブの背景色 |
-| `tab_normal_bg` | `#F0F0F0` | `#2D2D2D` | 非選択タブの背景色 |
-| `tab_hover_bg` | `#E4E4E4` | `#3C3C3C` | ホバー中タブの背景色 |
-| `tab_text_color` | `#000000` | `#E0E0E0` | タブテキスト色 |
-| `tab_close_normal_color` | `#767676` | `#9E9E9E` | クローズボタン通常色 |
-| `tab_close_hover_color` | `#1C2BC4` | `#FFFFFF` | クローズボタンホバー色 |
-| `tab_separator_color` | `#C8C8C8` | `#555555` | 下辺区切り線色 |
+| フィールド | 由来するトークン | 説明 |
+| --- | --- | --- |
+| `tab_selected_bg` | `layer_fill_default`（HC: `selection_fill`） | 選択中タブの背景色 |
+| `tab_normal_bg` | `solid_background_base` | 非選択タブの背景色 |
+| `tab_hover_bg` | `subtle_fill_secondary` | ホバー中タブの背景色 |
+| `tab_text_color` | `text_primary` | タブテキスト色 |
+| `tab_selected_text_color` | `text_primary`（HC: `selection_text`） | 選択中タブのテキスト色。HC 以外は `tab_text_color` と同値 |
+| `tab_close_normal_color` | `text_secondary` | クローズボタン通常色 |
+| `tab_close_hover_color` | `system_fill_critical` | クローズボタンホバー色 |
+| `tab_separator_color` | `divider_stroke_default` | 下辺区切り線色 |
+| `hover_stroke` | `hover_stroke` | HC でホバーを示す 1px 枠の色 |
+| `high_contrast` | `high_contrast` | HC 配色か（角丸とホバー塗りを落とす） |
 
-定義場所: `src/presentation/theme.rs`
+定義場所: `src/presentation/theme.rs`（トークンの実値は [テーマ仕様](theme.md)）
 
 ---
 

@@ -88,6 +88,8 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 
 配色 `DriveBarColors` は `theme.rs` でカラートークンから導出（島=`layer_fill_default`、枠=`control_stroke_default`、文字=`text_primary`、シェブロン=`text_secondary`）。ライト/ダーク切替・DPI 変更は `LayoutController::apply_theme_all` → `Toolbar::apply_theme` 経由でこの 1 点に追従します。
 
+ハイコントラスト（#905）では Mica 自体が無効になるため常に不透明経路を通り、島の角丸は 0 になります。hover は面ではなく**枠の色**（`field_border` → `hover_stroke`）で示します。ハイコントラストの面はシステム配色の 2 値しかなく、hover 用の中間色を作れないためです。
+
 ---
 
 ## 7. Win32 メッセージ

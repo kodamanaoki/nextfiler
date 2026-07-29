@@ -1,7 +1,7 @@
 pub mod color_tokens;
 pub mod typography;
 
-pub use color_tokens::{AccentColors, ColorTokens};
+pub use color_tokens::{AccentColors, ColorTokens, SystemColors};
 pub use typography::TextStyle;
 
 use crate::infrastructure::registry::RegKey;
@@ -30,6 +30,13 @@ pub struct TabColors {
     pub tab_close_hover_color: COLORREF,
     /// 非選択タブの下辺区切り線色
     pub tab_separator_color: COLORREF,
+    /// 選択中タブのテキスト色。ハイコントラストでは選択タブの地が `COLOR_HIGHLIGHT` になるため
+    /// 通常タブと文字色が分かれる。ライト/ダークでは [`tab_text_color`](Self::tab_text_color) と同値。
+    pub tab_selected_text_color: COLORREF,
+    /// ハイコントラストで hover を示す 1px 枠の色（#905）。
+    pub hover_stroke: COLORREF,
+    /// ハイコントラスト配色か（角丸と hover 塗りを落とす, #905）。
+    pub high_contrast: bool,
 }
 
 impl Default for TabColors {
@@ -42,13 +49,26 @@ impl TabColors {
     /// カラートークンからタブ配色を導出する。
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
-            tab_selected_bg: tokens.layer_fill_default,
+            // ハイコントラストでは地とレイヤーが同色なので、選択タブは選択面（`COLOR_HIGHLIGHT`）
+            // で塗って通常タブと区別する。ライト/ダークは従来どおりレイヤー色。
+            tab_selected_bg: if tokens.high_contrast {
+                tokens.selection_fill
+            } else {
+                tokens.layer_fill_default
+            },
             tab_normal_bg: tokens.solid_background_base,
             tab_hover_bg: tokens.subtle_fill_secondary,
             tab_text_color: tokens.text_primary,
             tab_close_normal_color: tokens.text_secondary,
             tab_close_hover_color: tokens.system_fill_critical,
             tab_separator_color: tokens.divider_stroke_default,
+            tab_selected_text_color: if tokens.high_contrast {
+                tokens.selection_text
+            } else {
+                tokens.text_primary
+            },
+            hover_stroke: tokens.hover_stroke,
+            high_contrast: tokens.high_contrast,
         }
     }
 }
@@ -76,6 +96,10 @@ pub struct CommandBarColors {
     pub separator: COLORREF,
     /// キーボードフォーカス中のボタンの枠線。
     pub focus_stroke: COLORREF,
+    /// ハイコントラストで hover / pressed を示す 1px 枠の色（#905）。
+    pub hover_stroke: COLORREF,
+    /// ハイコントラスト配色か。真のとき角丸を落とし、hover / pressed を塗りではなく枠で描く。
+    pub high_contrast: bool,
 }
 
 impl Default for CommandBarColors {
@@ -97,6 +121,10 @@ pub struct BreadcrumbColors {
     pub pressed_bg: COLORREF,
     /// セグメント間シェブロンの色（ラベルより一段弱い）
     pub chevron_color: COLORREF,
+    /// ハイコントラストで hover / pressed を示す 1px 枠の色（#905）。
+    pub hover_stroke: COLORREF,
+    /// ハイコントラスト配色か。真のとき角丸を落とし、hover / pressed を塗りではなく枠で描く。
+    pub high_contrast: bool,
 }
 
 impl Default for BreadcrumbColors {
@@ -126,6 +154,10 @@ pub struct DriveBarColors {
     pub chevron_color: COLORREF,
     /// キーボードフォーカス時の枠色。
     pub focus_stroke: COLORREF,
+    /// ハイコントラストで hover を示す 1px 枠の色（#905）。
+    pub hover_stroke: COLORREF,
+    /// ハイコントラスト配色か。真のとき角丸を落とし、hover を塗りではなく枠で描く。
+    pub high_contrast: bool,
 }
 
 impl Default for DriveBarColors {
@@ -146,6 +178,8 @@ impl DriveBarColors {
             text_color: tokens.text_primary,
             chevron_color: tokens.text_secondary,
             focus_stroke: tokens.focus_stroke,
+            hover_stroke: tokens.hover_stroke,
+            high_contrast: tokens.high_contrast,
         }
     }
 }
@@ -161,6 +195,8 @@ impl CommandBarColors {
             icon_disabled: tokens.text_disabled,
             separator: tokens.divider_stroke_default,
             focus_stroke: tokens.focus_stroke,
+            hover_stroke: tokens.hover_stroke,
+            high_contrast: tokens.high_contrast,
         }
     }
 }
@@ -175,6 +211,8 @@ impl BreadcrumbColors {
             hover_bg: tokens.subtle_fill_secondary,
             pressed_bg: tokens.subtle_fill_tertiary,
             chevron_color: tokens.text_secondary,
+            hover_stroke: tokens.hover_stroke,
+            high_contrast: tokens.high_contrast,
         }
     }
 }
@@ -205,6 +243,11 @@ pub struct Theme {
     /// システム設定の変更（ダーク/ライト・アクセント）は `WM_SETTINGCHANGE "ImmersiveColorSet"`
     /// を受けた [`refresh_colors`](Self::refresh_colors) で反映する。
     colors: ColorTokens,
+    /// ハイコントラストが有効か（#905）。[`refresh_colors`](Self::refresh_colors) で読み直す。
+    ///
+    /// 問い合わせのたびに `SPI_GETHIGHCONTRAST` を叩かず保持するのは、
+    /// [`get_current_mode`](Self::get_current_mode) がコントロールごとに呼ばれるため。
+    high_contrast: bool,
 }
 
 impl Theme {
@@ -216,6 +259,7 @@ impl Theme {
                 font_size: c.font_size,
                 dpi: 96, // Default DPI
                 colors: ColorTokens::default(),
+                high_contrast: false,
             }
         } else {
             Self {
@@ -224,6 +268,7 @@ impl Theme {
                 font_size: None,
                 dpi: 96,
                 colors: ColorTokens::default(),
+                high_contrast: false,
             }
         };
         theme.refresh_colors();
@@ -231,9 +276,22 @@ impl Theme {
     }
 
     /// 現在のモードとシステムアクセントからカラートークンを組み立て直す。
+    ///
+    /// ハイコントラストが有効なときは設定モード（ライト/ダーク）に関わらずシステム配色を採る。
+    /// 利用者がアクセシビリティのために選んだ配色を、アプリの好みで上書きしないため。
     pub fn refresh_colors(&mut self) {
+        self.high_contrast = is_high_contrast();
+        if self.high_contrast {
+            self.colors = ColorTokens::high_contrast(SystemColors::query());
+            return;
+        }
         let is_dark = self.get_current_mode() == ThemeMode::Dark;
         self.colors = ColorTokens::new(is_dark, color_tokens::system_accent());
+    }
+
+    /// ハイコントラストが有効か（最後の [`refresh_colors`](Self::refresh_colors) 時点）。
+    pub fn is_high_contrast(&self) -> bool {
+        self.high_contrast
     }
 
     /// 現在の配色トークン。アプリ内の描画色はすべてここから導出する。
@@ -380,8 +438,8 @@ impl Theme {
         extend: bool,
     ) -> bool {
         use windows::Win32::Graphics::Dwm::{
-            DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+            DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         };
         use windows::Win32::UI::Controls::MARGINS;
 
@@ -394,6 +452,32 @@ impl Theme {
                 &dark as *const u32 as *const std::ffi::c_void,
                 std::mem::size_of::<u32>() as u32,
             );
+
+            // ハイコントラストでは Mica を張らない（#905）。壁紙を透かす半透明の地は、
+            // システム配色が保証しようとしているコントラストをそのまま壊す。帯の延長も 0 へ畳み、
+            // 非対応 OS と同じ「不透明な帯」へ落とす。
+            //
+            // `DWMSBT_NONE` を**明示的に**入れるのが要点。属性はウィンドウに残るので、
+            // Mica を張ったまま実行中にハイコントラストへ切り替わった場合、設定し直さないと
+            // 直前の `DWMSBT_MAINWINDOW` が生き続ける。DWM 自身もハイコントラストでは
+            // バックドロップを無効化するが、その暗黙の振る舞いに依存しない。
+            if self.high_contrast {
+                let backdrop = DWMSBT_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &backdrop as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of_val(&backdrop) as u32,
+                );
+                let margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 0,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                return false;
+            }
 
             let backdrop = DWMSBT_MAINWINDOW;
             // Mica の受理可否をそのまま帯延長の可否に使う。DWMWA_SYSTEMBACKDROP_TYPE は
@@ -443,17 +527,40 @@ impl Theme {
         }
     }
 
+    /// 実効テーマモード。`System` はレジストリから解決する。
+    ///
+    /// ハイコントラスト中は**設定に関わらず `Light` を返す**（#905）。この 1 点で、タイトルバーの
+    /// ダーク属性・`SetWindowTheme(DarkMode_*)`・アドレスバー / ステータスバーのダーク化がすべて
+    /// 抑止され、システムコントロールは OS のハイコントラストテーマで描かれる。実際の配色は
+    /// [`colors`](Self::colors) が返すハイコントラストのトークンが担うため、ここが `Light` でも
+    /// 自前描画の面が白くなることはない。
     pub fn get_current_mode(&self) -> ThemeMode {
-        match self.mode {
-            ThemeMode::System => {
-                if is_system_dark_mode() {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                }
-            }
-            m => m,
+        // `System` の解決に要るレジストリ読みは、ハイコントラストで結果が捨てられる場合は
+        // そもそも走らせない。
+        if self.high_contrast {
+            return effective_mode(self.mode, true, false);
         }
+        effective_mode(self.mode, false, is_system_dark_mode())
+    }
+}
+
+/// 設定モード・ハイコントラスト・システムのダーク設定から実効モードを決める（#905）。
+///
+/// `Theme` から切り出した純関数。ハイコントラストの状態は OS 設定なのでテストから作れないが、
+/// 決定規則そのものはここで固定できる。
+fn effective_mode(mode: ThemeMode, high_contrast: bool, system_dark: bool) -> ThemeMode {
+    if high_contrast {
+        return ThemeMode::Light;
+    }
+    match mode {
+        ThemeMode::System => {
+            if system_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        }
+        m => m,
     }
 }
 
@@ -469,4 +576,102 @@ pub fn is_system_dark_mode() -> bool {
     )
     .and_then(|k| k.read_dword("AppsUseLightTheme"))
     .is_some_and(|v| v == 0)
+}
+
+/// ハイコントラストが有効かを判定する（#905）。
+///
+/// `HCF_AVAILABLE`（＝切り替え可能）ではなく `HCF_HIGHCONTRASTON`（＝現に有効）だけを見る。
+/// 問い合わせに失敗した場合は**無効扱い**に落とす。ハイコントラストでない機で誤って
+/// システム配色へ倒れる方が、ハイコントラストの機で Fluent のまま残るより影響が広いため。
+pub fn is_high_contrast() -> bool {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `SPI_GETHIGHCONTRAST` は `cbSize` を埋めた `HIGHCONTRASTW` への書き込みを行う。
+    //         バッファはこのスタック上の値で、サイズも構造体そのものと一致する。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            windows::Win32::UI::WindowsAndMessaging::SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some(&mut hc as *mut _ as *mut std::ffi::c_void),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_mode_resolves_from_the_os_setting() {
+        assert_eq!(
+            effective_mode(ThemeMode::System, false, true),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            effective_mode(ThemeMode::System, false, false),
+            ThemeMode::Light
+        );
+    }
+
+    #[test]
+    fn explicit_modes_ignore_the_os_setting() {
+        for system_dark in [false, true] {
+            assert_eq!(
+                effective_mode(ThemeMode::Dark, false, system_dark),
+                ThemeMode::Dark
+            );
+            assert_eq!(
+                effective_mode(ThemeMode::Light, false, system_dark),
+                ThemeMode::Light
+            );
+        }
+    }
+
+    #[test]
+    fn high_contrast_forces_light_regardless_of_setting_or_os() {
+        // 実効モードが `Light` に落ちることが、タイトルバーのダーク属性・
+        // `SetWindowTheme(DarkMode_*)`・アドレスバー/ステータスバーのダーク化を一括で
+        // 抑止する仕組みそのもの（#905）。設定が Dark でも、OS がダークでも崩さない。
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            for system_dark in [false, true] {
+                assert_eq!(
+                    effective_mode(mode, true, system_dark),
+                    ThemeMode::Light,
+                    "mode={mode:?} system_dark={system_dark} でライトへ落ちていない"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_tab_colors_separate_the_selected_tab_from_the_rest() {
+        // ハイコントラストでは地とコンテンツレイヤーが同色なので、選択タブを面で区別できないと
+        // どのタブが選択中か分からなくなる（#905）。文字色も面に合わせて分かれること。
+        let sys = SystemColors {
+            window: COLORREF(0x00_00_00_00),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        };
+        let hc = TabColors::from_tokens(&ColorTokens::high_contrast(sys));
+        assert_ne!(hc.tab_selected_bg, hc.tab_normal_bg);
+        assert_ne!(hc.tab_selected_text_color, hc.tab_selected_bg);
+        assert!(hc.high_contrast);
+
+        // ライト/ダークでは選択タブの文字色は通常タブと同じ（見た目を変えない）。
+        for is_dark in [false, true] {
+            let t = TabColors::from_tokens(&ColorTokens::new(is_dark, AccentColors::DEFAULT));
+            assert_eq!(t.tab_selected_text_color, t.tab_text_color);
+            assert!(!t.high_contrast);
+        }
+    }
 }

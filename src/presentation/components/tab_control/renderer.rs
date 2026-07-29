@@ -91,7 +91,18 @@ pub(crate) unsafe fn draw_tab(
         };
         let bg_brush = CreateSolidBrush(bg_color);
 
-        if is_selected || is_hovered {
+        // ハイコントラスト（#905）では上辺の角丸を落とし、hover は面ではなく 1px 枠で示す。
+        // 選択タブだけは面（`COLOR_HIGHLIGHT`）で塗る — 地とレイヤーが同色なので、面を作らないと
+        // どのタブが選択中か分からなくなる。文字と×は `tab_selected_text_color` へ切り替える。
+        if colors.high_contrast {
+            let _ = FillRect(hdc, &layout.tab_rect, bg_brush);
+            if is_hovered && !is_selected {
+                let hover_brush = CreateSolidBrush(colors.hover_stroke);
+                let _ =
+                    windows::Win32::Graphics::Gdi::FrameRect(hdc, &layout.tab_rect, hover_brush);
+                let _ = DeleteObject(hover_brush.into());
+            }
+        } else if is_selected || is_hovered {
             // 上辺のみ角丸: 角丸リージョン + 下部矩形を OR 合成
             let radius = TAB_CORNER_RADIUS * dpi as i32 / 96;
             let diameter = radius * 2;
@@ -149,7 +160,13 @@ pub(crate) unsafe fn draw_tab(
             SelectObject(hdc, font.into());
         }
         let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, colors.tab_text_color);
+        // 選択タブは自分の地に合う文字色で描く。ライト/ダークでは通常タブと同値（#905）。
+        let text_color = if is_selected {
+            colors.tab_selected_text_color
+        } else {
+            colors.tab_text_color
+        };
+        let _ = SetTextColor(hdc, text_color);
         let mut text_rect = layout.text_rect;
         let _ = crate::presentation::text_draw::draw_text(
             hdc,
@@ -158,9 +175,12 @@ pub(crate) unsafe fn draw_tab(
             DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        // ×ボタン描画
+        // ×ボタン描画。選択タブの上では文字と同じ色に揃える（ハイコントラストで選択面へ沈むのを
+        // 防ぐ。ライト/ダークでは補助色のままにして従来の見た目を保つ, #905）。
         let close_color = if is_close_hovered {
             colors.tab_close_hover_color
+        } else if is_selected && colors.high_contrast {
+            colors.tab_selected_text_color
         } else {
             colors.tab_close_normal_color
         };

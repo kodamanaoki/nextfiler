@@ -20,10 +20,17 @@ impl LayoutController {
         {
             use crate::presentation::dark_mode::{self, app_mode};
             use crate::presentation::theme::ThemeMode;
-            let preferred = match state.ui.theme_state.theme.mode {
-                ThemeMode::Dark => app_mode::FORCE_DARK,
-                ThemeMode::Light => app_mode::FORCE_LIGHT,
-                ThemeMode::System => app_mode::ALLOW_DARK,
+            // ハイコントラスト中はメニューも OS のハイコントラストテーマに任せる（#905）。
+            // 設定が Dark でも `FORCE_DARK` を入れると、uxtheme が暗色メニューを描いて
+            // システム配色から外れる。
+            let preferred = if state.ui.theme_state.theme.is_high_contrast() {
+                app_mode::FORCE_LIGHT
+            } else {
+                match state.ui.theme_state.theme.mode {
+                    ThemeMode::Dark => app_mode::FORCE_DARK,
+                    ThemeMode::Light => app_mode::FORCE_LIGHT,
+                    ThemeMode::System => app_mode::ALLOW_DARK,
+                }
             };
             dark_mode::set_preferred_app_mode(preferred);
             dark_mode::flush_menu_themes();

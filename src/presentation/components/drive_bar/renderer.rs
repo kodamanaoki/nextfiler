@@ -86,23 +86,36 @@ unsafe fn paint_into(
         let canvas = AaCanvas::new(hdc);
 
         // 島（フィールド）本体。グラス上でもアルファ 255 で載るよう GDI+ の角丸塗りを使う。
-        let field_bg = if state.hovered.get() {
+        //
+        // ハイコントラスト（#905）では角丸を落とし、hover を面ではなく**枠の色**で示す。
+        // 面はシステム配色の 2 値（地か選択か）しか無く、hover 用の中間色を作れないため。
+        let hc = colors.high_contrast;
+        let radius = if hc { 0 } else { layout.radius };
+        let field_bg = if state.hovered.get() && !hc {
             colors.field_hover_bg
         } else {
             colors.field_bg
         };
+        let border = if hc && state.hovered.get() {
+            colors.hover_stroke
+        } else {
+            colors.field_border
+        };
         match canvas.as_ref() {
             Some(c) => {
-                c.fill_round_rect(layout.field, layout.radius, field_bg);
-                c.frame_round_rect(layout.field, layout.radius, colors.field_border, 1.0);
+                c.fill_round_rect(layout.field, radius, field_bg);
+                c.frame_round_rect(layout.field, radius, border, 1.0);
                 if state.focused.get() {
-                    c.frame_round_rect(layout.field, layout.radius, colors.focus_stroke, 1.0);
+                    c.frame_round_rect(layout.field, radius, colors.focus_stroke, 1.0);
                 }
             }
             None => {
                 let brush = CreateSolidBrush(field_bg);
                 let _ = FillRect(hdc, &layout.field, brush);
                 let _ = DeleteObject(brush.into());
+                let border_brush = CreateSolidBrush(border);
+                let _ = windows::Win32::Graphics::Gdi::FrameRect(hdc, &layout.field, border_brush);
+                let _ = DeleteObject(border_brush.into());
             }
         }
 

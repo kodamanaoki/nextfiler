@@ -156,6 +156,8 @@ WinUI の `AppBarButton` に倣い、通常時はボタンの枠も塗りも描�
 
 無効なボタンは hover / pressed のバックプレートを敷きません（触れないことを見た目で示す）。キーボードフォーカスの枠だけは hover / pressed や有効・無効に関わらず描きます（フォーカスがどこにあるか分からなくなるのを防ぐ）。
 
+ハイコントラスト（#905）では角丸を 0 にし、hover / pressed を**塗らずに `hover_stroke` の 1px 枠**で示します。アイコンは `apply_theme` の時点で色を焼き込んだ `HICON` なので、面を `COLOR_HIGHLIGHT` で塗るとグリフだけ取り残されてコントラストが崩れるためです。この枠は hover 表現そのものなので、GDI+ が使えない場合も `FrameRect` で必ず描きます（塗りと違って「無くても分かる」装飾ではない）。
+
 配色 `CommandBarColors` は `theme.rs` でカラートークンから導出します（`bar_bg` / `button_hover_bg` / `button_pressed_bg` / `icon` / `icon_disabled` / `separator` / `focus_stroke`）。
 
 ---

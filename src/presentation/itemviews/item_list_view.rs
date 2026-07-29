@@ -403,6 +403,9 @@ struct Palette {
     /// リスト選択行のハイライト背景（フォーカスあり）。Explorer 実測のアクセント淡色（ライト）/
     /// 無彩色グレー（ダーク）で、選択してもテキスト色は [`Palette::text`] のまま変えない（#731）。
     sel_bg: COLORREF,
+    /// 選択行のテキスト色。ライト/ダークでは [`Palette::text`] と同値（＝選択で色を変えない）。
+    /// ハイコントラストでのみ `COLOR_HIGHLIGHTTEXT` へ分かれる（#905）。
+    sel_text: COLORREF,
     /// リスト選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。無彩色グレー。
     sel_bg_inactive: COLORREF,
     /// 非アクティブペインの選択行に hover したときの背景（#675）。
@@ -428,6 +431,11 @@ struct Palette {
     /// ビュー内プレースホルダー（#897）のグリフ・本文色。行が無いときの説明文なので、
     /// 実データの行テキストより一段弱い副次色を使う。
     placeholder_text: COLORREF,
+    /// ハイコントラストで hover を示す 1px 枠の色（#905）。
+    hover_stroke: COLORREF,
+    /// ハイコントラスト配色か（#905）。真のとき、バックプレートの角丸を落とし、未選択行の
+    /// hover は塗らずに [`Palette::hover_stroke`] の枠で示す。
+    high_contrast: bool,
 }
 
 impl Palette {
@@ -440,6 +448,7 @@ impl Palette {
             header_text: tokens.text_primary,
             grid: tokens.divider_stroke_default,
             sel_bg: tokens.selection_fill,
+            sel_text: tokens.selection_text,
             sel_bg_inactive: tokens.selection_fill_inactive,
             sel_hover_bg_inactive: tokens.selection_hover_fill_inactive,
             sel_stroke: tokens.selection_stroke,
@@ -452,6 +461,8 @@ impl Palette {
             focus_stroke: tokens.focus_stroke,
             accent: tokens.accent_fill_default,
             placeholder_text: tokens.text_secondary,
+            hover_stroke: tokens.hover_stroke,
+            high_contrast: tokens.high_contrast,
         }
     }
 }

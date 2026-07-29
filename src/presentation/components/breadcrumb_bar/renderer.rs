@@ -151,19 +151,43 @@ unsafe fn draw_segment(
         // hover / 押下のバックプレート。角丸はリスト/ツリーの選択（#675）と揃えて 2px。
         // グラス上でもアルファ 255 で載るよう、GDI の FillRgn ではなく GDI+ の角丸塗りを使う
         // （GDI+ が使えないフォールバック時のみ GDI 矩形へ落ちる）。
+        //
+        // ハイコントラスト（#905）では角丸を落とし、塗りの代わりに `hover_stroke` の 1px 枠で
+        // 示す。ラベルは地の文字色のまま読めるので、面を作らないほうが確実。
         if is_hovered || is_pressed {
             let bg = if is_pressed {
                 colors.pressed_bg
             } else {
                 colors.hover_bg
             };
-            let radius = BREADCRUMB_CORNER_RADIUS * state.dpi as i32 / 96;
-            match canvas {
-                Some(c) => c.fill_round_rect(layout.segment_rect, radius, bg),
-                None => {
-                    let brush = CreateSolidBrush(bg);
-                    let _ = FillRect(hdc, &layout.segment_rect, brush);
-                    let _ = DeleteObject(brush.into());
+            let radius = if colors.high_contrast {
+                0
+            } else {
+                BREADCRUMB_CORNER_RADIUS * state.dpi as i32 / 96
+            };
+            if colors.high_contrast {
+                match canvas {
+                    Some(c) => {
+                        c.frame_round_rect(layout.segment_rect, radius, colors.hover_stroke, 1.0)
+                    }
+                    None => {
+                        let brush = CreateSolidBrush(colors.hover_stroke);
+                        let _ = windows::Win32::Graphics::Gdi::FrameRect(
+                            hdc,
+                            &layout.segment_rect,
+                            brush,
+                        );
+                        let _ = DeleteObject(brush.into());
+                    }
+                }
+            } else {
+                match canvas {
+                    Some(c) => c.fill_round_rect(layout.segment_rect, radius, bg),
+                    None => {
+                        let brush = CreateSolidBrush(bg);
+                        let _ = FillRect(hdc, &layout.segment_rect, brush);
+                        let _ = DeleteObject(brush.into());
+                    }
                 }
             }
         }
