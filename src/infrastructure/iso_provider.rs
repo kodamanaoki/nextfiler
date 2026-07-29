@@ -308,43 +308,104 @@ impl ArchiveProvider for IsoArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let path_str = entry_path.to_string_lossy().replace('\\', "/");
-        let path_str = path_str.trim_matches('/').to_string();
-
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let image = IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
-
-        let components = path_components(&path_str);
-        let (parent_path, target_name) = if components.len() == 1 {
-            ("".to_string(), components[0].to_string())
-        } else {
-            let idx = path_str.rfind('/').unwrap();
-            (
-                path_str[..idx].to_string(),
-                components[components.len() - 1].to_string(),
-            )
-        };
-
-        let dir = open_dir_at(&image, &parent_path)
-            .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))?;
-
-        for item in dir.entries() {
-            let Ok(item) = item else { continue };
-            if item.is_special() || item.is_directory() {
-                continue;
-            }
-            let name = entry_display_name(&item);
-            if name.eq_ignore_ascii_case(&target_name) {
-                return image
-                    .read_file(&item)
-                    .map_err(|e| AppError::ArchiveError(e.to_string()));
-            }
-        }
-
-        Err(AppError::ArchiveError(format!(
-            "Entry not found: {path_str}"
-        )))
+        read_entry_limited(archive_path, entry_path, None)
     }
+
+    /// ISO は非圧縮なので展開比による増幅は無いが、`read_file()` はディレクトリレコードの
+    /// 申告サイズぶんのバッファを**読む前に確保する**（`vec![0u8; total_size()]`）。嘘の
+    /// `data_len` で巨大な確保を起こせるため、`limit` を超える分は確保も読み取りもしない
+    /// （#1091）。extent を辿って必要なぶんだけ範囲読みする。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, Some(limit))
+    }
+}
+
+/// エントリ内容を読む。`limit` が `Some` なら先頭 `limit` バイトまで。
+fn read_entry_limited(
+    archive_path: &Path,
+    entry_path: &Path,
+    limit: Option<u64>,
+) -> Result<Vec<u8>, AppError> {
+    let path_str = entry_path.to_string_lossy().replace('\\', "/");
+    let path_str = path_str.trim_matches('/').to_string();
+
+    let file = File::open(archive_path).map_err(AppError::Io)?;
+    let image = IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+    let components = path_components(&path_str);
+    let (parent_path, target_name) = if components.len() == 1 {
+        ("".to_string(), components[0].to_string())
+    } else {
+        let idx = path_str.rfind('/').unwrap();
+        (
+            path_str[..idx].to_string(),
+            components[components.len() - 1].to_string(),
+        )
+    };
+
+    let dir = open_dir_at(&image, &parent_path)
+        .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))?;
+
+    for item in dir.entries() {
+        let Ok(item) = item else { continue };
+        if item.is_special() || item.is_directory() {
+            continue;
+        }
+        let name = entry_display_name(&item);
+        if name.eq_ignore_ascii_case(&target_name) {
+            return match limit {
+                None => image
+                    .read_file(&item)
+                    .map_err(|e| AppError::ArchiveError(e.to_string())),
+                Some(limit) => read_entry_prefix(&image, &item, limit),
+            };
+        }
+    }
+
+    Err(AppError::ArchiveError(format!(
+        "Entry not found: {path_str}"
+    )))
+}
+
+/// ISO 9660 の論理セクタ長（バイト）。`hadris_iso` がファイルデータの位置計算に使う値と同じ。
+const ISO_SECTOR_SIZE: u64 = 2048;
+
+/// エントリの先頭 `limit` バイトまでを extent を辿って読む。
+///
+/// 確保するのは `min(申告サイズ, limit)` ぶんだけなので、`data_len` が嘘でも過大な確保に
+/// ならない（多重 extent のファイルにも対応する）。
+fn read_entry_prefix(
+    image: &IsoImage<File>,
+    entry: &DirEntry,
+    limit: u64,
+) -> Result<Vec<u8>, AppError> {
+    let wanted = entry.total_size().min(limit);
+    let wanted = usize::try_from(wanted)
+        .map_err(|_| AppError::ArchiveError("iso entry prefix does not fit in memory".into()))?;
+
+    let mut buffer = vec![0u8; wanted];
+    let mut offset = 0usize;
+    for extent in entry.extents() {
+        if offset >= buffer.len() {
+            break;
+        }
+        let take = (extent.length as usize).min(buffer.len() - offset);
+        image
+            .read_bytes_at(
+                extent.sector.0 as u64 * ISO_SECTOR_SIZE,
+                &mut buffer[offset..offset + take],
+            )
+            .map_err(AppError::Io)?;
+        offset += take;
+    }
+    // 申告より実 extent が短ければ読めた分だけ返す。
+    buffer.truncate(offset);
+    Ok(buffer)
 }
 
 #[cfg(test)]
@@ -417,6 +478,37 @@ mod tests {
             assert!(provider.exists(&iso_path, Path::new(&entry.path)));
         }
         assert!(!provider.exists(&iso_path, Path::new("NONEXISTENT_XYZ.TXT")));
+    }
+
+    /// 上限を超えるエントリは先頭 `limit` バイトだけ返す（#1091）。
+    ///
+    /// `read_file()` は申告サイズぶんのバッファを読む前に確保するため、bounded 経路は
+    /// extent を辿って必要なぶんだけ読む。全量読みの先頭と一致することを確認する。
+    #[test]
+    fn bounded_read_returns_only_the_prefix() {
+        let iso_path = fixture_path();
+        let provider = IsoArchiveProvider;
+        let entries = provider.list_entries(&iso_path).unwrap();
+        let file_entry = entries
+            .iter()
+            .find(|e| !e.is_dir && e.size > 4)
+            .expect("fixture should contain a file entry");
+
+        let whole = provider
+            .read_entry(&iso_path, Path::new(&file_entry.path))
+            .expect("read_entry");
+        let prefix = provider
+            .read_entry_bounded(&iso_path, Path::new(&file_entry.path), 4)
+            .expect("read_entry_bounded");
+
+        assert_eq!(prefix.len(), 4);
+        assert_eq!(prefix, whole[..4]);
+
+        // 上限がエントリ全体より大きければ切り詰めない。
+        let all = provider
+            .read_entry_bounded(&iso_path, Path::new(&file_entry.path), 1 << 20)
+            .expect("read_entry_bounded");
+        assert_eq!(all, whole);
     }
 
     #[cfg(feature = "file-viewer")]

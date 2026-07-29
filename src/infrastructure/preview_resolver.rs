@@ -194,15 +194,21 @@ fn meta(request: &PreviewRequest, reason: MetaReason) -> PreviewResult {
     PreviewResult::Meta(meta_of(request, reason))
 }
 
-/// `request.fs.open_read` で先頭最大 `limit` バイトを読む。戻り値の 2 要素目は「上限を超えて
-/// まだデータがあったか」（`limit + 1` バイト目が読めたか）。クラウド/アーカイブでも `open_read` の
-/// ストリームを途中で drop することで以降のダウンロードを中断できる。
+/// `request.fs.open_read_bounded` で先頭最大 `limit` バイトを読む。戻り値の 2 要素目は「上限を
+/// 超えてまだデータがあったか」（`limit + 1` バイト目が読めたか）。
+///
+/// 上限は**読み側の `take()` ではなく FS 側の入口**に渡す（#1091）。クラウド/接続型では
+/// `open_read()` のストリームを途中で drop すれば転送は止まるが、アーカイブの `open_read()` は
+/// エントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すため、戻ってきた時点で手遅れになる。
+/// `request.size`（`get_item()` 由来）による事前ガードも、申告サイズが実際より小さい場合
+/// （zip の嘘ヘッダー・`.gz` の ISIZE の剰余）には効かない。
 fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool), AppError> {
-    let reader = request.fs.open_read(&request.path)?;
     // limit + 1 まで読み、超過を検出する。
-    let mut limited = reader.take(limit as u64 + 1);
+    let mut reader = request
+        .fs
+        .open_read_bounded(&request.path, limit as u64 + 1)?;
     let mut buf = Vec::new();
-    limited.read_to_end(&mut buf).map_err(AppError::Io)?;
+    reader.read_to_end(&mut buf).map_err(AppError::Io)?;
     let more = buf.len() > limit;
     if more {
         buf.truncate(limit);
@@ -457,6 +463,50 @@ mod tests {
             }
             other => panic!("expected Text, got {other:?}"),
         }
+    }
+
+    /// 読み取りは **`open_read_bounded()` に上限を渡して**行う（#1091）。
+    ///
+    /// `open_read()` してから読み側で `take()` する形では、アーカイブがエントリ全体を展開して
+    /// から `Cursor` を返すため手遅れになる（`request.size` による事前ガードも、申告サイズが
+    /// 実際より小さい入力には効かない）。バイト数の比較では両者を区別できないので、呼び出し
+    /// そのものを固定する。
+    #[test]
+    fn text_preview_reads_through_bounded_entry_point() {
+        let resolver = NativePreviewResolver::new();
+        let mock = Arc::new(MockFileSystem::new(vec!["/x/big.txt"]));
+        mock.set_read_data(
+            PathBuf::from("/x/big.txt"),
+            vec![b'a'; TEXT_PREVIEW_LIMIT_BYTES + 100],
+        );
+        let req = PreviewRequest {
+            fs: mock.clone(),
+            path: PathBuf::from("/x/big.txt"),
+            display_name: "big.txt".to_string(),
+            file_type: FileType::File,
+            size: (TEXT_PREVIEW_LIMIT_BYTES + 100) as u64,
+            is_virtual: false,
+        };
+
+        resolver.resolve(&req).unwrap();
+
+        use crate::tests::mocks::file_system_mock::CallLog;
+        assert!(
+            mock.get_calls().iter().any(|c| matches!(
+                c,
+                CallLog::OpenReadBounded(_, limit) if *limit == TEXT_PREVIEW_LIMIT_BYTES as u64 + 1
+            )),
+            "上限 + 1 を FS 側の入口へ渡すべき: {:?}",
+            mock.get_calls()
+        );
+        assert!(
+            !mock
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::OpenRead(_))),
+            "上限なしの open_read() を使ってはならない: {:?}",
+            mock.get_calls()
+        );
     }
 
     #[test]

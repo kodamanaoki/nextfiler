@@ -183,38 +183,75 @@ impl ArchiveProvider for RarArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let path_str = normalize_path(&entry_path.to_string_lossy());
+        read_entry_limited(archive_path, entry_path, None)
+    }
 
-        let mut cursor = Archive::new(archive_path)
-            .open_for_processing()
+    /// **先頭だけの取り出しには対応できない**（#1091）。unrar は展開結果を `Vec<u8>` で一括に
+    /// しか返さず、データコールバックから途中中断する手段も公開していない。
+    ///
+    /// 代わりにヘッダー申告の展開サイズで事前に打ち切る。RAR ではこれが健全な上限になる:
+    /// libunrar は `Unpack::UnpWriteData` で申告サイズ（`DestUnpSize`）を超える出力を
+    /// クランプするため（`unrar_sys` 同梱の `vendor/unrar/unpack50.cpp`）、**実際に吐かれる
+    /// バイト数が申告値を上回ることはない**。zip のように「申告が嘘でも読み切る」形とは違う。
+    ///
+    /// 上限を超えるエントリはエラーになる（呼び出し側はフォールバックする）。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, Some(limit))
+    }
+}
+
+/// エントリ内容を読む。`limit` が `Some` なら、申告展開サイズが上限を超えるエントリは
+/// 読まずにエラーにする。
+fn read_entry_limited(
+    archive_path: &Path,
+    entry_path: &Path,
+    limit: Option<u64>,
+) -> Result<Vec<u8>, AppError> {
+    let path_str = normalize_path(&entry_path.to_string_lossy());
+
+    let mut cursor = Archive::new(archive_path)
+        .open_for_processing()
+        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+    loop {
+        let header = cursor
+            .read_header()
             .map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
-        loop {
-            let header = cursor
-                .read_header()
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-
-            match header {
-                None => break,
-                Some(header) => {
-                    let name = normalize_path(&header.entry().filename.to_string_lossy());
-                    if name == path_str {
-                        let (data, _) = header
-                            .read()
-                            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-                        return Ok(data);
+        match header {
+            None => break,
+            Some(header) => {
+                let name = normalize_path(&header.entry().filename.to_string_lossy());
+                if name == path_str {
+                    let unpacked_size = header.entry().unpacked_size;
+                    if let Some(limit) = limit
+                        && unpacked_size > limit
+                    {
+                        return Err(AppError::ArchiveError(format!(
+                            "rar entry {path_str} unpacks to {unpacked_size} bytes, over the {limit} byte limit; \
+                             the unrar crate cannot yield only the first bytes"
+                        )));
                     }
-                    cursor = header
-                        .skip()
+                    let (data, _) = header
+                        .read()
                         .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                    return Ok(data);
                 }
+                cursor = header
+                    .skip()
+                    .map_err(|e| AppError::ArchiveError(e.to_string()))?;
             }
         }
-
-        Err(AppError::ArchiveError(format!(
-            "Entry not found: {path_str}"
-        )))
     }
+
+    Err(AppError::ArchiveError(format!(
+        "Entry not found: {path_str}"
+    )))
 }
 
 #[cfg(test)]
@@ -227,6 +264,28 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join(name)
+    }
+
+    /// RAR は「先頭だけ取り出す」ができないので、上限を超えるエントリは**読まずにエラー**に
+    /// する（#1091）。呼び出し側はこれを受けて従来経路へフォールバックする。
+    ///
+    /// 上限内のエントリは従来どおり読める。
+    #[test]
+    fn bounded_read_rejects_entries_over_the_limit() {
+        let archive_path = fixture_path("test.rar");
+        let provider = RarArchiveProvider;
+
+        let whole = provider
+            .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1 << 20)
+            .expect("上限内のエントリは読めるべき");
+        assert!(!whole.is_empty());
+
+        assert!(
+            provider
+                .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1)
+                .is_err(),
+            "上限を超えるエントリは展開せずエラーにすべき"
+        );
     }
 
     #[test]

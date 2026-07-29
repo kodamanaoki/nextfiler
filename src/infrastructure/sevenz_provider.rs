@@ -2,6 +2,8 @@ use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use sevenz_rust2::{ArchiveReader, Password};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -178,21 +180,74 @@ impl ArchiveProvider for SevenZArchiveProvider {
             .map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
         let path_str = normalize_path(&entry_path.to_string_lossy());
-
-        // read_file does exact name match against the index built from entry.name,
-        // so find the original name (may differ from normalized form on some archives).
-        let original_name = reader
-            .archive()
-            .files
-            .iter()
-            .find(|e| normalize_path(e.name()) == path_str)
-            .map(|e| e.name().to_string())
-            .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))?;
+        let original_name = find_original_name(&reader, &path_str)?;
 
         reader
             .read_file(&original_name)
             .map_err(|e| AppError::ArchiveError(e.to_string()))
     }
+
+    /// エントリを 1 件ずつ復号ストリームとして受け取り、対象の先頭 `limit` バイトを取ったら
+    /// そこで打ち切る（#1091）。
+    ///
+    /// `read_file()` は使えない。ヘッダー申告の `size` で `Vec::with_capacity` してから読むため
+    /// 嘘のサイズで巨大な確保を起こせるうえ、ソリッドアーカイブでは**先行エントリを 1 件ずつ
+    /// 丸ごとメモリへ**展開してから捨てる実装になっている。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        let mut reader = ArchiveReader::open(archive_path, Password::empty())
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        let path_str = normalize_path(&entry_path.to_string_lossy());
+        let original_name = find_original_name(&reader, &path_str)?;
+        // ソリッド（1 ブロックに複数エントリ）では、ブロックの復号ストリームが全エントリで
+        // 共有されるため、対象へ着くまで先行エントリを読み飛ばさないと位置がずれる。
+        // 読み飛ばしは `sink` へ捨てるのでメモリには載らない。非ソリッドは 1 ブロック
+        // 1 エントリが保証される（クレートが `num_unpack_sub_streams > 1` で判定）ので不要。
+        let is_solid = reader.archive().is_solid;
+
+        let mut found: Option<Vec<u8>> = None;
+        reader
+            .for_each_entries(
+                &mut |entry: &sevenz_rust2::ArchiveEntry, entry_reader: &mut dyn Read| {
+                    if found.is_some() {
+                        // 見つけた後も残りブロックについて呼ばれる（クレート側が打ち切りの
+                        // 戻り値をブロック境界で捨てるため）。何も読まずに抜ける。
+                        return Ok(false);
+                    }
+                    if entry.name == original_name {
+                        let mut buffer = Vec::new();
+                        entry_reader.take(limit).read_to_end(&mut buffer)?;
+                        found = Some(buffer);
+                        return Ok(false);
+                    }
+                    if is_solid {
+                        std::io::copy(entry_reader, &mut std::io::sink())?;
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        found.ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))
+    }
+}
+
+/// 正規化後の `path_str` に一致するエントリの**元の名前**を返す。
+///
+/// `ArchiveReader` の索引は `entry.name` そのままで引かれるため、正規化形とは別に元の名前が要る。
+fn find_original_name(reader: &ArchiveReader<File>, path_str: &str) -> Result<String, AppError> {
+    reader
+        .archive()
+        .files
+        .iter()
+        .find(|e| normalize_path(e.name()) == path_str)
+        .map(|e| e.name().to_string())
+        .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))
 }
 
 #[cfg(test)]
@@ -223,6 +278,99 @@ mod tests {
             .expect("push folder/inner.txt");
 
         writer.finish().expect("finish");
+    }
+
+    /// **ソリッド**アーカイブ（1 ブロックに複数エントリ）でも 2 番目のエントリを正しく
+    /// 取り出せる（#1091）。
+    ///
+    /// ソリッドではブロックの復号ストリームが全エントリで共有されるため、先行エントリを
+    /// 読み飛ばさないと 2 番目の読み取り位置がずれ、**エラーにならず違うバイトが返る**。
+    /// 非ソリッド（`push_archive_entry` = 1 エントリ 1 ブロック）のテストではこの経路を
+    /// 通らないので、`push_archive_entries` で明示的にソリッドを作る。
+    #[test]
+    fn bounded_read_returns_only_the_prefix_in_solid_archive() {
+        use sevenz_rust2::SourceReader;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("solid.7z");
+
+        let first: Vec<u8> = std::iter::repeat_n(b'a', 4096).collect();
+        let second: Vec<u8> = std::iter::repeat_n(b'b', 4096).collect();
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        writer
+            .push_archive_entries(
+                vec![
+                    SzEntry::new_file("first.bin"),
+                    SzEntry::new_file("second.bin"),
+                ],
+                vec![
+                    SourceReader::new(Cursor::new(first.clone())),
+                    SourceReader::new(Cursor::new(second.clone())),
+                ],
+            )
+            .expect("push solid entries");
+        writer.finish().expect("finish");
+
+        // 前提の確認: 実際にソリッドとして書けていること（そうでないと読み飛ばし経路を通らない）。
+        assert!(
+            ArchiveReader::open(&archive_path, Password::empty())
+                .expect("open")
+                .archive()
+                .is_solid,
+            "テストの前提: ソリッドアーカイブであること"
+        );
+
+        let provider = SevenZArchiveProvider;
+        assert_eq!(
+            provider
+                .read_entry_bounded(&archive_path, Path::new("second.bin"), 64)
+                .expect("read second.bin"),
+            &second[..64]
+        );
+        assert_eq!(
+            provider
+                .read_entry_bounded(&archive_path, Path::new("first.bin"), 1 << 20)
+                .expect("read first.bin"),
+            first
+        );
+    }
+
+    /// 上限を超えるエントリは先頭 `limit` バイトだけ返す。**2 番目以降のエントリ**でも
+    /// 正しく取り出せること（`for_each_entries` で先行エントリを読み飛ばす経路）を確認する
+    /// （#1091）。
+    #[test]
+    fn bounded_read_returns_only_the_prefix() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("prefix.7z");
+
+        let first: Vec<u8> = std::iter::repeat_n(b'a', 4096).collect();
+        let second: Vec<u8> = std::iter::repeat_n(b'b', 4096).collect();
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        writer
+            .push_archive_entry(
+                SzEntry::new_file("first.bin"),
+                Some(Cursor::new(first.clone())),
+            )
+            .expect("push first.bin");
+        writer
+            .push_archive_entry(
+                SzEntry::new_file("second.bin"),
+                Some(Cursor::new(second.clone())),
+            )
+            .expect("push second.bin");
+        writer.finish().expect("finish");
+
+        let provider = SevenZArchiveProvider;
+
+        let prefix = provider
+            .read_entry_bounded(&archive_path, Path::new("second.bin"), 64)
+            .expect("read second.bin");
+        assert_eq!(prefix, &second[..64]);
+
+        let whole = provider
+            .read_entry_bounded(&archive_path, Path::new("first.bin"), 1 << 20)
+            .expect("read first.bin");
+        assert_eq!(whole, first);
     }
 
     #[test]

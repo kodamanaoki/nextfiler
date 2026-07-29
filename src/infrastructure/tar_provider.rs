@@ -1,10 +1,9 @@
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use xz2::read::XzDecoder;
@@ -235,31 +234,48 @@ impl ArchiveProvider for TarArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let mut archive = open_tar(archive_path)?;
-        let path_str = normalize_path(&entry_path.to_string_lossy());
-
-        for entry in archive
-            .entries()
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?
-        {
-            let mut entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
-            let name = {
-                let p = entry
-                    .path()
-                    .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-                normalize_path(&p.to_string_lossy())
-            };
-            if name == path_str {
-                let mut buffer = Vec::new();
-                entry.read_to_end(&mut buffer).map_err(AppError::Io)?;
-                return Ok(buffer);
-            }
-        }
-
-        Err(AppError::ArchiveError(format!(
-            "Entry not found: {path_str}"
-        )))
+        read_entry_limited(archive_path, entry_path, u64::MAX)
     }
+
+    /// tar ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, limit)
+    }
+}
+
+/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+fn read_entry_limited(
+    archive_path: &Path,
+    entry_path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, AppError> {
+    let mut archive = open_tar(archive_path)?;
+    let path_str = normalize_path(&entry_path.to_string_lossy());
+
+    for entry in archive
+        .entries()
+        .map_err(|e| AppError::ArchiveError(e.to_string()))?
+    {
+        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        let name = {
+            let p = entry
+                .path()
+                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            normalize_path(&p.to_string_lossy())
+        };
+        if name == path_str {
+            return read_prefix(entry, limit);
+        }
+    }
+
+    Err(AppError::ArchiveError(format!(
+        "Entry not found: {path_str}"
+    )))
 }
 
 #[cfg(test)]
@@ -358,6 +374,40 @@ mod tests {
         let mut enc = lz4_flex::frame::FrameEncoder::new(file);
         enc.write_all(raw_tar).unwrap();
         enc.finish().unwrap();
+    }
+
+    /// 上限を超えるエントリは先頭 `limit` バイトだけ返す（#1091）。
+    ///
+    /// tar は非圧縮の連結だが、外側の gz/xz/zst 等の展開は上限で止まる。ここではエントリの
+    /// 切り出しが上限どおりであることを確認する（境界そのものの検証は
+    /// `gz_provider` / `zip_provider` の「末尾を壊した入力」テストが担う）。
+    #[test]
+    fn bounded_read_returns_only_the_prefix() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("prefix.tar.gz");
+
+        let payload: Vec<u8> = std::iter::repeat_n(b'k', 8192).collect();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "big.bin", &payload[..])
+            .unwrap();
+        create_tar_gz(&archive_path, &builder.into_inner().unwrap());
+
+        let provider = TarArchiveProvider;
+        let prefix = provider
+            .read_entry_bounded(&archive_path, Path::new("big.bin"), 100)
+            .expect("Failed to read entry");
+        assert_eq!(prefix, &payload[..100]);
+
+        // 上限がエントリ全体より大きければ切り詰めない。
+        let whole = provider
+            .read_entry_bounded(&archive_path, Path::new("big.bin"), 1 << 20)
+            .expect("Failed to read entry");
+        assert_eq!(whole, payload);
     }
 
     #[test]

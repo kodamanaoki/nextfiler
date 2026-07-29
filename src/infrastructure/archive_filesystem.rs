@@ -188,6 +188,23 @@ impl FileSystem for ArchiveFileSystem {
         let bytes = self.provider.read_entry(&self.archive_path, path)?;
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
+
+    /// 先頭 `limit` バイトまでを読む（#1091）。
+    ///
+    /// 既定実装（`open_read()` + `take()`）では防御にならない。`open_read()` は
+    /// [`ArchiveProvider::read_entry`] でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を
+    /// 返すため、読み側で打ち切っても戻ってきた時点で全量がメモリに載っている。
+    /// [`ArchiveProvider::read_entry_bounded`] へ委譲して**展開量そのもの**を抑える。
+    fn open_read_bounded(
+        &self,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let bytes = self
+            .provider
+            .read_entry_bounded(&self.archive_path, path, limit)?;
+        Ok(Box::new(std::io::Cursor::new(bytes)))
+    }
 }
 
 /// `ArchiveFileSystemFactory` の本番実装。
@@ -337,6 +354,86 @@ mod tests {
 
         // 存在しないパスはエラー。
         assert!(fs.get_item(Path::new("a/nonexistent")).is_err());
+    }
+
+    /// `open_read_bounded()` は `read_entry_bounded()` へ委譲し、**`read_entry()` を呼ばない**
+    /// （#1091）。
+    ///
+    /// 検証は読めたバイト数ではなく**呼び出しの境界**で行う。`read_entry()` は展開しきってから
+    /// 返す契約なので、そこを通ってしまうと後段でいくら切り詰めても全量がメモリに載る。
+    /// バイト数だけを見るテストではこの違いを検出できない。
+    #[test]
+    fn bounded_read_delegates_to_bounded_provider_entry_point() {
+        use std::sync::Mutex;
+
+        /// `read_entry()` が呼ばれたら失敗させ、`read_entry_bounded()` の上限を記録する provider。
+        struct SpyProvider {
+            seen_limit: Mutex<Option<u64>>,
+        }
+
+        impl ArchiveProvider for SpyProvider {
+            fn supported_extensions(&self) -> &[&str] {
+                &["zip"]
+            }
+            fn list_entries(&self, _: &Path) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &Path,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn exists(&self, _: &Path, _: &Path) -> bool {
+                true
+            }
+            fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
+                panic!(
+                    "read_entry() はエントリ全体を展開するので bounded 経路から呼んではならない"
+                );
+            }
+            fn read_entry_bounded(
+                &self,
+                _: &Path,
+                _: &Path,
+                limit: u64,
+            ) -> Result<Vec<u8>, AppError> {
+                *self.seen_limit.lock().unwrap() = Some(limit);
+                Ok(vec![b'a'; limit as usize])
+            }
+        }
+
+        let provider = Arc::new(SpyProvider {
+            seen_limit: Mutex::new(None),
+        });
+        let fs = ArchiveFileSystem::new(PathBuf::from("bomb.zip"), provider.clone());
+
+        let mut buf = Vec::new();
+        fs.open_read_bounded(Path::new("huge.txt"), 16)
+            .expect("bounded read failed")
+            .read_to_end(&mut buf)
+            .expect("read failed");
+
+        assert_eq!(*provider.seen_limit.lock().unwrap(), Some(16));
+        assert_eq!(buf.len(), 16);
+    }
+
+    /// bounded 未対応の provider でも、`read_entry()` の全量展開へは落ちない（#1091）。
+    ///
+    /// `MockArchiveProvider` は `read_entry_bounded()` を上書きしていない（＝トレイトの既定
+    /// 実装）。既定がエラーであることで、bounded 化を忘れた provider が黙って防御を無効化する
+    /// 事故を防ぐ。
+    #[test]
+    fn bounded_read_errors_instead_of_falling_back_to_full_extraction() {
+        let provider = Arc::new(MockArchiveProvider);
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+
+        // read_entry() は Ok(vec![]) を返すので、フォールバックしていれば成功してしまう。
+        assert!(
+            fs.open_read_bounded(Path::new("any.txt"), 16).is_err(),
+            "既定実装は read_entry() へフォールバックしてはならない"
+        );
     }
 
     #[test]

@@ -1,7 +1,6 @@
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use std::collections::HashSet;
-use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -292,29 +291,46 @@ impl ArchiveProvider for LzhArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
+        read_entry_limited(archive_path, entry_path, u64::MAX)
+    }
 
-        let mut reader = delharc::parse_file(archive_path).map_err(AppError::Io)?;
+    /// ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        read_entry_limited(archive_path, entry_path, limit)
+    }
+}
 
-        loop {
-            let path_str = normalize_path(&decode_lzh_path(reader.header()));
+/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+fn read_entry_limited(
+    archive_path: &Path,
+    entry_path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, AppError> {
+    let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
 
-            if path_str == target {
-                let mut buf = Vec::new();
-                reader.read_to_end(&mut buf).map_err(AppError::Io)?;
-                return Ok(buf);
-            }
+    let mut reader = delharc::parse_file(archive_path).map_err(AppError::Io)?;
 
-            if !reader
-                .next_file()
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?
-            {
-                break;
-            }
+    loop {
+        let path_str = normalize_path(&decode_lzh_path(reader.header()));
+
+        if path_str == target {
+            return read_prefix(reader, limit);
         }
 
-        Err(AppError::ArchiveError(format!("Entry not found: {target}")))
+        if !reader
+            .next_file()
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?
+        {
+            break;
+        }
     }
+
+    Err(AppError::ArchiveError(format!("Entry not found: {target}")))
 }
 
 #[cfg(test)]
@@ -325,6 +341,34 @@ mod tests {
         let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("tests/fixtures/test.lzh");
         path
+    }
+
+    /// 上限を超えるエントリは先頭 `limit` バイトだけ展開する（#1091）。
+    #[test]
+    fn bounded_read_returns_only_the_prefix() {
+        let archive_path = fixture_path();
+        let provider = LzhArchiveProvider;
+        let entry = provider
+            .list_entries(&archive_path)
+            .expect("list_entries")
+            .into_iter()
+            .find(|e| !e.is_dir && e.size > 2)
+            .expect("fixture should contain a file entry");
+
+        let whole = provider
+            .read_entry(&archive_path, Path::new(&entry.path))
+            .expect("read_entry");
+        let prefix = provider
+            .read_entry_bounded(&archive_path, Path::new(&entry.path), 2)
+            .expect("read_entry_bounded");
+
+        assert_eq!(prefix, whole[..2]);
+        assert_eq!(
+            provider
+                .read_entry_bounded(&archive_path, Path::new(&entry.path), 1 << 20)
+                .expect("read_entry_bounded"),
+            whole
+        );
     }
 
     // --- decode_cp932_path_bytes のユニットテスト ---

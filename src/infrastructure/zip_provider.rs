@@ -1,9 +1,8 @@
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use zip::read::ZipArchive;
 
@@ -19,6 +18,42 @@ pub struct ZipArchiveProvider {
 impl ZipArchiveProvider {
     pub fn new(code_page: u32) -> Self {
         Self { code_page }
+    }
+
+    /// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+    fn read_entry_limited(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        let file = File::open(archive_path).map_err(AppError::Io)?;
+        let mut archive =
+            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
+
+        // ZipArchive::by_name() は CP437 復号後の名前で検索されるため、Shift-JIS 等の
+        // エントリには到達できない。デコード後の名前と一致するインデックスを探す。
+        let mut found_index: Option<usize> = None;
+        for i in 0..archive.len() {
+            if let Ok(file) = archive.by_index(i) {
+                let name =
+                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
+                if name == path_str {
+                    found_index = Some(i);
+                    break;
+                }
+            }
+        }
+
+        let index = found_index
+            .ok_or_else(|| AppError::ArchiveError(format!("entry not found: {}", path_str)))?;
+        let file = archive
+            .by_index(index)
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        read_prefix(file, limit)
     }
 }
 
@@ -227,36 +262,17 @@ impl ArchiveProvider for ZipArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let mut archive =
-            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        self.read_entry_limited(archive_path, entry_path, u64::MAX)
+    }
 
-        let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
-
-        // ZipArchive::by_name() は CP437 復号後の名前で検索されるため、Shift-JIS 等の
-        // エントリには到達できない。デコード後の名前と一致するインデックスを探す。
-        let mut found_index: Option<usize> = None;
-        for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
-                let name =
-                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
-                if name == path_str {
-                    found_index = Some(i);
-                    break;
-                }
-            }
-        }
-
-        let index = found_index
-            .ok_or_else(|| AppError::ArchiveError(format!("entry not found: {}", path_str)))?;
-        let mut file = archive
-            .by_index(index)
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).map_err(AppError::Io)?;
-
-        Ok(buffer)
+    /// ヘッダーの申告サイズは見ずに、実際に展開するバイト数を `limit` で抑える（#1091）。
+    fn read_entry_bounded(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+        limit: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        self.read_entry_limited(archive_path, entry_path, limit)
     }
 }
 
@@ -333,6 +349,82 @@ mod tests {
                 .expect("Failed to read inner entry");
             assert_eq!(inner_content, b"Inner");
         }
+    }
+
+    /// `read_entry_bounded()` がエントリの末尾まで読んでいないことを、**読み取りの境界**で
+    /// 検証する（#1091）。
+    ///
+    /// バイト数の比較だけでは「全量展開してから切り詰めた」実装と区別できない。そこで
+    /// エントリデータの末尾 1 バイトを壊した ZIP を作る。`zip` クレートは EOF に達した時点で
+    /// CRC を照合するので、**最後まで読む実装は必ず失敗する**。上限で手前で止まる実装だけが
+    /// 成功し、しかも正しい先頭バイトを返す。
+    #[test]
+    fn bounded_read_stops_before_the_end_of_the_entry() {
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        const MARKER: &[u8] = b"NEXTFILER-BOUNDED-READ-MARKER";
+        let mut content = MARKER.to_vec();
+        content.extend(std::iter::repeat_n(b'z', 4096));
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("corrupt-tail.zip");
+        let file = File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        // Stored（無圧縮）にすると、エントリデータがファイル内にそのまま現れるので位置を特定できる。
+        zip.start_file(
+            "big.bin",
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(&content).unwrap();
+        zip.finish().unwrap();
+
+        // データ領域の末尾 1 バイトを反転させる（中央ディレクトリには名前しか無いので誤爆しない）。
+        let mut raw = std::fs::read(&zip_path).unwrap();
+        let data_start = raw
+            .windows(MARKER.len())
+            .position(|w| w == MARKER)
+            .expect("stored entry data should appear verbatim");
+        let last = data_start + content.len() - 1;
+        raw[last] ^= 0xff;
+        std::fs::write(&zip_path, &raw).unwrap();
+
+        let provider = ZipArchiveProvider::default();
+
+        assert!(
+            provider
+                .read_entry(&zip_path, Path::new("big.bin"))
+                .is_err(),
+            "末尾まで読む実装は CRC 照合で失敗するはず（テストの前提の確認）"
+        );
+
+        let prefix = provider
+            .read_entry_bounded(&zip_path, Path::new("big.bin"), MARKER.len() as u64)
+            .expect("上限まで読むだけなら壊れた末尾に触れないので成功するはず");
+        assert_eq!(prefix, MARKER);
+    }
+
+    /// 上限がエントリ全体より大きい場合は、単に全部返す（切り詰めない）。
+    #[test]
+    fn bounded_read_returns_whole_entry_when_under_the_limit() {
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("small.zip");
+        let file = File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("hello.txt", FileOptions::<()>::default())
+            .unwrap();
+        zip.write_all(b"Hello World").unwrap();
+        zip.finish().unwrap();
+
+        let provider = ZipArchiveProvider::default();
+        let bytes = provider
+            .read_entry_bounded(&zip_path, Path::new("hello.txt"), 1024)
+            .expect("Failed to read entry");
+        assert_eq!(bytes, b"Hello World");
     }
 
     #[test]
