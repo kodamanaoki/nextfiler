@@ -280,6 +280,61 @@ mod tests {
         writer.finish().expect("finish");
     }
 
+    /// **ソリッド**アーカイブ（1 ブロックに複数エントリ）でも 2 番目のエントリを正しく
+    /// 取り出せる（#1091）。
+    ///
+    /// ソリッドではブロックの復号ストリームが全エントリで共有されるため、先行エントリを
+    /// 読み飛ばさないと 2 番目の読み取り位置がずれ、**エラーにならず違うバイトが返る**。
+    /// 非ソリッド（`push_archive_entry` = 1 エントリ 1 ブロック）のテストではこの経路を
+    /// 通らないので、`push_archive_entries` で明示的にソリッドを作る。
+    #[test]
+    fn bounded_read_returns_only_the_prefix_in_solid_archive() {
+        use sevenz_rust2::SourceReader;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("solid.7z");
+
+        let first: Vec<u8> = std::iter::repeat_n(b'a', 4096).collect();
+        let second: Vec<u8> = std::iter::repeat_n(b'b', 4096).collect();
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        writer
+            .push_archive_entries(
+                vec![
+                    SzEntry::new_file("first.bin"),
+                    SzEntry::new_file("second.bin"),
+                ],
+                vec![
+                    SourceReader::new(Cursor::new(first.clone())),
+                    SourceReader::new(Cursor::new(second.clone())),
+                ],
+            )
+            .expect("push solid entries");
+        writer.finish().expect("finish");
+
+        // 前提の確認: 実際にソリッドとして書けていること（そうでないと読み飛ばし経路を通らない）。
+        assert!(
+            ArchiveReader::open(&archive_path, Password::empty())
+                .expect("open")
+                .archive()
+                .is_solid,
+            "テストの前提: ソリッドアーカイブであること"
+        );
+
+        let provider = SevenZArchiveProvider;
+        assert_eq!(
+            provider
+                .read_entry_bounded(&archive_path, Path::new("second.bin"), 64)
+                .expect("read second.bin"),
+            &second[..64]
+        );
+        assert_eq!(
+            provider
+                .read_entry_bounded(&archive_path, Path::new("first.bin"), 1 << 20)
+                .expect("read first.bin"),
+            first
+        );
+    }
+
     /// 上限を超えるエントリは先頭 `limit` バイトだけ返す。**2 番目以降のエントリ**でも
     /// 正しく取り出せること（`for_each_entries` で先行エントリを読み飛ばす経路）を確認する
     /// （#1091）。
