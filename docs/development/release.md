@@ -21,6 +21,21 @@ version = "1.2.3"
 | MINOR | 後方互換のある機能追加 | `1.0.0` → `1.1.0` |
 | PATCH | 後方互換のあるバグ修正 | `1.0.0` → `1.0.1` |
 
+> **更新チェックとの関係（#803）**
+> 公開したリリースは、利用者のアプリが起動時に
+> `https://api.github.com/repos/kodamanaoki/nextfiler/releases/latest` を見て検知し、
+> 新版ならトーストでリリースページへ誘導します。判定は `Cargo.toml` の `version` と
+> リリースタグの `major.minor.patch` 比較です。したがって:
+>
+> - タグは `v1.2.3` 形式にし、`Cargo.toml` の `version` と一致させること
+>   （不一致だと自分自身を新版として通知しかねません）。
+> - **プレリリースタグ（`v1.2.3-rc.1` のように `-` を含むもの）は通知されません**。
+>   `/releases/latest` が prerelease を返さないことに加え、比較側でも弾いています。
+> - draft のままでは通知されません（公開して初めて `/releases/latest` に載ります）。
+>
+> 通信先・タイミング・オプトアウト設定は
+> [設定・構成 詳細仕様 1.4](../specs/operations/configuration.md#14-更新チェックupdate_check) を参照。
+
 ---
 
 ## 2. 通常リリース手順
