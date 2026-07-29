@@ -37,14 +37,12 @@ impl ReleaseVersion {
         }
 
         let mut parts = [0u64; 3];
-        let mut count = 0usize;
-        for part in tag.split('.') {
-            if count == parts.len() {
-                // 4 要素以上は想定外の命名。誤判定するより通知しない方が安全。
+        for (index, part) in tag.split('.').enumerate() {
+            // 4 要素以上は想定外の命名。誤判定するより通知しない方が安全。
+            if index >= parts.len() {
                 return None;
             }
-            parts[count] = part.parse::<u64>().ok()?;
-            count += 1;
+            parts[index] = part.parse::<u64>().ok()?;
         }
 
         Some(Self {

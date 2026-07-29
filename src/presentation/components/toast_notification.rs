@@ -327,11 +327,20 @@ unsafe extern "system" fn toast_wnd_proc(
             WM_LBUTTONUP => {
                 // クリック URI があれば開いてから閉じる（#803）。開く前に閉じると
                 // ShellExecuteW の親ウィンドウが無効になるため、順序は「開く → 閉じる」。
+                //
+                // URI は `ToastState` から**取り出してから**開く。`ShellExecuteW` は内部で
+                // メッセージを処理しうるため、その間に WM_TIMER / 2 度目のクリックが再入して
+                // `DestroyWindow` → `WM_DESTROY` で `ToastState` が解放されうる。借用のまま
+                // 渡すと解放済みメモリを指したままになる。
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ToastState;
-                if !state_ptr.is_null()
-                    && let Some(uri) = (*state_ptr).click_uri.as_deref()
+                let click_uri = if state_ptr.is_null() {
+                    None
+                } else {
+                    (*state_ptr).click_uri.clone()
+                };
+                if let Some(uri) = click_uri
                     && let Err(e) =
-                        crate::infrastructure::external_open::open_uri(uri, Some(hwnd.0 as isize))
+                        crate::infrastructure::external_open::open_uri(&uri, Some(hwnd.0 as isize))
                 {
                     // 既定ブラウザが開けなくてもトーストは閉じる。ここで通知を重ねない。
                     log::warn!("failed to open toast click uri {uri}: {e}");
