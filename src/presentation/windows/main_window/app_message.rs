@@ -43,8 +43,12 @@ pub enum AppMessage {
     SortDone(SortDoneCompletion),
     /// 選択ファイルのプレビュー生成完了（#795）。`target` の世代が現在の選択と一致するときだけ採用する。
     PreviewReady(PreviewReadyPayload),
-    /// ショートカット（`.lnk`）の参照先解決完了（#1054）。参照先がフォルダーならペイン内で
-    /// 遷移し、リンク切れなら通知する。解決中に移動していれば結果は捨てる。
+    /// リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062）。フォルダーと
+    /// クラウドの場所はペイン内で遷移し、リンク切れは通知する。ファイル参照先の扱いは種別で
+    /// 分かれ、`.lnk` は引数・作業ディレクトリを保つためリンク自体をシェルへ渡す（リモート FS
+    /// 上ならシェルへ渡せないので、解決済みローカルパスを実行する, #1062）。`.url` はクラウド上の
+    /// ファイルなら Office URI（#1063）、一般 Web URL ならブラウザへ渡す。
+    /// 解決中に移動していれば結果は捨てる。
     ShortcutResolved(ShortcutResolvedPayload),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
@@ -120,8 +124,10 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 
 /// `AppMessage` を `Box` 化して `SendMessageW`（同期）で UI スレッドへ送る。
 ///
-/// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。UI スレッド起点で宛先が
-/// 常に有効な同期メッセージ（KeyEvent / CloseTab / TabSelected）専用。
+/// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
+/// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / ShowCommandOverflow /
+/// BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。KeyEvent も同期配送だが、テスト時に
+/// モックへ差し替えられるよう [`send_key_event_via`] が直接 `send_message` を呼ぶため、ここは通らない。
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。SendMessageW は同期配送のため
