@@ -34,6 +34,7 @@ use crate::infrastructure::sharepoint_root_filesystem::{
     SHAREPOINT_ROOT_PATH, SHAREPOINT_SITE_PREFIX, SharePointRootFileSystem,
 };
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -244,6 +245,19 @@ impl SchemeProvider for ShellSchemeProvider {
 
 // ─── アーカイブ系 ───────────────────────────────────────────────────────────
 
+/// ネストしたアーカイブとして開けるファイルの上限（バイト、#1094）。
+///
+/// アーカイブ内アーカイブへ進入するとき、内側アーカイブは provider が `Seek` 可能な実体を
+/// 要求するため一時ファイルへ書き出す。上限が無いと、高圧縮率のエントリ 1 つで任意量の
+/// メモリと一時ディスクを消費させられる。到達はナビゲーション操作（Enter / ダブルクリック）
+/// なので、悪意あるアーカイブでなくとも踏める。
+///
+/// プレビューやリンク解決（#1091）の上限とは性質が違う。あちらは「先頭 N バイトだけ要る」
+/// ので上限を小さく取れるが、こちらは**内側アーカイブの全量が要る**ため、上限がそのまま
+/// 一時的なメモリピークになる。実用上のネストアーカイブを開けるだけの余裕と、一時確保として
+/// 許容できる大きさの折り合いで 256 MiB とする。
+const MAX_NESTED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// 圧縮アーカイブ（物理またはネスト）内のパス。同一アーカイブ内の移動では
 /// `ctx.current_fs` を再利用し、FS を作り直さない。
 struct ArchiveSchemeProvider {
@@ -256,6 +270,17 @@ impl ArchiveSchemeProvider {
     /// `archive_file` が `Archive`（ネスト＝アーカイブ内アーカイブ）の場合は親アーカイブを
     /// 再帰的に開き、内側アーカイブを一時ファイルへ展開してから provider に渡す。
     fn open_archive_fs(&self, archive_file: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
+        self.open_archive_fs_bounded(archive_file, MAX_NESTED_ARCHIVE_BYTES)
+    }
+
+    /// [`open_archive_fs`](Self::open_archive_fs) の本体。内側アーカイブ 1 段あたりの上限を
+    /// 引数で受ける（テストから現実的なサイズで駆動するため。本番の入口は常に
+    /// [`MAX_NESTED_ARCHIVE_BYTES`]）。上限はネストの段ごとに独立して効く。
+    fn open_archive_fs_bounded(
+        &self,
+        archive_file: &VirtualPath,
+        limit: u64,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
         match archive_file {
             VirtualPath::Physical(p) => {
                 let provider = self.find_archive_provider(p)?;
@@ -268,8 +293,13 @@ impl ArchiveSchemeProvider {
                 internal_path,
             } => {
                 // 親アーカイブの中身 FS を再帰的に取得し、内側アーカイブのバイトを読み出す。
-                let parent_fs = self.open_archive_fs(archive_path)?;
-                let mut reader = parent_fs.open_read(internal_path)?;
+                let parent_fs = self.open_archive_fs_bounded(archive_path, limit)?;
+                // 上限 + 1 バイトまでで読む（#1094）。`open_read()` + 読み側の `take()` では
+                // 防御にならない: `ArchiveFileSystem::open_read()` は `read_entry()` で
+                // エントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すため、戻ってきた
+                // 時点で全量がメモリに載っている。`open_read_bounded()` は
+                // `read_entry_bounded()` へ委譲され、展開量そのものを抑える（#1091）。
+                let mut reader = parent_fs.open_read_bounded(internal_path, limit + 1)?;
                 // Seek を要する provider のため、内側アーカイブを実体ファイルへ展開する。
                 // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
                 // 一時ディレクトリ内へ書き出す。
@@ -279,7 +309,17 @@ impl ArchiveSchemeProvider {
                         internal_path.display()
                     ))
                 })?;
-                let (temp_dir, file_path) = spill_to_temp(&mut reader, file_name)?;
+                let (temp_dir, file_path, written) =
+                    spill_to_temp(&mut reader, file_name, limit + 1)?;
+                // 上限 + 1 バイト書けた ＝ まだ続きがある ＝ 上限超過。進入を諦める。
+                // `temp_dir` はこの時点で drop され、書きかけの一時ファイルごと消える。
+                if written > limit {
+                    drop(temp_dir);
+                    return Err(AppError::ArchiveError(format!(
+                        "内側アーカイブが上限（{limit} バイト）を超えるため開けません: {}",
+                        internal_path.display()
+                    )));
+                }
                 // provider 選択は内側アーカイブのファイル名（拡張子）で判定する。
                 let provider = self.find_archive_provider(&file_path)?;
                 Ok(self
@@ -628,23 +668,233 @@ pub(super) fn build_scheme_providers(
     ]
 }
 
-/// 読み取りストリームの全バイトを、一時ディレクトリ内に `file_name` の名前で書き出し、
-/// `(ディレクトリ guard, 書き出したファイルパス)` を返す。
+/// 読み取りストリームを**最大 `max_bytes` バイトまで**、一時ディレクトリ内に `file_name` の
+/// 名前で書き出し、`(ディレクトリ guard, 書き出したファイルパス, 書き出したバイト数)` を返す。
 ///
 /// アーカイブ provider の多くは `Seek` 可能な実体ファイルを要求し、tar/gz 系は
 /// パスの拡張子から decoder を判定するため、元のファイル名（拡張子）を保持する必要がある。
 /// `tempfile::NamedTempFile` は名前にランダム文字列が混ざり拡張子を保持できないため、
 /// 一時ディレクトリを作りその中へ元の名前そのままで書き出す。
+///
+/// `max_bytes` は**一時ディスクの消費量**に対する上限（#1094）。呼び出し側は上限を渡した
+/// `open_read_bounded()` の戻りを渡すので通常はここで切られないが、契約を守らない FS が
+/// 混じってもディスク側の露出を作らないよう、書き出しでも独立に効かせる。
 fn spill_to_temp(
-    reader: &mut Box<dyn std::io::Read + Send>,
+    reader: impl Read,
     file_name: &std::ffi::OsStr,
-) -> Result<(tempfile::TempDir, PathBuf), AppError> {
+    max_bytes: u64,
+) -> Result<(tempfile::TempDir, PathBuf, u64), AppError> {
     let dir = tempfile::tempdir()
         .map_err(|e| AppError::ArchiveError(format!("一時ディレクトリの作成に失敗: {e}")))?;
     let file_path = dir.path().join(file_name);
     let mut out = std::fs::File::create(&file_path)
         .map_err(|e| AppError::ArchiveError(format!("一時ファイルの作成に失敗: {e}")))?;
-    std::io::copy(reader, &mut out)
+    let written = std::io::copy(&mut reader.take(max_bytes), &mut out)
         .map_err(|e| AppError::ArchiveError(format!("内側アーカイブの展開に失敗: {e}")))?;
-    Ok((dir, file_path))
+    Ok((dir, file_path, written))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::archive_provider::ArchiveEntry;
+    use crate::tests::mocks::{CallLog, MockFileSystem};
+    use std::sync::Mutex;
+
+    /// テスト内で使う内側アーカイブの上限。本番値（256 MiB）をテストで使うと確保が現実的で
+    /// ないため、`open_archive_fs_bounded` へ小さい値を直接渡す。本番入口が本番値を渡すことは
+    /// [`production_entry_point_passes_the_configured_limit`] が別途固定する。
+    const TEST_LIMIT: u64 = 64;
+
+    /// 拡張子 `zip` だけを受け持つ最小 provider。`open_archive_fs` は provider を
+    /// 「選ぶ」だけで中身は読まないため、読み取り系は呼ばれない。
+    struct ZipOnlyProvider;
+
+    impl ArchiveProvider for ZipOnlyProvider {
+        fn supported_extensions(&self) -> &[&str] {
+            &["zip"]
+        }
+        fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+            unimplemented!("open_archive_fs は列挙しない")
+        }
+        fn list_directory(&self, _: &Path, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+            unimplemented!("open_archive_fs は列挙しない")
+        }
+        fn exists(&self, _: &Path, _: &Path) -> bool {
+            unimplemented!("open_archive_fs は存在確認しない")
+        }
+        fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
+            unimplemented!("読み取りは FileSystem 側（MockFileSystem）が担う")
+        }
+    }
+
+    /// 生成される `ArchiveFileSystem` の代わりに `MockFileSystem` を返し、生成の記録を残す
+    /// ファクトリ。
+    ///
+    /// 一時ディレクトリ guard を**保持する**のがこの型の要点で、捨てると成功時に書き出された
+    /// 一時ファイルがテストから読む前に消える（本番でも同じ guard が FS の寿命を握っている）。
+    #[derive(Clone)]
+    struct RecordingFactory {
+        fs: Arc<MockFileSystem>,
+        created: Arc<Mutex<Vec<CreatedFs>>>,
+    }
+
+    /// `ArchiveFileSystemFactory::create` の 1 回分の記録（アーカイブパスと一時ディレクトリ guard）。
+    type CreatedFs = (PathBuf, Vec<tempfile::TempDir>);
+
+    impl ArchiveFileSystemFactory for RecordingFactory {
+        fn create(
+            &self,
+            archive_path: PathBuf,
+            _provider: Arc<dyn ArchiveProvider>,
+            temp_guards: Vec<tempfile::TempDir>,
+        ) -> Arc<dyn FileSystem> {
+            self.created
+                .lock()
+                .unwrap()
+                .push((archive_path, temp_guards));
+            self.fs.clone()
+        }
+
+        fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// `outer.zip` の中の `inner.zip` を `inner_bytes` として持つ構成を組み立てる。
+    fn setup(inner_bytes: Vec<u8>) -> (ArchiveSchemeProvider, RecordingFactory) {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        fs.set_read_data(PathBuf::from("inner.zip"), inner_bytes);
+        let factory = RecordingFactory {
+            fs,
+            created: Arc::new(Mutex::new(Vec::new())),
+        };
+        let provider = ArchiveSchemeProvider {
+            providers: vec![Arc::new(ZipOnlyProvider)],
+            archive_fs_factory: Box::new(factory.clone()),
+        };
+        (provider, factory)
+    }
+
+    fn nested_zip_path() -> VirtualPath {
+        VirtualPath::from_archive(PathBuf::from("outer.zip"), PathBuf::from("inner.zip"))
+    }
+
+    /// 内側アーカイブは**上限付きの入口**から読む（#1094）。
+    ///
+    /// 検証は読めたバイト数ではなく**呼び出しの境界**で行う。`ArchiveFileSystem::open_read()` は
+    /// `read_entry()` でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を返す契約なので、
+    /// そこを通ってしまうと後段でいくら切り詰めても全量がメモリに載る。
+    #[test]
+    fn nested_archive_is_read_through_the_bounded_entry_point() {
+        let (provider, factory) = setup(vec![b'a'; 8]);
+
+        provider
+            .open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT)
+            .expect("上限以下なので開けるはず");
+
+        let calls = factory.fs.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![CallLog::OpenReadBounded(
+                PathBuf::from("inner.zip"),
+                TEST_LIMIT + 1
+            )],
+            "上限なしの open_read() を通ってはならず、上限は「超過検出のための +1」で渡す"
+        );
+    }
+
+    /// 上限を超える内側アーカイブへは進入せず、エラーを返す（#1094）。
+    #[test]
+    fn nested_archive_over_the_limit_is_rejected() {
+        // 上限 + 1 バイト読めた ＝ まだ続きがある、が超過判定の条件。
+        let (provider, factory) = setup(vec![b'a'; TEST_LIMIT as usize + 1]);
+
+        let Err(err) = provider.open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT) else {
+            panic!("上限超過は進入させない");
+        };
+
+        assert!(
+            matches!(&err, AppError::ArchiveError(m) if m.contains("上限")),
+            "上限超過だと分かるエラーであるべき: {err:?}"
+        );
+        // 親（outer.zip）の FS は作られるが、内側アーカイブの FS は作られない。
+        let created = factory.created.lock().unwrap();
+        assert_eq!(
+            created.len(),
+            1,
+            "内側アーカイブの FS を生成してはならない: {created:?}"
+        );
+        assert_eq!(created[0].0, PathBuf::from("outer.zip"));
+    }
+
+    /// ちょうど上限サイズの内側アーカイブは開ける。読み直しはせず、上限付きで読んだバイトを
+    /// そのまま一時ファイルへ書き出す（#1094）。
+    #[test]
+    fn nested_archive_at_the_limit_is_accepted_and_read_once() {
+        let bytes = vec![b'z'; TEST_LIMIT as usize];
+        let (provider, factory) = setup(bytes.clone());
+
+        provider
+            .open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT)
+            .expect("ちょうど上限なら開ける");
+
+        assert_eq!(
+            factory.fs.calls.lock().unwrap().len(),
+            1,
+            "上限判定のあとに読み直してはならない"
+        );
+
+        let created = factory.created.lock().unwrap();
+        assert_eq!(created.len(), 2, "外側と内側の 2 つの FS が作られる");
+        let (inner_path, guards) = &created[1];
+        assert_eq!(
+            inner_path.file_name().unwrap(),
+            std::ffi::OsStr::new("inner.zip"),
+            "provider 選択のため元の拡張子を保った名前で書き出す"
+        );
+        assert_eq!(guards.len(), 1, "一時ディレクトリの guard を FS へ渡す");
+        assert_eq!(
+            std::fs::read(inner_path).expect("一時ファイルを読めるはず"),
+            bytes
+        );
+    }
+
+    /// 本番の入口は [`MAX_NESTED_ARCHIVE_BYTES`] を渡す（#1094）。
+    ///
+    /// 上限そのものはテスト用の小さい値で検証しているため、本番値が実際に配線されているかは
+    /// ここで別途固定する。
+    #[test]
+    fn production_entry_point_passes_the_configured_limit() {
+        let (provider, factory) = setup(vec![b'a'; 4]);
+
+        provider
+            .open_archive_fs(&nested_zip_path())
+            .expect("4 バイトなら本番上限以下");
+
+        assert_eq!(
+            *factory.fs.calls.lock().unwrap(),
+            vec![CallLog::OpenReadBounded(
+                PathBuf::from("inner.zip"),
+                MAX_NESTED_ARCHIVE_BYTES + 1
+            )]
+        );
+    }
+
+    /// `spill_to_temp` は一時ディスクへの書き出しを独立に打ち切る（#1094）。
+    ///
+    /// 上限は読み取り側（`open_read_bounded`）でも効いているが、契約を守らない FS が
+    /// 混じったときにディスク側の露出が残らないよう二重に効かせている。
+    #[test]
+    fn spill_to_temp_caps_the_bytes_written_to_disk() {
+        let source = [b'x'; 100];
+
+        let (dir, path, written) =
+            spill_to_temp(&source[..], std::ffi::OsStr::new("inner.zip"), 10)
+                .expect("書き出せるはず");
+
+        assert_eq!(written, 10);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![b'x'; 10]);
+        assert!(path.starts_with(dir.path()));
+    }
 }
