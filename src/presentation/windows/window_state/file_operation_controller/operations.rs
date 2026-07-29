@@ -2320,10 +2320,21 @@ impl FileOperationController {
     ///
     /// `JobManager` が無い場合（テスト・ヘッドレス）は解決を投入できないので何もしない。
     ///
+    /// **`..`（`ParentDir`）にカーソルがあるときは何もしない**（#1103）。`..` の `FileItem` は
+    /// **path が親フォルダー自身**（`local_filesystem/query.rs` の合成）なので、通すと親フォルダー
+    /// そのものを複製する操作になる。しかも複製先はカレントではなく**祖父フォルダー**になる——
+    /// ローカル FS の [`duplicate_item`] は `dest_dir` を使わず `src.parent()` から複製先を導出
+    /// するため（階層パス FS は Graph / Dropbox も同様）。実機では自己包含にならないので
+    /// エラーもトーストも出ずに完走し、複製物はカレントの一覧に現れないまま親フォルダー一式の
+    /// コピーが隣に残る。インラインリネーム（`start_inline_rename_at`）・一括リネーム
+    /// （#935）・削除（#862）と同じく入口で落とす。
+    ///
     /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
+    /// [`duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize) {
         let Some((source, display_name)) =
             NavigationController::get_focused_item(state, active_idx)
+                .filter(|item| item.file_type != crate::domain::FileType::ParentDir)
                 .map(|item| (item.path.clone(), item.name.clone()))
         else {
             LayoutController::restore_focus(state);
