@@ -724,4 +724,4 @@ sync-preview-unreadable = {" "}/ {$count} folder(s) could not be read and were n
 sync-preview-execute = &Run
 
 # Update check (#803)
-toast-update-available = Version {$version} is available (click to open the release page)
+toast-update-available = Update available: {$version} (click to open)

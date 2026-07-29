@@ -721,4 +721,4 @@ sync-preview-unreadable = {" "}／ {$count} 個のフォルダーを読めず未
 sync-preview-execute = 実行(&R)
 
 # 更新チェック（#803）
-toast-update-available = 新しいバージョン {$version} が利用できます（クリックでリリースページ）
+toast-update-available = 新しいバージョン {$version} があります（クリックで開く）
