@@ -27,28 +27,30 @@ impl ReleaseVersion {
     ///   通知対象にしたいので、判定できないものは「新版なし」に倒す。
     ///   `/releases/latest` はそもそも prerelease を返さないが、タグ命名は自由なので
     ///   ここでも弾いておく。
-    /// - 欠けた要素は 0 とみなす（`v1.2` は `1.2.0`）。要素が 4 つ以上、数値でない、
-    ///   空文字などは `None`。
+    /// - **要素はちょうど 3 つを要求する**。`v1` / `v1.2` のような短縮タグも、4 要素以上の
+    ///   タグも `None`。リリース手順が `vMAJOR.MINOR.PATCH` を契約にしているため、
+    ///   そこから外れたタグは「タグ付けミス」の可能性が高い。欠けた要素を 0 で補うと、
+    ///   ミスのたびに利用者を誤ったリリースへ誘導してしまう。
+    /// - 数値でない要素・空文字は `None`。
     pub fn parse(tag: &str) -> Option<Self> {
         let tag = tag.trim();
         let tag = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
-        if tag.is_empty() || tag.contains('-') || tag.contains('+') {
+        if tag.contains('-') || tag.contains('+') {
             return None;
         }
 
-        let mut parts = [0u64; 3];
-        for (index, part) in tag.split('.').enumerate() {
-            // 4 要素以上は想定外の命名。誤判定するより通知しない方が安全。
-            if index >= parts.len() {
-                return None;
-            }
-            parts[index] = part.parse::<u64>().ok()?;
+        let mut components = tag.split('.');
+        let major = components.next()?.parse::<u64>().ok()?;
+        let minor = components.next()?.parse::<u64>().ok()?;
+        let patch = components.next()?.parse::<u64>().ok()?;
+        if components.next().is_some() {
+            return None;
         }
 
         Some(Self {
-            major: parts[0],
-            minor: parts[1],
-            patch: parts[2],
+            major,
+            minor,
+            patch,
         })
     }
 }
@@ -105,10 +107,15 @@ mod tests {
         assert_eq!(ReleaseVersion::parse("  v1.2.3 "), Some(ver(1, 2, 3)));
     }
 
+    /// 短縮タグ（`v1` / `v1.2`）は受理しない。0 で補うと、タグ付けミスのたびに
+    /// 誤ったリリースへ誘導してしまう。
     #[test]
-    fn fills_missing_components_with_zero() {
-        assert_eq!(ReleaseVersion::parse("v1.2"), Some(ver(1, 2, 0)));
-        assert_eq!(ReleaseVersion::parse("v2"), Some(ver(2, 0, 0)));
+    fn rejects_shortened_tags() {
+        assert_eq!(ReleaseVersion::parse("v1.2"), None);
+        assert_eq!(ReleaseVersion::parse("v2"), None);
+        // 短縮タグを新版として扱わない（v0.1.0 の利用者に v1 を通知しない）。
+        assert!(!is_newer("v1", "0.1.0"));
+        assert!(!is_newer("v1.2", "0.1.0"));
     }
 
     /// プレリリース・ビルドメタは通知対象外（安定版だけを知らせる）。

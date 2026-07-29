@@ -220,8 +220,9 @@ last_checked = "2026-07-29T09:00:00+00:00"
   エラーが出たりしない。
 - 新版があるときだけトーストを出し、クリックでリリースページを既定ブラウザで開く
   （[ToastNotification 仕様](../ui/toast_notification.md)）。
-- バージョン比較は `major.minor.patch` の数値のみ。プレリリースタグ（`-` を含む）や解釈できない
-  タグは「新版なし」として扱う。
+- バージョン比較は `major.minor.patch` の 3 要素がそろったタグだけを対象にする。短縮タグ
+  （`v1` / `v1.2`）・プレリリースタグ（`-` を含む）・解釈できないタグは、いずれも「新版なし」
+  として扱う（欠けた要素を 0 で補うと、タグ付けミスのたびに誤ったリリースへ誘導してしまう）。
 
 実装: `src/domain/update_check.rs`（比較）・`src/application/update_check_service.rs`（頻度制限と
 判定）・`src/infrastructure/github_release_source.rs`（HTTP）・`src/main.rs`（起動時の起動）。
