@@ -1,5 +1,5 @@
 use super::file_op;
-use crate::application::unique_name::{name_exists, resolve_unique_name};
+use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileTimestamps, ProgressInfo, is_same_filesystem};
@@ -765,6 +765,89 @@ impl FileJob for DuplicateJob {
             .as_writable()
             .map(|w| w.duplicate_item(&self.source, &self.dest_dir, &self.new_name, self.hwnd))
             .unwrap_or_else(|| Err(unsupported_write_err()))
+    }
+}
+
+// ─── DuplicateNameResolveJob (Concurrent レーン) ──────────────────────────
+// 複製（duplicate）の一意名を非同期に解決する（#1087）。結果は専用の
+// `DuplicateNameResolvedNotifier` 経由でカスタムウィンドウメッセージとして UI へ送り、
+// UI 側が受け取ってから入力ダイアログを開く。
+
+/// 「どの項目を、どこへ複製する名前を解決するか」（#1087）。
+///
+/// 完了通知の陳腐化判定に使う投入元の識別子（`pane_index` / `view_id`）も併せて運ぶ。
+#[derive(Clone)]
+pub struct DuplicateNameResolveRequest {
+    pub pane_index: usize,
+    /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
+    pub view_id: crate::application::roles_updater::ViewId,
+    /// 複製元の項目のパス（FS 境界形）。
+    pub source: PathBuf,
+    /// 複製元の**表示名**。一意名はこれを基底に作る。パス由来の `file_name()` を使わないのは、
+    /// Google Drive / Box では既定名が file_id になるため（#1087 以前からの規約）。
+    pub display_name: String,
+    /// 複製先フォルダー（FS 境界形）。階層パスの FS なら `source.parent()` と一致するが、
+    /// フラット ID の FS では導出できないので明示的に運ぶ。
+    pub dest_dir: PathBuf,
+    /// 複製元と `dest_dir` が属する FS。
+    pub fs: Arc<dyn FileSystem>,
+}
+
+/// 複製の一意名解決ジョブ。Concurrent レーンで `thread::spawn` 実行される。
+///
+/// UI スレッドから外す理由は判定が**止まりうる**こと。`name_exists` は
+/// `WritableFileSystem::resolve_existing` / `FileSystem::exists` を叩き、クラウド FS では
+/// `block_on_async` の同期 HTTP になる。SharePoint は site/drive 解決込みで 1 回の判定が複数
+/// 往復し、しかも探索は既存の `foo~1`, `foo~2` … を 1 つずつ潰していくので、**同じ項目を
+/// 繰り返し複製するほど往復が増える**。応答しないサーバーではタイムアウトまで戻らない。
+pub struct DuplicateNameResolveJob {
+    pub request: DuplicateNameResolveRequest,
+    pub duplicate_name_notifier: Arc<dyn super::DuplicateNameResolvedNotifier>,
+}
+
+impl FileJob for DuplicateNameResolveJob {
+    fn op_type(&self) -> usize {
+        file_op::RESOLVE_DUPLICATE_NAME
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系ジョブなので Concurrent レーンで実行する。
+    /// Exclusive レーンへ載せると、実行中のコピー等が終わるまでダイアログが開かない。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 実行直前のキャンセル確認。投入後に別の場所へ移った要求を走らせない。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        let req = &self.request;
+        let unique_name = resolve_duplicate_name(&req.display_name, |n| {
+            name_exists(req.fs.as_ref(), &req.dest_dir, n)
+        });
+        // 解決後の二度目の確認。応答しない FS で長く待った後の結果は、その間にユーザーが移動
+        // していれば捨てる（通知すると今いる場所と無関係な複製ダイアログが突然開く）。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        self.duplicate_name_notifier
+            .notify_duplicate_name_resolved(super::DuplicateNameResolvedPayload {
+                job_id: ctx.job_id,
+                pane_index: req.pane_index,
+                view_id: req.view_id,
+                source: req.source.clone(),
+                display_name: req.display_name.clone(),
+                dest_dir: req.dest_dir.clone(),
+                fs: req.fs.clone(),
+                unique_name,
+            });
+        Ok(())
     }
 }
 

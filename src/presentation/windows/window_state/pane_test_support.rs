@@ -93,6 +93,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             active_shell_menu: None,
             clipboard: Default::default(),
             in_flight_shortcut: None,
+            in_flight_duplicate_name: None,
         },
         services: WindowServices {
             job_manager: None,
@@ -124,6 +125,9 @@ pub(crate) fn create_test_state_observing_dialogs(
             ),
             shortcut_resolved_notifier: Arc::new(
                 crate::application::job_manager::NoopShortcutResolvedNotifier,
+            ),
+            duplicate_name_resolved_notifier: Arc::new(
+                crate::application::job_manager::NoopDuplicateNameResolvedNotifier,
             ),
             shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             preview_resolver: Arc::new(

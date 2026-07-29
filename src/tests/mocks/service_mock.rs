@@ -103,6 +103,11 @@ pub struct MockDialogService {
     pub sync_preview_scan: Arc<Mutex<Option<crate::application::folder_sync::SyncScan>>>,
     /// 直近の同期プレビューに渡された `(左, 右)` の表示パス（向きの検証用）。
     pub sync_preview_paths: Arc<Mutex<Option<(String, String)>>>,
+    /// 入力ダイアログ（`show_input_dialog`）の戻り値。`None` を積むとキャンセル相当。
+    pub input_results: Arc<Mutex<VecDeque<Option<String>>>>,
+    /// 入力ダイアログに渡された `(タイトル, 初期値)` の記録（#1087 の複製名の検証用）。
+    /// ダイアログを開いたかどうかの判定にも使う。
+    pub input_calls: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl MockDialogService {
@@ -123,7 +128,13 @@ impl MockDialogService {
             sync_preview_results: Arc::new(Mutex::new(VecDeque::new())),
             sync_preview_scan: Arc::new(Mutex::new(None)),
             sync_preview_paths: Arc::new(Mutex::new(None)),
+            input_results: Arc::new(Mutex::new(VecDeque::new())),
+            input_calls: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn push_input_result(&self, result: Option<String>) {
+        self.input_results.lock().unwrap().push_back(result);
     }
 
     pub fn push_compare_result(
@@ -201,8 +212,8 @@ impl DialogService for MockDialogService {
     fn show_input_dialog(
         &self,
         _parent: HWND,
-        _title: &str,
-        _initial_value: &str,
+        title: &str,
+        initial_value: &str,
         _history: Vec<String>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
@@ -210,7 +221,11 @@ impl DialogService for MockDialogService {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
     ) -> anyhow::Result<Option<String>> {
-        Ok(None)
+        self.input_calls
+            .lock()
+            .unwrap()
+            .push((title.to_string(), initial_value.to_string()));
+        Ok(self.input_results.lock().unwrap().pop_front().flatten())
     }
 
     fn create_progress_dialog(

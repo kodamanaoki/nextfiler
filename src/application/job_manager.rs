@@ -17,8 +17,9 @@ use crate::infrastructure::com_scope::ComScope;
 mod jobs;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
-    CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob, ExtractJob,
-    FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
+    CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
+    DuplicateNameResolveJob, DuplicateNameResolveRequest, ExtractJob, FileJob, JobContext, JobLane,
+    ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
     RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
     SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
@@ -71,6 +72,8 @@ pub mod file_op {
     pub const RESOLVE_SHORTCUT: usize = 24;
     // シェルの「新規作成」テンプレートからのファイル生成ジョブ（#884）。
     pub const CREATE_FROM_TEMPLATE: usize = 25;
+    // 複製の一意名解決ジョブ（#1087。Concurrent レーン）。名前を決めるだけで何も変えない。
+    pub const RESOLVE_DUPLICATE_NAME: usize = 26;
 }
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -309,6 +312,45 @@ impl ShortcutResolvedNotifier for NoopShortcutResolvedNotifier {
     fn notify_shortcut_resolved(&self, _payload: ShortcutResolvedPayload) {}
 }
 
+/// 複製の一意名解決ジョブ（`DuplicateNameResolveJob`、#1087）の完了をワーカースレッドから
+/// UI スレッドへ通知する。
+///
+/// 判定（`exists` / `resolve_existing`）はクラウド FS で同期 HTTP になり、同名の複製が増える
+/// ほど往復が増える。UI スレッドで回すと入力ダイアログが出るまでウィンドウが固まり、応答しない
+/// サーバーではタイムアウトまで戻らない。結果は `WM_APP` 経由でこの経路に乗せ、UI 側は受け取って
+/// から入力ダイアログを開く。
+pub trait DuplicateNameResolvedNotifier: Send + Sync {
+    fn notify_duplicate_name_resolved(&self, payload: DuplicateNameResolvedPayload);
+}
+
+/// 複製の一意名解決結果のペイロード（#1087）。
+///
+/// 陳腐化判定は `.lnk` の解決（[`ShortcutResolvedPayload`]）と同じ 2 段（`job_id` / `view_id`）。
+/// 解決に使った `fs` と `dest_dir` をそのまま運ぶのは、完了時点でアクティブペインが別へ移って
+/// いても、**投入元の場所へ**複製を投げるため（受信側で引き直すと別の FS へ投げうる）。
+pub struct DuplicateNameResolvedPayload {
+    pub job_id: JobId,
+    pub pane_index: usize,
+    /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
+    pub view_id: crate::application::roles_updater::ViewId,
+    /// 複製元の項目のパス（FS 境界形）。
+    pub source: PathBuf,
+    /// 複製元の表示名。入力ダイアログの「変更されていない」判定に使う。
+    pub display_name: String,
+    /// 複製先フォルダー（FS 境界形）。
+    pub dest_dir: PathBuf,
+    /// 複製元と `dest_dir` が属する FS。
+    pub fs: Arc<dyn FileSystem>,
+    /// 解決した一意名。入力ダイアログの初期値になる。
+    pub unique_name: String,
+}
+
+/// テスト/ヘッドレス向けの no-op `DuplicateNameResolvedNotifier`。
+pub struct NoopDuplicateNameResolvedNotifier;
+impl DuplicateNameResolvedNotifier for NoopDuplicateNameResolvedNotifier {
+    fn notify_duplicate_name_resolved(&self, _payload: DuplicateNameResolvedPayload) {}
+}
+
 type CancellationTokenStore =
     Arc<std::sync::Mutex<HashMap<JobId, Arc<std::sync::atomic::AtomicBool>>>>;
 
@@ -411,6 +453,8 @@ pub struct JobManager {
     preview_notifier: Arc<dyn PreviewReadyNotifier>,
     // ShortcutResolveJob 専用の結果通知先。`.lnk` の参照先を UI へ運ぶ別経路（#1054）。
     shortcut_notifier: Arc<dyn ShortcutResolvedNotifier>,
+    // DuplicateNameResolveJob 専用の結果通知先。複製の一意名を UI へ運ぶ別経路（#1087）。
+    duplicate_name_notifier: Arc<dyn DuplicateNameResolvedNotifier>,
 }
 
 impl JobManager {
@@ -425,10 +469,12 @@ impl JobManager {
             Arc::new(NoopSortDoneNotifier),
             Arc::new(NoopPreviewReadyNotifier),
             Arc::new(NoopShortcutResolvedNotifier),
+            Arc::new(NoopDuplicateNameResolvedNotifier),
         )
     }
 
-    /// 通知先・UI 委譲先・list/tree/role/sort/preview/shortcut 通知先を指定して生成する。
+    /// 通知先・UI 委譲先・list/tree/role/sort/preview/shortcut/duplicate-name 通知先を指定して
+    /// 生成する。
     /// 本番（presentation）はこちらを使う。
     ///
     /// 引数はジョブ種別ごとの結果通知先が 1 本ずつ並ぶだけで、束ねても呼び出し側の
@@ -443,6 +489,7 @@ impl JobManager {
         sort_notifier: Arc<dyn SortDoneNotifier>,
         preview_notifier: Arc<dyn PreviewReadyNotifier>,
         shortcut_notifier: Arc<dyn ShortcutResolvedNotifier>,
+        duplicate_name_notifier: Arc<dyn DuplicateNameResolvedNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
@@ -477,6 +524,7 @@ impl JobManager {
             sort_notifier,
             preview_notifier,
             shortcut_notifier,
+            duplicate_name_notifier,
         }
     }
 
@@ -994,6 +1042,20 @@ impl JobManager {
             resolver,
             cloud_fs,
             shortcut_notifier: self.shortcut_notifier.clone(),
+        }))
+    }
+
+    /// 複製の一意名解決を Concurrent レーンに投入する（#1087）。
+    ///
+    /// 判定はクラウド FS で同期 HTTP になり、既存の `foo~1`, `foo~2` … が増えるほど往復が
+    /// 増える（同じ項目を繰り返し複製するとブロックが線形に伸びる）。UI スレッドで回すと入力
+    /// ダイアログが出るまでウィンドウが固まるため、ここへ逃がして結果を
+    /// `duplicate_name_notifier` → `WM_APP` で UI へ返す。返す `JobId` を UI 側が保持し、次の
+    /// 要求や離脱時に `request_cancel` で破棄する（`request_resolve_shortcut` と同じ形）。
+    pub fn request_resolve_duplicate_name(&self, request: DuplicateNameResolveRequest) -> JobId {
+        self.submit(Box::new(DuplicateNameResolveJob {
+            request,
+            duplicate_name_notifier: self.duplicate_name_notifier.clone(),
         }))
     }
 

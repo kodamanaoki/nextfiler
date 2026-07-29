@@ -90,6 +90,9 @@ pub struct WindowServices {
     /// `ShortcutResolveJob` の結果通知先（#1054）。`WM_APP` で UI スレッドへ運ぶ。
     pub shortcut_resolved_notifier:
         Arc<dyn crate::application::job_manager::ShortcutResolvedNotifier>,
+    /// `DuplicateNameResolveJob` の結果通知先（#1087）。`WM_APP` で UI スレッドへ運ぶ。
+    pub duplicate_name_resolved_notifier:
+        Arc<dyn crate::application::job_manager::DuplicateNameResolvedNotifier>,
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,
@@ -205,6 +208,12 @@ pub struct UIState {
     /// （`NavigationController::request_navigation`）でキャンセルし、古い結果を捨てる。
     /// 受信側は本値と `job_id` が一致する結果だけを採用する。
     pub in_flight_shortcut: Option<crate::application::job_manager::JobId>,
+
+    /// 進行中の複製（duplicate）一意名解決ジョブ（#1087）。解決はクラウド FS で同期 HTTP に
+    /// なり待たされうるので、次の複製と**あらゆるナビゲーション**でキャンセルし、古い結果を
+    /// 捨てる。受信側は本値と `job_id` が一致する結果だけを採用する（一致しなければより新しい
+    /// 要求が走っているので、入力ダイアログを二重に開かない）。
+    pub in_flight_duplicate_name: Option<crate::application::job_manager::JobId>,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着

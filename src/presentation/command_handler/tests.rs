@@ -78,6 +78,7 @@ impl TestSetup {
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
             Arc::new(crate::application::auth_services::AuthServices::new()),
             None, // onedrive_business_fs
             None, // onedrive_personal_fs
@@ -184,6 +185,7 @@ impl TestSetup {
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
         ));
         rx
     }

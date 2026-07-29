@@ -1,7 +1,9 @@
-//! 生成物の一意名解決（#541 / #774 / #1079）。
+//! 生成物の一意名解決（#541 / #774 / #1079 / #1087）。
 //!
-//! 「同名があれば `New File (2)`, `New File (3)` … と送る」という規則と、その判定に要る
-//! 「フォルダー直下に名前が既にあるか」を持つ。
+//! 「同名があれば `New File (2)`, `New File (3)` … と送る」という規則（新規作成、
+//! [`resolve_unique_name`]）と「複製は `foo.txt` → `foo~1.txt`, `foo~2.txt` … と送る」という
+//! 規則（[`resolve_duplicate_name`]）、およびその判定に要る「フォルダー直下に名前が既にあるか」
+//! （[`name_exists`]）を持つ。
 //!
 //! **UI スレッドから呼んではいけない**（#1079）。[`name_exists`] は最終的に
 //! [`FileSystem::exists`] / [`WritableFileSystem::resolve_existing`] を叩き、クラウド FS では
@@ -9,11 +11,16 @@
 //! 判定が複数往復、同名が増えるほどループするので、UI スレッドで回すと数百 ms〜数秒固まる。
 //! そのため新規ファイル作成（[`CreateFileJob`]）はワーカースレッド上でこれを解決し、
 //! **実際に作られたパスを完了通知で UI へ返す**（Undo レコードはそれを見て確定する）。
+//! 複製（#1087）は解決した名前をダイアログの初期値に使うので同じ形にはできず、解決だけを
+//! [`DuplicateNameResolveJob`]（Concurrent レーン）へ出し、完了通知を受けてから入力ダイアログを
+//! 開く（`.lnk` の参照先解決 #1054 と同じ形）。生成名はユーザーが確定してから投入するため、
+//! Undo レコードは従来どおり投入時に組み立てられる。
 //!
 //! ローカル物理パス専用の経路（`.lnk` 作成 #882 / テンプレート作成 #884）は `exists` が
 //! ローカルの syscall なので、投入前に UI スレッドで解決したままでよい。
 //!
 //! [`CreateFileJob`]: crate::application::job_manager::CreateFileJob
+//! [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
 //! [`FileSystem::exists`]: crate::domain::file_system::FileSystem::exists
 //! [`WritableFileSystem::resolve_existing`]: crate::domain::file_system::WritableFileSystem::resolve_existing
 
@@ -39,6 +46,48 @@ where
         counter += 1;
     }
     name
+}
+
+/// 複製（duplicate）の候補名を `foo.txt` → `foo~1.txt`, `foo~2.txt` … の順で返す（#1087）。
+///
+/// `exists(name)` は当該フォルダー直下にその名前が既に存在すれば `true` を返すこと
+/// （FS 能力に応じた判定は [`name_exists`]）。**UI スレッドから呼んではいけない**——
+/// モジュールドキュメントのとおり、判定はクラウド FS で同期 HTTP になる。
+///
+/// 既に `foo~3.txt` のような名前を複製したときは連番を引き継いで `foo~4.txt` から探す
+/// （`foo~3~1.txt` と重ねない）。拡張子は末尾へ残す。`presentation` から移設したもので、
+/// 生成規則は従来と同一。
+pub fn resolve_duplicate_name<F>(display_name: &str, exists: F) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    // 名前の分解には `Path` を使うが、これは「ステム + 拡張子」の切り出しだけが目的で、
+    // FS 境界のパスとしては扱わない（`display_name` は常に 1 セグメントの実名）。
+    let as_path = Path::new(display_name);
+    let mut base_name = display_name.to_string();
+    let mut extension = String::new();
+    if let Some(stem) = as_path.file_stem() {
+        base_name = stem.to_string_lossy().to_string();
+        if let Some(ext) = as_path.extension() {
+            extension = format!(".{}", ext.to_string_lossy());
+        }
+    }
+
+    let mut counter = 1;
+    if let Some(tilde_pos) = base_name.rfind('~') {
+        let suffix = &base_name[tilde_pos + 1..];
+        if let Ok(existing_num) = suffix.parse::<u32>() {
+            base_name = base_name[..tilde_pos].to_string();
+            counter = existing_num + 1;
+        }
+    }
+
+    let mut unique_name = format!("{}~{}{}", base_name, counter, extension);
+    while exists(&unique_name) {
+        counter += 1;
+        unique_name = format!("{}~{}{}", base_name, counter, extension);
+    }
+    unique_name
 }
 
 /// フォルダー `dir` 直下に名前 `name` が既に存在するかを、FS 能力に応じて判定する。
@@ -82,6 +131,49 @@ mod tests {
             ["New File", "New File (2)"].into_iter().collect();
         let name = resolve_unique_name(NEW_FILE_BASE_NAME, |n| existing.contains(n));
         assert_eq!(name, "New File (3)");
+    }
+
+    #[test]
+    fn resolve_duplicate_name_appends_first_free_number() {
+        assert_eq!(resolve_duplicate_name("foo.txt", |_n| false), "foo~1.txt");
+    }
+
+    #[test]
+    fn resolve_duplicate_name_finds_next_free_slot() {
+        let existing: std::collections::HashSet<&str> =
+            ["foo~1.txt", "foo~2.txt"].into_iter().collect();
+        assert_eq!(
+            resolve_duplicate_name("foo.txt", |n| existing.contains(n)),
+            "foo~3.txt"
+        );
+    }
+
+    #[test]
+    fn resolve_duplicate_name_single_existing() {
+        let existing: std::collections::HashSet<&str> = ["foo~1.txt"].into_iter().collect();
+        assert_eq!(
+            resolve_duplicate_name("foo.txt", |n| existing.contains(n)),
+            "foo~2.txt"
+        );
+    }
+
+    #[test]
+    fn resolve_duplicate_name_input_already_has_tilde() {
+        // 入力が既にチルダ連番付き (`foo~1.txt`) の場合は次番号から探索し、
+        // 空きが埋まっていれば更に進める。
+        let existing: std::collections::HashSet<&str> = ["foo~2.txt"].into_iter().collect();
+        assert_eq!(
+            resolve_duplicate_name("foo~1.txt", |n| existing.contains(n)),
+            "foo~3.txt"
+        );
+    }
+
+    #[test]
+    fn resolve_duplicate_name_keeps_dirless_name_intact() {
+        // #1087: 名前は 1 セグメントの実名として渡る（フラット ID クラウドでも実名）。
+        // 拡張子なし・ドット始まりでも壊さないこと。
+        assert_eq!(resolve_duplicate_name("README", |_n| false), "README~1");
+        assert_eq!(resolve_duplicate_name("Folder", |_n| false), "Folder~1");
     }
 
     #[test]

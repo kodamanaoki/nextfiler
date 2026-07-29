@@ -65,6 +65,7 @@ fn setup_window_state_with_notifier() -> (
         Arc::new(nextfiler::application::job_manager::NoopSortDoneNotifier),
         Arc::new(nextfiler::application::job_manager::NoopPreviewReadyNotifier),
         Arc::new(nextfiler::application::job_manager::NoopShortcutResolvedNotifier),
+        Arc::new(nextfiler::application::job_manager::NoopDuplicateNameResolvedNotifier),
         std::sync::Arc::new(nextfiler::application::auth_services::AuthServices::new()),
         None, // onedrive_business_fs
         None, // onedrive_personal_fs
