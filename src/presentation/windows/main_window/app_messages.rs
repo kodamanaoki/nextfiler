@@ -393,6 +393,13 @@ pub unsafe fn handle(
                 }
             }
 
+            AppMessage::UpdateAvailable(release) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    on_update_available(state, release);
+                }
+            }
+
             // --- 単発 ---
             AppMessage::SyncTree => {
                 if !state_ptr.is_null() {
@@ -482,6 +489,33 @@ pub unsafe fn handle(
         } else {
             log::error!("{}: {}", title, err);
         }
+    }
+
+    /// 新しいリリースが見つかったときの通知（#803）。クリックでリリースページを開く
+    /// トーストを出すだけで、ダウンロードや自己更新は行わない。
+    ///
+    /// 「最新版だった」「取得に失敗した」は通知しない（ユーザーが要求した操作ではないため、
+    /// 新版があるときだけ知らせる）。表示時間は既定より長めにして読み落としを防ぐ。
+    fn on_update_available(
+        state: &mut WindowState,
+        release: crate::domain::update_check::ReleaseInfo,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        /// 更新通知トーストの表示時間 (ms)。既定の 3 秒では気づきにくい。
+        const UPDATE_TOAST_DURATION_MS: u32 = 10_000;
+
+        let Some(toast) = &mut state.ui.toast_manager else {
+            log::info!(
+                "update available ({}) but the toast manager is not ready",
+                release.tag
+            );
+            return;
+        };
+        toast.show(
+            ToastOptions::info(crate::fl!("toast-update-available", version = release.tag))
+                .with_duration(UPDATE_TOAST_DURATION_MS)
+                .with_click_uri(release.html_url),
+        );
     }
 
     /// トークンリフレッシュ成功の共通処理: ログ出力＋ステータスバー更新。
