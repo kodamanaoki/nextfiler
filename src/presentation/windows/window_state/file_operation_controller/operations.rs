@@ -284,11 +284,17 @@ impl FileOperationController {
     ///
     /// 作成 API の呼び出し自体は多くの FS で偶然通る——Graph / Box / Google Drive は
     /// `file_name()` と `parent()` で分解し（Windows の `Path` は `\` も区切りとして扱う）、
-    /// WebDAV / FTP / SFTP / Dropbox は変換関数が `\` を `/` へ均す。壊れるのは **`\` 入りの
-    /// パスが呼び出し側へ戻り `OperationRecord::Create.created` として記録される側**で、
+    /// WebDAV / FTP / SFTP / Dropbox は変換関数が `\` を `/` へ均す。危ういのは **`\` 入りの
+    /// パスが `OperationRecord::Create.created` として記録され、後続操作の入力になる側**で、
     /// `graph_api_utils::encode_item_path_for_api` は `/` でしか分割しないため `\` を含む
-    /// セグメントが `%5C` になり、以後の Graph 操作（Undo の削除、その可否判定の `exists`）が
-    /// 「`\` を名前に含む項目」を探して 404 になる。
+    /// セグメントは `%5C` になり、Graph はその名前の項目を見つけられない。
+    ///
+    /// ただし**その後続操作は現状クラウドでは起きない**（#1086 の実機検証）。`created` を使う
+    /// のは Undo / Redo だけで、`OperationRecord::Create` の `is_undoable()` は
+    /// `fs.as_shell_actionable().is_some()`（ローカル / シェル FS 限定）なので、クラウドでは
+    /// 「直前の操作は取り消せません」で止まる。ここを直す理由は実害の除去ではなく、FS 境界の
+    /// パス規約（#963 / #970 / #1079）を組み立て側で守り切ること——`\` を吸収しない FS が
+    /// 増えたときや、クラウドの Undo を可能にしたときに黙って壊れないようにするため。
     fn create_dir_submission(
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         dir: &std::path::Path,
@@ -2749,9 +2755,9 @@ mod tests {
     /// 新規フォルダー作成の投入パスに `\` を混ぜないこと（#1086）。
     ///
     /// `dir.join(name)` は Windows で URL / サーバー絶対パス / ID チェーンにも `\` を挿す。
-    /// 作成 API 自体は FS 側が `\` を吸収して通ってしまうため、退行しても「作れた」ようにしか
-    /// 見えない。実害が出るのは記録された `created` を使う後続操作（Undo の削除）なので、
-    /// **投入パスと `created` の両方**を見る。
+    /// 作成 API 自体は FS 側が `\` を吸収して通ってしまうため、退行しても実機では「作れた」
+    /// ようにしか見えない（#1086 の実機検証で SharePoint / OneDrive / Dropbox とも作成成功）。
+    /// **このテストだけが退行を捕まえられる**ので、投入パスと記録される `created` の両方を見る。
     ///
     /// 比較は必ず**文字列**で行うこと（#958 の罠）。Windows の `Path` は `/` と `\` を同じ
     /// 区切りとして分解するため、`PathBuf` 同士の `==` では `Folder1\新しいフォルダー` と
@@ -2787,7 +2793,7 @@ mod tests {
             assert_eq!(
                 created.to_string_lossy(),
                 expected,
-                "Undo が消す対象も同じパスであること（`\\` 入りだと Graph で %5C 化して 404）"
+                "記録される created も同じパスであること（`\\` 入りだと Graph で %5C 化する）"
             );
             assert!(matches!(kind, CreateKind::Dir));
         }
