@@ -3,6 +3,7 @@ use super::context::OperationContext;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
 use crate::domain::file_system::is_same_filesystem;
+use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
 use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, SelectedEntry};
@@ -267,18 +268,40 @@ impl FileOperationController {
                 None
             })
         {
-            let new_path = current_path.join(&new_name);
-            let record = OperationRecord::Create {
-                fs: ctx.active_fs.clone(),
-                created: new_path.clone(),
-                name: new_name.clone(),
-                kind: CreateKind::Dir,
-            };
+            let (new_path, record) =
+                Self::create_dir_submission(ctx.active_fs.clone(), &current_path, &new_name);
             Self::with_job_manager_recorded(state, Some(record), |fs| {
                 fs.request_create_dir(new_path, ctx.active_fs, Some(window.into()))
             });
         }
         LayoutController::restore_focus(state);
+    }
+
+    /// 新規フォルダー作成の「FS へ渡すパス」と「Undo レコード」を組み立てる（#1086）。
+    ///
+    /// `dir` は FS 境界のディレクトリパス。ここで `dir.join(name)` を使うと、URL / サーバー
+    /// 絶対パス / ID チェーンにも Windows の `\` が挿さる（[`join_child`] の規約 #1079）。
+    ///
+    /// 作成 API の呼び出し自体は多くの FS で偶然通る——Graph / Box / Google Drive は
+    /// `file_name()` と `parent()` で分解し（Windows の `Path` は `\` も区切りとして扱う）、
+    /// WebDAV / FTP / SFTP / Dropbox は変換関数が `\` を `/` へ均す。壊れるのは **`\` 入りの
+    /// パスが呼び出し側へ戻り `OperationRecord::Create.created` として記録される側**で、
+    /// `graph_api_utils::encode_item_path_for_api` は `/` でしか分割しないため `\` を含む
+    /// セグメントが `%5C` になり、以後の Graph 操作（Undo の削除、その可否判定の `exists`）が
+    /// 「`\` を名前に含む項目」を探して 404 になる。
+    fn create_dir_submission(
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        dir: &std::path::Path,
+        name: &str,
+    ) -> (PathBuf, OperationRecord) {
+        let created = join_child(dir, name);
+        let record = OperationRecord::Create {
+            fs,
+            created: created.clone(),
+            name: name.to_string(),
+            kind: CreateKind::Dir,
+        };
+        (created, record)
     }
 
     /// カレントフォルダーへ空ファイル（`New File`）を作る（`N` / `IDM_FILE_NEW`）。
@@ -2721,6 +2744,66 @@ mod tests {
             }
             _ => panic!("FromTemplate で記録すること（Redo が空ファイルになる）"),
         }
+    }
+
+    /// 新規フォルダー作成の投入パスに `\` を混ぜないこと（#1086）。
+    ///
+    /// `dir.join(name)` は Windows で URL / サーバー絶対パス / ID チェーンにも `\` を挿す。
+    /// 作成 API 自体は FS 側が `\` を吸収して通ってしまうため、退行しても「作れた」ようにしか
+    /// 見えない。実害が出るのは記録された `created` を使う後続操作（Undo の削除）なので、
+    /// **投入パスと `created` の両方**を見る。
+    ///
+    /// 比較は必ず**文字列**で行うこと（#958 の罠）。Windows の `Path` は `/` と `\` を同じ
+    /// 区切りとして分解するため、`PathBuf` 同士の `==` では `Folder1\新しいフォルダー` と
+    /// `Folder1/新しいフォルダー` が等しくなり、退行を検出できない（`dir.join` へ戻して
+    /// テストが通ってしまうことを実測）。
+    #[test]
+    fn create_dir_submission_never_puts_backslash_in_fs_boundary_paths() {
+        use crate::tests::mocks::MockFileSystem;
+
+        // SharePoint / OneDrive / Dropbox の URL、WebDAV / FTP / SFTP のサーバー絶対パス、
+        // Google Drive / Box の ID チェーン——FS 境界に来る「`/` 区切り」の全系統。
+        for dir in [
+            "https://example.sharepoint.com/Shared%20Documents/Folder1",
+            "/dav/docs",
+            "gdrive://root/0B1a",
+            "box://0",
+        ] {
+            let (path, record) = FileOperationController::create_dir_submission(
+                std::sync::Arc::new(MockFileSystem::new(vec![])),
+                std::path::Path::new(dir),
+                "新しいフォルダー",
+            );
+
+            let expected = format!("{dir}/新しいフォルダー");
+            assert_eq!(
+                path.to_string_lossy(),
+                expected,
+                "FS へ渡すパスは `/` で連結する: {dir}"
+            );
+            let OperationRecord::Create { created, kind, .. } = record else {
+                panic!("Create レコードで記録すること");
+            };
+            assert_eq!(
+                created.to_string_lossy(),
+                expected,
+                "Undo が消す対象も同じパスであること（`\\` 入りだと Graph で %5C 化して 404）"
+            );
+            assert!(matches!(kind, CreateKind::Dir));
+        }
+    }
+
+    /// ローカル物理パスは従来どおり OS 区切り（#1086 の修正で変えてはいけない側）。
+    #[test]
+    fn create_dir_submission_keeps_os_separator_for_local_paths() {
+        use crate::tests::mocks::MockFileSystem;
+
+        let (path, _) = FileOperationController::create_dir_submission(
+            std::sync::Arc::new(MockFileSystem::new(vec![])),
+            std::path::Path::new("C:\\dir"),
+            "新しいフォルダー",
+        );
+        assert_eq!(path.to_string_lossy(), "C:\\dir\\新しいフォルダー");
     }
 
     /// 新規ファイル作成の投入では UI スレッドから FS を一切叩かないこと（#1079）。
