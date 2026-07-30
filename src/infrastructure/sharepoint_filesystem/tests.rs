@@ -271,7 +271,7 @@ async fn test_copy_item_async() {
         .await;
 
     let fs = create_test_fs(&server.url());
-    fs.copy_item_async(src, dest, Some("copied.txt"), None, None, 1, 0)
+    fs.copy_item_async(src, dest, Some("copied.txt"), None, None, 1, 0, false)
         .await
         .unwrap();
 
@@ -339,7 +339,7 @@ async fn test_copy_item_async_polling() {
         }
     };
 
-    fs.copy_item_async(src, dest, Some("copied.txt"), Some(&cb), None, 1, 0)
+    fs.copy_item_async(src, dest, Some("copied.txt"), Some(&cb), None, 1, 0, false)
         .await
         .unwrap();
 
@@ -1064,4 +1064,241 @@ fn test_delete_items_async_non_success_is_silent() {
 fn test_does_not_declare_permanent_delete() {
     let fs = create_test_fs("http://localhost:1");
     assert!(!fs.supports_permanent_delete());
+}
+
+// -----------------------------------------------------------------------
+// #1102: conflictBehavior は「上書きすると決めたとき」だけ付ける
+//
+// mockito のパス照合はクエリ文字列まで含めた完全一致なので、`:/copy` のモックは
+// クエリが付いた瞬間に外れて 501 になる。＝クエリの有無をそのまま検証できる。
+// -----------------------------------------------------------------------
+
+/// site / drive 解決のモック（`expect_at_least(1)`）。copy 系は src と dest の 2 回
+/// 解決するが、2 回目は provider 内キャッシュに当たる。
+fn register_drive_mocks(server: &mut Server) -> (mockito::Mock, mockito::Mock) {
+    let site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .expect_at_least(1)
+        .create();
+    let drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .expect_at_least(1)
+        .create();
+    (site, drives)
+}
+
+/// 複製は一意名解決済み＝衝突しないので `conflictBehavior` を付けない。付けると Graph が
+/// `overwrite is not supported for folders.` でフォルダーの複製を必ず拒否する。
+#[test]
+fn test_duplicate_item_omits_conflict_behavior() {
+    let mut server = Server::new();
+    let src = Path::new("testsite|testdrive|folder/sub");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder")
+        .with_status(200)
+        .with_body(r#"{"id": "folder_id"}"#)
+        .create();
+    let mock_copy = server
+        .mock("POST", "/drives/drive1/root:/folder/sub:/copy")
+        .match_body(mockito::Matcher::Json(serde_json::json!({
+            "parentReference": { "driveId": "drive1", "id": "folder_id" },
+            "name": "sub~1"
+        })))
+        .with_status(202)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let res = fs.as_writable().unwrap().duplicate_item(
+        src,
+        Path::new("testsite|testdrive|folder"),
+        "sub~1",
+        None,
+    );
+
+    assert!(res.is_ok(), "duplicate failed: {:?}", res);
+    mock_copy.assert();
+}
+
+/// コピーは宛先に同名が無ければ `conflictBehavior` を付けない。
+#[test]
+fn test_copy_items_without_conflict_omits_conflict_behavior() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/sub");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // 宛先に同名は無い（404）
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/sub")
+        .with_status(404)
+        .create();
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
+    let mock_copy = server
+        .mock("POST", "/drives/drive1/root:/folder/sub:/copy")
+        .with_status(202)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    assert!(res.is_ok(), "copy failed: {:?}", res);
+    mock_copy.assert();
+}
+
+/// 宛先に同名があり、ユーザーが上書きを選んだときだけ `conflictBehavior=replace` を送る。
+#[test]
+fn test_copy_items_with_overwrite_sends_conflict_behavior() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/sub");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // 宛先に同名がある → ConflictResolver が Overwrite を返す
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/sub")
+        .with_status(200)
+        .with_body(r#"{"id": "existing", "name": "sub", "size": 0, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#)
+        .create();
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
+    let mock_copy = server
+        .mock(
+            "POST",
+            "/drives/drive1/root:/folder/sub:/copy?@microsoft.graph.conflictBehavior=replace",
+        )
+        .with_status(202)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    assert!(res.is_ok(), "copy failed: {:?}", res);
+    mock_copy.assert();
+}
+
+/// 宛先の同名項目が**フォルダー**なら、上書きを選ばれても `replace` は使えない
+/// （Graph の `replace` はファイル専用で、フォルダーの衝突は `fail` 扱いになる）。
+/// 投げれば必ず失敗するので、手前で理由の分かるエラーにする。
+#[test]
+fn test_copy_items_folder_conflict_is_overwrite_unsupported() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/sub");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // 宛先の同名項目はフォルダー
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/sub")
+        .with_status(200)
+        .with_body(r#"{"id": "existing", "name": "sub", "folder": {}, "size": 0, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#)
+        .create();
+    let no_copy = server
+        .mock("POST", mockito::Matcher::Regex(r"/copy".to_string()))
+        .with_status(202)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    match res {
+        Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "sub"),
+        other => panic!("expected OverwriteUnsupported, got {:?}", other),
+    }
+    no_copy.assert();
+}
+
+// -----------------------------------------------------------------------
+// #1102: ドライブ（ライブラリ）ルート自身の copy / move は手前で止める
+//
+// 通していた頃は複製先が `src.parent()` ＝ ライブラリを失った URL になり、
+// 「ドライブ跨ぎ」と誤判定されて無関係なエラーが出ていた。
+// -----------------------------------------------------------------------
+
+#[test]
+fn test_duplicate_drive_root_is_unsupported() {
+    let mut server = Server::new();
+    // item_path が空 ＝ ライブラリルート自身
+    let src = Path::new("testsite|testdrive|");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    let no_copy = server
+        .mock("POST", mockito::Matcher::Regex(r"/copy".to_string()))
+        .with_status(202)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let res = fs.as_writable().unwrap().duplicate_item(
+        src,
+        Path::new("testsite|testdrive|"),
+        "testdrive~1",
+        None,
+    );
+
+    assert!(
+        matches!(res, Err(AppError::Unsupported)),
+        "expected Unsupported, got {:?}",
+        res
+    );
+    no_copy.assert();
+}
+
+#[tokio::test]
+async fn test_move_drive_root_is_unsupported() {
+    let mut server = Server::new_async().await;
+    let src = Path::new("testsite|testdrive|");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    let no_patch = server
+        .mock("PATCH", mockito::Matcher::Any)
+        .with_status(200)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url());
+    let res = fs.move_item_async(src, dest).await;
+
+    assert!(
+        matches!(res, Err(AppError::Unsupported)),
+        "expected Unsupported, got {:?}",
+        res
+    );
+    no_patch.assert_async().await;
 }

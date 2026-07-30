@@ -753,3 +753,57 @@ fn test_personal_declares_web_openable_capability() {
     let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
     assert!(fs.as_web_openable().is_some());
 }
+
+// -----------------------------------------------------------------------
+// #1102: `@microsoft.graph.conflictBehavior` は OneDrive Consumer では非対応
+//
+// Graph のドキュメントに「The conflictBehavior parameter isn't supported for
+// OneDrive Consumer.」と明記されている。上書きを選ばれても `replace` を渡す意味が
+// 無く、投げれば `nameAlreadyExists` になるので、手前で理由の分かるエラーにする。
+// -----------------------------------------------------------------------
+
+#[test]
+fn test_personal_does_not_support_copy_conflict_behavior() {
+    assert!(!OneDriveProvider::new(OneDriveType::Personal).supports_copy_conflict_behavior());
+    assert!(OneDriveProvider::new(OneDriveType::Business).supports_copy_conflict_behavior());
+}
+
+#[test]
+fn test_personal_overwrite_copy_is_unsupported() {
+    use crate::domain::FileSystem;
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+
+    let mut server = Server::new();
+    let src = PathBuf::from("https://onedrive.live.com/Documents/a.txt");
+    let dest = PathBuf::from("https://onedrive.live.com/Backup");
+
+    // 宛先に同名ファイルがある（フォルダーではない＝落ちる理由は Personal である一点）
+    let _target = server
+        .mock("GET", "/me/drive/root:/Backup/a.txt")
+        .with_status(200)
+        .with_body(
+            r#"{"id":"existing","name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}"#,
+        )
+        .create();
+    let no_copy = server
+        .mock("POST", mockito::Matcher::Regex(r"/copy".to_string()))
+        .with_status(202)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .copy_items(&[src], None, &dest, None, &mut conflict, None, None);
+
+    match res {
+        Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "a.txt"),
+        other => panic!("expected OverwriteUnsupported, got {:?}", other),
+    }
+    no_copy.assert();
+}

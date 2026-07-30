@@ -77,6 +77,17 @@ pub enum AppError {
     #[error("Unsupported operation")]
     Unsupported,
 
+    /// 宛先に同名項目があり上書きを選んだが、その保存先が上書きコピーに対応していない
+    /// （#1102）。`0` は対象の項目名。
+    ///
+    /// Microsoft Graph の `@microsoft.graph.conflictBehavior=replace` は
+    /// **ファイルにしか効かず**（フォルダーの衝突は `fail` 扱い）、**OneDrive Consumer
+    /// では パラメーター自体が非対応**。どちらも「上書きを頼んだのに Graph 側で必ず失敗する」
+    /// 組み合わせなので、無駄な往復と生の API エラーを見せる代わりに、投げる前にこの
+    /// エラーで止める。スキップ・別名コピーへ切り替えれば進めるためトースト（Recoverable）。
+    #[error("Overwrite copy is not supported for: {0}")]
+    OverwriteUnsupported(String),
+
     /// 外部アプリ（デスクトップ Office / 既定ブラウザ）の起動に失敗した（#857）。
     /// 文字列は起動しようとした URI スキーム（`ms-excel` 等）。スキーム未登録＝
     /// 対象アプリ未インストールが主因のため、操作はブロックせずトーストで知らせる。
@@ -149,6 +160,7 @@ impl AppError {
             AppError::DropboxError(_) => "error-dropbox",
             AppError::BoxError(_) => "error-box",
             AppError::Unsupported => "error-unsupported",
+            AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
             AppError::ExternalOpenFailed(_) => "error-external-open",
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
@@ -189,6 +201,7 @@ impl AppError {
             AppError::DropboxError(m) => vec![("message", m.clone())],
             AppError::BoxError(m) => vec![("message", m.clone())],
             AppError::Unsupported => vec![],
+            AppError::OverwriteUnsupported(name) => vec![("name", name.clone())],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
             AppError::ExternalOpenUnavailable => vec![],
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone())],
@@ -210,6 +223,7 @@ impl AppError {
             }
             AppError::AlreadyExists(_)
             | AppError::Unsupported
+            | AppError::OverwriteUnsupported(_)
             | AppError::ExternalOpenFailed(_)
             | AppError::ExternalOpenUnavailable
             | AppError::ShortcutTargetNotFound(_) => ErrorSeverity::Recoverable,
