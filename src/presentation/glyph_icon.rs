@@ -73,8 +73,15 @@ pub mod glyph {
     pub const FOLDER: u16 = 0xE838;
     /// 検索（`Search`＝虫めがね）。ビュー内プレースホルダーの「該当なし」（#897）。
     pub const SEARCH: u16 = 0xE721;
-    /// エラー（`StatusErrorFull` 相当の丸に「!」）。ビュー内プレースホルダーの列挙失敗（#897）。
+    /// エラー（`StatusErrorFull`）。ビュー内プレースホルダーの列挙失敗（#897）と
+    /// Error トーストの種別グリフ（#1108）。
     pub const ERROR: u16 = 0xE783;
+    /// 情報（`InfoSolid`）。Info トーストの種別グリフ（#1108）。
+    pub const INFO: u16 = 0xF167;
+    /// 成功（`CompletedSolid`）。Success トーストの種別グリフ（#1108）。
+    pub const SUCCESS: u16 = 0xEC61;
+    /// 注意（`Warning`）。Warning トーストの種別グリフ（#1108）。
+    pub const WARNING: u16 = 0xE7BA;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。

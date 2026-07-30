@@ -12,9 +12,9 @@ use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BACKGROUND_MODE, BeginPaint, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, EndPaint, FillRect, FrameRect, PAINTSTRUCT, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    BACKGROUND_MODE, BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
+    PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -25,6 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
+
+use crate::presentation::glyph_icon::{self, glyph};
+use crate::presentation::theme::ColorTokens;
 
 // ---- レイアウト定数 (96 DPI 基準の論理ピクセル値) ----
 const TOAST_WIDTH: i32 = 320;
@@ -39,18 +42,16 @@ const TOAST_ACCENT_WIDTH: i32 = 6;
 const TOAST_TEXT_LEFT_PADDING: i32 = TOAST_ACCENT_WIDTH + 10;
 /// テキスト右余白
 const TOAST_TEXT_RIGHT_PADDING: i32 = 10;
+/// ハイコントラストで種別を示すグリフの一辺（#1108）
+const TOAST_GLYPH_SIZE: i32 = 16;
+/// ハイコントラストのグリフ左余白
+const TOAST_GLYPH_LEFT_PADDING: i32 = 10;
+/// ハイコントラストのグリフとテキストの間隔
+const TOAST_GLYPH_TEXT_GAP: i32 = 8;
 /// デフォルト表示時間 (ms)
 const TOAST_DEFAULT_DURATION_MS: u32 = 3000;
 /// タイマー ID（各トーストウィンドウが独自 HWND を持つため衝突しない）
 const TOAST_TIMER_ID: usize = 1;
-
-// ---- 色定数 (COLORREF = 0x00BBGGRR) ----
-/// 背景色: RGB(255, 255, 255)
-const BG_COLOR: COLORREF = COLORREF(0x00_FF_FF_FF);
-/// テキスト色: RGB(30, 30, 30)
-const TEXT_COLOR: COLORREF = COLORREF(0x00_1E_1E_1E);
-/// 枠線色: RGB(200, 200, 200)
-const BORDER_COLOR: COLORREF = COLORREF(0x00_C8_C8_C8);
 
 static TOAST_CLASS_ONCE: Once = Once::new();
 
@@ -58,17 +59,67 @@ static TOAST_CLASS_ONCE: Once = Once::new();
 // 公開 API
 // ============================================================
 
-/// トーストの種類。左端のアクセントカラーに反映される。
+/// トーストの種類。ライト/ダークでは左端のアクセントバーの色に、ハイコントラストでは
+/// 左端のグリフの形に反映される（#1108）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
-    /// 情報（青）
+    /// 情報（`SystemFillColorAttention` = 青）
     Info,
-    /// 成功（緑）
+    /// 成功（`SystemFillColorSuccess` = 緑）
     Success,
-    /// 警告（オレンジ）
+    /// 警告（`SystemFillColorCaution` = アンバー）
     Warning,
-    /// エラー（赤）
+    /// エラー（`SystemFillColorCritical` = 赤）
     Error,
+}
+
+/// トーストの配色（`COLORREF` = 0x00BBGGRR）。
+///
+/// [`ColorTokens`] からの薄い導出ビュー。`LayoutController::apply_theme_all` が
+/// [`ToastManager::apply_theme`] へ配る（#1108）。
+#[derive(Clone, Copy)]
+pub struct ToastColors {
+    /// 本体背景。
+    pub bg: COLORREF,
+    /// メッセージのテキストと、ハイコントラストの種別グリフ。
+    pub text: COLORREF,
+    /// 外周 1px の枠線。
+    pub border: COLORREF,
+    /// [`ToastKind::Info`] のアクセント。
+    pub info: COLORREF,
+    /// [`ToastKind::Success`] のアクセント。
+    pub success: COLORREF,
+    /// [`ToastKind::Warning`] のアクセント。
+    pub warning: COLORREF,
+    /// [`ToastKind::Error`] のアクセント。
+    pub error: COLORREF,
+    /// ハイコントラスト配色か。真のとき 4 つのアクセントは同値になるため、種別は色ではなく
+    /// [`ToastKind::glyph`] の形で示す。
+    pub high_contrast: bool,
+}
+
+impl ToastColors {
+    /// カラートークンからトースト配色を導出する。
+    pub fn from_tokens(tokens: &ColorTokens) -> Self {
+        Self {
+            // 一覧の上に浮くポップアップなので、面はコンテンツレイヤーではなくウィンドウ
+            // 最下層の地を使う（インフォチップ #896 と同じ扱い）。
+            bg: tokens.solid_background_base,
+            text: tokens.text_primary,
+            border: tokens.control_stroke_default,
+            info: tokens.system_fill_attention,
+            success: tokens.system_fill_success,
+            warning: tokens.system_fill_caution,
+            error: tokens.system_fill_critical,
+            high_contrast: tokens.high_contrast,
+        }
+    }
+}
+
+impl Default for ToastColors {
+    fn default() -> Self {
+        Self::from_tokens(&ColorTokens::default())
+    }
 }
 
 /// トースト表示オプション
@@ -140,13 +191,15 @@ pub struct ToastManager {
     bottom_offset: i32,
     /// 現在の DPI（デフォルト 96）
     dpi: u32,
+    /// 現在のテーマから導出した配色（#1108）
+    colors: ToastColors,
     /// 現在表示中のトースト HWND 一覧（下から上へ積み上げ）
     active_toasts: Vec<HWND>,
 }
 
 impl ToastManager {
     /// `bottom_offset`: ウィンドウ下端から除外する高さ（96 DPI 基準の論理ピクセル）
-    pub fn new(parent: HWND, bottom_offset: i32) -> Self {
+    pub fn new(parent: HWND, bottom_offset: i32, colors: ToastColors) -> Self {
         ensure_class_registered();
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi > 0 { dpi } else { 96 };
@@ -154,6 +207,7 @@ impl ToastManager {
             parent,
             bottom_offset,
             dpi,
+            colors,
             active_toasts: Vec::new(),
         }
     }
@@ -161,6 +215,14 @@ impl ToastManager {
     /// DPI 変更時に呼び出す（`WM_DPICHANGED` ハンドラから）
     pub fn update_dpi(&mut self, dpi: u32) {
         self.dpi = dpi;
+    }
+
+    /// テーマ変更時に配色を差し替える（`LayoutController::apply_theme_all` から, #1108）。
+    ///
+    /// 表示中のトーストは作成時の配色を保持したまま寿命（既定 3 秒）を終える。ダイアログ
+    /// （#903）と同じ「開いている窓は作成時のモードを凍結し、次に開いた窓が新モード」の方針。
+    pub fn apply_theme(&mut self, colors: ToastColors) {
+        self.colors = colors;
     }
 
     /// 論理ピクセルを物理ピクセルに変換する
@@ -188,6 +250,7 @@ impl ToastManager {
             message: message_wide,
             kind: options.kind,
             dpi: self.dpi,
+            colors: self.colors,
             click_uri: options.click_uri,
         });
 
@@ -262,19 +325,45 @@ struct ToastState {
     kind: ToastKind,
     /// 描画時に使う DPI
     dpi: u32,
+    /// 作成時に凍結した配色（#1108）
+    colors: ToastColors,
     /// クリックで開く URI（#803）。`None` ならクリックは閉じるだけ。
     click_uri: Option<String>,
 }
 
 impl ToastKind {
-    /// アクセントバーの色 (COLORREF = 0x00BBGGRR)
-    fn accent_color(self) -> COLORREF {
+    /// 左端アクセントバーの色。ハイコントラストでは 4 種が同値になるため、そちらでは
+    /// バーを描かず [`glyph`](Self::glyph) の形で種別を示す。
+    fn accent_color(self, colors: &ToastColors) -> COLORREF {
         match self {
-            ToastKind::Info => COLORREF(0x00_D4_78_00), // Blue  RGB(0, 120, 212)
-            ToastKind::Success => COLORREF(0x00_10_7C_10), // Green RGB(16, 124, 16)
-            ToastKind::Warning => COLORREF(0x00_10_50_CA), // Orange RGB(202, 80, 16)
-            ToastKind::Error => COLORREF(0x00_1C_2B_C4), // Red   RGB(196, 43, 28)
+            ToastKind::Info => colors.info,
+            ToastKind::Success => colors.success,
+            ToastKind::Warning => colors.warning,
+            ToastKind::Error => colors.error,
         }
+    }
+
+    /// ハイコントラストで種別を示す Fluent グリフ（#1108）。
+    ///
+    /// ハイコントラストの配色は「見える／見えない」の 2 値で組まれていて 4 色に塗り分け
+    /// られないため、色ではなく**形**で区別する。
+    fn glyph(self) -> u16 {
+        match self {
+            ToastKind::Info => glyph::INFO,
+            ToastKind::Success => glyph::SUCCESS,
+            ToastKind::Warning => glyph::WARNING,
+            ToastKind::Error => glyph::ERROR,
+        }
+    }
+}
+
+/// テキスト左端の余白。ハイコントラストではアクセントバーを描かず、その位置に種別グリフを
+/// 置くため、グリフぶん右へ寄る（#1108）。
+const fn text_left_padding(high_contrast: bool) -> i32 {
+    if high_contrast {
+        TOAST_GLYPH_LEFT_PADDING + TOAST_GLYPH_SIZE + TOAST_GLYPH_TEXT_GAP
+    } else {
+        TOAST_TEXT_LEFT_PADDING
     }
 }
 
@@ -376,36 +465,61 @@ fn paint_toast(hwnd: HWND, state: &ToastState) {
         let _ = GetClientRect(hwnd, &mut rect);
 
         // 背景塗りつぶし
-        let bg_brush = CreateSolidBrush(BG_COLOR);
+        let bg_brush = CreateSolidBrush(state.colors.bg);
         FillRect(hdc, &rect, bg_brush);
         let _ = DeleteObject(bg_brush.into());
 
-        // 左端アクセントバー（DPI スケール済み）
-        let accent_w = scale_px(state.dpi, TOAST_ACCENT_WIDTH);
-        let accent_rect = RECT {
-            left: 0,
-            top: 0,
-            right: accent_w,
-            bottom: rect.bottom,
-        };
-        let accent_brush = CreateSolidBrush(state.kind.accent_color());
-        FillRect(hdc, &accent_rect, accent_brush);
-        let _ = DeleteObject(accent_brush.into());
+        SetBkMode(hdc, BACKGROUND_MODE(TRANSPARENT.0));
+        SetTextColor(hdc, state.colors.text);
+
+        if state.colors.high_contrast {
+            // ハイコントラストではアクセントバーを描かず、その位置に種別グリフを置く（#1108）。
+            // 色で 4 種を分けられない配色なので、形で区別する。
+            let glyph_px = scale_px(state.dpi, TOAST_GLYPH_SIZE);
+            let glyph_left = scale_px(state.dpi, TOAST_GLYPH_LEFT_PADDING);
+            let mut glyph_rect = RECT {
+                left: glyph_left,
+                top: 0,
+                right: glyph_left + glyph_px,
+                bottom: rect.bottom,
+            };
+            // HFONT はキャッシュの所有物なので破棄せず、元のフォントへ戻すだけにする。
+            let glyph_font = glyph_icon::icon_font(glyph_icon::round_size(glyph_px));
+            let old_glyph_font = SelectObject(hdc, glyph_font.into());
+            let mut glyph_buf = [state.kind.glyph(), 0];
+            DrawTextW(
+                hdc,
+                &mut glyph_buf,
+                &mut glyph_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_glyph_font);
+        } else {
+            // 左端アクセントバー（DPI スケール済み）
+            let accent_w = scale_px(state.dpi, TOAST_ACCENT_WIDTH);
+            let accent_rect = RECT {
+                left: 0,
+                top: 0,
+                right: accent_w,
+                bottom: rect.bottom,
+            };
+            let accent_brush = CreateSolidBrush(state.kind.accent_color(&state.colors));
+            FillRect(hdc, &accent_rect, accent_brush);
+            let _ = DeleteObject(accent_brush.into());
+        }
 
         // 枠線（1px、FrameRect は論理ピクセル 1 単位）
-        let border_brush = CreateSolidBrush(BORDER_COLOR);
+        let border_brush = CreateSolidBrush(state.colors.border);
         FrameRect(hdc, &rect, border_brush);
         let _ = DeleteObject(border_brush.into());
 
         // テキスト描画
         let mut text_rect = RECT {
-            left: scale_px(state.dpi, TOAST_TEXT_LEFT_PADDING),
+            left: scale_px(state.dpi, text_left_padding(state.colors.high_contrast)),
             top: 0,
             right: rect.right - scale_px(state.dpi, TOAST_TEXT_RIGHT_PADDING),
             bottom: rect.bottom,
         };
-        SetBkMode(hdc, BACKGROUND_MODE(TRANSPARENT.0));
-        SetTextColor(hdc, TEXT_COLOR);
 
         // 補助情報トーストはタイプランプの Caption（Segoe UI Variable Small 12px）。
         let h_font = crate::presentation::theme::typography::create_font(
@@ -433,5 +547,129 @@ fn paint_toast(hwnd: HWND, state: &ToastState) {
         SelectObject(hdc, old_obj);
         let _ = DeleteObject(h_font.into());
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::theme::{AccentColors, SystemColors};
+
+    const KINDS: [ToastKind; 4] = [
+        ToastKind::Info,
+        ToastKind::Success,
+        ToastKind::Warning,
+        ToastKind::Error,
+    ];
+
+    fn light() -> ToastColors {
+        ToastColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT))
+    }
+
+    fn dark() -> ToastColors {
+        ToastColors::from_tokens(&ColorTokens::new(true, AccentColors::DEFAULT))
+    }
+
+    /// ハイコントラスト黒に近い合成システム配色。`GetSysColor` に依存せず導出規則だけを見る。
+    fn high_contrast() -> ToastColors {
+        ToastColors::from_tokens(&ColorTokens::high_contrast(SystemColors {
+            window: COLORREF(0x00_00_00_00),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        }))
+    }
+
+    /// 実際に画面へ出る種別の識別子。ハイコントラストはグリフ（形）、それ以外はアクセント（色）。
+    /// `paint_toast` の分岐と対にしてあり、片方だけ描くという実装をそのまま表している。
+    fn discriminator(kind: ToastKind, colors: &ToastColors) -> u32 {
+        if colors.high_contrast {
+            kind.glyph() as u32
+        } else {
+            kind.accent_color(colors).0
+        }
+    }
+
+    #[test]
+    fn every_palette_keeps_the_four_kinds_apart() {
+        // 受け入れ条件の核心: ハイコントラストでも `ToastKind` の区別が失われないこと。
+        for colors in [light(), dark(), high_contrast()] {
+            for (i, a) in KINDS.iter().enumerate() {
+                for b in &KINDS[i + 1..] {
+                    assert_ne!(
+                        discriminator(*a, &colors),
+                        discriminator(*b, &colors),
+                        "high_contrast={} で区別できない種別の組がある",
+                        colors.high_contrast
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_gives_up_color_and_leans_on_shape() {
+        // ハイコントラストでは 4 色が同値へ潰れる（そこに頼ってはいけない）。
+        let hc = high_contrast();
+        assert!(hc.high_contrast);
+        for kind in KINDS {
+            assert_eq!(kind.accent_color(&hc), hc.info);
+        }
+        // 逆にライト/ダークではグリフを描かないので、色が唯一の識別子になる。
+        for colors in [light(), dark()] {
+            assert!(!colors.high_contrast);
+            for (i, a) in KINDS.iter().enumerate() {
+                for b in &KINDS[i + 1..] {
+                    assert_ne!(a.accent_color(&colors), b.accent_color(&colors));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_palette_keeps_the_message_and_frame_visible() {
+        for colors in [light(), dark(), high_contrast()] {
+            assert_ne!(colors.text, colors.bg, "文字が地に沈んでいる");
+            assert_ne!(colors.border, colors.bg, "枠が地に沈んでいる");
+            for kind in KINDS {
+                assert_ne!(
+                    kind.accent_color(&colors),
+                    colors.bg,
+                    "アクセントが地に沈んでいる"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn palette_follows_light_and_dark() {
+        // ライト向けの色をそのまま暗い地へ出さない（ダーク対を持つこと）。
+        let (l, d) = (light(), dark());
+        assert_ne!(l.bg, d.bg);
+        assert_ne!(l.text, d.text);
+        for kind in KINDS {
+            assert_ne!(kind.accent_color(&l), kind.accent_color(&d));
+        }
+    }
+
+    #[test]
+    fn high_contrast_makes_room_for_the_kind_glyph() {
+        // 非ハイコントラストの余白は従来どおり（アクセントバー + 内側パディング）。
+        assert_eq!(text_left_padding(false), TOAST_TEXT_LEFT_PADDING);
+        // ハイコントラストではグリフの右端より先からテキストが始まる（重ならない）。
+        assert!(text_left_padding(true) >= TOAST_GLYPH_LEFT_PADDING + TOAST_GLYPH_SIZE);
+        // 左右の余白を引いてもテキスト領域が残る。
+        assert!(text_left_padding(true) + TOAST_TEXT_RIGHT_PADDING < TOAST_WIDTH);
+    }
+
+    #[test]
+    fn kind_glyphs_are_all_distinct() {
+        for (i, a) in KINDS.iter().enumerate() {
+            for b in &KINDS[i + 1..] {
+                assert_ne!(a.glyph(), b.glyph());
+            }
+        }
     }
 }
