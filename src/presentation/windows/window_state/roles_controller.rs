@@ -27,6 +27,33 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
         || (path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str))
 }
 
+/// ビューの 1 行から、解決層へ登録する [`RoleItem`](crate::application::roles_updater::RoleItem)
+/// を作る。クラウドセクション（`cloud://`, #656）のサービス項目は SVG アイコン適用済みなので
+/// `None`（解決対象外。フォルダーアイコンで上書きされるのを防ぐ）。
+///
+/// 列挙完了時の全件 seed（[`RolesController::seed_role_items_for_pane`]）とストリーミング後続
+/// バッチの追記（[`RolesController::append_role_items_for_pane`]）が**同じ規則で登録する**ための
+/// 共有点。ここが分かれると、同じ一覧の中で行によって `is_virtual` の判定が変わり、一部の行だけ
+/// 実パスをシェル API へ渡してしまう。
+fn build_role_item(
+    stable_id: usize,
+    item: &crate::domain::FileItem,
+    is_cloud_section: bool,
+) -> Option<crate::application::roles_updater::RoleItem> {
+    let path_str = item.path.to_string_lossy();
+    if is_cloud_section && crate::application::navigator::service_svg_id(&path_str).is_some() {
+        return None;
+    }
+    let is_virtual = resolves_as_virtual(&item.path);
+    Some(crate::application::roles_updater::RoleItem {
+        index: stable_id,
+        path: item.path.clone(),
+        file_type: item.file_type,
+        name: item.name.clone(),
+        is_virtual,
+    })
+}
+
 pub struct RolesController;
 
 impl RolesController {
@@ -60,22 +87,8 @@ impl RolesController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
-        let tab = pane.active_tab();
-        let view_id = tab.view_id;
-        // `entry.items` は表示順で保持し、各 `RoleItem.index` は安定 ID（source index）にする。
-        // 解決結果の `apply_resolved_icon` / icon_overrides も同じ安定 ID で引く (#548)。新規列挙時は
-        // モデルの order が恒等（表示 index == source index）。列ヘッダー再ソート（#540 Phase 2）後は
-        // 安定 ID が表示順とは別物（source index）になるため、表示順は走査順 i、安定キーは
-        // `for_each_item` が渡す stable_id を使う。
-        // 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
-        // 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
-        // クラウドセクション（cloud://, #656）の一覧か。該当項目は SVG アイコン適用済み
-        // （apply_cloud_section_icons）のためロール解決対象から外す（フォルダーアイコンで
-        // 上書きされるのを防ぐ）。
-        let is_cloud_section =
-            crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
-        let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
-        if let Some(lv) = tab.list_view.as_ref() {
+        let view_id = pane.active_tab().view_id;
+        if let Some(lv) = pane.active_tab().list_view.as_ref() {
             // #535: このフォルダーの保存済みモードをビューへ適用する（詳細⇄グリッド）。以降の
             // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
             // 同一モードなら set_view_mode は no-op（スクロール・選択は保持）。
@@ -93,30 +106,7 @@ impl RolesController {
                     .as_ref()
                     .unwrap_or(&std::collections::BTreeMap::new()),
             );
-            lv.for_each_item(&mut |_i, stable_id, item| {
-                let path_str = item.path.to_string_lossy();
-                if is_cloud_section
-                    && crate::application::navigator::service_svg_id(&path_str).is_some()
-                {
-                    return;
-                }
-                let is_virtual = resolves_as_virtual(&item.path);
-                role_items.push(crate::application::roles_updater::RoleItem {
-                    index: stable_id,
-                    path: item.path.clone(),
-                    file_type: item.file_type,
-                    name: item.name.clone(),
-                    is_virtual,
-                });
-            });
         }
-
-        let viewport = pane
-            .active_tab()
-            .list_view
-            .as_ref()
-            .map(|lv| lv.viewport_range())
-            .unwrap_or_default();
         // #535: グリッド表示のフォルダーだけサムネイル生成ゲートを ON にする。以降の
         // submit_role_jobs / update_viewport が可視範囲へ Thumbnail を投入する（詳細は Icon のみ）。
         let want_thumbnails =
@@ -125,7 +115,88 @@ impl RolesController {
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, want_thumbnails);
+        RolesController::seed_role_items_for_pane(state, pane_index);
+    }
+
+    /// 当該ペインのアクティブタブの一覧を表示順に走査して `roles_updater` へ**全件登録し直し**、
+    /// 現在の可視範囲へ解決ジョブを投入する。`set_items` 経由なので、遷移元フォルダーの in-flight
+    /// ジョブはキャンセルされ `resolved` もクリアされる。
+    ///
+    /// 保存済み表示設定（表示モード／可視カラム／列幅）の適用とサムネイルゲートは**含まない**。
+    /// 列挙完了経路は [`Self::seed_roles_updater_for_pane`] がそれらを適用したうえでここを呼び、
+    /// ストリーミング初回バッチ（`handle_list_dir_partial`）は `ensure_visible` より前に自分で
+    /// 適用済みなのでここだけを呼ぶ（#1121）。どちらも投入範囲はこの時点の `viewport_range()`
+    /// ＝プログラム的スクロール後の可視範囲になる。
+    pub(crate) fn seed_role_items_for_pane(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab();
+        let view_id = tab.view_id;
+        // `entry.items` は表示順で保持し、各 `RoleItem.index` は安定 ID（source index）にする。
+        // 解決結果の `apply_resolved_icon` / icon_overrides も同じ安定 ID で引く (#548)。新規列挙時は
+        // モデルの order が恒等（表示 index == source index）。列ヘッダー再ソート（#540 Phase 2）後は
+        // 安定 ID が表示順とは別物（source index）になるため、表示順は走査順 i、安定キーは
+        // `for_each_item` が渡す stable_id を使う。
+        // 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
+        // 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
+        let is_cloud_section =
+            crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
+        let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
+        let mut viewport = crate::application::roles_updater::ViewportRange::default();
+        if let Some(lv) = tab.list_view.as_ref() {
+            lv.for_each_item(&mut |_i, stable_id, item| {
+                if let Some(role) = build_role_item(stable_id, item, is_cloud_section) {
+                    role_items.push(role);
+                }
+            });
+            viewport = lv.viewport_range();
+        }
         RolesController::submit_role_jobs(state, view_id, Some(role_items), viewport);
+    }
+
+    /// ストリーミング列挙（#533）の後続バッチで**末尾へ追記された行**（表示位置
+    /// `from_display_index` 以降）を解決層へ登録し、現在の可視範囲へ投入する（#1121）。
+    ///
+    /// 再 seed（`set_items`）ではなく追記なのは、初回バッチ以降に解決済み／投入済みになった行を
+    /// 保つため。毎バッチ全件 seed し直すと、解決済みの行まで取り消して投入し直すことになる
+    /// （ローカル FS は 256 件ごとに 1 バッチ）。
+    ///
+    /// `FlatItemModel::append_items` は即時フィルタ（#642）が有効でも可視ビューの末尾へ足すため、
+    /// 追記分は必ず `from_display_index` 以降に並ぶ。
+    pub(crate) fn append_role_items_for_pane(
+        state: &mut WindowState,
+        pane_index: usize,
+        from_display_index: usize,
+    ) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab();
+        let view_id = tab.view_id;
+        let is_cloud_section =
+            crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+        // `lv` の借用（＝`state` の不変借用）を抱えたまま `roles_updater` を可変借用できないため、
+        // 追記分を `(表示位置, RoleItem)` で先に集めてから登録する。
+        let count = lv.get_item_count().max(0) as usize;
+        let mut appended: Vec<(usize, crate::application::roles_updater::RoleItem)> = Vec::new();
+        for i in from_display_index..count {
+            let Some(item) = lv.item_at(i) else {
+                continue;
+            };
+            let stable_id = lv.stable_id(i).unwrap_or(i);
+            if let Some(role) = build_role_item(stable_id, &item, is_cloud_section) {
+                appended.push((i, role));
+            }
+        }
+        let viewport = lv.viewport_range();
+        for (pos, role) in appended {
+            state.ui.roles_updater.insert_role_item(view_id, pos, role);
+        }
+        RolesController::submit_role_jobs(state, view_id, None, viewport);
     }
 
     /// 列ヘッダーソートを **同期で** 適用する（#540 Phase 2b 経路B）。小さい一覧と、背景ソートが

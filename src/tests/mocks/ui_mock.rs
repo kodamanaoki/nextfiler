@@ -46,6 +46,14 @@ pub struct MockListView {
     /// `Box<dyn ListViewOperation>` へ入れた後は中を覗けないため、`inline_rename_at` と同じく
     /// 差し込む前にこのハンドルを複製して観測する。
     pub viewport: Arc<Mutex<Option<(usize, usize)>>>,
+    /// 安定 ID の起点（既定 0 ＝表示 index 恒等）。`stable_id` / `for_each_item` はこの値を足した
+    /// 値を返す（#1121）。
+    ///
+    /// 実モデルの安定 ID は source index（アリーナ index）で、保存済みソート適用後や
+    /// `append_items` 後は**表示 index と一致しない**。恒等のままだと、呼び出し側が安定 ID の
+    /// 代わりに表示 index を使ってしまう取り違え（#548 が避けた誤適用）がテストを素通りする。
+    /// 非 0 を入れると両者が食い違う状況を作れる。
+    pub stable_id_base: Arc<Mutex<usize>>,
 }
 
 impl MockListView {
@@ -63,7 +71,14 @@ impl MockListView {
             placeholder: Arc::new(Mutex::new(ViewPlaceholder::None)),
             inline_rename_at: Arc::new(Mutex::new(None)),
             viewport: Arc::new(Mutex::new(None)),
+            stable_id_base: Arc::new(Mutex::new(0)),
         }
+    }
+
+    /// 安定 ID を「表示 index + `base`」にする（#1121）。表示 index と安定 ID を意図的に食い違わせ、
+    /// 呼び出し側がどちらをキーに使っているかをテストで固定するために使う。
+    pub fn set_stable_id_base(&self, base: usize) {
+        *self.stable_id_base.lock().unwrap() = base;
     }
 
     /// 可視範囲を表示 index の半開区間 `[start, end)` に固定する（#1116）。以後
@@ -139,13 +154,38 @@ impl ListViewOperation for MockListView {
         *self.selected_index.lock().unwrap() = (model.count() > 0).then_some(0);
         self.checked_indices.lock().unwrap().clear();
     }
+    fn append_streaming_batch(&self, items: Vec<FileItem>) {
+        // 実ビュー（#533）と同じく**到着順のまま末尾へ追記**し、件数だけ増やす（選択・可視範囲の
+        // 窓は動かさない）。既定の no-op のままにすると、後続バッチの行がロール解決層へ登録されない
+        // 取りこぼし（#1121）がテストを素通りする。
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("append_streaming_batch({})", items.len()));
+        let mut names = self.items.lock().unwrap();
+        let mut model_items = self.model_items.lock().unwrap();
+        let mut unfiltered = self.unfiltered_items.lock().unwrap();
+        for item in items {
+            names.push(item.name.clone());
+            unfiltered.push(item.clone());
+            model_items.push(item);
+        }
+        *self.item_count.lock().unwrap() = model_items.len() as i32;
+    }
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.model_items.lock().unwrap().get(index).cloned()
     }
+    fn stable_id(&self, index: usize) -> Option<usize> {
+        // 安定 ID は表示 index + `stable_id_base`（既定 0 ＝恒等）。既定の `None` を返したままだと、
+        // 呼び出し側の `unwrap_or(i)` フォールバックに隠れて安定 ID の取り違えが観測できない。
+        let base = *self.stable_id_base.lock().unwrap();
+        (index < self.model_items.lock().unwrap().len()).then(|| index + base)
+    }
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
-        // モックは安定 ID を表示 index 恒等として渡す（実モデルの source index 相当）。
+        // 安定 ID（実モデルの source index 相当）は表示 index + `stable_id_base` で渡す。
+        let base = *self.stable_id_base.lock().unwrap();
         for (i, item) in self.model_items.lock().unwrap().iter().enumerate() {
-            f(i, i, item);
+            f(i, i + base, item);
         }
     }
     fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {

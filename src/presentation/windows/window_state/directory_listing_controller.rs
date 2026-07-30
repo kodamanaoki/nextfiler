@@ -816,6 +816,9 @@ impl DirectoryListingController {
             None
         };
 
+        // 後続バッチで追記された行が並び始める表示位置（#1121）。初回バッチは `None`。
+        let mut appended_from: Option<usize> = None;
+
         if is_first {
             // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する
             // （単一ソース化 #625: 一覧の保持先はモデルのみ）。検索結果（`search://`）なら「場所」列
@@ -860,11 +863,9 @@ impl DirectoryListingController {
             // 表示モード・列構成が確定してから選択を戻す（`ensure_visible` の行高が確定する）。
             // 探索はモデル反映後の表示順で行う（保存済みソートは初回バッチにも適用される）。
             //
-            // ここの `ensure_visible` のスクロール後にロール解決の可視範囲を更新しては**いけない**
-            // （#1116）。`roles_updater` の items は列挙完了時の `seed_roles_updater_for_pane` でしか
-            // 差し替わらないため、ストリーミング中は**遷移元フォルダーの items** が載ったままで、
-            // 投入すると別フォルダーのアイコンが安定 ID 経由で新モデルの無関係な行へ載る。完了時の
-            // seed がスクロール後の `viewport_range()` を読むので、そこで正しく解決される。
+            // `ensure_visible` は親へ可視範囲変化を通知しない（#1116）ので、スクロール後に現れた行
+            // への投入は下のロール解決 seed（#1121）が担う。seed はここより後で `viewport_range()`
+            // を読むため、ここで明示的に呼ぶ必要はない。
             if let Some(index) = restore
                 .as_ref()
                 .and_then(|r| find_row(lv.as_ref(), r.path.as_deref(), r.name.as_deref()))
@@ -881,7 +882,9 @@ impl DirectoryListingController {
                 tab.navigator.begin_navigation(commit);
             }
         } else {
-            // 後続バッチ: 末尾へ追記する（モデルのみ, #625）。
+            // 後続バッチ: 末尾へ追記する（モデルのみ, #625）。追記分をロール解決層へ登録するため、
+            // 追記前の件数＝新しい行が並び始める表示位置を控える（#1121）。
+            appended_from = Some(lv.get_item_count().max(0) as usize);
             lv.append_streaming_batch(items);
         }
 
@@ -905,6 +908,20 @@ impl DirectoryListingController {
                 .ui
                 .roles_updater
                 .set_thumbnails_enabled(view_id, want_thumbnails);
+        }
+
+        // #1121: ロール解決層を今表示しているモデルへ揃える。初回バッチはモデルを新フォルダーへ
+        // 差し替えたので **seed し直す**（`set_items` が遷移元フォルダーの in-flight ジョブを
+        // キャンセルし `resolved` をクリアする）。これを欠くと、列挙完了までのあいだ可視範囲が
+        // 変わるたびに遷移元の items へ解決ジョブが走り、`view_id` はタブ固有で不変なので安定 ID が
+        // 一致する新モデルの無関係な行へ旧フォルダーのアイコンが載る（かつ旧フォルダーで解決済み
+        // だった安定 ID は「解決済み」と見なされ、遷移先では仮アイコンのまま残る）。後続バッチは
+        // 追記分だけ登録する。サムネイルゲートを更新した**後**に投入することで、初回バッチで
+        // 確定した表示モードに応じた種別（Icon のみ / Icon+Thumbnail）が投入される。
+        if is_first {
+            RolesController::seed_role_items_for_pane(state, pane_idx);
+        } else if let Some(from) = appended_from {
+            RolesController::append_role_items_for_pane(state, pane_idx, from);
         }
 
         if pane_idx == state.ui.pane_manager.active_pane_index {
@@ -1012,8 +1029,10 @@ mod tests {
     use crate::application::job_manager::{JobId, ListDirCompletion, ListDirPartial};
     use crate::application::navigator::{NavKind, PreparedListing};
     use crate::presentation::windows::window_state::pane_test_support::{
-        FixedConfigStore, attach_mock_list_view, attach_mock_list_view_observed, create_test_state,
-        mk_item, nav_commit,
+        FixedConfigStore, ViewportHandle, attach_mock_list_view, attach_mock_list_view_observed,
+        attach_mock_list_view_with_viewport, attach_mock_list_view_with_viewport_and_stable_base,
+        create_test_state, enable_role_resolve_jobs, icon_role_submitted, mk_item, nav_commit,
+        seed_list_with_viewport,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1733,6 +1752,226 @@ mod tests {
                 .active_tab()
                 .pending_selection
                 .is_none()
+        );
+    }
+
+    // ─── ストリーミング列挙中のロール解決（#1121） ───────────────────────────
+
+    /// 遷移元フォルダーの一覧を `rows` 行だけ見える状態で表示し、ロール解決を seed 済みにする。
+    /// 続けて `job` の初回バッチを流すテストの共通前提。返り値は可視範囲の窓の観測ハンドル。
+    fn seeded_previous_folder(state: &mut WindowState, rows: usize) -> ViewportHandle {
+        let items: Vec<FileItem> = (0..50)
+            .map(|i| mk_item(&format!("old_{i:02}.txt")))
+            .collect();
+        seed_list_with_viewport(state, items, rows)
+    }
+
+    /// 遷移先の初回バッチ（`items` 件）を流す。
+    fn stream_first_batch(state: &mut WindowState, job: JobId, items: Vec<FileItem>) {
+        let fs = state.services.file_system.clone();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        DirectoryListingController::handle_list_dir_partial(
+            state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items,
+                nav: Some(nav_commit("C:\\target", fs, NavKind::Push)),
+            },
+        );
+    }
+
+    /// #1121 の核（前半）: 初回バッチで `set_model` した時点でロール解決層も seed し直し、
+    /// **遷移元フォルダーの in-flight ジョブを取り消す**こと。
+    ///
+    /// 残したままだと、`view_id` はタブ固有で不変なので旧フォルダーの解決結果が届いたときに
+    /// `mark_resolved` が true を返し、安定 ID の一致する新モデルの無関係な行へ
+    /// `apply_resolved_icon` が走る（新モデルに存在しない行の投入も生き続ける）。
+    #[test]
+    fn streaming_first_batch_cancels_roles_of_the_previous_folder() {
+        let mut state = create_test_state();
+        let _viewport = seeded_previous_folder(&mut state, 5);
+        assert!(
+            icon_role_submitted(&state, 10),
+            "遷移元で可視範囲＋バッファ（0..15）が投入済みである前提"
+        );
+
+        // 遷移先の初回バッチは 3 件だけ。
+        stream_first_batch(
+            &mut state,
+            JobId::from_raw(7),
+            (0..3).map(|i| mk_item(&format!("new_{i}.txt"))).collect(),
+        );
+
+        // 新モデルに存在しない安定 ID の投入は 1 つも残っていない。
+        for stale in 3..15 {
+            assert!(
+                !icon_role_submitted(&state, stale),
+                "遷移元フォルダーの in-flight（安定 ID {stale}）が残っている"
+            );
+        }
+        // 新しい行には投入されている。
+        for fresh in 0..3 {
+            assert!(
+                icon_role_submitted(&state, fresh),
+                "初回バッチの行（安定 ID {fresh}）へ投入されていない"
+            );
+        }
+    }
+
+    /// #1121 の核（後半）: 初回バッチで遷移元の `resolved` もクリアすること。
+    ///
+    /// 残ると、遷移先の同じ安定 ID は「もう解決済み」と見なされて投入が抑止され、列挙完了時の
+    /// 再 seed までずっと仮アイコンのまま固定される（誤アイコンと対になるもう半分の実害）。
+    #[test]
+    fn streaming_first_batch_clears_resolved_of_the_previous_folder() {
+        let mut state = create_test_state();
+        let _viewport = seeded_previous_folder(&mut state, 5);
+
+        // 遷移元で安定 ID 1 の解決が完了した状態を作る（in-flight → resolved）。
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        RolesController::handle_role_resolved(
+            &mut state,
+            crate::application::job_manager::RoleResolvedPayload {
+                view_id,
+                index: 1,
+                kind: crate::application::roles_updater::RoleKind::Icon,
+                value: crate::application::roles_updater::RoleValue::Icon(
+                    crate::application::item_model::IconRef::plain(42),
+                ),
+            },
+        );
+        assert!(
+            !icon_role_submitted(&state, 1),
+            "解決済みは in-flight から外れている前提"
+        );
+
+        stream_first_batch(
+            &mut state,
+            JobId::from_raw(7),
+            (0..3).map(|i| mk_item(&format!("new_{i}.txt"))).collect(),
+        );
+
+        assert!(
+            icon_role_submitted(&state, 1),
+            "遷移元で解決済みだった安定 ID が遷移先で再投入されていない（resolved が残っている）"
+        );
+    }
+
+    /// 後続バッチで追記された行も解決層へ登録し、可視範囲に入っていれば投入すること（#1121）。
+    ///
+    /// 追記分を登録しないと `roles_updater` の items は初回バッチのままで、`padded_range` が
+    /// items 件数でクランプされるため、末尾側の行はどれだけスクロールしても投入されない。
+    #[test]
+    fn streaming_appended_rows_get_roles_submitted() {
+        let mut state = create_test_state();
+        let viewport = attach_mock_list_view_with_viewport(&mut state, 5);
+        enable_role_resolve_jobs(&mut state);
+        let job = JobId::from_raw(3);
+
+        // 初回バッチ 5 件。
+        stream_first_batch(
+            &mut state,
+            job,
+            (0..5).map(|i| mk_item(&format!("a{i:02}.txt"))).collect(),
+        );
+        // 後続バッチ 20 件（nav は初回のみ載る）。
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: (5..25).map(|i| mk_item(&format!("a{i:02}.txt"))).collect(),
+                nav: None,
+            },
+        );
+
+        // 窓は先頭 5 行のままなので、追記直後に投入されるのは可視範囲＋バッファ（0..15）。
+        assert!(
+            icon_role_submitted(&state, 14),
+            "後続バッチの行が解決層へ登録されていない"
+        );
+        assert!(
+            !icon_role_submitted(&state, 24),
+            "バッファ外はまだ投入しない"
+        );
+
+        // 末尾までスクロールすれば、そこも投入される（追記分が items に居ることの裏付け）。
+        *viewport.lock().unwrap() = Some((20, 25));
+        RolesController::update_roles_viewport_for_active_tab(&mut state, 0);
+        assert!(
+            icon_role_submitted(&state, 24),
+            "スクロールで現れた追記分の行へ投入されていない"
+        );
+    }
+
+    /// 追記分の登録は**安定 ID** をキーにすること（#1121）。表示 index で代用すると、保存済み
+    /// ソート適用後や `append_items` 後（実モデルの安定 ID ＝ source index は表示 index と一致
+    /// しない）に、解決結果が別の行へ適用される（#548 が避けた誤適用）。
+    #[test]
+    fn streaming_appended_rows_are_keyed_by_stable_id() {
+        let mut state = create_test_state();
+        // 安定 ID を表示 index + 1000 にして、両者の取り違えが観測できるようにする。
+        let _viewport = attach_mock_list_view_with_viewport_and_stable_base(&mut state, 5, 1000);
+        enable_role_resolve_jobs(&mut state);
+        let job = JobId::from_raw(4);
+
+        stream_first_batch(
+            &mut state,
+            job,
+            (0..5).map(|i| mk_item(&format!("a{i:02}.txt"))).collect(),
+        );
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: (5..25).map(|i| mk_item(&format!("a{i:02}.txt"))).collect(),
+                nav: None,
+            },
+        );
+
+        // 可視範囲＋バッファ（表示 0..15）の追記行は安定 ID 1000..1015 で登録される。
+        assert!(
+            icon_role_submitted(&state, 1014),
+            "追記分が安定 ID で登録されていない"
+        );
+        assert!(
+            !icon_role_submitted(&state, 14),
+            "安定 ID の代わりに表示 index をキーにしている"
+        );
+    }
+
+    /// 初回バッチの選択復帰（#1049）が起こすプログラム的スクロールの先にも投入されること。
+    ///
+    /// #1116 では「ストリーミング中の `roles_updater` は遷移元を指している」ため、ここでの投入を
+    /// **意図的に避けていた**（`docs/specs/ui/listview.md` の例外）。#1121 で初回バッチが seed し直す
+    /// ようになり、その例外が不要になったことの回帰テスト。
+    #[test]
+    fn streaming_first_batch_submits_roles_after_selection_scroll() {
+        let mut state = create_test_state();
+        let viewport = attach_mock_list_view_with_viewport(&mut state, 5);
+        enable_role_resolve_jobs(&mut state);
+        let job = JobId::from_raw(9);
+
+        // 復帰したい行は初回バッチの末尾（到着順 29 番目）。`ensure_visible` で窓が末尾へ動く。
+        set_hint(&mut state, job, Some("a29.txt"), None);
+        stream_first_batch(
+            &mut state,
+            job,
+            (0..30).map(|i| mk_item(&format!("a{i}.txt"))).collect(),
+        );
+
+        assert_eq!(
+            *viewport.lock().unwrap(),
+            Some((25, 30)),
+            "選択復帰のスクロールで窓が末尾へ動いていること"
+        );
+        assert!(
+            icon_role_submitted(&state, 29),
+            "スクロール後に現れた復帰先の行へ投入されていない"
         );
     }
 }
