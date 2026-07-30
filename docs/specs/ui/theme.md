@@ -57,7 +57,7 @@ font_size = 12
 | `Theme` | 実行時のテーマ情報（`mode`, `font_family`, `font_size`, `dpi`）と現在の `ColorTokens`。`ThemeConfig` から `Theme::new()` で構築 |
 | `ColorTokens` | **アプリ内の描画色の単一ソース**（`theme/color_tokens.rs`）。ライト/ダークは Fluent 実値を不透明な下地へ事前合成して作り、ハイコントラストは `SystemColors` から作る（§2.5） |
 | `TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` | 各コンポーネントの配色。いずれも `from_tokens(&ColorTokens)` による薄い導出ビュー |
-| `TipPalette` / `ToastColors` | 同じく `from_tokens(&ColorTokens)` の導出ビュー。自前描画のポップアップ（InfoTip #896 / トースト #1108）は `theme.rs` ではなく各コンポーネント側に配色型を持つ |
+| `TipPalette` / `ToastColors` / `PreviewColors` | 同じく `from_tokens(&ColorTokens)` の導出ビュー。自前描画のポップアップ・ペイン（InfoTip #896 / トースト #1108 / プレビュー #1109）は `theme.rs` ではなく各コンポーネント側に配色型を持つ |
 
 ---
 
@@ -172,8 +172,8 @@ hover を枠にするのは、**前景色を差し替えられない箇所があ
 
 - メニュー項目のアイコン（#678）は `text_primary` 色のビットマップを `MENUITEMINFO::hbmpItem` へ
   渡すため、項目がハイライトされている間はコントラストが落ちうる。
-- トースト通知（`toast_notification.rs`）とプレビューペインのプレースホルダー
-  （`preview_host.rs`）は配色がハードコードで、ダークモードにも未対応。本 Issue の範囲外。
+- プレビューペインで `IPreviewHandler`（#849）がホストする実プレビュー内容（PDF 等）の配色は
+  ハンドラー側の領分。ホストが描くプレースホルダーは追随する（#1109）。
 
 ---
 
@@ -252,6 +252,8 @@ pub struct ThemeState {
 5. 既存フォントを破棄し、`create_font()` / `create_system_menu_font()` / `create_text_font()` で再生成
 6. 各コントロール（ListView / TabControl / TreeView / StatusBar / AddressBar / Breadcrumb /
    Toolbar / DriveBar）へ配色・フォントを適用
+7. 自前描画で `HWND` を別に持つもの（トースト #1108 / プレビューホスト #1109）へ配色を配る。
+   親クライアント領域の無効化は子ウィンドウへ伝播しないため、受け取った側が自身を無効化する
 
 これにより、再起動なしでアプリ全体のテーマが切り替わる。**起動時・設定適用・システム設定変更
 （ライト/ダーク・アクセント・ハイコントラスト）・DPI 変更のすべてがこの 1 点を通る。**
