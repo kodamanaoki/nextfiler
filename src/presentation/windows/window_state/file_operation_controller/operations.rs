@@ -2320,10 +2320,35 @@ impl FileOperationController {
     ///
     /// `JobManager` が無い場合（テスト・ヘッドレス）は解決を投入できないので何もしない。
     ///
+    /// **`..`（`ParentDir`）にカーソルがあるときは何もしない**（#1103）。`..` の `FileItem` は
+    /// **path が親フォルダー自身**（`local_filesystem/query.rs` の合成）なので、通すと親フォルダー
+    /// そのものを複製する操作になる。しかも複製先はカレントではなく**祖父フォルダー**になる——
+    /// ローカル FS の [`duplicate_item`] は `dest_dir` を使わず `src.parent()` から複製先を導出
+    /// するため（階層パス FS は Graph / Dropbox も同様）。実機では自己包含にならないので
+    /// エラーもトーストも出ずに完走し、複製物はカレントの一覧に現れないまま親フォルダー一式の
+    /// コピーが隣に残る。インラインリネーム（`start_inline_rename_at`）・一括リネーム
+    /// （#935）・削除（#862）と同じく入口で落とす。
+    ///
     /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
+    /// [`duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize) {
+        // 直前の解決が未完了なら破棄する（どのペインの分でも。待ちは 1 個しか持たないので、
+        // 残しても受信側で捨てられる）。連打で入力ダイアログが後から次々開くのを防ぐ。
+        //
+        // **対象を採るより先に行う**（#1103 レビュー）。空振りする経路——`..`・対象なし・ペイン
+        // 不在——でも打鍵は起きているので、古い待ちを残してはいけない。残すと、遅いクラウド FS で
+        // 通常項目の名前を解決している最中にカーソルを `..` へ移して複製を押した場合、
+        // `in_flight_duplicate_name` も `view_id` も変わらないまま古い結果が
+        // [`Self::handle_duplicate_name_resolved`] の陳腐化判定 2 段を通り、「`..` ではダイアログ
+        // も開かない」という契約を破って前の項目の複製ダイアログが後から開く。
+        if let Some((_, old)) = state.ui.in_flight_duplicate_name.take()
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(old);
+        }
         let Some((source, display_name)) =
             NavigationController::get_focused_item(state, active_idx)
+                .filter(|item| item.file_type != crate::domain::FileType::ParentDir)
                 .map(|item| (item.path.clone(), item.name.clone()))
         else {
             LayoutController::restore_focus(state);
@@ -2342,11 +2367,6 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
-        // 直前の解決が未完了なら破棄する（どのペインの分でも。待ちは 1 個しか持たないので、
-        // 残しても受信側で捨てられる）。連打で入力ダイアログが後から次々開くのを防ぐ。
-        if let Some((_, old)) = state.ui.in_flight_duplicate_name.take() {
-            jm.request_cancel(old);
-        }
         let job_id = jm.request_resolve_duplicate_name(DuplicateNameResolveRequest {
             pane_index: active_idx,
             view_id,

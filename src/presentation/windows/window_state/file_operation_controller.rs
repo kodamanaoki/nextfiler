@@ -1062,6 +1062,97 @@ mod tests {
         );
     }
 
+    /// #1103: 親ディレクトリ（`..`）は複製の対象にしない。
+    ///
+    /// `..` の `FileItem` は path が親フォルダー自身なので、通すと親フォルダーを複製する操作に
+    /// なる。しかもローカル FS の `duplicate_item` は `dest_dir` ではなく `src.parent()` から
+    /// 複製先を導出するため、複製物はカレントではなく**祖父フォルダー**に落ちる（実機で確認:
+    /// 自己包含にならないためエラーも出ず完走し、カレントの一覧にも現れない）。解決ジョブを
+    /// 投入する前＝ダイアログが開く前に落ちること。
+    #[test]
+    fn duplicate_ignores_parent_dir_entry() {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::components::specs::ListViewOperation;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+
+        // `..`（path = 親ディレクトリ）にフォーカスがある状態。チェックは 0 件。
+        let items = vec![crate::domain::file_system::FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\parent"),
+            crate::domain::file_system::FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        mock_lv.selected_index.lock().unwrap().replace(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(mock_lv);
+        // JobManager は用意しておく（投入できない状況ではなく、ガードで落ちることを見る）。
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let calls_before = fs.get_calls().len();
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "`..` に対して一意名の解決ジョブを投入してはならない"
+        );
+        assert_eq!(
+            fs.get_calls().len(),
+            calls_before,
+            "`..` の複製で FS を触ってはならない: {:?}",
+            fs.get_calls()
+        );
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "`..` に対して複製の入力ダイアログを開いてはならない"
+        );
+    }
+
+    /// #1103（レビュー指摘）: `..` で空振りするときも、直前の名前解決の待ちを破棄する。
+    ///
+    /// 残すと `handle_duplicate_name_resolved` の陳腐化判定 2 段（`JobId` 一致・`view_id` 一致）
+    /// を古い結果が素通りする。遅いクラウド FS で通常項目の解決中にカーソルを `..` へ移して複製を
+    /// 押すと、「`..` ではダイアログも開かない」契約を破って**前の項目の**複製ダイアログが後から
+    /// 開いてしまう。待ちを外しておけば判定 1 が `None != Some(job_id)` で捨てる。
+    #[test]
+    fn duplicate_on_parent_dir_drops_pending_resolution() {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::components::specs::ListViewOperation;
+
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+
+        let items = vec![crate::domain::file_system::FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\parent"),
+            crate::domain::file_system::FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        mock_lv.selected_index.lock().unwrap().replace(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(mock_lv);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        // 直前の通常項目の解決がまだ走っている状態。
+        let pending = crate::application::job_manager::JobId::from_raw(42);
+        state.ui.in_flight_duplicate_name = Some((0, pending));
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "`..` で空振りするときも直前の解決の待ちを外すべき（古い結果でダイアログが開く）"
+        );
+    }
+
     /// #1087: 解決結果を受け取ってからダイアログを開き、初期値に一意名を入れる。
     /// 確定後の `OperationRecord::Create.created` は `join_child` で組み立てること
     /// （`dest_dir.join(name)` は Windows で `\` を挿し、URL に対して規約を破る。#1086 と同型）。
