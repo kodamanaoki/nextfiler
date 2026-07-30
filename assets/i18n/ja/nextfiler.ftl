@@ -12,6 +12,7 @@ toast-no-registered-folders = 登録フォルダーがありません
 toast-compress-unsupported = この場所は圧縮に対応していません
 toast-extract-unsupported = この場所は展開に対応していません
 toast-attr-unsupported = この場所は属性変更に対応していません
+toast-properties-unsupported = この場所はプロパティの表示に対応していません
 toast-timestamp-unsupported = この場所はタイムスタンプ変更に対応していません
 toast-undo-nothing = これ以上取り消す操作はありません
 toast-redo-nothing = これ以上やり直す操作はありません

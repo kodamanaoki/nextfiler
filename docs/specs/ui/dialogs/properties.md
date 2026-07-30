@@ -11,7 +11,7 @@
 
 | キー | 動作 | 経路 | 実体 |
 | --- | --- | --- | --- |
-| **I** | ファイル情報表示 | `handle_show_file_properties` → `handle_show_path_properties` | Windows シェルの**ネイティブ**プロパティシート |
+| **I** | ファイル情報表示 | `handle_show_file_properties` → `show_path_properties` | Windows シェルの**ネイティブ**プロパティシート |
 | **A** | 属性の一括変更 | `handle_show_properties` | 独自の `PropertyDialog`（3 状態属性チェックボックス） |
 | **T** | タイムスタンプの一括変更 | `handle_update_timestamp` | 独自の `TimestampDialog`（3 日時ピッカー） |
 
@@ -25,12 +25,32 @@ A / T はいずれも**複数選択**（`get_selected_file_items`、選択なし
 
 ## 2. ファイル情報表示（I キー）
 
-`handle_show_path_properties` は、ファイルシステムが `as_shell_actionable()` を返す場合に
+`show_path_properties` は、ファイルシステムが `as_shell_actionable()` を返す場合に
 `ShellActionFileSystem::show_properties(path, hwnd)` を呼び、**Windows 標準のプロパティシート**
 （エクスプローラーと同じダイアログ）を表示する。
 
 - ローカルファイルシステムなど、シェル操作可能な FS でのみ機能する
 - 表示内容・タブ構成は OS のプロパティシートに準ずる（全般・セキュリティ・詳細など）
+
+### 2.1 どの FS で開くか（入口ごと）
+
+**対象がどこに置かれているか**で FS を決める（#1123。かつては入口を問わず
+`services.file_system` ＝ `LocalFileSystem` 固定で、クラウド上の項目でもローカルの
+`ShellExecuteW` に URL / ID が渡って失敗していた）。実行 `X` の分岐（#857）と同じ考え方。
+
+| 入口 | 関数 | FS の決め方 | 渡すパス |
+| --- | --- | --- | --- |
+| 一覧 **I**（`IDM_FILE_INFO`） | `handle_show_file_properties` | そのペインの現在 FS（`Pane::get_current_fs`） | `FileItem.path` |
+| ツリー **I**（`IDM_TREE_INFO`） | `handle_show_tree_properties` | 選択ノードの `VirtualPath` を `Navigator::resolve_fs` で解決 | `VirtualPath::fs_boundary_path()` |
+| IPC `ShowItemProperties` | `handle_show_arg_properties` | `virtual_path_from_arg`（#1078）で解いてから `resolve_fs` | 同上 |
+
+ツリーはペインの現在地と独立に別 FS のノードを指せるため、アクティブペインの FS ではなく
+ノード自身のパスから解決する。`Navigator` はスキームだけで FS を選ぶので、どのペインの
+ルーターを使っても結果は変わらない。
+
+シェル能力を持たない FS（クラウド / 接続型 / アーカイブ内）では**無反応にせず** toast
+（`toast-properties-unsupported`）で非対応を知らせ、FS の解決失敗・プロパティシートの起動失敗は
+`ErrorPresenter` へ載せる（severity に応じてトーストかモーダル）。
 
 ---
 

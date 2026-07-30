@@ -141,9 +141,9 @@ impl FileOpsHandler {
 
         // ===== ツリーフォーカス版（#878）。ツリー選択パスが対象。パス未選択時は no-op。 =====
         if id_val == menu::IDM_TREE_INFO {
-            if let Some(path) = TreeController::get_tree_selected_path(state) {
-                FilePropertiesController::handle_show_path_properties(state, path, window);
-            }
+            // 対象ノードとその FS の解決はコントローラー側（#1123）。ツリーはペインと違う
+            // FS のノードを指せるため、ノードの `VirtualPath` から FS を引く必要がある。
+            FilePropertiesController::handle_show_tree_properties(state, window);
             return Some(LRESULT(0));
         }
         if id_val == menu::IDM_TREE_ATTRIBUTES {
