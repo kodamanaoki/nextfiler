@@ -46,10 +46,10 @@
 | `expand_node(node)` / `collapse_node(node)` | プログラム的な展開／折りたたみ |
 | `is_node_expanded(node)` | 現在展開されているか（ツリー監視の対象収集、#537） |
 | `is_node_visible(node)` | 可視ツリー上に存在するか（＝全祖先が展開済み） |
-| `select_node(node)` | 単独選択・フォーカスし可視へスクロール（選択変化通知は送らない） |
+| `select_node(node)` | 単独選択・フォーカスし可視へスクロール（選択変化通知・可視範囲変化通知は送らない） |
 | `selected_node()` | 現在ユーザー選択されているノードハンドル |
 | `take_pending_expand()` | 展開され子取得待ちのノードを取り出す（`ILVN_EXPAND_NEEDED` 受信時） |
-| `visible_nodes()` | 現在可視なノードハンドル列（ロール解決の対象収集） |
+| `visible_nodes()` | 現在**ビューポート（スクロール範囲）内**にあるノードハンドル列（ロール解決の対象収集）。可視ツリー上にあっても窓の外の行は含まない |
 
 ### インラインリネーム（#1050）
 
@@ -97,6 +97,20 @@
 ノード選択時は `selected_node()`／選択変化通知から `VirtualPath` を解決し、`PaneController::set_path()` でペインのナビゲーションと連動します。
 
 ローカルツリーの再帰監視（#537）は「可視ツリー上かつ展開中」のノードを対象に外部変更を検知し、`AppMessage::TreeFsChanged` で該当ノードを再取得します。
+
+### アイコン解決を投入するタイミング（#1104）
+
+仮アイコン（`file_type` 由来のフォルダーアイコン）から実アイコンへの差し替えは、**ビューポートに入っている未解決ノード**を単位に `TreeController::submit_role_resolves_for_visible_tree_nodes` が投入します。ビューが親へ送る `ILVN_VIEWPORT_CHANGED` はユーザーのスクロールとリサイズだけなので、**それ以外で可視集合が変わる操作のあとは駆動側が明示的に呼ぶ**必要があります。
+
+| 可視集合が変わる操作 | 投入する場所 |
+| --- | --- |
+| ユーザーのスクロール／リサイズ | `ILVN_VIEWPORT_CHANGED` 通知 |
+| 展開・折りたたみ（ロード済みノードの再展開・折りたたみでの繰り上がり） | `ILVN_TREE_EXPANSION_CHANGED` 通知 |
+| 遅延 populate の子取り付け | `handle_tree_expansion_complete` |
+| ナビゲーション追従（祖先の展開＋`select_node` のスクロール） | `sync_tree_with_current_path` |
+| 監視差分の挿入／削除・`refresh_tree_path`・ドライブ／ピンの増減 | 各操作の完了時 |
+
+「親直下かつ呼び出し時点で可視」の子だけを投入すると、同じ操作内であとからスクロールして現れた行や、他の行の増減で繰り上がった行が仮アイコンのまま残ります（#1104）。
 
 ---
 
