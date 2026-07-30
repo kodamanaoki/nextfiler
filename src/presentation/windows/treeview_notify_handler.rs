@@ -53,12 +53,8 @@ pub unsafe fn handle(
         handle_expand_needed(state, window);
         Some(LRESULT(0))
     } else if code == ILVN_TREE_EXPANSION_CHANGED {
-        // 展開/折りたたみでツリー監視 watcher を再追従させる（折りたたみで停止）(#537)。
-        TreeController::reconcile_tree_watchers(state, window);
-        // 展開/折りたたみは可視ビューポートの中身を変える。ロード済みノードの再展開では
-        // `ILVN_EXPAND_NEEDED` が飛ばず、折りたたみでは下の行が繰り上がるため、いずれも
-        // この通知でしか投入の機会が無い (#1104)。
-        TreeController::submit_role_resolves_for_visible_tree_nodes(state);
+        // 監視 watcher の再追従 (#537) と可視ノードのロール解決投入 (#1104)。
+        TreeController::on_tree_expansion_changed(state, window);
         Some(LRESULT(0))
     } else if code == ILVN_VIEWPORT_CHANGED {
         // スクロール/リサイズで可視範囲が変わった。新たに可視になったノードのアイコンを

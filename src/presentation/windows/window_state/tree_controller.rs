@@ -980,6 +980,16 @@ impl TreeController {
             .collect()
     }
 
+    /// 展開/折りたたみでツリーの状態が変わったあとの追従（`ILVN_TREE_EXPANSION_CHANGED` 受信時）。
+    ///
+    /// 監視の張り替え（折りたたみで停止, #537）と、可視ビューポートのロール解決投入（#1104）を
+    /// まとめる。ロード済みノードの再展開では `ILVN_EXPAND_NEEDED` が飛ばず、折りたたみでは下の
+    /// 行が繰り上がるため、いずれもこの通知が唯一の投入機会になる。
+    pub fn on_tree_expansion_changed(state: &mut WindowState, window: HWND) {
+        Self::reconcile_tree_watchers(state, window);
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
+    }
+
     pub fn reconcile_tree_watchers(state: &mut WindowState, window: HWND) {
         // 望ましい監視対象パスを収集する。ビュー無しなら全停止。
         if state.ui.tree_view_state.view.is_none() {
@@ -2825,7 +2835,10 @@ mod tests {
         state: &mut WindowState,
         roots: Vec<(VirtualPath, FileItem)>,
         rows: usize,
-    ) -> (Vec<NodeHandle>, Arc<std::sync::Mutex<Option<(usize, usize)>>>) {
+    ) -> (
+        Vec<NodeHandle>,
+        Arc<std::sync::Mutex<Option<(usize, usize)>>>,
+    ) {
         let items: Vec<FileItem> = roots.iter().map(|(_, it)| it.clone()).collect();
         let view = Box::new(MockTreeView::new(items));
         view.set_viewport(0, rows);
@@ -2893,6 +2906,55 @@ mod tests {
             submitted,
             std::collections::HashSet::from([parent, kids[0], kids[1]]),
             "見えている 3 行（親＋先頭 2 子）だけが対象。窓の外の子は投入しない"
+        );
+    }
+
+    /// #1104: 折りたたみで下の行がビューポートへ繰り上がったときも投入される。ロード済みノードの
+    /// 再展開・折りたたみでは `ILVN_EXPAND_NEEDED` も遅延 populate も走らないため、展開状態変化の
+    /// 通知（`on_tree_expansion_changed`）が唯一の投入機会になる。
+    #[test]
+    fn expansion_changed_submits_role_resolves_for_rows_pulled_up() {
+        let (mut state, _fs) = create_test_state();
+        // ルートは 2 つ。窓は先頭 3 行だけ。
+        let (roots, _viewport) = install_view_with_viewport(
+            &mut state,
+            vec![
+                (VirtualPath::from_string("C:\\p"), dir_item("C:\\p")),
+                (VirtualPath::from_string("C:\\q"), dir_item("C:\\q")),
+            ],
+            3,
+        );
+        enable_role_resolve_jobs(&mut state);
+        let children: Vec<FileItem> = (0..8).map(|i| dir_item(&format!("C:\\p\\d{i}"))).collect();
+        expand_and_load(&mut state, roots[0], children);
+        // C:\p の子 8 件に押し出され、C:\q は表示 index 9（窓 [0,3) の外）。
+        TreeController::submit_role_resolves_for_visible_tree_nodes(&mut state);
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .in_flight_role_jobs
+                .contains_key(&roots[1]),
+            "前提: 押し出された C:\\q は窓の外で未投入"
+        );
+
+        // C:\p を折りたたむ → C:\q が表示 index 1 へ繰り上がって窓に入る。
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .collapse_node(roots[0]);
+        TreeController::on_tree_expansion_changed(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .in_flight_role_jobs
+                .contains_key(&roots[1]),
+            "折りたたみで繰り上がった行にもロール解決が投入される（#1104）"
         );
     }
 
