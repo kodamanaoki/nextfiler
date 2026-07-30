@@ -549,7 +549,7 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         FillRect(hdc, &border_rc, border);
         let _ = DeleteObject(HGDIOBJ(border.0));
 
-        let pad = PADDING * state.dpi as i32 / 96;
+        let pad = padding(state.dpi);
 
         // 下部詳細ストリップの高さ（詳細を持つときのみ）。内容領域はそのぶん縮める（#796）。
         let details_h = state
@@ -724,7 +724,7 @@ unsafe fn draw_meta(
         if let Some(path) = icon_path
             && draw_system_icon(hdc, path, cx - icon / 2, y, icon)
         {
-            y += icon + PADDING * dpi as i32 / 96;
+            y += icon + padding(dpi);
         }
 
         // タイトル（通常色）。
@@ -869,9 +869,13 @@ unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF)
 /// 詳細ストリップの高さ（上下パディング＋見出し＋行数×行高）。
 fn details_region_height(dpi: u32, rows: usize) -> i32 {
     let lh = line_height(dpi);
-    let pad = PADDING * dpi as i32 / 96;
+    let pad = padding(dpi);
     let title_h = lh + lh / 3;
     pad + title_h + rows as i32 * lh + pad
+}
+
+fn padding(dpi: u32) -> i32 {
+    PADDING * dpi as i32 / 96
 }
 
 fn line_height(dpi: u32) -> i32 {
@@ -1126,7 +1130,7 @@ mod tests {
     fn dpi_moves_the_layout_not_only_the_glyph_size() {
         // DPI を配る理由。文字サイズだけなら再描画で済むが、余白・アイコン・行高・詳細ストリップ
         // 高（＝内容領域の下端 `content_bottom`）も動くので、追随しないと境界がずれる。
-        assert!(PADDING * 144 / 96 > PADDING);
+        assert!(padding(144) > padding(96));
         assert!(icon_size(144) > icon_size(96));
         assert!(line_height(144) > line_height(96));
         assert!(details_region_height(144, 3) > details_region_height(96, 3));
