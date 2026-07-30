@@ -362,7 +362,7 @@ Graph 双子共通の `GraphWriter`（`graph_filesystem/writer.rs`）がファ�
 Graph API を使用した SharePoint 内サーバーサイドコピー:
 
 ```text
-POST /drives/{driveId}/root:/{srcPath}:/copy?@microsoft.graph.conflictBehavior=replace
+POST /drives/{driveId}/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=replace]
 {
     "parentReference": { "driveId": "{destDriveId}", "id": "{destFolderId}" },
     "name": "コピーされたファイル.docx"   // new_name が指定された場合のみ
@@ -372,12 +372,23 @@ POST /drives/{driveId}/root:/{srcPath}:/copy?@microsoft.graph.conflictBehavior=r
 > [!IMPORTANT]
 > `conflictBehavior` は URL クエリパラメータとして渡す必要がある。リクエストボディに含めると SharePoint に無視され `nameAlreadyExists` エラーになる。
 
+> [!IMPORTANT]
+> `conflictBehavior=replace` は**宛先に同名があり、ユーザーが上書きを選んだときだけ**付ける（#1102）。
+> Graph は `replace` をフォルダーに対して受け付けず、宛先に同名が無くても
+> `invalidRequest: overwrite is not supported for folders.` で弾くため、無条件に付けると
+> フォルダーのコピー・複製が必ず失敗する。衝突が無いと分かっている経路（複製＝一意名解決済み、
+> コピー＝事前の存在確認が false）ではクエリを省き、Graph 既定の `fail` に委ねる。
+
 **進捗監視**: Graph API が `202 Accepted` を返した場合、`Location` ヘッダの URL を最大 1.5 秒間隔でポーリングして `percentageComplete` を取得し、`total_bytes=100` を固定スケールとした百分率として `ProgressInfo` に変換する。
 
 **制約**:
 
 - 同一ドライブ内のみ対応。クロスドライブコピーは `AppError::SharePointError("Cross-drive copy/move is not supported")`
   （コピー/移動で共通の判定。`SharePointProvider::dest_parent_reference` が `src_ctx.drive_id != dest_ctx.drive_id` を検出して返す）
+- コピー元がドライブ（ドキュメントライブラリ）のルート自身なら `AppError::Unsupported` で止める
+  （`graph_filesystem::ensure_not_drive_root`。コピー/移動で共通）。ルートは driveItem として
+  コピー・移動できないうえ、複製は複製先を `src.parent()` で導くため、ルートの親がライブラリを
+  失った URL になり「ドライブ跨ぎ」と誤判定されていた（#1102）
 - 複数アイテム選択時に競合（同名ファイルが宛先に存在）した場合はダイアログで確認
 
 ### 5.5 移動操作（`move_items`）
@@ -393,11 +404,13 @@ PATCH /drives/{driveId}/root:/{srcPath}
 
 **制約**: 同一ドライブ内のみ対応。クロスドライブ移動はコピーと同じ
 `"Cross-drive copy/move is not supported"` エラー（判定は `dest_parent_reference` に統合されている）。
+移動元がドライブルート自身の場合もコピーと同じ `AppError::Unsupported`。
 競合チェックはコピーと同様のダイアログを使用。
 
 ### 5.6 複製操作（`duplicate_item`）
 
-同一フォルダー内でのコピー（ファイル名変更あり）: `copy_item_async` を `dest_parent = src.parent()` で呼び出す。
+同一フォルダー内でのコピー（ファイル名変更あり）: `copy_item_async` を `dest_parent = src.parent()`・
+`overwrite = false` で呼び出す（複製名は一意名解決済みなので衝突しない）。
 
 ### 5.7 削除操作（`delete_items`）
 

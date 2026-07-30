@@ -368,7 +368,7 @@ Graph 双子共通の `GraphWriter`（`graph_filesystem/writer.rs`）がファ�
 Graph API を使用したサーバーサイドコピー:
 
 ```text
-POST /me/drive/root:/{srcPath}:/copy?@microsoft.graph.conflictBehavior=replace
+POST /me/drive/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=replace]
 {
     "parentReference": { "id": "{destFolderId}" },
     "name": "コピーされたファイル.docx"   // new_name が指定された場合のみ
@@ -377,6 +377,12 @@ POST /me/drive/root:/{srcPath}:/copy?@microsoft.graph.conflictBehavior=replace
 
 - 宛先フォルダーの item ID は `resolve_item_id_async` で事前に解決する
 - `conflictBehavior` は URL クエリパラメータとして渡す（リクエストボディでは無効）
+- `conflictBehavior=replace` は**宛先に同名があり、ユーザーが上書きを選んだときだけ**付ける（#1102）。
+  Graph は `replace` をフォルダーに受け付けず、宛先に同名が無くても
+  `invalidRequest: overwrite is not supported for folders.` で弾くため、無条件に付けると
+  フォルダーのコピー・複製が必ず失敗する。衝突が無い経路ではクエリを省き Graph 既定の `fail` に委ねる
+- コピー元がドライブのルート自身なら `AppError::Unsupported` で止める
+  （`graph_filesystem::ensure_not_drive_root`。コピー/移動で共通、#1102）
 
 **進捗監視**: Graph API が `202 Accepted` を返した場合、`Location` ヘッダの URL を最大 1.5 秒間隔でポーリングして `percentageComplete` を取得し、`total_bytes=100` を固定スケールとした百分率として `ProgressInfo` に変換する。
 
@@ -395,10 +401,12 @@ PATCH /me/drive/root:/{srcPath}
 
 - 宛先フォルダーの item ID を `resolve_item_id_async` で解決してから実行
 - 競合処理はコピーと同様のダイアログを使用
+- 移動元がドライブのルート自身ならコピーと同じ `AppError::Unsupported`（#1102）
 
 ### 5.6 複製操作（`duplicate_item`）
 
-同一フォルダー内でのコピー（ファイル名変更あり）: `copy_item_async` を `dest_parent = src.parent()` で呼び出す。
+同一フォルダー内でのコピー（ファイル名変更あり）: `copy_item_async` を `dest_parent = src.parent()`・
+`overwrite = false` で呼び出す（複製名は一意名解決済みなので衝突しない）。
 
 ### 5.7 削除操作（`delete_items`）
 
