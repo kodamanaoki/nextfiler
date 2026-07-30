@@ -16,9 +16,20 @@ use windows::Win32::Foundation::HWND;
 pub struct FilePropertiesController;
 
 impl FilePropertiesController {
+    /// カーソル行のプロパティシートを開く（`I` / `IDM_FILE_INFO`）。
+    ///
+    /// **`..`（`ParentDir`）にカーソルがあるときは何もしない**（#1113）。`..` の `FileItem` は
+    /// **path が親フォルダー自身**（`local_filesystem/query.rs` の合成）なので、そのまま渡すと
+    /// 「`..` のプロパティ」ではなく**カレントの親フォルダーのプロパティ**が開く。読み取り専用で
+    /// データ被害は無いが、インラインリネーム（`start_inline_rename_at`）・一括リネーム（#935）・
+    /// 属性/日時（[`Self::collect_targets`]）・削除（#862）・複製（#1103）と同じく入口で落とす。
+    ///
+    /// パス指定版の [`Self::handle_show_path_properties`]（ツリーの `IDM_TREE_INFO` / IPC の
+    /// `ShowItemProperties`）は `..` を経由しないので、ガードはこちらの入口だけでよい。
     pub fn handle_show_file_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
-        let path =
-            NavigationController::get_focused_item(state, pane_index).map(|item| item.path.clone());
+        let path = NavigationController::get_focused_item(state, pane_index)
+            .filter(|item| item.file_type != crate::domain::FileType::ParentDir)
+            .map(|item| item.path.clone());
 
         if let Some(path) = path {
             Self::handle_show_path_properties(state, path, window);
@@ -232,5 +243,89 @@ impl FilePropertiesController {
             toast.show(ToastOptions::warning(message));
         }
         LayoutController::restore_focus(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::item_model::FileItemModel;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::components::specs::ListViewOperation;
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+    use crate::tests::mocks::MockFileSystem;
+    use crate::tests::mocks::file_system_mock::CallLog;
+    use crate::tests::mocks::ui_mock::MockListView;
+
+    fn null_window() -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+
+    /// 指定した 1 件だけを載せたリストビューを差し込み、その行にカーソルを置く。
+    fn focus_single_item(state: &mut WindowState, item: FileItem) {
+        let mock_lv = Box::new(MockListView::new());
+        mock_lv.set_model(Box::new(FileItemModel::new(vec![item])));
+        mock_lv.selected_index.lock().unwrap().replace(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(mock_lv);
+    }
+
+    fn parent_dir_entry() -> FileItem {
+        FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\parent"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// #1113: 親ディレクトリ（`..`）にカーソルがあるときはプロパティを開かない。
+    ///
+    /// `..` の `FileItem` は path が親フォルダー自身なので、通すと「`..` のプロパティ」ではなく
+    /// **カレントの親フォルダーのプロパティ**が開く。他の操作（インラインリネーム・一括リネーム・
+    /// 属性/日時の `collect_targets`・削除・複製 #1103）と同じく入口で落ちること。
+    #[test]
+    fn properties_ignores_parent_dir_entry() {
+        let fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(fs.clone());
+        focus_single_item(&mut state, parent_dir_entry());
+
+        FilePropertiesController::handle_show_file_properties(&mut state, 0, null_window());
+
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::ShowProperties(_))),
+            "`..` に対してプロパティシートを開いてはならない: {:?}",
+            fs.get_calls()
+        );
+    }
+
+    /// `..` ガードが通常項目まで巻き込んでいないこと（過剰ガードの回帰止め）。
+    #[test]
+    fn properties_opens_for_normal_item() {
+        let fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(fs.clone());
+        let path = PathBuf::from("C:\\a.txt");
+        focus_single_item(
+            &mut state,
+            FileItem::new(
+                "a.txt".to_string(),
+                path.clone(),
+                FileType::File,
+                0,
+                None,
+                0,
+            ),
+        );
+
+        FilePropertiesController::handle_show_file_properties(&mut state, 0, null_window());
+
+        assert!(
+            fs.get_calls().contains(&CallLog::ShowProperties(path)),
+            "通常項目のプロパティは開くべき: {:?}",
+            fs.get_calls()
+        );
     }
 }
