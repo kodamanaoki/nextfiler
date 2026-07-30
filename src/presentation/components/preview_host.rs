@@ -157,6 +157,42 @@ pub struct PreviewDetails {
     pub rows: Vec<(String, String)>,
 }
 
+/// DPI に追従する 2 本のフォント。所有と解放をこの型 1 つに閉じ込める（#1126）。
+///
+/// DPI 変更のたびに作り直すため、解放漏れがそのまま GDI リークになる。差し替えは
+/// [`HostFonts::update_dpi`] が `*self = …` で行い、旧ハンドルの `DeleteObject` は
+/// この型の `Drop` **1 箇所だけ**が担う（生成側に解放を書かない）。
+struct HostFonts {
+    /// テキスト描画用の等幅フォント。生成失敗時は `None`（システム既定にフォールバック）。
+    mono: Option<HFONT>,
+    /// 詳細情報の見出し/ラベル/値に使う UI フォント（#796）。生成失敗時は `None`。
+    ui: Option<HFONT>,
+}
+
+impl HostFonts {
+    fn for_dpi(dpi: u32) -> Self {
+        Self {
+            mono: create_mono_font(dpi),
+            ui: create_ui_font(dpi),
+        }
+    }
+
+    /// 新しい DPI で 2 本とも作り直す。旧ハンドルは差し替えで drop され解放される。
+    fn update_dpi(&mut self, dpi: u32) {
+        *self = Self::for_dpi(dpi);
+    }
+}
+
+impl Drop for HostFonts {
+    fn drop(&mut self) {
+        for font in [self.mono.take(), self.ui.take()].into_iter().flatten() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+        }
+    }
+}
+
 /// ウィンドウが `GWLP_USERDATA` で所有する状態。UI スレッドからのみ触れる（`set_content` と
 /// `WM_PAINT`・`WM_SIZE` は同一スレッドで直列）。
 struct HostState {
@@ -165,10 +201,8 @@ struct HostState {
     active_handler: Option<HostedHandler>,
     /// 単一ファイル選択時の詳細情報（#796）。`None` のときは詳細ストリップを描かない。
     details: Option<PreviewDetails>,
-    /// テキスト描画用の等幅フォント。生成失敗時は `None`（システム既定にフォールバック）。
-    mono_font: Option<HFONT>,
-    /// 詳細情報の見出し/ラベル/値に使う UI フォント（#796）。生成失敗時は `None`。
-    ui_font: Option<HFONT>,
+    /// 本文（等幅）と詳細（UI）のフォント。`dpi` と対で更新する（#1126）。
+    fonts: HostFonts,
     /// 現在のテーマから導出した配色（#1109）。`WM_PAINT` はウィンドウが所有するこの状態から
     /// 読むため、`PreviewHost` 側ではなくここに置く。
     colors: PreviewColors,
@@ -177,17 +211,9 @@ struct HostState {
 
 impl Drop for HostState {
     fn drop(&mut self) {
-        // ハンドラを先に解放（Unload）してからフォントを片付ける（#849）。
+        // ハンドラを先に解放（Unload）してからフォントを片付ける（#849）。フォント自体の
+        // 解放は `fonts` の drop（このあとフィールド順に走る）が担う。
         self.active_handler = None;
-        // 等幅（本文）と UI（詳細）両フォントを解放する（#796 で ui_font を追加）。
-        for font in [self.mono_font.take(), self.ui_font.take()]
-            .into_iter()
-            .flatten()
-        {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-        }
     }
 }
 
@@ -205,14 +231,11 @@ impl PreviewHost {
     pub fn create(parent: HWND, colors: PreviewColors) -> windows::core::Result<Self> {
         ensure_class_registered();
         let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
-        let mono_font = create_mono_font(dpi);
-        let ui_font = create_ui_font(dpi);
         let state = Box::new(HostState {
             content: PreviewContent::Message(String::new()),
             active_handler: None,
             details: None,
-            mono_font,
-            ui_font,
+            fonts: HostFonts::for_dpi(dpi),
             colors,
             dpi,
         });
@@ -280,6 +303,33 @@ impl PreviewHost {
         // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
         unsafe {
             (*self.state).colors = colors;
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    /// DPI 変更時にスケールを差し替えて再描画する（`LayoutController::apply_theme_all` から, #1126）。
+    ///
+    /// `dpi` は文字サイズだけでなく、余白・メタアイコン・行高・詳細ストリップ高（＝内容領域の
+    /// 下端）の算出にも入るため、追随しないとレイアウトごとずれる。フォントは新しい DPI で
+    /// 作り直す（[`HostFonts::update_dpi`] が旧ハンドルを解放する）。
+    ///
+    /// 変化が無いときは何もしない。`apply_theme_all` は `WM_SETTINGCHANGE` / `WM_THEMECHANGED`
+    /// など DPI と無関係な経路からも通るので、そのたびにフォントを作り直さない。
+    pub fn update_dpi(&mut self, dpi: u32) {
+        if self.state.is_null() {
+            return;
+        }
+        // `create` と同じ下限クランプ。0 が来るとフォント高が既定サイズに落ちる。
+        let dpi = dpi.max(96);
+        // SAFETY: apply_theme と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe {
+            let state = &mut *self.state;
+            if state.dpi == dpi {
+                return;
+            }
+            state.dpi = dpi;
+            state.fonts.update_dpi(dpi);
+            // 子ウィンドウなので親の無効化は伝播しない（#1109）。自身を明示的に無効化する。
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
@@ -543,7 +593,7 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                 draw_image(hdc, &content_rc, bmp.as_ref());
             }
             PreviewContent::Text(body) => {
-                draw_text_body(hdc, &content_rc, body, state.mono_font, state.colors.text);
+                draw_text_body(hdc, &content_rc, body, state.fonts.mono, state.colors.text);
             }
             PreviewContent::Meta {
                 icon_path,
@@ -592,7 +642,7 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                 hdc,
                 &strip_rc,
                 details,
-                state.ui_font,
+                state.fonts.ui,
                 &PaintCtx {
                     colors: &state.colors,
                     dpi: state.dpi,
@@ -968,6 +1018,7 @@ unsafe fn initialize_handler_object(
 mod tests {
     use super::*;
     use crate::presentation::theme::{AccentColors, SystemColors};
+    use windows::Win32::Graphics::Gdi::{GetObjectW, LOGFONTW};
 
     fn light() -> PreviewColors {
         PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT))
@@ -1030,5 +1081,54 @@ mod tests {
         // 補助テキストも弱めない（弱めた瞬間にハイコントラストの意味が消える）。
         assert_eq!(hc.muted, sys.window_text);
         assert_eq!(hc.border, sys.window_text);
+    }
+
+    /// 生存中のフォントの `lfHeight`。ハンドルが既に解放されていれば `None`。
+    fn font_height(font: HFONT) -> Option<i32> {
+        let mut lf = LOGFONTW::default();
+        let read = unsafe {
+            GetObjectW(
+                HGDIOBJ(font.0),
+                std::mem::size_of::<LOGFONTW>() as i32,
+                Some(&mut lf as *mut LOGFONTW as *mut _),
+            )
+        };
+        (read > 0).then_some(lf.lfHeight)
+    }
+
+    #[test]
+    fn update_dpi_rebuilds_both_fonts_at_the_new_scale() {
+        // 元の不具合は「生成時の DPI で固定」。両フォントとも新しいスケールで作り直される。
+        let mut fonts = HostFonts::for_dpi(96);
+        let (mono, ui) = (fonts.mono.expect("mono"), fonts.ui.expect("ui"));
+        assert_eq!(font_height(mono), Some(-13));
+        assert_eq!(font_height(ui), Some(-13));
+
+        fonts.update_dpi(144);
+        let scaled = -(13 * 144 / 96);
+        assert_eq!(font_height(fonts.mono.expect("mono")), Some(scaled));
+        assert_eq!(font_height(fonts.ui.expect("ui")), Some(scaled));
+    }
+
+    #[test]
+    fn dropping_the_fonts_releases_both_handles() {
+        // 受け入れ条件「DPI 切替を繰り返しても GDI ハンドルが増えない」の裏付け。差し替えは
+        // `*self = …` なので、旧ハンドルの解放はこの Drop に一本化されている。
+        let fonts = HostFonts::for_dpi(96);
+        let (mono, ui) = (fonts.mono.expect("mono"), fonts.ui.expect("ui"));
+        drop(fonts);
+        // 解放後は GetObjectW が失敗する（直後に読むので、ハンドル値が再利用される隙は無い）。
+        assert_eq!(font_height(mono), None);
+        assert_eq!(font_height(ui), None);
+    }
+
+    #[test]
+    fn dpi_moves_the_layout_not_only_the_glyph_size() {
+        // DPI を配る理由。文字サイズだけなら再描画で済むが、余白・アイコン・行高・詳細ストリップ
+        // 高（＝内容領域の下端 `content_bottom`）も動くので、追随しないと境界がずれる。
+        assert!(PADDING * 144 / 96 > PADDING);
+        assert!(icon_size(144) > icon_size(96));
+        assert!(line_height(144) > line_height(96));
+        assert!(details_region_height(144, 3) > details_region_height(96, 3));
     }
 }

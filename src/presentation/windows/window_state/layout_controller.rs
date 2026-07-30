@@ -184,12 +184,15 @@ impl LayoutController {
 
         // プレビューペインのプレースホルダー（#1109）。自前描画なのでここで配色を渡す。ホストは
         // 遅延生成されるため、生成時の初期値は `PreviewController::ensure_host` が同じ導出で渡す。
+        // DPI も同じ 1 点で配る（#1126）。ホストは文字サイズだけでなく余白・詳細ストリップ高
+        // （＝内容領域の下端）を DPI から算出するため、追随しないとレイアウトごとずれる。
         let preview_colors =
             crate::presentation::components::preview_host::PreviewColors::from_tokens(
                 state.ui.theme_state.theme.colors(),
             );
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.apply_theme(preview_colors);
+            host.update_dpi(dpi);
         }
     }
 
