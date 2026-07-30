@@ -1026,10 +1026,11 @@ pub unsafe fn handle(
                 }
                 unsafe { bring_to_front(hwnd) };
             }
-            // 各アイテムのプロパティシートを開く（シェルの properties verb）。
+            // 各アイテムのプロパティシートを開く（シェルの properties verb）。スキーム付き
+            // パスの解釈と FS の解決はコントローラー側（#1078 / #1123）。
             IpcCommand::ShowItemProperties(paths) => {
                 for path in paths {
-                    FilePropertiesController::handle_show_path_properties(state, path, hwnd);
+                    FilePropertiesController::handle_show_arg_properties(state, &path, hwnd);
                 }
                 unsafe { bring_to_front(hwnd) };
             }
