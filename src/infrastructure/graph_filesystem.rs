@@ -142,6 +142,22 @@ pub(crate) fn item_url(content_root: &str, item_path: &str) -> String {
     }
 }
 
+/// `src` がドライブ（SharePoint ならドキュメントライブラリ）のルート自身なら
+/// copy / move を拒否する（#1102）。
+///
+/// ルートは driveItem として複製・コピー・移動できない。加えて複製は複製先を
+/// `src.parent()` で導くため、ルートの親（`https://{host}` のようにライブラリを失った
+/// URL）は SharePoint URL として解析できず、パイプ形式フォールバックで `https:` が
+/// drive_id になる。その結果 `dest_parent_reference` の「ドライブ跨ぎ」判定に引っかかり、
+/// 実際は同一ドライブなのに `Cross-drive copy/move is not supported` という無関係な
+/// エラーが出ていた。壊れているのは判定ではなく入力なので、手前で正しい理由を返す。
+fn ensure_not_drive_root<P: GraphProvider>(ctx: &P::Ctx) -> Result<(), AppError> {
+    if P::item_path(ctx).is_empty() {
+        return Err(AppError::Unsupported);
+    }
+    Ok(())
+}
+
 impl<P: GraphProvider> GraphFileSystem<P> {
     /// プロバイダーを与えて構築する。ベース URL は Graph v1.0 既定。
     pub fn with_provider(auth_service: Arc<AuthService>, provider: P) -> Self {
@@ -496,6 +512,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
     // ─── copy_item（202 → monitor URL ポーリング）─────────────────────────
 
+    /// `overwrite` は「宛先に同名があり、ユーザーが上書きを選んだ」ときだけ `true`。
+    /// 詳細は `copy_url` 組み立て箇所のコメント（#1102）を参照。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn copy_item_async(
         &self,
@@ -506,6 +524,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         cancellation_token: Option<&AtomicBool>,
         total_items: usize,
         item_index: usize,
+        overwrite: bool,
     ) -> Result<(), AppError> {
         let item_name = src
             .file_name()
@@ -525,16 +544,29 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
 
         let src_ctx = self.provider.resolve_context(self, src).await?;
+        ensure_not_drive_root::<P>(&src_ctx)?;
         let dest_ctx = self.provider.resolve_context(self, dest_parent).await?;
         let content_root = P::content_root(self, &src_ctx);
         let token = self.get_token()?;
 
         // conflictBehavior はボディではなく URL クエリで渡す必要がある（ボディだと
         // 無視され既定 fail が適用され nameAlreadyExists になる）。
+        //
+        // ただし付けるのは**実際に上書きすると決めたときだけ**（#1102）。Graph は
+        // `replace` をフォルダーに対して受け付けず、宛先に同名が無くても
+        // `invalidRequest: overwrite is not supported for folders.` で弾く。無条件に
+        // 付けていたため、SharePoint / OneDrive のフォルダーは複製もコピーも必ず失敗して
+        // いた。衝突が無いと分かっている経路（複製＝一意名解決済み、コピー＝事前の
+        // `exists_async` が false）では省いて Graph 既定の `fail` に委ねる。
         let copy_url = format!(
-            "{}/root:/{}:/copy?@microsoft.graph.conflictBehavior=replace",
+            "{}/root:/{}:/copy{}",
             content_root,
-            graph_api_utils::encode_item_path_for_api(P::item_path(&src_ctx))
+            graph_api_utils::encode_item_path_for_api(P::item_path(&src_ctx)),
+            if overwrite {
+                "?@microsoft.graph.conflictBehavior=replace"
+            } else {
+                ""
+            }
         );
 
         let mut body = P::dest_parent_reference(self, &src_ctx, &dest_ctx).await?;
@@ -660,6 +692,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         dest_parent: &Path,
     ) -> Result<(), AppError> {
         let src_ctx = self.provider.resolve_context(self, src).await?;
+        ensure_not_drive_root::<P>(&src_ctx)?;
         let dest_ctx = self.provider.resolve_context(self, dest_parent).await?;
         let content_root = P::content_root(self, &src_ctx);
         let token = self.get_token()?;
@@ -963,9 +996,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                 let target_path = join_child(dest, &item_name);
 
                 // block_on_async のネストを避けるため exists_async を直接 await する。
+                // 上書きは「同名が実在し、ユーザーが上書きを選んだ」ときだけ。この判定を
+                // そのまま Graph の conflictBehavior へ渡す（#1102）。
+                let mut overwrite = false;
                 if self.exists_async(&target_path).await.unwrap_or(false) {
                     match conflict.resolve(&item_name) {
-                        ConflictResolution::Overwrite => {}
+                        ConflictResolution::Overwrite => overwrite = true,
                         ConflictResolution::Skip => continue,
                         ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                     }
@@ -979,6 +1015,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     cancellation_token,
                     total,
                     i,
+                    overwrite,
                 )
                 .await?;
             }
@@ -1043,7 +1080,17 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))?
+        // 複製名は一意名解決済みなので衝突しない＝上書きは要らない（#1102）。
+        block_on_async(self.copy_item_async(
+            src,
+            dest_parent,
+            Some(new_name),
+            None,
+            None,
+            1,
+            0,
+            false,
+        ))?
     }
 
     fn update_timestamps(
