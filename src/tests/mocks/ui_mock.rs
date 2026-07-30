@@ -349,6 +349,17 @@ pub struct MockTreeView {
     pub handle: HWND,
     pub model: RefCell<crate::application::tree_item_model::TreeItemModel>,
     pub selected: RefCell<Option<usize>>,
+    /// ビューポート（スクロール範囲内）に入っている表示 index の半開区間（#1104）。
+    ///
+    /// `None` は可視ツリー全体をビューポート扱いにする（＝スクロールしない無限の高さ）。
+    /// 実ビューは行数分の窓しか持たず、`visible_nodes()` が返すのは**その窓の中**だけなので、
+    /// ロール解決の投入範囲を検証するテストは [`Self::set_viewport`] で窓を絞る。
+    /// 窓を持たせないと「可視ツリー上にある」だけで投入対象になり、実ビューでは起きる
+    /// 取りこぼし（#1104）がテストを素通りしてしまう。
+    ///
+    /// `Box<dyn TreeViewOperation>` へ入れた後は中を覗けないため、`inline_rename_at` と同じく
+    /// 差し込む前にこのハンドルを複製して観測する（スクロールで窓が動いたことの確認用）。
+    pub viewport: Arc<Mutex<Option<(usize, usize)>>>,
     /// `begin_inline_rename_node` が要求されたノードハンドル（#1050）。未要求は `None`。
     /// 疑似ノードでは**そもそも要求されない**ことも検証できる。`Box<dyn ...>` へ入れた後は
     /// 中を覗けないため、差し込む前にこのハンドルを複製して観測する（`MockListView` と同じ流儀）。
@@ -366,9 +377,17 @@ impl MockTreeView {
                 roots,
             )),
             selected: RefCell::new(None),
+            viewport: Arc::new(Mutex::new(None)),
             inline_rename_at: Arc::new(Mutex::new(None)),
             pending_rename: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// ビューポートを表示 index の半開区間 `[start, end)` に固定する（#1104）。
+    /// 以後 `visible_nodes()` はこの窓の中のノードだけを返し、`select_node` は実ビューの
+    /// `offset_to_reveal` と同じく対象行が入るまで窓をずらす。
+    pub fn set_viewport(&self, start: usize, end: usize) {
+        *self.viewport.lock().unwrap() = Some((start, end));
     }
 }
 
@@ -430,6 +449,26 @@ impl TreeViewOperation for MockTreeView {
     }
     fn select_node(&self, node: usize) {
         *self.selected.borrow_mut() = Some(node);
+        // 実ビューの `select_node` は対象行が見えるまでスクロールする（`offset_to_reveal`）。
+        // ビューポート窓を持つときは同じだけ窓をずらし、スクロールで初めて可視になる行を
+        // 再現する（#1104）。窓の外にある行を選んでも窓が動かないと、この経路の取りこぼしが
+        // テストに現れない。
+        let Some(index) = self.model.borrow().visible_index_of(node) else {
+            return;
+        };
+        let mut viewport = self.viewport.lock().unwrap();
+        if let Some((start, end)) = *viewport {
+            let rows = end.saturating_sub(start);
+            if rows == 0 {
+                return;
+            }
+            if index < start {
+                *viewport = Some((index, index + rows));
+            } else if index >= end {
+                let new_start = index + 1 - rows;
+                *viewport = Some((new_start, new_start + rows));
+            }
+        }
     }
     fn selected_node(&self) -> Option<usize> {
         *self.selected.borrow()
@@ -457,7 +496,11 @@ impl TreeViewOperation for MockTreeView {
     }
     fn visible_nodes(&self) -> Vec<usize> {
         let model = self.model.borrow();
-        (0..model.count())
+        let (start, end) = match *self.viewport.lock().unwrap() {
+            Some((start, end)) => (start.min(model.count()), end.min(model.count())),
+            None => (0, model.count()),
+        };
+        (start..end)
             .filter_map(|i| model.node_at_visible(i))
             .collect()
     }

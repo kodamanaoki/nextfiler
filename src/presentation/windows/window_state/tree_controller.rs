@@ -207,6 +207,12 @@ impl TreeController {
 
         // ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
         Self::reconcile_tree_watchers(state, hwnd);
+
+        // 祖先の展開と `select_node` のスクロールで可視ビューポートの中身が変わった。
+        // ここで投入しないと、スクロールで初めて現れた行が仮アイコンのまま残る（#1104）。
+        // `select_node` は親へ `ILVN_VIEWPORT_CHANGED` を送らないため、ユーザーが手で
+        // スクロールするまで解決の機会が来ない。
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
     /// 現在**折りたたまれている**セクション見出しの疑似ルートパス一覧を、ツリーの実状態から
@@ -287,6 +293,8 @@ impl TreeController {
         // 取り外しで消えた展開サブツリー配下の監視を張り替える。
         if changed {
             Self::reconcile_tree_watchers(state, hwnd);
+            // ドライブの増減で下の行が繰り上がり/繰り下がりする（#1104）。
+            Self::submit_role_resolves_for_visible_tree_nodes(state);
         }
     }
 
@@ -642,10 +650,10 @@ impl TreeController {
             state.ui.tree_view_state.item_map.insert(node, vpath);
         }
 
-        // 新規挿入された子ノード群のアイコンを Concurrent レーンで非同期解決する。
-        // 解決結果は `AppMessage::RoleResolved` 経由で `apply_resolved_icon_to_tree` に届き、
-        // HTREEITEM 経由でアイコンを差し替える（#477）。
-        Self::submit_role_resolves_for_children(state, h_item);
+        // 子の取り付けで可視ビューポートの中身が変わったので、未解決ノードのアイコンを
+        // Concurrent レーンで非同期解決する。解決結果は `AppMessage::RoleResolved` 経由で
+        // `apply_resolved_icon_to_tree` に届き、ノードハンドル経由でアイコンを差し替える（#477）。
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
 
         // 新たに展開されたローカルノードに監視を張る (#537)。
         Self::reconcile_tree_watchers(state, hwnd);
@@ -661,26 +669,6 @@ impl TreeController {
         {
             Self::sync_tree_with_current_path(state, hwnd);
         }
-    }
-
-    /// 指定した親 `h_parent` の直下にある全ノードのアイコンを `RoleResolveJob` で
-    /// 非同期に解決する。`tv.insert_item` した直後（仮アイコンで描画済み）に呼ぶ。
-    fn submit_role_resolves_for_children(state: &mut WindowState, h_parent: NodeHandle) {
-        // 親直下の子のうち「現在可視」のものだけを対象として `submit_role_resolves_for`
-        // に流す。スクロール後に新たに可視になった子は `submit_role_resolves_for_visible_tree_nodes`
-        // で追加投入される (#477 PR レビュー指摘 1/3)。
-        let targets = {
-            let Some(tv) = &state.ui.tree_view_state.view else {
-                return;
-            };
-            let visible: std::collections::HashSet<NodeHandle> =
-                tv.visible_nodes().into_iter().collect();
-            tv.node_children(h_parent)
-                .into_iter()
-                .filter(|c| visible.contains(c))
-                .collect::<Vec<_>>()
-        };
-        Self::submit_role_resolves_for(state, &targets);
     }
 
     /// `handles` の各 HTREEITEM について、未解決/未投入のものだけロール解決ジョブを投入する。
@@ -739,9 +727,21 @@ impl TreeController {
         }
     }
 
-    /// TreeView の `ILVN_VIEWPORT_CHANGED`（スクロール/リサイズ）通知時に呼ばれる。
     /// 現在の可視 HTREEITEM 集合に対して、未解決ノードのロール解決ジョブを追加投入し、
     /// 範囲外の in-flight をキャンセルする。
+    ///
+    /// **ツリーの可視ビューポートの中身が変わりうる操作のあとは、必ずここを通すこと**（#1104）。
+    /// 対象は「呼び出し時点でビューポートに入っている未解決ノード」で、どの操作で可視化されたかを
+    /// 問わない。`ILVN_VIEWPORT_CHANGED`（ユーザーのスクロール/リサイズ）以外にも、
+    /// 次の経路で可視集合は変わる:
+    ///
+    /// - 子の取り付け（展開完了・`refresh_tree_path`・監視差分の挿入）
+    /// - 展開/折りたたみ。折りたたみでは下の行がビューポートへ繰り上がる
+    /// - `select_node` によるプログラム的スクロール（`sync_tree_with_current_path` の追従）
+    ///
+    /// かつては「親直下かつ呼び出し時点で可視」の子だけを投入していたため、同じ操作の中で
+    /// あとからスクロールして現れた行や、他の行の増減で繰り上がった行が仮アイコンのまま
+    /// 残っていた（#1104）。可視ビューポート全体を単位にすることでこの取りこぼしを無くす。
     pub fn submit_role_resolves_for_visible_tree_nodes(state: &mut WindowState) {
         let visible: Vec<NodeHandle> = {
             let Some(tv) = &state.ui.tree_view_state.view else {
@@ -942,11 +942,9 @@ impl TreeController {
             }
             tv.expand_node(h_item);
         }
-        // 新規挿入された子ノードのアイコンを非同期解決する。
+        // 子の差し替えで変わった可視ビューポートのアイコンを非同期解決する。
         // (古い子孫の bookkeeping は set_children 前の `clear_tree_subtree_state` で除去済み。)
-        if let Some(h_parent) = Self::find_tree_item_by_virtual_path(state, &vpath) {
-            Self::submit_role_resolves_for_children(state, h_parent);
-        }
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
     /// ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
@@ -1109,6 +1107,9 @@ impl TreeController {
                     None => Self::sync_tree_with_current_path(state, hwnd),
                 }
             }
+            // 差分の挿入/削除と選択復元のスクロールで可視ビューポートの中身が変わった。
+            // 繰り上がって現れた行のアイコンを解決する（#1104）。
+            Self::submit_role_resolves_for_visible_tree_nodes(state);
         }
     }
 
@@ -1141,7 +1142,6 @@ impl TreeController {
 
         let fs = state.services.file_system.clone();
         let mut changed = false;
-        let mut inserted = false;
         for ev in events {
             match ev {
                 // ツリーは名前/アイコンのみ表示。既存エントリの mtime/サイズ/属性変更は無関係。
@@ -1157,7 +1157,6 @@ impl TreeController {
                         if Self::find_tree_child_by_name(state, parent, &name).is_none() {
                             Self::insert_tree_child(state, parent, item);
                             changed = true;
-                            inserted = true;
                         }
                     }
                     // ファイルはツリー非表示。
@@ -1217,17 +1216,11 @@ impl TreeController {
                             {
                                 Self::insert_tree_child(state, parent, item);
                                 changed = true;
-                                inserted = true;
                             }
                         }
                     }
                 }
             }
-        }
-        // 新規挿入があれば、可視になった子のアイコンを非同期ロール解決する
-        //（既に解決済み/投入済みは安定キーでスキップされる）。
-        if inserted {
-            Self::submit_role_resolves_for_children(state, parent);
         }
         changed
     }
@@ -1731,6 +1724,8 @@ impl TreeController {
                 }
             }
         }
+        // ピンの追加で下の行が繰り下がる。ビューポート上端側から入ってきた行を解決する（#1104）。
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
     /// 「ピン留め」セクション（`pinned://`, #657）から `pin_path`（正規 URL）一致のピンノードを
@@ -1759,6 +1754,8 @@ impl TreeController {
         // 展開済みピンの解除で子孫の item_map エントリや in-flight ロールジョブが
         // 残らない（孤立ハンドルへの select/refresh を防ぐ #657 レビュー）。
         Self::remove_tree_child(state, h_pinned, child);
+        // ピンの削除で下の行がビューポートへ繰り上がる（#1104）。
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
     /// OneDrive 親ノードの子要素を挿入する。
@@ -2801,5 +2798,131 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    // ---- 可視ビューポートのロール解決投入 (#1104) ---------------------------
+
+    /// Win32（`SHGetFileInfoW`）を呼ばないロール解決バックエンド。本節の関心は
+    /// 「どのノードへ投入したか」だけなので、解決値は固定でよい。
+    struct StubRoleResolver;
+
+    impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
+        fn resolve(
+            &self,
+            _item: &crate::application::roles_updater::RoleItem,
+            _kind: crate::application::roles_updater::RoleKind,
+        ) -> Result<crate::application::roles_updater::RoleValue, crate::domain::error::AppError>
+        {
+            Ok(crate::application::roles_updater::RoleValue::Icon(
+                crate::application::item_model::IconRef::plain(0),
+            ))
+        }
+    }
+
+    /// [`install_view`] のビューポート付き版（#1104）。先頭 `rows` 行だけが見えるツリービューを
+    /// 据え、ルートハンドルと窓の観測ハンドルを返す（`Box` へ入れた後も窓の移動を覗ける）。
+    fn install_view_with_viewport(
+        state: &mut WindowState,
+        roots: Vec<(VirtualPath, FileItem)>,
+        rows: usize,
+    ) -> (Vec<NodeHandle>, Arc<std::sync::Mutex<Option<(usize, usize)>>>) {
+        let items: Vec<FileItem> = roots.iter().map(|(_, it)| it.clone()).collect();
+        let view = Box::new(MockTreeView::new(items));
+        view.set_viewport(0, rows);
+        let viewport = view.viewport.clone();
+        let handles = view.root_nodes();
+        for ((vpath, _), &h) in roots.iter().zip(&handles) {
+            state.ui.tree_view_state.item_map.insert(h, vpath.clone());
+        }
+        state.ui.tree_view_state.view = Some(view);
+        (handles, viewport)
+    }
+
+    /// ロール解決ジョブの投入を観測できる状態にする。実 `JobManager`（結果通知は Noop）と
+    /// スタブのバックエンドを差し込む。投入は `in_flight_role_jobs` に載るので、ジョブの完了を
+    /// 待たずに観測できる。
+    fn enable_role_resolve_jobs(state: &mut WindowState) {
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            Arc::new(CapturingFileOperationNotifier::new()),
+        ));
+        state.services.role_resolver = Arc::new(StubRoleResolver);
+    }
+
+    /// `C:\p` 配下に `count` 件の子を持ち、先頭 `rows` 行だけが見えるツリーを用意する。
+    /// 返り値: `(state, ルート, 子ハンドル列, ビューポート観測ハンドル)`。
+    #[allow(clippy::type_complexity)]
+    fn tree_with_viewport(
+        count: usize,
+        rows: usize,
+    ) -> (
+        WindowState,
+        NodeHandle,
+        Vec<NodeHandle>,
+        Arc<std::sync::Mutex<Option<(usize, usize)>>>,
+    ) {
+        let (mut state, _fs) = create_test_state();
+        let (roots, viewport) = install_view_with_viewport(
+            &mut state,
+            vec![(VirtualPath::from_string("C:\\p"), dir_item("C:\\p"))],
+            rows,
+        );
+        enable_role_resolve_jobs(&mut state);
+        let children: Vec<FileItem> = (0..count)
+            .map(|i| dir_item(&format!("C:\\p\\d{i}")))
+            .collect();
+        let kids = expand_and_load(&mut state, roots[0], children);
+        (state, roots[0], kids, viewport)
+    }
+
+    /// 投入対象は「可視ツリー上の全ノード」ではなく**ビューポートに入っている行**に限る。
+    /// 窓の外まで投入すると大きなツリーで無駄な解決が走る（#477 の可視範囲ベースの前提）。
+    #[test]
+    fn role_resolves_are_limited_to_viewport_window() {
+        let (mut state, parent, kids, _viewport) = tree_with_viewport(8, 3);
+
+        TreeController::submit_role_resolves_for_visible_tree_nodes(&mut state);
+
+        let submitted: std::collections::HashSet<NodeHandle> = state
+            .ui
+            .tree_view_state
+            .in_flight_role_jobs
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            submitted,
+            std::collections::HashSet::from([parent, kids[0], kids[1]]),
+            "見えている 3 行（親＋先頭 2 子）だけが対象。窓の外の子は投入しない"
+        );
+    }
+
+    /// #1104: 祖先の展開と `select_node` のスクロールで初めてビューポートへ入った行にも
+    /// ロール解決が投入される。`select_node` は親へ `ILVN_VIEWPORT_CHANGED` を送らないため、
+    /// ツリー追従の最後に投入しないと、ユーザーが手でスクロールするまで仮アイコンが残る。
+    #[test]
+    fn sync_tree_submits_role_resolves_for_rows_revealed_by_scroll() {
+        let (mut state, _parent, kids, viewport) = tree_with_viewport(8, 3);
+        let target = *kids.last().unwrap();
+        // 追従先を末尾の子にする（表示 index 8 = 窓 [0,3) の外）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_string("C:\\p\\d7"));
+
+        TreeController::sync_tree_with_current_path(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            *viewport.lock().unwrap(),
+            Some((6, 9)),
+            "末尾の子が見えるまで窓が動く（実ビューの offset_to_reveal 相当）"
+        );
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .in_flight_role_jobs
+                .contains_key(&target),
+            "スクロールで初めて可視になった行にもロール解決が投入される（#1104）"
+        );
     }
 }

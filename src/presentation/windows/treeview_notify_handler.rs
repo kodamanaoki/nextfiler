@@ -7,6 +7,7 @@
 //! - `ILVN_EXPAND_NEEDED`（`TVN_ITEMEXPANDINGW` 相当）: 展開された未ロードノードの子を遅延 populate。
 //! - `ILVN_GOT_FOCUS`（`NM_SETFOCUS` 相当）: 最後にフォーカスしたペインをツリーとして記録。
 //! - `ILVN_VIEWPORT_CHANGED`（スクロール/リサイズ）: 可視ノードのアイコンをロール解決ジョブで投入。
+//! - `ILVN_TREE_EXPANSION_CHANGED`（展開/折りたたみ）: ツリー監視の再追従＋可視ノードの投入。
 
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::VirtualPath;
@@ -54,6 +55,10 @@ pub unsafe fn handle(
     } else if code == ILVN_TREE_EXPANSION_CHANGED {
         // 展開/折りたたみでツリー監視 watcher を再追従させる（折りたたみで停止）(#537)。
         TreeController::reconcile_tree_watchers(state, window);
+        // 展開/折りたたみは可視ビューポートの中身を変える。ロード済みノードの再展開では
+        // `ILVN_EXPAND_NEEDED` が飛ばず、折りたたみでは下の行が繰り上がるため、いずれも
+        // この通知でしか投入の機会が無い (#1104)。
+        TreeController::submit_role_resolves_for_visible_tree_nodes(state);
         Some(LRESULT(0))
     } else if code == ILVN_VIEWPORT_CHANGED {
         // スクロール/リサイズで可視範囲が変わった。新たに可視になったノードのアイコンを
