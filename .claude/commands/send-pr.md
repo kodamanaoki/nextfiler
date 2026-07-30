@@ -29,7 +29,7 @@ git rebase origin/main
 ```bash
 cargo fmt
 cargo check
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
@@ -78,7 +78,7 @@ git push --force-with-lease -u origin <現在のブランチ名>
    ## テスト
    - [ ] cargo fmt
    - [ ] cargo check
-   - [ ] cargo clippy -- -D warnings
+   - [ ] cargo clippy --all-targets -- -D warnings
    - [ ] cargo test
 
    🤖 Generated with [Claude Code](https://claude.com/claude-code)

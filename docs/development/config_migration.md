@@ -166,7 +166,7 @@ font_size = 14
 ```bash
 cargo check
 cargo test config        # config 関連テストのみ実行
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
 ---

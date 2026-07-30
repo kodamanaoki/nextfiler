@@ -676,7 +676,7 @@ case を追加すること。
 ## 検証手順
 
 1. `cargo check` — コンパイルエラーがないことを確認する。
-2. `cargo clippy -- -D warnings` — 警告がないことを確認する。
+2. `cargo clippy --all-targets -- -D warnings` — テストコードも含めて警告がないことを確認する。
 3. `cargo test` — provider 単体テスト（`*_filesystem/tests.rs`）が通ることを確認する。
 4. 設定で新サービスを `enabled = true` にし、アプリを起動してツリーの「クラウドドライブ」セクションに
    親ノードが表示されることを確認する。

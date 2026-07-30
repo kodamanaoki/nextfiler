@@ -772,7 +772,6 @@ fn test_personal_does_not_support_copy_conflict_behavior() {
 fn test_personal_overwrite_copy_is_unsupported() {
     use crate::domain::FileSystem;
     use crate::domain::error::AppError;
-    use crate::domain::file_system::WritableFileSystem;
     use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 
     let mut server = Server::new();

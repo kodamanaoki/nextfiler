@@ -9,7 +9,7 @@ cargo run                  # Run in development mode
 cargo build --release      # Build release binary
 cargo check                # Verify compilation (run after every change)
 cargo fmt                  # Format code
-cargo clippy -- -D warnings  # Lint (CI treats warnings as errors)
+cargo clippy --all-targets -- -D warnings  # Lint incl. test code (CI treats warnings as errors)
 cargo test --verbose       # Run all tests
 cargo test <test_name>     # Run a specific test
 ```
@@ -111,4 +111,4 @@ For the full list of supported formats and how to add a new one, see `docs/devel
 
 ## CI
 
-CI runs on push/PR to `main`: `cargo fmt --check`, `cargo check`, `cargo clippy -- -D warnings`, `cargo test`. Releases trigger on `v*` tags and publish `target/release/nextfiler.exe`.
+CI runs on push/PR to `main`: `cargo fmt --check`, `cargo check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. Releases trigger on `v*` tags and publish `target/release/nextfiler.exe`.
