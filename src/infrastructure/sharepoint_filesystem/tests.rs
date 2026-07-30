@@ -391,7 +391,7 @@ async fn test_move_item_async() {
         .await;
 
     let fs = create_test_fs(&server.url());
-    fs.move_item_async(src, dest).await.unwrap();
+    fs.move_item_async(src, dest, false).await.unwrap();
 
     _mock_move.assert_async().await;
     _mock_dest_id.assert_async().await;
@@ -1293,7 +1293,7 @@ async fn test_move_drive_root_is_unsupported() {
         .await;
 
     let fs = create_test_fs(&server.url());
-    let res = fs.move_item_async(src, dest).await;
+    let res = fs.move_item_async(src, dest, false).await;
 
     assert!(
         matches!(res, Err(AppError::Unsupported)),
