@@ -116,12 +116,6 @@ impl ToastColors {
     }
 }
 
-impl Default for ToastColors {
-    fn default() -> Self {
-        Self::from_tokens(&ColorTokens::default())
-    }
-}
-
 /// トースト表示オプション
 pub struct ToastOptions {
     pub message: String,
