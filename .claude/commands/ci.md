@@ -4,7 +4,7 @@ CIチェックを実行します。
 
 1. `cargo fmt` — フォーマットチェック
 2. `cargo check` — コンパイル確認
-3. `cargo clippy -- -D warnings` — リント（警告をエラーとして扱う）
+3. `cargo clippy --all-targets -- -D warnings` — リント（テストコードも含め、警告をエラーとして扱う）
 4. `cargo test` — テスト実行
 
 いずれかのステップが失敗した場合は、エラー内容を分析して修正し、そのステップから再度実行してください。

@@ -156,7 +156,7 @@ version = "0.2.1"
 ```bash
 cargo fmt
 cargo check
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo test --verbose
 ```
 

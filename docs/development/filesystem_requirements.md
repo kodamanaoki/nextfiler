@@ -327,7 +327,7 @@ HTTP 接続の再利用は reqwest の内部プールが担うため、接続プ
 ## 6. 検証手順
 
 1. `cargo check` — コンパイルエラーがないこと。
-2. `cargo clippy -- -D warnings` — 警告がないこと。
+2. `cargo clippy --all-targets -- -D warnings` — テストコードも含めて警告がないこと。
 3. `cargo test` — provider / 基盤の単体テストが通ること。
 4. （実プロトコルを配線した場合）スキームでアクセスし、list / open / copy / move / delete /
    アップロードと、接続断からの自動再接続が動作すること。

@@ -365,7 +365,7 @@ tests/fixtures/test.iso
 ```bash
 cargo check
 cargo test xar       # 新しいテストのみ実行
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
 ---

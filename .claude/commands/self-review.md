@@ -32,7 +32,7 @@
 ```bash
 cargo fmt
 cargo check
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
@@ -65,7 +65,7 @@ cargo test
 
 **high と medium の指摘を修正** する（ユーザーへの確認は不要）。**low は修正しない**（ステップ5で列挙のみ）。
 
-修正後はフルCI（`cargo fmt` → `cargo check` → `cargo clippy -- -D warnings` → `cargo test`）を再実行し、成功するまで修正を繰り返す。コード以外のみの変更ならCI再実行は不要。
+修正後はフルCI（`cargo fmt` → `cargo check` → `cargo clippy --all-targets -- -D warnings` → `cargo test`）を再実行し、成功するまで修正を繰り返す。コード以外のみの変更ならCI再実行は不要。
 
 **修正後の再レビューは行わない**（レビューは常に1回）。修正の妥当性はCIで担保する。
 
