@@ -387,7 +387,7 @@ POST /drives/{driveId}/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=
 | 条件 | 根拠（[Graph ドキュメント][copy-doc]） |
 | --- | --- |
 | 宛先の同名項目がフォルダー | `replace` はファイル専用。"folders with conflicts use the `fail` behavior instead" |
-| プロバイダーが `conflictBehavior` 非対応 | "The `conflictBehavior` parameter isn't supported for OneDrive Consumer." 判定は `GraphProvider::supports_copy_conflict_behavior`（SharePoint は常に `true`） |
+| プロバイダーが `conflictBehavior` 非対応 | "The `conflictBehavior` parameter isn't supported for OneDrive Consumer." 判定は `GraphProvider::supports_conflict_behavior`（SharePoint は常に `true`） |
 
 [copy-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-copy?view=graph-rest-1.0
 
@@ -408,16 +408,32 @@ POST /drives/{driveId}/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=
 Graph API を使用した SharePoint 内移動:
 
 ```text
-PATCH /drives/{driveId}/root:/{srcPath}
+PATCH /drives/{driveId}/root:/{srcPath}[?@microsoft.graph.conflictBehavior=replace]
 {
     "parentReference": { "driveId": "{destDriveId}", "id": "{destFolderId}" }
 }
 ```
 
+**上書きの扱い**（#1124）: 競合チェックはコピーと同様のダイアログを使用し、**そこから先もコピーと
+完全に同型**。衝突確認は `get_item_async`（1 往復で「存在するか」と「フォルダーか」を得る）、
+上書きと決めたときだけ `conflictBehavior=replace` を URL クエリに付ける、上書き不能な組み合わせ
+（宛先がフォルダー / OneDrive Consumer）は投げる前に `AppError::OverwriteUnsupported` で止める。
+
+> [!IMPORTANT]
+> `conflictBehavior` は [driveItem: move][move-doc] / [driveItem: update][update-doc] の
+> ドキュメントには記載がなく、driveItem リソースの Instance Attributes も「actions that
+> **create a new item**」と説明している。それでも **SharePoint / OneDrive for Business の実機では
+> PATCH でも `replace` が効く**ことを A/B で確認済み（付けない＝`nameAlreadyExists`、
+> 付ける＝上書き成功）。無効だという外部報告（[onedrive-api-docs#1383][ext-report]）とは
+> 一致しないため、仕様ではなく実測に基づく挙動として扱う。
+
+[move-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-move?view=graph-rest-1.0
+[update-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-update?view=graph-rest-1.0
+[ext-report]: https://github.com/OneDrive/onedrive-api-docs/issues/1383
+
 **制約**: 同一ドライブ内のみ対応。クロスドライブ移動はコピーと同じ
 `"Cross-drive copy/move is not supported"` エラー（判定は `dest_parent_reference` に統合されている）。
 移動元がドライブルート自身の場合もコピーと同じ `AppError::Unsupported`。
-競合チェックはコピーと同様のダイアログを使用。
 
 ### 5.6 複製操作（`duplicate_item`）
 
@@ -538,3 +554,4 @@ Graph API レスポンスのデシリアライズに使用する内部 `serde` �
 | フォルダー作成 | POST | `/v1.0/drives/{driveId}/root:/{parentPath}:/children` |
 | 共有アイテム取得 | GET | `/v1.0/shares/{shareId}/driveItem` |
 | 共有アイテム子要素 | GET | `/v1.0/shares/{shareId}/driveItem/children` |
+

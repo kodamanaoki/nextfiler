@@ -1302,3 +1302,131 @@ async fn test_move_drive_root_is_unsupported() {
     );
     no_patch.assert_async().await;
 }
+
+// -----------------------------------------------------------------------
+// #1124: 移動も copy と同じ conflictBehavior 経路を通る
+//
+// 直す前は `move_items` の `ConflictResolution::Overwrite` アームが空で、上書きの選択が
+// Graph へ一切伝わらず既定 `fail` のまま `nameAlreadyExists` になっていた。
+//
+// copy 側と同じく、mockito のパス照合はクエリ文字列まで含めた完全一致なので、
+// `root:/{path}` の PATCH モックはクエリが付いた瞬間に外れて 501 になる。
+// ＝クエリの有無をそのまま検証できる。
+// -----------------------------------------------------------------------
+
+/// 宛先に同名が無ければ `conflictBehavior` を付けない（Graph 既定の `fail` に委ねる）。
+#[test]
+fn test_move_items_without_conflict_omits_conflict_behavior() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/sub");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // 宛先に同名は無い（404）
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/sub")
+        .with_status(404)
+        .create();
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
+    let mock_move = server
+        .mock("PATCH", "/drives/drive1/root:/folder/sub")
+        .with_status(200)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .move_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    assert!(res.is_ok(), "move failed: {:?}", res);
+    mock_move.assert();
+}
+
+/// 宛先に同名があり、ユーザーが上書きを選んだときだけ `conflictBehavior=replace` を送る。
+/// SharePoint / OneDrive for Business の実機で、これが付くと移動が成功し、付かないと
+/// `nameAlreadyExists` になることを A/B で確認している（#1124）。
+#[test]
+fn test_move_items_with_overwrite_sends_conflict_behavior() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/sub");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // 宛先に同名ファイルがある → ConflictResolver が Overwrite を返す
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/sub")
+        .with_status(200)
+        .with_body(r#"{"id": "existing", "name": "sub", "size": 0, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#)
+        .create();
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
+    let mock_move = server
+        .mock(
+            "PATCH",
+            "/drives/drive1/root:/folder/sub?@microsoft.graph.conflictBehavior=replace",
+        )
+        .with_status(200)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .move_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    assert!(res.is_ok(), "move failed: {:?}", res);
+    mock_move.assert();
+}
+
+/// 宛先の同名項目が**フォルダー**なら、上書きを選ばれても `replace` は使えないので
+/// PATCH を投げる前に `OverwriteUnsupported` で止める（copy と同一の判定）。
+#[test]
+fn test_move_items_folder_conflict_is_overwrite_unsupported() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/sub");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // 宛先の同名項目はフォルダー
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/sub")
+        .with_status(200)
+        .with_body(r#"{"id": "existing", "name": "sub", "folder": {}, "size": 0, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#)
+        .create();
+    let no_patch = server
+        .mock("PATCH", mockito::Matcher::Any)
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .move_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    match res {
+        Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "sub"),
+        other => panic!("expected OverwriteUnsupported, got {:?}", other),
+    }
+    no_patch.assert();
+}

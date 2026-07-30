@@ -77,15 +77,15 @@ pub enum AppError {
     #[error("Unsupported operation")]
     Unsupported,
 
-    /// 宛先に同名項目があり上書きを選んだが、その保存先が上書きコピーに対応していない
-    /// （#1102）。`0` は対象の項目名。
+    /// 宛先に同名項目があり上書きを選んだが、その保存先が上書きに対応していない
+    /// （コピー #1102 / 移動 #1124）。`0` は対象の項目名。
     ///
     /// Microsoft Graph の `@microsoft.graph.conflictBehavior=replace` は
     /// **ファイルにしか効かず**（フォルダーの衝突は `fail` 扱い）、**OneDrive Consumer
     /// では パラメーター自体が非対応**。どちらも「上書きを頼んだのに Graph 側で必ず失敗する」
     /// 組み合わせなので、無駄な往復と生の API エラーを見せる代わりに、投げる前にこの
-    /// エラーで止める。スキップ・別名コピーへ切り替えれば進めるためトースト（Recoverable）。
-    #[error("Overwrite copy is not supported for: {0}")]
+    /// エラーで止める。スキップ・別名へ切り替えれば進めるためトースト（Recoverable）。
+    #[error("Overwrite is not supported for: {0}")]
     OverwriteUnsupported(String),
 
     /// 外部アプリ（デスクトップ Office / 既定ブラウザ）の起動に失敗した（#857）。

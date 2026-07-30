@@ -58,12 +58,12 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// 共有リンク（`1drv.ms` / `/:x:/s/` 等）かどうかを判定する。
     fn is_sharing_url(url: &str) -> bool;
 
-    /// コピーで `@microsoft.graph.conflictBehavior` を受け付けるか（#1102）。
+    /// `@microsoft.graph.conflictBehavior` を受け付けるか（コピー #1102 / 移動 #1124）。
     ///
     /// Graph のドキュメントに「The `conflictBehavior` parameter isn't supported for
-    /// OneDrive Consumer.」と明記されており、個人用 OneDrive では上書きコピーを頼まれても
+    /// OneDrive Consumer.」と明記されており、個人用 OneDrive では上書きを頼まれても
     /// `replace` を渡す意味がない。既定 `true`（SharePoint / OneDrive for Business）。
-    fn supports_copy_conflict_behavior(&self) -> bool {
+    fn supports_conflict_behavior(&self) -> bool {
         true
     }
 
@@ -1040,7 +1040,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     // - `replace` はファイル専用。**フォルダーの衝突は `fail` 扱い**になる。
                     // - `conflictBehavior` 自体が OneDrive Consumer では非対応。
                     if overwrite
-                        && (existing.is_dir() || !self.provider.supports_copy_conflict_behavior())
+                        && (existing.is_dir() || !self.provider.supports_conflict_behavior())
                     {
                         return Err(AppError::OverwriteUnsupported(item_name));
                     }
@@ -1104,7 +1104,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     // 上書きを頼んでも Graph が必ず失敗させる組み合わせは投げる前に落とす
                     // （copy_items と同一の判定・#1102）。
                     if overwrite
-                        && (existing.is_dir() || !self.provider.supports_copy_conflict_behavior())
+                        && (existing.is_dir() || !self.provider.supports_conflict_behavior())
                     {
                         return Err(AppError::OverwriteUnsupported(item_name));
                     }

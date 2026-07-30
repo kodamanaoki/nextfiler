@@ -383,7 +383,7 @@ POST /me/drive/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=replace]
   フォルダーのコピー・複製が必ず失敗する。衝突が無い経路ではクエリを省き Graph 既定の `fail` に委ねる
 - **個人用（Consumer）は `conflictBehavior` 自体が非対応**（[Graph ドキュメント][copy-doc]:
   "The `conflictBehavior` parameter isn't supported for OneDrive Consumer."）。
-  `OneDriveProvider::supports_copy_conflict_behavior` が `drive_type == Business` でのみ `true` を返し、
+  `OneDriveProvider::supports_conflict_behavior` が `drive_type == Business` でのみ `true` を返し、
   個人用で上書きを選ばれた場合は投げる前に `AppError::OverwriteUnsupported` で止める。
   宛先の同名項目がフォルダーの場合も同様（`replace` はファイル専用）
 
@@ -400,14 +400,17 @@ POST /me/drive/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=replace]
 Graph API を使用した移動:
 
 ```text
-PATCH /me/drive/root:/{srcPath}
+PATCH /me/drive/root:/{srcPath}[?@microsoft.graph.conflictBehavior=replace]
 {
     "parentReference": { "id": "{destFolderId}" }
 }
 ```
 
 - 宛先フォルダーの item ID を `resolve_item_id_async` で解決してから実行
-- 競合処理はコピーと同様のダイアログを使用
+- 競合処理はコピーと同様のダイアログを使用し、**上書きの判定・可否ガードもコピーと完全に同型**
+  （#1124）。衝突確認は `get_item_async`（1 往復で「存在するか」と「フォルダーか」を得る）、
+  上書きと決めたときだけ `conflictBehavior=replace` を付ける、上書き不能な組み合わせ
+  （宛先がフォルダー / 個人用 Consumer）は投げる前に `AppError::OverwriteUnsupported`
 - 移動元がドライブのルート自身ならコピーと同じ `AppError::Unsupported`（#1102）
 
 ### 5.6 複製操作（`duplicate_item`）
@@ -534,3 +537,4 @@ Simple PUT / Upload Session のいずれも Tokio ランタイムの有無に応
 | フォルダー作成 | POST | `/v1.0/me/drive/root:/{path}:/children` |
 | 共有アイテム取得 | GET | `/v1.0/shares/{shareId}/driveItem` |
 | 共有アイテム子要素 | GET | `/v1.0/shares/{shareId}/driveItem/children` |
+
