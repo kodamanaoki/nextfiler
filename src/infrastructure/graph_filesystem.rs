@@ -58,12 +58,12 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// 共有リンク（`1drv.ms` / `/:x:/s/` 等）かどうかを判定する。
     fn is_sharing_url(url: &str) -> bool;
 
-    /// コピーで `@microsoft.graph.conflictBehavior` を受け付けるか（#1102）。
+    /// `@microsoft.graph.conflictBehavior` を受け付けるか（コピー #1102 / 移動 #1124）。
     ///
     /// Graph のドキュメントに「The `conflictBehavior` parameter isn't supported for
-    /// OneDrive Consumer.」と明記されており、個人用 OneDrive では上書きコピーを頼まれても
+    /// OneDrive Consumer.」と明記されており、個人用 OneDrive では上書きを頼まれても
     /// `replace` を渡す意味がない。既定 `true`（SharePoint / OneDrive for Business）。
-    fn supports_copy_conflict_behavior(&self) -> bool {
+    fn supports_conflict_behavior(&self) -> bool {
         true
     }
 
@@ -695,10 +695,13 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
     // ─── move_item ───────────────────────────────────────────────────────
 
+    /// `overwrite` は copy と同じく「宛先に同名があり、ユーザーが上書きを選んだ」ときだけ
+    /// `true`。詳細は `url` 組み立て箇所のコメント（#1124）を参照。
     pub(crate) async fn move_item_async(
         &self,
         src: &Path,
         dest_parent: &Path,
+        overwrite: bool,
     ) -> Result<(), AppError> {
         let src_ctx = self.provider.resolve_context(self, src).await?;
         ensure_not_drive_root::<P>(&src_ctx)?;
@@ -706,7 +709,17 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let content_root = P::content_root(self, &src_ctx);
         let token = self.get_token()?;
 
-        let url = item_url(&content_root, P::item_path(&src_ctx));
+        // copy（`:/copy` の POST）と同じ規則で conflictBehavior を URL クエリに載せる。
+        // 付けるのは**実際に上書きすると決めたときだけ**（#1102 の判断を移動にも適用）。
+        let url = format!(
+            "{}{}",
+            item_url(&content_root, P::item_path(&src_ctx)),
+            if overwrite {
+                "?@microsoft.graph.conflictBehavior=replace"
+            } else {
+                ""
+            }
+        );
         let body = P::dest_parent_reference(self, &src_ctx, &dest_ctx).await?;
 
         let response = self
@@ -1027,7 +1040,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     // - `replace` はファイル専用。**フォルダーの衝突は `fail` 扱い**になる。
                     // - `conflictBehavior` 自体が OneDrive Consumer では非対応。
                     if overwrite
-                        && (existing.is_dir() || !self.provider.supports_copy_conflict_behavior())
+                        && (existing.is_dir() || !self.provider.supports_conflict_behavior())
                     {
                         return Err(AppError::OverwriteUnsupported(item_name));
                     }
@@ -1077,18 +1090,36 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
 
                 let target_path = join_child(dest, &item_name);
 
-                if self.exists_async(&target_path).await.unwrap_or(false) {
+                // copy_items と同じく `exists_async` ではなく `get_item_async` を使う。同じ 1 往復で
+                // 「宛先が存在するか」と「それがフォルダーか」の両方が得られる（#1102）。
+                let existing = self.get_item_async(&target_path).await.ok();
+
+                let mut overwrite = false;
+                if let Some(existing) = &existing {
                     match conflict.resolve(&item_name) {
-                        ConflictResolution::Overwrite => {}
+                        ConflictResolution::Overwrite => overwrite = true,
                         ConflictResolution::Skip => continue,
                         ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
+                    }
+                    // 上書きを頼んでも Graph が必ず失敗させる組み合わせは投げる前に落とす
+                    // （copy_items と同一の判定・#1102）。
+                    //
+                    // 移動でもこの判定が要ることは実機で確認済み（#1124）。ガードを外して
+                    // フォルダーの衝突に `replace` を付けて PATCH すると、copy の
+                    // `invalidRequest: overwrite is not supported for folders.` とは違い
+                    // `nameAlreadyExists` が返る＝`replace` が黙って無効になるだけで、
+                    // やはり成功しない。
+                    if overwrite
+                        && (existing.is_dir() || !self.provider.supports_conflict_behavior())
+                    {
+                        return Err(AppError::OverwriteUnsupported(item_name));
                     }
                 }
 
                 // 各ファイル移動前に 0% を通知してダイアログを早期生成させる。
                 notify_progress(progress_callback, total, i, 1, 0, item_name.clone());
 
-                self.move_item_async(src, dest).await?;
+                self.move_item_async(src, dest, overwrite).await?;
 
                 notify_progress(progress_callback, total, i + 1, 1, 1, item_name);
             }

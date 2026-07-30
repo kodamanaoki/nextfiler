@@ -763,9 +763,9 @@ fn test_personal_declares_web_openable_capability() {
 // -----------------------------------------------------------------------
 
 #[test]
-fn test_personal_does_not_support_copy_conflict_behavior() {
-    assert!(!OneDriveProvider::new(OneDriveType::Personal).supports_copy_conflict_behavior());
-    assert!(OneDriveProvider::new(OneDriveType::Business).supports_copy_conflict_behavior());
+fn test_personal_does_not_support_conflict_behavior() {
+    assert!(!OneDriveProvider::new(OneDriveType::Personal).supports_conflict_behavior());
+    assert!(OneDriveProvider::new(OneDriveType::Business).supports_conflict_behavior());
 }
 
 #[test]
@@ -805,4 +805,52 @@ fn test_personal_overwrite_copy_is_unsupported() {
         other => panic!("expected OverwriteUnsupported, got {:?}", other),
     }
     no_copy.assert();
+}
+
+/// 移動も同じ判定を通る（#1124）。個人用 OneDrive では `conflictBehavior` 自体が
+/// 使えないので、上書きを選ばれても PATCH を投げる前に止める。
+#[test]
+fn test_personal_overwrite_move_is_unsupported() {
+    use crate::domain::FileSystem;
+    use crate::domain::error::AppError;
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+
+    let mut server = Server::new();
+    let src = PathBuf::from("https://onedrive.live.com/Documents/a.txt");
+    let dest = PathBuf::from("https://onedrive.live.com/Backup");
+
+    // 宛先に同名ファイルがある（フォルダーではない＝落ちる理由は Personal である一点）
+    let _target = server
+        .mock("GET", "/me/drive/root:/Backup/a.txt")
+        .with_status(200)
+        .with_body(
+            r#"{"id":"existing","name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}"#,
+        )
+        .create();
+    // 宛先 id も引けるようにしておく（ガードを外すと PATCH まで到達する状態にして
+    // はじめて `no_patch` が証拠になる）。
+    let _dest_id = server
+        .mock("GET", "/me/drive/root:/Backup")
+        .with_status(200)
+        .with_body(r#"{"id":"backup_id"}"#)
+        .create();
+    let no_patch = server
+        .mock("PATCH", mockito::Matcher::Any)
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .move_items(&[src], None, &dest, None, &mut conflict, None, None);
+
+    match res {
+        Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "a.txt"),
+        other => panic!("expected OverwriteUnsupported, got {:?}", other),
+    }
+    no_patch.assert();
 }
