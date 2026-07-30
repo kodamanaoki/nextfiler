@@ -37,7 +37,7 @@ NextFiler への貢献・開発に必要な規約・方針をまとめたドキ�
 ```powershell
 cargo fmt           # フォーマット
 cargo check         # コンパイル確認
-cargo clippy --all-targets  # リント（テストコードも含む）
+cargo clippy --all-targets -- -D warnings  # リント（テストコードも含め、警告をエラーとして扱う）
 cargo test          # テスト実行
 ```
 
