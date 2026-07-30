@@ -15,7 +15,9 @@ use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
     CreateKind, JobHistoryContext, OperationRecord, PendingCreateFile, UndoController,
 };
-use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
+use crate::presentation::windows::window_state::{
+    NavigationController, RolesController, StatusUiController,
+};
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
@@ -501,6 +503,10 @@ impl FileOperationController {
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             pane.active_tab_mut().pending_create_rename = None;
         }
+        // 新規作成物が一覧の末尾寄りに並ぶと `ensure_visible` の飛距離が大きい。ビューはこの
+        // プログラム的スクロールを親へ通知しないため、現れた行のロール解決をここで投入する
+        // （#1116）。直前の列挙完了時の seed はスクロール前の可視範囲で投入済み。
+        RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         if started != InlineRenameStart::Started {
             log::debug!("新規作成物 {name} のその場編集を開始できなかった（選択のみ）");
         }
@@ -2953,6 +2959,57 @@ mod tests {
                 .pending_create_rename,
             None,
             "保留は使い切る（次の再列挙で再び編集が始まらないように）"
+        );
+    }
+
+    /// 新規作成物へのカーソル移動（`ensure_visible`）で初めて可視になった行にも、アイコン／
+    /// サムネイルの解決が投入されること（#1116）。長い一覧の末尾に並ぶ名前を作ると飛距離が
+    /// 大きく、バッファ（10 件）では届かない。列挙完了時の seed はスクロール前の可視範囲で
+    /// 投入済みなので、ここで投入しないとユーザーが手でスクロールするまで仮アイコンが残る。
+    #[test]
+    fn pending_create_rename_submits_role_resolve_for_revealed_row() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, icon_role_submitted, seed_list_with_viewport,
+        };
+
+        let mut state = create_test_state();
+        // 100 件の既存項目＋末尾に作成物（表示 index 100）。窓は先頭 10 行だけ。
+        let mut items: Vec<FileItem> = (0..100)
+            .map(|i| {
+                let name = format!("f{i:03}.txt");
+                FileItem::new(
+                    name.clone(),
+                    PathBuf::from(format!("C:\\{name}")),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        items.push(FileItem::new(
+            "zebra.txt".to_string(),
+            PathBuf::from("C:\\zebra.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        ));
+        seed_list_with_viewport(&mut state, items, 10);
+        assert!(
+            !icon_role_submitted(&state, 100),
+            "前提: 窓の外（表示 index 100）は列挙完了時の seed では未投入"
+        );
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_create_rename = Some("zebra.txt".to_string());
+
+        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+
+        assert!(
+            icon_role_submitted(&state, 100),
+            "カーソル移動のスクロールで現れた行にもロール解決が投入される（#1116）"
         );
     }
 

@@ -34,6 +34,18 @@ pub struct MockListView {
     pub placeholder: Arc<Mutex<ViewPlaceholder>>,
     /// `begin_inline_rename` が要求された表示 index（#899）。未要求は `None`。
     pub inline_rename_at: Arc<Mutex<Option<usize>>>,
+    /// 可視範囲の窓（表示 index の半開区間 `[start, end)`）。既定 `None`（#1116）。
+    ///
+    /// `None` は `viewport_range()` が `ViewportRange::default()`（空）を返す従来どおりの
+    /// 振る舞いで、`ensure_visible` はスクロールを模さない。実ビューは行数分の窓しか持たず
+    /// **プログラム的スクロールで窓が動く**ため、ロール解決の投入範囲を検証するテストは
+    /// [`Self::set_viewport`] で窓を絞る。窓を持たせないと `viewport_range()` が常に
+    /// `{0, 0}`＝先頭固定になり、実ビューでは起きる取りこぼし（#1116）がテストを素通りする
+    /// （[`MockTreeView`] の窓と同じ趣旨）。
+    ///
+    /// `Box<dyn ListViewOperation>` へ入れた後は中を覗けないため、`inline_rename_at` と同じく
+    /// 差し込む前にこのハンドルを複製して観測する。
+    pub viewport: Arc<Mutex<Option<(usize, usize)>>>,
 }
 
 impl MockListView {
@@ -50,7 +62,15 @@ impl MockListView {
             visible: Arc::new(Mutex::new(true)),
             placeholder: Arc::new(Mutex::new(ViewPlaceholder::None)),
             inline_rename_at: Arc::new(Mutex::new(None)),
+            viewport: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 可視範囲を表示 index の半開区間 `[start, end)` に固定する（#1116）。以後
+    /// `viewport_range()` はこの窓を返し、`ensure_visible` は実ビューの `offset_to_reveal` と
+    /// 同じく対象行が入るまで窓をずらす。
+    pub fn set_viewport(&self, start: usize, end: usize) {
+        *self.viewport.lock().unwrap() = Some((start, end));
     }
 }
 
@@ -172,6 +192,34 @@ impl ListViewOperation for MockListView {
             .lock()
             .unwrap()
             .push(format!("ensure_visible({})", index));
+        // 窓を持たせたテストでは実ビューと同じくスクロールを模す（#1116）。窓の行数は保ったまま、
+        // 対象行が入る最小の移動だけを行う（`Layouter::offset_to_reveal` 相当）。
+        let index = index.max(0) as usize;
+        let mut viewport = self.viewport.lock().unwrap();
+        if let Some((start, end)) = *viewport {
+            let rows = end.saturating_sub(start);
+            if rows == 0 {
+                return;
+            }
+            if index < start {
+                *viewport = Some((index, index + rows));
+            } else if index >= end {
+                let new_start = index + 1 - rows;
+                *viewport = Some((new_start, new_start + rows));
+            }
+        }
+    }
+    /// 現在の可視範囲（#1116）。窓未設定なら従来どおり空（`ViewportRange::default()`）。
+    /// 設定済みなら件数でクランプした窓を返す（実ビューも件数を超えた行は見せない）。
+    fn viewport_range(&self) -> crate::application::roles_updater::ViewportRange {
+        let Some((start, end)) = *self.viewport.lock().unwrap() else {
+            return crate::application::roles_updater::ViewportRange::default();
+        };
+        let count = self.model_items.lock().unwrap().len();
+        crate::application::roles_updater::ViewportRange {
+            start: start.min(count),
+            end: end.min(count),
+        }
     }
     fn set_selected_item(&self, index: i32) {
         self.calls

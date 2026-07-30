@@ -2031,6 +2031,7 @@ mod tests {
     use crate::presentation::windows::window_state::theme_state::ThemeState;
     use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
     use crate::presentation::windows::window_state::ui_components::UIComponents;
+    use crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs;
     use crate::tests::mocks::{
         CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
         MockTreeView, MockViewFactory,
@@ -2812,23 +2813,6 @@ mod tests {
 
     // ---- 可視ビューポートのロール解決投入 (#1104) ---------------------------
 
-    /// Win32（`SHGetFileInfoW`）を呼ばないロール解決バックエンド。本節の関心は
-    /// 「どのノードへ投入したか」だけなので、解決値は固定でよい。
-    struct StubRoleResolver;
-
-    impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
-        fn resolve(
-            &self,
-            _item: &crate::application::roles_updater::RoleItem,
-            _kind: crate::application::roles_updater::RoleKind,
-        ) -> Result<crate::application::roles_updater::RoleValue, crate::domain::error::AppError>
-        {
-            Ok(crate::application::roles_updater::RoleValue::Icon(
-                crate::application::item_model::IconRef::plain(0),
-            ))
-        }
-    }
-
     /// [`install_view`] のビューポート付き版（#1104）。先頭 `rows` 行だけが見えるツリービューを
     /// 据え、ルートハンドルと窓の観測ハンドルを返す（`Box` へ入れた後も窓の移動を覗ける）。
     fn install_view_with_viewport(
@@ -2849,16 +2833,6 @@ mod tests {
         }
         state.ui.tree_view_state.view = Some(view);
         (handles, viewport)
-    }
-
-    /// ロール解決ジョブの投入を観測できる状態にする。実 `JobManager`（結果通知は Noop）と
-    /// スタブのバックエンドを差し込む。投入は `in_flight_role_jobs` に載るので、ジョブの完了を
-    /// 待たずに観測できる。
-    fn enable_role_resolve_jobs(state: &mut WindowState) {
-        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
-            Arc::new(CapturingFileOperationNotifier::new()),
-        ));
-        state.services.role_resolver = Arc::new(StubRoleResolver);
     }
 
     /// `C:\p` 配下に `count` 件の子を持ち、先頭 `rows` 行だけが見えるツリーを用意する。

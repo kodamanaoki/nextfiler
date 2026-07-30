@@ -218,6 +218,73 @@ pub(crate) fn attach_mock_list_view_observed(
     (model_items, placeholder)
 }
 
+/// [`attach_mock_list_view`] のビューポート付き版（#1116）。先頭 `rows` 行だけが見える
+/// `MockListView` を差し込み、窓の観測ハンドルを返す（`Box` へ入れた後も窓の移動を覗ける）。
+///
+/// モデルは呼び出し側が（`apply_items_to_pane` 等で）載せる。窓の行数はモデル件数に依らず
+/// `rows` のままで、`ensure_visible` のプログラム的スクロールで位置だけが動く。
+pub(crate) fn attach_mock_list_view_with_viewport(
+    state: &mut WindowState,
+    rows: usize,
+) -> Arc<std::sync::Mutex<Option<(usize, usize)>>> {
+    let mock = MockListView::new();
+    mock.set_viewport(0, rows);
+    let viewport = mock.viewport.clone();
+    state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    viewport
+}
+
+/// Win32（`SHGetFileInfoW`）を呼ばないロール解決バックエンド。関心が「どの行へ投入したか」
+/// だけのテスト用（#1104 / #1116）。解決値は固定でよい。
+pub(crate) struct StubRoleResolver;
+
+impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
+    fn resolve(
+        &self,
+        _item: &crate::application::roles_updater::RoleItem,
+        _kind: crate::application::roles_updater::RoleKind,
+    ) -> Result<crate::application::roles_updater::RoleValue, crate::domain::error::AppError> {
+        Ok(crate::application::roles_updater::RoleValue::Icon(
+            crate::application::item_model::IconRef::plain(0),
+        ))
+    }
+}
+
+/// ロール解決ジョブの投入を観測できる状態にする。実 `JobManager`（結果通知は Noop）と
+/// スタブのバックエンドを差し込む。投入は in-flight として記録されるので、ジョブの完了を
+/// 待たずに観測できる（#1104 / #1116）。
+pub(crate) fn enable_role_resolve_jobs(state: &mut WindowState) {
+    state.services.job_manager = Some(crate::application::job_manager::JobManager::new(Arc::new(
+        CapturingFileOperationNotifier::new(),
+    )));
+    state.services.role_resolver = Arc::new(StubRoleResolver);
+}
+
+/// 先頭 `rows` 行だけが見える一覧へ `items` を載せ、ロール解決を「その時点の可視範囲で
+/// seed 済み」の状態にする（#1116）。列挙完了の経路（`apply_items_to_pane`）をそのまま通すので、
+/// 投入済みの範囲は実アプリと同じ「可視範囲＋バッファ」になる。返り値は窓の観測ハンドル。
+pub(crate) fn seed_list_with_viewport(
+    state: &mut WindowState,
+    items: Vec<FileItem>,
+    rows: usize,
+) -> Arc<std::sync::Mutex<Option<(usize, usize)>>> {
+    let viewport = attach_mock_list_view_with_viewport(state, rows);
+    enable_role_resolve_jobs(state);
+    super::DirectoryListingController::apply_items_to_pane(state, 0, items, None, true)
+        .expect("apply_items_to_pane should succeed");
+    viewport
+}
+
+/// アクティブタブの一覧で、安定 ID `index` の行へアイコン解決が投入済みか（#1116）。
+pub(crate) fn icon_role_submitted(state: &WindowState, index: usize) -> bool {
+    let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+    state.ui.roles_updater.is_in_flight(
+        view_id,
+        index,
+        crate::application::roles_updater::RoleKind::Icon,
+    )
+}
+
 pub(crate) fn nav_commit(
     path: &str,
     fs: Arc<dyn crate::domain::FileSystem>,

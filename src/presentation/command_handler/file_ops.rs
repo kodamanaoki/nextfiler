@@ -1,6 +1,6 @@
 use crate::presentation::components::menu;
 use crate::presentation::windows::window_state::{
-    NavigationController, StatusUiController, TreeController,
+    NavigationController, RolesController, StatusUiController, TreeController,
 };
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController,
@@ -338,6 +338,10 @@ impl FileOpsHandler {
                 }
             }
         }
+        // 1 回の移動は 1 行だが、ビューはこのプログラム的スクロールを親へ通知しないので、
+        // 投入済みの可視範囲は最初の位置に据え置かれたままになる。連打で下端を押し続けると
+        // バッファ（`DEFAULT_VIEWPORT_BUFFER`）を越えた行が仮アイコンのまま残る（#1116）。
+        RolesController::update_roles_viewport_for_active_tab(state, active_idx);
     }
 
     /// `Home`（[`menu::IDM_SELECT_ALL_TOGGLE`]）: 全選択と全解除をトグルする
@@ -354,5 +358,65 @@ impl FileOpsHandler {
                 lv.select_all(!any_checked);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, icon_role_submitted, seed_list_with_viewport,
+    };
+    use std::path::PathBuf;
+
+    /// `Space` の連打で下端を押し続けたとき、繰り下がって現れた行のロール解決が投入されること
+    /// （#1116）。
+    ///
+    /// 1 回の移動は 1 行なのでバッファ（`DEFAULT_VIEWPORT_BUFFER` = 10 件）の内側だが、
+    /// **投入済みの可視範囲そのものが動かない**ため、10 行を超えて送ると仮アイコンが残る。
+    /// 「1 行ずつだから実害は小さい」は成り立たない。
+    #[test]
+    fn space_advance_submits_role_resolve_for_rows_scrolled_into_view() {
+        let mut state = create_test_state();
+        let items: Vec<FileItem> = (0..100)
+            .map(|i| {
+                let name = format!("f{i:03}.txt");
+                FileItem::new(
+                    name.clone(),
+                    PathBuf::from(format!("C:\\{name}")),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        // 窓は先頭 10 行。seed 済みの範囲は 0..20（可視 10 + バッファ 10）。
+        let viewport = seed_list_with_viewport(&mut state, items, 10);
+        // 下端（表示 index 9）にカーソルを置く。
+        if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
+            lv.set_selected_item(9);
+        }
+        assert!(
+            !icon_role_submitted(&state, 24),
+            "前提: 表示 index 24 は seed 範囲（0..20）の外で未投入"
+        );
+
+        // 5 回送る → 窓は [5, 15) まで下がる。
+        for _ in 0..5 {
+            FileOpsHandler::toggle_selection_and_advance(&mut state);
+        }
+
+        assert_eq!(
+            *viewport.lock().unwrap(),
+            Some((5, 15)),
+            "前提: 連続送りで窓が下がっている"
+        );
+        assert!(
+            icon_role_submitted(&state, 24),
+            "送りで可視範囲へ入った行にもロール解決が投入される（#1116）"
+        );
     }
 }

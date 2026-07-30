@@ -195,6 +195,10 @@ impl ItemListView {
     }
 
     /// `index` 行全体が見えるようにスクロールする。
+    ///
+    /// 親への `ILVN_VIEWPORT_CHANGED` は送らない。呼び出し側の責務は
+    /// [`ListViewOperation::ensure_visible`](crate::presentation::components::specs::ListViewOperation::ensure_visible)
+    /// の doc を参照（#1116）。
     pub fn ensure_visible(&self, index: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;

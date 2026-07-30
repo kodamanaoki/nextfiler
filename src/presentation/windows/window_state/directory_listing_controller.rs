@@ -859,6 +859,12 @@ impl DirectoryListingController {
             );
             // 表示モード・列構成が確定してから選択を戻す（`ensure_visible` の行高が確定する）。
             // 探索はモデル反映後の表示順で行う（保存済みソートは初回バッチにも適用される）。
+            //
+            // ここの `ensure_visible` のスクロール後にロール解決の可視範囲を更新しては**いけない**
+            // （#1116）。`roles_updater` の items は列挙完了時の `seed_roles_updater_for_pane` でしか
+            // 差し替わらないため、ストリーミング中は**遷移元フォルダーの items** が載ったままで、
+            // 投入すると別フォルダーのアイコンが安定 ID 経由で新モデルの無関係な行へ載る。完了時の
+            // seed がスクロール後の `viewport_range()` を読むので、そこで正しく解決される。
             if let Some(index) = restore
                 .as_ref()
                 .and_then(|r| find_row(lv.as_ref(), r.path.as_deref(), r.name.as_deref()))

@@ -52,6 +52,20 @@
 
 なお、シェル由来のこのオーバーレイと、`RowDecorator` が `ItemRoles::overlays` へ積むアプリ独自の隅バッジ（#887 の拡張基盤、状態オーバーレイ #479 が載る予定）は**別の表示口**で、同時に描かれます。
 
+### 解決を投入するタイミング（#1116）
+
+投入範囲は `viewport_range()`（＋前後 `DEFAULT_VIEWPORT_BUFFER` = 10 件）です。この範囲は次の経路でしか更新されません。
+
+| 可視範囲が変わる操作 | 投入する場所 |
+| --- | --- |
+| ユーザーのスクロール（ホイール／スクロールバー／D&D 自動スクロール）・リサイズ・ビュー内のキー移動（矢印・PageUp/Down・End）・クリック | ビューが親へ送る `ILVN_VIEWPORT_CHANGED` → `RolesController::update_roles_viewport_for_active_tab` |
+| 列挙完了・フィルタ・ソート・表示設定の変更 | `RolesController::seed_roles_updater_for_pane`（再 seed。スクロール後の `viewport_range()` を読む） |
+| コントローラからの `ensure_visible`（プログラム的スクロール） | **駆動側が明示的に** `update_roles_viewport_for_active_tab` を呼ぶ |
+
+`ensure_visible` は親へ `ILVN_VIEWPORT_CHANGED` を**送りません**。コントローラが `&mut WindowState` を保持したまま呼ぶ経路があり、`SendMessage` で親ハンドラへ入ると `WindowState` の再借用になるためです。したがってインクリメンタルサーチのジャンプ・新規作成物へのカーソル移動・`Space` の送りなど、プログラム的にスクロールする経路は**駆動側で投入する責務を負います**。呼ばないと、現れた行はユーザーが手でスクロールするまで仮アイコン（グリッドでは空白のサムネイル枠）のまま残ります。
+
+例外はストリーミング列挙中（`handle_list_dir_partial`）の選択復帰です。`roles_updater` の items は列挙完了時の再 seed でしか差し替わらないため、ストリーミング中に投入すると**遷移元フォルダーの items** へ解決ジョブが走り、安定 ID 経由で新しいモデルの無関係な行へアイコンが載ります。完了時の再 seed がスクロール後の可視範囲を読むので、ここでは投入しません。
+
 ---
 
 ## 4. 列定義
@@ -95,7 +109,7 @@
 | `viewport_range()` | 現在の可視範囲を返す |
 | `get_selected_item_index()` / `get_selected_item_indices()` | ハイライト選択のインデックス（単一／複数） |
 | `get_focused_item_index()` | フォーカス中アイテムのインデックス |
-| `ensure_visible(index)` | アイテムをビュー内へスクロール |
+| `ensure_visible(index)` | アイテムをビュー内へスクロール（**可視範囲変化通知は送らない**。#1116） |
 | `set_selected_item(index)` | アイテムをハイライト選択 |
 | `get_item_count()` | アイテム総数 |
 | `is_selected(index)` | チェック状態を返す |
