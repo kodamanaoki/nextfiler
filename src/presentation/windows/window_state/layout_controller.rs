@@ -181,6 +181,16 @@ impl LayoutController {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.apply_theme(toast_colors);
         }
+
+        // プレビューペインのプレースホルダー（#1109）。自前描画なのでここで配色を渡す。ホストは
+        // 遅延生成されるため、生成時の初期値は `PreviewController::ensure_host` が同じ導出で渡す。
+        let preview_colors =
+            crate::presentation::components::preview_host::PreviewColors::from_tokens(
+                state.ui.theme_state.theme.colors(),
+            );
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.apply_theme(preview_colors);
+        }
     }
 
     /// Omnibar 編集モードの出入りで帯の Mica を実効切り替えする（#833）。

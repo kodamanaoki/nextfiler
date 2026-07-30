@@ -13,7 +13,9 @@ use crate::application::preview::{MetaReason, PreviewRequest, PreviewResult};
 use crate::domain::FileType;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::preview_host::{PreviewContent, PreviewDetails, PreviewHost};
+use crate::presentation::components::preview_host::{
+    PreviewColors, PreviewContent, PreviewDetails, PreviewHost,
+};
 use crate::presentation::utils::format_size;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
@@ -337,12 +339,14 @@ impl PreviewController {
         Self::cancel_in_flight(state);
     }
 
-    /// ホスト未生成なら生成する。
+    /// ホスト未生成なら生成する。配色は生成時点のテーマから導出して渡す（#1109）。以降のテーマ
+    /// 変更は `LayoutController::apply_theme_all` が `PreviewHost::apply_theme` で配る。
     fn ensure_host(state: &mut WindowState, window: HWND) {
-        if state.ui.ui_components.preview_host.is_none()
-            && let Ok(host) = PreviewHost::create(window)
-        {
-            state.ui.ui_components.preview_host = Some(host);
+        if state.ui.ui_components.preview_host.is_none() {
+            let colors = PreviewColors::from_tokens(state.ui.theme_state.theme.colors());
+            if let Ok(host) = PreviewHost::create(window, colors) {
+                state.ui.ui_components.preview_host = Some(host);
+            }
         }
     }
 

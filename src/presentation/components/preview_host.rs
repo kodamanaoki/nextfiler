@@ -10,6 +10,7 @@
 //! 自前の子ウィンドウ（`WM_PAINT`）で描画する（`toast_notification` と同じ所有ウィンドウ方式）。
 
 use crate::application::preview::PreviewBitmap;
+use crate::presentation::theme::ColorTokens;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Once;
@@ -40,15 +41,47 @@ const PADDING: i32 = 12;
 /// メタ表示のアイコン一辺（論理ピクセル）。
 const META_ICON_SIZE: i32 = 48;
 
-// ---- 色（COLORREF = 0x00BBGGRR）----
-/// 背景色: RGB(250, 250, 250)。
-const BG_COLOR: COLORREF = COLORREF(0x00_FA_FA_FA);
-/// 本文テキスト色: RGB(30, 30, 30)。
-const TEXT_COLOR: COLORREF = COLORREF(0x00_1E_1E_1E);
-/// 補助テキスト色（メッセージ/メタ）: RGB(110, 110, 110)。
-const MUTED_COLOR: COLORREF = COLORREF(0x00_6E_6E_6E);
-/// 左端の区切り線色: RGB(220, 220, 220)。
-const BORDER_COLOR: COLORREF = COLORREF(0x00_DC_DC_DC);
+/// プレースホルダー描画の配色（`COLORREF` = 0x00BBGGRR）。
+///
+/// [`ColorTokens`] からの薄い導出ビュー。生成時に [`PreviewHost::create`] へ渡し、以降の変更は
+/// `LayoutController::apply_theme_all` が [`PreviewHost::apply_theme`] へ配る（#1109）。
+///
+/// ハイコントラストでの特別扱いは持たない。ここには角丸・Mica・hover といった装飾も、色でしか
+/// 区別できない多値（トーストの種別 4 色 #1108 のような）も無く、地／線／文字の 3 要素だけなので
+/// トークンの素直な写しで成立する。
+#[derive(Clone, Copy)]
+pub struct PreviewColors {
+    /// ペイン全体の地。
+    pub bg: COLORREF,
+    /// 本文テキスト（テキストプレビュー・メタのタイトル・詳細の値）。
+    pub text: COLORREF,
+    /// 補助テキスト（中央メッセージ・メタの情報行・詳細のラベル）。
+    pub muted: COLORREF,
+    /// 左端の区切り線と、詳細ストリップ上辺の区切り線。
+    pub border: COLORREF,
+}
+
+impl PreviewColors {
+    /// カラートークンからプレビューの配色を導出する。
+    pub fn from_tokens(tokens: &ColorTokens) -> Self {
+        Self {
+            // 一覧本体と同じコンテンツレイヤーの面。両者は下の `border` の 1px 線で分かれる。
+            bg: tokens.layer_fill_default,
+            text: tokens.text_primary,
+            muted: tokens.text_secondary,
+            // 線は `bg` と同じレイヤー色の上に引くので、地（base）へ合成した
+            // `control_stroke_default` ではなくレイヤーへ合成したこちらを使う（面に沈まない）。
+            border: tokens.control_stroke_on_layer,
+        }
+    }
+}
+
+/// 描画ヘルパー間で持ち回す描画コンテキスト。配色と DPI は必ず対で要るため 1 つにまとめる
+/// （個別に渡すと `draw_meta` が clippy の引数上限を超える）。
+struct PaintCtx<'a> {
+    colors: &'a PreviewColors,
+    dpi: u32,
+}
 
 static PREVIEW_CLASS_ONCE: Once = Once::new();
 const CLASS_NAME: PCWSTR = w!("NextFilerPreviewHost");
@@ -136,6 +169,9 @@ struct HostState {
     mono_font: Option<HFONT>,
     /// 詳細情報の見出し/ラベル/値に使う UI フォント（#796）。生成失敗時は `None`。
     ui_font: Option<HFONT>,
+    /// 現在のテーマから導出した配色（#1109）。`WM_PAINT` はウィンドウが所有するこの状態から
+    /// 読むため、`PreviewHost` 側ではなくここに置く。
+    colors: PreviewColors,
     dpi: u32,
 }
 
@@ -164,8 +200,9 @@ pub struct PreviewHost {
 }
 
 impl PreviewHost {
-    /// 親ウィンドウの子として非表示で生成する。
-    pub fn create(parent: HWND) -> windows::core::Result<Self> {
+    /// 親ウィンドウの子として非表示で生成する。配色は呼び出し側が現在のテーマから導出して渡す
+    /// （#1109。ホストは遅延生成されるため、`apply_theme` の配布だけでは初回描画に間に合わない）。
+    pub fn create(parent: HWND, colors: PreviewColors) -> windows::core::Result<Self> {
         ensure_class_registered();
         let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
         let mono_font = create_mono_font(dpi);
@@ -176,6 +213,7 @@ impl PreviewHost {
             details: None,
             mono_font,
             ui_font,
+            colors,
             dpi,
         });
         let hwnd = unsafe {
@@ -225,6 +263,24 @@ impl PreviewHost {
         self.visible = visible;
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    /// テーマ変更時に配色を差し替えて再描画する（`LayoutController::apply_theme_all` から, #1109）。
+    ///
+    /// 自身を明示的に無効化する。`apply_theme_all` が親クライアント領域を無効化しても、子ウィンドウは
+    /// 別ウィンドウなので `WM_PAINT` が来ず、次の偶発的な再描画まで旧色が残ってしまう。
+    ///
+    /// [`IPreviewHandler`] がホストしている実プレビュー内容（PDF 等, #849）の配色はハンドラー側の
+    /// 領分で、ここでは扱わない。
+    pub fn apply_theme(&mut self, colors: PreviewColors) {
+        if self.state.is_null() {
+            return;
+        }
+        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe {
+            (*self.state).colors = colors;
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
@@ -428,12 +484,12 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         let _ = GetClientRect(hwnd, &mut rc);
 
         // 背景。
-        let bg = CreateSolidBrush(BG_COLOR);
+        let bg = CreateSolidBrush(state.colors.bg);
         FillRect(hdc, &rc, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
         // 左端の区切り線（1px）。
-        let border = CreateSolidBrush(BORDER_COLOR);
+        let border = CreateSolidBrush(state.colors.border);
         let border_rc = RECT {
             left: rc.left,
             top: rc.top,
@@ -481,13 +537,13 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         SetBkMode(hdc, TRANSPARENT);
         match &state.content {
             PreviewContent::Message(msg) => {
-                draw_centered(hdc, &content_full, msg, MUTED_COLOR, None);
+                draw_centered(hdc, &content_full, msg, state.colors.muted, None);
             }
             PreviewContent::Image(bmp) => {
                 draw_image(hdc, &content_rc, bmp.as_ref());
             }
             PreviewContent::Text(body) => {
-                draw_text_body(hdc, &content_rc, body, state.mono_font);
+                draw_text_body(hdc, &content_rc, body, state.mono_font, state.colors.text);
             }
             PreviewContent::Meta {
                 icon_path,
@@ -501,7 +557,10 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                     icon_path.as_deref(),
                     title,
                     lines,
-                    state.dpi,
+                    &PaintCtx {
+                        colors: &state.colors,
+                        dpi: state.dpi,
+                    },
                 );
             }
             // Handler は set_content でホスト（成功時は空メッセージ、失敗時は fallback メタ）へ
@@ -513,7 +572,7 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         if let Some(details) = &state.details {
             let strip_top = (rc.bottom - details_h).max(rc.top);
             // 区切り線（横 1px・左端線のぶん内側から右端まで）。
-            let sep = CreateSolidBrush(BORDER_COLOR);
+            let sep = CreateSolidBrush(state.colors.border);
             let sep_rc = RECT {
                 left: rc.left + 1,
                 top: strip_top,
@@ -529,7 +588,16 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                 right: (rc.right - pad).max(rc.left + 1),
                 bottom: (rc.bottom - pad).max(strip_top),
             };
-            draw_details(hdc, &strip_rc, details, state.ui_font, state.dpi);
+            draw_details(
+                hdc,
+                &strip_rc,
+                details,
+                state.ui_font,
+                &PaintCtx {
+                    colors: &state.colors,
+                    dpi: state.dpi,
+                },
+            );
         }
     }
 }
@@ -570,10 +638,10 @@ unsafe fn draw_image(hdc: HDC, area: &RECT, bmp: &dyn PreviewBitmap) {
 }
 
 /// テキスト本文を左上から等幅で描画する（折り返しあり・スクロールは #796）。
-unsafe fn draw_text_body(hdc: HDC, area: &RECT, body: &str, font: Option<HFONT>) {
+unsafe fn draw_text_body(hdc: HDC, area: &RECT, body: &str, font: Option<HFONT>, color: COLORREF) {
     unsafe {
         let old = font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
-        SetTextColor(hdc, TEXT_COLOR);
+        SetTextColor(hdc, color);
         let mut rc = *area;
         crate::presentation::text_draw::draw_text(
             hdc,
@@ -595,9 +663,10 @@ unsafe fn draw_meta(
     icon_path: Option<&std::path::Path>,
     title: &str,
     lines: &[String],
-    dpi: u32,
+    ctx: &PaintCtx,
 ) {
     unsafe {
+        let (colors, dpi) = (ctx.colors, ctx.dpi);
         let icon = icon_size(dpi);
         let cx = (full.left + full.right) / 2;
         let mut y = area.top + (area.bottom - area.top) / 3;
@@ -615,7 +684,7 @@ unsafe fn draw_meta(
             right: area.right,
             bottom: y + line_height(dpi) * 2,
         };
-        draw_centered(hdc, &title_rc, title, TEXT_COLOR, None);
+        draw_centered(hdc, &title_rc, title, colors.text, None);
         y = title_rc.bottom;
 
         // 情報行（淡色）。
@@ -626,7 +695,7 @@ unsafe fn draw_meta(
                 right: area.right,
                 bottom: y + line_height(dpi),
             };
-            draw_centered(hdc, &lr, line, MUTED_COLOR, None);
+            draw_centered(hdc, &lr, line, colors.muted, None);
             y = lr.bottom;
         }
     }
@@ -685,11 +754,12 @@ unsafe fn draw_details(
     area: &RECT,
     details: &PreviewDetails,
     font: Option<HFONT>,
-    dpi: u32,
+    ctx: &PaintCtx,
 ) {
     unsafe {
+        let colors = ctx.colors;
         let old = font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
-        let lh = line_height(dpi);
+        let lh = line_height(ctx.dpi);
         let title_h = lh + lh / 3;
         let mut y = area.top;
 
@@ -700,7 +770,7 @@ unsafe fn draw_details(
             right: area.right,
             bottom: y + title_h,
         };
-        draw_line_ellipsis(hdc, &title_rc, &details.title, TEXT_COLOR);
+        draw_line_ellipsis(hdc, &title_rc, &details.title, colors.text);
         y += title_h;
 
         // ラベル列の幅（右に値ぶんを残す）。
@@ -716,14 +786,14 @@ unsafe fn draw_details(
                 right: area.left + label_w,
                 bottom: y + lh,
             };
-            draw_line_ellipsis(hdc, &label_rc, label, MUTED_COLOR);
+            draw_line_ellipsis(hdc, &label_rc, label, colors.muted);
             let value_rc = RECT {
                 left: area.left + label_w,
                 top: y,
                 right: area.right,
                 bottom: y + lh,
             };
-            draw_line_ellipsis(hdc, &value_rc, value, TEXT_COLOR);
+            draw_line_ellipsis(hdc, &value_rc, value, colors.text);
             y += lh;
         }
         if let Some(old) = old {
@@ -891,5 +961,74 @@ unsafe fn initialize_handler_object(
         }
 
         Err(E_NOINTERFACE.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::theme::{AccentColors, SystemColors};
+
+    fn light() -> PreviewColors {
+        PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT))
+    }
+
+    fn dark() -> PreviewColors {
+        PreviewColors::from_tokens(&ColorTokens::new(true, AccentColors::DEFAULT))
+    }
+
+    /// ハイコントラスト黒に近い合成システム配色。`GetSysColor` に依存せず導出規則だけを見る。
+    fn high_contrast_sys() -> SystemColors {
+        SystemColors {
+            window: COLORREF(0x00_00_00_00),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        }
+    }
+
+    fn high_contrast() -> PreviewColors {
+        PreviewColors::from_tokens(&ColorTokens::high_contrast(high_contrast_sys()))
+    }
+
+    /// チャンネル和。明暗の向きを見るためだけに使う（`COLORREF` = 0x00BBGGRR）。
+    fn brightness(c: COLORREF) -> u32 {
+        (c.0 & 0xFF) + ((c.0 >> 8) & 0xFF) + ((c.0 >> 16) & 0xFF)
+    }
+
+    #[test]
+    fn every_palette_separates_the_face_from_what_is_drawn_on_it() {
+        // 受け入れ条件の核心: どのモードでもプレースホルダーの文字・区切り線が地に埋もれないこと。
+        for (name, colors) in [
+            ("light", light()),
+            ("dark", dark()),
+            ("hc", high_contrast()),
+        ] {
+            assert_ne!(colors.bg, colors.text, "{name}: 本文が地と同色");
+            assert_ne!(colors.bg, colors.muted, "{name}: 補助テキストが地と同色");
+            assert_ne!(colors.bg, colors.border, "{name}: 区切り線が地と同色");
+        }
+    }
+
+    #[test]
+    fn dark_mode_darkens_the_face_and_lightens_the_text() {
+        // 元の不具合は「ダークで白い面が残る」。地はライトより暗く、文字は明るい側へ動く。
+        assert!(brightness(dark().bg) < brightness(light().bg));
+        assert!(brightness(dark().text) > brightness(light().text));
+    }
+
+    #[test]
+    fn high_contrast_is_a_plain_copy_of_the_system_colors() {
+        // ハイコントラストへ独自色を持ち込まない。装飾も、色でしか区別できない多値も無いので、
+        // トークン（＝`GetSysColor` の写し）をそのまま使えば足りる。
+        let sys = high_contrast_sys();
+        let hc = high_contrast();
+        assert_eq!(hc.bg, sys.window);
+        assert_eq!(hc.text, sys.window_text);
+        // 補助テキストも弱めない（弱めた瞬間にハイコントラストの意味が消える）。
+        assert_eq!(hc.muted, sys.window_text);
+        assert_eq!(hc.border, sys.window_text);
     }
 }
