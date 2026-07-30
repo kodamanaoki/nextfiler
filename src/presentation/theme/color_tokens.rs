@@ -203,9 +203,23 @@ const CONTROL_STROKE_DARK: u32 = 0x12FFFFFF;
 const DIVIDER_STROKE_LIGHT: u32 = 0x0F000000;
 const DIVIDER_STROKE_DARK: u32 = 0x15FFFFFF;
 
-/// `SystemFillColorCritical` — 破棄系の強調（タブのクローズボタン hover）。
+// ---- `SystemFillColor*` — 状態を色で示す 4 色（WinUI の InfoBar / InfoBadge と同じ用途）----
+//
+// トーストの種別アクセント（#1108）はこの 4 色から採る。ライトだけでなくダークの対を持つ
+// のが要点で、ライト向けの濃い色を暗い地へそのまま置くと沈む。
+
+/// `SystemFillColorCritical` — 破棄・失敗の強調（タブのクローズボタン hover、Error トースト）。
 const SYSTEM_FILL_CRITICAL_LIGHT: u32 = 0xC42B1C;
 const SYSTEM_FILL_CRITICAL_DARK: u32 = 0xFF99A4;
+/// `SystemFillColorSuccess` — 成功の強調（Success トースト）。
+const SYSTEM_FILL_SUCCESS_LIGHT: u32 = 0x0F7B0F;
+const SYSTEM_FILL_SUCCESS_DARK: u32 = 0x6CCB5F;
+/// `SystemFillColorCaution` — 注意の強調（Warning トースト）。
+const SYSTEM_FILL_CAUTION_LIGHT: u32 = 0x9D5D00;
+const SYSTEM_FILL_CAUTION_DARK: u32 = 0xFCE100;
+/// `SystemFillColorAttention` — 情報の強調（Info トースト）。
+const SYSTEM_FILL_ATTENTION_LIGHT: u32 = 0x005FB8;
+const SYSTEM_FILL_ATTENTION_DARK: u32 = 0x60CDFF;
 
 // ---- Explorer 実測値（Issue #731, Win11 build 26200 の詳細ビューをピクセル実測）----
 //
@@ -265,8 +279,14 @@ pub struct ColorTokens {
     pub control_stroke_on_layer: COLORREF,
     /// 区切り線（ヘッダー下辺・列境界・タブ下辺）。
     pub divider_stroke_default: COLORREF,
-    /// 破棄系の強調色。
+    /// 破棄・失敗の強調色（`SystemFillColorCritical`）。
     pub system_fill_critical: COLORREF,
+    /// 成功の強調色（`SystemFillColorSuccess`）。
+    pub system_fill_success: COLORREF,
+    /// 注意の強調色（`SystemFillColorCaution`）。
+    pub system_fill_caution: COLORREF,
+    /// 情報の強調色（`SystemFillColorAttention`）。
+    pub system_fill_attention: COLORREF,
     /// アクセント塗り（`AccentFillColorDefault`）。WinUI ではアクセントボタンの塗りと、
     /// リスト項目の**選択インジケーター**に使う。行全体の塗りには使わない。
     /// ライトは `AccentDark1`、ダークは `AccentLight2`。
@@ -448,6 +468,21 @@ impl ColorTokens {
             } else {
                 SYSTEM_FILL_CRITICAL_LIGHT
             }),
+            system_fill_success: to_colorref(if is_dark {
+                SYSTEM_FILL_SUCCESS_DARK
+            } else {
+                SYSTEM_FILL_SUCCESS_LIGHT
+            }),
+            system_fill_caution: to_colorref(if is_dark {
+                SYSTEM_FILL_CAUTION_DARK
+            } else {
+                SYSTEM_FILL_CAUTION_LIGHT
+            }),
+            system_fill_attention: to_colorref(if is_dark {
+                SYSTEM_FILL_ATTENTION_DARK
+            } else {
+                SYSTEM_FILL_ATTENTION_LIGHT
+            }),
             accent_fill_default: to_colorref(accent_fill_rgb),
             // リスト選択・hover は Explorer 実測（#731）: ライトはアクセント淡色、ダークは無彩色。
             selection_fill: to_colorref(selection_rgb),
@@ -508,7 +543,14 @@ impl ColorTokens {
             control_stroke_default: sys.window_text,
             control_stroke_on_layer: sys.window_text,
             divider_stroke_default: sys.window_text,
+            // 状態を示す 4 色は区別が付かなくなる。ハイコントラストの配色は「見える／見えない」の
+            // 2 値で組まれていて、4 種を塗り分ける中間色が無いため。使う側（トーストの種別
+            // アクセント, #1108）はハイコントラストでは色をやめ、種別グリフの**形**で区別する。
+            // ここは 4 本とも `COLOR_HOTLIGHT` に潰し、色で分けようとしても分かれない側へ倒す。
             system_fill_critical: sys.hotlight,
+            system_fill_success: sys.hotlight,
+            system_fill_caution: sys.hotlight,
+            system_fill_attention: sys.hotlight,
             accent_fill_default: sys.highlight,
             selection_fill: sys.highlight,
             selection_text: sys.highlight_text,
@@ -586,6 +628,62 @@ mod tests {
             ColorTokens::new(true, accent).accent_fill_default,
             to_colorref(accent.light2)
         );
+    }
+
+    #[test]
+    fn system_fill_family_distinguishes_four_states_on_its_surface() {
+        // 状態を色で示す 4 色（#1108 のトースト種別アクセント）は、互いに区別が付き、かつ
+        // 自分が載る面から浮いていなければ用を成さない。
+        for is_dark in [false, true] {
+            let t = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            let fills = [
+                ("critical", t.system_fill_critical),
+                ("success", t.system_fill_success),
+                ("caution", t.system_fill_caution),
+                ("attention", t.system_fill_attention),
+            ];
+            for (i, (name_a, a)) in fills.iter().enumerate() {
+                assert_ne!(*a, t.solid_background_base, "{name_a} が地に沈んでいる");
+                assert_ne!(*a, t.layer_fill_default, "{name_a} がレイヤーに沈んでいる");
+                for (name_b, b) in &fills[i + 1..] {
+                    assert_ne!(a, b, "{name_a} と {name_b} が同色で状態を分けられない");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_fill_family_lightens_for_the_dark_surface() {
+        // ライト向けの濃い色を暗い地へそのまま置くと沈む。ダーク対が明るい側にあることを固定する。
+        let light = ColorTokens::new(false, AccentColors::DEFAULT);
+        let dark = ColorTokens::new(true, AccentColors::DEFAULT);
+        for (name, l, d) in [
+            (
+                "critical",
+                light.system_fill_critical,
+                dark.system_fill_critical,
+            ),
+            (
+                "success",
+                light.system_fill_success,
+                dark.system_fill_success,
+            ),
+            (
+                "caution",
+                light.system_fill_caution,
+                dark.system_fill_caution,
+            ),
+            (
+                "attention",
+                light.system_fill_attention,
+                dark.system_fill_attention,
+            ),
+        ] {
+            assert!(
+                brightness(d) > brightness(l),
+                "{name} のダーク対がライトより明るくない"
+            );
+        }
     }
 
     #[test]
@@ -727,7 +825,7 @@ mod tests {
             sys.gray_text,
             sys.hotlight,
         ];
-        let tokens: [(&str, COLORREF); 22] = [
+        let tokens: [(&str, COLORREF); 25] = [
             ("solid_background_base", t.solid_background_base),
             ("layer_fill_default", t.layer_fill_default),
             ("text_primary", t.text_primary),
@@ -739,6 +837,9 @@ mod tests {
             ("control_stroke_on_layer", t.control_stroke_on_layer),
             ("divider_stroke_default", t.divider_stroke_default),
             ("system_fill_critical", t.system_fill_critical),
+            ("system_fill_success", t.system_fill_success),
+            ("system_fill_caution", t.system_fill_caution),
+            ("system_fill_attention", t.system_fill_attention),
             ("accent_fill_default", t.accent_fill_default),
             ("selection_fill", t.selection_fill),
             ("selection_text", t.selection_text),
@@ -788,6 +889,18 @@ mod tests {
         assert_eq!(t.list_hover_fill, t.layer_fill_default);
         assert_eq!(t.subtle_fill_secondary, t.solid_background_base);
         assert_eq!(t.subtle_fill_tertiary, t.solid_background_base);
+    }
+
+    #[test]
+    fn high_contrast_collapses_the_system_fill_family() {
+        // 4 色の塗り分けはハイコントラストでは成立しない（中間色が無い）。色で分けようとしても
+        // 分かれないことを固定し、使う側に形（グリフ）での区別を強いる（#1108）。
+        let sys = hc_black();
+        let t = ColorTokens::high_contrast(sys);
+        assert_eq!(t.system_fill_critical, sys.hotlight);
+        assert_eq!(t.system_fill_success, sys.hotlight);
+        assert_eq!(t.system_fill_caution, sys.hotlight);
+        assert_eq!(t.system_fill_attention, sys.hotlight);
     }
 
     #[test]

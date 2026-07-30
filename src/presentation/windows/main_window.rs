@@ -214,11 +214,17 @@ impl MainWindow {
                 );
                 StatusUiController::update_status_bar(state);
 
-                // トースト通知マネージャーを初期化（HWND が確定してから）
+                // トースト通知マネージャーを初期化（HWND が確定してから）。配色は現在の
+                // カラートークンから導出する（#1108）。以降の更新は `apply_theme_all`。
+                let toast_colors =
+                    crate::presentation::components::toast_notification::ToastColors::from_tokens(
+                        state.ui.theme_state.theme.colors(),
+                    );
                 state.ui.toast_manager = Some(
                     crate::presentation::components::toast_notification::ToastManager::new(
                         handle,
                         crate::presentation::constants::layout::STATUS_BAR_HEIGHT,
+                        toast_colors,
                     ),
                 );
             }

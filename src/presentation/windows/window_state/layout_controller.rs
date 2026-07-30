@@ -171,6 +171,16 @@ impl LayoutController {
             tb.apply_theme(bar_colors, drive_colors, dpi, ui_font);
             tb.set_mica_active(mica_active);
         }
+
+        // トースト通知（#1108）。自前描画のポップアップなのでここで配色を渡す。表示中の
+        // トーストは作成時の色のまま寿命を終え、次に出るものから新しい配色になる。
+        let toast_colors =
+            crate::presentation::components::toast_notification::ToastColors::from_tokens(
+                state.ui.theme_state.theme.colors(),
+            );
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.apply_theme(toast_colors);
+        }
     }
 
     /// Omnibar 編集モードの出入りで帯の Mica を実効切り替えする（#833）。
