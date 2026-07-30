@@ -78,6 +78,11 @@ pub trait ListViewOperation {
     fn set_model(&self, model: Box<dyn ItemModel>);
     /// ストリーミング列挙のバッチを到着順のまま末尾へ追記する (#533)。スクロール・選択を
     /// 保持し件数だけ増やす。フラットモデル以外では no-op。既定は no-op。
+    ///
+    /// 追記した行は呼び出し側が
+    /// [`RolesController::append_role_items_for_pane`](crate::presentation::windows::window_state::RolesController::append_role_items_for_pane)
+    /// でロール解決層へ登録すること（#1121）。登録しないと解決層の items が追記前のままで、
+    /// 可視範囲へ入っても投入されず仮アイコンのまま残る。
     fn append_streaming_batch(&self, _items: Vec<FileItem>) {}
     /// 非同期に解決された実アイコンを 1 行へ反映する（`AppMessage::RoleResolved` 受信時）。
     /// `source_id` はモデルの安定 ID（差分で表示 index がずれても正しい行へ反映, #548）。

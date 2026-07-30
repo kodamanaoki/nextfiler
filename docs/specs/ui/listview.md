@@ -29,6 +29,8 @@
 
 巨大ディレクトリのスキャン途中で到着したバッチを `append_streaming_batch()` で到着順のまま末尾へ追記し、スクロール・選択を保持したまま件数だけ増やします（フラットモデル以外では no-op）。
 
+初回バッチは `set_model()` でモデルを遷移先フォルダーへ差し替えるため、**同じタイミングで `roles_updater` も新しいモデルで seed し直します**（#1121）。`set_items` が遷移元フォルダーの in-flight ジョブをキャンセルし `resolved` をクリアするので、これを欠くと列挙完了まで解決層が遷移元を指したままになります（下の「解決を投入するタイミング」参照）。後続バッチは追記分だけを `insert_role_item` で足します。
+
 ### 差分更新（#548）
 
 ファイル監視イベントを正規化した [`FileItem`] 単位の変更を `apply_diff(ListDiff)` で反映します。`ListDiff` の操作種別:
@@ -52,7 +54,7 @@
 
 なお、シェル由来のこのオーバーレイと、`RowDecorator` が `ItemRoles::overlays` へ積むアプリ独自の隅バッジ（#887 の拡張基盤、状態オーバーレイ #479 が載る予定）は**別の表示口**で、同時に描かれます。
 
-### 解決を投入するタイミング（#1116）
+### 解決を投入するタイミング（#1116 / #1121）
 
 投入範囲は `viewport_range()`（＋前後 `DEFAULT_VIEWPORT_BUFFER` = 10 件）です。この範囲は次の経路でしか更新されません。
 
@@ -60,11 +62,15 @@
 | --- | --- |
 | ユーザーのスクロール（ホイール／スクロールバー／D&D 自動スクロール）・リサイズ・ビュー内のキー移動（矢印・PageUp/Down・End）・クリック | ビューが親へ送る `ILVN_VIEWPORT_CHANGED` → `RolesController::update_roles_viewport_for_active_tab` |
 | 列挙完了・フィルタ・ソート・表示設定の変更 | `RolesController::seed_roles_updater_for_pane`（再 seed。スクロール後の `viewport_range()` を読む） |
+| ストリーミング列挙の**初回**バッチ（`handle_list_dir_partial`） | `RolesController::seed_role_items_for_pane`（再 seed。表示設定は partial 側が適用済みなので、そこを含まない seed だけを呼ぶ） |
+| ストリーミング列挙の**後続**バッチ | `RolesController::append_role_items_for_pane`（追記分を登録して投入。全件 seed し直すと解決済みの行まで取り消して再投入することになる） |
 | コントローラからの `ensure_visible`（プログラム的スクロール） | **駆動側が明示的に** `update_roles_viewport_for_active_tab` を呼ぶ |
 
 `ensure_visible` は親へ `ILVN_VIEWPORT_CHANGED` を**送りません**。コントローラが `&mut WindowState` を保持したまま呼ぶ経路があり、`SendMessage` で親ハンドラへ入ると `WindowState` の再借用になるためです。したがってインクリメンタルサーチのジャンプ・新規作成物へのカーソル移動・`Space` の送りなど、プログラム的にスクロールする経路は**駆動側で投入する責務を負います**。呼ばないと、現れた行はユーザーが手でスクロールするまで仮アイコン（グリッドでは空白のサムネイル枠）のまま残ります。
 
-例外はストリーミング列挙中（`handle_list_dir_partial`）の選択復帰です。`roles_updater` の items は列挙完了時の再 seed でしか差し替わらないため、ストリーミング中に投入すると**遷移元フォルダーの items** へ解決ジョブが走り、安定 ID 経由で新しいモデルの無関係な行へアイコンが載ります。完了時の再 seed がスクロール後の可視範囲を読むので、ここでは投入しません。
+ストリーミング初回バッチの選択復帰（#1049）は例外的に明示呼び出しが不要です。その `ensure_visible` より**後で**上表の再 seed が走り、スクロール後の `viewport_range()` を読むためです。
+
+解決層をモデルと同時に揃えることが要点です。`roles_updater` の items / in-flight / resolved を差し替えるのは `set_items`（＝再 seed）だけなので、モデルだけ差し替えて解決層を放置すると、`view_id` はタブ固有で不変なため旧フォルダーの解決結果が `mark_resolved` を通り、**安定 ID の一致する新しいモデルの無関係な行へ旧フォルダーのアイコンが載ります**。同時に、旧フォルダーで解決済みだった安定 ID は「解決済み」と見なされて投入が抑止され、遷移先では仮アイコンのまま固定されます（#1121）。
 
 ---
 

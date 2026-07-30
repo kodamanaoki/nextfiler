@@ -238,6 +238,26 @@ pub(crate) fn attach_mock_list_view_with_viewport(
     viewport
 }
 
+/// [`attach_mock_list_view_with_viewport`] の**安定 ID ずらし**版（#1121）。安定 ID を
+/// 「表示 index + `stable_id_base`」にして、駆動側がロール解決のキーに表示 index と安定 ID の
+/// どちらを使っているかをテストで固定する。
+///
+/// 実モデルの安定 ID は source index で、保存済みソートの適用後や `append_items` 後は表示 index と
+/// **一致しない**。恒等のままのモックでは、表示 index を安定 ID の代わりに使う取り違え
+/// （解決結果が別の行へ載る #548 の誤適用）が素通りする。
+pub(crate) fn attach_mock_list_view_with_viewport_and_stable_base(
+    state: &mut WindowState,
+    rows: usize,
+    stable_id_base: usize,
+) -> ViewportHandle {
+    let mock = MockListView::new();
+    mock.set_viewport(0, rows);
+    mock.set_stable_id_base(stable_id_base);
+    let viewport = mock.viewport.clone();
+    state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    viewport
+}
+
 /// Win32（`SHGetFileInfoW`）を呼ばないロール解決バックエンド。関心が「どの行へ投入したか」
 /// だけのテスト用（#1104 / #1116）。解決値は固定でよい。
 pub(crate) struct StubRoleResolver;
