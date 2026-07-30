@@ -1204,6 +1204,44 @@ fn test_copy_items_with_overwrite_sends_conflict_behavior() {
     mock_copy.assert();
 }
 
+/// 宛先の同名項目が**フォルダー**なら、上書きを選ばれても `replace` は使えない
+/// （Graph の `replace` はファイル専用で、フォルダーの衝突は `fail` 扱いになる）。
+/// 投げれば必ず失敗するので、手前で理由の分かるエラーにする。
+#[test]
+fn test_copy_items_folder_conflict_is_overwrite_unsupported() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/sub");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // 宛先の同名項目はフォルダー
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/sub")
+        .with_status(200)
+        .with_body(r#"{"id": "existing", "name": "sub", "folder": {}, "size": 0, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#)
+        .create();
+    let no_copy = server
+        .mock("POST", mockito::Matcher::Regex(r"/copy".to_string()))
+        .with_status(202)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    match res {
+        Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "sub"),
+        other => panic!("expected OverwriteUnsupported, got {:?}", other),
+    }
+    no_copy.assert();
+}
+
 // -----------------------------------------------------------------------
 // #1102: ドライブ（ライブラリ）ルート自身の copy / move は手前で止める
 //

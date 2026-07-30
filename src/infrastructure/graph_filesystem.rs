@@ -58,6 +58,15 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// 共有リンク（`1drv.ms` / `/:x:/s/` 等）かどうかを判定する。
     fn is_sharing_url(url: &str) -> bool;
 
+    /// コピーで `@microsoft.graph.conflictBehavior` を受け付けるか（#1102）。
+    ///
+    /// Graph のドキュメントに「The `conflictBehavior` parameter isn't supported for
+    /// OneDrive Consumer.」と明記されており、個人用 OneDrive では上書きコピーを頼まれても
+    /// `replace` を渡す意味がない。既定 `true`（SharePoint / OneDrive for Business）。
+    fn supports_copy_conflict_behavior(&self) -> bool {
+        true
+    }
+
     /// 項目を **デスクトップ Office で開く**ための直リンクを返す（#858）。
     ///
     /// 既定は「`build_result_path` が返す項目パスがそのまま直リンク」。SharePoint と
@@ -995,15 +1004,32 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
 
                 let target_path = join_child(dest, &item_name);
 
-                // block_on_async のネストを避けるため exists_async を直接 await する。
+                // block_on_async のネストを避けるため get_item_async を直接 await する。
+                // 存在確認に `exists_async` ではなく `get_item_async` を使うのは、同じ 1 往復で
+                // **宛先が フォルダーか** まで分かるから（下の上書き可否判定に要る）。取得失敗は
+                // 従来の `exists_async(..).unwrap_or(false)` と同じく「無い」として扱う。
+                let existing = self.get_item_async(&target_path).await.ok();
+
                 // 上書きは「同名が実在し、ユーザーが上書きを選んだ」ときだけ。この判定を
                 // そのまま Graph の conflictBehavior へ渡す（#1102）。
                 let mut overwrite = false;
-                if self.exists_async(&target_path).await.unwrap_or(false) {
+                if let Some(existing) = &existing {
                     match conflict.resolve(&item_name) {
                         ConflictResolution::Overwrite => overwrite = true,
                         ConflictResolution::Skip => continue,
                         ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
+                    }
+                    // Graph が上書きコピーを実行できない組み合わせは、投げる前に落とす（#1102）。
+                    // どちらも「頼んでも必ず失敗する」ので、無駄な往復と生の API エラー
+                    // （`overwrite is not supported for folders.` / `nameAlreadyExists`）を
+                    // ユーザーに見せる代わりに、理由の分かるエラーにする。
+                    //
+                    // - `replace` はファイル専用。**フォルダーの衝突は `fail` 扱い**になる。
+                    // - `conflictBehavior` 自体が OneDrive Consumer では非対応。
+                    if overwrite
+                        && (existing.is_dir() || !self.provider.supports_copy_conflict_behavior())
+                    {
+                        return Err(AppError::OverwriteUnsupported(item_name));
                     }
                 }
 

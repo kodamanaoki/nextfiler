@@ -381,6 +381,13 @@ POST /me/drive/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=replace]
   Graph は `replace` をフォルダーに受け付けず、宛先に同名が無くても
   `invalidRequest: overwrite is not supported for folders.` で弾くため、無条件に付けると
   フォルダーのコピー・複製が必ず失敗する。衝突が無い経路ではクエリを省き Graph 既定の `fail` に委ねる
+- **個人用（Consumer）は `conflictBehavior` 自体が非対応**（[Graph ドキュメント][copy-doc]:
+  "The `conflictBehavior` parameter isn't supported for OneDrive Consumer."）。
+  `OneDriveProvider::supports_copy_conflict_behavior` が `drive_type == Business` でのみ `true` を返し、
+  個人用で上書きを選ばれた場合は投げる前に `AppError::OverwriteUnsupported` で止める。
+  宛先の同名項目がフォルダーの場合も同様（`replace` はファイル専用）
+
+[copy-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-copy?view=graph-rest-1.0
 - コピー元がドライブのルート自身なら `AppError::Unsupported` で止める
   （`graph_filesystem::ensure_not_drive_root`。コピー/移動で共通、#1102）
 

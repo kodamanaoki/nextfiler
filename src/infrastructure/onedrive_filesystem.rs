@@ -538,6 +538,12 @@ impl GraphProvider for OneDriveProvider {
         false
     }
 
+    /// 個人用 OneDrive（Consumer）は `@microsoft.graph.conflictBehavior` 非対応（#1102）。
+    /// Business は SharePoint と同じ Graph の挙動なので受け付ける。
+    fn supports_copy_conflict_behavior(&self) -> bool {
+        self.drive_type == OneDriveType::Business
+    }
+
     fn is_sharing_url(url: &str) -> bool {
         is_sharing_url_impl(url)
     }

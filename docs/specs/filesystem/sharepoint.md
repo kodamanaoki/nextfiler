@@ -379,6 +379,18 @@ POST /drives/{driveId}/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=
 > フォルダーのコピー・複製が必ず失敗する。衝突が無いと分かっている経路（複製＝一意名解決済み、
 > コピー＝事前の存在確認が false）ではクエリを省き、Graph 既定の `fail` に委ねる。
 
+**上書きの可否判定**（#1102）: 衝突確認は `exists_async` ではなく `get_item_async` で行い、同じ 1 往復で
+「宛先が存在するか」と「それがフォルダーか」を得る。上書きを選ばれても Graph が実行できない次の
+組み合わせは、リクエストを投げる前に `AppError::OverwriteUnsupported` で止める（生の API エラーを
+見せず、別名コピー／宛先削除を促す）。
+
+| 条件 | 根拠（[Graph ドキュメント][copy-doc]） |
+| --- | --- |
+| 宛先の同名項目がフォルダー | `replace` はファイル専用。"folders with conflicts use the `fail` behavior instead" |
+| プロバイダーが `conflictBehavior` 非対応 | "The `conflictBehavior` parameter isn't supported for OneDrive Consumer." 判定は `GraphProvider::supports_copy_conflict_behavior`（SharePoint は常に `true`） |
+
+[copy-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-copy?view=graph-rest-1.0
+
 **進捗監視**: Graph API が `202 Accepted` を返した場合、`Location` ヘッダの URL を最大 1.5 秒間隔でポーリングして `percentageComplete` を取得し、`total_bytes=100` を固定スケールとした百分率として `ProgressInfo` に変換する。
 
 **制約**:
