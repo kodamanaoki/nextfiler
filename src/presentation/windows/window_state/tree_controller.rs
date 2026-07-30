@@ -2026,12 +2026,14 @@ mod tests {
     use crate::presentation::windows::window_state::UIState;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        ViewportHandle, enable_role_resolve_jobs,
+    };
     use crate::presentation::windows::window_state::search_state::SearchState;
     use crate::presentation::windows::window_state::state::WindowServices;
     use crate::presentation::windows::window_state::theme_state::ThemeState;
     use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
     use crate::presentation::windows::window_state::ui_components::UIComponents;
-    use crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs;
     use crate::tests::mocks::{
         CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
         MockTreeView, MockViewFactory,
@@ -2819,10 +2821,7 @@ mod tests {
         state: &mut WindowState,
         roots: Vec<(VirtualPath, FileItem)>,
         rows: usize,
-    ) -> (
-        Vec<NodeHandle>,
-        Arc<std::sync::Mutex<Option<(usize, usize)>>>,
-    ) {
+    ) -> (Vec<NodeHandle>, ViewportHandle) {
         let items: Vec<FileItem> = roots.iter().map(|(_, it)| it.clone()).collect();
         let view = Box::new(MockTreeView::new(items));
         view.set_viewport(0, rows);
@@ -2837,16 +2836,10 @@ mod tests {
 
     /// `C:\p` 配下に `count` 件の子を持ち、先頭 `rows` 行だけが見えるツリーを用意する。
     /// 返り値: `(state, ルート, 子ハンドル列, ビューポート観測ハンドル)`。
-    #[allow(clippy::type_complexity)]
     fn tree_with_viewport(
         count: usize,
         rows: usize,
-    ) -> (
-        WindowState,
-        NodeHandle,
-        Vec<NodeHandle>,
-        Arc<std::sync::Mutex<Option<(usize, usize)>>>,
-    ) {
+    ) -> (WindowState, NodeHandle, Vec<NodeHandle>, ViewportHandle) {
         let (mut state, _fs) = create_test_state();
         let (roots, viewport) = install_view_with_viewport(
             &mut state,

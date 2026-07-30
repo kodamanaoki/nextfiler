@@ -218,6 +218,10 @@ pub(crate) fn attach_mock_list_view_observed(
     (model_items, placeholder)
 }
 
+/// ビュー（一覧／ツリー）のビューポート窓＝表示 index の半開区間 `[start, end)` を、
+/// モックへ差し込んだ後も覗くための観測ハンドル（#1104 / #1116）。`None` は窓なし。
+pub(crate) type ViewportHandle = Arc<std::sync::Mutex<Option<(usize, usize)>>>;
+
 /// [`attach_mock_list_view`] のビューポート付き版（#1116）。先頭 `rows` 行だけが見える
 /// `MockListView` を差し込み、窓の観測ハンドルを返す（`Box` へ入れた後も窓の移動を覗ける）。
 ///
@@ -226,7 +230,7 @@ pub(crate) fn attach_mock_list_view_observed(
 pub(crate) fn attach_mock_list_view_with_viewport(
     state: &mut WindowState,
     rows: usize,
-) -> Arc<std::sync::Mutex<Option<(usize, usize)>>> {
+) -> ViewportHandle {
     let mock = MockListView::new();
     mock.set_viewport(0, rows);
     let viewport = mock.viewport.clone();
@@ -267,7 +271,7 @@ pub(crate) fn seed_list_with_viewport(
     state: &mut WindowState,
     items: Vec<FileItem>,
     rows: usize,
-) -> Arc<std::sync::Mutex<Option<(usize, usize)>>> {
+) -> ViewportHandle {
     let viewport = attach_mock_list_view_with_viewport(state, rows);
     enable_role_resolve_jobs(state);
     super::DirectoryListingController::apply_items_to_pane(state, 0, items, None, true)

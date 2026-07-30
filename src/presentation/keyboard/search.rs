@@ -119,7 +119,10 @@ impl KeyboardHandler {
 
         if let Some(index) = SearchController::find_matching_item_before(state, start_from) {
             let pane_index = state.ui.pane_manager.active_pane_index;
-            if let Some(lv) = &state.ui.pane_manager.panes[pane_index].active_tab().list_view {
+            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .list_view
+            {
                 lv.clear_all_selection_and_focus();
                 lv.set_selected_item(index);
                 lv.ensure_visible(index);
@@ -148,7 +151,10 @@ impl KeyboardHandler {
 
         if let Some(index) = SearchController::find_matching_item_from(state, start_from) {
             let pane_index = state.ui.pane_manager.active_pane_index;
-            if let Some(lv) = &state.ui.pane_manager.panes[pane_index].active_tab().list_view {
+            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .list_view
+            {
                 lv.clear_all_selection_and_focus();
                 lv.set_selected_item(index);
                 lv.ensure_visible(index);
