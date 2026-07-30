@@ -19,10 +19,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, RegisterClassW, SW_SHOWNA, SetTimer,
-    SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CREATESTRUCTW, CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, RegisterClassW,
+    SW_SHOWNA, SetTimer, SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE,
+    WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -371,6 +371,11 @@ fn ensure_class_registered() {
     TOAST_CLASS_ONCE.call_once(|| unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
+            // 地と枠をテーマトークンから採ると（#1108）、ライトでは地 #F3F3F3・枠 #E5E5E5 が
+            // 一覧の面 #F9F9F9 に対して数階調しか離れない。浮いている感じは配色ではなく OS の
+            // ドロップシャドウで出す（テーマにもハイコントラストにも依存しない）。同型の自前
+            // ポップアップであるインフォチップ（#896）と同じ扱い。
+            style: CS_DROPSHADOW,
             lpfnWndProc: Some(toast_wnd_proc),
             hInstance: instance.into(),
             lpszClassName: w!("NextFilerToast"),

@@ -4,8 +4,10 @@
 
 `ToastManager` は操作結果（コピー完了・エラー等）をウィンドウ左下にポップアップ通知します。複数のトーストはスタック表示され、一定時間後に自動消去されます。クリックで即座に閉じることもできます。クリック時に URI を開くこともできます（#803 の更新通知でリリースページへ誘導するのに使用）。
 
-- **ウィンドウクラス:** カスタム `NextFilerToast`（`WS_POPUP | WS_CLIPCHILDREN`）
+- **ウィンドウクラス:** カスタム `NextFilerToast`（ウィンドウスタイル `WS_POPUP`、クラススタイル `CS_DROPSHADOW`）
 - **実装ファイル:** `src/presentation/components/toast_notification.rs`
+
+配色はカラートークン（#671）から導出し、テーマ（ライト / ダーク / ハイコントラスト）に追随します（§4）。`CS_DROPSHADOW` を付けているのは、テーマ由来の地と枠が背面の面と数階調しか離れないため、浮いている感じを配色ではなく OS のドロップシャドウで出すためです（#1108）。同型の自前ポップアップである InfoTip（#896）と同じ扱いです。
 
 ---
 
@@ -16,6 +18,7 @@ pub struct ToastManager {
     parent: HWND,
     bottom_offset: i32,
     dpi: u32,
+    colors: ToastColors,
     active_toasts: Vec<HWND>,
 }
 
@@ -27,6 +30,17 @@ pub struct ToastOptions {
 }
 
 pub enum ToastKind { Info, Success, Warning, Error }
+
+pub struct ToastColors {
+    pub bg: COLORREF,
+    pub text: COLORREF,
+    pub border: COLORREF,
+    pub info: COLORREF,
+    pub success: COLORREF,
+    pub warning: COLORREF,
+    pub error: COLORREF,
+    pub high_contrast: bool,
+}
 ```
 
 | フィールド | 型 | 説明 |
@@ -34,6 +48,7 @@ pub enum ToastKind { Info, Success, Warning, Error }
 | `parent` | `HWND` | 親ウィンドウハンドル（位置計算に使用） |
 | `bottom_offset` | `i32` | ステータスバー等の高さ（96dpi 基準 px） |
 | `dpi` | `u32` | 現在の DPI |
+| `colors` | `ToastColors` | 現在のテーマから導出した配色。`apply_theme` で差し替える |
 | `active_toasts` | `Vec<HWND>` | 表示中のトーストウィンドウハンドル一覧 |
 
 ---
@@ -47,30 +62,45 @@ pub enum ToastKind { Info, Success, Warning, Error }
 | `TOAST_MARGIN` | 16px | 左端からの余白 |
 | `TOAST_SPACING` | 8px | トースト間の間隔 |
 | `TOAST_ACCENT_WIDTH` | 6px | 左端アクセントバー幅 |
-| `TOAST_TEXT_LEFT_PADDING` | 16px | 左端〜テキスト左端（= `TOAST_ACCENT_WIDTH` 6px + 余白 10px） |
+| `TOAST_TEXT_LEFT_PADDING` | 16px | 左端〜テキスト左端（= `TOAST_ACCENT_WIDTH` 6px + 余白 10px）。ハイコントラストでは 34px（グリフ左余白 10px + グリフ 16px + 間隔 8px） |
 | `TOAST_TEXT_RIGHT_PADDING` | 10px | テキスト右端の余白 |
+| `TOAST_GLYPH_SIZE` | 16px | ハイコントラストの種別グリフの一辺 |
+| `TOAST_GLYPH_LEFT_PADDING` | 10px | ハイコントラストのグリフ左余白 |
+| `TOAST_GLYPH_TEXT_GAP` | 8px | ハイコントラストのグリフとテキストの間隔 |
 | `TOAST_DEFAULT_DURATION_MS` | 3000ms | デフォルト表示時間 |
+
+テキスト左余白は `text_left_padding(high_contrast)` が返します（ハイコントラストではアクセントバーを描かず、その位置にグリフを置くため右へ寄ります）。
 
 ---
 
 ## 4. 色仕様
 
-### アクセント色（`ToastKind` 別）
+配色は `ToastColors::from_tokens(&ColorTokens)` がカラートークン（#671）から導出します。ハードコードした色値は持ちません（#1108）。
 
-| 種別 | 色 | COLORREF |
+| `ToastColors` | 由来トークン | 用途 |
 | --- | --- | --- |
-| `Info` | 青 | `RGB(0, 120, 212)` |
-| `Success` | 緑 | `RGB(16, 124, 16)` |
-| `Warning` | オレンジ | `RGB(202, 80, 16)` |
-| `Error` | 赤 | `RGB(196, 43, 28)` |
+| `bg` | `solid_background_base` | 本体背景。一覧の上に浮くのでコンテンツレイヤーではなく最下層の地を使う（InfoTip と同じ扱い） |
+| `text` | `text_primary` | メッセージ、およびハイコントラストの種別グリフ |
+| `border` | `control_stroke_default` | 外周 1px の枠線 |
+| `info` | `system_fill_attention` | `ToastKind::Info` のアクセント |
+| `success` | `system_fill_success` | `ToastKind::Success` のアクセント |
+| `warning` | `system_fill_caution` | `ToastKind::Warning` のアクセント |
+| `error` | `system_fill_critical` | `ToastKind::Error` のアクセント |
+| `high_contrast` | `high_contrast` | 真ならアクセントバーを描かず種別グリフへ切り替える |
 
-### 固定色
+### `ToastKind` の区別
 
-| 要素 | 色 | COLORREF |
+| テーマ | 区別の手段 | 実効値（既定アクセント時） |
 | --- | --- | --- |
-| 背景 | 白 | `RGB(255, 255, 255)` |
-| テキスト | ダークグレー | `RGB(30, 30, 30)` |
-| 枠線 | ライトグレー | `RGB(200, 200, 200)` |
+| ライト | 左端アクセントバーの色 | Info `#005FB8` / Success `#0F7B0F` / Warning `#9D5D00` / Error `#C42B1C` |
+| ダーク | 同上 | Info `#60CDFF` / Success `#6CCB5F` / Warning `#FCE100` / Error `#FF99A4` |
+| ハイコントラスト | 左端の**グリフの形** | Info `InfoSolid` / Success `CompletedSolid` / Warning `Warning` / Error `StatusErrorFull` |
+
+ハイコントラストで色をやめるのは、その配色が「見える／見えない」の 2 値で組まれていて 4 色に塗り分けられないためです。`ColorTokens::high_contrast` は `SystemFillColor*` の 4 本を `COLOR_HOTLIGHT` へ潰しており（色で分けようとしても分かれない側へ倒してある）、区別はグリフが担います。グリフは `text`（= `COLOR_WINDOWTEXT`）で描きます。
+
+### テーマ変更の反映
+
+`LayoutController::apply_theme_all` が `ToastManager::apply_theme` へ新しい配色を配ります。**表示中のトーストは作成時の配色を凍結**したまま寿命（既定 3 秒）を終え、次に出るトーストから新しい配色になります。ダイアログ群（#903）の「開いている窓は作成時のモードを凍結する」方針と同じです。
 
 ---
 
@@ -78,8 +108,10 @@ pub enum ToastKind { Info, Success, Warning, Error }
 
 | メソッド | 説明 |
 | --- | --- |
-| `ToastManager::new(parent, bottom_offset)` | `ToastManager` を生成する |
+| `ToastManager::new(parent, bottom_offset, colors)` | `ToastManager` を生成する |
 | `update_dpi(dpi)` | DPI 変更時に呼び出す |
+| `apply_theme(colors)` | テーマ変更時に配色を差し替える（`LayoutController::apply_theme_all` から） |
+| `ToastColors::from_tokens(&ColorTokens)` | カラートークンからトースト配色を導出する |
 | `show(options)` | トーストを表示する |
 | `ToastOptions::info(msg)` | Info トーストのオプションを生成する |
 | `ToastOptions::success(msg)` | Success トーストのオプションを生成する |
@@ -95,7 +127,7 @@ pub enum ToastKind { Info, Success, Warning, Error }
 | メッセージ | 処理 |
 | --- | --- |
 | `WM_NCCREATE` | `lpCreateParams`（`Box<ToastState>` ポインタ）を `GWLP_USERDATA` に保存 |
-| `WM_PAINT` | 背景・アクセントバー・テキスト・枠線を描画 |
+| `WM_PAINT` | 背景・アクセントバー（ハイコントラストでは種別グリフ）・枠線・テキストを描画 |
 | `WM_TIMER` | タイマー満了時に `KillTimer` + `DestroyWindow` |
 | `WM_LBUTTONUP` | `click_uri` があれば `external_open::open_uri` で開いてから `KillTimer` + `DestroyWindow`（閉じる前に開く。閉じた後では親ウィンドウが無効になるため） |
 | `WM_DESTROY` | `Box::from_raw` で `ToastState` を再構築して `drop` |
@@ -123,7 +155,9 @@ pub enum ToastKind { Info, Success, Warning, Error }
 | 依存先 | 用途 |
 | --- | --- |
 | `window_state/state.rs` | `UIState` 内に `ToastManager` を保持 |
-| `presentation/theme` | DPI 情報 |
+| `presentation/theme` | DPI 情報と `ColorTokens`（配色の単一ソース） |
+| `window_state/layout_controller.rs` | `apply_theme_all` が `apply_theme` へ配色を配る |
+| `presentation/glyph_icon.rs` | ハイコントラストの種別グリフ（`icon_font` + `DrawTextW`） |
 | `infrastructure/external_open.rs` | `click_uri` を既定のハンドラーで開く（`ShellExecuteW`） |
 
 ---

@@ -57,6 +57,7 @@ font_size = 12
 | `Theme` | 実行時のテーマ情報（`mode`, `font_family`, `font_size`, `dpi`）と現在の `ColorTokens`。`ThemeConfig` から `Theme::new()` で構築 |
 | `ColorTokens` | **アプリ内の描画色の単一ソース**（`theme/color_tokens.rs`）。ライト/ダークは Fluent 実値を不透明な下地へ事前合成して作り、ハイコントラストは `SystemColors` から作る（§2.5） |
 | `TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` | 各コンポーネントの配色。いずれも `from_tokens(&ColorTokens)` による薄い導出ビュー |
+| `TipPalette` / `ToastColors` | 同じく `from_tokens(&ColorTokens)` の導出ビュー。自前描画のポップアップ（InfoTip #896 / トースト #1108）は `theme.rs` ではなく各コンポーネント側に配色型を持つ |
 
 ---
 
@@ -108,6 +109,9 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 | 選択の文字（`selection_text`） | `COLOR_HIGHLIGHTTEXT` |
 | hover の枠（`hover_stroke`） | `COLOR_HOTLIGHT` |
 | hover の面（`list_hover_fill` / `subtle_fill_*`） | 地と同色（＝塗っても何も出ない） |
+| 状態を示す 4 色（`system_fill_critical` / `success` / `caution` / `attention`） | 4 本とも `COLOR_HOTLIGHT`（＝色では分かれない） |
+
+`SystemFillColor*` の 4 本（WinUI の InfoBar / InfoBadge と同じ用途。ライト / ダークは対の実値を持つ）は、ハイコントラストでは同値へ潰してあります。「見える／見えない」の 2 値で組まれた配色に、4 種を塗り分ける中間色が無いためです。この 4 色に頼る表現は**色以外の軸**で区別を作る必要があり、トースト（#1108）は種別グリフの形で区別しています。
 
 `SystemColors` を引数に切り出しているのは、`ColorTokens::high_contrast` を純関数に保って
 ハイコントラストでない開発機／CI でも導出規則を検証できるようにするため。
@@ -127,6 +131,7 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 | hover / pressed のバックプレート（ツールバー・パンくず・タブ・DriveBar・一覧の未選択行） | 塗らず、`hover_stroke` の 1px 枠で示す |
 | 選択行 / 選択タブ | 面は残す（`COLOR_HIGHLIGHT`）。前景は `selection_text` / `tab_selected_text_color` へ切り替える |
 | フォーカス枠 | `COLOR_WINDOWTEXT` の実線・半径 0 |
+| トーストの種別アクセントバー（#1108） | 描かない。同じ位置に種別グリフを `COLOR_WINDOWTEXT` で描き、色ではなく形で区別する |
 
 hover を枠にするのは、**前景色を差し替えられない箇所があるため**。ツールバーのアイコンは
 `apply_theme` の時点で色を焼き込んだ `HICON` で、面を `COLOR_HIGHLIGHT` で塗るとグリフだけ
