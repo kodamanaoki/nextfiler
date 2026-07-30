@@ -84,6 +84,10 @@ pub enum CallLog {
     OpenWrite(PathBuf),
     /// `ShellActionFileSystem::execute`（実行経路の分岐検証用、#857）。
     Execute(PathBuf),
+    /// `ShellActionFileSystem::show_properties`（入口ガードの検証用、#1113）。呼び出しは
+    /// 戻り値を捨てる（`let _ =`）ので、記録しないと「シェルのプロパティシートを開いたか」を
+    /// テストから区別できない。
+    ShowProperties(PathBuf),
     /// `WebOpenableFileSystem::document_url`（実行経路の分岐検証用、#858）。
     DocumentUrl(PathBuf),
     /// `WebOpenableFileSystem::browser_url`（実行経路の分岐検証用、#858）。
@@ -453,7 +457,11 @@ impl ShellActionFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn show_properties(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+    fn show_properties(&self, path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::ShowProperties(path.to_path_buf()));
         Ok(())
     }
 
