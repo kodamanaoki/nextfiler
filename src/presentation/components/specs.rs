@@ -147,6 +147,16 @@ pub trait ListViewOperation {
     fn get_selected_item_index(&self) -> Option<i32>;
     fn get_selected_item_indices(&self) -> Vec<i32>;
     fn get_focused_item_index(&self) -> Option<i32>;
+    /// `index` 行全体が見えるようにスクロールする。
+    ///
+    /// **このプログラム的スクロールは親へ `ILVN_VIEWPORT_CHANGED` を送らない**（#1116）。
+    /// 可視範囲が変わるので、呼び出し側はビューの借用を手放したあとで
+    /// [`RolesController::update_roles_viewport_for_active_tab`](crate::presentation::windows::window_state::RolesController::update_roles_viewport_for_active_tab)
+    /// を呼び、現れた行のアイコン／サムネイル解決を投入すること。呼ばないと、ユーザーが手で
+    /// スクロールするまで仮アイコンのまま残る。
+    ///
+    /// 通知を view 側から出せないのは、コントローラが `&mut WindowState` を保持したまま呼ぶ
+    /// 経路があるため（`SendMessage` で親ハンドラへ入ると `WindowState` の再借用になる）。
     fn ensure_visible(&self, index: i32);
     fn set_selected_item(&self, index: i32);
     fn get_item_count(&self) -> i32;

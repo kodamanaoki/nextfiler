@@ -1,5 +1,5 @@
 use super::KeyboardHandler;
-use crate::presentation::windows::window_state::{SearchController, WindowState};
+use crate::presentation::windows::window_state::{RolesController, SearchController, WindowState};
 use windows::Win32::Foundation::LRESULT;
 
 impl KeyboardHandler {
@@ -118,7 +118,8 @@ impl KeyboardHandler {
         };
 
         if let Some(index) = SearchController::find_matching_item_before(state, start_from) {
-            if let Some(lv) = &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
+            let pane_index = state.ui.pane_manager.active_pane_index;
+            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
                 .active_tab()
                 .list_view
             {
@@ -126,6 +127,10 @@ impl KeyboardHandler {
                 lv.set_selected_item(index);
                 lv.ensure_visible(index);
             }
+            // 一致行が遠ければ `ensure_visible` で大きくスクロールする。ビューはこのプログラム的
+            // スクロールを親へ通知しないため、現れた行のアイコン／サムネイル解決をここで投入する
+            // （#1116）。ビューの借用を手放した後に呼ぶ。
+            RolesController::update_roles_viewport_for_active_tab(state, pane_index);
             state.ui.search_state.last_match_index = Some(index);
         }
 
@@ -145,7 +150,8 @@ impl KeyboardHandler {
         };
 
         if let Some(index) = SearchController::find_matching_item_from(state, start_from) {
-            if let Some(lv) = &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
+            let pane_index = state.ui.pane_manager.active_pane_index;
+            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
                 .active_tab()
                 .list_view
             {
@@ -153,6 +159,8 @@ impl KeyboardHandler {
                 lv.set_selected_item(index);
                 lv.ensure_visible(index);
             }
+            // 逆方向と同じく、ジャンプで現れた行のロール解決を投入する（#1116）。
+            RolesController::update_roles_viewport_for_active_tab(state, pane_index);
             state.ui.search_state.last_match_index = Some(index);
         }
 
@@ -198,5 +206,97 @@ impl KeyboardHandler {
             state.ui.search_state.last_match_index = None;
             Self::perform_search_and_jump(state, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! インクリメンタルサーチのジャンプが、`ensure_visible` のプログラム的スクロールで初めて
+    //! 可視になった行のロール解決（アイコン／サムネイル）を投入すること（#1116）。
+    //!
+    //! ビューは `ensure_visible` を親へ通知しない（`ILVN_VIEWPORT_CHANGED` はユーザーのスクロールと
+    //! リサイズだけ）。投入しないとユーザーが手でスクロールするまで仮アイコンが残る。
+    use super::*;
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, icon_role_submitted, seed_list_with_viewport,
+    };
+    use std::path::PathBuf;
+
+    /// 名前順に並べても入力順が保たれる一覧（`f000.txt`..）＋末尾に `zebra.txt`。
+    /// 一致行を末尾に置くことで、バッファ（`DEFAULT_VIEWPORT_BUFFER` = 10 件）では届かない
+    /// 距離のジャンプになる。
+    fn far_match_items(count: usize) -> Vec<FileItem> {
+        let mut items: Vec<FileItem> = (0..count)
+            .map(|i| {
+                let name = format!("f{i:03}.txt");
+                FileItem::new(
+                    name.clone(),
+                    PathBuf::from(format!("C:\\{name}")),
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        items.push(FileItem::new(
+            "zebra.txt".to_string(),
+            PathBuf::from("C:\\zebra.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        ));
+        items
+    }
+
+    /// 先頭 10 行だけが見える 101 件の一覧を用意する。末尾 `zebra.txt` の表示 index は 100。
+    fn state_with_far_match() -> WindowState {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, far_match_items(100), 10);
+        assert!(
+            !icon_role_submitted(&state, 100),
+            "前提: 窓の外（表示 index 100）は列挙完了時の seed では未投入"
+        );
+        state
+    }
+
+    #[test]
+    fn forward_jump_submits_role_resolve_for_revealed_row() {
+        let mut state = state_with_far_match();
+        state.ui.search_state.query = "zebra".to_string();
+
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(100),
+            "前提: 末尾の一致行へ飛んでいる"
+        );
+        assert!(
+            icon_role_submitted(&state, 100),
+            "ジャンプのスクロールで初めて可視になった行にもロール解決が投入される（#1116）"
+        );
+    }
+
+    #[test]
+    fn backward_jump_submits_role_resolve_for_revealed_row() {
+        let mut state = state_with_far_match();
+        state.ui.search_state.query = "zebra".to_string();
+
+        // 逆方向は末尾から探すので、先頭にいる状態でも末尾の一致行へ飛ぶ。
+        KeyboardHandler::perform_search_and_jump_backward(&mut state, false);
+
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(100),
+            "前提: 末尾の一致行へ飛んでいる"
+        );
+        assert!(
+            icon_role_submitted(&state, 100),
+            "逆方向サーチのジャンプでも投入される（#1116）"
+        );
     }
 }

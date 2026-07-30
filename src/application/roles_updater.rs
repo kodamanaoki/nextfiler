@@ -324,6 +324,18 @@ impl ViewportRolesUpdater {
         }
     }
 
+    /// `index`×`kind` の解決ジョブが投入済み（in-flight）か。テストの観測用（#1116）。
+    ///
+    /// 「可視になった行へ解決を投入したか」は本構造体の内部状態にしか現れない
+    /// （解決の完了は別スレッド経由で非同期）。ジョブの完了を待たずに投入の有無だけを見るため、
+    /// 呼び出し側のテストからここを覗く。
+    #[cfg(test)]
+    pub fn is_in_flight(&self, view_id: ViewId, index: usize, kind: RoleKind) -> bool {
+        self.views
+            .get(&view_id)
+            .is_some_and(|entry| entry.in_flight.contains_key(&(index, kind)))
+    }
+
     fn sync_view<F, C>(entry: &mut ViewState, mut submitter: F, mut canceler: C)
     where
         F: FnMut(&RoleItem, RoleKind) -> JobId,

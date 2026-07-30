@@ -2026,6 +2026,9 @@ mod tests {
     use crate::presentation::windows::window_state::UIState;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        ViewportHandle, enable_role_resolve_jobs,
+    };
     use crate::presentation::windows::window_state::search_state::SearchState;
     use crate::presentation::windows::window_state::state::WindowServices;
     use crate::presentation::windows::window_state::theme_state::ThemeState;
@@ -2812,33 +2815,13 @@ mod tests {
 
     // ---- 可視ビューポートのロール解決投入 (#1104) ---------------------------
 
-    /// Win32（`SHGetFileInfoW`）を呼ばないロール解決バックエンド。本節の関心は
-    /// 「どのノードへ投入したか」だけなので、解決値は固定でよい。
-    struct StubRoleResolver;
-
-    impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
-        fn resolve(
-            &self,
-            _item: &crate::application::roles_updater::RoleItem,
-            _kind: crate::application::roles_updater::RoleKind,
-        ) -> Result<crate::application::roles_updater::RoleValue, crate::domain::error::AppError>
-        {
-            Ok(crate::application::roles_updater::RoleValue::Icon(
-                crate::application::item_model::IconRef::plain(0),
-            ))
-        }
-    }
-
     /// [`install_view`] のビューポート付き版（#1104）。先頭 `rows` 行だけが見えるツリービューを
     /// 据え、ルートハンドルと窓の観測ハンドルを返す（`Box` へ入れた後も窓の移動を覗ける）。
     fn install_view_with_viewport(
         state: &mut WindowState,
         roots: Vec<(VirtualPath, FileItem)>,
         rows: usize,
-    ) -> (
-        Vec<NodeHandle>,
-        Arc<std::sync::Mutex<Option<(usize, usize)>>>,
-    ) {
+    ) -> (Vec<NodeHandle>, ViewportHandle) {
         let items: Vec<FileItem> = roots.iter().map(|(_, it)| it.clone()).collect();
         let view = Box::new(MockTreeView::new(items));
         view.set_viewport(0, rows);
@@ -2851,28 +2834,12 @@ mod tests {
         (handles, viewport)
     }
 
-    /// ロール解決ジョブの投入を観測できる状態にする。実 `JobManager`（結果通知は Noop）と
-    /// スタブのバックエンドを差し込む。投入は `in_flight_role_jobs` に載るので、ジョブの完了を
-    /// 待たずに観測できる。
-    fn enable_role_resolve_jobs(state: &mut WindowState) {
-        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
-            Arc::new(CapturingFileOperationNotifier::new()),
-        ));
-        state.services.role_resolver = Arc::new(StubRoleResolver);
-    }
-
     /// `C:\p` 配下に `count` 件の子を持ち、先頭 `rows` 行だけが見えるツリーを用意する。
     /// 返り値: `(state, ルート, 子ハンドル列, ビューポート観測ハンドル)`。
-    #[allow(clippy::type_complexity)]
     fn tree_with_viewport(
         count: usize,
         rows: usize,
-    ) -> (
-        WindowState,
-        NodeHandle,
-        Vec<NodeHandle>,
-        Arc<std::sync::Mutex<Option<(usize, usize)>>>,
-    ) {
+    ) -> (WindowState, NodeHandle, Vec<NodeHandle>, ViewportHandle) {
         let (mut state, _fs) = create_test_state();
         let (roots, viewport) = install_view_with_viewport(
             &mut state,
