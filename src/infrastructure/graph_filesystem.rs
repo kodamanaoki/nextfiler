@@ -1103,6 +1103,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     }
                     // 上書きを頼んでも Graph が必ず失敗させる組み合わせは投げる前に落とす
                     // （copy_items と同一の判定・#1102）。
+                    //
+                    // 移動でもこの判定が要ることは実機で確認済み（#1124）。ガードを外して
+                    // フォルダーの衝突に `replace` を付けて PATCH すると、copy の
+                    // `invalidRequest: overwrite is not supported for folders.` とは違い
+                    // `nameAlreadyExists` が返る＝`replace` が黙って無効になるだけで、
+                    // やはり成功しない。
                     if overwrite
                         && (existing.is_dir() || !self.provider.supports_conflict_behavior())
                     {

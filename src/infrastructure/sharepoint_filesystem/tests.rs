@@ -1409,6 +1409,14 @@ fn test_move_items_folder_conflict_is_overwrite_unsupported() {
         .with_status(200)
         .with_body(r#"{"id": "existing", "name": "sub", "folder": {}, "size": 0, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#)
         .create();
+    // 宛先 id も引けるようにしておく。ガードを外すと PATCH まで到達する状態にして
+    // はじめて `no_patch` が「投げる前に止めた」ことの証拠になる（無いと手前の
+    // dest 解決で落ちるだけで、経路の違いを検出できない）。
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
     let no_patch = server
         .mock("PATCH", mockito::Matcher::Any)
         .with_status(200)

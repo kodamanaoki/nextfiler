@@ -426,6 +426,11 @@ PATCH /drives/{driveId}/root:/{srcPath}[?@microsoft.graph.conflictBehavior=repla
 > PATCH でも `replace` が効く**ことを A/B で確認済み（付けない＝`nameAlreadyExists`、
 > 付ける＝上書き成功）。無効だという外部報告（[onedrive-api-docs#1383][ext-report]）とは
 > 一致しないため、仕様ではなく実測に基づく挙動として扱う。
+>
+> ただし**フォルダーの衝突には移動でも効かない**。ガードを外して `replace` 付きで PATCH すると、
+> コピーの `invalidRequest: overwrite is not supported for folders.` とは違って
+> `nameAlreadyExists` が返る（`replace` が黙って無効になるだけ）。上書き不能な組み合わせを
+> 手前で止める判断はコピーと同じでよい、というのも実測結果。
 
 [move-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-move?view=graph-rest-1.0
 [update-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-update?view=graph-rest-1.0

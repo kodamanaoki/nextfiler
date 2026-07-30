@@ -827,6 +827,13 @@ fn test_personal_overwrite_move_is_unsupported() {
             r#"{"id":"existing","name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}"#,
         )
         .create();
+    // 宛先 id も引けるようにしておく（ガードを外すと PATCH まで到達する状態にして
+    // はじめて `no_patch` が証拠になる）。
+    let _dest_id = server
+        .mock("GET", "/me/drive/root:/Backup")
+        .with_status(200)
+        .with_body(r#"{"id":"backup_id"}"#)
+        .create();
     let no_patch = server
         .mock("PATCH", mockito::Matcher::Any)
         .with_status(200)
