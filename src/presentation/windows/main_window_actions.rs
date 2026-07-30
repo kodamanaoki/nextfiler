@@ -25,19 +25,18 @@ fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
 
 /// コンテキストメニューの「パスのコピー」サブメニュー（#863）を組み立てる。
 ///
-/// フルパス / 名前 / フォルダーパスの 3 項目。`icon_color` と `icon_px` は親メニューと同じ
-/// テーマ追従色・DPI スケールで、アイコンの所有権は `add_submenu` 時に親へ移る。`HMENU` の
-/// 確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
+/// フルパス / 名前 / フォルダーパスの 3 項目。`icon_style` は親メニューと同じものを渡し
+/// （ハイコントラストなら `None` = アイコンなし, #1110）、アイコンの所有権は `add_submenu`
+/// 時に親へ移る。`HMENU` の確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
 fn copy_path_submenu(
-    icon_color: windows::Win32::Foundation::COLORREF,
-    icon_px: i32,
+    icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
 ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
     use crate::presentation::components::menu_builder::MenuBuilder;
     use crate::presentation::glyph_icon::glyph;
     Some(
         MenuBuilder::new_popup()
             .ok()?
-            .with_icon_style(icon_color, icon_px)
+            .with_icon_style(icon_style)
             .add_icon_item(
                 menu::IDM_COPY_PATH,
                 &crate::fl!("menu-copy-path"),
@@ -69,8 +68,7 @@ fn copy_path_submenu(
 ///
 /// `HMENU` の確保に失敗したときは `None`（呼び出し側はフラットな「新規作成」項目へ戻す）。
 fn new_item_submenu(
-    icon_color: windows::Win32::Foundation::COLORREF,
-    icon_px: i32,
+    icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
     local_ok: bool,
 ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
     use crate::presentation::components::menu_builder::MenuBuilder;
@@ -78,7 +76,7 @@ fn new_item_submenu(
 
     let mut builder = MenuBuilder::new_popup()
         .ok()?
-        .with_icon_style(icon_color, icon_px)
+        .with_icon_style(icon_style)
         .add_icon_item(
             menu::IDM_DIR_NEW,
             &crate::fl!("menu-new-folder-item"),
@@ -201,13 +199,17 @@ impl MainWindowActions {
                 );
 
                 // ポップアップメニューを作成
-                use crate::presentation::components::menu_builder::MenuBuilder;
+                use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
                 use crate::presentation::glyph_icon::glyph;
                 // アイコン（#678）はテーマ追従色（text_primary）・DPI スケール 16px で描く。
-                let icon_color = state.ui.theme_state.theme.colors().text_primary;
-                let icon_px = state.ui.theme_state.theme.scale(16);
+                // ハイコントラストでは `None`（アイコンなし, #1110）。メニューは開くたびに
+                // 組み直すので、テーマ切替は次に開いた時点で自然に反映される。
+                let icon_style = MenuIconStyle::from_tokens(
+                    state.ui.theme_state.theme.colors(),
+                    state.ui.theme_state.theme.scale(16),
+                );
                 if let Ok(builder) = MenuBuilder::new_popup() {
-                    let builder = builder.with_icon_style(icon_color, icon_px);
+                    let builder = builder.with_icon_style(icon_style);
                     let mut builder = if has_selection {
                         // 選択あり: ファイル操作メニュー
                         let builder = builder
@@ -252,7 +254,7 @@ impl MainWindowActions {
                             // パス文字列のコピー（#863）。3 種あるのでサブメニューにまとめ、
                             // コンテキストメニューの縦を伸ばさない。HMENU の確保に失敗したら
                             // 黙って省く（他の項目は通常どおり使える）。
-                            let builder = match copy_path_submenu(icon_color, icon_px) {
+                            let builder = match copy_path_submenu(icon_style) {
                                 Some(submenu) => builder
                                     .add_submenu(submenu, &crate::fl!("menu-copy-path-submenu")),
                                 None => builder,
@@ -319,7 +321,7 @@ impl MainWindowActions {
                         // ローカルならシェルのテンプレート（`ShellNew`）を並べる（`HMENU` 確保に
                         // 失敗したらフラットな従来項目へ戻す）。
                         let local_ok = FileOperationController::local_physical_dest_ok(state, idx);
-                        let builder = match new_item_submenu(icon_color, icon_px, local_ok) {
+                        let builder = match new_item_submenu(icon_style, local_ok) {
                             Some(submenu) => {
                                 builder.add_submenu(submenu, &crate::fl!("menu-new-submenu"))
                             }
