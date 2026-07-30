@@ -76,6 +76,13 @@ impl PreviewColors {
     }
 }
 
+/// 描画ヘルパー間で持ち回す描画コンテキスト。配色と DPI は必ず対で要るため 1 つにまとめる
+/// （個別に渡すと `draw_meta` が clippy の引数上限を超える）。
+struct PaintCtx<'a> {
+    colors: &'a PreviewColors,
+    dpi: u32,
+}
+
 static PREVIEW_CLASS_ONCE: Once = Once::new();
 const CLASS_NAME: PCWSTR = w!("NextFilerPreviewHost");
 
@@ -550,8 +557,10 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                     icon_path.as_deref(),
                     title,
                     lines,
-                    state.dpi,
-                    &state.colors,
+                    &PaintCtx {
+                        colors: &state.colors,
+                        dpi: state.dpi,
+                    },
                 );
             }
             // Handler は set_content でホスト（成功時は空メッセージ、失敗時は fallback メタ）へ
@@ -584,8 +593,10 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                 &strip_rc,
                 details,
                 state.ui_font,
-                state.dpi,
-                &state.colors,
+                &PaintCtx {
+                    colors: &state.colors,
+                    dpi: state.dpi,
+                },
             );
         }
     }
@@ -627,13 +638,7 @@ unsafe fn draw_image(hdc: HDC, area: &RECT, bmp: &dyn PreviewBitmap) {
 }
 
 /// テキスト本文を左上から等幅で描画する（折り返しあり・スクロールは #796）。
-unsafe fn draw_text_body(
-    hdc: HDC,
-    area: &RECT,
-    body: &str,
-    font: Option<HFONT>,
-    color: COLORREF,
-) {
+unsafe fn draw_text_body(hdc: HDC, area: &RECT, body: &str, font: Option<HFONT>, color: COLORREF) {
     unsafe {
         let old = font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
         SetTextColor(hdc, color);
@@ -658,10 +663,10 @@ unsafe fn draw_meta(
     icon_path: Option<&std::path::Path>,
     title: &str,
     lines: &[String],
-    dpi: u32,
-    colors: &PreviewColors,
+    ctx: &PaintCtx,
 ) {
     unsafe {
+        let (colors, dpi) = (ctx.colors, ctx.dpi);
         let icon = icon_size(dpi);
         let cx = (full.left + full.right) / 2;
         let mut y = area.top + (area.bottom - area.top) / 3;
@@ -749,12 +754,12 @@ unsafe fn draw_details(
     area: &RECT,
     details: &PreviewDetails,
     font: Option<HFONT>,
-    dpi: u32,
-    colors: &PreviewColors,
+    ctx: &PaintCtx,
 ) {
     unsafe {
+        let colors = ctx.colors;
         let old = font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
-        let lh = line_height(dpi);
+        let lh = line_height(ctx.dpi);
         let title_h = lh + lh / 3;
         let mut y = area.top;
 
@@ -996,7 +1001,11 @@ mod tests {
     #[test]
     fn every_palette_separates_the_face_from_what_is_drawn_on_it() {
         // 受け入れ条件の核心: どのモードでもプレースホルダーの文字・区切り線が地に埋もれないこと。
-        for (name, colors) in [("light", light()), ("dark", dark()), ("hc", high_contrast())] {
+        for (name, colors) in [
+            ("light", light()),
+            ("dark", dark()),
+            ("hc", high_contrast()),
+        ] {
             assert_ne!(colors.bg, colors.text, "{name}: 本文が地と同色");
             assert_ne!(colors.bg, colors.muted, "{name}: 補助テキストが地と同色");
             assert_ne!(colors.bg, colors.border, "{name}: 区切り線が地と同色");
