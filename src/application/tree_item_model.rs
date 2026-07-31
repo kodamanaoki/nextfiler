@@ -261,7 +261,8 @@ impl TreeItemModel {
     }
 
     /// `node` に子を**与えた順序のまま**取り付け、以後もこのノードの子を並べ替えない（#656）。
-    /// クラウドセクション配下のサービス固定配置（SharePoint→OneDrive→GD→Dropbox→Box）用。
+    /// セクション見出し直下の固定配置用（クラウドは SharePoint→OneDrive→GD→Dropbox→Box、
+    /// ピン留めは config の登録順 #657、WSL は列挙側で確定済みの順 #658）。
     pub fn set_node_children_ordered(
         &mut self,
         node: usize,
