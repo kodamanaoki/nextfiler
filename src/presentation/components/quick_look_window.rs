@@ -30,7 +30,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F3};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, GetWindowRect, HICON, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW,
     SET_WINDOW_POS_FLAGS, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
@@ -47,6 +47,8 @@ const DEFAULT_RATIO_PERCENT: i32 = 60;
 /// 既定サイズの下限（96 DPI 論理ピクセル）。小さいメインウィンドウから開いても潰れないようにする。
 const MIN_DEFAULT_WIDTH: i32 = 480;
 const MIN_DEFAULT_HEIGHT: i32 = 360;
+/// オーナー矩形を取れなかったときの表示位置（96 DPI 論理ピクセル・画面左上から）。
+const FALLBACK_ORIGIN: i32 = 64;
 
 /// ウィンドウが `GWLP_USERDATA` で所有する状態。UI スレッドからのみ触れる。
 struct QuickLookState {
@@ -91,7 +93,19 @@ impl QuickLookWindow {
 
         // ホストはウィンドウ生成後に作る（親 HWND が要るため）。`PreviewHost::create` は親の DPI を
         // 見てフォントを組むので、この順序なら初回から実 DPI に合う。
-        let mut host = PreviewHost::create(hwnd, colors)?;
+        //
+        // ここで `?` を使うと、失敗時に作ったばかりの `hwnd` が誰にも所有されないまま残る
+        // （中身の無いキャプション窓がオーナーの手前に居座り、コントローラ側は開いていない扱いなので
+        // `F3` でも閉じられない）。自前で畳んでから伝播する。
+        let mut host = match PreviewHost::create(hwnd, colors) {
+            Ok(host) => host,
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(e);
+            }
+        };
         host.set_visible(true);
         let state = Box::new(QuickLookState { host, owner });
         unsafe {
@@ -142,19 +156,28 @@ impl QuickLookWindow {
         }
     }
 
-    /// オーナーの中央・オーナー比 [`DEFAULT_RATIO_PERCENT`] の既定矩形。オーナー矩形を取れない
-    /// ときは OS 既定位置に委ねる。
+    /// オーナーの中央・オーナー比 [`DEFAULT_RATIO_PERCENT`] の既定矩形。
+    ///
+    /// オーナー矩形を取れないときは中央寄せを諦め、既定サイズでオーナー左上寄りに置く。
+    /// ここで `CW_USEDEFAULT` に委ねてはいけない: あれは `WS_OVERLAPPED` 専用で、`WS_POPUP` では
+    /// 幅・高さともに **0 として扱われ**、開いているのに何も見えないウィンドウになる。
     fn default_bounds(owner: HWND) -> (i32, i32, i32, i32) {
         unsafe {
+            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(owner).max(96) as i32;
             let mut owner_rect = RECT::default();
             if GetWindowRect(owner, &mut owner_rect).is_err() {
-                return (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT);
+                let origin = FALLBACK_ORIGIN * dpi / 96;
+                return (
+                    origin,
+                    origin,
+                    MIN_DEFAULT_WIDTH * dpi / 96,
+                    MIN_DEFAULT_HEIGHT * dpi / 96,
+                );
             }
             let ow = owner_rect.right - owner_rect.left;
             let oh = owner_rect.bottom - owner_rect.top;
             // 下限は論理ピクセル基準なのでオーナーの DPI でスケールする。ただしオーナーより
             // 大きくはしない（小さいウィンドウから開いてもはみ出さない）。
-            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(owner).max(96) as i32;
             let min_w = (MIN_DEFAULT_WIDTH * dpi / 96).min(ow);
             let min_h = (MIN_DEFAULT_HEIGHT * dpi / 96).min(oh);
             let width = (ow * DEFAULT_RATIO_PERCENT / 100).max(min_w);
