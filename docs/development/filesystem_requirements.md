@@ -174,6 +174,12 @@ UI スレッドを待たせないこと。
 - `copy_items` / `move_items` は**トップレベル項目ごと**に `TransferDest`（実宛先・上書き有無）を返す。
   実宛先を捕捉できない FS（クラウド/接続型）は空 `Vec` を返し、呼び出し側はそれを非可逆
   （Undo 対象外）として扱う。`delete_items` も同様に `TrashedItem`（ごみ箱内パス）を返す。
+- **`supports_native_transfer` が `true` なら、`copy_items` / `move_items` は渡された
+  `ConflictResolver` を必ず使うこと**（#1153）。この経路はジョブ層の `cross_fs_copy_items`
+  （＝競合を尋ねる場所）を通らないので、宛先の同名検出と `Overwrite` / `Skip` / `KeepBoth` /
+  `Cancel` の反映は FS 側の責務になる。無視すると既存を無確認で壊す。OS のネイティブ確認 UI を
+  持つ FS（ローカル）だけが例外で、そこは `ConflictResolver::is_preapproved()` を読んで
+  二重確認を抑止する（#940）。
 
 ### 3.5 配線・横断要件
 

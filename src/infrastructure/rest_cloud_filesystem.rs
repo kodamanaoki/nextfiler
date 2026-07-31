@@ -9,6 +9,13 @@
 //!   最終的に型消去されるため、配線（`scheme_provider` の `make_fs`）は不変。
 //! - 件数ベースの cancel/progress ループ・全ページ収集・基底フィールド
 //!   （`auth_service` / `client` / `base_url`）と `get_token()` を汎用側が担う。
+//! - 同一アカウント内 copy/move の**衝突解決も汎用側の責務**（#1153）。
+//!   [`WritableFileSystem::supports_native_transfer`] が既定 `true` のため、ジョブ層
+//!   （`job_manager::jobs`）はこの経路で自ら解決せず `ConflictResolver` を
+//!   [`copy_items`](WritableFileSystem::copy_items) /
+//!   [`move_items`](WritableFileSystem::move_items) へ渡すだけになる。ここで宛先の同名を
+//!   検出して `Overwrite` / `Skip` / `KeepBoth` / `Cancel` を尊重しないと、既存を無確認で
+//!   壊す（`GraphFileSystem` / `WebDavFileSystem` と同じ責務分担）。
 //! - reader/writer は各 provider が[`open_read`](CloudProvider::open_read) /
 //!   [`open_write`](CloudProvider::open_write) で持ち込む（薄い橋渡しで共通プリミティブ
 //!   [`spawn_streaming_download`](crate::infrastructure::cloud_primitives::spawn_streaming_download)
@@ -125,13 +132,43 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         new_name: Option<&'a str>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
-    /// 単一アイテムを `dest_parent` 配下へ移動する。
+    /// 単一アイテムを `dest_parent` 配下へ移動する（`new_name` があれば改名）。
+    ///
+    /// `new_name` が要るのは「両方残す」（#801）で別名へ移すときだけ。3 者とも移動は
+    /// 1 リクエストで名前まで指定できるので、移動してから改名する 2 往復にはしないこと。
     fn move_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         dest_parent: &'a Path,
+        new_name: Option<&'a str>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
+
+    /// `dir` 直下に名前 `name` の項目があればそれを返す（衝突検出、#1153）。
+    ///
+    /// ネイティブ転送（同一アカウント内の copy/move）では**ここが唯一の衝突判定点**になる。
+    /// [`WritableFileSystem::supports_native_transfer`] が既定 `true` のため同一アカウント内の
+    /// copy/move は共通層の `cross_fs_copy_items`（＝競合を尋ねる場所）を通らず、ここで
+    /// 検出しないと既存を無確認で上書き / 二重作成してしまう。
+    ///
+    /// 同期版の [`resolve_existing`](Self::resolve_existing) と役割は同じだが、こちらは
+    /// **非同期文脈から呼べる**ことが要点。`resolve_existing` の実装は `block_on_async` を
+    /// 使うため、`copy_items` の `block_on_async` の中からは呼べない（ネストはハングする）。
+    /// 両方を持つ provider は `resolve_existing` をこのメソッドの薄いラッパーにして、
+    /// 判定手段を 1 つに保つこと。
+    ///
+    /// 「無い」と「取得に失敗した」を区別できない provider は `Ok(None)` へ寄せてよい
+    /// （[`FileSystem::exists`] と同じ扱い）。`name` は**実名**（フラット id 系でも id では
+    /// なく人間可読名）で渡る。
+    ///
+    /// [`WritableFileSystem::supports_native_transfer`]:
+    ///     crate::domain::file_system::WritableFileSystem::supports_native_transfer
+    fn find_existing<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        dir: &'a Path,
+        name: &'a str,
+    ) -> impl Future<Output = Result<Option<FileItem>, AppError>> + Send + 'a;
 
     /// 修正時刻を更新する（未対応の provider は `Ok(())` を返す）。
     fn update_modified_time<'a>(
@@ -162,9 +199,14 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
 
     // ─── ポリシー hook（既定値は Dropbox 系＝階層パスの挙動）─────────────
 
-    /// 進捗ダイアログ用の表示名。階層パス系は `path` から、フラット id 系は
-    /// 呼び出し元が引き回した `names[index]`（無ければ id）を使う（#467）。
-    fn progress_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String;
+    /// 転送・削除対象の**実名**。階層パス系は `path` から、フラット id 系は呼び出し元が
+    /// 引き回した `names[index]`（無ければ id）を使う（#467）。
+    ///
+    /// 進捗ダイアログの表示名であると同時に、[`find_existing`](Self::find_existing) へ渡す
+    /// 衝突検出のキーでもある（#1153）。`names` が無い経路のフォールバックがフラット id 系で
+    /// id になるのは表示の都合で、その場合の衝突検出は空振りする（実運用の呼び出し元は
+    /// 常に実名を渡す）。
+    fn item_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String;
 
     /// 複製（`duplicate_item`）の複製先フォルダー。階層パスは `src.parent()`、
     /// フラット id は呼び出し元が渡す `dest_dir` を使う。
@@ -302,8 +344,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     fn emit_progress(
         &self,
         callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        path: &Path,
-        names: Option<&[String]>,
+        name: &str,
         index: usize,
         total: usize,
     ) {
@@ -313,7 +354,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 processed_items: index + 1,
                 total_bytes: 0,
                 processed_bytes: 0,
-                current_item_name: self.provider.progress_name(path, names, index),
+                current_item_name: name.to_string(),
             });
         }
     }
@@ -337,7 +378,8 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             self.provider.delete_one(&http, path).await?;
-            self.emit_progress(progress_callback, path, names, i, total);
+            let name = self.provider.item_name(path, names, i);
+            self.emit_progress(progress_callback, &name, i, total);
         }
         Ok(())
     }
@@ -347,6 +389,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         srcs: &[PathBuf],
         names: Option<&[String]>,
         dest: &Path,
+        conflict: &mut crate::domain::job_ui::ConflictResolver<'_>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
@@ -357,8 +400,18 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             if Self::is_cancelled(cancellation_token) {
                 return Err(AppError::OperationCancelled);
             }
-            self.provider.copy_one(&http, src, dest, None).await?;
-            self.emit_progress(progress_callback, src, names, i, total);
+            let name = self.provider.item_name(src, names, i);
+            let new_name = match self
+                .prepare_transfer(&http, conflict, src, &name, dest)
+                .await?
+            {
+                TransferPlan::Send(new_name) => new_name,
+                TransferPlan::Skip => continue,
+            };
+            self.provider
+                .copy_one(&http, src, dest, new_name.as_deref())
+                .await?;
+            self.emit_progress(progress_callback, &name, i, total);
         }
         Ok(())
     }
@@ -368,6 +421,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         srcs: &[PathBuf],
         names: Option<&[String]>,
         dest: &Path,
+        conflict: &mut crate::domain::job_ui::ConflictResolver<'_>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
@@ -378,11 +432,138 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             if Self::is_cancelled(cancellation_token) {
                 return Err(AppError::OperationCancelled);
             }
-            self.provider.move_one(&http, src, dest).await?;
-            self.emit_progress(progress_callback, src, names, i, total);
+            let name = self.provider.item_name(src, names, i);
+            let new_name = match self
+                .prepare_transfer(&http, conflict, src, &name, dest)
+                .await?
+            {
+                TransferPlan::Send(new_name) => new_name,
+                TransferPlan::Skip => continue,
+            };
+            self.provider
+                .move_one(&http, src, dest, new_name.as_deref())
+                .await?;
+            self.emit_progress(progress_callback, &name, i, total);
         }
         Ok(())
     }
+
+    // ─── 衝突解決（#1153）────────────────────────────────────────────────
+
+    /// 宛先の同名を検出し、ユーザーの選択に沿って**転送直前の準備まで**済ませる。
+    ///
+    /// 返り値の [`TransferPlan::Send`] が持つのは `copy_one` / `move_one` へ渡す `new_name`
+    /// （`None` なら元の名前のまま）。`Overwrite` を選ばれた場合は既存の削除までここで行う。
+    async fn prepare_transfer(
+        &self,
+        http: &CloudHttp<'_>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver<'_>,
+        src: &Path,
+        name: &str,
+        dest: &Path,
+    ) -> Result<TransferPlan, AppError> {
+        use crate::domain::job_ui::ConflictResolution;
+
+        let Some(existing) = self.provider.find_existing(http, dest, name).await? else {
+            return Ok(TransferPlan::Send(None));
+        };
+        let info = self
+            .conflict_info_for(http, conflict, src, name, &existing)
+            .await;
+        match conflict.resolve(&info) {
+            ConflictResolution::Overwrite => {
+                // 簡易REST三種はいずれも Graph の `@microsoft.graph.conflictBehavior=replace`
+                // に相当する指定を持たない（Dropbox の copy_v2 / move_v2 は `autorename` だけ、
+                // Box の copy は 409、Google Drive は同名を許して二重に作る）。上書きは
+                // 「既存を消してから転送する」以外に手段が無い。
+                //
+                // フォルダー同士だけは投げる前に止める。ここで消せるのは**既存フォルダーの
+                // 中身ごと**で、Explorer やクロス FS コピー（`cross_fs_copy_items`）の
+                // 「マージして中のファイルごとに尋ねる」とは結果が別物になってしまうため
+                // （Graph 側で同じ判断をした #1102 / #1124 と揃える）。
+                if existing.is_dir() {
+                    return Err(AppError::OverwriteUnsupported(name.to_string()));
+                }
+                self.provider.delete_one(http, &existing.path).await?;
+                Ok(TransferPlan::Send(None))
+            }
+            ConflictResolution::KeepBoth => Ok(TransferPlan::Send(Some(
+                self.keep_both_name(http, dest, name).await?,
+            ))),
+            ConflictResolution::Skip => Ok(TransferPlan::Skip),
+            ConflictResolution::Cancel => Err(AppError::OperationCancelled),
+        }
+    }
+
+    /// 競合ダイアログへ渡す比較材料を組み立てる（#801）。
+    ///
+    /// 宛先側は競合検出でもう取れているので、増えるのはコピー元の 1 往復だけ。それも走るのは
+    /// **尋ねるときだけ**——「すべて〜」が確定した後は
+    /// [`ConflictResolver::will_ask`](crate::domain::job_ui::ConflictResolver::will_ask) が
+    /// `false` になり、名前だけの `ConflictInfo` を返して往復を省く（省かないと多数選択で
+    /// 件数ぶん無駄に払う）。取得に失敗しても名前だけで尋ねられるよう、空の側へ倒す。
+    async fn conflict_info_for(
+        &self,
+        http: &CloudHttp<'_>,
+        conflict: &crate::domain::job_ui::ConflictResolver<'_>,
+        src: &Path,
+        name: &str,
+        existing: &FileItem,
+    ) -> crate::domain::job_ui::ConflictInfo {
+        use crate::domain::job_ui::{ConflictInfo, ConflictSide};
+        if !conflict.will_ask() {
+            return ConflictInfo::named(name);
+        }
+        ConflictInfo::new(
+            name,
+            self.provider
+                .get_metadata(http, src)
+                .await
+                .ok()
+                .as_ref()
+                .map(ConflictSide::of)
+                .unwrap_or_default(),
+            ConflictSide::of(existing),
+        )
+    }
+
+    /// 「両方残す」で使う宛先名を解決する（#801）。
+    ///
+    /// 名前の規則（`foo.txt` → `foo~1.txt`）は `application::unique_name` の単一ソースを使い、
+    /// クロス FS コピーと同じ名前が出るようにする。判定に同期の `name_exists` を使えないため
+    /// （ここは非同期文脈で、`block_on_async` の入れ子はハングする）、宛先フォルダーを 1 度
+    /// だけ列挙して名前集合を引く。照合を小文字化して行うのは、Dropbox / Box が名前の大小を
+    /// 区別しないため（区別する Google Drive では空き名を 1 つ余分に飛ばすことがあるだけで、
+    /// 既存を潰す方向には転ばない）。
+    async fn keep_both_name(
+        &self,
+        http: &CloudHttp<'_>,
+        dest: &Path,
+        name: &str,
+    ) -> Result<String, AppError> {
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let (items, next) = self.provider.list_page(http, dest, cursor.take()).await?;
+            taken.extend(items.into_iter().map(|item| item.name.to_lowercase()));
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(crate::application::unique_name::resolve_duplicate_name(
+            name,
+            |candidate| taken.contains(&candidate.to_lowercase()),
+        ))
+    }
+}
+
+/// 1 件の転送を宛先の同名を見てどう投げるか（[`RestCloudFileSystem::prepare_transfer`] の結論）。
+enum TransferPlan {
+    /// 転送してよい。`Some(name)` は「両方残す」で決めた別名（#801）。
+    Send(Option<String>),
+    /// この項目は飛ばす（`Skip`）。
+    Skip,
 }
 
 // ─── FileSystem トレイト実装 ───────────────────────────────────────────────
@@ -509,34 +690,51 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             .map(|()| Vec::new())
     }
 
+    /// 同一アカウント内のサーバーサイドコピー。`conflict` の扱いは
+    /// [`prepare_transfer`](RestCloudFileSystem::prepare_transfer) を参照（#1153）。
     fn copy_items(
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
         // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
-        block_on_async(self.copy_all(srcs, names, dest, progress_callback, cancellation_token))?
-            .map(|()| Vec::new())
+        block_on_async(self.copy_all(
+            srcs,
+            names,
+            dest,
+            conflict,
+            progress_callback,
+            cancellation_token,
+        ))?
+        .map(|()| Vec::new())
     }
 
+    /// 同一アカウント内のサーバーサイド移動。衝突解決は copy と同じ（#1153）。
     fn move_items(
         &self,
         srcs: &[PathBuf],
         names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
         // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
-        block_on_async(self.move_all(srcs, names, dest, progress_callback, cancellation_token))?
-            .map(|()| Vec::new())
+        block_on_async(self.move_all(
+            srcs,
+            names,
+            dest,
+            conflict,
+            progress_callback,
+            cancellation_token,
+        ))?
+        .map(|()| Vec::new())
     }
 
     fn duplicate_item(

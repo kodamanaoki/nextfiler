@@ -5,6 +5,7 @@ use super::models::{
 use super::{API_BASE_URL, CONTENT_BASE_URL, DropboxProvider, header_safe_json};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
+use crate::domain::fs_boundary_path::join_child;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use crate::infrastructure::rest_cloud_filesystem::{
     CloudHttp, CloudProvider, RestCloudFileSystem, sort_folders_first,
@@ -288,10 +289,13 @@ impl CloudProvider for DropboxProvider {
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         dest_parent: &'a Path,
+        new_name: Option<&'a str>,
     ) -> Result<(), AppError> {
         let from_api = url_to_api_path(&src.to_string_lossy());
         let dest_api = url_to_api_path(&dest_parent.to_string_lossy());
-        let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        // `to_path` は API パス（デコード済み）なので、別名（#801）はそのまま繋げばよい。
+        let file_name =
+            new_name.unwrap_or_else(|| src.file_name().and_then(|n| n.to_str()).unwrap_or("file"));
         let to_api = if dest_api.is_empty() {
             format!("/{}", file_name)
         } else {
@@ -312,6 +316,24 @@ impl CloudProvider for DropboxProvider {
             .map_err(|e| AppError::DropboxError(e.to_string()))?;
         check_dropbox_response(resp, "move_v2").await?;
         Ok(())
+    }
+
+    /// 階層パス系なので合成パスをそのまま `get_metadata` で引ける（1 往復, #1153）。
+    ///
+    /// ただし FS 境界のパスは各セグメントが URL エンコード済み（[`path_display_to_url`]）で、
+    /// `name` は実名（`My File.txt`）で渡ってくる。同じ規則でエンコードしてから繋がないと、
+    /// `get_metadata` 側の [`url_to_api_path`] のデコードと辻褄が合わない。
+    ///
+    /// 「存在しない」は 409 → [`AppError::PathNotFound`] で返るが、他の失敗と区別せず
+    /// まとめて `None`（＝衝突なし）へ倒す。`exists` の従来の扱いと同じ。
+    async fn find_existing<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        dir: &'a Path,
+        name: &'a str,
+    ) -> Result<Option<FileItem>, AppError> {
+        let target = join_child(dir, &urlencoding::encode(name));
+        Ok(self.get_metadata(http, &target).await.ok())
     }
 
     async fn update_modified_time<'a>(
@@ -354,8 +376,8 @@ impl CloudProvider for DropboxProvider {
 
     // ─── ポリシー hook ────────────────────────────────────────────────────
 
-    fn progress_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
-        // 進捗名は引き回した `names[index]`（人間可読名）を優先する（#467, #765）。
+    fn item_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
+        // 実名は引き回した `names[index]`（人間可読名）を優先する（#467, #765）。
         // names が無い経路のフォールバックは `file_name()` だが、Dropbox のパスは
         // 各セグメントが URL エンコードされている（`path_display_to_url`）ため、
         // デコードして実名（`My File.txt`）へ戻す。

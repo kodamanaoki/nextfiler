@@ -305,6 +305,24 @@ Google Drive は親を `parents` 配列で管理するため、移動は親の�
 2. PATCH /files/{id}?addParents={new_parent}&removeParents={current_parents}
 ```
 
+「両方残す」で別名へ移すときは、2. のボディに `{"name": "..."}` を載せて 1 往復で済ませる。
+
+### 5.6.1 同一アカウント内 copy/move の衝突解決（#1153）
+
+この経路は `supports_native_transfer()` が `true` のため共通層の `cross_fs_copy_items`（＝競合を
+尋ねる場所）を通らない。宛先の同名検出と `ConflictResolver` の反映は FS 側で行う。
+
+- **検出**: `GET /files?q='{parent}' in parents and name = '{name}' and trashed = false&pageSize=1`。
+  Google Drive は**同一フォルダー内の同名を許す**ため、検出しないと衝突はエラーにすらならず
+  黙って同名が 2 つできる。
+- **上書き**: `files/copy` に replace 相当の指定が無いので、既存 id を `DELETE /files/{id}` して
+  から転送する。**この削除は trash を経由しない**（`deletes_permanently` = `true`, #862）。
+- **フォルダー同士の上書き**: 投げる前に `AppError::OverwriteUnsupported`（既存フォルダーを中身ごと
+  消すことになるため）。
+- **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）。空き名は宛先フォルダーの列挙で判定。
+
+詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#同一アカウント内-copymove-の衝突解決)。
+
 ### 5.7 進捗監視
 
 コピー/移動はサーバーサイド処理のため、進捗は**アイテム単位**（`processed_items / total_items`）のみ

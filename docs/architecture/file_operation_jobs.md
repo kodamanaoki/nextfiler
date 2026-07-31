@@ -109,6 +109,7 @@ pub struct JobContext<'a> {
 - ネイティブ転送: グループの出所 FS が宛先と **同一インスタンス** かつ
   `WritableFileSystem::supports_native_transfer()`（既定 `true`）のとき、ネイティブの
   `copy_items` / `move_items` を一括使用。`MoveJob` のネイティブグループはアトミック移動（コピー＋削除不要）。
+  この経路は `cross_fs_copy_items` を通らないため、**衝突解決は FS 側の責務**になる（下記参照）。
 - ストリーミング: 異 FS／別アカウントの同種クラウド／ネイティブ転送非対応の同一 FS は
   `cross_fs_copy_items`（ストリームコピー＋競合解決）へフォールバック。`MoveJob` のストリーミング
   グループは「コピー → コピー成功項目のみ削除」で実現する。
@@ -175,15 +176,18 @@ pub trait JobUiDelegate: Send + Sync {
   「すべて〜」が確定した後は収集ごと省き、`ConflictInfo::named()` を渡す）。ここを省かないと、
   多数選択の一括コピーで件数ぶんの往復を無駄に払う。
 - **状態管理**: `ConflictResolver`（ドメイン層）が「すべて上書き / すべてスキップ / すべて両方残す」状態を
-  保持し、必要なときだけ delegate に尋ねる。ジョブが 1 つ生成し、`cross_fs_copy_items` および cloud FS
-  （OneDrive / SharePoint）の `copy_items` / `move_items` の各経路へ `&mut` で注入することで、
+  保持し、必要なときだけ delegate に尋ねる。ジョブが 1 つ生成し、`cross_fs_copy_items` および
+  ネイティブ転送を行う FS（Graph = OneDrive / SharePoint、WebDAV、簡易REST三種 = Dropbox / Box /
+  Google Drive）の `copy_items` / `move_items` の各経路へ `&mut` で注入することで、
   状態をジョブ横断で共有する（#457。以前は各所に `overwrite_all` / `skip_all` を直書き、または経路ごとに
   resolver を個別生成していた重複ロジックを集約）。
+  **ネイティブ転送側で解決を怠ると既存を無確認で壊す**——簡易REST三種はこれを実装しておらず、
+  同一アカウント内の copy/move が上書き確認を出していなかった（#1153）。
 - **「両方残す」**（#801）: `ConflictResolution::KeepBoth` は「既存を残して別名で書け」という指示だけを運び、
   **名前は呼び出し側が決める**。生成規則は `application::unique_name::resolve_duplicate_name`
   （`foo.txt` → `foo~1.txt`）の単一ソースを全経路で使い、空き判定の手段だけを FS ごとに変える
-  （クロス FS は `name_exists`、Graph は宛先フォルダーの列挙、WebDAV は候補名へ `Overwrite: F` で
-  投げたときの 412）。Graph の `@microsoft.graph.conflictBehavior=rename` には委ねない —— 経路によって
+  （クロス FS は `name_exists`、Graph と簡易REST三種は宛先フォルダーの列挙、WebDAV は候補名へ
+  `Overwrite: F` で投げたときの 412）。Graph の `@microsoft.graph.conflictBehavior=rename` には委ねない —— 経路によって
   付く名前が変わるうえ、`conflictBehavior` 自体が OneDrive Consumer では非対応のため（#1102）。
   既存を消さないので `ConflictResolver::overwrote()` は立たず、Undo 対象から外れない。
 - **注入**: `JobManager::new_with_ui_delegate(notifier, ui_delegate, ...)` で委譲先を受け取り、`JobContext.ui`

@@ -405,12 +405,38 @@ impl CloudProvider for BoxProvider {
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         dest_parent: &'a Path,
+        new_name: Option<&'a str>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
         let dest_id = extract_file_id(dest_parent);
         // 移動は親 id の付け替え。Box は単一親のため `parent.id` を更新するだけ。
-        let body = serde_json::json!({ "parent": { "id": dest_id } });
+        // 「両方残す」（#801）の別名は同じ PUT の `name` に載せて 1 往復で済ませる。
+        let mut body = serde_json::json!({ "parent": { "id": dest_id } });
+        if let Some(name) = new_name {
+            body["name"] = serde_json::Value::String(name.to_string());
+        }
         update_item(http, &id, &body, "move").await
+    }
+
+    /// フラット id 系なので合成パスは有効な id にならない。子を列挙して名前一致を引く
+    /// （`resolve_existing` と同じ手段・#1153）。
+    async fn find_existing<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        dir: &'a Path,
+        name: &'a str,
+    ) -> Result<Option<FileItem>, AppError> {
+        let mut cursor: Option<String> = None;
+        loop {
+            let (page, next) = self.list_page(http, dir, cursor.take()).await?;
+            if let Some(found) = page.into_iter().find(|i| i.name == name) {
+                return Ok(Some(found));
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => return Ok(None),
+            }
+        }
     }
 
     async fn update_modified_time<'a>(
@@ -463,7 +489,7 @@ impl CloudProvider for BoxProvider {
 
     // ─── ポリシー hook（フラット id 系）───────────────────────────────────
 
-    fn progress_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
+    fn item_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
         // フラット id のため実名は引き回した `names[index]` を使う（無ければ id, #467）。
         display_name_at(names, index, &extract_file_id(path))
     }
@@ -509,23 +535,14 @@ impl CloudProvider for BoxProvider {
         name: &str,
     ) -> Result<Option<PathBuf>, AppError> {
         // 合成パスは有効な id にならず `exists` が常に false になるため、子を列挙して名前
-        // 一致を引き、その **実 id** を返す。
+        // 一致を引き、その **実 id** を返す。判定手段を 1 つに保つため探索そのものは
+        // 非同期版の `find_existing` に持たせ、こちらはその同期ラッパーにする（#1153）。
         block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);
-            let mut items: Vec<FileItem> = Vec::new();
-            let mut cursor: Option<String> = None;
-            loop {
-                let (page, next) = self.list_page(&http, dir, cursor.take()).await?;
-                items.extend(page);
-                match next {
-                    Some(c) => cursor = Some(c),
-                    None => break,
-                }
-            }
-            Ok(items
-                .into_iter()
-                .find(|i| i.name == name)
+            Ok(self
+                .find_existing(&http, dir, name)
+                .await?
                 .map(|i| PathBuf::from(extract_file_id(&i.path))))
         })?
     }

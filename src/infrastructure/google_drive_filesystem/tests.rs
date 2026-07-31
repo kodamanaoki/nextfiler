@@ -390,13 +390,14 @@ async fn test_create_file_returns_id() {
 fn test_resolve_existing_matches_name() {
     let mut server = Server::new();
     // name フィルタクエリ（`name = 'foo.txt'`）を含むことだけを緩く確認する。
+    // 要求フィールドは一覧と同じ（#1153 で `files(id)` から拡張）ので、応答も一覧と同形。
     let _found = server
         .mock(
             "GET",
             Matcher::Regex(r"^/files\?q=.*name.*foo.txt".to_string()),
         )
         .with_status(200)
-        .with_body(r#"{"files":[{"id":"REAL_FILE_ID"}]}"#)
+        .with_body(r#"{"files":[{"id":"REAL_FILE_ID","name":"foo.txt","mimeType":"text/plain"}]}"#)
         .create();
 
     let fs = create_test_fs(&server.url());
@@ -528,6 +529,7 @@ async fn test_move_one_multi_parent() {
             &http!(client, url),
             Path::new("gdrive://20"),
             Path::new("NEW_PARENT"),
+            None,
         )
         .await
         .expect("move_one should re-parent");
@@ -673,4 +675,219 @@ fn browser_url_errors_without_web_view_link() {
 fn document_url_is_unavailable() {
     let fs = create_test_fs("https://www.googleapis.com/drive/v3");
     assert!(fs.document_url(&PathBuf::from("gdrive://ABC")).is_err());
+}
+
+// ─── 同一アカウント内 copy/move の衝突解決（#1153）──────────────────────────
+//
+// `supports_native_transfer()` が既定 `true` のため、この経路は共通層の
+// `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。Google Drive は**同一フォルダー内の
+// 同名を許す**ので、検出しないと衝突はエラーにすらならず黙って同名が 2 つできる。
+
+/// 宛先 `PARENT_ID` 直下の name フィルタ検索（`pageSize=1`）。`a.txt` が id `9` で既に居る。
+fn gd_conflict_probe(server: &mut Server) -> mockito::Mock {
+    server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"9","name":"a.txt","mimeType":"text/plain","size":"2"}]}"#)
+        .expect_at_least(1)
+        .create()
+}
+
+/// 比較材料（#801）のためのコピー元取得。
+fn gd_source_metadata(server: &mut Server) -> mockito::Mock {
+    server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"10","name":"a.txt","mimeType":"text/plain","size":"9"}"#)
+        .create()
+}
+
+/// 上書きを選んだら、Google Drive の copy に replace 相当が無いので**既存 id を削除してから**
+/// コピーする（削除しないと同名が 2 つ残る）。
+#[test]
+fn copy_items_overwrite_deletes_existing_first() {
+    let mut server = Server::new();
+    let probe = gd_conflict_probe(&mut server);
+    let _src = gd_source_metadata(&mut server);
+    let delete = server
+        .mock("DELETE", "/files/9")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    // フラット id なので実名は呼び出し元が引き回す `names` から取る（#467）。
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    probe.assert();
+    delete.assert();
+    copy.assert();
+    assert!(conflict.overwrote());
+}
+
+/// 「両方残す」は `resolve_duplicate_name` で決めた別名を copy の `name` に載せる。
+/// 空き名の判定は宛先フォルダーの列挙（`pageSize=1000`）で行う。
+#[test]
+fn copy_items_keep_both_sends_the_resolved_name() {
+    let mut server = Server::new();
+    let _probe = gd_conflict_probe(&mut server);
+    let _src = gd_source_metadata(&mut server);
+    let listing = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"9","name":"a.txt","mimeType":"text/plain","size":"2"}]}"#)
+        .expect(1)
+        .create();
+    let delete = server.mock("DELETE", "/files/9").expect(0).create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "name": "a~1.txt",
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a~1.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("keep both should succeed");
+
+    listing.assert();
+    delete.assert();
+    copy.assert();
+    assert!(!conflict.overwrote());
+}
+
+/// 移動の「両方残す」は親の付け替え PATCH のボディに `name` を載せて 1 往復で済ませる。
+#[test]
+fn move_items_keep_both_sends_the_resolved_name() {
+    let mut server = Server::new();
+    let _probe = gd_conflict_probe(&mut server);
+    let _src = gd_source_metadata(&mut server);
+    let _listing = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"9","name":"a.txt","mimeType":"text/plain","size":"2"}]}"#)
+        .create();
+    // 現在の親取得（fields=parents）
+    let _parents = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/10\?fields=parents".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"parents":["OLD_PARENT"]}"#)
+        .create();
+    let patch = server
+        .mock("PATCH", Matcher::Regex(r"^/files/10".to_string()))
+        // ボディ照合に `Matcher::Json` は使わない——`name` を載せ損ねると PATCH のボディが
+        // 空になり、mockito 側の JSON パースが `unwrap()` で panic してテストプロセスごと
+        // 落ちる（「不一致」で済まない）。
+        .match_body(Matcher::Regex(r#""name"\s*:\s*"a~1\.txt""#.to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"10"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["a.txt".to_string()];
+    fs.move_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("keep both move should succeed");
+
+    patch.assert();
+}
+
+/// 衝突が無ければ従来どおり 1 リクエストで、削除も別名も挟まない。
+#[test]
+fn copy_items_without_conflict_sends_plain_copy() {
+    let mut server = Server::new();
+    let probe = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .expect(1)
+        .create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parents": ["PARENT_ID"],
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    probe.assert();
+    copy.assert();
+    assert!(!conflict.overwrote());
 }

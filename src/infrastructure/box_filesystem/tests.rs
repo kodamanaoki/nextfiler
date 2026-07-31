@@ -505,7 +505,12 @@ async fn test_move_one_file() {
     let client = client();
     let provider = BoxProvider::create();
     provider
-        .move_one(&http!(client, url), Path::new("box://20"), Path::new("0"))
+        .move_one(
+            &http!(client, url),
+            Path::new("box://20"),
+            Path::new("0"),
+            None,
+        )
         .await
         .expect("move_one should succeed");
 }
@@ -619,6 +624,198 @@ async fn test_open_write_chunked_session_commit() {
 #[test]
 fn test_does_not_declare_permanent_delete() {
     assert!(!BoxProvider::create().deletes_permanently());
+}
+
+// ─── 同一アカウント内 copy/move の衝突解決（#1153）──────────────────────────
+//
+// `supports_native_transfer()` が既定 `true` のため、この経路は共通層の
+// `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。フラット id 系なので宛先の同名は
+// 合成パスの `exists` では引けず、子の列挙（`find_existing`）で検出する。
+
+/// 宛先フォルダー `0` の一覧。`a.txt` が id `9` で既に居る。
+fn dest_listing_with_conflict(server: &mut Server) -> mockito::Mock {
+    server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":1,"offset":0,"limit":1000,"entries":[
+                {"type":"file","id":"9","name":"a.txt","size":2}
+            ]}"#,
+        )
+        .expect_at_least(1)
+        .create()
+}
+
+/// 比較材料（#801）のためのコピー元取得。Box は folder → file の順に引く。
+fn source_metadata_mocks(server: &mut Server) -> (mockito::Mock, mockito::Mock) {
+    let folder = server
+        .mock("GET", Matcher::Regex(r"^/folders/10".to_string()))
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .create();
+    let file = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?".to_string()))
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"10","name":"a.txt","size":9}"#)
+        .create();
+    (folder, file)
+}
+
+/// 上書きを選んだら、Box の copy に replace 相当が無いので**既存 id を削除してから**コピーする。
+#[test]
+fn copy_items_overwrite_deletes_existing_first() {
+    let mut server = Server::new();
+    let listing = dest_listing_with_conflict(&mut server);
+    let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
+    let delete = server
+        .mock("DELETE", "/files/9")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .with_status(201)
+        .with_body(r#"{"type":"file","id":"100","name":"a.txt"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    // フラット id なので実名は呼び出し元が引き回す `names` から取る（#467）。
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    listing.assert();
+    delete.assert();
+    copy.assert();
+    assert!(conflict.overwrote());
+}
+
+/// 「両方残す」は `resolve_duplicate_name` で決めた別名を copy の `name` に載せる。
+#[test]
+fn copy_items_keep_both_sends_the_resolved_name() {
+    let mut server = Server::new();
+    let _listing = dest_listing_with_conflict(&mut server);
+    let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
+    let delete = server.mock("DELETE", "/files/9").expect(0).create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "name": "a~1.txt",
+        })))
+        .with_status(201)
+        .with_body(r#"{"type":"file","id":"100","name":"a~1.txt"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("keep both should succeed");
+
+    delete.assert();
+    copy.assert();
+    assert!(!conflict.overwrote());
+}
+
+/// 移動の「両方残す」は親付け替えと同じ `PUT /files/{id}` に `name` を載せて 1 往復で済ませる。
+#[test]
+fn move_items_keep_both_sends_the_resolved_name() {
+    let mut server = Server::new();
+    let _listing = dest_listing_with_conflict(&mut server);
+    let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
+    let mv = server
+        .mock("PUT", "/files/10")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parent": { "id": "0" },
+            "name": "a~1.txt",
+        })))
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"10","name":"a~1.txt"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["a.txt".to_string()];
+    fs.move_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("keep both move should succeed");
+
+    mv.assert();
+}
+
+/// 衝突が無ければ従来どおり 1 リクエストで、削除も別名も挟まない。
+#[test]
+fn copy_items_without_conflict_sends_plain_copy() {
+    let mut server = Server::new();
+    let listing = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(r#"{"total_count":0,"offset":0,"limit":1000,"entries":[]}"#)
+        .expect(1)
+        .create();
+    let delete = server.mock("DELETE", "/files/9").expect(0).create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parent": { "id": "0" },
+        })))
+        .with_status(201)
+        .with_body(r#"{"type":"file","id":"100","name":"a.txt"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    listing.assert();
+    delete.assert();
+    copy.assert();
+    assert!(!conflict.overwrote());
 }
 
 // ─── 外部オープン（#858）─────────────────────────────────────────────────────

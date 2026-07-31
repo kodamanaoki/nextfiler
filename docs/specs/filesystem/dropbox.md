@@ -256,6 +256,23 @@ POST /files/move_v2   { "from_path": "...", "to_path": "...", "autorename": fals
 > Graph API のような非同期コピージョブのポーリングは存在しない。1 リクエストの完了 = その操作の完了。
 > 大きなファイルでもバイト単位の進捗は報告されない。
 
+#### 同一アカウント内 copy/move の衝突解決（#1153）
+
+この経路は `supports_native_transfer()` が `true` のため共通層の `cross_fs_copy_items`（＝競合を
+尋ねる場所）を通らない。宛先の同名検出と `ConflictResolver` の反映は FS 側で行う。
+
+- **検出**: 宛先パス直下を `POST /files/get_metadata` で 1 往復（409 = `path/not_found` なら衝突なし）。
+  FS 境界のパスは各セグメントが URL エンコード済みなので、**実名を同じ規則でエンコードしてから**繋ぐ
+  （素で繋ぐと `50%20off.txt` が `50 off.txt` に化ける）。
+- **上書き**: `copy_v2` / `move_v2` に replace 相当の指定が無い（`autorename` だけ）ので、既存を
+  `files/delete_v2` してから転送する。この削除は trash 行きで一定期間復元できる。
+- **フォルダー同士の上書き**: 投げる前に `AppError::OverwriteUnsupported`（既存フォルダーを中身ごと
+  消すことになるため）。
+- **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）を `to_path` の末尾に載せる。
+  空き名は宛先フォルダーの列挙で判定。
+
+詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#同一アカウント内-copymove-の衝突解決)。
+
 ### 5.5 ローカル ↔ Dropbox 間の操作
 
 `open_read` / `open_write` を通じてクロス FS コピーが可能（`job_manager::cross_fs_copy_items`）。

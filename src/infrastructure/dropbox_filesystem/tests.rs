@@ -14,7 +14,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
 };
-use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
+use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate, OverwriteChoice};
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use mockito::{Matcher, Server};
 use std::io::{Read, Write};
@@ -181,32 +181,32 @@ fn url_api_path_round_trips() {
     assert_eq!(url_to_api_path(&url), original);
 }
 
-// ─── progress_name（進捗ダイアログ表示名, #765）──────────────────────────────
+// ─── item_name（実名＝進捗ダイアログ表示名かつ衝突検出のキー, #765 / #1153）──
 
 #[test]
-fn progress_name_prefers_supplied_names() {
+fn item_name_prefers_supplied_names() {
     // presentation 層が引き回す人間可読名（`FileItem.name`, #467）を優先する。
     let p = DropboxProvider::create();
     let path = home_url("Work/My%20File.txt");
     let names = vec!["My File.txt".to_string()];
-    assert_eq!(p.progress_name(&path, Some(&names), 0), "My File.txt");
+    assert_eq!(p.item_name(&path, Some(&names), 0), "My File.txt");
 }
 
 #[test]
-fn progress_name_decodes_url_encoded_fallback() {
+fn item_name_decodes_url_encoded_fallback() {
     // names 無し経路: `file_name()` は URL エンコード済み ("My%20File.txt") を返すため、
     // デコードして実名（"My File.txt"）へ戻す（#765）。
     let p = DropboxProvider::create();
     let path = home_url("Work/My%20File.txt");
-    assert_eq!(p.progress_name(&path, None, 0), "My File.txt");
+    assert_eq!(p.item_name(&path, None, 0), "My File.txt");
 }
 
 #[test]
-fn progress_name_decodes_non_ascii_fallback() {
+fn item_name_decodes_non_ascii_fallback() {
     // 非 ASCII セグメントも `path_display_to_url` でエンコードされるためデコードする。
     let p = DropboxProvider::create();
     let path = home_url("%E6%97%A5%E6%9C%AC%E8%AA%9E.txt");
-    assert_eq!(p.progress_name(&path, None, 0), "日本語.txt");
+    assert_eq!(p.item_name(&path, None, 0), "日本語.txt");
 }
 
 // ─── DropboxEntry → FileItem / JSON パース（models.rs）───────────────────────
@@ -512,6 +512,7 @@ fn delete_items_calls_delete_v2() {
 #[test]
 fn copy_items_calls_copy_v2() {
     let mut server = Server::new();
+    let probe = no_conflict_probe(&mut server, "/Dest/a.txt");
     let m = server
         .mock("POST", "/files/copy_v2")
         // src はそのまま、宛先は dest_parent 配下に元ファイル名を付ける契約。
@@ -539,11 +540,13 @@ fn copy_items_calls_copy_v2() {
         .expect("copy should succeed");
     assert!(dests.is_empty());
     m.assert();
+    probe.assert();
 }
 
 #[test]
 fn move_items_calls_move_v2() {
     let mut server = Server::new();
+    let probe = no_conflict_probe(&mut server, "/Dest/a.txt");
     let m = server
         .mock("POST", "/files/move_v2")
         .match_body(Matcher::PartialJson(serde_json::json!({
@@ -570,6 +573,387 @@ fn move_items_calls_move_v2() {
         .expect("move should succeed");
     assert!(dests.is_empty());
     m.assert();
+    probe.assert();
+}
+
+// ─── 同一アカウント内 copy/move の衝突解決（#1153）──────────────────────────
+//
+// `supports_native_transfer()` が既定 `true` のため、この経路は共通層の
+// `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。宛先の同名検出から
+// `ConflictResolver` の結論の反映まで FS の責務になる。
+
+/// 宛先に同名が無いことを表す衝突検出の 1 往復（`get_metadata` が 409 = path/not_found）。
+fn no_conflict_probe(server: &mut Server, api_path: &str) -> mockito::Mock {
+    server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": api_path })))
+        .with_status(409)
+        .with_body(r#"{"error_summary":"path/not_found/..."}"#)
+        .expect(1)
+        .create()
+}
+
+/// 宛先に同名（ファイル）があることを表す衝突検出の 1 往復。
+fn conflict_probe(server: &mut Server, api_path: &str, size: u64) -> mockito::Mock {
+    let name = api_path.rsplit('/').next().unwrap_or_default().to_string();
+    server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": api_path })))
+        .with_status(200)
+        .with_body(format!(
+            r#"{{".tag":"file","name":"{}","path_display":"{}","size":{},"server_modified":"2026-01-01T00:00:00Z"}}"#,
+            name, api_path, size
+        ))
+        .create()
+}
+
+/// 上書きを選んだら、Dropbox に replace 相当が無いので**既存を削除してから**コピーする。
+#[test]
+fn copy_items_overwrite_deletes_existing_first() {
+    let mut server = Server::new();
+    let dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
+    // 比較材料（#801）のためコピー元も 1 度だけ取りに行く。
+    let src_probe = conflict_probe(&mut server, "/Src/a.txt", 9).expect(1);
+    let delete = server
+        .mock("POST", "/files/delete_v2")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/Dest/a.txt" })))
+        .with_status(200)
+        .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
+        .expect(1)
+        .create();
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "to_path": "/Dest/a.txt",
+        })))
+        .with_status(200)
+        .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.copy_items(
+        &[home_url("Src/a.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    dest_probe.assert();
+    src_probe.assert();
+    delete.assert();
+    copy.assert();
+    assert!(
+        conflict.overwrote(),
+        "上書きしたので Undo 対象から外す記録が立つ（#560）"
+    );
+}
+
+/// 「スキップ」を選んだら 1 リクエストも投げない。
+#[test]
+fn copy_items_skip_leaves_destination_untouched() {
+    let mut server = Server::new();
+    let _dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
+    let _src_probe = conflict_probe(&mut server, "/Src/a.txt", 9);
+    let delete = server
+        .mock("POST", "/files/delete_v2")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.copy_items(
+        &[home_url("Src/a.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("skip should not fail the operation");
+
+    delete.assert();
+    copy.assert();
+    assert!(!conflict.overwrote());
+}
+
+/// 「キャンセル」は操作全体を `OperationCancelled` で止める。
+#[test]
+fn copy_items_cancel_aborts_operation() {
+    let mut server = Server::new();
+    let _dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
+    let _src_probe = conflict_probe(&mut server, "/Src/a.txt", 9);
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res = fs.copy_items(
+        &[home_url("Src/a.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "{:?}",
+        res
+    );
+    copy.assert();
+}
+
+/// 「両方残す」は `resolve_duplicate_name` で決めた別名（`a.txt` → `a~1.txt`）へコピーする。
+/// 空き名の判定は宛先フォルダーを 1 度だけ列挙して行う。
+#[test]
+fn copy_items_keep_both_sends_the_resolved_name() {
+    let mut server = Server::new();
+    let _dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
+    let _src_probe = conflict_probe(&mut server, "/Src/a.txt", 9);
+    let listing = server
+        .mock("POST", "/files/list_folder")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "path": "/Dest",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"entries":[{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}],"cursor":"c","has_more":false}"#,
+        )
+        .expect(1)
+        .create();
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/a.txt",
+            "to_path": "/Dest/a~1.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"a~1.txt","path_display":"/Dest/a~1.txt"}}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::KeepBoth);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.copy_items(
+        &[home_url("Src/a.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("keep both should succeed");
+
+    listing.assert();
+    copy.assert();
+    assert!(
+        !conflict.overwrote(),
+        "既存を残したので上書き記録は立たない（Undo 対象から外さない）"
+    );
+}
+
+/// 移動の「両方残す」も 1 往復。`move_v2` の `to_path` に別名を載せる（移動＋改名を分けない）。
+#[test]
+fn move_items_keep_both_sends_the_resolved_name() {
+    let mut server = Server::new();
+    let _dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
+    let _src_probe = conflict_probe(&mut server, "/Src/a.txt", 9);
+    let _listing = server
+        .mock("POST", "/files/list_folder")
+        .with_status(200)
+        .with_body(
+            r#"{"entries":[{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}],"cursor":"c","has_more":false}"#,
+        )
+        .create();
+    let mv = server
+        .mock("POST", "/files/move_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/a.txt",
+            "to_path": "/Dest/a~1.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"a~1.txt","path_display":"/Dest/a~1.txt"}}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::KeepBoth);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.move_items(
+        &[home_url("Src/a.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("keep both move should succeed");
+
+    mv.assert();
+}
+
+/// フォルダー同士の上書きは投げる前に止める（既存フォルダーの中身ごと消してしまうため、
+/// Explorer / クロス FS コピーの「マージ」とは結果が別物になる・#1102 / #1124 と同じ判断）。
+#[test]
+fn copy_items_overwrite_folder_is_rejected_before_sending() {
+    let mut server = Server::new();
+    let _dest_probe = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/Dest/sub" })))
+        .with_status(200)
+        .with_body(r#"{".tag":"folder","name":"sub","path_display":"/Dest/sub"}"#)
+        .create();
+    let _src_probe = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/Src/sub" })))
+        .with_status(200)
+        .with_body(r#"{".tag":"folder","name":"sub","path_display":"/Src/sub"}"#)
+        .create();
+    let delete = server
+        .mock("POST", "/files/delete_v2")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res = fs.copy_items(
+        &[home_url("Src/sub")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+
+    match res {
+        Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "sub"),
+        other => panic!("expected OverwriteUnsupported, got {:?}", other),
+    }
+    delete.assert();
+    copy.assert();
+}
+
+/// 衝突検出のパス組み立ては、FS 境界のパス規約どおり**セグメントをエンコードしてから**繋ぐ。
+///
+/// 実名に `%` 由来の並びを含むと差が出る（`50%20off.txt` を素で繋ぐと `get_metadata` 側の
+/// デコードで `50 off.txt` に化け、宛先の同名を取り違える・#765 と同じ罠）。
+#[test]
+fn copy_items_encodes_the_name_when_probing_for_conflicts() {
+    let mut server = Server::new();
+    let probe = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({
+            "path": "/Dest/50%20off.txt",
+        })))
+        .with_status(409)
+        .with_body(r#"{"error_summary":"path/not_found/..."}"#)
+        .expect(1)
+        .create();
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"50%20off.txt","path_display":"/Dest/50%20off.txt"}}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    let names = vec!["50%20off.txt".to_string()];
+    fs.copy_items(
+        &[home_url("Src/50%2520off.txt")],
+        Some(&names),
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    probe.assert();
+    copy.assert();
+}
+
+/// 「すべて上書き」が確定した後（`will_ask()` が偽）は、比較材料のためのコピー元取得を省く。
+/// 省かないと多数選択の一括コピーで件数ぶんの往復をそのまま無駄に払う。
+#[test]
+fn copy_items_skips_comparison_metadata_when_not_asking() {
+    let mut server = Server::new();
+    let _dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
+    let src_probe = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/Src/a.txt" })))
+        .with_status(200)
+        .expect(0)
+        .create();
+    let _delete = server
+        .mock("POST", "/files/delete_v2")
+        .with_status(200)
+        .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
+        .create();
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .with_status(200)
+        .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    // `preapproved` は「上書きを事前承認済み」＝以後尋ねない状態（#940）。
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::preapproved(&noop);
+    fs.copy_items(
+        &[home_url("Src/a.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    src_probe.assert();
+    copy.assert();
 }
 
 #[test]

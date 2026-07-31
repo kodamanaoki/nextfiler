@@ -316,6 +316,23 @@ Box の Web URL は id だけで決まるため API 往復は要らない（`dom
 - **削除**: ファイルは `DELETE /files/{id}`、フォルダーは `DELETE /folders/{id}?recursive=true`。
   files を試し `404` なら folders（recursive）へフォールバックする。
 
+「両方残す」で別名へ移すときは、移動の `PUT` のボディに `name` を併記して 1 往復で済ませる。
+
+### 5.5.1 同一アカウント内 copy/move の衝突解決（#1153）
+
+この経路は `supports_native_transfer()` が `true` のため共通層の `cross_fs_copy_items`（＝競合を
+尋ねる場所）を通らない。宛先の同名検出と `ConflictResolver` の反映は FS 側で行う。
+
+- **検出**: 宛先フォルダーの子を列挙して名前一致を引く（`resolve_existing` と同じ手段。フラット id
+  では合成パスが有効な id にならず `exists` が常に false になるため, #774）。
+- **上書き**: copy に replace 相当の指定が無く、同名があると `409 item_name_in_use` になるので、
+  既存 id を削除してから転送する。この削除は trash 行きで復元できる（#862）。
+- **フォルダー同士の上書き**: 投げる前に `AppError::OverwriteUnsupported`（既存フォルダーを中身ごと
+  消すことになるため）。
+- **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）を copy の `name` に載せる。
+
+詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#同一アカウント内-copymove-の衝突解決)。
+
 ### 5.6 進捗監視
 
 コピー/移動/削除はアイテム単位（`processed_items / total_items`）で進捗を報告する。`box://{id}` パスからは
