@@ -4,9 +4,12 @@
 
 フォルダツリーは、Win32 ネイティブの `WC_TREEVIEWW` ではなく、リストビューと同じオーナードロー統一ビュー [`ItemListView`](../../../src/presentation/itemviews/item_list_view.rs) の **tree モード** が担います。ノードの展開・選択によりペインのナビゲーションと連動し、ダークモードに対応します。
 
-- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs)（tree モード）
+- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs)（tree モード）と `item_list_view/` 配下の分割サブモジュール
+  - [`ports.rs`](../../../src/presentation/itemviews/item_list_view/ports.rs) — `TreeViewOperation` の本番実装（各メソッドは同名の inherent メソッドへ委譲）
+  - [`node_ops.rs`](../../../src/presentation/itemviews/item_list_view/node_ops.rs) — ノードハンドルの公開 API 本体
+  - [`dnd.rs`](../../../src/presentation/itemviews/item_list_view/dnd.rs) — 内部 D&D（#587）／ [`inline_edit.rs`](../../../src/presentation/itemviews/item_list_view/inline_edit.rs) — その場編集（#1050）
 - **公開インターフェース:** `TreeViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）
-- **駆動側:** [`tree_controller.rs`](../../../src/presentation/windows/window_state/tree_controller.rs) / [`treeview_notify_handler.rs`](../../../src/presentation/windows/treeview_notify_handler.rs) / keyboard ハンドラ
+- **駆動側:** [`tree_controller.rs`](../../../src/presentation/windows/window_state/tree_controller.rs) / [`treeview_notify_handler.rs`](../../../src/presentation/windows/treeview_notify_handler.rs) / [`keyboard/handlers/tree_view.rs`](../../../src/presentation/keyboard/handlers/tree_view.rs) / [`panels/tree_view_panel.rs`](../../../src/presentation/panels/tree_view_panel.rs)（URL 追従）
 
 ---
 
@@ -30,6 +33,7 @@
 | メソッド | 説明 |
 | --- | --- |
 | `set_children(node, children)` | `node` へ遅延取得した子を取り付け、子ハンドル列を返す |
+| `set_children_ordered(node, children)` | `set_children` の固定順版（#656）。**与えた順序のまま**取り付け、以後もこのノードの子を並べ替えない |
 | `append_child(parent, item)` | 展開済み `parent` へ子を 1 件追加しハンドルを返す（既存子は保持） |
 | `remove_child(parent, child)` | 子を取り除く（ツリー差分 REMOVED 用、#549） |
 | `update_child(parent, child, item)` | 子の表示元データを差し替え再ソート（RENAMED 用、#549。展開状態・子は保持） |
@@ -38,6 +42,8 @@
 | `node_parent(node)` | 親ハンドル（ルートは `None`）。所属セクションで決まる性質の判定に使う（#1050） |
 | `is_node_loaded(node)` | 子取得済みか（未ロードのコンテナ展開時に遅延ロードが要る判定） |
 | `reset_node_children(node)` | 「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用） |
+
+`set_children_ordered()` はセクション見出し直下の**固定配置**のためにあります（#656）。ツリーのトップレベルはホーム・セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`。セクション疑似 FS の詳細は [architecture.md](../../architecture.md) を参照）・単独シェルノード（ネットワーク／ごみ箱）で構成され、`main_window_initializer::build_tree_roots` が起動時に見出しの子を展開済みで取り付けます。このうち **ピン留め（config の登録順、#657）・クラウド（SharePoint→OneDrive→Google Drive→Dropbox→Box の固定順、#656）・WSL（列挙側で名前昇順に確定済み、#658）** の 3 セクションが `set_children_ordered()` を使い、名前ソートで並びが崩れないようにします。ドライブセクションは通常どおり `set_children()`（名前ソート）です。
 
 ### 展開・選択・可視
 
@@ -50,6 +56,7 @@
 | `selected_node()` | 現在ユーザー選択されているノードハンドル |
 | `take_pending_expand()` | 展開され子取得待ちのノードを取り出す（`ILVN_EXPAND_NEEDED` 受信時） |
 | `visible_nodes()` | 現在**ビューポート（スクロール範囲）内**にあるノードハンドル列（ロール解決の対象収集）。可視ツリー上にあっても窓の外の行は含まない |
+| `viewport_range()` | 可視な表示順インデックスの半開区間（リスト側と同じ形。ツリーのロール解決は表示順に依存しない `visible_nodes()` を使う） |
 
 ### インラインリネーム（#1050）
 
@@ -67,7 +74,7 @@
 | セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`）・クラウドの疑似ルート | ノード自身が疑似ルート、またはルートノード |
 | ドライブ（`C:\`）・クラウドサービスのルート（`gdrive://root` 等）・WSL ディストリビューション（`\\wsl.localhost\Ubuntu`） | `VirtualPath::parent()` がセクション見出し（#656 / #658） |
 | ピン留め項目 | **ツリー上の親**が `pinned://`（実フォルダーのパスを持つためパスだけでは区別できない） |
-| ごみ箱・ネットワーク（シェル名前空間）／アーカイブ内 | `is_shell()` / `is_in_archive()` |
+| ごみ箱・ネットワーク（シェル名前空間）／アーカイブ内／検索結果 | `is_shell()` / `is_in_archive()` / `is_search()` |
 
 弾いた場合は**空振り**します（`F2` でその場編集が始まらないだけでなく、リネームダイアログも開きません）。同じ判定を `R`（`IDM_EDIT_RENAME`）のダイアログ経路も通るため、入口によって対象が食い違うことはありません。特にピン留め項目は実フォルダーのパスを持つので、ダイアログ側を塞がないとピンの参照先そのものを改名できてしまいます。
 
@@ -78,23 +85,58 @@
 | メソッド | 説明 |
 | --- | --- |
 | `apply_resolved_icon_for_node(node, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引、#898）を反映（ロール解決完了時） |
-| `add_custom_icon(icon)` | カスタムアイコン（クラウドルートの SVG 等）をイメージリストへ追加し iIcon を返す（失敗時 -1） |
-| `apply_theme(theme, font)` | テーマとフォントを適用（ダークモード対応） |
+| `add_custom_icon(icon)` | `HICON` をカスタム用イメージリストへ追加し iIcon を返す（失敗時 -1） |
+| `custom_icon_from_svg(res_id)` | SVG リソースをラスタライズしてカスタムアイコンとして登録し iIcon を返す（#656、失敗時 -1） |
+| `apply_theme(theme, font)` | テーマを適用（ダークモード対応）。`font` はトレイト共通の引数で、tree モードでは使わずフォントは `Theme` から導出する |
 
 解決値はノードハンドルをキーに `TreeItemModel` が保持し、`data()` が仮アイコンへ優先適用します。シェルのオーバーレイ（ショートカットの矢印・ジャンクション等）は詳細表示と同じ経路で描かれます（[listview.md の「非同期アイコン解決」](listview.md) 参照）。カスタム（SVG）アイコンにオーバーレイは付きません。
+
+カスタムアイコンは**システムイメージリストとは別のイメージリスト**に持ち、返す iIcon に `CUSTOM_ICON_BASE` を加算して描画時にどちらのリストか判別します。システムイメージリストを複製すると、複製後にシェルへ登録された新しいファイル種別の索引が範囲外になり、その種別の行が空白描画になるためです（#656 レビュー）。
+
+`custom_icon_from_svg()` はセクション見出し・クラウドサービスのルート・サービスを指すピン留め項目のブランドアイコン（#656 / #657）に使います。同じリソース ID はビュー内でキャッシュし 1 回だけ登録するため、`cloud://` の再表示やツリー再構築でイメージリストが際限なく成長しません。失敗（-1）もキャッシュします。SVG は `presentation/image_loader` でラスタライズします。
+
+### 内部 D&D（#587）
+
+| メソッド | 説明 |
+| --- | --- |
+| `node_at(x, y)` | クライアント座標のツリーノードハンドル（ノードが無ければ `None`）。ドロップ先の解決に使う |
+| `take_pending_drop()` | 確定した `PendingDrop`（宛先ビューの `HWND`・その**宛先ビューの**クライアント座標・修飾キーによる操作種別）を取り出す（`ILVN_DROP` 受信時） |
+
+ドラッグ**元**のビューがドロップ確定時に `ILVN_DROP` を送り、駆動側は通知元のビューから `take_pending_drop()` で確定情報を引き取ります（ツリーが元なら `treeview_notify_handler`、リストが元なら `listview_notify_handler`）。宛先はその中の `target` HWND で決まるため、ツリー→リスト・リスト→ツリーのどちらの向きも同じ経路で扱えます。宛先がツリーだったときに `FileOperationController::resolve_drop_target` が `node_at()` でカーソル下のノードを引き、`item_map` の `VirtualPath` から宛先ディレクトリと宛先 FS を解決します（リストはフォルダー行なら当該フォルダー、ファイル行・余白なら現在ディレクトリ）。
+
+ドラッグ中のビュー端でのオートスクロールとフォルダーの自動展開は #590 でビュー側に閉じています。
 
 `get_handle()` / `set_focus()` / `invalidate()` / `resize()` / `set_visible()` も提供します。
 
 ---
 
-## 4. 非同期展開フロー
+## 4. ビューから駆動側への通知
+
+ツリーはネイティブ TreeView の `TVN_*` / `NM_*` ではなく、`ItemListView` の独自 `WM_NOTIFY` 通知コード `ILVN_*` を親へ送ります（#480 Phase G-3）。`treeview_notify_handler` が受けるのは次の 8 種です。
+
+| 通知 | 受信時の処理 |
+| --- | --- |
+| `ILVN_TREE_SELECTION_CHANGED` | 選択ノードへナビゲート（未ログインのクラウドルートはログイン確認のみ） |
+| `ILVN_EXPAND_NEEDED` | 未ロードノードの子を遅延 populate |
+| `ILVN_TREE_EXPANSION_CHANGED` | ツリー監視の再追従（#537）＋可視ノードのロール解決投入（#1104） |
+| `ILVN_VIEWPORT_CHANGED` | 可視ノードのロール解決投入・範囲外の in-flight キャンセル |
+| `ILVN_GOT_FOCUS` | 最後にフォーカスしたペインをツリーとして記録し、コマンドの可否を再計算 |
+| `ILVN_DROP` | 内部 D&D の確定（#587） |
+| `ILVN_RENAME_COMMIT` | その場編集の確定（#1050） |
+| `ILVN_BACKSPACE` | 選択ノードの親へ移動（#656。`current_path` ではなく選択ノード基準） |
+
+プログラム的な `select_node()` / `expand_node()` / `collapse_node()` では通知を送りません（ナビゲーションのループ防止）。そのぶん、可視集合の変化にどう追随するかは後述の #1104 の表のとおり駆動側の責務です。
+
+---
+
+## 5. 非同期展開フロー
 
 1. ユーザーがコンテナノードを展開 → ビューが展開待ちノードを保持し、`ILVN_EXPAND_NEEDED` を通知。
-2. `treeview_notify_handler` → `tree_controller` が `take_pending_expand()` で対象ノードを取得し、`VirtualPath` を解決して子をバックグラウンドで取得。
-3. 取得完了後、`AppMessage::TreeExpandComplete` を `post_app_message`（`PostMessageW`）で親ウィンドウへ通知。
-4. 受信側が `set_children()` で子を取り付ける。
+2. `treeview_notify_handler` → `tree_controller` が `take_pending_expand()` で対象ノードを取得し、`item_map` から `VirtualPath` を解決して `JobManager` の **Concurrent レーン**へ列挙ジョブを投入（`request_tree_expansion`）。同じノードに先行ジョブが残っていればキャンセルし、`in_flight_expansions` を新しい `JobId` で上書きする。
+3. 取得完了後、`AppMessage::TreeExpandComplete` を `post_app_message`（`WM_APP_DISPATCH` を `PostMessageW`）で親ウィンドウへ通知。
+4. 受信側（`handle_tree_expansion_complete`）が `JobId` を照合して古い completion を捨て、`set_children()` で子を取り付ける。
 
-ノード選択時は `selected_node()`／選択変化通知から `VirtualPath` を解決し、`PaneController::set_path()` でペインのナビゲーションと連動します。
+ノード選択時は `selected_node()`／選択変化通知（`ILVN_TREE_SELECTION_CHANGED`）でノードハンドルを取り、`item_map` から `VirtualPath` を引いて `NavigationController::navigate_to_path()` でペインのナビゲーションと連動します。`item_map` の値を直接使うため、パスと乖離する表示名（`gdrive://{id}` 等）もそのまま保たれます。
 
 ローカルツリーの再帰監視（#537）は「可視ツリー上かつ展開中」のノードを対象に外部変更を検知し、`AppMessage::TreeFsChanged` で該当ノードを再取得します。
 
@@ -114,18 +156,21 @@
 
 ---
 
-## 5. 依存関係
+## 6. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
 | `application/tree_item_model.rs` | ツリーの表示データモデル（アリーナ） |
 | `application/roles_updater.rs` | 可視ノードの非同期ロール（アイコン等）解決 |
+| `application/job_manager.rs` | 遅延展開（Concurrent レーン）・ロール解決ジョブの投入とキャンセル |
 | `presentation/theme` / `presentation/dark_mode` | カラー・DPI・ダークモード |
-| `presentation/icon_helper` | シェルアイコン取得 |
+| `presentation/icon_helper` | シェルアイコン取得・セクション見出しアイコンの単一ソース |
+| `presentation/image_loader` | セクション見出し／クラウドのブランド SVG を `HICON` へラスタライズ（#656） |
 
 ---
 
-## 6. リソース管理
+## 7. リソース管理
 
 - ビューの `HWND` は親ウィンドウの破棄に伴い自動破棄されます。
-- node→`VirtualPath` 対応などの bookkeeping は駆動側（`tree_controller`）が安定ハンドルをキーに保持します。
+- カスタムアイコン用イメージリスト（`custom_icon_from_svg()` / `add_custom_icon()` が使う自前生成分）は破棄時に `ImageList_Destroy` します。システム共有のイメージリストは破棄しません。
+- node→`VirtualPath` 対応などの bookkeeping は駆動側（`tree_controller`）が安定ハンドルをキーに保持します。子を差し替える前に `clear_tree_subtree_state()` で子孫の登録と in-flight ジョブを掃除し、古い「解決済み」フラグが新しいノードへ持ち越されないようにします。

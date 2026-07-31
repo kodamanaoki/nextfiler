@@ -8,6 +8,9 @@
 //! - `ILVN_GOT_FOCUS`（`NM_SETFOCUS` 相当）: 最後にフォーカスしたペインをツリーとして記録。
 //! - `ILVN_VIEWPORT_CHANGED`（スクロール/リサイズ）: 可視ノードのアイコンをロール解決ジョブで投入。
 //! - `ILVN_TREE_EXPANSION_CHANGED`（展開/折りたたみ）: ツリー監視の再追従＋可視ノードの投入。
+//! - `ILVN_DROP`: 内部 D&D（#587）のドロップ確定。転送を投入する。
+//! - `ILVN_RENAME_COMMIT`: その場編集（#1050）の確定。改名ジョブ経路へ流す。
+//! - `ILVN_BACKSPACE`（`LVN_KEYDOWN`(VK_BACK) 相当）: 選択ノードの親へ移動（#656）。
 
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::VirtualPath;

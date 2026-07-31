@@ -329,7 +329,9 @@ pub trait TreeViewOperation {
     /// ノード `node` へ遅延取得した子を取り付け、取り付けた子ハンドル列（表示順）を返す。
     fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize>;
     /// `set_children` の固定順版（#656）。子を**与えた順序のまま**取り付け、以後もこのノードの
-    /// 子を並べ替えない（クラウドセクション配下のサービス固定配置用）。既定は `set_children` に委譲。
+    /// 子を並べ替えない（セクション見出し直下の固定配置用。ピン留めは config の登録順 #657、
+    /// クラウドはサービスの固定順 #656、WSL は列挙側で確定済みの順 #658）。既定は
+    /// `set_children` に委譲。
     fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         self.set_children(node, children)
     }

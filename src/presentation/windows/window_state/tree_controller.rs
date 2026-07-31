@@ -1972,13 +1972,13 @@ impl TreeController {
 /// パス（ルートノードは `None`）で、`vpath.parent()`（パス上の親）とは別物。
 ///
 /// ツリーには実ディレクトリのほかに疑似ノードが混ざる。いずれも改名できない:
-/// - セクション見出し（`pinned://` / `drives://` / `cloud://`）とクラウドの疑似ルート
+/// - セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`）とクラウドの疑似ルート
 ///   （`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://…`）
 /// - ドライブ（`C:\`）とクラウドサービスのルート（`gdrive://root` 等）。いずれもパス上の親が
 ///   セクション見出しになる（`VirtualPath::parent()`、#656）
 /// - ピン留め項目（`pinned://` **直下**）。実フォルダーのパスを持つためパスだけでは実階層の
 ///   ノードと区別できず、ツリー上の親で判別するほかない
-/// - シェル名前空間（ごみ箱・ネットワーク）とアーカイブ内（読み取り専用 FS）
+/// - シェル名前空間（ごみ箱・ネットワーク）・アーカイブ内（読み取り専用 FS）・検索結果
 fn is_renamable_tree_node(vpath: &VirtualPath, tree_parent: Option<&VirtualPath>) -> bool {
     // ルートノードはセクション見出しやホーム等の特殊ノードで、改名の対象にならない。
     let Some(tree_parent) = tree_parent else {
