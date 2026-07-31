@@ -80,6 +80,8 @@ const SS_EDITCONTROL: WINDOW_STYLE = WINDOW_STYLE(0x2000);
 const SS_ICON: WINDOW_STYLE = WINDOW_STYLE(0x0003);
 /// BS_AUTOCHECKBOX
 const BS_AUTOCHECKBOX: WINDOW_STYLE = WINDOW_STYLE(3);
+/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 
 // レイアウト定数（96 DPI 基準）
 /// このダイアログの幅。共通の `DIALOG_WIDTH`（400）ではボタンが 4 つ並ばない。
@@ -221,6 +223,19 @@ fn button_ids(multi: bool) -> Vec<i32> {
     } else {
         // 単一項目では「スキップ」と「キャンセル」の結果が変わらないため出さない（従来同様）。
         vec![const_id::ID_OK, ID_KEEP_BOTH, const_id::ID_CANCEL]
+    }
+}
+
+/// ボタンのラベル。
+///
+/// `ID_OK` に共通の「OK」を使わないのが要点で、3〜4 択のダイアログでは押した結果が伝わらない。
+fn button_label(id: i32) -> String {
+    use crate::presentation::constants::id as const_id;
+    match id {
+        const_id::ID_OK => crate::fl!("confirmation-overwrite-overwrite"),
+        ID_SKIP => crate::fl!("confirmation-overwrite-skip"),
+        ID_KEEP_BOTH => crate::fl!("confirmation-overwrite-keep-both"),
+        _ => crate::fl!("common-cancel"),
     }
 }
 
@@ -461,26 +476,19 @@ impl DialogState {
         let btn_w = scale(BUTTON_WIDTH);
         let btn_h = scale(BUTTON_HEIGHT);
 
-        // OK / Cancel は共通ヘルパーが作る（既定ボタン・アクセラレータの扱いを揃えるため）。
-        let ok_x = x_positions[0];
-        let cancel_x = *x_positions.last().expect("ボタンは 3 つ以上ある");
-        DialogHelper::create_ok_cancel_buttons(
-            window, ok_x, button_y, cancel_x, button_y, h_font, dpi,
-        )?;
-
+        // ボタンは全部ここで作る。共通の `create_ok_cancel_buttons` は使わない——選択肢が
+        // 3〜4 つあるダイアログで既定ラベルの「OK」は何が起きるか伝えない（実機で確認）。
         for (i, id) in ids.iter().enumerate() {
-            if *id == const_id::ID_OK || *id == const_id::ID_CANCEL {
-                continue;
-            }
-            let label = if *id == ID_SKIP {
-                crate::fl!("confirmation-overwrite-skip")
+            // 既定ボタン（Enter で発火）は上書き。
+            let style = if *id == const_id::ID_OK {
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON
             } else {
-                crate::fl!("confirmation-overwrite-keep-both")
+                WS_CHILD | WS_VISIBLE
             };
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
-                .text(&label)
-                .style(WS_CHILD | WS_VISIBLE)
+                .text(&button_label(*id))
+                .style(style)
                 .rect_raw(x_positions[i], button_y, btn_w, btn_h)
                 .id(*id)
                 .build()?;
@@ -951,6 +959,19 @@ mod tests {
         // 「両方残す」は単一項目でも意味があるので常に出す（#801）。
         assert!(button_ids(false).contains(&ID_KEEP_BOTH));
         assert!(button_ids(true).contains(&ID_KEEP_BOTH));
+    }
+
+    #[test]
+    fn the_primary_button_says_what_it_does() {
+        // 実機で確認した指摘: 3〜4 択のダイアログで既定ラベルの「OK」だと、押した結果が
+        // 伝わらない。主ボタンは「上書き」であること。
+        let primary = button_label(crate::presentation::constants::id::ID_OK);
+        assert_ne!(primary, crate::fl!("common-ok"));
+        assert_eq!(primary, crate::fl!("confirmation-overwrite-overwrite"));
+        // 並べる全ボタンにラベルがあること（取りこぼすと無地のボタンが出る）。
+        for id in button_ids(true) {
+            assert!(!button_label(id).is_empty(), "id={id} のラベルが空");
+        }
     }
 
     #[test]

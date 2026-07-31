@@ -351,6 +351,7 @@ confirmation-overwrite-marker-newer = newer
 confirmation-overwrite-marker-larger = larger
 confirmation-overwrite-marked = {$text} ({$marker})
 confirmation-overwrite-apply-to-all = Apply to all remaining files
+confirmation-overwrite-overwrite = &Overwrite
 confirmation-overwrite-skip = &Skip
 confirmation-overwrite-keep-both = Keep &both
 label-overwrite-button = Overwrite button

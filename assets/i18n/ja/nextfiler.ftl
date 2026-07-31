@@ -351,6 +351,7 @@ confirmation-overwrite-marker-newer = 新しい
 confirmation-overwrite-marker-larger = 大きい
 confirmation-overwrite-marked = {$text}（{$marker}）
 confirmation-overwrite-apply-to-all = 以降の同名ファイルにも適用する
+confirmation-overwrite-overwrite = 上書き(&O)
 confirmation-overwrite-skip = スキップ(&S)
 confirmation-overwrite-keep-both = 両方残す(&B)
 label-overwrite-button = 上書きボタン
