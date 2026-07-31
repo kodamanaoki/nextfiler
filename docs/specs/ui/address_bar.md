@@ -9,8 +9,8 @@
 | `Breadcrumb`（既定, #676） | 隠れる | — | — |
 | `Edit`（パス編集） | 可視 | パンくずの空白部クリック / `4` | パスとしてナビゲート |
 | `Filter`（即時フィルタ, #642） | 可視 | `/` | 打鍵ごとに適用（Enter でリストへ） |
-| `Command`（コマンドパレット, #42） | 可視 | `:` | 選択候補の `WM_COMMAND` を送出 |
-| `Search`（検索, #649） | 可視 | `S` | `search://{現在フォルダー}?q={入力語}` へナビゲート（#482） |
+| `Command`（コマンドパレット, #42） | 可視 | `:` | 選択候補（未選択なら先頭）の `WM_COMMAND` を送出 |
+| `Search`（検索, #649） | 可視 | `S` | 入力語を `SearchQuery::parse_omnibar_text` で解釈し `VirtualPath::Search` へナビゲート（#482） |
 | `Mark`（パターン一括マーク, #860） | 可視 | `G` | 該当行をまとめてマーク |
 
 どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決め、モード遷移は `OmnibarController::set_mode` の 1 箇所を通ります。モードごとの調停ロジックは [`omnibar_controller.rs`](../../../src/presentation/windows/window_state/omnibar_controller.rs) 側の責務で、本コンポーネントは「COMBOBOX を操作する手段」だけを提供します。
@@ -19,7 +19,9 @@
 - **実装ファイル:** [`src/presentation/components/address_bar.rs`](../../../src/presentation/components/address_bar.rs)
 - **公開インターフェース:** `AddressBarOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）
 
-`CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンは `Edit` モードではパス履歴＋登録フォルダー、`Command` モードではコマンド候補と、モードによって中身が入れ替わります。
+`CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンの中身は普段はパス履歴＋登録フォルダーで、`Command` モードの間だけコマンド候補へ差し替わり、モードを抜けるときに `rebuild_history_items()` で作り直されます。
+
+検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `content:` / `empty:` のトークン（#650）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
 
 ---
 
@@ -43,7 +45,7 @@ pub struct AddressBar {
 
 いずれも `AddressBarOperation`（`components/specs.rs`）のメソッドです。`UIComponents` は本トレイトの trait object として保持するため、UI 層からの呼び出しはすべてここを通ります。
 
-Omnibar 化で後から追加されたメソッドには**トレイト側に no-op（`get_cur_sel` は `None`）の既定実装**があります。テスト用の `MockAddressBar` は既定実装のままで足りるため、モックを増改築せずにモードを追加できます。
+Omnibar 化で後から追加されたメソッドには**トレイト側に既定実装**があります（多くは no-op、`get_cur_sel` は `None` を返し、`add_history_display` は `add_history` へ委譲）。テスト用の `MockAddressBar` は既定実装のままで足りるため、モックを増改築せずにモードを追加できます。
 
 ### 3.1 パス表示・入力
 
