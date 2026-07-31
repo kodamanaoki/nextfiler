@@ -430,6 +430,12 @@ impl CloudProvider for GoogleDriveProvider {
 
     // ─── ポリシー hook（フラット id 系）───────────────────────────────────
 
+    /// 同一判定は id で行う。`gdrive://{id}` と裸 id（ナビゲーション経由）が混在するため、
+    /// パスの文字列比較では同じ項目を取り逃す（#1153）。
+    fn is_same_item(&self, a: &Path, b: &Path) -> bool {
+        extract_file_id(a) == extract_file_id(b)
+    }
+
     fn item_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
         // フラット id のため実名は引き回した `names[index]` を使う（無ければ id, #467）。
         display_name_at(names, index, &extract_file_id(path))

@@ -776,6 +776,50 @@ fn move_items_keep_both_sends_the_resolved_name() {
     mv.assert();
 }
 
+/// **同じフォルダーへの転送でコピー元を消さない**（#1153）。
+///
+/// フラット id 系は `src.parent()` を導けないため UI 側の no-op ガード
+/// （`domain::drop_target::is_redundant_transfer`）が素通りする。宛先に見つかる同名項目は
+/// コピー元自身なので、上書きを選ばれても既存削除に進んではいけない（進むとコピー元が消え、
+/// 続く copy も消えた id を相手に失敗する）。
+#[test]
+fn copy_items_into_same_folder_never_deletes_the_source() {
+    let mut server = Server::new();
+    // 宛先フォルダー `0` の一覧に、コピー元自身（id 10）が居る＝同じフォルダーへの転送。
+    let _listing = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":1,"offset":0,"limit":1000,"entries":[
+                {"type":"file","id":"10","name":"a.txt","size":9}
+            ]}"#,
+        )
+        .create();
+    let delete = server.mock("DELETE", "/files/10").expect(0).create();
+    let copy = server.mock("POST", "/files/10/copy").expect(0).create();
+
+    let fs = create_test_fs(&server.url());
+    // 「上書き」を選ぶ delegate でも消してはいけない。
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("same-folder copy should be a silent no-op");
+
+    delete.assert();
+    copy.assert();
+    assert!(!conflict.overwrote());
+}
+
 /// 衝突が無ければ従来どおり 1 リクエストで、削除も別名も挟まない。
 #[test]
 fn copy_items_without_conflict_sends_plain_copy() {

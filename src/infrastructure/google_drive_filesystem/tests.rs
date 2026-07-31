@@ -891,3 +891,48 @@ fn copy_items_without_conflict_sends_plain_copy() {
     copy.assert();
     assert!(!conflict.overwrote());
 }
+
+/// **同じフォルダーへの移動でコピー元を消さない**（#1153）。
+///
+/// フラット id 系は `src.parent()` を導けないため UI 側の no-op ガードが素通りする。宛先に
+/// 見つかる同名項目は移動元自身なので、上書きを選ばれても削除に進んではいけない。Google Drive の
+/// 削除は trash を経由しない（`deletes_permanently`）ため、進むと取り返しがつかない。
+#[test]
+fn move_items_into_same_folder_never_deletes_the_source() {
+    let mut server = Server::new();
+    // name フィルタ検索が移動元自身（id 10）を返す＝同じフォルダーへの移動。
+    let _probe = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"10","name":"a.txt","mimeType":"text/plain","size":"9"}]}"#)
+        .create();
+    let delete = server.mock("DELETE", "/files/10").expect(0).create();
+    let patch = server
+        .mock("PATCH", Matcher::Regex(r"^/files/10".to_string()))
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    // 「上書き」を選ぶ delegate でも消してはいけない。
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["a.txt".to_string()];
+    fs.move_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("same-folder move should be a silent no-op");
+
+    delete.assert();
+    patch.assert();
+    assert!(!conflict.overwrote());
+}

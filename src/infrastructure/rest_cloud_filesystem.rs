@@ -170,6 +170,16 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         name: &'a str,
     ) -> impl Future<Output = Result<Option<FileItem>, AppError>> + Send + 'a;
 
+    /// `a` と `b` が同じ項目を指すか（既定はパスの一致）。
+    ///
+    /// 「同じフォルダーへの転送」で、宛先に見つかった同名項目が**転送元自身**でないかを
+    /// 確かめるために使う（#1153）。取り違えると上書きの「既存を消してから転送」で
+    /// コピー元を消してしまう。フラット id 系はスキーム付き（`box://{id}`）と裸 id が
+    /// 混在しうるので override すること。
+    fn is_same_item(&self, a: &Path, b: &Path) -> bool {
+        a == b
+    }
+
     /// 修正時刻を更新する（未対応の provider は `Ok(())` を返す）。
     fn update_modified_time<'a>(
         &'a self,
@@ -467,6 +477,17 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         let Some(existing) = self.provider.find_existing(http, dest, name).await? else {
             return Ok(TransferPlan::Send(None));
         };
+        // 見つかった「既存」が転送元自身なら、それは同じフォルダーへの転送＝何も起きない
+        // 組み合わせなので飛ばす。ここで尋ねて上書きに進むと、下の「既存を消してから転送」が
+        // **コピー元を消す**ことになり、続く copy/move も消えた id を相手に失敗する
+        // （Google Drive の削除は trash を経由しないので取り返しがつかない）。
+        //
+        // UI 側の no-op ガード（`domain::drop_target::is_redundant_transfer`）は
+        // `src.parent()` と宛先を比べるため、パスから親を導けないフラット id 系
+        // （Box / Google Drive）では素通りする。つまりここが最後の砦になる。
+        if self.provider.is_same_item(src, &existing.path) {
+            return Ok(TransferPlan::Skip);
+        }
         let info = self
             .conflict_info_for(http, conflict, src, name, &existing)
             .await;
