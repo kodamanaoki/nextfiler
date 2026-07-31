@@ -1060,6 +1060,7 @@ fn copy_items_skips_comparison_metadata_when_not_asking() {
 #[test]
 fn copy_items_decodes_destination_name() {
     let mut server = Server::new();
+    let probe = no_conflict_probe(&mut server, "/Dest/My File.txt");
     let m = server
         .mock("POST", "/files/copy_v2")
         // 空白は境界のパスでは "%20"。宛先も実名（"My File.txt"）でなければならない。
@@ -1087,11 +1088,13 @@ fn copy_items_decodes_destination_name() {
     )
     .expect("copy should succeed");
     m.assert();
+    probe.assert();
 }
 
 #[test]
 fn copy_items_decodes_non_ascii_destination_name() {
     let mut server = Server::new();
+    let probe = no_conflict_probe(&mut server, "/Dest/日本語.txt");
     let m = server
         .mock("POST", "/files/copy_v2")
         .match_body(Matcher::PartialJson(serde_json::json!({
@@ -1118,11 +1121,13 @@ fn copy_items_decodes_non_ascii_destination_name() {
     )
     .expect("copy should succeed");
     m.assert();
+    probe.assert();
 }
 
 #[test]
 fn move_items_decodes_destination_name() {
     let mut server = Server::new();
+    let probe = no_conflict_probe(&mut server, "/Dest/My File.txt");
     let m = server
         .mock("POST", "/files/move_v2")
         .match_body(Matcher::PartialJson(serde_json::json!({
@@ -1149,11 +1154,13 @@ fn move_items_decodes_destination_name() {
     )
     .expect("move should succeed");
     m.assert();
+    probe.assert();
 }
 
 #[test]
 fn move_items_decodes_non_ascii_destination_name() {
     let mut server = Server::new();
+    let probe = no_conflict_probe(&mut server, "/Dest/日本語.txt");
     let m = server
         .mock("POST", "/files/move_v2")
         .match_body(Matcher::PartialJson(serde_json::json!({
@@ -1180,6 +1187,7 @@ fn move_items_decodes_non_ascii_destination_name() {
     )
     .expect("move should succeed");
     m.assert();
+    probe.assert();
 }
 
 /// 別名（`new_name`）が渡る経路は**デコードを挟まずそのまま使う**（#1161）。
