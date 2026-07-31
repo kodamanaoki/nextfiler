@@ -28,9 +28,10 @@ impl KeyboardHandler {
     ) -> Option<LRESULT> {
         match vkey {
             v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
-            // Ctrl 非押下時のみ親移動。アドレスバーの Ctrl+Backspace（単語削除）は
+            // Ctrl 非押下時のみ親移動。アドレスバーの Ctrl+Backspace（単語削除を意図）は
             // 同期 KeyEvent(VK_BACK) としてここへ転送されるため、それを親移動に
-            // 誤解釈しないよう ctrl を除外する。
+            // 誤解釈しないよう ctrl を除外する。転送先の処理は無く（束縛テーブルにも無い）、
+            // 単語削除は現状動作しない。#1139。
             v if v == VK_BACK.0 && !ctrl_pressed => Self::handle_back_key(state, window),
             v if v == VK_TAB.0 => Self::handle_tab_key(state, window),
             v if v == VK_ESCAPE.0 => Self::handle_escape_key(state, window),

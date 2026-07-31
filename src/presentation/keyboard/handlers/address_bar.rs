@@ -447,7 +447,9 @@ mod tests {
         assert_eq!(f.text(), "C:\\reg1");
     }
 
-    /// `Ctrl+Backspace`（アドレスバーの単語削除）もモードをリセットして転送する。
+    /// `Ctrl+Backspace`（アドレスバーの単語削除を意図）もモードをリセットして転送する。
+    /// ただし転送先に処理が無く単語削除は動作しない（#1139）。ここで固定しているのは
+    /// 「転送する」という現状の結線であって、単語削除が効くことではない。
     #[test]
     fn ctrl_backspace_forwards() {
         let f = Fixture::new(&["C:\\newer"], &[], "C:\\current");
