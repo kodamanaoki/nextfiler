@@ -1049,6 +1049,173 @@ fn copy_items_skips_comparison_metadata_when_not_asking() {
     copy.assert();
 }
 
+// ─── 宛先名の URL デコード（#1161）──────────────────────────────────────────
+//
+// FS 境界の Dropbox パスは各セグメントが `path_display_to_url` でエンコード済み
+// （`My File.txt` → `My%20File.txt`）だが、`copy_v2` / `move_v2` の `from_path` / `to_path` は
+// デコード済みの API パスで送る契約。`src.file_name()` をそのまま繋ぐと `to_path` だけが
+// エンコードされたままになり、宛先に `My%20File.txt` という名前のファイルが作られる。
+// 進捗表示名で同じ罠を踏んだ #765 と同型。
+
+#[test]
+fn copy_items_decodes_destination_name() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/copy_v2")
+        // 空白は境界のパスでは "%20"。宛先も実名（"My File.txt"）でなければならない。
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/My File.txt",
+            "to_path": "/Dest/My File.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"My File.txt","path_display":"/Dest/My File.txt"}}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    fs.copy_items(
+        &[home_url("Src/My%20File.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+    m.assert();
+}
+
+#[test]
+fn copy_items_decodes_non_ascii_destination_name() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/copy_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/日本語.txt",
+            "to_path": "/Dest/日本語.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"日本語.txt","path_display":"/Dest/日本語.txt"}}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    fs.copy_items(
+        &[home_url("Src/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+    m.assert();
+}
+
+#[test]
+fn move_items_decodes_destination_name() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/move_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/My File.txt",
+            "to_path": "/Dest/My File.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"My File.txt","path_display":"/Dest/My File.txt"}}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    fs.move_items(
+        &[home_url("Src/My%20File.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("move should succeed");
+    m.assert();
+}
+
+#[test]
+fn move_items_decodes_non_ascii_destination_name() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/move_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/日本語.txt",
+            "to_path": "/Dest/日本語.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"日本語.txt","path_display":"/Dest/日本語.txt"}}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    fs.move_items(
+        &[home_url("Src/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("move should succeed");
+    m.assert();
+}
+
+/// 別名（`new_name`）が渡る経路は**デコードを挟まずそのまま使う**（#1161）。
+///
+/// `duplicate_item` / 「両方残す」で渡る別名は既に実名なので、ここで一緒にデコードすると
+/// `%` を含む正当なファイル名が壊れる。別名側には**デコードすると別物になる** `%20` を、
+/// 元パス側には `%25`（＝実名の `%`）を置き、「宛先は素通し・元パスはデコード」の
+/// 両方が同時に成り立つことを見る。
+#[test]
+fn duplicate_item_uses_supplied_name_verbatim() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/copy_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            // 元パスの "%25" は実名の "%" へ戻る。
+            "from_path": "/Work/100%.txt",
+            // 別名の "%20" は空白へ戻さない（"Q1%20FY24.txt" という名前のファイルは作れる）。
+            "to_path": "/Work/Q1%20FY24.txt",
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"metadata":{".tag":"file","name":"Q1%20FY24.txt","path_display":"/Work/Q1%20FY24.txt"}}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    fs.duplicate_item(
+        &home_url("Work/100%25.txt"),
+        &home_url("Ignored"),
+        "Q1%20FY24.txt",
+        None,
+    )
+    .expect("duplicate should succeed");
+    m.assert();
+}
+
 #[test]
 fn duplicate_item_copies_into_src_parent() {
     let mut server = Server::new();

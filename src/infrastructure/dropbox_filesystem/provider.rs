@@ -28,6 +28,29 @@ pub(crate) async fn check_dropbox_response(
     .await
 }
 
+/// コピー / 移動先の末尾に置く名前を決める（#1161）。
+///
+/// `new_name`（別名）があればそのまま使う——複製名・「両方残す」の名前・上書きの一時名
+/// （#801 / #1153）はいずれも呼び出し元が組み立てた**実名**なので、デコードを挟んではならない。
+/// 無ければ `from_api`——[`url_to_api_path`] を通した**デコード済みの API パス**——の末尾を使う。
+///
+/// FS 境界の Dropbox パスは各セグメントが [`path_display_to_url`] でパーセントエンコード
+/// されている（`My File.txt` → `My%20File.txt`）のに対し、`copy_v2` / `move_v2` の
+/// `from_path` / `to_path` はデコード済みの API パスで送る契約。ここで `src.file_name()` を
+/// そのまま繋ぐと `to_path` だけがエンコードされたままになり、**宛先に `My%20File.txt` という
+/// 名前のファイルが作られる**（進捗表示名で同じ罠を踏んだ #765 と同型）。
+///
+/// `fallback` は名前を取り出せないとき（ルートそのものを渡された場合など）の保険。
+fn dest_file_name<'a>(from_api: &'a str, new_name: Option<&'a str>, fallback: &'a str) -> &'a str {
+    new_name.unwrap_or_else(|| {
+        from_api
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(fallback)
+    })
+}
+
 impl CloudProvider for DropboxProvider {
     fn create() -> Self {
         Self {
@@ -259,8 +282,7 @@ impl CloudProvider for DropboxProvider {
     ) -> Result<(), AppError> {
         let from_api = url_to_api_path(&src.to_string_lossy());
         let dest_api = url_to_api_path(&dest_parent.to_string_lossy());
-        let file_name =
-            new_name.unwrap_or_else(|| src.file_name().and_then(|n| n.to_str()).unwrap_or("copy"));
+        let file_name = dest_file_name(&from_api, new_name, "copy");
         let to_api = if dest_api.is_empty() {
             format!("/{}", file_name)
         } else {
@@ -293,9 +315,7 @@ impl CloudProvider for DropboxProvider {
     ) -> Result<(), AppError> {
         let from_api = url_to_api_path(&src.to_string_lossy());
         let dest_api = url_to_api_path(&dest_parent.to_string_lossy());
-        // `to_path` は API パス（デコード済み）なので、別名（#801）はそのまま繋げばよい。
-        let file_name =
-            new_name.unwrap_or_else(|| src.file_name().and_then(|n| n.to_str()).unwrap_or("file"));
+        let file_name = dest_file_name(&from_api, new_name, "file");
         let to_api = if dest_api.is_empty() {
             format!("/{}", file_name)
         } else {
