@@ -12,6 +12,10 @@ pub enum OverwriteChoice {
     OverwriteAll,
     Skip,
     SkipAll,
+    /// 既存を残したまま、別名を付けてコピー/移動する（#801）。
+    KeepBoth,
+    /// 同上を以降の競合すべてに適用する。
+    KeepBothAll,
     Cancel,
 }
 
@@ -20,7 +24,72 @@ pub enum OverwriteChoice {
 pub enum ConflictResolution {
     Overwrite,
     Skip,
+    /// 既存を残し、別名で書く。**新しい名前を決めるのは呼び出し側**——一意名の規則は
+    /// `application::unique_name` が持ち、既存判定の手段（`exists` / `resolve_existing` /
+    /// サーバーの `Overwrite: F`）は FS ごとに違うため、ここでは名前を運ばない。
+    KeepBoth,
     Cancel,
+}
+
+/// 競合した項目の片側（コピー元またはコピー先）の比較材料（#801）。
+///
+/// どのフィールドも `Option` なのは、FS によって取れない値があるため（クラウドのフォルダー
+/// サイズ、アーカイブ内の更新日時など）。取得できなかったフィールドは `None` のまま渡し、
+/// ダイアログ側がその行を省く。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConflictSide {
+    pub size: Option<u64>,
+    pub modified: Option<std::time::SystemTime>,
+    pub is_dir: bool,
+}
+
+impl ConflictSide {
+    /// 取得済みの項目から比較材料を取り出す。
+    ///
+    /// 競合を検出する経路はどれも `FileItem` を手にしているので、抜き出し方はここに 1 本だけ
+    /// 置く（層をまたいで同じ変換を書くと、片方だけ直したときに表示が食い違う）。
+    pub fn of(item: &crate::domain::file_system::FileItem) -> Self {
+        Self {
+            // ディレクトリの `size` は FS によって 0 だったり未定義だったりで比較に使えない。
+            size: (!item.is_dir()).then_some(item.size),
+            modified: item.last_modified,
+            is_dir: item.is_dir(),
+        }
+    }
+}
+
+/// 1 件の上書き競合について、ユーザーが判断するための材料一式（#801）。
+///
+/// 名前だけしか分からない経路（メタデータ取得に追加の往復が要るのに、その往復を張れない
+/// FS）は [`ConflictInfo::named`] で作る。両側とも `ConflictSide::default()` になり、
+/// ダイアログは従来どおり名前だけを見せる。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictInfo {
+    /// 競合したファイル名（コピー元・コピー先で同一）。
+    pub name: String,
+    /// これから書き込もうとしている側。
+    pub source: ConflictSide,
+    /// 既に宛先にある側。
+    pub dest: ConflictSide,
+}
+
+impl ConflictInfo {
+    /// 名前だけが分かっている競合。
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    /// 両側のメタデータまで揃っている競合。
+    pub fn new(name: impl Into<String>, source: ConflictSide, dest: ConflictSide) -> Self {
+        Self {
+            name: name.into(),
+            source,
+            dest,
+        }
+    }
 }
 
 /// ジョブ（ワーカースレッド）が UI へ委譲する操作の抽象。
@@ -28,14 +97,14 @@ pub trait JobUiDelegate: Send + Sync {
     /// コピー/移動先に同名ファイルが存在するときの上書き選択を尋ねる。
     ///
     /// `multiple` が `true`（複数ファイル操作中）なら「以降に適用」付きで尋ねる。
-    fn ask_overwrite(&self, file_name: &str, multiple: bool) -> OverwriteChoice;
+    fn ask_overwrite(&self, conflict: &ConflictInfo, multiple: bool) -> OverwriteChoice;
 }
 
 /// 何も尋ねず常に上書きする委譲先。テスト・ヘッドレス（HWND 不在）時に使う。
 pub struct NoopJobUiDelegate;
 
 impl JobUiDelegate for NoopJobUiDelegate {
-    fn ask_overwrite(&self, _file_name: &str, _multiple: bool) -> OverwriteChoice {
+    fn ask_overwrite(&self, _conflict: &ConflictInfo, _multiple: bool) -> OverwriteChoice {
         OverwriteChoice::Overwrite
     }
 }
@@ -50,8 +119,11 @@ pub struct ConflictResolver<'a> {
     multiple: bool,
     overwrite_all: bool,
     skip_all: bool,
+    /// 「以降も両方残す」（#801）。
+    keep_both_all: bool,
     /// 1 度でも上書き（`Overwrite`）を解決したか。Undo 基盤（#560）が可逆性判定に使う
     /// （上書きが起きたコピー/移動は逆操作で既存を失うため Undo 対象にしない）。
+    /// **`KeepBoth` では立てない**——既存を残すので逆操作で失うものが無い。
     overwrote: bool,
     /// 上書きの可否が**この操作を始める前に**ユーザーへ提示され、承認されているか（#940）。
     preapproved: bool,
@@ -65,6 +137,7 @@ impl<'a> ConflictResolver<'a> {
             multiple,
             overwrite_all: false,
             skip_all: false,
+            keep_both_all: false,
             overwrote: false,
             preapproved: false,
         }
@@ -85,6 +158,7 @@ impl<'a> ConflictResolver<'a> {
             // delegate へ尋ねる経路も塞いでおく（クラウド FS はこちらを通る）。
             overwrite_all: true,
             skip_all: false,
+            keep_both_all: false,
             overwrote: false,
             preapproved: true,
         }
@@ -101,25 +175,39 @@ impl<'a> ConflictResolver<'a> {
         self.overwrote
     }
 
+    /// 次の [`resolve`](Self::resolve) が delegate へ尋ねるか。
+    ///
+    /// 「すべて〜」が確定した後は尋ねないので、呼び出し側は
+    /// [`ConflictInfo`] の**収集そのものを省ける**。収集は FS によっては往復
+    /// （`get_item` / 子の列挙 / PROPFIND）になるため、尋ねないと分かっている項目のぶんまで
+    /// 払うと、多数選択の一括コピーでそのまま無駄な往復の山になる。省くときは
+    /// [`ConflictInfo::named`] を渡せばよい（結果は名前を見ずに決まる）。
+    pub fn will_ask(&self) -> bool {
+        !(self.skip_all || self.keep_both_all || self.overwrite_all)
+    }
+
     /// 1 ファイル分の競合を解決する。
     ///
     /// 「すべて〜」が選択済みなら delegate には尋ねず、保持した状態から即座に解決する。
-    pub fn resolve(&mut self, file_name: &str) -> ConflictResolution {
-        let resolution = self.resolve_inner(file_name);
+    pub fn resolve(&mut self, conflict: &ConflictInfo) -> ConflictResolution {
+        let resolution = self.resolve_inner(conflict);
         if resolution == ConflictResolution::Overwrite {
             self.overwrote = true;
         }
         resolution
     }
 
-    fn resolve_inner(&mut self, file_name: &str) -> ConflictResolution {
+    fn resolve_inner(&mut self, conflict: &ConflictInfo) -> ConflictResolution {
         if self.skip_all {
             return ConflictResolution::Skip;
+        }
+        if self.keep_both_all {
+            return ConflictResolution::KeepBoth;
         }
         if self.overwrite_all {
             return ConflictResolution::Overwrite;
         }
-        match self.delegate.ask_overwrite(file_name, self.multiple) {
+        match self.delegate.ask_overwrite(conflict, self.multiple) {
             OverwriteChoice::Overwrite => ConflictResolution::Overwrite,
             OverwriteChoice::OverwriteAll => {
                 self.overwrite_all = true;
@@ -129,6 +217,11 @@ impl<'a> ConflictResolver<'a> {
             OverwriteChoice::SkipAll => {
                 self.skip_all = true;
                 ConflictResolution::Skip
+            }
+            OverwriteChoice::KeepBoth => ConflictResolution::KeepBoth,
+            OverwriteChoice::KeepBothAll => {
+                self.keep_both_all = true;
+                ConflictResolution::KeepBoth
             }
             OverwriteChoice::Cancel => ConflictResolution::Cancel,
         }
@@ -147,10 +240,15 @@ mod tests {
     }
 
     impl JobUiDelegate for CountingDelegate {
-        fn ask_overwrite(&self, _file_name: &str, _multiple: bool) -> OverwriteChoice {
+        fn ask_overwrite(&self, _conflict: &ConflictInfo, _multiple: bool) -> OverwriteChoice {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.choice
         }
+    }
+
+    /// テストの見通しのため、名前だけの競合を短く書くヘルパー。
+    fn info(name: &str) -> ConflictInfo {
+        ConflictInfo::named(name)
     }
 
     fn delegate(choice: OverwriteChoice) -> CountingDelegate {
@@ -164,8 +262,8 @@ mod tests {
     fn overwrite_all_skips_further_prompts() {
         let d = delegate(OverwriteChoice::OverwriteAll);
         let mut r = ConflictResolver::new(&d, true);
-        assert_eq!(r.resolve("a"), ConflictResolution::Overwrite);
-        assert_eq!(r.resolve("b"), ConflictResolution::Overwrite);
+        assert_eq!(r.resolve(&info("a")), ConflictResolution::Overwrite);
+        assert_eq!(r.resolve(&info("b")), ConflictResolution::Overwrite);
         assert_eq!(
             d.calls.load(Ordering::Relaxed),
             1,
@@ -177,8 +275,8 @@ mod tests {
     fn skip_all_skips_further_prompts() {
         let d = delegate(OverwriteChoice::SkipAll);
         let mut r = ConflictResolver::new(&d, true);
-        assert_eq!(r.resolve("a"), ConflictResolution::Skip);
-        assert_eq!(r.resolve("b"), ConflictResolution::Skip);
+        assert_eq!(r.resolve(&info("a")), ConflictResolution::Skip);
+        assert_eq!(r.resolve(&info("b")), ConflictResolution::Skip);
         assert_eq!(
             d.calls.load(Ordering::Relaxed),
             1,
@@ -190,8 +288,8 @@ mod tests {
     fn single_choices_prompt_each_time() {
         let d = delegate(OverwriteChoice::Overwrite);
         let mut r = ConflictResolver::new(&d, false);
-        assert_eq!(r.resolve("a"), ConflictResolution::Overwrite);
-        assert_eq!(r.resolve("b"), ConflictResolution::Overwrite);
+        assert_eq!(r.resolve(&info("a")), ConflictResolution::Overwrite);
+        assert_eq!(r.resolve(&info("b")), ConflictResolution::Overwrite);
         assert_eq!(
             d.calls.load(Ordering::Relaxed),
             2,
@@ -203,7 +301,7 @@ mod tests {
     fn cancel_is_propagated() {
         let d = delegate(OverwriteChoice::Cancel);
         let mut r = ConflictResolver::new(&d, false);
-        assert_eq!(r.resolve("a"), ConflictResolution::Cancel);
+        assert_eq!(r.resolve(&info("a")), ConflictResolution::Cancel);
     }
 
     #[test]
@@ -212,7 +310,7 @@ mod tests {
         let d = delegate(OverwriteChoice::Overwrite);
         let mut r = ConflictResolver::new(&d, false);
         assert!(!r.overwrote());
-        r.resolve("a");
+        r.resolve(&info("a"));
         assert!(r.overwrote());
     }
 
@@ -220,9 +318,94 @@ mod tests {
     fn overwrote_false_when_only_skip() {
         let d = delegate(OverwriteChoice::SkipAll);
         let mut r = ConflictResolver::new(&d, true);
-        r.resolve("a");
-        r.resolve("b");
+        r.resolve(&info("a"));
+        r.resolve(&info("b"));
         assert!(!r.overwrote(), "Skip のみなら上書きは発生していない");
+    }
+
+    #[test]
+    fn keep_both_all_skips_further_prompts() {
+        // 「以降に適用」は上書き/スキップと同じく KeepBoth にも効く（#801 受け入れ条件）。
+        let d = delegate(OverwriteChoice::KeepBothAll);
+        let mut r = ConflictResolver::new(&d, true);
+        assert_eq!(r.resolve(&info("a")), ConflictResolution::KeepBoth);
+        assert_eq!(r.resolve(&info("b")), ConflictResolution::KeepBoth);
+        assert_eq!(
+            d.calls.load(Ordering::Relaxed),
+            1,
+            "KeepBothAll 後は再度尋ねない"
+        );
+    }
+
+    #[test]
+    fn keep_both_prompts_each_time() {
+        let d = delegate(OverwriteChoice::KeepBoth);
+        let mut r = ConflictResolver::new(&d, true);
+        assert_eq!(r.resolve(&info("a")), ConflictResolution::KeepBoth);
+        assert_eq!(r.resolve(&info("b")), ConflictResolution::KeepBoth);
+        assert_eq!(
+            d.calls.load(Ordering::Relaxed),
+            2,
+            "単発の KeepBoth は毎回尋ねる"
+        );
+    }
+
+    #[test]
+    fn keep_both_never_marks_an_overwrite() {
+        // 既存を残して別名で書くので、逆操作で失うものが無い。ここを立ててしまうと
+        // Undo 対象から外れる（#560）。
+        let d = delegate(OverwriteChoice::KeepBothAll);
+        let mut r = ConflictResolver::new(&d, true);
+        r.resolve(&info("a"));
+        r.resolve(&info("b"));
+        assert!(!r.overwrote());
+    }
+
+    #[test]
+    fn will_ask_turns_off_once_an_all_choice_is_locked_in() {
+        // 「すべて〜」が確定したら尋ねない＝比較材料を集める必要も無い。ここが常に true を
+        // 返すと、100 件の一括コピーで 100 件ぶんの往復を無駄に払う。
+        for all in [
+            OverwriteChoice::OverwriteAll,
+            OverwriteChoice::SkipAll,
+            OverwriteChoice::KeepBothAll,
+        ] {
+            let d = delegate(all);
+            let mut r = ConflictResolver::new(&d, true);
+            assert!(r.will_ask(), "{all:?}: 1 件目は尋ねる");
+            r.resolve(&info("a"));
+            assert!(!r.will_ask(), "{all:?}: 2 件目以降は尋ねない");
+        }
+        // 単発の選択は状態を残さないので、次の項目でも尋ねる。
+        let d = delegate(OverwriteChoice::Overwrite);
+        let mut r = ConflictResolver::new(&d, true);
+        r.resolve(&info("a"));
+        assert!(r.will_ask());
+        // 事前承認済み（#940）は最初から尋ねない。
+        assert!(!ConflictResolver::preapproved(&d).will_ask());
+    }
+
+    #[test]
+    fn conflict_info_carries_both_sides() {
+        // 名前だけの経路は両側とも空（ダイアログはメタデータ行を省く）。
+        let named = ConflictInfo::named("a.txt");
+        assert_eq!(named.source, ConflictSide::default());
+        assert_eq!(named.dest, ConflictSide::default());
+
+        let source = ConflictSide {
+            size: Some(10),
+            modified: None,
+            is_dir: false,
+        };
+        let dest = ConflictSide {
+            size: Some(20),
+            modified: None,
+            is_dir: false,
+        };
+        let full = ConflictInfo::new("a.txt", source, dest);
+        assert_eq!(full.name, "a.txt");
+        assert_eq!(full.source.size, Some(10));
+        assert_eq!(full.dest.size, Some(20));
     }
 
     #[test]
@@ -232,8 +415,8 @@ mod tests {
         let d = delegate(OverwriteChoice::Cancel);
         let mut r = ConflictResolver::preapproved(&d);
         assert!(r.is_preapproved());
-        assert_eq!(r.resolve("a"), ConflictResolution::Overwrite);
-        assert_eq!(r.resolve("b"), ConflictResolution::Overwrite);
+        assert_eq!(r.resolve(&info("a")), ConflictResolution::Overwrite);
+        assert_eq!(r.resolve(&info("b")), ConflictResolution::Overwrite);
         assert_eq!(d.calls.load(Ordering::Relaxed), 0);
         assert!(r.overwrote());
     }
@@ -248,6 +431,9 @@ mod tests {
     #[test]
     fn noop_delegate_always_overwrites() {
         let d = NoopJobUiDelegate;
-        assert_eq!(d.ask_overwrite("a", true), OverwriteChoice::Overwrite);
+        assert_eq!(
+            d.ask_overwrite(&info("a"), true),
+            OverwriteChoice::Overwrite
+        );
     }
 }

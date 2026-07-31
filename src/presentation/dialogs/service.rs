@@ -128,11 +128,14 @@ pub trait DialogService: Send + Sync {
         action_label: Option<String>,
     ) -> (Option<String>, bool);
 
-    /// 上書き確認ダイアログを表示する（クロスFS コピー・移動用）
+    /// 上書き確認ダイアログを表示する（クロスFS コピー・移動用）。
+    ///
+    /// `conflict` はコピー元・コピー先の比較材料（#801）。取得できなかったフィールドは
+    /// `None` のまま渡され、ダイアログがその行を省く。
     fn show_overwrite_confirm_dialog(
         &self,
         parent: HWND,
-        file_name: &str,
+        conflict: &crate::domain::job_ui::ConflictInfo,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         show_all_buttons: bool,
     ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
@@ -308,7 +311,7 @@ impl DialogService for WindowsDialogService {
     fn show_overwrite_confirm_dialog(
         &self,
         parent: HWND,
-        file_name: &str,
+        conflict: &crate::domain::job_ui::ConflictInfo,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         show_all_buttons: bool,
     ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice {
@@ -316,6 +319,6 @@ impl DialogService for WindowsDialogService {
             crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteConfirmDialog::new(
                 parent,
             );
-        dialog.show(file_name, h_font, show_all_buttons)
+        dialog.show(conflict, h_font, show_all_buttons)
     }
 }

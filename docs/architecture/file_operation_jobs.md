@@ -163,15 +163,29 @@ KIO の `AskUserActionInterface` / `JobUiDelegate` に相当する。
 
 ```rust
 pub trait JobUiDelegate: Send + Sync {
-    fn ask_overwrite(&self, file_name: &str, multiple: bool) -> OverwriteChoice;
+    fn ask_overwrite(&self, conflict: &ConflictInfo, multiple: bool) -> OverwriteChoice;
 }
 ```
 
-- **状態管理**: `ConflictResolver`（ドメイン層）が「すべて上書き / すべてスキップ」状態を保持し、
-  必要なときだけ delegate に尋ねる。ジョブが 1 つ生成し、`cross_fs_copy_items` および cloud FS
+- **比較材料**（#801）: `ConflictInfo` はファイル名に加え、コピー元とコピー先それぞれの
+  `ConflictSide`（サイズ・更新日時・ディレクトリか）を運ぶ。ダイアログはこれを並べて新しい方 / 大きい方を
+  示す。FS によって取れない値があるためどのフィールドも `Option` で、取れなかった行は空のまま出す。
+  宛先側は競合検出の往復で既に取れており、コピー元側だけが 1 往復増えるが、走るのは
+  **実際にユーザーへ尋ねるときだけ**である（`ConflictResolver::will_ask()` が偽、つまり
+  「すべて〜」が確定した後は収集ごと省き、`ConflictInfo::named()` を渡す）。ここを省かないと、
+  多数選択の一括コピーで件数ぶんの往復を無駄に払う。
+- **状態管理**: `ConflictResolver`（ドメイン層）が「すべて上書き / すべてスキップ / すべて両方残す」状態を
+  保持し、必要なときだけ delegate に尋ねる。ジョブが 1 つ生成し、`cross_fs_copy_items` および cloud FS
   （OneDrive / SharePoint）の `copy_items` / `move_items` の各経路へ `&mut` で注入することで、
   状態をジョブ横断で共有する（#457。以前は各所に `overwrite_all` / `skip_all` を直書き、または経路ごとに
   resolver を個別生成していた重複ロジックを集約）。
+- **「両方残す」**（#801）: `ConflictResolution::KeepBoth` は「既存を残して別名で書け」という指示だけを運び、
+  **名前は呼び出し側が決める**。生成規則は `application::unique_name::resolve_duplicate_name`
+  （`foo.txt` → `foo~1.txt`）の単一ソースを全経路で使い、空き判定の手段だけを FS ごとに変える
+  （クロス FS は `name_exists`、Graph は宛先フォルダーの列挙、WebDAV は候補名へ `Overwrite: F` で
+  投げたときの 412）。Graph の `@microsoft.graph.conflictBehavior=rename` には委ねない —— 経路によって
+  付く名前が変わるうえ、`conflictBehavior` 自体が OneDrive Consumer では非対応のため（#1102）。
+  既存を消さないので `ConflictResolver::overwrote()` は立たず、Undo 対象から外れない。
 - **注入**: `JobManager::new_with_ui_delegate(notifier, ui_delegate, ...)` で委譲先を受け取り、`JobContext.ui`
   として各ジョブへ渡す（残りの引数は読み取り系ジョブごとの結果通知先）。本番は presentation の
   `Win32JobUiDelegate`（`AtomicIsize` で保持した HWND と `DialogService` 経由でダイアログ表示）を注入する。

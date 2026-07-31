@@ -696,14 +696,78 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Ok(())
     }
 
+    // ─── 競合解決の材料 ───────────────────────────────────────────────────
+
+    /// 競合ダイアログへ渡す比較材料を組み立てる（#801）。
+    ///
+    /// 宛先側は競合検出でもう取れているので追加の往復は無い。コピー元のぶんだけ 1 往復増えるが、
+    /// 走るのは**尋ねるときだけ**——「すべて〜」が確定した後は
+    /// [`ConflictResolver::will_ask`] が `false` になり、名前だけの
+    /// [`ConflictInfo`] を返して往復を省く（省かないと多数選択で件数ぶん無駄に払う）。
+    /// 取得に失敗しても名前だけで尋ねられるよう、空の側へフォールバックする。
+    ///
+    /// [`ConflictResolver::will_ask`]: crate::domain::job_ui::ConflictResolver::will_ask
+    /// [`ConflictInfo`]: crate::domain::job_ui::ConflictInfo
+    async fn conflict_info_for(
+        &self,
+        conflict: &crate::domain::job_ui::ConflictResolver<'_>,
+        src: &Path,
+        name: &str,
+        existing: &FileItem,
+    ) -> crate::domain::job_ui::ConflictInfo {
+        use crate::domain::job_ui::{ConflictInfo, ConflictSide};
+        if !conflict.will_ask() {
+            return ConflictInfo::named(name);
+        }
+        ConflictInfo::new(
+            name,
+            self.get_item_async(src)
+                .await
+                .ok()
+                .as_ref()
+                .map(ConflictSide::of)
+                .unwrap_or_default(),
+            ConflictSide::of(existing),
+        )
+    }
+
+    /// 「両方残す」で使う宛先名を解決する（#801）。
+    ///
+    /// 名前の規則（`foo.txt` → `foo~1.txt`）は `application::unique_name` の単一ソースを使い、
+    /// クロス FS コピーと同じ名前が出るようにする。Graph 側の
+    /// `@microsoft.graph.conflictBehavior=rename` に任せない理由もそこで、任せると経路によって
+    /// 付く名前が変わってしまう（しかも OneDrive Consumer は `conflictBehavior` 自体が非対応
+    /// #1102）。
+    ///
+    /// 判定に同期の `exists` を使えないため（ここは非同期文脈で、`block_on_async` の入れ子は
+    /// ハングする）、宛先フォルダーを 1 度だけ列挙して名前集合を引く。Graph は名前の大小を
+    /// 区別しないので、照合もそれに合わせる。
+    async fn keep_both_name_async(&self, dest: &Path, name: &str) -> Result<String, AppError> {
+        let taken: std::collections::HashSet<String> = self
+            .list_directory_async(dest)
+            .await?
+            .into_iter()
+            .map(|item| item.name.to_lowercase())
+            .collect();
+        Ok(crate::application::unique_name::resolve_duplicate_name(
+            name,
+            |candidate| taken.contains(&candidate.to_lowercase()),
+        ))
+    }
+
     // ─── move_item ───────────────────────────────────────────────────────
 
     /// `overwrite` は copy と同じく「宛先に同名があり、ユーザーが上書きを選んだ」ときだけ
     /// `true`。詳細は `url` 組み立て箇所のコメント（#1124）を参照。
+    ///
+    /// `new_name` は「両方残す」（#801）で別名へ移すときだけ `Some`。Graph の移動は項目の
+    /// PATCH なので、`parentReference` と同じボディに `name` を載せれば移動と改名を 1 往復で
+    /// 済ませられる。
     pub(crate) async fn move_item_async(
         &self,
         src: &Path,
         dest_parent: &Path,
+        new_name: Option<&str>,
         overwrite: bool,
     ) -> Result<(), AppError> {
         let src_ctx = self.provider.resolve_context(self, src).await?;
@@ -723,7 +787,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 ""
             }
         );
-        let body = P::dest_parent_reference(self, &src_ctx, &dest_ctx).await?;
+        let mut body = P::dest_parent_reference(self, &src_ctx, &dest_ctx).await?;
+        if let Some(name) = new_name {
+            body["name"] = serde_json::json!(name);
+        }
 
         let response = self
             .client
@@ -1029,9 +1096,17 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                 // 上書きは「同名が実在し、ユーザーが上書きを選んだ」ときだけ。この判定を
                 // そのまま Graph の conflictBehavior へ渡す（#1102）。
                 let mut overwrite = false;
+                // 「両方残す」で付ける別名（#801）。競合していないときは `None` のまま。
+                let mut new_name: Option<String> = None;
                 if let Some(existing) = &existing {
-                    match conflict.resolve(&item_name) {
+                    let info = self
+                        .conflict_info_for(conflict, src, &item_name, existing)
+                        .await;
+                    match conflict.resolve(&info) {
                         ConflictResolution::Overwrite => overwrite = true,
+                        ConflictResolution::KeepBoth => {
+                            new_name = Some(self.keep_both_name_async(dest, &item_name).await?);
+                        }
                         ConflictResolution::Skip => continue,
                         ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                     }
@@ -1052,7 +1127,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                 self.copy_item_async(
                     src,
                     dest,
-                    None,
+                    new_name.as_deref(),
                     progress_callback,
                     cancellation_token,
                     total,
@@ -1098,9 +1173,18 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                 let existing = self.get_item_async(&target_path).await.ok();
 
                 let mut overwrite = false;
+                // 「両方残す」で付ける別名（#801）。移動は項目の PATCH なので、同じボディに
+                // `name` を載せれば移動と改名が 1 往復で済む。
+                let mut new_name: Option<String> = None;
                 if let Some(existing) = &existing {
-                    match conflict.resolve(&item_name) {
+                    let info = self
+                        .conflict_info_for(conflict, src, &item_name, existing)
+                        .await;
+                    match conflict.resolve(&info) {
                         ConflictResolution::Overwrite => overwrite = true,
+                        ConflictResolution::KeepBoth => {
+                            new_name = Some(self.keep_both_name_async(dest, &item_name).await?);
+                        }
                         ConflictResolution::Skip => continue,
                         ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                     }
@@ -1122,7 +1206,8 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                 // 各ファイル移動前に 0% を通知してダイアログを早期生成させる。
                 notify_progress(progress_callback, total, i, 1, 0, item_name.clone());
 
-                self.move_item_async(src, dest, overwrite).await?;
+                self.move_item_async(src, dest, new_name.as_deref(), overwrite)
+                    .await?;
 
                 notify_progress(progress_callback, total, i + 1, 1, 1, item_name);
             }

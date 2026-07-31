@@ -35,7 +35,11 @@ impl CountingDelegate {
 }
 
 impl JobUiDelegate for CountingDelegate {
-    fn ask_overwrite(&self, _file_name: &str, _multiple: bool) -> OverwriteChoice {
+    fn ask_overwrite(
+        &self,
+        _conflict: &crate::domain::job_ui::ConflictInfo,
+        _multiple: bool,
+    ) -> OverwriteChoice {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.choice
     }

@@ -391,7 +391,7 @@ async fn test_move_item_async() {
         .await;
 
     let fs = create_test_fs(&server.url());
-    fs.move_item_async(src, dest, false).await.unwrap();
+    fs.move_item_async(src, dest, None, false).await.unwrap();
 
     _mock_move.assert_async().await;
     _mock_dest_id.assert_async().await;
@@ -1204,6 +1204,129 @@ fn test_copy_items_with_overwrite_sends_conflict_behavior() {
     mock_copy.assert();
 }
 
+/// 「両方残す」（#801）は `conflictBehavior=rename` を Graph に任せず、アプリ側で解決した
+/// 一意名（`a~1.txt`）をボディの `name` に載せる。
+///
+/// Graph に任せると付く名前が経路によって変わってしまう（クロス FS コピーは
+/// `application::unique_name` の規則で `a~1.txt` を作る）。加えて `conflictBehavior` 自体が
+/// OneDrive Consumer では非対応（#1102）なので、そもそも当てにできない。
+#[test]
+fn test_copy_items_keep_both_sends_the_resolved_name() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/a.txt");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    // 宛先に同名がある → ConflictResolver が KeepBoth を返す
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/a.txt")
+        .with_status(200)
+        .with_body(
+            r#"{"id": "existing", "name": "a.txt", "size": 2, "file": {}, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#,
+        )
+        .create();
+    // 比較材料のためコピー元も 1 度だけ取りに行く（#801）
+    let _mock_source = server
+        .mock("GET", "/drives/drive1/root:/folder/a.txt")
+        .with_status(200)
+        .with_body(
+            r#"{"id": "source", "name": "a.txt", "size": 9, "file": {}, "lastModifiedDateTime": "2026-02-01T00:00:00Z"}"#,
+        )
+        .create();
+    // 空いている名前を決めるために宛先フォルダーを 1 度だけ列挙する
+    let _mock_children = server
+        .mock("GET", "/drives/drive1/root:/folder2:/children")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "existing", "name": "a.txt", "size": 2, "file": {}, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}]}"#)
+        .create();
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
+    // `conflictBehavior` は付けない（上書きしないので Graph 既定の `fail` でよい）
+    let mock_copy = server
+        .mock("POST", "/drives/drive1/root:/folder/a.txt:/copy")
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+            "name": "a~1.txt"
+        })))
+        .with_status(202)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .copy_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    assert!(res.is_ok(), "copy failed: {:?}", res);
+    mock_copy.assert();
+    assert!(
+        !conflict.overwrote(),
+        "既存を残したので上書き記録は立たない（Undo 対象から外さない）"
+    );
+}
+
+/// 移動の「両方残す」も同じ。Graph の移動は項目の PATCH なので、`parentReference` と同じ
+/// ボディに `name` を載せれば移動と改名が 1 往復で済む。
+#[test]
+fn test_move_items_keep_both_sends_the_resolved_name() {
+    let mut server = Server::new();
+    let src = PathBuf::from("testsite|testdrive|folder/a.txt");
+    let dest = Path::new("testsite|testdrive|folder2");
+
+    let (_site, _drives) = register_drive_mocks(&mut server);
+    let _mock_target = server
+        .mock("GET", "/drives/drive1/root:/folder2/a.txt")
+        .with_status(200)
+        .with_body(
+            r#"{"id": "existing", "name": "a.txt", "size": 2, "file": {}, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#,
+        )
+        .create();
+    let _mock_source = server
+        .mock("GET", "/drives/drive1/root:/folder/a.txt")
+        .with_status(200)
+        .with_body(
+            r#"{"id": "source", "name": "a.txt", "size": 9, "file": {}, "lastModifiedDateTime": "2026-02-01T00:00:00Z"}"#,
+        )
+        .create();
+    let _mock_children = server
+        .mock("GET", "/drives/drive1/root:/folder2:/children")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "existing", "name": "a.txt", "size": 2, "file": {}, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}]}"#)
+        .create();
+    let _mock_dest_id = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create();
+    let mock_move = server
+        .mock("PATCH", "/drives/drive1/root:/folder/a.txt")
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+            "name": "a~1.txt"
+        })))
+        .with_status(200)
+        .with_body(r#"{"id": "moved"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res =
+        fs.as_writable()
+            .unwrap()
+            .move_items(&[src], None, dest, None, &mut conflict, None, None);
+
+    assert!(res.is_ok(), "move failed: {:?}", res);
+    mock_move.assert();
+}
+
 /// 宛先の同名項目が**フォルダー**なら、上書きを選ばれても `replace` は使えない
 /// （Graph の `replace` はファイル専用で、フォルダーの衝突は `fail` 扱いになる）。
 /// 投げれば必ず失敗するので、手前で理由の分かるエラーにする。
@@ -1293,7 +1416,7 @@ async fn test_move_drive_root_is_unsupported() {
         .await;
 
     let fs = create_test_fs(&server.url());
-    let res = fs.move_item_async(src, dest, false).await;
+    let res = fs.move_item_async(src, dest, None, false).await;
 
     assert!(
         matches!(res, Err(AppError::Unsupported)),

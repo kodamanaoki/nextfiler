@@ -1,4 +1,4 @@
-use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
+use crate::domain::job_ui::{ConflictInfo, JobUiDelegate, OverwriteChoice};
 
 /// 常に固定の `OverwriteChoice` を返すテスト用 `JobUiDelegate`。
 ///
@@ -6,7 +6,7 @@ use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
 pub struct FixedChoiceDelegate(pub OverwriteChoice);
 
 impl JobUiDelegate for FixedChoiceDelegate {
-    fn ask_overwrite(&self, _file_name: &str, _multiple: bool) -> OverwriteChoice {
+    fn ask_overwrite(&self, _conflict: &ConflictInfo, _multiple: bool) -> OverwriteChoice {
         self.0
     }
 }

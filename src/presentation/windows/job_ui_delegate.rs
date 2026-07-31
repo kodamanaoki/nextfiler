@@ -1,4 +1,4 @@
-use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
+use crate::domain::job_ui::{ConflictInfo, JobUiDelegate, OverwriteChoice};
 use crate::presentation::dialogs::service::DialogService;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
@@ -24,7 +24,7 @@ impl Win32JobUiDelegate {
 }
 
 impl JobUiDelegate for Win32JobUiDelegate {
-    fn ask_overwrite(&self, file_name: &str, multiple: bool) -> OverwriteChoice {
+    fn ask_overwrite(&self, conflict: &ConflictInfo, multiple: bool) -> OverwriteChoice {
         if self.hwnd == 0 {
             // ウィンドウ未確定（ヘッドレス相当）なら確認できないため上書きする
             return OverwriteChoice::Overwrite;
@@ -33,9 +33,56 @@ impl JobUiDelegate for Win32JobUiDelegate {
         // h_font に null を渡すとダイアログ側で既定フォント（Body 14px）を生成する
         self.dialog_service.show_overwrite_confirm_dialog(
             parent,
-            file_name,
+            conflict,
             HFONT(std::ptr::null_mut()),
             multiple,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::job_ui::{ConflictInfo, ConflictSide};
+    use crate::tests::mocks::MockDialogService;
+
+    fn side(size: u64) -> ConflictSide {
+        ConflictSide {
+            size: Some(size),
+            modified: None,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn the_conflict_reaches_the_dialog_unchanged() {
+        // 比較材料（#801）はワーカースレッド側で集めてダイアログまで運ぶ。ここで名前だけに
+        // 落ちると、ダイアログはサイズ・更新日時の行を出せなくなる。
+        let service = std::sync::Arc::new(MockDialogService::new());
+        service.push_overwrite_result(OverwriteChoice::KeepBoth);
+        // 中身は触らないダミーの HWND。0 でなければ「ウィンドウ確定済み」として扱われる。
+        let delegate = Win32JobUiDelegate::new(service.clone(), HWND(std::ptr::dangling_mut()));
+
+        let conflict = ConflictInfo::new("a.txt", side(10), side(20));
+        assert_eq!(
+            delegate.ask_overwrite(&conflict, true),
+            OverwriteChoice::KeepBoth
+        );
+
+        let seen = service.overwrite_conflicts.lock().unwrap();
+        assert_eq!(seen.as_slice(), &[conflict]);
+    }
+
+    #[test]
+    fn a_missing_window_overwrites_without_asking() {
+        // HWND 未確定（ヘッドレス相当）では尋ねる相手がいないので、ダイアログは開かない。
+        let service = std::sync::Arc::new(MockDialogService::new());
+        let delegate = Win32JobUiDelegate::new(service.clone(), HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            delegate.ask_overwrite(&ConflictInfo::named("a.txt"), true),
+            OverwriteChoice::Overwrite
+        );
+        assert!(service.overwrite_conflicts.lock().unwrap().is_empty());
     }
 }

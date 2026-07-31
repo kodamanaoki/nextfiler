@@ -218,7 +218,7 @@ mod tests {
         fn show_overwrite_confirm_dialog(
             &self,
             _parent: HWND,
-            _file_name: &str,
+            _conflict: &crate::domain::job_ui::ConflictInfo,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
             _show_all_buttons: bool,
         ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice {

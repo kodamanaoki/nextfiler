@@ -345,10 +345,19 @@ confirmation-delete-permanent-single = "{$name}" をごみ箱に移さず完全�
 confirmation-delete-permanent-multiple = 以下の {$count} 件をごみ箱に移さず完全に削除します。この操作は元に戻せません。
 confirmation-overwrite-title = 上書き確認
 confirmation-overwrite-message =
-    コピー先に "{$name}" が既に存在します。
-    上書きしますか？
+    コピー先には "{$name}" が既に存在します。
+    どちらを残すか選んでください。
+confirmation-overwrite-source = コピー元
+confirmation-overwrite-dest = コピー先（既存）
+confirmation-overwrite-size = サイズ: {$value}
+confirmation-overwrite-modified = 更新日時: {$value}
+confirmation-overwrite-marker-newer = 新しい
+confirmation-overwrite-marker-larger = 大きい
+confirmation-overwrite-marked = {$text}（{$marker}）
 confirmation-overwrite-apply-to-all = 以降の同名ファイルにも適用する
+confirmation-overwrite-overwrite = 上書き(&O)
 confirmation-overwrite-skip = スキップ(&S)
+confirmation-overwrite-keep-both = 両方残す(&B)
 label-overwrite-button = 上書きボタン
 label-skip-button = スキップボタン
 

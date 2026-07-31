@@ -372,7 +372,7 @@ struct StubUi(crate::domain::job_ui::OverwriteChoice);
 impl crate::domain::job_ui::JobUiDelegate for StubUi {
     fn ask_overwrite(
         &self,
-        _file_name: &str,
+        _conflict: &crate::domain::job_ui::ConflictInfo,
         _multiple: bool,
     ) -> crate::domain::job_ui::OverwriteChoice {
         self.0
