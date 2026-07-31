@@ -44,6 +44,10 @@ impl CapturingFileOperationNotifier {
     /// 完了通知はレーンを問わず全ジョブが同じ `FileOperationNotifier` に流すので、
     /// 通知の件数ではなく `op_type` で目的のジョブを特定する（別種のジョブの完了で
     /// 待ちを抜けると、固定 sleep と同じフレーキーに戻る）。
+    ///
+    /// 待ちの目印は `completions` への push。`notify_complete` は**それ以外の記録
+    /// （`transfer_undos`）を先に済ませてから** `completions` へ push する契約なので、
+    /// この待ちを抜けた時点でどの記録も読める。
     pub fn wait_for_completion(&self, op_type: usize) {
         self.wait_until(
             || {
@@ -103,8 +107,12 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         transfer_undo: Option<crate::application::job_manager::TransferUndoInfo>,
     ) {
         let res: Result<(), String> = result.map_err(|e| e.to_string());
-        self.completions.lock().unwrap().push((op_type, res));
+        // `completions` への push は**最後**に行う。`wait_for_completion` はこれを完了の
+        // 目印にしているので、先に他の記録を済ませておかないと、待ちを抜けた側が
+        // `transfer_undos` をまだ空の状態で読んでしまう（記録先が別の Mutex なので、
+        // 目印より後に push すると順序が保証されない）。
         self.transfer_undos.lock().unwrap().push(transfer_undo);
+        self.completions.lock().unwrap().push((op_type, res));
     }
 }
 
