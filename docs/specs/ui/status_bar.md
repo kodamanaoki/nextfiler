@@ -48,7 +48,7 @@ sb.set_part_owner_draw(1);
 ```
 
 - 右端に確保するアイコン領域の幅はアイコン数から `CloudStatusIcons::required_width_px(dpi)` が算出します。
-- 最終パートの `SB_GETRECT` が返す `right` はサイズグリップ幅ぶん内側になるため、`SM_CXVSCROLL` を上乗せして確保しないと最左のアイコンが見切れます。
+- `SBARS_SIZEGRIP` を指定していなくても、最終パートの `SB_GETRECT` が返す `right` は右端よりサイズグリップ幅ぶん内側になります。`SM_CXVSCROLL` を上乗せして確保しないと最左のアイコンが見切れます。
 - Part 1 はレイアウトのたびにオーナードローへ設定し直します（`set_parts` で区画を作り直すため）。
 
 ---
@@ -62,19 +62,19 @@ sb.set_part_owner_draw(1);
 | 条件 | 表示 | メッセージ ID |
 | --- | --- | --- |
 | バックグラウンドジョブ実行中 | 処理中（他のセグメントは出さない） | `status-processing` |
-| 常時 | 項目数（`..` を除く） | `status-items` |
+| 上記以外は常時 | 項目数（`..` を除く） | `status-items` |
 | 即時フィルタ中（#642） | 可視 / 全件（項目数の代わり） | `status-items-filtered` |
 | 選択 1 件以上・ファイルを含む | 選択件数と合計サイズ | `status-selection` |
 | 選択 1 件以上・フォルダーのみ | 選択件数のみ | `status-selection-simple` |
 | ローカルドライブ配下 | 空き / 全体 | `status-disk` |
 
-ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は UI スレッド上の同期呼び出しのため、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目でのみ行い、値は `WindowState::disk_space` に保持します。
+ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は UI スレッド上の同期呼び出しのため、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目でのみ行い、値は `UIState::disk_space`（`state.ui.disk_space`）に保持します。
 
 インクリメンタルサーチ中は `keyboard/search.rs` が `set_text` で Part 0 を直接上書きし（`status-search`）、次に `update_status_info` が走るまで残ります。
 
 ### Part 1（オーナードロー）
 
-`CloudStatusIcons` がクラウドサービスの接続状態アイコンを右詰めで描きます。管理するのは M365 / OneDrive（個人）/ Google Drive / Dropbox / Box の 5 サービスで、接続済みのものだけを描画し、それぞれにツールチップ（接続ユーザー名）を付けます。
+`CloudStatusIcons` がクラウドサービスの接続状態アイコンを右詰めで描きます。管理するのは M365 / OneDrive（個人）/ Google Drive / Dropbox / Box の 5 サービスで、接続済みのものだけを描画します。ツールチップには接続ユーザー名を出し、取得できないときは「接続済み」とだけ表示します（`status-*-connected` / `status-*-connected-anonymous`）。
 
 ---
 
@@ -129,8 +129,8 @@ MainWindow::wnd_proc  WM_DRAWITEM
 | `SB_SETPARTS` | `set_parts` | 区画数と各区画の右端 X を設定 |
 | `SB_SETTEXTW` | `set_part_text` | 指定区画のテキスト設定 |
 | `SB_SETTEXTW` + `SBT_OWNERDRAW` | `set_part_owner_draw` | 指定区画をオーナードローに設定 |
-| `SB_GETRECT` | `get_part_rect` / `cloud_status_icons.rs` | 指定区画の矩形取得 |
-| `WM_SETFONT` | `apply_font` / `LayoutController` | フォント適用 |
+| `SB_GETRECT` | `get_part_rect`（呼び出し元なし）/ `cloud_status_icons.rs` の私的ヘルパー | 指定区画の矩形取得 |
+| `WM_SETFONT` | `apply_font`（呼び出し元なし）/ `LayoutController` | フォント適用 |
 | `WM_DRAWITEM` | （親ウィンドウが受信） | オーナードロー区画の描画要求 |
 
 ---
