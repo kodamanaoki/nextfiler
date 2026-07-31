@@ -344,6 +344,54 @@ impl FileExecuteController {
         );
     }
 
+    /// カレントフォルダーを作業ディレクトリにしてターミナルを開く（#877）。
+    ///
+    /// 対象は選択項目ではなく**アクティブペインのカレントフォルダー**なので、`..` にカーソルが
+    /// あっても、何も選択していなくても同じ場所で開く。
+    ///
+    /// ローカルの実体フォルダー（UNC 共有を含む）でなければ開けない — ターミナルへ渡せるのは
+    /// OS のファイルシステムパスだけで、クラウド／アーカイブ／疑似 FS には対応する実体が無い。
+    /// コマンドはレジストリの `local_dest` で既にグレーアウトしているが、メニューを開いたあとに
+    /// ペインが変わることもあるため、ここでも同じ判定をしてトーストで返す（#882 と同じ形）。
+    pub fn open_terminal_here(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let Some(dir) = Self::terminal_working_dir(state, active_idx) else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-terminal-local-only"
+                )));
+            }
+            return;
+        };
+
+        // `CreateProcessW` 自体は速いので UI スレッドで呼ぶ（`.lnk` 解決と違い、応答しない
+        // 共有を待つような読み取りは挟まらない）。
+        if let Err(error) = crate::infrastructure::terminal_launch::open_terminal_at(&dir) {
+            Self::notify_error(state, window, &error);
+        }
+    }
+
+    /// ターミナルの作業ディレクトリにできるカレントフォルダー。できなければ `None`。
+    ///
+    /// 判定はコマンドの有効条件・コンテキストメニューへの掲載と同じ 1 か所
+    /// （[`FileOperationController::local_physical_dest_ok`]）を共有する。分かれていると
+    /// 「メニューには出るが押すと警告」がずれて出る。
+    fn terminal_working_dir(state: &WindowState, pane_index: usize) -> Option<std::path::PathBuf> {
+        use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+
+        if !FileOperationController::local_physical_dest_ok(state, pane_index) {
+            return None;
+        }
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| pane.get_current_path().fs_boundary_path())
+    }
+
     pub fn handle_execute_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         let item_data = NavigationController::get_focused_item(state, active_idx).map(|item| {
             (
@@ -521,6 +569,32 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
         ));
         rx
+    }
+
+    /// ターミナルの作業ディレクトリはアクティブペインのカレントで、選択項目には依らない（#877）。
+    #[test]
+    fn terminal_working_dir_is_the_current_folder_of_the_pane() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let state = create_test_state_with_fs(pane_fs);
+
+        assert_eq!(
+            FileExecuteController::terminal_working_dir(&state, 0),
+            Some(PathBuf::from("C:\\"))
+        );
+    }
+
+    /// ペインがローカル FS 以外（クラウド／アーカイブ／疑似 FS）を開いているときは開けない（#877）。
+    ///
+    /// 疑似ルート（`drives://` 等）もパスは `Physical` なので、パス種別だけでは弾けない。
+    /// **ローカル FS の実体そのものか**まで見る `local_physical_dest_ok` を共有していることを、
+    /// ペインの FS だけをアプリのローカル FS と別物にして確かめる。
+    #[test]
+    fn terminal_working_dir_is_none_outside_the_local_filesystem() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+
+        assert_eq!(FileExecuteController::terminal_working_dir(&state, 0), None);
     }
 
     /// 実行の分岐は **アクティブペインの FS** で決まる（#857）。従来はペインに関わらず

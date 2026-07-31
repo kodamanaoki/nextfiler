@@ -63,6 +63,12 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        // ターミナルをここで開く（#877）。対象はカレントフォルダーで、選択項目は見ない。
+        if id_val == menu::IDM_TOOLS_OPEN_TERMINAL {
+            FileExecuteController::open_terminal_here(state, window);
+            return Some(LRESULT(0));
+        }
+
         // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。
         {
             use crate::presentation::itemviews::clipboard::path_text::PathTextKind;

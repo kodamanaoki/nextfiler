@@ -265,6 +265,13 @@ define_menu_ids! {
     /// Ctrl+Shift ドロップ（#590）と同じ生成経路・同じ命名規則（`<元名> - ショートカット.lnk`、
     /// 衝突時は連番）で、宛先だけが「アクティブペインのカレント」に固定される。ローカル FS 限定。
     IDM_FILE_CREATE_SHORTCUT = 207;
+
+    /// カレントフォルダーを作業ディレクトリにしてターミナルを開く（#877）。起動先は
+    /// Windows Terminal → `pwsh` → `powershell` の順にフォールバックする。対象は選択項目では
+    /// なく**カレントフォルダー**なので、`..` にカーソルがあっても関係しない。ローカル FS 限定
+    /// （UNC 共有を含む）。既定キーは持たない（メニュー・コマンドパレット・コンテキストメニュー
+    /// から起動）。
+    IDM_TOOLS_OPEN_TERMINAL = 208;
 }
 
 /// 「新規作成」テンプレート（#884）に貸し出すコマンド id 帯の先頭。
@@ -394,7 +401,10 @@ const MENUBAR: &[MenuSection] = &[
     },
     MenuSection {
         title_key: "menu-tools",
-        items: &[MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS)],
+        items: &[
+            MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS),
+            MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
+        ],
     },
     MenuSection {
         title_key: "menu-settings",

@@ -128,6 +128,15 @@ fn needs_paste(ctx: &CommandContext) -> bool {
 fn needs_local_dest(ctx: &CommandContext) -> bool {
     ctx.has_target && ctx.local_dest
 }
+/// カレントがローカル物理フォルダーのときだけ有効（ターミナルをここで開く, #877）。
+///
+/// [`needs_local_dest`] と同じ種別の判定だが、対象は選択項目ではなく**カレントフォルダー**
+/// なので `has_target` は見ない（何も選択していなくても開ける）。ローカル限定なのは、
+/// ターミナルの作業ディレクトリに渡せるのが OS のファイルシステムパスだけのため
+/// （クラウド／アーカイブ／疑似 FS には対応する実体が無い）。
+fn needs_local_folder(ctx: &CommandContext) -> bool {
+    ctx.local_dest
+}
 /// 履歴に戻り先があるときだけ有効（戻る, #900）。履歴が空でも `prepare_go_back` は再列挙へ
 /// フォールバックするので実害は無いが、押しても何も起きないボタンは出さない。
 fn needs_history_back(ctx: &CommandContext) -> bool {
@@ -455,6 +464,20 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["empty", "emptyfolders", "cleanup"],
         in_palette: true,
         enabled: always,
+    },
+    // ターミナルをここで開く（#877）。カレントフォルダーが対象なので選択の有無に依らないが、
+    // 作業ディレクトリに渡せる実体を持つローカル（UNC 共有を含む）でのみ有効。
+    Command {
+        id: menu::IDM_TOOLS_OPEN_TERMINAL,
+        name_key: "cmd-open-terminal",
+        menu_key: Some("menu-open-terminal"),
+        // コマンドバーには載せない（#940 / #941 と同じ「ツール」系の扱い）ため glyph は持たない。
+        // コンテキストメニューのアイコンは掲載側が明示する。
+        glyph: None,
+        accel_key: None,
+        aliases: &["terminal", "wt", "powershell", "console", "shell"],
+        in_palette: true,
+        enabled: needs_local_folder,
     },
     Command {
         id: menu::IDM_EDIT_RESTORE,
@@ -1191,6 +1214,30 @@ mod tests {
             ..full()
         };
         assert!(!enabled(menu::IDM_FILE_CREATE_SHORTCUT, &no_target));
+    }
+
+    /// ターミナルをここで開く（#877）はローカルの物理フォルダーを開いているときだけ有効。
+    ///
+    /// ショートカット作成と違い**選択の有無は問わない**（対象はカレントフォルダー）。
+    /// ここが `needs_local_dest` と共通化されていると、何も選択していない状態や `..` に
+    /// カーソルがあるだけの状態でグレーアウトしてしまう。
+    #[test]
+    fn open_terminal_needs_a_local_folder_but_no_selection() {
+        assert!(enabled(menu::IDM_TOOLS_OPEN_TERMINAL, &full()));
+
+        // 選択が無くても開ける（カレントフォルダーが対象のため）。
+        let no_target = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_TOOLS_OPEN_TERMINAL, &no_target));
+
+        // クラウド／アーカイブ／疑似 FS では無効。
+        let cloud = CommandContext {
+            local_dest: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_TOOLS_OPEN_TERMINAL, &cloud));
     }
 
     #[test]

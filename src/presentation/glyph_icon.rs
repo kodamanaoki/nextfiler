@@ -82,6 +82,8 @@ pub mod glyph {
     pub const SUCCESS: u16 = 0xEC61;
     /// 注意（`Warning`）。Warning トーストの種別グリフ（#1108）。
     pub const WARNING: u16 = 0xE7BA;
+    /// ターミナル（`CommandPrompt`）。「ターミナルをここで開く」（#877）。
+    pub const TERMINAL: u16 = 0xE756;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
