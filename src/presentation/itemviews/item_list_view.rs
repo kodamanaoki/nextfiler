@@ -1267,7 +1267,8 @@ impl ItemListView {
     }
 
     /// [`Self::set_children`] の固定順版（#656）。子を与えた順序のまま取り付け、
-    /// 以後もこのノードの子を並べ替えない（クラウドセクション配下の固定配置用）。
+    /// 以後もこのノードの子を並べ替えない（セクション見出し直下の固定配置用。
+    /// ピン留め #657 / クラウド #656 / WSL #658）。
     pub fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         self.set_children_impl(node, children, true)
     }
