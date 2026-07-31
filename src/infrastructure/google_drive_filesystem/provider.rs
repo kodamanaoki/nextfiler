@@ -293,6 +293,7 @@ impl CloudProvider for GoogleDriveProvider {
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         dest_parent: &'a Path,
+        new_name: Option<&'a str>,
     ) -> Result<(), AppError> {
         let file_id = extract_file_id(src);
         let dest_id = extract_file_id(dest_parent);
@@ -328,15 +329,56 @@ impl CloudProvider for GoogleDriveProvider {
             urlencoding::encode(&dest_id),
             urlencoding::encode(&current_parents),
         );
-        let resp = http
-            .client
-            .patch(&move_url)
-            .bearer_auth(http.token)
+        let mut req = http.client.patch(&move_url).bearer_auth(http.token);
+        // 「両方残す」（#801）の別名は同じ PATCH のボディに載せて 1 往復で済ませる。
+        // 別名が無いときはボディを付けない（従来どおりのリクエストのまま）。
+        if let Some(name) = new_name {
+            req = req.json(&serde_json::json!({ "name": name }));
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
         check_drive_response(resp, "move").await?;
         Ok(())
+    }
+
+    /// フラット id 系なので合成パスは有効な id にならない。親フォルダー直下を name で
+    /// 絞り込むクエリで引く（`resolve_existing` と同じ手段・#1153）。
+    ///
+    /// Google Drive は**同一フォルダー内の同名を許す**ため、ここで検出しないと衝突は
+    /// エラーにすらならず黙って同名が 2 つできる。
+    async fn find_existing<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        dir: &'a Path,
+        name: &'a str,
+    ) -> Result<Option<FileItem>, AppError> {
+        let parent_id = extract_file_id(dir);
+        let q = format!(
+            "'{}' in parents and name = '{}' and trashed = false",
+            parent_id.replace('\'', "\\'"),
+            name.replace('\'', "\\'"),
+        );
+        let fields = format!("files({})", FIELDS);
+        let url = format!(
+            "{}/files?q={}&fields={}&pageSize=1",
+            http.base_url,
+            urlencoding::encode(&q),
+            urlencoding::encode(&fields),
+        );
+        let resp = http
+            .client
+            .get(&url)
+            .bearer_auth(http.token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+        let resp = check_drive_response(resp, "find_existing").await?;
+        let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+        })?;
+        Ok(page.files.first().map(|f| f.to_file_item()))
     }
 
     async fn update_modified_time<'a>(
@@ -388,7 +430,21 @@ impl CloudProvider for GoogleDriveProvider {
 
     // ─── ポリシー hook（フラット id 系）───────────────────────────────────
 
-    fn progress_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
+    /// Google Drive は同一フォルダー内に大小違い（どころか完全な同名）を共存させられるため、
+    /// 名前の同一性は**大小を区別する**（#1153 / #970）。`find_existing` の `name = '...'`
+    /// クエリが大小を区別するのと揃える——ここを非区別にすると、空き名の判定だけが緩くなって
+    /// 検出と食い違う。
+    fn case_sensitivity(&self) -> crate::domain::file_system::CaseSensitivity {
+        crate::domain::file_system::CaseSensitivity::Sensitive
+    }
+
+    /// 同一判定は id で行う。`gdrive://{id}` と裸 id（ナビゲーション経由）が混在するため、
+    /// パスの文字列比較では同じ項目を取り逃す（#1153）。
+    fn is_same_item(&self, a: &Path, b: &Path) -> bool {
+        extract_file_id(a) == extract_file_id(b)
+    }
+
+    fn item_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
         // フラット id のため実名は引き回した `names[index]` を使う（無ければ id, #467）。
         display_name_at(names, index, &extract_file_id(path))
     }
@@ -420,47 +476,18 @@ impl CloudProvider for GoogleDriveProvider {
         name: &str,
     ) -> Result<Option<PathBuf>, AppError> {
         // 合成パスは有効な id にならず `exists` が常に false になるため、name フィルタ
-        // クエリで親フォルダー直下の同名アイテムを引き、その **実 id** を返す。
-        // 実 Google Drive は fields=files(id) に対し {"files":[{"id":...}]} のみ返す。
-        // DriveFile は name/mimeType が必須でこの最小応答を deserialize できないため、
-        // id だけの DTO で受ける。
-        #[derive(serde::Deserialize)]
-        struct IdOnly {
-            id: String,
-        }
-        #[derive(serde::Deserialize)]
-        struct IdListResponse {
-            #[serde(default)]
-            files: Vec<IdOnly>,
-        }
-
+        // クエリで親フォルダー直下の同名アイテムを引き、その **実 id** を返す。判定手段を
+        // 1 つに保つため探索そのものは非同期版の `find_existing` に持たせ、こちらはその
+        // 同期ラッパーにする（#1153）。要求フィールドが `files(id)` から一覧と同じ
+        // `files(id,name,mimeType,size,modifiedTime)` に増えるが、応答は `DriveFile` として
+        // そのまま復元できる（`files(id)` だけだと name/mimeType 欠落で復元できなかった）。
         block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);
-            let parent_id = extract_file_id(dir);
-            let q = format!(
-                "'{}' in parents and name = '{}' and trashed = false",
-                parent_id.replace('\'', "\\'"),
-                name.replace('\'', "\\'"),
-            );
-            let url = format!(
-                "{}/files?q={}&fields={}&pageSize=1",
-                http.base_url,
-                urlencoding::encode(&q),
-                urlencoding::encode("files(id)"),
-            );
-            let resp = http
-                .client
-                .get(&url)
-                .bearer_auth(http.token)
-                .send()
-                .await
-                .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
-            let resp = check_drive_response(resp, "resolve_existing").await?;
-            let page: IdListResponse = resp.json().await.map_err(|e: reqwest::Error| {
-                AppError::GoogleDriveError(format!("JSON parse error: {}", e))
-            })?;
-            Ok(page.files.into_iter().next().map(|f| PathBuf::from(f.id)))
+            Ok(self
+                .find_existing(&http, dir, name)
+                .await?
+                .map(|i| PathBuf::from(extract_file_id(&i.path))))
         })?
     }
 

@@ -181,9 +181,10 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 |------|---------|------|
 | 生成・設定 | `create()` / `base_url()` | provider インスタンス生成と API ベース URL |
 | データ面 | `list_page(http, parent, cursor)` | 1 ページ取得＋次カーソル返却（cursor+has_more / offset+total / pageToken の差異を吸収） |
-| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す |
+| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some` |
+| 衝突検出 | `find_existing(http, dir, name)` | `dir` 直下の同名項目（#1153）。**非同期文脈から呼べることが要点**で、同期の `resolve_existing` は実装が `block_on_async` を使うため copy/move の中からは呼べない（ネストはハングする）。両方を持つ provider は `resolve_existing` をこのメソッドのラッパーにする |
 | I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
-| ポリシー hook | `progress_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する |
+| ポリシー hook | `item_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー |
 | 外部オープン | `browser_url(fs, path)` | 実行（Enter / ダブルクリック）でブラウザへ渡す URL（#858）。既定は「開く先が無い」。3 provider とも実装するが、デスクトップ Office 用の直リンクは持たないため実行は必ずブラウザ経路へ落ちる |
 
 ### 3 provider の固有点
@@ -193,6 +194,42 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 | `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。 |
 | `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（親補完）を override。ページングは offset+total_count。 |
 | `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`size` は JSON 文字列。 |
+
+### 同一アカウント内 copy/move の衝突解決
+
+`WritableFileSystem::supports_native_transfer()` の既定は `true` で `RestCloudFileSystem` はこれを
+override しない。したがって**同一アカウント内**の copy/move はサーバーサイド転送（`copy_items` /
+`move_items`）に乗り、共通層の `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。宛先の同名検出と
+`ConflictResolver` の反映は `RestCloudFileSystem::prepare_transfer` の責務になる（`GraphFileSystem` /
+`WebDavFileSystem` と同じ責務分担・#1153）。
+
+| ユーザーの選択 | 実際の動き |
+|---------------|-----------|
+| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename`** の 4 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は完全削除（#862） |
+| 上書き（フォルダー同士） | 投げる前に `AppError::OverwriteUnsupported`。既存フォルダーを中身ごと消すことになり、Explorer やクロス FS コピーの「マージして中のファイルごとに尋ねる」と結果が別物になるため（#1102 / #1124 と同じ判断） |
+| スキップ | その項目を飛ばす（1 リクエストも投げない） |
+| 両方残す | `application::unique_name::resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）で決めた名前を `copy_one` / `move_one` の `new_name` に載せる。空き名の判定は宛先フォルダーを 1 度だけ列挙して行う（大小は区別しない） |
+| キャンセル | `AppError::OperationCancelled` |
+
+**上書きで既存を消す順序**は「転送が成功してから」で固定する。先に消すと、転送が認証切れ・通信
+障害・quota で落ちたときに既存だけが失われる——上書きの承認は「転送に失敗したら消えてよい」の承認
+ではない。とくに Google Drive の削除は trash を経由しないので取り返しがつかない。この順序なら途中の
+どの段階で失敗しても実体は残る（削除に失敗すれば新旧 2 つ、改名に失敗すれば新しい実体が一時名の
+まま）。一時名から実体を引き直すのは、`copy_one` / `move_one` が生成物のパス / id を返さず、フラット
+id 系では合成もできないため。
+
+**名前の同一性**（大小を区別するか）は `CloudProvider::case_sensitivity()` の 1 箇所で決め、衝突検出・
+「両方残す」の空き名判定・一時名の空き判定が共有する。ずれると片方が衝突を見落とし、確認を出さない
+まま API の 409 で失敗する。Dropbox / Box は既定の `Insensitive`、Google Drive は同一フォルダー内に
+同名を共存させられるので `Sensitive`。
+
+比較材料（`ConflictInfo`、#801）は **`ConflictResolver::will_ask()` が真のときだけ**集める。宛先側は
+検出でもう手にしているので増えるのはコピー元の 1 往復だけだが、「すべて〜」確定後にも集めると
+多数選択でその往復を件数ぶん無駄に払う。
+
+衝突が無いときの追加コストは `find_existing` の 1 往復。Dropbox は `get_metadata`（合成パス）、
+Box は子の列挙、Google Drive は name フィルタクエリ。**Google Drive は同一フォルダー内の同名を許す**
+ため、検出しないと衝突はエラーにすらならず黙って同名が 2 つできる点に注意。
 
 ### メインファイル（型エイリアス）
 
@@ -425,8 +462,9 @@ pub type MyServiceFileSystem = RestCloudFileSystem<MyServiceProvider>;
 
 provider は [`CloudProvider`](#trait-cloudprovider) のデータ面・I/O 橋渡し・ポリシー hook を実装する。
 既定値は Dropbox 系（階層パス）なので、フラット id 系なら `requires_create_before_write` /
-`resolve_existing` / `resolve_virtual_path` / `progress_name` / `duplicate_parent` を override する
-（Box / Google Drive の provider が実例）。`src/infrastructure.rs` に `pub mod my_service_filesystem;`
+`resolve_existing` / `resolve_virtual_path` / `item_name` / `duplicate_parent` を override する
+（Box / Google Drive の provider が実例）。`find_existing`（衝突検出）は既定を持たないので
+**必ず実装する**——実装しないと同一アカウント内 copy/move が既存を無確認で壊す（[衝突解決](#同一アカウント内-copymove-の衝突解決) 参照）。`src/infrastructure.rs` に `pub mod my_service_filesystem;`
 を追加する（本プロジェクトは `mod.rs` を使わない）。
 
 ### Step 2: `scheme_provider.rs` へ登録する
