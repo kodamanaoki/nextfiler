@@ -4,8 +4,11 @@
 
 `ToastManager` は操作結果（コピー完了・エラー等）をウィンドウ左下にポップアップ通知します。複数のトーストはスタック表示され、一定時間後に自動消去されます。クリックで即座に閉じることもできます。クリック時に URI を開くこともできます（#803 の更新通知でリリースページへ誘導するのに使用）。
 
-- **ウィンドウクラス:** カスタム `NextFilerToast`（ウィンドウスタイル `WS_POPUP`、クラススタイル `CS_DROPSHADOW`）
+- **ウィンドウクラス:** カスタム `NextFilerToast`（クラススタイル `CS_DROPSHADOW`）
+- **ウィンドウスタイル:** `WS_POPUP` / 拡張スタイル `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
 - **実装ファイル:** `src/presentation/components/toast_notification.rs`
+
+`WS_EX_NOACTIVATE` と表示時の `SW_SHOWNA` により、トーストが出てもアクティブウィンドウとフォーカスは移りません（入力中に通知が挟まっても打鍵は奪われない）。`WS_EX_TOOLWINDOW` はタスクバー / Alt+Tab に現れないようにするためのもので、`WS_EX_TOPMOST` は最前面へ置いて背後に隠れないようにするためのものです。
 
 配色はカラートークン（#671）から導出し、テーマ（ライト / ダーク / ハイコントラスト）に追随します（§4）。`CS_DROPSHADOW` を付けているのは、テーマ由来の地と枠が背面の面と数階調しか離れないため、浮いている感じを配色ではなく OS のドロップシャドウで出すためです（#1108）。同型の自前ポップアップである InfoTip（#896）と同じ扱いです。
 
@@ -47,7 +50,7 @@ pub struct ToastColors {
 | --- | --- | --- |
 | `parent` | `HWND` | 親ウィンドウハンドル（位置計算に使用） |
 | `bottom_offset` | `i32` | ステータスバー等の高さ（96dpi 基準 px） |
-| `dpi` | `u32` | 現在の DPI |
+| `dpi` | `u32` | 現在の DPI。生成時に `GetDpiForWindow(parent)` から採り、以後は `WM_DPICHANGED` が `update_dpi` で差し替える |
 | `colors` | `ToastColors` | 現在のテーマから導出した配色。`apply_theme` で差し替える |
 | `active_toasts` | `Vec<HWND>` | 表示中のトーストウィンドウハンドル一覧 |
 
@@ -70,6 +73,8 @@ pub struct ToastColors {
 | `TOAST_DEFAULT_DURATION_MS` | 3000ms | デフォルト表示時間 |
 
 テキスト左余白は `text_left_padding(high_contrast)` が返します（ハイコントラストではアクセントバーを描かず、その位置にグリフを置くため右へ寄ります）。
+
+メッセージはタイプランプの Caption（Segoe UI Variable Small 12px, #673）で **1 行**に描きます。左右の余白を引いた幅に収まらない場合は折り返さず、`DT_END_ELLIPSIS` で末尾を省略します。トーストは高さ固定（56px）なので、長い文言は途中で切れる前提で組み立てます。
 
 ---
 
@@ -129,8 +134,8 @@ pub struct ToastColors {
 | `WM_NCCREATE` | `lpCreateParams`（`Box<ToastState>` ポインタ）を `GWLP_USERDATA` に保存 |
 | `WM_PAINT` | 背景・アクセントバー（ハイコントラストでは種別グリフ）・枠線・テキストを描画 |
 | `WM_TIMER` | タイマー満了時に `KillTimer` + `DestroyWindow` |
-| `WM_LBUTTONUP` | `click_uri` があれば `external_open::open_uri` で開いてから `KillTimer` + `DestroyWindow`（閉じる前に開く。閉じた後では親ウィンドウが無効になるため） |
-| `WM_DESTROY` | `Box::from_raw` で `ToastState` を再構築して `drop` |
+| `WM_LBUTTONUP` | `click_uri` があれば `external_open::open_uri` で開いてから `KillTimer` + `DestroyWindow`（閉じる前に開く。閉じた後では親ウィンドウが無効になるため）。URI は開く**前に** `ToastState` から取り出す（`ShellExecuteW` は内部でメッセージを処理しうるため、その間に `WM_TIMER` や 2 度目のクリックが再入して `ToastState` が解放されうる） |
+| `WM_DESTROY` | `GWLP_USERDATA` を 0 に戻してから `Box::from_raw` で `ToastState` を再構築して `drop` |
 
 ---
 
@@ -154,10 +159,11 @@ pub struct ToastColors {
 
 | 依存先 | 用途 |
 | --- | --- |
-| `window_state/state.rs` | `UIState` 内に `ToastManager` を保持 |
-| `presentation/theme` | DPI 情報と `ColorTokens`（配色の単一ソース） |
+| `window_state/state.rs` | `UIState` が `Option<ToastManager>` として保持（親 `HWND` の確定後に初期化するため。未設定の間は `ErrorPresenter` がダイアログへフォールバックする） |
+| `presentation/theme` | `ColorTokens`（配色の単一ソース）と `typography`（メッセージの Caption フォント） |
 | `window_state/layout_controller.rs` | `apply_theme_all` が `apply_theme` へ配色を配る |
-| `presentation/glyph_icon.rs` | ハイコントラストの種別グリフ（`icon_font` + `DrawTextW`） |
+| `presentation/text_draw.rs` | メッセージ描画（`draw_text_wide`）。空文字列を `DrawTextW` へ渡すとプロセスごと落ちるため、直接呼ばずここを通す（#1073） |
+| `presentation/glyph_icon.rs` | ハイコントラストの種別グリフ（`icon_font` + `DrawTextW`。1 文字の配列リテラルなので空になり得ず、`text_draw` は経由しない） |
 | `infrastructure/external_open.rs` | `click_uri` を既定のハンドラーで開く（`ShellExecuteW`） |
 
 ---
@@ -165,5 +171,6 @@ pub struct ToastColors {
 ## 9. リソース管理
 
 - 各トーストの `HWND` は `WM_TIMER` またはクリックで `DestroyWindow` が呼ばれ破棄されます。
+- `ToastManager` の `Drop`（メインウィンドウ終了時）では、`active_toasts` に残るハンドルを `IsWindow` で確認して `DestroyWindow` します（`ToastManager` 側からまとめて閉じるのはこの経路だけです）。
 - `GWLP_USERDATA` に格納した `Box<ToastState>` ポインタは `WM_DESTROY` 内で `Box::from_raw` により再構築・解放します。
 - カスタムウィンドウクラス `"NextFilerToast"` は `std::sync::Once` で一度だけ登録します。
