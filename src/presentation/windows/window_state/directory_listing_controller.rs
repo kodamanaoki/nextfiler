@@ -663,6 +663,9 @@ impl DirectoryListingController {
             if let Some(ab) = &state.ui.ui_components.address_bar {
                 ab.add_history_display(&display, &canonical);
             }
+            // タスクバーのジャンプリスト「最近」へ反映する（#799）。履歴の先頭が変わらない
+            // 移動では中で差分判定に落ちるので、ここで毎回呼んでよい。
+            crate::presentation::windows::window_state::JumpListController::refresh(state);
             // SharePoint ナビ成功時: 登録フォルダーへ追加して永続化・ツリー site 追加。
             if let VirtualPath::SharePoint { url } = &current_path {
                 let url_str = url.clone();

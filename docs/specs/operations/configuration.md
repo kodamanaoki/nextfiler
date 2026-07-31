@@ -39,6 +39,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `keybindings` | `Option<BTreeMap<String, String>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"` のマップで既定の割当を上書きする。詳細は [キーボード操作仕様](keyboard.md) |
 | `zip_filename_encoding` | `Option<u32>` | ZIP エントリ名復号に使う Windows コードページ番号。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
+| `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -226,6 +227,42 @@ last_checked = "2026-07-29T09:00:00+00:00"
 
 実装: `src/domain/update_check.rs`（比較）・`src/application/update_check_service.rs`（頻度制限と
 判定）・`src/infrastructure/github_release_source.rs`（HTTP）・`src/main.rs`（起動時の起動）。
+
+### 1.5 ジャンプリスト（jump_list）
+
+タスクバーのボタンを右クリックしたときに出るジャンプリストへ、「ピン留め」と「最近使った場所」の
+2 カテゴリを載せる（#799）。項目をクリックすると、そのフォルダーを開く引数付きで NextFiler が
+起動し、既に起動していればシングルインスタンス IPC（#487）で既存ウィンドウの新規タブとして開く。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `recent_enabled` | `Option<bool>` | 「最近使った場所」を載せるか。**未設定は有効**（既定オン）。`false` にすると訪問履歴を載せない |
+
+```toml
+[jump_list]
+recent_enabled = false
+```
+
+- **「ピン留め」は `recent_enabled` の影響を受けない。** ユーザーが明示的に登録した場所であり、
+  訪問の記録ではないため。
+- `recent_enabled = false` へ変えた場合、既にジャンプリストへ出ている「最近」も、設定変更の
+  反映（またはアプリ再起動）時の再公開で消える。ジャンプリストはユーザープロファイル配下に
+  永続化され NextFiler の終了後も残るため、消えることまでを含めて設定の意味とする。
+- 載せる対象は**ピン留めできる場所と同じ集合**（`is_real_location`）。ツリーのセクション見出し
+  （`pinned://` / `drives://` / `cloud://` / `wsl://`）とシェル名前空間（ごみ箱等）は載せない。
+- 各カテゴリの上限は 10 件。実際に表示される件数は Windows 側の設定
+  （「ジャンプ リストに表示する最近使った項目の数」）に従い、溢れた分は表示されない。
+  同設定を切ると**カスタムカテゴリごと表示されなくなる**（アプリ側では制御できない）。
+- ユーザーがジャンプリストの項目を自分で削除した場合、その場所は以後載せない
+  （`GetRemovedDestinations` の内容を毎回除外する。除外を怠るとカテゴリごと登録に失敗する）。
+- 項目の引数は、実体のあるローカル／UNC パスは**ネイティブ表記**（`C:\Users\foo`）、
+  ネイティブ表記を持たないクラウド・アーカイブ・クラウド疑似ルートは正規 URL
+  （`gdrive://…`）。`file:///C:/…` 形は使わない。
+
+実装: `src/domain/jump_list.rs`（項目モデルと削除済み項目の除外）・
+`src/application/jump_list.rs`（カテゴリの組み立て）・
+`src/infrastructure/jump_list.rs`（`ICustomDestinationList` での登録）・
+`src/presentation/windows/window_state/jump_list_controller.rs`（更新の起点）。
 
 ---
 

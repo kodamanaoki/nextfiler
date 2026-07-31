@@ -739,3 +739,7 @@ sync-preview-execute = 実行(&R)
 
 # 更新チェック（#803）
 toast-update-available = 新しいバージョン {$version} があります（クリックで開く）
+
+# タスクバーのジャンプリスト（#799）
+jump-list-pinned = ピン留め
+jump-list-recent = 最近使った場所

@@ -103,6 +103,12 @@ pub enum AppMessage {
     // --- 単発 ---
     SyncTree,
     ApplyTheme,
+    /// 起動直後にタスクバーのジャンプリストを 1 度公開する（#799）。
+    ///
+    /// 前回終了時の履歴とピン一覧は `WindowState::new` で復元済みなので、最初のナビゲーション
+    /// を待たずに載せられる。ウィンドウ生成中（`WM_CREATE`）ではなくメッセージループ開始後に
+    /// 処理させるため、`ApplyTheme` と同じくキューへ積む。
+    PublishJumpList,
     SettingsChanged,
     AuthDialogClosed,
 

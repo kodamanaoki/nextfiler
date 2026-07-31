@@ -109,6 +109,20 @@ pub struct WindowServices {
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,
     pub view_factory: Arc<dyn crate::presentation::components::view_factory::ViewFactory>,
+    /// タスクバーのジャンプリストの公開先（#799）。`JumpListController::refresh` から呼ぶ。
+    pub jump_list_publisher: Arc<dyn crate::domain::jump_list::JumpListPublisher>,
+    /// 直近にジャンプリストへ公開した内容（#799）。
+    ///
+    /// 更新のきっかけはナビゲーションのたびに来るが、履歴の先頭が変わらなければ載せる内容も
+    /// 変わらない。ここと突き合わせて**内容が変わったときだけ**公開することで、シェルへの
+    /// 往復を実質的な変化の回数まで落とす（Issue が言う「頻度制限」を、タイマーではなく
+    /// 差分で実現する）。未公開なら `None`。
+    pub published_jump_list: Option<Vec<crate::domain::jump_list::JumpListCategory>>,
+    /// ジャンプリストへ「最近」を載せるか（#799、config `[jump_list] recent_enabled`）。
+    ///
+    /// 起動時に config から読み、設定変更の通知（`on_settings_changed`）で追従する。
+    /// ナビゲーションのたびに config を読み直さないためのキャッシュ。
+    pub jump_list_recent_enabled: bool,
 }
 
 pub struct UIState {

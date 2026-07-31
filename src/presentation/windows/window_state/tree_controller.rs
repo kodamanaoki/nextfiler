@@ -2168,6 +2168,9 @@ mod tests {
                 archive_providers: Vec::new(),
                 dialog_service,
                 view_factory,
+                jump_list_publisher: Arc::new(crate::domain::jump_list::NoopJumpListPublisher),
+                published_jump_list: None,
+                jump_list_recent_enabled: true,
             },
         };
         (state, fs)

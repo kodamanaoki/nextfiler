@@ -742,3 +742,7 @@ sync-preview-execute = &Run
 
 # Update check (#803)
 toast-update-available = Update available: {$version} (click to open)
+
+# Taskbar jump list (#799)
+jump-list-pinned = Pinned
+jump-list-recent = Recent

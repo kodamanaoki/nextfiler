@@ -466,6 +466,9 @@ mod tests {
             archive_providers: vec![],
             dialog_service: dialog_service.clone(),
             view_factory,
+            jump_list_publisher: Arc::new(crate::domain::jump_list::NoopJumpListPublisher),
+            published_jump_list: None,
+            jump_list_recent_enabled: true,
         };
 
         let initial_pane = crate::presentation::components::pane::Pane::new(

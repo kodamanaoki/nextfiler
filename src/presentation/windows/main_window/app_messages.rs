@@ -425,6 +425,12 @@ pub unsafe fn handle(
                     LayoutController::apply_theme_all(state, hwnd);
                 }
             }
+            AppMessage::PublishJumpList => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::windows::window_state::JumpListController::refresh(state);
+                }
+            }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
             AppMessage::AuthDialogClosed => {
                 if !state_ptr.is_null() {
@@ -969,6 +975,11 @@ pub unsafe fn handle(
         for spec in byo_credentials_specs().iter() {
             unsafe { apply_byo_credentials(hwnd, state, &config, spec) };
         }
+
+        // ジャンプリストの「最近」可否（#799）を反映する。再起動を待たずに、既に公開済みの
+        // 履歴もこの直後の再公開で消える（off にした意味が即時に出る）。
+        state.services.jump_list_recent_enabled = config.jump_list_recent_enabled();
+        crate::presentation::windows::window_state::JumpListController::refresh(state);
 
         // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。
         PanelHost::refresh_settings(state, hwnd);
