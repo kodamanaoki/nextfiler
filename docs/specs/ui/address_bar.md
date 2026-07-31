@@ -2,10 +2,24 @@
 
 ## 1. 概要
 
-`AddressBar` は編集可能なコンボボックスで、現在のパスを表示・編集します。ユーザーが手動でパスを入力して Enter を押すとナビゲーションが発生します。過去に訪れたパスをドロップダウン履歴として保持します。
+`AddressBar` は編集可能なコンボボックスです。当初はパス表示・編集専用でしたが、Omnibar 化（#644）により**アドレスバー行の単一 COMBOBOX を複数の入力モードで共有**する形になりました。既定の姿は COMBOBOX ではなくパンくず（#676）で、同じ矩形に重なる `BreadcrumbBar` と入れ替わりで可視になります。
 
-- **ウィンドウクラス:** `WC_COMBOBOX`（`CBS_DROPDOWN | WS_CHILD | WS_VISIBLE`）
-- **実装ファイル:** `src/presentation/components/address_bar.rs`
+| モード（[`OmnibarMode`](../../../src/presentation/components/omnibar.rs)） | COMBOBOX | 起動 | 確定（Enter） |
+| --- | :---: | --- | --- |
+| `Breadcrumb`（既定, #676） | 隠れる | — | — |
+| `Edit`（パス編集） | 可視 | パンくずの空白部クリック / `4` | パスとしてナビゲート |
+| `Filter`（即時フィルタ, #642） | 可視 | `/` | 打鍵ごとに適用（Enter でリストへ） |
+| `Command`（コマンドパレット, #42） | 可視 | `:` | 選択候補の `WM_COMMAND` を送出 |
+| `Search`（検索, #649） | 可視 | `S` | `search://{現在フォルダー}?q={入力語}` へナビゲート（#482） |
+| `Mark`（パターン一括マーク, #860） | 可視 | `G` | 該当行をまとめてマーク |
+
+どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決め、モード遷移は `OmnibarController::set_mode` の 1 箇所を通ります。モードごとの調停ロジックは [`omnibar_controller.rs`](../../../src/presentation/windows/window_state/omnibar_controller.rs) 側の責務で、本コンポーネントは「COMBOBOX を操作する手段」だけを提供します。
+
+- **ウィンドウクラス:** `COMBOBOX`（`WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | CBS_DROPDOWN`）
+- **実装ファイル:** [`src/presentation/components/address_bar.rs`](../../../src/presentation/components/address_bar.rs)
+- **公開インターフェース:** `AddressBarOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）
+
+`CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンは `Edit` モードではパス履歴＋登録フォルダー、`Command` モードではコマンド候補と、モードによって中身が入れ替わります。
 
 ---
 
@@ -20,10 +34,8 @@ pub struct AddressBar {
 
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
-| `handle` | `HWND` | `CBS_DROPDOWN` スタイルの `WC_COMBOBOX` ハンドル |
+| `handle` | `HWND` | `CBS_DROPDOWN` スタイルの `COMBOBOX` ハンドル |
 | `theme` | `*mut ComboTheme` | ダーク時の背景ブラシ・文字/背景色（#833）。COMBOBOX サブクラスへ `dwRefData` として渡すため生存が安定な生ポインタで保持する。アプリ生存＝コントロール生存のため明示解放せず OS へ委ねる |
-
-`CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。
 
 ---
 
@@ -31,29 +43,53 @@ pub struct AddressBar {
 
 いずれも `AddressBarOperation`（`components/specs.rs`）のメソッドです。`UIComponents` は本トレイトの trait object として保持するため、UI 層からの呼び出しはすべてここを通ります。
 
+Omnibar 化で後から追加されたメソッドには**トレイト側に no-op（`get_cur_sel` は `None`）の既定実装**があります。テスト用の `MockAddressBar` は既定実装のままで足りるため、モックを増改築せずにモードを追加できます。
+
+### 3.1 パス表示・入力
+
 | メソッド | 説明 |
 | --- | --- |
-| `get_handle()` | `HWND` を返す |
+| `get_handle()` | `HWND` を返す。フォーカス判定（`IsChild` で EDIT 子まで含める）や配置に使う |
 | `set_focus()` | フォーカスを移す |
-| `invalidate()` | 再描画をスケジュールする |
-| `resize(x, y, w, h)` | 位置・サイズを変更する |
-| `set_path(path)` | 編集フィールドのテキストを設定する |
-| `get_path()` | 編集フィールドの現在テキストを返す |
-| `get_selected_history()` | ドロップダウン選択項目のテキストを返す |
-| `add_history(path)` | ドロップダウンにパス履歴を追加する |
+| `set_path(path)` | 編集フィールドのテキストを設定する（`SetWindowTextW`）。現在パスの同期は `StatusUiController::refresh_address_drive_bar` が行い、入力中の上書きは `force` 引数で抑止する（#531） |
+| `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `Command` / `Search` / `Mark` モードでは**パスではなく照合語**が返る |
 | `select_all()` | 編集フィールド内のテキストを全選択する |
+| `delete_word_backwards()` | 直前のパスセグメントを削除する。**現状どこからも呼ばれていない**（§4） |
+
+### 3.2 ドロップダウン項目
+
+| メソッド | 説明 |
+| --- | --- |
+| `add_history(path)` | 履歴を追加する。実装は `add_history_display(path, path)` へ委譲する |
+| `add_history_display(display, nav)` | **表示テキストと遷移先を分けて**先頭へ追加する。`display` はドロップダウンに出す文字列（ホーム/セクションノード #656 はローカライズ名）、`nav` は `VirtualPath::from_string()` でパースできる文字列で、`CB_SETITEMDATA` に `Box<String>` として持たせる。重複排除は `nav` 基準（表示名が同じでも遷移先が違う項目を誤削除しない） |
+| `add_plain_item(text)` | itemdata を持たない素の項目を**末尾へ**追加する（#42 コマンド候補） |
+| `clear_items()` | 項目を全消去する。itemdata の `Box<String>` もここで解放する |
+| `get_selected_history()` | 選択項目の**遷移先**を返す。itemdata に `nav` があればそれを、無ければ項目テキストをフォールバックで返す |
+| `get_cur_sel()` | 現在の選択インデックス（未選択は `None`）。`Command` モードで実行するコマンドの決定に使う |
+| `show_dropdown()` | ドロップダウンを開く（#42 コマンド候補の表示） |
+| `close_dropdown()` | ドロップダウンを閉じる。`Filter` / `Search` / `Mark` 中は履歴表示が照合語入力と意味衝突するため抑止する |
+
+### 3.3 モード表示・外観・レイアウト
+
+| メソッド | 説明 |
+| --- | --- |
+| `set_visible(visible)` | 可視/不可視を切り替える（#676）。`OmnibarMode::uses_edit_control()` の値で `BreadcrumbBar` と排他に切り替わる。**パンくず化の核** |
+| `set_cue_banner(text)` | プレースホルダ（cue banner）を設定/解除する（#644 のモード表示）。COMBOBOX 自体は `EM_SETCUEBANNER` を受けないため、実装は `GetComboBoxInfo` で得た EDIT 子（`hwndItem`）へ転送する。文言は Fluent の `omnibar-*-placeholder` |
 | `apply_font(font)` | フォントを適用する |
-| `set_item_height(index, height)` | ドロップダウンアイテムの高さを設定する |
-| `delete_word_backwards()` | Ctrl+Backspace で単語単位削除する |
+| `set_item_height(index, height)` | ドロップダウンアイテムの高さを設定する。`index = -1` で編集フィールドの高さを決める |
 | `apply_dark_mode(is_dark, text, bg)` | ダークテーマへ追随させる（#833）。詳細は §8 |
+| `invalidate()` | 再描画をスケジュールする。**現状の呼び出し元なし** |
+| `resize(x, y, w, h)` | 位置・サイズを変更する。**現状の呼び出し元なし**（配置は `main_window_layout` が `get_handle()` に対して `DeferWindowPos` で行う） |
 
 ---
 
-## 4. 単語削除の仕様
+## 4. 単語削除の仕様（現状は未接続）
 
-`delete_word_backwards()` は Ctrl+Backspace に対応するカスタム実装です。`\`・`/`・`:` をパス区切り文字として認識し、直前のパスセグメントを削除します。
+`delete_word_backwards()` は Ctrl+Backspace を意図したカスタム実装で、`\`・`/`・`:`・空白・タブを区切り文字として認識し、直前のセグメントを削除します。カーソル位置は `EM_GETSEL` / `EM_SETSEL` で操作します。
 
-Win32 の `EM_GETSEL` / `EM_SETSEL` でカーソル位置を操作します。
+ただし**このメソッドは現状どこからも呼ばれておらず、Ctrl+Backspace は無反応です**。`AddressBarKeyHandler` は Ctrl+Backspace を「モードをリセットしてメインウィンドウへ転送」する扱いにしており（`keyboard/handlers/address_bar.rs`）、転送先の `handle_navigation` は Ctrl 押下時の `VK_BACK` を親移動から意図的に除外します。その後は束縛テーブル（`binding.rs` の `BINDINGS`）にも該当 chord が無いため、`dispatch` の末尾で消費されて終わります。キーは COMBOBOX の既定処理にも渡りません。
+
+> 実装側の定数 `EM_GETSEL` / `EM_SETSEL` も `WM_USER` / `WM_USER + 1` としてローカル定義されており、Win32 の実値（`0x00B0` / `0x00B1`）と異なります。結線とあわせて #1139 で扱います。
 
 ---
 
@@ -61,15 +97,27 @@ Win32 の `EM_GETSEL` / `EM_SETSEL` でカーソル位置を操作します。
 
 | メッセージ | 用途 |
 | --- | --- |
-| `CB_ADDSTRING` | 履歴項目を追加 |
+| `CB_INSERTSTRING` | 履歴/登録フォルダー項目を**先頭へ**挿入（`add_history_display`） |
+| `CB_ADDSTRING` | 素の項目を**末尾へ**追加（`add_plain_item`＝コマンド候補） |
+| `CB_SETITEMDATA` / `CB_GETITEMDATA` | 履歴項目の遷移先文字列（`Box<String>` の生ポインタ）の格納・取得 |
+| `CB_GETCOUNT` | 項目数の取得（重複排除・全消去の走査） |
+| `CB_DELETESTRING` | 項目の削除（重複排除・`clear_items`） |
 | `CB_SETEDITSEL` | 編集フィールドを全選択 |
 | `CB_GETCURSEL` | ドロップダウン選択インデックス取得 |
-| `CB_GETLBTEXTLEN` / `CB_GETLBTEXT` | 項目テキスト取得 |
+| `CB_GETLBTEXTLEN` / `CB_GETLBTEXT` | 項目テキスト取得（itemdata が無いときのフォールバック） |
 | `CB_SETITEMHEIGHT` | アイテム高さ設定 |
-| `EM_GETSEL` / `EM_SETSEL` | 単語削除用カーソル操作 |
+| `CB_SHOWDROPDOWN` | ドロップダウンの開閉（`show_dropdown` / `close_dropdown`） |
+| `EM_SETCUEBANNER` | プレースホルダ設定。COMBOBOX ではなく EDIT 子（`hwndItem`）へ送る |
+| `EM_GETSEL` / `EM_SETSEL` | 単語削除用カーソル操作（§4 のとおり現状は未接続） |
 | `WM_SETFONT` | フォント適用 |
 | `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` | サブクラスで受け、ダーク時に暗色ブラシ・文字色を返す（#833、§8） |
 | `WM_NCDESTROY` | サブクラスを解除する（`RemoveWindowSubclass`） |
+
+補足：
+
+- `CB_RESETCONTENT` は**使いません**。リストと EDIT の両方を消すため、コマンドモードの候補再構築で入力中の照合語まで失われます。`clear_items()` は末尾から `CB_DELETESTRING` を繰り返します。
+- `set_path` / `get_path` はメッセージではなく `SetWindowTextW` / `GetWindowTextLengthW` + `GetWindowTextW` を使います（COMBOBOX に送ると編集フィールドが対象になります）。
+- EDIT 子・ドロップダウンリストの `HWND` は `GetComboBoxInfo`（`hwndItem` / `hwndList`）で取得します。
 
 ---
 
@@ -78,7 +126,13 @@ Win32 の `EM_GETSEL` / `EM_SETSEL` でカーソル位置を操作します。
 | 依存先 | 用途 |
 | --- | --- |
 | `window_state/ui_components.rs` | `UIComponents` 内で `Option<Box<dyn AddressBarOperation>>` として保持（#983。本物は実 HWND を要求するため、テストでは `MockAddressBar` を差し込む） |
-| `presentation/theme` | フォント情報 |
+| `window_state/omnibar_controller.rs` | モード遷移の唯一の入口（#644 / #676）。可視切替・cue banner・候補投入・履歴復元をここから呼ぶ |
+| `window_state/status_ui_controller.rs` | `set_path` による現在パス同期。`force` 引数で入力中の上書きを抑止する（#531） |
+| `command_handler/control.rs` | COMBOBOX の通知（`CBN_EDITCHANGE` / `CBN_DROPDOWN` / `CBN_KILLFOCUS` 等）を受けて `OmnibarController` へ振り分ける |
+| `keyboard/handlers/address_bar.rs` | アドレスバーにフォーカスがある間の ↑/↓（履歴・登録フォルダー循環）と Enter/Esc の前処理 |
+| `windows/main_window_layout.rs` | 配置（`get_handle()` + `DeferWindowPos`）とアイテム高さの決定 |
+| `presentation/dark_mode` | `allow_dark_mode_for_window`（#833） |
+| `presentation/theme` | フォント・配色（`text_primary` / `layer_fill_default`）の供給元。`layout_controller` 経由で渡る |
 
 ---
 
@@ -86,12 +140,13 @@ Win32 の `EM_GETSEL` / `EM_SETSEL` でカーソル位置を操作します。
 
 - `handle` は親ウィンドウの破棄に伴い自動破棄されます。
 - `theme`（`ComboTheme`）は生ポインタで保持しつつ明示解放しません（アプリ生存＝コントロール生存で、プロセス終了時に OS が回収）。サブクラスの `WM_NCDESTROY` と Drop の二重解放を避けるための割り切りです。ダーク時の背景ブラシは `apply_dark_mode` がテーマ変更のたびに旧ブラシを破棄して作り直します。
+- 履歴項目の itemdata は `Box<String>` を `Box::into_raw` した生ポインタです。解放するのは `add_history_display` の重複排除と `clear_items()` の 2 箇所だけで、ウィンドウ破棄時には回収しません（`theme` と同じくプロセス終了に委ねる割り切り）。項目を削除する経路を増やすときは、`CB_DELETESTRING` の前に `CB_GETITEMDATA` で取り出して `Box::from_raw` する手順を必ず踏んでください。
 
 ---
 
 ## 8. Mica ヘッダー帯上の編集モードとダーク追随（#822 / #833）
 
-`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（Path 編集 / Filter / Command / Search / Mark）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
+`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（`Edit` / `Filter` / `Command` / `Search` / `Mark`）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
 
 ### 8.1 退色（案A：編集中はフレーム延長を 0 に畳む）
 
