@@ -12,8 +12,7 @@ fn test_request_create_dir() {
     let target_path = PathBuf::from("C:\\test\\new_dir");
     service.request_create_dir(target_path.clone(), fs.clone(), None);
 
-    // Wait for worker thread
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -41,8 +40,7 @@ fn test_request_create_dir_nested() {
     let target_path = PathBuf::from("C:\\test\\a\\b\\c");
     service.request_create_dir(target_path.clone(), fs.clone(), None);
 
-    // Wait for worker thread
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -71,7 +69,7 @@ fn test_request_create_file() {
     // 渡すのは基底名。衝突が無いのでそのまま使われる（#1079）。
     service.request_create_file(parent_path.clone(), "New File".to_string(), fs.clone());
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CREATE_FILE);
 
     let calls = fs.get_calls();
 
@@ -111,7 +109,7 @@ fn test_request_delete_items() {
     ];
     service.request_delete_items(targets.clone(), vec![], fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -144,7 +142,7 @@ fn test_request_delete_items_permanently() {
     ];
     service.request_delete_items_permanently(targets.clone(), vec![], fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -179,7 +177,7 @@ fn test_request_copy_items() {
         None,
     );
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -218,7 +216,7 @@ fn test_request_move_items() {
         None,
     );
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::MOVE_ITEMS);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -250,7 +248,7 @@ fn test_request_rename() {
     let new_name = "new.txt".to_string();
     service.request_rename(target.clone(), new_name.clone(), fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::RENAME);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -296,7 +294,7 @@ fn test_request_batch_rename() {
     );
     service.request_batch_rename(plan, fs.clone());
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::BATCH_RENAME);
 
     // 実行対象（old1/old2）のみ rename され、Unchanged の keep.txt は触られない。
     let renames: Vec<_> = fs
@@ -346,7 +344,8 @@ fn test_request_batch_rename_no_applicable_returns_none() {
     );
     let job_id = service.request_batch_rename(plan, fs.clone());
 
-    thread::sleep(Duration::from_millis(100));
+    // 実行対象が 0 件なのでジョブは投入されない（`request_batch_rename` はワーカーへ渡す前に
+    // 同期で判定して `None` を返す）。待つ対象が無いため待ち合わせも不要。
 
     assert!(job_id.is_none());
     assert!(fs.get_calls().is_empty());
@@ -363,7 +362,7 @@ fn test_request_change_attributes() {
     let attrs = 123;
     service.request_change_attributes(vec![(target.clone(), attrs)], fs.clone());
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CHANGE_ATTRIBUTES);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -396,7 +395,7 @@ fn test_request_change_attributes_multi() {
     let b = PathBuf::from("C:\\test\\b.txt");
     service.request_change_attributes(vec![(a.clone(), 1), (b.clone(), 2)], fs.clone());
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CHANGE_ATTRIBUTES);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 2);
@@ -427,7 +426,7 @@ fn test_request_update_timestamps_multi() {
     };
     service.request_update_timestamps(vec![(a.clone(), ts), (b.clone(), ts)], fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::UPDATE_TIMESTAMPS);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 2);
@@ -475,7 +474,7 @@ fn test_update_timestamps_partial_failure_reports_applied_subset() {
         None,
     );
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::UPDATE_TIMESTAMPS);
 
     // 失敗した 2 件目で停止し、3 件目は試行しない。
     let calls = fs.get_calls();
@@ -512,7 +511,7 @@ fn test_request_duplicate_item() {
         None,
     );
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -544,7 +543,7 @@ fn test_request_compress_items() {
     let dst = PathBuf::from("C:\\dst\\archive.zip");
     service.request_compress_items(srcs.clone(), fs.clone(), dst.clone(), fs.clone());
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -576,7 +575,7 @@ fn test_request_extract_items() {
     let dst = PathBuf::from("C:\\dst");
     service.request_extract_items(src.clone(), fs.clone(), dst.clone(), fs.clone());
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::EXTRACT_ITEMS);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -609,7 +608,7 @@ fn test_request_create_file_resolves_unique_name() {
     let parent_path = PathBuf::from("C:\\test");
     service.request_create_file(parent_path.clone(), "New File".to_string(), fs.clone());
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CREATE_FILE);
 
     let calls = fs.get_calls();
     let create_call = calls
@@ -632,31 +631,49 @@ fn test_request_empty_lists_no_call() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    service.request_delete_items(vec![], vec![], fs.clone(), None);
-    service.request_copy_items(
-        vec![],
-        vec![],
-        fs.clone(),
-        PathBuf::from("C:\\dst"),
-        fs.clone(),
-        None,
+    // 空リストはいずれもジョブを投入しない（`request_*` はワーカーへ渡す前に同期で弾く）。
+    // 待つ対象が無いため待ち合わせは不要だが、その代わりに「投入されなかったこと」を
+    // 戻り値の `None` で直接押さえる。`fs.get_calls()` が空であることだけを見ていると、
+    // ジョブが投入されていてもワーカーが動く前に読んだだけで緑になり得る。
+    assert!(
+        service
+            .request_delete_items(vec![], vec![], fs.clone(), None)
+            .is_none()
     );
-    service.request_move_items(
-        vec![],
-        vec![],
-        fs.clone(),
-        PathBuf::from("C:\\dst"),
-        fs.clone(),
-        None,
+    assert!(
+        service
+            .request_copy_items(
+                vec![],
+                vec![],
+                fs.clone(),
+                PathBuf::from("C:\\dst"),
+                fs.clone(),
+                None,
+            )
+            .is_none()
     );
-    service.request_compress_items(
-        vec![],
-        fs.clone(),
-        PathBuf::from("C:\\test.zip"),
-        fs.clone(),
+    assert!(
+        service
+            .request_move_items(
+                vec![],
+                vec![],
+                fs.clone(),
+                PathBuf::from("C:\\dst"),
+                fs.clone(),
+                None,
+            )
+            .is_none()
     );
-
-    thread::sleep(Duration::from_millis(100));
+    assert!(
+        service
+            .request_compress_items(
+                vec![],
+                fs.clone(),
+                PathBuf::from("C:\\test.zip"),
+                fs.clone(),
+            )
+            .is_none()
+    );
 
     let calls = fs.get_calls();
     // None of these should have resulted in a call to MockFileSystem
@@ -677,7 +694,7 @@ fn test_job_manager_error_handling() {
     let target_path = PathBuf::from("C:\\test\\fail");
     service.request_create_dir(target_path.clone(), fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
@@ -703,7 +720,7 @@ fn test_disk_full_error() {
 
     service.request_create_dir(target_path, fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
@@ -725,7 +742,7 @@ fn test_permission_denied_error() {
 
     service.request_delete_items(vec![target_path], vec![], fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
@@ -747,7 +764,7 @@ fn test_path_too_long_error() {
 
     service.request_create_dir(long_path, fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
@@ -769,7 +786,7 @@ fn test_locked_file_error() {
 
     service.request_delete_items(vec![locked_file], vec![], fs.clone(), None);
 
-    thread::sleep(Duration::from_millis(100));
+    notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
@@ -794,7 +811,6 @@ fn test_error_notification_op_types_for_critical_ops() {
         fs.clone(),
         None,
     );
-    thread::sleep(Duration::from_millis(100));
 
     // Copy error
     service.request_copy_items(
@@ -805,7 +821,6 @@ fn test_error_notification_op_types_for_critical_ops() {
         fs.clone(),
         None,
     );
-    thread::sleep(Duration::from_millis(100));
 
     // Move error
     service.request_move_items(
@@ -816,7 +831,10 @@ fn test_error_notification_op_types_for_critical_ops() {
         fs.clone(),
         None,
     );
-    thread::sleep(Duration::from_millis(100));
+
+    // 3 ジョブとも既定の Exclusive レーン（直列キュー）なので、投入順に完了する。
+    // 通知の並びまで検証するため、op_type ではなく件数で待つ。
+    notifier.wait_for_completion_count(3);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 3);

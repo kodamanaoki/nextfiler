@@ -210,14 +210,15 @@ fn test_job_manager_tracks_status() {
 
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
-    let manager = JobManager::new(notifier);
+    let manager = JobManager::new(notifier.clone());
 
     let id = manager
         .request_create_dir(PathBuf::from("C:\\test\\d"), fs, None)
         .expect("create_dir はジョブを投入するはず");
 
-    // ワーカーが完了するまで待つ
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    // ワーカーが完了するまで待つ。registry からの削除は `notify_complete` より前に行われるため、
+    // 完了通知を観測した時点で `job_status` は確実に `None` を返す。
+    notifier.wait_for_completion(file_op::CREATE_DIR);
 
     // registry は実行中追跡専用のため、完了したジョブのエントリは削除され `None` を返す（#450）。
     assert_eq!(manager.job_status(id), None);

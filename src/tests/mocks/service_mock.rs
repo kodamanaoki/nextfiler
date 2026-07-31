@@ -30,6 +30,65 @@ impl CapturingFileOperationNotifier {
             transfer_undos: Arc::new(Mutex::new(Vec::new())),
         }
     }
+
+    /// `JobManager` に投入した `op_type` のジョブが完了するまで待つ。
+    ///
+    /// `JobManager::run_job` はジョブ本体（＝`MockFileSystem` への呼び出し）を実行した**後**に
+    /// `notify_complete` するため、完了通知が届いた時点で `MockFileSystem::get_calls()` への
+    /// 記録は済んでいる。また registry からの削除も `notify_complete` より前なので、
+    /// 通知を観測した時点で `JobManager::job_status()` は確実に `None` を返す（#450）。
+    ///
+    /// 固定 sleep で待つと、他のビルドで混んだマシンでは待ち足りずにフレーキーになるため、
+    /// 条件が満たされるまでポーリングする（#1076 / #1143）。
+    ///
+    /// 完了通知はレーンを問わず全ジョブが同じ `FileOperationNotifier` に流すので、
+    /// 通知の件数ではなく `op_type` で目的のジョブを特定する（別種のジョブの完了で
+    /// 待ちを抜けると、固定 sleep と同じフレーキーに戻る）。
+    ///
+    /// 待ちの目印は `completions` への push。`notify_complete` は**それ以外の記録
+    /// （`transfer_undos`）を先に済ませてから** `completions` へ push する契約なので、
+    /// この待ちを抜けた時点でどの記録も読める。
+    pub fn wait_for_completion(&self, op_type: usize) {
+        self.wait_until(
+            || {
+                self.completions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(completed_op, _)| *completed_op == op_type)
+            },
+            &format!("op_type={op_type} のジョブ完了通知"),
+        );
+    }
+
+    /// 完了通知が `count` 件たまるまで待つ。
+    ///
+    /// 同一テストが複数ジョブを投入し、`completions` の**並び**まで検証する場合に使う
+    /// （`op_type` 単位で待つと、まだ届いていない後続ジョブを取りこぼす）。
+    pub fn wait_for_completion_count(&self, count: usize) {
+        self.wait_until(
+            || self.completions.lock().unwrap().len() >= count,
+            &format!("{count} 件のジョブ完了通知"),
+        );
+    }
+
+    /// `cond` が真になるまでポーリングする。タイムアウト時は何を待っていたかを示して panic する。
+    fn wait_until(&self, cond: impl Fn() -> bool, waiting_for: &str) {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            if cond() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{waiting_for} が {TIMEOUT:?} 以内に届かなかった"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
 }
 
 unsafe impl Send for CapturingFileOperationNotifier {}
@@ -48,8 +107,12 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         transfer_undo: Option<crate::application::job_manager::TransferUndoInfo>,
     ) {
         let res: Result<(), String> = result.map_err(|e| e.to_string());
-        self.completions.lock().unwrap().push((op_type, res));
+        // `completions` への push は**最後**に行う。`wait_for_completion` はこれを完了の
+        // 目印にしているので、先に他の記録を済ませておかないと、待ちを抜けた側が
+        // `transfer_undos` をまだ空の状態で読んでしまう（記録先が別の Mutex なので、
+        // 目印より後に push すると順序が保証されない）。
         self.transfer_undos.lock().unwrap().push(transfer_undo);
+        self.completions.lock().unwrap().push((op_type, res));
     }
 }
 
