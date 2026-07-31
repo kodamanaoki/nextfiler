@@ -689,10 +689,24 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+    fn on_destroy(&mut self, window: HWND) -> LRESULT {
         if let Some(font) = self.owned_font.take() {
             unsafe {
                 let _ = DeleteObject(font.into());
+            }
+        }
+        // 子より先にアイコンを壊さないよう、まず STATIC から外してから解放する
+        // （`STM_SETICON` は所有権を移さないので解放はこちらの責務）。
+        for ids in [&ID_SRC, &ID_DEST] {
+            if let Ok(ctrl) = unsafe { GetDlgItem(Some(window), ids.icon) } {
+                unsafe {
+                    SendMessageW(
+                        ctrl,
+                        STM_SETICON,
+                        Some(windows::Win32::Foundation::WPARAM(0)),
+                        None,
+                    );
+                }
             }
         }
         for icon in std::mem::take(&mut self.icons) {
