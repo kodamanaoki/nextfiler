@@ -56,34 +56,59 @@ font_size = 12
 | --- | --- |
 | `Theme` | 実行時のテーマ情報（`mode`, `font_family`, `font_size`, `dpi`）と現在の `ColorTokens`。`ThemeConfig` から `Theme::new()` で構築 |
 | `ColorTokens` | **アプリ内の描画色の単一ソース**（`theme/color_tokens.rs`）。ライト/ダークは Fluent 実値を不透明な下地へ事前合成して作り、ハイコントラストは `SystemColors` から作る（§2.5） |
-| `TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` | 各コンポーネントの配色。いずれも `from_tokens(&ColorTokens)` による薄い導出ビュー |
-| `TipPalette` / `ToastColors` / `PreviewColors` | 同じく `from_tokens(&ColorTokens)` の導出ビュー。自前描画のポップアップ・ペイン（InfoTip #896 / トースト #1108 / プレビュー #1109）は `theme.rs` ではなく各コンポーネント側に配色型を持つ |
+| `TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` | 各コンポーネントの配色。いずれも `from_tokens(&ColorTokens)` による薄い導出ビュー。この 4 つだけは `theme.rs` に同居し、`Theme` のアクセサ（`tab_colors()` など）から取る |
+| `Palette` | 一覧ビュー（`itemviews/item_list_view.rs`）の行・ヘッダー配色。list / tree の両モードを 1 つの型で賄う（`tree_sel_*` を併せ持つ）。ビューの内部でしか使わないため型も `from_tokens` も非公開 |
+| `TipPalette` / `ToastColors` / `PreviewColors` | 同じく `from_tokens(&ColorTokens)` の導出ビュー。自前描画のポップアップ・ペイン（InfoTip #896 / トースト #1108 / プレビュー #1109）は `theme.rs` ではなく各コンポーネント側に配色型を持ち、`apply_theme_all` が各 `HWND` へ配る（§5.2） |
+| `MenuIconStyle` | メニュー項目アイコン（#678）のグリフ色とキャンバス寸法（`components/menu_builder.rs`）。**`from_tokens` が `Option` を返す唯一の導出**で、ハイコントラストでは `None`＝アイコンを付けない（#1110, §2.5.5）。メニューは開くたびに組み直すため配布の配線は無い |
 
 ---
 
-## 2. theme.rs の責務
+## 2. theme モジュールの構成と責務
 
-カラーパレット・フォント生成・ダークモード適用をまとめる。
+配色・フォント生成・ダークモード適用をまとめる。単一ファイルではなく、`theme.rs` と
+`theme/` サブモジュールに分かれる。
+
+| ファイル | 持ち物 |
+| --- | --- |
+| `theme.rs` | `ThemeMode` / `Theme`（実行時状態と Win32 への適用）、`theme.rs` に同居する 4 つの配色ビュー（`TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors`）、システム状態の判定（`is_system_dark_mode()` / `is_high_contrast()` / `effective_mode()`） |
+| `theme/color_tokens.rs` | `ColorTokens`（描画色の単一ソース）と `AccentColors` / `SystemColors` / `system_accent()`、および合成ヘルパー（#671） |
+| `theme/typography.rs` | `TextStyle`（Windows 11 タイプランプ）と `create_font()`。フェイス搭載判定とフォールバックもここ（#673） |
+
+`AccentColors` / `ColorTokens` / `SystemColors` / `TextStyle` は `theme.rs` が `pub use` で
+再エクスポートするため、利用側は `presentation::theme::` から直接使える。
+
+`Theme` のメソッド:
 
 | メソッド | 役割 |
 | --- | --- |
-| `Theme::new(config)` | `ThemeConfig` から実行時 `Theme` を構築 |
+| `Theme::new(config)` | `ThemeConfig` から実行時 `Theme` を構築。末尾で `refresh_colors()` を呼ぶ |
 | `scale(v)` | 96 DPI 基準値を現在 DPI へスケール |
-| `create_font(...)` | フォント・サイズ・DPI から `HFONT` を生成（テキスト用） |
+| `dpi()` | 現在の DPI（`scale` の逆算などに使う） |
+| `create_font()` | 本文（`TextStyle::Body`）の `HFONT` を生成。メイン UI（リスト・ツリー・アドレスバー等）用 |
 | `create_text_font(style)` | タイプランプの `TextStyle` に沿った `HFONT` を生成 |
-| `create_system_menu_font(...)` | システムメニューフォント（ツールバー用）を生成 |
+| `create_system_menu_font()` | システムメニューフォント（`NONCLIENTMETRICSW::lfMenuFont`）を現在 DPI へ再スケールして生成 |
 | `colors()` | 現在の `ColorTokens`。アプリ内の描画色はすべてここから導出する |
 | `refresh_colors()` | モード・アクセント・ハイコントラストを読み直してトークンを再構築 |
 | `tab_colors()` / `command_bar_colors()` / `breadcrumb_colors()` / `drive_bar_colors()` | トークンから各コンポーネントの配色を導出 |
 | `apply_dark_mode_to_window(hwnd)` | `SetWindowTheme` でコントロールにダークモードを適用 |
 | `apply_window_frame_attributes(hwnd, header_height, extend)` | タイトルバーの明暗（`DWMWA_USE_IMMERSIVE_DARK_MODE`）と Mica（`DWMWA_SYSTEMBACKDROP_TYPE`）＋ヘッダー帯のフレーム延長。戻り値は Mica の受理可否 |
+| `set_header_frame_extension(hwnd, top)` | フレーム延長量だけを 0↔帯高さで切り替える軽い入口（#833）。DWM 属性は触らず、Mica 受理可否の再問い合わせもしない |
 | `get_current_mode()` | 実効モード。`System` はレジストリから解決し、ハイコントラスト中は常に `Light` |
 | `is_high_contrast()` | 最後の `refresh_colors()` 時点でハイコントラストだったか |
 
+フォント生成 3 種はいずれも**呼び出し元が `DeleteObject` で解放する責任**を持つ
+（`apply_theme_all` は差し替え前に旧ハンドルを破棄する。§5.2）。
+
 `is_system_dark_mode()` は
 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の
-`AppsUseLightTheme`（0=ダーク, 1=ライト）を読み、OS のダークモード状態を判定する。`System` モードでは
+`AppsUseLightTheme`（0=ダーク, 1=ライト）を読み、OS のダークモード状態を判定する。読みは
+`infrastructure::registry::RegKey` 経由（#1071）で、キーが開けない・値が無い・型が違う場合は
+**ライト扱い**へ落とす（Windows 側の既定＝値未設定はライト、と一致させるため）。`System` モードでは
 この値を**毎回動的に読む**。
+
+設定モード・ハイコントラスト・OS のダーク設定から実効モードを決める規則そのものは、
+`Theme` から切り出した純関数 `effective_mode(mode, high_contrast, system_dark)` に置いてある。
+ハイコントラストは OS 設定なのでテストから作れないが、決定規則はこの関数で固定できる（#905）。
 
 ---
 
@@ -105,13 +130,16 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 | 文字（`text_primary` / `text_secondary`） | `COLOR_WINDOWTEXT`（補助テキストも弱めない） |
 | 無効な文字（`text_disabled`） | `COLOR_GRAYTEXT` |
 | 線（`divider_stroke_default` / `control_stroke_*` / `focus_stroke`） | `COLOR_WINDOWTEXT` |
-| 選択（`selection_fill` 系・`accent_fill_default`） | `COLOR_HIGHLIGHT` |
-| 選択の文字（`selection_text`） | `COLOR_HIGHLIGHTTEXT` |
+| 選択の面（`selection_fill` 系・`tree_selection_*`・`accent_fill_default`） | `COLOR_HIGHLIGHT` |
+| 選択面の上の前景（`selection_text` / `selection_stroke`） | `COLOR_HIGHLIGHTTEXT`（枠も、自分が乗る面ではなくその面の文字色から採る） |
 | hover の枠（`hover_stroke`） | `COLOR_HOTLIGHT` |
 | hover の面（`list_hover_fill` / `subtle_fill_*`） | 地と同色（＝塗っても何も出ない） |
 | 状態を示す 4 色（`system_fill_critical` / `success` / `caution` / `attention`） | 4 本とも `COLOR_HOTLIGHT`（＝色では分かれない） |
 
 `SystemFillColor*` の 4 本（WinUI の InfoBar / InfoBadge と同じ用途。ライト / ダークは対の実値を持つ）は、ハイコントラストでは同値へ潰してあります。「見える／見えない」の 2 値で組まれた配色に、4 種を塗り分ける中間色が無いためです。この 4 色に頼る表現は**色以外の軸**で区別を作る必要があり、トースト（#1108）は種別グリフの形で区別しています。
+
+アクセント 7 色（`accent`）はハイコントラストでは参照しない。型を満たすために既定値
+（`AccentColors::DEFAULT`）を入れてあるだけで、この配色から色は生まれない。
 
 `SystemColors` を引数に切り出しているのは、`ColorTokens::high_contrast` を純関数に保って
 ハイコントラストでない開発機／CI でも導出規則を検証できるようにするため。
@@ -160,8 +188,9 @@ hover を枠にするのは、**前景色を差し替えられない箇所があ
 
 ### 2.5.4 動的切替
 
-`main_window/layout.rs` が次の 3 経路から `LayoutController::apply_theme_all` を呼ぶ。
-`apply_theme_all` は冪等なので、同じ切替で複数届いても構わない。
+配色の切替は `main_window/layout.rs` の次の 3 経路が `LayoutController::apply_theme_all` を呼ぶ
+（同ファイルにはこのほかに `WM_DPICHANGED` の経路もある）。`apply_theme_all` は冪等なので、
+同じ切替で複数届いても構わない。
 
 | メッセージ | 契機 |
 | --- | --- |
@@ -220,9 +249,13 @@ pub mod app_mode {
 }
 ```
 
-`uxtheme.dll` のハンドルと関数ポインタは `OnceLock` でキャッシュする。主な公開関数は
-`set_preferred_app_mode()`（起動時に 1 回）、`allow_dark_mode_for_window()`（`SetWindowTheme` の前）、
-`flush_menu_themes()`（モード変更後）。
+`uxtheme.dll` のハンドルと関数ポインタは `OnceLock` でキャッシュする。公開関数は 3 本:
+
+| 関数 | 呼ぶ場所 |
+| --- | --- |
+| `set_preferred_app_mode(mode)` | `main.rs` の起動処理（ウィンドウ生成前）と、以降は `apply_theme_all` が**毎回**（§5.2 の 2）。内部で `RefreshImmersiveColorPolicyState`（序数 104）も続けて呼ぶため、104 に単独のラッパーは無い |
+| `allow_dark_mode_for_window(hwnd, allow)` | `SetWindowTheme` の前（`Theme::apply_dark_mode_to_window` の中） |
+| `flush_menu_themes()` | モード変更後（`apply_theme_all`） |
 
 ---
 
@@ -232,14 +265,44 @@ pub mod app_mode {
 
 ```rust
 pub struct ThemeState {
-    pub theme: Theme,              // 実行時テーマ
-    pub language: Option<String>,  // 現在の言語設定
-    pub h_font: Option<HFONT>,     // UI テキスト用フォント
-    pub ui_font: Option<HFONT>,    // システムメニュー（ツールバー）用フォント
+    pub theme: Theme,                 // 実行時テーマ
+    pub language: Option<String>,     // 現在の言語設定
+    pub h_font: Option<HFONT>,        // 本文（Body 14px）。リスト・ツリー等
+    pub ui_font: Option<HFONT>,       // システムメニュー（アドレスバー・ツールバー・パンくず・タブ）
+    pub caption_font: Option<HFONT>,  // 補助情報（Caption 12px）。ステータスバー（#673）
 }
 ```
 
-`update_dpi(dpi)` で `theme.dpi` を更新し、フォント再生成に備える。
+`update_dpi(dpi)` で `theme.dpi` を更新し、フォント再生成に備える。3 本のフォントはいずれも
+`apply_theme_all` が破棄→再生成する（§5.2 の 5）。
+
+---
+
+## 4.5 ダイアログの配色（dialog_theme.rs, #903）
+
+`src/presentation/dialogs/` のダイアログは真の Win32 ダイアログではなく、自前クラスの
+ポップアップウィンドウ。したがって `WM_CTLCOLORDLG` は飛ばず、地は `WNDCLASS.hbrBackground`
+（`COLOR_WINDOW+1` 固定）で塗られてしまう。ダークモードは共通 wnd_proc が
+①`WM_ERASEBKGND` を自前で塗る ②`WM_CTLCOLOR*` へ暗色ブラシを返す
+③`WM_CREATE` 後に子コントロールへ `SetWindowTheme` を配る、の 3 点で実現する。
+`dialog_theme.rs` はその配色（`DialogPalette`）とブラシを一元管理する。
+
+ダイアログ側はメインウィンドウの `Theme` を持たないため、値は `publish(mode, accent)` で
+モジュール内の `static` キャッシュへ流し込む（`apply_theme_all` の 3）。`accent` を引数で渡すのは、
+問い合わせのたびに WinRT の `UISettings` を叩かずにトークンを組み直せるようにするため。
+
+| 面 | 由来 |
+| --- | --- |
+| ダーク | `ColorTokens::new(true, accent)` から導出（メイン UI と同じトークン） |
+| ライト | 現行描画が使っている `GetSysColor` の写しそのもの。既存ダイアログのレイアウトが白地（`COLOR_WINDOW`）前提で組まれているため、見た目を変えない |
+
+実効モード（`ThemeMode::System` の解決）を決めるのは `apply_to_dialog`、すなわち**ダイアログを
+作る瞬間の 1 点だけ**。決めた値はウィンドウプロパティへ焼き付けられ、その窓が閉じるまで変わらない
+（以後の描画は `palette_for(hwnd)` が凍結値を読む）。
+問い合わせのたびに解決し直すと、開いたままの窓で地と `WM_CTLCOLOR*` だけが新モードへ動き、
+`SetWindowTheme` を作成時にしか掛けていない子が旧モードで取り残されて混在する。凍結すれば
+開いている窓は最後まで一貫し、**次に開いた窓から**新しいモードになる。ハイコントラストでの
+振る舞いは §2.5.3 を参照。
 
 ---
 
@@ -250,16 +313,22 @@ pub struct ThemeState {
 `src/presentation/dialogs/settings_dialog/panel_theme.rs`。System / Light / Dark のラジオボタンで構成。
 初期状態は `config.theme.mode` を読んで該当ボタンをチェックする。OK まで設定には反映しない。
 
+フォント（`font_family` / `font_size`）は同じ `[theme]` セクションだが**別パネル**
+（`panel_font.rs` の `FontPanel`）が持つ。両パネルとも `config.theme` を clone→変更→格納する
+書き方で、設定ダイアログがパネルを index 順（テーマ=4 → フォント=5）に処理するため、
+互いの書き込みを壊さない。
+
 ### 5.2 反映の流れ
 
 ```text
 1. 設定ダイアログ OK
-     panel_theme::read_theme_mode(...) で "system"|"light"|"dark" を取得
-     config.theme.mode を更新 → config_repository で TOML 保存
+     各パネルの SettingsPanel::write_to_config(&mut config) を index 順に呼ぶ
+       ThemePanel → config.theme.mode / FontPanel → config.theme.font_family, font_size
+     config_store.save(&config) で TOML 保存（保存に失敗したら 2 へ進まない）
 2. post_app_message(main_window, AppMessage::SettingsChanged)   // WM_APP_DISPATCH で搬送
 3. メインウィンドウ（main_window/app_messages.rs）が受信
-     config を再ロード → Theme::new(&config.theme) で再構築
-     ThemeState.theme に反映
+     config_repository.load() で再ロード → Theme::new(&config.theme) で再構築
+     ThemeState.theme に反映（DPI は現在値を引き継ぐ）
      LayoutController::apply_theme_all(state, hwnd)
 ```
 
@@ -268,13 +337,20 @@ pub struct ThemeState {
 1. `theme.refresh_colors()` でカラートークンを組み直す（ダーク/ライト・アクセント・
    ハイコントラストをここで読み直す）
 2. `dark_mode::set_preferred_app_mode()` / `flush_menu_themes()` でアプリ全体ポリシーとメニューを更新
-3. `dialog_theme::publish()` でダイアログ側（#903）へ設定モードとアクセントを流し込む
-4. `theme.apply_window_frame_attributes()` でタイトルバーの明暗と Mica（ヘッダー帯のフレーム延長）を切替
-5. 既存フォントを破棄し、`create_font()` / `create_system_menu_font()` / `create_text_font()` で再生成
+   （ハイコントラスト中は設定が `Dark` でも `FORCE_LIGHT` を渡す。§2.5.3）
+3. `dialog_theme::publish()` でダイアログ側（#903, §4.5）へ設定モードとアクセントを流し込む
+4. `theme.apply_window_frame_attributes()` でタイトルバーの明暗と Mica（ヘッダー帯のフレーム延長）を切替。
+   戻り値（Mica 受理可否）を `header_mica_active` へ保持し、親クライアント領域を `InvalidateRect` する
+   （子に覆われない帯の隙間は、明示的に無効化しないと旧色が残る）
+5. 既存フォント 3 本を破棄し、`create_font()`（本文）/ `create_system_menu_font()`（メニュー）/
+   `create_text_font(TextStyle::Caption)`（補助情報）で再生成
 6. 各コントロール（ListView / TabControl / TreeView / StatusBar / AddressBar / Breadcrumb /
-   Toolbar / DriveBar）へ配色・フォントを適用
+   Toolbar / DriveBar）へ配色・フォントを適用。自前描画のもの（タブ・パンくず・コマンドバー＋
+   DriveBar）には DPI も併せて渡し、ヘッダー帯に載るパンくずとコマンドバーには Mica の実効値
+   （`header_mica_effective()`。Omnibar 編集中は `false`, #833）を配る
 7. 自前描画で `HWND` を別に持つもの（トースト #1108 / プレビューホスト #1109）へ配色を配る。
-   親クライアント領域の無効化は子ウィンドウへ伝播しないため、受け取った側が自身を無効化する
+   親クライアント領域の無効化は子ウィンドウへ伝播しないため、受け取った側が自身を無効化する。
+   プレビューホストへは DPI も同じ 1 点で渡す（余白・詳細ストリップ高も DPI から出るため, #1126）
 
 これにより、再起動なしでアプリ全体のテーマが切り替わる。**起動時・設定適用・システム設定変更
 （ライト/ダーク・アクセント・ハイコントラスト）・DPI 変更のすべてがこの 1 点を通る。**
@@ -284,3 +360,6 @@ pub struct ThemeState {
 ## 6. 関連ドキュメント
 
 - [UI 仕様（レイアウト）](layout.md) — 外観・テーマ・フォントの概要
+- [設定 / 構成](../operations/configuration.md) — `[theme]` セクションと設定ダイアログのカテゴリ一覧
+- [トースト通知](toast_notification.md) — `ToastColors` と種別グリフ（#1108）
+- [プロパティダイアログ](dialogs/properties.md) — `DateTimeField`（#996）。`dialog_theme` の配色を使う自前描画コントロールの例

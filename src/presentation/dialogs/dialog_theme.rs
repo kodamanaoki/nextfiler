@@ -36,8 +36,10 @@
 //!
 //! # 追随のタイミング
 //!
-//! テーマ設定は [`publish`] で `LayoutController::apply_theme_all`（起動時・
-//! `WM_SETTINGCHANGE "ImmersiveColorSet"`・設定適用のすべてが通る唯一の点）から流し込む。
+//! テーマ設定は [`publish`] で `LayoutController::apply_theme_all` から流し込む。ここは
+//! 起動時・設定適用・システム設定変更（`WM_SETTINGCHANGE "ImmersiveColorSet"` /
+//! `WM_SETTINGCHANGE SPI_SETHIGHCONTRAST` / `WM_THEMECHANGED`）・DPI 変更（`WM_DPICHANGED`）の
+//! すべてが通る唯一の点。
 //!
 //! 実効モード（`ThemeMode::System` の解決）を決めるのは [`apply_to_dialog`] ただ 1 点で、
 //! 決めた値はそのダイアログが閉じるまでウィンドウプロパティへ凍結される（[`palette_for`]）。
