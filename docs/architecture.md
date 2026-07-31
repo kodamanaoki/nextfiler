@@ -167,6 +167,7 @@ src/
 │   ├── shortcut.rs / internet_shortcut.rs # `.lnk` / `.url` の解決実装
 │   ├── shell_new.rs               # 「新規作成」テンプレートの列挙・生成
 │   ├── external_open.rs           # 外部アプリ／既定ブラウザで URI を開く
+│   ├── terminal_launch.rs         # ターミナル起動（Windows Terminal → PowerShell）
 │   ├── registry.rs                # Windows レジストリ読み取りの共有ラッパ
 │   ├── single_instance.rs         # シングルインスタンス化 + 名前付きパイプ IPC（+ pipe / protocol）
 │   ├── config_repository.rs / config_migration.rs # config.toml 読み書き・スキーマ移行
@@ -448,6 +449,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `fs_boundary.rs` / `transfer_utils.rs` / `temp_spill.rs` | FS 境界のパス規約の表明（#963）、クロスFS 転送の共通処理、仮想 FS の実体を一時ファイルへ書き出す処理（#849 / #1062） |
 | `preview_resolver.rs` / `thumbnail.rs` / `system_icon.rs` | プレビュー解決（WIC / `IPreviewHandler`、#795 / #849）、サムネイル生成（`IShellItemImageFactory`、#534）、アイコン索引解決 |
 | `shortcut.rs` / `internet_shortcut.rs` / `shell_new.rs` / `external_open.rs` | `.lnk` / `.url` のリンク先解決、「新規作成」テンプレートの列挙・生成（#884）、外部アプリ／既定ブラウザでの URI オープン（#857） |
+| `terminal_launch.rs`                        | 現在フォルダーを作業ディレクトリにしたターミナル起動。Windows Terminal → `pwsh` → `powershell` の順にフォールバックする（#877） |
 | `registry.rs` / `com_scope.rs`              | Windows レジストリ読み取りの共有ラッパ（#1071）と COM アパートメント初期化の RAII ガード |
 | `single_instance.rs` (`single_instance/`)   | シングルインスタンス化と名前付きパイプ IPC（#487）           |
 | `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化。設定スキーマのバージョニングと移行: [`development/config_migration.md`](development/config_migration.md) |
