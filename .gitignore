@@ -1,4 +1,6 @@
 /target
+/.cargo-target
+/.codex-target
 **/*.rs.bk
 *.log
 .vscode/
