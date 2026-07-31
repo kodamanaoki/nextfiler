@@ -2,10 +2,14 @@
 
 ## 1. 概要
 
-`StatusBar` はウィンドウ下部に現在の状態（選択ファイル数・合計サイズ等）を複数区画に分けて表示します。
+`StatusBar` はウィンドウ下部に現在の状態を表示するコモンコントロール（`STATUSCLASSNAMEW`）のラッパーです。区画（パート）は 2 つで、左側にテキスト情報（項目数・選択・ディスク空き容量）、右端にクラウドサービスの接続状態アイコンをオーナードローで描きます。
 
-- **ウィンドウクラス:** `STATUSCLASSNAMEW`（`WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP`）
+- **ウィンドウクラス:** `STATUSCLASSNAMEW`（`WS_CHILD | WS_VISIBLE | CCS_NORESIZE`）
+- **コントロール ID:** `id::STATUS_BAR`
+- **高さ:** `theme.scale(layout::STATUS_BAR_HEIGHT)`（96dpi 基準 32px）。配置は `MainWindowLayout::layout_status_bar` が行う
 - **実装ファイル:** `src/presentation/components/status_bar.rs`
+
+`CCS_NORESIZE` は #817 で追加しました。これが無いとステータスバーは自身の `WM_SIZE` でフォント高さ由来の固有高さへ自己再配置し、レイアウトが指定した高さを無視します。その差分がリスト／ツリー下端との隙間になります。`SBARS_SIZEGRIP` は指定していません。
 
 ---
 
@@ -23,7 +27,7 @@ pub struct StatusBar {
 
 ---
 
-## 3. 区画管理
+## 3. 区画構成
 
 `set_parts(widths)` で区画数と各区画の右端 X 座標を設定します。最後の要素に `-1` を渡すと残り幅をすべて使用します。
 
@@ -32,39 +36,122 @@ pub struct StatusBar {
 status_bar.set_parts(&[200, 300, -1]);
 ```
 
----
+実際の構成は 2 区画です。生成直後（`MainWindowInitializer`）は `set_parts(&[-1])` の 1 区画で、レイアウトが走るたびに `MainWindowLayout::layout_status_bar` が組み直します。
 
-## 4. 公開メソッド
+```rust
+// main_window_layout.rs::layout_status_bar（要点のみ）
+let grip = GetSystemMetricsForDpi(SM_CXVSCROLL, theme.dpi);
+let icon_area = CloudStatusIcons::required_width_px(theme.dpi) + grip;
+let pt0 = (width - icon_area).max(100);
+sb.set_parts(&[pt0, -1]);
+sb.set_part_owner_draw(1);
+```
 
-| メソッド | 説明 |
-| --- | --- |
-| `get_handle()` | `HWND` を返す |
-| `resize(width, height, y)` | サイズと Y 座標を設定する |
-| `set_parts(widths)` | 区画幅の配列を設定する |
-| `set_part_text(part, text)` | 指定区画のテキストを設定する |
-| `set_text(text)` | 区画 0 のテキストを設定する |
-| `apply_font(font)` | フォントを適用する |
-
----
-
-## 5. Win32 メッセージ
-
-| メッセージ | 用途 |
-| --- | --- |
-| `SB_SETPARTS` | 区画数と各幅を設定 |
-| `SB_SETTEXTW` | 指定区画のテキスト設定 |
-| `WM_SETFONT` | フォント適用 |
+- 右端に確保するアイコン領域の幅はアイコン数から `CloudStatusIcons::required_width_px(dpi)` が算出します。
+- 最終パートの `SB_GETRECT` が返す `right` はサイズグリップ幅ぶん内側になるため、`SM_CXVSCROLL` を上乗せして確保しないと最左のアイコンが見切れます。
+- Part 1 はレイアウトのたびにオーナードローへ設定し直します（`set_parts` で区画を作り直すため）。
 
 ---
 
-## 6. 依存関係
+## 4. 表示内容
+
+### Part 0（テキスト）
+
+`StatusUiController::update_status_info` が組み立てます（#680）。ネイティブのくぼみ枠を持つマルチパートではなく、1 パートへ空白 4 個区切りでフラットに合成します（#670 Fluent 方針）。
+
+| 条件 | 表示 | メッセージ ID |
+| --- | --- | --- |
+| バックグラウンドジョブ実行中 | 処理中（他のセグメントは出さない） | `status-processing` |
+| 常時 | 項目数（`..` を除く） | `status-items` |
+| 即時フィルタ中（#642） | 可視 / 全件（項目数の代わり） | `status-items-filtered` |
+| 選択 1 件以上・ファイルを含む | 選択件数と合計サイズ | `status-selection` |
+| 選択 1 件以上・フォルダーのみ | 選択件数のみ | `status-selection-simple` |
+| ローカルドライブ配下 | 空き / 全体 | `status-disk` |
+
+ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は UI スレッド上の同期呼び出しのため、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目でのみ行い、値は `WindowState::disk_space` に保持します。
+
+インクリメンタルサーチ中は `keyboard/search.rs` が `set_text` で Part 0 を直接上書きし（`status-search`）、次に `update_status_info` が走るまで残ります。
+
+### Part 1（オーナードロー）
+
+`CloudStatusIcons` がクラウドサービスの接続状態アイコンを右詰めで描きます。管理するのは M365 / OneDrive（個人）/ Google Drive / Dropbox / Box の 5 サービスで、接続済みのものだけを描画し、それぞれにツールチップ（接続ユーザー名）を付けます。
+
+---
+
+## 5. 公開メソッド
+
+| メソッド | 定義 | 説明 |
+| --- | --- | --- |
+| `new(parent, id)` | 固有 | コントロールを生成する。`id` はコントロール ID（`id::STATUS_BAR`）で `HMENU` として渡す |
+| `get_handle()` | 固有 / trait | `HWND` を返す |
+| `resize(width, height, y)` | 固有 / trait | サイズと Y 座標を設定する |
+| `set_parts(widths)` | 固有 / trait | 区画幅の配列を設定する |
+| `set_part_text(part, text)` | 固有 / trait | 指定区画のテキストを設定する |
+| `set_text(text)` | 固有 / trait | 区画 0 のテキストを設定する |
+| `set_part_owner_draw(part)` | 固有 | 指定区画をオーナードローにする（§6） |
+| `get_part_rect(part)` | 固有 | 指定区画の矩形（クライアント座標）を返す |
+| `apply_font(font)` | trait のみ | `WM_SETFONT` でフォントを適用する |
+
+「trait」は `components/specs.rs` の `StatusBarOperation` を指します。
+
+現状の呼び出し実態には次のずれがあります。
+
+- **フォントは `apply_font` を通りません。** `UIComponents::status_bar` は trait object ではなく具象型 `Option<StatusBar>` で保持されるため、実際のフォント適用は `LayoutController::apply_theme_all` が `HWND` へ直接 `WM_SETFONT`（Caption フォント）を送っています。`apply_font` の呼び出し元はありません。
+- **`get_part_rect` の呼び出し元もありません。** Part 1 の矩形取得は `cloud_status_icons.rs` が同等の私的ヘルパーを別に持っています。
+- ライブラリクレート（`src/lib.rs` が各モジュールを `pub` 公開）のため、これらは `dead_code` として検出されません。
+
+---
+
+## 6. オーナードロー
+
+`set_part_owner_draw(part)` は `SB_SETTEXTW` の `WPARAM` に `SBT_OWNERDRAW`（`0x1000`）を OR して送ります。以降その区画の描画はコントロール自身ではなく、親ウィンドウへ届く `WM_DRAWITEM` で行います。
+
+```
+MainWindowLayout::layout_status_bar
+  └─ sb.set_part_owner_draw(1)          Part 1 をオーナードロー化
+       ↓ （区画の再描画時）
+MainWindow::wnd_proc  WM_DRAWITEM
+  └─ DRAWITEMSTRUCT.hwndItem == status_bar.get_handle() か判定
+       └─ CloudStatusIcons::draw(dis)   背景塗り + 接続済みアイコン描画
+            → LRESULT(1) を返す
+```
+
+判別に `CtlType` を使わないのは、コモンコントロールのステータスバーが `CtlType = 0` を送ってきて `ODT_STATUS`（5）と一致しないためです。`hwndItem` で比較します。
+
+アイコンの配置は `CloudStatusIcons::update_state` が `SB_GETRECT`（Part 1）で得た矩形を基準に右から左へ計算し、`InvalidateRect` で再描画を促します。
+
+---
+
+## 7. Win32 メッセージ
+
+| メッセージ | 送信元 | 用途 |
+| --- | --- | --- |
+| `SB_SETPARTS` | `set_parts` | 区画数と各区画の右端 X を設定 |
+| `SB_SETTEXTW` | `set_part_text` | 指定区画のテキスト設定 |
+| `SB_SETTEXTW` + `SBT_OWNERDRAW` | `set_part_owner_draw` | 指定区画をオーナードローに設定 |
+| `SB_GETRECT` | `get_part_rect` / `cloud_status_icons.rs` | 指定区画の矩形取得 |
+| `WM_SETFONT` | `apply_font` / `LayoutController` | フォント適用 |
+| `WM_DRAWITEM` | （親ウィンドウが受信） | オーナードロー区画の描画要求 |
+
+---
+
+## 8. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
-| `window_state/ui_components.rs` | `UIComponents` 内で `Option<StatusBar>` として保持 |
+| `window_state/ui_components.rs` | `UIComponents` 内で `Option<StatusBar>`（具象型）として保持 |
+| `components/specs.rs` | `StatusBarOperation` を実装する |
+| `windows/main_window_initializer.rs` | 生成と初期区画設定 |
+| `windows/main_window_layout.rs` | 高さ・幅の配置と 2 区画への組み直し |
+| `window_state/status_ui_controller.rs` | Part 0 のテキスト更新、Part 1 の状態更新 |
+| `components/cloud_status_icons.rs` | Part 1 のアイコン描画とツールチップ |
+| `windows/main_window.rs` | `WM_DRAWITEM` を `CloudStatusIcons::draw` へ振り分ける |
+| `window_state/layout_controller.rs` | ダークモード適用とフォント適用 |
+| `keyboard/search.rs` | インクリメンタルサーチ中のクエリ表示 |
 
 ---
 
-## 7. リソース管理
+## 9. リソース管理
 
 - `handle` は親ウィンドウの破棄に伴い自動破棄されます。
+- Part 1 を描く `CloudStatusIcons` は別コンポーネントで、`HICON`（5 個）とツールチップウィンドウを自身の `Drop` で解放します。

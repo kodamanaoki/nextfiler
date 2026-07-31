@@ -289,8 +289,8 @@ impl StatusUiController {
     /// クラウドアイコン（Part 1）の更新も認証状態の問い合わせ（I/O を伴い得る）を含むため
     /// ここには置かず、フル更新 [`Self::update_status_bar`] 側に残す。
     ///
-    /// 処理中（バックグラウンドジョブ）は件数より優先して表示する（従来挙動）。検索・ネット
-    /// ワーク系の一時メッセージも Part 0 を直接書くため、それらは次にここが走るまで残る。
+    /// 処理中（バックグラウンドジョブ）は件数より優先して表示する（従来挙動）。インクリメンタル
+    /// サーチ（`keyboard/search.rs`）も Part 0 を直接書くため、それは次にここが走るまで残る。
     ///
     /// [`selection_summary`]: crate::presentation::components::specs::ItemListViewOperation::selection_summary
     pub fn update_status_info(state: &WindowState) {
