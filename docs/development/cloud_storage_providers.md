@@ -205,11 +205,23 @@ override しない。したがって**同一アカウント内**の copy/move �
 
 | ユーザーの選択 | 実際の動き |
 |---------------|-----------|
-| 上書き | **既存を `delete_one` してから**転送する。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないため、これ以外に手段が無い。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は完全削除（#862） |
+| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename`** の 4 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は完全削除（#862） |
 | 上書き（フォルダー同士） | 投げる前に `AppError::OverwriteUnsupported`。既存フォルダーを中身ごと消すことになり、Explorer やクロス FS コピーの「マージして中のファイルごとに尋ねる」と結果が別物になるため（#1102 / #1124 と同じ判断） |
 | スキップ | その項目を飛ばす（1 リクエストも投げない） |
 | 両方残す | `application::unique_name::resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）で決めた名前を `copy_one` / `move_one` の `new_name` に載せる。空き名の判定は宛先フォルダーを 1 度だけ列挙して行う（大小は区別しない） |
 | キャンセル | `AppError::OperationCancelled` |
+
+**上書きで既存を消す順序**は「転送が成功してから」で固定する。先に消すと、転送が認証切れ・通信
+障害・quota で落ちたときに既存だけが失われる——上書きの承認は「転送に失敗したら消えてよい」の承認
+ではない。とくに Google Drive の削除は trash を経由しないので取り返しがつかない。この順序なら途中の
+どの段階で失敗しても実体は残る（削除に失敗すれば新旧 2 つ、改名に失敗すれば新しい実体が一時名の
+まま）。一時名から実体を引き直すのは、`copy_one` / `move_one` が生成物のパス / id を返さず、フラット
+id 系では合成もできないため。
+
+**名前の同一性**（大小を区別するか）は `CloudProvider::case_sensitivity()` の 1 箇所で決め、衝突検出・
+「両方残す」の空き名判定・一時名の空き判定が共有する。ずれると片方が衝突を見落とし、確認を出さない
+まま API の 409 で失敗する。Dropbox / Box は既定の `Insensitive`、Google Drive は同一フォルダー内に
+同名を共存させられるので `Sensitive`。
 
 比較材料（`ConflictInfo`、#801）は **`ConflictResolver::will_ask()` が真のときだけ**集める。宛先側は
 検出でもう手にしているので増えるのはコピー元の 1 往復だけだが、「すべて〜」確定後にも集めると

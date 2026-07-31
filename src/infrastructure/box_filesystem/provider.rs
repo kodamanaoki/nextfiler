@@ -4,7 +4,9 @@ use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
-use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
+use crate::infrastructure::rest_cloud_filesystem::{
+    CloudHttp, CloudProvider, RestCloudFileSystem, name_key,
+};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -420,16 +422,25 @@ impl CloudProvider for BoxProvider {
 
     /// フラット id 系なので合成パスは有効な id にならない。子を列挙して名前一致を引く
     /// （`resolve_existing` と同じ手段・#1153）。
+    ///
+    /// 照合は完全一致ではなく [`case_sensitivity`](CloudProvider::case_sensitivity) の規則
+    /// （Box は大小非区別）で行う。完全一致だと、既存 `Report.txt` に `report.txt` を送っても
+    /// 「衝突なし」と読んでしまい、確認を出さないまま Box 側の 409（`item_name_in_use`）で
+    /// 失敗する——つまり**普通の衝突で確認が迂回される**。
     async fn find_existing<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         dir: &'a Path,
         name: &'a str,
     ) -> Result<Option<FileItem>, AppError> {
+        let key = name_key(self.case_sensitivity(), name);
         let mut cursor: Option<String> = None;
         loop {
             let (page, next) = self.list_page(http, dir, cursor.take()).await?;
-            if let Some(found) = page.into_iter().find(|i| i.name == name) {
+            if let Some(found) = page
+                .into_iter()
+                .find(|i| name_key(self.case_sensitivity(), &i.name) == key)
+            {
                 return Ok(Some(found));
             }
             match next {

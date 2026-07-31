@@ -24,8 +24,8 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest, TrashedItem,
-    WritableFileSystem,
+    CaseSensitivity, FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest,
+    TrashedItem, WritableFileSystem,
 };
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
@@ -169,6 +169,19 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         dir: &'a Path,
         name: &'a str,
     ) -> impl Future<Output = Result<Option<FileItem>, AppError>> + Send + 'a;
+
+    /// 名前の同一性規則（既定は大小非区別）。
+    ///
+    /// [`find_existing`](Self::find_existing) の照合、「両方残す」の空き名判定、上書き用の
+    /// 一時名の空き判定がすべてこの宣言を共有する（#1153）。ずれると片方が衝突を見落とし、
+    /// 確認を出さないまま API の 409 で失敗する。[`FileSystem::case_sensitivity`] としても
+    /// そのまま公開される（#970）。
+    ///
+    /// 既定 `Insensitive` のままでよいのは Dropbox / Box。Google Drive は同一フォルダー内に
+    /// 大小違い（どころか完全な同名）を共存させられるので `Sensitive` を返す。
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        CaseSensitivity::Insensitive
+    }
 
     /// `a` と `b` が同じ項目を指すか（既定はパスの一致）。
     ///
@@ -411,16 +424,24 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             let name = self.provider.item_name(src, names, i);
-            let new_name = match self
+            match self
                 .prepare_transfer(&http, conflict, src, &name, dest)
                 .await?
             {
-                TransferPlan::Send(new_name) => new_name,
                 TransferPlan::Skip => continue,
-            };
-            self.provider
-                .copy_one(&http, src, dest, new_name.as_deref())
-                .await?;
+                TransferPlan::Send(new_name) => {
+                    self.provider
+                        .copy_one(&http, src, dest, new_name.as_deref())
+                        .await?;
+                }
+                TransferPlan::Replace { temp, existing } => {
+                    self.provider
+                        .copy_one(&http, src, dest, Some(&temp))
+                        .await?;
+                    self.commit_replace(&http, dest, &temp, &existing, &name)
+                        .await?;
+                }
+            }
             self.emit_progress(progress_callback, &name, i, total);
         }
         Ok(())
@@ -443,16 +464,24 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             let name = self.provider.item_name(src, names, i);
-            let new_name = match self
+            match self
                 .prepare_transfer(&http, conflict, src, &name, dest)
                 .await?
             {
-                TransferPlan::Send(new_name) => new_name,
                 TransferPlan::Skip => continue,
-            };
-            self.provider
-                .move_one(&http, src, dest, new_name.as_deref())
-                .await?;
+                TransferPlan::Send(new_name) => {
+                    self.provider
+                        .move_one(&http, src, dest, new_name.as_deref())
+                        .await?;
+                }
+                TransferPlan::Replace { temp, existing } => {
+                    self.provider
+                        .move_one(&http, src, dest, Some(&temp))
+                        .await?;
+                    self.commit_replace(&http, dest, &temp, &existing, &name)
+                        .await?;
+                }
+            }
             self.emit_progress(progress_callback, &name, i, total);
         }
         Ok(())
@@ -463,7 +492,8 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     /// 宛先の同名を検出し、ユーザーの選択に沿って**転送直前の準備まで**済ませる。
     ///
     /// 返り値の [`TransferPlan::Send`] が持つのは `copy_one` / `move_one` へ渡す `new_name`
-    /// （`None` なら元の名前のまま）。`Overwrite` を選ばれた場合は既存の削除までここで行う。
+    /// （`None` なら元の名前のまま）。上書きは [`TransferPlan::Replace`] を返し、既存には
+    /// **まだ手を触れない**（後始末は [`commit_replace`](Self::commit_replace)）。
     async fn prepare_transfer(
         &self,
         http: &CloudHttp<'_>,
@@ -478,9 +508,9 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             return Ok(TransferPlan::Send(None));
         };
         // 見つかった「既存」が転送元自身なら、それは同じフォルダーへの転送＝何も起きない
-        // 組み合わせなので飛ばす。ここで尋ねて上書きに進むと、下の「既存を消してから転送」が
-        // **コピー元を消す**ことになり、続く copy/move も消えた id を相手に失敗する
-        // （Google Drive の削除は trash を経由しないので取り返しがつかない）。
+        // 組み合わせなので飛ばす。ここで尋ねて上書きに進むと、上書きの後始末が
+        // **コピー元を消す**ことになる（Google Drive の削除は trash を経由しないので
+        // 取り返しがつかない）。
         //
         // UI 側の no-op ガード（`domain::drop_target::is_redundant_transfer`）は
         // `src.parent()` と宛先を比べるため、パスから親を導けないフラット id 系
@@ -496,7 +526,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 // 簡易REST三種はいずれも Graph の `@microsoft.graph.conflictBehavior=replace`
                 // に相当する指定を持たない（Dropbox の copy_v2 / move_v2 は `autorename` だけ、
                 // Box の copy は 409、Google Drive は同名を許して二重に作る）。上書きは
-                // 「既存を消してから転送する」以外に手段が無い。
+                // 「一時名で転送 → 既存を消す → 目的の名前へ直す」の 3 手で実現する。
                 //
                 // フォルダー同士だけは投げる前に止める。ここで消せるのは**既存フォルダーの
                 // 中身ごと**で、Explorer やクロス FS コピー（`cross_fs_copy_items`）の
@@ -505,8 +535,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 if existing.is_dir() {
                     return Err(AppError::OverwriteUnsupported(name.to_string()));
                 }
-                self.provider.delete_one(http, &existing.path).await?;
-                Ok(TransferPlan::Send(None))
+                Ok(TransferPlan::Replace {
+                    temp: self.replacement_name(http, dest, name).await?,
+                    existing: existing.path,
+                })
             }
             ConflictResolution::KeepBoth => Ok(TransferPlan::Send(Some(
                 self.keep_both_name(http, dest, name).await?,
@@ -548,34 +580,110 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         )
     }
 
+    /// 上書きの後始末: 一時名で置いた新しい実体を、目的の名前へ据える（#1153）。
+    ///
+    /// **既存を消すのはここまで来てから**——転送より先に消すと、転送が認証切れ・通信障害・
+    /// quota などで失敗したときに既存だけが失われる（Google Drive の削除は trash を経由しない
+    /// ので取り返しがつかない）。上書きの承認は「転送に失敗したら消えてよい」の承認ではない。
+    ///
+    /// 途中で失敗しても**どの段階でも実体は残る**: 削除に失敗すれば新旧の 2 つが残り、改名に
+    /// 失敗すれば新しい実体が一時名のまま残る。いずれもエラーを返して呼び出し元へ伝える。
+    ///
+    /// 一時名から実体を引き直すのは、`copy_one` / `move_one` が生成物のパス / id を返さないため
+    /// （フラット id 系では合成できない）。`temp` は宛先で一意なので取り違えは起きない。
+    async fn commit_replace(
+        &self,
+        http: &CloudHttp<'_>,
+        dest: &Path,
+        temp: &str,
+        existing: &Path,
+        name: &str,
+    ) -> Result<(), AppError> {
+        let placed = self
+            .provider
+            .find_existing(http, dest, temp)
+            .await?
+            .ok_or_else(|| AppError::PathNotFound(temp.to_string()))?;
+        self.provider.delete_one(http, existing).await?;
+        self.provider.rename(http, &placed.path, name).await
+    }
+
     /// 「両方残す」で使う宛先名を解決する（#801）。
     ///
     /// 名前の規則（`foo.txt` → `foo~1.txt`）は `application::unique_name` の単一ソースを使い、
-    /// クロス FS コピーと同じ名前が出るようにする。判定に同期の `name_exists` を使えないため
-    /// （ここは非同期文脈で、`block_on_async` の入れ子はハングする）、宛先フォルダーを 1 度
-    /// だけ列挙して名前集合を引く。照合を小文字化して行うのは、Dropbox / Box が名前の大小を
-    /// 区別しないため（区別する Google Drive では空き名を 1 つ余分に飛ばすことがあるだけで、
-    /// 既存を潰す方向には転ばない）。
+    /// クロス FS コピーと同じ名前が出るようにする。
     async fn keep_both_name(
         &self,
         http: &CloudHttp<'_>,
         dest: &Path,
         name: &str,
     ) -> Result<String, AppError> {
+        let taken = self.taken_names(http, dest).await?;
+        let sensitivity = self.provider.case_sensitivity();
+        Ok(crate::application::unique_name::resolve_duplicate_name(
+            name,
+            |candidate| taken.contains(&name_key(sensitivity, candidate)),
+        ))
+    }
+
+    /// 上書きで一時的に使う宛先名を解決する（#1153）。
+    ///
+    /// `foo.txt` → `foo.txt.nextfiler-replacing`（埋まっていれば ` (2)` … と進む）。見えても
+    /// 何かは分かる名前にしてあるのは、改名の前で失敗するとこの名前のまま残るため。
+    async fn replacement_name(
+        &self,
+        http: &CloudHttp<'_>,
+        dest: &Path,
+        name: &str,
+    ) -> Result<String, AppError> {
+        let taken = self.taken_names(http, dest).await?;
+        let sensitivity = self.provider.case_sensitivity();
+        Ok(crate::application::unique_name::resolve_unique_name(
+            &format!("{}{}", name, REPLACING_SUFFIX),
+            |candidate| taken.contains(&name_key(sensitivity, candidate)),
+        ))
+    }
+
+    /// 宛先フォルダー直下の名前を、FS の同一性規則で正規化した集合として集める。
+    ///
+    /// 判定に同期の `name_exists` を使えないため（ここは非同期文脈で、`block_on_async` の
+    /// 入れ子はハングする）、宛先フォルダーを 1 度だけ列挙する。
+    async fn taken_names(
+        &self,
+        http: &CloudHttp<'_>,
+        dir: &Path,
+    ) -> Result<std::collections::HashSet<String>, AppError> {
+        let sensitivity = self.provider.case_sensitivity();
         let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
         loop {
-            let (items, next) = self.provider.list_page(http, dest, cursor.take()).await?;
-            taken.extend(items.into_iter().map(|item| item.name.to_lowercase()));
+            let (items, next) = self.provider.list_page(http, dir, cursor.take()).await?;
+            taken.extend(
+                items
+                    .into_iter()
+                    .map(|item| name_key(sensitivity, &item.name)),
+            );
             match next {
                 Some(c) => cursor = Some(c),
                 None => break,
             }
         }
-        Ok(crate::application::unique_name::resolve_duplicate_name(
-            name,
-            |candidate| taken.contains(&candidate.to_lowercase()),
-        ))
+        Ok(taken)
+    }
+}
+
+/// 上書きで一時的に付ける名前の接尾辞（[`RestCloudFileSystem::replacement_name`]）。
+const REPLACING_SUFFIX: &str = ".nextfiler-replacing";
+
+/// 名前を FS の同一性規則で比較キーへ正規化する（#1153 / #970）。
+///
+/// 集合を作る側と引く側が別々に正規化するとキーがずれて既存を取りこぼすため、双方が必ず
+/// これを通ること。パス用の [`CaseSensitivity::key`] と違い、こちらは**1 セグメントの実名**が
+/// 対象なので区切りの正規化は行わない。
+pub(crate) fn name_key(sensitivity: CaseSensitivity, name: &str) -> String {
+    match sensitivity {
+        CaseSensitivity::Insensitive => name.to_lowercase(),
+        CaseSensitivity::Sensitive => name.to_string(),
     }
 }
 
@@ -583,6 +691,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
 enum TransferPlan {
     /// 転送してよい。`Some(name)` は「両方残す」で決めた別名（#801）。
     Send(Option<String>),
+    /// 上書き。まず `temp` の名前で転送し、成功したら
+    /// [`commit_replace`](RestCloudFileSystem::commit_replace) で `existing` を消して
+    /// 目的の名前へ直す。**この時点では既存にまだ手を触れていない**（#1153）。
+    Replace { temp: String, existing: PathBuf },
     /// この項目は飛ばす（`Skip`）。
     Skip,
 }
@@ -614,6 +726,12 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
+    }
+
+    /// 名前の同一性規則は provider の宣言をそのまま公開する（#970 / #1153）。衝突検出と
+    /// 一意名の解決も同じ宣言を見るので、判定がここと食い違うことはない。
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.provider.case_sensitivity()
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {

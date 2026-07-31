@@ -593,6 +593,29 @@ fn no_conflict_probe(server: &mut Server, api_path: &str) -> mockito::Mock {
         .create()
 }
 
+/// 宛先フォルダーの列挙（一意名・一時名の空き判定に使う）。
+fn dest_listing(server: &mut Server, names: &[&str]) -> mockito::Mock {
+    let entries = names
+        .iter()
+        .map(|n| {
+            format!(
+                r#"{{".tag":"file","name":"{}","path_display":"/Dest/{}"}}"#,
+                n, n
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    server
+        .mock("POST", "/files/list_folder")
+        .match_body(Matcher::PartialJson(serde_json::json!({ "path": "/Dest" })))
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"entries":[{}],"cursor":"c","has_more":false}}"#,
+            entries
+        ))
+        .create()
+}
+
 /// 宛先に同名（ファイル）があることを表す衝突検出の 1 往復。
 fn conflict_probe(server: &mut Server, api_path: &str, size: u64) -> mockito::Mock {
     let name = api_path.rsplit('/').next().unwrap_or_default().to_string();
@@ -607,13 +630,31 @@ fn conflict_probe(server: &mut Server, api_path: &str, size: u64) -> mockito::Mo
         .create()
 }
 
-/// 上書きを選んだら、Dropbox に replace 相当が無いので**既存を削除してから**コピーする。
+/// 上書きは「一時名で転送 → 既存を削除 → 目的の名前へ改名」の順で行う。
+///
+/// Dropbox の copy_v2 / move_v2 に replace 相当が無いための 3 手だが、**削除は転送が成功して
+/// から**であることが要点（レビュー指摘 P1）。
 #[test]
-fn copy_items_overwrite_deletes_existing_first() {
+fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let mut server = Server::new();
     let dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
     // 比較材料（#801）のためコピー元も 1 度だけ取りに行く。
     let src_probe = conflict_probe(&mut server, "/Src/a.txt", 9).expect(1);
+    // 一時名の空きを見るための宛先の列挙。
+    let _listing = dest_listing(&mut server, &["a.txt"]);
+    // ① 一時名で転送する（この時点では既存にまだ手を触れていない）。
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "to_path": "/Dest/a.txt.nextfiler-replacing",
+        })))
+        .with_status(200)
+        .with_body(r#"{"metadata":{".tag":"file","name":"a.txt.nextfiler-replacing"}}"#)
+        .expect(1)
+        .create();
+    // ② 置けたことを一時名で引き直す。
+    let placed = conflict_probe(&mut server, "/Dest/a.txt.nextfiler-replacing", 9).expect(1);
+    // ③ ここで初めて既存を消す。
     let delete = server
         .mock("POST", "/files/delete_v2")
         .match_body(Matcher::Json(serde_json::json!({ "path": "/Dest/a.txt" })))
@@ -621,9 +662,11 @@ fn copy_items_overwrite_deletes_existing_first() {
         .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
         .expect(1)
         .create();
-    let copy = server
-        .mock("POST", "/files/copy_v2")
+    // ④ 一時名を目的の名前へ直す。
+    let rename = server
+        .mock("POST", "/files/move_v2")
         .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Dest/a.txt.nextfiler-replacing",
             "to_path": "/Dest/a.txt",
         })))
         .with_status(200)
@@ -647,12 +690,55 @@ fn copy_items_overwrite_deletes_existing_first() {
 
     dest_probe.assert();
     src_probe.assert();
-    delete.assert();
     copy.assert();
+    placed.assert();
+    delete.assert();
+    rename.assert();
     assert!(
         conflict.overwrote(),
         "上書きしたので Undo 対象から外す記録が立つ（#560）"
     );
+}
+
+/// **転送に失敗したら既存を消さない**（レビュー指摘 P1）。
+///
+/// 先に消す実装だと、認証切れ・通信障害・quota で転送が落ちたときに既存だけが失われる。
+/// 上書きの承認は「転送に失敗したら消えてよい」の承認ではない。
+#[test]
+fn copy_items_overwrite_keeps_existing_when_transfer_fails() {
+    let mut server = Server::new();
+    let _dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
+    let _src_probe = conflict_probe(&mut server, "/Src/a.txt", 9);
+    let _listing = dest_listing(&mut server, &["a.txt"]);
+    // 一時名への転送が失敗する（quota 超過などの想定）。
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .with_status(507)
+        .with_body(r#"{"error_summary":"insufficient_space/..."}"#)
+        .expect(1)
+        .create();
+    let delete = server
+        .mock("POST", "/files/delete_v2")
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let res = fs.copy_items(
+        &[home_url("Src/a.txt")],
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+
+    assert!(res.is_err(), "転送の失敗はそのままエラーとして返る");
+    copy.assert();
+    delete.assert();
 }
 
 /// 「スキップ」を選んだら 1 リクエストも投げない。
@@ -925,15 +1011,22 @@ fn copy_items_skips_comparison_metadata_when_not_asking() {
         .with_status(200)
         .expect(0)
         .create();
+    let _listing = dest_listing(&mut server, &["a.txt"]);
+    let _placed = conflict_probe(&mut server, "/Dest/a.txt.nextfiler-replacing", 9);
     let _delete = server
         .mock("POST", "/files/delete_v2")
+        .with_status(200)
+        .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
+        .create();
+    let _rename = server
+        .mock("POST", "/files/move_v2")
         .with_status(200)
         .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
         .create();
     let copy = server
         .mock("POST", "/files/copy_v2")
         .with_status(200)
-        .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
+        .with_body(r#"{"metadata":{".tag":"file","name":"a.txt.nextfiler-replacing"}}"#)
         .expect(1)
         .create();
 

@@ -708,17 +708,47 @@ fn gd_source_metadata(server: &mut Server) -> mockito::Mock {
 /// 上書きを選んだら、Google Drive の copy に replace 相当が無いので**既存 id を削除してから**
 /// コピーする（削除しないと同名が 2 つ残る）。
 #[test]
-fn copy_items_overwrite_deletes_existing_first() {
+fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let mut server = Server::new();
-    let probe = gd_conflict_probe(&mut server);
+    // 1 回目の name 検索（衝突検出）は既存だけを返す。
+    let probe = gd_conflict_probe(&mut server).expect(1);
     let _src = gd_source_metadata(&mut server);
+    // 一時名の空きを見るための列挙。
+    let _listing = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"9","name":"a.txt","mimeType":"text/plain","size":"2"}]}"#)
+        .create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "name": "a.txt.nextfiler-replacing",
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+    // 2 回目の name 検索は転送後なので一時名の実体が返る（mockito は生成順に、expect を
+    // 使い切ったモックから次のモックへ移る）。
+    let placed = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"files":[{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain"}]}"#,
+        )
+        .expect(1)
+        .create();
     let delete = server
         .mock("DELETE", "/files/9")
         .with_status(204)
         .expect(1)
         .create();
-    let copy = server
-        .mock("POST", "/files/10/copy")
+    let rename = server
+        .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({ "name": "a.txt" })))
         .with_status(200)
         .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
         .expect(1)
@@ -742,8 +772,10 @@ fn copy_items_overwrite_deletes_existing_first() {
     .expect("copy should succeed");
 
     probe.assert();
-    delete.assert();
     copy.assert();
+    placed.assert();
+    delete.assert();
+    rename.assert();
     assert!(conflict.overwrote());
 }
 

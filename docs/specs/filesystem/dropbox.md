@@ -264,8 +264,10 @@ POST /files/move_v2   { "from_path": "...", "to_path": "...", "autorename": fals
 - **検出**: 宛先パス直下を `POST /files/get_metadata` で 1 往復（409 = `path/not_found` なら衝突なし）。
   FS 境界のパスは各セグメントが URL エンコード済みなので、**実名を同じ規則でエンコードしてから**繋ぐ
   （素で繋ぐと `50%20off.txt` が `50 off.txt` に化ける）。
-- **上書き**: `copy_v2` / `move_v2` に replace 相当の指定が無い（`autorename` だけ）ので、既存を
-  `files/delete_v2` してから転送する。この削除は trash 行きで一定期間復元できる。
+- **上書き**: `copy_v2` / `move_v2` に replace 相当の指定が無い（`autorename` だけ）ので、
+  **①一時名で転送 → ②`get_metadata` で置けたことを確認 → ③既存を `files/delete_v2` →
+  ④`move_v2` で目的の名前へ改名**の 4 手で行う。**消すのは転送が成功してから**（先に消すと転送の
+  失敗が既存の消失になる）。この削除は trash 行きで一定期間復元できる。
 - **フォルダー同士の上書き**: 投げる前に `AppError::OverwriteUnsupported`（既存フォルダーを中身ごと
   消すことになるため）。
 - **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）を `to_path` の末尾に載せる。

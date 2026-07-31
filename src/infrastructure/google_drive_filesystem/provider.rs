@@ -430,6 +430,14 @@ impl CloudProvider for GoogleDriveProvider {
 
     // ─── ポリシー hook（フラット id 系）───────────────────────────────────
 
+    /// Google Drive は同一フォルダー内に大小違い（どころか完全な同名）を共存させられるため、
+    /// 名前の同一性は**大小を区別する**（#1153 / #970）。`find_existing` の `name = '...'`
+    /// クエリが大小を区別するのと揃える——ここを非区別にすると、空き名の判定だけが緩くなって
+    /// 検出と食い違う。
+    fn case_sensitivity(&self) -> crate::domain::file_system::CaseSensitivity {
+        crate::domain::file_system::CaseSensitivity::Sensitive
+    }
+
     /// 同一判定は id で行う。`gdrive://{id}` と裸 id（ナビゲーション経由）が混在するため、
     /// パスの文字列比較では同じ項目を取り逃す（#1153）。
     fn is_same_item(&self, a: &Path, b: &Path) -> bool {

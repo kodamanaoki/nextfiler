@@ -31,9 +31,9 @@ pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
 
 `CloudProvider` トレイトに切り出されている provider 固有点は `list_page` / `get_metadata` /
 `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` /
-`update_modified_time` の単位操作と、`open_read` / `open_write` の橋渡し、および
-`progress_name` / `duplicate_parent` / `requires_create_before_write` / `resolve_existing`
-などのポリシー hook である。
+`update_modified_time` の単位操作と、衝突検出の `find_existing`、`open_read` / `open_write` の
+橋渡し、および `item_name` / `duplicate_parent` / `requires_create_before_write` /
+`resolve_existing` / `case_sensitivity` / `is_same_item` などのポリシー hook である。
 
 REST API レスポンスのデシリアライズに使用する内部 serde 型（`google_drive_filesystem/models.rs`）:
 
@@ -315,8 +315,10 @@ Google Drive は親を `parents` 配列で管理するため、移動は親の�
 - **検出**: `GET /files?q='{parent}' in parents and name = '{name}' and trashed = false&pageSize=1`。
   Google Drive は**同一フォルダー内の同名を許す**ため、検出しないと衝突はエラーにすらならず
   黙って同名が 2 つできる。
-- **上書き**: `files/copy` に replace 相当の指定が無いので、既存 id を `DELETE /files/{id}` して
-  から転送する。**この削除は trash を経由しない**（`deletes_permanently` = `true`, #862）。
+- **上書き**: `files/copy` に replace 相当の指定が無いので、**①一時名で転送 → ②name 検索で置けた
+  ことを確認 → ③既存 id を `DELETE /files/{id}` → ④`PATCH` で目的の名前へ改名**の 4 手で行う。
+  **消すのは転送が成功してから**——**この削除は trash を経由しない**（`deletes_permanently` = `true`,
+  #862）ので、先に消すと転送の失敗が取り返しのつかない消失になる。
 - **フォルダー同士の上書き**: 投げる前に `AppError::OverwriteUnsupported`（既存フォルダーを中身ごと
   消すことになるため）。
 - **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）。空き名は宛先フォルダーの列挙で判定。

@@ -633,7 +633,11 @@ fn test_does_not_declare_permanent_delete() {
 // 合成パスの `exists` では引けず、子の列挙（`find_existing`）で検出する。
 
 /// 宛先フォルダー `0` の一覧。`a.txt` が id `9` で既に居る。
-fn dest_listing_with_conflict(server: &mut Server) -> mockito::Mock {
+///
+/// `hits` は「このモックが応答する回数」。**`expect` は `create` より前に呼ばないと効かない**
+/// （後から呼んでも登録済みのモックには伝わらない）ので、回数を引数で受け取る。応答を途中で
+/// 差し替えるテストは、この回数を使い切らせて次のモックへ渡す。
+fn dest_listing_with_conflict(server: &mut Server, hits: usize) -> mockito::Mock {
     server
         .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
         .with_status(200)
@@ -642,7 +646,7 @@ fn dest_listing_with_conflict(server: &mut Server) -> mockito::Mock {
                 {"type":"file","id":"9","name":"a.txt","size":2}
             ]}"#,
         )
-        .expect_at_least(1)
+        .expect(hits)
         .create()
 }
 
@@ -663,18 +667,43 @@ fn source_metadata_mocks(server: &mut Server) -> (mockito::Mock, mockito::Mock) 
 
 /// 上書きを選んだら、Box の copy に replace 相当が無いので**既存 id を削除してから**コピーする。
 #[test]
-fn copy_items_overwrite_deletes_existing_first() {
+fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let mut server = Server::new();
-    let listing = dest_listing_with_conflict(&mut server);
+    // 1・2 回目の列挙（衝突検出＋一時名の空き判定）にはまだ一時名が居ない。
+    // 衝突検出＋一時名の空き判定で 2 回引かれる。
+    let listing = dest_listing_with_conflict(&mut server, 2);
     let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
+    // 3 回目は転送後なので一時名の実体が居る（mockito は生成順に、expect を使い切った
+    // モックから次のモックへ移る）。
+    let listing_after = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":2,"offset":0,"limit":1000,"entries":[
+                {"type":"file","id":"9","name":"a.txt","size":2},
+                {"type":"file","id":"100","name":"a.txt.nextfiler-replacing","size":9}
+            ]}"#,
+        )
+        .expect(1)
+        .create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "name": "a.txt.nextfiler-replacing",
+        })))
+        .with_status(201)
+        .with_body(r#"{"type":"file","id":"100","name":"a.txt.nextfiler-replacing"}"#)
+        .expect(1)
+        .create();
     let delete = server
         .mock("DELETE", "/files/9")
         .with_status(204)
         .expect(1)
         .create();
-    let copy = server
-        .mock("POST", "/files/10/copy")
-        .with_status(201)
+    let rename = server
+        .mock("PUT", "/files/100")
+        .match_body(Matcher::Json(serde_json::json!({ "name": "a.txt" })))
+        .with_status(200)
         .with_body(r#"{"type":"file","id":"100","name":"a.txt"}"#)
         .expect(1)
         .create();
@@ -697,16 +726,58 @@ fn copy_items_overwrite_deletes_existing_first() {
     .expect("copy should succeed");
 
     listing.assert();
-    delete.assert();
     copy.assert();
+    listing_after.assert();
+    delete.assert();
+    rename.assert();
     assert!(conflict.overwrote());
+}
+
+/// 大小違いの同名も衝突として検出する（レビュー指摘 P2）。
+///
+/// Box は同一フォルダー内の名前を大小非区別で一意にするので、既存 `Report.txt` へ
+/// `report.txt` を送るのは**普通の衝突**。完全一致で照合していると「衝突なし」と読んで確認を
+/// 出さないまま Box 側の 409（`item_name_in_use`）で失敗する。
+#[test]
+fn copy_items_detects_conflict_ignoring_case() {
+    let mut server = Server::new();
+    let _listing = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":1,"offset":0,"limit":1000,"entries":[
+                {"type":"file","id":"9","name":"Report.txt","size":2}
+            ]}"#,
+        )
+        .expect_at_least(1)
+        .create();
+    let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
+    let copy = server.mock("POST", "/files/10/copy").expect(0).create();
+
+    let fs = create_test_fs(&server.url());
+    // スキップを選ぶ delegate。衝突として検出できていれば 1 リクエストも投げない。
+    let ui = crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Skip);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["report.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("skip should not fail the operation");
+
+    copy.assert();
 }
 
 /// 「両方残す」は `resolve_duplicate_name` で決めた別名を copy の `name` に載せる。
 #[test]
 fn copy_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
-    let _listing = dest_listing_with_conflict(&mut server);
+    let _listing = dest_listing_with_conflict(&mut server, 2);
     let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
     let delete = server.mock("DELETE", "/files/9").expect(0).create();
     let copy = server
@@ -744,7 +815,7 @@ fn copy_items_keep_both_sends_the_resolved_name() {
 #[test]
 fn move_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
-    let _listing = dest_listing_with_conflict(&mut server);
+    let _listing = dest_listing_with_conflict(&mut server, 2);
     let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
     let mv = server
         .mock("PUT", "/files/10")
