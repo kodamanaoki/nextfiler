@@ -5,6 +5,9 @@
 use crate::domain::error::AppError;
 use serde::Deserialize;
 
+#[cfg(test)]
+mod tests;
+
 /// Graph API のコレクション応答（`value` 配列 + `@odata.nextLink` ページング）。
 /// OneDrive / SharePoint 双方が使うため単一定義に集約する。
 #[derive(Deserialize, Debug)]
