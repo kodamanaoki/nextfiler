@@ -25,7 +25,7 @@ use crate::domain::jump_list::{
 use crate::infrastructure::com_scope::ComScope;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::path::Path;
-use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
+use windows::Win32::Storage::EnhancedStorage::{PKEY_Link_Arguments, PKEY_Title};
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VT_LPWSTR;
@@ -40,10 +40,6 @@ use windows::core::{HSTRING, Interface};
 /// ツールチップ（`IShellLinkW::SetDescription`）の上限。`INFOTIPSIZE` を超える文字列を
 /// 渡すと関数ごと失敗するため、長いパスは切り詰める。
 const MAX_DESCRIPTION_CHARS: usize = 1000;
-
-/// `GetArguments` 用のバッファ長。こちらが登録した引数（1 パス）しか返って来ないので、
-/// 長い UNC パスを見込んで広めに取れば足りる。
-const ARGUMENTS_BUF_LEN: usize = 2048;
 
 /// ジャンプリストを専用スレッドで公開する [`JumpListPublisher`] 実装。
 ///
@@ -222,17 +218,48 @@ unsafe fn collect_arguments(array: &IObjectArray) -> Vec<String> {
             let Ok(link) = array.GetAt::<IShellLinkW>(index) else {
                 continue;
             };
-            let mut buf = vec![0u16; ARGUMENTS_BUF_LEN];
-            if link.GetArguments(&mut buf).is_err() {
+            let Some(raw) = link_arguments(&link) else {
                 continue;
-            }
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            let raw = String::from_utf16_lossy(&buf[..len]);
+            };
             // 登録時にクォートしているので、照合前に外して元のパスへ戻す。
             arguments.push(unquote_argument(&raw));
         }
     }
     arguments
+}
+
+/// ショートカットの起動引数を**長さ上限なしで**読む。読めなければ `None`。
+///
+/// **`IShellLinkW::GetArguments` は使わない。** あちらは固定長バッファを取り、収まらなくても
+/// 成功を返したまま黙って切り詰める。切り詰まると、シェルが「削除済み」と見ている当の項目を
+/// [`retain_not_removed`] が認識できず、そのまま `AppendCategory` へ再投入して
+/// **カテゴリ全体の更新が失敗する**（ジャンプリストがそのカテゴリごと更新されなくなる）。
+/// 長さは引数側の都合で決まる（拡張長パス・入れ子アーカイブや検索条件を含む長い URL）ため、
+/// 読み側にバッファ上限を置くこと自体が誤り。
+///
+/// `IPropertyStore` の `PKEY_Link_Arguments`（`System.Link.Arguments`）なら
+/// `PROPVARIANT` として可変長で受け取れる。
+///
+/// # Safety
+/// COM 初期化済みスレッドから呼ぶこと。
+unsafe fn link_arguments(link: &IShellLinkW) -> Option<String> {
+    // SAFETY: `PROPVARIANT` は `GetValue` が確保したものを `PropVariantClear` で解放する。
+    // 文字列は解放前に `String` へコピーする。
+    unsafe {
+        let store: IPropertyStore = link.cast().ok()?;
+        let mut value = store.GetValue(&PKEY_Link_Arguments).ok()?;
+        let text = {
+            let variant = &*value.Anonymous.Anonymous;
+            let pointer = variant.Anonymous.pwszVal;
+            if variant.vt == VT_LPWSTR && !pointer.is_null() {
+                pointer.to_string().ok()
+            } else {
+                None
+            }
+        };
+        let _ = PropVariantClear(&mut value);
+        text
+    }
 }
 
 fn to_err(error: windows::core::Error) -> AppError {
@@ -284,6 +311,69 @@ fn unquote_argument(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    /// テストスレッドで COM を初期化して `f` を実行する（`shortcut.rs` と同じ形）。
+    fn with_com<T>(f: impl FnOnce() -> T) -> T {
+        unsafe {
+            let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let result = f();
+            if initialized {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    /// 登録した引数を `IShellLinkW` から**そのままの長さで**読み戻せること。
+    ///
+    /// 削除済み項目の照合（[`retain_not_removed`]）はこの読み戻しに乗る。`GetArguments` の
+    /// 固定長バッファ（2,048）で切り詰めていた頃は、それを超える引数を持つ項目をユーザーが
+    /// ジャンプリストから削除しても照合できず、同じ項目を `AppendCategory` へ再投入して
+    /// カテゴリ全体の更新が失敗していた。
+    ///
+    /// `IShellLinkW::SetArguments` は文書上 `INFOTIPSIZE`（1,024）が上限とされているが、
+    /// **実際には強制されない**（実測: 8,000 文字まで成功し、全長を読み戻せる）。したがって
+    /// 登録側で切る前提には立てず、読み側に上限を置かないことが要件になる。
+    #[test]
+    fn reads_back_arguments_longer_than_a_fixed_buffer() {
+        with_com(|| {
+            // かつてのバッファ長（2,048）を明確に超える長さ。
+            let argument = format!(r"C:\{}", "a".repeat(3000));
+            let item = JumpListItem {
+                title: "長いパス".to_string(),
+                description: argument.clone(),
+                argument: argument.clone(),
+            };
+            let link = unsafe { make_shell_link(Path::new(r"C:\Windows\explorer.exe"), &item) }
+                .expect("ショートカットを作れるべき");
+            let raw = unsafe { link_arguments(&link) }.expect("引数を読み戻せるべき");
+            assert_eq!(
+                unquote_argument(&raw),
+                argument,
+                "登録した引数がそのまま戻るべき（切り詰められてはいけない）"
+            );
+        });
+    }
+
+    /// 通常長の引数も同じ経路で往復する（`PKEY_Link_Arguments` が空を返さないことの確認）。
+    /// ここが空になると削除済み項目を一切除外できず、`AppendCategory` が失敗しうる。
+    #[test]
+    fn reads_back_ordinary_arguments() {
+        with_com(|| {
+            for argument in [r"C:\", r"C:\My Documents", "gdrive://root:Google%20Drive"] {
+                let item = JumpListItem {
+                    title: "t".to_string(),
+                    description: argument.to_string(),
+                    argument: argument.to_string(),
+                };
+                let link = unsafe { make_shell_link(Path::new(r"C:\Windows\explorer.exe"), &item) }
+                    .expect("ショートカットを作れるべき");
+                let raw = unsafe { link_arguments(&link) }.expect("引数を読み戻せるべき");
+                assert_eq!(unquote_argument(&raw), argument, "{argument}");
+            }
+        });
+    }
 
     /// 空白を含むパスが 1 引数として渡る。
     #[test]
