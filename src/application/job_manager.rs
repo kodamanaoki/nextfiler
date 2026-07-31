@@ -1349,7 +1349,14 @@ fn copy_one_item(
 
             // コピー先に同名ファイルが存在する場合はユーザーに確認し、書き込み先を決める。
             let write_target = if let Some(existing_handle) = existing {
-                match conflict.resolve(&conflict_info(ctx, &item, &existing_handle)) {
+                // 比較材料は**尋ねるときだけ**集める。「すべて〜」が確定した後も集めると、
+                // 宛先の `get_item`（クラウドでは 1 往復）を項目数ぶん無駄に払う。
+                let info = if conflict.will_ask() {
+                    conflict_info(ctx, &item, &existing_handle)
+                } else {
+                    ConflictInfo::named(&item.name)
+                };
+                match conflict.resolve(&info) {
                     // 既存ハンドル（実 id）へ上書きする。新規 id を作らないため重複が生じない。
                     ConflictResolution::Overwrite => existing_handle,
                     // 既存はそのまま残し、`foo~1.txt` のような別名で新規に書く（#801）。

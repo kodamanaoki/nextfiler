@@ -576,8 +576,6 @@ impl DialogHandler for DialogState {
         self.icon_size = new_icon_size;
 
         unsafe {
-            use crate::presentation::constants::id as const_id;
-
             // ダイアログ本体を推奨サイズ・位置へ移動
             let _ = SetWindowPos(
                 window,
@@ -690,7 +688,6 @@ impl DialogHandler for DialogState {
                     let _ = MoveWindow(btn, x_positions[i], button_y, btn_w, btn_h, true);
                 }
             }
-            let _ = const_id::ID_OK; // 上のループで扱っている
 
             let _ = InvalidateRect(Some(window), None, true);
         }

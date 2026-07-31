@@ -175,6 +175,17 @@ impl<'a> ConflictResolver<'a> {
         self.overwrote
     }
 
+    /// 次の [`resolve`](Self::resolve) が delegate へ尋ねるか。
+    ///
+    /// 「すべて〜」が確定した後は尋ねないので、呼び出し側は
+    /// [`ConflictInfo`] の**収集そのものを省ける**。収集は FS によっては往復
+    /// （`get_item` / 子の列挙 / PROPFIND）になるため、尋ねないと分かっている項目のぶんまで
+    /// 払うと、多数選択の一括コピーでそのまま無駄な往復の山になる。省くときは
+    /// [`ConflictInfo::named`] を渡せばよい（結果は名前を見ずに決まる）。
+    pub fn will_ask(&self) -> bool {
+        !(self.skip_all || self.keep_both_all || self.overwrite_all)
+    }
+
     /// 1 ファイル分の競合を解決する。
     ///
     /// 「すべて〜」が選択済みなら delegate には尋ねず、保持した状態から即座に解決する。
@@ -348,6 +359,30 @@ mod tests {
         r.resolve(&info("a"));
         r.resolve(&info("b"));
         assert!(!r.overwrote());
+    }
+
+    #[test]
+    fn will_ask_turns_off_once_an_all_choice_is_locked_in() {
+        // 「すべて〜」が確定したら尋ねない＝比較材料を集める必要も無い。ここが常に true を
+        // 返すと、100 件の一括コピーで 100 件ぶんの往復を無駄に払う。
+        for all in [
+            OverwriteChoice::OverwriteAll,
+            OverwriteChoice::SkipAll,
+            OverwriteChoice::KeepBothAll,
+        ] {
+            let d = delegate(all);
+            let mut r = ConflictResolver::new(&d, true);
+            assert!(r.will_ask(), "{all:?}: 1 件目は尋ねる");
+            r.resolve(&info("a"));
+            assert!(!r.will_ask(), "{all:?}: 2 件目以降は尋ねない");
+        }
+        // 単発の選択は状態を残さないので、次の項目でも尋ねる。
+        let d = delegate(OverwriteChoice::Overwrite);
+        let mut r = ConflictResolver::new(&d, true);
+        r.resolve(&info("a"));
+        assert!(r.will_ask());
+        // 事前承認済み（#940）は最初から尋ねない。
+        assert!(!ConflictResolver::preapproved(&d).will_ask());
     }
 
     #[test]

@@ -698,15 +698,24 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// 競合ダイアログへ渡す比較材料を組み立てる（#801）。
     ///
     /// 宛先側は競合検出でもう取れているので追加の往復は無い。コピー元のぶんだけ 1 往復増えるが、
-    /// 走るのは**競合したときだけ**で、直後にユーザーの応答を待つ場面なので体感に出ない。
+    /// 走るのは**尋ねるときだけ**——「すべて〜」が確定した後は
+    /// [`ConflictResolver::will_ask`] が `false` になり、名前だけの
+    /// [`ConflictInfo`] を返して往復を省く（省かないと多数選択で件数ぶん無駄に払う）。
     /// 取得に失敗しても名前だけで尋ねられるよう、空の側へフォールバックする。
-    async fn conflict_info_async(
+    ///
+    /// [`ConflictResolver::will_ask`]: crate::domain::job_ui::ConflictResolver::will_ask
+    /// [`ConflictInfo`]: crate::domain::job_ui::ConflictInfo
+    async fn conflict_info_for(
         &self,
+        conflict: &crate::domain::job_ui::ConflictResolver<'_>,
         src: &Path,
         name: &str,
         existing: &FileItem,
     ) -> crate::domain::job_ui::ConflictInfo {
         use crate::domain::job_ui::{ConflictInfo, ConflictSide};
+        if !conflict.will_ask() {
+            return ConflictInfo::named(name);
+        }
         ConflictInfo::new(
             name,
             self.get_item_async(src)
@@ -1087,7 +1096,9 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                 // 「両方残す」で付ける別名（#801）。競合していないときは `None` のまま。
                 let mut new_name: Option<String> = None;
                 if let Some(existing) = &existing {
-                    let info = self.conflict_info_async(src, &item_name, existing).await;
+                    let info = self
+                        .conflict_info_for(conflict, src, &item_name, existing)
+                        .await;
                     match conflict.resolve(&info) {
                         ConflictResolution::Overwrite => overwrite = true,
                         ConflictResolution::KeepBoth => {
@@ -1163,7 +1174,9 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                 // `name` を載せれば移動と改名が 1 往復で済む。
                 let mut new_name: Option<String> = None;
                 if let Some(existing) = &existing {
-                    let info = self.conflict_info_async(src, &item_name, existing).await;
+                    let info = self
+                        .conflict_info_for(conflict, src, &item_name, existing)
+                        .await;
                     match conflict.resolve(&info) {
                         ConflictResolution::Overwrite => overwrite = true,
                         ConflictResolution::KeepBoth => {

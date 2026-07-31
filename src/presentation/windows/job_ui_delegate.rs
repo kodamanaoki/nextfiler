@@ -39,3 +39,50 @@ impl JobUiDelegate for Win32JobUiDelegate {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::job_ui::{ConflictInfo, ConflictSide};
+    use crate::tests::mocks::MockDialogService;
+
+    fn side(size: u64) -> ConflictSide {
+        ConflictSide {
+            size: Some(size),
+            modified: None,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn the_conflict_reaches_the_dialog_unchanged() {
+        // 比較材料（#801）はワーカースレッド側で集めてダイアログまで運ぶ。ここで名前だけに
+        // 落ちると、ダイアログはサイズ・更新日時の行を出せなくなる。
+        let service = std::sync::Arc::new(MockDialogService::new());
+        service.push_overwrite_result(OverwriteChoice::KeepBoth);
+        // 中身は触らないダミーの HWND。0 でなければ「ウィンドウ確定済み」として扱われる。
+        let delegate = Win32JobUiDelegate::new(service.clone(), HWND(std::ptr::dangling_mut()));
+
+        let conflict = ConflictInfo::new("a.txt", side(10), side(20));
+        assert_eq!(
+            delegate.ask_overwrite(&conflict, true),
+            OverwriteChoice::KeepBoth
+        );
+
+        let seen = service.overwrite_conflicts.lock().unwrap();
+        assert_eq!(seen.as_slice(), &[conflict]);
+    }
+
+    #[test]
+    fn a_missing_window_overwrites_without_asking() {
+        // HWND 未確定（ヘッドレス相当）では尋ねる相手がいないので、ダイアログは開かない。
+        let service = std::sync::Arc::new(MockDialogService::new());
+        let delegate = Win32JobUiDelegate::new(service.clone(), HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            delegate.ask_overwrite(&ConflictInfo::named("a.txt"), true),
+            OverwriteChoice::Overwrite
+        );
+        assert!(service.overwrite_conflicts.lock().unwrap().is_empty());
+    }
+}
