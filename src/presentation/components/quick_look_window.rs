@@ -56,6 +56,14 @@ struct QuickLookState {
     host: PreviewHost,
     /// 閉じる操作の通知先（メインウィンドウ）。
     owner: HWND,
+    /// 閉じる要求を既にオーナーへ送ったか。
+    ///
+    /// オーナーへ送るのは**トグル**（`IDM_VIEW_QUICK_LOOK`）なので、送りっぱなしにすると
+    /// 「閉じる」が「開く」に化ける。`Esc` / `F3` のキーリピートで `WM_CLOSE` が 2 つ積まれると、
+    /// `DestroyWindow` はこのウィンドウ宛のメッセージこそ捨てるが、**既にオーナー宛へ post 済みの
+    /// `WM_COMMAND` は残る**ため、1 通目で閉じた直後に 2 通目が `quick_look == None` を見て
+    /// 開き直してしまう。閉じる要求は 1 度きりにして冪等にする。
+    close_requested: bool,
 }
 
 /// Quick Look ポップアップ。生成でウィンドウが開き、drop で閉じる。
@@ -107,7 +115,11 @@ impl QuickLookWindow {
             }
         };
         host.set_visible(true);
-        let state = Box::new(QuickLookState { host, owner });
+        let state = Box::new(QuickLookState {
+            host,
+            owner,
+            close_requested: false,
+        });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         }
@@ -255,8 +267,12 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         // 自分では破棄せず、オーナーへトグルを投げてコントローラに閉じさせる（後始末の一元化）。
+        // 送るのはトグルなので、`close_requested` で 1 度きりに絞る（詳細はフィールドのコメント）。
         WM_CLOSE => {
-            if let Some(state) = unsafe { state_of(hwnd) } {
+            if let Some(state) = unsafe { state_of(hwnd) }
+                && !state.close_requested
+            {
+                state.close_requested = true;
                 unsafe {
                     let _ = PostMessageW(
                         Some(state.owner),
