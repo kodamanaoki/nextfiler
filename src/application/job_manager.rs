@@ -3,7 +3,8 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileTimestamps, ProgressInfo};
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::job_ui::{
-    ConflictResolution, ConflictResolver, JobUiDelegate, NoopJobUiDelegate,
+    ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
+    NoopJobUiDelegate,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::HashMap;
@@ -1255,6 +1256,28 @@ impl CrossFsCtx<'_> {
     }
 }
 
+/// 競合ダイアログへ渡す比較材料を組み立てる（#801）。
+///
+/// 宛先側のメタデータ取得（`get_item`）は**競合が起きたときだけ**走る。クラウド FS では
+/// 1 往復ぶんの同期 HTTP になるが、直後にユーザーへ尋ねて待つ場面なので体感には出ない。
+/// 取得に失敗した FS では宛先側を空のまま渡し、ダイアログがその行を省く。
+fn conflict_info(
+    ctx: &CrossFsCtx,
+    source: &crate::domain::file_system::FileItem,
+    existing: &std::path::Path,
+) -> ConflictInfo {
+    ConflictInfo::new(
+        &source.name,
+        ConflictSide::of(source),
+        ctx.dest_fs
+            .get_item(existing)
+            .ok()
+            .as_ref()
+            .map(ConflictSide::of)
+            .unwrap_or_default(),
+    )
+}
+
 /// トップレベル項目 1 件（ディレクトリなら配下も含めて）をストリーミングコピーする。
 ///
 /// 戻り値はその項目の結果種別。配下ファイルが 1 つでも競合スキップされた場合は
@@ -1326,9 +1349,30 @@ fn copy_one_item(
 
             // コピー先に同名ファイルが存在する場合はユーザーに確認し、書き込み先を決める。
             let write_target = if let Some(existing_handle) = existing {
-                match conflict.resolve(&item.name) {
+                match conflict.resolve(&conflict_info(ctx, &item, &existing_handle)) {
                     // 既存ハンドル（実 id）へ上書きする。新規 id を作らないため重複が生じない。
                     ConflictResolution::Overwrite => existing_handle,
+                    // 既存はそのまま残し、`foo~1.txt` のような別名で新規に書く（#801）。
+                    // 名前の生成規則と FS 能力に応じた既存判定は `application::unique_name`
+                    // が単一ソースで持つ（フラット ID 系は合成パスの `exists` が常に false に
+                    // なるため `resolve_existing` を使う #774）。
+                    ConflictResolution::KeepBoth => {
+                        let unique = crate::application::unique_name::resolve_duplicate_name(
+                            &item.name,
+                            |n| {
+                                crate::application::unique_name::name_exists(
+                                    ctx.dest_fs,
+                                    &current_dest_dir,
+                                    n,
+                                )
+                            },
+                        );
+                        if ctx.w_dest_fs.requires_create_before_write() {
+                            ctx.w_dest_fs.create_file(&current_dest_dir, &unique)?
+                        } else {
+                            join_child(&current_dest_dir, &unique)
+                        }
+                    }
                     ConflictResolution::Skip => {
                         *processed_items += 1;
                         // トップレベルファイルのスキップは項目全体のスキップとして記録する。

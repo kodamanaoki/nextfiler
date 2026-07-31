@@ -1,19 +1,38 @@
-use windows::Win32::Foundation::{HWND, LRESULT, RECT};
+//! 上書き競合の確認ダイアログ（#801 で Explorer 風の比較 UI へ拡張）。
+//!
+//! # どこから出るか
+//!
+//! ローカル → ローカルのコピー/移動は `IFileOperation` に委ね、競合確認も OS 標準のもの
+//! （置換 / スキップ / 情報を比較する）が出る（#576）。**このダイアログが出るのは自前で
+//! 競合を解決する経路** —— クロス FS のストリーミングコピー、Graph（SharePoint /
+//! OneDrive）の同一 FS 転送、WebDAV の同一サーバー転送 —— に限られる。
+//!
+//! # 何を見せるか
+//!
+//! 名前だけでは「どちらが新しいか」が分からないため、コピー元とコピー先のサイズ・更新日時を
+//! 並べ、新しい方／大きい方に印を付ける。印は**文言**（「新しい」「大きい」）で示し、色は
+//! その補助に留める —— ハイコントラストでは任意の色を持ち込めないため（#905）。
+//!
+//! 値を取れない FS もあるので、取れなかった行は空のまま置く（レイアウトを動かさないため、
+//! 行そのものは常に確保する）。
+
+use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyImage, GetDlgItem, HICON, IDI_WARNING, IMAGE_ICON, LR_COPYDELETEORG, LR_SHARED, LoadImageW,
-    MoveWindow, SM_CXICON, STM_SETICON, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    DestroyIcon, GetDlgCtrlID, GetDlgItem, HICON, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
+use crate::domain::job_ui::{ConflictInfo, ConflictSide};
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, scale_to_dpi,
 };
+use crate::presentation::dialogs::dialog_theme;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
-use crate::presentation::dialogs::layout_constants::DIALOG_WIDTH;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -23,40 +42,156 @@ use std::rc::Rc;
 /// 再エクスポートする。
 pub use crate::domain::job_ui::OverwriteChoice;
 
-const ID_LABEL: i32 = 101;
+const ID_HEADING: i32 = 101;
 const ID_SKIP: i32 = 104;
+const ID_KEEP_BOTH: i32 = 105;
 const ID_APPLY_ALL: i32 = 106;
+
+/// コピー元セクションのコントロール ID（アイコン / 見出し / サイズ / 更新日時）。
+const ID_SRC: SectionIds = SectionIds {
+    icon: 110,
+    title: 111,
+    size: 112,
+    modified: 113,
+};
+/// コピー先セクションのコントロール ID。
+const ID_DEST: SectionIds = SectionIds {
+    icon: 120,
+    title: 121,
+    size: 122,
+    modified: 123,
+};
+
+struct SectionIds {
+    icon: i32,
+    title: i32,
+    size: i32,
+    modified: i32,
+}
 
 /// BM_GETCHECK: チェックボックスの状態を取得するメッセージ
 const BM_GETCHECK: u32 = 0x00F0;
 /// BST_CHECKED: チェックされた状態
 const BST_CHECKED: isize = 1;
 
+/// SS_EDITCONTROL: STATIC で `\n` を改行として扱う。
+const SS_EDITCONTROL: WINDOW_STYLE = WINDOW_STYLE(0x2000);
+/// SS_ICON: STATIC をアイコン表示にする。
+const SS_ICON: WINDOW_STYLE = WINDOW_STYLE(0x0003);
+/// BS_AUTOCHECKBOX
+const BS_AUTOCHECKBOX: WINDOW_STYLE = WINDOW_STYLE(3);
+
 // レイアウト定数（96 DPI 基準）
-const ICON_X: i32 = 12;
-const ICON_Y: i32 = 12;
-const ICON_LABEL_GAP: i32 = 16; // アイコン右端〜ラベル左端の間隔
-const LABEL_HEIGHT: i32 = 36; // 2行対応
-const LABEL_RIGHT_MARGIN: i32 = 12;
-const CONTENT_BUTTON_MARGIN: i32 = 12; // コンテンツ下端〜ボタンエリア上端（単一）
-const CHECKBOX_TOP_MARGIN: i32 = 12; // コンテンツ下端〜チェックボックス上端（複数）
+/// このダイアログの幅。共通の `DIALOG_WIDTH`（400）ではボタンが 4 つ並ばない。
+const DIALOG_WIDTH: i32 = 480;
+const MARGIN: i32 = 16;
+/// 見出し（2 行）の高さ。
+const HEADING_HEIGHT: i32 = 36;
+/// 見出し下端〜1 つ目のセクション上端。
+const HEADING_GAP: i32 = 12;
+/// セクション間の間隔。
+const SECTION_GAP: i32 = 10;
+/// セクション内の 1 行の高さ。
+const LINE_HEIGHT: i32 = 20;
+/// セクションの行数（見出し + サイズ + 更新日時）。
+const SECTION_LINES: i32 = 3;
+/// アイコン右端〜テキスト左端。
+const ICON_TEXT_GAP: i32 = 12;
+const CONTENT_BUTTON_MARGIN: i32 = 12;
+const CHECKBOX_TOP_MARGIN: i32 = 12;
 const CHECKBOX_HEIGHT: i32 = 20;
-const CHECKBOX_BUTTON_MARGIN: i32 = 12; // チェックボックス下端〜ボタンエリア上端（複数）
-const BUTTON_TOP_MARGIN: i32 = 12; // ボタンエリア上端〜ボタン上端
+const CHECKBOX_BUTTON_MARGIN: i32 = 12;
+const BUTTON_TOP_MARGIN: i32 = 12;
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
 
-fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
-    scale(ICON_X) + icon_size + scale(ICON_LABEL_GAP)
+// ============================================================
+// 比較（純粋関数）
+// ============================================================
+
+/// 競合した 2 つのうち、印を付ける側。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Source,
+    Dest,
 }
 
-fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
-    scale(DIALOG_WIDTH) - calc_label_x(icon_size, scale) - scale(LABEL_RIGHT_MARGIN)
+/// 更新日時が新しい側。どちらかが欠測、または同時刻なら `None`（印を付けない）。
+pub(crate) fn newer_side(info: &ConflictInfo) -> Option<Side> {
+    let (a, b) = (info.source.modified?, info.dest.modified?);
+    match a.cmp(&b) {
+        std::cmp::Ordering::Greater => Some(Side::Source),
+        std::cmp::Ordering::Less => Some(Side::Dest),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+/// サイズが大きい側。どちらかが欠測、または同サイズなら `None`。
+pub(crate) fn larger_side(info: &ConflictInfo) -> Option<Side> {
+    let (a, b) = (info.source.size?, info.dest.size?);
+    match a.cmp(&b) {
+        std::cmp::Ordering::Greater => Some(Side::Source),
+        std::cmp::Ordering::Less => Some(Side::Dest),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+/// 「サイズ: 1.2 MB（大きい）」の 1 行。サイズを取れない側は `None`（行を空で置く）。
+pub(crate) fn size_line(side: &ConflictSide, marked: bool) -> Option<String> {
+    let value = crate::presentation::utils::format_size(side.size?);
+    Some(with_marker(
+        crate::fl!("confirmation-overwrite-size", value = value),
+        marked.then(|| crate::fl!("confirmation-overwrite-marker-larger")),
+    ))
+}
+
+/// 「更新日時: 2026/07/31 10:00（新しい）」の 1 行。書式は一覧・プレビューと揃える。
+pub(crate) fn modified_line(side: &ConflictSide, marked: bool) -> Option<String> {
+    let dt: chrono::DateTime<chrono::Local> = side.modified?.into();
+    Some(with_marker(
+        crate::fl!(
+            "confirmation-overwrite-modified",
+            value = dt.format("%Y/%m/%d %H:%M").to_string()
+        ),
+        marked.then(|| crate::fl!("confirmation-overwrite-marker-newer")),
+    ))
+}
+
+fn with_marker(text: String, marker: Option<String>) -> String {
+    match marker {
+        Some(m) => crate::fl!("confirmation-overwrite-marked", text = text, marker = m),
+        None => text,
+    }
+}
+
+// ============================================================
+// レイアウト
+// ============================================================
+
+/// セクション 1 つの高さ。アイコンが行の合計より高い DPI でも欠けないよう大きい方を採る。
+fn section_height(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+    (scale(LINE_HEIGHT) * SECTION_LINES).max(icon_size)
+}
+
+/// `index` 番目（0 = コピー元, 1 = コピー先）のセクション上端。
+fn section_y(index: i32, icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+    scale(MARGIN + HEADING_HEIGHT + HEADING_GAP)
+        + index * (section_height(icon_size, scale) + scale(SECTION_GAP))
+}
+
+fn text_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+    scale(MARGIN) + icon_size + scale(ICON_TEXT_GAP)
+}
+
+fn text_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+    scale(DIALOG_WIDTH) - text_x(icon_size, scale) - scale(MARGIN)
+}
+
+fn heading_width(scale: &impl Fn(i32) -> i32) -> i32 {
+    scale(DIALOG_WIDTH - MARGIN * 2)
 }
 
 fn calc_content_bottom(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
-    let icon_bottom = scale(ICON_Y) + icon_size;
-    let label_bottom = scale(ICON_Y) + scale(LABEL_HEIGHT);
-    icon_bottom.max(label_bottom)
+    section_y(1, icon_size, scale) + section_height(icon_size, scale)
 }
 
 fn calc_checkbox_y(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
@@ -78,109 +213,282 @@ fn calc_dialog_height(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) 
         + scale(BUTTON_BOTTOM_MARGIN)
 }
 
+/// 「以降に適用」を出すときのボタン並び（左から）。出さないときはスキップを落とす。
+fn button_ids(multi: bool) -> Vec<i32> {
+    use crate::presentation::constants::id as const_id;
+    if multi {
+        vec![const_id::ID_OK, ID_SKIP, ID_KEEP_BOTH, const_id::ID_CANCEL]
+    } else {
+        // 単一項目では「スキップ」と「キャンセル」の結果が変わらないため出さない（従来同様）。
+        vec![const_id::ID_OK, ID_KEEP_BOTH, const_id::ID_CANCEL]
+    }
+}
+
+// ============================================================
+// アイコン
+// ============================================================
+
+/// 名前（拡張子）と種別だけからシェルアイコンを得る。
+///
+/// `SHGFI_USEFILEATTRIBUTES` を付けるので実体は要らない —— クラウドやアーカイブの中など、
+/// ローカルに無い項目でも同じ絵が出る。戻り値は呼び出し側が `DestroyIcon` すること。
+fn shell_icon(name: &str, is_dir: bool, size: i32) -> Option<HICON> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+    };
+    use windows::Win32::UI::Shell::{
+        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_ICON, LR_COPYDELETEORG};
+    use windows::core::{HSTRING, PCWSTR};
+
+    unsafe {
+        let name_w = HSTRING::from(name);
+        let mut info: SHFILEINFOW = std::mem::zeroed();
+        let attrs = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        let ok = SHGetFileInfoW(
+            PCWSTR(name_w.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(attrs.0),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if ok == 0 || info.hIcon.is_invalid() {
+            return None;
+        }
+        // 32px 固定で返ってくるので、DPI に合わせて作り直す。`LR_COPYDELETEORG` が元を消すため
+        // 二重解放にならない（ここで得た `hIcon` は共有アイコンではなく所有物）。
+        let handle = windows::Win32::Foundation::HANDLE(info.hIcon.0);
+        match CopyImage(handle, IMAGE_ICON, size, size, LR_COPYDELETEORG) {
+            Ok(resized) => Some(HICON(resized.0)),
+            // 作り直せなければ元のサイズのまま使う。
+            Err(_) => Some(info.hIcon),
+        }
+    }
+}
+
+// ============================================================
+// ダイアログ本体
+// ============================================================
+
+/// セクション 1 つを組み立てるのに要る材料一式。
+struct SectionSpec<'a> {
+    ids: &'a SectionIds,
+    title: String,
+    side: &'a ConflictSide,
+    /// 競合したファイル名（アイコンの解決に使う）。
+    name: &'a str,
+    /// この側がサイズで勝っているか。
+    larger: bool,
+    /// この側が更新日時で勝っているか。
+    newer: bool,
+    /// 0 = コピー元, 1 = コピー先。
+    index: i32,
+}
+
+/// コピー元・コピー先の 2 セクションぶんの材料を、比較結果込みで組み立てる。
+fn section_specs(conflict: &ConflictInfo) -> Vec<SectionSpec<'_>> {
+    let larger = larger_side(conflict);
+    let newer = newer_side(conflict);
+    [Side::Source, Side::Dest]
+        .into_iter()
+        .enumerate()
+        .map(|(index, which)| SectionSpec {
+            ids: match which {
+                Side::Source => &ID_SRC,
+                Side::Dest => &ID_DEST,
+            },
+            title: match which {
+                Side::Source => crate::fl!("confirmation-overwrite-source"),
+                Side::Dest => crate::fl!("confirmation-overwrite-dest"),
+            },
+            side: match which {
+                Side::Source => &conflict.source,
+                Side::Dest => &conflict.dest,
+            },
+            name: &conflict.name,
+            larger: larger == Some(which),
+            newer: newer == Some(which),
+            index: index as i32,
+        })
+        .collect()
+}
+
 struct DialogState {
     result: OverwriteChoice,
-    file_name: String,
+    conflict: ConflictInfo,
     h_font: HFONT,
     owned_font: Option<HFONT>, // DPI変更時に生成したフォント（on_destroyで解放）
     show_checkbox: bool,
     icon_size: i32,
-    icon_hwnd: HWND,
+    /// STM_SETICON で持たせた HICON。`on_destroy` で解放する。
+    icons: Vec<HICON>,
+    /// 強調表示するラベルのコントロール ID（新しい方 / 大きい方）。
+    emphasis_ids: Vec<i32>,
     dpi: u32,
 }
 
 impl DialogState {
+    /// 強調するラベル ID を競合情報から決める。
+    fn emphasis_ids(conflict: &ConflictInfo) -> Vec<i32> {
+        let mut ids = Vec::new();
+        match larger_side(conflict) {
+            Some(Side::Source) => ids.push(ID_SRC.size),
+            Some(Side::Dest) => ids.push(ID_DEST.size),
+            None => {}
+        }
+        match newer_side(conflict) {
+            Some(Side::Source) => ids.push(ID_SRC.modified),
+            Some(Side::Dest) => ids.push(ID_DEST.modified),
+            None => {}
+        }
+        ids
+    }
+
+    /// セクション 1 つ（アイコン + 見出し + サイズ + 更新日時）を作る。
+    unsafe fn create_section(
+        window: HWND,
+        spec: &SectionSpec,
+        icon_size: i32,
+        dpi: u32,
+    ) -> anyhow::Result<Option<HICON>> {
+        let scale = |v: i32| scale_to_dpi(v, dpi);
+        let top = section_y(spec.index, icon_size, &scale);
+        let x = text_x(icon_size, &scale);
+        let w = text_width(icon_size, &scale);
+        let line_h = scale(LINE_HEIGHT);
+
+        let icon = ControlBuilder::new(window, dpi)
+            .style(WS_CHILD | WS_VISIBLE | SS_ICON)
+            .rect_raw(scale(MARGIN), top, icon_size, icon_size)
+            .id(spec.ids.icon)
+            .build()?;
+        let hicon = shell_icon(spec.name, spec.side.is_dir, icon_size);
+        if let Some(h) = hicon {
+            unsafe {
+                SendMessageW(
+                    icon,
+                    STM_SETICON,
+                    Some(windows::Win32::Foundation::WPARAM(h.0 as usize)),
+                    None,
+                );
+            }
+        }
+
+        // 取れなかった行は空文字列で置く。行そのものを消すとレイアウトが片側だけ縮む。
+        for (row, (id, text)) in [
+            (spec.ids.title, spec.title.to_string()),
+            (
+                spec.ids.size,
+                size_line(spec.side, spec.larger).unwrap_or_default(),
+            ),
+            (
+                spec.ids.modified,
+                modified_line(spec.side, spec.newer).unwrap_or_default(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ControlBuilder::new(window, dpi)
+                .text(&text)
+                .style(WS_CHILD | WS_VISIBLE)
+                .rect_raw(x, top + row as i32 * line_h, w, line_h)
+                .id(id)
+                .build()?;
+        }
+
+        Ok(hicon)
+    }
+
     unsafe fn create_controls(
         window: HWND,
-        file_name: &str,
+        conflict: &ConflictInfo,
         h_font: HFONT,
         show_checkbox: bool,
         dpi: u32,
-    ) -> anyhow::Result<(i32, HWND)> {
+    ) -> anyhow::Result<(i32, Vec<HICON>)> {
+        use crate::presentation::constants::id as const_id;
         let scale = |v: i32| scale_to_dpi(v, dpi);
+        let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
 
-        // 警告アイコン
-        let (icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
-
-        // メッセージラベル（アイコン右横、SS_EDITCONTROL で \n を改行として扱う）
+        // 見出し（SS_EDITCONTROL で `\n` を改行として扱う）
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!(
                 "confirmation-overwrite-message",
-                name = file_name
+                name = conflict.name.clone()
             ))
-            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x2000)) // SS_EDITCONTROL
+            .style(WS_CHILD | WS_VISIBLE | SS_EDITCONTROL)
             .rect_raw(
-                calc_label_x(icon_size, &scale),
-                scale(ICON_Y),
-                calc_label_width(icon_size, &scale),
-                scale(LABEL_HEIGHT),
+                scale(MARGIN),
+                scale(MARGIN),
+                heading_width(&scale),
+                scale(HEADING_HEIGHT),
             )
-            .id(ID_LABEL)
+            .id(ID_HEADING)
             .build()?;
 
-        // 「以降に適用」チェックボックス（複数ファイル操作時のみ、BS_AUTOCHECKBOX = 3）
+        let mut icons = Vec::new();
+        for spec in section_specs(conflict) {
+            icons.extend(unsafe { Self::create_section(window, &spec, icon_size, dpi) }?);
+        }
+
+        // 「以降に適用」チェックボックス（複数ファイル操作時のみ）
         if show_checkbox {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&crate::fl!("confirmation-overwrite-apply-to-all"))
-                .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(3))
+                .style(WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX)
                 .rect_raw(
-                    calc_label_x(icon_size, &scale),
+                    scale(MARGIN),
                     calc_checkbox_y(icon_size, &scale),
-                    calc_label_width(icon_size, &scale),
+                    heading_width(&scale),
                     scale(CHECKBOX_HEIGHT),
                 )
                 .id(ID_APPLY_ALL)
                 .build()?;
         }
 
-        let button_area_top = calc_button_area_top(icon_size, show_checkbox, &scale);
-        let button_y = button_area_top + scale(BUTTON_TOP_MARGIN);
+        let button_y =
+            calc_button_area_top(icon_size, show_checkbox, &scale) + scale(BUTTON_TOP_MARGIN);
+        let ids = button_ids(show_checkbox);
+        let x_positions =
+            DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), ids.len() as i32, dpi);
+        let btn_w = scale(BUTTON_WIDTH);
+        let btn_h = scale(BUTTON_HEIGHT);
 
-        if show_checkbox {
-            // 3ボタン: OK / Skip / Cancel（右揃え）
-            let x_positions = DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 3, dpi);
-            let btn_w = scale(BUTTON_WIDTH);
-            let btn_h = scale(BUTTON_HEIGHT);
+        // OK / Cancel は共通ヘルパーが作る（既定ボタン・アクセラレータの扱いを揃えるため）。
+        let ok_x = x_positions[0];
+        let cancel_x = *x_positions.last().expect("ボタンは 3 つ以上ある");
+        DialogHelper::create_ok_cancel_buttons(
+            window, ok_x, button_y, cancel_x, button_y, h_font, dpi,
+        )?;
 
+        for (i, id) in ids.iter().enumerate() {
+            if *id == const_id::ID_OK || *id == const_id::ID_CANCEL {
+                continue;
+            }
+            let label = if *id == ID_SKIP {
+                crate::fl!("confirmation-overwrite-skip")
+            } else {
+                crate::fl!("confirmation-overwrite-keep-both")
+            };
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
-                .text(&crate::fl!("confirmation-overwrite-skip"))
+                .text(&label)
                 .style(WS_CHILD | WS_VISIBLE)
-                .rect_raw(x_positions[1], button_y, btn_w, btn_h)
-                .id(ID_SKIP)
+                .rect_raw(x_positions[i], button_y, btn_w, btn_h)
+                .id(*id)
                 .build()?;
-
-            DialogHelper::create_ok_cancel_buttons(
-                window,
-                x_positions[0],
-                button_y,
-                x_positions[2],
-                button_y,
-                h_font,
-                dpi,
-            )?;
-            DialogHelper::apply_font_to_controls(
-                window,
-                &[ID_LABEL, ID_APPLY_ALL, ID_SKIP],
-                h_font,
-            );
-        } else {
-            // 2ボタン: OK / Cancel（右揃え）
-            let x_positions = DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, dpi);
-            DialogHelper::create_ok_cancel_buttons(
-                window,
-                x_positions[0],
-                button_y,
-                x_positions[1],
-                button_y,
-                h_font,
-                dpi,
-            )?;
-            DialogHelper::apply_font_to_controls(window, &[ID_LABEL], h_font);
         }
 
-        Ok((icon_size, icon_ctrl))
+        DialogHelper::apply_font_to_controls(window, &font_target_ids(show_checkbox), h_font);
+
+        Ok((icon_size, icons))
     }
 
     fn is_apply_all_checked(window: HWND) -> bool {
@@ -200,18 +508,40 @@ impl DialogState {
     }
 }
 
+/// フォントを配るコントロール ID 一式（アイコンは除く）。
+fn font_target_ids(show_checkbox: bool) -> Vec<i32> {
+    use crate::presentation::constants::id as const_id;
+    let mut ids = vec![
+        ID_HEADING,
+        ID_SRC.title,
+        ID_SRC.size,
+        ID_SRC.modified,
+        ID_DEST.title,
+        ID_DEST.size,
+        ID_DEST.modified,
+        ID_KEEP_BOTH,
+        const_id::ID_OK,
+        const_id::ID_CANCEL,
+    ];
+    if show_checkbox {
+        ids.push(ID_APPLY_ALL);
+        ids.push(ID_SKIP);
+    }
+    ids
+}
+
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
-        let (file_name, h_font, show_checkbox, dpi) = (
-            self.file_name.clone(),
+        let (conflict, h_font, show_checkbox, dpi) = (
+            self.conflict.clone(),
             self.h_font,
             self.show_checkbox,
             self.dpi,
         );
-        match unsafe { Self::create_controls(window, &file_name, h_font, show_checkbox, dpi) } {
-            Ok((icon_size, icon_hwnd)) => {
+        match unsafe { Self::create_controls(window, &conflict, h_font, show_checkbox, dpi) } {
+            Ok((icon_size, icons)) => {
                 self.icon_size = icon_size;
-                self.icon_hwnd = icon_hwnd;
+                self.icons = icons;
                 LRESULT(0)
             }
             Err(e) => {
@@ -222,6 +552,13 @@ impl DialogHandler for DialogState {
                 LRESULT(-1)
             }
         }
+    }
+
+    fn ctl_text_color(&self, ctl: HWND) -> Option<COLORREF> {
+        let id = unsafe { GetDlgCtrlID(ctl) };
+        self.emphasis_ids
+            .contains(&id)
+            .then(|| dialog_theme::palette_for(ctl).emphasis)
     }
 
     fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
@@ -253,53 +590,66 @@ impl DialogHandler for DialogState {
                 }
                 self.owned_font = Some(new_font);
                 self.h_font = new_font;
-                let mut ids = vec![ID_LABEL, const_id::ID_OK, const_id::ID_CANCEL];
-                if self.show_checkbox {
-                    ids.push(ID_APPLY_ALL);
-                    ids.push(ID_SKIP);
-                }
-                DialogHelper::apply_font_to_controls(window, &ids, new_font);
-            }
-
-            // アイコンを新 DPI サイズでロードして差し替え
-            if let Ok(shared) = LoadImageW(None, IDI_WARNING, IMAGE_ICON, 0, 0, LR_SHARED)
-                && let Ok(resized) = CopyImage(
-                    shared,
-                    IMAGE_ICON,
-                    new_icon_size,
-                    new_icon_size,
-                    LR_COPYDELETEORG,
-                )
-            {
-                SendMessageW(
-                    self.icon_hwnd,
-                    STM_SETICON,
-                    Some(windows::Win32::Foundation::WPARAM(
-                        HICON(resized.0).0 as usize,
-                    )),
-                    None,
+                DialogHelper::apply_font_to_controls(
+                    window,
+                    &font_target_ids(self.show_checkbox),
+                    new_font,
                 );
             }
-            // アイコンコントロールを再配置
-            let _ = MoveWindow(
-                self.icon_hwnd,
-                scale(ICON_X),
-                scale(ICON_Y),
-                new_icon_size,
-                new_icon_size,
-                true,
-            );
 
-            // ラベルを再配置
-            if let Ok(label) = GetDlgItem(Some(window), ID_LABEL) {
+            // 見出しを再配置
+            if let Ok(heading) = GetDlgItem(Some(window), ID_HEADING) {
                 let _ = MoveWindow(
-                    label,
-                    calc_label_x(new_icon_size, &scale),
-                    scale(ICON_Y),
-                    calc_label_width(new_icon_size, &scale),
-                    scale(LABEL_HEIGHT),
+                    heading,
+                    scale(MARGIN),
+                    scale(MARGIN),
+                    heading_width(&scale),
+                    scale(HEADING_HEIGHT),
                     true,
                 );
+            }
+
+            // アイコンを新 DPI サイズでロードし直し、セクションを再配置
+            let old_icons = std::mem::take(&mut self.icons);
+            for (index, ids) in [&ID_SRC, &ID_DEST].into_iter().enumerate() {
+                let index = index as i32;
+                let top = section_y(index, new_icon_size, &scale);
+                let side = if index == 0 {
+                    &self.conflict.source
+                } else {
+                    &self.conflict.dest
+                };
+                if let Ok(icon_ctrl) = GetDlgItem(Some(window), ids.icon) {
+                    if let Some(h) = shell_icon(&self.conflict.name, side.is_dir, new_icon_size) {
+                        SendMessageW(
+                            icon_ctrl,
+                            STM_SETICON,
+                            Some(windows::Win32::Foundation::WPARAM(h.0 as usize)),
+                            None,
+                        );
+                        self.icons.push(h);
+                    }
+                    let _ = MoveWindow(
+                        icon_ctrl,
+                        scale(MARGIN),
+                        top,
+                        new_icon_size,
+                        new_icon_size,
+                        true,
+                    );
+                }
+                let x = text_x(new_icon_size, &scale);
+                let w = text_width(new_icon_size, &scale);
+                let line_h = scale(LINE_HEIGHT);
+                for (row, id) in [ids.title, ids.size, ids.modified].into_iter().enumerate() {
+                    if let Ok(ctrl) = GetDlgItem(Some(window), id) {
+                        let _ = MoveWindow(ctrl, x, top + row as i32 * line_h, w, line_h, true);
+                    }
+                }
+            }
+            // 差し替え済みの旧アイコンを解放する（STM_SETICON は所有権を移さない）。
+            for icon in old_icons {
+                let _ = DestroyIcon(icon);
             }
 
             // チェックボックスを再配置
@@ -308,42 +658,31 @@ impl DialogHandler for DialogState {
             {
                 let _ = MoveWindow(
                     cb,
-                    calc_label_x(new_icon_size, &scale),
+                    scale(MARGIN),
                     calc_checkbox_y(new_icon_size, &scale),
-                    calc_label_width(new_icon_size, &scale),
+                    heading_width(&scale),
                     scale(CHECKBOX_HEIGHT),
                     true,
                 );
             }
 
             // ボタンを再配置
-            let button_area_top = calc_button_area_top(new_icon_size, self.show_checkbox, &scale);
-            let button_y = button_area_top + scale(BUTTON_TOP_MARGIN);
+            let button_y = calc_button_area_top(new_icon_size, self.show_checkbox, &scale)
+                + scale(BUTTON_TOP_MARGIN);
             let btn_w = scale(BUTTON_WIDTH);
             let btn_h = scale(BUTTON_HEIGHT);
-
-            if self.show_checkbox {
-                let x_positions =
-                    DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 3, new_dpi);
-                if let Ok(ok_btn) = GetDlgItem(Some(window), const_id::ID_OK) {
-                    let _ = MoveWindow(ok_btn, x_positions[0], button_y, btn_w, btn_h, true);
-                }
-                if let Ok(skip_btn) = GetDlgItem(Some(window), ID_SKIP) {
-                    let _ = MoveWindow(skip_btn, x_positions[1], button_y, btn_w, btn_h, true);
-                }
-                if let Ok(cancel_btn) = GetDlgItem(Some(window), const_id::ID_CANCEL) {
-                    let _ = MoveWindow(cancel_btn, x_positions[2], button_y, btn_w, btn_h, true);
-                }
-            } else {
-                let x_positions =
-                    DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, new_dpi);
-                if let Ok(ok_btn) = GetDlgItem(Some(window), const_id::ID_OK) {
-                    let _ = MoveWindow(ok_btn, x_positions[0], button_y, btn_w, btn_h, true);
-                }
-                if let Ok(cancel_btn) = GetDlgItem(Some(window), const_id::ID_CANCEL) {
-                    let _ = MoveWindow(cancel_btn, x_positions[1], button_y, btn_w, btn_h, true);
+            let ids = button_ids(self.show_checkbox);
+            let x_positions = DialogHelper::calc_right_aligned_buttons(
+                scale(DIALOG_WIDTH),
+                ids.len() as i32,
+                new_dpi,
+            );
+            for (i, id) in ids.iter().enumerate() {
+                if let Ok(btn) = GetDlgItem(Some(window), *id) {
+                    let _ = MoveWindow(btn, x_positions[i], button_y, btn_w, btn_h, true);
                 }
             }
+            let _ = const_id::ID_OK; // 上のループで扱っている
 
             let _ = InvalidateRect(Some(window), None, true);
         }
@@ -354,6 +693,11 @@ impl DialogHandler for DialogState {
         if let Some(font) = self.owned_font.take() {
             unsafe {
                 let _ = DeleteObject(font.into());
+            }
+        }
+        for icon in std::mem::take(&mut self.icons) {
+            unsafe {
+                let _ = DestroyIcon(icon);
             }
         }
         LRESULT(0)
@@ -379,6 +723,13 @@ impl DialogHandler for DialogState {
                     OverwriteChoice::SkipAll
                 } else {
                     OverwriteChoice::Skip
+                }
+            }
+            ID_KEEP_BOTH => {
+                if apply_all {
+                    OverwriteChoice::KeepBothAll
+                } else {
+                    OverwriteChoice::KeepBoth
                 }
             }
             _ => OverwriteChoice::Cancel,
@@ -408,9 +759,14 @@ impl OverwriteConfirmDialog {
 
     /// 上書き確認ダイアログを表示する。
     ///
-    /// - `file_name`: 競合したファイル名
-    /// - `show_all_buttons`: 複数ファイル操作中は `true`（「以降に適用」チェックボックスを表示）
-    pub fn show(&self, file_name: &str, h_font: HFONT, show_all_buttons: bool) -> OverwriteChoice {
+    /// - `conflict`: 競合したファイル名と、コピー元・コピー先の比較材料
+    /// - `show_all_buttons`: 複数ファイル操作中は `true`（「以降に適用」とスキップを表示）
+    pub fn show(
+        &self,
+        conflict: &ConflictInfo,
+        h_font: HFONT,
+        show_all_buttons: bool,
+    ) -> OverwriteChoice {
         let class_name = w!("NextFilerOverwriteConfirmDialog");
 
         let dpi = unsafe {
@@ -436,12 +792,13 @@ impl OverwriteConfirmDialog {
         let show_checkbox = show_all_buttons;
         let state = Rc::new(RefCell::new(DialogState {
             result: OverwriteChoice::Cancel,
-            file_name: file_name.to_string(),
+            emphasis_ids: DialogState::emphasis_ids(conflict),
+            conflict: conflict.clone(),
             h_font: effective_font,
             owned_font: None, // DPI変更時に生成したフォントのみここで管理
             show_checkbox,
-            icon_size: 0,               // on_create で更新される
-            icon_hwnd: HWND::default(), // on_create で更新される
+            icon_size: 0,      // on_create で更新される
+            icons: Vec::new(), // on_create で更新される
             dpi,
         }));
 
@@ -493,5 +850,110 @@ impl OverwriteConfirmDialog {
 
         let state = unsafe { Rc::from_raw(state_ptr) };
         state.borrow().result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn side(size: Option<u64>, secs_from_epoch: Option<u64>) -> ConflictSide {
+        ConflictSide {
+            size,
+            modified: secs_from_epoch.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn newer_side_prefers_the_later_timestamp() {
+        let info = ConflictInfo::new("a.txt", side(None, Some(200)), side(None, Some(100)));
+        assert_eq!(newer_side(&info), Some(Side::Source));
+        let info = ConflictInfo::new("a.txt", side(None, Some(100)), side(None, Some(200)));
+        assert_eq!(newer_side(&info), Some(Side::Dest));
+    }
+
+    #[test]
+    fn newer_side_is_none_when_equal_or_missing() {
+        // 同時刻はどちらも「新しく」ない。片側でも欠測なら比較できない。
+        let equal = ConflictInfo::new("a.txt", side(None, Some(100)), side(None, Some(100)));
+        assert_eq!(newer_side(&equal), None);
+        let missing = ConflictInfo::new("a.txt", side(None, Some(100)), side(None, None));
+        assert_eq!(newer_side(&missing), None);
+    }
+
+    #[test]
+    fn larger_side_prefers_the_bigger_size() {
+        let info = ConflictInfo::new("a.txt", side(Some(20), None), side(Some(10), None));
+        assert_eq!(larger_side(&info), Some(Side::Source));
+        let info = ConflictInfo::new("a.txt", side(Some(10), None), side(Some(20), None));
+        assert_eq!(larger_side(&info), Some(Side::Dest));
+    }
+
+    #[test]
+    fn larger_side_is_none_when_equal_or_missing() {
+        let equal = ConflictInfo::new("a.txt", side(Some(10), None), side(Some(10), None));
+        assert_eq!(larger_side(&equal), None);
+        // フォルダーは `size` を持たない（`ConflictSide::of` が `None` にする）。
+        let missing = ConflictInfo::new("a.txt", side(Some(10), None), side(None, None));
+        assert_eq!(larger_side(&missing), None);
+    }
+
+    #[test]
+    fn lines_are_omitted_when_the_value_is_missing() {
+        // 取れなかったフィールドの行は空になる（行そのものは残してレイアウトを動かさない）。
+        assert!(size_line(&side(None, None), false).is_none());
+        assert!(modified_line(&side(None, None), false).is_none());
+        assert!(size_line(&side(Some(1), None), false).is_some());
+        assert!(modified_line(&side(None, Some(1)), false).is_some());
+    }
+
+    #[test]
+    fn emphasis_targets_only_the_winning_labels() {
+        // 大きいのはコピー元、新しいのはコピー先、というときにそれぞれの行だけが強調される。
+        let info = ConflictInfo::new(
+            "a.txt",
+            side(Some(20), Some(100)),
+            side(Some(10), Some(200)),
+        );
+        let ids = DialogState::emphasis_ids(&info);
+        assert!(ids.contains(&ID_SRC.size));
+        assert!(ids.contains(&ID_DEST.modified));
+        assert!(!ids.contains(&ID_DEST.size));
+        assert!(!ids.contains(&ID_SRC.modified));
+    }
+
+    #[test]
+    fn emphasis_is_empty_without_comparable_metadata() {
+        assert!(DialogState::emphasis_ids(&ConflictInfo::named("a.txt")).is_empty());
+    }
+
+    #[test]
+    fn skip_is_offered_only_for_multi_item_operations() {
+        // 単一項目ではスキップとキャンセルの結果が変わらないので出さない（従来の挙動）。
+        assert!(!button_ids(false).contains(&ID_SKIP));
+        assert!(button_ids(true).contains(&ID_SKIP));
+        // 「両方残す」は単一項目でも意味があるので常に出す（#801）。
+        assert!(button_ids(false).contains(&ID_KEEP_BOTH));
+        assert!(button_ids(true).contains(&ID_KEEP_BOTH));
+    }
+
+    #[test]
+    fn every_button_fits_the_dialog_width() {
+        // 4 ボタン（複数選択時）が右揃えで収まること。左端が負になると見切れる。
+        let scale = |v: i32| v;
+        let xs = DialogHelper::calc_right_aligned_buttons(DIALOG_WIDTH, 4, 96);
+        assert!(xs[0] >= scale(MARGIN), "左端がマージンを割っている: {xs:?}");
+    }
+
+    #[test]
+    fn the_dialog_grows_when_the_checkbox_is_shown() {
+        let scale = |v: i32| v;
+        let without = calc_dialog_height(32, false, &scale);
+        let with = calc_dialog_height(32, true, &scale);
+        assert!(with > without);
+        // ボタン帯はコンテンツより下（帯の塗り分けが本文へ食い込まない）。
+        assert!(calc_button_area_top(32, true, &scale) > calc_content_bottom(32, &scale));
     }
 }

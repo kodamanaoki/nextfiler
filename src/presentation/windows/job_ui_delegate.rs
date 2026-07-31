@@ -1,4 +1,4 @@
-use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
+use crate::domain::job_ui::{ConflictInfo, JobUiDelegate, OverwriteChoice};
 use crate::presentation::dialogs::service::DialogService;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
@@ -24,7 +24,7 @@ impl Win32JobUiDelegate {
 }
 
 impl JobUiDelegate for Win32JobUiDelegate {
-    fn ask_overwrite(&self, file_name: &str, multiple: bool) -> OverwriteChoice {
+    fn ask_overwrite(&self, conflict: &ConflictInfo, multiple: bool) -> OverwriteChoice {
         if self.hwnd == 0 {
             // ウィンドウ未確定（ヘッドレス相当）なら確認できないため上書きする
             return OverwriteChoice::Overwrite;
@@ -33,7 +33,7 @@ impl JobUiDelegate for Win32JobUiDelegate {
         // h_font に null を渡すとダイアログ側で既定フォント（Body 14px）を生成する
         self.dialog_service.show_overwrite_confirm_dialog(
             parent,
-            file_name,
+            conflict,
             HFONT(std::ptr::null_mut()),
             multiple,
         )

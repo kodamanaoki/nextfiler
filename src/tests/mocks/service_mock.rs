@@ -85,6 +85,8 @@ pub struct MockDialogService {
     pub overwrite_results: Arc<
         Mutex<VecDeque<crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice>>,
     >,
+    /// 上書き確認ダイアログに渡された競合情報の記録（#801 の比較材料の検証用）。
+    pub overwrite_conflicts: Arc<Mutex<Vec<crate::domain::job_ui::ConflictInfo>>>,
     pub registered_folder_results: Arc<Mutex<VecDeque<RegisteredFolderDialogResult>>>,
     /// 一括リネームダイアログ（#935）の戻り値。`None` を積むとキャンセル相当。
     pub batch_rename_results:
@@ -120,6 +122,7 @@ impl MockDialogService {
             delete_confirm_names: Arc::new(Mutex::new(Vec::new())),
             delete_confirm_permanent: Arc::new(Mutex::new(None)),
             overwrite_results: Arc::new(Mutex::new(VecDeque::new())),
+            overwrite_conflicts: Arc::new(Mutex::new(Vec::new())),
             registered_folder_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_items: Arc::new(Mutex::new(Vec::new())),
@@ -315,10 +318,14 @@ impl DialogService for MockDialogService {
     fn show_overwrite_confirm_dialog(
         &self,
         _parent: HWND,
-        _file_name: &str,
+        conflict: &crate::domain::job_ui::ConflictInfo,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _show_all_buttons: bool,
     ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice {
+        self.overwrite_conflicts
+            .lock()
+            .unwrap()
+            .push(conflict.clone());
         self.overwrite_results
             .lock()
             .unwrap()

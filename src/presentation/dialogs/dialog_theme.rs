@@ -54,8 +54,8 @@ use std::sync::Mutex;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-    COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DeleteObject, GetSysColor, HBRUSH, HDC,
-    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DeleteObject, GetSysColor,
+    HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -96,6 +96,12 @@ pub struct DialogPalette {
     pub button_area_bg: COLORREF,
     /// ボタン帯上辺の区切り線。
     pub separator: COLORREF,
+    /// 地の上に置く「強調テキスト」の色（#801 の「新しい」「大きい」）。
+    ///
+    /// ハイコントラストでは `COLOR_HOTLIGHT` がそのまま入る。ハイコントラストのテーマは
+    /// 「地の上で読める前景色」しか定義しないため、任意の色を持ち込むと読めなくなる。
+    /// なお色は装飾で、意味そのものはラベルの文言が担う（色を見なくても伝わる #905）。
+    pub emphasis: COLORREF,
 }
 
 impl DialogPalette {
@@ -120,6 +126,8 @@ impl DialogPalette {
                 // ダークでは地より一段持ち上げて作る。
                 button_area_bg: t.subtle_fill_secondary,
                 separator: t.divider_stroke_default,
+                // 「情報の強調」トークン。地の上に置く文字色として使う。
+                emphasis: t.system_fill_attention,
             }
         } else {
             // ライトは現行描画と同じシステム色。見た目を一切変えないための写しであり、
@@ -137,6 +145,7 @@ impl DialogPalette {
                 field_selection_text: sys(COLOR_HIGHLIGHTTEXT),
                 button_area_bg: sys(COLOR_BTNFACE),
                 separator: sys(COLOR_BTNSHADOW),
+                emphasis: sys(COLOR_HOTLIGHT),
             }
         }
     }
@@ -829,6 +838,7 @@ mod tests {
             field_selection_text: COLORREF(0x00_00_00_00),
             button_area_bg: COLORREF(0x00_00_00_00),
             separator: COLORREF(0x00_FF_FF_FF),
+            emphasis: COLORREF(0x00_FF_EB_1A),
         }
     }
 
@@ -875,6 +885,10 @@ mod tests {
             },
             DialogPalette {
                 separator: COLORREF(0x00_12_34_56),
+                ..hc_black_palette()
+            },
+            DialogPalette {
+                emphasis: COLORREF(0x00_12_34_56),
                 ..hc_black_palette()
             },
         ] {
@@ -1016,6 +1030,20 @@ mod tests {
             p.separator,
             COLORREF(unsafe { GetSysColor(COLOR_BTNSHADOW) })
         );
+        // 強調テキスト（#801）はハイコントラストでも読める前景色を借りる。固定色へ変えると
+        // ハイコントラストで地に沈む。
+        assert_eq!(p.emphasis, COLORREF(unsafe { GetSysColor(COLOR_HOTLIGHT) }));
+    }
+
+    #[test]
+    fn emphasis_is_distinguishable_from_the_plain_text() {
+        // 強調が通常文字と同色だと、色による補助が消えて文言だけが頼りになる（文言だけでも
+        // 意味は通るが、色を持つ以上は見分けが付くこと）。
+        for is_dark in [true, false] {
+            let p = DialogPalette::build(is_dark, AccentColors::DEFAULT);
+            assert_ne!(p.emphasis, p.text, "is_dark={is_dark}");
+            assert_ne!(p.emphasis, p.window_bg, "is_dark={is_dark}");
+        }
     }
 
     #[test]

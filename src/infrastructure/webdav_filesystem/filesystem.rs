@@ -33,6 +33,7 @@
 //!
 //! [`block_on_async`]: crate::infrastructure::async_utils::block_on_async
 
+use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CaseSensitivity, FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest,
@@ -99,31 +100,80 @@ impl WebDavFileSystem {
     /// いる（`live_copy_conflict_respects_skip_and_overwrite`）。この前提を疑うことになったら、
     /// 削れるのは往復ではなく安全性のほうなので、PROPFIND を戻す判断になる。
     ///
-    /// `attempt` は同じ転送を `Overwrite` 違いで 2 度投げるためのクロージャ。
+    /// `attempt` は同じ転送を宛先と `Overwrite` を変えて投げ直すためのクロージャ
+    /// （引数は宛先のサーバー絶対パスと `Overwrite` ヘッダーの値）。
+    ///
+    /// 「両方残す」（#801）も同じ 412 を使う。空いている名前を PROPFIND で探すのではなく、
+    /// 候補名へ `Overwrite: F` で投げて 412 が返れば「その名前は埋まっている」と読む。
+    /// 判定手段を 1 つに保てるうえ、確認と書き込みの間に他者が同名を作る隙も無い。
     ///
     /// [`ConflictResolver`]: crate::domain::job_ui::ConflictResolver
     fn transfer_resolving_conflict(
         &self,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
+        src_path: &str,
+        dest_dir: &str,
         name: &str,
-        attempt: impl Fn(bool) -> Result<CopyMoveOutcome, AppError>,
+        attempt: impl Fn(&str, bool) -> Result<CopyMoveOutcome, AppError>,
     ) -> Result<bool, AppError> {
-        if attempt(false)? == CopyMoveOutcome::Completed {
+        let target = join_server_path(dest_dir, name);
+        if attempt(&target, false)? == CopyMoveOutcome::Completed {
             return Ok(true);
         }
         // 宛先が既存。判断そのものは純粋関数へ委ねる（ネットワーク無しで単体テストできるよう
-        // にするため）。
-        let Some(overwrite) = decide_overwrite(conflict, true, name)? else {
-            return Ok(false); // Skip
+        // にするため）。比較材料の PROPFIND は**ここまで来たときだけ**走る（#960 が削ったのは
+        // 全項目ぶんの往復で、競合時の 2 往復は直後にユーザーの応答を待つ場面）。
+        let info = self.conflict_info(src_path, &target, name);
+        match decide_conflict(conflict, true, &info)? {
+            ConflictAction::Skip => Ok(false),
+            ConflictAction::Overwrite => {
+                attempt(&target, true)?;
+                Ok(true)
+            }
+            ConflictAction::KeepBoth => {
+                let mut taken = vec![name.to_string()];
+                // 上限は暴走止め。`Overwrite: F` を守らないサーバー相手でも、ここは 412 が
+                // 返り続けるだけなので無限には回らないが、念のため打ち切る。
+                for _ in 0..KEEP_BOTH_MAX_ATTEMPTS {
+                    let candidate = resolve_duplicate_name(name, |c| taken.iter().any(|t| t == c));
+                    let candidate_target = join_server_path(dest_dir, &candidate);
+                    if attempt(&candidate_target, false)? == CopyMoveOutcome::Completed {
+                        return Ok(true);
+                    }
+                    taken.push(candidate);
+                }
+                Err(AppError::AlreadyExists(target))
+            }
+            // `Proceed` は「宛先が無い」ときの答えで、412 を受けた後のここへは来ない。
+            ConflictAction::Proceed => {
+                debug_assert!(false, "宛先が既存なのに Proceed が返った");
+                Ok(false)
+            }
+        }
+    }
+
+    /// 競合ダイアログへ渡す比較材料を集める（#801）。取れなかった側は空のまま渡し、
+    /// ダイアログがその行を省く。
+    fn conflict_info(
+        &self,
+        src_path: &str,
+        target: &str,
+        name: &str,
+    ) -> crate::domain::job_ui::ConflictInfo {
+        use crate::domain::job_ui::{ConflictInfo, ConflictSide};
+        let side = |server_path: &str| {
+            self.stat(Path::new(server_path))
+                .ok()
+                .as_ref()
+                .map(ConflictSide::of)
+                .unwrap_or_default()
         };
-        debug_assert!(
-            overwrite,
-            "宛先が既存で続行するなら上書き以外に選択肢は無い"
-        );
-        attempt(overwrite)?;
-        Ok(true)
+        ConflictInfo::new(name, side(src_path), side(target))
     }
 }
+
+/// 「両方残す」で試す候補名の上限。
+const KEEP_BOTH_MAX_ATTEMPTS: usize = 100;
 
 /// [`Path`] をサーバー上の絶対パス（`/` 区切り）へ変換する。
 ///
@@ -207,24 +257,37 @@ fn expect_completed(outcome: CopyMoveOutcome, dest: &str) -> Result<(), AppError
     }
 }
 
-/// 宛先の存在有無から `COPY` / `MOVE` の `Overwrite` ヘッダー値を決める（純粋関数）。
+/// 宛先が既存だったときに `COPY` / `MOVE` をどう投げ直すか（[`decide_conflict`] の結果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictAction {
+    /// 競合していない。`Overwrite: F` のまま送ってよい。
+    Proceed,
+    /// `Overwrite: T` で同じ宛先へ送り直す。
+    Overwrite,
+    /// 既存を残し、空いている別名へ送る（#801）。
+    KeepBoth,
+    /// この項目を飛ばす。
+    Skip,
+}
+
+/// 宛先の存在有無から `COPY` / `MOVE` の投げ直し方を決める（純粋関数）。
 ///
-/// - 宛先が無い → `Ok(Some(false))`（`Overwrite: F` で送る。競合しない）
-/// - 宛先あり + `Overwrite` → `Ok(Some(true))`
-/// - 宛先あり + `Skip` → `Ok(None)`（この項目を飛ばす）
+/// - 宛先が無い → `Proceed`（`Overwrite: F` で送る。競合しない）
+/// - 宛先あり + `Overwrite` / `KeepBoth` / `Skip` → それぞれ同名の [`ConflictAction`]
 /// - 宛先あり + `Cancel` → `Err(OperationCancelled)`
-fn decide_overwrite(
+fn decide_conflict(
     conflict: &mut crate::domain::job_ui::ConflictResolver,
     dest_exists: bool,
-    name: &str,
-) -> Result<Option<bool>, AppError> {
+    info: &crate::domain::job_ui::ConflictInfo,
+) -> Result<ConflictAction, AppError> {
     use crate::domain::job_ui::ConflictResolution;
     if !dest_exists {
-        return Ok(Some(false));
+        return Ok(ConflictAction::Proceed);
     }
-    match conflict.resolve(name) {
-        ConflictResolution::Overwrite => Ok(Some(true)),
-        ConflictResolution::Skip => Ok(None),
+    match conflict.resolve(info) {
+        ConflictResolution::Overwrite => Ok(ConflictAction::Overwrite),
+        ConflictResolution::KeepBoth => Ok(ConflictAction::KeepBoth),
+        ConflictResolution::Skip => Ok(ConflictAction::Skip),
         ConflictResolution::Cancel => Err(AppError::OperationCancelled),
     }
 }
@@ -483,10 +546,13 @@ impl WritableFileSystem for WebDavFileSystem {
             }
             let src_path = to_server_path(src);
             let name = base_name(&src_path);
-            let target = join_server_path(&dest_dir, &name);
-            let copied = self.transfer_resolving_conflict(conflict, &name, |overwrite| {
-                block_on_async(self.client.copy(&src_path, &target, overwrite))?
-            })?;
+            let copied = self.transfer_resolving_conflict(
+                conflict,
+                &src_path,
+                &dest_dir,
+                &name,
+                |target, overwrite| block_on_async(self.client.copy(&src_path, target, overwrite))?,
+            )?;
             if !copied {
                 continue; // Skip
             }
@@ -514,10 +580,13 @@ impl WritableFileSystem for WebDavFileSystem {
             }
             let src_path = to_server_path(src);
             let name = base_name(&src_path);
-            let target = join_server_path(&dest_dir, &name);
-            let moved = self.transfer_resolving_conflict(conflict, &name, |overwrite| {
-                block_on_async(self.client.mv(&src_path, &target, overwrite))?
-            })?;
+            let moved = self.transfer_resolving_conflict(
+                conflict,
+                &src_path,
+                &dest_dir,
+                &name,
+                |target, overwrite| block_on_async(self.client.mv(&src_path, target, overwrite))?,
+            )?;
             if !moved {
                 continue; // Skip
             }
@@ -879,22 +948,26 @@ mod tests {
     impl crate::domain::job_ui::JobUiDelegate for StubUi {
         fn ask_overwrite(
             &self,
-            _file_name: &str,
+            _conflict: &crate::domain::job_ui::ConflictInfo,
             _multiple: bool,
         ) -> crate::domain::job_ui::OverwriteChoice {
             self.0
         }
     }
 
+    fn conflict_named(name: &str) -> crate::domain::job_ui::ConflictInfo {
+        crate::domain::job_ui::ConflictInfo::named(name)
+    }
+
     #[test]
-    fn test_decide_overwrite_no_conflict_does_not_ask() {
+    fn test_decide_conflict_no_conflict_does_not_ask() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
         // 宛先が無ければ UI に尋ねず Overwrite: F で送る。
         let ui = StubUi(OverwriteChoice::Cancel);
         let mut conflict = ConflictResolver::new(&ui, false);
         assert_eq!(
-            decide_overwrite(&mut conflict, false, "a.txt").unwrap(),
-            Some(false)
+            decide_conflict(&mut conflict, false, &conflict_named("a.txt")).unwrap(),
+            ConflictAction::Proceed
         );
         assert!(
             !conflict.overwrote(),
@@ -903,72 +976,94 @@ mod tests {
     }
 
     #[test]
-    fn test_decide_overwrite_honors_overwrite_choice() {
+    fn test_decide_conflict_honors_overwrite_choice() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
         let ui = StubUi(OverwriteChoice::Overwrite);
         let mut conflict = ConflictResolver::new(&ui, false);
         assert_eq!(
-            decide_overwrite(&mut conflict, true, "a.txt").unwrap(),
-            Some(true)
+            decide_conflict(&mut conflict, true, &conflict_named("a.txt")).unwrap(),
+            ConflictAction::Overwrite
         );
         assert!(conflict.overwrote(), "上書きしたことが記録される");
     }
 
     #[test]
-    fn test_decide_overwrite_honors_skip_choice() {
+    fn test_decide_conflict_honors_skip_choice() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-        // Skip は「この項目を飛ばす」= Ok(None)。上書きしてはならない。
+        // Skip は「この項目を飛ばす」。上書きしてはならない。
         let ui = StubUi(OverwriteChoice::Skip);
         let mut conflict = ConflictResolver::new(&ui, false);
         assert_eq!(
-            decide_overwrite(&mut conflict, true, "a.txt").unwrap(),
-            None
+            decide_conflict(&mut conflict, true, &conflict_named("a.txt")).unwrap(),
+            ConflictAction::Skip
         );
         assert!(!conflict.overwrote());
     }
 
     #[test]
-    fn test_decide_overwrite_honors_cancel_choice() {
+    fn test_decide_conflict_honors_keep_both_choice() {
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        // 「両方残す」は別名で送り直す指示になり、上書き扱いにはならない（#801）。
+        let ui = StubUi(OverwriteChoice::KeepBoth);
+        let mut conflict = ConflictResolver::new(&ui, false);
+        assert_eq!(
+            decide_conflict(&mut conflict, true, &conflict_named("a.txt")).unwrap(),
+            ConflictAction::KeepBoth
+        );
+        assert!(!conflict.overwrote(), "既存を残すので上書き記録は立たない");
+    }
+
+    #[test]
+    fn test_decide_conflict_honors_cancel_choice() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
         let ui = StubUi(OverwriteChoice::Cancel);
         let mut conflict = ConflictResolver::new(&ui, false);
         assert!(matches!(
-            decide_overwrite(&mut conflict, true, "a.txt"),
+            decide_conflict(&mut conflict, true, &conflict_named("a.txt")),
             Err(AppError::OperationCancelled)
         ));
     }
 
     #[test]
-    fn test_decide_overwrite_never_silently_overwrites() {
+    fn test_decide_conflict_never_silently_overwrites() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-        // 回帰防止: 既存の宛先に対して、UI が Skip/Cancel を返したのに true（上書き）を
+        // 回帰防止: 既存の宛先に対して、UI が Skip/Cancel/KeepBoth を返したのに Overwrite を
         // 返してはならない（#870 レビュー指摘。以前は overwrite=true 固定だった）。
-        for choice in [OverwriteChoice::Skip, OverwriteChoice::Cancel] {
+        for choice in [
+            OverwriteChoice::Skip,
+            OverwriteChoice::Cancel,
+            OverwriteChoice::KeepBoth,
+        ] {
             let ui = StubUi(choice);
             let mut conflict = ConflictResolver::new(&ui, false);
-            let decided = decide_overwrite(&mut conflict, true, "a.txt");
+            let decided = decide_conflict(&mut conflict, true, &conflict_named("a.txt"));
             assert_ne!(
-                decided.ok().flatten(),
-                Some(true),
+                decided.ok(),
+                Some(ConflictAction::Overwrite),
                 "{choice:?} で上書きしてはならない"
             );
         }
     }
 
     #[test]
-    fn test_decide_overwrite_applies_all_choice_across_items() {
+    fn test_decide_conflict_applies_all_choice_across_items() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-        // 「すべてスキップ」は 2 件目以降も UI に尋ねず維持される。
-        let ui = StubUi(OverwriteChoice::SkipAll);
-        let mut conflict = ConflictResolver::new(&ui, true);
-        assert_eq!(
-            decide_overwrite(&mut conflict, true, "a.txt").unwrap(),
-            None
-        );
-        assert_eq!(
-            decide_overwrite(&mut conflict, true, "b.txt").unwrap(),
-            None
-        );
+        // 「以降に適用」はスキップと同じく「両方残す」でも維持される（#801）。
+        for (choice, expected) in [
+            (OverwriteChoice::SkipAll, ConflictAction::Skip),
+            (OverwriteChoice::KeepBothAll, ConflictAction::KeepBoth),
+        ] {
+            let ui = StubUi(choice);
+            let mut conflict = ConflictResolver::new(&ui, true);
+            assert_eq!(
+                decide_conflict(&mut conflict, true, &conflict_named("a.txt")).unwrap(),
+                expected
+            );
+            assert_eq!(
+                decide_conflict(&mut conflict, true, &conflict_named("b.txt")).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

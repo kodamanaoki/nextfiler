@@ -342,9 +342,17 @@ confirmation-delete-permanent-multiple = The following {$count} items will be de
 confirmation-overwrite-title = Confirm Overwrite
 confirmation-overwrite-message =
     "{$name}" already exists at the destination.
-    Overwrite?
+    Choose which one to keep.
+confirmation-overwrite-source = Source
+confirmation-overwrite-dest = Destination (existing)
+confirmation-overwrite-size = Size: {$value}
+confirmation-overwrite-modified = Modified: {$value}
+confirmation-overwrite-marker-newer = newer
+confirmation-overwrite-marker-larger = larger
+confirmation-overwrite-marked = {$text} ({$marker})
 confirmation-overwrite-apply-to-all = Apply to all remaining files
 confirmation-overwrite-skip = &Skip
+confirmation-overwrite-keep-both = Keep &both
 label-overwrite-button = Overwrite button
 label-skip-button = Skip button
 

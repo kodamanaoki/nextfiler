@@ -2,6 +2,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::dialog_theme;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::SetTextColor;
 
 const WM_DPICHANGED: u32 = 0x02E0;
 
@@ -41,6 +42,14 @@ pub trait DialogHandler: Sized {
         LRESULT(0)
     }
 
+    /// STATIC コントロール 1 個の文字色を差し替える（#801 の「新しい」「大きい」の強調）。
+    ///
+    /// `None`（既定）なら共通のテーマ配色で描く。地の色は変えられない——強調は文字色だけの
+    /// 話で、面を塗り分け始めるとダークとハイコントラストの両方で組み直しが要るため。
+    fn ctl_text_color(&self, _ctl: HWND) -> Option<windows::Win32::Foundation::COLORREF> {
+        None
+    }
+
     /// Returns the top y-coordinate of the button area.
     /// If `Some(y)` is returned, the area below y will be painted with
     /// `COLOR_BTNFACE` background and a separator line will be drawn at y.
@@ -48,6 +57,43 @@ pub trait DialogHandler: Sized {
     fn button_area_top(&self) -> Option<i32> {
         None
     }
+}
+
+/// `WM_CTLCOLORSTATIC` に対し、ハンドラが指定した文字色があればそれで応答する（#801）。
+///
+/// 地は共通経路と同じものを返す（ダークはテーマのブラシ、ライトは `COLOR_WINDOW`）ので、
+/// ハンドラ側は文字色だけを決めればよい。指定が無ければ `None` を返して共通経路へ落とす。
+fn handler_text_color<T: DialogHandler>(
+    window: HWND,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_WINDOW, GetSysColorBrush, HDC, SetBkColor, SetBkMode, TRANSPARENT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
+
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const std::cell::RefCell<T>;
+    if state_ptr.is_null() {
+        return None;
+    }
+    let state = unsafe { (*state_ptr).try_borrow() }.ok()?;
+    let color = state.ctl_text_color(HWND(lparam.0 as *mut _))?;
+    drop(state);
+
+    let palette = dialog_theme::palette_for(window);
+    let hdc = HDC(wparam.0 as *mut _);
+    unsafe {
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, color);
+        SetBkColor(hdc, palette.window_bg);
+    }
+    Some(LRESULT(if palette.is_dark {
+        dialog_theme::window_brush(true).0 as isize
+    } else {
+        unsafe { GetSysColorBrush(COLOR_WINDOW) }.0 as isize
+    }))
 }
 
 /// # Safety
@@ -91,6 +137,13 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         message,
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
     ) {
+        // ダイアログ固有の文字色（#801）はテーマの一律配色より先に見る。ここを後ろに置くと
+        // ダークでは `on_ctl_color` が先に答えてしまい、強調が効くのがライトだけになる。
+        if message == WM_CTLCOLORSTATIC
+            && let Some(res) = handler_text_color::<T>(window, wparam, lparam)
+        {
+            return res;
+        }
         if let Some(res) = dialog_theme::on_ctl_color(window, message, wparam, lparam) {
             return res;
         }
