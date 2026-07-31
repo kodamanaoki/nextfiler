@@ -125,6 +125,8 @@ impl RoleResolver for ThumbnailResolver {
             }
             // 選択配線上ここへ Icon は来ないが、防御的にアイコンへフォールバックする。
             RoleKind::Icon => Ok(self.icon_fallback(item)),
+            // クラウド同期状態（#1105）は `SyncStatusResolver` の担当。ここへ来たら「状態なし」。
+            RoleKind::SyncStatus => Ok(RoleValue::SyncStatus(None)),
         }
     }
 }
@@ -213,8 +215,8 @@ mod tests {
                 );
                 // Drop で DeleteObject が呼ばれる（リーク検証は Phase 3 のキャッシュ側で行う）。
             }
-            RoleValue::Icon(_) => {
-                panic!("expected a thumbnail HBITMAP for a real BMP, got icon fallback")
+            other => {
+                panic!("expected a thumbnail HBITMAP for a real BMP, got {other:?}")
             }
         }
     }

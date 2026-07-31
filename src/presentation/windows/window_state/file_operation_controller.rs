@@ -460,6 +460,7 @@ mod tests {
             shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
+            sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             archive_factory: Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,
             ),

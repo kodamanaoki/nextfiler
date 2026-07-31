@@ -99,6 +99,10 @@ pub struct WindowServices {
     /// サムネイル解決のバックエンド（`IShellItemImageFactory::GetImage`）。`RoleKind::Thumbnail`
     /// の投入時に submitter（`RolesController::submit_role_jobs`）が kind で選び分ける（#534）。
     pub thumbnail_resolver: Arc<dyn RoleResolver>,
+    /// クラウド同期状態の解決バックエンド（シェルプロパティ `System.StorageProviderState`）。
+    /// `RoleKind::SyncStatus` の投入時に submitter（`RolesController::submit_role_jobs`）が
+    /// kind で選び分ける（#1105）。
+    pub sync_status_resolver: Arc<dyn RoleResolver>,
     /// プレビュー解決のバックエンド（WIC 画像デコード + テキスト読み）。`PreviewController` が
     /// `JobManager::request_preview` 経由で使う（#795）。
     pub preview_resolver: Arc<dyn PreviewResolver>,

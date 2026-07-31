@@ -351,6 +351,35 @@ impl ItemListView {
         }
     }
 
+    /// 非同期に解決されたセルテキストを 1 行 1 列へ反映する（「状態」列, #1105）。
+    ///
+    /// [`apply_resolved_icon`](Self::apply_resolved_icon) のテキスト版。`source_id` は同じくモデルの
+    /// 安定 ID で、差分で表示 index がずれても正しい行へ反映できる。`text` が空なら「値なし」として
+    /// エントリを消す（非クラウド項目は空セルのままにし、サイドテーブルを空文字で膨らませない）。
+    pub fn apply_resolved_cell_text(&self, source_id: usize, column: ColumnId, text: String) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        if text.is_empty() {
+            state.cell_overrides.remove(&(source_id, column));
+        } else {
+            state.cell_overrides.insert((source_id, column), text);
+        }
+        // 当該列が今の表示に無ければ再描画不要（値は保持され、列を出したときに描かれる）。
+        if !state.metrics.columns.iter().any(|c| c.column == column) {
+            return;
+        }
+        // 可視範囲だけ走査して source_id の現在行を invalidate（O(viewport)）。
+        let (start, end) = state.layouter.visible_range();
+        let model = state.model.as_deref();
+        for i in start..end {
+            if model.and_then(|m| m.stable_id(i)) == Some(source_id) {
+                invalidate_row(self.handle, state, i);
+                break;
+            }
+        }
+    }
+
     /// 非同期に生成されたサムネイル（所有 `HBITMAP`）を安定 ID キーでビュー側 LRU キャッシュへ
     /// 格納する（#534 Phase 3）。実描画（グリッド/大アイコン）は #535 のため、ここでは格納のみ
     /// で invalidate はしない（詳細表示にサムネイルは出さない）。ビュー未初期化時は `_thumb` を
@@ -407,10 +436,11 @@ impl ItemListView {
         // `roles_updater` の表示リスト位置として使うため、フィルタで非表示の項目が前にあっても
         // ずれないよう `visible_index_of`（変更前後）で解決する（非該当は `None`）。フィルタ無効時は
         // 表示 index == order 位置なので従来と同値（#642 レビュー指摘）。
-        // `drop_override` はアイコン（拡張子依存）、`drop_thumbnail` はサムネイル（内容/パス依存）の
-        // 無効化フラグ。内容更新（サイズ/日時変化）はアイコン不変でもサムネイルは変わり得るため
-        // 独立させる（#534）。
-        let (applied, drop_override, drop_thumbnail): (ListDiffApplied, bool, bool) = {
+        // `drop_override` はアイコン（拡張子依存）、`drop_content_derived` は内容/パス依存の解決値
+        // ＝サムネイル（#534）と非同期セルテキスト（「状態」列, #1105）の無効化フラグ。内容更新
+        // （サイズ/日時変化）はアイコン不変でも両者は変わり得る（ローカル編集で同期状態が
+        // 「同期保留中」へ移る）ため独立させる。
+        let (applied, drop_override, drop_content_derived): (ListDiffApplied, bool, bool) = {
             let flat = state.model.as_deref_mut()?.as_flat_mut()?;
             match diff {
                 ListDiff::Insert(item) => {
@@ -503,11 +533,16 @@ impl ItemListView {
         if drop_override {
             state.icon_overrides.remove(&applied.source_id);
         }
-        if drop_thumbnail {
+        if drop_content_derived {
             // サムネイルは拡張子でなく内容/パスに依存する。削除・内容更新・改名で確実に無効化し、
             // 旧 HBITMAP を解放する。再解決は呼び出し側の remove_role_item→再投入で行われ、Icon
             // フォールバックで戻っても旧サムネイルが残らない（#534 PR レビュー指摘）。
             state.thumbnails.remove(applied.source_id);
+            // 非同期解決のセルテキスト（「状態」列, #1105）も同じ理由で無効化する。クラウド同期
+            // 状態は内容更新でも変わる（編集直後は「同期保留中」）ため、古い値を残さない。
+            state
+                .cell_overrides
+                .retain(|(sid, _), _| *sid != applied.source_id);
         }
 
         // 件数を更新。set_item_count は clamp_scroll のみでスクロール offset（px）を保持する。

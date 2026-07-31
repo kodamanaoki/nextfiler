@@ -135,6 +135,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             ),
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
+            sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             archive_factory,
             archive_providers: Vec::new(),
             dialog_service: dialog_service.clone(),
@@ -261,30 +262,36 @@ pub(crate) fn attach_mock_list_view_with_viewport_and_stable_base(
     viewport
 }
 
-/// Win32（`SHGetFileInfoW`）を呼ばないロール解決バックエンド。関心が「どの行へ投入したか」
-/// だけのテスト用（#1104 / #1116）。解決値は固定でよい。
+/// Win32（`SHGetFileInfoW` / シェルプロパティ）を呼ばないロール解決バックエンド。関心が
+/// 「どの行へ投入したか」だけのテスト用（#1104 / #1116 / #1105）。解決値は kind ごとに固定でよい。
 pub(crate) struct StubRoleResolver;
 
 impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
     fn resolve(
         &self,
         _item: &crate::application::roles_updater::RoleItem,
-        _kind: crate::application::roles_updater::RoleKind,
+        kind: crate::application::roles_updater::RoleKind,
     ) -> Result<crate::application::roles_updater::RoleValue, crate::domain::error::AppError> {
-        Ok(crate::application::roles_updater::RoleValue::Icon(
-            crate::application::item_model::IconRef::plain(0),
-        ))
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        Ok(match kind {
+            RoleKind::SyncStatus => RoleValue::SyncStatus(None),
+            _ => RoleValue::Icon(crate::application::item_model::IconRef::plain(0)),
+        })
     }
 }
 
 /// ロール解決ジョブの投入を観測できる状態にする。実 `JobManager`（結果通知は Noop）と
 /// スタブのバックエンドを差し込む。投入は in-flight として記録されるので、ジョブの完了を
 /// 待たずに観測できる（#1104 / #1116）。
+///
+/// 同期状態（#1105）のバックエンドも差し替える。差し替えないと、テストのワーカースレッドが
+/// 実パスに対してシェルのプロパティストアを開きに行く。
 pub(crate) fn enable_role_resolve_jobs(state: &mut WindowState) {
     state.services.job_manager = Some(crate::application::job_manager::JobManager::new(Arc::new(
         CapturingFileOperationNotifier::new(),
     )));
     state.services.role_resolver = Arc::new(StubRoleResolver);
+    state.services.sync_status_resolver = Arc::new(StubRoleResolver);
 }
 
 /// 先頭 `rows` 行だけが見える一覧へ `items` を載せ、ロール解決を「その時点の可視範囲で
@@ -302,6 +309,33 @@ pub(crate) fn seed_list_with_viewport(
     viewport
 }
 
+/// 非同期解決のセルテキスト（#1105）を、モックを `Box` へ入れた後も覗くための観測ハンドル。
+pub(crate) type CellTextsHandle = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (usize, crate::presentation::itemviews::columns::ColumnId),
+            String,
+        >,
+    >,
+>;
+
+/// [`seed_list_with_viewport`] のセルテキスト観測付き版（#1105）。`AppMessage::RoleResolved` を
+/// 処理した結果が、どの安定 ID・どの列へ反映されたかを検証するテスト用。
+pub(crate) fn seed_list_with_viewport_observing_cells(
+    state: &mut WindowState,
+    items: Vec<FileItem>,
+    rows: usize,
+) -> CellTextsHandle {
+    let mock = MockListView::new();
+    mock.set_viewport(0, rows);
+    let cell_texts = mock.cell_texts.clone();
+    state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    enable_role_resolve_jobs(state);
+    super::DirectoryListingController::apply_items_to_pane(state, 0, items, None, true)
+        .expect("apply_items_to_pane should succeed");
+    cell_texts
+}
+
 /// アクティブタブの一覧で、安定 ID `index` の行へアイコン解決が投入済みか（#1116）。
 pub(crate) fn icon_role_submitted(state: &WindowState, index: usize) -> bool {
     let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
@@ -309,6 +343,18 @@ pub(crate) fn icon_role_submitted(state: &WindowState, index: usize) -> bool {
         view_id,
         index,
         crate::application::roles_updater::RoleKind::Icon,
+    )
+}
+
+/// アクティブタブの一覧で、安定 ID `index` の行へクラウド同期状態の解決が投入済みか（#1105）。
+/// 「状態」列を出していないフォルダーではここが偽であること自体が要件（無駄なシェル I/O を
+/// 走らせない）なので、真偽どちらの向きでも検証に使う。
+pub(crate) fn sync_status_role_submitted(state: &WindowState, index: usize) -> bool {
+    let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+    state.ui.roles_updater.is_in_flight(
+        view_id,
+        index,
+        crate::application::roles_updater::RoleKind::SyncStatus,
     )
 }
 

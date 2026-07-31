@@ -167,6 +167,9 @@ impl RoleResolver for DefaultRoleResolver {
             // #534 のサムネイルゲートは既定 OFF のため通常ここへ Thumbnail は来ないが、万一
             // 到達した場合はアイコンへフォールバックする。
             RoleKind::Thumbnail => Ok(RoleValue::Icon(icon)),
+            // クラウド同期状態（#1105）は `SyncStatusResolver` の担当。選択配線上ここへは来ないが、
+            // 万一届いたらアイコンではなく「状態なし」で返す（列に無関係な値を載せない）。
+            RoleKind::SyncStatus => Ok(RoleValue::SyncStatus(None)),
         }
     }
 }

@@ -2164,6 +2164,9 @@ mod tests {
                 thumbnail_resolver: Arc::new(
                     crate::infrastructure::thumbnail::ThumbnailResolver::new(),
                 ),
+                sync_status_resolver: Arc::new(
+                    crate::infrastructure::sync_status::SyncStatusResolver,
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,

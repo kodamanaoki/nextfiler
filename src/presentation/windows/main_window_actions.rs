@@ -567,6 +567,13 @@ impl MainWindowActions {
                 &crate::fl!("label-col-modified"),
                 has(columns::MODIFIED),
                 true,
+            )
+            // クラウド同期状態（#1105）。既定非表示なので、初期状態はチェック無し。
+            .add_check_item(
+                menu::IDM_VIEW_COL_STATUS,
+                &crate::fl!("label-col-status"),
+                has(columns::STATUS),
+                true,
             );
 
         unsafe {

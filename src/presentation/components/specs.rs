@@ -102,6 +102,17 @@ pub trait ListViewOperation {
     ) -> Vec<usize> {
         Vec::new()
     }
+    /// 非同期に解決されたセルテキストを 1 行 1 列へ反映する（「状態」列, #1105）。`source_id` は
+    /// モデルの安定 ID。空文字は「値なし」＝空セルとして扱う。値を `ItemRoles` から同期的に導けない
+    /// 列（[`columns::resolved_role`](crate::presentation::itemviews::columns::resolved_role) が
+    /// `Some`）専用で、他の列の表示には影響しない。既定は no-op。
+    fn apply_resolved_cell_text(
+        &self,
+        _source_id: usize,
+        _column: crate::presentation::itemviews::columns::ColumnId,
+        _text: String,
+    ) {
+    }
     /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
     /// ビュー内でキャッシュされ 1 回だけ登録される。`apply_resolved_icon` でこの iIcon を
     /// 行へ設定して使う。既定は未対応（-1）。
@@ -123,9 +134,9 @@ pub trait ListViewOperation {
     }
     /// コンテンツペインの表示モードを List ⇄ Grid で切り替える（#535）。未対応ビューは no-op。
     fn set_view_mode(&self, _mode: crate::presentation::itemviews::item_list_view::ViewMode) {}
-    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`None` は既定＝全列表示。
-    /// List モードでのみ列構成へ反映し、他モードは記憶のみ。件数・スクロール・選択は保持する。
-    /// 未対応ビューは no-op。
+    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`None` は既定表示の列
+    /// （「状態」列は既定非表示, #1105）。List モードでのみ列構成へ反映し、他モードは記憶のみ。
+    /// 件数・スクロール・選択は保持する。未対応ビューは no-op。
     fn set_visible_columns(
         &self,
         _columns: Option<Vec<crate::presentation::itemviews::columns::ColumnId>>,

@@ -54,6 +54,67 @@ fn build_role_item(
     })
 }
 
+/// 投入する `RoleKind` ごとの解決バックエンドの束（#534/#1105）。
+///
+/// submitter クロージャは `state` を再借用できない（`roles_updater` の可変借用と衝突する）ため、
+/// 投入前に `state.services` から必要な `Arc` をまとめて取り出しておく。種別が増えるたびに
+/// クロージャへ渡す引数が増えないよう、選択も [`Self::for_kind`] に閉じ込める。
+struct RoleResolvers {
+    icon: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+    thumbnail: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+    sync_status: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+}
+
+impl RoleResolvers {
+    fn from_state(state: &WindowState) -> Self {
+        Self {
+            icon: state.services.role_resolver.clone(),
+            thumbnail: state.services.thumbnail_resolver.clone(),
+            sync_status: state.services.sync_status_resolver.clone(),
+        }
+    }
+
+    fn for_kind(
+        &self,
+        kind: crate::application::roles_updater::RoleKind,
+    ) -> std::sync::Arc<dyn crate::application::roles_updater::RoleResolver> {
+        use crate::application::roles_updater::RoleKind;
+        match kind {
+            RoleKind::Icon => self.icon.clone(),
+            RoleKind::Thumbnail => self.thumbnail.clone(),
+            RoleKind::SyncStatus => self.sync_status.clone(),
+        }
+    }
+}
+
+/// 「状態」列（#1105）のロール解決を投入すべきビューか。
+///
+/// 列を持つのは詳細（List）モードだけなので、可視集合に `STATUS` が入っていてもグリッド/ツリーでは
+/// 投入しない。列を出していないフォルダーで 1 アイテムごとのシェル I/O を走らせないためのゲートで、
+/// ここが甘いと「見えない列のために全項目のプロパティストアを開く」状態になる。表示モードと
+/// 可視集合だけから決まる純粋関数にして、ビュー無しで直接テストできるようにしている。
+pub(crate) fn sync_status_wanted(
+    mode: crate::presentation::itemviews::item_list_view::ViewMode,
+    visible_columns: &[crate::presentation::itemviews::columns::ColumnId],
+) -> bool {
+    use crate::presentation::itemviews::item_list_view::ViewMode;
+    mode == ViewMode::List
+        && visible_columns.contains(&crate::presentation::itemviews::columns::STATUS)
+}
+
+/// 解決済みの同期状態を「状態」列のセルテキストへ整形する（#1105）。
+///
+/// 未知の状態値・同期状態を持たない項目（非クラウド・仮想パス・`..`）は空文字＝空セル。誤った
+/// ラベルを出すより無表示にする。ラベルは列ヘッダーと同じく動的キー解決（`fl!` はリテラル専用）。
+pub(crate) fn sync_status_cell_text(
+    status: Option<crate::domain::sync_status::SyncStatus>,
+) -> String {
+    status
+        .and_then(|s| s.label_key())
+        .map(crate::infrastructure::i18n::tr)
+        .unwrap_or_default()
+}
+
 pub struct RolesController;
 
 impl RolesController {
@@ -88,6 +149,9 @@ impl RolesController {
             return;
         };
         let view_id = pane.active_tab().view_id;
+        // #1105: 「状態」列が実際に描かれるフォルダーかどうか。列適用後のビューの実効集合から採る
+        // （保存値は正規化前で、Name 必須化や既定へのフォールバックを経ていないため）。
+        let mut want_sync_status = false;
         if let Some(lv) = pane.active_tab().list_view.as_ref() {
             // #535: このフォルダーの保存済みモードをビューへ適用する（詳細⇄グリッド）。以降の
             // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
@@ -106,6 +170,7 @@ impl RolesController {
                     .as_ref()
                     .unwrap_or(&std::collections::BTreeMap::new()),
             );
+            want_sync_status = sync_status_wanted(target_mode, &lv.visible_columns());
         }
         // #535: グリッド表示のフォルダーだけサムネイル生成ゲートを ON にする。以降の
         // submit_role_jobs / update_viewport が可視範囲へ Thumbnail を投入する（詳細は Icon のみ）。
@@ -115,6 +180,12 @@ impl RolesController {
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, want_thumbnails);
+        // #1105: 「状態」列を出すフォルダーだけ同期状態の解決ゲートを ON にする。列が無いのに
+        // 投入すると、可視アイテムごとにシェルのプロパティストアを開く I/O が無駄に走る。
+        state
+            .ui
+            .roles_updater
+            .set_sync_status_enabled(view_id, want_sync_status);
         RolesController::seed_role_items_for_pane(state, pane_index);
     }
 
@@ -292,10 +363,10 @@ impl RolesController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        // kind ごとに解決バックエンドを選ぶ（#534）: Icon は既定リゾルバ、Thumbnail は生成器。
-        // クロージャ内で state.services を再借用できないため両 Arc を先に取り出す。
-        let icon_resolver = state.services.role_resolver.clone();
-        let thumbnail_resolver = state.services.thumbnail_resolver.clone();
+        // kind ごとに解決バックエンドを選ぶ（#534/#1105）: Icon は既定リゾルバ、Thumbnail は生成器、
+        // SyncStatus はシェルプロパティ読み。クロージャ内で state.services を再借用できないため
+        // 先にまとめて取り出す。
+        let resolvers = RoleResolvers::from_state(state);
         // JobManager は `&self` メソッドなので参照だけ借りる。
         if let Some(items) = items {
             state
@@ -307,25 +378,10 @@ impl RolesController {
             view_id,
             viewport,
             |item, kind| {
-                let resolver =
-                    RolesController::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
-                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+                jm.request_role_resolve(view_id, item.clone(), kind, resolvers.for_kind(kind))
             },
             |id| jm.request_cancel(id),
         );
-    }
-
-    /// 投入する `RoleKind` に応じた解決バックエンドを選ぶ（#534）。submitter クロージャが
-    /// `state.services` を再借用せずに済むよう、両 Arc の参照から選択する薄いヘルパ。
-    fn select_resolver(
-        icon_resolver: &std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
-        thumbnail_resolver: &std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
-        kind: crate::application::roles_updater::RoleKind,
-    ) -> std::sync::Arc<dyn crate::application::roles_updater::RoleResolver> {
-        match kind {
-            crate::application::roles_updater::RoleKind::Icon => icon_resolver.clone(),
-            crate::application::roles_updater::RoleKind::Thumbnail => thumbnail_resolver.clone(),
-        }
     }
 
     /// `AppMessage::RoleResolved` を受けて 1 アイテムのアイコンを更新する。
@@ -403,6 +459,19 @@ impl RolesController {
                     crate::application::roles_updater::RoleKind::Thumbnail,
                     crate::application::roles_updater::RoleValue::Thumbnail(thumb),
                 ) => lv.apply_resolved_thumbnail(index, thumb),
+                // クラウド同期状態（#1105）をビュー側のセルテキスト側テーブルへ格納する。
+                // 「状態」列が可視ならその行だけ部分再描画され、不可視なら値だけ保持される。
+                (
+                    crate::application::roles_updater::RoleKind::SyncStatus,
+                    crate::application::roles_updater::RoleValue::SyncStatus(status),
+                ) => {
+                    lv.apply_resolved_cell_text(
+                        index,
+                        crate::presentation::itemviews::columns::STATUS,
+                        sync_status_cell_text(status),
+                    );
+                    Vec::new()
+                }
                 // kind と value の不整合（フォールバック等）は破棄。
                 _ => Vec::new(),
             }
@@ -474,15 +543,12 @@ impl RolesController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        let icon_resolver = state.services.role_resolver.clone();
-        let thumbnail_resolver = state.services.thumbnail_resolver.clone();
+        let resolvers = RoleResolvers::from_state(state);
         // resume は viewport も渡して内部で update_viewport を呼ぶ。
         state.ui.roles_updater.resume(
             view_id,
             |item, kind| {
-                let resolver =
-                    RolesController::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
-                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+                jm.request_role_resolve(view_id, item.clone(), kind, resolvers.for_kind(kind))
             },
             |id| jm.request_cancel(id),
         );
@@ -492,9 +558,7 @@ impl RolesController {
             view_id,
             viewport,
             |item, kind| {
-                let resolver =
-                    RolesController::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
-                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+                jm.request_role_resolve(view_id, item.clone(), kind, resolvers.for_kind(kind))
             },
             |id| jm.request_cancel(id),
         );
@@ -504,7 +568,150 @@ impl RolesController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::itemviews::columns;
+    use crate::presentation::itemviews::item_list_view::ViewMode;
     use std::path::PathBuf;
+
+    /// 「状態」列の解決ゲートは **詳細（List）モードで列が可視のとき** だけ立つ（#1105）。
+    /// グリッド／ツリーには列そのものが無いので、可視集合に残っていても投入しない。
+    #[test]
+    fn sync_status_is_wanted_only_for_the_list_mode_with_the_status_column() {
+        let with_status = [columns::NAME, columns::STATUS];
+        let without = [columns::NAME, columns::SIZE];
+        assert!(sync_status_wanted(ViewMode::List, &with_status));
+        assert!(!sync_status_wanted(ViewMode::List, &without));
+        for mode in [ViewMode::Grid, ViewMode::Tree] {
+            assert!(!sync_status_wanted(mode, &with_status), "{mode:?}");
+        }
+    }
+
+    /// 既知の状態はラベルへ、未知値・状態なしは空セルへ落ちる（#1105）。未知値にラベルを当てると、
+    /// 実測していない状態を断定して表示することになる。
+    #[test]
+    fn sync_status_cell_text_maps_known_states_and_blanks_the_rest() {
+        use crate::domain::sync_status::SyncStatus;
+        for s in [
+            SyncStatus::OnlineOnly,
+            SyncStatus::AvailableOnDevice,
+            SyncStatus::AlwaysAvailable,
+            SyncStatus::SyncPending,
+            SyncStatus::Excluded,
+        ] {
+            assert!(
+                !sync_status_cell_text(Some(s)).is_empty(),
+                "{s:?} にはラベルが要る"
+            );
+        }
+        assert_eq!(sync_status_cell_text(Some(SyncStatus::Unknown(7))), "");
+        assert_eq!(sync_status_cell_text(None), "");
+    }
+
+    /// 「状態」列のラベルキーが en/ja 双方の ftl に定義されていること（#1105）。
+    ///
+    /// 列ラベルも状態値も動的キー解決（[`crate::infrastructure::i18n::tr`]）なので、キーが無くても
+    /// **ビルドは通り、実行時に ID 文字列がそのまま画面へ出る**（`columns.rs` が明記しているのと
+    /// 同じトレードオフ）。i18n ローダーはテストで未初期化＝`tr` が常に ID を返すため、解決結果では
+    /// 検出できない。ftl の中身を直接見る。
+    #[test]
+    fn status_column_labels_exist_in_both_catalogs() {
+        use crate::domain::sync_status::SyncStatus;
+        const EN: &str = include_str!("../../../../assets/i18n/en/nextfiler.ftl");
+        const JA: &str = include_str!("../../../../assets/i18n/ja/nextfiler.ftl");
+        let mut keys: Vec<&str> = vec![
+            columns::column_def(columns::STATUS)
+                .expect("状態列がレジストリに在ること")
+                .label_key,
+        ];
+        keys.extend(
+            [
+                SyncStatus::OnlineOnly,
+                SyncStatus::AvailableOnDevice,
+                SyncStatus::AlwaysAvailable,
+                SyncStatus::SyncPending,
+                SyncStatus::Excluded,
+            ]
+            .iter()
+            .filter_map(|s| s.label_key()),
+        );
+        for (lang, catalog) in [("en", EN), ("ja", JA)] {
+            for key in &keys {
+                assert!(
+                    catalog
+                        .lines()
+                        .any(|l| l.trim_start().starts_with(&format!("{key} ="))),
+                    "{lang} の ftl に `{key}` が無い"
+                );
+            }
+        }
+    }
+
+    /// `AppMessage::RoleResolved` の同期状態が、**安定 ID と「状態」列**をキーにビューへ届く
+    /// （#1105）。表示 index をキーにすると、ソート後や差分適用後に別の行へ値が載る（#548 の型）。
+    #[test]
+    fn resolved_sync_status_reaches_the_view_keyed_by_stable_id_and_column() {
+        use crate::application::job_manager::RoleResolvedPayload;
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        use crate::domain::sync_status::SyncStatus;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, mk_item, seed_list_with_viewport_observing_cells,
+        };
+        use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
+
+        let mut state = create_test_state();
+        let items: Vec<crate::domain::FileItem> =
+            (0..10).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::STATUS);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+
+        RolesController::handle_role_resolved(
+            &mut state,
+            RoleResolvedPayload {
+                view_id,
+                index: 3,
+                kind: RoleKind::SyncStatus,
+                value: RoleValue::SyncStatus(Some(SyncStatus::OnlineOnly)),
+            },
+        );
+
+        let cells = cells.lock().unwrap();
+        assert_eq!(
+            cells.get(&(3, columns::STATUS)).map(String::as_str),
+            Some(sync_status_cell_text(Some(SyncStatus::OnlineOnly)).as_str()),
+            "安定 ID 3 の「状態」列へローカライズ済みラベルが載ること"
+        );
+        assert_eq!(cells.len(), 1, "他の行・他の列へは載らないこと");
+    }
+
+    /// 状態を持たない項目（非クラウド等）は空セル＝エントリを作らない（#1105）。
+    /// 空文字で埋めるとサイドテーブルが全項目分に膨らむ。
+    #[test]
+    fn resolved_sync_status_of_none_leaves_the_cell_empty() {
+        use crate::application::job_manager::RoleResolvedPayload;
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, mk_item, seed_list_with_viewport_observing_cells,
+        };
+        use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
+
+        let mut state = create_test_state();
+        let items: Vec<crate::domain::FileItem> =
+            (0..10).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::STATUS);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+
+        RolesController::handle_role_resolved(
+            &mut state,
+            RoleResolvedPayload {
+                view_id,
+                index: 2,
+                kind: RoleKind::SyncStatus,
+                value: RoleValue::SyncStatus(None),
+            },
+        );
+        assert!(cells.lock().unwrap().is_empty());
+    }
 
     /// WSL のディストリビューション共有ルートは virtual 扱い＝シェル API に渡さない
     /// （#658 レビュー P1）。`wsl://` セクション一覧とピン留め一覧の両方がこの判定を通る。

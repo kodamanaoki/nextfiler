@@ -16,7 +16,7 @@ impl ViewSettingsController {
         let pane_index = state.ui.pane_manager.active_pane_index;
         // pane/lv の不変借用はこのブロックに閉じ、view_id と新モードだけ持ち出してから
         // roles_updater を可変借用する。
-        let (view_id, new_mode) = {
+        let (view_id, new_mode, want_sync_status) = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return false;
             };
@@ -31,13 +31,23 @@ impl ViewSettingsController {
                 _ => return false,
             };
             lv.set_view_mode(new_mode);
-            (view_id, new_mode)
+            (
+                view_id,
+                new_mode,
+                super::roles_controller::sync_status_wanted(new_mode, &lv.visible_columns()),
+            )
         };
         let is_grid = new_mode == ViewMode::Grid;
         state
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, is_grid);
+        // #1105: グリッドには列が無いので同期状態の解決も止める。詳細へ戻すと、可視集合に
+        // 「状態」列が残っていれば再び ON になる（可視集合はモード切替で失われない）。
+        state
+            .ui
+            .roles_updater
+            .set_sync_status_enabled(view_id, want_sync_status);
         // 現在の可視範囲で再投入（grid: サムネイル投入開始 / list: 以後の新規投入停止）。
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         // #535: 確定モードをこのフォルダーへ即保存する（#478 の ViewProperties 経路）。次回このフォルダー
@@ -135,10 +145,11 @@ impl ViewSettingsController {
         let pane_index = state.ui.pane_manager.active_pane_index;
         // ビューから現在の可視集合を取り、トグルして適用。適用後の正規化済み集合を保存に使う
         // （ビューの実表示と config を一致させる）。
-        let normalized = {
+        let (view_id, normalized) = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return;
             };
+            let view_id = pane.active_tab().view_id;
             let Some(lv) = pane.active_tab().list_view.as_ref() else {
                 return;
             };
@@ -153,8 +164,15 @@ impl ViewSettingsController {
                 cols.push(column);
             }
             lv.set_visible_columns(Some(cols));
-            lv.visible_columns()
+            (view_id, lv.visible_columns())
         };
+        // #1105: 「状態」列の出し入れに追随して解決ゲートを切り替え、現在の可視範囲へ投入し直す。
+        // これが無いと、列を足しても次にフォルダーを開き直すまで値が埋まらない。
+        state.ui.roles_updater.set_sync_status_enabled(
+            view_id,
+            super::roles_controller::sync_status_wanted(ViewMode::List, &normalized),
+        );
+        RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         DirectoryListingController::persist_visible_columns_for_pane(
             state,
             pane_index,
@@ -167,7 +185,101 @@ impl ViewSettingsController {
 mod tests {
     use super::*;
     use crate::domain::virtual_path::VirtualPath;
-    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use crate::presentation::itemviews::columns;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, mk_item, seed_list_with_viewport, sync_status_role_submitted,
+    };
+
+    /// 表示中のフォルダーへ `count` 件のファイルを載せ、先頭 `rows` 行だけが見える状態にする。
+    fn seed(state: &mut WindowState, count: usize, rows: usize) {
+        let items: Vec<crate::domain::FileItem> =
+            (0..count).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        seed_list_with_viewport(state, items, rows);
+    }
+
+    /// 既定では「状態」列が無いので同期状態の解決は投入されない（#1105）。1 アイテムごとに
+    /// シェルのプロパティストアを開く列なので、既定で走らないことが要件そのもの。
+    #[test]
+    fn sync_status_is_not_resolved_without_the_status_column() {
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        assert!(
+            !sync_status_role_submitted(&state, 0),
+            "既定の可視カラムに「状態」列は無いので投入されない"
+        );
+    }
+
+    /// 「状態」列を足すと、その場で可視範囲へ同期状態の解決が投入される（#1105）。
+    /// 列トグルの直後に再投入しないと、次にフォルダーを開き直すまで値が埋まらない。
+    #[test]
+    fn toggling_the_status_column_on_submits_sync_status_for_visible_rows() {
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::STATUS);
+        assert!(
+            sync_status_role_submitted(&state, 0),
+            "列を足した直後に可視行へ投入されること"
+        );
+    }
+
+    /// 「状態」列を外すと、以後新しく可視になる行へは投入されなくなる（#1105）。
+    #[test]
+    fn toggling_the_status_column_off_stops_new_submissions() {
+        let mut state = create_test_state();
+        seed(&mut state, 60, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::STATUS);
+        assert!(sync_status_role_submitted(&state, 0));
+
+        ViewSettingsController::toggle_column(&mut state, columns::STATUS);
+        // 遠くへスクロールして「新しく可視になる行」を作る。
+        if let Some(lv) = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+        {
+            lv.ensure_visible(50);
+        }
+        RolesController::update_roles_viewport_for_active_tab(&mut state, 0);
+        assert!(
+            !sync_status_role_submitted(&state, 50),
+            "列を外した後に可視化した行へは投入しない"
+        );
+    }
+
+    /// グリッド表示には列が無いので同期状態の解決を止める。詳細へ戻せば再開する（#1105）。
+    #[test]
+    fn grid_mode_suspends_sync_status_and_list_mode_resumes_it() {
+        use crate::presentation::itemviews::item_list_view::ViewMode;
+        let mut state = create_test_state();
+        seed(&mut state, 60, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::STATUS);
+
+        // 詳細 → グリッド。以後新しく可視になる行へは投入されない。
+        assert!(ViewSettingsController::toggle_content_view_mode(&mut state));
+        if let Some(lv) = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+        {
+            assert_eq!(lv.view_mode(), Some(ViewMode::Grid));
+            lv.ensure_visible(50);
+        }
+        RolesController::update_roles_viewport_for_active_tab(&mut state, 0);
+        assert!(
+            !sync_status_role_submitted(&state, 50),
+            "グリッドには列が無いので投入しない"
+        );
+
+        // グリッド → 詳細。可視集合の「状態」列は保たれているので再開する。
+        assert!(!ViewSettingsController::toggle_content_view_mode(
+            &mut state
+        ));
+        RolesController::update_roles_viewport_for_active_tab(&mut state, 0);
+        assert!(
+            sync_status_role_submitted(&state, 50),
+            "詳細へ戻すと可視集合の「状態」列に従って再開する"
+        );
+    }
 
     #[test]
     fn toggle_show_hidden_sets_transient_override_in_search() {

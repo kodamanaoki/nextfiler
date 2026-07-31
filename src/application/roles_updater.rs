@@ -59,11 +59,15 @@ pub enum RoleKind {
     /// サムネイル（`IShellItemImageFactory::GetImage` で生成した `HBITMAP`）。ビュー単位ゲートが
     /// ON のビューだけ可視範囲へ投入される（#534）。
     Thumbnail,
+    /// クラウド同期状態（シェルプロパティ `System.StorageProviderState`, #1105）。「状態」列が
+    /// 可視のビューだけ可視範囲へ投入される。1 アイテムごとにプロパティストアを開く I/O を
+    /// 伴うため、列が出ていないフォルダーでは投入しない。
+    SyncStatus,
 }
 
 /// ゲートに依らず存在しうる全ロール種別。差分削除時のキー掃除など、投入ゲートとは無関係に
 /// 全種を対象にしたい箇所で使う。
-const ALL_ROLE_KINDS: &[RoleKind] = &[RoleKind::Icon, RoleKind::Thumbnail];
+const ALL_ROLE_KINDS: &[RoleKind] = &[RoleKind::Icon, RoleKind::Thumbnail, RoleKind::SyncStatus];
 
 /// ロール解決の入力。1 アイテムに必要な最小情報をビュー側から `set_items` 時に登録する。
 #[derive(Clone, Debug)]
@@ -112,6 +116,9 @@ pub enum RoleValue {
     /// 生成済みサムネイル（所有ハンドル）。ビュー側 LRU キャッシュが所有権を引き取り、
     /// 退避/クリア時に解放する（#534 Phase 3）。
     Thumbnail(Box<dyn ThumbBitmap>),
+    /// クラウド同期状態（#1105）。`None` は「同期状態を持たない項目」（非クラウド・仮想パス・
+    /// `..`）で、表示は空セルになる。「解決できなかった」と区別せず同じ空セルへ倒す。
+    SyncStatus(Option<crate::domain::sync_status::SyncStatus>),
 }
 
 /// ロール解決のバックエンド。
@@ -140,6 +147,8 @@ struct ViewState {
     paused: bool,
     /// サムネイル投入ゲート（#534）。既定 OFF。ON のビューだけ可視範囲へ `Thumbnail` を投入する。
     thumbnails_enabled: bool,
+    /// クラウド同期状態の投入ゲート（#1105）。既定 OFF。「状態」列が可視のビューだけ ON になる。
+    sync_status_enabled: bool,
     /// 投入済みで未完了のジョブ。キーは (index, kind)。
     in_flight: HashMap<(usize, RoleKind), JobId>,
     /// 解決済みのキー。`set_items` 後は空、`mark_resolved` で追加される。
@@ -152,12 +161,15 @@ impl ViewState {
             .padded(DEFAULT_VIEWPORT_BUFFER, self.items.len())
     }
 
-    /// このビューへ投入すべきロール種別。`Icon` は常時、`Thumbnail` はゲート ON のビューのみ（#534）。
+    /// このビューへ投入すべきロール種別。`Icon` は常時、`Thumbnail`（#534）と `SyncStatus`
+    /// （#1105）はそれぞれのゲートが ON のビューのみ。ゲートは独立なので 4 通りの組み合わせを
+    /// 静的スライスで返す（投入経路は 1 アイテムごとに通るため確保を挟まない）。
     fn active_kinds(&self) -> &'static [RoleKind] {
-        if self.thumbnails_enabled {
-            ALL_ROLE_KINDS
-        } else {
-            &[RoleKind::Icon]
+        match (self.thumbnails_enabled, self.sync_status_enabled) {
+            (true, true) => ALL_ROLE_KINDS,
+            (true, false) => &[RoleKind::Icon, RoleKind::Thumbnail],
+            (false, true) => &[RoleKind::Icon, RoleKind::SyncStatus],
+            (false, false) => &[RoleKind::Icon],
         }
     }
 }
@@ -250,6 +262,16 @@ impl ViewportRolesUpdater {
     pub fn set_thumbnails_enabled(&mut self, view_id: ViewId, enabled: bool) {
         let entry = self.views.entry(view_id).or_default();
         entry.thumbnails_enabled = enabled;
+    }
+
+    /// ビュー単位のクラウド同期状態の投入ゲートを設定する（#1105）。既定 OFF。「状態」列が可視の
+    /// ビューだけ ON にすると、以降の `update_viewport`/`resume` で可視範囲へ `SyncStatus` ロールも
+    /// 投入される。1 アイテムごとにシェルのプロパティストアを開くため、列が出ていないフォルダーで
+    /// 投入しないことが目的のゲート。OFF に戻しても既に投入/解決済みの状態はそのまま
+    /// （[`set_thumbnails_enabled`](Self::set_thumbnails_enabled) と同じ扱い）。
+    pub fn set_sync_status_enabled(&mut self, view_id: ViewId, enabled: bool) {
+        let entry = self.views.entry(view_id).or_default();
+        entry.sync_status_enabled = enabled;
     }
 
     /// 可視範囲を更新する。範囲外に出た in-flight ジョブを cancel し、
@@ -907,5 +929,174 @@ mod tests {
             empty_canceler(),
         );
         assert_eq!(*count.borrow(), 0);
+    }
+
+    /// 「状態」列（#1105）のゲートは既定 OFF。列を出していないフォルダーで、1 アイテムごとの
+    /// シェルプロパティ I/O が走らないことがこのゲートの目的なので、既定で投入されないことを
+    /// 直接押さえる。
+    #[test]
+    fn sync_status_gate_off_by_default_submits_only_icon() {
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        let kinds = RefCell::new(Vec::<RoleKind>::new());
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 5 },
+            |_, kind| {
+                kinds.borrow_mut().push(kind);
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        let k = kinds.borrow();
+        assert!(!k.is_empty(), "icon should still be submitted");
+        assert!(
+            k.iter().all(|&kind| kind == RoleKind::Icon),
+            "gate OFF must not submit any SyncStatus"
+        );
+    }
+
+    /// ゲート ON で可視範囲の各アイテムへ `SyncStatus` が投入される（#1105）。
+    #[test]
+    fn sync_status_gate_on_submits_icon_and_sync_status_per_item() {
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_sync_status_enabled(view, true);
+        let submitted = RefCell::new(Vec::<(usize, RoleKind)>::new());
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 5 },
+            |item, kind| {
+                submitted.borrow_mut().push((item.index, kind));
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        let s = submitted.borrow();
+        // viewport 0..5 + buffer 10 → 0..15 = 15 件、各 2 種で 30 投入。
+        assert_eq!(s.len(), 30);
+        for idx in 0..15usize {
+            assert!(s.contains(&(idx, RoleKind::Icon)));
+            assert!(s.contains(&(idx, RoleKind::SyncStatus)));
+        }
+        assert!(
+            !s.iter().any(|(_, k)| *k == RoleKind::Thumbnail),
+            "サムネイルゲートは独立: 状態列だけ ON にしてもサムネイルは投入しない"
+        );
+    }
+
+    /// 2 つのゲートは独立に効く。グリッド表示（サムネイル）と「状態」列を同時に有効にすると
+    /// 3 種が投入され、片方を切っても他方は残る。
+    #[test]
+    fn thumbnail_and_sync_status_gates_are_independent() {
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        up.set_sync_status_enabled(view, true);
+        let mut counter: u64 = 1;
+        let kinds_for = |up: &mut ViewportRolesUpdater, range: ViewportRange, counter: &mut u64| {
+            let kinds = RefCell::new(Vec::<RoleKind>::new());
+            up.update_viewport(
+                view,
+                range,
+                |_, kind| {
+                    kinds.borrow_mut().push(kind);
+                    let id = JobId::from_raw(*counter);
+                    *counter += 1;
+                    id
+                },
+                empty_canceler(),
+            );
+            kinds.into_inner()
+        };
+
+        let both = kinds_for(&mut up, ViewportRange { start: 0, end: 2 }, &mut counter);
+        assert!(both.contains(&RoleKind::Thumbnail));
+        assert!(both.contains(&RoleKind::SyncStatus));
+
+        // サムネイルだけ切る。新規可視アイテムには Icon + SyncStatus のみ。
+        up.set_thumbnails_enabled(view, false);
+        let sync_only = kinds_for(&mut up, ViewportRange { start: 20, end: 22 }, &mut counter);
+        assert!(!sync_only.is_empty());
+        assert!(!sync_only.contains(&RoleKind::Thumbnail));
+        assert!(sync_only.contains(&RoleKind::SyncStatus));
+
+        // 状態列も切ると Icon だけに戻る。
+        up.set_sync_status_enabled(view, false);
+        let icon_only = kinds_for(&mut up, ViewportRange { start: 40, end: 42 }, &mut counter);
+        assert!(!icon_only.is_empty());
+        assert!(icon_only.iter().all(|&k| k == RoleKind::Icon));
+    }
+
+    /// 範囲外へスクロールすると `SyncStatus` ジョブもキャンセルされる（Icon/Thumbnail と同じ扱い）。
+    #[test]
+    fn sync_status_jobs_canceled_when_scrolled_out_of_range() {
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..100).map(make_item).collect(), empty_canceler());
+        up.set_sync_status_enabled(view, true);
+        let mut counter: u64 = 1;
+        let mut submit = |_: &RoleItem, _: RoleKind| {
+            let id = JobId::from_raw(counter);
+            counter += 1;
+            id
+        };
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 10 },
+            &mut submit,
+            empty_canceler(),
+        );
+        let canceled = RefCell::new(0usize);
+        up.update_viewport(
+            view,
+            ViewportRange { start: 80, end: 90 },
+            &mut submit,
+            |_| *canceled.borrow_mut() += 1,
+        );
+        // 0..20（10+buffer10）の各 index × 2 種 = 40 ジョブが全てキャンセル対象。
+        assert_eq!(*canceled.borrow(), 40);
+    }
+
+    /// 差分削除は「過去にゲートが ON だった間に積んだ `SyncStatus` キー」も掃除する。
+    /// `ALL_ROLE_KINDS` に新しい種別を足し忘れると、削除済みアイテムのキーが残って
+    /// 安定 ID の再利用時に誤って解決済み扱いになる。
+    #[test]
+    fn remove_role_item_cleans_sync_status_keys_even_after_gate_off() {
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..5).map(make_item).collect(), empty_canceler());
+        up.set_sync_status_enabled(view, true);
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 5 },
+            |_, _| {
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        assert!(up.is_in_flight(view, 2, RoleKind::SyncStatus));
+        // ゲートを切ってから削除しても、SyncStatus の in-flight はキャンセルされる。
+        up.set_sync_status_enabled(view, false);
+        let canceled = RefCell::new(0usize);
+        up.remove_role_item(view, 2, |_| *canceled.borrow_mut() += 1);
+        assert!(!up.is_in_flight(view, 2, RoleKind::SyncStatus));
+        assert_eq!(
+            *canceled.borrow(),
+            2,
+            "Icon と SyncStatus の両方がキャンセルされること"
+        );
     }
 }
