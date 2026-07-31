@@ -397,6 +397,27 @@ pub fn is_section_root(path: &str) -> bool {
         .any(|d| d.is_section && d.root_path == path)
 }
 
+/// 見出しやシェル名前空間ではない「実体のある場所」か。
+///
+/// ツリーの**セクション見出し**（`pinned://` / `drives://` / `cloud://` / `wsl://`）は、それ自体が
+/// 表示のための合成ノードで、覚えておく価値のある置き場所ではない。シェル名前空間
+/// （ごみ箱等）はパスとして持ち回れない。この 2 種を除いた場所かを判定する。
+///
+/// ピン留めの可否（#657）とジャンプリスト掲載の可否（#799）は**同じ集合**でなければならない。
+/// ピン留めできた場所がジャンプリストに出ない（あるいはその逆）と説明が付かないため、判定を
+/// ここへ 1 本化する。セクションの判定は統合テーブル（[`is_section_root`]）に委ねるので、
+/// セクションが増えてもここは変更不要（#658 では個別列挙のままだった `wsl://` が実際にすり抜けた）。
+///
+/// 除外対象は**見出しそのもの**だけで、その配下の実体（ドライブ `C:\`・WSL の
+/// `\\wsl.localhost\Ubuntu` 等）は通常どおり対象になる。
+pub fn is_real_location(vpath: &crate::domain::virtual_path::VirtualPath) -> bool {
+    use crate::domain::virtual_path::VirtualPath;
+    if vpath.is_shell() {
+        return false;
+    }
+    !matches!(vpath, VirtualPath::Physical(p) if is_section_root(&p.to_string_lossy()))
+}
+
 // ─── クラウド射影ビュー（旧 `CloudServiceSpec`。呼び出し側無変更）──────────────
 
 /// クラウドサービス 1 件の定義（統合テーブルからの射影ビュー、#656）。
@@ -766,5 +787,44 @@ mod tests {
             svg_res_id_for_service(ServiceType::OneDriveBusiness),
             Some(108)
         );
+    }
+
+    /// **登録済みの全セクション見出し**が「実体のある場所」から外れること。個別列挙のままだと
+    /// セクション追加時に取りこぼす（#658 で `wsl://` を足したときに実際にすり抜けた）。
+    #[test]
+    fn section_roots_are_not_real_locations() {
+        use crate::domain::virtual_path::VirtualPath;
+        use std::path::PathBuf;
+
+        let sections = section_specs();
+        assert!(!sections.is_empty(), "セクションが 1 つも登録されていない");
+        for spec in sections {
+            assert!(
+                !is_real_location(&VirtualPath::Physical(PathBuf::from(spec.root_path))),
+                "section root={}",
+                spec.root_path
+            );
+        }
+        // シェル名前空間（ごみ箱等）も対象外。
+        assert!(!is_real_location(&VirtualPath::Shell(
+            "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()
+        )));
+    }
+
+    /// 見出し配下の**実体**は対象になる（除外はセクション見出しそのものに限る）。
+    #[test]
+    fn real_locations_under_sections_are_real_locations() {
+        use crate::domain::virtual_path::VirtualPath;
+        use std::path::PathBuf;
+
+        for p in [r"C:\", r"C:\Users\foo", r"\\wsl.localhost\Ubuntu"] {
+            assert!(
+                is_real_location(&VirtualPath::Physical(PathBuf::from(p))),
+                "{p}"
+            );
+        }
+        assert!(is_real_location(&VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        }));
     }
 }

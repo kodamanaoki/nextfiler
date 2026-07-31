@@ -268,6 +268,11 @@ impl MainWindow {
             // 開始後の最初のディスパッチで apply_theme_all が呼ばれることを保証する。
             post_app_message(handle, AppMessage::ApplyTheme);
 
+            // タスクバーのジャンプリスト（#799）を復元済みの履歴・ピン一覧で 1 度公開する。
+            // 最初のナビゲーション完了でも更新されるが、そこに到達しない（起動フォルダーを
+            // 開けない）場合や「最近」を無効化したまま起動した場合もここで確実に反映される。
+            post_app_message(handle, AppMessage::PublishJumpList);
+
             Ok(Self {
                 handle,
                 ole_initialized,

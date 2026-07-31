@@ -6,6 +6,7 @@ pub mod folder_sync;
 pub mod history_manager;
 pub mod item_model;
 pub mod job_manager;
+pub mod jump_list;
 pub mod name_matcher;
 pub mod navigator;
 pub mod pinned_folder_manager;

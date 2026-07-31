@@ -309,6 +309,11 @@ impl WindowState {
             view_factory: Arc::new(
                 crate::presentation::components::view_factory::WindowsViewFactory,
             ),
+            jump_list_publisher: Arc::new(
+                crate::infrastructure::jump_list::NativeJumpListPublisher::new(),
+            ),
+            published_jump_list: None,
+            jump_list_recent_enabled: config.jump_list_recent_enabled(),
         };
 
         WindowState { ui, services }

@@ -139,6 +139,9 @@ pub(crate) fn create_test_state_observing_dialogs(
             archive_providers: Vec::new(),
             dialog_service: dialog_service.clone(),
             view_factory,
+            jump_list_publisher: Arc::new(crate::domain::jump_list::NoopJumpListPublisher),
+            published_jump_list: None,
+            jump_list_recent_enabled: true,
         },
     };
     (state, dialog_service)

@@ -200,6 +200,10 @@ pub struct AppConfig {
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_check: Option<UpdateCheckConfig>,
+    /// タスクバーのジャンプリスト（#799）。セクションごと無い旧 config は既定
+    /// （「最近」を載せる）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_list: Option<JumpListConfig>,
 }
 
 impl AppConfig {
@@ -249,6 +253,20 @@ impl AppConfig {
         self.update_check
             .as_ref()
             .and_then(|c| c.enabled)
+            .unwrap_or(true)
+    }
+
+    /// タスクバーのジャンプリストに「最近」カテゴリを載せるか（#799）。**未設定は有効**
+    /// （更新チェックと同じオプトアウト設定）。
+    ///
+    /// off にすると訪問履歴をジャンプリストへ出さない。ジャンプリストはユーザープロファイルに
+    /// 永続化され、NextFiler を終了しても残るため、共有 PC で訪問先を残したくない場合の
+    /// 逃げ道になる。off へ切り替えた時点で、既に公開済みの「最近」も次の再公開で消える
+    /// （「ピン留め」はユーザーが明示的に登録したものなので残す）。
+    pub fn jump_list_recent_enabled(&self) -> bool {
+        self.jump_list
+            .as_ref()
+            .and_then(|c| c.recent_enabled)
             .unwrap_or(true)
     }
 
@@ -481,6 +499,15 @@ pub struct UpdateCheckConfig {
     /// 書き換える。成否ではなく「試みた」時刻なので、オフラインでも更新される。
     #[serde(default)]
     pub last_checked: Option<String>,
+}
+
+/// タスクバーのジャンプリスト設定（#799）。`[jump_list]` セクション。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct JumpListConfig {
+    /// 「最近」カテゴリを載せるか。`None`/未設定は**有効**（既定オン）。`false` にすると
+    /// 訪問履歴をジャンプリストへ出さない（「ピン留め」は残る）。
+    #[serde(default)]
+    pub recent_enabled: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -863,6 +890,21 @@ label = "旧ラベル"
     fn test_pinned_folders_default_is_none() {
         // 既定（未初期化）は None。初回 seed 判定の基準になる。
         assert!(AppConfig::default().pinned_folders.is_none());
+    }
+
+    /// ジャンプリストの「最近」はオプトアウト（#799）。セクションごと無い旧 config でも
+    /// 有効として扱い、`false` を明示したときだけ止める。
+    #[test]
+    fn test_jump_list_recent_enabled_defaults_to_true() {
+        assert!(AppConfig::default().jump_list_recent_enabled());
+
+        let mut config = AppConfig::default();
+        config.jump_list = Some(JumpListConfig {
+            recent_enabled: Some(false),
+        });
+        assert!(!config.jump_list_recent_enabled());
+        // TOML 往復で設定が保たれる。
+        assert!(!roundtrip(config).jump_list_recent_enabled());
     }
 
     #[test]
