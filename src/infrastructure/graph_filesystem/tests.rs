@@ -1,0 +1,521 @@
+//! Graph 双子共通の転送層（`open_write` の振り分け・[`writer`]・[`download`]）のテスト（#891）。
+//!
+//! [`GraphProvider`] を最小実装した [`TestProvider`] 経由で検証する。OneDrive /
+//! SharePoint の実プロバイダーはパス解析（`Documents` を url_prefix 側へ寄せる、
+//! `site|drive|path` のパイプ形式など）が挟まるため、期待 URL がプロバイダー固有の
+//! 事情に引きずられる。ここで検証したいのは**プロバイダー非依存の転送層**なので、
+//! `item_path` をそのまま返すプロバイダーで直結させる。
+//!
+//! チャンク 1 件の HTTP 仕様（Content-Range の境界計算・5xx リトライ・4xx 即失敗）は
+//! `chunk_uploader` 側の [`crate::infrastructure::chunk_uploader::GraphApiChunkStrategy`]
+//! のテスト（#700）が持つ。こちらは writer → バックグラウンドタスク → HTTP の**接続**を見る。
+//!
+//! 注: `open_write` / `open_read` は内部が `block_on_async` のため、`#[tokio::test]` の中で
+//! 呼ぶとランタイムの二重駆動でハングする。同期 `#[test]` ＋同期 `Server::new()` で書くこと
+//! （#705 で実測）。
+
+use super::*;
+use crate::infrastructure::upload_config::SESSION_CHUNK_SIZE;
+use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
+use mockito::{Matcher, Server};
+use std::io::{Read, Write};
+
+// ─── 最小プロバイダー ─────────────────────────────────────────────────────
+
+/// `item_path` をパス文字列そのものとして扱う最小の [`GraphProvider`]。
+///
+/// content_root は `{base_url}/drives/testdrive` なので、転送層が組み立てる URL は
+/// `/drives/testdrive/root:/{item_path}:/content` のように一目で追える形になる。
+struct TestProvider;
+
+const TEST_TOKEN: &str = "test_token";
+
+impl GraphProvider for TestProvider {
+    type Ctx = String;
+
+    const SERVICE_NAME: &'static str = "TestGraph";
+
+    fn make_error(msg: String) -> AppError {
+        AppError::InternalError(msg)
+    }
+
+    fn should_refresh_on_unauthorized() -> bool {
+        false
+    }
+
+    fn is_sharing_url(_url: &str) -> bool {
+        false
+    }
+
+    async fn resolve_context(
+        &self,
+        _fs: &GraphFileSystem<Self>,
+        path: &Path,
+    ) -> Result<Self::Ctx, AppError> {
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    fn item_path(ctx: &Self::Ctx) -> &str {
+        ctx
+    }
+
+    fn content_root(fs: &GraphFileSystem<Self>, _ctx: &Self::Ctx) -> String {
+        format!("{}/drives/testdrive", fs.base_url)
+    }
+
+    fn build_result_path(_ctx: &Self::Ctx, item_path: &str) -> PathBuf {
+        PathBuf::from(item_path)
+    }
+
+    async fn dest_parent_reference(
+        _fs: &GraphFileSystem<Self>,
+        _src_ctx: &Self::Ctx,
+        _dest_ctx: &Self::Ctx,
+    ) -> Result<serde_json::Value, AppError> {
+        unreachable!("TestProvider は copy/move を検証しない")
+    }
+
+    async fn list_sharing_url(
+        _fs: &GraphFileSystem<Self>,
+        _url: &str,
+    ) -> Result<Vec<FileItem>, AppError> {
+        unreachable!("TestProvider は共有リンクを検証しない")
+    }
+}
+
+fn test_fs(base_url: &str) -> GraphFileSystem<TestProvider> {
+    let auth_service = auth_service_with_token(TEST_TOKEN, crate::domain::auth::ServiceType::Box);
+    GraphFileSystem::with_provider(auth_service, TestProvider).with_base_url(base_url)
+}
+
+/// 転送対象のパス。`item_path` がそのまま URL に載る。
+fn target() -> PathBuf {
+    PathBuf::from("folder/a.txt")
+}
+
+const CONTENT_PATH: &str = "/drives/testdrive/root:/folder/a.txt:/content";
+const SESSION_PATH: &str = "/drives/testdrive/root:/folder/a.txt:/createUploadSession";
+
+// ─── open_write: 4 MB 閾値の振り分け ──────────────────────────────────────
+
+/// ちょうど 4 MB（`SIMPLE_UPLOAD_LIMIT`）は一括 PUT 側。判定が `>=` に転ぶと
+/// 無駄なアップロードセッションを張るため境界値で押さえる。
+#[test]
+fn open_write_uses_simple_put_at_threshold() {
+    let mut server = Server::new();
+    let no_session = server.mock("POST", SESSION_PATH).expect(0).create();
+    let put = server
+        .mock("PUT", CONTENT_PATH)
+        .match_header("authorization", &format!("Bearer {}", TEST_TOKEN) as &str)
+        .match_body(Matcher::Exact("hello".to_string()))
+        .with_status(201)
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = fs
+        .open_write(&target(), Some(SIMPLE_UPLOAD_LIMIT as u64), None, None)
+        .expect("4 MB ちょうどは一括 PUT 経路で開けるべき");
+    writer.write_all(b"hello").unwrap();
+    writer.flush().expect("flush で PUT が完了するべき");
+
+    put.assert();
+    no_session.assert();
+}
+
+/// 4 MB 超はアップロードセッション。作成リクエストは `:/content` を
+/// `:/createUploadSession` へ書き換えた URL に、`conflictBehavior: replace` を載せて送る。
+#[test]
+fn open_write_uses_upload_session_above_threshold() {
+    let mut server = Server::new();
+    let base = server.url();
+    let session = server
+        .mock("POST", SESSION_PATH)
+        .match_header("authorization", &format!("Bearer {}", TEST_TOKEN) as &str)
+        .match_body(Matcher::Json(serde_json::json!({
+            "item": { "@microsoft.graph.conflictBehavior": "replace" }
+        })))
+        .with_status(200)
+        .with_body(format!(r#"{{"uploadUrl": "{}/session"}}"#, base))
+        .expect(1)
+        .create();
+    let no_put = server.mock("PUT", CONTENT_PATH).expect(0).create();
+
+    let fs = test_fs(&base);
+    let mut writer = fs
+        .open_write(&target(), Some(SIMPLE_UPLOAD_LIMIT as u64 + 1), None, None)
+        .expect("4 MB 超はアップロードセッション経路で開けるべき");
+    // 中身を書かずに閉じる。チャンクが 0 件でもタスクは正常終了する。
+    writer.flush().expect("空のまま閉じても成功するべき");
+
+    session.assert();
+    no_put.assert();
+}
+
+/// サイズ不明（`size_hint = None`）は「4 MB を超えるかもしれない」側に倒し、
+/// アップロードセッションを使う。一括 PUT に倒すと大きなファイルで必ず失敗する。
+#[test]
+fn open_write_uses_upload_session_when_size_is_unknown() {
+    let mut server = Server::new();
+    let base = server.url();
+    let session = server
+        .mock("POST", SESSION_PATH)
+        .with_status(200)
+        .with_body(format!(r#"{{"uploadUrl": "{}/session"}}"#, base))
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&base);
+    let mut writer = fs
+        .open_write(&target(), None, None, None)
+        .expect("サイズ不明でも開けるべき");
+    writer.flush().unwrap();
+
+    session.assert();
+}
+
+/// ドライブルート自身にはコンテンツを書けない。HTTP を投げる前にエラーにする。
+#[test]
+fn open_write_rejects_drive_root_before_any_request() {
+    let mut server = Server::new();
+    let no_request = server.mock("POST", Matcher::Any).expect(0).create();
+    let no_put = server.mock("PUT", Matcher::Any).expect(0).create();
+
+    let fs = test_fs(&server.url());
+    let result = fs.open_write(Path::new(""), Some(1), None, None);
+
+    assert!(
+        result.is_err(),
+        "ドライブルートへの open_write は失敗するべき"
+    );
+    no_request.assert();
+    no_put.assert();
+}
+
+/// アップロードセッションの作成が失敗したら、その場で `open_write` が失敗する。
+/// ライターを返してしまうと、書き込み側は行き先の無いチャンクを送り続けることになる。
+#[test]
+fn open_write_propagates_upload_session_failure() {
+    let mut server = Server::new();
+    let _session = server
+        .mock("POST", SESSION_PATH)
+        .with_status(403)
+        .with_body("accessDenied")
+        .create();
+
+    let fs = test_fs(&server.url());
+    let result = fs.open_write(&target(), None, None, None);
+
+    // `Box<dyn Write + Send>` は Debug を実装しないため `expect_err` は使えない。
+    let Err(err) = result else {
+        panic!("セッション作成失敗は open_write の失敗になるべき");
+    };
+    assert!(
+        err.to_string().contains("accessDenied"),
+        "サーバーの応答本文がエラーに載るべき: {}",
+        err
+    );
+}
+
+// ─── GraphWriter: 一括 PUT モード ─────────────────────────────────────────
+
+/// 複数回の `write()` はバッファに溜まり、`flush()` で 1 回だけ送られる。
+#[test]
+fn simple_put_writer_buffers_writes_and_sends_once_on_flush() {
+    let mut server = Server::new();
+    let put = server
+        .mock("PUT", CONTENT_PATH)
+        .match_body(Matcher::Exact("hello world".to_string()))
+        .with_status(201)
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = fs.open_write(&target(), Some(11), None, None).unwrap();
+    writer.write_all(b"hello ").unwrap();
+    writer.write_all(b"world").unwrap();
+    writer.flush().unwrap();
+
+    put.assert();
+}
+
+/// 2 回目以降の `flush()` は何も送らず即 `Ok`（`BufWriter` の drop 等で二重に呼ばれる）。
+#[test]
+fn simple_put_writer_flush_is_idempotent() {
+    let mut server = Server::new();
+    let put = server
+        .mock("PUT", CONTENT_PATH)
+        .with_status(201)
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = fs.open_write(&target(), Some(5), None, None).unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    writer.flush().expect("2 回目の flush は Ok を返すべき");
+
+    put.assert(); // 送信は 1 回だけ
+}
+
+/// `flush()` 後の `write()` は送信経路が無いので `BrokenPipe`。
+/// 黙って `Ok` を返すと、書いたはずのバイトが消える。
+#[test]
+fn simple_put_writer_rejects_write_after_flush() {
+    let mut server = Server::new();
+    let _put = server.mock("PUT", CONTENT_PATH).with_status(201).create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = fs.open_write(&target(), Some(5), None, None).unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+
+    let err = writer
+        .write(b"more")
+        .expect_err("flush 後の write は失敗するべき");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+/// PUT が失敗したら `flush()` がエラーになり、応答本文が伝わる。
+#[test]
+fn simple_put_writer_propagates_http_failure_on_flush() {
+    let mut server = Server::new();
+    let _put = server
+        .mock("PUT", CONTENT_PATH)
+        .with_status(500)
+        .with_body("quotaExceeded")
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = fs.open_write(&target(), Some(5), None, None).unwrap();
+    writer.write_all(b"hello").unwrap();
+
+    let err = writer
+        .flush()
+        .expect_err("PUT 失敗は flush の失敗になるべき");
+    assert!(
+        err.to_string().contains("quotaExceeded"),
+        "サーバーの応答本文がエラーに載るべき: {}",
+        err
+    );
+}
+
+// ─── GraphWriter: アップロードセッションモード ────────────────────────────
+
+/// セッションを張り、`uploadUrl` を `{server}/session` にしたライターを返す。
+///
+/// `size_hint` が 4 MB 以下だと `open_write` は**一括 PUT 側へ振り分ける**。それに
+/// 気付かないまま「セッションのテスト」を書くと、実際には別経路を通ったまま緑になる。
+/// ここで前提を表明して取り違えを止める。
+fn open_session_writer(
+    server: &mut Server,
+    fs: &GraphFileSystem<TestProvider>,
+    size_hint: Option<u64>,
+) -> Box<dyn Write + Send> {
+    assert!(
+        size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT),
+        "この size_hint ではアップロードセッションではなく一括 PUT が選ばれる"
+    );
+    let base = server.url();
+    server
+        .mock("POST", SESSION_PATH)
+        .with_status(200)
+        .with_body(format!(r#"{{"uploadUrl": "{}/session"}}"#, base))
+        .create();
+    fs.open_write(&target(), size_hint, None, None)
+        .expect("アップロードセッションを開けるべき")
+}
+
+/// `SESSION_CHUNK_SIZE` を跨ぐ書き込みが境界どおりに分割され、端数は `flush()` で送られる。
+/// 各チャンクの `Content-Range` を個別のモックで待ち受けるので、境界がずれると
+/// 対応するモックが呼ばれず `assert()` が落ちる。
+#[test]
+fn upload_session_splits_at_chunk_boundary_and_flushes_remainder() {
+    // セッション経路に載せるには `SIMPLE_UPLOAD_LIMIT`（4 MB）を超える必要がある。
+    // `SESSION_CHUNK_SIZE` は 1.25 MiB なので、フルチャンクは 4 本が最小
+    // （3 本 = 3.75 MiB では一括 PUT 側へ振り分けられてしまう）。
+    const FULL_CHUNKS: usize = 4;
+    const REMAINDER: usize = 100;
+    let total = SESSION_CHUNK_SIZE * FULL_CHUNKS + REMAINDER;
+    assert!(total > SIMPLE_UPLOAD_LIMIT, "セッション経路の前提");
+
+    let mut server = Server::new();
+    let chunk_range =
+        |offset: usize, len: usize| format!("bytes {}-{}/{}", offset, offset + len - 1, total);
+    let mut chunk_mocks: Vec<mockito::Mock> = (0..FULL_CHUNKS)
+        .map(|i| {
+            server
+                .mock("PUT", "/session")
+                .match_header(
+                    "Content-Range",
+                    chunk_range(i * SESSION_CHUNK_SIZE, SESSION_CHUNK_SIZE).as_str(),
+                )
+                .with_status(202)
+                .expect(1)
+                .create()
+        })
+        .collect();
+    // 端数は `flush()` で送られる最終チャンク。
+    chunk_mocks.push(
+        server
+            .mock("PUT", "/session")
+            .match_header(
+                "Content-Range",
+                chunk_range(SESSION_CHUNK_SIZE * FULL_CHUNKS, REMAINDER).as_str(),
+            )
+            .with_status(201)
+            .expect(1)
+            .create(),
+    );
+
+    let fs = test_fs(&server.url());
+    let mut writer = open_session_writer(&mut server, &fs, Some(total as u64));
+    writer.write_all(&vec![b'x'; total]).unwrap();
+    writer.flush().unwrap();
+
+    for mock in &chunk_mocks {
+        mock.assert();
+    }
+}
+
+/// サイズ不明のまま `SESSION_CHUNK_SIZE` 未満を書いた場合、`flush()` で 1 チャンクだけ
+/// 送られ、最終チャンクなので総サイズが `offset + len` で確定する（`*` のままにしない）。
+#[test]
+fn upload_session_finalizes_total_size_when_size_is_unknown() {
+    let mut server = Server::new();
+    let chunk = server
+        .mock("PUT", "/session")
+        .match_header("Content-Range", "bytes 0-99/100")
+        .with_status(201)
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = open_session_writer(&mut server, &fs, None);
+    writer.write_all(&[b'x'; 100]).unwrap();
+    writer.flush().unwrap();
+
+    chunk.assert();
+}
+
+/// チャンク送信が失敗したら書き込み側へ伝わる。バックグラウンドタスクが break して
+/// ACK チャンネルが閉じるため、`write()` の ACK 待ちがエラーで戻る。
+#[test]
+fn upload_session_propagates_chunk_failure_to_writer() {
+    let mut server = Server::new();
+    let _chunk = server
+        .mock("PUT", "/session")
+        .with_status(400)
+        .with_body("invalidRange")
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = open_session_writer(&mut server, &fs, None);
+
+    // 1 チャンク分を書き切った時点で送信され、その ACK 待ちで失敗が返る。
+    // 送信タイミングの取り違えで write が Ok になる場合に備え、flush まで含めて判定する。
+    let result = writer
+        .write_all(&vec![b'x'; SESSION_CHUNK_SIZE])
+        .and_then(|()| writer.flush());
+
+    assert!(
+        result.is_err(),
+        "チャンク送信の失敗は書き込み側へ伝わるべき"
+    );
+}
+
+// ─── download: open_read ──────────────────────────────────────────────────
+
+/// 通常のファイルは `…/root:/{item_path}:/content` から取得し、本文がそのまま読める。
+#[test]
+fn open_read_streams_content_from_item_url() {
+    let mut server = Server::new();
+    let get = server
+        .mock("GET", CONTENT_PATH)
+        .match_header("authorization", &format!("Bearer {}", TEST_TOKEN) as &str)
+        .with_status(200)
+        .with_body("downloaded bytes")
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut reader = fs.open_read(&target()).unwrap();
+    let mut body = String::new();
+    reader.read_to_string(&mut body).unwrap();
+
+    assert_eq!(body, "downloaded bytes");
+    get.assert();
+}
+
+/// ドライブルート（`item_path` が空）は `root:/…:/content` ではなく `root/content`。
+/// 空の item_path をそのまま埋めると `root:/:/content` という不正な URL になる。
+#[test]
+fn open_read_uses_root_content_at_drive_root() {
+    let mut server = Server::new();
+    let get = server
+        .mock("GET", "/drives/testdrive/root/content")
+        .with_status(200)
+        .with_body("root content")
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut reader = fs.open_read(Path::new("")).unwrap();
+    let mut body = String::new();
+    reader.read_to_string(&mut body).unwrap();
+
+    assert_eq!(body, "root content");
+    get.assert();
+}
+
+/// item_path はセグメントごとにパーセントエンコードされる（`/` は区切りとして残る）。
+#[test]
+fn open_read_percent_encodes_item_path_segments() {
+    let mut server = Server::new();
+    let get = server
+        .mock(
+            "GET",
+            "/drives/testdrive/root:/my%20folder/%E8%B3%87%E6%96%99.txt:/content",
+        )
+        .with_status(200)
+        .with_body("encoded")
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut reader = fs.open_read(Path::new("my folder/資料.txt")).unwrap();
+    let mut body = String::new();
+    reader.read_to_string(&mut body).unwrap();
+
+    assert_eq!(body, "encoded");
+    get.assert();
+}
+
+/// ダウンロードのエラーは最初の `read()` で表面化する。`open_read` 自体は
+/// バックグラウンドスレッドを起こすだけで成功するため、ここで落とさないと
+/// 「空ファイルをコピーできた」ように見えてしまう。
+#[test]
+fn open_read_surfaces_error_status_on_first_read() {
+    let mut server = Server::new();
+    let _get = server
+        .mock("GET", CONTENT_PATH)
+        .with_status(404)
+        .with_body("itemNotFound")
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut reader = fs
+        .open_read(&target())
+        .expect("open_read 自体は成功する（実 HTTP は背景スレッド）");
+    let mut body = Vec::new();
+    let err = reader
+        .read_to_end(&mut body)
+        .expect_err("エラー応答は read で失敗になるべき");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains(TestProvider::SERVICE_NAME) && msg.contains("itemNotFound"),
+        "サービス名と応答本文がエラーに載るべき: {}",
+        msg
+    );
+}

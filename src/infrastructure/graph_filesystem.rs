@@ -34,6 +34,9 @@ pub(crate) mod download;
 pub(crate) mod upload;
 pub mod writer;
 
+#[cfg(test)]
+mod tests;
+
 /// Graph 双子（OneDrive / SharePoint）の差分を最小フックに切り出す trait。
 ///
 /// 各プロバイダーは「パス→具象アドレス解決」「URL ルート」「結果パス構築」
