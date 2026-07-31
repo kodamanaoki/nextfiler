@@ -8,7 +8,7 @@
 - **ウィンドウスタイル:** `WS_POPUP` / 拡張スタイル `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
 - **実装ファイル:** `src/presentation/components/toast_notification.rs`
 
-拡張スタイルの 3 本は「操作の邪魔をしない通知」のための組です。`WS_EX_NOACTIVATE` と表示時の `SW_SHOWNA` により、トーストが出てもアクティブウィンドウとフォーカスは移りません。`WS_EX_TOOLWINDOW` でタスクバー / Alt+Tab に現れず、`WS_EX_TOPMOST` で親より前面に留まります。
+`WS_EX_NOACTIVATE` と表示時の `SW_SHOWNA` により、トーストが出てもアクティブウィンドウとフォーカスは移りません（入力中に通知が挟まっても打鍵は奪われない）。`WS_EX_TOOLWINDOW` はタスクバー / Alt+Tab に現れないようにするためのもので、`WS_EX_TOPMOST` は最前面へ置いて背後に隠れないようにするためのものです。
 
 配色はカラートークン（#671）から導出し、テーマ（ライト / ダーク / ハイコントラスト）に追随します（§4）。`CS_DROPSHADOW` を付けているのは、テーマ由来の地と枠が背面の面と数階調しか離れないため、浮いている感じを配色ではなく OS のドロップシャドウで出すためです（#1108）。同型の自前ポップアップである InfoTip（#896）と同じ扱いです。
 
@@ -171,6 +171,6 @@ pub struct ToastColors {
 ## 9. リソース管理
 
 - 各トーストの `HWND` は `WM_TIMER` またはクリックで `DestroyWindow` が呼ばれ破棄されます。
-- `ToastManager` の `Drop`（メインウィンドウ終了時）では、`active_toasts` に残るハンドルを `IsWindow` で確認して `DestroyWindow` します（寿命を待たずに閉じるのはこの経路だけ）。
+- `ToastManager` の `Drop`（メインウィンドウ終了時）では、`active_toasts` に残るハンドルを `IsWindow` で確認して `DestroyWindow` します（`ToastManager` 側からまとめて閉じるのはこの経路だけです）。
 - `GWLP_USERDATA` に格納した `Box<ToastState>` ポインタは `WM_DESTROY` 内で `Box::from_raw` により再構築・解放します。
 - カスタムウィンドウクラス `"NextFilerToast"` は `std::sync::Once` で一度だけ登録します。
