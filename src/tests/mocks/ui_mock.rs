@@ -6,9 +6,11 @@ use crate::presentation::components::specs::{
 };
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::components::view_factory::ViewFactory;
-use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
+use crate::presentation::itemviews::columns::ColumnId;
+use crate::presentation::itemviews::item_list_view::{ViewMode, ViewPlaceholder};
 use crate::presentation::theme::Theme;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -54,6 +56,16 @@ pub struct MockListView {
     /// 代わりに表示 index を使ってしまう取り違え（#548 が避けた誤適用）がテストを素通りする。
     /// 非 0 を入れると両者が食い違う状況を作れる。
     pub stable_id_base: Arc<Mutex<usize>>,
+    /// `set_visible_columns` で適用された可視カラム（#836/#1105）。`None` は未設定＝既定表示。
+    /// 実ビューと同じく Name 必須・正準順へ正規化して保持し、レジストリの規則をテストからも
+    /// 借りる（モックが独自規則を持つと本番と食い違う, #976）。
+    pub visible_columns: Arc<Mutex<Option<Vec<ColumnId>>>>,
+    /// 表示モード（#535）。既定は詳細（List）＝列を持つ状態。列トグルや「状態」列の解決ゲート
+    /// （#1105）は List のときだけ効くため、既定を `None` にするとその配線がテストを素通りする。
+    pub view_mode: Arc<Mutex<Option<ViewMode>>>,
+    /// `apply_resolved_cell_text` で反映された非同期セルテキスト（#1105）。キーは
+    /// **(安定 ID, 列)** で実ビューの `cell_overrides` と同じ。空文字は削除として扱う。
+    pub cell_texts: Arc<Mutex<HashMap<(usize, ColumnId), String>>>,
 }
 
 impl MockListView {
@@ -72,7 +84,16 @@ impl MockListView {
             inline_rename_at: Arc::new(Mutex::new(None)),
             viewport: Arc::new(Mutex::new(None)),
             stable_id_base: Arc::new(Mutex::new(0)),
+            visible_columns: Arc::new(Mutex::new(None)),
+            view_mode: Arc::new(Mutex::new(Some(ViewMode::List))),
+            cell_texts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// 表示モードを固定する（#535）。列を持つのは詳細（List）だけなので、列トグルや
+    /// 「状態」列の解決ゲート（#1105）を検証するテストはここを使い分ける。
+    pub fn set_mode(&self, mode: Option<ViewMode>) {
+        *self.view_mode.lock().unwrap() = mode;
     }
 
     /// 安定 ID を「表示 index + `base`」にする（#1121）。表示 index と安定 ID を意図的に食い違わせ、
@@ -217,6 +238,50 @@ impl ListViewOperation for MockListView {
             "apply_resolved_icon({}, {}, overlay={})",
             index, icon.index, icon.overlay
         ));
+    }
+    fn apply_resolved_cell_text(&self, source_id: usize, column: ColumnId, text: String) {
+        self.calls.lock().unwrap().push(format!(
+            "apply_resolved_cell_text({}, {}, {:?})",
+            source_id,
+            column.as_str(),
+            text
+        ));
+        // 実ビューと同じく、空文字は「値なし」としてエントリを消す。
+        let mut cells = self.cell_texts.lock().unwrap();
+        if text.is_empty() {
+            cells.remove(&(source_id, column));
+        } else {
+            cells.insert((source_id, column), text);
+        }
+    }
+    fn view_mode(&self) -> Option<ViewMode> {
+        *self.view_mode.lock().unwrap()
+    }
+    fn set_view_mode(&self, mode: ViewMode) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_view_mode({:?})", mode));
+        *self.view_mode.lock().unwrap() = Some(mode);
+    }
+    fn set_visible_columns(&self, columns: Option<Vec<ColumnId>>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_visible_columns({:?})", columns));
+        // 正規化規則（Name 必須・正準順・場所列除外）は実ビューと同じレジストリから借りる。
+        *self.visible_columns.lock().unwrap() = columns.map(|set| {
+            crate::presentation::itemviews::columns::toggleable_columns()
+                .filter(|c| *c == crate::presentation::itemviews::columns::NAME || set.contains(c))
+                .collect()
+        });
+    }
+    fn visible_columns(&self) -> Vec<ColumnId> {
+        self.visible_columns
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| crate::presentation::itemviews::columns::default_columns().collect())
     }
     fn get_selected_item_index(&self) -> Option<i32> {
         *self.selected_index.lock().unwrap()

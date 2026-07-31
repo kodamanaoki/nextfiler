@@ -151,18 +151,20 @@ impl DirectoryListingController {
 
     /// このフォルダー `path` の保存済み「表示する列（可視カラム）」を解決する（#836）。フォルダー
     /// 個別 → グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
-    /// 未設定なら）ハードコード既定＝全基本列（Name/Size/Type/Modified）。保存文字列のうち未知の列名は
-    /// 読み飛ばす。結果が実質空（Name のみへ潰れる等）にならないよう、ビュー側 `set_visible_columns`
-    /// が Name 必須・正準順へ再正規化する。検索結果の「場所」列（#653）は別軸のため含めない。
+    /// 未設定なら）ハードコード既定＝既定表示の列（Name/Size/Type/Modified）。「状態」列（#1105）は
+    /// トグル可能だが既定非表示なので、ここには入らずユーザーが選んだときだけ保存値から復元される。
+    /// 保存文字列のうち未知の列名は読み飛ばす。結果が実質空（Name のみへ潰れる等）にならないよう、
+    /// ビュー側 `set_visible_columns` が Name 必須・正準順へ再正規化する。検索結果の「場所」列
+    /// （#653）は別軸のため含めない。
     pub(crate) fn resolve_saved_visible_columns(
         state: &WindowState,
         path: &VirtualPath,
     ) -> Vec<crate::presentation::itemviews::columns::ColumnId> {
         use crate::presentation::itemviews::columns;
-        // 既定＝レジストリのトグル可能な基本列（Name/Size/Type/Modified）を正準順で。
-        let all = || columns::toggleable_columns().collect::<Vec<_>>();
+        // 既定＝レジストリの既定表示列（Name/Size/Type/Modified）を正準順で。
+        let defaults = || columns::default_columns().collect::<Vec<_>>();
         let Some(repo) = state.services.config_repository.as_ref() else {
-            return all();
+            return defaults();
         };
         let config = repo.load();
         match config.resolved_visible_columns(&path.to_canonical_url()) {
@@ -173,10 +175,10 @@ impl DirectoryListingController {
                     // 場所列（#653）は自動制御の別軸のため保存値にあっても無視する。
                     .filter(|c| *c != columns::LOCATION)
                     .collect();
-                // 保存値が全て未知でひとつも残らなければ既定（全列）へ倒す。
-                if cols.is_empty() { all() } else { cols }
+                // 保存値が全て未知でひとつも残らなければ既定へ倒す。
+                if cols.is_empty() { defaults() } else { cols }
             }
-            None => all(),
+            None => defaults(),
         }
     }
 

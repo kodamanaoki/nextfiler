@@ -468,7 +468,15 @@ label-col-name = 名前
 label-col-size = サイズ
 label-col-type = 種類
 label-col-modified = 更新日時
+label-col-status = 状態
 label-col-location = 場所
+
+# クラウド同期状態の値（System.StorageProviderState）
+sync-status-online-only = オンライン時に使用可能
+sync-status-available = このデバイスで使用可能
+sync-status-always-available = このデバイスで常に使用可能
+sync-status-pending = 同期保留中
+sync-status-excluded = 除外 (非同期)
 
 # New internal errors
 error-serialize-failed = シリアライズに失敗しました。

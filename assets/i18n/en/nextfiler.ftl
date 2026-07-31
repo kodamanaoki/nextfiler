@@ -471,7 +471,15 @@ label-col-name = Name
 label-col-size = Size
 label-col-type = Type
 label-col-modified = Modified
+label-col-status = Status
 label-col-location = Location
+
+# Cloud sync status values (System.StorageProviderState)
+sync-status-online-only = Available when online
+sync-status-available = Available on this device
+sync-status-always-available = Always available on this device
+sync-status-pending = Sync pending
+sync-status-excluded = Excluded (not syncing)
 
 # New internal errors
 error-serialize-failed = Failed to serialize data.

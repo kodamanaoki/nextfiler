@@ -35,10 +35,11 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`columns` は基本列
-    /// （Name/Size/Type/Modified）の集合で、`None` は既定＝全列表示へ戻す。Name は必須のため
-    /// 内部で必ず含められ、列順は正準順（Name→Size→Type→Modified）に正規化される。検索結果の
-    /// 「場所」列（#653）は別軸のため本設定では制御しない（現在の表示状態を維持して末尾に付く）。
+    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`columns` はトグル可能な
+    /// 基本列（Name/Size/Type/Modified/Status）の集合で、`None` は既定表示の列へ戻す
+    /// （「状態」列は既定非表示のため外れる, #1105）。Name は必須のため内部で必ず含められ、
+    /// 列順は正準順（Name→Size→Type→Modified→Status）に正規化される。検索結果の「場所」列（#653）は
+    /// 別軸のため本設定では制御しない（現在の表示状態を維持して末尾に付く）。
     ///
     /// 列構成のみ変え、件数・スクロール量・選択・モデルは保持する（再列挙は不要。既存の
     /// `ItemRoles` から各セルテキストを引くだけ）。List モード以外では可視集合を記憶するのみで
@@ -73,12 +74,13 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定（未設定）は全基本列
-    /// （Name/Size/Type/Modified）。検索結果の「場所」列（#653）は別軸のため含めない。列選択メニューの
-    /// チェック状態や、トグルの基準集合として親（`PaneController`）が使う。
+    /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定（未設定）は
+    /// 既定表示の列（Name/Size/Type/Modified。「状態」列は既定非表示, #1105）。検索結果の「場所」列
+    /// （#653）は別軸のため含めない。列選択メニューのチェック状態や、トグルの基準集合として
+    /// 親（`PaneController`）が使う。
     pub fn visible_columns(&self) -> Vec<ColumnId> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
-            return base_columns();
+            return default_visible_columns();
         };
         normalize_visible_columns(state.visible_columns.as_deref())
     }

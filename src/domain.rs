@@ -24,6 +24,7 @@ pub mod search_backend;
 pub mod sharepoint_models;
 pub mod shell_new;
 pub mod shortcut;
+pub mod sync_status;
 pub mod update_check;
 pub mod virtual_path;
 pub mod watcher;

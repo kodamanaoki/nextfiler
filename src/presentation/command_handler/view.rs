@@ -90,6 +90,9 @@ impl ViewHandler {
                 Some(columns::TYPE)
             } else if id_val == menu::IDM_VIEW_COL_MODIFIED {
                 Some(columns::MODIFIED)
+            } else if id_val == menu::IDM_VIEW_COL_STATUS {
+                // クラウド同期状態（#1105）。ON にすると可視範囲へ解決が投入され始める。
+                Some(columns::STATUS)
             } else {
                 None
             };

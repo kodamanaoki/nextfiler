@@ -11,6 +11,7 @@
 //! （`ViewProperties.visible_columns` / `columns.widths` のキー）と `HashMap` キーを兼ねる。
 
 use crate::application::item_model::{ItemRoles, SortRole};
+use crate::application::roles_updater::RoleKind;
 
 /// 列の安定 ID（#887）。内部は `&'static str` で、`Copy`/`Hash`/`Eq` を満たすため列幅マップの
 /// キーにも使える。[`as_str`](Self::as_str) が config 永続化用の安定文字列（= 内部の str）を返す。
@@ -38,11 +39,25 @@ pub struct ColumnDef {
     /// クリックで適用するソートロール（#540）。ソート非対応の列（場所 #653）は `None`。
     pub sort_role: Option<SortRole>,
     /// 行データ [`ItemRoles`] から当該列のセルテキストを取り出す。
+    ///
+    /// [`resolved_role`](Self::resolved_role) が `Some` の列（値が `FileItem` から同期的に導けない
+    /// 列）では使われない。それらは常に空文字を返す実装にしておく。
     pub value: fn(&ItemRoles) -> &str,
     /// ユーザーがヘッダーメニューでトグルできる基本列か（#836）。場所列（#653）は検索結果で
     /// 自動増減する別軸のため `false`。[`BUILTIN_COLUMNS`] 内での並び順が、トグル可能な基本列の
     /// **正準順**（Name 先頭）を兼ねる。
     pub toggleable: bool,
+    /// 新しく開いたフォルダーで既定表示にするか（#1105）。[`toggleable`](Self::toggleable) が真でも
+    /// これが偽なら、ユーザーがヘッダーメニューで足すまで出ない。1 アイテムごとの I/O を伴う列
+    /// （「状態」列）を、必要なフォルダーでだけ有効にするための軸。
+    pub default_visible: bool,
+    /// 値を非同期のロール解決（[`crate::application::roles_updater`]）で埋める列か（#1105）。
+    ///
+    /// `None` なら [`value`](Self::value) が行データから同期的にセルテキストを供給する（従来の列）。
+    /// `Some(kind)` なら値は `FileItem` から導けず 1 アイテム単位の I/O が要るため、ビュー側の
+    /// サイドテーブル（安定 ID キー）へ解決結果を格納し、描画時にそこから引く。解決済みアイコンが
+    /// `icon_overrides` に載るのと同じ仕組みで、列が可視のときだけ投入される。
+    pub resolved_role: Option<RoleKind>,
 }
 
 /// 表示名列（`ItemRoles.name`）。名前列は必須・先頭・トグル対象外の特別扱いがあるため定数で参照する。
@@ -53,11 +68,14 @@ pub const SIZE: ColumnId = ColumnId("size");
 pub const TYPE: ColumnId = ColumnId("type");
 /// 更新日時列（`ItemRoles.modified_text`）。
 pub const MODIFIED: ColumnId = ColumnId("modified");
+/// クラウド同期状態列（#1105）。値は非同期のロール解決（`RoleKind::SyncStatus`）で埋まるため
+/// `ItemRoles` には対応フィールドが無い。既定非表示。
+pub const STATUS: ColumnId = ColumnId("status");
 /// 場所列（`ItemRoles.location_text`）。検索結果（`search://`）表示時のみ現れる自動軸（#653）。
 pub const LOCATION: ColumnId = ColumnId("location");
 
-/// 組み込み列の定義テーブル（#887）。並び順は「基本列の正準順（Name→Size→Type→Modified）」で、
-/// 末尾に自動軸の場所列を置く。列を足すときはここへ [`ColumnDef`] を 1 行追加する。
+/// 組み込み列の定義テーブル（#887）。並び順は「基本列の正準順（Name→Size→Type→Modified→Status）」
+/// で、末尾に自動軸の場所列を置く。列を足すときはここへ [`ColumnDef`] を 1 行追加する。
 static BUILTIN_COLUMNS: &[ColumnDef] = &[
     ColumnDef {
         id: NAME,
@@ -67,6 +85,8 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         sort_role: Some(SortRole::Name),
         value: |r| &r.name,
         toggleable: true,
+        default_visible: true,
+        resolved_role: None,
     },
     ColumnDef {
         id: SIZE,
@@ -76,6 +96,8 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         sort_role: Some(SortRole::Size),
         value: |r| &r.size_text,
         toggleable: true,
+        default_visible: true,
+        resolved_role: None,
     },
     ColumnDef {
         id: TYPE,
@@ -85,6 +107,8 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         sort_role: Some(SortRole::Type),
         value: |r| &r.type_text,
         toggleable: true,
+        default_visible: true,
+        resolved_role: None,
     },
     ColumnDef {
         id: MODIFIED,
@@ -94,6 +118,22 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         sort_role: Some(SortRole::ModifiedTime),
         value: |r| &r.modified_text,
         toggleable: true,
+        default_visible: true,
+        resolved_role: None,
+    },
+    ColumnDef {
+        id: STATUS,
+        label_key: "label-col-status",
+        default_width: 176,
+        right_aligned: false,
+        // ソート対象外。値が非同期解決で後から届くため、クリック時点では未解決の行が混ざる。
+        sort_role: None,
+        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        value: |_| "",
+        toggleable: true,
+        // 1 アイテムごとにシェルのプロパティストアを開くため、既定では出さない（#1105）。
+        default_visible: false,
+        resolved_role: Some(RoleKind::SyncStatus),
     },
     ColumnDef {
         id: LOCATION,
@@ -103,6 +143,9 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         sort_role: None,
         value: |r| &r.location_text,
         toggleable: false,
+        // 検索結果でのみ自動で現れる別軸。可視カラム集合（#836）の対象外。
+        default_visible: false,
+        resolved_role: None,
     },
 ];
 
@@ -116,12 +159,31 @@ pub fn column_by_config_str(s: &str) -> Option<ColumnId> {
     BUILTIN_COLUMNS.iter().find(|d| d.id.0 == s).map(|d| d.id)
 }
 
-/// トグル可能な基本列の ID を正準順で返す（#836）。Name が先頭。既定の可視カラム集合でもある。
+/// トグル可能な基本列の ID を正準順で返す（#836）。Name が先頭。ヘッダーの列選択メニューに
+/// 並ぶ集合であり、**既定の可視カラム集合ではない**（既定は [`default_columns`]）。
 pub fn toggleable_columns() -> impl Iterator<Item = ColumnId> {
     BUILTIN_COLUMNS
         .iter()
         .filter(|d| d.toggleable)
         .map(|d| d.id)
+}
+
+/// 保存済み設定が無いフォルダーで最初に表示する列を正準順で返す（#1105）。
+///
+/// [`toggleable_columns`] から `default_visible` が偽の列（「状態」列）を除いた集合。トグル可否と
+/// 既定表示を分けているのは、1 アイテムごとの I/O を伴う列を「出せるが既定では出さない」に
+/// できるようにするため。
+pub fn default_columns() -> impl Iterator<Item = ColumnId> {
+    BUILTIN_COLUMNS
+        .iter()
+        .filter(|d| d.toggleable && d.default_visible)
+        .map(|d| d.id)
+}
+
+/// 当該列の値を非同期ロール解決で埋めるか（#1105）。`Some(kind)` なら描画時にビュー側の
+/// 解決済みサイドテーブルから引き、可視のあいだだけ `kind` を投入する。
+pub fn resolved_role(id: ColumnId) -> Option<RoleKind> {
+    column_def(id).and_then(|d| d.resolved_role)
 }
 
 /// ソートロールに対応する列 ID（ソートインジケータ位置の決定に使う, #540）。無ければ `None`。
@@ -175,12 +237,13 @@ mod tests {
     #[test]
     fn config_str_roundtrips_all_builtins() {
         // 全組み込み列が as_str → column_by_config_str で往復すること（config 永続化の安定性）。
-        for id in [NAME, SIZE, TYPE, MODIFIED, LOCATION] {
+        for id in [NAME, SIZE, TYPE, MODIFIED, STATUS, LOCATION] {
             assert_eq!(column_by_config_str(id.as_str()), Some(id));
         }
         // 安定文字列値を固定（変えると既存 config が読めなくなる）。
         assert_eq!(NAME.as_str(), "name");
         assert_eq!(MODIFIED.as_str(), "modified");
+        assert_eq!(STATUS.as_str(), "status");
         assert_eq!(LOCATION.as_str(), "location");
         // 未知・空・大文字は None。
         assert_eq!(column_by_config_str("bogus"), None);
@@ -190,16 +253,50 @@ mod tests {
 
     #[test]
     fn toggleable_columns_are_canonical_base_set() {
-        // トグル可能列は Name→Size→Type→Modified の正準順、場所列は含まない（#836/#653）。
+        // トグル可能列は Name→Size→Type→Modified→Status の正準順、場所列は含まない（#836/#653）。
         let cols: Vec<ColumnId> = toggleable_columns().collect();
-        assert_eq!(cols, vec![NAME, SIZE, TYPE, MODIFIED]);
+        assert_eq!(cols, vec![NAME, SIZE, TYPE, MODIFIED, STATUS]);
         assert!(!cols.contains(&LOCATION));
+    }
+
+    /// 既定表示はトグル可能列より狭い。「状態」列（#1105）は 1 アイテムごとの I/O を伴うため、
+    /// メニューには並ぶが最初は出ない。
+    #[test]
+    fn default_columns_exclude_the_status_column() {
+        let defaults: Vec<ColumnId> = default_columns().collect();
+        assert_eq!(defaults, vec![NAME, SIZE, TYPE, MODIFIED]);
+        let toggleable: Vec<ColumnId> = toggleable_columns().collect();
+        assert!(toggleable.contains(&STATUS));
+        assert!(!defaults.contains(&STATUS));
+        // 既定集合はトグル可能列の部分集合で、正準順も保つ。
+        assert!(defaults.iter().all(|c| toggleable.contains(c)));
+    }
+
+    /// 非同期解決の対象列は「状態」列だけ。他の列は `ItemRoles` から同期で値が引ける。
+    #[test]
+    fn only_the_status_column_is_resolved_asynchronously() {
+        assert_eq!(resolved_role(STATUS), Some(RoleKind::SyncStatus));
+        for id in [NAME, SIZE, TYPE, MODIFIED, LOCATION] {
+            assert_eq!(resolved_role(id), None, "{id:?}");
+        }
+    }
+
+    /// 非同期解決の列は `value` を使わない。誤って行データを引かないよう空文字であること。
+    #[test]
+    fn resolved_columns_supply_no_synchronous_text() {
+        let roles = ItemRoles {
+            name: "a.txt".into(),
+            size_text: "1,234".into(),
+            ..Default::default()
+        };
+        assert_eq!(cell_text(STATUS, &roles), "");
     }
 
     #[test]
     fn sort_role_maps_columns_and_location_is_unsortable() {
-        // 場所列（#653）はソートロールを持たない。他 4 列は対応ロールを返す。
+        // 場所列（#653）と状態列（#1105）はソートロールを持たない。他 4 列は対応ロールを返す。
         assert_eq!(sort_role(LOCATION), None);
+        assert_eq!(sort_role(STATUS), None);
         assert_eq!(sort_role(NAME), Some(SortRole::Name));
         assert_eq!(sort_role(SIZE), Some(SortRole::Size));
         assert_eq!(sort_role(TYPE), Some(SortRole::Type));

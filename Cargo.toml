@@ -18,6 +18,8 @@ windows = { version = "0.62.2", features = [
     # `PROPVARIANT` は `Win32_System_Variant` の cfg 配下、その `PKEY_Title` は
     # windows-rs では `Win32_Storage_EnhancedStorage` に置かれている（propkey.h の
     # 定数がモジュールごとに割り振られているため。名前に反して拡張ストレージ専用ではない）。
+    # `Win32_System_Variant` は `IPropertyStore::GetValue` と `PROPVARIANT` → `u32` 変換にも要る
+    # （#1105 クラウド同期状態）。
     "Win32_System_Variant",
     "Win32_Storage_EnhancedStorage",
     "Win32_System_DataExchange",

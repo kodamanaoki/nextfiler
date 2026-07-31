@@ -299,6 +299,7 @@ impl WindowState {
             duplicate_name_resolved_notifier,
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
+            sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),

@@ -136,6 +136,13 @@ fn base_columns() -> Vec<ColumnId> {
     columns::toggleable_columns().collect()
 }
 
+/// 保存済み設定が無いときに表示する列の**正準順**（#1105）。[`base_columns`] からトグル可能だが
+/// 既定非表示の列（「状態」列）を除いた集合。既定表示とトグル可否を分けているため、
+/// 「メニューには出るが最初は出ない」列を持てる。
+fn default_visible_columns() -> Vec<ColumnId> {
+    columns::default_columns().collect()
+}
+
 /// 列ヘッダー境界のドラッグ判定グリップ幅（片側・96 DPI 基準, #834）。列右端からこの距離以内に
 /// カーソルがあれば「境界を掴んだ」とみなしてリサイズを開始する（Explorer 相当の当たり判定）。
 const COL_RESIZE_GRIP: i32 = 5;
@@ -512,6 +519,11 @@ struct ViewState {
     /// が解決した値をここへ上書き保持する。差分で表示 index がずれても安定 ID キーなので誤適用
     /// しない。`set_model` でクリアする。
     icon_overrides: HashMap<usize, IconRef>,
+    /// 非同期に解決されたセルテキスト（**(安定 ID, 列)** → 表示文字列, #1105）。`icon_overrides` の
+    /// テキスト版で、`FileItem` から同期的に導けない列（「状態」列＝シェルプロパティ）の値を保持する。
+    /// 解決前・未解決（非クラウド項目など）はエントリが無く空セルとして描かれる。差分で表示 index が
+    /// ずれても安定 ID キーなので誤適用しない。`set_model` でクリアする。
+    cell_overrides: HashMap<(usize, ColumnId), String>,
     /// 非同期に生成されたサムネイル（**安定 ID** → 所有 `HBITMAP`）のビュー側 LRU キャッシュ
     /// （#534 Phase 3）。`icon_overrides` と対をなす。容量超過・`set_model`・破棄時に退避し、
     /// `Box<dyn ThumbBitmap>` の drop で `DeleteObject` される。実描画は #535。
@@ -695,12 +707,13 @@ fn base_column_spec(column: ColumnId, dpi: u32) -> ColumnSpec {
     }
 }
 
-/// 可視カラム集合を正準順・重複排除・Name 必須で正規化する（#836）。`None`（既定＝全基本列）は
-/// レジストリのトグル可能列（[`base_columns`]）をそのまま返す。場所列（#653）はユーザー可視カラム
-/// 集合の対象外のため除外する。結果は必ず先頭が `Name` で、正準順（Name→Size→Type→Modified）に並ぶ。
+/// 可視カラム集合を正準順・重複排除・Name 必須で正規化する（#836）。`None`（未設定）は既定表示の
+/// 列（[`default_visible_columns`]）を返す。`Some` の走査元は**トグル可能列すべて**
+/// （[`base_columns`]）で、既定非表示の「状態」列（#1105）もユーザーが選べば通る。場所列（#653）は
+/// ユーザー可視カラム集合の対象外のため除外する。結果は必ず先頭が `Name` で、正準順に並ぶ。
 fn normalize_visible_columns(visible: Option<&[ColumnId]>) -> Vec<ColumnId> {
     let Some(set) = visible else {
-        return base_columns();
+        return default_visible_columns();
     };
     // 正準順（レジストリ順）で走査し、集合に含まれる基本列だけを拾う。Name は必須。
     base_columns()
@@ -833,6 +846,26 @@ fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles
     columns::cell_text(column, roles)
 }
 
+/// 1 セルに実際に描くテキスト（#1105）。値を非同期解決で埋める列（[`columns::resolved_role`] が
+/// `Some`）は解決済みサイドテーブルから、それ以外は従来どおり行データ [`ItemRoles`] から引く。
+///
+/// 解決前・非対象項目（非クラウド・仮想パス・`..`）はエントリが無く空セルになる。`stable_id` が
+/// 引けないビュー（ツリー等）も空。アイコンの [`effective_icon`] と対をなす。
+fn effective_cell_text<'a>(
+    overrides: &'a HashMap<(usize, ColumnId), String>,
+    stable_id: Option<usize>,
+    column: ColumnId,
+    roles: &'a crate::application::item_model::ItemRoles,
+) -> &'a str {
+    if columns::resolved_role(column).is_none() {
+        return cell_text(column, roles);
+    }
+    stable_id
+        .and_then(|k| overrides.get(&(k, column)))
+        .map(String::as_str)
+        .unwrap_or("")
+}
+
 /// 行 `index` に実際に描くアイコンの iIcon。解決済み override があればそれを、
 /// なければモデルの仮アイコン `placeholder` を使う。
 fn effective_icon(
@@ -906,6 +939,7 @@ impl ItemListView {
             custom_image_list: None,
             svg_icon_cache: HashMap::new(),
             icon_overrides: HashMap::new(),
+            cell_overrides: HashMap::new(),
             thumbnails: crate::presentation::itemviews::thumbnail_cache::ThumbnailCache::default(),
             scrolling: false,
             mode,
@@ -1009,6 +1043,9 @@ impl ItemListView {
         state.layouter.set_scroll_offset(0);
         // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
         state.icon_overrides.clear();
+        // 非同期解決のセルテキスト（「状態」列, #1105）も旧一覧のものなので破棄する。残すと
+        // 安定 ID の再利用で遷移先の無関係な行へ古い状態が出る（#1121 と同じ失敗の型）。
+        state.cell_overrides.clear();
         // 旧一覧のサムネイルも無効。退避で HBITMAP を解放する（#534）。
         state.thumbnails.clear();
         state.tree.last_selected_node = None;
@@ -2625,7 +2662,6 @@ mod tests {
     #[test]
     fn normalize_visible_columns_dedups_and_orders() {
         // 重複除去・正準順・Location 除外・Name 必須。
-        assert_eq!(normalize_visible_columns(None), base_columns());
         assert_eq!(
             normalize_visible_columns(Some(&[
                 columns::MODIFIED,
@@ -2634,6 +2670,74 @@ mod tests {
                 columns::LOCATION,
             ])),
             vec![columns::NAME, columns::MODIFIED],
+        );
+    }
+
+    /// 未設定（`None`）は既定表示の列であって「トグル可能な列すべて」ではない（#1105）。
+    /// ここを取り違えると、既定非表示にしたはずの「状態」列が全フォルダーで出てしまい、
+    /// 可視アイテムごとのシェル I/O が常時走る。
+    #[test]
+    fn normalize_visible_columns_defaults_exclude_status() {
+        assert_eq!(normalize_visible_columns(None), default_visible_columns());
+        assert!(!normalize_visible_columns(None).contains(&columns::STATUS));
+        assert!(base_columns().contains(&columns::STATUS));
+    }
+
+    /// 既定非表示の列もユーザーが選べば正準順の位置に出る（#1105）。`None` の既定集合を
+    /// 走査元に使うと、選んでも一生出てこない。
+    #[test]
+    fn normalize_visible_columns_accepts_non_default_columns() {
+        assert_eq!(
+            normalize_visible_columns(Some(&[columns::STATUS, columns::SIZE])),
+            vec![columns::NAME, columns::SIZE, columns::STATUS],
+        );
+    }
+
+    /// 非同期解決の列は行データではなくサイドテーブルから引き、従来列は行データから引く（#1105）。
+    /// ここで列種別を見分けそこねると、「状態」列に空の `value` が出るか、逆に他の列が
+    /// サイドテーブル依存になって空になる。
+    #[test]
+    fn effective_cell_text_reads_side_table_only_for_resolved_columns() {
+        let roles = crate::application::item_model::ItemRoles {
+            name: "a.txt".into(),
+            size_text: "1,234".into(),
+            ..Default::default()
+        };
+        let overrides = HashMap::from([
+            (
+                (7usize, columns::STATUS),
+                "オンライン時に使用可能".to_string(),
+            ),
+            // 従来列に紛れ込んだ値は無視される（レジストリが単一の真実源）。
+            ((7usize, columns::SIZE), "999".to_string()),
+        ]);
+        assert_eq!(
+            effective_cell_text(&overrides, Some(7), columns::STATUS, &roles),
+            "オンライン時に使用可能"
+        );
+        assert_eq!(
+            effective_cell_text(&overrides, Some(7), columns::SIZE, &roles),
+            "1,234"
+        );
+    }
+
+    /// 未解決（エントリ無し）と安定 ID を引けないビューは空セル（#1105）。仮の文字列を出すと
+    /// 「同期していない」と読めてしまうため、解決前は無表示にする。
+    #[test]
+    fn effective_cell_text_is_blank_until_resolved() {
+        let roles = crate::application::item_model::ItemRoles {
+            name: "a.txt".into(),
+            ..Default::default()
+        };
+        let empty: HashMap<(usize, ColumnId), String> = HashMap::new();
+        assert_eq!(
+            effective_cell_text(&empty, Some(7), columns::STATUS, &roles),
+            ""
+        );
+        let overrides = HashMap::from([((7usize, columns::STATUS), "x".to_string())]);
+        assert_eq!(
+            effective_cell_text(&overrides, None, columns::STATUS, &roles),
+            ""
         );
     }
 

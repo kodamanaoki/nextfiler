@@ -692,9 +692,16 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         right: x + spec.width - CELL_PADDING,
                         bottom: row_y + row_h,
                     };
+                    // 値を非同期解決で埋める列（「状態」列, #1105）は解決済みサイドテーブルから、
+                    // それ以外は行データから引く。キーはアイコンと同じ安定 ID（source index）。
                     draw_text(
                         hdc,
-                        cell_text(spec.column, &roles),
+                        effective_cell_text(
+                            &state.cell_overrides,
+                            model.stable_id(index),
+                            spec.column,
+                            &roles,
+                        ),
                         cell,
                         spec.right_aligned,
                     );
