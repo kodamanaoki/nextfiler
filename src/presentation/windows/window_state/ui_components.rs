@@ -2,6 +2,7 @@ use crate::presentation::components::breadcrumb_bar::BreadcrumbBar;
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::preview_host::PreviewHost;
+use crate::presentation::components::quick_look_window::QuickLookWindow;
 use crate::presentation::components::specs::{AddressBarOperation, ToolbarOperation};
 use crate::presentation::components::status_bar::StatusBar;
 
@@ -64,4 +65,10 @@ pub struct UIComponents {
     /// プレビュー描画ホスト（#795）。`preview_visible` が ON のとき生成され、選択ファイルの
     /// 内容を右ペインへ描画する。`Default` では `None`（初回トグル時に遅延生成）。
     pub preview_host: Option<PreviewHost>,
+    /// Quick Look ポップアップ（#40）。`F3` で開いている間だけ `Some`（＝この `Option` 自体が
+    /// 開閉状態を表す。`preview_visible` のような別フラグは持たない）。開いている間はプレビュー
+    /// 内容の描画先がこちらへ移る（[`PreviewController::target_host`] 参照）。
+    ///
+    /// [`PreviewController::target_host`]: super::preview_controller::PreviewController
+    pub quick_look: Option<QuickLookWindow>,
 }

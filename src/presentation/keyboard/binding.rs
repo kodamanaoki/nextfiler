@@ -47,7 +47,7 @@ use crate::domain::config::AppConfig;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_END, VK_F2, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_DELETE, VK_END, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR,
     VK_RIGHT, VK_SPACE,
 };
 
@@ -226,6 +226,11 @@ pub const BINDINGS: &[Binding] = &[
     // メニュー「表示 > 最新の情報に更新」と同じ `IDM_VIEW_REFRESH`（アクティブペインの再列挙）で、
     // ツリーフォーカス時も対象はアクティブペインなので `Any`。
     b(Chord::plain(VK_F5.0), Scope::Any, menu::IDM_VIEW_REFRESH),
+    // Quick Look ポップアップの表示切替（#40）。Total Commander / あふ / FD の `F3`（View）に
+    // 倣う。`Space` は既に選択トグル（`IDM_SELECT_TOGGLE`）で、あふ / FD 系の操作感の芯なので
+    // 奪わない。プレビュー対象は右ペイン版（`F11`）と同じくアクティブペインの選択なので、
+    // ツリーフォーカス時にも効くよう `Any`。
+    b(Chord::plain(VK_F3.0), Scope::Any, menu::IDM_VIEW_QUICK_LOOK),
     // ナビゲーション。
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
     b(
@@ -343,6 +348,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     c("view_tree", Scope::Any, menu::IDM_VIEW_TREE),
     c("omnibar_edit", Scope::Any, menu::IDM_OMNIBAR_EDIT),
     c("refresh", Scope::Any, menu::IDM_VIEW_REFRESH),
+    c("quick_look", Scope::Any, menu::IDM_VIEW_QUICK_LOOK),
     c("nav_goto", Scope::Any, menu::IDM_NAV_GOTO),
     c(
         "registered_folders_dialog",
@@ -713,6 +719,36 @@ mod tests {
             );
         }
         assert!(intercept_in_view(VK_F5.0));
+    }
+
+    /// Quick Look（#40）。`F3` はフォーカス非依存で、対象は右ペイン版（`F11`）と同じく
+    /// アクティブペインの選択。横取り対象でもあること（ビューの既定へ素通しさせない）を併せて押さえる。
+    #[test]
+    fn f3_is_bound_to_quick_look_in_both_scopes() {
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::plain(VK_F3.0), scope),
+                Some(menu::IDM_VIEW_QUICK_LOOK)
+            );
+        }
+        assert!(intercept_in_view(VK_F3.0));
+    }
+
+    /// Quick Look の起動キーに `Space` を使わなかったこと（#40）の回帰。`Space` は あふ / FD 系の
+    /// 選択トグルのままで、`Shift+Space` / `Ctrl+Space` も修飾フォールバックでそこへ落ちる。
+    /// Quick Look がこのキーを奪っていたら落ちる。
+    #[test]
+    fn space_still_toggles_selection_after_quick_look() {
+        for chord in [
+            Chord::plain(VK_SPACE.0),
+            Chord::shift(VK_SPACE.0),
+            Chord::ctrl(VK_SPACE.0),
+        ] {
+            assert_eq!(
+                command_for(chord, Scope::List),
+                Some(menu::IDM_SELECT_TOGGLE)
+            );
+        }
     }
 
     #[test]

@@ -839,6 +839,15 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         }
 
+        // Quick Look（#40）を開いている間の Esc はポップアップを閉じるだけ（終了確認を出さない）。
+        // 他のモード解除と同じ扱いで、「開いているものを閉じる」を終了確認より優先する。
+        // ポップアップ自身がフォーカスを持つ場合の Esc はそちらのウィンドウプロシージャが拾うため、
+        // ここへ来るのは一覧／ツリーにフォーカスが残っているとき。
+        if state.ui.ui_components.quick_look.is_some() {
+            crate::presentation::windows::window_state::QuickLookController::close(state);
+            return Some(LRESULT(0));
+        }
+
         // アドレスバーにフォーカスがあるか確認
         let is_ab_focus = if let Some(ab) = &state.ui.ui_components.address_bar {
             let focus_hwnd = unsafe { GetFocus() };

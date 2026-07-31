@@ -70,6 +70,7 @@ menu-view-tree = Folder Tree(&T)
 menu-view-grid = Grid View(&G)
 menu-view-show-hidden = Show Hidden Files(&H)
 menu-view-preview = Preview Pane(&P)
+menu-view-quick-look = Quick Look(&Q)
 menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
 menu-find-empty-folders = Find &Empty Folders
@@ -133,6 +134,7 @@ cmd-view-tree = Toggle Tree View
 cmd-view-grid = Toggle Grid/Details View
 cmd-view-show-hidden = Toggle Hidden Files
 cmd-view-preview = Toggle Preview Pane
+cmd-view-quick-look = Toggle Quick Look
 # ビュー内プレースホルダー（#897）
 placeholder-loading = Loading…
 placeholder-empty-folder = This folder is empty
@@ -157,6 +159,8 @@ preview-attr-system = System
 preview-attr-none = —
 preview-multi = {$count} items selected · {$size} total
 preview-folder-items = {$count} items
+# Shown in the preview pane while the Quick Look popup (#40) owns the content
+preview-quick-look-active = Showing in Quick Look
 cmd-search = Search
 cmd-settings-open = Settings
 cmd-smb-connect = SMB Connect
