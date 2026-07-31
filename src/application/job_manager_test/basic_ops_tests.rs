@@ -631,32 +631,49 @@ fn test_request_empty_lists_no_call() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    service.request_delete_items(vec![], vec![], fs.clone(), None);
-    service.request_copy_items(
-        vec![],
-        vec![],
-        fs.clone(),
-        PathBuf::from("C:\\dst"),
-        fs.clone(),
-        None,
-    );
-    service.request_move_items(
-        vec![],
-        vec![],
-        fs.clone(),
-        PathBuf::from("C:\\dst"),
-        fs.clone(),
-        None,
-    );
-    service.request_compress_items(
-        vec![],
-        fs.clone(),
-        PathBuf::from("C:\\test.zip"),
-        fs.clone(),
-    );
-
     // 空リストはいずれもジョブを投入しない（`request_*` はワーカーへ渡す前に同期で弾く）。
-    // 待つ対象が無いため待ち合わせも不要。
+    // 待つ対象が無いため待ち合わせは不要だが、その代わりに「投入されなかったこと」を
+    // 戻り値の `None` で直接押さえる。`fs.get_calls()` が空であることだけを見ていると、
+    // ジョブが投入されていてもワーカーが動く前に読んだだけで緑になり得る。
+    assert!(
+        service
+            .request_delete_items(vec![], vec![], fs.clone(), None)
+            .is_none()
+    );
+    assert!(
+        service
+            .request_copy_items(
+                vec![],
+                vec![],
+                fs.clone(),
+                PathBuf::from("C:\\dst"),
+                fs.clone(),
+                None,
+            )
+            .is_none()
+    );
+    assert!(
+        service
+            .request_move_items(
+                vec![],
+                vec![],
+                fs.clone(),
+                PathBuf::from("C:\\dst"),
+                fs.clone(),
+                None,
+            )
+            .is_none()
+    );
+    assert!(
+        service
+            .request_compress_items(
+                vec![],
+                fs.clone(),
+                PathBuf::from("C:\\test.zip"),
+                fs.clone(),
+            )
+            .is_none()
+    );
 
     let calls = fs.get_calls();
     // None of these should have resulted in a call to MockFileSystem
