@@ -348,6 +348,15 @@ struct DialogState {
 }
 
 impl DialogState {
+    /// コントロール `id` を強調するなら、渡された配色の強調色を返す。
+    ///
+    /// 配色を**引数で受け取る**のが要点。`dialog_theme::palette_for` をここで呼び直すと、
+    /// 素の STATIC には作成時のモードが焼き付いていないため現在のシステム設定へ落ち、
+    /// 開いたままテーマを切り替えたときに強調文字だけが別配色へ移る（PR#1149 レビュー指摘）。
+    fn emphasis_color(&self, id: i32, palette: &dialog_theme::DialogPalette) -> Option<COLORREF> {
+        self.emphasis_ids.contains(&id).then_some(palette.emphasis)
+    }
+
     /// 強調するラベル ID を競合情報から決める。
     fn emphasis_ids(conflict: &ConflictInfo) -> Vec<i32> {
         let mut ids = Vec::new();
@@ -562,11 +571,8 @@ impl DialogHandler for DialogState {
         }
     }
 
-    fn ctl_text_color(&self, ctl: HWND) -> Option<COLORREF> {
-        let id = unsafe { GetDlgCtrlID(ctl) };
-        self.emphasis_ids
-            .contains(&id)
-            .then(|| dialog_theme::palette_for(ctl).emphasis)
+    fn ctl_text_color(&self, ctl: HWND, palette: &dialog_theme::DialogPalette) -> Option<COLORREF> {
+        self.emphasis_color(unsafe { GetDlgCtrlID(ctl) }, palette)
     }
 
     fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
@@ -946,6 +952,53 @@ mod tests {
     #[test]
     fn emphasis_is_empty_without_comparable_metadata() {
         assert!(DialogState::emphasis_ids(&ConflictInfo::named("a.txt")).is_empty());
+    }
+
+    /// `emphasis_color` を試すためだけの最小の状態（窓は作らない）。
+    fn state_for(conflict: &ConflictInfo) -> DialogState {
+        DialogState {
+            result: OverwriteChoice::Cancel,
+            emphasis_ids: DialogState::emphasis_ids(conflict),
+            conflict: conflict.clone(),
+            h_font: HFONT(std::ptr::null_mut()),
+            owned_font: None,
+            show_checkbox: false,
+            icon_size: 0,
+            icons: Vec::new(),
+            dpi: 96,
+        }
+    }
+
+    #[test]
+    fn the_emphasis_color_comes_from_the_palette_it_is_given() {
+        // 渡された配色をそのまま使うこと。ここで `palette_for` を呼び直す実装に戻すと、
+        // 素の STATIC にはモードが焼き付いていないため現在のシステム設定へ落ち、開いたまま
+        // テーマを切り替えたときに強調文字だけが別配色へ移る（PR#1149 レビュー指摘）。
+        let info = ConflictInfo::new(
+            "a.txt",
+            side(Some(20), Some(100)),
+            side(Some(10), Some(200)),
+        );
+        let state = state_for(&info);
+
+        // 明暗どちらの配色を渡しても、その配色の強調色が返ること。
+        for is_dark in [true, false] {
+            let palette = dialog_theme::palette_of(is_dark);
+            assert_eq!(
+                state.emphasis_color(ID_SRC.size, &palette),
+                Some(palette.emphasis),
+                "is_dark={is_dark}: 大きい側は強調する"
+            );
+            assert_eq!(
+                state.emphasis_color(ID_DEST.modified, &palette),
+                Some(palette.emphasis),
+                "is_dark={is_dark}: 新しい側は強調する"
+            );
+            // 負けた行と、そもそも強調対象でない行（見出し・アイコン）は既定色のまま。
+            assert_eq!(state.emphasis_color(ID_DEST.size, &palette), None);
+            assert_eq!(state.emphasis_color(ID_SRC.modified, &palette), None);
+            assert_eq!(state.emphasis_color(ID_HEADING, &palette), None);
+        }
     }
 
     #[test]

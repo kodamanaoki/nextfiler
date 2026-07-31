@@ -325,7 +325,10 @@ fn resolve_current() -> bool {
 }
 
 /// 指定モードの配色。
-fn palette_of(is_dark: bool) -> DialogPalette {
+///
+/// 通常の描画は窓に凍結されたモードを読む [`palette_for`] を使う。明暗を名指しで欲しいのは
+/// 明暗を跨いで振る舞いを固定したいときだけ（テストなど）。
+pub(crate) fn palette_of(is_dark: bool) -> DialogPalette {
     with_cache_mut(|c| c.surface(is_dark).palette)
 }
 

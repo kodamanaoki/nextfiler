@@ -46,7 +46,18 @@ pub trait DialogHandler: Sized {
     ///
     /// `None`（既定）なら共通のテーマ配色で描く。地の色は変えられない——強調は文字色だけの
     /// 話で、面を塗り分け始めるとダークとハイコントラストの両方で組み直しが要るため。
-    fn ctl_text_color(&self, _ctl: HWND) -> Option<windows::Win32::Foundation::COLORREF> {
+    ///
+    /// **配色は引数で受け取る**（実装側で `palette_for` を呼び直さないこと）。渡されるのは
+    /// `WM_CTLCOLORSTATIC` を受けた側（ダイアログ本体かコンテナ）の配色で、そこにだけ作成時の
+    /// モードが焼き付けられている。素の STATIC にはモードが焼き付いていないため、`ctl` から
+    /// 解決すると現在のシステム設定を読み直してしまい、開いたままテーマやハイコントラストを
+    /// 切り替えたときに、地と通常文字は作成時のまま強調文字だけが新しい配色へ移って読めない
+    /// 組み合わせになる（PR#1149 レビュー指摘）。引数で渡すことでその取り違えを起こせなくする。
+    fn ctl_text_color(
+        &self,
+        _ctl: HWND,
+        _palette: &dialog_theme::DialogPalette,
+    ) -> Option<windows::Win32::Foundation::COLORREF> {
         None
     }
 
@@ -63,6 +74,10 @@ pub trait DialogHandler: Sized {
 ///
 /// 地は共通経路と同じものを返す（ダークはテーマのブラシ、ライトは `COLOR_WINDOW`）ので、
 /// ハンドラ側は文字色だけを決めればよい。指定が無ければ `None` を返して共通経路へ落とす。
+///
+/// 配色は**ここで 1 度だけ解決してハンドラへ渡す**。解決に使えるのはメッセージを受けた
+/// `window`（作成時のモードが焼き付けられている側）だけで、子コントロールの HWND から
+/// 解決すると凍結を無視して現在のシステム設定を読んでしまうため（PR#1149 レビュー指摘）。
 fn handler_text_color<T: DialogHandler>(
     window: HWND,
     wparam: WPARAM,
@@ -78,11 +93,11 @@ fn handler_text_color<T: DialogHandler>(
     if state_ptr.is_null() {
         return None;
     }
+    let palette = dialog_theme::palette_for(window);
     let state = unsafe { (*state_ptr).try_borrow() }.ok()?;
-    let color = state.ctl_text_color(HWND(lparam.0 as *mut _))?;
+    let color = state.ctl_text_color(HWND(lparam.0 as *mut _), &palette)?;
     drop(state);
 
-    let palette = dialog_theme::palette_for(window);
     let hdc = HDC(wparam.0 as *mut _);
     unsafe {
         let _ = SetBkMode(hdc, TRANSPARENT);
