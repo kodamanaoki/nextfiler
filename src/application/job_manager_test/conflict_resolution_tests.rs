@@ -1,4 +1,4 @@
-use super::super::{JobManager, cross_fs_copy_items};
+use super::super::{JobManager, cross_fs_copy_items, file_op};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem};
 use crate::domain::job_ui::ConflictResolver;
@@ -8,8 +8,6 @@ use crate::tests::mocks::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
 
 /// テスト用: `cross_fs_copy_items` を固定の上書き選択で呼ぶ。outcomes は破棄して Result を返す。
 fn run_cross_fs_copy(
@@ -393,7 +391,7 @@ fn test_cross_fs_move_copy_ok_delete_fails() {
         None,
     );
 
-    thread::sleep(Duration::from_millis(200));
+    notifier.wait_for_completion(file_op::MOVE_ITEMS);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
@@ -428,7 +426,7 @@ fn test_request_copy_readonly_dest() {
         None,
     );
 
-    thread::sleep(Duration::from_millis(200));
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
@@ -463,7 +461,7 @@ fn test_request_move_readonly_dest() {
         None,
     );
 
-    thread::sleep(Duration::from_millis(200));
+    notifier.wait_for_completion(file_op::MOVE_ITEMS);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);

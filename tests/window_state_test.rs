@@ -13,7 +13,6 @@ use nextfiler::tests::mocks::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM};
 
 use std::sync::Once;
@@ -26,7 +25,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
 }
 
 /// ジョブの完了通知先も返す `setup_window_state`。JobManager の非同期実行の完了を
-/// 待ち合わせるテスト（`wait_for_job_completion`）はこちらを使う。
+/// 待ち合わせるテスト（`CapturingFileOperationNotifier::wait_for_completion`）はこちらを使う。
 fn setup_window_state_with_notifier() -> (
     WindowState,
     Arc<MockFileSystem>,
@@ -80,39 +79,6 @@ fn setup_window_state_with_notifier() -> (
     state.services.job_manager = Some(job_manager);
 
     (state, fs, dialog_service, notifier)
-}
-
-/// JobManager に投入した `op_type` のジョブが完了するまで待つ。
-///
-/// `JobManager::run_job` はジョブ本体（＝`MockFileSystem` への呼び出し）を実行した**後**に
-/// `notify_complete` するため、完了通知が届いた時点で `MockFileSystem::get_calls()` への
-/// 記録は済んでいる。固定 sleep で待つと、他のビルドで混んだマシンでは待ち足りずに
-/// フレーキーになるため、条件が満たされるまでポーリングする（#1076）。
-///
-/// 完了通知はレーンを問わず全ジョブが同じ `FileOperationNotifier` に流すので、
-/// 通知の件数ではなく `op_type` で目的のジョブを特定する（別種のジョブの完了で
-/// 待ちを抜けると、固定 sleep と同じフレーキーに戻る）。
-fn wait_for_job_completion(notifier: &CapturingFileOperationNotifier, op_type: usize) {
-    const TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL_INTERVAL: Duration = Duration::from_millis(2);
-
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let done = notifier
-            .completions
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(completed_op, _)| *completed_op == op_type);
-        if done {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "op_type={op_type} のジョブ完了通知が {TIMEOUT:?} 以内に届かなかった"
-        );
-        std::thread::sleep(POLL_INTERVAL);
-    }
 }
 
 #[test]
@@ -193,7 +159,7 @@ fn test_handle_delete_paths_triggers_service() {
     assert_eq!(state.ui.processing_tasks_count, 1);
 
     // JobManager の非同期実行の完了を待つ
-    wait_for_job_completion(&notifier, file_op::DELETE_ITEMS);
+    notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
     // MockFileSystem に削除リクエストが記録されていることを確認
     let calls = fs.get_calls();
@@ -229,7 +195,7 @@ fn test_handle_delete_paths_permanent_uses_permanent_delete() {
     );
 
     // JobManager の非同期実行の完了を待つ（恒久削除も op_type は DELETE_ITEMS）
-    wait_for_job_completion(&notifier, file_op::DELETE_ITEMS);
+    notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
     let calls = fs.get_calls();
     assert!(
@@ -276,7 +242,7 @@ fn test_permanent_delete_falls_back_on_unsupported_fs() {
     // これらの FS ではごみ箱内パスを捕捉できず `trash_paths` 空＝Undo 不可になる）。
     assert_eq!(state.ui.undo.pending.len(), 1);
 
-    wait_for_job_completion(&notifier, file_op::DELETE_ITEMS);
+    notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
     let calls = fs.get_calls();
     assert!(
