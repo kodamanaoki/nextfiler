@@ -72,6 +72,13 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_VIEW_QUICK_LOOK {
+            // Quick Look ポップアップの表示をトグルする（#40）。ウィンドウ自身の `×`・`Esc`・`F3`
+            // からもこの経路を通る（後始末をコントローラ 1 か所に集約するため）。
+            crate::presentation::windows::window_state::QuickLookController::toggle(state, window);
+            return Some(LRESULT(0));
+        }
+
         // 詳細表示の可視カラム（#836）: 列ヘッダー右クリックメニューの各列項目。表示/非表示を
         // トグルしてフォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
         // Name 列は必須のため無効項目（コマンドを発火しない）で扱う。

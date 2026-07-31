@@ -697,6 +697,17 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
     },
     Command {
+        id: menu::IDM_VIEW_QUICK_LOOK,
+        name_key: "cmd-view-quick-look",
+        menu_key: Some("menu-view-quick-look"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["quicklook", "quick look", "popup", "view", "f3"],
+        in_palette: true,
+        // 表示のトグル（#40）。対象が無ければフォルダー情報を出すので、選択の有無に依らず有効。
+        enabled: always,
+    },
+    Command {
         id: menu::IDM_VIEW_APPLY_VIEWPROPS,
         // メニュー専用（`cmd-*` キーを持たない）。`name_key` はここでは参照されない。
         name_key: "menu-view-apply-viewprops",

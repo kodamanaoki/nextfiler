@@ -70,6 +70,7 @@ menu-view-tree = フォルダツリー(&T)
 menu-view-grid = グリッド表示(&G)
 menu-view-show-hidden = 隠しファイルを表示(&H)
 menu-view-preview = プレビュー(&P)
+menu-view-quick-look = クイックルック(&Q)
 menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
 menu-find-empty-folders = 空フォルダーを検索(&E)
@@ -133,6 +134,7 @@ cmd-view-tree = ツリー表示の切替
 cmd-view-grid = グリッド/詳細表示の切替
 cmd-view-show-hidden = 隠しファイルの表示切替
 cmd-view-preview = プレビューの表示切替
+cmd-view-quick-look = クイックルックの表示切替
 # ビュー内プレースホルダー（#897）
 placeholder-loading = 読み込み中…
 placeholder-empty-folder = このフォルダーは空です
@@ -157,6 +159,8 @@ preview-attr-system = システム
 preview-attr-none = —
 preview-multi = {$count} 個を選択 · 合計 {$size}
 preview-folder-items = {$count} 項目
+# クイックルック（#40）が開いている間、プレビューペイン側に出す断り
+preview-quick-look-active = クイックルックに表示中
 cmd-search = 検索
 cmd-settings-open = 設定
 cmd-smb-connect = SMB 接続

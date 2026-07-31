@@ -87,6 +87,10 @@ define_menu_ids! {
     IDM_VIEW_APPLY_VIEWPROPS = 141;
     /// プレビューペインの表示切替（#795）。右ドッキングのプレビュー領域を ON/OFF する。
     IDM_VIEW_PREVIEW = 142;
+    /// Quick Look ポップアップの表示切替（#40、`F3`）。プレビュー内容を独立したポップアップ
+    /// ウィンドウで大きく表示する。`IDM_VIEW_PREVIEW`（右ペイン）とは表示先が違うだけで
+    /// 生成経路は共通。
+    IDM_VIEW_QUICK_LOOK = 208;
     /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
     /// メニューバーには載せない（Backspace と重複するため）。
     IDM_NAV_UP = 134;
@@ -383,6 +387,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_GRID),
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
             MenuNode::Item(IDM_VIEW_PREVIEW),
+            MenuNode::Item(IDM_VIEW_QUICK_LOOK),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_APPLY_VIEWPROPS),
         ],

@@ -9,6 +9,7 @@ pub mod menu_builder;
 pub mod omnibar;
 pub mod pane;
 pub mod preview_host;
+pub mod quick_look_window;
 pub mod specs;
 pub mod status_bar;
 pub mod tab_control;
