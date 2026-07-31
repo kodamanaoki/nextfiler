@@ -55,9 +55,18 @@ impl JumpListPublisher for NoopJumpListPublisher {
 /// そのカテゴリごと表示されなくなる**。除外は毎回の公開前に行う必要がある（消された項目は
 /// こちらの履歴・ピン一覧には残り続けるため）。
 ///
-/// 照合は起動引数の文字列で行う。シェルが返すのはこちらが登録した `IShellLink` そのものなので
-/// 通常は完全一致するが、ローカルパスは大小を区別しないファイルシステム由来なので ASCII の
-/// 大小差は吸収する。項目が無くなったカテゴリは見出しだけが残らないよう捨てる。
+/// 照合は起動引数の**完全一致**で行う。シェルが返すのはこちらが登録した `IShellLink` その物で、
+/// 引数は同じ場所からは常に同じ文字列が組み立てられる（ローカルパスは列挙時に実表記へ正規化
+/// 済み、クラウドは正規 URL）ため、これで取りこぼさない。
+///
+/// **大小を無視してはいけない。** Google Drive / Box の不透明 ID は大小を区別するので、
+/// `gdrive://AbC` と `gdrive://abc` は別の場所になる。片方を消しただけでもう片方まで
+/// 落としてしまう。
+///
+/// 逆に、万一こちらの表記が揺れて消された項目と一致しなかった場合でも、シェル側もその項目を
+/// 「別の宛先」と見るので `AppendCategory` は失敗しない（再び現れるだけ）。
+///
+/// 項目が無くなったカテゴリは見出しだけが残らないよう捨てる。
 pub fn retain_not_removed(
     categories: Vec<JumpListCategory>,
     removed_arguments: &[String],
@@ -65,11 +74,9 @@ pub fn retain_not_removed(
     categories
         .into_iter()
         .filter_map(|mut category| {
-            category.items.retain(|item| {
-                !removed_arguments
-                    .iter()
-                    .any(|removed| removed.eq_ignore_ascii_case(&item.argument))
-            });
+            category
+                .items
+                .retain(|item| !removed_arguments.contains(&item.argument));
             (!category.items.is_empty()).then_some(category)
         })
         .collect()
@@ -106,12 +113,13 @@ mod tests {
         );
     }
 
-    /// ローカルパスの大小差は同一視する（`C:\A` と `c:\a` は同じ場所）。
+    /// **大小違いは別の場所として残す。** Google Drive / Box の不透明 ID は大小を区別するので、
+    /// 大小を無視すると片方を消しただけで別の場所まで落ちる。
     #[test]
-    fn matches_removed_items_case_insensitively() {
-        let categories = vec![category("最近", &[r"C:\Users\Foo"])];
-        let filtered = retain_not_removed(categories, &[r"c:\users\foo".to_string()]);
-        assert!(filtered.is_empty());
+    fn treats_case_differences_as_distinct_destinations() {
+        let categories = vec![category("ピン留め", &["gdrive://AbC", "gdrive://abc"])];
+        let filtered = retain_not_removed(categories, &["gdrive://AbC".to_string()]);
+        assert_eq!(filtered, vec![category("ピン留め", &["gdrive://abc"])]);
     }
 
     /// 全項目が消えたカテゴリは見出しごと落とす（空の見出しだけが残ると不格好で、

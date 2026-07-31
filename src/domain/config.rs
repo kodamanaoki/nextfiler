@@ -898,10 +898,12 @@ label = "旧ラベル"
     fn test_jump_list_recent_enabled_defaults_to_true() {
         assert!(AppConfig::default().jump_list_recent_enabled());
 
-        let mut config = AppConfig::default();
-        config.jump_list = Some(JumpListConfig {
-            recent_enabled: Some(false),
-        });
+        let config = AppConfig {
+            jump_list: Some(JumpListConfig {
+                recent_enabled: Some(false),
+            }),
+            ..Default::default()
+        };
         assert!(!config.jump_list_recent_enabled());
         // TOML 往復で設定が保たれる。
         assert!(!roundtrip(config).jump_list_recent_enabled());

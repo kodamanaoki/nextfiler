@@ -144,4 +144,3 @@ fn show_pin_toast(state: &mut WindowState, added: bool) {
         toast.show(ToastOptions::success(key));
     }
 }
-

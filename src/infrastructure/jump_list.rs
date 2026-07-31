@@ -56,10 +56,15 @@ pub struct NativeJumpListPublisher {
 impl NativeJumpListPublisher {
     pub fn new() -> Self {
         let (sender, receiver) = unbounded();
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("jump-list".to_string())
             .spawn(move || run_worker(receiver))
-            .expect("failed to spawn jump list worker thread");
+        {
+            // ジャンプリストは無くても困らない補助機能なので、スレッドを立てられなくても
+            // 起動そのものは続ける（`expect` で落とすと、飾りのためにファイラーが使えなくなる）。
+            // `receiver` はここで drop 済みなので、以後の `publish` は送信に失敗して無視される。
+            log::warn!("failed to spawn the jump list worker thread; jump list disabled: {error}");
+        }
         Self { sender }
     }
 }
@@ -248,6 +253,9 @@ fn truncate_description(description: &str) -> String {
 /// 直前の `\` を 2 倍にする**。`CommandLineToArgvW`（`std::env::args_os` の解釈規則）は
 /// `\"` を「引用符そのもの」と読むため、`"C:\"` は引数 `C:"` になり、ドライブルートを開けない。
 /// 2n 個の `\` は n 個の `\` に畳まれ、続く `"` は区切りとして働く。
+///
+/// 引数の途中に現れる `"` は扱わない。Windows のファイル名は `"` を禁止しており、クラウド等の
+/// 名前は正規 URL 側でパーセントエンコードされる（`%22`）ため、ここへは到達しない。
 fn quote_argument(argument: &str) -> String {
     let trailing_backslashes = argument.len() - argument.trim_end_matches('\\').len();
     let mut quoted = String::with_capacity(argument.len() + trailing_backslashes + 2);
@@ -265,10 +273,7 @@ fn quote_argument(argument: &str) -> String {
 /// シェルが返して来るのは登録時の文字列そのものなので、消された項目の照合は元のパスへ
 /// 戻してから行う（クォート済みのまま比べると、登録側の表記を変えた瞬間に一致しなくなる）。
 fn unquote_argument(argument: &str) -> String {
-    let Some(inner) = argument
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-    else {
+    let Some(inner) = argument.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return argument.to_string();
     };
     let trailing = inner.len() - inner.trim_end_matches('\\').len();
