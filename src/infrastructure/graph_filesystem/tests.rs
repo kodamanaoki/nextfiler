@@ -175,6 +175,10 @@ fn open_write_uses_upload_session_when_size_is_unknown() {
 }
 
 /// ドライブルート自身にはコンテンツを書けない。HTTP を投げる前にエラーにする。
+///
+/// `size_hint` を `None`（＝アップロードセッション分岐）にするのが要点。一括 PUT 分岐は
+/// そもそも open 時に HTTP を投げないため、`Some(1)` で書くと 0 回アサートがガード無しでも
+/// 通ってしまい、「投げる前に止めた」ことを何も検証しない。
 #[test]
 fn open_write_rejects_drive_root_before_any_request() {
     let mut server = Server::new();
@@ -182,7 +186,7 @@ fn open_write_rejects_drive_root_before_any_request() {
     let no_put = server.mock("PUT", Matcher::Any).expect(0).create();
 
     let fs = test_fs(&server.url());
-    let result = fs.open_write(Path::new(""), Some(1), None, None);
+    let result = fs.open_write(Path::new(""), None, None, None);
 
     assert!(
         result.is_err(),
