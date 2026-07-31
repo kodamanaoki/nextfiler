@@ -823,6 +823,9 @@ impl DirectoryListingController {
 
         // 後続バッチで追記された行が並び始める表示位置（#1121）。初回バッチは `None`。
         let mut appended_from: Option<usize> = None;
+        // 初回バッチで確定した「状態」列の可視状態（#1105）。`lv` の借用を手放した後に
+        // `roles_updater` のゲートへ反映するため、ここで控える。後続バッチは `None`（不変）。
+        let mut want_sync_status: Option<bool> = None;
 
         if is_first {
             // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する
@@ -857,6 +860,16 @@ impl DirectoryListingController {
             // 反映）。これで設定の異なるフォルダーへ移っても、列挙完了を待たず正しい列構成で描画が始まる。
             if let Some(columns) = target_columns {
                 lv.set_visible_columns(Some(columns));
+            }
+            // #1105: 確定した表示モードと可視カラムから「状態」列の解決ゲートを決める。正規化後の
+            // 実効集合をビューから読む（保存値は Name 必須化・既定フォールバック前）。
+            if let Some(mode) = target_mode {
+                want_sync_status = Some(
+                    crate::presentation::windows::window_state::roles_controller::sync_status_wanted(
+                        mode,
+                        &lv.visible_columns(),
+                    ),
+                );
             }
             // #834: 保存済み列幅を初回バッチで適用する（可視カラム確定後・set_view_mode 後・List のみ
             // 効果）。None は空マップ扱いで全列ハードコード既定へ戻す。
@@ -913,6 +926,17 @@ impl DirectoryListingController {
                 .ui
                 .roles_updater
                 .set_thumbnails_enabled(view_id, want_thumbnails);
+        }
+        // #1105: 同様に「状態」列の解決ゲートも初回バッチで更新する。これを欠くと、旧フォルダーの
+        // gate が列挙完了（`apply_items_to_pane`→seed）まで残り、「状態」列を出していないフォルダー
+        // でも可視アイテムごとにシェルのプロパティストアを開き続ける（逆向きなら、列を出している
+        // フォルダーで列挙完了まで空セルのままになる）。
+        if let Some(want) = want_sync_status {
+            let view_id = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id;
+            state
+                .ui
+                .roles_updater
+                .set_sync_status_enabled(view_id, want);
         }
 
         // #1121: ロール解決層を今表示しているモデルへ揃える。初回バッチはモデルを新フォルダーへ
@@ -1037,7 +1061,7 @@ mod tests {
         FixedConfigStore, ViewportHandle, attach_mock_list_view, attach_mock_list_view_observed,
         attach_mock_list_view_with_viewport, attach_mock_list_view_with_viewport_and_stable_base,
         create_test_state, enable_role_resolve_jobs, icon_role_submitted, mk_item, nav_commit,
-        seed_list_with_viewport,
+        seed_list_with_viewport, sync_status_role_submitted,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1317,6 +1341,85 @@ mod tests {
         assert_eq!(
             DirectoryListingController::resolve_saved_view_mode(&state, &search),
             None
+        );
+    }
+
+    /// 保存済み可視カラムに「状態」列を持つフォルダーへ移ると、**ストリーミング初回バッチの
+    /// 時点で**同期状態の解決ゲートが立つ（#1105）。
+    ///
+    /// 列挙完了（`apply_items_to_pane`→`seed_roles_updater_for_pane`）まで待つと、その間ずっと
+    /// 空セルのままになる。サムネイルゲート（#535）を初回バッチで更新しているのと同じ理由。
+    #[test]
+    fn handle_list_dir_partial_enables_sync_status_gate_for_a_folder_with_the_status_column() {
+        let mut state = create_test_state();
+        let target = VirtualPath::from_physical(PathBuf::from("C:\\target"));
+        let mut config = crate::domain::config::AppConfig::default();
+        config.set_folder_visible_columns(
+            target.to_canonical_url(),
+            vec!["name".into(), "status".into()],
+        );
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+        attach_mock_list_view_with_viewport(&mut state, 5);
+        enable_role_resolve_jobs(&mut state);
+        let fs = state.services.file_system.clone();
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                nav: Some(nav_commit("C:\\target", fs, NavKind::Push)),
+            },
+        );
+
+        assert!(
+            sync_status_role_submitted(&state, 0),
+            "初回バッチの時点で「状態」列の解決が投入されること"
+        );
+    }
+
+    /// 逆向き: 「状態」列を持たないフォルダーへ移ると、初回バッチの時点でゲートが下りる（#1105）。
+    /// 旧フォルダーのゲートが残ると、列が無いのに可視アイテムごとのシェル I/O が走り続ける。
+    #[test]
+    fn handle_list_dir_partial_disables_sync_status_gate_for_a_folder_without_the_status_column() {
+        let mut state = create_test_state();
+        attach_mock_list_view_with_viewport(&mut state, 5);
+        enable_role_resolve_jobs(&mut state);
+        let fs = state.services.file_system.clone();
+        // 遷移元フォルダーでゲートが立っていた状態を作る。
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        state
+            .ui
+            .roles_updater
+            .set_sync_status_enabled(view_id, true);
+
+        // 保存設定なし＝既定表示（「状態」列は含まない）のフォルダーへ移る。
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                nav: Some(nav_commit("C:\\plain", fs, NavKind::Push)),
+            },
+        );
+
+        assert!(
+            icon_role_submitted(&state, 0),
+            "アイコン解決は従来どおり投入される（ゲート判定の前提確認）"
+        );
+        assert!(
+            !sync_status_role_submitted(&state, 0),
+            "列が無いフォルダーでは初回バッチの時点で投入しない"
         );
     }
 

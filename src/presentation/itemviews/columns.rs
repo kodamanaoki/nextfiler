@@ -124,7 +124,10 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
     ColumnDef {
         id: STATUS,
         label_key: "label-col-status",
-        default_width: 176,
+        // 最長ラベルが既定幅で切れないようにする。ja「このデバイスで常に使用可能」は全角 13 文字
+        // （実測 96dpi 換算で約 165px）、en "Always available on this device" は 31 文字で約 195px。
+        // セルは左右 `CELL_PADDING`（各 4px）を引くため、これらに余裕を持たせた幅を既定にする。
+        default_width: 224,
         right_aligned: false,
         // ソート対象外。値が非同期解決で後から届くため、クリック時点では未解決の行が混ざる。
         sort_role: None,
