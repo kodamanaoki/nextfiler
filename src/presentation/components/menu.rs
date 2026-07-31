@@ -84,7 +84,7 @@ define_menu_ids! {
     IDM_VIEW_COL_MODIFIED = 140;
     /// クラウド同期状態の「状態」列（#1105）。既定非表示で、ここから出し入れする。
     /// 隣接する 141 以降は使用済みのため、採番規約どおり最大値 + 1 を採る。
-    IDM_VIEW_COL_STATUS = 208;
+    IDM_VIEW_COL_STATUS = 209;
     /// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
     /// Dolphin ApplyViewPropsJob 相当）。「表示」メニューとファイル一覧の右クリックから呼ぶ。
     IDM_VIEW_APPLY_VIEWPROPS = 141;
