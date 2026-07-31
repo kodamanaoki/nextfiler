@@ -255,12 +255,13 @@ POST /files/move_v2   { "from_path": "...", "to_path": "...", "autorename": fals
 > [!IMPORTANT]
 > `from_path` / `to_path` は**デコード済みの API パス**で送る。FS 境界のパス（`§2.1`）は各
 > セグメントが `path_display_to_url()` でパーセントエンコードされているため、`to_path` の末尾に
-> `VirtualPath::file_name()` 相当の値をそのまま繋いではならない（宛先に `My%20File.txt` という
+> `std::path::Path::file_name()` の結果をそのまま繋いではならない（宛先に `My%20File.txt` という
 > 名前のファイルが作られる＝#1161）。末尾の名前は `url_to_api_path()` を通した `from_path` から
 > 取る。ただし呼び出し元が渡す別名（複製名・「両方残す」の名前）は**既に実名**なので、
 > デコードを挟まず素通しする。
-
-
+>
+> 紛らわしいが `VirtualPath::file_name()`（`§2.3`）はデコード済みの名前を返す。デコードされないのは
+> provider が受け取る `&Path`（FS 境界のパスをそのまま載せたもの）の `file_name()` のほう。
 
 > [!NOTE]
 > Graph API のような非同期コピージョブのポーリングは存在しない。1 リクエストの完了 = その操作の完了。
