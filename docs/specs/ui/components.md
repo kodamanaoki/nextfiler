@@ -28,7 +28,7 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | Tooltip | `components/tooltip.rs` | [toolbar.md](toolbar.md) | システム `TOOLTIPS_CLASS` | なし |
 | DateTimeField（#996） | `components/date_time_field.rs` | [dialogs/properties.md](dialogs/properties.md) | 自前 `NextfilerDateTimeField` | `DateTimeFieldOperation` |
 
-- ウィンドウクラス名は `RegisterClassExW` へ渡している実文字列です。`Nextfiler*` と `NextFiler*` の綴りが混在しているため、参照するときは実体に合わせてください。
+- ウィンドウクラス名はクラス登録時に渡している実文字列です。`Nextfiler*` と `NextFiler*` の綴りが混在しているため、参照するときは実体に合わせてください。
 - **トレイトを実装していても差し替えられるとは限りません。** `Box<dyn ...>` として保持しているのは ListView / TreeView / TabControl / AddressBar / Toolbar の 5 つだけです。BreadcrumbBar・StatusBar・DateTimeField は保持側が具象型なので、トレイトはインターフェースの宣言にとどまり、テスト用モックへ差し替える余地はありません（DriveBar は `ToolbarOperation::get_drive_bar` が `&dyn DriveBarOperation` として公開するため、Toolbar ごと差し替えれば届きます）。
 
 ---
@@ -51,8 +51,9 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         │   │   └─ tooltip: Tooltip
         │   ├─ status_bar: StatusBar
         │   ├─ cloud_status_icons: CloudStatusIcons（status_bar のオーナードロー区画へ描画）
-        │   ├─ preview_host: PreviewHost（#795。プレビュー ON で遅延生成）
+        │   ├─ preview_host: PreviewHost（#795。プレビューペイン ON で遅延生成）
         │   └─ quick_look: QuickLookWindow（#40。F3 で開いている間だけ Some）
+        │       └─ PreviewHost（クライアント全域。開いている間は描画先がこちらへ移る）
         ├─ pane_manager: PaneManager
         │   └─ panes: Vec<Pane>（単一ペインなら 1 個、2 ペイン表示で 2 個）
         │       ├─ tab_control: Box<dyn TabControlOperation> → TabControl
@@ -65,7 +66,8 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         └─ panels: Vec<Box<dyn Panel>>（#483。AddressBarPanel / TreeViewPanel）
 ```
 
-- **Win32 の親子は上図と一致しません。** `DriveBar` と `Tooltip` は Rust では `Toolbar` が所有しますが、ウィンドウとしてはコマンドバーの子ではなくメインウィンドウの子です（`Toolbar::new` が受け取った `parent` へ直接作るため、帯とは兄弟）。`PreviewHost` もメインウィンドウの子（`WS_CHILD`）で、ペインの子ではありません。トースト・Quick Look・InfoTip はいずれもトップレベルの `WS_POPUP` で、メインウィンドウはオーナーです。
+- **Win32 の親子は上図と一致しません。** `DriveBar` と `Tooltip` は Rust では `Toolbar` が所有しますが、ウィンドウとしてはコマンドバーの子ではなくメインウィンドウの子です（`Toolbar::new` が受け取った `parent` へ直接作るため、帯とは兄弟）。プレビューペインの `PreviewHost` もメインウィンドウの子（`WS_CHILD`）で、ペインの子ではありません。トースト・Quick Look・InfoTip はいずれもトップレベルの `WS_POPUP` で、メインウィンドウは親ではなくオーナーです。
+- **`PreviewHost` は最大 2 個**あります。プレビューペイン用（`UIComponents::preview_host`）と、Quick Look ウィンドウが自分のクライアント全域に敷く 1 個です。どちらへ描くかは `PreviewController::target_host` が選び、Quick Look が開いている間はそちらが勝ちます。
 - `Panel`（#483）はコンポーネントを所有しません。アクティブ URL を保持し、変化したときに `PanelContext` 経由でアドレスバー／ツリーを更新させる薄いアダプターです。
 - `ItemListView` はリストとツリーで**同じウィンドウクラスの同じ実装**で、モードだけが異なります。リストはタブごとに 1 個、ツリーはウィンドウ全体で 1 個です。`InfoTip` を持つ内部状態も両モード共通ですが、チップを出すのはリストだけなので、ツリー側ではポップアップが 1 つも作られません。
 
@@ -199,8 +201,8 @@ DPI 変更はメインウィンドウの `WM_DPICHANGED` で検出し、次の�
 | `src/presentation/components/specs.rs` | コンポーネントトレイト定義 |
 | `src/presentation/constants.rs` | レイアウト定数（96dpi 基準値）とヘッダー帯の高さ計算 |
 | `src/presentation/theme.rs` / `src/presentation/theme/` | テーマ・カラートークン・タイポグラフィ・DPI |
-| `src/presentation/glyph_icon.rs` | 自前描画バーのグリフアイコン |
-| `src/presentation/text_draw.rs` | 絵文字混在テキストの描画 |
+| `src/presentation/glyph_icon.rs` | Segoe Fluent Icons のグリフを `HICON` へ描くヘルパー（自前描画バーのアイコン） |
+| `src/presentation/text_draw.rs` | `DrawTextW` の共通ラッパー（空文字列でのアクセス違反を断つ, #1073） |
 | `src/presentation/icon_helper.rs` | シェルアイコン取得ユーティリティ |
 | `src/presentation/dark_mode.rs` | ダークモード API ラッパー |
 | `src/presentation/panels.rs` | `Panel` トレイトと `PanelHost`（#483） |
