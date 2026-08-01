@@ -979,10 +979,7 @@ impl FileOperationController {
     /// 正規形）を `from_string` で復元する——疑似ルート一覧（`cloud://` / `sharepoint-site://`
     /// 等）の項目はルートそのものだが、`from_string` は親チェーンを持たないので
     /// [`VirtualPath::is_root_location`] 側が ID ベースをルート ID 一致で判定している。
-    fn selected_source_vpaths(
-        state: &WindowState,
-    ) -> Vec<crate::domain::virtual_path::VirtualPath> {
-        use crate::domain::virtual_path::VirtualPath;
+    fn selected_source_vpaths(state: &WindowState) -> Vec<VirtualPath> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => TreeController::get_tree_selected_vpath(state)
                 .into_iter()
