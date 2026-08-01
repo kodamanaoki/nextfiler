@@ -288,6 +288,107 @@ fn test_cross_fs_copy_conflict_passes_both_sides_to_the_dialog() {
     assert_eq!(seen[0].dest.size, Some(2), "コピー先のサイズが渡ること");
 }
 
+/// 大小を畳んで衝突を検出する宛先 FS（Windows ローカル FS / OneDrive / Dropbox の挙動）。
+///
+/// 問い合わせに来たパスを実在する項目の**実表記**へ寄せてから委譲する。`exists` は大小違いでも
+/// 真を返し、`get_item` は実表記の名前を返す —— Windows の `FindFirstFileW` が `cFileName` に
+/// 格納名を返すのと同じ。`MockFileSystem` は問い合わせたパスから名前を導いてしまうので、この
+/// 寄せを挟まないと「畳んで検出した競合」を再現できない。
+struct CaseFoldingDestFs {
+    inner: Arc<MockFileSystem>,
+    /// 宛先に実在する項目の実パス。
+    real: PathBuf,
+}
+
+impl CaseFoldingDestFs {
+    fn canonical(&self, p: &std::path::Path) -> PathBuf {
+        if p.to_string_lossy()
+            .eq_ignore_ascii_case(&self.real.to_string_lossy())
+        {
+            self.real.clone()
+        } else {
+            p.to_path_buf()
+        }
+    }
+}
+
+impl FileSystem for CaseFoldingDestFs {
+    fn list_directory(
+        &self,
+        p: &std::path::Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner.list_directory(&self.canonical(p), sink, cancel)
+    }
+    fn exists(&self, p: &std::path::Path) -> bool {
+        self.inner.exists(&self.canonical(p))
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.inner.list_drives()
+    }
+    fn get_item(&self, p: &std::path::Path) -> Result<FileItem, AppError> {
+        self.inner.get_item(&self.canonical(p))
+    }
+    fn open_read(&self, p: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.inner.open_read(&self.canonical(p))
+    }
+    fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
+        Some(self.inner.as_ref())
+    }
+}
+
+#[test]
+fn test_cross_fs_copy_folded_conflict_passes_the_real_dest_name() {
+    // 畳んで検出した競合では、ダイアログへ**宛先の実名**まで渡ること（#1186）。
+    // `Report.txt` を書こうとして `report.txt` に当たる場面で、消えるのは後者。ここが
+    // コピー元の表記のままだと、ユーザーは宛先に存在しない名前を見せられて上書きを承認する。
+    //
+    // ダイアログ側の単体テストは「`dest_name` が入っていれば出す」ことしか守らない。実名を
+    // **積む側**（`conflict_info`）が抜けても気付けるよう、コピー経路を通して観測する。
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\src\\Report.txt");
+    src.set_read_data(file_path.clone(), b"12345".to_vec()); // 5 バイト
+
+    let real_dest = PathBuf::from("C:\\dest\\report.txt");
+    let dest_inner = Arc::new(MockFileSystem::new(vec!["C:\\dest\\report.txt"]));
+    dest_inner.set_read_data(real_dest.clone(), b"12".to_vec()); // 2 バイト
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(CaseFoldingDestFs {
+        inner: dest_inner,
+        real: real_dest,
+    });
+
+    let ui = RecordingDelegate {
+        choice: OverwriteChoice::Skip,
+        seen: std::sync::Mutex::new(Vec::new()),
+    };
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (_outcomes, result) = cross_fs_copy_items(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+    );
+    assert!(result.is_ok());
+
+    let seen = ui.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].name, "Report.txt", "コピー元は書こうとしている名前");
+    assert_eq!(
+        seen[0].dest_name(),
+        "report.txt",
+        "コピー先は実在する項目の名前"
+    );
+    assert!(seen[0].names_differ());
+    // 実名と比較材料が同じ 1 往復から取れていること（畳んだ先のメタデータに届いている）。
+    assert_eq!(seen[0].source.size, Some(5));
+    assert_eq!(seen[0].dest.size, Some(2));
+}
+
 // -----------------------------------------------------------------------
 // 競合解決: Cancel
 // -----------------------------------------------------------------------

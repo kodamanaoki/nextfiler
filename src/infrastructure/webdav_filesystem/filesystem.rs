@@ -175,11 +175,7 @@ impl WebDavFileSystem {
         let stat = |server_path: &str| self.stat(Path::new(server_path)).ok();
         let side = |item: Option<&FileItem>| item.map(ConflictSide::of).unwrap_or_default();
         let existing = stat(target);
-        let info = ConflictInfo::new(
-            name,
-            side(stat(src_path).as_ref()),
-            side(existing.as_ref()),
-        );
+        let info = ConflictInfo::new(name, side(stat(src_path).as_ref()), side(existing.as_ref()));
         match existing {
             Some(item) => info.with_dest_name(item.name),
             None => info,
