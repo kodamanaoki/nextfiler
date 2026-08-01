@@ -30,8 +30,9 @@
 use crate::domain::watcher::{DirectoryWatch, FsEvent};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
@@ -60,11 +61,30 @@ const NOTIFY_FILTER: windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE =
             | FILE_NOTIFY_CHANGE_ATTRIBUTES.0,
     );
 
+/// arming（ワーカーによる `ReadDirectoryChangesW` 初回発行）の結果を待ち合わせる状態 (#1155)。
+/// `None` = 未確定、`Some(true)` = 発行成功（以後の変更は検知対象）、`Some(false)` = 発行できず
+/// 監視が立ち上がらなかった。待ち側がタイムアウト満了まで固まらないよう、失敗も必ず publish する。
+type ArmState = Arc<(Mutex<Option<bool>>, Condvar)>;
+
+/// arming の結果を一度だけ確定させ、待ち側を起こす。再発行（2 回目以降のループ）では既に確定済み
+/// なので何もしない。
+fn publish_arm_result(armed: &ArmState, ok: bool) {
+    let (lock, cv) = &**armed;
+    if let Ok(mut state) = lock.lock()
+        && state.is_none()
+    {
+        *state = Some(ok);
+        cv.notify_all();
+    }
+}
+
 /// 1 フォルダーの非再帰監視スレッドを保持するハンドル。`Drop` で確実に停止する。
 pub struct DirectoryWatcher {
     /// ワーカースレッドへ停止を伝える手動リセットイベント（生ハンドルを `isize` で保持）。
     stop_event: isize,
     thread: Option<JoinHandle<()>>,
+    /// ワーカーが監視要求を発行し終えたか（[`DirectoryWatch::wait_until_armed`] の観測点, #1155）。
+    armed: ArmState,
 }
 
 // SAFETY: 保持する `stop_event` は OS のイベントハンドルを表す `isize` 値で、`SetEvent` は
@@ -73,7 +93,34 @@ unsafe impl Send for DirectoryWatcher {}
 unsafe impl Sync for DirectoryWatcher {}
 
 // 稼働ハンドルとしてケイパビリティ抽象へ接続する（#693）。停止処理は `Drop` が担う。
-impl DirectoryWatch for DirectoryWatcher {}
+impl DirectoryWatch for DirectoryWatcher {
+    /// ワーカースレッドが `ReadDirectoryChangesW` を発行し終える（= arming 完了）まで待つ (#1155)。
+    ///
+    /// `new()` はスレッドを起こした時点で復帰するため、復帰直後に起こした変更は発行前に落ちて
+    /// 取りこぼされる。この窓を閉じたい呼び出し側はここで待ってから変更を起こす。発行に失敗して
+    /// 監視が立ち上がらなかった場合はタイムアウトを待たずに `false` を返す。
+    fn wait_until_armed(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.armed;
+        // 締切は Instant の加算（オーバーフローで panic する）ではなく経過時間で持つ。
+        let start = Instant::now();
+        let Ok(mut state) = lock.lock() else {
+            return false;
+        };
+        while state.is_none() {
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let Ok((next, _)) = cv.wait_timeout(state, remaining) else {
+                return false;
+            };
+            state = next;
+        }
+        state.unwrap_or(false)
+    }
+}
 
 impl DirectoryWatcher {
     /// `path` フォルダーの非再帰監視を開始する。変更検知時（デバウンス満了時）に `on_change`
@@ -127,13 +174,16 @@ impl DirectoryWatcher {
         let dir_raw = dir.0 as isize;
         let stop_raw = stop_event.0 as isize;
 
+        let armed: ArmState = Arc::new((Mutex::new(None), Condvar::new()));
+        let armed_worker = armed.clone();
         let thread = std::thread::spawn(move || {
-            watch_loop(dir_raw, stop_raw, on_change, events);
+            watch_loop(dir_raw, stop_raw, on_change, events, armed_worker);
         });
 
         Ok(Self {
             stop_event: stop_raw,
             thread: Some(thread),
+            armed,
         })
     }
 }
@@ -160,6 +210,7 @@ fn watch_loop(
     stop_raw: isize,
     on_change: Box<dyn Fn() + Send + 'static>,
     events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+    armed: ArmState,
 ) {
     let dir = HANDLE(dir_raw as *mut _);
     let stop_event = HANDLE(stop_raw as *mut _);
@@ -168,6 +219,8 @@ fn watch_loop(
     let io_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
         Ok(h) => h,
         Err(_) => {
+            // 監視は立ち上がらない。待ち側をタイムアウト満了まで待たせないよう失敗を確定させる。
+            publish_arm_result(&armed, false);
             unsafe {
                 let _ = CloseHandle(dir);
             }
@@ -213,9 +266,13 @@ fn watch_loop(
                 )
             };
             if issued.is_err() {
+                publish_arm_result(&armed, false);
                 break;
             }
             io_pending = true;
+            // ここまで来れば監視要求はカーネルに積まれた = arming 完了。以後に起こった変更は
+            // 検知対象になるので、待っている呼び出し側 (#1155) を解放する。
+            publish_arm_result(&armed, true);
         }
 
         // 変更保留中はデバウンス窓で待ち、追加変更が来なければ TIMEOUT で確定通知する。
@@ -498,8 +555,13 @@ mod tests {
         let watcher = DirectoryWatcher::new(&watched, Box::new(|| {}), Some(events.clone()))
             .expect("watcher creation");
 
-        // ワーカーが ReadDirectoryChangesW を発行するまで待つ。
-        std::thread::sleep(Duration::from_millis(200));
+        // ワーカーが ReadDirectoryChangesW を発行し終える（arming 完了）まで待つ。固定 sleep だと
+        // 高負荷で発行前に削除してしまい、「保留中の I/O がエラー完了する」という検証条件が成立
+        // しないまま緑になる（#572 の退行を取り逃がす）ため、観測点で待って成立を保証する (#1155)。
+        assert!(
+            watcher.wait_until_armed(Duration::from_secs(10)),
+            "watcher did not arm: the deletion below would not exercise a pending I/O"
+        );
 
         // 監視対象自身をハード削除する（FILE_SHARE_DELETE 付きハンドルがあるため DELETE_PENDING
         // となり、保留中の I/O がエラー完了する）。

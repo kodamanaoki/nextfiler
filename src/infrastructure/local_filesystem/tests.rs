@@ -860,7 +860,7 @@ fn as_watchable_watch_detects_real_file_creation() {
     let notified = Arc::new(AtomicBool::new(false));
     let events: Arc<Mutex<Vec<FsEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let notified_cb = notified.clone();
-    let _watch = watchable
+    let watch = watchable
         .watch(
             &watched,
             Box::new(move || notified_cb.store(true, Ordering::SeqCst)),
@@ -868,8 +868,12 @@ fn as_watchable_watch_detects_real_file_creation() {
         )
         .expect("watch() should start on a real directory");
 
-    // ワーカーが ReadDirectoryChangesW を発行するまで少し待ってから外部変更を起こす。
-    std::thread::sleep(Duration::from_millis(200));
+    // 監視が実際に張られる（arming 完了）まで待ってから外部変更を起こす。固定 sleep だと高負荷で
+    // 発行が間に合わず作成イベントを取りこぼし、後段のポーリングが空振りして落ちる (#1155)。
+    assert!(
+        watch.wait_until_armed(Duration::from_secs(10)),
+        "watch() did not arm: the creation below would be missed"
+    );
     File::create(watched.join("created.txt")).expect("create file");
 
     // デバウンス満了 + 通知までポーリングで待つ（最大 5 秒）。

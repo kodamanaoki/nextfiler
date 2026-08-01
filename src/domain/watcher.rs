@@ -13,6 +13,7 @@
 use crate::domain::error::AppError;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// 監視ルート直下の変更を表す正規化済みファイルシステムイベント。監視ルート直下の **基底名**
 /// （非再帰監視なので相対名 = 直下の子の名前）を運ぶ。`Renamed` は監視実装側で OLD/NEW を
@@ -34,7 +35,21 @@ pub enum FsEvent {
 
 /// 稼働中のフォルダー監視ハンドル。`Drop` で監視を確実に停止する（ハンドル/スレッドのリークなし）。
 /// 具体的な停止手順は各実装（ローカルは `CancelIoEx` → ハンドル解放 → スレッド終了）に委ねる。
-pub trait DirectoryWatch: Send {}
+pub trait DirectoryWatch: Send {
+    /// 監視が実際に張られた（= arming 完了）まで待つ観測点 (#1155)。
+    ///
+    /// `watch()` の復帰は「監視を開始する手続きに入った」ことしか保証しない。ローカル実装のように
+    /// 別スレッドが OS へ監視要求（`ReadDirectoryChangesW`）を出す構造では、復帰直後に起こした変更が
+    /// 要求発行前に落ちて取りこぼされる。この窓を待ちで閉じるための観測点で、arming 完了までブロックし
+    /// 成否を返す。
+    ///
+    /// - `true`: 監視要求の発行に成功済み。以後に起こした変更は検知対象になる。
+    /// - `false`: `timeout` 内に確定しなかった、または発行に失敗して監視が立ち上がらなかった。
+    ///
+    /// 監視要求の発行が同期的に完結する（`watch()` の復帰時点で既に張られている）実装は、待たずに
+    /// `true` を返してよい。
+    fn wait_until_armed(&self, timeout: Duration) -> bool;
+}
 
 /// フォルダーの外部変更を監視できる `FileSystem` の能力（#693）。
 ///
