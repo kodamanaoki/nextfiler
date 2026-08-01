@@ -38,6 +38,17 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_HELP_ABOUT {
+            // バージョン情報（#1183、メニュー専用）。id 定義・メニューバー掲載・コマンド
+            // レジストリ登録はあったのに、ここが無かったので押しても何も起きなかった。
+            use crate::presentation::dialogs::about_dialog::AboutDialog;
+            let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
+            if let Err(e) = AboutDialog::new(window).show(ui_font) {
+                log::error!("バージョン情報ダイアログの表示に失敗: {e}");
+            }
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_VIEW_REFRESH {
             let _ = NavigationController::refresh_active_pane(state, None);
             return Some(LRESULT(0));
