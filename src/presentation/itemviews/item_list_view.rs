@@ -191,9 +191,13 @@ pub const ILVN_EXPAND_NEEDED: u32 = 0x1B03;
 /// このビューがキーボードフォーカスを得た（`WM_SETFOCUS`）。ネイティブ ListView の `NM_SETFOCUS`
 /// 相当。親は通知元の `idFrom` からアクティブペインを切り替え、フォーカス追跡を更新する。
 pub const ILVN_GOT_FOCUS: u32 = 0x1B04;
-/// フォーカス行が活性化された（List モードのダブルクリック or Enter）。ネイティブ ListView の
+/// フォーカス行が活性化された（ダブルクリック or Enter）。ネイティブ ListView の
 /// `NM_DBLCLK` / `NM_RETURN` 相当。親は [`ItemListView::focused_index`] で対象行を読み、
 /// フォルダ進入・アーカイブ進入・ファイル実行を行う。
+///
+/// ダブルクリック経路はコンテンツペイン（List / Grid）に限るが、**Enter 経路はモードを問わない**
+/// ため tree モードのビューも送る。`treeview_notify_handler` はこのコードを処理しないので素通り
+/// する（ツリーの進入は `ILVN_TREE_SELECTION_CHANGED` が担う）。
 pub const ILVN_ITEM_ACTIVATED: u32 = 0x1B05;
 /// Backspace が押された。ネイティブ ListView の `LVN_KEYDOWN`(VK_BACK) 相当。親は検索中なら
 /// クエリ末尾を削り、そうでなければ親フォルダーへ移動する。
@@ -213,6 +217,9 @@ pub const ILVN_TREE_EXPANSION_CHANGED: u32 = 0x1B08;
 /// 「選択が変わるたび」ではなく「`Pane::get_selected_items` が拾う対象の**有無**が変わった
 /// とき」だけ送る。判定材料は毎メッセージ後に [`ViewState`] から導出して前回と比べるため、
 /// 選択を変える経路が増えても通知漏れは起きない（送出側で覚える状態を持たない）。
+///
+/// 導出はモードを問わないので **tree モードのビューも送る**（クリック・矢印キーで選択要約が
+/// 変わるため）。`treeview_notify_handler` はこのコードを処理しないので素通りする。
 pub const ILVN_COMMAND_TARGET_CHANGED: u32 = 0x1B0B;
 
 /// 内部 D&D（#587）。ソースビューでドロップが確定した。親は通知元（`idFrom`）のビューから
@@ -2478,7 +2485,7 @@ fn notify_focus_gained(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GOT_FOCUS);
 }
 
-/// フォーカス行の活性化（List のダブルクリック / Enter）を親へ通知する。
+/// フォーカス行の活性化（List / Grid のダブルクリック、または全モードの Enter）を親へ通知する。
 fn notify_activated(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_ITEM_ACTIVATED);
 }

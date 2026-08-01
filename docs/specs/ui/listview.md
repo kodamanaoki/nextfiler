@@ -194,7 +194,9 @@
 
 ネイティブ ListView / TreeView の `LVN_*` / `TVN_*` / `NM_*` に代わり、ビューは `WM_NOTIFY` へ独自コードを載せて親へ送ります。システムの `NM_*` / `LVN_*` は `0xFFFFFE00` 以上のため、低位の独自値（`0x1B00` 台）と衝突しません。親は `NMHDR.code` で分岐し、`NMHDR.idFrom` で送信元ペインを識別します。
 
-| コード | 意味 | 受け側 |
+下表の「処理するハンドラ」は**受け側がどちらで分岐を持つか**であり、送出側の表示モードとは一致しません（後述）。
+
+| コード | 意味 | 処理するハンドラ |
 | --- | --- | --- |
 | `ILVN_SCROLL_BEGIN` | スクロール開始。新規ロール解決の投入を止める | list |
 | `ILVN_SCROLL_END` | スクロール停止（最終操作から 120ms）。現在の可視範囲で再投入 | list |
@@ -211,7 +213,17 @@
 | `ILVN_COLUMN_RESIZED` | 列幅の変更確定。`take_pending_column_widths` で引き取る（#834） | list |
 | `ILVN_RENAME_COMMIT` | インラインリネームの確定。`take_pending_rename(_node)` で引き取る（#899 / #1050） | list / tree |
 
-受け側は `listview_notify_handler.rs`（詳細/グリッドの 11 コード）と `treeview_notify_handler.rs`（ツリーの 8 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方に現れるコードは送信元 ID で振り分けられます。**送出は表示モードで完全には分かれていません**——`ILVN_SCROLL_BEGIN` / `ILVN_SCROLL_END` はツリーモードのビューも送りますが、ツリー側のハンドラは分岐を持たないため素通りします（ツリーのロール解決は pause/resume せず `ILVN_VIEWPORT_CHANGED` だけで追随する）。
+受け側は `listview_notify_handler.rs`（11 コード）と `treeview_notify_handler.rs`（8 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方が分岐を持つコードは送信元 ID で振り分けられます。
+
+**送出は表示モードで分かれていません。** ビューは 3 モード共通の `wnd_proc` を持ち、送出側にモードガードがあるのは一部だけです。結果として、ツリーモードのビューが送るが `treeview_notify_handler.rs` に分岐が無く素通りするコードが 3 つあります。
+
+| コード | ツリーからも送る理由 | 素通りしてよい理由 |
+| --- | --- | --- |
+| `ILVN_SCROLL_BEGIN` / `ILVN_SCROLL_END` | `WM_VSCROLL` / `WM_MOUSEWHEEL` の `on_scroll_activity` にモードガードが無い | ツリーのロール解決は pause/resume せず `ILVN_VIEWPORT_CHANGED` だけで追随する |
+| `ILVN_COMMAND_TARGET_CHANGED` | `wnd_proc` が `dispatch` の後に**毎メッセージ** `notify_command_target_if_changed` を呼ぶ。ツリーのクリック・矢印キーでも `SelectionManager` の要約が変わる | コマンド可否・ステータス・プレビューはコンテンツペインの選択で決まる |
+| `ILVN_ITEM_ACTIVATED` | `WM_KEYDOWN` の `VK_RETURN` 経路にモードガードが無い（`WM_LBUTTONDBLCLK` 側だけが `List` / `Grid` に絞っている） | ツリーの進入はノード選択（`ILVN_TREE_SELECTION_CHANGED`）が担う |
+
+`ILVN_HEADER_CLICK` / `ILVN_COLUMN_RESIZED` はツリーではヘッダー高が 0 で当たり判定が成立しないため、実際には送られません。
 
 `ILVN_COMMAND_TARGET_CHANGED` は「選択が変わるたび」ではなく「操作対象の要約が変わったとき」だけ送ります。要約（`CommandTargetSummary`）はチェックの有無・フォーカスの有無・一覧の空否・フォーカス行・ハイライト選択件数の 5 値で、毎メッセージ後に `ViewState` から導出して前回と比べます。送出側が状態を覚えないため、選択を変える経路が増えても通知漏れは起きません。10 万件を選択しても比較は O(1) です。
 
