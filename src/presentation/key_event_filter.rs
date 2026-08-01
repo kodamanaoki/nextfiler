@@ -251,6 +251,13 @@ impl KeyEventFilter {
         // ウィンドウで、`determine_active_control` はどれにも当たらず素通しになるが、その手前の
         // グローバルハンドラが `Shift+Q` / `F11` / `Tab` を奪ってしまう（`Q` を打つとクラウド管理
         // ダイアログが開く）。編集中はここで打ち切り、EDIT の既定処理へ全部渡す。
+        // **ここはフォーカス非依存コマンド（#906）も通さない。** 早期 return の手前で許可リストを
+        // 評価すれば `F1` は編集中でも開くが、モーダルの生成でフォーカスが移った瞬間に EDIT が
+        // `WM_KILLFOCUS`（`wparam` = ダイアログ ≠ NULL）を受け、`inline_edit` の**確定経路**へ
+        // 入る（実測: 一覧の EDIT が破棄される。名前を打った状態なら**その改名が確定する**）。
+        // ヘルプを見ようとしただけで改名が走るのは、F1 が効かないことより悪い。
+        // 非アクティブ化と同じ「park」で凌ぐ手もあるが、ダイアログを閉じた後の復帰先は
+        // メインウィンドウなので `refocus_if_parked`（一覧の `WM_SETFOCUS` が起点）に載らない。
         if self.is_inline_rename_edit(state, focus_hwnd) {
             return false;
         }
@@ -487,6 +494,50 @@ mod tests {
                     crate::presentation::keyboard::constants::KEY_Q,
                 ))
             };
+            assert_eq!(consumed, *expected, "{why}");
+            let _ = provider.take_sent();
+        }
+    }
+
+    /// インラインリネーム中は **`F1`（フォーカス非依存コマンド, #906）も**素通しする。
+    ///
+    /// `binding::FOCUS_INDEPENDENT_COMMANDS` は「アドレスバーや Omnibar に入力中でも効く」
+    /// ためのものだが、その場編集の EDIT だけは意図的に外す。モーダルの生成でフォーカスが
+    /// 移った瞬間に EDIT が `WM_KILLFOCUS`（`wparam` ≠ NULL）を受け、`inline_edit` の確定経路へ
+    /// 入る＝**打ちかけの名前で改名が確定してしまう**（実測）。ここが緩むと、ヘルプを見ようと
+    /// しただけでファイルの名前が変わる。編集していなければ従来どおり開くことも同じ表で押さえる。
+    #[test]
+    fn inline_rename_edit_also_swallows_the_help_key() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
+
+        let main_hwnd = test_hwnd(1);
+        let lv_hwnd = test_hwnd(2);
+        let edit_hwnd = test_hwnd(3);
+
+        let mut state = create_test_state();
+        let mut mock_lv = MockListView::new();
+        mock_lv.handle = lv_hwnd;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
+        let state_box = Box::new(state);
+
+        // (フォーカス先, 期待する消費, 説明)
+        let cases: &[(HWND, bool, &str)] = &[
+            (edit_hwnd, false, "編集中の EDIT 上では F1 も横取りしない"),
+            (lv_hwnd, true, "編集していなければ従来どおり一覧が開く"),
+        ];
+        for (focus, expected, why) in cases {
+            let provider = RecordingProvider::new();
+            provider.set_focus(*focus);
+            provider.set_parent(lv_hwnd, main_hwnd);
+            provider.set_parent(edit_hwnd, lv_hwnd);
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+
+            let consumed = unsafe { filter.process_keydown(&key_msg(*focus, VK_F1.0)) };
             assert_eq!(consumed, *expected, "{why}");
             let _ = provider.take_sent();
         }

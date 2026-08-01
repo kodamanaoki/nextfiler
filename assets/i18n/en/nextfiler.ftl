@@ -79,6 +79,7 @@ menu-open-terminal = Open &Terminal Here
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
 menu-help = Help(&H)
+menu-help-shortcuts = Keyboard Shortcuts(&K)
 menu-help-about = About(&A)
 
 status-processing = Processing... ({$count})
@@ -194,6 +195,25 @@ cmd-find-empty-folders = Find empty folders
 cmd-open-terminal = Open terminal here
 cmd-pane-sync-to-other = Sync Other Pane to This One
 cmd-pane-sync-from-other = Sync This Pane to the Other One
+cmd-shortcuts-help = Keyboard shortcuts
+
+# Display names for keyboard-only commands (#906). They are not shown in the menu bar or the
+# command palette, but the shortcut cheat sheet needs them to say what each key does.
+cmd-edit-rename-inline = Rename (edit in place)
+cmd-select-toggle = Toggle selection (move to next item)
+cmd-select-all-toggle = Mark all / clear all
+cmd-nav-goto = Go to location
+cmd-nav-root = Go to the drive root
+cmd-omnibar-edit = Focus the address bar
+cmd-view-single-pane = Single pane view
+cmd-view-dual-pane = Dual pane view
+cmd-tab-new = New tab
+cmd-tab-close = Close tab
+cmd-tab-prev = Previous tab
+cmd-tab-next = Next tab
+cmd-tree-info = Folder information
+cmd-tree-attributes = Change folder attributes
+cmd-tree-timestamp = Change folder timestamps
 
 # Command bar (#677)
 cmd-overflow = More commands
@@ -219,6 +239,43 @@ accel-copy-path = V
 accel-copy-name = Shift+V
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
+accel-help-shortcuts = F1
+
+# Shortcut cheat sheet dialog (#906).
+# The rows themselves are generated from the binding table and the command registry, so what
+# lives here is the "frame" (headings, column names, focus notes) plus the descriptions of the
+# special keys that the binding table does not carry.
+shortcut-help-title = Keyboard Shortcuts
+shortcut-help-column-keys = Key
+shortcut-help-column-action = Action
+shortcut-help-hint = Assignments can be changed in the [keybindings] section of config.toml.
+# How the action column joins the description with the focus note. Punctuation differs per
+# language, so the brackets belong here rather than in the code.
+shortcut-entry-note = {$description} ({$note})
+shortcut-category-navigation = Navigation
+shortcut-category-file-ops = File operations
+shortcut-category-selection = Selection and marking
+shortcut-category-view = View
+shortcut-category-tab = Tabs
+shortcut-category-misc = Other
+shortcut-scope-list = when the list has focus
+shortcut-scope-tree = when the tree has focus
+shortcut-scope-address-bar = while typing in the address bar
+shortcut-special-open = Open (enter folders, run files)
+shortcut-special-parent = Go to the parent folder
+shortcut-special-cycle-focus = Cycle focus
+shortcut-special-tree-move = Move to the node above or below
+shortcut-special-tree-expand = Expand the folder / move to a child folder
+shortcut-special-tree-collapse = Collapse the folder / move to the parent folder
+shortcut-special-preview = Toggle the preview pane
+shortcut-special-filter = Instant filter (narrow down the current listing)
+shortcut-special-search = Search mode (go to the search:// results)
+shortcut-special-palette = Command palette
+shortcut-special-incremental-search = Incremental search (same letter jumps to the next match)
+shortcut-special-incremental-search-back = Incremental search backwards
+shortcut-special-cloud-manage = Manage cloud connections
+shortcut-special-exit-confirm = Show the exit confirmation dialog
+shortcut-special-word-delete = Delete the previous path segment
 
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: Connected

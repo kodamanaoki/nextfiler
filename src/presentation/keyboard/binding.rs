@@ -47,8 +47,8 @@ use crate::domain::config::AppConfig;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_END, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR,
-    VK_RIGHT, VK_SPACE,
+    VK_DELETE, VK_END, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
+    VK_PRIOR, VK_RIGHT, VK_SPACE,
 };
 
 /// フォーカス文脈。同じ chord がフォーカス位置で別コマンドになる現状を表現する。
@@ -132,11 +132,60 @@ const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
     }
 }
 
+/// ショートカット一覧（#906）でコマンドを束ねる見出し。
+///
+/// 一覧の並びはこの enum の宣言順で、各カテゴリ内は [`COMMAND_CATALOG`] の宣言順になる。
+/// キー割当を持たない分類軸（メニューの節・コマンドパレットの並び）とは独立に、
+/// 「キーを覚えるときの探しやすさ」だけで決める。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Category {
+    /// 移動・履歴・登録フォルダー・ピン留め。
+    Navigation,
+    /// ファイル / フォルダーへの操作。
+    FileOps,
+    /// 選択とマーク。
+    Selection,
+    /// 表示モード・ペイン・更新・プレビュー。
+    View,
+    /// タブ操作。
+    Tab,
+    /// 上のどれにも属さない入力モード・ヘルプ。
+    Misc,
+}
+
+impl Category {
+    /// 見出しの i18n キー（`shortcut-category-*`）。
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Self::Navigation => "shortcut-category-navigation",
+            Self::FileOps => "shortcut-category-file-ops",
+            Self::Selection => "shortcut-category-selection",
+            Self::View => "shortcut-category-view",
+            Self::Tab => "shortcut-category-tab",
+            Self::Misc => "shortcut-category-misc",
+        }
+    }
+
+    /// 一覧に出す順（宣言順）。
+    pub const ALL: &'static [Category] = &[
+        Self::Navigation,
+        Self::FileOps,
+        Self::Selection,
+        Self::View,
+        Self::Tab,
+        Self::Misc,
+    ];
+}
+
 /// 1 コマンドの定義: 安定した名前 → `(scope, Command ID)`。
 ///
 /// `[keybindings]`（#41）でユーザーが値に書くコマンド名の正典。`name` は snake_case の
 /// 安定識別子で、i18n やメニュー文言とは独立に固定する（リネームは設定ファイル互換を壊す）。
 /// `scope` は各コマンド固有で、設定では変更できない（chord のみ差し替え可能）。
+///
+/// `category` はショートカット一覧（#906）の見出し分けにだけ使う。**表示名はここに持たず**
+/// [`command_registry`](crate::presentation::command_registry) の `name_key` を `command` で
+/// 引く（同じコマンドの表示名が 2 か所に分かれないようにするため。#876 の単一レジストリ方針）。
 pub struct CommandSpec {
     /// 設定ファイルで使う安定したコマンド名（snake_case）。
     pub name: &'static str,
@@ -144,13 +193,16 @@ pub struct CommandSpec {
     pub scope: Scope,
     /// Command ID（`menu::IDM_*`）。
     pub command: usize,
+    /// ショートカット一覧での見出し分け（#906）。
+    pub category: Category,
 }
 
-const fn c(name: &'static str, scope: Scope, command: usize) -> CommandSpec {
+const fn c(name: &'static str, scope: Scope, command: usize, category: Category) -> CommandSpec {
     CommandSpec {
         name,
         scope,
         command,
+        category,
     }
 }
 
@@ -231,6 +283,10 @@ pub const BINDINGS: &[Binding] = &[
     // 奪わない。プレビュー対象は右ペイン版（`F11`）と同じくアクティブペインの選択なので、
     // ツリーフォーカス時にも効くよう `Any`。
     b(Chord::plain(VK_F3.0), Scope::Any, menu::IDM_VIEW_QUICK_LOOK),
+    // ショートカット一覧（#906）。Windows 共通のヘルプキー `F1`。一覧はこのテーブル自身から
+    // 組み立てるので、ここを含む割当を変えても表示は自動で追随する。フォーカスに依らず開ける
+    // よう `Any`（ツリーでも同じダイアログ）。
+    b(Chord::plain(VK_F1.0), Scope::Any, menu::IDM_HELP_SHORTCUTS),
     // ナビゲーション。
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
     b(
@@ -309,94 +365,265 @@ pub const BINDINGS: &[Binding] = &[
 /// example を参照するのみ。
 pub const COMMAND_CATALOG: &[CommandSpec] = &[
     // ===== フォーカス非依存（Any）=====
-    c("new_folder", Scope::Any, menu::IDM_DIR_NEW),
-    c("new_file", Scope::Any, menu::IDM_FILE_NEW),
-    c("execute", Scope::Any, menu::IDM_FILE_EXECUTE),
-    c("duplicate", Scope::Any, menu::IDM_FILE_DUPLICATE),
-    c("delete", Scope::Any, menu::IDM_EDIT_DELETE),
+    c(
+        "new_folder",
+        Scope::Any,
+        menu::IDM_DIR_NEW,
+        Category::FileOps,
+    ),
+    c(
+        "new_file",
+        Scope::Any,
+        menu::IDM_FILE_NEW,
+        Category::FileOps,
+    ),
+    c(
+        "execute",
+        Scope::Any,
+        menu::IDM_FILE_EXECUTE,
+        Category::FileOps,
+    ),
+    c(
+        "duplicate",
+        Scope::Any,
+        menu::IDM_FILE_DUPLICATE,
+        Category::FileOps,
+    ),
+    c(
+        "delete",
+        Scope::Any,
+        menu::IDM_EDIT_DELETE,
+        Category::FileOps,
+    ),
     c(
         "delete_permanent",
         Scope::Any,
         menu::IDM_EDIT_DELETE_PERMANENT,
+        Category::FileOps,
     ),
-    c("copy", Scope::Any, menu::IDM_EDIT_COPY),
-    c("move", Scope::Any, menu::IDM_EDIT_MOVE),
-    c("rename", Scope::Any, menu::IDM_EDIT_RENAME),
-    c("rename_inline", Scope::Any, menu::IDM_EDIT_RENAME_INLINE),
+    c("copy", Scope::Any, menu::IDM_EDIT_COPY, Category::FileOps),
+    c("move", Scope::Any, menu::IDM_EDIT_MOVE, Category::FileOps),
+    c(
+        "rename",
+        Scope::Any,
+        menu::IDM_EDIT_RENAME,
+        Category::FileOps,
+    ),
+    c(
+        "rename_inline",
+        Scope::Any,
+        menu::IDM_EDIT_RENAME_INLINE,
+        Category::FileOps,
+    ),
     c(
         "toggle_registered_folder",
         Scope::Any,
         menu::IDM_TOGGLE_REGISTERED_FOLDER,
+        Category::Navigation,
     ),
-    c("pin_folder", Scope::Any, menu::IDM_PIN_FOLDER),
-    c("undo", Scope::Any, menu::IDM_EDIT_UNDO),
-    c("redo", Scope::Any, menu::IDM_EDIT_REDO),
-    c("copy_path", Scope::Any, menu::IDM_COPY_PATH),
-    c("copy_name", Scope::Any, menu::IDM_COPY_NAME),
+    c(
+        "pin_folder",
+        Scope::Any,
+        menu::IDM_PIN_FOLDER,
+        Category::Navigation,
+    ),
+    c("undo", Scope::Any, menu::IDM_EDIT_UNDO, Category::FileOps),
+    c("redo", Scope::Any, menu::IDM_EDIT_REDO, Category::FileOps),
+    c(
+        "copy_path",
+        Scope::Any,
+        menu::IDM_COPY_PATH,
+        Category::FileOps,
+    ),
+    c(
+        "copy_name",
+        Scope::Any,
+        menu::IDM_COPY_NAME,
+        Category::FileOps,
+    ),
     c(
         "pane_sync_to_other",
         Scope::Any,
         menu::IDM_PANE_SYNC_TO_OTHER,
+        Category::View,
     ),
     c(
         "pane_sync_from_other",
         Scope::Any,
         menu::IDM_PANE_SYNC_FROM_OTHER,
+        Category::View,
     ),
-    c("view_single_pane", Scope::Any, menu::IDM_VIEW_SINGLE_PANE),
-    c("view_dual_pane", Scope::Any, menu::IDM_VIEW_DUAL_PANE),
-    c("view_tree", Scope::Any, menu::IDM_VIEW_TREE),
-    c("omnibar_edit", Scope::Any, menu::IDM_OMNIBAR_EDIT),
-    c("refresh", Scope::Any, menu::IDM_VIEW_REFRESH),
-    c("quick_look", Scope::Any, menu::IDM_VIEW_QUICK_LOOK),
-    c("nav_goto", Scope::Any, menu::IDM_NAV_GOTO),
+    c(
+        "view_single_pane",
+        Scope::Any,
+        menu::IDM_VIEW_SINGLE_PANE,
+        Category::View,
+    ),
+    c(
+        "view_dual_pane",
+        Scope::Any,
+        menu::IDM_VIEW_DUAL_PANE,
+        Category::View,
+    ),
+    c("view_tree", Scope::Any, menu::IDM_VIEW_TREE, Category::View),
+    c(
+        "omnibar_edit",
+        Scope::Any,
+        menu::IDM_OMNIBAR_EDIT,
+        Category::Navigation,
+    ),
+    c(
+        "refresh",
+        Scope::Any,
+        menu::IDM_VIEW_REFRESH,
+        Category::View,
+    ),
+    c(
+        "quick_look",
+        Scope::Any,
+        menu::IDM_VIEW_QUICK_LOOK,
+        Category::View,
+    ),
+    c(
+        "nav_goto",
+        Scope::Any,
+        menu::IDM_NAV_GOTO,
+        Category::Navigation,
+    ),
     c(
         "registered_folders_dialog",
         Scope::Any,
         menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
+        Category::Navigation,
     ),
-    c("nav_root", Scope::Any, menu::IDM_NAV_ROOT),
-    c("nav_back", Scope::Any, menu::IDM_NAV_BACK),
-    c("nav_forward", Scope::Any, menu::IDM_NAV_FORWARD),
-    c("tab_new", Scope::Any, menu::IDM_TAB_NEW),
-    c("tab_close", Scope::Any, menu::IDM_TAB_CLOSE),
-    c("tab_prev", Scope::Any, menu::IDM_TAB_PREV),
-    c("tab_next", Scope::Any, menu::IDM_TAB_NEXT),
+    c(
+        "nav_root",
+        Scope::Any,
+        menu::IDM_NAV_ROOT,
+        Category::Navigation,
+    ),
+    c(
+        "nav_back",
+        Scope::Any,
+        menu::IDM_NAV_BACK,
+        Category::Navigation,
+    ),
+    c(
+        "nav_forward",
+        Scope::Any,
+        menu::IDM_NAV_FORWARD,
+        Category::Navigation,
+    ),
+    c("tab_new", Scope::Any, menu::IDM_TAB_NEW, Category::Tab),
+    c("tab_close", Scope::Any, menu::IDM_TAB_CLOSE, Category::Tab),
+    c("tab_prev", Scope::Any, menu::IDM_TAB_PREV, Category::Tab),
+    c("tab_next", Scope::Any, menu::IDM_TAB_NEXT, Category::Tab),
+    c(
+        "shortcuts_help",
+        Scope::Any,
+        menu::IDM_HELP_SHORTCUTS,
+        Category::Misc,
+    ),
     // ===== リストフォーカス専用（List）=====
-    c("select_toggle", Scope::List, menu::IDM_SELECT_TOGGLE),
+    c(
+        "select_toggle",
+        Scope::List,
+        menu::IDM_SELECT_TOGGLE,
+        Category::Selection,
+    ),
     c(
         "select_all_toggle",
         Scope::List,
         menu::IDM_SELECT_ALL_TOGGLE,
+        Category::Selection,
     ),
-    c("mark_pattern", Scope::List, menu::IDM_MARK_PATTERN),
+    c(
+        "mark_pattern",
+        Scope::List,
+        menu::IDM_MARK_PATTERN,
+        Category::Selection,
+    ),
     c(
         "mark_pattern_toggle",
         Scope::List,
         menu::IDM_MARK_PATTERN_TOGGLE,
+        Category::Selection,
     ),
-    c("mark_invert", Scope::List, menu::IDM_MARK_INVERT),
-    c("compare_mark", Scope::List, menu::IDM_COMPARE_MARK),
-    c("edit", Scope::List, menu::IDM_FILE_EDIT),
-    c("info", Scope::List, menu::IDM_FILE_INFO),
-    c("properties", Scope::List, menu::IDM_FILE_PROPERTIES),
-    c("timestamp", Scope::List, menu::IDM_FILE_TIMESTAMP),
-    c("compress", Scope::List, menu::IDM_FILE_COMPRESS),
-    c("extract", Scope::List, menu::IDM_FILE_EXTRACT),
+    c(
+        "mark_invert",
+        Scope::List,
+        menu::IDM_MARK_INVERT,
+        Category::Selection,
+    ),
+    c(
+        "compare_mark",
+        Scope::List,
+        menu::IDM_COMPARE_MARK,
+        Category::Selection,
+    ),
+    c("edit", Scope::List, menu::IDM_FILE_EDIT, Category::FileOps),
+    c("info", Scope::List, menu::IDM_FILE_INFO, Category::FileOps),
+    c(
+        "properties",
+        Scope::List,
+        menu::IDM_FILE_PROPERTIES,
+        Category::FileOps,
+    ),
+    c(
+        "timestamp",
+        Scope::List,
+        menu::IDM_FILE_TIMESTAMP,
+        Category::FileOps,
+    ),
+    c(
+        "compress",
+        Scope::List,
+        menu::IDM_FILE_COMPRESS,
+        Category::FileOps,
+    ),
+    c(
+        "extract",
+        Scope::List,
+        menu::IDM_FILE_EXTRACT,
+        Category::FileOps,
+    ),
     c(
         "registered_copy",
         Scope::List,
         menu::IDM_TRANSFER_REGISTERED_COPY,
+        Category::FileOps,
     ),
     c(
         "registered_move",
         Scope::List,
         menu::IDM_TRANSFER_REGISTERED_MOVE,
+        Category::FileOps,
     ),
     // ===== ツリーフォーカス専用（Tree、リストと別動作）=====
-    c("tree_info", Scope::Tree, menu::IDM_TREE_INFO),
-    c("tree_attributes", Scope::Tree, menu::IDM_TREE_ATTRIBUTES),
-    c("tree_timestamp", Scope::Tree, menu::IDM_TREE_TIMESTAMP),
+    //
+    // 一覧では「フォルダーツリー」という別カテゴリを作らず、リスト版と同じ
+    // [`Category::FileOps`] に並べる。`scope` が `Any` でないコマンドには一覧側が
+    // 「どこにフォーカスがあるとき効くか」の注記を付けるため、`I` / `A` / `T` がリスト版と
+    // ツリー版の 2 行として、注記付きで並ぶ形になる（同じキーが文脈で別動作になる、という
+    // 一番伝えたい事実がそのまま出る）。
+    c(
+        "tree_info",
+        Scope::Tree,
+        menu::IDM_TREE_INFO,
+        Category::FileOps,
+    ),
+    c(
+        "tree_attributes",
+        Scope::Tree,
+        menu::IDM_TREE_ATTRIBUTES,
+        Category::FileOps,
+    ),
+    c(
+        "tree_timestamp",
+        Scope::Tree,
+        menu::IDM_TREE_TIMESTAMP,
+        Category::FileOps,
+    ),
 ];
 
 /// 実効束縛表。[`init_from_config`] が起動時に 1 度だけ設定する。未設定時は [`BINDINGS`]
@@ -404,8 +631,16 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
 static RESOLVED: OnceLock<Vec<Binding>> = OnceLock::new();
 
 /// 実効束縛表を引く。[`RESOLVED`] が設定済みならそれを、無ければ既定 [`BINDINGS`] を返す。
-fn table() -> &'static [Binding] {
+///
+/// ショートカット一覧（#906）はここを読むので、`config.toml` で再割当されたキーが
+/// そのまま一覧に出る（既定表 [`BINDINGS`] を直接読むと設定が反映されない）。
+pub fn effective() -> &'static [Binding] {
     RESOLVED.get().map(|v| v.as_slice()).unwrap_or(BINDINGS)
+}
+
+/// [`effective`] の内部向け別名（本モジュール内の呼び出し箇所を短く保つため）。
+fn table() -> &'static [Binding] {
+    effective()
 }
 
 /// 起動時に `config.toml` の `[keybindings]` を既定へ重ね、実効束縛表を確定する（#41）。
@@ -493,6 +728,53 @@ pub fn intercept_in_view(vkey: u16) -> bool {
     table()
         .iter()
         .any(|b| b.chord.key == vkey && !b.chord.ctrl && !b.chord.alt)
+}
+
+/// Omnibar / アドレスバーに入力中でも実行してよいコマンド（#906）。
+///
+/// 束縛テーブルへ到達するのは [`KeyEventFilter`] がリスト / ツリーへ振り分けたときだけで、
+/// アドレスバー編集中や Omnibar の各モード（フィルタ / 検索 / マーク / コマンド）では専用
+/// ハンドラが受けて終わる。ここに載せたコマンドだけは [`GlobalKeyHandler`] が**フォーカス判定
+/// より手前**で拾い、それらの入力欄でも効くようにする。
+///
+/// ヘルプは「今どこにいるか分からなくなったとき」に引くものなので、入力欄で手が止まった
+/// ときこそ効いてほしい。逆に更新（`F5`）やその場編集（`F2`）をここへ足すと、パスを打っている
+/// 最中に一覧が動いたり編集が始まったりするため載せない。
+///
+/// # 唯一の例外: ビュー内インラインリネーム（#899 / #1050）
+///
+/// 名前をその場編集している最中だけは、[`KeyEventFilter`] がこの段より**さらに手前**で
+/// 打ち切る。モーダルの生成でフォーカスが移った瞬間に EDIT が `WM_KILLFOCUS`
+/// （`wparam` ≠ NULL）を受け、`inline_edit` の**確定経路**へ入ってしまうため（実測: EDIT が
+/// 破棄される。名前を打った状態なら**その改名が確定する**）。ヘルプを見ようとしただけで改名が
+/// 走るのは、`F1` が効かないことより悪い。非アクティブ化と同じ「park」で凌ぐ手もあるが、
+/// ダイアログを閉じた後の復帰先はメインウィンドウなので、park の戻し役
+/// （`refocus_if_parked`＝一覧の `WM_SETFOCUS` が起点）に載らない。
+///
+/// [`KeyEventFilter`]: crate::presentation::key_event_filter
+pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[menu::IDM_HELP_SHORTCUTS];
+
+/// この `chord` が入力欄にフォーカスがあっても横取りしてよいコマンドを引くなら、その
+/// Command ID（#906）。
+///
+/// **ファンクションキーに限る。** [`FOCUS_INDEPENDENT_COMMANDS`] のコマンドは #41 で任意の
+/// chord へ再割当できてしまうため、コマンドの照合だけでは足りない。`shortcuts_help` を `K` や
+/// `Space` へ割り当てた利用者が、アドレスバーにその文字を打てなくなる。文字を生まないキー
+/// （`F1`〜`F24`）に絞れば、再割当しても入力欄の打鍵を奪わない——その場合ヘルプはリスト /
+/// ツリーからだけ開く（従来どおりの経路）ことになる。
+pub fn focus_independent_command_for(chord: Chord) -> Option<usize> {
+    if !is_function_key(chord.key) {
+        return None;
+    }
+    let command = command_for(chord, Scope::Any)?;
+    FOCUS_INDEPENDENT_COMMANDS
+        .contains(&command)
+        .then_some(command)
+}
+
+/// `F1`〜`F24`（文字を生まないキー）か。
+fn is_function_key(vkey: u16) -> bool {
+    (VK_F1.0..=VK_F1.0 + 23).contains(&vkey)
 }
 
 /// このキーを **`Alt` 併用**（`WM_SYSKEYDOWN`）でリスト / ツリービューから横取りすべきか（#1037）。
@@ -732,6 +1014,58 @@ mod tests {
             );
         }
         assert!(intercept_in_view(VK_F3.0));
+    }
+
+    /// ショートカット一覧（#906）。`F1` は Windows 共通のヘルプキーで、フォーカスに依らず
+    /// 同じダイアログを開く。横取り対象でもあること（ビューの既定へ素通しさせない）を併せて押さえる。
+    #[test]
+    fn f1_is_bound_to_the_shortcut_help_in_both_scopes() {
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::plain(VK_F1.0), scope),
+                Some(menu::IDM_HELP_SHORTCUTS)
+            );
+        }
+        assert!(intercept_in_view(VK_F1.0));
+        // `Ctrl`+英字（インクリメンタルサーチ予約）に抵触しない選択であることの明示。
+        assert!(!parse::is_reserved(Chord::plain(VK_F1.0)));
+    }
+
+    /// テキスト入力中でも効かせるコマンド（#906）。`F1` だけが [`GlobalKeyHandler`] の
+    /// フォーカス非依存段へ抜け、他のファンクションキー束縛は抜けない。
+    ///
+    /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
+    #[test]
+    fn only_the_help_key_is_focus_independent() {
+        assert_eq!(
+            focus_independent_command_for(Chord::plain(VK_F1.0)),
+            Some(menu::IDM_HELP_SHORTCUTS)
+        );
+        // 修飾フォールバックで Ctrl / Shift 併用も同じコマンドへ落ちる。
+        assert_eq!(
+            focus_independent_command_for(Chord::ctrl(VK_F1.0)),
+            Some(menu::IDM_HELP_SHORTCUTS)
+        );
+        // 他のファンクションキー束縛は許可リストに無いので抜けない（入力欄で更新やその場編集が
+        // 走らない）。
+        for key in [VK_F2.0, VK_F3.0, VK_F5.0] {
+            assert_eq!(focus_independent_command_for(Chord::plain(key)), None);
+        }
+        // 文字を生むキーは、たとえ許可リストのコマンドを引いても抜けない（#41 の再割当対策）。
+        assert!(!is_function_key(KEY_K));
+        assert!(!is_function_key(VK_SPACE.0));
+        assert!(is_function_key(VK_F1.0));
+    }
+
+    /// 許可リストのコマンドは既定表に実在する（宙に浮いた id を持たない）。
+    #[test]
+    fn focus_independent_commands_are_bound() {
+        for &command in FOCUS_INDEPENDENT_COMMANDS {
+            assert!(
+                BINDINGS.iter().any(|b| b.command == command),
+                "許可リストの id={command} に対応する既定束縛が無い"
+            );
+        }
     }
 
     /// Quick Look の起動キーに `Space` を使わなかったこと（#40）の回帰。`Space` は あふ / FD 系の

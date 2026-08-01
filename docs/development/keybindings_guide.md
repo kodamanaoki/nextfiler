@@ -60,6 +60,7 @@ WM_KEYDOWN  /  WM_SYSKEYDOWN（Alt 併用キー, #1037）
 KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │  ① GlobalKeyHandler（フォーカス非依存で最初に走る）
     │       Shift+Q / F11 はテーブルを経由せず固定コマンドを送る。
+    │       binding::FOCUS_INDEPENDENT_COMMANDS（#906 の F1）はテーブルから引いて送る。
     │       Tab と Ctrl+タブ操作はメインウィンドウへ転送。1〜4 も転送するが、
     │       メッセージがリストビュー由来のときだけ。
     │  ② フォーカス先（ActiveControl）を判定して 1 つの KeyHandler へ委譲
@@ -175,9 +176,17 @@ pub const KEY_H: u16 = 0x48;
 ```rust
 // BINDINGS へ:
 b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
-// COMMAND_CATALOG へ:
-c("file_hash", Scope::List, menu::IDM_FILE_HASH),
+// COMMAND_CATALOG へ（第 4 引数はショートカット一覧の見出し分け, #906）:
+c("file_hash", Scope::List, menu::IDM_FILE_HASH, Category::FileOps),
 ```
+
+`Category` は `F1` のショートカット一覧（#906）でこのコマンドを載せる見出しです。一覧は
+`COMMAND_CATALOG` と実効束縛表から自動生成されるので、**ここへ足せば一覧にも自動で載ります**。
+ただし表示名はコマンドレジストリ（`command_registry::COMMANDS`）の `name_key` から引くため、
+そちらへの登録も要ります（未登録だと `every_catalog_command_has_a_display_name` が落ちます）。
+メニューやパレットへ出さないキーボード専用コマンドなら `in_palette: false` / `menu_key: None` /
+`accel_key: None` で登録してください（`accel-*` は掲載先を持つ項目だけの手書きキー表記で、
+一覧はこれを読みません）。
 
 既定キーを持たせない（メニュー / コマンドパレット専用にする）場合は、`BINDINGS` にも
 `COMMAND_CATALOG` にも載せません。カタログは「既定表に現れるコマンド」の一覧である

@@ -124,7 +124,12 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
 }
 
 /// 仮想キーコード → 表示用のキー名（正規形）。[`format_chord`] と往復するための逆引き。
-fn vk_to_name(vk: u16) -> String {
+///
+/// **[`parse_chord`] と往復できる表記であることが不変条件**（`round_trips_via_format` が固定）。
+/// ショートカット一覧（#906）はこれを土台に、矢印だけを記号へ置き換えて表示する
+/// （[`cheat_sheet`](super::super::cheat_sheet)）。往復性はここが担うので、記号への
+/// 置き換えは向こう側で行う。
+pub fn vk_to_name(vk: u16) -> String {
     // 英字（0x41..0x5A）/ 数字（0x30..0x39）はそのまま 1 文字。
     if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
         return char::from(vk as u8).to_string();

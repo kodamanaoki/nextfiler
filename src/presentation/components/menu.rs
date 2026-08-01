@@ -145,6 +145,11 @@ define_menu_ids! {
     IDM_NET_BOX_LOGIN;
     IDM_NET_BOX_LOGOUT;
     IDM_HELP_ABOUT;
+    /// キーボードショートカット一覧（チートシート）を開く（#906、`F1`）。一覧は束縛テーブル
+    /// [`BINDINGS`](crate::presentation::keyboard::binding::BINDINGS) と
+    /// [`COMMAND_CATALOG`](crate::presentation::keyboard::binding::COMMAND_CATALOG) から
+    /// 組み立てるため、キー割当を変えても手で追随する必要がない。
+    IDM_HELP_SHORTCUTS;
 
     // Context Menu Specific IDs
     IDM_FILE_PROPERTIES;
@@ -440,7 +445,11 @@ const MENUBAR: &[MenuSection] = &[
     },
     MenuSection {
         title_key: "menu-help",
-        items: &[MenuNode::Item(IDM_HELP_ABOUT)],
+        items: &[
+            MenuNode::Item(IDM_HELP_SHORTCUTS),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_HELP_ABOUT),
+        ],
     },
 ];
 
