@@ -158,6 +158,7 @@ MainWindow::wnd_proc  WM_DRAWITEM
 | `windows/main_window_initializer.rs` | 生成と初期区画設定 |
 | `windows/main_window_layout.rs` | 高さ・幅の配置と 2 区画への組み直し |
 | `window_state/status_ui_controller.rs` | Part 0 のテキスト更新、Part 1 の状態更新 |
+| `window_state/disk_space.rs` | Part 0 のディスク空き容量の取得状態（背景問い合わせ・表示値の保持、#1192） |
 | `components/cloud_status_icons.rs` | Part 1 のアイコン描画とツールチップ |
 | `windows/main_window.rs` | `WM_DRAWITEM` を `CloudStatusIcons::draw` へ振り分ける |
 | `window_state/layout_controller.rs` | ダークモード適用とフォント適用 |
