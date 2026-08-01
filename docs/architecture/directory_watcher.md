@@ -31,7 +31,10 @@ pub trait WatchableFileSystem: Send + Sync {
 }
 
 /// 稼働中の監視ハンドル。`Drop` で確実に停止する。
-pub trait DirectoryWatch: Send {}
+pub trait DirectoryWatch: Send {
+    /// 監視が実際に張られる（arming 完了）まで待つ観測点 (#1155)。
+    fn wait_until_armed(&self, timeout: Duration) -> bool;
+}
 ```
 
 - `on_change`: 変更検知時（デバウンス満了時）に呼ばれるコールバック。**UI メッセージを組み立てるのは
@@ -41,6 +44,10 @@ pub trait DirectoryWatch: Send {}
   表示フォルダー自身の消失を検知する親ディレクトリ監視 #552 で、受信側は存在確認のきっかけに使う）。
 - 監視を開始できない（実体のないパス・アクセス不可・未対応）場合は `Err`。呼び出し側は監視なしへ
   フォールバックする。
+- `wait_until_armed`: `watch()` の復帰は「監視を開始する手続きに入った」ことしか保証しない。ローカル実装の
+  ように別スレッドが OS へ監視要求を出す構造では、復帰直後に起こした変更が要求発行前に落ちて取りこぼされる。
+  この窓を閉じたい呼び出し側（現在の利用先はテスト）は arming 完了まで待ってから変更を起こす。詳細は
+  [2.4 arming の観測点](#24-arming-の観測点)。
 
 実装は現在 `LocalFileSystem` のみ（`src/infrastructure/local_filesystem.rs`）で、`watch()` は
 [`DirectoryWatcher`](#2-directorywatcher) を生成して `Box<dyn DirectoryWatch>` として返す。クラウドは将来
@@ -58,6 +65,7 @@ Microsoft Graph delta query / Dropbox longpoll+cursor / Google Drive changes API
 pub struct DirectoryWatcher {
     stop_event: isize,            // ワーカースレッドへ停止を伝える手動リセットイベント
     thread: Option<JoinHandle<()>>,
+    armed: ArmState,              // arming 完了の待ち合わせ（Mutex<Option<bool>> + Condvar, #1155）
 }
 
 pub fn new(
@@ -109,6 +117,24 @@ pub enum FsEvent {
 > I/O を再発行せずループを抜ける。再発行すると即時エラー完了で `stop_event` が飢餓状態になり、`Overflow` を
 > 蓄積し続けるタイトループ（`Drop` の `join()` も永久ブロック）に陥るため（#572）。自身の削除/リネームは
 > [親ディレクトリ監視と存在確認タイマー](#3-ライフサイクルと張り替え)が検知する。
+
+### 2.4 arming の観測点
+
+`new()` はワーカースレッドを起こした時点で復帰するため、復帰直後に起こした変更は
+`ReadDirectoryChangesW` の発行前に落ちて取りこぼされる。この「監視が張られるまでの窓」を待ちで
+閉じるのが `wait_until_armed(timeout)` で、ワーカーは初回発行の成否を `Mutex<Option<bool>>` +
+`Condvar` へ一度だけ publish し、待ち側を起こす（#1155）。
+
+- 発行成功で `true`。以後に起こした変更は検知対象になる。
+- 発行失敗・`io_event` 生成失敗でも必ず `false` を publish する。監視が立ち上がらなかったとき待ち側が
+  タイムアウト満了まで固まらないため。
+- 再発行（2 回目以降のループ）では既に確定済みなので何もしない。
+
+> [!NOTE]
+> 現在の利用先はファイル監視のテスト 2 件（`directory_watcher.rs` の #572 スモークテストと
+> `local_filesystem/tests.rs` の `as_watchable()` 経路 end-to-end）。以前は固定 200ms sleep で
+> 発行完了を仮定しており、高負荷時に前者は「検証条件が成立しないまま緑」、後者は「作成イベントを
+> 取りこぼして赤」になっていた（#1155）。
 
 ---
 
