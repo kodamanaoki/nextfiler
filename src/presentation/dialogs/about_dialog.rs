@@ -370,6 +370,14 @@ impl DialogHandler for DialogState {
     }
 
     fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        self.release_fonts();
+        LRESULT(0)
+    }
+}
+
+impl DialogState {
+    /// 自前で生成したフォントを解放する。`take()` するので二度呼んでも安全。
+    fn release_fonts(&mut self) {
         for font in [self.owned_font.take(), self.name_font.take()]
             .into_iter()
             .flatten()
@@ -378,7 +386,18 @@ impl DialogHandler for DialogState {
                 let _ = DeleteObject(font.into());
             }
         }
-        LRESULT(0)
+    }
+}
+
+/// `on_destroy` が呼ばれない経路の受け皿。
+///
+/// 見出しフォントは**ウィンドウ生成より前**に作るため、`register_and_create_window` が
+/// `WM_CREATE` へ到達せずに失敗すると（`GetModuleHandleW` / `LoadCursorW` の失敗）
+/// `on_destroy` は一度も走らず HFONT が漏れる。`show()` はその経路でも `Rc` を落とすので、
+/// ここで確実に回収する。通常経路では `on_destroy` が既に `take()` 済みで、何も起きない。
+impl Drop for DialogState {
+    fn drop(&mut self) {
+        self.release_fonts();
     }
 }
 
