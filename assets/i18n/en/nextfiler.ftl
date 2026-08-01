@@ -280,6 +280,15 @@ shortcut-special-cloud-manage = Manage cloud connections
 shortcut-special-exit-confirm = Show the exit confirmation dialog
 shortcut-special-word-delete = Delete the previous path segment
 
+# About dialog (#1183). The product name "NextFiler" is a proper noun and is not in the catalog.
+# $profile (Debug / Release) is a cargo profile name and $arch (x86_64 / aarch64) is a target
+# name, so both are inserted verbatim rather than translated.
+about-title = About
+about-version = Version {$version}
+about-build = {$profile} build ({$arch})
+about-repository = Repository: {$url}
+about-open-repository = Open Repository
+
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: Connected
 status-reauth-required = Re-authentication required

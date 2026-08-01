@@ -18,7 +18,10 @@ use std::time::Duration;
 /// 既定の API ベース URL。テストのみ [`GitHubReleaseSource::with_api_base`] で差し替える。
 const DEFAULT_API_BASE: &str = "https://api.github.com";
 /// 更新を確認する対象リポジトリ（`owner/repo`）。
-const REPO: &str = "kodamanaoki/nextfiler";
+///
+/// バージョン情報ダイアログ（#1183）が案内する URL と同じリポジトリでなければならないので、
+/// あちらのテストから参照できるよう公開している。
+pub(crate) const REPO: &str = "kodamanaoki/nextfiler";
 /// 応答を待つ上限。起動直後の背景スレッドなので UI は止まらないが、無限に待たせない。
 const TIMEOUT_SECS: u64 = 10;
 

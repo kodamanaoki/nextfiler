@@ -279,6 +279,15 @@ shortcut-special-cloud-manage = クラウド接続の管理
 shortcut-special-exit-confirm = 終了確認ダイアログを表示
 shortcut-special-word-delete = 直前のパスセグメントを削除
 
+# バージョン情報ダイアログ（#1183）。製品名 "NextFiler" は固有名なのでカタログに置かない。
+# $profile（Debug / Release）は cargo のプロファイル名、$arch（x86_64 / aarch64）は
+# ターゲット名なので、いずれも訳さずそのまま差し込む。
+about-title = バージョン情報
+about-version = バージョン {$version}
+about-build = {$profile} ビルド（{$arch}）
+about-repository = リポジトリ: {$url}
+about-open-repository = リポジトリを開く
+
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: 接続済み
 status-reauth-required = 再認証が必要です
