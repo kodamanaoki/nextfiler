@@ -209,59 +209,71 @@ mod tests {
         }
     }
 
+    /// ロケール 1 つ分の収集結果。
+    #[derive(Default)]
+    struct LocaleCatalog {
+        /// キー比較・変数比較に使うフラットなキー空間（`id` / `id.attr` / `-term`）。
+        entries: Catalog,
+        /// `FluentBundle` と同じ ID 空間。message と term は **同じ表**に、term も
+        /// 先頭の `-` を外した素の名前で入る（`fluent_bundle::FluentBundle::add_resource`）。
+        /// 重複判定はフラットなキー空間ではなくこちらで行う必要がある。値を持たず属性だけの
+        /// メッセージは `entries` に親 ID が現れず、属性名が食い違えば衝突を取り逃がすため。
+        entry_ids: BTreeSet<String>,
+        /// 同じ ID を二度定義した箇所。`add_resource` は **先の定義を残して後の定義を捨て**、
+        /// i18n-embed は `FluentError` をログに出すだけなので、実行時には黙って消える。
+        duplicates: Vec<String>,
+    }
+
     /// ロケール配下の全 ftl をひとつのカタログにまとめる。
-    /// 併せて、同じ ID の重複定義（後の定義が黙って上書きする）を集めて返す。
-    fn catalog_for(locale: &str) -> (Catalog, Vec<String>) {
-        let mut catalog = Catalog::new();
-        let mut duplicates = Vec::new();
+    fn catalog_for(locale: &str) -> LocaleCatalog {
+        let mut collected = LocaleCatalog::default();
         for (file_locale, path) in embedded_catalogs() {
             if file_locale != locale {
                 continue;
             }
             let source = read_source(&path);
             let resource = parse_source(&path, &source);
-            collect_entries(&resource, &mut catalog, &mut duplicates);
+            collect_entries(&resource, &mut collected);
         }
-        (catalog, duplicates)
+        collected
     }
 
-    fn collect_entries(
-        resource: &ast::Resource<&str>,
-        catalog: &mut Catalog,
-        duplicates: &mut Vec<String>,
-    ) {
+    fn collect_entries(resource: &ast::Resource<&str>, collected: &mut LocaleCatalog) {
         for entry in &resource.body {
-            let (id, value, attributes) = match entry {
+            // `id` は変数比較用のフラットなキー、`bundle_id` は FluentBundle の ID 空間。
+            let (id, bundle_id, value, attributes) = match entry {
                 ast::Entry::Message(message) => (
+                    message.id.name.to_string(),
                     message.id.name.to_string(),
                     message.value.as_ref(),
                     &message.attributes,
                 ),
                 ast::Entry::Term(term) => (
                     format!("-{}", term.id.name),
+                    term.id.name.to_string(),
                     Some(&term.value),
                     &term.attributes,
                 ),
                 _ => continue,
             };
-            if let Some(pattern) = value {
-                record(catalog, duplicates, id.clone(), variables_in(pattern));
+            if !collected.entry_ids.insert(bundle_id.clone()) {
+                collected.duplicates.push(bundle_id);
             }
+            if let Some(pattern) = value {
+                collected.entries.insert(id.clone(), variables_in(pattern));
+            }
+            // 属性名の重複も同じく先勝ちで黙って消えるが、こちらはエントリ内で閉じているので
+            // エントリ単位で見る（重複エントリぶんが二重計上されないように）。
+            let mut seen_attributes = BTreeSet::new();
             for attribute in attributes {
                 let key = format!("{id}.{}", attribute.id.name);
-                record(catalog, duplicates, key, variables_in(&attribute.value));
+                if !seen_attributes.insert(attribute.id.name) {
+                    collected.duplicates.push(key.clone());
+                }
+                collected
+                    .entries
+                    .insert(key, variables_in(&attribute.value));
             }
-        }
-    }
-
-    fn record(
-        catalog: &mut Catalog,
-        duplicates: &mut Vec<String>,
-        key: String,
-        variables: BTreeSet<String>,
-    ) {
-        if catalog.insert(key.clone(), variables).is_some() {
-            duplicates.push(key);
         }
     }
 
@@ -344,23 +356,23 @@ mod tests {
     #[test]
     fn catalogs_have_no_duplicate_message_ids() {
         for locale in locales() {
-            let (_, duplicates) = catalog_for(&locale);
+            let duplicates = catalog_for(&locale).duplicates;
             assert!(
                 duplicates.is_empty(),
-                "{locale}: メッセージ ID が重複している（後の定義が前を黙って上書きする）: {duplicates:?}"
+                "{locale}: ID が重複している（先の定義が残り、後の定義は黙って捨てられる）: {duplicates:?}"
             );
         }
     }
 
     #[test]
     fn all_locales_have_identical_message_keys() {
-        let (reference, _) = catalog_for(REFERENCE_LOCALE);
+        let reference = catalog_for(REFERENCE_LOCALE).entries;
         assert!(
             !reference.is_empty(),
             "基準ロケール {REFERENCE_LOCALE} のカタログが空"
         );
         for locale in comparison_locales() {
-            let (target, _) = catalog_for(&locale);
+            let target = catalog_for(&locale).entries;
             let missing: Vec<&String> = reference
                 .keys()
                 .filter(|key| !target.contains_key(*key))
@@ -378,13 +390,13 @@ mod tests {
 
     #[test]
     fn shared_messages_have_identical_variables() {
-        let (reference, _) = catalog_for(REFERENCE_LOCALE);
+        let reference = catalog_for(REFERENCE_LOCALE).entries;
         assert!(
             !reference.is_empty(),
             "基準ロケール {REFERENCE_LOCALE} のカタログが空"
         );
         for locale in comparison_locales() {
-            let (target, _) = catalog_for(&locale);
+            let target = catalog_for(&locale).entries;
             let mut mismatches = Vec::new();
             for (key, expected) in &reference {
                 if let Some(actual) = target.get(key)
