@@ -254,6 +254,210 @@ pub fn spawn_disk_free_total(
         .is_ok()
 }
 
+/// パスが在るかの 3 値（#1198）。「無い」と「分からない」を分けるための型。
+///
+/// 存在確認の用途は**外部削除の検知**（#552）で、`Missing` はそのまま「表示中フォルダーを畳んで
+/// 祖先へ飛ぶ」という後戻りできない動作に繋がる。ネットワークが一瞬途切れただけで飛ばされては
+/// たまらないので、`Missing` は**確かに無いと分かったときだけ**にする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathPresence {
+    /// 在る（アクセス拒否など「開けないが在る」も含む）。
+    Present,
+    /// 確かに無い。振り分けは [`presence_from_error`] を参照。
+    Missing,
+    /// 判定できない（ネットワーク断・共有消失・タイムアウト等）。**在る側として扱う。**
+    Unknown,
+}
+
+impl PathPresence {
+    /// 「確かに無い」か。フォールバックを起こしてよいのはこれが真のときだけ。
+    pub fn is_missing(self) -> bool {
+        self == PathPresence::Missing
+    }
+}
+
+/// `GetFileAttributesW` の失敗コードを [`PathPresence`] へ振り分ける（#1198）。
+///
+/// Win32 API を呼ばない純粋関数にして、分類の誤りを単体テストで捕まえられるようにしている。
+/// ここが甘いと「ネットワークが一瞬切れただけで表示中フォルダーから飛ばされる」か、逆に
+/// 「本当に消えたのに残骸を表示し続ける」のどちらかになる。
+fn presence_from_error(code: u32) -> PathPresence {
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
+    };
+    // 「その名前のものは無い」と言い切れるコードだけを Missing にする。ERROR_INVALID_DRIVE は
+    // ドライブ自体の割り当てが無い（マップ解除済み）＝表示し続けても意味が無いので Missing 側。
+    //
+    // 残りはすべて Unknown ＝**在る側**。ネットワーク断（ERROR_BAD_NETPATH /
+    // ERROR_NETNAME_DELETED / ERROR_SEM_TIMEOUT 等）は相手が落ちているだけで共有は消えて
+    // いない場合があり、飛ばしてしまうと復帰時に戻れない。アクセス拒否・共有違反は
+    // 「開けないが在る」。未知のコードも同じ扱いにして安全側へ倒す。
+    if code == ERROR_FILE_NOT_FOUND.0
+        || code == ERROR_PATH_NOT_FOUND.0
+        || code == ERROR_INVALID_NAME.0
+        || code == ERROR_INVALID_DRIVE.0
+    {
+        PathPresence::Missing
+    } else {
+        PathPresence::Unknown
+    }
+}
+
+/// verbatim 化すると**意味が変わる**パスか（#1198・PR#1204 レビュー指摘）。
+///
+/// `\\?\` を付けると OS はパスを一切正規化しなくなる。通常名前空間が黙って行っている解決に
+/// 依存したパスをそのまま verbatim 化すると、**別のものを照会して健在なフォルダーを `Missing` に
+/// 化けさせる**。実機で確かめた差は次のとおり（`foo\bar` だけが実在する状態での `GetFileAttributesW`）:
+///
+/// | パス | 通常 | verbatim | `Path::exists()`（置き換え前） |
+/// | --- | --- | --- | --- |
+/// | `foo.\bar`（中間の末尾ピリオド） | OK | err=3 | true |
+/// | `foo \bar`（中間の末尾スペース） | err=3 | err=3 | false |
+/// | `foo\bar.`（末尾ピリオド） | OK | err=2 | true |
+/// | `foo\bar `（末尾スペース） | OK | err=2 | true |
+/// | `foo\.\bar` | OK | err=3 | true |
+///
+/// 置き換え前の `Path::exists()` は通常名前空間の結果と一致する。それを維持するため、
+/// **セグメントが `.` / `..` そのもの**か、**末尾がピリオドまたはスペース**なら変換しない。
+/// 変換しなくても短いパスは通常どおり照会できる（失うのは `MAX_PATH` 超での長パス対応だけで、
+/// この種の名前と長パスが同時に来ることは実質無い）。
+///
+/// 判定に [`std::path::Path::components`] は**使えない**。途中の `.` は正規化されて列挙されない
+/// ため（`C:\foo\.\bar` は `foo`, `bar` の 2 つになる）ガードを素通りする。生の UTF-16 コード単位を
+/// 見るので、サロゲートを壊すこともない（区切りも `.` もスペースも ASCII なので、サロゲートの
+/// 下位単位と取り違える余地が無い）。
+fn relies_on_win32_normalization(units: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    const SPACE: u16 = b' ' as u16;
+    units
+        .split(|&u| u == b'\\' as u16 || u == b'/' as u16)
+        .any(|seg| {
+            seg == [DOT] || seg == [DOT, DOT] || matches!(seg.last(), Some(&DOT) | Some(&SPACE))
+        })
+}
+
+/// パスを Win32 へ渡す UTF-16（NUL 終端）へ変換する。可能なら **extended-length 形式**
+/// （`\\?\C:\…` / `\\?\UNC\server\share\…`）にする（#1198・PR#1204 レビュー指摘）。
+///
+/// # なぜ要るか（実測）
+///
+/// このリポジトリの manifest に `longPathAware` は無いため、通常形式のまま渡すと **`MAX_PATH`
+/// (260) を超えたパスで `GetFileAttributesW` が `ERROR_PATH_NOT_FOUND` を返す**。327 文字の
+/// 実在するディレクトリで実測したところ、通常形式は `INVALID(err=3)`、`\\?\` 付きは
+/// `OK(attrs=0x10)` だった。err=3 は [`presence_from_error`] が `Missing` に振り分けるコード
+/// なので、**健在な深いフォルダーを「消えた」と誤判定して祖先へ飛ばしてしまう**。
+///
+/// 置き換え前の `Path::exists()` は std が内部で同じ変換を行うため長いパスでも正しく `true` を
+/// 返していた。この関数はその挙動を維持するためにある。
+///
+/// # 変換しない場合
+///
+/// verbatim パスは OS 側で正規化されない（`.` / `..` が解決されず、`/` も区切りとして扱われない）。
+/// 変換すると意味が変わってしまうものはそのまま渡す:
+///
+/// - 相対パス（アーカイブ内部パス等）— 起点が無いので verbatim 化できない
+/// - 既に `\\?\` / `\\.\` で始まるもの — 二重に付けない
+/// - 通常名前空間の正規化に依存するもの（[`relies_on_win32_normalization`]）
+///
+/// # 組み立ては UTF-16 コード単位のまま行う（レビュー指摘 P2）
+///
+/// 途中で `to_string_lossy()` を挟むと、Windows で有効な**未対のサロゲート**を含むフォルダー名が
+/// U+FFFD へ置換され、**存在しない別のパス**を `GetFileAttributesW` へ渡すことになる（健在な
+/// フォルダーが `Missing` に化ける）。同じ境界は `terminal_launch.rs` の
+/// `lone_surrogates_in_folder_names_survive` でも守っている。接頭辞の付加も `/`→`\` の置換も
+/// ASCII のコード単位だけを触るので、サロゲートに触れずに済む。
+fn verbatim_wide(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    /// `\\?\`
+    const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+    /// `UNC\`
+    const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, BACKSLASH];
+
+    fn terminated(mut units: Vec<u16>) -> Vec<u16> {
+        units.push(0);
+        units
+    }
+
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+
+    if !path.is_absolute() {
+        return terminated(units);
+    }
+    // 通常名前空間の正規化に依存するパスは verbatim 化すると別のものを指す。
+    if relies_on_win32_normalization(&units) {
+        return terminated(units);
+    }
+
+    // verbatim パスは `/` を区切りとして扱わないので `\` へ揃える。変換する場合にだけ行う
+    // （既に verbatim なパスの `/` は名前の一部かもしれず、触ると別物になる）。
+    let normalized = || -> Vec<u16> {
+        units
+            .iter()
+            .map(|&u| if u == SLASH { BACKSLASH } else { u })
+            .collect()
+    };
+
+    match path.components().next() {
+        // `C:\foo` → `\\?\C:\foo`
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {
+            let mut out = VERBATIM.to_vec();
+            out.extend_from_slice(&normalized());
+            terminated(out)
+        }
+        // `\\server\share\foo` → `\\?\UNC\server\share\foo`（先頭の `\\` を落として `UNC\` を挟む）
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(_, _)) => {
+            let body = normalized();
+            let mut out = VERBATIM.to_vec();
+            out.extend_from_slice(&UNC);
+            // `Prefix::UNC` は先頭が区切り 2 つであることを保証する。
+            out.extend_from_slice(&body[2..]);
+            terminated(out)
+        }
+        // 既に verbatim（`VerbatimDisk` / `VerbatimUNC` / `Verbatim`）・デバイス名などはそのまま。
+        _ => terminated(units),
+    }
+}
+
+/// パスが在るかを **`GetFileAttributesW`** で確かめる（#1198）。
+///
+/// # `Path::exists()` を使わないこと（実測）
+///
+/// `Path::exists()` は `std::fs::metadata` ＝ **`CreateFileW` でハンドルを開く**ため、SMB では
+/// 実 I/O になる。実機のマップネットワークドライブ（`\\NAS\Share` を `L:` へ割り当て）に対し
+/// 1 秒間隔で 25 回叩いた計測では、通常 2〜3ms のところ **13.5s / 20.4s / 27.3s / 47.6s** と
+/// 周期的にブロックした。同じ判定を `GetFileAttributesW`（ハンドルを開かない属性問い合わせ）で
+/// 行うと**全サンプルが 1ms 未満**だった。表示中フォルダーの存在確認 (#552) は 1 秒周期の
+/// `WM_TIMER` から UI スレッドで走るため、前者だとアプリがそのまま数十秒固まる（#1198）。
+///
+/// 未準備メディアや切断済みマップドライブを含み得るので
+/// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
+/// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
+/// エラーモードは**スレッドごと**の設定なので、呼ぶスレッドの中で包む必要がある。
+pub fn path_presence(path: &std::path::Path) -> PathPresence {
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    use windows::core::PCWSTR;
+
+    let wide = verbatim_wide(path);
+    crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            return PathPresence::Present;
+        }
+        presence_from_error(unsafe { windows::Win32::Foundation::GetLastError() }.0)
+    })
+}
+
+/// [`path_presence`] が `Present` を返すか。`Unknown`（判定不能）も在る側として扱う。
+///
+/// 「消えていたら畳む」以外の用途——起動時の復元パスの足切りなど——はこちらを使う。
+pub fn path_probably_exists(path: &std::path::Path) -> bool {
+    !path_presence(path).is_missing()
+}
+
 /// `(空き, 総容量)` を「空き 120.5 GB / 全体 465.8 GB」へ整形する（#680 / #881）。
 ///
 /// ステータスバーのディスクセグメントとドライブバー（ドロップダウン項目・ツールチップ）で
@@ -271,6 +475,197 @@ mod tests {
     use super::*;
     use crate::domain::virtual_path::SearchQuery;
     use std::path::PathBuf;
+
+    #[test]
+    fn presence_from_error_reports_missing_only_when_certain() {
+        use windows::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
+        };
+        // 「その名前のものは無い」と言い切れるコードだけが Missing＝祖先へ畳んでよい。
+        for code in [
+            ERROR_FILE_NOT_FOUND.0,
+            ERROR_PATH_NOT_FOUND.0,
+            ERROR_INVALID_NAME.0,
+            ERROR_INVALID_DRIVE.0,
+        ] {
+            assert_eq!(presence_from_error(code), PathPresence::Missing, "{code}");
+        }
+    }
+
+    #[test]
+    fn presence_from_error_keeps_transient_network_failures_unknown() {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_BAD_NETPATH, ERROR_NETNAME_DELETED, ERROR_SEM_TIMEOUT,
+        };
+        // ネットワークが一瞬途切れた・相手が落ちている・権限が無いだけで表示中フォルダーから
+        // 飛ばされてはいけない。実機のマップネットワークドライブでは `Path::exists()` が
+        // 39.7 秒待った末に「無い」と答える瞬間が実在した（#1198）。
+        for code in [
+            ERROR_BAD_NETPATH.0,
+            ERROR_NETNAME_DELETED.0,
+            ERROR_SEM_TIMEOUT.0,
+            ERROR_ACCESS_DENIED.0,
+        ] {
+            assert_eq!(presence_from_error(code), PathPresence::Unknown, "{code}");
+            assert!(!presence_from_error(code).is_missing());
+        }
+    }
+
+    #[test]
+    fn verbatim_wide_converts_only_what_it_may() {
+        fn text(p: &str) -> String {
+            let w = verbatim_wide(std::path::Path::new(p));
+            String::from_utf16_lossy(&w[..w.len() - 1])
+        }
+        // ドライブ / UNC は extended-length 形式へ。
+        assert_eq!(text(r"C:\foo\bar"), r"\\?\C:\foo\bar");
+        assert_eq!(text(r"\\server\share\foo"), r"\\?\UNC\server\share\foo");
+        // 区切りは `\` へ揃える（verbatim パスは `/` を区切りとして扱わない）。
+        assert_eq!(text("C:/foo/bar"), r"\\?\C:\foo\bar");
+        // 二重付与しない。
+        assert_eq!(text(r"\\?\C:\foo"), r"\\?\C:\foo");
+        // `.` / `..` は verbatim では解決されないので触らない。**途中の `.` も**（`components()` は
+        // これを正規化して落とすため、そちらで判定すると素通りしてしまう）。
+        assert_eq!(text(r"C:\foo\..\bar"), r"C:\foo\..\bar");
+        assert_eq!(text(r"C:\foo\.\bar"), r"C:\foo\.\bar");
+        assert_eq!(text(r"C:/foo/./bar"), r"C:/foo/./bar");
+        assert_eq!(text(r"\\server\share\.\foo"), r"\\server\share\.\foo");
+        assert_eq!(text(r"C:\foo\bar\.."), r"C:\foo\bar\..");
+        // **セグメント末尾のピリオド / スペースも通常名前空間で落とされる**ので変換しない。
+        // verbatim 化すると `foo.` を文字どおり探して、実在する `foo` を取り逃がす。
+        assert_eq!(text(r"C:\foo.\bar"), r"C:\foo.\bar");
+        assert_eq!(text(r"C:\foo\bar."), r"C:\foo\bar.");
+        assert_eq!(text("C:\\foo\\bar "), "C:\\foo\\bar ");
+        assert_eq!(text("C:\\foo \\bar"), "C:\\foo \\bar");
+        // 名前の**途中**のピリオド／スペースは正規化されないので変換してよい。
+        assert_eq!(text(r"C:\a.b\..c\d..e"), r"\\?\C:\a.b\..c\d..e");
+        assert_eq!(text("C:\\a b\\c d"), "\\\\?\\C:\\a b\\c d");
+        // 相対パス（アーカイブ内部パス等）は起点が無いので変換できない。
+        assert_eq!(text(r"docs\readme.txt"), r"docs\readme.txt");
+    }
+
+    /// 途中に `.` を挟んだ実在パスを「消えた」と誤判定しないこと（PR#1204 レビュー指摘）。
+    ///
+    /// verbatim パスでは `.` が解決されないため、`C:\foo\.\bar` を素通しで `\\?\` 化すると
+    /// 実在するのに `Missing` になる。`Path::components()` は途中の `.` を正規化して落とすので、
+    /// そちらでガードすると素通りする——**同じ絵を実ファイルシステムで固定する**。
+    #[test]
+    fn path_presence_handles_dot_segments_in_real_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let inner = tmp.path().join("foo").join("bar");
+        std::fs::create_dir_all(&inner).expect("create_dir_all");
+
+        let dotted = tmp.path().join("foo").join(".").join("bar");
+        assert_eq!(path_presence(&dotted), PathPresence::Present);
+
+        let dotdot = tmp.path().join("foo").join("bar").join("..").join("bar");
+        assert_eq!(path_presence(&dotdot), PathPresence::Present);
+
+        // 実在しないものは `.` を挟んでも Missing のまま（ガードで甘くなっていない）。
+        let gone = tmp.path().join("foo").join(".").join("no-such-child");
+        assert_eq!(path_presence(&gone), PathPresence::Missing);
+    }
+
+    /// 末尾ピリオド / スペースを含むパスで、通常名前空間の解決結果を変えないこと（PR#1204 レビュー指摘）。
+    ///
+    /// 通常名前空間はセグメント末尾のピリオド・スペースを落とすので `foo.\bar` は `foo\bar` を指す。
+    /// verbatim 化するとその正規化が無効になり、実在する `foo` を取り逃がして `Missing` になる。
+    /// **実在する `foo` を `foo.` 経由で照会する**形で、置き換え前の `Path::exists()` と同じ答えに
+    /// なることを実ファイルシステム上で固定する。
+    #[test]
+    fn path_presence_matches_win32_normalization_for_trailing_dot_and_space() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("foo").join("bar")).expect("create_dir_all");
+
+        // 中間セグメントの末尾ピリオド: 通常名前空間では `foo\bar` に解決される。
+        let via_dot = tmp.path().join("foo.").join("bar");
+        assert_eq!(path_presence(&via_dot), PathPresence::Present);
+        // 末尾セグメントのピリオド / スペースも同様。
+        assert_eq!(
+            path_presence(&tmp.path().join("foo").join("bar.")),
+            PathPresence::Present
+        );
+        assert_eq!(
+            path_presence(&tmp.path().join("foo").join("bar ")),
+            PathPresence::Present
+        );
+
+        // いずれも置き換え前の判定（`Path::exists()`）と一致していること。
+        for p in [
+            via_dot,
+            tmp.path().join("foo").join("bar."),
+            tmp.path().join("foo").join("bar "),
+            // 中間セグメントの末尾スペースは通常名前空間でも解決されない（＝どちらも「無い」）。
+            tmp.path().join("foo ").join("bar"),
+        ] {
+            assert_eq!(
+                path_presence(&p) != PathPresence::Missing,
+                p.exists(),
+                "{p:?} は Path::exists() と同じ答えになるべき"
+            );
+        }
+    }
+
+    /// 妥当な UTF-16 でないフォルダー名（未対のサロゲート）を欠落させないこと（PR#1204 レビュー指摘）。
+    ///
+    /// 組み立ての途中で `to_string_lossy()` を挟むとサロゲートが U+FFFD へ置換され、**存在しない
+    /// 別のパス**を `GetFileAttributesW` へ渡す＝健在なフォルダーが `Missing` に化ける。
+    /// `terminal_launch.rs::lone_surrogates_in_folder_names_survive` と同じ境界。
+    #[test]
+    fn verbatim_wide_keeps_lone_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        // `C:\<未対サロゲート>\sub`
+        let raw = [
+            0x0043, 0x003A, 0x005C, 0xD800, 0x005C, 0x0073, 0x0075, 0x0062,
+        ];
+        let dir = OsString::from_wide(&raw);
+        let got = verbatim_wide(std::path::Path::new(&dir));
+
+        let mut expected: Vec<u16> = r"\\?\".encode_utf16().collect();
+        expected.extend_from_slice(&raw);
+        expected.push(0);
+        assert_eq!(got, expected);
+        assert!(!got.contains(&0xFFFD), "置換文字が混ざってはいけない");
+    }
+
+    /// `MAX_PATH`(260) を超える実在フォルダーを「消えた」と誤判定しないこと（PR#1204 レビュー指摘）。
+    ///
+    /// manifest に `longPathAware` が無いため、通常形式のまま `GetFileAttributesW` へ渡すと
+    /// 327 文字の実在ディレクトリで `ERROR_PATH_NOT_FOUND` が返る（実測）。それは `Missing` に
+    /// 振り分けられるコードなので、**健在なフォルダーから勝手に祖先へ飛ぶ**回帰になる。
+    #[test]
+    fn path_presence_handles_paths_longer_than_max_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut deep = tmp.path().to_path_buf();
+        let seg = "s".repeat(40);
+        // 1 階層ずつなら各段は MAX_PATH 内なので、通常の API でも作れる。
+        while deep.to_string_lossy().len() < 320 {
+            deep.push(&seg);
+            std::fs::create_dir(&deep).expect("create_dir");
+        }
+        assert!(deep.to_string_lossy().len() > 260, "前提: MAX_PATH 超");
+
+        assert_eq!(path_presence(&deep), PathPresence::Present);
+        assert!(path_probably_exists(&deep));
+
+        // 同じ長さでも実在しないものは Missing のまま（変換で判定が甘くなっていない）。
+        let gone = deep.join("no-such-child");
+        assert_eq!(path_presence(&gone), PathPresence::Missing);
+    }
+
+    #[test]
+    fn path_presence_reports_real_paths() {
+        // 実在するローカルディレクトリは Present、明らかに無い名前は Missing。
+        let tmp = std::env::temp_dir();
+        assert_eq!(path_presence(&tmp), PathPresence::Present);
+        assert!(path_probably_exists(&tmp));
+
+        let missing = tmp.join("nextfiler-1198-does-not-exist");
+        assert_eq!(path_presence(&missing), PathPresence::Missing);
+        assert!(!path_probably_exists(&missing));
+    }
 
     #[test]
     fn test_supports_apply_view_props_allows_real_directories() {

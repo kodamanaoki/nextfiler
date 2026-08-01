@@ -125,16 +125,13 @@ impl DirWatcherController {
         }
     }
 
-    /// 表示中ローカルフォルダー自身が外部で削除/リネームされていないか確認し、消えていれば
-    /// 最寄りの存在する祖先へナビゲートする (#552)。フォールバックした場合は `true` を返し、
-    /// 呼び出し側（`AppMessage::FsChanged` ハンドラ）は差分適用をスキップする。
+    /// ペインが表示中の**実ローカルディレクトリ**（存在確認・監視の対象になるパス）。
     ///
-    /// 親ディレクトリ監視 (#552) は self-watcher が報告できない自身の削除/リネームでも通知を
-    /// 飛ばすが、通知はあくまで「再確認のきっかけ」であり、存在確認 (`exists`) が真の判定。
-    /// これにより親通知の取りこぼし（深い階層の一括削除等）にも頑健になる。非ローカル表示や
-    /// フォルダーが健在な場合は `false`（従来の差分適用へ進む）。
-    pub fn handle_self_deletion(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
-        let current = state
+    /// 疑似 Physical パス（`onedrive-root://` 等）は `is_absolute=false` で、実ローカル
+    /// ディレクトリではなく `ReadDirectoryChangesW` でも監視できないため非ローカル扱いにする
+    /// （ツリー監視 `reconcile_tree_watchers` と同じガード）。クラウド/アーカイブ/Shell も `None`。
+    fn watched_local_path(state: &WindowState, pane_index: usize) -> Option<std::path::PathBuf> {
+        state
             .ui
             .pane_manager
             .panes
@@ -144,24 +141,61 @@ impl DirWatcherController {
                     .navigator
                     .get_current_path()
                     .as_physical_path()
-                    // 疑似 Physical パス（onedrive-root:// 等）は is_absolute=false。実ローカル
-                    // ディレクトリではなく ReadDirectoryChangesW で監視できないため非ローカル
-                    // 扱いにする（ツリー監視 reconcile_tree_watchers と同じガード）。
                     .filter(|p| p.is_absolute())
             })
-            .cloned();
+            .cloned()
+    }
+
+    /// 表示中ローカルフォルダー自身が外部で削除/リネームされていないか確認し、消えていれば
+    /// 最寄りの存在する祖先へナビゲートする (#552)。フォールバックした場合は `true` を返し、
+    /// 呼び出し側（`AppMessage::FsChanged` ハンドラ）は差分適用をスキップする。
+    ///
+    /// 親ディレクトリ監視 (#552) は self-watcher が報告できない自身の削除/リネームでも通知を
+    /// 飛ばすが、通知はあくまで「再確認のきっかけ」であり、存在確認が真の判定。これにより親通知の
+    /// 取りこぼし（深い階層の一括削除等）にも頑健になる。非ローカル表示やフォルダーが健在な場合は
+    /// `false`（従来の差分適用へ進む）。
+    ///
+    /// **判定は [`path_presence`] を使い、`Path::exists()` は使わない (#1198)。** 後者は
+    /// `CreateFileW` でハンドルを開くため、ネットワークドライブでは数十秒返らないことがある。
+    /// ここは差分適用の可否をその場で決める同期経路なので、判定自体が軽くなければならない。
+    /// 周期タイマーからの確認は同期では呼ばず [`Self::check_panes_self_deletion`] を通す。
+    ///
+    /// [`path_presence`]: crate::presentation::utils::path_presence
+    pub fn handle_self_deletion(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
         // 非ローカル表示は対象外（クラウド/アーカイブ/Shell）。
-        let Some(current) = current else {
+        let Some(current) = DirWatcherController::watched_local_path(state, pane_index) else {
             return false;
         };
-        if current.exists() {
+        // 「確かに消えている」ときだけ畳む。ネットワーク断など判定不能は健在扱い（#1198）。
+        if !crate::presentation::utils::path_presence(&current).is_missing() {
             return false;
         }
+        // 最寄りの存在する祖先へフォールバックする。祖先探索はここで初めて走る（消えていると
+        // 分かったときだけの経路なので、健在時のコストはゼロ）。
+        DirWatcherController::apply_fallback(state, window, pane_index, || {
+            nearest_existing_ancestor(&current, |p| {
+                !crate::presentation::utils::path_presence(p).is_missing()
+            })
+        });
+        true
+    }
+
+    /// 「消えている」と判定されたペインを祖先へ移す (#552)。同期経路
+    /// （[`Self::handle_self_deletion`]）と背景確認の完了（[`Self::handle_existence_probed`]）で
+    /// **判定後の振る舞いを 1 か所に揃える**ための共有点。
+    ///
+    /// `ancestor` を遅延で受けるのは、下の in-flight ガードに掛かるときに祖先探索の
+    /// ファイルシステム問い合わせごと省くため。
+    fn apply_fallback(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        ancestor: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) {
         // 消えているが、既にこのペインで列挙が進行中ならフォールバックを再投入しない
         // (#552 PR #555 P1)。削除済みフォルダーは列挙完了まで `current_path` が更新されない
         // ため、存在確認タイマーが毎秒 `request_navigation` を再実行すると in-flight の祖先列挙を
         // キャンセルし続け、低速 FS（ネットワーク/巨大ディレクトリ）でフォールバックが完了しない。
-        // 「消えている」ことは確定なので差分適用はスキップさせる（`true` を返す）。
         if state
             .ui
             .pane_manager
@@ -169,12 +203,11 @@ impl DirWatcherController {
             .get(pane_index)
             .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
         {
-            return true;
+            return;
         }
-        // 最寄りの存在する祖先を探してフォールバックナビする。祖先が全滅（理論上ドライブ消失）
-        // なら何もしない（残骸は残るが無理に遷移先を作らない）。
-        let Some(ancestor) = nearest_existing_ancestor(&current, |p| p.exists()) else {
-            return true;
+        // 祖先が全滅（理論上ドライブ消失）なら何もしない（残骸は残るが無理に遷移先を作らない）。
+        let Some(ancestor) = ancestor() else {
+            return;
         };
         NavigationController::navigate_to_path(
             state,
@@ -183,17 +216,103 @@ impl DirWatcherController {
             VirtualPath::from_physical(ancestor),
             None,
         );
-        true
     }
 
-    /// 全ペインについて [`handle_self_deletion`](Self::handle_self_deletion) を実行する (#552)。
+    /// 全ペインの表示中フォルダーが健在かを**背景スレッドで**確かめ始める (#552 / #1198)。
     /// 親より上の階層の外部削除は監視で検知できないため、存在確認タイマー (`WM_TIMER`) から
-    /// 定期的に呼び、表示中ローカルフォルダーが消えていれば最寄りの祖先へフォールバックさせる。
+    /// 毎秒呼ばれる。
+    ///
+    /// **UI スレッドはここでファイルシステム API を一切呼ばない。** 判定を軽い
+    /// `GetFileAttributesW` へ移してもなお、ネットワーク越しの問い合わせを毎秒 UI スレッドで
+    /// 回すのは #1192 で踏んだのと同じ賭けになる。結果は
+    /// `AppMessage::FolderExistenceProbed` として戻り、[`Self::handle_existence_probed`] が
+    /// 受ける。ワーカーはペインごとに 1 本だけ（`folder_existence` の引換券）。
     pub fn check_panes_self_deletion(state: &mut WindowState, window: HWND) {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+
+        let hwnd_raw = window.0 as isize;
         let pane_count = state.ui.pane_manager.panes.len();
         for pane_index in 0..pane_count {
-            DirWatcherController::handle_self_deletion(state, window, pane_index);
+            // 非ローカル表示は対象外。列挙が進行中のペインもフォールバックできない
+            // （PR #555 P1）ので確認ごと省く。
+            let Some(path) = DirWatcherController::watched_local_path(state, pane_index) else {
+                continue;
+            };
+            if state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
+            {
+                continue;
+            }
+            crate::presentation::windows::window_state::folder_existence::begin_probe(
+                &state.ui.folder_existence,
+                pane_index,
+                |ticket| {
+                    let probe_path = path.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("nf-folder-exists".to_string())
+                        .spawn(move || {
+                            // 祖先探索も含めてワーカー側で済ませる。祖先を辿る分だけ
+                            // ファイルシステムを叩くので、UI スレッドへ戻してからでは遅い。
+                            let fallback = DirWatcherController::probe_fallback(&probe_path);
+                            // 先に印を下ろす。UI が結果を受けて次の確認を起こせるようにしてから通知する。
+                            drop(ticket);
+                            if hwnd_raw != 0 {
+                                post_app_message(
+                                    HWND(hwnd_raw as *mut _),
+                                    AppMessage::FolderExistenceProbed {
+                                        pane_index,
+                                        path: probe_path,
+                                        fallback,
+                                    },
+                                );
+                            }
+                        });
+                    // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路なので
+                    // プロセスごと落ちる）。`Builder` で受けて次のタイマーに委ねる。
+                    if let Err(e) = spawned {
+                        log::warn!("Failed to spawn folder existence probe: {e}");
+                    }
+                },
+            );
         }
+    }
+
+    /// 背景スレッドで走る存在確認の本体 (#1198)。`path` が確かに消えていれば遡るべき祖先を返し、
+    /// 健在・判定不能・祖先も全滅なら `None`（何もしない）。
+    fn probe_fallback(path: &std::path::Path) -> Option<std::path::PathBuf> {
+        use crate::presentation::utils::path_presence;
+        if !path_presence(path).is_missing() {
+            return None;
+        }
+        nearest_existing_ancestor(path, |p| !path_presence(p).is_missing())
+    }
+
+    /// 背景の存在確認（#1198）の結果を受け取る。
+    ///
+    /// 確認中にそのペインが別の場所へ移っていれば捨てる（今いる場所と無関係な祖先へ飛ばさない）。
+    /// `fallback` が `None` なのは健在・判定不能・祖先全滅のいずれかで、どれも何もしないのが正しい。
+    pub fn handle_existence_probed(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: std::path::PathBuf,
+        fallback: Option<std::path::PathBuf>,
+    ) {
+        if fallback.is_none() {
+            return;
+        }
+        if DirWatcherController::watched_local_path(state, pane_index).as_deref()
+            != Some(path.as_path())
+        {
+            return;
+        }
+        DirWatcherController::apply_fallback(state, window, pane_index, || fallback);
     }
 
     /// `AppMessage::FsChanged` 受信時にペインの監視イベントをドレインし、リストへ差分適用する (#548)。
@@ -465,7 +584,83 @@ fn nearest_existing_ancestor(
 mod tests {
     use super::*;
     use crate::domain::watcher::FsEvent;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, enable_role_resolve_jobs,
+    };
     use std::path::PathBuf;
+
+    /// 表示中フォルダーが消えていても、周期タイマーの経路は **UI スレッドでは畳まない** (#1198)。
+    ///
+    /// 存在確認は背景スレッドへ出すので、`check_panes_self_deletion` から戻った直後には
+    /// まだ何も起きていないのが正しい。同期実装ならローカル FS は 0ms で「無い」と答えるため
+    /// **必ずその場でフォールバックの列挙が投入される**＝速いドライブでも非同期性を検出できる
+    /// （#1192 の「直後に値が `None`」と同じ型のテスト）。
+    ///
+    /// 対照として、差分適用の可否をその場で決める同期経路（`AppMessage::FsChanged` 由来）は
+    /// 従来どおりその場で畳むことも見る。両者が同じ判定に基づいて別の起こし方をしている、という
+    /// のがこの修正の要なので、片方だけでは配線の取り違えを捕まえられない。
+    #[test]
+    fn periodic_existence_check_does_not_fall_back_synchronously() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        // 実在しないローカルパスを表示中にする。祖先の `C:\` は実在するのでフォールバック先はある。
+        let gone = PathBuf::from("C:\\nextfiler-1198-does-not-exist");
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(gone));
+
+        DirWatcherController::check_panes_self_deletion(&mut state, window);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "周期タイマーの存在確認は背景で走るべきで、その場ではフォールバックしない"
+        );
+
+        assert!(
+            DirWatcherController::handle_self_deletion(&mut state, window, 0),
+            "同期経路は「消えている」と判定すべき"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "同期経路はその場で祖先への列挙を投入する"
+        );
+    }
+
+    /// 背景確認の結果は、**確認中に移動していれば捨てる** (#1198)。
+    ///
+    /// 数十秒かかりうる確認なので、戻ってきた頃には別の場所を見ていることがある。照合しないと
+    /// 「今いる場所と無関係な祖先へ勝手に飛ぶ」ことになる。
+    #[test]
+    fn existence_probe_result_is_dropped_when_pane_moved_away() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+
+        // 確認したのは `C:\gone` だが、今は `C:\` を見ている（= create_test_state の初期パス）。
+        DirWatcherController::handle_existence_probed(
+            &mut state,
+            window,
+            0,
+            PathBuf::from("C:\\gone"),
+            Some(PathBuf::from("C:\\")),
+        );
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "確認中に移動していれば結果は捨てるべき"
+        );
+    }
 
     fn renamed(old: &str, new: &str) -> FsEvent {
         FsEvent::Renamed {

@@ -72,6 +72,7 @@ cargo build --release
 | [機能仕様](specs/features.md)                   | ファイルシステム対応・実行モデル等 |
 | [開発者ガイド](development/guide.md)            | コーディング規約・Git 運用・CI・テスト戦略 |
 | [テスト戦略の詳細](development/testing_strategy.md) | テストの分類・書き方           |
+| [UI スレッド停止の計測](development/ui_thread_stall_measurement.md) | 応答しなくなる時間の実測手順 |
 | [リリース手順](development/release.md)          | タグ付け・成果物の公開             |
 | [TODO](development/todo.md)                     | 未実装機能一覧                     |
 

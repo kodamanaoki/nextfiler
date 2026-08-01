@@ -73,6 +73,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             theme_state: ThemeState::new(Theme::new(&None)),
             search_state: SearchState::default(),
             disk_space: Default::default(),
+            folder_existence: Default::default(),
             main_window: None,
             processing_tasks_count: 0,
             progress_dialog: None,

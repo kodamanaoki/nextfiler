@@ -339,6 +339,19 @@ pub unsafe fn handle(
                     }
                 }
             }
+            // 表示中フォルダーの背景存在確認（#1198）の完了。消えていた場合だけ祖先へ移る。
+            AppMessage::FolderExistenceProbed {
+                pane_index,
+                path,
+                fallback,
+            } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    DirWatcherController::handle_existence_probed(
+                        state, hwnd, pane_index, path, fallback,
+                    );
+                }
+            }
             AppMessage::TreeFsChanged => {
                 if !state_ptr.is_null() {
                     unsafe {
