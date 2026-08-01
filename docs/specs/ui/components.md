@@ -166,7 +166,9 @@ if state.is_null() { return DefWindowProcW(hwnd, msg, wp, lp); }
 
 ### DPI スケーリング
 
-すべてのピクセル値は 96dpi 基準の定数として定義し、描画・レイアウト時に変換します。定数の置き場所は 2 段構えで、**ウィンドウ配置に関わる共通のレイアウト定数**は `presentation/constants.rs` の `layout`（`TOOLBAR_HEIGHT` / `STATUS_BAR_HEIGHT` / `header_band_height` など）、**コンポーネント固有の寸法は各実装のファイル内**です（`info_tip.rs` の `PAD_X` / `MAX_CONTENT_WIDTH`、`toast_notification.rs` の `TOAST_WIDTH`、`preview_host.rs` の `PADDING`、`date_time_field/renderer.rs` の `SPIN_WIDTH` など）。
+ピクセル寸法は原則として 96dpi 基準で扱い、描画・レイアウト時に現在の DPI へ換算します。名前付き定数の置き場所は 2 段構えで、**ウィンドウ配置に関わる共通のレイアウト定数**は `presentation/constants.rs` の `layout`（`TOOLBAR_HEIGHT` / `STATUS_BAR_HEIGHT` / `header_band_height` など）、**コンポーネント固有の寸法は各実装のファイル内**です（`info_tip.rs` の `PAD_X` / `MAX_CONTENT_WIDTH`、`toast_notification.rs` の `TOAST_WIDTH`、`preview_host.rs` の `PADDING`、`date_time_field/renderer.rs` の `SPIN_WIDTH` など）。
+
+ただし**すべてが名前付き定数というわけではありません**。`drive_bar/layout.rs` の `scale(4)`、`preview_host.rs` の `20 * dpi as i32 / 96`、`breadcrumb_bar.rs` の文字幅近似 `8 * dpi / 96` のように、その場限りの寸法は直値で書かれています。96dpi 基準で書いて換算する規約が守られていれば、定数化までは求めていません。
 
 ```rust
 // Theme::scale と各コンポーネントの私的ヘルパーはどちらもこの式
