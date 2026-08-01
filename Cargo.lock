@@ -2013,6 +2013,7 @@ dependencies = [
  "embed-resource",
  "encoding_rs",
  "flate2",
+ "fluent-syntax",
  "futures-core",
  "hadris-iso",
  "i18n-embed",
