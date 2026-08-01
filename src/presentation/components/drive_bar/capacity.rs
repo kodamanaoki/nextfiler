@@ -15,7 +15,9 @@
 //!
 //! 同じドライブへの問い合わせは**同時 1 本**に絞る（[`begin_probe`]）。hover は島からの離脱・
 //! 再進入のたびに走るため、絞らないと遅いドライブ上でマウスを往復させるだけでスレッドが
-//! 際限なく積み上がる。ついでに、遅れて返った古い結果が新しい結果を上書きすることも防げる。
+//! 際限なく積み上がる。さらにドライブ構成には**世代**を持たせ（[`clear_cache`] で進む）、
+//! 問い合わせ中にホットプラグで再構築が起きたら旧ワーカーの結果を捨てる。捨てないと、
+//! ドライブ文字が別デバイスへ再割り当てされたときに旧デバイスの容量が復活する。
 //!
 //! # UI スレッドを塞がないこと（実測）
 //!
@@ -56,6 +58,12 @@ pub(crate) struct CapacityState {
     values: HashMap<String, (u64, u64)>,
     /// 問い合わせ中のドライブ。同じドライブへ重複してワーカーを起こさないための印。
     in_flight: HashSet<String>,
+    /// ドライブ構成の世代。[`clear_cache`] で進む。ワーカーは開始時の世代を持ち歩き、完了時に
+    /// **一致するときだけ**結果を反映する。
+    ///
+    /// これが無いと、遅いドライブの問い合わせ中にホットプラグ（#661）でドライブ文字が別デバイス
+    /// へ再割り当てされたとき、**旧デバイスの容量がクリア後に復活する**。
+    generation: u64,
 }
 
 pub(crate) type CapacityCache = Arc<Mutex<CapacityState>>;
@@ -64,17 +72,19 @@ pub(crate) fn new_cache() -> CapacityCache {
     CapacityCache::default()
 }
 
-/// `drive` の問い合わせを開始してよいか。開始できるなら印を立てて `true` を返す。
+/// `drive` の問い合わせを開始してよいか。開始できるなら印を立て、**そのときの世代**を返す。
 ///
-/// **既に問い合わせ中なら `false`**（重複起動しない）。hover は島からの離脱・再進入のたびに
+/// **既に問い合わせ中なら `None`**（重複起動しない）。hover は島からの離脱・再進入のたびに
 /// 起きるため、印を立てないと 5.8 秒級のリモートドライブ上でマウスを往復させるだけで同じ
-/// `GetDiskFreeSpaceExW` を待つスレッドが際限なく積み上がる。ドライブごとに同時 1 本へ絞ることで、
-/// 遅れて返った古い結果が新しい結果を上書きする（＝世代の逆転）ことも同時に防げる。
-fn begin_probe(cache: &CapacityCache, drive: &str) -> bool {
-    match cache.lock() {
-        Ok(mut state) => state.in_flight.insert(drive.to_string()),
-        Err(_) => false,
+/// `GetDiskFreeSpaceExW` を待つスレッドが際限なく積み上がる。
+///
+/// 返した世代は [`finish_probe`] へそのまま渡すこと。
+fn begin_probe(cache: &CapacityCache, drive: &str) -> Option<u64> {
+    let mut state = cache.lock().ok()?;
+    if !state.in_flight.insert(drive.to_string()) {
+        return None;
     }
+    Some(state.generation)
 }
 
 /// 問い合わせ結果を反映し、[`begin_probe`] の印を下ろす。
@@ -82,10 +92,17 @@ fn begin_probe(cache: &CapacityCache, drive: &str) -> bool {
 /// **取得できなかったドライブはキャッシュから消す。** 更新しないだけだと、一度成功したドライブが
 /// 切断・メディア排出・一時エラーになった後も旧容量を出し続け、「取得できないドライブは名前のみ／
 /// ツールチップなし」という契約が破れる。
-fn finish_probe(cache: &CapacityCache, drive: &str, probed: Option<(u64, u64)>) {
+///
+/// **世代が進んでいたら何もしない。** そのワーカーが見ていたのは今とは別のドライブ構成なので、
+/// 値を書けば消したはずの旧デバイスの容量が復活する。印も触らない — [`clear_cache`] が印ごと
+/// 流しており、今ある印は**新しい**問い合わせのものだから（下ろすと同時 1 本の不変条件が壊れる）。
+fn finish_probe(cache: &CapacityCache, drive: &str, probed: Option<(u64, u64)>, generation: u64) {
     let Ok(mut state) = cache.lock() else {
         return;
     };
+    if state.generation != generation {
+        return;
+    }
     match probed {
         Some(value) => {
             state.values.insert(drive.to_string(), value);
@@ -97,13 +114,27 @@ fn finish_probe(cache: &CapacityCache, drive: &str, probed: Option<(u64, u64)>) 
     state.in_flight.remove(drive);
 }
 
-/// キャッシュを空にする。ドライブ構成の作り直し（ホットプラグ #661 の `clear_drives`）で呼ぶ。
+/// スレッドを起こせなかった問い合わせの印を下ろす。**値には触らない** — 問い合わせに失敗した
+/// わけではないので、既知の容量を消す理由がない。
+fn cancel_probe(cache: &CapacityCache, drive: &str, generation: u64) {
+    if let Ok(mut state) = cache.lock()
+        && state.generation == generation
+    {
+        state.in_flight.remove(drive);
+    }
+}
+
+/// キャッシュを空にして世代を進める。ドライブ構成の作り直し（ホットプラグ #661 の
+/// `clear_drives`）で呼ぶ。
 ///
-/// 同じドライブ文字が別のデバイスへ再割り当てされうるため、持ち越すと**別デバイスの容量**を
-/// 出してしまう。問い合わせ中の印は残す（進行中のワーカーがそれを頼りに印を下ろすため）。
+/// 同じドライブ文字が別のデバイスへ再割り当てされうるため、値を持ち越すと**別デバイスの容量**を
+/// 出してしまう。進行中の印も流す。残すと、旧デバイス向けのワーカーが終わるまで新しい問い合わせが
+/// 始められない。世代を進めることで、その旧ワーカーが後から結果を書き戻すこともできなくなる。
 pub(crate) fn clear_cache(cache: &CapacityCache) {
     if let Ok(mut state) = cache.lock() {
         state.values.clear();
+        state.in_flight.clear();
+        state.generation = state.generation.wrapping_add(1);
     }
 }
 
@@ -134,9 +165,9 @@ pub(crate) fn probe(
     let mut spawned = 0usize;
     for drive in drives {
         // 既に問い合わせ中のドライブは飛ばす。値は進行中のワーカーがキャッシュへ入れる。
-        if !begin_probe(cache, drive) {
+        let Some(generation) = begin_probe(cache, drive) else {
             continue;
-        }
+        };
         let key = drive.clone();
         let worker_drive = drive.clone();
         let worker_cache = Arc::clone(cache);
@@ -149,17 +180,13 @@ pub(crate) fn probe(
                 let probed = with_fail_critical_errors(|| {
                     disk_free_total(std::path::Path::new(&worker_drive))
                 });
-                finish_probe(&worker_cache, &worker_drive, probed);
+                finish_probe(&worker_cache, &worker_drive, probed, generation);
                 let _ = worker_tx.send(());
             });
         match spawn_result {
             Ok(_) => spawned += 1,
             // 起こせなかったら印を下ろす。残したままだとそのドライブが二度と問い合わされない。
-            Err(_) => {
-                if let Ok(mut state) = cache.lock() {
-                    state.in_flight.remove(&key);
-                }
-            }
+            Err(_) => cancel_probe(cache, &key, generation),
         }
     }
     drop(tx); // 全ワーカーが落ちたら recv がすぐ返るように、こちら側の送信端を手放す。
@@ -325,12 +352,12 @@ mod tests {
         // 更新しないだけだと「取得できないドライブは名前のみ」の契約が破れ、無くなったドライブの
         // 古い数字を出し続ける。
         let cache = new_cache();
-        assert!(begin_probe(&cache, "L:\\"));
-        finish_probe(&cache, "L:\\", Some((10, 20)));
+        let generation = begin_probe(&cache, "L:\\").expect("1 本目は開始できる");
+        finish_probe(&cache, "L:\\", Some((10, 20)), generation);
         assert_eq!(snapshot(&cache).get("L:\\"), Some(&(10, 20)));
 
-        assert!(begin_probe(&cache, "L:\\"));
-        finish_probe(&cache, "L:\\", None);
+        let generation = begin_probe(&cache, "L:\\").expect("完了後は再び開始できる");
+        finish_probe(&cache, "L:\\", None, generation);
         assert!(
             !snapshot(&cache).contains_key("L:\\"),
             "取得失敗後も旧容量が残っている"
@@ -342,15 +369,55 @@ mod tests {
         // hover は島からの離脱・再進入のたびに来る。印が無いと 5.8 秒級のリモートドライブ上で
         // マウスを往復させるだけで同じ問い合わせのスレッドが際限なく積み上がる。
         let cache = new_cache();
-        assert!(begin_probe(&cache, "L:\\"), "1 本目は開始できる");
-        assert!(!begin_probe(&cache, "L:\\"), "進行中なら重複起動しない");
+        let generation = begin_probe(&cache, "L:\\").expect("1 本目は開始できる");
         assert!(
-            begin_probe(&cache, "C:\\"),
+            begin_probe(&cache, "L:\\").is_none(),
+            "進行中なら重複起動しない"
+        );
+        assert!(
+            begin_probe(&cache, "C:\\").is_some(),
             "別ドライブは独立して開始できる"
         );
 
-        finish_probe(&cache, "L:\\", None);
-        assert!(begin_probe(&cache, "L:\\"), "完了後は再び開始できる");
+        finish_probe(&cache, "L:\\", None, generation);
+        assert!(
+            begin_probe(&cache, "L:\\").is_some(),
+            "完了後は再び開始できる"
+        );
+    }
+
+    #[test]
+    fn stale_worker_cannot_resurrect_a_value_after_a_rebuild() {
+        // 遅い E: の問い合わせ中に WM_DEVICECHANGE で一覧が再構築され、E: が別デバイスへ割り当て
+        // 直された場面。旧ワーカーが後から成功を書き戻すと、消したはずの**別デバイスの容量**が
+        // 復活する。世代が進んでいれば書き戻せないこと。
+        let cache = new_cache();
+        let stale = begin_probe(&cache, "E:\\").expect("開始できる");
+        clear_cache(&cache);
+        finish_probe(&cache, "E:\\", Some((1, 2)), stale);
+        assert!(
+            !snapshot(&cache).contains_key("E:\\"),
+            "旧世代のワーカーが値を復活させている"
+        );
+    }
+
+    #[test]
+    fn rebuild_lets_a_new_probe_start_without_waiting_for_the_stale_one() {
+        // `clear_cache` が印を残すと、旧デバイス向けの遅いワーカーが終わるまで新しい問い合わせを
+        // 始められない。印ごと流すこと。
+        let cache = new_cache();
+        let stale = begin_probe(&cache, "E:\\").expect("開始できる");
+        clear_cache(&cache);
+        let fresh = begin_probe(&cache, "E:\\").expect("再構築後はすぐ開始できる");
+        assert_ne!(stale, fresh, "世代が進んでいない");
+
+        // 旧ワーカーの完了が、**新しい**問い合わせの印を下ろしてしまわないこと
+        // （下ろすと同じドライブへ 2 本目が走り、同時 1 本の不変条件が壊れる）。
+        finish_probe(&cache, "E:\\", Some((1, 2)), stale);
+        assert!(
+            begin_probe(&cache, "E:\\").is_none(),
+            "旧世代の完了が新しい問い合わせの印を下ろしている"
+        );
     }
 
     #[test]
@@ -358,8 +425,8 @@ mod tests {
         // ホットプラグ再構築（`clear_drives`）では、同じドライブ文字が別デバイスへ割り当て
         // 直されうる。持ち越すと別デバイスの容量を出す。
         let cache = new_cache();
-        assert!(begin_probe(&cache, "E:\\"));
-        finish_probe(&cache, "E:\\", Some((1, 2)));
+        let generation = begin_probe(&cache, "E:\\").expect("開始できる");
+        finish_probe(&cache, "E:\\", Some((1, 2)), generation);
         clear_cache(&cache);
         assert!(!snapshot(&cache).contains_key("E:\\"));
     }
@@ -370,8 +437,8 @@ mod tests {
         // 載っている項目は、後続の probe が返すスナップショットにも必ず含まれる。
         // ワーカーの完走時間に依存させない（負荷で揺れない）よう、対象ドライブは空で検証する。
         let cache = new_cache();
-        assert!(begin_probe(&cache, "Z:\\"));
-        finish_probe(&cache, "Z:\\", Some((10, 20)));
+        let generation = begin_probe(&cache, "Z:\\").expect("開始できる");
+        finish_probe(&cache, "Z:\\", Some((10, 20)), generation);
         let carried = probe(&[], &cache, Duration::ZERO);
         assert_eq!(
             carried.get("Z:\\"),
