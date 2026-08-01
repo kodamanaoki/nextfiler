@@ -2,42 +2,75 @@
 
 ## 概要
 
-UI コンポーネントの一覧です。多くは `src/presentation/components/` 以下にありますが、ファイル一覧・フォルダツリーはオーナードロー統一ビュー `src/presentation/itemviews/`（`ItemListView`）が担います。各コンポーネントの詳細は個別の仕様書を参照してください。
+UI コンポーネントの一覧です。多くは `src/presentation/components/` 以下にありますが、ファイル一覧・フォルダツリーはオーナードロー統一ビュー `src/presentation/itemviews/`（`ItemListView`）が担います。専用の仕様書があるものは仕様書列から辿ってください（列が `—` のものは本書の記述が唯一です）。
+
+ダイアログ内のコントロールは `src/presentation/dialogs/` の管轄で、本書では扱いません（例外は `DateTimeField`。実装は `components/` にありますが、使うのはダイアログだけです）。
 
 ---
 
 ## コンポーネント一覧
 
-| コンポーネント | 仕様書 | Win32 コントロール | トレイト |
-| --- | --- | --- | --- |
-| ListView | [listview.md](listview.md) | オーナードロー統一ビュー `ItemListView`（リストモード） | `ListViewOperation` |
-| TreeView | [treeview.md](treeview.md) | オーナードロー統一ビュー `ItemListView`（ツリーモード） | `TreeViewOperation` |
-| TabControl | [tab_control.md](tab_control.md) | カスタム `NextfilerTabBar` | `TabControlOperation` |
-| AddressBar | [address_bar.md](address_bar.md) | `WC_COMBOBOX`（`CBS_DROPDOWN`） | `AddressBarOperation` |
-| DriveBar | [drive_bar.md](drive_bar.md) | カスタム `NextfilerDriveBar`（自前描画） | `DriveBarOperation` |
-| StatusBar | [status_bar.md](status_bar.md) | `STATUSCLASSNAMEW` | `StatusBarOperation` |
-| Toolbar | [toolbar.md](toolbar.md) | カスタム `NextfilerCommandBar`（自前描画） | `ToolbarOperation` |
-| ToastNotification | [toast_notification.md](toast_notification.md) | カスタム `NextFilerToast` | なし |
+| コンポーネント | 実装 | 仕様書 | ウィンドウクラス | トレイト |
+| --- | --- | --- | --- | --- |
+| ListView | `itemviews/item_list_view.rs` | [listview.md](listview.md) | 自前 `NextFilerItemListView`（リストモード） | `ListViewOperation` |
+| TreeView | `itemviews/item_list_view.rs` | [treeview.md](treeview.md) | 自前 `NextFilerItemListView`（ツリーモード） | `TreeViewOperation` |
+| TabControl | `components/tab_control.rs` | [tab_control.md](tab_control.md) | 自前 `NextfilerTabBar` | `TabControlOperation` |
+| AddressBar（Omnibar #644） | `components/address_bar.rs` | [address_bar.md](address_bar.md) | システム `COMBOBOX`（`CBS_DROPDOWN` / `WS_BORDER` / `WS_VSCROLL`） | `AddressBarOperation` |
+| BreadcrumbBar（#676） | `components/breadcrumb_bar.rs` | [address_bar.md](address_bar.md) | 自前 `NextfilerBreadcrumbBar` | `BreadcrumbBarOperation` |
+| Toolbar＝コマンドバー（#677） | `components/toolbar.rs` | [toolbar.md](toolbar.md) | 自前 `NextfilerCommandBar` | `ToolbarOperation` |
+| DriveBar（#832） | `components/drive_bar.rs` | [drive_bar.md](drive_bar.md) | 自前 `NextfilerDriveBar` | `DriveBarOperation` |
+| StatusBar | `components/status_bar.rs` | [status_bar.md](status_bar.md) | システム `STATUSCLASSNAMEW`（`CCS_NORESIZE`） | `StatusBarOperation` |
+| CloudStatusIcons | `components/cloud_status_icons.rs` | [status_bar.md](status_bar.md) | 独自クラス無し（ステータスバーのオーナードロー区画へ直接描画）＋ `TOOLTIPS_CLASS` | なし |
+| PreviewHost（#795） | `components/preview_host.rs` | — | 自前 `NextFilerPreviewHost`（`WS_CHILD`） | なし |
+| QuickLookWindow（#40） | `components/quick_look_window.rs` | — | 自前 `NextFilerQuickLook`（`WS_POPUP`・トップレベル） | なし |
+| ToastNotification | `components/toast_notification.rs` | [toast_notification.md](toast_notification.md) | 自前 `NextFilerToast`（`WS_POPUP` ×N） | なし |
+| InfoTip（#896） | `components/info_tip.rs` | — | 自前 `NextFilerInfoTip`（`WS_POPUP`） | なし |
+| Tooltip | `components/tooltip.rs` | [toolbar.md](toolbar.md) | システム `TOOLTIPS_CLASS` | なし |
+| DateTimeField（#996） | `components/date_time_field.rs` | [dialogs/properties.md](dialogs/properties.md) | 自前 `NextfilerDateTimeField` | `DateTimeFieldOperation` |
+
+- ウィンドウクラス名はクラス登録時に渡している実文字列です。`Nextfiler*` と `NextFiler*` の綴りが混在しているため、参照するときは実体に合わせてください。
+- **トレイトを実装していても差し替えられるとは限りません。** `Box<dyn ...>` として保持しているのは ListView / TreeView / TabControl / AddressBar / Toolbar の 5 つだけです。BreadcrumbBar・StatusBar・DateTimeField は保持側が具象型なので、トレイトはインターフェースの宣言にとどまり、テスト用モックへ差し替える余地はありません（DriveBar は `ToolbarOperation::get_drive_bar` が `&dyn DriveBarOperation` として公開するため、Toolbar ごと差し替えれば届きます）。
 
 ---
 
 ## コンポーネント間の依存関係
 
+以下は **Rust の所有関係**です（Win32 の親子関係は後述のとおり別物です）。
+
 ```text
-MainWindow
-├─ UIComponents
-│   ├─ AddressBar       (CBS_DROPDOWN)
-│   ├─ StatusBar        (STATUSCLASSNAMEW)
-│   └─ Toolbar
-│       └─ DriveBar     (CBS_DROPDOWNLIST)
-├─ Pane (left / right)
-│   ├─ TabControl       (NextfilerTabBar)
-│   └─ Tab[]
-│       └─ ListView     (ItemListView / リストモード)
-├─ TreeView             (ItemListView / ツリーモード)
-└─ UIState
-    └─ ToastManager     (NextFilerToast ×N)
+MainWindow（HWND / GWLP_USERDATA → WindowState）
+└─ WindowState
+    ├─ services: WindowServices（FileSystem / JobManager / DialogService …）
+    └─ ui: UIState
+        ├─ ui_components: UIComponents
+        │   ├─ address_bar: Box<dyn AddressBarOperation> → AddressBar（COMBOBOX）
+        │   ├─ breadcrumb_bar: BreadcrumbBar（address_bar と同じ矩形に排他で可視）
+        │   ├─ omnibar_mode: OmnibarMode（#644。address_bar の意味とパンくずとの入替を決める）
+        │   ├─ toolbar: Box<dyn ToolbarOperation> → Toolbar
+        │   │   ├─ drive_bar: DriveBar
+        │   │   └─ tooltip: Tooltip
+        │   ├─ status_bar: StatusBar
+        │   ├─ cloud_status_icons: CloudStatusIcons（status_bar のオーナードロー区画へ描画）
+        │   ├─ preview_host: PreviewHost（#795。プレビューペイン ON で遅延生成）
+        │   └─ quick_look: QuickLookWindow（#40。F3 で開いている間だけ Some）
+        │       └─ PreviewHost（クライアント全域。開いている間は描画先がこちらへ移る）
+        ├─ pane_manager: PaneManager
+        │   └─ panes: Vec<Pane>（単一ペインなら 1 個、2 ペイン表示で 2 個）
+        │       ├─ tab_control: Box<dyn TabControlOperation> → TabControl
+        │       └─ tabs: Vec<Tab>
+        │           └─ list_view: Box<dyn ListViewOperation> → ItemListView（リストモード）
+        │               └─ InfoTip（#896。ウィンドウは初回表示まで作らない）
+        ├─ tree_view_state: TreeViewState
+        │   └─ view: Box<dyn TreeViewOperation> → ItemListView（ツリーモード）
+        ├─ toast_manager: ToastManager → NextFilerToast ×N
+        └─ panels: Vec<Box<dyn Panel>>（#483。AddressBarPanel / TreeViewPanel）
 ```
+
+- **Win32 の親子は上図と一致しません。** `DriveBar` は Rust では `Toolbar` が所有しますが、ウィンドウとしてはコマンドバーの子ではなくメインウィンドウの子（`WS_CHILD`）です（`Toolbar::new` が受け取った `parent` へ直接作るため、帯とは兄弟）。プレビューペインの `PreviewHost` も同じくメインウィンドウの子で、ペインの子ではありません。
+- **`WS_POPUP` のウィンドウは親ではなくオーナーを持ちます。** `CreateWindowExW` の同じ引数でも、`WS_CHILD` なら親、`WS_POPUP` ならオーナーとして解釈されます。トースト・Quick Look・InfoTip・`Tooltip`（コマンドバー用と `CloudStatusIcons` 用の 2 つ）がこれに当たり、いずれもオーナーはメインウィンドウです。**`Tooltip` は Rust では `Toolbar` の所有ですが、`DriveBar` のような子ウィンドウではありません**（ツール自体は `TTF_SUBCLASS` で対象ウィンドウの矩形へ登録します）。
+- **`PreviewHost` は最大 2 個**あります。プレビューペイン用（`UIComponents::preview_host`）と、Quick Look ウィンドウが自分のクライアント全域に敷く 1 個です。どちらへ描くかは `PreviewController::target_host` が選び、Quick Look が開いている間はそちらが勝ちます。
+- `Panel`（#483）はコンポーネントを所有しません。アクティブ URL を保持し、変化したときに `PanelContext` 経由でアドレスバー／ツリーを更新させる薄いアダプターです。
+- `ItemListView` はリストとツリーで**同じウィンドウクラスの同じ実装**で、モードだけが異なります。リストはタブごとに 1 個、ツリーはウィンドウ全体で 1 個です。`InfoTip` を持つ内部状態も両モード共通ですが、チップを出すのはリストだけなので、ツリー側ではポップアップが 1 つも作られません。
 
 ---
 
@@ -48,28 +81,44 @@ MainWindow
 ```
 User clicks tab
   ↓
-TabControl WM_LBUTTONUP → SendMessageW
+TabControl WM_LBUTTONUP → send_app_message()（SendMessageW・同期）
   ↓
-MainWindow WM_APP_DISPATCH → AppMessage::TabSelected
+MainWindow WM_APP_DISPATCH → app_messages::handle → AppMessage::TabSelected
   ↓
-PaneController::on_tab_selected()
+on_tab_selected()（main_window/app_messages.rs）
   ↓
-Pane::active_tab_index 更新 → ListView 表示更新
+旧タブの ListView を隠す → Pane::active_tab_index 更新 → 新タブの ListView を表示
+  ↓
+NavigationController::refresh_pane() で再列挙
 ```
+
+子ウィンドウ起点の通知（`CloseTab` / `TabSelected` / `ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`）は宛先の親が常に有効なので同期送信です。詳細は [async_message_flow.md](../../architecture/async_message_flow.md) を参照してください。
 
 ### ファイルダブルクリック
 
 ```
-User double-clicks file
+User double-clicks file（Enter キーも同じ）
   ↓
-ItemListView がダブルクリックを通知
+ItemListView が親へ WM_NOTIFY（ILVN_ITEM_ACTIVATED）
   ↓
-PaneController::open_item()
+listview_notify_handler::handle_item_activated()
   ↓
-Navigator::navigate_into() → FileSystem::list_directory()
+項目の FileType で分岐
+  ├─ ParentDir  → NavigationController::navigate_go_up()
+  ├─ Directory  → NavigationController::navigate_to_path()
+  ├─ Archive    → VirtualPath::enter_archive() → navigate_to_path()
+  └─ File 他    → FileExecuteController::open_file_item()（#857 の能力ベース分岐）
+  ↓（ディレクトリ系）
+NavigationController::request_navigation() → JobManager::request_list_directory()（Concurrent レーン）
+  ↓
+ワーカー → AppMessage::ListDirPartial / ListDirComplete（PostMessageW・非同期）
+  ↓
+DirectoryListingController::handle_list_dir_partial / handle_list_dir_complete
   ↓
 ListViewOperation::set_model() で ItemModel を差し替え（一覧の唯一の保持先, #625）
 ```
+
+列挙は逐次表示（#533）なので、`set_model` は完了時だけでなく最初の partial バッチ受信時にも呼ばれます。以降の同一ジョブの partial はモデルへ追加していきます。
 
 ---
 
@@ -77,34 +126,74 @@ ListViewOperation::set_model() で ItemModel を差し替え（一覧の唯一�
 
 ### GWLP_USERDATA ポインタパターン
 
-カスタムウィンドウクラス（`TabControl`・`ToastNotification`）では `GWLP_USERDATA` に状態の生ポインタを格納します。
+自前ウィンドウクラスはいずれも `GWLP_USERDATA` に状態の生ポインタを格納します。**置き方と解放のしかたは 3 通り**あり、どれを使うかで「いつ null になるか」が変わります。
+
+| 型 | ポインタの置き方 | 解放 | 使用箇所 |
+| --- | --- | --- | --- |
+| A: Rust 側が `Box` を持つ | `CreateWindowExW` の**後**に `SetWindowLongPtrW`（`Box` はラッパー構造体のフィールド） | ラッパーの `Drop` でポインタを 0 にするだけ（`Box` は通常どおり落ちる） | `TabControl` / `BreadcrumbBar` / `DriveBar` / コマンドバー |
+| B: `lpCreateParams` で渡す | `CreateWindowExW` の最終引数へ `Box::into_raw`、`WM_NCCREATE` で `SetWindowLongPtrW` | `WM_DESTROY` でポインタを 0 にしてから `Box::from_raw` | `ToastNotification` / `PreviewHost` / `ItemListView` |
+| C: 生成後に `Box::into_raw` | `CreateWindowExW` の後に `SetWindowLongPtrW(..., Box::into_raw(state))` | `WM_NCDESTROY`（`DateTimeField`）/ `WM_DESTROY`（`QuickLookWindow` / `InfoTip`）で `Box::from_raw` | `DateTimeField` / `QuickLookWindow` / `InfoTip` |
 
 ```rust
-// 登録時
-SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+// A: ラッパーが Box を持ち、ウィンドウへは借用ポインタだけ渡す
+let mut state = Box::new(State::new());
+SetWindowLongPtrW(handle, GWLP_USERDATA, state.as_mut() as *mut State as isize);
+// … Drop 側
+SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
 
-// WndProc 内での取得
+// B: 所有権をウィンドウへ渡し、破棄時に回収する
+// CreateWindowExW(..., Some(Box::into_raw(state) as *mut _))
+WM_NCCREATE => {
+    let create = &*(lparam.0 as *const CREATESTRUCTW);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+}
+WM_DESTROY => {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+    if !ptr.is_null() {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); // 先に切り離す
+        drop(Box::from_raw(ptr));
+    }
+}
+
+// 取得側は型によらず共通
 let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
 if state.is_null() { return DefWindowProcW(hwnd, msg, wp, lp); }
 ```
 
-`WM_NCCREATE` より前のメッセージではポインタが `null` になるためガードが必要です。`WM_DESTROY` 時に `Box::from_raw` で再構築して解放します。
+- **null ガードは必須です。** B は `WM_NCCREATE` より前だけが null ですが、**A と C は `CreateWindowExW` から戻った後にポインタを置くため、生成中に届くメッセージ（`WM_NCCREATE`・`WM_CREATE`・`WM_SIZE` など）はすべて null** になります。
+- 解放時は**必ずポインタを 0 にしてから `Box` を落とします**。破棄後に届くメッセージが解放済みメモリを触るのを防ぐためです。A も同じ理由で、`DestroyWindow` より先にポインタを外します。
+- `InfoTip` は表示のたびに状態を作り直して差し替え、入れ替えたその場で旧状態を解放します（フォントを抱えているため）。
 
 ### DPI スケーリング
 
-すべてのピクセル値は 96dpi 基準で定義し、描画・レイアウト時に変換します。
+ピクセル寸法は原則として 96dpi 基準で扱い、描画・レイアウト時に現在の DPI へ換算します。名前付き定数の置き場所は 2 段構えで、**ウィンドウ配置に関わる共通のレイアウト定数**は `presentation/constants.rs` の `layout`（`TOOLBAR_HEIGHT` / `STATUS_BAR_HEIGHT` / `header_band_height` など）、**コンポーネント固有の寸法は各実装のファイル内**です（`info_tip.rs` の `PAD_X` / `MAX_CONTENT_WIDTH`、`toast_notification.rs` の `TOAST_WIDTH`、`preview_host.rs` の `PADDING`、`date_time_field/renderer.rs` の `SPIN_WIDTH` など）。
+
+ただし**すべてが名前付き定数というわけではありません**。`drive_bar/layout.rs` の `scale(4)`、`preview_host.rs` の `20 * dpi as i32 / 96`、`breadcrumb_bar.rs` の文字幅近似 `8 * dpi / 96` のように、その場限りの寸法は直値で書かれています。96dpi 基準で書いて換算する規約が守られていれば、定数化までは求めていません。
 
 ```rust
+// Theme::scale と各コンポーネントの私的ヘルパーはどちらもこの式
 fn scale(px: i32, dpi: u32) -> i32 {
     px * dpi as i32 / 96
 }
 ```
 
-DPI 変更は `WM_DPICHANGED` で検出し、各コンポーネントの `set_dpi()` または `apply_theme()` を呼び出します。
+DPI 変更はメインウィンドウの `WM_DPICHANGED` で検出し、次の順で配ります（`main_window/layout.rs`）。
+
+1. `ThemeState::update_dpi()` で `Theme` の DPI を更新し、フォントを作り直す
+2. Windows が渡してくる推奨矩形へ `SetWindowPos`
+3. `LayoutController::apply_theme_all()` が各コンポーネントへ配る
+4. `CloudStatusIcons::on_dpi_change()` / `ToastManager::update_dpi()`
+5. `MainWindowLayout::layout()` で再レイアウト
+
+**受け口のメソッド名は統一されていません**（`BreadcrumbBar::set_dpi` / `PreviewHost::update_dpi` / `ToolbarOperation::apply_theme` の `dpi` 引数 / `CloudStatusIcons::on_dpi_change`）。テーマ切替（`WM_SETTINGCHANGE` / `WM_THEMECHANGED`）も同じ `apply_theme_all` を通るため、自前描画のコンポーネントは配色と DPI をこの 1 経路で受け取ります。
+
+例外は `QuickLookWindow` です。メインとは別のトップレベルウィンドウで DPI が異なりうるため、DPI だけは `apply_theme_all` から配らず自分の `WM_DPICHANGED` で追随します。
+
+なお、複数の寸法を積み上げる場合は**項ごとにスケールしてから合算**します（`constants::layout::header_band_height`）。総和をまとめてスケールすると項ごとの丸めと 1px ずれ、帯と本体の境目に継ぎ目が出ます。
 
 ### スレッド安全性
 
-バックグラウンドスレッドから UI を更新する場合は `PostMessageW` のみ使用します。`SendMessageW` は UI スレッドからのみ呼び出します。
+バックグラウンドスレッドから UI を更新する場合は `post_app_message()`（`PostMessageW`・非同期）だけを使います。`send_app_message()`（`SendMessageW`・同期）は UI スレッド上の子ウィンドウ → 親の通知専用です。どちらも搬送は `WM_APP_DISPATCH` 1 本で、`LPARAM` に `Box<AppMessage>` の生ポインタを載せ、受信側が 1 回だけ回収します（#685）。
 
 ---
 
@@ -113,12 +202,18 @@ DPI 変更は `WM_DPICHANGED` で検出し、各コンポーネントの `set_dp
 | ファイル | 役割 |
 | --- | --- |
 | `src/presentation/components/specs.rs` | コンポーネントトレイト定義 |
-| `src/presentation/constants.rs` | レイアウト定数（DPI 基準値） |
-| `src/presentation/theme.rs` | テーマ・カラー・フォント管理 |
+| `src/presentation/constants.rs` | 共通レイアウト定数（96dpi 基準値）とヘッダー帯の高さ計算 |
+| `src/presentation/theme.rs` / `src/presentation/theme/` | テーマ・カラートークン・タイポグラフィ・DPI |
+| `src/presentation/glyph_icon.rs` | Segoe Fluent Icons のグリフを `HICON` へ描くヘルパー（自前描画バーのアイコン） |
+| `src/presentation/text_draw.rs` | `DrawTextW` の共通ラッパー（空文字列でのアクセス違反を断つ, #1073） |
 | `src/presentation/icon_helper.rs` | シェルアイコン取得ユーティリティ |
 | `src/presentation/dark_mode.rs` | ダークモード API ラッパー |
+| `src/presentation/panels.rs` | `Panel` トレイトと `PanelHost`（#483） |
 | `src/presentation/windows/main_window/app_message.rs` | `AppMessage` enum の定義と `WM_APP_DISPATCH` による搬送 |
 | `src/presentation/windows/main_window/app_messages.rs` | `AppMessage` の受信ディスパッチ |
-| `src/presentation/windows/window_state/ui_components.rs` | UIComponents 構造体 |
-| `src/presentation/windows/window_state/tab.rs` | Tab 構造体（ListView を保持） |
-| `src/presentation/components/pane.rs` | Pane 構造体（TabControl・ListView を保持） |
+| `src/presentation/windows/listview_notify_handler.rs` | リストの `ILVN_*` 通知の受け口 |
+| `src/presentation/windows/treeview_notify_handler.rs` | ツリーの `ILVN_*` 通知の受け口 |
+| `src/presentation/windows/window_state/ui_components.rs` | `UIComponents` 構造体 |
+| `src/presentation/windows/window_state/layout_controller.rs` | テーマ・DPI を各コンポーネントへ配る |
+| `src/presentation/windows/window_state/tab.rs` | `Tab` 構造体（ListView を保持） |
+| `src/presentation/components/pane.rs` | `Pane` 構造体（TabControl と `Vec<Tab>` を保持） |

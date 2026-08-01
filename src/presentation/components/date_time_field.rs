@@ -10,9 +10,11 @@
 //! クリック選択という DTP の操作は保ったまま、明暗（将来は #905 のハイコントラストも）へ
 //! 追随できる。
 //!
-//! 状態は `tab_control` / `breadcrumb_bar` と同じ流儀で `GWLP_USERDATA` に置いた
-//! `Box<FieldState>` の生ポインタで参照し、`WM_NCDESTROY` で解放してポインタを消す
-//! （破棄後のメッセージで解放済みメモリを触らないため。#997 と同じ理由）。
+//! 状態は `tab_control` / `breadcrumb_bar` と同じく `GWLP_USERDATA` に置いた
+//! `Box<FieldState>` の生ポインタで参照する。ただし所有は向こうと異なり、`Box::into_raw` で
+//! ウィンドウへ手放し、`WM_NCDESTROY` で解放してポインタを消す（向こうはラッパー構造体が
+//! `Box` を持ち続け、`Drop` でポインタを外すだけ）。破棄後のメッセージで解放済みメモリを
+//! 触らないため、解放より先にポインタを消す点は共通（#997 と同じ理由）。
 
 use crate::presentation::components::specs::DateTimeFieldOperation;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM};
