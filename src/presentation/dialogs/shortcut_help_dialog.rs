@@ -13,7 +13,9 @@
 //!
 //! カテゴリの見出しは ListView の**グループ表示**（`LVM_ENABLEGROUPVIEW`）で出す。見出しを
 //! 「キー列が空のダミー行」で代用すると、行の高さ・選択・キーボード移動が本物の行と同じに
-//! なってしまい、一覧として読みにくい。
+//! なってしまい、一覧として読みにくい。ただし見出しの**描画だけ**は
+//! [`DialogState::on_listview_custom_draw`] で引き取っている（テーマの色がダークで沈むため。
+//! 理由はそちらの項）。
 //!
 //! ## リサイズ
 //!
@@ -25,26 +27,32 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
+use windows::Win32::Graphics::Gdi::{
+    CreatePen, CreateSolidBrush, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, FillRect, HDC, HFONT, InvalidateRect, LineTo, MoveToEx, PS_SOLID, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows::Win32::UI::Controls::{
-    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_TEXT, LVCF_WIDTH,
-    LVCOLUMNW, LVGA_HEADER_LEFT, LVGF_ALIGN, LVGF_GROUPID, LVGF_HEADER, LVGROUP, LVIF_GROUPID,
-    LVIF_TEXT, LVITEMW, LVM_ENABLEGROUPVIEW, LVM_INSERTCOLUMNW, LVM_INSERTGROUP, LVM_INSERTITEMW,
-    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
-    WC_LISTVIEWW,
+    CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, ICC_LISTVIEW_CLASSES,
+    INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCDI_GROUP, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
+    LVGA_HEADER_LEFT, LVGF_ALIGN, LVGF_GROUPID, LVGF_HEADER, LVGGR_HEADER, LVGROUP, LVIF_GROUPID,
+    LVIF_TEXT, LVITEMW, LVM_ENABLEGROUPVIEW, LVM_GETGROUPRECT, LVM_INSERTCOLUMNW, LVM_INSERTGROUP,
+    LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_REPORT, LVS_SHOWSELALWAYS,
+    LVS_SINGLESEL, NM_CUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetDlgItem, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETMINMAXINFO, WM_SIZE, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETMINMAXINFO, WM_NOTIFY, WM_SIZE, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PWSTR, w};
 
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
+use crate::presentation::dialogs::dialog_theme;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::keyboard::cheat_sheet::{self, ShortcutCategory};
 
@@ -307,6 +315,130 @@ impl DialogState {
     }
 }
 
+/// グループ見出しの左インデント（96 DPI 基準）。OS 既定の見え方に寄せた実測値。
+const GROUP_HEADER_INDENT: i32 = 4;
+/// 見出しの文字と、その右へ伸びる区切り線とのすき間。
+const GROUP_HEADER_RULE_GAP: i32 = 8;
+
+impl DialogState {
+    /// グループ見出しを自前で描く（#906）。
+    ///
+    /// **`clrText` の差し替えでは色が変わらない。** 行（`LVCDI_ITEM`）と違い、見出しの色は
+    /// テーマの `LVP_GROUPHEADER` から取られ、`NMLVCUSTOMDRAW::clrText` は無視される
+    /// （実測: `CDRF_NEWFONT` で色を渡しても `#272D79` のまま）。`LVM_SETTEXTCOLOR` も行にしか
+    /// 効かない。ダークでは暗い地（`#282828`）にこの濃い青がほとんど沈むため、`CDRF_SKIPDEFAULT`
+    /// で描画ごと引き取る。
+    ///
+    /// **3 テーマとも自前で描く。** ダークだけ差し替えると 2 通りの見え方を抱えることになるし、
+    /// 見出しは本 Issue で新設した要素なので「ライトは現状維持」（#903）で守るべき既存の姿が
+    /// そもそも無い。色はすべて [`DialogPalette`](dialog_theme::DialogPalette) から取るので、
+    /// ハイコントラストではシステム色がそのまま入る。
+    ///
+    /// `dialog_theme` 側でテーマクラスを替える手もあるが、あのモジュールは接続管理・同期
+    /// プレビュー・一括リネームの一覧も見ているので、この 1 画面のためにグローバルな見た目は
+    /// 動かさない。
+    fn on_listview_custom_draw(&self, window: HWND, lparam: LPARAM) -> LRESULT {
+        let nmcd = lparam.0 as *mut NMLVCUSTOMDRAW;
+        if nmcd.is_null() {
+            return LRESULT(CDRF_DODEFAULT as isize);
+        }
+        let (stage, item_type) = unsafe { ((*nmcd).nmcd.dwDrawStage, (*nmcd).dwItemType) };
+        if stage != CDDS_PREPAINT {
+            return LRESULT(CDRF_DODEFAULT as isize);
+        }
+        // **グループは `CDDS_ITEMPREPAINT` では来ない。** 行の描画と違い、見出しは
+        // `CDDS_PREPAINT` に `dwItemType = LVCDI_GROUP` を載せて 1 通ずつ届く（実測: 一覧本体の
+        // prepaint が `LVCDI_ITEMSLIST`、続いてグループごとに `LVCDI_GROUP`、行は
+        // `CDDS_ITEMPREPAINT` + `LVCDI_ITEM`）。`CDDS_ITEMPREPAINT` で待ち受けても永久に来ない。
+        if item_type != LVCDI_GROUP {
+            // 一覧本体の prepaint。ここで打ち切らず、以降の通知を受け取り続ける。
+            return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+        }
+        let (hdc, group_id) = unsafe { ((*nmcd).nmcd.hdc, (*nmcd).nmcd.dwItemSpec) };
+        let Some(title) = self.sheet.get(group_id).map(|c| c.title.as_str()) else {
+            return LRESULT(CDRF_DODEFAULT as isize);
+        };
+        // **`nmcd.rc` は見出しではなくグループ全体の矩形**（実測: 見出し + 配下の全行で高さ
+        // 524px）。そのまま塗ると配下の行の地まで潰し、文字は群の中央＝行の裏に描かれて見えない。
+        // 見出しだけの矩形は `LVM_GETGROUPRECT` に `LVGGR_HEADER` で問い合わせる。
+        let Some(header_rect) = self.group_header_rect(window, group_id) else {
+            return LRESULT(CDRF_DODEFAULT as isize);
+        };
+        self.draw_group_header(window, hdc, header_rect, title);
+        LRESULT(CDRF_SKIPDEFAULT as isize)
+    }
+
+    /// グループ `group_id` の**見出し行だけ**の矩形（一覧のクライアント座標）。
+    fn group_header_rect(&self, window: HWND, group_id: usize) -> Option<RECT> {
+        let lv = unsafe { GetDlgItem(Some(window), ID_LISTVIEW) }.ok()?;
+        // 入力として `top` に LVGGR_* を入れて渡す（この API 固有の作法）。
+        let mut rect = RECT {
+            top: LVGGR_HEADER as i32,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            SendMessageW(
+                lv,
+                LVM_GETGROUPRECT,
+                Some(WPARAM(group_id)),
+                Some(LPARAM(&mut rect as *mut _ as isize)),
+            )
+        };
+        (ok.0 != 0).then_some(rect)
+    }
+
+    /// 見出し 1 本ぶんの描画。文字を左に置き、その右へ区切り線を引く（OS 既定と同じ形）。
+    fn draw_group_header(&self, window: HWND, hdc: HDC, rect: RECT, title: &str) {
+        let palette = dialog_theme::palette_for(window);
+        let mut text: Vec<u16> = title.encode_utf16().collect();
+        unsafe {
+            // 地は一覧の面と同じ。`CDRF_SKIPDEFAULT` は既定描画ごと止めるので自分で塗る。
+            let brush = CreateSolidBrush(palette.field_bg);
+            let _ = FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(brush.into());
+
+            let old_font = SelectObject(hdc, self.h_font.into());
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, palette.emphasis);
+
+            let mut text_rect = RECT {
+                left: rect.left + s(GROUP_HEADER_INDENT, self.dpi),
+                ..rect
+            };
+            DrawTextW(
+                hdc,
+                &mut text,
+                &mut text_rect,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CALCRECT,
+            );
+            let text_right = text_rect.right.min(rect.right);
+            let mut draw_rect = RECT {
+                left: rect.left + s(GROUP_HEADER_INDENT, self.dpi),
+                right: text_right,
+                ..rect
+            };
+            DrawTextW(
+                hdc,
+                &mut text,
+                &mut draw_rect,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+
+            let rule_left = text_right + s(GROUP_HEADER_RULE_GAP, self.dpi);
+            if rule_left < rect.right {
+                let y = (rect.top + rect.bottom) / 2;
+                let pen = CreatePen(PS_SOLID, 1, palette.separator);
+                let old_pen = SelectObject(hdc, pen.into());
+                let _ = MoveToEx(hdc, rule_left, y, None);
+                let _ = LineTo(hdc, rect.right, y);
+                SelectObject(hdc, old_pen);
+                let _ = DeleteObject(pen.into());
+            }
+            SelectObject(hdc, old_font);
+        }
+    }
+}
+
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
         if let Err(e) = self.create_controls(window) {
@@ -342,6 +474,16 @@ impl DialogHandler for DialogState {
         lparam: LPARAM,
     ) -> Option<LRESULT> {
         match message {
+            // グループ見出しの文字色（ダークのみ）。
+            WM_NOTIFY => {
+                let hdr = lparam.0 as *const NMHDR;
+                if hdr.is_null() {
+                    return None;
+                }
+                let (id, code) = unsafe { ((*hdr).idFrom, (*hdr).code) };
+                (id == ID_LISTVIEW as usize && code == NM_CUSTOMDRAW)
+                    .then(|| self.on_listview_custom_draw(window, lparam))
+            }
             WM_SIZE => {
                 self.client_height = ((lparam.0 >> 16) & 0xFFFF) as i32;
                 self.layout(window);
@@ -380,6 +522,9 @@ impl DialogHandler for DialogState {
 
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
+            // 見出しの自前描画も同じフォントを選ぶので、ここを更新しないと見出しだけ旧 DPI の
+            // 字面のまま取り残される（`WM_SETFONT` を配った子とちぐはぐになる）。
+            self.h_font = new_font;
             if let Some(old) = self.owned_font.replace(new_font) {
                 unsafe {
                     let _ = DeleteObject(old.into());
