@@ -97,14 +97,20 @@ fn read_performed_effect(data: &IDataObject) -> Option<DROPEFFECT> {
     }
 }
 
-/// 選択ローカルパス群で `SHDoDragDrop` を起動する（モーダル）。戻り値は「move 完了につき元ファイルを
-/// 削除すべきか」。
+/// 「move 完了につき元ファイルを削除すべきか」を判定する。
 ///
-/// 実効果の判定は `CFSTR_PERFORMEDDROPEFFECT`（ターゲットが `SetData` で実結果を source に伝える
-/// 権威ある経路）を最優先し、無いときだけ `SHDoDragDrop` の返却 `DROPEFFECT` にフォールバックする。
-/// `MOVE`（通常 move＝ターゲットがコピー済みで source 削除が必要）のときだけ `true`。`NONE`（最適化
-/// move＝ターゲットが元削除済み・またはキャンセル）／ `COPY` は削除しない（誤削除＝データ損失を防ぐ）。
-/// 内部（Nextfiler）へのドロップは `IDropTarget` が `COPY` を返すため `false`。
+/// `performed` は `CFSTR_PERFORMEDDROPEFFECT`（ターゲットが `SetData` で実結果を source へ伝える
+/// 権威ある経路）。あればこれを最優先し、無いときだけ `returned`（`SHDoDragDrop` の返却
+/// `DROPEFFECT`）へフォールバックする。`MOVE`（通常 move＝ターゲットがコピー済みで source 削除が
+/// 必要）のときだけ `true`。`NONE`（最適化 move＝ターゲットが元削除済み・またはキャンセル）／
+/// `COPY` は削除しない（誤削除＝データ損失を防ぐ）。内部（Nextfiler）へのドロップは `IDropTarget`
+/// が `COPY` を返すため `false`。
+fn should_delete_source(returned: DROPEFFECT, performed: Option<DROPEFFECT>) -> bool {
+    performed.unwrap_or(returned) == DROPEFFECT_MOVE
+}
+
+/// 選択ローカルパス群で `SHDoDragDrop` を起動する（モーダル）。戻り値は「move 完了につき元ファイルを
+/// 削除すべきか」（判定は [`should_delete_source`]）。
 pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>], right: bool) -> bool {
     if paths.is_empty() {
         return false;
@@ -115,8 +121,7 @@ pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>], right: bool) -> boo
     };
     // 右ボタンドラッグなら右ボタン解放でドロップ確定。ドロップ先がメニュー（コピー/移動/ショートカット）
     // を出す（外部は Explorer、Nextfiler は ExternalDropTarget が表示, #590）。
-    let release_mask = if right { MK_RBUTTON.0 } else { MK_LBUTTON.0 };
-    let source: IDropSource = FileDropSource { release_mask }.into();
+    let source = make_drop_source(right);
 
     let Ok(effect) = (unsafe {
         SHDoDragDrop(
@@ -129,6 +134,124 @@ pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>], right: bool) -> boo
         return false;
     };
 
-    let effective = read_performed_effect(&data).unwrap_or(effect);
-    effective == DROPEFFECT_MOVE
+    should_delete_source(effect, read_performed_effect(&data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Ole::DROPEFFECT_NONE;
+
+    #[test]
+    fn performed_move_deletes_source() {
+        // 通常 move: ターゲットはコピーしただけなので source 側が消す。
+        assert!(should_delete_source(
+            DROPEFFECT_MOVE,
+            Some(DROPEFFECT_MOVE)
+        ));
+    }
+
+    #[test]
+    fn optimized_move_does_not_delete_source() {
+        // 最適化 move（#589）: ターゲットが元を消し済みで `NONE` を通知する。返却効果が MOVE でも
+        // performed を優先しないと二重削除になる。ここが誤ると「消したはずのファイルをもう一度
+        // 消す」＝別物を巻き込むデータ損失になる。
+        assert!(!should_delete_source(
+            DROPEFFECT_MOVE,
+            Some(DROPEFFECT_NONE)
+        ));
+    }
+
+    #[test]
+    fn performed_copy_overrides_returned_move() {
+        // performed は返却効果より権威がある。COPY と通知されたら消さない。
+        assert!(!should_delete_source(
+            DROPEFFECT_MOVE,
+            Some(DROPEFFECT_COPY)
+        ));
+    }
+
+    #[test]
+    fn returned_effect_is_used_without_performed() {
+        // `CFSTR_PERFORMEDDROPEFFECT` を返さないターゲット（Explorer 以外に多い）向けの
+        // フォールバック。
+        assert!(should_delete_source(DROPEFFECT_MOVE, None));
+        assert!(!should_delete_source(DROPEFFECT_COPY, None));
+        assert!(!should_delete_source(DROPEFFECT_LINK, None));
+        assert!(!should_delete_source(DROPEFFECT_NONE, None));
+    }
+
+    #[test]
+    fn performed_none_wins_over_returned_copy() {
+        // キャンセル相当。どちらの経路でも削除しない。
+        assert!(!should_delete_source(
+            DROPEFFECT_COPY,
+            Some(DROPEFFECT_NONE)
+        ));
+    }
+
+    /// `QueryContinueDrag` を呼ぶ。`buttons` は押下中のボタン（`MK_*`）。
+    fn query_continue(source: &IDropSource, escape: bool, buttons: u32) -> HRESULT {
+        unsafe { source.QueryContinueDrag(escape, MODIFIERKEYS_FLAGS(buttons)) }
+    }
+
+    #[test]
+    fn escape_cancels_the_drag() {
+        // ボタンが押されたままでも Esc が最優先。
+        for right in [false, true] {
+            let source = make_drop_source(right);
+            let held = if right { MK_RBUTTON.0 } else { MK_LBUTTON.0 };
+            assert_eq!(
+                query_continue(&source, true, held),
+                DRAGDROP_S_CANCEL,
+                "right={right}"
+            );
+        }
+    }
+
+    #[test]
+    fn left_drag_continues_while_left_button_is_held() {
+        let source = make_drop_source(false);
+        assert_eq!(query_continue(&source, false, MK_LBUTTON.0), S_OK);
+    }
+
+    #[test]
+    fn left_drag_drops_when_left_button_is_released() {
+        let source = make_drop_source(false);
+        assert_eq!(query_continue(&source, false, 0), DRAGDROP_S_DROP);
+        // 起動ボタン以外（右）が押されていても、左が離れていればドロップ確定。
+        assert_eq!(
+            query_continue(&source, false, MK_RBUTTON.0),
+            DRAGDROP_S_DROP
+        );
+    }
+
+    #[test]
+    fn right_drag_watches_the_right_button() {
+        // 右ドラッグ（#590）は右ボタンの解放で確定する。左が押されていても継続しない。
+        let source = make_drop_source(true);
+        assert_eq!(query_continue(&source, false, MK_RBUTTON.0), S_OK);
+        assert_eq!(query_continue(&source, false, 0), DRAGDROP_S_DROP);
+        assert_eq!(
+            query_continue(&source, false, MK_LBUTTON.0),
+            DRAGDROP_S_DROP
+        );
+    }
+
+    #[test]
+    fn feedback_is_delegated_to_the_os() {
+        // カーソルとドラッグ画像は OS／シェルヘルパー任せ（自前描画すると #590 のゴーストと二重になる）。
+        let source = make_drop_source(false);
+        for effect in [
+            DROPEFFECT_NONE,
+            DROPEFFECT_COPY,
+            DROPEFFECT_MOVE,
+            DROPEFFECT_LINK,
+        ] {
+            assert_eq!(
+                unsafe { source.GiveFeedback(effect) },
+                DRAGDROP_S_USEDEFAULTCURSORS
+            );
+        }
+    }
 }

@@ -421,6 +421,18 @@ fn make_descriptor(entry: &VirtualEntry) -> FILEDESCRIPTORW {
     fd
 }
 
+/// ドロップ／貼り付けの実効果を決める。`performed` は `CFSTR_PERFORMEDDROPEFFECT` でドロップ先が
+/// `SetData` 通知した実結果（権威ある経路）で、立っていればこれを最優先する。`DROPEFFECT_NONE`
+/// （＝通知なし、または最適化 move で「元は消し済み」）のときだけ `reported`（`DoDragDrop` の返却
+/// 効果／`EndOperation` の `dwEffects`）へフォールバックする。
+fn effective_effect(performed: u32, reported: u32) -> u32 {
+    if performed != DROPEFFECT_NONE.0 {
+        performed
+    } else {
+        reported
+    }
+}
+
 /// `TYMED_HGLOBAL` の `FORMATETC`（`DVASPECT_CONTENT` / 全体）を作る。
 fn hglobal_format(cf: u16) -> FORMATETC {
     FORMATETC {
@@ -645,12 +657,7 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
         // performed（権威ある通知）を最優先し、無ければ EndOperation の dwEffects を使う。
         if hresult.is_ok() {
             let performed = self.performed_effect.load(Ordering::SeqCst);
-            let effective = if performed != DROPEFFECT_NONE.0 {
-                performed
-            } else {
-                dweffects
-            };
-            self.post_move_delete_if_needed(effective);
+            self.post_move_delete_if_needed(effective_effect(performed, dweffects));
         }
         Ok(())
     }
@@ -704,13 +711,8 @@ pub fn run_virtual_file_drag(
 
     // 同期フォールバック: DoDragDrop 復帰時点で転送は完了済み。performed（権威ある通知）を最優先し、
     // 無ければ DoDragDrop の返却効果にフォールバックして move 判定する。
-    let performed = performed.load(Ordering::SeqCst);
-    let effective = if performed != DROPEFFECT_NONE.0 {
-        DROPEFFECT(performed)
-    } else {
-        effect
-    };
-    allow_move && effective == DROPEFFECT_MOVE
+    let effective = effective_effect(performed.load(Ordering::SeqCst), effect.0);
+    allow_move && effective == DROPEFFECT_MOVE.0
 }
 
 /// 非ローカルソース（クラウド／アーカイブ）の選択エントリを、クリップボードへ載せられる
@@ -739,6 +741,17 @@ pub fn make_virtual_clipboard_data_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::windows::main_window::app_message::{
+        AppMessage, WM_APP_DISPATCH, from_lparam,
+    };
+    use crate::tests::mocks::MockFileSystem;
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{DATADIR_SET, IBindCtx};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+        RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    };
 
     fn file_entry(name: &str, size: u64) -> VirtualEntry {
         VirtualEntry {
@@ -779,7 +792,6 @@ mod tests {
 
     /// テスト用のデータオブジェクトを作る（中身は引かないので FS は空モックでよい）。
     fn clipboard_object() -> IDataObject {
-        use crate::tests::mocks::MockFileSystem;
         make_virtual_clipboard_data_object(
             Arc::new(MockFileSystem::new(vec![])),
             vec![file_entry("a.txt", 3)],
@@ -819,7 +831,7 @@ mod tests {
         // D&D は効果を `DoDragDrop` の `dwOKEffects` で伝えるため、この形式は供給しない
         // （供給するとドロップ先が修飾キーより優先して読み、Ctrl / Shift が効かなくなり得る）。
         let data: IDataObject = VirtualFileDataObject::new(
-            Arc::new(crate::tests::mocks::MockFileSystem::new(vec![])),
+            Arc::new(MockFileSystem::new(vec![])),
             vec![file_entry("a.txt", 3)],
             Vec::new(),
             HWND::default(),
@@ -850,5 +862,676 @@ mod tests {
         let fd = make_descriptor(&entry);
         let attrs = fd.dwFileAttributes;
         assert_eq!(attrs, FILE_ATTRIBUTE_DIRECTORY.0);
+    }
+
+    // ===================== 記述子（FILEGROUPDESCRIPTORW） =====================
+
+    /// `FILEDESCRIPTORW::cFileName`（NUL 終端まで）を文字列にする。
+    fn descriptor_name(fd: &FILEDESCRIPTORW) -> String {
+        let chars = fd.cFileName;
+        let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
+        String::from_utf16_lossy(&chars[..end])
+    }
+
+    #[test]
+    fn descriptor_keeps_relative_path_and_unicode() {
+        // Phase 3 のフォルダ配下は `"dir/sub/file"` の相対名で渡る（区切りは維持する）。
+        let entry = VirtualEntry {
+            path: PathBuf::from("gdrive://abc"),
+            rel_name: "フォルダー/サブ/ファイル 🐈.txt".to_string(),
+            size: 1,
+            is_dir: false,
+        };
+        assert_eq!(
+            descriptor_name(&make_descriptor(&entry)),
+            "フォルダー/サブ/ファイル 🐈.txt"
+        );
+    }
+
+    #[test]
+    fn descriptor_name_is_truncated_leaving_a_terminator() {
+        // `cFileName` は 260 要素。259 要素まで詰めて末尾 NUL を必ず残す（残さないと受け側が
+        // 隣のフィールドまで読む）。
+        let long = "a".repeat(400);
+        let entry = VirtualEntry {
+            path: PathBuf::from("x"),
+            rel_name: long,
+            size: 0,
+            is_dir: false,
+        };
+        let fd = make_descriptor(&entry);
+        assert_eq!(descriptor_name(&fd).chars().count(), 259);
+        let chars = fd.cFileName;
+        assert_eq!(chars[259], 0);
+    }
+
+    #[test]
+    fn file_descriptor_flags_include_size_and_progress() {
+        // サイズを広告しないとドロップ先が進捗を出せない。ディレクトリはサイズを持たない。
+        let file = make_descriptor(&file_entry("a.txt", 7));
+        let flags = file.dwFlags;
+        assert_ne!(flags & FD_FILESIZE.0 as u32, 0);
+        assert_ne!(flags & FD_PROGRESSUI.0 as u32, 0);
+        assert_ne!(flags & FD_UNICODE.0 as u32, 0);
+
+        let dir = make_descriptor(&VirtualEntry {
+            path: PathBuf::from("d"),
+            rel_name: "d".into(),
+            size: 0,
+            is_dir: true,
+        });
+        let dir_flags = dir.dwFlags;
+        assert_eq!(dir_flags & FD_FILESIZE.0 as u32, 0);
+    }
+
+    #[test]
+    fn group_descriptor_of_no_entries_has_zero_count() {
+        let buf = serialize_group_descriptor(&[]);
+        assert_eq!(buf.len(), 4);
+        assert_eq!(u32::from_le_bytes(buf[..4].try_into().unwrap()), 0);
+    }
+
+    // ===================== 実効果の判定 =====================
+
+    #[test]
+    fn performed_effect_wins_over_reported() {
+        // ドロップ先が `SetData` で通知した実結果が権威。
+        assert_eq!(
+            effective_effect(DROPEFFECT_COPY.0, DROPEFFECT_MOVE.0),
+            DROPEFFECT_COPY.0
+        );
+        assert_eq!(
+            effective_effect(DROPEFFECT_MOVE.0, DROPEFFECT_COPY.0),
+            DROPEFFECT_MOVE.0
+        );
+    }
+
+    #[test]
+    fn reported_effect_is_used_without_performed() {
+        // 通知が無い（`DROPEFFECT_NONE`）ときだけ返却効果へフォールバックする。
+        assert_eq!(
+            effective_effect(DROPEFFECT_NONE.0, DROPEFFECT_MOVE.0),
+            DROPEFFECT_MOVE.0
+        );
+        assert_eq!(
+            effective_effect(DROPEFFECT_NONE.0, DROPEFFECT_NONE.0),
+            DROPEFFECT_NONE.0
+        );
+    }
+
+    // ===================== ReadStream（遅延レンダリングの本体供給） =====================
+
+    fn read_stream(data: &[u8]) -> IStream {
+        ReadStream::new(Box::new(std::io::Cursor::new(data.to_vec())), data.len() as u64).into()
+    }
+
+    /// `IStream::Read` を 1 回呼び、読めたバイトを返す。
+    fn read_once(stream: &IStream, want: usize) -> (HRESULT, Vec<u8>) {
+        let mut buf = vec![0u8; want];
+        let mut got = 0u32;
+        let hr = unsafe {
+            stream.Read(
+                buf.as_mut_ptr().cast::<c_void>(),
+                want as u32,
+                Some(&mut got),
+            )
+        };
+        buf.truncate(got as usize);
+        (hr, buf)
+    }
+
+    #[test]
+    fn read_stream_delivers_all_bytes_in_chunks() {
+        let stream = read_stream(b"abcdefghij");
+        let (hr, first) = read_once(&stream, 4);
+        assert_eq!(hr, S_OK);
+        assert_eq!(first, b"abcd");
+        let (hr, rest) = read_once(&stream, 64);
+        assert_eq!(hr, S_OK);
+        assert_eq!(rest, b"efghij");
+    }
+
+    #[test]
+    fn read_stream_reports_eof_as_zero_bytes() {
+        // EOF はエラーではなく「0 バイト読めた」。E_FAIL を返すとドロップ先が転送失敗と見なす。
+        let stream = read_stream(b"ab");
+        let _ = read_once(&stream, 2);
+        let (hr, got) = read_once(&stream, 2);
+        assert_eq!(hr, S_OK);
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn read_stream_rejects_null_buffer() {
+        let stream = read_stream(b"ab");
+        let mut got = 0u32;
+        let hr = unsafe { stream.Read(std::ptr::null_mut(), 2, Some(&mut got)) };
+        assert_eq!(hr, E_FAIL);
+    }
+
+    #[test]
+    fn read_stream_is_read_only() {
+        let stream = read_stream(b"ab");
+        let hr = unsafe { stream.Write(b"x".as_ptr().cast::<c_void>(), 1, None) };
+        assert_eq!(hr, STG_E_ACCESSDENIED);
+        assert!(unsafe { stream.SetSize(4) }.is_err());
+    }
+
+    #[test]
+    fn read_stream_seek_skips_forward() {
+        let stream = read_stream(b"abcdefghij");
+        let mut pos = 0u64;
+        unsafe { stream.Seek(3, STREAM_SEEK_CUR, Some(&mut pos)) }.expect("seek");
+        assert_eq!(pos, 3);
+        let (_, got) = read_once(&stream, 2);
+        assert_eq!(got, b"de");
+    }
+
+    #[test]
+    fn read_stream_seek_to_end_consumes_everything() {
+        let stream = read_stream(b"abcdefghij");
+        let mut pos = 0u64;
+        unsafe { stream.Seek(0, STREAM_SEEK_END, Some(&mut pos)) }.expect("seek");
+        assert_eq!(pos, 10);
+        let (_, got) = read_once(&stream, 4);
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn read_stream_rejects_rewind() {
+        // 前方読み取り専用（元は `open_read` の逐次ストリーム）。巻き戻しを黙って無視すると
+        // ドロップ先が同じ範囲を二重に書く。
+        let stream = read_stream(b"abcdefghij");
+        let _ = read_once(&stream, 5);
+        let err = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.expect_err("rewind");
+        assert_eq!(err.code(), STG_E_INVALIDFUNCTION);
+        let err = unsafe { stream.Seek(-1, STREAM_SEEK_CUR, None) }.expect_err("rewind");
+        assert_eq!(err.code(), STG_E_INVALIDFUNCTION);
+    }
+
+    #[test]
+    fn read_stream_rejects_unknown_seek_origin() {
+        let stream = read_stream(b"ab");
+        let err = unsafe { stream.Seek(0, STREAM_SEEK(99), None) }.expect_err("origin");
+        assert_eq!(err.code(), STG_E_INVALIDFUNCTION);
+    }
+
+    #[test]
+    fn read_stream_stat_reports_declared_size() {
+        // ドロップ先はここで見たサイズで進捗と割り当てを決める。
+        let stream = read_stream(b"abcde");
+        let mut stat = STATSTG::default();
+        unsafe { stream.Stat(&mut stat, STATFLAG(0)) }.expect("stat");
+        assert_eq!(stat.cbSize, 5);
+        assert_eq!(stat.r#type, STGTY_STREAM.0 as u32);
+    }
+
+    #[test]
+    fn read_stream_clone_and_locking_are_unsupported() {
+        let stream = read_stream(b"ab");
+        assert_eq!(
+            unsafe { stream.Clone() }.expect_err("clone").code(),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            unsafe { stream.LockRegion(0, 1, LOCKTYPE(1)) }
+                .expect_err("lock")
+                .code(),
+            STG_E_INVALIDFUNCTION
+        );
+        assert_eq!(
+            unsafe { stream.UnlockRegion(0, 1, 1) }
+                .expect_err("unlock")
+                .code(),
+            STG_E_INVALIDFUNCTION
+        );
+        // Commit / Revert は読み取り専用でも成功扱い（ドロップ先が締めのつもりで呼ぶ）。
+        unsafe { stream.Commit(STGC(0)) }.expect("commit");
+        unsafe { stream.Revert() }.expect("revert");
+    }
+
+    #[test]
+    fn read_stream_copy_to_transfers_bytes() {
+        let stream = read_stream(b"abcdefghij");
+        let dest = unsafe { CreateStreamOnHGlobal(HGLOBAL(std::ptr::null_mut()), true) }
+            .expect("dest stream");
+        let mut read = 0u64;
+        let mut written = 0u64;
+        unsafe { stream.CopyTo(&dest, 6, Some(&mut read), Some(&mut written)) }.expect("copy");
+        assert_eq!(read, 6);
+        assert_eq!(written, 6);
+
+        unsafe { dest.Seek(0, STREAM_SEEK_SET, None) }.expect("rewind dest");
+        let (_, got) = read_once(&dest, 16);
+        assert_eq!(got, b"abcdef");
+        // コピー分だけ進み、残りは元のストリームから続けて読める。
+        let (_, rest) = read_once(&stream, 16);
+        assert_eq!(rest, b"ghij");
+    }
+
+    // ===================== IDataObject（形式の供給） =====================
+
+    /// 指定ファイルの中身を返す `MockFileSystem`。
+    fn fs_with(files: &[(&str, &[u8])]) -> Arc<MockFileSystem> {
+        let fs = MockFileSystem::new(files.iter().map(|(name, _)| *name).collect());
+        for (name, data) in files {
+            fs.set_read_data(PathBuf::from(name), data.to_vec());
+        }
+        Arc::new(fs)
+    }
+
+    fn drag_object(fs: Arc<dyn FileSystem>, entries: Vec<VirtualEntry>) -> IDataObject {
+        VirtualFileDataObject::new(fs, entries, Vec::new(), HWND::default(), false, None).into()
+    }
+
+    fn contents_format(index: i32) -> FORMATETC {
+        FORMATETC {
+            cfFormat: unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: index,
+            tymed: TYMED_ISTREAM.0 as u32,
+        }
+    }
+
+    /// `CFSTR_FILECONTENTS` を引いて `IStream` を取り出す。
+    fn file_contents(data: &IDataObject, index: i32) -> WinResult<IStream> {
+        unsafe {
+            let mut medium = data.GetData(&contents_format(index))?;
+            assert_eq!(medium.tymed, TYMED_ISTREAM.0 as u32);
+            let stream = (*medium.u.pstm).clone();
+            ReleaseStgMedium(&mut medium);
+            stream.ok_or_else(|| windows::core::Error::from(E_FAIL))
+        }
+    }
+
+    #[test]
+    fn file_contents_streams_bytes_from_the_file_system() {
+        // 遅延レンダリングの本体: ドロップ先が要求した瞬間に `open_read` が走る。
+        let fs = fs_with(&[("gdrive://a", b"hello virtual world")]);
+        let data = drag_object(fs.clone(), vec![file_entry("gdrive://a", 19)]);
+        assert!(fs.get_calls().is_empty(), "要求前に読んではいけない");
+
+        let stream = file_contents(&data, 0).expect("stream");
+        let (_, got) = read_once(&stream, 64);
+        assert_eq!(got, b"hello virtual world");
+    }
+
+    #[test]
+    fn file_contents_selects_entry_by_lindex() {
+        let fs = fs_with(&[("gdrive://a", b"first"), ("gdrive://b", b"second")]);
+        let data = drag_object(
+            fs,
+            vec![file_entry("gdrive://a", 5), file_entry("gdrive://b", 6)],
+        );
+        let (_, first) = read_once(&file_contents(&data, 0).expect("0"), 16);
+        let (_, second) = read_once(&file_contents(&data, 1).expect("1"), 16);
+        assert_eq!(first, b"first");
+        assert_eq!(second, b"second");
+    }
+
+    #[test]
+    fn negative_lindex_falls_back_to_the_first_entry() {
+        // 単一ファイルのとき `lindex = -1` で引くドロップ先がある。
+        let fs = fs_with(&[("gdrive://a", b"only")]);
+        let data = drag_object(fs, vec![file_entry("gdrive://a", 4)]);
+        let (_, got) = read_once(&file_contents(&data, -1).expect("stream"), 16);
+        assert_eq!(got, b"only");
+    }
+
+    #[test]
+    fn file_contents_out_of_range_is_rejected() {
+        let fs = fs_with(&[("gdrive://a", b"x")]);
+        let data = drag_object(fs, vec![file_entry("gdrive://a", 1)]);
+        assert_eq!(
+            file_contents(&data, 5).expect_err("range").code(),
+            DV_E_FORMATETC
+        );
+    }
+
+    #[test]
+    fn directory_entry_supplies_no_contents() {
+        // ディレクトリは記述子だけ渡し、本体はドロップ先が配下エントリで作る。
+        let data = drag_object(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![VirtualEntry {
+                path: PathBuf::from("gdrive://d"),
+                rel_name: "d".into(),
+                size: 0,
+                is_dir: true,
+            }],
+        );
+        assert_eq!(
+            file_contents(&data, 0).expect_err("dir").code(),
+            DV_E_FORMATETC
+        );
+    }
+
+    #[test]
+    fn open_read_failure_becomes_e_fail() {
+        // ダウンロード失敗は `DV_E_FORMATETC`（形式が無い）ではなく転送エラーとして返す。
+        let data = drag_object(
+            Arc::new(MockFileSystem::new(vec!["gdrive://a"])),
+            vec![file_entry("gdrive://a", 1)],
+        );
+        assert_eq!(file_contents(&data, 0).expect_err("io").code(), E_FAIL);
+    }
+
+    #[test]
+    fn file_descriptor_is_served_as_hglobal() {
+        let fs = fs_with(&[("gdrive://a", b"x")]);
+        let data = drag_object(
+            fs,
+            vec![file_entry("gdrive://a", 1), file_entry("gdrive://b", 2)],
+        );
+        let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) } as u16;
+        unsafe {
+            let mut medium = data.GetData(&hglobal_format(cf)).expect("descriptor");
+            assert_eq!(medium.tymed, TYMED_HGLOBAL.0 as u32);
+            let p = GlobalLock(medium.u.hGlobal) as *const u8;
+            assert!(!p.is_null());
+            let count = std::ptr::read_unaligned(p as *const u32);
+            let _ = GlobalUnlock(medium.u.hGlobal);
+            ReleaseStgMedium(&mut medium);
+            assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
+    fn unknown_format_is_rejected() {
+        let data = drag_object(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![file_entry("a", 1)],
+        );
+        let cf = unsafe { RegisterClipboardFormatW(w!("NextfilerNoSuchFormat")) } as u16;
+        let fmt = hglobal_format(cf);
+        assert_eq!(unsafe { data.QueryGetData(&fmt) }, S_FALSE);
+        // `STGMEDIUM` は Debug を持たないため、成功側を捨ててからエラーを取り出す。
+        let err = unsafe { data.GetData(&fmt) }.map(|_| ()).expect_err("unknown");
+        assert_eq!(err.code(), DV_E_FORMATETC);
+    }
+
+    #[test]
+    fn tymed_must_match_the_format() {
+        // 記述子は HGLOBAL、本体は ISTREAM。`tymed` が噛み合わなければ供給しない。
+        let data = drag_object(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![file_entry("a", 1)],
+        );
+        let descriptor_cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) } as u16;
+        let wrong = FORMATETC {
+            tymed: TYMED_ISTREAM.0 as u32,
+            ..hglobal_format(descriptor_cf)
+        };
+        assert_eq!(unsafe { data.QueryGetData(&wrong) }, S_FALSE);
+
+        let contents_as_hglobal = FORMATETC {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            ..contents_format(0)
+        };
+        assert_eq!(unsafe { data.QueryGetData(&contents_as_hglobal) }, S_FALSE);
+    }
+
+    /// `EnumFormatEtc(DATADIR_GET)` の列挙結果を集める。
+    fn enumerated_formats(data: &IDataObject) -> Vec<FORMATETC> {
+        let e = unsafe { data.EnumFormatEtc(DATADIR_GET.0 as u32) }.expect("enum");
+        let mut out = Vec::new();
+        loop {
+            let mut one = [FORMATETC::default()];
+            let mut fetched = 0u32;
+            let hr = unsafe { e.Next(&mut one, Some(&mut fetched)) };
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            out.push(one[0]);
+        }
+        out
+    }
+
+    #[test]
+    fn enum_format_etc_lists_get_formats_only() {
+        let drag = drag_object(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![file_entry("a", 1)],
+        );
+        // D&D は記述子・本体・自インスタンスのマーカーの 3 形式。
+        assert_eq!(enumerated_formats(&drag).len(), 3);
+        // クリップボード（#874）は `CFSTR_PREFERREDDROPEFFECT` が加わって 4 形式。
+        assert_eq!(enumerated_formats(&clipboard_object()).len(), 4);
+        // 書き込み方向は扱わない。
+        assert_eq!(
+            unsafe { drag.EnumFormatEtc(DATADIR_SET.0 as u32) }
+                .expect_err("set")
+                .code(),
+            E_NOTIMPL
+        );
+    }
+
+    // ===================== SetData / 非同期転送 =====================
+
+    fn move_object(main_hwnd: HWND, allow_move: bool) -> VirtualFileDataObject {
+        VirtualFileDataObject::new(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![file_entry("gdrive://a", 1)],
+            vec![(PathBuf::from("gdrive://a"), "a.txt".to_string())],
+            main_hwnd,
+            allow_move,
+            None,
+        )
+    }
+
+    /// `SetData` で `DWORD` 1 個の `TYMED_HGLOBAL` を渡す（ドロップ先の通知を模す）。
+    fn set_dword_format(data: &IDataObject, cf: u16, value: u32) {
+        unsafe {
+            let h = alloc_hglobal(&value.to_ne_bytes()).expect("alloc");
+            let medium = hglobal_medium(h);
+            // `frelease = true` なのでデータオブジェクト側が解放する（OLE の通常の呼び方）。
+            data.SetData(&hglobal_format(cf), &medium, true)
+                .expect("SetData");
+        }
+    }
+
+    #[test]
+    fn set_data_records_performed_drop_effect() {
+        let obj = move_object(HWND::default(), true);
+        let performed = obj.performed_effect.clone();
+        let data: IDataObject = obj.into();
+        let cf = unsafe { RegisterClipboardFormatW(w!("Performed DropEffect")) } as u16;
+        set_dword_format(&data, cf, DROPEFFECT_MOVE.0);
+        assert_eq!(performed.load(Ordering::SeqCst), DROPEFFECT_MOVE.0);
+    }
+
+    #[test]
+    fn set_data_discards_other_formats() {
+        // ドラッグ画像等のヘルパー書き込みは受理して捨てる（拒否するとヘルパーが失敗扱いにする）。
+        let obj = move_object(HWND::default(), true);
+        let performed = obj.performed_effect.clone();
+        let data: IDataObject = obj.into();
+        let cf = unsafe { RegisterClipboardFormatW(w!("DragImageBits")) } as u16;
+        set_dword_format(&data, cf, DROPEFFECT_MOVE.0);
+        assert_eq!(performed.load(Ordering::SeqCst), DROPEFFECT_NONE.0);
+    }
+
+    #[test]
+    fn async_mode_is_advertised_and_togglable() {
+        // 既定 true（ドロップ先のワーカースレッドで本体を引かせ、UI スレッドを固めない, #597）。
+        let obj: IDataObjectAsyncCapability = move_object(HWND::default(), true).into();
+        assert!(unsafe { obj.GetAsyncMode() }.expect("get").as_bool());
+        unsafe { obj.SetAsyncMode(false) }.expect("set");
+        assert!(!unsafe { obj.GetAsyncMode() }.expect("get").as_bool());
+    }
+
+    #[test]
+    fn start_and_end_operation_track_in_operation() {
+        let obj = move_object(HWND::default(), true);
+        let started = obj.async_started.clone();
+        let async_obj: IDataObjectAsyncCapability = obj.into();
+        assert!(!unsafe { async_obj.InOperation() }.expect("in").as_bool());
+
+        unsafe { async_obj.StartOperation(None::<&IBindCtx>) }.expect("start");
+        assert!(unsafe { async_obj.InOperation() }.expect("in").as_bool());
+        // `run_virtual_file_drag` はこの印を見て「元削除は EndOperation に委ねる」と判断する。
+        assert!(started.load(Ordering::SeqCst));
+
+        unsafe { async_obj.EndOperation(S_OK, None::<&IBindCtx>, DROPEFFECT_COPY.0) }.expect("end");
+        assert!(!unsafe { async_obj.InOperation() }.expect("in").as_bool());
+    }
+
+    // ===================== 外部 move 完了後の元削除要求 =====================
+
+    /// 既定処理へ委譲するだけのウィンドウプロシージャ。`WM_APP_DISPATCH` はディスパッチせず
+    /// `PeekMessageW` で直接回収するため、ここへは来ない。
+    unsafe extern "system" fn message_only_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// 投函先のメッセージ専用ウィンドウ。`Drop` で破棄する。
+    struct MessageWindow(HWND);
+
+    impl MessageWindow {
+        fn new() -> Self {
+            use std::sync::atomic::AtomicU32;
+            // テストは並列に走るためクラス名を一意にする（同名の再登録は失敗する）。
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+            let name: Vec<u16> = format!(
+                "NextfilerVirtualMoveDeleteTest{}\0",
+                SEQ.fetch_add(1, Ordering::SeqCst)
+            )
+            .encode_utf16()
+            .collect();
+            unsafe {
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(message_only_proc),
+                    lpszClassName: PCWSTR(name.as_ptr()),
+                    ..Default::default()
+                };
+                assert_ne!(RegisterClassW(&class), 0, "RegisterClassW");
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(name.as_ptr()),
+                    PCWSTR::null(),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("CreateWindowExW");
+                Self(hwnd)
+            }
+        }
+
+        /// 溜まった `WM_APP_DISPATCH` を回収し、`VirtualMoveDelete` の削除対象一覧を返す。
+        /// 所有権は `from_lparam` で回収する（投函されたままだと `Box` が漏れる）。
+        fn drain_move_deletes(&self) -> Vec<Vec<(PathBuf, String)>> {
+            let mut out = Vec::new();
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, Some(self.0), 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_APP_DISPATCH
+                        && let AppMessage::VirtualMoveDelete(payload) = from_lparam(msg.lParam)
+                    {
+                        out.push(payload.items.clone());
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    impl Drop for MessageWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn move_delete_is_posted_once_for_writable_move() {
+        let window = MessageWindow::new();
+        let obj = move_object(window.0, true);
+        obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
+        // 二重投函ガード: 同じドラッグで 2 回呼ばれても削除要求は 1 通だけ（二重削除＝データ損失）。
+        obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
+
+        let posted = window.drain_move_deletes();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0],
+            vec![(PathBuf::from("gdrive://a"), "a.txt".to_string())]
+        );
+    }
+
+    #[test]
+    fn move_delete_is_not_posted_for_copy() {
+        let window = MessageWindow::new();
+        let obj = move_object(window.0, true);
+        obj.post_move_delete_if_needed(DROPEFFECT_COPY.0);
+        obj.post_move_delete_if_needed(DROPEFFECT_NONE.0);
+        assert!(window.drain_move_deletes().is_empty());
+    }
+
+    #[test]
+    fn move_delete_is_not_posted_from_read_only_source() {
+        // 読み取り専用（アーカイブ）は元を消せない。
+        let window = MessageWindow::new();
+        let obj = move_object(window.0, false);
+        obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
+        assert!(window.drain_move_deletes().is_empty());
+    }
+
+    #[test]
+    fn move_delete_is_not_posted_without_sources() {
+        let window = MessageWindow::new();
+        let obj = VirtualFileDataObject::new(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![file_entry("gdrive://a", 1)],
+            Vec::new(),
+            window.0,
+            true,
+            None,
+        );
+        obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
+        assert!(window.drain_move_deletes().is_empty());
+    }
+
+    #[test]
+    fn end_operation_prefers_performed_effect_over_reported() {
+        // performed が無ければ `dwEffects` の MOVE で削除要求が出る。
+        let window = MessageWindow::new();
+        let async_obj: IDataObjectAsyncCapability = move_object(window.0, true).into();
+        unsafe { async_obj.EndOperation(S_OK, None::<&IBindCtx>, DROPEFFECT_MOVE.0) }.expect("end");
+        assert_eq!(window.drain_move_deletes().len(), 1);
+
+        // performed = COPY を通知されたら、`dwEffects` が MOVE でも消さない。
+        let window2 = MessageWindow::new();
+        let obj2 = move_object(window2.0, true);
+        obj2
+            .performed_effect
+            .store(DROPEFFECT_COPY.0, Ordering::SeqCst);
+        let async_obj2: IDataObjectAsyncCapability = obj2.into();
+        unsafe { async_obj2.EndOperation(S_OK, None::<&IBindCtx>, DROPEFFECT_MOVE.0) }
+            .expect("end");
+        assert!(window2.drain_move_deletes().is_empty());
+    }
+
+    #[test]
+    fn failed_end_operation_does_not_delete_the_source() {
+        // 転送が失敗したのに元を消したらデータ損失。
+        let window = MessageWindow::new();
+        let async_obj: IDataObjectAsyncCapability = move_object(window.0, true).into();
+        unsafe { async_obj.EndOperation(E_FAIL, None::<&IBindCtx>, DROPEFFECT_MOVE.0) }
+            .expect("end");
+        assert!(window.drain_move_deletes().is_empty());
     }
 }
