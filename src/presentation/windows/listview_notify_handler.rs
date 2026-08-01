@@ -1,9 +1,16 @@
 //! オーナードロー統一ビュー [`ItemListView`] が親へ送るカスタム通知（`ILVN_*`）を処理する。
 //!
 //! ネイティブ ListView の `LVN_*` / `NM_*` 通知に代わり、`ItemListView` は `WM_NOTIFY` に
-//! 独自コード（[`ILVN_SCROLL_BEGIN`] 他）を載せて送る。本ハンドラはそれを受け、可視範囲ロール
-//! 解決の pause/resume/update、行の活性化（フォルダ進入・実行）、Backspace（上へ移動 / 検索）、
-//! フォーカス獲得（アクティブペイン切替）へ振り分ける。
+//! 独自コード（[`ILVN_SCROLL_BEGIN`] 他）を載せて送る。本ハンドラが分岐するのは以下の 11 コードで、
+//! それ以外（`ILVN_EXPAND_NEEDED` 等のツリー専用）は `None` を返して素通りさせる:
+//!
+//! - 可視範囲ロール解決: `ILVN_SCROLL_BEGIN`（pause）/ `ILVN_SCROLL_END`（resume）/
+//!   `ILVN_VIEWPORT_CHANGED`（update）
+//! - ナビゲーション: `ILVN_ITEM_ACTIVATED`（フォルダ進入・実行）/ `ILVN_BACKSPACE`（上へ移動 / 検索）
+//! - ペイン・選択: `ILVN_GOT_FOCUS`（アクティブペイン切替）/ `ILVN_COMMAND_TARGET_CHANGED`
+//!   （コマンド可否・ステータスバー・プレビューの追随）
+//! - 一覧の操作: `ILVN_DROP`（内部 D&D の転送投入 #587）/ `ILVN_HEADER_CLICK`（ソート #540）/
+//!   `ILVN_COLUMN_RESIZED`（列幅保存 #834）/ `ILVN_RENAME_COMMIT`（インラインリネーム #899）
 //!
 //! [`ItemListView`]: crate::presentation::itemviews::item_list_view::ItemListView
 

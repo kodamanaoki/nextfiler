@@ -372,11 +372,11 @@ impl AppConfig {
     }
 
     /// 表示する列（可視カラム）を階層フォールバックで解決する（#836）: フォルダー個別 →
-    /// グローバル既定。どちらにも `visible_columns` が無ければ `None`（呼び出し側でハードコード
-    /// 既定＝全列表示を使う）。
+    /// グローバル既定。どちらにも `visible_columns` が無ければ `None`（呼び出し側で既定の可視集合
+    /// ＝`columns::default_columns()` を使う）。
     ///
-    /// 返す列名は文字列（"name" / "size" / "type" / "modified"）。呼び出し側（presentation 層）で
-    /// `Column::from_config_str` により enum へ変換する。
+    /// 返す列名は文字列（"name" / "size" / "type" / "modified" / "status"）。呼び出し側
+    /// （presentation 層）で `columns::column_by_config_str` により `ColumnId` へ変換する。
     pub fn resolved_visible_columns(&self, canonical_url: &str) -> Option<Vec<String>> {
         let folder = self.folder_view(canonical_url);
         let defaults = self.view_defaults.as_ref();

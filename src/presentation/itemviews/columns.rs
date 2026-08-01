@@ -8,7 +8,8 @@
 //! 値を引く 1 クロージャを書くだけ）。
 //!
 //! 列の識別子 [`ColumnId`] は `&'static str` を包む軽量値で、そのまま config 永続化の文字列表現
-//! （`ViewProperties.visible_columns` / `columns.widths` のキー）と `HashMap` キーを兼ねる。
+//! （`ViewProperties.visible_columns` / `ViewProperties.column_widths` のキー）と `HashMap` キーを
+//! 兼ねる。
 
 use crate::application::item_model::{ItemRoles, SortRole};
 use crate::application::roles_updater::RoleKind;

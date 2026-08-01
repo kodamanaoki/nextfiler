@@ -227,7 +227,7 @@ pub const ILVN_HEADER_CLICK: u32 = 0x1B0A;
 
 /// 列幅がヘッダードラッグで変更・確定された（#834）。親は通知元ビューから
 /// [`ItemListView::take_pending_column_widths`] で確定した列幅マップを引き取り、アクティブ
-/// フォルダーの `ViewProperties.columns.widths`（#478 経路）へ保存する。
+/// フォルダーの `ViewProperties.column_widths`（#478 経路）へ保存する。
 pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 
 /// インラインリネーム（#899）が確定した。親は通知元ビューから
@@ -530,7 +530,7 @@ struct ViewState {
     thumbnails: crate::presentation::itemviews::thumbnail_cache::ThumbnailCache,
     /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
     scrolling: bool,
-    /// 表示モード（List / Tree）。
+    /// 表示モード（List / Tree / Grid）。
     mode: ViewMode,
     /// 検索結果の「場所」列（#653）を表示中か。List モードでのみ意味を持つ。`set_model` が
     /// `ItemModel::has_location()` を見て切り替え、`apply_theme`（DPI/テーマ再適用）でも保持する。
@@ -538,8 +538,9 @@ struct ViewState {
     /// ユーザーが選んだ「表示する列（可視カラム）」の基本集合（#836）。`None` は既定＝基本 4 列
     /// （Name/Size/Type/Modified）を全表示。`Some` は表示する列の集合で、Name は必須のため常に
     /// 含む。検索結果の「場所」列（[`show_location`](Self::show_location)）はこの集合とは独立の
-    /// 別軸（検索時に自動増減）で、ここには含めない。列順は常に正準順（Name→Size→Type→Modified）で
-    /// 安定させるため、[`build_metrics`] が正準順で走査して取捨する。
+    /// 別軸（検索時に自動増減）で、ここには含めない。列順は常に正準順
+    /// （Name→Size→Type→Modified→Status）で安定させるため、[`build_metrics`] が正準順で走査して
+    /// 取捨する。
     visible_columns: Option<Vec<ColumnId>>,
     /// ツリーモード固有の UI 状態（展開要求・選択差分通知・展開変化通知）。
     tree: TreeUiState,

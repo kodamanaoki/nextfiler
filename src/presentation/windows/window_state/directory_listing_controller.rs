@@ -247,7 +247,7 @@ impl DirectoryListingController {
     /// 確定した「表示する列（可視カラム）」を、アクティブタブの現在フォルダーへ即保存する（#836・
     /// #478/#535/#835 と同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わるため保存
     /// しない。`config_repository` 未設定（テスト）なら no-op。`columns` は基本列の集合で、安定
-    /// 文字列（`Column::as_config_str`）に写して保存する。
+    /// 文字列（`ColumnId::as_str`）に写して保存する。
     pub(crate) fn persist_visible_columns_for_pane(
         state: &WindowState,
         pane_index: usize,

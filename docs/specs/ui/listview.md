@@ -2,28 +2,74 @@
 
 ## 1. 概要
 
-ファイル一覧（リスト表示）は、Win32 ネイティブの `WC_LISTVIEW` ではなく、**オーナードローで統一実装したビュー** [`ItemListView`](../../../src/presentation/itemviews/item_list_view.rs) が担います。同一のビュー実装がリストモードとツリーモードの両方をカバーし、駆動側（`pane_controller` / `command_handler` / `keyboard` 等）は `ListViewOperation` トレイト越しに操作します。
+ファイル一覧（リスト表示）は、Win32 ネイティブの `WC_LISTVIEW` ではなく、**オーナードローで統一実装したビュー** [`ItemListView`](../../../src/presentation/itemviews/item_list_view.rs) が担います。同一のビュー実装が **詳細（List）／ツリー（Tree）／グリッド（Grid）の 3 モード**をカバーし、駆動側（`window_state` の各コントローラー / `command_handler` / `keyboard` 等）は `ListViewOperation`（ツリーモードは `TreeViewOperation`）トレイト越しに操作します。
 
-- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs)（`controller.rs` / `layouter.rs` / `selection_manager.rs` に分割）
-- **公開インターフェース:** `ListViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）
-- 名前・サイズ・種類・更新日時を既定とする列表示（切替可・#836／#1105）と、チェックによる複数選択をサポートします。
+- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs) 本体と、その `item_list_view/` サブモジュール群。幾何・選択・入力変換は `itemviews/` 直下の `layouter.rs` / `selection_manager.rs` / `controller.rs` へ切り出してあります（いずれも Win32 非依存で単体テスト可能）。
+- **公開インターフェース:** `ListViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）。本番実装は `item_list_view/ports.rs` のアダプタで、境界で `i32` ↔ `usize` を変換します。
+- ウィンドウクラスは `NextFilerItemListView`（`CS_DBLCLKS`）。スタイルは `WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_BORDER` で、`WS_CLIPCHILDREN` はインラインリネーム（#899）の `EDIT` を自前 `BitBlt` から守るために必須です。
+- 生成は `ItemListView::new`（詳細）／`new_tree`（ツリー）／`new_with_mode`。生成時は外部 D&D（#588）用に `RegisterDragDrop` で `IDropTarget` を登録します。
+
+描画は「モデルの参照のみ保持し、`WM_PAINT` で可視行だけ `ItemModel::data()` を引く」仮想スクロールで、オフスクリーン DC へ描いてから `BitBlt` する（ダブルバッファリング）方式です。DPI は `GetDpiForWindow` で取得してレイアウト・フォントをスケールします。
 
 ---
 
 ## 2. モジュール構成
 
+### ビュー本体（`itemviews/item_list_view/`）
+
 | ファイル | 役割 |
 | --- | --- |
-| `itemviews/item_list_view.rs` | `ItemListView` 本体。オーナードロー描画・ウィンドウプロシージャ |
-| `itemviews/controller.rs` | 入力イベント・状態制御 |
-| `itemviews/layouter.rs` | 行・列のレイアウト計算 |
-| `itemviews/selection_manager.rs` | 複数選択・選択状態の管理 |
+| `item_list_view.rs` | `ItemListView` 本体。`ViewState`・配色 `Palette`・レイアウト定数・`ILVN_*` 通知コード・ウィンドウプロシージャ・列定義の組み立て（`build_metrics_for`） |
+| `item_list_view/renderer.rs` | 描画一式（ヘッダー・行・グリッドセル・チェックボックス・展開トグル・ソートインジケータ・ドロップ先ハイライト） |
+| `item_list_view/input.rs` | 入力ステートマシン（クリック／ダブルクリック／キー → 選択・展開状態） |
+| `item_list_view/selection_ops.rs` | 選択・フォーカス・チェックの公開 API と選択サマリ（#680） |
+| `item_list_view/view_ops.rs` | 列定義・可視カラム（#836）・列幅永続化（#834）・ソート（#540）・即時フィルタ（#642）・行データ問い合わせ |
+| `item_list_view/node_ops.rs` | ツリーノードの公開 API と、非同期解決アイコン／サムネイル／セルテキストの反映・リスト差分適用 |
+| `item_list_view/dnd.rs` | 内部 D&D（#587）と、ドラッグ中の自動スクロール・自動展開（#590） |
+| `item_list_view/inline_edit.rs` | インラインリネーム（#899 リスト/グリッド・#1050 ツリー）。名前セルへ `EDIT` を重ねる |
+| `item_list_view/placeholder.rs` | 0 件時のビュー内プレースホルダー（#897）。`ViewPlaceholder` と判定の純関数 `resolve` |
+| `item_list_view/ports.rs` | `ListViewOperation` / `TreeViewOperation` の本番実装（inherent API への委譲アダプタ） |
+
+### 共有部品（`itemviews/` 直下）
+
+| ファイル | 役割 |
+| --- | --- |
+| `layouter.rs` | インデックス ↔ ピクセル幾何（`Layouter` / `LayoutMetrics` / `ColumnSpec` / `LayoutMode` / `GridMetrics`）。Win32 非依存 |
+| `selection_manager.rs` | ハイライト選択・フォーカス・チェック集合の純粋な集合演算（`epoch` 付き） |
+| `controller.rs` | 入力（ヒットテスト済み index ＋ 修飾キー）を選択操作へ変換する `ItemListController`。`NavKey` / `InputOutcome` |
+| `columns.rs` | 列レジストリ（#887）。`ColumnId` / `ColumnDef` / 組み込み列テーブル |
+| `thumbnail_cache.rs` | ビュー側サムネイル LRU キャッシュ（#534。既定容量 256 枚） |
+| `shell_binding.rs` | 選択ローカルパス群からシェル製 COM オブジェクトを得る共有ヘルパー |
+| `shell_context_menu.rs` | シェルコンテキストメニュー統合（#797） |
+| `drag_source.rs` | Nextfiler → 外部／別ペインへのドラッグ（#589・#590） |
+| `external_drop_target.rs` | 外部（Explorer 等）→ Nextfiler ドロップ（#588）の `IDropTarget` |
+| `virtual_data_object.rs` | クラウド／アーカイブ FS → 外部への遅延レンダリングドラッグ（#597） |
+| `clipboard.rs`（＋ `clipboard/`） | クリップボード連携（コピー/カット #872・貼り付け #873・仮想ファイル受け入れ #874・パス名テキスト #863） |
 
 ---
 
-## 3. データモデル（`ItemModel`）
+## 3. 表示モード（`ViewMode`）
 
-行データは行単位の `add_item` ではなく、[`ItemModel`](../../../src/application/item_model.rs) を `set_model()` で渡してビューに所有させます（#480）。ビューはモデルから表示行を生成し、各行は **安定 ID（`source_id`）** を持ちます。差分更新や非同期アイコン解決で表示インデックスがずれても、安定 ID で正しい行へ反映できます（#548）。
+| モード | 用途 | 幾何 |
+| --- | --- | --- |
+| `List` | コンテンツペインの詳細一覧 | ヘッダー（24px）＋複数列＋チェックボックス。行高 20px・アイコン 16px |
+| `Tree` | 左ペインのツリー | ヘッダー無し・名前 1 列。1 階層 16px のインデント＋展開トグル。名前列幅はクライアント幅へ追従 |
+| `Grid` | コンテンツペインの大アイコン／サムネイル表示（#535） | ヘッダー無し・列定義なし。セル 120×148px・サムネイル枠 96px・ラベル 2 行（末尾省略） |
+
+（数値はいずれも 96 DPI 基準の論理ピクセル。実値は DPI でスケールされます。）
+
+- 幾何の切り替えは `Layouter` の `LayoutMode`（`Detail` / `Grid`）が担い、グリッドの 1 行あたり列数は `viewport_width / cell_width`（最低 1）で決まります。
+- `set_view_mode()` が扱うのは **List ⇄ Grid だけ**です。`Tree` は左ペイン専用で、`set_view_mode` に渡しても現在モードが `Tree` でも無視されます。切替時は件数・選択・チェック・解決済みアイコン／サムネイルを保持し、スクロールは先頭へ戻します（幾何単位がモード間で異なり px 位置の保存が無意味なため）。
+- サムネイル生成ゲート（`thumbnails_enabled`）と「状態」列の解決ゲートの ON/OFF、および再投入は**呼び出し側**（`ViewSettingsController::toggle_content_view_mode`）が行います。ビューは幾何と描画だけを切り替えます。
+- 確定した表示モードは `ViewProperties.view_mode` へフォルダー単位で永続化されます（#478 経路）。config 上の安定文字列は `ViewMode::as_config_str` の `"details"` / `"grid"` で、`Tree` は対象外（`None`）です。
+
+---
+
+## 4. データモデル（`ItemModel`）
+
+行データは行単位の `add_item` ではなく、[`ItemModel`](../../../src/application/item_model.rs) を `set_model()` で渡してビューに所有させます（#480）。ビューはモデルから表示行を生成し、各行は **安定 ID（`source_id`）** を持ちます。差分更新や非同期解決で表示インデックスがずれても、安定 ID で正しい行へ反映できます（#548）。
+
+`set_model()` は新規一覧の表示として、スクロールを先頭へ戻し、解決済みアイコン・セルテキスト・サムネイル・ソートのトグル基準・フィルタの選択バックアップ・hover / インフォチップをすべて破棄します。List / Grid モードでは先頭行へ選択とフォーカスを作り、Tree モードでは既定選択を作りません（無関係なルートが選択されて見えるのを避けるため）。
 
 ### ストリーミング列挙（#533）
 
@@ -52,7 +98,15 @@
 
 シェル API の制約として、**`SHGFI_OVERLAYINDEX` は `SHGFI_ICON` と併用しないとオーバーレイ索引を返しません**（`infrastructure/system_icon.rs` の `ICON_QUERY_FLAGS`）。副産物の `HICON` は取得直後に破棄します。
 
+クラウドルート等の SVG リソースは `custom_icon_from_svg(res_id)` で専用イメージリストへ登録し、返る iIcon を `apply_resolved_icon` で行へ設定します。iIcon が `CUSTOM_ICON_BASE`（`1 << 24`）以上ならシステムイメージリストではなくこの専用リストを引きます。同一リソースはビュー内でキャッシュされ、再表示のたびにリストが成長することはありません（#656）。
+
 なお、シェル由来のこのオーバーレイと、`RowDecorator` が `ItemRoles::overlays` へ積むアプリ独自の隅バッジ（#887 の拡張基盤、状態オーバーレイ #479 が載る予定）は**別の表示口**で、同時に描かれます。
+
+### サムネイル解決（#534 / #535）
+
+グリッド表示ではアイコンの代わりにサムネイルを解決し、`apply_resolved_thumbnail(source_id, thumb)` でビュー側の LRU キャッシュ（`ThumbnailCache`・既定 256 枚）へ格納します。`HBITMAP` の所有権はキャッシュが持ち、容量超過・`set_model`・ビュー破棄で退避され、`Box<dyn ThumbBitmap>` の drop が `DeleteObject` します。
+
+このメソッドは**容量超過で退避された安定 ID の一覧を返す**のが要点です。呼び出し側はそれを解決層の `resolved` から外し、再び可視になったときに再投入できるようにします。返り値を捨てると、退避された行はサムネイル無しのまま二度と再解決されません。
 
 ### アイコン以外のロール解決（#1105）
 
@@ -80,29 +134,33 @@
 
 ---
 
-## 4. 列定義
+## 5. 列定義
 
-列は固定スキーマではなく、レジストリ `columns::BUILTIN_COLUMNS`（#887）を単一の真実源として
-構成されます（ヘッダーは `update_column_headers(theme)` で更新）。組み込み列:
+列は固定スキーマではなく、レジストリ `columns.rs`（#887）を単一の真実源として構成されます（ヘッダーは `update_column_headers()` で更新）。組み込み列:
 
-| 列 | 既定表示 | 説明 |
-| --- | --- | --- |
-| 名前 | ✅（必須） | ファイル・フォルダ名（アイコン付き）。外せません |
-| サイズ | ✅ | ファイルサイズ |
-| 種類 | ✅ | ファイルの種類 |
-| 更新日時 | ✅ | 最終更新日時 |
-| 状態 | — | クラウド同期状態（#1105）。既定非表示で、ヘッダー右クリックから出します |
-| 場所 | — | 検索結果（`search://`）でのみ自動で現れる別軸（#653）。可視カラム設定の対象外 |
+| 列 | 既定表示 | ソート | 説明 |
+| --- | --- | --- | --- |
+| 名前 | ✅（必須） | ✅ | ファイル・フォルダ名（アイコン付き）。外せません |
+| サイズ | ✅ | ✅ | ファイルサイズ（右寄せ） |
+| 種類 | ✅ | ✅ | ファイルの種類 |
+| 更新日時 | ✅ | ✅ | 最終更新日時 |
+| 状態 | — | — | クラウド同期状態（#1105）。既定非表示で、ヘッダー右クリックから出します |
+| 場所 | — | — | 検索結果（`search://`）でのみ自動で現れる別軸（#653）。可視カラム設定の対象外 |
 
-表示する列はヘッダー右クリックのメニューで切り替え、フォルダー単位で
-`ViewProperties.visible_columns` へ永続化されます（#836）。列順は常に上表の正準順です。
-**トグル可否と既定表示は別軸**で、「状態」列はメニューに並ぶが既定では出ません（値の解決に
-1 アイテムごとのシェル I/O を伴うため）。列の追加手順は
-[columns_and_roles.md](../../development/columns_and_roles.md) を参照。
+表示する列はヘッダー右クリックのメニューで切り替え、フォルダー単位で `ViewProperties.visible_columns` へ永続化されます（#836）。列順は常に上表の正準順です。
+**トグル可否と既定表示は別軸**で、「状態」列はメニューに並ぶが既定では出ません（値の解決に 1 アイテムごとのシェル I/O を伴うため）。列の追加手順は [columns_and_roles.md](../../development/columns_and_roles.md) を参照。
+
+「名前」列を外せないのは 2 段で担保されています。ビュー側の `normalize_visible_columns()` が集合に含まれなくても必ず Name を先頭へ入れ直し、`ViewSettingsController::toggle_column()` も Name なら即 return します。ヘッダーメニューでは「チェック済みかつ無効」で提示されます。
+
+### 列幅（#834）
+
+列右端から 5px 以内をドラッグすると列幅を変更でき（下限 40px）、確定時に親へ `ILVN_COLUMN_RESIZED` を送ります。親は `take_pending_column_widths()` で列幅マップ（列 config キー → **96 DPI 論理 px**）を引き取り、`ViewProperties.column_widths` へ保存します。
+
+ビュー側は上書き値を `ColumnState.widths` に保持し、列を作り直す全経路（可視カラム切替・表示モード切替・DPI 変更・テーマ再適用）で `apply_width_overrides()` が現在の DPI へ換算して再適用します。したがって幅はモード切替や DPI 変更をまたいで維持されます。「場所」列は検索専用の別軸のため、保存も復元もしません。
 
 ---
 
-## 5. 選択の二系統
+## 6. 選択の二系統
 
 `ListViewOperation` は 2 種類の「選択」を区別します。
 
@@ -111,9 +169,123 @@
 | ハイライト選択／フォーカス | カーソル位置・反転表示 | `set_selected_item` / `get_selected_item_index(es)` / `get_focused_item_index` / `remove_selection_and_focus` / `clear_all_selection_and_focus` |
 | チェック集合 | ファイル操作の対象 | `is_selected`（チェック判定）/ `toggle_selection` / `select_all` / `has_any_checked` |
 
+`..`（親フォルダー・表示順 0）は **チェック対象から除外**されます（`controller.rs` の `is_protected`）。
+
+### 一括マーク
+
+チェック集合はパターンや比較結果でまとめて操作できます。
+
+| メソッド | 機能 |
+| --- | --- |
+| `mark_by_pattern(pattern)` | パターン該当行をまとめてチェック（既存のチェックは保持, #860） |
+| `toggle_mark_by_pattern(pattern)` | 該当行が全てチェック済みなら解除、そうでなければ付与（#860） |
+| `invert_checks()` | `..` を除く全行のチェックを反転（#860） |
+| `mark_by_compare(other, criteria)` | 逆ペインの索引と突き合わせて該当行をチェック（#861） |
+
+照合規則は即時フィルタ（#642）と共通の `NameMatcher` です。
+
+### 選択サマリ（#680）
+
+`selection_summary()` はステータスバー向けに「件数 / ファイルのみのサイズ合計 / ファイルを含むか」を返します。選択変更のたびに呼ばれるため、`SelectionManager::epoch`（選択集合への書き込みで進むカウンタ）をキーにキャッシュし、フォーカスが動いただけの通知では再集計しません。集計は `FileItem` を複製せずモデル上で行い、走査量は選択件数に留めます（一覧の総件数に依存させない）。
+
 ---
 
-## 6. `ListViewOperation` トレイト（公開 API）
+## 7. 親への通知（`ILVN_*`）
+
+ネイティブ ListView / TreeView の `LVN_*` / `TVN_*` / `NM_*` に代わり、ビューは `WM_NOTIFY` へ独自コードを載せて親へ送ります。システムの `NM_*` / `LVN_*` は `0xFFFFFE00` 以上のため、低位の独自値（`0x1B00` 台）と衝突しません。親は `NMHDR.code` で分岐し、`NMHDR.idFrom` で送信元ペインを識別します。
+
+| コード | 意味 | 受け側 |
+| --- | --- | --- |
+| `ILVN_SCROLL_BEGIN` | スクロール開始。新規ロール解決の投入を止める | list |
+| `ILVN_SCROLL_END` | スクロール停止（最終操作から 120ms）。現在の可視範囲で再投入 | list |
+| `ILVN_VIEWPORT_CHANGED` | 可視範囲の変化（スクロール中・リサイズ）。`update_viewport` する | list / tree |
+| `ILVN_EXPAND_NEEDED` | ツリーで展開されたが子が未ロード。`take_pending_expand` で引き取る | tree |
+| `ILVN_GOT_FOCUS` | このビューがフォーカスを得た。アクティブペインを切り替える | list / tree |
+| `ILVN_ITEM_ACTIVATED` | フォーカス行の活性化（ダブルクリック / Enter）。進入・実行へ | list |
+| `ILVN_BACKSPACE` | Backspace。検索中はクエリ末尾を削り、それ以外は親フォルダーへ | list / tree |
+| `ILVN_TREE_SELECTION_CHANGED` | ツリーの選択ノードがユーザー操作で変わった（プログラム的 `select_node` では送らない） | tree |
+| `ILVN_TREE_EXPANSION_CHANGED` | ツリーの展開/折りたたみがユーザー操作で変わった。監視の追従に使う（#537） | tree |
+| `ILVN_DROP` | 内部 D&D のドロップ確定。`take_pending_drop` で引き取る（#587） | list / tree |
+| `ILVN_HEADER_CLICK` | 列ヘッダークリックのソート要求。`take_pending_sort` で引き取る（#540） | list |
+| `ILVN_COMMAND_TARGET_CHANGED` | コマンドの操作対象が変わった（#677）。可否・ステータス・プレビューを追随 | list |
+| `ILVN_COLUMN_RESIZED` | 列幅の変更確定。`take_pending_column_widths` で引き取る（#834） | list |
+| `ILVN_RENAME_COMMIT` | インラインリネームの確定。`take_pending_rename(_node)` で引き取る（#899 / #1050） | list / tree |
+
+受け側は `listview_notify_handler.rs`（詳細/グリッドの 11 コード）と `treeview_notify_handler.rs`（ツリーの 8 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方に現れるコードは送信元 ID で振り分けられます。**送出は表示モードで完全には分かれていません**——`ILVN_SCROLL_BEGIN` / `ILVN_SCROLL_END` はツリーモードのビューも送りますが、ツリー側のハンドラは分岐を持たないため素通りします（ツリーのロール解決は pause/resume せず `ILVN_VIEWPORT_CHANGED` だけで追随する）。
+
+`ILVN_COMMAND_TARGET_CHANGED` は「選択が変わるたび」ではなく「操作対象の要約が変わったとき」だけ送ります。要約（`CommandTargetSummary`）はチェックの有無・フォーカスの有無・一覧の空否・フォーカス行・ハイライト選択件数の 5 値で、毎メッセージ後に `ViewState` から導出して前回と比べます。送出側が状態を覚えないため、選択を変える経路が増えても通知漏れは起きません。10 万件を選択しても比較は O(1) です。
+
+ビュー間の私的メッセージ（`WM_USER` 域）もあります。`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE` は内部・外部 D&D 共通のドロップ先ハイライト駆動に、`ILVM_INLINE_FINISH` はインラインリネームの `EDIT` を自身のメッセージハンドラ内で破棄しないための緩衝に使います。
+
+---
+
+## 8. 操作と対話
+
+### ソート（#540）
+
+列ヘッダーのクリックで `(SortRole, descending)` を確定し `ILVN_HEADER_CLICK` を送ります。親は件数で経路を選びます。
+
+- **50,000 件未満**: `set_sort()` で同期ソート。
+- **50,000 件以上**: `sort_snapshot()` でキーと表示順のスナップショットを取り `SortJob`（Concurrent レーン）へ投入し、完了通知で `apply_sorted_order()` を適用します。スナップショットを取れない（非フラットモデル）／`JobManager` 不在なら同期へフォールバックします。再クリックで進行中のジョブはキャンセルされます。
+
+背景ソートは完了までモデルの sort 状態を更新しないため、昇順/降順のトグル判定は**モデルではなくビューが保持する最後の要求値**（`SortRequest.requested`）を基準にします。これを怠ると、完了前の再クリックで向きが正しく切り替わりません。基準は `set_model()`（新規一覧）でリセットされます。
+
+いずれの経路も選択・チェック・フォーカス・アンカーを**安定 ID で再マップ**し、スクロール offset を保ちます（`reorder_with_selection`）。ソート対象外の列（場所・状態）はヘッダーをクリックしても要求を出しません。
+
+### 即時フィルタ（#642）
+
+`set_filter(query)` で非該当行を隠します。並べ替えと違い項目が「隠れる」ため、選択は表示 index の再マップだけでは保てません。フィルタ中は「フィルタが無いものとした全選択」を安定 ID で `filter_sel_backup` に保ち、解除時に全件へ復元します。バックアップは「前回バックアップのうち現在不可視のもの」＋「現在の可視選択」の和で更新するため、隠れた選択の保持・フィルタ中の新規選択・可視項目の選択解除がすべて両立します。
+
+`filter_active()` と `total_item_count()`（`..` を除くフィルタ無視の全件数）はステータスバーの「N / M」表示に使います。フィルタ 0 件のプレースホルダーは、コントローラーからの通知ではなくモデルの `is_filtered()` からビュー側で導出します。
+
+### インラインリネーム（#899 / #1050）
+
+`begin_inline_rename(index)`（ツリーは `begin_inline_rename_node(node)`）で名前セルの矩形へ `EDIT` を重ね、拡張子を除く basename を選択した状態でフォーカスを移します。開始できなければ `false` を返し、呼び出し側は従来のリネームダイアログへフォールバックします。確定時に `ILVN_RENAME_COMMIT` を送り、親は `take_pending_rename()` で `(表示 index, 新しい名前)` を引き取って既存の改名ジョブ経路（Undo 登録込み）へ流します。無変更・空入力・`Esc` では送りません。
+
+ツリーは表示 index ではなく**安定なノードハンドル**で返します（`take_pending_rename_node()`）。編集中の差分適用・遅延ロードで表示順が動くためです。**改名してよいノードかの判断は呼び出し側の責務**で、ビューは FS もセクション構成も知りません。
+
+編集中の表示 index が別項目を指す恐れのある操作——`set_model` / `apply_diff` / ソート / フィルタ / 表示モード切替 / `apply_theme`——は、いずれも先に編集を畳みます。
+
+### ドラッグ＆ドロップ
+
+| 方向 | 実装 | 備考 |
+| --- | --- | --- |
+| ビュー間（リスト ⇄ ツリー・ペイン間） | `item_list_view/dnd.rs`（#587） | 修飾キーで `DropEffectKind` を決め、`take_pending_drop()` で `PendingDrop`（宛先ビュー・座標・操作種別）を引き渡す |
+| Nextfiler → 外部（ローカル） | `drag_source.rs`（#589 / #590） | シェル製 `IDataObject` を `SHDoDragDrop` へ。OS 標準のドラッグ画像が出る |
+| Nextfiler → 外部（クラウド／アーカイブ） | `virtual_data_object.rs`（#597） | 遅延レンダリング。ドロップ先が要求した瞬間に `open_read` で供給 |
+| 外部 → Nextfiler | `external_drop_target.rs`（#588） | `RegisterDragDrop` で各ビューへ登録。内部 D&D と同じ `evaluate_drop` → `submit_transfer` に合流 |
+
+`DropEffectKind::Default`（修飾なし）は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定します。`Ctrl+Shift`（`Link`）はローカル宛先限定です。ドラッグ中はビュー端ホバーでの自動スクロール（80ms 間隔）と、ツリーのフォルダ上滞留 700ms での自動展開が働きます（#590）。
+
+ドロップ先の判定は `folder_index_at(x, y)`（リスト）／`node_at(x, y)`（ツリー）で、ファイル行と余白はどちらも「現在ディレクトリへのドロップ」＝ `None` です。
+
+### シェルコンテキストメニュー（#797）
+
+ローカル（SMB/UNC 含む）選択項目に対し、シェルの `IContextMenu`（「プログラムから開く」「送る」・7-Zip / Git 等のシェル拡張）を取得して独自ポップアップへ合成します。シェル項目のコマンド ID は `0x8000..=0xFFFF` に割り当て、独自 `IDM_*`（すべて `< 0x8000`）と衝突させません（`menu_ids_stay_below_shell_band` テストが全 ID を検査, #1015）。「送る」等のサブメニュー遅延生成には `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` の `IContextMenu2/3` への転送が要るため、アクティブなメニューを `WindowState` に保持してメインウィンドウの WndProc から転送します。クラウド／アーカイブ／疑似 FS は非ローカルのため対象外です。
+
+右クリックの分岐は 2 段です。まず `point_in_header()` が真なら「表示する列」メニューを出して終わり（#836）。そうでなければ `index_at_point()` で行の有無を見て、項目向けとフォルダー向け（新規作成・貼り付け）を切り替えます（#884）。**フォーカス行の有無では代用できません**——一覧には列挙直後から必ずフォーカス行があり、余白を右クリックしてもそれは動かないためです。
+
+### プレースホルダーとインフォチップ
+
+- **プレースホルダー（#897）**: 行が 1 件も無いときだけ、Fluent グリフ＋一行メッセージを中央へ描きます。コントローラーが列挙のライフサイクルに応じて `set_placeholder()` で `Loading` / `EmptyFolder` / `NoSearchResults` / `Error(要因)` を伝え、フィルタ 0 件だけはビューがモデルから導出します。優先順位は「1 件でもあれば描かない → `Loading` → `Error` → フィルタ 0 件 → 確定した空」。列挙中に「該当なし」と言い切らず、フィルタで隠しているだけのフォルダーを「空です」と説明しないための順序です。
+- **インフォチップ（#896）**: List / Grid モードで行に 500ms 滞留すると名前・種類・サイズ・更新日時を出し、8 秒で自動的に畳みます。チップは最前面のポップアップで、マウスが動かない限り `WM_MOUSELEAVE` は来ないため、ネイティブツールチップと同じく時間でも閉じます。ツリーモードは対象外です。
+
+---
+
+## 9. 描画
+
+- **行の背景**（#675 / #731）: 選択・hover は角丸（半径 2px）のバックプレートを行の左右から 2px 内側へ詰めて描きます。Fluent の `ControlCornerRadius`（4）は行高 40px の WinUI ListView 向けで行高 20px には強すぎ、Explorer 実測の 1px では丸みが消えるため、中間を採っています。配色は選択（フォーカスあり／なし）・選択 hover・非選択 hover をそれぞれ独立のトークンで持ち、リストとツリーでも別系統です。**選択してもテキスト色は変えません**（ハイコントラストのみ `COLOR_HIGHLIGHTTEXT` へ分岐）。
+- **ハイコントラスト**（#905）: `Palette.high_contrast` が真のとき、バックプレートの角丸を落とし、未選択行の hover は塗らずに 1px 枠（`hover_stroke`）で示します。
+- **ソートインジケータ**（#540）: アクティブ列のヘッダー右端へ ▲/▼ を描き、その分（12px）だけテキスト右端を内側へ詰めます。
+- 配色はすべて `presentation/theme` の `ColorTokens` から `Palette::from_tokens()` で導出し、`apply_theme()` で作り直します。フォントもビューが `theme` から自前生成・破棄します。
+
+---
+
+## 10. `ListViewOperation` トレイト（公開 API）
+
+既定実装を持つメソッドは、対応する機能を持たないビュー（テストモック等）で no-op / 空値へ縮退します。
+
+### ウィンドウ・表示
 
 | メソッド | 説明 |
 | --- | --- |
@@ -122,41 +294,100 @@
 | `invalidate()` | 再描画をスケジュールする |
 | `resize(x, y, w, h)` | 位置・サイズを変更する |
 | `set_visible(visible)` | 表示・非表示を切り替える |
-| `set_columns(theme)` / `update_column_headers(theme)` | 列の初期化／ヘッダー更新 |
+| `apply_theme(theme, font)` | テーマを適用する。**`font` は使われません**（ビューが `theme` から自前生成・破棄する） |
+| `view_mode()` / `set_view_mode(mode)` | 表示モードの取得／List ⇄ Grid の切替（#535） |
+| `set_placeholder(placeholder)` | 0 件時に描く理由を設定する（#897） |
+
+### モデルとデータ
+
+| メソッド | 説明 |
+| --- | --- |
 | `set_model(model)` | 表示するモデルを差し替える（ビューが所有） |
-| `append_streaming_batch(items)` | ストリーミングバッチを末尾追記（#533、既定 no-op） |
-| `apply_resolved_icon(source_id, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引、#898）を 1 行へ反映 |
-| `apply_diff(diff)` | 1 件の差分を反映し `Option<ListDiffApplied>` を返す（#548、既定 no-op） |
+| `append_streaming_batch(items)` | ストリーミングバッチを末尾追記（#533） |
+| `apply_diff(diff)` | 1 件の差分を反映し `Option<ListDiffApplied>` を返す（#548） |
+| `item_at(index)` | 表示順 `index` のアイテムを複製して返す（#625） |
+| `for_each_item(f)` | 全アイテムを `(表示 index, 安定 ID, &FileItem)` で走査（#625） |
+| `for_each_unfiltered_item(f)` | 即時フィルタを無視して走査（#861 の比較相手用） |
+| `stable_id(index)` | 表示順 `index` の安定 ID（#540） |
+| `get_item_count()` | 表示中のアイテム総数 |
+| `total_item_count()` | フィルタ無視・`..` 除外の全件数（#642） |
+
+### ロール解決
+
+| メソッド | 説明 |
+| --- | --- |
 | `viewport_range()` | 現在の可視範囲を返す |
+| `apply_resolved_icon(source_id, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引, #898）を 1 行へ反映 |
+| `apply_resolved_thumbnail(source_id, thumb)` | サムネイルを LRU へ格納し、**退避された安定 ID の一覧を返す**（#534） |
+| `apply_resolved_cell_text(source_id, column, text)` | 非同期解決のセルテキストを 1 行 1 列へ反映（#1105） |
+| `custom_icon_from_svg(res_id)` | SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656） |
+
+### 列
+
+| メソッド | 説明 |
+| --- | --- |
+| `set_columns(theme)` / `update_column_headers(theme)` | 列の作り直し／ヘッダーラベルの更新。**`theme` は使われません**（DPI とロケールから作る） |
+| `set_visible_columns(columns)` / `visible_columns()` | 可視カラムの適用／取得（正準順・Name 必須, #836） |
+| `point_in_header(screen_x, screen_y)` | 座標が List モードのヘッダー帯の内側か（#836） |
+| `apply_saved_column_widths(widths)` | 保存済み列幅（96dpi 論理 px）を適用（#834） |
+| `take_pending_column_widths()` | 確定した列幅マップを取り出す（#834） |
+
+### 選択・フォーカス・チェック
+
+| メソッド | 説明 |
+| --- | --- |
 | `get_selected_item_index()` / `get_selected_item_indices()` | ハイライト選択のインデックス（単一／複数） |
 | `get_focused_item_index()` | フォーカス中アイテムのインデックス |
-| `ensure_visible(index)` | アイテムをビュー内へスクロール（**可視範囲変化通知は送らない**。#1116） |
 | `set_selected_item(index)` | アイテムをハイライト選択 |
-| `get_item_count()` | アイテム総数 |
+| `remove_selection_and_focus(index)` / `clear_all_selection_and_focus()` | ハイライト/フォーカスの解除（個別／全体） |
+| `ensure_visible(index)` | アイテムをビュー内へスクロール（**可視範囲変化通知は送らない**。#1116） |
 | `is_selected(index)` | チェック状態を返す |
-| `toggle_selection(index)` | チェックを切り替える |
-| `select_all(select)` | 全チェック・全解除 |
-| `remove_selection_and_focus(index)` | 特定アイテムのハイライト/フォーカスを解除 |
-| `has_any_checked()` | チェック済みアイテムの有無 |
-| `clear_all_selection_and_focus()` | 全アイテムのハイライト/フォーカスを解除 |
-| `apply_theme(theme, font)` | テーマとフォントを適用 |
+| `toggle_selection(index)` / `select_all(select)` / `has_any_checked()` | チェックの切替／全チェック・全解除／有無 |
+| `mark_by_pattern` / `toggle_mark_by_pattern` / `invert_checks` | パターン一括マークとチェック反転（#860） |
+| `mark_by_compare(other, criteria)` | フォルダ比較マーク（#861） |
+| `selection_summary()` | 選択の件数・サイズ合計・ファイル有無（#680） |
+
+### ソート・フィルタ・対話
+
+| メソッド | 説明 |
+| --- | --- |
+| `take_pending_sort()` | ヘッダークリックで確定したソート要求を取り出す（#540） |
+| `set_sort(role, descending)` | 同期ソートを適用（#540） |
+| `sort_snapshot()` / `apply_sorted_order(role, descending, order)` | 背景ソートのスナップショット取得／結果適用（#540） |
+| `set_filter(query)` / `filter_active()` | 即時フィルタの適用／有効判定（#642） |
+| `index_at_point(screen_x, screen_y)` | 座標の下にある行の表示 index（#884。余白は `None`） |
+| `folder_index_at(x, y)` | ドロップ可能なフォルダ行の表示 index（#587） |
+| `take_pending_drop()` | 確定したドロップ情報を取り出す（#587） |
+| `begin_inline_rename(index)` / `take_pending_rename()` | インラインリネームの開始／確定値の取り出し（#899） |
+
+ツリーモードのノード操作（`set_children` / `expand_node` / `take_pending_expand` 等）は別トレイト `TreeViewOperation` にあります。詳細は [treeview.md](treeview.md) を参照。
 
 ---
 
-## 7. 依存関係
+## 11. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
-| `application/item_model.rs` | 表示データモデル（`ItemModel`） |
-| `application/roles_updater.rs` | 可視範囲の非同期ロール（アイコン等）解決 |
+| `application/item_model.rs` | 表示データモデル（`ItemModel` / `ItemRoles` / `IconRef` / `SortRole`） |
+| `application/roles_updater.rs` | 可視範囲の非同期ロール解決（`ViewportRange` / `ThumbBitmap`） |
+| `application/folder_compare.rs` | フォルダ比較マーク（`FolderIndex` / `CompareCriteria`, #861） |
+| `application/name_matcher.rs` | 即時フィルタ・パターンマークの照合（#642 / #860） |
+| `components/specs.rs` | ポート定義（`ListViewOperation` / `TreeViewOperation` / `ListDiff` / `PendingDrop`） |
+| `components/info_tip.rs` | hover 滞留のインフォチップ（#896） |
+| `presentation/theme` | カラートークン（`ColorTokens`）・タイポグラフィ・DPI スケーリング |
+| `presentation/gdiplus` | アンチエイリアス描画（角丸バックプレート等） |
+| `presentation/glyph_icon` | プレースホルダーの Fluent グリフ（#897） |
+| `presentation/icon_helper` | システムイメージリスト・シェルアイコン取得 |
+| `presentation/utils.rs` | 選択サマリの集計（`SelectionSummary` / `summarize_selection`, #680） |
 | `window_state/tab.rs` | `Tab` 内で `Option<Box<dyn ListViewOperation>>` として保持 |
 | `components/pane.rs` | `Pane` 経由で active tab にアクセス |
-| `presentation/icon_helper` | シェルアイコン取得 |
-| `presentation/theme` | カラー・DPI スケーリング |
+| `windows/listview_notify_handler.rs` | `ILVN_*` 通知の受け側（詳細/グリッド） |
 
 ---
 
-## 8. リソース管理
+## 12. リソース管理
 
 - ビューの `HWND` は親ウィンドウ（`MainWindow`）の破棄に伴い自動破棄されます。`DestroyWindow` の明示的呼び出しは不要です。
-- 描画に使うアイコンは `icon_helper` / イメージリスト経由で扱います。
+- `ViewState` は `GWLP_USERDATA` に `Box` で格納され、`WM_DESTROY` で解放されます。同時に、ビューが所有する描画フォント（`HFONT`）とカスタムイメージリストを破棄し、`RevokeDragDrop` で `IDropTarget` を解放します。
+- システムイメージリストは**共有ハンドルなので破棄しません**。カスタムアイコン用のリストだけがビューの所有物です（システムリストの複製にすると、複製後にシェルへ登録されたアイコン index が範囲外になり空白描画になるため独立させています）。
+- サムネイルの `HBITMAP` は `ThumbnailCache` が所有し、容量超過・`set_model`・ビュー破棄で `Box<dyn ThumbBitmap>` の drop を通じて `DeleteObject` されます。
