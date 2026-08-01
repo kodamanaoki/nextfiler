@@ -273,7 +273,7 @@ fn test_request_rename() {
 #[test]
 fn test_request_batch_rename() {
     use crate::application::batch_rename::{ExtensionScope, FixedStringReplace, build_plan};
-    use crate::domain::file_system::CaseSensitivity;
+    use crate::domain::file_system::NameEquivalence;
 
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -289,7 +289,7 @@ fn test_request_batch_rename() {
         &items,
         &rule,
         ExtensionScope::Stem,
-        CaseSensitivity::Insensitive,
+        NameEquivalence::IgnoreCase,
         |_| false,
     );
     service.request_batch_rename(plan, fs.clone());
@@ -326,7 +326,7 @@ fn test_request_batch_rename() {
 #[test]
 fn test_request_batch_rename_no_applicable_returns_none() {
     use crate::application::batch_rename::{ExtensionScope, FixedStringReplace, build_plan};
-    use crate::domain::file_system::CaseSensitivity;
+    use crate::domain::file_system::NameEquivalence;
 
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -339,7 +339,7 @@ fn test_request_batch_rename_no_applicable_returns_none() {
         &items,
         &rule,
         ExtensionScope::Stem,
-        CaseSensitivity::Insensitive,
+        NameEquivalence::IgnoreCase,
         |_| false,
     );
     let job_id = service.request_batch_rename(plan, fs.clone());

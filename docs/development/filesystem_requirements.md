@@ -93,13 +93,16 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
   2^32 の剰余、単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は列挙サイズが `0`）。先頭 N バイトだけ要る
   呼び出し側（プレビュー・リンクファイル解決・内容検索）は必ずこの入口を使う。
 - `preserves_listing_order()` — 合成リスティングで表示順を固定したいとき `true`。
-- `case_sensitivity()` — パスの大小を区別するなら `CaseSensitivity::Sensitive`（#970）。既定は
-  `Insensitive`（Windows ローカル FS の挙動）。一括リネームの衝突検出がこの宣言でキーの
-  正規化を切り替えるため、区別するサーバー（`sftp://` / `ftp://` / `webdav://`）は必ず宣言する。
-  宣言し忘れると `readme.txt` → `README.TXT` が「自分自身への改名」と誤認され、既存ファイルとの
-  衝突を検出できない（サーバー次第では黙って上書きになる）。大小非区別のクラウド
-  （OneDrive / SharePoint / Dropbox / Box）は既定のままでよい。Google Drive は同名共存を許すため
-  パスキーでは扱えず、能力ベースの一意名解決（`resolve_existing`）の領分。
+- `name_equivalence()` — 名前をどこまで同一視する FS か（#970 / #1162）。パスの大小を区別するなら
+  `NameEquivalence::Exact`。既定は `IgnoreCase`（Windows ローカル FS の挙動）。一括リネームの衝突検出が
+  この宣言でキーの正規化を切り替えるため、区別するサーバー（`sftp://` / `ftp://` / `webdav://`）は
+  必ず宣言する。宣言し忘れると `readme.txt` → `README.TXT` が「自分自身への改名」と誤認され、既存
+  ファイルとの衝突を検出できない（サーバー次第では黙って上書きになる）。OneDrive / SharePoint /
+  Dropbox は既定のままでよい。Box は大小に加えて分音記号も区別しないので `IgnoreCaseAndAccents`
+  （#1162）。Google Drive は同名共存を許すためパスキーでは扱えず、能力ベースの一意名解決
+  （`resolve_existing`）の領分なので `Exact`。
+  **粗い側へ倒しすぎないこと**: 実態より粗く畳むと別物が衝突と読まれ、クラウド転送の上書きが
+  無関係なファイルを消す。細かすぎる宣言は 409 で止まるだけで実体は失われない。
 - `parent(path)` / `get_display_name(path)` / `canonicalize_path(path)` /
   `resolve_canonical_path(path)` / `resolve_virtual_path(path)` — 必要に応じて。
 
@@ -213,10 +216,10 @@ UI スレッドを待たせないこと。
 - `is_fatal_disconnect(err)` — セッション断の判定。既定の `is_disconnect_io_error`（ソケット由来の
   `ConnectionReset` / `BrokenPipe` / `UnexpectedEof` / `TimedOut` 等）をそのまま使える。
 - ポリシー hook — `finalize_listing` / `progress_name` / `requires_create_before_write` /
-  `supports_native_transfer` / `case_sensitivity`。
-- `case_sensitivity()` — **既定は `Sensitive`**（接続型プロトコルの相手は POSIX 系サーバーが大半で
+  `supports_native_transfer` / `name_equivalence`。
+- `name_equivalence()` — **既定は `Exact`**（接続型プロトコルの相手は POSIX 系サーバーが大半で
   `readme.txt` と `README.TXT` が共存しうる、#970）。`ConnectionFileSystem` がこの宣言を
-  `FileSystem::case_sensitivity` としてそのまま公開する。非区別のサーバー（Windows 上の FTP
+  `FileSystem::name_equivalence` としてそのまま公開する。非区別のサーバー（Windows 上の FTP
   サーバー等）で宣言がずれても、衝突判定がディレクトリ列挙の実表記と突き合わせる限り
   （一括リネームの通常経路）大小のみ変える改名は従来どおり通る。誤検出に出るのは 1 件ずつ
   サーバーへ存在確認するフォールバック経路だけで、見逃して既存ファイルを失う側より安全。
@@ -307,7 +310,7 @@ HTTP 接続の再利用は reqwest の内部プールが担うため、接続プ
 | `copy_one` / native | **`COPY` / `MOVE` の双方をサーバーサイドで実装**し `supports_native_transfer = true` で opt-in。同一サーバー内のコピー・移動が download+upload なしに完結する（FTP が `false` だった点と対照的） |
 | 往復回数 | 削除・コピー・移動・改名・複製は**対象 1 件につき 1 リクエスト**（#960）。対象がコレクションかは調べない（`Depth` を送らず RFC 4918 §9.8.3 / §9.9.2 の既定 infinity に委ね、末尾 `/` はリダイレクト再試行で補う）。宛先の存在も先に確かめず、`Overwrite: F` の 412 で検出して衝突時だけ上書き再送する |
 | リダイレクト | 自動追従を**無効化**（reqwest 既定はメソッドを GET へ落とし `PROPFIND` が壊れる）。末尾 `/` を補って 1 回だけ再試行する。`DELETE` / `COPY` / `MOVE` はこの再試行に依存する（種別を調べないため） |
-| `case_sensitivity` | `Sensitive`（#970）。リソースパスの大小を区別する前提で、一括リネームが「大小のみ変わる新名」を既存リソースと突き合わせる |
+| `name_equivalence` | `Exact`（#970）。リソースパスの大小を区別する前提で、一括リネームが「大小のみ変わる新名」を既存リソースと突き合わせる |
 | 外部オープン | `as_web_openable()` を実装（#1030）。項目 URL `https://{host}[:{port}]/{path}` が**拡張子で終わる直リンク**なので `browser_url` と `document_url` は同じ値（SharePoint と同型）。URL 合成は `domain::cloud_web_url::webdav_web_url`（パスコピー #863 と共用。既定ポートは省き、資格情報は載せない）。**NextFiler の資格情報・TOFU で受理した証明書は Office / ブラウザへ引き継がれない**うえ、`ShellExecuteW` は URI を渡した時点で成功を返すので**失敗を検出できない**（空の Office が起動して終わる）。そこで `document_url` は**匿名接続のときだけ**返し（HTTPS ではさらに「Windows が検証できる証明書」であることを要求）、他はブラウザへ倒す（ブラウザは 401 なら認証を尋ね、証明書が怪しければ警告する）。実機で確かめた表: 平文 + 匿名 = 開く／平文 + Basic・Digest = 401 のまま諦める／HTTPS（検証できる証明書）+ 匿名 = 開く（#1035）／HTTPS（同）+ Basic = TLS は越えるが `Authorization` を一度も送らず諦める（#1035。Windows に資格情報がキャッシュ済みでも同じで、`net use` なら同一サーバーへ Basic で入れるため、原因は Office の `ofe|u|` 経路が資格情報を尋ねないこと）／HTTPS + TOFU でだけ受理した証明書 = TLS ハンドシェイクで切断。HTTPS を判別できるのは、指紋 TOFU とは別に **Windows 証明書ストアでの連鎖検証をハンドシェイク中に**済ませているため（#1035、`infrastructure::cert_tofu::platform_trust`。Office / schannel と同じストアを見るので判定が食い違わない。`CERT_CHAIN_POLICY_SSL` でホスト名も照合する＝TOFU が名前を見ないぶんをここで埋める。AIA 取得・失効確認はハンドシェイクを待たせないため行わず、判定できなければブラウザ経路へ倒す） |
 | タイムアウト | リクエスト全体の上限は置かない（大きな転送を打ち切らないため）。`connect_timeout` と `read_timeout`（無通信時間）のみ |
 

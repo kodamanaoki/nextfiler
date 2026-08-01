@@ -26,7 +26,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{CaseSensitivity, FileItem};
+use crate::domain::file_system::{FileItem, NameEquivalence};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -170,10 +170,10 @@ pub trait ConnectionProvider: Send + Sync + 'static {
 
     /// サーバー側のパスが大文字小文字を区別するか（#970）。
     /// [`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)
-    /// が [`FileSystem::case_sensitivity`](crate::domain::file_system::FileSystem::case_sensitivity)
+    /// が [`FileSystem::name_equivalence`](crate::domain::file_system::FileSystem::name_equivalence)
     /// としてそのまま公開する。
     ///
-    /// 既定は [`CaseSensitivity::Sensitive`]。接続型プロトコルの相手は POSIX 系サーバーが
+    /// 既定は [`NameEquivalence::Exact`]。接続型プロトコルの相手は POSIX 系サーバーが
     /// 大半で、`readme.txt` と `README.TXT` が共存しうるため。
     ///
     /// 非区別のサーバー（Windows 上の FTP サーバー等）を相手に宣言がずれても、衝突判定が
@@ -181,8 +181,8 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     /// 従来どおり通る。ずれが誤検出（実行できるはずの改名を衝突として弾く）に出るのは、
     /// サーバーへ 1 件ずつ存在確認するフォールバック経路だけ。見逃して既存ファイルを失う側より
     /// 安全なため、既定は区別ありとする。
-    fn case_sensitivity(&self) -> CaseSensitivity {
-        CaseSensitivity::Sensitive
+    fn name_equivalence(&self) -> NameEquivalence {
+        NameEquivalence::Exact
     }
 
     // ─── データ面（`&Session` を借用する単位操作）─────────────────────────────

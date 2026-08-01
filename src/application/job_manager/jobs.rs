@@ -1633,9 +1633,8 @@ impl FileJob for ApplyViewPropsJob {
     }
 }
 
-use crate::application::folder_compare::compare_case;
 use crate::application::folder_sync::{SyncCopy, SyncPlan, SyncScan, classify_level};
-use crate::domain::file_system::{CaseSensitivity, VecSink};
+use crate::domain::file_system::{NameEquivalence, VecSink};
 use crate::domain::job_ui::NoopJobUiDelegate;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -1662,7 +1661,7 @@ impl SyncScanJob {
         source: &VirtualPath,
         target: &VirtualPath,
         prefix: &str,
-        case: CaseSensitivity,
+        case: NameEquivalence,
         ctx: &JobContext,
         is_root: bool,
     ) -> Result<(), AppError> {
@@ -1743,11 +1742,11 @@ impl FileJob for SyncScanJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // 名前照合の大小区別は両側の FS 能力から決める（#970 / #861 と同じ規約）。
-        let case = compare_case(
-            self.source_fs.case_sensitivity(),
-            self.target_fs.case_sensitivity(),
-        );
+        // 名前照合の同一性規則は両側の FS 能力から決める（#970 / #861 と同じ規約）。
+        let case = self
+            .source_fs
+            .name_equivalence()
+            .stricter(self.target_fs.name_equivalence());
         self.walk(&self.source_root, &self.target_root, "", case, ctx, true)
     }
 }

@@ -51,7 +51,7 @@ use crate::application::batch_rename::{
     build_replace_rule,
 };
 use crate::domain::FileSystem;
-use crate::domain::file_system::CaseSensitivity;
+use crate::domain::file_system::NameEquivalence;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
@@ -673,7 +673,7 @@ fn read_pad_target(window: HWND) -> NumberTarget {
 /// 追随しない。プレビューの衝突表示が実態とずれ得るが、実行時の `rename` 自体は失敗として
 /// 通常のエラー経路に乗るため、取り返しのつかない結果にはならない。
 ///
-/// `case` が [`CaseSensitivity::Sensitive`] のとき、集合は**サーバーが返した実表記の完全一致**で
+/// `case` が [`NameEquivalence::Exact`] のとき、集合は**サーバーが返した実表記の完全一致**で
 /// 引かれる（#970）。そのため大小非区別の実体（Windows 上でホストされた WebDAV/FTP 等）を
 /// 相手にしても、`readme.txt` しか列挙されなければ `README.TXT` への改名は衝突にならず、
 /// 従来どおり実行できる。宣言と実体がずれたときに誤検出が出るのは
@@ -688,7 +688,7 @@ fn read_pad_target(window: HWND) -> NumberTarget {
 fn collect_existing(
     fs: &Arc<dyn FileSystem>,
     items: &[(PathBuf, String)],
-    case: CaseSensitivity,
+    case: NameEquivalence,
 ) -> Option<HashSet<String>> {
     let parent = items.first()?.0.parent()?.to_path_buf();
     if items
@@ -752,7 +752,7 @@ struct DialogState {
     fs: Arc<dyn FileSystem>,
     /// 対象 FS がパスの大小を区別するか（#970）。[`existing`](Self::existing) の集合を作った
     /// ときと同じ値を [`build_plan`] へ渡し、衝突判定のキーを一致させる。
-    case: CaseSensitivity,
+    case: NameEquivalence,
     /// 対象フォルダーの既存パス集合（[`case`](Self::case) で正規化済み）。
     ///
     /// 既存ファイル衝突の判定を**ダイアログを開いた時点の 1 回の列挙**で賄うためのキャッシュ。
@@ -1464,7 +1464,7 @@ impl BatchRenameDialog {
 
         // 衝突判定のキーは対象 FS の大小区別に従う（#970）。スナップショットの集合も
         // プラン算出も同じ値で正規化しないと、大小違いの既存ファイルを取りこぼす。
-        let case = fs.case_sensitivity();
+        let case = fs.name_equivalence();
         // 既存衝突判定用のスナップショットは、ウィンドウを作る前に 1 度だけ取る。
         let existing = collect_existing(&fs, &items, case);
         let state = Rc::new(RefCell::new(DialogState {

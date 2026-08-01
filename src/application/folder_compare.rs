@@ -9,7 +9,7 @@
 //! 判定の対象外（`..`）を弾くのは呼び出し側の責務。[`FolderIndex`] は `..` を索引に入れないため、
 //! `..` をそのまま [`FolderIndex::diff_of`] へ渡すと `missing` になる。
 
-use crate::domain::file_system::{CaseSensitivity, FileItem, FileType};
+use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -82,7 +82,8 @@ struct Facts {
     /// 索引に入れたときの実名と実パス。
     ///
     /// 判定だけなら不要だが、フォルダー同期（#940）は突き合わせた相手そのものを転送先・削除
-    /// 対象として扱うため実体が要る。照合キーは大小を潰していることがあり（`CaseSensitivity`）、
+    /// 対象として扱うため実体が要る。照合キーは大小や分音記号を潰していることがあり
+    /// （`NameEquivalence`）、
     /// 自ペイン側の名前から相手のパスを組み立て直すと実在しないパスになりうる。
     name: String,
     path: PathBuf,
@@ -99,33 +100,20 @@ pub struct Counterpart<'a> {
     pub is_dir: bool,
 }
 
-/// 比較する 2 つのフォルダーの FS 能力から、名前照合に使う大小区別を決める。
-///
-/// どちらか一方でも区別するなら区別する側へ倒す。区別する FS（`sftp://` / `ftp://` /
-/// `webdav://`）では `README` と `readme` が別ファイルとして共存でき、小文字化して索引を
-/// 作ると片方が上書きで消えて残りが「欠落」に見えてしまうため。
-pub fn compare_case(a: CaseSensitivity, b: CaseSensitivity) -> CaseSensitivity {
-    if a == CaseSensitivity::Sensitive || b == CaseSensitivity::Sensitive {
-        CaseSensitivity::Sensitive
-    } else {
-        CaseSensitivity::Insensitive
-    }
-}
-
 /// 逆ペイン側の一覧を「名前 → 属性」に畳んだ索引。
 ///
-/// 名前の正規化は [`CaseSensitivity::key`] に委ねる（#970）。判定側が独自に小文字化すると
-/// FS の実態とずれるため、大小の扱いはこの型に集約するのがプロジェクトの規約。索引を作る側と
+/// 名前の正規化は [`NameEquivalence::key`] に委ねる（#970）。判定側が独自に小文字化すると
+/// FS の実態とずれるため、同一性の扱いはこの型に集約するのがプロジェクトの規約。索引を作る側と
 /// 引く側が同じ `case` を通ることでキーが食い違わない。
 pub struct FolderIndex {
-    case: CaseSensitivity,
+    case: NameEquivalence,
     by_name: HashMap<String, Facts>,
 }
 
 impl FolderIndex {
-    /// 名前照合の大小区別を決めて空の索引を作る。`case` は [`compare_case`] で両ペインの
-    /// FS 能力から求める。
-    pub fn new(case: CaseSensitivity) -> Self {
+    /// 名前照合の同一性規則を決めて空の索引を作る。`case` は
+    /// [`NameEquivalence::stricter`] で両ペインの FS 能力から求める。
+    pub fn new(case: NameEquivalence) -> Self {
         Self {
             case,
             by_name: HashMap::new(),
@@ -246,10 +234,10 @@ mod tests {
 
     /// 既定は大小非区別（Windows ローカル相当）。
     fn index(items: &[FileItem]) -> FolderIndex {
-        index_with(CaseSensitivity::Insensitive, items)
+        index_with(NameEquivalence::IgnoreCase, items)
     }
 
-    fn index_with(case: CaseSensitivity, items: &[FileItem]) -> FolderIndex {
+    fn index_with(case: NameEquivalence, items: &[FileItem]) -> FolderIndex {
         let mut index = FolderIndex::new(case);
         for item in items {
             index.add(item);
@@ -291,7 +279,7 @@ mod tests {
         // sftp:// 等では README と readme が別ファイルとして共存する。小文字化すると索引で
         // 片方が上書きされ、残った方も誤った相手と突き合わされる。
         let other = index_with(
-            CaseSensitivity::Sensitive,
+            NameEquivalence::Exact,
             &[file("README", 10, 100), file("readme", 999, 100)],
         );
         assert_eq!(other.diff_of(&file("README", 10, 100)), ItemDiff::default());
@@ -301,12 +289,21 @@ mod tests {
     }
 
     #[test]
-    fn compare_case_falls_back_to_sensitive_when_either_side_is() {
-        use CaseSensitivity::{Insensitive, Sensitive};
-        assert_eq!(compare_case(Insensitive, Insensitive), Insensitive);
-        assert_eq!(compare_case(Sensitive, Insensitive), Sensitive);
-        assert_eq!(compare_case(Insensitive, Sensitive), Sensitive);
-        assert_eq!(compare_case(Sensitive, Sensitive), Sensitive);
+    fn stricter_prefers_the_finer_grained_rule() {
+        use NameEquivalence::{Exact, IgnoreCase, IgnoreCaseAndAccents};
+        // #970: どちらか一方でも区別するなら区別する側へ。
+        assert_eq!(IgnoreCase.stricter(IgnoreCase), IgnoreCase);
+        assert_eq!(Exact.stricter(IgnoreCase), Exact);
+        assert_eq!(IgnoreCase.stricter(Exact), Exact);
+        assert_eq!(Exact.stricter(Exact), Exact);
+        // #1162: 分音記号まで畳む Box は最も粗い。相手が誰でも相手側が勝つ。
+        assert_eq!(IgnoreCaseAndAccents.stricter(IgnoreCase), IgnoreCase);
+        assert_eq!(IgnoreCase.stricter(IgnoreCaseAndAccents), IgnoreCase);
+        assert_eq!(IgnoreCaseAndAccents.stricter(Exact), Exact);
+        assert_eq!(
+            IgnoreCaseAndAccents.stricter(IgnoreCaseAndAccents),
+            IgnoreCaseAndAccents
+        );
     }
 
     #[test]

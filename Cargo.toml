@@ -80,6 +80,12 @@ thiserror = "2.0.19"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "multipart", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 url = "2.5"
+# 分音記号を無視する名前の同一性判定（`NameEquivalence::IgnoreCaseAndAccents` / #1162）の
+# NFD 展開に使う。`url` → `idna` → `idna_adapter` が同じバージョンを同じ feature 集合で既に
+# 引いているため、直接依存にしても Cargo.lock に新しいクレートは 1 つも増えない
+# （`default-features = false` は必須。既定 feature は UTF-16 版 API のために `utf16_iter` /
+# `write16` を追加で連れてくるが、こちらは `&str` しか正規化しない）。
+icu_normalizer = { version = "2.2.0", default-features = false, features = ["compiled_data"] }
 urlencoding = "2.1"
 base64 = "0.23"
 sha2 = "0.11"

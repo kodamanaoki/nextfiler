@@ -14,7 +14,7 @@
 //! [`SyncScanJob`]: crate::application::job_manager::jobs::SyncScanJob
 
 use crate::application::folder_compare::{FolderIndex, ItemDiff};
-use crate::domain::file_system::{CaseSensitivity, FileItem, FileType};
+use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
 use crate::domain::virtual_path::VirtualPath;
 
 /// 同期モード。どちらも「左（アクティブペイン）を正」として右を近づける片方向で、
@@ -88,10 +88,10 @@ pub struct LevelOutcome {
 /// そのものをごみ箱へ送ってから**コピーしようとする。逆向き（元 `C:\root` / 先
 /// `C:\root\src`）でも、宛先を自分自身の配下へ複製する計画になる。
 ///
-/// 判定は FS 上のパスで行い、大小の扱いは [`CaseSensitivity::key`] に委ねる（#970 の規約）。
+/// 判定は FS 上のパスで行い、名前の同一性は [`NameEquivalence::key`] に委ねる（#970 の規約）。
 /// 呼び出し側は**同一 FS のときだけ**この判定を使うこと。別 FS なら文字列が一致しても
 /// 別の場所であり、重なりは起こらない。
-pub fn paths_overlap(source: &VirtualPath, target: &VirtualPath, case: CaseSensitivity) -> bool {
+pub fn paths_overlap(source: &VirtualPath, target: &VirtualPath, case: NameEquivalence) -> bool {
     let source = case.key(&source.to_fs_path());
     let target = case.key(&target.to_fs_path());
     is_within(&source, &target) || is_within(&target, &source)
@@ -119,7 +119,7 @@ pub fn classify_level(
     relative_prefix: &str,
     source_items: &[FileItem],
     target_items: &[FileItem],
-    case: CaseSensitivity,
+    case: NameEquivalence,
 ) -> LevelOutcome {
     let source_index = index_of(source_items, case);
     let target_index = index_of(target_items, case);
@@ -197,7 +197,7 @@ pub fn classify_level(
     out
 }
 
-fn index_of(items: &[FileItem], case: CaseSensitivity) -> FolderIndex {
+fn index_of(items: &[FileItem], case: NameEquivalence) -> FolderIndex {
     let mut index = FolderIndex::new(case);
     for item in items {
         index.add(item);
@@ -377,7 +377,7 @@ mod tests {
             "",
             &under(r"C:\src", source),
             &under(r"D:\dst", target),
-            CaseSensitivity::Insensitive,
+            NameEquivalence::IgnoreCase,
         )
     }
 
@@ -396,7 +396,7 @@ mod tests {
         // 「右のみ」として消しにかかる＝同期元が消える。逆向きも自分自身の配下への複製になる。
         let outer = vpath(r"C:\root");
         let inner = vpath(r"C:\root\src");
-        for case in [CaseSensitivity::Insensitive, CaseSensitivity::Sensitive] {
+        for case in [NameEquivalence::IgnoreCase, NameEquivalence::Exact] {
             assert!(paths_overlap(&inner, &outer, case), "case={case:?}");
             assert!(paths_overlap(&outer, &inner, case), "case={case:?}");
             assert!(paths_overlap(&outer, &outer, case), "同一も重なり");
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn sibling_roots_do_not_overlap() {
         // 名前が接頭辞になっているだけの兄弟を親子と誤判定しない。
-        let case = CaseSensitivity::Insensitive;
+        let case = NameEquivalence::IgnoreCase;
         assert!(!paths_overlap(
             &vpath(r"C:\root"),
             &vpath(r"C:\rootx"),
@@ -422,17 +422,17 @@ mod tests {
     #[test]
     fn drive_root_contains_its_children() {
         // 末尾の区切りを落とさないと `C:\` の配下を配下と判定できない。
-        let case = CaseSensitivity::Insensitive;
+        let case = NameEquivalence::IgnoreCase;
         assert!(paths_overlap(&vpath(r"C:\src"), &vpath(r"C:\"), case));
     }
 
     #[test]
-    fn overlap_follows_the_case_sensitivity_rule() {
+    fn overlap_follows_the_name_equivalence_rule() {
         // 大小を区別する FS では `SRC` と `src` は別フォルダー。区別しない FS では同じ。
         let upper = vpath(r"C:\root\SRC");
         let lower = vpath(r"C:\root\src");
-        assert!(paths_overlap(&upper, &lower, CaseSensitivity::Insensitive));
-        assert!(!paths_overlap(&upper, &lower, CaseSensitivity::Sensitive));
+        assert!(paths_overlap(&upper, &lower, NameEquivalence::IgnoreCase));
+        assert!(!paths_overlap(&upper, &lower, NameEquivalence::Exact));
     }
 
     fn relatives(plan: &SyncPlan) -> (Vec<&str>, Vec<&str>) {
@@ -510,7 +510,7 @@ mod tests {
             "a",
             &under(r"C:\src\a", vec![file("b.txt", 1, 100)]),
             &[],
-            CaseSensitivity::Insensitive,
+            NameEquivalence::IgnoreCase,
         );
         assert_eq!(out.entries[0].relative, "a/b.txt");
     }

@@ -24,7 +24,7 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CaseSensitivity, FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest,
+    FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo, TransferDest,
     TrashedItem, WritableFileSystem,
 };
 use crate::domain::virtual_path::VirtualPath;
@@ -174,13 +174,14 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     ///
     /// [`find_existing`](Self::find_existing) の照合、「両方残す」の空き名判定、上書き用の
     /// 一時名の空き判定がすべてこの宣言を共有する（#1153）。ずれると片方が衝突を見落とし、
-    /// 確認を出さないまま API の 409 で失敗する。[`FileSystem::case_sensitivity`] としても
+    /// 確認を出さないまま API の 409 で失敗する。[`FileSystem::name_equivalence`] としても
     /// そのまま公開される（#970）。
     ///
-    /// 既定 `Insensitive` のままでよいのは Dropbox / Box。Google Drive は同一フォルダー内に
-    /// 大小違い（どころか完全な同名）を共存させられるので `Sensitive` を返す。
-    fn case_sensitivity(&self) -> CaseSensitivity {
-        CaseSensitivity::Insensitive
+    /// 既定 `IgnoreCase` のままでよいのは Dropbox。Box は分音記号も区別しないので
+    /// `IgnoreCaseAndAccents`（#1162）。Google Drive は同一フォルダー内に大小違い（どころか
+    /// 完全な同名）を共存させられるので `Exact` を返す。
+    fn name_equivalence(&self) -> NameEquivalence {
+        NameEquivalence::IgnoreCase
     }
 
     /// `a` と `b` が同じ項目を指すか（既定はパスの一致）。
@@ -619,10 +620,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         name: &str,
     ) -> Result<String, AppError> {
         let taken = self.taken_names(http, dest).await?;
-        let sensitivity = self.provider.case_sensitivity();
+        let equivalence = self.provider.name_equivalence();
         Ok(crate::application::unique_name::resolve_duplicate_name(
             name,
-            |candidate| taken.contains(&name_key(sensitivity, candidate)),
+            |candidate| taken.contains(&equivalence.name_key(candidate)),
         ))
     }
 
@@ -637,10 +638,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         name: &str,
     ) -> Result<String, AppError> {
         let taken = self.taken_names(http, dest).await?;
-        let sensitivity = self.provider.case_sensitivity();
+        let equivalence = self.provider.name_equivalence();
         Ok(crate::application::unique_name::resolve_unique_name(
             &format!("{}{}", name, REPLACING_SUFFIX),
-            |candidate| taken.contains(&name_key(sensitivity, candidate)),
+            |candidate| taken.contains(&equivalence.name_key(candidate)),
         ))
     }
 
@@ -653,7 +654,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         http: &CloudHttp<'_>,
         dir: &Path,
     ) -> Result<std::collections::HashSet<String>, AppError> {
-        let sensitivity = self.provider.case_sensitivity();
+        let equivalence = self.provider.name_equivalence();
         let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -661,7 +662,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             taken.extend(
                 items
                     .into_iter()
-                    .map(|item| name_key(sensitivity, &item.name)),
+                    .map(|item| equivalence.name_key(&item.name)),
             );
             match next {
                 Some(c) => cursor = Some(c),
@@ -674,18 +675,6 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
 
 /// 上書きで一時的に付ける名前の接尾辞（[`RestCloudFileSystem::replacement_name`]）。
 const REPLACING_SUFFIX: &str = ".nextfiler-replacing";
-
-/// 名前を FS の同一性規則で比較キーへ正規化する（#1153 / #970）。
-///
-/// 集合を作る側と引く側が別々に正規化するとキーがずれて既存を取りこぼすため、双方が必ず
-/// これを通ること。パス用の [`CaseSensitivity::key`] と違い、こちらは**1 セグメントの実名**が
-/// 対象なので区切りの正規化は行わない。
-pub(crate) fn name_key(sensitivity: CaseSensitivity, name: &str) -> String {
-    match sensitivity {
-        CaseSensitivity::Insensitive => name.to_lowercase(),
-        CaseSensitivity::Sensitive => name.to_string(),
-    }
-}
 
 /// 1 件の転送を宛先の同名を見てどう投げるか（[`RestCloudFileSystem::prepare_transfer`] の結論）。
 enum TransferPlan {
@@ -730,8 +719,8 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
 
     /// 名前の同一性規則は provider の宣言をそのまま公開する（#970 / #1153）。衝突検出と
     /// 一意名の解決も同じ宣言を見るので、判定がここと食い違うことはない。
-    fn case_sensitivity(&self) -> CaseSensitivity {
-        self.provider.case_sensitivity()
+    fn name_equivalence(&self) -> NameEquivalence {
+        self.provider.name_equivalence()
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
