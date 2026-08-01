@@ -325,6 +325,13 @@ fn presence_from_error(code: u32) -> PathPresence {
 /// - 相対パス（アーカイブ内部パス等）— 起点が無いので verbatim 化できない
 /// - 既に `\\?\` / `\\.\` で始まるもの — 二重に付けない
 /// - `.` / `..` を含むもの — 解決されないまま照会されると別物になる
+///
+/// `.` / `..` の判定に [`std::path::Path::components`] は**使えない**（レビュー指摘 P2）。
+/// 途中の `.` は正規化されて列挙されないため（`C:\foo\.\bar` は `foo`, `bar` の 2 つになる）、
+/// ガードを素通りして `\\?\C:\foo\.\bar` が出来上がる。verbatim では `.` が解決されないので、
+/// 従来 `Path::exists()` で在ったパスが `Missing` に化ける。生のコード単位で区切りに挟まれた
+/// セグメントを見る（[`has_dot_segment`]）。
+///
 /// # 組み立ては UTF-16 コード単位のまま行う（レビュー指摘 P2）
 ///
 /// 途中で `to_string_lossy()` を挟むと、Windows で有効な**未対のサロゲート**を含むフォルダー名が
@@ -332,6 +339,18 @@ fn presence_from_error(code: u32) -> PathPresence {
 /// フォルダーが `Missing` に化ける）。同じ境界は `terminal_launch.rs` の
 /// `lone_surrogates_in_folder_names_survive` でも守っている。接頭辞の付加も `/`→`\` の置換も
 /// ASCII のコード単位だけを触るので、サロゲートに触れずに済む。
+/// 区切り（`\` / `/`）で挟まれたセグメントに `.` か `..` が現れるか（#1198・PR#1204 レビュー指摘）。
+///
+/// [`std::path::Path::components`] は途中の `.` を正規化して落としてしまうため、verbatim 化して
+/// よいかの判定には使えない。生の UTF-16 コード単位を見るので、サロゲートを壊すこともない
+/// （区切りも `.` も ASCII なので、サロゲートの下位単位と取り違える余地が無い）。
+fn has_dot_segment(units: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    units
+        .split(|&u| u == b'\\' as u16 || u == b'/' as u16)
+        .any(|seg| seg == [DOT] || seg == [DOT, DOT])
+}
+
 fn verbatim_wide(path: &std::path::Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Prefix};
@@ -353,11 +372,8 @@ fn verbatim_wide(path: &std::path::Path) -> Vec<u16> {
     if !path.is_absolute() {
         return terminated(units);
     }
-    // `.` / `..` が残っていると verbatim 化で意味が変わる。
-    if path
-        .components()
-        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-    {
+    // `.` / `..` が残っていると verbatim 化で意味が変わる（verbatim では解決されない）。
+    if has_dot_segment(&units) {
         return terminated(units);
     }
 
@@ -493,10 +509,40 @@ mod tests {
         assert_eq!(text("C:/foo/bar"), r"\\?\C:\foo\bar");
         // 二重付与しない。
         assert_eq!(text(r"\\?\C:\foo"), r"\\?\C:\foo");
-        // `..` は verbatim では解決されないので触らない。
+        // `.` / `..` は verbatim では解決されないので触らない。**途中の `.` も**（`components()` は
+        // これを正規化して落とすため、そちらで判定すると素通りしてしまう）。
         assert_eq!(text(r"C:\foo\..\bar"), r"C:\foo\..\bar");
+        assert_eq!(text(r"C:\foo\.\bar"), r"C:\foo\.\bar");
+        assert_eq!(text(r"C:/foo/./bar"), r"C:/foo/./bar");
+        assert_eq!(text(r"\\server\share\.\foo"), r"\\server\share\.\foo");
+        assert_eq!(text(r"C:\foo\bar\.."), r"C:\foo\bar\..");
+        // 名前の一部としての `.` は変換を妨げない（セグメント全体が `.` のときだけ）。
+        assert_eq!(text(r"C:\foo.\bar"), r"\\?\C:\foo.\bar");
+        assert_eq!(text(r"C:\a.b\..c\d..e"), r"\\?\C:\a.b\..c\d..e");
         // 相対パス（アーカイブ内部パス等）は起点が無いので変換できない。
         assert_eq!(text(r"docs\readme.txt"), r"docs\readme.txt");
+    }
+
+    /// 途中に `.` を挟んだ実在パスを「消えた」と誤判定しないこと（PR#1204 レビュー指摘）。
+    ///
+    /// verbatim パスでは `.` が解決されないため、`C:\foo\.\bar` を素通しで `\\?\` 化すると
+    /// 実在するのに `Missing` になる。`Path::components()` は途中の `.` を正規化して落とすので、
+    /// そちらでガードすると素通りする——**同じ絵を実ファイルシステムで固定する**。
+    #[test]
+    fn path_presence_handles_dot_segments_in_real_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let inner = tmp.path().join("foo").join("bar");
+        std::fs::create_dir_all(&inner).expect("create_dir_all");
+
+        let dotted = tmp.path().join("foo").join(".").join("bar");
+        assert_eq!(path_presence(&dotted), PathPresence::Present);
+
+        let dotdot = tmp.path().join("foo").join("bar").join("..").join("bar");
+        assert_eq!(path_presence(&dotdot), PathPresence::Present);
+
+        // 実在しないものは `.` を挟んでも Missing のまま（ガードで甘くなっていない）。
+        let gone = tmp.path().join("foo").join(".").join("no-such-child");
+        assert_eq!(path_presence(&gone), PathPresence::Missing);
     }
 
     /// 妥当な UTF-16 でないフォルダー名（未対のサロゲート）を欠落させないこと（PR#1204 レビュー指摘）。
