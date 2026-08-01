@@ -811,6 +811,67 @@ mod tests {
         )));
     }
 
+    /// **レジストリが実際に構築する**セクション疑似 FS が、自ルート以外を弾くこと（#660 / #708）。
+    ///
+    /// ガード本体（`SectionRootFileSystem`）側のテストは `root_path` を自前で渡して組み立てる
+    /// ため、ここ（`make_fs`）で別セクションの定数を渡す取り違えが起きても捕まらない。管轄が
+    /// 記述子の `root_path` と一致していることは、配線ごと組み立てて初めて検査できる。
+    #[test]
+    fn test_section_make_fs_guards_non_root_paths() {
+        use crate::domain::file_system::collect_directory;
+        use crate::tests::mocks::MockFileSystem;
+        use std::path::Path;
+
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let cloud_fs = Arc::new(CloudFileSystems::new());
+
+        let sections: Vec<_> = scheme_descriptors()
+            .into_iter()
+            .filter(|d| d.kind == SchemeKind::Section)
+            .collect();
+        assert_eq!(sections.len(), 4, "セクションの増減時はガード対象も見直す");
+
+        for d in &sections {
+            let make_fs = d.make_fs.expect("セクションは make_fs を持つ");
+            let fs = make_fs(&local_fs, &cloud_fs);
+            let root = d.root_path;
+
+            // 自ルートは本 FS の管轄（子の中身は依存の投入状況次第なので件数は問わない）。
+            assert!(
+                collect_directory(fs.as_ref(), Path::new(root)).is_ok(),
+                "root={root}"
+            );
+            assert!(fs.exists(Path::new(root)), "root={root}");
+            assert!(fs.get_item(Path::new(root)).is_ok(), "root={root}");
+
+            // 実体パス・自ルートの接頭辞つき・他セクションの見出しは、列挙／存在判定／
+            // get_item のいずれも弾く（辿らせると無限再帰になる）。
+            let mut non_roots = vec![
+                "C:\\".to_string(),
+                r"\\wsl.localhost\Ubuntu".to_string(),
+                "gdrive://root".to_string(),
+                format!("{root}sub"),
+            ];
+            non_roots.extend(
+                sections
+                    .iter()
+                    .map(|other| other.root_path)
+                    .filter(|other| *other != root)
+                    .map(|other| other.to_string()),
+            );
+
+            for p in non_roots {
+                let path = Path::new(&p);
+                assert!(
+                    collect_directory(fs.as_ref(), path).is_err(),
+                    "root={root} path={p:?}"
+                );
+                assert!(!fs.exists(path), "root={root} path={p:?}");
+                assert!(fs.get_item(path).is_err(), "root={root} path={p:?}");
+            }
+        }
+    }
+
     /// 見出し配下の**実体**は対象になる（除外はセクション見出しそのものに限る）。
     #[test]
     fn real_locations_under_sections_are_real_locations() {

@@ -92,9 +92,17 @@ mod tests {
     use super::*;
     use crate::tests::mocks::MockFileSystem;
 
+    fn local_with_drives(drives: Vec<&str>) -> Arc<MockFileSystem> {
+        Arc::new(MockFileSystem::new(vec!["C:\\"]).with_drives(drives))
+    }
+
+    fn paths(items: &[FileItem]) -> Vec<PathBuf> {
+        items.iter().map(|i| i.path.clone()).collect()
+    }
+
     #[test]
     fn test_lists_local_drives() {
-        // MockFileSystem::list_drives は固定で ["C:\\"] を返す。
+        // MockFileSystem::list_drives は既定で ["C:\\"] を返す。
         let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
         let items = build_drives_children(&local);
         assert_eq!(items.len(), 1);
@@ -103,5 +111,53 @@ mod tests {
         assert!(!items[0].name.is_empty());
         assert!(items.iter().all(|i| i.file_type == FileType::Directory));
         assert_eq!(items[0].path, PathBuf::from("C:\\"));
+    }
+
+    /// 複数台のとき、`list_drives()` が返したドライブ文字順をそのまま保つこと。
+    /// セクションは名前ソートしない（`preserves_listing_order`）ので、ここで並べ替えたり
+    /// 取りこぼしたりすると DriveBar と一覧の並びが食い違う。
+    #[test]
+    fn test_lists_every_drive_in_source_order() {
+        let local: Arc<dyn FileSystem> = local_with_drives(vec!["C:\\", "D:\\", "Z:\\"]);
+        let items = build_drives_children(&local);
+        assert_eq!(
+            paths(&items),
+            vec![
+                PathBuf::from("C:\\"),
+                PathBuf::from("D:\\"),
+                PathBuf::from("Z:\\")
+            ]
+        );
+    }
+
+    /// 項目のメタデータは疑似ディレクトリとして固定（サイズ 0・更新日時なし・属性 0）。
+    /// 表示名は環境依存だが、シェル解決に失敗しても生ドライブ文字列へ落ちるので空にならない。
+    #[test]
+    fn test_items_are_directories_without_metadata() {
+        let local: Arc<dyn FileSystem> = local_with_drives(vec!["C:\\", "D:\\"]);
+        for item in build_drives_children(&local) {
+            assert_eq!(item.file_type, FileType::Directory, "{:?}", item.path);
+            assert_eq!(item.size, 0, "{:?}", item.path);
+            assert!(item.last_modified.is_none(), "{:?}", item.path);
+            assert_eq!(item.attributes, 0, "{:?}", item.path);
+            assert!(!item.name.is_empty(), "{:?}", item.path);
+        }
+    }
+
+    /// ドライブが 1 台も無ければ空（セクション見出しは出るが中身は 0 件）。
+    #[test]
+    fn test_no_drives_lists_nothing() {
+        let local: Arc<dyn FileSystem> = local_with_drives(vec![]);
+        assert!(build_drives_children(&local).is_empty());
+    }
+
+    /// `list_drives()` が失敗しても空一覧で返すこと（`unwrap_or_default`）。ここで
+    /// panic やエラー伝播に変わると、セクションを開いただけでナビゲーションが落ちる。
+    #[test]
+    fn test_list_drives_error_lists_nothing() {
+        let mock = local_with_drives(vec!["C:\\", "D:\\"]);
+        mock.set_should_fail(true);
+        let local: Arc<dyn FileSystem> = mock;
+        assert!(build_drives_children(&local).is_empty());
     }
 }
