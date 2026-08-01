@@ -79,7 +79,7 @@ pub mod file_op {
         )*) => {
             /// 宣言順を値へ変える補助（#1158）。フィールドなし enum の判別子は宣言順に
             /// 0, 1, 2 … と振られ、`as usize` は定数式なのでそのままオフセットに使える。
-            #[allow(non_camel_case_types)]
+            #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
             enum FileOpIndex {
                 $($name),*
             }
