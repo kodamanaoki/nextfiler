@@ -591,25 +591,23 @@ impl DirWatcherController {
                         return;
                     }
                 },
-                FsEvent::Renamed { old_name, new_name } => {
-                    match stats.get(&dir.join(&new_name)) {
-                        Some(item) => (
-                            ListDiff::Rename {
-                                old_name,
-                                item: item.clone(),
-                            },
-                            Some(item.clone()),
-                        ),
-                        None => {
-                            let _ = NavigationController::refresh_pane(
-                                state,
-                                pane_index,
-                                fallback_target.as_deref(),
-                            );
-                            return;
-                        }
+                FsEvent::Renamed { old_name, new_name } => match stats.get(&dir.join(&new_name)) {
+                    Some(item) => (
+                        ListDiff::Rename {
+                            old_name,
+                            item: item.clone(),
+                        },
+                        Some(item.clone()),
+                    ),
+                    None => {
+                        let _ = NavigationController::refresh_pane(
+                            state,
+                            pane_index,
+                            fallback_target.as_deref(),
+                        );
+                        return;
                     }
-                }
+                },
             };
             DirWatcherController::apply_one_list_diff(state, pane_index, view_id, diff, item);
         }

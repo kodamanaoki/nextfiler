@@ -249,8 +249,14 @@ mod tests {
         let stats = collect_batches(&fs, &batches, tree_stat_targets);
 
         // 同名でも親が違えば別のキー。取り違えない。
-        assert_eq!(stats.get(Path::new("C:\\p\\a")).unwrap().path, PathBuf::from("C:\\p\\a"));
-        assert_eq!(stats.get(Path::new("C:\\q\\a")).unwrap().path, PathBuf::from("C:\\q\\a"));
+        assert_eq!(
+            stats.get(Path::new("C:\\p\\a")).unwrap().path,
+            PathBuf::from("C:\\p\\a")
+        );
+        assert_eq!(
+            stats.get(Path::new("C:\\q\\a")).unwrap().path,
+            PathBuf::from("C:\\q\\a")
+        );
     }
 
     #[test]

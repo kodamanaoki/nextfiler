@@ -2353,8 +2353,13 @@ mod tests {
         let fs = state.services.file_system.clone();
         let stats = fs_event_stat::collect(&fs, dir, &fs_event_stat::tree_stat_targets(&events));
         let mut refreshed = Vec::new();
-        let changed =
-            TreeController::apply_tree_fs_events_for_dir(state, dir, events, &stats, &mut refreshed);
+        let changed = TreeController::apply_tree_fs_events_for_dir(
+            state,
+            dir,
+            events,
+            &stats,
+            &mut refreshed,
+        );
         (changed, refreshed)
     }
 
