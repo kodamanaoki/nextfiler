@@ -1072,9 +1072,10 @@ impl TreeController {
 
         // 背景 stat の結果待ちの間は**ドレインしない** (#1206)。ここで取り出すと、待っている間に
         // 届いた後続イベントが先に適用されて順序が入れ替わる。結果の適用後に本関数へ再入する。
-        if fs_event_stat::is_in_flight(&state.ui.fs_event_stat, StatKey::Tree) {
+        // 引換券はドレインの**前**に取る（一覧側と同じ理由）。
+        let Some(ticket) = fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::Tree) else {
             return;
-        }
+        };
 
         // 各 watcher が蓄積したイベントを親ディレクトリ（map のキー）ごとにドレインする。
         let mut batches: Vec<(PathBuf, Vec<FsEvent>)> = state
@@ -1098,17 +1099,11 @@ impl TreeController {
             .iter()
             .any(|(_, evs)| !fs_event_stat::tree_stat_targets(evs).is_empty())
         {
+            drop(ticket);
             let stats = fs_event_stat::FsEventStats::default();
             Self::apply_tree_batches(state, hwnd, batches, &stats);
             return;
         }
-
-        // 引換券が取れないのは直上のガードで弾いた場合だけ（防御的に、ドレイン分は捨てない
-        // ようバッファへ戻す）。
-        let Some(ticket) = fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::Tree) else {
-            Self::requeue_tree_batches(state, batches);
-            return;
-        };
 
         let fs = state.services.file_system.clone();
         let hwnd_raw = hwnd.0 as isize;
@@ -1147,24 +1142,6 @@ impl TreeController {
         Self::apply_tree_batches(state, hwnd, batches, &stats);
         // stat 中は見送っていた分をここでドレインする（新たな stat が要ればまた背景へ出る）。
         Self::handle_tree_fs_change(state, hwnd);
-    }
-
-    /// ドレイン済みのバッチを、watcher のバッファ**先頭へ**戻す (#1206)。
-    ///
-    /// 引換券が取れなかった防御経路で使う。後から届いたイベントより前に並べ直すことで、
-    /// ドレイン時点の順序を保つ。監視が張り替えられていて戻し先が無いバッチは捨てる
-    /// （そのノードはもう表示されていないか、張り替え時に再取得される）。
-    fn requeue_tree_batches(state: &mut WindowState, batches: Vec<(PathBuf, Vec<FsEvent>)>) {
-        for (dir, mut events) in batches {
-            let Some(w) = state.ui.tree_watch.watchers.get(&dir) else {
-                continue;
-            };
-            let Ok(mut buf) = w.events.lock() else {
-                continue;
-            };
-            events.append(&mut buf);
-            *buf = events;
-        }
     }
 
     /// 監視中のツリーノードを全再取得する (#1206)。ドレイン済みイベントを失った防御経路で、

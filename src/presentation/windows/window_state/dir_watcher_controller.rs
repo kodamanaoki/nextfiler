@@ -356,9 +356,15 @@ impl DirWatcherController {
         // 届いた後続イベントが先に適用されて順序が入れ替わる（`Added(a)` の stat を待つ間に
         // `Removed(a)` が追い越すと、消えたはずの行が残る）。結果の適用後に本関数へ再入して
         // 保留分を処理するので、取りこぼしはない。
-        if fs_event_stat::is_in_flight(&state.ui.fs_event_stat, StatKey::List(pane_index)) {
+        //
+        // 引換券はドレインの**前**に取る。取れなければ結果待ち、取れればこの先で背景へ出すか
+        // （スコープを抜けて）落ちるかのどちらかになり、「取れないのに既にドレイン済み」という
+        // 戻せない状態が構造的に起きない。
+        let Some(ticket) =
+            fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(pane_index))
+        else {
             return;
-        }
+        };
 
         // 監視スレッドが蓄積したイベントをドレインする。
         let events = {
@@ -429,19 +435,11 @@ impl DirWatcherController {
         // ファイルシステムに触らずに済むので、背景へ出さずその場で適用する。
         let targets = fs_event_stat::list_stat_targets(&events);
         if targets.is_empty() {
+            drop(ticket);
             let stats = fs_event_stat::FsEventStats::default();
             DirWatcherController::apply_list_events(state, pane_index, &dir, events, &stats);
             return;
         }
-
-        // 引換券が取れないのは直上のガードで弾いた場合だけ（防御的に再列挙へ倒す）。
-        let Some(ticket) =
-            fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(pane_index))
-        else {
-            let _ =
-                NavigationController::refresh_pane(state, pane_index, fallback_target.as_deref());
-            return;
-        };
 
         let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
         let fs = state.services.file_system.clone();
