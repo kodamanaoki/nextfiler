@@ -191,9 +191,13 @@ pub const ILVN_EXPAND_NEEDED: u32 = 0x1B03;
 /// このビューがキーボードフォーカスを得た（`WM_SETFOCUS`）。ネイティブ ListView の `NM_SETFOCUS`
 /// 相当。親は通知元の `idFrom` からアクティブペインを切り替え、フォーカス追跡を更新する。
 pub const ILVN_GOT_FOCUS: u32 = 0x1B04;
-/// フォーカス行が活性化された（List モードのダブルクリック or Enter）。ネイティブ ListView の
+/// フォーカス行が活性化された（ダブルクリック or Enter）。ネイティブ ListView の
 /// `NM_DBLCLK` / `NM_RETURN` 相当。親は [`ItemListView::focused_index`] で対象行を読み、
 /// フォルダ進入・アーカイブ進入・ファイル実行を行う。
+///
+/// ダブルクリック経路はコンテンツペイン（List / Grid）に限るが、**Enter 経路はモードを問わない**
+/// ため tree モードのビューも送る。`treeview_notify_handler` はこのコードを処理しないので素通り
+/// する（ツリーの進入は `ILVN_TREE_SELECTION_CHANGED` が担う）。
 pub const ILVN_ITEM_ACTIVATED: u32 = 0x1B05;
 /// Backspace が押された。ネイティブ ListView の `LVN_KEYDOWN`(VK_BACK) 相当。親は検索中なら
 /// クエリ末尾を削り、そうでなければ親フォルダーへ移動する。
@@ -213,6 +217,9 @@ pub const ILVN_TREE_EXPANSION_CHANGED: u32 = 0x1B08;
 /// 「選択が変わるたび」ではなく「`Pane::get_selected_items` が拾う対象の**有無**が変わった
 /// とき」だけ送る。判定材料は毎メッセージ後に [`ViewState`] から導出して前回と比べるため、
 /// 選択を変える経路が増えても通知漏れは起きない（送出側で覚える状態を持たない）。
+///
+/// 導出はモードを問わないので **tree モードのビューも送る**（クリック・矢印キーで選択要約が
+/// 変わるため）。`treeview_notify_handler` はこのコードを処理しないので素通りする。
 pub const ILVN_COMMAND_TARGET_CHANGED: u32 = 0x1B0B;
 
 /// 内部 D&D（#587）。ソースビューでドロップが確定した。親は通知元（`idFrom`）のビューから
@@ -227,7 +234,7 @@ pub const ILVN_HEADER_CLICK: u32 = 0x1B0A;
 
 /// 列幅がヘッダードラッグで変更・確定された（#834）。親は通知元ビューから
 /// [`ItemListView::take_pending_column_widths`] で確定した列幅マップを引き取り、アクティブ
-/// フォルダーの `ViewProperties.columns.widths`（#478 経路）へ保存する。
+/// フォルダーの `ViewProperties.column_widths`（#478 経路）へ保存する。
 pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 
 /// インラインリネーム（#899）が確定した。親は通知元ビューから
@@ -530,7 +537,7 @@ struct ViewState {
     thumbnails: crate::presentation::itemviews::thumbnail_cache::ThumbnailCache,
     /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
     scrolling: bool,
-    /// 表示モード（List / Tree）。
+    /// 表示モード（List / Tree / Grid）。
     mode: ViewMode,
     /// 検索結果の「場所」列（#653）を表示中か。List モードでのみ意味を持つ。`set_model` が
     /// `ItemModel::has_location()` を見て切り替え、`apply_theme`（DPI/テーマ再適用）でも保持する。
@@ -538,8 +545,9 @@ struct ViewState {
     /// ユーザーが選んだ「表示する列（可視カラム）」の基本集合（#836）。`None` は既定＝基本 4 列
     /// （Name/Size/Type/Modified）を全表示。`Some` は表示する列の集合で、Name は必須のため常に
     /// 含む。検索結果の「場所」列（[`show_location`](Self::show_location)）はこの集合とは独立の
-    /// 別軸（検索時に自動増減）で、ここには含めない。列順は常に正準順（Name→Size→Type→Modified）で
-    /// 安定させるため、[`build_metrics`] が正準順で走査して取捨する。
+    /// 別軸（検索時に自動増減）で、ここには含めない。列順は常に正準順
+    /// （Name→Size→Type→Modified→Status）で安定させるため、[`build_metrics`] が正準順で走査して
+    /// 取捨する。
     visible_columns: Option<Vec<ColumnId>>,
     /// ツリーモード固有の UI 状態（展開要求・選択差分通知・展開変化通知）。
     tree: TreeUiState,
@@ -2384,7 +2392,7 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(spec) = state.metrics.columns.get(col_index) else {
         return false;
     };
-    // ソート非対応の列（場所列 #653）はヘッダークリックを無視する。
+    // ソート非対応の列（場所列 #653・状態列 #1105）はヘッダークリックを無視する。
     let Some(role) = columns::sort_role(spec.column) else {
         return false;
     };
@@ -2477,7 +2485,7 @@ fn notify_focus_gained(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GOT_FOCUS);
 }
 
-/// フォーカス行の活性化（List のダブルクリック / Enter）を親へ通知する。
+/// フォーカス行の活性化（List / Grid のダブルクリック、または全モードの Enter）を親へ通知する。
 fn notify_activated(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_ITEM_ACTIVATED);
 }

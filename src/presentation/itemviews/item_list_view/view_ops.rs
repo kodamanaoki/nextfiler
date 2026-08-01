@@ -177,7 +177,7 @@ impl ItemListView {
         state.sort.pending.take()
     }
 
-    /// 保存済みの列幅（#834・`ViewProperties.columns.widths` 由来）をこのビューへ適用する。
+    /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）をこのビューへ適用する。
     /// `widths` は列 config キー（"name" 等）→ **96dpi 論理 px**。未知キー・場所列キーは無視する。
     /// 上書きを ViewState に保持し、以後の列再構築（mode 切替・DPI 変更）でも維持する。ナビゲーション
     /// 完了時に親（`PaneController`）が解決済みの値で呼ぶ。空マップならクリア（全列ハードコード既定）。
@@ -222,7 +222,7 @@ impl ItemListView {
 
     /// 列リサイズ確定時に親へ渡す列幅マップ（#834）を取り出す（取り出すとクリア）。親
     /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に呼び、config へ保存する。
-    /// 値は保存対象列（`Column::as_config_str` が `Some` の列）の **96dpi 論理 px**。
+    /// 値は保存対象列（場所列を除く全列。キーは [`ColumnId::as_str`]）の **96dpi 論理 px**。
     pub fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
         let state = unsafe { state_mut(self.handle) }?;
         state.columns.pending_widths.take()
