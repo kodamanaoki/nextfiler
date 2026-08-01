@@ -76,16 +76,26 @@ pub struct DriveBar {
 
 `drive_bar/capacity.rs` が担い、表示先は 2 か所です。
 
-| 表示先 | 内容 | 更新契機 |
+| 表示先 | 内容 | 問い合わせ契機 |
 | --- | --- | --- |
 | ドロップダウン項目 | `C:\` + `\t` + 「空き 120.5 GB / 全体 465.8 GB」 | ドロップダウンを開くたび |
-| 島（フィールド）のツールチップ | `drive-bar-tooltip`（`{$drive} — {$capacity}`） | hover 開始・選択変更・`resize` |
+| 島（フィールド）のツールチップ | `drive-bar-tooltip`（`{$drive} — {$capacity}`） | hover 開始のみ（`resize`・選択同期はキャッシュを読むだけ） |
 
 - **`\t` で右寄せ列にする**のは、Win32 のポップアップメニューが**項目ごとのツールチップを持てない**ためです（`AppendMenuW` の `MF_STRING` は `\t` 以降をアクセラレータ列として右寄せする）。「各ドライブの容量を一覧で比べられる」という要件は、ステータスバー（#680 は現在ドライブぶんしか出せない）ではなくここが満たします。
-- **問い合わせは常時ポーリングせず**、ドロップダウンを開いた時と hover 開始時にだけ `GetDiskFreeSpaceExW` を呼びます。ツールチップには表示までの初期遅延があるため、hover 開始で張り替えれば表示される値は常に最新です。`select_drive_from_path` は**選択が実際に変わったときだけ**張り替えるので、UI refresh のたびに問い合わせが走ることはありません。
-- **一括問い合わせは `with_fail_critical_errors`（`infrastructure/drives_root_filesystem.rs`）で包みます。** `list_drives()` は `GetLogicalDrives()` の全ドライブを返し、メディア無しの光学ドライブや切断済みマップドライブを含みます。包まないと「ディスクを挿入してください」ダイアログが出たり、ドロップダウンが開くまで長時間ブロックします。
 - **取得できないドライブ**はドロップダウンではドライブ名のみ、ツールチップは**空文字＝出さない**（容量が無ければ島のラベルと同じ内容しか残らず、hover のたびに同じ文字列を出すだけのノイズになるため）。
 - 容量取得 `disk_free_total` と文言整形 `format_disk_free_total` は `presentation/utils.rs` にあり、ステータスバー（#680）と共有する単一ソースです。容量バーの視覚表示はホーム画面のドライブカード（#681）側の担当で、ここには持ちません。
+
+### UI スレッドを塞がないこと（実測値）
+
+**`GetDiskFreeSpaceExW` は速いとは限りません。** 実機のマップネットワークドライブ（`\\NAS\Share`）で **接続中かつコールドのとき 5,841ms**（ウォームは 1ms）を計測しました。ローカル固定ディスクとメディア無しの光学ドライブはいずれも 0ms（後者は `ERROR_NOT_READY` で即失敗）です。
+
+`with_fail_critical_errors`（`infrastructure/drives_root_filesystem.rs`）が抑えるのは「ディスクを挿入してください」ダイアログと**切断済み**ドライブの待ちだけで（切断中の同 NAS は 390µs で `ERROR_NOT_READY` を返す。包まないと何十秒も返らない）、**接続中のドライブの遅さは抑えられません**。`list_drives()` は `GetLogicalDrives()` の全ドライブを返すため、素直に同期で回すとドロップダウンを開いた瞬間にアプリが数秒固まります。
+
+そこで問い合わせは**背景スレッドへ出し、`PROBE_BUDGET`（400ms）だけ待って間に合ったぶんだけを使います**。
+
+- 間に合わなかったドライブは今回の表示では容量を出しません。遅れて返った値は共有キャッシュ（`DriveBarState::capacities`）に載り、**次に開いたときに出ます**。容量は秒単位で変わるものではないので、1 回遅れて出て困ることはありません。
+- 打ち切られたスレッドは放置してよい設計です（結果はキャッシュ経由でしか読まないため）。`with_fail_critical_errors` は**スレッドごと**のエラーモードを触るので、各ワーカーの中で呼びます（呼び出し元スレッドで包んでも効きません）。
+- **`resize` と選択同期（`select_drive_from_path` / `set_cur_sel`）では問い合わせません。** `resize` はドラッグ中に連続で飛び、選択同期はナビゲーションのたびに走るため、そこへ I/O をぶら下げると同じ症状が別経路で再発します。これらはキャッシュを読んで文字列と矩形を張り替えるだけです。
 
 ---
 
@@ -131,7 +141,7 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 | `components/menu_builder.rs` | ドロップダウン（`TrackPopupMenu`） |
 | `components/tooltip.rs` | 島の空き容量ツールチップ（矩形単位・ツール 1 個 #881） |
 | `presentation/utils.rs` | 容量取得 `disk_free_total` と文言整形 `format_disk_free_total`（#881） |
-| `infrastructure/drives_root_filesystem.rs` | 一括問い合わせを包む `with_fail_critical_errors`（#881） |
+| `infrastructure/drives_root_filesystem.rs` | 各ワーカースレッドで容量問い合わせを包む `with_fail_critical_errors`（#881） |
 
 ---
 

@@ -434,6 +434,30 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_free_total_reads_a_real_local_drive() {
+        // CI（windows-latest）でも開発機でも `C:\` は必ず存在する。値そのものは環境依存なので
+        // 「取れること」と自明な不変条件（総容量 > 0・空き <= 総容量）だけを見る。
+        let (free, total) = disk_free_total(std::path::Path::new("C:\\"))
+            .expect("C:\\ の容量は取得できるはず");
+        assert!(total > 0, "総容量が 0: free={free} total={total}");
+        assert!(free <= total, "空きが総容量を超えた: free={free} total={total}");
+    }
+
+    #[test]
+    fn test_format_disk_free_total_interpolates_both_sizes() {
+        static INIT_I18N: std::sync::Once = std::sync::Once::new();
+        INIT_I18N.call_once(|| {
+            let _ = crate::infrastructure::i18n::init(None);
+        });
+
+        // 実行環境の言語（en/ja）で語順・語彙が変わるため、文面ではなく**両方の整形済みサイズが
+        // 現れること**を見る。
+        let text = format_disk_free_total(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+        assert!(text.contains("1.0 GB"), "空きが落ちている: {text}");
+        assert!(text.contains("4.0 GB"), "総容量が落ちている: {text}");
+    }
+
+    #[test]
     fn test_supports_apply_view_props_rejects_search_and_recycle_bin() {
         // 検索結果（一時ビュー）は対象外。
         let search = VirtualPath::Search {

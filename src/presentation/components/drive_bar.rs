@@ -210,7 +210,8 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
             );
         }
         // ツールチップのツール矩形は島のクライアント全体。サイズが変わったら追随させる（#881）。
-        capacity::refresh_tooltip(&self.state, self.handle);
+        // リサイズはドラッグ中に連続で飛ぶため、ここで容量を問い合わせてはいけない（キャッシュのみ）。
+        capacity::refresh_tooltip(&self.state, self.handle, false);
     }
 
     fn add_drive(&self, drive: &str) {
@@ -235,9 +236,10 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         {
             self.state.selected.set(Some(i));
             self.invalidate_self();
-            // 表示中ドライブが変わったのでツールチップも張り替える（#881）。選択が変わった
-            // ときだけなので、UI refresh のたびに `GetDiskFreeSpaceExW` を呼ぶことはない。
-            capacity::refresh_tooltip(&self.state, self.handle);
+            // 表示中ドライブが変わったのでツールチップも張り替える（#881）。ナビゲーションの
+            // たびに走る経路なので、問い合わせはせずキャッシュだけを読む（値は hover 開始時に
+            // 取り直される）。
+            capacity::refresh_tooltip(&self.state, self.handle, false);
         }
     }
 
@@ -245,7 +247,7 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         if index < self.state.drives.borrow().len() {
             self.state.selected.set(Some(index));
             self.invalidate_self();
-            capacity::refresh_tooltip(&self.state, self.handle);
+            capacity::refresh_tooltip(&self.state, self.handle, false);
         }
     }
 
