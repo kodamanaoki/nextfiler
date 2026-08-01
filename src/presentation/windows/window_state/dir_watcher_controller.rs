@@ -319,8 +319,18 @@ impl DirWatcherController {
     ///
     /// Overflow（バッファ溢れ）や監視先とアクティブタブの不一致、stat 不能な場合はフル再列挙
     /// （[`refresh_pane`](Self::refresh_pane)）へフォールバックして #536 の経路を温存する。
-    pub fn apply_fs_events(state: &mut WindowState, pane_index: usize) {
+    ///
+    /// **per-item stat は UI スレッドで走らせない (#1206)。** 差分を組むには `get_item`
+    /// （ローカルでは `FindFirstFileW`）が要るが、ネットワークドライブで実測 12〜20 秒ブロックする。
+    /// ドレイン後は stat が要る名前を集めて背景スレッドへ出し、結果が `AppMessage::FsEventsStatted`
+    /// で戻ってから [`Self::handle_fs_events_statted`] が判定ロジックを回す。stat が 1 件も要らない
+    /// バッチ（削除のみ）はファイルシステムに触らないのでその場で適用する。
+    pub fn apply_fs_events(state: &mut WindowState, window: HWND, pane_index: usize) {
         use crate::domain::watcher::FsEvent;
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+        use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
 
         // 列挙ジョブが in-flight の間（ストリーミング表示中・refresh 中）は差分を適用しない (#533)。
         // この間の表示 model は遷移先の部分列挙で `append_items` により未ソート（到着順）であり、
@@ -339,6 +349,14 @@ impl DirWatcherController {
             .get(pane_index)
             .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
         {
+            return;
+        }
+
+        // 背景 stat の結果待ちの間も**ドレインしない** (#1206)。ここで取り出すと、待っている間に
+        // 届いた後続イベントが先に適用されて順序が入れ替わる（`Added(a)` の stat を待つ間に
+        // `Removed(a)` が追い越すと、消えたはずの行が残る）。結果の適用後に本関数へ再入して
+        // 保留分を処理するので、取りこぼしはない。
+        if fs_event_stat::is_in_flight(&state.ui.fs_event_stat, StatKey::List(pane_index)) {
             return;
         }
 
@@ -407,20 +425,149 @@ impl DirWatcherController {
             return;
         }
 
+        // 差分を組むのに stat が要る名前（追加/更新/リネームの新名）。削除だけのバッチなら
+        // ファイルシステムに触らずに済むので、背景へ出さずその場で適用する。
+        let targets = fs_event_stat::list_stat_targets(&events);
+        if targets.is_empty() {
+            let stats = fs_event_stat::FsEventStats::default();
+            DirWatcherController::apply_list_events(state, pane_index, &dir, events, &stats);
+            return;
+        }
+
+        // 引換券が取れないのは直上のガードで弾いた場合だけ（防御的に再列挙へ倒す）。
+        let Some(ticket) =
+            fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(pane_index))
+        else {
+            let _ =
+                NavigationController::refresh_pane(state, pane_index, fallback_target.as_deref());
+            return;
+        };
+
         let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
         let fs = state.services.file_system.clone();
+        let hwnd_raw = window.0 as isize;
+        let probe_dir = dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("nf-fs-event-stat".to_string())
+            .spawn(move || {
+                let stats = fs_event_stat::collect(&fs, &probe_dir, &targets);
+                // 先に印を下ろす。UI が結果を受けて次のバッチを起こせるようにしてから通知する。
+                drop(ticket);
+                if hwnd_raw != 0 {
+                    post_app_message(
+                        HWND(hwnd_raw as *mut _),
+                        AppMessage::FsEventsStatted {
+                            pane_index,
+                            dir: probe_dir,
+                            view_id,
+                            events,
+                            stats,
+                        },
+                    );
+                }
+            });
+        // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路なのでプロセスごと落ちる）。
+        // `Builder` で受ける。ドレイン済みのイベントはクロージャごと落ちて失われるため、
+        // 取りこぼしを残さないようフル再列挙へ倒す（引換券も一緒に落ちて印は下りる）。
+        if let Err(e) = spawned {
+            log::warn!("Failed to spawn fs event stat worker: {e}");
+            let _ =
+                NavigationController::refresh_pane(state, pane_index, fallback_target.as_deref());
+        }
+    }
+
+    /// 背景 stat（#1206）の完了を受けて、ドレイン済みのバッチを一覧へ差分適用する。
+    ///
+    /// stat 中にペインが移動・再列挙していれば結果ごと捨てる（[`Self::statted_batch_is_current`]）。
+    /// 適用の可否によらず、**待っている間に溜まった保留分の処理**と**新規作成物のその場編集**
+    /// （#884）へ必ず進む。
+    pub fn handle_fs_events_statted(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        dir: std::path::PathBuf,
+        view_id: crate::application::roles_updater::ViewId,
+        events: Vec<crate::domain::watcher::FsEvent>,
+        stats: crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
+    ) {
+        if DirWatcherController::statted_batch_is_current(state, pane_index, &dir, view_id) {
+            DirWatcherController::apply_list_events(state, pane_index, &dir, events, &stats);
+        }
+        // stat 中は見送っていた分をここでドレインする（新たな stat が要ればまた背景へ出る）。
+        DirWatcherController::apply_fs_events(state, window, pane_index);
+        // モデルが落ち着いた**最後**に、新規作成物（#884）のその場編集を始める。列挙完了時点
+        // （`handle_list_dir_complete` の末尾）では stat 待ちのため見送っている。
+        super::FileOperationController::try_begin_pending_create_rename(state, pane_index);
+    }
+
+    /// 背景 stat の結果を今の表示へ当ててよいか (#1206)。
+    fn statted_batch_is_current(
+        state: &WindowState,
+        pane_index: usize,
+        dir: &std::path::Path,
+        view_id: crate::application::roles_updater::ViewId,
+    ) -> bool {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let tab = pane.active_tab();
+        // 後から始まった全列挙のほうが新しい。ドレイン済みのイベントは捨ててそちらに委ねる
+        // （列挙は stat より後に走ったので、これらの変更は結果に織り込まれている）。
+        if tab.in_flight_listing.is_some() {
+            return false;
+        }
+        // 別のタブがアクティブになっていれば当てない（`view_id` はタブ生成時に発行され、
+        // 再列挙では変わらない＝ここが捕まえるのはタブ切替）。
+        if tab.view_id != view_id {
+            return false;
+        }
+        // stat 中に移動していれば、今いる場所と無関係な差分を当てない。
+        if DirWatcherController::watched_local_path(state, pane_index).as_deref() != Some(dir) {
+            return false;
+        }
+        // 監視の張り替え途中なら当てない（ドレイン元と当て先を揃える）。
+        state
+            .ui
+            .dir_watchers
+            .get(pane_index)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|w| w.path.as_path() == dir)
+    }
+
+    /// ドレイン済みのイベント列を、先に取っておいた stat 結果で一覧へ差分適用する (#548 / #1206)。
+    ///
+    /// `stats` に結果が無い項目（stat 失敗＝リネーム直後の削除/移動などで対象が既に消えた等）は
+    /// 差分適用不能なので、このバッチを中断してフル再列挙へフォールバックする（古いエントリが
+    /// 残らないよう #536 経路に委ねる）。
+    fn apply_list_events(
+        state: &mut WindowState,
+        pane_index: usize,
+        dir: &std::path::Path,
+        events: Vec<crate::domain::watcher::FsEvent>,
+        stats: &crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
+    ) {
+        use crate::domain::watcher::FsEvent;
+
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let view_id = pane.active_tab().view_id;
+
+        // stat 失敗でフル再列挙へ倒す際の選択追従名 (#546)。フル再列挙は既定で選択を index 復元
+        // するため、リネームで名前が動くと同じ index が別ファイルを指してしまう。フォーカス中
+        // アイテムがこのバッチでリネームされていれば、その新名を載せて追従する。
+        let focused_name =
+            NavigationController::get_focused_item(state, pane_index).map(|i| i.name.clone());
+        let fallback_target = rename_follow_target(focused_name.as_deref(), &events);
 
         for ev in events {
-            // FsEvent を ListDiff + roles_updater 用 FileItem へ変換する。追加/更新/リネームは
-            // 1 件だけ stat してメタデータを得る（全件再 stat を避ける）。stat 失敗（リネーム直後
-            // の削除/移動などで対象が既に消えた等）は差分適用不能なので、このバッチを中断して
-            // フル再列挙へフォールバックする（古いエントリが残らないよう #536 経路に委ねる）。
+            // FsEvent を ListDiff + roles_updater 用 FileItem へ変換する。
             let (diff, item) = match ev {
-                FsEvent::Overflow => continue, // 直上で除外済みだが防御的に。
+                FsEvent::Overflow => continue, // 呼び出し側で除外済みだが防御的に。
                 FsEvent::Removed(name) => (ListDiff::Remove(name), None),
-                FsEvent::Added(name) => match fs.get_item(&dir.join(&name)) {
-                    Ok(item) => (ListDiff::Insert(item.clone()), Some(item)),
-                    Err(_) => {
+                FsEvent::Added(name) => match stats.get(&dir.join(&name)) {
+                    Some(item) => (ListDiff::Insert(item.clone()), Some(item.clone())),
+                    None => {
                         let _ = NavigationController::refresh_pane(
                             state,
                             pane_index,
@@ -429,15 +576,15 @@ impl DirWatcherController {
                         return;
                     }
                 },
-                FsEvent::Modified(name) => match fs.get_item(&dir.join(&name)) {
-                    Ok(item) => (
+                FsEvent::Modified(name) => match stats.get(&dir.join(&name)) {
+                    Some(item) => (
                         ListDiff::Update {
                             name: name.clone(),
                             item: item.clone(),
                         },
-                        Some(item),
+                        Some(item.clone()),
                     ),
-                    Err(_) => {
+                    None => {
                         let _ = NavigationController::refresh_pane(
                             state,
                             pane_index,
@@ -447,15 +594,15 @@ impl DirWatcherController {
                     }
                 },
                 FsEvent::Renamed { old_name, new_name } => {
-                    match fs.get_item(&dir.join(&new_name)) {
-                        Ok(item) => (
+                    match stats.get(&dir.join(&new_name)) {
+                        Some(item) => (
                             ListDiff::Rename {
                                 old_name,
                                 item: item.clone(),
                             },
-                            Some(item),
+                            Some(item.clone()),
                         ),
-                        Err(_) => {
+                        None => {
                             let _ = NavigationController::refresh_pane(
                                 state,
                                 pane_index,
@@ -660,6 +807,161 @@ mod tests {
                 .is_none(),
             "確認中に移動していれば結果は捨てるべき"
         );
+    }
+
+    // ---- 監視イベントの per-item stat を UI スレッドから外す (#1206) ----------
+
+    /// 実 watcher（`ReadDirectoryChangesW`）を張らずに `ActiveDirWatcher` を組み立てるためのスタブ。
+    struct StubWatch;
+
+    impl crate::domain::watcher::DirectoryWatch for StubWatch {
+        fn wait_until_armed(&self, _timeout: std::time::Duration) -> bool {
+            true
+        }
+    }
+
+    /// ペイン 0 の表示フォルダー（`create_test_state` の初期パス `C:\`）へ、`events` を溜めた
+    /// 監視を装着する。
+    fn attach_watcher(state: &mut WindowState, events: Vec<FsEvent>) {
+        state.ui.dir_watchers = vec![Some(
+            crate::presentation::windows::window_state::state::ActiveDirWatcher {
+                path: PathBuf::from("C:\\"),
+                watcher: Box::new(StubWatch),
+                events: std::sync::Arc::new(std::sync::Mutex::new(events)),
+                parent_watcher: None,
+            },
+        )];
+    }
+
+    fn in_flight_listing(state: &WindowState) -> bool {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .is_some()
+    }
+
+    /// 差分適用の per-item stat は **UI スレッドで走らせない** (#1206)。
+    ///
+    /// FS を失敗させておくので、**同期実装ならその場で stat が失敗し必ずフル再列挙が投入される**
+    /// ＝ローカルの速い FS でも非同期性を検出できる（#1192 の「直後に値が `None`」と同じ型の
+    /// テスト）。背景へ出していれば、戻った直後には何も起きていないのが正しい。
+    #[test]
+    fn list_diff_does_not_stat_on_ui_thread() {
+        let fs = std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+        fs.set_should_fail(true);
+        let mut state =
+            crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs(
+                fs,
+            );
+        enable_role_resolve_jobs(&mut state);
+        attach_watcher(&mut state, vec![FsEvent::Added("a.txt".into())]);
+
+        DirWatcherController::apply_fs_events(&mut state, HWND(std::ptr::null_mut()), 0);
+
+        assert!(
+            !in_flight_listing(&state),
+            "stat は背景で走るべきで、その場でフォールバック列挙は投入されない"
+        );
+    }
+
+    /// stat 結果が得られなかった項目は、**結果を受けた側で**フル再列挙へ倒す (#536 経路の温存)。
+    ///
+    /// 背景化で「失敗時にフォールバックする」配線ごと落ちていないかを見る。上のテストだけだと
+    /// 「何も起きない」実装が緑になってしまう。
+    #[test]
+    fn statted_batch_falls_back_to_refresh_when_stat_failed() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        attach_watcher(&mut state, Vec::new());
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+
+        // stats が空＝`C:\a.txt` の stat に失敗した、という結果。
+        DirWatcherController::handle_fs_events_statted(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0,
+            PathBuf::from("C:\\"),
+            view_id,
+            vec![FsEvent::Added("a.txt".into())],
+            Default::default(),
+        );
+
+        assert!(
+            in_flight_listing(&state),
+            "stat 失敗は差分適用不能なのでフル再列挙へ倒すべき"
+        );
+    }
+
+    /// 背景 stat の結果は、**stat 中に移動していれば捨てる** (#1206)。
+    ///
+    /// 十数秒かかりうるので、戻ってきた頃には別の場所を見ていることがある。照合しないと
+    /// 今いる場所と無関係な差分（やそのフォールバック再列挙）を当ててしまう。
+    #[test]
+    fn statted_batch_is_dropped_when_pane_moved_away() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        attach_watcher(&mut state, Vec::new());
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+
+        // stat したのは `C:\other` だが、今は `C:\` を見ている。
+        DirWatcherController::handle_fs_events_statted(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0,
+            PathBuf::from("C:\\other"),
+            view_id,
+            vec![FsEvent::Added("a.txt".into())],
+            Default::default(),
+        );
+
+        assert!(
+            !in_flight_listing(&state),
+            "stat 中に移動していれば結果ごと捨てるべき（フォールバックも起こさない）"
+        );
+    }
+
+    /// 新規作成物（#884）のその場編集は、**背景 stat の結果待ちの間は始めない** (#1206)。
+    ///
+    /// 差分適用は `apply_diff` でインライン編集を畳む。列挙完了の時点で始めてしまうと、遅れて
+    /// 届く stat 結果の差分に踏み潰される。結果を受けた側が差分適用の**後**に呼び直す。
+    #[test]
+    fn pending_create_rename_waits_for_background_stat() {
+        use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
+
+        let mut state = create_test_state();
+        let mock = crate::tests::mocks::MockListView::new();
+        let model_items = mock.model_items.clone();
+        let inline_rename_at = mock.inline_rename_at.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        model_items.lock().unwrap().push(
+            crate::presentation::windows::window_state::pane_test_support::mk_item("new.txt"),
+        );
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_create_rename = Some("new.txt".to_string());
+
+        // stat 進行中の印を立てたまま呼ぶ（引換券を持ち続ける＝ワーカーが走っている状態）。
+        let ticket = fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0));
+        assert!(ticket.is_some());
+        super::super::FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+
+        assert!(
+            inline_rename_at.lock().unwrap().is_none(),
+            "stat 待ちの間はその場編集を始めない（差分に踏み潰されるため）"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_create_rename
+                .as_deref(),
+            Some("new.txt"),
+            "保留値は使い切らず、stat 完了後に始め直せるよう残す"
+        );
+
+        // 印が下りれば従来どおり始まる。
+        drop(ticket);
+        super::super::FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        assert_eq!(*inline_rename_at.lock().unwrap(), Some(0));
     }
 
     fn renamed(old: &str, new: &str) -> FsEvent {

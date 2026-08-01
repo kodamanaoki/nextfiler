@@ -1058,7 +1058,24 @@ impl TreeController {
     /// 浅いパスから処理し、フォールバック（Overflow / stat 失敗 / ロード済みサブツリーのリネーム）
     /// で `refresh_tree_path` が走った祖先の配下はスキップする（祖先の再取得が子孫を内包し畳み直す
     /// ため）。差分適用後は展開状態・選択・解決済みアイコンが保たれる。
+    ///
+    /// **per-item stat は UI スレッドで走らせない (#1206)。** 「ディレクトリか」を決めるのに
+    /// `get_item` が要るが、ネットワークドライブで実測 12〜20 秒ブロックする。ドレイン後は
+    /// 背景スレッドでまとめて取り、結果が `AppMessage::TreeFsEventsStatted` で戻ってから
+    /// [`Self::handle_tree_fs_events_statted`] が判定ロジックを回す。stat が 1 件も要らない
+    /// バッチ（削除・Modified・Overflow のみ）はその場で適用する。
     pub fn handle_tree_fs_change(state: &mut WindowState, hwnd: HWND) {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+        use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
+
+        // 背景 stat の結果待ちの間は**ドレインしない** (#1206)。ここで取り出すと、待っている間に
+        // 届いた後続イベントが先に適用されて順序が入れ替わる。結果の適用後に本関数へ再入する。
+        if fs_event_stat::is_in_flight(&state.ui.fs_event_stat, StatKey::Tree) {
+            return;
+        }
+
         // 各 watcher が蓄積したイベントを親ディレクトリ（map のキー）ごとにドレインする。
         let mut batches: Vec<(PathBuf, Vec<FsEvent>)> = state
             .ui
@@ -1076,6 +1093,104 @@ impl TreeController {
         // 浅い順（コンポーネント数の昇順）に処理して祖先を先に扱う。
         batches.sort_by_key(|(p, _)| p.components().count());
 
+        // 差分を組むのに stat が要る名前が 1 つも無ければ、背景へ出さずその場で適用する。
+        if !batches
+            .iter()
+            .any(|(_, evs)| !fs_event_stat::tree_stat_targets(evs).is_empty())
+        {
+            let stats = fs_event_stat::FsEventStats::default();
+            Self::apply_tree_batches(state, hwnd, batches, &stats);
+            return;
+        }
+
+        // 引換券が取れないのは直上のガードで弾いた場合だけ（防御的に、ドレイン分は捨てない
+        // ようバッファへ戻す）。
+        let Some(ticket) = fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::Tree) else {
+            Self::requeue_tree_batches(state, batches);
+            return;
+        };
+
+        let fs = state.services.file_system.clone();
+        let hwnd_raw = hwnd.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("nf-tree-fs-event-stat".to_string())
+            .spawn(move || {
+                let stats =
+                    fs_event_stat::collect_batches(&fs, &batches, fs_event_stat::tree_stat_targets);
+                // 先に印を下ろす。UI が結果を受けて次のバッチを起こせるようにしてから通知する。
+                drop(ticket);
+                if hwnd_raw != 0 {
+                    post_app_message(
+                        HWND(hwnd_raw as *mut _),
+                        AppMessage::TreeFsEventsStatted { batches, stats },
+                    );
+                }
+            });
+        // `thread::spawn` は生成失敗で panic する。`Builder` で受け、ドレイン済みのバッチは
+        // クロージャごと落ちて失われるので、当該ノードを全再取得して整合を戻す。
+        if let Err(e) = spawned {
+            log::warn!("Failed to spawn tree fs event stat worker: {e}");
+            Self::refresh_watched_tree_paths(state, hwnd);
+        }
+    }
+
+    /// 背景 stat（#1206）の完了を受けて、ドレイン済みのバッチをツリーへ差分適用する。
+    ///
+    /// 適用側は親ノードの在否・展開/ロード済みを毎回引き直すので、stat 中にツリーが動いていれば
+    /// 該当バッチは自然に no-op になる。適用後、待っている間に溜まった保留分の処理へ進む。
+    pub fn handle_tree_fs_events_statted(
+        state: &mut WindowState,
+        hwnd: HWND,
+        batches: Vec<(PathBuf, Vec<FsEvent>)>,
+        stats: crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
+    ) {
+        Self::apply_tree_batches(state, hwnd, batches, &stats);
+        // stat 中は見送っていた分をここでドレインする（新たな stat が要ればまた背景へ出る）。
+        Self::handle_tree_fs_change(state, hwnd);
+    }
+
+    /// ドレイン済みのバッチを、watcher のバッファ**先頭へ**戻す (#1206)。
+    ///
+    /// 引換券が取れなかった防御経路で使う。後から届いたイベントより前に並べ直すことで、
+    /// ドレイン時点の順序を保つ。監視が張り替えられていて戻し先が無いバッチは捨てる
+    /// （そのノードはもう表示されていないか、張り替え時に再取得される）。
+    fn requeue_tree_batches(state: &mut WindowState, batches: Vec<(PathBuf, Vec<FsEvent>)>) {
+        for (dir, mut events) in batches {
+            let Some(w) = state.ui.tree_watch.watchers.get(&dir) else {
+                continue;
+            };
+            let Ok(mut buf) = w.events.lock() else {
+                continue;
+            };
+            events.append(&mut buf);
+            *buf = events;
+        }
+    }
+
+    /// 監視中のツリーノードを全再取得する (#1206)。ドレイン済みイベントを失った防御経路で、
+    /// 差分では戻せない整合をフル取得で戻す。
+    fn refresh_watched_tree_paths(state: &mut WindowState, hwnd: HWND) {
+        let mut paths: Vec<PathBuf> = state.ui.tree_watch.watchers.keys().cloned().collect();
+        // 浅い順に処理し、再取得済みの祖先配下は省く（祖先の再取得が子孫を内包する）。
+        paths.sort_by_key(|p| p.components().count());
+        let mut refreshed: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if refreshed.iter().any(|a| path.starts_with(a)) {
+                continue;
+            }
+            Self::refresh_tree_path(state, &path);
+            refreshed.push(path);
+        }
+        Self::reconcile_tree_watchers(state, hwnd);
+    }
+
+    /// ドレイン済みのバッチを、先に取っておいた stat 結果でツリーへ差分適用する (#549 / #1206)。
+    fn apply_tree_batches(
+        state: &mut WindowState,
+        hwnd: HWND,
+        batches: Vec<(PathBuf, Vec<FsEvent>)>,
+        stats: &crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
+    ) {
         // 適用前の選択ノードの VirtualPath を控える。削除やフォールバック refresh で選択ハンドルが
         // 破棄されると、可視 index 保持の選択が無関係なノードへずれるため、適用中の選択変化は無視し、
         // 適用後に vpath で復元する。
@@ -1097,7 +1212,8 @@ impl TreeController {
             if refreshed.iter().any(|a| dir.starts_with(a)) {
                 continue;
             }
-            applied_any |= Self::apply_tree_fs_events_for_dir(state, &dir, events, &mut refreshed);
+            applied_any |=
+                Self::apply_tree_fs_events_for_dir(state, &dir, events, stats, &mut refreshed);
         }
 
         state.ui.tree_view_state.ignore_selection_change = prev_ignore;
@@ -1128,12 +1244,15 @@ impl TreeController {
     /// リネーム）は `refresh_tree_path` で当該親を全再取得し `refreshed` へ記録して `true` を返す。
     ///
     /// 親ノードが「展開中・ロード済み」でなければ何もしない（子が不可視で更新不要。再展開時に
-    /// populate される）。監視対象は reconcile で Physical 絶対パスのみに限定済みのためローカル
-    /// `file_system` で stat する。
+    /// populate される）。
+    ///
+    /// `stats` は**先に背景スレッドで取っておいた** stat 結果 (#1206)。結果が無い項目（stat 失敗）は
+    /// 差分適用不能なので当該親を全再取得へフォールバックする。
     fn apply_tree_fs_events_for_dir(
         state: &mut WindowState,
         dir: &Path,
         events: Vec<FsEvent>,
+        stats: &crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
         refreshed: &mut Vec<PathBuf>,
     ) -> bool {
         let dir_vpath = VirtualPath::from_string(&dir.to_string_lossy());
@@ -1150,7 +1269,6 @@ impl TreeController {
             return false;
         }
 
-        let fs = state.services.file_system.clone();
         let mut changed = false;
         for ev in events {
             match ev {
@@ -1162,17 +1280,18 @@ impl TreeController {
                     refreshed.push(dir.to_path_buf());
                     return true;
                 }
-                FsEvent::Added(name) => match fs.get_item(&dir.join(&name)) {
-                    Ok(item) if item.file_type.is_dir() => {
+                FsEvent::Added(name) => match stats.get(&dir.join(&name)) {
+                    Some(item) if item.file_type.is_dir() => {
                         if Self::find_tree_child_by_name(state, parent, &name).is_none() {
+                            let item = item.clone();
                             Self::insert_tree_child(state, parent, item);
                             changed = true;
                         }
                     }
                     // ファイルはツリー非表示。
-                    Ok(_) => {}
+                    Some(_) => {}
                     // stat 失敗（直後に削除/移動された等）→ 全再取得へフォールバック。
-                    Err(_) => {
+                    None => {
                         Self::refresh_tree_path(state, dir);
                         refreshed.push(dir.to_path_buf());
                         return true;
@@ -1201,17 +1320,18 @@ impl TreeController {
                                 refreshed.push(dir.to_path_buf());
                                 return true;
                             }
-                            match fs.get_item(&dir.join(&new_name)) {
-                                Ok(item) if item.file_type.is_dir() => {
+                            match stats.get(&dir.join(&new_name)) {
+                                Some(item) if item.file_type.is_dir() => {
+                                    let item = item.clone();
                                     Self::update_tree_child(state, parent, child, item);
                                     changed = true;
                                 }
                                 // ディレクトリでなくなった/消えた → 旧ノードをツリーから外す。
-                                Ok(_) => {
+                                Some(_) => {
                                     Self::remove_tree_child(state, parent, child);
                                     changed = true;
                                 }
-                                Err(_) => {
+                                None => {
                                     Self::refresh_tree_path(state, dir);
                                     refreshed.push(dir.to_path_buf());
                                     return true;
@@ -1220,10 +1340,11 @@ impl TreeController {
                         }
                         // 旧名がツリーに無い（元々ファイル/未表示）→ 新名がディレクトリなら追加。
                         None => {
-                            if let Ok(item) = fs.get_item(&dir.join(&new_name))
+                            if let Some(item) = stats.get(&dir.join(&new_name))
                                 && item.file_type.is_dir()
                                 && Self::find_tree_child_by_name(state, parent, &new_name).is_none()
                             {
+                                let item = item.clone();
                                 Self::insert_tree_child(state, parent, item);
                                 changed = true;
                             }
@@ -2099,6 +2220,7 @@ mod tests {
                 search_state: SearchState::default(),
                 disk_space: Default::default(),
                 folder_existence: Default::default(),
+                fs_event_stat: Default::default(),
                 main_window: None,
                 processing_tasks_count: 0,
                 progress_dialog: None,
@@ -2245,15 +2367,74 @@ mod tests {
             .collect()
     }
 
+    /// 本番と同じ 2 段構え（#1206）で 1 ディレクトリ分を適用する。stat は背景スレッドの代わりに
+    /// ここで同期に済ませ（`collect`）、判定ロジックへはその結果を渡す。
     fn apply(state: &mut WindowState, dir: &str, events: Vec<FsEvent>) -> (bool, Vec<PathBuf>) {
+        use crate::presentation::windows::window_state::fs_event_stat;
+
+        let dir = Path::new(dir);
+        let fs = state.services.file_system.clone();
+        let stats = fs_event_stat::collect(&fs, dir, &fs_event_stat::tree_stat_targets(&events));
         let mut refreshed = Vec::new();
-        let changed = TreeController::apply_tree_fs_events_for_dir(
-            state,
-            Path::new(dir),
-            events,
-            &mut refreshed,
-        );
+        let changed =
+            TreeController::apply_tree_fs_events_for_dir(state, dir, events, &stats, &mut refreshed);
         (changed, refreshed)
+    }
+
+    /// 実 watcher（`ReadDirectoryChangesW`）を張らずに `TreeNodeWatcher` を組み立てるためのスタブ。
+    struct StubWatch;
+
+    impl crate::domain::watcher::DirectoryWatch for StubWatch {
+        fn wait_until_armed(&self, _timeout: std::time::Duration) -> bool {
+            true
+        }
+    }
+
+    /// ツリー側も差分適用の per-item stat を **UI スレッドで走らせない** (#1206)。
+    ///
+    /// 「ディレクトリか」を決める `get_item` はネットワークドライブで十数秒ブロックする。
+    /// 同期実装なら `handle_tree_fs_change` から戻った時点で子が入っているので、**モックの
+    /// 速い FS でも**背景化できているかを判別できる。
+    #[test]
+    fn tree_diff_does_not_stat_on_ui_thread() {
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+        state.ui.tree_watch.watchers.insert(
+            PathBuf::from("C:\\p"),
+            crate::presentation::windows::window_state::state::TreeNodeWatcher {
+                watcher: Box::new(StubWatch),
+                events: Arc::new(std::sync::Mutex::new(vec![FsEvent::Added("b".into())])),
+            },
+        );
+
+        TreeController::handle_tree_fs_change(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            child_names(&state, parent),
+            vec!["a"],
+            "stat は背景で走るべきで、その場では子が増えない"
+        );
+    }
+
+    /// 削除だけのバッチは stat が要らないので、背景へ出さずその場で適用する (#1206)。
+    ///
+    /// 「全部背景へ回す」実装だとここが赤くなる。ファイルシステムに触らない差分まで遅らせる
+    /// 理由は無い。
+    #[test]
+    fn tree_removal_only_batch_applies_without_background_stat() {
+        let (mut state, _fs, parent, _) =
+            parent_with_children(vec![dir_item("C:\\p\\a"), dir_item("C:\\p\\b")]);
+        state.ui.tree_watch.watchers.insert(
+            PathBuf::from("C:\\p"),
+            crate::presentation::windows::window_state::state::TreeNodeWatcher {
+                watcher: Box::new(StubWatch),
+                events: Arc::new(std::sync::Mutex::new(vec![FsEvent::Removed("a".into())])),
+            },
+        );
+
+        TreeController::handle_tree_fs_change(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(child_names(&state, parent), vec!["b"]);
     }
 
     // ---- apply_tree_fs_events_for_dir: Added -------------------------------

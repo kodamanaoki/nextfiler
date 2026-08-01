@@ -1,0 +1,278 @@
+//! 監視イベントの差分適用に要る per-item stat を背景スレッドへ出すための道具立て（#1206）。
+//!
+//! # UI スレッドで stat しないこと（実測）
+//!
+//! ディレクトリ監視（#536/#537）の [`FsEvent`] は**基底名しか運ばない**ため、一覧・ツリーへ
+//! 差分適用するには 1 件ごとに `get_item` でメタデータを取る必要がある。これが
+//! `AppMessage::FsChanged` / `TreeFsChanged` ハンドラ＝ UI スレッドで走っていた。
+//!
+//! `get_item` の実体はローカル FS では `FindFirstFileW`。実機のマップネットワークドライブ
+//! （`\\NAS\Share` を `L:` へ割り当て）の `L:\pic` に対し 1 秒間隔で 29 サンプル取ると、通常
+//! 0.1〜0.3ms のところ **12,319 / 9,546 / 20,593 / 13,451 ms** と周期的にブロックした。
+//!
+//! **同一ループ内で直後に呼んだ `std::fs::metadata` は 1.9〜2.5ms。** つまり `CreateFileW` 固有の
+//! 問題ではなく「**キャッシュに乗っていない最初のメタデータ往復が数十秒かかる**」現象で、先に
+//! 走った API がコストを丸ごと被る（#1198 で `Path::exists()` が 13〜47 秒かかったのと同じ根っこ）。
+//! 呼ぶ API を軽いものへ替えても逃げられないので、**問い合わせごと UI スレッドから外す**。
+//!
+//! # 名前だけで差分を入れない理由
+//!
+//! [`FsEvent`] の情報だけで差分を組む（stat をやめる）ことはできない。一覧はソート済みモデルへの
+//! 挿入で**サイズ/更新日時というソートキー**が要り、ツリーは「ディレクトリか」の判定が要る。
+//! そこで stat を捨てるのではなく、**バッチまとめて背景で済ませてから**、判定ロジックは
+//! 今までどおり UI スレッドで回す（[`FsEventStats`] を引くだけにする）。
+//!
+//! # 追い越させないこと
+//!
+//! 背景で待っている間にも監視イベントは溜まる。ここでドレインしてしまうと `Added(a)` の stat を
+//! 待つ間に届いた `Removed(a)` が先に適用されうる。**確認中はドレインしない**（watcher の
+//! バッファに残す）という作法で順序を保ち、結果の適用が済んでから改めて処理する。そのための
+//! 印が [`begin_stat`] の引換券で、一覧はペインごと 1 本・ツリーは 1 本だけを許す。
+
+use crate::domain::file_system::{FileItem, FileSystem};
+use crate::domain::watcher::FsEvent;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// 背景で取った stat 結果。キーは `dir.join(name)`（要求時と参照時で同じ組み立て方をする）。
+///
+/// 値が `None` なのは stat に失敗したとき（リネーム直後に消えた等）。`get` は**要求していない
+/// パス**でも `None` を返すが、呼び出し側の扱いはどちらも同じ「差分適用不能」でよい。
+#[derive(Default, Debug)]
+pub struct FsEventStats(HashMap<PathBuf, Option<FileItem>>);
+
+impl FsEventStats {
+    /// `path` の stat 結果。取れていなければ `None`（＝差分適用不能）。
+    pub fn get(&self, path: &Path) -> Option<&FileItem> {
+        self.0.get(path).and_then(|v| v.as_ref())
+    }
+}
+
+/// 一覧の差分適用（#548）で stat が要る基底名。`Added` / `Modified` / `Renamed` の新名。
+///
+/// `Removed` は名前だけで消せるので不要。`Overflow` はフル再列挙へ倒す（呼び出し側が先に弾く）。
+pub fn list_stat_targets(events: &[FsEvent]) -> Vec<String> {
+    stat_targets(events, true)
+}
+
+/// ツリーの差分適用（#549）で stat が要る基底名。`Added` / `Renamed` の新名。
+///
+/// ツリーは名前とアイコンしか表示しないため、既存エントリの `Modified`（サイズ/更新日時/属性）は
+/// 差分適用の対象外。**一覧と違い stat しない**（その分ネットワーク往復を減らす）。
+pub fn tree_stat_targets(events: &[FsEvent]) -> Vec<String> {
+    stat_targets(events, false)
+}
+
+fn stat_targets(events: &[FsEvent], include_modified: bool) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    let mut push = |name: &str| {
+        if seen.insert(name.to_string()) {
+            names.push(name.to_string());
+        }
+    };
+    for ev in events {
+        match ev {
+            FsEvent::Added(name) => push(name),
+            FsEvent::Modified(name) if include_modified => push(name),
+            FsEvent::Renamed { new_name, .. } => push(new_name),
+            FsEvent::Modified(_) | FsEvent::Removed(_) | FsEvent::Overflow => {}
+        }
+    }
+    names
+}
+
+/// `dir` 直下の `names` をまとめて stat する。**背景スレッドで呼ぶ**（テストからは同期に呼ぶ）。
+pub fn collect(fs: &Arc<dyn FileSystem>, dir: &Path, names: &[String]) -> FsEventStats {
+    let mut stats = FsEventStats::default();
+    for name in names {
+        let path = dir.join(name);
+        let item = fs.get_item(&path).ok();
+        stats.0.insert(path, item);
+    }
+    stats
+}
+
+/// 複数の親ディレクトリにまたがるバッチ（ツリー #549）をまとめて stat する。
+pub fn collect_batches(
+    fs: &Arc<dyn FileSystem>,
+    batches: &[(PathBuf, Vec<FsEvent>)],
+    targets: impl Fn(&[FsEvent]) -> Vec<String>,
+) -> FsEventStats {
+    let mut stats = FsEventStats::default();
+    for (dir, events) in batches {
+        for name in targets(events) {
+            let path = dir.join(&name);
+            let item = fs.get_item(&path).ok();
+            stats.0.insert(path, item);
+        }
+    }
+    stats
+}
+
+/// 進行中の stat の単位。一覧はペインごと、ツリーは全体で 1 本。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StatKey {
+    /// `pane_index` の一覧（#548）。
+    List(usize),
+    /// ツリー全体（#549）。watcher は複数あるが、ドレインは全 watcher 一括なので単位も 1 つ。
+    Tree,
+}
+
+/// 監視イベントの stat（#1206）の進行状態。表示に載る値は持たない。
+#[derive(Default)]
+pub struct FsEventStatState {
+    /// 確認中の単位。同じ単位へ重複してワーカーを起こさず、**その間ドレインもしない**ための印。
+    in_flight: Arc<Mutex<HashSet<StatKey>>>,
+}
+
+/// 進行中の stat 1 件を表す引換券。**`Drop` で印が下りる。**
+///
+/// 明示的な「印を下ろす」呼び出しにしないのは、スレッドを起こせなかった場合（`Builder::spawn`
+/// の失敗）にも確実に下ろすため。下ろし損ねるとその単位は二度と差分適用されなくなる。
+pub(crate) struct StatTicket {
+    key: StatKey,
+    in_flight: Arc<Mutex<HashSet<StatKey>>>,
+}
+
+impl Drop for StatTicket {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.in_flight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+/// `key` の stat が進行中か。進行中なら呼び出し側はイベントをドレインしない（順序を保つ）。
+pub(crate) fn is_in_flight(state: &FsEventStatState, key: StatKey) -> bool {
+    state
+        .in_flight
+        .lock()
+        .map(|set| set.contains(&key))
+        .unwrap_or(false)
+}
+
+/// `key` の stat を始められるなら引換券を返す。既に同じ単位が進行中なら `None`。
+///
+/// 受け取った [`StatTicket`] はワーカーのクロージャへ move すること。完了時に落ちて印が下り、
+/// スレッドを起こせなかったとき（`Builder::spawn` の失敗）もクロージャごと落ちて印が下りる。
+pub(crate) fn begin_stat(state: &FsEventStatState, key: StatKey) -> Option<StatTicket> {
+    let is_new = state
+        .in_flight
+        .lock()
+        .map(|mut set| set.insert(key))
+        .unwrap_or(false);
+    is_new.then(|| StatTicket {
+        key,
+        in_flight: Arc::clone(&state.in_flight),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::mocks::MockFileSystem;
+
+    #[test]
+    fn list_targets_cover_added_modified_and_renamed_new_name() {
+        let events = vec![
+            FsEvent::Added("a".into()),
+            FsEvent::Modified("b".into()),
+            FsEvent::Removed("c".into()),
+            FsEvent::Renamed {
+                old_name: "d".into(),
+                new_name: "e".into(),
+            },
+            FsEvent::Overflow,
+        ];
+        // 削除は名前だけで消せる。Overflow はフル再列挙。旧名は stat しない。
+        assert_eq!(list_stat_targets(&events), vec!["a", "b", "e"]);
+    }
+
+    #[test]
+    fn tree_targets_skip_modified() {
+        let events = vec![
+            FsEvent::Added("a".into()),
+            FsEvent::Modified("b".into()),
+            FsEvent::Renamed {
+                old_name: "d".into(),
+                new_name: "e".into(),
+            },
+        ];
+        // ツリーは名前とアイコンしか出さないので既存エントリの Modified は無関係。
+        assert_eq!(tree_stat_targets(&events), vec!["a", "e"]);
+    }
+
+    #[test]
+    fn targets_are_deduplicated() {
+        let events = vec![
+            FsEvent::Added("a".into()),
+            FsEvent::Modified("a".into()),
+            FsEvent::Modified("a".into()),
+        ];
+        // 同じ名前へ複数イベントが来ても往復は 1 回でよい。
+        assert_eq!(list_stat_targets(&events), vec!["a"]);
+    }
+
+    #[test]
+    fn collect_returns_item_per_requested_name() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\p\\a.txt"]));
+
+        let stats = collect(&fs, Path::new("C:\\p"), &["a.txt".to_string()]);
+
+        assert_eq!(stats.get(Path::new("C:\\p\\a.txt")).unwrap().name, "a.txt");
+        // 要求していないパスは None（差分適用不能として stat 失敗と同じ扱いでよい）。
+        assert!(stats.get(Path::new("C:\\p\\other.txt")).is_none());
+    }
+
+    #[test]
+    fn collect_maps_failed_stat_to_none() {
+        let mock = MockFileSystem::new(vec!["C:\\p\\a.txt"]);
+        // stat 失敗（リネーム直後に消えた等）。呼び出し側はフル再列挙へ倒す。
+        mock.set_should_fail(true);
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+
+        let stats = collect(&fs, Path::new("C:\\p"), &["a.txt".to_string()]);
+
+        assert!(stats.get(Path::new("C:\\p\\a.txt")).is_none());
+    }
+
+    #[test]
+    fn collect_batches_spans_multiple_parents() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let batches = vec![
+            (PathBuf::from("C:\\p"), vec![FsEvent::Added("a".into())]),
+            (PathBuf::from("C:\\q"), vec![FsEvent::Added("a".into())]),
+        ];
+
+        let stats = collect_batches(&fs, &batches, tree_stat_targets);
+
+        // 同名でも親が違えば別のキー。取り違えない。
+        assert_eq!(stats.get(Path::new("C:\\p\\a")).unwrap().path, PathBuf::from("C:\\p\\a"));
+        assert_eq!(stats.get(Path::new("C:\\q\\a")).unwrap().path, PathBuf::from("C:\\q\\a"));
+    }
+
+    #[test]
+    fn begin_stat_yields_one_ticket_per_key_until_dropped() {
+        let state = FsEventStatState::default();
+
+        // 1 本目は取れる。引換券を持ったままにする＝確認中。
+        let held = begin_stat(&state, StatKey::List(0));
+        assert!(held.is_some());
+        assert!(is_in_flight(&state, StatKey::List(0)));
+
+        // 同じ単位への 2 本目は取れない＝呼び出し側はドレインを見送る。
+        assert!(begin_stat(&state, StatKey::List(0)).is_none());
+
+        // 別ペイン・ツリーは独立に取れる。
+        assert!(begin_stat(&state, StatKey::List(1)).is_some());
+        assert!(begin_stat(&state, StatKey::Tree).is_some());
+        assert!(!is_in_flight(&state, StatKey::List(2)));
+
+        // 引換券を落とせば印が下り、同じ単位を再び確認できる。
+        drop(held);
+        assert!(!is_in_flight(&state, StatKey::List(0)));
+        assert!(begin_stat(&state, StatKey::List(0)).is_some());
+    }
+}

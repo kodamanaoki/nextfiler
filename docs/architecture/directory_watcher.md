@@ -181,7 +181,16 @@ on_change クロージャ（presentation: dir_watcher_controller.rs で生成）
 UI スレッド（main_window/app_messages.rs の handle）
   AppMessage::FsChanged { pane_index } を受信
   → DirWatcherController::handle_self_deletion(...)  # 表示フォルダー自身の消失を確認
-  → 消えていなければ DirWatcherController::apply_fs_events(state, pane_index)  # 差分適用
+  → 消えていなければ DirWatcherController::apply_fs_events(state, hwnd, pane_index)
+     # イベントをドレインし、stat が要る名前を背景スレッドへ渡すところまで
+
+背景スレッド（nf-fs-event-stat）
+  → fs_event_stat::collect() でバッチまとめて get_item
+  → post_app_message(hwnd, AppMessage::FsEventsStatted { ... })
+
+UI スレッド
+  AppMessage::FsEventsStatted を受信
+  → DirWatcherController::handle_fs_events_statted(...)  # 差分適用（判定ロジックはここ）
 ```
 
 大量の変更（一括コピー/削除など）は 150ms（`DEBOUNCE_MS`）のデバウンスで 1 回の通知にまとめる。デバウンスは
@@ -201,11 +210,11 @@ UI スレッド（main_window/app_messages.rs の handle）
 
 | FsEvent | 処理 |
 | --- | --- |
-| `Added(name)` | `fs.get_item()` で stat → `ListDiff::Insert` |
-| `Removed(name)` | `ListDiff::Remove` |
-| `Modified(name)` | `fs.get_item()` で stat → `ListDiff::Update` |
-| `Renamed { old, new }` | `ListDiff::Rename` |
-| `Overflow` | 情報欠落のためフォルダーをフル再列挙してフォールバック |
+| `Added(name)` | stat 結果から `ListDiff::Insert` |
+| `Removed(name)` | `ListDiff::Remove`（stat 不要） |
+| `Modified(name)` | stat 結果から `ListDiff::Update` |
+| `Renamed { old, new }` | 新名の stat 結果から `ListDiff::Rename` |
+| `Overflow` | 情報欠落のためフォルダーをフル再列挙してフォールバック（stat 不要） |
 
 新規に可視となったアイテムにはロール（アイコン等）解決ジョブを投入する。stat 失敗や監視先とアクティブタブの
 不一致もフル再列挙へフォールバックする。フォールバック時、フォーカス中アイテムがそのバッチでリネームされて
@@ -214,6 +223,29 @@ UI スレッド（main_window/app_messages.rs の handle）
 列挙ジョブが進行中（in-flight）の場合は、イベントを**ドレインせず監視バッファに残したまま**適用を見送る
 （#533）。ストリーミング中のモデルは未ソートで、ソート済みを前提とする差分適用が不変条件を破るため。列挙完了時
 （`handle_list_dir_complete`）に本関数が再度呼ばれ、保留分が取りこぼしなく反映される。
+
+### 4.3 per-item stat は背景スレッドで（#1206）
+
+`FsEvent` は基底名しか運ばないため、差分を組むには 1 件ごとに `get_item` が要る（一覧はソートキーになる
+サイズ/更新日時、ツリーは「ディレクトリか」）。この `get_item` はローカル FS では `FindFirstFileW` で、
+マップネットワークドライブでは実測 **12〜20 秒**ブロックする（通常 0.1〜0.3ms）。同一ループ内で直後に呼んだ
+`std::fs::metadata` は 1.9〜2.5ms なので、API 固有ではなく「キャッシュに乗っていない最初のメタデータ往復が
+数十秒かかり、先に走った API がコストを丸ごと被る」現象（#1198 の `Path::exists()` と同じ根っこ）。
+
+そこで **UI スレッドはドレインまでで、stat は背景スレッドへ出す**（`window_state/fs_event_stat.rs`）。
+判定ロジックそのものは UI スレッドのまま（結果表を引くだけ）なので、フォールバックの条件は変わらない。
+
+- **stat 中はドレインしない。** 待っている間に届いた後続イベントが先に適用されると順序が入れ替わる
+  （`Added(a)` の stat 待ちを `Removed(a)` が追い越すと、消えたはずの行が残る）。イベントは監視バッファに
+  残したままにし、結果の適用後に改めて処理する。印は一覧がペインごと 1 本・ツリーが 1 本。
+- **stat が 1 件も要らないバッチ**（削除のみ・ツリーの `Modified` のみなど）はファイルシステムに触らないので
+  その場で適用する。
+- **結果は照合してから当てる。** 一覧は「別の列挙が進行中でないか」「同じタブか」「同じフォルダーを表示し、
+  同じ監視先が張られているか」を確認し、食い違えば結果ごと捨てる。ツリーは親ノードの在否・展開/ロード済みを
+  適用時に引き直すので、動いていればバッチが自然に no-op になる。
+- **新規作成物のその場編集**（#884）は stat 待ちの間は始めない。差分適用はインライン編集を畳むため、
+  列挙完了の時点で始めても遅れて届く差分に踏み潰される。`handle_fs_events_statted` が差分適用の**後**に
+  呼び直す。
 
 ---
 

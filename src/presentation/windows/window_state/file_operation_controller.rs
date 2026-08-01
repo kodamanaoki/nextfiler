@@ -494,6 +494,7 @@ mod tests {
             search_state: SearchState::default(),
             disk_space: Default::default(),
             folder_existence: Default::default(),
+            fs_event_stat: Default::default(),
             main_window: None,
             processing_tasks_count: 0,
             progress_dialog: None,
