@@ -1276,21 +1276,29 @@ impl CrossFsCtx<'_> {
 /// 宛先側のメタデータ取得（`get_item`）は**競合が起きたときだけ**走る。クラウド FS では
 /// 1 往復ぶんの同期 HTTP になるが、直後にユーザーへ尋ねて待つ場面なので体感には出ない。
 /// 取得に失敗した FS では宛先側を空のまま渡し、ダイアログがその行を省く。
+///
+/// 宛先の**実名**も同じ 1 往復から取る（#1186）。`existing` は大小を畳んで引き当てた合成パス
+/// なので、そこから `file_name()` を導くとコピー元の表記に戻ってしまう——ローカル FS の
+/// `get_item` は `FindFirstFileW` の `cFileName`、つまりディスク上の実表記を返すので、
+/// `Report.txt` で引いても `report.txt` が出る。
 fn conflict_info(
     ctx: &CrossFsCtx,
     source: &crate::domain::file_system::FileItem,
     existing: &std::path::Path,
 ) -> ConflictInfo {
-    ConflictInfo::new(
+    let existing_item = ctx.dest_fs.get_item(existing).ok();
+    let info = ConflictInfo::new(
         &source.name,
         ConflictSide::of(source),
-        ctx.dest_fs
-            .get_item(existing)
-            .ok()
+        existing_item
             .as_ref()
             .map(ConflictSide::of)
             .unwrap_or_default(),
-    )
+    );
+    match existing_item {
+        Some(item) => info.with_dest_name(item.name),
+        None => info,
+    }
 }
 
 /// トップレベル項目 1 件（ディレクトリなら配下も含めて）をストリーミングコピーする。

@@ -421,6 +421,7 @@ confirmation-overwrite-message =
     Choose which one to keep.
 confirmation-overwrite-source = Source
 confirmation-overwrite-dest = Destination (existing)
+confirmation-overwrite-section-named = {$label}: {$name}
 confirmation-overwrite-size = Size: {$value}
 confirmation-overwrite-modified = Modified: {$value}
 confirmation-overwrite-marker-newer = newer
