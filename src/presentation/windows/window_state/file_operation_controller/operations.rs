@@ -1158,13 +1158,6 @@ impl FileOperationController {
         if items.is_empty() {
             return;
         }
-        // ルート（ドライブ／クラウドサービスのルート／セクション見出し）は転送元にできない
-        // （#1164）。`handle_transfer_paths` と同じ門番だが、本ハンドラは Eligible 以外を
-        // 黙殺する方針なのでダイアログは出さない。
-        if Self::selection_contains_root(state) {
-            LayoutController::restore_focus(state);
-            return;
-        }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         // pinned:// 一覧のローカルピンはローカル FS へ付け替える（#657）。クラウドピンは
@@ -1185,6 +1178,16 @@ impl FileOperationController {
             if Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref()) {
                 Self::handle_shortcut_drop(state, paths, names, target_dir, dest_fs);
             }
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        // ルート（ドライブ／クラウドサービスのルート／セクション見出し）は copy/move の転送元に
+        // できない（#1164）。**Link 分岐の後**に置くこと——`.lnk` はルートを指せる（`C:\` の
+        // ショートカットは Explorer でも作れる）ので、手前で弾くと `drop_effect_at` が Link を
+        // 許可しているのに何も起きない。`handle_transfer_paths` と同じ門番だが、本ハンドラは
+        // Eligible 以外を黙殺する方針なのでダイアログは出さない（可否はカーソルが提示済み）。
+        if Self::selection_contains_root(state) {
             LayoutController::restore_focus(state);
             return;
         }
@@ -1433,6 +1436,13 @@ impl FileOperationController {
         if ctrl && shift {
             return Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref())
                 .then_some(DropEffectKind::Link);
+        }
+
+        // ルートは copy/move の転送元にできない（#1164）。`handle_internal_drop` が投入直前に
+        // 弾くので、カーソルの可否も同じ条件で不可にしないと「許可カーソルの後に無反応」になる。
+        // Link（上の分岐）は対象外——`.lnk` はルートを指せる。
+        if Self::selection_contains_root(state) {
+            return None;
         }
 
         let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
@@ -3476,6 +3486,137 @@ mod tests {
                     "{entry}: {why}（拒否したなら転送先を尋ねない）"
                 );
             }
+        }
+    }
+
+    /// D&D のルート拒否は **copy/move だけ**で、ショートカット作成（Ctrl+Shift, #590）は
+    /// 従来どおり通す（#1164 レビュー [P2]）。
+    ///
+    /// `.lnk` はルートを指せる（`C:\` のショートカットは Explorer でも作れる）。Link 分岐の手前で
+    /// 弾くと `drop_effect_at` / `link_eligible` / `plan_shortcuts` が揃って「作成可能」と
+    /// 答えているのにドロップしても何も起きない。逆に copy/move はカーソル可否
+    /// （`drop_effect_at`）にも同じ条件を反映しないと、許可カーソルの後に無反応になる。
+    #[test]
+    fn drop_rejects_root_for_copy_move_but_keeps_shortcut() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+        use windows::Win32::Foundation::HWND;
+
+        // 選択 1 件だけを載せた一覧ペインを作る（ドロップ先＝ペインのカレント `C:\`）。
+        let state_with = |path: &str, name: &str| {
+            let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+            state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+            let lv = MockListView::new();
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ));
+            *lv.item_count.lock().unwrap() = 1;
+            lv.checked_indices.lock().unwrap().push(0);
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+            state
+        };
+
+        // (選択, Ctrl, Shift, 期待する効果, 説明)
+        let cases: &[(&str, bool, bool, Option<DropEffectKind>, &str)] = &[
+            (
+                "C:\\",
+                true,
+                true,
+                Some(DropEffectKind::Link),
+                "ルートでもショートカットは作れる（Link は拒否対象外）",
+            ),
+            (
+                "C:\\",
+                true,
+                false,
+                None,
+                "ルートのコピーはカーソルの時点で不可（許可の後に無反応にしない）",
+            ),
+            (
+                "https://www.dropbox.com/home",
+                true,
+                false,
+                None,
+                "クラウドのルートのコピーも不可",
+            ),
+            (
+                "C:\\dir\\sub",
+                true,
+                false,
+                Some(DropEffectKind::Copy),
+                "通常のフォルダーは従来どおりコピー可",
+            ),
+        ];
+
+        for (path, ctrl, shift, expected, why) in cases {
+            let mut state = state_with(path, "item");
+            assert_eq!(
+                FileOperationController::drop_effect_at(
+                    &mut state,
+                    HWND::default(),
+                    0,
+                    0,
+                    *ctrl,
+                    *shift
+                ),
+                *expected,
+                "{why}"
+            );
+        }
+
+        // 投入側も同じ切り分けになること。投入経路に入ったかは `current_op_label` が**消費された
+        // か**で見る——投入直前に置かれたラベルは `with_job_manager_history` が `take()` する
+        // （`operations.rs` 冒頭）。テスト状態は `job_manager: None` なので `pending_op_labels`
+        // へは載らず、ラベルの有無だけが手掛かりになる。ジョブを実行させるわけにはいかない
+        // （実 `JobManager` を挿すと `NativeShortcutResolver` が本物の `C:\` へ `.lnk` を作る）。
+        const SENTINEL: &str = "not-submitted";
+        // (選択, ドロップ効果, 投入されるか, 説明)
+        let drops: &[(&str, DropEffectKind, bool, &str)] = &[
+            (
+                "C:\\",
+                DropEffectKind::Link,
+                true,
+                "ルートのショートカット作成は投入される（Link は拒否対象外）",
+            ),
+            (
+                "C:\\",
+                DropEffectKind::Copy,
+                false,
+                "ルートのコピーは投入されない",
+            ),
+            (
+                "C:\\dir\\sub",
+                DropEffectKind::Copy,
+                true,
+                "通常のフォルダーのコピーは投入される",
+            ),
+        ];
+
+        for (path, effect, submitted, why) in drops {
+            let mut state = state_with(path, "item");
+            state.ui.current_op_label = Some(SENTINEL.to_string());
+            FileOperationController::handle_internal_drop(
+                &mut state,
+                HWND::default(),
+                PendingDrop {
+                    target: HWND::default(),
+                    x: 0,
+                    y: 0,
+                    effect: *effect,
+                },
+            );
+            assert_eq!(
+                state.ui.current_op_label.as_deref() != Some(SENTINEL),
+                *submitted,
+                "{why}"
+            );
         }
     }
 
