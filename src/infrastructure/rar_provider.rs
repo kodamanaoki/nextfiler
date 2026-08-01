@@ -1,5 +1,6 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
+use crate::infrastructure::dos_time::dos_bits_to_system_time;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::SystemTime;
@@ -12,29 +13,8 @@ fn normalize_path(name: &str) -> String {
     name.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-// unrar の file_time は DOS date/time 形式 (u32)
-fn dos_datetime_to_system_time(file_time: u32) -> Option<SystemTime> {
-    if file_time == 0 {
-        return None;
-    }
-    let second = (file_time & 0x1f) * 2;
-    let minute = (file_time >> 5) & 0x3f;
-    let hour = (file_time >> 11) & 0x1f;
-    let day = (file_time >> 16) & 0x1f;
-    let month = (file_time >> 21) & 0x0f;
-    let year = ((file_time >> 25) & 0x7f) as i32 + 1980;
-
-    use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
-    let naive_date = NaiveDate::from_ymd_opt(year, month, day)?;
-    let naive_time = chrono::NaiveTime::from_hms_opt(hour, minute, second)?;
-    let naive_dt = NaiveDateTime::new(naive_date, naive_time);
-    match Utc.from_local_datetime(&naive_dt) {
-        chrono::LocalResult::Single(dt) => Some(dt.into()),
-        chrono::LocalResult::Ambiguous(dt, _) => Some(dt.into()),
-        chrono::LocalResult::None => None,
-    }
-}
-
+// unrar の file_time は DOS date/time 形式 (u32)。タイムゾーン情報を持たない現地時刻なので
+// dos_time 側で現地時刻として解釈する（#1154）。
 impl ArchiveProvider for RarArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["rar"]
@@ -58,7 +38,7 @@ impl ArchiveProvider for RarArchiveProvider {
                 is_dir: header.is_directory(),
                 size: header.unpacked_size,
                 compressed_size: 0,
-                last_modified: dos_datetime_to_system_time(header.file_time),
+                last_modified: dos_bits_to_system_time(header.file_time),
             });
         }
         Ok(entries)
@@ -94,7 +74,7 @@ impl ArchiveProvider for RarArchiveProvider {
                 path,
                 header.is_directory(),
                 header.unpacked_size,
-                dos_datetime_to_system_time(header.file_time),
+                dos_bits_to_system_time(header.file_time),
             ));
         }
 
@@ -288,6 +268,28 @@ mod tests {
                 .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1)
                 .is_err(),
             "上限を超えるエントリは展開せずエラーにすべき"
+        );
+    }
+
+    /// RAR の MS-DOS 日時は現地時刻として解釈する（#1154）。
+    ///
+    /// `tests/fixtures/test.rar` の生の DOS 値は 1985-01-01 09:00:00。CI は単一タイムゾーンで
+    /// しか回らないため「UTC で何時か」ではなく、表示側と同じ `DateTime<Local>` へ戻したときに
+    /// **格納値と同じ壁時計**になることを検証する。
+    #[test]
+    fn list_entries_reads_dos_timestamp_as_local_wall_clock() {
+        let entry = RarArchiveProvider
+            .list_entries(&fixture_path("test.rar"))
+            .expect("list_entries")
+            .into_iter()
+            .find(|e| e.name == "hello.txt")
+            .expect("エントリが見つからない");
+
+        let local: chrono::DateTime<chrono::Local> =
+            entry.last_modified.expect("更新日時が無い").into();
+        assert_eq!(
+            local.format("%Y-%m-%d %H:%M:%S").to_string(),
+            "1985-01-01 09:00:00"
         );
     }
 

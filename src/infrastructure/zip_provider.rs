@@ -427,6 +427,56 @@ mod tests {
         assert_eq!(bytes, b"Hello World");
     }
 
+    /// ZIP の MS-DOS 日時は現地時刻として解釈する（#1154）。
+    ///
+    /// CI は単一タイムゾーンでしか回らないため「UTC で何時か」ではなく、表示側と同じ
+    /// `DateTime<Local>` へ戻したときに**入力と同じ壁時計**になることを検証する。
+    #[test]
+    fn list_reads_dos_timestamp_as_local_wall_clock() {
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("stamped.zip");
+        let file = File::create(&zip_path).unwrap();
+
+        let mut zip = zip::ZipWriter::new(file);
+        let options = FileOptions::<()>::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .last_modified_time(zip::DateTime::from_date_and_time(2026, 7, 30, 18, 45, 0).unwrap());
+        zip.start_file("folder/stamped.txt", options).unwrap();
+        zip.write_all(b"stamped").unwrap();
+        zip.finish().unwrap();
+
+        let provider = ZipArchiveProvider::default();
+
+        let listed = provider
+            .list_entries(&zip_path)
+            .expect("list_entries")
+            .into_iter()
+            .find(|e| e.name == "folder/stamped.txt")
+            .expect("エントリが見つからない");
+        assert_eq!(
+            local_wall_clock(listed.last_modified),
+            "2026-07-30 18:45:00"
+        );
+
+        // list_directory は別経路で last_modified を組み立てるので、そちらも確認する
+        let in_dir = provider
+            .list_directory(&zip_path, Path::new("folder"))
+            .expect("list_directory")
+            .into_iter()
+            .find(|e| e.name == "stamped.txt")
+            .expect("エントリが見つからない");
+        assert_eq!(local_wall_clock(in_dir.last_modified), "2026-07-30 18:45:00");
+    }
+
+    /// `SystemTime` を表示側と同じ現地時刻の壁時計文字列へ戻す。
+    fn local_wall_clock(t: Option<std::time::SystemTime>) -> String {
+        let dt: chrono::DateTime<chrono::Local> = t.expect("更新日時が無い").into();
+        dt.format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+
     #[test]
     fn test_zip_provider_implicit_directories() {
         use std::fs;

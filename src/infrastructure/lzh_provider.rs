@@ -1,5 +1,6 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
+use crate::infrastructure::dos_time;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::SystemTime;
@@ -159,8 +160,17 @@ fn normalize_path(path: &str) -> String {
 }
 
 /// `TimestampResult` を `Option<SystemTime>` に変換する。
+///
+/// level 0/1 の MS-DOS 時刻は `Naive`（タイムゾーン情報を持たない現地時刻）として返るため、
+/// 現地時刻として解釈する。level 2/3 の Unix 時刻や拡張ヘッダーの Windows FILETIME は
+/// `Utc` として返るのでそのまま使う。`to_utc()` は両者を潰して `Naive` も UTC 扱いにして
+/// しまうので使わない（#1154）。
 fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
-    ts.to_utc().map(SystemTime::from)
+    match ts {
+        delharc::TimestampResult::Naive(naive) => dos_time::dos_local_to_system_time(naive),
+        delharc::TimestampResult::Utc(dt) => Some(SystemTime::from(dt)),
+        delharc::TimestampResult::None => None,
+    }
 }
 
 /// LZH アーカイブの全エントリを列挙して返す。
@@ -368,6 +378,50 @@ mod tests {
                 .read_entry_bounded(&archive_path, Path::new(&entry.path), 1 << 20)
                 .expect("read_entry_bounded"),
             whole
+        );
+    }
+
+    /// LZH level 0/1 の MS-DOS 日時は現地時刻として解釈する（#1154）。
+    ///
+    /// `tests/fixtures/test.lzh` は MS-DOS 時刻フィールドが `00 00 00 00` で
+    /// `parse_last_modified()` が `None` を返すため、そのままでは日時の回帰を検出できない。
+    /// ここでは先頭エントリの日時フィールドだけを書き換え、level 0 ヘッダーのチェックサムを
+    /// 再計算した一時ファイルを作って検証する。
+    ///
+    /// CI は単一タイムゾーンでしか回らないため「UTC で何時か」ではなく、表示側と同じ
+    /// `DateTime<Local>` へ戻したときに**入力と同じ壁時計**になることを検証する。
+    #[test]
+    fn list_entries_reads_dos_timestamp_as_local_wall_clock() {
+        // MS-DOS 形式の 2026-07-30 18:45:00（秒フィールドは 2 秒単位なので 0）
+        const DOS_TIME: u16 = (18 << 11) | (45 << 5);
+        const DOS_DATE: u16 = ((2026 - 1980) << 9) | (7 << 5) | 30;
+
+        // level 0 ヘッダー: [0]=ヘッダーサイズ [1]=チェックサム [15..17]=時刻 [17..19]=日付。
+        // チェックサムは [2, 2+ヘッダーサイズ) のバイト和の下位 8 bit。
+        let mut raw = std::fs::read(fixture_path()).expect("fixture");
+        raw[15..17].copy_from_slice(&DOS_TIME.to_le_bytes());
+        raw[17..19].copy_from_slice(&DOS_DATE.to_le_bytes());
+        let header_size = raw[0] as usize;
+        raw[1] = raw[2..2 + header_size]
+            .iter()
+            .fold(0u8, |acc, b| acc.wrapping_add(*b));
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("stamped.lzh");
+        std::fs::write(&archive_path, &raw).unwrap();
+
+        let entry = LzhArchiveProvider
+            .list_entries(&archive_path)
+            .expect("list_entries")
+            .into_iter()
+            .find(|e| e.name == "hello.txt")
+            .expect("エントリが見つからない");
+
+        let local: chrono::DateTime<chrono::Local> =
+            entry.last_modified.expect("更新日時が無い").into();
+        assert_eq!(
+            local.format("%Y-%m-%d %H:%M:%S").to_string(),
+            "2026-07-30 18:45:00"
         );
     }
 

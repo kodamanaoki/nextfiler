@@ -382,6 +382,25 @@ cargo clippy --all-targets -- -D warnings
 | 暗黙的ディレクトリ | ファイルパスから親ディレクトリを推定し、`is_dir: true` のエントリとして返す |
 | 重複排除 | `HashSet<String>` で同じ名前のエントリが重複しないようにする |
 
+## 更新日時のルール
+
+`ArchiveEntry::last_modified` は `SystemTime`（UTC 基準の一時点）である。格納形式が持つ日時の
+基準に応じて変換方法を選ぶ:
+
+| 元データ | 例 | 変換 |
+|------|------|------|
+| **MS-DOS 形式**（タイムゾーン情報を持たない現地時刻） | ZIP / RAR / CAB / LZH(level 0/1) | `infrastructure::dos_time` のヘルパーを使い、**現地時刻として**解釈する |
+| UTC 基準 | 7z(Windows FILETIME) / tar・gz(Unix エポック秒) / LZH(level 2/3) | そのまま `SystemTime` へ |
+| オフセット付き | ISO 9660（GMT オフセットフィールド） | オフセットを適用してから `SystemTime` へ |
+| 日時を持たない | xz / zst / lz4 / bz2 | `std::fs::metadata` から取得 |
+
+MS-DOS 形式を UTC とみなすと、表示側 (`item_model`) が `DateTime<Local>` へ再変換する分だけ
+タイムゾーンオフセットぶん進んで見える（#1154）。DST の折り返し規約も `dos_time` に集約して
+あるので、新しいプロバイダーで同じ変換を書き起こさないこと。
+
+回帰テストは CI が単一タイムゾーンでしか回らないことを踏まえ、「UTC で何時か」ではなく
+**「入力の壁時計 == `DateTime<Local>` に戻した壁時計」**で検証する。
+
 ## テスト戦略
 
 - **ユニットテスト**: 各プロバイダーファイル内の `#[cfg(test)]` ブロック。`tempfile::tempdir()` に生成したアーカイブ、または `tests/fixtures/` の実ファイルを使用する（上記「テストフィクスチャの用意」を参照）。

@@ -1,10 +1,11 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
+use crate::infrastructure::dos_time;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 #[derive(Default)]
 pub struct CabArchiveProvider;
@@ -13,13 +14,19 @@ fn normalize_cab_path(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
+/// CFFILE の date/time フィールドは MS-DOS 形式で、タイムゾーン情報を持たない現地時刻。
+/// `cab` クレートの `datetime_from_bits` はビット列を `PrimitiveDateTime` に組み直すだけなので、
+/// ここで現地時刻として解釈する（#1154）。
 fn cab_datetime_to_system_time(dt: Option<time::PrimitiveDateTime>) -> Option<SystemTime> {
     let primitive = dt?;
-    let unix_secs = primitive.assume_utc().unix_timestamp();
-    if unix_secs < 0 {
-        return None;
-    }
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(unix_secs as u64))
+    dos_time::dos_ymd_hms_to_system_time(
+        primitive.year(),
+        primitive.month() as u32,
+        u32::from(primitive.day()),
+        u32::from(primitive.hour()),
+        u32::from(primitive.minute()),
+        u32::from(primitive.second()),
+    )
 }
 
 /// CAB バイナリから生のファイル名バイト列と UTF フラグを直接読み取る。
@@ -388,6 +395,45 @@ mod tests {
                 .read_entry_bounded(&cab_path, Path::new("big.bin"), 1 << 20)
                 .expect("read_entry_bounded"),
             content
+        );
+    }
+
+    /// CAB の MS-DOS 日時は現地時刻として解釈する（#1154）。
+    ///
+    /// CI は単一タイムゾーンでしか回らないため「UTC で何時か」ではなく、表示側と同じ
+    /// `DateTime<Local>` へ戻したときに**入力と同じ壁時計**になることを検証する。
+    #[test]
+    fn list_entries_reads_dos_timestamp_as_local_wall_clock() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cab_path = dir.path().join("stamped.cab");
+
+        let mut builder = cab::CabinetBuilder::new();
+        builder
+            .add_folder(cab::CompressionType::None)
+            .add_file("stamped.txt")
+            .set_datetime(time::macros::datetime!(2026-07-30 18:45:00));
+        let mut writer = builder
+            .build(File::create(&cab_path).unwrap())
+            .expect("build cabinet");
+        while let Some(mut file_writer) = writer.next_file().expect("next_file") {
+            file_writer.write_all(b"stamped").unwrap();
+        }
+        writer.finish().expect("finish cabinet");
+
+        let entry = CabArchiveProvider
+            .list_entries(&cab_path)
+            .expect("list_entries")
+            .into_iter()
+            .find(|e| e.name == "stamped.txt")
+            .expect("エントリが見つからない");
+
+        let local: chrono::DateTime<chrono::Local> =
+            entry.last_modified.expect("更新日時が無い").into();
+        assert_eq!(
+            local.format("%Y-%m-%d %H:%M:%S").to_string(),
+            "2026-07-30 18:45:00"
         );
     }
 

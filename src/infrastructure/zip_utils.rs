@@ -1,3 +1,4 @@
+use crate::infrastructure::dos_time;
 use std::time::SystemTime;
 
 /// ZIPのエントリ名からMacOS固有のメタデータ（__MACOSX/等）かどうかを判定する
@@ -61,20 +62,18 @@ fn decode_with_code_page(bytes: &[u8], code_page: u32) -> String {
 }
 
 /// zip::DateTime を SystemTime に変換する
+///
+/// ZIP のローカルヘッダー/セントラルディレクトリが持つ日時は MS-DOS 形式で、
+/// タイムゾーン情報を持たない現地時刻なので現地時刻として解釈する（#1154）。
 pub fn zip_datetime_to_system_time(dt: zip::DateTime) -> Option<SystemTime> {
-    use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
-
-    let naive_date = NaiveDate::from_ymd_opt(dt.year() as i32, dt.month() as u32, dt.day() as u32)?;
-    let naive_time =
-        chrono::NaiveTime::from_hms_opt(dt.hour() as u32, dt.minute() as u32, dt.second() as u32)?;
-    let naive_dt = NaiveDateTime::new(naive_date, naive_time);
-
-    // ZIPはタイムゾーン情報を持たないため、一貫性のためにUTCとみなす
-    match Utc.from_local_datetime(&naive_dt) {
-        chrono::LocalResult::Single(dt) => Some(dt.into()),
-        chrono::LocalResult::Ambiguous(dt, _) => Some(dt.into()),
-        chrono::LocalResult::None => None,
-    }
+    dos_time::dos_ymd_hms_to_system_time(
+        dt.year() as i32,
+        dt.month() as u32,
+        dt.day() as u32,
+        dt.hour() as u32,
+        dt.minute() as u32,
+        dt.second() as u32,
+    )
 }
 
 #[cfg(test)]
@@ -83,13 +82,17 @@ mod tests {
     use chrono::{Datelike, Timelike};
     use zip::DateTime;
 
+    /// ZIP の MS-DOS 日時は現地時刻として解釈される（#1154）。
+    ///
+    /// CI は単一タイムゾーンでしか回らないため「UTC で何時か」ではなく
+    /// 「入力の壁時計 == 表示側と同じ `DateTime<Local>` の壁時計」で検証する。
     #[test]
     fn test_zip_datetime_conversion() {
         // 2024-01-01 12:00:00
         let dt = DateTime::from_date_and_time(2024, 1, 1, 12, 0, 0).unwrap();
         let system_time = zip_datetime_to_system_time(dt).expect("Conversion failed");
 
-        let datetime: chrono::DateTime<chrono::Utc> = system_time.into();
+        let datetime: chrono::DateTime<chrono::Local> = system_time.into();
         assert_eq!(datetime.year(), 2024);
         assert_eq!(datetime.month(), 1);
         assert_eq!(datetime.day(), 1);
