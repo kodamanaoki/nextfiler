@@ -101,12 +101,15 @@ impl DirectoryWatch for DirectoryWatcher {
     /// 監視が立ち上がらなかった場合はタイムアウトを待たずに `false` を返す。
     fn wait_until_armed(&self, timeout: Duration) -> bool {
         let (lock, cv) = &*self.armed;
-        let deadline = Instant::now() + timeout;
+        // 締切は Instant の加算（オーバーフローで panic する）ではなく経過時間で持つ。
+        let start = Instant::now();
         let Ok(mut state) = lock.lock() else {
             return false;
         };
         while state.is_none() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                return false;
+            };
             if remaining.is_zero() {
                 return false;
             }
