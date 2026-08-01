@@ -3323,3 +3323,224 @@ fn test_webdav_fs_boundary_differs_from_to_path_buf() {
     assert_eq!(ftp.fs_boundary_path(), PathBuf::from("/pub"));
     assert_ne!(ftp.fs_boundary_path(), ftp.to_path_buf());
 }
+
+// ─── ルート判定（#1164）─────────────────────────────────────────────────────
+
+/// ルートは「それ自体が入れ物」で、コピー/移動の転送元にできない（#1164）。
+/// ローカルのドライブ/UNC 共有ルートだけでなく、**クラウドサービスのルート**と
+/// **セクション/クラウドの疑似ルート**も対象になる。
+#[test]
+fn root_locations_cover_every_scheme() {
+    let roots: Vec<(VirtualPath, &str)> = vec![
+        // ローカル（従来のガードが唯一捕まえていた形）。
+        (
+            VirtualPath::Physical(PathBuf::from("C:\\")),
+            "ドライブルート",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from("\\\\server\\share")),
+            "UNC 共有ルート",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from("\\\\wsl.localhost\\Ubuntu")),
+            "WSL ディストロの共有ルート",
+        ),
+        // セクション見出し（#656）。
+        (
+            VirtualPath::Physical(PathBuf::from("drives://")),
+            "ドライブセクション",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from("cloud://")),
+            "クラウドドライブセクション",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from("pinned://")),
+            "ピン留めセクション",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from("wsl://")),
+            "WSL セクション",
+        ),
+        // クラウドの疑似ルート。
+        (
+            VirtualPath::Physical(PathBuf::from("sharepoint-root://")),
+            "SharePoint トップ",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from(
+                "sharepoint-site://contoso.sharepoint.com/sites/team",
+            )),
+            "SharePoint サイトノード",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from("onedrive-root://")),
+            "OneDrive トップ",
+        ),
+        // クラウドサービスのルート（本 Issue の実害元）。
+        (
+            VirtualPath::from_string("https://www.dropbox.com/home"),
+            "Dropbox ルート（実測で copy_v2 が HTTP 400 になった形）",
+        ),
+        (
+            VirtualPath::from_string("gdrive://root"),
+            "Google Drive ルート",
+        ),
+        (VirtualPath::from_string("box://0"), "Box ルート"),
+        (
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents".to_string(),
+            },
+            "SharePoint ライブラリルート",
+        ),
+        (
+            VirtualPath::OneDrive {
+                url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
+                    .to_string(),
+            },
+            "OneDrive Business ドライブルート",
+        ),
+        (
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents".to_string(),
+            },
+            "OneDrive Consumer ドライブルート",
+        ),
+        // 接続型 FS のサーバールート。
+        (sample_sftp("/"), "SFTP のサーバールート"),
+        (sample_ftp("/", false), "FTP のサーバールート"),
+        (sample_webdav("/", true), "WebDAV のサーバールート"),
+    ];
+
+    for (vp, why) in roots {
+        assert!(vp.is_root_location(), "{why}: {vp:?}");
+    }
+}
+
+/// ルートの配下（＝親の中の 1 項目）は転送できる。ここを取りこぼすと**通常のコピーが
+/// 全滅する**ので、ルート判定より事故が大きい。
+#[test]
+fn non_root_locations_are_transferable() {
+    let non_roots: Vec<(VirtualPath, &str)> = vec![
+        (
+            VirtualPath::Physical(PathBuf::from("C:\\Users\\me")),
+            "ドライブ配下のフォルダー",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from("\\\\server\\share\\dir")),
+            "UNC 共有配下のフォルダー",
+        ),
+        (
+            VirtualPath::from_string("https://www.dropbox.com/home/Work"),
+            "Dropbox のフォルダー",
+        ),
+        (
+            VirtualPath::from_string("gdrive://root/abc123"),
+            "Google Drive のフォルダー（親チェーンあり）",
+        ),
+        (
+            VirtualPath::from_string("box://0/12345"),
+            "Box のフォルダー（親チェーンあり）",
+        ),
+        (
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/Reports"
+                    .to_string(),
+            },
+            "SharePoint のフォルダー",
+        ),
+        (
+            VirtualPath::OneDrive {
+                url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
+                    .to_string(),
+            },
+            "OneDrive のフォルダー",
+        ),
+        (sample_sftp("/home/alice"), "SFTP のフォルダー"),
+        (sample_ftp("/pub", false), "FTP のフォルダー"),
+        (sample_webdav("/dav/docs", true), "WebDAV のフォルダー"),
+        (
+            VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
+                internal_path: PathBuf::new(),
+            },
+            "アーカイブのルートは圧縮ファイルそのもの＝親フォルダーの中の 1 項目",
+        ),
+        (
+            VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()),
+            "シェル名前空間",
+        ),
+    ];
+
+    for (vp, why) in non_roots {
+        assert!(!vp.is_root_location(), "{why}: {vp:?}");
+    }
+}
+
+/// ID ベース（Google Drive / Box）は**ルート ID との一致**で判定しなければならない（#1164）。
+///
+/// 一覧の項目パスは `gdrive://{id}` / `box://{id}` の単段で、`from_string` で復元しても
+/// 親チェーンを持たない。`segments.len() <= 1` でルートと見なすと**あらゆる GD / Box 項目**が
+/// 転送不可になる（`parent()` の実装がこの段数判定なので、そのまま流用すると踏む）。
+#[test]
+fn id_based_single_segment_is_root_only_for_root_id() {
+    for (url, expected, why) in [
+        ("gdrive://root", true, "GD のルート ID"),
+        (
+            "gdrive://abc123",
+            false,
+            "GD の一覧項目（単段だが子。段数判定だと誤ってルート扱いになる）",
+        ),
+        ("box://0", true, "Box のルート ID"),
+        (
+            "box://12345",
+            false,
+            "Box の一覧項目（単段だが子。段数判定だと誤ってルート扱いになる）",
+        ),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.is_root_location(), expected, "{why}: {url}");
+        // 段数判定では区別できないことを固定する（誤用への警告）。
+        assert!(
+            vp.parent().is_some(),
+            "{url}: ID ベースのルートの親はセクション見出しなので parent() では判定できない"
+        );
+    }
+}
+
+/// `parent().is_none()` はルート判定の代用にならない（#1164）。GD / Box / Dropbox の
+/// ルートと `sharepoint-site://` は**ツリー階層に合わせて**上位ノードを親に返すため、
+/// 「親がない＝ルート」では取りこぼす。
+#[test]
+fn parent_is_none_is_not_a_root_test() {
+    for (vp, why) in [
+        (
+            VirtualPath::from_string("https://www.dropbox.com/home"),
+            "Dropbox ルートの親は cloud://",
+        ),
+        (
+            VirtualPath::from_string("gdrive://root"),
+            "GD ルートの親は cloud://",
+        ),
+        (
+            VirtualPath::from_string("box://0"),
+            "Box ルートの親は cloud://",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from("C:\\")),
+            "ドライブルートの親は drives://",
+        ),
+        (
+            VirtualPath::Physical(PathBuf::from(
+                "sharepoint-site://contoso.sharepoint.com/sites/team",
+            )),
+            "SharePoint サイトノードの親は sharepoint-root://",
+        ),
+    ] {
+        assert!(vp.is_root_location(), "{why}");
+        assert!(
+            vp.parent().is_some(),
+            "{why}（親を持つのに転送不可であることが本判定の存在理由）"
+        );
+    }
+}

@@ -968,6 +968,42 @@ impl FileOperationController {
         Some(state.ui.pane_manager.panes[active_index].get_current_fs())
     }
 
+    /// 転送元候補を `VirtualPath` として解決する（ルート判定専用, #1164）。
+    ///
+    /// [`get_selected_items`](Self::get_selected_items) が返す `PathBuf` ではルートを判定できない。
+    /// ツリーの `to_path_buf()` は GD / Box で**末尾 ID しか返さず**（`root` / `0`）、
+    /// URL 系クラウドの `https://…` は Windows では `is_absolute()` が偽なので、
+    /// 「親のない絶対パス」というローカル前提のガードを素通りする（本 Issue の実害）。
+    ///
+    /// ツリーは `item_map` のフル `VirtualPath` をそのまま使う。一覧は項目パス（FS が返した
+    /// 正規形）を `from_string` で復元する——疑似ルート一覧（`cloud://` / `sharepoint-site://`
+    /// 等）の項目はルートそのものだが、`from_string` は親チェーンを持たないので
+    /// [`VirtualPath::is_root_location`] 側が ID ベースをルート ID 一致で判定している。
+    fn selected_source_vpaths(
+        state: &WindowState,
+    ) -> Vec<crate::domain::virtual_path::VirtualPath> {
+        use crate::domain::virtual_path::VirtualPath;
+        match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => TreeController::get_tree_selected_vpath(state)
+                .into_iter()
+                .collect(),
+            FocusedPane::ListView => state.ui.pane_manager.panes
+                [state.ui.pane_manager.active_pane_index]
+                .get_selected_paths()
+                .iter()
+                .map(|p| VirtualPath::from_string(&p.to_string_lossy()))
+                .collect(),
+        }
+    }
+
+    /// 転送元にルート（ドライブ／クラウドサービスのルート／セクション見出し）が混ざっているか
+    /// （#1164）。真なら投入せずに拒否する。
+    fn selection_contains_root(state: &WindowState) -> bool {
+        Self::selected_source_vpaths(state)
+            .iter()
+            .any(|vp| vp.is_root_location())
+    }
+
     pub fn handle_transfer_paths(state: &mut WindowState, window: HWND, is_move: bool) {
         // 進捗ダイアログに実名を出すため、パスだけでなく表示名も取得する（#467）。
         let items = Self::get_selected_items(state);
@@ -979,17 +1015,16 @@ impl FileOperationController {
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
 
         let active_index = state.ui.pane_manager.active_pane_index;
-        // ドライブルート（C:\ 等）自体はコピー/移動できない（Explorer 準拠, #656）。
-        // 「ドライブ」セクション（drives://）の項目はドライブそのものなので、転送要求を
-        // 事前に拒否する（親のない絶対パス = ドライブ/UNC 共有ルート）。
-        if paths
-            .iter()
-            .any(|p| p.is_absolute() && p.parent().is_none())
-        {
+        // ルート自体はコピー/移動できない（Explorer 準拠, #656 / #1164）。ドライブ（`C:\`）に
+        // 加え、クラウドサービスのルート（ツリーの「Dropbox」ノード等）とセクション見出しも
+        // 対象。ここで止めないと FS へ「親のないパス」がそのまま渡り、生の API エラーになる
+        // （Dropbox なら `from_path:""` で copy_v2 が HTTP 400）。判断の置き場所は #1102
+        // （Graph のドライブルートを入口で弾く）に揃えている。
+        if Self::selection_contains_root(state) {
             state.services.dialog_service.show_error_message(
                 Some(window),
                 &crate::fl!("error-title-default"),
-                &crate::fl!("error-drive-not-transferable"),
+                &crate::fl!("error-root-not-transferable"),
             );
             LayoutController::restore_focus(state);
             return;
@@ -1124,6 +1159,13 @@ impl FileOperationController {
         // ソースは「いまフォーカス中の選択」（メニュー copy/move と同じ get_selected_items）。
         let items = Self::get_selected_items(state);
         if items.is_empty() {
+            return;
+        }
+        // ルート（ドライブ／クラウドサービスのルート／セクション見出し）は転送元にできない
+        // （#1164）。`handle_transfer_paths` と同じ門番だが、本ハンドラは Eligible 以外を
+        // 黙殺する方針なのでダイアログは出さない。
+        if Self::selection_contains_root(state) {
+            LayoutController::restore_focus(state);
             return;
         }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
@@ -3319,6 +3361,122 @@ mod tests {
                     // 対象ノードは `R` ならダイアログが開く。`F2` はその場編集で完結する。
                     *starts_inline && *entry_name == "R",
                     "{entry_name}: {why}（リネームダイアログの呼び出し）"
+                );
+            }
+        }
+    }
+
+    /// ルート（ドライブ／クラウドサービスのルート／セクション見出し）は転送元にできず、
+    /// **投入前に**可読なメッセージで拒否する（#1164）。
+    ///
+    /// ツリーと一覧の双方を通す。ツリーの選択は `item_map` のフル `VirtualPath`、一覧の選択は
+    /// FS が返した項目パスで、GD / Box では**同じ場所でも別の文字列**になる（ツリーの
+    /// `to_path_buf()` は末尾 ID だけ、一覧は `gdrive://{id}`）。片方だけ通しても穴が残る。
+    #[test]
+    fn transfer_rejects_root_sources_from_tree_and_list() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::mocks::{MockFileSystem, MockListView, MockTreeView};
+        use std::sync::Arc;
+        use windows::Win32::Foundation::HWND;
+
+        // (選択した場所, 拒否されるか, 説明)
+        let cases: &[(&str, bool, &str)] = &[
+            (
+                "https://www.dropbox.com/home",
+                true,
+                "Dropbox のルート（実測で copy_v2 が HTTP 400 になった形）",
+            ),
+            ("gdrive://root", true, "Google Drive のルート"),
+            ("box://0", true, "Box のルート"),
+            (
+                "https://contoso.sharepoint.com/sites/team/Shared%20Documents",
+                true,
+                "SharePoint のライブラリルート",
+            ),
+            ("cloud://", true, "「クラウドドライブ」セクション見出し"),
+            (
+                "C:\\",
+                true,
+                "ドライブルート（従来のガードの担当範囲＝回帰防止）",
+            ),
+            (
+                "https://www.dropbox.com/home/Work",
+                false,
+                "Dropbox のフォルダーは転送できる",
+            ),
+            (
+                "gdrive://root/abc123",
+                false,
+                "Google Drive のフォルダー（ツリーの親チェーンあり）は転送できる",
+            ),
+            (
+                "gdrive://abc123",
+                false,
+                "Google Drive の一覧項目（単段）は転送できる——ここを塞ぐと通常のコピーが全滅する",
+            ),
+            ("C:\\dir\\sub", false, "通常のフォルダーは転送できる"),
+        ];
+
+        for (path, rejected, why) in cases {
+            for from_tree in [true, false] {
+                let (mut state, dialog_service) =
+                    create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+                if from_tree {
+                    state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+                    let tv = MockTreeView::new(vec![FileItem::new(
+                        "node".to_string(),
+                        PathBuf::from(*path),
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
+                    )]);
+                    TreeViewOperation::select_node(&tv, 0);
+                    state.ui.tree_view_state.view = Some(Box::new(tv));
+                    state
+                        .ui
+                        .tree_view_state
+                        .item_map
+                        .insert(0, VirtualPath::from_string(path));
+                } else {
+                    state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+                    let lv = MockListView::new();
+                    lv.model_items.lock().unwrap().push(FileItem::new(
+                        "node".to_string(),
+                        PathBuf::from(*path),
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
+                    ));
+                    *lv.item_count.lock().unwrap() = 1;
+                    lv.checked_indices.lock().unwrap().push(0);
+                    state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+                }
+                // 1 ペインなのでガードを抜けると転送先の入力ダイアログが開く（＝投入へ進んだ印）。
+                dialog_service.push_input_result(None);
+
+                let entry = if from_tree { "ツリー" } else { "一覧" };
+                assert_eq!(
+                    FileOperationController::selection_contains_root(&state),
+                    *rejected,
+                    "{entry}: {why}（D&D 側もこの判定を共有する）"
+                );
+
+                FileOperationController::handle_transfer_paths(&mut state, HWND::default(), false);
+
+                assert_eq!(
+                    dialog_service.error_calls.lock().unwrap().len(),
+                    usize::from(*rejected),
+                    "{entry}: {why}（拒否は無反応にせず通知する）"
+                );
+                assert_eq!(
+                    dialog_service.input_calls.lock().unwrap().is_empty(),
+                    *rejected,
+                    "{entry}: {why}（拒否したなら転送先を尋ねない）"
                 );
             }
         }
