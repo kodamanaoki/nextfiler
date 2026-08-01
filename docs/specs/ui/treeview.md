@@ -106,7 +106,7 @@
 
 ドラッグ中のビュー端でのオートスクロールとフォルダーの自動展開は #590 でビュー側に閉じています。
 
-`get_handle()` / `set_focus()` / `invalidate()` / `resize()` / `set_visible()` も提供します。
+`get_handle()` / `set_focus()` / `invalidate()` / `set_visible()` も提供します。位置・サイズは `windows/main_window_layout.rs` が `get_handle()` を `DeferWindowPos` へ渡して与えます（#1194 でビュー側の `resize()` は廃止）。
 
 ---
 

@@ -98,8 +98,7 @@ sb.set_part_owner_draw(1);
 | メソッド | 定義 | 説明 |
 | --- | --- | --- |
 | `new(parent, id)` | 固有 | コントロールを生成する。`id` はコントロール ID（`id::STATUS_BAR`）で `HMENU` として渡す |
-| `get_handle()` | 固有 / trait | `HWND` を返す |
-| `resize(width, height, y)` | 固有 / trait | サイズと Y 座標を設定する |
+| `get_handle()` | 固有 / trait | `HWND` を返す。位置・サイズは `windows/main_window_layout.rs` がこのハンドルを `DeferWindowPos` へ渡して与える（#1194 でコントロール側の `resize()` は廃止） |
 | `set_parts(widths)` | 固有 / trait | 区画幅の配列を設定する |
 | `set_part_text(part, text)` | 固有 / trait | 指定区画のテキストを設定する |
 | `set_text(text)` | 固有 / trait | 区画 0 のテキストを設定する |

@@ -3,8 +3,7 @@ use windows::Win32::UI::Controls::{
     CCS_NORESIZE, SB_GETRECT, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_STYLE, WS_CHILD,
-    WS_VISIBLE,
+    CreateWindowExW, HMENU, SendMessageW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE,
 };
 
 pub struct StatusBar {
@@ -35,12 +34,6 @@ impl StatusBar {
         };
 
         Ok(Self { handle })
-    }
-
-    pub fn resize(&self, width: i32, height: i32, y: i32) {
-        unsafe {
-            let _ = SetWindowPos(self.handle, None, 0, y, width, height, SWP_NOZORDER);
-        }
     }
 
     pub fn set_parts(&self, widths: &[i32]) {
@@ -114,10 +107,6 @@ impl super::specs::StatusBarOperation for StatusBar {
 
     fn set_text(&self, text: &str) {
         self.set_text(text);
-    }
-
-    fn resize(&self, width: i32, height: i32, y: i32) {
-        self.resize(width, height, y);
     }
 
     fn apply_font(&self, font: windows::Win32::Graphics::Gdi::HFONT) {

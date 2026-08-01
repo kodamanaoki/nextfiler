@@ -12,10 +12,9 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_VISIBLE,
+    GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SetWindowLongPtrW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -240,21 +239,6 @@ impl TabControlOperation for TabControl {
     }
 
     fn invalidate(&self) {
-        self.invalidate();
-    }
-
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
-        unsafe {
-            let _ = SetWindowPos(
-                self.handle,
-                Some(HWND(std::ptr::null_mut())),
-                x,
-                y,
-                width,
-                height,
-                SWP_NOZORDER,
-            );
-        }
         self.invalidate();
     }
 

@@ -232,10 +232,9 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `recompute_layout` + 再描�
 
 | メソッド | 説明 |
 | --- | --- |
-| `get_handle()` | ウィンドウハンドル (`HWND`) を返す |
+| `get_handle()` | ウィンドウハンドル (`HWND`) を返す。位置・サイズは `windows/pane_layout/{dual,single}.rs` がこのハンドルを `DeferWindowPos` へ渡して与える（1 バッチ配置。#1194 でコントロール側の `resize()` は廃止） |
 | `set_focus()` | フォーカスを移す |
 | `invalidate()` | 再描画をスケジュールする |
-| `resize(x, y, w, h)` | 位置・サイズを変更する |
 | `insert_tab(index, text, icon)` | 指定位置にタブを挿入する。アイコン所有権を移す |
 | `delete_tab(index)` | 指定タブを削除する。アイコンを `DestroyIcon` で解放 |
 | `set_item_text(index, text)` | タブのキャプションを変更する |

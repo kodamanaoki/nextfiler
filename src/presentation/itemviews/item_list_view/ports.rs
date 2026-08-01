@@ -24,9 +24,6 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn invalidate(&self) {
         self.invalidate();
     }
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
-        self.resize(x, y, width, height);
-    }
     fn set_visible(&self, visible: bool) {
         self.set_visible(visible);
     }
@@ -224,9 +221,6 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn invalidate(&self) {
         self.invalidate();
-    }
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
-        self.resize(x, y, width, height);
     }
     fn set_visible(&self, visible: bool) {
         self.set_visible(visible);

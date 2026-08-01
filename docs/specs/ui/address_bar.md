@@ -81,7 +81,8 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `set_item_height(index, height)` | ドロップダウンアイテムの高さを設定する。`index = -1` で編集フィールドの高さを決める |
 | `apply_dark_mode(is_dark, text, bg)` | ダークテーマへ追随させる（#833）。詳細は §8 |
 | `invalidate()` | 再描画をスケジュールする。**現状の呼び出し元なし** |
-| `resize(x, y, w, h)` | 位置・サイズを変更する。**現状の呼び出し元なし**（配置は `main_window_layout` が `get_handle()` に対して `DeferWindowPos` で行う） |
+
+配置は `main_window_layout` が `get_handle()` を `DeferWindowPos` へ渡して行います（`resize()` は呼び出し元が無く #1194 で廃止）。
 
 ---
 
