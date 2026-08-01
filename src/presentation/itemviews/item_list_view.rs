@@ -2385,7 +2385,7 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(spec) = state.metrics.columns.get(col_index) else {
         return false;
     };
-    // ソート非対応の列（場所列 #653）はヘッダークリックを無視する。
+    // ソート非対応の列（場所列 #653・状態列 #1105）はヘッダークリックを無視する。
     let Some(role) = columns::sort_role(spec.column) else {
         return false;
     };

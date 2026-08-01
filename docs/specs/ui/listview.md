@@ -15,7 +15,7 @@
 
 ## 2. モジュール構成
 
-### ビュー本体（`itemviews/item_list_view/`）
+### ビュー本体（`itemviews/item_list_view.rs` と `item_list_view/`）
 
 | ファイル | 役割 |
 | --- | --- |
@@ -59,7 +59,7 @@
 （数値はいずれも 96 DPI 基準の論理ピクセル。実値は DPI でスケールされます。）
 
 - 幾何の切り替えは `Layouter` の `LayoutMode`（`Detail` / `Grid`）が担い、グリッドの 1 行あたり列数は `viewport_width / cell_width`（最低 1）で決まります。
-- `set_view_mode()` が扱うのは **List ⇄ Grid だけ**です。`Tree` は左ペイン専用で、`set_view_mode` に渡しても現在モードが `Tree` でも無視されます。切替時は件数・選択・チェック・解決済みアイコン／サムネイルを保持し、スクロールは先頭へ戻します（幾何単位がモード間で異なり px 位置の保存が無意味なため）。
+- `set_view_mode()` が扱うのは **List ⇄ Grid だけ**です。`Tree` は左ペイン専用のため、引数が `Tree` の場合も現在モードが `Tree` の場合も何もしません。切替時は件数・選択・チェック・解決済みアイコン／サムネイルを保持し、スクロールは先頭へ戻します（幾何単位がモード間で異なり px 位置の保存が無意味なため）。
 - サムネイル生成ゲート（`thumbnails_enabled`）と「状態」列の解決ゲートの ON/OFF、および再投入は**呼び出し側**（`ViewSettingsController::toggle_content_view_mode`）が行います。ビューは幾何と描画だけを切り替えます。
 - 確定した表示モードは `ViewProperties.view_mode` へフォルダー単位で永続化されます（#478 経路）。config 上の安定文字列は `ViewMode::as_config_str` の `"details"` / `"grid"` で、`Tree` は対象外（`None`）です。
 
@@ -366,6 +366,8 @@
 
 ## 11. 依存関係
 
+### ビューが依存するもの
+
 | 依存先 | 用途 |
 | --- | --- |
 | `application/item_model.rs` | 表示データモデル（`ItemModel` / `ItemRoles` / `IconRef` / `SortRole`） |
@@ -379,15 +381,23 @@
 | `presentation/glyph_icon` | プレースホルダーの Fluent グリフ（#897） |
 | `presentation/icon_helper` | システムイメージリスト・シェルアイコン取得 |
 | `presentation/utils.rs` | 選択サマリの集計（`SelectionSummary` / `summarize_selection`, #680） |
+
+### ビューを保持・駆動するもの
+
+| 呼び出し側 | 関係 |
+| --- | --- |
 | `window_state/tab.rs` | `Tab` 内で `Option<Box<dyn ListViewOperation>>` として保持 |
 | `components/pane.rs` | `Pane` 経由で active tab にアクセス |
 | `windows/listview_notify_handler.rs` | `ILVN_*` 通知の受け側（詳細/グリッド） |
+| `window_state/roles_controller.rs` | ロール解決の seed / 投入 / pause / resume |
+| `window_state/view_settings_controller.rs` | 表示モード・可視カラム・隠しファイル表示のトグル |
 
 ---
 
 ## 12. リソース管理
 
 - ビューの `HWND` は親ウィンドウ（`MainWindow`）の破棄に伴い自動破棄されます。`DestroyWindow` の明示的呼び出しは不要です。
-- `ViewState` は `GWLP_USERDATA` に `Box` で格納され、`WM_DESTROY` で解放されます。同時に、ビューが所有する描画フォント（`HFONT`）とカスタムイメージリストを破棄し、`RevokeDragDrop` で `IDropTarget` を解放します。
+- `ViewState` は `GWLP_USERDATA` に `Box` で格納され、`WM_DESTROY` で解放されます。同時に 5 本のタイマー（スクロール停止・自動スクロール・自動展開・インフォチップの表示待ちと自動消去）を `KillTimer` し、`RevokeDragDrop` で `IDropTarget` を、`DeleteObject` で描画フォント（`HFONT`）とカスタムイメージリストを解放します。
+- 編集中に破棄された場合の `EDIT` 背景ブラシ（#899）も明示解放が要ります。子ウィンドウ自体は親の破棄で消えますが、GDI ブラシはそれでは解放されません。
 - システムイメージリストは**共有ハンドルなので破棄しません**。カスタムアイコン用のリストだけがビューの所有物です（システムリストの複製にすると、複製後にシェルへ登録されたアイコン index が範囲外になり空白描画になるため独立させています）。
 - サムネイルの `HBITMAP` は `ThumbnailCache` が所有し、容量超過・`set_model`・ビュー破棄で `Box<dyn ThumbBitmap>` の drop を通じて `DeleteObject` されます。

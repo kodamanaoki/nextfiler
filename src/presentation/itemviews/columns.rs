@@ -219,7 +219,7 @@ pub fn cell_text(id: ColumnId, roles: &ItemRoles) -> &str {
     }
 }
 
-/// 列のクリックソートロール（#540）。ソート非対応（場所列）や未知 ID は `None`。
+/// 列のクリックソートロール（#540）。ソート非対応（場所列 #653・状態列 #1105）や未知 ID は `None`。
 pub fn sort_role(id: ColumnId) -> Option<SortRole> {
     column_def(id).and_then(|d| d.sort_role)
 }
