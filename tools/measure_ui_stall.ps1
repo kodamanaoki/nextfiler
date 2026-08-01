@@ -97,10 +97,20 @@ if ($AttachPid -eq 0) {
                'Wait for it, or measure it with -AttachPid.')
     }
 
-    $args = @()
-    if ($StartPath) { $args += $StartPath }
+    # `StartPath` は自分で引用しない（PR#1204 レビュー指摘）。`Start-Process -ArgumentList` は
+    # **生のコマンドライン文字列**を取り何もエスケープしないため、素で渡すと `L:\Team Share` が
+    # 2 引数に割れ、素朴に引用すると `"L:\"` の末尾バックスラッシュが閉じ引用符をエスケープして
+    # ドライブルートが壊れる。どちらも「指定フォルダーを開かないまま結果だけ取れる」＝誤った
+    # A/B を採用しうる。`ProcessStartInfo.ArgumentList` は要素ごとに Win32 の引用規則を適用する
+    # ので両方とも `CommandLineToArgvW`（Rust の `env::args`）まで無傷で届く。
+    # run-nextfiler の driver.ps1 と同じ形。
+    $psi = [System.Diagnostics.ProcessStartInfo]::new((Resolve-Path $Exe).ProviderPath)
+    $psi.UseShellExecute = $false
+    if ($StartPath) {
+        $psi.ArgumentList.Add((Resolve-Path $StartPath).ProviderPath)
+    }
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $launched = Start-Process -FilePath $Exe -ArgumentList $args -PassThru
+    $launched = [System.Diagnostics.Process]::Start($psi)
     $targetPid = $launched.Id
     $hwnd = Wait-MainWindow -ProcessId $targetPid
     $sw.Stop()
