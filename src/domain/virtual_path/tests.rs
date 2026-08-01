@@ -1,5 +1,6 @@
 use super::VirtualPath;
 use super::normalize_path_buf;
+use super::trim_url_body_trailing_slashes;
 use std::path::{Path, PathBuf};
 
 trait VirtualPathExt {
@@ -3721,5 +3722,59 @@ fn resolving_archives_does_not_promote_directories_inside_an_archive() {
             internal_path: PathBuf::from(r"assets.zip\Report.txt"),
         },
         "ディレクトリはネストアーカイブへ昇格せず、内部パスとして積み続けるべき"
+    );
+}
+
+/// URL ボディの末尾スラッシュ除去が `archive://` の階層境界 `!/` を壊さない（#1203）。
+/// アーカイブルートの正規形は末尾が `!/` で、この `/` は冗長な区切りではなく境界の一部。
+#[test]
+fn trim_url_body_keeps_the_archive_boundary_slash() {
+    // アーカイブルート: 境界の `/` は残す。
+    assert_eq!(
+        trim_url_body_trailing_slashes("/C:/work/src.zip!/"),
+        "/C:/work/src.zip!/"
+    );
+    // 余分に付けた分だけ削り、境界の 1 個は残す。
+    assert_eq!(
+        trim_url_body_trailing_slashes("/C:/work/src.zip!///"),
+        "/C:/work/src.zip!/"
+    );
+    // ネストアーカイブのルートも同じ（最も内側の境界が末尾に来る）。
+    assert_eq!(
+        trim_url_body_trailing_slashes("/C:/work/outer.zip!/dir/inner.zip!//"),
+        "/C:/work/outer.zip!/dir/inner.zip!/"
+    );
+    // サブディレクトリ形の末尾スラッシュは従来どおり削る。
+    assert_eq!(
+        trim_url_body_trailing_slashes("/C:/work/src.zip!/docs/"),
+        "/C:/work/src.zip!/docs"
+    );
+    // 末尾に `/` が無ければ何もしない（`!` を補って境界を作りはしない）。
+    assert_eq!(
+        trim_url_body_trailing_slashes("/C:/work/src.zip!"),
+        "/C:/work/src.zip!"
+    );
+    // 境界と無関係なスキームのボディは従来どおり全除去。
+    assert_eq!(trim_url_body_trailing_slashes("0:Box//"), "0:Box");
+    assert_eq!(trim_url_body_trailing_slashes("/"), "");
+    assert_eq!(trim_url_body_trailing_slashes(""), "");
+}
+
+/// 境界を保った URL がパーサーでアーカイブルートへ戻ること（#1203 の実害の裏返し）。
+/// 孤立した `!` はアーカイブの中身ではなく物理パスへ落ちる、という対照も併せて固定する。
+#[test]
+fn archive_root_url_round_trips_only_with_the_boundary_slash() {
+    let root = VirtualPath::Archive {
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip"))),
+        internal_path: PathBuf::from(""),
+    };
+    let url = root.to_input_default();
+    assert_eq!(url, "archive:///C:/work/src.zip!/");
+    assert_eq!(VirtualPath::from_string(&url), root);
+
+    // 境界の `/` を落とすと `split("!/")` が階層を見失う（修正前の症状）。
+    assert_eq!(
+        VirtualPath::from_string("archive:///C:/work/src.zip!"),
+        VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip!"))
     );
 }

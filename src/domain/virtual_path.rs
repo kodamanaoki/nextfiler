@@ -11,7 +11,9 @@ mod wsl;
 pub use display::VirtualPathDisplay;
 pub use ops::VirtualPathOps;
 pub use search_query::{FileTypeGroup, SearchMatcher, SearchQuery, TypeFilter};
-pub use url_normalizer::{is_pseudo_root_path, normalize_path_buf};
+pub use url_normalizer::{
+    is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes,
+};
 pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
 
 /// 仮想パスを表す列挙型
