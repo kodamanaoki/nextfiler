@@ -174,6 +174,27 @@ mod tests {
             .collect()
     }
 
+    /// 基準ロケールと突き合わせる相手のロケール一覧。
+    ///
+    /// 相手が 1 つも無いと以降の比較ループが空回りして**カタログを消すほど緑になる**ため、
+    /// 基準ロケールの存在と併せてここで落とす。
+    fn comparison_locales() -> Vec<String> {
+        let locales = locales();
+        assert!(
+            locales.contains(REFERENCE_LOCALE),
+            "基準ロケール {REFERENCE_LOCALE} のカタログが埋め込まれていない: {locales:?}"
+        );
+        let others: Vec<String> = locales
+            .into_iter()
+            .filter(|locale| locale != REFERENCE_LOCALE)
+            .collect();
+        assert!(
+            !others.is_empty(),
+            "{REFERENCE_LOCALE} と突き合わせるロケールが 1 つも無い"
+        );
+        others
+    }
+
     fn read_source(path: &str) -> String {
         let file = Localizations::get(path)
             .unwrap_or_else(|| panic!("埋め込まれているはずの {path} を取得できない"));
@@ -338,10 +359,7 @@ mod tests {
             !reference.is_empty(),
             "基準ロケール {REFERENCE_LOCALE} のカタログが空"
         );
-        for locale in locales() {
-            if locale == REFERENCE_LOCALE {
-                continue;
-            }
+        for locale in comparison_locales() {
             let (target, _) = catalog_for(&locale);
             let missing: Vec<&String> = reference
                 .keys()
@@ -361,10 +379,11 @@ mod tests {
     #[test]
     fn shared_messages_have_identical_variables() {
         let (reference, _) = catalog_for(REFERENCE_LOCALE);
-        for locale in locales() {
-            if locale == REFERENCE_LOCALE {
-                continue;
-            }
+        assert!(
+            !reference.is_empty(),
+            "基準ロケール {REFERENCE_LOCALE} のカタログが空"
+        );
+        for locale in comparison_locales() {
             let (target, _) = catalog_for(&locale);
             let mut mismatches = Vec::new();
             for (key, expected) in &reference {
