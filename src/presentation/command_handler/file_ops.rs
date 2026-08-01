@@ -142,10 +142,10 @@ dispatch_commands! {
 
     // ===== 選択操作（#878）=====
     menu::IDM_SELECT_TOGGLE => {
-        FileOpsHandler::toggle_selection_and_advance(state);
+        Self::toggle_selection_and_advance(state);
     }
     menu::IDM_SELECT_ALL_TOGGLE => {
-        FileOpsHandler::toggle_select_all(state);
+        Self::toggle_select_all(state);
     }
 
     // パターン一括マーク（#860）。`G` で Omnibar のマークモードへ入り、確定した
@@ -250,6 +250,9 @@ dispatch_commands! {
 
         if let Some(path_str) = nav_path {
             let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
+            // アクティブペインはダイアログを閉じた**後**に読み直す（prelude の `active_idx` は
+            // モーダルへ入る前の値。ダイアログ中に切り替わっても取り違えない）。
+            let active_idx = state.ui.pane_manager.active_pane_index;
             NavigationController::navigate_to_path(
                 state,
                 window,

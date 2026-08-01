@@ -143,10 +143,10 @@ dispatch_commands! {
 
     // ===== 表示モード / Omnibar（#878 キーボード束縛）=====
     menu::IDM_VIEW_SINGLE_PANE => {
-        ViewHandler::set_pane_mode(state, window, false);
+        Self::set_pane_mode(state, window, false);
     }
     menu::IDM_VIEW_DUAL_PANE => {
-        ViewHandler::set_pane_mode(state, window, true);
+        Self::set_pane_mode(state, window, true);
     }
     menu::IDM_OMNIBAR_EDIT => {
         // アドレスバーへフォーカス。既定はパンくずが可視なので、まず編集モードへ

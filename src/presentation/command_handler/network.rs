@@ -23,30 +23,30 @@ dispatch_commands! {
     /// `WM_INITMENUPOPUP`）、両方の id を持つ。
     NetworkHandler(window, state, id_val);
 
-    menu::IDM_NET_SMB_CONNECT => { NetworkHandler::handle_smb_connect(window, state); }
-    menu::IDM_NET_SMB_CONNECTIONS => { NetworkHandler::handle_smb_connections(window, state); }
+    menu::IDM_NET_SMB_CONNECT => { Self::handle_smb_connect(window, state); }
+    menu::IDM_NET_SMB_CONNECTIONS => { Self::handle_smb_connections(window, state); }
     menu::IDM_NET_SFTP_CONNECT => {
-        NetworkHandler::handle_sftp_connect(window, state, None, None, None);
+        Self::handle_sftp_connect(window, state, None, None, None);
     }
     menu::IDM_NET_FTP_CONNECT => {
-        NetworkHandler::handle_ftp_connect(window, state, None, None, None, None);
+        Self::handle_ftp_connect(window, state, None, None, None, None);
     }
     menu::IDM_NET_WEBDAV_CONNECT => {
-        NetworkHandler::handle_webdav_connect(window, state, None, None, None, None, None);
+        Self::handle_webdav_connect(window, state, None, None, None, None, None);
     }
 
-    menu::IDM_NET_M365_LOGIN => { NetworkHandler::handle_m365_login(window, state); }
-    menu::IDM_NET_M365_LOGOUT => { NetworkHandler::handle_m365_logout(window, state); }
-    menu::IDM_NET_ODP_LOGIN => { NetworkHandler::handle_odp_login(window, state); }
-    menu::IDM_NET_ODP_LOGOUT => { NetworkHandler::handle_odp_logout(window, state); }
-    menu::IDM_NET_GD_LOGIN => { NetworkHandler::handle_gd_login(window, state); }
-    menu::IDM_NET_GD_LOGOUT => { NetworkHandler::handle_gd_logout(window, state); }
-    menu::IDM_NET_DROPBOX_LOGIN => { NetworkHandler::handle_dropbox_login(window, state); }
-    menu::IDM_NET_DROPBOX_LOGOUT => { NetworkHandler::handle_dropbox_logout(window, state); }
-    menu::IDM_NET_BOX_LOGIN => { NetworkHandler::handle_box_login(window, state); }
-    menu::IDM_NET_BOX_LOGOUT => { NetworkHandler::handle_box_logout(window, state); }
+    menu::IDM_NET_M365_LOGIN => { Self::handle_m365_login(window, state); }
+    menu::IDM_NET_M365_LOGOUT => { Self::handle_m365_logout(window, state); }
+    menu::IDM_NET_ODP_LOGIN => { Self::handle_odp_login(window, state); }
+    menu::IDM_NET_ODP_LOGOUT => { Self::handle_odp_logout(window, state); }
+    menu::IDM_NET_GD_LOGIN => { Self::handle_gd_login(window, state); }
+    menu::IDM_NET_GD_LOGOUT => { Self::handle_gd_logout(window, state); }
+    menu::IDM_NET_DROPBOX_LOGIN => { Self::handle_dropbox_login(window, state); }
+    menu::IDM_NET_DROPBOX_LOGOUT => { Self::handle_dropbox_logout(window, state); }
+    menu::IDM_NET_BOX_LOGIN => { Self::handle_box_login(window, state); }
+    menu::IDM_NET_BOX_LOGOUT => { Self::handle_box_logout(window, state); }
 
-    menu::IDM_CLOUD_MANAGE => { NetworkHandler::handle_cloud_manage(window, state); }
+    menu::IDM_CLOUD_MANAGE => { Self::handle_cloud_manage(window, state); }
 }
 
 impl NetworkHandler {

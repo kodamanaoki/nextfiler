@@ -64,7 +64,7 @@ dispatch_commands! {
     }
 
     menu::IDM_FILE_OPEN => {
-        NavigationHandler::open_focused_item(state, window);
+        Self::open_focused_item(state, window);
     }
 }
 

@@ -32,7 +32,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 ///     prelude {
 ///         let active_idx = state.ui.pane_manager.active_pane_index;
 ///     }
-///     /// アームの説明。
+///     // アームの説明は `//` で書く（`///` は match アームには付かず `unused_doc_comments` になる）。
 ///     menu::IDM_NET_SMB_CONNECT => { Self::handle_smb_connect(window, state); }
 ///     // 同じ処理へ合流する id は `|` で並べる（どちらも HANDLED_IDS に載る）。
 ///     menu::IDM_EDIT_MOVE | menu::IDM_EDIT_CUT => { Self::transfer(state, window, true); }
@@ -46,10 +46,7 @@ macro_rules! dispatch_commands {
         $(#[$handler_attr:meta])*
         $handler:ident($window:ident, $state:ident, $id_val:ident);
         $( prelude { $($prelude:tt)* } )?
-        $(
-            $(#[$arm_attr:meta])*
-            $( menu::$id:ident )|+ => $body:block
-        )*
+        $( $( menu::$id:ident )|+ => $body:block )*
     ) => {
         impl $handler {
             /// このハンドラーが処理するコマンド id の一覧（#1197）。下の `handle` の `match` と
@@ -66,7 +63,6 @@ macro_rules! dispatch_commands {
                 $($($prelude)*)?
                 match $id_val {
                     $(
-                        $(#[$arm_attr])*
                         $(menu::$id)|+ => {
                             $body
                             Some(LRESULT(0))
