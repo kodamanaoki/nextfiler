@@ -273,11 +273,15 @@ mod tests {
 
     /// RAR の MS-DOS 日時は現地時刻として解釈する（#1154）。
     ///
-    /// `tests/fixtures/test.rar` の生の DOS 値は 1985-01-01 09:00:00。CI は単一タイムゾーンで
-    /// しか回らないため「UTC で何時か」ではなく、表示側と同じ `DateTime<Local>` へ戻したときに
-    /// **格納値と同じ壁時計**になることを検証する。
+    /// ZIP / CAB / LZH と違い、`unrar`（libunrar）の `file_time` は**格納された絶対時刻を
+    /// 実行環境の現地時刻へ変換した** MS-DOS ビット列で、ビット列自体がタイムゾーンに依存する
+    /// （`tests/fixtures/test.rar` の `hello.txt` は JST で 09:00、UTC で 00:00）。これを現地
+    /// 時刻として解釈することで、**どのタイムゾーンでも格納された絶対時刻が復元される**。
+    ///
+    /// したがって壁時計はタイムゾーンで変わり検証に使えない。**絶対時刻**で検証する
+    /// （#1171: 壁時計 `1985-01-01 09:00:00` を決め打ちしていたため CI（UTC）で落ちていた）。
     #[test]
-    fn list_entries_reads_dos_timestamp_as_local_wall_clock() {
+    fn list_entries_restores_the_stored_instant_from_local_dos_time() {
         let entry = RarArchiveProvider
             .list_entries(&fixture_path("test.rar"))
             .expect("list_entries")
@@ -285,11 +289,11 @@ mod tests {
             .find(|e| e.name == "hello.txt")
             .expect("エントリが見つからない");
 
-        let local: chrono::DateTime<chrono::Local> =
+        let utc: chrono::DateTime<chrono::Utc> =
             entry.last_modified.expect("更新日時が無い").into();
         assert_eq!(
-            local.format("%Y-%m-%d %H:%M:%S").to_string(),
-            "1985-01-01 09:00:00"
+            utc.format("%Y-%m-%d %H:%M:%S").to_string(),
+            "1985-01-01 00:00:00"
         );
     }
 
