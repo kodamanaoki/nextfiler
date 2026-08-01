@@ -858,6 +858,11 @@ mod tests {
         }
     }
 
+    fn stat_in_flight(state: &WindowState) -> bool {
+        use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
+        fs_event_stat::is_in_flight(&state.ui.fs_event_stat, StatKey::List(0))
+    }
+
     fn in_flight_listing(state: &WindowState) -> bool {
         state.ui.pane_manager.panes[0]
             .active_tab()
@@ -912,6 +917,10 @@ mod tests {
             in_flight_listing(&state),
             "stat 失敗は差分適用不能なのでフル再列挙へ倒すべき"
         );
+        assert!(
+            !stat_in_flight(&state),
+            "適用を終えたら印は下りる（下ろし損ねるとこのペインは二度と差分適用されない）"
+        );
     }
 
     /// 背景 stat の結果は、**stat 中に移動していれば捨てる** (#1206)。
@@ -936,6 +945,10 @@ mod tests {
         assert!(
             !in_flight_listing(&state),
             "stat 中に移動していれば結果ごと捨てるべき（フォールバックも起こさない）"
+        );
+        assert!(
+            !stat_in_flight(&state),
+            "捨てる場合も印は下ろす（下ろし損ねるとこのペインは二度と差分適用されない）"
         );
     }
 
