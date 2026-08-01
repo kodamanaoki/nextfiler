@@ -1153,7 +1153,8 @@ mod tests {
     /// パスを渡すと「アーカイブ内にパスが存在しません」になっていた実体。
     #[test]
     fn test_new_with_archive_start_path_resolves_archive_fs() {
-        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\test\\data.zip"]));
+        let local_fs: Arc<dyn FileSystem> =
+            Arc::new(MockFileSystem::new(vec!["C:\\test\\data.zip"]));
         let start_path = VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\test\\data.zip"))),
             internal_path: PathBuf::new(),
