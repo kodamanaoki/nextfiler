@@ -187,6 +187,50 @@ pub fn local_disk_query_path(vpath: &VirtualPath) -> Option<PathBuf> {
     }
 }
 
+/// `GetDiskFreeSpaceExW` で `(空き, 総容量)` バイトを問い合わせる（#680 / #881）。取得失敗は `None`。
+/// 空きは呼び出し元に割り当て可能な量（クォータ反映）を使う。
+///
+/// ステータスバー（#680）とドライブバー（#881）の単一ソース。同期呼び出しのため、
+/// ナビゲーション・ドロップダウンを開く・hover 開始といった**節目でのみ**呼ぶこと
+/// （常時ポーリングしない）。未準備メディアや切断済みマップドライブを含み得る一括問い合わせは
+/// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
+/// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
+pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_to_caller = 0u64;
+    let mut total = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_to_caller),
+            Some(&mut total),
+            None,
+        )
+        .ok()?;
+    }
+    Some((free_to_caller, total))
+}
+
+/// `(空き, 総容量)` を「空き 120.5 GB / 全体 465.8 GB」へ整形する（#680 / #881）。
+///
+/// ステータスバーのディスクセグメントとドライブバー（ドロップダウン項目・ツールチップ）で
+/// 文言を共有するための単一ソース。
+pub fn format_disk_free_total(free: u64, total: u64) -> String {
+    crate::fl!(
+        "status-disk",
+        free = format_size(free),
+        total = format_size(total)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +431,33 @@ mod tests {
             ))),
             None
         );
+    }
+
+    #[test]
+    fn test_disk_free_total_reads_a_real_local_drive() {
+        // CI（windows-latest）でも開発機でも `C:\` は必ず存在する。値そのものは環境依存なので
+        // 「取れること」と自明な不変条件（総容量 > 0・空き <= 総容量）だけを見る。
+        let (free, total) =
+            disk_free_total(std::path::Path::new("C:\\")).expect("C:\\ の容量は取得できるはず");
+        assert!(total > 0, "総容量が 0: free={free} total={total}");
+        assert!(
+            free <= total,
+            "空きが総容量を超えた: free={free} total={total}"
+        );
+    }
+
+    #[test]
+    fn test_format_disk_free_total_interpolates_both_sizes() {
+        static INIT_I18N: std::sync::Once = std::sync::Once::new();
+        INIT_I18N.call_once(|| {
+            let _ = crate::infrastructure::i18n::init(None);
+        });
+
+        // 実行環境の言語（en/ja）で語順・語彙が変わるため、文面ではなく**両方の整形済みサイズが
+        // 現れること**を見る。
+        let text = format_disk_free_total(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+        assert!(text.contains("1.0 GB"), "空きが落ちている: {text}");
+        assert!(text.contains("4.0 GB"), "総容量が落ちている: {text}");
     }
 
     #[test]

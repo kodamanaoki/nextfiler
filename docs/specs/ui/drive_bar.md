@@ -7,7 +7,7 @@
 以前は素の `WC_COMBOBOX`（`CBS_DROPDOWNLIST`）でしたが、ヘッダー帯へ Mica を広げた（#822）結果、システム COMBOBOX の描画がグラス面で退色したため、コマンドバー（#677）／パンくず（#676）と同じ流儀の自前描画ウィンドウへ置換しました（#832）。Mica 帯上で「不透明の島」（角丸フィールド）として描かれます。
 
 - **ウィンドウクラス:** 自前登録 `NextfilerDriveBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS`）
-- **実装ファイル:** `src/presentation/components/drive_bar.rs` ＋ `drive_bar/{state,layout,renderer,event_handler}.rs`
+- **実装ファイル:** `src/presentation/components/drive_bar.rs` ＋ `drive_bar/{state,layout,renderer,event_handler,capacity}.rs`
 
 ---
 
@@ -25,7 +25,7 @@ pub struct DriveBar {
 | `handle` | `HWND` | 自前ウィンドウクラス `NextfilerDriveBar` のハンドル |
 | `state` | `Box<DriveBarState>` | `GWLP_USERDATA` 経由で `wnd_proc` と共有する可変状態 |
 
-`DriveBarState` はドライブ一覧・選択・hover・フォーカス・配色・DPI・Mica 可否・フォントを保持します。トレイトメソッドが `&self` のため、`drives`（`RefCell`）と `selected` 他（`Cell`）は内部可変で持ちます（単一 UI スレッドで描画と更新が入れ子にならないため借用は競合しません）。
+`DriveBarState` はドライブ一覧・選択・hover・フォーカス・配色・DPI・Mica 可否・フォント・空き容量ツールチップ（#881）を保持します。トレイトメソッドが `&self` のため、`drives` / `tooltip`（`RefCell`）と `selected` 他（`Cell`）は内部可変で持ちます（単一 UI スレッドで描画と更新が入れ子にならないため借用は競合しません）。
 
 ---
 
@@ -66,13 +66,44 @@ pub struct DriveBar {
 
 ## 5. 選択とナビゲーション
 
-ユーザーがフィールドをクリック（または下矢印 / F4 / Space / Enter）すると、`TrackPopupMenu(TPM_RETURNCMD)` でドライブ一覧のポップアップメニューを島の直下に開きます（現在選択にチェック）。項目が選ばれると選択を更新し、システム COMBOBOX と同じ **`WM_COMMAND(id, CBN_SELCHANGE)`** を親へ送って既存のナビゲーション経路（`command_handler/control.rs`）へ合流します。`select_drive_from_path` / `set_cur_sel` は表示同期のみでこの通知を送りません。
+ユーザーがフィールドをクリック（または下矢印 / F4 / Space / Enter）すると、`TrackPopupMenu(TPM_RETURNCMD)` でドライブ一覧のポップアップメニューを島の直下に開きます（現在選択にチェック、各項目に空き容量を併記 → §6）。項目が選ばれると選択を更新し、システム COMBOBOX と同じ **`WM_COMMAND(id, CBN_SELCHANGE)`** を親へ送って既存のナビゲーション経路（`command_handler/control.rs`）へ合流します。`select_drive_from_path` / `set_cur_sel` は表示同期のみでこの通知を送りません。
 
 **現在選択中の項目が選ばれた場合も通知します**（#972）。これはシステム COMBOBOX の意味論（選択が変わらなければ `CBN_SELCHANGE` を送らない）からの意図的な逸脱です。選択は現在パスのドライブへ追随するため `C:\Windows` を表示中は `C:` が選択済みですが、そこで `C:` を選ぶ操作の意図は「ドライブ直下へ戻る」ことであり、送らないとこの導線が無反応になります。同じ理由でパンくずの最終セグメント（現在ディレクトリ自身）もクリック可能です。再描画だけは選択が実際に変わったときに限ります。
 
 ---
 
-## 6. 描画（Mica 対応）
+## 6. 空き容量の表示（#881）
+
+`drive_bar/capacity.rs` が担い、表示先は 2 か所です。
+
+| 表示先 | 内容 | 問い合わせ契機 | UI スレッドの待ち |
+| --- | --- | --- | --- |
+| ドロップダウン項目 | `C:\` + `\t` + 「空き 120.5 GB / 全体 465.8 GB」 | ドロップダウンを開くたび | 最大 `PROBE_BUDGET`（400ms） |
+| 島（フィールド）のツールチップ | `drive-bar-tooltip`（`{$drive} — {$capacity}`） | hover 開始・選択変更 | **なし**（投げっぱなし＋キャッシュ表示） |
+
+- **`\t` で右寄せ列にする**のは、Win32 のポップアップメニューが**項目ごとのツールチップを持てない**ためです（`AppendMenuW` の `MF_STRING` は `\t` 以降をアクセラレータ列として右寄せする）。「各ドライブの容量を一覧で比べられる」という要件は、ステータスバー（#680 は現在ドライブぶんしか出せない）ではなくここが満たします。
+- **取得できないドライブ**はドロップダウンではドライブ名のみ、ツールチップは**空文字＝出さない**（容量が無ければ島のラベルと同じ内容しか残らず、hover のたびに同じ文字列を出すだけのノイズになるため）。
+- **一度取れたドライブが取れなくなったら、キャッシュから消します**（`finish_probe`）。更新しないだけだと、切断・メディア排出・一時エラーの後も旧容量を出し続け、上記の契約が破れます。
+- **ドライブ構成の作り直し（ホットプラグ #661 の `clear_drives`）ではキャッシュを捨て、世代を進めます**（`clear_cache`）。同じドライブ文字が別デバイスへ再割り当てされうるためです。世代は進行中のワーカーが開始時に持ち歩き、完了時に一致するときだけ結果を反映します。これが無いと、**遅いドライブの問い合わせ中に再構築が起きたとき、旧デバイスの容量がクリア後に復活します**。進行中の印も同時に流すので、新しい問い合わせは旧ワーカーの完了を待たずに始められます（旧ワーカーは世代が合わないので、その新しい印を下ろすこともできません）。
+- 容量取得 `disk_free_total` と文言整形 `format_disk_free_total` は `presentation/utils.rs` にあり、ステータスバー（#680）と共有する単一ソースです。容量バーの視覚表示はホーム画面のドライブカード（#681）側の担当で、ここには持ちません。
+
+### UI スレッドを塞がないこと（実測値）
+
+**`GetDiskFreeSpaceExW` は速いとは限りません。** 実機のマップネットワークドライブ（`\\NAS\Share`）で **接続中かつコールドのとき 5,841ms**（ウォームは 1ms）を計測しました。ローカル固定ディスクとメディア無しの光学ドライブはいずれも 0ms（後者は `ERROR_NOT_READY` で即失敗）です。
+
+`with_fail_critical_errors`（`infrastructure/drives_root_filesystem.rs`）が抑えるのは「ディスクを挿入してください」ダイアログと**切断済み**ドライブの待ちだけで（切断中の同 NAS は 390µs で `ERROR_NOT_READY` を返す。包まないと何十秒も返らない）、**接続中のドライブの遅さは抑えられません**。`list_drives()` は `GetLogicalDrives()` の全ドライブを返すため、素直に同期で回すとドロップダウンを開いた瞬間にアプリが数秒固まります。
+
+そこで問い合わせは**背景スレッドへ出し、待つとしても上限を切ります**。結果は共有キャッシュ（`DriveBarState::capacities`）に溜まり、表示はそこから作ります。
+
+- **ドロップダウンだけが待ちます**（`PROBE_BUDGET` = 400ms）。メニュー文字列はその場で確定させる必要があるためです。間に合わなかったドライブは今回は容量を出さず、遅れて返った値は**次に開いたときに出ます**。容量は秒単位で変わるものではないので、1 回遅れて困ることはありません。
+- **ツールチップの契機（hover 開始・選択変更）は一切待ちません**（予算 `Duration::ZERO` ＝ ワーカーを投げるだけ）。hover は島をマウスが素通りするだけでも起きるので、ここで数百 ms でも待つと通過のたびにカクつきます。表示にはその時点のキャッシュを使い、取り直した値は次回に反映されます。初回 hover でも値が出るのは、起動時の選択確定（`select_drive_from_path`）が同じ問い合わせを先に投げているからです。
+- **`resize` ではスレッドも起こしません。** ドラッグ中に連続で飛ぶため、キャッシュを読んで文字列と矩形を張り替えるだけです。
+- 打ち切られた／投げっぱなしのスレッドは放置してよい設計です（結果はキャッシュ経由でしか読まないため）。`with_fail_critical_errors` は**スレッドごと**のエラーモードを触るので、各ワーカーの中で呼びます（呼び出し元スレッドで包んでも効きません）。
+- **同じドライブへの問い合わせは同時 1 本に絞ります**（`begin_probe` / `finish_probe`）。hover は島からの離脱・再進入のたびに走るため、絞らないと 5.8 秒級のリモートドライブ上でマウスを往復させるだけでスレッドが際限なく積み上がります。副次的に、遅れて返った古い結果が新しい結果を上書きする（世代の逆転）ことも防げます。スレッド生成自体は `thread::Builder` で行い、失敗を値として受けます（`thread::spawn` は失敗時に panic し、UI スレッドの `wnd_proc` からの呼び出しではプロセスごと落ちるため）。
+
+---
+
+## 7. 描画（Mica 対応）
 
 `WM_PAINT` はダブルバッファリングで島を描きます。
 
@@ -92,19 +123,19 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 
 ---
 
-## 7. Win32 メッセージ
+## 8. Win32 メッセージ
 
 | メッセージ | 用途 |
 | --- | --- |
 | `WM_PAINT` / `WM_ERASEBKGND` | 島の自前描画（背景消去は抑止） |
-| `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡 |
+| `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡。hover 開始で空き容量ツールチップを張り替える（#881） |
 | `WM_LBUTTONDOWN` | ドロップダウンを開く |
 | `WM_KEYDOWN` / `WM_GETDLGCODE` | 下矢印 / F4 / Space / Enter でドロップダウンを開く |
 | `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |
 
 ---
 
-## 8. 依存関係
+## 9. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
@@ -112,10 +143,14 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 | `gdiplus::AaCanvas` | 島の角丸不透明塗り・枠 |
 | `glass_buffer::{GlassBuffer, TextTheme}` | Mica 面への 32bpp DIB 描画とアルファ付きテキスト |
 | `components/menu_builder.rs` | ドロップダウン（`TrackPopupMenu`） |
+| `components/tooltip.rs` | 島の空き容量ツールチップ（矩形単位・ツール 1 個 #881） |
+| `presentation/utils.rs` | 容量取得 `disk_free_total` と文言整形 `format_disk_free_total`（#881） |
+| `infrastructure/drives_root_filesystem.rs` | 各ワーカースレッドで容量問い合わせを包む `with_fail_critical_errors`（#881） |
 
 ---
 
-## 9. リソース管理
+## 10. リソース管理
 
 - `state` は `GWLP_USERDATA` へ生ポインタで登録し、`Drop` で切り離してから `DestroyWindow` する（破棄後に `wnd_proc` が dangling を触らないため）。
 - `handle` は自前ウィンドウとして `Drop` で破棄します。
+- ツールチップは `state` が持つため、`DriveBar` の `Drop`（島の `DestroyWindow`）より**後**に破棄されます。ツールチップは親を共有する別のトップレベル窓なので順序に依存しません。

@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+mod capacity;
 mod event_handler;
 mod layout;
 mod renderer;
@@ -82,6 +83,8 @@ impl DriveBar {
                 state.as_mut() as *mut DriveBarState as isize,
             );
         }
+        // 空き容量ツールチップ（#881）。文字列と矩形は選択・リサイズ・hover 開始で張り替える。
+        *state.tooltip.borrow_mut() = capacity::create_tooltip(parent, handle);
 
         Ok(Self { handle, state })
     }
@@ -206,6 +209,9 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
                 SWP_NOACTIVATE,
             );
         }
+        // ツールチップのツール矩形は島のクライアント全体。サイズが変わったら追随させる（#881）。
+        // リサイズはドラッグ中に連続で飛ぶため、ここで容量を問い合わせてはいけない（キャッシュのみ）。
+        capacity::refresh_tooltip(&self.state, self.handle, false);
     }
 
     fn add_drive(&self, drive: &str) {
@@ -215,6 +221,9 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
     fn clear_drives(&self) {
         self.state.drives.borrow_mut().clear();
         self.state.selected.set(None);
+        // ドライブ構成の作り直し（ホットプラグ #661）。同じドライブ文字が別デバイスへ再割り当て
+        // されうるので、持ち越すと別デバイスの容量を出す（#881）。
+        capacity::clear_cache(&self.state.capacities);
     }
 
     fn get_selected_drive(&self) -> Option<String> {
@@ -230,6 +239,10 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         {
             self.state.selected.set(Some(i));
             self.invalidate_self();
+            // 表示中ドライブが変わったのでツールチップも張り替え、次回 hover に備えて容量を
+            // 先読みしておく（#881）。ここは選択が**実際に変わったとき**にしか通らず、待ちも
+            // 発生しない（投げっぱなし）ので、ナビゲーションを遅らせることはない。
+            capacity::refresh_tooltip(&self.state, self.handle, true);
         }
     }
 
@@ -237,6 +250,7 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         if index < self.state.drives.borrow().len() {
             self.state.selected.set(Some(index));
             self.invalidate_self();
+            capacity::refresh_tooltip(&self.state, self.handle, true);
         }
     }
 

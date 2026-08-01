@@ -88,7 +88,10 @@ status-items = {$count} items
 status-items-filtered = {$visible} / {$total} items
 status-selection = {$count} selected ({$size})
 status-selection-simple = {$count} selected
+# Shared by the status bar and the drive bar (dropdown items / tooltip) (#680, #881).
 status-disk = Free {$free} / {$total}
+# Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
+drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filter
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search

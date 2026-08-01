@@ -5,6 +5,8 @@
 //! `RefCell` の内部可変で持つ。単一の UI スレッド上でのみ触り、描画（`WM_PAINT`）と
 //! 状態更新（`add_drive` 等）が入れ子にならないため借用が競合することはない。
 
+use super::capacity::{CapacityCache, new_cache};
+use crate::presentation::components::tooltip::Tooltip;
 use crate::presentation::theme::DriveBarColors;
 use std::cell::{Cell, RefCell};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -32,6 +34,14 @@ pub(crate) struct DriveBarState {
     pub(crate) mica_active: Cell<bool>,
     /// ドライブ名の描画フォント（本文 UI フォント）。
     pub(crate) font: Cell<HFONT>,
+    /// 島に紐づく空き容量ツールチップ（#881）。ツールは 1 個（島のクライアント矩形）。
+    /// 生成失敗時は `None` で、そのとき容量ツールチップだけが出なくなる。
+    /// 文字列の更新（`&mut Tooltip` が要る）を `&self` のトレイトメソッド・`wnd_proc` から
+    /// 行うため `RefCell` に置く。
+    pub(crate) tooltip: RefCell<Option<Tooltip>>,
+    /// ドライブごとの空き容量キャッシュ（#881）。背景スレッドが書き、UI スレッドが読む。
+    /// 遅いドライブの問い合わせで UI を塞がないための土台（`capacity` モジュール参照）。
+    pub(crate) capacities: CapacityCache,
 }
 
 impl DriveBarState {
@@ -46,6 +56,8 @@ impl DriveBarState {
             dpi: Cell::new(96),
             mica_active: Cell::new(false),
             font: Cell::new(HFONT(std::ptr::null_mut())),
+            tooltip: RefCell::new(None),
+            capacities: new_cache(),
         }
     }
 

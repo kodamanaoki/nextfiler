@@ -7,7 +7,9 @@ use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toolbar::CommandContext;
-use crate::presentation::utils::{SelectionSummary, format_size, local_disk_query_path};
+use crate::presentation::utils::{
+    SelectionSummary, disk_free_total, format_disk_free_total, format_size, local_disk_query_path,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
@@ -73,11 +75,8 @@ fn render_segment(segment: &StatusSegment) -> String {
         StatusSegment::SelectionSimple { count } => {
             crate::fl!("status-selection-simple", count = count)
         }
-        StatusSegment::Disk { free, total } => crate::fl!(
-            "status-disk",
-            free = format_size(free),
-            total = format_size(total)
-        ),
+        // 文言はドライブバー（#881）と共有する単一ソースから作る。
+        StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
     }
 }
 
@@ -88,32 +87,6 @@ fn compose_status_text(segments: &[StatusSegment]) -> String {
         .map(render_segment)
         .collect::<Vec<_>>()
         .join(STATUS_SEGMENT_SEP)
-}
-
-/// `GetDiskFreeSpaceExW` で `(空き, 総容量)` バイトを問い合わせる（#680）。取得失敗は `None`。
-/// 空きは呼び出し元に割り当て可能な量（クォータ反映）を使う。
-fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    use windows::core::PCWSTR;
-
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut free_to_caller = 0u64;
-    let mut total = 0u64;
-    unsafe {
-        GetDiskFreeSpaceExW(
-            PCWSTR(wide.as_ptr()),
-            Some(&mut free_to_caller),
-            Some(&mut total),
-            None,
-        )
-        .ok()?;
-    }
-    Some((free_to_caller, total))
 }
 
 pub struct StatusUiController;

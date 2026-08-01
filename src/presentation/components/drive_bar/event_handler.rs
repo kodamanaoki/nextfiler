@@ -5,6 +5,7 @@
 //! `WM_COMMAND(id, CBN_SELCHANGE)` を親へ送って既存のナビゲーション経路（`control.rs`）へ
 //! 合流する。表示同期（`select_drive_from_path` 等）はこの通知を送らない。
 
+use super::capacity;
 use super::state::DriveBarState;
 use crate::presentation::components::menu_builder::MenuBuilder;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -35,6 +36,9 @@ pub(crate) unsafe fn handle_mouse_move(
         if !state.hovered.get() {
             state.hovered.set(true);
             invalidate(window);
+            // hover の開始点で空き容量を取り直す（#881）。待たずに投げるだけなので、島を
+            // マウスが素通りしてもカクつかない。表示にはキャッシュ（直前の問い合わせ結果）を使う。
+            capacity::refresh_tooltip(state, window, true);
         }
         if !state.tracking_mouse.get() {
             let mut tme = TRACKMOUSEEVENT {
@@ -120,9 +124,18 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
             return;
         };
         let selected = state.selected.get();
+        // 各ドライブの空き容量を併記する（#881）。問い合わせは背景スレッドへ出し、上限時間だけ
+        // 待って間に合ったぶんを使う（`capacity` のモジュールコメント参照。実機のマップネット
+        // ワークドライブはコールドで 5.8 秒かかり、同期で回すとここでアプリが固まる）。
+        let caps = capacity::probe(&drives, &state.capacities, capacity::PROBE_BUDGET);
+        let labels: Vec<String> = drives
+            .iter()
+            .map(|d| capacity::menu_item_text(d, capacity::capacity_text(&caps, d).as_deref()))
+            .collect();
+
         // 項目 ID は 0 を「キャンセル」に使うため 1 始まり。
-        for (i, drive) in drives.iter().enumerate() {
-            builder = builder.add_check_item(i + 1, drive, selected == Some(i), true);
+        for (i, label) in labels.iter().enumerate() {
+            builder = builder.add_check_item(i + 1, label, selected == Some(i), true);
         }
         let menu = builder.h_menu;
 
