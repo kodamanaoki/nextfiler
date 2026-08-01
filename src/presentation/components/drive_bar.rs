@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+mod capacity;
 mod event_handler;
 mod layout;
 mod renderer;
@@ -82,6 +83,8 @@ impl DriveBar {
                 state.as_mut() as *mut DriveBarState as isize,
             );
         }
+        // 空き容量ツールチップ（#881）。文字列と矩形は選択・リサイズ・hover 開始で張り替える。
+        *state.tooltip.borrow_mut() = capacity::create_tooltip(parent, handle);
 
         Ok(Self { handle, state })
     }
@@ -206,6 +209,8 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
                 SWP_NOACTIVATE,
             );
         }
+        // ツールチップのツール矩形は島のクライアント全体。サイズが変わったら追随させる（#881）。
+        capacity::refresh_tooltip(&self.state, self.handle);
     }
 
     fn add_drive(&self, drive: &str) {
@@ -230,6 +235,9 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         {
             self.state.selected.set(Some(i));
             self.invalidate_self();
+            // 表示中ドライブが変わったのでツールチップも張り替える（#881）。選択が変わった
+            // ときだけなので、UI refresh のたびに `GetDiskFreeSpaceExW` を呼ぶことはない。
+            capacity::refresh_tooltip(&self.state, self.handle);
         }
     }
 
@@ -237,6 +245,7 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         if index < self.state.drives.borrow().len() {
             self.state.selected.set(Some(index));
             self.invalidate_self();
+            capacity::refresh_tooltip(&self.state, self.handle);
         }
     }
 

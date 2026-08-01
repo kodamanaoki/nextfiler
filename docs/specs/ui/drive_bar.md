@@ -7,7 +7,7 @@
 以前は素の `WC_COMBOBOX`（`CBS_DROPDOWNLIST`）でしたが、ヘッダー帯へ Mica を広げた（#822）結果、システム COMBOBOX の描画がグラス面で退色したため、コマンドバー（#677）／パンくず（#676）と同じ流儀の自前描画ウィンドウへ置換しました（#832）。Mica 帯上で「不透明の島」（角丸フィールド）として描かれます。
 
 - **ウィンドウクラス:** 自前登録 `NextfilerDriveBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS`）
-- **実装ファイル:** `src/presentation/components/drive_bar.rs` ＋ `drive_bar/{state,layout,renderer,event_handler}.rs`
+- **実装ファイル:** `src/presentation/components/drive_bar.rs` ＋ `drive_bar/{state,layout,renderer,event_handler,capacity}.rs`
 
 ---
 
@@ -25,7 +25,7 @@ pub struct DriveBar {
 | `handle` | `HWND` | 自前ウィンドウクラス `NextfilerDriveBar` のハンドル |
 | `state` | `Box<DriveBarState>` | `GWLP_USERDATA` 経由で `wnd_proc` と共有する可変状態 |
 
-`DriveBarState` はドライブ一覧・選択・hover・フォーカス・配色・DPI・Mica 可否・フォントを保持します。トレイトメソッドが `&self` のため、`drives`（`RefCell`）と `selected` 他（`Cell`）は内部可変で持ちます（単一 UI スレッドで描画と更新が入れ子にならないため借用は競合しません）。
+`DriveBarState` はドライブ一覧・選択・hover・フォーカス・配色・DPI・Mica 可否・フォント・空き容量ツールチップ（#881）を保持します。トレイトメソッドが `&self` のため、`drives` / `tooltip`（`RefCell`）と `selected` 他（`Cell`）は内部可変で持ちます（単一 UI スレッドで描画と更新が入れ子にならないため借用は競合しません）。
 
 ---
 
@@ -66,13 +66,30 @@ pub struct DriveBar {
 
 ## 5. 選択とナビゲーション
 
-ユーザーがフィールドをクリック（または下矢印 / F4 / Space / Enter）すると、`TrackPopupMenu(TPM_RETURNCMD)` でドライブ一覧のポップアップメニューを島の直下に開きます（現在選択にチェック）。項目が選ばれると選択を更新し、システム COMBOBOX と同じ **`WM_COMMAND(id, CBN_SELCHANGE)`** を親へ送って既存のナビゲーション経路（`command_handler/control.rs`）へ合流します。`select_drive_from_path` / `set_cur_sel` は表示同期のみでこの通知を送りません。
+ユーザーがフィールドをクリック（または下矢印 / F4 / Space / Enter）すると、`TrackPopupMenu(TPM_RETURNCMD)` でドライブ一覧のポップアップメニューを島の直下に開きます（現在選択にチェック、各項目に空き容量を併記 → §6）。項目が選ばれると選択を更新し、システム COMBOBOX と同じ **`WM_COMMAND(id, CBN_SELCHANGE)`** を親へ送って既存のナビゲーション経路（`command_handler/control.rs`）へ合流します。`select_drive_from_path` / `set_cur_sel` は表示同期のみでこの通知を送りません。
 
 **現在選択中の項目が選ばれた場合も通知します**（#972）。これはシステム COMBOBOX の意味論（選択が変わらなければ `CBN_SELCHANGE` を送らない）からの意図的な逸脱です。選択は現在パスのドライブへ追随するため `C:\Windows` を表示中は `C:` が選択済みですが、そこで `C:` を選ぶ操作の意図は「ドライブ直下へ戻る」ことであり、送らないとこの導線が無反応になります。同じ理由でパンくずの最終セグメント（現在ディレクトリ自身）もクリック可能です。再描画だけは選択が実際に変わったときに限ります。
 
 ---
 
-## 6. 描画（Mica 対応）
+## 6. 空き容量の表示（#881）
+
+`drive_bar/capacity.rs` が担い、表示先は 2 か所です。
+
+| 表示先 | 内容 | 更新契機 |
+| --- | --- | --- |
+| ドロップダウン項目 | `C:\` + `\t` + 「空き 120.5 GB / 全体 465.8 GB」 | ドロップダウンを開くたび |
+| 島（フィールド）のツールチップ | `drive-bar-tooltip`（`{$drive} — {$capacity}`） | hover 開始・選択変更・`resize` |
+
+- **`\t` で右寄せ列にする**のは、Win32 のポップアップメニューが**項目ごとのツールチップを持てない**ためです（`AppendMenuW` の `MF_STRING` は `\t` 以降をアクセラレータ列として右寄せする）。「各ドライブの容量を一覧で比べられる」という要件は、ステータスバー（#680 は現在ドライブぶんしか出せない）ではなくここが満たします。
+- **問い合わせは常時ポーリングせず**、ドロップダウンを開いた時と hover 開始時にだけ `GetDiskFreeSpaceExW` を呼びます。ツールチップには表示までの初期遅延があるため、hover 開始で張り替えれば表示される値は常に最新です。`select_drive_from_path` は**選択が実際に変わったときだけ**張り替えるので、UI refresh のたびに問い合わせが走ることはありません。
+- **一括問い合わせは `with_fail_critical_errors`（`infrastructure/drives_root_filesystem.rs`）で包みます。** `list_drives()` は `GetLogicalDrives()` の全ドライブを返し、メディア無しの光学ドライブや切断済みマップドライブを含みます。包まないと「ディスクを挿入してください」ダイアログが出たり、ドロップダウンが開くまで長時間ブロックします。
+- **取得できないドライブ**はドロップダウンではドライブ名のみ、ツールチップは**空文字＝出さない**（容量が無ければ島のラベルと同じ内容しか残らず、hover のたびに同じ文字列を出すだけのノイズになるため）。
+- 容量取得 `disk_free_total` と文言整形 `format_disk_free_total` は `presentation/utils.rs` にあり、ステータスバー（#680）と共有する単一ソースです。容量バーの視覚表示はホーム画面のドライブカード（#681）側の担当で、ここには持ちません。
+
+---
+
+## 7. 描画（Mica 対応）
 
 `WM_PAINT` はダブルバッファリングで島を描きます。
 
@@ -92,19 +109,19 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 
 ---
 
-## 7. Win32 メッセージ
+## 8. Win32 メッセージ
 
 | メッセージ | 用途 |
 | --- | --- |
 | `WM_PAINT` / `WM_ERASEBKGND` | 島の自前描画（背景消去は抑止） |
-| `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡 |
+| `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡。hover 開始で空き容量ツールチップを張り替える（#881） |
 | `WM_LBUTTONDOWN` | ドロップダウンを開く |
 | `WM_KEYDOWN` / `WM_GETDLGCODE` | 下矢印 / F4 / Space / Enter でドロップダウンを開く |
 | `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |
 
 ---
 
-## 8. 依存関係
+## 9. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
@@ -112,10 +129,14 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 | `gdiplus::AaCanvas` | 島の角丸不透明塗り・枠 |
 | `glass_buffer::{GlassBuffer, TextTheme}` | Mica 面への 32bpp DIB 描画とアルファ付きテキスト |
 | `components/menu_builder.rs` | ドロップダウン（`TrackPopupMenu`） |
+| `components/tooltip.rs` | 島の空き容量ツールチップ（矩形単位・ツール 1 個 #881） |
+| `presentation/utils.rs` | 容量取得 `disk_free_total` と文言整形 `format_disk_free_total`（#881） |
+| `infrastructure/drives_root_filesystem.rs` | 一括問い合わせを包む `with_fail_critical_errors`（#881） |
 
 ---
 
-## 9. リソース管理
+## 10. リソース管理
 
 - `state` は `GWLP_USERDATA` へ生ポインタで登録し、`Drop` で切り離してから `DestroyWindow` する（破棄後に `wnd_proc` が dangling を触らないため）。
 - `handle` は自前ウィンドウとして `Drop` で破棄します。
+- ツールチップは `state` が持つため、`DriveBar` の `Drop`（島の `DestroyWindow`）より**後**に破棄されます。ツールチップは親を共有する別のトップレベル窓なので順序に依存しません。

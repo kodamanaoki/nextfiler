@@ -187,6 +187,50 @@ pub fn local_disk_query_path(vpath: &VirtualPath) -> Option<PathBuf> {
     }
 }
 
+/// `GetDiskFreeSpaceExW` で `(空き, 総容量)` バイトを問い合わせる（#680 / #881）。取得失敗は `None`。
+/// 空きは呼び出し元に割り当て可能な量（クォータ反映）を使う。
+///
+/// ステータスバー（#680）とドライブバー（#881）の単一ソース。同期呼び出しのため、
+/// ナビゲーション・ドロップダウンを開く・hover 開始といった**節目でのみ**呼ぶこと
+/// （常時ポーリングしない）。未準備メディアや切断済みマップドライブを含み得る一括問い合わせは
+/// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
+/// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
+pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_to_caller = 0u64;
+    let mut total = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_to_caller),
+            Some(&mut total),
+            None,
+        )
+        .ok()?;
+    }
+    Some((free_to_caller, total))
+}
+
+/// `(空き, 総容量)` を「空き 120.5 GB / 全体 465.8 GB」へ整形する（#680 / #881）。
+///
+/// ステータスバーのディスクセグメントとドライブバー（ドロップダウン項目・ツールチップ）で
+/// 文言を共有するための単一ソース。
+pub fn format_disk_free_total(free: u64, total: u64) -> String {
+    crate::fl!(
+        "status-disk",
+        free = format_size(free),
+        total = format_size(total)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -70,6 +70,8 @@ sb.set_part_owner_draw(1);
 
 ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は UI スレッド上の同期呼び出しのため、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目でのみ行い、値は `UIState::disk_space`（`state.ui.disk_space`）に保持します。
 
+問い合わせ `utils::disk_free_total` と `status-disk` の整形 `utils::format_disk_free_total` は、ドライブバーの空き容量表示（#881・[drive_bar.md](drive_bar.md) §6）と共有する単一ソースです。ステータスバーは**現在ドライブ**ぶんだけを出し、ドライブごとの比較はドライブバーのドロップダウンが担います。
+
 インクリメンタルサーチ中は `keyboard/search.rs` が `set_text` で Part 0 を直接上書きし（`status-search`）、次に `update_status_info` が走るまで残ります。
 
 ### Part 1（オーナードロー）

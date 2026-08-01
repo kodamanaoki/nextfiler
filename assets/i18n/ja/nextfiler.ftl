@@ -87,7 +87,10 @@ status-items = {$count} 項目
 status-items-filtered = {$visible} / {$total} 項目
 status-selection = {$count} 個選択 ({$size})
 status-selection-simple = {$count} 個選択
+# ステータスバーとドライブバー（ドロップダウン項目 / ツールチップ）で共有（#680, #881）。
 status-disk = 空き {$free} / 全体 {$total}
+# ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。
+drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = フィルタ
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
