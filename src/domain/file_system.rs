@@ -22,26 +22,59 @@ impl FileType {
     }
 }
 
-/// ファイルシステムがパスの大文字小文字を区別するか（#970）。
+/// ファイルシステムが名前をどこまで同一視するか（#970 / #1162）。
 ///
-/// [`FileSystem::case_sensitivity`] が宣言し、パス同士の同一性を判定する側
-/// （一括リネームの衝突検出など）が [`key`](Self::key) で比較キーを作る。判定側が独自に
-/// 小文字化すると FS の実態とずれるため、正規化はこの型に集約する。
+/// [`FileSystem::name_equivalence`] が宣言し、名前やパスの同一性を判定する側
+/// （一括リネームの衝突検出、クラウド転送の宛先衝突検出など）が [`key`](Self::key) /
+/// [`name_key`](Self::name_key) で比較キーを作る。判定側が独自に小文字化すると FS の実態と
+/// ずれるため、正規化はこの型に集約する。
+///
+/// **宣言は「区別しない」側へ倒しすぎないこと。** 実態より粗く畳むと、別物どうしが衝突と
+/// 読まれて上書きの後始末が**無関係なファイルを消す**（[`RestCloudFileSystem`] の
+/// `commit_replace` は「既存」を削除する）。逆に細かすぎる宣言は衝突の見落としで、行き着く先は
+/// API の 409 エラー——実体は失われない。迷ったら細かい側が安全。
+///
+/// [`RestCloudFileSystem`]: crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaseSensitivity {
-    /// 大小を区別しない（Windows ローカル、および大小非区別のクラウド）。
-    /// `readme.txt` と `README.TXT` は同一のパスを指す。
-    Insensitive,
-    /// 大小を区別する（`sftp://` / `ftp://` / `webdav://` のサーバー側）。
+pub enum NameEquivalence {
+    /// 表記どおりに区別する（`sftp://` / `ftp://` / `webdav://` のサーバー側、Google Drive）。
     /// `readme.txt` と `README.TXT` は別々に共存できる。
-    Sensitive,
+    Exact,
+    /// 大小を区別しない（Windows ローカル、OneDrive / SharePoint / Dropbox）。
+    /// `readme.txt` と `README.TXT` は同一の名前を指す。
+    IgnoreCase,
+    /// 大小に加えて分音記号も区別しない（Box）。
+    /// `Test.txt` と `tèst.txt` は同一フォルダーに共存できない。
+    IgnoreCaseAndAccents,
 }
 
-impl CaseSensitivity {
+impl NameEquivalence {
+    /// 2 つの FS の規則を突き合わせ、**区別が細かいほう**を返す（フォルダー比較 / 同期）。
+    ///
+    /// 区別する FS（`sftp://` / `ftp://` / `webdav://`）では `README` と `readme` が別ファイルと
+    /// して共存でき、畳んで索引を作ると片方が上書きで消えて残りが「欠落」に見えてしまう。
+    /// 粗いほうへ倒すと実在する差分を取りこぼすため、常に細かい側を採る。
+    pub fn stricter(self, other: Self) -> Self {
+        if self.granularity() >= other.granularity() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// 区別の細かさ。大きいほど多くの名前を別物として扱う（[`stricter`](Self::stricter) 用）。
+    fn granularity(self) -> u8 {
+        match self {
+            Self::Exact => 2,
+            Self::IgnoreCase => 1,
+            Self::IgnoreCaseAndAccents => 0,
+        }
+    }
+
     /// パスを同一性比較用のキーへ正規化する。
     ///
-    /// 区切りは `/` に揃え、大小を区別しない FS ではさらに小文字化する。同じ集合を作る側と
-    /// 引く側が別々に正規化するとキーがずれて既存パスを取りこぼすため、双方が必ずこの
+    /// 区切りを `/` に揃えてから [`name_key`](Self::name_key) と同じ規則で畳む。同じ集合を
+    /// 作る側と引く側が別々に正規化するとキーがずれて既存パスを取りこぼすため、双方が必ずこの
     /// メソッドを通ること。
     ///
     /// **区切りを揃えるのは必須**: リモート FS（`sftp://` / `ftp://` / `webdav://`）のパスは
@@ -50,12 +83,36 @@ impl CaseSensitivity {
     /// するので気づきにくいが、**文字列キーはこれで必ず食い違う**。揃えないと、リモート FS
     /// では既存ファイル衝突をどのキーでも引けない。
     pub fn key(self, path: &Path) -> String {
-        let s = path.to_string_lossy().replace('\\', "/");
+        self.name_key(&path.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// **1 セグメントの実名**を同一性比較用のキーへ正規化する（#1153）。
+    ///
+    /// [`key`](Self::key) と違い区切りの正規化は行わない。名前の中の `/` `\` は
+    /// （そもそも大半の FS が受け付けないが）区切りではなく実文字として扱う。
+    pub fn name_key(self, name: &str) -> String {
         match self {
-            Self::Insensitive => s.to_lowercase(),
-            Self::Sensitive => s,
+            Self::Exact => name.to_string(),
+            Self::IgnoreCase => name.to_lowercase(),
+            Self::IgnoreCaseAndAccents => strip_diacritics(name).to_lowercase(),
         }
     }
+}
+
+/// NFD 展開して結合分音記号（U+0300–U+036F）を落とす（#1162）。
+///
+/// **この 1 ブロックしか落とさないのは意図的。** ここは Box の「アクセント非区別」に追随する
+/// ためのもので、`è` → `e`・`ă` → `a`（ピンイン声調も同じブロック）が対象。畳む範囲を広げると
+/// 別物を衝突と読む危険が増し、上書きが無関係なファイルを消しうる（[`NameEquivalence`] の注記）。
+///
+/// 特に**日本語の濁点・半濁点は落とさない**: NFD で `が` は `か` + U+3099 になるが、U+3099 は
+/// このブロックの外なので `か.txt` と `が.txt` は別名のまま残る。
+fn strip_diacritics(s: &str) -> String {
+    icu_normalizer::DecomposingNormalizer::new_nfd()
+        .normalize(s)
+        .chars()
+        .filter(|c| !matches!(c, '\u{0300}'..='\u{036F}'))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -254,18 +311,19 @@ pub trait FileSystem: Send + Sync {
         path.to_path_buf()
     }
 
-    /// パスの大文字小文字を区別する FS か（#970）。
+    /// 名前をどこまで同一視する FS か（#970 / #1162）。
     ///
-    /// 既定は [`CaseSensitivity::Insensitive`]（Windows ローカル FS の挙動）。大小を区別する
-    /// サーバー（`sftp://` / `ftp://` / `webdav://`）が [`CaseSensitivity::Sensitive`] を返し、
+    /// 既定は [`NameEquivalence::IgnoreCase`]（Windows ローカル FS の挙動）。大小を区別する
+    /// サーバー（`sftp://` / `ftp://` / `webdav://`）が [`NameEquivalence::Exact`] を返し、
     /// パス同一性を判定する側（一括リネームの衝突検出）が判定を切り替える。これが実態と
     /// ずれると、大小のみ変わる改名で既存ファイルとの衝突を検出できない。
     ///
-    /// 大小非区別のクラウド（OneDrive / SharePoint / Dropbox / Box）は既定のままでよい。
-    /// Google Drive は同名ファイルの共存自体を許すため、パスキーによる衝突検出では扱えず
-    /// 能力ベースの一意名解決（#774）の領分となる。ここでは既定のままとする。
-    fn case_sensitivity(&self) -> CaseSensitivity {
-        CaseSensitivity::Insensitive
+    /// OneDrive / SharePoint / Dropbox は既定のままでよい。Box は大小に加えて分音記号も
+    /// 区別しないため [`NameEquivalence::IgnoreCaseAndAccents`]（#1162）。Google Drive は
+    /// 同名ファイルの共存自体を許すため、パスキーによる衝突検出では扱えず能力ベースの
+    /// 一意名解決（#774）の領分となる——畳まない [`NameEquivalence::Exact`] を返す。
+    fn name_equivalence(&self) -> NameEquivalence {
+        NameEquivalence::IgnoreCase
     }
 
     /// Open a path for reading bytes
@@ -697,22 +755,22 @@ mod tests {
     }
 
     #[test]
-    fn case_sensitivity_key_normalizes_only_when_insensitive() {
+    fn name_equivalence_key_normalizes_only_when_insensitive() {
         // #970: 区別しない FS は小文字化、区別する FS は表記をそのまま比較キーにする。
         let upper = Path::new("C:\\d\\README.TXT");
         let lower = Path::new("C:\\d\\readme.txt");
         assert_eq!(
-            CaseSensitivity::Insensitive.key(upper),
-            CaseSensitivity::Insensitive.key(lower),
+            NameEquivalence::IgnoreCase.key(upper),
+            NameEquivalence::IgnoreCase.key(lower),
             "非区別では大小違いは同一キー"
         );
         assert_ne!(
-            CaseSensitivity::Sensitive.key(upper),
-            CaseSensitivity::Sensitive.key(lower),
+            NameEquivalence::Exact.key(upper),
+            NameEquivalence::Exact.key(lower),
             "区別する FS では別キー"
         );
         assert_eq!(
-            CaseSensitivity::Sensitive.key(upper),
+            NameEquivalence::Exact.key(upper),
             "C:/d/README.TXT",
             "区別する FS は大小を変えない（区切りだけ揃える）"
         );
@@ -721,7 +779,7 @@ mod tests {
     /// #970: 区切りは `/` に揃える。`Path::join` は `/` 区切りのリモートパスにも Windows の
     /// `\` を挿入するため、揃えないと同じ位置を指すパスが別キーになり衝突を引けない。
     #[test]
-    fn case_sensitivity_key_normalizes_separators() {
+    fn name_equivalence_key_normalizes_separators() {
         // `Path::join` が実際に作る形（`/d` + `B.TXT` → `/d\B.TXT`）と、列挙が返す形。
         let joined = Path::new("/d").join("B.TXT");
         assert_eq!(
@@ -729,13 +787,78 @@ mod tests {
             "/d\\B.TXT",
             "Windows の join は `\\` を挿入する（この前提が崩れたら本テストを見直す）"
         );
-        for case in [CaseSensitivity::Sensitive, CaseSensitivity::Insensitive] {
+        for case in [
+            NameEquivalence::Exact,
+            NameEquivalence::IgnoreCase,
+            NameEquivalence::IgnoreCaseAndAccents,
+        ] {
             assert_eq!(
                 case.key(&joined),
                 case.key(Path::new("/d/B.TXT")),
                 "区切り違いは同一キー: {case:?}"
             );
         }
+    }
+
+    /// #1162: Box の同値規則は大小に加えて分音記号も畳む。
+    #[test]
+    fn ignore_case_and_accents_folds_diacritics() {
+        let box_rule = NameEquivalence::IgnoreCaseAndAccents;
+        assert_eq!(
+            box_rule.name_key("Test.txt"),
+            box_rule.name_key("tèst.txt"),
+            "大小と分音記号の両方を無視して同一キー"
+        );
+        assert_eq!(
+            box_rule.name_key("ă.txt"),
+            box_rule.name_key("A.txt"),
+            "Box スタッフの挙動説明にある a / ă も同一"
+        );
+        assert_ne!(
+            NameEquivalence::IgnoreCase.name_key("Test.txt"),
+            NameEquivalence::IgnoreCase.name_key("tèst.txt"),
+            "大小だけ畳む規則では別キーのまま（#1153 時点の挙動＝この Issue のバグ）"
+        );
+    }
+
+    /// #1162: 合成済み（NFC）と分解済み（NFD）の同じ名前は同じキーになる。
+    ///
+    /// 宛先の一覧が返す表記と、こちらが送ろうとする名前の正規化形が揃っている保証は無い。
+    /// ずれると衝突を取りこぼす。
+    #[test]
+    fn ignore_case_and_accents_matches_across_nfc_and_nfd() {
+        let box_rule = NameEquivalence::IgnoreCaseAndAccents;
+        let nfc = "tèst.txt"; // U+00E8
+        let nfd = "te\u{0300}st.txt"; // e + U+0300
+        assert_ne!(nfc, nfd, "前提: 文字列としては別物");
+        assert_eq!(box_rule.name_key(nfc), box_rule.name_key(nfd));
+    }
+
+    /// #1162: 畳むのは結合分音記号（U+0300–U+036F）だけ。**日本語の濁点は落とさない。**
+    ///
+    /// 粗く畳みすぎると別物が衝突と読まれ、クラウド転送の上書きが無関係なファイルを消す。
+    #[test]
+    fn ignore_case_and_accents_keeps_japanese_voiced_marks_distinct() {
+        let box_rule = NameEquivalence::IgnoreCaseAndAccents;
+        assert_ne!(
+            box_rule.name_key("か.txt"),
+            box_rule.name_key("が.txt"),
+            "NFD の濁点 U+3099 は畳む対象外"
+        );
+        assert_ne!(
+            box_rule.name_key("ハ.txt"),
+            box_rule.name_key("パ.txt"),
+            "半濁点 U+309A も同じく対象外"
+        );
+    }
+
+    /// #1153: `name_key` は 1 セグメントの実名が対象で、区切りの正規化は行わない
+    /// （パス用の `key` との役割分担）。
+    #[test]
+    fn name_key_does_not_normalize_separators() {
+        let case = NameEquivalence::IgnoreCase;
+        assert_eq!(case.name_key("a\\b"), "a\\b");
+        assert_eq!(case.key(Path::new("a\\b")), "a/b");
     }
 
     // Two minimal stub types with different Rust types to simulate Local vs SharePoint.
@@ -783,10 +906,10 @@ mod tests {
     }
 
     #[test]
-    fn case_sensitivity_defaults_to_insensitive() {
+    fn name_equivalence_defaults_to_insensitive() {
         // #970: 既定は Windows ローカル FS の挙動。宣言しない FS は従来どおり非区別。
         let fs: Arc<dyn FileSystem> = Arc::new(FsA);
-        assert_eq!(fs.case_sensitivity(), CaseSensitivity::Insensitive);
+        assert_eq!(fs.name_equivalence(), NameEquivalence::IgnoreCase);
     }
 
     #[test]

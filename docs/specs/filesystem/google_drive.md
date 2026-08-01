@@ -33,7 +33,7 @@ pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
 `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` /
 `update_modified_time` の単位操作と、衝突検出の `find_existing`、`open_read` / `open_write` の
 橋渡し、および `item_name` / `duplicate_parent` / `requires_create_before_write` /
-`resolve_existing` / `case_sensitivity` / `is_same_item` などのポリシー hook である。
+`resolve_existing` / `name_equivalence` / `is_same_item` などのポリシー hook である。
 
 REST API レスポンスのデシリアライズに使用する内部 serde 型（`google_drive_filesystem/models.rs`）:
 

@@ -17,7 +17,7 @@
 use crate::application::wildcard::wildcard_to_regex;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{CaseSensitivity, ProgressInfo};
+use crate::domain::file_system::{NameEquivalence, ProgressInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -628,8 +628,8 @@ fn is_invalid_name(name: &str) -> bool {
 /// クロージャで、既存ファイル衝突検出に使う（テストは任意集合、presentation は
 /// ディレクトリ列挙のスナップショットか `fs.exists`）。
 ///
-/// `case` は対象 FS の大小区別（[`FileSystem::case_sensitivity`]）。バッチ内重複・既存衝突・
-/// 「自分自身への改名か」の判定はすべて [`CaseSensitivity::key`] のキーで行うため、
+/// `case` は対象 FS の大小区別（[`FileSystem::name_equivalence`]）。バッチ内重複・既存衝突・
+/// 「自分自身への改名か」の判定はすべて [`NameEquivalence::key`] のキーで行うため、
 /// 区別する FS では `readme.txt` → `README.TXT` が別パスとして扱われ、既存衝突の検査対象に
 /// なる（#970）。`exists` を集合引きで組む呼び出し側は、その集合も**同じ `case`** で正規化
 /// すること。ずれると大小違いの既存ファイルを取りこぼす。
@@ -645,7 +645,7 @@ pub fn build_plan<E>(
     items: &[(PathBuf, String)],
     rule: &dyn RenameRule,
     scope: ExtensionScope,
-    case: CaseSensitivity,
+    case: NameEquivalence,
     exists: E,
 ) -> RenamePlan
 where
@@ -934,7 +934,7 @@ mod tests {
     where
         E: Fn(&Path) -> bool,
     {
-        build_plan(items, rule, scope, CaseSensitivity::Insensitive, exists)
+        build_plan(items, rule, scope, NameEquivalence::IgnoreCase, exists)
     }
 
     // ---- RenameRule / FixedStringReplace ----
@@ -1692,7 +1692,7 @@ mod tests {
 
     /// 大小を区別しない FS では、大小だけが変わる改名は「自分自身」なので、既存パスが全て
     /// 存在する状況でも [`ConflictKind::ExistsOnDisk`] にしない
-    /// （[`CaseSensitivity::Insensitive`] のキーが大小を無視する）。
+    /// （[`NameEquivalence::IgnoreCase`] のキーが大小を無視する）。
     /// 置換ルールでの同じ性質は `plan_case_only_rename_is_ok_despite_exists` が見ている。
     /// [`ConvertCase`] は**ほぼ全件がこの経路**を通るため、変換ルール側でも固定しておく。
     #[test]
@@ -1721,7 +1721,7 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            CaseSensitivity::Sensitive,
+            NameEquivalence::Exact,
             |p| p == existing,
         );
         assert_eq!(plan.entries[0].new_name, "A.TXT");
@@ -1736,13 +1736,13 @@ mod tests {
     /// #970: リモート FS（`/` 区切り）でも既存衝突を引けること。
     ///
     /// `build_plan` の新パスは `Path::join` 由来で `\` を含む（`/d` + `README.TXT` →
-    /// `/d\README.TXT`）ため、ダイアログと同じく [`CaseSensitivity::key`] で正規化した集合で
+    /// `/d\README.TXT`）ため、ダイアログと同じく [`NameEquivalence::key`] で正規化した集合で
     /// 引かないと、区切りの違いだけで衝突を取りこぼす。`sftp://` / `webdav://` は
     /// まさにこの形のパスを扱うので、本 Issue の受け入れ条件そのもの。
     #[test]
     fn plan_detects_existing_conflict_on_slash_separated_remote_paths() {
         use std::collections::HashSet;
-        let case = CaseSensitivity::Sensitive;
+        let case = NameEquivalence::Exact;
         // ダイアログの `collect_existing` 相当（列挙結果を同じキーで正規化した集合）。
         let existing: HashSet<String> = ["/d/readme.txt", "/d/README.TXT"]
             .iter()
@@ -1769,7 +1769,7 @@ mod tests {
     #[test]
     fn plan_detects_existing_conflict_on_remote_paths_when_case_insensitive() {
         use std::collections::HashSet;
-        let case = CaseSensitivity::Insensitive;
+        let case = NameEquivalence::IgnoreCase;
         let existing: HashSet<String> = ["/d/a.txt", "/d/b.txt"]
             .iter()
             .map(|p| case.key(Path::new(p)))
@@ -1798,7 +1798,7 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            CaseSensitivity::Sensitive,
+            NameEquivalence::Exact,
             // 旧パス自身は存在するが、新名（大小違い）は存在しない。
             |p| p == Path::new("C:\\d\\a.txt"),
         );
@@ -2013,7 +2013,7 @@ mod tests {
             &items(&[("C:\\d\\AX.txt", "AX.txt"), ("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
-            CaseSensitivity::Sensitive,
+            NameEquivalence::Exact,
             |_| false,
         );
         assert_eq!(plan.entries[0].new_name, "A.txt");

@@ -2017,6 +2017,7 @@ dependencies = [
  "hadris-iso",
  "i18n-embed",
  "i18n-embed-fl",
+ "icu_normalizer",
  "log",
  "lz4_flex",
  "md5",

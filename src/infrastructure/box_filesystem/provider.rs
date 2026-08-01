@@ -1,12 +1,10 @@
 use super::models::{BoxEntry, BoxFolderItems, BoxUploadResult, BoxUploadSession, ROOT_ID};
 use crate::domain::error::AppError;
-use crate::domain::file_system::FileItem;
+use crate::domain::file_system::{FileItem, NameEquivalence};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
-use crate::infrastructure::rest_cloud_filesystem::{
-    CloudHttp, CloudProvider, RestCloudFileSystem, name_key,
-};
+use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -423,7 +421,7 @@ impl CloudProvider for BoxProvider {
     /// フラット id 系なので合成パスは有効な id にならない。子を列挙して名前一致を引く
     /// （`resolve_existing` と同じ手段・#1153）。
     ///
-    /// 照合は完全一致ではなく [`case_sensitivity`](CloudProvider::case_sensitivity) の規則
+    /// 照合は完全一致ではなく [`name_equivalence`](CloudProvider::name_equivalence) の規則
     /// （Box は大小非区別）で行う。完全一致だと、既存 `Report.txt` に `report.txt` を送っても
     /// 「衝突なし」と読んでしまい、確認を出さないまま Box 側の 409（`item_name_in_use`）で
     /// 失敗する——つまり**普通の衝突で確認が迂回される**。
@@ -433,13 +431,14 @@ impl CloudProvider for BoxProvider {
         dir: &'a Path,
         name: &'a str,
     ) -> Result<Option<FileItem>, AppError> {
-        let key = name_key(self.case_sensitivity(), name);
+        let equivalence = self.name_equivalence();
+        let key = equivalence.name_key(name);
         let mut cursor: Option<String> = None;
         loop {
             let (page, next) = self.list_page(http, dir, cursor.take()).await?;
             if let Some(found) = page
                 .into_iter()
-                .find(|i| name_key(self.case_sensitivity(), &i.name) == key)
+                .find(|i| equivalence.name_key(&i.name) == key)
             {
                 return Ok(Some(found));
             }
@@ -499,6 +498,22 @@ impl CloudProvider for BoxProvider {
     }
 
     // ─── ポリシー hook（フラット id 系）───────────────────────────────────
+
+    /// Box は同一フォルダー内の名前を**大小に加えて分音記号も非区別**で一意にする（#1162）。
+    ///
+    /// 根拠は Box Community の Box スタッフによる明言:
+    /// 「File/folder names are case-insensitive (no distinction between "a" and "A") and
+    /// accent-insensitive (no distinction between "a" and "ă")」
+    /// <https://community.box.com/end-user-forum-26/using-pinyin-in-filenames-3217>
+    ///
+    /// 大小だけの宣言（#1153 の到達点）では、既存 `Test.txt` に `tèst.txt` を送っても
+    /// 「衝突なし」と読み、**上書き確認を出さないまま** Box の 409（`item_name_in_use`）で
+    /// 失敗していた。畳む範囲は
+    /// [`NameEquivalence::IgnoreCaseAndAccents`](crate::domain::file_system::NameEquivalence)
+    /// の注記どおり結合分音記号のみで、Box の実装より粗くならないようにしてある。
+    fn name_equivalence(&self) -> NameEquivalence {
+        NameEquivalence::IgnoreCaseAndAccents
+    }
 
     /// 同一判定は id で行う。`box://{id}` と裸 id（ナビゲーション経由）が混在するため、
     /// パスの文字列比較では同じ項目を取り逃す（#1153）。

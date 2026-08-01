@@ -25,7 +25,7 @@ pub use pool::ConnectionPool;
 use crate::domain::connection_provider::ConnectionProvider;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CaseSensitivity, FileItem, FileSystem, ListingSink, ProgressInfo, TransferDest, TrashedItem,
+    FileItem, FileSystem, ListingSink, NameEquivalence, ProgressInfo, TransferDest, TrashedItem,
     WritableFileSystem,
 };
 use std::io::{Read, Write};
@@ -106,8 +106,8 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
     }
 
     /// 大小区別はプロトコル固有点なので provider の宣言をそのまま公開する（#970）。
-    fn case_sensitivity(&self) -> CaseSensitivity {
-        self.pool.provider().case_sensitivity()
+    fn name_equivalence(&self) -> NameEquivalence {
+        self.pool.provider().name_equivalence()
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -327,9 +327,9 @@ mod tests {
     /// #970: 接続型プロトコルは既定で大小を区別する。ここがずれると一括リネームの
     /// 衝突検出が `readme.txt` → `README.TXT` を「自分自身」と誤認する。
     #[test]
-    fn test_case_sensitivity_follows_provider() {
+    fn test_name_equivalence_follows_provider() {
         let fs = fs_with(MockRemote::with_dirs(&["/"]));
-        assert_eq!(fs.case_sensitivity(), CaseSensitivity::Sensitive);
+        assert_eq!(fs.name_equivalence(), NameEquivalence::Exact);
     }
 
     #[test]

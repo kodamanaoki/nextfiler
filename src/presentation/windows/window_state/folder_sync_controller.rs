@@ -13,7 +13,6 @@
 //! [`on_scan_complete`]: FolderSyncController::on_scan_complete
 
 use super::{FileOperationController, WindowState};
-use crate::application::folder_compare::compare_case;
 use crate::application::folder_sync::{SyncScan, paths_overlap};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
@@ -63,7 +62,9 @@ impl FolderSyncController {
             && paths_overlap(
                 source.get_current_path(),
                 target.get_current_path(),
-                compare_case(source_fs.case_sensitivity(), target_fs.case_sensitivity()),
+                source_fs
+                    .name_equivalence()
+                    .stricter(target_fs.name_equivalence()),
             )
         {
             if let Some(toast) = &mut state.ui.toast_manager {

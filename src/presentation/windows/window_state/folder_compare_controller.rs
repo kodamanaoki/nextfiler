@@ -8,7 +8,7 @@
 //! 「どのペインを比較相手にするか」「ダイアログをどう挟むか」だけを担う。
 
 use super::{StatusUiController, WindowState};
-use crate::application::folder_compare::{FolderIndex, compare_case};
+use crate::application::folder_compare::FolderIndex;
 use crate::domain::file_system::FileType;
 use windows::Win32::Foundation::HWND;
 
@@ -42,14 +42,12 @@ impl FolderCompareController {
         let Some(other_view) = &other_pane.active_tab().list_view else {
             return;
         };
-        // 名前照合の大小区別は両ペインの FS 能力から決める（#970 の規約に従い、判定側で
+        // 名前照合の同一性規則は両ペインの FS 能力から決める（#970 の規約に従い、判定側で
         // 独自に小文字化しない）。ペインごとに別の FS を開いていることがあるため両方見る。
-        let case = compare_case(
-            state.ui.pane_manager.panes[active_index]
-                .get_current_fs()
-                .case_sensitivity(),
-            other_pane.get_current_fs().case_sensitivity(),
-        );
+        let case = state.ui.pane_manager.panes[active_index]
+            .get_current_fs()
+            .name_equivalence()
+            .stricter(other_pane.get_current_fs().name_equivalence());
         let mut index = FolderIndex::new(case);
         // 相手側は**フィルタを無視した全項目**で索引する。逆ペインで `*.jpg` を絞り込んだまま
         // 比較すると、隠れているだけの `a.txt` が索引に無く「逆ペインに無い」と誤マークされ、

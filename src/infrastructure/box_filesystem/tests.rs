@@ -773,6 +773,97 @@ fn copy_items_detects_conflict_ignoring_case() {
     copy.assert();
 }
 
+/// 分音記号だけ違う同名も衝突として検出する（#1162）。
+///
+/// Box は名前を大小非区別に**加えてアクセント非区別**で一意にする（Box スタッフ談:
+/// 「File/folder names are case-insensitive ... and accent-insensitive」）。既存 `Test.txt` へ
+/// `tèst.txt` を送るのは Box にとって普通の衝突で、大小しか畳まない照合では「衝突なし」と読み、
+/// 確認を出さないまま 409（`item_name_in_use`）で失敗していた。
+#[test]
+fn copy_items_detects_conflict_ignoring_accents() {
+    let mut server = Server::new();
+    let _listing = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":1,"offset":0,"limit":1000,"entries":[
+                {"type":"file","id":"9","name":"Test.txt","size":2}
+            ]}"#,
+        )
+        .expect_at_least(1)
+        .create();
+    let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
+    let copy = server.mock("POST", "/files/10/copy").expect(0).create();
+
+    let fs = create_test_fs(&server.url());
+    // スキップを選ぶ delegate。衝突として検出できていれば 1 リクエストも投げない。
+    let ui = crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Skip);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["tèst.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("skip should not fail the operation");
+
+    copy.assert();
+}
+
+/// 「両方残す」の空き名判定も同じ同値規則を共有する（#1162）。
+///
+/// 宛先に `Test.txt` と `Test~1.txt` があるところへ `tèst.txt` を「両方残す」で送ると、
+/// `tèst~1.txt` は Box から見て `Test~1.txt` と同じ名前なので空いていない。規則が共有されて
+/// いれば `tèst~2.txt` まで進む。検出だけ直して空き名判定が取り残されると、確認は出るのに
+/// 選んだ結果が 409 で失敗する。
+#[test]
+fn copy_items_keep_both_skips_names_taken_ignoring_accents() {
+    let mut server = Server::new();
+    let _listing = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":2,"offset":0,"limit":1000,"entries":[
+                {"type":"file","id":"9","name":"Test.txt","size":2},
+                {"type":"file","id":"11","name":"Test~1.txt","size":2}
+            ]}"#,
+        )
+        .expect_at_least(1)
+        .create();
+    let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "name": "tèst~2.txt",
+        })))
+        .with_status(201)
+        .with_body(r#"{"type":"file","id":"100","name":"tèst~2.txt"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::KeepBoth);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["tèst.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("keep both should succeed");
+
+    copy.assert();
+}
+
 /// 「両方残す」は `resolve_duplicate_name` で決めた別名を copy の `name` に載せる。
 #[test]
 fn copy_items_keep_both_sends_the_resolved_name() {

@@ -434,8 +434,8 @@ impl CloudProvider for GoogleDriveProvider {
     /// 名前の同一性は**大小を区別する**（#1153 / #970）。`find_existing` の `name = '...'`
     /// クエリが大小を区別するのと揃える——ここを非区別にすると、空き名の判定だけが緩くなって
     /// 検出と食い違う。
-    fn case_sensitivity(&self) -> crate::domain::file_system::CaseSensitivity {
-        crate::domain::file_system::CaseSensitivity::Sensitive
+    fn name_equivalence(&self) -> crate::domain::file_system::NameEquivalence {
+        crate::domain::file_system::NameEquivalence::Exact
     }
 
     /// 同一判定は id で行う。`gdrive://{id}` と裸 id（ナビゲーション経由）が混在するため、
