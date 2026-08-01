@@ -249,8 +249,8 @@ FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」
 - **キー**: コマンドキー方式で `Z` = Undo、`Y` = Redo（`keyboard/binding.rs` の `BINDINGS`、
   `KEY_Z`/`KEY_Y`）。`Ctrl`+英字はインクリメンタルサーチの予約なので `Ctrl+Z`/`Ctrl+Y` は無い。
   ツリーフォーカス時はリストへ流さないコマンドキー扱い。
-- **メニュー**: Edit メニューの「取り消し(Z)」/「やり直し(Y)」（`IDM_EDIT_UNDO` = 129 /
-  `IDM_EDIT_REDO` = 130）。`command_handler/file_ops.rs` が同じ `perform_undo`/`perform_redo` を呼ぶ。
+- **メニュー**: Edit メニューの「取り消し(Z)」/「やり直し(Y)」（`IDM_EDIT_UNDO` /
+  `IDM_EDIT_REDO`）。`command_handler/file_ops.rs` が同じ `perform_undo`/`perform_redo` を呼ぶ。
 - **進捗ラベル**: 逆操作・再適用ジョブには `progress-operation-undo`（「取り消し中...」）/
   `progress-operation-redo`（「やり直し中...」）を表示する。
 - **toast 通知**: 履歴端・非可逆・対象不在をユーザーへ知らせる。

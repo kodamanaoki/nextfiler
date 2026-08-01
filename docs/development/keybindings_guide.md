@@ -142,17 +142,22 @@ Windows はメニュー活性化の要否を入力キュー側で追跡してお
 
 ### ステップ 1: Command ID を用意する
 
-`src/presentation/components/menu.rs` の `define_menu_ids!` ブロック内に `IDM_*` を採番します
+`src/presentation/components/menu.rs` の `define_menu_ids!` ブロック内に `IDM_*` を宣言します
 （`IDM_*` の定義はここが正典。マクロの外に `pub const` で書くと重複検査から漏れます）。
-既存のメニュー/コマンドに相当するものがあれば再利用します。**採番は `ALL_MENU_IDS` の最大値 + 1**
-にしてください（欠番を埋めても構いませんが、空きは `ALL_MENU_IDS` を見て確かめること。ここに
-一覧を書き写すと採番のたびに古くなります）。`0x8000` 以降はシェルコンテキストメニュー用の帯なので
-使いません。
+既存のメニュー/コマンドに相当するものがあれば再利用します。**値は書きません**——意味の近い並びへ
+`IDM_FILE_HASH;` のように 1 行足すだけで、マクロが宣言順に採番します（#1158）。
 
-値の重複はコンパイルでは検出されませんが、`menu` モジュールの `menu_ids_are_unique` テストが
-`define_menu_ids!` の生成する `ALL_MENU_IDS` 全件を検査して落とします（#1015。#862 では
-`IDM_EDIT_CUT` との衝突が実機で Shift+Delete の誤動作として現れました）。`command_registry` の
-`ids_are_unique` はレジストリへの重複掲載のみを見ます。
+手書きの「最大値 + 1」をやめたのは、**並行 PR で破れる**ためです。各 PR は自分のブランチで最大値を
+見るので全員が同じ番号を採り、それぞれのブランチでは緑のまま、マージ後に初めて衝突します
+（#1156 では 3 本の PR が揃って同じ id を採り、`origin/main` 由来の全ブランチの CI が赤くなりました）。
+宣言順の自動採番なら、別々の位置へ追記したブランチ同士がマージされても値は自動的に一意になります。
+
+途中へ挿入すると後続の id の値はずれますが、値はどこにも永続化していない（設定の `[keybindings]` は
+コマンド**名**で引く）うえ参照はすべて定数経由なので影響しません。生の数値直書きは
+`command_registry` の `registry_ids_are_defined_in_menu` が禁じています。値の重複自体は
+`menu_ids_are_unique`、採番方式の崩れは `menu_ids_are_a_contiguous_block_from_base` が落とします
+（#1015 / #1158。#862 では `IDM_EDIT_CUT` との衝突が実機で Shift+Delete の誤動作として現れました）。
+`command_registry` の `ids_are_unique` はレジストリへの重複掲載のみを見ます。
 
 ### ステップ 2: 仮想キーコード定数を追加する
 

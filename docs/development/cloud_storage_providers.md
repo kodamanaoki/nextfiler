@@ -596,8 +596,8 @@ SchemeDescriptor {
 ### Step 7: ログイン / ログアウトのコマンドハンドラー
 
 1. **`src/presentation/components/menu.rs`** — `define_menu_ids!` ブロック内に
-   `IDM_NET_MYSERVICE_LOGIN` / `…_LOGOUT` を定義する（採番は `ALL_MENU_IDS` の最大値 + 1。
-   重複は `menu_ids_are_unique` テストが落とす）。
+   `IDM_NET_MYSERVICE_LOGIN` / `…_LOGOUT` を定義する（**値は書かない**。マクロが宣言順に
+   採番する。#1158）。
 2. **`src/presentation/command_handler/network.rs`** — ハンドラーを追加し、
    `state.services.auth_services.get(ServiceType::MyService)` で `AuthService` を引いて
    `AuthenticationOrchestrator::run_login(…, ServiceType::MyService)` を呼ぶ（既存サービスの
