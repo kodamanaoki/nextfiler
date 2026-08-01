@@ -303,6 +303,39 @@ fn presence_from_error(code: u32) -> PathPresence {
     }
 }
 
+/// verbatim 化すると**意味が変わる**パスか（#1198・PR#1204 レビュー指摘）。
+///
+/// `\\?\` を付けると OS はパスを一切正規化しなくなる。通常名前空間が黙って行っている解決に
+/// 依存したパスをそのまま verbatim 化すると、**別のものを照会して健在なフォルダーを `Missing` に
+/// 化けさせる**。実機で確かめた差は次のとおり（`foo\bar` だけが実在する状態での `GetFileAttributesW`）:
+///
+/// | パス | 通常 | verbatim | `Path::exists()`（置き換え前） |
+/// | --- | --- | --- | --- |
+/// | `foo.\bar`（中間の末尾ピリオド） | OK | err=3 | true |
+/// | `foo \bar`（中間の末尾スペース） | err=3 | err=3 | false |
+/// | `foo\bar.`（末尾ピリオド） | OK | err=2 | true |
+/// | `foo\bar `（末尾スペース） | OK | err=2 | true |
+/// | `foo\.\bar` | OK | err=3 | true |
+///
+/// 置き換え前の `Path::exists()` は通常名前空間の結果と一致する。それを維持するため、
+/// **セグメントが `.` / `..` そのもの**か、**末尾がピリオドまたはスペース**なら変換しない。
+/// 変換しなくても短いパスは通常どおり照会できる（失うのは `MAX_PATH` 超での長パス対応だけで、
+/// この種の名前と長パスが同時に来ることは実質無い）。
+///
+/// 判定に [`std::path::Path::components`] は**使えない**。途中の `.` は正規化されて列挙されない
+/// ため（`C:\foo\.\bar` は `foo`, `bar` の 2 つになる）ガードを素通りする。生の UTF-16 コード単位を
+/// 見るので、サロゲートを壊すこともない（区切りも `.` もスペースも ASCII なので、サロゲートの
+/// 下位単位と取り違える余地が無い）。
+fn relies_on_win32_normalization(units: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    const SPACE: u16 = b' ' as u16;
+    units
+        .split(|&u| u == b'\\' as u16 || u == b'/' as u16)
+        .any(|seg| {
+            seg == [DOT] || seg == [DOT, DOT] || matches!(seg.last(), Some(&DOT) | Some(&SPACE))
+        })
+}
+
 /// パスを Win32 へ渡す UTF-16（NUL 終端）へ変換する。可能なら **extended-length 形式**
 /// （`\\?\C:\…` / `\\?\UNC\server\share\…`）にする（#1198・PR#1204 レビュー指摘）。
 ///
@@ -324,13 +357,7 @@ fn presence_from_error(code: u32) -> PathPresence {
 ///
 /// - 相対パス（アーカイブ内部パス等）— 起点が無いので verbatim 化できない
 /// - 既に `\\?\` / `\\.\` で始まるもの — 二重に付けない
-/// - `.` / `..` を含むもの — 解決されないまま照会されると別物になる
-///
-/// `.` / `..` の判定に [`std::path::Path::components`] は**使えない**（レビュー指摘 P2）。
-/// 途中の `.` は正規化されて列挙されないため（`C:\foo\.\bar` は `foo`, `bar` の 2 つになる）、
-/// ガードを素通りして `\\?\C:\foo\.\bar` が出来上がる。verbatim では `.` が解決されないので、
-/// 従来 `Path::exists()` で在ったパスが `Missing` に化ける。生のコード単位で区切りに挟まれた
-/// セグメントを見る（[`has_dot_segment`]）。
+/// - 通常名前空間の正規化に依存するもの（[`relies_on_win32_normalization`]）
 ///
 /// # 組み立ては UTF-16 コード単位のまま行う（レビュー指摘 P2）
 ///
@@ -339,18 +366,6 @@ fn presence_from_error(code: u32) -> PathPresence {
 /// フォルダーが `Missing` に化ける）。同じ境界は `terminal_launch.rs` の
 /// `lone_surrogates_in_folder_names_survive` でも守っている。接頭辞の付加も `/`→`\` の置換も
 /// ASCII のコード単位だけを触るので、サロゲートに触れずに済む。
-/// 区切り（`\` / `/`）で挟まれたセグメントに `.` か `..` が現れるか（#1198・PR#1204 レビュー指摘）。
-///
-/// [`std::path::Path::components`] は途中の `.` を正規化して落としてしまうため、verbatim 化して
-/// よいかの判定には使えない。生の UTF-16 コード単位を見るので、サロゲートを壊すこともない
-/// （区切りも `.` も ASCII なので、サロゲートの下位単位と取り違える余地が無い）。
-fn has_dot_segment(units: &[u16]) -> bool {
-    const DOT: u16 = b'.' as u16;
-    units
-        .split(|&u| u == b'\\' as u16 || u == b'/' as u16)
-        .any(|seg| seg == [DOT] || seg == [DOT, DOT])
-}
-
 fn verbatim_wide(path: &std::path::Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Prefix};
@@ -372,8 +387,8 @@ fn verbatim_wide(path: &std::path::Path) -> Vec<u16> {
     if !path.is_absolute() {
         return terminated(units);
     }
-    // `.` / `..` が残っていると verbatim 化で意味が変わる（verbatim では解決されない）。
-    if has_dot_segment(&units) {
+    // 通常名前空間の正規化に依存するパスは verbatim 化すると別のものを指す。
+    if relies_on_win32_normalization(&units) {
         return terminated(units);
     }
 
@@ -516,9 +531,15 @@ mod tests {
         assert_eq!(text(r"C:/foo/./bar"), r"C:/foo/./bar");
         assert_eq!(text(r"\\server\share\.\foo"), r"\\server\share\.\foo");
         assert_eq!(text(r"C:\foo\bar\.."), r"C:\foo\bar\..");
-        // 名前の一部としての `.` は変換を妨げない（セグメント全体が `.` のときだけ）。
-        assert_eq!(text(r"C:\foo.\bar"), r"\\?\C:\foo.\bar");
+        // **セグメント末尾のピリオド / スペースも通常名前空間で落とされる**ので変換しない。
+        // verbatim 化すると `foo.` を文字どおり探して、実在する `foo` を取り逃がす。
+        assert_eq!(text(r"C:\foo.\bar"), r"C:\foo.\bar");
+        assert_eq!(text(r"C:\foo\bar."), r"C:\foo\bar.");
+        assert_eq!(text("C:\\foo\\bar "), "C:\\foo\\bar ");
+        assert_eq!(text("C:\\foo \\bar"), "C:\\foo \\bar");
+        // 名前の**途中**のピリオド／スペースは正規化されないので変換してよい。
         assert_eq!(text(r"C:\a.b\..c\d..e"), r"\\?\C:\a.b\..c\d..e");
+        assert_eq!(text("C:\\a b\\c d"), "\\\\?\\C:\\a b\\c d");
         // 相対パス（アーカイブ内部パス等）は起点が無いので変換できない。
         assert_eq!(text(r"docs\readme.txt"), r"docs\readme.txt");
     }
@@ -543,6 +564,46 @@ mod tests {
         // 実在しないものは `.` を挟んでも Missing のまま（ガードで甘くなっていない）。
         let gone = tmp.path().join("foo").join(".").join("no-such-child");
         assert_eq!(path_presence(&gone), PathPresence::Missing);
+    }
+
+    /// 末尾ピリオド / スペースを含むパスで、通常名前空間の解決結果を変えないこと（PR#1204 レビュー指摘）。
+    ///
+    /// 通常名前空間はセグメント末尾のピリオド・スペースを落とすので `foo.\bar` は `foo\bar` を指す。
+    /// verbatim 化するとその正規化が無効になり、実在する `foo` を取り逃がして `Missing` になる。
+    /// **実在する `foo` を `foo.` 経由で照会する**形で、置き換え前の `Path::exists()` と同じ答えに
+    /// なることを実ファイルシステム上で固定する。
+    #[test]
+    fn path_presence_matches_win32_normalization_for_trailing_dot_and_space() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("foo").join("bar")).expect("create_dir_all");
+
+        // 中間セグメントの末尾ピリオド: 通常名前空間では `foo\bar` に解決される。
+        let via_dot = tmp.path().join("foo.").join("bar");
+        assert_eq!(path_presence(&via_dot), PathPresence::Present);
+        // 末尾セグメントのピリオド / スペースも同様。
+        assert_eq!(
+            path_presence(&tmp.path().join("foo").join("bar.")),
+            PathPresence::Present
+        );
+        assert_eq!(
+            path_presence(&tmp.path().join("foo").join("bar ")),
+            PathPresence::Present
+        );
+
+        // いずれも置き換え前の判定（`Path::exists()`）と一致していること。
+        for p in [
+            via_dot,
+            tmp.path().join("foo").join("bar."),
+            tmp.path().join("foo").join("bar "),
+            // 中間セグメントの末尾スペースは通常名前空間でも解決されない（＝どちらも「無い」）。
+            tmp.path().join("foo ").join("bar"),
+        ] {
+            assert_eq!(
+                path_presence(&p) != PathPresence::Missing,
+                p.exists(),
+                "{p:?} は Path::exists() と同じ答えになるべき"
+            );
+        }
     }
 
     /// 妥当な UTF-16 でないフォルダー名（未対のサロゲート）を欠落させないこと（PR#1204 レビュー指摘）。
