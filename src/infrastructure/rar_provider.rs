@@ -1,5 +1,7 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
+// `unrar` の `file_time` は MS-DOS の日付/時刻ビット列 (u32)。タイムゾーン情報を持たない
+// 現地時刻なので `dos_bits_to_system_time` が現地時刻として解釈する（#1154）。
 use crate::infrastructure::dos_time::dos_bits_to_system_time;
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,8 +15,6 @@ fn normalize_path(name: &str) -> String {
     name.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-// unrar の file_time は DOS date/time 形式 (u32)。タイムゾーン情報を持たない現地時刻なので
-// dos_time 側で現地時刻として解釈する（#1154）。
 impl ArchiveProvider for RarArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["rar"]

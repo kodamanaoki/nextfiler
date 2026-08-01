@@ -468,7 +468,10 @@ mod tests {
             .into_iter()
             .find(|e| e.name == "stamped.txt")
             .expect("エントリが見つからない");
-        assert_eq!(local_wall_clock(in_dir.last_modified), "2026-07-30 18:45:00");
+        assert_eq!(
+            local_wall_clock(in_dir.last_modified),
+            "2026-07-30 18:45:00"
+        );
     }
 
     /// `SystemTime` を表示側と同じ現地時刻の壁時計文字列へ戻す。
