@@ -1,11 +1,12 @@
 use super::{KeyHandler, KeyboardStateProvider};
 use crate::presentation::components::menu::{IDM_CLOUD_MANAGE, IDM_VIEW_PREVIEW};
+use crate::presentation::keyboard::binding;
 use crate::presentation::keyboard::constants::KEY_Q;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_F4, VK_F11, VK_INSERT, VK_NEXT, VK_PRIOR, VK_TAB,
+    VK_F4, VK_F11, VK_INSERT, VK_MENU, VK_NEXT, VK_PRIOR, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_COMMAND};
 
@@ -51,6 +52,21 @@ impl KeyHandler for GlobalKeyHandler {
             return true;
         }
 
+        // 束縛テーブルのうち「テキスト入力中でも効かせる」コマンド（#906 のショートカット一覧）。
+        // 上の `Shift+Q` / `F11` と違い chord は固定で持たず表から引くので、#41 で再割当しても
+        // 追随する。ここで拾うのは、フォーカス判定より手前でないとアドレスバーや Omnibar の
+        // 各モードで専用ハンドラに消費され、束縛テーブルまで届かないため。
+        let chord = binding::Chord {
+            key: vkey,
+            ctrl: ctrl_pressed,
+            shift: shift_pressed,
+            alt: provider.get_key_state(VK_MENU.0 as i32) < 0,
+        };
+        if let Some(id) = binding::focus_independent_command_for(chord) {
+            provider.send_message(self.main_hwnd, WM_COMMAND, WPARAM(id), LPARAM(0));
+            return true;
+        }
+
         // Tab キーの処理
         if vkey == VK_TAB.0 {
             send_key_event_via(provider, self.main_hwnd, vkey);
@@ -86,6 +102,7 @@ impl KeyHandler for GlobalKeyHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::components::menu::IDM_HELP_SHORTCUTS;
     use crate::presentation::keyboard::constants::{
         KEY_1, KEY_2, KEY_3, KEY_4, KEY_A, KEY_K, KEY_Z,
     };
@@ -135,7 +152,7 @@ mod tests {
     /// 通らなかったキーは `false` を返してフォーカス別ハンドラへ落ちる。
     #[test]
     fn global_key_routing_table() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_F5};
 
         let cases: &[Case] = &[
             // --- テーブルを経由せず固定コマンドを送るキー ---
@@ -178,6 +195,25 @@ mod tests {
                 From::Other,
                 Outcome::Command(IDM_VIEW_PREVIEW),
                 "F11 は修飾非依存",
+            ),
+            // ショートカット一覧（#906）。フォーカスがどこでも（＝リストビュー由来でなくても）
+            // グローバル段で拾う。アドレスバー / Omnibar では専用ハンドラに消費されて
+            // 束縛テーブルまで届かないため、ここで拾わないと開けない。
+            (
+                VK_F1.0,
+                false,
+                false,
+                From::Other,
+                Outcome::Command(IDM_HELP_SHORTCUTS),
+                "F1 = ショートカット一覧（入力欄にフォーカスがあっても効く）",
+            ),
+            (
+                VK_F1.0,
+                true,
+                true,
+                From::Other,
+                Outcome::Command(IDM_HELP_SHORTCUTS),
+                "修飾フォールバックで Ctrl+Shift+F1 も同じコマンドへ",
             ),
             // --- メインウィンドウへ転送するキー ---
             (
@@ -303,6 +339,51 @@ mod tests {
                     char::from(vkey as u8)
                 );
             }
+        }
+    }
+
+    /// グローバル段が束縛テーブルから拾うのは [`FOCUS_INDEPENDENT_COMMANDS`] だけ（#906）。
+    ///
+    /// 他のファンクションキー束縛（`F2` = その場編集 / `F3` = Quick Look / `F5` = 更新）まで
+    /// ここで拾ってしまうと、アドレスバーでパスを打っている最中に一覧が動いたり編集が始まったり
+    /// する。フォーカス別ハンドラへ落ちる（＝リスト / ツリーでだけ効く）ことを固定する。
+    ///
+    /// [`FOCUS_INDEPENDENT_COMMANDS`]: crate::presentation::keyboard::binding::FOCUS_INDEPENDENT_COMMANDS
+    #[test]
+    fn only_the_allowlisted_command_is_taken_globally() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F2, VK_F3, VK_F5};
+        for vkey in [VK_F2.0, VK_F3.0, VK_F5.0] {
+            assert_eq!(
+                press(vkey, false, false, From::ListView),
+                Outcome::PassThrough,
+                "vkey={vkey:#x} はフォーカス別ハンドラの担当"
+            );
+        }
+    }
+
+    /// 一覧を文字キーへ再割当しても、入力欄の打鍵は奪わない（#906）。
+    ///
+    /// [`focus_independent_command_for`] はファンクションキーに限っているので、`K` のような
+    /// 文字キーはグローバル段を素通りしてフォーカス別ハンドラへ落ちる。ここが緩むと、
+    /// `[keybindings]` で `"K" = "shortcuts_help"` と書いた利用者がアドレスバーに `K` を
+    /// 打てなくなる。
+    ///
+    /// [`focus_independent_command_for`]: crate::presentation::keyboard::binding::focus_independent_command_for
+    #[test]
+    fn character_keys_never_reach_the_global_allowlist() {
+        use crate::presentation::keyboard::binding::{Chord, focus_independent_command_for};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_SPACE};
+        for key in [KEY_K, KEY_Z, VK_SPACE.0, VK_HOME.0] {
+            assert_eq!(
+                focus_independent_command_for(Chord {
+                    key,
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                }),
+                None,
+                "key={key:#x} はグローバル段で拾わない"
+            );
         }
     }
 

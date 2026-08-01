@@ -60,6 +60,7 @@ WM_KEYDOWN  /  WM_SYSKEYDOWN（Alt 併用キー, #1037）
 KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │  ① GlobalKeyHandler（フォーカス非依存で最初に走る）
     │       Shift+Q / F11 はテーブルを経由せず固定コマンドを送る。
+    │       binding::FOCUS_INDEPENDENT_COMMANDS（#906 の F1）はテーブルから引いて送る。
     │       Tab と Ctrl+タブ操作はメインウィンドウへ転送。1〜4 も転送するが、
     │       メッセージがリストビュー由来のときだけ。
     │  ② フォーカス先（ActiveControl）を判定して 1 つの KeyHandler へ委譲

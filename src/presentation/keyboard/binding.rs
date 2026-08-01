@@ -730,6 +730,41 @@ pub fn intercept_in_view(vkey: u16) -> bool {
         .any(|b| b.chord.key == vkey && !b.chord.ctrl && !b.chord.alt)
 }
 
+/// **テキスト入力中でも**フォーカスに依らず実行してよいコマンド（#906）。
+///
+/// 束縛テーブルへ到達するのは [`KeyEventFilter`](crate::presentation::key_event_filter) が
+/// リスト / ツリーへ振り分けたときだけで、アドレスバー編集中や Omnibar の各モード
+/// （フィルタ / 検索 / マーク / コマンド）では専用ハンドラが受けて終わる。ここに載せた
+/// コマンドだけは [`GlobalKeyHandler`] が**フォーカス判定より手前**で拾い、どの入力欄に
+/// いても効くようにする。
+///
+/// ヘルプは「今どこにいるか分からなくなったとき」に引くものなので、入力欄で手が止まった
+/// ときこそ効いてほしい。逆に更新（`F5`）やその場編集（`F2`）をここへ足すと、パスを打っている
+/// 最中に一覧が動いたり編集が始まったりするため載せない。
+pub const FOCUS_INDEPENDENT_COMMANDS: &[usize] = &[menu::IDM_HELP_SHORTCUTS];
+
+/// この `chord` がテキスト入力中でも横取りしてよいコマンドを引くなら、その Command ID（#906）。
+///
+/// **ファンクションキーに限る。** [`FOCUS_INDEPENDENT_COMMANDS`] のコマンドは #41 で任意の
+/// chord へ再割当できてしまうため、コマンドの照合だけでは足りない。`shortcuts_help` を `K` や
+/// `Space` へ割り当てた利用者が、アドレスバーにその文字を打てなくなる。文字を生まないキー
+/// （`F1`〜`F24`）に絞れば、再割当しても入力欄の打鍵を奪わない——その場合ヘルプはリスト /
+/// ツリーからだけ開く（従来どおりの経路）ことになる。
+pub fn focus_independent_command_for(chord: Chord) -> Option<usize> {
+    if !is_function_key(chord.key) {
+        return None;
+    }
+    let command = command_for(chord, Scope::Any)?;
+    FOCUS_INDEPENDENT_COMMANDS
+        .contains(&command)
+        .then_some(command)
+}
+
+/// `F1`〜`F24`（文字を生まないキー）か。
+fn is_function_key(vkey: u16) -> bool {
+    (VK_F1.0..=VK_F1.0 + 23).contains(&vkey)
+}
+
 /// このキーを **`Alt` 併用**（`WM_SYSKEYDOWN`）でリスト / ツリービューから横取りすべきか（#1037）。
 ///
 /// [`intercept_in_view`] の Alt 版で、Alt 束縛のあるキーだけを対象にする。該当キーは
@@ -982,6 +1017,43 @@ mod tests {
         assert!(intercept_in_view(VK_F1.0));
         // `Ctrl`+英字（インクリメンタルサーチ予約）に抵触しない選択であることの明示。
         assert!(!parse::is_reserved(Chord::plain(VK_F1.0)));
+    }
+
+    /// テキスト入力中でも効かせるコマンド（#906）。`F1` だけが [`GlobalKeyHandler`] の
+    /// フォーカス非依存段へ抜け、他のファンクションキー束縛は抜けない。
+    ///
+    /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
+    #[test]
+    fn only_the_help_key_is_focus_independent() {
+        assert_eq!(
+            focus_independent_command_for(Chord::plain(VK_F1.0)),
+            Some(menu::IDM_HELP_SHORTCUTS)
+        );
+        // 修飾フォールバックで Ctrl / Shift 併用も同じコマンドへ落ちる。
+        assert_eq!(
+            focus_independent_command_for(Chord::ctrl(VK_F1.0)),
+            Some(menu::IDM_HELP_SHORTCUTS)
+        );
+        // 他のファンクションキー束縛は許可リストに無いので抜けない（入力欄で更新やその場編集が
+        // 走らない）。
+        for key in [VK_F2.0, VK_F3.0, VK_F5.0] {
+            assert_eq!(focus_independent_command_for(Chord::plain(key)), None);
+        }
+        // 文字を生むキーは、たとえ許可リストのコマンドを引いても抜けない（#41 の再割当対策）。
+        assert!(!is_function_key(KEY_K));
+        assert!(!is_function_key(VK_SPACE.0));
+        assert!(is_function_key(VK_F1.0));
+    }
+
+    /// 許可リストのコマンドは既定表に実在する（宙に浮いた id を持たない）。
+    #[test]
+    fn focus_independent_commands_are_bound() {
+        for &command in FOCUS_INDEPENDENT_COMMANDS {
+            assert!(
+                BINDINGS.iter().any(|b| b.command == command),
+                "許可リストの id={command} に対応する既定束縛が無い"
+            );
+        }
     }
 
     /// Quick Look の起動キーに `Space` を使わなかったこと（#40）の回帰。`Space` は あふ / FD 系の
