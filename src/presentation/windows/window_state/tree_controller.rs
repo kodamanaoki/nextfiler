@@ -1112,12 +1112,15 @@ impl TreeController {
             .spawn(move || {
                 let stats =
                     fs_event_stat::collect_batches(&fs, &batches, fs_event_stat::tree_stat_targets);
-                // 先に印を下ろす。UI が結果を受けて次のバッチを起こせるようにしてから通知する。
-                drop(ticket);
+                // 印は下ろさずメッセージへ載せる（一覧側と同じ理由＝順序の追い越しを防ぐ）。
                 if hwnd_raw != 0 {
                     post_app_message(
                         HWND(hwnd_raw as *mut _),
-                        AppMessage::TreeFsEventsStatted { batches, stats },
+                        AppMessage::TreeFsEventsStatted(fs_event_stat::TreeStatResult {
+                            batches,
+                            stats,
+                            ticket,
+                        }),
                     );
                 }
             });
@@ -1136,10 +1139,16 @@ impl TreeController {
     pub fn handle_tree_fs_events_statted(
         state: &mut WindowState,
         hwnd: HWND,
-        batches: Vec<(PathBuf, Vec<FsEvent>)>,
-        stats: crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
+        result: crate::presentation::windows::window_state::fs_event_stat::TreeStatResult,
     ) {
+        let crate::presentation::windows::window_state::fs_event_stat::TreeStatResult {
+            batches,
+            stats,
+            ticket,
+        } = result;
         Self::apply_tree_batches(state, hwnd, batches, &stats);
+        // このバッチを当て終えてから印を下ろす。ここまでは次の stat を始めさせない。
+        drop(ticket);
         // stat 中は見送っていた分をここでドレインする（新たな stat が要ればまた背景へ出る）。
         Self::handle_tree_fs_change(state, hwnd);
     }

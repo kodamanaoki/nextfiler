@@ -449,18 +449,20 @@ impl DirWatcherController {
             .name("nf-fs-event-stat".to_string())
             .spawn(move || {
                 let stats = fs_event_stat::collect(&fs, &probe_dir, &targets);
-                // 先に印を下ろす。UI が結果を受けて次のバッチを起こせるようにしてから通知する。
-                drop(ticket);
+                // 印は下ろさずメッセージへ載せる。ここで下ろすと、下ろしてから投函するまでの
+                // 隙間に UI スレッドが次のバッチの stat を起こせてしまい、そちらが先に完了・
+                // 投函されるとイベント順序が入れ替わる。受信側が差分適用を終えてから落とす。
                 if hwnd_raw != 0 {
                     post_app_message(
                         HWND(hwnd_raw as *mut _),
-                        AppMessage::FsEventsStatted {
+                        AppMessage::FsEventsStatted(fs_event_stat::ListStatResult {
                             pane_index,
                             dir: probe_dir,
                             view_id,
                             events,
                             stats,
-                        },
+                            ticket,
+                        }),
                     );
                 }
             });
@@ -482,15 +484,21 @@ impl DirWatcherController {
     pub fn handle_fs_events_statted(
         state: &mut WindowState,
         window: HWND,
-        pane_index: usize,
-        dir: std::path::PathBuf,
-        view_id: crate::application::roles_updater::ViewId,
-        events: Vec<crate::domain::watcher::FsEvent>,
-        stats: crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
+        result: crate::presentation::windows::window_state::fs_event_stat::ListStatResult,
     ) {
+        let crate::presentation::windows::window_state::fs_event_stat::ListStatResult {
+            pane_index,
+            dir,
+            view_id,
+            events,
+            stats,
+            ticket,
+        } = result;
         if DirWatcherController::statted_batch_is_current(state, pane_index, &dir, view_id) {
             DirWatcherController::apply_list_events(state, pane_index, &dir, events, &stats);
         }
+        // このバッチを当て終えてから印を下ろす。ここまでは次の stat を始めさせない。
+        drop(ticket);
         // stat 中は見送っていた分をここでドレインする（新たな stat が要ればまた背景へ出る）。
         DirWatcherController::apply_fs_events(state, window, pane_index);
         // モデルが落ち着いた**最後**に、新規作成物（#884）のその場編集を始める。列挙完了時点
@@ -829,6 +837,27 @@ mod tests {
         )];
     }
 
+    /// ペイン 0 の背景 stat が「`dir` の `a.txt` を stat したが取れなかった」形で戻ってきた結果。
+    /// 引換券も本番と同じく握ったまま（結果の適用まで印は下りない）。
+    fn statted_result(
+        state: &WindowState,
+        dir: &str,
+        view_id: crate::application::roles_updater::ViewId,
+    ) -> crate::presentation::windows::window_state::fs_event_stat::ListStatResult {
+        use crate::presentation::windows::window_state::fs_event_stat::{
+            self, ListStatResult, StatKey,
+        };
+        ListStatResult {
+            pane_index: 0,
+            dir: PathBuf::from(dir),
+            view_id,
+            events: vec![FsEvent::Added("a.txt".into())],
+            stats: Default::default(),
+            ticket: fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0))
+                .expect("stat が進行中でない状態なら取れる"),
+        }
+    }
+
     fn in_flight_listing(state: &WindowState) -> bool {
         state.ui.pane_manager.panes[0]
             .active_tab()
@@ -872,14 +901,11 @@ mod tests {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
 
         // stats が空＝`C:\a.txt` の stat に失敗した、という結果。
+        let result = statted_result(&state, "C:\\", view_id);
         DirWatcherController::handle_fs_events_statted(
             &mut state,
             HWND(std::ptr::null_mut()),
-            0,
-            PathBuf::from("C:\\"),
-            view_id,
-            vec![FsEvent::Added("a.txt".into())],
-            Default::default(),
+            result,
         );
 
         assert!(
@@ -900,14 +926,11 @@ mod tests {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
 
         // stat したのは `C:\other` だが、今は `C:\` を見ている。
+        let result = statted_result(&state, "C:\\other", view_id);
         DirWatcherController::handle_fs_events_statted(
             &mut state,
             HWND(std::ptr::null_mut()),
-            0,
-            PathBuf::from("C:\\other"),
-            view_id,
-            vec![FsEvent::Added("a.txt".into())],
-            Default::default(),
+            result,
         );
 
         assert!(

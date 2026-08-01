@@ -111,6 +111,29 @@ pub fn collect_batches(
     stats
 }
 
+/// 一覧の背景 stat（#1206）1 バッチ分の結果。`AppMessage::FsEventsStatted` のペイロード。
+///
+/// `dir` / `view_id` は stat 中にペインが移動・タブが切り替わっていないかの照合用。`events` は
+/// ドレイン済みのバッチで、`stats` に結果が無い項目はフル再列挙へフォールバックする（#536 経路）。
+pub struct ListStatResult {
+    pub pane_index: usize,
+    pub dir: PathBuf,
+    pub view_id: crate::application::roles_updater::ViewId,
+    pub events: Vec<FsEvent>,
+    pub stats: FsEventStats,
+    /// 「このペインの stat が進行中」の印そのもの。**受信側が差分適用を終えてから落とす**
+    /// （詳細は [`StatTicket`]）。
+    pub ticket: StatTicket,
+}
+
+/// ツリーの背景 stat（#1206）1 バッチ分の結果。`AppMessage::TreeFsEventsStatted` のペイロード。
+pub struct TreeStatResult {
+    pub batches: Vec<(PathBuf, Vec<FsEvent>)>,
+    pub stats: FsEventStats,
+    /// [`ListStatResult::ticket`] と同じ扱い。
+    pub ticket: StatTicket,
+}
+
 /// 進行中の stat の単位。一覧はペインごと、ツリーは全体で 1 本。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum StatKey {
@@ -130,8 +153,14 @@ pub struct FsEventStatState {
 /// 進行中の stat 1 件を表す引換券。**`Drop` で印が下りる。**
 ///
 /// 明示的な「印を下ろす」呼び出しにしないのは、スレッドを起こせなかった場合（`Builder::spawn`
-/// の失敗）にも確実に下ろすため。下ろし損ねるとその単位は二度と差分適用されなくなる。
-pub(crate) struct StatTicket {
+/// の失敗）や、結果の通知が届かなかった場合（ウィンドウ消滅で `post_app_message` が失敗）にも
+/// 確実に下ろすため。下ろし損ねるとその単位は二度と差分適用されなくなる。
+///
+/// **券はワーカーではなく結果メッセージに載せ、UI スレッドが差分適用を終えてから落とす。**
+/// ワーカー側で落とすと、落としてから通知するまでの隙間に UI スレッドが次のバッチの stat を
+/// 起こせてしまい、後発のバッチが先に完了・通知されるとイベント順序が入れ替わる
+/// （`Added(a)` より先に `Removed(a)` が適用され、消えたはずの行が残る）。
+pub struct StatTicket {
     key: StatKey,
     in_flight: Arc<Mutex<HashSet<StatKey>>>,
 }
@@ -145,7 +174,7 @@ impl Drop for StatTicket {
 }
 
 /// `key` の stat が進行中か。進行中なら呼び出し側はイベントをドレインしない（順序を保つ）。
-pub(crate) fn is_in_flight(state: &FsEventStatState, key: StatKey) -> bool {
+pub fn is_in_flight(state: &FsEventStatState, key: StatKey) -> bool {
     state
         .in_flight
         .lock()
@@ -155,9 +184,10 @@ pub(crate) fn is_in_flight(state: &FsEventStatState, key: StatKey) -> bool {
 
 /// `key` の stat を始められるなら引換券を返す。既に同じ単位が進行中なら `None`。
 ///
-/// 受け取った [`StatTicket`] はワーカーのクロージャへ move すること。完了時に落ちて印が下り、
-/// スレッドを起こせなかったとき（`Builder::spawn` の失敗）もクロージャごと落ちて印が下りる。
-pub(crate) fn begin_stat(state: &FsEventStatState, key: StatKey) -> Option<StatTicket> {
+/// 受け取った [`StatTicket`] はワーカーのクロージャへ move し、そのまま結果メッセージへ載せて
+/// UI スレッドまで運ぶこと。差分適用を終えたところで落とす。スレッドを起こせなかったとき
+/// （`Builder::spawn` の失敗）や通知が届かなかったときもクロージャ／メッセージごと落ちて印が下りる。
+pub fn begin_stat(state: &FsEventStatState, key: StatKey) -> Option<StatTicket> {
     let is_new = state
         .in_flight
         .lock()

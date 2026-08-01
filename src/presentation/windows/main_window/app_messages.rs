@@ -340,18 +340,10 @@ pub unsafe fn handle(
                 }
             }
             // 監視イベントの per-item stat（#1206）の完了。背景で取ったメタデータで差分適用する。
-            AppMessage::FsEventsStatted {
-                pane_index,
-                dir,
-                view_id,
-                events,
-                stats,
-            } => {
+            AppMessage::FsEventsStatted(result) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
-                    DirWatcherController::handle_fs_events_statted(
-                        state, hwnd, pane_index, dir, view_id, events, stats,
-                    );
+                    DirWatcherController::handle_fs_events_statted(state, hwnd, result);
                 }
             }
             // 表示中フォルダーの背景存在確認（#1198）の完了。消えていた場合だけ祖先へ移る。
@@ -375,10 +367,10 @@ pub unsafe fn handle(
                 }
             }
             // ツリー側の監視イベントの per-item stat（#1206）の完了。
-            AppMessage::TreeFsEventsStatted { batches, stats } => {
+            AppMessage::TreeFsEventsStatted(result) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
-                    TreeController::handle_tree_fs_events_statted(state, hwnd, batches, stats);
+                    TreeController::handle_tree_fs_events_statted(state, hwnd, result);
                 }
             }
 

@@ -88,26 +88,18 @@ pub enum AppMessage {
     /// ネットワークドライブで実測 12〜20 秒ブロックするため背景スレッドでまとめて取り、判定
     /// ロジックだけを UI スレッドで回す。
     ///
-    /// `dir` / `view_id` は stat 中にペインが移動・再列挙していないかの照合用で、食い違えば
-    /// 結果ごと捨てる（今いる場所と無関係な差分を当てない）。`events` はドレイン済みのバッチで、
-    /// `stats` に結果が無い項目はフル再列挙へフォールバックする（#536 経路）。
-    FsEventsStatted {
-        pane_index: usize,
-        dir: std::path::PathBuf,
-        view_id: crate::application::roles_updater::ViewId,
-        events: Vec<crate::domain::watcher::FsEvent>,
-        stats: crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
-    },
+    /// stat 中にペインが移動・タブが切り替わっていれば結果ごと捨てる（今いる場所と無関係な差分を
+    /// 当てない）。ペイロードが運ぶ引換券は「このペインの stat が進行中」の印そのもので、
+    /// **受信側が差分適用を終えてから落とす**。ワーカー側で落とすと、落としてから投函するまでの
+    /// 隙間に次のバッチの stat が始まり、そちらが先に完了するとイベント順序が入れ替わる。
+    FsEventsStatted(crate::presentation::windows::window_state::fs_event_stat::ListStatResult),
 
     /// ツリーへ差分適用する監視イベント（#549）の per-item stat 完了（#1206）。
     /// [`AppMessage::FsEventsStatted`] のツリー版で、`batches` は親ディレクトリごとのイベント列。
     ///
     /// 適用側は親ノードの在否・展開/ロード済みを毎回引き直すので、stat 中にツリーが動いていれば
     /// 該当バッチが自然に no-op になる（一覧のような明示の照合は要らない）。
-    TreeFsEventsStatted {
-        batches: Vec<(std::path::PathBuf, Vec<crate::domain::watcher::FsEvent>)>,
-        stats: crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
-    },
+    TreeFsEventsStatted(crate::presentation::windows::window_state::fs_event_stat::TreeStatResult),
 
     // --- 認証（背景 → UI, PostMessageW）。サービス種別 `ServiceType` をペイロードに内包し、
     //     ログイン成功/失敗・トークン更新成功/失敗の 4 系統を 1 バリアントずつで扱う (#687)。
