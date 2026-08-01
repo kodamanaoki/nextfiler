@@ -263,7 +263,7 @@ pub fn spawn_disk_free_total(
 pub enum PathPresence {
     /// 在る（アクセス拒否など「開けないが在る」も含む）。
     Present,
-    /// 確かに無い（`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME`）。
+    /// 確かに無い。振り分けは [`presence_from_error`] を参照。
     Missing,
     /// 判定できない（ネットワーク断・共有消失・タイムアウト等）。**在る側として扱う。**
     Unknown,
@@ -283,22 +283,22 @@ impl PathPresence {
 /// 「本当に消えたのに残骸を表示し続ける」のどちらかになる。
 fn presence_from_error(code: u32) -> PathPresence {
     use windows::Win32::Foundation::{
-        ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME,
-        ERROR_PATH_NOT_FOUND,
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
     };
     // 「その名前のものは無い」と言い切れるコードだけを Missing にする。ERROR_INVALID_DRIVE は
     // ドライブ自体の割り当てが無い（マップ解除済み）＝表示し続けても意味が無いので Missing 側。
-    // ERROR_BAD_NETPATH（サーバーに届かない）は明示的に Unknown へ寄せる — 相手が落ちている
-    // だけで共有は消えていない場合があり、飛ばしてしまうと復帰時に戻れない。
-    if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0
+    //
+    // 残りはすべて Unknown ＝**在る側**。ネットワーク断（ERROR_BAD_NETPATH /
+    // ERROR_NETNAME_DELETED / ERROR_SEM_TIMEOUT 等）は相手が落ちているだけで共有は消えて
+    // いない場合があり、飛ばしてしまうと復帰時に戻れない。アクセス拒否・共有違反は
+    // 「開けないが在る」。未知のコードも同じ扱いにして安全側へ倒す。
+    if code == ERROR_FILE_NOT_FOUND.0
+        || code == ERROR_PATH_NOT_FOUND.0
         || code == ERROR_INVALID_NAME.0
         || code == ERROR_INVALID_DRIVE.0
     {
         PathPresence::Missing
-    } else if code == ERROR_BAD_NETPATH.0 {
-        PathPresence::Unknown
     } else {
-        // アクセス拒否・共有違反などは「開けないが在る」。それ以外の未知コードも安全側（Unknown）。
         PathPresence::Unknown
     }
 }
