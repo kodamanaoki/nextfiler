@@ -656,6 +656,13 @@ impl VirtualPath {
         ops::VirtualPathOps::parent(self)
     }
 
+    /// この場所自体が「ルート」か（ドライブ／クラウドサービスのルート／セクション見出し）。
+    /// 真ならコピー・移動の**転送元にできない**（#1164）。判定根拠は
+    /// [`VirtualPathOps::is_root_location`](ops::VirtualPathOps::is_root_location) を参照。
+    pub fn is_root_location(&self) -> bool {
+        ops::VirtualPathOps::is_root_location(self)
+    }
+
     /// 子パスを結合
     pub fn join(&self, child: &str) -> Self {
         ops::VirtualPathOps::join(self, child)

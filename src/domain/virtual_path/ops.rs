@@ -1,10 +1,20 @@
 use super::VirtualPath;
 use super::url_normalizer::{normalize_path_buf, normalize_url_path};
 
+/// Dropbox のルート（アカウント直下）を表す Web URL。
+const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
+/// Google Drive のルートフォルダー ID（API のエイリアス）。
+const GOOGLE_DRIVE_ROOT_ID: &str = "root";
+/// Box のルートフォルダー ID。
+const BOX_ROOT_ID: &str = "0";
+
 /// パス操作の責務を定義するtrait
 pub trait VirtualPathOps {
     /// 親パスを取得する
     fn parent(&self) -> Option<VirtualPath>;
+
+    /// この場所自体が「ルート」か（＝項目として転送・改名の対象にできないか）を判定する。
+    fn is_root_location(&self) -> bool;
 
     /// 子パスを結合する
     fn join(&self, child: &str) -> VirtualPath;
@@ -144,7 +154,6 @@ impl VirtualPathOps for VirtualPath {
                 }
             }
             Self::Dropbox { url } => {
-                const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
                 if url == DROPBOX_HOME {
                     // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
                     return Some(Self::Physical(std::path::PathBuf::from("cloud://")));
@@ -290,6 +299,46 @@ impl VirtualPathOps for VirtualPath {
             }
             // 検索結果の親は検索を開始したフォルダー（base）
             Self::Search { base, .. } => Some((**base).clone()),
+        }
+    }
+
+    /// この場所自体が「ルート」か（#1164）。真なら**項目として転送できない**——
+    /// ドライブ／クラウドサービスのルート／セクション見出しは、その中身を持つ入れ物であって
+    /// 親の中の 1 項目ではないため、コピー・移動の転送元にできない。
+    ///
+    /// [`parent`](VirtualPathOps::parent) の `None` では代用できない。GD / Box / Dropbox の
+    /// ルートは**ツリー階層に合わせて** `cloud://` を親として返す（`sharepoint-site://` も
+    /// `sharepoint-root://` を返す）ので、`parent().is_none()` はこれらを取りこぼす。
+    /// 逆に SharePoint / OneDrive / 接続型 FS はルートで `None` を返すため、そこは委譲できる。
+    ///
+    /// ID ベース（GD / Box）は**セグメント数ではなくルート ID との一致**で判定する。
+    /// 一覧の項目パス（`gdrive://{id}`）を `from_string` で復元すると親チェーンを失って
+    /// セグメントが 1 つになるため、段数で判定すると**あらゆる GD / Box 項目**がルート扱いに
+    /// なってしまう。
+    fn is_root_location(&self) -> bool {
+        match self {
+            Self::Physical(p) => {
+                // セクション見出し（`drives://` / `cloud://` …）とクラウド疑似ルート
+                // （`sharepoint-root://` / `sharepoint-site://` / `onedrive-root://`）。
+                super::is_pseudo_root_path(p)
+                    // ドライブルート（`C:\`）と UNC 共有ルート（WSL ディストロ含む）。
+                    || (p.is_absolute() && p.parent().is_none())
+            }
+            Self::GoogleDrive { segments } => segments
+                .last()
+                .is_none_or(|(id, _)| id == GOOGLE_DRIVE_ROOT_ID),
+            Self::Box { segments } => segments.last().is_none_or(|(id, _)| id == BOX_ROOT_ID),
+            Self::Dropbox { url } => url == DROPBOX_HOME,
+            // ルートで `parent()` が `None` を返す系（SharePoint ライブラリルート /
+            // OneDrive ドライブルート / サーバー絶対パスの `/`）。
+            Self::SharePoint { .. }
+            | Self::OneDrive { .. }
+            | Self::Sftp { .. }
+            | Self::Ftp { .. }
+            | Self::WebDav { .. } => self.parent().is_none(),
+            // アーカイブのルートは「圧縮ファイルそのもの」＝親フォルダーの中の 1 項目なので
+            // 転送できる。シェル名前空間・検索結果も入れ物ではない。
+            Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } => false,
         }
     }
 
@@ -457,7 +506,6 @@ impl VirtualPathOps for VirtualPath {
                 })
             }
             Self::Dropbox { url } => {
-                const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
                 if url == DROPBOX_HOME {
                     Some("Dropbox".to_string())
                 } else {

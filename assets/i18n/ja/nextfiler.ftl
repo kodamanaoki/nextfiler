@@ -94,7 +94,7 @@ omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt)
 search-result-name = 検索: {$term}
 error-transfer-into-search = 検索結果へはコピー/移動できません
-error-drive-not-transferable = ドライブはコピーまたは移動できません
+error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
 error-pinned-cloud-not-transferable = クラウドのピンはピン留め一覧から直接コピーまたは移動できません。フォルダーを開いてから操作してください
 
 # コマンドパレット（#42）のコマンド表示名
