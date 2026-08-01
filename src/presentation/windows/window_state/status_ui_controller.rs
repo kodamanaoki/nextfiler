@@ -281,15 +281,33 @@ impl StatusUiController {
     ///
     /// **ここから [`Self::refresh_disk_space`] を呼んではならない。** 呼ぶと新しい問い合わせが
     /// 起きて再びここへ戻り、問い合わせが止まらなくなる。表示の更新は Part 0 の再合成だけで足りる。
+    ///
+    /// 値は一致すれば必ず取り込むが、**描き直すかは別判断**（[`Self::may_repaint_status_part0`]）。
     pub fn handle_disk_space_probed(
         state: &mut WindowState,
         query: std::path::PathBuf,
         value: Option<(u64, u64)>,
     ) {
         let current = StatusUiController::disk_query_path(state);
-        if disk_space::apply(&mut state.ui.disk_space, &query, value, current.as_deref()) {
+        if disk_space::apply(&mut state.ui.disk_space, &query, value, current.as_deref())
+            && StatusUiController::may_repaint_status_part0(state)
+        {
             StatusUiController::update_status_info(state);
         }
+    }
+
+    /// **ユーザー操作起点でない**通知（#1192 の背景問い合わせ完了など）で Part 0 を描き直して
+    /// よいか。
+    ///
+    /// インクリメンタルサーチ中は Part 0 をサーチ側（`keyboard/search.rs`）が `status-search` で
+    /// 直接書いている。サーチ自身が起こす選択変更通知より**後**に書くので通常は勝つが、数秒
+    /// 遅れて届く非同期の完了通知はその外から割り込む。ここで描き直すと入力中のクエリ表示だけが
+    /// 消え、`search_state.is_searching` は真のままなので**次のキー入力かサーチ終了まで戻らない**。
+    ///
+    /// 値の取り込み自体は止めない。表示は次の通常更新（[`Self::update_status_bar`] 経路）に
+    /// 任せればよく、容量は秒単位で変わる値ではない。
+    pub(crate) fn may_repaint_status_part0(state: &WindowState) -> bool {
+        !state.ui.search_state.is_searching
     }
 
     /// ステータスバー Part 0（件数 / 選択 / ディスク空き容量）だけを更新する（#680）。
@@ -963,6 +981,43 @@ mod tests {
         assert_eq!(
             state.ui.disk_space.value, None,
             "今いない場所の容量を表示している"
+        );
+    }
+
+    /// インクリメンタルサーチ中に遅れて届いた結果が、Part 0 のクエリ表示を消さないこと。
+    ///
+    /// サーチ中の Part 0 は `keyboard/search.rs` が `status-search` で直接書いており、
+    /// `is_searching` はリセットタイマーか終了キーまで真のまま。5.8 秒級のドライブでは
+    /// 「ナビゲーションの数秒後に結果が届く」＝ちょうどユーザーが打鍵している最中に割り込む。
+    /// 値は取り込むが描き直さない、が正しい振る舞い（表示は次の通常更新で出る）。
+    #[test]
+    fn a_late_probe_does_not_overwrite_the_incremental_search_query() {
+        let mut state = create_test_state();
+        navigate_to(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
+        StatusUiController::refresh_disk_space(&mut state);
+        assert!(
+            StatusUiController::may_repaint_status_part0(&state),
+            "非サーチ時は描き直してよい"
+        );
+
+        state.ui.search_state.is_searching = true;
+        assert!(
+            !StatusUiController::may_repaint_status_part0(&state),
+            "サーチ中に Part 0 を描き直すとクエリ表示が消える"
+        );
+
+        StatusUiController::handle_disk_space_probed(
+            &mut state,
+            PathBuf::from("C:\\"),
+            Some((100, 200)),
+        );
+        assert_eq!(
+            state.ui.disk_space.value,
+            Some((100, 200)),
+            "描き直さないだけで、値は取り込む（次の通常更新で出る）"
         );
     }
 }
