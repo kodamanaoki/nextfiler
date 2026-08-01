@@ -962,7 +962,11 @@ mod tests {
     // ===================== ReadStream（遅延レンダリングの本体供給） =====================
 
     fn read_stream(data: &[u8]) -> IStream {
-        ReadStream::new(Box::new(std::io::Cursor::new(data.to_vec())), data.len() as u64).into()
+        ReadStream::new(
+            Box::new(std::io::Cursor::new(data.to_vec())),
+            data.len() as u64,
+        )
+        .into()
     }
 
     /// `IStream::Read` を 1 回呼び、読めたバイトを返す。
@@ -1247,7 +1251,9 @@ mod tests {
         let fmt = hglobal_format(cf);
         assert_eq!(unsafe { data.QueryGetData(&fmt) }, S_FALSE);
         // `STGMEDIUM` は Debug を持たないため、成功側を捨ててからエラーを取り出す。
-        let err = unsafe { data.GetData(&fmt) }.map(|_| ()).expect_err("unknown");
+        let err = unsafe { data.GetData(&fmt) }
+            .map(|_| ())
+            .expect_err("unknown");
         assert_eq!(err.code(), DV_E_FORMATETC);
     }
 
@@ -1516,8 +1522,7 @@ mod tests {
         // performed = COPY を通知されたら、`dwEffects` が MOVE でも消さない。
         let window2 = MessageWindow::new();
         let obj2 = move_object(window2.0, true);
-        obj2
-            .performed_effect
+        obj2.performed_effect
             .store(DROPEFFECT_COPY.0, Ordering::SeqCst);
         let async_obj2: IDataObjectAsyncCapability = obj2.into();
         unsafe { async_obj2.EndOperation(S_OK, None::<&IBindCtx>, DROPEFFECT_MOVE.0) }

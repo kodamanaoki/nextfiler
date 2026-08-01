@@ -348,7 +348,10 @@ mod tests {
         let paths = unsafe { paths_from_hdrop(buf.hdrop()) };
         assert_eq!(
             paths,
-            vec![PathBuf::from(r"C:\dir\a.txt"), PathBuf::from(r"C:\dir\b.txt")]
+            vec![
+                PathBuf::from(r"C:\dir\a.txt"),
+                PathBuf::from(r"C:\dir\b.txt")
+            ]
         );
     }
 
@@ -433,7 +436,10 @@ mod tests {
         .into();
         assert_eq!(
             unsafe { hdrop_paths(&data) },
-            vec![PathBuf::from(r"C:\dir\a.txt"), PathBuf::from(r"C:\dir\b.txt")]
+            vec![
+                PathBuf::from(r"C:\dir\a.txt"),
+                PathBuf::from(r"C:\dir\b.txt")
+            ]
         );
     }
 

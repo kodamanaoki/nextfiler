@@ -145,10 +145,7 @@ mod tests {
     #[test]
     fn performed_move_deletes_source() {
         // 通常 move: ターゲットはコピーしただけなので source 側が消す。
-        assert!(should_delete_source(
-            DROPEFFECT_MOVE,
-            Some(DROPEFFECT_MOVE)
-        ));
+        assert!(should_delete_source(DROPEFFECT_MOVE, Some(DROPEFFECT_MOVE)));
     }
 
     #[test]
