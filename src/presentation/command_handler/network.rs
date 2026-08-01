@@ -16,93 +16,40 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 
 pub struct NetworkHandler;
 
-impl NetworkHandler {
-    pub fn handle(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {
-        let id_val = id as usize;
+dispatch_commands! {
+    /// ネットワーク接続（SMB / SFTP / FTP / WebDAV）とクラウド認証。
+    ///
+    /// ログイン / ログアウトは同じメニュー位置を認証状態で差し替えるため（`lifecycle.rs` の
+    /// `WM_INITMENUPOPUP`）、両方の id を持つ。
+    NetworkHandler(window, state, id_val);
 
-        if id_val == menu::IDM_NET_SMB_CONNECT {
-            Self::handle_smb_connect(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_SMB_CONNECTIONS {
-            Self::handle_smb_connections(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_SFTP_CONNECT {
-            Self::handle_sftp_connect(window, state, None, None, None);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_FTP_CONNECT {
-            Self::handle_ftp_connect(window, state, None, None, None, None);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_WEBDAV_CONNECT {
-            Self::handle_webdav_connect(window, state, None, None, None, None, None);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_M365_LOGIN {
-            Self::handle_m365_login(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_M365_LOGOUT {
-            Self::handle_m365_logout(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_ODP_LOGIN {
-            Self::handle_odp_login(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_ODP_LOGOUT {
-            Self::handle_odp_logout(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_GD_LOGIN {
-            Self::handle_gd_login(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_GD_LOGOUT {
-            Self::handle_gd_logout(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_DROPBOX_LOGIN {
-            Self::handle_dropbox_login(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_DROPBOX_LOGOUT {
-            Self::handle_dropbox_logout(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_BOX_LOGIN {
-            Self::handle_box_login(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_NET_BOX_LOGOUT {
-            Self::handle_box_logout(window, state);
-            return Some(LRESULT(0));
-        }
-
-        if id_val == menu::IDM_CLOUD_MANAGE {
-            Self::handle_cloud_manage(window, state);
-            return Some(LRESULT(0));
-        }
-
-        None
+    menu::IDM_NET_SMB_CONNECT => { Self::handle_smb_connect(window, state); }
+    menu::IDM_NET_SMB_CONNECTIONS => { Self::handle_smb_connections(window, state); }
+    menu::IDM_NET_SFTP_CONNECT => {
+        Self::handle_sftp_connect(window, state, None, None, None);
+    }
+    menu::IDM_NET_FTP_CONNECT => {
+        Self::handle_ftp_connect(window, state, None, None, None, None);
+    }
+    menu::IDM_NET_WEBDAV_CONNECT => {
+        Self::handle_webdav_connect(window, state, None, None, None, None, None);
     }
 
+    menu::IDM_NET_M365_LOGIN => { Self::handle_m365_login(window, state); }
+    menu::IDM_NET_M365_LOGOUT => { Self::handle_m365_logout(window, state); }
+    menu::IDM_NET_ODP_LOGIN => { Self::handle_odp_login(window, state); }
+    menu::IDM_NET_ODP_LOGOUT => { Self::handle_odp_logout(window, state); }
+    menu::IDM_NET_GD_LOGIN => { Self::handle_gd_login(window, state); }
+    menu::IDM_NET_GD_LOGOUT => { Self::handle_gd_logout(window, state); }
+    menu::IDM_NET_DROPBOX_LOGIN => { Self::handle_dropbox_login(window, state); }
+    menu::IDM_NET_DROPBOX_LOGOUT => { Self::handle_dropbox_logout(window, state); }
+    menu::IDM_NET_BOX_LOGIN => { Self::handle_box_login(window, state); }
+    menu::IDM_NET_BOX_LOGOUT => { Self::handle_box_logout(window, state); }
+
+    menu::IDM_CLOUD_MANAGE => { Self::handle_cloud_manage(window, state); }
+}
+
+impl NetworkHandler {
     fn handle_m365_login(window: HWND, state: &mut WindowState) {
         if let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint) {
             if auth.is_authenticated().unwrap_or_else(|e| {

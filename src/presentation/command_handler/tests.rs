@@ -978,3 +978,97 @@ fn test_handle_navigation_unknown_id() {
 
     assert!(res.is_none());
 }
+
+// ===== ディスパッチ網羅（#1197）=====
+
+/// 意図的にディスパッチを持たないコマンド id と、その理由。
+///
+/// 「メニューに項目はあるのに押しても無反応」を許すのはここに挙げた id だけ。追加するなら
+/// **理由を書く**（暗黙のすり抜けを残さないため）。理由が「まだ実装していない」なら、それは
+/// allowlist ではなく配線側で直す話。
+const UNDISPATCHED_ON_PURPOSE: &[(usize, &str)] = &[(
+    menu::IDM_VIEW_COL_NAME,
+    "名前列は必須（列ゼロ防止）。列ヘッダーメニューにはチェック済・無効の項目として\
+     載せるだけで、選択できずコマンドを発火しない（main_window_actions.rs の add_check_item）",
+)];
+
+/// 定義済みのコマンド id がすべてどれかのハンドラーへ到達すること（#1197）。
+///
+/// #1183 の `IDM_HELP_ABOUT` は id 定義・`MENUBAR` 掲載・`COMMANDS` 登録まで揃っていたのに
+/// `command_handler` のどこにも分岐が無く、コンパイルも clippy も `cargo test` も全緑のまま
+/// 実機でだけ「押しても何も起きない」として現れた。既存の id 検査はどれも形式面（重複・
+/// 採番・帯の境界・定義場所・キーの接頭辞）しか見ておらず、**実際にディスパッチされるかを
+/// 見るものが 1 本も無かった**。
+///
+/// 基準を `ALL_MENU_IDS` にしているのは、`MENUBAR` 掲載 ∪ `COMMANDS` 登録 ∪ `BINDINGS` 束縛の
+/// **上位集合**だから（3 経路とも `IDM_*` 定数を参照するので構造的に部分集合になる）。
+/// どの経路から足しても漏れなく引っかかる。
+///
+/// ハンドラーは一度も呼ばない。総当たりで実行する形はモーダルダイアログや実ファイル操作へ
+/// 到達してテストが復帰しなくなる（`TestSetup` が本物の `WindowsDialogService` を差し替えて
+/// いるのと同じ理由）。
+#[test]
+fn every_command_id_reaches_a_handler() {
+    let handled: std::collections::HashSet<usize> = super::HANDLED_ID_TABLES
+        .iter()
+        .flat_map(|ids| ids.iter().copied())
+        .collect();
+
+    let missing: Vec<&str> = menu::ALL_MENU_IDS
+        .iter()
+        .filter(|&&(_, id)| {
+            !handled.contains(&id)
+                && !UNDISPATCHED_ON_PURPOSE
+                    .iter()
+                    .any(|&(allowed, _)| allowed == id)
+        })
+        .map(|&(name, _)| name)
+        .collect();
+
+    assert!(
+        missing.is_empty(),
+        "コマンド id が定義されているのに command_handler のどれにも分岐が無い: {missing:?}。\
+         メニューやパレットには出るのに押しても無反応になる（#1183）。該当ハンドラーの \
+         dispatch_commands! へアームを足すか、意図的に無配線なら \
+         UNDISPATCHED_ON_PURPOSE へ理由付きで載せること"
+    );
+}
+
+/// allowlist に居座りが無いこと（#1197）。
+///
+/// 後から配線されたのに allowlist へ残っていると、その id は網羅検査の対象外のままになる。
+#[test]
+fn undispatched_allowlist_has_no_stale_entries() {
+    let handled: std::collections::HashSet<usize> = super::HANDLED_ID_TABLES
+        .iter()
+        .flat_map(|ids| ids.iter().copied())
+        .collect();
+
+    for &(id, reason) in UNDISPATCHED_ON_PURPOSE {
+        assert!(
+            !handled.contains(&id),
+            "id={id} は配線済みなので UNDISPATCHED_ON_PURPOSE から外すこと（理由: {reason}）"
+        );
+        assert!(
+            menu::ALL_MENU_IDS.iter().any(|&(_, defined)| defined == id),
+            "id={id} は定義済みの IDM_* ではない（define_menu_ids! から消えた？）"
+        );
+    }
+}
+
+/// 各ハンドラーの `HANDLED_IDS` が互いに素であること（#1197）。
+///
+/// チェーンは先に置いたハンドラーが勝つため、重なった id は後段が沈黙する。`HANDLED_IDS` は
+/// 分岐そのものから導出されるので、重なりはそのまま「2 か所に実装がある」ことを意味する。
+#[test]
+fn handler_id_tables_do_not_overlap() {
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for ids in super::HANDLED_ID_TABLES {
+        for &id in *ids {
+            assert!(
+                seen.insert(id),
+                "id={id} が複数のハンドラーの HANDLED_IDS に載っている（後段が沈黙する）"
+            );
+        }
+    }
+}

@@ -22,6 +22,13 @@
 //! 分岐した全ブランチのフル CI が赤くなった。宣言順の自動採番なら、別々の位置へ追記した
 //! ブランチ同士がマージされても値は自動的に一意になる（同じ位置なら git の競合として出る）。
 //!
+//! # 定義しただけでは動かない（#1197）
+//!
+//! id を足したら [`command_handler`](crate::presentation::command_handler) の
+//! `dispatch_commands!` へ分岐も足すこと。定義・掲載・レジストリ登録だけ揃った状態は
+//! 「メニューに項目はあるが押しても無反応」になる（#1183 の [`IDM_HELP_ABOUT`]）。
+//! `every_command_id_reaches_a_handler` が [`ALL_MENU_IDS`] の網羅を見張っている。
+//!
 //! id の重複は**コンパイルもテストも通り、実機で初めて誤動作として現れる**。#862 では
 //! 新設の完全削除 id が離れた場所の [`IDM_EDIT_CUT`] と衝突し、Shift+Delete が
 //! 「切り取り」を実行して移動先ダイアログが開いた。この再発を防ぐのが上記の仕組みとテスト。
@@ -105,7 +112,8 @@ define_menu_ids! {
     IDM_VIEW_SHOW_HIDDEN;
     /// 列ヘッダー右クリックの「表示する列」メニュー項目（#836）。詳細表示の各列の表示/非表示を
     /// トグルし、フォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
-    /// Name 列は必須のため無効項目（チェック済・トグル不可）として表示する。
+    /// Name 列は必須のため無効項目（チェック済・トグル不可）として表示する。掲載するだけで
+    /// コマンドを発火しないので、この id だけは分岐を持たない（`UNDISPATCHED_ON_PURPOSE`、#1197）。
     IDM_VIEW_COL_NAME;
     IDM_VIEW_COL_SIZE;
     IDM_VIEW_COL_TYPE;

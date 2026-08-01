@@ -211,7 +211,26 @@ c("file_hash", Scope::List, menu::IDM_FILE_HASH, Category::FileOps),
 ### ステップ 4: `CommandHandler` に実装を配線する
 
 `WM_COMMAND(IDM_FILE_HASH)` を受ける先を `src/presentation/command_handler/` の該当サブモジュールへ
-追加します。実際の IO は `application/` 層が担当します。
+追加します。分岐は `dispatch_commands!`（`command_handler.rs`）で宣言します。実際の IO は
+`application/` 層が担当します。
+
+```rust
+dispatch_commands! {
+    FileOpsHandler(window, state, id_val);
+    menu::IDM_FILE_HASH => {
+        FileOperationController::handle_file_hash(state, window);
+    }
+}
+```
+
+`Some(LRESULT(0))` の return はマクロが付けるのでアームには書きません。マクロは同じ入力から
+そのハンドラーが処理する id の一覧 `HANDLED_IDS` も生成し、`every_command_id_reaches_a_handler`
+（#1197）が「定義済みの `IDM_*` がすべてどれかのハンドラーへ到達すること」を見張ります。
+**このステップを飛ばすと `cargo test` が落ちます**——かつては落ちず、メニューには項目が出るのに
+押しても無反応、という形で実機でだけ現れました（#1183 の `IDM_HELP_ABOUT`）。
+
+意図的にコマンドを発火させない id（無効項目として掲載するだけ、など）は
+`command_handler/tests.rs` の `UNDISPATCHED_ON_PURPOSE` へ**理由付きで**載せます。
 
 ### ステップ 5: i18n 文字列 / パレット掲載（任意）
 
