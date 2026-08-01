@@ -65,8 +65,20 @@ impl ConflictSide {
 /// ダイアログは従来どおり名前だけを見せる。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConflictInfo {
-    /// 競合したファイル名（コピー元・コピー先で同一）。
+    /// これから書き込もうとしている名前（＝コピー元の名前）。
+    ///
+    /// **宛先にある実体の名前とは限らない。** 大小やアクセントを畳んで衝突を検出する FS
+    /// （[`NameEquivalence`] が `Exact` でないもの）では、`Test.txt` を書こうとして
+    /// `tèst.txt` に当たる、といったことが起きる。宛先側の実名は [`dest_name`] で取る。
+    ///
+    /// [`NameEquivalence`]: crate::domain::file_system::NameEquivalence
+    /// [`dest_name`]: Self::dest_name
     pub name: String,
+    /// 宛先に実在する項目の名前。畳んで検出したときだけ [`name`](Self::name) と食い違う。
+    ///
+    /// `None` は「取れなかった」——[`ConflictInfo::named`] の経路と、メタデータ取得に失敗した
+    /// 経路。読むときは [`dest_name`](Self::dest_name) を通し、`name` へフォールバックする。
+    pub dest_name: Option<String>,
     /// これから書き込もうとしている側。
     pub source: ConflictSide,
     /// 既に宛先にある側。
@@ -83,12 +95,37 @@ impl ConflictInfo {
     }
 
     /// 両側のメタデータまで揃っている競合。
+    ///
+    /// 宛先の実名は [`with_dest_name`](Self::with_dest_name) で足す。畳んで検出する FS では
+    /// これを省くと、ダイアログが「消えるのはどれか」を言えなくなる（#1186）。
     pub fn new(name: impl Into<String>, source: ConflictSide, dest: ConflictSide) -> Self {
         Self {
             name: name.into(),
+            dest_name: None,
             source,
             dest,
         }
+    }
+
+    /// 宛先に実在する項目の名前を添える。
+    ///
+    /// 競合を検出した経路はどこも既存の `FileItem` を手にしているので、追加の往復は要らない。
+    pub fn with_dest_name(mut self, name: impl Into<String>) -> Self {
+        self.dest_name = Some(name.into());
+        self
+    }
+
+    /// 宛先に実在する項目の名前。取れていなければ [`name`](Self::name) へ倒す。
+    pub fn dest_name(&self) -> &str {
+        self.dest_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// コピー元とコピー先で名前の表記が違うか（＝畳んで検出した競合か）。
+    ///
+    /// ダイアログはこれが真のときだけ両側へ実名を添える。偽のとき（普通の同名衝突）に
+    /// 添えると、大多数の競合で見た目だけが冗長になる。
+    pub fn names_differ(&self) -> bool {
+        self.dest_name() != self.name
     }
 }
 
@@ -406,6 +443,37 @@ mod tests {
         assert_eq!(full.name, "a.txt");
         assert_eq!(full.source.size, Some(10));
         assert_eq!(full.dest.size, Some(20));
+    }
+
+    #[test]
+    fn the_dest_name_falls_back_to_the_source_name() {
+        // 宛先の実名を取れなかった経路（`named` / メタデータ取得失敗）では、従来どおり
+        // 1 つの名前で尋ねる。ここが空文字へ倒れると、ダイアログの見出しが名無しになる。
+        assert_eq!(ConflictInfo::named("a.txt").dest_name(), "a.txt");
+        assert!(!ConflictInfo::named("a.txt").names_differ());
+        let info = ConflictInfo::new("a.txt", ConflictSide::default(), ConflictSide::default());
+        assert_eq!(info.dest_name(), "a.txt");
+        assert!(!info.names_differ());
+    }
+
+    #[test]
+    fn a_folded_conflict_keeps_both_names() {
+        // 大小・アクセントを畳んで検出した競合（#1186）。消えるのは宛先にある `tèst.txt` の
+        // ほうなので、その実名が最後まで残ること。
+        let info = ConflictInfo::new("Test.txt", ConflictSide::default(), ConflictSide::default())
+            .with_dest_name("tèst.txt");
+        assert_eq!(info.name, "Test.txt");
+        assert_eq!(info.dest_name(), "tèst.txt");
+        assert!(info.names_differ());
+    }
+
+    #[test]
+    fn an_exact_match_is_not_reported_as_differing() {
+        // 畳まずに一致した普通の衝突。実名を添えても「食い違い」にはならない
+        // （ダイアログの見た目を変えない条件）。
+        let info = ConflictInfo::new("a.txt", ConflictSide::default(), ConflictSide::default())
+            .with_dest_name("a.txt");
+        assert!(!info.names_differ());
     }
 
     #[test]

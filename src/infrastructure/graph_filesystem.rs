@@ -729,6 +729,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .unwrap_or_default(),
             ConflictSide::of(existing),
         )
+        // Graph は名前の大小を区別しないので、`name` で引き当てた `existing` の実表記は
+        // `name` と違いうる（#1186）。消えるのは `existing` のほうなので実名を添える。
+        .with_dest_name(&existing.name)
     }
 
     /// 「両方残す」で使う宛先名を解決する（#801）。

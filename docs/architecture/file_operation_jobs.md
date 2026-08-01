@@ -175,6 +175,14 @@ pub trait JobUiDelegate: Send + Sync {
   **実際にユーザーへ尋ねるときだけ**である（`ConflictResolver::will_ask()` が偽、つまり
   「すべて〜」が確定した後は収集ごと省き、`ConflictInfo::named()` を渡す）。ここを省かないと、
   多数選択の一括コピーで件数ぶんの往復を無駄に払う。
+- **名前は片側だけでは足りない**（#1186）: `NameEquivalence` が `Exact` でない FS
+  （ローカル / OneDrive / SharePoint / Dropbox は `IgnoreCase`、Box は `IgnoreCaseAndAccents`）は
+  名前を**畳んで**衝突を検出するため、`ConflictInfo::name`（これから書く名前）と宛先の実体の名前は
+  食い違いうる。`Test.txt` を書こうとして `tèst.txt` に当たる、`Report.txt` で `report.txt` に当たる、
+  といったことが起きる。上書きで消えるのは宛先側なので、その実名を `with_dest_name()` で添える
+  （検出した経路はどこも既存の `FileItem` を手にしているため追加の往復は要らない）。ダイアログは
+  `dest_name()` を見出しに出し、`names_differ()` が真のときだけ両セクションへ実名を添える。
+  ここを 1 つの名前で通すと、**ユーザーは存在しないファイル名を見せられたまま上書きを承認する**。
 - **状態管理**: `ConflictResolver`（ドメイン層）が「すべて上書き / すべてスキップ / すべて両方残す」状態を
   保持し、必要なときだけ delegate に尋ねる。ジョブが 1 つ生成し、`cross_fs_copy_items` および
   ネイティブ転送を行う FS（Graph = OneDrive / SharePoint、WebDAV、簡易REST三種 = Dropbox / Box /

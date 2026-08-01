@@ -159,6 +159,12 @@ impl WebDavFileSystem {
 
     /// 競合ダイアログへ渡す比較材料を集める（#801）。取れなかった側は空のまま渡し、
     /// ダイアログがその行を省く。
+    ///
+    /// 宛先の実名も同じ PROPFIND から添える（#1186）。WebDAV は
+    /// [`NameEquivalence::Exact`] なので実際には `name` と一致するはずだが、それを判断するのは
+    /// ダイアログ側（食い違ったときだけ両側へ実名を出す）で、ここは取れた事実をそのまま運ぶ。
+    ///
+    /// [`NameEquivalence::Exact`]: crate::domain::file_system::NameEquivalence::Exact
     fn conflict_info(
         &self,
         src_path: &str,
@@ -166,14 +172,18 @@ impl WebDavFileSystem {
         name: &str,
     ) -> crate::domain::job_ui::ConflictInfo {
         use crate::domain::job_ui::{ConflictInfo, ConflictSide};
-        let side = |server_path: &str| {
-            self.stat(Path::new(server_path))
-                .ok()
-                .as_ref()
-                .map(ConflictSide::of)
-                .unwrap_or_default()
-        };
-        ConflictInfo::new(name, side(src_path), side(target))
+        let stat = |server_path: &str| self.stat(Path::new(server_path)).ok();
+        let side = |item: Option<&FileItem>| item.map(ConflictSide::of).unwrap_or_default();
+        let existing = stat(target);
+        let info = ConflictInfo::new(
+            name,
+            side(stat(src_path).as_ref()),
+            side(existing.as_ref()),
+        );
+        match existing {
+            Some(item) => info.with_dest_name(item.name),
+            None => info,
+        }
     }
 }
 

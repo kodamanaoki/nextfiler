@@ -420,6 +420,7 @@ confirmation-overwrite-message =
     どちらを残すか選んでください。
 confirmation-overwrite-source = コピー元
 confirmation-overwrite-dest = コピー先（既存）
+confirmation-overwrite-section-named = {$label}: {$name}
 confirmation-overwrite-size = サイズ: {$value}
 confirmation-overwrite-modified = 更新日時: {$value}
 confirmation-overwrite-marker-newer = 新しい

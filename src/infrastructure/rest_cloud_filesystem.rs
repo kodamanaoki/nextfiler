@@ -579,6 +579,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 .unwrap_or_default(),
             ConflictSide::of(existing),
         )
+        // `find_existing` は provider の `name_equivalence` で畳んで引き当てるため、
+        // `existing` の実表記は `name` と違いうる（Box の `Test.txt` ↔ `tèst.txt` #1186）。
+        // 上書きで消えるのは `existing` のほうなので、その実名を添える。
+        .with_dest_name(&existing.name)
     }
 
     /// 上書きの後始末: 一時名で置いた新しい実体を、目的の名前へ据える（#1153）。

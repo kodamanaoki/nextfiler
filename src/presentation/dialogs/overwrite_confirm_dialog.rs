@@ -165,6 +165,34 @@ fn with_marker(text: String, marker: Option<String>) -> String {
     }
 }
 
+/// 見出しの本文（2 行）。
+///
+/// 名指しするのは**宛先にある実物**（#1186）。「コピー先には "X" が既に存在します」の主語は
+/// そこに在るファイルなので、コピー元の名前を置くと文そのものが偽になる —— Box へ
+/// `Test.txt` をコピーして `tèst.txt` に当たったとき、宛先に `Test.txt` は無い。
+pub(crate) fn heading_text(conflict: &ConflictInfo) -> String {
+    crate::fl!(
+        "confirmation-overwrite-message",
+        name = conflict.dest_name().to_string()
+    )
+}
+
+/// セクションの見出し。名前が畳まれて食い違うときだけ実名を添える（#1186）。
+///
+/// 普通の同名衝突（大多数）では従来どおり「コピー元」「コピー先（既存）」だけを出す。常に
+/// 添えると、名前が一致していることを見出しの繰り返しで語るだけになる。
+pub(crate) fn section_title(label: String, name: &str, differ: bool) -> String {
+    if differ {
+        crate::fl!(
+            "confirmation-overwrite-section-named",
+            label = label,
+            name = name.to_string()
+        )
+    } else {
+        label
+    }
+}
+
 // ============================================================
 // レイアウト
 // ============================================================
@@ -295,7 +323,8 @@ struct SectionSpec<'a> {
     ids: &'a SectionIds,
     title: String,
     side: &'a ConflictSide,
-    /// 競合したファイル名（アイコンの解決に使う）。
+    /// **この側の**ファイル名（アイコンの解決に使う）。畳んで検出した競合ではコピー元と
+    /// コピー先で違う（#1186）。
     name: &'a str,
     /// この側がサイズで勝っているか。
     larger: bool,
@@ -309,28 +338,44 @@ struct SectionSpec<'a> {
 fn section_specs(conflict: &ConflictInfo) -> Vec<SectionSpec<'_>> {
     let larger = larger_side(conflict);
     let newer = newer_side(conflict);
+    let differ = conflict.names_differ();
     [Side::Source, Side::Dest]
         .into_iter()
         .enumerate()
-        .map(|(index, which)| SectionSpec {
-            ids: match which {
-                Side::Source => &ID_SRC,
-                Side::Dest => &ID_DEST,
-            },
-            title: match which {
-                Side::Source => crate::fl!("confirmation-overwrite-source"),
-                Side::Dest => crate::fl!("confirmation-overwrite-dest"),
-            },
-            side: match which {
-                Side::Source => &conflict.source,
-                Side::Dest => &conflict.dest,
-            },
-            name: &conflict.name,
-            larger: larger == Some(which),
-            newer: newer == Some(which),
-            index: index as i32,
+        .map(|(index, which)| {
+            let name = section_name(conflict, which);
+            SectionSpec {
+                ids: match which {
+                    Side::Source => &ID_SRC,
+                    Side::Dest => &ID_DEST,
+                },
+                title: section_title(
+                    match which {
+                        Side::Source => crate::fl!("confirmation-overwrite-source"),
+                        Side::Dest => crate::fl!("confirmation-overwrite-dest"),
+                    },
+                    name,
+                    differ,
+                ),
+                side: match which {
+                    Side::Source => &conflict.source,
+                    Side::Dest => &conflict.dest,
+                },
+                name,
+                larger: larger == Some(which),
+                newer: newer == Some(which),
+                index: index as i32,
+            }
         })
         .collect()
+}
+
+/// その側の実名。畳んで検出した競合では両側で違う（#1186）。
+fn section_name(conflict: &ConflictInfo, which: Side) -> &str {
+    match which {
+        Side::Source => &conflict.name,
+        Side::Dest => conflict.dest_name(),
+    }
 }
 
 struct DialogState {
@@ -442,10 +487,7 @@ impl DialogState {
 
         // 見出し（SS_EDITCONTROL で `\n` を改行として扱う）
         ControlBuilder::new(window, dpi)
-            .text(&crate::fl!(
-                "confirmation-overwrite-message",
-                name = conflict.name.clone()
-            ))
+            .text(&heading_text(conflict))
             .style(WS_CHILD | WS_VISIBLE | SS_EDITCONTROL)
             .rect_raw(
                 scale(MARGIN),
@@ -623,16 +665,21 @@ impl DialogHandler for DialogState {
 
             // アイコンを新 DPI サイズでロードし直し、セクションを再配置
             let old_icons = std::mem::take(&mut self.icons);
-            for (index, ids) in [&ID_SRC, &ID_DEST].into_iter().enumerate() {
+            for (index, (ids, which)) in [(&ID_SRC, Side::Source), (&ID_DEST, Side::Dest)]
+                .into_iter()
+                .enumerate()
+            {
                 let index = index as i32;
                 let top = section_y(index, new_icon_size, &scale);
-                let side = if index == 0 {
-                    &self.conflict.source
-                } else {
-                    &self.conflict.dest
+                let side = match which {
+                    Side::Source => &self.conflict.source,
+                    Side::Dest => &self.conflict.dest,
                 };
+                // アイコンはその側の実名から引く（#1186）。畳んだ違いは拡張子を変えないので
+                // 絵は同じになるが、名前と絵の出所を食い違わせない。
+                let name = section_name(&self.conflict, which);
                 if let Ok(icon_ctrl) = GetDlgItem(Some(window), ids.icon) {
-                    if let Some(h) = shell_icon(&self.conflict.name, side.is_dir, new_icon_size) {
+                    if let Some(h) = shell_icon(name, side.is_dir, new_icon_size) {
                         SendMessageW(
                             icon_ctrl,
                             STM_SETICON,
@@ -881,7 +928,21 @@ impl OverwriteConfirmDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Once;
     use std::time::{Duration, SystemTime};
+
+    static INIT: Once = Once::new();
+
+    /// 文言そのものを見るテスト用に Fluent を立ち上げる。
+    ///
+    /// 未初期化のままだと `fl!` はメッセージ ID をそのまま返すため、`{$name}` が展開されず
+    /// 「どの名前が載ったか」を検査できない（ID 同士の比較になって常に通ってしまう）。
+    /// ロケールは実行環境まかせだが、検査するのは差し込んだ**名前**なので ja / en を問わない。
+    fn setup() {
+        INIT.call_once(|| {
+            let _ = crate::infrastructure::i18n::init(None);
+        });
+    }
 
     fn side(size: Option<u64>, secs_from_epoch: Option<u64>) -> ConflictSide {
         ConflictSide {
@@ -999,6 +1060,54 @@ mod tests {
             assert_eq!(state.emphasis_color(ID_SRC.modified, &palette), None);
             assert_eq!(state.emphasis_color(ID_HEADING, &palette), None);
         }
+    }
+
+    /// 畳んで検出した競合（Box の `Test.txt` → `tèst.txt`、#1186）。
+    fn folded() -> ConflictInfo {
+        ConflictInfo::new("Test.txt", side(Some(10), None), side(Some(20), None))
+            .with_dest_name("tèst.txt")
+    }
+
+    #[test]
+    fn each_section_carries_its_own_name() {
+        // 畳んで検出した競合では、コピー元とコピー先で名前の表記が違う。両セクションへ同じ
+        // 名前を配ると、上書きで消えるファイル（`tèst.txt`）の名前がどこにも出ない。
+        setup();
+        let info = folded();
+        let specs = section_specs(&info);
+        assert_eq!(specs[0].name, "Test.txt", "コピー元は書こうとしている名前");
+        assert_eq!(specs[1].name, "tèst.txt", "コピー先は実在する項目の名前");
+        // 見出しにも実名が載る（アイコンの解決だけに使われて終わらないこと）。
+        assert!(specs[0].title.contains("Test.txt"), "{}", specs[0].title);
+        assert!(specs[1].title.contains("tèst.txt"), "{}", specs[1].title);
+        // 取り違えの検出: それぞれ相手側の名前を持ち込んでいない。
+        assert!(!specs[0].title.contains("tèst.txt"));
+        assert!(!specs[1].title.contains("Test.txt"));
+    }
+
+    #[test]
+    fn a_plain_conflict_keeps_the_bare_section_titles() {
+        // 畳まずに一致した普通の衝突では見た目を変えない（名前は見出しが 1 度言えば足りる）。
+        setup();
+        let plain = ConflictInfo::new("a.txt", side(Some(10), None), side(Some(20), None))
+            .with_dest_name("a.txt");
+        for info in [plain, ConflictInfo::named("a.txt")] {
+            let specs = section_specs(&info);
+            assert_eq!(specs[0].title, crate::fl!("confirmation-overwrite-source"));
+            assert_eq!(specs[1].title, crate::fl!("confirmation-overwrite-dest"));
+        }
+    }
+
+    #[test]
+    fn the_heading_names_what_actually_sits_at_the_destination() {
+        // 「コピー先には "X" が既に存在します」の X は宛先の実物。コピー元の名前を置くと、
+        // そのフォルダーに存在しないファイル名を名指しすることになる（#1186 の現象そのもの）。
+        setup();
+        let heading = heading_text(&folded());
+        assert!(heading.contains("tèst.txt"), "{heading}");
+        assert!(!heading.contains("Test.txt"), "{heading}");
+        // 実名を取れなかった経路では従来どおり 1 つの名前で尋ねる。
+        assert!(heading_text(&ConflictInfo::named("a.txt")).contains("a.txt"));
     }
 
     #[test]
