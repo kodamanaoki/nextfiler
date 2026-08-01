@@ -705,7 +705,7 @@ impl AddressBarOperation for MockAddressBar {
     fn select_all(&self) {}
     fn apply_font(&self, _: HFONT) {}
     fn set_item_height(&self, _: i32, _: i32) {}
-    /// キャレットは常に末尾・選択なしとみなし、本番と同じ [`word_delete_range`] で削る（#1139）。
+    /// キャレットは常に末尾・選択なしとみなし、本番と同じ `word_delete_range` で削る（#1139）。
     /// 区切り規則をここで書き直すと本番との乖離をテストが検出できなくなる
     /// （`MockDriveBar` が `drive_index_for_path` を共有するのと同じ流儀）。
     fn delete_word_backwards(&self) {

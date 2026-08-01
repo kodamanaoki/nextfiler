@@ -481,7 +481,11 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
 ///
 /// 本番の [`AddressBar`] と `MockAddressBar` の双方がこれを呼ぶ。規則を二重に書くと
 /// モック経由のテストが本番との乖離を検出できなくなる。
-pub fn word_delete_range(text: &[u16], sel_start: usize, sel_end: usize) -> Option<(usize, usize)> {
+pub(crate) fn word_delete_range(
+    text: &[u16],
+    sel_start: usize,
+    sel_end: usize,
+) -> Option<(usize, usize)> {
     let len = text.len();
     let lo = sel_start.min(sel_end).min(len);
     let hi = sel_start.max(sel_end).min(len);

@@ -147,7 +147,7 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 | `window_state/omnibar_controller.rs` | モード遷移の唯一の入口（#644 / #676）。可視切替・cue banner・候補投入・履歴復元をここから呼ぶ |
 | `window_state/status_ui_controller.rs` | `set_path` による現在パス同期。`force` 引数で入力中の上書きを抑止する（#531） |
 | `command_handler/control.rs` | COMBOBOX の通知（`CBN_EDITCHANGE` / `CBN_DROPDOWN` / `CBN_KILLFOCUS` 等）を受けて `OmnibarController` へ振り分ける |
-| `keyboard/handlers/address_bar.rs` | アドレスバーにフォーカスがある間の ↑/↓（履歴・登録フォルダー循環）と Enter/Esc の前処理 |
+| `keyboard/handlers/address_bar.rs` | アドレスバーにフォーカスがある間の ↑/↓（履歴・登録フォルダー循環）と Enter/Esc の前処理。Ctrl+Backspace は転送せずここから `delete_word_backwards()` を呼ぶ（§4） |
 | `windows/main_window_layout.rs` | 配置（`get_handle()` + `DeferWindowPos`）とアイテム高さの決定 |
 | `presentation/dark_mode` | `allow_dark_mode_for_window`（#833） |
 | `presentation/theme` | フォント・配色（`text_primary` / `layer_fill_default`）の供給元。`layout_controller` 経由で渡る |
