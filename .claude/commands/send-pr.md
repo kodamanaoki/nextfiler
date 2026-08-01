@@ -85,3 +85,9 @@ git push --force-with-lease -u origin <現在のブランチ名>
    ```
 
 3. PR URLをユーザーに報告する
+
+## GitHub Actions は確認しない
+
+push・PR作成の後に、GitHub Actions の結果を確認・待機しては **ならない**（`gh pr checks` / `gh run list` / `gh run view` / `gh run watch` を呼ばない）。品質ゲートは**ステップ2のローカルフルCIのみ**。
+
+GitHub 側の CI は課金/利用上限により、コードと無関係にジョブ未起動のまま failure になることが繰り返しある（偽の赤）。その真偽の切り分けは時間の浪費なので、確認自体を行わない。本物の CI 赤（toolchain 差分起因など）がマージ前に検出されなくなるのは、この方針の意図的な帰結として受け入れている（#1209）。

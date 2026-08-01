@@ -33,6 +33,8 @@ gh pr view --json number,title,state,mergeable
 
   競合が出た場合は自動で解決せず、競合ファイルをユーザーに提示して指示を仰ぐ。解決・push後に `/merge-pr` を再実行する。
 
+- **GitHub Actions（CIチェック）の成否は確認しない。** マージ可否の判断材料は上記の `state` と `mergeable`（競合の有無）のみで、`statusCheckRollup` / `gh pr checks` / `gh run view` は参照しない。GitHub 側の CI は課金/利用上限で偽の failure になることがあり、品質は `/send-pr` 時のローカルフルCIで担保済み（#1209）。CI が赤・pending のままでもマージをためらわない。
+
 ## ステップ3: Squash Merge
 
 ```bash
