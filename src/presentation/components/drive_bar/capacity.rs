@@ -10,7 +10,12 @@
 //! 問い合わせ（`GetDiskFreeSpaceExW`）は常時ポーリングせず、ドロップダウンを開いた時と
 //! hover 開始時にだけ走る（Issue #881 の「ナビゲーション時・ジョブ完了時に更新」に相当する
 //! ユーザー操作の節目）。取得できないドライブ（メディア無し・切断済みマップドライブ等）は
-//! 容量を出さずドライブ名だけにフォールバックする。
+//! 容量を出さずドライブ名だけにフォールバックする。**一度取れたドライブが取れなくなったら
+//! キャッシュから消す**（[`finish_probe`]）。残すと無くなったドライブの古い数字を出し続ける。
+//!
+//! 同じドライブへの問い合わせは**同時 1 本**に絞る（[`begin_probe`]）。hover は島からの離脱・
+//! 再進入のたびに走るため、絞らないと遅いドライブ上でマウスを往復させるだけでスレッドが
+//! 際限なく積み上がる。ついでに、遅れて返った古い結果が新しい結果を上書きすることも防げる。
 //!
 //! # UI スレッドを塞がないこと（実測）
 //!
@@ -32,7 +37,7 @@ use super::state::DriveBarState;
 use crate::infrastructure::drives_root_filesystem::with_fail_critical_errors;
 use crate::presentation::components::tooltip::Tooltip;
 use crate::presentation::utils::{disk_free_total, format_disk_free_total};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -43,11 +48,71 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 /// 構成では一度も待たされない。遅いリモートドライブだけがこの上限で打ち切られ、次回表示へ回る。
 pub(crate) const PROBE_BUDGET: Duration = Duration::from_millis(400);
 
-/// ドライブ文字列 → `(空き, 総容量)` の共有キャッシュ。背景スレッドが書き、UI スレッドが読む。
-pub(crate) type CapacityCache = Arc<Mutex<HashMap<String, (u64, u64)>>>;
+/// 背景スレッドが書き、UI スレッドが読む共有状態。
+#[derive(Default)]
+pub(crate) struct CapacityState {
+    /// ドライブ文字列 → `(空き, 総容量)`。**問い合わせに失敗したドライブは載せない**
+    /// （下の [`finish_probe`] が消す）。
+    values: HashMap<String, (u64, u64)>,
+    /// 問い合わせ中のドライブ。同じドライブへ重複してワーカーを起こさないための印。
+    in_flight: HashSet<String>,
+}
+
+pub(crate) type CapacityCache = Arc<Mutex<CapacityState>>;
 
 pub(crate) fn new_cache() -> CapacityCache {
-    Arc::new(Mutex::new(HashMap::new()))
+    CapacityCache::default()
+}
+
+/// `drive` の問い合わせを開始してよいか。開始できるなら印を立てて `true` を返す。
+///
+/// **既に問い合わせ中なら `false`**（重複起動しない）。hover は島からの離脱・再進入のたびに
+/// 起きるため、印を立てないと 5.8 秒級のリモートドライブ上でマウスを往復させるだけで同じ
+/// `GetDiskFreeSpaceExW` を待つスレッドが際限なく積み上がる。ドライブごとに同時 1 本へ絞ることで、
+/// 遅れて返った古い結果が新しい結果を上書きする（＝世代の逆転）ことも同時に防げる。
+fn begin_probe(cache: &CapacityCache, drive: &str) -> bool {
+    match cache.lock() {
+        Ok(mut state) => state.in_flight.insert(drive.to_string()),
+        Err(_) => false,
+    }
+}
+
+/// 問い合わせ結果を反映し、[`begin_probe`] の印を下ろす。
+///
+/// **取得できなかったドライブはキャッシュから消す。** 更新しないだけだと、一度成功したドライブが
+/// 切断・メディア排出・一時エラーになった後も旧容量を出し続け、「取得できないドライブは名前のみ／
+/// ツールチップなし」という契約が破れる。
+fn finish_probe(cache: &CapacityCache, drive: &str, probed: Option<(u64, u64)>) {
+    let Ok(mut state) = cache.lock() else {
+        return;
+    };
+    match probed {
+        Some(value) => {
+            state.values.insert(drive.to_string(), value);
+        }
+        None => {
+            state.values.remove(drive);
+        }
+    }
+    state.in_flight.remove(drive);
+}
+
+/// キャッシュを空にする。ドライブ構成の作り直し（ホットプラグ #661 の `clear_drives`）で呼ぶ。
+///
+/// 同じドライブ文字が別のデバイスへ再割り当てされうるため、持ち越すと**別デバイスの容量**を
+/// 出してしまう。問い合わせ中の印は残す（進行中のワーカーがそれを頼りに印を下ろすため）。
+pub(crate) fn clear_cache(cache: &CapacityCache) {
+    if let Ok(mut state) = cache.lock() {
+        state.values.clear();
+    }
+}
+
+/// キャッシュの現在値のスナップショット。
+fn snapshot(cache: &CapacityCache) -> HashMap<String, (u64, u64)> {
+    cache
+        .lock()
+        .map(|state| state.values.clone())
+        .unwrap_or_default()
 }
 
 /// `drives` の容量を背景スレッドで問い合わせ、`budget` 以内に返ったぶんをキャッシュへ反映して
@@ -66,25 +131,41 @@ pub(crate) fn probe(
     budget: Duration,
 ) -> HashMap<String, (u64, u64)> {
     let (tx, rx) = mpsc::channel();
+    let mut spawned = 0usize;
     for drive in drives {
-        let drive = drive.clone();
-        let cache = Arc::clone(cache);
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let probed =
-                with_fail_critical_errors(|| disk_free_total(std::path::Path::new(&drive)));
-            if let Some(value) = probed
-                && let Ok(mut map) = cache.lock()
-            {
-                map.insert(drive, value);
+        // 既に問い合わせ中のドライブは飛ばす。値は進行中のワーカーがキャッシュへ入れる。
+        if !begin_probe(cache, drive) {
+            continue;
+        }
+        let key = drive.clone();
+        let worker_drive = drive.clone();
+        let worker_cache = Arc::clone(cache);
+        let worker_tx = tx.clone();
+        // `thread::spawn` は生成に失敗すると panic する。UI スレッド（wnd_proc）から呼ぶので
+        // ここで落ちるとプロセスごと死ぬため、`Builder` で失敗を値として受ける。
+        let spawn_result = std::thread::Builder::new()
+            .name("nf-disk-probe".to_string())
+            .spawn(move || {
+                let probed = with_fail_critical_errors(|| {
+                    disk_free_total(std::path::Path::new(&worker_drive))
+                });
+                finish_probe(&worker_cache, &worker_drive, probed);
+                let _ = worker_tx.send(());
+            });
+        match spawn_result {
+            Ok(_) => spawned += 1,
+            // 起こせなかったら印を下ろす。残したままだとそのドライブが二度と問い合わされない。
+            Err(_) => {
+                if let Ok(mut state) = cache.lock() {
+                    state.in_flight.remove(&key);
+                }
             }
-            let _ = tx.send(());
-        });
+        }
     }
     drop(tx); // 全ワーカーが落ちたら recv がすぐ返るように、こちら側の送信端を手放す。
 
     let deadline = Instant::now() + budget;
-    for _ in 0..drives.len() {
+    for _ in 0..spawned {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -93,7 +174,7 @@ pub(crate) fn probe(
         }
     }
 
-    cache.lock().map(|map| map.clone()).unwrap_or_default()
+    snapshot(cache)
 }
 
 /// キャッシュ済みの `(空き, 総容量)` を文言（「空き 120.5 GB / 全体 465.8 GB」）へ変換する。
@@ -155,11 +236,7 @@ pub(crate) fn refresh_tooltip(state: &DriveBarState, window: HWND, restart_probe
             Duration::ZERO,
         )
     } else {
-        state
-            .capacities
-            .lock()
-            .map(|map| map.clone())
-            .unwrap_or_default()
+        snapshot(&state.capacities)
     };
 
     let mut rect = RECT::default();
@@ -243,15 +320,61 @@ mod tests {
     }
 
     #[test]
+    fn failed_probe_drops_the_previous_value() {
+        // 一度成功したドライブが切断・メディア排出・一時エラーになったら、旧容量を残さない。
+        // 更新しないだけだと「取得できないドライブは名前のみ」の契約が破れ、無くなったドライブの
+        // 古い数字を出し続ける。
+        let cache = new_cache();
+        assert!(begin_probe(&cache, "L:\\"));
+        finish_probe(&cache, "L:\\", Some((10, 20)));
+        assert_eq!(snapshot(&cache).get("L:\\"), Some(&(10, 20)));
+
+        assert!(begin_probe(&cache, "L:\\"));
+        finish_probe(&cache, "L:\\", None);
+        assert!(
+            !snapshot(&cache).contains_key("L:\\"),
+            "取得失敗後も旧容量が残っている"
+        );
+    }
+
+    #[test]
+    fn begin_probe_rejects_a_drive_already_in_flight() {
+        // hover は島からの離脱・再進入のたびに来る。印が無いと 5.8 秒級のリモートドライブ上で
+        // マウスを往復させるだけで同じ問い合わせのスレッドが際限なく積み上がる。
+        let cache = new_cache();
+        assert!(begin_probe(&cache, "L:\\"), "1 本目は開始できる");
+        assert!(!begin_probe(&cache, "L:\\"), "進行中なら重複起動しない");
+        assert!(
+            begin_probe(&cache, "C:\\"),
+            "別ドライブは独立して開始できる"
+        );
+
+        finish_probe(&cache, "L:\\", None);
+        assert!(begin_probe(&cache, "L:\\"), "完了後は再び開始できる");
+    }
+
+    #[test]
+    fn clear_cache_drops_values_for_reassigned_drive_letters() {
+        // ホットプラグ再構築（`clear_drives`）では、同じドライブ文字が別デバイスへ割り当て
+        // 直されうる。持ち越すと別デバイスの容量を出す。
+        let cache = new_cache();
+        assert!(begin_probe(&cache, "E:\\"));
+        finish_probe(&cache, "E:\\", Some((1, 2)));
+        clear_cache(&cache);
+        assert!(!snapshot(&cache).contains_key("E:\\"));
+    }
+
+    #[test]
     fn probe_keeps_earlier_cache_entries() {
         // 予算に間に合わず遅れて返った値が「次に開いたとき」に出るための土台。既にキャッシュへ
         // 載っている項目は、後続の probe が返すスナップショットにも必ず含まれる。
         // ワーカーの完走時間に依存させない（負荷で揺れない）よう、対象ドライブは空で検証する。
         let cache = new_cache();
-        cache.lock().unwrap().insert("Z:\\".to_string(), (10, 20));
-        let snapshot = probe(&[], &cache, Duration::ZERO);
+        assert!(begin_probe(&cache, "Z:\\"));
+        finish_probe(&cache, "Z:\\", Some((10, 20)));
+        let carried = probe(&[], &cache, Duration::ZERO);
         assert_eq!(
-            snapshot.get("Z:\\"),
+            carried.get("Z:\\"),
             Some(&(10, 20)),
             "既存のキャッシュ項目が消えている"
         );

@@ -221,6 +221,9 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
     fn clear_drives(&self) {
         self.state.drives.borrow_mut().clear();
         self.state.selected.set(None);
+        // ドライブ構成の作り直し（ホットプラグ #661）。同じドライブ文字が別デバイスへ再割り当て
+        // されうるので、持ち越すと別デバイスの容量を出す（#881）。
+        capacity::clear_cache(&self.state.capacities);
     }
 
     fn get_selected_drive(&self) -> Option<String> {
