@@ -474,7 +474,7 @@ impl DialogHandler for DialogState {
         lparam: LPARAM,
     ) -> Option<LRESULT> {
         match message {
-            // グループ見出しの文字色（ダークのみ）。
+            // カテゴリ見出しの描画（3 テーマとも自前。理由は `on_listview_custom_draw`）。
             WM_NOTIFY => {
                 let hdr = lparam.0 as *const NMHDR;
                 if hdr.is_null() {

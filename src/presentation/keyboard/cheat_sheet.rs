@@ -27,7 +27,7 @@
 
 use super::binding::{self, COMMAND_CATALOG, Category, Chord, CommandSpec, Scope, parse};
 use super::constants::{KEY_A, KEY_COLON, KEY_Q, KEY_S, KEY_SLASH};
-use crate::infrastructure::i18n::tr;
+use crate::infrastructure::i18n::{tr, tr_args};
 use crate::presentation::command_registry;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DOWN, VK_ESCAPE, VK_F11, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -49,9 +49,19 @@ pub struct ShortcutEntry {
 
 impl ShortcutEntry {
     /// 動作列に出す文字列。注記があれば括弧書きで添える。
+    ///
+    /// **括弧は組版ごと i18n へ出す。** ここで `（）` を直書きすると英語 UI でも全角括弧が出る
+    /// （約物は言語ごとに違う）。合成そのものを Fluent のメッセージにして、日本語は `（）`、
+    /// 英語は半角括弧 + 前スペースを各ロケールが決める。
     pub fn description_with_note(&self) -> String {
         match &self.note {
-            Some(note) => format!("{}（{note}）", self.description),
+            Some(note) => tr_args(
+                "shortcut-entry-note",
+                &[
+                    ("description", self.description.clone()),
+                    ("note", note.clone()),
+                ],
+            ),
             None => self.description.clone(),
         }
     }
@@ -337,6 +347,7 @@ mod tests {
     fn all_message_keys() -> Vec<&'static str> {
         let mut keys: Vec<&'static str> = Category::ALL.iter().map(|c| c.title_key()).collect();
         keys.extend([
+            "shortcut-entry-note",
             "shortcut-scope-list",
             "shortcut-scope-tree",
             "shortcut-scope-address-bar",

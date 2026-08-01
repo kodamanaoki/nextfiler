@@ -248,6 +248,9 @@ shortcut-help-title = キーボードショートカット
 shortcut-help-column-keys = キー
 shortcut-help-column-action = 動作
 shortcut-help-hint = 割り当ては config.toml の [keybindings] で変更できます。
+# 動作列で「説明」と「どこにフォーカスがあるとき効くか」を並べる組版。約物は言語ごとに違うので、
+# 括弧まで含めてここで決める（コード側で直書きしない）。
+shortcut-entry-note = {$description}（{$note}）
 shortcut-category-navigation = ナビゲーション
 shortcut-category-file-ops = ファイル操作
 shortcut-category-selection = 選択・マーク
