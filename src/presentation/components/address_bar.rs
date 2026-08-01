@@ -423,52 +423,199 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn delete_word_backwards(&self) {
+        use windows::Win32::UI::Controls::{COMBOBOXINFO, EM_GETSEL, EM_SETSEL, GetComboBoxInfo};
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::WM_USER;
-            const EM_GETSEL: u32 = WM_USER;
-            const EM_SETSEL: u32 = WM_USER + 1;
+            // `EM_GETSEL` / `EM_SETSEL` は EDIT 向けメッセージで COMBOBOX 本体は受け取らない。
+            // `set_cue_banner` と同じく `GetComboBoxInfo` で EDIT 子（`hwndItem`）を取って送る。
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            if GetComboBoxInfo(self.handle, &mut info).is_err() {
+                return;
+            }
+            let edit = info.hwndItem;
+            if edit.is_invalid() {
+                return;
+            }
 
             let mut start = 0u32;
             let mut end = 0u32;
             SendMessageW(
-                self.handle,
+                edit,
                 EM_GETSEL,
-                Some(WPARAM(&mut start as *mut _ as usize)),
-                Some(LPARAM(&mut end as *mut _ as *mut isize as isize)),
+                Some(WPARAM(&mut start as *mut u32 as usize)),
+                Some(LPARAM(&mut end as *mut u32 as isize)),
             );
 
-            let text = self.get_path();
-            let text_u16: Vec<u16> = text.encode_utf16().collect();
-            let pos = end as usize;
-
-            if pos == 0 || pos > text_u16.len() {
+            let text_u16: Vec<u16> = self.get_path().encode_utf16().collect();
+            let Some((from, to)) = word_delete_range(&text_u16, start as usize, end as usize)
+            else {
                 return;
-            }
+            };
 
-            let mut new_pos = pos;
-            while new_pos > 0 && is_word_boundary_char(text_u16[new_pos - 1]) {
-                new_pos -= 1;
-            }
-            while new_pos > 0 && !is_word_boundary_char(text_u16[new_pos - 1]) {
-                new_pos -= 1;
-            }
-
-            let mut final_text_u16 = text_u16[..new_pos].to_vec();
-            final_text_u16.extend_from_slice(&text_u16[pos..]);
+            let mut final_text_u16 = text_u16[..from].to_vec();
+            final_text_u16.extend_from_slice(&text_u16[to..]);
             final_text_u16.push(0);
 
+            // テキストは COMBOBOX 本体へ設定する（`set_path` と同じ経路。EDIT 子へ反映される）。
+            // キャレットは書き換えで先頭へ戻るため、そのあとで削除開始位置へ置き直す。
             let _ = SetWindowTextW(self.handle, PCWSTR(final_text_u16.as_ptr()));
             SendMessageW(
-                self.handle,
+                edit,
                 EM_SETSEL,
-                Some(WPARAM(new_pos)),
-                Some(LPARAM(new_pos as isize)),
+                Some(WPARAM(from)),
+                Some(LPARAM(from as isize)),
             );
         }
     }
 }
 
+/// Ctrl+Backspace（#1139）で削除する範囲 `[from, to)` を UTF-16 単位で求める。削除対象が
+/// 無ければ `None`。
+///
+/// 選択がある（`sel_start != sel_end`）ときは**選択部分だけ**を削除する。Windows の EDIT 既定と
+/// 同じで、選択を残したまま手前の語を削ると入力中のテキストが飛び飛びに欠ける。
+/// 選択が無いときはキャレット直前の区切り文字を読み飛ばしてから、その手前のセグメント先頭まで
+/// 遡る（`C:\Users\kodam\` → `C:\Users\`）。
+///
+/// 本番の [`AddressBar`] と `MockAddressBar` の双方がこれを呼ぶ。規則を二重に書くと
+/// モック経由のテストが本番との乖離を検出できなくなる。
+pub(crate) fn word_delete_range(
+    text: &[u16],
+    sel_start: usize,
+    sel_end: usize,
+) -> Option<(usize, usize)> {
+    let len = text.len();
+    let lo = sel_start.min(sel_end).min(len);
+    let hi = sel_start.max(sel_end).min(len);
+    if lo != hi {
+        return Some((lo, hi));
+    }
+
+    let caret = hi;
+    if caret == 0 {
+        return None;
+    }
+    let mut from = caret;
+    while from > 0 && is_word_boundary_char(text[from - 1]) {
+        from -= 1;
+    }
+    while from > 0 && !is_word_boundary_char(text[from - 1]) {
+        from -= 1;
+    }
+    Some((from, caret))
+}
+
 fn is_word_boundary_char(c: u16) -> bool {
     let ch = char::from_u32(c as u32).unwrap_or(' ');
     ch == '\\' || ch == '/' || ch == ' ' || ch == '\t' || ch == ':'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_delete_range;
+
+    /// `word_delete_range` の入出力を文字列で書けるようにする。`|` がキャレット、
+    /// `[` `]` で囲んだ範囲が選択。戻り値は削除後の文字列。
+    fn delete(text_with_caret: &str) -> Option<String> {
+        let (text, sel_start, sel_end) = parse_marks(text_with_caret);
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        let (from, to) = word_delete_range(&u16s, sel_start, sel_end)?;
+        let mut kept = u16s[..from].to_vec();
+        kept.extend_from_slice(&u16s[to..]);
+        Some(String::from_utf16_lossy(&kept))
+    }
+
+    /// マーク付き文字列を（マーク除去後のテキスト, 選択開始, 選択終了）へ分解する。
+    /// 位置は UTF-16 単位で数える（マークはすべて ASCII なので char 単位と一致する）。
+    fn parse_marks(s: &str) -> (String, usize, usize) {
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        for ch in s.chars() {
+            match ch {
+                '|' | '[' | ']' => marks.push(text.encode_utf16().count()),
+                _ => text.push(ch),
+            }
+        }
+        match marks.as_slice() {
+            [caret] => (text, *caret, *caret),
+            [start, end] => (text, *start, *end),
+            _ => panic!("キャレット `|` か選択 `[` `]` をちょうど 1 組置くこと: {s}"),
+        }
+    }
+
+    #[test]
+    fn deletes_the_segment_before_the_caret() {
+        assert_eq!(
+            delete("C:\\Users\\kodam\\|").as_deref(),
+            Some("C:\\Users\\"),
+            "末尾の区切り文字を読み飛ばして直前のセグメントごと消す"
+        );
+        assert_eq!(
+            delete("C:\\Users\\kodam|").as_deref(),
+            Some("C:\\Users\\"),
+            "区切り文字で終わっていない場合はセグメント本体だけ消す"
+        );
+        assert_eq!(
+            delete("C:\\Users\\|").as_deref(),
+            Some("C:\\"),
+            "繰り返すと 1 段ずつ浅くなる"
+        );
+        assert_eq!(
+            delete("C:\\|").as_deref(),
+            Some(""),
+            "ドライブ文字まで消える"
+        );
+    }
+
+    /// 区切り文字はパス以外にも `/`・空白・タブを含む（`search://` や語区切りのため）。
+    #[test]
+    fn treats_slash_space_and_tab_as_boundaries() {
+        assert_eq!(delete("sftp://host/dir|").as_deref(), Some("sftp://host/"));
+        assert_eq!(delete("foo bar|").as_deref(), Some("foo "));
+        assert_eq!(delete("foo\tbar|").as_deref(), Some("foo\t"));
+    }
+
+    /// キャレットより後ろのテキストは残す（行頭寄りで押した場合）。
+    #[test]
+    fn keeps_the_text_after_the_caret() {
+        assert_eq!(
+            delete("C:\\Users\\|kodam").as_deref(),
+            Some("C:\\kodam"),
+            "後続の `kodam` は残る"
+        );
+    }
+
+    /// 選択があるときは選択部分だけを消す（手前の語には手を付けない）。
+    #[test]
+    fn deletes_only_the_selection_when_there_is_one() {
+        assert_eq!(delete("C:\\Users\\[kodam]").as_deref(), Some("C:\\Users\\"));
+        assert_eq!(
+            delete("C:\\[Users\\kodam]").as_deref(),
+            Some("C:\\"),
+            "複数セグメントにまたがる選択もそのまま消える"
+        );
+        assert_eq!(
+            delete("C:\\Us[er]s").as_deref(),
+            Some("C:\\Uss"),
+            "選択が語の途中でも手前の語まで巻き込まない"
+        );
+    }
+
+    /// 削除対象が無ければ何もしない。
+    #[test]
+    fn returns_none_when_there_is_nothing_to_delete() {
+        assert_eq!(delete("|").as_deref(), None, "空文字列");
+        assert_eq!(delete("|C:\\Users").as_deref(), None, "キャレットが先頭");
+    }
+
+    /// `EM_GETSEL` が返す位置がテキスト長を超えていても範囲外アクセスにしない
+    /// （マーク記法では書けないので直接呼ぶ）。
+    #[test]
+    fn clamps_positions_beyond_the_text() {
+        let text: Vec<u16> = "C:\\Users".encode_utf16().collect();
+        assert_eq!(word_delete_range(&text, 999, 999), Some((3, 8)));
+        assert_eq!(word_delete_range(&[], 999, 999), None);
+    }
 }

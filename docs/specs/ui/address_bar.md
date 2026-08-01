@@ -56,7 +56,7 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `set_path(path)` | 編集フィールドのテキストを設定する（`SetWindowTextW`）。現在パスの同期は `StatusUiController::refresh_address_drive_bar` が行い、入力中の上書きは `force` 引数で抑止する（#531） |
 | `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `Command` / `Search` / `Mark` モードでは**パスではなく照合語**が返る |
 | `select_all()` | 編集フィールド内のテキストを全選択する |
-| `delete_word_backwards()` | 直前のパスセグメントを削除する。**現状どこからも呼ばれていない**（§4） |
+| `delete_word_backwards()` | 直前のパスセグメントを削除する（Ctrl+Backspace、§4） |
 
 ### 3.2 ドロップダウン項目
 
@@ -85,13 +85,29 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 
 ---
 
-## 4. 単語削除の仕様（現状は未接続）
+## 4. 単語削除（Ctrl+Backspace）
 
-`delete_word_backwards()` は Ctrl+Backspace を意図したカスタム実装で、`\`・`/`・`:`・空白・タブを区切り文字として認識し、直前のセグメントを削除します。カーソル位置は `EM_GETSEL` / `EM_SETSEL` で操作します。
+Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`delete_word_backwards()` が独自に実装します（#1139）。
 
-ただし**このメソッドは現状どこからも呼ばれておらず、Ctrl+Backspace は無反応です**。`AddressBarKeyHandler` は Ctrl+Backspace を「モードをリセットしてメインウィンドウへ転送」する扱いにしており（`keyboard/handlers/address_bar.rs`）、転送先の `handle_navigation` は Ctrl 押下時の `VK_BACK` を親移動から意図的に除外します。その後は束縛テーブル（`binding.rs` の `BINDINGS`）にも該当 chord が無いため、`dispatch` の末尾で消費されて終わります。キーは COMBOBOX の既定処理にも渡りません。
+### 4.1 キー経路
 
-> 実装側の定数 `EM_GETSEL` / `EM_SETSEL` も `WM_USER` / `WM_USER + 1` としてローカル定義されており、Win32 の実値（`0x00B0` / `0x00B1`）と異なります。結線とあわせて #1139 で扱います。
+`AddressBarKeyHandler`（`keyboard/handlers/address_bar.rs`）が Ctrl+Backspace を**その場で処理し切ります**。履歴/登録フォルダー循環中ならモードを通常へ戻したうえで `delete_word_backwards()` を呼び、`true` を返してキーを消費します。メインウィンドウへも COMBOBOX の既定処理へも渡しません。
+
+したがってこのキーが届くのは、`KeyEventFilter` が `ActiveControl::AddressBar` と判定するとき＝Omnibar が `Edit` / `Breadcrumb` モードのときだけです（振り分けは [keybindings_guide.md](../../development/keybindings_guide.md) を参照）。`Filter` / `Search` / `Mark` / `Command` の各モードは別ハンドラへ渡るため、単語削除は起きません。
+
+### 4.2 削除範囲
+
+範囲の算出は純関数 `word_delete_range(text, sel_start, sel_end) -> Option<(from, to)>`（`components/address_bar.rs`）が持ちます。本番の `AddressBar` と `MockAddressBar` の双方がこれを呼ぶため、規則はここ 1 か所にしかありません。
+
+- **選択があるとき**（`sel_start != sel_end`）は選択部分だけを削除します。手前の語まで巻き込むと、入力中のテキストが飛び飛びに欠けます。
+- **選択が無いとき**はキャレット直前の区切り文字を読み飛ばしてから、その手前のセグメント先頭まで遡ります。区切り文字は `\`・`/`・`:`・空白・タブです。`C:\Users\kodam\` → `C:\Users\` → `C:\` と 1 段ずつ浅くなります。
+- キャレットが先頭にある、テキストが空、のいずれかなら `None` を返し何もしません。`EM_GETSEL` の返す位置がテキスト長を超えていても長さでクランプします。
+
+### 4.3 送信先
+
+`EM_GETSEL` / `EM_SETSEL` は EDIT 向けメッセージで、COMBOBOX 本体は受け取りません。`set_cue_banner()` と同じく `GetComboBoxInfo` で EDIT 子（`hwndItem`）を取得して送ります。取得に失敗した場合は何もしません。
+
+テキストの書き戻しだけは `set_path()` と同じく COMBOBOX 本体への `SetWindowTextW` で行います（EDIT 子へ反映されます）。この書き換えでキャレットは先頭へ戻るため、そのあとに `EM_SETSEL` で削除開始位置へ置き直します。
 
 ---
 
@@ -110,7 +126,7 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `CB_SETITEMHEIGHT` | アイテム高さ設定 |
 | `CB_SHOWDROPDOWN` | ドロップダウンの開閉（`show_dropdown` / `close_dropdown`） |
 | `EM_SETCUEBANNER` | プレースホルダ設定。COMBOBOX ではなく EDIT 子（`hwndItem`）へ送る |
-| `EM_GETSEL` / `EM_SETSEL` | 単語削除用カーソル操作（§4 のとおり現状は未接続） |
+| `EM_GETSEL` / `EM_SETSEL` | 単語削除の選択範囲取得・キャレット再配置。EDIT 子（`hwndItem`）へ送る（§4） |
 | `WM_SETFONT` | フォント適用 |
 | `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` | サブクラスで受け、ダーク時に暗色ブラシ・文字色を返す（#833、§8） |
 | `WM_NCDESTROY` | サブクラスを解除する（`RemoveWindowSubclass`） |
@@ -131,7 +147,7 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `window_state/omnibar_controller.rs` | モード遷移の唯一の入口（#644 / #676）。可視切替・cue banner・候補投入・履歴復元をここから呼ぶ |
 | `window_state/status_ui_controller.rs` | `set_path` による現在パス同期。`force` 引数で入力中の上書きを抑止する（#531） |
 | `command_handler/control.rs` | COMBOBOX の通知（`CBN_EDITCHANGE` / `CBN_DROPDOWN` / `CBN_KILLFOCUS` 等）を受けて `OmnibarController` へ振り分ける |
-| `keyboard/handlers/address_bar.rs` | アドレスバーにフォーカスがある間の ↑/↓（履歴・登録フォルダー循環）と Enter/Esc の前処理 |
+| `keyboard/handlers/address_bar.rs` | アドレスバーにフォーカスがある間の ↑/↓（履歴・登録フォルダー循環）と Enter/Esc の前処理。Ctrl+Backspace は転送せずここから `delete_word_backwards()` を呼ぶ（§4） |
 | `windows/main_window_layout.rs` | 配置（`get_handle()` + `DeferWindowPos`）とアイテム高さの決定 |
 | `presentation/dark_mode` | `allow_dark_mode_for_window`（#833） |
 | `presentation/theme` | フォント・配色（`text_primary` / `layer_fill_default`）の供給元。`layout_controller` 経由で渡る |
