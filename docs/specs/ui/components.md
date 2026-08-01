@@ -66,7 +66,8 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         └─ panels: Vec<Box<dyn Panel>>（#483。AddressBarPanel / TreeViewPanel）
 ```
 
-- **Win32 の親子は上図と一致しません。** `DriveBar` と `Tooltip` は Rust では `Toolbar` が所有しますが、ウィンドウとしてはコマンドバーの子ではなくメインウィンドウの子です（`Toolbar::new` が受け取った `parent` へ直接作るため、帯とは兄弟）。プレビューペインの `PreviewHost` もメインウィンドウの子（`WS_CHILD`）で、ペインの子ではありません。トースト・Quick Look・InfoTip はいずれもトップレベルの `WS_POPUP` で、メインウィンドウは親ではなくオーナーです。
+- **Win32 の親子は上図と一致しません。** `DriveBar` は Rust では `Toolbar` が所有しますが、ウィンドウとしてはコマンドバーの子ではなくメインウィンドウの子（`WS_CHILD`）です（`Toolbar::new` が受け取った `parent` へ直接作るため、帯とは兄弟）。プレビューペインの `PreviewHost` も同じくメインウィンドウの子で、ペインの子ではありません。
+- **`WS_POPUP` のウィンドウは親ではなくオーナーを持ちます。** `CreateWindowExW` の同じ引数でも、`WS_CHILD` なら親、`WS_POPUP` ならオーナーとして解釈されます。トースト・Quick Look・InfoTip・`Tooltip`（コマンドバー用と `CloudStatusIcons` 用の 2 つ）がこれに当たり、いずれもオーナーはメインウィンドウです。**`Tooltip` は Rust では `Toolbar` の所有ですが、`DriveBar` のような子ウィンドウではありません**（ツール自体は `TTF_SUBCLASS` で対象ウィンドウの矩形へ登録します）。
 - **`PreviewHost` は最大 2 個**あります。プレビューペイン用（`UIComponents::preview_host`）と、Quick Look ウィンドウが自分のクライアント全域に敷く 1 個です。どちらへ描くかは `PreviewController::target_host` が選び、Quick Look が開いている間はそちらが勝ちます。
 - `Panel`（#483）はコンポーネントを所有しません。アクティブ URL を保持し、変化したときに `PanelContext` 経由でアドレスバー／ツリーを更新させる薄いアダプターです。
 - `ItemListView` はリストとツリーで**同じウィンドウクラスの同じ実装**で、モードだけが異なります。リストはタブごとに 1 個、ツリーはウィンドウ全体で 1 個です。`InfoTip` を持つ内部状態も両モード共通ですが、チップを出すのはリストだけなので、ツリー側ではポップアップが 1 つも作られません。
@@ -165,7 +166,7 @@ if state.is_null() { return DefWindowProcW(hwnd, msg, wp, lp); }
 
 ### DPI スケーリング
 
-すべてのピクセル値は 96dpi 基準の定数（`presentation/constants.rs` の `layout`）で定義し、描画・レイアウト時に変換します。
+すべてのピクセル値は 96dpi 基準の定数として定義し、描画・レイアウト時に変換します。定数の置き場所は 2 段構えで、**ウィンドウ配置に関わる共通のレイアウト定数**は `presentation/constants.rs` の `layout`（`TOOLBAR_HEIGHT` / `STATUS_BAR_HEIGHT` / `header_band_height` など）、**コンポーネント固有の寸法は各実装のファイル内**です（`info_tip.rs` の `PAD_X` / `MAX_CONTENT_WIDTH`、`toast_notification.rs` の `TOAST_WIDTH`、`preview_host.rs` の `PADDING`、`date_time_field/renderer.rs` の `SPIN_WIDTH` など）。
 
 ```rust
 // Theme::scale と各コンポーネントの私的ヘルパーはどちらもこの式
@@ -199,7 +200,7 @@ DPI 変更はメインウィンドウの `WM_DPICHANGED` で検出し、次の�
 | ファイル | 役割 |
 | --- | --- |
 | `src/presentation/components/specs.rs` | コンポーネントトレイト定義 |
-| `src/presentation/constants.rs` | レイアウト定数（96dpi 基準値）とヘッダー帯の高さ計算 |
+| `src/presentation/constants.rs` | 共通レイアウト定数（96dpi 基準値）とヘッダー帯の高さ計算 |
 | `src/presentation/theme.rs` / `src/presentation/theme/` | テーマ・カラートークン・タイポグラフィ・DPI |
 | `src/presentation/glyph_icon.rs` | Segoe Fluent Icons のグリフを `HICON` へ描くヘルパー（自前描画バーのアイコン） |
 | `src/presentation/text_draw.rs` | `DrawTextW` の共通ラッパー（空文字列でのアクセス違反を断つ, #1073） |
