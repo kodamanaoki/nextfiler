@@ -16,7 +16,9 @@ use super::{CloudFileSystems, is_section_root, section_spec_for};
 use crate::application::auth_service::AuthService;
 use crate::application::auth_services::AuthServices;
 use crate::domain::FileSystem;
-use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::archive_provider::{
+    ArchiveFileSystemFactory, ArchiveProvider, is_archive_extension,
+};
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::search_backend::SearchBackendProvider;
@@ -65,6 +67,29 @@ pub(super) trait SchemeProvider: Send + Sync {
         path: &VirtualPath,
         ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError>;
+
+    /// `path` が指す項目が**実体としてアーカイブファイル**か（#1199）。
+    ///
+    /// argv / IPC のパスを分解するとき、「この成分の先へアーカイブとして入ってよいか」を
+    /// 実体で確かめるために使う。**拡張子だけでは決められない** — 物理側には `foo.zip` という
+    /// 名前のディレクトリがあり得るし、ZIP の中にも `assets.zip/` というディレクトリがあり得る。
+    /// 一覧経路は `entry.is_dir` を拡張子より先に見るので、ここを揃えないと「一覧では開けるのに
+    /// argv からだけ開けない」形になる。
+    ///
+    /// 既定は `false`（アーカイブとして入れる項目を持たないスキーム）。
+    fn is_archive_file(&self, _path: &VirtualPath) -> bool {
+        false
+    }
+}
+
+/// `item` が「アーカイブとして入れるファイル」か。**ディレクトリを拡張子で追い越さない**のが要点で、
+/// `ArchiveFileSystem::list_directory` / `local_filesystem` の `FileType` 決定と同じ順序
+/// （ディレクトリ判定 → 拡張子）にそろえてある。
+///
+/// `get_item` の `FileType` を直接見ないのは、`ArchiveFileSystem::get_item` が
+/// `Directory` / `File` しか返さない（`Archive` を返すのは列挙側）ため。
+fn is_enterable_archive_item(item: &crate::domain::FileItem) -> bool {
+    item.file_type != crate::domain::FileType::Directory && is_archive_extension(&item.name)
 }
 
 /// OneDrive の URL が個人用（Consumer）か判定する。
@@ -92,6 +117,16 @@ impl SchemeProvider for LocalSchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         Ok(self.local_fs.clone())
+    }
+
+    /// 実在するローカルのアーカイブ**ファイル**か。存在しない・ディレクトリなら false。
+    fn is_archive_file(&self, path: &VirtualPath) -> bool {
+        let VirtualPath::Physical(p) = path else {
+            return false;
+        };
+        self.local_fs
+            .get_item(p)
+            .is_ok_and(|item| is_enterable_archive_item(&item))
     }
 }
 
@@ -396,6 +431,26 @@ impl SchemeProvider for ArchiveSchemeProvider {
             )));
         }
         Ok(fs)
+    }
+
+    /// アーカイブ内エントリが**ネストアーカイブとして入れるファイル**か（#1199）。
+    ///
+    /// 判定には親アーカイブを開いてエントリの種別を引く。ZIP の中に `assets.zip/` という
+    /// ディレクトリがあり得るため、拡張子だけでネストへ昇格させると一覧経路
+    /// （`entry.is_dir` を先に見る）と食い違う。
+    fn is_archive_file(&self, path: &VirtualPath) -> bool {
+        let VirtualPath::Archive {
+            archive_path,
+            internal_path,
+        } = path
+        else {
+            return false;
+        };
+        let Ok(fs) = self.open_archive_fs(archive_path) else {
+            return false;
+        };
+        fs.get_item(internal_path)
+            .is_ok_and(|item| is_enterable_archive_item(&item))
     }
 }
 

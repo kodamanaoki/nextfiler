@@ -219,7 +219,10 @@ C:\work\src.zip                       →  Physical(C:\work\src.zip)（分割し
 一覧から Enter で入る経路は `VirtualPath::enter_archive()` を通るので `Archive` になるが、**外から来たパスはこの関数を通さないと `Physical` のまま `LocalFileSystem` へ落ちる**（アーカイブファイルをディレクトリとして列挙し `ERROR_DIRECTORY_INVALID` で失敗する）。現在の入口は argv / シングルインスタンス IPC（`single_instance` の `virtual_path_from_arg()`）。ネスト（§2.2、#526 / #1094）も同じ規則で多段に組み立て、`archive://` の解析結果と一致する形になる。
 
 - **末尾コンポーネントがアーカイブの場合は分割しない。** 「アーカイブファイルという 1 項目」を指しているので、`ShowItems` が親フォルダーを開いてそれを選択する従来の扱いが正しい。
-- `is_archive_file` は「その物理パスが実在するアーカイブファイルか」の判定を呼び出し側から注入する（本番は `Path::is_file`）。**拡張子だけで判定してはいけない** — `foo.zip` という名前のディレクトリは作れるので、今まで開けていた場所をアーカイブと誤認して開けなくしてしまう。実在を確かめられるのは最外の物理アーカイブだけで、その内側のネストは実体が無いため拡張子（`is_archive_extension()`）で判断するほかない（一覧側の `FileType::Archive` 判定も同じ基準）。
+- `is_archive_file` は「その候補が**実体としてアーカイブファイル**か」の判定を呼び出し側から注入する（本番は `FileSystemRouter::is_archive_file`。物理は `local_fs`、アーカイブ内は親アーカイブのエントリ種別を引く）。**拡張子だけで判定してはいけない。**
+  - 物理側: `foo.zip` という名前の**ディレクトリ**は作れる。
+  - アーカイブ内側: ZIP の中に `assets.zip/` という**ディレクトリ**があり得る。
+  - どちらも一覧経路は「ディレクトリ判定 → 拡張子」の順で見る（`local_filesystem` / `ArchiveFileSystem`）ので、ここで拡張子を先に見ると**一覧では開けるパスが argv からだけ開けなくなる**。判定順は `is_enterable_archive_item()`（`scheme_provider.rs`）に一本化してある。
 
 ---
 

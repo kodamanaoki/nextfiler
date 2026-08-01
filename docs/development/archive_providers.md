@@ -62,6 +62,14 @@ Application
 > アーカイブを**開始パスにしたタブ**は、argv / IPC（#1199）・ジャンプリストの
 > `archive://` 項目（#799）・セッション復元と、いずれも通常の入口から作られる。
 
+`SchemeProvider` はもう 1 つ `is_archive_file()` を持つ。argv / IPC のパスを分解するとき
+（[`from_physical_resolving_archives`](../specs/filesystem/path_handling.md#33-物理パスからのアーカイブ成分の解決--from_physical_resolving_archives-issue-1199)）に
+「この成分の先へアーカイブとして入ってよいか」を**実体で**確かめるための述語で、物理は
+`local_fs`、アーカイブ内エントリは親アーカイブを開いて `get_item()` の種別を引く。判定順は
+`is_enterable_archive_item()`（ディレクトリ判定 → 拡張子）に一本化してあり、`list_directory`
+が `FileType` を決める順序と同じ。**拡張子を先に見ると、ZIP 内の `assets.zip/` のような
+ディレクトリを実在しないネストアーカイブとして扱ってしまう。**
+
 アーカイブ内アーカイブ（ネスト、#526）の場合は、親アーカイブの `FileSystem` を再帰的に開いて
 内側アーカイブのバイトを読み出し、**元のファイル名のまま**一時ディレクトリへ書き出してから
 プロバイダーを選択する（拡張子で decoder を選ぶ tar / gz 系のため）。一時ディレクトリは

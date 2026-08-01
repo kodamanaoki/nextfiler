@@ -515,6 +515,15 @@ impl Navigator {
         self.router
             .resolve(path, &self.current_fs, &self.current_path)
     }
+
+    /// `path` が指す項目が**実体としてアーカイブファイル**か（#1199）。
+    ///
+    /// argv / IPC のパスを [`VirtualPath::from_physical_resolving_archives`] で分解する
+    /// presentation 層が、「この成分の先へアーカイブとして入ってよいか」を実体で確かめるために
+    /// 渡す述語。判定そのものはルーター（スキームごとの provider）が持つ。
+    pub fn is_archive_file(&self, path: &VirtualPath) -> bool {
+        self.router.is_archive_file(path)
+    }
 }
 
 #[cfg(test)]

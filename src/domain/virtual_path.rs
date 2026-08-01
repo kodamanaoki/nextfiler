@@ -1,5 +1,5 @@
 use crate::domain::archive_provider::is_archive_extension;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 mod display;
 mod ops;
@@ -255,24 +255,28 @@ impl VirtualPath {
     /// ネスト（アーカイブ内アーカイブ、#526 / #1094）も同じ規則で多段に組み立てる。結果は
     /// `enter_archive` や `archive://` の解析（[`parser`]）が作る形と一致する。
     ///
-    /// `is_archive_file` は「その物理パスが実在するアーカイブファイルか」の判定
-    /// （本番は [`Path::is_file`]）。**拡張子だけで判定してはいけない** — `foo.zip` という名前の
-    /// ディレクトリは作れるので、今まで開けていた場所をアーカイブと誤認して開けなくしてしまう。
-    /// 実在を確かめられるのは**最外の物理アーカイブだけ**で、その内側のネストは実体が無いため
-    /// 拡張子で判断するほかない（一覧側の `FileType::Archive` 判定も拡張子で決めている）。
+    /// `is_archive_file` は「その候補が**実体としてアーカイブファイル**か」の判定で、拡張子で
+    /// 足切りしたうえで実体を問い合わせる（本番は `FileSystemRouter::is_archive_file`）。
+    /// **拡張子だけで決めてはいけない。**
+    ///
+    /// - 物理側: `foo.zip` という名前の**ディレクトリ**は作れる。誤認すると、今まで開けていた
+    ///   場所が開けなくなる。
+    /// - アーカイブ内側: ZIP の中に `assets.zip/` という**ディレクトリ**があり得る。一覧経路は
+    ///   `entry.is_dir` を拡張子より先に見て `Directory` として扱う（`ArchiveFileSystem`）ので、
+    ///   ここで拡張子だけを見ると**一覧では開けるパスが argv からだけ開けなくなる**（PR#1205 レビュー）。
     ///
     /// 末尾コンポーネントがアーカイブの場合（`C:\work\src.zip` 自体を渡した形）は分割しない。
     /// これは「アーカイブファイルという 1 項目」を指しており、親フォルダーを開いてそれを選択する
     /// 従来の扱いが正しい。
     pub fn from_physical_resolving_archives<F>(path: PathBuf, is_archive_file: F) -> Self
     where
-        F: Fn(&Path) -> bool,
+        F: Fn(&Self) -> bool,
     {
         let components: Vec<_> = path.components().collect();
         // 最外の物理アーカイブを探す。末尾は上記のとおり対象外。
         let split = (0..components.len().saturating_sub(1)).find(|&i| {
             is_archive_extension(&components[i].as_os_str().to_string_lossy())
-                && is_archive_file(&components[..=i].iter().collect::<PathBuf>())
+                && is_archive_file(&Self::Physical(components[..=i].iter().collect()))
         });
         let Some(split) = split else {
             return Self::Physical(path);
@@ -286,10 +290,15 @@ impl VirtualPath {
         for (i, component) in components.iter().enumerate().skip(split + 1) {
             internal.push(component);
             if i < last && is_archive_extension(&component.as_os_str().to_string_lossy()) {
-                archive_file = Self::Archive {
-                    archive_path: Box::new(archive_file),
-                    internal_path: std::mem::take(&mut internal),
+                // 「アーカイブ拡張子だが実体はディレクトリ」なら昇格せず、内部パスとして積み続ける。
+                let nested = Self::Archive {
+                    archive_path: Box::new(archive_file.clone()),
+                    internal_path: internal.clone(),
                 };
+                if is_archive_file(&nested) {
+                    archive_file = nested;
+                    internal = PathBuf::new();
+                }
             }
         }
         Self::Archive {

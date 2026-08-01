@@ -66,8 +66,19 @@ impl FilePropertiesController {
     /// `IpcCommand` は搬送形式に `PathBuf` を使うが中身はローカル物理パスとは限らないので、
     /// 他の IPC コマンドと同じ [`virtual_path_from_arg`](crate::infrastructure::single_instance::virtual_path_from_arg)
     /// でスキーム付きパスを解いてから FS を決める（#1078 / #1123）。
+    ///
+    /// アーカイブ成分の判定（#1199）は実体を見るため、アクティブペインのルーター経由の述語を
+    /// 渡す。借用を先に畳んでから `show_vpath_properties`（`&mut WindowState`）へ進む。
     pub fn handle_show_arg_properties(state: &mut WindowState, path: &Path, window: HWND) {
-        let vpath = crate::infrastructure::single_instance::virtual_path_from_arg(path);
+        let vpath = {
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            let nav = &state.ui.pane_manager.panes[active_idx]
+                .active_tab()
+                .navigator;
+            crate::infrastructure::single_instance::virtual_path_from_arg(path, |vp| {
+                nav.is_archive_file(vp)
+            })
+        };
         Self::show_vpath_properties(state, vpath, window);
     }
 

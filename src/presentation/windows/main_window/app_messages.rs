@@ -1010,7 +1010,7 @@ pub unsafe fn handle(
         hwnd: HWND,
         command: crate::infrastructure::single_instance::IpcCommand,
     ) {
-        use crate::infrastructure::single_instance::{IpcCommand, virtual_path_from_arg};
+        use crate::infrastructure::single_instance::IpcCommand;
         use crate::presentation::windows::window_state::file_ops_properties::FilePropertiesController;
 
         match command {
@@ -1018,7 +1018,7 @@ pub unsafe fn handle(
             IpcCommand::ShowFolders(paths) => {
                 let pane_index = state.ui.pane_manager.active_pane_index;
                 for path in paths {
-                    let vpath = virtual_path_from_arg(&path);
+                    let vpath = arg_to_vpath(state, pane_index, &path);
                     unsafe {
                         NavigationController::open_path_in_new_tab(
                             state, hwnd, pane_index, vpath, None,
@@ -1033,8 +1033,16 @@ pub unsafe fn handle(
             IpcCommand::ShowItems(paths) => {
                 let pane_index = state.ui.pane_manager.active_pane_index;
                 for path in paths {
-                    let (vpath, target_name) =
-                        crate::infrastructure::single_instance::show_items_target(&path);
+                    let (vpath, target_name) = {
+                        // アーカイブ成分の判定は実体を見る（ルーター経由）。ここで借用を畳んで
+                        // から下の `open_path_in_new_tab`（state 全体を取る）へ進む。
+                        let nav = &state.ui.pane_manager.panes[pane_index]
+                            .active_tab()
+                            .navigator;
+                        crate::infrastructure::single_instance::show_items_target(&path, |vp| {
+                            nav.is_archive_file(vp)
+                        })
+                    };
                     unsafe {
                         NavigationController::open_path_in_new_tab(
                             state,
@@ -1058,6 +1066,23 @@ pub unsafe fn handle(
             // 引数なし二重起動: 既存ウィンドウを前面化するだけ。
             IpcCommand::Activate => unsafe { bring_to_front(hwnd) },
         }
+    }
+
+    /// argv / IPC のパス 1 件を `VirtualPath` へ変換する（#1078 / #1199）。
+    ///
+    /// アーカイブ成分の判定は拡張子だけでは決められない（`foo.zip` という名前のディレクトリ・
+    /// ZIP 内の `assets.zip/` ディレクトリ）ので、実体を見る述語をルーター経由で渡す。
+    fn arg_to_vpath(
+        state: &WindowState,
+        pane_index: usize,
+        path: &std::path::Path,
+    ) -> crate::domain::virtual_path::VirtualPath {
+        let nav = &state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .navigator;
+        crate::infrastructure::single_instance::virtual_path_from_arg(path, |vp| {
+            nav.is_archive_file(vp)
+        })
     }
 
     /// 既存ウィンドウを前面化する。最小化されていれば復元してから最前面へ持ってくる。
