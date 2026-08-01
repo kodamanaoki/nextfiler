@@ -81,7 +81,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 url = "2.5"
 urlencoding = "2.1"
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.11"
 sha1 = "0.11"
 # WebDAV の Digest 認証（#961）。RFC 7616 の既定アルゴリズムが MD5 のため必要
@@ -96,10 +96,10 @@ flate2 = { version = "1.1.9", default-features = false, features = ["rust_backen
 bzip2 = "0.6.1"
 xz2 = "0.1.7"
 zstd = "0.13.3"
-lz4_flex = "0.13"
+lz4_flex = "0.14"
 cab = "0.6.0"
 hadris-iso = "1"
-delharc = { version = "0.6.2", features = ["lhx"] }
+delharc = { version = "0.7.0", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"
 toml_edit = "0.25.13"
@@ -121,7 +121,7 @@ suppaftp = { version = "10.0.1", default-features = false, features = [
 # 認証・TLS）は既存の reqwest + rustls スタック上に自前実装するため、XML パーサーだけを足す
 # （`reqwest_dav` 等の高水準クレートは、証明書 TOFU 用のカスタム ClientConfig 適用と
 # ストリーミング制御の自由度を損なうため採らない）。
-quick-xml = "0.38"
+quick-xml = "0.41"
 # WebDAV のアップロードを真にストリーミングするため、`reqwest::Body::wrap_stream` へ渡す
 # `Stream` を自前実装する（同期 `Write` → 有界チャンネル → 非同期ボディ）。reqwest の
 # `stream` feature が既に依存しているため、実質的な追加コストは無い。
