@@ -1027,8 +1027,10 @@ mod tests {
             "archive:///C:/work/src.zip!/docs"
         );
 
-        // 実シナリオ: アドレスバーをクリックして（初期値 = `to_input_default()`）そのまま
-        // Enter を押したとき、自分の居場所へ戻れること。
+        // 正規 URL（`to_input_default()` が書き出す形）を貼り付けて Enter を押したとき、
+        // その場所へ戻れること。ルート・サブディレクトリのどちらも同じ規則で往復する。
+        // （編集モードの初期値そのものは `address_bar_path()` の人間可読パスであり、
+        //   正規 URL ではない ＝ `StatusUiController::refresh_address_drive_bar` で実測）
         for internal in ["", "docs", r"docs\api"] {
             let here = VirtualPath::Archive {
                 archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip"))),
