@@ -439,9 +439,10 @@ impl LayoutController {
 ///
 /// 除外されるのは「`Physical` に解決されないもの」と「UNC（SMB）」:
 /// クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）・接続型
-/// （SFTP / FTP / WebDAV）・`search://`・`shell://`（シェル名前空間）・`archive://`、および
-/// `\\server\share` 形式。ログインや接続を伴わずに次回起動でそのまま開ける場所だけを残す、
-/// というのが基準。
+/// （SFTP / FTP / WebDAV）・`search://`・シェル名前空間（`shell://` / `shell:` /
+/// `::{GUID}` のいずれの表記も [`VirtualPath::is_shell_parsing_name`] で `Shell` に解決される）・
+/// `archive://`、および `\\server\share` 形式。ログインや接続を伴わずに次回起動でそのまま
+/// 開ける場所だけを残す、というのが基準。
 ///
 /// セクション見出しやクラウドのルートを表す疑似パス（`drives://` / `cloud://` / `pinned://` /
 /// `wsl://` / `onedrive-root://` / `sharepoint-root://`）は `VirtualPath::Physical` に載る
@@ -608,7 +609,9 @@ mod tests {
         // 網羅: レジストリの全記述子が上の表に載っていること。
         for descriptor in scheme_descriptors() {
             assert!(
-                expected.iter().any(|(root, _)| *root == descriptor.root_path),
+                expected
+                    .iter()
+                    .any(|(root, _)| *root == descriptor.root_path),
                 "スキームレジストリに未検査のルートがある: {} ({:?})",
                 descriptor.root_path,
                 match descriptor.kind {
