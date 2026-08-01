@@ -154,7 +154,10 @@ mod tests {
             let fs = fs_for(root);
 
             // 自ルートだけが通る。
-            assert!(collect_directory(&fs, Path::new(root)).is_ok(), "root={root}");
+            assert!(
+                collect_directory(&fs, Path::new(root)).is_ok(),
+                "root={root}"
+            );
             assert!(fs.exists(Path::new(root)), "root={root}");
             assert!(fs.get_item(Path::new(root)).is_ok(), "root={root}");
 
