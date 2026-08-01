@@ -931,6 +931,18 @@ mod tests {
         assert_eq!(u32::from_le_bytes(buf[..4].try_into().unwrap()), 0);
     }
 
+    #[test]
+    fn empty_entries_do_not_start_a_drag() {
+        // エントリなしでは `DoDragDrop`（モーダル）へ入らずに抜ける。元削除も当然しない。
+        assert!(!run_virtual_file_drag(
+            HWND::default(),
+            Arc::new(MockFileSystem::new(vec![])),
+            Vec::new(),
+            vec![(PathBuf::from("gdrive://a"), "a.txt".to_string())],
+            false
+        ));
+    }
+
     // ===================== 実効果の判定 =====================
 
     #[test]

@@ -143,6 +143,14 @@ mod tests {
     use windows::Win32::System::Ole::DROPEFFECT_NONE;
 
     #[test]
+    fn empty_selection_does_not_start_a_drag() {
+        // 選択なしでドラッグ開始要求が来ても `SHDoDragDrop`（モーダル）へ入らずに抜ける。
+        // ここを通すと空のデータオブジェクトで OS のドラッグループが始まってしまう。
+        assert!(!run_file_drag(HWND::default(), &[] as &[PathBuf], false));
+        assert!(!run_file_drag(HWND::default(), &[] as &[PathBuf], true));
+    }
+
+    #[test]
     fn performed_move_deletes_source() {
         // 通常 move: ターゲットはコピーしただけなので source 側が消す。
         assert!(should_delete_source(DROPEFFECT_MOVE, Some(DROPEFFECT_MOVE)));
