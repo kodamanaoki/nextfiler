@@ -1,5 +1,6 @@
 use crate::application::item_model::ItemModel;
 use crate::domain::file_system::FileItem;
+use crate::presentation::components::address_bar::word_delete_range;
 use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, StatusBarOperation,
     TabControlOperation, ToolbarOperation, TreeViewOperation,
@@ -704,7 +705,19 @@ impl AddressBarOperation for MockAddressBar {
     fn select_all(&self) {}
     fn apply_font(&self, _: HFONT) {}
     fn set_item_height(&self, _: i32, _: i32) {}
-    fn delete_word_backwards(&self) {}
+    /// キャレットは常に末尾・選択なしとみなし、本番と同じ [`word_delete_range`] で削る（#1139）。
+    /// 区切り規則をここで書き直すと本番との乖離をテストが検出できなくなる
+    /// （`MockDriveBar` が `drive_index_for_path` を共有するのと同じ流儀）。
+    fn delete_word_backwards(&self) {
+        let mut path = self.path.lock().unwrap();
+        let text: Vec<u16> = path.encode_utf16().collect();
+        let Some((from, to)) = word_delete_range(&text, text.len(), text.len()) else {
+            return;
+        };
+        let mut kept = text[..from].to_vec();
+        kept.extend_from_slice(&text[to..]);
+        *path = String::from_utf16_lossy(&kept);
+    }
 }
 
 /// DriveBar（#832）のモック。項目列と選択インデックスを保持し、`refresh_drive_bar_items`

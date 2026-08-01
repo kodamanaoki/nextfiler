@@ -467,8 +467,8 @@ pub trait AddressBarOperation {
     fn select_all(&self);
     fn apply_font(&self, font: HFONT);
     fn set_item_height(&self, index: i32, height: i32);
-    /// 直前のパスセグメントを削除する（Ctrl+Backspace 相当）。
-    /// **現状どこからも呼ばれていない**（キー経路が途切れており Ctrl+Backspace は無反応）。#1139。
+    /// 直前のパスセグメントを削除する。Omnibar のパス編集モードで押された Ctrl+Backspace を
+    /// `AddressBarKeyHandler` がここへ流す（#1139）。選択があるときは選択部分だけを削除する。
     fn delete_word_backwards(&self);
     /// プレースホルダ（cue banner）を設定/解除する（#644 Omnibar のモード表示）。
     /// COMBOBOX 自体は `EM_SETCUEBANNER` を受けないため、実装は EDIT 子へ転送する。

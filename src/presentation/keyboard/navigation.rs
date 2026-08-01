@@ -20,19 +20,13 @@ impl KeyboardHandler {
     /// D&D 中止・ペイン/アドレスバー間フォーカス移動といったフォーカス文脈カスケードを持つため、
     /// 固定 chord→command の束縛テーブル（[`binding`](super::binding)）ではなくここで扱う。
     /// これ以外のキーは `None` を返し、[`dispatch`](KeyboardHandler) が束縛テーブルへ委ねる。
-    pub fn handle_navigation(
-        state: &mut WindowState,
-        window: HWND,
-        vkey: u16,
-        ctrl_pressed: bool,
-    ) -> Option<LRESULT> {
+    pub fn handle_navigation(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
         match vkey {
             v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
-            // Ctrl 非押下時のみ親移動。アドレスバーの Ctrl+Backspace（単語削除を意図）は
-            // 同期 KeyEvent(VK_BACK) としてここへ転送されるため、それを親移動に
-            // 誤解釈しないよう ctrl を除外する。転送先の処理は無く（束縛テーブルにも無い）、
-            // 単語削除は現状動作しない。#1139。
-            v if v == VK_BACK.0 && !ctrl_pressed => Self::handle_back_key(state, window),
+            // Ctrl の有無を問わず親移動。アドレスバーの Ctrl+Backspace（単語削除）は
+            // `AddressBarKeyHandler` が完結させるようになったため、ここへは転送されない（#1139）。
+            // ListView も `ILVN_BACKSPACE` を Ctrl 非依存で出すので、それに揃える。
+            v if v == VK_BACK.0 => Self::handle_back_key(state, window),
             v if v == VK_TAB.0 => Self::handle_tab_key(state, window),
             v if v == VK_ESCAPE.0 => Self::handle_escape_key(state, window),
             _ => None,

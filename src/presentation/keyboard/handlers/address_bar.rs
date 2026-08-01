@@ -49,8 +49,18 @@ impl KeyHandler for AddressBarKeyHandler {
             return self.handle_arrow_key(vkey, state);
         }
 
-        // Enter / Tab / Ctrl+Backspace: モードリセット後に通常処理
-        if vkey == VK_RETURN.0 || vkey == VK_TAB.0 || (ctrl_pressed && vkey == VK_BACK.0) {
+        // Ctrl+Backspace: 直前のパスセグメントを削除する（#1139）。COMBOBOX の既定にも
+        // メインウィンドウにも渡さず、ここで完結させる。
+        if ctrl_pressed && vkey == VK_BACK.0 {
+            self.reset_mode();
+            if let Some(ab) = &state.ui.ui_components.address_bar {
+                ab.delete_word_backwards();
+            }
+            return true;
+        }
+
+        // Enter / Tab: モードリセット後に通常処理
+        if vkey == VK_RETURN.0 || vkey == VK_TAB.0 {
             // Enter キーのとき、履歴/登録フォルダー循環中なら nav_path をアドレスバーにセット
             if vkey == VK_RETURN.0 {
                 self.restore_nav_path_for_enter(state);
@@ -447,16 +457,33 @@ mod tests {
         assert_eq!(f.text(), "C:\\reg1");
     }
 
-    /// `Ctrl+Backspace`（アドレスバーの単語削除を意図）もモードをリセットして転送する。
-    /// ただし転送先に処理が無く単語削除は動作しない（#1139）。ここで固定しているのは
-    /// 「転送する」という現状の結線であって、単語削除が効くことではない。
+    /// `Ctrl+Backspace` はここで単語削除まで完結させる（#1139）。転送もコントロールへの
+    /// 素通しもせず、`delete_word_backwards()` の結果がアドレスバーに反映される。
     #[test]
-    fn ctrl_backspace_forwards() {
-        let f = Fixture::new(&["C:\\newer"], &[], "C:\\current");
+    fn ctrl_backspace_deletes_the_last_segment() {
+        let f = Fixture::new(&["C:\\newer"], &[], "C:\\Users\\kodam\\");
 
-        assert_eq!(f.press(VK_BACK.0, true), Outcome::Forward(VK_BACK.0));
+        assert_eq!(f.press(VK_BACK.0, true), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\Users\\", "直前のセグメントごと消える");
+        assert_eq!(f.press(VK_BACK.0, true), Outcome::Swallow);
+        assert_eq!(f.text(), "C:\\", "繰り返すと 1 段ずつ浅くなる");
         // Ctrl なしの Backspace は COMBOBOX の既定（1 文字削除）へ素通しする。
         assert_eq!(f.press(VK_BACK.0, false), Outcome::PassThrough);
+        assert_eq!(f.text(), "C:\\", "素通し時はハンドラ側でテキストを触らない");
+    }
+
+    /// 履歴/登録フォルダー循環中の `Ctrl+Backspace` はモードを抜けてから削除する
+    /// （リセット漏れがあると次の `↓` が循環の続きとして振る舞ってしまう）。
+    #[test]
+    fn ctrl_backspace_resets_the_mode() {
+        let f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\current");
+
+        f.press(VK_UP.0, false);
+        assert_eq!(f.text(), "C:\\newer");
+        f.press(VK_BACK.0, true);
+        // リセット済みなら、次の ↓ は通常モードからの遷移＝登録フォルダーモードになる。
+        f.press(VK_DOWN.0, false);
+        assert_eq!(f.text(), "C:\\reg1");
     }
 
     /// 印字可能キーは COMBOBOX へ素通ししつつモードをリセットする。
