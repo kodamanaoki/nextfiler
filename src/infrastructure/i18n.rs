@@ -368,12 +368,12 @@ mod tests {
             let (target, _) = catalog_for(&locale);
             let mut mismatches = Vec::new();
             for (key, expected) in &reference {
-                if let Some(actual) = target.get(key) {
-                    if actual != expected {
-                        mismatches.push(format!(
-                            "{key}: {REFERENCE_LOCALE}={expected:?} / {locale}={actual:?}"
-                        ));
-                    }
+                if let Some(actual) = target.get(key)
+                    && actual != expected
+                {
+                    mismatches.push(format!(
+                        "{key}: {REFERENCE_LOCALE}={expected:?} / {locale}={actual:?}"
+                    ));
                 }
             }
             assert!(
