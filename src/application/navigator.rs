@@ -162,8 +162,11 @@ impl Navigator {
             archive_fs_factory,
             providers,
         );
+        // 生成時点は「まだどこにも居ない」。`initial_path` を現在地として渡すと、アーカイブの
+        // FS 再利用条件（現在地が同じアーカイブなら作り直さない）がパスだけで成立し、
+        // まだそのアーカイブの FS ではない `local_fs` がそのまま返ってしまう（#1199）。
         let initial_fs = router
-            .resolve(&initial_path, &local_fs, &initial_path)
+            .resolve_initial(&initial_path)
             .unwrap_or_else(|_| local_fs.clone());
         Self {
             router,
@@ -1138,6 +1141,46 @@ mod tests {
         assert_eq!(
             nav.get_current_path(),
             &VirtualPath::Physical(PathBuf::from("C:\\test"))
+        );
+    }
+
+    #[test]
+    /// **アーカイブを開始パスにして生成したタブは、最初からアーカイブ FS を持つ**（#1199）。
+    ///
+    /// 生成時の解決へ「開始パスそのもの」を現在地として渡していたため、アーカイブの FS
+    /// 再利用条件がパスだけで成立し、`local_fs` がそのまま `current_fs` になっていた。
+    /// そのタブは以後アーカイブ内をローカル FS で見に行き、続く `set_path`（新規タブは必ず
+    /// 通る）も同じ再利用条件で `local_fs` を使い回して失敗する——argv からアーカイブ内部の
+    /// パスを渡すと「アーカイブ内にパスが存在しません」になっていた実体。
+    #[test]
+    fn test_new_with_archive_start_path_resolves_archive_fs() {
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\test\\data.zip"]));
+        let start_path = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\test\\data.zip"))),
+            internal_path: PathBuf::new(),
+        };
+        let mut nav = Navigator::new(
+            local_fs.clone(),
+            local_fs.clone(),
+            Arc::new(CloudFileSystems::new()),
+            Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
+            FtpConnections::for_test(),
+            WebDavConnections::for_test(),
+            Box::new(MockFactory),
+            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
+            start_path.clone(),
+        );
+
+        assert!(
+            !Arc::ptr_eq(&nav.get_current_fs(), &local_fs),
+            "アーカイブ内をローカル FS で見に行ってはいけない"
+        );
+        // 新規タブは生成の直後に同じパスへ `set_path` する（`open_path_in_new_tab`）。
+        // ここが失敗すると一覧が出ずエラーダイアログになる。
+        assert!(
+            nav.set_path(start_path).is_ok(),
+            "生成直後の同一パスへの set_path も通るべき"
         );
     }
 

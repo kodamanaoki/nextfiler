@@ -69,10 +69,27 @@ impl FileSystemRouter {
         current_fs: &Arc<dyn FileSystem>,
         current_path: &VirtualPath,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        let ctx = ResolveContext {
-            current_fs,
-            current_path,
-        };
+        self.resolve_in(path, Some((current_fs, current_path)))
+    }
+
+    /// **現在地がまだ無い時点**（`Navigator` の生成）の解決（#1199）。
+    ///
+    /// [`resolve`](Self::resolve) へ「解決対象そのもの」を現在地として渡してはいけない。
+    /// アーカイブは「現在地が同じアーカイブなら FS を作り直さない」再利用条件を持つため、
+    /// パスだけが一致して条件が成立し、まだそのアーカイブの FS ではない現在の FS
+    /// （生成時点は `local_fs`）がそのまま返る。結果、アーカイブを開始パスにしたタブは
+    /// ローカル FS でアーカイブ内を見に行き、必ず「アーカイブ内にパスが存在しません」になる。
+    pub fn resolve_initial(&mut self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
+        self.resolve_in(path, None)
+    }
+
+    /// [`resolve`](Self::resolve) / [`resolve_initial`](Self::resolve_initial) の共通本体。
+    fn resolve_in(
+        &mut self,
+        path: &VirtualPath,
+        current: Option<(&Arc<dyn FileSystem>, &VirtualPath)>,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        let ctx = ResolveContext { current };
         for provider in &self.providers {
             if provider.supports(path) {
                 return provider.resolve(path, &ctx);
@@ -403,6 +420,46 @@ mod tests {
             .resolve(&target_path, &archive_fs, &current_path)
             .unwrap();
         assert!(Arc::ptr_eq(&result, &archive_fs));
+    }
+
+    /// **現在地が無い解決（生成時点）は、パスが同じでも FS を作る**（#1199）。
+    ///
+    /// `resolve()` に「解決対象そのもの」を現在地として渡すと、パスだけを見る再利用条件が
+    /// 成立し、まだそのアーカイブの FS ではない現在の FS（生成時点は `local_fs`）が
+    /// 返ってしまう。`resolve_initial()` はその取り違えを構造的に防ぐ。
+    #[test]
+    fn archive_initial_resolution_creates_fs_instead_of_reusing_current() {
+        let create_count = Arc::new(Mutex::new(0usize));
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut router = FileSystemRouter::new(
+            local_fs.clone(),
+            Arc::new(MockFileSystem::new(vec![])),
+            Arc::new(super::CloudFileSystems::new()),
+            Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
+            FtpConnections::for_test(),
+            WebDavConnections::for_test(),
+            Box::new(TrackingFactory {
+                create_count: create_count.clone(),
+            }),
+            vec![Arc::new(MockArchiveProvider)],
+        );
+        let path = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("archive.zip"))),
+            internal_path: PathBuf::new(),
+        };
+
+        let result = router.resolve_initial(&path).expect("解決できるべき");
+
+        assert_eq!(
+            *create_count.lock().unwrap(),
+            1,
+            "現在地が無いのだからアーカイブ FS を作るべき"
+        );
+        assert!(
+            !Arc::ptr_eq(&result, &local_fs),
+            "local_fs を使い回してはいけない（アーカイブ内をローカル FS で見に行くことになる）"
+        );
     }
 
     #[test]

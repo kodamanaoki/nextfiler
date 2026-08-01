@@ -42,9 +42,13 @@ use std::sync::Arc;
 ///
 /// アーカイブ FS の再利用判定（同一アーカイブ内の移動では FS を作り直さない）に
 /// 現在の FS と現在パスを渡すために使う。
+///
+/// **まだどこにも居ない時点（`Navigator` の生成）は `current` が `None`。** ここを
+/// 「解決対象＝現在地」で埋めると、パスだけを見る再利用条件が真になり、そのアーカイブの
+/// FS ではない現在の FS（生成時点では `local_fs`）がそのまま返る（#1199）。
 pub(super) struct ResolveContext<'a> {
-    pub current_fs: &'a Arc<dyn FileSystem>,
-    pub current_path: &'a VirtualPath,
+    /// 現在地（FS と パス）の組。生成時点のように現在地が無い場合は `None`。
+    pub current: Option<(&'a Arc<dyn FileSystem>, &'a VirtualPath)>,
 }
 
 /// 特定スキーム（`VirtualPath` バリアント）の FS 解決を担うプロバイダー。
@@ -372,16 +376,17 @@ impl SchemeProvider for ArchiveSchemeProvider {
             )));
         };
 
-        // 同じアーカイブ内を移動している場合は FS を再生成しない。
-        let need_create_fs = !matches!(
-            ctx.current_path,
-            VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path
-        );
+        // 同じアーカイブ内を移動している場合は FS を再生成しない。**現在地がある**ことが
+        // 前提で、無い（生成時点）なら必ず開き直す。現在地なしを「同じパス」として扱うと、
+        // そのアーカイブの FS ではない FS を使い回してしまう（#1199）。
+        let reusable = ctx.current.and_then(|(fs, path)| {
+            matches!(path, VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path)
+                .then(|| fs.clone())
+        });
 
-        let fs = if need_create_fs {
-            self.open_archive_fs(archive_path)?
-        } else {
-            ctx.current_fs.clone()
+        let fs = match reusable {
+            Some(fs) => fs,
+            None => self.open_archive_fs(archive_path)?,
         };
 
         if !fs.exists(internal_path) {
