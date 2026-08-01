@@ -49,7 +49,7 @@ Application
 3. `ArchiveFileSystemFactory::create` で `ArchiveFileSystem` を生成する。
 4. `Navigator` が `ArchiveFileSystem` を通じてエントリを列挙・表示する。
 5. アーカイブ内を移動する際も `ArchiveFileSystem::list_directory` を呼ぶ（プロバイダーへ委譲）。
-   同一アーカイブ内の移動では FS を作り直さず `ctx.current_fs` を再利用する。
+   同一アーカイブ内の移動では FS を作り直さず `ctx.current` が持つ現在の FS を再利用する。
 
 > [!IMPORTANT]
 > この再利用は **「現在地がある」ことが前提**で、`ResolveContext::current` が `None`
