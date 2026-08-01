@@ -141,6 +141,11 @@ file-viewer = []
 
 [dev-dependencies]
 mockito = "1.7.2"
+# i18n カタログ（ja/en）のキー整合テスト（#697）。行ベースの自前解析ではなく実際の FTL
+# パーサーの AST を辿ることで、変数参照の抽出と構文エラー検出を同じ経路で行う。
+# `i18n-embed` の依存として既に同じ 0.12 が解決済みのため、新規にコンパイルされる
+# クレートは増えない。
+fluent-syntax = "0.12"
 
 [build-dependencies]
 winres = "0.1.12"

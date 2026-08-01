@@ -132,3 +132,255 @@ macro_rules! fl {
         }
     }};
 }
+
+/// カタログ間のキー整合検証（#697）。
+///
+/// `fl!` はコンパイル時にキーの存在を検証するがフォールバック言語のカタログだけが対象で、
+/// もう一方への追加漏れは実行時 fallback で静かに通る。`tr` / `tr_args` に至っては未定義キーを
+/// そのまま画面に出す。ここでは埋め込み済みの ftl を実際の FTL パーサーで解析し、
+/// 全ロケールのキー集合と各メッセージが参照する変数の集合が一致することを検証する。
+#[cfg(test)]
+mod tests {
+    use super::Localizations;
+    use fluent_syntax::ast;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// 基準ロケール。他のロケールはすべてこれと同じキー集合を持たなければならない。
+    const REFERENCE_LOCALE: &str = "en";
+
+    /// メッセージ ID → そのメッセージが参照する変数名の集合。
+    ///
+    /// 属性は `id.attr`、term は `-id` という ID で同じ空間に載せる（現時点の ftl は
+    /// どちらも使っていないが、使い始めた時点で自動的に検証対象になる）。
+    type Catalog = BTreeMap<String, BTreeSet<String>>;
+
+    /// 埋め込まれた ftl を `(ロケール, パス)` として列挙する。ロケールはディレクトリ名。
+    fn embedded_catalogs() -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = Localizations::iter()
+            .filter(|path| path.ends_with(".ftl"))
+            .filter_map(|path| {
+                let locale = path.split('/').next()?.to_string();
+                Some((locale, path.to_string()))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn locales() -> BTreeSet<String> {
+        embedded_catalogs()
+            .into_iter()
+            .map(|(locale, _)| locale)
+            .collect()
+    }
+
+    fn read_source(path: &str) -> String {
+        let file = Localizations::get(path)
+            .unwrap_or_else(|| panic!("埋め込まれているはずの {path} を取得できない"));
+        String::from_utf8(file.data.into_owned())
+            .unwrap_or_else(|e| panic!("{path} が UTF-8 でない: {e}"))
+    }
+
+    fn parse_source<'a>(path: &str, source: &'a str) -> ast::Resource<&'a str> {
+        match fluent_syntax::parser::parse(source) {
+            Ok(resource) => resource,
+            Err((_, errors)) => panic!("{path}: FTL の構文エラー: {errors:?}"),
+        }
+    }
+
+    /// ロケール配下の全 ftl をひとつのカタログにまとめる。
+    /// 併せて、同じ ID の重複定義（後の定義が黙って上書きする）を集めて返す。
+    fn catalog_for(locale: &str) -> (Catalog, Vec<String>) {
+        let mut catalog = Catalog::new();
+        let mut duplicates = Vec::new();
+        for (file_locale, path) in embedded_catalogs() {
+            if file_locale != locale {
+                continue;
+            }
+            let source = read_source(&path);
+            let resource = parse_source(&path, &source);
+            collect_entries(&resource, &mut catalog, &mut duplicates);
+        }
+        (catalog, duplicates)
+    }
+
+    fn collect_entries(
+        resource: &ast::Resource<&str>,
+        catalog: &mut Catalog,
+        duplicates: &mut Vec<String>,
+    ) {
+        for entry in &resource.body {
+            let (id, value, attributes) = match entry {
+                ast::Entry::Message(message) => (
+                    message.id.name.to_string(),
+                    message.value.as_ref(),
+                    &message.attributes,
+                ),
+                ast::Entry::Term(term) => (
+                    format!("-{}", term.id.name),
+                    Some(&term.value),
+                    &term.attributes,
+                ),
+                _ => continue,
+            };
+            if let Some(pattern) = value {
+                record(catalog, duplicates, id.clone(), variables_in(pattern));
+            }
+            for attribute in attributes {
+                let key = format!("{id}.{}", attribute.id.name);
+                record(catalog, duplicates, key, variables_in(&attribute.value));
+            }
+        }
+    }
+
+    fn record(
+        catalog: &mut Catalog,
+        duplicates: &mut Vec<String>,
+        key: String,
+        variables: BTreeSet<String>,
+    ) {
+        if catalog.insert(key.clone(), variables).is_some() {
+            duplicates.push(key);
+        }
+    }
+
+    fn variables_in(pattern: &ast::Pattern<&str>) -> BTreeSet<String> {
+        let mut variables = BTreeSet::new();
+        collect_pattern(pattern, &mut variables);
+        variables
+    }
+
+    fn collect_pattern(pattern: &ast::Pattern<&str>, variables: &mut BTreeSet<String>) {
+        for element in &pattern.elements {
+            if let ast::PatternElement::Placeable { expression } = element {
+                collect_expression(expression, variables);
+            }
+        }
+    }
+
+    fn collect_expression(expression: &ast::Expression<&str>, variables: &mut BTreeSet<String>) {
+        match expression {
+            ast::Expression::Inline(inline) => collect_inline(inline, variables),
+            ast::Expression::Select { selector, variants } => {
+                collect_inline(selector, variables);
+                for variant in variants {
+                    collect_pattern(&variant.value, variables);
+                }
+            }
+        }
+    }
+
+    fn collect_inline(inline: &ast::InlineExpression<&str>, variables: &mut BTreeSet<String>) {
+        match inline {
+            ast::InlineExpression::VariableReference { id } => {
+                variables.insert(id.name.to_string());
+            }
+            ast::InlineExpression::FunctionReference { arguments, .. } => {
+                collect_arguments(arguments, variables)
+            }
+            ast::InlineExpression::TermReference {
+                arguments: Some(arguments),
+                ..
+            } => collect_arguments(arguments, variables),
+            ast::InlineExpression::Placeable { expression } => {
+                collect_expression(expression, variables)
+            }
+            ast::InlineExpression::StringLiteral { .. }
+            | ast::InlineExpression::NumberLiteral { .. }
+            | ast::InlineExpression::MessageReference { .. }
+            | ast::InlineExpression::TermReference { .. } => {}
+        }
+    }
+
+    fn collect_arguments(arguments: &ast::CallArguments<&str>, variables: &mut BTreeSet<String>) {
+        for positional in &arguments.positional {
+            collect_inline(positional, variables);
+        }
+        for named in &arguments.named {
+            collect_inline(&named.value, variables);
+        }
+    }
+
+    #[test]
+    fn catalogs_parse_without_syntax_errors() {
+        let files = embedded_catalogs();
+        assert!(!files.is_empty(), "埋め込まれた ftl が 1 件も無い");
+        for (_, path) in files {
+            let source = read_source(&path);
+            let resource = parse_source(&path, &source);
+            let junk: Vec<&str> = resource
+                .body
+                .iter()
+                .filter_map(|entry| match entry {
+                    ast::Entry::Junk { content } => Some(*content),
+                    _ => None,
+                })
+                .collect();
+            assert!(junk.is_empty(), "{path}: 解釈できない断片がある: {junk:?}");
+        }
+    }
+
+    #[test]
+    fn catalogs_have_no_duplicate_message_ids() {
+        for locale in locales() {
+            let (_, duplicates) = catalog_for(&locale);
+            assert!(
+                duplicates.is_empty(),
+                "{locale}: メッセージ ID が重複している（後の定義が前を黙って上書きする）: {duplicates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_locales_have_identical_message_keys() {
+        let (reference, _) = catalog_for(REFERENCE_LOCALE);
+        assert!(
+            !reference.is_empty(),
+            "基準ロケール {REFERENCE_LOCALE} のカタログが空"
+        );
+        for locale in locales() {
+            if locale == REFERENCE_LOCALE {
+                continue;
+            }
+            let (target, _) = catalog_for(&locale);
+            let missing: Vec<&String> = reference
+                .keys()
+                .filter(|key| !target.contains_key(*key))
+                .collect();
+            let extra: Vec<&String> = target
+                .keys()
+                .filter(|key| !reference.contains_key(*key))
+                .collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{locale} と {REFERENCE_LOCALE} でキーが一致しない\n  {locale} に不足: {missing:#?}\n  {locale} にのみ存在: {extra:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_messages_have_identical_variables() {
+        let (reference, _) = catalog_for(REFERENCE_LOCALE);
+        for locale in locales() {
+            if locale == REFERENCE_LOCALE {
+                continue;
+            }
+            let (target, _) = catalog_for(&locale);
+            let mut mismatches = Vec::new();
+            for (key, expected) in &reference {
+                if let Some(actual) = target.get(key) {
+                    if actual != expected {
+                        mismatches.push(format!(
+                            "{key}: {REFERENCE_LOCALE}={expected:?} / {locale}={actual:?}"
+                        ));
+                    }
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "{locale} と {REFERENCE_LOCALE} で参照する変数が一致しない\n{}",
+                mismatches.join("\n")
+            );
+        }
+    }
+}
