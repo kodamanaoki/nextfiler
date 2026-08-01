@@ -70,7 +70,6 @@ pub trait ListViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
     fn invalidate(&self);
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn set_visible(&self, visible: bool);
     fn set_columns(&self, theme: &Theme);
     fn update_column_headers(&self, theme: &Theme);
@@ -300,7 +299,6 @@ pub trait TabControlOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
     fn invalidate(&self);
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     /// タブを挿入する。`icon` が `Some` の場合はアイコンを表示する。
     /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
     fn insert_tab(&mut self, index: usize, text: &str, icon: Option<HICON>);
@@ -331,7 +329,6 @@ pub trait TreeViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
     fn invalidate(&self);
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn set_visible(&self, visible: bool);
     /// ルート群を含むツリーモデルを差し替える（ビューがモデルを所有する）。
     fn set_model(&self, model: Box<dyn ItemModel>);
@@ -455,7 +452,6 @@ pub trait AddressBarOperation {
     /// 可視/不可視を切り替える（#676）。パンくずモードでは隠れ、編集・フィルタ・コマンド・
     /// 検索の各入力モードで可視になる。デフォルトは何もしない（テストモック等の後方互換）。
     fn set_visible(&self, _visible: bool) {}
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn add_history(&self, path: &str);
     /// 表示テキスト（display）とナビゲーション値（nav）を分けて履歴に追加する。
     /// display はドロップダウンに表示する文字列、nav は from_string() でパース可能な文字列。
@@ -529,7 +525,6 @@ pub trait StatusBarOperation {
     fn set_parts(&self, widths: &[i32]);
     fn set_part_text(&self, part: usize, text: &str);
     fn set_text(&self, text: &str);
-    fn resize(&self, width: i32, height: i32, y: i32);
     fn apply_font(&self, font: HFONT);
 }
 

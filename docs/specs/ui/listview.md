@@ -301,10 +301,9 @@
 
 | メソッド | 説明 |
 | --- | --- |
-| `get_handle()` | `HWND` を返す |
+| `get_handle()` | `HWND` を返す。位置・サイズは駆動側がこのハンドルを `DeferWindowPos` へ渡して与える（`windows/pane_layout/{dual,single}.rs` の 1 バッチ配置。#1194 でビュー側の `resize()` は廃止） |
 | `set_focus()` | フォーカスを移す |
 | `invalidate()` | 再描画をスケジュールする |
-| `resize(x, y, w, h)` | 位置・サイズを変更する |
 | `set_visible(visible)` | 表示・非表示を切り替える |
 | `apply_theme(theme, font)` | テーマを適用する。**`font` は使われません**（ビューが `theme` から自前生成・破棄する） |
 | `view_mode()` / `set_view_mode(mode)` | 表示モードの取得／List ⇄ Grid の切替（#535） |

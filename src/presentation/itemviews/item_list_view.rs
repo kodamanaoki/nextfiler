@@ -1143,13 +1143,6 @@ impl ItemListView {
         inline_edit::take_pending_node(state)
     }
 
-    /// 親レイアウトに合わせて位置・サイズを変更する。
-    pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
-        unsafe {
-            let _ = MoveWindow(self.handle, x, y, width, height, true);
-        }
-    }
-
     /// テーマ（DPI・ダーク/ライト・フォント・言語）を再適用する。
     pub fn apply_theme(&self, theme: &Theme) {
         // 編集中の EDIT は現在のフォント・配色を握っている。作り直す前に畳む（#899）。

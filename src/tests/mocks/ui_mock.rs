@@ -127,12 +127,6 @@ impl ListViewOperation for MockListView {
     fn invalidate(&self) {
         self.calls.lock().unwrap().push("invalidate".to_string());
     }
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("resize({}, {}, {}, {})", x, y, width, height));
-    }
     fn set_visible(&self, visible: bool) {
         self.calls
             .lock()
@@ -440,12 +434,6 @@ impl TabControlOperation for MockTabControl {
     fn invalidate(&self) {
         self.calls.lock().unwrap().push("invalidate".to_string());
     }
-    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("resize({}, {}, {}, {})", x, y, width, height));
-    }
     fn insert_tab(&mut self, index: usize, text: &str, _icon: Option<HICON>) {
         self.calls
             .lock()
@@ -551,7 +539,6 @@ impl TreeViewOperation for MockTreeView {
     }
     fn set_focus(&self) {}
     fn invalidate(&self) {}
-    fn resize(&self, _: i32, _: i32, _: i32, _: i32) {}
     fn set_visible(&self, _: bool) {}
     fn set_model(&self, _: Box<dyn ItemModel>) {}
     fn root_nodes(&self) -> Vec<usize> {
@@ -700,7 +687,6 @@ impl AddressBarOperation for MockAddressBar {
     fn get_selected_history(&self) -> Option<String> {
         None
     }
-    fn resize(&self, _: i32, _: i32, _: i32, _: i32) {}
     fn add_history(&self, _: &str) {}
     fn select_all(&self) {}
     fn apply_font(&self, _: HFONT) {}
@@ -812,7 +798,6 @@ impl StatusBarOperation for MockStatusBar {
     fn set_text(&self, text: &str) {
         *self.text.lock().unwrap() = text.to_string();
     }
-    fn resize(&self, _: i32, _: i32, _: i32) {}
     fn apply_font(&self, _: HFONT) {}
 }
 
