@@ -142,14 +142,28 @@ fn full_path_name(path: &Path) -> Option<PathBuf> {
 /// （#1078。アドレスバー経路が動くのは、そちらが [`VirtualPath::from_string`] を通るため）。
 ///
 /// 物理パスでないもの（[`is_non_physical_arg`]）だけを `from_string` に解決させ、残りは
-/// 従来どおり物理パスとして包む。ローカルパスをあえて `from_string` に通さないのは、
+/// 物理パスとして包む。ローカルパスをあえて `from_string` に通さないのは、
 /// [`Path::to_str`] が `None` になる非 UTF-8 パスを [`Path::to_string_lossy`] で潰さずに
 /// [`PathBuf`] のまま運ぶため。Windows のファイル名は `:` を禁止しているので、物理パスが
 /// この分岐に迷い込むことはない。
-pub fn virtual_path_from_arg(path: &Path) -> VirtualPath {
+///
+/// 物理パス側も `from_physical` で素通しにはできない。`C:\work\src.zip\Report.txt` のような
+/// **アーカイブ内部のパス**は `Physical` のままだと `LocalFileSystem` へ落ち、アーカイブ
+/// ファイルをディレクトリとして列挙して失敗するため、
+/// [`VirtualPath::from_physical_resolving_archives`] でアーカイブ成分を解決する（#1199）。
+///
+/// 「その成分が実体としてアーカイブファイルか」の判定（`is_archive_file`）は**呼び出し側から
+/// 渡す**。物理パスの実在確認とアーカイブ内エントリの種別引きが要り、どちらもここでは持って
+/// いない FS 側の知識だから（本番は `Navigator::is_archive_file`）。拡張子だけで決めると、
+/// `foo.zip` という名前のディレクトリや ZIP 内の `assets.zip/` ディレクトリを誤認して、
+/// **一覧では開ける場所が argv からだけ開けなくなる**。
+pub fn virtual_path_from_arg<F>(path: &Path, is_archive_file: F) -> VirtualPath
+where
+    F: Fn(&VirtualPath) -> bool,
+{
     match path.to_str() {
         Some(s) if is_non_physical_arg(path) => VirtualPath::from_string(s),
-        _ => VirtualPath::from_physical(path.to_path_buf()),
+        _ => VirtualPath::from_physical_resolving_archives(path.to_path_buf(), is_archive_file),
     }
 }
 
@@ -172,10 +186,18 @@ pub fn virtual_path_from_arg(path: &Path) -> VirtualPath {
 ///   [`Path::parent`] に通すと `https:` へ壊れるため、こちらを `Path` で扱ってはいけない。
 ///   疑似ルートを同じ経路に流せないのも同じ理由で、`sharepoint-root://` が親 `cloud://` +
 ///   選択名 `sharepoint-root:` に化ける（上の `Physical` 分岐が受け止める）。
+/// - [`VirtualPath::Archive`]（#1199）も同じスキーム付きの枝に入る。アーカイブ内部のパスは
+///   `virtual_path_from_arg` が `Archive` へ組み立てるので、`VirtualPath::parent()` が
+///   アーカイブ内の親（`internal_path` が空ならアーカイブのルート）を返し、一覧から入って
+///   その項目を選択したときと同じ場所・同じ選択状態になる。`Path::parent()` で扱うと
+///   アーカイブファイル自身を物理ディレクトリとして開いてしまう（本 Issue の症状）。
 /// - [`VirtualPath::Search`] だけは例外で、常にそのまま開く。検索結果は「場所」であって
 ///   選択対象の項目ではなく、`file_name()` が返すのは検索条件の文字列だから。
-pub fn show_items_target(path: &Path) -> (VirtualPath, Option<String>) {
-    match virtual_path_from_arg(path) {
+pub fn show_items_target<F>(path: &Path, is_archive_file: F) -> (VirtualPath, Option<String>)
+where
+    F: Fn(&VirtualPath) -> bool,
+{
+    match virtual_path_from_arg(path, is_archive_file) {
         VirtualPath::Physical(physical) => {
             // `parent()` の借用をここで畳んでおく（親なしの枝で physical を move するため）。
             let parent = physical
@@ -221,6 +243,12 @@ pub fn command_from_args() -> IpcCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// アーカイブと無関係なケース用の述語（何もアーカイブとみなさない）。#1199 以前の
+    /// 挙動をそのまま検証するテストはこれを渡す。
+    fn no_archives(_: &VirtualPath) -> bool {
+        false
+    }
 
     #[test]
     fn empty_args_is_activate() {
@@ -301,7 +329,7 @@ mod tests {
 
     #[test]
     fn show_items_target_opens_parent_and_selects_file() {
-        let (open, name) = show_items_target(Path::new(r"C:\dir\f.txt"));
+        let (open, name) = show_items_target(Path::new(r"C:\dir\f.txt"), no_archives);
         assert_eq!(open, VirtualPath::from_physical(PathBuf::from(r"C:\dir")));
         assert_eq!(name.as_deref(), Some("f.txt"));
     }
@@ -310,7 +338,7 @@ mod tests {
     #[test]
     fn show_items_target_treats_empty_parent_as_none() {
         for p in ["drives://", "wsl://", "foo"] {
-            let (open, name) = show_items_target(Path::new(p));
+            let (open, name) = show_items_target(Path::new(p), no_archives);
             assert_eq!(
                 open,
                 VirtualPath::from_physical(PathBuf::from(p)),
@@ -327,7 +355,7 @@ mod tests {
     #[test]
     fn show_items_target_pseudo_root_with_section_parent_opens_itself() {
         for p in ["sharepoint-root://", "onedrive-root://", "cloud://"] {
-            let (open, name) = show_items_target(Path::new(p));
+            let (open, name) = show_items_target(Path::new(p), no_archives);
             assert_eq!(
                 open,
                 VirtualPath::from_physical(PathBuf::from(p)),
@@ -340,7 +368,7 @@ mod tests {
     /// ドライブ直下は `Path::parent()` が `None`。従来どおりそのまま開く。
     #[test]
     fn show_items_target_drive_root_opens_itself() {
-        let (open, name) = show_items_target(Path::new(r"C:\"));
+        let (open, name) = show_items_target(Path::new(r"C:\"), no_archives);
         assert_eq!(open, VirtualPath::from_physical(PathBuf::from(r"C:\")));
         assert_eq!(name, None);
     }
@@ -349,9 +377,12 @@ mod tests {
     /// ライブラリ配下の親 URL を開き、末尾セグメントをデコードした名前で選択する。
     #[test]
     fn show_items_target_sharepoint_item_opens_parent_and_selects() {
-        let (open, name) = show_items_target(Path::new(
-            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/Q1.xlsx",
-        ));
+        let (open, name) = show_items_target(
+            Path::new(
+                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/Q1.xlsx",
+            ),
+            no_archives,
+        );
         assert_eq!(
             open,
             VirtualPath::SharePoint {
@@ -366,7 +397,7 @@ mod tests {
     #[test]
     fn show_items_target_sharepoint_library_root_opens_itself() {
         let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
-        let (open, name) = show_items_target(Path::new(url));
+        let (open, name) = show_items_target(Path::new(url), no_archives);
         assert_eq!(
             open,
             VirtualPath::SharePoint {
@@ -380,7 +411,8 @@ mod tests {
     /// が返すのは検索条件の文字列なので、選択名として使うと検索語という名前の項目を探しに行く。
     #[test]
     fn show_items_target_search_opens_itself() {
-        let (open, name) = show_items_target(Path::new("search://file:///C:/dir?q=foo"));
+        let (open, name) =
+            show_items_target(Path::new("search://file:///C:/dir?q=foo"), no_archives);
         assert!(
             matches!(open, VirtualPath::Search { .. }),
             "検索結果は自分自身を開く: {open:?}"
@@ -392,7 +424,8 @@ mod tests {
     /// 別物になるため、スキーム付きを `Path` で扱ってはいけないことの回帰テスト。
     #[test]
     fn show_items_target_sftp_opens_parent_and_selects() {
-        let (open, name) = show_items_target(Path::new("sftp://user@host:22/srv/data/f.txt"));
+        let (open, name) =
+            show_items_target(Path::new("sftp://user@host:22/srv/data/f.txt"), no_archives);
         assert_eq!(
             open,
             VirtualPath::Sftp {
@@ -442,7 +475,7 @@ mod tests {
         let abs = absolutize_arg(PathBuf::from("Cargo.toml"));
         assert_eq!(abs, cwd.join("Cargo.toml"));
 
-        let (open, name) = show_items_target(&abs);
+        let (open, name) = show_items_target(&abs, no_archives);
         assert_eq!(open, VirtualPath::from_physical(cwd));
         assert_eq!(name.as_deref(), Some("Cargo.toml"));
     }
@@ -514,9 +547,12 @@ mod tests {
             let abs = absolutize_arg(PathBuf::from(p));
             assert_eq!(abs, PathBuf::from(p), "{p} は絶対化してはいけない");
             assert!(
-                matches!(virtual_path_from_arg(&abs), VirtualPath::Shell(_)),
+                matches!(
+                    virtual_path_from_arg(&abs, no_archives),
+                    VirtualPath::Shell(_)
+                ),
                 "{p} は Shell へ解決されるべき: {:?}",
-                virtual_path_from_arg(&abs)
+                virtual_path_from_arg(&abs, no_archives)
             );
         }
     }
@@ -575,7 +611,7 @@ mod tests {
             ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "Shell"),
         ];
         for (input, expected) in cases {
-            let vpath = virtual_path_from_arg(Path::new(input));
+            let vpath = virtual_path_from_arg(Path::new(input), no_archives);
             assert_eq!(variant(&vpath), expected, "{input} の解決先: {vpath:?}");
         }
     }
@@ -594,7 +630,7 @@ mod tests {
             r"\\wsl.localhost\Ubuntu\home",
         ] {
             assert_eq!(
-                virtual_path_from_arg(Path::new(p)),
+                virtual_path_from_arg(Path::new(p), no_archives),
                 VirtualPath::from_physical(PathBuf::from(p)),
                 "{p} should stay Physical"
             );
@@ -640,5 +676,84 @@ mod tests {
                 "{p} と実ディレクトリの混在で ShowItems に落ちてはいけない"
             );
         }
+    }
+
+    // ─── アーカイブ内部のパス（#1199） ──────────────────────────────────────────
+    // 分割規則そのものは `VirtualPath::from_physical_resolving_archives` のテスト（domain、
+    // 述語注入で純粋）で、実体判定は `FileSystemRouter::is_archive_file` のテスト（application）
+    // で見る。ここで確かめるのは**この層の配線**——変換が述語をそのまま流し、`show_items_target`
+    // が一覧から入ったときと同じ場所・同じ選択状態を返すこと。
+
+    /// 本番の述語（ルーター経由）の代わりに、物理パスだけを実体で判定する述語。
+    /// この層のテストは 1 段のアーカイブしか作らないので、これで本番と同じ分岐を通る。
+    fn physical_archive_probe(vpath: &VirtualPath) -> bool {
+        matches!(vpath, VirtualPath::Physical(p) if p.is_file())
+    }
+
+    /// アーカイブ内部のパスは `Archive` へ解決される。ここが `Physical` のままだと
+    /// `LocalFileSystem` がアーカイブをディレクトリとして列挙し `ERROR_DIRECTORY_INVALID`。
+    #[test]
+    fn virtual_path_from_arg_resolves_archive_internal_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("src.zip");
+        std::fs::write(&archive, b"").expect("create archive file");
+
+        assert_eq!(
+            virtual_path_from_arg(&archive.join("Report.txt"), physical_archive_probe),
+            VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::from_physical(archive)),
+                internal_path: PathBuf::from("Report.txt"),
+            }
+        );
+    }
+
+    /// `ShowItems` の解決先が、一覧から Enter で入った場合（`VirtualPath::enter_archive`）と
+    /// **同じ場所**になること。選択名はアーカイブ内のエントリ名。
+    #[test]
+    fn show_items_target_opens_archive_root_and_selects_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("src.zip");
+        std::fs::write(&archive, b"").expect("create archive file");
+
+        let (open, name) = show_items_target(&archive.join("Report.txt"), physical_archive_probe);
+        assert_eq!(
+            open,
+            VirtualPath::enter_archive(
+                &VirtualPath::from_physical(dir.path().to_path_buf()),
+                archive,
+            ),
+            "一覧から入ったときと同じアーカイブルートを開くべき"
+        );
+        assert_eq!(name.as_deref(), Some("Report.txt"));
+    }
+
+    /// **アーカイブと同じ拡張子を持つディレクトリは従来どおり物理ディレクトリ**。拡張子だけで
+    /// 判定すると、今まで開けていた `foo.zip\bar.txt` が開けなくなる。
+    #[test]
+    fn archive_like_directory_stays_physical() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = dir.path().join("bundle.zip");
+        std::fs::create_dir(&bundle).expect("create directory named like an archive");
+        let file = bundle.join("Report.txt");
+
+        assert_eq!(
+            virtual_path_from_arg(&file, physical_archive_probe),
+            VirtualPath::from_physical(file.clone())
+        );
+        let (open, name) = show_items_target(&file, physical_archive_probe);
+        assert_eq!(open, VirtualPath::from_physical(bundle));
+        assert_eq!(name.as_deref(), Some("Report.txt"));
+    }
+
+    /// 分類は従来どおり。アーカイブ内部のパスはローカルに実体が無く `is_dir()` が false に
+    /// なるので `ShowItems`（親を開いて選択）へ入る——これはアーカイブ内のファイルでも
+    /// ディレクトリでも正しい振る舞いなので、[`is_non_physical_arg`] 側へ寄せる必要はない。
+    #[test]
+    fn archive_internal_path_is_show_items() {
+        let paths = vec![PathBuf::from(r"C:\work\src.zip\Report.txt")];
+        assert_eq!(
+            classify_paths(paths.clone(), |_| false),
+            IpcCommand::ShowItems(paths)
+        );
     }
 }

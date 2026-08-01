@@ -1,3 +1,4 @@
+use crate::domain::archive_provider::is_archive_extension;
 use std::path::PathBuf;
 
 mod display;
@@ -239,6 +240,70 @@ impl VirtualPath {
         Self::Archive {
             archive_path: Box::new(archive_file),
             internal_path: PathBuf::new(),
+        }
+    }
+
+    /// 物理パスに含まれるアーカイブ成分を解決して構築する（#1199）。
+    ///
+    /// `C:\work\src.zip\Report.txt` のように**アーカイブファイルの先にコンポーネントが続く**
+    /// 形を [`Archive`](Self::Archive) へ組み立てる。一覧から Enter で入る経路は
+    /// [`enter_archive`](Self::enter_archive) を通るので `Archive` になるが、argv / IPC のように
+    /// 外から来たパスはこの関数を通さないと `Physical` のまま `LocalFileSystem` へ落ち、
+    /// アーカイブファイルをディレクトリとして列挙しようとして `ERROR_DIRECTORY_INVALID` で
+    /// 失敗する。
+    ///
+    /// ネスト（アーカイブ内アーカイブ、#526 / #1094）も同じ規則で多段に組み立てる。結果は
+    /// `enter_archive` や `archive://` の解析（[`parser`]）が作る形と一致する。
+    ///
+    /// `is_archive_file` は「その候補が**実体としてアーカイブファイル**か」の判定で、拡張子で
+    /// 足切りしたうえで実体を問い合わせる（本番は `FileSystemRouter::is_archive_file`）。
+    /// **拡張子だけで決めてはいけない。**
+    ///
+    /// - 物理側: `foo.zip` という名前の**ディレクトリ**は作れる。誤認すると、今まで開けていた
+    ///   場所が開けなくなる。
+    /// - アーカイブ内側: ZIP の中に `assets.zip/` という**ディレクトリ**があり得る。一覧経路は
+    ///   `entry.is_dir` を拡張子より先に見て `Directory` として扱う（`ArchiveFileSystem`）ので、
+    ///   ここで拡張子だけを見ると**一覧では開けるパスが argv からだけ開けなくなる**（PR#1205 レビュー）。
+    ///
+    /// 末尾コンポーネントがアーカイブの場合（`C:\work\src.zip` 自体を渡した形）は分割しない。
+    /// これは「アーカイブファイルという 1 項目」を指しており、親フォルダーを開いてそれを選択する
+    /// 従来の扱いが正しい。
+    pub fn from_physical_resolving_archives<F>(path: PathBuf, is_archive_file: F) -> Self
+    where
+        F: Fn(&Self) -> bool,
+    {
+        let components: Vec<_> = path.components().collect();
+        // 最外の物理アーカイブを探す。末尾は上記のとおり対象外。
+        let split = (0..components.len().saturating_sub(1)).find(|&i| {
+            is_archive_extension(&components[i].as_os_str().to_string_lossy())
+                && is_archive_file(&Self::Physical(components[..=i].iter().collect()))
+        });
+        let Some(split) = split else {
+            return Self::Physical(path);
+        };
+
+        // `archive_file` は「今いるアーカイブファイル自身」を指す VirtualPath、`internal` は
+        // その中の相対パス。内側のアーカイブに当たるたびに 1 段深くする。
+        let mut archive_file = Self::Physical(components[..=split].iter().collect());
+        let mut internal = PathBuf::new();
+        let last = components.len() - 1;
+        for (i, component) in components.iter().enumerate().skip(split + 1) {
+            internal.push(component);
+            if i < last && is_archive_extension(&component.as_os_str().to_string_lossy()) {
+                // 「アーカイブ拡張子だが実体はディレクトリ」なら昇格せず、内部パスとして積み続ける。
+                let nested = Self::Archive {
+                    archive_path: Box::new(archive_file.clone()),
+                    internal_path: internal.clone(),
+                };
+                if is_archive_file(&nested) {
+                    archive_file = nested;
+                    internal = PathBuf::new();
+                }
+            }
+        }
+        Self::Archive {
+            archive_path: Box::new(archive_file),
+            internal_path: internal,
         }
     }
 

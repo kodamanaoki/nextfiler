@@ -366,7 +366,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 | モジュール               | 責務                                                                                     |
 | ------------------------ | ---------------------------------------------------------------------------------------- |
-| `filesystem_router.rs`   | `FileSystemRouter`。パスに対する FS 解決の入口。解決自体は `SchemeProvider` レジストリへ委譲する |
+| `filesystem_router.rs`   | `FileSystemRouter`。パスに対する FS 解決の入口。解決自体は `SchemeProvider` レジストリへ委譲する。現在地を伴う `resolve()` と、まだどこにも居ない生成時点用の `resolve_initial()` を持つ（後者を使わないとアーカイブの FS 再利用条件が誤成立する、#1199） |
 | `scheme_provider.rs`     | `SchemeProvider` トレイトと各スキームの実装、および `build_scheme_providers()`（後述）    |
 | `scheme_registry.rs`     | 統合スキームレジストリ（#777）。セクション疑似ルートとクラウドサービスの記述子 `SchemeDescriptor` を**単一テーブル**に集約し、`SectionSpec` / `CloudServiceSpec` はその射影ビューに降格 |
 | `path_resolver.rs`       | パス文字列の解決・正規化                                                                  |

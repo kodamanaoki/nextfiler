@@ -49,7 +49,26 @@ Application
 3. `ArchiveFileSystemFactory::create` で `ArchiveFileSystem` を生成する。
 4. `Navigator` が `ArchiveFileSystem` を通じてエントリを列挙・表示する。
 5. アーカイブ内を移動する際も `ArchiveFileSystem::list_directory` を呼ぶ（プロバイダーへ委譲）。
-   同一アーカイブ内の移動では FS を作り直さず `ctx.current_fs` を再利用する。
+   同一アーカイブ内の移動では FS を作り直さず `ctx.current` が持つ現在の FS を再利用する。
+
+> [!IMPORTANT]
+> この再利用は **「現在地がある」ことが前提**で、`ResolveContext::current` が `None`
+> （`Navigator` 生成時＝まだどこにも居ない）なら必ず開き直す。生成時の解決に開始パス自身を
+> 「現在地」として渡すと、パスだけを見る再利用条件が成立し、まだそのアーカイブの FS では
+> ない `local_fs` がそのまま `current_fs` になる。そのタブは以後アーカイブ内をローカル FS で
+> 見に行き、必ず「アーカイブ内にパスが存在しません」になる（#1199）。生成時の解決は
+> `FileSystemRouter::resolve_initial()` を使うこと。
+>
+> アーカイブを**開始パスにしたタブ**は、argv / IPC（#1199）・ジャンプリストの
+> `archive://` 項目（#799）・セッション復元と、いずれも通常の入口から作られる。
+
+`SchemeProvider` はもう 1 つ `is_archive_file()` を持つ。argv / IPC のパスを分解するとき
+（[`from_physical_resolving_archives`](../specs/filesystem/path_handling.md#33-物理パスからのアーカイブ成分の解決--from_physical_resolving_archives-issue-1199)）に
+「この成分の先へアーカイブとして入ってよいか」を**実体で**確かめるための述語で、物理は
+`local_fs`、アーカイブ内エントリは親アーカイブを開いて `get_item()` の種別を引く。判定順は
+`is_enterable_archive_item()`（ディレクトリ判定 → 拡張子）に一本化してあり、`list_directory`
+が `FileType` を決める順序と同じ。**拡張子を先に見ると、ZIP 内の `assets.zip/` のような
+ディレクトリを実在しないネストアーカイブとして扱ってしまう。**
 
 アーカイブ内アーカイブ（ネスト、#526）の場合は、親アーカイブの `FileSystem` を再帰的に開いて
 内側アーカイブのバイトを読み出し、**元のファイル名のまま**一時ディレクトリへ書き出してから

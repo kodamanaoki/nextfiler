@@ -16,7 +16,9 @@ use super::{CloudFileSystems, is_section_root, section_spec_for};
 use crate::application::auth_service::AuthService;
 use crate::application::auth_services::AuthServices;
 use crate::domain::FileSystem;
-use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::archive_provider::{
+    ArchiveFileSystemFactory, ArchiveProvider, is_archive_extension,
+};
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::search_backend::SearchBackendProvider;
@@ -42,9 +44,13 @@ use std::sync::Arc;
 ///
 /// アーカイブ FS の再利用判定（同一アーカイブ内の移動では FS を作り直さない）に
 /// 現在の FS と現在パスを渡すために使う。
+///
+/// **まだどこにも居ない時点（`Navigator` の生成）は `current` が `None`。** ここを
+/// 「解決対象＝現在地」で埋めると、パスだけを見る再利用条件が真になり、そのアーカイブの
+/// FS ではない現在の FS（生成時点では `local_fs`）がそのまま返る（#1199）。
 pub(super) struct ResolveContext<'a> {
-    pub current_fs: &'a Arc<dyn FileSystem>,
-    pub current_path: &'a VirtualPath,
+    /// 現在地（FS と パス）の組。生成時点のように現在地が無い場合は `None`。
+    pub current: Option<(&'a Arc<dyn FileSystem>, &'a VirtualPath)>,
 }
 
 /// 特定スキーム（`VirtualPath` バリアント）の FS 解決を担うプロバイダー。
@@ -61,6 +67,29 @@ pub(super) trait SchemeProvider: Send + Sync {
         path: &VirtualPath,
         ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError>;
+
+    /// `path` が指す項目が**実体としてアーカイブファイル**か（#1199）。
+    ///
+    /// argv / IPC のパスを分解するとき、「この成分の先へアーカイブとして入ってよいか」を
+    /// 実体で確かめるために使う。**拡張子だけでは決められない** — 物理側には `foo.zip` という
+    /// 名前のディレクトリがあり得るし、ZIP の中にも `assets.zip/` というディレクトリがあり得る。
+    /// 一覧経路は `entry.is_dir` を拡張子より先に見るので、ここを揃えないと「一覧では開けるのに
+    /// argv からだけ開けない」形になる。
+    ///
+    /// 既定は `false`（アーカイブとして入れる項目を持たないスキーム）。
+    fn is_archive_file(&self, _path: &VirtualPath) -> bool {
+        false
+    }
+}
+
+/// `item` が「アーカイブとして入れるファイル」か。**ディレクトリを拡張子で追い越さない**のが要点で、
+/// `ArchiveFileSystem::list_directory` / `local_filesystem` の `FileType` 決定と同じ順序
+/// （ディレクトリ判定 → 拡張子）にそろえてある。
+///
+/// `get_item` の `FileType` を直接見ないのは、`ArchiveFileSystem::get_item` が
+/// `Directory` / `File` しか返さない（`Archive` を返すのは列挙側）ため。
+fn is_enterable_archive_item(item: &crate::domain::FileItem) -> bool {
+    item.file_type != crate::domain::FileType::Directory && is_archive_extension(&item.name)
 }
 
 /// OneDrive の URL が個人用（Consumer）か判定する。
@@ -88,6 +117,16 @@ impl SchemeProvider for LocalSchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         Ok(self.local_fs.clone())
+    }
+
+    /// 実在するローカルのアーカイブ**ファイル**か。存在しない・ディレクトリなら false。
+    fn is_archive_file(&self, path: &VirtualPath) -> bool {
+        let VirtualPath::Physical(p) = path else {
+            return false;
+        };
+        self.local_fs
+            .get_item(p)
+            .is_ok_and(|item| is_enterable_archive_item(&item))
     }
 }
 
@@ -372,16 +411,17 @@ impl SchemeProvider for ArchiveSchemeProvider {
             )));
         };
 
-        // 同じアーカイブ内を移動している場合は FS を再生成しない。
-        let need_create_fs = !matches!(
-            ctx.current_path,
-            VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path
-        );
+        // 同じアーカイブ内を移動している場合は FS を再生成しない。**現在地がある**ことが
+        // 前提で、無い（生成時点）なら必ず開き直す。現在地なしを「同じパス」として扱うと、
+        // そのアーカイブの FS ではない FS を使い回してしまう（#1199）。
+        let reusable = ctx.current.and_then(|(fs, path)| {
+            matches!(path, VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path)
+                .then(|| fs.clone())
+        });
 
-        let fs = if need_create_fs {
-            self.open_archive_fs(archive_path)?
-        } else {
-            ctx.current_fs.clone()
+        let fs = match reusable {
+            Some(fs) => fs,
+            None => self.open_archive_fs(archive_path)?,
         };
 
         if !fs.exists(internal_path) {
@@ -391,6 +431,26 @@ impl SchemeProvider for ArchiveSchemeProvider {
             )));
         }
         Ok(fs)
+    }
+
+    /// アーカイブ内エントリが**ネストアーカイブとして入れるファイル**か（#1199）。
+    ///
+    /// 判定には親アーカイブを開いてエントリの種別を引く。ZIP の中に `assets.zip/` という
+    /// ディレクトリがあり得るため、拡張子だけでネストへ昇格させると一覧経路
+    /// （`entry.is_dir` を先に見る）と食い違う。
+    fn is_archive_file(&self, path: &VirtualPath) -> bool {
+        let VirtualPath::Archive {
+            archive_path,
+            internal_path,
+        } = path
+        else {
+            return false;
+        };
+        let Ok(fs) = self.open_archive_fs(archive_path) else {
+            return false;
+        };
+        fs.get_item(internal_path)
+            .is_ok_and(|item| is_enterable_archive_item(&item))
     }
 }
 

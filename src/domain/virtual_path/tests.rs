@@ -3544,3 +3544,182 @@ fn parent_is_none_is_not_a_root_test() {
         );
     }
 }
+
+// ─── from_physical_resolving_archives（argv / IPC のアーカイブ内部パス、#1199） ──────────
+// 判定述語は注入なので、実ファイルシステムに触らず純粋にテストできる。実在確認を伴う
+// 本番の配線（`virtual_path_from_arg`）側は `infrastructure::single_instance` のテストで見る。
+
+/// 「実体としてアーカイブファイル」とみなす候補を並べたテスト用述語。
+///
+/// `physical` は最外の物理アーカイブ、`internal` は**親アーカイブ内のエントリ**（ネストの
+/// 内側）を `internal_path` で指定する。ここに無いものは「アーカイブ拡張子だが実体は
+/// ディレクトリ」として扱われる。
+fn archive_files(
+    physical: &'static [&'static str],
+    internal: &'static [&'static str],
+) -> impl Fn(&VirtualPath) -> bool {
+    move |vp: &VirtualPath| match vp {
+        VirtualPath::Physical(p) => physical.iter().any(|s| p == Path::new(s)),
+        VirtualPath::Archive { internal_path, .. } => {
+            internal.iter().any(|s| internal_path == Path::new(s))
+        }
+        _ => false,
+    }
+}
+
+/// アーカイブファイルの先にコンポーネントが続く形は `Archive` になる。ここが `Physical` の
+/// ままだと `LocalFileSystem` がアーカイブをディレクトリとして列挙して失敗する（#1199）。
+#[test]
+fn resolving_archives_builds_archive_for_internal_path() {
+    let resolved = VirtualPath::from_physical_resolving_archives(
+        PathBuf::from(r"C:\work\src.zip\Report.txt"),
+        archive_files(&[r"C:\work\src.zip"], &[]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip"))),
+            internal_path: PathBuf::from("Report.txt"),
+        }
+    );
+}
+
+/// アーカイブ内のサブディレクトリ配下も同じ規則で `internal_path` へ積む。
+#[test]
+fn resolving_archives_keeps_internal_subdirectories() {
+    let resolved = VirtualPath::from_physical_resolving_archives(
+        PathBuf::from(r"C:\work\src.zip\docs\spec\Report.txt"),
+        archive_files(&[r"C:\work\src.zip"], &[]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip"))),
+            internal_path: PathBuf::from(r"docs\spec\Report.txt"),
+        }
+    );
+}
+
+/// ネスト（アーカイブ内アーカイブ、#526 / #1094）も多段に組み立てる。内側のエントリも
+/// 実体で確かめてから昇格する。結果は `archive://` の解析と同形。
+#[test]
+fn resolving_archives_handles_nested_archives() {
+    let resolved = VirtualPath::from_physical_resolving_archives(
+        PathBuf::from(r"C:\work\outer.zip\dir\inner.zip\foo.txt"),
+        archive_files(&[r"C:\work\outer.zip"], &[r"dir\inner.zip"]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\outer.zip"))),
+                internal_path: PathBuf::from(r"dir\inner.zip"),
+            }),
+            internal_path: PathBuf::from("foo.txt"),
+        }
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::from_string("archive:///C:/work/outer.zip!/dir/inner.zip!/foo.txt"),
+        "`archive://` を解析した形と一致すべき（経路によって別物になってはいけない）"
+    );
+}
+
+/// 内側のアーカイブが末尾のときは、それ自体が「外側アーカイブ内の 1 項目」。中へは降りない。
+#[test]
+fn resolving_archives_treats_trailing_nested_archive_as_an_entry() {
+    let resolved = VirtualPath::from_physical_resolving_archives(
+        PathBuf::from(r"C:\work\outer.zip\dir\inner.zip"),
+        archive_files(&[r"C:\work\outer.zip"], &[r"dir\inner.zip"]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\outer.zip"))),
+            internal_path: PathBuf::from(r"dir\inner.zip"),
+        }
+    );
+}
+
+/// アーカイブファイル自身を渡した形は分割しない（`Physical` のまま）。これは「アーカイブと
+/// いう 1 項目」を指しており、親フォルダーを開いて選択する従来の扱いが正しい。
+#[test]
+fn resolving_archives_keeps_archive_file_itself_physical() {
+    let path = PathBuf::from(r"C:\work\src.zip");
+    assert_eq!(
+        VirtualPath::from_physical_resolving_archives(
+            path.clone(),
+            archive_files(&[r"C:\work\src.zip"], &[]),
+        ),
+        VirtualPath::Physical(path)
+    );
+}
+
+/// **実在しない（＝ファイルでない）ものはアーカイブ扱いしない。** `foo.zip` という名前の
+/// ディレクトリは作れるので、拡張子だけで判定すると今まで開けていた場所が開けなくなる。
+#[test]
+fn resolving_archives_ignores_directories_named_like_archives() {
+    let path = PathBuf::from(r"C:\work\src.zip\Report.txt");
+    assert_eq!(
+        VirtualPath::from_physical_resolving_archives(path.clone(), |_| false),
+        VirtualPath::Physical(path),
+        "実在するアーカイブファイルでなければ Physical のまま通すべき"
+    );
+}
+
+/// アーカイブ成分を含まない通常のパスは素通し。
+#[test]
+fn resolving_archives_keeps_plain_paths_physical() {
+    for p in [
+        r"C:\work\docs\Report.txt",
+        r"C:\",
+        r"\\server\share\f.txt",
+        "drives://",
+    ] {
+        let path = PathBuf::from(p);
+        assert_eq!(
+            VirtualPath::from_physical_resolving_archives(path.clone(), |_| true),
+            VirtualPath::Physical(path),
+            "{p} は Physical のままであるべき"
+        );
+    }
+}
+
+/// 拡張子の判定は大小非区別（`is_archive_extension` と同じ基準）。UNC 配下でも分割できる。
+#[test]
+fn resolving_archives_is_case_insensitive_and_handles_unc() {
+    let resolved = VirtualPath::from_physical_resolving_archives(
+        PathBuf::from(r"\\server\share\Backup.ZIP\Report.txt"),
+        archive_files(&[r"\\server\share\Backup.ZIP"], &[]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(
+                r"\\server\share\Backup.ZIP"
+            ))),
+            internal_path: PathBuf::from("Report.txt"),
+        }
+    );
+}
+
+/// **アーカイブ内の「アーカイブ拡張子を持つディレクトリ」をネストへ昇格しない**
+/// （PR#1205 レビュー指摘）。ZIP の中に `assets.zip/` というディレクトリは作れる。一覧経路は
+/// `entry.is_dir` を拡張子より先に見て `Directory` として扱うので、ここで拡張子だけを見ると
+/// **一覧では開けるパスが argv からだけ開けなくなる**。
+#[test]
+fn resolving_archives_does_not_promote_directories_inside_an_archive() {
+    let resolved = VirtualPath::from_physical_resolving_archives(
+        PathBuf::from(r"C:\work\outer.zip\assets.zip\Report.txt"),
+        // 最外だけがアーカイブファイル。`assets.zip` は外側アーカイブ内のディレクトリ。
+        archive_files(&[r"C:\work\outer.zip"], &[]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\outer.zip"))),
+            internal_path: PathBuf::from(r"assets.zip\Report.txt"),
+        },
+        "ディレクトリはネストアーカイブへ昇格せず、内部パスとして積み続けるべき"
+    );
+}
