@@ -27,13 +27,8 @@ pub(crate) unsafe fn handle_mouse_move(
             .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
 
         // ×ボタン上にカーソルがあるか確認
-        let new_close = new_tab.and_then(|i| {
-            if PtInRect(&state.layouts[i].close_btn_rect, pt).as_bool() {
-                Some(i)
-            } else {
-                None
-            }
-        });
+        let new_close =
+            new_tab.filter(|&i| PtInRect(&state.layouts[i].close_btn_rect, pt).as_bool());
 
         let changed = state.hovered_tab_index != new_tab || state.hovered_close_index != new_close;
 
