@@ -50,8 +50,8 @@ windows = { version = "0.62.2", features = [
 windows-core = "0.62.2"
 resvg = "0.47.0"
 tiny-skia = "0.12.0"
-tokio = { version = "1.52.1", features = ["full"] }
-crossbeam-channel = "0.5.15"
+tokio = { version = "1.53.1", features = ["full"] }
+crossbeam-channel = "0.5.16"
 zip = { version = "8.6.0", default-features = false, features = [
     "aes-crypto",
     "bzip2",
@@ -64,24 +64,24 @@ zip = { version = "8.6.0", default-features = false, features = [
     "xz",
 ] }
 walkdir = "2.5.0"
-serde = { version = "1.0.228", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
-toml = "1.1.2"
-log = "0.4.29"
-chrono = "0.4.44"
+toml = "1.1.4"
+log = "0.4.33"
+chrono = "0.4.45"
 i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
-i18n-embed-fl = "0.10.0"
-rust-embed = "8.11.0"
+i18n-embed-fl = "0.10.1"
+rust-embed = "8.12.0"
 unic-langid = "0.9.6"
-anyhow = "1.0.102"
+anyhow = "1.0.104"
 simplelog = "0.12.2"
-time = { version = "0.3.47", features = ["macros", "local-offset", "formatting"] }
-thiserror = "2.0.18"
+time = { version = "0.3.54", features = ["macros", "local-offset", "formatting"] }
+thiserror = "2.0.19"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "multipart", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 url = "2.5"
 urlencoding = "2.1"
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.11"
 sha1 = "0.11"
 # WebDAV の Digest 認証（#961）。RFC 7616 の既定アルゴリズムが MD5 のため必要
@@ -89,23 +89,23 @@ sha1 = "0.11"
 md5 = "0.8"
 rand = "0.10"
 dirs = "6.0"
-sevenz-rust2 = "0.21.0"
+sevenz-rust2 = "0.21.3"
 unrar = "0.5.8"
-tar = "0.4.45"
+tar = "0.4.46"
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 bzip2 = "0.6.1"
 xz2 = "0.1.7"
 zstd = "0.13.3"
-lz4_flex = "0.13"
+lz4_flex = "0.14"
 cab = "0.6.0"
 hadris-iso = "1"
-delharc = { version = "0.6.1", features = ["lhx"] }
+delharc = { version = "0.7.0", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"
-toml_edit = "0.25.12"
+toml_edit = "0.25.13"
 # SFTP（#539）。既定の aws-lc-rs（C 依存）を避け、既存の rustls と同じ ring を
 # crypto backend に選ぶ（純 Rust 寄りで新規 C ツールチェーン依存を増やさない）。
-russh = { version = "0.62.2", default-features = false, features = [
+russh = { version = "0.62.5", default-features = false, features = [
     "ring",
     "flate2",
     "rsa",
@@ -121,7 +121,7 @@ suppaftp = { version = "10.0.1", default-features = false, features = [
 # 認証・TLS）は既存の reqwest + rustls スタック上に自前実装するため、XML パーサーだけを足す
 # （`reqwest_dav` 等の高水準クレートは、証明書 TOFU 用のカスタム ClientConfig 適用と
 # ストリーミング制御の自由度を損なうため採らない）。
-quick-xml = "0.38"
+quick-xml = "0.41"
 # WebDAV のアップロードを真にストリーミングするため、`reqwest::Body::wrap_stream` へ渡す
 # `Stream` を自前実装する（同期 `Write` → 有界チャンネル → 非同期ボディ）。reqwest の
 # `stream` feature が既に依存しているため、実質的な追加コストは無い。
@@ -138,4 +138,4 @@ mockito = "1.7.2"
 
 [build-dependencies]
 winres = "0.1.12"
-embed-resource = "3.0.9"
+embed-resource = "3.0.11"
