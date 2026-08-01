@@ -55,7 +55,7 @@ impl TabControl {
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0),
                 0,
                 0,
-                // 生成直後に pane_layout が resize() で実サイズを与えるため、
+                // 生成直後に pane_layout が DPI スケール済みの実サイズを与えるため、
                 // ここは画面に出ないプレースホルダー。定数変更が伝播するよう
                 // リテラルではなくレイアウト定数を使う。
                 TAB_MIN_WIDTH,
