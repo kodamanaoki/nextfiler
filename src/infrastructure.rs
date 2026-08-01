@@ -13,6 +13,7 @@ pub mod config_repository;
 pub mod connection_filesystem;
 pub mod credential;
 pub mod directory_watcher;
+pub(crate) mod dos_time;
 pub mod dpapi_crypto;
 pub mod drives_root_filesystem;
 pub mod dropbox_filesystem;
