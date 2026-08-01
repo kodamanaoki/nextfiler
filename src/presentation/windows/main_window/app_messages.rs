@@ -319,6 +319,15 @@ pub unsafe fn handle(
                 }
             }
             // --- ローカルフォルダー監視 (#536/#537) ---
+            AppMessage::DiskSpaceProbed { query, value } => {
+                if !state_ptr.is_null() {
+                    StatusUiController::handle_disk_space_probed(
+                        unsafe { &mut *state_ptr },
+                        query,
+                        value,
+                    );
+                }
+            }
             AppMessage::FsChanged { pane_index } => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };

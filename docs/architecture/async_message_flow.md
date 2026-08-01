@@ -79,6 +79,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `ShortcutResolved` | `ShortcutResolvedPayload` | Post | リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062） |
 | `TreeExpandComplete` | `TreeExpansionCompletion` | Post | ツリー子要素の非同期読み込み完了 |
 | `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |
+| `DiskSpaceProbed` | `{ query, value }` | Post | ステータスバーのディスク空き容量の問い合わせ完了（#1192。`GetDiskFreeSpaceExW` はコールドなマップドライブで実測 5.8 秒のため背景スレッドで走らせ、`query` が受信時の現在パスと一致するときだけ採用する） |
 | `FsChanged` | `{ pane_index }` | Post | ローカルフォルダーの外部変更検知（リストビュー、#536） |
 | `TreeFsChanged` | — | Post | ツリー再帰監視の外部変更検知（#537） |
 | `LoginSuccess` | `ServiceType` | Post | クラウドログイン成功（全サービス共通、#687） |

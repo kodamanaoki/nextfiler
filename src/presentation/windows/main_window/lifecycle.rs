@@ -326,6 +326,10 @@ pub unsafe fn handle(
         WM_CREATE => {
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
+                // 背景スレッドが `AppMessage` を投函する宛先を確定させる（#1192）。初期化より前に
+                // 置くのは、初期表示の列挙・ステータスバー更新が既にここを通るため。
+                state.ui.main_window = Some(hwnd);
+
                 // Detect DPI as early as possible (at window creation)
                 let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
                 if dpi > 0 {

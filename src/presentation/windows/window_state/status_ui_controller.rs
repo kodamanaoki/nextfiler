@@ -1,6 +1,6 @@
 use super::WindowState;
 use super::{
-    file_operation_controller::FileOperationController, state::FocusedPane,
+    disk_space, file_operation_controller::FileOperationController, state::FocusedPane,
     tree_controller::TreeController,
 };
 use crate::domain::file_system::FileType;
@@ -8,8 +8,10 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::utils::{
-    SelectionSummary, disk_free_total, format_disk_free_total, format_size, local_disk_query_path,
+    SelectionSummary, format_disk_free_total, format_size, local_disk_query_path,
+    spawn_disk_free_total,
 };
+use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
@@ -215,9 +217,9 @@ impl StatusUiController {
     }
 
     pub fn update_status_bar(state: &mut WindowState) {
-        // ディスク空き容量はここでだけ問い合わせる（#680）。`GetDiskFreeSpaceExW` は UI スレッド
-        // 上の同期呼び出しなので、選択が動くたびではなく、ナビゲーション・ファイル操作完了など
-        // この経路を通る節目に限って更新する。値は `update_status_info` が読む。
+        // ディスク空き容量の問い合わせはここでだけ起こす（#680）。選択が動くたびではなく、
+        // ナビゲーション・ファイル操作完了などこの経路を通る節目に限る。問い合わせ自体は
+        // 背景スレッドで走り（#1192）、`update_status_info` はその時点の値を読むだけ。
         StatusUiController::refresh_disk_space(state);
 
         // Part 0: 件数 / 選択 / ディスク空き容量（または処理中）。
@@ -236,17 +238,58 @@ impl StatusUiController {
         StatusUiController::update_command_states(state);
     }
 
-    /// アクティブペインの現在パスから `state.ui.disk_space` を取り直す（#680）。
-    /// ローカルドライブ配下でなければ `None`（UNC/クラウド/疑似 FS では容量を出さない）。
+    /// アクティブペインの現在パスのディスク空き容量を**背景スレッドで**取り直す（#680 / #1192）。
+    /// ローカルドライブ配下でなければ表示ごと捨てる（UNC/クラウド/疑似 FS では容量を出さない）。
+    ///
+    /// **UI スレッドはここで一切待たない。** `GetDiskFreeSpaceExW` はコールドなマップネット
+    /// ワークドライブで実測 5.8 秒かかり、同期で呼ぶとその間アプリが固まる（#1192）。結果は
+    /// [`AppMessage::DiskSpaceProbed`] として戻り、[`Self::handle_disk_space_probed`] が表示へ載せる。
     fn refresh_disk_space(state: &mut WindowState) {
-        let disk = state
+        let query = StatusUiController::disk_query_path(state);
+        let hwnd_raw = state.ui.main_window.map(|h| h.0 as isize).unwrap_or(0);
+        disk_space::refresh_with(&mut state.ui.disk_space, query, move |ticket| {
+            let path = ticket.query().to_path_buf();
+            let notify_path = path.clone();
+            spawn_disk_free_total(path, move |value| {
+                // 先に印を下ろす。UI が結果を受けて次の問い合わせを起こせるようにしてから通知する。
+                drop(ticket);
+                if hwnd_raw != 0 {
+                    post_app_message(
+                        HWND(hwnd_raw as *mut _),
+                        AppMessage::DiskSpaceProbed {
+                            query: notify_path,
+                            value,
+                        },
+                    );
+                }
+            });
+        });
+    }
+
+    /// アクティブペインの現在パスに対するディスク容量の問い合わせ先（#1192）。
+    /// 結果を採用してよいかの照合にも使うため、取得と照合で同じ 1 か所から引く。
+    fn disk_query_path(state: &WindowState) -> Option<std::path::PathBuf> {
+        state
             .ui
             .pane_manager
             .panes
             .get(state.ui.pane_manager.active_pane_index)
             .and_then(|pane| local_disk_query_path(pane.get_current_path()))
-            .and_then(|p| disk_free_total(&p));
-        state.ui.disk_space = disk;
+    }
+
+    /// 背景問い合わせ（#1192）の結果を受け取る。
+    ///
+    /// **ここから [`Self::refresh_disk_space`] を呼んではならない。** 呼ぶと新しい問い合わせが
+    /// 起きて再びここへ戻り、問い合わせが止まらなくなる。表示の更新は Part 0 の再合成だけで足りる。
+    pub fn handle_disk_space_probed(
+        state: &mut WindowState,
+        query: std::path::PathBuf,
+        value: Option<(u64, u64)>,
+    ) {
+        let current = StatusUiController::disk_query_path(state);
+        if disk_space::apply(&mut state.ui.disk_space, &query, value, current.as_deref()) {
+            StatusUiController::update_status_info(state);
+        }
     }
 
     /// ステータスバー Part 0（件数 / 選択 / ディスク空き容量）だけを更新する（#680）。
@@ -304,7 +347,8 @@ impl StatusUiController {
             sel = lv.selection_summary();
         }
 
-        let segments = build_status_segments(visible, filtered, total, sel, state.ui.disk_space);
+        let segments =
+            build_status_segments(visible, filtered, total, sel, state.ui.disk_space.value);
         sb.set_text(&compose_status_text(&segments));
     }
 
@@ -849,6 +893,67 @@ mod tests {
             !without
                 .iter()
                 .any(|s| matches!(s, StatusSegment::Disk { .. }))
+        );
+    }
+
+    // ─── ディスク空き容量の非同期化（#1192） ─────────────────────────────────────
+
+    /// ローカルドライブ上でも `refresh_disk_space` が**その場では値を埋めない**こと。
+    ///
+    /// これが本 Issue の核心。同期に `GetDiskFreeSpaceExW` を呼ぶ実装だと、ローカル固定ディスク
+    /// （実測 0ms）では戻った時点で値が入っているため、ここが `Some` になる。逆に言えばこの
+    /// アサーションは「UI スレッドで問い合わせていない」ことを直接固定する（コールドなマップ
+    /// ネットワークドライブで 5.8 秒固まる経路を、速いドライブでも検出できる形にしたもの）。
+    #[test]
+    fn refresh_disk_space_does_not_query_on_the_ui_thread() {
+        let mut state = create_test_state();
+        navigate_to(&mut state, VirtualPath::from_physical(PathBuf::from("C:\\")));
+
+        StatusUiController::refresh_disk_space(&mut state);
+
+        assert_eq!(
+            state.ui.disk_space.value, None,
+            "UI スレッド上で容量を問い合わせている（結果が同期に入っている）"
+        );
+    }
+
+    /// 背景問い合わせの結果は、現在パスと一致するときだけ表示へ載ること。
+    #[test]
+    fn probe_result_lands_on_the_status_bar_when_we_are_still_there() {
+        let mut state = create_test_state();
+        navigate_to(&mut state, VirtualPath::from_physical(PathBuf::from("C:\\")));
+        StatusUiController::refresh_disk_space(&mut state);
+
+        StatusUiController::handle_disk_space_probed(
+            &mut state,
+            PathBuf::from("C:\\"),
+            Some((100, 200)),
+        );
+
+        assert_eq!(state.ui.disk_space.value, Some((100, 200)));
+    }
+
+    /// 問い合わせ中に別ドライブへ移っていたら、遅れて返った結果は捨てること。
+    /// 5.8 秒級のドライブでは「返ってきた頃には別の場所にいる」が普通に起きる。
+    #[test]
+    fn probe_result_is_discarded_after_moving_to_another_drive() {
+        let mut state = create_test_state();
+        navigate_to(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from("L:\\work")),
+        );
+        StatusUiController::refresh_disk_space(&mut state);
+
+        navigate_to(&mut state, VirtualPath::from_physical(PathBuf::from("C:\\")));
+        StatusUiController::handle_disk_space_probed(
+            &mut state,
+            PathBuf::from("L:\\work"),
+            Some((100, 200)),
+        );
+
+        assert_eq!(
+            state.ui.disk_space.value, None,
+            "今いない場所の容量を表示している"
         );
     }
 }

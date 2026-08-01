@@ -56,6 +56,15 @@ pub enum AppMessage {
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 
+    /// ステータスバーのディスク空き容量の問い合わせ完了（#1192）。`GetDiskFreeSpaceExW` は
+    /// コールドなマップネットワークドライブで実測 5.8 秒かかるため背景スレッドで走らせ、
+    /// 結果をここで受け取る。`query` は問い合わせ先のパスで、受信時の現在パスと一致するときだけ
+    /// 採用する（問い合わせ中に移動していれば捨てる）。取得できなければ `value` は `None`。
+    DiskSpaceProbed {
+        query: std::path::PathBuf,
+        value: Option<(u64, u64)>,
+    },
+
     // --- ローカルフォルダー監視（infra → UI, PostMessageW）---
     FsChanged {
         pane_index: usize,

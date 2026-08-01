@@ -36,10 +36,10 @@
 //! 遅れて出て困ることはない）。
 
 use super::state::DriveBarState;
-use crate::infrastructure::drives_root_filesystem::with_fail_critical_errors;
 use crate::presentation::components::tooltip::Tooltip;
-use crate::presentation::utils::{disk_free_total, format_disk_free_total};
+use crate::presentation::utils::{format_disk_free_total, spawn_disk_free_total};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -154,8 +154,8 @@ fn snapshot(cache: &CapacityCache) -> HashMap<String, (u64, u64)> {
 /// 固まってはいけない）。値は 1 テンポ遅れるが、容量は秒単位で変わるものではない。
 ///
 /// 打ち切られたスレッドは放置してよい。結果はキャッシュ経由でしか読まないので、遅れて完了しても
-/// 次回の表示に載るだけで害はない。`with_fail_critical_errors` はスレッドごとのエラーモードを
-/// 触るため、各ワーカーの中で呼ぶ（呼び出し元スレッドで包んでも効かない）。
+/// 次回の表示に載るだけで害はない。背景スレッド化と `with_fail_critical_errors` の適用は
+/// [`spawn_disk_free_total`] に委ねる。
 pub(crate) fn probe(
     drives: &[String],
     cache: &CapacityCache,
@@ -172,21 +172,17 @@ pub(crate) fn probe(
         let worker_drive = drive.clone();
         let worker_cache = Arc::clone(cache);
         let worker_tx = tx.clone();
-        // `thread::spawn` は生成に失敗すると panic する。UI スレッド（wnd_proc）から呼ぶので
-        // ここで落ちるとプロセスごと死ぬため、`Builder` で失敗を値として受ける。
-        let spawn_result = std::thread::Builder::new()
-            .name("nf-disk-probe".to_string())
-            .spawn(move || {
-                let probed = with_fail_critical_errors(|| {
-                    disk_free_total(std::path::Path::new(&worker_drive))
-                });
-                finish_probe(&worker_cache, &worker_drive, probed, generation);
-                let _ = worker_tx.send(());
-            });
-        match spawn_result {
-            Ok(_) => spawned += 1,
+        // 背景スレッド化と `with_fail_critical_errors` の適用は `spawn_disk_free_total` が担う
+        // （ステータスバー #1192 と共有する単一ソース）。
+        let spawned_ok = spawn_disk_free_total(PathBuf::from(&drive), move |probed| {
+            finish_probe(&worker_cache, &worker_drive, probed, generation);
+            let _ = worker_tx.send(());
+        });
+        if spawned_ok {
+            spawned += 1;
+        } else {
             // 起こせなかったら印を下ろす。残したままだとそのドライブが二度と問い合わされない。
-            Err(_) => cancel_probe(cache, &key, generation),
+            cancel_probe(cache, &key, generation);
         }
     }
     drop(tx); // 全ワーカーが落ちたら recv がすぐ返るように、こちら側の送信端を手放す。

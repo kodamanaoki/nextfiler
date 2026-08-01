@@ -137,13 +137,18 @@ pub struct UIState {
     pub theme_state: ThemeState,
     pub search_state: SearchState,
 
-    /// アクティブペインの現在パスがあるドライブの `(空き, 総容量)` バイト（#680）。
-    /// `GetDiskFreeSpaceExW` は同期呼び出しのため、ナビゲーション・ファイル操作完了など
-    /// [`StatusUiController::update_status_bar`] を通る節目でだけ更新し、選択変更のたびに
-    /// 問い合わせ直さない。ローカルドライブ配下でない（UNC/クラウド/疑似FS）ときは `None`。
+    /// アクティブペインの現在パスがあるドライブの空き容量（#680 / #1192）。
+    /// `GetDiskFreeSpaceExW` は遅いことがある（コールドなマップドライブで実測 5.8 秒）ため、
+    /// ナビゲーション・ファイル操作完了など [`StatusUiController::update_status_bar`] を通る
+    /// 節目で**背景スレッドへ**問い合わせ、結果を遅れて受け取る。詳細は [`disk_space`]。
     ///
     /// [`StatusUiController::update_status_bar`]: super::StatusUiController::update_status_bar
-    pub disk_space: Option<(u64, u64)>,
+    /// [`disk_space`]: super::disk_space
+    pub disk_space: super::disk_space::DiskSpaceState,
+
+    /// メインウィンドウのハンドル（`WM_CREATE` で確定）。背景スレッドから `AppMessage` を
+    /// 投函する宛先。ウィンドウ生成前に作られる `WindowState` では `None`。
+    pub main_window: Option<windows::Win32::Foundation::HWND>,
 
     // File Operation Status
     pub processing_tasks_count: usize,
