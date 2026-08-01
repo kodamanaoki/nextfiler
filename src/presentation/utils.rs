@@ -325,45 +325,69 @@ fn presence_from_error(code: u32) -> PathPresence {
 /// - 相対パス（アーカイブ内部パス等）— 起点が無いので verbatim 化できない
 /// - 既に `\\?\` / `\\.\` で始まるもの — 二重に付けない
 /// - `.` / `..` を含むもの — 解決されないまま照会されると別物になる
+/// # 組み立ては UTF-16 コード単位のまま行う（レビュー指摘 P2）
+///
+/// 途中で `to_string_lossy()` を挟むと、Windows で有効な**未対のサロゲート**を含むフォルダー名が
+/// U+FFFD へ置換され、**存在しない別のパス**を `GetFileAttributesW` へ渡すことになる（健在な
+/// フォルダーが `Missing` に化ける）。同じ境界は `terminal_launch.rs` の
+/// `lone_surrogates_in_folder_names_survive` でも守っている。接頭辞の付加も `/`→`\` の置換も
+/// ASCII のコード単位だけを触るので、サロゲートに触れずに済む。
 fn verbatim_wide(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Prefix};
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    fn raw(path: &std::path::Path) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    /// `\\?\`
+    const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+    /// `UNC\`
+    const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, BACKSLASH];
+
+    fn terminated(mut units: Vec<u16>) -> Vec<u16> {
+        units.push(0);
+        units
     }
 
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+
     if !path.is_absolute() {
-        return raw(path);
+        return terminated(units);
     }
     // `.` / `..` が残っていると verbatim 化で意味が変わる。
     if path
         .components()
         .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
     {
-        return raw(path);
+        return terminated(units);
     }
 
-    let text = path.to_string_lossy();
+    // verbatim パスは `/` を区切りとして扱わないので `\` へ揃える。変換する場合にだけ行う
+    // （既に verbatim なパスの `/` は名前の一部かもしれず、触ると別物になる）。
+    let normalized = || -> Vec<u16> {
+        units
+            .iter()
+            .map(|&u| if u == SLASH { BACKSLASH } else { u })
+            .collect()
+    };
+
     match path.components().next() {
         // `C:\foo` → `\\?\C:\foo`
         Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {
-            to_wide(&format!("\\\\?\\{}", text.replace('/', "\\")))
+            let mut out = VERBATIM.to_vec();
+            out.extend_from_slice(&normalized());
+            terminated(out)
         }
-        // `\\server\share\foo` → `\\?\UNC\server\share\foo`（先頭の `\\` を落として UNC を挟む）
+        // `\\server\share\foo` → `\\?\UNC\server\share\foo`（先頭の `\\` を落として `UNC\` を挟む）
         Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(_, _)) => {
-            let body = text.replace('/', "\\");
-            let body = body.strip_prefix("\\\\").unwrap_or(&body);
-            to_wide(&format!("\\\\?\\UNC\\{body}"))
+            let body = normalized();
+            let mut out = VERBATIM.to_vec();
+            out.extend_from_slice(&UNC);
+            // `Prefix::UNC` は先頭が区切り 2 つであることを保証する。
+            out.extend_from_slice(&body[2..]);
+            terminated(out)
         }
         // 既に verbatim（`VerbatimDisk` / `VerbatimUNC` / `Verbatim`）・デバイス名などはそのまま。
-        _ => raw(path),
+        _ => terminated(units),
     }
 }
 
@@ -473,6 +497,30 @@ mod tests {
         assert_eq!(text(r"C:\foo\..\bar"), r"C:\foo\..\bar");
         // 相対パス（アーカイブ内部パス等）は起点が無いので変換できない。
         assert_eq!(text(r"docs\readme.txt"), r"docs\readme.txt");
+    }
+
+    /// 妥当な UTF-16 でないフォルダー名（未対のサロゲート）を欠落させないこと（PR#1204 レビュー指摘）。
+    ///
+    /// 組み立ての途中で `to_string_lossy()` を挟むとサロゲートが U+FFFD へ置換され、**存在しない
+    /// 別のパス**を `GetFileAttributesW` へ渡す＝健在なフォルダーが `Missing` に化ける。
+    /// `terminal_launch.rs::lone_surrogates_in_folder_names_survive` と同じ境界。
+    #[test]
+    fn verbatim_wide_keeps_lone_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        // `C:\<未対サロゲート>\sub`
+        let raw = [
+            0x0043, 0x003A, 0x005C, 0xD800, 0x005C, 0x0073, 0x0075, 0x0062,
+        ];
+        let dir = OsString::from_wide(&raw);
+        let got = verbatim_wide(std::path::Path::new(&dir));
+
+        let mut expected: Vec<u16> = r"\\?\".encode_utf16().collect();
+        expected.extend_from_slice(&raw);
+        expected.push(0);
+        assert_eq!(got, expected);
+        assert!(!got.contains(&0xFFFD), "置換文字が混ざってはいけない");
     }
 
     /// `MAX_PATH`(260) を超える実在フォルダーを「消えた」と誤判定しないこと（PR#1204 レビュー指摘）。
