@@ -437,10 +437,13 @@ mod tests {
     fn test_disk_free_total_reads_a_real_local_drive() {
         // CI（windows-latest）でも開発機でも `C:\` は必ず存在する。値そのものは環境依存なので
         // 「取れること」と自明な不変条件（総容量 > 0・空き <= 総容量）だけを見る。
-        let (free, total) = disk_free_total(std::path::Path::new("C:\\"))
-            .expect("C:\\ の容量は取得できるはず");
+        let (free, total) =
+            disk_free_total(std::path::Path::new("C:\\")).expect("C:\\ の容量は取得できるはず");
         assert!(total > 0, "総容量が 0: free={free} total={total}");
-        assert!(free <= total, "空きが総容量を超えた: free={free} total={total}");
+        assert!(
+            free <= total,
+            "空きが総容量を超えた: free={free} total={total}"
+        );
     }
 
     #[test]

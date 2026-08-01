@@ -236,10 +236,10 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         {
             self.state.selected.set(Some(i));
             self.invalidate_self();
-            // 表示中ドライブが変わったのでツールチップも張り替える（#881）。ナビゲーションの
-            // たびに走る経路なので、問い合わせはせずキャッシュだけを読む（値は hover 開始時に
-            // 取り直される）。
-            capacity::refresh_tooltip(&self.state, self.handle, false);
+            // 表示中ドライブが変わったのでツールチップも張り替え、次回 hover に備えて容量を
+            // 先読みしておく（#881）。ここは選択が**実際に変わったとき**にしか通らず、待ちも
+            // 発生しない（投げっぱなし）ので、ナビゲーションを遅らせることはない。
+            capacity::refresh_tooltip(&self.state, self.handle, true);
         }
     }
 
@@ -247,7 +247,7 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         if index < self.state.drives.borrow().len() {
             self.state.selected.set(Some(index));
             self.invalidate_self();
-            capacity::refresh_tooltip(&self.state, self.handle, false);
+            capacity::refresh_tooltip(&self.state, self.handle, true);
         }
     }
 

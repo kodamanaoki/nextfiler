@@ -36,8 +36,8 @@ pub(crate) unsafe fn handle_mouse_move(
         if !state.hovered.get() {
             state.hovered.set(true);
             invalidate(window);
-            // hover の開始点でだけ空き容量を取り直す（#881）。ツールチップは表示までに初期遅延が
-            // あるため、ここで張り替えれば最新の値が出る。常時ポーリングは不要。
+            // hover の開始点で空き容量を取り直す（#881）。待たずに投げるだけなので、島を
+            // マウスが素通りしてもカクつかない。表示にはキャッシュ（直前の問い合わせ結果）を使う。
             capacity::refresh_tooltip(state, window, true);
         }
         if !state.tracking_mouse.get() {
@@ -127,7 +127,7 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
         // 各ドライブの空き容量を併記する（#881）。問い合わせは背景スレッドへ出し、上限時間だけ
         // 待って間に合ったぶんを使う（`capacity` のモジュールコメント参照。実機のマップネット
         // ワークドライブはコールドで 5.8 秒かかり、同期で回すとここでアプリが固まる）。
-        let caps = capacity::probe(&drives, &state.capacities);
+        let caps = capacity::probe(&drives, &state.capacities, capacity::PROBE_BUDGET);
         let labels: Vec<String> = drives
             .iter()
             .map(|d| capacity::menu_item_text(d, capacity::capacity_text(&caps, d).as_deref()))
