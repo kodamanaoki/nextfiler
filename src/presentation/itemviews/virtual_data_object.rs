@@ -308,7 +308,13 @@ struct VirtualFileDataObject {
     cf_preferred: u16,
     cf_performed: u16,
     cf_marker: u16,
+    /// ドロップ先が `CFSTR_PERFORMEDDROPEFFECT` で通知した実効果。値が `DROPEFFECT_NONE`
+    /// （＝最適化 move でターゲットが元を削除済み／効果なし）でも「通知された」ことに意味があるため、
+    /// 通知の有無は [`Self::performed_notified`] で別に持つ（値だけでは初期値と区別できない）。
     performed_effect: Arc<AtomicU32>,
+    /// `SetData(CFSTR_PERFORMEDDROPEFFECT)` を受け取ったか。`false` のときだけ `DoDragDrop` の返却
+    /// 効果／`EndOperation` の `dwEffects` へフォールバックしてよい。
+    performed_notified: Arc<AtomicBool>,
     async_mode: AtomicBool,
     in_operation: AtomicBool,
     /// `StartOperation` が呼ばれた（＝ドロップ先が非同期転送を採用した）か。`run_virtual_file_drag`
@@ -341,6 +347,7 @@ impl VirtualFileDataObject {
             cf_performed: reg(w!("Performed DropEffect")),
             cf_marker: reg(VIRTUAL_SOURCE_FORMAT),
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
+            performed_notified: Arc::new(AtomicBool::new(false)),
             // 非同期転送を広告し、ドロップ先（Explorer 等）にワーカースレッドで本体を引かせて
             // `DoDragDrop` を即時復帰させる（UI スレッドを固めない, #597 主目的）。
             async_mode: AtomicBool::new(true),
@@ -422,15 +429,15 @@ fn make_descriptor(entry: &VirtualEntry) -> FILEDESCRIPTORW {
 }
 
 /// ドロップ／貼り付けの実効果を決める。`performed` は `CFSTR_PERFORMEDDROPEFFECT` でドロップ先が
-/// `SetData` 通知した実結果（権威ある経路）で、立っていればこれを最優先する。`DROPEFFECT_NONE`
-/// （＝通知なし、または最適化 move で「元は消し済み」）のときだけ `reported`（`DoDragDrop` の返却
-/// 効果／`EndOperation` の `dwEffects`）へフォールバックする。
-fn effective_effect(performed: u32, reported: u32) -> u32 {
-    if performed != DROPEFFECT_NONE.0 {
-        performed
-    } else {
-        reported
-    }
+/// `SetData` 通知した実結果（権威ある経路）で、**通知されていれば値が `DROPEFFECT_NONE` でも**
+/// それを採る。`reported`（`DoDragDrop` の返却効果／`EndOperation` の `dwEffects`）へ落とすのは
+/// 通知が一切無かったとき（`None`）だけ。
+///
+/// 通知された `NONE` は「最適化 move でターゲットが元を削除済み」または「効果なし」を意味するため、
+/// ここで `reported` の `MOVE` へフォールバックすると元をもう一度消してデータ損失になる。ローカル
+/// パスのドラッグ（[`super::drag_source::should_delete_source`]）と同じ扱い。
+fn effective_effect(performed: Option<u32>, reported: u32) -> u32 {
+    performed.unwrap_or(reported)
 }
 
 /// `TYMED_HGLOBAL` の `FORMATETC`（`DVASPECT_CONTENT` / 全体）を作る。
@@ -567,6 +574,8 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                 let p = unsafe { GlobalLock(medium.u.hGlobal) } as *const u32;
                 if !p.is_null() {
                     self.performed_effect.store(unsafe { *p }, Ordering::SeqCst);
+                    // 値を先に置いてから通知済みを立てる（読み手が true を見たら値は確定している）。
+                    self.performed_notified.store(true, Ordering::SeqCst);
                     unsafe {
                         let _ = GlobalUnlock(medium.u.hGlobal);
                     }
@@ -654,9 +663,10 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
     ) -> WinResult<()> {
         self.in_operation.store(false, Ordering::SeqCst);
         // 転送完了後（本体読み取りが終わってから）に外部 move の元削除を投函する。実効果は
-        // performed（権威ある通知）を最優先し、無ければ EndOperation の dwEffects を使う。
+        // performed（権威ある通知）を最優先し、通知が無いときだけ EndOperation の dwEffects を使う。
         if hresult.is_ok() {
-            let performed = self.performed_effect.load(Ordering::SeqCst);
+            let performed = self.performed_notified.load(Ordering::SeqCst);
+            let performed = performed.then(|| self.performed_effect.load(Ordering::SeqCst));
             self.post_move_delete_if_needed(effective_effect(performed, dweffects));
         }
         Ok(())
@@ -692,6 +702,7 @@ pub fn run_virtual_file_drag(
     // 効果は `dwOKEffects` で伝わるため `CFSTR_PREFERREDDROPEFFECT` は供給しない（None）。
     let obj = VirtualFileDataObject::new(fs, entries, move_sources, main_hwnd, allow_move, None);
     let performed = obj.performed_effect.clone();
+    let performed_notified = obj.performed_notified.clone();
     let async_started = obj.async_started.clone();
     let data: IDataObject = obj.into();
     let source = crate::presentation::itemviews::drag_source::make_drop_source(right);
@@ -710,8 +721,11 @@ pub fn run_virtual_file_drag(
     }
 
     // 同期フォールバック: DoDragDrop 復帰時点で転送は完了済み。performed（権威ある通知）を最優先し、
-    // 無ければ DoDragDrop の返却効果にフォールバックして move 判定する。
-    let effective = effective_effect(performed.load(Ordering::SeqCst), effect.0);
+    // 通知が無いときだけ DoDragDrop の返却効果にフォールバックして move 判定する。
+    let performed = performed_notified
+        .load(Ordering::SeqCst)
+        .then(|| performed.load(Ordering::SeqCst));
+    let effective = effective_effect(performed, effect.0);
     allow_move && effective == DROPEFFECT_MOVE.0
 }
 
@@ -752,6 +766,7 @@ mod tests {
         CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
         RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
     };
+    use windows::core::Interface;
 
     fn file_entry(name: &str, size: u64) -> VirtualEntry {
         VirtualEntry {
@@ -949,26 +964,30 @@ mod tests {
     fn performed_effect_wins_over_reported() {
         // ドロップ先が `SetData` で通知した実結果が権威。
         assert_eq!(
-            effective_effect(DROPEFFECT_COPY.0, DROPEFFECT_MOVE.0),
+            effective_effect(Some(DROPEFFECT_COPY.0), DROPEFFECT_MOVE.0),
             DROPEFFECT_COPY.0
         );
         assert_eq!(
-            effective_effect(DROPEFFECT_MOVE.0, DROPEFFECT_COPY.0),
+            effective_effect(Some(DROPEFFECT_MOVE.0), DROPEFFECT_COPY.0),
             DROPEFFECT_MOVE.0
         );
     }
 
     #[test]
-    fn reported_effect_is_used_without_performed() {
-        // 通知が無い（`DROPEFFECT_NONE`）ときだけ返却効果へフォールバックする。
+    fn notified_none_does_not_fall_back_to_reported() {
+        // 通知された `NONE`（最適化 move でターゲットが元を削除済み／効果なし）を「通知なし」と
+        // 取り違えて `reported` の MOVE へ落とすと、元をもう一度消してデータ損失になる。
         assert_eq!(
-            effective_effect(DROPEFFECT_NONE.0, DROPEFFECT_MOVE.0),
-            DROPEFFECT_MOVE.0
-        );
-        assert_eq!(
-            effective_effect(DROPEFFECT_NONE.0, DROPEFFECT_NONE.0),
+            effective_effect(Some(DROPEFFECT_NONE.0), DROPEFFECT_MOVE.0),
             DROPEFFECT_NONE.0
         );
+    }
+
+    #[test]
+    fn reported_effect_is_used_without_performed() {
+        // 通知が一切無い（`None`）ときだけ返却効果へフォールバックする。
+        assert_eq!(effective_effect(None, DROPEFFECT_MOVE.0), DROPEFFECT_MOVE.0);
+        assert_eq!(effective_effect(None, DROPEFFECT_NONE.0), DROPEFFECT_NONE.0);
     }
 
     // ===================== ReadStream（遅延レンダリングの本体供給） =====================
@@ -1349,14 +1368,32 @@ mod tests {
         }
     }
 
+    /// `CFSTR_PERFORMEDDROPEFFECT` のクリップボード形式 ID。
+    fn performed_cf() -> u16 {
+        unsafe { RegisterClipboardFormatW(w!("Performed DropEffect")) as u16 }
+    }
+
     #[test]
     fn set_data_records_performed_drop_effect() {
         let obj = move_object(HWND::default(), true);
         let performed = obj.performed_effect.clone();
+        let notified = obj.performed_notified.clone();
         let data: IDataObject = obj.into();
-        let cf = unsafe { RegisterClipboardFormatW(w!("Performed DropEffect")) } as u16;
-        set_dword_format(&data, cf, DROPEFFECT_MOVE.0);
+        set_dword_format(&data, performed_cf(), DROPEFFECT_MOVE.0);
         assert_eq!(performed.load(Ordering::SeqCst), DROPEFFECT_MOVE.0);
+        assert!(notified.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn set_data_none_is_recorded_as_a_notification() {
+        // 値が `NONE` でも「通知された」ことは記録する。値だけでは初期値と区別できない。
+        let obj = move_object(HWND::default(), true);
+        let performed = obj.performed_effect.clone();
+        let notified = obj.performed_notified.clone();
+        let data: IDataObject = obj.into();
+        set_dword_format(&data, performed_cf(), DROPEFFECT_NONE.0);
+        assert_eq!(performed.load(Ordering::SeqCst), DROPEFFECT_NONE.0);
+        assert!(notified.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1364,10 +1401,12 @@ mod tests {
         // ドラッグ画像等のヘルパー書き込みは受理して捨てる（拒否するとヘルパーが失敗扱いにする）。
         let obj = move_object(HWND::default(), true);
         let performed = obj.performed_effect.clone();
+        let notified = obj.performed_notified.clone();
         let data: IDataObject = obj.into();
         let cf = unsafe { RegisterClipboardFormatW(w!("DragImageBits")) } as u16;
         set_dword_format(&data, cf, DROPEFFECT_MOVE.0);
         assert_eq!(performed.load(Ordering::SeqCst), DROPEFFECT_NONE.0);
+        assert!(!notified.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1523,23 +1562,51 @@ mod tests {
         assert!(window.drain_move_deletes().is_empty());
     }
 
+    /// `EndOperation(dwEffects)` を通し、ドロップ先の `SetData(CFSTR_PERFORMEDDROPEFFECT)` の有無を
+    /// `performed` で切り替える。戻り値は投函された元削除要求の件数。
+    fn end_operation_delete_count(performed: Option<u32>, reported: u32) -> usize {
+        let window = MessageWindow::new();
+        let data: IDataObject = move_object(window.0, true).into();
+        if let Some(effect) = performed {
+            set_dword_format(&data, performed_cf(), effect);
+        }
+        let async_obj = data
+            .cast::<IDataObjectAsyncCapability>()
+            .expect("async capability");
+        unsafe { async_obj.EndOperation(S_OK, None::<&IBindCtx>, reported) }.expect("end");
+        window.drain_move_deletes().len()
+    }
+
+    #[test]
+    fn end_operation_falls_back_to_reported_without_notification() {
+        // ドロップ先が `CFSTR_PERFORMEDDROPEFFECT` を返さない場合だけ `dwEffects` を使う。
+        assert_eq!(end_operation_delete_count(None, DROPEFFECT_MOVE.0), 1);
+        assert_eq!(end_operation_delete_count(None, DROPEFFECT_COPY.0), 0);
+    }
+
     #[test]
     fn end_operation_prefers_performed_effect_over_reported() {
-        // performed が無ければ `dwEffects` の MOVE で削除要求が出る。
-        let window = MessageWindow::new();
-        let async_obj: IDataObjectAsyncCapability = move_object(window.0, true).into();
-        unsafe { async_obj.EndOperation(S_OK, None::<&IBindCtx>, DROPEFFECT_MOVE.0) }.expect("end");
-        assert_eq!(window.drain_move_deletes().len(), 1);
-
         // performed = COPY を通知されたら、`dwEffects` が MOVE でも消さない。
-        let window2 = MessageWindow::new();
-        let obj2 = move_object(window2.0, true);
-        obj2.performed_effect
-            .store(DROPEFFECT_COPY.0, Ordering::SeqCst);
-        let async_obj2: IDataObjectAsyncCapability = obj2.into();
-        unsafe { async_obj2.EndOperation(S_OK, None::<&IBindCtx>, DROPEFFECT_MOVE.0) }
-            .expect("end");
-        assert!(window2.drain_move_deletes().is_empty());
+        assert_eq!(
+            end_operation_delete_count(Some(DROPEFFECT_COPY.0), DROPEFFECT_MOVE.0),
+            0
+        );
+        // 逆に performed = MOVE なら `dwEffects` が COPY でも消す。
+        assert_eq!(
+            end_operation_delete_count(Some(DROPEFFECT_MOVE.0), DROPEFFECT_COPY.0),
+            1
+        );
+    }
+
+    #[test]
+    fn notified_none_does_not_delete_even_when_reported_move() {
+        // 最適化 move（ターゲットが元を削除済み）／効果なしの通知。`dwEffects` の MOVE へ落ちて
+        // 元削除を投函すると二重削除＝データ損失になる。`performed_notified` を持たず値だけを
+        // 見ていると、初期値の `NONE` と区別できずここが素通りする。
+        assert_eq!(
+            end_operation_delete_count(Some(DROPEFFECT_NONE.0), DROPEFFECT_MOVE.0),
+            0
+        );
     }
 
     #[test]
