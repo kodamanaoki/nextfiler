@@ -454,13 +454,13 @@ impl KeyboardHandler {
     /// 壊さないよう `://` 以降のボディからのみ末尾 `/` を削る。空ボディ（`box://`）は
     /// そのまま維持し、ルート解決を `from_string` に委ねる（#773）。ボディ側の除去は
     /// [`trim_url_body_trailing_slashes`] に委ね、`archive://` の階層境界 `!/` を
-    /// 壊さないようにする（#1203）。
+    /// 壊さないようにする（#1203）。境界の扱いはスキームごとに違うため、スキーム部も渡す。
     /// それ以外（ローカル / ドライブレター / UNC）は従来どおり末尾スラッシュを全除去し、
     /// 単独ドライブレター（`C` / `C:`）を `C:\` へ補完する。
     fn normalize_address_input(raw: &str) -> String {
         if let Some(body_start) = Self::scheme_prefix_end(raw) {
             let (prefix, body) = raw.split_at(body_start);
-            return format!("{}{}", prefix, trim_url_body_trailing_slashes(body));
+            return format!("{}{}", prefix, trim_url_body_trailing_slashes(prefix, body));
         }
         Self::normalize_drive_letter_input(raw.trim_end_matches('/'))
     }
@@ -1025,6 +1025,16 @@ mod tests {
         assert_eq!(
             KeyboardHandler::normalize_address_input("archive:///C:/work/src.zip!/docs/"),
             "archive:///C:/work/src.zip!/docs"
+        );
+        // 境界の保持は `archive://` 限定。他スキームの `!` はただの名前の一部なので、
+        // 末尾スラッシュは従来どおり全除去する（PR#1208 レビュー指摘 P2）。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("sftp://user@host/dir!/"),
+            "sftp://user@host/dir!"
+        );
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("davs://user@host/dir!//"),
+            "davs://user@host/dir!"
         );
 
         // 正規 URL（`to_input_default()` が書き出す形）を貼り付けて Enter を押したとき、
