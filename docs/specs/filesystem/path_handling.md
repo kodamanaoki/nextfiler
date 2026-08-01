@@ -50,6 +50,7 @@ internal_path: images\pic.jpg
 
 - `to_canonical_url()` は `archive:///C:/data.zip!/images/pic.jpg`、`address_bar_path()` は `C:\data.zip\images\pic.jpg` を返す。
 - アーカイブルート（`internal_path` が空）の親は、アーカイブファイルのあるフォルダ（`Physical`）になる。
+- 生成は、一覧から侵入する経路が `VirtualPath::enter_archive()`、argv / IPC のような外部入口が `from_physical_resolving_archives()`（§3.3）。どちらも同じ形を作る。
 
 ### 2.3 Shell（シェルネームスペース）
 
@@ -202,7 +203,23 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 | ---------- | ---- |
 | `VirtualPath::from_physical(path)` | `PathBuf` から生成 |
 | `VirtualPath::from_archive(archive, internal)` | 圧縮ファイル内パスを生成 |
+| `VirtualPath::from_physical_resolving_archives(path, is_archive_file)` | 物理パスに含まれるアーカイブ成分を解決して生成（§3.3） |
 | `VirtualPath::from_shell(parsing_name)` | シェルパスを生成 |
+
+### 3.3 物理パスからのアーカイブ成分の解決 — `from_physical_resolving_archives()` (Issue #1199)
+
+`C:\work\src.zip\Report.txt` のように**アーカイブファイルの先にコンポーネントが続く**物理パスを `Archive` へ組み立てる。
+
+```text
+C:\work\src.zip\Report.txt            →  Archive { Physical(C:\work\src.zip), "Report.txt" }
+C:\work\outer.zip\dir\inner.zip\foo   →  Archive { Archive { Physical(C:\work\outer.zip), "dir\inner.zip" }, "foo" }
+C:\work\src.zip                       →  Physical(C:\work\src.zip)（分割しない）
+```
+
+一覧から Enter で入る経路は `VirtualPath::enter_archive()` を通るので `Archive` になるが、**外から来たパスはこの関数を通さないと `Physical` のまま `LocalFileSystem` へ落ちる**（アーカイブファイルをディレクトリとして列挙し `ERROR_DIRECTORY_INVALID` で失敗する）。現在の入口は argv / シングルインスタンス IPC（`single_instance` の `virtual_path_from_arg()`）。ネスト（§2.2、#526 / #1094）も同じ規則で多段に組み立て、`archive://` の解析結果と一致する形になる。
+
+- **末尾コンポーネントがアーカイブの場合は分割しない。** 「アーカイブファイルという 1 項目」を指しているので、`ShowItems` が親フォルダーを開いてそれを選択する従来の扱いが正しい。
+- `is_archive_file` は「その物理パスが実在するアーカイブファイルか」の判定を呼び出し側から注入する（本番は `Path::is_file`）。**拡張子だけで判定してはいけない** — `foo.zip` という名前のディレクトリは作れるので、今まで開けていた場所をアーカイブと誤認して開けなくしてしまう。実在を確かめられるのは最外の物理アーカイブだけで、その内側のネストは実体が無いため拡張子（`is_archive_extension()`）で判断するほかない（一覧側の `FileType::Archive` 判定も同じ基準）。
 
 ---
 
