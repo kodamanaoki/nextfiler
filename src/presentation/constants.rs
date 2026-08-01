@@ -42,7 +42,6 @@ pub mod layout {
 
     // Tab Close Button
     pub const TAB_CLOSE_BUTTON_SIZE: i32 = 16;
-    pub const TAB_CLOSE_BUTTON_MARGIN: i32 = 2;
 
     // Tab Corner
     pub const TAB_CORNER_RADIUS: i32 = 4;
