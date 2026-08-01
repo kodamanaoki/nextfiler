@@ -116,12 +116,14 @@ impl WindowState {
             Arc::new(crate::infrastructure::webdav_filesystem::WebDavConnections::new());
 
         // ... (existing pane initialization logic)
+        // 復元パスの足切りは `Path::exists()` を使わない (#1198)。前回終了時がネットワーク
+        // ドライブだと `CreateFileW` が数十秒返らず、ウィンドウが出るまで固まる（実測 20 秒超）。
         let start_path = config
             .window
             .left_pane_path
             .clone()
             .map(std::path::PathBuf::from)
-            .filter(|p| p.exists())
+            .filter(|p| crate::presentation::utils::path_probably_exists(p))
             .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
 
         let pane = if let Some(tabs) = &config.window.left_tabs
@@ -168,12 +170,13 @@ impl WindowState {
         let mut pane_manager = PaneManager::new(pane);
 
         if config.window.is_dual_pane {
+            // 左ペインと同じ理由で `Path::exists()` は使わない (#1198)。
             let start_path2 = config
                 .window
                 .right_pane_path
                 .clone()
                 .map(std::path::PathBuf::from)
-                .filter(|p| p.exists())
+                .filter(|p| crate::presentation::utils::path_probably_exists(p))
                 .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
 
             let pane2 = if let Some(tabs) = &config.window.right_tabs
@@ -251,6 +254,7 @@ impl WindowState {
             // correctly removes it or replaces it with a valid field.
             search_state,
             disk_space: Default::default(),
+            folder_existence: Default::default(),
             main_window: None,
             processing_tasks_count: 0,
             progress_dialog: None,

@@ -146,6 +146,12 @@ pub struct UIState {
     /// [`disk_space`]: super::disk_space
     pub disk_space: super::disk_space::DiskSpaceState,
 
+    /// 表示中フォルダーの存在確認（#552）の進行状態（#1198）。判定は 1 秒周期のタイマーから
+    /// **背景スレッドで**走らせ、結果を遅れて受け取る。詳細は [`folder_existence`]。
+    ///
+    /// [`folder_existence`]: super::folder_existence
+    pub folder_existence: super::folder_existence::FolderExistenceState,
+
     /// メインウィンドウのハンドル（`WM_CREATE` で確定）。背景スレッドから `AppMessage` を
     /// 投函する宛先。ウィンドウ生成前に作られる `WindowState` では `None`。
     pub main_window: Option<windows::Win32::Foundation::HWND>,

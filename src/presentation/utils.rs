@@ -254,6 +254,96 @@ pub fn spawn_disk_free_total(
         .is_ok()
 }
 
+/// パスが在るかの 3 値（#1198）。「無い」と「分からない」を分けるための型。
+///
+/// 存在確認の用途は**外部削除の検知**（#552）で、`Missing` はそのまま「表示中フォルダーを畳んで
+/// 祖先へ飛ぶ」という後戻りできない動作に繋がる。ネットワークが一瞬途切れただけで飛ばされては
+/// たまらないので、`Missing` は**確かに無いと分かったときだけ**にする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathPresence {
+    /// 在る（アクセス拒否など「開けないが在る」も含む）。
+    Present,
+    /// 確かに無い（`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME`）。
+    Missing,
+    /// 判定できない（ネットワーク断・共有消失・タイムアウト等）。**在る側として扱う。**
+    Unknown,
+}
+
+impl PathPresence {
+    /// 「確かに無い」か。フォールバックを起こしてよいのはこれが真のときだけ。
+    pub fn is_missing(self) -> bool {
+        self == PathPresence::Missing
+    }
+}
+
+/// `GetFileAttributesW` の失敗コードを [`PathPresence`] へ振り分ける（#1198）。
+///
+/// Win32 API を呼ばない純粋関数にして、分類の誤りを単体テストで捕まえられるようにしている。
+/// ここが甘いと「ネットワークが一瞬切れただけで表示中フォルダーから飛ばされる」か、逆に
+/// 「本当に消えたのに残骸を表示し続ける」のどちらかになる。
+fn presence_from_error(code: u32) -> PathPresence {
+    use windows::Win32::Foundation::{
+        ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME,
+        ERROR_PATH_NOT_FOUND,
+    };
+    // 「その名前のものは無い」と言い切れるコードだけを Missing にする。ERROR_INVALID_DRIVE は
+    // ドライブ自体の割り当てが無い（マップ解除済み）＝表示し続けても意味が無いので Missing 側。
+    // ERROR_BAD_NETPATH（サーバーに届かない）は明示的に Unknown へ寄せる — 相手が落ちている
+    // だけで共有は消えていない場合があり、飛ばしてしまうと復帰時に戻れない。
+    if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0
+        || code == ERROR_INVALID_NAME.0
+        || code == ERROR_INVALID_DRIVE.0
+    {
+        PathPresence::Missing
+    } else if code == ERROR_BAD_NETPATH.0 {
+        PathPresence::Unknown
+    } else {
+        // アクセス拒否・共有違反などは「開けないが在る」。それ以外の未知コードも安全側（Unknown）。
+        PathPresence::Unknown
+    }
+}
+
+/// パスが在るかを **`GetFileAttributesW`** で確かめる（#1198）。
+///
+/// # `Path::exists()` を使わないこと（実測）
+///
+/// `Path::exists()` は `std::fs::metadata` ＝ **`CreateFileW` でハンドルを開く**ため、SMB では
+/// 実 I/O になる。実機のマップネットワークドライブ（`\\NAS\Share` を `L:` へ割り当て）に対し
+/// 1 秒間隔で 25 回叩いた計測では、通常 2〜3ms のところ **13.5s / 20.4s / 27.3s / 47.6s** と
+/// 周期的にブロックした。同じ判定を `GetFileAttributesW`（ハンドルを開かない属性問い合わせ）で
+/// 行うと**全サンプルが 1ms 未満**だった。表示中フォルダーの存在確認 (#552) は 1 秒周期の
+/// `WM_TIMER` から UI スレッドで走るため、前者だとアプリがそのまま数十秒固まる（#1198）。
+///
+/// 未準備メディアや切断済みマップドライブを含み得るので
+/// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
+/// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
+/// エラーモードは**スレッドごと**の設定なので、呼ぶスレッドの中で包む必要がある。
+pub fn path_presence(path: &std::path::Path) -> PathPresence {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            return PathPresence::Present;
+        }
+        presence_from_error(unsafe { windows::Win32::Foundation::GetLastError() }.0)
+    })
+}
+
+/// [`path_presence`] が `Present` を返すか。`Unknown`（判定不能）も在る側として扱う。
+///
+/// 「消えていたら畳む」以外の用途——起動時の復元パスの足切りなど——はこちらを使う。
+pub fn path_probably_exists(path: &std::path::Path) -> bool {
+    !path_presence(path).is_missing()
+}
+
 /// `(空き, 総容量)` を「空き 120.5 GB / 全体 465.8 GB」へ整形する（#680 / #881）。
 ///
 /// ステータスバーのディスクセグメントとドライブバー（ドロップダウン項目・ツールチップ）で
@@ -271,6 +361,53 @@ mod tests {
     use super::*;
     use crate::domain::virtual_path::SearchQuery;
     use std::path::PathBuf;
+
+    #[test]
+    fn presence_from_error_reports_missing_only_when_certain() {
+        use windows::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
+        };
+        // 「その名前のものは無い」と言い切れるコードだけが Missing＝祖先へ畳んでよい。
+        for code in [
+            ERROR_FILE_NOT_FOUND.0,
+            ERROR_PATH_NOT_FOUND.0,
+            ERROR_INVALID_NAME.0,
+            ERROR_INVALID_DRIVE.0,
+        ] {
+            assert_eq!(presence_from_error(code), PathPresence::Missing, "{code}");
+        }
+    }
+
+    #[test]
+    fn presence_from_error_keeps_transient_network_failures_unknown() {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_BAD_NETPATH, ERROR_NETNAME_DELETED, ERROR_SEM_TIMEOUT,
+        };
+        // ネットワークが一瞬途切れた・相手が落ちている・権限が無いだけで表示中フォルダーから
+        // 飛ばされてはいけない。実機のマップネットワークドライブでは `Path::exists()` が
+        // 39.7 秒待った末に「無い」と答える瞬間が実在した（#1198）。
+        for code in [
+            ERROR_BAD_NETPATH.0,
+            ERROR_NETNAME_DELETED.0,
+            ERROR_SEM_TIMEOUT.0,
+            ERROR_ACCESS_DENIED.0,
+        ] {
+            assert_eq!(presence_from_error(code), PathPresence::Unknown, "{code}");
+            assert!(!presence_from_error(code).is_missing());
+        }
+    }
+
+    #[test]
+    fn path_presence_reports_real_paths() {
+        // 実在するローカルディレクトリは Present、明らかに無い名前は Missing。
+        let tmp = std::env::temp_dir();
+        assert_eq!(path_presence(&tmp), PathPresence::Present);
+        assert!(path_probably_exists(&tmp));
+
+        let missing = tmp.join("nextfiler-1198-does-not-exist");
+        assert_eq!(path_presence(&missing), PathPresence::Missing);
+        assert!(!path_probably_exists(&missing));
+    }
 
     #[test]
     fn test_supports_apply_view_props_allows_real_directories() {

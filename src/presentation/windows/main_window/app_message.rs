@@ -65,6 +65,19 @@ pub enum AppMessage {
         value: Option<(u64, u64)>,
     },
 
+    /// 表示中フォルダーの存在確認（#552）の完了（#1198）。1 秒周期のタイマーから背景スレッドで
+    /// 走らせ、結果をここで受け取る。`path` は確認したパスで、受信時にそのペインがまだ同じ場所を
+    /// 表示しているときだけ採用する（確認中に移動していれば捨てる）。
+    ///
+    /// `fallback` が `Some` なのは「確かに消えていて、遡れる祖先が見つかった」ときだけで、その
+    /// 場合のみ祖先へフォールバックする。健在・判定不能（ネットワーク断など）・祖先も全滅、は
+    /// いずれも `None`＝何もしない。
+    FolderExistenceProbed {
+        pane_index: usize,
+        path: std::path::PathBuf,
+        fallback: Option<std::path::PathBuf>,
+    },
+
     // --- ローカルフォルダー監視（infra → UI, PostMessageW）---
     FsChanged {
         pane_index: usize,
