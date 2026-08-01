@@ -26,6 +26,18 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_HELP_SHORTCUTS {
+            // キーボードショートカット一覧（#906、`F1` / ヘルプメニュー / コマンドパレット）。
+            // 中身は束縛テーブルとコマンドレジストリから毎回組み立てるので、開くたびに
+            // 現在の割当（`config.toml` の `[keybindings]` 込み）が出る。
+            use crate::presentation::dialogs::shortcut_help_dialog::ShortcutHelpDialog;
+            let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
+            if let Err(e) = ShortcutHelpDialog::new(window).show(ui_font) {
+                log::error!("ショートカット一覧ダイアログの表示に失敗: {e}");
+            }
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_VIEW_REFRESH {
             let _ = NavigationController::refresh_active_pane(state, None);
             return Some(LRESULT(0));

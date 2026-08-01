@@ -656,6 +656,172 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_target,
     },
+    // ===== キーボード専用（ショートカット一覧の表示名, #906）=====
+    //
+    // 束縛テーブル（[`keyboard::binding`](crate::presentation::keyboard::binding)）には載って
+    // いるのに、ここへ未登録だったコマンド群。キーは効くのに**レジストリから表示名を引けない**
+    // 状態だったため、ショートカット一覧（#906）が名前を出せない穴になっていた。#876 の
+    // 「表示名の単一ソース」をここで満たす。
+    //
+    // - `in_palette: false`: パレット掲載の可否は UX の判断で、一覧の生成には要らない。
+    //   新たに候補へ現れると既存の絞り込み結果が変わるため、本 Issue では現状を変えない。
+    // - `enabled: always`: メニューバー・パレットのどちらにも出さないので述語は参照されない。
+    //   文脈依存にすると [`apply_menu_enable`] が（`hmenu` に無い id への no-op とはいえ）
+    //   毎回走査対象に数えるだけになる。
+    // - `accel_key: None`: `accel-*` は**手書きのキー表記**で、掲載先（メニュー・ツールチップ）が
+    //   ある項目だけが持つ。ショートカット一覧はキー表記を束縛テーブルから機械的に導くため
+    //   これを読まない。ここへ足すと「実装と乖離しない」という本 Issue の目的に逆行する。
+    Command {
+        id: menu::IDM_EDIT_RENAME_INLINE,
+        name_key: "cmd-edit-rename-inline",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_SELECT_TOGGLE,
+        name_key: "cmd-select-toggle",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_SELECT_ALL_TOGGLE,
+        name_key: "cmd-select-all-toggle",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NAV_GOTO,
+        name_key: "cmd-nav-goto",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_NAV_ROOT,
+        name_key: "cmd-nav-root",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_OMNIBAR_EDIT,
+        name_key: "cmd-omnibar-edit",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_VIEW_SINGLE_PANE,
+        name_key: "cmd-view-single-pane",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_VIEW_DUAL_PANE,
+        name_key: "cmd-view-dual-pane",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_TAB_NEW,
+        name_key: "cmd-tab-new",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_TAB_CLOSE,
+        name_key: "cmd-tab-close",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_TAB_PREV,
+        name_key: "cmd-tab-prev",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_TAB_NEXT,
+        name_key: "cmd-tab-next",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    // ツリーフォーカス版（リストの `I` / `A` / `T` とは別コマンド）。
+    Command {
+        id: menu::IDM_TREE_INFO,
+        name_key: "cmd-tree-info",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_TREE_ATTRIBUTES,
+        name_key: "cmd-tree-attributes",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
+    Command {
+        id: menu::IDM_TREE_TIMESTAMP,
+        name_key: "cmd-tree-timestamp",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: false,
+        enabled: always,
+    },
     // ===== 表示 =====
     Command {
         id: menu::IDM_VIEW_REFRESH,
@@ -761,6 +927,17 @@ pub const COMMANDS: &[Command] = &[
         accel_key: None,
         aliases: &[],
         in_palette: false,
+        enabled: always,
+    },
+    // キーボードショートカット一覧（#906）。既定キーは `F1`（束縛テーブル側で定義）。
+    Command {
+        id: menu::IDM_HELP_SHORTCUTS,
+        name_key: "cmd-shortcuts-help",
+        menu_key: Some("menu-help-shortcuts"),
+        glyph: None,
+        accel_key: Some("accel-help-shortcuts"),
+        aliases: &["shortcuts", "keys", "keyboard", "cheatsheet", "help"],
+        in_palette: true,
         enabled: always,
     },
     // ===== ネットワーク / クラウド（先頭エイリアス＝表示名に含まれない情報的な代表語）=====

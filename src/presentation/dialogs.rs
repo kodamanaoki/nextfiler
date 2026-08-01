@@ -19,6 +19,7 @@ pub mod service;
 pub mod settings_dialog;
 pub mod sftp_connect_dialog;
 pub mod sharepoint_site_dialog;
+pub mod shortcut_help_dialog;
 pub mod smb_connect_dialog;
 pub mod smb_connections_dialog;
 pub mod sync_preview_dialog;

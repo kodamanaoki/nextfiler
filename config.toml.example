@@ -151,6 +151,7 @@ mode = "system"
 #     view_single_pane view_dual_pane view_tree omnibar_edit refresh quick_look
 #     nav_goto registered_folders_dialog nav_root nav_back nav_forward
 #     tab_new tab_close tab_prev tab_next
+#     shortcuts_help
 #   リストフォーカス専用:
 #     select_toggle select_all_toggle mark_pattern mark_pattern_toggle mark_invert
 #     compare_mark

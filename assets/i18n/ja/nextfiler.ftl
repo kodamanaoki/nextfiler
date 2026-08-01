@@ -79,6 +79,7 @@ menu-open-terminal = ターミナルをここで開く(&T)
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
 menu-help = ヘルプ(&H)
+menu-help-shortcuts = キーボードショートカット一覧(&K)
 menu-help-about = バージョン情報(&A)
 
 status-processing = 処理中... ({$count})
@@ -194,6 +195,25 @@ cmd-find-empty-folders = 空フォルダーを検索
 cmd-open-terminal = ターミナルをここで開く
 cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
 cmd-pane-sync-from-other = このペインを逆ペインに合わせる
+cmd-shortcuts-help = キーボードショートカット一覧
+
+# キーボードでのみ実行するコマンドの表示名（#906）。メニューバー・コマンドパレットには
+# 出さないが、ショートカット一覧が「どのキーが何をするか」を示すために必要。
+cmd-edit-rename-inline = 名前の変更（その場編集）
+cmd-select-toggle = 選択の切替（次の項目へ）
+cmd-select-all-toggle = すべてマーク／すべて解除
+cmd-nav-goto = 指定場所へ移動
+cmd-nav-root = ドライブのルートへ移動
+cmd-omnibar-edit = アドレスバーにフォーカス
+cmd-view-single-pane = シングルペイン表示
+cmd-view-dual-pane = デュアルペイン表示
+cmd-tab-new = 新しいタブ
+cmd-tab-close = タブを閉じる
+cmd-tab-prev = 前のタブ
+cmd-tab-next = 次のタブ
+cmd-tree-info = フォルダー情報
+cmd-tree-attributes = フォルダーの属性変更
+cmd-tree-timestamp = フォルダーのタイムスタンプ変更
 
 # コマンドバー（#677）
 cmd-overflow = その他のコマンド
@@ -219,6 +239,39 @@ accel-copy-path = V
 accel-copy-name = Shift+V
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
+accel-help-shortcuts = F1
+
+# ショートカット一覧ダイアログ（#906）。
+# 一覧の中身は束縛テーブルとコマンドレジストリから組み立てるので、ここにあるのは
+# 「器」の文言（見出し・列名・フォーカス注記）と、束縛テーブルに載らない特殊キーの説明だけ。
+shortcut-help-title = キーボードショートカット
+shortcut-help-column-keys = キー
+shortcut-help-column-action = 動作
+shortcut-help-hint = 割り当ては config.toml の [keybindings] で変更できます。
+shortcut-category-navigation = ナビゲーション
+shortcut-category-file-ops = ファイル操作
+shortcut-category-selection = 選択・マーク
+shortcut-category-view = 表示
+shortcut-category-tab = タブ
+shortcut-category-misc = その他
+shortcut-scope-list = 一覧にフォーカス時
+shortcut-scope-tree = ツリーにフォーカス時
+shortcut-scope-address-bar = アドレスバー入力中
+shortcut-special-open = 開く（フォルダーは移動、ファイルは実行）
+shortcut-special-parent = 親フォルダーへ移動
+shortcut-special-cycle-focus = フォーカスを循環切り替え
+shortcut-special-tree-move = 上下のノードへ移動
+shortcut-special-tree-expand = フォルダーを展開／子フォルダーへ移動
+shortcut-special-tree-collapse = フォルダーを折りたたみ／親フォルダーへ移動
+shortcut-special-preview = プレビューペインの表示切替
+shortcut-special-filter = 即時フィルタ（現在の一覧を絞り込む）
+shortcut-special-search = 検索モード（search:// の結果一覧へ）
+shortcut-special-palette = コマンドパレット
+shortcut-special-incremental-search = インクリメンタルサーチ（同じ文字で次のマッチへ）
+shortcut-special-incremental-search-back = 逆方向インクリメンタルサーチ
+shortcut-special-cloud-manage = クラウド接続の管理
+shortcut-special-exit-confirm = 終了確認ダイアログを表示
+shortcut-special-word-delete = 直前のパスセグメントを削除
 
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: 接続済み

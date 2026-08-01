@@ -3,6 +3,7 @@
 //! このモジュールはキーボードイベントの処理を担当します。
 
 pub mod binding;
+pub mod cheat_sheet;
 pub mod constants;
 pub mod handler;
 pub mod handlers;
