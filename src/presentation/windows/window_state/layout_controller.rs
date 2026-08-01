@@ -436,7 +436,18 @@ impl LayoutController {
 }
 
 /// ローカル (Physical) パスのみを残すフィルタ。
-/// SharePoint / Shell / SMB(UNC) パスは除外される。
+///
+/// 除外されるのは「`Physical` に解決されないもの」と「UNC（SMB）」:
+/// クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）・接続型
+/// （SFTP / FTP / WebDAV）・`search://`・`shell://`（シェル名前空間）・`archive://`、および
+/// `\\server\share` 形式。ログインや接続を伴わずに次回起動でそのまま開ける場所だけを残す、
+/// というのが基準。
+///
+/// セクション見出しやクラウドのルートを表す疑似パス（`drives://` / `cloud://` / `pinned://` /
+/// `wsl://` / `onedrive-root://` / `sharepoint-root://`）は `VirtualPath::Physical` に載る
+/// 合成ビューなので**残る**。これらは `to_canonical_url()` が `scheme://` 形をそのまま通し、
+/// `from_string()` で往復できるため、復元側は疑似 FS の一覧をそのまま再表示できる。
+///
 /// Archive パスは get_tab_paths() 側で親ディレクトリに変換済みのため、ここでは Physical として扱われる。
 fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
     tab_paths
@@ -465,4 +476,302 @@ fn compute_new_active_index(
         .iter()
         .position(|p| p == active_path)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::navigator::{SchemeKind, scheme_descriptors};
+    use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+    use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+    use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
+    use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+    use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH;
+    use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
+
+    fn strings(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 単一パスが保存対象として残るか。
+    fn is_kept(path: &str) -> bool {
+        !filter_local_tabs(&strings(&[path])).is_empty()
+    }
+
+    // ─── filter_local_tabs ────────────────────────────────────────────────
+
+    /// 保存対象として残るローカル物理パス。
+    ///
+    /// 入力は `Pane::get_tab_paths()` の出力で、**2 表記が混在する**点に注意する:
+    /// 通常のタブは `VirtualPath::to_canonical_url()`（`file:///C:/…` 形）だが、アーカイブの
+    /// タブだけは最外アーカイブの親ディレクトリを**ネイティブ表記**（`C:\…`）で返す。
+    /// どちらの形でも同じ判定になることを押さえる。
+    #[test]
+    fn test_filter_keeps_local_physical_paths() {
+        let kept = [
+            // to_canonical_url 形（通常のタブ）
+            "file:///C:/Users/Public",
+            "file:///C:/",
+            // パーセントエンコード済みセグメントもデコードして Physical になる
+            "file:///C:/Users/My%20Docs",
+            // ネイティブ表記（アーカイブのタブ由来）
+            "C:\\Users\\Public",
+            "C:\\",
+            "D:\\Work\\project",
+        ];
+        for path in kept {
+            assert!(is_kept(path), "残るべきパスが除外された: {path}");
+        }
+    }
+
+    /// ローカルでない場所は除外される。ログイン・接続を伴う場所を保存しても
+    /// 次回起動でそのままは開けないため。
+    #[test]
+    fn test_filter_excludes_non_local_paths() {
+        let excluded = [
+            // クラウド（URL チェーン系）
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+            "https://contoso-my.sharepoint.com/personal/user/Documents",
+            "https://www.dropbox.com/home/Work",
+            // クラウド（ID ベース）
+            "gdrive://root:Google%20Drive",
+            "box://0:Box",
+            // 接続型 FS
+            "sftp://user@example.com:22/home/user",
+            "ftp://example.com/pub",
+            "ftps://example.com/pub",
+            "webdav://example.com/dav",
+            "davs://example.com/dav",
+            // 検索結果（search://）は場所ではない
+            "search://file:///C:/?q=report",
+            // シェル名前空間（ごみ箱等）はパスとして持ち回れない
+            "shell://::{645FF040-5081-101B-9F08-00AA002F954E}",
+            "::{645FF040-5081-101B-9F08-00AA002F954E}",
+            "shell:RecycleBinFolder",
+            // アーカイブ内部。get_tab_paths() が親へ畳むので通常は来ないが、
+            // 来た場合も内部パスを復元先にはしない。
+            "archive:///C:/outer.zip!/dir",
+        ];
+        for path in excluded {
+            assert!(!is_kept(path), "除外されるべきパスが残った: {path}");
+        }
+    }
+
+    /// UNC（SMB）は `Physical` だが除外される。ネットワーク不通時の復元でウィンドウが
+    /// 出るまで固まるため（#1198）、`file://` 形・ネイティブ形・スラッシュ形の 3 表記すべてで
+    /// 除外されること。WSL のディストリビューションも実体は UNC なのでここに含まれる。
+    #[test]
+    fn test_filter_excludes_unc_paths() {
+        let excluded = [
+            "file://server/share/folder",
+            "\\\\server\\share\\folder",
+            "//server/share",
+            "\\\\wsl.localhost\\Ubuntu",
+        ];
+        for path in excluded {
+            assert!(!is_kept(path), "UNC が残った: {path}");
+        }
+    }
+
+    /// スキームレジストリ（`scheme_descriptors`）の全ルートについて残存判定を固定する。
+    ///
+    /// 期待値は実装から導かず、ルートごとに**独立に**列挙する。網羅検査を併せて置くので、
+    /// レジストリへスキームを足したのにここへ足し忘れると落ちる（＝新しい疑似ルートが
+    /// 黙って保存対象に混ざる／黙って落ちるのを防ぐ）。
+    #[test]
+    fn test_filter_scheme_registry_roots() {
+        // (ルートパス, 保存対象として残るか)
+        //
+        // 疑似ルート（セクション見出し・クラウドのルート）は Physical に載る合成ビューで、
+        // 一覧を出すのに認証が要らず from_string で往復できるため残す。
+        // 一方 URL / ID ベースのクラウドルートは実サービスの場所そのものなので落とす。
+        let expected: [(&str, bool); 9] = [
+            (PINNED_ROOT_PATH, true),
+            (DRIVES_ROOT_PATH, true),
+            (CLOUD_ROOT_PATH, true),
+            (WSL_ROOT_PATH, true),
+            (SHAREPOINT_ROOT_PATH, true),
+            (ONEDRIVE_ROOT_PATH, true),
+            ("gdrive://root", false),
+            ("https://www.dropbox.com/home", false),
+            ("box://0", false),
+        ];
+
+        for (root, should_keep) in expected {
+            assert_eq!(
+                is_kept(root),
+                should_keep,
+                "レジストリルートの残存判定が想定と違う: {root}"
+            );
+        }
+
+        // 網羅: レジストリの全記述子が上の表に載っていること。
+        for descriptor in scheme_descriptors() {
+            assert!(
+                expected.iter().any(|(root, _)| *root == descriptor.root_path),
+                "スキームレジストリに未検査のルートがある: {} ({:?})",
+                descriptor.root_path,
+                match descriptor.kind {
+                    SchemeKind::Section => "Section",
+                    SchemeKind::Cloud => "Cloud",
+                }
+            );
+        }
+    }
+
+    /// 並び順と重複はそのまま保たれ、文字列は正規化されずに元のまま返る
+    /// （復元側 `VirtualPath::from_string` が同じ文字列を読み直す前提）。
+    #[test]
+    fn test_filter_preserves_order_and_strings_verbatim() {
+        let all = strings(&[
+            "file:///C:/b",
+            "https://www.dropbox.com/home/Work",
+            "file:///C:/a",
+            "file:///C:/Users/My%20Docs",
+            "file:///C:/b",
+        ]);
+
+        let local = filter_local_tabs(&all);
+
+        assert_eq!(
+            local,
+            strings(&[
+                "file:///C:/b",
+                "file:///C:/a",
+                "file:///C:/Users/My%20Docs",
+                "file:///C:/b",
+            ])
+        );
+    }
+
+    #[test]
+    fn test_filter_empty_input_returns_empty() {
+        assert!(filter_local_tabs(&[]).is_empty());
+    }
+
+    // ─── compute_new_active_index ─────────────────────────────────────────
+
+    /// アクティブタブが残っていれば、除外で前へ詰まった後のインデックスを指す。
+    #[test]
+    fn test_active_index_follows_surviving_tab() {
+        let all = strings(&[
+            "https://www.dropbox.com/home/Work",
+            "file:///C:/a",
+            "gdrive://root:Google%20Drive",
+            "file:///C:/b",
+        ]);
+        let local = filter_local_tabs(&all);
+        assert_eq!(local, strings(&["file:///C:/a", "file:///C:/b"]));
+
+        assert_eq!(compute_new_active_index(&all, 1, &local), 0);
+        assert_eq!(compute_new_active_index(&all, 3, &local), 1);
+    }
+
+    /// アクティブタブ自身が除外された場合は先頭へ落とす。
+    #[test]
+    fn test_active_index_falls_back_to_first_when_active_excluded() {
+        let all = strings(&[
+            "file:///C:/a",
+            "https://contoso.sharepoint.com/sites/Team/Docs",
+            "file:///C:/b",
+        ]);
+        let local = filter_local_tabs(&all);
+
+        assert_eq!(compute_new_active_index(&all, 1, &local), 0);
+    }
+
+    /// ローカルが 1 つも無ければ 0。保存側はこのとき `left_tabs` 自体を書かないので
+    /// この 0 は使われないが、`local_tabs` が空のまま `position` を引かないことを押さえる。
+    #[test]
+    fn test_active_index_zero_when_nothing_survives() {
+        let all = strings(&["https://www.dropbox.com/home/Work", "sftp://host/srv"]);
+        let local = filter_local_tabs(&all);
+        assert!(local.is_empty());
+
+        for active in 0..4 {
+            assert_eq!(compute_new_active_index(&all, active, &local), 0);
+        }
+        // タブ自体が空でも panic せず 0。
+        assert_eq!(compute_new_active_index(&[], 0, &[]), 0);
+    }
+
+    /// `active_index` が範囲外でも panic せず 0（`get` が None → 一致無し）。
+    #[test]
+    fn test_active_index_out_of_range_falls_back_to_first() {
+        let all = strings(&["file:///C:/a", "file:///C:/b"]);
+        let local = filter_local_tabs(&all);
+
+        assert_eq!(compute_new_active_index(&all, 2, &local), 0);
+        assert_eq!(compute_new_active_index(&all, usize::MAX, &local), 0);
+    }
+
+    /// 同一パスのタブが複数ある場合は最初の 1 つへ寄る（パス一致で引くため）。
+    /// 復元後に開かれる場所は同じなので実害は無い。
+    #[test]
+    fn test_active_index_duplicate_paths_collapse_to_first() {
+        let all = strings(&["file:///C:/a", "file:///C:/a"]);
+        let local = filter_local_tabs(&all);
+
+        assert_eq!(compute_new_active_index(&all, 1, &local), 0);
+    }
+
+    // ─── 2 関数の組み合わせ（保存 → 復元の不変条件）───────────────────────
+
+    /// 保存された index が復元側でそのまま採用できること。
+    ///
+    /// 復元側（`initialization.rs`）は `index < p.tabs.len()` のときだけ index を採用し、
+    /// 外れると黙って先頭タブになる。この 2 関数の出力でそのガードが**発動しない**
+    /// （＝アクティブタブが意図せず先頭へずれない）ことが保存側の責任なので、
+    /// 混在パターン × 全 `active_index`（範囲外込み）で総当たりする。
+    #[test]
+    fn test_saved_active_index_is_always_restorable() {
+        let cases: [&[&str]; 6] = [
+            // 全部ローカル
+            &["file:///C:/a", "file:///C:/b", "file:///C:/c"],
+            // 先頭が除外される（前詰めが起きる）
+            &[
+                "https://www.dropbox.com/home/Work",
+                "file:///C:/a",
+                "file:///C:/b",
+            ],
+            // 末尾が除外される
+            &["file:///C:/a", "\\\\server\\share"],
+            // 疑似ルートとローカルの混在
+            &[DRIVES_ROOT_PATH, "file:///C:/a", CLOUD_ROOT_PATH],
+            // 1 つも残らない
+            &["gdrive://root:Google%20Drive", "shell:RecycleBinFolder"],
+            // タブ無し
+            &[],
+        ];
+
+        for tabs in cases {
+            let all = strings(tabs);
+            let local = filter_local_tabs(&all);
+
+            for active in 0..all.len() + 2 {
+                let idx = compute_new_active_index(&all, active, &local);
+
+                if local.is_empty() {
+                    assert_eq!(idx, 0, "tabs={tabs:?} active={active}");
+                    continue;
+                }
+
+                // 復元側のガードが発動しない＝保存した index がそのまま使われる。
+                assert!(
+                    idx < local.len(),
+                    "保存 index が復元側の範囲外: tabs={tabs:?} active={active} idx={idx}"
+                );
+
+                // アクティブタブが残っているなら、復元後も同じ場所が選ばれる。
+                if let Some(active_path) = all.get(active)
+                    && local.contains(active_path)
+                {
+                    assert_eq!(
+                        &local[idx], active_path,
+                        "アクティブタブがずれた: tabs={tabs:?} active={active}"
+                    );
+                }
+            }
+        }
+    }
 }
