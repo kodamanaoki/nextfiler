@@ -68,9 +68,22 @@ sb.set_part_owner_draw(1);
 | 選択 1 件以上・フォルダーのみ | 選択件数のみ | `status-selection-simple` |
 | ローカルドライブ配下 | 空き / 全体 | `status-disk` |
 
-ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は UI スレッド上の同期呼び出しのため、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目でのみ行い、値は `UIState::disk_space`（`state.ui.disk_space`）に保持します。
+ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目（ナビゲーション完了・ファイル操作完了・ディレクトリ監視の変更通知など約 28 箇所）でのみ起こします。状態は `UIState::disk_space`（`window_state/disk_space.rs` の `DiskSpaceState`）が持ちます。
 
-問い合わせ `utils::disk_free_total` と `status-disk` の整形 `utils::format_disk_free_total` は、ドライブバーの空き容量表示（#881・[drive_bar.md](drive_bar.md) §6）と共有する単一ソースです。ステータスバーは**現在ドライブ**ぶんだけを出し、ドライブごとの比較はドライブバーのドロップダウンが担います。
+`status-disk` の整形 `utils::format_disk_free_total` と、背景問い合わせ `utils::spawn_disk_free_total`（`disk_free_total` を `with_fail_critical_errors` 付きで `thread::Builder` のワーカーへ出す）は、ドライブバーの空き容量表示（#881・[drive_bar.md](drive_bar.md) §6）と共有する単一ソースです。ステータスバーは**現在ドライブ**ぶんだけを出し、ドライブごとの比較はドライブバーのドロップダウンが担います。
+
+#### 背景問い合わせと遅延表示（#1192）
+
+**`GetDiskFreeSpaceExW` は速いとは限りません。** マップネットワークドライブでは接続中かつコールドのとき実測 5,841ms（ウォームは 1ms、ローカル固定ディスクは 0ms）で、`local_disk_query_path` が通す `std::path::Prefix::Disk` にはマップネットワークドライブも入ります。UI スレッドで同期に呼ぶと、コールドな `L:\...` へ移動しただけでアプリが数秒固まりました。
+
+そこで問い合わせは背景スレッドへ出し、**UI スレッドは待ちません**。結果は `AppMessage::DiskSpaceProbed`（[async_message_flow.md](../../architecture/async_message_flow.md)）で UI スレッドへ戻り、`StatusUiController::handle_disk_space_probed` が Part 0 を組み直します。ドライブバー（#881）はキャッシュを次のユーザー操作で読むだけで足りますが、ステータスバーはナビゲーション直後にその場で出すものなので、戻りの通知が要ります。容量は秒単位で変わる値ではないため、1 テンポ遅れて出て困ることはありません。
+
+- **表示値を捨てるのはドライブが変わったときだけ**です。同じドライブ内でフォルダーを移動するたびに消してから出し直すと、遅いドライブでは「容量が消えては戻る」を繰り返します。逆に別ドライブへ移ったときに残すと**別ドライブの数字**を出してしまうため、そこでは必ず捨てます。
+- **問い合わせ先はドライブルートへ丸めません。** `GetDiskFreeSpaceExW` は与えたパスを含むボリュームを見るので、ディレクトリマウントポイント（`C:\mnt\data` に別ボリュームをマウント）では丸めると別ボリュームの容量になります。
+- **同じパスへの問い合わせは同時 1 本**に絞ります（`ProbeTicket`。`Drop` で印が下りるので、スレッドを起こせなかったときも取り残されません）。ディレクトリ監視の変更通知は連打で届くため、絞らないと遅いドライブでスレッドが積み上がります。
+- **問い合わせ中に移動していたら結果は捨てます**（受信時の現在パスと照合）。5.8 秒級のドライブでは「返ってきた頃には別の場所にいる」が普通に起きます。移動先では新しい問い合わせが走っているので、正しい値はそちらが運びます。
+- **受信ハンドラーから `refresh_disk_space` を呼んではいけません。** 新しい問い合わせが起きて再び戻ってくるため、問い合わせが止まらなくなります（更新は Part 0 の再合成だけで足ります）。
+- **インクリメンタルサーチ中は描き直しません**（`may_repaint_status_part0`）。サーチ中の Part 0 は `keyboard/search.rs` が `status-search` で直接書いており、サーチ自身が起こす選択変更通知より後に書くので通常は勝ちますが、数秒遅れて届く非同期の完了通知はその外から割り込みます。ここで描き直すと入力中のクエリ表示だけが消え、`search_state.is_searching` は真のままなので次のキー入力かサーチ終了まで戻りません。値の取り込みは止めず、表示は次の通常更新に任せます。
 
 インクリメンタルサーチ中は `keyboard/search.rs` が `set_text` で Part 0 を直接上書きし（`status-search`）、次に `update_status_info` が走るまで残ります。
 
@@ -146,6 +159,7 @@ MainWindow::wnd_proc  WM_DRAWITEM
 | `windows/main_window_initializer.rs` | 生成と初期区画設定 |
 | `windows/main_window_layout.rs` | 高さ・幅の配置と 2 区画への組み直し |
 | `window_state/status_ui_controller.rs` | Part 0 のテキスト更新、Part 1 の状態更新 |
+| `window_state/disk_space.rs` | Part 0 のディスク空き容量の取得状態（背景問い合わせ・表示値の保持、#1192） |
 | `components/cloud_status_icons.rs` | Part 1 のアイコン描画とツールチップ |
 | `windows/main_window.rs` | `WM_DRAWITEM` を `CloudStatusIcons::draw` へ振り分ける |
 | `window_state/layout_controller.rs` | ダークモード適用とフォント適用 |

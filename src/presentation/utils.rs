@@ -190,9 +190,10 @@ pub fn local_disk_query_path(vpath: &VirtualPath) -> Option<PathBuf> {
 /// `GetDiskFreeSpaceExW` で `(空き, 総容量)` バイトを問い合わせる（#680 / #881）。取得失敗は `None`。
 /// 空きは呼び出し元に割り当て可能な量（クォータ反映）を使う。
 ///
-/// ステータスバー（#680）とドライブバー（#881）の単一ソース。同期呼び出しのため、
-/// ナビゲーション・ドロップダウンを開く・hover 開始といった**節目でのみ**呼ぶこと
-/// （常時ポーリングしない）。未準備メディアや切断済みマップドライブを含み得る一括問い合わせは
+/// ステータスバー（#680）とドライブバー（#881）の単一ソース。**同期呼び出しなので UI スレッド
+/// から直接呼ばない** — 遅いドライブでは秒単位で返らない（[`spawn_disk_free_total`] を通すこと）。
+/// 常時ポーリングもせず、ナビゲーション・ドロップダウンを開く・hover 開始といった**節目でのみ**
+/// 起こす。未準備メディアや切断済みマップドライブを含み得る問い合わせは
 /// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
 /// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
 pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
@@ -217,6 +218,40 @@ pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
         .ok()?;
     }
     Some((free_to_caller, total))
+}
+
+/// [`disk_free_total`] を背景スレッドで呼び、結果を `on_done` へ渡す（#881 / #1192）。
+/// スレッドを起こせなかったときは `false`（`on_done` は呼ばれない）。
+///
+/// **UI スレッドからディスク容量を問い合わせる唯一の入口。** `GetDiskFreeSpaceExW` は速いとは
+/// 限らず、実機のマップネットワークドライブでは接続中かつコールドのとき 5,841ms を計測している
+/// （ウォームは 1ms、ローカル固定ディスクは 0ms）。同期で呼ぶとその間アプリが固まるため、
+/// ドライブバーのドロップダウン（#881）もステータスバー（#1192）もここを通す。
+///
+/// この関数が一手に引き受ける約束は 3 つ:
+///
+/// - [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
+///   で包む。包まないと未準備メディアで「ディスクを挿入してください」ダイアログが出て、
+///   切断済みマップドライブでは何十秒も返らない。エラーモードは**スレッドごと**の設定なので、
+///   呼び出し元で包んでも効かない — ワーカーの中で包む必要がある。
+/// - `thread::Builder` を使う。`thread::spawn` は生成に失敗すると panic するため、UI スレッド
+///   （wnd_proc）から呼ぶ経路ではプロセスごと落ちる。
+/// - 打ち切りは呼び出し元に任せる。ここは待たない（待つかどうかは呼び出し元の文脈次第で、
+///   ドロップダウンだけが予算付きで待つ）。
+pub fn spawn_disk_free_total(
+    path: PathBuf,
+    on_done: impl FnOnce(Option<(u64, u64)>) + Send + 'static,
+) -> bool {
+    std::thread::Builder::new()
+        .name("nf-disk-probe".to_string())
+        .spawn(move || {
+            let probed =
+                crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+                    disk_free_total(&path)
+                });
+            on_done(probed);
+        })
+        .is_ok()
 }
 
 /// `(空き, 総容量)` を「空き 120.5 GB / 全体 465.8 GB」へ整形する（#680 / #881）。
