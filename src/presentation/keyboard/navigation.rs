@@ -1,7 +1,7 @@
 use super::KeyboardHandler;
 use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::auth::ServiceType;
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes};
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
@@ -452,13 +452,15 @@ impl KeyboardHandler {
     ///
     /// スキーム付き入力（`box://` 等）は、末尾スラッシュ除去でスキーム区切り `://` を
     /// 壊さないよう `://` 以降のボディからのみ末尾 `/` を削る。空ボディ（`box://`）は
-    /// そのまま維持し、ルート解決を `from_string` に委ねる（#773）。
+    /// そのまま維持し、ルート解決を `from_string` に委ねる（#773）。ボディ側の除去は
+    /// [`trim_url_body_trailing_slashes`] に委ね、`archive://` の階層境界 `!/` を
+    /// 壊さないようにする（#1203）。境界の扱いはスキームごとに違うため、スキーム部も渡す。
     /// それ以外（ローカル / ドライブレター / UNC）は従来どおり末尾スラッシュを全除去し、
     /// 単独ドライブレター（`C` / `C:`）を `C:\` へ補完する。
     fn normalize_address_input(raw: &str) -> String {
         if let Some(body_start) = Self::scheme_prefix_end(raw) {
             let (prefix, body) = raw.split_at(body_start);
-            return format!("{}{}", prefix, body.trim_end_matches('/'));
+            return format!("{}{}", prefix, trim_url_body_trailing_slashes(prefix, body));
         }
         Self::normalize_drive_letter_input(raw.trim_end_matches('/'))
     }
@@ -999,6 +1001,59 @@ mod tests {
             KeyboardHandler::normalize_address_input("box://0:Box"),
             "box://0:Box"
         );
+    }
+
+    #[test]
+    fn archive_root_url_survives_trim() {
+        use crate::domain::virtual_path::VirtualPath;
+        use std::path::PathBuf;
+
+        // #1203: アーカイブルートの末尾 `/` は `!/` という階層境界の一部であり、
+        // 削ると `!` が孤立してアーカイブファイル自身の物理パスへ落ちる。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("archive:///C:/work/src.zip!/"),
+            "archive:///C:/work/src.zip!/"
+        );
+        // ネストアーカイブのルートも同じ。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input(
+                "archive:///C:/work/outer.zip!/dir/inner.zip!/"
+            ),
+            "archive:///C:/work/outer.zip!/dir/inner.zip!/"
+        );
+        // サブディレクトリ形は従来どおり末尾スラッシュを削る（元から正常だった側の非回帰）。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("archive:///C:/work/src.zip!/docs/"),
+            "archive:///C:/work/src.zip!/docs"
+        );
+        // 境界の保持は `archive://` 限定。他スキームの `!` はただの名前の一部なので、
+        // 末尾スラッシュは従来どおり全除去する（PR#1208 レビュー指摘 P2）。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("sftp://user@host/dir!/"),
+            "sftp://user@host/dir!"
+        );
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("davs://user@host/dir!//"),
+            "davs://user@host/dir!"
+        );
+
+        // 正規 URL（`to_input_default()` が書き出す形）を貼り付けて Enter を押したとき、
+        // その場所へ戻れること。ルート・サブディレクトリのどちらも同じ規則で往復する。
+        // （編集モードの初期値そのものは `address_bar_path()` の人間可読パスであり、
+        //   正規 URL ではない ＝ `StatusUiController::refresh_address_drive_bar` で実測）
+        for internal in ["", "docs", r"docs\api"] {
+            let here = VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip"))),
+                internal_path: PathBuf::from(internal),
+            };
+            let typed = KeyboardHandler::normalize_address_input(&here.to_input_default());
+            assert_eq!(
+                VirtualPath::from_string(&typed),
+                here,
+                "アドレスバー往復で居場所が変わった: internal={:?}",
+                internal
+            );
+        }
     }
 
     #[test]

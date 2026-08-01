@@ -1,5 +1,6 @@
 use super::VirtualPath;
 use super::normalize_path_buf;
+use super::trim_url_body_trailing_slashes;
 use std::path::{Path, PathBuf};
 
 trait VirtualPathExt {
@@ -3721,5 +3722,99 @@ fn resolving_archives_does_not_promote_directories_inside_an_archive() {
             internal_path: PathBuf::from(r"assets.zip\Report.txt"),
         },
         "ディレクトリはネストアーカイブへ昇格せず、内部パスとして積み続けるべき"
+    );
+}
+
+/// URL ボディの末尾スラッシュ除去が `archive://` の階層境界 `!/` を壊さない（#1203）。
+/// アーカイブルートの正規形は末尾が `!/` で、この `/` は冗長な区切りではなく境界の一部。
+#[test]
+fn trim_url_body_keeps_the_archive_boundary_slash() {
+    const AR: &str = "archive://";
+    // アーカイブルート: 境界の `/` は残す。
+    assert_eq!(
+        trim_url_body_trailing_slashes(AR, "/C:/work/src.zip!/"),
+        "/C:/work/src.zip!/"
+    );
+    // 余分に付けた分だけ削り、境界の 1 個は残す。
+    assert_eq!(
+        trim_url_body_trailing_slashes(AR, "/C:/work/src.zip!///"),
+        "/C:/work/src.zip!/"
+    );
+    // ネストアーカイブのルートも同じ（最も内側の境界が末尾に来る）。
+    assert_eq!(
+        trim_url_body_trailing_slashes(AR, "/C:/work/outer.zip!/dir/inner.zip!//"),
+        "/C:/work/outer.zip!/dir/inner.zip!/"
+    );
+    // サブディレクトリ形の末尾スラッシュは従来どおり削る。
+    assert_eq!(
+        trim_url_body_trailing_slashes(AR, "/C:/work/src.zip!/docs/"),
+        "/C:/work/src.zip!/docs"
+    );
+    // 末尾に `/` が無ければ何もしない（`!` を補って境界を作りはしない）。
+    assert_eq!(
+        trim_url_body_trailing_slashes(AR, "/C:/work/src.zip!"),
+        "/C:/work/src.zip!"
+    );
+    assert_eq!(trim_url_body_trailing_slashes(AR, "/"), "");
+    assert_eq!(trim_url_body_trailing_slashes(AR, ""), "");
+}
+
+/// `!/` の保持は `archive://` 限定（PR#1208 レビュー指摘 P2）。
+/// **`!` を境界とみなせるのは `archive://` のボディだけ** — 書き出し側がセグメント名の `!` を
+/// `%21` へ逃がすのは archive の URL 化だけで、他スキームの `!` はただのディレクトリ名の文字。
+/// スキームを見ずに `!` だけで判定すると、`sftp://user@host/dir!/` の path が `/dir!` ではなく
+/// `/dir!/` になり、別のリモートパスを指す。
+#[test]
+fn trim_url_body_strips_every_trailing_slash_for_non_archive_schemes() {
+    for scheme in ["sftp://", "ftp://", "ftps://", "webdav://", "davs://"] {
+        assert_eq!(
+            trim_url_body_trailing_slashes(scheme, "user@host/dir!/"),
+            "user@host/dir!",
+            "scheme={scheme}"
+        );
+        assert_eq!(
+            trim_url_body_trailing_slashes(scheme, "user@host/dir!///"),
+            "user@host/dir!",
+            "scheme={scheme}"
+        );
+    }
+    assert_eq!(trim_url_body_trailing_slashes("box://", "0:Box//"), "0:Box");
+    assert_eq!(
+        trim_url_body_trailing_slashes("gdrive://", "root:Google%20Drive!/"),
+        "root:Google%20Drive!"
+    );
+
+    // 実害の形: 末尾 `/` が残ると `parse_sftp` が別のパスを持つ。
+    assert_eq!(
+        VirtualPath::from_string("sftp://user@host/dir!"),
+        VirtualPath::Sftp {
+            host: "host".into(),
+            port: 22,
+            user: "user".into(),
+            path: "/dir!".into(),
+        }
+    );
+    assert_ne!(
+        VirtualPath::from_string("sftp://user@host/dir!/"),
+        VirtualPath::from_string("sftp://user@host/dir!")
+    );
+}
+
+/// 境界を保った URL がパーサーでアーカイブルートへ戻ること（#1203 の実害の裏返し）。
+/// 孤立した `!` はアーカイブの中身ではなく物理パスへ落ちる、という対照も併せて固定する。
+#[test]
+fn archive_root_url_round_trips_only_with_the_boundary_slash() {
+    let root = VirtualPath::Archive {
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip"))),
+        internal_path: PathBuf::from(""),
+    };
+    let url = root.to_input_default();
+    assert_eq!(url, "archive:///C:/work/src.zip!/");
+    assert_eq!(VirtualPath::from_string(&url), root);
+
+    // 境界の `/` を落とすと `split("!/")` が階層を見失う（修正前の症状）。
+    assert_eq!(
+        VirtualPath::from_string("archive:///C:/work/src.zip!"),
+        VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip!"))
     );
 }

@@ -102,7 +102,7 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → file:// (Physical)");
             return Self::Physical(url_body_to_physical(body));
         }
-        if let Some(rest) = path_str.strip_prefix("archive://") {
+        if let Some(rest) = path_str.strip_prefix(super::ARCHIVE_URL_PREFIX) {
             debug!("[VirtualPath::from_string] → archive://");
             // セグメントは percent-encode 済みで `!` を含まないため、`!/` が必ず階層境界になる。
             // 多段ネスト: 先頭が最外物理パス、以降は浅い順に各階層の internal_path。

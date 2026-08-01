@@ -11,8 +11,15 @@ mod wsl;
 pub use display::VirtualPathDisplay;
 pub use ops::VirtualPathOps;
 pub use search_query::{FileTypeGroup, SearchMatcher, SearchQuery, TypeFilter};
-pub use url_normalizer::{is_pseudo_root_path, normalize_path_buf};
+pub use url_normalizer::{is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes};
 pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
+
+/// `archive://` スキームの接頭辞。`!/` を階層境界として解釈する
+/// [`parser`] と、その境界を壊さずに末尾スラッシュを削る
+/// [`url_normalizer::trim_url_body_trailing_slashes`] が**必ず同じスキームを見る**ための
+/// 単一定義。片方だけが `archive://` と判定すると、境界の `/` を残したまま別スキームとして
+/// 解析される（あるいはその逆）ため、この 2 者は必ずここを共有する。
+const ARCHIVE_URL_PREFIX: &str = "archive://";
 
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う

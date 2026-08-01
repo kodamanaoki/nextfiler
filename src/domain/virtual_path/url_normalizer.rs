@@ -107,6 +107,32 @@ pub(super) fn normalize_url_path(path: &str) -> String {
     segments.join("/")
 }
 
+/// スキーム付き URL（`archive://` / `box://` / `sftp://` 等）のボディから、冗長な末尾 `/` を
+/// 取り除く。`scheme_prefix` は `://` までを含むスキーム部（`"archive://"` など）。
+///
+/// ユーザーが入力の末尾に付けた区切りは意味を持たないので削る。ただし **`archive://` に限り**、
+/// 階層境界 `!/` を構成する `/` は境界そのものの一部なので 1 個だけ残す。削ると `!` が孤立し、
+/// [`VirtualPath::from_string`](super::VirtualPath::from_string) の `split("!/")` が境界を
+/// 見失って、アーカイブの中身ではなくアーカイブファイル自身の物理パスへ落ちる（#1203）。
+///
+/// `archive://` のボディ中の生の `!` が必ず境界であることは書き出し側の保証による。セグメント名に
+/// 含まれる `!` は `%21` へパーセントエンコードして書き出す（`physical_to_url_body` /
+/// `decode_segment`）。**この保証は `archive://` のボディにしか無い**ため、スキームを見ずに `!`
+/// だけで判定してはいけない。たとえば `sftp://user@host/dir!/` の `!` はサーバー上のディレクトリ名の
+/// 一部であり、末尾 `/` を残すと `parse_sftp` が `/dir!/` を保持して別のパスになる。
+pub fn trim_url_body_trailing_slashes<'a>(scheme_prefix: &str, body: &'a str) -> &'a str {
+    let trimmed = body.trim_end_matches('/');
+    // 削った結果 `!` が末尾に露出したときだけ、境界の `/` を 1 個戻す。
+    if scheme_prefix == super::ARCHIVE_URL_PREFIX
+        && trimmed.len() < body.len()
+        && trimmed.ends_with('!')
+    {
+        &body[..trimmed.len() + 1]
+    } else {
+        trimmed
+    }
+}
+
 /// `VirtualPath::Physical` に載るクラウド疑似ルート（`onedrive-root://` / `drives://` /
 /// `cloud://` / `pinned://` / `sharepoint-root://` / `sharepoint-site://`）かどうか。
 ///
