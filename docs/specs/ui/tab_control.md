@@ -7,7 +7,11 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 - **ウィンドウクラス名:** `NextfilerTabBar`
 - **ウィンドウスタイル:** `WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN`
-- **実装ファイル:** `src/presentation/components/tab_control.rs`
+- **実装ファイル:** `src/presentation/components/tab_control.rs` と同名サブディレクトリ
+  - `tab_control.rs` … ウィンドウ生成・`wnd_proc` のディスパッチ・レイアウト計算・`TabControlOperation` 実装
+  - `tab_control/state.rs` … `TabItem` / `TabLayout` / `TabState`
+  - `tab_control/renderer.rs` … `WM_PAINT` 処理と全描画
+  - `tab_control/event_handler.rs` … マウス系メッセージのハンドラ
 - **公開インターフェース:** `TabControlOperation` トレイト（`src/presentation/components/specs.rs`）
 
 ---
@@ -18,7 +22,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 | 定数名 | 値 (px) | 説明 |
 | --- | --- | --- |
-| `TAB_CONTROL_HEIGHT` | 30 | タブバー全体の高さ |
+| `TAB_CONTROL_HEIGHT` | 32 | タブバー全体の高さ |
 | `TAB_MIN_WIDTH` | 60 | タブ 1 枚の最小幅 |
 | `TAB_LEFT_PADDING` | 8 | タブ左端〜アイコン左端の余白 |
 | `TAB_RIGHT_PADDING` | 4 | クローズボタン右端〜タブ右端の余白 |
@@ -124,8 +128,18 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 - フォント: `apply_theme` で設定された `HFONT`
 - 背景モード: `TRANSPARENT`
+- 描画は `presentation::text_draw::draw_text` 経由（`DrawTextW` の直呼びではない）
 - 描画フラグ: `DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX`
 - テキストが長すぎる場合は末尾を `…` で省略
+
+文字色は選択状態で切り替えます。
+
+| 状態 | 使用色 |
+| --- | --- |
+| 選択中 | `tab_selected_text_color` |
+| 通常 | `tab_text_color` |
+
+ライト/ダークでは両者が同値のため、実際に差が出るのはハイコントラスト（#905）のときだけです。
 
 ### 6.6 クローズボタン（×）
 
@@ -133,8 +147,12 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 | 状態 | 使用色 |
 | --- | --- |
-| 通常 | `tab_close_normal_color` |
 | ホバー中 | `tab_close_hover_color` |
+| 選択中タブ上（ハイコントラストのみ） | `tab_selected_text_color` |
+| 通常 | `tab_close_normal_color` |
+
+上から順に評価されます。ハイコントラストで選択タブの ×が選択面へ沈むのを防ぐため、
+選択タブ上ではテキストと同じ色に揃えます（#905）。ライト/ダークでは補助色のままです。
 
 ペン幅: `(dpi × 2 / 96).max(2)` px（96dpi で 2px）
 
