@@ -907,7 +907,10 @@ mod tests {
     #[test]
     fn refresh_disk_space_does_not_query_on_the_ui_thread() {
         let mut state = create_test_state();
-        navigate_to(&mut state, VirtualPath::from_physical(PathBuf::from("C:\\")));
+        navigate_to(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
 
         StatusUiController::refresh_disk_space(&mut state);
 
@@ -921,7 +924,10 @@ mod tests {
     #[test]
     fn probe_result_lands_on_the_status_bar_when_we_are_still_there() {
         let mut state = create_test_state();
-        navigate_to(&mut state, VirtualPath::from_physical(PathBuf::from("C:\\")));
+        navigate_to(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
         StatusUiController::refresh_disk_space(&mut state);
 
         StatusUiController::handle_disk_space_probed(
@@ -944,7 +950,10 @@ mod tests {
         );
         StatusUiController::refresh_disk_space(&mut state);
 
-        navigate_to(&mut state, VirtualPath::from_physical(PathBuf::from("C:\\")));
+        navigate_to(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
         StatusUiController::handle_disk_space_probed(
             &mut state,
             PathBuf::from("L:\\work"),

@@ -311,7 +311,12 @@ mod tests {
             Some(&p(r"L:\work"))
         ));
 
-        assert!(apply(&mut state, &p(r"L:\work"), None, Some(&p(r"L:\work"))));
+        assert!(apply(
+            &mut state,
+            &p(r"L:\work"),
+            None,
+            Some(&p(r"L:\work"))
+        ));
         assert_eq!(state.value, None, "取得失敗後も旧容量が残っている");
     }
 }

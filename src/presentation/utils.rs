@@ -190,9 +190,10 @@ pub fn local_disk_query_path(vpath: &VirtualPath) -> Option<PathBuf> {
 /// `GetDiskFreeSpaceExW` で `(空き, 総容量)` バイトを問い合わせる（#680 / #881）。取得失敗は `None`。
 /// 空きは呼び出し元に割り当て可能な量（クォータ反映）を使う。
 ///
-/// ステータスバー（#680）とドライブバー（#881）の単一ソース。同期呼び出しのため、
-/// ナビゲーション・ドロップダウンを開く・hover 開始といった**節目でのみ**呼ぶこと
-/// （常時ポーリングしない）。未準備メディアや切断済みマップドライブを含み得る一括問い合わせは
+/// ステータスバー（#680）とドライブバー（#881）の単一ソース。**同期呼び出しなので UI スレッド
+/// から直接呼ばない** — 遅いドライブでは秒単位で返らない（[`spawn_disk_free_total`] を通すこと）。
+/// 常時ポーリングもせず、ナビゲーション・ドロップダウンを開く・hover 開始といった**節目でのみ**
+/// 起こす。未準備メディアや切断済みマップドライブを含み得る問い合わせは
 /// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
 /// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
 pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
@@ -244,9 +245,10 @@ pub fn spawn_disk_free_total(
     std::thread::Builder::new()
         .name("nf-disk-probe".to_string())
         .spawn(move || {
-            let probed = crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(
-                || disk_free_total(&path),
-            );
+            let probed =
+                crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+                    disk_free_total(&path)
+                });
             on_done(probed);
         })
         .is_ok()
