@@ -1018,9 +1018,11 @@ impl TreeController {
             .population_generations
             .retain(|path, _| desired.contains(path));
 
-        // 新規に必要な監視を張る（非再帰・watcher ごとの専用 events 列、生成失敗は監視なしへ
-        // フォールバック）。各 watcher の監視ルート = 親ディレクトリパスなので、events が運ぶ
-        // 基底名はその直下の子の名前に直接対応する (#549)。
+        // 新規に必要な監視を張る（非再帰・watcher ごとの専用 events 列）。各 watcher の監視
+        // ルート = 親ディレクトリパスなので、events が運ぶ基底名はその直下の子の名前に直接
+        // 対応する (#549)。装着はブロックしない (#1214): ハンドルのオープンはワーカー側で行われ、
+        // オープン失敗（実体のないパス・一時的なネットワーク断等）はワーカー自身がリトライで
+        // 回復する（ここからは観測できず、contains_key ガードで再装着もされないため）。
         // HWND は Send でないため isize でキャプチャし、コールバック内で復元して
         // AppMessage::TreeFsChanged を post する（infra 層は WM_APP を知らない, #685）。
         let hwnd_raw = window.0 as isize;

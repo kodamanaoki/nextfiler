@@ -106,9 +106,14 @@ impl FileSystem for LocalFileSystem {
 
 impl WatchableFileSystem for LocalFileSystem {
     /// ローカルフォルダーの非再帰監視を `ReadDirectoryChangesW`（[`DirectoryWatcher`]）で開始し、
-    /// 稼働ハンドルを [`DirectoryWatch`] として返す（#693）。監視ハンドルを開けない
-    /// （実体のないパス・アクセス不可）場合は Win32 エラーを [`AppError::Io`] へマップして返し、
-    /// 呼び出し側は監視なしへフォールバックする。
+    /// 稼働ハンドルを [`DirectoryWatch`] として返す（#693）。
+    ///
+    /// 監視ハンドルのオープンはワーカースレッド側で行うため、**呼び出しスレッドでは
+    /// ファイルシステムに触らない (#1214)**。ハンドルを開けない（実体のないパス・アクセス不可）
+    /// 場合もここでは `Ok` を返し、失敗は `wait_until_armed()` が `false` を返すこと（と
+    /// イベントが届かないこと）として現れる。その後はワーカーがオープンをリトライし、一時的な
+    /// 失敗からは自力で回復する。`Err`（[`AppError::Io`] へマップ）はスレッド/イベント生成の
+    /// 失敗（資源枯渇）のみ。
     ///
     /// [`DirectoryWatcher`]: crate::infrastructure::directory_watcher::DirectoryWatcher
     fn watch(

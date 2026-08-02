@@ -9,10 +9,16 @@
 //! 唯一の利用先は表示フォルダー自身の削除/リネームを検知するための親ディレクトリ監視
 //! (#552)。受信側はこれを存在確認のきっかけとして使う。
 //!
-//! 監視対象は実体のあるローカルディレクトリ（[`VirtualPath::Physical`]）のみ。生成に失敗
-//! （実体のないパス等）したら呼び出し側は監視なしへフォールバックする。停止は [`Drop`] で
-//! 停止イベントを発火し、ワーカースレッド側で `CancelIoEx` → ハンドル解放 → スレッド終了
-//! まで確実に行う（ハンドルリーク無し）。
+//! 監視対象は実体のあるローカルディレクトリ（[`VirtualPath::Physical`]）のみ。監視ハンドルの
+//! オープン（`CreateFileW`）はワーカースレッド側で行う (#1214)。ネットワークドライブでは
+//! オープンが数十秒返らないことがあり、呼び出しスレッド（UI）で開くとナビゲーション・
+//! タブ切替・ツリー展開の直後に UI が固まるため。したがって [`DirectoryWatcher::new`] の復帰は
+//! 「監視の立ち上げを開始した」ことしか意味せず、オープン失敗（実体のないパス等）は
+//! [`DirectoryWatch::wait_until_armed`] が `false` を返すこと（とイベントが届かないこと）として
+//! 現れ、ワーカーが停止要求を待ちながらオープンをリトライして一時的な失敗（ネットワーク断等）
+//! から自力で回復する。停止は [`Drop`] で停止イベントを発火し、ワーカースレッド側で `CancelIoEx` →
+//! ハンドル解放 → スレッド終了まで確実に行う（ハンドルリーク無し）。`Drop` 自体はワーカーを
+//! 待たない（ワーカーがオープンでブロック中でも UI を巻き込まない）。
 //!
 //! # 変更内容の収集（Issue #548 / #549）
 //!
@@ -43,13 +49,26 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::core::PCWSTR;
 
 /// 変更検知後、追加の変更をまとめるデバウンス窓（ミリ秒）。窓内に変更が続けば延長し、
 /// 落ち着いてから 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回の
 /// フル再列挙に収束させる。デバウンスはこのワーカースレッド側のみに集約する。
 const DEBOUNCE_MS: u32 = 150;
+
+/// 監視ハンドルのオープンに失敗したときのリトライ間隔（ミリ秒, #1214）。
+///
+/// オープンの非同期化で、失敗は呼び出し側からは観測できない（`new()` は `Ok` を返す）うえ、
+/// 呼び出し側の「同一パスなら張り替えない」ガードにより refresh でも再試行されない。同期
+/// オープン時代の `Err` → 監視なしフォールバック → refresh のたび再試行、という回復経路の
+/// 代わりに、ワーカー自身が停止要求を待ちながらリトライして回復を担う（PR#1218 レビュー P2）。
+/// 一時的なネットワーク断・アクセス不可からの復帰がこの間隔で拾われる。恒久的に開けない
+/// パスでもリトライは続くが、監視の寿命は呼び出し側が管理しており、ナビゲーション離脱・
+/// 折りたたみ・ペイン削除で `Drop` されて止まる。
+const REOPEN_RETRY_MS: u32 = 2000;
 
 /// 監視する通知種別。作成/削除/リネーム（FILE_NAME・DIR_NAME）、サイズ・更新日時・属性。
 const NOTIFY_FILTER: windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE =
@@ -132,8 +151,14 @@ impl DirectoryWatcher {
     ///   通知後の処理は呼び出し側次第（現在の唯一の利用先は親ディレクトリ監視 #552 で、受信側は
     ///   表示フォルダー自身の存在確認のきっかけに使う）。
     ///
-    /// 監視ハンドルを開けない（実体のないパス・アクセス不可）場合は `Err` を返すので、
-    /// 呼び出し側は監視なしにフォールバックする。
+    /// **呼び出しスレッドではファイルシステムに触らない (#1214)。** 監視ハンドルのオープン
+    /// （`CreateFileW`）はワーカースレッド側で行う。ネットワークドライブではオープンが数十秒
+    /// 返らないことがあり、UI スレッド（唯一の呼び出し元）で開くとユーザー操作の直後に固まる。
+    /// このため復帰は「立ち上げ開始」しか意味せず、ハンドルを開けない（実体のないパス・
+    /// アクセス不可）場合も `Ok` を返す。オープン失敗は [`DirectoryWatch::wait_until_armed`] が
+    /// `false` を返すこと（とイベントが届かないこと）として現れ、ワーカーが
+    /// [`REOPEN_RETRY_MS`] 間隔のリトライで回復を試み続ける。`Err` はスレッド/イベント生成の
+    /// 失敗（資源枯渇）のみ。
     pub fn new(
         path: &Path,
         on_change: Box<dyn Fn() + Send + 'static>,
@@ -144,41 +169,38 @@ impl DirectoryWatcher {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-
-        // ディレクトリハンドルは overlapped + BACKUP_SEMANTICS（ディレクトリを開くのに必須）。
-        // 監視中に他プロセスが読み書き・削除できるよう共有モードを広く取る。
-        let dir = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                FILE_LIST_DIRECTORY.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                None,
-            )?
-        };
+        let path_for_log = path.to_path_buf();
 
         // 停止用の手動リセットイベント。Drop から SetEvent し、スレッドが待機を抜ける。
-        let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) };
-        let stop_event = match stop_event {
-            Ok(h) => h,
-            Err(e) => {
-                unsafe {
-                    let _ = CloseHandle(dir);
-                }
-                return Err(e);
-            }
-        };
-
-        let dir_raw = dir.0 as isize;
+        let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
         let stop_raw = stop_event.0 as isize;
 
         let armed: ArmState = Arc::new((Mutex::new(None), Condvar::new()));
         let armed_worker = armed.clone();
-        let thread = std::thread::spawn(move || {
-            watch_loop(dir_raw, stop_raw, on_change, events, armed_worker);
-        });
+        let thread = std::thread::Builder::new()
+            .name("nf-dir-watch".to_string())
+            .spawn(move || {
+                watch_loop(
+                    wide,
+                    path_for_log,
+                    stop_raw,
+                    on_change,
+                    events,
+                    armed_worker,
+                );
+            });
+        let thread = match thread {
+            Ok(t) => t,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(stop_event);
+                }
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    format!("failed to spawn watcher thread: {e}"),
+                ));
+            }
+        };
 
         Ok(Self {
             stop_event: stop_raw,
@@ -194,26 +216,95 @@ impl Drop for DirectoryWatcher {
         unsafe {
             let _ = SetEvent(HANDLE(self.stop_event as *mut _));
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        // 停止イベント自体はここで閉じる（ディレクトリ/IO イベントはスレッド側で解放済み）。
-        unsafe {
-            let _ = CloseHandle(HANDLE(self.stop_event as *mut _));
+        let stop_raw = self.stop_event;
+        let Some(t) = self.thread.take() else {
+            unsafe {
+                let _ = CloseHandle(HANDLE(stop_raw as *mut _));
+            }
+            return;
+        };
+        // join はここ（呼び出しスレッド = UI）では待たず、回収専用スレッドに任せる (#1214)。
+        // ワーカーが `CreateFileW` でブロック中（ネットワークドライブで数十秒）に張り替えで
+        // Drop されると、同期 join では UI 停止が「装着」から「旧監視の停止」へ移るだけになる。
+        // 停止イベントはワーカー終了を見届けてから閉じる。ワーカー自身に閉じさせると、自然終了
+        // （監視対象の削除等）で閉じた後の Drop が再利用済みハンドル値へ SetEvent する競合があり、
+        // join 済みを確認できるこの回収スレッドが唯一安全に閉じられる。
+        let reaper = std::thread::Builder::new()
+            .name("nf-dir-watch-reaper".to_string())
+            .spawn(move || {
+                let _ = t.join();
+                unsafe {
+                    let _ = CloseHandle(HANDLE(stop_raw as *mut _));
+                }
+            });
+        // 回収スレッドを作れない（資源枯渇）場合、ワーカーは停止イベント発火済みなので自力で
+        // ディレクトリ/IO ハンドルを解放して終わる。停止イベント 1 個のリークだけ許容して進む
+        // （ここで同期 join に倒すと上記の UI 停止が戻ってしまう）。
+        if let Err(e) = reaper {
+            log::warn!("Failed to spawn watcher reaper thread (stop event leaked): {e}");
         }
     }
 }
 
-/// ワーカースレッド本体。`dir` を所有し、終了時に IO イベントと共に解放する。
+/// ワーカースレッド本体。監視ハンドルを自分で開いて所有し、終了時に IO イベントと共に解放する。
 fn watch_loop(
-    dir_raw: isize,
+    wide: Vec<u16>,
+    path: std::path::PathBuf,
     stop_raw: isize,
     on_change: Box<dyn Fn() + Send + 'static>,
     events: Option<Arc<Mutex<Vec<FsEvent>>>>,
     armed: ArmState,
 ) {
-    let dir = HANDLE(dir_raw as *mut _);
     let stop_event = HANDLE(stop_raw as *mut _);
+
+    // ディレクトリハンドルは overlapped + BACKUP_SEMANTICS（ディレクトリを開くのに必須）。
+    // 監視中に他プロセスが読み書き・削除できるよう共有モードを広く取る。呼び出しスレッド
+    // （UI）ではなくここで開く (#1214): ネットワークドライブではオープンが数十秒返らない
+    // ことがある。
+    //
+    // 開けない間は停止要求を待ちながらリトライし続ける（PR#1218 レビュー P2）。失敗は呼び出し
+    // 側から観測できず再装着もされないため、一時的なネットワーク断などからの回復はここが担う。
+    // 初回試行の失敗は arming 失敗として確定させる（#1155 の観測点は「初回の立ち上げの成否」を
+    // 保ち、確定後に回復してもここでは覆さない。回復はイベントが届き始めることとして現れる）。
+    let mut first_attempt = true;
+    let dir = loop {
+        match unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        } {
+            Ok(h) => break h,
+            Err(e) => {
+                if first_attempt {
+                    log::warn!("Failed to open watch handle for {path:?} (will retry): {e}");
+                    publish_arm_result(&armed, false);
+                    first_attempt = false;
+                }
+                // 停止イベントを待ちながら間隔をあける。Drop 中でも即座に抜けられる。
+                if unsafe { WaitForSingleObject(stop_event, REOPEN_RETRY_MS) } == WAIT_OBJECT_0 {
+                    return;
+                }
+            }
+        }
+    };
+
+    // オープンの完了と停止要求（Drop）は競合し得る。`CreateFileW` のブロック中やリトライ待ちの
+    // タイムアウト直後に停止が要求されていたら、監視 I/O を発行せずここで畳む。これは削減で
+    // あって保証ではない（この確認の直後に要求が来れば、発行済み I/O は従来どおり下のループの
+    // 停止観測 → `CancelIoEx` が畳む）。
+    if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
+        publish_arm_result(&armed, false);
+        unsafe {
+            let _ = CloseHandle(dir);
+        }
+        return;
+    }
 
     // overlapped 完了用の自動リセットイベント。WaitForMultipleObjects 後に自動でリセットされる。
     let io_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
@@ -532,8 +623,11 @@ mod tests {
     }
 
     /// Issue #572 関連スモークテスト: 監視中ディレクトリ自身が削除されても、`watch_loop` が
-    /// 暴走（`FsEvent::Overflow` 無限蓄積）せず `Drop`（= 停止イベント発火 + ワーカースレッド
-    /// `join`）が短時間で完了することを確認する。
+    /// 暴走（`FsEvent::Overflow` 無限蓄積）せずワーカースレッドが短時間で終了することを確認する。
+    ///
+    /// `Drop` は join をワーカー回収スレッドへ任せて即復帰する (#1214) ため、Drop の完了では
+    /// 暴走を検出できない。ワーカーの終了そのものを「ワーカーが持つ `events` の clone が
+    /// 手放され `strong_count` が 1 に戻る」ことで観測する。
     ///
     /// 注意: #572 の本質的な暴走は、削除済みハンドルへの `ReadDirectoryChangesW` が即時
     /// **エラー**完了し続けることで起きる（`GetOverlappedResult` がエラーを返す経路）。この
@@ -544,7 +638,7 @@ mod tests {
     #[test]
     fn drop_completes_promptly_when_watched_dir_deleted() {
         use std::sync::{Arc, Mutex};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let dir = tempfile::tempdir().unwrap();
         let watched = dir.path().join("watched");
@@ -567,20 +661,91 @@ mod tests {
         // となり、保留中の I/O がエラー完了する）。
         std::fs::remove_dir_all(&watched).unwrap();
 
-        // 別スレッドで Drop（= join）を実行し、タイムアウト内に完了することを確認する。
-        // 暴走していると join が返らず、recv_timeout が失敗してテストが落ちる。
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            drop(watcher);
-            let _ = tx.send(());
-        });
-        assert!(
-            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
-            "DirectoryWatcher::drop hung: watch_loop spun on the deleted directory"
+        // Drop は即復帰する。暴走していると watch_loop が回り続け events の clone が手放されず、
+        // タイムアウトまで strong_count が下がらないことで検出される。
+        drop(watcher);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&events) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            Arc::strong_count(&events),
+            1,
+            "watch_loop did not exit: it spun on the deleted directory"
         );
 
         // 暴走していれば Overflow が無限に積まれる。健全なら高々数件。
         let count = events.lock().unwrap().len();
         assert!(count < 1000, "watch_loop accumulated {count} events (spin)");
+    }
+
+    /// 監視ハンドルのオープンは**呼び出しスレッドで行わない** (#1214)。
+    ///
+    /// 実在しないパスを渡す。同期実装なら `CreateFileW` がその場で失敗し `new()` が `Err` を
+    /// 返すため、`Ok` で復帰すること自体がオープンが呼び出しスレッドから外れている検出になる
+    /// （ローカルの速い FS でも非同期性を検出できる #1192/#1198 型のテスト）。オープン失敗は
+    /// arming 失敗として現れ、タイムアウト満了を待たずに `false` が確定する。
+    #[test]
+    fn new_does_not_open_handle_on_caller_thread() {
+        use std::time::Duration;
+
+        // tempdir を作って即削除し、「確実に存在しない」パスを得る。
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        drop(dir);
+
+        let watcher = DirectoryWatcher::new(&missing, Box::new(|| {}), None)
+            .expect("new() must not touch the filesystem on the caller thread");
+        assert!(
+            !watcher.wait_until_armed(Duration::from_secs(10)),
+            "arming must fail for a missing path"
+        );
+    }
+
+    /// オープンに失敗した監視は、ワーカーがリトライして**自力で回復する** (#1214, PR#1218 P2)。
+    ///
+    /// 非同期化でオープン失敗は呼び出し側から観測できず（`Err` は返らない）、呼び出し側の
+    /// 「同一パスなら張り替えない」ガードにより refresh でも再試行されない。同期オープン時代の
+    /// `Err` → 監視なしフォールバック → refresh のたび再試行、という回復経路の代わりが
+    /// このリトライで、一時的に開けなかった対象が後から現れれば監視が立ち上がることを見る。
+    #[test]
+    fn worker_retries_open_until_directory_appears() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let watched = root.path().join("late");
+
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_cb = notified.clone();
+        let watcher = DirectoryWatcher::new(
+            &watched,
+            Box::new(move || notified_cb.store(true, Ordering::SeqCst)),
+            None,
+        )
+        .expect("watcher creation");
+        // 初回試行の失敗は arming 失敗として確定する（回復してもこの観測点は覆さない）。
+        assert!(
+            !watcher.wait_until_armed(Duration::from_secs(10)),
+            "arming must fail while the directory does not exist"
+        );
+
+        // 監視対象が現れる。以後のリトライでハンドルが開き、監視が立ち上がる。
+        std::fs::create_dir(&watched).unwrap();
+
+        // 立ち上がりの正確な瞬間は観測できない（armed は false で確定済み）ので、変更を
+        // 起こし続けながら通知をポーリングで待つ。1 回だけの作成だと「監視が張られる前」に
+        // 落ちて取りこぼされ、リトライが機能していても偽赤になる。
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut i = 0;
+        while !notified.load(Ordering::SeqCst) && Instant::now() < deadline {
+            let _ = std::fs::write(watched.join(format!("f{i}.txt")), b"x");
+            i += 1;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            notified.load(Ordering::SeqCst),
+            "watcher did not recover after the watched directory appeared"
+        );
     }
 }
