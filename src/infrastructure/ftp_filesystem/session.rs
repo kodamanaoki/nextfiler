@@ -202,7 +202,9 @@ fn authenticate(
             };
             (user, "anonymous@nextfiler".to_string())
         }
-        Some(Credential::PrivateKey { .. }) | Some(Credential::Oauth(_)) => {
+        Some(Credential::PrivateKey { .. })
+        | Some(Credential::SshAgent { .. })
+        | Some(Credential::Oauth(_)) => {
             return Err(AppError::AuthenticationError(
                 "FTP requires a username/password or anonymous login".to_string(),
             ));

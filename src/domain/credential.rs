@@ -14,6 +14,8 @@ pub enum CredentialKind {
     UsernamePassword,
     /// 秘密鍵ファイル + パスフレーズ（SFTP 等）。
     PrivateKey,
+    /// SSH エージェント（OpenSSH agent / Pageant）に署名を委ねる（SFTP、#949）。
+    SshAgent,
     /// OAuth 2.0 トークン（クラウドストレージ）。
     Oauth,
 }
@@ -49,6 +51,9 @@ pub enum Credential {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         passphrase: Option<String>,
     },
+    /// SSH エージェント認証（#949）。鍵も署名鍵の所在もエージェントが持つため、
+    /// この variant 自体は**秘匿情報を含まない**（ユーザー名のみ）。
+    SshAgent { username: String },
     /// OAuth 2.0 トークン。既存の [`AuthToken`] をそのまま保持する。
     Oauth(AuthToken),
 }
@@ -59,6 +64,7 @@ impl Credential {
         match self {
             Credential::UsernamePassword { .. } => CredentialKind::UsernamePassword,
             Credential::PrivateKey { .. } => CredentialKind::PrivateKey,
+            Credential::SshAgent { .. } => CredentialKind::SshAgent,
             Credential::Oauth(_) => CredentialKind::Oauth,
         }
     }
@@ -67,7 +73,8 @@ impl Credential {
     pub fn username(&self) -> Option<&str> {
         match self {
             Credential::UsernamePassword { username, .. }
-            | Credential::PrivateKey { username, .. } => Some(username.as_str()),
+            | Credential::PrivateKey { username, .. }
+            | Credential::SshAgent { username } => Some(username.as_str()),
             Credential::Oauth(_) => None,
         }
     }
@@ -123,6 +130,11 @@ mod tests {
         };
         assert_eq!(pk.kind(), CredentialKind::PrivateKey);
 
+        let agent = Credential::SshAgent {
+            username: "u".to_string(),
+        };
+        assert_eq!(agent.kind(), CredentialKind::SshAgent);
+
         let oauth = Credential::Oauth(sample_oauth_token());
         assert_eq!(oauth.kind(), CredentialKind::Oauth);
     }
@@ -142,6 +154,11 @@ mod tests {
             passphrase: Some("pp".to_string()),
         };
         assert_eq!(pk.username(), Some("bob"));
+
+        let agent = Credential::SshAgent {
+            username: "carol".to_string(),
+        };
+        assert_eq!(agent.username(), Some("carol"));
 
         let oauth = Credential::Oauth(sample_oauth_token());
         assert_eq!(oauth.username(), None);
@@ -175,6 +192,30 @@ mod tests {
         let json = serde_json::to_string(&cred).unwrap();
         let restored: Credential = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, cred);
+    }
+
+    #[test]
+    fn test_ssh_agent_roundtrip() {
+        let cred = Credential::SshAgent {
+            username: "carol".to_string(),
+        };
+        let json = serde_json::to_string(&cred).unwrap();
+        let restored: Credential = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, cred);
+    }
+
+    #[test]
+    fn test_ssh_agent_carries_no_secret() {
+        // エージェント認証は鍵も署名もエージェント側にあるため、永続化 JSON に
+        // 秘匿情報（パスワード／パスフレーズ／鍵パス）が現れないことを固定する。
+        let cred = Credential::SshAgent {
+            username: "carol".to_string(),
+        };
+        let value: serde_json::Value = serde_json::to_value(&cred).unwrap();
+        assert_eq!(value["type"], "SshAgent");
+        let data = value["data"].as_object().unwrap();
+        assert_eq!(data.len(), 1, "SshAgent must carry username only: {data:?}");
+        assert_eq!(data["username"], "carol");
     }
 
     #[test]

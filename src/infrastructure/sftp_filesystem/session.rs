@@ -1,7 +1,7 @@
 //! SSH 接続の確立と SFTP セッション（#539）。
 //!
 //! russh でホストへ接続し、ホスト鍵を [`KnownHostsStore`] で検証（TOFU）してから
-//! パスワード／秘密鍵で認証し、`sftp` サブシステムを開いて
+//! パスワード／秘密鍵／SSH エージェント（#949）で認証し、`sftp` サブシステムを開いて
 //! [`russh_sftp::client::SftpSession`] を得る。すべて async のため、呼び出し側
 //! （[`super::provider::SftpProvider`]）が所有する tokio ランタイム上で `block_on`
 //! して同期の [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider)
@@ -9,10 +9,12 @@
 
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
+use crate::infrastructure::sftp_filesystem::agent::{DynAgentClient, connect_agent};
 use crate::infrastructure::sftp_filesystem::host_key::{
     CapturedHostKey, HostKeyStatus, KnownHostsStore,
 };
 use russh::client::{self, Handle};
+use russh::keys::agent::AgentIdentity;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, load_secret_key};
 use russh_sftp::client::SftpSession as RusshSftpSession;
 use std::io::ErrorKind;
@@ -29,7 +31,7 @@ pub(crate) enum HostKeyMode {
 }
 
 /// russh のクライアントハンドラー。ホスト鍵検証を [`KnownHostsStore`] へ委ねる。
-struct ClientHandler {
+pub(crate) struct ClientHandler {
     known_hosts: Arc<KnownHostsStore>,
     host: String,
     port: u16,
@@ -127,30 +129,7 @@ pub(crate) async fn establish(
     known_hosts: Arc<KnownHostsStore>,
     connect_timeout: Duration,
 ) -> Result<SftpSession, AppError> {
-    let captured: Arc<Mutex<Option<CapturedHostKey>>> = Arc::new(Mutex::new(None));
-    let handler = ClientHandler {
-        known_hosts,
-        host: host.to_string(),
-        port,
-        mode: HostKeyMode::Strict,
-        captured: captured.clone(),
-    };
-
-    // 接続確立に上限を設ける（無応答サーバーでのハングを防ぐ）。
-    let connect_fut = client::connect(config, (host, port), handler);
-    let mut handle = match tokio::time::timeout(connect_timeout, connect_fut).await {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(e)) => {
-            // 接続失敗。ホスト鍵拒否（未知／不一致）なら分かりやすいメッセージにする。
-            return Err(map_connect_error(e, &captured));
-        }
-        Err(_elapsed) => {
-            return Err(AppError::Io(std::io::Error::new(
-                ErrorKind::TimedOut,
-                format!("SFTP connect timed out: {host}:{port}"),
-            )));
-        }
-    };
+    let mut handle = connect_handle(config, host, port, known_hosts, connect_timeout).await?;
 
     authenticate(&mut handle, user, credential).await?;
 
@@ -167,7 +146,38 @@ pub(crate) async fn establish(
     Ok(SftpSession { _ssh: handle, sftp })
 }
 
-/// パスワード／秘密鍵で認証する。SFTP は資格情報必須（匿名・OAuth は非対応）。
+/// ホストへ接続し、ホスト鍵検証（[`HostKeyMode::Strict`]）まで済ませたハンドルを返す
+/// （認証は行わない）。[`establish`] の前半で、認証方式ごとのテストからも使う。
+pub(crate) async fn connect_handle(
+    config: Arc<client::Config>,
+    host: &str,
+    port: u16,
+    known_hosts: Arc<KnownHostsStore>,
+    connect_timeout: Duration,
+) -> Result<Handle<ClientHandler>, AppError> {
+    let captured: Arc<Mutex<Option<CapturedHostKey>>> = Arc::new(Mutex::new(None));
+    let handler = ClientHandler {
+        known_hosts,
+        host: host.to_string(),
+        port,
+        mode: HostKeyMode::Strict,
+        captured: captured.clone(),
+    };
+
+    // 接続確立に上限を設ける（無応答サーバーでのハングを防ぐ）。
+    let connect_fut = client::connect(config, (host, port), handler);
+    match tokio::time::timeout(connect_timeout, connect_fut).await {
+        Ok(Ok(handle)) => Ok(handle),
+        // 接続失敗。ホスト鍵拒否（未知／不一致）なら分かりやすいメッセージにする。
+        Ok(Err(e)) => Err(map_connect_error(e, &captured)),
+        Err(_elapsed) => Err(AppError::Io(std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("SFTP connect timed out: {host}:{port}"),
+        ))),
+    }
+}
+
+/// パスワード／秘密鍵／SSH エージェントで認証する。SFTP は資格情報必須（匿名・OAuth は非対応）。
 async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     user: &str,
@@ -208,9 +218,14 @@ async fn authenticate(
                 .map_err(map_ssh_error)?
                 .success()
         }
+        Some(Credential::SshAgent { username }) => {
+            let user = resolve_user(user, username)?;
+            let mut agent = connect_agent().await?;
+            return authenticate_with_agent(handle, user, &mut agent).await;
+        }
         Some(Credential::Oauth(_)) | None => {
             return Err(AppError::AuthenticationError(
-                "SFTP requires a password or private key credential".to_string(),
+                "SFTP requires a password, private key, or SSH agent credential".to_string(),
             ));
         }
     };
@@ -222,6 +237,74 @@ async fn authenticate(
             "SFTP authentication failed (credentials rejected)".to_string(),
         ))
     }
+}
+
+/// SSH エージェントが保持する鍵で公開鍵認証を行う（#949）。
+///
+/// エージェントは複数の鍵を持ちうるが、サーバーがどれを受け入れるかは事前に分からないため、
+/// `ssh` と同じく**保持順に 1 つずつ試す**。署名そのものはエージェント側で行われるため、
+/// 秘密鍵はこのプロセスに入らない。
+///
+/// 署名要求が失敗した場合（エージェントの確認ダイアログ拒否・鍵の削除など）は次の鍵へ進まず
+/// 中断する。russh は署名を返さずに抜けるため、その接続の認証ステートマシンは途中のままになり、
+/// 同じハンドルで次の鍵を試しても結果が信用できないため。
+pub(crate) async fn authenticate_with_agent(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    agent: &mut DynAgentClient,
+) -> Result<(), AppError> {
+    let identities = agent.request_identities().await.map_err(|e| {
+        AppError::AuthenticationError(format!("failed to list SSH agent identities: {e}"))
+    })?;
+    if identities.is_empty() {
+        return Err(AppError::AuthenticationError(
+            "the SSH agent holds no identity (add one with `ssh-add`)".to_string(),
+        ));
+    }
+
+    // RSA 鍵はサーバーが受け入れる最良のハッシュ（rsa-sha2-256/512）を選ぶ。非 RSA 鍵では
+    // russh が署名要求のフラグを 0 に落とすため、そのまま渡してよい。
+    let hash_alg: Option<HashAlg> = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+
+    for identity in &identities {
+        let result = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                handle
+                    .authenticate_publickey_with(user, key.clone(), hash_alg, agent)
+                    .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                handle
+                    .authenticate_certificate_with(user, certificate.clone(), hash_alg, agent)
+                    .await
+            }
+        };
+        match result {
+            Ok(result) if result.success() => return Ok(()),
+            Ok(_) => {
+                log::debug!(
+                    "SFTP agent auth: server rejected identity '{}'",
+                    identity.comment()
+                );
+            }
+            Err(e) => {
+                return Err(AppError::AuthenticationError(format!(
+                    "SSH agent failed to sign with identity '{}': {e}",
+                    identity.comment()
+                )));
+            }
+        }
+    }
+
+    Err(AppError::AuthenticationError(format!(
+        "SFTP authentication failed (the server rejected all {} SSH agent identities)",
+        identities.len()
+    )))
 }
 
 /// 接続に使うユーザー名を決める。プロファイル（URL）のユーザーを優先し、空なら資格情報側を使う。
