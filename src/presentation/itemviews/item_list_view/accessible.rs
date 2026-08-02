@@ -578,8 +578,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         let hwnd = self.hwnd;
         self.with_state(|state| match target {
             Target::Container => {
-                // 読み取り専用ではないが、一覧そのものは編集対象ではないので READONLY を立てる
-                // （Explorer のリストビューと同じ表明）。
+                // 一覧そのものはテキスト入力の対象ではないので READONLY を立てる（Explorer の
+                // リストビューと同じ表明）。行の選択・実行はできるが、それは READONLY と両立する。
                 let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
                 Ok(variant_i4(
                     (container_state(state.mode, view_has_focus(hwnd), visible)
