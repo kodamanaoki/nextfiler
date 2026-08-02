@@ -349,15 +349,12 @@ fn common_property(
 ) -> VARIANT {
     match property {
         UIA_ControlTypePropertyId => variant_i4(model::control_type(state.mode, element).0),
-        // 支援技術の既定ビュー（コントロールビュー・コンテンツビュー）の両方へ出す。
-        UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => variant_bool(true),
+        // コントロールビューには全要素が出る。コンテンツビューからは列ヘッダーだけを外す。
+        UIA_IsControlElementPropertyId => variant_bool(true),
+        UIA_IsContentElementPropertyId => variant_bool(model::is_content_element(element)),
         UIA_IsEnabledPropertyId => variant_bool(true),
         UIA_IsOffscreenPropertyId => variant_bool(is_offscreen(hwnd, state, element)),
-        // フォーカスを受け取れるのはビュー自身と行だけ。ヘッダーとセルは Tab でも矢印でも
-        // 到達できないので、立てると支援技術が「移せる」と誤解する。
-        UIA_IsKeyboardFocusablePropertyId => {
-            variant_bool(matches!(element, Element::Root | Element::Row(_)))
-        }
+        UIA_IsKeyboardFocusablePropertyId => variant_bool(model::is_keyboard_focusable(element)),
         UIA_HasKeyboardFocusPropertyId => variant_bool(has_keyboard_focus(hwnd, state, element)),
         _ => variant_empty(),
     }
@@ -384,9 +381,9 @@ fn has_keyboard_focus(hwnd: HWND, state: &ViewState, element: Element) -> bool {
 
 /// `WM_GETOBJECT`（`UiaRootObjectId`）への応答。
 ///
-/// ルートプロバイダは `ViewState` に 1 つだけ持って使い回す。`WM_DESTROY` で
-/// [`on_destroy`] が同じオブジェクトを `UiaDisconnectProvider` へ渡せるようにするため
-/// （UIA へ渡した木を確実に切り離すには、渡したのと同じプロバイダが要る）。
+/// ルートプロバイダは `ViewState` に 1 つだけ持って使い回す。UIA はこれを何度も要求するので
+/// 都度作ると無駄が出るのと、`WM_DESTROY` で [`on_destroy`] が**渡したのと同じオブジェクト**を
+/// `UiaDisconnectProvider` へ渡せるようにするため。
 pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(root) = cached_root(hwnd) else {
         return LRESULT(0);
@@ -451,10 +448,15 @@ pub(super) fn notify_changes(hwnd: HWND, events: accessible::PendingEvents) {
     }
 }
 
-/// `WM_DESTROY` の先頭で呼ぶ。UIA へ渡した木を切り離す。
+/// `WM_DESTROY` の先頭で呼ぶ。UIA へ渡した木を切り離すよう頼む。
 ///
 /// `ViewState` がまだ生きているうちに呼ぶこと。`GWLP_USERDATA` を 0 にした後だと
-/// `UiaDisconnectProvider` がプロバイダからランタイム ID を引けず、切り離しが空振りする。
+/// `UiaDisconnectProvider` がプロバイダを辿れず、確実に空振りする。
+///
+/// **best-effort**。ルートは自前のランタイム ID を持たない（ホストの HWND ベース ID を使う）ので、
+/// UIA 側が切り離しに失敗し得る。失敗しても、破棄後のプロバイダへの呼び出しは
+/// `UIA_E_ELEMENTNOTAVAILABLE` を返す（モジュール冒頭「寿命と再入」）ため、クライアントから見た
+/// 最終的な状態は同じ。差は「いつ気付くか」だけなので、失敗は握り潰してよい。
 pub(super) fn on_destroy(hwnd: HWND) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;

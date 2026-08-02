@@ -245,6 +245,24 @@ pub(super) fn control_type(mode: ViewMode, element: Element) -> UIA_CONTROLTYPE_
     }
 }
 
+/// 支援技術の「コンテンツビュー」に出す要素か。
+///
+/// 列ヘッダーは表の**構造**であって中身ではない（UIA の Header / HeaderItem コントロール型は
+/// `IsContentElement = false` が規約）。コンテンツとして出すと、一覧を読み進めるたびに列名が
+/// 項目として読み上げられる。コントロールビューには残るので、`GetColumnHeaders` から辿る経路や
+/// 「どの列の値か」の解決には影響しない。
+pub(super) fn is_content_element(element: Element) -> bool {
+    !matches!(element, Element::Header | Element::HeaderItem(_))
+}
+
+/// キーボードフォーカスを受け取れる要素か。
+///
+/// フォーカスの単位はビュー自身と行だけ。ヘッダーとセルは Tab でも矢印でも到達できないので、
+/// 立てると支援技術が「そこへフォーカスを移せる」と誤解して行き止まりを作る。
+pub(super) fn is_keyboard_focusable(element: Element) -> bool {
+    matches!(element, Element::Root | Element::Row(_))
+}
+
 /// 行の補足情報（種類・サイズ・更新日時）を `FullDescription` として載せるか。
 ///
 /// 列を公開するモード（List）では載せない。同じ値が列セルとしても並ぶため、載せると支援技術が
@@ -642,6 +660,34 @@ mod tests {
             control_type(ViewMode::List, Element::Cell { row: 0, column: 0 }),
             UIA_TextControlTypeId
         );
+    }
+
+    #[test]
+    fn only_the_column_headers_are_kept_out_of_the_content_view() {
+        // 列名は表の構造。コンテンツに混ぜると一覧を読み進めるたびに項目として読み上げられる。
+        assert!(!is_content_element(Element::Header));
+        assert!(!is_content_element(Element::HeaderItem(0)));
+        for element in [
+            Element::Root,
+            Element::Row(0),
+            Element::Cell { row: 0, column: 0 },
+        ] {
+            assert!(is_content_element(element), "{element:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_view_and_its_rows_take_keyboard_focus() {
+        assert!(is_keyboard_focusable(Element::Root));
+        assert!(is_keyboard_focusable(Element::Row(3)));
+        // ヘッダーとセルはキーボードで到達できない。立てると支援技術が行き止まりへ誘導する。
+        for element in [
+            Element::Header,
+            Element::HeaderItem(0),
+            Element::Cell { row: 0, column: 0 },
+        ] {
+            assert!(!is_keyboard_focusable(element), "{element:?}");
+        }
     }
 
     #[test]
