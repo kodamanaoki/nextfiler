@@ -165,7 +165,14 @@ impl DirectoryWatcher {
         let thread = std::thread::Builder::new()
             .name("nf-dir-watch".to_string())
             .spawn(move || {
-                watch_loop(wide, path_for_log, stop_raw, on_change, events, armed_worker);
+                watch_loop(
+                    wide,
+                    path_for_log,
+                    stop_raw,
+                    on_change,
+                    events,
+                    armed_worker,
+                );
             });
         let thread = match thread {
             Ok(t) => t,
