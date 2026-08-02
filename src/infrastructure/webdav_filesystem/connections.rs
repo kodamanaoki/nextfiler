@@ -70,11 +70,9 @@ fn user_password(credential: Option<&Credential>) -> Result<(String, Option<Stri
         None => Ok((String::new(), None)),
         Some(Credential::PrivateKey { .. })
         | Some(Credential::SshAgent { .. })
-        | Some(Credential::Oauth(_)) => {
-            Err(AppError::AuthenticationError(
-                "WebDAV requires a username/password or anonymous access".to_string(),
-            ))
-        }
+        | Some(Credential::Oauth(_)) => Err(AppError::AuthenticationError(
+            "WebDAV requires a username/password or anonymous access".to_string(),
+        )),
     }
 }
 

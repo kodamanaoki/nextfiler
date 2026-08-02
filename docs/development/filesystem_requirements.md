@@ -250,7 +250,8 @@ UI スレッドを待たせないこと。
 |------|----------|
 | クレート | `russh` 0.62 + `russh-sftp` 2.3（純 Rust・async・既存 `ring` を再利用し新規 C 依存なし） |
 | `Session` | SSH 接続ハンドル + 開いた `SftpSession` サブシステム |
-| `connect` | `Credential::PrivateKey`（鍵+パスフレーズ）/ `UsernamePassword` で認証。ホスト鍵は known_hosts で TOFU 検証。`timeout` を接続確立に適用（SSH トランス層は keepalive で上限化） |
+| `connect` | `Credential::PrivateKey`（鍵+パスフレーズ）/ `UsernamePassword` / `SshAgent`（#949）で認証。ホスト鍵は known_hosts で TOFU 検証。`timeout` を接続確立に適用（SSH トランス層は keepalive で上限化） |
+| エージェント認証（#949） | `sftp_filesystem::agent` が `SSH_AUTH_SOCK` → OpenSSH の既定パイプ `\\.\pipe\openssh-ssh-agent` → Pageant の順に接続。`AgentClient` は russh の `Signer` 実装のため `authenticate_publickey_with` へそのまま渡す。サーバーがどの鍵を受け入れるかは事前に分からないため、`ssh` と同じくエージェントが返す順に 1 本ずつ試す。秘密鍵はプロセスに入らない（署名はエージェント側） |
 | `list_dir` / `stat` | `SftpSession::read_dir` / `metadata` |
 | `open_read` | `SftpSession::open` の `File` を `SftpReader`（`Read`）で包み `SessionLease` で 1 本占有（健全終了でプール返却／I/O 失敗時 `lease.poison()`） |
 | `open_write` | `SftpSession::create`（`CREATE\|TRUNCATE\|WRITE`）の `File` を `SftpWriter`（`Write`）で包む。`flush` で ack をドレインし耐久性を確保。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |

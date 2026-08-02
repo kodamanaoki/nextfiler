@@ -15,6 +15,7 @@ Domain
   Credential (enum)                src/domain/credential.rs
     ├─ UsernamePassword            ユーザー名 + パスワード（SMB/FTP/WebDAV）
     ├─ PrivateKey                  秘密鍵ファイル + パスフレーズ（SFTP）
+    ├─ SshAgent                    SSH エージェントへ署名委譲（SFTP、#949。秘匿部を持たない）
     └─ Oauth(AuthToken)            OAuth 2.0 トークン（クラウド）
   CredentialKind (enum)            種別のみ（接続プロファイルへ記録）
   CredentialStore (trait)          秘匿部の save/load/delete
