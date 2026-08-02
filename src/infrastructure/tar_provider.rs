@@ -380,14 +380,14 @@ mod tests {
         std::fs::write(path, raw_tar).unwrap();
     }
 
+    /// tar のバイト列をコンテナ形式へ包んで書き出す関数。
+    type ContainerWriter = fn(&Path, &[u8]);
+
     /// `open_tar` が受け付けるコンテナ形式の一覧（拡張子 × エンコーダ）。
     ///
     /// tar 本体の走査ロジックは形式によらず共通で、違うのは外側の伸長器だけ。したがって
     /// どの形式でも同じ木構造が見えることが契約であり、`assert_tar_container` の検証内容も
     /// 形式によらず同一でよい。`open_tar` の分岐を増やしたらここへ 1 行足す。
-    /// tar のバイト列をコンテナ形式へ包んで書き出す関数。
-    type ContainerWriter = fn(&Path, &[u8]);
-
     const CONTAINER_FORMATS: &[(&str, ContainerWriter)] = &[
         ("test.tar", write_plain_tar),
         ("test.tar.gz", create_tar_gz),
