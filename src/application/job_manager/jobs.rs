@@ -2,7 +2,9 @@ use super::file_op;
 use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileTimestamps, ProgressInfo, is_same_filesystem};
+use crate::domain::file_system::{
+    ByteProgressScope, FileTimestamps, ProgressInfo, is_same_filesystem,
+};
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -195,6 +197,7 @@ fn report_item_progress(ctx: &JobContext, total: usize, processed: usize, path: 
         total_bytes: 0,
         processed_bytes: 0,
         current_item_name,
+        byte_scope: ByteProgressScope::Item,
     });
 }
 
@@ -1608,6 +1611,7 @@ impl ApplyViewPropsJob {
                 total_bytes: 0,
                 processed_bytes: 0,
                 current_item_name: crate::fl!("apply-viewprops-progress", count = count),
+                byte_scope: ByteProgressScope::Item,
             });
             self.walk(&child, ctx, false)?;
         }
@@ -1689,6 +1693,7 @@ impl SyncScanJob {
             total_bytes: 0,
             processed_bytes: 0,
             current_item_name: crate::fl!("sync-scan-progress", count = found),
+            byte_scope: ByteProgressScope::Item,
         });
         for (source_child, target_child, relative) in out.descend {
             self.walk(&source_child, &target_child, &relative, case, ctx, false)?;

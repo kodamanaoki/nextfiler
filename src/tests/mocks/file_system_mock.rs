@@ -1,7 +1,8 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
-    ShellActionFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
+    ByteProgressScope, CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink,
+    ProgressInfo, ShellActionFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem,
+    WritableFileSystem,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -115,6 +116,7 @@ fn report_item_progress(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            byte_scope: ByteProgressScope::Item,
         });
     }
 }

@@ -13,8 +13,8 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest, TrashedItem,
-    WebOpenableFileSystem, WritableFileSystem,
+    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest,
+    TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::domain::fs_boundary_path::join_child;
 use crate::infrastructure::async_utils::block_on_async;
@@ -552,6 +552,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 total_bytes: 100,
                 processed_bytes: 0,
                 current_item_name: item_name.clone(),
+                byte_scope: ByteProgressScope::Ratio,
             });
         }
 
@@ -667,6 +668,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                             total_bytes: 100,
                             processed_bytes: 0,
                             current_item_name: item_name.clone(),
+                            byte_scope: ByteProgressScope::Ratio,
                         };
                         if let Some(percent) = monitor_data.percentage_complete {
                             progress.processed_bytes = percent.round() as u64;
@@ -690,6 +692,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 total_bytes: 100,
                 processed_bytes: 100,
                 current_item_name: item_name,
+                byte_scope: ByteProgressScope::Ratio,
             });
         }
 
@@ -1207,12 +1210,29 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                 }
 
                 // 各ファイル移動前に 0% を通知してダイアログを早期生成させる。
-                notify_progress(progress_callback, total, i, 1, 0, item_name.clone());
+                // 0/1 は実バイトでなく「そのファイルが済んだか」の代用スケール（#904）。
+                notify_progress(
+                    progress_callback,
+                    total,
+                    i,
+                    1,
+                    0,
+                    item_name.clone(),
+                    ByteProgressScope::Ratio,
+                );
 
                 self.move_item_async(src, dest, new_name.as_deref(), overwrite)
                     .await?;
 
-                notify_progress(progress_callback, total, i + 1, 1, 1, item_name);
+                notify_progress(
+                    progress_callback,
+                    total,
+                    i + 1,
+                    1,
+                    1,
+                    item_name,
+                    ByteProgressScope::Ratio,
+                );
             }
             Ok(())
         })?

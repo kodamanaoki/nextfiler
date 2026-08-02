@@ -343,6 +343,7 @@ fn test_handle_file_op_progress_creates_dialog() {
             total_bytes: 1000,
             processed_bytes: 200,
             current_item_name: "file.txt".to_string(),
+            byte_scope: nextfiler::domain::file_system::ByteProgressScope::Item,
         },
     };
 
@@ -353,6 +354,37 @@ fn test_handle_file_op_progress_creates_dialog() {
     );
 
     assert!(state.ui.progress_dialog.is_some());
+}
+
+/// 進捗が届くたびに速度・残り時間の行へ配線されていること（#904）。
+///
+/// 推定できるかどうか（＝中身が空か）は時刻に依存するので問わない。ここで固定するのは
+/// **毎回 `set_rate` が呼ばれる**こと。呼ばれなくなると、止まった転送に古い速度が
+/// 残り続ける（行を消す唯一の経路がこの呼び出し）。
+#[test]
+fn test_handle_file_op_progress_updates_the_rate_line() {
+    let (mut state, _, dialog_service) = setup_window_state();
+
+    for processed in [200u64, 400] {
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ProgressPayload {
+                job_id: JobId::from_raw(1),
+                info: nextfiler::domain::file_system::ProgressInfo {
+                    total_items: 1,
+                    processed_items: 0,
+                    total_bytes: 1000,
+                    processed_bytes: processed,
+                    current_item_name: "file.txt".to_string(),
+                    byte_scope: nextfiler::domain::file_system::ByteProgressScope::Job,
+                },
+            },
+        );
+    }
+
+    let texts = dialog_service.progress_rate_texts.lock().unwrap().clone();
+    assert_eq!(texts.len(), 2, "進捗のたびに行を更新していない: {texts:?}");
 }
 
 #[test]

@@ -436,6 +436,15 @@ label-skip-button = Skip button
 
 progress-dialog-title-default = File Operation
 progress-dialog-cancelling = Cancelling...
+# Transfer speed / time remaining in the progress dialog (#904). Speed is shown only for
+# transfers whose byte totals are known.
+progress-speed = {$size}/s
+progress-eta = {$time} left
+progress-rate-line = {$speed}  {$eta}
+duration-hours-minutes = about {$hours} hr {$minutes} min
+duration-minutes = about {$minutes} min
+duration-minutes-seconds = about {$minutes} min {$seconds} sec
+duration-seconds = about {$seconds} sec
 progress-operation-copy = Copying...
 progress-operation-move = Moving...
 progress-operation-delete = Deleting...

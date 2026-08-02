@@ -24,8 +24,8 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo, TransferDest,
-    TrashedItem, WritableFileSystem,
+    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo,
+    TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
@@ -379,6 +379,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 total_bytes: 0,
                 processed_bytes: 0,
                 current_item_name: name.to_string(),
+                byte_scope: ByteProgressScope::Item,
             });
         }
     }

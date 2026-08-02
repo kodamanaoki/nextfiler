@@ -80,6 +80,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             progress_dialog: None,
             progress_dialog_job: None,
             progress_dialog_shown: false,
+            progress_rate: Default::default(),
             current_op_label: None,
             pending_op_labels: Default::default(),
             pending_apply_view_props: Default::default(),

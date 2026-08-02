@@ -435,6 +435,14 @@ label-skip-button = スキップボタン
 
 progress-dialog-title-default = ファイル操作
 progress-dialog-cancelling = キャンセル処理中...
+# 進捗ダイアログの転送速度・残り時間（#904）。速度は総バイト量が分かる転送でのみ出す。
+progress-speed = {$size}/秒
+progress-eta = 残り {$time}
+progress-rate-line = {$speed}　{$eta}
+duration-hours-minutes = 約 {$hours} 時間 {$minutes} 分
+duration-minutes = 約 {$minutes} 分
+duration-minutes-seconds = 約 {$minutes} 分 {$seconds} 秒
+duration-seconds = 約 {$seconds} 秒
 progress-operation-copy = コピー中...
 progress-operation-move = 移動中...
 progress-operation-delete = 削除中...

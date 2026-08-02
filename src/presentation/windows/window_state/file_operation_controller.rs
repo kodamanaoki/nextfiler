@@ -8,6 +8,7 @@ use super::undo_controller::UndoController;
 use super::{WindowState, layout_controller::LayoutController};
 use crate::application::job_manager::file_op::{self, CompletionRoute};
 use crate::domain::error::AppError;
+use crate::domain::file_system::ProgressInfo;
 use crate::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use windows::Win32::Foundation::HWND;
@@ -152,6 +153,8 @@ impl FileOperationController {
         }
         state.ui.progress_dialog_shown = false;
         state.ui.progress_dialog_job = None;
+        // 次のジョブへ累積を持ち越さない（持ち越すと速度が実際より高く出る）。
+        state.ui.progress_rate = Default::default();
     }
 
     pub(self) fn refresh_ui_after_op(state: &mut WindowState, hwnd: HWND) {
@@ -272,6 +275,7 @@ impl FileOperationController {
             let _ = dialog.show(&title, &op, state.ui.theme_state.h_font.unwrap_or_default());
             state.ui.progress_dialog = Some(dialog);
             state.ui.progress_dialog_job = Some(job_id);
+            state.ui.progress_rate = Default::default();
         }
 
         // 実際の処理が始まったとき（processed > 0 またはファイルサイズが判明）に初めてダイアログを表示する。
@@ -287,9 +291,32 @@ impl FileOperationController {
             state.ui.progress_dialog_shown = true;
         }
 
+        // 速度・残り時間は進捗が届いた時刻で推定する（#904）。
+        let rate_line = Self::rate_line(
+            &mut state.ui.progress_rate,
+            std::time::Instant::now(),
+            &info,
+        );
         if let Some(dialog) = &state.ui.progress_dialog {
             dialog.set_progress(&info);
+            dialog.set_rate(&rate_line);
         }
+    }
+
+    /// 進捗 1 件から「速度・残り時間」の表示行を作る（#904）。
+    ///
+    /// まだ推定できない間（観測時間が足りない）と、バイト進捗を持たない転送では
+    /// **空文字**を返す。呼び出し側はそれをそのまま流し、行を空のまま保つ
+    /// （前の値を残すと、止まった転送で古い速度が出たままになる）。
+    fn rate_line(
+        estimator: &mut crate::application::transfer_rate::TransferRateEstimator,
+        now: std::time::Instant,
+        info: &ProgressInfo,
+    ) -> String {
+        estimator
+            .observe(now, info)
+            .map(|rate| crate::presentation::utils::format_transfer_rate(&rate))
+            .unwrap_or_default()
     }
 
     /// ダイアログに表示する操作ラベルを組み立てる。
@@ -337,6 +364,68 @@ mod tests {
     use crate::tests::mocks::ui_mock::MockViewFactory;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    fn progress_info(
+        total_items: usize,
+        total_bytes: u64,
+        processed_bytes: u64,
+        byte_scope: crate::domain::file_system::ByteProgressScope,
+    ) -> ProgressInfo {
+        ProgressInfo {
+            total_items,
+            processed_items: 0,
+            total_bytes,
+            processed_bytes,
+            current_item_name: "big.bin".to_string(),
+            byte_scope,
+        }
+    }
+
+    #[test]
+    fn rate_line_is_empty_until_the_estimate_is_available() {
+        use crate::application::transfer_rate::TransferRateEstimator;
+        use crate::domain::file_system::ByteProgressScope;
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        // 1 点目は観測時間ゼロ＝まだ推定できない。行は空のままにする。
+        assert_eq!(
+            FileOperationController::rate_line(
+                &mut est,
+                base,
+                &progress_info(1, 100 << 20, 0, ByteProgressScope::Job)
+            ),
+            ""
+        );
+        // 1 秒ぶん観測すれば行が埋まる。
+        let line = FileOperationController::rate_line(
+            &mut est,
+            base + Duration::from_secs(1),
+            &progress_info(1, 100 << 20, 10 << 20, ByteProgressScope::Job),
+        );
+        assert!(!line.is_empty(), "推定できたのに行が空のまま");
+    }
+
+    #[test]
+    fn rate_line_stays_empty_for_transfers_without_byte_progress() {
+        use crate::application::transfer_rate::TransferRateEstimator;
+        use crate::domain::file_system::ByteProgressScope;
+        use std::time::{Duration, Instant};
+
+        // 件数だけを通知する FS（WebDAV / 接続型 / ローカルのフォルダー込みコピー）は
+        // バイト量を持たない。いくら時間が経っても速度は出さない。
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        for secs in 0..5 {
+            let line = FileOperationController::rate_line(
+                &mut est,
+                base + Duration::from_secs(secs),
+                &progress_info(5, 0, 0, ByteProgressScope::Item),
+            );
+            assert_eq!(line, "", "{secs} 秒目");
+        }
+    }
 
     /// 単一ソース化 (#625): 1 件を選択状態にした MockListView を作る。items はモデル経由で
     /// 供給する（`set_model` は選択をリセットするため、チェック設定はその後に行う）。
@@ -500,6 +589,7 @@ mod tests {
             progress_dialog: None,
             progress_dialog_job: None,
             progress_dialog_shown: false,
+            progress_rate: Default::default(),
             current_op_label: None,
             pending_op_labels: Default::default(),
             pending_apply_view_props: Default::default(),

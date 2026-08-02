@@ -31,19 +31,26 @@ const LAYOUT_SHIFT: i32 = OPERATION_LABEL_H + LABEL_TO_CONTENT_MARGIN;
 const ITEM_TEXT_Y: i32 = OPERATION_LABEL_Y + LAYOUT_SHIFT; // 43
 const ITEM_TEXT_H: i32 = 20;
 const PROGRESS_BAR_H: i32 = 20;
+/// 転送速度・残り時間を出す行（#904）。値が無い間は空文字で高さだけ確保する。
+const RATE_TEXT_H: i32 = 20;
 const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
+/// 速度・残り時間の行のコントロール id（100/101/102/103 は既存のラベル・バー）。
+const RATE_TEXT_ID: i32 = 104;
 
 // 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし、96 DPI 基準）
-// ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→separator=12px, separator→button=12px
+// ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→rate=8px, rate→separator=12px,
+// separator→button=12px
 const SINGLE_FILE_BYTES_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
-const SINGLE_FILE_CANCEL_Y: i32 = 115; // SINGLE_FILE_BYTES_BAR_Y(71) + PROGRESS_BAR_H(20) + 12 + 12
-const SINGLE_FILE_DIALOG_HEIGHT: i32 = 157; // SINGLE_FILE_CANCEL_Y(115) + CANCEL_BUTTON_H(30) + 12
+const SINGLE_FILE_RATE_Y: i32 = 99; // SINGLE_FILE_BYTES_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
+const SINGLE_FILE_CANCEL_Y: i32 = 143; // SINGLE_FILE_RATE_Y(99) + RATE_TEXT_H(20) + 12 + 12
+const SINGLE_FILE_DIALOG_HEIGHT: i32 = 185; // SINGLE_FILE_CANCEL_Y(143) + CANCEL_BUTTON_H(30) + 12
 
 // 複数ファイル用ダイアログのレイアウト定数（ファイル数バー + バイトバー、96 DPI 基準）
 const MULTI_FILE_COUNT_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
 const MULTI_FILE_BYTES_BAR_Y: i32 = 99; // MULTI_FILE_COUNT_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
-const MULTI_FILE_CANCEL_Y: i32 = 143; // MULTI_FILE_BYTES_BAR_Y(99) + PROGRESS_BAR_H(20) + 12 + 12
-const MULTI_FILE_DIALOG_HEIGHT: i32 = 185; // MULTI_FILE_CANCEL_Y(143) + CANCEL_BUTTON_H(30) + 12
+const MULTI_FILE_RATE_Y: i32 = 127; // MULTI_FILE_BYTES_BAR_Y(99) + PROGRESS_BAR_H(20) + 8
+const MULTI_FILE_CANCEL_Y: i32 = 171; // MULTI_FILE_RATE_Y(127) + RATE_TEXT_H(20) + 12 + 12
+const MULTI_FILE_DIALOG_HEIGHT: i32 = 213; // MULTI_FILE_CANCEL_Y(171) + CANCEL_BUTTON_H(30) + 12
 
 // ── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
@@ -78,6 +85,24 @@ fn create_item_text(window: HWND, dpi: u32) -> HWND {
             scale_to_dpi(ITEM_TEXT_H, dpi),
         )
         .id(101)
+        .build()
+        .unwrap_or_default()
+}
+
+/// 転送速度・残り時間の行を作る（#904）。値が出るまでは空文字のまま置いておく
+/// （後から高さを変えるとボタン位置まで動くため、最初から場所を確保する）。
+fn create_rate_text(window: HWND, y_base: i32, dpi: u32) -> HWND {
+    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
+        - scale_to_dpi(DIALOG_MARGIN_X, dpi)
+        - scale_to_dpi(MARGIN_RIGHT, dpi);
+    ControlBuilder::new(window, dpi)
+        .rect_raw(
+            scale_to_dpi(DIALOG_MARGIN_X, dpi),
+            scale_to_dpi(y_base, dpi),
+            control_width,
+            scale_to_dpi(RATE_TEXT_H, dpi),
+        )
+        .id(RATE_TEXT_ID)
         .build()
         .unwrap_or_default()
 }
@@ -177,6 +202,7 @@ struct SingleFileDialogState {
     bytes_progress_bar: HWND,
     item_text: HWND,
     operation_label: HWND,
+    rate_text: HWND,
     _cancel_button: HWND,
     parent: HWND,
     job_id: JobId,
@@ -199,11 +225,12 @@ impl DialogHandler for SingleFileDialogState {
         self.item_text = create_item_text(window, dpi);
         self.bytes_progress_bar =
             create_progress_bar_control(window, 103, SINGLE_FILE_BYTES_BAR_Y, dpi);
+        self.rate_text = create_rate_text(window, SINGLE_FILE_RATE_Y, dpi);
         self._cancel_button = create_cancel_button(window, SINGLE_FILE_CANCEL_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
-            &[100, 101, 103, CANCEL_BUTTON_ID],
+            &[100, 101, 103, RATE_TEXT_ID, CANCEL_BUTTON_ID],
             self.h_font,
         );
         LRESULT(0)
@@ -240,7 +267,7 @@ impl DialogHandler for SingleFileDialogState {
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
-                &[100, 101, 103, CANCEL_BUTTON_ID],
+                &[100, 101, 103, RATE_TEXT_ID, CANCEL_BUTTON_ID],
                 new_font,
             );
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -303,6 +330,17 @@ impl DialogHandler for SingleFileDialogState {
                     scale_to_dpi(SINGLE_FILE_BYTES_BAR_Y, dpi),
                     ctrl_w,
                     scale_to_dpi(PROGRESS_BAR_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), RATE_TEXT_ID) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    scale_to_dpi(SINGLE_FILE_RATE_Y, dpi),
+                    ctrl_w,
+                    scale_to_dpi(RATE_TEXT_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -374,6 +412,7 @@ impl SingleFileProgressDialog {
             bytes_progress_bar: HWND::default(),
             item_text: HWND::default(),
             operation_label: HWND::default(),
+            rate_text: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
             job_id: self.job_id,
@@ -431,6 +470,17 @@ impl SingleFileProgressDialog {
         set_item_text(state.operation_label, text);
     }
 
+    pub fn set_rate(&self, text: &str) {
+        if self.state_ptr.is_null() {
+            return;
+        }
+        let state = unsafe { (*self.state_ptr).borrow() };
+        if state.rate_text.0.is_null() {
+            return;
+        }
+        set_item_text(state.rate_text, text);
+    }
+
     pub fn reveal(&self) {
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -459,6 +509,9 @@ impl ProgressDialog for SingleFileProgressDialog {
     fn set_operation_label(&self, text: &str) {
         self.set_operation_label(text)
     }
+    fn set_rate(&self, text: &str) {
+        self.set_rate(text)
+    }
     fn reveal(&self) {
         self.reveal()
     }
@@ -478,6 +531,7 @@ struct MultiFileDialogState {
     bytes_progress_bar: HWND,
     item_text: HWND,
     operation_label: HWND,
+    rate_text: HWND,
     _cancel_button: HWND,
     parent: HWND,
     job_id: JobId,
@@ -502,11 +556,12 @@ impl DialogHandler for MultiFileDialogState {
             create_progress_bar_control(window, 102, MULTI_FILE_COUNT_BAR_Y, dpi);
         self.bytes_progress_bar =
             create_progress_bar_control(window, 103, MULTI_FILE_BYTES_BAR_Y, dpi);
+        self.rate_text = create_rate_text(window, MULTI_FILE_RATE_Y, dpi);
         self._cancel_button = create_cancel_button(window, MULTI_FILE_CANCEL_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
-            &[100, 101, 102, 103, CANCEL_BUTTON_ID],
+            &[100, 101, 102, 103, RATE_TEXT_ID, CANCEL_BUTTON_ID],
             self.h_font,
         );
         LRESULT(0)
@@ -543,7 +598,7 @@ impl DialogHandler for MultiFileDialogState {
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
-                &[100, 101, 102, 103, CANCEL_BUTTON_ID],
+                &[100, 101, 102, 103, RATE_TEXT_ID, CANCEL_BUTTON_ID],
                 new_font,
             );
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -620,6 +675,17 @@ impl DialogHandler for MultiFileDialogState {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            if let Ok(ctrl) = GetDlgItem(Some(window), RATE_TEXT_ID) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    scale_to_dpi(MULTI_FILE_RATE_Y, dpi),
+                    ctrl_w,
+                    scale_to_dpi(RATE_TEXT_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             if let Ok(ctrl) = GetDlgItem(Some(window), CANCEL_BUTTON_ID) {
                 let _ = SetWindowPos(
                     ctrl,
@@ -689,6 +755,7 @@ impl MultiFileProgressDialog {
             bytes_progress_bar: HWND::default(),
             item_text: HWND::default(),
             operation_label: HWND::default(),
+            rate_text: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
             job_id: self.job_id,
@@ -747,6 +814,17 @@ impl MultiFileProgressDialog {
         set_item_text(state.operation_label, text);
     }
 
+    pub fn set_rate(&self, text: &str) {
+        if self.state_ptr.is_null() {
+            return;
+        }
+        let state = unsafe { (*self.state_ptr).borrow() };
+        if state.rate_text.0.is_null() {
+            return;
+        }
+        set_item_text(state.rate_text, text);
+    }
+
     pub fn reveal(&self) {
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -774,6 +852,9 @@ impl ProgressDialog for MultiFileProgressDialog {
     }
     fn set_operation_label(&self, text: &str) {
         self.set_operation_label(text)
+    }
+    fn set_rate(&self, text: &str) {
+        self.set_rate(text)
     }
     fn reveal(&self) {
         self.reveal()

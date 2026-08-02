@@ -115,6 +115,23 @@ fn strip_diacritics(s: &str) -> String {
         .collect()
 }
 
+/// `ProgressInfo` のバイト値が何を表すか（#904）。
+///
+/// 転送速度・残り時間を出せるかはこの区別で決まる。バーの割合表示だけならどれでも同じに
+/// 見えるが、**`Ratio` を実バイトとして読むと「3 B/秒」のような無意味な速度になる**ため、
+/// 進捗を出す側が必ず明示する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteProgressScope {
+    /// ジョブ全体の総量／処理済み量。残り時間をそのまま算出できる。
+    Job,
+    /// 処理中の 1 項目分。ジョブが単一項目のときだけ残り時間を算出できる
+    /// （複数項目では「残りの項目が何バイトあるか」を知る手段がない）。
+    Item,
+    /// バイトではない代用スケール（Graph サーバーサイドコピーの百分率など）。
+    /// バーの割合表示にだけ使い、速度・残り時間には使わない。
+    Ratio,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProgressInfo {
     pub total_items: usize,
@@ -122,6 +139,9 @@ pub struct ProgressInfo {
     pub total_bytes: u64,
     pub processed_bytes: u64,
     pub current_item_name: String,
+    /// `total_bytes` / `processed_bytes` の意味づけ（#904）。バイト進捗を持たない
+    /// （両方 0 の）通知では [`ByteProgressScope::Item`] を入れておけばよい。
+    pub byte_scope: ByteProgressScope,
 }
 
 #[derive(Debug, Clone)]
