@@ -11,6 +11,9 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::sync::mpsc;
 
+#[cfg(test)]
+mod tests;
+
 /// バックグラウンドスレッドが供給するバイト列を同期的に読み出す `Read` 実装。
 ///
 /// ダウンロードスレッドは所有ランタイム上でバウンデッドチャンネルへチャンクを
