@@ -162,10 +162,17 @@ fn read_entry_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::single_file_archive_test_support::{
+        SingleFileArchiveCase, assert_single_file_archive_provider,
+    };
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::fs::File;
     use std::io::Write;
+
+    /// 契約ハーネス用の gzip タイムスタンプ。`0`（= 日時なし）だと
+    /// 「last_modified を取得できる」という共通契約を確かめられないため、明示的に埋める。
+    const HARNESS_MTIME: u32 = 1_700_000_000;
 
     fn create_gz(path: &Path, content: &[u8]) {
         let file = File::create(path).unwrap();
@@ -191,6 +198,44 @@ mod tests {
         let mut enc = BzEncoder::new(file, Compression::default());
         enc.write_all(content).unwrap();
         enc.finish().unwrap();
+    }
+
+    fn create_gz_with_harness_mtime(path: &Path, content: &[u8]) {
+        create_gz_with_mtime(path, content, HARNESS_MTIME);
+    }
+
+    /// `.gz` は展開後サイズ（ISIZE）を持つが、圧縮後サイズは申告しない。
+    #[test]
+    fn gz_satisfies_the_single_file_archive_contract() {
+        assert_single_file_archive_provider(
+            &GzArchiveProvider,
+            &SingleFileArchiveCase {
+                label: "gz",
+                ext: "gz",
+                expected_extensions: &["gz", "bz2"],
+                create: create_gz_with_harness_mtime,
+                inner_name,
+                reports_size: true,
+                reports_compressed_size: false,
+            },
+        );
+    }
+
+    /// `.bz2` はフォーマット上サイズ情報を持たないため、展開後・圧縮後とも `0`。
+    #[test]
+    fn bz2_satisfies_the_single_file_archive_contract() {
+        assert_single_file_archive_provider(
+            &GzArchiveProvider,
+            &SingleFileArchiveCase {
+                label: "bz2",
+                ext: "bz2",
+                expected_extensions: &["gz", "bz2"],
+                create: create_bz2,
+                inner_name,
+                reports_size: false,
+                reports_compressed_size: false,
+            },
+        );
     }
 
     /// `read_entry_bounded()` がストリームの末尾まで復号していないことを、**読み取りの境界**で
@@ -225,90 +270,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gz_inner_name() {
-        assert_eq!(inner_name(Path::new("data.txt.gz")), "data.txt");
-        assert_eq!(inner_name(Path::new("archive.gz")), "archive");
-        assert_eq!(inner_name(Path::new("DATA.TXT.GZ")), "DATA.TXT");
-        assert_eq!(inner_name(Path::new("file.txt.bz2")), "file.txt");
-        assert_eq!(inner_name(Path::new("archive.bz2")), "archive");
-    }
-
-    #[test]
-    fn test_supports() {
-        let provider = GzArchiveProvider;
-        assert!(provider.supports(Path::new("file.gz")));
-        assert!(provider.supports(Path::new("file.GZ")));
-        assert!(provider.supports(Path::new("file.bz2")));
-        assert!(provider.supports(Path::new("file.BZ2")));
-        assert!(!provider.supports(Path::new("file.tar.gz"))); // tar.gz は TarArchiveProvider 担当
-        assert!(!provider.supports(Path::new("file.zip")));
-    }
-
-    #[test]
-    fn test_gz_list_entries() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.gz");
-        create_gz(&archive_path, b"Hello World");
-
-        let provider = GzArchiveProvider;
-        let entries = provider.list_entries(&archive_path).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "data.txt");
-        assert!(!entries[0].is_dir);
-    }
-
-    #[test]
-    fn test_gz_list_directory_root() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.gz");
-        create_gz(&archive_path, b"Hello World");
-
-        let provider = GzArchiveProvider;
-        let entries = provider
-            .list_directory(&archive_path, Path::new(""))
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "data.txt");
-    }
-
-    #[test]
-    fn test_gz_list_directory_subdir_empty() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.gz");
-        create_gz(&archive_path, b"Hello World");
-
-        let provider = GzArchiveProvider;
-        let entries = provider
-            .list_directory(&archive_path, Path::new("some/dir"))
-            .unwrap();
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_gz_exists() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.gz");
-        create_gz(&archive_path, b"Hello World");
-
-        let provider = GzArchiveProvider;
-        assert!(provider.exists(&archive_path, Path::new("")));
-        assert!(provider.exists(&archive_path, Path::new("data.txt")));
-        assert!(!provider.exists(&archive_path, Path::new("other.txt")));
-    }
-
-    #[test]
-    fn test_bz2_list_entries() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("file.txt.bz2");
-        create_bz2(&archive_path, b"BZ2 Content");
-
-        let provider = GzArchiveProvider;
-        let entries = provider.list_entries(&archive_path).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "file.txt");
-    }
-
-    #[test]
     fn test_gz_size_and_mtime() {
         use std::time::{Duration, UNIX_EPOCH};
         let temp_dir = tempfile::tempdir().unwrap();
@@ -336,47 +297,5 @@ mod tests {
         let provider = GzArchiveProvider;
         let entries = provider.list_entries(&archive_path).unwrap();
         assert_eq!(entries[0].last_modified, None);
-    }
-
-    #[test]
-    fn test_bz2_last_modified_from_fs() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("file.txt.bz2");
-        create_bz2(&archive_path, b"BZ2 Content");
-
-        let provider = GzArchiveProvider;
-        let entries = provider.list_entries(&archive_path).unwrap();
-        // bz2 はフォーマット上サイズ情報なし
-        assert_eq!(entries[0].size, 0);
-        // last_modified は fs メタデータから取得
-        assert!(entries[0].last_modified.is_some());
-    }
-
-    #[cfg(feature = "file-viewer")]
-    #[test]
-    fn test_gz_read_entry() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.gz");
-        create_gz(&archive_path, b"Hello World");
-
-        let provider = GzArchiveProvider;
-        let content = provider
-            .read_entry(&archive_path, Path::new("data.txt"))
-            .unwrap();
-        assert_eq!(content, b"Hello World");
-    }
-
-    #[cfg(feature = "file-viewer")]
-    #[test]
-    fn test_bz2_read_entry() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("file.txt.bz2");
-        create_bz2(&archive_path, b"BZ2 Content");
-
-        let provider = GzArchiveProvider;
-        let content = provider
-            .read_entry(&archive_path, Path::new("file.txt"))
-            .unwrap();
-        assert_eq!(content, b"BZ2 Content");
     }
 }

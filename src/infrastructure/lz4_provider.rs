@@ -143,6 +143,9 @@ fn read_entry_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::single_file_archive_test_support::{
+        SingleFileArchiveCase, assert_single_file_archive_provider,
+    };
     use std::io::Write;
 
     fn create_lz4(path: &Path, content: &[u8]) {
@@ -199,87 +202,40 @@ mod tests {
         assert_eq!(decompressed_size(&archive_path), 0);
     }
 
+    /// LZ4 フレームは展開後サイズを持たないこともある。`FrameEncoder::new` の既定は
+    /// content size なしなので、列挙時のサイズは `0`（未知）になる。
     #[test]
-    fn test_lz4_inner_name() {
-        assert_eq!(inner_name(Path::new("data.txt.lz4")), "data.txt");
-        assert_eq!(inner_name(Path::new("archive.lz4")), "archive");
-        assert_eq!(inner_name(Path::new("DATA.TXT.LZ4")), "DATA.TXT");
+    fn lz4_satisfies_the_single_file_archive_contract() {
+        assert_single_file_archive_provider(
+            &Lz4ArchiveProvider,
+            &SingleFileArchiveCase {
+                label: "lz4",
+                ext: "lz4",
+                expected_extensions: &["lz4"],
+                create: create_lz4,
+                inner_name,
+                reports_size: false,
+                reports_compressed_size: true,
+            },
+        );
     }
 
+    /// content size 付きフレームでは展開後サイズを申告する。
+    /// [`decompressed_size`] 単体ではなく `list_entries` 越しに確かめ、フレームヘッダーの
+    /// 解析結果がエントリまで届くことを押さえる。
     #[test]
-    fn test_supports() {
-        let provider = Lz4ArchiveProvider;
-        assert!(provider.supports(Path::new("file.lz4")));
-        assert!(provider.supports(Path::new("file.LZ4")));
-        assert!(!provider.supports(Path::new("file.tar.lz4"))); // tar.lz4 は TarArchiveProvider 担当
-        assert!(!provider.supports(Path::new("file.gz")));
-    }
-
-    #[test]
-    fn test_lz4_list_entries() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.lz4");
-        create_lz4(&archive_path, b"Hello World");
-
-        let provider = Lz4ArchiveProvider;
-        let entries = provider.list_entries(&archive_path).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "data.txt");
-        assert!(!entries[0].is_dir);
-        assert!(entries[0].compressed_size > 0);
-        assert!(entries[0].last_modified.is_some());
-    }
-
-    #[test]
-    fn test_lz4_list_directory_root() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.lz4");
-        create_lz4(&archive_path, b"Hello World");
-
-        let provider = Lz4ArchiveProvider;
-        let entries = provider
-            .list_directory(&archive_path, Path::new(""))
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "data.txt");
-    }
-
-    #[test]
-    fn test_lz4_list_directory_subdir_empty() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.lz4");
-        create_lz4(&archive_path, b"Hello World");
-
-        let provider = Lz4ArchiveProvider;
-        let entries = provider
-            .list_directory(&archive_path, Path::new("some/dir"))
-            .unwrap();
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_lz4_exists() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.lz4");
-        create_lz4(&archive_path, b"Hello World");
-
-        let provider = Lz4ArchiveProvider;
-        assert!(provider.exists(&archive_path, Path::new("")));
-        assert!(provider.exists(&archive_path, Path::new("data.txt")));
-        assert!(!provider.exists(&archive_path, Path::new("other.txt")));
-    }
-
-    #[cfg(feature = "file-viewer")]
-    #[test]
-    fn test_lz4_read_entry() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.lz4");
-        create_lz4(&archive_path, b"Hello World");
-
-        let provider = Lz4ArchiveProvider;
-        let content = provider
-            .read_entry(&archive_path, Path::new("data.txt"))
-            .unwrap();
-        assert_eq!(content, b"Hello World");
+    fn lz4_with_content_size_satisfies_the_single_file_archive_contract() {
+        assert_single_file_archive_provider(
+            &Lz4ArchiveProvider,
+            &SingleFileArchiveCase {
+                label: "lz4 (content size あり)",
+                ext: "lz4",
+                expected_extensions: &["lz4"],
+                create: create_lz4_with_content_size,
+                inner_name,
+                reports_size: true,
+                reports_compressed_size: true,
+            },
+        );
     }
 }
