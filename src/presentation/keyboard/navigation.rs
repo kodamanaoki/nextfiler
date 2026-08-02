@@ -266,22 +266,9 @@ impl KeyboardHandler {
                 virtual_path
             };
 
-            // ネイティブ表記のアーカイブ内パスを解決する（#1212）。編集モードの初期値は
-            // address_bar_path() のネイティブ表記（`C:\work\src.zip\docs`）なので、Physical の
-            // ままでは LocalFileSystem へ落ちて ERROR_DIRECTORY_INVALID になる。アドレスバーは
-            // 「その場所へ行く」入口なので、末尾がアーカイブファイル自身（アーカイブのルートを
-            // 表示中の初期値）でもその中身ルートへ入る。成分の判定は拡張子ではなく実体
-            // （Navigator::is_archive_file）で、`foo.zip` という名前のディレクトリは昇格しない。
-            let virtual_path = if let VirtualPath::Physical(pb) = &virtual_path {
-                let nav = &state.ui.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .navigator;
-                VirtualPath::from_physical_entering_archives(pb.clone(), |vp| {
-                    nav.is_archive_file(vp)
-                })
-            } else {
-                virtual_path
-            };
+            // 編集モードの初期値は address_bar_path() のネイティブ表記（`C:\work\src.zip\docs`）
+            // なので、Physical のままでは LocalFileSystem へ落ちてしまう（#1212）。
+            let virtual_path = Self::resolve_native_archive_path(state, active_idx, virtual_path);
 
             // 描画・履歴登録・SharePoint 登録・ツリー同期・フォーカスは
             // handle_list_dir_complete に集約。
@@ -289,6 +276,33 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         }
         None
+    }
+
+    /// 手入力されたネイティブ表記のアーカイブ内パス（`C:\work\src.zip\docs`）を、アーカイブ
+    /// FS の [`VirtualPath::Archive`] へ解決する。`Physical` のまま流すと `FileSystemRouter` が
+    /// `LocalFileSystem` へ振り分け、アーカイブファイルをディレクトリとして列挙して
+    /// `ERROR_DIRECTORY_INVALID` になる。
+    ///
+    /// アドレスバー Enter（#1212）と移動先ダイアログ（#1217）はどちらも「その場所へ行く」入口
+    /// なので、末尾がアーカイブファイル自身でもその中身ルートへ入る
+    /// [`VirtualPath::from_physical_entering_archives`] を使う（一覧から 1 項目として選ぶ
+    /// argv / IPC 経路とはここだけが違う）。成分の判定は拡張子ではなく実体
+    /// （[`Navigator::is_archive_file`](crate::application::navigator::Navigator::is_archive_file)）
+    /// なので、`foo.zip` という名前のディレクトリは昇格しない。
+    ///
+    /// `Physical` 以外（正規 `archive://` URL・クラウド・リモート）はそのまま返す。
+    fn resolve_native_archive_path(
+        state: &WindowState,
+        active_idx: usize,
+        virtual_path: VirtualPath,
+    ) -> VirtualPath {
+        let VirtualPath::Physical(pb) = &virtual_path else {
+            return virtual_path;
+        };
+        let nav = &state.ui.pane_manager.panes[active_idx]
+            .active_tab()
+            .navigator;
+        VirtualPath::from_physical_entering_archives(pb.clone(), |vp| nav.is_archive_file(vp))
     }
 
     /// アドレスバーの表示形式パス（"Google Drive/Folder" 等）を、指定サービスの ID クラウド
@@ -665,6 +679,10 @@ impl KeyboardHandler {
                     candidate
                 }
             };
+
+            // 手入力はネイティブ表記のアーカイブ内パスであり得る（#1217）。クラウド逆解決の
+            // 結果は Physical ではないので素通りし、絶対パスと相対 join の結果だけが対象になる。
+            let virtual_path = Self::resolve_native_archive_path(state, active_idx, virtual_path);
 
             NavigationController::navigate_to_path(state, window, active_idx, virtual_path, None);
         }
