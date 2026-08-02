@@ -257,16 +257,23 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn create_dummy_pane() -> Pane {
-        let fs = Arc::new(MockFileSystem::new(vec![]));
-        let shell_fs = Arc::new(MockFileSystem::new(vec![]));
+        create_dummy_pane_with_fs().0
+    }
+
+    /// [`create_dummy_pane`] と同じ Pane を、注入した FS ごと返す。`get_current_fs()` の
+    /// 解決先を**参照同一性**で突き合わせるために、ローカル FS とシェル FS を呼び出し側へ
+    /// 渡す（#894）。両者は別インスタンスなので、取り違えを `Arc::ptr_eq` で区別できる。
+    fn create_dummy_pane_with_fs() -> (Pane, Arc<dyn FileSystem>, Arc<dyn FileSystem>) {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let shell_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let cloud_fs = Arc::new(CloudFileSystems::new());
         let auth_services = Arc::new(AuthServices::new());
         let factory = Box::new(MockFactory);
         let providers = vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>];
-        Pane::new(
+        let pane = Pane::new(
             VirtualPath::from_physical(PathBuf::from("C:\\")),
-            fs,
-            shell_fs,
+            fs.clone(),
+            shell_fs.clone(),
             cloud_fs,
             auth_services,
             SftpConnections::for_test(),
@@ -274,7 +281,8 @@ mod tests {
             WebDavConnections::for_test(),
             factory,
             providers,
-        )
+        );
+        (pane, fs, shell_fs)
     }
 
     #[test]
@@ -455,9 +463,38 @@ mod tests {
         assert_eq!(pane.get_current_path().address_bar_path(), "D:\\");
     }
 
+    /// `get_current_fs()` は **アクティブタブの現在地に対応する FS** を返す。
+    ///
+    /// 呼ぶだけの旧テスト（#894）では、常にローカル FS を返す退行も、非アクティブタブの
+    /// FS を返す退行も緑のままだった。参照同一性で「どの FS か」まで押さえる。
     #[test]
-    fn test_get_current_fs() {
-        let pane = create_dummy_pane();
-        let _fs = pane.get_current_fs(); // Should not panic
+    fn test_get_current_fs_follows_active_tab() {
+        let (mut pane, local_fs, shell_fs) = create_dummy_pane_with_fs();
+
+        // 初期タブは Physical `C:\` ＝ 注入したローカル FS そのもの（シェル FS ではない）。
+        assert!(
+            Arc::ptr_eq(&pane.get_current_fs(), &local_fs),
+            "物理パスのタブではローカル FS が返る"
+        );
+        assert!(!Arc::ptr_eq(&pane.get_current_fs(), &shell_fs));
+
+        // アーカイブ内を開くタブでは、ファクトリが作った別の FS になる（#1199）。
+        pane.add_tab(VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\archive.zip"))),
+            internal_path: PathBuf::new(),
+        });
+        pane.switch_tab(1);
+        let archive_fs = pane.get_current_fs();
+        assert!(
+            !Arc::ptr_eq(&archive_fs, &local_fs),
+            "アーカイブのタブでローカル FS が返ってはいけない"
+        );
+
+        // タブを戻せばローカル FS へ戻る ＝ アクティブタブに追従している。
+        pane.switch_tab(0);
+        assert!(Arc::ptr_eq(&pane.get_current_fs(), &local_fs));
+        // 非アクティブになったタブの FS は保持されたまま（作り直されない）。
+        pane.switch_tab(1);
+        assert!(Arc::ptr_eq(&pane.get_current_fs(), &archive_fs));
     }
 }

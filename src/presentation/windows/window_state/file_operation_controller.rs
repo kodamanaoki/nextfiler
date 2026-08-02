@@ -543,16 +543,37 @@ mod tests {
         );
     }
 
+    /// 選択が無いときの名前変更（`F2` / `R`）は、ダイアログを開かずに何もせず戻る。
+    ///
+    /// 旧テストは「落ちない」だけを見ていたため（#894）、ガードが外れてダイアログが開き
+    /// 改名ジョブまで投入されても緑のままだった。ダイアログ結果を**積んでおいて消費されない
+    /// こと**で「開かれていない」を観測する。
     #[test]
     fn test_handle_rename_no_selection() {
-        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let (mut state, dialog_service, _fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
 
+        // 初期ペインは list_view 未設定 ＝ 選択ゼロ。
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        // ガードが壊れていればこの結果が消費され、改名ジョブが走る。
+        dialog_service.push_rename_result(Some("new.txt".to_string()));
 
         FileOperationController::handle_rename_path(&mut state, window);
 
-        // Should return early and not crash
+        // 単一リネームダイアログは開かれない ＝ 結果キューが手つかずで残る。
+        assert_eq!(
+            dialog_service.rename_results.lock().unwrap().len(),
+            1,
+            "選択ゼロでリネームダイアログを開いてはいけない"
+        );
+        // 一括リネーム（#935）へも分岐しない。
+        assert!(dialog_service.batch_rename_items.lock().unwrap().is_empty());
+        // ジョブも Undo 文脈も生まれない。
+        assert_eq!(state.ui.processing_tasks_count, 0);
+        assert!(state.ui.undo.pending.is_empty());
     }
 
     #[test]

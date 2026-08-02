@@ -1725,11 +1725,19 @@ fn test_from_string_no_scheme_is_physical() {
     );
 }
 
+/// 不完全な `https://` URL でも panic せず、**何になるか**まで固定する（#894）。
+///
+/// 旧テストは戻り値を捨てていたため、スキームだけの入力が別のクラウド variant へ falls
+/// through する退行も緑のままだった。ホストのみの入力は
+/// `test_from_string_sharepoint_host_only_is_sharepoint` が押さえている。
 #[test]
 fn test_from_string_incomplete_url_does_not_panic() {
-    // 不完全な https:// URL でもパニックしない
-    let _ = VirtualPath::from_string("https://");
-    let _ = VirtualPath::from_string("https://contoso.sharepoint.com");
+    // スキームだけでホストが無い ＝ どのクラウドにも一致しないので Physical へ落ちる。
+    let scheme_only = VirtualPath::from_string("https://");
+    assert!(
+        matches!(scheme_only, VirtualPath::Physical(_)),
+        "scheme-only URL must be Physical, got: {scheme_only:?}"
+    );
 }
 
 #[test]
