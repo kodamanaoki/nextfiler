@@ -152,6 +152,14 @@ pub struct UIState {
     /// [`folder_existence`]: super::folder_existence
     pub folder_existence: super::folder_existence::FolderExistenceState,
 
+    /// 監視イベントの差分適用に要る per-item stat（#548/#549）の進行状態（#1206）。イベントは
+    /// 基底名しか運ばないため差分を組むには `get_item` が要るが、これがネットワークドライブで
+    /// 十数秒ブロックするため**背景スレッドで**取り、結果を遅れて受け取る。詳細は
+    /// [`fs_event_stat`]。
+    ///
+    /// [`fs_event_stat`]: super::fs_event_stat
+    pub fs_event_stat: super::fs_event_stat::FsEventStatState,
+
     /// メインウィンドウのハンドル（`WM_CREATE` で確定）。背景スレッドから `AppMessage` を
     /// 投函する宛先。ウィンドウ生成前に作られる `WindowState` では `None`。
     pub main_window: Option<windows::Win32::Foundation::HWND>,

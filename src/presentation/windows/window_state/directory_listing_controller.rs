@@ -708,7 +708,7 @@ impl DirectoryListingController {
         // 同一フォルダー refresh ではスキャン後に起きた変更（列挙済み項目の削除等）の取りこぼしを
         // 防ぐ。別フォルダー遷移では直前の `reattach_watcher` が watcher ごと差し替えており、
         // 旧フォルダーのイベントは既に破棄済みで、ここでは新 watcher の空イベントを drain するだけ。
-        DirWatcherController::apply_fs_events(state, pane_idx);
+        DirWatcherController::apply_fs_events(state, window, pane_idx);
         // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
         if is_active_pane && kind != NavKind::Replace {
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、

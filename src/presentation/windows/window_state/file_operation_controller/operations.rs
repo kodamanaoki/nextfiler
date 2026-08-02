@@ -472,10 +472,18 @@ impl FileOperationController {
     ///
     /// 再列挙は作成ジョブの完了時（`refresh_ui_after_op`）に必ず走る。行がまだ無ければ保留値は
     /// 消費せず、次の再列挙に持ち越す（作成の完了と一覧更新の順序は保証されないため）。
+    ///
+    /// 監視イベントの stat が背景で走っている間も見送る (#1206)。その結果が戻ると差分がモデルを
+    /// 触るので、ここで始めても踏み潰される。stat 完了側（`handle_fs_events_statted`）が差分適用の
+    /// **後**に呼び直す。
     pub(in crate::presentation::windows::window_state) fn try_begin_pending_create_rename(
         state: &mut WindowState,
         pane_index: usize,
     ) {
+        use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
+        if fs_event_stat::is_in_flight(&state.ui.fs_event_stat, StatKey::List(pane_index)) {
+            return;
+        }
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };

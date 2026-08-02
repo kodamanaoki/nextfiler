@@ -335,8 +335,15 @@ pub unsafe fn handle(
                     // 表示フォルダー自身が外部削除/リネームで消えていれば最寄りの祖先へフォール
                     // バックし、差分適用はスキップする (#552)。健在なら従来どおり差分適用へ進む。
                     if !DirWatcherController::handle_self_deletion(state, hwnd, pane_index) {
-                        DirWatcherController::apply_fs_events(state, pane_index);
+                        DirWatcherController::apply_fs_events(state, hwnd, pane_index);
                     }
+                }
+            }
+            // 監視イベントの per-item stat（#1206）の完了。背景で取ったメタデータで差分適用する。
+            AppMessage::FsEventsStatted(result) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    DirWatcherController::handle_fs_events_statted(state, hwnd, result);
                 }
             }
             // 表示中フォルダーの背景存在確認（#1198）の完了。消えていた場合だけ祖先へ移る。
@@ -357,6 +364,13 @@ pub unsafe fn handle(
                     unsafe {
                         TreeController::handle_tree_fs_change(&mut *state_ptr, hwnd);
                     }
+                }
+            }
+            // ツリー側の監視イベントの per-item stat（#1206）の完了。
+            AppMessage::TreeFsEventsStatted(result) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    TreeController::handle_tree_fs_events_statted(state, hwnd, result);
                 }
             }
 

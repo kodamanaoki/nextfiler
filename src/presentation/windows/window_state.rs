@@ -12,6 +12,7 @@ pub mod file_ops_properties;
 pub mod folder_compare_controller;
 pub mod folder_existence;
 pub mod folder_sync_controller;
+pub mod fs_event_stat;
 mod initialization;
 pub mod jump_list_controller;
 pub mod layout_controller;

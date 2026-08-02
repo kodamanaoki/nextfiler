@@ -2,6 +2,7 @@ use crate::application::job_manager::JobId;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::TreeViewOperation;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// ログイン後にナビゲートする OneDrive の種別
 #[derive(Clone, PartialEq)]
@@ -42,10 +43,58 @@ pub struct TreeViewState {
     /// 投入済み未完了のロール解決ジョブ (node → JobId)。スクロールで可視範囲外に
     /// なったものは `request_cancel` してから削除し、可視範囲内に戻ったら再投入する。
     pub in_flight_role_jobs: HashMap<NodeHandle, JobId>,
+    /// 子ノードの取り付け（`set_children`）世代 (#1206)。**親ディレクトリごと**に持ち、その親の
+    /// 子を差し替えるたびに進む。背景 stat の結果を当てる前に、ドレイン時点の値と一致するかを
+    /// 確かめるために使う。キーは監視対象と同じ実ローカル絶対パス（クラウド等は監視されないので
+    /// 持たない）。
+    ///
+    /// ノードの在否・展開/ロード済みを引き直すだけでは、stat 中に**同じノードが畳まれて再展開
+    /// された**場合を見逃す。再展開後の子は権威的なので、そこへ古い `Added` を入れると存在しない
+    /// ノードが生え、古い `Removed` は生き残っているノードを消す（一覧側の
+    /// [`sort_generation`](super::tab::Tab::sort_generation) と同じ論点）。
+    ///
+    /// **ツリー全体で 1 個にしてはいけない**（PR#1213 再レビュー指摘）。1 個だと、結果に含まれる
+    /// 親とは無関係なノードの展開完了でも全バッチが捨てられ、ドレイン済みイベントが失われる
+    /// （追加の通知が来なければその変更は二度と反映されない）。
+    pub population_generations: HashMap<PathBuf, u64>,
+    /// [`population_generations`](Self::population_generations) へ配る単調増加のトークン
+    /// （PR#1213 再々レビュー指摘）。
+    ///
+    /// **親ごとに 1 から数え直す実装にしてはいけない。** 監視を外れた親のエントリは
+    /// `reconcile_tree_watchers` が落とすので、「stat 中に畳む → エントリ消滅 → 再展開で 1 から」
+    /// を辿ると、元の値と同じ値へ戻る（ABA）。stat 中に畳んで再展開したという、まさに検出したい
+    /// ケースを取り逃がす。値をここから配れば、同じ親が watcher の生死をまたいでも二度と同じ値に
+    /// ならない。
+    population_clock: u64,
 }
 
 impl TreeViewState {
     pub fn new(_fs: std::sync::Arc<dyn crate::domain::FileSystem>) -> Self {
         Self::default()
+    }
+
+    /// `node` の子を差し替えたことを記録する (#1206)。`set_children` を呼ぶ経路で必ず呼ぶ。
+    ///
+    /// 実ローカル絶対パスに解決できないノード（クラウド/疑似 FS）は監視対象外＝背景 stat の
+    /// バッチも来ないので何もしない。
+    pub fn bump_population_generation(&mut self, node: NodeHandle) {
+        let Some(dir) = self
+            .item_map
+            .get(&node)
+            .and_then(|vp| vp.as_physical_path())
+            .filter(|p| p.is_absolute())
+            .map(|p| p.to_path_buf())
+        else {
+            return;
+        };
+        self.population_clock += 1;
+        self.population_generations
+            .insert(dir, self.population_clock);
+    }
+
+    /// `dir` の現在の子取り付け世代。未記録（未 population、または監視を外れて落とされた）は 0 で、
+    /// クロックは 1 から配るのでどのバッチの控えとも一致しない。
+    pub fn population_generation_of(&self, dir: &std::path::Path) -> u64 {
+        self.population_generations.get(dir).copied().unwrap_or(0)
     }
 }
