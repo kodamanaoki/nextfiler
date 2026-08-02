@@ -1,11 +1,12 @@
 use super::*;
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{
-    FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
-};
+use crate::domain::file_system::{FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
+use crate::infrastructure::rest_cloud_test_support::{
+    self, EndpointFixture, ListPageFixture, PaginationFixture, RestCloudProviderCase,
+};
 use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};
 use provider::{GoogleDriveProvider, extract_file_id};
@@ -38,54 +39,61 @@ fn create_test_fs(url: &str) -> GoogleDriveFileSystem {
     GoogleDriveFileSystem::new(auth_service).with_base_url(url)
 }
 
-// ─── 純粋ユーティリティ ────────────────────────────────────────────────────────
+// ─── 共通契約（Box と同型）─────────────────────────────────────────────────────
 
-/// `extract_file_id` は仮想パス `gdrive://{id}` からスキームを剥がし、裸 id はそのまま返す（#462）。
-#[test]
-fn test_extract_file_id_strips_scheme() {
-    assert_eq!(extract_file_id(Path::new("gdrive://ABC123")), "ABC123");
-    // ナビゲーション経由の裸 id は no-op
-    assert_eq!(extract_file_id(Path::new("ABC123")), "ABC123");
-}
-
-// ─── 読み取り（provider レベル）─────────────────────────────────────────────────
-
-/// `list_page` はフォルダーアイテムを `FileItem` に変換し、folder/file を `mimeType` で
-/// 判別する。全件が 1 ページに収まるとき（nextPageToken 無し）、継続カーソルは `None`。
-#[tokio::test]
-async fn test_list_page_maps_entries() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("GET", Matcher::Regex(r"^/files\?q=".to_string()))
-        .with_status(200)
-        .with_body(
-            r#"{"files":[
+/// Google Drive を [`rest_cloud_test_support`] の契約ハーネスに掛けるためのケース記述。
+///
+/// 検証はハーネス側にあり、ここには Google Drive の URL と JSON の綴りだけを置く
+/// （size が JSON 文字列で返る点も、この本文がそのまま deserializer の検証になる）。
+fn contract_case() -> RestCloudProviderCase {
+    RestCloudProviderCase {
+        label: "Google Drive",
+        service_type: ServiceType::GoogleDrive,
+        path_scheme: "gdrive://",
+        extract_file_id,
+        root_id: "root",
+        write_parent_id: "PARENT_ID",
+        list: ListPageFixture {
+            url_pattern: r"^/files\?q=",
+            body: r#"{"files":[
                 {"id":"11","name":"docs","mimeType":"application/vnd.google-apps.folder"},
                 {"id":"22","name":"memo.txt","mimeType":"text/plain","size":"42","modifiedTime":"2024-01-02T03:04:05Z"}
             ]}"#,
-        )
-        .create_async()
-        .await;
-
-    let url = server.url();
-    let client = client();
-    let provider = GoogleDriveProvider::create();
-    let (items, next) = provider
-        .list_page(&http!(client, url), Path::new("root"), None)
-        .await
-        .expect("list_page should succeed");
-
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0].name, "docs");
-    assert_eq!(items[0].file_type, FileType::Directory);
-    assert_eq!(items[1].name, "memo.txt");
-    assert_eq!(items[1].file_type, FileType::File);
-    // size は JSON 文字列で返るが deserializer が u64 に変換する。
-    assert_eq!(items[1].size, 42);
-    assert_eq!(items[1].path, PathBuf::from("gdrive://22"));
-    // nextPageToken が無いので継続カーソルは無い
-    assert_eq!(next, None);
+            file_modified_epoch: 1_704_164_645,
+        },
+        pagination: PaginationFixture {
+            // 1 ページ目は pageToken 無しの初回リクエスト。URL は `orderBy=folder,name` で
+            // 終わる（継続リクエストは末尾に `&pageToken=...` が付くため末尾アンカーで
+            // 相互排他になる）。nextPageToken を返して 2 ページ目へ続かせる。
+            page1_pattern: r"orderBy=folder,name$",
+            page1_body: r#"{"nextPageToken":"P2","files":[{"id":"1","name":"a","mimeType":"text/plain"}]}"#,
+            page2_pattern: r"pageToken=P2",
+            page2_body: r#"{"files":[{"id":"2","name":"b","mimeType":"text/plain"}]}"#,
+        },
+        create_file: EndpointFixture {
+            path: "/files",
+            status: 200,
+            body: r#"{"id":"77","name":"a.txt","mimeType":"text/plain"}"#,
+        },
+        copy_one: EndpointFixture {
+            path: "/files/10/copy",
+            status: 200,
+            body: r#"{"id":"100","name":"copy.txt","mimeType":"text/plain"}"#,
+        },
+    }
 }
+
+#[test]
+fn google_drive_satisfies_the_rest_cloud_provider_contract() {
+    rest_cloud_test_support::assert_contract::<GoogleDriveProvider>(&contract_case());
+}
+
+#[tokio::test]
+async fn google_drive_satisfies_the_rest_cloud_provider_api_contract() {
+    rest_cloud_test_support::assert_api_contract::<GoogleDriveProvider>(&contract_case()).await;
+}
+
+// ─── 読み取り（provider レベル）─────────────────────────────────────────────────
 
 /// まだ続きがある場合、`list_page` は `nextPageToken` を継続カーソルとして返す。
 #[tokio::test]
@@ -167,37 +175,6 @@ async fn test_list_page_other_403_stays_google_drive_error() {
         }
         other => panic!("expected GoogleDriveError, got {other:?}"),
     }
-}
-
-/// FS 経由の全ページ収集: `nextPageToken` を辿って全ページを集約する
-/// （汎用ループ + Google Drive の pageToken カーソル）。
-#[test]
-fn test_list_directory_paginates() {
-    let mut server = Server::new();
-    // 1 ページ目: pageToken 無しの初回リクエスト。URL は `orderBy=folder,name` で終わる
-    // （継続リクエストは末尾に `&pageToken=...` が付くため末尾アンカーで相互排他になる）。
-    // nextPageToken を返して 2 ページ目へ続かせる。
-    let _p0 = server
-        .mock("GET", Matcher::Regex(r"orderBy=folder,name$".to_string()))
-        .with_status(200)
-        .with_body(
-            r#"{"nextPageToken":"P2","files":[{"id":"1","name":"a","mimeType":"text/plain"}]}"#,
-        )
-        .create();
-    // 2 ページ目: pageToken=P2 の継続リクエスト。nextPageToken 無しで打ち切り。
-    let _p1 = server
-        .mock("GET", Matcher::Regex(r"pageToken=P2".to_string()))
-        .with_status(200)
-        .with_body(r#"{"files":[{"id":"2","name":"b","mimeType":"text/plain"}]}"#)
-        .create();
-
-    let fs = create_test_fs(&server.url());
-    let items =
-        collect_directory(&fs, Path::new("root")).expect("pagination should collect all pages");
-
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0].name, "a");
-    assert_eq!(items[1].name, "b");
 }
 
 /// `get_metadata` は単一 `/files/{id}` を引く（Box のような folder↔file フォールバック不要）。
@@ -316,27 +293,6 @@ async fn test_create_dir_returns_real_id() {
     assert_eq!(created, PathBuf::from("NEW_DIR_ID"));
 }
 
-/// `create_file` はメタデータのみの `POST /files` で作成し、新しい実 id を返す。
-#[tokio::test]
-async fn test_create_file_returns_id() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("POST", "/files")
-        .with_status(200)
-        .with_body(r#"{"id":"77","name":"a.txt","mimeType":"text/plain"}"#)
-        .create_async()
-        .await;
-
-    let url = server.url();
-    let client = client();
-    let provider = GoogleDriveProvider::create();
-    let id = provider
-        .create_file(&http!(client, url), Path::new("PARENT_ID"), "a.txt")
-        .await
-        .expect("create_file should succeed");
-    assert_eq!(id, PathBuf::from("77"));
-}
-
 /// `resolve_existing`（WritableFileSystem 経由）は最小応答 `{"files":[{"id":...}]}`
 /// （fields=files(id) に対し name/mimeType を含まない）を parse し、実 id を返す。
 /// DriveFile で受けると JSON parse error になるため #455 のレビュー指摘 P1 の回帰防止。
@@ -422,31 +378,6 @@ async fn test_delete_one_strips_gdrive_scheme() {
         .await
         .expect("delete_one should succeed");
     m.assert_async().await;
-}
-
-/// `copy_one` は `POST /files/{id}/copy` に `parents`（＋改名時は `name`）を載せて複製する。
-#[tokio::test]
-async fn test_copy_one_file() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("POST", "/files/10/copy")
-        .with_status(200)
-        .with_body(r#"{"id":"100","name":"copy.txt","mimeType":"text/plain"}"#)
-        .create_async()
-        .await;
-
-    let url = server.url();
-    let client = client();
-    let provider = GoogleDriveProvider::create();
-    provider
-        .copy_one(
-            &http!(client, url),
-            Path::new("gdrive://10"),
-            Path::new("PARENT_ID"),
-            Some("copy.txt"),
-        )
-        .await
-        .expect("copy_one should succeed for file");
 }
 
 /// `move_one` は複数親モデル: 現在の親を GET し、`addParents`/`removeParents` で付け替える。

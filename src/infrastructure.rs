@@ -41,6 +41,9 @@ pub mod preview_resolver;
 pub mod rar_provider;
 pub mod registry;
 pub mod rest_cloud_filesystem;
+/// フラット id 系 REST provider（Box / Google Drive）共通の契約テストハーネス（#711）。
+#[cfg(test)]
+pub mod rest_cloud_test_support;
 pub mod search_filesystem;
 pub mod section_root_filesystem;
 pub mod sevenz_provider;

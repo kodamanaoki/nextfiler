@@ -1,11 +1,12 @@
 use super::*;
 use crate::domain::auth::ServiceType;
-use crate::domain::file_system::{
-    FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
-};
+use crate::domain::file_system::{FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
+use crate::infrastructure::rest_cloud_test_support::{
+    self, EndpointFixture, ListPageFixture, PaginationFixture, RestCloudProviderCase,
+};
 use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};
 use provider::{BoxProvider, extract_file_id};
@@ -38,28 +39,24 @@ fn create_test_fs(url: &str) -> BoxFileSystem {
     BoxFileSystem::new(auth_service).with_base_url(url)
 }
 
-// ─── 純粋ユーティリティ ────────────────────────────────────────────────────────
+// ─── 共通契約（Google Drive と同型）────────────────────────────────────────────
 
-/// `extract_file_id` は仮想パス `box://{id}` からスキームを剥がし、裸 id はそのまま返す。
-#[test]
-fn test_extract_file_id_strips_scheme() {
-    assert_eq!(extract_file_id(Path::new("box://12345")), "12345");
-    // ナビゲーション経由の裸 id は no-op
-    assert_eq!(extract_file_id(Path::new("12345")), "12345");
-}
-
-// ─── 読み取り（provider レベル）─────────────────────────────────────────────────
-
-/// `list_page` はフォルダーアイテムを `FileItem` に変換し、folder/file を判別する。
-/// 全件が 1 ページに収まるとき、継続カーソルは `None`。
-#[tokio::test]
-async fn test_list_page_maps_entries() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
-        .with_status(200)
-        .with_body(
-            r#"{
+/// Box を [`rest_cloud_test_support`] の契約ハーネスに掛けるためのケース記述。
+///
+/// `extract_file_id` の正規化・一覧のマッピング・ページング・`create_file` の id 払い出し・
+/// `copy_one` は Google Drive と同型なので、検証はハーネス側にあり、ここには Box の
+/// URL と JSON の綴りだけを置く。
+fn contract_case() -> RestCloudProviderCase {
+    RestCloudProviderCase {
+        label: "Box",
+        service_type: ServiceType::Box,
+        path_scheme: "box://",
+        extract_file_id,
+        root_id: "0",
+        write_parent_id: "0",
+        list: ListPageFixture {
+            url_pattern: r"^/folders/0/items",
+            body: r#"{
                 "total_count": 2,
                 "offset": 0,
                 "limit": 1000,
@@ -68,28 +65,40 @@ async fn test_list_page_maps_entries() {
                     {"type":"file","id":"22","name":"memo.txt","size":42,"modified_at":"2024-01-02T03:04:05-08:00"}
                 ]
             }"#,
-        )
-        .create_async()
-        .await;
-
-    let url = server.url();
-    let client = client();
-    let provider = BoxProvider::create();
-    let (items, next) = provider
-        .list_page(&http!(client, url), Path::new("0"), None)
-        .await
-        .expect("list_page should succeed");
-
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0].name, "docs");
-    assert_eq!(items[0].file_type, FileType::Directory);
-    assert_eq!(items[1].name, "memo.txt");
-    assert_eq!(items[1].file_type, FileType::File);
-    assert_eq!(items[1].size, 42);
-    assert_eq!(items[1].path, PathBuf::from("box://22"));
-    // 全件取得済みなので継続カーソルは無い
-    assert_eq!(next, None);
+            // 2024-01-02T03:04:05-08:00 = 2024-01-02T11:04:05Z
+            file_modified_epoch: 1_704_193_445,
+        },
+        pagination: PaginationFixture {
+            // total_count がページ件数を超える間、offset を進めて取りに行く。
+            page1_pattern: r"^/folders/0/items.*offset=0",
+            page1_body: r#"{"total_count":2,"offset":0,"limit":1,"entries":[{"type":"file","id":"1","name":"a"}]}"#,
+            page2_pattern: r"^/folders/0/items.*offset=1",
+            page2_body: r#"{"total_count":2,"offset":1,"limit":1,"entries":[{"type":"file","id":"2","name":"b"}]}"#,
+        },
+        create_file: EndpointFixture {
+            path: "/files/content",
+            status: 201,
+            body: r#"{"total_count":1,"entries":[{"type":"file","id":"77","name":"a.txt"}]}"#,
+        },
+        copy_one: EndpointFixture {
+            path: "/files/10/copy",
+            status: 201,
+            body: r#"{"type":"file","id":"100","name":"copy.txt"}"#,
+        },
+    }
 }
+
+#[test]
+fn box_satisfies_the_rest_cloud_provider_contract() {
+    rest_cloud_test_support::assert_contract::<BoxProvider>(&contract_case());
+}
+
+#[tokio::test]
+async fn box_satisfies_the_rest_cloud_provider_api_contract() {
+    rest_cloud_test_support::assert_api_contract::<BoxProvider>(&contract_case()).await;
+}
+
+// ─── 読み取り（provider レベル）─────────────────────────────────────────────────
 
 /// まだ全件取得していない場合、`list_page` は次の offset を継続カーソルとして返す。
 #[tokio::test]
@@ -116,35 +125,6 @@ async fn test_list_page_returns_next_offset() {
     assert_eq!(items[0].name, "a");
     // まだ 1/2 件のため、次ページの offset=1 を返す
     assert_eq!(next, Some("1".to_string()));
-}
-
-/// FS 経由の全ページ収集: `total_count` がページ件数を超える場合は offset を進めて
-/// 全ページを集約する（汎用ループ + Box の offset カーソル）。
-#[test]
-fn test_list_directory_paginates() {
-    let mut server = Server::new();
-    let _p0 = server
-        .mock("GET", Matcher::Regex(r"^/folders/0/items.*offset=0".to_string()))
-        .with_status(200)
-        .with_body(
-            r#"{"total_count":2,"offset":0,"limit":1,"entries":[{"type":"file","id":"1","name":"a"}]}"#,
-        )
-        .create();
-    let _p1 = server
-        .mock("GET", Matcher::Regex(r"^/folders/0/items.*offset=1".to_string()))
-        .with_status(200)
-        .with_body(
-            r#"{"total_count":2,"offset":1,"limit":1,"entries":[{"type":"file","id":"2","name":"b"}]}"#,
-        )
-        .create();
-
-    let fs = create_test_fs(&server.url());
-    let items =
-        collect_directory(&fs, Path::new("0")).expect("pagination should collect all pages");
-
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0].name, "a");
-    assert_eq!(items[1].name, "b");
 }
 
 /// `get_metadata` はまず `/folders/{id}` を引く（フォルダーの場合）。
@@ -275,27 +255,6 @@ async fn test_create_dir_returns_id() {
     assert_eq!(id, PathBuf::from("99"));
 }
 
-/// `create_file` は空ファイルを simple upload し、新しい実 id を返す。
-#[tokio::test]
-async fn test_create_file_returns_id() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("POST", "/files/content")
-        .with_status(201)
-        .with_body(r#"{"total_count":1,"entries":[{"type":"file","id":"77","name":"a.txt"}]}"#)
-        .create_async()
-        .await;
-
-    let url = server.url();
-    let client = client();
-    let provider = BoxProvider::create();
-    let id = provider
-        .create_file(&http!(client, url), Path::new("0"), "a.txt")
-        .await
-        .expect("create_file should succeed");
-    assert_eq!(id, PathBuf::from("77"));
-}
-
 /// `resolve_existing`（WritableFileSystem 経由）は親フォルダーを列挙し、名前一致した
 /// アイテムの実 id を返す。
 #[test]
@@ -415,31 +374,6 @@ async fn test_delete_one_folder_recursive() {
         .delete_one(&http!(client, url), Path::new("box://44"))
         .await
         .expect("delete_one should fall back to recursive folder delete");
-}
-
-/// `copy_one` はファイルを `POST /files/{id}/copy` で複製する。
-#[tokio::test]
-async fn test_copy_one_file() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("POST", "/files/10/copy")
-        .with_status(201)
-        .with_body(r#"{"type":"file","id":"100","name":"copy.txt"}"#)
-        .create_async()
-        .await;
-
-    let url = server.url();
-    let client = client();
-    let provider = BoxProvider::create();
-    provider
-        .copy_one(
-            &http!(client, url),
-            Path::new("box://10"),
-            Path::new("0"),
-            Some("copy.txt"),
-        )
-        .await
-        .expect("copy_one should succeed for file");
 }
 
 /// `move_one` は親 id を付け替える（`PUT /files/{id}` に `parent.id`）。
