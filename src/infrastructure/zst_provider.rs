@@ -128,6 +128,9 @@ fn read_entry_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::single_file_archive_test_support::{
+        SingleFileArchiveCase, assert_single_file_archive_provider,
+    };
     use std::io::Write;
 
     fn create_zst(path: &Path, content: &[u8]) {
@@ -163,88 +166,20 @@ mod tests {
         );
     }
 
+    /// `.zst` はフレームヘッダーへ書き込んだ展開後サイズ（`set_pledged_src_size`）と、
+    /// fs から得た圧縮後サイズの両方を申告する。
     #[test]
-    fn test_zst_inner_name() {
-        assert_eq!(inner_name(Path::new("data.txt.zst")), "data.txt");
-        assert_eq!(inner_name(Path::new("archive.zst")), "archive");
-        assert_eq!(inner_name(Path::new("DATA.TXT.ZST")), "DATA.TXT");
-    }
-
-    #[test]
-    fn test_supports() {
-        let provider = ZstArchiveProvider;
-        assert!(provider.supports(Path::new("file.zst")));
-        assert!(provider.supports(Path::new("file.ZST")));
-        assert!(!provider.supports(Path::new("file.tar.zst"))); // tar.zst は TarArchiveProvider 担当
-        assert!(!provider.supports(Path::new("file.gz")));
-    }
-
-    #[test]
-    fn test_zst_list_entries() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.zst");
-        create_zst(&archive_path, b"Hello World");
-
-        let provider = ZstArchiveProvider;
-        let entries = provider.list_entries(&archive_path).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "data.txt");
-        assert!(!entries[0].is_dir);
-        assert_eq!(entries[0].size, 11); // "Hello World" の展開後サイズ
-        assert!(entries[0].compressed_size > 0);
-        assert!(entries[0].last_modified.is_some());
-    }
-
-    #[test]
-    fn test_zst_list_directory_root() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.zst");
-        create_zst(&archive_path, b"Hello World");
-
-        let provider = ZstArchiveProvider;
-        let entries = provider
-            .list_directory(&archive_path, Path::new(""))
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "data.txt");
-    }
-
-    #[test]
-    fn test_zst_list_directory_subdir_empty() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.zst");
-        create_zst(&archive_path, b"Hello World");
-
-        let provider = ZstArchiveProvider;
-        let entries = provider
-            .list_directory(&archive_path, Path::new("some/dir"))
-            .unwrap();
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_zst_exists() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.zst");
-        create_zst(&archive_path, b"Hello World");
-
-        let provider = ZstArchiveProvider;
-        assert!(provider.exists(&archive_path, Path::new("")));
-        assert!(provider.exists(&archive_path, Path::new("data.txt")));
-        assert!(!provider.exists(&archive_path, Path::new("other.txt")));
-    }
-
-    #[cfg(feature = "file-viewer")]
-    #[test]
-    fn test_zst_read_entry() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.zst");
-        create_zst(&archive_path, b"Hello World");
-
-        let provider = ZstArchiveProvider;
-        let content = provider
-            .read_entry(&archive_path, Path::new("data.txt"))
-            .unwrap();
-        assert_eq!(content, b"Hello World");
+    fn zst_satisfies_the_single_file_archive_contract() {
+        assert_single_file_archive_provider(
+            &ZstArchiveProvider,
+            &SingleFileArchiveCase {
+                label: "zst",
+                ext: "zst",
+                create: create_zst,
+                inner_name,
+                reports_size: true,
+                reports_compressed_size: true,
+            },
+        );
     }
 }

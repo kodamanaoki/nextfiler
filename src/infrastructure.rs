@@ -50,6 +50,9 @@ pub mod sharepoint_root_filesystem;
 pub mod shell_filesystem;
 pub mod shell_new;
 pub mod shortcut;
+/// 単一ファイル圧縮プロバイダー（gz/bz2/xz/lz4/zst）共通の契約テストハーネス（#709）。
+#[cfg(test)]
+pub mod single_file_archive_test_support;
 pub mod single_instance;
 pub mod smb_connection_repository;
 pub mod smb_filesystem;

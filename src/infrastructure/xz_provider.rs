@@ -216,6 +216,9 @@ fn read_entry_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::single_file_archive_test_support::{
+        SingleFileArchiveCase, assert_single_file_archive_provider,
+    };
     use std::io::Write;
 
     fn create_xz(path: &Path, content: &[u8]) {
@@ -259,36 +262,20 @@ mod tests {
         );
     }
 
+    /// `.xz` はインデックスから展開後サイズを、fs から圧縮後サイズを申告する。
     #[test]
-    fn test_xz_inner_name() {
-        assert_eq!(inner_name(Path::new("data.txt.xz")), "data.txt");
-        assert_eq!(inner_name(Path::new("archive.xz")), "archive");
-        assert_eq!(inner_name(Path::new("DATA.TXT.XZ")), "DATA.TXT");
-    }
-
-    #[test]
-    fn test_supports() {
-        let provider = XzArchiveProvider;
-        assert!(provider.supports(Path::new("file.xz")));
-        assert!(provider.supports(Path::new("file.XZ")));
-        assert!(!provider.supports(Path::new("file.tar.xz"))); // tar.xz は TarArchiveProvider 担当
-        assert!(!provider.supports(Path::new("file.gz")));
-    }
-
-    #[test]
-    fn test_xz_list_entries() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.xz");
-        create_xz(&archive_path, b"Hello World");
-
-        let provider = XzArchiveProvider;
-        let entries = provider.list_entries(&archive_path).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "data.txt");
-        assert!(!entries[0].is_dir);
-        assert_eq!(entries[0].size, 11); // "Hello World" の展開後サイズ
-        assert!(entries[0].compressed_size > 0);
-        assert!(entries[0].last_modified.is_some());
+    fn xz_satisfies_the_single_file_archive_contract() {
+        assert_single_file_archive_provider(
+            &XzArchiveProvider,
+            &SingleFileArchiveCase {
+                label: "xz",
+                ext: "xz",
+                create: create_xz,
+                inner_name,
+                reports_size: true,
+                reports_compressed_size: true,
+            },
+        );
     }
 
     #[test]
@@ -301,60 +288,6 @@ mod tests {
         assert_eq!(decompressed_size(&archive_path), 11);
     }
 
-    #[test]
-    fn test_xz_list_directory_root() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.xz");
-        create_xz(&archive_path, b"Hello World");
-
-        let provider = XzArchiveProvider;
-        let entries = provider
-            .list_directory(&archive_path, Path::new(""))
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "data.txt");
-    }
-
-    #[test]
-    fn test_xz_list_directory_subdir_empty() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.xz");
-        create_xz(&archive_path, b"Hello World");
-
-        let provider = XzArchiveProvider;
-        let entries = provider
-            .list_directory(&archive_path, Path::new("some/dir"))
-            .unwrap();
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_xz_exists() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.xz");
-        create_xz(&archive_path, b"Hello World");
-
-        let provider = XzArchiveProvider;
-        assert!(provider.exists(&archive_path, Path::new("")));
-        assert!(provider.exists(&archive_path, Path::new("data.txt")));
-        assert!(!provider.exists(&archive_path, Path::new("other.txt")));
-    }
-
-    #[cfg(feature = "file-viewer")]
-    #[test]
-    fn test_xz_read_entry() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("data.txt.xz");
-        create_xz(&archive_path, b"Hello World");
-
-        let provider = XzArchiveProvider;
-        let content = provider
-            .read_entry(&archive_path, Path::new("data.txt"))
-            .unwrap();
-        assert_eq!(content, b"Hello World");
-    }
-
-    #[cfg(feature = "file-viewer")]
     #[test]
     fn test_xz_read_entry_concatenated() {
         let temp_dir = tempfile::tempdir().unwrap();

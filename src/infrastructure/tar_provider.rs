@@ -376,6 +376,155 @@ mod tests {
         enc.finish().unwrap();
     }
 
+    fn write_plain_tar(path: &Path, raw_tar: &[u8]) {
+        std::fs::write(path, raw_tar).unwrap();
+    }
+
+    /// `open_tar` が受け付けるコンテナ形式の一覧（拡張子 × エンコーダ）。
+    ///
+    /// tar 本体の走査ロジックは形式によらず共通で、違うのは外側の伸長器だけ。したがって
+    /// どの形式でも同じ木構造が見えることが契約であり、`assert_tar_container` の検証内容も
+    /// 形式によらず同一でよい。`open_tar` の分岐を増やしたらここへ 1 行足す。
+    const CONTAINER_FORMATS: &[(&str, fn(&Path, &[u8]))] = &[
+        ("test.tar", write_plain_tar),
+        ("test.tar.gz", create_tar_gz),
+        ("test.tgz", create_tar_gz),
+        ("test.tar.bz2", create_tar_bz2),
+        ("test.tbz2", create_tar_bz2),
+        ("test.tar.xz", create_tar_xz),
+        ("test.txz", create_tar_xz),
+        ("test.tar.zst", create_tar_zst),
+        ("test.tar.lz4", create_tar_lz4),
+        ("test.tlz4", create_tar_lz4),
+    ];
+
+    /// 1 つのコンテナ形式について、`make_raw_tar()` の木構造が一通り見えることを検証する。
+    ///
+    /// `label` はファイル名（＝形式）。どの形式で落ちたかが分かるよう全 assert に添える。
+    fn assert_tar_container(archive_path: &Path, label: &str) {
+        use std::time::{Duration, UNIX_EPOCH};
+        let provider = TarArchiveProvider;
+        let expected_mtime = UNIX_EPOCH + Duration::from_secs(TEST_MTIME);
+
+        assert!(
+            provider.supports(archive_path),
+            "{label}: この拡張子を担当すべき"
+        );
+
+        // list_entries: フルパスでのフラットな列挙
+        let entries = provider
+            .list_entries(archive_path)
+            .unwrap_or_else(|e| panic!("{label}: list_entries が失敗した: {e}"));
+        assert!(
+            entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir),
+            "{label}: ルート直下のファイルが列挙されるべき"
+        );
+        assert!(
+            entries.iter().any(|e| e.name == "folder" && e.is_dir),
+            "{label}: 明示的なディレクトリエントリが列挙されるべき"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name == "folder/inner.txt" && !e.is_dir),
+            "{label}: 下位のファイルはフルパスで列挙されるべき"
+        );
+
+        // exists
+        assert!(
+            provider.exists(archive_path, Path::new("hello.txt")),
+            "{label}: exists(ファイル)"
+        );
+        assert!(
+            provider.exists(archive_path, Path::new("folder")),
+            "{label}: exists(ディレクトリ)"
+        );
+        assert!(
+            provider.exists(archive_path, Path::new("folder/inner.txt")),
+            "{label}: exists(下位のファイル)"
+        );
+        assert!(
+            !provider.exists(archive_path, Path::new("nonexistent")),
+            "{label}: 存在しない名前に true を返してはいけない"
+        );
+
+        // list_directory(ルート): 直下だけを名前で返す
+        let root = provider
+            .list_directory(archive_path, Path::new(""))
+            .unwrap_or_else(|e| panic!("{label}: list_directory(ルート) が失敗した: {e}"));
+        assert_eq!(root.len(), 2, "{label}: ルート直下は 2 エントリ");
+        let hello = root
+            .iter()
+            .find(|e| e.name == "hello.txt")
+            .unwrap_or_else(|| panic!("{label}: ルート直下に hello.txt が無い"));
+        assert!(!hello.is_dir, "{label}: hello.txt はファイル");
+        assert_eq!(
+            hello.last_modified,
+            Some(expected_mtime),
+            "{label}: tar ヘッダーの mtime が届くべき"
+        );
+        assert!(
+            root.iter().any(|e| e.name == "folder" && e.is_dir),
+            "{label}: ルート直下に folder があるべき"
+        );
+
+        // list_directory(下位ディレクトリ)
+        let sub = provider
+            .list_directory(archive_path, Path::new("folder"))
+            .unwrap_or_else(|e| panic!("{label}: list_directory(folder) が失敗した: {e}"));
+        assert_eq!(sub.len(), 1, "{label}: folder 直下は 1 エントリ");
+        let inner = sub
+            .iter()
+            .find(|e| e.name == "inner.txt")
+            .unwrap_or_else(|| panic!("{label}: folder 直下に inner.txt が無い"));
+        assert!(!inner.is_dir, "{label}: inner.txt はファイル");
+        assert_eq!(
+            inner.last_modified,
+            Some(expected_mtime),
+            "{label}: 下位ファイルにも mtime が届くべき"
+        );
+
+        // read_entry
+        assert_eq!(
+            provider
+                .read_entry(archive_path, Path::new("hello.txt"))
+                .unwrap_or_else(|e| panic!("{label}: read_entry(hello.txt) が失敗した: {e}")),
+            b"Hello World",
+            "{label}: ルート直下のファイルの内容"
+        );
+        assert_eq!(
+            provider
+                .read_entry(archive_path, Path::new("folder/inner.txt"))
+                .unwrap_or_else(|e| panic!(
+                    "{label}: read_entry(folder/inner.txt) が失敗した: {e}"
+                )),
+            b"Inner",
+            "{label}: 下位のファイルの内容"
+        );
+        assert!(
+            provider
+                .read_entry(archive_path, Path::new("nonexistent"))
+                .is_err(),
+            "{label}: 存在しないエントリの読み取りはエラーにすべき"
+        );
+    }
+
+    /// 全コンテナ形式が同じ木構造を見せる（#709）。
+    ///
+    /// 以前は形式ごとに個別のテストがあり、`*_extension` 系は `supports` とファイル 1 件の
+    /// 存在しか見ていなかった。表駆動へ寄せたことで検証の深さが全形式で揃う。
+    #[test]
+    fn all_container_formats_expose_the_same_tree() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let raw_tar = make_raw_tar();
+
+        for (file_name, write) in CONTAINER_FORMATS {
+            let archive_path = temp_dir.path().join(file_name);
+            write(&archive_path, &raw_tar);
+            assert_tar_container(&archive_path, file_name);
+        }
+    }
+
     /// 上限を超えるエントリは先頭 `limit` バイトだけ返す（#1091）。
     ///
     /// tar は非圧縮の連結だが、外側の gz/xz/zst 等の展開は上限で止まる。ここではエントリの
@@ -408,135 +557,6 @@ mod tests {
             .read_entry_bounded(&archive_path, Path::new("big.bin"), 1 << 20)
             .expect("Failed to read entry");
         assert_eq!(whole, payload);
-    }
-
-    #[test]
-    fn test_tar_gz_integration() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tar.gz");
-        create_tar_gz(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-
-        // list_entries
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
-        assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
-        assert!(
-            entries
-                .iter()
-                .any(|e| e.name == "folder/inner.txt" && !e.is_dir)
-        );
-
-        // exists
-        assert!(provider.exists(&archive_path, Path::new("hello.txt")));
-        assert!(provider.exists(&archive_path, Path::new("folder")));
-        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt")));
-        assert!(!provider.exists(&archive_path, Path::new("nonexistent")));
-
-        // list_directory (root)
-        let root = provider
-            .list_directory(&archive_path, Path::new(""))
-            .expect("list root");
-        assert_eq!(root.len(), 2);
-        assert!(root.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
-        assert!(root.iter().any(|e| e.name == "folder" && e.is_dir));
-
-        // list_directory (subfolder)
-        let sub = provider
-            .list_directory(&archive_path, Path::new("folder"))
-            .expect("list folder");
-        assert_eq!(sub.len(), 1);
-        assert!(sub.iter().any(|e| e.name == "inner.txt" && !e.is_dir));
-
-        // read_entry
-        #[cfg(feature = "file-viewer")]
-        {
-            let content = provider
-                .read_entry(&archive_path, Path::new("hello.txt"))
-                .expect("read hello.txt");
-            assert_eq!(content, b"Hello World");
-
-            let inner = provider
-                .read_entry(&archive_path, Path::new("folder/inner.txt"))
-                .expect("read inner.txt");
-            assert_eq!(inner, b"Inner");
-        }
-    }
-
-    #[test]
-    fn test_tgz_extension() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tgz");
-        create_tar_gz(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-        assert!(provider.supports(&archive_path));
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt"));
-    }
-
-    #[test]
-    fn test_tar_bz2() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tar.bz2");
-        create_tar_bz2(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-        assert!(provider.supports(&archive_path));
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt"));
-        assert!(entries.iter().any(|e| e.name == "folder/inner.txt"));
-    }
-
-    #[test]
-    fn test_tbz2_extension() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tbz2");
-        create_tar_bz2(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-        assert!(provider.supports(&archive_path));
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt"));
-    }
-
-    #[test]
-    fn test_tar_xz() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tar.xz");
-        create_tar_xz(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-        assert!(provider.supports(&archive_path));
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt"));
-        assert!(entries.iter().any(|e| e.name == "folder/inner.txt"));
-    }
-
-    #[test]
-    fn test_txz_extension() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.txz");
-        create_tar_xz(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-        assert!(provider.supports(&archive_path));
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt"));
-    }
-
-    #[test]
-    fn test_tar_zst() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tar.zst");
-        create_tar_zst(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-        assert!(provider.supports(&archive_path));
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt"));
-        assert!(entries.iter().any(|e| e.name == "folder/inner.txt"));
     }
 
     #[test]
@@ -580,70 +600,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tar_lz4() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tar.lz4");
-        create_tar_lz4(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-        assert!(provider.supports(&archive_path));
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt"));
-        assert!(entries.iter().any(|e| e.name == "folder/inner.txt"));
-    }
-
-    #[test]
-    fn test_tlz4_extension() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tlz4");
-        create_tar_lz4(&archive_path, &make_raw_tar());
-
-        let provider = TarArchiveProvider;
-        assert!(provider.supports(&archive_path));
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt"));
-    }
-
-    #[test]
-    fn test_tar_plain_integration() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("test.tar");
-        let raw = make_raw_tar();
-        std::fs::write(&archive_path, &raw).unwrap();
-
-        let provider = TarArchiveProvider;
-
-        assert!(provider.supports(&archive_path));
-
-        let entries = provider.list_entries(&archive_path).expect("list_entries");
-        assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
-        assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
-        assert!(
-            entries
-                .iter()
-                .any(|e| e.name == "folder/inner.txt" && !e.is_dir)
-        );
-
-        assert!(provider.exists(&archive_path, Path::new("hello.txt")));
-        assert!(provider.exists(&archive_path, Path::new("folder")));
-        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt")));
-        assert!(!provider.exists(&archive_path, Path::new("nonexistent")));
-
-        let root = provider
-            .list_directory(&archive_path, Path::new(""))
-            .expect("list root");
-        assert_eq!(root.len(), 2);
-        assert!(root.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
-        assert!(root.iter().any(|e| e.name == "folder" && e.is_dir));
-
-        let sub = provider
-            .list_directory(&archive_path, Path::new("folder"))
-            .expect("list folder");
-        assert_eq!(sub.len(), 1);
-        assert!(sub.iter().any(|e| e.name == "inner.txt" && !e.is_dir));
-    }
-
-    #[test]
     fn test_supports_compound_extensions() {
         let provider = TarArchiveProvider;
 
@@ -667,75 +623,6 @@ mod tests {
         assert!(!provider.supports(Path::new("file.gz"))); // 単純な.gzはtar系ではない
         assert!(provider.supports(Path::new("file.tar")));
         assert!(!provider.supports(Path::new("file.txt")));
-    }
-
-    #[test]
-    fn test_list_directory_last_modified() {
-        use std::time::{Duration, UNIX_EPOCH};
-        let temp_dir = tempfile::tempdir().unwrap();
-        let expected_mtime = UNIX_EPOCH + Duration::from_secs(TEST_MTIME);
-
-        // tar.gz
-        let archive_path = temp_dir.path().join("test.tar.gz");
-        create_tar_gz(&archive_path, &make_raw_tar());
-        let provider = TarArchiveProvider;
-        let root = provider
-            .list_directory(&archive_path, Path::new(""))
-            .unwrap();
-        let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
-        assert_eq!(
-            file_entry.last_modified,
-            Some(expected_mtime),
-            "tar.gz file last_modified"
-        );
-        let sub = provider
-            .list_directory(&archive_path, Path::new("folder"))
-            .unwrap();
-        let inner = sub.iter().find(|e| e.name == "inner.txt").unwrap();
-        assert_eq!(
-            inner.last_modified,
-            Some(expected_mtime),
-            "tar.gz subdir file last_modified"
-        );
-
-        // tar.bz2
-        let archive_path = temp_dir.path().join("test.tar.bz2");
-        create_tar_bz2(&archive_path, &make_raw_tar());
-        let root = provider
-            .list_directory(&archive_path, Path::new(""))
-            .unwrap();
-        let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
-        assert_eq!(
-            file_entry.last_modified,
-            Some(expected_mtime),
-            "tar.bz2 file last_modified"
-        );
-
-        // tar.xz
-        let archive_path = temp_dir.path().join("test.tar.xz");
-        create_tar_xz(&archive_path, &make_raw_tar());
-        let root = provider
-            .list_directory(&archive_path, Path::new(""))
-            .unwrap();
-        let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
-        assert_eq!(
-            file_entry.last_modified,
-            Some(expected_mtime),
-            "tar.xz file last_modified"
-        );
-
-        // tar.zst
-        let archive_path = temp_dir.path().join("test.tar.zst");
-        create_tar_zst(&archive_path, &make_raw_tar());
-        let root = provider
-            .list_directory(&archive_path, Path::new(""))
-            .unwrap();
-        let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
-        assert_eq!(
-            file_entry.last_modified,
-            Some(expected_mtime),
-            "tar.zst file last_modified"
-        );
     }
 
     #[test]
