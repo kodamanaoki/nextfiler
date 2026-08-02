@@ -1,9 +1,13 @@
-//! SFTP 接続ダイアログ（#539 Phase 2d）。
+//! SFTP 接続ダイアログ（#539 Phase 2d、#949）。
 //!
-//! host / port / user と認証方式（パスワード／秘密鍵ファイル）を収集する。`smb_connect_dialog`
-//! と同じ `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc` 構成。認証方式は「秘密鍵認証を
-//! 使う」チェックボックスで切り替え、対応する入力欄を有効／無効化する（SMB の
+//! host / port / user と認証方式（パスワード／秘密鍵ファイル／SSH エージェント）を収集する。
+//! `smb_connect_dialog` と同じ `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc` 構成。
+//! 認証方式はラジオボタン 3 個で切り替え、対応する入力欄を有効／無効化する（SMB の
 //! `set_cred_fields_enabled` パターンの拡張）。
+//!
+//! 方式の選択に COMBOBOX を使わないのは、システム COMBOBOX がダークテーマへ自動追随せず
+//! サブクラス化とテーマ適用が要る（#833）のに対し、`BUTTON` クラスは既存の `WM_CTLCOLORBTN`
+//! 経路にそのまま乗るため。
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -14,10 +18,11 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD, GetDlgItem,
-    GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
-    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    ES_AUTOHSCROLL, ES_PASSWORD, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -32,6 +37,16 @@ use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIA
 
 /// BST_CHECKED: チェックされた状態。
 const BST_CHECKED: isize = 1;
+/// BST_UNCHECKED: チェックされていない状態。
+const BST_UNCHECKED: isize = 0;
+
+/// 認証方式ラジオを構築順（＝上から下の並び順）に並べたもの。生成・選択・読み取りで
+/// 同じ 1 つの表を使う。
+const AUTH_METHODS: [AuthMethod; 3] = [
+    AuthMethod::Password,
+    AuthMethod::PrivateKey,
+    AuthMethod::SshAgent,
+];
 
 // コントロール ID
 const ID_HOST_LABEL: i32 = 101;
@@ -40,7 +55,7 @@ const ID_PORT_LABEL: i32 = 103;
 const ID_PORT_EDIT: i32 = 104;
 const ID_USER_LABEL: i32 = 105;
 const ID_USER_EDIT: i32 = 106;
-const ID_USE_KEY: i32 = 107;
+const ID_AUTH_LABEL: i32 = 107;
 const ID_PASS_LABEL: i32 = 108;
 const ID_PASS_EDIT: i32 = 109;
 const ID_KEY_LABEL: i32 = 110;
@@ -49,6 +64,11 @@ const ID_KEY_BROWSE: i32 = 112;
 const ID_PHRASE_LABEL: i32 = 113;
 const ID_PHRASE_EDIT: i32 = 114;
 const ID_SAVE_CREDS: i32 = 115;
+/// 認証方式ラジオ。並び順は [`AUTH_METHODS`] が持ち、選択は 3 個すべてへ `BM_SETCHECK` を
+/// 送って行うため、id の連番性には依存しない。
+const ID_AUTH_PASSWORD: i32 = 116;
+const ID_AUTH_KEY: i32 = 117;
+const ID_AUTH_AGENT: i32 = 118;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
@@ -65,23 +85,28 @@ const KEY_EDIT_WIDTH: i32 = EDIT_WIDTH - BROWSE_WIDTH - 6;
 const HOST_Y: i32 = 20;
 const PORT_Y: i32 = 55;
 const USER_Y: i32 = 90;
-const USE_KEY_Y: i32 = 125;
-const PASS_Y: i32 = 159;
-const KEY_Y: i32 = 191;
-const PHRASE_Y: i32 = 223;
-const SAVE_CREDS_Y: i32 = 257;
-const BUTTON_Y: i32 = 303;
+const AUTH_PASSWORD_Y: i32 = 125;
+const AUTH_KEY_Y: i32 = 151;
+const AUTH_AGENT_Y: i32 = 177;
+const PASS_Y: i32 = 211;
+const KEY_Y: i32 = 243;
+const PHRASE_Y: i32 = 275;
+const SAVE_CREDS_Y: i32 = 309;
+const BUTTON_Y: i32 = 355;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
 
-const ALL_CONTROL_IDS: [i32; 17] = [
+const ALL_CONTROL_IDS: [i32; 20] = [
     ID_HOST_LABEL,
     ID_HOST_EDIT,
     ID_PORT_LABEL,
     ID_PORT_EDIT,
     ID_USER_LABEL,
     ID_USER_EDIT,
-    ID_USE_KEY,
+    ID_AUTH_LABEL,
+    ID_AUTH_PASSWORD,
+    ID_AUTH_KEY,
+    ID_AUTH_AGENT,
     ID_PASS_LABEL,
     ID_PASS_EDIT,
     ID_KEY_LABEL,
@@ -100,9 +125,28 @@ pub struct SftpConnectResult {
     pub host: String,
     pub port: u16,
     pub user: String,
-    /// パスワード（`UsernamePassword`）または秘密鍵（`PrivateKey`）。
+    /// パスワード（`UsernamePassword`）／秘密鍵（`PrivateKey`）／SSH エージェント（`SshAgent`）。
     pub credential: Credential,
     pub save_credentials: bool,
+}
+
+/// 認証方式（ラジオボタンの選択）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthMethod {
+    Password,
+    PrivateKey,
+    SshAgent,
+}
+
+impl AuthMethod {
+    /// 対応するラジオボタンのコントロール ID。
+    fn control_id(self) -> i32 {
+        match self {
+            AuthMethod::Password => ID_AUTH_PASSWORD,
+            AuthMethod::PrivateKey => ID_AUTH_KEY,
+            AuthMethod::SshAgent => ID_AUTH_AGENT,
+        }
+    }
 }
 
 struct DialogState {
@@ -159,17 +203,52 @@ impl DialogState {
             &crate::fl!("sftp-connect-dialog-user"),
         )?;
 
-        // 「秘密鍵認証を使う」チェックボックス
+        // 認証方式のラジオ 3 個。先頭に WS_GROUP を置いてグループを開始し、直後に作る
+        // パスワードラベル（STATIC）の WS_GROUP でグループを閉じる。
         ControlBuilder::new(window, dpi)
-            .class(w!("BUTTON"))
-            .text(&crate::fl!("sftp-connect-dialog-use-key"))
-            .style(checkbox_style)
-            .rect(MARGIN_LEFT, USE_KEY_Y, CHECKBOX_WIDTH, EDIT_HEIGHT)
-            .id(ID_USE_KEY)
+            .text(&crate::fl!("sftp-connect-dialog-auth-method"))
+            .rect(MARGIN_LEFT, AUTH_PASSWORD_Y + 2, LABEL_WIDTH, 20)
+            .id(ID_AUTH_LABEL)
             .build()?;
+        let radio_style =
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32);
+        for (i, (y, ctrl_id, text)) in [
+            (
+                AUTH_PASSWORD_Y,
+                ID_AUTH_PASSWORD,
+                crate::fl!("sftp-connect-dialog-auth-password"),
+            ),
+            (
+                AUTH_KEY_Y,
+                ID_AUTH_KEY,
+                crate::fl!("sftp-connect-dialog-auth-key"),
+            ),
+            (
+                AUTH_AGENT_Y,
+                ID_AUTH_AGENT,
+                crate::fl!("sftp-connect-dialog-auth-agent"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let style = if i == 0 {
+                radio_style | WS_GROUP
+            } else {
+                radio_style
+            };
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(&text)
+                .style(style)
+                .rect(EDIT_X, y, EDIT_WIDTH, EDIT_HEIGHT)
+                .id(ctrl_id)
+                .build()?;
+        }
 
         // パスワード行（パスワード認証時に有効）
         ControlBuilder::new(window, dpi)
+            .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
             .text(&crate::fl!("sftp-connect-dialog-password"))
             .rect(MARGIN_LEFT, PASS_Y + 2, LABEL_WIDTH, 20)
             .id(ID_PASS_LABEL)
@@ -249,26 +328,60 @@ impl DialogState {
             .build()?;
 
         DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
-        // 初期は秘密鍵オフ＝パスワード認証。
-        Self::set_auth_fields_enabled(window, false);
+        // 初期はパスワード認証。
+        Self::select_auth_method(window, AuthMethod::Password);
         Ok(())
     }
 
-    /// 認証方式に応じて入力欄を有効／無効化する。`use_key=true` で秘密鍵欄を、false で
-    /// パスワード欄を有効にする。
-    fn set_auth_fields_enabled(window: HWND, use_key: bool) {
+    /// 認証方式を選択状態にし、入力欄の有効／無効を追随させる。
+    ///
+    /// `BS_AUTORADIOBUTTON` 自身の排他制御に頼らず、3 個すべてへ `BM_SETCHECK` を送って
+    /// 明示的に 1 つだけを選ぶ（初期選択にも同じ経路を使い、選択状態と表示が食い違わない
+    /// ようにする）。
+    fn select_auth_method(window: HWND, method: AuthMethod) {
+        for candidate in AUTH_METHODS {
+            let checked = if candidate == method {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            };
+            unsafe {
+                if let Ok(ctrl) = GetDlgItem(Some(window), candidate.control_id()) {
+                    SendMessageW(ctrl, BM_SETCHECK, Some(WPARAM(checked as usize)), None);
+                }
+            }
+        }
+        Self::set_auth_fields_enabled(window, method);
+    }
+
+    /// 認証方式に応じて入力欄を有効／無効化する。SSH エージェントは追加入力を持たないため
+    /// パスワード欄・秘密鍵欄の双方が無効になる。
+    fn set_auth_fields_enabled(window: HWND, method: AuthMethod) {
         let set = |ctrl_id: i32, enabled: bool| unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
                 let _ = EnableWindow(ctrl, enabled);
             }
         };
-        set(ID_PASS_LABEL, !use_key);
-        set(ID_PASS_EDIT, !use_key);
+        let use_password = method == AuthMethod::Password;
+        let use_key = method == AuthMethod::PrivateKey;
+        set(ID_PASS_LABEL, use_password);
+        set(ID_PASS_EDIT, use_password);
         set(ID_KEY_LABEL, use_key);
         set(ID_KEY_EDIT, use_key);
         set(ID_KEY_BROWSE, use_key);
         set(ID_PHRASE_LABEL, use_key);
         set(ID_PHRASE_EDIT, use_key);
+    }
+
+    /// 現在選択されている認証方式を読む。どれも選択されていなければパスワード認証とみなす。
+    fn current_auth_method(window: HWND) -> AuthMethod {
+        if Self::is_checked(window, ID_AUTH_KEY) {
+            AuthMethod::PrivateKey
+        } else if Self::is_checked(window, ID_AUTH_AGENT) {
+            AuthMethod::SshAgent
+        } else {
+            AuthMethod::Password
+        }
     }
 
     fn get_edit_text(window: HWND, ctrl_id: i32) -> String {
@@ -352,37 +465,43 @@ impl DialogState {
             return None;
         }
 
-        let use_key = Self::is_checked(window, ID_USE_KEY);
-        let credential = if use_key {
-            let key_path = Self::get_edit_text(window, ID_KEY_EDIT);
-            if key_path.trim().is_empty() {
-                Self::error(
-                    window,
-                    &crate::fl!("sftp-connect-dialog-error-empty-key"),
-                    ID_KEY_EDIT,
-                );
-                return None;
+        let credential = match Self::current_auth_method(window) {
+            AuthMethod::PrivateKey => {
+                let key_path = Self::get_edit_text(window, ID_KEY_EDIT);
+                if key_path.trim().is_empty() {
+                    Self::error(
+                        window,
+                        &crate::fl!("sftp-connect-dialog-error-empty-key"),
+                        ID_KEY_EDIT,
+                    );
+                    return None;
+                }
+                let phrase = Self::get_edit_text(window, ID_PHRASE_EDIT);
+                Credential::PrivateKey {
+                    username: user.clone(),
+                    key_path: PathBuf::from(key_path),
+                    passphrase: (!phrase.is_empty()).then_some(phrase),
+                }
             }
-            let phrase = Self::get_edit_text(window, ID_PHRASE_EDIT);
-            Credential::PrivateKey {
+            // エージェント認証は鍵も署名もエージェントが持つため追加入力は無い（#949）。
+            AuthMethod::SshAgent => Credential::SshAgent {
                 username: user.clone(),
-                key_path: PathBuf::from(key_path),
-                passphrase: (!phrase.is_empty()).then_some(phrase),
-            }
-        } else {
-            let password = Self::get_edit_text(window, ID_PASS_EDIT);
-            if password.is_empty() {
-                Self::error(
-                    window,
-                    &crate::fl!("sftp-connect-dialog-error-empty-password"),
-                    ID_PASS_EDIT,
-                );
-                return None;
-            }
-            Credential::UsernamePassword {
-                username: user.clone(),
-                domain: None,
-                password,
+            },
+            AuthMethod::Password => {
+                let password = Self::get_edit_text(window, ID_PASS_EDIT);
+                if password.is_empty() {
+                    Self::error(
+                        window,
+                        &crate::fl!("sftp-connect-dialog-error-empty-password"),
+                        ID_PASS_EDIT,
+                    );
+                    return None;
+                }
+                Credential::UsernamePassword {
+                    username: user.clone(),
+                    domain: None,
+                    password,
+                }
             }
         };
 
@@ -453,10 +572,9 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
         match id {
-            ID_USE_KEY => {
-                let use_key = Self::is_checked(window, ID_USE_KEY);
-                Self::set_auth_fields_enabled(window, use_key);
-            }
+            ID_AUTH_PASSWORD => Self::select_auth_method(window, AuthMethod::Password),
+            ID_AUTH_KEY => Self::select_auth_method(window, AuthMethod::PrivateKey),
+            ID_AUTH_AGENT => Self::select_auth_method(window, AuthMethod::SshAgent),
             ID_KEY_BROWSE => {
                 if let Some(path) = browse_key_file(window) {
                     Self::set_edit_text(window, ID_KEY_EDIT, &path);
@@ -510,12 +628,21 @@ impl DialogHandler for DialogState {
             (ID_USER_LABEL, MARGIN_LEFT, USER_Y + 2, LABEL_WIDTH, 20),
             (ID_USER_EDIT, EDIT_X, USER_Y, EDIT_WIDTH, EDIT_HEIGHT),
             (
-                ID_USE_KEY,
+                ID_AUTH_LABEL,
                 MARGIN_LEFT,
-                USE_KEY_Y,
-                CHECKBOX_WIDTH,
+                AUTH_PASSWORD_Y + 2,
+                LABEL_WIDTH,
+                20,
+            ),
+            (
+                ID_AUTH_PASSWORD,
+                EDIT_X,
+                AUTH_PASSWORD_Y,
+                EDIT_WIDTH,
                 EDIT_HEIGHT,
             ),
+            (ID_AUTH_KEY, EDIT_X, AUTH_KEY_Y, EDIT_WIDTH, EDIT_HEIGHT),
+            (ID_AUTH_AGENT, EDIT_X, AUTH_AGENT_Y, EDIT_WIDTH, EDIT_HEIGHT),
             (ID_PASS_LABEL, MARGIN_LEFT, PASS_Y + 2, LABEL_WIDTH, 20),
             (ID_PASS_EDIT, EDIT_X, PASS_Y, EDIT_WIDTH, EDIT_HEIGHT),
             (ID_KEY_LABEL, MARGIN_LEFT, KEY_Y + 2, LABEL_WIDTH, 20),

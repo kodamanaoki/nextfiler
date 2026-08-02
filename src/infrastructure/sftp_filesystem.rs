@@ -7,12 +7,14 @@
 //!
 //! - [`provider`] — `ConnectionProvider` の SFTP 実装（接続・列挙・読み取り）。
 //! - [`session`] — SSH 接続確立・認証・ホスト鍵検証・エラー写像。
+//! - [`agent`] — SSH エージェント（OpenSSH agent / Pageant）への接続（#949）。
 //! - [`host_key`] — known_hosts 永続化と TOFU 判定（russh 非依存・単体テスト可）。
 //! - [`transfer`] — 非同期ファイルを同期 `Read` へ橋渡しするダウンロードストリーム。
 //!
 //! [`ConnectionPool`]: crate::infrastructure::connection_filesystem::ConnectionPool
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem
 
+mod agent;
 mod connections;
 pub mod host_key;
 mod provider;

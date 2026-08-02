@@ -91,6 +91,7 @@ SMB では常に `Credential::UsernamePassword`（匿名接続なら `None`）�
 pub enum Credential {
     UsernamePassword { username: String, domain: Option<String>, password: String },
     PrivateKey { .. },   // SFTP 等（SMB では未使用）
+    SshAgent { .. },     // SFTP のエージェント認証（SMB では未使用）
     Oauth(AuthToken),    // クラウド（SMB では未使用）
 }
 ```

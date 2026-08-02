@@ -9,11 +9,15 @@
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::{Credential, CredentialKind};
+use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
+use crate::infrastructure::sftp_filesystem::agent::DynAgentClient;
 use crate::infrastructure::sftp_filesystem::host_key::{HostKeyStatus, KnownHostsStore};
 use crate::infrastructure::sftp_filesystem::provider::SftpProvider;
-use russh::keys::decode_secret_key;
+use crate::infrastructure::sftp_filesystem::session::{self, ClientHandler};
+use russh::client::Handle;
+use russh::keys::{PublicKey, decode_secret_key};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
@@ -24,6 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
@@ -130,6 +135,11 @@ fn attrs_for(node: &Node) -> FileAttributes {
 #[derive(Clone)]
 struct TestServer {
     tree: SharedTree,
+    /// 公開鍵認証で受理する唯一の鍵（`None` なら公開鍵認証を一切受理しない）。
+    /// SSH エージェント認証（#949）のテストで使う。
+    authorized_key: Option<PublicKey>,
+    /// 署名検証まで到達した公開鍵認証の試行回数（#949。「鍵を順に試す」の観測点）。
+    publickey_attempts: Arc<AtomicUsize>,
 }
 
 impl russh::server::Server for TestServer {
@@ -137,6 +147,8 @@ impl russh::server::Server for TestServer {
     fn new_client(&mut self, _addr: Option<SocketAddr>) -> SshHandler {
         SshHandler {
             tree: self.tree.clone(),
+            authorized_key: self.authorized_key.clone(),
+            publickey_attempts: self.publickey_attempts.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -144,6 +156,8 @@ impl russh::server::Server for TestServer {
 
 struct SshHandler {
     tree: SharedTree,
+    authorized_key: Option<PublicKey>,
+    publickey_attempts: Arc<AtomicUsize>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -156,6 +170,27 @@ impl russh::server::Handler for SshHandler {
 
     async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
         if password == SERVER_PASSWORD {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
+    }
+
+    /// 公開鍵認証。`authorized_key` と鍵素材が一致する鍵だけを受理する（署名検証は russh が
+    /// このメソッドの手前で済ませているため、ここは「その鍵を許可するか」だけを判断する）。
+    ///
+    /// `PublicKey` 同士の `==` はコメントも比較する。エージェント／プロトコル経由で届く鍵は
+    /// コメントを持たないため、`authorized_keys` と同じく **`key_data` で照合**する。
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        public_key: &PublicKey,
+    ) -> Result<Auth, Self::Error> {
+        self.publickey_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.authorized_key.as_ref().map(|k| k.key_data()) == Some(public_key.key_data()) {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::Reject {
@@ -418,6 +453,16 @@ impl russh_sftp::server::Handler for SftpHandler {
 /// ループバック上にテストサーバーを立て、`(port, ランタイム保持ガード)` を返す。
 /// ランタイムはテスト終了まで生かす（drop で受理ループが止まる）。
 fn start_server(tree: SharedTree) -> (u16, Runtime) {
+    let (port, rt, _attempts) = start_server_with_authorized_key(tree, None);
+    (port, rt)
+}
+
+/// [`start_server`] の公開鍵認証つき版。`authorized_key` を渡すと、その鍵だけを
+/// `publickey` 認証で受理する。第 3 要素は署名検証まで到達した公開鍵認証の試行回数。
+fn start_server_with_authorized_key(
+    tree: SharedTree,
+    authorized_key: Option<PublicKey>,
+) -> (u16, Runtime, Arc<AtomicUsize>) {
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -428,13 +473,20 @@ fn start_server(tree: SharedTree) -> (u16, Runtime) {
     let key = decode_secret_key(TEST_HOST_KEY_PEM, None).unwrap();
     let config = Arc::new(russh::server::Config {
         keys: vec![key],
+        // 既定は 1 秒。認証失敗を確かめるテストがその分だけ待たされるため短くする。
+        auth_rejection_time: Duration::from_millis(10),
         ..Default::default()
     });
-    let mut server = TestServer { tree };
+    let publickey_attempts = Arc::new(AtomicUsize::new(0));
+    let mut server = TestServer {
+        tree,
+        authorized_key,
+        publickey_attempts: publickey_attempts.clone(),
+    };
     rt.spawn(async move {
         let _ = server.run_on_socket(config, &listener).await;
     });
-    (port, rt)
+    (port, rt, publickey_attempts)
 }
 
 /// クライアント側（プロバイダー）のランタイム。
@@ -786,4 +838,261 @@ fn test_validate_connection_accepts_correct_rejects_wrong() {
         matches!(err, AppError::AuthenticationError(_)),
         "expected AuthenticationError, got {err:?}"
     );
+}
+
+// ─── SSH エージェント認証（#949） ──────────────────────────────────────────
+
+/// エージェントへ登録するテスト用クライアント鍵（使い捨て ed25519）。
+const TEST_AGENT_KEY_PEM: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACDrizyK3VZxWW58cuq0yI4Jp4uiJywvsWMaISHQZcGoiwAAAJgLHB7aCxwe
+2gAAAAtzc2gtZWQyNTUxOQAAACDrizyK3VZxWW58cuq0yI4Jp4uiJywvsWMaISHQZcGoiw
+AAAEDBNF5jrI1Ru3DirqlEUbpet2/qW8a1pVDz9xkZ2yFcvOuLPIrdVnFZbnxy6rTIjgmn
+i6InLC+xYxohIdBlwaiLAAAAFG5leHRmaWxlci1hZ2VudC10ZXN0AQ==
+-----END OPENSSH PRIVATE KEY-----
+";
+
+/// サーバーが許可していない別の鍵（拒否経路の検証用）。
+const TEST_OTHER_KEY_PEM: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACDDm+i+UKr0Ay3mNQgTk2waigjJ8W52M8B5NtZlzsvZ5wAAAJhZONNJWTjT
+SQAAAAtzc2gtZWQyNTUxOQAAACDDm+i+UKr0Ay3mNQgTk2waigjJ8W52M8B5NtZlzsvZ5w
+AAAECcQi8G7e+mJWVrG0pyoVSRvDEiXPBVa3pdI1LrDNW5s8Ob6L5QqvQDLeY1CBOTbBqK
+CMnxbnYzwHk21mXOy9nnAAAAFW5leHRmaWxlci1hZ2VudC1vdGhlcg==
+-----END OPENSSH PRIVATE KEY-----
+";
+
+/// エージェントとの往復に与える上限（テストの通常経路では到達しない十分な長さ）。
+const AGENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 接続を 1 本だけ供給する [`futures_core::Stream`]。`russh` のエージェントサーバー
+/// （`russh::keys::agent::server::serve`）はリスナーを `Stream` として受け取るため、
+/// プロセス内 duplex パイプ 1 本を「1 接続だけ受理するリスナー」として渡す。
+struct OnceListener<S>(Option<S>);
+
+impl<S: Unpin> futures_core::Stream for OnceListener<S> {
+    type Item = std::io::Result<S>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.0.take().map(Ok))
+    }
+}
+
+/// プロセス内 SSH エージェントを立て、そこへ接続した `DynAgentClient` を返す。
+///
+/// エージェントは空の状態で起動し、鍵は `add_identity`（エージェントプロトコル）で登録する
+/// ため、鍵一覧・署名の往復が実プロトコルで走る。
+async fn start_in_process_agent(keys: &[&str]) -> DynAgentClient {
+    use russh::keys::agent::client::AgentClient;
+    use russh::keys::agent::server;
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let _ = server::serve(OnceListener(Some(server_io)), ()).await;
+    });
+    let mut client = AgentClient::connect(client_io).dynamic();
+    for pem in keys {
+        let key = decode_secret_key(pem, None).unwrap();
+        client.add_identity(&key, &[]).await.unwrap();
+    }
+    client
+}
+
+/// テストサーバーのホスト鍵を信頼済みにした known_hosts を作る（TOFU 済みの状態を再現）。
+/// プローブを介さず PEM から指紋を導くため、非同期文脈からでも安全に呼べる。
+fn trusted_known_hosts(dir: &Path, port: u16) -> Arc<KnownHostsStore> {
+    let store = Arc::new(KnownHostsStore::with_path(dir.join("known_hosts.json")));
+    let fingerprint = decode_secret_key(TEST_HOST_KEY_PEM, None)
+        .unwrap()
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    store.insert("127.0.0.1", port, &fingerprint).unwrap();
+    store
+}
+
+fn public_key_of(pem: &str) -> PublicKey {
+    decode_secret_key(pem, None).unwrap().public_key().clone()
+}
+
+/// 信頼済みホストへ接続したハンドルを返す（認証は行わない）。
+async fn connect_trusted(port: u16, known_hosts: Arc<KnownHostsStore>) -> Handle<ClientHandler> {
+    session::connect_handle(
+        Arc::new(russh::client::Config::default()),
+        "127.0.0.1",
+        port,
+        known_hosts,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("host key is trusted, so the handshake must succeed")
+}
+
+/// エージェントが持つ鍵をサーバーが許可していれば認証が通る。
+#[test]
+fn test_agent_auth_succeeds_with_authorized_identity() {
+    let (port, _server_rt, _attempts) =
+        start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = trusted_known_hosts(dir.path(), port);
+    let runtime = client_runtime();
+
+    runtime.block_on(async move {
+        let mut agent = start_in_process_agent(&[TEST_AGENT_KEY_PEM]).await;
+        let mut handle = connect_trusted(port, known_hosts).await;
+        session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
+            .await
+            .expect("the server authorizes the agent's key");
+    });
+}
+
+/// サーバーが許可していない鍵しか持たないエージェントでは認証が失敗する
+/// （成功が「常に成功する実装」ではないことを固定する）。
+#[test]
+fn test_agent_auth_fails_when_no_identity_is_authorized() {
+    let (port, _server_rt, _attempts) =
+        start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = trusted_known_hosts(dir.path(), port);
+    let runtime = client_runtime();
+
+    runtime.block_on(async move {
+        let mut agent = start_in_process_agent(&[TEST_OTHER_KEY_PEM]).await;
+        let mut handle = connect_trusted(port, known_hosts).await;
+        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
+            .await
+            .expect_err("the server authorizes no identity held by this agent");
+        match err {
+            AppError::AuthenticationError(message) => {
+                assert!(
+                    message.contains("rejected all 1 SSH agent identities"),
+                    "message should say how many identities were tried: {message}"
+                );
+            }
+            other => panic!("expected AuthenticationError, got {other:?}"),
+        }
+    });
+}
+
+/// 鍵を 2 本持つエージェントでは、1 本目が拒否されても打ち切らず 2 本目で通る。
+///
+/// エージェントが鍵を返す順序は保証されない（russh のエージェントサーバーは `HashMap` で
+/// 保持する）ため、登録順を前提にせず**実際に返ってきた順序を読んでから 2 本目を許可鍵に
+/// 設定**する。サーバー側の署名検証到達回数が 2 であることが「順に試した」の観測点。
+#[test]
+fn test_agent_auth_tries_each_identity_in_turn() {
+    let runtime = client_runtime();
+    let mut agent = runtime.block_on(start_in_process_agent(&[
+        TEST_AGENT_KEY_PEM,
+        TEST_OTHER_KEY_PEM,
+    ]));
+    let identities = runtime.block_on(agent.request_identities()).unwrap();
+    assert_eq!(identities.len(), 2);
+    let second = identities[1].public_key().into_owned();
+
+    let (port, _server_rt, attempts) =
+        start_server_with_authorized_key(sample_tree(), Some(second));
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = trusted_known_hosts(dir.path(), port);
+
+    runtime.block_on(async {
+        let mut handle = connect_trusted(port, known_hosts).await;
+        session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
+            .await
+            .expect("the second identity is authorized");
+    });
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "the first identity must be tried and rejected before the second succeeds"
+    );
+}
+
+/// 鍵を 1 本も持たないエージェントは、認証を試みる前に「鍵が無い」と分かるエラーになる。
+#[test]
+fn test_agent_auth_reports_empty_agent() {
+    let (port, _server_rt, _attempts) =
+        start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = trusted_known_hosts(dir.path(), port);
+    let runtime = client_runtime();
+
+    runtime.block_on(async move {
+        let mut agent = start_in_process_agent(&[]).await;
+        let mut handle = connect_trusted(port, known_hosts).await;
+        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
+            .await
+            .expect_err("an agent with no identity cannot authenticate");
+        match err {
+            AppError::AuthenticationError(message) => {
+                assert!(
+                    message.contains("holds no identity"),
+                    "message should point at the empty agent: {message}"
+                );
+            }
+            other => panic!("expected AuthenticationError, got {other:?}"),
+        }
+    });
+}
+
+/// 応答しないエージェントを掴んだ場合、無期限に待たずタイムアウトする。
+///
+/// 接続ダイアログの事前検証は **UI スレッドを同期でブロックしたまま**この経路を通るため、
+/// 上限が無いと UI がそのまま止まる。ここでは duplex の相手側を開いたまま何も書かない
+/// 「沈黙するエージェント」を作って、鍵一覧の取得が期限で打ち切られることを確かめる。
+#[test]
+fn test_agent_auth_times_out_when_agent_never_responds() {
+    let (port, _server_rt, _attempts) =
+        start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = trusted_known_hosts(dir.path(), port);
+    let runtime = client_runtime();
+
+    runtime.block_on(async {
+        // 相手側（`_silent`）は開いたまま何も読み書きしない。drop すると EOF になって
+        // 「応答しない」ではなく「切断された」になってしまうため、束縛して生かしておく。
+        let (client_io, _silent) = tokio::io::duplex(64 * 1024);
+        let mut agent = russh::keys::agent::client::AgentClient::connect(client_io).dynamic();
+        let mut handle = connect_trusted(port, known_hosts).await;
+        let err = session::authenticate_with_agent(
+            &mut handle,
+            "alice",
+            &mut agent,
+            Duration::from_millis(300),
+        )
+        .await
+        .expect_err("a silent agent must not block forever");
+        match err {
+            AppError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}"),
+            other => panic!("expected a timeout Io error, got {other:?}"),
+        }
+    });
+}
+
+/// 公開鍵認証を一切許可しないサーバー（既定の [`start_server`]）でも、
+/// エージェント経路は成功せずエラーになる。
+#[test]
+fn test_agent_auth_fails_when_server_rejects_publickey() {
+    let (port, _server_rt) = start_server(sample_tree());
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = trusted_known_hosts(dir.path(), port);
+    let runtime = client_runtime();
+
+    runtime.block_on(async move {
+        let mut agent = start_in_process_agent(&[TEST_AGENT_KEY_PEM]).await;
+        let mut handle = connect_trusted(port, known_hosts).await;
+        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
+            .await
+            .expect_err("this server accepts passwords only");
+        assert!(
+            matches!(err, AppError::AuthenticationError(_)),
+            "expected AuthenticationError, got {err:?}"
+        );
+    });
 }
