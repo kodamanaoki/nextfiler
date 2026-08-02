@@ -512,8 +512,14 @@ fn test_delete_items_permanently() {
     std::fs::write(sub_dir.join("child.txt"), "bye").expect("Failed to create child file");
 
     let fs = LocalFileSystem::new();
-    fs.delete_items_permanently(&[file_path.clone(), sub_dir.clone()], None, None, None, None)
-        .expect("Failed to permanently delete");
+    fs.delete_items_permanently(
+        &[file_path.clone(), sub_dir.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("Failed to permanently delete");
 
     assert!(!file_path.exists());
     assert!(!sub_dir.exists());
