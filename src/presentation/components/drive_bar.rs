@@ -26,11 +26,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HMENU, HWND_TOP, IDC_ARROW, LoadCursorW, RegisterClassExW, SWP_NOACTIVATE,
     SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_GETDLGCODE,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::w;
 
+mod accessible;
 mod capacity;
 mod event_handler;
 mod layout;
@@ -38,6 +39,9 @@ mod renderer;
 mod state;
 
 use state::DriveBarState;
+
+/// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
+const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerDriveBar");
 
 /// `path` のドライブレター（`X:`）に一致する `drives` 内のインデックスを返す。
 ///
@@ -107,14 +111,14 @@ impl DriveBar {
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 // 全面を WM_PAINT で塗るため背景ブラシは持たない。
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
-                lpszClassName: w!("NextfilerDriveBar"),
+                lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
             RegisterClassExW(&wc); // 既登録エラーは無視
 
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                w!("NextfilerDriveBar"),
+                CLASS_NAME,
                 w!(""),
                 // WS_CLIPSIBLINGS: コマンドバーと帯を共有する兄弟のため、互いの描画が
                 // 重ならないようクリップする。
@@ -131,13 +135,32 @@ impl DriveBar {
         }
     }
 
+    /// ウィンドウプロシージャ本体。
+    ///
+    /// メッセージ処理そのものは [`Self::dispatch`] が行い、ここでは処理後に支援技術への
+    /// WinEvent を出す（#1222）。選択はナビゲーションに追随して外から動くため、変化させた側に
+    /// 通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。
     unsafe extern "system" fn wnd_proc(
         window: HWND,
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let result = unsafe { Self::dispatch(window, message, wparam, lparam) };
+        accessible::notify_changes(window);
+        result
+    }
+
+    unsafe fn dispatch(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
+            // 支援技術からの問い合わせ（#1222）。ドライブ項目を公開するのは `OBJID_CLIENT`
+            // だけで、ウィンドウ枠は既定の標準オブジェクトに任せる。
+            if message == WM_GETOBJECT
+                && crate::presentation::accessibility::bar::is_client_object(lparam)
+            {
+                return accessible::on_get_object(window, wparam);
+            }
+
             let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *const DriveBarState;
             if state_ptr.is_null() {
                 return DefWindowProcW(window, message, wparam, lparam);

@@ -25,16 +25,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN,
 };
 use windows::core::w;
 
+mod accessible;
 mod event_handler;
 mod renderer;
 mod state;
 
 use state::{BreadcrumbState, SegmentLayout};
+
+/// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
+const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerBreadcrumbBar");
 
 /// DPI 換算した帯の左右余白。
 fn side_padding(dpi: u32) -> i32 {
@@ -74,7 +78,7 @@ impl BreadcrumbBar {
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 // WM_ERASEBKGND で自前描画するため背景ブラシは null にする
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
-                lpszClassName: w!("NextfilerBreadcrumbBar"),
+                lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
             RegisterClassExW(&wc); // 既登録エラーは無視
@@ -82,7 +86,7 @@ impl BreadcrumbBar {
             // 既定は非表示。パンくずモードへ入るときに OmnibarController が可視化する。
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                w!("NextfilerBreadcrumbBar"),
+                CLASS_NAME,
                 w!(""),
                 WINDOW_STYLE(WS_CHILD.0 | WS_CLIPCHILDREN.0),
                 0,
@@ -113,13 +117,32 @@ impl BreadcrumbBar {
         }
     }
 
+    /// ウィンドウプロシージャ本体。
+    ///
+    /// メッセージ処理そのものは [`Self::dispatch`] が行い、ここでは処理後に支援技術への
+    /// WinEvent を出す（#1222）。セグメント列はナビゲーションのたびに丸ごと差し替わるため、
+    /// 変化させた側に通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。
     unsafe extern "system" fn wnd_proc(
         window: HWND,
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let result = unsafe { Self::dispatch(window, message, wparam, lparam) };
+        accessible::notify_changes(window);
+        result
+    }
+
+    unsafe fn dispatch(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
+            // 支援技術からの問い合わせ（#1222）。セグメントを公開するのは `OBJID_CLIENT`
+            // だけで、ウィンドウ枠は既定の標準オブジェクトに任せる。
+            if message == WM_GETOBJECT
+                && crate::presentation::accessibility::bar::is_client_object(lparam)
+            {
+                return accessible::on_get_object(window, wparam);
+            }
+
             let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut BreadcrumbState;
             if state_ptr.is_null() {
                 return DefWindowProcW(window, message, wparam, lparam);

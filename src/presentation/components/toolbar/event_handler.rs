@@ -120,58 +120,76 @@ pub(crate) unsafe fn handle_lbutton_up(
     }
 }
 
+/// ボタンを押したときに起きること。
+///
+/// 「何をするか」の決定（[`activation_for`]）と実行（[`perform`]）を分けているのは、実行が
+/// どちらも**親へ同期送信**し、親はその中でこのバーを読み返す（可否の再計算・メニュー構築）
+/// ためで、状態の借用を落としてから送れるようにしてある。支援技術からの実行
+/// （[`accessible`](super::accessible)）はこの分割を使う。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Activation {
+    /// 親へ `WM_COMMAND(id)` を送る。
+    Command(usize),
+    /// 親へオーバーフローメニューの表示を依頼する（値は画面座標）。
+    Overflow { x: i32, y: i32 },
+}
+
+/// `index`（`layouts` の添字）のボタンを押したときの動作。押せないボタンでは `None`。
+pub(crate) unsafe fn activation_for(
+    state: &CommandBarState,
+    window: HWND,
+    index: usize,
+) -> Option<Activation> {
+    if index == state.overflow_index() {
+        // 「…」の直下にメニューを出す。メニューの構築は `WindowState`（i18n とコマンド可否）を
+        // 握る親側の責務のため、ここでは画面座標を添えて親へ依頼する。
+        let layout = state.layouts.get(state.overflow_index())?;
+        let mut pt = POINT {
+            x: layout.rect.left,
+            y: layout.rect.bottom,
+        };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(window, &mut pt);
+        }
+        return Some(Activation::Overflow { x: pt.x, y: pt.y });
+    }
+    let button = state.button_at(index)?;
+    button.enabled.then_some(Activation::Command(button.id))
+}
+
+/// [`activation_for`] が決めた動作を実行する。状態を借用していない場所から呼ぶ。
+pub(crate) unsafe fn perform(window: HWND, activation: Activation) {
+    unsafe {
+        let Ok(parent) = GetParent(window) else {
+            return;
+        };
+        match activation {
+            // メニュー選択と同じ形（`code` = 0）にする。
+            Activation::Command(id) => {
+                SendMessageW(
+                    parent,
+                    WM_COMMAND,
+                    Some(WPARAM(id & 0xFFFF)),
+                    Some(LPARAM(0)),
+                );
+            }
+            Activation::Overflow { x, y } => {
+                crate::presentation::windows::main_window::app_message::send_app_message(
+                    parent,
+                    crate::presentation::windows::main_window::app_message::AppMessage::ShowCommandOverflow {
+                        x,
+                        y,
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// `index` のボタンのコマンドを実行する。「…」なら親へオーバーフローメニューの表示を依頼する。
 pub(crate) unsafe fn activate(state: &CommandBarState, window: HWND, index: usize) {
-    if index == state.overflow_index() {
-        unsafe { show_overflow(state, window) };
-        return;
-    }
-    let Some(button) = state.button_at(index) else {
-        return;
-    };
-    if !button.enabled {
-        return;
-    }
-    unsafe { post_command(window, button.id) };
-}
-
-/// 「…」の直下にオーバーフローメニューを出し、選ばれた項目を `WM_COMMAND` として送る。
-///
-/// メニューの構築は `WindowState`（i18n とコマンド可否）を握る親側の責務のため、ここでは
-/// 「…」の画面座標を添えて親へ依頼する。
-unsafe fn show_overflow(state: &CommandBarState, window: HWND) {
-    let Some(layout) = state.layouts.get(state.overflow_index()) else {
-        return;
-    };
-    let mut pt = POINT {
-        x: layout.rect.left,
-        y: layout.rect.bottom,
-    };
-    unsafe {
-        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(window, &mut pt);
-        if let Ok(parent) = GetParent(window) {
-            crate::presentation::windows::main_window::app_message::send_app_message(
-                parent,
-                crate::presentation::windows::main_window::app_message::AppMessage::ShowCommandOverflow {
-                    x: pt.x,
-                    y: pt.y,
-                },
-            );
-        }
-    }
-}
-
-/// 親へ `WM_COMMAND(id)` を送る。メニュー選択と同じ形（`code` = 0）にする。
-unsafe fn post_command(window: HWND, id: usize) {
-    unsafe {
-        if let Ok(parent) = GetParent(window) {
-            SendMessageW(
-                parent,
-                WM_COMMAND,
-                Some(WPARAM(id & 0xFFFF)),
-                Some(LPARAM(0)),
-            );
-        }
+    if let Some(activation) = unsafe { activation_for(state, window, index) } {
+        unsafe { perform(window, activation) };
     }
 }
 
@@ -338,6 +356,7 @@ mod tests {
             colors: CommandBarColors::default(),
             dpi: 96,
             mica_active: false,
+            last_a11y: Default::default(),
         }
     }
 
@@ -345,6 +364,56 @@ mod tests {
     fn unfocused_right_starts_at_the_first_enabled_button() {
         let s = state_with(&[true, true]);
         assert_eq!(next_focus(&s, 1), Some(0));
+    }
+
+    /// 押下で起きることは、押したボタンの `IDM_*` を送ることだけ。ここがずれると、支援技術
+    /// （#1222）やキーボードからの実行が別のコマンドを走らせる。
+    #[test]
+    fn activation_carries_the_command_of_the_pressed_button() {
+        let mut s = state_with(&[true, true]);
+        s.buttons[0].id = 42;
+        s.buttons[1].id = 43;
+        let window = HWND(std::ptr::null_mut());
+        assert_eq!(
+            unsafe { activation_for(&s, window, 0) },
+            Some(Activation::Command(42))
+        );
+        assert_eq!(
+            unsafe { activation_for(&s, window, 1) },
+            Some(Activation::Command(43))
+        );
+    }
+
+    #[test]
+    fn disabled_buttons_do_not_activate() {
+        // グレーアウトしたボタンは、どの入口から来ても実行されない。
+        let s = state_with(&[false, true]);
+        assert_eq!(
+            unsafe { activation_for(&s, HWND(std::ptr::null_mut()), 0) },
+            None
+        );
+    }
+
+    #[test]
+    fn the_overflow_slot_opens_the_menu_instead_of_sending_a_command() {
+        // 「…」の配置は主ボタンの次。ここを `buttons.len()` で引くと、幅不足でボタンが
+        // 落ちているときにコマンドを 1 個ぶんずらして実行してしまう。
+        let s = state_with(&[true, true]);
+        let overflow = s.overflow_index();
+        assert!(matches!(
+            unsafe { activation_for(&s, HWND(std::ptr::null_mut()), overflow) },
+            Some(Activation::Overflow { .. })
+        ));
+    }
+
+    #[test]
+    fn slots_without_a_button_activate_nothing() {
+        // 配置に無い添字（幅で落ちたボタンを指す）では何も起こさない。
+        let s = state_with(&[true, true]);
+        assert_eq!(
+            unsafe { activation_for(&s, HWND(std::ptr::null_mut()), 99) },
+            None
+        );
     }
 
     #[test]

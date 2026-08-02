@@ -7,9 +7,10 @@
     ロール・状態・子要素を出す。ナレーターの読み上げ音声を聞かずに、公開内容を実出力で
     確認・回帰チェックするための道具。
 
-    NextFiler のファイル一覧とフォルダーツリーは自前描画の独自ウィンドウクラスで、行は子
-    ウィンドウを持たない。行は `IAccessible` の child id として公開している (#802) ので、
-    `-Detail` を付けたときに並ぶ行がそのまま「支援技術から見えているもの」になる。
+    NextFiler のファイル一覧・フォルダーツリー・各バー (コマンドバー / タブバー / パンくず /
+    ドライブバー) は自前描画の独自ウィンドウクラスで、行や項目は子ウィンドウを持たない。
+    これらは `IAccessible` の child id として公開している (#802 / #1222) ので、`-Detail` を
+    付けたときに並ぶ子がそのまま「支援技術から見えているもの」になる。
 
     **UI Automation クライアントを使わない理由**: .NET の `UIAutomationClient`（`AutomationElement`）
     はこの環境で MSAA ブリッジを適用せず、**本物の `msctls_statusbar32` や `ComboBox` ですら
@@ -21,7 +22,7 @@
     対象プロセス ID。省略時は実行中の nextfiler プロセスを探す（複数あればエラー）。
 
 .PARAMETER Detail
-    各コントロールの子要素（一覧の行・ツリーのノード）も出す。
+    各コントロールの子要素（一覧の行・ツリーのノード・バーの項目）も出す。
 
 .PARAMETER WatchEvents
     指定秒数のあいだ、対象プロセスが送る WinEvent（フォーカス移動・選択変化・一覧の差し替え）を
@@ -242,16 +243,19 @@ public static class MsaaDump
 $roleNames = @{
     9  = 'WINDOW'; 10 = 'CLIENT'; 21 = 'DIALOG'; 23 = 'STATUSBAR'; 22 = 'TOOLBAR'
     33 = 'LIST'; 34 = 'LISTITEM'; 35 = 'OUTLINE'; 36 = 'OUTLINEITEM'
+    37 = 'PAGETAB'; 60 = 'PAGETABLIST'; 56 = 'BUTTONDROPDOWN'
     42 = 'TEXT'; 43 = 'PUSHBUTTON'; 46 = 'COMBOBOX'
 }
 # 状態ビットのうち、支援技術の読み上げに直結するものだけを名前で出す。
 # ハッシュテーブルではなく配列で持つ: `[ordered]` の OrderedDictionary は整数キーを
 # **位置** として解釈するため、ビット値をキーにすると添字外れになる。
 $stateBits = @(
-    @(0x00000002, 'SELECTED'), @(0x00000004, 'FOCUSED'), @(0x00000010, 'CHECKED'),
+    @(0x00000001, 'UNAVAILABLE'), @(0x00000002, 'SELECTED'), @(0x00000004, 'FOCUSED'),
+    @(0x00000008, 'PRESSED'), @(0x00000010, 'CHECKED'),
     @(0x00000040, 'READONLY'), @(0x00000200, 'EXPANDED'), @(0x00000400, 'COLLAPSED'),
     @(0x00008000, 'INVISIBLE'), @(0x00010000, 'OFFSCREEN'), @(0x00100000, 'FOCUSABLE'),
-    @(0x00200000, 'SELECTABLE'), @(0x01000000, 'MULTISELECTABLE'), @(0x02000000, 'EXTSELECTABLE')
+    @(0x00200000, 'SELECTABLE'), @(0x01000000, 'MULTISELECTABLE'), @(0x02000000, 'EXTSELECTABLE'),
+    @(0x40000000, 'HASPOPUP')
 )
 
 function Format-Role([int]$Role) {

@@ -116,19 +116,8 @@ pub(crate) unsafe fn handle_lbutton_up(
                 }
             } else {
                 // タブ選択
-                state.selected_index = Some(pressed);
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
-                if let Ok(parent) = GetParent(window) {
-                    let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
-                    let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
-                    send_app_message(
-                        parent,
-                        AppMessage::TabSelected {
-                            pane_index: pane_idx,
-                            tab_index: pressed,
-                        },
-                    );
-                }
+                let message = select_tab(state, window, pressed);
+                send_to_parent(window, message);
             }
         }
         state.pressed_tab_index = None;
@@ -158,6 +147,30 @@ pub(crate) unsafe fn handle_mbutton_up(state: &TabState, window: HWND, lparam: L
             );
         }
         LRESULT(0)
+    }
+}
+
+/// `index` のタブを選び、親へ送るべき通知を返す。
+///
+/// **送出（[`send_to_parent`]）と分けている**のは、通知が親へ同期送信され、親はその中で
+/// このバーを読み返す（タブ内容の差し替え）ため。状態の借用を落としてから送れるようにしてある。
+/// 支援技術からの切り替え（[`accessible`](super::accessible)）はこの分割を使う。
+pub(crate) fn select_tab(state: &mut TabState, window: HWND, index: usize) -> AppMessage {
+    state.selected_index = Some(index);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+    }
+    let ctrl_id = unsafe { GetWindowLongPtrW(window, GWLP_ID) } as i32;
+    AppMessage::TabSelected {
+        pane_index: ctrl_id_to_pane_idx(ctrl_id),
+        tab_index: index,
+    }
+}
+
+/// 親へ通知を送る。親が居なければ何もしない。
+pub(crate) fn send_to_parent(window: HWND, message: AppMessage) {
+    if let Ok(parent) = unsafe { GetParent(window) } {
+        send_app_message(parent, message);
     }
 }
 

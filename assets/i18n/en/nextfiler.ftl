@@ -842,6 +842,11 @@ acc-name-address-bar = Address
 acc-name-preview-pane = Preview
 # Default action reported for a row (Enter / double click).
 acc-action-open = Open
+# Default actions reported for items on the custom-drawn bars (#1222). Assistive technology reads
+# these to say what an item can do, and they double as the entry point for performing it.
+acc-action-press = Press
+acc-action-switch = Switch
+acc-action-navigate = Go to
 # Joins a row's supporting details (type, size, modified) into one spoken phrase. Punctuation
 # differs per language, so the separator belongs here rather than in the code.
 acc-detail-separator = {","}{" "}

@@ -1,3 +1,4 @@
+use crate::presentation::accessibility::bar::BarSignature;
 use crate::presentation::breadcrumb::BreadcrumbSegment;
 use crate::presentation::theme::BreadcrumbColors;
 use windows::Win32::Foundation::RECT;
@@ -54,6 +55,9 @@ pub(crate) struct BreadcrumbState {
     /// テキストをアルファ付き（`DrawThemeTextEx`）で描く。false（非対応 OS）では従来どおり
     /// 不透明背景＋通常テキスト。
     pub mica_active: bool,
+    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
+    /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
+    pub last_a11y: BarSignature,
 }
 
 impl BreadcrumbState {
@@ -70,6 +74,7 @@ impl BreadcrumbState {
             tracking_mouse: false,
             client_width: 0,
             mica_active: false,
+            last_a11y: BarSignature::default(),
         }
     }
 }

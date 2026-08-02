@@ -1,3 +1,4 @@
+use crate::presentation::accessibility::bar::BarSignature;
 use crate::presentation::theme::TabColors;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -28,4 +29,7 @@ pub(crate) struct TabState {
     pub(crate) dpi: u32,
     pub(crate) colors: TabColors,
     pub(crate) tracking_mouse: bool,
+    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
+    /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
+    pub(crate) last_a11y: BarSignature,
 }

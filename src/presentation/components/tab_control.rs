@@ -13,16 +13,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SetWindowLongPtrW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 };
 use windows::core::w;
 
+mod accessible;
 mod event_handler;
 mod renderer;
 mod state;
 
 use state::{TabItem, TabLayout, TabState};
+
+/// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
+const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerTabBar");
 
 pub struct TabControl {
     handle: HWND,
@@ -42,14 +46,14 @@ impl TabControl {
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 // WM_ERASEBKGND で自前描画するため背景ブラシは null にする
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
-                lpszClassName: w!("NextfilerTabBar"),
+                lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
             RegisterClassExW(&wc); // 既登録エラーは無視
 
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                w!("NextfilerTabBar"),
+                CLASS_NAME,
                 w!(""),
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0),
                 0,
@@ -76,6 +80,7 @@ impl TabControl {
                 dpi: 96,
                 colors: TabColors::default(),
                 tracking_mouse: false,
+                last_a11y: Default::default(),
             });
 
             // 状態への生ポインタを GWLP_USERDATA に格納
@@ -96,13 +101,32 @@ impl TabControl {
         }
     }
 
+    /// ウィンドウプロシージャ本体。
+    ///
+    /// メッセージ処理そのものは [`Self::dispatch`] が行い、ここでは処理後に支援技術への
+    /// WinEvent を出す（#1222）。タブは別ペインの操作でも切り替わるため、変化させた側に
+    /// 通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。
     unsafe extern "system" fn wnd_proc(
         window: HWND,
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let result = unsafe { Self::dispatch(window, message, wparam, lparam) };
+        accessible::notify_changes(window);
+        result
+    }
+
+    unsafe fn dispatch(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
+            // 支援技術からの問い合わせ（#1222）。タブを公開するのは `OBJID_CLIENT` だけで、
+            // ウィンドウ枠は既定の標準オブジェクトに任せる。
+            if message == WM_GETOBJECT
+                && crate::presentation::accessibility::bar::is_client_object(lparam)
+            {
+                return accessible::on_get_object(window, wparam);
+            }
+
             let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut TabState;
             if state_ptr.is_null() {
                 return DefWindowProcW(window, message, wparam, lparam);
@@ -383,6 +407,7 @@ mod tests {
                 dpi: 96,
                 colors: TabColors::default(),
                 tracking_mouse: false,
+                last_a11y: Default::default(),
             }),
         }
     }

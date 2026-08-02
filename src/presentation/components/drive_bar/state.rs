@@ -6,6 +6,7 @@
 //! 状態更新（`add_drive` 等）が入れ子にならないため借用が競合することはない。
 
 use super::capacity::{CapacityCache, new_cache};
+use crate::presentation::accessibility::bar::BarSignature;
 use crate::presentation::components::tooltip::Tooltip;
 use crate::presentation::theme::DriveBarColors;
 use std::cell::{Cell, RefCell};
@@ -42,6 +43,9 @@ pub(crate) struct DriveBarState {
     /// ドライブごとの空き容量キャッシュ（#881）。背景スレッドが書き、UI スレッドが読む。
     /// 遅いドライブの問い合わせで UI を塞がないための土台（`capacity` モジュール参照）。
     pub(crate) capacities: CapacityCache,
+    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
+    /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
+    pub(crate) last_a11y: Cell<BarSignature>,
 }
 
 impl DriveBarState {
@@ -58,6 +62,7 @@ impl DriveBarState {
             font: Cell::new(HFONT(std::ptr::null_mut())),
             tooltip: RefCell::new(None),
             capacities: new_cache(),
+            last_a11y: Cell::new(BarSignature::default()),
         }
     }
 
