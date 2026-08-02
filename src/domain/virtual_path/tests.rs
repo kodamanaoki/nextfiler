@@ -1385,8 +1385,9 @@ fn test_sharepoint_file_name_is_decoded() {
 // 同時に変われば緑のままで、永続化フォーマットの破壊的変更（＝既存の設定
 // ファイルが読めなくなる）を素通しするため、文字列そのものも固定する。
 //
-// 新しいスキームを足すときは `round_trip_cases()` へ 1 行足す。足し忘れは
-// `round_trip_cases_cover_every_variant` が赤で知らせる。
+// 表はバリアントごとのグループで宣言する。新しいスキームを足すと、この表の定義が
+// 非網羅の `match` としてコンパイルエラーになり、グループ（＝最低 1 ケース）を
+// 足さない限り直せない。詳細は `round_trip_table!` のコメントを参照。
 // ─────────────────────────────────────────────────────────────────────
 
 /// canonical URL 往復の 1 ケース。
@@ -1407,9 +1408,38 @@ fn rt(name: &'static str, path: VirtualPath, canonical: &'static str) -> RoundTr
     }
 }
 
-fn round_trip_cases() -> Vec<RoundTripCase> {
-    vec![
-        // ─── Physical ───────────────────────────────────────────────
+/// バリアントごとにまとめた往復ケースの表を宣言し、次の 3 つを **同じ 1 つの定義から**
+/// 生成する。
+///
+/// - `round_trip_cases()` … 全グループを平坦化したケース一覧
+/// - `variant_key()` … 値 → バリアント名。ワイルドカードを含まない `match` になる
+/// - `DECLARED_VARIANT_KEYS` … 表が宣言しているバリアント名の一覧
+///
+/// `VirtualPath` にバリアントが増えると `variant_key()` の `match` が非網羅になり、
+/// **この表の定義そのものがコンパイルエラーになる**。直すには
+/// `キー: パターン => [ ケース… ]` のグループを足すしかなく、グループは最低 1 ケースを
+/// 要求する（`$(),+`）ので「`match` の arm だけ足して表は据え置く」ができない。
+/// 網羅の強制と代表ケースが 1 つの定義から出るため、片方だけ更新して緑になる余地がない。
+///
+/// パターンに `_` を書くと網羅性の検査が効かなくなるので、必ず具体的なバリアントを書く。
+macro_rules! round_trip_table {
+    ($($key:ident: $pattern:pat => [$($case:expr),+ $(,)?]),+ $(,)?) => {
+        fn round_trip_cases() -> Vec<RoundTripCase> {
+            vec![$($($case),+),+]
+        }
+
+        fn variant_key(path: &VirtualPath) -> &'static str {
+            match path {
+                $($pattern => stringify!($key),)+
+            }
+        }
+
+        const DECLARED_VARIANT_KEYS: &[&str] = &[$(stringify!($key)),+];
+    };
+}
+
+round_trip_table! {
+    Physical: VirtualPath::Physical(..) => [
         rt(
             "physical_directory",
             VirtualPath::Physical(PathBuf::from(r"C:\Users\foo\Documents")),
@@ -1427,7 +1457,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             VirtualPath::Physical(PathBuf::from(r"\\server\share\folder")),
             "file://server/share/folder",
         ),
-        // ─── Archive ────────────────────────────────────────────────
+    ],
+    Archive: VirtualPath::Archive { .. } => [
         rt(
             "archive_internal_file",
             VirtualPath::Archive {
@@ -1455,13 +1486,15 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "archive:///C:/bang%21/data.zip!/x",
         ),
-        // ─── Shell ──────────────────────────────────────────────────
+    ],
+    Shell: VirtualPath::Shell(..) => [
         rt(
             "shell_clsid",
             VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
             "shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
         ),
-        // ─── SharePoint ─────────────────────────────────────────────
+    ],
+    SharePoint: VirtualPath::SharePoint { .. } => [
         rt(
             "sharepoint_document_library",
             VirtualPath::SharePoint {
@@ -1485,7 +1518,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx",
         ),
-        // ─── OneDrive ───────────────────────────────────────────────
+    ],
+    OneDrive: VirtualPath::OneDrive { .. } => [
         rt(
             "onedrive_consumer",
             VirtualPath::OneDrive {
@@ -1501,7 +1535,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder",
         ),
-        // ─── GoogleDrive ────────────────────────────────────────────
+    ],
+    GoogleDrive: VirtualPath::GoogleDrive { .. } => [
         // id:表示名 のチェーン。表示名だけがエンコードされる（PartialEq は id で比較）。
         rt(
             "gdrive_id_name_chain",
@@ -1513,7 +1548,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "gdrive://root:Google%20Drive/1AbC:%E5%B9%B4%E6%AC%A1%20%E5%A0%B1%E5%91%8A",
         ),
-        // ─── Dropbox ────────────────────────────────────────────────
+    ],
+    Dropbox: VirtualPath::Dropbox { .. } => [
         rt(
             "dropbox_home",
             VirtualPath::Dropbox {
@@ -1521,7 +1557,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "https://www.dropbox.com/home/Work",
         ),
-        // ─── Box ────────────────────────────────────────────────────
+    ],
+    Box: VirtualPath::Box { .. } => [
         rt(
             "box_id_name_chain",
             VirtualPath::Box {
@@ -1532,7 +1569,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "box://0:Box/12345:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801",
         ),
-        // ─── Sftp ───────────────────────────────────────────────────
+    ],
+    Sftp: VirtualPath::Sftp { .. } => [
         rt(
             "sftp_absolute_path",
             sample_sftp("/home/alice/docs"),
@@ -1570,7 +1608,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "sftp://@example.com:22/home",
         ),
-        // ─── Ftp / Ftps ─────────────────────────────────────────────
+    ],
+    Ftp: VirtualPath::Ftp { .. } => [
         rt(
             "ftp_plain",
             sample_ftp("/pub/files", false),
@@ -1609,7 +1648,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "ftps://bob@10.0.0.5:2121/data/My%20Docs/%E8%B3%87%E6%96%99",
         ),
-        // ─── WebDav / Davs ──────────────────────────────────────────
+    ],
+    WebDav: VirtualPath::WebDav { .. } => [
         rt(
             "webdav_plain",
             sample_webdav("/dav/files", false),
@@ -1648,7 +1688,8 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             },
             "davs://alice@cloud.example.com:443/remote.php/dav/files/alice/My%20Docs/%E8%B3%87%E6%96%99",
         ),
-        // ─── Search（#482 / #650 / #800 / #941 / #1026） ────────────
+    ],
+    Search: VirtualPath::Search { .. } => [
         rt(
             "search_local_base_term",
             search_of(
@@ -1770,7 +1811,7 @@ fn round_trip_cases() -> Vec<RoundTripCase> {
             ),
             "search://?base=search%3A%2F%2Ffile%3A%2F%2F%2FC%3A%2FUsers%2Ffoo%3Fq%3Dreport&q=draft",
         ),
-    ]
+    ],
 }
 
 fn search_of(base: VirtualPath, query: super::SearchQuery) -> VirtualPath {
@@ -1779,43 +1820,6 @@ fn search_of(base: VirtualPath, query: super::SearchQuery) -> VirtualPath {
         query,
     }
 }
-
-/// 表の網羅チェックに使うバリアント名。ワイルドカード（`_`）を置かないので、
-/// `VirtualPath` にバリアントが増えるとここがコンパイルエラーになり、
-/// 表への追加を強制できる。
-fn variant_key(path: &VirtualPath) -> &'static str {
-    match path {
-        VirtualPath::Physical(_) => "Physical",
-        VirtualPath::Archive { .. } => "Archive",
-        VirtualPath::Shell(_) => "Shell",
-        VirtualPath::SharePoint { .. } => "SharePoint",
-        VirtualPath::OneDrive { .. } => "OneDrive",
-        VirtualPath::GoogleDrive { .. } => "GoogleDrive",
-        VirtualPath::Dropbox { .. } => "Dropbox",
-        VirtualPath::Box { .. } => "Box",
-        VirtualPath::Sftp { .. } => "Sftp",
-        VirtualPath::Ftp { .. } => "Ftp",
-        VirtualPath::WebDav { .. } => "WebDav",
-        VirtualPath::Search { .. } => "Search",
-    }
-}
-
-/// `variant_key` が返し得る全キー。`variant_key` や `VirtualPath` の定義から
-/// 導くと同語反復になるため、独立に列挙する。
-const ALL_VARIANT_KEYS: &[&str] = &[
-    "Physical",
-    "Archive",
-    "Shell",
-    "SharePoint",
-    "OneDrive",
-    "GoogleDrive",
-    "Dropbox",
-    "Box",
-    "Sftp",
-    "Ftp",
-    "WebDav",
-    "Search",
-];
 
 #[test]
 fn canonical_url_round_trips_for_every_case() {
@@ -1846,17 +1850,21 @@ fn canonical_url_round_trips_for_every_case() {
     );
 }
 
+// 表が全バリアントのグループを持つことはコンパイル時に保証される（`round_trip_table!`）。
+// ここで見るのは「宣言したグループに実際のケースが入っているか」＝グループを空でなく
+// 正しいバリアントの値で埋めたか。行を別グループへ置き違えるとどちらかの集合がずれる。
 #[test]
-fn round_trip_cases_cover_every_variant() {
+fn round_trip_cases_cover_every_declared_variant() {
     let covered: std::collections::BTreeSet<&str> = round_trip_cases()
         .iter()
         .map(|case| variant_key(&case.path))
         .collect();
-    let expected: std::collections::BTreeSet<&str> = ALL_VARIANT_KEYS.iter().copied().collect();
+    let declared: std::collections::BTreeSet<&str> =
+        DECLARED_VARIANT_KEYS.iter().copied().collect();
     assert_eq!(
-        covered, expected,
-        "round_trip_cases() のバリアント網羅が ALL_VARIANT_KEYS と一致しないこと\
-         （左＝表が覆っているバリアント／右＝覆うべきバリアント）"
+        covered, declared,
+        "表のケースが覆うバリアントと宣言したグループが一致しないこと\
+         （左＝ケースの実値から求めたバリアント／右＝表が宣言したグループ）"
     );
 }
 
