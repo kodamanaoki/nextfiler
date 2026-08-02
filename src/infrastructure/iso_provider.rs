@@ -530,7 +530,10 @@ mod tests {
             .list_directory(&iso_path, Path::new(&SUBDIR.to_lowercase()))
             .unwrap();
         assert_eq!(
-            lowercase.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            lowercase
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
             vec![INNER_FILE]
         );
 
@@ -615,7 +618,9 @@ mod tests {
         let provider = IsoArchiveProvider;
 
         assert_eq!(
-            provider.read_entry(&iso_path, Path::new(ROOT_FILE)).unwrap(),
+            provider
+                .read_entry(&iso_path, Path::new(ROOT_FILE))
+                .unwrap(),
             ROOT_FILE_CONTENT
         );
         assert_eq!(
