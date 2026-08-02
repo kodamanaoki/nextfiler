@@ -391,7 +391,8 @@ fn spawn_streaming_download_surfaces_check_error() {
         .read_to_end(&mut got)
         .expect_err("check のエラーが伝わるはず");
     assert!(
-        err.to_string().contains("Dropbox download failed: HTTP 404"),
+        err.to_string()
+            .contains("Dropbox download failed: HTTP 404"),
         "固有メッセージが残るはずが {}",
         err
     );
