@@ -1819,22 +1819,31 @@ const ALL_VARIANT_KEYS: &[&str] = &[
 
 #[test]
 fn canonical_url_round_trips_for_every_case() {
+    // 最初の 1 行で panic すると、URL 形式を変えたときに「直す → 再実行 → 次の行が落ちる」
+    // を行数だけ繰り返すことになるため、全行を評価してからまとめて報告する。
+    let mut failures = Vec::new();
     for case in round_trip_cases() {
-        assert_eq!(
-            case.path.to_canonical_url(),
-            case.canonical,
-            "to_canonical_url() が期待と異なる: case={} path={:?}",
-            case.name,
-            case.path
-        );
-        assert_eq!(
-            VirtualPath::from_string(case.canonical),
-            case.path,
-            "from_string() で元の値へ戻らない: case={} url={}",
-            case.name,
-            case.canonical
-        );
+        let canonical = case.path.to_canonical_url();
+        if canonical != case.canonical {
+            failures.push(format!(
+                "{}: to_canonical_url() が {:?}／期待 {:?}（path={:?}）",
+                case.name, canonical, case.canonical, case.path
+            ));
+        }
+        let parsed = VirtualPath::from_string(case.canonical);
+        if parsed != case.path {
+            failures.push(format!(
+                "{}: from_string({:?}) が {:?}／期待 {:?}",
+                case.name, case.canonical, parsed, case.path
+            ));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "canonical URL の往復に失敗した行 ({} 件):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
