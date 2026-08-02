@@ -6,13 +6,17 @@
 //! スクリーンリーダーからは中身が存在しないのと同じだった。ここで `WM_GETOBJECT` に応答して
 //! 行を要素として公開する。
 //!
-//! # なぜ UIA ネイティブプロバイダではなく MSAA なのか
+//! # UIA ネイティブプロバイダとの関係
 //!
 //! UIA は要素 1 つにつきプロバイダオブジェクト（`IRawElementProviderFragment`）が要るが、
 //! `IAccessible` の子は **整数 ID（child id）だけ**で表せる。本ビューは数万件を全件
-//! materialize せずに描く仮想ビューなので、行ごとに COM オブジェクトを作らずに済む MSAA の
-//! 方が構造的に噛み合う。ナレーター / NVDA は UIA-MSAA ブリッジ経由でこれを読む。UIA
-//! ネイティブ化（Selection / Table / ExpandCollapse パターン）は後続 Issue。
+//! materialize せずに描く仮想ビューなので、行ごとに COM オブジェクトを作らずに済む MSAA を
+//! #802 では先に実装した。
+//!
+//! ただしブリッジ越しでは選択集合・展開折りたたみ・列といったパターンの情報が落ちるため、
+//! #1223 で UIA ネイティブプロバイダ（[`uia`](super::uia)）を足した。両者は**併存**していて、
+//! `WM_GETOBJECT` の `OBJID_CLIENT` がここ、`UiaRootObjectId` があちら。MSAA クライアント
+//! （`tools/dump_accessibility_tree.ps1` を含む）の見え方はこのモジュールが決める。
 //!
 //! # child id の規約
 //!
@@ -29,9 +33,12 @@
 //!
 //! # イベント通知
 //!
-//! フォーカス行・選択集合・**並び**の変化は [`notify_changes`] が **毎メッセージ後に導出して
-//! 前回と比べる**方式で送る（`ILVN_COMMAND_TARGET_CHANGED` と同型）。変化させた側が通知を
+//! フォーカス行・選択集合・**並び**の変化は [`pending_events`] が **毎メッセージ後に導出して
+//! 前回と比べる**方式で採る（`ILVN_COMMAND_TARGET_CHANGED` と同型）。変化させた側が通知を
 //! 覚える方式だと経路が増えるたびに漏れるが、この方式なら送出側に状態を持たせずに済む。
+//! 差分（[`PendingEvents`]）は MSAA（[`notify_changes`]）と UIA
+//! （[`uia::notify_changes`](super::uia::notify_changes)）の両方へ配る——「何が変わったか」の
+//! 記述であって、送出手段には依らない。
 //! 並びは件数ではなく `SelectionManager::structure_epoch` で見る（件数が同じでも並べ替えや
 //! 同件数のフォルダーへの移動で child id の指す先は変わる）。
 //! ビューの外から状態を変える経路（`set_model` 等）も再描画のため `invalidate()` を通るので、
