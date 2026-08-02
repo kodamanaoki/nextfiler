@@ -212,6 +212,7 @@ mod tests {
             &SingleFileArchiveCase {
                 label: "gz",
                 ext: "gz",
+                expected_extensions: &["gz", "bz2"],
                 create: create_gz_with_harness_mtime,
                 inner_name,
                 reports_size: true,
@@ -228,6 +229,7 @@ mod tests {
             &SingleFileArchiveCase {
                 label: "bz2",
                 ext: "bz2",
+                expected_extensions: &["gz", "bz2"],
                 create: create_bz2,
                 inner_name,
                 reports_size: false,

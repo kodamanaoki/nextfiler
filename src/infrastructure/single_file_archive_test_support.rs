@@ -13,8 +13,8 @@ use std::path::Path;
 
 /// アーカイブプロバイダーが担当しうる拡張子の全体集合。
 ///
-/// 「自分が担当しない拡張子には `supports()` が false を返す」ことを、この集合から対象
-/// プロバイダーの `supported_extensions()` を引いた残り全てで確かめる。個別に否定例を
+/// 「自分が担当しない拡張子には `supports()` が false を返す」ことを、この集合から
+/// [`SingleFileArchiveCase::expected_extensions`] を引いた残り全てで確かめる。個別に否定例を
 /// 1 つ書いていた頃は、プロバイダーごとに見ている拡張子がばらばらだった。
 const KNOWN_ARCHIVE_EXTENSIONS: &[&str] = &["gz", "bz2", "xz", "lz4", "zst", "zip", "7z", "rar"];
 
@@ -25,8 +25,15 @@ const CONTENT: &[u8] = b"Hello World";
 pub struct SingleFileArchiveCase {
     /// 失敗メッセージに出す形式名（`"gz"` / `"bz2"` / …）。
     pub label: &'static str,
-    /// 拡張子（ドットなし・小文字）。
+    /// 拡張子（ドットなし・小文字）。ハーネスが作るアーカイブのファイル名に使う。
     pub ext: &'static str,
+    /// このプロバイダーが担当すべき拡張子を、宣言順のまま**実装から独立に**書いた期待値。
+    ///
+    /// `supported_extensions()` をそのまま正解として使うと、担当外の拡張子が実装側へ紛れ込んでも
+    /// 「肯定リストに載っているから肯定・否定リストからは除外」と自己参照で通ってしまう
+    /// （個別テストの `!supports("file.zip")` は落ちていた）。期待値を独立して持ち、
+    /// `supported_extensions()` との一致もここで確かめる。
+    pub expected_extensions: &'static [&'static str],
     /// 内容を圧縮して `path` へ書き出す生成関数。
     ///
     /// last_modified は「常に取得できる」ことを契約とするため、フォーマット側の
@@ -94,9 +101,15 @@ fn assert_inner_name(case: &SingleFileArchiveCase) {
 /// 担当する拡張子と、担当しない拡張子の切り分け。
 fn assert_supports(provider: &dyn ArchiveProvider, case: &SingleFileArchiveCase) {
     let label = case.label;
-    let supported = provider.supported_extensions();
+    let expected = case.expected_extensions;
 
-    for ext in supported {
+    assert_eq!(
+        provider.supported_extensions(),
+        expected,
+        "{label}: supported_extensions は期待値と宣言順まで一致すべき"
+    );
+
+    for ext in expected {
         assert!(
             provider.supports(Path::new(&format!("file.{ext}"))),
             "{label}: supported_extensions に載っている .{ext} を担当すべき"
@@ -112,7 +125,7 @@ fn assert_supports(provider: &dyn ArchiveProvider, case: &SingleFileArchiveCase)
     }
 
     for ext in KNOWN_ARCHIVE_EXTENSIONS {
-        if supported.contains(ext) {
+        if expected.contains(ext) {
             continue;
         }
         assert!(

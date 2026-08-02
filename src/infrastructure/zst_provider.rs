@@ -175,6 +175,7 @@ mod tests {
             &SingleFileArchiveCase {
                 label: "zst",
                 ext: "zst",
+                expected_extensions: &["zst"],
                 create: create_zst,
                 inner_name,
                 reports_size: true,

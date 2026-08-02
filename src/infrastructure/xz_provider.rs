@@ -270,6 +270,7 @@ mod tests {
             &SingleFileArchiveCase {
                 label: "xz",
                 ext: "xz",
+                expected_extensions: &["xz"],
                 create: create_xz,
                 inner_name,
                 reports_size: true,

@@ -211,6 +211,7 @@ mod tests {
             &SingleFileArchiveCase {
                 label: "lz4",
                 ext: "lz4",
+                expected_extensions: &["lz4"],
                 create: create_lz4,
                 inner_name,
                 reports_size: false,
@@ -229,6 +230,7 @@ mod tests {
             &SingleFileArchiveCase {
                 label: "lz4 (content size あり)",
                 ext: "lz4",
+                expected_extensions: &["lz4"],
                 create: create_lz4_with_content_size,
                 inner_name,
                 reports_size: true,
