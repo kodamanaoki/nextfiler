@@ -411,11 +411,37 @@ fn read_entry_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::archive_entry_test_support::summarize;
 
     fn fixture_path() -> std::path::PathBuf {
         let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("tests/fixtures/test.iso");
         path
+    }
+
+    // --- `tests/fixtures/test.iso` の中身（静的にコミット済みなので期待値は固定できる） ---
+    //
+    // Rock Ridge の代替名は持たないため表示名は ISO 9660 生名側を通り、大文字のまま
+    // バージョン番号サフィックス（`HELLO.TXT;1` の `;1`）だけが落ちる。
+    // ISO はディレクトリを明示的なレコードとして持つので `SUBDIR` 自身もエントリになる。
+    // 非圧縮フォーマットなので `compressed_size` は `size` と同値。
+
+    const ROOT_FILE: &str = "HELLO.TXT";
+    const ROOT_FILE_CONTENT: &[u8] = b"Hello, ISO 9660!\n";
+    const SUBDIR: &str = "SUBDIR";
+    const INNER_FILE: &str = "INNER.TXT";
+    const INNER_PATH: &str = "SUBDIR/INNER.TXT";
+    const INNER_CONTENT: &[u8] = b"Inner file content.\n";
+
+    /// フィクスチャに存在しない名前。否定側の検証に使う。
+    const MISSING: &str = "NONEXISTENT_XYZ.TXT";
+
+    fn root_file_size() -> u64 {
+        ROOT_FILE_CONTENT.len() as u64
+    }
+
+    fn inner_file_size() -> u64 {
+        INNER_CONTENT.len() as u64
     }
 
     #[test]
@@ -426,40 +452,94 @@ mod tests {
         assert!(!provider.supports(Path::new("file.zip")));
     }
 
+    /// 全エントリをフラットに列挙する。ディレクトリを先に push してから再帰するため、
+    /// 並びは「`SUBDIR` → その中身 → ルートの残り」になる。
     #[test]
     fn test_iso_list_entries() {
-        let iso_path = fixture_path();
-        let provider = IsoArchiveProvider;
-        let entries = provider.list_entries(&iso_path).unwrap();
-        assert!(!entries.is_empty(), "ISO should have at least one entry");
-        let has_hello = entries
-            .iter()
-            .any(|e| e.name.to_lowercase().ends_with("hello.txt"));
-        assert!(
-            has_hello,
-            "Should contain hello.txt, entries: {:?}",
-            entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        let entries = IsoArchiveProvider.list_entries(&fixture_path()).unwrap();
+
+        // list_entries の name はルートからのフルパス（= path と同値）。
+        assert_eq!(
+            summarize(&entries),
+            vec![
+                (SUBDIR, SUBDIR, true, 0, 0),
+                (
+                    INNER_PATH,
+                    INNER_PATH,
+                    false,
+                    inner_file_size(),
+                    inner_file_size()
+                ),
+                (
+                    ROOT_FILE,
+                    ROOT_FILE,
+                    false,
+                    root_file_size(),
+                    root_file_size()
+                ),
+            ]
         );
     }
 
     #[test]
     fn test_iso_list_directory_root() {
-        let iso_path = fixture_path();
-        let provider = IsoArchiveProvider;
-        let entries = provider.list_directory(&iso_path, Path::new("")).unwrap();
-        assert!(!entries.is_empty());
+        let entries = IsoArchiveProvider
+            .list_directory(&fixture_path(), Path::new(""))
+            .unwrap();
+
+        // ルート直下はディレクトリが先、その中で名前順。
+        assert_eq!(
+            summarize(&entries),
+            vec![
+                (SUBDIR, SUBDIR, true, 0, 0),
+                (
+                    ROOT_FILE,
+                    ROOT_FILE,
+                    false,
+                    root_file_size(),
+                    root_file_size()
+                ),
+            ]
+        );
     }
 
     #[test]
     fn test_iso_list_directory_subdir() {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
-        let root = provider.list_directory(&iso_path, Path::new("")).unwrap();
-        if let Some(dir) = root.iter().find(|e| e.is_dir) {
-            let _sub = provider
-                .list_directory(&iso_path, Path::new(&dir.path))
-                .unwrap();
-        }
+
+        let sub = provider
+            .list_directory(&iso_path, Path::new(SUBDIR))
+            .unwrap();
+
+        // list_directory の name は直下のエントリ名だけ、path はルートからのフルパス。
+        assert_eq!(
+            summarize(&sub),
+            vec![(
+                INNER_FILE,
+                INNER_PATH,
+                false,
+                inner_file_size(),
+                inner_file_size()
+            )]
+        );
+
+        // ディレクトリの照合は大文字小文字を区別しない（ISO 9660 の生名は大文字だが、
+        // 利用者が入力する内部パスの表記は揃わないため）。
+        let lowercase = provider
+            .list_directory(&iso_path, Path::new(&SUBDIR.to_lowercase()))
+            .unwrap();
+        assert_eq!(
+            lowercase.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec![INNER_FILE]
+        );
+
+        assert!(
+            provider
+                .list_directory(&iso_path, Path::new("NO_SUCH_DIR"))
+                .is_err(),
+            "存在しないディレクトリの列挙はエラーにすべき"
+        );
     }
 
     #[test]
@@ -473,11 +553,24 @@ mod tests {
     fn test_iso_exists_entry() {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
-        let entries = provider.list_entries(&iso_path).unwrap();
-        if let Some(entry) = entries.first() {
-            assert!(provider.exists(&iso_path, Path::new(&entry.path)));
+
+        // ルート直下のファイル・ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
+        for path in [ROOT_FILE, SUBDIR, INNER_PATH] {
+            assert!(
+                provider.exists(&iso_path, Path::new(path)),
+                "{path} はフィクスチャに存在する"
+            );
         }
-        assert!(!provider.exists(&iso_path, Path::new("NONEXISTENT_XYZ.TXT")));
+
+        assert!(!provider.exists(&iso_path, Path::new(MISSING)));
+        assert!(
+            !provider.exists(&iso_path, Path::new(&format!("{SUBDIR}/{MISSING}"))),
+            "親ディレクトリが存在しても、その配下に無い名前は存在しない"
+        );
+        assert!(
+            !provider.exists(&iso_path, Path::new(&format!("{MISSING}/{INNER_FILE}"))),
+            "親ディレクトリを解決できない場合も存在しない"
+        );
     }
 
     /// 上限を超えるエントリは先頭 `limit` バイトだけ返す（#1091）。
@@ -511,17 +604,34 @@ mod tests {
         assert_eq!(all, whole);
     }
 
-    #[cfg(feature = "file-viewer")]
+    /// エントリ内容を最後まで読む。
+    ///
+    /// このテストは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
+    /// アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
+    /// の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#709）。
     #[test]
     fn test_iso_read_entry() {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
-        let entries = provider.list_entries(&iso_path).unwrap();
-        if let Some(file_entry) = entries.iter().find(|e| !e.is_dir) {
-            let content = provider
-                .read_entry(&iso_path, Path::new(&file_entry.path))
-                .unwrap();
-            assert!(!content.is_empty());
-        }
+
+        assert_eq!(
+            provider.read_entry(&iso_path, Path::new(ROOT_FILE)).unwrap(),
+            ROOT_FILE_CONTENT
+        );
+        assert_eq!(
+            provider
+                .read_entry(&iso_path, Path::new(INNER_PATH))
+                .unwrap(),
+            INNER_CONTENT
+        );
+
+        assert!(
+            provider.read_entry(&iso_path, Path::new(MISSING)).is_err(),
+            "存在しないエントリの読み取りはエラーにすべき"
+        );
+        assert!(
+            provider.read_entry(&iso_path, Path::new(SUBDIR)).is_err(),
+            "ディレクトリはファイルとして読めない"
+        );
     }
 }
