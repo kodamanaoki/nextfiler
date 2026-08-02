@@ -57,6 +57,15 @@ pub struct TreeViewState {
     /// 親とは無関係なノードの展開完了でも全バッチが捨てられ、ドレイン済みイベントが失われる
     /// （追加の通知が来なければその変更は二度と反映されない）。
     pub population_generations: HashMap<PathBuf, u64>,
+    /// [`population_generations`](Self::population_generations) へ配る単調増加のトークン
+    /// （PR#1213 再々レビュー指摘）。
+    ///
+    /// **親ごとに 1 から数え直す実装にしてはいけない。** 監視を外れた親のエントリは
+    /// `reconcile_tree_watchers` が落とすので、「stat 中に畳む → エントリ消滅 → 再展開で 1 から」
+    /// を辿ると、元の値と同じ値へ戻る（ABA）。stat 中に畳んで再展開したという、まさに検出したい
+    /// ケースを取り逃がす。値をここから配れば、同じ親が watcher の生死をまたいでも二度と同じ値に
+    /// ならない。
+    population_clock: u64,
 }
 
 impl TreeViewState {
@@ -78,11 +87,13 @@ impl TreeViewState {
         else {
             return;
         };
-        let slot = self.population_generations.entry(dir).or_insert(0);
-        *slot = slot.wrapping_add(1);
+        self.population_clock += 1;
+        self.population_generations
+            .insert(dir, self.population_clock);
     }
 
-    /// `dir` の現在の子取り付け世代（未記録は 0）。
+    /// `dir` の現在の子取り付け世代。未記録（未 population、または監視を外れて落とされた）は 0 で、
+    /// クロックは 1 から配るのでどのバッチの控えとも一致しない。
     pub fn population_generation_of(&self, dir: &std::path::Path) -> u64 {
         self.population_generations.get(dir).copied().unwrap_or(0)
     }

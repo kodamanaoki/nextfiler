@@ -1010,6 +1010,8 @@ impl TreeController {
             .retain(|path, _| desired.contains(path));
         // 子取り付け世代（#1206）も監視対象と同じ集合に保つ。監視していないパスにはイベントが
         // 溜まらない＝照合先も要らないので、セッション中に際限なく増えないよう落とす。
+        // 落として問題ないのは値が単調トークン（`population_clock`）だから。親ごとに 1 から
+        // 数え直す実装だと、ここで消えたエントリが再展開で同じ値へ戻り ABA を取り逃がす。
         state
             .ui
             .tree_view_state
@@ -2361,6 +2363,10 @@ mod tests {
             let vp = VirtualPath::from_string(&item.path.to_string_lossy());
             state.ui.tree_view_state.item_map.insert(h, vp);
         }
+        // 本番の populate 経路（`set_children` を呼ぶ 3 箇所）と同じく子取り付け世代を進める
+        // (#1206)。ここを省くと世代が 0 のままになり、背景 stat の照合テストが「世代を持たない
+        // 親」という本番に無い状態を見てしまう。
+        state.ui.tree_view_state.bump_population_generation(parent);
         handles
     }
 
@@ -2567,6 +2573,71 @@ mod tests {
             child_names(&state, parent),
             vec!["a", "b"],
             "無関係な親の再 population でバッチを捨ててはいけない"
+        );
+    }
+
+    /// stat 中に**畳んで再展開**しても検出できること（PR#1213 再々レビュー指摘）。
+    ///
+    /// 折りたたむと `reconcile_tree_watchers` が監視と一緒に世代エントリも落とす。世代が親ごとに
+    /// 1 から数え直す実装だと、再展開で元と同じ値へ戻ってしまい（ABA）、**まさに検出したかった
+    /// ケース**を取り逃がす。単調トークンを配ることで、生死をまたいでも同じ値にならない。
+    #[test]
+    fn tree_statted_batch_is_dropped_after_collapse_and_reexpand() {
+        use crate::presentation::windows::window_state::fs_event_stat;
+
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+        let batch = stat_batch(&state, "C:\\p", "b");
+        let stats = fs_event_stat::collect_batches(
+            &state.services.file_system.clone(),
+            std::slice::from_ref(&batch),
+            fs_event_stat::tree_stat_targets,
+        );
+        assert!(
+            batch.population_generation > 0,
+            "展開済みの親は population 済み＝世代を持つ"
+        );
+
+        // stat 中に畳む → 監視対象から外れ、reconcile が世代エントリごと落とす。
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.collapse_node(parent);
+        }
+        TreeController::reconcile_tree_watchers(&mut state, HWND(std::ptr::null_mut()));
+        assert_eq!(
+            state
+                .ui
+                .tree_view_state
+                .population_generation_of(Path::new("C:\\p")),
+            0,
+            "監視から外れた親の世代は落ちる（この状態から再展開しても値は戻らないこと）"
+        );
+
+        // 再展開して子を取り付け直す（権威的な子は "a" のみ）。
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.expand_node(parent);
+            tv.set_children(parent, vec![dir_item("C:\\p\\a")]);
+        }
+        state.ui.tree_view_state.bump_population_generation(parent);
+
+        let ticket =
+            fs_event_stat::begin_stat(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree)
+                .expect("stat が進行中でない状態なら取れる");
+        TreeController::handle_tree_fs_events_statted(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            fs_event_stat::TreeStatResult {
+                batches: vec![batch],
+                stats,
+                ticket,
+            },
+        );
+
+        assert_eq!(
+            child_names(&state, parent),
+            vec!["a"],
+            "畳んで再展開した後の子が権威的。古いバッチでノードを生やしてはいけない"
         );
     }
 
