@@ -495,6 +495,30 @@ fn test_delete_items() {
     assert!(!file_path.exists());
 }
 
+/// 完全削除（#862）はごみ箱を経由せずファイル・フォルダーを消す。
+#[test]
+fn test_delete_items_permanently() {
+    // ローカル FS は FOF_ALLOWUNDO を外せるため恒久削除を宣言する。
+    assert!(LocalFileSystem::new().supports_permanent_delete());
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let file_path = temp_path.join("permanent.txt");
+    std::fs::write(&file_path, "bye").expect("Failed to create file");
+
+    let sub_dir = temp_path.join("permanent_dir");
+    std::fs::create_dir(&sub_dir).expect("Failed to create dir");
+    std::fs::write(sub_dir.join("child.txt"), "bye").expect("Failed to create child file");
+
+    let fs = LocalFileSystem::new();
+    fs.delete_items_permanently(&[file_path.clone(), sub_dir.clone()], None, None, None, None)
+        .expect("Failed to permanently delete");
+
+    assert!(!file_path.exists());
+    assert!(!sub_dir.exists());
+}
+
 #[test]
 fn test_update_last_modified() {
     let _com = ComGuard::new();
@@ -667,6 +691,52 @@ fn test_extract_items() {
 
     let content = std::fs::read_to_string(extracted_file).unwrap();
     assert_eq!(content, "Hello World");
+}
+
+/// `FileSystem::exists` の正/負。`Path::exists()` ではなく実装側の判定を通す。
+/// 上書き確認（`job_manager`）や一意名生成（`unique_name`）はこのメソッドの結果で
+/// 分岐するため、ディレクトリ・ファイル・不在の3ケースを固定する。
+#[test]
+fn test_exists() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let dir_path = temp_path.join("exists_dir");
+    std::fs::create_dir(&dir_path).expect("Failed to create dir");
+    let file_path = dir_path.join("exists_file.txt");
+    File::create(&file_path).expect("Failed to create file");
+
+    let fs = LocalFileSystem::new();
+    assert!(fs.exists(&dir_path), "ディレクトリが存在扱いにならない");
+    assert!(fs.exists(&file_path), "ファイルが存在扱いにならない");
+    assert!(
+        !fs.exists(&temp_path.join("nonexistent")),
+        "不在パスが存在扱いになっている"
+    );
+}
+
+/// `get_item` の正常系。名前・種別・パス・サイズが実体どおりに埋まること
+/// （不在パスは `test_get_item_non_existent`）。
+#[test]
+fn test_get_item() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("item.txt");
+    std::fs::write(&file_path, b"hello").expect("Failed to create file");
+    let dir_path = temp_path.join("item_dir");
+    std::fs::create_dir(&dir_path).expect("Failed to create dir");
+
+    let fs = LocalFileSystem::new();
+
+    let file_item = fs.get_item(&file_path).expect("Failed to get file item");
+    assert_eq!(file_item.name, "item.txt");
+    assert_eq!(file_item.file_type, FileType::File);
+    assert_eq!(file_item.path, file_path);
+    assert_eq!(file_item.size, 5);
+
+    let dir_item = fs.get_item(&dir_path).expect("Failed to get dir item");
+    assert_eq!(dir_item.name, "item_dir");
+    assert_eq!(dir_item.file_type, FileType::Directory);
+    assert_eq!(dir_item.path, dir_path);
 }
 
 #[test]
@@ -919,5 +989,144 @@ fn test_list_drives_returns_drive_root_form() {
         );
         assert_eq!(chars[1], ':', "second char must be a colon: {d:?}");
         assert_eq!(chars[2], '\\', "entry must end with a separator: {d:?}");
+    }
+}
+
+/// 絶対パス `X:\a\b` からルート区切りだけを落として、ドライブ相対形 `X:a\b` を作る（#958）。
+fn to_drive_relative(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy().into_owned();
+    let bytes = s.as_bytes();
+    assert!(
+        bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\',
+        "`X:\\` 形式ではないパス: {}",
+        s
+    );
+    PathBuf::from(format!("{}{}", &s[..2], &s[3..]))
+}
+
+// #958: ドライブ相対パス（`X:foo\bar`）で列挙しても、項目パスがドライブルート基準の
+// 絶対パスになること。修正前は列挙パターンだけが `X:\*` 相当に解決される一方、項目パスは
+// `path.join(name)` で `X:name`（区切り無し）になっていたため、一覧は正しく出るのに
+// そこから取ったパスを使う操作（リネーム・削除・コピー）がすべて失敗していた。
+#[test]
+fn test_list_directory_drive_relative_path() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = temp_dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "a").expect("Failed to create file");
+    std::fs::create_dir(root.join("sub")).expect("Failed to create dir");
+
+    let drive_relative = to_drive_relative(&root);
+
+    let fs = LocalFileSystem::new();
+    let items = collect_directory(&fs, &drive_relative)
+        .unwrap_or_else(|e| panic!("{:?} の列挙に失敗: {:?}", drive_relative, e));
+
+    // `..` は親ディレクトリ自身を指すエントリなので実項目とは分けて見る
+    let mut paths: Vec<PathBuf> = items
+        .iter()
+        .filter(|i| i.name != "..")
+        .map(|i| i.path.clone())
+        .collect();
+    paths.sort();
+    let mut expected = vec![root.join("a.txt"), root.join("sub")];
+    expected.sort();
+    assert_eq!(paths, expected, "ドライブ相対パスが項目パスに漏れている");
+
+    // `..` エントリも正規化済みパスを指すこと。ここが未正規化だと、遡った先で
+    // 同じ問題（`X:` から join した子項目が `X:name` になる）が再発する。
+    let parent_entry = items
+        .iter()
+        .find(|i| i.name == "..")
+        .expect("`..` エントリが無い");
+    assert_eq!(
+        parent_entry.path,
+        root.parent().expect("一時ディレクトリに親が無い"),
+        "`..` エントリにドライブ相対パスが漏れている"
+    );
+}
+
+// #958: ドライブレター単独（`C:`）でも項目パスがドライブルート基準になること。
+// 受け入れ条件の「`X:` を渡されても項目パスが `X:\name` になる」を直接見る。
+#[test]
+fn test_list_directory_drive_letter_only() {
+    let _com = ComGuard::new();
+    let fs = LocalFileSystem::new();
+
+    // 実行環境のドライブレターを使う（CI 固有のドライブ構成に依存しない）
+    let cwd = std::env::current_dir().expect("current_dir");
+    let drive = match cwd.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => {
+            prefix.as_os_str().to_string_lossy().into_owned()
+        }
+        other => panic!("ドライブレターを持たないカレントパス: {:?}", other),
+    };
+    let drive_root = format!("{}\\", drive);
+
+    let items = collect_directory(&fs, Path::new(&drive))
+        .unwrap_or_else(|e| panic!("{} の列挙に失敗: {:?}", drive, e));
+    assert!(!items.is_empty(), "{} の列挙が空になった", drive);
+    for item in &items {
+        let path = item.path.to_string_lossy();
+        assert!(
+            path.starts_with(&drive_root),
+            "ドライブ相対パスが項目パスに漏れている: {}",
+            path
+        );
+    }
+}
+
+// #958: ドライブ相対パスで作成しても、戻り値がドライブルート基準の絶対パスになること。
+// `create_dir` の戻り値はクロス FS コピーで子項目の親パスとして伝播するため、区切りを
+// 欠いたまま返すと下流の書き込みが壊れる。
+#[test]
+fn test_create_returns_normalized_path() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = temp_dir.path().to_path_buf();
+    let fs = LocalFileSystem::new();
+
+    let new_dir = root.join("created");
+    let created_dir = fs
+        .create_dir(&to_drive_relative(&new_dir), None)
+        .expect("Failed to create dir");
+    assert_eq!(created_dir, new_dir);
+    assert!(new_dir.is_dir());
+
+    let created_file = fs
+        .create_file(&to_drive_relative(&root), "n.txt")
+        .expect("Failed to create file");
+    assert_eq!(created_file, root.join("n.txt"));
+    assert!(created_file.is_file());
+}
+
+// #958: プレフィックスを持たない相対パスは入口正規化の対象外にする。`normalize_path_buf`
+// は `..` を解決するため、無条件に通すと `..` がプロセスのカレントディレクトリ基準という
+// 意味を失い（`..` → 空 → パターン `\*`）、まったく別のディレクトリを列挙してしまう。
+#[test]
+fn test_list_directory_keeps_relative_path_meaning() {
+    let _com = ComGuard::new();
+    let fs = LocalFileSystem::new();
+
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(
+        cwd.parent().is_some(),
+        "カレントがドライブルートのためこのテストは成立しない: {:?}",
+        cwd
+    );
+
+    let items = collect_directory(&fs, Path::new(".."))
+        .unwrap_or_else(|e| panic!(".. の列挙に失敗: {:?}", e));
+    // 先頭の `..` エントリ（親ディレクトリ自身）を除いた実項目を見る。
+    // カレント自身が必ず含まれるので空にはならない。
+    let entries: Vec<_> = items.iter().filter(|i| i.name != "..").collect();
+    assert!(!entries.is_empty(), ".. の列挙が空になった");
+    for item in entries {
+        let path = item.path.to_string_lossy();
+        assert!(
+            path.starts_with(r"..\"),
+            "相対パスの意味が失われている（`..` が解決された）: {}",
+            path
+        );
     }
 }
