@@ -97,13 +97,13 @@ pub fn collect(fs: &Arc<dyn FileSystem>, dir: &Path, names: &[String]) -> FsEven
 /// 複数の親ディレクトリにまたがるバッチ（ツリー #549）をまとめて stat する。
 pub fn collect_batches(
     fs: &Arc<dyn FileSystem>,
-    batches: &[(PathBuf, Vec<FsEvent>)],
+    batches: &[TreeStatBatch],
     targets: impl Fn(&[FsEvent]) -> Vec<String>,
 ) -> FsEventStats {
     let mut stats = FsEventStats::default();
-    for (dir, events) in batches {
-        for name in targets(events) {
-            let path = dir.join(&name);
+    for batch in batches {
+        for name in targets(&batch.events) {
+            let path = batch.dir.join(&name);
             let item = fs.get_item(&path).ok();
             stats.0.insert(path, item);
         }
@@ -134,16 +134,26 @@ pub struct ListStatResult {
     pub ticket: StatTicket,
 }
 
-/// ツリーの背景 stat（#1206）1 バッチ分の結果。`AppMessage::TreeFsEventsStatted` のペイロード。
-pub struct TreeStatResult {
-    pub batches: Vec<(PathBuf, Vec<FsEvent>)>,
-    /// ドレイン時点の子ノード取り付け世代（`TreeViewState::population_generation`）。
+/// ツリーの背景 stat（#1206）で、1 つの親ディレクトリへ当てるドレイン済みイベント列。
+pub struct TreeStatBatch {
+    pub dir: PathBuf,
+    pub events: Vec<FsEvent>,
+    /// ドレイン時点の**この親の**子ノード取り付け世代
+    /// （`TreeViewState::population_generation_of`）。
     ///
     /// 一覧の [`ListStatResult::sort_generation`] と同じ理由。ノードの在否・展開/ロード済みを
     /// 引き直すだけでは、stat 中に**同じノードが畳まれて再展開された**場合を見逃す。再展開後の
     /// 子は権威的なので、そこへ古い `Added` を入れると存在しないノードが生え、古い `Removed` は
     /// 生き残っているノードを消す。
+    ///
+    /// **親ごとに持つ**（PR#1213 再レビュー指摘）。ツリー全体で 1 個だと、無関係なノードの展開
+    /// 完了でも全バッチが捨てられ、ドレイン済みイベントが失われる。
     pub population_generation: u64,
+}
+
+/// ツリーの背景 stat（#1206）1 回分の結果。`AppMessage::TreeFsEventsStatted` のペイロード。
+pub struct TreeStatResult {
+    pub batches: Vec<TreeStatBatch>,
     pub stats: FsEventStats,
     /// [`ListStatResult::ticket`] と同じ扱い。
     pub ticket: StatTicket,
@@ -287,8 +297,16 @@ mod tests {
     fn collect_batches_spans_multiple_parents() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let batches = vec![
-            (PathBuf::from("C:\\p"), vec![FsEvent::Added("a".into())]),
-            (PathBuf::from("C:\\q"), vec![FsEvent::Added("a".into())]),
+            TreeStatBatch {
+                dir: PathBuf::from("C:\\p"),
+                events: vec![FsEvent::Added("a".into())],
+                population_generation: 0,
+            },
+            TreeStatBatch {
+                dir: PathBuf::from("C:\\q"),
+                events: vec![FsEvent::Added("a".into())],
+                population_generation: 0,
+            },
         ];
 
         let stats = collect_batches(&fs, &batches, tree_stat_targets);

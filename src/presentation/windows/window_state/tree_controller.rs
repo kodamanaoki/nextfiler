@@ -647,7 +647,7 @@ impl TreeController {
             return;
         };
         // 子が入れ替わった。進行中の背景 stat（#1206）の結果は陳腐化する。
-        state.ui.tree_view_state.bump_population_generation();
+        state.ui.tree_view_state.bump_population_generation(h_item);
         for (node, vpath) in handles.into_iter().zip(child_vpaths) {
             state.ui.tree_view_state.item_map.insert(node, vpath);
         }
@@ -945,7 +945,7 @@ impl TreeController {
             tv.expand_node(h_item);
         }
         // 子が入れ替わった。進行中の背景 stat（#1206）の結果は陳腐化する。
-        state.ui.tree_view_state.bump_population_generation();
+        state.ui.tree_view_state.bump_population_generation(h_item);
         // 子の差し替えで変わった可視ビューポートのアイコンを非同期解決する。
         // (古い子孫の bookkeeping は set_children 前の `clear_tree_subtree_state` で除去済み。)
         Self::submit_role_resolves_for_visible_tree_nodes(state);
@@ -1007,6 +1007,13 @@ impl TreeController {
             .ui
             .tree_watch
             .watchers
+            .retain(|path, _| desired.contains(path));
+        // 子取り付け世代（#1206）も監視対象と同じ集合に保つ。監視していないパスにはイベントが
+        // 溜まらない＝照合先も要らないので、セッション中に際限なく増えないよう落とす。
+        state
+            .ui
+            .tree_view_state
+            .population_generations
             .retain(|path, _| desired.contains(path));
 
         // 新規に必要な監視を張る（非再帰・watcher ごとの専用 events 列、生成失敗は監視なしへ
@@ -1082,7 +1089,8 @@ impl TreeController {
         };
 
         // 各 watcher が蓄積したイベントを親ディレクトリ（map のキー）ごとにドレインする。
-        let mut batches: Vec<(PathBuf, Vec<FsEvent>)> = state
+        // 併せてその親の子取り付け世代を控える（結果を当てる時点で再展開されていないかの照合用）。
+        let mut batches: Vec<fs_event_stat::TreeStatBatch> = state
             .ui
             .tree_watch
             .watchers
@@ -1091,17 +1099,24 @@ impl TreeController {
                 let evs = w.events.lock().ok().map(|mut g| std::mem::take(&mut *g))?;
                 (!evs.is_empty()).then(|| (path.clone(), evs))
             })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(dir, events)| fs_event_stat::TreeStatBatch {
+                population_generation: state.ui.tree_view_state.population_generation_of(&dir),
+                dir,
+                events,
+            })
             .collect();
         if batches.is_empty() {
             return;
         }
         // 浅い順（コンポーネント数の昇順）に処理して祖先を先に扱う。
-        batches.sort_by_key(|(p, _)| p.components().count());
+        batches.sort_by_key(|b| b.dir.components().count());
 
         // 差分を組むのに stat が要る名前が 1 つも無ければ、背景へ出さずその場で適用する。
         if !batches
             .iter()
-            .any(|(_, evs)| !fs_event_stat::tree_stat_targets(evs).is_empty())
+            .any(|b| !fs_event_stat::tree_stat_targets(&b.events).is_empty())
         {
             drop(ticket);
             let stats = fs_event_stat::FsEventStats::default();
@@ -1111,7 +1126,6 @@ impl TreeController {
 
         let fs = state.services.file_system.clone();
         let hwnd_raw = hwnd.0 as isize;
-        let population_generation = state.ui.tree_view_state.population_generation;
         let spawned = std::thread::Builder::new()
             .name("nf-tree-fs-event-stat".to_string())
             .spawn(move || {
@@ -1123,7 +1137,6 @@ impl TreeController {
                         HWND(hwnd_raw as *mut _),
                         AppMessage::TreeFsEventsStatted(fs_event_stat::TreeStatResult {
                             batches,
-                            population_generation,
                             stats,
                             ticket,
                         }),
@@ -1142,6 +1155,10 @@ impl TreeController {
     ///
     /// 適用側は親ノードの在否・展開/ロード済みを毎回引き直すので、stat 中にツリーが動いていれば
     /// 該当バッチは自然に no-op になる。適用後、待っている間に溜まった保留分の処理へ進む。
+    ///
+    /// stat 中に子が差し替わった親のバッチだけを落とす。**その親のバッチだけ**で、無関係な親の
+    /// バッチは巻き添えにしない（PR#1213 再レビュー指摘）。落とすとドレイン済みのイベントは
+    /// 失われるので、巻き添えは「追加通知が来なければ二度と反映されない更新」を作る。
     pub fn handle_tree_fs_events_statted(
         state: &mut WindowState,
         hwnd: HWND,
@@ -1149,14 +1166,18 @@ impl TreeController {
     ) {
         let crate::presentation::windows::window_state::fs_event_stat::TreeStatResult {
             batches,
-            population_generation,
             stats,
             ticket,
         } = result;
-        // stat 中に子ノードが差し替わっていれば、そちらが権威的なのでバッチごと捨てる
-        // （PR#1213 レビュー指摘の一覧側と同じ論点）。捨てた分の外部変更は次の通知か
-        // 再展開で拾い直す。取りこぼしよりノードの捏造/消失のほうが害が大きい。
-        if state.ui.tree_view_state.population_generation == population_generation {
+        // 差し替わった親は、再取得後の子のほうが権威的。そこへ古い `Added` を当てると存在しない
+        // ノードが生え、古い `Removed` は生き残っているノードを消す。
+        let batches: Vec<_> = batches
+            .into_iter()
+            .filter(|b| {
+                state.ui.tree_view_state.population_generation_of(&b.dir) == b.population_generation
+            })
+            .collect();
+        if !batches.is_empty() {
             Self::apply_tree_batches(state, hwnd, batches, &stats);
         }
         // このバッチを当て終えてから印を下ろす。ここまでは次の stat を始めさせない。
@@ -1186,7 +1207,7 @@ impl TreeController {
     fn apply_tree_batches(
         state: &mut WindowState,
         hwnd: HWND,
-        batches: Vec<(PathBuf, Vec<FsEvent>)>,
+        batches: Vec<crate::presentation::windows::window_state::fs_event_stat::TreeStatBatch>,
         stats: &crate::presentation::windows::window_state::fs_event_stat::FsEventStats,
     ) {
         // 適用前の選択ノードの VirtualPath を控える。削除やフォールバック refresh で選択ハンドルが
@@ -1205,13 +1226,18 @@ impl TreeController {
 
         let mut applied_any = false;
         let mut refreshed: Vec<PathBuf> = Vec::new();
-        for (dir, events) in batches {
+        for batch in batches {
             // フォールバック refresh 済みの祖先配下は省く（祖先の refresh が畳み直して内包するため）。
-            if refreshed.iter().any(|a| dir.starts_with(a)) {
+            if refreshed.iter().any(|a| batch.dir.starts_with(a)) {
                 continue;
             }
-            applied_any |=
-                Self::apply_tree_fs_events_for_dir(state, &dir, events, stats, &mut refreshed);
+            applied_any |= Self::apply_tree_fs_events_for_dir(
+                state,
+                &batch.dir,
+                batch.events,
+                stats,
+                &mut refreshed,
+            );
         }
 
         state.ui.tree_view_state.ignore_selection_change = prev_ignore;
@@ -1462,7 +1488,7 @@ impl TreeController {
             tv.expand_node(h_item);
         }
         // 子が入れ替わった。進行中の背景 stat（#1206）の結果は陳腐化する。
-        state.ui.tree_view_state.bump_population_generation();
+        state.ui.tree_view_state.bump_population_generation(h_item);
     }
 
     /// SharePoint 親ノードの子要素を同期的に挿入する。
@@ -2442,6 +2468,21 @@ mod tests {
         assert_eq!(child_names(&state, parent), vec!["b"]);
     }
 
+    /// `dir` 直下に `Added(name)` 1 件のバッチを作り、その時点の親世代を控える。
+    fn stat_batch(
+        state: &WindowState,
+        dir: &str,
+        name: &str,
+    ) -> crate::presentation::windows::window_state::fs_event_stat::TreeStatBatch {
+        use crate::presentation::windows::window_state::fs_event_stat::TreeStatBatch;
+        let dir = PathBuf::from(dir);
+        TreeStatBatch {
+            population_generation: state.ui.tree_view_state.population_generation_of(&dir),
+            dir,
+            events: vec![FsEvent::Added(name.to_string())],
+        }
+    }
+
     /// 背景 stat の結果は、**stat 中に子ノードが差し替わっていれば捨てる**（PR#1213 レビュー指摘）。
     ///
     /// 畳んで再展開すると同じノード・同じパスのまま子だけが権威的な内容へ入れ替わる。そこへ古い
@@ -2452,17 +2493,18 @@ mod tests {
 
         let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
         fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
-        let dir = PathBuf::from("C:\\p");
-        let events = vec![FsEvent::Added("b".into())];
-        let stats = fs_event_stat::collect(
+        let batch = stat_batch(&state, "C:\\p", "b");
+        let stats = fs_event_stat::collect_batches(
             &state.services.file_system.clone(),
-            &dir,
-            &fs_event_stat::tree_stat_targets(&events),
+            std::slice::from_ref(&batch),
+            fs_event_stat::tree_stat_targets,
         );
-        let stale = state.ui.tree_view_state.population_generation;
 
-        // stat 中に子が差し替わった（再展開・再取得）。
-        state.ui.tree_view_state.bump_population_generation();
+        // stat 中にこの親の子が差し替わった（再展開・再取得）。
+        state
+            .ui
+            .tree_view_state
+            .bump_population_generation(parent_node(&state, "C:\\p"));
         let ticket =
             fs_event_stat::begin_stat(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree)
                 .expect("stat が進行中でない状態なら取れる");
@@ -2470,8 +2512,7 @@ mod tests {
             &mut state,
             HWND(std::ptr::null_mut()),
             fs_event_stat::TreeStatResult {
-                batches: vec![(dir, events)],
-                population_generation: stale,
+                batches: vec![batch],
                 stats,
                 ticket,
             },
@@ -2486,6 +2527,53 @@ mod tests {
             !fs_event_stat::is_in_flight(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree),
             "捨てる場合も印は下ろす"
         );
+    }
+
+    /// 世代は**親ごと**。無関係な親の再 population で他の親のバッチを巻き添えにしない
+    /// （PR#1213 再レビュー指摘）。巻き添えにすると、ドレイン済みイベントが失われて
+    /// 「追加の通知が来なければ二度と反映されない更新」ができる。
+    #[test]
+    fn tree_statted_batch_survives_repopulation_of_another_parent() {
+        use crate::presentation::windows::window_state::fs_event_stat;
+
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+        let batch = stat_batch(&state, "C:\\p", "b");
+        let stats = fs_event_stat::collect_batches(
+            &state.services.file_system.clone(),
+            std::slice::from_ref(&batch),
+            fs_event_stat::tree_stat_targets,
+        );
+
+        // stat 中に**別の親**（この結果と無関係なノード）の子が差し替わった。
+        state
+            .ui
+            .tree_view_state
+            .bump_population_generation(parent_node(&state, "C:\\p\\a"));
+        let ticket =
+            fs_event_stat::begin_stat(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree)
+                .expect("stat が進行中でない状態なら取れる");
+        TreeController::handle_tree_fs_events_statted(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            fs_event_stat::TreeStatResult {
+                batches: vec![batch],
+                stats,
+                ticket,
+            },
+        );
+
+        assert_eq!(
+            child_names(&state, parent),
+            vec!["a", "b"],
+            "無関係な親の再 population でバッチを捨ててはいけない"
+        );
+    }
+
+    /// `dir` のツリーノードハンドル。
+    fn parent_node(state: &WindowState, dir: &str) -> NodeHandle {
+        TreeController::find_tree_item_by_virtual_path(state, &VirtualPath::from_string(dir))
+            .expect("ノードが見つかるはず")
     }
 
     // ---- apply_tree_fs_events_for_dir: Added -------------------------------
