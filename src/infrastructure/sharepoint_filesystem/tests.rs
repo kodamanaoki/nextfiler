@@ -1,57 +1,14 @@
 use super::*;
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
+use crate::domain::auth::ServiceType;
 use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
+use crate::tests::mocks::cloud_auth_mock::{
+    auth_service_logged_out, auth_service_refreshing, auth_service_with_token,
+};
 use mockito::Server;
-use std::sync::Arc;
-
-struct DummyProvider;
-impl AuthTokenProvider for DummyProvider {
-    fn login(
-        &self,
-        _config: &AuthConfig,
-        _parent_window: Option<isize>,
-    ) -> Result<AuthToken, AppError> {
-        Ok(AuthToken {
-            access_token: "dummy_token".to_string(),
-            refresh_token: None,
-            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
-        Err(AppError::AuthenticationError("Not supported".to_string()))
-    }
-}
-
-struct DummyStorage;
-impl TokenStorage for DummyStorage {
-    fn save(&self, _token: &AuthToken) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn load(&self) -> Result<Option<AuthToken>, AppError> {
-        Ok(None)
-    }
-    fn clear(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-}
 
 fn create_test_fs(url: &str) -> SharePointFileSystem {
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(DummyProvider),
-        Arc::new(DummyStorage),
-        AuthConfig {
-            client_id: "dummy".to_string(),
-            client_secret: None,
-            tenant_id: "dummy".to_string(),
-            scopes: vec![],
-            service_type: crate::domain::auth::ServiceType::SharePoint,
-        },
-    ));
-    auth_service.start_login(None).unwrap();
+    let auth_service = auth_service_with_token("dummy_token", ServiceType::SharePoint);
     SharePointFileSystem::new(auth_service).with_base_url(url)
 }
 
@@ -541,18 +498,7 @@ async fn test_error_handling_500() {
 #[test]
 fn test_list_directory_unauthenticated() {
     // start_login を呼ばずに作成した FS はトークンを持たない
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(DummyProvider),
-        Arc::new(DummyStorage),
-        crate::domain::auth::AuthConfig {
-            client_id: "dummy".to_string(),
-            client_secret: None,
-            tenant_id: "dummy".to_string(),
-            scopes: vec![],
-            service_type: crate::domain::auth::ServiceType::SharePoint,
-        },
-    ));
-    // start_login を意図的に呼ばない
+    let auth_service = auth_service_logged_out(ServiceType::SharePoint);
     let fs = SharePointFileSystem::new(auth_service).with_base_url("http://localhost:1");
 
     let res = collect_directory(&fs, Path::new("testsite|testdrive|folder"));
@@ -930,51 +876,15 @@ async fn test_list_directory_pagination_error() {
 // list_directory: 401 Unauthorized 後にトークンをリフレッシュしてリトライ成功
 // -----------------------------------------------------------------------
 
-struct RefreshableDummyProvider;
-impl crate::domain::auth::AuthTokenProvider for RefreshableDummyProvider {
-    fn login(
-        &self,
-        _config: &crate::domain::auth::AuthConfig,
-        _parent_window: Option<isize>,
-    ) -> Result<crate::domain::auth::AuthToken, AppError> {
-        Ok(crate::domain::auth::AuthToken {
-            access_token: "initial_token".to_string(),
-            refresh_token: Some("refresh_token_value".to_string()),
-            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-    fn refresh(
-        &self,
-        _config: &crate::domain::auth::AuthConfig,
-        _refresh_token: &str,
-    ) -> Result<crate::domain::auth::AuthToken, AppError> {
-        Ok(crate::domain::auth::AuthToken {
-            access_token: "refreshed_token".to_string(),
-            refresh_token: Some("refresh_token_value2".to_string()),
-            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-}
-
+/// 初期トークンは 1 時間有効（＝`needs_refresh()` は false）なので、送信前の自動リフレッシュ
+/// は起きない。401 を受けた後の明示リフレッシュだけが `refreshed_token` に切り替える。
 fn create_test_fs_refreshable(url: &str) -> SharePointFileSystem {
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(RefreshableDummyProvider),
-        Arc::new(DummyStorage),
-        crate::domain::auth::AuthConfig {
-            client_id: "dummy".to_string(),
-            client_secret: None,
-            tenant_id: "dummy".to_string(),
-            scopes: vec![],
-            service_type: crate::domain::auth::ServiceType::SharePoint,
-        },
-    ));
-    auth_service.start_login(None).unwrap();
+    let auth_service = auth_service_refreshing(
+        "initial_token",
+        std::time::Duration::from_secs(3600),
+        "refreshed_token",
+        ServiceType::SharePoint,
+    );
     SharePointFileSystem::new(auth_service).with_base_url(url)
 }
 

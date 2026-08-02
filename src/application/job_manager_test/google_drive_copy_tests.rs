@@ -5,8 +5,7 @@
 //! こと（#448）、事前キャンセルでアップロードが発火しないことを確認する。
 
 use super::super::cross_fs_copy_items;
-use crate::application::auth_service::AuthService;
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
+use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo};
 use crate::domain::job_ui::ConflictResolver;
@@ -14,59 +13,12 @@ use crate::domain::job_ui::OverwriteChoice;
 use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::tests::mocks::FixedChoiceDelegate;
+use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-// ---- Auth stubs ----
-
-struct DummyProvider;
-impl AuthTokenProvider for DummyProvider {
-    fn login(
-        &self,
-        _config: &AuthConfig,
-        _parent_window: Option<isize>,
-    ) -> Result<AuthToken, AppError> {
-        Ok(AuthToken {
-            access_token: "dummy_token".to_string(),
-            refresh_token: None,
-            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
-        Err(AppError::AuthenticationError("Not supported".to_string()))
-    }
-}
-
-struct DummyStorage;
-impl TokenStorage for DummyStorage {
-    fn save(&self, _token: &AuthToken) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn load(&self) -> Result<Option<AuthToken>, AppError> {
-        Ok(None)
-    }
-    fn clear(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-}
-
 fn create_gd_fs(base_url: &str) -> GoogleDriveFileSystem {
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(DummyProvider),
-        Arc::new(DummyStorage),
-        AuthConfig {
-            client_id: "dummy".to_string(),
-            // BYO 方式では Google Drive のログインに client_secret が必須（is_ready() の前提）
-            client_secret: Some("dummy_secret".to_string()),
-            tenant_id: "dummy".to_string(),
-            scopes: vec![],
-            service_type: ServiceType::GoogleDrive,
-        },
-    ));
-    auth_service.start_login(None).unwrap();
+    let auth_service = auth_service_with_token("dummy_token", ServiceType::GoogleDrive);
     GoogleDriveFileSystem::new(auth_service).with_base_url(base_url)
 }
 
