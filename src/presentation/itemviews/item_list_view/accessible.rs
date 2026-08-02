@@ -195,6 +195,62 @@ pub(super) fn join_details(parts: &[&str], separator: &str) -> String {
         .join(separator)
 }
 
+/// `accSelect` が要求する選択の変更内容。[`SelectRequest`] の一部。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum SelectChange {
+    /// この行だけを選択する（他は解除）。
+    Take,
+    /// アンカーからこの行までを範囲選択する。
+    Extend,
+    /// この行を選択に加える（既存の選択は残す）。
+    Add,
+    /// この行を選択から外す。
+    Remove,
+}
+
+/// `accSelect` の `flagsSelect` を解釈した結果。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) struct SelectRequest {
+    /// キーボードフォーカスをこの行へ移すか（`SELFLAG_TAKEFOCUS`）。
+    pub take_focus: bool,
+    /// 選択集合の変更。`None` は「フォーカスだけ動かす」。
+    pub change: Option<SelectChange>,
+}
+
+/// `accSelect` のフラグを [`SelectRequest`] へ解釈する。不正な組み合わせは `None`。
+///
+/// MSAA の規約では選択フラグは排他で、`SELFLAG_TAKEFOCUS` だけが他と併用できる。
+/// `SELFLAG_EXTENDSELECTION` のみ `ADDSELECTION` / `REMOVESELECTION` と組めるが、その場合の
+/// 意味は「範囲を選択に加える／範囲を選択から外す」で、本ビューの `select_range_to`
+/// （常に置き換え）とは一致しないため、ここでは範囲指定を優先して 1 つの操作へ畳む。
+pub(super) fn resolve_select(flags: u32) -> Option<SelectRequest> {
+    let take = flags & SELFLAG_TAKESELECTION != 0;
+    let extend = flags & SELFLAG_EXTENDSELECTION != 0;
+    let add = flags & SELFLAG_ADDSELECTION != 0;
+    let remove = flags & SELFLAG_REMOVESELECTION != 0;
+    // 「置き換え」と「加える／外す」は同時に成り立たない。加えると外すも同様。
+    if (take && (extend || add || remove)) || (add && remove) {
+        return None;
+    }
+    let change = if take {
+        Some(SelectChange::Take)
+    } else if extend {
+        Some(SelectChange::Extend)
+    } else if add {
+        Some(SelectChange::Add)
+    } else if remove {
+        Some(SelectChange::Remove)
+    } else {
+        None
+    };
+    let take_focus = flags & SELFLAG_TAKEFOCUS != 0;
+    // どのフラグも立っていない（`SELFLAG_NONE`）呼び出しは意味を持たない。
+    if !take_focus && change.is_none() {
+        return None;
+    }
+    Some(SelectRequest { take_focus, change })
+}
+
 /// [`notify_changes`] が前回送出時の値として覚えるスナップショット。
 ///
 /// これ自体は「何を変化とみなすか」の定義であり、比較は [`Snapshot::events_since`] が担う。
@@ -350,25 +406,37 @@ struct ItemListAccessible {
 }
 
 impl ItemListAccessible {
-    /// `ViewState` を読んで `f` を適用する。ビュー破棄後は `E_FAIL`。
+    /// `ViewState` を読んで `f` を適用する。ビューが既に無ければ `E_FAIL`。
+    ///
+    /// クライアント（スクリーンリーダー）はこのオブジェクトをタブや窓の寿命を越えて保持し得る。
+    /// `WM_DESTROY` は `GWLP_USERDATA` を 0 に戻すのでそこは検出できるが、**`HWND` の値自体が
+    /// 別のウィンドウへ再利用される**ため、それだけでは足りない。クラスを照合してから読む。
     fn with_state<R>(
         &self,
         f: impl FnOnce(&ViewState) -> windows::core::Result<R>,
     ) -> windows::core::Result<R> {
-        let state =
-            unsafe { state_mut(self.hwnd) }.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-        f(state)
+        f(unsafe { live_state(self.hwnd) }?)
     }
 
-    /// `ViewState` を可変で読んで `f` を適用する。
+    /// `ViewState` を可変で読んで `f` を適用する。生存確認は [`Self::with_state`] と同じ。
     fn with_state_mut<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
     ) -> windows::core::Result<R> {
-        let state =
-            unsafe { state_mut(self.hwnd) }.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-        f(state)
+        f(unsafe { live_state(self.hwnd) }?)
     }
+}
+
+/// 生きているビューの `ViewState` を取り出す。既に無ければ `E_FAIL`。
+///
+/// # Safety
+///
+/// `state_mut` と同じく、UI スレッド単一・非再入の前提で短いスコープでのみ使う。
+unsafe fn live_state<'a>(hwnd: HWND) -> windows::core::Result<&'a mut ViewState> {
+    if !is_item_list_view(hwnd) {
+        return Err(windows::core::Error::from(E_FAIL));
+    }
+    unsafe { state_mut(hwnd) }.ok_or_else(|| windows::core::Error::from(E_FAIL))
 }
 
 /// 表示順 `index` の行の表示ロールを取り出す。範囲外は `E_INVALIDARG`。
@@ -593,31 +661,37 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         let Target::Item(index) = target_from(varchild)? else {
             return Err(windows::core::Error::from(E_INVALIDARG));
         };
-        let flags = flagsselect as u32;
+        let request = resolve_select(flagsselect as u32)
+            .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
         let hwnd = self.hwnd;
         self.with_state_mut(|state| {
             let count = state.model.as_deref().map_or(0, |m| m.count());
             if index >= count {
                 return Err(windows::core::Error::from(E_INVALIDARG));
             }
-            if flags & SELFLAG_TAKESELECTION != 0 {
-                state.selection.select_single(index);
+            match request.change {
+                Some(SelectChange::Take) => state.selection.select_single(index),
+                Some(SelectChange::Extend) => state.selection.select_range_to(index),
+                // 「加える」は Ctrl クリック相当。既に選択済みなら反転させない
+                // （`toggle_select` をそのまま呼ぶと選択が外れてしまう）。
+                Some(SelectChange::Add) => {
+                    if state.selection.is_selected(index) {
+                        state.selection.set_focus(index);
+                    } else {
+                        state.selection.toggle_select(index);
+                    }
+                }
+                Some(SelectChange::Remove) => state.selection.deselect(index),
+                None => {}
             }
-            if flags & SELFLAG_EXTENDSELECTION != 0 {
-                state.selection.select_range_to(index);
-            }
-            if flags & SELFLAG_ADDSELECTION != 0 {
-                state.selection.move_to(index, true);
-            }
-            if flags & SELFLAG_REMOVESELECTION != 0 {
-                state.selection.deselect(index);
-            }
-            if flags & SELFLAG_TAKEFOCUS != 0 {
+            // フォーカス指定は選択変更のあと。`deselect` はフォーカスも落とすので、
+            // 順序を逆にすると「外してフォーカスも当てる」要求で当たらなくなる。
+            if request.take_focus {
                 state.selection.set_focus(index);
             }
             Ok(())
         })?;
-        if flags & SELFLAG_TAKEFOCUS != 0 {
+        if request.take_focus {
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
@@ -1006,6 +1080,58 @@ mod tests {
         });
         assert_ne!(checked & STATE_SYSTEM_CHECKED, 0);
         assert_eq!(item_state(base_input()) & STATE_SYSTEM_CHECKED, 0);
+    }
+
+    #[test]
+    fn variant_round_trips_the_child_id() {
+        // `VARIANT` の組み立てと読み取りは unsafe な共用体操作なので、両方向を突き合わせる。
+        for id in [0i32, 1, 42, i32::MAX] {
+            assert_eq!(child_id_from(&variant_i4(id)), Some(id), "child id {id}");
+        }
+        // 一部のクライアントは「自身」を VT_EMPTY で送る。
+        assert_eq!(child_id_from(&variant_empty()), Some(CHILDID_SELF as i32));
+    }
+
+    #[test]
+    fn select_flags_map_to_one_operation() {
+        let take = resolve_select(SELFLAG_TAKESELECTION).unwrap();
+        assert_eq!(take.change, Some(SelectChange::Take));
+        assert!(!take.take_focus);
+
+        let focus_and_take = resolve_select(SELFLAG_TAKESELECTION | SELFLAG_TAKEFOCUS).unwrap();
+        assert_eq!(focus_and_take.change, Some(SelectChange::Take));
+        assert!(focus_and_take.take_focus);
+
+        assert_eq!(
+            resolve_select(SELFLAG_ADDSELECTION).unwrap().change,
+            Some(SelectChange::Add)
+        );
+        assert_eq!(
+            resolve_select(SELFLAG_REMOVESELECTION).unwrap().change,
+            Some(SelectChange::Remove)
+        );
+        assert_eq!(
+            resolve_select(SELFLAG_EXTENDSELECTION).unwrap().change,
+            Some(SelectChange::Extend)
+        );
+    }
+
+    #[test]
+    fn take_focus_alone_moves_focus_without_touching_the_selection() {
+        let request = resolve_select(SELFLAG_TAKEFOCUS).unwrap();
+        assert!(request.take_focus);
+        assert_eq!(request.change, None);
+    }
+
+    #[test]
+    fn contradictory_select_flags_are_rejected() {
+        // 「置き換え」と「加える／外す／広げる」は同時に成り立たない。
+        assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_ADDSELECTION).is_none());
+        assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_REMOVESELECTION).is_none());
+        assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_EXTENDSELECTION).is_none());
+        assert!(resolve_select(SELFLAG_ADDSELECTION | SELFLAG_REMOVESELECTION).is_none());
+        // SELFLAG_NONE（何も要求しない）は操作にならない。
+        assert!(resolve_select(0).is_none());
     }
 
     #[test]

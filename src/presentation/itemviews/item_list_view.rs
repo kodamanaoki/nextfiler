@@ -1397,6 +1397,22 @@ unsafe fn state_mut<'a>(hwnd: HWND) -> Option<&'a mut ViewState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState).as_mut() }
 }
 
+/// `hwnd` が本ビューのウィンドウクラス（[`CLASS_NAME`]）か。
+///
+/// ビューの外から受け取った `HWND` の `GWLP_USERDATA` を [`ViewState`] として読む前に使う。
+/// 破棄済みの `HWND` は値が別のウィンドウへ再利用され得るため、クラスを確かめずに読むと
+/// 別クラスが同じ場所に置いた状態（`TabState` 等）を `ViewState` と誤って解釈する。
+fn is_item_list_view(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    // クラス名の定義元は `CLASS_NAME` の 1 箇所。リテラルを二重に持たない。
+    let expected = unsafe { CLASS_NAME.as_wide() };
+    expected == &buf[..len as usize]
+}
+
 fn current_dpi(hwnd: HWND) -> u32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi > 0 { dpi } else { 96 }
