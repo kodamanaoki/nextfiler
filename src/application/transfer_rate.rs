@@ -49,8 +49,16 @@ pub struct TransferRateEstimator {
     window: VecDeque<Sample>,
     /// ジョブ開始からの累積転送バイト数。
     cumulative: u64,
-    /// 直前に見た `processed_bytes`（ファイルの切り替わり検出に使う）。
-    last_processed: u64,
+    /// 直前に見た通知の項目識別と量（項目の切り替わり検出に使う）。
+    last: LastSeen,
+}
+
+/// 直前の通知が「どの項目の・どこまで」だったか。
+#[derive(Debug, Default)]
+struct LastSeen {
+    name: String,
+    total: u64,
+    processed: u64,
 }
 
 impl TransferRateEstimator {
@@ -67,15 +75,13 @@ impl TransferRateEstimator {
             return None;
         }
 
-        // processed_bytes はファイルごとに 0 へ戻るので、減少は「次のファイルの先頭」と読む。
-        // Job スコープでは減少しないため、この分岐はそのまま素通りする。
         let processed = info.processed_bytes.min(info.total_bytes);
-        let delta = if processed >= self.last_processed {
-            processed - self.last_processed
-        } else {
-            processed
+        let delta = self.delta_for(info, processed);
+        self.last = LastSeen {
+            name: info.current_item_name.clone(),
+            total: info.total_bytes,
+            processed,
         };
-        self.last_processed = processed;
         self.cumulative = self.cumulative.saturating_add(delta);
 
         self.window.push_back(Sample {
@@ -103,6 +109,43 @@ impl TransferRateEstimator {
             bytes_per_sec,
             eta: remaining_bytes(info).and_then(|remaining| eta_for(remaining, bytes_per_sec)),
         })
+    }
+
+    /// 前回観測からの転送量を求める。
+    ///
+    /// [`ByteProgressScope::Job`] の `processed_bytes` はジョブ全体で単調増加なので素直な差分。
+    /// [`ByteProgressScope::Item`] は**項目ごとに 0 へ戻る**ため、切り替わりを見分けたうえで
+    /// 「前の項目の未観測の残り ＋ 新しい項目の既済分」を足す。
+    ///
+    /// **減少だけを切り替わりの印にしてはいけない。** 進捗は 100 ms でスロットルされる
+    /// （`FileOperationWindowsNotifier`）ので、前の項目の最終通知と次の項目の
+    /// `processed_bytes: 0` がまとめて捨てられることがある。小さい項目から大きい項目へ移ると
+    /// 新しい値のほうが大きくなり、減少だけを見る実装は同一項目の続きと誤認して差分を
+    /// 恒久的に失う（速度が過小・残り時間が過大になる）。
+    ///
+    /// `processed_items` の増加も印にはできない。**項目の完了通知は増やしたうえで
+    /// なお前の項目を指している**（`cross_fs_copy_items` は `processed_items += 1` の直後に
+    /// 同じ名前・同じ総量で最終進捗を送る）ため、そこを切り替わりと読むと前の項目の量を
+    /// 二重に数える。名前と総量の変化で見るのが producer 側の実際の並びに合う。
+    ///
+    /// 残る取りこぼしは「名前も総量も同じ項目が連続し、かつ間の通知が全て落ちた」場合だけ
+    /// （別フォルダーの同名同サイズのファイル）。この並びは続きと区別できない。
+    fn delta_for(&self, info: &ProgressInfo, processed: u64) -> u64 {
+        if info.byte_scope == ByteProgressScope::Job {
+            return processed.saturating_sub(self.last.processed);
+        }
+        let switched = info.current_item_name != self.last.name
+            || info.total_bytes != self.last.total
+            || processed < self.last.processed;
+        if switched {
+            // 初回もここを通る（`last` が空なので前の項目の残りは 0）。
+            self.last
+                .total
+                .saturating_sub(self.last.processed)
+                .saturating_add(processed)
+        } else {
+            processed - self.last.processed
+        }
     }
 }
 
@@ -245,6 +288,114 @@ mod tests {
         assert!(
             (rate.bytes_per_sec - 3.5 * mb as f64).abs() < mb as f64 * 0.05,
             "新しいファイルの転送済み分を取りこぼしている: {} バイト/秒",
+            rate.bytes_per_sec
+        );
+    }
+
+    fn named_info(name: &str, total_bytes: u64, processed_bytes: u64) -> ProgressInfo {
+        ProgressInfo {
+            current_item_name: name.to_string(),
+            ..info(3, total_bytes, processed_bytes, ByteProgressScope::Item)
+        }
+    }
+
+    #[test]
+    fn counts_the_tail_of_the_previous_file_when_its_last_notification_is_dropped() {
+        // 100ms スロットルは「前ファイルの完了通知」と「次ファイルの 0 通知」をまとめて
+        // 落としうる。小さいファイル → 大きいファイルへ移ると新しい値のほうが大きくなり、
+        // 減少だけを切り替わりの印にする実装は同一ファイルの続きと誤認して、前ファイルの
+        // 残り（ここでは 3 MiB）を恒久的に失う。
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        let mb = 1u64 << 20;
+        est.observe(base, &named_info("a.bin", 4 * mb, 0));
+        est.observe(at(base, 1000), &named_info("a.bin", 4 * mb, mb));
+        // a.bin の完了通知（4 MiB）と b.bin の 0 通知が落ち、b.bin が 3 MiB で初めて現れる。
+        // **b.bin は a.bin と同じ大きさ**にしてある。総量が変わらないので、名前の変化を
+        // 切り替わりの印にしていないと同一ファイルの続きと読んでしまう。
+        let rate = est
+            .observe(at(base, 2000), &named_info("b.bin", 4 * mb, 3 * mb))
+            .expect("速度が出る");
+        // 実際に進んだのは a.bin の 4 MiB 全部 + b.bin の 3 MiB ＝ 2 秒で 7 MiB。
+        assert!(
+            (rate.bytes_per_sec - 3.5 * mb as f64).abs() < mb as f64 * 0.05,
+            "前ファイルの残りを取りこぼしている: {} バイト/秒",
+            rate.bytes_per_sec
+        );
+    }
+
+    #[test]
+    fn same_name_in_another_folder_is_still_a_switch() {
+        // 別フォルダーの同名ファイル（`dir1/a.txt` → `dir2/a.txt`）は名前が変わらない。
+        // 総量の変化も切り替わりの印にしていないと、間の通知が落ちたときに続きと誤認する。
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        let mb = 1u64 << 20;
+        est.observe(base, &named_info("a.txt", 4 * mb, 0));
+        est.observe(at(base, 1000), &named_info("a.txt", 4 * mb, mb));
+        // 別フォルダーの a.txt（8 MiB）が 3 MiB 済みで初めて現れる。
+        let rate = est
+            .observe(at(base, 2000), &named_info("a.txt", 8 * mb, 3 * mb))
+            .expect("速度が出る");
+        // 2 秒で 4 MiB + 3 MiB ＝ 3.5 MiB/秒。
+        assert!(
+            (rate.bytes_per_sec - 3.5 * mb as f64).abs() < mb as f64 * 0.05,
+            "総量の変化を切り替わりと読めていない: {} バイト/秒",
+            rate.bytes_per_sec
+        );
+    }
+
+    #[test]
+    fn completion_notification_of_the_same_file_is_not_a_switch() {
+        // `cross_fs_copy_items` は `processed_items += 1` の直後に、**同じ名前・同じ総量**で
+        // 最終進捗を送る。ここを切り替わりと読むと前ファイルの量を二重に数える
+        // （processed_items の増加を印にできない理由）。
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        let mb = 1u64 << 20;
+        est.observe(base, &named_info("a.bin", 4 * mb, 0));
+        est.observe(at(base, 500), &named_info("a.bin", 4 * mb, 2 * mb));
+        // 完了通知（processed_items は増えるが指しているのは同じ a.bin）。
+        let rate = est
+            .observe(
+                at(base, 1000),
+                &ProgressInfo {
+                    processed_items: 1,
+                    ..named_info("a.bin", 4 * mb, 4 * mb)
+                },
+            )
+            .expect("速度が出る");
+        // 1 秒で 4 MiB。二重計上していれば 6 MiB/秒 になる。
+        assert!(
+            (rate.bytes_per_sec - 4.0 * mb as f64).abs() < mb as f64 * 0.05,
+            "同一ファイルの完了通知を切り替わりと誤認している: {} バイト/秒",
+            rate.bytes_per_sec
+        );
+    }
+
+    #[test]
+    fn job_scope_ignores_the_item_name_changing() {
+        // ローカル転送（`IFileOperation`）は Job スコープの総量を載せたまま、
+        // `current_item_name` だけが処理中のファイルごとに変わる。ここで項目の
+        // 切り替わり判定へ落ちると「前の項目の残り」としてジョブ総量が足され、
+        // 速度が桁違いに跳ねる。Job の processed_bytes はジョブ全体で単調増加なので、
+        // 名前が変わろうと素直な差分でなければならない。
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        let mb = 1u64 << 20;
+        let total = 100 * mb;
+        let job = |name: &str, processed: u64| ProgressInfo {
+            current_item_name: name.to_string(),
+            ..info(2, total, processed, ByteProgressScope::Job)
+        };
+        est.observe(base, &job("a.bin", 0));
+        est.observe(at(base, 500), &job("a.bin", mb));
+        let rate = est
+            .observe(at(base, 1000), &job("b.bin", 2 * mb))
+            .expect("速度が出る");
+        assert!(
+            (rate.bytes_per_sec - 2.0 * mb as f64).abs() < mb as f64 * 0.05,
+            "ファイル名の変化を項目の切り替わりと読んでいる: {} バイト/秒",
             rate.bytes_per_sec
         );
     }
