@@ -65,14 +65,28 @@ fn endpoints(ssh_auth_sock: Option<&str>) -> Vec<AgentEndpoint> {
     list
 }
 
-/// 単一の経路へ接続する。
-async fn connect_endpoint(endpoint: &AgentEndpoint) -> Result<DynAgentClient, russh::keys::Error> {
-    match endpoint {
-        AgentEndpoint::NamedPipe(path) => {
-            Ok(AgentClient::connect_named_pipe(path).await?.dynamic())
-        }
-        AgentEndpoint::Pageant => Ok(AgentClient::connect_pageant().await?.dynamic()),
-    }
+/// 単一の経路へ接続し、**疎通まで確かめて**から返す。
+///
+/// ストリームが張れただけでは「エージェントが動いている」とは限らない。実際、Pageant が
+/// 起動していない環境でも [`AgentClient::connect_pageant`] は成功し、最初の要求で
+/// `early eof` になる。ここで鍵一覧を 1 往復させて確かめておかないと、動いていない経路を
+/// 掴んだまま次の候補へ進めず、利用者には理由の分からない I/O エラーだけが出る。
+async fn connect_endpoint(endpoint: &AgentEndpoint) -> Result<DynAgentClient, String> {
+    let mut client = match endpoint {
+        AgentEndpoint::NamedPipe(path) => AgentClient::connect_named_pipe(path)
+            .await
+            .map_err(|e| e.to_string())?
+            .dynamic(),
+        AgentEndpoint::Pageant => AgentClient::connect_pageant()
+            .await
+            .map_err(|e| e.to_string())?
+            .dynamic(),
+    };
+    client
+        .request_identities()
+        .await
+        .map_err(|e| format!("connected but not responding ({e})"))?;
+    Ok(client)
 }
 
 /// 動作中の SSH エージェントへ接続する。優先順は [`endpoints`] のとおり。
@@ -88,7 +102,7 @@ pub(crate) async fn connect_agent() -> Result<DynAgentClient, AppError> {
                 log::debug!("SSH agent connected via {}", endpoint.describe());
                 return Ok(client);
             }
-            Err(e) => failures.push(format!("{}: {e}", endpoint.describe())),
+            Err(reason) => failures.push(format!("{}: {reason}", endpoint.describe())),
         }
     }
     Err(AppError::AuthenticationError(format!(
