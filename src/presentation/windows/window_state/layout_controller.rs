@@ -350,7 +350,9 @@ impl LayoutController {
                 let fields = compute_pane_save_fields(
                     &left_all,
                     panes[0].active_tab_index,
-                    right_all.as_ref().map(|(tabs, idx)| (tabs.as_slice(), *idx)),
+                    right_all
+                        .as_ref()
+                        .map(|(tabs, idx)| (tabs.as_slice(), *idx)),
                 );
 
                 config.window.left_pane_path = fields.left_pane_path;
@@ -910,11 +912,7 @@ mod tests {
             vec![],
             strings(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
         ];
-        let right_all = strings(&[
-            "box://0:Box",
-            "file:///D:/right-a",
-            "file:///D:/right-b",
-        ]);
+        let right_all = strings(&["box://0:Box", "file:///D:/right-a", "file:///D:/right-b"]);
 
         for left_all in left_variants {
             let fields = compute_pane_save_fields(&left_all, 0, Some((&right_all, 2)));
