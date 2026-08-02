@@ -131,7 +131,7 @@ pub(crate) async fn establish(
 ) -> Result<SftpSession, AppError> {
     let mut handle = connect_handle(config, host, port, known_hosts, connect_timeout).await?;
 
-    authenticate(&mut handle, user, credential).await?;
+    authenticate(&mut handle, user, credential, connect_timeout).await?;
 
     // SFTP サブシステムを開く。
     let channel = handle.channel_open_session().await.map_err(map_ssh_error)?;
@@ -178,10 +178,16 @@ pub(crate) async fn connect_handle(
 }
 
 /// パスワード／秘密鍵／SSH エージェントで認証する。SFTP は資格情報必須（匿名・OAuth は非対応）。
+///
+/// `connect_timeout` はエージェント経路の往復（接続・鍵一覧）にも適用する。この関数は接続
+/// ダイアログの事前検証（[`SftpProvider::validate_connection`](super::provider::SftpProvider)）
+/// から **UI スレッドを同期でブロックしたまま**呼ばれるため、応答しないエージェントを掴んだ
+/// ときに上限が無いと UI がそのまま止まる。
 async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     user: &str,
     credential: Option<&Credential>,
+    connect_timeout: Duration,
 ) -> Result<(), AppError> {
     let success = match credential {
         Some(Credential::UsernamePassword {
@@ -220,8 +226,11 @@ async fn authenticate(
         }
         Some(Credential::SshAgent { username }) => {
             let user = resolve_user(user, username)?;
-            let mut agent = connect_agent().await?;
-            return authenticate_with_agent(handle, user, &mut agent).await;
+            let mut agent = match tokio::time::timeout(connect_timeout, connect_agent()).await {
+                Ok(result) => result?,
+                Err(_elapsed) => return Err(agent_timeout_error("connecting")),
+            };
+            return authenticate_with_agent(handle, user, &mut agent, connect_timeout).await;
         }
         Some(Credential::Oauth(_)) | None => {
             return Err(AppError::AuthenticationError(
@@ -248,14 +257,23 @@ async fn authenticate(
 /// 署名要求が失敗した場合（エージェントの確認ダイアログ拒否・鍵の削除など）は次の鍵へ進まず
 /// 中断する。russh は署名を返さずに抜けるため、その接続の認証ステートマシンは途中のままになり、
 /// 同じハンドルで次の鍵を試しても結果が信用できないため。
+///
+/// `identity_timeout` は**鍵一覧の取得だけ**に適用する。署名要求には上限を設けない
+/// （`ssh-add -c` で登録した鍵はエージェントが確認ダイアログを出し、利用者の応答を待つのが
+/// 正常な振る舞いのため）。
 pub(crate) async fn authenticate_with_agent(
     handle: &mut Handle<ClientHandler>,
     user: &str,
     agent: &mut DynAgentClient,
+    identity_timeout: Duration,
 ) -> Result<(), AppError> {
-    let identities = agent.request_identities().await.map_err(|e| {
-        AppError::AuthenticationError(format!("failed to list SSH agent identities: {e}"))
-    })?;
+    let identities = match tokio::time::timeout(identity_timeout, agent.request_identities()).await
+    {
+        Ok(result) => result.map_err(|e| {
+            AppError::AuthenticationError(format!("failed to list SSH agent identities: {e}"))
+        })?,
+        Err(_elapsed) => return Err(agent_timeout_error("listing identities")),
+    };
     if identities.is_empty() {
         return Err(AppError::AuthenticationError(
             "the SSH agent holds no identity (add one with `ssh-add`)".to_string(),
@@ -305,6 +323,15 @@ pub(crate) async fn authenticate_with_agent(
         "SFTP authentication failed (the server rejected all {} SSH agent identities)",
         identities.len()
     )))
+}
+
+/// エージェントが期限内に応答しなかったときのエラー。既存の接続タイムアウトと同じ
+/// [`AppError::Io`]（[`ErrorKind::TimedOut`]）に揃える。
+fn agent_timeout_error(what: &str) -> AppError {
+    AppError::Io(std::io::Error::new(
+        ErrorKind::TimedOut,
+        format!("SSH agent did not respond while {what}"),
+    ))
 }
 
 /// 接続に使うユーザー名を決める。プロファイル（URL）のユーザーを優先し、空なら資格情報側を使う。

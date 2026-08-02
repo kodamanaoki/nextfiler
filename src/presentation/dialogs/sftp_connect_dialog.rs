@@ -64,7 +64,8 @@ const ID_KEY_BROWSE: i32 = 112;
 const ID_PHRASE_LABEL: i32 = 113;
 const ID_PHRASE_EDIT: i32 = 114;
 const ID_SAVE_CREDS: i32 = 115;
-/// 認証方式ラジオ。`CheckRadioButton` へ範囲で渡すため **この 3 つは連番かつこの順**であること。
+/// 認証方式ラジオ。並び順は [`AUTH_METHODS`] が持ち、選択は 3 個すべてへ `BM_SETCHECK` を
+/// 送って行うため、id の連番性には依存しない。
 const ID_AUTH_PASSWORD: i32 = 116;
 const ID_AUTH_KEY: i32 = 117;
 const ID_AUTH_AGENT: i32 = 118;

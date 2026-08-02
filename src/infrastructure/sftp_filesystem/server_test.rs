@@ -864,6 +864,9 @@ CMnxbnYzwHk21mXOy9nnAAAAFW5leHRmaWxlci1hZ2VudC1vdGhlcg==
 -----END OPENSSH PRIVATE KEY-----
 ";
 
+/// エージェントとの往復に与える上限（テストの通常経路では到達しない十分な長さ）。
+const AGENT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// 接続を 1 本だけ供給する [`futures_core::Stream`]。`russh` のエージェントサーバー
 /// （`russh::keys::agent::server::serve`）はリスナーを `Stream` として受け取るため、
 /// プロセス内 duplex パイプ 1 本を「1 接続だけ受理するリスナー」として渡す。
@@ -942,7 +945,7 @@ fn test_agent_auth_succeeds_with_authorized_identity() {
     runtime.block_on(async move {
         let mut agent = start_in_process_agent(&[TEST_AGENT_KEY_PEM]).await;
         let mut handle = connect_trusted(port, known_hosts).await;
-        session::authenticate_with_agent(&mut handle, "alice", &mut agent)
+        session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
             .await
             .expect("the server authorizes the agent's key");
     });
@@ -961,7 +964,7 @@ fn test_agent_auth_fails_when_no_identity_is_authorized() {
     runtime.block_on(async move {
         let mut agent = start_in_process_agent(&[TEST_OTHER_KEY_PEM]).await;
         let mut handle = connect_trusted(port, known_hosts).await;
-        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent)
+        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
             .await
             .expect_err("the server authorizes no identity held by this agent");
         match err {
@@ -999,7 +1002,7 @@ fn test_agent_auth_tries_each_identity_in_turn() {
 
     runtime.block_on(async {
         let mut handle = connect_trusted(port, known_hosts).await;
-        session::authenticate_with_agent(&mut handle, "alice", &mut agent)
+        session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
             .await
             .expect("the second identity is authorized");
     });
@@ -1023,7 +1026,7 @@ fn test_agent_auth_reports_empty_agent() {
     runtime.block_on(async move {
         let mut agent = start_in_process_agent(&[]).await;
         let mut handle = connect_trusted(port, known_hosts).await;
-        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent)
+        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
             .await
             .expect_err("an agent with no identity cannot authenticate");
         match err {
@@ -1034,6 +1037,40 @@ fn test_agent_auth_reports_empty_agent() {
                 );
             }
             other => panic!("expected AuthenticationError, got {other:?}"),
+        }
+    });
+}
+
+/// 応答しないエージェントを掴んだ場合、無期限に待たずタイムアウトする。
+///
+/// 接続ダイアログの事前検証は **UI スレッドを同期でブロックしたまま**この経路を通るため、
+/// 上限が無いと UI がそのまま止まる。ここでは duplex の相手側を開いたまま何も書かない
+/// 「沈黙するエージェント」を作って、鍵一覧の取得が期限で打ち切られることを確かめる。
+#[test]
+fn test_agent_auth_times_out_when_agent_never_responds() {
+    let (port, _server_rt, _attempts) =
+        start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = trusted_known_hosts(dir.path(), port);
+    let runtime = client_runtime();
+
+    runtime.block_on(async {
+        // 相手側（`_silent`）は開いたまま何も読み書きしない。drop すると EOF になって
+        // 「応答しない」ではなく「切断された」になってしまうため、束縛して生かしておく。
+        let (client_io, _silent) = tokio::io::duplex(64 * 1024);
+        let mut agent = russh::keys::agent::client::AgentClient::connect(client_io).dynamic();
+        let mut handle = connect_trusted(port, known_hosts).await;
+        let err = session::authenticate_with_agent(
+            &mut handle,
+            "alice",
+            &mut agent,
+            Duration::from_millis(300),
+        )
+        .await
+        .expect_err("a silent agent must not block forever");
+        match err {
+            AppError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}"),
+            other => panic!("expected a timeout Io error, got {other:?}"),
         }
     });
 }
@@ -1050,7 +1087,7 @@ fn test_agent_auth_fails_when_server_rejects_publickey() {
     runtime.block_on(async move {
         let mut agent = start_in_process_agent(&[TEST_AGENT_KEY_PEM]).await;
         let mut handle = connect_trusted(port, known_hosts).await;
-        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent)
+        let err = session::authenticate_with_agent(&mut handle, "alice", &mut agent, AGENT_TIMEOUT)
             .await
             .expect_err("this server accepts passwords only");
         assert!(
