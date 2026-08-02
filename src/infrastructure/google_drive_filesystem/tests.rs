@@ -32,7 +32,7 @@ macro_rules! http {
     };
 }
 
-/// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / ページング / 件数ループ）
+/// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / 件数ループ / 衝突解決）
 /// 用に、モックサーバー URL を注入した [`GoogleDriveFileSystem`] を作る。
 fn create_test_fs(url: &str) -> GoogleDriveFileSystem {
     let auth_service = auth_service_with_token("dummy_token", ServiceType::GoogleDrive);

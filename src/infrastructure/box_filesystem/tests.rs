@@ -32,7 +32,7 @@ macro_rules! http {
     };
 }
 
-/// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / ページング）用に、
+/// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / 衝突解決）用に、
 /// モックサーバー URL を注入した [`BoxFileSystem`] を作る。
 fn create_test_fs(url: &str) -> BoxFileSystem {
     let auth_service = auth_service_with_token("dummy_token", ServiceType::Box);
