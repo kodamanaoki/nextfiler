@@ -2,7 +2,9 @@ use super::file_op;
 use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{ByteProgressScope, FileTimestamps, ProgressInfo, is_same_filesystem};
+use crate::domain::file_system::{
+    ByteProgressScope, FileTimestamps, ProgressInfo, is_same_filesystem,
+};
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate};
 use std::path::PathBuf;
 use std::sync::Arc;

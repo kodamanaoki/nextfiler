@@ -257,8 +257,11 @@ mod tests {
         let mut est = TransferRateEstimator::new();
         for (ms, percent) in [(0u64, 0u64), (1000, 40), (2000, 80)] {
             assert!(
-                est.observe(at(base, ms), &info(1, 100, percent, ByteProgressScope::Ratio))
-                    .is_none(),
+                est.observe(
+                    at(base, ms),
+                    &info(1, 100, percent, ByteProgressScope::Ratio)
+                )
+                .is_none(),
                 "代用スケールから速度を出してはならない"
             );
         }
@@ -273,7 +276,10 @@ mod tests {
         let mb = 1u64 << 20;
         est.observe(base, &info(5, 4 * mb, 0, ByteProgressScope::Item));
         let rate = est
-            .observe(at(base, 1000), &info(5, 4 * mb, mb, ByteProgressScope::Item))
+            .observe(
+                at(base, 1000),
+                &info(5, 4 * mb, mb, ByteProgressScope::Item),
+            )
             .expect("速度は出る");
         assert!(rate.bytes_per_sec > 0.0);
         assert_eq!(rate.eta, None);
@@ -317,11 +323,17 @@ mod tests {
         let mb = 1u64 << 20;
         let total = 100 * mb;
         est.observe(base, &info(1, total, 0, ByteProgressScope::Job));
-        est.observe(at(base, 500), &info(1, total, 50 * mb, ByteProgressScope::Job));
+        est.observe(
+            at(base, 500),
+            &info(1, total, 50 * mb, ByteProgressScope::Job),
+        );
         // 以降 5 秒間まったく進まない（窓は 3 秒）。
         let mut last = None;
         for ms in [1000u64, 2000, 3000, 4000, 5000, 6000] {
-            last = est.observe(at(base, ms), &info(1, total, 50 * mb, ByteProgressScope::Job));
+            last = est.observe(
+                at(base, ms),
+                &info(1, total, 50 * mb, ByteProgressScope::Job),
+            );
         }
         let rate = last.expect("速度は出る");
         assert_eq!(

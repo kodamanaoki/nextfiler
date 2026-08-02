@@ -34,6 +34,7 @@
 | 操作ラベル Y / 高さ (`OPERATION_LABEL_Y` / `_H`) | 15 px / 20 px |
 | アイテム名テキスト Y / 高さ (`ITEM_TEXT_Y` / `_H`) | 43 px / 20 px |
 | プログレスバー高さ (`PROGRESS_BAR_H`) | 20 px |
+| 速度・残り時間の行の高さ (`RATE_TEXT_H`) | 20 px |
 | キャンセルボタン幅 / 高さ (`BUTTON_WIDTH` / `BUTTON_HEIGHT`) | 96 px / 30 px |
 
 > 上段は操作内容を示す **操作ラベル**（例:「コピー中」、`OPERATION_LABEL_Y=15`）、その下に
@@ -48,16 +49,18 @@
 │  [操作ラベル                                       ]    │  Y=15
 │  [アイテム名（省略表示）                           ]    │  Y=43
 │  [████████████████████████████ バイト進捗バー    ]    │  Y=71
-│                               [キャンセル]              │  Y=115
+│  [12.3 MB/秒　残り 約 1 分 20 秒                  ]    │  Y=99
+│                               [キャンセル]              │  Y=143
 └─────────────────────────────────────────────────────────┘
- 高さ: 157 px
+ 高さ: 185 px
 ```
 
 | 定数 | 値 |
 | ---- | -- |
-| ダイアログ高さ (`SINGLE_FILE_DIALOG_HEIGHT`) | 157 px |
+| ダイアログ高さ (`SINGLE_FILE_DIALOG_HEIGHT`) | 185 px |
 | バイト進捗バー Y (`SINGLE_FILE_BYTES_BAR_Y`) | 71 px |
-| キャンセルボタン Y (`SINGLE_FILE_CANCEL_Y`) | 115 px |
+| 速度・残り時間の行 Y (`SINGLE_FILE_RATE_Y`) | 99 px |
+| キャンセルボタン Y (`SINGLE_FILE_CANCEL_Y`) | 143 px |
 
 ### 2-2. 複数ファイル用ダイアログ
 
@@ -69,17 +72,19 @@
 │  [アイテム名（省略表示）                           ]    │  Y=43
 │  [████████████████████████████ ファイル数バー    ]    │  Y=71
 │  [████████████████████████████ バイト進捗バー    ]    │  Y=99
-│                               [キャンセル]              │  Y=143
+│  [12.3 MB/秒                                      ]    │  Y=127
+│                               [キャンセル]              │  Y=171
 └─────────────────────────────────────────────────────────┘
- 高さ: 185 px
+ 高さ: 213 px
 ```
 
 | 定数 | 値 |
 | ---- | -- |
-| ダイアログ高さ (`MULTI_FILE_DIALOG_HEIGHT`) | 185 px |
+| ダイアログ高さ (`MULTI_FILE_DIALOG_HEIGHT`) | 213 px |
 | ファイル数バー Y (`MULTI_FILE_COUNT_BAR_Y`) | 71 px |
 | バイト進捗バー Y (`MULTI_FILE_BYTES_BAR_Y`) | 99 px |
-| キャンセルボタン Y (`MULTI_FILE_CANCEL_Y`) | 143 px |
+| 速度・残り時間の行 Y (`MULTI_FILE_RATE_Y`) | 127 px |
+| キャンセルボタン Y (`MULTI_FILE_CANCEL_Y`) | 171 px |
 
 ---
 
@@ -89,6 +94,7 @@
 | ------------ | ------------ | -------- |
 | ファイル名テキスト | `STATIC` | `SS_PATHELLIPSIS`（長いパスを省略表示） |
 | プログレスバー | `msctls_progress32` | `PBS_SMOOTH` |
+| 速度・残り時間の行 | `STATIC` | 既定（ID = `RATE_TEXT_ID` = 104） |
 | キャンセルボタン | `BUTTON` | `BS_PUSHBUTTON`、ID = `IDCANCEL` (2) |
 
 プログレスバーの範囲は `PBM_SETRANGE32` で設定します。
@@ -100,16 +106,18 @@
 
 ## 4. 表示タイミング
 
-フラッシュ防止のため、ダイアログはウィンドウ生成直後には非表示で作成し、**500 ms 後に `WM_TIMER` で自動表示**します。
+ダイアログはウィンドウ生成直後には表示せず、**実際の処理が始まった最初の進捗**
+（`processed_items > 0` またはファイルサイズが判明して `total_bytes > 0`）が届いた時点で
+`FileOperationController` が `reveal()` を呼んで表示します。
 
 ```
-show() 呼び出し
-  └─ CreateWindowExW (非表示で作成)
-  └─ SetTimer(500 ms)
-        └─ WM_TIMER → KillTimer → ShowWindow + UpdateWindow
+handle_file_op_progress()
+  └─ 最初の進捗 → create_progress_dialog + show()（この時点では非表示）
+  └─ processed_items > 0 || total_bytes > 0 → dialog.reveal()（一度だけ）
 ```
 
-操作が 500 ms 未満で完了した場合、ダイアログは一度も表示されないまま破棄されます。
+これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを出さずに済みます。
+その前に操作が終われば、ダイアログは一度も表示されないまま破棄されます。
 
 ---
 
@@ -139,6 +147,7 @@ pub struct ProgressInfo {
     pub total_bytes: u64,
     pub processed_bytes: u64,
     pub current_item_name: String,
+    pub byte_scope: ByteProgressScope,
 }
 ```
 
@@ -147,6 +156,40 @@ pub struct ProgressInfo {
 - ファイル名テキスト（`current_item_name`）
 - バイト進捗バー（`processed_bytes / total_bytes`）
 - ファイル数バー（複数ファイル用のみ、`processed_items / total_items`）
+
+これとは別に、`set_rate(&text)` が毎回呼ばれて速度・残り時間の行を更新します（後述）。
+
+---
+
+## 6-1. 転送速度と残り時間（#904）
+
+`ByteProgressScope` は `total_bytes` / `processed_bytes` が何を表すかの宣言で、速度・残り時間を
+出せるかがこれで決まります。
+
+| 値 | 意味 | 速度 | 残り時間 |
+| -- | ---- | ---- | -------- |
+| `Job` | ジョブ全体の総量／処理済み量 | 出す | 出す |
+| `Item` | 処理中の 1 項目分 | 出す | `total_items <= 1` のときだけ |
+| `Ratio` | バイトでない代用スケール（Graph サーバーサイドコピーの百分率） | 出さない | 出さない |
+
+推定は [`TransferRateEstimator`](../../../../src/application/transfer_rate.rs) が担い、直近 3 秒の窓に
+入るサンプルから移動平均で速度を出します（観測が 500 ms に満たないうちは値を出さず、行は空のまま）。
+`Item` スコープの `processed_bytes` はファイルごとに 0 へ戻るため、累積量は差分を足して自前で持ちます。
+
+進捗の出どころごとのスコープは次のとおりです。
+
+| 出どころ | スコープ | 備考 |
+| -------- | -------- | ---- |
+| `cross_fs_copy_items`（クラウド up/download・アーカイブ内・SFTP/FTP 等） | `Item` | 8 KiB ごとの実バイト |
+| ローカル `IFileOperation`（copy/move） | `Job`（総量が分かるときのみ） | 下記参照 |
+| Graph サーバーサイドコピー | `Ratio` | `total_bytes = 100` に進捗率を載せる代用 |
+| 件数のみを通知する FS（WebDAV / 簡易REST三種 / 接続型） | `Item`（バイトは 0） | 速度・残り時間とも出ない |
+
+ローカル転送の `IFileOperation` はバイト数を通知しませんが、`UpdateProgress` の**作業単位が
+バイトに比例**します（実測: 1 単位 = 32 KiB ＋ ファイルあたり 2 単位の固定費）。そこで単位そのもの
+ではなく比率を実バイト総量へ掛け戻しています。総量は**トップレベルが全てファイルのときだけ**
+確定させ（`total_bytes_of_files`）、1 件でもフォルダーが混ざる場合は再帰走査が必要になるため
+`0` のまま＝速度・残り時間を出しません。
 
 ---
 
@@ -196,6 +239,13 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | `progress-dialog-title-default` | ファイル操作 | File Operation |
 | `progress-dialog-cancelling` | キャンセル処理中... | Cancelling... |
 | `progress-remaining-jobs` | （残り {$count} 件） | ({$count} queued) |
+| `progress-speed` | {$size}/秒 | {$size}/s |
+| `progress-eta` | 残り {$time} | {$time} left |
+| `progress-rate-line` | {$speed}　{$eta} | {$speed}　{$eta} |
+| `duration-hours-minutes` | 約 {$hours} 時間 {$minutes} 分 | about {$hours} hr {$minutes} min |
+| `duration-minutes` | 約 {$minutes} 分 | about {$minutes} min |
+| `duration-minutes-seconds` | 約 {$minutes} 分 {$seconds} 秒 | about {$minutes} min {$seconds} sec |
+| `duration-seconds` | 約 {$seconds} 秒 | about {$seconds} sec |
 
 ---
 
@@ -206,6 +256,9 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | [src/presentation/dialogs/file_progress_dialog.rs](../../../../src/presentation/dialogs/file_progress_dialog.rs) | `SingleFileProgressDialog` / `MultiFileProgressDialog` の実装 |
 | [src/presentation/dialogs/service.rs](../../../../src/presentation/dialogs/service.rs) | `ProgressDialog` トレイト / `DialogService::create_progress_dialog()` |
 | [src/presentation/windows/window_state/file_operation_controller.rs](../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了・キャンセルハンドラ |
-| [src/domain/file_system.rs](../../../../src/domain/file_system.rs) | `ProgressInfo` 構造体 |
+| [src/domain/file_system.rs](../../../../src/domain/file_system.rs) | `ProgressInfo` 構造体 / `ByteProgressScope` |
+| [src/application/transfer_rate.rs](../../../../src/application/transfer_rate.rs) | 転送速度・残り時間の推定（移動平均） |
+| [src/presentation/utils.rs](../../../../src/presentation/utils.rs) | 速度・残り時間の表示整形（`format_transfer_rate` / `duration_parts`） |
+| [src/infrastructure/local_filesystem/progress_sink.rs](../../../../src/infrastructure/local_filesystem/progress_sink.rs) | `IFileOperation` の作業単位 → 実バイト量の写し込み |
 | [src/application/job_manager.rs](../../../../src/application/job_manager.rs) | 進捗コールバック（`FileOperationNotifier` トレイト）/ `request_cancel()` |
 | [src/presentation/windows/main_window/app_message.rs](../../../../src/presentation/windows/main_window/app_message.rs) | `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` の定義と搬送 |

@@ -15,6 +15,7 @@ use crate::application::preview::PreviewResolver;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::application::roles_updater::RoleResolver;
 use crate::application::roles_updater::ViewportRolesUpdater;
+use crate::application::transfer_rate::TransferRateEstimator;
 use crate::domain::FileSystem;
 use crate::domain::config::{ConfigStore, ViewProperties};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
@@ -172,6 +173,9 @@ pub struct UIState {
     pub progress_dialog_job: Option<JobId>,
     /// progress_dialog が ShowWindow(SW_SHOW) 済みかどうか
     pub progress_dialog_shown: bool,
+    /// 表示中のジョブの転送速度・残り時間の推定器（#904）。ダイアログと同じ寿命で、
+    /// ジョブが替わるたびに作り直す（前のジョブの累積を引き継ぐと速度が狂う）。
+    pub progress_rate: TransferRateEstimator,
     /// `with_job_manager` 呼び出し直前にセットする操作ラベル（投入時に `pending_op_labels` へ移送する一時値）。
     pub current_op_label: Option<String>,
     /// 投入済みジョブごとの操作ラベル。ダイアログ生成時に参照する。

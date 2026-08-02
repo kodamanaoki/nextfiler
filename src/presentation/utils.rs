@@ -1,6 +1,7 @@
 //! プレゼンテーション層のユーティリティ
 
 use crate::application::job_manager::WindowHandle;
+use crate::application::transfer_rate::TransferRate;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use std::path::PathBuf;
@@ -165,6 +166,74 @@ pub fn format_size(bytes: u64) -> String {
         format!("{bytes} {}", UNITS[0])
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// 進捗ダイアログに出す「速度・残り時間」の 1 行を組み立てる（#904）。
+///
+/// 残りバイト数が分からないジョブ（複数項目のクロス FS 転送など）は速度だけになる。
+pub fn format_transfer_rate(rate: &TransferRate) -> String {
+    let speed = crate::fl!("progress-speed", size = format_size(speed_bytes(rate)));
+    match rate.eta {
+        Some(eta) => {
+            let eta = crate::fl!("progress-eta", time = format_duration(eta));
+            crate::fl!("progress-rate-line", speed = speed, eta = eta)
+        }
+        None => speed,
+    }
+}
+
+/// 速度をバイト毎秒の整数へ落とす。NaN / 負値 / 無限大は 0 として扱う
+/// （`as u64` は NaN を 0、範囲外を飽和させるが、意図を明示しておく）。
+pub fn speed_bytes(rate: &TransferRate) -> u64 {
+    if rate.bytes_per_sec.is_finite() && rate.bytes_per_sec > 0.0 {
+        rate.bytes_per_sec as u64
+    } else {
+        0
+    }
+}
+
+/// 表示用に丸めたあとの残り時間の内訳（#904）。どのカタログキーを引くかもこれで決まる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationParts {
+    Seconds(u64),
+    Minutes(u64),
+    MinutesSeconds(u64, u64),
+    HoursMinutes(u64, u64),
+}
+
+/// 残り時間を表示用の粒度へ丸める（#904）。
+///
+/// **秒は 5 秒刻みに切り上げる**。移動平均の推定にそれ以上の精度は無く、1 秒ずつ
+/// 減る表示は目で追いづらい。0 秒は出さない（下限 5 秒）。切り上げた端数が 60 秒に
+/// なったら分へ繰り上げる（「3 分 60 秒」を出さない）。
+pub fn duration_parts(remaining: std::time::Duration) -> DurationParts {
+    let total = remaining.as_secs_f64().ceil() as u64;
+    if total < 60 {
+        return DurationParts::Seconds(total.div_ceil(5).max(1) * 5);
+    }
+    if total < 3600 {
+        let minutes = total / 60;
+        return match (total % 60).div_ceil(5) * 5 {
+            0 => DurationParts::Minutes(minutes),
+            60 => DurationParts::Minutes(minutes + 1),
+            secs => DurationParts::MinutesSeconds(minutes, secs),
+        };
+    }
+    DurationParts::HoursMinutes(total / 3600, (total % 3600) / 60)
+}
+
+/// 残り時間を表示用に整形する（#904）。丸め規則は [`duration_parts`] が持つ。
+pub fn format_duration(remaining: std::time::Duration) -> String {
+    match duration_parts(remaining) {
+        DurationParts::Seconds(s) => crate::fl!("duration-seconds", seconds = s),
+        DurationParts::Minutes(m) => crate::fl!("duration-minutes", minutes = m),
+        DurationParts::MinutesSeconds(m, s) => {
+            crate::fl!("duration-minutes-seconds", minutes = m, seconds = s)
+        }
+        DurationParts::HoursMinutes(h, m) => {
+            crate::fl!("duration-hours-minutes", hours = h, minutes = m)
+        }
     }
 }
 
@@ -475,6 +544,81 @@ mod tests {
     use super::*;
     use crate::domain::virtual_path::SearchQuery;
     use std::path::PathBuf;
+
+    #[test]
+    fn duration_parts_rounds_seconds_up_to_five() {
+        use std::time::Duration;
+        // 1 秒ずつ減る表示を避けるため 5 秒刻みへ切り上げる。0 秒は出さない。
+        assert_eq!(
+            duration_parts(Duration::from_millis(1)),
+            DurationParts::Seconds(5)
+        );
+        assert_eq!(
+            duration_parts(Duration::from_secs(5)),
+            DurationParts::Seconds(5)
+        );
+        assert_eq!(
+            duration_parts(Duration::from_secs(6)),
+            DurationParts::Seconds(10)
+        );
+        assert_eq!(
+            duration_parts(Duration::from_secs(59)),
+            DurationParts::Seconds(60)
+        );
+    }
+
+    #[test]
+    fn duration_parts_carries_rounded_seconds_into_minutes() {
+        use std::time::Duration;
+        // 「3 分 60 秒」を出さない。58 秒は 60 へ切り上がるので 1 分繰り上げる。
+        assert_eq!(
+            duration_parts(Duration::from_secs(3 * 60 + 58)),
+            DurationParts::Minutes(4)
+        );
+        assert_eq!(
+            duration_parts(Duration::from_secs(3 * 60)),
+            DurationParts::Minutes(3)
+        );
+        assert_eq!(
+            duration_parts(Duration::from_secs(3 * 60 + 11)),
+            DurationParts::MinutesSeconds(3, 15)
+        );
+    }
+
+    #[test]
+    fn duration_parts_switches_to_hours_at_one_hour() {
+        use std::time::Duration;
+        // 3599 秒は端数 59 秒が 60 へ切り上がり「60 分」になる（時間表記へ移るのは 3600 秒から）。
+        assert_eq!(
+            duration_parts(Duration::from_secs(3599)),
+            DurationParts::Minutes(60)
+        );
+        assert_eq!(
+            duration_parts(Duration::from_secs(3600)),
+            DurationParts::HoursMinutes(1, 0)
+        );
+        assert_eq!(
+            duration_parts(Duration::from_secs(2 * 3600 + 25 * 60 + 40)),
+            DurationParts::HoursMinutes(2, 25)
+        );
+    }
+
+    #[test]
+    fn speed_bytes_rejects_non_finite_and_negative() {
+        // 速度 0 のときの ETA は推定器側で落とすが、表示側でも NaN/∞ を通さない。
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
+            let rate = TransferRate {
+                bytes_per_sec: bad,
+                eta: None,
+            };
+            assert_eq!(speed_bytes(&rate), 0, "{bad}");
+        }
+        let rate = TransferRate {
+            bytes_per_sec: 1536.7,
+            eta: None,
+        };
+        assert_eq!(speed_bytes(&rate), 1536);
+    }
 
     #[test]
     fn presence_from_error_reports_missing_only_when_certain() {

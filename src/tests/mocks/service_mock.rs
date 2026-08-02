@@ -116,7 +116,11 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
     }
 }
 
-pub struct MockProgressDialog;
+/// 進捗ダイアログのモック。`set_rate` に渡された文字列だけ記録し、速度・残り時間の
+/// 配線（#904）をテストから確かめられるようにする。
+pub struct MockProgressDialog {
+    pub rate_texts: Arc<Mutex<Vec<String>>>,
+}
 impl ProgressDialog for MockProgressDialog {
     fn show(
         &mut self,
@@ -128,6 +132,9 @@ impl ProgressDialog for MockProgressDialog {
     }
     fn set_progress(&self, _info: &crate::domain::file_system::ProgressInfo) {}
     fn set_operation_label(&self, _text: &str) {}
+    fn set_rate(&self, text: &str) {
+        self.rate_texts.lock().unwrap().push(text.to_string());
+    }
     fn reveal(&self) {}
     fn close(&mut self) {}
 }
@@ -169,6 +176,8 @@ pub struct MockDialogService {
     /// 直近の同期プレビューに渡された `(左, 右)` の表示パス（向きの検証用）。
     pub sync_preview_paths: Arc<Mutex<Option<(String, String)>>>,
     /// 入力ダイアログ（`show_input_dialog`）の戻り値。`None` を積むとキャンセル相当。
+    /// 進捗ダイアログの速度・残り時間の行に渡された文字列（#904）。
+    pub progress_rate_texts: Arc<Mutex<Vec<String>>>,
     pub input_results: Arc<Mutex<VecDeque<Option<String>>>>,
     /// 入力ダイアログに渡された `(タイトル, 初期値)` の記録（#1087 の複製名の検証用）。
     /// ダイアログを開いたかどうかの判定にも使う。
@@ -196,6 +205,7 @@ impl MockDialogService {
             sync_preview_paths: Arc::new(Mutex::new(None)),
             input_results: Arc::new(Mutex::new(VecDeque::new())),
             input_calls: Arc::new(Mutex::new(Vec::new())),
+            progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -300,7 +310,9 @@ impl DialogService for MockDialogService {
         _total_items: usize,
         _job_id: JobId,
     ) -> Box<dyn ProgressDialog> {
-        Box::new(MockProgressDialog)
+        Box::new(MockProgressDialog {
+            rate_texts: self.progress_rate_texts.clone(),
+        })
     }
 
     fn show_rename_dialog(

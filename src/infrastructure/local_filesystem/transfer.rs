@@ -214,7 +214,8 @@ fn transfer_items(
             std::mem::transmute(p)
         });
         let sink: IFileOperationProgressSink =
-            ProgressSink::with_capture(cancel_ptr, cb_ptr, transfer_capture, job_total_bytes).into();
+            ProgressSink::with_capture(cancel_ptr, cb_ptr, transfer_capture, job_total_bytes)
+                .into();
         let cookie = file_op.Advise(&sink).unwrap_or(0);
 
         // 宛先ディレクトリのバリデーション

@@ -13,6 +13,9 @@ pub trait ProgressDialog: Send + Sync {
     /// 操作ラベル（タイトル行）のテキストを更新する。
     /// Exclusive キューの残り件数が変化したときに呼ぶ。
     fn set_operation_label(&self, text: &str);
+    /// 転送速度・残り時間の行を更新する（#904）。まだ推定できない・バイト進捗を持たない
+    /// 転送では空文字が渡り、行を空のまま保つ。
+    fn set_rate(&self, text: &str);
     /// ダイアログを実際に表示する（最初の進捗が届いたときに呼ぶ）
     fn reveal(&self);
     fn close(&mut self);
