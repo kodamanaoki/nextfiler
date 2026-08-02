@@ -182,7 +182,17 @@ pub(super) fn notify_changes(hwnd: HWND) {
         };
         let primary_count = state.buttons.len();
         let current = BarSignature {
-            structure: bar::digest((0..=primary_count).map(item_name)),
+            // 版数の目的は「child id の指す先が変わったか」なので、名前ではなく**コマンド id**の
+            // 並びで見る。名前で見ると、この関数は毎メッセージ呼ばれる（＝マウスを動かすたびに
+            // ボタンの数だけ Fluent を引く）うえ、言語切替という child id の対応を変えない事象で
+            // REORDER が飛ぶ。
+            structure: bar::digest(
+                state
+                    .buttons
+                    .iter()
+                    .chain(std::iter::once(&state.overflow))
+                    .map(|b| b.id),
+            ),
             // ボタンは選択に応じて可否が入れ替わる。名前も並びも変わらないので、これを
             // 見ていないと支援技術が古い可否を保持したままになる。
             states: bar::digest(
