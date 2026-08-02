@@ -206,6 +206,8 @@ pub(super) fn notify_changes(hwnd: HWND) {
                     .map(|b| b.enabled)
                     .chain(std::iter::once(state.overflow.enabled)),
             ),
+            // 主ボタン + 「…」。可否が変わったときの通知先。
+            item_count: primary_count + 1,
             focused: state
                 .focused
                 .and_then(|l| item_index_of(l, primary_count, state.primary_shown)),

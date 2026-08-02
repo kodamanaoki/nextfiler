@@ -121,6 +121,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
             structure: bar::digest(state.segments.iter().map(|s| s.label.as_str())),
             // セグメントに可否も選択もフォーカスも無い（移動は常にできる）。
             states: 0,
+            item_count: state.segments.len(),
             focused: None,
             selected: None,
             bar_focused: bar::has_focus(hwnd),

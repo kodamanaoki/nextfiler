@@ -222,6 +222,8 @@ pub(crate) struct BarSignature {
     /// [`Self::structure`] では捉えられず、通知しないとクライアントが古い可否を保持したままに
     /// なる（「押せます」と言われて押しても何も起きない）。
     pub states: u64,
+    /// 現在の項目数。可否が変わったときに、どの child id まで通知するかを決めるのに使う。
+    pub item_count: usize,
     /// バーの中でフォーカスされている項目。
     pub focused: Option<usize>,
     /// 選択されている項目。
@@ -235,9 +237,13 @@ pub(crate) struct BarSignature {
 pub(crate) struct PendingEvents {
     /// 項目の並びが変わった＝child id の指す先が変わった（`EVENT_OBJECT_REORDER`）。
     pub reorder: bool,
-    /// 項目の可否が変わった（`EVENT_OBJECT_STATECHANGE`）。バー全体に対して送り、
-    /// クライアントには子を読み直させる。
-    pub state_change: bool,
+    /// 項目の可否が変わった（`EVENT_OBJECT_STATECHANGE`）。値は**送出対象の項目数**で、
+    /// child id 1..=count のそれぞれへ送る。
+    ///
+    /// どの項目が変わったかまでは持たない。[`BarSignature::states`] は並び全体の版数なので
+    /// 特定できず、特定するにはビットマスクにして「項目は 64 個まで」という前提を作ることに
+    /// なる。バーの項目は高々 20 個程度なので、変化時に全項目へ送るほうが前提を増やさずに済む。
+    pub state_change: Option<usize>,
     /// 選択が移った（`EVENT_OBJECT_SELECTION`）。値は通知対象の child id。
     pub selection: Option<i32>,
     /// フォーカス項目が動いた、またはバーがフォーカスを得た（`EVENT_OBJECT_FOCUS`）。
@@ -270,7 +276,7 @@ impl BarSignature {
     /// 選択が動く（別ペインの操作でタブが切り替わる、ナビゲーションでドライブが追随する）。
     pub(crate) fn events_since(&self, prev: &BarSignature) -> PendingEvents {
         let reorder = self.structure != prev.structure;
-        let state_change = self.states != prev.states;
+        let state_change = (self.states != prev.states).then_some(self.item_count);
         let selection = (self.selected != prev.selected)
             .then(|| self.selected.map_or(CHILDID_SELF as i32, child_id_of));
         let gained_focus = self.bar_focused && !prev.bar_focused;
@@ -788,8 +794,14 @@ pub(crate) fn emit(hwnd: HWND, events: PendingEvents) {
         if events.reorder {
             NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd, client, CHILDID_SELF as i32);
         }
-        if events.state_change {
-            NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, client, CHILDID_SELF as i32);
+        // 状態が変わったのは**子項目**なので、`CHILDID_SELF` ではなく child id ごとに送る。
+        // コンテナを指して送ると、クライアントが読み直すのもコンテナ（`get_accState` に項目の
+        // 可否は含まれない）で、既に子の状態をキャッシュしたスクリーンリーダーには古い
+        // 「押せる／押せない」が残る。
+        if let Some(count) = events.state_change {
+            for index in 0..count {
+                NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, client, child_id_of(index));
+            }
         }
         if let Some(child) = events.selection {
             NotifyWinEvent(EVENT_OBJECT_SELECTION, hwnd, client, child);
@@ -960,6 +972,7 @@ mod tests {
         BarSignature {
             structure,
             states: 0,
+            item_count: 3,
             focused,
             selected,
             bar_focused,
@@ -1024,7 +1037,7 @@ mod tests {
         let next = sig(101, Some(0), Some(0), true);
         let events = next.events_since(&prev);
         assert!(events.reorder);
-        assert!(!events.state_change);
+        assert!(events.state_change.is_none());
         assert!(events.selection.is_none() && events.focus.is_none());
     }
 
@@ -1035,9 +1048,33 @@ mod tests {
         let prev = sig(100, None, None, false);
         let next = BarSignature { states: 7, ..prev };
         let events = next.events_since(&prev);
-        assert!(events.state_change);
+        assert!(events.state_change.is_some());
         assert!(!events.reorder);
         assert!(events.selection.is_none() && events.focus.is_none());
+    }
+
+    #[test]
+    fn state_change_carries_every_item_not_the_container() {
+        // 状態が変わったのは子項目なので、通知先は child id 1..=count。コンテナ
+        // （`CHILDID_SELF`）を指すと、クライアントが読み直すのもコンテナで、その
+        // `get_accState` に項目の可否は入っていない＝古い可否がキャッシュに残る。
+        let prev = BarSignature {
+            item_count: 5,
+            ..sig(100, None, None, false)
+        };
+        let next = BarSignature { states: 7, ..prev };
+        assert_eq!(next.events_since(&prev).state_change, Some(5));
+    }
+
+    #[test]
+    fn an_empty_bar_has_nothing_to_notify_about() {
+        // 項目が 1 つも無いバーでは、可否の版数が動いても送り先が無い。
+        let prev = BarSignature {
+            item_count: 0,
+            ..sig(100, None, None, false)
+        };
+        let next = BarSignature { states: 7, ..prev };
+        assert_eq!(next.events_since(&prev).state_change, Some(0));
     }
 
     #[test]

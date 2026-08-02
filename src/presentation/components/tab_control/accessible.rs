@@ -126,6 +126,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
             structure: bar::digest(state.items.iter().map(|i| i.caption.as_str())),
             // タブに可否の概念は無い（常に切り替えられる）。
             states: 0,
+            item_count: state.items.len(),
             focused: state.selected_index,
             selected: state.selected_index,
             bar_focused: bar::has_focus(hwnd),

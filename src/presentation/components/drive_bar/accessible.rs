@@ -123,6 +123,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
             structure: bar::digest(state.drives.borrow().iter().map(|d| d.as_str())),
             // ドライブ項目に可否の概念は無い（一覧に載っている＝選べる）。
             states: 0,
+            item_count: state.drives.borrow().len(),
             // 項目単位のフォーカスは持たない。フォーカスは島そのものに載る。
             focused: None,
             selected,
