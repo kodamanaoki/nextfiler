@@ -25,8 +25,8 @@ pub use pool::ConnectionPool;
 use crate::domain::connection_provider::ConnectionProvider;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, ListingSink, NameEquivalence, ProgressInfo, TransferDest, TrashedItem,
-    WritableFileSystem,
+    ByteProgressScope, FileItem, FileSystem, ListingSink, NameEquivalence, ProgressInfo,
+    TransferDest, TrashedItem, WritableFileSystem,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -69,6 +69,7 @@ impl<P: ConnectionProvider> ConnectionFileSystem<P> {
                 total_bytes: 0,
                 processed_bytes: 0,
                 current_item_name: self.pool.provider().progress_name(path),
+                byte_scope: ByteProgressScope::Item,
             });
         }
     }

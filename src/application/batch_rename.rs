@@ -17,7 +17,7 @@
 use crate::application::wildcard::wildcard_to_regex;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{NameEquivalence, ProgressInfo};
+use crate::domain::file_system::{ByteProgressScope, NameEquivalence, ProgressInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -869,6 +869,7 @@ pub fn apply_plan(
                 total_bytes: 0,
                 processed_bytes: 0,
                 current_item_name: name.to_string(),
+                byte_scope: ByteProgressScope::Item,
             });
         }
     };

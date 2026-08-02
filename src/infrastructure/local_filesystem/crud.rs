@@ -271,8 +271,9 @@ fn run_delete(
             let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
             std::mem::transmute(p)
         });
+        // 削除はバイト量を転送しないので総バイト数は持たせない（速度・残り時間は出ない）。
         let sink: IFileOperationProgressSink =
-            ProgressSink::with_capture(cancel_ptr, cb_ptr, delete_capture).into();
+            ProgressSink::with_capture(cancel_ptr, cb_ptr, delete_capture, None).into();
         file_op.Advise(&sink).unwrap_or(0)
     };
 

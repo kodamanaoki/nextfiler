@@ -343,6 +343,7 @@ fn test_handle_file_op_progress_creates_dialog() {
             total_bytes: 1000,
             processed_bytes: 200,
             current_item_name: "file.txt".to_string(),
+            byte_scope: nextfiler::domain::file_system::ByteProgressScope::Item,
         },
     };
 

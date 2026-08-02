@@ -1,4 +1,4 @@
-use crate::domain::file_system::ProgressInfo;
+use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -35,6 +35,8 @@ pub struct ProgressSink {
     progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
     state: RefCell<SinkState>,
     capture: Option<TransferCapture>,
+    /// 転送対象の実バイト総量（分かっている場合のみ, #904）。
+    job_total_bytes: Option<u64>,
 }
 
 impl ProgressSink {
@@ -42,13 +44,14 @@ impl ProgressSink {
         cancellation_token: Option<*const AtomicBool>,
         progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
     ) -> Self {
-        Self::with_capture(cancellation_token, progress_callback, None)
+        Self::with_capture(cancellation_token, progress_callback, None, None)
     }
 
     pub fn with_capture(
         cancellation_token: Option<*const AtomicBool>,
         progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
         capture: Option<TransferCapture>,
+        job_total_bytes: Option<u64>,
     ) -> Self {
         Self {
             cancellation_token,
@@ -59,6 +62,7 @@ impl ProgressSink {
                 current_item_name: String::new(),
             }),
             capture,
+            job_total_bytes,
         }
     }
 
@@ -120,17 +124,26 @@ impl ProgressSink {
         Ok(())
     }
 
-    fn notify_progress(&self, info: ProgressInfo) {
+    /// 進捗を 1 件分マージして通知する。
+    ///
+    /// `work_total` / `work_done` は `UpdateProgress` の作業単位（`None` は「今回は
+    /// 更新しない」＝Pre\*Item のようにファイル名だけが分かる通知）。`item_name` も同様。
+    fn notify_progress(
+        &self,
+        work_total: Option<usize>,
+        work_done: Option<usize>,
+        item_name: Option<String>,
+    ) {
         let (total, processed, name) = {
             let mut state = self.state.borrow_mut();
-            if info.total_items > 0 {
-                state.total_items = info.total_items;
+            if let Some(t) = work_total.filter(|t| *t > 0) {
+                state.total_items = t;
             }
-            if info.processed_items > 0 || (info.total_items > 0 && info.processed_items == 0) {
-                state.processed_items = info.processed_items;
+            if let Some(d) = work_done {
+                state.processed_items = d;
             }
-            if !info.current_item_name.is_empty() {
-                state.current_item_name = info.current_item_name;
+            if let Some(n) = item_name.filter(|n| !n.is_empty()) {
+                state.current_item_name = n;
             }
             (
                 state.total_items,
@@ -141,13 +154,35 @@ impl ProgressSink {
 
         if let Some(cb_ptr) = self.progress_callback {
             let cb = unsafe { &*cb_ptr };
+            let (total_bytes, processed_bytes, byte_scope) = self.bytes_for(total, processed);
             cb(ProgressInfo {
                 total_items: total,
                 processed_items: processed,
-                total_bytes: 0,
-                processed_bytes: 0,
+                total_bytes,
+                processed_bytes,
                 current_item_name: name,
+                byte_scope,
             });
+        }
+    }
+
+    /// 作業単位の進み具合を実バイト量へ写す（#904）。
+    ///
+    /// `IFileOperation` はバイト数を教えてくれないが、`UpdateProgress` の作業単位は
+    /// **バイトに比例する**（実測: 1 単位 = 32 KiB ＋ ファイルあたり 2 単位の固定費）。
+    /// そこで単位そのものではなく **比率**を実バイト総量へ掛け戻す。比率を使うので
+    /// 32 KiB という粒度に依存せず、固定費のぶんだけ途中経過が僅かに先行するだけで済む。
+    ///
+    /// 総バイト量が分からない転送（フォルダーを含む場合。再帰走査が要る）は `0` を返し、
+    /// 従来どおりバイト進捗なしとして扱う。
+    fn bytes_for(&self, work_total: usize, work_done: usize) -> (u64, u64, ByteProgressScope) {
+        match self.job_total_bytes {
+            Some(total_bytes) if work_total > 0 => {
+                let done = (total_bytes as u128 * work_done.min(work_total) as u128
+                    / work_total as u128) as u64;
+                (total_bytes, done, ByteProgressScope::Job)
+            }
+            _ => (0, 0, ByteProgressScope::Item),
         }
     }
 
@@ -210,13 +245,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
-        self.notify_progress(ProgressInfo {
-            total_items: 0,
-            processed_items: 0,
-            total_bytes: 0,
-            processed_bytes: 0,
-            current_item_name: ProgressSink::get_item_name(psiitem.ok()),
-        });
+        self.notify_progress(None, None, Some(ProgressSink::get_item_name(psiitem.ok())));
         Ok(())
     }
 
@@ -241,14 +270,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
-        let name = ProgressSink::get_item_name(psiitem.ok());
-        self.notify_progress(ProgressInfo {
-            total_items: 0,
-            processed_items: 0,
-            total_bytes: 0,
-            processed_bytes: 0,
-            current_item_name: name,
-        });
+        self.notify_progress(None, None, Some(ProgressSink::get_item_name(psiitem.ok())));
         Ok(())
     }
 
@@ -267,13 +289,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
 
     fn PreDeleteItem(&self, _dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
         self.check_cancel()?;
-        self.notify_progress(ProgressInfo {
-            total_items: 0,
-            processed_items: 0,
-            total_bytes: 0,
-            processed_bytes: 0,
-            current_item_name: ProgressSink::get_item_name(psiitem.ok()),
-        });
+        self.notify_progress(None, None, Some(ProgressSink::get_item_name(psiitem.ok())));
         Ok(())
     }
 
@@ -320,13 +336,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         if iworktotal == 0 && iworksofar == 0 {
             return Ok(());
         }
-        self.notify_progress(ProgressInfo {
-            total_items: iworktotal as usize,
-            processed_items: iworksofar as usize,
-            total_bytes: 0,
-            processed_bytes: 0,
-            current_item_name: String::new(),
-        });
+        self.notify_progress(Some(iworktotal as usize), Some(iworksofar as usize), None);
         Ok(())
     }
 

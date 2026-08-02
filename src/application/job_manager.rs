@@ -1434,6 +1434,7 @@ fn copy_one_item(
                 total_bytes: file_total_bytes,
                 processed_bytes: 0,
                 current_item_name: item.name.clone(),
+                byte_scope: crate::domain::file_system::ByteProgressScope::Item,
             });
 
             let mut reader = ctx.src_fs.open_read(&src_path)?;
@@ -1459,6 +1460,7 @@ fn copy_one_item(
                     total_bytes: file_total_bytes,
                     processed_bytes: file_processed_bytes,
                     current_item_name: item.name.clone(),
+                    byte_scope: crate::domain::file_system::ByteProgressScope::Item,
                 });
             }
             writer.flush().map_err(AppError::Io)?;
@@ -1471,6 +1473,7 @@ fn copy_one_item(
                 total_bytes: file_total_bytes,
                 processed_bytes: file_processed_bytes,
                 current_item_name: item.name.clone(),
+                byte_scope: crate::domain::file_system::ByteProgressScope::Item,
             });
 
             if is_root {

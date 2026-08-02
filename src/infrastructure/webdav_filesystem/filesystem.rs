@@ -36,8 +36,8 @@
 use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo, TransferDest,
-    TrashedItem, WebOpenableFileSystem, WritableFileSystem,
+    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo,
+    TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
@@ -321,6 +321,7 @@ fn emit_progress(
             total_bytes: 0,
             processed_bytes: 0,
             current_item_name: base_name(&to_server_path(path)),
+            byte_scope: ByteProgressScope::Item,
         });
     }
 }

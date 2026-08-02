@@ -1,4 +1,5 @@
 use crate::domain::error::AppError;
+use crate::domain::file_system::ByteProgressScope;
 use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
 };
@@ -39,6 +40,7 @@ fn compress_file_entry(
         file_size,
         0,
         name.to_string(),
+        ByteProgressScope::Item,
     );
     write_file_to_zip(zip, name, path, options)?;
     *processed += 1;
@@ -49,6 +51,7 @@ fn compress_file_entry(
         file_size,
         file_size,
         name.to_string(),
+        ByteProgressScope::Item,
     );
     Ok(())
 }
@@ -183,6 +186,7 @@ pub fn extract_items(
             file_size,
             file_size,
             name,
+            ByteProgressScope::Item,
         );
     }
     Ok(())

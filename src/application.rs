@@ -14,6 +14,7 @@ pub mod preview;
 pub mod registered_folder_manager;
 pub mod roles_updater;
 pub mod smb_connection_service;
+pub mod transfer_rate;
 pub mod tree_item_model;
 pub mod unique_name;
 pub mod update_check_service;
