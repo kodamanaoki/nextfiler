@@ -45,18 +45,6 @@ async fn respond_with(status: usize, body: &str) -> (ServerGuard, Mock, reqwest:
     (server, mock, response)
 }
 
-/// 確実に接続を拒否されるポート番号（bind して即 drop したもの）。
-fn closed_port() -> u16 {
-    let listener =
-        std::net::TcpListener::bind("127.0.0.1:0").expect("ループバックへの bind は成功するはず");
-    let port = listener
-        .local_addr()
-        .expect("bind 済みなら local_addr は取れる")
-        .port();
-    drop(listener);
-    port
-}
-
 /// 与えたチャンク列を流し切って閉じたチャンネルから [`CloudStreamingReader`] を作る。
 ///
 /// ダウンロードスレッドを起こさずに `read()` の状態機械（`pending` / `pending_offset`）だけを
@@ -399,13 +387,17 @@ fn spawn_streaming_download_surfaces_check_error() {
     assert!(got.is_empty(), "エラー時に本文は配送されない");
 }
 
-/// リクエスト送信そのものの失敗（接続拒否）も `read` のエラーになる。`check` は呼ばれない。
+/// リクエスト送信そのものの失敗（接続不能）も `read` のエラーになる。`check` は呼ばれない。
+///
+/// 宛先はポート 0 ＝ 接続先として常に不正な番号。空きポートを bind して即 drop する手も
+/// あるが、それだと drop から connect までの隙間で他プロセスに奪われうる（偶発的に接続が
+/// 成功してテストが赤くなる）ので、そもそも誰も listen できない番号を使う。
 #[test]
 fn spawn_streaming_download_surfaces_request_error() {
     let called = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&called);
 
-    let request = new_client().get(format!("http://127.0.0.1:{}/file", closed_port()));
+    let request = new_client().get("http://127.0.0.1:0/file");
     let mut reader = spawn_streaming_download(request, move |r| {
         flag.store(true, Ordering::SeqCst);
         async move { Ok(r) }
