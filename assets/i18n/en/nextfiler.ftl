@@ -840,6 +840,9 @@ acc-name-tab-bar = Tabs
 acc-name-breadcrumb = Path
 acc-name-address-bar = Address
 acc-name-preview-pane = Preview
+# Name of the column header band exposed by the UI Automation provider (#1223). The individual
+# headings reuse the column labels (label-col-*); this names the band that groups them.
+acc-name-column-header = Column headers
 # Default action reported for a row (Enter / double click).
 acc-action-open = Open
 # Default actions reported for items on the custom-drawn bars (#1222). Assistive technology reads

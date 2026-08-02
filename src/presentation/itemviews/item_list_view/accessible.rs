@@ -60,10 +60,10 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION,
-    EVENT_OBJECT_SELECTIONWITHIN, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
-    OBJID_CLIENT, STATE_SYSTEM_CHECKED, STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED,
-    STATE_SYSTEM_EXTSELECTABLE, STATE_SYSTEM_FOCUSED, STATE_SYSTEM_MULTISELECTABLE,
-    STATE_SYSTEM_READONLY, STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
+    EVENT_OBJECT_SELECTIONWITHIN, IsWindowVisible, OBJID_CLIENT, STATE_SYSTEM_CHECKED,
+    STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_EXTSELECTABLE,
+    STATE_SYSTEM_FOCUSED, STATE_SYSTEM_MULTISELECTABLE, STATE_SYSTEM_READONLY,
+    STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
 };
 use windows::core::{BSTR, GUID, HRESULT, Interface, PCWSTR, implement};
 
@@ -274,16 +274,26 @@ pub(super) struct Snapshot {
     pub view_focused: bool,
 }
 
-/// 送出すべき WinEvent の種類。
+/// 前回の通知以降に起きた変化。
+///
+/// **何が変わったかの記述であって、送出手段には依らない**。MSAA（WinEvent, [`notify_changes`]）と
+/// UIA（[`uia::notify_changes`](super::uia::notify_changes)）の両方がこれを受け取り、それぞれの
+/// 語彙へ翻訳する。差分は 1 度だけ採って両方へ配る（[`pending_events`]）。
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub(super) struct PendingEvents {
-    /// 並びが変わった＝child id の指す先が変わった（`EVENT_OBJECT_REORDER`）。
+    /// 並びが変わった＝要素と項目の対応が変わった。
     pub reorder: bool,
-    /// 選択集合が変わった（`EVENT_OBJECT_SELECTIONWITHIN`）。
+    /// 選択集合が変わった。
     pub selection: bool,
-    /// フォーカス行が動いた、またはビューがフォーカスを得た（`EVENT_OBJECT_FOCUS`）。
-    /// 値は通知対象の child id。
-    pub focus: Option<i32>,
+    /// フォーカス行が動いた、またはビューがフォーカスを得た。値は通知対象の要素。
+    pub focus: Option<Target>,
+}
+
+impl PendingEvents {
+    /// 送るべきものが 1 つでもあるか。
+    pub(super) fn any(&self) -> bool {
+        self.reorder || self.selection || self.focus.is_some()
+    }
 }
 
 impl Snapshot {
@@ -298,7 +308,7 @@ impl Snapshot {
         let gained_focus = self.view_focused && !prev.view_focused;
         let moved = self.focus != prev.focus;
         let focus = if self.view_focused && (gained_focus || moved) {
-            Some(self.focus.map_or(CHILDID_SELF as i32, child_id_of))
+            Some(self.focus.map_or(Target::Container, Target::Item))
         } else {
             None
         };
@@ -341,21 +351,6 @@ fn item_state_of(hwnd: HWND, state: &ViewState, index: usize) -> Option<u32> {
         expanded: roles.expanded,
         checked: state.selection.is_checked(index),
     }))
-}
-
-/// ビュー自身のアクセシブル名。`SetWindowTextW` で入れた i18n 名（#802 のバー命名と同じ経路）を読む。
-///
-/// このクラスはウィンドウテキストを一切描画しないため、見た目を変えずに名前だけを載せられる。
-fn window_text(hwnd: HWND) -> String {
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        let copied = GetWindowTextW(hwnd, &mut buf);
-        String::from_utf16_lossy(&buf[..copied as usize])
-    }
 }
 
 // ============================================================
@@ -539,7 +534,9 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
     /// コンテナはウィンドウテキスト（i18n のアクセシブル名）、行はファイル名。
     fn get_accName(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
         match target_from(varchild)? {
-            Target::Container => Ok(BSTR::from(window_text(self.hwnd))),
+            Target::Container => Ok(BSTR::from(
+                crate::presentation::accessibility::accessible_name(self.hwnd),
+            )),
             Target::Item(index) => {
                 self.with_state(|state| Ok(BSTR::from(roles_at(state, index)?.name)))
             }
@@ -902,27 +899,31 @@ pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     unsafe { LresultFromObject(&IAccessible::IID, wparam, &accessible) }
 }
 
-/// 前回通知時のスナップショットと比べ、変化していれば WinEvent を送る。
+/// 前回通知時のスナップショットと現在値を比べ、変化を取り出す（スナップショットも更新する）。
 ///
-/// 毎メッセージ後に呼ぶ前提（モジュール冒頭「イベント通知」）。差分方式なので余分に呼んでも
-/// 無害で、呼び忘れは次のメッセージで回収される。
-pub(super) fn notify_changes(hwnd: HWND) {
-    let events = {
-        let Some(state) = (unsafe { state_mut(hwnd) }) else {
-            return;
-        };
-        let current = Snapshot {
-            focus: state.selection.current(),
-            selection_epoch: state.selection.epoch(),
-            structure_epoch: state.selection.structure_epoch(),
-            view_focused: view_has_focus(hwnd),
-        };
-        let events = current.events_since(&state.last_a11y);
-        state.last_a11y = current;
-        events
+/// 毎メッセージ後に 1 度だけ呼ぶ前提（モジュール冒頭「イベント通知」）。差分方式なので余分に
+/// 呼んでも無害で、呼び忘れは次のメッセージで回収される。**2 度呼ぶと 2 度目は空になる**ので、
+/// 結果は MSAA / UIA 双方の送出へ配ること。
+pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return PendingEvents::default();
     };
-    // 借用を手放してから送る。WinEvent フックはインプロセスで同期的に走り得るため、
-    // クライアントがこのビューを読み返しても `ViewState` を二重借用しない。
+    let current = Snapshot {
+        focus: state.selection.current(),
+        selection_epoch: state.selection.epoch(),
+        structure_epoch: state.selection.structure_epoch(),
+        view_focused: view_has_focus(hwnd),
+    };
+    let events = current.events_since(&state.last_a11y);
+    state.last_a11y = current;
+    events
+}
+
+/// 変化を MSAA の WinEvent として送る。
+///
+/// `ViewState` の借用を手放してから呼ぶこと。WinEvent フックはインプロセスで同期的に走り得るため、
+/// クライアントがこのビューを読み返しても `ViewState` を二重借用しないようにする。
+pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
     let client = OBJID_CLIENT.0;
     unsafe {
         if events.reorder {
@@ -936,7 +937,11 @@ pub(super) fn notify_changes(hwnd: HWND) {
                 CHILDID_SELF as i32,
             );
         }
-        if let Some(child) = events.focus {
+        if let Some(target) = events.focus {
+            let child = match target {
+                Target::Container => CHILDID_SELF as i32,
+                Target::Item(index) => child_id_of(index),
+            };
             NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, client, child);
             // フォーカス行は Explorer と同じく選択の起点でもある。フォーカスだけが動いた
             // ケースでも「今どれが対象か」を支援技術が追えるよう選択イベントも添える。
@@ -1206,7 +1211,7 @@ mod tests {
         let prev = snap(Some(3), 7, 100, true);
         let next = snap(Some(4), 7, 100, true);
         let events = next.events_since(&prev);
-        assert_eq!(events.focus, Some(child_id_of(4)));
+        assert_eq!(events.focus, Some(Target::Item(4)));
         assert!(!events.reorder && !events.selection);
     }
 
@@ -1215,7 +1220,7 @@ mod tests {
         // ペイン切替は行が同じままフォーカスだけ移る。行の差分だけを見ていると無音になる。
         let prev = snap(Some(3), 7, 100, false);
         let next = snap(Some(3), 7, 100, true);
-        assert_eq!(next.events_since(&prev).focus, Some(child_id_of(3)));
+        assert_eq!(next.events_since(&prev).focus, Some(Target::Item(3)));
     }
 
     #[test]
@@ -1244,6 +1249,27 @@ mod tests {
     fn focus_falls_back_to_the_container_when_no_row_is_current() {
         let prev = snap(Some(3), 7, 100, false);
         let next = snap(None, 7, 100, true);
-        assert_eq!(next.events_since(&prev).focus, Some(CHILDID_SELF as i32));
+        assert_eq!(next.events_since(&prev).focus, Some(Target::Container));
+    }
+
+    #[test]
+    fn any_is_true_exactly_when_something_must_be_sent() {
+        assert!(!PendingEvents::default().any());
+        for events in [
+            PendingEvents {
+                reorder: true,
+                ..Default::default()
+            },
+            PendingEvents {
+                selection: true,
+                ..Default::default()
+            },
+            PendingEvents {
+                focus: Some(Target::Container),
+                ..Default::default()
+            },
+        ] {
+            assert!(events.any(), "{events:?}");
+        }
     }
 }

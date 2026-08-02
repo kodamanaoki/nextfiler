@@ -836,6 +836,9 @@ acc-name-tab-bar = タブ
 acc-name-breadcrumb = パス
 acc-name-address-bar = アドレス
 acc-name-preview-pane = プレビュー
+# UI Automation プロバイダが公開する列ヘッダー帯の名前（#1223）。個々の見出しは列ラベル
+# （label-col-*）を流用するので、ここで名前を付けるのはそれらを束ねる帯のほう。
+acc-name-column-header = 列ヘッダー
 # 行の既定アクション（Enter / ダブルクリック）として報告する名前。
 acc-action-open = 開く
 # 自前描画バーの項目の既定アクション（#1222）。支援技術が「この項目に何ができるか」を
