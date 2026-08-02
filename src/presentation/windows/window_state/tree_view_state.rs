@@ -42,10 +42,23 @@ pub struct TreeViewState {
     /// 投入済み未完了のロール解決ジョブ (node → JobId)。スクロールで可視範囲外に
     /// なったものは `request_cancel` してから削除し、可視範囲内に戻ったら再投入する。
     pub in_flight_role_jobs: HashMap<NodeHandle, JobId>,
+    /// 子ノードの取り付け（`set_children`）世代 (#1206)。展開完了・再取得で子を差し替えるたびに
+    /// 進む。背景 stat の結果を当てる前に、ドレイン時点の値と一致するかを確かめるために使う。
+    ///
+    /// ノードの在否・展開/ロード済みを引き直すだけでは、stat 中に**同じノードが畳まれて再展開
+    /// された**場合を見逃す。再展開後の子は権威的なので、そこへ古い `Added` を入れると存在しない
+    /// ノードが生え、古い `Removed` は生き残っているノードを消す（一覧側の
+    /// [`sort_generation`](super::tab::Tab::sort_generation) と同じ論点）。
+    pub population_generation: u64,
 }
 
 impl TreeViewState {
     pub fn new(_fs: std::sync::Arc<dyn crate::domain::FileSystem>) -> Self {
         Self::default()
+    }
+
+    /// 子ノードを差し替えたことを記録する (#1206)。`set_children` を呼ぶ経路で必ず呼ぶ。
+    pub fn bump_population_generation(&mut self) {
+        self.population_generation = self.population_generation.wrapping_add(1);
     }
 }

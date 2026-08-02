@@ -441,7 +441,10 @@ impl DirWatcherController {
             return;
         }
 
-        let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
+        let (view_id, sort_generation) = {
+            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+            (tab.view_id, tab.sort_generation)
+        };
         let fs = state.services.file_system.clone();
         let hwnd_raw = window.0 as isize;
         let probe_dir = dir.clone();
@@ -459,6 +462,7 @@ impl DirWatcherController {
                             pane_index,
                             dir: probe_dir,
                             view_id,
+                            sort_generation,
                             events,
                             stats,
                             ticket,
@@ -490,11 +494,18 @@ impl DirWatcherController {
             pane_index,
             dir,
             view_id,
+            sort_generation,
             events,
             stats,
             ticket,
         } = result;
-        if DirWatcherController::statted_batch_is_current(state, pane_index, &dir, view_id) {
+        if DirWatcherController::statted_batch_is_current(
+            state,
+            pane_index,
+            &dir,
+            view_id,
+            sort_generation,
+        ) {
             DirWatcherController::apply_list_events(state, pane_index, &dir, events, &stats);
         }
         // このバッチを当て終えてから印を下ろす。ここまでは次の stat を始めさせない。
@@ -512,6 +523,7 @@ impl DirWatcherController {
         pane_index: usize,
         dir: &std::path::Path,
         view_id: crate::application::roles_updater::ViewId,
+        sort_generation: u64,
     ) -> bool {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
@@ -525,6 +537,12 @@ impl DirWatcherController {
         // 別のタブがアクティブになっていれば当てない（`view_id` はタブ生成時に発行され、
         // 再列挙では変わらない＝ここが捕まえるのはタブ切替）。
         if tab.view_id != view_id {
+            return false;
+        }
+        // stat 中に再列挙が挟まっていれば当てない（PR#1213 レビュー指摘）。場所とタブだけでは
+        // `A → B → A` の往復や同一フォルダーの refresh を見逃し、権威的な一覧へ古い `FileItem`
+        // を Insert して**存在しない行を復活させる**。世代は新規列挙で必ず進む。
+        if tab.sort_generation != sort_generation {
             return false;
         }
         // stat 中に移動していれば、今いる場所と無関係な差分を当てない。
@@ -851,6 +869,7 @@ mod tests {
             pane_index: 0,
             dir: PathBuf::from(dir),
             view_id,
+            sort_generation: state.ui.pane_manager.panes[0].active_tab().sort_generation,
             events: vec![FsEvent::Added("a.txt".into())],
             stats: Default::default(),
             ticket: fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0))
@@ -950,6 +969,37 @@ mod tests {
             !stat_in_flight(&state),
             "捨てる場合も印は下ろす（下ろし損ねるとこのペインは二度と差分適用されない）"
         );
+    }
+
+    /// 背景 stat の結果は、**stat 中に再列挙が挟まっていれば捨てる**（PR#1213 レビュー指摘）。
+    ///
+    /// 同じタブで `A → B → A` と往復したり同一フォルダーを refresh したりすると、場所も
+    /// `view_id` も監視先も元に戻るので、それらの照合だけでは間に挟まった列挙を見逃す。列挙後の
+    /// 一覧は権威的（stat 後に消えたファイルも織り込み済み）なので、そこへ古い `FileItem` を
+    /// Insert すると存在しない行が復活する。
+    #[test]
+    fn statted_batch_is_dropped_when_listing_intervened() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        attach_watcher(&mut state, Vec::new());
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let result = statted_result(&state, "C:\\", view_id);
+
+        // stat 中に再列挙が完了した（`apply_items_to_pane` / ストリーミングが進める世代）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .bump_sort_generation();
+        DirWatcherController::handle_fs_events_statted(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            result,
+        );
+
+        assert!(
+            !in_flight_listing(&state),
+            "間に列挙が挟まっていれば結果ごと捨てるべき（フォールバックも起こさない）"
+        );
+        assert!(!stat_in_flight(&state), "捨てる場合も印は下ろす");
     }
 
     /// 新規作成物（#884）のその場編集は、**背景 stat の結果待ちの間は始めない** (#1206)。

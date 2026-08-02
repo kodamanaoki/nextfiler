@@ -646,6 +646,8 @@ impl TreeController {
         } else {
             return;
         };
+        // 子が入れ替わった。進行中の背景 stat（#1206）の結果は陳腐化する。
+        state.ui.tree_view_state.bump_population_generation();
         for (node, vpath) in handles.into_iter().zip(child_vpaths) {
             state.ui.tree_view_state.item_map.insert(node, vpath);
         }
@@ -942,6 +944,8 @@ impl TreeController {
             }
             tv.expand_node(h_item);
         }
+        // 子が入れ替わった。進行中の背景 stat（#1206）の結果は陳腐化する。
+        state.ui.tree_view_state.bump_population_generation();
         // 子の差し替えで変わった可視ビューポートのアイコンを非同期解決する。
         // (古い子孫の bookkeeping は set_children 前の `clear_tree_subtree_state` で除去済み。)
         Self::submit_role_resolves_for_visible_tree_nodes(state);
@@ -1107,6 +1111,7 @@ impl TreeController {
 
         let fs = state.services.file_system.clone();
         let hwnd_raw = hwnd.0 as isize;
+        let population_generation = state.ui.tree_view_state.population_generation;
         let spawned = std::thread::Builder::new()
             .name("nf-tree-fs-event-stat".to_string())
             .spawn(move || {
@@ -1118,6 +1123,7 @@ impl TreeController {
                         HWND(hwnd_raw as *mut _),
                         AppMessage::TreeFsEventsStatted(fs_event_stat::TreeStatResult {
                             batches,
+                            population_generation,
                             stats,
                             ticket,
                         }),
@@ -1143,10 +1149,16 @@ impl TreeController {
     ) {
         let crate::presentation::windows::window_state::fs_event_stat::TreeStatResult {
             batches,
+            population_generation,
             stats,
             ticket,
         } = result;
-        Self::apply_tree_batches(state, hwnd, batches, &stats);
+        // stat 中に子ノードが差し替わっていれば、そちらが権威的なのでバッチごと捨てる
+        // （PR#1213 レビュー指摘の一覧側と同じ論点）。捨てた分の外部変更は次の通知か
+        // 再展開で拾い直す。取りこぼしよりノードの捏造/消失のほうが害が大きい。
+        if state.ui.tree_view_state.population_generation == population_generation {
+            Self::apply_tree_batches(state, hwnd, batches, &stats);
+        }
         // このバッチを当て終えてから印を下ろす。ここまでは次の stat を始めさせない。
         drop(ticket);
         // stat 中は見送っていた分をここでドレインする（新たな stat が要ればまた背景へ出る）。
@@ -1449,6 +1461,8 @@ impl TreeController {
             // 既に展開済みのため no-op。
             tv.expand_node(h_item);
         }
+        // 子が入れ替わった。進行中の背景 stat（#1206）の結果は陳腐化する。
+        state.ui.tree_view_state.bump_population_generation();
     }
 
     /// SharePoint 親ノードの子要素を同期的に挿入する。
@@ -2426,6 +2440,52 @@ mod tests {
         TreeController::handle_tree_fs_change(&mut state, HWND(std::ptr::null_mut()));
 
         assert_eq!(child_names(&state, parent), vec!["b"]);
+    }
+
+    /// 背景 stat の結果は、**stat 中に子ノードが差し替わっていれば捨てる**（PR#1213 レビュー指摘）。
+    ///
+    /// 畳んで再展開すると同じノード・同じパスのまま子だけが権威的な内容へ入れ替わる。そこへ古い
+    /// `Added` を当てると、実体の無いノードが生える。
+    #[test]
+    fn tree_statted_batch_is_dropped_when_children_repopulated() {
+        use crate::presentation::windows::window_state::fs_event_stat;
+
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+        let dir = PathBuf::from("C:\\p");
+        let events = vec![FsEvent::Added("b".into())];
+        let stats = fs_event_stat::collect(
+            &state.services.file_system.clone(),
+            &dir,
+            &fs_event_stat::tree_stat_targets(&events),
+        );
+        let stale = state.ui.tree_view_state.population_generation;
+
+        // stat 中に子が差し替わった（再展開・再取得）。
+        state.ui.tree_view_state.bump_population_generation();
+        let ticket =
+            fs_event_stat::begin_stat(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree)
+                .expect("stat が進行中でない状態なら取れる");
+        TreeController::handle_tree_fs_events_statted(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            fs_event_stat::TreeStatResult {
+                batches: vec![(dir, events)],
+                population_generation: stale,
+                stats,
+                ticket,
+            },
+        );
+
+        assert_eq!(
+            child_names(&state, parent),
+            vec!["a"],
+            "差し替え後の子が権威的。古いバッチでノードを生やしてはいけない"
+        );
+        assert!(
+            !fs_event_stat::is_in_flight(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree),
+            "捨てる場合も印は下ろす"
+        );
     }
 
     // ---- apply_tree_fs_events_for_dir: Added -------------------------------

@@ -119,6 +119,14 @@ pub struct ListStatResult {
     pub pane_index: usize,
     pub dir: PathBuf,
     pub view_id: crate::application::roles_updater::ViewId,
+    /// ドレイン時点のモデル世代（`Tab::sort_generation`）。
+    ///
+    /// **場所とタブの照合だけでは足りない。** 同じタブで `A → B → A` と往復したり、同じ
+    /// フォルダーを refresh したりすると、`dir` も `view_id` も監視先も元に戻るので、
+    /// stat 中に挟まった再列挙を見逃す。再列挙後の一覧は権威的（`a` の削除も織り込み済み）
+    /// なので、そこへ古い `FileItem` を Insert すると存在しない行が復活する。世代は新規列挙で
+    /// 必ず進むので、これを照合すれば「間に列挙が挟まったか」をそのまま検出できる。
+    pub sort_generation: u64,
     pub events: Vec<FsEvent>,
     pub stats: FsEventStats,
     /// 「このペインの stat が進行中」の印そのもの。**受信側が差分適用を終えてから落とす**
@@ -129,6 +137,13 @@ pub struct ListStatResult {
 /// ツリーの背景 stat（#1206）1 バッチ分の結果。`AppMessage::TreeFsEventsStatted` のペイロード。
 pub struct TreeStatResult {
     pub batches: Vec<(PathBuf, Vec<FsEvent>)>,
+    /// ドレイン時点の子ノード取り付け世代（`TreeViewState::population_generation`）。
+    ///
+    /// 一覧の [`ListStatResult::sort_generation`] と同じ理由。ノードの在否・展開/ロード済みを
+    /// 引き直すだけでは、stat 中に**同じノードが畳まれて再展開された**場合を見逃す。再展開後の
+    /// 子は権威的なので、そこへ古い `Added` を入れると存在しないノードが生え、古い `Removed` は
+    /// 生き残っているノードを消す。
+    pub population_generation: u64,
     pub stats: FsEventStats,
     /// [`ListStatResult::ticket`] と同じ扱い。
     pub ticket: StatTicket,
