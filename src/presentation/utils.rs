@@ -205,18 +205,19 @@ pub enum DurationParts {
 /// 残り時間を表示用の粒度へ丸める（#904）。
 ///
 /// **秒は 5 秒刻みに切り上げる**。移動平均の推定にそれ以上の精度は無く、1 秒ずつ
-/// 減る表示は目で追いづらい。0 秒は出さない（下限 5 秒）。切り上げた端数が 60 秒に
-/// なったら分へ繰り上げる（「3 分 60 秒」を出さない）。
+/// 減る表示は目で追いづらい。0 秒は出さない（下限 5 秒）。
+///
+/// **丸めてから単位を決める**のが要点。先に単位を決めると、丸めが次の単位ちょうどへ
+/// 届いたときに「約 60 秒」「3 分 60 秒」「約 60 分」が出てしまう。
 pub fn duration_parts(remaining: std::time::Duration) -> DurationParts {
-    let total = remaining.as_secs_f64().ceil() as u64;
+    let total = (remaining.as_secs_f64().ceil() as u64).div_ceil(5).max(1) * 5;
     if total < 60 {
-        return DurationParts::Seconds(total.div_ceil(5).max(1) * 5);
+        return DurationParts::Seconds(total);
     }
     if total < 3600 {
         let minutes = total / 60;
-        return match (total % 60).div_ceil(5) * 5 {
+        return match total % 60 {
             0 => DurationParts::Minutes(minutes),
-            60 => DurationParts::Minutes(minutes + 1),
             secs => DurationParts::MinutesSeconds(minutes, secs),
         };
     }
@@ -561,9 +562,10 @@ mod tests {
             duration_parts(Duration::from_secs(6)),
             DurationParts::Seconds(10)
         );
+        // 59 秒は 60 へ切り上がるが「約 60 秒」ではなく分表記へ寄せる。
         assert_eq!(
             duration_parts(Duration::from_secs(59)),
-            DurationParts::Seconds(60)
+            DurationParts::Minutes(1)
         );
     }
 
@@ -588,10 +590,10 @@ mod tests {
     #[test]
     fn duration_parts_switches_to_hours_at_one_hour() {
         use std::time::Duration;
-        // 3599 秒は端数 59 秒が 60 へ切り上がり「60 分」になる（時間表記へ移るのは 3600 秒から）。
+        // 3599 秒は 3600 へ切り上がるので「約 60 分」ではなく時間表記になる。
         assert_eq!(
             duration_parts(Duration::from_secs(3599)),
-            DurationParts::Minutes(60)
+            DurationParts::HoursMinutes(1, 0)
         );
         assert_eq!(
             duration_parts(Duration::from_secs(3600)),

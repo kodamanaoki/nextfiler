@@ -241,7 +241,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | `progress-remaining-jobs` | （残り {$count} 件） | ({$count} queued) |
 | `progress-speed` | {$size}/秒 | {$size}/s |
 | `progress-eta` | 残り {$time} | {$time} left |
-| `progress-rate-line` | {$speed}　{$eta} | {$speed}　{$eta} |
+| `progress-rate-line` | {$speed}　{$eta}（区切りは U+3000） | {$speed}  {$eta}（区切りは半角空白 2 つ） |
 | `duration-hours-minutes` | 約 {$hours} 時間 {$minutes} 分 | about {$hours} hr {$minutes} min |
 | `duration-minutes` | 約 {$minutes} 分 | about {$minutes} min |
 | `duration-minutes-seconds` | 約 {$minutes} 分 {$seconds} 秒 | about {$minutes} min {$seconds} sec |
