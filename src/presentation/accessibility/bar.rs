@@ -34,7 +34,9 @@
 //! `GWLP_USERDATA` を読む前に必ずクラスを確かめる）。
 
 use std::hash::{Hash, Hasher};
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, WPARAM};
+use windows::Win32::Foundation::{
+    E_FAIL, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, PtInRect, ScreenToClient};
 use windows::Win32::System::Com::{
     DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO, IDispatch, IDispatch_Impl, ITypeInfo,
@@ -202,16 +204,17 @@ pub(crate) fn container_state(extra: u32, bar_focused: bool, visible: bool) -> u
     state
 }
 
-/// [`notify`] が前回送出時の値として覚えるスナップショット。
+/// [`events_for`] が前回送出時の値として覚えるスナップショット。
 ///
 /// これ自体は「何を変化とみなすか」の定義で、比較は [`BarSignature::events_since`] が担う。
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct BarSignature {
-    /// 項目の**並び**の版数。[`structure_hash`] が名前列から作る。
+    /// 項目の**並び**の版数。[`digest`] が「child id の指す先」を決める値の列から作る
+    /// （名前、またはコマンドバーのようにコマンド id）。
     ///
     /// **件数ではなく並び**を見る。件数が同じでも並べ替え・別フォルダーへの移動・コマンドの
     /// 入れ替えで child id の指す先は変わり、件数比較だとそれを取りこぼす（#802 のレビュー
-    /// 指摘と同じ）。バーの項目は高々 20 個なので、名前列のハッシュで十分に安い。
+    /// 指摘と同じ）。バーの項目は高々 20 個なので、列のハッシュで十分に安い。
     pub structure: u64,
     /// 読み上げに影響する**状態**の版数。[`digest`] が可否の並びから作る。
     ///
@@ -1053,7 +1056,10 @@ mod tests {
             resolve_select(SELFLAG_TAKESELECTION),
             Some(SelectRequest::Take)
         );
-        assert_eq!(resolve_select(SELFLAG_TAKEFOCUS), Some(SelectRequest::Focus));
+        assert_eq!(
+            resolve_select(SELFLAG_TAKEFOCUS),
+            Some(SelectRequest::Focus)
+        );
         // 選択とフォーカスを同時に要求されたら選択が優先（フォーカスは実行に伴って動く）。
         assert_eq!(
             resolve_select(SELFLAG_TAKESELECTION | SELFLAG_TAKEFOCUS),
