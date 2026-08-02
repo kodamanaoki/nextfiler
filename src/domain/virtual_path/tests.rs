@@ -3725,6 +3725,100 @@ fn resolving_archives_does_not_promote_directories_inside_an_archive() {
     );
 }
 
+// ─── from_physical_entering_archives（アドレスバーのネイティブ表記、#1212） ──────────
+// アドレスバーの編集初期値は address_bar_path() のネイティブ表記なので、Enter 側は
+// 「その場所へ行く」規則で再解釈する。argv / IPC 向け（末尾は 1 項目として扱う）との違いは
+// 末尾コンポーネントの扱いだけ。
+
+/// 末尾がアーカイブファイル自身（アーカイブのルートを表示中の初期値）なら中身ルートへ入る。
+/// `from_physical_resolving_archives` はここを `Physical` のまま返す（親を開いて選択する
+/// argv の扱い）ので、アドレスバー経路でそちらを使うと同じエラーが残る。
+#[test]
+fn entering_archives_enters_trailing_archive_root() {
+    let resolved = VirtualPath::from_physical_entering_archives(
+        PathBuf::from(r"C:\work\src.zip"),
+        archive_files(&[r"C:\work\src.zip"], &[]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip"))),
+            internal_path: PathBuf::new(),
+        }
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::from_string("archive:///C:/work/src.zip!/"),
+        "`archive://` ルート URL を解析した形と一致すべき（経路によって別物になってはいけない）"
+    );
+}
+
+/// 内部パスが続く形（`C:\work\src.zip\docs`）は `from_physical_resolving_archives` と同じ規則。
+#[test]
+fn entering_archives_builds_archive_for_internal_path() {
+    let resolved = VirtualPath::from_physical_entering_archives(
+        PathBuf::from(r"C:\work\src.zip\docs"),
+        archive_files(&[r"C:\work\src.zip"], &[]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip"))),
+            internal_path: PathBuf::from("docs"),
+        }
+    );
+}
+
+/// 末尾がネストアーカイブ（アーカイブ内アーカイブのルートを表示中の初期値）でも、実体が
+/// アーカイブファイルなら 1 段深い中身ルートへ入る。
+#[test]
+fn entering_archives_enters_trailing_nested_archive() {
+    let resolved = VirtualPath::from_physical_entering_archives(
+        PathBuf::from(r"C:\work\outer.zip\dir\inner.zip"),
+        archive_files(&[r"C:\work\outer.zip"], &[r"dir\inner.zip"]),
+    );
+    assert_eq!(
+        resolved,
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\outer.zip"))),
+                internal_path: PathBuf::from(r"dir\inner.zip"),
+            }),
+            internal_path: PathBuf::new(),
+        }
+    );
+}
+
+/// **`foo.zip` という名前のディレクトリは昇格しない**（#1199 レビュー指摘 P2 と同じ罠）。
+/// 実体がアーカイブファイルでなければ `Physical` のままローカル FS がディレクトリとして開く。
+#[test]
+fn entering_archives_ignores_directories_named_like_archives() {
+    let path = PathBuf::from(r"C:\work\src.zip");
+    assert_eq!(
+        VirtualPath::from_physical_entering_archives(path.clone(), |_| false),
+        VirtualPath::Physical(path),
+        "実在するアーカイブファイルでなければ Physical のまま通すべき"
+    );
+}
+
+/// アーカイブ成分を含まない通常のパス・疑似ルート文字列は素通し。
+#[test]
+fn entering_archives_keeps_plain_paths_physical() {
+    for p in [
+        r"C:\work\docs\Report.txt",
+        r"C:\",
+        r"\\server\share\f.txt",
+        "drives://",
+    ] {
+        let path = PathBuf::from(p);
+        assert_eq!(
+            VirtualPath::from_physical_entering_archives(path.clone(), |_| true),
+            VirtualPath::Physical(path),
+            "{p} は Physical のままであるべき"
+        );
+    }
+}
+
 /// URL ボディの末尾スラッシュ除去が `archive://` の階層境界 `!/` を壊さない（#1203）。
 /// アーカイブルートの正規形は末尾が `!/` で、この `/` は冗長な区切りではなく境界の一部。
 #[test]

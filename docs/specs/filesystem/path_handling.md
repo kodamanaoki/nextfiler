@@ -204,6 +204,7 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 | `VirtualPath::from_physical(path)` | `PathBuf` から生成 |
 | `VirtualPath::from_archive(archive, internal)` | 圧縮ファイル内パスを生成 |
 | `VirtualPath::from_physical_resolving_archives(path, is_archive_file)` | 物理パスに含まれるアーカイブ成分を解決して生成（§3.3） |
+| `VirtualPath::from_physical_entering_archives(path, is_archive_file)` | 同上＋末尾のアーカイブファイルはその中身ルートへ入る（§3.3） |
 | `VirtualPath::from_shell(parsing_name)` | シェルパスを生成 |
 
 ### 3.3 物理パスからのアーカイブ成分の解決 — `from_physical_resolving_archives()` (Issue #1199)
@@ -219,6 +220,7 @@ C:\work\src.zip                       →  Physical(C:\work\src.zip)（分割し
 一覧から Enter で入る経路は `VirtualPath::enter_archive()` を通るので `Archive` になるが、**外から来たパスはこの関数を通さないと `Physical` のまま `LocalFileSystem` へ落ちる**（アーカイブファイルをディレクトリとして列挙し `ERROR_DIRECTORY_INVALID` で失敗する）。現在の入口は argv / シングルインスタンス IPC（`single_instance` の `virtual_path_from_arg()`）。ネスト（§2.2、#526 / #1094）も同じ規則で多段に組み立て、`archive://` の解析結果と一致する形になる。
 
 - **末尾コンポーネントがアーカイブの場合は分割しない。** 「アーカイブファイルという 1 項目」を指しているので、`ShowItems` が親フォルダーを開いてそれを選択する従来の扱いが正しい。
+  - 末尾も「場所」として扱う入口には変種 **`from_physical_entering_archives()`**（#1212）を使う。アドレスバーの編集初期値は `address_bar_path()` のネイティブ表記で、アーカイブのルートを表示中は**アーカイブファイル自身のパス**（`C:\work\src.zip`）になる。Enter 側（`KeyboardHandler::handle_return_key`）はこちらを通し、その中身ルート `Archive { Physical(...), "" }` へ入る（`archive://` ルート URL の解析結果と同形）。判定規則は共通で、末尾の扱いだけが違う。
 - `is_archive_file` は「その候補が**実体としてアーカイブファイル**か」の判定を呼び出し側から注入する（本番は `FileSystemRouter::is_archive_file`。物理は `local_fs`、アーカイブ内は親アーカイブのエントリ種別を引く）。**拡張子だけで判定してはいけない。**
   - 物理側: `foo.zip` という名前の**ディレクトリ**は作れる。
   - アーカイブ内側: ZIP の中に `assets.zip/` という**ディレクトリ**があり得る。
