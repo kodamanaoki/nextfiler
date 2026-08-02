@@ -1,18 +1,16 @@
 use super::*;
-use crate::application::auth_service::AuthService;
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
-use crate::domain::error::AppError;
+use crate::domain::auth::ServiceType;
 use crate::domain::file_system::{
     FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
 };
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
+use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};
 use provider::{BoxProvider, extract_file_id};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 // ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
@@ -33,56 +31,10 @@ macro_rules! http {
     };
 }
 
-struct DummyProvider;
-impl AuthTokenProvider for DummyProvider {
-    fn login(
-        &self,
-        _config: &AuthConfig,
-        _parent_window: Option<isize>,
-    ) -> Result<AuthToken, AppError> {
-        Ok(AuthToken {
-            access_token: "dummy_token".to_string(),
-            refresh_token: None,
-            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
-        Err(AppError::AuthenticationError("Not supported".to_string()))
-    }
-}
-
-struct DummyStorage;
-impl TokenStorage for DummyStorage {
-    fn save(&self, _token: &AuthToken) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn load(&self) -> Result<Option<AuthToken>, AppError> {
-        Ok(None)
-    }
-    fn clear(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-}
-
 /// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / ページング）用に、
 /// モックサーバー URL を注入した [`BoxFileSystem`] を作る。
 fn create_test_fs(url: &str) -> BoxFileSystem {
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(DummyProvider),
-        Arc::new(DummyStorage),
-        AuthConfig {
-            client_id: "dummy".to_string(),
-            // BYO 方式では Box のログインに client_secret が必須（is_ready() の前提）
-            client_secret: Some("dummy_secret".to_string()),
-            tenant_id: String::new(),
-            scopes: vec![],
-            service_type: ServiceType::Box,
-        },
-    ));
-    auth_service.start_login(None).unwrap();
+    let auth_service = auth_service_with_token("dummy_token", ServiceType::Box);
     BoxFileSystem::new(auth_service).with_base_url(url)
 }
 

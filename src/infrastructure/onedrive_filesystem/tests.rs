@@ -1,8 +1,10 @@
 use super::*;
-use crate::application::auth_service::AuthService;
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
+use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
 use crate::domain::file_system::WebOpenableFileSystem;
 use crate::infrastructure::graph_api_utils;
+use crate::tests::mocks::cloud_auth_mock::{
+    auth_service_refreshing, auth_service_with_provider, auth_service_with_token,
+};
 use mockito::Server;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -130,53 +132,8 @@ fn test_parse_business_portal_url_my() {
 
 // ─── テスト用スタブ ───────────────────────────────────────────────────────
 
-struct DummyProvider;
-impl AuthTokenProvider for DummyProvider {
-    fn login(
-        &self,
-        _config: &AuthConfig,
-        _parent_window: Option<isize>,
-    ) -> Result<AuthToken, AppError> {
-        Ok(AuthToken {
-            access_token: "dummy_token".to_string(),
-            refresh_token: None,
-            expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
-        Err(AppError::AuthenticationError("Not supported".to_string()))
-    }
-}
-
-struct DummyStorage;
-impl TokenStorage for DummyStorage {
-    fn save(&self, _token: &AuthToken) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn load(&self) -> Result<Option<AuthToken>, AppError> {
-        Ok(None)
-    }
-    fn clear(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-}
-
 fn create_test_fs(url: &str, drive_type: OneDriveType) -> OneDriveFileSystem {
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(DummyProvider),
-        Arc::new(DummyStorage),
-        AuthConfig {
-            client_id: "dummy".to_string(),
-            client_secret: None,
-            tenant_id: "dummy".to_string(),
-            scopes: vec![],
-            service_type: ServiceType::OneDrivePersonal,
-        },
-    ));
-    auth_service.start_login(None).unwrap();
+    let auth_service = auth_service_with_token("dummy_token", ServiceType::OneDrivePersonal);
     OneDriveFileSystem::new(auth_service, drive_type).with_base_url(url)
 }
 
@@ -286,48 +243,15 @@ async fn test_list_directory_business_subfolder() {
 
 // ─── トークン自動リフレッシュテスト ─────────────────────────────────────
 
-struct RefreshableProvider;
-impl AuthTokenProvider for RefreshableProvider {
-    fn login(
-        &self,
-        _config: &AuthConfig,
-        _parent_window: Option<isize>,
-    ) -> Result<AuthToken, AppError> {
-        Ok(AuthToken {
-            access_token: "initial_token".to_string(),
-            refresh_token: Some("refresh_token_value".to_string()),
-            // needs_refresh() = true になるよう有効期限を5分後に設定
-            expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
-        Ok(AuthToken {
-            access_token: "refreshed_token".to_string(),
-            refresh_token: Some("new_refresh_token".to_string()),
-            expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-}
-
+/// 初期トークンの有効期限を 5 分後にして `needs_refresh()` を true にする。これで
+/// 最初の HTTP 送信の前に自動リフレッシュが走り、`refreshed_token` で要求が出る。
 fn create_test_fs_refreshable(url: &str) -> OneDriveFileSystem {
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(RefreshableProvider),
-        Arc::new(DummyStorage),
-        AuthConfig {
-            client_id: "dummy".to_string(),
-            client_secret: None,
-            tenant_id: "dummy".to_string(),
-            scopes: vec![],
-            service_type: ServiceType::OneDrivePersonal,
-        },
-    ));
-    auth_service.start_login(None).unwrap();
+    let auth_service = auth_service_refreshing(
+        "initial_token",
+        Duration::from_secs(300),
+        "refreshed_token",
+        ServiceType::OneDrivePersonal,
+    );
     OneDriveFileSystem::new(auth_service, OneDriveType::Personal).with_base_url(url)
 }
 
@@ -381,18 +305,10 @@ impl AuthTokenProvider for NoRefreshTokenProvider {
 // AuthenticationError が返ること
 #[tokio::test]
 async fn test_list_directory_no_refresh_token_returns_auth_error() {
-    let auth_service = Arc::new(AuthService::new(
+    let auth_service = auth_service_with_provider(
         Arc::new(NoRefreshTokenProvider),
-        Arc::new(DummyStorage),
-        AuthConfig {
-            client_id: "dummy".to_string(),
-            client_secret: None,
-            tenant_id: "dummy".to_string(),
-            scopes: vec![],
-            service_type: ServiceType::OneDrivePersonal,
-        },
-    ));
-    auth_service.start_login(None).unwrap();
+        ServiceType::OneDrivePersonal,
+    );
     let fs = OneDriveFileSystem::new(auth_service, OneDriveType::Personal)
         .with_base_url("http://localhost:1");
 

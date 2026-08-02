@@ -8,70 +8,23 @@
 
 use super::models::{DropboxEntry, ListFolderResponse, path_display_to_url, url_to_api_path};
 use super::{DropboxFileSystem, DropboxProvider, header_safe_json};
-use crate::application::auth_service::AuthService;
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
+use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
 };
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate, OverwriteChoice};
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
+use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 // ─── テスト用スキャフォールド ─────────────────────────────────────────────────
 
-struct DummyProvider;
-impl AuthTokenProvider for DummyProvider {
-    fn login(
-        &self,
-        _config: &AuthConfig,
-        _parent_window: Option<isize>,
-    ) -> Result<AuthToken, AppError> {
-        Ok(AuthToken {
-            access_token: "dummy_token".to_string(),
-            refresh_token: None,
-            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
-            user_email: None,
-            organization_name: None,
-            user_display_name: None,
-        })
-    }
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
-        Err(AppError::AuthenticationError("Not supported".to_string()))
-    }
-}
-
-struct DummyStorage;
-impl TokenStorage for DummyStorage {
-    fn save(&self, _token: &AuthToken) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn load(&self) -> Result<Option<AuthToken>, AppError> {
-        Ok(None)
-    }
-    fn clear(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-}
-
 /// api / content 両方を `url`（モックサーバー）へ向けた Dropbox FS を作る。
 fn create_test_fs(url: &str) -> DropboxFileSystem {
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(DummyProvider),
-        Arc::new(DummyStorage),
-        AuthConfig {
-            client_id: "dummy".to_string(),
-            // Dropbox はパブリッククライアント＋PKCE のため client_secret を持たない（#613）。
-            client_secret: None,
-            tenant_id: String::new(),
-            scopes: vec![],
-            service_type: ServiceType::Dropbox,
-        },
-    ));
-    auth_service.start_login(None).unwrap();
+    let auth_service = auth_service_with_token("dummy_token", ServiceType::Dropbox);
     let mut fs = DropboxFileSystem::new(auth_service).with_base_url(url);
     // content API（アップロード/ダウンロード）も同じモックサーバーへ向ける。
     fs.provider_mut().content_base_url = url.to_string();
