@@ -36,6 +36,17 @@ pub struct SelectionManager {
     /// 集計し直す。一覧の差し替え・差分適用・フィルタ・並べ替えもすべて `set_count` /
     /// `remap`（＝選択集合への書き込み）を通るため、モデル内容が変わったケースもここで捉えられる。
     epoch: u64,
+    /// **並び自体**が変わるたびに進むカウンタ（#802）。[`Self::set_count`] と [`Self::remap`] だけが
+    /// 進める。
+    ///
+    /// [`epoch`](Self::epoch) は選択集合の版数なので、選択が同じまま並びだけ変わった場合
+    /// （別フォルダーへ移動して件数が偶然一致した／並べ替えた／フィルタした）を区別できない。
+    /// 支援技術は「N 番目の項目」という整数 ID で行を指すため、並びが変われば同じ ID が別の項目を
+    /// 指すようになる。それを伝えるイベントを送るかどうかの判定材料。
+    ///
+    /// 件数の比較では足りず、この 2 メソッドを通す規約にしているのは、**並びを変える側に「通知を
+    /// 覚える」責務を持たせない**ため。経路が増えても、選択を追従させるためにどのみちここを通る。
+    structure_epoch: u64,
 }
 
 impl SelectionManager {
@@ -63,11 +74,25 @@ impl SelectionManager {
         self.epoch
     }
 
+    /// 並び（表示順に並んだ項目の集合）の版数（#802）。値が同じなら並びは変わっていない。
+    pub fn structure_epoch(&self) -> u64 {
+        self.structure_epoch
+    }
+
+    /// 並びが変わったことを記録する。[`Self::set_count`] / [`Self::remap`] から呼ぶ。
+    ///
+    /// `epoch` と同じく、実際に並びが変わったかは見ずに常に進める（保守的側に倒す）。取りこぼすと
+    /// 支援技術が古い項目構造を保持したままになるが、余分に進めても通知が 1 回増えるだけ。
+    fn bump_structure(&mut self) {
+        self.structure_epoch = self.structure_epoch.wrapping_add(1);
+    }
+
     /// アイテム総数を設定する。範囲外になった状態は破棄する。
     ///
     /// 一覧の差し替え時に呼ぶ。フォーカス・アンカー・各集合のうち新しい件数を
     /// 超えるものを取り除く。
     pub fn set_count(&mut self, count: usize) {
+        self.bump_structure();
         self.count = count;
         self.current = self.current.filter(|&i| i < count);
         self.anchor = self.anchor.filter(|&i| i < count);
@@ -87,6 +112,7 @@ impl SelectionManager {
         current: Option<usize>,
         anchor: Option<usize>,
     ) {
+        self.bump_structure();
         self.count = count;
         *self.sel_mut() = selected.into_iter().filter(|&i| i < count).collect();
         self.checked = checked.into_iter().filter(|&i| i < count).collect();
@@ -187,6 +213,36 @@ impl SelectionManager {
         };
         for i in lo..=hi {
             self.sel_mut().insert(i);
+        }
+        self.anchor = Some(anchor);
+        self.current = Some(index);
+    }
+
+    /// アンカーから `index` までの範囲を、**既存の選択を保ったまま**選択へ加える（`remove` が偽）
+    /// / 選択から外す（真）。フォーカスは `index` に移し、アンカーは保持する。
+    ///
+    /// [`select_range_to`](Self::select_range_to) が範囲で置き換える（Shift クリック相当）のに対し、
+    /// こちらは Ctrl+Shift クリック相当。支援技術が `SELFLAG_EXTENDSELECTION` を
+    /// `SELFLAG_ADDSELECTION` / `SELFLAG_REMOVESELECTION` と組み合わせて要求する
+    /// 「範囲を選択に加える／から外す」（#802）に対応する。置き換えで代用すると、
+    /// **利用者が積み上げた選択を黙って消す**ことになる。
+    pub fn extend_range_to(&mut self, index: usize, remove: bool) {
+        if !self.in_range(index) {
+            return;
+        }
+        let anchor = self.anchor.unwrap_or(index);
+        let (lo, hi) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        let set = self.sel_mut();
+        for i in lo..=hi {
+            if remove {
+                set.remove(&i);
+            } else {
+                set.insert(i);
+            }
         }
         self.anchor = Some(anchor);
         self.current = Some(index);
@@ -502,5 +558,65 @@ mod tests {
             before,
             "the check set is independent of the highlight selection"
         );
+    }
+    #[test]
+    fn extend_range_to_keeps_the_existing_selection() {
+        let mut m = manager(10);
+        // Ctrl クリックで飛び地を作ってから、アンカーからの範囲を「加える」。
+        m.select_single(8);
+        m.toggle_select(1);
+        assert_eq!(m.selected_indices(), vec![1, 8]);
+
+        m.extend_range_to(3, false);
+        // アンカー(1)〜3 が加わり、飛び地の 8 は残る。置き換え(select_range_to)なら消えていた。
+        assert_eq!(m.selected_indices(), vec![1, 2, 3, 8]);
+        assert_eq!(m.current(), Some(3));
+        assert_eq!(m.anchor(), Some(1), "アンカーは保持する");
+    }
+
+    #[test]
+    fn extend_range_to_can_remove_a_range() {
+        let mut m = manager(10);
+        m.select_single(0);
+        m.select_range_to(6);
+        assert_eq!(m.selected_indices(), vec![0, 1, 2, 3, 4, 5, 6]);
+
+        // アンカーは 0 のままなので、0〜2 が外れる。
+        m.extend_range_to(2, true);
+        assert_eq!(m.selected_indices(), vec![3, 4, 5, 6]);
+        assert_eq!(m.current(), Some(2));
+    }
+
+    #[test]
+    fn extend_range_to_works_downward_and_ignores_out_of_range() {
+        let mut m = manager(10);
+        m.select_single(5);
+        m.extend_range_to(2, false);
+        assert_eq!(m.selected_indices(), vec![2, 3, 4, 5]);
+
+        let before = m.selected_indices();
+        m.extend_range_to(99, false);
+        assert_eq!(m.selected_indices(), before, "範囲外は何もしない");
+    }
+
+    #[test]
+    fn structure_epoch_advances_only_when_the_ordering_can_change() {
+        let mut m = manager(10);
+        let before = m.structure_epoch();
+
+        // 選択・フォーカス・チェックの操作では並びは変わらない。
+        m.select_single(3);
+        m.toggle_select(5);
+        m.set_focus(1);
+        m.set_checked(2, true);
+        assert_eq!(m.structure_epoch(), before);
+
+        // 一覧の差し替え（件数が同じでも）と差分再マップは並びを変え得る。
+        m.set_count(10);
+        let after_set_count = m.structure_epoch();
+        assert_ne!(after_set_count, before, "件数が同じでも並びは変わり得る");
+
+        m.remap(10, [1usize], [], Some(1), Some(1));
+        assert_ne!(m.structure_epoch(), after_set_count);
     }
 }

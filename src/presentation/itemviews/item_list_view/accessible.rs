@@ -29,9 +29,11 @@
 //!
 //! # イベント通知
 //!
-//! フォーカス行・選択集合・件数の変化は [`notify_changes`] が **毎メッセージ後に導出して
+//! フォーカス行・選択集合・**並び**の変化は [`notify_changes`] が **毎メッセージ後に導出して
 //! 前回と比べる**方式で送る（`ILVN_COMMAND_TARGET_CHANGED` と同型）。変化させた側が通知を
 //! 覚える方式だと経路が増えるたびに漏れるが、この方式なら送出側に状態を持たせずに済む。
+//! 並びは件数ではなく `SelectionManager::structure_epoch` で見る（件数が同じでも並べ替えや
+//! 同件数のフォルダーへの移動で child id の指す先は変わる）。
 //! ビューの外から状態を変える経路（`set_model` 等）も再描画のため `invalidate()` を通るので、
 //! 続く `WM_PAINT` でこのフックに乗る。
 
@@ -200,8 +202,12 @@ pub(super) fn join_details(parts: &[&str], separator: &str) -> String {
 pub(super) enum SelectChange {
     /// この行だけを選択する（他は解除）。
     Take,
-    /// アンカーからこの行までを範囲選択する。
+    /// アンカーからこの行までを範囲選択する（既存の選択は置き換える）。
     Extend,
+    /// アンカーからこの行までの範囲を、既存の選択を保ったまま加える。
+    ExtendAdd,
+    /// アンカーからこの行までの範囲を、既存の選択から外す。
+    ExtendRemove,
     /// この行を選択に加える（既存の選択は残す）。
     Add,
     /// この行を選択から外す。
@@ -219,29 +225,27 @@ pub(super) struct SelectRequest {
 
 /// `accSelect` のフラグを [`SelectRequest`] へ解釈する。不正な組み合わせは `None`。
 ///
-/// MSAA の規約では選択フラグは排他で、`SELFLAG_TAKEFOCUS` だけが他と併用できる。
-/// `SELFLAG_EXTENDSELECTION` のみ `ADDSELECTION` / `REMOVESELECTION` と組めるが、その場合の
-/// 意味は「範囲を選択に加える／範囲を選択から外す」で、本ビューの `select_range_to`
-/// （常に置き換え）とは一致しないため、ここでは範囲指定を優先して 1 つの操作へ畳む。
+/// MSAA の規約では選択フラグは排他で、`SELFLAG_TAKEFOCUS` だけが他と併用できる。例外は
+/// `SELFLAG_EXTENDSELECTION` で、`ADDSELECTION` / `REMOVESELECTION` と組み合わせると
+/// 「範囲を選択に**加える** / 範囲を選択**から外す**」になる。この 2 つを単なる範囲選択へ畳むと
+/// 既存の選択を置き換えてしまう（利用者が積み上げた選択が黙って消える）ので、別の操作として扱う。
 pub(super) fn resolve_select(flags: u32) -> Option<SelectRequest> {
     let take = flags & SELFLAG_TAKESELECTION != 0;
     let extend = flags & SELFLAG_EXTENDSELECTION != 0;
     let add = flags & SELFLAG_ADDSELECTION != 0;
     let remove = flags & SELFLAG_REMOVESELECTION != 0;
-    // 「置き換え」と「加える／外す」は同時に成り立たない。加えると外すも同様。
+    // 「置き換え」と「加える／外す／広げる」は同時に成り立たない。加えると外すも同様。
     if (take && (extend || add || remove)) || (add && remove) {
         return None;
     }
-    let change = if take {
-        Some(SelectChange::Take)
-    } else if extend {
-        Some(SelectChange::Extend)
-    } else if add {
-        Some(SelectChange::Add)
-    } else if remove {
-        Some(SelectChange::Remove)
-    } else {
-        None
+    let change = match (take, extend, add, remove) {
+        (true, ..) => Some(SelectChange::Take),
+        (_, true, true, _) => Some(SelectChange::ExtendAdd),
+        (_, true, _, true) => Some(SelectChange::ExtendRemove),
+        (_, true, ..) => Some(SelectChange::Extend),
+        (_, _, true, _) => Some(SelectChange::Add),
+        (.., true) => Some(SelectChange::Remove),
+        _ => None,
     };
     let take_focus = flags & SELFLAG_TAKEFOCUS != 0;
     // どのフラグも立っていない（`SELFLAG_NONE`）呼び出しは意味を持たない。
@@ -260,8 +264,12 @@ pub(super) struct Snapshot {
     pub focus: Option<usize>,
     /// 選択集合の版数（`SelectionManager::epoch`）。
     pub selection_epoch: u64,
-    /// 表示件数。
-    pub count: usize,
+    /// 並びの版数（`SelectionManager::structure_epoch`）。
+    ///
+    /// **件数ではなく版数**を見る。件数が同じでも並びが変われば child id は別の項目を指す
+    /// （別フォルダーへ移動して件数が偶然一致した／並べ替えた／フィルタした）。件数比較だと
+    /// これらを取りこぼし、支援技術が古い項目構造をキャッシュしたままになる。
+    pub structure_epoch: u64,
     /// ビュー自身がキーボードフォーカスを持っているか。
     pub view_focused: bool,
 }
@@ -269,7 +277,7 @@ pub(super) struct Snapshot {
 /// 送出すべき WinEvent の種類。
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub(super) struct PendingEvents {
-    /// 件数が変わった＝一覧が丸ごと差し替わった（`EVENT_OBJECT_REORDER`）。
+    /// 並びが変わった＝child id の指す先が変わった（`EVENT_OBJECT_REORDER`）。
     pub reorder: bool,
     /// 選択集合が変わった（`EVENT_OBJECT_SELECTIONWITHIN`）。
     pub selection: bool,
@@ -285,7 +293,7 @@ impl Snapshot {
     /// （ペイン切替では行が同じままフォーカスだけ移るため、行だけを見ていると無音になる）。
     /// 逆にフォーカスを失ったときは送らない（フォーカス先のコントロールが自分で送る）。
     pub(super) fn events_since(&self, prev: &Snapshot) -> PendingEvents {
-        let reorder = self.count != prev.count;
+        let reorder = self.structure_epoch != prev.structure_epoch;
         let selection = self.selection_epoch != prev.selection_epoch;
         let gained_focus = self.view_focused && !prev.view_focused;
         let moved = self.focus != prev.focus;
@@ -672,6 +680,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             match request.change {
                 Some(SelectChange::Take) => state.selection.select_single(index),
                 Some(SelectChange::Extend) => state.selection.select_range_to(index),
+                Some(SelectChange::ExtendAdd) => state.selection.extend_range_to(index, false),
+                Some(SelectChange::ExtendRemove) => state.selection.extend_range_to(index, true),
                 // 「加える」は Ctrl クリック相当。既に選択済みなら反転させない
                 // （`toggle_select` をそのまま呼ぶと選択が外れてしまう）。
                 Some(SelectChange::Add) => {
@@ -904,7 +914,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
         let current = Snapshot {
             focus: state.selection.current(),
             selection_epoch: state.selection.epoch(),
-            count: state.model.as_deref().map_or(0, |m| m.count()),
+            structure_epoch: state.selection.structure_epoch(),
             view_focused: view_has_focus(hwnd),
         };
         let events = current.events_since(&state.last_a11y);
@@ -1117,6 +1127,29 @@ mod tests {
     }
 
     #[test]
+    fn extend_combined_with_add_or_remove_is_a_distinct_operation() {
+        // 単なる範囲選択へ畳むと既存の選択を置き換えてしまう（利用者の選択が黙って消える）。
+        assert_eq!(
+            resolve_select(SELFLAG_EXTENDSELECTION | SELFLAG_ADDSELECTION)
+                .unwrap()
+                .change,
+            Some(SelectChange::ExtendAdd)
+        );
+        assert_eq!(
+            resolve_select(SELFLAG_EXTENDSELECTION | SELFLAG_REMOVESELECTION)
+                .unwrap()
+                .change,
+            Some(SelectChange::ExtendRemove)
+        );
+        // フォーカス指定が乗っても操作の種類は変わらない。
+        let with_focus =
+            resolve_select(SELFLAG_EXTENDSELECTION | SELFLAG_ADDSELECTION | SELFLAG_TAKEFOCUS)
+                .unwrap();
+        assert_eq!(with_focus.change, Some(SelectChange::ExtendAdd));
+        assert!(with_focus.take_focus);
+    }
+
+    #[test]
     fn take_focus_alone_moves_focus_without_touching_the_selection() {
         let request = resolve_select(SELFLAG_TAKEFOCUS).unwrap();
         assert!(request.take_focus);
@@ -1130,6 +1163,12 @@ mod tests {
         assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_REMOVESELECTION).is_none());
         assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_EXTENDSELECTION).is_none());
         assert!(resolve_select(SELFLAG_ADDSELECTION | SELFLAG_REMOVESELECTION).is_none());
+        assert!(
+            resolve_select(
+                SELFLAG_EXTENDSELECTION | SELFLAG_ADDSELECTION | SELFLAG_REMOVESELECTION
+            )
+            .is_none()
+        );
         // SELFLAG_NONE（何も要求しない）は操作にならない。
         assert!(resolve_select(0).is_none());
     }
@@ -1146,12 +1185,12 @@ mod tests {
         assert_eq!(join_details(&["Text", "12 KB"], "、"), "Text、12 KB");
     }
 
-    /// 既定のスナップショット（フォーカスなし・空・非アクティブ）。
-    fn snap(focus: Option<usize>, epoch: u64, count: usize, view_focused: bool) -> Snapshot {
+    /// テスト用のスナップショット。第 3 引数は並びの版数。
+    fn snap(focus: Option<usize>, epoch: u64, structure: u64, view_focused: bool) -> Snapshot {
         Snapshot {
             focus,
             selection_epoch: epoch,
-            count,
+            structure_epoch: structure,
             view_focused,
         }
     }
@@ -1188,14 +1227,16 @@ mod tests {
     }
 
     #[test]
-    fn selection_epoch_and_count_map_to_their_own_events() {
+    fn selection_and_structure_map_to_their_own_events() {
         let prev = snap(Some(0), 7, 100, true);
         let selection_changed = snap(Some(0), 8, 100, true);
         let events = selection_changed.events_since(&prev);
         assert!(events.selection && !events.reorder);
 
-        let relisted = snap(Some(0), 7, 42, true);
-        let events = relisted.events_since(&prev);
+        // 並びの版数だけが進む＝件数も選択も同じまま順序が変わった（並べ替え・同件数の移動）。
+        // 件数を見ていた頃はこれを取りこぼしていた。
+        let reordered = snap(Some(0), 7, 101, true);
+        let events = reordered.events_since(&prev);
         assert!(events.reorder && !events.selection);
     }
 
