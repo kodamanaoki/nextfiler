@@ -19,8 +19,11 @@
 use super::*;
 use crate::infrastructure::http_client::new_client;
 use mockito::{Mock, Server, ServerGuard};
+use std::io::Write;
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 // ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
@@ -43,6 +46,68 @@ async fn respond_with(status: usize, body: &str) -> (ServerGuard, Mock, reqwest:
         .await
         .expect("モックサーバーが応答するはず");
     (server, mock, response)
+}
+
+/// 早期 drop 観測用の生 TCP サーバー。1 接続だけ受け、200 のヘッダを返した後は
+/// **終わらないチャンク列**を書き続ける。
+///
+/// 戻り値のチャンネルには終了理由が 1 度だけ流れる:
+/// - `Err(_)`: 書き込みが失敗した ＝ クライアント側が接続を切った（＝ダウンロードが打ち切られた）
+/// - `Ok(bytes)`: 上限まで書き切れてしまった ＝ 誰も切らずに受信し続けた
+///
+/// 書き込みタイムアウトを張ってあるので、相手が切りも受けもしない場合でも吊らない。
+fn serve_endless_body() -> (u16, mpsc::Receiver<io::Result<usize>>) {
+    /// 32KiB × 2048 = 64MiB。ローカルループバックなら受信し続ける実装でも数秒で到達する。
+    const MAX_CHUNKS: usize = 2048;
+    const CHUNK_SIZE: usize = 32 * 1024;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("ループバックへの bind は成功するはず");
+    let port = listener
+        .local_addr()
+        .expect("bind 済みなら local_addr は取れる")
+        .port();
+    let (tx, rx) = mpsc::channel();
+
+    std::thread::spawn(move || {
+        let (mut stream, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        // リクエストヘッダを読み飛ばす（ボディは無い）。
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => head.push(byte[0]),
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+        // 相手が受けも切りもしない異常時に吊らないための保険。
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let mut chunk = format!("{:x}\r\n", CHUNK_SIZE).into_bytes();
+        chunk.extend_from_slice(&vec![b'x'; CHUNK_SIZE]);
+        chunk.extend_from_slice(b"\r\n");
+
+        let outcome = (|| -> io::Result<usize> {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+            for _ in 0..MAX_CHUNKS {
+                stream.write_all(&chunk)?;
+                stream.flush()?;
+            }
+            Ok(MAX_CHUNKS * CHUNK_SIZE)
+        })();
+        let _ = tx.send(outcome);
+    });
+
+    (port, rx)
 }
 
 /// 与えたチャンク列を流し切って閉じたチャンネルから [`CloudStreamingReader`] を作る。
@@ -415,35 +480,38 @@ fn spawn_streaming_download_surfaces_request_error() {
     );
 }
 
-/// リーダーを途中で drop してもデッドロックしない（送信側は `tx.send` の失敗で打ち切る）。
+/// リーダーを途中で drop したら、ダウンロード側も止まる（`tx.send` の失敗で打ち切る）。
 ///
-/// ダウンロードスレッドの終了そのものは外から観測できないため、ここでは「早期 drop の後に
-/// 同じサーバーからもう 1 本流し切れる」ことで、チャンネル満杯のまま宙吊りにならないことを見る。
+/// **観測点はサーバー側**。モックサーバーで「もう 1 本流せる」ことを見るだけでは、
+/// 送信失敗を無視して本文を最後まで読み切る実装へ退行しても緑のままになる（PR#1221 のレビュー指摘）。
+/// ここでは終わらないボディを書き続ける生 TCP サーバーを立て、**クライアント側が接続を切ったせいで
+/// サーバーの書き込みが失敗する**ことを assert する。打ち切られなければ上限まで書けてしまい、
+/// テストは赤になる。
 #[test]
-fn spawn_streaming_download_allows_dropping_reader_early() {
-    let payload = vec![b'x'; 512 * 1024];
+fn spawn_streaming_download_stops_downloading_when_reader_dropped() {
+    let (port, outcome) = serve_endless_body();
 
-    let mut server = Server::new();
-    let mock = server
-        .mock("GET", "/big")
-        .with_status(200)
-        .with_body(payload.clone())
-        .expect(2)
-        .create();
-    let url = format!("{}/big", server.url());
-
-    // 1 本目: 先頭だけ読んで捨てる。
-    let mut reader = spawn_streaming_download(new_client().get(&url), |r| async move { Ok(r) });
+    let mut reader = spawn_streaming_download(
+        new_client().get(format!("http://127.0.0.1:{}/endless", port)),
+        |r| async move { Ok(r) },
+    );
     let mut head = [0u8; 16];
-    let n = reader.read(&mut head).expect("先頭は読めるはず");
-    assert!(n > 0);
+    assert!(
+        reader.read(&mut head).expect("先頭は読めるはず") > 0,
+        "まずストリームが始まっていること"
+    );
+
     drop(reader);
 
-    // 2 本目: 影響を受けずに読み切れる。
-    let mut reader = spawn_streaming_download(new_client().get(&url), |r| async move { Ok(r) });
-    let mut got = Vec::new();
-    reader.read_to_end(&mut got).expect("読み切れるはず");
-
-    assert_eq!(got, payload);
-    mock.assert();
+    match outcome
+        .recv_timeout(Duration::from_secs(60))
+        .expect("サーバースレッドが結果を返すはず")
+    {
+        // 期待: リーダーの drop → `tx.send` 失敗 → ダウンロード打ち切り → 接続断 → 書き込み失敗。
+        Err(_) => {}
+        Ok(wrote) => panic!(
+            "リーダーを drop した後も {} バイト受け取られ続けた＝ダウンロードが止まっていない",
+            wrote
+        ),
+    }
 }
