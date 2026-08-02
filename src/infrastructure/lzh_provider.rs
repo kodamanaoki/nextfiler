@@ -346,11 +346,36 @@ fn read_entry_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::archive_entry_test_support::summarize;
 
     fn fixture_path() -> std::path::PathBuf {
         let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("tests/fixtures/test.lzh");
         path
+    }
+
+    // --- `tests/fixtures/test.lzh` の中身（静的にコミット済みなので期待値は固定できる） ---
+    //
+    // level 0 ヘッダーが 2 件。ディレクトリエントリは持たず、`subdir` は
+    // `subdir/inner.txt` のパスから暗黙に導かれる（`test_lzh_implicit_directories`）。
+    // 圧縮方式は無圧縮の `-lh0-` なので `compressed_size` は `size` と同値。
+
+    const ROOT_FILE: &str = "hello.txt";
+    const ROOT_FILE_CONTENT: &[u8] = b"Hello LZH World\n";
+    const SUBDIR: &str = "subdir";
+    const INNER_FILE: &str = "inner.txt";
+    const INNER_PATH: &str = "subdir/inner.txt";
+    const INNER_CONTENT: &[u8] = b"Inner file content\n";
+
+    /// フィクスチャに存在しない名前。否定側の検証に使う。
+    const MISSING: &str = "NONEXISTENT_XYZ.TXT";
+
+    fn root_file_size() -> u64 {
+        ROOT_FILE_CONTENT.len() as u64
+    }
+
+    fn inner_file_size() -> u64 {
+        INNER_CONTENT.len() as u64
     }
 
     /// 上限を超えるエントリは先頭 `limit` バイトだけ展開する（#1091）。
@@ -526,41 +551,89 @@ mod tests {
         assert!(!provider.supports(Path::new("file.zip")));
     }
 
+    /// 全エントリをフラットに列挙する。ヘッダーの格納順そのままで、
+    /// ディレクトリエントリは含まれない（`test_lzh_implicit_directories` を参照）。
     #[test]
     fn test_lzh_list_entries() {
-        let path = fixture_path();
-        let provider = LzhArchiveProvider;
-        let entries = provider.list_entries(&path).unwrap();
-        assert!(!entries.is_empty(), "LZH should have at least one entry");
-        let has_hello = entries
-            .iter()
-            .any(|e| e.name.to_lowercase().ends_with("hello.txt"));
-        assert!(
-            has_hello,
-            "Should contain hello.txt, entries: {:?}",
-            entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        let entries = LzhArchiveProvider.list_entries(&fixture_path()).unwrap();
+
+        // list_entries の name はルートからのフルパス（= path と同値）。
+        assert_eq!(
+            summarize(&entries),
+            vec![
+                (
+                    ROOT_FILE,
+                    ROOT_FILE,
+                    false,
+                    root_file_size(),
+                    root_file_size()
+                ),
+                (
+                    INNER_PATH,
+                    INNER_PATH,
+                    false,
+                    inner_file_size(),
+                    inner_file_size()
+                ),
+            ]
         );
     }
 
     #[test]
     fn test_lzh_list_directory_root() {
-        let path = fixture_path();
-        let provider = LzhArchiveProvider;
-        let entries = provider.list_directory(&path, Path::new("")).unwrap();
-        assert!(!entries.is_empty());
+        let entries = LzhArchiveProvider
+            .list_directory(&fixture_path(), Path::new(""))
+            .unwrap();
+
+        // ルート直下はディレクトリが先、その中で名前順。
+        assert_eq!(
+            summarize(&entries),
+            vec![
+                (SUBDIR, SUBDIR, true, 0, 0),
+                (
+                    ROOT_FILE,
+                    ROOT_FILE,
+                    false,
+                    root_file_size(),
+                    root_file_size()
+                ),
+            ]
+        );
     }
 
     #[test]
     fn test_lzh_list_directory_subdir() {
         let path = fixture_path();
         let provider = LzhArchiveProvider;
-        let root = provider.list_directory(&path, Path::new("")).unwrap();
-        if let Some(dir) = root.iter().find(|e| e.is_dir) {
-            let sub = provider
-                .list_directory(&path, Path::new(&dir.path))
-                .unwrap();
-            assert!(!sub.is_empty());
-        }
+
+        let sub = provider.list_directory(&path, Path::new(SUBDIR)).unwrap();
+
+        // list_directory の name は直下のエントリ名だけ、path はルートからのフルパス。
+        assert_eq!(
+            summarize(&sub),
+            vec![(
+                INNER_FILE,
+                INNER_PATH,
+                false,
+                inner_file_size(),
+                inner_file_size()
+            )]
+        );
+
+        // LZH は全エントリのパスを前方一致で絞り込むだけなので、存在しないディレクトリは
+        // 空になる（ISO のようにエラーにはならない）。照合は大文字小文字を区別する。
+        assert!(
+            provider
+                .list_directory(&path, Path::new("no_such_dir"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            provider
+                .list_directory(&path, Path::new(&SUBDIR.to_uppercase()))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -574,36 +647,84 @@ mod tests {
     fn test_lzh_exists_entry() {
         let path = fixture_path();
         let provider = LzhArchiveProvider;
-        let entries = provider.list_entries(&path).unwrap();
-        if let Some(entry) = entries.first() {
-            assert!(provider.exists(&path, Path::new(&entry.path)));
+
+        // ルート直下のファイル・暗黙ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
+        for entry_path in [ROOT_FILE, SUBDIR, INNER_PATH] {
+            assert!(
+                provider.exists(&path, Path::new(entry_path)),
+                "{entry_path} はフィクスチャに存在する"
+            );
         }
-        assert!(!provider.exists(&path, Path::new("NONEXISTENT_XYZ.TXT")));
+
+        assert!(!provider.exists(&path, Path::new(MISSING)));
+        assert!(
+            !provider.exists(&path, Path::new(&format!("{SUBDIR}/{MISSING}"))),
+            "親ディレクトリが存在しても、その配下に無い名前は存在しない"
+        );
+        assert!(
+            !provider.exists(&path, Path::new(&SUBDIR[..SUBDIR.len() - 1])),
+            "パスは前方一致ではなくコンポーネント単位で一致すべき"
+        );
     }
 
+    /// LZH はディレクトリエントリを持たないため、子のパスから親ディレクトリを導く。
+    /// 「列挙には現れないが、ディレクトリとしては見える」ことがこの契約の中身。
     #[test]
     fn test_lzh_implicit_directories() {
         let path = fixture_path();
         let provider = LzhArchiveProvider;
+
         let entries = provider.list_entries(&path).unwrap();
-        if entries.iter().any(|e| e.path.contains('/')) {
-            let root = provider.list_directory(&path, Path::new("")).unwrap();
-            let dirs: Vec<_> = root.iter().filter(|e| e.is_dir).collect();
-            assert!(!dirs.is_empty(), "Should have at least one directory entry");
-        }
+        assert!(
+            !entries.iter().any(|e| e.is_dir || e.path == SUBDIR),
+            "フィクスチャは明示的なディレクトリエントリを持たない: {:?}",
+            summarize(&entries)
+        );
+
+        let root = provider.list_directory(&path, Path::new("")).unwrap();
+        let dirs: Vec<_> = root
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(
+            dirs,
+            vec![SUBDIR],
+            "{INNER_PATH} のパスから {SUBDIR} を導くべき"
+        );
+
+        assert!(
+            provider.exists(&path, Path::new(SUBDIR)),
+            "暗黙ディレクトリも存在するものとして扱うべき"
+        );
     }
 
-    #[cfg(feature = "file-viewer")]
+    /// エントリ内容を最後まで展開する。
+    ///
+    /// このテストは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
+    /// アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
+    /// の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#709）。
     #[test]
     fn test_lzh_read_entry() {
         let path = fixture_path();
         let provider = LzhArchiveProvider;
-        let entries = provider.list_entries(&path).unwrap();
-        if let Some(file_entry) = entries.iter().find(|e| !e.is_dir) {
-            let content = provider
-                .read_entry(&path, Path::new(&file_entry.path))
-                .unwrap();
-            assert!(!content.is_empty());
-        }
+
+        assert_eq!(
+            provider.read_entry(&path, Path::new(ROOT_FILE)).unwrap(),
+            ROOT_FILE_CONTENT
+        );
+        assert_eq!(
+            provider.read_entry(&path, Path::new(INNER_PATH)).unwrap(),
+            INNER_CONTENT
+        );
+
+        assert!(
+            provider.read_entry(&path, Path::new(MISSING)).is_err(),
+            "存在しないエントリの読み取りはエラーにすべき"
+        );
+        assert!(
+            provider.read_entry(&path, Path::new(SUBDIR)).is_err(),
+            "暗黙ディレクトリはファイルとして読めない"
+        );
     }
 }

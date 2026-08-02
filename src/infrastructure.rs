@@ -1,3 +1,6 @@
+/// アーカイブプロバイダーの列挙結果を比較するためのテスト共通ヘルパー（#710）。
+#[cfg(test)]
+pub mod archive_entry_test_support;
 pub mod archive_filesystem;
 pub(crate) mod async_utils;
 pub mod auth;
