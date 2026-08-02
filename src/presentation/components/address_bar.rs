@@ -96,6 +96,14 @@ impl AddressBar {
                 theme as usize,
             );
 
+            // 支援技術向けの名前（#802）。この COMBOBOX はウィンドウテキストが「表示中のパス」
+            // そのものなので `SetWindowTextW` では名前を載せられない。動的アノテーションで
+            // 名前プロパティだけを差し替える（ラベル用の STATIC を増やさずに済む）。
+            crate::presentation::accessibility::annotate_accessible_name(
+                handle,
+                &crate::fl!("acc-name-address-bar"),
+            );
+
             Ok(Self { handle, theme })
         }
     }

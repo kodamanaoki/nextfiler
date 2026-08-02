@@ -86,6 +86,13 @@ impl DriveBar {
         // 空き容量ツールチップ（#881）。文字列と矩形は選択・リサイズ・hover 開始で張り替える。
         *state.tooltip.borrow_mut() = capacity::create_tooltip(parent, handle);
 
+        // 支援技術向けの名前（#802）。ドライブ項目は自前描画・ドロップダウンはポップアップ
+        // メニューのため、項目単位の公開は後続 Issue。
+        crate::presentation::accessibility::set_accessible_name(
+            handle,
+            &crate::fl!("acc-name-drive-bar"),
+        );
+
         Ok(Self { handle, state })
     }
 

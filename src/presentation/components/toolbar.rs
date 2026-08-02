@@ -64,6 +64,12 @@ pub struct Toolbar {
 impl Toolbar {
     pub fn new(parent: HWND, drive_bar_id: i32) -> Result<Self, windows::core::Error> {
         let handle = unsafe { Self::create_window(parent)? };
+        // 支援技術向けの名前（#802）。ボタンは自前描画で子ウィンドウを持たないため、
+        // 個々のボタンの公開は後続 Issue。まずは帯自体に名前を付ける。
+        crate::presentation::accessibility::set_accessible_name(
+            handle,
+            &crate::fl!("acc-name-command-bar"),
+        );
 
         let colors = CommandBarColors::default();
         let mut state = Box::new(CommandBarState {

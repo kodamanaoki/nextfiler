@@ -102,6 +102,13 @@ impl BreadcrumbBar {
                 state.as_mut() as *mut BreadcrumbState as isize,
             );
 
+            // 支援技術向けの名前（#802）。セグメントは自前描画で子ウィンドウを持たないため、
+            // セグメント単位の公開は後続 Issue。
+            crate::presentation::accessibility::set_accessible_name(
+                handle,
+                &crate::fl!("acc-name-breadcrumb"),
+            );
+
             Ok(Self { handle, state })
         }
     }

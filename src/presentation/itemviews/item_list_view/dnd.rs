@@ -345,16 +345,6 @@ fn drop_view_at(screen: POINT) -> Option<HWND> {
     }
 }
 
-/// `hwnd` が本ビューのウィンドウクラス（`NextFilerItemListView`）か。
-fn is_item_list_view(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 64];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
-    if len <= 0 {
-        return false;
-    }
-    String::from_utf16_lossy(&buf[..len as usize]) == "NextFilerItemListView"
-}
-
 /// 修飾キービット（`MK_CONTROL`/`MK_SHIFT`）から D&D の操作種別を決める。`drop_effect_at` の
 /// カーソル可否判定と同じ優先順位（Ctrl+Shift＝ショートカット作成を最優先）にして、確定時と
 /// ドラッグ中表示の食い違いを防ぐ（#590）。

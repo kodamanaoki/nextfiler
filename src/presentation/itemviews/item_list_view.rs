@@ -62,18 +62,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
     DestroyWindow, DrawIconEx, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect,
     GetCursorPos, GetDlgCtrlID, GetParent, GetWindowLongPtrW, HCURSOR, HICON, HMENU, IDC_ARROW,
-    IDC_NO, IDC_SIZEWE, KillTimer, LoadCursorW, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN,
-    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
-    SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW, SetCursor,
-    SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
-    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_TIMER, WM_USER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
+    IDC_NO, IDC_SIZEWE, KillTimer, LoadCursorW, MoveWindow, OBJID_CLIENT, RegisterClassW,
+    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
+    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW,
+    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER, WM_VSCROLL, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
+mod accessible;
 mod dnd;
 mod inline_edit;
 mod input;
@@ -585,6 +586,9 @@ struct ViewState {
     placeholder: ViewPlaceholder,
     /// インラインリネーム（#899）の進行状態。定義は [`inline_edit::InlineEdit`]。
     inline: inline_edit::InlineEdit,
+    /// 最後に支援技術へ WinEvent を送ったときの状態（#802）。[`accessible::notify_changes`] が
+    /// 毎メッセージ後にここと現在値を比べて差分だけを送る（送出側に状態を持たせない）。
+    last_a11y: accessible::Snapshot,
 }
 
 /// ヘッダー境界ドラッグ中の列リサイズ状態（#834）。すべて device px。
@@ -965,6 +969,7 @@ impl ItemListView {
             columns: ColumnState::default(),
             placeholder: ViewPlaceholder::default(),
             inline: inline_edit::InlineEdit::default(),
+            last_a11y: accessible::Snapshot::default(),
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -996,6 +1001,10 @@ impl ItemListView {
 
         // 非クライアントの標準スクロールバーをテーマに追随させる。
         apply_window_dark_mode(handle, is_dark);
+
+        // 支援技術向けの名前（#802）。このクラスはウィンドウテキストを描画しないので、
+        // 見た目を変えずに「ファイル一覧」「フォルダーツリー」と呼ばせられる。
+        accessible::apply_accessible_name(handle, mode);
 
         // 外部（Explorer 等）→ Nextfiler ドロップ（#588）を受けるため IDropTarget を登録する。
         // RegisterDragDrop が AddRef で COM オブジェクトを保持するため、ローカルの `target` を
@@ -1388,6 +1397,22 @@ unsafe fn state_mut<'a>(hwnd: HWND) -> Option<&'a mut ViewState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState).as_mut() }
 }
 
+/// `hwnd` が本ビューのウィンドウクラス（[`CLASS_NAME`]）か。
+///
+/// ビューの外から受け取った `HWND` の `GWLP_USERDATA` を [`ViewState`] として読む前に使う。
+/// 破棄済みの `HWND` は値が別のウィンドウへ再利用され得るため、クラスを確かめずに読むと
+/// 別クラスが同じ場所に置いた状態（`TabState` 等）を `ViewState` と誤って解釈する。
+fn is_item_list_view(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    // クラス名の定義元は `CLASS_NAME` の 1 箇所。リテラルを二重に持たない。
+    let expected = unsafe { CLASS_NAME.as_wide() };
+    expected == &buf[..len as usize]
+}
+
 fn current_dpi(hwnd: HWND) -> u32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi > 0 { dpi } else { 96 }
@@ -1455,6 +1480,10 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     let result = unsafe { dispatch(hwnd, msg, wparam, lparam) };
     unsafe { notify_command_target_if_changed(hwnd) };
+    // 支援技術への WinEvent（#802）。`notify_command_target_if_changed` と同じく、変化させた側に
+    // 通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。ビュー外からの変更
+    // （`set_model` 等）も再描画を伴うため、続く `WM_PAINT` でここに乗る。
+    accessible::notify_changes(hwnd);
     result
 }
 
@@ -1509,6 +1538,12 @@ unsafe extern "system" fn dispatch(
                 let create = &*(lparam.0 as *const CREATESTRUCTW);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            // 支援技術からの問い合わせ（#802）。クライアント領域の中身（行）を公開するのは
+            // `OBJID_CLIENT` だけで、ウィンドウ枠（`OBJID_WINDOW`）やキャレット等は既定の
+            // 標準オブジェクトに任せる。
+            WM_GETOBJECT if lparam.0 as i32 == OBJID_CLIENT.0 => {
+                accessible::on_get_object(hwnd, wparam)
             }
             WM_ERASEBKGND => LRESULT(1), // 全面を WM_PAINT で塗るのでちらつき防止に何もしない
             WM_PAINT => {
