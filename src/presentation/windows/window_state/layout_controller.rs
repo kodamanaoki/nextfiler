@@ -343,69 +343,25 @@ impl LayoutController {
                 let panes = &state.ui.pane_manager.panes;
 
                 let left_all = panes[0].get_tab_paths();
-                let left_local = filter_local_tabs(&left_all);
-                let left_new_idx =
-                    compute_new_active_index(&left_all, panes[0].active_tab_index, &left_local);
+                let right_all: Option<(Vec<String>, usize)> = panes
+                    .get(1)
+                    .map(|p| (p.get_tab_paths(), p.active_tab_index));
 
-                let right_info: Option<(Vec<String>, usize)> = if panes.len() > 1 {
-                    let right_all = panes[1].get_tab_paths();
-                    let right_local = filter_local_tabs(&right_all);
-                    let right_new_idx = compute_new_active_index(
-                        &right_all,
-                        panes[1].active_tab_index,
-                        &right_local,
-                    );
-                    Some((right_local, right_new_idx))
-                } else {
-                    None
-                };
+                let fields = compute_pane_save_fields(
+                    &left_all,
+                    panes[0].active_tab_index,
+                    right_all
+                        .as_ref()
+                        .map(|(tabs, idx)| (tabs.as_slice(), *idx)),
+                );
 
-                let has_local_left = !left_local.is_empty();
-                let has_local_right = right_info
-                    .as_ref()
-                    .is_some_and(|(tabs, _)| !tabs.is_empty());
-
-                if has_local_left && has_local_right {
-                    // 両ペインにローカルパスあり: デュアルペインを維持
-                    if let Some((right_local, right_new_idx)) = right_info {
-                        config.window.left_pane_path = left_local.first().cloned();
-                        config.window.left_tabs = Some(left_local);
-                        config.window.left_active_tab_index = Some(left_new_idx);
-                        config.window.right_pane_path = right_local.first().cloned();
-                        config.window.right_tabs = Some(right_local);
-                        config.window.right_active_tab_index = Some(right_new_idx);
-                        config.window.is_dual_pane = true;
-                    }
-                } else if has_local_left {
-                    // 左のみローカルあり: 左を保存してシングルペインに縮退
-                    config.window.left_pane_path = left_local.first().cloned();
-                    config.window.left_tabs = Some(left_local);
-                    config.window.left_active_tab_index = Some(left_new_idx);
-                    config.window.right_pane_path = None;
-                    config.window.right_tabs = None;
-                    config.window.right_active_tab_index = None;
-                    config.window.is_dual_pane = false;
-                } else if has_local_right {
-                    // 右のみローカルあり: 右の情報を左として保存してシングルペインに縮退
-                    if let Some((right_local, right_new_idx)) = right_info {
-                        config.window.left_pane_path = right_local.first().cloned();
-                        config.window.left_tabs = Some(right_local);
-                        config.window.left_active_tab_index = Some(right_new_idx);
-                        config.window.right_pane_path = None;
-                        config.window.right_tabs = None;
-                        config.window.right_active_tab_index = None;
-                        config.window.is_dual_pane = false;
-                    }
-                } else {
-                    // ローカルパスなし: パスを保存せず起動時にデフォルト (C:\) を使用
-                    config.window.left_pane_path = None;
-                    config.window.left_tabs = None;
-                    config.window.left_active_tab_index = None;
-                    config.window.right_pane_path = None;
-                    config.window.right_tabs = None;
-                    config.window.right_active_tab_index = None;
-                    config.window.is_dual_pane = false;
-                }
+                config.window.left_pane_path = fields.left_pane_path;
+                config.window.left_tabs = fields.left_tabs;
+                config.window.left_active_tab_index = fields.left_active_tab_index;
+                config.window.right_pane_path = fields.right_pane_path;
+                config.window.right_tabs = fields.right_tabs;
+                config.window.right_active_tab_index = fields.right_active_tab_index;
+                config.window.is_dual_pane = fields.is_dual_pane;
             }
 
             // Save history (失敗時は既存値を維持してログ出力)
@@ -477,6 +433,93 @@ fn compute_new_active_index(
         .iter()
         .position(|p| p == active_path)
         .unwrap_or(0)
+}
+
+/// `save_config` が書き出す `WindowConfig` のペイン関連 7 フィールド。
+///
+/// `is_dual_pane = false` のときは右側 3 フィールドを必ず `None` に落とす。復元側
+/// （`initialization.rs`）は `is_dual_pane` だけを見るため、右側の値が残っていると
+/// 設定ファイルにだけ古い右ペインが残留し、次にデュアルペインへ戻した瞬間に蘇る。
+#[derive(Debug, PartialEq)]
+struct PaneSaveFields {
+    left_pane_path: Option<String>,
+    left_tabs: Option<Vec<String>>,
+    left_active_tab_index: Option<usize>,
+    right_pane_path: Option<String>,
+    right_tabs: Option<Vec<String>>,
+    right_active_tab_index: Option<usize>,
+    is_dual_pane: bool,
+}
+
+/// ペインごとの全タブとアクティブインデックスから、保存するペイン構成を決める。
+///
+/// 各ペインを [`filter_local_tabs`] でローカルタブへ絞り、その有無で 4 分岐する:
+/// - 両ペインにあり: デュアルペインを維持
+/// - 左のみ: 左を保存してシングルペインへ縮退
+/// - 右のみ: 右の情報を**左として**保存してシングルペインへ縮退（ペインが入れ替わる）
+/// - どちらも無し: パスを保存せず、次回起動は既定 (`C:\`)
+///
+/// `right` は右ペインの (全タブ, アクティブインデックス)。右ペイン自体が無い場合は
+/// `None` を渡す。「右ペインはあるがローカルタブが 0 件」と同じ扱い（シングルへ縮退）に
+/// なり、両者を区別する必要はない。
+fn compute_pane_save_fields(
+    left_all: &[String],
+    left_active_index: usize,
+    right: Option<(&[String], usize)>,
+) -> PaneSaveFields {
+    let left_local = filter_local_tabs(left_all);
+    let left_new_idx = compute_new_active_index(left_all, left_active_index, &left_local);
+
+    let right_saved: Option<(Vec<String>, usize)> =
+        right.and_then(|(right_all, right_active_index)| {
+            let right_local = filter_local_tabs(right_all);
+            if right_local.is_empty() {
+                None
+            } else {
+                let right_new_idx =
+                    compute_new_active_index(right_all, right_active_index, &right_local);
+                Some((right_local, right_new_idx))
+            }
+        });
+
+    match (!left_local.is_empty(), right_saved) {
+        (true, Some((right_local, right_new_idx))) => PaneSaveFields {
+            left_pane_path: left_local.first().cloned(),
+            left_tabs: Some(left_local),
+            left_active_tab_index: Some(left_new_idx),
+            right_pane_path: right_local.first().cloned(),
+            right_tabs: Some(right_local),
+            right_active_tab_index: Some(right_new_idx),
+            is_dual_pane: true,
+        },
+        (true, None) => PaneSaveFields {
+            left_pane_path: left_local.first().cloned(),
+            left_tabs: Some(left_local),
+            left_active_tab_index: Some(left_new_idx),
+            right_pane_path: None,
+            right_tabs: None,
+            right_active_tab_index: None,
+            is_dual_pane: false,
+        },
+        (false, Some((right_local, right_new_idx))) => PaneSaveFields {
+            left_pane_path: right_local.first().cloned(),
+            left_tabs: Some(right_local),
+            left_active_tab_index: Some(right_new_idx),
+            right_pane_path: None,
+            right_tabs: None,
+            right_active_tab_index: None,
+            is_dual_pane: false,
+        },
+        (false, None) => PaneSaveFields {
+            left_pane_path: None,
+            left_tabs: None,
+            left_active_tab_index: None,
+            right_pane_path: None,
+            right_tabs: None,
+            right_active_tab_index: None,
+            is_dual_pane: false,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -774,6 +817,152 @@ mod tests {
                         "アクティブタブがずれた: tabs={tabs:?} active={active}"
                     );
                 }
+            }
+        }
+    }
+
+    // ─── compute_pane_save_fields（4 分岐）────────────────────────────────
+    //
+    // 左右で別ドライブのパスを使い、`PaneSaveFields` 全体を `assert_eq!` で突合する。
+    // 左右の取り違え・右側フィールドの落とし忘れ（`is_dual_pane = false` なのに
+    // `right_tabs` が残る）を、どの分岐でも構造体ごと捕まえるため。
+
+    /// 「右ペインが無い」入力パターン。`panes.len() == 1` 相当の `None` と、
+    /// 「右ペインはあるがローカルタブ 0 件」の 2 通り。どちらも同じ出力になる
+    /// （区別しない）ことをテスト側でも固定する。
+    fn no_local_right_variants() -> [Option<(Vec<String>, usize)>; 2] {
+        [
+            None,
+            Some((
+                strings(&["gdrive://root:Google%20Drive", "shell:RecycleBinFolder"]),
+                1,
+            )),
+        ]
+    }
+
+    /// 両ペインにローカルあり: デュアルペインを維持。左右のフィルタ・前詰め後
+    /// インデックスがそれぞれの側に載る。
+    #[test]
+    fn test_pane_save_both_local_keeps_dual_pane() {
+        let left_all = strings(&[
+            "gdrive://root:Google%20Drive",
+            "file:///C:/left-a",
+            "file:///C:/left-b",
+        ]);
+        let right_all = strings(&[
+            "file:///D:/right-a",
+            "https://www.dropbox.com/home/Work",
+            "file:///D:/right-b",
+        ]);
+
+        // 左右のアクティブインデックスは意図的に別の値（0 と 1）へ落とし、
+        // 左右を入れ替える変異でも同値にならないようにする。
+        let fields = compute_pane_save_fields(&left_all, 1, Some((&right_all, 2)));
+
+        assert_eq!(
+            fields,
+            PaneSaveFields {
+                left_pane_path: Some("file:///C:/left-a".to_string()),
+                left_tabs: Some(strings(&["file:///C:/left-a", "file:///C:/left-b"])),
+                left_active_tab_index: Some(0),
+                right_pane_path: Some("file:///D:/right-a".to_string()),
+                right_tabs: Some(strings(&["file:///D:/right-a", "file:///D:/right-b"])),
+                right_active_tab_index: Some(1),
+                is_dual_pane: true,
+            }
+        );
+    }
+
+    /// 左のみローカルあり: 左を保存してシングルペインへ縮退。右ペイン無し／右に
+    /// ローカル 0 件のどちらでも同じ。
+    #[test]
+    fn test_pane_save_left_only_collapses_to_single() {
+        let left_all = strings(&["file:///C:/left-a", "file:///C:/left-b"]);
+
+        for right in no_local_right_variants() {
+            let fields = compute_pane_save_fields(
+                &left_all,
+                1,
+                right.as_ref().map(|(tabs, idx)| (tabs.as_slice(), *idx)),
+            );
+
+            assert_eq!(
+                fields,
+                PaneSaveFields {
+                    left_pane_path: Some("file:///C:/left-a".to_string()),
+                    left_tabs: Some(strings(&["file:///C:/left-a", "file:///C:/left-b"])),
+                    left_active_tab_index: Some(1),
+                    right_pane_path: None,
+                    right_tabs: None,
+                    right_active_tab_index: None,
+                    is_dual_pane: false,
+                },
+                "right={right:?}"
+            );
+        }
+    }
+
+    /// 右のみローカルあり: 右の情報が**左として**保存される（ペインの入れ替わり）。
+    /// 4 分岐で唯一入れ替えを伴うため、インデックスも含めて右ペイン由来の値が
+    /// 左側フィールドへ載ることを固定する。
+    #[test]
+    fn test_pane_save_right_only_saves_right_as_left() {
+        // 左はタブ無し／全て非ローカルの 2 通り。どちらも左は捨てられる。
+        let left_variants: [Vec<String>; 2] = [
+            vec![],
+            strings(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
+        ];
+        let right_all = strings(&["box://0:Box", "file:///D:/right-a", "file:///D:/right-b"]);
+
+        for left_all in left_variants {
+            let fields = compute_pane_save_fields(&left_all, 0, Some((&right_all, 2)));
+
+            assert_eq!(
+                fields,
+                PaneSaveFields {
+                    // 右ペインのアクティブ（right-b）に追随し、左の active_index(0) ではない
+                    left_pane_path: Some("file:///D:/right-a".to_string()),
+                    left_tabs: Some(strings(&["file:///D:/right-a", "file:///D:/right-b"])),
+                    left_active_tab_index: Some(1),
+                    right_pane_path: None,
+                    right_tabs: None,
+                    right_active_tab_index: None,
+                    is_dual_pane: false,
+                },
+                "left_all={left_all:?}"
+            );
+        }
+    }
+
+    /// どちらにもローカル無し: 7 フィールドすべて既定へ落ち、次回起動は既定の `C:\`。
+    #[test]
+    fn test_pane_save_no_local_clears_all_pane_fields() {
+        let left_variants: [Vec<String>; 2] = [
+            vec![],
+            strings(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
+        ];
+
+        for left_all in left_variants {
+            for right in no_local_right_variants() {
+                let fields = compute_pane_save_fields(
+                    &left_all,
+                    0,
+                    right.as_ref().map(|(tabs, idx)| (tabs.as_slice(), *idx)),
+                );
+
+                assert_eq!(
+                    fields,
+                    PaneSaveFields {
+                        left_pane_path: None,
+                        left_tabs: None,
+                        left_active_tab_index: None,
+                        right_pane_path: None,
+                        right_tabs: None,
+                        right_active_tab_index: None,
+                        is_dual_pane: false,
+                    },
+                    "left_all={left_all:?} right={right:?}"
+                );
             }
         }
     }
