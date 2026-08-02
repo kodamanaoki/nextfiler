@@ -85,16 +85,25 @@ Root (List / Tree)
 | --- | --- | --- |
 | Root | `List`（ツリーは `Tree`） | Selection / Scroll ＋ Grid・Table（詳細表示のみ） |
 | Header / HeaderItem | `Header` / `HeaderItem` | なし |
-| Row | `ListItem`（ツリーは `TreeItem`） | SelectionItem / Invoke / ScrollItem ＋ ExpandCollapse（ツリー）・Toggle（一覧） |
+| Row | `ListItem`（ツリーは `TreeItem`） | SelectionItem / Invoke / ScrollItem ＋ ExpandCollapse（ツリー）・Toggle（一覧。`..` を除く） |
 | Cell | `Text` | GridItem / TableItem / Value（読み取り専用） |
 
 - **要素は要求されたぶんだけ作る**。各プロバイダが持つのは HWND と要素識別子（行番号・列番号）
   だけで、値は呼ばれるたびに `ViewState` を読み直す。木を保持しないので、30,000 件のフォルダーでも
-  先頭の要素と末尾の要素で 1 要素あたりの費用が変わらない（実測 0.30 ms/要素、末尾行への直接
-  アクセス 3.6 ms）。
-- **ランタイム ID** は `[UiaAppendRuntimeId, 種別, 行(, 列)]`。先頭の予約値を落とすと別ウィンドウの
-  同じ行と衝突する。ルートは自前の ID を持たず、ホストプロバイダ（`UiaHostProviderFromHwnd`）の
-  HWND ベース ID を使う。
+  先頭の要素と末尾の要素で 1 要素あたりの費用が変わらない（実測 0.19 ms/要素、末尾行への直接
+  アクセス 2.9 ms）。
+- **並びの世代で古い要素を無効化する**。行・セルは表示順インデックスで要素を指すが、その添字は
+  並べ替え・フィルタ・同件数の差し替えで別の項目を指すようになる。生成時の
+  `SelectionManager::structure_epoch` を焼き込み、呼び出しのたびに突き合わせて食い違えば
+  `UIA_E_ELEMENTNOTAVAILABLE` にする。素通しすると、クライアントが握ったままの要素を操作して
+  **別のファイルを開く**。
+  安定 ID による再解決は採らない——`ItemModel::visible_index_of` は線形走査で、数万件では 1 要素
+  あたり O(n)（走査全体で O(n²)）になるうえ、ツリーモデルは `ItemModel::stable_id` を上書きして
+  いない。
+- **ランタイム ID** は `[UiaAppendRuntimeId, 種別, (世代,) 行(, 列)]`。先頭の予約値を落とすと別
+  ウィンドウの同じ行と衝突する。行とセルには世代を混ぜて、並びが変われば別の要素として扱われる
+  ようにする（ヘッダーは行の並びに依存しないので混ぜない）。ルートは自前の ID を持たず、
+  ホストプロバイダ（`UiaHostProviderFromHwnd`）の HWND ベース ID を使う。
 - **列ヘッダーも要素として公開する**。`ITableProvider::GetColumnHeaders` /
   `ITableItemProvider::GetColumnHeaderItems` はヘッダー**要素そのもの**を返す契約で、ここを空に
   すると Table パターンを名乗っても支援技術は列に名前を付けられず、「12 KB」がどの列の値か
@@ -103,13 +112,23 @@ Root (List / Tree)
   詳細表示では同じ値がセルとしても並ぶので、載せると二重に読み上げられる。
 - **操作は利用者の操作と同じ経路へ流す**。展開はキー操作と同じ `input::on_tree_toggle`（子が未
   ロードなら遅延ロードが要るため、可視状態だけを変える `expand_node` では中身が空のまま開く）、
-  実行は Enter と同じ `ILVN_ITEM_ACTIVATED`。支援技術専用の実行経路は持たない。
+  実行は Enter と同じ `ILVN_ITEM_ACTIVATED`、チェックは `ItemListController::on_toggle_check`。
+  支援技術専用の実行経路は持たない。とくにチェックは、`SelectionManager` を直接触ると
+  `..`（親フォルダー）の保護規約（`controller::is_protected`）を迂回して、支援技術からだけ
+  親フォルダーを操作対象にできてしまう。
+- **公開した契約と操作を食い違わせない**。ツリーはルートの `CanSelectMultiple` が偽なので、他の
+  ノードが選ばれている状態の `AddToSelection` は `UIA_E_INVALIDOPERATION` で断る（結果が単独選択に
+  一致する場合だけ受理する）。素通しすると、単一選択と言いながら `GetSelection` が 2 件返す。
 - **スレッド**: UIA は既定でワーカースレッドからプロバイダを呼ぶ。`ViewState` は UI スレッド単一・
   非再入なので、`ProviderOptions_UseComThreading` を立てて COM のアパートメント（UI スレッドの
   STA）へ寄せてもらう。これを落とすとデータ競合になる。
-- **「該当なし」は失敗ではない**。「そのパターンは持たない」「その方向に要素は無い」は UIA の規約で
-  S_OK ＋ 出力 NULL。windows-rs の `_Impl` は戻り値が `Result<I>` で NULL を表現できないため、
-  コード 0 の `Error`（`windows::core::Error::empty()`）を返して出力を書かせない。
+- **「該当なし」は失敗 HRESULT で返す**。UIA の規約では「そのパターンは持たない」「その方向に要素は
+  無い」は本来 S_OK ＋ 出力 NULL だが、windows-rs 0.62.2 の `#[implement]` は戻り値が `Result<I>` で
+  NULL を表現できず、`Err` のとき**出力へ何も書かずに**その HRESULT を返す。ここでコード 0 の
+  `Error::empty()` を返すと「S_OK なのに出力が未初期化」になり、[out] は呼び出し元が初期化しない
+  前提の COM 規約に反する（呼び出し元がごみポインタを COM インターフェースとして使い得る）。
+  代わりに `E_NOTIMPL` を返す——失敗時に [out] を読むことは規約で禁じられているので安全側に倒れ、
+  UIAutomationCore から見た結果は S_OK ＋ NULL と同じになる（実測で確認）。
 
 ### バーの項目の公開（`accessibility/bar.rs` ＋ 各バーの `accessible.rs`）
 

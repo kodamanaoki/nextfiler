@@ -1,7 +1,8 @@
 //! 行（一覧の項目 / ツリーのノード）のプロバイダ（#1223）。
 //!
-//! `ViewState` は持たず、HWND と表示順インデックスだけを握る。数万件のうち UIA が要求した行の
-//! ぶんだけ作られ、クライアントが手放した時点で消える（[`uia`](super) モジュール冒頭「遅延生成」）。
+//! `ViewState` は持たず、HWND・表示順インデックス・生成時の並びの世代だけを握る。数万件のうち
+//! UIA が要求した行のぶんだけ作られ、クライアントが手放した時点で消える
+//! （[`uia`](super) モジュール冒頭「遅延生成」）。
 //!
 //! | パターン | 意味 | 条件 |
 //! | --- | --- | --- |
@@ -9,11 +10,16 @@
 //! | Invoke | 開く（フォルダーは進入、ファイルは実行） | 常時 |
 //! | ScrollItem | 画面内へスクロール | 常時 |
 //! | ExpandCollapse | 展開・折りたたみ | ツリーの展開し得るノード |
-//! | Toggle | 操作対象チェック（#480） | 一覧（List / Grid） |
+//! | Toggle | 操作対象チェック（#480） | 一覧（List / Grid）の `..` 以外 |
 //!
 //! 操作はすべて**利用者の操作と同じ経路**へ流す。展開はキー操作と同じ
 //! [`input::on_tree_toggle`] を通し（子が未ロードなら遅延ロードが要るため、可視状態だけを変える
-//! `expand_node` では中身が空のまま開く）、実行は Enter と同じ `ILVN_ITEM_ACTIVATED` を親へ送る。
+//! `expand_node` では中身が空のまま開く）、実行は Enter と同じ `ILVN_ITEM_ACTIVATED` を親へ送り、
+//! チェックは [`ItemListController::on_toggle_check`] を通す（`SelectionManager` を直接触ると
+//! `..` の保護規約を迂回する）。
+//!
+//! 公開した契約と操作も食い違わせない。ツリーはルートが `CanSelectMultiple = false` を返すので、
+//! 他のノードが選ばれている状態の `AddToSelection` は `UIA_E_INVALIDOPERATION` で断る。
 
 use super::*;
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -45,11 +51,16 @@ use windows::core::{IUnknown, implement};
 pub(super) struct RowProvider {
     hwnd: HWND,
     index: usize,
+    generation: Generation,
 }
 
 impl RowProvider {
-    pub(super) fn new(hwnd: HWND, index: usize) -> Self {
-        Self { hwnd, index }
+    pub(super) fn new(hwnd: HWND, index: usize, generation: Generation) -> Self {
+        Self {
+            hwnd,
+            index,
+            generation,
+        }
     }
 }
 
@@ -59,18 +70,28 @@ impl RowProvider_Impl {
         Element::Row(self.index)
     }
 
-    /// `ViewState` を読んで `f` を適用する。ビューが既に無ければ `UIA_E_ELEMENTNOTAVAILABLE`。
+    /// `ViewState` を読んで `f` を適用する。
+    ///
+    /// ビューが既に無い場合と、**並びが作成時から変わっている**場合は
+    /// `UIA_E_ELEMENTNOTAVAILABLE`。クライアントはこのプロバイダを並べ替え・フィルタ・
+    /// 差し替えを跨いで握り続けるが、表示順インデックスの指す先はそこで変わる。素通しすると
+    /// 「同じ要素」のつもりで別の項目を読み・選択し・**別のファイルを開く**（#1223 レビュー）。
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
     ) -> windows::core::Result<R> {
-        f(unsafe { live_state(self.hwnd) }?)
+        let state = unsafe { live_state(self.hwnd) }?;
+        if Generation::new(state.selection.structure_epoch()) != self.generation {
+            return Err(element_not_available());
+        }
+        f(state)
     }
 
     /// 行が今も存在することを確かめてから `f` を適用する。
     ///
-    /// クライアントは古いプロバイダを握り続ける。件数が減った後の呼び出しを弾かないと、
-    /// 範囲外の index で `SelectionManager` を操作してしまう。
+    /// 世代が同じでも件数だけが減ることはある（`set_count` は世代を進めるので実際には
+    /// 前段で弾かれるが、範囲チェックを外すと `SelectionManager` を範囲外の index で操作する
+    /// 経路が残る）。
     fn with_live_row<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
@@ -81,6 +102,19 @@ impl RowProvider_Impl {
                 return Err(windows::core::Error::from(E_INVALIDARG));
             }
             f(state)
+        })
+    }
+
+    /// この行がチェック対象にできない保護行（`..`）か。
+    ///
+    /// 判定は利用者操作と同じ [`ItemListController`] の規約を使う。ここで別に書くと、規約が
+    /// 変わったときに支援技術の経路だけ取り残される。
+    fn is_protected_row(&self) -> windows::core::Result<bool> {
+        let index = self.index;
+        self.with_state(|state| {
+            Ok(state.model.as_deref().is_some_and(|model| {
+                crate::presentation::itemviews::controller::is_protected(model, index)
+            }))
         })
     }
 
@@ -158,8 +192,12 @@ impl IRawElementProviderSimple_Impl for RowProvider_Impl {
             UIA_ExpandCollapsePatternId if self.expand_state()? != ExpandCollapseState_LeafNode => {
                 Ok(self.to_interface::<IExpandCollapseProvider>().into())
             }
-            // チェックボックスはツリーには無い（一覧の操作対象集合, #480）。
-            UIA_TogglePatternId if self.with_state(|s| Ok(s.mode != ViewMode::Tree))? => {
+            // チェックボックスはツリーには無い（一覧の操作対象集合, #480）。`..` は利用者操作でも
+            // チェックできないので、支援技術にも「できる」と言わない。
+            UIA_TogglePatternId
+                if self.with_state(|s| Ok(s.mode != ViewMode::Tree))?
+                    && !self.is_protected_row()? =>
+            {
                 Ok(self.to_interface::<IToggleProvider>().into())
             }
             _ => Err(no_value()),
@@ -209,7 +247,12 @@ impl IRawElementProviderFragment_Impl for RowProvider_Impl {
     }
 
     fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
-        i32_array(&self.element().runtime_id().ok_or_else(no_value)?)
+        i32_array(
+            &self
+                .element()
+                .runtime_id(self.generation)
+                .ok_or_else(no_value)?,
+        )
     }
 
     fn BoundingRectangle(&self) -> windows::core::Result<UiaRect> {
@@ -255,9 +298,17 @@ impl ISelectionItemProvider_Impl for RowProvider_Impl {
     }
 
     /// 既存の選択を保ったまま加える（Ctrl クリック相当）。
+    ///
+    /// ツリーは選択が常に 1 つで、ルートの `CanSelectMultiple` も偽を返している。他の項目が
+    /// 選ばれている状態でここを素通しすると、公開した契約と食い違う 2 件選択ができてしまうため
+    /// `UIA_E_INVALIDOPERATION` で断る（自分だけが選ばれている／何も選ばれていないなら、
+    /// 結果が単独選択に一致するので受け付ける）。
     fn AddToSelection(&self) -> windows::core::Result<()> {
         let index = self.index;
         self.with_live_row(|state| {
+            if state.mode == ViewMode::Tree && state.selection.selected_iter().any(|i| i != index) {
+                return Err(invalid_operation());
+            }
             // 既に選択済みなら反転させない（`toggle_select` をそのまま呼ぶと選択が外れる）。
             if state.selection.is_selected(index) {
                 state.selection.set_focus(index);
@@ -339,13 +390,23 @@ impl IScrollItemProvider_Impl for RowProvider_Impl {
 
 impl IToggleProvider_Impl for RowProvider_Impl {
     /// ファイル操作の対象集合（#480 のチェックボックス）を反転する。
+    ///
+    /// `SelectionManager` を直接触らず、利用者操作と同じ [`ItemListController::on_toggle_check`]
+    /// を通す。あちらが持つ `..` の保護規約を迂回すると、支援技術からだけ親フォルダーを操作対象に
+    /// でき、以後のコマンドの対象へ混ざる（#1223 レビュー）。
     fn Toggle(&self) -> windows::core::Result<()> {
         let index = self.index;
         self.with_live_row(|state| {
             if state.mode == ViewMode::Tree {
                 return Err(invalid_operation());
             }
-            state.selection.toggle_check(index);
+            let Some(model) = state.model.as_deref() else {
+                return Err(invalid_operation());
+            };
+            if crate::presentation::itemviews::controller::is_protected(model, index) {
+                return Err(invalid_operation());
+            }
+            ItemListController::on_toggle_check(&mut state.selection, model, index);
             Ok(())
         })?;
         self.invalidate();

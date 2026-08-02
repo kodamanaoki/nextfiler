@@ -56,7 +56,12 @@ fn bounds(hwnd: HWND, element: Element) -> windows::core::Result<UiaRect> {
 
 /// ランタイム ID の SAFEARRAY。
 fn runtime_id(element: Element) -> windows::core::Result<*mut SAFEARRAY> {
-    i32_array(&element.runtime_id().ok_or_else(no_value)?)
+    // ヘッダーは行の並びに依存しないので世代を混ぜない（渡す値は無視される）。
+    i32_array(
+        &element
+            .runtime_id(Generation::new(0))
+            .ok_or_else(no_value)?,
+    )
 }
 
 // ============================================================

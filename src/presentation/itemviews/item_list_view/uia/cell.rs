@@ -32,11 +32,17 @@ pub(super) struct CellProvider {
     hwnd: HWND,
     row: usize,
     column: usize,
+    generation: Generation,
 }
 
 impl CellProvider {
-    pub(super) fn new(hwnd: HWND, row: usize, column: usize) -> Self {
-        Self { hwnd, row, column }
+    pub(super) fn new(hwnd: HWND, row: usize, column: usize, generation: Generation) -> Self {
+        Self {
+            hwnd,
+            row,
+            column,
+            generation,
+        }
     }
 }
 
@@ -49,12 +55,19 @@ impl CellProvider_Impl {
         }
     }
 
-    /// `ViewState` を読んで `f` を適用する。ビューが既に無ければ `UIA_E_ELEMENTNOTAVAILABLE`。
+    /// `ViewState` を読んで `f` を適用する。
+    ///
+    /// ビューが既に無い場合と、**並びが作成時から変わっている**場合は
+    /// `UIA_E_ELEMENTNOTAVAILABLE`（行と同じ規約。[`row`](super::row) を参照）。
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
     ) -> windows::core::Result<R> {
-        f(unsafe { live_state(self.hwnd) }?)
+        let state = unsafe { live_state(self.hwnd) }?;
+        if Generation::new(state.selection.structure_epoch()) != self.generation {
+            return Err(element_not_available());
+        }
+        f(state)
     }
 
     /// このセルに実際に描かれているテキスト。
@@ -120,7 +133,12 @@ impl IRawElementProviderFragment_Impl for CellProvider_Impl {
     }
 
     fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
-        i32_array(&self.element().runtime_id().ok_or_else(no_value)?)
+        i32_array(
+            &self
+                .element()
+                .runtime_id(self.generation)
+                .ok_or_else(no_value)?,
+        )
     }
 
     fn BoundingRectangle(&self) -> windows::core::Result<UiaRect> {

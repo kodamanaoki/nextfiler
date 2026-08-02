@@ -33,10 +33,20 @@
 //!
 //! # 「該当なし」の返し方
 //!
-//! UIA の規約では「そのパターンは持たない」「その方向に要素は無い」は**失敗ではなく S_OK ＋
-//! 出力 NULL** で表す。windows-rs の `_Impl` トレイトは戻り値が `Result<I>` で NULL を表現
-//! できないため、コード 0 の `Error`（[`no_value`]）を返して出力を書かせない形にする。
-//! 呼び出し元の UIAutomationCore は出力を NULL で初期化してから呼ぶ。
+//! UIA の規約では「そのパターンは持たない」「その方向に要素は無い」は本来 **S_OK ＋ 出力 NULL**。
+//! だが windows-rs 0.62.2 の `#[implement]` が生成する vtable は、戻り値が `Result<I>` で NULL を
+//! 表現できず、しかも `Err` のとき**出力へ何も書かずに**その HRESULT を返す。ここでコード 0 の
+//! `Error`（`Error::empty()`）を返すと「S_OK なのに出力が未初期化のまま」になり、[out] 引数は
+//! 呼び出し元が初期化しない前提の COM 規約に反する——呼び出し元がごみポインタを COM
+//! インターフェースとして使い得る。
+//!
+//! そこで[`no_value`] は**失敗 HRESULT（`E_NOTIMPL`）**を返す。失敗時に [out] 引数を読むことは
+//! COM 規約で禁じられているので、書かないままでも安全側に倒れる。UIAutomationCore はこれを
+//! 「そのパターン無し」「その方向に要素なし」として扱い、木の走査もパターンの解決も S_OK ＋ NULL
+//! を返した場合と同じ結果になる（実測で確認）。
+//!
+//! ビューが既に無い場合だけは意味が違うので、[`element_not_available`] で
+//! `UIA_E_ELEMENTNOTAVAILABLE` を返して区別する。
 
 // UIA のプロパティ ID・パターン ID は windows-rs でも `UIA_NamePropertyId` のような
 // キャメルケースの定数として生成されている。`match` の腕に定数を書くとこの lint が鳴るが、
@@ -50,7 +60,7 @@ mod root;
 mod row;
 
 use super::*;
-use model::{Element, Shape};
+use model::{Element, Generation, Shape};
 use windows::Win32::Foundation::{POINT, RECT, VARIANT_BOOL};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
@@ -80,12 +90,12 @@ const PROVIDER_OPTIONS: ProviderOptions =
 // 共通ヘルパー
 // ============================================================
 
-/// 「該当なし」を S_OK ＋ 出力 NULL で返すための `Err` 値（モジュール冒頭「『該当なし』の返し方」）。
+/// 「そのパターンは持たない」「その方向に要素は無い」（モジュール冒頭「『該当なし』の返し方」）。
 ///
-/// 名前に反して失敗ではない。`windows::core::Error::empty()` のコードは `S_OK` で、`_Impl` の
-/// vtable ラッパーは `Err` のとき出力を書かずにそのコードを返す。
+/// 本来の規約は S_OK ＋ 出力 NULL だが、windows-rs では出力へ NULL を書けない。失敗 HRESULT なら
+/// 呼び出し元が [out] を読まないことが規約で保証されるので、こちらへ倒す。
 fn no_value() -> windows::core::Error {
-    windows::core::Error::empty()
+    windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL)
 }
 
 /// ビューが既に無いことを表す HRESULT。
@@ -104,6 +114,17 @@ unsafe fn live_state<'a>(hwnd: HWND) -> windows::core::Result<&'a mut ViewState>
         return Err(element_not_available());
     }
     unsafe { state_mut(hwnd) }.ok_or_else(element_not_available)
+}
+
+/// 現在の並びの世代。
+///
+/// 行・セルのプロバイダは生成時のこの値を覚え、呼ばれるたびに突き合わせる（[`Generation`]）。
+/// ビューが既に無ければ既定値を返す——どのみち以後の呼び出しは
+/// [`element_not_available`] で弾かれる。
+fn current_generation(hwnd: HWND) -> Generation {
+    Generation::new(
+        unsafe { live_state(hwnd) }.map_or(0, |state| state.selection.structure_epoch()),
+    )
 }
 
 /// 現在の `ViewState` から木の形を採る。
@@ -137,13 +158,19 @@ fn roles_at(
 // ============================================================
 
 /// 要素に対応するフラグメントプロバイダをその場で作る（モジュール冒頭「遅延生成」）。
+///
+/// 行とセルには**その時点の並びの世代**を焼き込む。以後の呼び出しでは現在の世代と突き合わせ、
+/// 食い違えば `UIA_E_ELEMENTNOTAVAILABLE` にする。並べ替え・フィルタ・同件数の差し替えで添字の
+/// 指す先が変わったあと、クライアントが握ったままの要素を操作して**別のファイルを開く**のを防ぐ。
 fn fragment_for(hwnd: HWND, element: Element) -> IRawElementProviderFragment {
     match element {
         Element::Root => root::RootProvider::new(hwnd).into(),
         Element::Header => header::HeaderProvider::new(hwnd).into(),
         Element::HeaderItem(column) => header::HeaderItemProvider::new(hwnd, column).into(),
-        Element::Row(index) => row::RowProvider::new(hwnd, index).into(),
-        Element::Cell { row, column } => cell::CellProvider::new(hwnd, row, column).into(),
+        Element::Row(index) => row::RowProvider::new(hwnd, index, current_generation(hwnd)).into(),
+        Element::Cell { row, column } => {
+            cell::CellProvider::new(hwnd, row, column, current_generation(hwnd)).into()
+        }
     }
 }
 

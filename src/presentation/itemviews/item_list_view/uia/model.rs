@@ -73,17 +73,50 @@ impl Element {
     ///
     /// 先頭の [`UiaAppendRuntimeId`] は「この配列の前にホスト（HWND）の ID を継ぎ足せ」という
     /// 予約値。これを付けないと別ウィンドウの同じ行と ID が衝突する。
-    pub(super) fn runtime_id(self) -> Option<Vec<i32>> {
+    ///
+    /// 行とセルには**並びの世代**（`SelectionManager::structure_epoch`）を混ぜる。表示順
+    /// インデックスは並べ替え・フィルタ・同件数の差し替えで指す先が変わるので、これを入れないと
+    /// 「別の項目なのに同じ ID」になり、クライアントは同一要素だと信じて操作してしまう。世代を
+    /// 混ぜておけば、並びが変わった時点で ID が変わり、UIA からは別の要素として扱われる
+    /// （併せて [`Generation`] の突き合わせが古いプロバイダを無効化する）。
+    ///
+    /// ヘッダーは行の並びに依存しないので世代を混ぜない。
+    pub(super) fn runtime_id(self, generation: Generation) -> Option<Vec<i32>> {
+        let tag = generation.tag();
         let tail = match self {
             Element::Root => return None,
             Element::Header => vec![KIND_HEADER],
             Element::HeaderItem(column) => vec![KIND_HEADER_ITEM, column as i32],
-            Element::Row(index) => vec![KIND_ROW, index as i32],
-            Element::Cell { row, column } => vec![KIND_CELL, row as i32, column as i32],
+            Element::Row(index) => vec![KIND_ROW, tag, index as i32],
+            Element::Cell { row, column } => vec![KIND_CELL, tag, row as i32, column as i32],
         };
         let mut id = vec![UiaAppendRuntimeId as i32];
         id.extend(tail);
         Some(id)
+    }
+}
+
+/// 並びの世代（`SelectionManager::structure_epoch`）。
+///
+/// 行・セルのプロバイダは表示順インデックスで要素を指すが、その添字が**何を指していたか**は
+/// 並びが変わると失われる。生成時の世代を覚えておき、呼ばれるたびに現在の世代と突き合わせる
+/// ことで、「並べ替え後に古い要素を操作して別のファイルを開く」を防ぐ。
+///
+/// 安定 ID による再解決は採らない。`ItemModel::visible_index_of` は線形走査で、数万件の
+/// フォルダーでは 1 要素あたり O(n) になって走査全体が O(n²) に落ちる。ツリーモデルはそもそも
+/// `ItemModel::stable_id` を上書きしていない（既定の表示順インデックスが返る）。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) struct Generation(u64);
+
+impl Generation {
+    pub(super) fn new(epoch: u64) -> Self {
+        Generation(epoch)
+    }
+
+    /// ランタイム ID へ混ぜる値。`i32` へ畳むので 2^32 世代ごとに巡回するが、区別が要るのは
+    /// 隣り合う世代だけなので実害は無い。
+    fn tag(self) -> i32 {
+        self.0 as u32 as i32
     }
 }
 
@@ -354,12 +387,19 @@ mod tests {
         v
     }
 
+    /// テスト用の世代。
+    fn generation(n: u64) -> Generation {
+        Generation::new(n)
+    }
+
     #[test]
     fn runtime_ids_are_prefixed_so_the_host_id_is_appended() {
         // ルートはホスト（HWND）の ID をそのまま使うので自前の ID を持たない。
-        assert_eq!(Element::Root.runtime_id(), None);
+        assert_eq!(Element::Root.runtime_id(generation(0)), None);
         for element in all_elements().into_iter().filter(|e| *e != Element::Root) {
-            let id = element.runtime_id().expect("ルート以外は ID を持つ");
+            let id = element
+                .runtime_id(generation(0))
+                .expect("ルート以外は ID を持つ");
             // 先頭を落とすと別ウィンドウの同じ行と ID が衝突する。
             assert_eq!(id[0], UiaAppendRuntimeId as i32, "{element:?}");
         }
@@ -370,7 +410,7 @@ mod tests {
         let ids: Vec<_> = all_elements()
             .into_iter()
             .filter(|e| *e != Element::Root)
-            .map(|e| (e, e.runtime_id().unwrap()))
+            .map(|e| (e, e.runtime_id(generation(0)).unwrap()))
             .collect();
         for (i, (a, id_a)) in ids.iter().enumerate() {
             for (b, id_b) in &ids[i + 1..] {
@@ -379,8 +419,31 @@ mod tests {
         }
         // 「0 列目のヘッダー項目」と「行 0」は数字が同じでも別要素＝種別タグで分かれる。
         assert_ne!(
-            Element::HeaderItem(0).runtime_id(),
-            Element::Row(0).runtime_id()
+            Element::HeaderItem(0).runtime_id(generation(0)),
+            Element::Row(0).runtime_id(generation(0))
+        );
+    }
+
+    #[test]
+    fn rows_and_cells_get_a_new_runtime_id_when_the_order_changes() {
+        // 並べ替え・フィルタ・同件数の差し替えで、同じ添字が別の項目を指すようになる。ID が
+        // 据え置きだとクライアントは同一要素だと信じて操作する（別ファイルを開く）。
+        assert_ne!(
+            Element::Row(5).runtime_id(generation(1)),
+            Element::Row(5).runtime_id(generation(2))
+        );
+        assert_ne!(
+            Element::Cell { row: 5, column: 2 }.runtime_id(generation(1)),
+            Element::Cell { row: 5, column: 2 }.runtime_id(generation(2))
+        );
+        // ヘッダーは行の並びに依存しない。世代で ID を変えると無意味に作り直させる。
+        assert_eq!(
+            Element::Header.runtime_id(generation(1)),
+            Element::Header.runtime_id(generation(2))
+        );
+        assert_eq!(
+            Element::HeaderItem(1).runtime_id(generation(1)),
+            Element::HeaderItem(1).runtime_id(generation(2))
         );
     }
 
