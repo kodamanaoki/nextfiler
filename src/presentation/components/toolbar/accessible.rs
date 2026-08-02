@@ -130,7 +130,11 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                     bar_visible,
                     ..Default::default()
                 }),
-                rect: layout.map(|l| state.layouts[l].rect),
+                // 配置は `get` で引く。`layout_index_of` が返す添字の妥当性は
+                // 「`layouts.len() == primary_shown + 1`」という `recompute_layout` の不変条件に
+                // 依存しており、添字アクセスだとそこが崩れた瞬間に支援技術の問い合わせで
+                // パニックする（＝アプリが落ちる）。
+                rect: layout.and_then(|l| state.layouts.get(l)).map(|l| l.rect),
                 action: available.then(|| action.clone()),
             }
         })

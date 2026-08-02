@@ -366,6 +366,56 @@ mod tests {
         assert_eq!(next_focus(&s, 1), Some(0));
     }
 
+    /// 押下で起きることは、押したボタンの `IDM_*` を送ることだけ。ここがずれると、支援技術
+    /// （#1222）やキーボードからの実行が別のコマンドを走らせる。
+    #[test]
+    fn activation_carries_the_command_of_the_pressed_button() {
+        let mut s = state_with(&[true, true]);
+        s.buttons[0].id = 42;
+        s.buttons[1].id = 43;
+        let window = HWND(std::ptr::null_mut());
+        assert_eq!(
+            unsafe { activation_for(&s, window, 0) },
+            Some(Activation::Command(42))
+        );
+        assert_eq!(
+            unsafe { activation_for(&s, window, 1) },
+            Some(Activation::Command(43))
+        );
+    }
+
+    #[test]
+    fn disabled_buttons_do_not_activate() {
+        // グレーアウトしたボタンは、どの入口から来ても実行されない。
+        let s = state_with(&[false, true]);
+        assert_eq!(
+            unsafe { activation_for(&s, HWND(std::ptr::null_mut()), 0) },
+            None
+        );
+    }
+
+    #[test]
+    fn the_overflow_slot_opens_the_menu_instead_of_sending_a_command() {
+        // 「…」の配置は主ボタンの次。ここを `buttons.len()` で引くと、幅不足でボタンが
+        // 落ちているときにコマンドを 1 個ぶんずらして実行してしまう。
+        let s = state_with(&[true, true]);
+        let overflow = s.overflow_index();
+        assert!(matches!(
+            unsafe { activation_for(&s, HWND(std::ptr::null_mut()), overflow) },
+            Some(Activation::Overflow { .. })
+        ));
+    }
+
+    #[test]
+    fn slots_without_a_button_activate_nothing() {
+        // 配置に無い添字（幅で落ちたボタンを指す）では何も起こさない。
+        let s = state_with(&[true, true]);
+        assert_eq!(
+            unsafe { activation_for(&s, HWND(std::ptr::null_mut()), 99) },
+            None
+        );
+    }
+
     #[test]
     fn unfocused_left_starts_at_the_last_slot() {
         let s = state_with(&[true, true]);
