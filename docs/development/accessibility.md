@@ -33,7 +33,7 @@ UI Automation のネイティブプロバイダは、要素 1 つにつきプロ
 増やさずに行を公開できるため、こちらを採る。ナレーター / NVDA は UIAutomationCore の
 MSAA-UIA ブリッジ経由でこの内容を読む。
 
-UIA ネイティブ化（Selection / Table / ExpandCollapse パターンの実装）は後続 Issue の課題。
+UIA ネイティブ化（Selection / Table / ExpandCollapse パターンの実装）は #1223 の課題。
 
 ## 実装
 
@@ -108,7 +108,7 @@ pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -WatchEvents 10
 Phase 1 で公開しているのは上表のとおり。以下は**未対応**（後続 Issue）。
 
 - コマンドバーのボタン・タブバーのタブ・パンくずのセグメント・ドライブバーの項目は、帯そのものに
-  名前が付くだけで**個々の項目は要素として存在しない**。
+  名前が付くだけで**個々の項目は要素として存在しない**。→ #1222
 - Tab キーによるフォーカス巡回は「ツリー ↔ 各ペイン」のみ（メインループに `IsDialogMessageW` が
   無いため `WS_TABSTOP` は効かない）。バー類はキーボードで到達できない。→ #827
-- UIA ネイティブプロバイダ化（Selection / Table / ExpandCollapse などのパターン対応）。
+- UIA ネイティブプロバイダ化（Selection / Table / ExpandCollapse などのパターン対応）。→ #1223
