@@ -1374,64 +1374,493 @@ fn test_sharepoint_file_name_is_decoded() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// display_path → from_string 往復変換テスト
-// RegisteredFolder の保存・復元で使われるシリアライズ経路を保証する
+// to_canonical_url → from_string 往復変換テスト（表駆動, #712）
+//
+// canonical URL は RegisteredFolder の保存・復元や履歴・タブの永続化で使う
+// シリアライズ経路で、全バリアントが「値 → URL → 値」で元へ戻る必要がある。
+// スキームごとに個別テストをコピペで増やすと検証の粒度がばらつくため、
+// 1 行 = 1 ケースの表へ集約する。
+//
+// 各行は期待 canonical 文字列を必ず持つ。往復だけを見る検証は生成側と解析側が
+// 同時に変われば緑のままで、永続化フォーマットの破壊的変更（＝既存の設定
+// ファイルが読めなくなる）を素通しするため、文字列そのものも固定する。
+//
+// 新しいスキームを足すときは `round_trip_cases()` へ 1 行足す。足し忘れは
+// `round_trip_cases_cover_every_variant` が赤で知らせる。
 // ─────────────────────────────────────────────────────────────────────
 
+/// canonical URL 往復の 1 ケース。
+struct RoundTripCase {
+    /// どの行で落ちたかを失敗メッセージに出すための名前。
+    name: &'static str,
+    /// 検証対象の値。
+    path: VirtualPath,
+    /// `path.to_canonical_url()` が返すべき文字列。`from_string()` の入力も兼ねる。
+    canonical: &'static str,
+}
+
+fn rt(name: &'static str, path: VirtualPath, canonical: &'static str) -> RoundTripCase {
+    RoundTripCase {
+        name,
+        path,
+        canonical,
+    }
+}
+
+fn round_trip_cases() -> Vec<RoundTripCase> {
+    vec![
+        // ─── Physical ───────────────────────────────────────────────
+        rt(
+            "physical_directory",
+            VirtualPath::Physical(PathBuf::from(r"C:\Users\foo\Documents")),
+            "file:///C:/Users/foo/Documents",
+        ),
+        // スペースは %20 になり、ドライブレターのコロンは保持される。
+        rt(
+            "physical_space_in_segment",
+            VirtualPath::Physical(PathBuf::from(r"C:\Users\foo\My Documents")),
+            "file:///C:/Users/foo/My%20Documents",
+        ),
+        // UNC は authority 形式（`file://server/share`）で表す。
+        rt(
+            "physical_unc_share",
+            VirtualPath::Physical(PathBuf::from(r"\\server\share\folder")),
+            "file://server/share/folder",
+        ),
+        // ─── Archive ────────────────────────────────────────────────
+        rt(
+            "archive_internal_file",
+            VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\data.zip"))),
+                internal_path: PathBuf::from(r"folder\file.txt"),
+            },
+            "archive:///C:/data.zip!/folder/file.txt",
+        ),
+        // ルートは末尾の `/` まで含めて `!/` 境界（#1203）。
+        rt(
+            "archive_root",
+            VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\data.zip"))),
+                internal_path: PathBuf::new(),
+            },
+            "archive:///C:/data.zip!/",
+        ),
+        // 親ディレクトリ名が `!` で終わる合法 Windows パスでも、archive_path 側が
+        // percent-encode されるため `!/` 区切りと衝突しない。
+        rt(
+            "archive_bang_in_parent_dir",
+            VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\bang!\data.zip"))),
+                internal_path: PathBuf::from("x"),
+            },
+            "archive:///C:/bang%21/data.zip!/x",
+        ),
+        // ─── Shell ──────────────────────────────────────────────────
+        rt(
+            "shell_clsid",
+            VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
+            "shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ),
+        // ─── SharePoint ─────────────────────────────────────────────
+        rt(
+            "sharepoint_document_library",
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
+                    .to_string(),
+            },
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports",
+        ),
+        rt(
+            "sharepoint_site_root",
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+            },
+            "https://contoso.sharepoint.com/sites/Team",
+        ),
+        // `/:f:/s/` 形式の共有リンクは正規化をスキップして格納される。
+        rt(
+            "sharepoint_sharing_link",
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx".to_string(),
+            },
+            "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx",
+        ),
+        // ─── OneDrive ───────────────────────────────────────────────
+        rt(
+            "onedrive_consumer",
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents/folder".to_string(),
+            },
+            "https://onedrive.live.com/Documents/folder",
+        ),
+        rt(
+            "onedrive_business",
+            VirtualPath::OneDrive {
+                url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
+                    .to_string(),
+            },
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder",
+        ),
+        // ─── GoogleDrive ────────────────────────────────────────────
+        // id:表示名 のチェーン。表示名だけがエンコードされる（PartialEq は id で比較）。
+        rt(
+            "gdrive_id_name_chain",
+            VirtualPath::GoogleDrive {
+                segments: vec![
+                    ("root".to_string(), "Google Drive".to_string()),
+                    ("1AbC".to_string(), "年次 報告".to_string()),
+                ],
+            },
+            "gdrive://root:Google%20Drive/1AbC:%E5%B9%B4%E6%AC%A1%20%E5%A0%B1%E5%91%8A",
+        ),
+        // ─── Dropbox ────────────────────────────────────────────────
+        rt(
+            "dropbox_home",
+            VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home/Work".to_string(),
+            },
+            "https://www.dropbox.com/home/Work",
+        ),
+        // ─── Box ────────────────────────────────────────────────────
+        rt(
+            "box_id_name_chain",
+            VirtualPath::Box {
+                segments: vec![
+                    ("0".to_string(), "Box".to_string()),
+                    ("12345".to_string(), "フォルダ1".to_string()),
+                ],
+            },
+            "box://0:Box/12345:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801",
+        ),
+        // ─── Sftp ───────────────────────────────────────────────────
+        rt(
+            "sftp_absolute_path",
+            sample_sftp("/home/alice/docs"),
+            "sftp://alice@example.com:22/home/alice/docs",
+        ),
+        rt(
+            "sftp_root",
+            sample_sftp("/"),
+            "sftp://alice@example.com:22/",
+        ),
+        rt(
+            "sftp_custom_port",
+            VirtualPath::Sftp {
+                host: "10.0.0.5".to_string(),
+                port: 2222,
+                user: "bob".to_string(),
+                path: "/srv/data".to_string(),
+            },
+            "sftp://bob@10.0.0.5:2222/srv/data",
+        ),
+        rt(
+            "sftp_space_and_multibyte",
+            sample_sftp("/home/alice/My Docs/資料"),
+            "sftp://alice@example.com:22/home/alice/My%20Docs/%E8%B3%87%E6%96%99",
+        ),
+        // 空ユーザーでも canonical は `@` を残す（FTP / WebDAV は落とす）。
+        // 往復するので永続化は壊れないが、生成側の分岐が揃っていないことを固定する。
+        rt(
+            "sftp_empty_user_keeps_at_sign",
+            VirtualPath::Sftp {
+                host: "example.com".to_string(),
+                port: 22,
+                user: String::new(),
+                path: "/home".to_string(),
+            },
+            "sftp://@example.com:22/home",
+        ),
+        // ─── Ftp / Ftps ─────────────────────────────────────────────
+        rt(
+            "ftp_plain",
+            sample_ftp("/pub/files", false),
+            "ftp://alice@example.com:21/pub/files",
+        ),
+        rt(
+            "ftps_secure",
+            sample_ftp("/pub/files", true),
+            "ftps://alice@example.com:21/pub/files",
+        ),
+        rt(
+            "ftp_root",
+            sample_ftp("/", false),
+            "ftp://alice@example.com:21/",
+        ),
+        // user@ 省略時は空ユーザー。canonical でも `@` を出さない（匿名接続の入口）。
+        rt(
+            "ftp_empty_user",
+            VirtualPath::Ftp {
+                host: "example.com".to_string(),
+                port: 21,
+                user: String::new(),
+                path: "/pub".to_string(),
+                secure: false,
+            },
+            "ftp://example.com:21/pub",
+        ),
+        rt(
+            "ftps_custom_port_and_multibyte",
+            VirtualPath::Ftp {
+                host: "10.0.0.5".to_string(),
+                port: 2121,
+                user: "bob".to_string(),
+                path: "/data/My Docs/資料".to_string(),
+                secure: true,
+            },
+            "ftps://bob@10.0.0.5:2121/data/My%20Docs/%E8%B3%87%E6%96%99",
+        ),
+        // ─── WebDav / Davs ──────────────────────────────────────────
+        rt(
+            "webdav_plain",
+            sample_webdav("/dav/files", false),
+            "webdav://alice@cloud.example.com:80/dav/files",
+        ),
+        rt(
+            "davs_secure",
+            sample_webdav("/dav/files", true),
+            "davs://alice@cloud.example.com:443/dav/files",
+        ),
+        rt(
+            "davs_root",
+            sample_webdav("/", true),
+            "davs://alice@cloud.example.com:443/",
+        ),
+        rt(
+            "davs_empty_user",
+            VirtualPath::WebDav {
+                host: "nas.local".to_string(),
+                port: 5006,
+                user: String::new(),
+                path: "/dav".to_string(),
+                secure: true,
+            },
+            "davs://nas.local:5006/dav",
+        ),
+        // Nextcloud の深いベースパス（/remote.php/dav/files/USER）もそのまま保持する。
+        rt(
+            "davs_nextcloud_base_path_and_multibyte",
+            VirtualPath::WebDav {
+                host: "cloud.example.com".to_string(),
+                port: 443,
+                user: "alice".to_string(),
+                path: "/remote.php/dav/files/alice/My Docs/資料".to_string(),
+                secure: true,
+            },
+            "davs://alice@cloud.example.com:443/remote.php/dav/files/alice/My%20Docs/%E8%B3%87%E6%96%99",
+        ),
+        // ─── Search（#482 / #650 / #800 / #941 / #1026） ────────────
+        rt(
+            "search_local_base_term",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+                super::SearchQuery::new("report"),
+            ),
+            "search://file:///C:/Users/foo?q=report",
+        ),
+        // 検索語のスペース・マルチバイトはパーセントエンコードされる。
+        rt(
+            "search_term_space_and_multibyte",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\My Docs")),
+                super::SearchQuery::new("年次 報告"),
+            ),
+            "search://file:///C:/My%20Docs?q=%E5%B9%B4%E6%AC%A1%20%E5%A0%B1%E5%91%8A",
+        ),
+        rt(
+            "search_term_with_type_and_modified_since",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+                super::SearchQuery::parse_omnibar_text("report type:image after:2026-01-01"),
+            ),
+            "search://file:///C:/Users/foo?q=report&type=image&modified_since=2026-01-01",
+        ),
+        // 検索語なし・種類だけの条件でも往復する（`q=` は空で残る）。
+        rt(
+            "search_type_only",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+                super::SearchQuery {
+                    file_type: Some(super::TypeFilter::Extension("pdf".into())),
+                    ..Default::default()
+                },
+            ),
+            "search://file:///C:/Users/foo?q=&type=pdf",
+        ),
+        rt(
+            "search_term_with_type_and_content",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\src")),
+                super::SearchQuery::parse_omnibar_text("report type:rs content:VirtualPath"),
+            ),
+            "search://file:///C:/src?q=report&type=rs&content=VirtualPath",
+        ),
+        rt(
+            "search_content_only",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\src")),
+                super::SearchQuery {
+                    content: "TODO".into(),
+                    ..Default::default()
+                },
+            ),
+            "search://file:///C:/src?q=&content=TODO",
+        ),
+        rt(
+            "search_empty_folders_only",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\work")),
+                super::SearchQuery {
+                    empty_folders: true,
+                    ..Default::default()
+                },
+            ),
+            "search://file:///C:/work?q=&empty=folders",
+        ),
+        rt(
+            "search_empty_folders_with_other_filters",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\work")),
+                super::SearchQuery::parse_omnibar_text("tmp after:2026-01-01 empty:folders"),
+            ),
+            "search://file:///C:/work?q=tmp&modified_since=2026-01-01&empty=folders",
+        ),
+        // base 自身がクエリを持つ場合は `base=` へ退避して境界の衝突を避ける（#1026）。
+        rt(
+            "search_sharepoint_sharing_link_base",
+            search_of(
+                VirtualPath::SharePoint {
+                    url: "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd".to_string(),
+                },
+                super::SearchQuery::new("report"),
+            ),
+            "search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report",
+        ),
+        // 退避形式でも詳細フィルタ（#650 / #800）が後続する。
+        rt(
+            "search_sharing_link_base_with_all_filters",
+            search_of(
+                VirtualPath::SharePoint {
+                    url: "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd".to_string(),
+                },
+                super::SearchQuery::parse_omnibar_text(
+                    "report type:pdf after:2026-01-01 content:VirtualPath",
+                ),
+            ),
+            "search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report&type=pdf&modified_since=2026-01-01&content=VirtualPath",
+        ),
+        rt(
+            "search_dropbox_base_with_query",
+            search_of(
+                VirtualPath::Dropbox {
+                    url: "https://www.dropbox.com/home/Work?role=personal".to_string(),
+                },
+                super::SearchQuery::new("報告 書"),
+            ),
+            "search://?base=https%3A%2F%2Fwww.dropbox.com%2Fhome%2FWork%3Frole%3Dpersonal&q=%E5%A0%B1%E5%91%8A%20%E6%9B%B8",
+        ),
+        // 入れ子の search:// も base が必ず `?q=` を含むため退避形式になる。
+        rt(
+            "search_nested_search_base",
+            search_of(
+                search_of(
+                    VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+                    super::SearchQuery::new("report"),
+                ),
+                super::SearchQuery::new("draft"),
+            ),
+            "search://?base=search%3A%2F%2Ffile%3A%2F%2F%2FC%3A%2FUsers%2Ffoo%3Fq%3Dreport&q=draft",
+        ),
+    ]
+}
+
+fn search_of(base: VirtualPath, query: super::SearchQuery) -> VirtualPath {
+    VirtualPath::Search {
+        base: Box::new(base),
+        query,
+    }
+}
+
+/// 表の網羅チェックに使うバリアント名。ワイルドカード（`_`）を置かないので、
+/// `VirtualPath` にバリアントが増えるとここがコンパイルエラーになり、
+/// 表への追加を強制できる。
+fn variant_key(path: &VirtualPath) -> &'static str {
+    match path {
+        VirtualPath::Physical(_) => "Physical",
+        VirtualPath::Archive { .. } => "Archive",
+        VirtualPath::Shell(_) => "Shell",
+        VirtualPath::SharePoint { .. } => "SharePoint",
+        VirtualPath::OneDrive { .. } => "OneDrive",
+        VirtualPath::GoogleDrive { .. } => "GoogleDrive",
+        VirtualPath::Dropbox { .. } => "Dropbox",
+        VirtualPath::Box { .. } => "Box",
+        VirtualPath::Sftp { .. } => "Sftp",
+        VirtualPath::Ftp { .. } => "Ftp",
+        VirtualPath::WebDav { .. } => "WebDav",
+        VirtualPath::Search { .. } => "Search",
+    }
+}
+
+/// `variant_key` が返し得る全キー。`variant_key` や `VirtualPath` の定義から
+/// 導くと同語反復になるため、独立に列挙する。
+const ALL_VARIANT_KEYS: &[&str] = &[
+    "Physical",
+    "Archive",
+    "Shell",
+    "SharePoint",
+    "OneDrive",
+    "GoogleDrive",
+    "Dropbox",
+    "Box",
+    "Sftp",
+    "Ftp",
+    "WebDav",
+    "Search",
+];
+
 #[test]
-fn test_roundtrip_physical() {
-    let vp = VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo\\Documents"));
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+fn canonical_url_round_trips_for_every_case() {
+    for case in round_trip_cases() {
+        assert_eq!(
+            case.path.to_canonical_url(),
+            case.canonical,
+            "to_canonical_url() が期待と異なる: case={} path={:?}",
+            case.name,
+            case.path
+        );
+        assert_eq!(
+            VirtualPath::from_string(case.canonical),
+            case.path,
+            "from_string() で元の値へ戻らない: case={} url={}",
+            case.name,
+            case.canonical
+        );
+    }
 }
 
 #[test]
-fn test_roundtrip_sharepoint_normal() {
-    let vp = VirtualPath::SharePoint {
-        url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports".to_string(),
-    };
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+fn round_trip_cases_cover_every_variant() {
+    let covered: std::collections::BTreeSet<&str> = round_trip_cases()
+        .iter()
+        .map(|case| variant_key(&case.path))
+        .collect();
+    let expected: std::collections::BTreeSet<&str> = ALL_VARIANT_KEYS.iter().copied().collect();
+    assert_eq!(
+        covered, expected,
+        "round_trip_cases() のバリアント網羅が ALL_VARIANT_KEYS と一致しないこと\
+         （左＝表が覆っているバリアント／右＝覆うべきバリアント）"
+    );
 }
 
 #[test]
-fn test_roundtrip_sharepoint_root() {
-    let vp = VirtualPath::SharePoint {
-        url: "https://contoso.sharepoint.com/sites/Team".to_string(),
-    };
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_sharepoint_sharing_link() {
-    // /:f:/s/ 形式の共有リンクは正規化をスキップして格納される
-    let vp = VirtualPath::SharePoint {
-        url: "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx".to_string(),
-    };
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_onedrive_consumer() {
-    let vp = VirtualPath::OneDrive {
-        url: "https://onedrive.live.com/Documents/folder".to_string(),
-    };
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_onedrive_business() {
-    let vp = VirtualPath::OneDrive {
-        url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
-            .to_string(),
-    };
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_physical_drive() {
-    let vp = VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo\\My Documents"));
-    // スペースは %20 にエンコードされ、ドライブレターのコロンは保持される。
-    assert_eq!(vp.to_canonical_url(), "file:///C:/Users/foo/My%20Documents");
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+fn round_trip_case_names_are_unique() {
+    // 名前が重複すると失敗メッセージから行を特定できなくなる。
+    let cases = round_trip_cases();
+    let unique: std::collections::BTreeSet<&str> = cases.iter().map(|case| case.name).collect();
+    assert_eq!(
+        unique.len(),
+        cases.len(),
+        "round_trip_cases() の name が重複している"
+    );
 }
 
 #[test]
@@ -1441,64 +1870,6 @@ fn test_from_string_file_url_decodes_percent_encoding() {
         VirtualPath::from_string("file:///C:/My%20Docs"),
         VirtualPath::Physical(std::path::PathBuf::from("C:\\My Docs"))
     );
-}
-
-#[test]
-fn test_roundtrip_archive_bang_in_path() {
-    // 親ディレクトリ名が `!` で終わる合法 Windows パスでも、archive_path 側が
-    // percent-encode されるため `!/` 区切りと衝突せず往復できる。
-    let vp = VirtualPath::Archive {
-        archive_path: Box::new(VirtualPath::Physical(std::path::PathBuf::from(
-            "C:\\bang!\\data.zip",
-        ))),
-        internal_path: std::path::PathBuf::from("x"),
-    };
-    assert_eq!(vp.to_canonical_url(), "archive:///C:/bang%21/data.zip!/x");
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_physical_unc() {
-    let vp = VirtualPath::Physical(std::path::PathBuf::from("\\\\server\\share\\folder"));
-    assert_eq!(vp.to_canonical_url(), "file://server/share/folder");
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_archive() {
-    let vp = VirtualPath::Archive {
-        archive_path: Box::new(VirtualPath::Physical(std::path::PathBuf::from(
-            "C:\\data.zip",
-        ))),
-        internal_path: std::path::PathBuf::from("folder\\file.txt"),
-    };
-    assert_eq!(
-        vp.to_canonical_url(),
-        "archive:///C:/data.zip!/folder/file.txt"
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_archive_root() {
-    let vp = VirtualPath::Archive {
-        archive_path: Box::new(VirtualPath::Physical(std::path::PathBuf::from(
-            "C:\\data.zip",
-        ))),
-        internal_path: std::path::PathBuf::new(),
-    };
-    assert_eq!(vp.to_canonical_url(), "archive:///C:/data.zip!/");
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_shell() {
-    let vp = VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
-    assert_eq!(
-        vp.to_canonical_url(),
-        "shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
 }
 
 #[test]
@@ -1991,65 +2362,57 @@ fn test_parse_sharepoint_url_parts_decodes_site_name() {
     );
 }
 
-// #608: OneDrive 疑似ルートの正規化・表示・round-trip。
+// 疑似パス（`scheme://` を値に持つ `Physical`）は正規化・表示・round-trip が同型なので
+// 1 つの表にまとめる。セクションルート（#656/#657/#658）とクラウドサービスのルート
+// （#608/#609）とサイトノードで、canonical は入力そのままになる。
 #[test]
-fn test_onedrive_root_pseudo_path() {
-    let root = VirtualPath::Physical(PathBuf::from("onedrive-root://"));
-
-    // normalize は `//` を畳まず疑似パスを保持する。
-    assert_eq!(root.normalize(), root);
-
-    // アドレスバーはフレンドリ名を表示する。
-    assert_eq!(root.address_bar_path(), "OneDrive");
-
-    // to_canonical_url は file:// 化せず、from_string で復元できる（履歴 round-trip）。
-    let canonical = root.to_canonical_url();
-    assert_eq!(canonical, "onedrive-root://");
-    assert_eq!(VirtualPath::from_string(&canonical), root);
-}
-
-// #609: SharePoint 疑似ルート／サイトノードの正規化・表示・round-trip。
-#[test]
-fn test_sharepoint_root_pseudo_path() {
-    let root = VirtualPath::Physical(PathBuf::from("sharepoint-root://"));
-
-    // normalize は `//` を畳まず疑似パスを保持する。
-    assert_eq!(root.normalize(), root);
-
-    // アドレスバーはフレンドリ名を表示する。
-    assert_eq!(root.address_bar_path(), "SharePoint");
-
-    // to_canonical_url は file:// 化せず、from_string で復元できる（履歴 round-trip）。
-    let canonical = root.to_canonical_url();
-    assert_eq!(canonical, "sharepoint-root://");
-    assert_eq!(VirtualPath::from_string(&canonical), root);
-}
-
-// #656/#657/#658: セクション疑似ルート（pinned:// / drives:// / cloud:// / wsl://）の
-// 正規化・表示・round-trip。
-#[test]
-fn test_section_pseudo_paths() {
+fn pseudo_paths_normalize_display_and_round_trip() {
     for (raw, display) in [
+        // セクションルート。表示名は英語フォールバック（presentation 層で fl! 上書き）。
         ("pinned://", "Pinned"),
         ("drives://", "Drives"),
         ("cloud://", "Cloud Drives"),
         ("wsl://", "WSL"),
+        // クラウドサービスのルート。表示はフレンドリ名。
+        ("onedrive-root://", "OneDrive"),
+        ("sharepoint-root://", "SharePoint"),
+        // SharePoint サイトノードは末尾セグメント（サイト名）を表示する。
+        (
+            "sharepoint-site://contoso.sharepoint.com/sites/Team",
+            "Team",
+        ),
     ] {
         let root = VirtualPath::Physical(PathBuf::from(raw));
 
         // normalize は `//` を畳まず疑似パスを保持する。
-        assert_eq!(root.normalize(), root);
+        assert_eq!(root.normalize(), root, "normalize: raw={}", raw);
 
-        // アドレスバーは英語フォールバック名（presentation 層で fl! 上書き）。
-        assert_eq!(root.address_bar_path(), display);
+        assert_eq!(
+            root.address_bar_path(),
+            display,
+            "address_bar_path: raw={}",
+            raw
+        );
 
-        // to_canonical_url は file:// 化せず、from_string で復元できる（履歴 round-trip）。
+        // to_canonical_url は file:// 化せず素通しし、from_string で復元できる（履歴 round-trip）。
         let canonical = root.to_canonical_url();
-        assert_eq!(canonical, raw);
-        assert_eq!(VirtualPath::from_string(&canonical), root);
+        assert_eq!(canonical, raw, "to_canonical_url: raw={}", raw);
+        assert_eq!(
+            VirtualPath::from_string(&canonical),
+            root,
+            "from_string: raw={}",
+            raw
+        );
+    }
+}
 
-        // 疑似ルートに親はない（PathBuf::parent() の Some("") に落ちない）。
-        assert_eq!(root.parent(), None);
+// #656/#657/#658: セクションルートに親はない（`PathBuf::parent()` の `Some("")` に落ちない）。
+// サービスルート／サイトノードの親は test_service_root_parents_point_to_cloud_section が見る。
+#[test]
+fn section_pseudo_roots_have_no_parent() {
+    for raw in ["pinned://", "drives://", "cloud://", "wsl://"] {
+        let root = VirtualPath::Physical(PathBuf::from(raw));
+        assert_eq!(root.parent(), None, "parent: raw={}", raw);
     }
 }
 
@@ -2088,44 +2451,7 @@ fn test_service_root_parents_point_to_cloud_section() {
     );
 }
 
-#[test]
-fn test_sharepoint_site_pseudo_path() {
-    let site = VirtualPath::Physical(PathBuf::from(
-        "sharepoint-site://contoso.sharepoint.com/sites/Team",
-    ));
-
-    // normalize は `//` を畳まず疑似パスを保持する。
-    assert_eq!(site.normalize(), site);
-
-    // アドレスバーはサイト名（末尾セグメント）を表示する。
-    assert_eq!(site.address_bar_path(), "Team");
-
-    // to_canonical_url は素通しで from_string round-trip できる。
-    let canonical = site.to_canonical_url();
-    assert_eq!(
-        canonical,
-        "sharepoint-site://contoso.sharepoint.com/sites/Team"
-    );
-    assert_eq!(VirtualPath::from_string(&canonical), site);
-}
-
 // ─── Box ────────────────────────────────────────────────────────────────────
-
-#[test]
-fn test_box_canonical_url_round_trip() {
-    let bx = VirtualPath::Box {
-        segments: vec![
-            ("0".to_string(), "Box".to_string()),
-            ("12345".to_string(), "フォルダ1".to_string()),
-        ],
-    };
-    let canonical = bx.to_canonical_url();
-    assert!(canonical.starts_with("box://"));
-    // 表示名は URL エンコードされる
-    assert!(canonical.starts_with("box://0:Box/12345:"));
-    // from_string で元に戻る（PartialEq は id チェーンで比較）
-    assert_eq!(VirtualPath::from_string(&canonical), bx);
-}
 
 #[test]
 fn test_box_empty_scheme_is_root() {
@@ -2201,29 +2527,6 @@ fn test_box_to_input_default_keeps_canonical_url() {
 // ─────────────────────────────────────────────────────────────────────
 // Search（`search://`, #482）のテスト
 // ─────────────────────────────────────────────────────────────────────
-
-#[test]
-fn test_roundtrip_search_local_base() {
-    let vp = VirtualPath::Search {
-        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-        query: super::SearchQuery::new("report"),
-    };
-    assert_eq!(
-        vp.to_canonical_url(),
-        "search://file:///C:/Users/foo?q=report"
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_search_term_with_space_and_multibyte() {
-    // 検索語のスペース・マルチバイト文字はパーセントエンコードされ往復できる
-    let vp = VirtualPath::Search {
-        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\My Docs"))),
-        query: super::SearchQuery::new("年次 報告"),
-    };
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
 
 #[test]
 fn test_from_string_search_native_base_path() {
@@ -2304,19 +2607,6 @@ fn test_search_address_bar_path_roundtrips() {
 // ─── 詳細フィルタ（type / modified_since, #650） ───────────────────────
 
 #[test]
-fn test_roundtrip_search_with_all_filters() {
-    let vp = VirtualPath::Search {
-        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-        query: super::SearchQuery::parse_omnibar_text("report type:image after:2026-01-01"),
-    };
-    assert_eq!(
-        vp.to_canonical_url(),
-        "search://file:///C:/Users/foo?q=report&type=image&modified_since=2026-01-01"
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
 fn test_search_url_omits_unset_filters() {
     // 未指定のフィルタはキーごと省くため、term だけの URL は #482 当時と同一のまま。
     let vp = VirtualPath::Search {
@@ -2327,23 +2617,6 @@ fn test_search_url_omits_unset_filters() {
         vp.to_canonical_url(),
         "search://file:///C:/Users/foo?q=report"
     );
-}
-
-#[test]
-fn test_roundtrip_search_type_only() {
-    // 検索語なし・種類だけの条件も往復できる
-    let vp = VirtualPath::from_string("search://file:///C:/Users/foo?q=&type=pdf");
-    assert_eq!(
-        vp,
-        VirtualPath::Search {
-            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
-            query: super::SearchQuery {
-                file_type: Some(super::TypeFilter::Extension("pdf".into())),
-                ..Default::default()
-            },
-        }
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
 }
 
 #[test]
@@ -2374,37 +2647,6 @@ fn test_from_string_search_ignores_unknown_and_invalid_query_keys() {
 // ─── 内容検索（content, #800） ─────────────────────────────────────────
 
 #[test]
-fn test_roundtrip_search_with_content_filter() {
-    // content= は他条件と併用でき、URL へ書き出し／復元できる。
-    let vp = VirtualPath::Search {
-        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\src"))),
-        query: super::SearchQuery::parse_omnibar_text("report type:rs content:VirtualPath"),
-    };
-    assert_eq!(
-        vp.to_canonical_url(),
-        "search://file:///C:/src?q=report&type=rs&content=VirtualPath"
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_search_content_only() {
-    // 内容条件だけ（term なし）でも往復できる。
-    let vp = VirtualPath::from_string("search://file:///C:/src?q=&content=TODO");
-    assert_eq!(
-        vp,
-        VirtualPath::Search {
-            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\src"))),
-            query: super::SearchQuery {
-                content: "TODO".into(),
-                ..Default::default()
-            },
-        }
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
 fn test_from_string_search_decodes_encoded_content_value() {
     // 空白を含む内容語はパーセントエンコードで往復する。
     let vp = VirtualPath::from_string("search://file:///C:/src?q=&content=hello%20world");
@@ -2421,37 +2663,6 @@ fn test_from_string_search_decodes_encoded_content_value() {
 // ─── 空フォルダー検索（empty, #941） ───────────────────────────────────
 
 #[test]
-fn test_roundtrip_search_empty_folders_only() {
-    // 空フォルダー条件だけ（term なし）でも往復できる。
-    let vp = VirtualPath::from_string("search://file:///C:/work?q=&empty=folders");
-    assert_eq!(
-        vp,
-        VirtualPath::Search {
-            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\work"))),
-            query: super::SearchQuery {
-                empty_folders: true,
-                ..Default::default()
-            },
-        }
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_search_empty_folders_with_other_filters() {
-    // empty= は他条件と併用でき、URL の末尾に付く。
-    let vp = VirtualPath::Search {
-        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\work"))),
-        query: super::SearchQuery::parse_omnibar_text("tmp after:2026-01-01 empty:folders"),
-    };
-    assert_eq!(
-        vp.to_canonical_url(),
-        "search://file:///C:/work?q=tmp&modified_since=2026-01-01&empty=folders"
-    );
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
 fn test_from_string_search_ignores_unknown_empty_value() {
     // `folders` 以外の値は条件なし扱い（URL からもキーごと消える）。
     let vp = VirtualPath::from_string("search://file:///C:/work?q=a&empty=files");
@@ -2464,74 +2675,40 @@ fn test_from_string_search_ignores_unknown_empty_value() {
 
 // ─── base 自身がクエリを持つ場合（#1026） ──────────────────────────────
 
+// base が自分のクエリを持つケースの往復そのものは round_trip_cases() の
+// search_sharepoint_sharing_link_base / search_dropbox_base_with_query が見る。
+// ここでは表が前提にしている 2 点だけを固定する。
 #[test]
-fn test_roundtrip_search_sharepoint_sharing_link_base() {
-    // SharePoint 共有リンクは `?e=xxxx` を保持するため、位置指定のままだと base の
-    // クエリが検索条件の境界と衝突する。base を `base=` へ退避して往復させる。
-    let base = VirtualPath::from_string("https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd");
-    assert!(
-        matches!(base, VirtualPath::SharePoint { .. }),
-        "共有リンクは正規化されず SharePoint として保持されること: {:?}",
-        base
-    );
-    let vp = VirtualPath::Search {
-        base: Box::new(base),
-        query: super::SearchQuery::new("report"),
-    };
-    let url = vp.to_canonical_url();
-    assert_eq!(
-        url,
-        "search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report"
-    );
-    assert_eq!(url.matches('?').count(), 1, "生の `?` は境界の 1 個だけ");
-    assert_eq!(VirtualPath::from_string(&url), vp);
-}
+fn test_search_base_with_own_query_is_escaped_into_base_param() {
+    // (1) 表の行が直に組み立てている base の値が、パーサーの出力と一致すること。
+    //     共有リンクも Dropbox URL も正規化されず入力文字列のまま保持される。
+    for url in [
+        "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd",
+        "https://www.dropbox.com/home/Work?role=personal",
+    ] {
+        let base = VirtualPath::from_string(url);
+        let stored = match &base {
+            VirtualPath::SharePoint { url } | VirtualPath::Dropbox { url } => url,
+            other => panic!("SharePoint / Dropbox として保持されること: {:?}", other),
+        };
+        assert_eq!(stored, url, "base は入力文字列のまま格納されること");
+    }
 
-#[test]
-fn test_roundtrip_search_sharing_link_base_with_all_filters() {
-    // 退避形式でも詳細フィルタ（#650 / #800）が後続し、往復できる。
+    // (2) base を `base=` へ退避するので、生の `?` は検索条件の境界の 1 個だけになる
+    //     （位置指定のままだと base のクエリが境界と衝突する）。
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::from_string(
             "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd",
         )),
-        query: super::SearchQuery::parse_omnibar_text(
-            "report type:pdf after:2026-01-01 content:VirtualPath",
-        ),
-    };
-    let url = vp.to_canonical_url();
-    assert!(url.starts_with("search://?base=https%3A%2F%2Fcontoso.sharepoint.com"));
-    assert!(url.ends_with("&q=report&type=pdf&modified_since=2026-01-01&content=VirtualPath"));
-    assert_eq!(VirtualPath::from_string(&url), vp);
-}
-
-#[test]
-fn test_roundtrip_search_dropbox_base_with_query() {
-    // Dropbox URL は入力文字列をそのまま格納するため、クエリ付きのまま base になり得る。
-    let base = VirtualPath::from_string("https://www.dropbox.com/home/Work?role=personal");
-    assert!(
-        matches!(base, VirtualPath::Dropbox { .. }),
-        "Dropbox URL として保持されること: {:?}",
-        base
-    );
-    let vp = VirtualPath::Search {
-        base: Box::new(base),
-        query: super::SearchQuery::new("報告 書"),
-    };
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
-}
-
-#[test]
-fn test_roundtrip_search_nested_search_base() {
-    // 入れ子の search:// も base が必ず `?q=` を含むため退避形式になる。
-    let inner = VirtualPath::Search {
-        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
         query: super::SearchQuery::new("report"),
     };
-    let vp = VirtualPath::Search {
-        base: Box::new(inner),
-        query: super::SearchQuery::new("draft"),
-    };
-    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+    let url = vp.to_canonical_url();
+    assert_eq!(
+        url.matches('?').count(),
+        1,
+        "生の `?` は境界の 1 個だけ: {}",
+        url
+    );
 }
 
 #[test]
@@ -2812,49 +2989,6 @@ fn sample_sftp(path: &str) -> VirtualPath {
 }
 
 #[test]
-fn test_sftp_canonical_url_round_trip() {
-    let vp = sample_sftp("/home/alice/docs");
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "sftp://alice@example.com:22/home/alice/docs");
-    // to_canonical_url() → from_string() の往復で元に戻る。
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_sftp_round_trip_root() {
-    let vp = sample_sftp("/");
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "sftp://alice@example.com:22/");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_sftp_round_trip_custom_port() {
-    let vp = VirtualPath::Sftp {
-        host: "10.0.0.5".to_string(),
-        port: 2222,
-        user: "bob".to_string(),
-        path: "/srv/data".to_string(),
-    };
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "sftp://bob@10.0.0.5:2222/srv/data");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_sftp_round_trip_space_and_multibyte_in_path() {
-    // path にスペース・日本語を含む場合、canonical URL ではエンコードされ、
-    // from_string でデコードして元へ戻る。
-    let vp = sample_sftp("/home/alice/My Docs/資料");
-    let canonical = vp.to_canonical_url();
-    assert_eq!(
-        canonical,
-        "sftp://alice@example.com:22/home/alice/My%20Docs/%E8%B3%87%E6%96%99"
-    );
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
 fn test_sftp_parse_default_port_when_omitted() {
     // :port 省略時は既定 22。
     let parsed = VirtualPath::from_string("sftp://alice@example.com/home");
@@ -2985,62 +3119,6 @@ fn sample_ftp(path: &str, secure: bool) -> VirtualPath {
 }
 
 #[test]
-fn test_ftp_canonical_url_round_trip_plain() {
-    let vp = sample_ftp("/pub/files", false);
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "ftp://alice@example.com:21/pub/files");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_ftps_canonical_url_round_trip_secure() {
-    let vp = sample_ftp("/pub/files", true);
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "ftps://alice@example.com:21/pub/files");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_ftp_round_trip_root() {
-    let vp = sample_ftp("/", false);
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "ftp://alice@example.com:21/");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_ftp_round_trip_no_user() {
-    // user@ 省略時は空ユーザー。canonical でも `@` を出さず、round-trip する（匿名接続の入口）。
-    let vp = VirtualPath::Ftp {
-        host: "example.com".to_string(),
-        port: 21,
-        user: String::new(),
-        path: "/pub".to_string(),
-        secure: false,
-    };
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "ftp://example.com:21/pub");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_ftp_round_trip_custom_port_and_multibyte() {
-    let vp = VirtualPath::Ftp {
-        host: "10.0.0.5".to_string(),
-        port: 2121,
-        user: "bob".to_string(),
-        path: "/data/My Docs/資料".to_string(),
-        secure: true,
-    };
-    let canonical = vp.to_canonical_url();
-    assert_eq!(
-        canonical,
-        "ftps://bob@10.0.0.5:2121/data/My%20Docs/%E8%B3%87%E6%96%99"
-    );
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
 fn test_ftp_parse_default_port_when_omitted() {
     // :port 省略時は FTP 既定 21。
     assert_eq!(
@@ -3134,63 +3212,6 @@ fn sample_webdav(path: &str, secure: bool) -> VirtualPath {
         path: path.to_string(),
         secure,
     }
-}
-
-#[test]
-fn test_webdav_canonical_url_round_trip_plain() {
-    let vp = sample_webdav("/dav/files", false);
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "webdav://alice@cloud.example.com:80/dav/files");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_davs_canonical_url_round_trip_secure() {
-    let vp = sample_webdav("/dav/files", true);
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "davs://alice@cloud.example.com:443/dav/files");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_webdav_round_trip_root() {
-    let vp = sample_webdav("/", true);
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "davs://alice@cloud.example.com:443/");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_webdav_round_trip_no_user() {
-    // user@ 省略時は空ユーザー。canonical でも `@` を出さず round-trip する。
-    let vp = VirtualPath::WebDav {
-        host: "nas.local".to_string(),
-        port: 5006,
-        user: String::new(),
-        path: "/dav".to_string(),
-        secure: true,
-    };
-    let canonical = vp.to_canonical_url();
-    assert_eq!(canonical, "davs://nas.local:5006/dav");
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
-}
-
-#[test]
-fn test_webdav_round_trip_nextcloud_base_path_and_multibyte() {
-    // Nextcloud の深いベースパス（/remote.php/dav/files/USER）もそのまま保持する。
-    let vp = VirtualPath::WebDav {
-        host: "cloud.example.com".to_string(),
-        port: 443,
-        user: "alice".to_string(),
-        path: "/remote.php/dav/files/alice/My Docs/資料".to_string(),
-        secure: true,
-    };
-    let canonical = vp.to_canonical_url();
-    assert_eq!(
-        canonical,
-        "davs://alice@cloud.example.com:443/remote.php/dav/files/alice/My%20Docs/%E8%B3%87%E6%96%99"
-    );
-    assert_eq!(VirtualPath::from_string(&canonical), vp);
 }
 
 #[test]
