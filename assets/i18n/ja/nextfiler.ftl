@@ -838,6 +838,11 @@ acc-name-address-bar = アドレス
 acc-name-preview-pane = プレビュー
 # 行の既定アクション（Enter / ダブルクリック）として報告する名前。
 acc-action-open = 開く
+# 自前描画バーの項目の既定アクション（#1222）。支援技術が「この項目に何ができるか」を
+# 言うために読み、そのまま実行の入口にもなる。
+acc-action-press = 押す
+acc-action-switch = 切り替える
+acc-action-navigate = 移動する
 # 行の補足情報（種類・サイズ・更新日時）を 1 つの読み上げ文へ連結する区切り。句読点は言語ごとに
 # 違うため、コードではなくカタログに置く。
 acc-detail-separator = {"、"}

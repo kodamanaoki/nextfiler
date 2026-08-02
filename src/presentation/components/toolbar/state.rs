@@ -1,6 +1,7 @@
 //! コマンドバー（#677）のウィンドウ状態。
 
 use super::commands::CommandContext;
+use crate::presentation::accessibility::bar::BarSignature;
 use crate::presentation::theme::CommandBarColors;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
@@ -58,6 +59,9 @@ pub(crate) struct CommandBarState {
     /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき帯背景を塗らずグラスを残し、
     /// アイコン・バックプレートをアルファ付きで描く。false（非対応 OS）では従来どおり不透明。
     pub(crate) mica_active: bool,
+    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
+    /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
+    pub(crate) last_a11y: BarSignature,
 }
 
 impl CommandBarState {

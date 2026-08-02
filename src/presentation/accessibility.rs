@@ -16,6 +16,10 @@
 //!
 //! 通常のダイアログは対象外。`ControlBuilder` が STATIC ラベル → 入力欄の順に生成しており、
 //! 「直前の兄弟 STATIC を名前にする」という MSAA 既定の対応付けが既に成立している。
+//!
+//! 帯に**名前**を付けるのがここ、帯の中の**項目**を公開するのが [`bar`]（#1222）。
+
+pub mod bar;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};

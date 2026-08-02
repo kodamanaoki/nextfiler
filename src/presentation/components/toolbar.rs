@@ -29,11 +29,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     GWLP_USERDATA, GetWindowLongPtrW, HICON, IDC_ARROW, LoadCursorW, RegisterClassExW,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
-    WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETFOCUS, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
+    WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
+mod accessible;
 pub mod commands;
 mod event_handler;
 mod renderer;
@@ -41,6 +43,9 @@ mod state;
 
 pub use commands::CommandContext;
 use state::{ButtonItem, ButtonLayout, CommandBarState};
+
+/// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
+const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerCommandBar");
 
 /// バーのクライアント座標で、`rect` の中央に `size` 四方の矩形を作る。
 fn centered(rect: RECT, size: i32) -> RECT {
@@ -100,6 +105,7 @@ impl Toolbar {
             colors,
             dpi: 96,
             mica_active: false,
+            last_a11y: Default::default(),
         });
 
         unsafe {
@@ -137,14 +143,14 @@ impl Toolbar {
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 // 全面を WM_PAINT で塗るため背景ブラシは持たない。
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
-                lpszClassName: w!("NextfilerCommandBar"),
+                lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
             RegisterClassExW(&wc); // 既登録エラーは無視
 
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                w!("NextfilerCommandBar"),
+                CLASS_NAME,
                 w!(""),
                 // WS_CLIPSIBLINGS: ドライブコンボは帯を覆う**兄弟**ウィンドウ（親の子）
                 // なので、これが無いとバーの WM_PAINT がコンボの上を塗ってちらつく。
@@ -167,13 +173,33 @@ impl Toolbar {
         }
     }
 
+    /// ウィンドウプロシージャ本体。
+    ///
+    /// メッセージ処理そのものは [`Self::dispatch`] が行い、ここでは処理後に支援技術への
+    /// WinEvent を出す（#1222）。変化させた側に通知を覚えさせず、毎メッセージ後に現在値を
+    /// 導出して前回と比べる（#802 の一覧ビューと同型）。
     unsafe extern "system" fn wnd_proc(
         window: HWND,
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let result = unsafe { Self::dispatch(window, message, wparam, lparam) };
+        accessible::notify_changes(window);
+        result
+    }
+
+    unsafe fn dispatch(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
+            // 支援技術からの問い合わせ（#1222）。ボタンを公開するのは `OBJID_CLIENT` だけで、
+            // ウィンドウ枠は既定の標準オブジェクトに任せる。状態がまだ無くても答えられるよう
+            // `state_ptr` の判定より前に置く。
+            if message == WM_GETOBJECT
+                && crate::presentation::accessibility::bar::is_client_object(lparam)
+            {
+                return accessible::on_get_object(window, wparam);
+            }
+
             let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut CommandBarState;
             if state_ptr.is_null() {
                 return DefWindowProcW(window, message, wparam, lparam);
@@ -577,6 +603,7 @@ mod tests {
                 colors: CommandBarColors::default(),
                 dpi,
                 mica_active: false,
+                last_a11y: Default::default(),
             }),
         }
     }

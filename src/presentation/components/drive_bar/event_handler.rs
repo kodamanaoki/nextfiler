@@ -153,17 +153,25 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
         if cmd == 0 {
             return; // キャンセル
         }
-        let idx = cmd - 1;
-        // 明示的に項目が選ばれた以上、選択が同じでも必ず親へ通知してドライブルートへ移動する。
-        // 選択は現在パスのドライブへ追随する（#972）ため、`C:\Windows` から `C:` を選ぶ操作は
-        // 「同じ選択」になるが、ユーザーの意図はドライブ直下へ戻ること。ここで早期 return すると
-        // その導線が無反応になる。再描画だけは選択が変わったときに限る。
-        if selected != Some(idx) {
-            state.selected.set(Some(idx));
-            invalidate(window);
-        }
-        notify_parent(window);
+        choose_drive(state, window, cmd - 1);
     }
+}
+
+/// `index` のドライブを選び、親へ通知してそのドライブルートへ移動させる。
+///
+/// ドロップダウンからの選択と、支援技術からの実行（[`accessible`](super::accessible)）の
+/// 共通の出口。
+///
+/// 明示的に項目が選ばれた以上、選択が同じでも必ず親へ通知する。選択は現在パスのドライブへ
+/// 追随する（#972）ため、`C:\Windows` から `C:` を選ぶ操作は「同じ選択」になるが、ユーザーの
+/// 意図はドライブ直下へ戻ること。ここで早期 return するとその導線が無反応になる。再描画だけは
+/// 選択が変わったときに限る。
+pub(crate) unsafe fn choose_drive(state: &DriveBarState, window: HWND, index: usize) {
+    if state.selected.get() != Some(index) {
+        state.selected.set(Some(index));
+        invalidate(window);
+    }
+    unsafe { notify_parent(window) };
 }
 
 /// システム COMBOBOX と同じ `WM_COMMAND(id, CBN_SELCHANGE)` を親へ送る。
