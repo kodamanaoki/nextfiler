@@ -321,6 +321,10 @@ fn leaves_remote_shortcut_file_results_untouched() {
 }
 
 /// no-op 通知先が公開されていることの確認（ヘッドレス構成の回帰）。
+///
+/// **検証はコンパイルそのもの**（型の公開・`dyn` への coerce = オブジェクト安全性）で、
+/// no-op の実行結果には観測点が無いため assert は置かない。無検証テストの棚卸し（#894）で
+/// 毎回蒸し返さないようにここに理由を残す。
 #[test]
 fn noop_notifier_is_constructible() {
     let _: Arc<dyn ShortcutResolvedNotifier> = Arc::new(NoopShortcutResolvedNotifier);
