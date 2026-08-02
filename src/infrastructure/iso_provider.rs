@@ -452,8 +452,9 @@ mod tests {
         assert!(!provider.supports(Path::new("file.zip")));
     }
 
-    /// 全エントリをフラットに列挙する。ディレクトリを先に push してから再帰するため、
-    /// 並びは「`SUBDIR` → その中身 → ルートの残り」になる。
+    /// 全エントリをフラットに列挙する。並び替えはせずイメージのレコード順にたどり、
+    /// ディレクトリは自身を push してから中へ再帰する。このフィクスチャではルートの
+    /// レコードが `SUBDIR` → `HELLO.TXT` の順なので、間に `SUBDIR` の中身が挟まる。
     #[test]
     fn test_iso_list_entries() {
         let entries = IsoArchiveProvider.list_entries(&fixture_path()).unwrap();
