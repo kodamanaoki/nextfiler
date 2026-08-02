@@ -15,7 +15,8 @@
 //! タブ切替・ツリー展開の直後に UI が固まるため。したがって [`DirectoryWatcher::new`] の復帰は
 //! 「監視の立ち上げを開始した」ことしか意味せず、オープン失敗（実体のないパス等）は
 //! [`DirectoryWatch::wait_until_armed`] が `false` を返すこと（とイベントが届かないこと）として
-//! 現れる。停止は [`Drop`] で停止イベントを発火し、ワーカースレッド側で `CancelIoEx` →
+//! 現れ、ワーカーが停止要求を待ちながらオープンをリトライして一時的な失敗（ネットワーク断等）
+//! から自力で回復する。停止は [`Drop`] で停止イベントを発火し、ワーカースレッド側で `CancelIoEx` →
 //! ハンドル解放 → スレッド終了まで確実に行う（ハンドルリーク無し）。`Drop` 自体はワーカーを
 //! 待たない（ワーカーがオープンでブロック中でも UI を巻き込まない）。
 //!
@@ -48,13 +49,26 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::core::PCWSTR;
 
 /// 変更検知後、追加の変更をまとめるデバウンス窓（ミリ秒）。窓内に変更が続けば延長し、
 /// 落ち着いてから 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回の
 /// フル再列挙に収束させる。デバウンスはこのワーカースレッド側のみに集約する。
 const DEBOUNCE_MS: u32 = 150;
+
+/// 監視ハンドルのオープンに失敗したときのリトライ間隔（ミリ秒, #1214）。
+///
+/// オープンの非同期化で、失敗は呼び出し側からは観測できない（`new()` は `Ok` を返す）うえ、
+/// 呼び出し側の「同一パスなら張り替えない」ガードにより refresh でも再試行されない。同期
+/// オープン時代の `Err` → 監視なしフォールバック → refresh のたび再試行、という回復経路の
+/// 代わりに、ワーカー自身が停止要求を待ちながらリトライして回復を担う（PR#1218 レビュー P2）。
+/// 一時的なネットワーク断・アクセス不可からの復帰がこの間隔で拾われる。恒久的に開けない
+/// パスでもリトライは続くが、監視の寿命は呼び出し側が管理しており、ナビゲーション離脱・
+/// 折りたたみ・ペイン削除で `Drop` されて止まる。
+const REOPEN_RETRY_MS: u32 = 2000;
 
 /// 監視する通知種別。作成/削除/リネーム（FILE_NAME・DIR_NAME）、サイズ・更新日時・属性。
 const NOTIFY_FILTER: windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE =
@@ -142,8 +156,9 @@ impl DirectoryWatcher {
     /// 返らないことがあり、UI スレッド（唯一の呼び出し元）で開くとユーザー操作の直後に固まる。
     /// このため復帰は「立ち上げ開始」しか意味せず、ハンドルを開けない（実体のないパス・
     /// アクセス不可）場合も `Ok` を返す。オープン失敗は [`DirectoryWatch::wait_until_armed`] が
-    /// `false` を返すこと（とイベントが届かないこと）として現れ、実質「監視なし」になる。
-    /// `Err` はスレッド/イベント生成の失敗（資源枯渇）のみ。
+    /// `false` を返すこと（とイベントが届かないこと）として現れ、ワーカーが
+    /// [`REOPEN_RETRY_MS`] 間隔のリトライで回復を試み続ける。`Err` はスレッド/イベント生成の
+    /// 失敗（資源枯渇）のみ。
     pub fn new(
         path: &Path,
         on_change: Box<dyn Fn() + Send + 'static>,
@@ -245,23 +260,37 @@ fn watch_loop(
     // ディレクトリハンドルは overlapped + BACKUP_SEMANTICS（ディレクトリを開くのに必須）。
     // 監視中に他プロセスが読み書き・削除できるよう共有モードを広く取る。呼び出しスレッド
     // （UI）ではなくここで開く (#1214): ネットワークドライブではオープンが数十秒返らない
-    // ことがある。開けなければ監視は立ち上がらない＝arming 失敗として確定させる。
-    let dir = match unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            FILE_LIST_DIRECTORY.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-            None,
-        )
-    } {
-        Ok(h) => h,
-        Err(e) => {
-            log::warn!("Failed to open watch handle for {path:?}: {e}");
-            publish_arm_result(&armed, false);
-            return;
+    // ことがある。
+    //
+    // 開けない間は停止要求を待ちながらリトライし続ける（PR#1218 レビュー P2）。失敗は呼び出し
+    // 側から観測できず再装着もされないため、一時的なネットワーク断などからの回復はここが担う。
+    // 初回試行の失敗は arming 失敗として確定させる（#1155 の観測点は「初回の立ち上げの成否」を
+    // 保ち、確定後に回復してもここでは覆さない。回復はイベントが届き始めることとして現れる）。
+    let mut first_attempt = true;
+    let dir = loop {
+        match unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        } {
+            Ok(h) => break h,
+            Err(e) => {
+                if first_attempt {
+                    log::warn!("Failed to open watch handle for {path:?} (will retry): {e}");
+                    publish_arm_result(&armed, false);
+                    first_attempt = false;
+                }
+                // 停止イベントを待ちながら間隔をあける。Drop 中でも即座に抜けられる。
+                if unsafe { WaitForSingleObject(stop_event, REOPEN_RETRY_MS) } == WAIT_OBJECT_0 {
+                    return;
+                }
+            }
         }
     };
 
@@ -658,6 +687,53 @@ mod tests {
         assert!(
             !watcher.wait_until_armed(Duration::from_secs(10)),
             "arming must fail for a missing path"
+        );
+    }
+
+    /// オープンに失敗した監視は、ワーカーがリトライして**自力で回復する** (#1214, PR#1218 P2)。
+    ///
+    /// 非同期化でオープン失敗は呼び出し側から観測できず（`Err` は返らない）、呼び出し側の
+    /// 「同一パスなら張り替えない」ガードにより refresh でも再試行されない。同期オープン時代の
+    /// `Err` → 監視なしフォールバック → refresh のたび再試行、という回復経路の代わりが
+    /// このリトライで、一時的に開けなかった対象が後から現れれば監視が立ち上がることを見る。
+    #[test]
+    fn worker_retries_open_until_directory_appears() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let watched = root.path().join("late");
+
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_cb = notified.clone();
+        let watcher = DirectoryWatcher::new(
+            &watched,
+            Box::new(move || notified_cb.store(true, Ordering::SeqCst)),
+            None,
+        )
+        .expect("watcher creation");
+        // 初回試行の失敗は arming 失敗として確定する（回復してもこの観測点は覆さない）。
+        assert!(
+            !watcher.wait_until_armed(Duration::from_secs(10)),
+            "arming must fail while the directory does not exist"
+        );
+
+        // 監視対象が現れる。以後のリトライでハンドルが開き、監視が立ち上がる。
+        std::fs::create_dir(&watched).unwrap();
+
+        // 立ち上がりの正確な瞬間は観測できない（armed は false で確定済み）ので、変更を
+        // 起こし続けながら通知をポーリングで待つ。1 回だけの作成だと「監視が張られる前」に
+        // 落ちて取りこぼされ、リトライが機能していても偽赤になる。
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut i = 0;
+        while !notified.load(Ordering::SeqCst) && Instant::now() < deadline {
+            let _ = std::fs::write(watched.join(format!("f{i}.txt")), b"x");
+            i += 1;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            notified.load(Ordering::SeqCst),
+            "watcher did not recover after the watched directory appeared"
         );
     }
 }

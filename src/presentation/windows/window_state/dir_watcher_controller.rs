@@ -15,7 +15,8 @@ impl DirWatcherController {
     ///
     /// ここは UI スレッド（ナビ完了・タブ切替・ペイン増減）から呼ばれるが、`watch()` の装着も
     /// 旧監視の `Drop` もブロックしない (#1214)。ハンドルのオープン/クローズはワーカー側で行われ、
-    /// オープン失敗（実体のないパス等）の監視は armed にならずイベントが届かない＝実質監視なし。
+    /// オープン失敗（実体のないパス・一時的なネットワーク断等）はワーカー自身がリトライで回復する
+    /// （ここからは観測できず、同一パスガードで再装着もされないため）。
     pub fn reattach_watcher(state: &mut WindowState, window: HWND, pane_index: usize) {
         // 監視は FileSystem のケイパビリティ経由で張る (#693)。Win32 watcher へ直接依存せず、
         // `as_watchable()` が返す実装（ローカルは ReadDirectoryChangesW ラッパー）に委ねる。
