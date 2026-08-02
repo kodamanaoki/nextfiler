@@ -827,3 +827,21 @@ toast-update-available = Update available: {$version} (click to open)
 # Taskbar jump list (#799)
 jump-list-pinned = Pinned
 jump-list-recent = Recent
+
+# Accessible names read by screen readers (#802). None of these are ever drawn on screen; they
+# exist only so assistive technology can say which control has focus. The custom-drawn bars and
+# views carry them as window text (never painted), and the address bar carries one as a dynamic
+# annotation because its window text is the visible path.
+acc-name-file-list = File list
+acc-name-folder-tree = Folder tree
+acc-name-command-bar = Command bar
+acc-name-drive-bar = Drives
+acc-name-tab-bar = Tabs
+acc-name-breadcrumb = Path
+acc-name-address-bar = Address
+acc-name-preview-pane = Preview
+# Default action reported for a row (Enter / double click).
+acc-action-open = Open
+# Joins a row's supporting details (type, size, modified) into one spoken phrase. Punctuation
+# differs per language, so the separator belongs here rather than in the code.
+acc-detail-separator = {","}{" "}

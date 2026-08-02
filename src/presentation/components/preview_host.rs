@@ -257,6 +257,11 @@ impl PreviewHost {
                 Some(Box::into_raw(state) as *mut _),
             )?
         };
+        // 支援技術向けの名前（#802）。このクラスはウィンドウテキストを描画しない。
+        crate::presentation::accessibility::set_accessible_name(
+            hwnd,
+            &crate::fl!("acc-name-preview-pane"),
+        );
         // WM_NCCREATE で USERDATA にセットされた生ポインタを取り戻して保持する。
         let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState };
         Ok(Self {

@@ -823,3 +823,21 @@ toast-update-available = 新しいバージョン {$version} があります（�
 # タスクバーのジャンプリスト（#799）
 jump-list-pinned = ピン留め
 jump-list-recent = 最近使った場所
+
+# スクリーンリーダーが読み上げるアクセシブル名（#802）。いずれも画面には描かれず、支援技術が
+# 「今どのコントロールにフォーカスがあるか」を言うためだけに存在する。自前描画のバー・ビューは
+# 描画されないウィンドウテキストとして持ち、アドレスバーはウィンドウテキストが可視のパスその
+# ものなので動的アノテーションで持つ。
+acc-name-file-list = ファイル一覧
+acc-name-folder-tree = フォルダーツリー
+acc-name-command-bar = コマンドバー
+acc-name-drive-bar = ドライブ
+acc-name-tab-bar = タブ
+acc-name-breadcrumb = パス
+acc-name-address-bar = アドレス
+acc-name-preview-pane = プレビュー
+# 行の既定アクション（Enter / ダブルクリック）として報告する名前。
+acc-action-open = 開く
+# 行の補足情報（種類・サイズ・更新日時）を 1 つの読み上げ文へ連結する区切り。句読点は言語ごとに
+# 違うため、コードではなくカタログに置く。
+acc-detail-separator = {"、"}

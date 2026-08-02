@@ -85,6 +85,13 @@ impl TabControl {
                 state.as_mut() as *mut TabState as isize,
             );
 
+            // 支援技術向けの名前（#802）。個々のタブは自前描画で子ウィンドウを持たないため、
+            // タブ単位の公開は後続 Issue。
+            crate::presentation::accessibility::set_accessible_name(
+                handle,
+                &crate::fl!("acc-name-tab-bar"),
+            );
+
             Ok(Self { handle, state })
         }
     }

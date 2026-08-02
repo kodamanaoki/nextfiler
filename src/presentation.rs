@@ -1,3 +1,4 @@
+pub mod accessibility;
 pub mod breadcrumb;
 pub mod command_handler;
 pub mod command_registry;
