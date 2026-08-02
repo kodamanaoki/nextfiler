@@ -226,10 +226,9 @@ async fn authenticate(
         }
         Some(Credential::SshAgent { username }) => {
             let user = resolve_user(user, username)?;
-            let mut agent = match tokio::time::timeout(connect_timeout, connect_agent()).await {
-                Ok(result) => result?,
-                Err(_elapsed) => return Err(agent_timeout_error("connecting")),
-            };
+            // 上限は connect_agent が候補ごとに割り振る（総枠を外から被せると、先頭候補が
+            // 無応答のときに動作中の後続候補へフォールバックできない）。
+            let mut agent = connect_agent(connect_timeout).await?;
             return authenticate_with_agent(handle, user, &mut agent, connect_timeout).await;
         }
         Some(Credential::Oauth(_)) | None => {
