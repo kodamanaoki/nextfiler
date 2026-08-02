@@ -57,17 +57,14 @@ impl CellProvider_Impl {
 
     /// `ViewState` を読んで `f` を適用する。
     ///
-    /// ビューが既に無い場合と、**並びが作成時から変わっている**場合は
-    /// `UIA_E_ELEMENTNOTAVAILABLE`（行と同じ規約。[`row`](super::row) を参照）。
+    /// ビューが既に無い場合と、**並びまたは列構成が作成時から変わっている**場合は
+    /// `UIA_E_ELEMENTNOTAVAILABLE`。セルは行と列の両方で自分を指すため、どちらが動いても
+    /// 指す先が変わる（行と同じ規約。[`row`](super::row) を参照）。
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
     ) -> windows::core::Result<R> {
-        let state = unsafe { live_state(self.hwnd) }?;
-        if Generation::new(state.selection.structure_epoch()) != self.generation {
-            return Err(element_not_available());
-        }
-        f(state)
+        with_generation(self.hwnd, self.element(), self.generation, f)
     }
 
     /// このセルに実際に描かれているテキスト。

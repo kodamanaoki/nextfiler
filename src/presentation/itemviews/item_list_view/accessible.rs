@@ -277,6 +277,12 @@ pub(super) struct Snapshot {
     /// （別フォルダーへ移動して件数が偶然一致した／並べ替えた／フィルタした）。件数比較だと
     /// これらを取りこぼし、支援技術が古い項目構造をキャッシュしたままになる。
     pub structure_epoch: u64,
+    /// 列構成の版数（`column_signature`）。
+    ///
+    /// MSAA は列を公開しないので使わないが、UIA は列ヘッダーとセルを要素として出すため、可視
+    /// カラムの切替（#836）や「場所」列（#653）の増減で**同じ列番号が別の列を指す**ようになる。
+    /// これも並びと同じく「要素と実体の対応が変わった」なので、まとめてここで見る。
+    pub column_signature: u64,
     /// ビュー自身がキーボードフォーカスを持っているか。
     pub view_focused: bool,
 }
@@ -290,6 +296,10 @@ pub(super) struct Snapshot {
 pub(super) struct PendingEvents {
     /// 並びが変わった＝要素と項目の対応が変わった。
     pub reorder: bool,
+    /// 列構成が変わった＝列番号と実際の列の対応が変わった。
+    ///
+    /// MSAA は列を公開しないので使わない。UIA だけがこれを見て木を引き直させる。
+    pub columns: bool,
     /// 選択集合が変わった。
     pub selection: bool,
     /// フォーカス行が動いた、またはビューがフォーカスを得た。値は通知対象の要素。
@@ -299,7 +309,7 @@ pub(super) struct PendingEvents {
 impl PendingEvents {
     /// 送るべきものが 1 つでもあるか。
     pub(super) fn any(&self) -> bool {
-        self.reorder || self.selection || self.focus.is_some()
+        self.reorder || self.columns || self.selection || self.focus.is_some()
     }
 }
 
@@ -311,6 +321,7 @@ impl Snapshot {
     /// 逆にフォーカスを失ったときは送らない（フォーカス先のコントロールが自分で送る）。
     pub(super) fn events_since(&self, prev: &Snapshot) -> PendingEvents {
         let reorder = self.structure_epoch != prev.structure_epoch;
+        let columns = self.column_signature != prev.column_signature;
         let selection = self.selection_epoch != prev.selection_epoch;
         let gained_focus = self.view_focused && !prev.view_focused;
         let moved = self.focus != prev.focus;
@@ -321,6 +332,7 @@ impl Snapshot {
         };
         PendingEvents {
             reorder,
+            columns,
             selection,
             focus,
         }
@@ -919,6 +931,7 @@ pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
         focus: state.selection.current(),
         selection_epoch: state.selection.epoch(),
         structure_epoch: state.selection.structure_epoch(),
+        column_signature: column_signature(state),
         view_focused: view_has_focus(hwnd),
     };
     let events = current.events_since(&state.last_a11y);
@@ -1197,26 +1210,33 @@ mod tests {
         assert_eq!(join_details(&["Text", "12 KB"], "、"), "Text、12 KB");
     }
 
-    /// テスト用のスナップショット。第 3 引数は並びの版数。
-    fn snap(focus: Option<usize>, epoch: u64, structure: u64, view_focused: bool) -> Snapshot {
+    /// テスト用のスナップショット。第 3 引数は並びの版数、第 4 引数は列構成の版数。
+    fn snap(
+        focus: Option<usize>,
+        epoch: u64,
+        structure: u64,
+        columns: u64,
+        view_focused: bool,
+    ) -> Snapshot {
         Snapshot {
             focus,
             selection_epoch: epoch,
             structure_epoch: structure,
+            column_signature: columns,
             view_focused,
         }
     }
 
     #[test]
     fn no_change_emits_nothing() {
-        let s = snap(Some(3), 7, 100, true);
+        let s = snap(Some(3), 7, 100, 0, true);
         assert_eq!(s.events_since(&s), PendingEvents::default());
     }
 
     #[test]
     fn moving_the_focus_row_emits_focus_for_that_row() {
-        let prev = snap(Some(3), 7, 100, true);
-        let next = snap(Some(4), 7, 100, true);
+        let prev = snap(Some(3), 7, 100, 0, true);
+        let next = snap(Some(4), 7, 100, 0, true);
         let events = next.events_since(&prev);
         assert_eq!(events.focus, Some(Target::Item(4)));
         assert!(!events.reorder && !events.selection);
@@ -1225,37 +1245,49 @@ mod tests {
     #[test]
     fn gaining_focus_emits_even_when_the_row_did_not_move() {
         // ペイン切替は行が同じままフォーカスだけ移る。行の差分だけを見ていると無音になる。
-        let prev = snap(Some(3), 7, 100, false);
-        let next = snap(Some(3), 7, 100, true);
+        let prev = snap(Some(3), 7, 100, 0, false);
+        let next = snap(Some(3), 7, 100, 0, true);
         assert_eq!(next.events_since(&prev).focus, Some(Target::Item(3)));
     }
 
     #[test]
     fn losing_focus_emits_nothing() {
         // フォーカス先のコントロールが自分で送るため、失った側は黙る。
-        let prev = snap(Some(3), 7, 100, true);
-        let next = snap(Some(3), 7, 100, false);
+        let prev = snap(Some(3), 7, 100, 0, true);
+        let next = snap(Some(3), 7, 100, 0, false);
         assert_eq!(next.events_since(&prev).focus, None);
     }
 
     #[test]
     fn selection_and_structure_map_to_their_own_events() {
-        let prev = snap(Some(0), 7, 100, true);
-        let selection_changed = snap(Some(0), 8, 100, true);
+        let prev = snap(Some(0), 7, 100, 0, true);
+        let selection_changed = snap(Some(0), 8, 100, 0, true);
         let events = selection_changed.events_since(&prev);
         assert!(events.selection && !events.reorder);
 
         // 並びの版数だけが進む＝件数も選択も同じまま順序が変わった（並べ替え・同件数の移動）。
         // 件数を見ていた頃はこれを取りこぼしていた。
-        let reordered = snap(Some(0), 7, 101, true);
+        let reordered = snap(Some(0), 7, 101, 0, true);
         let events = reordered.events_since(&prev);
         assert!(events.reorder && !events.selection);
     }
 
     #[test]
+    fn a_column_change_is_its_own_event() {
+        // 可視カラムの切替（#836）や「場所」列（#653）の増減は行の並びを変えない。並びの版数だけを
+        // 見ていると、列番号と実際の列の対応が変わったことを支援技術へ伝えられない。
+        let prev = snap(Some(0), 7, 100, 0x12, true);
+        let columns_changed = snap(Some(0), 7, 100, 0x13, true);
+        let events = columns_changed.events_since(&prev);
+        assert!(events.columns);
+        assert!(!events.reorder && !events.selection);
+        assert!(events.any());
+    }
+
+    #[test]
     fn focus_falls_back_to_the_container_when_no_row_is_current() {
-        let prev = snap(Some(3), 7, 100, false);
-        let next = snap(None, 7, 100, true);
+        let prev = snap(Some(3), 7, 100, 0, false);
+        let next = snap(None, 7, 100, 0, true);
         assert_eq!(next.events_since(&prev).focus, Some(Target::Container));
     }
 

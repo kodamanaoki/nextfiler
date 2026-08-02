@@ -163,6 +163,20 @@ pub fn column_by_config_str(s: &str) -> Option<ColumnId> {
     BUILTIN_COLUMNS.iter().find(|d| d.id.0 == s).map(|d| d.id)
 }
 
+/// レジストリ内での位置。未知 ID は `None`。
+///
+/// 「今どの列がどの順で並んでいるか」を小さな値へ畳むために使う（支援技術へ公開する列要素の
+/// 同一性判定, #1223）。文字列 ID をそのまま比較すると割り当てが要るので、固定テーブルの
+/// 添字へ落とす。
+pub fn column_index(id: ColumnId) -> Option<usize> {
+    BUILTIN_COLUMNS.iter().position(|d| d.id == id)
+}
+
+/// レジストリの列数。[`column_index`] が返し得る値の上限を知るために使う。
+pub fn column_count() -> usize {
+    BUILTIN_COLUMNS.len()
+}
+
 /// トグル可能な基本列の ID を正準順で返す（#836）。Name が先頭。ヘッダーの列選択メニューに
 /// 並ぶ集合であり、**既定の可視カラム集合ではない**（既定は [`default_columns`]）。
 pub fn toggleable_columns() -> impl Iterator<Item = ColumnId> {
@@ -253,6 +267,21 @@ mod tests {
         assert_eq!(column_by_config_str("bogus"), None);
         assert_eq!(column_by_config_str(""), None);
         assert_eq!(column_by_config_str("Name"), None);
+    }
+
+    #[test]
+    fn column_index_is_unique_and_bounded_by_the_registry() {
+        let ids = [NAME, SIZE, TYPE, MODIFIED, STATUS, LOCATION];
+        let mut seen = Vec::new();
+        for id in ids {
+            let index = column_index(id).expect("組み込み列は必ず引ける");
+            assert!(index < column_count(), "{id:?} の添字が範囲外");
+            assert!(!seen.contains(&index), "{id:?} の添字が他と衝突している");
+            seen.push(index);
+        }
+        // 全列を数え上げている（レジストリへ列を足したらこのテストも足す）。
+        assert_eq!(seen.len(), column_count());
+        assert_eq!(column_index(ColumnId("bogus")), None);
     }
 
     #[test]

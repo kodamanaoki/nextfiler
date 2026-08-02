@@ -80,11 +80,7 @@ impl RowProvider_Impl {
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
     ) -> windows::core::Result<R> {
-        let state = unsafe { live_state(self.hwnd) }?;
-        if Generation::new(state.selection.structure_epoch()) != self.generation {
-            return Err(element_not_available());
-        }
-        f(state)
+        with_generation(self.hwnd, self.element(), self.generation, f)
     }
 
     /// 行が今も存在することを確かめてから `f` を適用する。

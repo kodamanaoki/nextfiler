@@ -859,6 +859,26 @@ fn column_label(column: ColumnId) -> String {
     columns::column_label(column)
 }
 
+/// 「今どの列がどの順で並んでいるか」を 1 つの値へ畳む（#1223）。
+///
+/// 支援技術へ公開する列要素（ヘッダー項目・セル）は列番号で自分を指すため、可視カラムの切替
+/// （#836）や検索結果の「場所」列（#653）の増減で**同じ番号が別の列を指す**ようになる。値が
+/// 変わったことを検出できるようにしておき、公開済みの要素を無効化して通知を送るのに使う。
+///
+/// 変えた側に版数を進めさせるのではなく**現在の状態から導出する**（`structure_epoch` を
+/// 毎メッセージ比べるのと同じ方式）。列構成を差し替える経路は 7 箇所あり、覚えさせる方式では
+/// 増えるたびに漏れる。
+///
+/// 列は固定テーブル（[`columns`] レジストリ）からしか作られないので、各列をその添字 + 1 に
+/// 写して 4 ビットずつ詰める。レジストリの列数（6）に対して `u64` は 16 列ぶん入る。
+fn column_signature(state: &ViewState) -> u64 {
+    debug_assert!(columns::column_count() < 16, "4 ビットに収まらない列数");
+    state.metrics.columns.iter().fold(1u64, |acc, spec| {
+        let tag = columns::column_index(spec.column).map_or(0, |i| i as u64 + 1);
+        (acc << 4) | tag
+    })
+}
+
 /// 行データから当該列に表示するテキストを取り出す。列レジストリ（#887）へ委譲する薄いラッパー。
 fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles) -> &str {
     columns::cell_text(column, roles)

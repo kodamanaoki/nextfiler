@@ -92,18 +92,29 @@ Root (List / Tree)
   だけで、値は呼ばれるたびに `ViewState` を読み直す。木を保持しないので、30,000 件のフォルダーでも
   先頭の要素と末尾の要素で 1 要素あたりの費用が変わらない（実測 0.19 ms/要素、末尾行への直接
   アクセス 2.9 ms）。
-- **並びの世代で古い要素を無効化する**。行・セルは表示順インデックスで要素を指すが、その添字は
-  並べ替え・フィルタ・同件数の差し替えで別の項目を指すようになる。生成時の
-  `SelectionManager::structure_epoch` を焼き込み、呼び出しのたびに突き合わせて食い違えば
-  `UIA_E_ELEMENTNOTAVAILABLE` にする。素通しすると、クライアントが握ったままの要素を操作して
-  **別のファイルを開く**。
+- **世代で古い要素を無効化する**。要素は表示順インデックスと列番号で自分を指すが、その添字が何を
+  指すかは**行の並び**と**列構成**で変わる。生成時の値を焼き込み、呼び出しのたびに突き合わせて
+  食い違えば `UIA_E_ELEMENTNOTAVAILABLE` にする。素通しすると、クライアントが握ったままの要素を
+  操作して**別のファイルを開く**／**別の列の値を読む**。
+
+  | 軸 | 由来 | 動く条件 | 依存する要素 |
+  | --- | --- | --- | --- |
+  | 行の並び | `SelectionManager::structure_epoch` | 並べ替え・フィルタ・差し替え | Row / Cell |
+  | 列構成 | `column_signature`（`metrics.columns` から導出） | 可視カラムの切替（#836）・「場所」列（#653）の増減・表示モード切替 | Header / HeaderItem / Cell |
+
+  依存しない軸は見ない（列を 1 つ隠しただけで全行が作り直しになるのを避ける）。どの要素がどの軸を
+  見るかは `Element::depends_on` が単一の定義元で、ランタイム ID の作りと突き合わせてテストする。
+
+  列構成の版数を「変えた側に進めさせる」形にはしない。列を差し替える経路は 7 箇所あり、覚えさせる
+  方式では増えるたびに漏れる。並びの版数と同じく**現在の状態から導出する**。
+
   安定 ID による再解決は採らない——`ItemModel::visible_index_of` は線形走査で、数万件では 1 要素
   あたり O(n)（走査全体で O(n²)）になるうえ、ツリーモデルは `ItemModel::stable_id` を上書きして
   いない。
-- **ランタイム ID** は `[UiaAppendRuntimeId, 種別, (世代,) 行(, 列)]`。先頭の予約値を落とすと別
-  ウィンドウの同じ行と衝突する。行とセルには世代を混ぜて、並びが変われば別の要素として扱われる
-  ようにする（ヘッダーは行の並びに依存しないので混ぜない）。ルートは自前の ID を持たず、
-  ホストプロバイダ（`UiaHostProviderFromHwnd`）の HWND ベース ID を使う。
+- **ランタイム ID** は `[UiaAppendRuntimeId, 種別, 世代…, 添字…]`。先頭の予約値を落とすと別
+  ウィンドウの同じ行と衝突する。世代はその要素が依存する軸のぶんだけ混ぜて、指す先が変われば別の
+  要素として扱われるようにする。ルートは自前の ID を持たず、ホストプロバイダ
+  （`UiaHostProviderFromHwnd`）の HWND ベース ID を使う。
 - **列ヘッダーも要素として公開する**。`ITableProvider::GetColumnHeaders` /
   `ITableItemProvider::GetColumnHeaderItems` はヘッダー**要素そのもの**を返す契約で、ここを空に
   すると Table パターンを名乗っても支援技術は列に名前を付けられず、「12 KB」がどの列の値か
@@ -180,6 +191,7 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 | 変化 | MSAA（WinEvent） | UIA |
 | --- | --- | --- |
 | 並び（差し替え・並べ替え・フィルタ・ツリー構造／バーの項目列） | `EVENT_OBJECT_REORDER` | `StructureChanged(ChildrenInvalidated)` |
+| 列構成（可視カラムの切替・「場所」列の増減・表示モード切替） | —（MSAA は列を公開しない） | `StructureChanged(ChildrenInvalidated)` |
 | 選択集合（行） | `EVENT_OBJECT_SELECTIONWITHIN` | `Selection_Invalidated` |
 | 選択（タブ・ドライブ） | `EVENT_OBJECT_SELECTION` | —（バーは MSAA のみ） |
 | 項目の可否（コマンドバー） | `EVENT_OBJECT_STATECHANGE` | 同上 |

@@ -12,6 +12,9 @@
 //! 帯（[`HeaderProvider`]）と項目（[`HeaderItemProvider`]）は名前の決め方だけが違い、残りは
 //! 同型。UIA は要素 1 つにつきプロバイダ 1 つを要求するので型は分けざるを得ないが、中身は
 //! このモジュールの自由関数へ寄せて 1 か所にしてある。
+//!
+//! どちらも生成時の**列構成の世代**を握る。可視カラムの切替（#836）や「場所」列（#653）の増減で
+//! 同じ列番号が別の列を指すようになるため、素通しすると古い `HeaderItem(1)` が別の列名を返す。
 
 use super::*;
 use windows::Win32::System::Com::SAFEARRAY;
@@ -30,38 +33,38 @@ use windows::core::{IUnknown, implement};
 fn property(
     hwnd: HWND,
     element: Element,
+    generation: Generation,
     propertyid: UIA_PROPERTY_ID,
 ) -> windows::core::Result<VARIANT> {
-    let state = unsafe { live_state(hwnd) }?;
-    Ok(common_property(hwnd, state, element, propertyid))
+    with_generation(hwnd, element, generation, |state| {
+        Ok(common_property(hwnd, state, element, propertyid))
+    })
 }
 
 /// 木を辿る。行き先が無ければ「該当なし」。
 fn navigate(
     hwnd: HWND,
     element: Element,
+    generation: Generation,
     direction: NavigateDirection,
 ) -> windows::core::Result<IRawElementProviderFragment> {
-    let state = unsafe { live_state(hwnd) }?;
-    let target = model::navigate(shape_of(state), element, direction).ok_or_else(no_value)?;
+    let target = with_generation(hwnd, element, generation, |state| {
+        model::navigate(shape_of(state), element, direction).ok_or_else(no_value)
+    })?;
     Ok(fragment_for(hwnd, target))
 }
 
 /// スクリーン座標の矩形。
-fn bounds(hwnd: HWND, element: Element) -> windows::core::Result<UiaRect> {
-    let state = unsafe { live_state(hwnd) }?;
-    let rect = client_rect_of(state, element);
+fn bounds(hwnd: HWND, element: Element, generation: Generation) -> windows::core::Result<UiaRect> {
+    let rect = with_generation(hwnd, element, generation, |state| {
+        Ok(client_rect_of(state, element))
+    })?;
     Ok(bounding_rect(hwnd, rect))
 }
 
 /// ランタイム ID の SAFEARRAY。
-fn runtime_id(element: Element) -> windows::core::Result<*mut SAFEARRAY> {
-    // ヘッダーは行の並びに依存しないので世代を混ぜない（渡す値は無視される）。
-    i32_array(
-        &element
-            .runtime_id(Generation::new(0))
-            .ok_or_else(no_value)?,
-    )
+fn runtime_id(element: Element, generation: Generation) -> windows::core::Result<*mut SAFEARRAY> {
+    i32_array(&element.runtime_id(generation).ok_or_else(no_value)?)
 }
 
 // ============================================================
@@ -72,11 +75,12 @@ fn runtime_id(element: Element) -> windows::core::Result<*mut SAFEARRAY> {
 #[implement(IRawElementProviderSimple, IRawElementProviderFragment)]
 pub(super) struct HeaderProvider {
     hwnd: HWND,
+    generation: Generation,
 }
 
 impl HeaderProvider {
-    pub(super) fn new(hwnd: HWND) -> Self {
-        Self { hwnd }
+    pub(super) fn new(hwnd: HWND, generation: Generation) -> Self {
+        Self { hwnd, generation }
     }
 }
 
@@ -94,7 +98,7 @@ impl IRawElementProviderSimple_Impl for HeaderProvider_Impl {
         if propertyid == UIA_NamePropertyId {
             return Ok(variant_string(&crate::fl!("acc-name-column-header")));
         }
-        property(self.hwnd, Element::Header, propertyid)
+        property(self.hwnd, Element::Header, self.generation, propertyid)
     }
 
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
@@ -107,15 +111,15 @@ impl IRawElementProviderFragment_Impl for HeaderProvider_Impl {
         &self,
         direction: NavigateDirection,
     ) -> windows::core::Result<IRawElementProviderFragment> {
-        navigate(self.hwnd, Element::Header, direction)
+        navigate(self.hwnd, Element::Header, self.generation, direction)
     }
 
     fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
-        runtime_id(Element::Header)
+        runtime_id(Element::Header, self.generation)
     }
 
     fn BoundingRectangle(&self) -> windows::core::Result<UiaRect> {
-        bounds(self.hwnd, Element::Header)
+        bounds(self.hwnd, Element::Header, self.generation)
     }
 
     fn GetEmbeddedFragmentRoots(&self) -> windows::core::Result<*mut SAFEARRAY> {
@@ -141,11 +145,16 @@ impl IRawElementProviderFragment_Impl for HeaderProvider_Impl {
 pub(super) struct HeaderItemProvider {
     hwnd: HWND,
     column: usize,
+    generation: Generation,
 }
 
 impl HeaderItemProvider {
-    pub(super) fn new(hwnd: HWND, column: usize) -> Self {
-        Self { hwnd, column }
+    pub(super) fn new(hwnd: HWND, column: usize, generation: Generation) -> Self {
+        Self {
+            hwnd,
+            column,
+            generation,
+        }
     }
 }
 
@@ -156,12 +165,14 @@ impl HeaderItemProvider_Impl {
 
     /// 画面に描かれている見出しそのもの（列レジストリ #887 の i18n ラベル）。
     fn label(&self) -> windows::core::Result<String> {
-        let state = unsafe { live_state(self.hwnd) }?;
-        state
-            .headers
-            .get(self.column)
-            .cloned()
-            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))
+        let column = self.column;
+        with_generation(self.hwnd, self.element(), self.generation, |state| {
+            state
+                .headers
+                .get(column)
+                .cloned()
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))
+        })
     }
 }
 
@@ -178,7 +189,7 @@ impl IRawElementProviderSimple_Impl for HeaderItemProvider_Impl {
         if propertyid == UIA_NamePropertyId {
             return Ok(variant_string(&self.label()?));
         }
-        property(self.hwnd, self.element(), propertyid)
+        property(self.hwnd, self.element(), self.generation, propertyid)
     }
 
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
@@ -191,15 +202,15 @@ impl IRawElementProviderFragment_Impl for HeaderItemProvider_Impl {
         &self,
         direction: NavigateDirection,
     ) -> windows::core::Result<IRawElementProviderFragment> {
-        navigate(self.hwnd, self.element(), direction)
+        navigate(self.hwnd, self.element(), self.generation, direction)
     }
 
     fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
-        runtime_id(self.element())
+        runtime_id(self.element(), self.generation)
     }
 
     fn BoundingRectangle(&self) -> windows::core::Result<UiaRect> {
-        bounds(self.hwnd, self.element())
+        bounds(self.hwnd, self.element(), self.generation)
     }
 
     fn GetEmbeddedFragmentRoots(&self) -> windows::core::Result<*mut SAFEARRAY> {

@@ -116,15 +116,35 @@ unsafe fn live_state<'a>(hwnd: HWND) -> windows::core::Result<&'a mut ViewState>
     unsafe { state_mut(hwnd) }.ok_or_else(element_not_available)
 }
 
-/// 現在の並びの世代。
+/// 現在の世代（行の並びと列構成）。
 ///
-/// 行・セルのプロバイダは生成時のこの値を覚え、呼ばれるたびに突き合わせる（[`Generation`]）。
-/// ビューが既に無ければ既定値を返す——どのみち以後の呼び出しは
-/// [`element_not_available`] で弾かれる。
+/// 各プロバイダは生成時のこの値を覚え、呼ばれるたびに**自分が依存する軸だけ**を突き合わせる
+/// （[`Generation`] / [`Element::depends_on`]）。ビューが既に無ければ既定値を返す——どのみち
+/// 以後の呼び出しは [`element_not_available`] で弾かれる。
 fn current_generation(hwnd: HWND) -> Generation {
-    Generation::new(
-        unsafe { live_state(hwnd) }.map_or(0, |state| state.selection.structure_epoch()),
-    )
+    unsafe { live_state(hwnd) }.map_or(Generation::new(0, 0), |state| generation_of(state))
+}
+
+/// `ViewState` から現在の世代を採る。
+fn generation_of(state: &ViewState) -> Generation {
+    Generation::new(state.selection.structure_epoch(), column_signature(state))
+}
+
+/// 生成時の世代 `created` が今も通用するかを確かめてから `ViewState` を渡す。
+///
+/// 各プロバイダの `with_state` はこれを通る。素通しすると、並べ替え後や列の切替後に古い要素が
+/// **別の項目・別の列**を読み・操作してしまう（#1223 レビュー）。
+fn with_generation<R>(
+    hwnd: HWND,
+    element: Element,
+    created: Generation,
+    f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
+) -> windows::core::Result<R> {
+    let state = unsafe { live_state(hwnd) }?;
+    if !created.matches(generation_of(state), element.depends_on()) {
+        return Err(element_not_available());
+    }
+    f(state)
 }
 
 /// 現在の `ViewState` から木の形を採る。
@@ -159,17 +179,21 @@ fn roles_at(
 
 /// 要素に対応するフラグメントプロバイダをその場で作る（モジュール冒頭「遅延生成」）。
 ///
-/// 行とセルには**その時点の並びの世代**を焼き込む。以後の呼び出しでは現在の世代と突き合わせ、
-/// 食い違えば `UIA_E_ELEMENTNOTAVAILABLE` にする。並べ替え・フィルタ・同件数の差し替えで添字の
-/// 指す先が変わったあと、クライアントが握ったままの要素を操作して**別のファイルを開く**のを防ぐ。
+/// ルート以外には**その時点の世代**（行の並び・列構成）を焼き込む。以後の呼び出しでは現在の値と
+/// 突き合わせ、自分が依存する軸で食い違えば `UIA_E_ELEMENTNOTAVAILABLE` にする。並べ替えや列の
+/// 切替で添字の指す先が変わったあと、クライアントが握ったままの要素を操作して**別のファイルを
+/// 開く**／**別の列の値を読む**のを防ぐ。
 fn fragment_for(hwnd: HWND, element: Element) -> IRawElementProviderFragment {
+    let generation = current_generation(hwnd);
     match element {
         Element::Root => root::RootProvider::new(hwnd).into(),
-        Element::Header => header::HeaderProvider::new(hwnd).into(),
-        Element::HeaderItem(column) => header::HeaderItemProvider::new(hwnd, column).into(),
-        Element::Row(index) => row::RowProvider::new(hwnd, index, current_generation(hwnd)).into(),
+        Element::Header => header::HeaderProvider::new(hwnd, generation).into(),
+        Element::HeaderItem(column) => {
+            header::HeaderItemProvider::new(hwnd, column, generation).into()
+        }
+        Element::Row(index) => row::RowProvider::new(hwnd, index, generation).into(),
         Element::Cell { row, column } => {
-            cell::CellProvider::new(hwnd, row, column, current_generation(hwnd)).into()
+            cell::CellProvider::new(hwnd, row, column, generation).into()
         }
     }
 }
@@ -442,8 +466,10 @@ pub(super) fn notify_changes(hwnd: HWND, events: accessible::PendingEvents) {
         return;
     };
     unsafe {
-        if events.reorder {
-            // 「子の対応が変わった」。どの子がどう変わったかは持たないので、丸ごと引き直させる。
+        // 「子の対応が変わった」。どの子がどう変わったかは持たないので、丸ごと引き直させる。
+        // 列構成の変化（可視カラムの切替・「場所」列の増減）も同じ扱い——列ヘッダーとセルは
+        // 列番号で自分を指すので、番号と実際の列の対応が変われば要素が別物になる。
+        if events.reorder || events.columns {
             let _ = UiaRaiseStructureChangedEvent(
                 &root,
                 StructureChangeType_ChildrenInvalidated,

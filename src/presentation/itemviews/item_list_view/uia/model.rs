@@ -74,49 +74,102 @@ impl Element {
     /// 先頭の [`UiaAppendRuntimeId`] は「この配列の前にホスト（HWND）の ID を継ぎ足せ」という
     /// 予約値。これを付けないと別ウィンドウの同じ行と ID が衝突する。
     ///
-    /// 行とセルには**並びの世代**（`SelectionManager::structure_epoch`）を混ぜる。表示順
-    /// インデックスは並べ替え・フィルタ・同件数の差し替えで指す先が変わるので、これを入れないと
-    /// 「別の項目なのに同じ ID」になり、クライアントは同一要素だと信じて操作してしまう。世代を
-    /// 混ぜておけば、並びが変わった時点で ID が変わり、UIA からは別の要素として扱われる
-    /// （併せて [`Generation`] の突き合わせが古いプロバイダを無効化する）。
-    ///
-    /// ヘッダーは行の並びに依存しないので世代を混ぜない。
+    /// 要素には**自分の意味が変わり得る軸の世代**を混ぜる（[`Generation`]）。行は並びの世代、
+    /// ヘッダー項目は列構成の世代、セルは両方。これを入れないと「別のものなのに同じ ID」になり、
+    /// クライアントは同一要素だと信じて操作してしまう。混ぜておけば、指す先が変わった時点で ID が
+    /// 変わり、UIA からは別の要素として扱われる（併せて `Generation` の突き合わせが古い
+    /// プロバイダを無効化する）。
     pub(super) fn runtime_id(self, generation: Generation) -> Option<Vec<i32>> {
-        let tag = generation.tag();
+        let rows = generation.rows_tag();
+        let cols = generation.columns_tag();
         let tail = match self {
             Element::Root => return None,
-            Element::Header => vec![KIND_HEADER],
-            Element::HeaderItem(column) => vec![KIND_HEADER_ITEM, column as i32],
-            Element::Row(index) => vec![KIND_ROW, tag, index as i32],
-            Element::Cell { row, column } => vec![KIND_CELL, tag, row as i32, column as i32],
+            Element::Header => vec![KIND_HEADER, cols],
+            Element::HeaderItem(column) => vec![KIND_HEADER_ITEM, cols, column as i32],
+            Element::Row(index) => vec![KIND_ROW, rows, index as i32],
+            Element::Cell { row, column } => {
+                vec![KIND_CELL, rows, cols, row as i32, column as i32]
+            }
         };
         let mut id = vec![UiaAppendRuntimeId as i32];
         id.extend(tail);
         Some(id)
     }
+
+    /// この要素の意味が、行の並び・列構成のどちらに依存するか。
+    ///
+    /// プロバイダはこの軸だけを突き合わせる。関係の無い軸まで見ると、列を 1 つ隠しただけで
+    /// 全行の要素が無効になるといった過剰な作り直しが起きる。
+    pub(super) fn depends_on(self) -> Depends {
+        match self {
+            // ルートはウィンドウそのもの。どちらでも意味が変わらない。
+            Element::Root => Depends {
+                rows: false,
+                columns: false,
+            },
+            Element::Header | Element::HeaderItem(_) => Depends {
+                rows: false,
+                columns: true,
+            },
+            Element::Row(_) => Depends {
+                rows: true,
+                columns: false,
+            },
+            Element::Cell { .. } => Depends {
+                rows: true,
+                columns: true,
+            },
+        }
+    }
 }
 
-/// 並びの世代（`SelectionManager::structure_epoch`）。
+/// 要素の意味がどの軸に依存するか（[`Element::depends_on`]）。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) struct Depends {
+    pub rows: bool,
+    pub columns: bool,
+}
+
+/// 要素の意味を決める 2 つの版数。
 ///
-/// 行・セルのプロバイダは表示順インデックスで要素を指すが、その添字が**何を指していたか**は
-/// 並びが変わると失われる。生成時の世代を覚えておき、呼ばれるたびに現在の世代と突き合わせる
-/// ことで、「並べ替え後に古い要素を操作して別のファイルを開く」を防ぐ。
+/// - `rows`: 行の並び（`SelectionManager::structure_epoch`）。並べ替え・フィルタ・同件数の
+///   差し替えで、同じ表示順インデックスが別の項目を指すようになる。
+/// - `columns`: 列構成（`column_signature`）。可視カラムの切替（#836）や「場所」列（#653）の
+///   増減で、同じ列番号が別の列を指すようになる。
+///
+/// プロバイダは生成時の値を覚えておき、呼ばれるたびに現在の値と突き合わせる。これで
+/// 「並べ替え後に古い要素を操作して別のファイルを開く」「列を隠した後に古いセルが別の列の値を
+/// 返す」を防ぐ。
 ///
 /// 安定 ID による再解決は採らない。`ItemModel::visible_index_of` は線形走査で、数万件の
 /// フォルダーでは 1 要素あたり O(n) になって走査全体が O(n²) に落ちる。ツリーモデルはそもそも
 /// `ItemModel::stable_id` を上書きしていない（既定の表示順インデックスが返る）。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(super) struct Generation(u64);
+pub(super) struct Generation {
+    rows: u64,
+    columns: u64,
+}
 
 impl Generation {
-    pub(super) fn new(epoch: u64) -> Self {
-        Generation(epoch)
+    pub(super) fn new(rows: u64, columns: u64) -> Self {
+        Generation { rows, columns }
     }
 
-    /// ランタイム ID へ混ぜる値。`i32` へ畳むので 2^32 世代ごとに巡回するが、区別が要るのは
-    /// 隣り合う世代だけなので実害は無い。
-    fn tag(self) -> i32 {
-        self.0 as u32 as i32
+    /// `other` が `depends` の軸で `self` と一致するか。
+    pub(super) fn matches(self, other: Generation, depends: Depends) -> bool {
+        (!depends.rows || self.rows == other.rows)
+            && (!depends.columns || self.columns == other.columns)
+    }
+
+    /// ランタイム ID へ混ぜる値。`i32` へ畳むので巡回するが、区別が要るのは隣り合う世代だけ
+    /// なので実害は無い。
+    fn rows_tag(self) -> i32 {
+        self.rows as u32 as i32
+    }
+
+    /// [`Self::rows_tag`] の列構成版。
+    fn columns_tag(self) -> i32 {
+        self.columns as u32 as i32
     }
 }
 
@@ -387,18 +440,18 @@ mod tests {
         v
     }
 
-    /// テスト用の世代。
-    fn generation(n: u64) -> Generation {
-        Generation::new(n)
+    /// テスト用の世代（行の並び `rows`、列構成 `columns`）。
+    fn generation(rows: u64, columns: u64) -> Generation {
+        Generation::new(rows, columns)
     }
 
     #[test]
     fn runtime_ids_are_prefixed_so_the_host_id_is_appended() {
         // ルートはホスト（HWND）の ID をそのまま使うので自前の ID を持たない。
-        assert_eq!(Element::Root.runtime_id(generation(0)), None);
+        assert_eq!(Element::Root.runtime_id(generation(0, 0)), None);
         for element in all_elements().into_iter().filter(|e| *e != Element::Root) {
             let id = element
-                .runtime_id(generation(0))
+                .runtime_id(generation(0, 0))
                 .expect("ルート以外は ID を持つ");
             // 先頭を落とすと別ウィンドウの同じ行と ID が衝突する。
             assert_eq!(id[0], UiaAppendRuntimeId as i32, "{element:?}");
@@ -410,7 +463,7 @@ mod tests {
         let ids: Vec<_> = all_elements()
             .into_iter()
             .filter(|e| *e != Element::Root)
-            .map(|e| (e, e.runtime_id(generation(0)).unwrap()))
+            .map(|e| (e, e.runtime_id(generation(0, 0)).unwrap()))
             .collect();
         for (i, (a, id_a)) in ids.iter().enumerate() {
             for (b, id_b) in &ids[i + 1..] {
@@ -419,32 +472,63 @@ mod tests {
         }
         // 「0 列目のヘッダー項目」と「行 0」は数字が同じでも別要素＝種別タグで分かれる。
         assert_ne!(
-            Element::HeaderItem(0).runtime_id(generation(0)),
-            Element::Row(0).runtime_id(generation(0))
+            Element::HeaderItem(0).runtime_id(generation(0, 0)),
+            Element::Row(0).runtime_id(generation(0, 0))
         );
     }
 
+    /// 要素の意味が変わる軸を動かしたら ID も変わり、関係の無い軸では変わらないこと。
+    ///
+    /// 変わらないと「別のものなのに同じ ID」になってクライアントが誤操作し、余計に変わると
+    /// 列を 1 つ隠しただけで全行が作り直しになる。
     #[test]
-    fn rows_and_cells_get_a_new_runtime_id_when_the_order_changes() {
-        // 並べ替え・フィルタ・同件数の差し替えで、同じ添字が別の項目を指すようになる。ID が
-        // 据え置きだとクライアントは同一要素だと信じて操作する（別ファイルを開く）。
-        assert_ne!(
-            Element::Row(5).runtime_id(generation(1)),
-            Element::Row(5).runtime_id(generation(2))
-        );
-        assert_ne!(
-            Element::Cell { row: 5, column: 2 }.runtime_id(generation(1)),
-            Element::Cell { row: 5, column: 2 }.runtime_id(generation(2))
-        );
-        // ヘッダーは行の並びに依存しない。世代で ID を変えると無意味に作り直させる。
-        assert_eq!(
-            Element::Header.runtime_id(generation(1)),
-            Element::Header.runtime_id(generation(2))
-        );
-        assert_eq!(
-            Element::HeaderItem(1).runtime_id(generation(1)),
-            Element::HeaderItem(1).runtime_id(generation(2))
-        );
+    fn runtime_ids_track_exactly_the_axes_the_element_depends_on() {
+        let table = [
+            // (要素, 行の並びが変わったら ID も変わる, 列構成が変わったら ID も変わる)
+            (Element::Header, false, true),
+            (Element::HeaderItem(1), false, true),
+            (Element::Row(5), true, false),
+            (Element::Cell { row: 5, column: 2 }, true, true),
+        ];
+        for (element, rows_matter, columns_matter) in table {
+            let base = element.runtime_id(generation(1, 1));
+            assert_eq!(
+                element.runtime_id(generation(2, 1)) != base,
+                rows_matter,
+                "{element:?}: 行の並びへの追従が期待と違う"
+            );
+            assert_eq!(
+                element.runtime_id(generation(1, 2)) != base,
+                columns_matter,
+                "{element:?}: 列構成への追従が期待と違う"
+            );
+            // `depends_on` と ID の作りが同じ軸を見ていること（片方だけ直す事故を防ぐ）。
+            assert_eq!(element.depends_on().rows, rows_matter, "{element:?}");
+            assert_eq!(element.depends_on().columns, columns_matter, "{element:?}");
+        }
+    }
+
+    #[test]
+    fn generations_match_only_on_the_axes_that_matter() {
+        let created = generation(1, 1);
+        let rows_moved = generation(2, 1);
+        let columns_changed = generation(1, 2);
+        // 行だけを見る要素は列構成の変化で無効化されない（逆も同じ）。
+        let rows_only = Element::Row(0).depends_on();
+        assert!(!created.matches(rows_moved, rows_only));
+        assert!(created.matches(columns_changed, rows_only));
+        let columns_only = Element::HeaderItem(0).depends_on();
+        assert!(created.matches(rows_moved, columns_only));
+        assert!(!created.matches(columns_changed, columns_only));
+        // 両方を見る要素はどちらが動いても無効化される。
+        let both = Element::Cell { row: 0, column: 0 }.depends_on();
+        assert!(!created.matches(rows_moved, both));
+        assert!(!created.matches(columns_changed, both));
+        assert!(created.matches(created, both));
+        // ルートはどちらでも無効化されない（ウィンドウそのもの）。
+        let neither = Element::Root.depends_on();
+        assert!(created.matches(rows_moved, neither));
+        assert!(created.matches(columns_changed, neither));
     }
 
     #[test]
