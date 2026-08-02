@@ -266,6 +266,23 @@ impl KeyboardHandler {
                 virtual_path
             };
 
+            // ネイティブ表記のアーカイブ内パスを解決する（#1212）。編集モードの初期値は
+            // address_bar_path() のネイティブ表記（`C:\work\src.zip\docs`）なので、Physical の
+            // ままでは LocalFileSystem へ落ちて ERROR_DIRECTORY_INVALID になる。アドレスバーは
+            // 「その場所へ行く」入口なので、末尾がアーカイブファイル自身（アーカイブのルートを
+            // 表示中の初期値）でもその中身ルートへ入る。成分の判定は拡張子ではなく実体
+            // （Navigator::is_archive_file）で、`foo.zip` という名前のディレクトリは昇格しない。
+            let virtual_path = if let VirtualPath::Physical(pb) = &virtual_path {
+                let nav = &state.ui.pane_manager.panes[active_idx]
+                    .active_tab()
+                    .navigator;
+                VirtualPath::from_physical_entering_archives(pb.clone(), |vp| {
+                    nav.is_archive_file(vp)
+                })
+            } else {
+                virtual_path
+            };
+
             // 描画・履歴登録・SharePoint 登録・ツリー同期・フォーカスは
             // handle_list_dir_complete に集約。
             NavigationController::navigate_to_path(state, window, active_idx, virtual_path, None);

@@ -274,14 +274,48 @@ impl VirtualPath {
     ///
     /// 末尾コンポーネントがアーカイブの場合（`C:\work\src.zip` 自体を渡した形）は分割しない。
     /// これは「アーカイブファイルという 1 項目」を指しており、親フォルダーを開いてそれを選択する
-    /// 従来の扱いが正しい。
+    /// 従来の扱いが正しい。末尾も「場所」として中へ入りたい入口（アドレスバー）は
+    /// [`from_physical_entering_archives`](Self::from_physical_entering_archives) を使う。
     pub fn from_physical_resolving_archives<F>(path: PathBuf, is_archive_file: F) -> Self
     where
         F: Fn(&Self) -> bool,
     {
+        Self::resolve_physical_archives(path, is_archive_file, false)
+    }
+
+    /// [`from_physical_resolving_archives`](Self::from_physical_resolving_archives) の変種で、
+    /// **末尾コンポーネントがアーカイブファイルならその中身ルートへ入る**（#1212）。
+    ///
+    /// アドレスバーの編集初期値は [`address_bar_path`](Self::address_bar_path) のネイティブ表記
+    /// （`C:\work\src.zip` / `C:\work\src.zip\docs`）で、Enter 側はこれを再解釈して「その場所へ
+    /// 行く」必要がある。アーカイブのルートを表示中は初期値が**アーカイブファイル自身のパス**に
+    /// なるため、末尾を分割対象外とする argv / IPC 向けの規則のままだと `Physical` に残り、
+    /// `LocalFileSystem` がファイルをディレクトリとして列挙して `ERROR_DIRECTORY_INVALID` になる。
+    ///
+    /// 判定規則そのものは共通で、`is_archive_file` が実体を確かめる（`foo.zip` という名前の
+    /// ディレクトリは昇格しない）。
+    pub fn from_physical_entering_archives<F>(path: PathBuf, is_archive_file: F) -> Self
+    where
+        F: Fn(&Self) -> bool,
+    {
+        Self::resolve_physical_archives(path, is_archive_file, true)
+    }
+
+    /// [`from_physical_resolving_archives`](Self::from_physical_resolving_archives) /
+    /// [`from_physical_entering_archives`](Self::from_physical_entering_archives) の共通本体。
+    /// `enter_trailing` は「末尾コンポーネントがアーカイブファイルのとき中身ルートへ入るか」。
+    fn resolve_physical_archives<F>(path: PathBuf, is_archive_file: F, enter_trailing: bool) -> Self
+    where
+        F: Fn(&Self) -> bool,
+    {
         let components: Vec<_> = path.components().collect();
-        // 最外の物理アーカイブを探す。末尾は上記のとおり対象外。
-        let split = (0..components.len().saturating_sub(1)).find(|&i| {
+        // 最外の物理アーカイブを探す。末尾は `enter_trailing` のときだけ対象。
+        let split_candidates = if enter_trailing {
+            components.len()
+        } else {
+            components.len().saturating_sub(1)
+        };
+        let split = (0..split_candidates).find(|&i| {
             is_archive_extension(&components[i].as_os_str().to_string_lossy())
                 && is_archive_file(&Self::Physical(components[..=i].iter().collect()))
         });
@@ -296,7 +330,9 @@ impl VirtualPath {
         let last = components.len() - 1;
         for (i, component) in components.iter().enumerate().skip(split + 1) {
             internal.push(component);
-            if i < last && is_archive_extension(&component.as_os_str().to_string_lossy()) {
+            if (i < last || enter_trailing)
+                && is_archive_extension(&component.as_os_str().to_string_lossy())
+            {
                 // 「アーカイブ拡張子だが実体はディレクトリ」なら昇格せず、内部パスとして積み続ける。
                 let nested = Self::Archive {
                     archive_path: Box::new(archive_file.clone()),
