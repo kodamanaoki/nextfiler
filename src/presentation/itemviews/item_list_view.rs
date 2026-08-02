@@ -48,6 +48,7 @@ use windows::Win32::Graphics::Gdi::{
     Polygon, Polyline, SRCCOPY, STRETCH_HALFTONE, ScreenToClient, SelectClipRgn, SelectObject,
     SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
+use windows::Win32::UI::Accessibility::UiaRootObjectId;
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT, ImageList_Create, ImageList_Destroy,
     ImageList_GetIcon, ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme, WM_MOUSELEAVE,
@@ -83,6 +84,7 @@ mod placeholder;
 mod ports;
 mod renderer;
 mod selection_ops;
+mod uia;
 mod view_ops;
 
 pub use placeholder::ViewPlaceholder;
@@ -586,9 +588,13 @@ struct ViewState {
     placeholder: ViewPlaceholder,
     /// インラインリネーム（#899）の進行状態。定義は [`inline_edit::InlineEdit`]。
     inline: inline_edit::InlineEdit,
-    /// 最後に支援技術へ WinEvent を送ったときの状態（#802）。[`accessible::notify_changes`] が
-    /// 毎メッセージ後にここと現在値を比べて差分だけを送る（送出側に状態を持たせない）。
+    /// 最後に支援技術へ通知したときの状態（#802）。[`accessible::pending_events`] が毎メッセージ後に
+    /// ここと現在値を比べて差分だけを取り出す（送出側に状態を持たせない）。
     last_a11y: accessible::Snapshot,
+    /// UIA のフラグメントルート（#1223）。`WM_GETOBJECT`（`UiaRootObjectId`）で初回に作り、以降は
+    /// 使い回す。`WM_DESTROY` の先頭で [`uia::on_destroy`] が `UiaDisconnectProvider` してから外す
+    /// （UIA へ渡した木を確実に切り離すには、渡したのと同じプロバイダが要る）。
+    uia_root: Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple>,
 }
 
 /// ヘッダー境界ドラッグ中の列リサイズ状態（#834）。すべて device px。
@@ -853,6 +859,26 @@ fn column_label(column: ColumnId) -> String {
     columns::column_label(column)
 }
 
+/// 「今どの列がどの順で並んでいるか」を 1 つの値へ畳む（#1223）。
+///
+/// 支援技術へ公開する列要素（ヘッダー項目・セル）は列番号で自分を指すため、可視カラムの切替
+/// （#836）や検索結果の「場所」列（#653）の増減で**同じ番号が別の列を指す**ようになる。値が
+/// 変わったことを検出できるようにしておき、公開済みの要素を無効化して通知を送るのに使う。
+///
+/// 変えた側に版数を進めさせるのではなく**現在の状態から導出する**（`structure_epoch` を
+/// 毎メッセージ比べるのと同じ方式）。列構成を差し替える経路は 7 箇所あり、覚えさせる方式では
+/// 増えるたびに漏れる。
+///
+/// 列は固定テーブル（[`columns`] レジストリ）からしか作られないので、各列をその添字 + 1 に
+/// 写して 4 ビットずつ詰める。レジストリの列数（6）に対して `u64` は 16 列ぶん入る。
+fn column_signature(state: &ViewState) -> u64 {
+    debug_assert!(columns::column_count() < 16, "4 ビットに収まらない列数");
+    state.metrics.columns.iter().fold(1u64, |acc, spec| {
+        let tag = columns::column_index(spec.column).map_or(0, |i| i as u64 + 1);
+        (acc << 4) | tag
+    })
+}
+
 /// 行データから当該列に表示するテキストを取り出す。列レジストリ（#887）へ委譲する薄いラッパー。
 fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles) -> &str {
     columns::cell_text(column, roles)
@@ -970,6 +996,7 @@ impl ItemListView {
             placeholder: ViewPlaceholder::default(),
             inline: inline_edit::InlineEdit::default(),
             last_a11y: accessible::Snapshot::default(),
+            uia_root: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -1480,10 +1507,15 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     let result = unsafe { dispatch(hwnd, msg, wparam, lparam) };
     unsafe { notify_command_target_if_changed(hwnd) };
-    // 支援技術への WinEvent（#802）。`notify_command_target_if_changed` と同じく、変化させた側に
+    // 支援技術への通知（#802 / #1223）。`notify_command_target_if_changed` と同じく、変化させた側に
     // 通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。ビュー外からの変更
     // （`set_model` 等）も再描画を伴うため、続く `WM_PAINT` でここに乗る。
-    accessible::notify_changes(hwnd);
+    // 差分は 1 度だけ採り、MSAA（WinEvent）と UIA の両方へ配る（2 度採ると 2 度目は空になる）。
+    let a11y = accessible::pending_events(hwnd);
+    if a11y.any() {
+        accessible::notify_changes(hwnd, a11y);
+        uia::notify_changes(hwnd, a11y);
+    }
     result
 }
 
@@ -1542,8 +1574,13 @@ unsafe extern "system" fn dispatch(
             // 支援技術からの問い合わせ（#802）。クライアント領域の中身（行）を公開するのは
             // `OBJID_CLIENT` だけで、ウィンドウ枠（`OBJID_WINDOW`）やキャレット等は既定の
             // 標準オブジェクトに任せる。
+            // 支援技術からの問い合わせ。MSAA（#802）と UIA ネイティブ（#1223）は併存し、
+            // クライアントが要求した object id で振り分ける。
             WM_GETOBJECT if lparam.0 as i32 == OBJID_CLIENT.0 => {
                 accessible::on_get_object(hwnd, wparam)
+            }
+            WM_GETOBJECT if lparam.0 as i32 == UiaRootObjectId => {
+                uia::on_get_object(hwnd, wparam, lparam)
             }
             WM_ERASEBKGND => LRESULT(1), // 全面を WM_PAINT で塗るのでちらつき防止に何もしない
             WM_PAINT => {
@@ -1954,6 +1991,9 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // `ViewState` がまだ生きているうちに UIA へ渡した木を切り離す（#1223）。
+                // `GWLP_USERDATA` を 0 にした後だとプロバイダからランタイム ID を引けず空振りする。
+                uia::on_destroy(hwnd);
                 let _ = KillTimer(Some(hwnd), SCROLL_END_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);

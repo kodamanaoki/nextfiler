@@ -59,7 +59,12 @@ impl InputOutcome {
 }
 
 /// `..`（親フォルダー）は表示順 0 にのみ現れる前提で、チェック保護対象かを判定する。
-fn is_protected(model: &dyn ItemModel, index: usize) -> bool {
+///
+/// この規約の**唯一の定義元**。利用者操作の経路（[`ItemListController::on_toggle_check`] /
+/// [`ItemListController::on_checkbox_click`]）だけでなく、支援技術からの Toggle
+/// （`item_list_view::uia`）もここを通す。別に書くと、支援技術の経路からだけ `..` を操作対象に
+/// できてしまう（#1223 レビュー）。
+pub(crate) fn is_protected(model: &dyn ItemModel, index: usize) -> bool {
     index == 0 && model.data(0).is_some_and(|r| r.name == "..")
 }
 

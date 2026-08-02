@@ -1,8 +1,18 @@
 # アクセシビリティ（支援技術への公開）
 
 スクリーンリーダー（ナレーター / NVDA）が NextFiler の中身を読めるようにするための仕組み。
-**ファイル一覧・フォルダーツリーの行**（#802）と**自前描画バーの項目**（#1222）を要素として
-公開し、各コントロールに名前を付けている。
+**ファイル一覧・フォルダーツリーの行**（#802 / #1223）と**自前描画バーの項目**（#1222）を要素と
+して公開し、各コントロールに名前を付けている。
+
+公開の経路は 2 つあり、`WM_GETOBJECT` の object id で分かれる。
+
+| object id | 実装 | 対象 |
+| --- | --- | --- |
+| `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目 |
+| `UiaRootObjectId` | UI Automation ネイティブプロバイダ | 一覧・ツリー（行・列セル・列ヘッダー） |
+
+両者は**併存**する。バー 4 本は MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
+越しに見える。
 
 ## なぜ独自の対応が要るのか
 
@@ -26,17 +36,17 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 「STATIC ラベル → 入力欄」の順に生成しているため、MSAA 既定の「直前の兄弟 STATIC を名前にする」
 規則がそのまま成立している。この順序は入力欄の名前を決めているので、崩さないこと。
 
-## MSAA（`IAccessible`）を選んだ理由
+## MSAA と UIA の使い分け
 
-UI Automation のネイティブプロバイダは、要素 1 つにつきプロバイダオブジェクト
-（`IRawElementProviderFragment`）を必要とする。ファイル一覧は数万件を全件 materialize せずに
-描く仮想ビューなので、行ごとに COM オブジェクトを作る前提とは噛み合わない。
+MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せる。オブジェクトを 1 つも増やさずに
+行を公開できるので、数万件を全件 materialize せずに描く仮想ビューと噛み合う。#802 で先にこちらを
+実装したのはそのためで、バー 4 本（#1222）は今もこれだけを持つ。
 
-対して MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せる。オブジェクトを 1 つも
-増やさずに行を公開できるため、こちらを採る。ナレーター / NVDA は UIAutomationCore の
-MSAA-UIA ブリッジ経由でこの内容を読む。
-
-UIA ネイティブ化（Selection / Table / ExpandCollapse パターンの実装）は #1223 の課題。
+ただし MSAA-UIA ブリッジが運べるのは名前・ロール・状態までで、**選択集合・展開折りたたみ・列と
+いった「パターン」で表される情報は落ちる**。ナレーター / NVDA は UIA クライアントなので、一覧・
+ツリーについては #1223 でネイティブプロバイダを足した。要素 1 つにつきプロバイダオブジェクトが
+要るという UIA の前提は、**要求された要素だけをその場で作る**ことで仮想ビューと両立させている
+（下記「UIA ネイティブプロバイダ」）。
 
 ## 実装
 
@@ -56,6 +66,80 @@ UIA ネイティブ化（Selection / Table / ExpandCollapse パターンの実�
 `ViewState` を読み直す。`WM_DESTROY` が `ViewState` を解放して `GWLP_USERDATA` を 0 にするため、
 ビュー破棄後に生き残ったオブジェクトへの呼び出しは `E_FAIL` を返せばよく、**ビューの寿命を
 COM 参照カウントに縛られない**。
+
+### UIA ネイティブプロバイダ（`item_list_view/uia.rs` ＋ `uia/`）
+
+`WM_GETOBJECT`（`UiaRootObjectId`）に応答して `IRawElementProviderSimple` /
+`IRawElementProviderFragment` / `IRawElementProviderFragmentRoot` を返す。公開する木は詳細表示
+（List）だけが表形式になる。
+
+```text
+Root (List / Tree)
+├─ Header            ← 詳細表示のみ
+│  └─ HeaderItem × 列数
+└─ Row × 件数
+   └─ Cell × 列数     ← 詳細表示のみ
+```
+
+| 要素 | コントロール型 | パターン |
+| --- | --- | --- |
+| Root | `List`（ツリーは `Tree`） | Selection / Scroll ＋ Grid・Table（詳細表示のみ） |
+| Header / HeaderItem | `Header` / `HeaderItem` | なし |
+| Row | `ListItem`（ツリーは `TreeItem`） | SelectionItem / Invoke / ScrollItem ＋ ExpandCollapse（ツリー）・Toggle（一覧。`..` を除く） |
+| Cell | `Text` | GridItem / TableItem / Value（読み取り専用） |
+
+- **要素は要求されたぶんだけ作る**。各プロバイダが持つのは HWND と要素識別子（行番号・列番号）
+  だけで、値は呼ばれるたびに `ViewState` を読み直す。木を保持しないので、30,000 件のフォルダーでも
+  先頭の要素と末尾の要素で 1 要素あたりの費用が変わらない（実測 0.19 ms/要素、末尾行への直接
+  アクセス 2.9 ms）。
+- **世代で古い要素を無効化する**。要素は表示順インデックスと列番号で自分を指すが、その添字が何を
+  指すかは**行の並び**と**列構成**で変わる。生成時の値を焼き込み、呼び出しのたびに突き合わせて
+  食い違えば `UIA_E_ELEMENTNOTAVAILABLE` にする。素通しすると、クライアントが握ったままの要素を
+  操作して**別のファイルを開く**／**別の列の値を読む**。
+
+  | 軸 | 由来 | 動く条件 | 依存する要素 |
+  | --- | --- | --- | --- |
+  | 行の並び | `SelectionManager::structure_epoch` | 並べ替え・フィルタ・差し替え | Row / Cell |
+  | 列構成 | `column_signature`（`metrics.columns` から導出） | 可視カラムの切替（#836）・「場所」列（#653）の増減・表示モード切替 | Header / HeaderItem / Cell |
+
+  依存しない軸は見ない（列を 1 つ隠しただけで全行が作り直しになるのを避ける）。どの要素がどの軸を
+  見るかは `Element::depends_on` が単一の定義元で、ランタイム ID の作りと突き合わせてテストする。
+
+  列構成の版数を「変えた側に進めさせる」形にはしない。列を差し替える経路は 7 箇所あり、覚えさせる
+  方式では増えるたびに漏れる。並びの版数と同じく**現在の状態から導出する**。
+
+  安定 ID による再解決は採らない——`ItemModel::visible_index_of` は線形走査で、数万件では 1 要素
+  あたり O(n)（走査全体で O(n²)）になるうえ、ツリーモデルは `ItemModel::stable_id` を上書きして
+  いない。
+- **ランタイム ID** は `[UiaAppendRuntimeId, 種別, 世代…, 添字…]`。先頭の予約値を落とすと別
+  ウィンドウの同じ行と衝突する。世代はその要素が依存する軸のぶんだけ混ぜて、指す先が変われば別の
+  要素として扱われるようにする。ルートは自前の ID を持たず、ホストプロバイダ
+  （`UiaHostProviderFromHwnd`）の HWND ベース ID を使う。
+- **列ヘッダーも要素として公開する**。`ITableProvider::GetColumnHeaders` /
+  `ITableItemProvider::GetColumnHeaderItems` はヘッダー**要素そのもの**を返す契約で、ここを空に
+  すると Table パターンを名乗っても支援技術は列に名前を付けられず、「12 KB」がどの列の値か
+  分からないまま読み上げられる。
+- **行の補足情報（種類・サイズ・更新日時）は、セルの無いモードでだけ** `FullDescription` に載せる。
+  詳細表示では同じ値がセルとしても並ぶので、載せると二重に読み上げられる。
+- **操作は利用者の操作と同じ経路へ流す**。展開はキー操作と同じ `input::on_tree_toggle`（子が未
+  ロードなら遅延ロードが要るため、可視状態だけを変える `expand_node` では中身が空のまま開く）、
+  実行は Enter と同じ `ILVN_ITEM_ACTIVATED`、チェックは `ItemListController::on_toggle_check`。
+  支援技術専用の実行経路は持たない。とくにチェックは、`SelectionManager` を直接触ると
+  `..`（親フォルダー）の保護規約（`controller::is_protected`）を迂回して、支援技術からだけ
+  親フォルダーを操作対象にできてしまう。
+- **公開した契約と操作を食い違わせない**。ツリーはルートの `CanSelectMultiple` が偽なので、他の
+  ノードが選ばれている状態の `AddToSelection` は `UIA_E_INVALIDOPERATION` で断る（結果が単独選択に
+  一致する場合だけ受理する）。素通しすると、単一選択と言いながら `GetSelection` が 2 件返す。
+- **スレッド**: UIA は既定でワーカースレッドからプロバイダを呼ぶ。`ViewState` は UI スレッド単一・
+  非再入なので、`ProviderOptions_UseComThreading` を立てて COM のアパートメント（UI スレッドの
+  STA）へ寄せてもらう。これを落とすとデータ競合になる。
+- **「該当なし」は失敗 HRESULT で返す**。UIA の規約では「そのパターンは持たない」「その方向に要素は
+  無い」は本来 S_OK ＋ 出力 NULL だが、windows-rs 0.62.2 の `#[implement]` は戻り値が `Result<I>` で
+  NULL を表現できず、`Err` のとき**出力へ何も書かずに**その HRESULT を返す。ここでコード 0 の
+  `Error::empty()` を返すと「S_OK なのに出力が未初期化」になり、[out] は呼び出し元が初期化しない
+  前提の COM 規約に反する（呼び出し元がごみポインタを COM インターフェースとして使い得る）。
+  代わりに `E_NOTIMPL` を返す——失敗時に [out] を読むことは規約で禁じられているので安全側に倒れ、
+  UIAutomationCore から見た結果は S_OK ＋ NULL と同じになる（実測で確認）。
 
 ### バーの項目の公開（`accessibility/bar.rs` ＋ 各バーの `accessible.rs`）
 
@@ -94,19 +178,27 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 対応は `layout_index_of` / `item_index_of` が写し、両者は幅が足りているときしか一致しない
 （`overflow_index` が `buttons.len()` とずれるのと同じ理由）。
 
-### 変化の通知（WinEvent）
+### 変化の通知
 
 公開内容が正しくても、変化したことを通知しなければ読み上げは起きない。行もバーも
-`notify_changes` が**毎メッセージ後に現在値を導出して前回と比べる**方式でイベントを送る
+**毎メッセージ後に現在値を導出して前回と比べる**方式でイベントを送る
 （`ILVN_COMMAND_TARGET_CHANGED` と同型）。
 
-| 変化 | 送るイベント |
-| --- | --- |
-| 並び（差し替え・並べ替え・フィルタ・ツリー構造／バーの項目列） | `EVENT_OBJECT_REORDER` |
-| 選択集合（行） | `EVENT_OBJECT_SELECTIONWITHIN` |
-| 選択（タブ・ドライブ） | `EVENT_OBJECT_SELECTION` |
-| 項目の可否（コマンドバー） | `EVENT_OBJECT_STATECHANGE` |
-| フォーカス行／項目、またはコントロールがフォーカスを得た | `EVENT_OBJECT_FOCUS`（行はさらに `EVENT_OBJECT_SELECTION`） |
+一覧・ツリーは公開経路が 2 つあるので、**差分は 1 度だけ採って両方へ配る**
+（`accessible::pending_events` → `accessible::notify_changes` ＋ `uia::notify_changes`）。
+差分（`PendingEvents`）は「何が変わったか」の記述で、送出手段には依らない。
+
+| 変化 | MSAA（WinEvent） | UIA |
+| --- | --- | --- |
+| 並び（差し替え・並べ替え・フィルタ・ツリー構造／バーの項目列） | `EVENT_OBJECT_REORDER` | `StructureChanged(ChildrenInvalidated)` |
+| 列構成（可視カラムの切替・「場所」列の増減・表示モード切替） | —（MSAA は列を公開しない） | `StructureChanged(ChildrenInvalidated)` |
+| 選択集合（行） | `EVENT_OBJECT_SELECTIONWITHIN` | `Selection_Invalidated` |
+| 選択（タブ・ドライブ） | `EVENT_OBJECT_SELECTION` | —（バーは MSAA のみ） |
+| 項目の可否（コマンドバー） | `EVENT_OBJECT_STATECHANGE` | 同上 |
+| フォーカス行／項目、またはコントロールがフォーカスを得た | `EVENT_OBJECT_FOCUS`（行はさらに `EVENT_OBJECT_SELECTION`） | `AutomationFocusChanged`（行はさらに `SelectionItem_ElementSelected`） |
+
+UIA 側は `UiaClientsAreListening()` が偽なら何も作らずに帰る。行が数万件あるビューでは、毎メッセージ
+ごとに COM オブジェクトを作る費用が無視できない。
 
 バーの選択は**フォーカスと独立に**送る。タブは別ペインの操作でも切り替わり、ドライブは
 ナビゲーションに追随するため、フォーカスと連動させるとその変化が無音になる。
@@ -149,7 +241,9 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 
 ## 検証
 
-`tools/dump_accessibility_tree.ps1` が、起動中のアプリの公開内容を実出力で確認する。
+公開経路が 2 つあるので、**ツールも 2 つある**。片方だけ見ても回帰は捕まらない。
+
+### MSAA（`tools/dump_accessibility_tree.ps1`）
 
 ```bash
 pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -Detail
@@ -159,12 +253,27 @@ pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -Detail
 pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -WatchEvents 10
 ```
 
-前者は各コントロールの名前・ロール・状態・子要素を、後者は WinEvent の送出を出す。
+前者は各コントロールの名前・ロール・状態・子要素を、後者は WinEvent の送出を出す。バー 4 本は
+MSAA だけを持つので、そちらの確認はこれで行う。
 
-**UI Automation クライアントで検証しないこと**。.NET の `UIAutomationClient`
-（`AutomationElement`）はこの環境で MSAA ブリッジを適用せず、**本物の `msctls_statusbar32` や
-`ComboBox` ですら `Pane`・子なしに潰れる**。独自コントロールが `Pane` に見えても、それは
-クライアント側の制約であって公開内容の不備とは限らない。判定材料にしないこと。
+### UIA（`tools/dump_uia_tree.ps1`）
+
+```bash
+pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Detail -MaxChildren 3
+```
+
+```bash
+pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Measure
+```
+
+前者は一覧・ツリーのコントロール型・名前・対応パターンと、Selection / Grid / Table / Scroll
+パターンの実際の値を出す。後者は走査の費用を測る（数万件のフォルダーで実行すること）。
+
+**「UI Automation クライアントでは検証できない」は #802 時点の話**。当時 .NET の
+`UIAutomationClient`（`AutomationElement`）が**本物の `msctls_statusbar32` や `ComboBox` ですら
+`Pane`・子なしに潰した**のは、この環境で MSAA-UIA ブリッジが効かなかったため。ネイティブ
+プロバイダはブリッジを通らないので、この制約は掛からない（2026-08-02 実測）。逆に言うと、
+**MSAA だけの要素（バー 4 本）は今も UIA クライアントからは正しく見えない**。
 
 ## 現状の範囲と未対応
 
@@ -176,4 +285,8 @@ pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -WatchEvents 10
 - タブの×ボタンは項目として公開していない（タブ本体のみ）。
 - コマンドバーの「…」とドライブバーのドロップダウンは `TrackPopupMenu` なので、**開いている間**の
   項目は OS が公開する。閉じている間の中身は、ドライブだけ `COMBOBOX` の子として並べている。
-- UIA ネイティブプロバイダ化（Selection / Table / ExpandCollapse などのパターン対応）。→ #1223
+- **バー 4 本の UIA ネイティブ化**。項目が高々 20 個で遅延生成の動機が無いため #1223 の対象外に
+  した。UIA クライアントからは MSAA ブリッジ越しに見えるので、ブリッジが効かない環境では
+  読めない（上記「検証」）。
+- 列ヘッダーのソート方向は公開していない。UIA の標準プロパティに該当するものが無く、ヘッダーの
+  クリックは「押す」ではなく「昇順・降順の切り替え」なので Invoke パターンも名乗っていない。

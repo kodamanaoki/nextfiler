@@ -24,7 +24,9 @@ pub mod bar;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{CAccPropServices, IAccPropServices, Name_Property_GUID};
-use windows::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CLIENT, SetWindowTextW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CHILDID_SELF, GetWindowTextLengthW, GetWindowTextW, OBJID_CLIENT, SetWindowTextW,
+};
 use windows::core::{HSTRING, PCWSTR};
 
 /// 自前描画のコントロールへアクセシブル名を載せる。
@@ -35,6 +37,23 @@ pub fn set_accessible_name(hwnd: HWND, name: &str) {
     let text = HSTRING::from(name);
     unsafe {
         let _ = SetWindowTextW(hwnd, &text);
+    }
+}
+
+/// [`set_accessible_name`] で載せた名前を読み戻す。
+///
+/// 自前のプロバイダ（MSAA / UIA）がコンテナ自身の名前を返すときに使う。名前の載せ方と読み方を
+/// 同じ場所に置くことで、載せ方を変えたときに読む側が取り残されないようにする。
+/// [`annotate_accessible_name`] で付けた名前はウィンドウテキストではないので、こちらでは読めない。
+pub fn accessible_name(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..copied as usize])
     }
 }
 

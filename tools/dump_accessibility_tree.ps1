@@ -12,11 +12,14 @@
     これらは `IAccessible` の child id として公開している (#802 / #1222) ので、`-Detail` を
     付けたときに並ぶ子がそのまま「支援技術から見えているもの」になる。
 
-    **UI Automation クライアントを使わない理由**: .NET の `UIAutomationClient`（`AutomationElement`）
-    はこの環境で MSAA ブリッジを適用せず、**本物の `msctls_statusbar32` や `ComboBox` ですら
-    `Pane`・子なし**に潰れる。つまり UIA クライアントの出力では独自コントロールの良し悪しを
-    判定できない。ナレーター／NVDA が読むのは UIAutomationCore 側のブリッジを通した MSAA の
-    中身なので、ここでは MSAA を直接見る。
+    **ここで UI Automation クライアントを使わない理由**: .NET の `UIAutomationClient`
+    （`AutomationElement`）はこの環境で MSAA ブリッジを適用せず、**本物の `msctls_statusbar32` や
+    `ComboBox` ですら `Pane`・子なし**に潰れる。バー類（コマンドバー / タブバー / パンくず /
+    ドライブバー）は MSAA だけを持つので、UIA クライアントの出力では良し悪しを判定できない。
+
+    **一覧・ツリーは UIA ネイティブプロバイダも持つ**（#1223）。そちらの公開内容はこのツールでは
+    見えないので `tools/dump_uia_tree.ps1` を使う。2 つの経路は併存していて公開内容も別物なので、
+    片方だけ見ても回帰は捕まらない。
 
 .PARAMETER ProcessId
     対象プロセス ID。省略時は実行中の nextfiler プロセスを探す（複数あればエラー）。
