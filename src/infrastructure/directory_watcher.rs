@@ -294,6 +294,18 @@ fn watch_loop(
         }
     };
 
+    // オープンの完了と停止要求（Drop）は競合し得る。`CreateFileW` のブロック中やリトライ待ちの
+    // タイムアウト直後に停止が要求されていたら、監視 I/O を発行せずここで畳む。これは削減で
+    // あって保証ではない（この確認の直後に要求が来れば、発行済み I/O は従来どおり下のループの
+    // 停止観測 → `CancelIoEx` が畳む）。
+    if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
+        publish_arm_result(&armed, false);
+        unsafe {
+            let _ = CloseHandle(dir);
+        }
+        return;
+    }
+
     // overlapped 完了用の自動リセットイベント。WaitForMultipleObjects 後に自動でリセットされる。
     let io_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
         Ok(h) => h,
