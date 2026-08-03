@@ -157,7 +157,7 @@ pub fn verify_rows(entries: &[FileHashEntry]) -> Vec<[String; 3]> {
             }
             Err(message) => rows.push([
                 entry.target.name.clone(),
-                "—".to_string(),
+                crate::fl!("file-verify-no-algorithm"),
                 crate::fl!("file-verify-error", message = message.clone()),
             ]),
         }
@@ -522,13 +522,19 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32) -> LRESULT {
         match ctrl_id {
+            // クリップボードは他プロセスに握られていると開けない。モーダル中は toast を
+            // 出せないので、せめて握り潰さずログへ残す（無反応の原因を後から追える）。
             ID_COPY => {
-                if let Some(hash) = self.selected_hash(window) {
-                    set_clipboard_text(window, &hash);
+                if let Some(hash) = self.selected_hash(window)
+                    && !set_clipboard_text(window, &hash)
+                {
+                    log::warn!("ハッシュ値をクリップボードへコピーできませんでした");
                 }
             }
             ID_COPY_ALL => {
-                set_clipboard_text(window, &copy_all_text(&self.entries));
+                if !set_clipboard_text(window, &copy_all_text(&self.entries)) {
+                    log::warn!("計算結果をクリップボードへコピーできませんでした");
+                }
             }
             id::ID_CANCEL => DialogHelper::restore_parent_and_close(window),
             _ => {}

@@ -837,6 +837,9 @@ file-verify-title = ファイルの検証
 file-verify-col-file = ファイル
 file-verify-col-algorithm = アルゴリズム
 file-verify-col-hash = ハッシュ値
+# 読めなかったファイルの行でアルゴリズム欄に出す記号。約物は言語ごとに違うため
+# コードではなくカタログに置く（acc-detail-separator と同じ理由）。
+file-verify-no-algorithm = {"—"}
 file-verify-error = 計算できませんでした: {$message}
 file-verify-summary = {$files} 個のファイルを計算しました
 file-verify-summary-failed = {" "}／ {$count} 個は読み取れませんでした
