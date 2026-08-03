@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::GdiPlus::{
     FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
-    GdipDeletePen, GdipDrawPath, GdipFillPath, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
-    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpGraphics, GpPath, PixelOffsetModeHalf,
+    GdipDeletePen, GdipDrawArc, GdipDrawPath, GdipFillPath, GdipSetPenEndCap, GdipSetPenStartCap,
+    GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdiplusShutdown, GdiplusStartup,
+    GdiplusStartupInput, GpGraphics, GpPath, LineCapRound, PixelOffsetModeHalf,
     SmoothingModeAntiAlias, Status, UnitPixel,
 };
 
@@ -90,6 +91,33 @@ impl AaCanvas {
                 let _ = GdipFillPath(self.graphics, brush as *mut _, path.0);
                 let _ = GdipDeleteBrush(brush as *mut _);
             }
+        }
+    }
+
+    /// `rect` に内接する楕円の円弧。`start` / `sweep` は度（GDI+ の規約: 3 時方向が 0 度、
+    /// 正の値で**時計回り**）。両端は丸めた線端で描く（#679 の進行リング）。
+    ///
+    /// [`frame_round_rect`] と同じく、線幅の半分だけ矩形を内側へ寄せて中心をピクセルへ合わせる。
+    pub fn draw_arc(&self, rect: RECT, color: COLORREF, width: f32, start: f32, sweep: f32) {
+        let inset = width / 2.0;
+        let x = rect.left as f32 + inset;
+        let y = rect.top as f32 + inset;
+        let w = (rect.right - rect.left) as f32 - width;
+        let h = (rect.bottom - rect.top) as f32 - width;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        unsafe {
+            let mut pen = std::ptr::null_mut();
+            if GdipCreatePen1(to_argb(color), width, UnitPixel, &mut pen) != Status(0)
+                || pen.is_null()
+            {
+                return;
+            }
+            let _ = GdipSetPenStartCap(pen, LineCapRound);
+            let _ = GdipSetPenEndCap(pen, LineCapRound);
+            let _ = GdipDrawArc(self.graphics, pen, x, y, w, h, start, sweep);
+            let _ = GdipDeletePen(pen);
         }
     }
 

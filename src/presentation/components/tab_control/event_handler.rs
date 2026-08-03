@@ -1,5 +1,5 @@
-use super::drag;
 use super::state::{TabDrag, TabState};
+use super::{drag, new_tab_button};
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::PtInRect;
@@ -27,21 +27,31 @@ pub(crate) unsafe fn handle_mouse_move(
             return LRESULT(0);
         }
 
+        // 新規タブ(+)ボタン（#679）はタブへ重なりうる（帯を超えた分のクランプ）ので先に見る。
+        let on_new_tab = hits_new_tab_button(state, pt);
+
         // ホバー中タブを特定
-        let new_tab = state
-            .layouts
-            .iter()
-            .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+        let new_tab = if on_new_tab {
+            None
+        } else {
+            state
+                .layouts
+                .iter()
+                .position(|l| PtInRect(&l.tab_rect, pt).as_bool())
+        };
 
         // ×ボタン上にカーソルがあるか確認
         let new_close =
             new_tab.filter(|&i| PtInRect(&state.layouts[i].close_btn_rect, pt).as_bool());
 
-        let changed = state.hovered_tab_index != new_tab || state.hovered_close_index != new_close;
+        let changed = state.hovered_tab_index != new_tab
+            || state.hovered_close_index != new_close
+            || state.hovered_new_tab != on_new_tab;
 
         if changed {
             state.hovered_tab_index = new_tab;
             state.hovered_close_index = new_close;
+            state.hovered_new_tab = on_new_tab;
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
         }
 
@@ -105,6 +115,12 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
     true
 }
 
+/// `pt` が新規タブ(+)ボタン（#679）の上か。
+pub(crate) fn hits_new_tab_button(state: &TabState, pt: POINT) -> bool {
+    let rect = new_tab_button::rect_for(&state.layouts, state.client_width, state.dpi);
+    unsafe { PtInRect(&rect, pt).as_bool() }
+}
+
 /// 押下点からの移動がドラッグ開始と見なせるか。
 fn exceeds_drag_threshold(origin: POINT, pt: POINT) -> bool {
     let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
@@ -123,6 +139,9 @@ pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRES
     let had_drag = state.drag.take().is_some();
     state.pressed_tab_index = None;
     state.press_origin = None;
+    // + ボタン（#679）の押下も同じ理由で畳む。残すと、奪われた後に届いた `WM_LBUTTONUP` で
+    // 中止したはずの新規タブが開いてしまう。
+    state.pressed_new_tab = false;
     if had_drag {
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
@@ -134,9 +153,13 @@ pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRES
 /// WM_MOUSELEAVE ハンドラ。ホバー状態をクリアして再描画する。
 pub(crate) unsafe fn handle_mouse_leave(state: &mut TabState, window: HWND) -> LRESULT {
     unsafe {
-        if state.hovered_tab_index.is_some() || state.hovered_close_index.is_some() {
+        if state.hovered_tab_index.is_some()
+            || state.hovered_close_index.is_some()
+            || state.hovered_new_tab
+        {
             state.hovered_tab_index = None;
             state.hovered_close_index = None;
+            state.hovered_new_tab = false;
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
         }
         state.tracking_mouse = false;
@@ -155,10 +178,17 @@ pub(crate) unsafe fn handle_lbutton_down(
         // キャプチャ取得を先に済ませる。奪い返しは WM_CAPTURECHANGED を同期で呼ぶことがあり、
         // そのハンドラは押下ごと中止するので、あとに置くと今の押下を自分で消してしまう（#901）。
         SetCapture(window);
-        state.pressed_tab_index = state
-            .layouts
-            .iter()
-            .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+        // + ボタン（#679）はタブへ重なりうるので先に見る。ボタンの押下ではタブを掴まない
+        // （ドラッグ並べ替えの開始点にしない）。
+        state.pressed_new_tab = hits_new_tab_button(state, pt);
+        state.pressed_tab_index = if state.pressed_new_tab {
+            None
+        } else {
+            state
+                .layouts
+                .iter()
+                .position(|l| PtInRect(&l.tab_rect, pt).as_bool())
+        };
         // ドラッグ開始のしきい値はこの点からの距離で測る（#901）。
         state.press_origin = state.pressed_tab_index.map(|_| pt);
         state.drag = None;
@@ -178,9 +208,24 @@ pub(crate) unsafe fn handle_lbutton_up(
         // 押下ごと中止として捨てるため（#901）。
         let dragged = state.drag.take();
         let pressed = state.pressed_tab_index.take();
+        let pressed_new_tab = std::mem::take(&mut state.pressed_new_tab);
         state.press_origin = None;
         let _ = ReleaseCapture();
         let pt = lparam_to_point(lparam);
+
+        // 新規タブ(+)ボタン（#679）。押したボタンの上で離したときだけ発火させる。
+        if pressed_new_tab {
+            if hits_new_tab_button(state, pt) {
+                let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
+                send_to_parent(
+                    window,
+                    AppMessage::NewTab {
+                        pane_index: ctrl_id_to_pane_idx(ctrl_id),
+                    },
+                );
+            }
+            return LRESULT(0);
+        }
 
         if let Some(drag) = dragged {
             if let Some(message) = finish_drag(state, window, drag) {

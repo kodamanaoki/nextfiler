@@ -416,6 +416,17 @@ pub unsafe fn handle(
                 pane_index,
                 tab_index,
             } => on_tab_selected(hwnd, state_ptr, pane_index, tab_index),
+            AppMessage::NewTab { pane_index } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        crate::presentation::keyboard::tab_ops::open_new_tab_in_pane(
+                            &mut *state_ptr,
+                            hwnd,
+                            pane_index,
+                        );
+                    }
+                }
+            }
             AppMessage::TabReordered {
                 pane_index,
                 from_index,

@@ -525,6 +525,8 @@ impl DirectoryListingController {
         // （成功時は apply_items_to_pane が全件で最終モデルを作り直す, #533）。
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].in_flight_listing = None;
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing = None;
+        // タブのスピナー（#679）を止める。成否・キャンセルに関わらず列挙はここで終わる。
+        state.ui.pane_manager.panes[pane_idx].sync_tab_loading();
 
         // #1049: 選択復帰ヒントはこのジョブに紐づいたものだけが有効。別ジョブのもの（refresh を
         // 投入した直後に別フォルダーへ遷移した等）はここで捨て、`apply_items_to_pane` が

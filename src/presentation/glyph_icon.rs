@@ -84,6 +84,8 @@ pub mod glyph {
     pub const WARNING: u16 = 0xE7BA;
     /// ターミナル（`CommandPrompt`）。「ターミナルをここで開く」（#877）。
     pub const TERMINAL: u16 = 0xE756;
+    /// 追加（`Add`＝＋）。タブバー右端の新規タブボタン（#679）。
+    pub const ADD: u16 = 0xE710;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。

@@ -80,6 +80,24 @@ pub mod layout {
     pub const TAB_ICON_GAP: i32 = 4;
     pub const TAB_CLOSE_GAP: i32 = 4;
 
+    // 新規タブ(+)ボタン (#679) — タブ列の右端に置く正方ボタン。96dpi 基準。
+    /// ボタンの一辺（正方形）。バー高 32 に収まる 4px グリッド値。
+    pub const TAB_NEW_BUTTON_SIZE: i32 = 24;
+    /// 末尾タブの右端〜ボタン左端の間隔。
+    pub const TAB_NEW_BUTTON_GAP: i32 = 2;
+    /// ボタン右端〜帯の右端の余白。タブ列が帯を超えたときのクランプ位置でもある。
+    pub const TAB_NEW_BUTTON_MARGIN: i32 = 4;
+    /// ボタン内のグリフキャンバス寸法。
+    pub const TAB_NEW_BUTTON_GLYPH_SIZE: i32 = 16;
+
+    // 読み込み中スピナー (#679) — タブのアイコン領域へ描く進行リング。96dpi 基準。
+    /// リングの線幅。
+    pub const TAB_SPINNER_THICKNESS: i32 = 2;
+    /// アイコン矩形からリング外周までのインセット（線幅が矩形からはみ出さないよう確保する）。
+    pub const TAB_SPINNER_INSET: i32 = 1;
+    /// 回転の 1 コマの間隔（ミリ秒）。
+    pub const TAB_SPINNER_INTERVAL_MS: u32 = 100;
+
     // Breadcrumb (#676)
     /// 帯の左右端の余白。
     pub const BREADCRUMB_SIDE_PADDING: i32 = 4;

@@ -35,6 +35,8 @@ pub struct TabColors {
     pub tab_selected_text_color: COLORREF,
     /// ハイコントラストで hover を示す 1px 枠の色（#905）。
     pub hover_stroke: COLORREF,
+    /// 読み込み中スピナー（進行リング）の色（#679）。
+    pub tab_spinner_color: COLORREF,
     /// ハイコントラスト配色か（角丸と hover 塗りを落とす, #905）。
     pub high_contrast: bool,
 }
@@ -68,6 +70,13 @@ impl TabColors {
                 tokens.text_primary
             },
             hover_stroke: tokens.hover_stroke,
+            // 進行リングは Win11 の ProgressRing に倣ってアクセント色。ハイコントラストでは
+            // アクセントを使わず、地の上で必ず読める文字色へ倒す（#905 と同じ扱い）。
+            tab_spinner_color: if tokens.high_contrast {
+                tokens.text_primary
+            } else {
+                tokens.accent_fill_default
+            },
             high_contrast: tokens.high_contrast,
         }
     }

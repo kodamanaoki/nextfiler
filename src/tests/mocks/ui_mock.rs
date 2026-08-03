@@ -405,6 +405,9 @@ pub struct MockTabControl {
     pub calls: Arc<Mutex<Vec<String>>>,
     pub tabs: Arc<Mutex<Vec<String>>>,
     pub current_sel: Arc<Mutex<usize>>,
+    /// タブごとの「読み込み中」（#679）。本物と同じく**項目に紐づく**ので、挿入・削除・
+    /// 並べ替えでキャプションと一緒に動く。
+    pub loading: Arc<Mutex<Vec<bool>>>,
 }
 
 impl MockTabControl {
@@ -414,6 +417,7 @@ impl MockTabControl {
             calls: Arc::new(Mutex::new(Vec::new())),
             tabs: Arc::new(Mutex::new(Vec::new())),
             current_sel: Arc::new(Mutex::new(0)),
+            loading: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -440,8 +444,24 @@ impl TabControlOperation for MockTabControl {
             .unwrap()
             .push(format!("insert_tab({}, {})", index, text));
         self.tabs.lock().unwrap().insert(index, text.to_string());
+        self.loading.lock().unwrap().insert(index, false);
     }
     fn set_tab_icon(&mut self, _tab_index: usize, _icon: HICON) {}
+    fn set_tab_loading(&mut self, tab_index: usize, loading: bool) {
+        let mut flags = self.loading.lock().unwrap();
+        let Some(slot) = flags.get_mut(tab_index) else {
+            return;
+        };
+        if *slot == loading {
+            return;
+        }
+        *slot = loading;
+        // 本物は値が変わったときだけ再描画する。呼ばれた回数ではなく**変化**を記録する。
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_tab_loading({}, {})", tab_index, loading));
+    }
     fn delete_tab(&mut self, index: usize) {
         self.calls
             .lock()
@@ -450,6 +470,7 @@ impl TabControlOperation for MockTabControl {
         let mut tabs = self.tabs.lock().unwrap();
         if index < tabs.len() {
             tabs.remove(index);
+            self.loading.lock().unwrap().remove(index);
         }
     }
     fn move_tab(&mut self, from: usize, to: usize) {
@@ -463,6 +484,11 @@ impl TabControlOperation for MockTabControl {
         }
         let tab = tabs.remove(from);
         tabs.insert(to, tab);
+        {
+            let mut flags = self.loading.lock().unwrap();
+            let flag = flags.remove(from);
+            flags.insert(to, flag);
+        }
         let mut sel = self.current_sel.lock().unwrap();
         *sel = crate::presentation::components::tab_control::drag::follow_index(*sel, from, to);
     }
