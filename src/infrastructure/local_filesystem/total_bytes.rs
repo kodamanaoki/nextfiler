@@ -113,16 +113,24 @@ impl ScanGuard {
     /// スレッドを起こすだけ）。呼び出し側が `PerformOperations()` へ進むのを 1 回の stat でも
     /// 待たせないため。
     pub fn start(srcs: &[PathBuf]) -> Self {
-        Self::start_with_budget(srcs, SCAN_BUDGET)
+        Self::start_with_budget(srcs, SCAN_BUDGET, || {})
     }
 
-    fn start_with_budget(srcs: &[PathBuf], budget: Duration) -> Self {
+    /// `before_scan` は走査スレッドが**最初のファイルシステム呼び出しへ入る直前**に走る。
+    /// 本番は空クロージャ（ゼロコスト）で、テストがここへ関門を挟んで「呼び出し側が
+    /// 返った時点でまだ 1 度も stat していない」を競合なしに観測するための縫い目。
+    fn start_with_budget(
+        srcs: &[PathBuf],
+        budget: Duration,
+        before_scan: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let scan = Arc::new(TotalBytesScan::scanning(deadline_from(budget)));
         let srcs = srcs.to_vec();
         let worker = Arc::clone(&scan);
         let spawned = std::thread::Builder::new()
             .name("total-bytes-scan".to_string())
             .spawn(move || {
+                before_scan();
                 let total = scan_total(&srcs, worker.deadline, &worker.abort);
                 worker.settle(total);
             });
@@ -362,14 +370,37 @@ mod tests {
 
     #[test]
     fn starting_a_scan_touches_no_filesystem() {
-        // start はスレッドを起こして即座に返る。**存在しないパスでも**その場では何も
-        // 起きない（＝トップレベルの stat すら呼び出し側のスレッドで実行していない）。
-        // ここが同期に戻ると、SMB の 1 回の stat で `PerformOperations()` が数十秒待たされる。
+        // `start()` はスレッドを起こして即座に返り、トップレベルの stat すら呼び出し側の
+        // スレッドでは実行しない。ここが同期に戻ると、SMB の 1 回の stat で
+        // `PerformOperations()` が数十秒待たされる（#1198）。
+        //
+        // **worker を関門で止めてから観測する。** 「`start()` 直後は Scanning のはず」を
+        // そのまま見ると、worker が先に `metadata` を終えて `Unavailable` になっていても
+        // おかしくなく、実装が正しくてもスケジューラ次第で落ちる。
         let temp = TempDir::new().expect("temp");
         let missing = temp.path().join("gone.bin");
-        let guard = ScanGuard::start(&[missing]);
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let guard = ScanGuard::start_with_budget(&[missing], SCAN_BUDGET, move || {
+            let _ = reached_tx.send(());
+            let _ = release_rx.recv();
+        });
         let handle = guard.handle();
-        assert_eq!(handle.status(), ScanStatus::Scanning);
+
+        // worker がファイルシステムへ触る手前で止まっていることを確かめてから状態を見る。
+        // タイムアウトは同期化の手段ではなく、worker が居ない実装（＝退行）で
+        // ハングさせず落とすための保険。
+        reached_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("走査スレッドが関門に到達しない");
+        assert_eq!(
+            handle.status(),
+            ScanStatus::Scanning,
+            "start() が呼び出し側のスレッドでファイルシステムに触れている"
+        );
+
+        let _ = release_tx.send(());
         while handle.state.load(Ordering::Acquire) == STATE_SCANNING {
             std::thread::yield_now();
         }
@@ -398,7 +429,7 @@ mod tests {
         fs::create_dir(&root).expect("dir");
         write_file(&root, "a.bin", 100);
 
-        let guard = ScanGuard::start_with_budget(&[root], Duration::ZERO);
+        let guard = ScanGuard::start_with_budget(&[root], Duration::ZERO, || {});
         let handle = guard.handle();
         while handle.state.load(Ordering::Acquire) == STATE_SCANNING {
             std::thread::yield_now();
