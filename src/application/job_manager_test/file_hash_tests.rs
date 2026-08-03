@@ -1,0 +1,292 @@
+//! ファイル検証（#643）のハッシュ計算ジョブ。
+//!
+//! ダイジェストそのものは `application::file_hash` のユニットテストが公開テストベクターで
+//! 押さえているので、ここは**ジョブとしての振る舞い**——FS からの読み出し、1 件失敗しても
+//! 続けること、キャンセルの伝播、進捗の意味——を見る。
+
+use super::super::*;
+use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget};
+use crate::domain::file_system::ProgressInfo;
+use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+/// `"abc"` の SHA-256（NIST の公開テストベクター）。
+const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+fn target(name: &str, size: u64) -> HashTarget {
+    HashTarget {
+        path: PathBuf::from(format!(r"C:\work\{name}")),
+        name: name.to_string(),
+        size,
+    }
+}
+
+/// ジョブを単体で（ワーカースレッドを介さず）実行する。集めた進捗も返す。
+fn run(job: &dyn FileJob, token: &AtomicBool) -> (Result<(), AppError>, Vec<ProgressInfo>) {
+    let seen: Mutex<Vec<ProgressInfo>> = Mutex::new(Vec::new());
+    let result = {
+        let record = |info: ProgressInfo| seen.lock().unwrap().push(info);
+        let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: JobId::from_raw(0),
+            progress,
+            cancellation_token: token,
+            ui: &ui,
+            transfer_undo: std::cell::RefCell::new(None),
+        };
+        job.execute(&ctx)
+    };
+    (result, seen.into_inner().unwrap())
+}
+
+fn hash_job(
+    fs: &Arc<MockFileSystem>,
+    items: Vec<HashTarget>,
+    collected: &Arc<Mutex<Vec<FileHashEntry>>>,
+) -> FileHashJob {
+    FileHashJob {
+        items,
+        fs: fs.clone(),
+        algorithms: HashAlgorithm::ALL.to_vec(),
+        collected: collected.clone(),
+    }
+}
+
+/// FS の中身を読んで結果を積む。ジョブは読み取り専用なので `Concurrent` レーン。
+#[test]
+fn hash_job_reads_from_the_file_system_and_collects_results() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job(&fs, vec![target("a.bin", 3)], &collected);
+
+    assert_eq!(job.op_type(), file_op::HASH_FILES);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+
+    let entries = collected.lock().unwrap().clone();
+    assert_eq!(entries.len(), 1);
+    let outcome = entries[0].outcome.as_ref().expect("読めるはず");
+    assert_eq!(outcome.get(HashAlgorithm::Sha256), Some(ABC_SHA256));
+    assert_eq!(outcome.bytes_hashed, 3);
+    assert!(!outcome.truncated, "全体を読んだので打ち切りではない");
+    assert!(
+        fs.get_calls()
+            .contains(&CallLog::OpenRead(PathBuf::from(r"C:\work\a.bin"))),
+        "FS の open_read を通るべき: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// **1 件読めなくても他を捨てない。** 権限やロックで 1 つ失敗しただけで、他のファイルの
+/// 計算結果まで失われてはならない。失敗は握り潰さずエントリに残す。
+#[test]
+fn one_unreadable_file_does_not_abort_the_batch() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    // `missing.bin` には read_data を入れない＝モックは NotFound を返す。
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    fs.set_read_data(PathBuf::from(r"C:\work\z.bin"), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job(
+        &fs,
+        vec![
+            target("a.bin", 3),
+            target("missing.bin", 10),
+            target("z.bin", 3),
+        ],
+        &collected,
+    );
+
+    let (result, _) = run(&job, &AtomicBool::new(false));
+    assert!(result.is_ok(), "1 件の失敗でジョブ全体を失敗にしない");
+
+    let entries = collected.lock().unwrap().clone();
+    assert_eq!(entries.len(), 3, "失敗した分も結果として残す");
+    assert!(entries[0].outcome.is_ok());
+    assert!(entries[1].outcome.is_err(), "読めなかったことが残るべき");
+    assert!(
+        !entries[1].outcome.as_ref().unwrap_err().is_empty(),
+        "理由の文言が空では何が起きたか分からない"
+    );
+    assert!(
+        entries[2].outcome.is_ok(),
+        "失敗の後ろの項目も計算されるべき（ここで打ち切っていない）"
+    );
+}
+
+/// キャンセルはジョブ全体の中断。**「読めなかったファイル」として畳んではいけない**——
+/// ユーザーが自分で止めたことが失敗に見える。
+#[test]
+fn cancellation_aborts_the_job_instead_of_being_recorded_as_a_failure() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    fs.set_read_data(PathBuf::from(r"C:\work\b.bin"), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job(
+        &fs,
+        vec![target("a.bin", 3), target("b.bin", 3)],
+        &collected,
+    );
+
+    let token = AtomicBool::new(true);
+    let (result, _) = run(&job, &token);
+
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+    assert!(
+        collected.lock().unwrap().is_empty(),
+        "キャンセルは失敗エントリを残さない"
+    );
+}
+
+/// 途中でキャンセルされたら、そこまでの結果は残しつつ以降は読まない。
+#[test]
+fn cancellation_midway_stops_reading_further_files() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    fs.set_read_data(PathBuf::from(r"C:\work\b.bin"), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job(
+        &fs,
+        vec![target("a.bin", 3), target("b.bin", 3)],
+        &collected,
+    );
+
+    let token = AtomicBool::new(false);
+    // 1 件目を積んだ時点で立てる。ジョブは項目の頭で見るので 2 件目に入る前に抜ける。
+    let seen: Mutex<Vec<ProgressInfo>> = Mutex::new(Vec::new());
+    let result = {
+        let record = |info: ProgressInfo| {
+            if info.processed_items >= 1 {
+                token.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            seen.lock().unwrap().push(info);
+        };
+        let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: JobId::from_raw(0),
+            progress,
+            cancellation_token: &token,
+            ui: &ui,
+            transfer_undo: std::cell::RefCell::new(None),
+        };
+        job.execute(&ctx)
+    };
+
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+    assert_eq!(
+        collected.lock().unwrap().len(),
+        1,
+        "止めるまでに終えた分は残る"
+    );
+    assert!(
+        !fs.get_calls()
+            .contains(&CallLog::OpenRead(PathBuf::from(r"C:\work\b.bin"))),
+        "キャンセル後のファイルを読んではならない: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// 進捗はジョブ全体のバイト量（`ByteProgressScope::Job`）で報告する。全件のサイズを先に
+/// 知れるので、転送速度と残り時間（#904）がそのまま出せる。
+#[test]
+fn progress_is_reported_as_job_wide_bytes() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    fs.set_read_data(PathBuf::from(r"C:\work\b.bin"), b"defgh".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job(
+        &fs,
+        vec![target("a.bin", 3), target("b.bin", 5)],
+        &collected,
+    );
+
+    let (result, seen) = run(&job, &AtomicBool::new(false));
+    assert!(result.is_ok());
+    assert!(!seen.is_empty());
+
+    for info in &seen {
+        assert_eq!(
+            info.byte_scope,
+            crate::domain::file_system::ByteProgressScope::Job,
+            "Item スコープだと複数項目では残り時間を出せない"
+        );
+        assert_eq!(info.total_items, 2);
+        assert_eq!(info.total_bytes, 8, "全件のサイズ合計");
+        assert!(
+            info.processed_bytes <= info.total_bytes,
+            "割合が 100% を超えてはならない: {info:?}"
+        );
+    }
+    let last = seen.last().unwrap();
+    assert_eq!(last.processed_items, 2);
+    assert_eq!(last.processed_bytes, 8);
+    assert_eq!(last.current_item_name, "b.bin");
+}
+
+/// 一覧のサイズが実体より小さくても割合が壊れない（分子を総量で止める）。
+///
+/// 一覧を取ってからファイルが育った・クラウドが概算を返した、で実際に起こる。
+#[test]
+fn progress_stays_within_bounds_when_the_listed_size_is_stale() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), vec![b'x'; 100]);
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    // 一覧では 10 バイトだったが実体は 100 バイト。
+    let job = hash_job(&fs, vec![target("a.bin", 10)], &collected);
+
+    let (result, seen) = run(&job, &AtomicBool::new(false));
+    assert!(result.is_ok());
+    assert!(
+        seen.iter().all(|i| i.processed_bytes <= i.total_bytes),
+        "進捗が総量を超えている: {seen:?}"
+    );
+    // 実際に読めた量は結果側が正しく持つ（進捗の丸めは表示だけの話）。
+    assert_eq!(
+        collected.lock().unwrap()[0]
+            .outcome
+            .as_ref()
+            .unwrap()
+            .bytes_hashed,
+        100
+    );
+}
+
+/// 失敗した項目の分も進捗を進める。足さないと割合が総量に届かず、バーが最後まで行かない。
+#[test]
+fn progress_advances_past_files_that_could_not_be_read() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job(
+        &fs,
+        vec![target("a.bin", 3), target("missing.bin", 7)],
+        &collected,
+    );
+
+    let (result, seen) = run(&job, &AtomicBool::new(false));
+    assert!(result.is_ok());
+    let last = seen.last().unwrap();
+    assert_eq!(last.total_bytes, 10);
+    assert_eq!(
+        last.processed_bytes, 10,
+        "読めなかった分もサイズ分だけ進めないとバーが最後まで行かない"
+    );
+}
+
+/// 対象が空ならジョブを起こさない（進捗ダイアログだけが開いて閉じるのを避ける）。
+#[test]
+fn requesting_hashes_for_no_items_does_not_submit_a_job() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let manager = JobManager::new(Arc::new(CapturingFileOperationNotifier::new()));
+    let submitted = manager.request_file_hashes(
+        vec![],
+        fs,
+        HashAlgorithm::ALL.to_vec(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert!(submitted.is_none());
+}
