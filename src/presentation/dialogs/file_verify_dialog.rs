@@ -17,16 +17,18 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
     LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
-    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMSTATE, LVM_SETITEMW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, WC_LISTVIEWW,
+    LVM_GETCOLUMNWIDTH, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMW, LVNI_SELECTED,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::Win32::UI::WindowsAndMessaging::{
     EN_CHANGE, ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SendMessageW,
     SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WS_BORDER, WS_CAPTION, WS_CHILD,
@@ -57,7 +59,10 @@ const ID_COPY: i32 = 105;
 const ID_COPY_ALL: i32 = 106;
 
 // レイアウト（96 DPI 基準）
-const DIALOG_CLIENT_WIDTH: i32 = 760;
+/// ダイアログ幅。**広げて解決してはいけない**——880 まで広げたところ、150% の実機で親
+/// ウィンドウ中央に寄せた結果が画面の左外へ出て、左端の文言と下端のボタンが切れた。
+/// 64 桁を収めるのは幅ではなく**列の配分**と実行時の詰め直しでやる。
+const DIALOG_CLIENT_WIDTH: i32 = 780;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const ROW_H: i32 = 20;
@@ -74,11 +79,36 @@ const BUTTON_W: i32 = 96;
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
-/// ファイル名 / アルゴリズム / ハッシュ値。
+/// ファイル名 / アルゴリズム / ハッシュ値の初期幅。
 ///
-/// ハッシュ列は SHA-256 の 64 桁が折り返さずに収まる幅を取る（切れると目視照合ができず、
-/// この画面の用途そのものが成立しない）。
-const COL_WIDTHS: [i32; 3] = [164, 84, 480];
+/// ハッシュ列は行を流し込んだあと [`LVSCW_AUTOSIZE`] で内容ちょうどへ詰め直すので、ここは
+/// 「詰め直す前に見えている幅」でしかない。**固定幅では足りない**——96 DPI 基準で 480 を
+/// 与えたところ、150%（144 DPI）の実機で SHA-256 の 64 桁が省略記号で切れた。1 文字あたりの
+/// 幅は UI フォントと DPI で変わるので、桁数から幅を決め打つ方法自体が成立しない。
+///
+/// 値が切れることは、この画面の用途（配布物のハッシュを目で突き合わせる）を丸ごと壊す。
+/// 詰め直した結果が表示域を超えるときは横スクロールバーが出る——**黙って切るよりは出す**。
+/// 逆にファイル名の列は溢れても省略記号で済ませてよい（何のファイルかは並びからも辿れる）。
+///
+/// 合計は [`CONTENT_W`] ちょうど。実測（150% の実機）で SHA-256 の 64 桁に要るのは論理
+/// 幅で約 500 なので、詰め直したあとは横スクロールバー無しで収まる。
+const COL_WIDTHS: [i32; 3] = [150, 78, 520];
+
+/// `LVSCW_AUTOSIZE`。列幅を**内容**（ヘッダーは含まない）ちょうどに合わせる。
+/// `windows` クレートが定数を公開していないため実値で持つ。
+const LVSCW_AUTOSIZE: isize = -1;
+
+/// 詰め直したハッシュ列に足す余白（96 DPI 基準）。
+///
+/// 「ちょうど」では実機で 1 行だけ末尾が省略記号になった——UI フォントが比例フォントで
+/// 16 進 64 桁でも行ごとに実幅が違い、ダークテーマではスクロールバーの分だけ描画域も狭くなる。
+const HASH_COLUMN_SLACK: i32 = 24;
+
+/// ファイル名の列をこれ以上は縮めない幅（96 DPI 基準）。
+///
+/// はみ出しはこの列で吸収するが、切り詰めきると名前が 1 文字も読めなくなる。ここで諦めて
+/// 横スクロールバーに任せる。
+const NAME_COLUMN_MIN_W: i32 = 90;
 
 fn set_control_text(window: HWND, ctrl_id: i32, text: &str) {
     if let Ok(ctrl) = unsafe { GetDlgItem(Some(window), ctrl_id) } {
@@ -383,6 +413,57 @@ impl DialogState {
                         Some(WPARAM(0)),
                         Some(LPARAM(&mut item as *mut _ as isize)),
                     );
+                }
+            }
+            // ハッシュ列を内容ちょうどへ詰め直す。**行を入れたあとでなければ効かない**
+            // （`LVSCW_AUTOSIZE` が見るのは現に入っているセルの中身）。桁数から幅を決め打つと、
+            // UI フォントと DPI 次第で SHA-256 の 64 桁が省略記号で切れる（150% の実機で実際に
+            // 切れた）。値が切れるとこの画面の用途が成立しない。
+            //
+            // **詰め直しただけでは足りない。** UI フォントは比例フォントなので 16 進 64 桁でも
+            // 行ごとに実幅が違い、ダークテーマではスクロールバーの分だけ描画域も狭くなる——
+            // 実機で 1 行だけ末尾が省略記号になった。余白を足して吸収する。
+            //
+            // はみ出した分は**ファイル名の列から取る**。3 列の合計が描画域を超えると横スクロール
+            // バーが出るが、それを避けるためにハッシュ列を削るのは本末転倒——省略記号を許して
+            // よいのは名前の側だけ（何のファイルかは並びからも辿れる）。
+            if !self.rows.is_empty() {
+                SendMessageW(
+                    lv,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(2)),
+                    Some(LPARAM(LVSCW_AUTOSIZE)),
+                );
+                let fitted =
+                    SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(2)), Some(LPARAM(0))).0;
+                let hash_w = fitted + s(HASH_COLUMN_SLACK, self.dpi) as isize;
+                SendMessageW(
+                    lv,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(2)),
+                    Some(LPARAM(hash_w)),
+                );
+
+                let mut client = RECT::default();
+                if GetClientRect(lv, &mut client).is_ok() {
+                    let available = (client.right - client.left) as isize;
+                    let total = s(COL_WIDTHS[0] + COL_WIDTHS[1], self.dpi) as isize + hash_w;
+                    let overflow = total - available;
+                    if overflow > 0 {
+                        // 下限を切ると名前が 1 文字も読めなくなるので、そこで諦めて
+                        // 横スクロールバーに任せる。
+                        let shrunk = (s(COL_WIDTHS[0], self.dpi) as isize - overflow).max(s(
+                            NAME_COLUMN_MIN_W,
+                            self.dpi,
+                        )
+                            as isize);
+                        SendMessageW(
+                            lv,
+                            LVM_SETCOLUMNWIDTH,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(shrunk)),
+                        );
+                    }
                 }
             }
             // 先頭行を選んでおく。「コピー」は選択行を載せるので、選択が無い状態で押せると
