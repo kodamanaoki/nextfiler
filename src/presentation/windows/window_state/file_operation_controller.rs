@@ -114,7 +114,17 @@ impl FileOperationController {
         } else {
             Self::refresh_active_dialog_label(state);
         }
-        Self::refresh_ui_after_op(state, window);
+        // 何も変えないジョブ（`GenericNoRefresh`）では再列挙もツリー再読込もしない（#643 の
+        // レビュー指摘 P2）。走らせても新しい情報は 1 つも得られないのに、両ペインの選択状態が
+        // 揺れ、クラウド FS では不要な一覧 API を叩く。フォーカスだけは戻す——進捗ダイアログを
+        // 閉じた分の後始末で、これは `refresh_ui_after_op` の末尾がやっていた仕事。
+        match file_op::completion_route(op_type) {
+            CompletionRoute::GenericNoRefresh => LayoutController::restore_focus(state),
+            // `Dedicated` は冒頭で早期 return 済み。ここへは来ない。
+            CompletionRoute::Generic | CompletionRoute::Dedicated => {
+                Self::refresh_ui_after_op(state, window)
+            }
+        }
 
         // 同期の走査が終わっていればプレビューを出し、承認されたら実行を投入する（#940）。
         // 進捗ダイアログを閉じた**後**に出す（先に出すと走査の進捗ダイアログの上に重なる）。
@@ -1463,36 +1473,51 @@ mod tests {
     fn completion_routing_keeps_dedicated_results_off_the_generic_path() {
         struct Case {
             op_type: usize,
-            /// 汎用経路（カウント減算・全ペイン再列挙）へ入るか。
-            generic: bool,
+            /// processing カウントを減算するか（＝汎用完了経路に載るか）。
+            counts: bool,
+            /// 全ペイン再列挙が走るか。**`counts` とは独立**——`GenericNoRefresh`（#643）は
+            /// 進捗もカウントも使うが、何も変えないので再列挙だけしない。1 つの真偽値に
+            /// 束ねていると、この区別が付かないまま素通りする。
+            relists: bool,
             why: &'static str,
         }
         let cases = &[
             Case {
                 op_type: crate::application::job_manager::file_op::SORT,
-                generic: false,
+                counts: false,
+                relists: false,
                 why: "背景ソートの結果は SortDone が運ぶ。完了で再列挙してはいけない（#1098）",
             },
             Case {
                 op_type: crate::application::job_manager::file_op::LIST_DIR,
-                generic: false,
+                counts: false,
+                relists: false,
                 why: "列挙の結果は ListDirComplete が運ぶ。再列挙すると無限ループになる",
             },
             Case {
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
-                generic: true,
+                counts: true,
+                relists: true,
                 why: "書き込み系はツリー/一覧が変わるので汎用経路で再列挙する（対照）",
             },
             Case {
                 op_type: crate::application::job_manager::file_op::APPLY_VIEW_PROPS,
-                generic: true,
+                counts: true,
+                relists: true,
                 why: "サブツリー適用は Concurrent レーンでも汎用経路に載せるのが意図（対照）",
+            },
+            Case {
+                op_type: crate::application::job_manager::file_op::HASH_FILES,
+                counts: true,
+                relists: false,
+                why: "ハッシュ計算は進捗・キャンセルを使うが何も変えない。再列挙は選択状態を揺らし、                      クラウドでは無駄な一覧 API を叩くだけ（#643 レビュー P2）",
             },
         ];
 
         for Case {
             op_type,
-            generic,
+            counts,
+            relists,
             why,
         } in cases
         {
@@ -1519,10 +1544,10 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_some();
-            assert_eq!(relisted, *generic, "全ペイン再列挙: {why}");
+            assert_eq!(relisted, *relists, "全ペイン再列挙: {why}");
             assert_eq!(
                 state.ui.processing_tasks_count,
-                if *generic { 1 } else { 2 },
+                if *counts { 1 } else { 2 },
                 "処理中件数: {why}"
             );
         }

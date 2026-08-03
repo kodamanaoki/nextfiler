@@ -188,6 +188,11 @@ pub fn summary_text(entries: &[FileHashEntry]) -> String {
 /// 読み取れない値を「不一致」と言わないのが要点——**貼り間違いと改ざんは区別できなければ
 /// ならない**。「不一致」は改ざんを疑わせる強い主張で、桁が足りない貼り付けに対して出すのは
 /// 誤情報になる。
+///
+/// 同じ理由で、**照合できなかった対象を「不一致」に数えない**（レビュー指摘 P2）。一覧には
+/// 読み取りに失敗した対象も意図的に残る（[`verify_rows`]）ので、「一致が 1 件も無い」は
+/// 「どれとも一致しない」を意味しない——未検証の側が実は一致していた可能性が残る。
+/// 未検証が混ざるときはそう言い、1 件も突き合わせられなかったなら照合が成立していないと言う。
 pub fn verdict_text(expected: &str, entries: &[FileHashEntry]) -> String {
     if expected.trim().is_empty() {
         return String::new();
@@ -200,18 +205,36 @@ pub fn verdict_text(expected: &str, entries: &[FileHashEntry]) -> String {
         return crate::fl!("file-verify-verdict-unrecognized");
     };
 
-    let matched: Vec<&FileHashEntry> = entries
-        .iter()
-        .filter(|e| match &e.outcome {
-            Ok(outcome) => matches!(
-                compare_expected(&hex, outcome),
-                ExpectedComparison::Match(_)
-            ),
-            Err(_) => false,
-        })
-        .collect();
+    let mut matched: Vec<&FileHashEntry> = Vec::new();
+    // 「そのアルゴリズムで突き合わせられなかった」対象の数。読み取り失敗のほか、
+    // 要求しなかったアルゴリズムの期待値を貼られた場合（`NotComputed`）もここへ入る。
+    let mut unverified = 0usize;
+    for entry in entries {
+        match &entry.outcome {
+            Ok(outcome) => match compare_expected(&hex, outcome) {
+                ExpectedComparison::Match(_) => matched.push(entry),
+                ExpectedComparison::Mismatch(_) => {}
+                // `Empty` / `Unrecognized` はここまで来た時点で起こらない（`hex` は既知桁数の
+                // 16 進）。起きたとしても「不一致」と断定はしない。
+                ExpectedComparison::NotComputed(_)
+                | ExpectedComparison::Empty
+                | ExpectedComparison::Unrecognized => unverified += 1,
+            },
+            Err(_) => unverified += 1,
+        }
+    }
 
     match matched.as_slice() {
+        // 1 件も突き合わせられていない＝照合が成立していない。「一致しません」とは言えない。
+        [] if unverified == entries.len() => {
+            crate::fl!("file-verify-verdict-unverifiable", count = unverified)
+        }
+        // 突き合わせられた分とは一致しなかったが、未検証が残る。断定はしない。
+        [] if unverified > 0 => crate::fl!(
+            "file-verify-verdict-mismatch-partial",
+            algorithm = algorithm.label(),
+            count = unverified
+        ),
         [] => crate::fl!(
             "file-verify-verdict-mismatch",
             algorithm = algorithm.label()
@@ -789,14 +812,92 @@ mod tests {
     }
 
     /// 読めなかったファイルは照合の一致側に数えない（`Err` を素通ししていないこと）。
+    /// ただし**「不一致」とも言わない**——下の 3 本がその区別を押さえる。
     #[test]
     fn failed_entries_never_count_as_a_match() {
         init_i18n();
         let entries = vec![failed("locked.bin", "アクセスが拒否されました")];
         let verdict = verdict_text(&"a".repeat(64), &entries);
+        assert_ne!(
+            verdict,
+            crate::fl!(
+                "file-verify-verdict-match",
+                algorithm = "SHA-256",
+                name = "locked.bin"
+            ),
+            "読めなかった対象を一致にしてはならない"
+        );
+    }
+
+    /// **未検証の対象がある状態で「一致しません」と断定しない**（レビュー指摘 P2）。
+    ///
+    /// A は計算できて不一致・B は読み取り失敗、というとき、期待値が実際には B と一致する
+    /// 可能性が残る。断定は改ざんを疑わせる誤情報になる。
+    #[test]
+    fn mismatch_is_not_asserted_while_some_targets_are_unverified() {
+        init_i18n();
+        let entries = vec![
+            hashed("a.bin", b"abc"),
+            failed("locked.bin", "アクセスが拒否されました"),
+        ];
+        // どちらとも一致しない値。a.bin は計算できて不一致、locked.bin は未検証。
+        let verdict = verdict_text(&"0".repeat(64), &entries);
+
+        assert_ne!(
+            verdict,
+            crate::fl!("file-verify-verdict-mismatch", algorithm = "SHA-256"),
+            "未検証が残るのに「どのファイルとも一致しません」と断定してはならない"
+        );
         assert_eq!(
             verdict,
+            crate::fl!(
+                "file-verify-verdict-mismatch-partial",
+                algorithm = "SHA-256",
+                count = 1
+            )
+        );
+    }
+
+    /// 1 件も突き合わせられなかったときは、照合そのものが成立していないと言う。
+    #[test]
+    fn all_unreadable_reports_that_nothing_could_be_verified() {
+        init_i18n();
+        let entries = vec![
+            failed("a.bin", "アクセスが拒否されました"),
+            failed("b.bin", "ネットワークに接続できません"),
+        ];
+        assert_eq!(
+            verdict_text(&"0".repeat(64), &entries),
+            crate::fl!("file-verify-verdict-unverifiable", count = 2)
+        );
+    }
+
+    /// 全件を突き合わせられていれば従来どおり「一致しません」と断定してよい
+    /// （過剰な曖昧化の回帰止め）。
+    #[test]
+    fn mismatch_is_asserted_when_every_target_was_verified() {
+        init_i18n();
+        let entries = vec![hashed("a.bin", b"abc"), hashed("b.bin", b"xyz")];
+        assert_eq!(
+            verdict_text(&"0".repeat(64), &entries),
             crate::fl!("file-verify-verdict-mismatch", algorithm = "SHA-256")
+        );
+    }
+
+    /// 未検証が混ざっていても、一致が見つかったなら断定してよい（一致は結論的）。
+    #[test]
+    fn a_match_is_reported_even_when_other_targets_are_unverified() {
+        init_i18n();
+        let ok = hashed("a.bin", b"abc");
+        let expected = sha256_of(&ok);
+        let entries = vec![ok, failed("locked.bin", "アクセスが拒否されました")];
+        assert_eq!(
+            verdict_text(&expected, &entries),
+            crate::fl!(
+                "file-verify-verdict-match",
+                algorithm = "SHA-256",
+                name = "a.bin"
+            )
         );
     }
 
@@ -837,11 +938,17 @@ mod tests {
             target: target("a.bin"),
             outcome: Ok(outcome),
         }];
-        // MD5 の桁数（32）で貼る。SHA-256 しか計算していないので一致にはならない。
+        // MD5 の桁数（32）で貼る。SHA-256 しか計算していないので突き合わせようがない。
+        // **「一致しません」とは言わない**——比べていないものを不一致と断定するのは誤情報
+        // （読み取り失敗と同じ扱い。レビュー指摘 P2）。
         let verdict = verdict_text(&"a".repeat(32), &entries);
-        assert_eq!(
+        assert_ne!(
             verdict,
             crate::fl!("file-verify-verdict-mismatch", algorithm = "MD5")
+        );
+        assert_eq!(
+            verdict,
+            crate::fl!("file-verify-verdict-unverifiable", count = 1)
         );
     }
 

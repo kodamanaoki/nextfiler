@@ -855,6 +855,10 @@ file-verify-expected-label = Expected value:
 file-verify-verdict-match = ✓ Matches the {$algorithm} of {$name}
 file-verify-verdict-match-multiple = ✓ Matches the {$algorithm} of {$count} selected files
 file-verify-verdict-mismatch = ✗ Does not match the {$algorithm} of any selected file
+# Shown when some targets could not be checked (unreadable, or the pasted algorithm was not
+# computed). Claiming "does not match" would rule out an unverified file being the real match.
+file-verify-verdict-mismatch-partial = ✗ Does not match the {$algorithm} of any file that could be checked ({$count} unverified)
+file-verify-verdict-unverifiable = No file could be checked ({$count} unverified)
 file-verify-verdict-unrecognized = Not a recognizable hash value (MD5 is 32, SHA-1 is 40, SHA-256 is 64 hex digits)
 file-verify-copy = &Copy
 file-verify-copy-all = Copy &All

@@ -849,6 +849,10 @@ file-verify-expected-label = 期待する値:
 file-verify-verdict-match = ✓ {$name} の {$algorithm} と一致しました
 file-verify-verdict-match-multiple = ✓ 選択中の {$count} 個のファイルの {$algorithm} と一致しました
 file-verify-verdict-mismatch = ✗ どのファイルの {$algorithm} とも一致しません
+# 照合できなかった対象がある場合（読み取り失敗、または期待値のアルゴリズムを計算していない）。
+# 「一致しません」と断定すると、未検証の側が実は一致していた可能性を潰してしまう。
+file-verify-verdict-mismatch-partial = ✗ 照合できた対象の {$algorithm} とは一致しません（{$count} 個は未検証）
+file-verify-verdict-unverifiable = 照合できた対象がありません（{$count} 個は未検証）
 file-verify-verdict-unrecognized = ハッシュ値として読み取れません（MD5 は 32 桁、SHA-1 は 40 桁、SHA-256 は 64 桁の 16 進数）
 file-verify-copy = コピー(&C)
 file-verify-copy-all = すべてコピー(&A)

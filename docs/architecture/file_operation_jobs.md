@@ -63,7 +63,8 @@ Application  JobManager (job_manager.rs)
 | `CompletionRoute` | 扱い | 該当 `op_type` |
 | --- | --- | --- |
 | `Dedicated` | 汎用の完了経路（進捗ダイアログ・processing カウント・全ペイン再列挙）から除外し、結果データは専用の `AppMessage` バリアントが運ぶ | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `SORT` / `PREVIEW` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` |
-| `Generic` | 汎用の完了経路に載せる | 上記以外（書き込み系全般 ＋ `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES`） |
+| `Generic` | 汎用の完了経路に載せる | 上記以外（書き込み系全般 ＋ `APPLY_VIEW_PROPS` / `SYNC_SCAN`） |
+| `GenericNoRefresh` | 汎用の完了経路に載せるが、**再列挙（`refresh_ui_after_op`）だけ飛ばす**。進捗ダイアログ・processing カウント・エラー通知は `Generic` と同じ | `HASH_FILES` |
 
 `Dedicated` にする理由は 2 つある。完了で再列挙すると読み取り系ジョブが再投入されて無限ループになる
 こと（#477 で `ROLE_RESOLVE` の漏れによりフリッカが発生した）、そしてループにならなくても背景ソートは
@@ -71,11 +72,17 @@ Application  JobManager (job_manager.rs)
 こと（#1098）。`Generic` 側は投入時に processing カウントを +1 していることが前提で、増やさずに完了
 すると減算だけが走り「処理中 N 件」が過少になる（#1098 で `SORT` が実際にそうなっていた）。
 
-Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` を `Generic` にしているのは
+Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` を汎用側へ載せているのは
 意図的で、進捗ダイアログに載せてそのキャンセルボタンで中断できるようにするため。`APPLY_VIEW_PROPS` /
 `SYNC_SCAN` は総数が走査完了まで未知なので `total_items = 1` の件数バー無し表示で、走査済み件数を
 項目名欄に出す。`HASH_FILES`（#643）は対象が投入時に確定しているため件数バーも使え、全対象のサイズを
 先に合計できるので `ByteProgressScope::Job` を名乗って転送速度・残り時間（#904）まで出せる。
+
+`HASH_FILES` だけ `GenericNoRefresh` なのは、**読み取るだけで何も変えない**ため。完了で再列挙しても
+新しい情報は 1 つも得られないのに、両ペインの選択状態が揺れ、クラウド FS では不要な一覧 API を叩く。
+`APPLY_VIEW_PROPS` はビュー設定を実際に書き換えるので再列挙が要る。`SYNC_SCAN` も走査自体は何も
+変えないが、続く `SYNC_APPLY` の前提となる一覧の鮮度に関わるため現状は `Generic` のまま（切り替えは
+別途検討）。
 
 ## FileJob トレイト
 
