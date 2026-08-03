@@ -3,10 +3,11 @@
 //! `IFileOperation` はバイト数を教えてくれないため、進捗の**比率**へ掛け戻す分母を
 //! こちらで用意する（比率側の話は [`ProgressSink::bytes_for`] を参照）。
 //!
-//! トップレベルが全てファイルなら合計はその場で確定する（#904 の `total_bytes_of_files`
-//! と同じ計算）。**フォルダーが混ざるときだけ**再帰走査が要り、これは巨大ツリーや SMB
-//! 越しでは時間がかかるため、専用スレッドへ逃がして転送開始を待たせない（#1198）。
-//! 走査中は [`ScanStatus::Scanning`] を返し、UI 側は「計算中」を出す。
+//! **算出はファイルシステムに一切触れずに始まる。** [`ScanGuard::start`] は専用スレッドを
+//! 起こして即座に返り、トップレベルの `metadata` も含めて全ての I/O をそちらで行う。
+//! 呼び出し側（`transfer_items`）が `PerformOperations()` へ進むのを 1 回の stat でも
+//! 待たせないためで、選択元が SMB/UNC だとその 1 回が数十秒返らないことがある（#1198）。
+//! 総量が確定するまでは [`ScanStatus::Scanning`] を返し、UI 側は「計算中」を出す。
 //!
 //! [`ProgressSink::bytes_for`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 
@@ -15,17 +16,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// 再帰走査に許す時間。これを超えたら諦めて [`ScanStatus::Unavailable`] にする。
+/// 走査に許す時間。これを超えたら諦めて [`ScanStatus::Unavailable`] にする。
 ///
 /// 走査は転送本体と同じディスク/回線を使うため、いつまでも続けると転送そのものを
 /// 遅くする。ここまでかけても終わらないツリーは、その後に分母が判明しても残り時間の
 /// 役に立ちにくい。
 const SCAN_BUDGET: Duration = Duration::from_secs(30);
-
-/// 中止フラグと時間予算を確認する間隔（エントリ数）。毎エントリ [`Instant::now`] を
-/// 呼ぶと走査自体が重くなる。ディレクトリの切り替わりでも確認するので、小さなツリーでも
-/// 取りこぼさない。
-const CHECK_INTERVAL: usize = 512;
 
 const STATE_SCANNING: u8 = 0;
 const STATE_READY: u8 = 1;
@@ -63,8 +59,7 @@ impl TotalBytesScan {
     /// **期限は読み取り側でも見る。** 走査スレッドが単一の I/O 呼び出しでブロックしていると
     /// 予算の確認点そのものへ到達しない（#1198: `read_dir` / `metadata` がネットワーク越しに
     /// 数十秒返らないことがある）。スレッド側の確認だけに頼ると、表示が「計算中」のまま
-    /// 転送が終わるまで固まる。なお、期限後に走査が終わった場合は `Ready` を尊重する
-    /// （遅れてでも分かったなら残り時間を出せるほうがよい）。
+    /// 転送が終わるまで固まる。
     pub fn status(&self) -> ScanStatus {
         match self.state.load(Ordering::Acquire) {
             STATE_READY => ScanStatus::Ready(self.total.load(Ordering::Relaxed)),
@@ -89,9 +84,14 @@ impl TotalBytesScan {
     }
 
     /// 走査結果を確定させる。0 バイトは `Unavailable` 扱い（[`ScanStatus::Unavailable`]）。
+    ///
+    /// **期限を過ぎてから出てきた総量は使わない。** 走査の途中確認は「潜在的にブロックする
+    /// 呼び出しの直後」までしか刻めず、その 1 回が長引けば予算を超えて走り切ってしまう。
+    /// ここで一律に落とすことで、「30 秒で諦める」を出どころ（トップレベルの stat / 再帰走査）
+    /// によらず 1 箇所で守る。
     fn settle(&self, total: Option<u64>) {
         match total {
-            Some(total) if total > 0 => {
+            Some(total) if total > 0 && Instant::now() < self.deadline => {
                 self.total.store(total, Ordering::Relaxed);
                 self.state.store(STATE_READY, Ordering::Release);
             }
@@ -109,30 +109,25 @@ pub struct ScanGuard {
 }
 
 impl ScanGuard {
-    /// 総バイト量の算出を始める。トップレベルが全てファイルならこの場で確定し、
-    /// スレッドは起こさない（#904 と同じ即時確定を保つ）。
+    /// 総バイト量の算出を始める。**この関数はファイルシステムに触れない**（`srcs` を複製して
+    /// スレッドを起こすだけ）。呼び出し側が `PerformOperations()` へ進むのを 1 回の stat でも
+    /// 待たせないため。
     pub fn start(srcs: &[PathBuf]) -> Self {
         Self::start_with_budget(srcs, SCAN_BUDGET)
     }
 
     fn start_with_budget(srcs: &[PathBuf], budget: Duration) -> Self {
         let scan = Arc::new(TotalBytesScan::scanning(deadline_from(budget)));
-        match top_level_total(srcs) {
-            TopLevel::Total(total) => scan.settle(Some(total)),
-            TopLevel::Unknown => scan.settle(None),
-            TopLevel::NeedsWalk => {
-                let srcs = srcs.to_vec();
-                let worker = Arc::clone(&scan);
-                let spawned = std::thread::Builder::new()
-                    .name("total-bytes-scan".to_string())
-                    .spawn(move || {
-                        let total = walk(&srcs, worker.deadline, &worker.abort);
-                        worker.settle(total);
-                    });
-                if spawned.is_err() {
-                    scan.settle(None);
-                }
-            }
+        let srcs = srcs.to_vec();
+        let worker = Arc::clone(&scan);
+        let spawned = std::thread::Builder::new()
+            .name("total-bytes-scan".to_string())
+            .spawn(move || {
+                let total = scan_total(&srcs, worker.deadline, &worker.abort);
+                worker.settle(total);
+            });
+        if spawned.is_err() {
+            scan.settle(None);
         }
         Self { scan }
     }
@@ -173,72 +168,55 @@ pub(crate) fn settled_handle(total: Option<u64>) -> Arc<TotalBytesScan> {
     scan
 }
 
-/// トップレベルだけを見た判定。
-#[derive(Debug, PartialEq, Eq)]
-enum TopLevel {
-    /// 全てファイルで、合計はこれ。
-    Total(u64),
-    /// フォルダーが混ざるので再帰走査が要る。
-    NeedsWalk,
-    /// `metadata` に失敗した項目がある＝合計を出せない。
-    Unknown,
-}
-
-/// トップレベル項目だけを `metadata` で見る（#904 の `total_bytes_of_files` 相当）。
+/// 転送対象の実バイト総量を求める。中止・時間予算切れ・トップレベルの取りこぼしは `None`。
 ///
-/// ここはリンクを**辿る**。ユーザーが選んだ項目そのものの評価であり、ジャンクションを
-/// 選べば `IFileOperation` もその中身を運ぶため。辿らないのは走査中の配下だけ（[`walk`]）。
-fn top_level_total(srcs: &[PathBuf]) -> TopLevel {
-    let mut total = 0u64;
-    for src in srcs {
-        let Ok(meta) = std::fs::metadata(src) else {
-            return TopLevel::Unknown;
-        };
-        if meta.is_dir() {
-            return TopLevel::NeedsWalk;
-        }
-        total = total.saturating_add(meta.len());
-    }
-    TopLevel::Total(total)
-}
-
-/// トップレベルから下を全て舐めてファイルサイズを合計する。中止・時間予算切れは `None`。
+/// **走査スレッドの上でだけ呼ぶ。** トップレベルの `metadata` からここに含めているのは、
+/// リモートだとその 1 回が数十秒返りうるため（#1198）。呼び出し側を待たせない。
 ///
-/// **リパースポイント（シンボリックリンク／ジャンクション）は辿らない。** 辿ると
-/// ループで走査が終わらず、実体を二重に数える。そのぶん、リンク先の中身まで運ばれる
-/// 転送では総量を少なめに見積もる（残り時間が短めに出る）。
-fn walk(srcs: &[PathBuf], deadline: Instant, abort: &AtomicBool) -> Option<u64> {
+/// トップレベルはリンクを**辿る**（ユーザーが選んだ項目そのものの評価であり、
+/// ジャンクションを選べば `IFileOperation` もその中身を運ぶ）。一方、**配下の
+/// リパースポイントは辿らない**——辿るとループで走査が終わらず、実体を二重に数える。
+/// そのぶん、リンク先の中身まで運ばれる転送では総量を少なめに見積もる（残り時間が短めに出る）。
+///
+/// **期限と中止はブロックしうる呼び出しの直後に必ず確認する。** `read_dir` /
+/// `file_type` / `metadata` は 1 回ずつがネットワーク越しに長く返らないことがあり、
+/// エントリ数で間引くと「1 ディレクトリぶん全部が無確認」になる。`Instant::now()` は
+/// 数十ナノ秒で、ここで守っている syscall より 2 桁以上安い。
+fn scan_total(srcs: &[PathBuf], deadline: Instant, abort: &AtomicBool) -> Option<u64> {
     let mut total = 0u64;
     let mut dirs: Vec<PathBuf> = Vec::new();
 
     for src in srcs {
-        match std::fs::metadata(src) {
-            Ok(meta) if meta.is_dir() => dirs.push(src.clone()),
-            Ok(meta) => total = total.saturating_add(meta.len()),
-            // トップレベルの取りこぼしは top_level_total が Unknown で弾いている。
-            Err(_) => return None,
+        let meta = std::fs::metadata(src).ok()?;
+        if stop_now(abort, deadline) {
+            return None;
+        }
+        if meta.is_dir() {
+            dirs.push(src.clone());
+        } else {
+            total = total.saturating_add(meta.len());
         }
     }
 
-    let mut since_check = 0usize;
     while let Some(dir) = dirs.pop() {
         if stop_now(abort, deadline) {
             return None;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let entries = std::fs::read_dir(&dir);
+        if stop_now(abort, deadline) {
+            return None;
+        }
+        let Ok(entries) = entries else {
             // 読めないフォルダー（権限など）は 0 として先へ進む。転送側も同じ場所で
             // 失敗するので、ここで総量ごと捨てるより見積もりを続けるほうが良い。
             continue;
         };
         for entry in entries.flatten() {
-            since_check += 1;
-            if since_check >= CHECK_INTERVAL {
-                since_check = 0;
-                if stop_now(abort, deadline) {
-                    return None;
-                }
+            let file_type = entry.file_type();
+            if stop_now(abort, deadline) {
+                return None;
             }
-            let Ok(file_type) = entry.file_type() else {
+            let Ok(file_type) = file_type else {
                 continue;
             };
             if file_type.is_symlink() {
@@ -246,8 +224,14 @@ fn walk(srcs: &[PathBuf], deadline: Instant, abort: &AtomicBool) -> Option<u64> 
             }
             if file_type.is_dir() {
                 dirs.push(entry.path());
-            } else if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
+            } else {
+                let meta = entry.metadata();
+                if stop_now(abort, deadline) {
+                    return None;
+                }
+                if let Ok(meta) = meta {
+                    total = total.saturating_add(meta.len());
+                }
             }
         }
     }
@@ -271,33 +255,33 @@ mod tests {
         path
     }
 
+    /// 走査に十分な期限。
+    fn ample() -> Instant {
+        deadline_from(Duration::from_secs(30))
+    }
+
     #[test]
-    fn top_level_of_plain_files_is_settled_without_walking() {
-        // #904 と同じ即時確定。ここが崩れると平坦な転送でも「計算中」を経由してしまう。
+    fn plain_files_are_summed_without_descending() {
+        // #904 の `total_bytes_of_files` 相当。トップレベルが全てファイルの経路。
         let temp = TempDir::new().expect("temp");
         let a = write_file(temp.path(), "a.bin", 300);
         let b = write_file(temp.path(), "b.bin", 700);
-        assert_eq!(top_level_total(&[a, b]), TopLevel::Total(1000));
+        let abort = AtomicBool::new(false);
+        assert_eq!(scan_total(&[a, b], ample(), &abort), Some(1000));
     }
 
     #[test]
-    fn top_level_with_a_directory_needs_a_walk() {
-        let temp = TempDir::new().expect("temp");
-        let file = write_file(temp.path(), "a.bin", 10);
-        let dir = temp.path().join("tree");
-        fs::create_dir(&dir).expect("dir");
-        assert_eq!(top_level_total(&[file, dir]), TopLevel::NeedsWalk);
-    }
-
-    #[test]
-    fn top_level_with_a_missing_item_is_unknown() {
+    fn a_missing_top_level_item_yields_no_total() {
+        // 出せない総量を「0 バイト」と混同しないよう、取りこぼしは None にする。
         let temp = TempDir::new().expect("temp");
         let missing = temp.path().join("gone.bin");
-        assert_eq!(top_level_total(&[missing]), TopLevel::Unknown);
+        let present = write_file(temp.path(), "a.bin", 300);
+        let abort = AtomicBool::new(false);
+        assert_eq!(scan_total(&[present, missing], ample(), &abort), None);
     }
 
     #[test]
-    fn walk_sums_every_file_in_the_tree() {
+    fn sums_every_file_in_the_tree() {
         // ネストを 2 段作り、深さで打ち切っていないことを見る。
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("tree");
@@ -311,18 +295,11 @@ mod tests {
         let plain = write_file(temp.path(), "plain.bin", 1000);
 
         let abort = AtomicBool::new(false);
-        assert_eq!(
-            walk(
-                &[root, plain],
-                deadline_from(Duration::from_secs(30)),
-                &abort
-            ),
-            Some(1123)
-        );
+        assert_eq!(scan_total(&[root, plain], ample(), &abort), Some(1123));
     }
 
     #[test]
-    fn walk_gives_up_when_the_budget_is_exhausted() {
+    fn gives_up_when_the_budget_is_exhausted() {
         // 予算 0 は「1 エントリも見ないうちに期限切れ」。件数上限ではなく時間で諦める
         // 規則そのものを固定する。
         let temp = TempDir::new().expect("temp");
@@ -331,21 +308,21 @@ mod tests {
         write_file(&root, "a.bin", 100);
 
         let abort = AtomicBool::new(false);
-        assert_eq!(walk(&[root], deadline_from(Duration::ZERO), &abort), None);
+        assert_eq!(
+            scan_total(&[root], deadline_from(Duration::ZERO), &abort),
+            None
+        );
     }
 
     #[test]
-    fn walk_stops_when_aborted() {
+    fn stops_when_aborted() {
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("tree");
         fs::create_dir(&root).expect("dir");
         write_file(&root, "a.bin", 100);
 
         let abort = AtomicBool::new(true);
-        assert_eq!(
-            walk(&[root], deadline_from(Duration::from_secs(30)), &abort),
-            None
-        );
+        assert_eq!(scan_total(&[root], ample(), &abort), None);
     }
 
     #[test]
@@ -372,19 +349,44 @@ mod tests {
         let scan = TotalBytesScan::scanning(deadline_from(Duration::ZERO));
         assert_eq!(scan.state.load(Ordering::Acquire), STATE_SCANNING);
         assert_eq!(scan.status(), ScanStatus::Unavailable);
-        // 遅れて終わったなら、そのときは総量を尊重する。
-        scan.settle(Some(4096));
-        assert_eq!(scan.status(), ScanStatus::Ready(4096));
     }
 
     #[test]
-    fn plain_files_are_ready_as_soon_as_the_scan_starts() {
-        // スレッドを起こさない経路なので、start が返った時点で必ず確定している
-        // （待ち合わせ無しで観測できる ＝ この主張はスケジューリングに依らない）。
+    fn a_total_that_arrives_after_the_deadline_is_not_used() {
+        // ブロックしうる 1 呼び出しが長引けば、途中確認をどれだけ細かく刻んでも予算を
+        // 超えて走り切りうる。「30 秒で諦める」は確定時に一律で守る。
+        let scan = TotalBytesScan::scanning(deadline_from(Duration::ZERO));
+        scan.settle(Some(4096));
+        assert_eq!(scan.status(), ScanStatus::Unavailable);
+    }
+
+    #[test]
+    fn starting_a_scan_touches_no_filesystem() {
+        // start はスレッドを起こして即座に返る。**存在しないパスでも**その場では何も
+        // 起きない（＝トップレベルの stat すら呼び出し側のスレッドで実行していない）。
+        // ここが同期に戻ると、SMB の 1 回の stat で `PerformOperations()` が数十秒待たされる。
+        let temp = TempDir::new().expect("temp");
+        let missing = temp.path().join("gone.bin");
+        let guard = ScanGuard::start(&[missing]);
+        let handle = guard.handle();
+        assert_eq!(handle.status(), ScanStatus::Scanning);
+        while handle.state.load(Ordering::Acquire) == STATE_SCANNING {
+            std::thread::yield_now();
+        }
+        assert_eq!(handle.status(), ScanStatus::Unavailable);
+    }
+
+    #[test]
+    fn plain_files_settle_to_the_summed_total() {
+        // 走査スレッドの完了を待つ観測点は状態そのもの（sleep で決め打ちしない）。
         let temp = TempDir::new().expect("temp");
         let a = write_file(temp.path(), "a.bin", 512);
         let guard = ScanGuard::start(&[a]);
-        assert_eq!(guard.handle().status(), ScanStatus::Ready(512));
+        let handle = guard.handle();
+        while handle.state.load(Ordering::Acquire) == STATE_SCANNING {
+            std::thread::yield_now();
+        }
+        assert_eq!(handle.status(), ScanStatus::Ready(512));
     }
 
     #[test]
@@ -398,7 +400,6 @@ mod tests {
 
         let guard = ScanGuard::start_with_budget(&[root], Duration::ZERO);
         let handle = guard.handle();
-        // 走査スレッドの完了を待つ観測点は状態そのもの（sleep で決め打ちしない）。
         while handle.state.load(Ordering::Acquire) == STATE_SCANNING {
             std::thread::yield_now();
         }

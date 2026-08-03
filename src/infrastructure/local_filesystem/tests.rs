@@ -426,7 +426,9 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     std::fs::create_dir(&dest_dir).expect("dest dir");
 
     // 32 KiB（作業単位の粒度）を上回る大きさにして、完了以外の中間通知も出させる。
-    let sizes = [200 * 1024usize, 100 * 1024];
+    // 総量の算出は平坦な転送でも別スレッドなので（#1234。トップレベルの stat すら
+    // 転送開始の手前に置かない）、走査が終わる前にコピーが終わらない程度の量にする。
+    let sizes = [4 * 1024 * 1024usize, 2 * 1024 * 1024];
     let srcs: Vec<PathBuf> = sizes
         .iter()
         .enumerate()
