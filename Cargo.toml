@@ -136,9 +136,6 @@ futures-core = "0.3"
 # 変換して同じエンジンに載せる。既に推移的依存として解決済みのため実質的な追加コストは無い。
 regex = "1"
 
-[features]
-file-viewer = []
-
 [dev-dependencies]
 mockito = "1.7.2"
 # i18n カタログ（ja/en）のキー整合テスト（#697）。行ベースの自前解析ではなく実際の FTL

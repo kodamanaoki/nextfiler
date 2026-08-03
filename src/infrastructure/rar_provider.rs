@@ -334,18 +334,19 @@ mod tests {
         assert_eq!(sub.len(), 1);
 
         // read_entry
-        #[cfg(feature = "file-viewer")]
-        {
-            let content = provider
-                .read_entry(&archive_path, Path::new("hello.txt"))
-                .expect("read hello.txt");
-            assert_eq!(content, b"Hello World");
+        //
+        // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
+        // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
+        // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
+        let content = provider
+            .read_entry(&archive_path, Path::new("hello.txt"))
+            .expect("read hello.txt");
+        assert_eq!(content, b"Hello World");
 
-            let inner = provider
-                .read_entry(&archive_path, Path::new("folder/inner.txt"))
-                .expect("read folder/inner.txt");
-            assert_eq!(inner, b"Inner");
-        }
+        let inner = provider
+            .read_entry(&archive_path, Path::new("folder/inner.txt"))
+            .expect("read folder/inner.txt");
+        assert_eq!(inner, b"Inner");
     }
 
     #[test]

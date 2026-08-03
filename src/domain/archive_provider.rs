@@ -117,6 +117,10 @@ pub trait ArchiveProvider: Send + Sync {
     /// ファイルビューア表示と、ネストしたアーカイブの一時展開（内側アーカイブの
     /// バイト取得）の双方で使用するため、常時コンパイルされる。
     ///
+    /// 導入時は `feature = "file-viewer"` でゲートしていたが（#264）、ネストしたアーカイブ
+    /// 対応（#526）で常時必要になった。テスト側にだけ残っていたゲートも解除し、参照が
+    /// 無くなった feature 定義は Cargo.toml から削除した（#709 / #710 / #1230）。
+    ///
     /// **エントリ全体を展開する**。先頭の一部しか要らない用途では代わりに
     /// [`read_entry_bounded`](Self::read_entry_bounded) を使うこと。
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
