@@ -192,7 +192,7 @@ src/
 │   │   ├── info_tip.rs            # 項目 hover のインフォチップ
 │   │   ├── menu.rs / menu_builder.rs # メニューバー
 │   │   ├── omnibar.rs             # Omnibar（統合入力欄）のモード定義
-│   │   ├── pane.rs / pane_test.rs # ペイン管理
+│   │   ├── pane.rs                # ペイン管理
 │   │   ├── preview_host.rs        # プレビュー描画ホスト
 │   │   ├── specs.rs               # ビュー操作トレイト・DPI 対応サイズ定数
 │   │   ├── status_bar.rs          # ステータスバー

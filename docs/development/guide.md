@@ -58,7 +58,6 @@ cargo test          # テスト実行
 | ---------------------------------------------- | ----------------------------------------- |
 | `src/tests/mocks.rs` (`src/tests/mocks/`)      | テスト用モック定義（`MockFileSystem`・`MockArchiveProvider` 等） |
 | `src/application/job_manager_test.rs`          | `JobManager` のユニットテスト             |
-| `src/presentation/components/pane_test.rs`     | `Pane` のユニットテスト                   |
 | `src/presentation/command_handler/tests.rs`    | コマンドハンドラのテスト                  |
 | `src/infrastructure/local_filesystem/tests.rs` | ローカル FS の統合テスト                  |
 | `tests/window_state_test.rs`                   | ウィンドウ状態のテスト                    |
