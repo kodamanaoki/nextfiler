@@ -1,5 +1,6 @@
 use super::file_op;
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, hash_stream};
+use crate::application::file_signature::SignatureVerifier;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
 use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
 use crate::domain::FileSystem;
@@ -1900,7 +1901,7 @@ impl FileJob for SyncApplyJob {
     }
 }
 
-/// 選択ファイルのハッシュを計算するジョブ（#643）。
+/// 選択ファイルのハッシュを計算し、デジタル署名を検証するジョブ（#643 / #1240）。
 ///
 /// 読み取りしかしないので `Concurrent` レーン（`SyncScanJob` / `ApplyViewPropsJob` と同じ
 /// 理由——ファイル操作をブロックすべきでない）。結果は `collected` に積み、UI スレッドが
@@ -1915,6 +1916,15 @@ pub struct FileHashJob {
     /// 接続型のいずれでもよい。
     pub fs: Arc<dyn FileSystem>,
     pub algorithms: Vec<HashAlgorithm>,
+    /// 署名検証器（#1240）。`None` なら署名は見ない。
+    ///
+    /// **渡すかどうかで「ローカルかどうか」を表す。** `WinVerifyTrust` は実ファイルパスを
+    /// 要求するので、対象がローカルのときだけ呼び出し側が渡す。ここでパスの見た目から
+    /// 判定してはいけない——アーカイブ内の項目も絶対パスに見える。
+    ///
+    /// この検証は**ネットワーク（失効確認）に出る**。ジョブスレッドで走るのはそのためで、
+    /// UI スレッドから同じ経路を呼んではならない。
+    pub verifier: Option<Arc<dyn SignatureVerifier>>,
     /// 収集先。UI スレッドが完了時に読み出す。
     pub collected: Arc<Mutex<Vec<FileHashEntry>>>,
 }
@@ -1956,8 +1966,24 @@ impl FileHashJob {
             other => Ok(FileHashEntry {
                 target: target.clone(),
                 outcome: other.map_err(|e| e.to_string()),
+                signature: None,
             }),
         }
+    }
+
+    /// 1 件のデジタル署名を検証する（#1240）。検証器が無ければ `None`（＝未検証）。
+    ///
+    /// **失敗しても `Err` を返さない。** ハッシュ側と同じく、1 件の署名が見られなかっただけで
+    /// バッチを捨てない。読み取れなかったこと自体は文言として残し、行に出す。
+    fn verify_signature(
+        &self,
+        target: &HashTarget,
+    ) -> Option<Result<crate::application::file_signature::SignatureReport, String>> {
+        let verifier = self.verifier.as_ref()?;
+        Some(verifier.verify(&target.path).map_err(|e| {
+            log::warn!("署名検証に失敗: {}: {e}", target.path.display());
+            e.to_string()
+        }))
     }
 }
 
@@ -1999,7 +2025,16 @@ impl FileJob for FileHashJob {
             // チャンクが返るまで名前が前のファイルのままになる。
             report(done_bytes, &target.name);
 
-            let entry = self.hash_one(target, ctx, &report, done_bytes)?;
+            let mut entry = self.hash_one(target, ctx, &report, done_bytes)?;
+            // 署名の検証は**読めたファイルにだけ**行う（#1240）。読めなかった相手に対しては
+            // `WinVerifyTrust` も同じ理由で失敗し、同じファイルの行に理由の違う失敗が 2 つ
+            // 並ぶだけになる。未検証は `None` のまま残り、「署名が無い」とは言わない。
+            //
+            // 直前にキャンセルを見るのは、この呼び出しが**中断できない**ため。失効確認で
+            // ネットワークに出ると数秒返らないことがあり、その分だけ停止が遅れる。
+            if entry.outcome.is_ok() && !ctx.cancellation_token.load(Ordering::Relaxed) {
+                entry.signature = self.verify_signature(target);
+            }
             // 進捗の積み上げには**実際に読めた量**を使う（一覧のサイズではなく）。失敗した
             // 件はサイズ分を足す——足さないと以降の割合が総量に届かず、バーが最後まで
             // 行かない。

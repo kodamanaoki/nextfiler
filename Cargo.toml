@@ -41,6 +41,15 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_Security_Cryptography",
+    # Authenticode 署名の検証（#1240）。`WinVerifyTrust` と、検証状態から署名者・証明書
+    # チェーン・タイムスタンプを取り出す `WTHelper*` ヘルパーが入っている。証明書そのものを
+    # 読む API（`CertGetNameStringW`）は `Win32_Security_Cryptography` 側。
+    "Win32_Security_WinTrust",
+    # `WTHelperProvDataFromStateData` / `WTHelperGetProvSignerFromChain` はこの 2 つの feature の
+    # **両方**が有効なときだけ生成される（`CRYPT_PROVIDER_DATA` がカタログ／SIP の型を含むため）。
+    # WinTrust だけを足しても署名者・証明書チェーン・タイムスタンプは取り出せない。
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
     "Win32_System_Memory",
     "Win32_NetworkManagement_WNet",
     "Win32_Globalization",

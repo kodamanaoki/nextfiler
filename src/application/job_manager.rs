@@ -1151,17 +1151,21 @@ impl JobManager {
         })))
     }
 
-    /// 選択ファイルのハッシュ計算を Concurrent レーンに投入する（#643）。
+    /// 選択ファイルのハッシュ計算と署名検証を Concurrent レーンに投入する（#643 / #1240）。
     ///
     /// 対象が空ならジョブを起こさず `None`（`request_sync_apply` と同じ扱い——何も計算する
     /// ものが無いのに進捗ダイアログだけが開いて閉じるのを避ける）。進捗ダイアログ・キャンセルは
     /// 汎用の通知機構が扱う（`op_type = HASH_FILES`）。UI スレッドは完了時に `collected` を
     /// 読み出して結果ダイアログを出す。
+    ///
+    /// `verifier` は対象がローカルのときだけ渡す（`WinVerifyTrust` は実ファイルパスを要求
+    /// する）。`None` なら署名の欄は「未検証」のまま残り、「署名が無い」とは表示しない。
     pub fn request_file_hashes(
         &self,
         items: Vec<crate::application::file_hash::HashTarget>,
         fs: Arc<dyn FileSystem>,
         algorithms: Vec<crate::application::file_hash::HashAlgorithm>,
+        verifier: Option<Arc<dyn crate::application::file_signature::SignatureVerifier>>,
         collected: Arc<std::sync::Mutex<Vec<crate::application::file_hash::FileHashEntry>>>,
     ) -> Option<JobId> {
         if items.is_empty() {
@@ -1171,6 +1175,7 @@ impl JobManager {
             items,
             fs,
             algorithms,
+            verifier,
             collected,
         })))
     }

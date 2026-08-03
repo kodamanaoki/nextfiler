@@ -842,19 +842,45 @@ sync-preview-execute = 実行(&R)
 # フォルダーサイズ計算（#39）
 toast-folder-size-no-target = サイズを計算する項目が選択されていません
 
-# ファイル検証（#643）
-progress-operation-hash-files = ハッシュを計算しています...
+# ファイル検証（#643 / 署名は #1240）
+progress-operation-hash-files = ファイルを検証しています...
 toast-file-verify-no-files = 検証できるファイルが選択されていません（フォルダーは対象外です）
 file-verify-title = ファイルの検証
 file-verify-col-file = ファイル
-file-verify-col-algorithm = アルゴリズム
-file-verify-col-hash = ハッシュ値
-# 読めなかったファイルの行でアルゴリズム欄に出す記号。約物は言語ごとに違うため
+# 一覧にはハッシュ値とデジタル署名が同居するため、列は「項目 / 値」という中立な見出しにする。
+file-verify-col-item = 項目
+file-verify-col-value = 値
+# 読めなかったファイルの行で項目欄に出す記号。約物は言語ごとに違うため
 # コードではなくカタログに置く（acc-detail-separator と同じ理由）。
 file-verify-no-algorithm = {"—"}
 file-verify-error = 計算できませんでした: {$message}
 file-verify-summary = {$files} 個のファイルを計算しました
 file-verify-summary-failed = {" "}／ {$count} 個は読み取れませんでした
+# 署名の件数内訳（#1240）。「要確認」には失効・改変のほか、判定が付かなかったものも入る。
+file-verify-summary-signature-trusted = {" "}／ 署名 {$count} 個が有効
+file-verify-summary-signature-problem = {" "}／ 署名 {$count} 個は要確認
+file-verify-summary-signature-unsigned = {" "}／ {$count} 個は未署名
+# 署名を検証していないとき。何も書かないと「署名が無い」と読まれる。
+file-verify-summary-signature-skipped = {" "}／ 署名の検証はローカルのファイルのみです
+# 一覧の項目名（#1240）
+file-verify-item-signature = デジタル署名
+file-verify-item-signer = 署名者
+file-verify-item-issuer = 発行元
+file-verify-item-timestamp = タイムスタンプ
+# 信頼判定（#1240）。「有効／無効」の二値には畳まない——取るべき行動が判定ごとに違う。
+file-verify-signature-trusted = ✓ 有効です
+file-verify-signature-none = 署名されていません
+file-verify-signature-not-applicable = この形式は署名の対象外です
+file-verify-signature-malformed = ✗ 署名を読み取れません
+file-verify-signature-bad-digest = ✗ 署名された後にファイルが変更されています
+file-verify-signature-untrusted-root = ✗ ルート証明書が信頼されていません
+file-verify-signature-distrusted = ✗ 信頼しないように設定されています
+file-verify-signature-expired = ✗ 証明書の有効期限が切れています
+file-verify-signature-revoked = ✗ 証明書が失効しています
+file-verify-signature-revocation-unknown = ✗ 失効しているかどうかを確認できませんでした
+file-verify-signature-not-trusted = ✗ 信頼されていません
+file-verify-signature-unknown = ✗ 検証できませんでした（{$code}）
+file-verify-signature-error = 検証できませんでした: {$message}
 file-verify-expected-label = 期待する値:
 # 期待値の照合結果。「読み取れません」と「一致しません」は別の意味——前者は貼り付けの
 # 誤り、後者は内容が違うことを指す。混ぜると改ざんと貼り間違いの区別が付かなくなる。

@@ -6,6 +6,7 @@
 
 use super::super::*;
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget};
+use crate::application::file_signature::{SignatureReport, SignatureTrust, SignatureVerifier};
 use crate::domain::file_system::ProgressInfo;
 use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 use std::path::PathBuf;
@@ -47,11 +48,58 @@ fn hash_job(
     items: Vec<HashTarget>,
     collected: &Arc<Mutex<Vec<FileHashEntry>>>,
 ) -> FileHashJob {
+    hash_job_with_verifier(fs, items, None, collected)
+}
+
+fn hash_job_with_verifier(
+    fs: &Arc<MockFileSystem>,
+    items: Vec<HashTarget>,
+    verifier: Option<Arc<dyn SignatureVerifier>>,
+    collected: &Arc<Mutex<Vec<FileHashEntry>>>,
+) -> FileHashJob {
     FileHashJob {
         items,
         fs: fs.clone(),
         algorithms: HashAlgorithm::ALL.to_vec(),
+        verifier,
         collected: collected.clone(),
+    }
+}
+
+/// 署名検証のスタブ。**どのパスを何回問い合わせたかを記録する**——「検証したつもりで
+/// 呼んでいない」経路（キャンセル後、読み取り失敗後）を押さえるのに要る。
+struct StubVerifier {
+    result: Result<SignatureReport, AppError>,
+    asked: Mutex<Vec<PathBuf>>,
+}
+
+impl StubVerifier {
+    fn trusted() -> Self {
+        Self {
+            result: Ok(SignatureReport {
+                trust: SignatureTrust::Trusted,
+                chain: vec!["Contoso Ltd.".to_string()],
+                timestamp: None,
+            }),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn failing() -> Self {
+        Self {
+            result: Err(AppError::Unknown("wintrust boom".to_string())),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SignatureVerifier for StubVerifier {
+    fn verify(&self, path: &std::path::Path) -> Result<SignatureReport, AppError> {
+        self.asked.lock().unwrap().push(path.to_path_buf());
+        match &self.result {
+            Ok(report) => Ok(report.clone()),
+            Err(e) => Err(AppError::Unknown(e.to_string())),
+        }
     }
 }
 
@@ -334,7 +382,104 @@ fn requesting_hashes_for_no_items_does_not_submit_a_job() {
         vec![],
         fs,
         HashAlgorithm::ALL.to_vec(),
+        None,
         Arc::new(Mutex::new(Vec::new())),
     );
     assert!(submitted.is_none());
+}
+
+/// 検証器を渡さなければ署名は**未検証**（`None`）のまま。「署名が無い」と言ってはならない。
+#[test]
+fn without_a_verifier_the_signature_stays_unchecked() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job(&fs, vec![target("a.bin", 3)], &collected);
+
+    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+    assert_eq!(collected.lock().unwrap()[0].signature, None);
+}
+
+/// 検証器を渡すと、対象のパスで検証され結果がエントリに入る（#1240）。
+#[test]
+fn a_verifier_is_asked_for_each_readable_target() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    fs.set_read_data(PathBuf::from(r"C:\work\b.bin"), b"xyz".to_vec());
+    let verifier = Arc::new(StubVerifier::trusted());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job_with_verifier(
+        &fs,
+        vec![target("a.bin", 3), target("b.bin", 3)],
+        Some(verifier.clone()),
+        &collected,
+    );
+
+    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+
+    assert_eq!(
+        *verifier.asked.lock().unwrap(),
+        vec![
+            PathBuf::from(r"C:\work\a.bin"),
+            PathBuf::from(r"C:\work\b.bin")
+        ],
+        "対象そのもののパスで問い合わせるべき"
+    );
+    let entries = collected.lock().unwrap().clone();
+    assert_eq!(
+        entries[0].signature.as_ref().unwrap().as_ref().unwrap().trust,
+        SignatureTrust::Trusted
+    );
+}
+
+/// **署名の検証に失敗してもバッチを捨てない。** ハッシュ側と同じ原則で、理由を持ったまま
+/// 結果を返す（ハッシュは計算できているのに全部消えるのが最悪）。
+#[test]
+fn a_failing_verifier_does_not_abort_the_batch() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job_with_verifier(
+        &fs,
+        vec![target("a.bin", 3)],
+        Some(Arc::new(StubVerifier::failing())),
+        &collected,
+    );
+
+    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+    let entries = collected.lock().unwrap().clone();
+    assert_eq!(
+        entries[0].outcome.as_ref().unwrap().get(HashAlgorithm::Sha256),
+        Some(ABC_SHA256),
+        "署名が見られなくてもハッシュは残る"
+    );
+    let message = entries[0]
+        .signature
+        .as_ref()
+        .expect("検証を試みた記録は残るべき")
+        .as_ref()
+        .expect_err("失敗として残るべき");
+    assert!(message.contains("wintrust boom"), "実際: {message}");
+}
+
+/// **読めなかったファイルには署名検証を掛けない。** 同じ理由で `WinVerifyTrust` も失敗し、
+/// 1 ファイルの行に理由の違う失敗が 2 つ並ぶだけになる。
+#[test]
+fn an_unreadable_file_is_not_asked_for_its_signature() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let verifier = Arc::new(StubVerifier::trusted());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job_with_verifier(
+        &fs,
+        vec![target("missing.bin", 7)],
+        Some(verifier.clone()),
+        &collected,
+    );
+
+    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+    assert!(
+        verifier.asked.lock().unwrap().is_empty(),
+        "読めなかった相手に署名を問い合わせるべきでない"
+    );
+    assert_eq!(collected.lock().unwrap()[0].signature, None);
 }

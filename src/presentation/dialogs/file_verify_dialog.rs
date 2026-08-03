@@ -1,8 +1,13 @@
-//! ファイル検証（#643）の結果ダイアログ。
+//! ファイル検証（#643 / #1240）の結果ダイアログ。
 //!
 //! 計算済みの [`FileHashEntry`] を受け取って一覧で見せ、期待ハッシュを貼り付けると
-//! その場で照合する。計算はここでは行わない（`FileHashJob` が済ませている）ので、
-//! ダイアログの中で固まることはない。
+//! その場で照合する。計算・署名検証はここでは行わない（`FileHashJob` が済ませている）ので、
+//! ダイアログの中で固まることはない（署名検証は失効確認でネットワークに出る）。
+//!
+//! **一覧は「ファイル / 項目 / 値」**で、ハッシュ値とデジタル署名（#1240）を同じ表に並べる。
+//! タブや別セクションに分けないのは、配布物の検証を 1 画面で完結させるためであり、
+//! かつこのコードベースにタブコントロールの前例が無く（ダークテーマ追随の実績も無い #833）、
+//! ダイアログを縦に伸ばす方向は #643 が幅で踏んだ失敗（画面外へはみ出す）と同型になるため。
 //!
 //! **プロパティシートのタブではなく独立したダイアログにしてある。** NextFiler の
 //! 「プロパティ」（`I`）は `ShellExecuteW(verb="properties")` で OS のシェルプロパティ
@@ -39,6 +44,7 @@ use windows::core::w;
 use crate::application::file_hash::{
     ExpectedComparison, FileHashEntry, HashAlgorithm, compare_expected, parse_expected_hash,
 };
+use crate::application::file_signature::{SignatureTrust, is_normally_signed};
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
@@ -134,14 +140,18 @@ fn get_control_text(window: HWND, ctrl_id: i32) -> String {
     }
 }
 
-/// 一覧 1 行分（ファイル名 / アルゴリズム / ハッシュ値）。
+/// 一覧 1 行分（ファイル名 / 項目 / 値）。
 ///
-/// **ファイル名は行ごとに繰り返す。** 1 ファイルにつき 3 行出るので先頭行だけに置く方が
+/// **ファイル名は行ごとに繰り返す。** 1 ファイルにつき複数行出るので先頭行だけに置く方が
 /// 見た目は静かだが、行を単独で読んだときに何のファイルか分からなくなる（支援技術は
 /// 行単位で読み上げる。#802 / #1222）。コピーした 1 行を貼り付けたときも同じ。
 ///
-/// 読めなかったファイルは伏せず、アルゴリズム欄をダッシュにしてハッシュ欄へ理由を出す。
+/// 読めなかったファイルは伏せず、項目欄をダッシュにして値の欄へ理由を出す。
 /// 一覧から落とすと「選んだのに出てこない」だけになり、失敗したことが伝わらない。
+///
+/// ハッシュ行のあとにデジタル署名の行が続く（#1240）。署名を先に置かないのは、既定で選ばれる
+/// 先頭行が「コピー」の対象になるため——この画面の主用途である「ハッシュ値を 1 つコピーする」を
+/// 崩さない。署名の要約は一覧の直下（[`summary_text`]）に出るので一目で分かる。
 pub fn verify_rows(entries: &[FileHashEntry]) -> Vec<[String; 3]> {
     let mut rows = Vec::new();
     for entry in entries {
@@ -161,20 +171,183 @@ pub fn verify_rows(entries: &[FileHashEntry]) -> Vec<[String; 3]> {
                 crate::fl!("file-verify-error", message = message.clone()),
             ]),
         }
+        rows.extend(signature_rows(entry));
     }
     rows
+}
+
+/// 1 ファイル分のデジタル署名の行（#1240）。未検証・表示に値しない結果なら空。
+///
+/// **「署名されていません」は署名され得る形式にだけ出す。** 写真やテキストにまで出すと、
+/// 実行形式が未署名だという本当に見るべき事実がその中に埋もれる（OS のプロパティシートも
+/// 署名を持つファイルにしか「デジタル署名」タブを出さない）。署名が実際に付いていれば、
+/// 拡張子にかかわらず必ず出す。
+fn signature_rows(entry: &FileHashEntry) -> Vec<[String; 3]> {
+    let Some(signature) = &entry.signature else {
+        return Vec::new();
+    };
+    let name = &entry.target.name;
+    let report = match signature {
+        Ok(report) => report,
+        // 検証そのものができなかった。伏せると「署名を見なかった」のか「署名が無い」のかが
+        // 区別できなくなる。
+        Err(message) => {
+            return vec![[
+                name.clone(),
+                crate::fl!("file-verify-item-signature"),
+                crate::fl!("file-verify-signature-error", message = message.clone()),
+            ]];
+        }
+    };
+    match report.trust {
+        SignatureTrust::NotApplicable => return Vec::new(),
+        SignatureTrust::NoSignature if !is_normally_signed(name) => return Vec::new(),
+        _ => {}
+    }
+
+    let mut rows = vec![[
+        name.clone(),
+        crate::fl!("file-verify-item-signature"),
+        trust_text(report.trust),
+    ]];
+    // 署名者を先頭に、上位の証明書が続く。1 行 1 証明書にするのは、連結すると値の列が
+    // 極端に広がり（ハッシュ 64 桁より長くなる）横スクロールを強いるため。
+    for (index, subject) in report.chain.iter().enumerate() {
+        let label = if index == 0 {
+            crate::fl!("file-verify-item-signer")
+        } else {
+            crate::fl!("file-verify-item-issuer")
+        };
+        rows.push([name.clone(), label, subject.clone()]);
+    }
+    if let Some(timestamp) = report.timestamp {
+        rows.push([
+            name.clone(),
+            crate::fl!("file-verify-item-timestamp"),
+            format_timestamp(timestamp),
+        ]);
+    }
+    rows
+}
+
+/// 信頼判定の文言。
+///
+/// **「有効／無効」の二値に畳まない。** 「署名が無い」「署名後に改変されている」「ルートが
+/// 信頼されていない」で利用者が取るべき行動は違う。判定できなかった場合は HRESULT を添える
+/// （潰すと「なぜ駄目なのか分からない」だけが残る）。
+fn trust_text(trust: SignatureTrust) -> String {
+    match trust {
+        SignatureTrust::Trusted => crate::fl!("file-verify-signature-trusted"),
+        SignatureTrust::NoSignature => crate::fl!("file-verify-signature-none"),
+        // 表示しない側（`signature_rows` が先に落とす）。到達しても嘘にはならない文言。
+        SignatureTrust::NotApplicable => crate::fl!("file-verify-signature-not-applicable"),
+        SignatureTrust::Malformed => crate::fl!("file-verify-signature-malformed"),
+        SignatureTrust::BadDigest => crate::fl!("file-verify-signature-bad-digest"),
+        SignatureTrust::UntrustedRoot => crate::fl!("file-verify-signature-untrusted-root"),
+        SignatureTrust::ExplicitDistrust => crate::fl!("file-verify-signature-distrusted"),
+        SignatureTrust::Expired => crate::fl!("file-verify-signature-expired"),
+        SignatureTrust::Revoked => crate::fl!("file-verify-signature-revoked"),
+        SignatureTrust::RevocationUnavailable => {
+            crate::fl!("file-verify-signature-revocation-unknown")
+        }
+        SignatureTrust::NotTrusted => crate::fl!("file-verify-signature-not-trusted"),
+        SignatureTrust::Other(code) => crate::fl!(
+            "file-verify-signature-unknown",
+            code = format!("{:#010x}", code as u32)
+        ),
+    }
+}
+
+/// タイムスタンプの表示。一覧の更新日時（`item_model`）と同じ書式に揃える。
+fn format_timestamp(time: std::time::SystemTime) -> String {
+    let local: chrono::DateTime<chrono::Local> = time.into();
+    local.format("%Y/%m/%d %H:%M").to_string()
+}
+
+/// 署名の件数内訳（#1240）。
+///
+/// `problem` には失効・改変だけでなく**判定が付かなかったもの**も入る。「有効」と言えない
+/// ものをまとめて 1 つの数に束ねるのは、要約として「確かめるべきものがいくつあるか」を
+/// 伝えるため——内訳は一覧の行が持っている。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SignatureCounts {
+    pub trusted: usize,
+    pub problem: usize,
+    pub unsigned: usize,
+}
+
+impl SignatureCounts {
+    fn is_empty(self) -> bool {
+        self.trusted == 0 && self.problem == 0 && self.unsigned == 0
+    }
+}
+
+/// 署名の件数を数える。**一覧に出る行と同じ基準**で数える（未署名は署名され得る形式だけ）。
+/// 要約と一覧が食い違うと、どちらが正しいのか読み手には決められない。
+pub fn signature_counts(entries: &[FileHashEntry]) -> SignatureCounts {
+    let mut counts = SignatureCounts::default();
+    for entry in entries {
+        match entry.signature.as_ref() {
+            None => {}
+            Some(Err(_)) => counts.problem += 1,
+            Some(Ok(report)) => match report.trust {
+                SignatureTrust::Trusted => counts.trusted += 1,
+                SignatureTrust::NotApplicable => {}
+                SignatureTrust::NoSignature => {
+                    if is_normally_signed(&entry.target.name) {
+                        counts.unsigned += 1;
+                    }
+                }
+                _ => counts.problem += 1,
+            },
+        }
+    }
+    counts
 }
 
 /// 件数サマリ。読めなかったファイルがあれば必ず添える。
 ///
 /// 黙って伏せると、一覧に出ている分だけを見て「選んだファイルは全部検証できた」と
 /// 受け取られる（`sync_preview_dialog` の `unreadable` と同じ考え方）。
-pub fn summary_text(entries: &[FileHashEntry]) -> String {
+///
+/// `signature_checked` は署名検証を行う対象だったか（#1240）。行わなかったときにその旨を
+/// 添えるのは、**署名の行が 1 つも無い理由が結果からは読み取れない**ため——「ローカルでは
+/// ないので見ていない」と「見たが署名が無かった」を取り違えさせない。トーストで別途知らせる
+/// 形は採らない（ハッシュの計算は成功しているのに警告が出ると、全体が失敗したように読める）。
+pub fn summary_text(entries: &[FileHashEntry], signature_checked: bool) -> String {
     let failed = entries.iter().filter(|e| e.outcome.is_err()).count();
     let succeeded = entries.len() - failed;
     let mut text = crate::fl!("file-verify-summary", files = succeeded);
     if failed > 0 {
         text.push_str(&crate::fl!("file-verify-summary-failed", count = failed));
+    }
+    if !signature_checked {
+        text.push_str(&crate::fl!("file-verify-summary-signature-skipped"));
+        return text;
+    }
+    let counts = signature_counts(entries);
+    if counts.is_empty() {
+        // 署名を持ちようがないファイルばかりだった。無理に「署名 0 件」と書いても
+        // 伝わる情報が無い。
+        return text;
+    }
+    if counts.trusted > 0 {
+        text.push_str(&crate::fl!(
+            "file-verify-summary-signature-trusted",
+            count = counts.trusted
+        ));
+    }
+    if counts.problem > 0 {
+        text.push_str(&crate::fl!(
+            "file-verify-summary-signature-problem",
+            count = counts.problem
+        ));
+    }
+    if counts.unsigned > 0 {
+        text.push_str(&crate::fl!(
+            "file-verify-summary-signature-unsigned",
+            count = counts.unsigned
+        ));
     }
     text
 }
@@ -271,6 +444,8 @@ struct DialogState {
     entries: Vec<FileHashEntry>,
     /// 一覧に流した行。コピー時に選択行から引くため保持する。
     rows: Vec<[String; 3]>,
+    /// 署名検証を行う対象だったか（#1240）。サマリの文言にだけ効く。
+    signature_checked: bool,
     h_font: HFONT,
     dpi: u32,
 }
@@ -316,8 +491,8 @@ impl DialogState {
                 );
                 let cols = [
                     crate::fl!("file-verify-col-file"),
-                    crate::fl!("file-verify-col-algorithm"),
-                    crate::fl!("file-verify-col-hash"),
+                    crate::fl!("file-verify-col-item"),
+                    crate::fl!("file-verify-col-value"),
                 ];
                 for (index, text) in cols.iter().enumerate() {
                     let mut wide: Vec<u16> =
@@ -539,7 +714,11 @@ impl DialogHandler for DialogState {
             return LRESULT(-1);
         }
         self.fill_list(window);
-        set_control_text(window, ID_SUMMARY, &summary_text(&self.entries));
+        set_control_text(
+            window,
+            ID_SUMMARY,
+            &summary_text(&self.entries, self.signature_checked),
+        );
         LRESULT(0)
     }
 
@@ -600,7 +779,12 @@ impl FileVerifyDialog {
     }
 
     /// 計算済みの結果を表示する。閉じるだけなので戻り値は持たない。
-    pub fn show(&self, entries: Vec<FileHashEntry>, h_font: HFONT) -> anyhow::Result<()> {
+    pub fn show(
+        &self,
+        entries: Vec<FileHashEntry>,
+        signature_checked: bool,
+        h_font: HFONT,
+    ) -> anyhow::Result<()> {
         let dpi = unsafe { GetDpiForWindow(self.parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -608,6 +792,7 @@ impl FileVerifyDialog {
         let state = Rc::new(RefCell::new(DialogState {
             entries,
             rows,
+            signature_checked,
             h_font,
             dpi,
         }));
@@ -667,6 +852,7 @@ mod tests {
         FileHashEntry {
             target: target(name),
             outcome: Ok(outcome),
+            signature: None,
         }
     }
 
@@ -674,7 +860,30 @@ mod tests {
         FileHashEntry {
             target: target(name),
             outcome: Err(message.to_string()),
+            signature: None,
         }
+    }
+
+    /// ハッシュは計算済みで、署名の判定だけを差し替えたエントリ。
+    fn signed(name: &str, trust: SignatureTrust) -> FileHashEntry {
+        signed_with(name, trust, Vec::new(), None)
+    }
+
+    fn signed_with(
+        name: &str,
+        trust: SignatureTrust,
+        chain: Vec<&str>,
+        timestamp: Option<std::time::SystemTime>,
+    ) -> FileHashEntry {
+        let mut entry = hashed(name, b"abc");
+        entry.signature = Some(Ok(
+            crate::application::file_signature::SignatureReport {
+                trust,
+                chain: chain.into_iter().map(|s| s.to_string()).collect(),
+                timestamp,
+            },
+        ));
+        entry
     }
 
     fn sha256_of(entry: &FileHashEntry) -> String {
@@ -905,8 +1114,8 @@ mod tests {
     #[test]
     fn summary_mentions_failures_only_when_there_are_any() {
         init_i18n();
-        let ok_only = summary_text(&[hashed("a.bin", b"abc")]);
-        let with_failure = summary_text(&[hashed("a.bin", b"abc"), failed("b.bin", "boom")]);
+        let ok_only = summary_text(&[hashed("a.bin", b"abc")], true);
+        let with_failure = summary_text(&[hashed("a.bin", b"abc"), failed("b.bin", "boom")], true);
 
         assert!(with_failure.starts_with(&ok_only), "実際: {with_failure}");
         assert!(with_failure.len() > ok_only.len());
@@ -937,6 +1146,7 @@ mod tests {
         let entries = vec![FileHashEntry {
             target: target("a.bin"),
             outcome: Ok(outcome),
+            signature: None,
         }];
         // MD5 の桁数（32）で貼る。SHA-256 しか計算していないので突き合わせようがない。
         // **「一致しません」とは言わない**——比べていないものを不一致と断定するのは誤情報
@@ -967,9 +1177,269 @@ mod tests {
         let entries = vec![FileHashEntry {
             target: target("a.bin"),
             outcome: Ok(outcome),
+            signature: None,
         }];
         let rows = verify_rows(&entries);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][1], "MD5");
+    }
+
+    // --- デジタル署名（#1240）---
+
+    /// 署名の行はハッシュ行の**後ろ**に付き、どの行にもファイル名が入る。
+    ///
+    /// 順序は「先頭行が既定で選択され『コピー』の対象になる」ことに効く——署名を先頭に
+    /// 置くと、この画面の主用途である「ハッシュ値を 1 つコピーする」が崩れる。
+    #[test]
+    fn signature_rows_follow_the_hash_rows() {
+        init_i18n();
+        let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let entries = vec![signed_with(
+            "setup.exe",
+            SignatureTrust::Trusted,
+            vec!["Contoso Ltd.", "Contoso CA", "Contoso Root"],
+            Some(ts),
+        )];
+        let rows = verify_rows(&entries);
+
+        assert_eq!(
+            rows.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(),
+            vec![
+                "SHA-256",
+                "SHA-1",
+                "MD5",
+                &crate::fl!("file-verify-item-signature"),
+                &crate::fl!("file-verify-item-signer"),
+                &crate::fl!("file-verify-item-issuer"),
+                &crate::fl!("file-verify-item-issuer"),
+                &crate::fl!("file-verify-item-timestamp"),
+            ]
+        );
+        assert!(rows.iter().all(|r| r[0] == "setup.exe"));
+        assert_eq!(rows[3][2], crate::fl!("file-verify-signature-trusted"));
+        assert_eq!(rows[4][2], "Contoso Ltd.", "署名者はチェーンの先頭");
+        assert_eq!(rows[6][2], "Contoso Root");
+    }
+
+    /// **証明書チェーンは 1 行 1 証明書。** 連結すると値の列がハッシュ 64 桁より広がり、
+    /// #643 が苦労した「64 桁を切らずに収める」列幅を壊す。
+    #[test]
+    fn each_certificate_gets_its_own_row() {
+        init_i18n();
+        let entries = vec![signed_with(
+            "setup.exe",
+            SignatureTrust::Trusted,
+            vec!["Contoso Ltd.", "Contoso CA"],
+            None,
+        )];
+        let values: Vec<String> = verify_rows(&entries)
+            .into_iter()
+            .skip(4)
+            .map(|r| r[2].clone())
+            .collect();
+        assert_eq!(values, vec!["Contoso Ltd.", "Contoso CA"]);
+    }
+
+    /// 署名を持ちようがない形式は署名の行を出さない。
+    #[test]
+    fn a_format_that_cannot_be_signed_shows_no_signature_rows() {
+        init_i18n();
+        let entries = vec![signed("photo.jpg", SignatureTrust::NotApplicable)];
+        assert_eq!(verify_rows(&entries).len(), 3, "ハッシュ 3 行だけ");
+    }
+
+    /// **「署名されていません」は署名され得る形式にだけ出す。** データファイルにまで出すと、
+    /// 実行形式が未署名だという本当に見るべき事実がその中に埋もれる。
+    #[test]
+    fn unsigned_is_reported_only_for_formats_that_are_normally_signed() {
+        init_i18n();
+        let exe = vec![signed("setup.exe", SignatureTrust::NoSignature)];
+        let data = vec![signed("notes.txt", SignatureTrust::NoSignature)];
+
+        assert_eq!(verify_rows(&exe).len(), 4, "実行形式は未署名を出す");
+        assert_eq!(
+            verify_rows(&exe)[3][2],
+            crate::fl!("file-verify-signature-none")
+        );
+        assert_eq!(verify_rows(&data).len(), 3, "データファイルには出さない");
+    }
+
+    /// **署名が付いていれば拡張子に関係なく出す。** 拡張子の表が制御するのは「無いことを
+    /// 言うかどうか」だけで、検出そのものを左右してはならない。
+    #[test]
+    fn a_real_signature_is_shown_whatever_the_extension_is() {
+        init_i18n();
+        let entries = vec![signed_with(
+            "payload.dat",
+            SignatureTrust::BadDigest,
+            vec!["Contoso Ltd."],
+            None,
+        )];
+        let rows = verify_rows(&entries);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[3][2], crate::fl!("file-verify-signature-bad-digest"));
+    }
+
+    /// 未検証（`None`）は署名の行を出さない。**「署名されていません」とは別物**で、
+    /// 混同すると見ていないものを「無い」と断定することになる。
+    #[test]
+    fn an_unchecked_signature_produces_no_rows() {
+        init_i18n();
+        let entries = vec![hashed("setup.exe", b"abc")];
+        assert_eq!(verify_rows(&entries).len(), 3);
+    }
+
+    /// 検証できなかったことも伏せない（理由を値の欄に出す）。
+    #[test]
+    fn a_verification_error_is_shown_with_its_reason() {
+        init_i18n();
+        let mut entry = hashed("setup.exe", b"abc");
+        entry.signature = Some(Err("ハンドルが無効です".to_string()));
+        let rows = verify_rows(&[entry]);
+
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3][1], crate::fl!("file-verify-item-signature"));
+        assert!(rows[3][2].contains("ハンドルが無効です"), "{:?}", rows[3]);
+    }
+
+    /// 判定ごとに違う文言になる（「失効している」と「失効か分からない」が同じ文になっていない）。
+    #[test]
+    fn every_verdict_has_its_own_wording() {
+        init_i18n();
+        let verdicts = [
+            SignatureTrust::Trusted,
+            SignatureTrust::NoSignature,
+            SignatureTrust::NotApplicable,
+            SignatureTrust::Malformed,
+            SignatureTrust::BadDigest,
+            SignatureTrust::UntrustedRoot,
+            SignatureTrust::ExplicitDistrust,
+            SignatureTrust::Expired,
+            SignatureTrust::Revoked,
+            SignatureTrust::RevocationUnavailable,
+            SignatureTrust::NotTrusted,
+            SignatureTrust::Other(-1),
+        ];
+        let mut texts: Vec<String> = verdicts.iter().map(|t| trust_text(*t)).collect();
+        assert!(texts.iter().all(|t| !t.is_empty()));
+        let count = texts.len();
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts.len(), count, "判定ごとに別の文言であるべき");
+    }
+
+    /// 判定できなかったときは HRESULT を添える（潰すと理由を追えない）。
+    #[test]
+    fn an_unknown_verdict_carries_the_status_code() {
+        init_i18n();
+        let text = trust_text(SignatureTrust::Other(0x8007_0005_u32 as i32));
+        assert!(text.contains("0x80070005"), "実際: {text}");
+    }
+
+    /// サマリの内訳は**一覧に出る行と同じ基準**で数える（食い違うとどちらが正か決められない）。
+    #[test]
+    fn the_summary_counts_match_what_the_list_shows() {
+        init_i18n();
+        let entries = vec![
+            signed("a.exe", SignatureTrust::Trusted),
+            signed("b.exe", SignatureTrust::Revoked),
+            signed("c.exe", SignatureTrust::NoSignature),
+            // 拡張子が対象外なので未署名には数えない（行も出ない）。
+            signed("d.txt", SignatureTrust::NoSignature),
+            // 署名を持てない形式は数えない。
+            signed("e.jpg", SignatureTrust::NotApplicable),
+        ];
+        assert_eq!(
+            signature_counts(&entries),
+            SignatureCounts {
+                trusted: 1,
+                problem: 1,
+                unsigned: 1,
+            }
+        );
+
+        // 要約には 3 つの内訳がすべて出る（`fl!` はメッセージ id にリテラルしか取れないので
+        // 1 つずつ書く）。
+        let summary = summary_text(&entries, true);
+        for fragment in [
+            crate::fl!("file-verify-summary-signature-trusted", count = 1),
+            crate::fl!("file-verify-summary-signature-problem", count = 1),
+            crate::fl!("file-verify-summary-signature-unsigned", count = 1),
+        ] {
+            assert!(
+                summary.contains(fragment.trim()),
+                "{fragment} が要約に無い: {summary}"
+            );
+        }
+    }
+
+    /// 判定が付かなかったものも「要確認」に数える（黙って「有効」側へ寄せない）。
+    #[test]
+    fn undecidable_verdicts_count_as_needing_review() {
+        init_i18n();
+        let mut error_entry = hashed("a.exe", b"abc");
+        error_entry.signature = Some(Err("boom".to_string()));
+        let entries = vec![error_entry, signed("b.exe", SignatureTrust::Other(-1))];
+
+        assert_eq!(
+            signature_counts(&entries),
+            SignatureCounts {
+                trusted: 0,
+                problem: 2,
+                unsigned: 0,
+            }
+        );
+    }
+
+    /// **署名を検証していないことは明示する。** 何も書かないと、署名の行が無いことが
+    /// 「署名が無い」と読まれる。
+    #[test]
+    fn the_summary_says_when_signatures_were_not_checked() {
+        init_i18n();
+        let entries = vec![hashed("setup.exe", b"abc")];
+        let skipped = summary_text(&entries, false);
+        let checked = summary_text(&entries, true);
+
+        assert!(
+            skipped.contains(crate::fl!("file-verify-summary-signature-skipped").trim()),
+            "実際: {skipped}"
+        );
+        assert_ne!(skipped, checked);
+    }
+
+    /// 署名を持ちようがないファイルばかりなら、要約に署名の話は出さない
+    /// （「署名 0 個」と書いても伝わる情報が無い）。
+    #[test]
+    fn the_summary_stays_quiet_when_nothing_could_be_signed() {
+        init_i18n();
+        let entries = vec![signed("photo.jpg", SignatureTrust::NotApplicable)];
+        assert_eq!(
+            summary_text(&entries, true),
+            crate::fl!("file-verify-summary", files = 1)
+        );
+    }
+
+    /// 「すべてコピー」には署名の行も入る（一覧と同じ内容がクリップボードへ行く）。
+    #[test]
+    fn copy_all_includes_the_signature_rows() {
+        init_i18n();
+        let entries = vec![signed_with(
+            "setup.exe",
+            SignatureTrust::Trusted,
+            vec!["Contoso Ltd."],
+            None,
+        )];
+        let lines: Vec<String> = copy_all_text(&entries)
+            .split("\r\n")
+            .map(str::to_string)
+            .collect();
+
+        assert_eq!(lines.len(), verify_rows(&entries).len());
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(&crate::fl!("file-verify-item-signer"))),
+            "実際: {lines:?}"
+        );
     }
 }

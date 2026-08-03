@@ -140,6 +140,7 @@ mod tests {
             &self,
             _parent: HWND,
             _entries: Vec<crate::application::file_hash::FileHashEntry>,
+            _signature_checked: bool,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
         ) {
         }
