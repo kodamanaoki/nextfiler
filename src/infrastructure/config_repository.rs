@@ -258,6 +258,11 @@ is_maximized = false
 is_dual_pane = true
 show_tree_view = true
 
+[history]
+current_index = 0
+history = [\"sftp://@example.com:22/home\"]
+input_history = [\"sftp://@example.com:22/home\", \"file:///C:/work\"]
+
 [folder_views.\"sftp://@example.com:22/home\"]
 sort_role = \"size\"
 sort_descending = true
@@ -280,6 +285,13 @@ sort_descending = true
             .expect("registered_folders should be present");
         assert_eq!(folders[0].path, "sftp://example.com:22/srv");
         assert_eq!(folders[0].label, Some("配布".to_string()));
+        // 履歴も新表記へ揃っていること（旧表記が残ると同じ場所が二重に積まれる）。
+        let history = config.history.expect("history should be present");
+        assert_eq!(history.history, vec!["sftp://example.com:22/home"]);
+        assert_eq!(
+            history.input_history,
+            vec!["sftp://example.com:22/home", "file:///C:/work"]
+        );
         // migration により現行バージョンへ引き上げられていること。
         assert_eq!(
             config.version,

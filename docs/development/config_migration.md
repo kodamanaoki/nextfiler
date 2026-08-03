@@ -60,12 +60,15 @@ Infrastructure
 | ステップ | 内容 |
 |----------|------|
 | v0→v1 | no-op。v1 は version 導入前（v0）と構造的に互換だが、チェーンを途切れさせないため明示する |
-| v1→v2 | 空ユーザー SFTP の正規 URL から `@` を落とす（#1232）。`folder_views` のキーと `registered_folders[].path` を `sftp://@host:port/path` → `sftp://host:port/path` へ書き換える |
+| v1→v2 | 空ユーザー SFTP の正規 URL から `@` を落とす（#1232）。`folder_views` のキー・`registered_folders[].path`・`history.input_history` / `history.history` を `sftp://@host:port/path` → `sftp://host:port/path` へ書き換える |
 
 v1→v2 はスキーマ（キー名・型）ではなく**値の表記**を変える migration である。
 `VirtualPath::to_canonical_url()` は正規 URL を返すだけでなく、`folder_views` の
-キーや登録フォルダーのトグル判定のように**文字列の等値比較**に使われるため、
-生成側の表記を変えたら永続データ側も揃えないと既存の設定が孤立する。
+キー・登録フォルダーのトグル判定・入力履歴の重複排除のように**文字列の等値比較**に
+使われるため、生成側の表記を変えたら永続データ側も揃えないと既存の設定が孤立する
+（履歴の場合は孤立ではなく、同じ場所が新旧 2 表記で二重に積まれる）。
+version を上げた後は同じステップを再適用できないので、**表記を変えたときに
+等値比較しているすべての永続データを洗い出す**こと。
 `pinned_folders` は `PinnedFolderManager::load_state` が読み込み時に
 `from_string().to_canonical_url()` で正規化するため対象外（詳細は
 `strip_empty_sftp_user_from_keys` の doc コメント）。

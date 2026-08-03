@@ -60,15 +60,21 @@ pub const MIGRATIONS: &[Migration] = &[
 /// 等値比較する**永続データは、旧表記のままだと実行時に生成される新表記と一致せず
 /// 孤立するため、ここで書き換える。
 ///
-/// 対象は次の 2 つ。
+/// 対象は次の 3 つ。
 ///
 /// - `folder_views` のキー（`AppConfig::folder_view` が `BTreeMap` の生キーで引く）
 /// - `registered_folders[].path`（登録フォルダーのトグル／解除が `path` の等値比較）
+/// - `history.input_history` / `history.history`（いずれも `to_canonical_url()` の文字列を
+///   そのまま並べたもの）。とくに `input_history` は `HistoryManager::add_history` が
+///   保存文字列を `==` で重複排除するため、旧表記が残ると同じ場所へ移動したときに
+///   新表記が別項目として積まれ、アドレスバー履歴に見た目が同じ項目が二重に残る。
+///   変換で同一になった項目はここで畳む（先頭＝新しいほうを残す）。`history` は
+///   `current_index` が指す位置を壊さないよう、要素数を変えず表記だけ揃える。
 ///
 /// `pinned_folders` は対象外。`PinnedFolderManager::load_state` が読み込み時に
 /// `from_string().to_canonical_url()` で正規化するため、旧表記のまま読んでも新表記へ
-/// 揃い、次回保存で書き戻される。ペインパス・タブ・履歴は `from_string` で解決する
-/// だけで等値比較のキーにしないため、こちらも変換不要。
+/// 揃い、次回保存で書き戻される。ペインパス・タブは `from_string` で解決するだけで
+/// 等値比較のキーにしないため、こちらも変換不要。
 ///
 /// 新表記のエントリが既に在る場合（手編集でしか起こらない）は書き換えずに残す。
 /// 明示的に書かれたほうを優先し、どちらの設定も失わないため。
@@ -112,6 +118,43 @@ fn strip_empty_sftp_user_from_keys(value: &mut toml::Value) {
             table.insert("path".to_string(), toml::Value::String(new));
         }
     }
+
+    // アドレスバーの入力履歴（新しい順）。変換後に同一となった項目は先頭だけ残す。
+    if let Some(array) = history_array(value, "input_history") {
+        let mut converted: Vec<toml::Value> = Vec::with_capacity(array.len());
+        let mut seen: Vec<String> = Vec::new();
+        for entry in array.iter() {
+            let Some(url) = entry.as_str() else {
+                converted.push(entry.clone());
+                continue;
+            };
+            let url = strip_empty_sftp_user(url).unwrap_or_else(|| url.to_string());
+            if seen.iter().any(|p| p == &url) {
+                continue;
+            }
+            seen.push(url.clone());
+            converted.push(toml::Value::String(url));
+        }
+        *array = converted;
+    }
+
+    // 戻る／進むの履歴。`current_index` が位置を指すので要素は落とさない。
+    if let Some(array) = history_array(value, "history") {
+        for entry in array.iter_mut() {
+            let Some(new) = entry.as_str().and_then(strip_empty_sftp_user) else {
+                continue;
+            };
+            *entry = toml::Value::String(new);
+        }
+    }
+}
+
+/// `[history]` テーブル配下の文字列配列を取り出す。欠如していれば `None`。
+fn history_array<'a>(value: &'a mut toml::Value, key: &str) -> Option<&'a mut Vec<toml::Value>> {
+    value
+        .get_mut("history")
+        .and_then(|history| history.get_mut(key))
+        .and_then(|entries| entries.as_array_mut())
 }
 
 /// `sftp://@host:port/path`（空ユーザーの旧正規 URL）から `@` を落とす。
@@ -319,6 +362,90 @@ mod tests {
             Some("name"),
             "既存の新キーを上書きしている"
         );
+    }
+
+    /// アドレスバーの入力履歴も書き換える。`HistoryManager::add_history` は保存文字列を
+    /// `==` で重複排除するため、旧表記が残ると同じ場所へ移動したときに新表記が別項目
+    /// として積まれ、見た目が同じ項目が二重に残る。
+    #[test]
+    fn test_migrate_v1_to_v2_rewrites_input_history() {
+        let mut value: toml::Value = toml::from_str(
+            "version = 1\n\
+             [history]\n\
+             current_index = 0\n\
+             history = []\n\
+             input_history = [\n\
+             \"file:///C:/work\",\n\
+             \"sftp://@example.com:22/home\",\n\
+             \"sftp://alice@example.com:22/home\",\n\
+             ]\n",
+        )
+        .unwrap();
+        migrate(&mut value, 1);
+
+        let input = value["history"]["input_history"].as_array().unwrap();
+        let urls: Vec<&str> = input.iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "file:///C:/work",
+                "sftp://example.com:22/home",
+                "sftp://alice@example.com:22/home",
+            ]
+        );
+    }
+
+    /// 変換の結果として重複した入力履歴は、先頭（新しいほう）だけ残して畳む。
+    #[test]
+    fn test_migrate_v1_to_v2_dedups_input_history_after_rewrite() {
+        let mut value: toml::Value = toml::from_str(
+            "version = 1\n\
+             [history]\n\
+             current_index = 0\n\
+             history = []\n\
+             input_history = [\n\
+             \"sftp://example.com:22/home\",\n\
+             \"file:///C:/work\",\n\
+             \"sftp://@example.com:22/home\",\n\
+             ]\n",
+        )
+        .unwrap();
+        migrate(&mut value, 1);
+
+        let input = value["history"]["input_history"].as_array().unwrap();
+        let urls: Vec<&str> = input.iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(urls, vec!["sftp://example.com:22/home", "file:///C:/work"]);
+    }
+
+    /// 戻る／進むの履歴は `current_index` が位置を指すため、表記だけ揃えて
+    /// 要素は落とさない（畳むと index が別の場所を指す）。
+    #[test]
+    fn test_migrate_v1_to_v2_keeps_navigation_history_positions() {
+        let mut value: toml::Value = toml::from_str(
+            "version = 1\n\
+             [history]\n\
+             current_index = 2\n\
+             input_history = []\n\
+             history = [\n\
+             \"sftp://@example.com:22/home\",\n\
+             \"file:///C:/work\",\n\
+             \"sftp://@example.com:22/home\",\n\
+             ]\n",
+        )
+        .unwrap();
+        migrate(&mut value, 1);
+
+        let history = value["history"]["history"].as_array().unwrap();
+        let urls: Vec<&str> = history.iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "sftp://example.com:22/home",
+                "file:///C:/work",
+                "sftp://example.com:22/home",
+            ]
+        );
+        assert_eq!(value["history"]["current_index"].as_integer(), Some(2));
     }
 
     /// versionless（v0）の設定も v0→v1→v2 とチェーンをたどり、v1→v2 の変換が
