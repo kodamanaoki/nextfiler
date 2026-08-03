@@ -1,6 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
 use crate::infrastructure::local_filesystem::progress_sink::{ProgressSink, TransferCapture};
+use crate::infrastructure::local_filesystem::total_bytes;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::cell::RefCell;
@@ -65,26 +66,6 @@ struct IntendedItem {
 enum TransferMode {
     Copy,
     Move,
-}
-
-/// 転送対象の実バイト総量（転送速度・残り時間の算出用, #904）。
-///
-/// **トップレベルが全てファイルのときだけ** `Some` を返す。1 件でもディレクトリが混ざると
-/// 総量を知るには再帰走査が要り、巨大ツリーやネットワーク越しでは転送開始そのものが
-/// 待たされる（[`ProgressSink`] 側はこの `None` を「バイト進捗なし」として扱う）。
-/// フォルダーを含む場合の総量算出は別 Issue で扱う。
-///
-/// [`ProgressSink`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
-fn total_bytes_of_files(srcs: &[PathBuf]) -> Option<u64> {
-    let mut total = 0u64;
-    for src in srcs {
-        let meta = std::fs::metadata(src).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        total = total.checked_add(meta.len())?;
-    }
-    (total > 0).then_some(total)
 }
 
 /// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
@@ -187,7 +168,10 @@ fn transfer_items(
     let transfer_capture = Some(TransferCapture {
         captured: captured.clone(),
     });
-    let job_total_bytes = total_bytes_of_files(&srcs);
+    // 転送速度・残り時間の分母（#904 / #1234）。フォルダーが混ざるときは別スレッドが
+    // 走査し、確定するまでは「計算中」になる。ガードを持っている間だけ走査を続け、
+    // この関数を抜けた時点（成功・失敗・キャンセルのいずれでも）で中止する。
+    let total_bytes_scan = total_bytes::ScanGuard::start(&srcs);
 
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
@@ -213,9 +197,13 @@ fn transfer_items(
             let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
             std::mem::transmute(p)
         });
-        let sink: IFileOperationProgressSink =
-            ProgressSink::with_capture(cancel_ptr, cb_ptr, transfer_capture, job_total_bytes)
-                .into();
+        let sink: IFileOperationProgressSink = ProgressSink::with_capture(
+            cancel_ptr,
+            cb_ptr,
+            transfer_capture,
+            Some(total_bytes_scan.handle()),
+        )
+        .into();
         let cookie = file_op.Advise(&sink).unwrap_or(0);
 
         // 宛先ディレクトリのバリデーション

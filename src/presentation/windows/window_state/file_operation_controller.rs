@@ -308,11 +308,18 @@ impl FileOperationController {
     /// まだ推定できない間（観測時間が足りない）と、バイト進捗を持たない転送では
     /// **空文字**を返す。呼び出し側はそれをそのまま流し、行を空のまま保つ
     /// （前の値を残すと、止まった転送で古い速度が出たままになる）。
+    ///
+    /// 総量を算出中のあいだ（フォルダーを含むローカル転送, #1234）だけは空にせず
+    /// 「計算中」を出す。バイトバーも速度も動かないまま無言でいると、値が出ない転送と
+    /// 見分けが付かないため。
     fn rate_line(
         estimator: &mut crate::application::transfer_rate::TransferRateEstimator,
         now: std::time::Instant,
         info: &ProgressInfo,
     ) -> String {
+        if info.byte_scope == crate::domain::file_system::ByteProgressScope::Calculating {
+            return crate::fl!("progress-calculating-size");
+        }
         estimator
             .observe(now, info)
             .map(|rate| crate::presentation::utils::format_transfer_rate(&rate))
@@ -413,8 +420,8 @@ mod tests {
         use crate::domain::file_system::ByteProgressScope;
         use std::time::{Duration, Instant};
 
-        // 件数だけを通知する FS（WebDAV / 接続型 / ローカルのフォルダー込みコピー）は
-        // バイト量を持たない。いくら時間が経っても速度は出さない。
+        // 件数だけを通知する FS（WebDAV / 簡易 REST 三種 / 接続型）はバイト量を持たない。
+        // いくら時間が経っても速度は出さない。
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         for secs in 0..5 {
@@ -425,6 +432,46 @@ mod tests {
             );
             assert_eq!(line, "", "{secs} 秒目");
         }
+    }
+
+    #[test]
+    fn rate_line_says_calculating_while_the_total_is_being_scanned() {
+        use crate::application::transfer_rate::TransferRateEstimator;
+        use crate::domain::file_system::ByteProgressScope;
+        use std::time::{Duration, Instant};
+
+        // フォルダーを含むローカル転送は分母の走査中もバイト値が 0 のまま（#1234）。
+        // ここを空欄にすると、値の出ない転送と見分けが付かないまま黙ることになる。
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        let calculating = FileOperationController::rate_line(
+            &mut est,
+            base,
+            &progress_info(1, 0, 0, ByteProgressScope::Calculating),
+        );
+        assert!(!calculating.is_empty(), "走査中の表示が空のまま");
+        assert_ne!(
+            calculating,
+            FileOperationController::rate_line(
+                &mut est,
+                base,
+                &progress_info(5, 0, 0, ByteProgressScope::Item)
+            ),
+            "走査中とバイト進捗なしが同じ表示になっている"
+        );
+
+        // 走査が終われば通常どおり速度へ切り替わる。
+        est.observe(
+            base,
+            &progress_info(1, 100 << 20, 0, ByteProgressScope::Job),
+        );
+        let line = FileOperationController::rate_line(
+            &mut est,
+            base + Duration::from_secs(1),
+            &progress_info(1, 100 << 20, 10 << 20, ByteProgressScope::Job),
+        );
+        assert!(!line.is_empty());
+        assert_ne!(line, calculating, "走査が終わっても計算中のまま");
     }
 
     /// 単一ソース化 (#625): 1 件を選択状態にした MockListView を作る。items はモデル経由で

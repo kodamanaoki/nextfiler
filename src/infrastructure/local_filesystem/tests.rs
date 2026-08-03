@@ -426,7 +426,9 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     std::fs::create_dir(&dest_dir).expect("dest dir");
 
     // 32 KiB（作業単位の粒度）を上回る大きさにして、完了以外の中間通知も出させる。
-    let sizes = [200 * 1024usize, 100 * 1024];
+    // 総量の算出は平坦な転送でも別スレッドなので（#1234。トップレベルの stat すら
+    // 転送開始の手前に置かない）、走査が終わる前にコピーが終わらない程度の量にする。
+    let sizes = [4 * 1024 * 1024usize, 2 * 1024 * 1024];
     let srcs: Vec<PathBuf> = sizes
         .iter()
         .enumerate()
@@ -471,14 +473,20 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     );
 }
 
-/// フォルダーが混ざる転送では総バイト量を確定できない（再帰走査が要る）ため、
-/// バイト進捗は 0 のまま＝速度・残り時間は出さない（#904 / 続きは #1234）。
+/// フォルダーが混ざる転送でも、配下を走査して総バイト量を求め、速度・残り時間の材料に
+/// なる `Job` スコープのバイト進捗を通知する（#1234）。
 ///
 /// **ファイルとフォルダーを混ぜて渡すのが要点**。フォルダー単独だと `metadata().len()` が
-/// 0 を返すので「ディレクトリを弾く」判定を消しても総量 0 ＝出さない、で通ってしまう。
+/// 0 を返すので、配下を数えていなくても「トップレベルの合計 0」と区別が付かない。ここでは
+/// 素のファイル 8 MiB とフォルダー配下 4 MiB を混ぜ、**合計 12 MiB** を要求している。
+///
+/// 走査は別スレッドなので、確定は転送開始より後になりうる（それが #1234 の狙い）。
+/// そのため「全ての通知が総量を持つ」ではなく「最後には総量に達している」を見る。
+/// 8 MiB の実コピーに対し走査対象は 3 エントリなので、走査が転送に負けることはない。
+/// 状態ごとの分岐そのものは `progress_sink` 側のユニットテストが決定的に固定している。
 #[test]
-fn copy_items_reports_no_byte_progress_when_a_directory_is_included() {
-    use crate::domain::file_system::ProgressInfo;
+fn copy_items_reports_byte_progress_for_a_tree() {
+    use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
     use std::sync::{Arc, Mutex};
 
     let _com = ComGuard::new();
@@ -486,15 +494,22 @@ fn copy_items_reports_no_byte_progress_when_a_directory_is_included() {
     let source_dir = temp_dir.path().join("source");
     let dest_dir = temp_dir.path().join("dest");
     let tree = source_dir.join("tree");
-    std::fs::create_dir_all(&tree).expect("tree");
+    let nested = tree.join("nested");
+    std::fs::create_dir_all(&nested).expect("tree");
     std::fs::create_dir(&dest_dir).expect("dest dir");
-    std::fs::write(tree.join("inner.bin"), vec![7u8; 100 * 1024]).expect("write inner");
+    // 配下は 1 段深いところに置き、トップレベルの直下だけを数えていないことも見る。
+    std::fs::write(nested.join("inner.bin"), vec![7u8; 4 * 1024 * 1024]).expect("write inner");
     let plain = source_dir.join("plain.bin");
-    std::fs::write(&plain, vec![7u8; 200 * 1024]).expect("write plain");
+    std::fs::write(&plain, vec![7u8; 8 * 1024 * 1024]).expect("write plain");
+    let expected_total = 12 * 1024 * 1024u64;
 
-    let seen: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen: Arc<Mutex<Vec<(u64, u64, ByteProgressScope)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
-    let cb = move |info: ProgressInfo| sink.lock().unwrap().push(info.total_bytes);
+    let cb = move |info: ProgressInfo| {
+        sink.lock()
+            .unwrap()
+            .push((info.total_bytes, info.processed_bytes, info.byte_scope));
+    };
     let logged: &(dyn Fn(ProgressInfo) + Send + Sync) = &cb;
 
     transfer::copy_items(
@@ -508,10 +523,27 @@ fn copy_items_reports_no_byte_progress_when_a_directory_is_included() {
     .expect("copy");
 
     let rows = seen.lock().unwrap().clone();
-    assert!(!rows.is_empty(), "進捗が 1 件も来ていない");
+    let with_bytes: Vec<_> = rows.iter().filter(|r| r.0 > 0).collect();
     assert!(
-        rows.iter().all(|t| *t == 0),
-        "総量が分からないのにバイト進捗を出している: {rows:?}"
+        !with_bytes.is_empty(),
+        "フォルダーを含む転送でバイト進捗がまったく通知されていない: {rows:?}"
+    );
+    for (total, processed, scope) in &with_bytes {
+        assert_eq!(
+            *total, expected_total,
+            "総バイト数が配下まで数えた実サイズ合計と違う"
+        );
+        assert_eq!(
+            *scope,
+            ByteProgressScope::Job,
+            "ジョブ全体の量なので Job スコープでなければ残り時間を出せない"
+        );
+        assert!(processed <= total, "処理済みが総量を超えている");
+    }
+    assert_eq!(
+        with_bytes.last().map(|r| r.1),
+        Some(expected_total),
+        "最後の通知で総バイト数に到達していない: {with_bytes:?}"
     );
 }
 

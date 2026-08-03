@@ -171,6 +171,7 @@ pub struct ProgressInfo {
 | `Job` | ジョブ全体の総量／処理済み量 | 出す | 出す |
 | `Item` | 処理中の 1 項目分 | 出す | `total_items <= 1` のときだけ |
 | `Ratio` | バイトでない代用スケール（Graph サーバーサイドコピーの百分率） | 出さない | 出さない |
+| `Calculating` | 総量を算出中（バイト値は 0） | 出さない（代わりに「計算中」） | 出さない |
 
 推定は [`TransferRateEstimator`](../../../../src/application/transfer_rate.rs) が担い、直近 3 秒の窓に
 入るサンプルから移動平均で速度を出します（観測が 500 ms に満たないうちは値を出さず、行は空のまま）。
@@ -181,15 +182,58 @@ pub struct ProgressInfo {
 | 出どころ | スコープ | 備考 |
 | -------- | -------- | ---- |
 | `cross_fs_copy_items`（クラウド up/download・アーカイブ内・SFTP/FTP 等） | `Item` | 8 KiB ごとの実バイト |
-| ローカル `IFileOperation`（copy/move） | `Job`（総量が分かるときのみ） | 下記参照 |
+| ローカル `IFileOperation`（copy/move） | `Job` / 走査中は `Calculating` | 下記参照 |
 | Graph サーバーサイドコピー | `Ratio` | `total_bytes = 100` に進捗率を載せる代用 |
 | 件数のみを通知する FS（WebDAV / 簡易REST三種 / 接続型） | `Item`（バイトは 0） | 速度・残り時間とも出ない |
+| ローカル削除（ごみ箱送り／完全削除） | `Item`（バイトは 0） | バイトを運ばないので総量を持たせない |
 
 ローカル転送の `IFileOperation` はバイト数を通知しませんが、`UpdateProgress` の**作業単位が
 バイトに比例**します（実測: 1 単位 = 32 KiB ＋ ファイルあたり 2 単位の固定費）。そこで単位そのもの
-ではなく比率を実バイト総量へ掛け戻しています。総量は**トップレベルが全てファイルのときだけ**
-確定させ（`total_bytes_of_files`）、1 件でもフォルダーが混ざる場合は再帰走査が必要になるため
-`0` のまま＝速度・残り時間を出しません。
+ではなく比率を実バイト総量へ掛け戻しています。
+
+### 総量の算出（#1234）
+
+分母は [`total_bytes.rs`](../../../../src/infrastructure/local_filesystem/total_bytes.rs) の
+`ScanGuard` が用意します。状態は 3 つで、通知側（`ProgressSink::bytes_for`）はこれをそのまま
+スコープへ写します。
+
+| 状態 | いつ | スコープ |
+| ---- | ---- | -------- |
+| `Ready(u64)` | 総バイト量が期限内に確定（1 以上） | `Job` |
+| `Scanning` | 走査の途中 | `Calculating` |
+| `Unavailable` | 時間予算切れ・中止・合計 0 バイト・トップレベルの `metadata` 失敗 | `Item`（バイトは 0） |
+
+- **`ScanGuard::start()` はファイルシステムに触れません。** トップレベルの `metadata` も含めて
+  全ての I/O を専用スレッドで行い、`PerformOperations()` は走査を待たずに始まります。stat 1 回でも
+  呼び出し側に置くと、選択元が SMB/UNC のときそこで数十秒止まります（#1198）。フォルダーを 1 件
+  選ぶ典型経路がまさにそれにあたります。
+- 走査は**リパースポイント（シンボリックリンク／ジャンクション）を辿りません**。辿ると走査が
+  終わらず実体を二重に数えます。そのぶんリンク先まで運ばれる転送では総量を少なめに見積もります。
+  ただし**トップレベルの項目そのものは辿ります**（ユーザーが選んだ対象の評価であり、
+  `IFileOperation` もその中身を運ぶため）。
+- 走査に許す時間は **30 秒**。超えたら諦めて `Unavailable`（速度・残り時間なし）へ落とします。
+  転送本体と同じディスク／回線を使うため、いつまでも続けると転送そのものを遅くするからです。
+  期限は次の 3 箇所で守ります。
+  - **ブロックしうる呼び出しの直後**（`read_dir` / `file_type` / `metadata`）。エントリ数で
+    間引くと「1 ディレクトリぶん全部が無確認」になります。`Instant::now()` は数十ナノ秒で、
+    ここで守っている syscall より 2 桁以上安いので毎回確認します。
+  - **確定時**。1 回の呼び出しが長引けば途中確認をどれだけ刻んでも予算を超えて走り切りうるため、
+    期限を過ぎてから出てきた総量は採用しません。
+  - **読み取り側**（`status()`）。走査スレッドが単一の I/O でブロックしていると確認点へ到達
+    できず状態は `Scanning` のまま固まるので、これが無いと表示が「計算中」のまま転送を終えます。
+- 転送が終わった時点（成功・失敗・キャンセルのいずれでも）で `ScanGuard` の `Drop` が走査へ
+  中止を伝えます。
+
+走査が終わって `Calculating` から `Job` へ切り替わった瞬間、`processed_bytes` にはそれまでに
+進んだぶんが一度に載ります。`TransferRateEstimator` は `Calculating` の間サンプルを 1 つも
+積まないため、移動平均の窓は分母が判明した瞬間から始まり、初速は跳ねません。
+
+> **`Calculating` が画面に出ることは実際にはほとんどありません。** `IFileOperation` 自身も
+> 転送前にツリーを数え上げるため、最初の進捗通知が届く時点ではこちらの走査も終わっています
+> （実測: 52 万ファイルを SMB 越しにコピーしても、最初の通知は 2.4 秒後で、その時点で総量は
+> 確定済み）。表示としては保険ですが、状態としては必要です——「まだ分からない」を `Item` の 0 と
+> 同じ値で表すと、**走査中と「そもそも総量を出せない転送」を区別できず**、UI は黙るしかなく
+> なります。
 
 ---
 
@@ -246,6 +290,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | `duration-minutes` | 約 {$minutes} 分 | about {$minutes} min |
 | `duration-minutes-seconds` | 約 {$minutes} 分 {$seconds} 秒 | about {$minutes} min {$seconds} sec |
 | `duration-seconds` | 約 {$seconds} 秒 | about {$seconds} sec |
+| `progress-calculating-size` | サイズを計算中... | Calculating size... |
 
 ---
 
@@ -260,5 +305,6 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | [src/application/transfer_rate.rs](../../../../src/application/transfer_rate.rs) | 転送速度・残り時間の推定（移動平均） |
 | [src/presentation/utils.rs](../../../../src/presentation/utils.rs) | 速度・残り時間の表示整形（`format_transfer_rate` / `duration_parts`） |
 | [src/infrastructure/local_filesystem/progress_sink.rs](../../../../src/infrastructure/local_filesystem/progress_sink.rs) | `IFileOperation` の作業単位 → 実バイト量の写し込み |
+| [src/infrastructure/local_filesystem/total_bytes.rs](../../../../src/infrastructure/local_filesystem/total_bytes.rs) | 総バイト量の算出（フォルダーを含む場合の非同期走査） |
 | [src/application/job_manager.rs](../../../../src/application/job_manager.rs) | 進捗コールバック（`FileOperationNotifier` トレイト）/ `request_cancel()` |
 | [src/presentation/windows/main_window/app_message.rs](../../../../src/presentation/windows/main_window/app_message.rs) | `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` の定義と搬送 |
