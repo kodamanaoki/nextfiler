@@ -337,18 +337,19 @@ mod tests {
         assert_eq!(sub_dir_entries.len(), 1);
 
         // read_entry
-        #[cfg(feature = "file-viewer")]
-        {
-            let content = provider
-                .read_entry(&zip_path, Path::new("hello.txt"))
-                .expect("Failed to read entry");
-            assert_eq!(content, b"Hello World");
+        //
+        // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
+        // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
+        // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
+        let content = provider
+            .read_entry(&zip_path, Path::new("hello.txt"))
+            .expect("Failed to read entry");
+        assert_eq!(content, b"Hello World");
 
-            let inner_content = provider
-                .read_entry(&zip_path, Path::new("folder/inner.txt"))
-                .expect("Failed to read inner entry");
-            assert_eq!(inner_content, b"Inner");
-        }
+        let inner_content = provider
+            .read_entry(&zip_path, Path::new("folder/inner.txt"))
+            .expect("Failed to read inner entry");
+        assert_eq!(inner_content, b"Inner");
     }
 
     /// `read_entry_bounded()` がエントリの末尾まで読んでいないことを、**読み取りの境界**で
@@ -765,13 +766,13 @@ mod tests {
         assert!(provider.exists(&zip_path, Path::new("日本語.txt")));
         assert!(!provider.exists(&zip_path, Path::new("nonexistent.txt")));
 
-        #[cfg(feature = "file-viewer")]
-        {
-            let read = provider
-                .read_entry(&zip_path, Path::new("日本語.txt"))
-                .expect("read_entry failed");
-            assert_eq!(read, content);
-        }
+        // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
+        // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
+        // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
+        let read = provider
+            .read_entry(&zip_path, Path::new("日本語.txt"))
+            .expect("read_entry failed");
+        assert_eq!(read, content);
     }
 
     #[test]
