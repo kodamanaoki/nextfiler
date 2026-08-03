@@ -488,9 +488,14 @@ mod tests {
         assert_eq!(pane.get_current_path().address_bar_path(), "D:\\");
     }
 
+    /// モックのタブバーが見せている並びと選択（[`pane_with_three_tabs`] が返す覗き窓）。
+    struct BarView {
+        tabs: Arc<Mutex<Vec<String>>>,
+        selected: Arc<Mutex<usize>>,
+    }
+
     /// タブ 3 枚（`C:\` / `D:\` / `E:\`）にモックのタブバーを繋いだペイン。
-    /// バー側の並びは `tabs`、選択は `current_sel` で読める。
-    fn pane_with_three_tabs() -> (Pane, Arc<Mutex<Vec<String>>>, Arc<Mutex<usize>>) {
+    fn pane_with_three_tabs() -> (Pane, BarView) {
         let mut pane = create_dummy_pane(); // 初期タブは C:\
         pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
         pane.add_tab(VirtualPath::from_physical(PathBuf::from("E:\\")));
@@ -504,7 +509,13 @@ mod tests {
             mock_tc.insert_tab(i, drive, None);
         }
         pane.tab_control = Some(mock_tc);
-        (pane, tabs, sel)
+        (
+            pane,
+            BarView {
+                tabs,
+                selected: sel,
+            },
+        )
     }
 
     fn tab_drives(pane: &Pane) -> Vec<String> {
@@ -520,7 +531,7 @@ mod tests {
     /// 描かれる。受け入れ条件「並べ替え後もアクティブタブ・表示内容が維持される」はここ。
     #[test]
     fn test_move_tab_active_follows_the_dragged_tab() {
-        let (mut pane, bar_tabs, bar_sel) = pane_with_three_tabs();
+        let (mut pane, bar) = pane_with_three_tabs();
         pane.switch_tab(0); // C:\ をアクティブに
 
         assert!(pane.move_tab(0, 2), "先頭タブを末尾へ");
@@ -533,14 +544,14 @@ mod tests {
             "アクティブタブの中身は変わらない"
         );
         // バーの並びと選択もモデルと一致する。
-        assert_eq!(*bar_tabs.lock().unwrap(), vec!["D", "E", "C"]);
-        assert_eq!(*bar_sel.lock().unwrap(), 2);
+        assert_eq!(*bar.tabs.lock().unwrap(), vec!["D", "E", "C"]);
+        assert_eq!(*bar.selected.lock().unwrap(), 2);
     }
 
     /// 掴んだタブに追い越された側がアクティブなら、アクティブ index はずれて追随する（#901）。
     #[test]
     fn test_move_tab_active_bystander_shifts() {
-        let (mut pane, bar_tabs, bar_sel) = pane_with_three_tabs();
+        let (mut pane, bar) = pane_with_three_tabs();
         pane.switch_tab(1); // D:\ をアクティブに
 
         // 末尾 E:\ を先頭へ → [E, C, D]。D は 1 → 2 へずれる。
@@ -549,14 +560,14 @@ mod tests {
         assert_eq!(tab_drives(&pane), vec!["E:\\", "C:\\", "D:\\"]);
         assert_eq!(pane.active_tab_index, 2);
         assert_eq!(pane.get_current_path().address_bar_path(), "D:\\");
-        assert_eq!(*bar_tabs.lock().unwrap(), vec!["E", "C", "D"]);
-        assert_eq!(*bar_sel.lock().unwrap(), 2);
+        assert_eq!(*bar.tabs.lock().unwrap(), vec!["E", "C", "D"]);
+        assert_eq!(*bar.selected.lock().unwrap(), 2);
     }
 
     /// 動かない指定は何もせず `false`（バーへも伝えない）。
     #[test]
     fn test_move_tab_rejects_no_op_and_out_of_range() {
-        let (mut pane, bar_tabs, _) = pane_with_three_tabs();
+        let (mut pane, bar) = pane_with_three_tabs();
         let before = tab_drives(&pane);
 
         assert!(!pane.move_tab(1, 1), "同じ位置");
@@ -564,7 +575,7 @@ mod tests {
         assert!(!pane.move_tab(0, 3), "存在しない移動先");
 
         assert_eq!(tab_drives(&pane), before);
-        assert_eq!(*bar_tabs.lock().unwrap(), vec!["C", "D", "E"]);
+        assert_eq!(*bar.tabs.lock().unwrap(), vec!["C", "D", "E"]);
         assert_eq!(pane.active_tab_index, 0);
     }
 

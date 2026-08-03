@@ -258,6 +258,17 @@ impl TabControl {
         }
     }
 
+    /// 押下中／ドラッグ中の index を捨てる（#901）。**並ぶ枚数や順番が変わる操作の前後で必ず呼ぶ。**
+    ///
+    /// これらは表示順の index なので、タブが増減・移動すると別のタブを指してしまう。
+    /// マウスで掴んでいる最中でもキーボードやジョブ完了で並びは変わる（ドラッグ中の
+    /// `Ctrl+Insert` など）ため、押したまま並びが変わったら掴み直させる。
+    fn forget_press(&mut self) {
+        self.state.drag = None;
+        self.state.pressed_tab_index = None;
+        self.state.press_origin = None;
+    }
+
     fn update_layout(&mut self) {
         self.recompute_layout();
         self.invalidate();
@@ -293,6 +304,7 @@ impl TabControlOperation for TabControl {
         {
             self.state.selected_index = Some(sel + 1);
         }
+        self.forget_press();
         self.update_layout();
     }
 
@@ -317,6 +329,7 @@ impl TabControlOperation for TabControl {
             Some(sel) if sel > index => Some(sel - 1),
             other => other,
         };
+        self.forget_press();
         self.update_layout();
     }
 
@@ -331,10 +344,8 @@ impl TabControlOperation for TabControl {
             .state
             .selected_index
             .map(|sel| drag::follow_index(sel, from, to));
-        // 並べ替えでタブの位置が変わるので、ドラッグ状態とホバーは引き直させる。
-        self.state.drag = None;
-        self.state.pressed_tab_index = None;
-        self.state.press_origin = None;
+        // 並べ替えでタブの位置が変わるので、押下もホバーも引き直させる。
+        self.forget_press();
         self.state.hovered_tab_index = None;
         self.state.hovered_close_index = None;
         self.update_layout();
@@ -664,11 +675,7 @@ mod tests {
     }
 
     fn captions(tc: &TabControl) -> Vec<&str> {
-        tc.state
-            .items
-            .iter()
-            .map(|i| i.caption.as_str())
-            .collect()
+        tc.state.items.iter().map(|i| i.caption.as_str()).collect()
     }
 
     /// 並べ替えは items だけでなく配置も作り直す（#901）。
@@ -725,6 +732,33 @@ mod tests {
 
         assert_eq!(captions(&tc), vec!["A", "B", "C"]);
         assert_eq!(tc.state.selected_index, Some(1));
+    }
+
+    /// タブが増減したら掴んでいた index も捨てる（#901）。
+    ///
+    /// 掴んだままでもキーボードやジョブ完了で並びは変わる（ドラッグ中の `Ctrl+Insert` など）。
+    /// index を持ち越すと、離した時点で**別のタブ**を動かしてしまう。
+    #[test]
+    fn test_insert_and_delete_forget_an_in_flight_press() {
+        for change in ["insert", "delete"] {
+            let mut tc = tab_control_with_abc();
+            tc.state.pressed_tab_index = Some(2);
+            tc.state.press_origin = Some(POINT { x: 5, y: 5 });
+            tc.state.drag = Some(state::TabDrag {
+                index: 2,
+                origin_x: 5,
+                dx: 60,
+            });
+
+            match change {
+                "insert" => tc.insert_tab(0, "D", None),
+                _ => tc.delete_tab(0),
+            }
+
+            assert!(tc.state.drag.is_none(), "{change} でドラッグが残った");
+            assert_eq!(tc.state.pressed_tab_index, None, "{change}");
+            assert!(tc.state.press_origin.is_none(), "{change}");
+        }
     }
 
     /// 並べ替えでタブの位置が変わるため、ホバーとドラッグは引き継がない（#901）。

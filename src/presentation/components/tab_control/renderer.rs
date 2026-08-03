@@ -73,7 +73,8 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
         }
 
         if let Some((dragged, dx, _)) = dragging
-            && let (Some(layout), Some(item)) = (state.layouts.get(dragged), state.items.get(dragged))
+            && let (Some(layout), Some(item)) =
+                (state.layouts.get(dragged), state.items.get(dragged))
         {
             // 掴んでいる間は hover 扱いで描き、地から浮いて見えるようにする（選択中タブは
             // `draw_tab` が選択色を優先するのでそのまま）。×ボタンの hover は出さない。

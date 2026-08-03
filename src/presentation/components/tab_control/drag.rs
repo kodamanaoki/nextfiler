@@ -168,8 +168,16 @@ mod tests {
     #[test]
     fn a_tab_swaps_once_it_is_closer_to_the_next_slot() {
         let layouts = strip(4, 100);
-        assert_eq!(drop_index(&layouts, 0, 49), 0, "まだ元のスロットのほうが近い");
-        assert_eq!(drop_index(&layouts, 0, 51), 1, "隣のスロットのほうが近くなった");
+        assert_eq!(
+            drop_index(&layouts, 0, 49),
+            0,
+            "まだ元のスロットのほうが近い"
+        );
+        assert_eq!(
+            drop_index(&layouts, 0, 51),
+            1,
+            "隣のスロットのほうが近くなった"
+        );
 
         // 左向きも対称。
         assert_eq!(drop_index(&layouts, 3, -49), 3);

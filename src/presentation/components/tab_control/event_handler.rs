@@ -70,8 +70,16 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
     let Some(pressed) = state.pressed_tab_index else {
         return false;
     };
-    // ボタンが離れている（キャプチャ外の移動など）なら、押下は無かったことにする。
+    // ボタンが離れているのに移動が来た ＝ ドロップの通知を取りこぼしている。掴んだ状態を
+    // 持ち越すと、浮いたままのタブが残り、次の押下でそこから続きを掴んだように見える。
     if wparam.0 as u32 & MK_LBUTTON.0 == 0 {
+        if state.drag.take().is_some() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+            }
+        }
+        state.pressed_tab_index = None;
+        state.press_origin = None;
         return false;
     }
 
