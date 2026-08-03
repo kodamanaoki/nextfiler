@@ -190,6 +190,54 @@ fn cancellation_midway_stops_reading_further_files() {
     );
 }
 
+/// **1 ファイルの読み出し途中で止めたときも、失敗エントリにしない。**
+///
+/// ループ先頭のチェックで抜ける他のキャンセルと違い、こちらは `hash_stream` の中から
+/// `OperationCancelled` が返る経路。畳んでしまうと「計算できませんでした: 操作が
+/// キャンセルされました」という行が結果に残り、**最後の 1 件だった場合はジョブが `Ok` で
+/// 終わるので結果ダイアログまで開く**（自分で止めたことが読み取り失敗に見える）。
+#[test]
+fn cancellation_inside_a_single_file_is_not_recorded_as_a_read_failure() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    // チャンク（64 KiB）を何度かまたぐ大きさにして、読み出しの途中で止められるようにする。
+    let size = 200_000u64;
+    fs.set_read_data(PathBuf::from(r"C:\work\big.bin"), vec![b'x'; size as usize]);
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    // 対象は 1 件だけ。次の項目のループ先頭チェックに助けられない構成にする。
+    let job = hash_job(&fs, vec![target("big.bin", size)], &collected);
+
+    let token = AtomicBool::new(false);
+    let result = {
+        // まだ 1 件も終わっていない（processed_items == 0）のにバイトが進んでいる＝読み出しの
+        // 最中。そこで初めて立てる。
+        let record = |info: ProgressInfo| {
+            if info.processed_items == 0 && info.processed_bytes > 0 {
+                token.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: JobId::from_raw(0),
+            progress,
+            cancellation_token: &token,
+            ui: &ui,
+            transfer_undo: std::cell::RefCell::new(None),
+        };
+        job.execute(&ctx)
+    };
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "読み出し途中のキャンセルはジョブ全体の中断として返るべき: {result:?}"
+    );
+    assert!(
+        collected.lock().unwrap().is_empty(),
+        "キャンセルを読み取り失敗のエントリとして残してはならない: {:?}",
+        collected.lock().unwrap()
+    );
+}
+
 /// 進捗はジョブ全体のバイト量（`ByteProgressScope::Job`）で報告する。全件のサイズを先に
 /// 知れるので、転送速度と残り時間（#904）がそのまま出せる。
 #[test]
