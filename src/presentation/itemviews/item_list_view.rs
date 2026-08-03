@@ -884,24 +884,30 @@ fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles
     columns::cell_text(column, roles)
 }
 
-/// 1 セルに実際に描くテキスト（#1105）。値を非同期解決で埋める列（[`columns::resolved_role`] が
-/// `Some`）は解決済みサイドテーブルから、それ以外は従来どおり行データ [`ItemRoles`] から引く。
+/// 1 セルに実際に描くテキスト（#1105 / #39）。**サイドテーブルに値があればそれが勝ち**、
+/// 無ければ列の種別で分かれる——値を非同期解決で埋める列（[`columns::resolved_role`] が `Some`）は
+/// 空セル、それ以外は行データ [`ItemRoles`] から引く。
 ///
-/// 解決前・非対象項目（非クラウド・仮想パス・`..`）はエントリが無く空セルになる。`stable_id` が
-/// 引けないビュー（ツリー等）も空。アイコンの [`effective_icon`] と対をなす。
+/// サイドテーブルを「状態」列専用にしていない（#39）のは、**行データから同期的に導ける値を
+/// 後から上書きしたい列**があるため。フォルダーサイズ計算はサイズ列の ` <dir>` を求めた値へ
+/// 差し替える。上書きは意図して書いたときにだけ載り、`set_model`（再列挙）と差分適用で消える
+/// ので、行データと食い違ったまま残ることはない。
+///
+/// 解決前・非対象項目（非クラウド・仮想パス・`..`）はエントリが無い。`stable_id` が
+/// 引けないビュー（ツリー等）も同じ。アイコンの [`effective_icon`] と対をなす。
 fn effective_cell_text<'a>(
     overrides: &'a HashMap<(usize, ColumnId), String>,
     stable_id: Option<usize>,
     column: ColumnId,
     roles: &'a crate::application::item_model::ItemRoles,
 ) -> &'a str {
-    if columns::resolved_role(column).is_none() {
-        return cell_text(column, roles);
+    if let Some(text) = stable_id.and_then(|k| overrides.get(&(k, column))) {
+        return text.as_str();
     }
-    stable_id
-        .and_then(|k| overrides.get(&(k, column)))
-        .map(String::as_str)
-        .unwrap_or("")
+    if columns::resolved_role(column).is_some() {
+        return "";
+    }
+    cell_text(column, roles)
 }
 
 /// 行 `index` に実際に描くアイコンの iIcon。解決済み override があればそれを、
@@ -2769,14 +2775,13 @@ mod tests {
         );
     }
 
-    /// 非同期解決の列は行データではなくサイドテーブルから引き、従来列は行データから引く（#1105）。
-    /// ここで列種別を見分けそこねると、「状態」列に空の `value` が出るか、逆に他の列が
-    /// サイドテーブル依存になって空になる。
+    /// サイドテーブルに載せた値は列種別に関わらず勝つ（#1105 / #39）。「状態」列は解決値、
+    /// サイズ列はフォルダーサイズ計算が求めた値で、どちらも行データからは出せない。
     #[test]
-    fn effective_cell_text_reads_side_table_only_for_resolved_columns() {
+    fn effective_cell_text_prefers_the_side_table_for_any_column() {
         let roles = crate::application::item_model::ItemRoles {
-            name: "a.txt".into(),
-            size_text: "1,234".into(),
+            name: "sub".into(),
+            size_text: " <dir>".into(),
             ..Default::default()
         };
         let overrides = HashMap::from([
@@ -2784,7 +2789,8 @@ mod tests {
                 (7usize, columns::STATUS),
                 "オンライン時に使用可能".to_string(),
             ),
-            // 従来列に紛れ込んだ値は無視される（レジストリが単一の真実源）。
+            // フォルダーサイズ計算（#39）が求めた値。行データは ` <dir>` のままなので、
+            // ここが行データ優先だと計算結果は一生表示されない。
             ((7usize, columns::SIZE), "999".to_string()),
         ]);
         assert_eq!(
@@ -2793,6 +2799,27 @@ mod tests {
         );
         assert_eq!(
             effective_cell_text(&overrides, Some(7), columns::SIZE, &roles),
+            "999"
+        );
+    }
+
+    /// 上書きが無い従来列は行データから引く（#39 で上書きを許した後も既定は変わらない）。
+    /// 別の行（安定 ID 違い）の上書きに引きずられないことも押さえる。
+    #[test]
+    fn effective_cell_text_falls_back_to_row_data_without_an_override() {
+        let roles = crate::application::item_model::ItemRoles {
+            name: "a.txt".into(),
+            size_text: "1,234".into(),
+            ..Default::default()
+        };
+        let overrides = HashMap::from([((7usize, columns::SIZE), "999".to_string())]);
+        assert_eq!(
+            effective_cell_text(&overrides, Some(8), columns::SIZE, &roles),
+            "1,234",
+            "別の行の上書きを引いてはならない"
+        );
+        assert_eq!(
+            effective_cell_text(&HashMap::new(), Some(7), columns::SIZE, &roles),
             "1,234"
         );
     }

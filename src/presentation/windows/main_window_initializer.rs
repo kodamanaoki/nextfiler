@@ -485,6 +485,7 @@ impl MainWindowInitializer {
             state.services.preview_ready_notifier.clone(),
             state.services.shortcut_resolved_notifier.clone(),
             state.services.duplicate_name_resolved_notifier.clone(),
+            state.services.folder_size_notifier.clone(),
         );
 
         if let Ok(ab) = address_bar {

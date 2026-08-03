@@ -71,6 +71,12 @@ dispatch_commands! {
         FileVerifyController::start(state, active_idx);
     }
 
+    // フォルダーサイズ計算（#39）。走査ジョブを投げ、途中経過と結果を専用通知で受け取る。
+    menu::IDM_TOOLS_FOLDER_SIZE => {
+        use crate::presentation::windows::window_state::FolderSizeController;
+        FolderSizeController::start(state, active_idx);
+    }
+
     // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。
     menu::IDM_COPY_PATH => {
         use crate::presentation::itemviews::clipboard::path_text::PathTextKind;

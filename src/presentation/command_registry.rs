@@ -479,6 +479,19 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_target,
     },
+    // フォルダーサイズ計算（#39）。選択項目が対象なので `needs_target`。FS の別では絞らない
+    // （`list_directory` はどの FS も実装している）。
+    Command {
+        id: menu::IDM_TOOLS_FOLDER_SIZE,
+        name_key: "cmd-folder-size",
+        menu_key: Some("menu-folder-size"),
+        // コマンドバーには載せない（「ツール」系の扱いを #643 / #940 / #941 / #877 と揃える）。
+        glyph: None,
+        accel_key: None,
+        aliases: &["size", "foldersize", "du", "calcsize"],
+        in_palette: true,
+        enabled: needs_target,
+    },
     // ターミナルをここで開く（#877）。カレントフォルダーが対象なので選択の有無に依らないが、
     // 作業ディレクトリに渡せる実体を持つローカル（UNC 共有を含む）でのみ有効。
     Command {

@@ -75,6 +75,7 @@ menu-view-quick-look = Quick Look(&Q)
 menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
 menu-find-empty-folders = Find &Empty Folders
+menu-folder-size = Calculate Folder Si&ze
 menu-file-verify = &Verify Files...
 menu-open-terminal = Open &Terminal Here
 menu-settings = Settings(&S)
@@ -89,6 +90,12 @@ status-items = {$count} items
 status-items-filtered = {$visible} / {$total} items
 status-selection = {$count} selected ({$size})
 status-selection-simple = {$count} selected
+# Folder size calculation (#39). This is "the result of the last calculation", not "the size of
+# the current selection", so it survives selection changes. -partial marks a total that excludes
+# branches we could not read or links we did not follow.
+status-folder-size = Folder size {$size}
+status-folder-size-partial = Folder size {$size} (partly unreadable)
+status-folder-size-computing = Folder size calculating... {$size}
 # Shared by the status bar and the drive bar (dropdown items / tooltip) (#680, #881).
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
@@ -196,6 +203,7 @@ cmd-mark-invert = Invert marks
 cmd-compare-mark = Mark by folder comparison
 cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders
+cmd-folder-size = Calculate folder size (sum of contents)
 cmd-file-verify = Verify files (compute and compare hashes)
 cmd-open-terminal = Open terminal here
 cmd-pane-sync-to-other = Sync Other Pane to This One
@@ -836,6 +844,9 @@ sync-preview-summary = {$copies} to copy / {$deletes} to delete
 sync-preview-skipped-links = {" "}({$count} link(s) skipped)
 sync-preview-unreadable = {" "}/ {$count} folder(s) could not be read and were not scanned
 sync-preview-execute = &Run
+
+# Folder size calculation (#39)
+toast-folder-size-no-target = No items selected to measure
 
 # File verification (#643)
 progress-operation-hash-files = Computing hashes...

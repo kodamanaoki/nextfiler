@@ -11,8 +11,9 @@
 //! 揃うため、送信失敗時の自己回収が monomorphic な 1 本で済み、キャスト型消去の危険が消える。
 
 use crate::application::job_manager::{
-    DuplicateNameResolvedPayload, JobId, ListDirCompletion, ListDirPartial, PreviewReadyPayload,
-    RoleResolvedPayload, ShortcutResolvedPayload, SortDoneCompletion, TreeExpansionCompletion,
+    DuplicateNameResolvedPayload, FolderSizeUpdate, JobId, ListDirCompletion, ListDirPartial,
+    PreviewReadyPayload, RoleResolvedPayload, ShortcutResolvedPayload, SortDoneCompletion,
+    TreeExpansionCompletion,
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
@@ -53,6 +54,10 @@ pub enum AppMessage {
     /// 複製の一意名解決完了（#1087）。受け取ってから複製の入力ダイアログを開く。解決中に
     /// 移動していれば結果は捨てる（今いる場所と無関係なダイアログを開かない）。
     DuplicateNameResolved(DuplicateNameResolvedPayload),
+    /// フォルダーサイズ計算（#39）の途中経過・完了・中断。走査は数十秒かかりうるので、
+    /// 完了だけでなく途中経過も同じバリアントで届く（`phase` で区別する）。in-flight の
+    /// `JobId` と一致しないものは古い要求の残りなので捨てる。
+    FolderSizeUpdate(FolderSizeUpdate),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 

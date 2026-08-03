@@ -27,20 +27,41 @@ const STATUS_SEGMENT_SEP: &str = "    ";
 /// セグメントの取捨選択ロジックはこの型の上でテストする（合成後の文字列では検証できない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusSegment {
-    Items { visible: usize },
-    ItemsFiltered { visible: usize, total: usize },
-    Selection { count: usize, size: u64 },
-    SelectionSimple { count: usize },
-    Disk { free: u64, total: u64 },
+    Items {
+        visible: usize,
+    },
+    ItemsFiltered {
+        visible: usize,
+        total: usize,
+    },
+    Selection {
+        count: usize,
+        size: u64,
+    },
+    SelectionSimple {
+        count: usize,
+    },
+    /// フォルダーサイズ計算（#39）の途中経過・結果。`computing` が真なら走査中。
+    /// `partial` は読めなかった枝や辿らなかったリンクがあったことの但し書き。
+    FolderSize {
+        size: u64,
+        computing: bool,
+        partial: bool,
+    },
+    Disk {
+        free: u64,
+        total: u64,
+    },
 }
 
 /// Part 0 に出すセグメント列を決める（#680・純粋）。件数は常に先頭、選択は 1 件以上で追加、
-/// ディスクは取得できたときのみ追加する。
+/// フォルダーサイズは計算したときのみ、ディスクは取得できたときのみ追加する。
 fn build_status_segments(
     visible: usize,
     filtered: bool,
     total: usize,
     sel: SelectionSummary,
+    folder_size: Option<(u64, bool, bool)>,
     disk: Option<(u64, u64)>,
 ) -> Vec<StatusSegment> {
     let mut segments = vec![if filtered {
@@ -56,6 +77,15 @@ fn build_status_segments(
             }
         } else {
             StatusSegment::SelectionSimple { count: sel.count }
+        });
+    }
+    // フォルダーサイズ（#39）は選択セグメントの隣に置く。選択の「合計サイズ」がファイルぶん
+    // しか数えていないのに対し、こちらは配下まで数えた値なので、並べて見えるほうが違いが分かる。
+    if let Some((size, computing, partial)) = folder_size {
+        segments.push(StatusSegment::FolderSize {
+            size,
+            computing,
+            partial,
         });
     }
     if let Some((free, total)) = disk {
@@ -76,6 +106,21 @@ fn render_segment(segment: &StatusSegment) -> String {
         }
         StatusSegment::SelectionSimple { count } => {
             crate::fl!("status-selection-simple", count = count)
+        }
+        // 走査中は「計算中」を出しつつ、その時点までの合計も見せる（大きいフォルダーで
+        // 進んでいることが分かる唯一の手掛かり）。不完全な結果は必ずその旨を添える——
+        // 但し書き無しで小さい数字を出すと、読めなかった枝ごと数えた値に見える。
+        StatusSegment::FolderSize {
+            size,
+            computing,
+            partial,
+        } => {
+            let size = format_size(size);
+            match (computing, partial) {
+                (true, _) => crate::fl!("status-folder-size-computing", size = size),
+                (false, true) => crate::fl!("status-folder-size-partial", size = size),
+                (false, false) => crate::fl!("status-folder-size", size = size),
+            }
         }
         // 文言はドライブバー（#881）と共有する単一ソースから作る。
         StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
@@ -365,8 +410,23 @@ impl StatusUiController {
             sel = lv.selection_summary();
         }
 
-        let segments =
-            build_status_segments(visible, filtered, total, sel, state.ui.disk_space.value);
+        // フォルダーサイズ（#39）は計算したときだけ出て、移動か次の計算まで残る。「選択の合計」
+        // ではなく「直前に計算した結果」なので、選択が動いても消さない（消すと、値を読む前に
+        // カーソルを動かしただけで消える）。
+        let folder_size = state
+            .ui
+            .folder_size
+            .as_ref()
+            .map(|f| (f.totals.bytes, f.running, f.totals.is_partial()));
+
+        let segments = build_status_segments(
+            visible,
+            filtered,
+            total,
+            sel,
+            folder_size,
+            state.ui.disk_space.value,
+        );
         sb.set_text(&compose_status_text(&segments));
     }
 
@@ -846,14 +906,14 @@ mod tests {
     /// 非選択・非フィルタ・非ディスクなら件数セグメントのみ。
     #[test]
     fn build_segments_items_only_when_nothing_else() {
-        let segs = build_status_segments(5, false, 5, SelectionSummary::default(), None);
+        let segs = build_status_segments(5, false, 5, SelectionSummary::default(), None, None);
         assert_eq!(segs, vec![StatusSegment::Items { visible: 5 }]);
     }
 
     /// フィルタ中は件数セグメントが「N / M」になる。
     #[test]
     fn build_segments_uses_filtered_count() {
-        let segs = build_status_segments(2, true, 5, SelectionSummary::default(), None);
+        let segs = build_status_segments(2, true, 5, SelectionSummary::default(), None, None);
         assert_eq!(
             segs[0],
             StatusSegment::ItemsFiltered {
@@ -871,7 +931,7 @@ mod tests {
             size: 2048,
             has_file: true,
         };
-        let segs = build_status_segments(5, false, 5, sel, None);
+        let segs = build_status_segments(5, false, 5, sel, None, None);
         assert_eq!(
             segs[1],
             StatusSegment::Selection {
@@ -889,15 +949,21 @@ mod tests {
             size: 0,
             has_file: false,
         };
-        let segs = build_status_segments(5, false, 5, sel, None);
+        let segs = build_status_segments(5, false, 5, sel, None, None);
         assert_eq!(segs[1], StatusSegment::SelectionSimple { count: 3 });
     }
 
     /// ディスク容量は取得できたときだけ末尾に付き、None なら出ない（非対応FSで非表示）。
     #[test]
     fn build_segments_disk_only_when_available() {
-        let with =
-            build_status_segments(5, false, 5, SelectionSummary::default(), Some((100, 200)));
+        let with = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            Some((100, 200)),
+        );
         assert_eq!(
             with.last(),
             Some(&StatusSegment::Disk {
@@ -906,7 +972,7 @@ mod tests {
             })
         );
 
-        let without = build_status_segments(5, false, 5, SelectionSummary::default(), None);
+        let without = build_status_segments(5, false, 5, SelectionSummary::default(), None, None);
         assert!(
             !without
                 .iter()

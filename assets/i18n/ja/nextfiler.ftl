@@ -75,6 +75,7 @@ menu-view-quick-look = クイックルック(&Q)
 menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
 menu-find-empty-folders = 空フォルダーを検索(&E)
+menu-folder-size = フォルダーサイズを計算(&Z)
 menu-file-verify = ファイルの検証(&V)...
 menu-open-terminal = ターミナルをここで開く(&T)
 menu-settings = 設定(&S)
@@ -89,6 +90,11 @@ status-items = {$count} 項目
 status-items-filtered = {$visible} / {$total} 項目
 status-selection = {$count} 個選択 ({$size})
 status-selection-simple = {$count} 個選択
+# フォルダーサイズ計算（#39）。「選択の合計」ではなく「直前に計算した結果」なので、選択が
+# 動いても消えない。-partial は読めなかった枝や辿らなかったリンクがあったときの但し書き。
+status-folder-size = フォルダーサイズ {$size}
+status-folder-size-partial = フォルダーサイズ {$size}（一部読み取れず）
+status-folder-size-computing = フォルダーサイズ 計算中... {$size}
 # ステータスバーとドライブバー（ドロップダウン項目 / ツールチップ）で共有（#680, #881）。
 status-disk = 空き {$free} / 全体 {$total}
 # ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。
@@ -196,6 +202,7 @@ cmd-mark-invert = マークを反転
 cmd-compare-mark = フォルダ比較でマーク
 cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索
+cmd-folder-size = フォルダーサイズを計算（配下を合計）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合）
 cmd-open-terminal = ターミナルをここで開く
 cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
@@ -831,6 +838,9 @@ sync-preview-summary = コピー {$copies} 件 / 削除 {$deletes} 件
 sync-preview-skipped-links = {" "}（リンク {$count} 件は対象外）
 sync-preview-unreadable = {" "}／ {$count} 個のフォルダーを読めず未走査
 sync-preview-execute = 実行(&R)
+
+# フォルダーサイズ計算（#39）
+toast-folder-size-no-target = サイズを計算する項目が選択されていません
 
 # ファイル検証（#643）
 progress-operation-hash-files = ハッシュを計算しています...

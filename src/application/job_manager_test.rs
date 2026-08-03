@@ -6,6 +6,8 @@ mod conflict_resolution_tests;
 mod duplicate_name_resolve_tests;
 #[path = "job_manager_test/file_hash_tests.rs"]
 mod file_hash_tests;
+#[path = "job_manager_test/folder_size_tests.rs"]
+mod folder_size_tests;
 #[path = "job_manager_test/folder_sync_tests.rs"]
 mod folder_sync_tests;
 #[path = "job_manager_test/google_drive_copy_tests.rs"]

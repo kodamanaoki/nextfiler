@@ -146,6 +146,7 @@ impl MainWindow {
                 notifier.clone(),
                 notifier.clone(),
                 notifier.clone(),
+                notifier.clone(),
                 auth_services,
                 onedrive_business_fs,
                 onedrive_personal_fs,

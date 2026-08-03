@@ -319,6 +319,12 @@ define_menu_ids! {
     /// `open_read` を持つ FS すべて（ローカル / アーカイブ内 / クラウド / 接続型）が対象。
     /// 既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FILE_VERIFY;
+
+    /// フォルダーサイズ計算（#39）。選択項目の合計サイズを配下まで数えて求める。フォルダーは
+    /// 再帰的に走査し、ファイルは一覧のサイズをそのまま足す（「選択したものは合わせて何バイトか」）。
+    /// 結果はステータスバーの合計と、行ごとのサイズ列に出る。`list_directory` を持つ FS すべてが
+    /// 対象。既定キーは持たない（メニューとコマンドパレットから起動）。
+    IDM_TOOLS_FOLDER_SIZE;
 }
 
 /// 「新規作成」テンプレート（#884）に貸し出すコマンド id 帯の先頭。
@@ -450,6 +456,7 @@ const MENUBAR: &[MenuSection] = &[
         title_key: "menu-tools",
         items: &[
             MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS),
+            MenuNode::Item(IDM_TOOLS_FOLDER_SIZE),
             MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
         ],

@@ -9,7 +9,8 @@ use crate::presentation::windows::window_state::{
 };
 use crate::presentation::windows::window_state::{
     OmnibarController, WindowState, file_operation_controller::FileOperationController,
-    preview_controller::PreviewController, tree_controller::TreeController,
+    folder_size_controller::FolderSizeController, preview_controller::PreviewController,
+    tree_controller::TreeController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
@@ -298,6 +299,11 @@ pub unsafe fn handle(
                         hwnd,
                         payload,
                     );
+                }
+            }
+            AppMessage::FolderSizeUpdate(payload) => {
+                if !state_ptr.is_null() {
+                    FolderSizeController::handle_update(unsafe { &mut *state_ptr }, payload);
                 }
             }
             AppMessage::TreeExpandComplete(completion) => {

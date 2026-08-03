@@ -1,5 +1,6 @@
 use super::file_op;
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, hash_stream};
+use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
 use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
@@ -2013,6 +2014,121 @@ impl FileJob for FileHashJob {
                 .push(entry);
             report(done_bytes, &target.name);
         }
+        Ok(())
+    }
+}
+
+/// 選択項目の合計サイズを求めるジョブ（#39）。
+///
+/// 列挙しかしないので `Concurrent` レーン（`SyncScanJob` / `FileHashJob` と同じ理由——
+/// ファイル操作をブロックすべきでない）。結果は専用通知 [`FolderSizeNotifier`] で UI へ返し、
+/// **進捗ダイアログは出さない**（`FOLDER_SIZE` は `Dedicated`）。数フォルダーぶん測るたびに
+/// ダイアログが開いては閉じるのでは、オンデマンドで気軽に押せる操作にならない。中断は
+/// ダイアログのキャンセルボタンではなく、移動・再要求で UI 側が `request_cancel` する。
+///
+/// **1 件の失敗でバッチを捨てない。** 読めないフォルダーが混ざっても他の対象の結果は返し、
+/// 失敗は [`FolderSizeEntry::outcome`] に文言として残す（#643 の `FileHashJob` と同じ判断）。
+///
+/// [`FolderSizeNotifier`]: super::FolderSizeNotifier
+pub struct FolderSizeJob {
+    pub targets: Vec<FolderSizeTarget>,
+    /// 対象の出所 FS。`list_directory` さえ実装していればどの FS でもよい。
+    pub fs: Arc<dyn FileSystem>,
+    /// 対象ごとの結果。UI スレッドが完了通知（[`FolderSizePhase::Finished`]）で読み出す。
+    pub collected: Arc<Mutex<Vec<FolderSizeEntry>>>,
+    pub notifier: Arc<dyn super::FolderSizeNotifier>,
+}
+
+/// 走査中の通知を間引く間隔。
+///
+/// 進捗はフォルダーを 1 つ読み終えるたびに上がってくるので、小さいフォルダーが大量にある
+/// 木では毎秒数千回になる。そのまま `PostMessage` するとメッセージキューを埋めて UI が
+/// もたつく（汎用の進捗経路が 100ms で間引いているのと同じ理由）。
+const FOLDER_SIZE_NOTIFY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl FolderSizeJob {
+    fn notify(&self, ctx: &JobContext, totals: FolderSizeTotals, phase: super::FolderSizePhase) {
+        self.notifier.notify_folder_size(super::FolderSizeUpdate {
+            job_id: ctx.job_id,
+            totals,
+            phase,
+        });
+    }
+
+    fn push(&self, entry: FolderSizeEntry) {
+        self.collected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(entry);
+    }
+}
+
+impl FileJob for FolderSizeJob {
+    fn op_type(&self) -> usize {
+        file_op::FOLDER_SIZE
+    }
+
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 確定した分の累計。走査中の 1 件は含まず、通知のときだけその時点の途中経過を足す
+        // （途中経過を確定側へ書き戻すと、失敗した対象の分が最終結果に混ざる）。
+        let mut done = FolderSizeTotals::default();
+        let last_sent = std::cell::Cell::new(std::time::Instant::now());
+
+        for target in &self.targets {
+            if ctx.cancellation_token.load(Ordering::Relaxed) {
+                self.notify(ctx, done, super::FolderSizePhase::Cancelled);
+                return Err(AppError::OperationCancelled);
+            }
+
+            let report = |partial: FolderSizeTotals| {
+                let now = std::time::Instant::now();
+                if now.duration_since(last_sent.get()) < FOLDER_SIZE_NOTIFY_INTERVAL {
+                    return;
+                }
+                last_sent.set(now);
+                let mut running = done;
+                running.add(partial);
+                self.notify(ctx, running, super::FolderSizePhase::Running);
+            };
+
+            match crate::application::folder_size::measure_target(
+                self.fs.as_ref(),
+                target,
+                Some(ctx.cancellation_token),
+                &report,
+            ) {
+                // キャンセルはこの 1 件の失敗ではなくジョブ全体の中断。エントリに畳むと
+                // 「読めなかったフォルダー」として残り、ユーザーが自分で止めたことが失敗に見える。
+                Err(AppError::OperationCancelled) => {
+                    self.notify(ctx, done, super::FolderSizePhase::Cancelled);
+                    return Err(AppError::OperationCancelled);
+                }
+                Ok(totals) => {
+                    done.add(totals);
+                    self.push(FolderSizeEntry {
+                        target: target.clone(),
+                        outcome: Ok(totals),
+                    });
+                }
+                Err(e) => {
+                    log::warn!("フォルダーサイズの計算に失敗: {}: {e}", target.name);
+                    // 丸ごと読めなかった対象も「読めなかった枝」として数える。数えないと、
+                    // 1 つも読めていないのに `0 B` が但し書き無しで出る。
+                    done.unreadable += 1;
+                    self.push(FolderSizeEntry {
+                        target: target.clone(),
+                        outcome: Err(e.to_string()),
+                    });
+                }
+            }
+        }
+
+        // 結果を積み終えてから完了を告げる。先に告げると UI が空の `collected` を読む。
+        self.notify(ctx, done, super::FolderSizePhase::Finished);
         Ok(())
     }
 }
