@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 再帰走査に許す時間。これを超えたら諦めて [`ScanStatus::Unavailable`] にする。
@@ -52,15 +52,24 @@ pub struct TotalBytesScan {
     total: AtomicU64,
     state: AtomicU8,
     abort: AtomicBool,
+    /// 走査を諦める時刻。走査スレッドと**読み取り側の両方**が見る（[`status`](Self::status)）。
+    deadline: Instant,
 }
 
 impl TotalBytesScan {
     /// 現在の算出状況を読む。走査スレッドから見えるのは `state` の Release ストア経由
     /// なので、`Ready` を観測した時点で `total` の値も確定して見える。
+    ///
+    /// **期限は読み取り側でも見る。** 走査スレッドが単一の I/O 呼び出しでブロックしていると
+    /// 予算の確認点そのものへ到達しない（#1198: `read_dir` / `metadata` がネットワーク越しに
+    /// 数十秒返らないことがある）。スレッド側の確認だけに頼ると、表示が「計算中」のまま
+    /// 転送が終わるまで固まる。なお、期限後に走査が終わった場合は `Ready` を尊重する
+    /// （遅れてでも分かったなら残り時間を出せるほうがよい）。
     pub fn status(&self) -> ScanStatus {
         match self.state.load(Ordering::Acquire) {
             STATE_READY => ScanStatus::Ready(self.total.load(Ordering::Relaxed)),
             STATE_UNAVAILABLE => ScanStatus::Unavailable,
+            _ if Instant::now() >= self.deadline => ScanStatus::Unavailable,
             _ => ScanStatus::Scanning,
         }
     }
@@ -70,11 +79,12 @@ impl TotalBytesScan {
         self.abort.store(true, Ordering::Relaxed);
     }
 
-    fn scanning() -> Self {
+    fn scanning(deadline: Instant) -> Self {
         Self {
             total: AtomicU64::new(0),
             state: AtomicU8::new(STATE_SCANNING),
             abort: AtomicBool::new(false),
+            deadline,
         }
     }
 
@@ -106,7 +116,7 @@ impl ScanGuard {
     }
 
     fn start_with_budget(srcs: &[PathBuf], budget: Duration) -> Self {
-        let scan = Arc::new(TotalBytesScan::scanning());
+        let scan = Arc::new(TotalBytesScan::scanning(deadline_from(budget)));
         match top_level_total(srcs) {
             TopLevel::Total(total) => scan.settle(Some(total)),
             TopLevel::Unknown => scan.settle(None),
@@ -116,7 +126,7 @@ impl ScanGuard {
                 let spawned = std::thread::Builder::new()
                     .name("total-bytes-scan".to_string())
                     .spawn(move || {
-                        let total = walk(&srcs, budget, &worker.abort);
+                        let total = walk(&srcs, worker.deadline, &worker.abort);
                         worker.settle(total);
                     });
                 if spawned.is_err() {
@@ -141,17 +151,24 @@ impl Drop for ScanGuard {
     }
 }
 
+/// 予算から期限を作る。飽和した場合は「期限切れ」に倒す（[`Instant`] の上限に触れるほど
+/// 長い予算は指定されないが、`unwrap` は置かない）。
+fn deadline_from(budget: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(budget).unwrap_or(now)
+}
+
 /// 走査中のハンドルをその場で作る（`bytes_for` の契約テスト用）。走査スレッドを
 /// 起こさずに状態を並べられるので、通知側の分岐をスケジューリングに依らず固定できる。
 #[cfg(test)]
 pub(crate) fn scanning_handle() -> Arc<TotalBytesScan> {
-    Arc::new(TotalBytesScan::scanning())
+    Arc::new(TotalBytesScan::scanning(deadline_from(SCAN_BUDGET)))
 }
 
 /// 確定済みのハンドルをその場で作る（`None` と 0 は [`ScanStatus::Unavailable`]）。
 #[cfg(test)]
 pub(crate) fn settled_handle(total: Option<u64>) -> Arc<TotalBytesScan> {
-    let scan = Arc::new(TotalBytesScan::scanning());
+    let scan = Arc::new(TotalBytesScan::scanning(deadline_from(SCAN_BUDGET)));
     scan.settle(total);
     scan
 }
@@ -190,8 +207,7 @@ fn top_level_total(srcs: &[PathBuf]) -> TopLevel {
 /// **リパースポイント（シンボリックリンク／ジャンクション）は辿らない。** 辿ると
 /// ループで走査が終わらず、実体を二重に数える。そのぶん、リンク先の中身まで運ばれる
 /// 転送では総量を少なめに見積もる（残り時間が短めに出る）。
-fn walk(srcs: &[PathBuf], budget: Duration, abort: &AtomicBool) -> Option<u64> {
-    let deadline = Instant::now().checked_add(budget)?;
+fn walk(srcs: &[PathBuf], deadline: Instant, abort: &AtomicBool) -> Option<u64> {
     let mut total = 0u64;
     let mut dirs: Vec<PathBuf> = Vec::new();
 
@@ -296,7 +312,11 @@ mod tests {
 
         let abort = AtomicBool::new(false);
         assert_eq!(
-            walk(&[root, plain], Duration::from_secs(30), &abort),
+            walk(
+                &[root, plain],
+                deadline_from(Duration::from_secs(30)),
+                &abort
+            ),
             Some(1123)
         );
     }
@@ -311,7 +331,7 @@ mod tests {
         write_file(&root, "a.bin", 100);
 
         let abort = AtomicBool::new(false);
-        assert_eq!(walk(&[root], Duration::ZERO, &abort), None);
+        assert_eq!(walk(&[root], deadline_from(Duration::ZERO), &abort), None);
     }
 
     #[test]
@@ -322,13 +342,16 @@ mod tests {
         write_file(&root, "a.bin", 100);
 
         let abort = AtomicBool::new(true);
-        assert_eq!(walk(&[root], Duration::from_secs(30), &abort), None);
+        assert_eq!(
+            walk(&[root], deadline_from(Duration::from_secs(30)), &abort),
+            None
+        );
     }
 
     #[test]
     fn settling_zero_bytes_is_unavailable() {
         // 空ファイルだけの転送。合計 0 でバイト進捗を出しても意味が無い。
-        let scan = TotalBytesScan::scanning();
+        let scan = TotalBytesScan::scanning(deadline_from(SCAN_BUDGET));
         assert_eq!(scan.status(), ScanStatus::Scanning);
         scan.settle(Some(0));
         assert_eq!(scan.status(), ScanStatus::Unavailable);
@@ -336,7 +359,20 @@ mod tests {
 
     #[test]
     fn settling_a_total_makes_it_readable() {
-        let scan = TotalBytesScan::scanning();
+        let scan = TotalBytesScan::scanning(deadline_from(SCAN_BUDGET));
+        scan.settle(Some(4096));
+        assert_eq!(scan.status(), ScanStatus::Ready(4096));
+    }
+
+    #[test]
+    fn a_scan_stuck_past_its_deadline_stops_claiming_to_be_calculating() {
+        // 走査スレッドが単一の I/O 呼び出しでブロックすると、予算の確認点へ到達しないまま
+        // 状態は Scanning のまま固まる（#1198: ネットワーク越しの 1 呼び出しが数十秒返らない）。
+        // 読み取り側でも期限を見ていないと、進捗ダイアログが「計算中」のまま転送を終える。
+        let scan = TotalBytesScan::scanning(deadline_from(Duration::ZERO));
+        assert_eq!(scan.state.load(Ordering::Acquire), STATE_SCANNING);
+        assert_eq!(scan.status(), ScanStatus::Unavailable);
+        // 遅れて終わったなら、そのときは総量を尊重する。
         scan.settle(Some(4096));
         assert_eq!(scan.status(), ScanStatus::Ready(4096));
     }
@@ -353,7 +389,8 @@ mod tests {
 
     #[test]
     fn a_tree_that_cannot_be_scanned_in_time_falls_back_to_unavailable() {
-        // 予算 0 で走査スレッドを起こす。結果は Unavailable に落ち着く。
+        // 予算 0 で走査スレッドを起こす。**走査スレッド自身**が諦めて確定させることを見る
+        // （読み取り側の期限判定でも Unavailable になるので、`status()` を待つと素通りする）。
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("tree");
         fs::create_dir(&root).expect("dir");
@@ -362,9 +399,10 @@ mod tests {
         let guard = ScanGuard::start_with_budget(&[root], Duration::ZERO);
         let handle = guard.handle();
         // 走査スレッドの完了を待つ観測点は状態そのもの（sleep で決め打ちしない）。
-        while handle.status() == ScanStatus::Scanning {
+        while handle.state.load(Ordering::Acquire) == STATE_SCANNING {
             std::thread::yield_now();
         }
+        assert_eq!(handle.state.load(Ordering::Acquire), STATE_UNAVAILABLE);
         assert_eq!(handle.status(), ScanStatus::Unavailable);
     }
 

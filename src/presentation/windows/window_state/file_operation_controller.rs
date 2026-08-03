@@ -461,7 +461,10 @@ mod tests {
         );
 
         // 走査が終われば通常どおり速度へ切り替わる。
-        est.observe(base, &progress_info(1, 100 << 20, 0, ByteProgressScope::Job));
+        est.observe(
+            base,
+            &progress_info(1, 100 << 20, 0, ByteProgressScope::Job),
+        );
         let line = FileOperationController::rate_line(
             &mut est,
             base + Duration::from_secs(1),
