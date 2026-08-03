@@ -159,6 +159,16 @@ mod tests {
     }
 
     #[test]
+    fn test_load_state_normalizes_legacy_empty_user_sftp() {
+        // 空ユーザー SFTP の旧正規 URL（`sftp://@host:port/path`）も読み込み時に
+        // 現行表記へ揃う。これが成り立つため、config の v1→v2 migration
+        // （`infrastructure::config_migration`）は pinned_folders を対象外にしている（#1232）。
+        let m = PinnedFolderManager::new();
+        m.load_state(&["sftp://@example.com:22/home".to_string()]);
+        assert_eq!(m.get(), vec!["sftp://example.com:22/home".to_string()]);
+    }
+
+    #[test]
     fn test_load_state_dedups_raw_and_canonical() {
         // 生パスと正規形が両方あっても正規化後に 1 件へ排除。挿入順は保つ（#663）。
         // クラウドパスも from_string→to_canonical_url で固定点へ揃う（gdrive ルートは
