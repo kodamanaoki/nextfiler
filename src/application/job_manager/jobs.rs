@@ -2257,12 +2257,12 @@ enum HeadPass {
     /// 先頭ハッシュが揃った。値で細分して、複数残った組だけ第 3 段へ送る。
     Hashed(Vec<(DuplicateCandidate, HashKey)>),
     /// この群は**先頭だけを読めない**対象を含む（RAR の上限超過。#1094）ので、先頭比較を
-    /// 諦めて群ごと全体ハッシュで比べる。
+    /// 諦めて群ごと全体ハッシュで比べる。中身は読めた候補（読み取りに失敗したものは除く）。
     ///
     /// その 1 件だけを全体ハッシュにするのでは足りない。比較キーは `(16 進値, 打ち切ったか)` で、
     /// 全体ハッシュは先頭ハッシュと**値も打ち切りの別も**食い違うため、相手と同じ組に入る道が
     /// 無い（＝内容が同じでも必ず取りこぼす）。読む量は増えるが、全員を同じ土俵に載せる。
-    NeedsWholeGroup,
+    NeedsWholeGroup(Vec<DuplicateCandidate>),
 }
 
 /// 走査起点からの相対パスを 1 段のばす。区切りは `/`（`folder_sync` の `join_relative` と同じ
@@ -2497,6 +2497,11 @@ impl DuplicateScanJob {
     }
 
     /// 第 2 段: 各候補の先頭をハッシュする。読めなかったものは候補から外す。
+    ///
+    /// 「先頭だけ読めない」対象（#1094）に当たっても**途中で抜けない**。抜けると、そこから先の
+    /// 候補は記帳（バイト・件数）を素通りしたまま第 3 段へ渡ることになり、群の中で扱いが揃わない
+    /// ——件数は群末尾まで進まず、バイトは候補ごとに先頭ぶんだけ足りなくなる。最後まで回して、
+    /// **群の全員が同じだけ記帳された状態**で第 3 段へ渡す。
     fn hash_heads(
         &self,
         files: &[DuplicateCandidate],
@@ -2505,6 +2510,11 @@ impl DuplicateScanJob {
         scan: &mut DuplicateScan,
     ) -> Result<HeadPass, AppError> {
         let mut hashed = Vec::with_capacity(files.len());
+        // 読めた候補（「先頭だけ読めない」ものを含む）。第 3 段へ渡すのはこれで、読み取りに
+        // 失敗したものは入れない——入れると全体ハッシュでもう一度失敗し、`unreadable_files` を
+        // 二重に数えることになる。
+        let mut readable = Vec::with_capacity(files.len());
+        let mut needs_whole_group = false;
         for c in files {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
                 return Err(AppError::OperationCancelled);
@@ -2520,18 +2530,25 @@ impl DuplicateScanJob {
                 Ok(o) => {
                     p.credit(head);
                     hashed.push((c.clone(), Self::key_of(&o)));
+                    readable.push(c.clone());
                 }
                 Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
                 // 「先頭だけ読めない」は読み取り失敗ではない（#1094）。この 1 件だけを全体
                 // ハッシュにしても**相手と出会えない**——先頭ハッシュを持つ他の候補とは値も
                 // 打ち切りの別も食い違い、必ず別の組に落ちる。先頭比較そのものを諦めて、
                 // 群ごと全体で比べる。
+                //
+                // 1 バイトも読んでいないが**先頭ぶんは記帳しておく**。この後の全体ハッシュで
+                // 必ず読む分であり、群の中で記帳の仕方を変えないほうが進捗が素直に進む
+                // （第 3 段は「先頭は記帳済み」を前提に残りだけを積む）。
                 Err(AppError::ArchiveEntryTooLarge(_)) => {
                     log::debug!(
                         "先頭だけを読めないエントリが混ざったので、この群は全体で比べる: {}",
                         c.path.display()
                     );
-                    return Ok(HeadPass::NeedsWholeGroup);
+                    needs_whole_group = true;
+                    p.credit(head);
+                    readable.push(c.clone());
                 }
                 Err(e) => {
                     // 読めなかった 1 件でバッチを捨てない。ただし黙って落としもしない——
@@ -2543,7 +2560,11 @@ impl DuplicateScanJob {
             // 読めても読めなくても「1 件調べた」。第 3 段の読み直しでは数えない。
             p.note_item();
         }
-        Ok(HeadPass::Hashed(hashed))
+        Ok(if needs_whole_group {
+            HeadPass::NeedsWholeGroup(readable)
+        } else {
+            HeadPass::Hashed(hashed)
+        })
     }
 
     /// 第 3 段: 全体をハッシュして重複を確定する。
@@ -2645,9 +2666,10 @@ impl FileJob for DuplicateScanJob {
                         }
                     }
                 }
-                // 先頭比較ができない群。全員を全体ハッシュで比べる（#1094）。
-                HeadPass::NeedsWholeGroup => {
-                    self.hash_whole(files, size, ctx, &p, &mut scan, &mut groups)?
+                // 先頭比較ができない群。読めた全員を全体ハッシュで比べる（#1094）。
+                // 先頭ぶんは第 2 段が全員分を記帳済みなので、第 3 段の扱いは通常経路と同じ。
+                HeadPass::NeedsWholeGroup(readable) => {
+                    self.hash_whole(readable, size, ctx, &p, &mut scan, &mut groups)?
                 }
             }
             // 群の切れ目で帳尻を合わせる。第 2 段で単独になって脱落したファイルと、読めずに

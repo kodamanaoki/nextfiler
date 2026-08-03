@@ -389,21 +389,26 @@ fn symlinks_without_the_reparse_attribute_are_skipped_too() {
 #[test]
 fn entries_that_cannot_be_read_bounded_fall_back_to_a_whole_read() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // 先頭が一致する 2 件。片方だけ「先頭だけは読めない」形式にする。
+    // 先頭が一致する 3 件。**1 件目**を「先頭だけは読めない」形式にする——群の途中で諦めると
+    // そこから先の候補が記帳を素通りするので、先頭に置いて経路を最大限に通す。
     let size = PARTIAL_HASH_BYTES as usize + 200;
     let data = vec![b'r'; size];
-    let items = vec![place(&fs, "a.bin", &data), place(&fs, "b.bin", &data)];
-    fs.set_bounded_read_too_large(path("b.bin"));
+    let items = vec![
+        place(&fs, "a.bin", &data),
+        place(&fs, "b.bin", &data),
+        place(&fs, "c.bin", &data),
+    ];
+    fs.set_bounded_read_too_large(path("a.bin"));
     fs.set_directory_listing(PathBuf::from(ROOT), items);
 
     let collected = Arc::new(Mutex::new(DuplicateScan::default()));
-    let (result, _) = run(&scan_job(&fs, &collected), &AtomicBool::new(false));
+    let (result, seen) = run(&scan_job(&fs, &collected), &AtomicBool::new(false));
     assert!(result.is_ok());
 
     let scan = collected.lock().unwrap().clone();
     assert_eq!(
         group_names(&scan),
-        vec![vec!["a.bin", "b.bin"]],
+        vec![vec!["a.bin", "b.bin", "c.bin"]],
         "先頭だけ読めない側を候補から落としてはならない"
     );
     assert_eq!(
@@ -411,10 +416,48 @@ fn entries_that_cannot_be_read_bounded_fall_back_to_a_whole_read() {
         "読めているものを「読み取れませんでした」に数えてはならない"
     );
     assert!(
-        opened_whole(&fs, "b.bin"),
+        opened_whole(&fs, "a.bin"),
         "上限つきで失敗したら全体を読むべき: {:?}",
         fs.get_calls()
     );
+
+    // **途中の進捗まで見る。** 完了結果だけを見ていると、群末尾の `sync_to` が帳尻を合わせる
+    // ので「全部 0 のまま最後に一気に飛ぶ」進捗を緑で通してしまう。
+    let byte_progress: Vec<&ProgressInfo> = seen
+        .iter()
+        .filter(|i| i.byte_scope == ByteProgressScope::Job)
+        .collect();
+    assert!(
+        byte_progress
+            .iter()
+            .any(|i| i.processed_items > 0 && i.processed_items < 3),
+        "全体ハッシュ中に件数が進んでいない: {:?}",
+        byte_progress
+            .iter()
+            .map(|i| i.processed_items)
+            .collect::<Vec<_>>()
+    );
+    // **最後の 1 件を読み終えた時点で総量に届いていること**まで見る。群末尾の `sync_to` は
+    // 帳尻を合わせてしまうので、「最後にそこへ飛んだ」のか「読みながら積み上がった」のかは
+    // 最終値だけでは区別が付かない。総量に達した報告が 2 回（読み終えた時点＋群の切れ目）
+    // あることで、記帳が候補ごとに欠けていないと言える——1 件でも先頭ぶんを積み損ねていると、
+    // 読み終えた時点の値は総量に届かず 1 回きりになる。
+    let total = (size * 3) as u64;
+    let reached = byte_progress
+        .iter()
+        .filter(|i| i.processed_bytes == total)
+        .count();
+    assert!(
+        reached >= 2,
+        "読み終えた時点で総量に届いていない（候補ごとに先頭ぶんが欠けている）: {:?}",
+        byte_progress
+            .iter()
+            .map(|i| i.processed_bytes)
+            .collect::<Vec<_>>()
+    );
+    let last = byte_progress.last().expect("バイト進捗があるはず");
+    assert_eq!(last.processed_bytes, total);
+    assert_eq!(last.processed_items, 3);
 }
 
 /// 読めなかったフォルダーは飛ばして続けるが、件数は残す。
