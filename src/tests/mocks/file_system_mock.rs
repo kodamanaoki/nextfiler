@@ -19,6 +19,12 @@ pub struct MockFileSystem {
     pub errors: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// Pre-populated byte data served by `open_read()`.
     pub read_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    /// `open_read_bounded()` が [`AppError::ArchiveEntryTooLarge`] を返すパス（#1094）。
+    ///
+    /// 逐次読みできない形式（RAR）は上限を超えるエントリの先頭だけを取り出せず、この型で
+    /// 「先頭だけは読めない」と伝える契約。**「読めない」ではない**ので、呼び出し側が
+    /// 全体読みへフォールバックするかどうかはここを仕込まないと検証できない。
+    pub bounded_too_large: Arc<Mutex<Vec<PathBuf>>>,
     /// Byte data written via `open_write()` / `MockWriter::flush()`.
     pub write_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// When true, `open_write()` returns a `PermissionDenied` error.
@@ -153,6 +159,7 @@ impl MockFileSystem {
             permanent_delete_supported: Arc::new(Mutex::new(true)),
             errors: Arc::new(Mutex::new(HashMap::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
+            bounded_too_large: Arc::new(Mutex::new(Vec::new())),
             write_data: Arc::new(Mutex::new(HashMap::new())),
             open_write_fail: Arc::new(Mutex::new(false)),
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
@@ -228,6 +235,12 @@ impl MockFileSystem {
     /// Retrieve bytes written to `path` by a `MockWriter`.
     pub fn get_write_data(&self, path: &Path) -> Option<Vec<u8>> {
         self.write_data.lock().unwrap().get(path).cloned()
+    }
+
+    /// `open_read_bounded(path, _)` を [`AppError::ArchiveEntryTooLarge`] で失敗させる（#1094）。
+    /// `open_read()` は成功したままなので、「先頭だけ読めない」形式（RAR）を再現できる。
+    pub fn set_bounded_read_too_large(&self, path: PathBuf) {
+        self.bounded_too_large.lock().unwrap().push(path);
     }
 
     /// Set a custom listing returned by `list_directory()` for `path`.
@@ -374,6 +387,15 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::OpenReadBounded(path.to_path_buf(), limit));
+
+        if self
+            .bounded_too_large
+            .lock()
+            .unwrap()
+            .contains(&path.to_path_buf())
+        {
+            return Err(AppError::ArchiveEntryTooLarge(path.display().to_string()));
+        }
 
         let data = self
             .read_data

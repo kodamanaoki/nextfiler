@@ -331,6 +331,92 @@ fn reparse_points_are_skipped_and_counted() {
     );
 }
 
+/// **属性ビットを持たない FS のリンクも対象外にする。**
+///
+/// SFTP / FTP はリンクを `FileType::Symlink` + `attributes = 0` で返す（属性ビットは
+/// ローカル FS だけが立てる）。属性だけを見ていると、これらのリンクは通常ファイルの候補に
+/// 入り、`open_read` がサーバー側で参照先を辿るので**実体と同じ組に並ぶ**。ユーザーが
+/// リンクを残して実体を消せば参照元が壊れる。
+#[test]
+fn symlinks_without_the_reparse_attribute_are_skipped_too() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    // 参照先と同じ内容が読めるリンク（サーバー側で辿られた状態）。属性は 0。
+    fs.set_read_data(path("link.txt"), b"payload".to_vec());
+    let link = FileItem::new(
+        "link.txt".to_string(),
+        path("link.txt"),
+        FileType::Symlink,
+        7,
+        None,
+        0,
+    );
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            place(&fs, "a.txt", b"payload"),
+            place(&fs, "b.txt", b"payload"),
+            link,
+        ],
+    );
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    assert!(
+        run(&scan_job(&fs, &collected), &AtomicBool::new(false))
+            .0
+            .is_ok()
+    );
+
+    let scan = collected.lock().unwrap().clone();
+    assert_eq!(
+        group_names(&scan),
+        vec![vec!["a.txt", "b.txt"]],
+        "リンクを実体と同じ組に並べてはならない"
+    );
+    assert_eq!(scan.skipped_links, 1);
+    assert!(
+        !opened_head(&fs, "link.txt") && !opened_whole(&fs, "link.txt"),
+        "リンクを読みにいってはならない: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// **「先頭だけ読めない」を「読めない」に畳まない。**
+///
+/// 逐次読みできない形式（RAR）は上限を超えるエントリの先頭を取り出せず
+/// [`AppError::ArchiveEntryTooLarge`] を返す契約（#1094）。読み取り失敗として畳むと、
+/// そのエントリは内容が同じでも必ず候補から消え、しかも「読めませんでした」と数えられる
+/// ——実際には読めるのに。全体を読んで判定を続けるべき。
+#[test]
+fn entries_that_cannot_be_read_bounded_fall_back_to_a_whole_read() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    // 先頭が一致する 2 件。片方だけ「先頭だけは読めない」形式にする。
+    let size = PARTIAL_HASH_BYTES as usize + 200;
+    let data = vec![b'r'; size];
+    let items = vec![place(&fs, "a.bin", &data), place(&fs, "b.bin", &data)];
+    fs.set_bounded_read_too_large(path("b.bin"));
+    fs.set_directory_listing(PathBuf::from(ROOT), items);
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let (result, _) = run(&scan_job(&fs, &collected), &AtomicBool::new(false));
+    assert!(result.is_ok());
+
+    let scan = collected.lock().unwrap().clone();
+    assert_eq!(
+        group_names(&scan),
+        vec![vec!["a.bin", "b.bin"]],
+        "先頭だけ読めない側を候補から落としてはならない"
+    );
+    assert_eq!(
+        scan.unreadable_files, 0,
+        "読めているものを「読み取れませんでした」に数えてはならない"
+    );
+    assert!(
+        opened_whole(&fs, "b.bin"),
+        "上限つきで失敗したら全体を読むべき: {:?}",
+        fs.get_calls()
+    );
+}
+
 /// 読めなかったフォルダーは飛ばして続けるが、件数は残す。
 ///
 /// 握り潰すと、その枝にある重複を「無い」と伝えることになる。

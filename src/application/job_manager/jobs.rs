@@ -2252,6 +2252,19 @@ use crate::domain::file_system::FileType;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
+/// 第 2 段（先頭ハッシュ）の結果。
+enum HeadPass {
+    /// 先頭ハッシュが揃った。値で細分して、複数残った組だけ第 3 段へ送る。
+    Hashed(Vec<(DuplicateCandidate, HashKey)>),
+    /// この群は**先頭だけを読めない**対象を含む（RAR の上限超過。#1094）ので、先頭比較を
+    /// 諦めて群ごと全体ハッシュで比べる。
+    ///
+    /// その 1 件だけを全体ハッシュにするのでは足りない。比較キーは `(16 進値, 打ち切ったか)` で、
+    /// 全体ハッシュは先頭ハッシュと**値も打ち切りの別も**食い違うため、相手と同じ組に入る道が
+    /// 無い（＝内容が同じでも必ず取りこぼす）。読む量は増えるが、全員を同じ土俵に載せる。
+    NeedsWholeGroup,
+}
+
 /// 走査起点からの相対パスを 1 段のばす。区切りは `/`（`folder_sync` の `join_relative` と同じ
 /// 表記——実パスではなく人に見せる相対表記なので、FS ごとの区切り文字には合わせない）。
 fn join_scan_prefix(prefix: &str, name: &str) -> String {
@@ -2396,10 +2409,18 @@ impl DuplicateScanJob {
             if item.file_type == FileType::ParentDir {
                 continue;
             }
-            // reparse point はファイル・フォルダーのどちらも対象から外す（#940 と同じ規則）。
+            // リンクはファイル・フォルダーのどちらも対象から外す（#940 と同じ規則）。
             // フォルダーは junction cycle で走査が終わらなくなり、ファイルは独立した複製では
             // ないので削除候補に出してはいけない。
-            if item.is_reparse_point() {
+            //
+            // **属性ビットとドメインの種別を両方見る。** `FILE_ATTRIBUTE_REPARSE_POINT` を
+            // 立てるのはローカル FS だけで、SFTP / FTP はリンクを `FileType::Symlink` +
+            // `attributes = 0` で返す（`map_file_type` / `to_file_item`）。属性だけを見ると
+            // これらのリンクは通常ファイルの候補に入り、`open_read` がサーバー側で参照先を
+            // 辿るので**実体と同じ組に並ぶ**。ユーザーがリンクを残して実体を消せば、ここで
+            // 避けたかった参照破壊がそのまま起きる。ローカルのリンクは両方の条件を満たすので、
+            // 片方を足しても取りこぼしは増えない。
+            if item.file_type == FileType::Symlink || item.is_reparse_point() {
                 scan.skipped_links += 1;
                 continue;
             }
@@ -2439,6 +2460,10 @@ impl DuplicateScanJob {
     /// 実体を丸ごと構築してから返す FS（アーカイブ）で先頭打ち切りの意味が消え、クラウドでは
     /// 全量を転送してしまう。`hash_stream` 側の `limit` は [`HashOutcome::truncated`] を立てる
     /// ためのもので、両方に要る。
+    ///
+    /// 「先頭だけ読めない」形式（RAR。#1094）は [`AppError::ArchiveEntryTooLarge`] のまま
+    /// 呼び出し側へ返す。**読み取り失敗と混ぜてはいけない**——読めているものを「読み取れません
+    /// でした」と数えることになる。扱いは [`hash_heads`](Self::hash_heads) が決める。
     fn hash_file(
         &self,
         path: &Path,
@@ -2474,11 +2499,11 @@ impl DuplicateScanJob {
     /// 第 2 段: 各候補の先頭をハッシュする。読めなかったものは候補から外す。
     fn hash_heads(
         &self,
-        files: Vec<DuplicateCandidate>,
+        files: &[DuplicateCandidate],
         ctx: &JobContext,
         p: &DuplicateProgress,
         scan: &mut DuplicateScan,
-    ) -> Result<Vec<(DuplicateCandidate, HashKey)>, AppError> {
+    ) -> Result<HeadPass, AppError> {
         let mut hashed = Vec::with_capacity(files.len());
         for c in files {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
@@ -2494,9 +2519,20 @@ impl DuplicateScanJob {
             match outcome {
                 Ok(o) => {
                     p.credit(head);
-                    hashed.push((c, Self::key_of(&o)));
+                    hashed.push((c.clone(), Self::key_of(&o)));
                 }
                 Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+                // 「先頭だけ読めない」は読み取り失敗ではない（#1094）。この 1 件だけを全体
+                // ハッシュにしても**相手と出会えない**——先頭ハッシュを持つ他の候補とは値も
+                // 打ち切りの別も食い違い、必ず別の組に落ちる。先頭比較そのものを諦めて、
+                // 群ごと全体で比べる。
+                Err(AppError::ArchiveEntryTooLarge(_)) => {
+                    log::debug!(
+                        "先頭だけを読めないエントリが混ざったので、この群は全体で比べる: {}",
+                        c.path.display()
+                    );
+                    return Ok(HeadPass::NeedsWholeGroup);
+                }
                 Err(e) => {
                     // 読めなかった 1 件でバッチを捨てない。ただし黙って落としもしない——
                     // **このファイルが重複でないことは確かめられていない。**
@@ -2507,7 +2543,7 @@ impl DuplicateScanJob {
             // 読めても読めなくても「1 件調べた」。第 3 段の読み直しでは数えない。
             p.note_item();
         }
-        Ok(hashed)
+        Ok(HeadPass::Hashed(hashed))
     }
 
     /// 第 3 段: 全体をハッシュして重複を確定する。
@@ -2593,18 +2629,25 @@ impl FileJob for DuplicateScanJob {
             // 群の切れ目の報告に載せる名前。`files` はこの後ムーブするのでここで取っておく。
             let last_name = files.last().map(|c| c.name.clone()).unwrap_or_default();
 
-            let hashed = self.hash_heads(files, ctx, &p, &mut scan)?;
-            for (key, files) in group_by_hash(hashed) {
-                if key.truncated {
-                    // 先頭が同じだけ。全体を読んで確かめる。
-                    self.hash_whole(files, size, ctx, &p, &mut scan, &mut groups)?;
-                } else {
-                    // 打ち切らずに読み切った＝この値は既に全体ハッシュ。内容一致が確定する。
-                    groups.push(DuplicateGroup {
-                        files,
-                        size,
-                        hex: key.hex,
-                    });
+            match self.hash_heads(&files, ctx, &p, &mut scan)? {
+                HeadPass::Hashed(hashed) => {
+                    for (key, files) in group_by_hash(hashed) {
+                        if key.truncated {
+                            // 先頭が同じだけ。全体を読んで確かめる。
+                            self.hash_whole(files, size, ctx, &p, &mut scan, &mut groups)?;
+                        } else {
+                            // 打ち切らずに読み切った＝この値は既に全体ハッシュ。内容一致が確定する。
+                            groups.push(DuplicateGroup {
+                                files,
+                                size,
+                                hex: key.hex,
+                            });
+                        }
+                    }
+                }
+                // 先頭比較ができない群。全員を全体ハッシュで比べる（#1094）。
+                HeadPass::NeedsWholeGroup => {
+                    self.hash_whole(files, size, ctx, &p, &mut scan, &mut groups)?
                 }
             }
             // 群の切れ目で帳尻を合わせる。第 2 段で単独になって脱落したファイルと、読めずに
