@@ -94,6 +94,8 @@ pub struct WindowServices {
     /// `DuplicateNameResolveJob` の結果通知先（#1087）。`WM_APP` で UI スレッドへ運ぶ。
     pub duplicate_name_resolved_notifier:
         Arc<dyn crate::application::job_manager::DuplicateNameResolvedNotifier>,
+    /// `FolderSizeJob` の途中経過・結果の通知先（#39）。`WM_APP` で UI スレッドへ運ぶ。
+    pub folder_size_notifier: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,
@@ -194,6 +196,9 @@ pub struct UIState {
     /// （`op_type = HASH_FILES`）でこのエントリを引き、結果ダイアログを出す。
     pub pending_file_verify:
         HashMap<JobId, crate::presentation::windows::window_state::PendingVerify>,
+    /// 進行中／直前のフォルダーサイズ計算（#39）。同時に走らせるのは 1 本だけで、押し直しと
+    /// 移動が前の計算を捨てる。ステータスバーはここを読んで「計算中」と結果を出し分ける。
+    pub folder_size: Option<crate::presentation::windows::window_state::FolderSizeState>,
     /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの申告待ち情報。
     /// 完了通知で「全トップレベル項目が実際に move された」ことを確認してから
     /// `CFSTR_PERFORMEDDROPEFFECT` を書き戻すために保持する。投入時点で申告してしまうと、

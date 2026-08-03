@@ -28,7 +28,7 @@ Application  JobManager (job_manager.rs)
                ├── [Concurrent] ListDirectoryJob / TreeExpansionJob
                ├── [Concurrent] RoleResolveJob / SortJob / PreviewJob
                ├── [Concurrent] ShortcutResolveJob / DuplicateNameResolveJob
-               └── [Concurrent] ApplyViewPropsJob / SyncScanJob / FileHashJob
+               └── [Concurrent] ApplyViewPropsJob / SyncScanJob / FileHashJob / FolderSizeJob
 ```
 
 ## 実行レーン（#445）
@@ -54,6 +54,7 @@ Application  JobManager (job_manager.rs)
 | `ShortcutResolveJob` | `RESOLVE_SHORTCUT` | #1054 |
 | `DuplicateNameResolveJob` | `RESOLVE_DUPLICATE_NAME` | #1087 |
 | `FileHashJob` | `HASH_FILES` | #643 |
+| `FolderSizeJob` | `FOLDER_SIZE` | #39 |
 
 **進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** どちら扱いかは `op_type` 定数と同じ
 入力から `define_file_ops!` が宣言する `file_op::CompletionRoute` が正典で、
@@ -62,7 +63,7 @@ Application  JobManager (job_manager.rs)
 
 | `CompletionRoute` | 扱い | 該当 `op_type` |
 | --- | --- | --- |
-| `Dedicated` | 汎用の完了経路（進捗ダイアログ・processing カウント・全ペイン再列挙）から除外し、結果データは専用の `AppMessage` バリアントが運ぶ | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `SORT` / `PREVIEW` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` |
+| `Dedicated` | 汎用の完了経路（進捗ダイアログ・processing カウント・全ペイン再列挙）から除外し、結果データは専用の `AppMessage` バリアントが運ぶ | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `SORT` / `PREVIEW` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` / `FOLDER_SIZE` |
 | `Generic` | 汎用の完了経路に載せる | 上記以外（書き込み系全般 ＋ `APPLY_VIEW_PROPS` / `SYNC_SCAN`） |
 | `GenericNoRefresh` | 汎用の完了経路に載せるが、**再列挙（`refresh_ui_after_op`）だけ飛ばす**。進捗ダイアログ・processing カウント・エラー通知は `Generic` と同じ | `HASH_FILES` |
 
@@ -77,6 +78,13 @@ Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` を�
 `SYNC_SCAN` は総数が走査完了まで未知なので `total_items = 1` の件数バー無し表示で、走査済み件数を
 項目名欄に出す。`HASH_FILES`（#643）は対象が投入時に確定しているため件数バーも使え、全対象のサイズを
 先に合計できるので `ByteProgressScope::Job` を名乗って転送速度・残り時間（#904）まで出せる。
+
+`FOLDER_SIZE`（#39）は同じ読み取り専用の走査でも `Dedicated` にしてある。**進捗ダイアログを出さない**
+ためで、オンデマンドで気軽に押す操作のたびにダイアログが開いては閉じるのを避ける（`GenericNoRefresh` でも
+進捗が届いた時点でダイアログは開く）。総数が走査完了まで未知なので件数バーも使えず、汎用側に載せる利点が
+無い。代わりに途中経過と結果を `AppMessage::FolderSizeUpdate` でステータスバーへ流し、中断は UI 側の
+`request_cancel`（移動・再要求）で起こす。通知は `FolderSizePhase` を持ち、**中断を完了と区別する**——
+同じ扱いにすると途中までの合計が最終値の顔で表示に残る。
 
 `HASH_FILES` だけ `GenericNoRefresh` なのは、**読み取るだけで何も変えない**ため。完了で再列挙しても
 新しい情報は 1 つも得られないのに、両ペインの選択状態が揺れ、クラウド FS では不要な一覧 API を叩く。
@@ -255,7 +263,9 @@ let status: Option<JobStatus> = job_manager.job_status(id);
   `processed_items >= total_items`）はスロットルをバイパスし、同時にそのジョブのスロットル状態を解放する。
 - 読み取り系ジョブは結果データ（`Vec<FileItem>` や解決値）を `Result<(), AppError>` に載せられないため、
   `ListDirComplete` / `ListDirPartial` / `TreeExpandComplete` / `RoleResolved` / `SortDone` / `PreviewReady` /
-  `ShortcutResolved` / `DuplicateNameResolved` の専用バリアントと、対応する専用 Notifier トレイトを持つ。
+  `ShortcutResolved` / `DuplicateNameResolved` / `FolderSizeUpdate` の専用バリアントと、対応する専用
+  Notifier トレイトを持つ。`FolderSizeUpdate`（#39）だけは完了時の 1 回ではなく**走査中も届く**
+  （100ms で間引く。間引かないと小さいフォルダーが大量にある木でメッセージキューが埋まる）。
   `DuplicateNameResolved`（#1087）だけは結果を表示に使うのではなく、受け取った UI が**そこで初めて入力
   ダイアログを開く**（解決した一意名がダイアログの初期値になる）。
 - 詳細なメッセージフローは [`async_message_flow.md`](async_message_flow.md) を参照。

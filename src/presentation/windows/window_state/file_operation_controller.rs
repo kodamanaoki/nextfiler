@@ -614,6 +614,7 @@ mod tests {
             duplicate_name_resolved_notifier: Arc::new(
                 crate::application::job_manager::NoopDuplicateNameResolvedNotifier,
             ),
+            folder_size_notifier: Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),
@@ -666,6 +667,7 @@ mod tests {
             pending_apply_view_props: Default::default(),
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
+            folder_size: None,
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             last_focused_hwnd: None,

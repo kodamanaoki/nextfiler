@@ -472,6 +472,24 @@ impl NavigationController {
             state.ui.in_flight_duplicate_name = None;
             jm.request_cancel(pending);
         }
+        // #39: 進行中／直前のフォルダーサイズ計算を捨てる。合計はステータスバーに残るので、
+        // 移動しても消さないと**今いる場所の数字に見える**。走査中なら列挙も止める（移動先とは
+        // 無関係な場所を読み続ける理由が無い）。同一パスの再列挙（`Replace`）では対象が
+        // 変わらないので保持する。捨てるのは投入元ペインが移動したときだけ（上の 2 件と同型）。
+        if moves_elsewhere {
+            let leaving = state
+                .ui
+                .folder_size
+                .as_ref()
+                .filter(|f| f.pane_index == pane_index)
+                .map(|f| (f.job_id, f.running));
+            if let Some((job_id, running)) = leaving {
+                if running {
+                    jm.request_cancel(job_id);
+                }
+                state.ui.folder_size = None;
+            }
+        }
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
             return;
         };
@@ -627,6 +645,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
         );
         state.services.job_manager = Some(jm);
 
@@ -703,6 +722,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
             Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
         );
         state.services.job_manager = Some(jm);
     }

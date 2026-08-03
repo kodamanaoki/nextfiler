@@ -772,7 +772,11 @@ fn folder_location_text(item_path: &Path, base: &Path) -> String {
 }
 
 /// 数値を3桁ごとにカンマ区切りでフォーマットする。
-fn format_with_commas(n: u64) -> String {
+///
+/// サイズ列のセル文字列はこの 1 か所で作る。フォルダーサイズ計算（#39）が求めた値も同じ列へ
+/// 出すため、そちら（presentation 側）からも呼べるよう公開している。別々に整形すると、
+/// 同じ列にカンマ区切りとそうでない値が並ぶ。
+pub fn format_with_commas(n: u64) -> String {
     let mut s = n.to_string();
     let mut i = s.len() as isize - 3;
     while i > 0 {

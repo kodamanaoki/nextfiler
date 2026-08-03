@@ -20,9 +20,9 @@ pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
     DuplicateNameResolveJob, DuplicateNameResolveRequest, ExtractJob, FileHashJob, FileJob,
-    JobContext, JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob,
-    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SyncApplyJob, SyncScanJob,
-    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    FolderSizeJob, JobContext, JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
+    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
+    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -170,6 +170,10 @@ pub mod file_op {
         /// ただし**読み取るだけで何も変えない**ので再列挙はしない（`GenericNoRefresh`）——
         /// 走らせると両ペインの選択状態が揺れ、クラウド FS では不要な一覧 API を叩く。
         HASH_FILES => GenericNoRefresh;
+        /// 選択項目の合計サイズを求める走査ジョブ（#39。Concurrent レーン）。途中経過と結果は
+        /// `AppMessage::FolderSizeUpdate` が運ぶ。汎用経路に載せないのは、オンデマンドで気軽に
+        /// 押す操作のたびに進捗ダイアログを開かないため（`GenericNoRefresh` でも開いてしまう）。
+        FOLDER_SIZE => Dedicated;
     }
 }
 
@@ -448,6 +452,48 @@ impl DuplicateNameResolvedNotifier for NoopDuplicateNameResolvedNotifier {
     fn notify_duplicate_name_resolved(&self, _payload: DuplicateNameResolvedPayload) {}
 }
 
+/// フォルダーサイズ計算ジョブ（`FolderSizeJob`、#39）の途中経過と完了をワーカースレッドから
+/// UI スレッドへ通知する。
+///
+/// **完了だけでなく途中経過も同じ経路で運ぶ。** 走査は数十秒かかりうるので、終わるまで何も
+/// 出さないと押したことすら分からない。汎用の進捗経路（`FileOpProgress` → 進捗ダイアログ）を
+/// 使わないのは、オンデマンドで気軽に押す操作のたびにダイアログを開きたくないため
+/// （`FOLDER_SIZE` は `Dedicated`）。
+pub trait FolderSizeNotifier: Send + Sync {
+    fn notify_folder_size(&self, payload: FolderSizeUpdate);
+}
+
+/// フォルダーサイズ計算の局面（#39）。
+///
+/// 中断を [`Finished`](Self::Finished) と区別するのが要点。区別せずに途中までの合計を最終値と
+/// して出すと、**キャンセルした結果が実際より小さい「正しい数字」の顔で表示される**。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSizePhase {
+    /// 走査中の途中経過。
+    Running,
+    /// 全対象を測り終えた。`collected` に対象ごとの結果が揃っている。
+    Finished,
+    /// 中断された。`totals` は測り終えた対象ぶんだけで、最終値ではない。
+    Cancelled,
+}
+
+/// フォルダーサイズ計算の通知ペイロード（#39）。
+///
+/// 陳腐化判定は `job_id` だけで足りる。UI 側は in-flight の `JobId` を 1 つだけ持ち、移動や
+/// 再要求のたびに古いものを `request_cancel` して差し替えるため、一致しない通知は捨ててよい。
+pub struct FolderSizeUpdate {
+    pub job_id: JobId,
+    /// ここまでに確定した合計（[`FolderSizePhase::Running`] では走査中の対象の途中経過も含む）。
+    pub totals: crate::application::folder_size::FolderSizeTotals,
+    pub phase: FolderSizePhase,
+}
+
+/// テスト/ヘッドレス向けの no-op `FolderSizeNotifier`。
+pub struct NoopFolderSizeNotifier;
+impl FolderSizeNotifier for NoopFolderSizeNotifier {
+    fn notify_folder_size(&self, _payload: FolderSizeUpdate) {}
+}
+
 type CancellationTokenStore =
     Arc<std::sync::Mutex<HashMap<JobId, Arc<std::sync::atomic::AtomicBool>>>>;
 
@@ -552,6 +598,8 @@ pub struct JobManager {
     shortcut_notifier: Arc<dyn ShortcutResolvedNotifier>,
     // DuplicateNameResolveJob 専用の結果通知先。複製の一意名を UI へ運ぶ別経路（#1087）。
     duplicate_name_notifier: Arc<dyn DuplicateNameResolvedNotifier>,
+    // FolderSizeJob 専用の通知先。走査の途中経過と合計を UI へ運ぶ別経路（#39）。
+    folder_size_notifier: Arc<dyn FolderSizeNotifier>,
 }
 
 impl JobManager {
@@ -567,11 +615,12 @@ impl JobManager {
             Arc::new(NoopPreviewReadyNotifier),
             Arc::new(NoopShortcutResolvedNotifier),
             Arc::new(NoopDuplicateNameResolvedNotifier),
+            Arc::new(NoopFolderSizeNotifier),
         )
     }
 
-    /// 通知先・UI 委譲先・list/tree/role/sort/preview/shortcut/duplicate-name 通知先を指定して
-    /// 生成する。
+    /// 通知先・UI 委譲先・list/tree/role/sort/preview/shortcut/duplicate-name/folder-size 通知先を
+    /// 指定して生成する。
     /// 本番（presentation）はこちらを使う。
     ///
     /// 引数はジョブ種別ごとの結果通知先が 1 本ずつ並ぶだけで、束ねても呼び出し側の
@@ -587,6 +636,7 @@ impl JobManager {
         preview_notifier: Arc<dyn PreviewReadyNotifier>,
         shortcut_notifier: Arc<dyn ShortcutResolvedNotifier>,
         duplicate_name_notifier: Arc<dyn DuplicateNameResolvedNotifier>,
+        folder_size_notifier: Arc<dyn FolderSizeNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
@@ -622,6 +672,7 @@ impl JobManager {
             preview_notifier,
             shortcut_notifier,
             duplicate_name_notifier,
+            folder_size_notifier,
         }
     }
 
@@ -1121,6 +1172,28 @@ impl JobManager {
             fs,
             algorithms,
             collected,
+        })))
+    }
+
+    /// 選択項目の合計サイズ計算を Concurrent レーンに投入する（#39）。
+    ///
+    /// 対象が空ならジョブを起こさず `None`。途中経過と結果は `folder_size_notifier` →
+    /// `WM_APP` で UI へ届き、対象ごとの内訳は `collected` に積まれる。返す `JobId` を UI 側が
+    /// 保持し、移動や再要求のときに `request_cancel` で捨てる。
+    pub fn request_folder_size(
+        &self,
+        targets: Vec<crate::application::folder_size::FolderSizeTarget>,
+        fs: Arc<dyn FileSystem>,
+        collected: Arc<std::sync::Mutex<Vec<crate::application::folder_size::FolderSizeEntry>>>,
+    ) -> Option<JobId> {
+        if targets.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(FolderSizeJob {
+            targets,
+            fs,
+            collected,
+            notifier: self.folder_size_notifier.clone(),
         })))
     }
 

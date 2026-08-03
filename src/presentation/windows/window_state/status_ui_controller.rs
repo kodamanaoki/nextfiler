@@ -27,20 +27,41 @@ const STATUS_SEGMENT_SEP: &str = "    ";
 /// セグメントの取捨選択ロジックはこの型の上でテストする（合成後の文字列では検証できない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusSegment {
-    Items { visible: usize },
-    ItemsFiltered { visible: usize, total: usize },
-    Selection { count: usize, size: u64 },
-    SelectionSimple { count: usize },
-    Disk { free: u64, total: u64 },
+    Items {
+        visible: usize,
+    },
+    ItemsFiltered {
+        visible: usize,
+        total: usize,
+    },
+    Selection {
+        count: usize,
+        size: u64,
+    },
+    SelectionSimple {
+        count: usize,
+    },
+    /// フォルダーサイズ計算（#39）の途中経過・結果。`computing` が真なら走査中。
+    /// `partial` は読めなかった枝や辿らなかったリンクがあったことの但し書き。
+    FolderSize {
+        size: u64,
+        computing: bool,
+        partial: bool,
+    },
+    Disk {
+        free: u64,
+        total: u64,
+    },
 }
 
 /// Part 0 に出すセグメント列を決める（#680・純粋）。件数は常に先頭、選択は 1 件以上で追加、
-/// ディスクは取得できたときのみ追加する。
+/// フォルダーサイズは計算したときのみ、ディスクは取得できたときのみ追加する。
 fn build_status_segments(
     visible: usize,
     filtered: bool,
     total: usize,
     sel: SelectionSummary,
+    folder_size: Option<(u64, bool, bool)>,
     disk: Option<(u64, u64)>,
 ) -> Vec<StatusSegment> {
     let mut segments = vec![if filtered {
@@ -58,10 +79,42 @@ fn build_status_segments(
             StatusSegment::SelectionSimple { count: sel.count }
         });
     }
+    // フォルダーサイズ（#39）は選択セグメントの隣に置く。選択の「合計サイズ」がファイルぶん
+    // しか数えていないのに対し、こちらは配下まで数えた値なので、並べて見えるほうが違いが分かる。
+    if let Some((size, computing, partial)) = folder_size {
+        segments.push(StatusSegment::FolderSize {
+            size,
+            computing,
+            partial,
+        });
+    }
     if let Some((free, total)) = disk {
         segments.push(StatusSegment::Disk { free, total });
     }
     segments
+}
+
+/// フォルダーサイズ（#39）のセグメントに出す値を決める。出さないなら `None`。
+///
+/// **投入元のペインとタブを見ているときだけ出す。** Part 0 の他のセグメント（件数・選択・
+/// 空き容量）はすべて**アクティブペインのアクティブタブ**の話なので、そこへ別の場所の合計を
+/// 混ぜると、右ペインの件数の隣に左ペインのフォルダーサイズが並ぶ。移動時に消すのと同じ理由
+/// （別の場所の値を現在地の値に見せない）で、ペイン切替・タブ切替でも出さない。
+///
+/// 破棄ではなく**非表示**にするのは、戻ってくれば同じ場所の話に戻るため。対象ごとの値は
+/// そのタブのサイズ列に残っており、合計だけ消えると辻褄が合わない。タブ切替は
+/// `active_tab_index` を変えて `refresh_pane`（`NavKind::Replace`）するだけなので、
+/// ナビゲーション側の破棄（`moves_elsewhere`）には掛からない。
+fn folder_size_segment(state: &WindowState) -> Option<(u64, bool, bool)> {
+    let f = state.ui.folder_size.as_ref()?;
+    if f.pane_index != state.ui.pane_manager.active_pane_index {
+        return None;
+    }
+    let pane = state.ui.pane_manager.panes.get(f.pane_index)?;
+    if pane.active_tab().view_id != f.view_id {
+        return None;
+    }
+    Some((f.totals.bytes, f.running, f.totals.is_partial()))
 }
 
 /// セグメント 1 個をローカライズ文字列へ変換する（#680）。
@@ -76,6 +129,21 @@ fn render_segment(segment: &StatusSegment) -> String {
         }
         StatusSegment::SelectionSimple { count } => {
             crate::fl!("status-selection-simple", count = count)
+        }
+        // 走査中は「計算中」を出しつつ、その時点までの合計も見せる（大きいフォルダーで
+        // 進んでいることが分かる唯一の手掛かり）。不完全な結果は必ずその旨を添える——
+        // 但し書き無しで小さい数字を出すと、読めなかった枝ごと数えた値に見える。
+        StatusSegment::FolderSize {
+            size,
+            computing,
+            partial,
+        } => {
+            let size = format_size(size);
+            match (computing, partial) {
+                (true, _) => crate::fl!("status-folder-size-computing", size = size),
+                (false, true) => crate::fl!("status-folder-size-partial", size = size),
+                (false, false) => crate::fl!("status-folder-size", size = size),
+            }
         }
         // 文言はドライブバー（#881）と共有する単一ソースから作る。
         StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
@@ -365,8 +433,16 @@ impl StatusUiController {
             sel = lv.selection_summary();
         }
 
-        let segments =
-            build_status_segments(visible, filtered, total, sel, state.ui.disk_space.value);
+        let folder_size = folder_size_segment(state);
+
+        let segments = build_status_segments(
+            visible,
+            filtered,
+            total,
+            sel,
+            folder_size,
+            state.ui.disk_space.value,
+        );
         sb.set_text(&compose_status_text(&segments));
     }
 
@@ -473,10 +549,11 @@ impl StatusUiController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::roles_updater::ViewId;
     use crate::domain::FileItem;
     use crate::presentation::components::specs::TreeViewOperation;
     use crate::presentation::windows::window_state::pane_test_support::{
-        create_test_state, create_test_state_with_fs,
+        create_test_state, create_test_state_with_fs, push_second_pane,
     };
     use crate::tests::mocks::{
         MockAddressBar, MockDriveBar, MockFileSystem, MockToolbar, MockTreeView,
@@ -846,14 +923,14 @@ mod tests {
     /// 非選択・非フィルタ・非ディスクなら件数セグメントのみ。
     #[test]
     fn build_segments_items_only_when_nothing_else() {
-        let segs = build_status_segments(5, false, 5, SelectionSummary::default(), None);
+        let segs = build_status_segments(5, false, 5, SelectionSummary::default(), None, None);
         assert_eq!(segs, vec![StatusSegment::Items { visible: 5 }]);
     }
 
     /// フィルタ中は件数セグメントが「N / M」になる。
     #[test]
     fn build_segments_uses_filtered_count() {
-        let segs = build_status_segments(2, true, 5, SelectionSummary::default(), None);
+        let segs = build_status_segments(2, true, 5, SelectionSummary::default(), None, None);
         assert_eq!(
             segs[0],
             StatusSegment::ItemsFiltered {
@@ -871,7 +948,7 @@ mod tests {
             size: 2048,
             has_file: true,
         };
-        let segs = build_status_segments(5, false, 5, sel, None);
+        let segs = build_status_segments(5, false, 5, sel, None, None);
         assert_eq!(
             segs[1],
             StatusSegment::Selection {
@@ -889,15 +966,157 @@ mod tests {
             size: 0,
             has_file: false,
         };
-        let segs = build_status_segments(5, false, 5, sel, None);
+        let segs = build_status_segments(5, false, 5, sel, None, None);
         assert_eq!(segs[1], StatusSegment::SelectionSimple { count: 3 });
+    }
+
+    // ─── フォルダーサイズの表示所属（#39・レビュー指摘 P2） ─────────────────────────
+    //
+    // Part 0 の他のセグメントはすべて「アクティブペインのアクティブタブ」の話なので、そこへ
+    // 別の場所の合計を混ぜてはいけない。移動では捨てるのに切替では残る、という穴を塞ぐ。
+
+    /// 走査中／計算済みの状態を、指定のペイン・タブ所属で据える。
+    fn with_measurement(state: &mut WindowState, pane_index: usize, view_id: ViewId) {
+        use crate::presentation::windows::window_state::FolderSizeState;
+        state.ui.folder_size = Some(FolderSizeState {
+            job_id: crate::application::job_manager::JobId::from_raw(1),
+            pane_index,
+            view_id,
+            collected: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            totals: crate::application::folder_size::FolderSizeTotals {
+                bytes: 4_096,
+                ..Default::default()
+            },
+            running: false,
+        });
+    }
+
+    /// 投入元のペイン・タブを見ているときは出る（基準となる正常系）。
+    #[test]
+    fn folder_size_segment_shows_for_the_originating_pane_and_tab() {
+        let mut state = create_test_state();
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        with_measurement(&mut state, 0, view_id);
+
+        assert_eq!(folder_size_segment(&state), Some((4_096, false, false)));
+    }
+
+    /// 別ペインをアクティブにしたら出さない。件数・選択・空き容量は右ペインの値なのに
+    /// フォルダーサイズだけ左ペインの値、という混在を作らないため。別ペインの移動では
+    /// 意図的に破棄しない（#1106 と同じ扱い）ので、ここで止めないと実際に混ざる。
+    #[test]
+    fn folder_size_segment_is_hidden_while_another_pane_is_active() {
+        let mut state = create_test_state();
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        with_measurement(&mut state, 0, view_id);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.active_pane_index = 1;
+
+        assert_eq!(folder_size_segment(&state), None);
+    }
+
+    /// 同じペインでも別タブへ切り替えたら出さない。タブ切替は `active_tab_index` を変えて
+    /// `refresh_pane`（`NavKind::Replace`）するだけなので、ナビゲーション側の破棄には掛からない。
+    #[test]
+    fn folder_size_segment_is_hidden_after_a_tab_switch() {
+        let mut state = create_test_state();
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        with_measurement(&mut state, 0, view_id);
+
+        let switched = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\")));
+        state.ui.pane_manager.panes[0].active_tab_index = switched;
+        assert_ne!(
+            state.ui.pane_manager.panes[0].active_tab().view_id,
+            view_id,
+            "切替後は別タブを指しているべき"
+        );
+
+        assert_eq!(folder_size_segment(&state), None);
+
+        // 戻れば同じ場所の話に戻るので、また出る（破棄ではなく非表示であることの担保）。
+        state.ui.pane_manager.panes[0].active_tab_index = 0;
+        assert_eq!(folder_size_segment(&state), Some((4_096, false, false)));
+    }
+
+    /// フォルダーサイズ（#39）は計算したときだけ出る。走査中と結果、そして但し書きの要否が
+    /// セグメントの値として区別されること——文言の出し分けはここが単一の判断点で、
+    /// 潰すと中断・不完全な結果が確定値と同じ見た目になる。
+    #[test]
+    fn build_segments_distinguishes_folder_size_states() {
+        let none = build_status_segments(5, false, 5, SelectionSummary::default(), None, None);
+        assert!(
+            !none
+                .iter()
+                .any(|s| matches!(s, StatusSegment::FolderSize { .. })),
+            "計算していないうちは出さない"
+        );
+
+        let computing = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            Some((1024, true, false)),
+            None,
+        );
+        assert_eq!(
+            computing[1],
+            StatusSegment::FolderSize {
+                size: 1024,
+                computing: true,
+                partial: false
+            }
+        );
+
+        let partial = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            Some((1024, false, true)),
+            None,
+        );
+        assert_eq!(
+            partial[1],
+            StatusSegment::FolderSize {
+                size: 1024,
+                computing: false,
+                partial: true
+            }
+        );
+    }
+
+    /// フォルダーサイズは選択セグメントの後、ディスク容量の前に並ぶ（#39）。並び順は
+    /// 「件数 → 選択 → 計算結果 → 空き容量」で、選択の合計サイズ（ファイルのみ）と
+    /// 隣り合うことに意味がある。
+    #[test]
+    fn build_segments_places_folder_size_between_selection_and_disk() {
+        let sel = SelectionSummary {
+            count: 2,
+            size: 2048,
+            has_file: true,
+        };
+        let segs =
+            build_status_segments(5, false, 5, sel, Some((4096, false, false)), Some((1, 2)));
+
+        assert!(matches!(segs[0], StatusSegment::Items { .. }));
+        assert!(matches!(segs[1], StatusSegment::Selection { .. }));
+        assert!(matches!(segs[2], StatusSegment::FolderSize { .. }));
+        assert!(matches!(segs[3], StatusSegment::Disk { .. }));
     }
 
     /// ディスク容量は取得できたときだけ末尾に付き、None なら出ない（非対応FSで非表示）。
     #[test]
     fn build_segments_disk_only_when_available() {
-        let with =
-            build_status_segments(5, false, 5, SelectionSummary::default(), Some((100, 200)));
+        let with = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            None,
+            Some((100, 200)),
+        );
         assert_eq!(
             with.last(),
             Some(&StatusSegment::Disk {
@@ -906,7 +1125,7 @@ mod tests {
             })
         );
 
-        let without = build_status_segments(5, false, 5, SelectionSummary::default(), None);
+        let without = build_status_segments(5, false, 5, SelectionSummary::default(), None, None);
         assert!(
             !without
                 .iter()

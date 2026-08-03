@@ -139,7 +139,8 @@ sequenceDiagram
 ```
 
 - **注意:** 結果データを専用バリアントで運ぶジョブ（`ListDirectoryJob` / `TreeExpansionJob` /
-  `RoleResolveJob` / `SortJob` / `PreviewJob` / `ShortcutResolveJob` / `DuplicateNameResolveJob`）も
+  `RoleResolveJob` / `SortJob` / `PreviewJob` / `ShortcutResolveJob` / `DuplicateNameResolveJob` /
+  `FolderSizeJob`）も
   `run_job` が必ず `notify_complete` を呼ぶため `FileOpComplete` は届くが、
   `handle_file_op_complete` は `op_type` を見て早期 return する。進捗ダイアログにも processing
   カウントにも全ペイン再列挙にも載せない（載せると再列挙 → 読み取り系ジョブ再投入 → 完了 →
@@ -151,6 +152,11 @@ sequenceDiagram
   `completion_route(op_type)` を見るだけで列挙を持たないため、新しいジョブを足したときの
   載せ忘れ（#1098 で `SORT` が落ちた穴）が起きない。同じ Concurrent レーンでも
   `ApplyViewPropsJob` / `SyncScanJob` は `Generic` で、進捗ダイアログとそのキャンセルを使う。
+- **`FolderSizeJob`（#39）だけは専用バリアントが完了時以外にも飛ぶ。**
+  `AppMessage::FolderSizeUpdate` は走査中の途中経過（`FolderSizePhase::Running`、100ms で間引く）・
+  完了（`Finished`）・中断（`Cancelled`）の 3 局面を同じバリアントで運び、受信側
+  （`FolderSizeController::handle_update`）は in-flight の `JobId` と一致するものだけ採用する。
+  進捗ダイアログを使わないため、キャンセルはダイアログのボタンではなく移動・再要求が起こす。
 
 - **関連ファイル:**
   - ディスパッチ: [`src/presentation/command_handler/file_ops.rs`](../../src/presentation/command_handler/file_ops.rs)

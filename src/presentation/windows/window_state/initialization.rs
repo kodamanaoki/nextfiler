@@ -64,6 +64,7 @@ impl WindowState {
         duplicate_name_resolved_notifier: Arc<
             dyn crate::application::job_manager::DuplicateNameResolvedNotifier,
         >,
+        folder_size_notifier: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
         auth_services: Arc<AuthServices>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
@@ -267,6 +268,7 @@ impl WindowState {
             pending_apply_view_props: Default::default(),
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
+            folder_size: None,
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             last_focused_hwnd: None,
@@ -305,6 +307,7 @@ impl WindowState {
             preview_ready_notifier,
             shortcut_resolved_notifier,
             duplicate_name_resolved_notifier,
+            folder_size_notifier,
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),

@@ -1,9 +1,9 @@
 use crate::application::job_manager::{
-    DuplicateNameResolvedNotifier, DuplicateNameResolvedPayload, FileOperationNotifier, JobId,
-    ListDirCompletion, ListDirPartial, ListDirectoryNotifier, PreviewReadyNotifier,
-    PreviewReadyPayload, RoleResolvedNotifier, RoleResolvedPayload, ShortcutResolvedNotifier,
-    ShortcutResolvedPayload, SortDoneCompletion, SortDoneNotifier, TransferUndoInfo,
-    TreeExpansionCompletion, TreeExpansionNotifier,
+    DuplicateNameResolvedNotifier, DuplicateNameResolvedPayload, FileOperationNotifier,
+    FolderSizeNotifier, FolderSizeUpdate, JobId, ListDirCompletion, ListDirPartial,
+    ListDirectoryNotifier, PreviewReadyNotifier, PreviewReadyPayload, RoleResolvedNotifier,
+    RoleResolvedPayload, ShortcutResolvedNotifier, ShortcutResolvedPayload, SortDoneCompletion,
+    SortDoneNotifier, TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
@@ -193,6 +193,19 @@ impl DuplicateNameResolvedNotifier for FileOperationWindowsNotifier {
         post_app_message(
             HWND(hwnd_val as *mut _),
             AppMessage::DuplicateNameResolved(payload),
+        );
+    }
+}
+
+impl FolderSizeNotifier for FileOperationWindowsNotifier {
+    fn notify_folder_size(&self, payload: FolderSizeUpdate) {
+        let hwnd_val = self.hwnd.load(Ordering::Relaxed);
+        if hwnd_val == 0 {
+            return;
+        }
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::FolderSizeUpdate(payload),
         );
     }
 }

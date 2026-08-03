@@ -110,7 +110,7 @@
 
 ### アイコン以外のロール解決（#1105）
 
-ロール解決に載るのはアイコンだけではありません。1 アイテム単位の I/O が要る**列の値**も同じ経路で解決し、結果は `apply_resolved_cell_text(source_id, column, text)` でビュー側の `cell_overrides`（安定 ID × 列）へ格納されます。renderer は `effective_cell_text()` で、`ColumnDef.resolved_role` が `Some` の列だけこのサイドテーブルから引きます（`ItemRoles` は `FileItem` から同期的に導ける値専用）。現在の実例は「状態」列（クラウド同期状態）です。
+ロール解決に載るのはアイコンだけではありません。1 アイテム単位の I/O が要る**列の値**も同じ経路で解決し、結果は `apply_resolved_cell_text(source_id, column, text)` でビュー側の `cell_overrides`（安定 ID × 列）へ格納されます。renderer は `effective_cell_text()` でこのサイドテーブルを**どの列でも先に見ます**。値が無いときだけ、`ColumnDef.resolved_role` が `Some` の列は空セル、`None` の列は `ItemRoles` から引きます。実例は「状態」列（クラウド同期状態、#1105）と、サイズ列に載るフォルダーサイズ計算の結果（#39）です。後者は行データが常に ` <dir>` なので、行データ優先のままでは出す先がありません。
 
 ロール種別ごとに**ビュー単位の投入ゲート**があり、必要なビューでだけ投入します。`Icon` は常時、`Thumbnail` はグリッド表示のビューだけ（#534）、`SyncStatus` は詳細表示で「状態」列が可視のビューだけ（#1105）。ゲートはナビ完了・**ストリーミング列挙の初回バッチ**・列トグル・表示モード切替の 4 経路で追随させます。初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで残ります。
 
@@ -330,7 +330,7 @@
 | `viewport_range()` | 現在の可視範囲を返す |
 | `apply_resolved_icon(source_id, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引, #898）を 1 行へ反映 |
 | `apply_resolved_thumbnail(source_id, thumb)` | サムネイルを LRU へ格納し、**退避された安定 ID の一覧を返す**（#534） |
-| `apply_resolved_cell_text(source_id, column, text)` | 非同期解決のセルテキストを 1 行 1 列へ反映（#1105） |
+| `apply_resolved_cell_text(source_id, column, text)` | 後から求めたセルテキストを 1 行 1 列へ反映（#1105 / #39）。どの列でも行データより優先される |
 | `custom_icon_from_svg(res_id)` | SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656） |
 
 ### 列

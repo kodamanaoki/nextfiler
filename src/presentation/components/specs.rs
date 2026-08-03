@@ -101,10 +101,14 @@ pub trait ListViewOperation {
     ) -> Vec<usize> {
         Vec::new()
     }
-    /// 非同期に解決されたセルテキストを 1 行 1 列へ反映する（「状態」列, #1105）。`source_id` は
-    /// モデルの安定 ID。空文字は「値なし」＝空セルとして扱う。値を `ItemRoles` から同期的に導けない
-    /// 列（[`columns::resolved_role`](crate::presentation::itemviews::columns::resolved_role) が
-    /// `Some`）専用で、他の列の表示には影響しない。既定は no-op。
+    /// 非同期に解決されたセルテキストを 1 行 1 列へ反映する（「状態」列 #1105 / サイズ列 #39）。
+    /// `source_id` はモデルの安定 ID。空文字は「値なし」＝空セルとして扱う。
+    ///
+    /// 値を `ItemRoles` から同期的に導けない列（[`columns::resolved_role`] が `Some`）だけでなく、
+    /// **後から求めた値で上書きしたい列**にも使う（フォルダーサイズ計算はサイズ列の ` <dir>` を
+    /// 差し替える）。載せた値は再列挙（`set_model`）と差分適用で消える。既定は no-op。
+    ///
+    /// [`columns::resolved_role`]: crate::presentation::itemviews::columns::resolved_role
     fn apply_resolved_cell_text(
         &self,
         _source_id: usize,

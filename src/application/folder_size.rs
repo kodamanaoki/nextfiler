@@ -1,0 +1,465 @@
+//! フォルダーサイズのオンデマンド計算（#39）。
+//!
+//! 一覧が持つ `FileItem::size` は**そのフォルダー自身のサイズ**（多くの FS で 0）でしかない。
+//! 「このフォルダーは何バイトか」を答えるには配下を全部列挙して足すしかなく、それは
+//! ネットワーク越しでは数十秒かかりうる。だから UI スレッドでは決してやらず、
+//! [`FolderSizeJob`](crate::application::job_manager::FolderSizeJob) から呼ぶ
+//! （`Path::exists()` ひとつで SMB が 47 秒ブロックした #1198 と同じ轍）。
+//!
+//! 列挙しかしないので、`list_directory` を持つ FS すべて（ローカル / アーカイブ内 /
+//! クラウド / 接続型）でそのまま動く。
+//!
+//! **reparse point（ジャンクション / シンボリックリンク）は降りない。** `LocalFileSystem` は
+//! ジャンクションも通常の `Directory` として返すため、辿ると junction cycle
+//! （例: `C:\Users\...\Application Data`）で走査が終わらない。加えて実体を二重に数えることに
+//! なる（リンク先は本来の場所でも数えられる）。飛ばした件数は
+//! [`FolderSizeTotals::skipped_links`] に残し、黙って落とさない。
+//!
+//! ただし**ユーザーが明示的に選んだ起点だけは、それ自体が reparse point でも 1 回降りる**。
+//! 「このジャンクションの中身は何バイトか」と尋ねられて 0 と答えるのは答えになっていない。
+//! 起点の中で出会う reparse point は上の規則どおり飛ばすので、循環には入らない。
+
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileSystem, FileType, VecSink};
+use crate::domain::virtual_path::VirtualPath;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 集計の対象 1 件（選択項目 1 つ）。
+///
+/// 表示名を運ぶのはパスから導けない FS があるため（Google Drive の `gdrive://{id}`。#467 と
+/// 同じ理由）。`size` は一覧が持つ値で、ファイルのときだけ意味を持つ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderSizeTarget {
+    pub path: VirtualPath,
+    pub name: String,
+    /// 一覧が持つサイズ。フォルダーでは無意味（走査して求め直す）。
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+/// 集計結果。
+///
+/// `bytes` 以外を持つのは、数字が何を含んで何を含まないかを言えるようにするため。
+/// エクスプローラーの「サイズ」と食い違ったとき、読めなかった枝があったのか、リンクを
+/// 飛ばしたのかが分からないと、ユーザーはどちらが正しいのか判断できない。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FolderSizeTotals {
+    /// 合計バイト数（ファイルのサイズの総和）。
+    pub bytes: u64,
+    /// 数えたファイル数。
+    pub files: usize,
+    /// 数えたフォルダー数（起点自身は含まない）。
+    pub dirs: usize,
+    /// 列挙に失敗して走査できなかったフォルダーの件数（アクセス拒否・通信断など）。
+    /// その枝のバイト数は `bytes` に入っていない。
+    pub unreadable: usize,
+    /// 降りずに飛ばした reparse point の件数（モジュールドキュメント参照）。
+    pub skipped_links: usize,
+}
+
+impl FolderSizeTotals {
+    /// 別の集計結果を足し込む（対象が複数ある場合の総計用）。
+    pub fn add(&mut self, other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.files += other.files;
+        self.dirs += other.dirs;
+        self.unreadable += other.unreadable;
+        self.skipped_links += other.skipped_links;
+    }
+
+    /// 数字に但し書きが要るか（読めなかった枝・飛ばしたリンクがあるか）。
+    pub fn is_partial(&self) -> bool {
+        self.unreadable > 0 || self.skipped_links > 0
+    }
+}
+
+/// 対象 1 件の結果。
+///
+/// **1 件の失敗でバッチを捨てない**（#643 の `FileHashEntry` と同じ判断）。読めないフォルダーが
+/// 混ざっても他の対象の結果は返し、失敗は文言として残す。`AppError` は `Clone` できず、
+/// UI スレッドへ渡すにはどのみち文字列化が要る。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderSizeEntry {
+    pub target: FolderSizeTarget,
+    pub outcome: Result<FolderSizeTotals, String>,
+}
+
+/// `root` 配下を再帰的に列挙し、合計サイズを求める。
+///
+/// - `cancel` が立ったら [`AppError::OperationCancelled`] で抜ける。判定はフォルダー境界ごとで、
+///   `list_directory` にもトークンを渡すのでバッチ境界でも効く。
+/// - **起点自身が列挙できないときだけ `Err`** を返す。「サイズが分からなかった」と
+///   「配下の一部が読めなかった」は別物で、後者は [`FolderSizeTotals::unreadable`] に数えて
+///   走査を続ける（読めた分の合計は返す価値がある）。
+/// - `progress` にはフォルダーを 1 つ読み終えるたびに、その時点の累計を渡す。呼び出し側が
+///   間引く前提で、ここでは間引かない。
+///
+/// 再帰ではなく明示スタックで持つのは、深い階層でネイティブスタックを溢れさせないため
+/// （アーカイブやクラウドのパスは Windows のパス長制限に縛られない）。
+pub fn measure_tree(
+    fs: &dyn FileSystem,
+    root: &VirtualPath,
+    cancel: Option<&AtomicBool>,
+    progress: &dyn Fn(FolderSizeTotals),
+) -> Result<FolderSizeTotals, AppError> {
+    let mut totals = FolderSizeTotals::default();
+    let mut pending = vec![root.clone()];
+    // 起点だけは扱いが違う（列挙失敗が `Err`）。最初に取り出す 1 つがそれ。
+    let mut root_pending = true;
+
+    while let Some(dir) = pending.pop() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(AppError::OperationCancelled);
+        }
+        let is_root = std::mem::replace(&mut root_pending, false);
+
+        let mut sink = VecSink::default();
+        match fs.list_directory(&dir.to_fs_path(), &mut sink, cancel) {
+            Ok(()) => {}
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            Err(e) if is_root => return Err(e),
+            Err(_) => {
+                totals.unreadable += 1;
+                continue;
+            }
+        }
+
+        for item in sink.items {
+            if item.file_type == FileType::ParentDir {
+                continue;
+            }
+            if item.is_reparse_point() {
+                totals.skipped_links += 1;
+                continue;
+            }
+            if item.file_type.is_dir() {
+                totals.dirs += 1;
+                // 子の導出はダブルクリック・ナビゲートと同一（`ApplyViewPropsJob` と同じ単一ソース）。
+                pending.push(dir.child_for_listing_item(&item.path.to_string_lossy(), &item.name));
+            } else {
+                totals.files += 1;
+                totals.bytes = totals.bytes.saturating_add(item.size);
+            }
+        }
+        progress(totals);
+    }
+
+    Ok(totals)
+}
+
+/// 対象 1 件を測る。フォルダーは [`measure_tree`] で走査し、ファイルは一覧が持つサイズを返す。
+///
+/// ファイルを混ぜて選べるのは「選択したものの合計は何バイトか」に答えるため。ファイル側で
+/// 改めて `get_item` を叩かないのは、一覧の値で足りるうえ、クラウドでは 1 件 1 往復になるため。
+pub fn measure_target(
+    fs: &dyn FileSystem,
+    target: &FolderSizeTarget,
+    cancel: Option<&AtomicBool>,
+    progress: &dyn Fn(FolderSizeTotals),
+) -> Result<FolderSizeTotals, AppError> {
+    if !target.is_dir {
+        return Ok(FolderSizeTotals {
+            bytes: target.size,
+            files: 1,
+            ..Default::default()
+        });
+    }
+    measure_tree(fs, &target.path, cancel, progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::FileItem;
+    use crate::tests::mocks::MockFileSystem;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// reparse point の属性ビット（`FILE_ATTRIBUTE_REPARSE_POINT`）。
+    const REPARSE: u32 = 0x0000_0400;
+
+    fn vpath(path: &str) -> VirtualPath {
+        VirtualPath::from_physical(PathBuf::from(path))
+    }
+
+    fn file(name: &str, parent: &str, size: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(parent).join(name),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    fn dir_with(name: &str, parent: &str, attributes: u32) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(parent).join(name),
+            FileType::Directory,
+            0,
+            None,
+            attributes,
+        )
+    }
+
+    fn dir(name: &str, parent: &str) -> FileItem {
+        dir_with(name, parent, 0)
+    }
+
+    fn measure(fs: &MockFileSystem, root: &str) -> Result<FolderSizeTotals, AppError> {
+        measure_tree(fs, &vpath(root), None, &|_| {})
+    }
+
+    /// 配下を再帰的に足し合わせること。深さ 2 まで降り、途中のフォルダー自身は 0 のまま
+    /// （フォルダーの `size` を足してしまうと二重計上になる）。
+    #[test]
+    fn sums_file_sizes_recursively() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10), dir("sub", r"C:\root")],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\sub"),
+            vec![
+                file("b.txt", r"C:\root\sub", 20),
+                dir("deep", r"C:\root\sub"),
+            ],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\sub\deep"),
+            vec![file("c.txt", r"C:\root\sub\deep", 30)],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 60, "全階層のファイルを足すべき");
+        assert_eq!(totals.files, 3);
+        assert_eq!(totals.dirs, 2, "起点自身は数えない");
+        assert!(!totals.is_partial());
+    }
+
+    /// `..` は数えない。数えると親フォルダーが子として混ざり、走査が親側へ広がる。
+    #[test]
+    fn parent_dir_entry_is_ignored() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                FileItem::new(
+                    "..".to_string(),
+                    PathBuf::from(r"C:\"),
+                    FileType::ParentDir,
+                    0,
+                    None,
+                    0,
+                ),
+                file("a.txt", r"C:\root", 10),
+            ],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 10);
+        assert_eq!(totals.dirs, 0, "`..` をフォルダーとして数えてはならない");
+    }
+
+    /// 配下の 1 枝が読めなくても、読めた分の合計は返す。飛ばした枝は数える
+    /// （黙って落とすと、実際より小さい数字が正しい顔で出る）。
+    #[test]
+    fn unreadable_branch_is_counted_and_walk_continues() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                file("a.txt", r"C:\root", 10),
+                dir("denied", r"C:\root"),
+                dir("ok", r"C:\root"),
+            ],
+        );
+        // `denied` は登録しない＝列挙が `PathNotFound` で失敗する。
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\ok"),
+            vec![file("b.txt", r"C:\root\ok", 5)],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 15, "読めた枝の合計は返すべき");
+        assert_eq!(totals.unreadable, 1);
+        assert!(totals.is_partial(), "但し書きが要る状態のはず");
+    }
+
+    /// 起点そのものが読めないのは `Err`。配下の失敗（上のテスト）とは別物で、
+    /// 0 バイトとして返すと「空のフォルダー」と区別が付かない。
+    #[test]
+    fn unreadable_root_is_an_error() {
+        let fs = MockFileSystem::new(vec![]);
+        let err = measure(&fs, r"C:\missing").unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "実際: {err:?}");
+    }
+
+    /// reparse point は降りずに数える。辿ると junction cycle で終わらないうえ、
+    /// リンク先の実体を二重に数えることになる。
+    #[test]
+    fn reparse_points_are_skipped_not_followed() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                file("a.txt", r"C:\root", 10),
+                dir_with("junction", r"C:\root", REPARSE),
+            ],
+        );
+        // 辿ってしまった場合にだけ効く中身。件数で気付けるよう十分大きくしておく。
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\junction"),
+            vec![file("huge.bin", r"C:\root\junction", 1_000_000)],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 10, "リンクの先を数えてはならない");
+        assert_eq!(totals.skipped_links, 1);
+        assert_eq!(totals.dirs, 0, "降りないフォルダーは数に入れない");
+        assert!(
+            !fs.get_calls()
+                .contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
+                    r"C:\root\junction"
+                ))),
+            "reparse point を列挙してはならない"
+        );
+    }
+
+    /// ユーザーが明示的に選んだ起点は、それ自体が reparse point でも 1 回は降りる。
+    /// 「このジャンクションの中身は何バイトか」に 0 と答えるのは答えになっていない。
+    #[test]
+    fn an_explicitly_chosen_reparse_point_root_is_measured() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\link"),
+            vec![file("a.txt", r"C:\link", 42)],
+        );
+
+        let target = FolderSizeTarget {
+            path: vpath(r"C:\link"),
+            name: "link".to_string(),
+            size: 0,
+            is_dir: true,
+        };
+        let totals = measure_target(&fs, &target, None, &|_| {}).unwrap();
+        assert_eq!(totals.bytes, 42);
+    }
+
+    /// ファイルは走査せず一覧のサイズをそのまま使う（クラウドで 1 件 1 往復にしない）。
+    #[test]
+    fn a_file_target_uses_the_listed_size_without_listing() {
+        let fs = MockFileSystem::new(vec![]);
+        let target = FolderSizeTarget {
+            path: vpath(r"C:\root\a.txt"),
+            name: "a.txt".to_string(),
+            size: 123,
+            is_dir: false,
+        };
+
+        let totals = measure_target(&fs, &target, None, &|_| {}).unwrap();
+        assert_eq!(totals.bytes, 123);
+        assert_eq!(totals.files, 1);
+        assert!(
+            fs.get_calls().is_empty(),
+            "ファイルのために FS を叩いてはならない: {:?}",
+            fs.get_calls()
+        );
+    }
+
+    /// 既に立っているキャンセルは 1 フォルダーも列挙せずに抜ける。
+    #[test]
+    fn cancellation_aborts_before_listing() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10)],
+        );
+        let cancel = AtomicBool::new(true);
+
+        let err = measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {}).unwrap_err();
+        assert!(matches!(err, AppError::OperationCancelled));
+        assert!(fs.get_calls().is_empty(), "キャンセル時は列挙しない");
+    }
+
+    /// 走査の途中で立ったキャンセルもフォルダー境界で効く。**残りの枝を読まない**ことまで見る
+    /// （キャンセルが効かなければ `sub` が列挙され、呼び出し記録に現れる）。
+    #[test]
+    fn cancellation_aborts_midway() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![dir("sub", r"C:\root"), file("a.txt", r"C:\root", 10)],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\sub"),
+            vec![file("b.txt", r"C:\root\sub", 20)],
+        );
+        let cancel = AtomicBool::new(false);
+
+        let err = measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {
+            cancel.store(true, Ordering::Relaxed);
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::OperationCancelled));
+        assert!(
+            !fs.get_calls()
+                .contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
+                    r"C:\root\sub"
+                ))),
+            "キャンセル後に残りの枝を読んではならない"
+        );
+    }
+
+    /// 進捗はフォルダーを読み終えるたびに、その時点の累計で届く。
+    #[test]
+    fn progress_reports_running_totals_per_folder() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10), dir("sub", r"C:\root")],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\sub"),
+            vec![file("b.txt", r"C:\root\sub", 20)],
+        );
+
+        let seen = Mutex::new(Vec::new());
+        let totals = measure_tree(&fs, &vpath(r"C:\root"), None, &|t| {
+            seen.lock().unwrap().push(t.bytes)
+        })
+        .unwrap();
+
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen, vec![10, 30], "フォルダーごとに累計が届くべき");
+        assert_eq!(seen.last().copied(), Some(totals.bytes));
+    }
+
+    /// 複数対象の総計は各結果の足し合わせで、但し書きの根拠も伝播する。
+    #[test]
+    fn totals_add_up_across_targets() {
+        let mut sum = FolderSizeTotals::default();
+        sum.add(FolderSizeTotals {
+            bytes: 10,
+            files: 1,
+            ..Default::default()
+        });
+        sum.add(FolderSizeTotals {
+            bytes: 20,
+            files: 2,
+            dirs: 1,
+            unreadable: 1,
+            skipped_links: 0,
+        });
+
+        assert_eq!(sum.bytes, 30);
+        assert_eq!(sum.files, 3);
+        assert_eq!(sum.dirs, 1);
+        assert_eq!(sum.unreadable, 1);
+        assert!(sum.is_partial(), "1 つでも不完全なら総計も不完全");
+    }
+}
