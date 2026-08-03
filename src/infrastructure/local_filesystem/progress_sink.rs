@@ -1,8 +1,10 @@
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
+use crate::infrastructure::local_filesystem::total_bytes::{ScanStatus, TotalBytesScan};
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     Win32::{
@@ -35,8 +37,8 @@ pub struct ProgressSink {
     progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
     state: RefCell<SinkState>,
     capture: Option<TransferCapture>,
-    /// 転送対象の実バイト総量（分かっている場合のみ, #904）。
-    job_total_bytes: Option<u64>,
+    /// 転送対象の実バイト総量の算出（#904 / #1234）。転送を伴わない操作（削除）は `None`。
+    total_bytes_scan: Option<Arc<TotalBytesScan>>,
 }
 
 impl ProgressSink {
@@ -51,7 +53,7 @@ impl ProgressSink {
         cancellation_token: Option<*const AtomicBool>,
         progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
         capture: Option<TransferCapture>,
-        job_total_bytes: Option<u64>,
+        total_bytes_scan: Option<Arc<TotalBytesScan>>,
     ) -> Self {
         Self {
             cancellation_token,
@@ -62,7 +64,7 @@ impl ProgressSink {
                 current_item_name: String::new(),
             }),
             capture,
-            job_total_bytes,
+            total_bytes_scan,
         }
     }
 
@@ -173,16 +175,24 @@ impl ProgressSink {
     /// そこで単位そのものではなく **比率**を実バイト総量へ掛け戻す。比率を使うので
     /// 32 KiB という粒度に依存せず、固定費のぶんだけ途中経過が僅かに先行するだけで済む。
     ///
-    /// 総バイト量が分からない転送（フォルダーを含む場合。再帰走査が要る）は `0` を返し、
-    /// 従来どおりバイト進捗なしとして扱う。
+    /// フォルダーを含む転送は総量の確定に再帰走査が要り、それを待つと転送開始が遅れる
+    /// （#1198）。走査中は [`ByteProgressScope::Calculating`] を返して「まだ分母が無い」
+    /// ことを示し、確定した時点から `Job` へ切り替わる（#1234）。走査を諦めた場合と、
+    /// そもそも総量を持たない操作（削除）は従来どおり `Item` の 0＝バイト進捗なし。
     fn bytes_for(&self, work_total: usize, work_done: usize) -> (u64, u64, ByteProgressScope) {
-        match self.job_total_bytes {
-            Some(total_bytes) if work_total > 0 => {
+        let Some(scan) = &self.total_bytes_scan else {
+            return (0, 0, ByteProgressScope::Item);
+        };
+        match scan.status() {
+            ScanStatus::Ready(total_bytes) if work_total > 0 => {
                 let done = (total_bytes as u128 * work_done.min(work_total) as u128
                     / work_total as u128) as u64;
                 (total_bytes, done, ByteProgressScope::Job)
             }
-            _ => (0, 0, ByteProgressScope::Item),
+            // 総量は分かっているが作業単位がまだ来ていない（Pre*Item だけの段階）。
+            ScanStatus::Ready(_) => (0, 0, ByteProgressScope::Item),
+            ScanStatus::Scanning => (0, 0, ByteProgressScope::Calculating),
+            ScanStatus::Unavailable => (0, 0, ByteProgressScope::Item),
         }
     }
 
@@ -350,5 +360,62 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
 
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::local_filesystem::total_bytes::{scanning_handle, settled_handle};
+
+    fn sink(scan: Option<Arc<TotalBytesScan>>) -> ProgressSink {
+        ProgressSink::with_capture(None, None, None, scan)
+    }
+
+    #[test]
+    fn ready_total_is_scaled_by_the_work_ratio() {
+        // 作業単位の比率（1/4）を実バイト総量へ掛け戻す（#904）。
+        let sink = sink(Some(settled_handle(Some(1000))));
+        assert_eq!(
+            sink.bytes_for(4, 1),
+            (1000, 250, ByteProgressScope::Job),
+            "確定済みの総量から Job スコープのバイト進捗を出すべき"
+        );
+    }
+
+    #[test]
+    fn scanning_is_reported_as_calculating_not_as_no_progress() {
+        // ここが `Item` に落ちると、値の出ない転送と見分けが付かず UI は黙るしかない。
+        // 走査中であることを通知するのが #1234 の要点。
+        let sink = sink(Some(scanning_handle()));
+        assert_eq!(sink.bytes_for(4, 1), (0, 0, ByteProgressScope::Calculating));
+    }
+
+    #[test]
+    fn giving_up_on_the_scan_falls_back_to_no_byte_progress() {
+        // 時間予算切れ・中止・合計 0 バイト。#904 以前と同じ「速度も残り時間も出ない」。
+        let sink = sink(Some(settled_handle(None)));
+        assert_eq!(sink.bytes_for(4, 1), (0, 0, ByteProgressScope::Item));
+    }
+
+    #[test]
+    fn a_known_total_without_work_units_yet_is_not_job_scoped() {
+        // Pre*Item だけが届いた段階（作業単位ゼロ）。比率が無いので割合を作れない。
+        let sink = sink(Some(settled_handle(Some(1000))));
+        assert_eq!(sink.bytes_for(0, 0), (0, 0, ByteProgressScope::Item));
+    }
+
+    #[test]
+    fn operations_without_a_scan_report_no_byte_progress() {
+        // 削除（`crud`）はバイトを運ばないので走査を持たない。
+        let sink = sink(None);
+        assert_eq!(sink.bytes_for(4, 1), (0, 0, ByteProgressScope::Item));
+    }
+
+    #[test]
+    fn processed_never_exceeds_the_total() {
+        // `UpdateProgress` は完了時に work_done > work_total を送ってくることがある。
+        let sink = sink(Some(settled_handle(Some(1000))));
+        assert_eq!(sink.bytes_for(4, 9), (1000, 1000, ByteProgressScope::Job));
     }
 }

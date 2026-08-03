@@ -10,6 +10,9 @@
 //!   累積量は差分を足し合わせて自前で持つ（減少を見たら「次のファイルに移った」と読む）。
 //! - [`ByteProgressScope::Ratio`] はバイトではない代用スケール（Graph サーバーサイド
 //!   コピーの百分率など）。速度に換算すると無意味な値になるので一切取り込まない。
+//! - [`ByteProgressScope::Calculating`] は総量の算出待ち（バイト値は 0）。走査が終わって
+//!   `Job` へ切り替わるまで**サンプルを 1 つも積まない**ので、窓は分母が判明した瞬間から
+//!   始まる。これにより「それまでに進んだぶん」を一気に足した初速の跳ねが起きない。
 //! - 残り時間は「残りバイト数が分かる」ときだけ出す。[`ByteProgressScope::Job`] なら
 //!   常に分かり、[`ByteProgressScope::Item`] は単一項目のジョブに限る（複数項目では
 //!   残りの項目が何バイトあるかを知る手段がない）。
@@ -157,7 +160,7 @@ fn remaining_bytes(info: &ProgressInfo) -> Option<u64> {
     let known = match info.byte_scope {
         ByteProgressScope::Job => true,
         ByteProgressScope::Item => info.total_items <= 1,
-        ByteProgressScope::Ratio => false,
+        ByteProgressScope::Ratio | ByteProgressScope::Calculating => false,
     };
     known.then(|| info.total_bytes.saturating_sub(info.processed_bytes))
 }
@@ -398,6 +401,47 @@ mod tests {
             "ファイル名の変化を項目の切り替わりと読んでいる: {} バイト/秒",
             rate.bytes_per_sec
         );
+    }
+
+    #[test]
+    fn switching_from_calculating_to_job_does_not_spike_the_first_speed() {
+        // フォルダーを含むローカル転送は、走査が終わるまで総量を持たない（#1234）。
+        // 分母が判明した最初の通知には「それまでに進んだぶん」が丸ごと載っているので、
+        // そこを 1 サンプル間の転送量として読むと初速が桁違いに跳ねる。走査中に
+        // サンプルを積まないことで、窓は分母が判明した瞬間から始まる。
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        let mb = 1u64 << 20;
+        let total = 100 * mb;
+        for ms in [0u64, 500, 1000, 1500] {
+            assert!(
+                est.observe(at(base, ms), &info(1, 0, 0, ByteProgressScope::Calculating))
+                    .is_none(),
+                "走査中は速度を出さない"
+            );
+        }
+        // 走査完了。この時点で既に 50 MiB 進んでいる。
+        assert!(
+            est.observe(
+                at(base, 2000),
+                &info(1, total, 50 * mb, ByteProgressScope::Job)
+            )
+            .is_none(),
+            "分母が判明した最初の 1 点では速度を出さない"
+        );
+        let rate = est
+            .observe(
+                at(base, 3000),
+                &info(1, total, 51 * mb, ByteProgressScope::Job),
+            )
+            .expect("速度が出る");
+        assert!(
+            (rate.bytes_per_sec - mb as f64).abs() < mb as f64 * 0.05,
+            "走査中の進捗を 1 サンプルぶんの転送量として数えている: {} バイト/秒",
+            rate.bytes_per_sec
+        );
+        // 残り 49 MiB を 1 MiB/秒 → 49 秒。
+        assert_eq!(rate.eta.map(|d| d.as_secs()), Some(49));
     }
 
     #[test]

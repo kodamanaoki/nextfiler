@@ -14,6 +14,7 @@ pub mod crud;
 pub mod progress_sink;
 pub mod query;
 pub mod shell_action;
+pub mod total_bytes;
 pub mod transfer;
 pub mod validation;
 pub mod win32_error_codes;
