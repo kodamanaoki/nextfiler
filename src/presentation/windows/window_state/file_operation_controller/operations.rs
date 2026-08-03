@@ -10,7 +10,9 @@ use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
 use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, SelectedEntry};
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
-use crate::presentation::windows::window_state::state::{PendingPasteMove, WindowState};
+use crate::presentation::windows::window_state::state::{
+    FrozenDragSource, PendingPasteMove, WindowState,
+};
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
     CreateKind, JobHistoryContext, OperationRecord, PendingCreateFile, UndoController,
@@ -1177,7 +1179,13 @@ impl FileOperationController {
     /// `submit_transfer` へ合流する。可否は [`evaluate_drop`] で門番する。
     pub fn handle_internal_drop(state: &mut WindowState, window: HWND, drop: PendingDrop) {
         // ソースは「いまフォーカス中の選択」（メニュー copy/move と同じ get_selected_items）。
-        let items = Self::get_selected_items(state);
+        // ただしスプリング遷移（#902）が起きていれば、遷移前に凍結したソースを使う——遷移で
+        // このペインの一覧・選択が作り直されているため、いま読むと別のファイルを転送する。
+        let frozen = state.ui.frozen_drag_source.take();
+        let items = match &frozen {
+            Some(f) => f.items.clone(),
+            None => Self::get_selected_items(state),
+        };
         if items.is_empty() {
             return;
         }
@@ -1185,7 +1193,10 @@ impl FileOperationController {
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         // pinned:// 一覧のローカルピンはローカル FS へ付け替える（#657）。クラウドピンは
         // ソースにできないため黙って無視（Eligible 以外を黙殺する本ハンドラのポリシーに合わせる）。
-        let Some(src_fs) = Self::transfer_source_fs(state, &paths) else {
+        let Some(src_fs) = (match &frozen {
+            Some(f) => f.transfer_fs.clone(),
+            None => Self::transfer_source_fs(state, &paths),
+        }) else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -1210,7 +1221,10 @@ impl FileOperationController {
         // ショートカットは Explorer でも作れる）ので、手前で弾くと `drop_effect_at` が Link を
         // 許可しているのに何も起きない。`handle_transfer_paths` と同じ門番だが、本ハンドラは
         // Eligible 以外を黙殺する方針なのでダイアログは出さない（可否はカーソルが提示済み）。
-        if Self::selection_contains_root(state) {
+        if frozen
+            .as_ref()
+            .map_or_else(|| Self::selection_contains_root(state), |f| f.contains_root)
+        {
             LayoutController::restore_focus(state);
             return;
         }
@@ -1239,7 +1253,10 @@ impl FileOperationController {
             } else {
                 crate::fl!("progress-operation-copy")
             });
-            let undo_src_dir = Some(Self::selection_src_parent(state));
+            let undo_src_dir = Some(match &frozen {
+                Some(f) => f.src_parent.clone(),
+                None => Self::selection_src_parent(state),
+            });
             Self::submit_transfer(
                 state,
                 is_move,
@@ -1433,6 +1450,38 @@ impl FileOperationController {
         }
     }
 
+    /// スプリング遷移（#902）の直前にドラッグソースを凍結する。既に凍結済みなら何もしない
+    /// （連続スプリングで**遷移後の**選択に上書きしてしまわないため——凍結は 1 ドラッグにつき 1 回）。
+    ///
+    /// 凍結するのは `drop_effect_at` / `handle_internal_drop` が選択から導いている材料一式で、
+    /// 各値は凍結が無いときとまったく同じ式で評価する。`CF_HDROP` 由来のドラッグ（ローカル・外部）は
+    /// これらを読まないため、凍結しても影響しない。
+    pub fn freeze_drag_source(state: &mut WindowState) {
+        if state.ui.frozen_drag_source.is_some() {
+            return;
+        }
+        let items = Self::get_selected_items(state);
+        if items.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let active_index = state.ui.pane_manager.active_pane_index;
+        state.ui.frozen_drag_source = Some(FrozenDragSource {
+            pane_fs: state.ui.pane_manager.panes[active_index].get_current_fs(),
+            transfer_fs: Self::transfer_source_fs(state, &paths),
+            contains_root: Self::selection_contains_root(state),
+            src_parent: Self::selection_src_parent(state),
+            items,
+        });
+    }
+
+    /// 凍結したドラッグソース（#902）を捨てる。**ドラッグ開始時に必ず呼ぶ**——これが凍結が
+    /// ドラッグ境界を跨がないことを保証する唯一の規約で、ドロップに至らず終わったドラッグ
+    /// （Esc・キャプチャ喪失・ビュー外での解放）の取りこぼしもここで吸収する。
+    pub fn clear_drag_source(state: &mut WindowState) {
+        state.ui.frozen_drag_source = None;
+    }
+
     /// 内部 D&D（#587）のカーソル可否連動用。対象ビュー上の座標とソース選択から、実際に投入される
     /// ドロップ効果を判定する（投入はしない）。`evaluate_drop` が許可するなら `Some(Copy/Move)`、
     /// 不可（対象解決不可・読取専用宛先・自己/子への move・冗長 no-op）なら `None` を返す。
@@ -1444,13 +1493,22 @@ impl FileOperationController {
         ctrl: bool,
         shift: bool,
     ) -> Option<DropEffectKind> {
-        let items = Self::get_selected_items(state);
+        // スプリング遷移（#902）後は凍結したソースで判定する（`handle_internal_drop` と同じ理由・
+        // 同じ材料。ここで生の選択を読むと、カーソルの可否表示と実際に投入されるものが食い違う）。
+        let frozen = state.ui.frozen_drag_source.clone();
+        let items = match &frozen {
+            Some(f) => f.items.clone(),
+            None => Self::get_selected_items(state),
+        };
         if items.is_empty() {
             return None;
         }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let active_index = state.ui.pane_manager.active_pane_index;
-        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+        let src_fs = match &frozen {
+            Some(f) => f.pane_fs.clone(),
+            None => state.ui.pane_manager.panes[active_index].get_current_fs(),
+        };
 
         let (target_dir, dest_fs) = Self::resolve_drop_target(state, target, x, y)?;
 
@@ -1464,7 +1522,10 @@ impl FileOperationController {
         // ルートは copy/move の転送元にできない（#1164）。`handle_internal_drop` が投入直前に
         // 弾くので、カーソルの可否も同じ条件で不可にしないと「許可カーソルの後に無反応」になる。
         // Link（上の分岐）は対象外——`.lnk` はルートを指せる。
-        if Self::selection_contains_root(state) {
+        if frozen
+            .as_ref()
+            .map_or_else(|| Self::selection_contains_root(state), |f| f.contains_root)
+        {
             return None;
         }
 

@@ -2277,6 +2277,7 @@ mod tests {
                 clipboard: Default::default(),
                 in_flight_shortcut: None,
                 in_flight_duplicate_name: None,
+                frozen_drag_source: None,
             },
             services: WindowServices {
                 job_manager: None,

@@ -285,6 +285,44 @@ pub struct UIState {
     /// ペイン 1 を移動したら、ペイン 0 の入力ダイアログが無言で開かなくなる」が起きる
     /// （解決中も UI が応答するようになった #1087 以降、その操作は現実に可能）。
     pub in_flight_duplicate_name: Option<(usize, crate::application::job_manager::JobId)>,
+
+    /// スプリング遷移（#902）の直前に凍結したドラッグソース。
+    ///
+    /// 選択由来ソースのドラッグ（クラウド/アーカイブの仮想ドラッグ #597・手動内部 D&D）は、
+    /// ドロップ時に**そのときのアクティブペインの選択**をソースとして読む。スプリング遷移は
+    /// そのペインの一覧・選択を作り直すため、凍結しないと「別のファイルが転送される」に化ける。
+    ///
+    /// 立てるのは [`FileOperationController::freeze_drag_source`] のみ（スプリング遷移の直前・
+    /// 1 ドラッグにつき 1 回）。読むのは `drop_effect_at` / `handle_internal_drop` の 2 箇所。
+    /// **クリアはドラッグ開始時に必ず行う**（[`FileOperationController::clear_drag_source`]）ので、
+    /// 凍結がドラッグ境界を跨ぐことはない。`CF_HDROP` 由来のドラッグ（ローカル・外部）は
+    /// ドラッグ開始時点でソースが確定しているため本値を読まない。
+    ///
+    /// [`FileOperationController::freeze_drag_source`]:
+    ///     crate::presentation::windows::window_state::FileOperationController::freeze_drag_source
+    /// [`FileOperationController::clear_drag_source`]:
+    ///     crate::presentation::windows::window_state::FileOperationController::clear_drag_source
+    pub frozen_drag_source: Option<FrozenDragSource>,
+}
+
+/// スプリング遷移（#902）の直前に凍結したドラッグソース一式。
+///
+/// 各フィールドは凍結時点で既存の導出式をそのまま評価した値で、凍結が無いときの挙動と 1 対 1 に
+/// 対応する（`pane_fs` と `transfer_fs` を分けて持つのはそのため——可否判定はアクティブペインの
+/// FS を、投入は `pinned://` 補正込みの FS を使う既存の食い違いを、そのまま写している）。
+#[derive(Clone)]
+pub struct FrozenDragSource {
+    /// 転送対象の `(パス, 表示名)`（`get_selected_items` の戻り値）。
+    pub items: Vec<(std::path::PathBuf, String)>,
+    /// 可否判定（`drop_effect_at`）が使うソース FS（アクティブペインの現在 FS）。
+    pub pane_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    /// 投入（`handle_internal_drop`）が使うソース FS（`transfer_source_fs` の結果）。
+    /// `None` は転送元にできない組み合わせ（`pinned://` のクラウドピン）。
+    pub transfer_fs: Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
+    /// 選択にルート（ドライブ／クラウドサービスのルート／セクション見出し）が含まれるか（#1164）。
+    pub contains_root: bool,
+    /// move の Undo 戻し先（`selection_src_parent` の結果）。
+    pub src_parent: std::path::PathBuf,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着
