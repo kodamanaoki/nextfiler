@@ -121,6 +121,15 @@ pub enum AppMessage {
         pane_index: usize,
         tab_index: usize,
     },
+    /// タブがドラッグで並べ替えられた（#901）。バーは落とし先を伝えるだけで、順序の実体
+    /// （`Pane::tabs`）とバーの並びは受け取った側が一度に入れ替える。
+    ///
+    /// `to_index` は **`from_index` を取り除いたあとの列**に対する挿入位置。
+    TabReordered {
+        pane_index: usize,
+        from_index: usize,
+        to_index: usize,
+    },
     /// コマンドバーの「…」が押された（#677）。`(x, y)` はメニューを出す画面座標。
     /// メニューの構築には i18n とコマンド可否が要るため、バーではなく親側で組み立てる。
     ShowCommandOverflow {
@@ -177,8 +186,8 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 /// `AppMessage` を `Box` 化して `SendMessageW`（同期）で UI スレッドへ送る。
 ///
 /// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
-/// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / ShowCommandOverflow /
-/// BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。KeyEvent も同期配送だが、テスト時に
+/// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / TabReordered /
+/// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。KeyEvent も同期配送だが、テスト時に
 /// モックへ差し替えられるよう [`send_key_event_via`] が直接 `send_message` を呼ぶため、ここは通らない。
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     let ptr = Box::into_raw(Box::new(msg));

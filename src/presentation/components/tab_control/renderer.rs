@@ -1,3 +1,4 @@
+use super::drag;
 use super::state::{TabItem, TabLayout, TabState};
 use crate::presentation::constants::layout::TAB_CORNER_RADIUS;
 use crate::presentation::theme::TabColors;
@@ -33,15 +34,33 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
         let _ = FillRect(mem_dc, &client_rect, bg_brush);
         let _ = DeleteObject(bg_brush.into());
 
+        // ドラッグ並べ替え中（#901）は、掴んでいないタブを「落とした後の並び」で詰め直し、
+        // 掴んだタブだけをポインタに追従させて最後に（他タブの上へ）描く。
+        let dragging = state.drag.as_ref().map(|d| {
+            let target = drag::drop_index(&state.layouts, d.index, d.dx);
+            (
+                d.index,
+                drag::clamp_offset(&state.layouts, d.index, d.dx),
+                drag::slide_offsets(&state.layouts, d.index, target),
+            )
+        });
+
         // 各タブ描画
         for (i, layout) in state.layouts.iter().enumerate() {
+            if let Some((dragged, _, _)) = &dragging
+                && *dragged == i
+            {
+                continue;
+            }
             if let Some(item) = state.items.get(i) {
                 let is_selected = state.selected_index == Some(i);
                 let is_hovered = state.hovered_tab_index == Some(i);
                 let is_close_hovered = state.hovered_close_index == Some(i);
+                let offset = dragging.as_ref().map_or(0, |(_, _, offsets)| offsets[i]);
+                let slid = drag::offset_layout(layout, offset);
                 draw_tab(
                     mem_dc,
-                    layout,
+                    &slid,
                     item,
                     is_selected,
                     is_hovered,
@@ -51,6 +70,25 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
                     state.dpi,
                 );
             }
+        }
+
+        if let Some((dragged, dx, _)) = dragging
+            && let (Some(layout), Some(item)) =
+                (state.layouts.get(dragged), state.items.get(dragged))
+        {
+            // 掴んでいる間は hover 扱いで描き、地から浮いて見えるようにする（選択中タブは
+            // `draw_tab` が選択色を優先するのでそのまま）。×ボタンの hover は出さない。
+            draw_tab(
+                mem_dc,
+                &drag::offset_layout(layout, dx),
+                item,
+                state.selected_index == Some(dragged),
+                true,
+                false,
+                &state.colors,
+                state.font,
+                state.dpi,
+            );
         }
 
         // mem_dc → hdc にコピー

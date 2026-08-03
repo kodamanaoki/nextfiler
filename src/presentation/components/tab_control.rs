@@ -13,12 +13,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SetWindowLongPtrW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_VISIBLE,
 };
 use windows::core::w;
 
 mod accessible;
+pub(crate) mod drag;
 mod event_handler;
 mod renderer;
 mod state;
@@ -76,6 +78,8 @@ impl TabControl {
                 hovered_tab_index: None,
                 hovered_close_index: None,
                 pressed_tab_index: None,
+                press_origin: None,
+                drag: None,
                 font: HFONT::default(),
                 dpi: 96,
                 colors: TabColors::default(),
@@ -150,6 +154,8 @@ impl TabControl {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
                 WM_LBUTTONUP => event_handler::handle_lbutton_up(&mut *state_ptr, window, lparam),
+                // キャプチャを奪われたらドラッグ並べ替えを中止する（#901）。
+                WM_CAPTURECHANGED => event_handler::handle_capture_changed(&mut *state_ptr, window),
                 WM_MBUTTONUP => event_handler::handle_mbutton_up(&*state_ptr, window, lparam),
                 _ => DefWindowProcW(window, message, wparam, lparam),
             }
@@ -252,6 +258,17 @@ impl TabControl {
         }
     }
 
+    /// 押下中／ドラッグ中の index を捨てる（#901）。**並ぶ枚数や順番が変わる操作の前後で必ず呼ぶ。**
+    ///
+    /// これらは表示順の index なので、タブが増減・移動すると別のタブを指してしまう。
+    /// マウスで掴んでいる最中でもキーボードやジョブ完了で並びは変わる（ドラッグ中の
+    /// `Ctrl+Insert` など）ため、押したまま並びが変わったら掴み直させる。
+    fn forget_press(&mut self) {
+        self.state.drag = None;
+        self.state.pressed_tab_index = None;
+        self.state.press_origin = None;
+    }
+
     fn update_layout(&mut self) {
         self.recompute_layout();
         self.invalidate();
@@ -287,6 +304,7 @@ impl TabControlOperation for TabControl {
         {
             self.state.selected_index = Some(sel + 1);
         }
+        self.forget_press();
         self.update_layout();
     }
 
@@ -311,6 +329,25 @@ impl TabControlOperation for TabControl {
             Some(sel) if sel > index => Some(sel - 1),
             other => other,
         };
+        self.forget_press();
+        self.update_layout();
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize) {
+        let len = self.state.items.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        let item = self.state.items.remove(from);
+        self.state.items.insert(to, item);
+        self.state.selected_index = self
+            .state
+            .selected_index
+            .map(|sel| drag::follow_index(sel, from, to));
+        // 並べ替えでタブの位置が変わるので、押下もホバーも引き直させる。
+        self.forget_press();
+        self.state.hovered_tab_index = None;
+        self.state.hovered_close_index = None;
         self.update_layout();
     }
 
@@ -403,6 +440,8 @@ mod tests {
                 hovered_tab_index: None,
                 hovered_close_index: None,
                 pressed_tab_index: None,
+                press_origin: None,
+                drag: None,
                 font: HFONT::default(),
                 dpi: 96,
                 colors: TabColors::default(),
@@ -624,6 +663,168 @@ mod tests {
         assert_eq!(tc.state.selected_index, None);
         assert_eq!(tc.state.layouts.len(), 0);
         assert_eq!(tc.state.items.len(), 0);
+    }
+
+    /// タブ 3 枚（キャプションは A/B/C）のバー。
+    fn tab_control_with_abc() -> TabControl {
+        let mut tc = make_tab_control();
+        for (i, caption) in ["A", "B", "C"].iter().enumerate() {
+            tc.insert_tab(i, caption, None);
+        }
+        tc
+    }
+
+    fn captions(tc: &TabControl) -> Vec<&str> {
+        tc.state.items.iter().map(|i| i.caption.as_str()).collect()
+    }
+
+    /// 並べ替えは items だけでなく配置も作り直す（#901）。
+    /// 幅はキャプションで変わるので、動かしたあとのヒットテストが新しい並びを指す。
+    #[test]
+    fn test_move_tab_reorders_items_and_layout() {
+        let mut tc = tab_control_with_abc();
+        tc.set_current_sel(1); // B
+
+        tc.move_tab(0, 2); // A を末尾へ → [B, C, A]
+
+        assert_eq!(captions(&tc), vec!["B", "C", "A"]);
+        assert_eq!(tc.state.layouts.len(), 3);
+        // 先頭タブ内の点は B を指す。
+        let pt = POINT {
+            x: tc.state.layouts[0].tab_rect.right - 1,
+            y: 1,
+        };
+        assert_eq!(tc.hit_test(pt), Some(0));
+        // 配置は左詰めで詰め直されている。
+        assert_eq!(tc.state.layouts[0].tab_rect.left, 0);
+        assert_eq!(
+            tc.state.layouts[1].tab_rect.left,
+            tc.state.layouts[0].tab_rect.right
+        );
+    }
+
+    /// 選択中タブは index ではなく**同一性**で追随する（#901）。
+    #[test]
+    fn test_move_tab_selection_follows_the_same_tab() {
+        // 掴んだタブ自身が選択中なら、選択は移動先へ付いていく。
+        let mut tc = tab_control_with_abc();
+        tc.set_current_sel(0);
+        tc.move_tab(0, 2);
+        assert_eq!(tc.state.selected_index, Some(2));
+
+        // 追い越された側が選択中なら、index がずれて同じタブを指し続ける。
+        let mut tc = tab_control_with_abc();
+        tc.set_current_sel(1); // B
+        tc.move_tab(2, 0); // C を先頭へ → [C, A, B]
+        assert_eq!(captions(&tc), vec!["C", "A", "B"]);
+        assert_eq!(tc.state.selected_index, Some(2), "B を指したまま");
+    }
+
+    /// 動かない指定では並びも選択も触らない。
+    #[test]
+    fn test_move_tab_ignores_no_op_and_out_of_range() {
+        let mut tc = tab_control_with_abc();
+        tc.set_current_sel(1);
+
+        tc.move_tab(1, 1);
+        tc.move_tab(3, 0);
+        tc.move_tab(0, 3);
+
+        assert_eq!(captions(&tc), vec!["A", "B", "C"]);
+        assert_eq!(tc.state.selected_index, Some(1));
+    }
+
+    /// キャプチャを奪われたら、ドラッグだけでなく**押下ごと**畳む（#901, PR#1245 レビュー指摘）。
+    ///
+    /// `drag` だけ消して押下を残すと中止になっていない: 奪った側が解放してポインタが戻れば
+    /// 残った開始点からドラッグを再開でき、そのまま `WM_LBUTTONUP` が届けば通常のクリック経路に
+    /// 入って、中止したはずのタブを選択／クローズしてしまう。
+    #[test]
+    fn test_capture_loss_cancels_the_whole_press() {
+        let mut tc = tab_control_with_abc();
+        tc.state.pressed_tab_index = Some(1);
+        tc.state.press_origin = Some(POINT { x: 5, y: 5 });
+        tc.state.drag = Some(state::TabDrag {
+            index: 1,
+            origin_x: 5,
+            dx: 60,
+        });
+
+        event_handler::handle_capture_changed(&mut tc.state, HWND(std::ptr::null_mut()));
+
+        assert!(tc.state.drag.is_none(), "ドラッグが残った");
+        assert_eq!(
+            tc.state.pressed_tab_index, None,
+            "押下が残ると WM_LBUTTONUP でクリックが成立してしまう"
+        );
+        assert!(
+            tc.state.press_origin.is_none(),
+            "開始点が残るとドラッグを再開できてしまう"
+        );
+    }
+
+    /// 掴んでいなくても（ドラッグ前の押下だけでも）キャプチャ喪失で押下は消える。
+    #[test]
+    fn test_capture_loss_cancels_a_press_that_never_became_a_drag() {
+        let mut tc = tab_control_with_abc();
+        tc.state.pressed_tab_index = Some(0);
+        tc.state.press_origin = Some(POINT { x: 5, y: 5 });
+
+        event_handler::handle_capture_changed(&mut tc.state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(tc.state.pressed_tab_index, None);
+        assert!(tc.state.press_origin.is_none());
+    }
+
+    /// タブが増減したら掴んでいた index も捨てる（#901）。
+    ///
+    /// 掴んだままでもキーボードやジョブ完了で並びは変わる（ドラッグ中の `Ctrl+Insert` など）。
+    /// index を持ち越すと、離した時点で**別のタブ**を動かしてしまう。
+    #[test]
+    fn test_insert_and_delete_forget_an_in_flight_press() {
+        for change in ["insert", "delete"] {
+            let mut tc = tab_control_with_abc();
+            tc.state.pressed_tab_index = Some(2);
+            tc.state.press_origin = Some(POINT { x: 5, y: 5 });
+            tc.state.drag = Some(state::TabDrag {
+                index: 2,
+                origin_x: 5,
+                dx: 60,
+            });
+
+            match change {
+                "insert" => tc.insert_tab(0, "D", None),
+                _ => tc.delete_tab(0),
+            }
+
+            assert!(tc.state.drag.is_none(), "{change} でドラッグが残った");
+            assert_eq!(tc.state.pressed_tab_index, None, "{change}");
+            assert!(tc.state.press_origin.is_none(), "{change}");
+        }
+    }
+
+    /// 並べ替えでタブの位置が変わるため、ホバーとドラッグは引き継がない（#901）。
+    /// 引き継ぐと、カーソルの下に無いタブが hover 色で描かれたままになる。
+    #[test]
+    fn test_move_tab_drops_transient_pointer_state() {
+        let mut tc = tab_control_with_abc();
+        tc.state.hovered_tab_index = Some(0);
+        tc.state.hovered_close_index = Some(0);
+        tc.state.pressed_tab_index = Some(0);
+        tc.state.press_origin = Some(POINT { x: 5, y: 5 });
+        tc.state.drag = Some(state::TabDrag {
+            index: 0,
+            origin_x: 5,
+            dx: 200,
+        });
+
+        tc.move_tab(0, 2);
+
+        assert_eq!(tc.state.hovered_tab_index, None);
+        assert_eq!(tc.state.hovered_close_index, None);
+        assert_eq!(tc.state.pressed_tab_index, None);
+        assert!(tc.state.press_origin.is_none());
+        assert!(tc.state.drag.is_none());
     }
 
     #[test]
