@@ -114,6 +114,7 @@ pub trait DialogService: Send + Sync {
         &self,
         parent: HWND,
         entries: Vec<crate::application::file_hash::FileHashEntry>,
+        signature_checked: bool,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     );
 
@@ -295,11 +296,13 @@ impl DialogService for WindowsDialogService {
         &self,
         parent: HWND,
         entries: Vec<crate::application::file_hash::FileHashEntry>,
+        signature_checked: bool,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) {
-        if let Err(e) =
-            crate::presentation::dialogs::file_verify_dialog::FileVerifyDialog::new(parent)
-                .show(entries, h_font)
+        if let Err(e) = crate::presentation::dialogs::file_verify_dialog::FileVerifyDialog::new(
+            parent,
+        )
+        .show(entries, signature_checked, h_font)
         {
             log::error!("ファイル検証ダイアログの表示に失敗: {e}");
         }

@@ -2,6 +2,7 @@ pub mod auth_service;
 pub mod auth_services;
 pub mod batch_rename;
 pub mod file_hash;
+pub mod file_signature;
 pub mod folder_compare;
 pub mod folder_size;
 pub mod folder_sync;

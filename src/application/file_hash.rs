@@ -281,7 +281,7 @@ pub struct HashTarget {
     pub size: u64,
 }
 
-/// 1 ファイル分の計算結果。
+/// 1 ファイル分の検証結果。
 ///
 /// **失敗も結果として持つ。** 1 件が読めなかった（権限・ロック・ネットワーク断）だけで
 /// バッチ全体を捨てると、他のファイルの計算結果まで失われる。ただし握り潰しもしない——
@@ -292,6 +292,19 @@ pub struct FileHashEntry {
     /// 失敗は表示用の文言として持つ（[`AppError`] は `Clone` できず、UI スレッドへ渡すには
     /// どのみち文字列化が要る）。
     pub outcome: Result<HashOutcome, String>,
+    /// デジタル署名（Authenticode）の検証結果（#1240）。
+    ///
+    /// `None` は**検証していない**——ローカル以外の FS（`WinVerifyTrust` は実ファイルパスを
+    /// 要求する）や、検証器を渡さずにハッシュだけを求めた場合。「署名が無い」
+    /// （[`SignatureTrust::NoSignature`]）とは別物で、混同すると未検証を「未署名」と
+    /// 断定することになる。
+    ///
+    /// ハッシュと同じ 1 件のまとまりに置くのは、両者が同じ 1 ファイルについての事実で、
+    /// 別々の列に分けると突き合わせが呼び出し側の責任になるため（#643 の一覧はこの
+    /// エントリ 1 件から行を組み立てる）。
+    ///
+    /// [`SignatureTrust::NoSignature`]: crate::application::file_signature::SignatureTrust::NoSignature
+    pub signature: Option<Result<crate::application::file_signature::SignatureReport, String>>,
 }
 
 /// 期待値と計算結果の突き合わせ結果。

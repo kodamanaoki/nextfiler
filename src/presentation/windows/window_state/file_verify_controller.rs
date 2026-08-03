@@ -1,19 +1,25 @@
-//! ファイル検証（#643）のコマンド本体。
+//! ファイル検証（#643 / #1240）のコマンド本体。
 //!
-//! 選択ファイルのハッシュを計算するジョブを投げ、完了通知（`op_type = HASH_FILES`）で結果
-//! ダイアログを出す。`FolderSyncController`（#940）と同じ「投げて戻る → 完了で続き」の形で、
-//! 計算を UI スレッドで同期実行すると大きいファイルで固まりキャンセルもできない。
+//! 選択ファイルのハッシュ計算とデジタル署名の検証を行うジョブを投げ、完了通知
+//! （`op_type = HASH_FILES`）で結果ダイアログを出す。`FolderSyncController`（#940）と同じ
+//! 「投げて戻る → 完了で続き」の形で、計算を UI スレッドで同期実行すると大きいファイルで
+//! 固まりキャンセルもできない。署名検証は失効確認でネットワークに出るため、同じ理由で
+//! UI スレッドからは呼べない（#1198 / #1206 / #1214）。
 //!
-//! 対象は `open_read` を持つ FS すべて（ローカル / アーカイブ内 / クラウド / 接続型）。
-//! ストリーミングで読むだけなので FS ごとの追加コストが無く、「ダウンロードする前に
+//! ハッシュの対象は `open_read` を持つ FS すべて（ローカル / アーカイブ内 / クラウド /
+//! 接続型）。ストリーミングで読むだけなので FS ごとの追加コストが無く、「ダウンロードする前に
 //! クラウド上のファイルを検証する」「zip の中のファイルのハッシュを取る」が同じ経路で通る。
+//! **署名検証だけはローカル限定**（`WinVerifyTrust` が実ファイルパスを要求する）。
 //!
 //! [`on_hash_complete`]: FileVerifyController::on_hash_complete
 
 use super::{FileOperationController, WindowState};
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget};
+use crate::application::file_signature::SignatureVerifier;
 use crate::domain::FileSystem;
 use crate::domain::file_system::FileType;
+use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::authenticode::AuthenticodeVerifier;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use std::sync::{Arc, Mutex};
@@ -21,10 +27,15 @@ use windows::Win32::Foundation::HWND;
 
 /// 計算ジョブの完了で引く情報。
 ///
-/// 収集先だけでよい（結果に対象の素性が入っている）。`PendingSync` と違って完了後に
-/// ペインを読み直す必要がないため、パスや FS は抱えない。
+/// `PendingSync` と違って完了後にペインを読み直す必要がないため、パスや FS は抱えない。
 pub struct PendingVerify {
     pub collected: Arc<Mutex<Vec<FileHashEntry>>>,
+    /// 署名検証を行う対象だったか（#1240）。
+    ///
+    /// **結果からは導けない。** 署名の欄が空なのは「ローカルでないので検証しなかった」とも
+    /// 「読み取りに失敗して検証まで進めなかった」とも取れる。ダイアログはこの区別を
+    /// 「署名の検証はローカルのファイルのみ」と添えるかどうかに使う。
+    pub signature_checked: bool,
 }
 
 pub struct FileVerifyController;
@@ -46,15 +57,23 @@ impl FileVerifyController {
             return;
         }
 
+        let verifier = Self::signature_verifier(state, pane_index);
         let pending = PendingVerify {
             collected: Arc::new(Mutex::new(Vec::new())),
+            signature_checked: verifier.is_some(),
         };
         let collected = pending.collected.clone();
 
         state.ui.current_op_label = Some(crate::fl!("progress-operation-hash-files"));
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
-            let id = jm.request_file_hashes(targets, fs, HashAlgorithm::ALL.to_vec(), collected);
+            let id = jm.request_file_hashes(
+                targets,
+                fs,
+                HashAlgorithm::ALL.to_vec(),
+                verifier,
+                collected,
+            );
             submitted = id;
             id
         });
@@ -80,8 +99,23 @@ impl FileVerifyController {
         }
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
-        dialog_service.show_file_verify_dialog(window, entries, h_font);
+        dialog_service.show_file_verify_dialog(window, entries, pending.signature_checked, h_font);
         LayoutController::restore_focus(state);
+    }
+
+    /// 署名検証器を作る（対象がローカルのときだけ）。
+    ///
+    /// ローカルかどうかは**ペインの表示位置**で決める。項目のパスで判定してはいけない——
+    /// アーカイブ内の項目も `C:\...` から始まる絶対パスに見えるため、`WinVerifyTrust` に
+    /// 実在しないパスを渡すことになる。
+    fn signature_verifier(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> Option<Arc<dyn SignatureVerifier>> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        let current = pane.active_tab().navigator.get_current_path();
+        supports_signature_check(current)
+            .then(|| Arc::new(AuthenticodeVerifier) as Arc<dyn SignatureVerifier>)
     }
 
     /// 対象ペインの現在 FS と、検証対象のファイル群を取り出す。
@@ -113,5 +147,62 @@ impl FileVerifyController {
             toast.show(ToastOptions::warning(message));
         }
         LayoutController::restore_focus(state);
+    }
+}
+
+/// 表示中の位置が Authenticode 署名を検証できる場所か（#1240）。
+///
+/// `WinVerifyTrust` は**実ファイルパス**を要求するため、実体を持つローカルパスだけが対象。
+/// クラウド・アーカイブ内・接続型 FS・検索結果は対象外になる。
+///
+/// `is_absolute()` を落としてはいけない——疑似 Physical パス（`onedrive-root://` 等）は
+/// `Physical` として持たれているが実ローカルパスではない（`DirWatcherController` の
+/// `watched_local_path` と同じガード）。
+fn supports_signature_check(current: &VirtualPath) -> bool {
+    current.as_physical_path().is_some_and(|p| p.is_absolute())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// 実体のあるローカルパスだけが署名検証の対象。
+    #[test]
+    fn local_paths_support_signature_check() {
+        for path in [r"C:\work\setup.exe", r"\\server\share\setup.exe"] {
+            assert!(
+                supports_signature_check(&VirtualPath::from_physical(PathBuf::from(path))),
+                "{path}"
+            );
+        }
+    }
+
+    /// **疑似 Physical パスは `Physical` だがローカルではない。** `is_absolute()` の判定を
+    /// 落とすと、`onedrive-root://` のような実体の無いパスを `WinVerifyTrust` へ渡すことになる。
+    #[test]
+    fn pseudo_physical_paths_are_not_local() {
+        for path in ["onedrive-root://", "drives://", "pinned://"] {
+            assert!(
+                !supports_signature_check(&VirtualPath::from_physical(PathBuf::from(path))),
+                "{path} は実ローカルパスではない"
+            );
+        }
+    }
+
+    /// アーカイブ内・クラウド・接続型は対象外。
+    #[test]
+    fn non_physical_locations_are_excluded() {
+        let archive = VirtualPath::from_archive(
+            PathBuf::from(r"C:\work\dist.zip"),
+            PathBuf::from("bin/setup.exe"),
+        );
+        assert!(!supports_signature_check(&archive));
+
+        let cloud = VirtualPath::from_string("gdrive://root/setup.exe");
+        assert!(!supports_signature_check(&cloud));
+
+        let sftp = VirtualPath::from_string("sftp://user@host:22/srv/setup.exe");
+        assert!(!supports_signature_check(&sftp));
     }
 }

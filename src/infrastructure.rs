@@ -4,6 +4,7 @@ pub mod archive_entry_test_support;
 pub mod archive_filesystem;
 pub(crate) mod async_utils;
 pub mod auth;
+pub mod authenticode;
 pub mod box_filesystem;
 pub mod cab_provider;
 pub mod cert_tofu;

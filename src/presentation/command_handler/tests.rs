@@ -13,7 +13,7 @@ use crate::presentation::components::menu;
 use crate::presentation::components::specs::{DriveBarOperation, ListViewOperation};
 
 use crate::presentation::windows::window_state::{FolderSyncController, PendingSync, WindowState};
-use crate::tests::mocks::{MockDialogService, MockFactory, MockFileSystem, MockToolbar};
+use crate::tests::mocks::{CallLog, MockDialogService, MockFactory, MockFileSystem, MockToolbar};
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -1178,7 +1178,22 @@ fn file_verify_hashes_selected_files_and_skips_folders() {
         vec!["a.bin"],
         "フォルダーは対象から落とすべき"
     );
-    assert!(entries[0].outcome.is_ok());
+    // 実際に読んだのは選んだファイルだけ（入口のフィルタが効いていることの本体）。
+    //
+    // **結果そのものは assert しない。** このペインは物理パス（`C:\test_dir`）を名乗る
+    // モック FS なので、署名検証には本物の `AuthenticodeVerifier` が刺さる。実在しない
+    // パスでは実体の目印が撮れず、#1240 の「確かめられないものを確かめたことにしない」
+    // 規則どおりエントリは不確定になる（その規則自体は job 側のテストが押さえている）。
+    assert!(
+        setup
+            .fs
+            .get_calls()
+            .contains(&CallLog::OpenRead(std::path::PathBuf::from(
+                r"C:\test_dir\a.bin"
+            ))),
+        "選んだファイルを読んでいない: {:?}",
+        setup.fs.get_calls()
+    );
 }
 
 /// フォルダーしか選んでいなければジョブを起こさない。
@@ -1241,7 +1256,9 @@ fn file_verify_shows_the_collected_results() {
                 size: 3,
             },
             outcome: Ok(outcome),
+            signature: None,
         }])),
+        signature_checked: true,
     };
 
     FileVerifyController::on_hash_complete(&mut setup.state, HWND(std::ptr::null_mut()), pending);
@@ -1250,6 +1267,12 @@ fn file_verify_shows_the_collected_results() {
     assert_eq!(calls.len(), 1, "結果ダイアログが 1 回開くべき");
     assert_eq!(calls[0].len(), 1);
     assert_eq!(calls[0][0].target.name, "a.bin");
+    // 「署名を検証する対象だったか」はダイアログの文言を分ける（#1240）。結果からは
+    // 導けないので、投入時の判断がそのまま渡ることを見る。
+    assert_eq!(
+        *dialogs.file_verify_signature_checked.lock().unwrap(),
+        vec![true]
+    );
 }
 
 /// 1 件も集まっていなければダイアログを出さない（閉じるだけの空の一覧になる）。
@@ -1263,6 +1286,7 @@ fn file_verify_does_not_open_an_empty_result_dialog() {
     let dialogs = setup.attach_dialog_service();
     let pending = PendingVerify {
         collected: Arc::new(Mutex::new(Vec::new())),
+        signature_checked: true,
     };
 
     FileVerifyController::on_hash_complete(&mut setup.state, HWND(std::ptr::null_mut()), pending);
