@@ -66,7 +66,10 @@ sb.set_part_owner_draw(1);
 | 即時フィルタ中（#642） | 可視 / 全件（項目数の代わり） | `status-items-filtered` |
 | 選択 1 件以上・ファイルを含む | 選択件数と合計サイズ | `status-selection` |
 | 選択 1 件以上・フォルダーのみ | 選択件数のみ | `status-selection-simple` |
+| フォルダーサイズを計算したとき（#39） | 走査中は「計算中... + 途中経過」、完了後は合計 | `status-folder-size-computing` / `status-folder-size` / `status-folder-size-partial` |
 | ローカルドライブ配下 | 空き / 全体 | `status-disk` |
+
+フォルダーサイズ（#39）は「選択の合計」ではなく **直前に計算した結果** です。選択が動いても消さず、別の場所へ移動するか次の計算を始めるまで残ります（`FolderSizeController` が `UIState::folder_size` を落とす）。選択セグメントの直後に置くのは、選択の合計サイズがファイルぶんしか数えていないのに対しこちらは配下まで数えた値で、並べて見えるほうが違いが分かるためです。読めなかった枝や辿らなかった reparse point があった結果は `status-folder-size-partial` で必ずその旨を添えます——但し書き無しで小さい数字を出すと、読めなかった枝ごと数えた値に見えます。中断（移動・再計算）ではセグメントごと消えます。途中までの合計を残すと、実際より小さい数字が最終値の顔で残るためです。
 
 ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目（ナビゲーション完了・ファイル操作完了・ディレクトリ監視の変更通知など約 28 箇所）でのみ起こします。状態は `UIState::disk_space`（`window_state/disk_space.rs` の `DiskSpaceState`）が持ちます。
 

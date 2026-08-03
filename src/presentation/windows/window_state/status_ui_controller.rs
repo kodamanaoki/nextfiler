@@ -953,6 +953,73 @@ mod tests {
         assert_eq!(segs[1], StatusSegment::SelectionSimple { count: 3 });
     }
 
+    /// フォルダーサイズ（#39）は計算したときだけ出る。走査中と結果、そして但し書きの要否が
+    /// セグメントの値として区別されること——文言の出し分けはここが単一の判断点で、
+    /// 潰すと中断・不完全な結果が確定値と同じ見た目になる。
+    #[test]
+    fn build_segments_distinguishes_folder_size_states() {
+        let none = build_status_segments(5, false, 5, SelectionSummary::default(), None, None);
+        assert!(
+            !none
+                .iter()
+                .any(|s| matches!(s, StatusSegment::FolderSize { .. })),
+            "計算していないうちは出さない"
+        );
+
+        let computing = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            Some((1024, true, false)),
+            None,
+        );
+        assert_eq!(
+            computing[1],
+            StatusSegment::FolderSize {
+                size: 1024,
+                computing: true,
+                partial: false
+            }
+        );
+
+        let partial = build_status_segments(
+            5,
+            false,
+            5,
+            SelectionSummary::default(),
+            Some((1024, false, true)),
+            None,
+        );
+        assert_eq!(
+            partial[1],
+            StatusSegment::FolderSize {
+                size: 1024,
+                computing: false,
+                partial: true
+            }
+        );
+    }
+
+    /// フォルダーサイズは選択セグメントの後、ディスク容量の前に並ぶ（#39）。並び順は
+    /// 「件数 → 選択 → 計算結果 → 空き容量」で、選択の合計サイズ（ファイルのみ）と
+    /// 隣り合うことに意味がある。
+    #[test]
+    fn build_segments_places_folder_size_between_selection_and_disk() {
+        let sel = SelectionSummary {
+            count: 2,
+            size: 2048,
+            has_file: true,
+        };
+        let segs =
+            build_status_segments(5, false, 5, sel, Some((4096, false, false)), Some((1, 2)));
+
+        assert!(matches!(segs[0], StatusSegment::Items { .. }));
+        assert!(matches!(segs[1], StatusSegment::Selection { .. }));
+        assert!(matches!(segs[2], StatusSegment::FolderSize { .. }));
+        assert!(matches!(segs[3], StatusSegment::Disk { .. }));
+    }
+
     /// ディスク容量は取得できたときだけ末尾に付き、None なら出ない（非対応FSで非表示）。
     #[test]
     fn build_segments_disk_only_when_available() {
