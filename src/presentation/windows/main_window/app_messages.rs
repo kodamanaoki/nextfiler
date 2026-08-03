@@ -410,6 +410,22 @@ pub unsafe fn handle(
                 pane_index,
                 tab_index,
             } => on_tab_selected(hwnd, state_ptr, pane_index, tab_index),
+            AppMessage::TabReordered {
+                pane_index,
+                from_index,
+                to_index,
+            } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        PaneLifecycleController::reorder_tab(
+                            &mut *state_ptr,
+                            pane_index,
+                            from_index,
+                            to_index,
+                        );
+                    }
+                }
+            }
 
             AppMessage::ShowCommandOverflow { x, y } => {
                 if !state_ptr.is_null() {

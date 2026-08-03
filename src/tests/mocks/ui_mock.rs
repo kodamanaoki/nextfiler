@@ -452,6 +452,20 @@ impl TabControlOperation for MockTabControl {
             tabs.remove(index);
         }
     }
+    fn move_tab(&mut self, from: usize, to: usize) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("move_tab({}, {})", from, to));
+        let mut tabs = self.tabs.lock().unwrap();
+        if from >= tabs.len() || to >= tabs.len() || from == to {
+            return;
+        }
+        let tab = tabs.remove(from);
+        tabs.insert(to, tab);
+        let mut sel = self.current_sel.lock().unwrap();
+        *sel = crate::presentation::components::tab_control::drag::follow_index(*sel, from, to);
+    }
     fn set_item_text(&mut self, index: usize, text: &str) {
         self.calls
             .lock()

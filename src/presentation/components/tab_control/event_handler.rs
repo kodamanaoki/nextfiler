@@ -1,12 +1,14 @@
-use super::state::TabState;
+use super::drag;
+use super::state::{TabDrag, TabState};
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::PtInRect;
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GWLP_ID, GetParent, GetWindowLongPtrW,
+    DefWindowProcW, GWLP_ID, GetParent, GetSystemMetrics, GetWindowLongPtrW, SM_CXDRAG, SM_CYDRAG,
 };
 
 /// WM_MOUSEMOVE ハンドラ。ホバー状態を更新し、必要に応じて再描画する。
@@ -19,6 +21,11 @@ pub(crate) unsafe fn handle_mouse_move(
 ) -> LRESULT {
     unsafe {
         let pt = lparam_to_point(lparam);
+
+        // ドラッグ並べ替え（#901）が進行中／始まるなら、ホバーは更新せずそちらを進める。
+        if update_drag(state, window, pt, wparam) {
+            return LRESULT(0);
+        }
 
         // ホバー中タブを特定
         let new_tab = state
@@ -54,6 +61,62 @@ pub(crate) unsafe fn handle_mouse_move(
     }
 }
 
+/// ドラッグ並べ替え（#901）をマウス移動に追随させる。処理したら `true`。
+///
+/// 開始条件は「タブ上で左ボタンを押したまま、`SM_CXDRAG`/`SM_CYDRAG` を超えて動いた」こと。
+/// `DragDetect` は使わない — あれは内部で独自のメッセージループを回すため、このバーが持つ
+/// マウスキャプチャと描画の流れに割り込んでしまう。
+fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) -> bool {
+    let Some(pressed) = state.pressed_tab_index else {
+        return false;
+    };
+    // ボタンが離れている（キャプチャ外の移動など）なら、押下は無かったことにする。
+    if wparam.0 as u32 & MK_LBUTTON.0 == 0 {
+        return false;
+    }
+
+    match &mut state.drag {
+        Some(drag) => drag.dx = pt.x - drag.origin_x,
+        None => {
+            let Some(origin) = state.press_origin else {
+                return false;
+            };
+            if !exceeds_drag_threshold(origin, pt) {
+                return false;
+            }
+            state.drag = Some(TabDrag {
+                index: pressed,
+                origin_x: origin.x,
+                dx: pt.x - origin.x,
+            });
+        }
+    }
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+    }
+    true
+}
+
+/// 押下点からの移動がドラッグ開始と見なせるか。
+fn exceeds_drag_threshold(origin: POINT, pt: POINT) -> bool {
+    let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+    (pt.x - origin.x).abs() > cx || (pt.y - origin.y).abs() > cy
+}
+
+/// WM_CAPTURECHANGED ハンドラ。キャプチャを奪われたらドラッグを中止する（#901）。
+///
+/// 順序は変えない。押下状態（`pressed_tab_index`）には触らない — クリック確定は
+/// [`handle_lbutton_up`] が `ReleaseCapture` の**あと**に判定するので、ここで消すと
+/// 通常のタブ選択まで巻き添えで効かなくなる。
+pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRESULT {
+    if state.drag.take().is_some() {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+        }
+    }
+    LRESULT(0)
+}
+
 /// WM_MOUSELEAVE ハンドラ。ホバー状態をクリアして再描画する。
 pub(crate) unsafe fn handle_mouse_leave(state: &mut TabState, window: HWND) -> LRESULT {
     unsafe {
@@ -79,6 +142,9 @@ pub(crate) unsafe fn handle_lbutton_down(
             .layouts
             .iter()
             .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+        // ドラッグ開始のしきい値はこの点からの距離で測る（#901）。
+        state.press_origin = state.pressed_tab_index.map(|_| pt);
+        state.drag = None;
         SetCapture(window);
         LRESULT(0)
     }
@@ -91,8 +157,20 @@ pub(crate) unsafe fn handle_lbutton_up(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        // ドラッグ状態は `ReleaseCapture` より**先に**回収する。解放は WM_CAPTURECHANGED を
+        // 同期で呼び、そのハンドラがドラッグを中止扱いで捨ててしまうため（#901）。
+        let dragged = state.drag.take();
         let _ = ReleaseCapture();
         let pt = lparam_to_point(lparam);
+
+        if let Some(drag) = dragged {
+            if let Some(message) = finish_drag(state, window, drag) {
+                // 借用を手放してから送る（親はこの通知の中でこのバーの並びを書き換える）。
+                send_to_parent(window, message);
+            }
+            return LRESULT(0);
+        }
+
         let released_on = state
             .layouts
             .iter()
@@ -121,8 +199,37 @@ pub(crate) unsafe fn handle_lbutton_up(
             }
         }
         state.pressed_tab_index = None;
+        state.press_origin = None;
         LRESULT(0)
     }
+}
+
+/// ドラッグ並べ替えを確定し、親へ送るべき通知を返す。位置が変わらなければ `None`。
+///
+/// バーは並べ替えを**自分では行わず**、落とし先だけを親へ渡す。順序の実体は
+/// [`Pane::tabs`](crate::presentation::components::pane::Pane::tabs) 側にあり、親がモデルと
+/// このバーの両方を [`move_tab`](crate::presentation::components::specs::TabControlOperation::move_tab)
+/// で一度に入れ替える。ここで items を触ると同じ入替が二重に掛かる（選択と違って冪等でない）。
+///
+/// [`select_tab`] と同じく送出とは分けてある — 親はこの通知の中でこのバーを読み書きするため。
+fn finish_drag(state: &mut TabState, window: HWND, drag: TabDrag) -> Option<AppMessage> {
+    let target = drag::drop_index(&state.layouts, drag.index, drag.dx);
+    state.pressed_tab_index = None;
+    state.press_origin = None;
+    // ドロップ先に関わらず、掴んだタブの平行移動とインジケーターは消す。
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+    }
+
+    if target == drag.index {
+        return None;
+    }
+    let ctrl_id = unsafe { GetWindowLongPtrW(window, GWLP_ID) } as i32;
+    Some(AppMessage::TabReordered {
+        pane_index: ctrl_id_to_pane_idx(ctrl_id),
+        from_index: drag.index,
+        to_index: target,
+    })
 }
 
 /// WM_MBUTTONUP ハンドラ。中ボタンでタブを閉じる。

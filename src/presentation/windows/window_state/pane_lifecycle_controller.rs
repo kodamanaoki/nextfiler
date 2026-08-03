@@ -92,6 +92,24 @@ impl PaneLifecycleController {
         DirWatcherController::reattach_all_watchers(state, window);
     }
 
+    /// ドラッグで並べ替えられたタブ（#901）をモデルとタブバーの両方へ反映する。
+    ///
+    /// 並ぶ順が変わるだけで**表示中のタブは変わらない**（[`Pane::move_tab`] がアクティブタブを
+    /// 同一性で追随させる）ので、`close_tab` / `on_tab_selected` と違って再列挙・監視の張り替え・
+    /// Panel への URL 通知・レイアウト再計算はどれも要らない。タブバーは
+    /// [`move_tab`](crate::presentation::components::specs::TabControlOperation::move_tab) の中で
+    /// 自分を再描画する。
+    ///
+    /// アクティブペインも動かさない。落とし先が決まっただけで、フォーカスも表示内容も
+    /// 変わっていないため。
+    ///
+    /// [`Pane::move_tab`]: crate::presentation::components::pane::Pane::move_tab
+    pub fn reorder_tab(state: &mut WindowState, pane_index: usize, from: usize, to: usize) {
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            pane.move_tab(from, to);
+        }
+    }
+
     pub fn close_tab(
         state: &mut WindowState,
         window: HWND,

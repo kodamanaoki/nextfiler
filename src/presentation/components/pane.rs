@@ -7,6 +7,7 @@ use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::presentation::components::specs::TabControlOperation;
+use crate::presentation::components::tab_control::drag::follow_index;
 use crate::presentation::icon_helper;
 use crate::presentation::windows::window_state::tab::Tab;
 use std::path::PathBuf;
@@ -212,6 +213,30 @@ impl Pane {
         }
 
         if let Some(tc) = self.tab_control.as_mut() {
+            tc.set_current_sel(self.active_tab_index);
+        }
+        true
+    }
+
+    /// タブを `from` から `to` へ移す（ドラッグ並べ替え, #901）。実際に動いたら `true`。
+    ///
+    /// `to` は **`from` を取り除いたあとの列**に対する挿入位置（`Vec::remove` → `Vec::insert`
+    /// と同じ規約）。タブバーが落とし先として渡してくる値がこれ。
+    ///
+    /// アクティブタブは index ではなく**同一性で追随**する。並べ替えで
+    /// [`active_tab_index`](Self::active_tab_index) を据え置くと、表示中の一覧はそのままなのに
+    /// 別のタブが選択中として描かれ、以後の操作が食い違う。
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        let len = self.tabs.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active_tab_index = follow_index(self.active_tab_index, from, to);
+
+        if let Some(tc) = self.tab_control.as_mut() {
+            tc.move_tab(from, to);
             tc.set_current_sel(self.active_tab_index);
         }
         true
@@ -461,6 +486,86 @@ mod tests {
         pane.switch_tab(1);
         assert_eq!(pane.active_tab_index, 1);
         assert_eq!(pane.get_current_path().address_bar_path(), "D:\\");
+    }
+
+    /// タブ 3 枚（`C:\` / `D:\` / `E:\`）にモックのタブバーを繋いだペイン。
+    /// バー側の並びは `tabs`、選択は `current_sel` で読める。
+    fn pane_with_three_tabs() -> (Pane, Arc<Mutex<Vec<String>>>, Arc<Mutex<usize>>) {
+        let mut pane = create_dummy_pane(); // 初期タブは C:\
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("E:\\")));
+
+        let mut mock_tc = Box::new(MockTabControl::new());
+        let tabs = mock_tc.tabs.clone();
+        let sel = mock_tc.current_sel.clone();
+        // バーの並びはモデルと 1:1。`sync_tabs` は経由しない（シェルからアイコンと表示名を
+        // 引くため、ここで見たい「並び」がドライブの表示名に左右されてしまう）。
+        for (i, drive) in ["C", "D", "E"].iter().enumerate() {
+            mock_tc.insert_tab(i, drive, None);
+        }
+        pane.tab_control = Some(mock_tc);
+        (pane, tabs, sel)
+    }
+
+    fn tab_drives(pane: &Pane) -> Vec<String> {
+        pane.tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().address_bar_path())
+            .collect()
+    }
+
+    /// 掴んだタブ自身がアクティブなら、アクティブは移動先へ付いていく（#901）。
+    ///
+    /// `active_tab_index` を据え置くと、一覧の中身は動いていないのに別のタブが選択中として
+    /// 描かれる。受け入れ条件「並べ替え後もアクティブタブ・表示内容が維持される」はここ。
+    #[test]
+    fn test_move_tab_active_follows_the_dragged_tab() {
+        let (mut pane, bar_tabs, bar_sel) = pane_with_three_tabs();
+        pane.switch_tab(0); // C:\ をアクティブに
+
+        assert!(pane.move_tab(0, 2), "先頭タブを末尾へ");
+
+        assert_eq!(tab_drives(&pane), vec!["D:\\", "E:\\", "C:\\"]);
+        assert_eq!(pane.active_tab_index, 2);
+        assert_eq!(
+            pane.get_current_path().address_bar_path(),
+            "C:\\",
+            "アクティブタブの中身は変わらない"
+        );
+        // バーの並びと選択もモデルと一致する。
+        assert_eq!(*bar_tabs.lock().unwrap(), vec!["D", "E", "C"]);
+        assert_eq!(*bar_sel.lock().unwrap(), 2);
+    }
+
+    /// 掴んだタブに追い越された側がアクティブなら、アクティブ index はずれて追随する（#901）。
+    #[test]
+    fn test_move_tab_active_bystander_shifts() {
+        let (mut pane, bar_tabs, bar_sel) = pane_with_three_tabs();
+        pane.switch_tab(1); // D:\ をアクティブに
+
+        // 末尾 E:\ を先頭へ → [E, C, D]。D は 1 → 2 へずれる。
+        assert!(pane.move_tab(2, 0));
+
+        assert_eq!(tab_drives(&pane), vec!["E:\\", "C:\\", "D:\\"]);
+        assert_eq!(pane.active_tab_index, 2);
+        assert_eq!(pane.get_current_path().address_bar_path(), "D:\\");
+        assert_eq!(*bar_tabs.lock().unwrap(), vec!["E", "C", "D"]);
+        assert_eq!(*bar_sel.lock().unwrap(), 2);
+    }
+
+    /// 動かない指定は何もせず `false`（バーへも伝えない）。
+    #[test]
+    fn test_move_tab_rejects_no_op_and_out_of_range() {
+        let (mut pane, bar_tabs, _) = pane_with_three_tabs();
+        let before = tab_drives(&pane);
+
+        assert!(!pane.move_tab(1, 1), "同じ位置");
+        assert!(!pane.move_tab(3, 0), "存在しない移動元");
+        assert!(!pane.move_tab(0, 3), "存在しない移動先");
+
+        assert_eq!(tab_drives(&pane), before);
+        assert_eq!(*bar_tabs.lock().unwrap(), vec!["C", "D", "E"]);
+        assert_eq!(pane.active_tab_index, 0);
     }
 
     /// `get_current_fs()` は **アクティブタブの現在地に対応する FS** を返す。

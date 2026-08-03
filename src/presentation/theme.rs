@@ -35,6 +35,9 @@ pub struct TabColors {
     pub tab_selected_text_color: COLORREF,
     /// ハイコントラストで hover を示す 1px 枠の色（#905）。
     pub hover_stroke: COLORREF,
+    /// ドラッグ並べ替え（#901）のドロップ先インジケーター色。WinUI がリスト項目の
+    /// **選択インジケーター**に使う `AccentFillColorDefault` と同じ役どころ。
+    pub tab_drag_indicator: COLORREF,
     /// ハイコントラスト配色か（角丸と hover 塗りを落とす, #905）。
     pub high_contrast: bool,
 }
@@ -68,6 +71,7 @@ impl TabColors {
                 tokens.text_primary
             },
             hover_stroke: tokens.hover_stroke,
+            tab_drag_indicator: tokens.accent_fill_default,
             high_contrast: tokens.high_contrast,
         }
     }

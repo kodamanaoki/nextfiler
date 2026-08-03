@@ -46,6 +46,9 @@ pub mod layout {
     // Tab Corner
     pub const TAB_CORNER_RADIUS: i32 = 4;
 
+    /// ドラッグ並べ替え（#901）のドロップ先インジケーターの線幅（96dpi 基準）。
+    pub const TAB_DROP_INDICATOR_WIDTH: i32 = 2;
+
     // Command Bar (#677) — 96dpi 基準。WinUI の CommandBar / AppBarButton に倣う。
     /// ボタンの一辺（正方形）。バー高（TOOLBAR_HEIGHT - 4 = 36）に収まる 4px グリッド値。
     pub const COMMAND_BAR_BUTTON_SIZE: i32 = 32;

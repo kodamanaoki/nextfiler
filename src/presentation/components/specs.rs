@@ -303,6 +303,11 @@ pub trait TabControlOperation {
     /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
     fn insert_tab(&mut self, index: usize, text: &str, icon: Option<HICON>);
     fn delete_tab(&mut self, index: usize);
+    /// タブを `from` から `to` へ移す（ドラッグ並べ替え, #901）。
+    ///
+    /// `to` は **`from` を取り除いたあとの列**に対する挿入位置（`Vec::remove` → `Vec::insert`
+    /// と同じ規約）。選択中タブは index ではなく同一性で追随する。
+    fn move_tab(&mut self, from: usize, to: usize);
     fn set_item_text(&mut self, index: usize, text: &str);
     /// タブのアイコンを更新する。将来のフォルダ固有アイコン表示向け拡張ポイント。
     /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
