@@ -85,12 +85,16 @@ const BUTTON_W: i32 = 96;
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
-/// ファイル名 / アルゴリズム / ハッシュ値の初期幅。
+/// ファイル名 / 項目 / 値の初期幅。
 ///
-/// ハッシュ列は行を流し込んだあと [`LVSCW_AUTOSIZE`] で内容ちょうどへ詰め直すので、ここは
+/// 項目列と値列は行を流し込んだあと [`LVSCW_AUTOSIZE`] で内容ちょうどへ詰め直すので、ここは
 /// 「詰め直す前に見えている幅」でしかない。**固定幅では足りない**——96 DPI 基準で 480 を
 /// 与えたところ、150%（144 DPI）の実機で SHA-256 の 64 桁が省略記号で切れた。1 文字あたりの
 /// 幅は UI フォントと DPI で変わるので、桁数から幅を決め打つ方法自体が成立しない。
+///
+/// **項目列も同じ理由で決め打てない**（#1240）。`SHA-256` には 78 で足りるが、そこへ
+/// 「デジタル署名」が並ぶと入らず、実機で省略記号になった（項目名は翻訳されるので、
+/// どの言語でも収まる幅というものが存在しない）。
 ///
 /// 値が切れることは、この画面の用途（配布物のハッシュを目で突き合わせる）を丸ごと壊す。
 /// 詰め直した結果が表示域を超えるときは横スクロールバーが出る——**黙って切るよりは出す**。
@@ -104,11 +108,15 @@ const COL_WIDTHS: [i32; 3] = [150, 78, 520];
 /// `windows` クレートが定数を公開していないため実値で持つ。
 const LVSCW_AUTOSIZE: isize = -1;
 
-/// 詰め直したハッシュ列に足す余白（96 DPI 基準）。
+/// 詰め直した値の列に足す余白（96 DPI 基準）。
 ///
 /// 「ちょうど」では実機で 1 行だけ末尾が省略記号になった——UI フォントが比例フォントで
 /// 16 進 64 桁でも行ごとに実幅が違い、ダークテーマではスクロールバーの分だけ描画域も狭くなる。
 const HASH_COLUMN_SLACK: i32 = 24;
+
+/// 詰め直した項目列に足す余白（96 DPI 基準）。値の列より小さくてよい（項目名は短く、
+/// 行ごとの実幅の差も小さい）。
+const ITEM_COLUMN_SLACK: i32 = 12;
 
 /// ファイル名の列をこれ以上は縮めない幅（96 DPI 基準）。
 ///
@@ -613,54 +621,73 @@ impl DialogState {
                     );
                 }
             }
-            // ハッシュ列を内容ちょうどへ詰め直す。**行を入れたあとでなければ効かない**
+            // 項目列と値の列を内容ちょうどへ詰め直す。**行を入れたあとでなければ効かない**
             // （`LVSCW_AUTOSIZE` が見るのは現に入っているセルの中身）。桁数から幅を決め打つと、
             // UI フォントと DPI 次第で SHA-256 の 64 桁が省略記号で切れる（150% の実機で実際に
-            // 切れた）。値が切れるとこの画面の用途が成立しない。
+            // 切れた）。値が切れるとこの画面の用途が成立しない。項目列も同じで、`SHA-256` に
+            // 合わせた幅には「デジタル署名」が入らなかった（#1240 の実機で省略記号になった）。
             //
             // **詰め直しただけでは足りない。** UI フォントは比例フォントなので 16 進 64 桁でも
             // 行ごとに実幅が違い、ダークテーマではスクロールバーの分だけ描画域も狭くなる——
             // 実機で 1 行だけ末尾が省略記号になった。余白を足して吸収する。
             //
             // はみ出した分は**ファイル名の列から取る**。3 列の合計が描画域を超えると横スクロール
-            // バーが出るが、それを避けるためにハッシュ列を削るのは本末転倒——省略記号を許して
+            // バーが出るが、それを避けるために値の列を削るのは本末転倒——省略記号を許して
             // よいのは名前の側だけ（何のファイルかは並びからも辿れる）。
             if !self.rows.is_empty() {
-                SendMessageW(
-                    lv,
-                    LVM_SETCOLUMNWIDTH,
-                    Some(WPARAM(2)),
-                    Some(LPARAM(LVSCW_AUTOSIZE)),
-                );
-                let fitted =
-                    SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(2)), Some(LPARAM(0))).0;
-                let hash_w = fitted + s(HASH_COLUMN_SLACK, self.dpi) as isize;
-                SendMessageW(
-                    lv,
-                    LVM_SETCOLUMNWIDTH,
-                    Some(WPARAM(2)),
-                    Some(LPARAM(hash_w)),
-                );
+                let fit_column = |index: usize, slack: i32| -> isize {
+                    SendMessageW(
+                        lv,
+                        LVM_SETCOLUMNWIDTH,
+                        Some(WPARAM(index)),
+                        Some(LPARAM(LVSCW_AUTOSIZE)),
+                    );
+                    let fitted =
+                        SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(index)), Some(LPARAM(0)))
+                            .0;
+                    let width = fitted + s(slack, self.dpi) as isize;
+                    SendMessageW(
+                        lv,
+                        LVM_SETCOLUMNWIDTH,
+                        Some(WPARAM(index)),
+                        Some(LPARAM(width)),
+                    );
+                    width
+                };
+                let item_w = fit_column(1, ITEM_COLUMN_SLACK);
+                let hash_w = fit_column(2, HASH_COLUMN_SLACK);
 
                 let mut client = RECT::default();
                 if GetClientRect(lv, &mut client).is_ok() {
                     let available = (client.right - client.left) as isize;
-                    let total = s(COL_WIDTHS[0] + COL_WIDTHS[1], self.dpi) as isize + hash_w;
+                    let total = s(COL_WIDTHS[0], self.dpi) as isize + item_w + hash_w;
                     let overflow = total - available;
                     if overflow > 0 {
-                        // 下限を切ると名前が 1 文字も読めなくなるので、そこで諦めて
-                        // 横スクロールバーに任せる。
-                        let shrunk = (s(COL_WIDTHS[0], self.dpi) as isize - overflow).max(s(
-                            NAME_COLUMN_MIN_W,
-                            self.dpi,
-                        )
-                            as isize);
+                        // まず名前の列から取る。下限を切ると名前が 1 文字も読めなくなるので、
+                        // そこで止める。
+                        let name_w = s(COL_WIDTHS[0], self.dpi) as isize;
+                        let shrunk =
+                            (name_w - overflow).max(s(NAME_COLUMN_MIN_W, self.dpi) as isize);
                         SendMessageW(
                             lv,
                             LVM_SETCOLUMNWIDTH,
                             Some(WPARAM(0)),
                             Some(LPARAM(shrunk)),
                         );
+                        // 名前の列が下限に達してもまだはみ出すなら、項目列に足した余白を返す。
+                        // 余白は「行ごとの実幅の差で末尾が切れないための保険」であって、
+                        // **横スクロールバーを出してまで守るものではない**（返しても内容
+                        // ちょうどの幅は残るので、項目名そのものは切れない）。
+                        let remaining = overflow - (name_w - shrunk);
+                        if remaining > 0 {
+                            let give_back = remaining.min(s(ITEM_COLUMN_SLACK, self.dpi) as isize);
+                            SendMessageW(
+                                lv,
+                                LVM_SETCOLUMNWIDTH,
+                                Some(WPARAM(1)),
+                                Some(LPARAM(item_w - give_back)),
+                            );
+                        }
                     }
                 }
             }
