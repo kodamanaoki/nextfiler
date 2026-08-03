@@ -870,6 +870,7 @@ file-verify-summary-signature-unsigned = {" "}/ {$count} unsigned
 file-verify-summary-signature-skipped = {" "}/ Signatures are only checked for local files
 # List item labels (#1240)
 file-verify-item-signature = Digital signature
+file-verify-item-signature-kind = Signature type
 file-verify-item-signer = Signed by
 file-verify-item-issuer = Issued by
 file-verify-item-timestamp = Timestamp
@@ -887,6 +888,11 @@ file-verify-signature-revocation-unknown = ✗ Could not determine whether the c
 file-verify-signature-not-trusted = ✗ Not trusted
 file-verify-signature-unknown = ✗ Could not verify ({$code})
 file-verify-signature-error = Could not verify: {$message}
+# A catalog signature does not travel with the file: copy it elsewhere and it becomes unsigned.
+file-verify-signature-catalog = Catalog signature (not embedded in the file itself)
+# The file was replaced while it was being checked, so the hash and the signature may describe
+# different content. Neither result is reported.
+file-verify-changed-during-check = The file changed while it was being checked, so the result is inconclusive
 file-verify-expected-label = Expected value:
 # Verdict for the pasted value. "Not recognized" and "does not match" mean different things --
 # the first is a bad paste, the second is different content. Conflating them would make a

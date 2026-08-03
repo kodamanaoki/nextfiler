@@ -70,6 +70,13 @@ pub struct SignatureReport {
     pub trust: SignatureTrust,
     pub chain: Vec<String>,
     pub timestamp: Option<SystemTime>,
+    /// ファイルに埋め込まれた署名ではなく、**カタログ**の署名で検証したか。
+    ///
+    /// Windows のシステムバイナリやドライバーはカタログでのみ署名される。利用者に伝える
+    /// 意味があるのは、**カタログ署名はファイルに付いて回らない**ため——別のマシンへ
+    /// コピーすると同じファイルが「署名されていません」になる。配布物の検証という用途では
+    /// 埋め込み署名と同一には扱えない。
+    pub catalog: bool,
 }
 
 /// ファイルの署名検証を依頼する口。

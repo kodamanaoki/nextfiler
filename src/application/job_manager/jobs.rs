@@ -1985,6 +1985,18 @@ impl FileHashJob {
             e.to_string()
         }))
     }
+
+    /// 実体の同一性の目印（サイズと更新日時）。取れなければ `None`。
+    ///
+    /// ハッシュを読む経路（`open_read`）と署名を見る経路（`WinVerifyTrust` がパスから開き直す）は
+    /// 別々にファイルを開くため、**その間に差し替えられると別の実体の結果が 1 行に並ぶ**。
+    /// 前後で突き合わせて検出するために撮る。
+    fn identity(&self, target: &HashTarget) -> Option<(u64, Option<std::time::SystemTime>)> {
+        self.fs
+            .get_item(&target.path)
+            .ok()
+            .map(|item| (item.size, item.last_modified))
+    }
 }
 
 impl FileJob for FileHashJob {
@@ -2025,6 +2037,13 @@ impl FileJob for FileHashJob {
             // チャンクが返るまで名前が前のファイルのままになる。
             report(done_bytes, &target.name);
 
+            // 署名を見るときだけ、ハッシュを読む前の実体を控える（後述の突き合わせ用）。
+            let identity_before = self
+                .verifier
+                .is_some()
+                .then(|| self.identity(target))
+                .flatten();
+
             let mut entry = self.hash_one(target, ctx, &report, done_bytes)?;
             // 署名の検証は**読めたファイルにだけ**行う（#1240）。読めなかった相手に対しては
             // `WinVerifyTrust` も同じ理由で失敗し、同じファイルの行に理由の違う失敗が 2 つ
@@ -2034,6 +2053,17 @@ impl FileJob for FileHashJob {
             // ネットワークに出ると数秒返らないことがあり、その分だけ停止が遅れる。
             if entry.outcome.is_ok() && !ctx.cancellation_token.load(Ordering::Relaxed) {
                 entry.signature = self.verify_signature(target);
+
+                // **ハッシュと署名は同じ実体のものでなければならない。** 両者は別々にファイルを
+                // 開くので、その間に差し替えられると「旧内容のハッシュ」と「新内容の署名は有効」が
+                // 同じ行に並ぶ。ダウンロードの完了や別プロセスの更新で普通に起こり得るうえ、
+                // この画面は配布物の安全性の判断に使うため、混ざった結果は最も出してはいけない。
+                // 検出したらどちらの結果も出さない（片方だけ残すと、残した側が確かめ済みに見える）。
+                if self.verifier.is_some() && self.identity(target) != identity_before {
+                    log::warn!("検証中にファイルが変わった: {}", target.path.display());
+                    entry.outcome = Err(crate::fl!("file-verify-changed-during-check"));
+                    entry.signature = None;
+                }
             }
             // 進捗の積み上げには**実際に読めた量**を使う（一覧のサイズではなく）。失敗した
             // 件はサイズ分を足す——足さないと以降の割合が総量に届かず、バーが最後まで

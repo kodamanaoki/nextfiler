@@ -218,6 +218,16 @@ fn signature_rows(entry: &FileHashEntry) -> Vec<[String; 3]> {
         crate::fl!("file-verify-item-signature"),
         trust_text(report.trust),
     ]];
+    // カタログ署名であることは伏せない。**ファイルに付いて回らない署名**なので、別のマシンへ
+    // コピーした同じファイルは「署名されていません」になる——配布物の検証という用途では
+    // 埋め込み署名と同じには扱えない。
+    if report.catalog {
+        rows.push([
+            name.clone(),
+            crate::fl!("file-verify-item-signature-kind"),
+            crate::fl!("file-verify-signature-catalog"),
+        ]);
+    }
     // 署名者を先頭に、上位の証明書が続く。1 行 1 証明書にするのは、連結すると値の列が
     // 極端に広がり（ハッシュ 64 桁より長くなる）横スクロールを強いるため。
     for (index, subject) in report.chain.iter().enumerate() {
@@ -907,6 +917,7 @@ mod tests {
             trust,
             chain: chain.into_iter().map(|s| s.to_string()).collect(),
             timestamp,
+            catalog: false,
         }));
         entry
     }
@@ -1303,6 +1314,43 @@ mod tests {
         let rows = verify_rows(&entries);
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[3][2], crate::fl!("file-verify-signature-bad-digest"));
+    }
+
+    /// **カタログ署名であることを伏せない。** カタログの署名はファイルに付いて回らないので、
+    /// 別のマシンへコピーした同じファイルは「署名されていません」になる——配布物の検証という
+    /// 用途では埋め込み署名と同じには扱えない。
+    #[test]
+    fn a_catalog_signature_is_labelled_as_such() {
+        init_i18n();
+        let mut entry = signed_with(
+            "driver.sys",
+            SignatureTrust::Trusted,
+            vec!["Microsoft Windows"],
+            None,
+        );
+        entry.signature.as_mut().unwrap().as_mut().unwrap().catalog = true;
+        let embedded = signed_with(
+            "setup.exe",
+            SignatureTrust::Trusted,
+            vec!["Microsoft Windows"],
+            None,
+        );
+
+        let rows = verify_rows(&[entry]);
+        assert_eq!(
+            rows.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(),
+            vec![
+                "SHA-256",
+                "SHA-1",
+                "MD5",
+                &crate::fl!("file-verify-item-signature"),
+                &crate::fl!("file-verify-item-signature-kind"),
+                &crate::fl!("file-verify-item-signer"),
+            ]
+        );
+        assert_eq!(rows[4][2], crate::fl!("file-verify-signature-catalog"));
+        // 埋め込み署名のときは種類の行を出さない（既定の姿を余計な行で埋めない）。
+        assert_eq!(verify_rows(&[embedded]).len(), 5);
     }
 
     /// 未検証（`None`）は署名の行を出さない。**「署名されていません」とは別物**で、

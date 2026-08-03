@@ -68,9 +68,12 @@ fn hash_job_with_verifier(
 
 /// 署名検証のスタブ。**どのパスを何回問い合わせたかを記録する**——「検証したつもりで
 /// 呼んでいない」経路（キャンセル後、読み取り失敗後）を押さえるのに要る。
+///
+/// `on_verify` は検証中に外の世界が変わる状況（ファイルの差し替え）を作るためのフック。
 struct StubVerifier {
     result: Result<SignatureReport, AppError>,
     asked: Mutex<Vec<PathBuf>>,
+    on_verify: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl StubVerifier {
@@ -80,8 +83,10 @@ impl StubVerifier {
                 trust: SignatureTrust::Trusted,
                 chain: vec!["Contoso Ltd.".to_string()],
                 timestamp: None,
+                catalog: false,
             }),
             asked: Mutex::new(Vec::new()),
+            on_verify: None,
         }
     }
 
@@ -89,13 +94,22 @@ impl StubVerifier {
         Self {
             result: Err(AppError::Unknown("wintrust boom".to_string())),
             asked: Mutex::new(Vec::new()),
+            on_verify: None,
         }
+    }
+
+    fn with_side_effect(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_verify = Some(Box::new(f));
+        self
     }
 }
 
 impl SignatureVerifier for StubVerifier {
     fn verify(&self, path: &std::path::Path) -> Result<SignatureReport, AppError> {
         self.asked.lock().unwrap().push(path.to_path_buf());
+        if let Some(f) = &self.on_verify {
+            f();
+        }
         match &self.result {
             Ok(report) => Ok(report.clone()),
             Err(e) => Err(AppError::Unknown(e.to_string())),
@@ -470,6 +484,62 @@ fn a_failing_verifier_does_not_abort_the_batch() {
         .as_ref()
         .expect_err("失敗として残るべき");
     assert!(message.contains("wintrust boom"), "実際: {message}");
+}
+
+/// **ハッシュと署名は同じ実体のものでなければならない。** 両者は別々にファイルを開くので、
+/// その間に差し替えられると「旧内容のハッシュ」と「新内容の署名は有効」が同じ行に並ぶ。
+/// 検出したら**どちらの結果も出さない**（片方だけ残すと、残した側が確かめ済みに見える）。
+#[test]
+fn a_file_replaced_between_hashing_and_verifying_invalidates_the_entry() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let path = PathBuf::from(r"C:\work\a.bin");
+    fs.set_read_data(path.clone(), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    // 署名検証の最中に中身が差し替わる（＝`get_item` が返すサイズが変わる）。
+    let swapped = fs.clone();
+    let verifier = Arc::new(StubVerifier::trusted().with_side_effect(move || {
+        swapped.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"tampered!".to_vec());
+    }));
+    let job = hash_job_with_verifier(&fs, vec![target("a.bin", 3)], Some(verifier), &collected);
+
+    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+
+    let entries = collected.lock().unwrap().clone();
+    assert!(
+        entries[0].outcome.is_err(),
+        "実体が変わったのにハッシュを結果として出してはならない"
+    );
+    assert_eq!(
+        entries[0].signature, None,
+        "署名だけ残すと、そちらが確かめ済みに見える"
+    );
+}
+
+/// 実体が変わっていなければ、当然どちらの結果もそのまま残る（過剰検出の回帰止め）。
+#[test]
+fn an_unchanged_file_keeps_both_results() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let job = hash_job_with_verifier(
+        &fs,
+        vec![target("a.bin", 3)],
+        Some(Arc::new(StubVerifier::trusted())),
+        &collected,
+    );
+
+    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+
+    let entries = collected.lock().unwrap().clone();
+    assert_eq!(
+        entries[0]
+            .outcome
+            .as_ref()
+            .unwrap()
+            .get(HashAlgorithm::Sha256),
+        Some(ABC_SHA256)
+    );
+    assert!(entries[0].signature.is_some());
 }
 
 /// **読めなかったファイルには署名検証を掛けない。** 同じ理由で `WinVerifyTrust` も失敗し、

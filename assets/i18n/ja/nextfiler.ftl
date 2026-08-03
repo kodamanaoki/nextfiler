@@ -864,6 +864,7 @@ file-verify-summary-signature-unsigned = {" "}／ {$count} 個は未署名
 file-verify-summary-signature-skipped = {" "}／ 署名の検証はローカルのファイルのみです
 # 一覧の項目名（#1240）
 file-verify-item-signature = デジタル署名
+file-verify-item-signature-kind = 署名の種類
 file-verify-item-signer = 署名者
 file-verify-item-issuer = 発行元
 file-verify-item-timestamp = タイムスタンプ
@@ -881,6 +882,11 @@ file-verify-signature-revocation-unknown = ✗ 失効しているかどうかを
 file-verify-signature-not-trusted = ✗ 信頼されていません
 file-verify-signature-unknown = ✗ 検証できませんでした（{$code}）
 file-verify-signature-error = 検証できませんでした: {$message}
+# カタログ署名はファイルに付いて回らないため、別のマシンへコピーすると未署名になる。
+file-verify-signature-catalog = カタログ署名（ファイル自体には埋め込まれていません）
+# 検証中にファイルが差し替わった場合。ハッシュと署名で見た実体が違う可能性があるため、
+# どちらの結果も出さない。
+file-verify-changed-during-check = 検証中にファイルが変更されたため、結果を確定できません
 file-verify-expected-label = 期待する値:
 # 期待値の照合結果。「読み取れません」と「一致しません」は別の意味——前者は貼り付けの
 # 誤り、後者は内容が違うことを指す。混ぜると改ざんと貼り間違いの区別が付かなくなる。

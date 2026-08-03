@@ -11,6 +11,12 @@
 //!
 //! 検証状態（`hWVTStateData`）は `WTD_STATEACTION_VERIFY` で開いたら**必ず**
 //! `WTD_STATEACTION_CLOSE` で閉じる。閉じないと証明書チェーンごとハンドルが漏れる。
+//!
+//! **埋め込み署名が無いときはカタログ署名も探す。** `WTD_CHOICE_FILE` はファイル自身に
+//! 埋め込まれた署名しか見ないため、これだけだと Windows のシステムバイナリやドライバー
+//! （カタログでのみ署名される）を「署名されていません」と**誤って断定する**。OS のシートは
+//! そういうファイルにタブを出さないだけで「無い」とは言わないが、こちらは結論を出す画面なので
+//! 黙る選択肢が無い。
 
 use crate::application::file_signature::{SignatureReport, SignatureTrust, SignatureVerifier};
 use crate::domain::error::AppError;
@@ -21,18 +27,28 @@ use std::time::SystemTime;
 use windows::Win32::Foundation::{
     CERT_E_CHAINING, CERT_E_EXPIRED, CERT_E_PURPOSE, CERT_E_REVOKED, CERT_E_UNTRUSTEDROOT,
     CERT_E_UNTRUSTEDTESTROOT, CERT_E_WRONG_USAGE, CRYPT_E_REVOCATION_OFFLINE,
-    CRYPT_E_SECURITY_SETTINGS, GetLastError, HANDLE, HWND, TRUST_E_BAD_DIGEST,
-    TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
+    CRYPT_E_SECURITY_SETTINGS, CloseHandle, GENERIC_READ, GetLastError, HANDLE, HWND,
+    TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
     TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_SUBJECT_NOT_TRUSTED,
+};
+use windows::Win32::Security::Cryptography::Catalog::{
+    CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
 };
 use windows::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
 use windows::Win32::Security::WinTrust::{
-    CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-    WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-    WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
-    WinVerifyTrust,
+    CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
+    WINTRUST_DATA_0, WINTRUST_DATA_UNION_CHOICE, WINTRUST_FILE_INFO, WTD_CHOICE_CATALOG,
+    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOKE_WHOLECHAIN,
+    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvCertFromChain,
+    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+};
+use windows::core::{PCWSTR, w};
 
 /// `WinVerifyTrust` の `hwnd` に渡す「UI を出さない」印（`INVALID_HANDLE_VALUE`）。
 ///
@@ -56,72 +72,258 @@ impl SignatureVerifier for AuthenticodeVerifier {
         }
         wide.push(0);
 
-        let mut file_info = WINTRUST_FILE_INFO {
-            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
-            pcwszFilePath: windows::core::PCWSTR(wide.as_ptr()),
-            hFile: HANDLE::default(),
-            pgKnownSubject: std::ptr::null_mut(),
-        };
-        let mut data = WINTRUST_DATA {
-            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-            dwUIChoice: WTD_UI_NONE,
-            // 失効確認はチェーン全体に掛ける。**ここを切ると、このモジュールの存在理由
-            // （信頼判定の結論を出す）が失われる**——失効した証明書で署名された配布物を
-            // 「有効」と表示するのは、判定しないより悪い。ルート自身は自己署名で失効の
-            // 概念が無いため除外する。
-            fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
-            dwUnionChoice: WTD_CHOICE_FILE,
-            Anonymous: WINTRUST_DATA_0 {
-                pFile: &mut file_info,
-            },
-            dwStateAction: WTD_STATEACTION_VERIFY,
-            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-            ..Default::default()
-        };
-        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let embedded = unsafe { verify_embedded(&wide) };
+        // **埋め込み署名が無いときだけカタログを探す。** 署名が付いていれば結論は既に出ており、
+        // カタログを引く必要は無い（そのぶんファイルをもう一度ハッシュすることになる）。
+        if embedded.trust != SignatureTrust::NoSignature {
+            return Ok(embedded);
+        }
+        Ok(unsafe { verify_catalog(&wide) }.unwrap_or(embedded))
+    }
+}
 
-        // SAFETY: `data` / `file_info` / `wide` はこの関数が生きている間だけ参照され、
-        // `WinVerifyTrust` の呼び出し中に移動しない。
-        let status = unsafe {
-            WinVerifyTrust(
-                NO_UI_WINDOW,
-                &mut action,
-                &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
-            )
-        };
+/// `WinVerifyTrust` の生の結果。判定へ写す前の材料。
+struct RawVerdict {
+    status: i32,
+    /// `TRUST_E_NOSIGNATURE` のときだけ意味を持つ（[`classify`] 参照）。
+    last_error: i32,
+    chain: Vec<String>,
+    timestamp: Option<SystemTime>,
+}
+
+/// 検証状態を開き、判定と中身を取り出して**必ず閉じる**。
+///
+/// `union` が指す構造体（`WINTRUST_FILE_INFO` / `WINTRUST_CATALOG_INFO`）は呼び出し側が
+/// この関数の呼び出し中ずっと生かしておくこと。
+///
+/// # Safety
+/// `union` の中身が `choice` と対応し、指す先が有効であること。
+unsafe fn run_verify(union: WINTRUST_DATA_0, choice: WINTRUST_DATA_UNION_CHOICE) -> RawVerdict {
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        // 失効確認はチェーン全体に掛ける。**ここを切ると、このモジュールの存在理由
+        // （信頼判定の結論を出す）が失われる**——失効した証明書で署名された配布物を
+        // 「有効」と表示するのは、判定しないより悪い。ルート自身は自己署名で失効の
+        // 概念が無いため除外する。
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+        dwUnionChoice: choice,
+        Anonymous: union,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+
+    unsafe {
+        let status = WinVerifyTrust(
+            NO_UI_WINDOW,
+            &mut action,
+            &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
+        );
         // `TRUST_E_NOSIGNATURE` は「署名が無い」と「署名はあるが読み取れない」の両方で返る。
         // 区別は直後の `GetLastError` にしか出ない（MSDN の検証サンプルと同じ手順）ので、
         // 他の Win32 呼び出しを挟む前に読む。
-        let last_error = unsafe { GetLastError() }.0 as i32;
-
-        let details = unsafe { collect_details(data.hWVTStateData) };
+        let last_error = GetLastError().0 as i32;
+        let (chain, timestamp) = collect_details(data.hWVTStateData);
 
         // 開いた検証状態は必ず閉じる。閉じ忘れると証明書チェーンごと漏れる。
         data.dwStateAction = WTD_STATEACTION_CLOSE;
-        unsafe {
-            WinVerifyTrust(
-                NO_UI_WINDOW,
-                &mut action,
-                &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
-            );
-        }
+        WinVerifyTrust(
+            NO_UI_WINDOW,
+            &mut action,
+            &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
+        );
 
-        // 署名が無いと判定したのに署名の中身が残っていることはない（署名者が取れなければ
-        // チェーンも副署も空で返る）が、**片方だけ守ると不変条件にならない**。
-        // 「署名されていません」の直後に署名者やタイムスタンプが並ぶ表示は、この画面が
-        // 出してはいけない種類の矛盾なので、判定と中身をここで一度に揃える。
-        let trust = classify(status, last_error);
-        let (chain, timestamp) = if trust.has_signature() {
-            details
-        } else {
-            (Vec::new(), None)
-        };
-        Ok(SignatureReport {
-            trust,
+        RawVerdict {
+            status,
+            last_error,
             chain,
             timestamp,
-        })
+        }
     }
+}
+
+/// 生の結果を [`SignatureReport`] へ写す。
+///
+/// 署名が無いと判定したのに署名の中身が残っていることはない（署名者が取れなければチェーンも
+/// 副署も空で返る）が、**片方だけ守ると不変条件にならない**。「署名されていません」の直後に
+/// 署名者やタイムスタンプが並ぶ表示は、この画面が出してはいけない種類の矛盾なので、判定と
+/// 中身をここで一度に揃える。
+fn to_report(verdict: RawVerdict, catalog: bool) -> SignatureReport {
+    let trust = classify(verdict.status, verdict.last_error);
+    let (chain, timestamp) = if trust.has_signature() {
+        (verdict.chain, verdict.timestamp)
+    } else {
+        (Vec::new(), None)
+    };
+    SignatureReport {
+        trust,
+        chain,
+        timestamp,
+        catalog,
+    }
+}
+
+/// ファイルに埋め込まれた署名を検証する。
+///
+/// # Safety
+/// `wide` は NUL 終端のパスであること。
+unsafe fn verify_embedded(wide: &[u16]) -> SignatureReport {
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        hFile: HANDLE::default(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    // SAFETY: `file_info` / `wide` はこの関数が生きている間だけ参照され、呼び出し中に動かない。
+    let verdict = unsafe {
+        run_verify(
+            WINTRUST_DATA_0 {
+                pFile: &mut file_info,
+            },
+            WTD_CHOICE_FILE,
+        )
+    };
+    to_report(verdict, false)
+}
+
+/// 所属カタログを探して検証する。カタログが見つからなければ `None`。
+///
+/// **これが無いと Windows のシステムバイナリやドライバーを「署名されていません」と誤って
+/// 断定する。** `WTD_CHOICE_FILE` は埋め込み署名しか見ないのに対し、この経路はファイルの
+/// ハッシュから所属カタログを引き当てて、そのカタログの署名を検証する。
+///
+/// ファイルをもう一度ハッシュする（`CryptCATAdminCalcHashFromFileHandle2`）ので、埋め込み
+/// 署名が無いと分かった場合にだけ呼ぶこと。
+///
+/// # Safety
+/// `wide` は NUL 終端のパスであること。
+unsafe fn verify_catalog(wide: &[u16]) -> Option<SignatureReport> {
+    unsafe {
+        let mut admin: isize = 0;
+        // SHA-256 のカタログを対象にする（SHA-1 版の `CryptCATAdminAcquireContext` では
+        // 現行 Windows のカタログを引けない）。
+        CryptCATAdminAcquireContext2(&mut admin, None, w!("SHA256"), None, None).ok()?;
+        let admin = CatAdminHandle(admin);
+
+        // 共有は 3 種すべて許す。検証のために開くだけなので、他プロセスの読み書き・削除を
+        // 妨げてはならない。
+        let file = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let file = FileHandle(file);
+
+        // 1 回目は必要長を得るための呼び出しで、バッファ不足として**失敗が返る**。
+        // ここで `?` すると常に諦めることになる。
+        let mut hash_len: u32 = 0;
+        let _ = CryptCATAdminCalcHashFromFileHandle2(admin.0, file.0, &mut hash_len, None, None);
+        if hash_len == 0 {
+            return None;
+        }
+        let mut hash = vec![0u8; hash_len as usize];
+        CryptCATAdminCalcHashFromFileHandle2(
+            admin.0,
+            file.0,
+            &mut hash_len,
+            Some(hash.as_mut_ptr()),
+            None,
+        )
+        .ok()?;
+
+        let catalog = CryptCATAdminEnumCatalogFromHash(admin.0, &hash, None, None);
+        if catalog == 0 {
+            // どのカタログにも属していない＝本当に未署名。
+            return None;
+        }
+        let catalog = CatalogContext {
+            admin: admin.0,
+            context: catalog,
+        };
+
+        let mut info = CATALOG_INFO {
+            cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
+            ..Default::default()
+        };
+        CryptCATCatalogInfoFromContext(catalog.context, &mut info, 0).ok()?;
+
+        // メンバータグはファイルハッシュの大文字 16 進表記（カタログ内の項目名）。
+        let mut tag: Vec<u16> = hex_upper(&hash).encode_utf16().collect();
+        tag.push(0);
+
+        let mut catalog_info = WINTRUST_CATALOG_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32,
+            pcwszCatalogFilePath: PCWSTR(info.wszCatalogFile.as_ptr()),
+            pcwszMemberTag: PCWSTR(tag.as_ptr()),
+            pcwszMemberFilePath: PCWSTR(wide.as_ptr()),
+            hMemberFile: file.0,
+            pbCalculatedFileHash: hash.as_mut_ptr(),
+            cbCalculatedFileHash: hash_len,
+            hCatAdmin: admin.0,
+            ..Default::default()
+        };
+        let verdict = run_verify(
+            WINTRUST_DATA_0 {
+                pCatalog: &mut catalog_info,
+            },
+            WTD_CHOICE_CATALOG,
+        );
+        Some(to_report(verdict, true))
+    }
+}
+
+/// `CryptCATAdminAcquireContext2` のハンドル。**早期 return でも必ず解放する**ために持つ。
+struct CatAdminHandle(isize);
+
+impl Drop for CatAdminHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CryptCATAdminReleaseContext(self.0, 0);
+        }
+    }
+}
+
+/// `CryptCATAdminEnumCatalogFromHash` が返したカタログ文脈。
+struct CatalogContext {
+    admin: isize,
+    context: isize,
+}
+
+impl Drop for CatalogContext {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CryptCATAdminReleaseCatalogContext(self.admin, self.context, 0);
+        }
+    }
+}
+
+/// `CreateFileW` のハンドル。
+struct FileHandle(HANDLE);
+
+impl Drop for FileHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// バイト列を大文字 16 進へ（カタログのメンバータグ表記）。
+fn hex_upper(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        // `String` への `write!` は失敗しない。
+        let _ = write!(s, "{b:02X}");
+    }
+    s
 }
 
 /// `WinVerifyTrust` の戻り値（と `TRUST_E_NOSIGNATURE` のときの `GetLastError`）を判定へ写す。
@@ -398,6 +600,51 @@ mod tests {
             report.timestamp.is_some(),
             "副署（タイムスタンプ）を取り出せていない"
         );
+        assert!(!report.catalog, "埋め込み署名なのでカタログではない");
+    }
+
+    /// **カタログ署名しか持たないファイルを「署名されていません」と言わない**（レビュー指摘 P1）。
+    ///
+    /// `notepad.exe` は Windows のカタログでのみ署名されており、埋め込み署名だけを見る
+    /// `WTD_CHOICE_FILE` では未署名に見える。ここが落ちると、一般的な Windows バイナリと
+    /// ドライバー（`is_normally_signed` に `sys` を含む）に対して逆の結論を表示することになる。
+    #[test]
+    fn a_catalog_signed_binary_is_not_reported_as_unsigned() {
+        let path = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+        if !path.exists() {
+            return;
+        }
+        let report = AuthenticodeVerifier.verify(path).unwrap();
+
+        assert!(
+            report.trust.has_signature(),
+            "カタログ署名を見落として未署名と判定した: {:?}",
+            report.trust
+        );
+        assert!(
+            report.catalog,
+            "カタログ経由で検証したことが呼び出し側に伝わらない"
+        );
+        assert!(
+            !report.chain.is_empty(),
+            "カタログの署名者が取れていない: {:?}",
+            report.chain
+        );
+    }
+
+    /// カタログにも属さない本物の未署名ファイルは、これまでどおり「署名なし」。
+    /// **カタログ検索の追加で何でも「署名あり」に転ばないこと**の裏取り。
+    #[test]
+    fn a_genuinely_unsigned_binary_stays_unsigned() {
+        let path = std::env::current_exe().unwrap();
+        let report = AuthenticodeVerifier.verify(&path).unwrap();
+
+        assert_eq!(
+            report.trust,
+            SignatureTrust::NoSignature,
+            "自ビルドのテストバイナリは署名されていない"
+        );
+        assert!(!report.catalog);
     }
 
     /// 実在しないパスでも落ちない（`Err` か、署名なし相当の判定を返す）。
