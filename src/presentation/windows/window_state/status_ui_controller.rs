@@ -94,6 +94,29 @@ fn build_status_segments(
     segments
 }
 
+/// フォルダーサイズ（#39）のセグメントに出す値を決める。出さないなら `None`。
+///
+/// **投入元のペインとタブを見ているときだけ出す。** Part 0 の他のセグメント（件数・選択・
+/// 空き容量）はすべて**アクティブペインのアクティブタブ**の話なので、そこへ別の場所の合計を
+/// 混ぜると、右ペインの件数の隣に左ペインのフォルダーサイズが並ぶ。移動時に消すのと同じ理由
+/// （別の場所の値を現在地の値に見せない）で、ペイン切替・タブ切替でも出さない。
+///
+/// 破棄ではなく**非表示**にするのは、戻ってくれば同じ場所の話に戻るため。対象ごとの値は
+/// そのタブのサイズ列に残っており、合計だけ消えると辻褄が合わない。タブ切替は
+/// `active_tab_index` を変えて `refresh_pane`（`NavKind::Replace`）するだけなので、
+/// ナビゲーション側の破棄（`moves_elsewhere`）には掛からない。
+fn folder_size_segment(state: &WindowState) -> Option<(u64, bool, bool)> {
+    let f = state.ui.folder_size.as_ref()?;
+    if f.pane_index != state.ui.pane_manager.active_pane_index {
+        return None;
+    }
+    let pane = state.ui.pane_manager.panes.get(f.pane_index)?;
+    if pane.active_tab().view_id != f.view_id {
+        return None;
+    }
+    Some((f.totals.bytes, f.running, f.totals.is_partial()))
+}
+
 /// セグメント 1 個をローカライズ文字列へ変換する（#680）。
 fn render_segment(segment: &StatusSegment) -> String {
     match *segment {
@@ -410,14 +433,7 @@ impl StatusUiController {
             sel = lv.selection_summary();
         }
 
-        // フォルダーサイズ（#39）は計算したときだけ出て、移動か次の計算まで残る。「選択の合計」
-        // ではなく「直前に計算した結果」なので、選択が動いても消さない（消すと、値を読む前に
-        // カーソルを動かしただけで消える）。
-        let folder_size = state
-            .ui
-            .folder_size
-            .as_ref()
-            .map(|f| (f.totals.bytes, f.running, f.totals.is_partial()));
+        let folder_size = folder_size_segment(state);
 
         let segments = build_status_segments(
             visible,
@@ -533,10 +549,11 @@ impl StatusUiController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::roles_updater::ViewId;
     use crate::domain::FileItem;
     use crate::presentation::components::specs::TreeViewOperation;
     use crate::presentation::windows::window_state::pane_test_support::{
-        create_test_state, create_test_state_with_fs,
+        create_test_state, create_test_state_with_fs, push_second_pane,
     };
     use crate::tests::mocks::{
         MockAddressBar, MockDriveBar, MockFileSystem, MockToolbar, MockTreeView,
@@ -951,6 +968,75 @@ mod tests {
         };
         let segs = build_status_segments(5, false, 5, sel, None, None);
         assert_eq!(segs[1], StatusSegment::SelectionSimple { count: 3 });
+    }
+
+    // ─── フォルダーサイズの表示所属（#39・レビュー指摘 P2） ─────────────────────────
+    //
+    // Part 0 の他のセグメントはすべて「アクティブペインのアクティブタブ」の話なので、そこへ
+    // 別の場所の合計を混ぜてはいけない。移動では捨てるのに切替では残る、という穴を塞ぐ。
+
+    /// 走査中／計算済みの状態を、指定のペイン・タブ所属で据える。
+    fn with_measurement(state: &mut WindowState, pane_index: usize, view_id: ViewId) {
+        use crate::presentation::windows::window_state::FolderSizeState;
+        state.ui.folder_size = Some(FolderSizeState {
+            job_id: crate::application::job_manager::JobId::from_raw(1),
+            pane_index,
+            view_id,
+            collected: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            totals: crate::application::folder_size::FolderSizeTotals {
+                bytes: 4_096,
+                ..Default::default()
+            },
+            running: false,
+        });
+    }
+
+    /// 投入元のペイン・タブを見ているときは出る（基準となる正常系）。
+    #[test]
+    fn folder_size_segment_shows_for_the_originating_pane_and_tab() {
+        let mut state = create_test_state();
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        with_measurement(&mut state, 0, view_id);
+
+        assert_eq!(folder_size_segment(&state), Some((4_096, false, false)));
+    }
+
+    /// 別ペインをアクティブにしたら出さない。件数・選択・空き容量は右ペインの値なのに
+    /// フォルダーサイズだけ左ペインの値、という混在を作らないため。別ペインの移動では
+    /// 意図的に破棄しない（#1106 と同じ扱い）ので、ここで止めないと実際に混ざる。
+    #[test]
+    fn folder_size_segment_is_hidden_while_another_pane_is_active() {
+        let mut state = create_test_state();
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        with_measurement(&mut state, 0, view_id);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.active_pane_index = 1;
+
+        assert_eq!(folder_size_segment(&state), None);
+    }
+
+    /// 同じペインでも別タブへ切り替えたら出さない。タブ切替は `active_tab_index` を変えて
+    /// `refresh_pane`（`NavKind::Replace`）するだけなので、ナビゲーション側の破棄には掛からない。
+    #[test]
+    fn folder_size_segment_is_hidden_after_a_tab_switch() {
+        let mut state = create_test_state();
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        with_measurement(&mut state, 0, view_id);
+
+        let switched = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\")));
+        state.ui.pane_manager.panes[0].active_tab_index = switched;
+        assert_ne!(
+            state.ui.pane_manager.panes[0].active_tab().view_id,
+            view_id,
+            "切替後は別タブを指しているべき"
+        );
+
+        assert_eq!(folder_size_segment(&state), None);
+
+        // 戻れば同じ場所の話に戻るので、また出る（破棄ではなく非表示であることの担保）。
+        state.ui.pane_manager.panes[0].active_tab_index = 0;
+        assert_eq!(folder_size_segment(&state), Some((4_096, false, false)));
     }
 
     /// フォルダーサイズ（#39）は計算したときだけ出る。走査中と結果、そして但し書きの要否が
