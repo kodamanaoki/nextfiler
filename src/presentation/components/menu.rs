@@ -325,6 +325,11 @@ define_menu_ids! {
     /// 結果はステータスバーの合計と、行ごとのサイズ列に出る。`list_directory` を持つ FS すべてが
     /// 対象。既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FOLDER_SIZE;
+    /// 重複ファイルの検索（#879）。選択フォルダー（無ければ現在フォルダー）配下を再帰走査し、
+    /// **内容が一致する**ファイルを組にして出す。判定はサイズ → 先頭ブロックのハッシュ →
+    /// 全体のハッシュの段階比較で、名前や更新日時は見ない。結果ダイアログから既存の削除へ
+    /// 繋がる。既定キーは持たない（メニューとコマンドパレットから起動）。
+    IDM_TOOLS_FIND_DUPLICATES;
 }
 
 /// 「新規作成」テンプレート（#884）に貸し出すコマンド id 帯の先頭。
@@ -457,6 +462,7 @@ const MENUBAR: &[MenuSection] = &[
         items: &[
             MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS),
             MenuNode::Item(IDM_TOOLS_FOLDER_SIZE),
+            MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
             MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
         ],

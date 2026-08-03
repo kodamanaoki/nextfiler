@@ -77,6 +77,7 @@ menu-tools = ツール(&T)
 menu-find-empty-folders = 空フォルダーを検索(&E)
 menu-folder-size = フォルダーサイズを計算(&Z)
 menu-file-verify = ファイルの検証(&V)...
+menu-find-duplicates = 重複ファイルを検索(&D)...
 menu-open-terminal = ターミナルをここで開く(&T)
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
@@ -204,6 +205,7 @@ cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索
 cmd-folder-size = フォルダーサイズを計算（配下を合計）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）
+cmd-find-duplicates = 重複ファイルを検索（内容の一致で判定）
 cmd-open-terminal = ターミナルをここで開く
 cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
 cmd-pane-sync-from-other = このペインを逆ペインに合わせる
@@ -903,6 +905,28 @@ file-verify-verdict-unverifiable = 照合できた対象がありません（{$c
 file-verify-verdict-unrecognized = ハッシュ値として読み取れません（MD5 は 32 桁、SHA-1 は 40 桁、SHA-256 は 64 桁の 16 進数）
 file-verify-copy = コピー(&C)
 file-verify-copy-all = すべてコピー(&A)
+
+# 重複ファイル検索（#879）
+progress-operation-find-duplicates = 重複ファイルを探しています...
+duplicate-scan-progress = {$count} 個のファイルを調べています...
+toast-duplicates-none = 重複するファイルは見つかりませんでした
+duplicate-title = 重複ファイル
+duplicate-root = 対象: {$path}
+duplicate-col-group = 組
+duplicate-col-name = 名前
+duplicate-col-location = 場所
+duplicate-col-size = サイズ
+duplicate-summary = {$groups} 組 / {$files} 個が重複しています（各組 1 個だけ残すと {$size} 空きます）
+# 読めなかったもの・対象外にしたものは必ず添える。伏せると「配下の重複は全部出ている」と
+# 受け取られる（sync-preview-unreadable / sync-preview-skipped-links と同じ考え方）。
+duplicate-summary-unreadable-files = {" "}／ {$count} 個のファイルは読み取れませんでした
+duplicate-summary-unreadable-dirs = {" "}／ {$count} 個のフォルダーを読めず未走査
+duplicate-summary-skipped-links = {" "}（リンク {$count} 件は対象外）
+duplicate-selection-none = 削除するファイルを選んでください
+duplicate-selection = {$count} 個を選択中（{$size}）
+duplicate-select-extras = 各組の 1 個目以外を選択(&K)
+duplicate-clear-selection = 選択を解除(&N)
+duplicate-delete = 削除(&D)
 
 # 更新チェック（#803）
 toast-update-available = 新しいバージョン {$version} があります（クリックで開く）

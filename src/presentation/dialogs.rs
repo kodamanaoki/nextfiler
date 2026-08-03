@@ -6,6 +6,7 @@ pub mod cloud_connections_dialog;
 pub mod control_builder;
 pub mod delete_confirm_dialog;
 pub mod dialog_helper;
+pub mod duplicate_dialog;
 pub mod dialog_theme;
 pub mod file_operation_dialog;
 pub mod file_progress_dialog;

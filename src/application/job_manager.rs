@@ -19,10 +19,11 @@ mod jobs;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
-    DuplicateNameResolveJob, DuplicateNameResolveRequest, ExtractJob, FileHashJob, FileJob,
-    FolderSizeJob, JobContext, JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
-    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
-    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateScanJob, ExtractJob,
+    FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, ListDirectoryJob, MoveJob,
+    PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
+    ShortcutResolveRequest, SortJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
+    TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -174,6 +175,11 @@ pub mod file_op {
         /// `AppMessage::FolderSizeUpdate` が運ぶ。汎用経路に載せないのは、オンデマンドで気軽に
         /// 押す操作のたびに進捗ダイアログを開かないため（`GenericNoRefresh` でも開いてしまう）。
         FOLDER_SIZE => Dedicated;
+        /// 重複ファイル検索の走査ジョブ（#879。Concurrent レーン）。列挙とハッシュ計算だけで
+        /// 何も変えないので `HASH_FILES` と同じ `GenericNoRefresh`。結果ダイアログは汎用経路の
+        /// 受信側が進捗ダイアログを閉じた後に出す。**削除はこのジョブではなく**、結果ダイアログで
+        /// 選ばれた対象に対して別途 `DELETE` を投入する（そちらは当然再列挙する）。
+        FIND_DUPLICATES => GenericNoRefresh;
     }
 }
 
@@ -1200,6 +1206,25 @@ impl JobManager {
             collected,
             notifier: self.folder_size_notifier.clone(),
         })))
+    }
+
+    /// 指定フォルダー配下の重複ファイル検索を Concurrent レーンに投入する（#879）。
+    ///
+    /// 対象が空になることはない（起点フォルダーは必ず 1 つある）ので `request_sync_scan` と
+    /// 同じく `JobId` を必ず返す。進捗ダイアログ・キャンセルは汎用の通知機構が扱う
+    /// （`op_type = FIND_DUPLICATES`）。UI スレッドは完了時に `collected` を読み出して結果
+    /// ダイアログを出す。
+    pub fn request_duplicate_scan(
+        &self,
+        root: PathBuf,
+        fs: Arc<dyn FileSystem>,
+        collected: Arc<std::sync::Mutex<crate::application::duplicate_finder::DuplicateScan>>,
+    ) -> JobId {
+        self.submit(Box::new(DuplicateScanJob {
+            root,
+            fs,
+            collected,
+        }))
     }
 
     /// 選択ファイルのプレビュー生成を Concurrent レーンに投入する（#795）。

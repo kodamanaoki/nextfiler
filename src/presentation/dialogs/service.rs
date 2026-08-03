@@ -118,6 +118,19 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     );
 
+    /// 重複ファイル検索（#879）の結果を表示し、削除が選ばれたら対象の `(パス, 表示名)` を返す。
+    ///
+    /// `scan` は `DuplicateScanJob` が判定済みの結果で、ダイアログは表示と選択しかしない
+    /// （中で読み込みも削除もしないので固まらない）。削除の実行は呼び出し側が既存の削除経路へ
+    /// 渡す——確認ダイアログ・ごみ箱・Undo をここで作り直さないため。
+    fn show_duplicate_dialog(
+        &self,
+        parent: HWND,
+        scan: crate::application::duplicate_finder::DuplicateScan,
+        root_label: &str,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<Vec<(std::path::PathBuf, String)>>;
+
     /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
     ///
     /// `permanent` はごみ箱を経由しない恒久削除か（#862）。取り消せない操作であることを
@@ -306,6 +319,20 @@ impl DialogService for WindowsDialogService {
         {
             log::error!("ファイル検証ダイアログの表示に失敗: {e}");
         }
+    }
+
+    fn show_duplicate_dialog(
+        &self,
+        parent: HWND,
+        scan: crate::application::duplicate_finder::DuplicateScan,
+        root_label: &str,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<Vec<(std::path::PathBuf, String)>> {
+        crate::presentation::dialogs::duplicate_dialog::DuplicateDialog::new(parent)
+            .show(scan, root_label, h_font)
+            .inspect_err(|e| log::error!("重複ファイルダイアログの表示に失敗: {e}"))
+            .ok()
+            .flatten()
     }
 
     fn show_delete_confirm_dialog(

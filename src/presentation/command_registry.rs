@@ -492,6 +492,21 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: needs_target,
     },
+    // 重複ファイルの検索（#879）。**選択が無くても現在フォルダー配下を探す**ので `always`
+    // （選択フォルダーがあればそれを起点にするだけで、選択は必須ではない）。FS の別では
+    // 絞らない——`list_directory` と `open_read` があれば通り、持たない疑似 FS では走査の
+    // 起点でエラーになって通常のエラー通知に乗る。
+    Command {
+        id: menu::IDM_TOOLS_FIND_DUPLICATES,
+        name_key: "cmd-find-duplicates",
+        menu_key: Some("menu-find-duplicates"),
+        // コマンドバーには載せない（「ツール」系の扱いを #940 / #941 / #643 / #877 と揃える）。
+        glyph: None,
+        accel_key: None,
+        aliases: &["duplicate", "duplicates", "dupe", "dedupe", "identical"],
+        in_palette: true,
+        enabled: always,
+    },
     // ターミナルをここで開く（#877）。カレントフォルダーが対象なので選択の有無に依らないが、
     // 作業ディレクトリに渡せる実体を持つローカル（UNC 共有を含む）でのみ有効。
     Command {

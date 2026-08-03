@@ -69,6 +69,9 @@ impl FileOperationController {
         // 進捗ダイアログを閉じたあと（この関数の末尾）に出す。取り出しはどの結末でも行う。
         let hashed = state.ui.pending_file_verify.remove(&job_id);
 
+        // 重複ファイル検索（#879）の走査完了。同上。
+        let duplicates = state.ui.pending_duplicate_scan.remove(&job_id);
+
         // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
         // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
         // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセルはもちろん、ジョブ結果が `Ok`
@@ -143,6 +146,16 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::FileVerifyController::on_hash_complete(state, window, pending);
+        }
+
+        // 重複ファイル検索（#879）の走査が終わっていれば結果を出す。`is_ok()` の意味は
+        // `FileHashJob` と同じ——`DuplicateScanJob` が `Err` を返すのはキャンセルと、起点
+        // そのものが読めなかったときだけ。どちらも一覧を出す状況ではない（前者は止めた直後に
+        // 結果が出ることになり、後者は「重複はありません」と嘘をつくことになる）。
+        if let Some(pending) = duplicates
+            && result.is_ok()
+        {
+            super::DuplicateFinderController::on_scan_complete(state, window, pending);
         }
     }
 
@@ -668,6 +681,7 @@ mod tests {
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
             folder_size: None,
+            pending_duplicate_scan: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             last_focused_hwnd: None,
