@@ -18,7 +18,9 @@
 //! そういうファイルにタブを出さないだけで「無い」とは言わないが、こちらは結論を出す画面なので
 //! 黙る選択肢が無い。
 
-use crate::application::file_signature::{SignatureReport, SignatureTrust, SignatureVerifier};
+use crate::application::file_signature::{
+    FileIdentity, SignatureReport, SignatureTrust, SignatureVerifier,
+};
 use crate::domain::error::AppError;
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use std::os::windows::ffi::OsStrExt;
@@ -45,8 +47,9 @@ use windows::Win32::Security::WinTrust::{
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo,
+    FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
 };
 use windows::core::{PCWSTR, w};
 
@@ -79,6 +82,74 @@ impl SignatureVerifier for AuthenticodeVerifier {
             return Ok(embedded);
         }
         Ok(unsafe { verify_catalog(&wide) }.unwrap_or(embedded))
+    }
+
+    fn identity(&self, path: &Path) -> Option<FileIdentity> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return None;
+        }
+        wide.push(0);
+        unsafe { file_identity(&wide) }
+    }
+}
+
+/// 実体の目印を撮る。
+///
+/// **`FILE_READ_ATTRIBUTES` だけで開く。** 読み取り権限を要求すると、権限の無いファイルで
+/// 目印が取れずに「確かめられない」へ倒れる。共有は 3 種すべて許し、他プロセスの読み書き・
+/// 削除を妨げない（検証のために外の世界を止めてはいけない）。
+///
+/// # Safety
+/// `wide` は NUL 終端のパスであること。
+unsafe fn file_identity(wide: &[u16]) -> Option<FileIdentity> {
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let handle = FileHandle(handle);
+
+        let mut id = FILE_ID_INFO::default();
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileIdInfo,
+            &mut id as *mut FILE_ID_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+        .ok()?;
+
+        let mut basic = FILE_BASIC_INFO::default();
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileBasicInfo,
+            &mut basic as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+        .ok()?;
+
+        let mut standard = FILE_STANDARD_INFO::default();
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileStandardInfo,
+            &mut standard as *mut FILE_STANDARD_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+        .ok()?;
+
+        Some(FileIdentity {
+            volume: id.VolumeSerialNumber,
+            file_id: id.FileId.Identifier,
+            size: standard.EndOfFile as u64,
+            last_write: basic.LastWriteTime,
+            change_time: basic.ChangeTime,
+        })
     }
 }
 
@@ -645,6 +716,85 @@ mod tests {
             "自ビルドのテストバイナリは署名されていない"
         );
         assert!(!report.catalog);
+    }
+
+    /// **同じサイズのファイルへ差し替えて更新日時を書き戻しても、目印は変わる。**
+    /// サイズと更新日時だけを見ていると素通りする経路で、ここが効かないとハッシュと署名で
+    /// 別々の実体を見た結果が 1 行に並ぶ。
+    #[test]
+    fn a_same_size_replacement_with_a_restored_timestamp_changes_the_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload.bin");
+        std::fs::write(&path, b"aaaa").unwrap();
+        let original_write = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let before = AuthenticodeVerifier
+            .identity(&path)
+            .expect("目印が撮れるべき");
+
+        // 差し替え（削除 → 同じサイズで作成）＋ 更新日時の書き戻し。
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"bbbb").unwrap();
+        set_last_write(&path, original_write);
+
+        let after = AuthenticodeVerifier
+            .identity(&path)
+            .expect("目印が撮れるべき");
+        assert_eq!(before.size, after.size, "サイズは同じ（この test の前提）");
+        assert_eq!(
+            before.last_write, after.last_write,
+            "更新日時も書き戻されている（この test の前提）"
+        );
+        assert_ne!(
+            before, after,
+            "差し替えられたのに同じ実体だと判定してはならない"
+        );
+    }
+
+    /// 触っていなければ目印は変わらない（過剰検出の回帰止め）。
+    #[test]
+    fn an_untouched_file_keeps_the_same_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload.bin");
+        std::fs::write(&path, b"aaaa").unwrap();
+
+        let first = AuthenticodeVerifier.identity(&path).unwrap();
+        let second = AuthenticodeVerifier.identity(&path).unwrap();
+        assert_eq!(first, second);
+    }
+
+    /// 実在しないファイルの目印は撮れない（＝呼び出し側は「確かめられない」扱いにする）。
+    #[test]
+    fn a_missing_file_has_no_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            AuthenticodeVerifier.identity(&dir.path().join("nope")),
+            None
+        );
+    }
+
+    /// 更新日時だけを書き戻すヘルパー（`SetFileTime`）。
+    fn set_last_write(path: &std::path::Path, time: SystemTime) {
+        use crate::infrastructure::filetime_utils::system_time_to_filetime;
+        use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, SetFileTime};
+
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let ft = system_time_to_filetime(time).unwrap();
+        unsafe {
+            let handle = CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+            .unwrap();
+            SetFileTime(handle, None, None, Some(&ft)).unwrap();
+            let _ = CloseHandle(handle);
+        }
     }
 
     /// 実在しないパスでも落ちない（`Err` か、署名なし相当の判定を返す）。

@@ -79,6 +79,25 @@ pub struct SignatureReport {
     pub catalog: bool,
 }
 
+/// ファイルの実体を指す目印。
+///
+/// **サイズと更新日時では実体を特定できない。** 同じサイズのファイルへ差し替えて更新日時を
+/// 元に戻せば一致してしまう（時刻を保存するコピーでも起こる）。ボリューム連番とファイル ID は
+/// 差し替えで必ず変わり、変更時刻（`ChangeTime`）は**更新日時を書き戻す操作そのもの**でも
+/// 進むため、両方を持って初めて「同じ実体のままか」を言える。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    /// ボリューム連番。別ドライブの同 ID と混同しないために持つ。
+    pub volume: u64,
+    /// 128 bit のファイル ID。**差し替え（削除→作成・リネーム）で必ず変わる。**
+    pub file_id: [u8; 16],
+    pub size: u64,
+    pub last_write: i64,
+    /// 変更時刻。`SetFileTime` で更新日時を書き戻しても**これは進む**ので、
+    /// 「中身を上書きして日時を戻す」も検出できる。
+    pub change_time: i64,
+}
+
 /// ファイルの署名検証を依頼する口。
 ///
 /// **UI スレッドから呼んではならない。** 失効確認（CRL / OCSP）でネットワークに出るため、
@@ -86,6 +105,14 @@ pub struct SignatureReport {
 /// ジョブスレッドからに限る。
 pub trait SignatureVerifier: Send + Sync {
     fn verify(&self, path: &Path) -> Result<SignatureReport, AppError>;
+
+    /// 実体の目印を撮る。取れなければ `None`（＝突き合わせ不能）。
+    ///
+    /// 署名検証と同じ trait に置いてあるのは、**この目印が要る理由が署名検証そのものだから**。
+    /// ハッシュは `FileSystem::open_read` のストリームから、署名は `WinVerifyTrust` が
+    /// パスから開き直したファイルから採るので、両者の間に差し替えられると別の実体の結果が
+    /// 1 行に並ぶ。呼び出し側は前後で撮って突き合わせる。
+    fn identity(&self, path: &Path) -> Option<FileIdentity>;
 }
 
 /// 通常 Authenticode 署名が付く形式か（拡張子で判定）。

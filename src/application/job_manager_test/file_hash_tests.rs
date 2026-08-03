@@ -6,7 +6,9 @@
 
 use super::super::*;
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget};
-use crate::application::file_signature::{SignatureReport, SignatureTrust, SignatureVerifier};
+use crate::application::file_signature::{
+    FileIdentity, SignatureReport, SignatureTrust, SignatureVerifier,
+};
 use crate::domain::file_system::ProgressInfo;
 use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 use std::path::PathBuf;
@@ -66,14 +68,27 @@ fn hash_job_with_verifier(
     }
 }
 
+/// 何も変わっていない実体の目印。テストはここからフィールドを 1 つだけずらして
+/// 「何を見て検出しているか」を絞り込む。
+fn identity_of(file_id: u8) -> FileIdentity {
+    FileIdentity {
+        volume: 1,
+        file_id: [file_id; 16],
+        size: 3,
+        last_write: 1_000,
+        change_time: 2_000,
+    }
+}
+
 /// 署名検証のスタブ。**どのパスを何回問い合わせたかを記録する**——「検証したつもりで
 /// 呼んでいない」経路（キャンセル後、読み取り失敗後）を押さえるのに要る。
 ///
-/// `on_verify` は検証中に外の世界が変わる状況（ファイルの差し替え）を作るためのフック。
+/// `identities` は `identity()` が返す値を呼ばれた順に配る（前後で違う値を返させて、
+/// 検証中の差し替えを再現する）。空なら常に同じ目印を返す。
 struct StubVerifier {
     result: Result<SignatureReport, AppError>,
     asked: Mutex<Vec<PathBuf>>,
-    on_verify: Option<Box<dyn Fn() + Send + Sync>>,
+    identities: Mutex<std::collections::VecDeque<Option<FileIdentity>>>,
 }
 
 impl StubVerifier {
@@ -86,7 +101,7 @@ impl StubVerifier {
                 catalog: false,
             }),
             asked: Mutex::new(Vec::new()),
-            on_verify: None,
+            identities: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -94,12 +109,13 @@ impl StubVerifier {
         Self {
             result: Err(AppError::Unknown("wintrust boom".to_string())),
             asked: Mutex::new(Vec::new()),
-            on_verify: None,
+            identities: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
-    fn with_side_effect(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
-        self.on_verify = Some(Box::new(f));
+    /// `identity()` の戻り値を呼ばれる順に仕込む。
+    fn returning_identities(self, values: Vec<Option<FileIdentity>>) -> Self {
+        *self.identities.lock().unwrap() = values.into();
         self
     }
 }
@@ -107,13 +123,18 @@ impl StubVerifier {
 impl SignatureVerifier for StubVerifier {
     fn verify(&self, path: &std::path::Path) -> Result<SignatureReport, AppError> {
         self.asked.lock().unwrap().push(path.to_path_buf());
-        if let Some(f) = &self.on_verify {
-            f();
-        }
         match &self.result {
             Ok(report) => Ok(report.clone()),
             Err(e) => Err(AppError::Unknown(e.to_string())),
         }
+    }
+
+    fn identity(&self, _path: &std::path::Path) -> Option<FileIdentity> {
+        self.identities
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Some(identity_of(1)))
     }
 }
 
@@ -486,60 +507,98 @@ fn a_failing_verifier_does_not_abort_the_batch() {
     assert!(message.contains("wintrust boom"), "実際: {message}");
 }
 
-/// **ハッシュと署名は同じ実体のものでなければならない。** 両者は別々にファイルを開くので、
-/// その間に差し替えられると「旧内容のハッシュ」と「新内容の署名は有効」が同じ行に並ぶ。
-/// 検出したら**どちらの結果も出さない**（片方だけ残すと、残した側が確かめ済みに見える）。
-#[test]
-fn a_file_replaced_between_hashing_and_verifying_invalidates_the_entry() {
+/// 1 件を検証し、集まったエントリを返す。
+fn run_with_verifier(verifier: Arc<StubVerifier>) -> FileHashEntry {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let path = PathBuf::from(r"C:\work\a.bin");
-    fs.set_read_data(path.clone(), b"abc".to_vec());
+    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
     let collected = Arc::new(Mutex::new(Vec::new()));
-    // 署名検証の最中に中身が差し替わる（＝`get_item` が返すサイズが変わる）。
-    let swapped = fs.clone();
-    let verifier = Arc::new(StubVerifier::trusted().with_side_effect(move || {
-        swapped.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"tampered!".to_vec());
-    }));
     let job = hash_job_with_verifier(&fs, vec![target("a.bin", 3)], Some(verifier), &collected);
 
     assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
+    let entry = collected.lock().unwrap()[0].clone();
+    drop(collected);
+    entry
+}
 
-    let entries = collected.lock().unwrap().clone();
+/// **ハッシュと署名は同じ実体のものでなければならない。** 両者は別々にファイルを開くので、
+/// その間に差し替えられると「旧内容のハッシュ」と「新内容の署名は有効」が同じ行に並ぶ。
+/// 検出したら**どちらの結果も出さない**（片方だけ残すと、残した側が確かめ済みに見える）。
+///
+/// **差し替えはサイズと更新日時を保ったまま行える**（同じ長さのファイルを置いて時刻を書き戻す。
+/// 時刻を保存するコピーでも起こる）。この 2 つだけを見ていると素通りするので、ここでは
+/// **ファイル ID だけが違う**目印を前後で返させる。
+#[test]
+fn a_replacement_with_the_same_size_and_timestamp_still_invalidates_the_entry() {
+    let before = identity_of(1);
+    let after = identity_of(2);
+    assert_eq!(
+        (before.size, before.last_write, before.change_time),
+        (after.size, after.last_write, after.change_time),
+        "この test の前提——サイズも更新日時も変更時刻も同じでなければ意味がない"
+    );
+
+    let entry = run_with_verifier(Arc::new(
+        StubVerifier::trusted().returning_identities(vec![Some(before), Some(after)]),
+    ));
+
     assert!(
-        entries[0].outcome.is_err(),
+        entry.outcome.is_err(),
         "実体が変わったのにハッシュを結果として出してはならない"
     );
     assert_eq!(
-        entries[0].signature, None,
+        entry.signature, None,
         "署名だけ残すと、そちらが確かめ済みに見える"
     );
+}
+
+/// 中身を上書きして更新日時を書き戻す（＝ファイル ID は変わらない）場合は、**変更時刻**が
+/// 進むことで捕まる。
+#[test]
+fn an_in_place_overwrite_with_a_restored_timestamp_is_detected() {
+    let before = identity_of(1);
+    let after = FileIdentity {
+        change_time: before.change_time + 1,
+        ..before
+    };
+
+    let entry = run_with_verifier(Arc::new(
+        StubVerifier::trusted().returning_identities(vec![Some(before), Some(after)]),
+    ));
+
+    assert!(entry.outcome.is_err());
+    assert_eq!(entry.signature, None);
+}
+
+/// **目印を撮れなかったら「変わっていない」ではなく「確かめられない」。**
+/// `None == None` を一致として通すと、消えたファイルや権限の変化を黙って素通りさせる。
+#[test]
+fn an_unobtainable_identity_is_treated_as_inconclusive() {
+    for identities in [
+        vec![None, None],
+        vec![Some(identity_of(1)), None],
+        vec![None, Some(identity_of(1))],
+    ] {
+        let entry = run_with_verifier(Arc::new(
+            StubVerifier::trusted().returning_identities(identities.clone()),
+        ));
+        assert!(
+            entry.outcome.is_err(),
+            "目印が {identities:?} のとき確かめられたことにしてはならない"
+        );
+        assert_eq!(entry.signature, None);
+    }
 }
 
 /// 実体が変わっていなければ、当然どちらの結果もそのまま残る（過剰検出の回帰止め）。
 #[test]
 fn an_unchanged_file_keeps_both_results() {
-    let fs = Arc::new(MockFileSystem::new(vec![]));
-    fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
-    let collected = Arc::new(Mutex::new(Vec::new()));
-    let job = hash_job_with_verifier(
-        &fs,
-        vec![target("a.bin", 3)],
-        Some(Arc::new(StubVerifier::trusted())),
-        &collected,
-    );
+    let entry = run_with_verifier(Arc::new(StubVerifier::trusted()));
 
-    assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
-
-    let entries = collected.lock().unwrap().clone();
     assert_eq!(
-        entries[0]
-            .outcome
-            .as_ref()
-            .unwrap()
-            .get(HashAlgorithm::Sha256),
+        entry.outcome.as_ref().unwrap().get(HashAlgorithm::Sha256),
         Some(ABC_SHA256)
     );
-    assert!(entries[0].signature.is_some());
+    assert!(entry.signature.is_some());
 }
 
 /// **読めなかったファイルには署名検証を掛けない。** 同じ理由で `WinVerifyTrust` も失敗し、

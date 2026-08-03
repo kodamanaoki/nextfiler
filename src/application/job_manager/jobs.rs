@@ -1986,16 +1986,20 @@ impl FileHashJob {
         }))
     }
 
-    /// 実体の同一性の目印（サイズと更新日時）。取れなければ `None`。
+    /// 実体の目印を撮る。署名を見ないとき（`verifier` が無い）は撮らない。
     ///
     /// ハッシュを読む経路（`open_read`）と署名を見る経路（`WinVerifyTrust` がパスから開き直す）は
     /// 別々にファイルを開くため、**その間に差し替えられると別の実体の結果が 1 行に並ぶ**。
     /// 前後で突き合わせて検出するために撮る。
-    fn identity(&self, target: &HashTarget) -> Option<(u64, Option<std::time::SystemTime>)> {
-        self.fs
-            .get_item(&target.path)
-            .ok()
-            .map(|item| (item.size, item.last_modified))
+    ///
+    /// **サイズと更新日時では足りない**（同じサイズへ差し替えて日時を戻せば一致する）ので、
+    /// ボリューム連番・ファイル ID・変更時刻まで見る
+    /// [`FileIdentity`](crate::application::file_signature::FileIdentity) を使う。
+    fn identity(
+        &self,
+        target: &HashTarget,
+    ) -> Option<crate::application::file_signature::FileIdentity> {
+        self.verifier.as_ref()?.identity(&target.path)
     }
 }
 
@@ -2038,11 +2042,7 @@ impl FileJob for FileHashJob {
             report(done_bytes, &target.name);
 
             // 署名を見るときだけ、ハッシュを読む前の実体を控える（後述の突き合わせ用）。
-            let identity_before = self
-                .verifier
-                .is_some()
-                .then(|| self.identity(target))
-                .flatten();
+            let identity_before = self.identity(target);
 
             let mut entry = self.hash_one(target, ctx, &report, done_bytes)?;
             // 署名の検証は**読めたファイルにだけ**行う（#1240）。読めなかった相手に対しては
@@ -2059,10 +2059,28 @@ impl FileJob for FileHashJob {
                 // 同じ行に並ぶ。ダウンロードの完了や別プロセスの更新で普通に起こり得るうえ、
                 // この画面は配布物の安全性の判断に使うため、混ざった結果は最も出してはいけない。
                 // 検出したらどちらの結果も出さない（片方だけ残すと、残した側が確かめ済みに見える）。
-                if self.verifier.is_some() && self.identity(target) != identity_before {
-                    log::warn!("検証中にファイルが変わった: {}", target.path.display());
-                    entry.outcome = Err(crate::fl!("file-verify-changed-during-check"));
-                    entry.signature = None;
+                //
+                // **目印が取れなかった場合は「変わっていない」ではなく「確かめられない」。**
+                // 撮れなかったこと自体は同一性の根拠にならず、`None == None` を一致として
+                // 通すと、消えたファイルや権限の変化を黙って素通りさせる。
+                if self.verifier.is_some() {
+                    let identity_after = self.identity(target);
+                    match (identity_before, identity_after) {
+                        (Some(before), Some(after)) if before == after => {}
+                        (Some(_), Some(_)) => {
+                            log::warn!("検証中にファイルが変わった: {}", target.path.display());
+                            entry.outcome = Err(crate::fl!("file-verify-changed-during-check"));
+                            entry.signature = None;
+                        }
+                        _ => {
+                            log::warn!(
+                                "検証中に実体が変わっていないことを確かめられなかった: {}",
+                                target.path.display()
+                            );
+                            entry.outcome = Err(crate::fl!("file-verify-identity-unknown"));
+                            entry.signature = None;
+                        }
+                    }
                 }
             }
             // 進捗の積み上げには**実際に読めた量**を使う（一覧のサイズではなく）。失敗した

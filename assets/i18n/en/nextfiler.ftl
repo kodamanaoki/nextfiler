@@ -893,6 +893,9 @@ file-verify-signature-catalog = Catalog signature (not embedded in the file itse
 # The file was replaced while it was being checked, so the hash and the signature may describe
 # different content. Neither result is reported.
 file-verify-changed-during-check = The file changed while it was being checked, so the result is inconclusive
+# The identity itself could not be read. Treated the same way, but for a different reason -- the
+# file did not necessarily change; we simply could not confirm that it did not.
+file-verify-identity-unknown = Could not confirm that the file stayed unchanged while it was being checked
 file-verify-expected-label = Expected value:
 # Verdict for the pasted value. "Not recognized" and "does not match" mean different things --
 # the first is a bad paste, the second is different content. Conflating them would make a

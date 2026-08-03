@@ -13,7 +13,7 @@ use crate::presentation::components::menu;
 use crate::presentation::components::specs::{DriveBarOperation, ListViewOperation};
 
 use crate::presentation::windows::window_state::{FolderSyncController, PendingSync, WindowState};
-use crate::tests::mocks::{MockDialogService, MockFactory, MockFileSystem, MockToolbar};
+use crate::tests::mocks::{CallLog, MockDialogService, MockFactory, MockFileSystem, MockToolbar};
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -1178,7 +1178,22 @@ fn file_verify_hashes_selected_files_and_skips_folders() {
         vec!["a.bin"],
         "フォルダーは対象から落とすべき"
     );
-    assert!(entries[0].outcome.is_ok());
+    // 実際に読んだのは選んだファイルだけ（入口のフィルタが効いていることの本体）。
+    //
+    // **結果そのものは assert しない。** このペインは物理パス（`C:\test_dir`）を名乗る
+    // モック FS なので、署名検証には本物の `AuthenticodeVerifier` が刺さる。実在しない
+    // パスでは実体の目印が撮れず、#1240 の「確かめられないものを確かめたことにしない」
+    // 規則どおりエントリは不確定になる（その規則自体は job 側のテストが押さえている）。
+    assert!(
+        setup
+            .fs
+            .get_calls()
+            .contains(&CallLog::OpenRead(std::path::PathBuf::from(
+                r"C:\test_dir\a.bin"
+            ))),
+        "選んだファイルを読んでいない: {:?}",
+        setup.fs.get_calls()
+    );
 }
 
 /// フォルダーしか選んでいなければジョブを起こさない。
