@@ -409,6 +409,108 @@ mod tests {
         assert!(state.ui.folder_size.is_none());
     }
 
+    // ─── ナビゲーションでの破棄（配線。`NavigationController::request_navigation` 側） ────
+    //
+    // 上のテスト群は `FolderSizeController` 単体の振る舞いで、「移動したら捨てる」がナビゲーションの
+    // 唯一の入口に**結線されているか**は別物（#708）。ここが抜けると、移動先で前の場所の合計が
+    // 「今いる場所の数字」として残り続ける。#1054 の
+    // `navigation_cancels_pending_shortcut_resolution` と同型。
+
+    /// 進行中の計算と、その in-flight `JobId` を持つ state を作る（走査は実際には走らせない）。
+    fn state_with_pending_measurement() -> (WindowState, JobId) {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state_with_fs, enable_role_resolve_jobs,
+        };
+
+        let fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![
+            "C:\\",
+            "C:\\elsewhere",
+        ]));
+        let mut state = create_test_state_with_fs(fs);
+        // ナビゲーションは `JobManager` が無いと列挙投入の手前で return するので、破棄の配線まで
+        // 到達しない（付けないとテストが「素通りして緑」になる）。
+        enable_role_resolve_jobs(&mut state);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = JobId::from_raw(7);
+        state.ui.folder_size = Some(FolderSizeState {
+            job_id,
+            pane_index: 0,
+            view_id,
+            collected: Arc::new(Mutex::new(Vec::new())),
+            totals: FolderSizeTotals {
+                bytes: 4_096,
+                ..Default::default()
+            },
+            running: true,
+        });
+        (state, job_id)
+    }
+
+    fn null_window() -> windows::Win32::Foundation::HWND {
+        windows::Win32::Foundation::HWND(std::ptr::null_mut())
+    }
+
+    /// 別の場所へ移動したら計算も表示も捨てる。残すと、移動先で前の場所の合計が今いる場所の
+    /// 数字に見える。
+    #[test]
+    fn navigation_discards_the_measurement() {
+        let (mut state, _job_id) = state_with_pending_measurement();
+
+        super::super::NavigationController::navigate_to_path(
+            &mut state,
+            null_window(),
+            0,
+            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+
+        assert!(
+            state.ui.folder_size.is_none(),
+            "移動したら計算結果は捨てるべき"
+        );
+    }
+
+    /// 同一パスの再列挙（`NavKind::Replace` ＝ `F5`・ファイル操作完了・監視由来の refresh）では
+    /// 残す。ここで捨てると、**背景の自動 refresh が走っただけで数字が消える**。
+    #[test]
+    fn a_same_path_refresh_keeps_the_measurement() {
+        let (mut state, job_id) = state_with_pending_measurement();
+
+        let _ = super::super::NavigationController::refresh_pane(&mut state, 0, None);
+
+        let current = state
+            .ui
+            .folder_size
+            .as_ref()
+            .expect("同一パスの再列挙で捨ててはいけない");
+        assert_eq!(current.job_id, job_id);
+        assert_eq!(current.totals.bytes, 4_096);
+    }
+
+    /// 捨てるのは**投入元ペインが移動したときだけ**。ペインを見ずに捨てると、別ペインを
+    /// 動かしただけで走査中の計算が消える（#1106 / #1087 と同じ扱い）。
+    #[test]
+    fn other_panes_navigation_keeps_the_measurement() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let (mut state, job_id) = state_with_pending_measurement();
+        push_second_pane(&mut state);
+
+        super::super::NavigationController::navigate_to_path(
+            &mut state,
+            null_window(),
+            1,
+            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from("C:\\elsewhere")),
+            None,
+        );
+
+        assert_eq!(
+            state.ui.folder_size.as_ref().map(|f| f.job_id),
+            Some(job_id),
+            "別ペインの移動で投入元ペインの計算を捨ててはいけない"
+        );
+    }
+
     /// 走査中は途中経過を取り込み、完了扱いにはしない（ステータスバーの「計算中」表示の根拠）。
     #[test]
     fn a_running_update_advances_the_total_without_finishing() {
