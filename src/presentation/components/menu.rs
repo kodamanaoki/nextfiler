@@ -313,6 +313,12 @@ define_menu_ids! {
     /// （UNC 共有を含む）。既定キーは持たない（メニュー・コマンドパレット・コンテキストメニュー
     /// から起動）。
     IDM_TOOLS_OPEN_TERMINAL;
+
+    /// ファイル検証（#643）。選択ファイルの MD5 / SHA-1 / SHA-256 を計算し、既知のハッシュを
+    /// 貼り付けて一致を判定する。対象は選択中の**ファイル**（フォルダーと `..` は除く）で、
+    /// `open_read` を持つ FS すべて（ローカル / アーカイブ内 / クラウド / 接続型）が対象。
+    /// 既定キーは持たない（メニューとコマンドパレットから起動）。
+    IDM_TOOLS_FILE_VERIFY;
 }
 
 /// 「新規作成」テンプレート（#884）に貸し出すコマンド id 帯の先頭。
@@ -444,6 +450,7 @@ const MENUBAR: &[MenuSection] = &[
         title_key: "menu-tools",
         items: &[
             MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS),
+            MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
         ],
     },

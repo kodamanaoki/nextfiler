@@ -465,6 +465,20 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         enabled: always,
     },
+    // ファイル検証（#643）。選択ファイルが対象なので `needs_target`。FS の別（ローカル /
+    // アーカイブ内 / クラウド / 接続型）では絞らない——`open_read` はどれも実装しており、
+    // 読めない FS はディレクトリしか持たないので実行時に「対象のファイルが無い」で落ちる。
+    Command {
+        id: menu::IDM_TOOLS_FILE_VERIFY,
+        name_key: "cmd-file-verify",
+        menu_key: Some("menu-file-verify"),
+        // コマンドバーには載せない（「ツール」系の扱いを #940 / #941 / #877 と揃える）。
+        glyph: None,
+        accel_key: None,
+        aliases: &["hash", "sha256", "md5", "checksum", "verify", "digest"],
+        in_palette: true,
+        enabled: needs_target,
+    },
     // ターミナルをここで開く（#877）。カレントフォルダーが対象なので選択の有無に依らないが、
     // 作業ディレクトリに渡せる実体を持つローカル（UNC 共有を含む）でのみ有効。
     Command {

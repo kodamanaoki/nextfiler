@@ -65,6 +65,12 @@ dispatch_commands! {
         FileExecuteController::open_terminal_here(state, window);
     }
 
+    // ファイル検証（#643）。計算ジョブを投げ、完了通知で結果ダイアログへ繋ぐ（#940 と同型）。
+    menu::IDM_TOOLS_FILE_VERIFY => {
+        use crate::presentation::windows::window_state::FileVerifyController;
+        FileVerifyController::start(state, active_idx);
+    }
+
     // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。
     menu::IDM_COPY_PATH => {
         use crate::presentation::itemviews::clipboard::path_text::PathTextKind;

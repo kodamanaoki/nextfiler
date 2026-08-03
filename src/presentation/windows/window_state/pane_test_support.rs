@@ -85,6 +85,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             pending_op_labels: Default::default(),
             pending_apply_view_props: Default::default(),
             pending_folder_sync: Default::default(),
+            pending_file_verify: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             last_focused_hwnd: None,

@@ -157,10 +157,7 @@ impl MultiHasher {
                     HashAlgorithm::Sha1 => sha1.clone(),
                     HashAlgorithm::Md5 => md5.clone(),
                 }?;
-                Some(HashOutput {
-                    algorithm: *a,
-                    hex,
-                })
+                Some(HashOutput { algorithm: *a, hex })
             })
             .collect()
     }
@@ -269,6 +266,32 @@ pub fn parse_expected_hash(input: &str) -> Option<String> {
 /// 既知アルゴリズムの桁数にちょうど一致する 16 進文字列か。
 fn is_hex_of_known_len(s: &str) -> bool {
     HashAlgorithm::from_hex_len(s.len()).is_some() && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// ハッシュ計算の対象 1 件。
+///
+/// `size` は一覧が持っている値（`FileItem::size`）で、進捗の総量に使う。実際に読めた量とは
+/// ずれうる（一覧を取ってから変わった／クラウドが概算を返した）ので、**正しさを要する用途に
+/// 使ってはいけない**。実際にダイジェストへ流した量は [`HashOutcome::bytes_hashed`] が持つ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashTarget {
+    pub path: std::path::PathBuf,
+    /// 表示名。パスから導けない FS（Google Drive の `gdrive://{id}`）があるので一覧の値を運ぶ（#467 と同じ理由）。
+    pub name: String,
+    pub size: u64,
+}
+
+/// 1 ファイル分の計算結果。
+///
+/// **失敗も結果として持つ。** 1 件が読めなかった（権限・ロック・ネットワーク断）だけで
+/// バッチ全体を捨てると、他のファイルの計算結果まで失われる。ただし握り潰しもしない——
+/// エラー文言を持ち回り、その行に何が起きたかを表示する。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHashEntry {
+    pub target: HashTarget,
+    /// 失敗は表示用の文言として持つ（[`AppError`] は `Clone` できず、UI スレッドへ渡すには
+    /// どのみち文字列化が要る）。
+    pub outcome: Result<HashOutcome, String>,
 }
 
 /// 期待値と計算結果の突き合わせ結果。
@@ -458,7 +481,8 @@ mod tests {
     fn cancellation_aborts_before_reading() {
         let cancel = AtomicBool::new(true);
         let mut r: &[u8] = b"abc";
-        let err = hash_stream(&mut r, &HashAlgorithm::ALL, None, Some(&cancel), &|_| {}).unwrap_err();
+        let err =
+            hash_stream(&mut r, &HashAlgorithm::ALL, None, Some(&cancel), &|_| {}).unwrap_err();
         assert!(matches!(err, AppError::OperationCancelled));
         assert_eq!(r, b"abc", "キャンセル時は読み出さない");
     }
@@ -469,11 +493,17 @@ mod tests {
         let data: Vec<u8> = vec![0u8; CHUNK_SIZE * 4];
         let cancel = AtomicBool::new(false);
         let mut r: &[u8] = &data;
-        let err = hash_stream(&mut r, &[HashAlgorithm::Sha256], None, Some(&cancel), &|n| {
-            if n >= CHUNK_SIZE as u64 {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        })
+        let err = hash_stream(
+            &mut r,
+            &[HashAlgorithm::Sha256],
+            None,
+            Some(&cancel),
+            &|n| {
+                if n >= CHUNK_SIZE as u64 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
         .unwrap_err();
         assert!(matches!(err, AppError::OperationCancelled));
     }
@@ -488,14 +518,8 @@ mod tests {
                 Err(std::io::Error::other("boom"))
             }
         }
-        let err = hash_stream(
-            &mut FailingReader,
-            &HashAlgorithm::ALL,
-            None,
-            None,
-            &|_| {},
-        )
-        .unwrap_err();
+        let err =
+            hash_stream(&mut FailingReader, &HashAlgorithm::ALL, None, None, &|_| {}).unwrap_err();
         assert!(matches!(err, AppError::Io(_)), "実際: {err:?}");
     }
 
@@ -576,8 +600,8 @@ mod tests {
             "",
             "   ",
             "not-a-hash",
-            &ABC_SHA256[..63],            // 1 桁足りない
-            &format!("{ABC_SHA256}a"),    // 1 桁多い
+            &ABC_SHA256[..63],             // 1 桁足りない
+            &format!("{ABC_SHA256}a"),     // 1 桁多い
             &ABC_SHA256.replace('a', "z"), // 16 進でない文字
         ] {
             assert_eq!(parse_expected_hash(input), None, "入力: {input:?}");

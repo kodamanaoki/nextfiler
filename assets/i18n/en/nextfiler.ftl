@@ -75,6 +75,7 @@ menu-view-quick-look = Quick Look(&Q)
 menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
 menu-find-empty-folders = Find &Empty Folders
+menu-file-verify = &Verify Files...
 menu-open-terminal = Open &Terminal Here
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
@@ -195,6 +196,7 @@ cmd-mark-invert = Invert marks
 cmd-compare-mark = Mark by folder comparison
 cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders
+cmd-file-verify = Verify files (compute and compare hashes)
 cmd-open-terminal = Open terminal here
 cmd-pane-sync-to-other = Sync Other Pane to This One
 cmd-pane-sync-from-other = Sync This Pane to the Other One
@@ -832,6 +834,27 @@ sync-preview-summary = {$copies} to copy / {$deletes} to delete
 sync-preview-skipped-links = {" "}({$count} link(s) skipped)
 sync-preview-unreadable = {" "}/ {$count} folder(s) could not be read and were not scanned
 sync-preview-execute = &Run
+
+# File verification (#643)
+progress-operation-hash-files = Computing hashes...
+toast-file-verify-no-files = No files selected to verify (folders are not supported)
+file-verify-title = Verify Files
+file-verify-col-file = File
+file-verify-col-algorithm = Algorithm
+file-verify-col-hash = Hash
+file-verify-error = Could not compute: {$message}
+file-verify-summary = Computed hashes for {$files} file(s)
+file-verify-summary-failed = {" "}/ {$count} could not be read
+file-verify-expected-label = Expected value:
+# Verdict for the pasted value. "Not recognized" and "does not match" mean different things --
+# the first is a bad paste, the second is different content. Conflating them would make a
+# truncated paste look like tampering.
+file-verify-verdict-match = ✓ Matches the {$algorithm} of {$name}
+file-verify-verdict-match-multiple = ✓ Matches the {$algorithm} of {$count} selected files
+file-verify-verdict-mismatch = ✗ Does not match the {$algorithm} of any selected file
+file-verify-verdict-unrecognized = Not a recognizable hash value (MD5 is 32, SHA-1 is 40, SHA-256 is 64 hex digits)
+file-verify-copy = &Copy
+file-verify-copy-all = Copy &All
 
 # Update check (#803)
 toast-update-available = Update available: {$version} (click to open)

@@ -175,6 +175,9 @@ pub struct MockDialogService {
     pub sync_preview_scan: Arc<Mutex<Option<crate::application::folder_sync::SyncScan>>>,
     /// 直近の同期プレビューに渡された `(左, 右)` の表示パス（向きの検証用）。
     pub sync_preview_paths: Arc<Mutex<Option<(String, String)>>>,
+    /// ファイル検証ダイアログ（#643）へ渡された計算結果。呼び出しごとに 1 要素積む
+    /// （空の結果でも開いたことが分かるよう、`Option` ではなく呼び出し列で持つ）。
+    pub file_verify_calls: Arc<Mutex<Vec<Vec<crate::application::file_hash::FileHashEntry>>>>,
     /// 入力ダイアログ（`show_input_dialog`）の戻り値。`None` を積むとキャンセル相当。
     /// 進捗ダイアログの速度・残り時間の行に渡された文字列（#904）。
     pub progress_rate_texts: Arc<Mutex<Vec<String>>>,
@@ -203,6 +206,7 @@ impl MockDialogService {
             sync_preview_results: Arc::new(Mutex::new(VecDeque::new())),
             sync_preview_scan: Arc::new(Mutex::new(None)),
             sync_preview_paths: Arc::new(Mutex::new(None)),
+            file_verify_calls: Arc::new(Mutex::new(Vec::new())),
             input_results: Arc::new(Mutex::new(VecDeque::new())),
             input_calls: Arc::new(Mutex::new(Vec::new())),
             progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
@@ -372,6 +376,15 @@ impl DialogService for MockDialogService {
             .unwrap()
             .pop_front()
             .flatten()
+    }
+
+    fn show_file_verify_dialog(
+        &self,
+        _parent: HWND,
+        entries: Vec<crate::application::file_hash::FileHashEntry>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) {
+        self.file_verify_calls.lock().unwrap().push(entries);
     }
 
     fn show_delete_confirm_dialog(

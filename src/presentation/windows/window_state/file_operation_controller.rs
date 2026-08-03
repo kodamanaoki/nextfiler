@@ -65,6 +65,10 @@ impl FileOperationController {
         // （成功・失敗・キャンセル）でも行い、エントリを残さない。
         let scanned = state.ui.pending_folder_sync.remove(&job_id);
 
+        // ファイル検証（#643）の計算完了。結果ダイアログも同期プレビューと同じ理由で、
+        // 進捗ダイアログを閉じたあと（この関数の末尾）に出す。取り出しはどの結末でも行う。
+        let hashed = state.ui.pending_file_verify.remove(&job_id);
+
         // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
         // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
         // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセルはもちろん、ジョブ結果が `Ok`
@@ -119,6 +123,16 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::FolderSyncController::on_scan_complete(state, window, pending);
+        }
+
+        // ファイル検証（#643）の計算が終わっていれば結果を出す。同期プレビューと同じく
+        // 進捗ダイアログを閉じた**後**。`FileHashJob` が `Err` を返すのはキャンセルのときだけ
+        // （読めなかったファイルは結果の中に畳まれている）なので、`is_ok()` は「途中で
+        // 止められていない」を意味する——止めた直後に結果ダイアログが出るのは意図に反する。
+        if let Some(pending) = hashed
+            && result.is_ok()
+        {
+            super::FileVerifyController::on_hash_complete(state, window, pending);
         }
     }
 
@@ -594,6 +608,7 @@ mod tests {
             pending_op_labels: Default::default(),
             pending_apply_view_props: Default::default(),
             pending_folder_sync: Default::default(),
+            pending_file_verify: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             last_focused_hwnd: None,

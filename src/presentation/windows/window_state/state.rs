@@ -190,6 +190,10 @@ pub struct UIState {
     /// 走査中にペインが動いても投入時の対象へ同期するため、パスと FS をここに抱えておく。
     pub pending_folder_sync:
         HashMap<JobId, crate::presentation::windows::window_state::PendingSync>,
+    /// 実行中のファイル検証の計算ジョブ（#643）ごとの収集先。完了通知
+    /// （`op_type = HASH_FILES`）でこのエントリを引き、結果ダイアログを出す。
+    pub pending_file_verify:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingVerify>,
     /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの申告待ち情報。
     /// 完了通知で「全トップレベル項目が実際に move された」ことを確認してから
     /// `CFSTR_PERFORMEDDROPEFFECT` を書き戻すために保持する。投入時点で申告してしまうと、

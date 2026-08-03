@@ -19,9 +19,9 @@ mod jobs;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
-    DuplicateNameResolveJob, DuplicateNameResolveRequest, ExtractJob, FileJob, JobContext, JobLane,
-    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob,
-    ShortcutResolveJob, ShortcutResolveRequest, SortJob, SyncApplyJob, SyncScanJob,
+    DuplicateNameResolveJob, DuplicateNameResolveRequest, ExtractJob, FileHashJob, FileJob,
+    JobContext, JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob,
+    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SyncApplyJob, SyncScanJob,
     TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
@@ -152,6 +152,10 @@ pub mod file_op {
         /// 複製の一意名解決ジョブ（#1087。Concurrent レーン）。名前を決めるだけで何も変えない。
         /// 結果は `AppMessage::DuplicateNameResolved`。
         RESOLVE_DUPLICATE_NAME => Dedicated;
+        /// 選択ファイルのハッシュ計算ジョブ（#643。Concurrent レーン）。読み取るだけで何も
+        /// 変えないが、`SYNC_SCAN` と同じく進捗ダイアログ・キャンセルを使い、結果ダイアログは
+        /// 汎用経路の受信側が進捗ダイアログを閉じた後に出すため `Generic`。
+        HASH_FILES => Generic;
     }
 }
 
@@ -1079,6 +1083,30 @@ impl JobManager {
             source_fs,
             target_fs,
             hwnd: hwnd.map(|h| h.0),
+        })))
+    }
+
+    /// 選択ファイルのハッシュ計算を Concurrent レーンに投入する（#643）。
+    ///
+    /// 対象が空ならジョブを起こさず `None`（`request_sync_apply` と同じ扱い——何も計算する
+    /// ものが無いのに進捗ダイアログだけが開いて閉じるのを避ける）。進捗ダイアログ・キャンセルは
+    /// 汎用の通知機構が扱う（`op_type = HASH_FILES`）。UI スレッドは完了時に `collected` を
+    /// 読み出して結果ダイアログを出す。
+    pub fn request_file_hashes(
+        &self,
+        items: Vec<crate::application::file_hash::HashTarget>,
+        fs: Arc<dyn FileSystem>,
+        algorithms: Vec<crate::application::file_hash::HashAlgorithm>,
+        collected: Arc<std::sync::Mutex<Vec<crate::application::file_hash::FileHashEntry>>>,
+    ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(FileHashJob {
+            items,
+            fs,
+            algorithms,
+            collected,
         })))
     }
 
