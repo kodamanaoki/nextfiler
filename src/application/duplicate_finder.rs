@@ -57,6 +57,14 @@ pub struct DuplicateCandidate {
     pub name: String,
     /// 一覧が持っているサイズ。第 1 段のグループ化と進捗の総量に使う。
     pub size: u64,
+    /// 走査起点から見た所在フォルダーの相対パス。起点直下なら空文字（検索結果の「場所」列
+    /// #653 と同じ規約）。
+    ///
+    /// **`path.parent()` から導かない。** ID ベースのクラウド FS（Google Drive / Box）のパスは
+    /// `gdrive://{id}` で、親を取っても人が読める場所にならず、全行が同じ文字列になって
+    /// 「同名のファイルを見分ける」という列の役目が消える（#1164 と同じ、パスの形に寄りかかる
+    /// 判断の罠）。走査は下りながらフォルダー**名**を知っているので、そこで組み立てる。
+    pub location: String,
 }
 
 /// 内容が一致したファイルの組。
@@ -187,6 +195,7 @@ mod tests {
             path: PathBuf::from(format!(r"C:\work\{name}")),
             name: name.to_string(),
             size,
+            location: String::new(),
         }
     }
 
@@ -284,7 +293,11 @@ mod tests {
     #[test]
     fn reclaimable_bytes_keeps_one_copy() {
         let group = DuplicateGroup {
-            files: vec![candidate("a", 100), candidate("b", 100), candidate("c", 100)],
+            files: vec![
+                candidate("a", 100),
+                candidate("b", 100),
+                candidate("c", 100),
+            ],
             size: 100,
             hex: "x".into(),
         };

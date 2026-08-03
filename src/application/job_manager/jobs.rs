@@ -2252,6 +2252,16 @@ use crate::domain::file_system::FileType;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
+/// 走査起点からの相対パスを 1 段のばす。区切りは `/`（`folder_sync` の `join_relative` と同じ
+/// 表記——実パスではなく人に見せる相対表記なので、FS ごとの区切り文字には合わせない）。
+fn join_scan_prefix(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
 /// 指定フォルダー配下の重複ファイルを段階比較で探す走査ジョブ（#879）。
 ///
 /// 読み取りしかしないので `Concurrent` レーン（`SyncScanJob` / `FileHashJob` と同じ理由）。
@@ -2319,6 +2329,18 @@ impl DuplicateProgress<'_, '_> {
         self.done.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// 候補 1 件を「調べ終えた」と数える。
+    ///
+    /// **数えるのは第 2 段（先頭ハッシュ）を終えた時点**で、第 3 段の読み直しでは数えない
+    /// （同じファイルを 2 回数えることになる）。件数は「候補のうち何件に手を付けたか」を表す。
+    ///
+    /// 群の切れ目でしか数えないと、サイズ群が 1 つしか無い走査（同じ大きさのファイルが大量に
+    /// ある場合）で件数バーが最後まで 0 のまま張り付く——進捗ダイアログの件数バーは
+    /// `processed_items` をそのまま位置に使う。
+    fn note_item(&self) {
+        self.settled.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// サイズ群の切れ目で、そこまでの累計へ合わせ、**その値で 1 回報告する**。
     ///
     /// 引数は「ここまでに処理し終えたファイルのサイズ合計と件数」。逐次の記帳は必ずこれ以下に
@@ -2339,9 +2361,13 @@ impl DuplicateScanJob {
     ///
     /// 起点自身が読めないのはジョブの失敗（探す場所が無い）。配下が読めない枝は飛ばして
     /// 件数を数える——握り潰すと、その枝にある重複を「無い」と伝えることになる。
+    ///
+    /// `prefix` は起点から `dir` までの相対パス（起点自身なら空）。**下りながら組み立てる**のは、
+    /// パスの形から所在を導けない FS があるため（[`DuplicateCandidate::location`]）。
     fn walk(
         &self,
         dir: &Path,
+        prefix: &str,
         ctx: &JobContext,
         out: &mut Vec<DuplicateCandidate>,
         scan: &mut DuplicateScan,
@@ -2365,7 +2391,7 @@ impl DuplicateScanJob {
             }
         }
 
-        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
         for item in sink.items {
             if item.file_type == FileType::ParentDir {
                 continue;
@@ -2378,13 +2404,15 @@ impl DuplicateScanJob {
                 continue;
             }
             if item.is_dir() {
-                subdirs.push(item.path);
+                let child = join_scan_prefix(prefix, &item.name);
+                subdirs.push((item.path, child));
                 continue;
             }
             out.push(DuplicateCandidate {
                 path: item.path,
                 name: item.name,
                 size: item.size,
+                location: prefix.to_string(),
             });
         }
         // 総数は走査が終わるまで分からない。バイトの分母もまだ無いので
@@ -2399,8 +2427,8 @@ impl DuplicateScanJob {
             byte_scope: ByteProgressScope::Calculating,
         });
 
-        for sub in subdirs {
-            self.walk(&sub, ctx, out, scan, false)?;
+        for (sub, sub_prefix) in subdirs {
+            self.walk(&sub, &sub_prefix, ctx, out, scan, false)?;
         }
         Ok(())
     }
@@ -2476,6 +2504,8 @@ impl DuplicateScanJob {
                     scan.unreadable_files += 1;
                 }
             }
+            // 読めても読めなくても「1 件調べた」。第 3 段の読み直しでは数えない。
+            p.note_item();
         }
         Ok(hashed)
     }
@@ -2538,7 +2568,7 @@ impl FileJob for DuplicateScanJob {
         let mut candidates = Vec::new();
         // 中断されたら結果は書かない。途中までの一覧を「重複の一覧」として見せると、
         // まだ調べていない場所にある相手を見落としたまま削除させることになる。
-        self.walk(&self.root, ctx, &mut candidates, &mut scan, true)?;
+        self.walk(&self.root, "", ctx, &mut candidates, &mut scan, true)?;
 
         // 第 1 段。ここで落ちたファイルは 1 バイトも読まれない。
         let size_groups = group_by_size(candidates);

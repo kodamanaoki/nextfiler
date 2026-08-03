@@ -42,6 +42,15 @@ fn place(fs: &MockFileSystem, rel: &str, data: &[u8]) -> FileItem {
     file_item(rel, data.len() as u64, 0)
 }
 
+/// 走査結果を「名前 → 場所」の対応に落とす。
+fn locations(scan: &DuplicateScan) -> Vec<(String, String)> {
+    scan.groups
+        .iter()
+        .flat_map(|g| g.files.iter())
+        .map(|f| (f.name.clone(), f.location.clone()))
+        .collect()
+}
+
 fn scan_job(fs: &Arc<MockFileSystem>, collected: &Arc<Mutex<DuplicateScan>>) -> DuplicateScanJob {
     DuplicateScanJob {
         root: PathBuf::from(ROOT),
@@ -227,7 +236,10 @@ fn zero_byte_files_are_reported_as_duplicates() {
             .0
             .is_ok()
     );
-    assert_eq!(group_names(&collected.lock().unwrap()), vec![vec!["x", "y"]]);
+    assert_eq!(
+        group_names(&collected.lock().unwrap()),
+        vec![vec!["x", "y"]]
+    );
 }
 
 /// サブフォルダーをまたいで探す（重複が同じフォルダーに並んでいるとは限らない）。
@@ -240,7 +252,10 @@ fn duplicates_are_found_across_subdirectories() {
     );
     fs.set_directory_listing(
         path("sub"),
-        vec![place(&fs, r"sub\deep.txt", b"payload"), dir_item(r"sub\inner", 0)],
+        vec![
+            place(&fs, r"sub\deep.txt", b"payload"),
+            dir_item(r"sub\inner", 0),
+        ],
     );
     fs.set_directory_listing(
         path(r"sub\inner"),
@@ -253,10 +268,23 @@ fn duplicates_are_found_across_subdirectories() {
             .0
             .is_ok()
     );
+    let scan = collected.lock().unwrap().clone();
     assert_eq!(
-        group_names(&collected.lock().unwrap()),
+        group_names(&scan),
         vec![vec!["top.txt", "deep.txt", "deepest.txt"]],
         "深さに関係なく 1 つの組になるべき"
+    );
+    // 場所は**走査が下りながら**組み立てた起点からの相対パス。`path.parent()` から導くと、
+    // ID ベースのクラウド FS（`gdrive://{id}`）で全行が同じ文字列になり、同名ファイルを
+    // 見分けられなくなる（#1164 と同じ、パスの形に寄りかかる判断の罠）。
+    assert_eq!(
+        locations(&scan),
+        vec![
+            ("top.txt".to_string(), String::new()),
+            ("deep.txt".to_string(), "sub".to_string()),
+            ("deepest.txt".to_string(), "sub/inner".to_string()),
+        ],
+        "起点直下は空・以降は相対パスであるべき"
     );
 }
 
@@ -491,6 +519,24 @@ fn progress_reaches_the_total_even_when_candidates_drop_out_early() {
         "脱落した候補のぶんを記帳しないとバーが最後まで行かない"
     );
     assert_eq!(last.processed_items, 4);
+    // **件数は群の切れ目を待たずに進む。** サイズ群が 1 つしか無い走査（ここがまさにそれ）で
+    // 切れ目でしか数えないと、進捗ダイアログの件数バーは最後まで 0 の位置に張り付く。
+    assert!(
+        seen.iter()
+            .any(|i| i.processed_items > 0 && i.processed_items < 4),
+        "第 2 段の途中で件数が進んでいない: {:?}",
+        seen.iter().map(|i| i.processed_items).collect::<Vec<_>>()
+    );
+    assert!(
+        byte_progress
+            .windows(2)
+            .all(|w| w[0].processed_items <= w[1].processed_items),
+        "件数は巻き戻ってはならない: {:?}",
+        byte_progress
+            .iter()
+            .map(|i| i.processed_items)
+            .collect::<Vec<_>>()
+    );
     assert!(
         byte_progress
             .windows(2)

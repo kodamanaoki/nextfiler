@@ -17,21 +17,22 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
-    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_RIGHT, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_SELECTED,
-    LVITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMSTATE, LVM_SETITEMW, LVN_ITEMCHANGED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR, WC_LISTVIEWW,
+    BCM_GETIDEALSIZE, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_RIGHT, LVCOLUMNW,
+    LVIF_STATE, LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMW, LVN_ITEMCHANGED,
+    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR,
+    WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, GetDlgItem, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    BS_DEFPUSHBUTTON, GetDlgItem, MoveWindow, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -43,6 +44,10 @@ use crate::presentation::dialogs::dialog_helper::{
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::utils::format_size;
+
+/// 削除へ渡す 1 件分。表示名を添えるのは、パスから名前を導けない FS があるため（#467）と、
+/// 削除の確認ダイアログが名前で一覧を出すため。
+pub type DeleteTarget = (PathBuf, String);
 
 /// `SS_PATHELLIPSIS`。長いパスを途中で省略して末尾を残す STATIC スタイル。
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
@@ -68,8 +73,12 @@ const SELECTION_Y: i32 = SUMMARY_Y + ROW_H + 4;
 const BUTTON_AREA_TOP: i32 = SELECTION_Y + ROW_H + 6;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 12;
 const BUTTON_H: i32 = 30;
-/// 左側の 2 ボタン（選択の操作）は文言が長いので既定幅より広く取る。
+/// 左側の 2 ボタン（選択の操作）の初期幅。実際の幅は `BCM_GETIDEALSIZE` の実測へ詰め直すので、
+/// これは「詰め直す前に見えている幅」でしかない（実測が取れなかったときの退避値でもある）。
 const WIDE_BUTTON_W: i32 = 170;
+/// 実測した文字幅に足す余白（96 DPI 基準）。`BCM_GETIDEALSIZE` は文字にちょうどの幅を返すため、
+/// そのまま当てるとフォーカス枠と下線付きアクセスキーが縁に接する。
+const BUTTON_TEXT_SLACK: i32 = 16;
 const BUTTON_GAP: i32 = 8;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
@@ -98,7 +107,8 @@ pub struct DuplicateRow {
     /// グループ内での位置（0 起点）。0 が「残す既定の 1 件」。
     pub index_in_group: usize,
     pub name: String,
-    /// 置かれているフォルダー。
+    /// 置かれているフォルダー（走査起点からの相対パス。起点直下なら空）。走査が組み立てた値を
+    /// そのまま運ぶ——パスから導き直すと ID ベースのクラウド FS で全行が同じ文字列になる。
     pub location: String,
     pub size: u64,
     pub path: PathBuf,
@@ -128,11 +138,7 @@ pub fn duplicate_rows(scan: &DuplicateScan) -> Vec<DuplicateRow> {
                 group: index + 1,
                 index_in_group: position,
                 name: file.name.clone(),
-                location: file
-                    .path
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                location: file.location.clone(),
                 size: group.size,
                 path: file.path.clone(),
             });
@@ -205,7 +211,7 @@ struct DialogState {
     /// 走査した起点（表示用）。
     root: String,
     /// 「削除」で確定した対象。閉じただけなら `None`。
-    result: Option<Vec<(PathBuf, String)>>,
+    result: Option<Vec<DeleteTarget>>,
     h_font: HFONT,
     dpi: u32,
 }
@@ -355,7 +361,52 @@ impl DialogState {
             ],
             self.h_font,
         );
+        // フォントを当てた**後**に左の 2 ボタンを実測幅へ詰め直す（当てる前に測ると既定の
+        // システムフォントで測ることになり、実際の描画幅と合わない）。
+        self.fit_left_buttons(window);
         Ok(())
+    }
+
+    /// 左の 2 ボタンを、文字が収まる幅へ詰め直して並べ直す。
+    ///
+    /// **文字数から幅を決め打つ方法は成立しない**（#643 のハッシュ列と同じ）。UI フォントは
+    /// 比例フォントで、1 文字あたりの幅は言語と DPI で変わる——96 DPI 基準の 170 を与えたところ、
+    /// 150% の実機で「各組の 1 個目以外を選択(&K)」が右端で切れた。`BCM_GETIDEALSIZE` は
+    /// ListView の `LVSCW_AUTOSIZE` に相当し、実際のフォントで測った必要幅を返す。
+    ///
+    /// 右端の「削除」に食い込まないよう上限を設ける。切り詰めた結果また文字が切れるが、
+    /// **ボタンが重なって押し間違えるよりはまし**（この画面の右端はファイルを消すボタンである）。
+    fn fit_left_buttons(&self, window: HWND) {
+        let dpi = self.dpi;
+        // 右端のボタン群の左端。ここより手前で収める。
+        let right_limit =
+            DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi)[0];
+        let mut x = s(MARGIN_H, dpi);
+        for ctrl_id in [ID_SELECT_EXTRAS, ID_CLEAR_SELECTION] {
+            let Ok(btn) = (unsafe { GetDlgItem(Some(window), ctrl_id) }) else {
+                continue;
+            };
+            let mut ideal = SIZE::default();
+            unsafe {
+                SendMessageW(
+                    btn,
+                    BCM_GETIDEALSIZE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut ideal as *mut _ as isize)),
+                );
+            }
+            // 実測が取れなければ元の幅のまま（取れないのは異常系で、そこで 0 幅にしない）。
+            let wanted = if ideal.cx > 0 {
+                ideal.cx + s(BUTTON_TEXT_SLACK, dpi)
+            } else {
+                s(WIDE_BUTTON_W, dpi)
+            };
+            let width = wanted.min((right_limit - s(BUTTON_GAP, dpi) - x).max(s(BUTTON_GAP, dpi)));
+            unsafe {
+                let _ = MoveWindow(btn, x, s(BUTTON_Y, dpi), width, s(BUTTON_H, dpi), true);
+            }
+            x += width + s(BUTTON_GAP, dpi);
+        }
     }
 
     fn fill_list(&self, window: HWND) {
@@ -484,7 +535,7 @@ impl DialogHandler for DialogState {
                 self.refresh_selection(window);
             }
             ID_DELETE => {
-                let targets: Vec<(PathBuf, String)> = self
+                let targets: Vec<DeleteTarget> = self
                     .selected_rows(window)
                     .into_iter()
                     .map(|r| (r.path.clone(), r.name.clone()))
@@ -544,7 +595,7 @@ impl DuplicateDialog {
         scan: DuplicateScan,
         root: &str,
         h_font: HFONT,
-    ) -> anyhow::Result<Option<Vec<(PathBuf, String)>>> {
+    ) -> anyhow::Result<Option<Vec<DeleteTarget>>> {
         let dpi = unsafe { GetDpiForWindow(self.parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -603,6 +654,7 @@ mod tests {
             path: PathBuf::from(format!(r"C:\work\{dir}\{name}")),
             name: name.to_string(),
             size: 100,
+            location: dir.to_string(),
         }
     }
 
@@ -642,15 +694,34 @@ mod tests {
         );
     }
 
-    /// 表示する場所は親フォルダー。**同じ名前が並ぶのがこの画面の常態**なので、
-    /// ここが空だと 1 行を識別できない。
+    /// 場所は**走査が組み立てた値をそのまま**出す。パスから導き直すと、ID ベースのクラウド FS
+    /// （`gdrive://{id}`）で全行が同じ文字列になり、同名ファイルを見分ける列の役目が消える。
     #[test]
-    fn location_column_shows_the_containing_folder() {
+    fn location_column_carries_the_scanned_location() {
         let rows = duplicate_rows(&scan());
-        assert_eq!(rows[0].location, r"C:\work\a");
-        assert_eq!(rows[1].location, r"C:\work\b");
+        assert_eq!(rows[0].location, "a");
+        assert_eq!(rows[1].location, "b");
         assert_eq!(rows[0].name, "photo.jpg");
         assert_eq!(rows[1].name, "photo.jpg", "名前だけでは区別できない");
+    }
+
+    /// パスの見た目に依らない。実パスが ID でも、走査が持たせた場所がそのまま出る。
+    #[test]
+    fn location_is_not_derived_from_the_path() {
+        let scan = DuplicateScan {
+            groups: vec![DuplicateGroup {
+                files: vec![DuplicateCandidate {
+                    path: PathBuf::from("gdrive://0BxAbC123"),
+                    name: "photo.jpg".into(),
+                    size: 100,
+                    location: "写真/2026".into(),
+                }],
+                size: 100,
+                hex: "aa".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(duplicate_rows(&scan)[0].location, "写真/2026");
     }
 
     /// 一覧の 4 列と削除対象のパスは同じ行から出る（画面と操作対象がずれない）。
@@ -661,7 +732,7 @@ mod tests {
         let cols = rows[1].columns();
         assert_eq!(cols[0], "1");
         assert_eq!(cols[1], "photo.jpg");
-        assert_eq!(cols[2], r"C:\work\b");
+        assert_eq!(cols[2], "b");
         assert_eq!(rows[1].path, PathBuf::from(r"C:\work\b\photo.jpg"));
     }
 

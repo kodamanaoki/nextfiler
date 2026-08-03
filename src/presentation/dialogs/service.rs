@@ -1,3 +1,4 @@
+use crate::presentation::dialogs::duplicate_dialog::DeleteTarget;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
 use windows::core::PCWSTR;
@@ -129,7 +130,7 @@ pub trait DialogService: Send + Sync {
         scan: crate::application::duplicate_finder::DuplicateScan,
         root_label: &str,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<Vec<(std::path::PathBuf, String)>>;
+    ) -> Option<Vec<DeleteTarget>>;
 
     /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
     ///
@@ -327,7 +328,7 @@ impl DialogService for WindowsDialogService {
         scan: crate::application::duplicate_finder::DuplicateScan,
         root_label: &str,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<Vec<(std::path::PathBuf, String)>> {
+    ) -> Option<Vec<DeleteTarget>> {
         crate::presentation::dialogs::duplicate_dialog::DuplicateDialog::new(parent)
             .show(scan, root_label, h_font)
             .inspect_err(|e| log::error!("重複ファイルダイアログの表示に失敗: {e}"))

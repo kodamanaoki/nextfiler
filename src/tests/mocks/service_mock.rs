@@ -1,6 +1,7 @@
 use crate::application::job_manager::{FileOperationNotifier, JobId};
 use crate::domain::ProgressInfo;
 use crate::domain::error::AppError;
+use crate::presentation::dialogs::duplicate_dialog::DeleteTarget;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -182,7 +183,7 @@ pub struct MockDialogService {
     /// `file_verify_calls` と同じ添字で並ぶ。
     pub file_verify_signature_checked: Arc<Mutex<Vec<bool>>>,
     /// 重複ファイルダイアログ（#879）の戻り値。`None` を積むと「閉じただけ」相当。
-    pub duplicate_results: Arc<Mutex<VecDeque<Option<Vec<(std::path::PathBuf, String)>>>>>,
+    pub duplicate_results: Arc<Mutex<VecDeque<Option<Vec<DeleteTarget>>>>>,
     /// 直近の重複ファイルダイアログへ渡された走査結果（判定の検証用）。
     pub duplicate_scan: Arc<Mutex<Option<crate::application::duplicate_finder::DuplicateScan>>>,
     /// 入力ダイアログ（`show_input_dialog`）の戻り値。`None` を積むとキャンセル相当。
@@ -241,7 +242,7 @@ impl MockDialogService {
         self.sync_preview_results.lock().unwrap().push_back(result);
     }
 
-    pub fn push_duplicate_result(&self, result: Option<Vec<(std::path::PathBuf, String)>>) {
+    pub fn push_duplicate_result(&self, result: Option<Vec<DeleteTarget>>) {
         self.duplicate_results.lock().unwrap().push_back(result);
     }
 
@@ -412,7 +413,7 @@ impl DialogService for MockDialogService {
         scan: crate::application::duplicate_finder::DuplicateScan,
         _root_label: &str,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<Vec<(std::path::PathBuf, String)>> {
+    ) -> Option<Vec<DeleteTarget>> {
         *self.duplicate_scan.lock().unwrap() = Some(scan);
         self.duplicate_results.lock().unwrap().pop_front().flatten()
     }

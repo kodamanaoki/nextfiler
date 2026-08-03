@@ -97,11 +97,7 @@ impl DuplicateFinderController {
         // 削除は既存の経路へ渡す——確認ダイアログ・ごみ箱・Undo（#563）がそのまま効く。
         // **FS は走査したときのもの**を渡す（アクティブペインから引き直さない）。
         FileOperationController::handle_delete_paths_with_fs(
-            state,
-            targets,
-            pending.fs,
-            window,
-            false,
+            state, targets, pending.fs, window, false,
         );
     }
 
