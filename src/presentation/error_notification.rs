@@ -136,6 +136,14 @@ mod tests {
             false
         }
 
+        fn show_file_verify_dialog(
+            &self,
+            _parent: HWND,
+            _entries: Vec<crate::application::file_hash::FileHashEntry>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) {
+        }
+
         fn show_input_dialog(
             &self,
             _parent: HWND,

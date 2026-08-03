@@ -19,9 +19,9 @@ mod jobs;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
-    DuplicateNameResolveJob, DuplicateNameResolveRequest, ExtractJob, FileJob, JobContext, JobLane,
-    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob,
-    ShortcutResolveJob, ShortcutResolveRequest, SortJob, SyncApplyJob, SyncScanJob,
+    DuplicateNameResolveJob, DuplicateNameResolveRequest, ExtractJob, FileHashJob, FileJob,
+    JobContext, JobLane, ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreItemsJob,
+    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SyncApplyJob, SyncScanJob,
     TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
@@ -51,6 +51,19 @@ pub mod file_op {
         /// 等を通す）。増やさずにここへ来ると完了時の減算だけが走り、同時進行の操作の
         /// 「処理中 N 件」表示が過少になる。
         Generic,
+        /// 汎用完了経路に載せるが、**再列挙だけはしない**（#643 レビュー指摘 P2）。
+        /// 進捗ダイアログの開閉・processing カウントの減算・エラー通知は [`Generic`] と同じで、
+        /// `refresh_ui_after_op`（全ペイン再列挙＋ツリー強制再同期）を飛ばす。
+        ///
+        /// **何も変えないジョブ**のためにある。再列挙する理由が無いだけでなく、走らせると害が
+        /// ある——両ペインの選択状態が揺れ、クラウド FS では不要な一覧 API を叩く。
+        ///
+        /// [`Dedicated`] とは別物で、あちらは「結果を専用メッセージで運ぶので完了通知自体を
+        /// 無視する」。こちらは進捗もキャンセルも使い、完了で結果ダイアログまで開く。
+        ///
+        /// [`Generic`]: Self::Generic
+        /// [`Dedicated`]: Self::Dedicated
+        GenericNoRefresh,
         /// 汎用完了経路には載せない（受信側で早期 return する）。結果データは専用の
         /// `AppMessage` バリアントが運び、進捗ダイアログも processing カウントも使わない。
         ///
@@ -152,6 +165,11 @@ pub mod file_op {
         /// 複製の一意名解決ジョブ（#1087。Concurrent レーン）。名前を決めるだけで何も変えない。
         /// 結果は `AppMessage::DuplicateNameResolved`。
         RESOLVE_DUPLICATE_NAME => Dedicated;
+        /// 選択ファイルのハッシュ計算ジョブ（#643。Concurrent レーン）。進捗ダイアログ・
+        /// キャンセルを使い、結果ダイアログは汎用経路の受信側が進捗ダイアログを閉じた後に出す。
+        /// ただし**読み取るだけで何も変えない**ので再列挙はしない（`GenericNoRefresh`）——
+        /// 走らせると両ペインの選択状態が揺れ、クラウド FS では不要な一覧 API を叩く。
+        HASH_FILES => GenericNoRefresh;
     }
 }
 
@@ -1079,6 +1097,30 @@ impl JobManager {
             source_fs,
             target_fs,
             hwnd: hwnd.map(|h| h.0),
+        })))
+    }
+
+    /// 選択ファイルのハッシュ計算を Concurrent レーンに投入する（#643）。
+    ///
+    /// 対象が空ならジョブを起こさず `None`（`request_sync_apply` と同じ扱い——何も計算する
+    /// ものが無いのに進捗ダイアログだけが開いて閉じるのを避ける）。進捗ダイアログ・キャンセルは
+    /// 汎用の通知機構が扱う（`op_type = HASH_FILES`）。UI スレッドは完了時に `collected` を
+    /// 読み出して結果ダイアログを出す。
+    pub fn request_file_hashes(
+        &self,
+        items: Vec<crate::application::file_hash::HashTarget>,
+        fs: Arc<dyn FileSystem>,
+        algorithms: Vec<crate::application::file_hash::HashAlgorithm>,
+        collected: Arc<std::sync::Mutex<Vec<crate::application::file_hash::FileHashEntry>>>,
+    ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(FileHashJob {
+            items,
+            fs,
+            algorithms,
+            collected,
         })))
     }
 

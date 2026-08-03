@@ -75,6 +75,7 @@ menu-view-quick-look = クイックルック(&Q)
 menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
 menu-find-empty-folders = 空フォルダーを検索(&E)
+menu-file-verify = ファイルの検証(&V)...
 menu-open-terminal = ターミナルをここで開く(&T)
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
@@ -195,6 +196,7 @@ cmd-mark-invert = マークを反転
 cmd-compare-mark = フォルダ比較でマーク
 cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索
+cmd-file-verify = ファイルの検証（ハッシュ計算・照合）
 cmd-open-terminal = ターミナルをここで開く
 cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
 cmd-pane-sync-from-other = このペインを逆ペインに合わせる
@@ -829,6 +831,33 @@ sync-preview-summary = コピー {$copies} 件 / 削除 {$deletes} 件
 sync-preview-skipped-links = {" "}（リンク {$count} 件は対象外）
 sync-preview-unreadable = {" "}／ {$count} 個のフォルダーを読めず未走査
 sync-preview-execute = 実行(&R)
+
+# ファイル検証（#643）
+progress-operation-hash-files = ハッシュを計算しています...
+toast-file-verify-no-files = 検証できるファイルが選択されていません（フォルダーは対象外です）
+file-verify-title = ファイルの検証
+file-verify-col-file = ファイル
+file-verify-col-algorithm = アルゴリズム
+file-verify-col-hash = ハッシュ値
+# 読めなかったファイルの行でアルゴリズム欄に出す記号。約物は言語ごとに違うため
+# コードではなくカタログに置く（acc-detail-separator と同じ理由）。
+file-verify-no-algorithm = {"—"}
+file-verify-error = 計算できませんでした: {$message}
+file-verify-summary = {$files} 個のファイルを計算しました
+file-verify-summary-failed = {" "}／ {$count} 個は読み取れませんでした
+file-verify-expected-label = 期待する値:
+# 期待値の照合結果。「読み取れません」と「一致しません」は別の意味——前者は貼り付けの
+# 誤り、後者は内容が違うことを指す。混ぜると改ざんと貼り間違いの区別が付かなくなる。
+file-verify-verdict-match = ✓ {$name} の {$algorithm} と一致しました
+file-verify-verdict-match-multiple = ✓ 選択中の {$count} 個のファイルの {$algorithm} と一致しました
+file-verify-verdict-mismatch = ✗ どのファイルの {$algorithm} とも一致しません
+# 照合できなかった対象がある場合（読み取り失敗、または期待値のアルゴリズムを計算していない）。
+# 「一致しません」と断定すると、未検証の側が実は一致していた可能性を潰してしまう。
+file-verify-verdict-mismatch-partial = ✗ 照合できた対象の {$algorithm} とは一致しません（{$count} 個は未検証）
+file-verify-verdict-unverifiable = 照合できた対象がありません（{$count} 個は未検証）
+file-verify-verdict-unrecognized = ハッシュ値として読み取れません（MD5 は 32 桁、SHA-1 は 40 桁、SHA-256 は 64 桁の 16 進数）
+file-verify-copy = コピー(&C)
+file-verify-copy-all = すべてコピー(&A)
 
 # 更新チェック（#803）
 toast-update-available = 新しいバージョン {$version} があります（クリックで開く）

@@ -20,6 +20,7 @@ impl FileOperationLogic {
             op::APPLY_VIEW_PROPS => crate::fl!("progress-operation-apply-viewprops"),
             op::SYNC_SCAN => crate::fl!("progress-operation-sync-scan"),
             op::SYNC_APPLY => crate::fl!("progress-operation-sync-apply"),
+            op::HASH_FILES => crate::fl!("progress-operation-hash-files"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
     }

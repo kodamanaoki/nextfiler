@@ -1,4 +1,5 @@
 use super::file_op;
+use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, hash_stream};
 use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
@@ -1895,6 +1896,124 @@ impl FileJob for SyncApplyJob {
         // 順序が逆になると、置いたばかりのファイルを削除が持っていってしまう。
         self.delete_extras(ctx, &report, &done)?;
         self.copy_differences(ctx, &report, &done)
+    }
+}
+
+/// 選択ファイルのハッシュを計算するジョブ（#643）。
+///
+/// 読み取りしかしないので `Concurrent` レーン（`SyncScanJob` / `ApplyViewPropsJob` と同じ
+/// 理由——ファイル操作をブロックすべきでない）。結果は `collected` に積み、UI スレッドが
+/// 完了通知（`op_type = HASH_FILES`）で読み出してダイアログを出す。
+///
+/// **1 件の失敗でバッチを捨てない。** 読めないファイル（権限・ロック・ネットワーク断）が
+/// 混ざっても他の結果は返し、失敗は [`FileHashEntry::outcome`] に文言として残す。中断するのは
+/// キャンセルのときだけで、これは全体の停止を意味する。
+pub struct FileHashJob {
+    pub items: Vec<HashTarget>,
+    /// 対象の出所 FS。`open_read` さえ実装していればローカル・アーカイブ内・クラウド・
+    /// 接続型のいずれでもよい。
+    pub fs: Arc<dyn FileSystem>,
+    pub algorithms: Vec<HashAlgorithm>,
+    /// 収集先。UI スレッドが完了時に読み出す。
+    pub collected: Arc<Mutex<Vec<FileHashEntry>>>,
+}
+
+impl FileHashJob {
+    /// 1 件を計算する。戻り値の `Err` は**キャンセルだけ**（＝ジョブ全体の中断）。
+    /// 読み取り失敗はエントリの中に畳んで `Ok` で返す。
+    fn hash_one(
+        &self,
+        target: &HashTarget,
+        ctx: &JobContext,
+        report: &dyn Fn(u64, &str),
+        done_bytes: u64,
+    ) -> Result<FileHashEntry, AppError> {
+        let outcome = self
+            .fs
+            .open_read(&target.path)
+            .and_then(|mut reader| {
+                hash_stream(
+                    reader.as_mut(),
+                    &self.algorithms,
+                    None,
+                    Some(ctx.cancellation_token),
+                    &|n| report(done_bytes + n, &target.name),
+                )
+            })
+            .map_err(|e| {
+                // キャンセルはこの 1 件の失敗ではなくジョブ全体の中断。エントリに畳むと
+                // 「読めなかったファイル」として残り、ユーザーが自分で止めたことが
+                // 失敗に見える。
+                if matches!(e, AppError::OperationCancelled) {
+                    return e;
+                }
+                log::warn!("ハッシュ計算に失敗: {}: {e}", target.path.display());
+                e
+            });
+        match outcome {
+            Err(AppError::OperationCancelled) => Err(AppError::OperationCancelled),
+            other => Ok(FileHashEntry {
+                target: target.clone(),
+                outcome: other.map_err(|e| e.to_string()),
+            }),
+        }
+    }
+}
+
+impl FileJob for FileHashJob {
+    fn op_type(&self) -> usize {
+        file_op::HASH_FILES
+    }
+
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 総量は一覧が持つサイズの合計。全件分を先に知れるので `ByteProgressScope::Job` を
+        // 名乗れ、転送速度と残り時間（#904）がそのまま出る。
+        let total_bytes: u64 = self.items.iter().map(|i| i.size).sum();
+        let total_items = self.items.len();
+        let outer = ctx.progress;
+        let processed_items = AtomicUsize::new(0);
+        let report = |bytes: u64, name: &str| {
+            outer(ProgressInfo {
+                total_items,
+                processed_items: processed_items.load(Ordering::Relaxed),
+                total_bytes,
+                // 一覧のサイズは古いことがあり、実際に読めた量が上回ると割合が 100% を
+                // 超えてバーが壊れる。総量側は動かせない（残り時間の分母）ので分子を止める。
+                processed_bytes: bytes.min(total_bytes),
+                current_item_name: name.to_string(),
+                byte_scope: ByteProgressScope::Job,
+            })
+        };
+
+        let mut done_bytes = 0u64;
+        for target in &self.items {
+            if ctx.cancellation_token.load(Ordering::Relaxed) {
+                return Err(AppError::OperationCancelled);
+            }
+            // 読み出しが始まる前に「今どのファイルか」を出す。大きいファイルでは最初の
+            // チャンクが返るまで名前が前のファイルのままになる。
+            report(done_bytes, &target.name);
+
+            let entry = self.hash_one(target, ctx, &report, done_bytes)?;
+            // 進捗の積み上げには**実際に読めた量**を使う（一覧のサイズではなく）。失敗した
+            // 件はサイズ分を足す——足さないと以降の割合が総量に届かず、バーが最後まで
+            // 行かない。
+            done_bytes += match &entry.outcome {
+                Ok(o) => o.bytes_hashed,
+                Err(_) => target.size,
+            };
+            processed_items.fetch_add(1, Ordering::Relaxed);
+            self.collected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(entry);
+            report(done_bytes, &target.name);
+        }
+        Ok(())
     }
 }
 

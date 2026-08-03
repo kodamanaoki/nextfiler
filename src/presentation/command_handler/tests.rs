@@ -35,6 +35,8 @@ impl ListDirectoryNotifier for CapturingListNotifier {
 
 struct TestSetup {
     state: WindowState,
+    /// ペインの現在 FS でもある `MockFileSystem`。読み出す中身を仕込む用（#643）。
+    fs: Arc<MockFileSystem>,
     _config_file: tempfile::NamedTempFile,
 }
 
@@ -89,6 +91,7 @@ impl TestSetup {
 
         let mut setup = Self {
             state,
+            fs,
             _config_file: config_file,
         };
         // `WindowState::new` は本物の `WindowsDialogService` を据える。ナビゲーション失敗時の
@@ -175,9 +178,30 @@ impl TestSetup {
     /// `WindowState::new` は `job_manager: None` で始まるため、これが無いと
     /// `request_navigation` がジョブ投入前に return してしまい経路を観測できない。
     fn attach_job_manager(&mut self) -> mpsc::Receiver<VirtualPath> {
+        self.attach_job_manager_capturing().1
+    }
+
+    /// [`attach_job_manager`](Self::attach_job_manager) と同じものを据えつつ、完了通知の
+    /// 記録先も返す（#643）。ジョブが実際に走ったことを固定 sleep ではなく
+    /// `wait_for_completion` で待つのに要る（#1076 / #1143）。
+    fn attach_job_manager_capturing(
+        &mut self,
+    ) -> (
+        Arc<crate::tests::mocks::CapturingFileOperationNotifier>,
+        mpsc::Receiver<VirtualPath>,
+    ) {
+        let notifier = Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new());
+        let rx = self.attach_job_manager_with(notifier.clone());
+        (notifier, rx)
+    }
+
+    fn attach_job_manager_with(
+        &mut self,
+        notifier: Arc<crate::tests::mocks::CapturingFileOperationNotifier>,
+    ) -> mpsc::Receiver<VirtualPath> {
         let (tx, rx) = mpsc::channel();
         self.state.services.job_manager = Some(JobManager::new_with_ui_delegate(
-            Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new()),
+            notifier,
             Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
             Arc::new(CapturingListNotifier { tx: Mutex::new(tx) }),
             Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
@@ -1071,4 +1095,178 @@ fn handler_id_tables_do_not_overlap() {
             );
         }
     }
+}
+
+// ---- ファイル検証（#643） ----
+
+/// アクティブペインの一覧へ項目を据え、指定 index をチェック（複数選択）する。
+///
+/// `get_selected_file_items` はチェック済みを優先し、無ければフォーカス行へフォールバック
+/// するので、複数選択を作るにはチェック側を触る必要がある。
+fn attach_checked_items(setup: &mut TestSetup, items: Vec<FileItem>, checked: &[i32]) {
+    let view = crate::tests::mocks::MockListView::new();
+    view.set_model(Box::new(FileItemModel::new(items)));
+    *view.checked_indices.lock().unwrap() = checked.to_vec();
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(view));
+}
+
+fn verify_file(name: &str, size: u64) -> FileItem {
+    FileItem::new(
+        name.to_string(),
+        std::path::PathBuf::from(format!(r"C:\test_dir\{name}")),
+        FileType::File,
+        size,
+        None,
+        0,
+    )
+}
+
+fn verify_dir(name: &str) -> FileItem {
+    FileItem::new(
+        name.to_string(),
+        std::path::PathBuf::from(format!(r"C:\test_dir\{name}")),
+        FileType::Directory,
+        0,
+        None,
+        0,
+    )
+}
+
+/// メニュー / パレットからの id がコントローラーへ届き、選択したファイルが計算される。
+///
+/// **フォルダーは対象から落とす**（中身の再帰ハッシュという別機能に化ける）。ジョブが実際に
+/// 何を読んだかまで見るので、入口のフィルタが効いていなければ落ちる。待ちは固定 sleep では
+/// なく完了通知（#1076 / #1143）。
+#[test]
+fn file_verify_hashes_selected_files_and_skips_folders() {
+    let mut setup = TestSetup::new();
+    setup.fs.set_read_data(
+        std::path::PathBuf::from(r"C:\test_dir\a.bin"),
+        b"abc".to_vec(),
+    );
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.bin", 3), verify_dir("sub")],
+        &[0, 1],
+    );
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_TOOLS_FILE_VERIFY as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+
+    let pending = setup
+        .state
+        .ui
+        .pending_file_verify
+        .values()
+        .next()
+        .expect("計算ジョブの待ち情報が登録されるべき");
+    let collected = pending.collected.clone();
+    notifier.wait_for_completion(crate::application::job_manager::file_op::HASH_FILES);
+
+    let entries = collected.lock().unwrap().clone();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| e.target.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a.bin"],
+        "フォルダーは対象から落とすべき"
+    );
+    assert!(entries[0].outcome.is_ok());
+}
+
+/// フォルダーしか選んでいなければジョブを起こさない。
+///
+/// 投げてしまうと進捗ダイアログが開いて即閉じ、結果も出ない（何も起きなかったように見える）。
+#[test]
+fn file_verify_does_not_submit_a_job_when_only_folders_are_selected() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_dir("sub")], &[0]);
+    setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_TOOLS_FILE_VERIFY as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    assert!(
+        setup.state.ui.pending_file_verify.is_empty(),
+        "対象が無いのにジョブを投入してはならない"
+    );
+}
+
+/// `..` を対象にしない（#1113 と同じ入口ガード）。`..` の `FileItem` は path が親フォルダー
+/// 自身なので、通すとカレントの親フォルダーを読みにいく。
+#[test]
+fn file_verify_ignores_the_parent_dir_entry() {
+    let mut setup = TestSetup::new();
+    let parent = FileItem::new(
+        "..".to_string(),
+        std::path::PathBuf::from("C:\\"),
+        FileType::ParentDir,
+        0,
+        None,
+        0,
+    );
+    attach_checked_items(&mut setup, vec![parent], &[0]);
+    setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_TOOLS_FILE_VERIFY as u32);
+    assert!(
+        setup.state.ui.pending_file_verify.is_empty(),
+        "`..` に対して計算を始めてはならない"
+    );
+}
+
+/// 計算が終わったら結果ダイアログへ、集めたものがそのまま渡る。
+#[test]
+fn file_verify_shows_the_collected_results() {
+    use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, hash_stream};
+    use crate::presentation::windows::window_state::{FileVerifyController, PendingVerify};
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    let mut data: &[u8] = b"abc";
+    let outcome = hash_stream(&mut data, &HashAlgorithm::ALL, None, None, &|_| {}).unwrap();
+    let pending = PendingVerify {
+        collected: Arc::new(Mutex::new(vec![FileHashEntry {
+            target: HashTarget {
+                path: std::path::PathBuf::from(r"C:\test_dir\a.bin"),
+                name: "a.bin".to_string(),
+                size: 3,
+            },
+            outcome: Ok(outcome),
+        }])),
+    };
+
+    FileVerifyController::on_hash_complete(&mut setup.state, HWND(std::ptr::null_mut()), pending);
+
+    let calls = dialogs.file_verify_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "結果ダイアログが 1 回開くべき");
+    assert_eq!(calls[0].len(), 1);
+    assert_eq!(calls[0][0].target.name, "a.bin");
+}
+
+/// 1 件も集まっていなければダイアログを出さない（閉じるだけの空の一覧になる）。
+///
+/// 投入直後にキャンセルされた場合に起こりうる。
+#[test]
+fn file_verify_does_not_open_an_empty_result_dialog() {
+    use crate::presentation::windows::window_state::{FileVerifyController, PendingVerify};
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    let pending = PendingVerify {
+        collected: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    FileVerifyController::on_hash_complete(&mut setup.state, HWND(std::ptr::null_mut()), pending);
+
+    assert!(
+        dialogs.file_verify_calls.lock().unwrap().is_empty(),
+        "結果が無いのにダイアログを開いてはならない"
+    );
 }

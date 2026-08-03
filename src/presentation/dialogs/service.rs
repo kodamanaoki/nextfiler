@@ -106,6 +106,17 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::application::folder_sync::SyncPlan>;
 
+    /// ファイル検証（#643）の結果を表示する。
+    ///
+    /// `entries` は `FileHashJob` が計算済みの結果で、ダイアログは表示と照合しかしない
+    /// （中で計算しないので固まらない）。閉じるだけなので戻り値は持たない。
+    fn show_file_verify_dialog(
+        &self,
+        parent: HWND,
+        entries: Vec<crate::application::file_hash::FileHashEntry>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    );
+
     /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
     ///
     /// `permanent` はごみ箱を経由しない恒久削除か（#862）。取り消せない操作であることを
@@ -278,6 +289,20 @@ impl DialogService for WindowsDialogService {
             .inspect_err(|e| log::error!("同期プレビューダイアログの表示に失敗: {e}"))
             .ok()
             .flatten()
+    }
+
+    fn show_file_verify_dialog(
+        &self,
+        parent: HWND,
+        entries: Vec<crate::application::file_hash::FileHashEntry>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) {
+        if let Err(e) =
+            crate::presentation::dialogs::file_verify_dialog::FileVerifyDialog::new(parent)
+                .show(entries, h_font)
+        {
+            log::error!("ファイル検証ダイアログの表示に失敗: {e}");
+        }
     }
 
     fn show_delete_confirm_dialog(

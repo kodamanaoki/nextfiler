@@ -4,6 +4,8 @@ mod basic_ops_tests;
 mod conflict_resolution_tests;
 #[path = "job_manager_test/duplicate_name_resolve_tests.rs"]
 mod duplicate_name_resolve_tests;
+#[path = "job_manager_test/file_hash_tests.rs"]
+mod file_hash_tests;
 #[path = "job_manager_test/folder_sync_tests.rs"]
 mod folder_sync_tests;
 #[path = "job_manager_test/google_drive_copy_tests.rs"]
