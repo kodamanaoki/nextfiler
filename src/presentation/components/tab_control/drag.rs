@@ -35,45 +35,56 @@ pub(crate) fn drop_index(layouts: &[TabLayout], dragged: usize, dx: i32) -> usiz
     }
     let dx = clamp_offset(layouts, dragged, dx);
     let center = center_x(offset_rect(layouts[dragged].tab_rect, dx));
+    let width = layouts[dragged].tab_rect.right - layouts[dragged].tab_rect.left;
 
-    // 掴んだタブの中心が相手の中心を追い越したら、その相手より後ろへ入る。タブは左詰めで
-    // 重なりなく並ぶので、中心の順序はそのまま表示順と一致する。
+    // 各スロット（掴んだタブをそこへ落としたときに占める位置）の中心を順に出し、掴んだタブの
+    // 中心にいちばん近いものを選ぶ。
     //
-    // 中心がちょうど重なったときの扱いは**動かした向きで分ける**。端まで引っ張ると掴んだタブは
-    // 端のタブとぴったり重なる（移動量が [`clamp_offset`] で丸められるため）ので、どちらか一方の
-    // 不等号に固定すると右端か左端のどちらかへ届かなくなる。
-    let moving_right = dx > 0;
-    layouts
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != dragged)
-        .filter(|(_, l)| {
-            let other = center_x(l.tab_rect);
-            if moving_right {
-                other <= center
-            } else {
-                other < center
-            }
-        })
-        .count()
+    // 「相手の中心を追い越したら入れ替え」という素直な規則は**幅が違うと端に届かない**。
+    // 掴んだタブが末尾タブより広いと、目一杯右へ寄せても（移動量は [`clamp_offset`] で
+    // 丸められる）中心が末尾タブの中心を追い越せず、末尾へ落とせなくなる — 実機で踏んだ。
+    let mut best = dragged;
+    let mut best_distance = i32::MAX;
+    let mut left = layouts[0].tab_rect.left;
+    for slot in 0..layouts.len() {
+        let distance = (left + width / 2 - center).abs();
+        if distance < best_distance {
+            best_distance = distance;
+            best = slot;
+        }
+        // 次のスロットは、この位置に来る「掴んでいないタブ」1 枚ぶん右。
+        let other = if slot < dragged { slot } else { slot + 1 };
+        if let Some(l) = layouts.get(other) {
+            left += l.tab_rect.right - l.tab_rect.left;
+        }
+    }
+    best
 }
 
-/// ドロップ先インジケーターを引く x 座標。並べ替えが起きないなら `None`。
+/// ドラッグ中に**掴んでいない**タブを描く位置（元の配置からの移動量）。
 ///
-/// 他のタブは動かさないので、境界は**並べ替え前の配置**から求める。`target` は
-/// [`drop_index`] の戻り値（掴んだタブを除いた列に対する挿入位置）。
-pub(crate) fn indicator_x(layouts: &[TabLayout], dragged: usize, target: usize) -> Option<i32> {
-    if target == dragged || dragged >= layouts.len() {
-        return None;
+/// 落とした後の並びで詰め直した位置を返すので、掴んだタブが今いる位置に**空きができる**。
+/// これがドロップ先の合図になる（別途インジケーターを引くと、ポインタに追従して浮いている
+/// タブがちょうどその上に重なるため見えない）。`dragged` 番目の値は使われない — 掴んだタブは
+/// ポインタ追従の移動量で描くため。
+///
+/// `target` は [`drop_index`] の戻り値（掴んだタブを除いた列に対する挿入位置）。
+pub(crate) fn slide_offsets(layouts: &[TabLayout], dragged: usize, target: usize) -> Vec<i32> {
+    let mut offsets = vec![0; layouts.len()];
+    if dragged >= layouts.len() || target >= layouts.len() {
+        return offsets;
     }
-    if target < dragged {
-        // 元の `target` 番目のタブの手前へ入る。
-        layouts.get(target).map(|l| l.tab_rect.left)
-    } else {
-        // 除去済みの列で `target` 番目 ＝ 元の列の `target + 1` 番目。その手前 ＝
-        // 元の `target` 番目の直後。
-        layouts.get(target).map(|l| l.tab_rect.right)
+    let mut order: Vec<usize> = (0..layouts.len()).filter(|&i| i != dragged).collect();
+    order.insert(target, dragged);
+
+    // 幅はタブごとに違う（キャプション依存）ので、元の順ではなく**落とした後の順**で詰め直す。
+    let mut cursor = layouts[0].tab_rect.left;
+    for &i in &order {
+        let rect = layouts[i].tab_rect;
+        offsets[i] = cursor - rect.left;
+        cursor += rect.right - rect.left;
     }
+    offsets
 }
 
 /// 掴んだタブを描くための、`dx` だけ平行移動した配置。
@@ -148,20 +159,44 @@ mod tests {
         let layouts = strip(4, 100);
         for dragged in 0..4 {
             assert_eq!(drop_index(&layouts, dragged, 0), dragged);
-            assert_eq!(indicator_x(&layouts, dragged, dragged), None);
+            // 落とし先が元の位置なら、他のタブも動かない。
+            assert_eq!(slide_offsets(&layouts, dragged, dragged), vec![0, 0, 0, 0]);
         }
     }
 
+    /// 隣のスロットの中心へ近づいたところで入れ替わる ＝ 幅の半分だけ動かせば移る。
     #[test]
-    fn a_tab_moves_only_after_passing_the_neighbour_center() {
+    fn a_tab_swaps_once_it_is_closer_to_the_next_slot() {
         let layouts = strip(4, 100);
-        // タブ 0（中心 50）を右へ。相手タブ 1 の中心は 150 なので、+100 でようやく並ぶ。
-        assert_eq!(drop_index(&layouts, 0, 99), 0, "まだ追い越していない");
-        assert_eq!(drop_index(&layouts, 0, 101), 1, "追い越したら入れ替わる");
+        assert_eq!(drop_index(&layouts, 0, 49), 0, "まだ元のスロットのほうが近い");
+        assert_eq!(drop_index(&layouts, 0, 51), 1, "隣のスロットのほうが近くなった");
 
-        // 左向きも対称。タブ 3（中心 350）が相手タブ 2 の中心 250 を越えるまでは動かない。
-        assert_eq!(drop_index(&layouts, 3, -99), 3);
-        assert_eq!(drop_index(&layouts, 3, -101), 2);
+        // 左向きも対称。
+        assert_eq!(drop_index(&layouts, 3, -49), 3);
+        assert_eq!(drop_index(&layouts, 3, -51), 2);
+    }
+
+    /// 幅がまちまちでも両端へ落とせる（実機で踏んだ退行, #901）。
+    ///
+    /// 「相手の中心を追い越したら入れ替え」だと、掴んだタブが端のタブより広いときに
+    /// 目一杯寄せても中心を追い越せず、端のスロットへ到達できなかった。
+    #[test]
+    fn a_wide_tab_still_reaches_both_ends() {
+        // 幅 164 / 128 / 110（実機のタブ幅に近い比率）。
+        let mut layouts = strip(3, 0);
+        for (i, (left, right)) in [(0, 164), (164, 292), (292, 402)].iter().enumerate() {
+            layouts[i].tab_rect.left = *left;
+            layouts[i].tab_rect.right = *right;
+        }
+
+        // いちばん広い先頭タブを右端へ。
+        assert_eq!(drop_index(&layouts, 0, 10_000), 2);
+        // いちばん狭い末尾タブを左端へ。
+        assert_eq!(drop_index(&layouts, 2, -10_000), 0);
+        // 動かさなければどれも据え置き。
+        for dragged in 0..3 {
+            assert_eq!(drop_index(&layouts, dragged, 0), dragged);
+        }
     }
 
     #[test]
@@ -190,16 +225,44 @@ mod tests {
         let layouts = strip(1, 100);
         assert_eq!(clamp_offset(&layouts, 0, 500), 0);
         assert_eq!(drop_index(&layouts, 0, 500), 0);
-        assert_eq!(indicator_x(&layouts, 0, 0), None);
+        assert_eq!(slide_offsets(&layouts, 0, 0), vec![0]);
     }
 
+    /// 掴んでいないタブは詰め直され、落とし先に空きができる。
     #[test]
-    fn the_indicator_marks_the_boundary_the_tab_will_land_on() {
+    fn the_other_tabs_slide_aside_to_open_the_landing_slot() {
         let layouts = strip(4, 100);
-        // タブ 0 を 2 番目へ ＝ 元のタブ 2 の直後（x = 300）。
-        assert_eq!(indicator_x(&layouts, 0, 2), Some(300));
-        // タブ 3 を先頭へ ＝ 元のタブ 0 の手前（x = 0）。
-        assert_eq!(indicator_x(&layouts, 3, 0), Some(0));
+
+        // タブ 0 を末尾へ → 残り 3 枚が 1 枚ぶん左へ詰まり、[300,400) が空く。
+        let offsets = slide_offsets(&layouts, 0, 3);
+        assert_eq!(offsets[1], -100);
+        assert_eq!(offsets[2], -100);
+        assert_eq!(offsets[3], -100);
+        assert_eq!(offsets[0], 300, "掴んだタブの空き位置（描画には使わない）");
+
+        // タブ 3 を先頭へ → 残り 3 枚が 1 枚ぶん右へずれ、[0,100) が空く。
+        let offsets = slide_offsets(&layouts, 3, 0);
+        assert_eq!(offsets[0], 100);
+        assert_eq!(offsets[1], 100);
+        assert_eq!(offsets[2], 100);
+        assert_eq!(offsets[3], -300);
+    }
+
+    /// タブ幅はキャプションで変わるので、空きの大きさは**掴んだタブ自身の幅**になる。
+    #[test]
+    fn the_landing_slot_is_as_wide_as_the_dragged_tab() {
+        // 幅 50 / 200 / 80 の 3 枚（左端 0 / 50 / 250）。
+        let mut layouts = strip(3, 0);
+        for (i, (left, right)) in [(0, 50), (50, 250), (250, 330)].iter().enumerate() {
+            layouts[i].tab_rect.left = *left;
+            layouts[i].tab_rect.right = *right;
+        }
+
+        // 真ん中（幅 200）を末尾へ → 3 枚目が 200 ぶん左へ、空きは [130,330)。
+        let offsets = slide_offsets(&layouts, 1, 2);
+        assert_eq!(offsets[0], 0, "先頭は動かない");
+        assert_eq!(offsets[2], -200, "3 枚目が掴んだタブの幅ぶん詰まる");
+        assert_eq!(offsets[1], 130 - 50, "空きは 50+80=130 から");
     }
 
     #[test]

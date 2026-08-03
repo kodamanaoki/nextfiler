@@ -1,6 +1,6 @@
 use super::drag;
 use super::state::{TabItem, TabLayout, TabState};
-use crate::presentation::constants::layout::{TAB_CORNER_RADIUS, TAB_DROP_INDICATOR_WIDTH};
+use crate::presentation::constants::layout::TAB_CORNER_RADIUS;
 use crate::presentation::theme::TabColors;
 use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -34,27 +34,33 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
         let _ = FillRect(mem_dc, &client_rect, bg_brush);
         let _ = DeleteObject(bg_brush.into());
 
-        // ドラッグ並べ替え中（#901）は掴んだタブを最後へ回し、他タブの上に重ねて描く。
+        // ドラッグ並べ替え中（#901）は、掴んでいないタブを「落とした後の並び」で詰め直し、
+        // 掴んだタブだけをポインタに追従させて最後に（他タブの上へ）描く。
         let dragging = state.drag.as_ref().map(|d| {
+            let target = drag::drop_index(&state.layouts, d.index, d.dx);
             (
                 d.index,
                 drag::clamp_offset(&state.layouts, d.index, d.dx),
-                drag::drop_index(&state.layouts, d.index, d.dx),
+                drag::slide_offsets(&state.layouts, d.index, target),
             )
         });
 
         // 各タブ描画
         for (i, layout) in state.layouts.iter().enumerate() {
-            if dragging.is_some_and(|(dragged, _, _)| dragged == i) {
+            if let Some((dragged, _, _)) = &dragging
+                && *dragged == i
+            {
                 continue;
             }
             if let Some(item) = state.items.get(i) {
                 let is_selected = state.selected_index == Some(i);
                 let is_hovered = state.hovered_tab_index == Some(i);
                 let is_close_hovered = state.hovered_close_index == Some(i);
+                let offset = dragging.as_ref().map_or(0, |(_, _, offsets)| offsets[i]);
+                let slid = drag::offset_layout(layout, offset);
                 draw_tab(
                     mem_dc,
-                    layout,
+                    &slid,
                     item,
                     is_selected,
                     is_hovered,
@@ -66,27 +72,22 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
             }
         }
 
-        if let Some((dragged, dx, target)) = dragging {
-            if let Some(x) = drag::indicator_x(&state.layouts, dragged, target) {
-                draw_drop_indicator(mem_dc, x, height, state.colors.tab_drag_indicator, state.dpi);
-            }
-            if let (Some(layout), Some(item)) =
-                (state.layouts.get(dragged), state.items.get(dragged))
-            {
-                // 掴んでいる間は hover 扱いで描き、地から浮いて見えるようにする（選択中タブは
-                // `draw_tab` が選択色を優先するのでそのまま）。×ボタンの hover は出さない。
-                draw_tab(
-                    mem_dc,
-                    &drag::offset_layout(layout, dx),
-                    item,
-                    state.selected_index == Some(dragged),
-                    true,
-                    false,
-                    &state.colors,
-                    state.font,
-                    state.dpi,
-                );
-            }
+        if let Some((dragged, dx, _)) = dragging
+            && let (Some(layout), Some(item)) = (state.layouts.get(dragged), state.items.get(dragged))
+        {
+            // 掴んでいる間は hover 扱いで描き、地から浮いて見えるようにする（選択中タブは
+            // `draw_tab` が選択色を優先するのでそのまま）。×ボタンの hover は出さない。
+            draw_tab(
+                mem_dc,
+                &drag::offset_layout(layout, dx),
+                item,
+                state.selected_index == Some(dragged),
+                true,
+                false,
+                &state.colors,
+                state.font,
+                state.dpi,
+            );
         }
 
         // mem_dc → hdc にコピー
@@ -221,28 +222,6 @@ pub(crate) unsafe fn draw_tab(
             colors.tab_close_normal_color
         };
         draw_close_button(hdc, &layout.close_btn_rect, close_color, dpi);
-    }
-}
-
-/// ドロップ先を示す縦線を描く（#901）。`x` はタブ同士の境界で、線はその上に跨がせる。
-pub(crate) unsafe fn draw_drop_indicator(
-    hdc: HDC,
-    x: i32,
-    height: i32,
-    color: COLORREF,
-    dpi: u32,
-) {
-    unsafe {
-        let width = (TAB_DROP_INDICATOR_WIDTH * dpi as i32 / 96).max(TAB_DROP_INDICATOR_WIDTH);
-        let rect = RECT {
-            left: x - width / 2,
-            top: 0,
-            right: x - width / 2 + width,
-            bottom: height,
-        };
-        let brush = CreateSolidBrush(color);
-        let _ = FillRect(hdc, &rect, brush);
-        let _ = DeleteObject(brush.into());
     }
 }
 
