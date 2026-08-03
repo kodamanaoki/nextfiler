@@ -903,13 +903,11 @@ mod tests {
         timestamp: Option<std::time::SystemTime>,
     ) -> FileHashEntry {
         let mut entry = hashed(name, b"abc");
-        entry.signature = Some(Ok(
-            crate::application::file_signature::SignatureReport {
-                trust,
-                chain: chain.into_iter().map(|s| s.to_string()).collect(),
-                timestamp,
-            },
-        ));
+        entry.signature = Some(Ok(crate::application::file_signature::SignatureReport {
+            trust,
+            chain: chain.into_iter().map(|s| s.to_string()).collect(),
+            timestamp,
+        }));
         entry
     }
 

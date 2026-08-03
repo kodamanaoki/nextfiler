@@ -91,8 +91,28 @@ pub fn is_normally_signed(name: &str) -> bool {
     // 実行形式・インストーラー・スクリプト・パッケージ。配布物として受け取り、署名の有無が
     // そのまま判断材料になるものだけを挙げる。
     const SIGNED_EXTENSIONS: &[&str] = &[
-        "exe", "dll", "sys", "ocx", "cpl", "scr", "efi", "msi", "msp", "msm", "cab", "cat", "appx",
-        "appxbundle", "msix", "msixbundle", "ps1", "psm1", "psd1", "vbs", "js", "wsf",
+        "exe",
+        "dll",
+        "sys",
+        "ocx",
+        "cpl",
+        "scr",
+        "efi",
+        "msi",
+        "msp",
+        "msm",
+        "cab",
+        "cat",
+        "appx",
+        "appxbundle",
+        "msix",
+        "msixbundle",
+        "ps1",
+        "psm1",
+        "psd1",
+        "vbs",
+        "js",
+        "wsf",
     ];
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;

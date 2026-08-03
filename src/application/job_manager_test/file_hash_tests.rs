@@ -427,7 +427,13 @@ fn a_verifier_is_asked_for_each_readable_target() {
     );
     let entries = collected.lock().unwrap().clone();
     assert_eq!(
-        entries[0].signature.as_ref().unwrap().as_ref().unwrap().trust,
+        entries[0]
+            .signature
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .trust,
         SignatureTrust::Trusted
     );
 }
@@ -449,7 +455,11 @@ fn a_failing_verifier_does_not_abort_the_batch() {
     assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
     let entries = collected.lock().unwrap().clone();
     assert_eq!(
-        entries[0].outcome.as_ref().unwrap().get(HashAlgorithm::Sha256),
+        entries[0]
+            .outcome
+            .as_ref()
+            .unwrap()
+            .get(HashAlgorithm::Sha256),
         Some(ABC_SHA256),
         "署名が見られなくてもハッシュは残る"
     );

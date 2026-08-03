@@ -12,9 +12,7 @@
 //! 検証状態（`hWVTStateData`）は `WTD_STATEACTION_VERIFY` で開いたら**必ず**
 //! `WTD_STATEACTION_CLOSE` で閉じる。閉じないと証明書チェーンごとハンドルが漏れる。
 
-use crate::application::file_signature::{
-    SignatureReport, SignatureTrust, SignatureVerifier,
-};
+use crate::application::file_signature::{SignatureReport, SignatureTrust, SignatureVerifier};
 use crate::domain::error::AppError;
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use std::os::windows::ffi::OsStrExt;
@@ -108,17 +106,19 @@ impl SignatureVerifier for AuthenticodeVerifier {
             );
         }
 
+        // 署名が無いと判定したのに署名の中身が残っていることはない（署名者が取れなければ
+        // チェーンも副署も空で返る）が、**片方だけ守ると不変条件にならない**。
+        // 「署名されていません」の直後に署名者やタイムスタンプが並ぶ表示は、この画面が
+        // 出してはいけない種類の矛盾なので、判定と中身をここで一度に揃える。
         let trust = classify(status, last_error);
-        let (chain, timestamp) = details;
+        let (chain, timestamp) = if trust.has_signature() {
+            details
+        } else {
+            (Vec::new(), None)
+        };
         Ok(SignatureReport {
             trust,
-            // 署名が無いと判定したのにチェーンが残っていることはないが、万一残っても
-            // 「署名されていません」と証明書を同時に出すのは矛盾した表示になる。
-            chain: if trust.has_signature() {
-                chain
-            } else {
-                Vec::new()
-            },
+            chain,
             timestamp,
         })
     }
@@ -306,9 +306,15 @@ mod tests {
     #[test]
     fn known_failures_map_to_distinct_verdicts() {
         let cases = [
-            (TRUST_E_SUBJECT_FORM_UNKNOWN.0, SignatureTrust::NotApplicable),
+            (
+                TRUST_E_SUBJECT_FORM_UNKNOWN.0,
+                SignatureTrust::NotApplicable,
+            ),
             (TRUST_E_BAD_DIGEST.0, SignatureTrust::BadDigest),
-            (TRUST_E_EXPLICIT_DISTRUST.0, SignatureTrust::ExplicitDistrust),
+            (
+                TRUST_E_EXPLICIT_DISTRUST.0,
+                SignatureTrust::ExplicitDistrust,
+            ),
             (CERT_E_UNTRUSTEDROOT.0, SignatureTrust::UntrustedRoot),
             (CERT_E_UNTRUSTEDTESTROOT.0, SignatureTrust::UntrustedRoot),
             (CERT_E_EXPIRED.0, SignatureTrust::Expired),
