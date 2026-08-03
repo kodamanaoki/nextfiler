@@ -734,6 +734,48 @@ mod tests {
         assert_eq!(tc.state.selected_index, Some(1));
     }
 
+    /// キャプチャを奪われたら、ドラッグだけでなく**押下ごと**畳む（#901, PR#1245 レビュー指摘）。
+    ///
+    /// `drag` だけ消して押下を残すと中止になっていない: 奪った側が解放してポインタが戻れば
+    /// 残った開始点からドラッグを再開でき、そのまま `WM_LBUTTONUP` が届けば通常のクリック経路に
+    /// 入って、中止したはずのタブを選択／クローズしてしまう。
+    #[test]
+    fn test_capture_loss_cancels_the_whole_press() {
+        let mut tc = tab_control_with_abc();
+        tc.state.pressed_tab_index = Some(1);
+        tc.state.press_origin = Some(POINT { x: 5, y: 5 });
+        tc.state.drag = Some(state::TabDrag {
+            index: 1,
+            origin_x: 5,
+            dx: 60,
+        });
+
+        event_handler::handle_capture_changed(&mut tc.state, HWND(std::ptr::null_mut()));
+
+        assert!(tc.state.drag.is_none(), "ドラッグが残った");
+        assert_eq!(
+            tc.state.pressed_tab_index, None,
+            "押下が残ると WM_LBUTTONUP でクリックが成立してしまう"
+        );
+        assert!(
+            tc.state.press_origin.is_none(),
+            "開始点が残るとドラッグを再開できてしまう"
+        );
+    }
+
+    /// 掴んでいなくても（ドラッグ前の押下だけでも）キャプチャ喪失で押下は消える。
+    #[test]
+    fn test_capture_loss_cancels_a_press_that_never_became_a_drag() {
+        let mut tc = tab_control_with_abc();
+        tc.state.pressed_tab_index = Some(0);
+        tc.state.press_origin = Some(POINT { x: 5, y: 5 });
+
+        event_handler::handle_capture_changed(&mut tc.state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(tc.state.pressed_tab_index, None);
+        assert!(tc.state.press_origin.is_none());
+    }
+
     /// タブが増減したら掴んでいた index も捨てる（#901）。
     ///
     /// 掴んだままでもキーボードやジョブ完了で並びは変わる（ドラッグ中の `Ctrl+Insert` など）。

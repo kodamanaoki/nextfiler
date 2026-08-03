@@ -111,13 +111,19 @@ fn exceeds_drag_threshold(origin: POINT, pt: POINT) -> bool {
     (pt.x - origin.x).abs() > cx || (pt.y - origin.y).abs() > cy
 }
 
-/// WM_CAPTURECHANGED ハンドラ。キャプチャを奪われたらドラッグを中止する（#901）。
+/// WM_CAPTURECHANGED ハンドラ。キャプチャを奪われたら**押下ごと**中止する（#901）。順序は変えない。
 ///
-/// 順序は変えない。押下状態（`pressed_tab_index`）には触らない — クリック確定は
-/// [`handle_lbutton_up`] が `ReleaseCapture` の**あと**に判定するので、ここで消すと
-/// 通常のタブ選択まで巻き添えで効かなくなる。
+/// ドラッグだけ捨てて押下を残すと中止になっていない: 奪った側が解放してポインタが戻れば
+/// 残った開始点から [`update_drag`] がドラッグを再開できるし、そのまま `WM_LBUTTONUP` が
+/// 届けば通常のクリック経路に入り、中止したはずのタブを選択／クローズしてしまう。
+///
+/// 自分から解放したときもこのハンドラは同期で呼ばれるが、[`handle_lbutton_up`] が
+/// `ReleaseCapture` の**前に**必要な値をすべて回収するので、そのときここは素通りになる。
 pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRESULT {
-    if state.drag.take().is_some() {
+    let had_drag = state.drag.take().is_some();
+    state.pressed_tab_index = None;
+    state.press_origin = None;
+    if had_drag {
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
         }
@@ -146,6 +152,9 @@ pub(crate) unsafe fn handle_lbutton_down(
 ) -> LRESULT {
     unsafe {
         let pt = lparam_to_point(lparam);
+        // キャプチャ取得を先に済ませる。奪い返しは WM_CAPTURECHANGED を同期で呼ぶことがあり、
+        // そのハンドラは押下ごと中止するので、あとに置くと今の押下を自分で消してしまう（#901）。
+        SetCapture(window);
         state.pressed_tab_index = state
             .layouts
             .iter()
@@ -153,7 +162,6 @@ pub(crate) unsafe fn handle_lbutton_down(
         // ドラッグ開始のしきい値はこの点からの距離で測る（#901）。
         state.press_origin = state.pressed_tab_index.map(|_| pt);
         state.drag = None;
-        SetCapture(window);
         LRESULT(0)
     }
 }
@@ -165,9 +173,12 @@ pub(crate) unsafe fn handle_lbutton_up(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        // ドラッグ状態は `ReleaseCapture` より**先に**回収する。解放は WM_CAPTURECHANGED を
-        // 同期で呼び、そのハンドラがドラッグを中止扱いで捨ててしまうため（#901）。
+        // 押下・ドラッグの状態は `ReleaseCapture` より**先に**回収する。解放は
+        // WM_CAPTURECHANGED を同期で呼び、そのハンドラは（奪われた場合と区別が付かないので）
+        // 押下ごと中止として捨てるため（#901）。
         let dragged = state.drag.take();
+        let pressed = state.pressed_tab_index.take();
+        state.press_origin = None;
         let _ = ReleaseCapture();
         let pt = lparam_to_point(lparam);
 
@@ -184,7 +195,7 @@ pub(crate) unsafe fn handle_lbutton_up(
             .iter()
             .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
 
-        if let (Some(pressed), Some(released)) = (state.pressed_tab_index, released_on)
+        if let (Some(pressed), Some(released)) = (pressed, released_on)
             && pressed == released
         {
             if PtInRect(&state.layouts[pressed].close_btn_rect, pt).as_bool() {
@@ -206,8 +217,6 @@ pub(crate) unsafe fn handle_lbutton_up(
                 send_to_parent(window, message);
             }
         }
-        state.pressed_tab_index = None;
-        state.press_origin = None;
         LRESULT(0)
     }
 }
@@ -222,9 +231,7 @@ pub(crate) unsafe fn handle_lbutton_up(
 /// [`select_tab`] と同じく送出とは分けてある — 親はこの通知の中でこのバーを読み書きするため。
 fn finish_drag(state: &mut TabState, window: HWND, drag: TabDrag) -> Option<AppMessage> {
     let target = drag::drop_index(&state.layouts, drag.index, drag.dx);
-    state.pressed_tab_index = None;
-    state.press_origin = None;
-    // ドロップ先に関わらず、掴んだタブの平行移動とインジケーターは消す。
+    // ドロップ先に関わらず、掴んだタブの平行移動は消す。
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
     }
