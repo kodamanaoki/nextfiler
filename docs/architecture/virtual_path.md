@@ -402,7 +402,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 
 - `file://` のローカルパスはセパレータを `/` に変換するのみで、パーセントエンコードは行わない（`from_string()` 側はプレフィックス除去とセパレータ復元で逆変換するため、エンコードなしでも往復が保証される）。
 - SharePoint / OneDrive / Dropbox は `https://`（https も正当なスキーム）であり、現状の URL をそのまま正規形とする。
-- `Sftp` / `Ftp` / `WebDav` は `path` の各セグメントをパーセントエンコードし、ポートは既定値でも省略せず常に出力する。ユーザーが空のとき `Ftp` / `WebDav` は `user@` を省くが、`Sftp` は `@` を残す（`sftp://@example.com:22/`）。いずれも `from_string()` が同じ値へ復元するため往復は保たれる。
+- `Sftp` / `Ftp` / `WebDav` は `path` の各セグメントをパーセントエンコードし、ポートは既定値でも省略せず常に出力する。ユーザーが空のとき（匿名接続の入口）は 3 者とも `user@` を省く（`sftp://example.com:22/`）。`from_string()` は `user@` の有無どちらも受理するため往復は保たれる。`Sftp` だけは以前 `@` を残しており（`sftp://@example.com:22/`）、正規 URL を文字列キーにする永続データは config の v1→v2 migration で書き換える（#1232。[config_migration.md](../development/config_migration.md)）。
 - `Search` は未指定のフィルタをキーごと省く。条件が `term` だけなら #482 当時の URL と一字一句同じになり、保存済みの `search://` がそのまま通る。base の正規 URL が `?` を含むときだけ `base=` への退避形式に切り替える（#1026。上記の NOTE）。
 - `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。
 

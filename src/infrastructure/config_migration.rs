@@ -36,15 +36,90 @@ pub struct Migration {
 /// 新しい破壊的スキーマ変更を入れるときは、`CURRENT_CONFIG_VERSION` を
 /// インクリメントした上で、ここへ連続する `Migration` を追加する。
 ///
-/// 現行スキーマ（v1）は version 導入前のスキーマ（v0）と構造的に互換なため、
-/// v0→v1 は実質的な変換が不要だが、チェーンを途切れさせないよう no-op の
-/// エントリとして明示しておく（省略すると将来 v2 を追加したとき、versionless な
-/// 既存 v0 設定が v1→v2 をスキップしてしまう）。
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    from: 0,
-    to: 1,
-    apply: |_value| {},
-}];
+/// v1 は version 導入前のスキーマ（v0）と構造的に互換なため、v0→v1 は実質的な
+/// 変換が不要だが、チェーンを途切れさせないよう no-op のエントリとして明示して
+/// おく（省略すると v1→v2 以降を versionless な既存 v0 設定がスキップしてしまう）。
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        from: 0,
+        to: 1,
+        apply: |_value| {},
+    },
+    Migration {
+        from: 1,
+        to: 2,
+        apply: strip_empty_sftp_user_from_keys,
+    },
+];
+
+/// v1→v2: 空ユーザーの SFTP 正規 URL から `@` を落とす（#1232）。
+///
+/// `VirtualPath::Sftp` の `to_canonical_url()` は user が空でも `sftp://@host:port/path`
+/// と `@` を出していたが、FTP / WebDAV および同バリアントの `address_bar_path` に
+/// 揃えて `sftp://host:port/path` を出すようになった。正規 URL を**文字列キーとして
+/// 等値比較する**永続データは、旧表記のままだと実行時に生成される新表記と一致せず
+/// 孤立するため、ここで書き換える。
+///
+/// 対象は次の 2 つ。
+///
+/// - `folder_views` のキー（`AppConfig::folder_view` が `BTreeMap` の生キーで引く）
+/// - `registered_folders[].path`（登録フォルダーのトグル／解除が `path` の等値比較）
+///
+/// `pinned_folders` は対象外。`PinnedFolderManager::load_state` が読み込み時に
+/// `from_string().to_canonical_url()` で正規化するため、旧表記のまま読んでも新表記へ
+/// 揃い、次回保存で書き戻される。ペインパス・タブ・履歴は `from_string` で解決する
+/// だけで等値比較のキーにしないため、こちらも変換不要。
+///
+/// 新表記のエントリが既に在る場合（手編集でしか起こらない）は書き換えずに残す。
+/// 明示的に書かれたほうを優先し、どちらの設定も失わないため。
+fn strip_empty_sftp_user_from_keys(value: &mut toml::Value) {
+    if let Some(table) = value.get_mut("folder_views").and_then(|v| v.as_table_mut()) {
+        let renames: Vec<(String, String)> = table
+            .keys()
+            .filter_map(|key| strip_empty_sftp_user(key).map(|new| (key.clone(), new)))
+            .filter(|(_, new)| !table.contains_key(new))
+            .collect();
+        for (old, new) in renames {
+            if let Some(entry) = table.remove(&old) {
+                table.insert(new, entry);
+            }
+        }
+    }
+
+    if let Some(array) = value
+        .get_mut("registered_folders")
+        .and_then(|v| v.as_array_mut())
+    {
+        let existing: Vec<String> = array
+            .iter()
+            .filter_map(|entry| entry.get("path").and_then(|p| p.as_str()))
+            .map(str::to_string)
+            .collect();
+        for entry in array.iter_mut() {
+            let Some(table) = entry.as_table_mut() else {
+                continue;
+            };
+            let Some(new) = table
+                .get("path")
+                .and_then(|p| p.as_str())
+                .and_then(strip_empty_sftp_user)
+            else {
+                continue;
+            };
+            if existing.iter().any(|p| p == &new) {
+                continue;
+            }
+            table.insert("path".to_string(), toml::Value::String(new));
+        }
+    }
+}
+
+/// `sftp://@host:port/path`（空ユーザーの旧正規 URL）から `@` を落とす。
+/// 対象でなければ `None`。`sftp://user@host:…` は接頭辞が一致しないため素通りする。
+fn strip_empty_sftp_user(url: &str) -> Option<String> {
+    url.strip_prefix("sftp://@")
+        .map(|rest| format!("sftp://{}", rest))
+}
 
 /// `from` バージョンの生の TOML 値を現行スキーマへ変換する。
 ///
@@ -115,7 +190,10 @@ mod tests {
 
     #[test]
     fn test_migrate_already_current_is_noop() {
-        let mut value: toml::Value = toml::from_str("version = 1\n[window]\nwidth = 800").unwrap();
+        let mut value: toml::Value = toml::from_str(&format!(
+            "version = {CURRENT_CONFIG_VERSION}\n[window]\nwidth = 800"
+        ))
+        .unwrap();
         let reached = migrate(&mut value, CURRENT_CONFIG_VERSION);
         assert_eq!(reached, CURRENT_CONFIG_VERSION);
         assert_eq!(read_version(&value), CURRENT_CONFIG_VERSION);
@@ -140,6 +218,124 @@ mod tests {
             expected, CURRENT_CONFIG_VERSION,
             "MIGRATIONS は CURRENT_CONFIG_VERSION まで到達すること"
         );
+    }
+
+    /// `folder_views` のキー（`AppConfig::folder_view` が生キーで引く）から
+    /// 空ユーザーの `@` が落ち、値（ビュー設定）はそのまま移ること。
+    #[test]
+    fn test_migrate_v1_to_v2_rewrites_folder_views_key() {
+        let mut value: toml::Value = toml::from_str(
+            "version = 1\n\
+             [folder_views.\"sftp://@example.com:22/home\"]\n\
+             sort_role = \"size\"\n\
+             sort_descending = true\n",
+        )
+        .unwrap();
+        migrate(&mut value, 1);
+
+        let views = value["folder_views"].as_table().unwrap();
+        assert!(
+            !views.contains_key("sftp://@example.com:22/home"),
+            "旧キーが残っている"
+        );
+        let entry = views
+            .get("sftp://example.com:22/home")
+            .expect("新キーへ移っていない");
+        assert_eq!(entry["sort_role"].as_str(), Some("size"));
+        assert_eq!(entry["sort_descending"].as_bool(), Some(true));
+    }
+
+    /// ユーザー名付きの SFTP と他スキームは書き換え対象外。`sftp://@` の接頭辞に
+    /// 一致するものだけを触ることを固定する。
+    #[test]
+    fn test_migrate_v1_to_v2_leaves_other_keys_untouched() {
+        let mut value: toml::Value = toml::from_str(
+            "version = 1\n\
+             [folder_views.\"sftp://alice@example.com:22/home\"]\n\
+             sort_role = \"name\"\n\
+             [folder_views.\"ftp://example.com:21/pub\"]\n\
+             sort_role = \"date\"\n\
+             [folder_views.\"file:///C:/work\"]\n\
+             sort_role = \"size\"\n",
+        )
+        .unwrap();
+        migrate(&mut value, 1);
+
+        let views = value["folder_views"].as_table().unwrap();
+        assert!(views.contains_key("sftp://alice@example.com:22/home"));
+        assert!(views.contains_key("ftp://example.com:21/pub"));
+        assert!(views.contains_key("file:///C:/work"));
+        assert_eq!(views.len(), 3);
+    }
+
+    /// 登録フォルダーは `path` の等値比較でトグル／解除するため、`path` も
+    /// 書き換える。ラベルなど同エントリの他フィールドは保持する。
+    #[test]
+    fn test_migrate_v1_to_v2_rewrites_registered_folder_path() {
+        let mut value: toml::Value = toml::from_str(
+            "version = 1\n\
+             registered_folders = [\n\
+             { path = \"sftp://@example.com:22/srv\", label = \"配布\" },\n\
+             { path = \"sftp://bob@example.com:22/srv\" },\n\
+             ]\n",
+        )
+        .unwrap();
+        migrate(&mut value, 1);
+
+        let folders = value["registered_folders"].as_array().unwrap();
+        assert_eq!(
+            folders[0]["path"].as_str(),
+            Some("sftp://example.com:22/srv")
+        );
+        assert_eq!(folders[0]["label"].as_str(), Some("配布"));
+        // ユーザー名付きは素通り。
+        assert_eq!(
+            folders[1]["path"].as_str(),
+            Some("sftp://bob@example.com:22/srv")
+        );
+    }
+
+    /// 新表記が既に在る（手編集でしか起こらない）場合は書き換えず、双方を残す。
+    #[test]
+    fn test_migrate_v1_to_v2_keeps_both_on_collision() {
+        let mut value: toml::Value = toml::from_str(
+            "version = 1\n\
+             [folder_views.\"sftp://@example.com:22/home\"]\n\
+             sort_role = \"size\"\n\
+             [folder_views.\"sftp://example.com:22/home\"]\n\
+             sort_role = \"name\"\n",
+        )
+        .unwrap();
+        migrate(&mut value, 1);
+
+        let views = value["folder_views"].as_table().unwrap();
+        assert_eq!(
+            views["sftp://@example.com:22/home"]["sort_role"].as_str(),
+            Some("size"),
+            "旧キーを捨てている"
+        );
+        assert_eq!(
+            views["sftp://example.com:22/home"]["sort_role"].as_str(),
+            Some("name"),
+            "既存の新キーを上書きしている"
+        );
+    }
+
+    /// versionless（v0）の設定も v0→v1→v2 とチェーンをたどり、v1→v2 の変換が
+    /// 適用されること（段を飛ばすと旧キーが残る）。
+    #[test]
+    fn test_migrate_v0_applies_v2_rewrite() {
+        let mut value: toml::Value = toml::from_str(
+            "[folder_views.\"sftp://@example.com:22/home\"]\n\
+             sort_role = \"size\"\n",
+        )
+        .unwrap();
+        let reached = migrate(&mut value, 0);
+
+        assert_eq!(reached, CURRENT_CONFIG_VERSION);
+        let views = value["folder_views"].as_table().unwrap();
+        assert!(views.contains_key("sftp://example.com:22/home"));
+        assert!(!views.contains_key("sftp://@example.com:22/home"));
     }
 
     #[test]

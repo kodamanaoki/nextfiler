@@ -234,6 +234,59 @@ font_size = 14
         );
     }
 
+    /// v1 の固定設定ファイルが、空ユーザー SFTP の正規 URL を新表記（`@` なし）へ
+    /// 移されたうえで読み込めることを保証する migration の回帰テスト（#1232）。
+    ///
+    /// このサンプル文字列は将来も変更しないこと。スキーマを破壊的に変更した際に
+    /// 旧ファイルが読めなくなる退行を検出する役目を持つ。
+    #[test]
+    fn test_load_v1_config_with_empty_user_sftp_keys() {
+        let (_temp_file, repo) = setup_temp_config();
+        // v1 形式（空ユーザー SFTP が `sftp://@host:port/path`）の設定ファイル。
+        let v1_toml = "\
+version = 1
+registered_folders = [
+    { path = \"sftp://@example.com:22/srv\", label = \"配布\" },
+]
+
+[window]
+x = 100
+y = 100
+width = 1280
+height = 800
+is_maximized = false
+is_dual_pane = true
+show_tree_view = true
+
+[folder_views.\"sftp://@example.com:22/home\"]
+sort_role = \"size\"
+sort_descending = true
+";
+        fs::write(_temp_file.path(), v1_toml).expect("テスト用 TOML 書き込みに失敗しました");
+
+        let config = repo.load();
+        // フォルダー個別ビュー設定が新表記のキーへ移り、値は保たれていること。
+        assert_eq!(
+            config.resolved_sort("sftp://example.com:22/home"),
+            Some(("size".to_string(), true))
+        );
+        assert!(
+            config.folder_view("sftp://@example.com:22/home").is_none(),
+            "旧表記のキーが残っている"
+        );
+        // 登録フォルダーの path も新表記になり、ラベルは保たれていること。
+        let folders = config
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders[0].path, "sftp://example.com:22/srv");
+        assert_eq!(folders[0].label, Some("配布".to_string()));
+        // migration により現行バージョンへ引き上げられていること。
+        assert_eq!(
+            config.version,
+            crate::domain::config::CURRENT_CONFIG_VERSION
+        );
+    }
+
     /// registered_folders がインラインテーブルの配列としてまとめて書き出され、
     /// テーブル配列（`[[registered_folders]]`）にならないことを確認する。
     #[test]

@@ -55,6 +55,21 @@ Infrastructure
 | `version` < 現行 | 該当する migration を順に適用して現行へ |
 | `version` > 現行（未来） | 変換せずそのまま。新フィールドは `Option`/`default` で吸収される前提でデシリアライズを試みる |
 
+### 現行の `MIGRATIONS`
+
+| ステップ | 内容 |
+|----------|------|
+| v0→v1 | no-op。v1 は version 導入前（v0）と構造的に互換だが、チェーンを途切れさせないため明示する |
+| v1→v2 | 空ユーザー SFTP の正規 URL から `@` を落とす（#1232）。`folder_views` のキーと `registered_folders[].path` を `sftp://@host:port/path` → `sftp://host:port/path` へ書き換える |
+
+v1→v2 はスキーマ（キー名・型）ではなく**値の表記**を変える migration である。
+`VirtualPath::to_canonical_url()` は正規 URL を返すだけでなく、`folder_views` の
+キーや登録フォルダーのトグル判定のように**文字列の等値比較**に使われるため、
+生成側の表記を変えたら永続データ側も揃えないと既存の設定が孤立する。
+`pinned_folders` は `PinnedFolderManager::load_state` が読み込み時に
+`from_string().to_canonical_url()` で正規化するため対象外（詳細は
+`strip_empty_sftp_user_from_keys` の doc コメント）。
+
 ### なぜ `toml::Value` を変換対象にするか
 
 各 `Migration` は型付き構造体ではなく生の `toml::Value` を直接書き換える。
@@ -67,7 +82,7 @@ Infrastructure
 ## 新しい migration を追加する手順
 
 例として「`theme.font_size` を整数（`i32`）から浮動小数（`f64`）へ型変更する」
-破壊的変更を v1→v2 の migration で吸収する場合を示す。
+破壊的変更を v2→v3 の migration で吸収する場合を示す（現行は v2）。
 
 ### 1. 現行スキーマを変更する
 
@@ -86,14 +101,14 @@ pub struct ThemeConfig {
 `src/domain/config.rs`:
 
 ```rust
-pub const CURRENT_CONFIG_VERSION: u32 = 2;  // 1 → 2
+pub const CURRENT_CONFIG_VERSION: u32 = 3;  // 2 → 3
 ```
 
 ### 3. `MIGRATIONS` に変換ステップを追加する
 
 `src/infrastructure/config_migration.rs` の `MIGRATIONS` へ、既存エントリの
 **末尾に続けて** `from`/`to` が連続するように `Migration` を追加する。`apply` は
-生の `toml::Value` を旧スキーマ（v1）から新スキーマ（v2）の形へ書き換える。
+生の `toml::Value` を旧スキーマ（v2）から新スキーマ（v3）の形へ書き換える。
 
 > **重要**: `MIGRATIONS` は 0 から `CURRENT_CONFIG_VERSION` まで `from`/`to` が
 > 1 ずつ連続していなければならない（`migrate` が 1 段ずつ進めるため。途中を
@@ -108,10 +123,16 @@ pub const MIGRATIONS: &[Migration] = &[
         to: 1,
         apply: |_value| {},
     },
-    // v1→v2: theme.font_size を整数から浮動小数へ
+    // v1→v2: 空ユーザー SFTP の正規 URL から `@` を落とす（#1232）
     Migration {
         from: 1,
         to: 2,
+        apply: strip_empty_sftp_user_from_keys,
+    },
+    // v2→v3: theme.font_size を整数から浮動小数へ
+    Migration {
+        from: 2,
+        to: 3,
         apply: |value| {
             if let Some(font_size) = value
                 .get_mut("theme")
@@ -138,21 +159,35 @@ pub const MIGRATIONS: &[Migration] = &[
 将来も変更しないこと（旧ファイルが読めなくなる退行を検出する役目を持つ）。
 
 `src/infrastructure/config_repository.rs` の `#[cfg(test)]` ブロックを参照
-（`test_load_v0_config_without_version_field` が v0 の回帰テストの雛形）。
+（`test_load_v0_config_without_version_field` / `test_load_v1_config_with_empty_user_sftp_keys`
+が v0 / v1 の回帰テストの雛形）。
+
+`window` は `Option` でも `#[serde(default)]` でもない必須フィールドなので、固定 TOML
+には検証対象と関係なく `[window]` を含めること。欠けるとデシリアライズが失敗し、
+`load` がデフォルト値へフォールバックして**テストが移行結果ではなく既定値を見る**。
 
 ```rust
 #[test]
-fn test_load_v1_config_with_integer_font_size() {
+fn test_load_v2_config_with_integer_font_size() {
     let (_temp_file, repo) = setup_temp_config();
-    // v1 形式（font_size が整数）の固定設定ファイル。
-    let v1_toml = "\
-version = 1
+    // v2 形式（font_size が整数）の固定設定ファイル。
+    let v2_toml = "\
+version = 2
+
+[window]
+x = 100
+y = 100
+width = 1280
+height = 800
+is_maximized = false
+is_dual_pane = true
+show_tree_view = true
 
 [theme]
 mode = \"dark\"
 font_size = 14
 ";
-    fs::write(_temp_file.path(), v1_toml).expect("書き込み失敗");
+    fs::write(_temp_file.path(), v2_toml).expect("書き込み失敗");
 
     let config = repo.load();
     let theme = config.theme.expect("theme should be present");
