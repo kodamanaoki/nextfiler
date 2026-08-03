@@ -1596,17 +1596,17 @@ round_trip_table! {
             sample_sftp("/home/alice/My Docs/資料"),
             "sftp://alice@example.com:22/home/alice/My%20Docs/%E8%B3%87%E6%96%99",
         ),
-        // 空ユーザーでも canonical は `@` を残す（FTP / WebDAV は落とす）。
-        // 往復するので永続化は壊れないが、生成側の分岐が揃っていないことを固定する。
+        // user@ 省略時は空ユーザー。canonical でも `@` を出さない（匿名接続の入口）。
+        // FTP / WebDAV および `address_bar_path` と同じ扱い（#1232）。
         rt(
-            "sftp_empty_user_keeps_at_sign",
+            "sftp_empty_user",
             VirtualPath::Sftp {
                 host: "example.com".to_string(),
                 port: 22,
                 user: String::new(),
                 path: "/home".to_string(),
             },
-            "sftp://@example.com:22/home",
+            "sftp://example.com:22/home",
         ),
     ],
     Ftp: VirtualPath::Ftp { .. } => [

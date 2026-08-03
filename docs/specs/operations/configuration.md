@@ -279,7 +279,7 @@ recent_enabled = false
 TOML 表現の例:
 
 ```toml
-version = 1
+version = 2
 language = "ja"
 registered_folders = [
     { path = "C:\\Users\\user\\Documents", label = "ドキュメント" },

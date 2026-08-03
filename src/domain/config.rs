@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 ///
 /// version フィールドが存在しない設定ファイルは v0 とみなされる
 /// （version 番号導入前のスキーマ）。
-pub const CURRENT_CONFIG_VERSION: u32 = 1;
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
 
 pub trait ConfigStore: Send + Sync {
     fn load(&self) -> AppConfig;
