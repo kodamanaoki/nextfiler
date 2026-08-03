@@ -53,7 +53,7 @@ Application  JobManager (job_manager.rs)
 | `SyncScanJob` | `SYNC_SCAN` | #940 |
 | `ShortcutResolveJob` | `RESOLVE_SHORTCUT` | #1054 |
 | `DuplicateNameResolveJob` | `RESOLVE_DUPLICATE_NAME` | #1087 |
-| `FileHashJob` | `HASH_FILES` | #643 |
+| `FileHashJob` | `HASH_FILES` | #643 / #1240 |
 | `FolderSizeJob` | `FOLDER_SIZE` | #39 |
 
 **進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** どちら扱いかは `op_type` 定数と同じ
@@ -78,6 +78,12 @@ Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` を�
 `SYNC_SCAN` は総数が走査完了まで未知なので `total_items = 1` の件数バー無し表示で、走査済み件数を
 項目名欄に出す。`HASH_FILES`（#643）は対象が投入時に確定しているため件数バーも使え、全対象のサイズを
 先に合計できるので `ByteProgressScope::Job` を名乗って転送速度・残り時間（#904）まで出せる。
+
+`HASH_FILES` はハッシュ計算に加えてデジタル署名（Authenticode）の検証も行う（#1240）。**`WinVerifyTrust` は
+失効確認（CRL / OCSP）でネットワークに出るため、UI スレッドから呼んではならない**（#1198 / #1206 / #1214）。
+このジョブに載せているのはそのためで、対象がローカルのときだけ呼び出し側（`FileVerifyController`）が
+`SignatureVerifier` を渡す。ジョブ側でパスの見た目からローカルかどうかを判定してはいけない（アーカイブ内の
+項目も絶対パスに見える）。`WinVerifyTrust` 自体は中断できないので、キャンセルの判定はファイル単位になる。
 
 `FOLDER_SIZE`（#39）は同じ読み取り専用の走査でも `Dedicated` にしてある。**進捗ダイアログを出さない**
 ためで、オンデマンドで気軽に押す操作のたびにダイアログが開いては閉じるのを避ける（`GenericNoRefresh` でも
