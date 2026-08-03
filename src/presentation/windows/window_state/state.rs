@@ -199,6 +199,12 @@ pub struct UIState {
     /// 進行中／直前のフォルダーサイズ計算（#39）。同時に走らせるのは 1 本だけで、押し直しと
     /// 移動が前の計算を捨てる。ステータスバーはここを読んで「計算中」と結果を出し分ける。
     pub folder_size: Option<crate::presentation::windows::window_state::FolderSizeState>,
+    /// 実行中の重複ファイル検索の走査ジョブ（#879）ごとの収集先と起点。完了通知
+    /// （`op_type = FIND_DUPLICATES`）でこのエントリを引き、結果ダイアログを出す。走査中に
+    /// ペインが動いても投入時の対象を消せるよう、起点と FS をここに抱えておく（`PendingSync`
+    /// と同じ理由——完了時にペインから読み直すと、別の FS で削除しにいく）。
+    pub pending_duplicate_scan:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingDuplicateScan>,
     /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの申告待ち情報。
     /// 完了通知で「全トップレベル項目が実際に move された」ことを確認してから
     /// `CFSTR_PERFORMEDDROPEFFECT` を書き戻すために保持する。投入時点で申告してしまうと、

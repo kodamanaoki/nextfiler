@@ -2238,3 +2238,447 @@ fn group_by_dest(copies: &[SyncCopy]) -> Vec<(VirtualPath, bool, Vec<&SyncCopy>)
     }
     groups
 }
+
+// ============================================================================
+// 重複ファイル検索（#879）
+// ============================================================================
+
+use crate::application::duplicate_finder::{
+    DUPLICATE_HASH, DuplicateCandidate, DuplicateGroup, DuplicateScan, HashKey, PARTIAL_HASH_BYTES,
+    group_by_hash, group_by_size,
+};
+use crate::application::file_hash::HashOutcome;
+use crate::domain::file_system::FileType;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+
+/// 第 2 段（先頭ハッシュ）の結果。
+enum HeadPass {
+    /// 先頭ハッシュが揃った。値で細分して、複数残った組だけ第 3 段へ送る。
+    Hashed(Vec<(DuplicateCandidate, HashKey)>),
+    /// この群は**先頭だけを読めない**対象を含む（RAR の上限超過。#1094）ので、先頭比較を
+    /// 諦めて群ごと全体ハッシュで比べる。中身は読めた候補（読み取りに失敗したものは除く）。
+    ///
+    /// その 1 件だけを全体ハッシュにするのでは足りない。比較キーは `(16 進値, 打ち切ったか)` で、
+    /// 全体ハッシュは先頭ハッシュと**値も打ち切りの別も**食い違うため、相手と同じ組に入る道が
+    /// 無い（＝内容が同じでも必ず取りこぼす）。読む量は増えるが、全員を同じ土俵に載せる。
+    NeedsWholeGroup(Vec<DuplicateCandidate>),
+}
+
+/// 走査起点からの相対パスを 1 段のばす。区切りは `/`（`folder_sync` の `join_relative` と同じ
+/// 表記——実パスではなく人に見せる相対表記なので、FS ごとの区切り文字には合わせない）。
+fn join_scan_prefix(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+/// 指定フォルダー配下の重複ファイルを段階比較で探す走査ジョブ（#879）。
+///
+/// 読み取りしかしないので `Concurrent` レーン（`SyncScanJob` / `FileHashJob` と同じ理由）。
+/// 結果は `collected` に積み、UI スレッドが完了通知（`op_type = FIND_DUPLICATES`）で読み出して
+/// 結果ダイアログを出す。
+///
+/// 段は 3 つ:
+///
+/// 1. 配下を再帰列挙し、**サイズ**でグループ化する。単独サイズはここで落ちる（1 バイトも
+///    読まない）。この段が最も効く。
+/// 2. 残った候補の**先頭 [`PARTIAL_HASH_BYTES`] バイト**をハッシュし、値で細分する。
+/// 3. まだ複数残っている組だけ**全体**をハッシュし、値で細分したものを重複と確定する。
+///
+/// 第 2 段で `truncated` が立たなかった（＝読み切った）組は、その値が既に全体ハッシュなので
+/// 第 3 段を飛ばす。判定に実測の [`HashOutcome::truncated`] を使うのは、一覧のサイズが
+/// 陳腐化していても「読み切ったかどうか」だけは間違えないため。
+///
+/// **1 件の失敗でバッチを捨てない**（`FileHashJob` と同じ）。読めなかったファイルは候補から
+/// 外して件数を数え、残りの判定は続ける。中断するのはキャンセルのときだけ。
+pub struct DuplicateScanJob {
+    /// 走査の起点。
+    pub root: PathBuf,
+    /// 走査対象の FS。`list_directory` と `open_read` があればよいので、ローカル・アーカイブ内・
+    /// クラウド・接続型のいずれでも通る。
+    pub fs: Arc<dyn FileSystem>,
+    /// 収集先。UI スレッドが完了時に読み出す。
+    pub collected: Arc<Mutex<DuplicateScan>>,
+}
+
+/// 進捗の記帳（[`DuplicateScanJob`] 専用）。
+///
+/// 各ファイルにつき**ちょうど「一覧のサイズ」ぶん**を、生涯で 1 回だけ積む。第 2 段で読んだ
+/// 先頭ぶんを第 3 段で読み直す（同じバイトを 2 回転送する）が、記帳は 1 回きりなので割合は
+/// 単調増加のまま総量へ到達する。
+///
+/// サイズ群を 1 つ処理し終えるごとに [`sync_to`](Self::sync_to) で「そこまでの総量」へ合わせる。
+/// 第 2 段で単独になって脱落したファイルは群から消えてしまい 1 件ずつ数えられないため、
+/// 群の切れ目でまとめて帳尻を合わせる。積み残すとバーが最後まで行かない。
+struct DuplicateProgress<'a, 'b> {
+    ctx: &'a JobContext<'b>,
+    total_items: usize,
+    total_bytes: u64,
+    /// 記帳済みバイト数。
+    done: AtomicU64,
+    /// 運命が確定したファイル数。
+    settled: AtomicUsize,
+}
+
+impl DuplicateProgress<'_, '_> {
+    /// 現在の記帳量に「読み出し中のファイルの進み」を足して報告する。
+    fn report(&self, in_flight: u64, name: &str) {
+        (self.ctx.progress)(ProgressInfo {
+            total_items: self.total_items,
+            processed_items: self.settled.load(Ordering::Relaxed),
+            total_bytes: self.total_bytes,
+            // 一覧のサイズが実体より小さいと読めた量が総量を超える。総量は動かせない
+            // （残り時間の分母）ので分子を止める（`FileHashJob` と同じ）。
+            processed_bytes: (self.done.load(Ordering::Relaxed) + in_flight).min(self.total_bytes),
+            current_item_name: name.to_string(),
+            byte_scope: ByteProgressScope::Job,
+        });
+    }
+
+    fn credit(&self, bytes: u64) {
+        self.done.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// 候補 1 件を「調べ終えた」と数える。
+    ///
+    /// **数えるのは第 2 段（先頭ハッシュ）を終えた時点**で、第 3 段の読み直しでは数えない
+    /// （同じファイルを 2 回数えることになる）。件数は「候補のうち何件に手を付けたか」を表す。
+    ///
+    /// 群の切れ目でしか数えないと、サイズ群が 1 つしか無い走査（同じ大きさのファイルが大量に
+    /// ある場合）で件数バーが最後まで 0 のまま張り付く——進捗ダイアログの件数バーは
+    /// `processed_items` をそのまま位置に使う。
+    fn note_item(&self) {
+        self.settled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// サイズ群の切れ目で、そこまでの累計へ合わせ、**その値で 1 回報告する**。
+    ///
+    /// 引数は「ここまでに処理し終えたファイルのサイズ合計と件数」。逐次の記帳は必ずこれ以下に
+    /// しかならない（1 ファイルあたり最大でもサイズぶんしか積まない）ので、割合は巻き戻らない。
+    ///
+    /// **合わせるだけでは足りず、報告まで要る。** 直前の報告は最後に読んだファイルの途中値で、
+    /// ここで出し直さないと帳尻を合わせた値が 1 度も UI へ届かない——最後の群まで来ても
+    /// バーが総量に届かないまま完了する。
+    fn sync_to(&self, bytes: u64, items: usize, name: &str) {
+        self.done.store(bytes, Ordering::Relaxed);
+        self.settled.store(items, Ordering::Relaxed);
+        self.report(0, name);
+    }
+}
+
+impl DuplicateScanJob {
+    /// `dir` 配下を深さ優先で列挙し、ファイルを候補として `out` へ積む。
+    ///
+    /// 起点自身が読めないのはジョブの失敗（探す場所が無い）。配下が読めない枝は飛ばして
+    /// 件数を数える——握り潰すと、その枝にある重複を「無い」と伝えることになる。
+    ///
+    /// `prefix` は起点から `dir` までの相対パス（起点自身なら空）。**下りながら組み立てる**のは、
+    /// パスの形から所在を導けない FS があるため（[`DuplicateCandidate::location`]）。
+    fn walk(
+        &self,
+        dir: &Path,
+        prefix: &str,
+        ctx: &JobContext,
+        out: &mut Vec<DuplicateCandidate>,
+        scan: &mut DuplicateScan,
+        is_root: bool,
+    ) -> Result<(), AppError> {
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let mut sink = VecSink::default();
+        match self
+            .fs
+            .list_directory(dir, &mut sink, Some(ctx.cancellation_token))
+        {
+            Ok(()) => {}
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            Err(e) if is_root => return Err(e),
+            Err(e) => {
+                log::warn!("重複検索の列挙に失敗（この枝は飛ばす）: {dir:?}: {e}");
+                scan.unreadable_dirs += 1;
+                return Ok(());
+            }
+        }
+
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for item in sink.items {
+            if item.file_type == FileType::ParentDir {
+                continue;
+            }
+            // リンクはファイル・フォルダーのどちらも対象から外す（#940 と同じ規則）。
+            // フォルダーは junction cycle で走査が終わらなくなり、ファイルは独立した複製では
+            // ないので削除候補に出してはいけない。
+            //
+            // **属性ビットとドメインの種別を両方見る。** `FILE_ATTRIBUTE_REPARSE_POINT` を
+            // 立てるのはローカル FS だけで、SFTP / FTP はリンクを `FileType::Symlink` +
+            // `attributes = 0` で返す（`map_file_type` / `to_file_item`）。属性だけを見ると
+            // これらのリンクは通常ファイルの候補に入り、`open_read` がサーバー側で参照先を
+            // 辿るので**実体と同じ組に並ぶ**。ユーザーがリンクを残して実体を消せば、ここで
+            // 避けたかった参照破壊がそのまま起きる。ローカルのリンクは両方の条件を満たすので、
+            // 片方を足しても取りこぼしは増えない。
+            if item.file_type == FileType::Symlink || item.is_reparse_point() {
+                scan.skipped_links += 1;
+                continue;
+            }
+            if item.is_dir() {
+                let child = join_scan_prefix(prefix, &item.name);
+                subdirs.push((item.path, child));
+                continue;
+            }
+            out.push(DuplicateCandidate {
+                path: item.path,
+                name: item.name,
+                size: item.size,
+                location: prefix.to_string(),
+            });
+        }
+        // 総数は走査が終わるまで分からない。バイトの分母もまだ無いので
+        // `ByteProgressScope::Calculating` で「算出中」と言う（#1234）。速度推定はこの間
+        // サンプルを積まないため、第 2 段でバイトが動き出したときに初速が跳ねない。
+        (ctx.progress)(ProgressInfo {
+            total_items: 1,
+            processed_items: out.len().max(1),
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: crate::fl!("duplicate-scan-progress", count = out.len()),
+            byte_scope: ByteProgressScope::Calculating,
+        });
+
+        for (sub, sub_prefix) in subdirs {
+            self.walk(&sub, &sub_prefix, ctx, out, scan, false)?;
+        }
+        Ok(())
+    }
+
+    /// 1 ファイルを（`limit` があれば先頭だけ）ハッシュする。
+    ///
+    /// `limit` は**ストリームを開く側にも渡す**。`open_read_bounded` を使わないと、`open_read` が
+    /// 実体を丸ごと構築してから返す FS（アーカイブ）で先頭打ち切りの意味が消え、クラウドでは
+    /// 全量を転送してしまう。`hash_stream` 側の `limit` は [`HashOutcome::truncated`] を立てる
+    /// ためのもので、両方に要る。
+    ///
+    /// 「先頭だけ読めない」形式（RAR。#1094）は [`AppError::ArchiveEntryTooLarge`] のまま
+    /// 呼び出し側へ返す。**読み取り失敗と混ぜてはいけない**——読めているものを「読み取れません
+    /// でした」と数えることになる。扱いは [`hash_heads`](Self::hash_heads) が決める。
+    fn hash_file(
+        &self,
+        path: &Path,
+        limit: Option<u64>,
+        ctx: &JobContext,
+        progress: &dyn Fn(u64),
+    ) -> Result<HashOutcome, AppError> {
+        let mut reader = match limit {
+            Some(l) => self.fs.open_read_bounded(path, l)?,
+            None => self.fs.open_read(path)?,
+        };
+        hash_stream(
+            reader.as_mut(),
+            &[DUPLICATE_HASH],
+            limit,
+            Some(ctx.cancellation_token),
+            progress,
+        )
+    }
+
+    /// ハッシュ結果を [`HashKey`] へ畳む。
+    ///
+    /// 要求したのは 1 種類だけなので値は必ず入っているが、`unwrap` はしない——`hashes` が
+    /// 空でも「空の 16 進値」という**同士でしか一致しない**キーになり、誤って重複と報告する
+    /// 方向には倒れない。
+    fn key_of(outcome: &HashOutcome) -> HashKey {
+        HashKey {
+            hex: outcome.get(DUPLICATE_HASH).unwrap_or_default().to_string(),
+            truncated: outcome.truncated,
+        }
+    }
+
+    /// 第 2 段: 各候補の先頭をハッシュする。読めなかったものは候補から外す。
+    ///
+    /// 「先頭だけ読めない」対象（#1094）に当たっても**途中で抜けない**。抜けると、そこから先の
+    /// 候補は記帳（バイト・件数）を素通りしたまま第 3 段へ渡ることになり、群の中で扱いが揃わない
+    /// ——件数は群末尾まで進まず、バイトは候補ごとに先頭ぶんだけ足りなくなる。最後まで回して、
+    /// **群の全員が同じだけ記帳された状態**で第 3 段へ渡す。
+    fn hash_heads(
+        &self,
+        files: &[DuplicateCandidate],
+        ctx: &JobContext,
+        p: &DuplicateProgress,
+        scan: &mut DuplicateScan,
+    ) -> Result<HeadPass, AppError> {
+        let mut hashed = Vec::with_capacity(files.len());
+        // 読めた候補（「先頭だけ読めない」ものを含む）。第 3 段へ渡すのはこれで、読み取りに
+        // 失敗したものは入れない——入れると全体ハッシュでもう一度失敗し、`unreadable_files` を
+        // 二重に数えることになる。
+        let mut readable = Vec::with_capacity(files.len());
+        let mut needs_whole_group = false;
+        for c in files {
+            if ctx.cancellation_token.load(Ordering::Relaxed) {
+                return Err(AppError::OperationCancelled);
+            }
+            // 読み出しが始まる前に「今どのファイルか」を出す（大きいファイルでは最初の
+            // チャンクが返るまで名前が前のファイルのままになる）。
+            p.report(0, &c.name);
+            let head = c.size.min(PARTIAL_HASH_BYTES);
+            let outcome = self.hash_file(&c.path, Some(PARTIAL_HASH_BYTES), ctx, &|n| {
+                p.report(n.min(head), &c.name)
+            });
+            match outcome {
+                Ok(o) => {
+                    p.credit(head);
+                    hashed.push((c.clone(), Self::key_of(&o)));
+                    readable.push(c.clone());
+                }
+                Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+                // 「先頭だけ読めない」は読み取り失敗ではない（#1094）。この 1 件だけを全体
+                // ハッシュにしても**相手と出会えない**——先頭ハッシュを持つ他の候補とは値も
+                // 打ち切りの別も食い違い、必ず別の組に落ちる。先頭比較そのものを諦めて、
+                // 群ごと全体で比べる。
+                //
+                // 1 バイトも読んでいないが**先頭ぶんは記帳しておく**。この後の全体ハッシュで
+                // 必ず読む分であり、群の中で記帳の仕方を変えないほうが進捗が素直に進む
+                // （第 3 段は「先頭は記帳済み」を前提に残りだけを積む）。
+                Err(AppError::ArchiveEntryTooLarge(_)) => {
+                    log::debug!(
+                        "先頭だけを読めないエントリが混ざったので、この群は全体で比べる: {}",
+                        c.path.display()
+                    );
+                    needs_whole_group = true;
+                    p.credit(head);
+                    readable.push(c.clone());
+                }
+                Err(e) => {
+                    // 読めなかった 1 件でバッチを捨てない。ただし黙って落としもしない——
+                    // **このファイルが重複でないことは確かめられていない。**
+                    log::warn!("重複検索の先頭ハッシュに失敗: {}: {e}", c.path.display());
+                    scan.unreadable_files += 1;
+                }
+            }
+            // 読めても読めなくても「1 件調べた」。第 3 段の読み直しでは数えない。
+            p.note_item();
+        }
+        Ok(if needs_whole_group {
+            HeadPass::NeedsWholeGroup(readable)
+        } else {
+            HeadPass::Hashed(hashed)
+        })
+    }
+
+    /// 第 3 段: 全体をハッシュして重複を確定する。
+    fn hash_whole(
+        &self,
+        files: Vec<DuplicateCandidate>,
+        size: u64,
+        ctx: &JobContext,
+        p: &DuplicateProgress,
+        scan: &mut DuplicateScan,
+        groups: &mut Vec<DuplicateGroup>,
+    ) -> Result<(), AppError> {
+        let head = size.min(PARTIAL_HASH_BYTES);
+        let mut hashed = Vec::with_capacity(files.len());
+        for c in files {
+            if ctx.cancellation_token.load(Ordering::Relaxed) {
+                return Err(AppError::OperationCancelled);
+            }
+            p.report(0, &c.name);
+            // 先頭ぶんは第 2 段で記帳済み。読み直しはするが二重には積まない。
+            let outcome = self.hash_file(&c.path, None, ctx, &|n| {
+                p.report(n.saturating_sub(head), &c.name)
+            });
+            p.credit(c.size.saturating_sub(head));
+            match outcome {
+                Ok(o) => hashed.push((c, Self::key_of(&o))),
+                Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+                Err(e) => {
+                    log::warn!("重複検索の全体ハッシュに失敗: {}: {e}", c.path.display());
+                    scan.unreadable_files += 1;
+                }
+            }
+        }
+        for (key, files) in group_by_hash(hashed) {
+            groups.push(DuplicateGroup {
+                files,
+                size,
+                hex: key.hex,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl FileJob for DuplicateScanJob {
+    fn op_type(&self) -> usize {
+        file_op::FIND_DUPLICATES
+    }
+
+    /// 走査もハッシュも読み取りのみで、他のファイル操作をブロックすべきでない
+    /// （`SyncScanJob` / `FileHashJob` と同じ理由）。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut scan = DuplicateScan::default();
+        let mut candidates = Vec::new();
+        // 中断されたら結果は書かない。途中までの一覧を「重複の一覧」として見せると、
+        // まだ調べていない場所にある相手を見落としたまま削除させることになる。
+        self.walk(&self.root, "", ctx, &mut candidates, &mut scan, true)?;
+
+        // 第 1 段。ここで落ちたファイルは 1 バイトも読まれない。
+        let size_groups = group_by_size(candidates);
+        let p = DuplicateProgress {
+            ctx,
+            total_items: size_groups.iter().map(|(_, v)| v.len()).sum(),
+            total_bytes: size_groups
+                .iter()
+                .flat_map(|(_, v)| v.iter())
+                .map(|c| c.size)
+                .sum(),
+            done: AtomicU64::new(0),
+            settled: AtomicUsize::new(0),
+        };
+
+        let mut groups: Vec<DuplicateGroup> = Vec::new();
+        let mut closed_bytes = 0u64;
+        let mut closed_items = 0usize;
+        for (size, files) in size_groups {
+            closed_bytes += files.iter().map(|c| c.size).sum::<u64>();
+            closed_items += files.len();
+            // 群の切れ目の報告に載せる名前。`files` はこの後ムーブするのでここで取っておく。
+            let last_name = files.last().map(|c| c.name.clone()).unwrap_or_default();
+
+            match self.hash_heads(&files, ctx, &p, &mut scan)? {
+                HeadPass::Hashed(hashed) => {
+                    for (key, files) in group_by_hash(hashed) {
+                        if key.truncated {
+                            // 先頭が同じだけ。全体を読んで確かめる。
+                            self.hash_whole(files, size, ctx, &p, &mut scan, &mut groups)?;
+                        } else {
+                            // 打ち切らずに読み切った＝この値は既に全体ハッシュ。内容一致が確定する。
+                            groups.push(DuplicateGroup {
+                                files,
+                                size,
+                                hex: key.hex,
+                            });
+                        }
+                    }
+                }
+                // 先頭比較ができない群。読めた全員を全体ハッシュで比べる（#1094）。
+                // 先頭ぶんは第 2 段が全員分を記帳済みなので、第 3 段の扱いは通常経路と同じ。
+                HeadPass::NeedsWholeGroup(readable) => {
+                    self.hash_whole(readable, size, ctx, &p, &mut scan, &mut groups)?
+                }
+            }
+            // 群の切れ目で帳尻を合わせる。第 2 段で単独になって脱落したファイルと、読めずに
+            // 外れたファイルはここで初めて記帳される。
+            p.sync_to(closed_bytes, closed_items, &last_name);
+        }
+
+        scan.groups = groups;
+        *self.collected.lock().unwrap_or_else(|e| e.into_inner()) = scan;
+        Ok(())
+    }
+}

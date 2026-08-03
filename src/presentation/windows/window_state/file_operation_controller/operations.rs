@@ -546,6 +546,24 @@ impl FileOperationController {
         window: HWND,
         permanent: bool,
     ) {
+        let active_fs =
+            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
+        Self::handle_delete_paths_with_fs(state, items, active_fs, window, permanent);
+    }
+
+    /// 削除する FS を**明示して**削除する。
+    ///
+    /// [`handle_delete_paths_direct`](Self::handle_delete_paths_direct) はアクティブペインの
+    /// 現在 FS を使うが、対象を集めてから削除するまでに時間が空く経路（重複ファイル検索 #879 の
+    /// 走査 → 結果ダイアログ）では、その間にペインが別の場所（別 FS）へ移りうる。集めたときの
+    /// FS で消さなければ、別の FS に対して同じパスを消しにいくことになる。
+    pub fn handle_delete_paths_with_fs(
+        state: &mut WindowState,
+        items: Vec<(PathBuf, String)>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        window: HWND,
+        permanent: bool,
+    ) {
         // `..`（`ParentDir`）を落とす。`..` の `FileItem` は **path が親フォルダー自身**なので、
         // 通すとカレントの親フォルダーを削除してしまう。チェックでは `..` を選べないが、
         // `get_selected_items` はチェック 0 件のときフォーカス行へフォールバックするため、
@@ -557,9 +575,6 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-
-        let active_fs =
-            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
 
         // 恒久削除を保証できない FS では通常削除へ倒す（#862）。OneDrive / SharePoint / Box /
         // Dropbox の削除はサーバー側のごみ箱行きで復元できてしまうため、そのまま恒久削除として

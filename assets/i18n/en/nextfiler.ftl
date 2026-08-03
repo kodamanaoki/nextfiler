@@ -77,6 +77,7 @@ menu-tools = Tools(&T)
 menu-find-empty-folders = Find &Empty Folders
 menu-folder-size = Calculate Folder Si&ze
 menu-file-verify = &Verify Files...
+menu-find-duplicates = Find &Duplicate Files...
 menu-open-terminal = Open &Terminal Here
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
@@ -205,6 +206,7 @@ cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders
 cmd-folder-size = Calculate folder size (sum of contents)
 cmd-file-verify = Verify files (hashes and digital signatures)
+cmd-find-duplicates = Find duplicate files (matched by content)
 cmd-open-terminal = Open terminal here
 cmd-pane-sync-to-other = Sync Other Pane to This One
 cmd-pane-sync-from-other = Sync This Pane to the Other One
@@ -910,6 +912,28 @@ file-verify-verdict-unverifiable = No file could be checked ({$count} unverified
 file-verify-verdict-unrecognized = Not a recognizable hash value (MD5 is 32, SHA-1 is 40, SHA-256 is 64 hex digits)
 file-verify-copy = &Copy
 file-verify-copy-all = Copy &All
+
+# Duplicate file search (#879)
+progress-operation-find-duplicates = Looking for duplicate files...
+duplicate-scan-progress = Examined {$count} file(s)...
+toast-duplicates-none = No duplicate files were found
+duplicate-title = Duplicate Files
+duplicate-root = Searched: {$path}
+duplicate-col-group = Set
+duplicate-col-name = Name
+duplicate-col-location = Location
+duplicate-col-size = Size
+duplicate-summary = {$groups} set(s) / {$files} duplicate file(s) (keeping one per set frees {$size})
+# Never hide files that could not be read or were excluded; otherwise the list reads as
+# "every duplicate below this folder is here" (same reasoning as sync-preview-unreadable).
+duplicate-summary-unreadable-files = {" "}/ {$count} file(s) could not be read
+duplicate-summary-unreadable-dirs = {" "}/ {$count} folder(s) could not be read and were not searched
+duplicate-summary-skipped-links = {" "}({$count} link(s) excluded)
+duplicate-selection-none = Select the files to delete
+duplicate-selection = {$count} selected ({$size})
+duplicate-select-extras = Select All But &First in Each Set
+duplicate-clear-selection = Clear Selectio&n
+duplicate-delete = &Delete
 
 # Update check (#803)
 toast-update-available = Update available: {$version} (click to open)

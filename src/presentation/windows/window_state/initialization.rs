@@ -269,6 +269,7 @@ impl WindowState {
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
             folder_size: None,
+            pending_duplicate_scan: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             last_focused_hwnd: None,

@@ -5,6 +5,7 @@
 pub mod dir_watcher_controller;
 pub mod directory_listing_controller;
 pub mod disk_space;
+pub mod duplicate_finder_controller;
 pub mod file_execute_controller;
 pub mod file_operation_controller;
 mod file_operation_logic;
@@ -45,6 +46,7 @@ pub mod ui_components;
 pub use dir_watcher_controller::DirWatcherController;
 pub use directory_listing_controller::DirectoryListingController;
 pub use disk_space::DiskSpaceState;
+pub use duplicate_finder_controller::{DuplicateFinderController, PendingDuplicateScan};
 pub use file_execute_controller::FileExecuteController;
 pub use file_operation_controller::FileOperationController;
 pub use file_ops_properties::FilePropertiesController;

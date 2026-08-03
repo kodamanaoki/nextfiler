@@ -145,6 +145,16 @@ mod tests {
         ) {
         }
 
+        fn show_duplicate_dialog(
+            &self,
+            _parent: HWND,
+            _scan: crate::application::duplicate_finder::DuplicateScan,
+            _root_label: &str,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<Vec<crate::presentation::dialogs::duplicate_dialog::DeleteTarget>> {
+            None
+        }
+
         fn show_input_dialog(
             &self,
             _parent: HWND,
