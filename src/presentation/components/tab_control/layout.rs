@@ -229,7 +229,11 @@ mod tests {
         let cap = shrink_cap(&natural, 200, 60);
         assert_eq!(cap, 60);
         let layouts = place(&natural, cap, 96);
-        assert_eq!(layouts.last().unwrap().tab_rect.right, 600, "帯を超えたまま");
+        assert_eq!(
+            layouts.last().unwrap().tab_rect.right,
+            600,
+            "帯を超えたまま"
+        );
     }
 
     /// 帯の幅が 0（初回 `WM_SIZE` の前）でも最小幅で並ぶ。
@@ -295,7 +299,11 @@ mod tests {
         let natural = [300, 300, 300];
         let dpi = 96;
         let available = client_width - new_tab_button::reserved_width(dpi);
-        let layouts = place(&natural, shrink_cap(&natural, available, scale(TAB_MIN_WIDTH, dpi)), dpi);
+        let layouts = place(
+            &natural,
+            shrink_cap(&natural, available, scale(TAB_MIN_WIDTH, dpi)),
+            dpi,
+        );
 
         let tabs_right = layouts.last().unwrap().tab_rect.right;
         assert!(tabs_right <= available, "タブ列が使える幅を超えた");

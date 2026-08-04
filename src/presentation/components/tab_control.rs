@@ -1057,16 +1057,26 @@ mod tests {
 
         for i in 0..tc.state.items.len() {
             let l = &tc.state.layouts[i];
-            assert_eq!(tc.hit_test(center(l.tab_rect)), Some(i), "{i} 枚目を選べない");
+            assert_eq!(
+                tc.hit_test(center(l.tab_rect)),
+                Some(i),
+                "{i} 枚目を選べない"
+            );
             // ×は自分のタブの内側にあり、その上でも同じタブが当たる（閉じる経路）。
-            assert!(l.close_btn_rect.left >= l.tab_rect.left, "{i} 枚目の×がタブ外");
+            assert!(
+                l.close_btn_rect.left >= l.tab_rect.left,
+                "{i} 枚目の×がタブ外"
+            );
             assert_eq!(
                 event_handler::close_target(&tc.state, center(l.close_btn_rect)),
                 Some(i),
                 "{i} 枚目を閉じられない"
             );
             // キャプションを描く余地は残る（`DT_END_ELLIPSIS` で省略される）。
-            assert!(l.text_rect.left < l.text_rect.right, "{i} 枚目の文字領域が潰れた");
+            assert!(
+                l.text_rect.left < l.text_rect.right,
+                "{i} 枚目の文字領域が潰れた"
+            );
         }
     }
 

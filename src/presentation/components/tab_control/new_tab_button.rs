@@ -18,7 +18,8 @@ use windows::Win32::Foundation::RECT;
 /// 境界そのものなので、**同じ定数から同じ順序で**導く（別々に組み立てると DPI スケールの
 /// 端数でずれ、圧縮したのにクランプが起きる）。
 pub(crate) fn reserved_width(dpi: u32) -> i32 {
-    scale(TAB_NEW_BUTTON_GAP, dpi) + scale(TAB_NEW_BUTTON_SIZE, dpi)
+    scale(TAB_NEW_BUTTON_GAP, dpi)
+        + scale(TAB_NEW_BUTTON_SIZE, dpi)
         + scale(TAB_NEW_BUTTON_MARGIN, dpi)
 }
 
