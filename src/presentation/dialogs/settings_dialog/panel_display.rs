@@ -5,9 +5,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::domain::config::{
-    AppConfig as Config, NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME,
-};
+use crate::domain::config::{AppConfig as Config, NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME};
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
