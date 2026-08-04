@@ -75,7 +75,8 @@ pub fn list_recent_files(limit: usize) -> Vec<FileItem> {
             Some((used_at, path))
         })
         .collect();
-    links.sort_by(|a, b| b.0.cmp(&a.0));
+    // 新しい順（降順）。`sort_by_key` は降順を直接書けないのでキーを反転して使う。
+    links.sort_by_key(|(used_at, _)| std::cmp::Reverse(*used_at));
 
     // 未準備メディア・切断済みマップドライブの参照先で「ディスクを挿入してください」ダイアログや
     // 長い待ちが出ないようにする（`drives://` の列挙・容量取得と同じガード）。

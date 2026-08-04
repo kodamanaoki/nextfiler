@@ -322,7 +322,13 @@ impl HomeLayout {
         let target_y = self
             .cards
             .iter()
-            .filter(|c| if down { c.rect.y > from.y } else { c.rect.y < from.y })
+            .filter(|c| {
+                if down {
+                    c.rect.y > from.y
+                } else {
+                    c.rect.y < from.y
+                }
+            })
             .map(|c| c.rect.y)
             .min_by_key(|y| (y - from.y).abs())?;
         self.cards
@@ -362,7 +368,9 @@ mod tests {
         };
         HomeSection {
             id,
-            cards: (0..count).map(|i| card(&format!("c{i}"), kind.clone())).collect(),
+            cards: (0..count)
+                .map(|i| card(&format!("c{i}"), kind.clone()))
+                .collect(),
         }
     }
 
@@ -395,7 +403,10 @@ mod tests {
         let m = model(vec![section(HomeSectionId::Drives, 6)]);
         let l = layout(&m, &metrics(), 1200);
         let row0_y = l.cards[0].rect.y;
-        assert!(l.cards[..4].iter().all(|c| c.rect.y == row0_y), "1 行目は 4 枚");
+        assert!(
+            l.cards[..4].iter().all(|c| c.rect.y == row0_y),
+            "1 行目は 4 枚"
+        );
         assert!(l.cards[4].rect.y > row0_y, "5 枚目は次の行へ折り返す");
         assert_eq!(l.cards[4].rect.x, l.cards[0].rect.x, "折り返しは左端から");
     }
@@ -494,7 +505,11 @@ mod tests {
     fn vertical_movement_falls_back_to_the_closest_card_in_a_short_row() {
         let m = model(vec![section(HomeSectionId::Drives, 5)]); // 2 行目は 1 枚だけ
         let l = layout(&m, &metrics(), 1200);
-        assert_eq!(l.vertical_neighbor(3, true), Some(4), "最終行の唯一のカードへ");
+        assert_eq!(
+            l.vertical_neighbor(3, true),
+            Some(4),
+            "最終行の唯一のカードへ"
+        );
     }
 
     /// スクロール追従。見えていれば動かさず、外れていれば最小量だけ動かす。

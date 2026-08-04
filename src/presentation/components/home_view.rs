@@ -22,7 +22,7 @@
 //! # 親への通知
 //!
 //! カードが活性化されたら [`HVN_ITEM_ACTIVATED`] を `WM_NOTIFY` で送る。親は
-//! [`HomeView::activated_target`] で行き先を引き取り、通常のナビゲーション経路へ流す。
+//! [`HomeView::take_activated`] で行き先を引き取り、通常のナビゲーション経路へ流す。
 
 use crate::application::home_model::HomeCardKind;
 use crate::presentation::theme::{HomeColors, TextStyle, Theme};
@@ -41,20 +41,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-pub mod layout;
 mod event_handler;
+pub mod layout;
 mod renderer;
 mod state;
 
-pub use state::HomeContent;
 use event_handler::KeyOutcome;
+pub use state::HomeContent;
 use state::HomeViewState;
 
 /// ウィンドウクラス名。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerHomeView");
 
 /// カードが活性化された（クリック / Enter / Space）。親は通知元から
-/// [`HomeView::activated_target`] で行き先を引き取り、ナビゲーションへ流す。
+/// [`HomeView::take_activated`] で行き先を引き取り、ナビゲーションへ流す。
 ///
 /// 値は [`ItemListView`](crate::presentation::itemviews::item_list_view) の `ILVN_*`
 /// （`0x1B00` 台）と衝突しない帯を使う。
@@ -271,7 +271,9 @@ impl HomeView {
 
     /// 配色・DPI・フォントを反映する（テーマ切替・DPI 変更で呼ぶ）。
     pub fn apply_theme(&self, theme: &Theme) {
-        self.state.colors.set(HomeColors::from_tokens(theme.colors()));
+        self.state
+            .colors
+            .set(HomeColors::from_tokens(theme.colors()));
         self.state.dpi.set(theme.dpi());
         self.state
             .metrics

@@ -181,7 +181,11 @@ unsafe fn draw_card(
                 let brush = CreateSolidBrush(fill);
                 let _ = FillRect(hdc, &win_rect, brush);
                 let _ = DeleteObject(brush.into());
-                frame_rect(hdc, win_rect, if focused { colors.focus_stroke } else { border });
+                frame_rect(
+                    hdc,
+                    win_rect,
+                    if focused { colors.focus_stroke } else { border },
+                );
             }
         }
 

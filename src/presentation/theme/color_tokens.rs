@@ -421,7 +421,11 @@ impl ColorTokens {
             solid_background_base: to_colorref(base),
             layer_fill_default: to_colorref(layer_rgb),
             card_fill_default: composite(
-                if is_dark { CARD_FILL_DARK } else { CARD_FILL_LIGHT },
+                if is_dark {
+                    CARD_FILL_DARK
+                } else {
+                    CARD_FILL_LIGHT
+                },
                 base,
             ),
             card_fill_secondary: composite(

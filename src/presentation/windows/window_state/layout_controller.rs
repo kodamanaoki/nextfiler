@@ -547,6 +547,7 @@ mod tests {
     use crate::application::navigator::{SchemeKind, scheme_descriptors};
     use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
     use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+    use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
     use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
     use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH;
@@ -689,7 +690,8 @@ mod tests {
         // 疑似ルート（セクション見出し・クラウドのルート）は Physical に載る合成ビューで、
         // 一覧を出すのに認証が要らず from_string で往復できるため残す。
         // 一方 URL / ID ベースのクラウドルートは実サービスの場所そのものなので落とす。
-        let expected: [(&str, bool); 9] = [
+        let expected: [(&str, bool); 10] = [
+            (HOME_ROOT_PATH, true),
             (PINNED_ROOT_PATH, true),
             (DRIVES_ROOT_PATH, true),
             (CLOUD_ROOT_PATH, true),

@@ -103,7 +103,9 @@ pub fn build_drive_cards(
             title: item.name.clone(),
             target: item.path.clone(),
             kind: HomeCardKind::Drive {
-                capacity: capacities.get(&item.path.to_string_lossy().to_string()).copied(),
+                capacity: capacities
+                    .get(&item.path.to_string_lossy().to_string())
+                    .copied(),
             },
         })
         .collect()
@@ -233,9 +235,11 @@ mod tests {
         );
         assert_eq!(ids(&model), vec![HomeSectionId::Drives]);
         // 供給元が全部空ならセクションも 0（ビュー側はプレースホルダーを出す）。
-        assert!(build_home_model(&[], &HashMap::new(), &[], &[])
-            .sections
-            .is_empty());
+        assert!(
+            build_home_model(&[], &HashMap::new(), &[], &[])
+                .sections
+                .is_empty()
+        );
     }
 
     /// 容量はキャッシュに載っているドライブだけに付く。未取得は `None` のまま
