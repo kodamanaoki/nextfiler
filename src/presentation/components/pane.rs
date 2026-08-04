@@ -488,7 +488,6 @@ mod tests {
         let paths = pane.get_selected_paths();
 
         assert_eq!(paths.len(), 1);
-        assert_eq!(paths.len(), 1);
         assert_eq!(paths[0], PathBuf::from("C:\\item2"));
     }
 
