@@ -8,8 +8,9 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 - **ウィンドウクラス名:** `NextfilerTabBar`
 - **ウィンドウスタイル:** `WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN`
 - **実装ファイル:** `src/presentation/components/tab_control.rs` と同名サブディレクトリ
-  - `tab_control.rs` … ウィンドウ生成・`wnd_proc` のディスパッチ・レイアウト計算・`TabControlOperation` 実装
+  - `tab_control.rs` … ウィンドウ生成・`wnd_proc` のディスパッチ・`TabControlOperation` 実装
   - `tab_control/state.rs` … `TabItem` / `TabLayout` / `TabDrag` / `TabState`
+  - `tab_control/layout.rs` … タブ矩形の計算とタブ幅圧縮（#1255）。幅の決め方は純関数
   - `tab_control/renderer.rs` … `WM_PAINT` 処理と全描画
   - `tab_control/event_handler.rs` … マウス系メッセージのハンドラ
   - `tab_control/drag.rs` … ドラッグ並べ替え（#901）の幾何と index 追随（純関数）
@@ -70,14 +71,14 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
 | `items` | `Vec<TabItem>` | タブアイテムの一覧 |
-| `layouts` | `Vec<TabLayout>` | 各タブの矩形（`recompute_layout` で再計算） |
+| `layouts` | `Vec<TabLayout>` | 各タブの矩形（`layout::recompute` で再計算） |
 | `selected_index` | `Option<usize>` | 選択中タブのインデックス |
 | `hovered_tab_index` | `Option<usize>` | ホバー中タブのインデックス |
 | `hovered_close_index` | `Option<usize>` | ホバー中クローズボタンのタブインデックス |
 | `pressed_tab_index` | `Option<usize>` | マウス押下中のタブインデックス |
 | `press_origin` | `Option<POINT>` | 左ボタンを押した位置（#901）。ドラッグ開始のしきい値判定にだけ使う |
 | `drag` | `Option<TabDrag>` | 進行中のドラッグ並べ替え（#901） |
-| `client_width` | `i32` | 帯の幅（#679）。`WM_SIZE` で更新し、+ ボタンの位置に使う |
+| `client_width` | `i32` | 帯の幅（#679）。`WM_SIZE` で更新し、タブ幅圧縮（#1255）と + ボタンの位置に使う |
 | `hovered_new_tab` | `bool` | + ボタン上にカーソルがあるか（#679） |
 | `pressed_new_tab` | `bool` | + ボタンを押下中か（#679） |
 | `spinner_phase` | `u32` | スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える |
@@ -96,15 +97,15 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 ## 5. タブレイアウト計算
 
-`recompute_layout()` が各タブの矩形を左から順に計算します。
+`layout::recompute(state, hwnd)` が各タブの矩形を左から順に計算します。**枚数・キャプション・DPI・帯の幅が変わったら必ず呼びます**（`WM_SIZE` からも呼ぶため、`TabControl` のメソッドではなく `TabState` を取る自由関数です。`wnd_proc` が `GWLP_USERDATA` から引けるのは状態だけです）。
 
 ```text
 [left_pad][icon(16px)][icon_gap][  text  ][close_gap][×(16px)][right_pad]
  ←————————————————— tab_w (≥ TAB_MIN_WIDTH) —————————————————→
 ```
 
-- `tab_w = left_pad + icon_size + icon_gap + text_w + close_gap + close_size + right_pad`
-- `tab_w` は `TAB_MIN_WIDTH` を下回らない
+- 自然幅 `= left_pad + icon_size + icon_gap + text_w + close_gap + close_size + right_pad`
+- 自然幅は `TAB_MIN_WIDTH` を下回らない
 - テキスト幅は `GetTextExtentPoint32W` で実測（フォント未設定時は `文字数 × 8px`）
 - アイコン・クローズボタンは縦中央揃え
 
@@ -117,7 +118,19 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | `text_rect` | テキスト描画領域 |
 | `close_btn_rect` | クローズボタン（×）の当たり判定・描画領域 |
 
-### 5.1 新規タブ(+)ボタンの配置（#679）
+### 5.1 タブ幅圧縮（#1255）
+
+タブが増えて自然幅のままでは収まらないとき、**上限幅を下げて**全タブを帯へ収めます（Explorer / Files と同じ振る舞い）。
+
+- タブに使える幅 ＝ `client_width - new_tab_button::reserved_width(dpi)`（+ ボタンの場所を必ず残す）
+- `Σ min(自然幅ᵢ, cap) ≤ 使える幅` を満たす**最大の `cap`** を二分探索し、各タブを `min(自然幅, cap)` で並べる
+- したがって**短いタブは自然幅のまま、長いタブだけが `cap` まで詰まります**。一律の比例縮小にすると、収まっている短いタブまで無駄に縮んでキャプションが消えます
+- `cap` の下限は `TAB_MIN_WIDTH`。これはキャプション以外が占める幅（`chrome_width`）を上回るよう決めてあり、最小幅まで詰めてもアイコンと×は潰れず、テキスト矩形も反転しません。溢れたキャプションは `DT_END_ELLIPSIS` で省略されます
+- **最小幅でも収まらない枚数**（96dpi・帯 800px でおよそ 13 枚以上）では `cap` は下限で止まり、タブ列は帯からはみ出したままになります。はみ出したタブは配置だけあって見えず（#1222 は `OFFSCREEN` として報告）、+ ボタンは右端へクランプされます。横スクロール／オーバーフローメニューは別 Issue です
+
+圧縮量は状態として持たず毎回導出するので、帯を広げれば自然幅へ戻ります。
+
+### 5.2 新規タブ(+)ボタンの配置（#679）
 
 + ボタンは `layouts` には入らず、`new_tab_button::rect_for(layouts, client_width, dpi)` が使用時に導出します。
 
@@ -127,8 +140,9 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 - 既定位置は末尾タブの右端 + `TAB_NEW_BUTTON_GAP`
 - 帯からはみ出す場合は **右端（`client_width - TAB_NEW_BUTTON_MARGIN`）へクランプ**する
+- `reserved_width(dpi) = GAP + SIZE + MARGIN`（DPI スケール後の和）がボタンの占有幅で、タブ幅圧縮（5.1）はこれを差し引いた残りへタブを収めます。クランプが効き始める境界そのものなので、**同じ定数から同じ順序で**導きます（別々に組み立てると DPI スケールの端数でずれ、圧縮したのにクランプが起きます）
 
-タブバーは横スクロールも幅圧縮も持たず、帯を超えたタブは配置だけあって見えません。末尾タブへ素直に続けると + ごと画面外へ出て押せなくなるため、末尾タブへ重なることを許してでも帯の内側へ留めます。重なった位置では**描画・ヒットテストとも + が優先**されます（描画順もタブの後）。
+圧縮が下限（最小幅）で止まる枚数では帯を超えたタブが残り、そのぶんは配置だけあって見えません。末尾タブへ素直に続けると + ごと画面外へ出て押せなくなるため、末尾タブへ重なることを許してでも帯の内側へ留めます。重なった位置では**描画・ヒットテストとも + が優先**されます（描画順もタブの後）。
 
 ---
 
@@ -328,7 +342,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 すべての寸法定数は 96dpi 基準の論理ピクセルで定義されています。
 描画・レイアウト計算時は `scale(px) = px * dpi / 96` で変換します。
 
-DPI の更新は `set_dpi(dpi)` を呼び出すと `recompute_layout` + 再描画が行われます。
+DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描画が行われます。帯の幅が変わったとき（`WM_SIZE`）も同じ関数で配置を作り直します — 幅はタブの圧縮量（5.1）に効くためです。
 
 + ボタン（#679）は `layouts` に含まれないため、`set_dpi` の再計算とは別に、使用時の導出（`new_tab_button::rect_for`）が `dpi` を受け取って追従します。
 
@@ -374,6 +388,6 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `recompute_layout` + 再描�
 | 1..=N | 表示順のタブ | `ROLE_SYSTEM_PAGETAB` | `acc-action-switch`（切り替える） |
 | N+1 | 新規タブ(+)ボタン（#679） | `ROLE_SYSTEM_PUSHBUTTON` | `acc-action-press`（押す） |
 
-- 帯からはみ出したタブは `STATE_SYSTEM_OFFSCREEN` として報告します（矩形の有無ではなく帯との重なりで判定）。+ ボタンは右端へクランプされるため、原則はみ出しません
+- 帯からはみ出したタブは `STATE_SYSTEM_OFFSCREEN` として報告します（矩形の有無ではなく帯との重なりで判定）。タブ幅圧縮（5.1）が効いている間ははみ出しが起きないため、実際に報告されるのは圧縮が下限で止まる枚数のときだけです。+ ボタンは右端へクランプされるため、原則はみ出しません
 - タブは項目単位のキーボードフォーカスを持たないため、**選択中のタブ＝フォーカス位置**として扱います（Explorer のタブと同じ）
 - 変化の通知は毎メッセージ後に現在値を導出し、前回値と比べて `NotifyWinEvent` を送ります
