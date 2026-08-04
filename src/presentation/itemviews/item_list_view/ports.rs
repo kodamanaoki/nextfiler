@@ -155,6 +155,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_rename(&self) -> Option<(usize, String)> {
         self.take_pending_rename()
     }
+    fn take_pending_spring(&self) -> Option<usize> {
+        self.take_pending_spring()
+    }
     fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
         self.apply_saved_column_widths(widths);
     }

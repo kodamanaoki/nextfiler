@@ -286,6 +286,7 @@ impl WindowState {
             clipboard: Default::default(),
             in_flight_shortcut: None,
             in_flight_duplicate_name: None,
+            frozen_drag_source: None,
         };
 
         let services = WindowServices {

@@ -1,12 +1,13 @@
 //! オーナードロー統一ビュー [`ItemListView`] が親へ送るカスタム通知（`ILVN_*`）を処理する。
 //!
 //! ネイティブ ListView の `LVN_*` / `NM_*` 通知に代わり、`ItemListView` は `WM_NOTIFY` に
-//! 独自コード（[`ILVN_SCROLL_BEGIN`] 他）を載せて送る。本ハンドラが分岐するのは以下の 11 コードで、
+//! 独自コード（[`ILVN_SCROLL_BEGIN`] 他）を載せて送る。本ハンドラが分岐するのは以下の 12 コードで、
 //! それ以外（`ILVN_EXPAND_NEEDED` 等のツリー専用）は `None` を返して素通りさせる:
 //!
 //! - 可視範囲ロール解決: `ILVN_SCROLL_BEGIN`（pause）/ `ILVN_SCROLL_END`（resume）/
 //!   `ILVN_VIEWPORT_CHANGED`（update）
-//! - ナビゲーション: `ILVN_ITEM_ACTIVATED`（フォルダ進入・実行）/ `ILVN_BACKSPACE`（上へ移動 / 検索）
+//! - ナビゲーション: `ILVN_ITEM_ACTIVATED`（フォルダ進入・実行）/ `ILVN_BACKSPACE`（上へ移動 / 検索）/
+//!   `ILVN_SPRING_NAVIGATE`（ドラッグ滞留でのフォルダ進入 #902）
 //! - ペイン・選択: `ILVN_GOT_FOCUS`（アクティブペイン切替）/ `ILVN_COMMAND_TARGET_CHANGED`
 //!   （コマンド可否・ステータスバー・プレビューの追随）
 //! - 一覧の操作: `ILVN_DROP`（内部 D&D の転送投入 #587）/ `ILVN_HEADER_CLICK`（ソート #540）/
@@ -19,7 +20,7 @@ use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS,
     ILVN_HEADER_CLICK, ILVN_ITEM_ACTIVATED, ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
-    ILVN_VIEWPORT_CHANGED,
+    ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -110,6 +111,10 @@ pub unsafe fn handle(
         }
         ILVN_RENAME_COMMIT => {
             handle_rename_commit(state, window, pane_index);
+            Some(LRESULT(0))
+        }
+        ILVN_SPRING_NAVIGATE => {
+            handle_spring_navigate(state, window, pane_index);
             Some(LRESULT(0))
         }
         _ => None,
@@ -237,6 +242,137 @@ fn handle_got_focus(state: &mut WindowState, window: HWND, pane_index: usize, hw
     );
 }
 
+/// 疑似ルートの合成リスティングの種別。項目の `path` は現在パスとの `join` では解決できず、
+/// 種別ごとの専用経路（未ログインサービスのログイン確認を含む）が要る。
+///
+/// 活性化（ダブルクリック / Enter）とスプリング遷移（#902）が同じ判定を共有するための単一
+/// ソース。スプリング側は「`Some(_)` なら何もしない」だけなので、種別が増えてもドラッグ中に
+/// モーダルを出す経路へ落ちることはない。
+enum SyntheticListing {
+    /// OneDrive トップノード（`onedrive-root://`, #608）。
+    OneDriveRoot,
+    /// SharePoint トップ／サイトノード（`sharepoint-root://` / `sharepoint-site://`, #609）。
+    SharePoint,
+    /// ピン留めセクション（`pinned://`, #657）。
+    Pinned,
+    /// クラウドセクション（`cloud://`, #656）。
+    Cloud,
+}
+
+/// ペイン `pane_index` の現在パスが疑似ルートの合成リスティングならその種別。
+fn synthetic_listing(state: &WindowState, pane_index: usize) -> Option<SyntheticListing> {
+    let current = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .navigator
+        .get_current_path();
+    if matches!(
+        current,
+        VirtualPath::Physical(p)
+            if p.to_string_lossy()
+                == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH
+    ) {
+        return Some(SyntheticListing::OneDriveRoot);
+    }
+    if matches!(
+        current,
+        VirtualPath::Physical(p)
+            if {
+                let s = p.to_string_lossy();
+                s == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH
+                    || s.starts_with(
+                        crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX,
+                    )
+            }
+    ) {
+        return Some(SyntheticListing::SharePoint);
+    }
+    if crate::presentation::utils::is_pinned_root(current) {
+        return Some(SyntheticListing::Pinned);
+    }
+    if crate::presentation::utils::is_cloud_root(current) {
+        return Some(SyntheticListing::Cloud);
+    }
+    None
+}
+
+/// 通常の（疑似ルートでない）ディレクトリ項目へ入る。活性化とスプリング遷移（#902）の共通経路。
+///
+/// シェルパス（`::{...}`）/絶対パスはそのまま、ID ベースのクラウド（GDrive/Box）は file_id
+/// チェーン、それ以外は表示名で join。導出規則は `VirtualPath` 側に一本化（サブツリー一括適用
+/// #485 の走査と同一キーを得るための単一ソース）。描画・履歴登録・ツリー同期は
+/// `handle_list_dir_complete` に集約。
+fn navigate_into_directory_item(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    item: &crate::domain::FileItem,
+) {
+    let current = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .navigator
+        .get_current_path();
+    let target_path = current.child_for_listing_item(&item.path.to_string_lossy(), &item.name);
+    NavigationController::navigate_to_path(
+        state,
+        window,
+        pane_index,
+        target_path,
+        Some(String::new()),
+    );
+}
+
+/// ドラッグ滞留によるスプリング遷移（`ILVN_SPRING_NAVIGATE`、#902）。通知元ペインのビューから
+/// 遷移先の表示インデックスを引き取り、ダブルクリックと同じフォルダー進入経路へ流す。
+///
+/// 活性化（[`handle_item_activated`]）との違いは 3 点:
+///
+/// - **アクティブペインを切り替えない**。選択由来ソースのドラッグ（#597 / 手動内部 D&D）は
+///   ドロップ時にアクティブペインの選択をソースとして読むため、ここで切り替えると別ペインの
+///   選択を転送してしまう。
+/// - **疑似ルート配下と検索結果ではスプリングしない**。前者は未ログインサービスのログイン確認
+///   （モーダル）へ落ちる経路があり、ドラッグ中にモーダルを出すと操作が詰まる。後者は実体の
+///   無いロケーションで、ドラッグ中に検索を抜ける挙動の驚きが大きい。
+/// - **遷移の前にドラッグソースを凍結する**（[`FileOperationController::freeze_drag_source`]）。
+///   遷移でこのペインの一覧・選択が作り直されるため、凍結しないと選択由来ソースが失われる。
+fn handle_spring_navigate(state: &mut WindowState, window: HWND, pane_index: usize) {
+    let Some(index) = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .and_then(|lv| lv.take_pending_spring())
+    else {
+        return;
+    };
+    // 実体を持たない一覧（検索結果 #482 / 疑似ルートの合成リスティング）ではスプリングしない。
+    if state.ui.pane_manager.panes[pane_index]
+        .get_current_path()
+        .is_search()
+        || synthetic_listing(state, pane_index).is_some()
+    {
+        return;
+    }
+    let Some(item) = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .and_then(|lv| lv.item_at(index))
+    else {
+        return;
+    };
+    // 遷移で一覧・選択が作り直される前に、ドラッグのソースを凍結する。
+    crate::presentation::windows::window_state::FileOperationController::freeze_drag_source(state);
+    match item.file_type {
+        crate::domain::FileType::ParentDir => {
+            NavigationController::navigate_go_up(state, window, pane_index);
+        }
+        crate::domain::FileType::Directory => {
+            navigate_into_directory_item(state, window, pane_index, &item);
+        }
+        // ビュー側が `is_dir` の行しか候補にしないのでここには来ない。
+        _ => {}
+    }
+}
+
 /// 行の活性化（`ILVN_ITEM_ACTIVATED` = List のダブルクリック / Enter）。
 /// ネイティブ ListView の `NM_DBLCLK` / `NM_RETURN` 相当。
 fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usize) {
@@ -265,96 +401,34 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
             NavigationController::navigate_go_up(state, window, active_idx);
         }
         crate::domain::FileType::Directory => {
-            // OneDrive トップノードの合成リスティング（#608）。current が onedrive-root://
-            // のとき、項目は実 URL（ログイン済み）かプレースホルダー（未ログイン）。
-            // 通常の join 経路では URL を解決できないため専用処理に分岐する。
-            let is_onedrive_root = matches!(
-                state.ui.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .navigator
-                    .get_current_path(),
-                VirtualPath::Physical(p)
-                    if p.to_string_lossy()
-                        == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH
-            );
-            if is_onedrive_root {
-                handle_onedrive_root_child_activated(state, window, &item.path.to_string_lossy());
-                return;
+            // 疑似ルートの合成リスティングは項目パスを通常の join で解決できないため、種別ごとの
+            // 専用経路（未ログインサービスのログイン確認を含む）へ分岐する。
+            match synthetic_listing(state, active_idx) {
+                Some(SyntheticListing::OneDriveRoot) => {
+                    handle_onedrive_root_child_activated(
+                        state,
+                        window,
+                        &item.path.to_string_lossy(),
+                    );
+                }
+                Some(SyntheticListing::SharePoint) => {
+                    let target = VirtualPath::from_string(&item.path.to_string_lossy());
+                    NavigationController::navigate_to_path(
+                        state,
+                        window,
+                        active_idx,
+                        target,
+                        Some(String::new()),
+                    );
+                }
+                Some(SyntheticListing::Pinned) => {
+                    open_pinned_listing_item(state, window, &item.path.to_string_lossy());
+                }
+                Some(SyntheticListing::Cloud) => {
+                    handle_cloud_root_child_activated(state, window, &item.path.to_string_lossy());
+                }
+                None => navigate_into_directory_item(state, window, active_idx, &item),
             }
-            // SharePoint トップ／サイトノードの合成リスティング（#609）。current が
-            // sharepoint-root:// / sharepoint-site:// のとき、項目はサイトノード
-            // （sharepoint-site://）かライブラリルート URL（SharePoint）。どちらも
-            // 通常の join 経路では解決できないため from_string で直接ナビゲートする。
-            let is_sharepoint_synthetic = matches!(
-                state.ui.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .navigator
-                    .get_current_path(),
-                VirtualPath::Physical(p)
-                    if {
-                        let s = p.to_string_lossy();
-                        s == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH
-                            || s.starts_with(
-                                crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX,
-                            )
-                    }
-            );
-            if is_sharepoint_synthetic {
-                let target = VirtualPath::from_string(&item.path.to_string_lossy());
-                NavigationController::navigate_to_path(
-                    state,
-                    window,
-                    active_idx,
-                    target,
-                    Some(String::new()),
-                );
-                return;
-            }
-            // ピン留めセクションの合成リスティング（#657）。current が pinned:// のとき、
-            // 項目は各ピンの実体（ローカルは絶対パス、クラウドは正規 URL 文字列）。
-            // 通常の join 経路では解決できないため from_string で直接ナビゲートする。
-            let is_pinned_root = crate::presentation::utils::is_pinned_root(
-                state.ui.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .navigator
-                    .get_current_path(),
-            );
-            if is_pinned_root {
-                open_pinned_listing_item(state, window, &item.path.to_string_lossy());
-                return;
-            }
-            // クラウドセクションの合成リスティング（#656）。current が cloud:// のとき、
-            // 項目は各サービスのルート（疑似ルート/実 URL/ID ベース）。通常の join 経路
-            // では解決できないため from_string で直接ナビゲートし、未ログインサービスは
-            // ツリー選択時と同じログイン確認を出す。
-            let is_cloud_root = crate::presentation::utils::is_cloud_root(
-                state.ui.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .navigator
-                    .get_current_path(),
-            );
-            if is_cloud_root {
-                handle_cloud_root_child_activated(state, window, &item.path.to_string_lossy());
-                return;
-            }
-            // シェルパス（`::{...}`）/絶対パスはそのまま、ID ベースのクラウド（GDrive/Box）は
-            // file_id チェーン、それ以外は表示名で join。導出規則は VirtualPath 側に一本化
-            // （サブツリー一括適用 #485 の走査と同一キーを得るための単一ソース）。
-            let current = state.ui.pane_manager.panes[active_idx]
-                .active_tab()
-                .navigator
-                .get_current_path();
-            let target_path =
-                current.child_for_listing_item(&item.path.to_string_lossy(), &item.name);
-
-            // 描画・履歴登録・ツリー同期は handle_list_dir_complete に集約。
-            NavigationController::navigate_to_path(
-                state,
-                window,
-                active_idx,
-                target_path,
-                Some(String::new()),
-            );
         }
         crate::domain::FileType::Archive => {
             // アーカイブに入る。現在地が物理／アーカイブ内のいずれでも、

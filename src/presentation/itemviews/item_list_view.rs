@@ -245,6 +245,12 @@ pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 /// 改名ジョブ経路（Undo 登録込み）へ流す。無変更・空入力・`Esc` では送らない。
 pub const ILVN_RENAME_COMMIT: u32 = 0x1B0D;
 
+/// ドラッグ中にフォルダ行へ滞留したのでそのフォルダーへ画面遷移したい（spring-loaded folders,
+/// #902）。親は通知元ビューから [`ItemListView::take_pending_spring`] で遷移先の表示インデックス
+/// を引き取り、ダブルクリックと同じフォルダー進入経路へ流す。ツリーは展開で完結する（#590）ので
+/// このコードを送らない。
+pub const ILVN_SPRING_NAVIGATE: u32 = 0x1B0E;
+
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
 // ソースビューがマウスキャプチャ中に、カーソル直下の対象ビューへ送る。同一ウィンドウクラスの
@@ -346,10 +352,11 @@ const SCROLL_END_DELAY_MS: u32 = 120;
 const AUTOSCROLL_TIMER_ID: usize = 2;
 /// 自動スクロールの繰り返し間隔（ミリ秒）。
 const AUTOSCROLL_INTERVAL_MS: u32 = 80;
-/// ドラッグ中、ツリーのフォルダ上ホバーでの自動展開用 `SetTimer` の ID（#590）。
-const AUTOEXPAND_TIMER_ID: usize = 3;
-/// フォルダ上にドラッグ滞留してから自動展開するまでの遅延（ミリ秒）。
-const AUTOEXPAND_DELAY_MS: u32 = 700;
+/// ドラッグ中、フォルダ上ホバーでのスプリングローディング用 `SetTimer` の ID
+/// （#590 ツリー展開 / #902 リスト遷移）。
+const SPRING_TIMER_ID: usize = 3;
+/// フォルダ上にドラッグ滞留してからスプリングローディングが発火するまでの遅延（ミリ秒）。
+const SPRING_DELAY_MS: u32 = 700;
 /// インフォチップ（#896）の表示待ち `SetTimer` の ID。
 const INFOTIP_TIMER_ID: usize = 4;
 /// 行に hover してからインフォチップを出すまでの遅延（ミリ秒）。素通りしただけの行で
@@ -1107,6 +1114,11 @@ impl ItemListView {
         // 旧一覧の項目を指しているため畳む。
         state.hover.hot_index = None;
         cancel_info_tip(self.handle, state);
+        // 一覧が入れ替わった＝スプリング遷移（#902）の遷移先が届いた。ここで初めて再武装する
+        // （遷移が非同期なので、古い一覧の上で連続発火させないためのガード）。スプリング以外の
+        // 経路で来た `set_model` でも戻して構わない——`spring_disarmed` が立つのはスプリング発火
+        // 直後だけで、そこから一覧が入れ替わったなら再武装してよい状況にほかならない。
+        state.dnd.spring_disarmed = false;
         state.selection.reset();
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
@@ -1176,6 +1188,13 @@ impl ItemListView {
     pub fn take_pending_rename(&self) -> Option<(usize, String)> {
         let state = unsafe { state_mut(self.handle) }?;
         inline_edit::take_pending(state)
+    }
+
+    /// スプリング遷移（#902）の遷移先の表示インデックスを取り出す（取り出すとクリア）。
+    /// `ILVN_SPRING_NAVIGATE` 受信時に呼ぶ。
+    pub fn take_pending_spring(&self) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        dnd::take_pending_spring(state)
     }
 
     /// ツリーのインラインリネームが確定した `(ノードハンドル, 新しい名前)` を取り出す
@@ -1673,8 +1692,8 @@ unsafe extern "system" fn dispatch(
                 dnd::on_autoscroll_tick(hwnd);
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == AUTOEXPAND_TIMER_ID => {
-                dnd::on_autoexpand_tick(hwnd);
+            WM_TIMER if wparam.0 == SPRING_TIMER_ID => {
+                dnd::on_spring_tick(hwnd);
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == INFOTIP_TIMER_ID => {
@@ -1772,12 +1791,15 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             m if m == ILVM_DRAG_LEAVE => {
-                // 自動スクロール・自動展開タイマーを止め、ハイライトを消す（対象から離脱・ドロップ確定）。
+                // 自動スクロール・スプリングタイマーを止め、ハイライトを消す（対象から離脱・ドロップ確定）。
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
-                let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), SPRING_TIMER_ID);
                 if let Some(state) = state_mut(hwnd) {
                     state.dnd.autoscroll_dir = 0;
-                    state.dnd.autoexpand_node = None;
+                    state.dnd.spring_target = None;
+                    // ビューから離脱したので再武装を戻す（遷移先の一覧が届かないまま離れた場合に
+                    // このビューへ戻ってきてもスプリングが死んだままにならないようにする, #902）。
+                    state.dnd.spring_disarmed = false;
                     if state.dnd.drop_highlight != DropHighlight::None {
                         state.dnd.drop_highlight = DropHighlight::None;
                         let _ =
@@ -2002,7 +2024,7 @@ unsafe extern "system" fn dispatch(
                 uia::on_destroy(hwnd);
                 let _ = KillTimer(Some(hwnd), SCROLL_END_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
-                let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), SPRING_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), INFOTIP_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), INFOTIP_AUTOPOP_TIMER_ID);
                 // 外部ドロップ（#588）の IDropTarget 登録を解除する（new_with_mode と対称）。

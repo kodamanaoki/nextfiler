@@ -213,6 +213,11 @@ pub trait ListViewOperation {
     fn take_pending_rename(&self) -> Option<(usize, String)> {
         None
     }
+    /// スプリングローディング（#902）が決めた遷移先の表示インデックスを取り出す（取り出すと
+    /// クリアする）。`ILVN_SPRING_NAVIGATE` 受信時に呼ぶ。既定 `None`。
+    fn take_pending_spring(&self) -> Option<usize> {
+        None
+    }
     /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）を適用する。`widths` は列
     /// config キー（"name" 等）→ 96dpi 論理 px。未対応ビューは no-op。既定 no-op。
     fn apply_saved_column_widths(&self, _widths: &std::collections::BTreeMap<String, i32>) {}

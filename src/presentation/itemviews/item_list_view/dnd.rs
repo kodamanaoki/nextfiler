@@ -1,9 +1,11 @@
-//! `ItemListView` の内部 D&D プロトコル（#587）と、ドラッグ中の自動スクロール・自動展開（#590）。
+//! `ItemListView` の内部 D&D プロトコル（#587）と、ドラッグ中の自動スクロール・スプリング
+//! ローディング（#590 / #902）。
 //!
 //! ソース側（マウスキャプチャ保持・カーソル直下の対象ビュー追跡・ドロップ確定）と対象側
 //! （`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE` 受信・ドロップ先ハイライト判定・端ホバー自動スクロール・
-//! フォルダ自動展開）の双方をここへ集約する。ローカルは `CF_HDROP`、非ローカルは遅延レンダリングの
-//! 独自 `IDataObject` で OLE ドラッグへ委ね（#597）、いずれも作れない場合だけ手動内部 D&D へ落ちる。
+//! フォルダ上滞留での自動展開/画面遷移）の双方をここへ集約する。ローカルは `CF_HDROP`、非ローカルは
+//! 遅延レンダリングの独自 `IDataObject` で OLE ドラッグへ委ね（#597）、いずれも作れない場合だけ手動
+//! 内部 D&D へ落ちる。
 //!
 //! ドラッグ進行フラグ・カーソルのプロセスグローバル（`DRAG_IN_PROGRESS` / `DRAG_CURSOR`）と、
 //! 外部 D&D 向けの入口（[`send_external_drag_over`](super::send_external_drag_over) 等）は親モジュール
@@ -11,9 +13,19 @@
 
 use super::*;
 
+/// ドラッグ滞留で発火するスプリングローディングの対象（#590 / #902）。`ILVM_DRAG_OVER` で
+/// カーソル直下から求め、変わるたび `SPRING_TIMER_ID` を張り直す。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SpringTarget {
+    /// ツリーの折り畳みフォルダ行を展開する（#590）。値は表示インデックス。
+    TreeExpand(usize),
+    /// List/Grid のフォルダ行（`..` を含む）へ画面遷移する（#902）。値は表示インデックス。
+    ListNavigate(usize),
+}
+
 /// 内部/外部 D&D（#587/#588/#590）の進行状態。ドラッグ元（マウスキャプチャ・対象ビュー追跡・
-/// ドロップ確定・右ドラッグ保留）とドロップ先（ハイライト・端ホバー自動スクロール・フォルダ自動
-/// 展開）の両役割で使うフィールドを 1 箇所へ集約する。`ViewState` から括り出すことで、#838
+/// ドロップ確定・右ドラッグ保留）とドロップ先（ハイライト・端ホバー自動スクロール・スプリング
+/// ローディング）の両役割で使うフィールドを 1 箇所へ集約する。`ViewState` から括り出すことで、#838
 /// （ラバーバンド矩形選択）がドラッグ状態と衝突せずここへ状態を追加できる。
 #[derive(Default)]
 pub(super) struct DndState {
@@ -33,9 +45,17 @@ pub(super) struct DndState {
     /// 自動スクロール発火時にハイライトを再計算するための、最後のドラッグオーバー位置
     /// （クライアント座標）。スクロールで内容が動いてもカーソル直下の行を追従させる。
     pub drag_over_pt: POINT,
-    /// 自動展開タイマーが対象としている折り畳みフォルダの表示インデックス（#590, ツリーのみ）。
-    /// `ILVM_DRAG_OVER` で対象が変わるたびタイマーを張り直す。`AUTOEXPAND_TIMER_ID` 発火で展開。
-    pub autoexpand_node: Option<usize>,
+    /// スプリングローディングタイマーが狙っている対象（#590 ツリー展開 / #902 リスト遷移）。
+    /// `ILVM_DRAG_OVER` で対象が変わるたびタイマーを張り直す。`SPRING_TIMER_ID` 発火で実行。
+    pub spring_target: Option<SpringTarget>,
+    /// リストのスプリング遷移（#902）を発火したあと、再武装を止めているか。遷移は非同期（列挙
+    /// ジョブ）なので、これが無いと**遷移前の古い一覧**の上で連続発火し、意図しない階層まで
+    /// 潜ってしまう。[`ItemListView::set_model`](super::ItemListView::set_model)（＝遷移先の一覧が
+    /// 届いた）と `ILVM_DRAG_LEAVE` で解除する。
+    pub spring_disarmed: bool,
+    /// スプリング遷移（#902）の遷移先の表示インデックス。`SPRING_TIMER_ID` 発火で立て、親が
+    /// `ILVN_SPRING_NAVIGATE` 受信時に `take_pending_spring` で引き取る。
+    pub pending_spring: Option<usize>,
     /// 直近のドラッグオーバー位置がドロップ可能だったか（#590）。自動スクロールはドロップ可否に
     /// 依らず動くが、ハイライトは可能なときだけ出すため、スクロール中のハイライト再計算で参照する。
     pub drag_over_droppable: bool,
@@ -74,6 +94,13 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
     }
 }
 
+/// スプリング遷移（#902）が残した凍結ドラッグソースを捨てる。ドラッグ開始点から呼ぶ。
+fn clear_frozen_drag_source(view: HWND) {
+    with_window_state(view, |_parent, state| {
+        FileOperationController::clear_drag_source(state);
+    });
+}
+
 /// Nextfiler → 外部ドラッグ（#589 / #597）を試みる。ローカルソースは `CF_HDROP` でシェル製
 /// `IDataObject`、非ローカル（クラウド/アーカイブ）は遅延レンダリングの独自 `IDataObject` で
 /// `DoDragDrop`（モーダル）を起動し、外部・内部いずれへのドロップも OS／登録済み `IDropTarget` に
@@ -81,6 +108,9 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
 /// OLE ドラッグを行ったなら `true`、何もできなければ `false`（呼び出し側は手動内部 D&D へ
 /// フォールバック）。
 pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
+    // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨てる。
+    clear_frozen_drag_source(hwnd);
+
     // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
     if let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_source_local_paths(state)
@@ -167,6 +197,9 @@ fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
 /// （A 案: 既存の「チェック集合＝操作対象」語彙に沿いつつ未チェック行の単独ドラッグを成立させる）。
 /// マウスをキャプチャしドラッグ状態へ入る。
 pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
+    // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨てる
+    // （`try_begin_external_drag` が false を返してここへ落ちた場合は二重に呼ばれるが冪等）。
+    clear_frozen_drag_source(hwnd);
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
@@ -411,12 +444,12 @@ pub(super) fn tree_node_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
 }
 
 // ============================================================
-// ドラッグ中の自動スクロール・自動展開（#590）
+// ドラッグ中の自動スクロール・スプリングローディング（#590 / #902）
 // ============================================================
 
 /// 対象ビューが `ILVM_DRAG_OVER` を受けたときの処理。ビュー端ホバーでの自動スクロールはドロップ
 /// 可否に依らず駆動し（`droppable=false` の余白でも端で止まらずスクロールできるようにする, #590）、
-/// ハイライトとツリーのフォルダ自動展開は `droppable` のときだけ行う。タイマー API は `ViewState`
+/// ハイライトとスプリングローディングは `droppable` のときだけ行う。タイマー API は `ViewState`
 /// の借用を手放してから呼ぶ。
 pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
     let (start_scroll, stop_scroll, expand_changed, has_candidate) = {
@@ -445,14 +478,10 @@ pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
         let start_scroll = dir != 0 && dir != prev_dir;
         let stop_scroll = dir == 0 && prev_dir != 0;
 
-        // ツリーのフォルダ自動展開候補（ドロップ可能なときだけ）。候補が変わったらタイマーをリセット。
-        let candidate = if droppable {
-            autoexpand_candidate(state, x, y)
-        } else {
-            None
-        };
-        let changed = candidate != state.dnd.autoexpand_node;
-        state.dnd.autoexpand_node = candidate;
+        // スプリング候補（ドロップ可能なときだけ）。候補が変わったらタイマーをリセット。
+        let candidate = spring_candidate_if_armed(state, x, y, droppable);
+        let changed = candidate != state.dnd.spring_target;
+        state.dnd.spring_target = candidate;
         (start_scroll, stop_scroll, changed, candidate.is_some())
     };
 
@@ -469,10 +498,10 @@ pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
         }
         if has_candidate {
             if expand_changed {
-                SetTimer(Some(hwnd), AUTOEXPAND_TIMER_ID, AUTOEXPAND_DELAY_MS, None);
+                SetTimer(Some(hwnd), SPRING_TIMER_ID, SPRING_DELAY_MS, None);
             }
         } else {
-            let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), SPRING_TIMER_ID);
         }
     }
 }
@@ -495,18 +524,47 @@ fn edge_scroll_dir(state: &ViewState, y: i32) -> i32 {
     }
 }
 
-/// ツリーのクライアント座標 `(x, y)` が「折り畳み中で展開可能なフォルダ」行なら、その表示
-/// インデックスを返す（自動展開の対象）。List や展開済み／葉ノードは `None`。
-fn autoexpand_candidate(state: &ViewState, x: i32, y: i32) -> Option<usize> {
-    if state.mode != ViewMode::Tree {
-        return None;
-    }
+/// クライアント座標 `(x, y)` のスプリングローディング候補（#590 / #902）。ヒットテストとロール
+/// 取得だけを担い、判定そのものは純関数 [`spring_target_for`] に委ねる。`ILVM_DRAG_OVER` と自動
+/// スクロールティックの双方がこの 1 経路を通る。
+fn spring_candidate_if_armed(
+    state: &ViewState,
+    x: i32,
+    y: i32,
+    droppable: bool,
+) -> Option<SpringTarget> {
+    let armed = droppable && !state.dnd.spring_disarmed;
     let index = state.layouter.hit_test(x, y)?;
     let roles = state.model.as_deref()?.data(index)?;
-    if roles.expandable && !roles.expanded {
-        Some(index)
-    } else {
-        None
+    spring_target_for(state.mode, armed, index, &roles)
+}
+
+/// 行ロールとビューモードからスプリングローディング対象を決める（#590 / #902）。
+///
+/// Tree は「折り畳み中で展開可能」なノード行だけを展開対象にする（展開済み・葉は `None`）。
+/// List/Grid はフォルダ行を遷移対象にし、**`..` も含める**——含めないとスプリングで潜る一方に
+/// なり、ドラッグを中止せずに戻る手段が無くなる（ツリーは親ノードが見えているのでこの穴が無い）。
+/// アーカイブ行は `is_dir` が false なので対象外（読み取り専用で宛先として意味を持たない）。
+///
+/// `armed` はドロップ可能（`droppable`）かつ再武装済み（[`DndState::spring_disarmed`] が false）か。
+/// ドロップできない位置で展開・遷移が起きないこと、スプリング遷移の直後に古い一覧の上で連続発火
+/// しないことを、この 1 つの引数で表す。
+fn spring_target_for(
+    mode: ViewMode,
+    armed: bool,
+    index: usize,
+    roles: &crate::application::item_model::ItemRoles,
+) -> Option<SpringTarget> {
+    if !armed {
+        return None;
+    }
+    match mode {
+        ViewMode::Tree => {
+            (roles.expandable && !roles.expanded).then_some(SpringTarget::TreeExpand(index))
+        }
+        ViewMode::List | ViewMode::Grid => {
+            roles.is_dir.then_some(SpringTarget::ListNavigate(index))
+        }
     }
 }
 
@@ -531,23 +589,21 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
         // カーソル直下の行が毎ティック変わるため、対象が変わったら自動展開タイマーを張り直して、
         // カーソルから外れた古い行を展開してしまうのを防ぐ。
         let pt = state.dnd.drag_over_pt;
-        let candidate = if state.dnd.drag_over_droppable {
+        if state.dnd.drag_over_droppable {
             state.dnd.drop_highlight = compute_drop_highlight(state, pt.x, pt.y);
-            autoexpand_candidate(state, pt.x, pt.y)
-        } else {
-            None
-        };
-        let changed = candidate != state.dnd.autoexpand_node;
-        state.dnd.autoexpand_node = candidate;
+        }
+        let candidate = spring_candidate_if_armed(state, pt.x, pt.y, state.dnd.drag_over_droppable);
+        let changed = candidate != state.dnd.spring_target;
+        state.dnd.spring_target = candidate;
         (changed, candidate.is_some())
     };
     unsafe {
         if has_candidate {
             if expand_changed {
-                SetTimer(Some(hwnd), AUTOEXPAND_TIMER_ID, AUTOEXPAND_DELAY_MS, None);
+                SetTimer(Some(hwnd), SPRING_TIMER_ID, SPRING_DELAY_MS, None);
             }
         } else {
-            let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), SPRING_TIMER_ID);
         }
     }
     // 自動スクロールも通常スクロールと同じ scroll activity として扱い、ロール解決の pause/resume
@@ -556,32 +612,66 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
     on_scroll_activity(hwnd);
 }
 
-/// 自動展開タイマー発火（一度きり）。対象がまだ折り畳みフォルダなら展開し、子の遅延ロード要求と
-/// ツリー監視の再追従を親へ通知する。
-pub(super) fn on_autoexpand_tick(hwnd: HWND) {
-    let _ = unsafe { KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID) };
-    let expanded = {
+/// スプリングローディングのタイマー発火（一度きり）。
+///
+/// ツリー（#590）は対象がまだ折り畳みフォルダなら展開し、子の遅延ロード要求とツリー監視の再追従を
+/// 親へ通知する。List/Grid（#902）は対象がまだフォルダ行なら遷移先を保留に立て、親へ
+/// `ILVN_SPRING_NAVIGATE` を送る（遷移そのものは親が駆動する）。いずれも借用を手放してから通知する。
+pub(super) fn on_spring_tick(hwnd: HWND) {
+    let _ = unsafe { KillTimer(Some(hwnd), SPRING_TIMER_ID) };
+    let fired = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        let Some(index) = state.dnd.autoexpand_node.take() else {
+        let Some(target) = state.dnd.spring_target.take() else {
             return;
         };
-        let still = state
-            .model
-            .as_deref()
-            .and_then(|m| m.data(index))
-            .is_some_and(|r| r.expandable && !r.expanded);
-        if !still {
-            return;
+        match target {
+            SpringTarget::TreeExpand(index) => {
+                let still = state
+                    .model
+                    .as_deref()
+                    .and_then(|m| m.data(index))
+                    .is_some_and(|r| r.expandable && !r.expanded);
+                if !still {
+                    return;
+                }
+                input::on_tree_toggle(hwnd, state, index, false);
+                SpringTarget::TreeExpand(index)
+            }
+            SpringTarget::ListNavigate(index) => {
+                // タイマーを張ってから一覧が入れ替わっている可能性があるので、対象がまだフォルダ行か
+                // 確かめてから親へ渡す。
+                let still = state
+                    .model
+                    .as_deref()
+                    .and_then(|m| m.data(index))
+                    .is_some_and(|r| r.is_dir);
+                if !still {
+                    return;
+                }
+                state.dnd.pending_spring = Some(index);
+                // 遷移先の一覧が届く（`set_model`）まで再武装しない。古い一覧の上で連続発火するのを
+                // 防ぐ唯一のガード。
+                state.dnd.spring_disarmed = true;
+                SpringTarget::ListNavigate(index)
+            }
         }
-        input::on_tree_toggle(hwnd, state, index, false);
-        true
     };
-    if expanded {
-        notify_expand_if_pending(hwnd);
-        notify_tree_expansion_changed_if_pending(hwnd);
+    match fired {
+        SpringTarget::TreeExpand(_) => {
+            notify_expand_if_pending(hwnd);
+            notify_tree_expansion_changed_if_pending(hwnd);
+        }
+        SpringTarget::ListNavigate(_) => {
+            notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_SPRING_NAVIGATE);
+        }
     }
+}
+
+/// スプリング遷移（#902）の遷移先の表示インデックスを取り出す（取り出すとクリア）。
+pub(super) fn take_pending_spring(state: &mut ViewState) -> Option<usize> {
+    state.dnd.pending_spring.take()
 }
 
 /// ドロップ効果に対応するドラッグカーソルを適用し、ビューへ保持する。`effect` が `None` は
@@ -819,5 +909,175 @@ unsafe fn build_badge_cursor(with_plus: bool) -> Option<HCURSOR> {
         ReleaseDC(None, screen);
         cleanup(&ii);
         cursor.map(|c| HCURSOR(c.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::item_model::ItemRoles;
+
+    /// 一覧のファイル行（`is_dir=false`）。
+    fn file_row() -> ItemRoles {
+        ItemRoles {
+            name: "a.txt".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// 一覧のフォルダ行。
+    fn dir_row() -> ItemRoles {
+        ItemRoles {
+            name: "sub".to_string(),
+            is_dir: true,
+            ..Default::default()
+        }
+    }
+
+    /// 一覧の `..`（親ディレクトリ）行。`FileType::ParentDir` も `is_dir` は真。
+    fn parent_row() -> ItemRoles {
+        ItemRoles {
+            name: "..".to_string(),
+            is_dir: true,
+            ..Default::default()
+        }
+    }
+
+    /// ツリーの折り畳み中ノード（展開可能）。
+    fn collapsed_node() -> ItemRoles {
+        ItemRoles {
+            name: "node".to_string(),
+            is_dir: true,
+            expandable: true,
+            expanded: false,
+            ..Default::default()
+        }
+    }
+
+    /// ツリーの展開済みノード。
+    fn expanded_node() -> ItemRoles {
+        ItemRoles {
+            expanded: true,
+            ..collapsed_node()
+        }
+    }
+
+    /// ツリーの葉ノード（展開できない）。
+    fn leaf_node() -> ItemRoles {
+        ItemRoles {
+            expandable: false,
+            ..collapsed_node()
+        }
+    }
+
+    /// モード × 行種別の全組み合わせ。ツリーは折り畳みノードだけを展開し、List/Grid は
+    /// フォルダ行（`..` 含む）だけを遷移対象にする。
+    #[test]
+    fn spring_target_for_covers_mode_and_row_kind() {
+        let cases: &[(ViewMode, ItemRoles, Option<SpringTarget>, &str)] = &[
+            // ツリー: 折り畳みノードのみ展開する。
+            (
+                ViewMode::Tree,
+                collapsed_node(),
+                Some(SpringTarget::TreeExpand(3)),
+                "ツリーの折り畳みノード",
+            ),
+            (
+                ViewMode::Tree,
+                expanded_node(),
+                None,
+                "ツリーの展開済みノード",
+            ),
+            (ViewMode::Tree, leaf_node(), None, "ツリーの葉ノード"),
+            // List: フォルダ行と `..` が遷移対象、ファイル行は対象外。
+            (
+                ViewMode::List,
+                dir_row(),
+                Some(SpringTarget::ListNavigate(3)),
+                "List のフォルダ行",
+            ),
+            (
+                ViewMode::List,
+                parent_row(),
+                Some(SpringTarget::ListNavigate(3)),
+                "List の `..`（戻る手段なので対象に含める）",
+            ),
+            (ViewMode::List, file_row(), None, "List のファイル行"),
+            // Grid も List と同じ規則（同じコンテンツを別幾何で見せているだけ）。
+            (
+                ViewMode::Grid,
+                dir_row(),
+                Some(SpringTarget::ListNavigate(3)),
+                "Grid のフォルダ行",
+            ),
+            (ViewMode::Grid, file_row(), None, "Grid のファイル行"),
+        ];
+        for (mode, roles, expected, label) in cases {
+            assert_eq!(
+                spring_target_for(*mode, true, 3, roles),
+                *expected,
+                "{label}"
+            );
+        }
+    }
+
+    /// ツリーの折り畳みノードは `is_dir` でもあるが、モードで対象が排他に決まる
+    /// （ツリーが遷移を、List が展開を起こすことはない）。
+    #[test]
+    fn spring_target_for_never_crosses_modes() {
+        let node = collapsed_node();
+        assert_eq!(
+            spring_target_for(ViewMode::Tree, true, 0, &node),
+            Some(SpringTarget::TreeExpand(0))
+        );
+        // 同じロールでも List なら遷移側になる。
+        assert_eq!(
+            spring_target_for(ViewMode::List, true, 0, &node),
+            Some(SpringTarget::ListNavigate(0))
+        );
+        // 逆に、展開済み（＝ツリーでは対象外）でもフォルダ行なら List では遷移対象。
+        assert_eq!(
+            spring_target_for(ViewMode::Tree, true, 0, &expanded_node()),
+            None
+        );
+        assert_eq!(
+            spring_target_for(ViewMode::List, true, 0, &expanded_node()),
+            Some(SpringTarget::ListNavigate(0))
+        );
+    }
+
+    /// `armed=false`（ドロップ不可の位置、またはスプリング遷移直後で再武装前）ではどの行でも
+    /// 発火しない。これが無いと、遷移が非同期なぶん**遷移前の古い一覧**の上で連続発火する。
+    #[test]
+    fn spring_target_for_is_silent_while_disarmed() {
+        for roles in [
+            collapsed_node(),
+            dir_row(),
+            parent_row(),
+            file_row(),
+            leaf_node(),
+        ] {
+            for mode in [ViewMode::Tree, ViewMode::List, ViewMode::Grid] {
+                assert_eq!(
+                    spring_target_for(mode, false, 1, &roles),
+                    None,
+                    "{mode:?} / {}",
+                    roles.name
+                );
+            }
+        }
+    }
+
+    /// 対象は表示インデックスをそのまま持ち回る（タイマー発火時の再確認に使う）。
+    #[test]
+    fn spring_target_for_carries_display_index() {
+        assert_eq!(
+            spring_target_for(ViewMode::List, true, 42, &dir_row()),
+            Some(SpringTarget::ListNavigate(42))
+        );
+        assert_eq!(
+            spring_target_for(ViewMode::Tree, true, 7, &collapsed_node()),
+            Some(SpringTarget::TreeExpand(7))
+        );
     }
 }

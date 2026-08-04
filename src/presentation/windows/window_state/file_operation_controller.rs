@@ -695,6 +695,7 @@ mod tests {
             clipboard: Default::default(),
             in_flight_shortcut: None,
             in_flight_duplicate_name: None,
+            frozen_drag_source: None,
         };
 
         (WindowState { ui, services }, dialog_service, file_system)
@@ -1614,5 +1615,126 @@ mod tests {
                 "処理中件数: {why}"
             );
         }
+    }
+
+    // ================================================================
+    // スプリング遷移（#902）のドラッグソース凍結
+    // ================================================================
+
+    /// ペイン 0 を「カレント `current` / 選択 1 件 `(name, path)`」の状態にする。
+    /// スプリング遷移の前後を作り分けるために使う。
+    fn set_pane0(state: &mut WindowState, current: &str, name: &str, path: &str) {
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(current)));
+        pane.active_tab_mut().list_view = Some(single_selected_lv(name, path));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    }
+
+    /// 凍結はスプリング遷移**前**の選択を捉え、遷移で一覧が作り直されても影響を受けない。
+    /// 凍結が無いと、ドロップ時には遷移後の一覧の選択がソースになってしまう。
+    #[test]
+    fn frozen_drag_source_survives_the_listing_replacement() {
+        let (mut state, _dialog, _fs) = setup_test_state();
+        set_pane0(&mut state, r"C:\src", "a.txt", r"C:\src\a.txt");
+
+        FileOperationController::freeze_drag_source(&mut state);
+
+        // スプリング遷移で一覧・選択が作り直された状況を作る。
+        set_pane0(&mut state, r"C:\dst", "b.txt", r"C:\dst\b.txt");
+
+        let frozen = state
+            .ui
+            .frozen_drag_source
+            .as_ref()
+            .expect("凍結されている");
+        assert_eq!(
+            frozen.items,
+            vec![(PathBuf::from(r"C:\src\a.txt"), "a.txt".to_string())],
+            "遷移前の選択を保持する"
+        );
+        assert!(!frozen.contains_root, "通常のファイルはルートでない");
+        // 生の選択は遷移後のものに変わっている（＝凍結が効いていなければ別物を掴む）。
+        assert_eq!(
+            FileOperationController::get_selected_items(&state),
+            vec![(PathBuf::from(r"C:\dst\b.txt"), "b.txt".to_string())],
+        );
+    }
+
+    /// 凍結は 1 ドラッグにつき 1 回。連続スプリングで遷移**後**の選択に上書きされない。
+    #[test]
+    fn freeze_drag_source_is_idempotent_within_one_drag() {
+        let (mut state, _dialog, _fs) = setup_test_state();
+        set_pane0(&mut state, r"C:\src", "a.txt", r"C:\src\a.txt");
+        FileOperationController::freeze_drag_source(&mut state);
+
+        // 2 段目のスプリング。遷移後の選択で上書きしてはいけない。
+        set_pane0(&mut state, r"C:\dst", "b.txt", r"C:\dst\b.txt");
+        FileOperationController::freeze_drag_source(&mut state);
+
+        assert_eq!(
+            state.ui.frozen_drag_source.as_ref().unwrap().items,
+            vec![(PathBuf::from(r"C:\src\a.txt"), "a.txt".to_string())],
+            "最初の凍結が残る"
+        );
+    }
+
+    /// ドラッグ開始時のクリアが凍結をドラッグ境界で断ち切る（唯一の解放規約）。
+    #[test]
+    fn clear_drag_source_drops_the_freeze() {
+        let (mut state, _dialog, _fs) = setup_test_state();
+        set_pane0(&mut state, r"C:\src", "a.txt", r"C:\src\a.txt");
+        FileOperationController::freeze_drag_source(&mut state);
+        assert!(state.ui.frozen_drag_source.is_some());
+
+        FileOperationController::clear_drag_source(&mut state);
+        assert!(
+            state.ui.frozen_drag_source.is_none(),
+            "次のドラッグへ持ち越さない"
+        );
+    }
+
+    /// 選択が空なら凍結しない。空の凍結を作ると、以後のドロップが「ソース無し」で黙って
+    /// 何もしなくなる（生の選択を読めば拾えたはずのものを取りこぼす）。
+    #[test]
+    fn freeze_drag_source_ignores_empty_selection() {
+        let (mut state, _dialog, _fs) = setup_test_state();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view =
+            Some(Box::new(crate::tests::mocks::ui_mock::MockListView::new()));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        FileOperationController::freeze_drag_source(&mut state);
+        assert!(state.ui.frozen_drag_source.is_none());
+    }
+
+    /// 可否判定（カーソル表示）も凍結を読む。読まないと「カーソルは不可を出しているのに投入は
+    /// 通る」／その逆、という食い違いが起きる。
+    ///
+    /// 遷移後の一覧の選択は宛先と親が一致するので `Redundant`＝不可。凍結された遷移前の選択は
+    /// 宛先と親が違うので投入可。この差でどちらを読んだかが一意に分かる。
+    #[test]
+    fn drop_effect_at_uses_the_frozen_source() {
+        let (mut state, _dialog, _fs) = setup_test_state();
+        set_pane0(&mut state, r"C:\src", "a.txt", r"C:\src\a.txt");
+        FileOperationController::freeze_drag_source(&mut state);
+        set_pane0(&mut state, r"C:\dst", "b.txt", r"C:\dst\b.txt");
+
+        // MockListView の handle は全て NULL なので、宛先はペイン 0（＝カレント C:\dst）に解決する。
+        let target = HWND(std::ptr::null_mut());
+        assert_eq!(
+            FileOperationController::drop_effect_at(&mut state, target, 0, 0, false, false),
+            Some(crate::presentation::components::specs::DropEffectKind::Move),
+            "凍結された遷移前の選択が宛先へ移動できる"
+        );
+
+        // 凍結を捨てると生の選択を読み、宛先と同じ親なので Redundant＝不可になる。
+        FileOperationController::clear_drag_source(&mut state);
+        assert_eq!(
+            FileOperationController::drop_effect_at(&mut state, target, 0, 0, false, false),
+            None,
+            "凍結が無ければ遷移後の選択を読む（＝本 Issue で塞いだ穴）"
+        );
     }
 }

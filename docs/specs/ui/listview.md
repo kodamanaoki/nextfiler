@@ -25,7 +25,7 @@
 | `item_list_view/selection_ops.rs` | 選択・フォーカス・チェックの公開 API と選択サマリ（#680） |
 | `item_list_view/view_ops.rs` | 列定義・可視カラム（#836）・列幅永続化（#834）・ソート（#540）・即時フィルタ（#642）・行データ問い合わせ |
 | `item_list_view/node_ops.rs` | ツリーノードの公開 API と、非同期解決アイコン／サムネイル／セルテキストの反映・リスト差分適用 |
-| `item_list_view/dnd.rs` | 内部 D&D（#587）と、ドラッグ中の自動スクロール・自動展開（#590） |
+| `item_list_view/dnd.rs` | 内部 D&D（#587）と、ドラッグ中の自動スクロール・スプリングローディング（#590 ツリー展開 / #902 リスト遷移） |
 | `item_list_view/inline_edit.rs` | インラインリネーム（#899 リスト/グリッド・#1050 ツリー）。名前セルへ `EDIT` を重ねる |
 | `item_list_view/placeholder.rs` | 0 件時のビュー内プレースホルダー（#897）。`ViewPlaceholder` と判定の純関数 `resolve` |
 | `item_list_view/ports.rs` | `ListViewOperation` / `TreeViewOperation` の本番実装（inherent API への委譲アダプタ） |
@@ -212,8 +212,9 @@
 | `ILVN_COMMAND_TARGET_CHANGED` | コマンドの操作対象が変わった（#677）。可否・ステータス・プレビューを追随 | list |
 | `ILVN_COLUMN_RESIZED` | 列幅の変更確定。`take_pending_column_widths` で引き取る（#834） | list |
 | `ILVN_RENAME_COMMIT` | インラインリネームの確定。`take_pending_rename(_node)` で引き取る（#899 / #1050） | list / tree |
+| `ILVN_SPRING_NAVIGATE` | ドラッグ滞留によるフォルダー進入。`take_pending_spring` で引き取る（#902） | list |
 
-受け側は `listview_notify_handler.rs`（11 コード）と `treeview_notify_handler.rs`（8 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方が分岐を持つコードは送信元 ID で振り分けられます。
+受け側は `listview_notify_handler.rs`（12 コード）と `treeview_notify_handler.rs`（8 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方が分岐を持つコードは送信元 ID で振り分けられます。
 
 **送出は表示モードで分かれていません。** ビューは 3 モード共通の `wnd_proc` を持ち、送出側にモードガードがあるのは一部だけです。結果として、ツリーモードのビューが送るが `treeview_notify_handler.rs` に分岐が無く素通りするコードが 3 つあります。
 
@@ -267,9 +268,20 @@
 | Nextfiler → 外部（クラウド／アーカイブ） | `virtual_data_object.rs`（#597） | 遅延レンダリング。ドロップ先が要求した瞬間に `open_read` で供給 |
 | 外部 → Nextfiler | `external_drop_target.rs`（#588） | `RegisterDragDrop` で各ビューへ登録。内部 D&D と同じ `evaluate_drop` → `submit_transfer` に合流 |
 
-`DropEffectKind::Default`（修飾なし）は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定します。`Ctrl+Shift`（`Link`）はローカル宛先限定です。ドラッグ中はビュー端ホバーでの自動スクロール（80ms 間隔）と、ツリーのフォルダ上滞留 700ms での自動展開が働きます（#590）。
+`DropEffectKind::Default`（修飾なし）は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定します。`Ctrl+Shift`（`Link`）はローカル宛先限定です。ドラッグ中はビュー端ホバーでの自動スクロール（80ms 間隔）が働きます（#590）。
 
 ドロップ先の判定は `folder_index_at(x, y)`（リスト）／`node_at(x, y)`（ツリー）で、ファイル行と余白はどちらも「現在ディレクトリへのドロップ」＝ `None` です。
+
+#### スプリングローディング（#590 / #902）
+
+ドラッグしたままフォルダー上に 700ms 留まると、ドロップせずにその中へ入れます。対象はモードで排他に決まり、ツリー（#590）は**折り畳み中のノードを展開**、List / Grid（#902）は**そのフォルダーへ画面遷移**します。判定は `dnd.rs` の純関数 `spring_target_for(mode, armed, index, roles)` に一本化されていて、ヒットテストの結果を渡すだけの薄いラッパがビュー側にあります。
+
+- 候補が変わるたびタイマーを張り直し、フォルダーから外れたら `KillTimer` します。自動スクロール中もカーソル直下へ候補を追従させます。
+- リストは `..` も遷移対象です。含めないとスプリングで潜る一方になり、ドラッグを中止せずに戻る手段がなくなります（ツリーは親ノードが見えているのでこの穴がありません）。
+- 展開したノードの自動クローズは行いません。
+- **遷移の発火後は、遷移先の一覧が届く（`set_model`）まで再武装しません。** 遷移は列挙ジョブなので非同期で、このガードが無いと遷移前の古い一覧の上で連続発火します。ビューから離脱（`ILVM_DRAG_LEAVE`）したときも再武装を戻します。
+- 疑似ルートの合成リスティング（`cloud://` / `pinned://` / `onedrive-root://` / `sharepoint-*`）と検索結果では遷移しません。前者は未ログインサービスのログイン確認（モーダル）へ落ちる経路があり、ドラッグ中にモーダルを出すと操作が詰まります。判定は活性化（ダブルクリック / Enter）と共有の `synthetic_listing()` です。
+- 遷移では**アクティブペインを切り替えません**。選択由来ソースのドラッグ（#597 の仮想ドラッグ・手動内部 D&D）はドロップ時にアクティブペインの選択をソースとして読むためです。同じ理由で、遷移の直前に `FileOperationController::freeze_drag_source` がソース一式（対象・ソース FS・ルート含有・Undo 戻し先）を凍結し、`drop_effect_at` / `handle_internal_drop` はそちらを優先して読みます。凍結はドラッグ開始時に必ず捨てるのでドラッグ境界を跨ぎません。`CF_HDROP` 由来のドラッグ（ローカル・外部）はドラッグ開始時点でソースが確定しているため凍結を読みません。
 
 ### シェルコンテキストメニュー（#797）
 
@@ -408,7 +420,7 @@
 ## 12. リソース管理
 
 - ビューの `HWND` は親ウィンドウ（`MainWindow`）の破棄に伴い自動破棄されます。`DestroyWindow` の明示的呼び出しは不要です。
-- `ViewState` は `GWLP_USERDATA` に `Box` で格納され、`WM_DESTROY` で解放されます。同時に 5 本のタイマー（スクロール停止・自動スクロール・自動展開・インフォチップの表示待ちと自動消去）を `KillTimer` し、`RevokeDragDrop` で `IDropTarget` を、`DeleteObject` で描画フォント（`HFONT`）とカスタムイメージリストを解放します。
+- `ViewState` は `GWLP_USERDATA` に `Box` で格納され、`WM_DESTROY` で解放されます。同時に 5 本のタイマー（スクロール停止・自動スクロール・スプリングローディング・インフォチップの表示待ちと自動消去）を `KillTimer` し、`RevokeDragDrop` で `IDropTarget` を、`DeleteObject` で描画フォント（`HFONT`）とカスタムイメージリストを解放します。
 - 編集中に破棄された場合の `EDIT` 背景ブラシ（#899）も明示解放が要ります。子ウィンドウ自体は親の破棄で消えますが、GDI ブラシはそれでは解放されません。
 - システムイメージリストは**共有ハンドルなので破棄しません**。カスタムアイコン用のリストだけがビューの所有物です（システムリストの複製にすると、複製後にシェルへ登録されたアイコン index が範囲外になり空白描画になるため独立させています）。
 - サムネイルの `HBITMAP` は `ThumbnailCache` が所有し、容量超過・`set_model`・ビュー破棄で `Box<dyn ThumbBitmap>` の drop を通じて `DeleteObject` されます。
