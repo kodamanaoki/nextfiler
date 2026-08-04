@@ -45,6 +45,16 @@ impl PaneLifecycleController {
                     pane.active_tab_mut().list_view = Some(boxed_lv);
                 }
 
+                // ホームビュー（#681）。2 ペイン目にも 1 枚要る（右ペインでも `home://` を
+                // 開けるため）。生成時は非表示で、`HomeController` が可視を切り替える。
+                if let Ok(hv) = crate::presentation::components::home_view::HomeView::new(
+                    window,
+                    crate::presentation::constants::id::HOME_VIEW_2,
+                    &state.ui.theme_state.theme,
+                ) {
+                    pane.home_view = Some(hv);
+                }
+
                 // Initialize TabControl for Pane 2
                 if let Ok(mut boxed_tc) = state
                     .services

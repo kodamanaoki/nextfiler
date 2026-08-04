@@ -24,6 +24,7 @@
 //! カードが活性化されたら [`HVN_ITEM_ACTIVATED`] を `WM_NOTIFY` で送る。親は
 //! [`HomeView::activated_target`] で行き先を引き取り、通常のナビゲーション経路へ流す。
 
+use crate::application::home_model::HomeCardKind;
 use crate::presentation::theme::{HomeColors, TextStyle, Theme};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -61,6 +62,21 @@ pub const HVN_ITEM_ACTIVATED: u32 = 0x1C00;
 /// このビューがキーボードフォーカスを得た。親はアクティブペインを切り替える
 /// （`ILVN_GOT_FOCUS` と同じ役割）。
 pub const HVN_GOT_FOCUS: u32 = 0x1C01;
+
+/// 活性化されたカード 1 枚（[`HomeView::take_activated`] の戻り）。
+///
+/// `is_file` を運ぶのは、開き方が**フォルダーとファイルで別の入口**だから（前者はペイン内の
+/// ナビゲーション、後者はシェル／クラウドの実行経路）。呼び出し側にパスから種別を推測させると、
+/// クラウドのピン（`gdrive://<id>`）のように拡張子を持たないパスで必ず外す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivatedCard {
+    /// 行き先（ローカルは実体の絶対パス、クラウドは正規 URL 文字列）。
+    pub target: PathBuf,
+    /// 表示名。ファイルの実行経路が拡張子判定へ使う。
+    pub name: String,
+    /// 最近のファイル（＝ファイル）か。
+    pub is_file: bool,
+}
 
 /// ホーム画面の子ウィンドウ。
 pub struct HomeView {
@@ -233,15 +249,20 @@ impl HomeView {
         self.invalidate();
     }
 
-    /// 直近に活性化されたカードの行き先を取り出す（1 回だけ取れる）。
+    /// 直近に活性化されたカードを取り出す（1 回だけ取れる）。
     /// `HVN_ITEM_ACTIVATED` を受けた親が呼ぶ。
-    pub fn take_activated_target(&self) -> Option<PathBuf> {
+    pub fn take_activated(&self) -> Option<ActivatedCard> {
         let card_index = self.state.pending_activation.take()?;
         let content = self.state.content.borrow();
         let mut seen = 0usize;
         for section in &content.model.sections {
             if card_index < seen + section.cards.len() {
-                return Some(section.cards[card_index - seen].target.clone());
+                let card = &section.cards[card_index - seen];
+                return Some(ActivatedCard {
+                    target: card.target.clone(),
+                    name: card.title.clone(),
+                    is_file: matches!(card.kind, HomeCardKind::File { .. }),
+                });
             }
             seen += section.cards.len();
         }

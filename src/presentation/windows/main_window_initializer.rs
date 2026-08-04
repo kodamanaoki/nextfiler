@@ -538,6 +538,20 @@ impl MainWindowInitializer {
                 }
             }
 
+            // ホームビュー（#681）はペインに 1 枚。生成時は非表示で、`home://` を開いている
+            // 間だけ `HomeController` が一覧ビューと入れ替える。
+            if let Ok(hv) = crate::presentation::components::home_view::HomeView::new(
+                window,
+                if pane_idx == 0 {
+                    id::HOME_VIEW_1
+                } else {
+                    id::HOME_VIEW_2
+                },
+                &state.ui.theme_state.theme,
+            ) {
+                pane.home_view = Some(hv);
+            }
+
             // Initialize TabControl
             if let Ok(mut tc) =
                 crate::presentation::components::tab_control::TabControl::new(window, tc_id)

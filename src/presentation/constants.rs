@@ -144,6 +144,10 @@ pub mod id {
     /// パンくずバー（#676）。アドレスバー（COMBOBOX）と同じ矩形に重ね、
     /// パンくずモードと編集モードで可視を入れ替える。
     pub const BREADCRUMB_BAR: i32 = 9;
+    /// ホームビュー（#681）。ペインごとに 1 枚あり、一覧ビューと同じ矩形へ重ねて
+    /// `home://` を表示している間だけ可視にする。
+    pub const HOME_VIEW_1: i32 = 10;
+    pub const HOME_VIEW_2: i32 = 11;
 
     // Dialog Controls (Common)
     pub const ID_OK: i32 = 1;

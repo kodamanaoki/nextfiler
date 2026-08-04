@@ -155,6 +155,10 @@ pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
         }
 
         let _ = NavigationController::refresh_pane(state, pane_idx, None);
+        // ホーム（#681）と一覧の入れ替えをここでも行う。`refresh_pane` の列挙は非同期なので、
+        // 完了時の同期（`apply_items_to_pane`）だけに任せると切り替えた瞬間に前のタブの
+        // 見た目が残る。
+        crate::presentation::windows::window_state::HomeController::sync(state, window, pane_idx);
         // タブ切替でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
         DirWatcherController::reattach_watcher(state, window, pane_idx);
         // タブ切替でアクティブタブの URL が変わるため、全 Panel へ通知する。

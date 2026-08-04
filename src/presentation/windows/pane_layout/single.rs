@@ -34,16 +34,25 @@ impl PaneLayoutStrategy for SinglePaneLayout {
                     .unwrap_or(*hdwp);
                 }
             }
-            if let Some(lv) = &pane.active_tab().list_view {
+            // ホームビュー（#681）は一覧ビューと**同じ矩形**へ置く。どちらを見せるかは
+            // `HomeController` が可視で切り替えるので、位置は常に両方へ与えておく
+            // （非表示のときに位置を放置すると、表示へ切り替えた瞬間に古い矩形で出る）。
+            let content_rect = (
+                content_x,
+                list_y + tab_height,
+                content_width,
+                list_height - tab_height,
+            );
+            for handle in super::dual::content_handles(pane) {
                 unsafe {
                     *hdwp = DeferWindowPos(
                         *hdwp,
-                        lv.get_handle(),
+                        handle,
                         None,
-                        content_x,
-                        list_y + tab_height,
-                        content_width,
-                        list_height - tab_height,
+                        content_rect.0,
+                        content_rect.1,
+                        content_rect.2,
+                        content_rect.3,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )
                     .unwrap_or(*hdwp);

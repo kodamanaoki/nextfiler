@@ -40,11 +40,11 @@ impl PaneLayoutStrategy for DualPaneLayout {
                 }
                 .unwrap_or(*hdwp);
             }
-            if let Some(lv) = &pane.active_tab().list_view {
+            for handle in content_handles(pane) {
                 *hdwp = unsafe {
                     DeferWindowPos(
                         *hdwp,
-                        lv.get_handle(),
+                        handle,
                         None,
                         content_x,
                         list_y + tab_height,
@@ -76,11 +76,11 @@ impl PaneLayoutStrategy for DualPaneLayout {
                 }
                 .unwrap_or(*hdwp);
             }
-            if let Some(lv) = &pane.active_tab().list_view {
+            for handle in content_handles(pane) {
                 *hdwp = unsafe {
                     DeferWindowPos(
                         *hdwp,
-                        lv.get_handle(),
+                        handle,
                         None,
                         x,
                         list_y + tab_height,
@@ -93,4 +93,21 @@ impl PaneLayoutStrategy for DualPaneLayout {
             }
         }
     }
+}
+
+/// ペインのコンテンツ領域を占める窓（一覧ビューとホームビュー #681）。
+///
+/// 両者は**同じ矩形**に重なり、どちらを見せるかは `HomeController` が可視で切り替える。
+/// 非表示側の位置を放置すると、表示へ切り替えた瞬間に古い矩形で出るため常に両方へ与える。
+pub(super) fn content_handles(
+    pane: &crate::presentation::components::pane::Pane,
+) -> Vec<windows::Win32::Foundation::HWND> {
+    let mut handles = Vec::with_capacity(2);
+    if let Some(lv) = &pane.active_tab().list_view {
+        handles.push(lv.get_handle());
+    }
+    if let Some(hv) = &pane.home_view {
+        handles.push(hv.handle());
+    }
+    handles
 }

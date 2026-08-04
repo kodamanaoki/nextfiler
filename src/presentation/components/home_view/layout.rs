@@ -513,8 +513,12 @@ mod tests {
             l.reveal_offset(last, 0, viewport, max),
             (rect.y + rect.height - viewport).min(max)
         );
-        // 上へ戻るときは上端合わせ。
-        assert_eq!(l.reveal_offset(0, max, viewport, max), 0);
+        // 上へ戻るときは上端合わせ＝**そのカードの上端**であって、ページの先頭ではない
+        // （先頭まで戻すと、見出しぶん余計に動く）。
+        assert_eq!(
+            l.reveal_offset(0, max, viewport, max),
+            l.card_rect(0).unwrap().y
+        );
     }
 
     /// カードの内部パーツはカードの内側に収まる。はみ出すとカード同士で文字が重なる。

@@ -441,6 +441,17 @@ impl DirectoryListingController {
             StatusUiController::update_status_bar(state);
         }
 
+        // ホーム（`home://`, #681）かどうかでビューを入れ替える。ナビゲーション・refresh は
+        // すべてここを通るので、遷移で表示が食い違わない唯一の同期点になる。
+        super::HomeController::sync(
+            state,
+            state
+                .ui
+                .main_window
+                .unwrap_or(windows::Win32::Foundation::HWND(std::ptr::null_mut())),
+            pane_index,
+        );
+
         // 可視範囲ロール解決（アイコン）に当タブの items を登録し、
         // 現在の viewport で先頭の解決ジョブを投入する。タブが非アクティブで
         // ListView が非表示でも、ViewportRange::default()（空）で set_items のみ行い、

@@ -255,6 +255,7 @@ impl WindowState {
             // correctly removes it or replaces it with a valid field.
             search_state,
             disk_space: Default::default(),
+                home_load: Default::default(),
             folder_existence: Default::default(),
             fs_event_stat: Default::default(),
             main_window: None,

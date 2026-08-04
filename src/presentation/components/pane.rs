@@ -17,6 +17,10 @@ pub struct Pane {
     pub tabs: Vec<Tab>,
     pub active_tab_index: usize,
     pub tab_control: Option<Box<dyn TabControlOperation>>,
+    /// ホーム画面（#681）。**ペインに 1 枚**で、一覧ビューと同じ矩形に重ねて `home://` を
+    /// 表示している間だけ可視にする。タブごとに持たないのは、ホームの中身がタブではなく
+    /// 「今の環境」（ドライブ構成・ピン・Recent）で決まり、タブ間で変わらないため。
+    pub home_view: Option<crate::presentation::components::home_view::HomeView>,
     pub fs: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
     pub cloud_fs: Arc<CloudFileSystems>,
@@ -58,6 +62,7 @@ impl Pane {
             tabs: vec![initial_tab],
             active_tab_index: 0,
             tab_control: None,
+            home_view: None,
             fs,
             shell_fs,
             cloud_fs,

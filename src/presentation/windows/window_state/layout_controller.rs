@@ -124,6 +124,11 @@ impl LayoutController {
                     lv.apply_theme(&state.ui.theme_state.theme, h_font);
                 }
             }
+            // ホームビュー（#681）は配色・DPI・フォント・カード寸法をまとめて取り直す
+            // （寸法が変わるので折り返しも計算し直される）。
+            if let Some(hv) = &pane.home_view {
+                hv.apply_theme(&state.ui.theme_state.theme);
+            }
             if let Some(tc) = &mut pane.tab_control {
                 tc.apply_theme(&state.ui.theme_state.theme, ui_font);
                 tc.set_dpi(state.ui.theme_state.theme.dpi);
