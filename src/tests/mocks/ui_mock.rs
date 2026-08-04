@@ -462,6 +462,12 @@ impl TabControlOperation for MockTabControl {
             .unwrap()
             .push(format!("set_tab_loading({}, {})", tab_index, loading));
     }
+    fn refresh_animation_setting(&mut self) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("refresh_animation_setting".to_string());
+    }
     fn delete_tab(&mut self, index: usize) {
         self.calls
             .lock()

@@ -323,6 +323,14 @@ pub trait TabControlOperation {
     /// で、[`Pane::sync_tab_loading`](crate::presentation::components::pane::Pane::sync_tab_loading)
     /// がまとめて押し込む。
     fn set_tab_loading(&mut self, tab_index: usize, loading: bool);
+    /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）を読み直してスピナーの回転を
+    /// 合わせ直す（#679）。読み込み状態は変えない。
+    ///
+    /// 子ウィンドウには `WM_SETTINGCHANGE` が届かないため、トップレベル側
+    /// （[`main_window::layout`](crate::presentation::windows::main_window::layout)）が
+    /// `SPI_SETCLIENTAREAANIMATION` を受けて呼ぶ。呼ばないと、列挙中に設定を切り替えても
+    /// 回りっぱなし／止まりっぱなしになる。
+    fn refresh_animation_setting(&mut self);
     fn get_current_sel(&self) -> Option<usize>;
     fn set_current_sel(&mut self, index: usize);
     fn apply_theme(&mut self, theme: &Theme, font: HFONT);

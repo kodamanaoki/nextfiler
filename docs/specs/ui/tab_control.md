@@ -222,6 +222,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 - 描画は GDI+（`AaCanvas::draw_arc`）でアンチエイリアス付き。GDI+ が使えない環境では GDI の `AngleArc` へフォールバックします（回転の向きは GDI+ と揃わないことがあります）
 - コマ送りは `SetTimer`（`TAB_SPINNER_INTERVAL_MS` = 100ms）。読み込み中のタブが 1 枚も無くなったら `KillTimer` してコマ番号を 0 へ戻します
 - **アニメーション無効時**（`SPI_GETCLIENTAREAANIMATION` が false）はタイマーを張らず、コマ 0 の静止画として描きます。取得に失敗した場合は有効側（＝既定）に倒します
+- 設定の**変更**にも追随します。子ウィンドウには `WM_SETTINGCHANGE` が届かないため、メインウィンドウが `SPI_SETCLIENTAREAANIMATION` を受けて `LayoutController::refresh_animation_setting` から各タブバーの `refresh_animation_setting()` を呼びます（読み込み状態は変えず、タイマーだけ張り直す）
 
 ### 6.8 新規タブ(+)ボタン（#679）
 
@@ -346,6 +347,7 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `recompute_layout` + 再描�
 | `set_item_text(index, text)` | タブのキャプションを変更する |
 | `set_tab_icon(tab_index, icon)` | タブのアイコンを差し替える。旧アイコンを解放 |
 | `set_tab_loading(tab_index, loading)` | タブの「読み込み中」を設定する（#679）。値が変わったときだけ再描画し、タイマーを張り直す |
+| `refresh_animation_setting()` | アニメーション設定を読み直してスピナーの回転を合わせ直す（#679）。読み込み状態は変えない |
 | `get_current_sel()` | 選択中タブのインデックスを返す（なければ `None`） |
 | `set_current_sel(index)` | 選択タブをプログラムから変更する |
 | `apply_theme(theme, font)` | テーマとフォントを適用してレイアウトを再計算する |

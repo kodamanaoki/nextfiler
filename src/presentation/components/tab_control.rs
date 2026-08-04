@@ -423,6 +423,16 @@ impl TabControlOperation for TabControl {
         self.invalidate();
     }
 
+    fn refresh_animation_setting(&mut self) {
+        let spinning = self.state.items.iter().any(|i| i.loading);
+        self.sync_spinner_timer();
+        // 止めた側はコマ 0 の静止画へ描き直す必要がある（`sync_spinner_timer` がコマ番号を
+        // 戻すだけで、次の再描画は起こさないため）。回っていなければ見た目は変わらない。
+        if spinning {
+            self.invalidate();
+        }
+    }
+
     fn get_current_sel(&self) -> Option<usize> {
         self.state.selected_index
     }
