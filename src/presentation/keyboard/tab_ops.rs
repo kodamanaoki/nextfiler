@@ -100,10 +100,12 @@ pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
             }
         }
 
-        let pane = &mut state.ui.pane_manager.panes[pane_idx];
-        if let Some(lv) = &pane.active_tab().list_view {
-            lv.set_visible(true);
-        }
+        // 新しいアクティブタブの可視を確定する。**フォーカス復元より前**に行うこと（#681）:
+        // 次のタブが `home://` なら見せるのはホームビューで、一覧は隠れたままにする。ここで
+        // 一覧だけを可視にすると、下の `restore_active_pane_focus` が呼ぶ
+        // `HomeView::set_focus` が「まだ非表示」で no-op になり、キーボードフォーカスが
+        // どこにも戻らない（refresh は `NavKind::Replace` なので完了時にも focus を置かない）。
+        crate::presentation::windows::window_state::HomeController::sync(state, window, pane_idx);
         let _ = NavigationController::refresh_pane(state, pane_idx, None);
         // タブクローズでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
         DirWatcherController::reattach_watcher(state, window, pane_idx);
@@ -145,14 +147,18 @@ pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
             tc.set_current_sel(pane.active_tab_index);
         }
 
-        if let Some(lv) = &pane.active_tab().list_view {
-            lv.set_visible(true);
-            // Restore focus to the new active list view
-            unsafe {
-                let _ =
-                    windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(lv.get_handle()));
-            }
-        }
+        // 切替先の可視とフォーカスは `HomeController::sync` →
+        // `LayoutController::focus_content_view` の 2 段で決める（#681）。
+        //
+        // ここで一覧を直接 `set_visible(true)` + `SetFocus` してはいけない。切替先が
+        // `home://` だと、後続の `sync` はその一覧を隠してホームを出すだけで**フォーカスは
+        // 移さない**ため、フォーカスが隠れた一覧に残って矢印／Enter／Space がホームへ届かない。
+        // 非同期の再列挙は `NavKind::Replace` なので、完了時にも補正されない。
+        //
+        // `refresh_pane` より前に置くのは、列挙が非同期で、完了時の同期
+        // （`apply_items_to_pane`）だけに任せると切り替えた瞬間に前のタブの見た目が残るため。
+        crate::presentation::windows::window_state::HomeController::sync(state, window, pane_idx);
+        LayoutController::focus_content_view(state, pane_idx);
 
         let _ = NavigationController::refresh_pane(state, pane_idx, None);
         // タブ切替でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。

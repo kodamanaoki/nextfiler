@@ -613,6 +613,13 @@ impl MainWindowActions {
                 return result;
             }
 
+            // Check HomeView (#681)
+            if let Some(result) =
+                unsafe { super::home_view_notify_handler::handle(state, window, lparam, code) }
+            {
+                return result;
+            }
+
             // Check ListView
             if let Some(result) = unsafe {
                 super::listview_notify_handler::handle(state, window, lparam, nmhdr, code)

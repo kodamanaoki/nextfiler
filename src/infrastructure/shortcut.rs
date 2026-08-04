@@ -237,7 +237,13 @@ fn resolve_lnk(lnk_path: &Path, file_mode: FileTargetMode) -> ShortcutTarget {
 }
 
 /// `.lnk` が指す参照先パスを読む。`.lnk` として読めない場合とパスを持たない場合は `None`。
-fn read_link_target(lnk_path: &Path) -> Option<PathBuf> {
+///
+/// 参照先の**種別判定は行わない**（[`resolve_lnk`] の仕事）。ホーム画面の「最近のファイル」
+/// （#681）はシェルの Recent フォルダーに並ぶ `.lnk` の参照先だけが欲しいので、ここを直接使う。
+///
+/// COM 初期化済みかつ **UI スレッド以外**から呼ぶこと。`Resolve` は参照先が応答しない共有で
+/// [`RESOLVE_TIMEOUT_MS`] まで待つ。
+pub(crate) fn read_link_target(lnk_path: &Path) -> Option<PathBuf> {
     let lnk_w = wide(lnk_path.as_os_str());
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;

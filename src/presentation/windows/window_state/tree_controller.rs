@@ -2249,6 +2249,7 @@ mod tests {
                 theme_state: ThemeState::new(Theme::new(&None)),
                 search_state: SearchState::default(),
                 disk_space: Default::default(),
+                home_load: Default::default(),
                 folder_existence: Default::default(),
                 fs_event_stat: Default::default(),
                 main_window: None,

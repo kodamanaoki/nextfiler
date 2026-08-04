@@ -183,6 +183,15 @@ const BASE_DARK: u32 = 0x202020;
 const LAYER_FILL_LIGHT: u32 = 0x80FFFFFF;
 const LAYER_FILL_DARK: u32 = 0x4C3A3A3A;
 
+/// `CardBackgroundFillColorDefault` — カードの面（#681）。WinUI の実値。
+/// レイヤーではなく**ウィンドウの地**（`SolidBackgroundFillColorBase`）へ合成する
+/// （カードはコンテンツレイヤーの上に浮くのではなく、ページの地の上に置かれる面）。
+const CARD_FILL_LIGHT: u32 = 0xB3FFFFFF;
+const CARD_FILL_DARK: u32 = 0x0DFFFFFF;
+/// `CardBackgroundFillColorSecondary` — カードの hover 面（#681）。
+const CARD_FILL_SECONDARY_LIGHT: u32 = 0x80F6F6F6;
+const CARD_FILL_SECONDARY_DARK: u32 = 0x08FFFFFF;
+
 const TEXT_PRIMARY_LIGHT: u32 = 0xE4000000;
 const TEXT_PRIMARY_DARK: u32 = 0xFFFFFFFF;
 const TEXT_SECONDARY_LIGHT: u32 = 0x9E000000;
@@ -260,6 +269,11 @@ pub struct ColorTokens {
     pub solid_background_base: COLORREF,
     /// コンテンツレイヤーの背景（リスト本体・選択中タブなど）。
     pub layer_fill_default: COLORREF,
+    /// カードの面（`CardBackgroundFillColorDefault`, #681）。ホーム画面のドライブ／ピン留め／
+    /// 最近のカードの塗り。ハイコントラストでは面を作らず地と同色になる（枠だけで見せる）。
+    pub card_fill_default: COLORREF,
+    /// カードに hover したときの面（`CardBackgroundFillColorSecondary`, #681）。
+    pub card_fill_secondary: COLORREF,
     /// 主要テキスト。
     pub text_primary: COLORREF,
     /// 補助テキスト。
@@ -406,6 +420,22 @@ impl ColorTokens {
             high_contrast: false,
             solid_background_base: to_colorref(base),
             layer_fill_default: to_colorref(layer_rgb),
+            card_fill_default: composite(
+                if is_dark {
+                    CARD_FILL_DARK
+                } else {
+                    CARD_FILL_LIGHT
+                },
+                base,
+            ),
+            card_fill_secondary: composite(
+                if is_dark {
+                    CARD_FILL_SECONDARY_DARK
+                } else {
+                    CARD_FILL_SECONDARY_LIGHT
+                },
+                base,
+            ),
             text_primary,
             text_secondary: composite(
                 if is_dark {
@@ -534,6 +564,11 @@ impl ColorTokens {
             high_contrast: true,
             solid_background_base: sys.window,
             layer_fill_default: sys.window,
+            // カードの面も地と同色に潰す（#681）。ハイコントラストではカードを面の濃淡で
+            // 示さず、枠（`control_stroke_default` = `COLOR_WINDOWTEXT`）だけで見せる。
+            // hover も同じ規則で、面ではなく `hover_stroke` の枠で描く。
+            card_fill_default: sys.window,
+            card_fill_secondary: sys.window,
             text_primary: sys.window_text,
             // 補助テキストも弱めない（弱めた瞬間にハイコントラストの意味が消える）。
             text_secondary: sys.window_text,

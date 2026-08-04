@@ -26,6 +26,7 @@ impl MainWindowInitializer {
         use crate::application::item_model::IconRef;
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         use crate::infrastructure::system_icon::get_file_icon;
         use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, wsl_distributions};
@@ -48,23 +49,6 @@ impl MainWindowInitializer {
         }
 
         let mut specs: Vec<RootSpec> = Vec::new();
-
-        // 1) ホーム — UsersFiles シェルフォルダーを流用し、表示名は固定で「ホーム」（#656）。
-        //    {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID。
-        let home_parsing = crate::presentation::utils::HOME_PARSING_NAME;
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-home"),
-                std::path::PathBuf::from(home_parsing),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Shell(home_parsing.to_string()),
-            icon: get_file_icon(std::path::Path::new(home_parsing)),
-            resolved: false,
-        });
 
         // SVG をカスタムアイコンとして追加する（ビュー内キャッシュ付き。再構築で成長しない）。
         // ピン留め見出し（114）・クラウド見出し/サービス（113/107-112）で共用する。
@@ -90,6 +74,28 @@ impl MainWindowInitializer {
                 ),
             }
         };
+
+        // 1) ホーム — カード型ホーム画面（`home://` 疑似 FS, #681）。
+        //    #656 では UsersFiles シェルフォルダー（`::{59031a47-...}`）を流用してユーザー
+        //    フォルダーを一覧していたが、#681 でホームはドライブ／ピン留め／最近のカード
+        //    ページになったため、ノードの行き先を疑似ルートへ移す。ユーザーフォルダー
+        //    （デスクトップ/ダウンロード/ドキュメント）は `pinned://` の既定ピンとして
+        //    引き続きツリーから辿れる。アイコンは従来どおり UsersFiles のものを流用する
+        //    （`header_icon` 経由 = `section_header_icon` の単一ソース）。
+        //    子は持たない（`build_home_children` は常に空）ので展開トグルは出ない。
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-home"),
+                std::path::PathBuf::from(HOME_ROOT_PATH),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::Physical(std::path::PathBuf::from(HOME_ROOT_PATH)),
+            icon: header_icon(HOME_ROOT_PATH),
+            resolved: true,
+        });
 
         // 1.5) ピン留め — セクション見出し（pinned:// 疑似 FS, #657）。ホーム直下に配置。
         //    ピンが 0 件でも見出しは常時表示する（Files.app の Favorites と同じ主要セクション扱い）。
@@ -530,6 +536,20 @@ impl MainWindowInitializer {
 
                     tab.list_view = Some(boxed_lv);
                 }
+            }
+
+            // ホームビュー（#681）はペインに 1 枚。生成時は非表示で、`home://` を開いている
+            // 間だけ `HomeController` が一覧ビューと入れ替える。
+            if let Ok(hv) = crate::presentation::components::home_view::HomeView::new(
+                window,
+                if pane_idx == 0 {
+                    id::HOME_VIEW_1
+                } else {
+                    id::HOME_VIEW_2
+                },
+                &state.ui.theme_state.theme,
+            ) {
+                pane.home_view = Some(hv);
             }
 
             // Initialize TabControl

@@ -792,6 +792,12 @@ tree-box = Box
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 
+# Home page (home://, #681). The Drives / Pinned headings reuse the tree-section-* keys.
+home-section-recent = Recent Files
+# Shown centred once loading finished and there is not a single card (no pins, empty Recent).
+# While still collecting we show placeholder-loading instead (otherwise this lies for seconds).
+home-empty = Nothing to show here
+
 # Cloud login confirmation dialog
 login-confirm-title = Login Required
 login-confirm-message = You are not logged in to { $service }. Would you like to log in now?

@@ -1,6 +1,6 @@
 use super::WindowState;
 use super::layout_controller::LayoutController;
-use super::{DirWatcherController, NavigationController, RolesController};
+use super::{DirWatcherController, HomeController, NavigationController, RolesController};
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::{HWND, LPARAM};
 
@@ -45,6 +45,16 @@ impl PaneLifecycleController {
                     pane.active_tab_mut().list_view = Some(boxed_lv);
                 }
 
+                // ホームビュー（#681）。2 ペイン目にも 1 枚要る（右ペインでも `home://` を
+                // 開けるため）。生成時は非表示で、`HomeController` が可視を切り替える。
+                if let Ok(hv) = crate::presentation::components::home_view::HomeView::new(
+                    window,
+                    crate::presentation::constants::id::HOME_VIEW_2,
+                    &state.ui.theme_state.theme,
+                ) {
+                    pane.home_view = Some(hv);
+                }
+
                 // Initialize TabControl for Pane 2
                 if let Ok(mut boxed_tc) = state
                     .services
@@ -83,6 +93,9 @@ impl PaneLifecycleController {
             }
             state.ui.pane_manager.panes.truncate(1);
             state.ui.pane_manager.active_pane_index = 0;
+            // 消えたペインのホーム読み込み状態も捨てる（#681）。ペイン番号は残っても
+            // 対応するペインはもう無い。
+            state.ui.home_load.remove(&1);
         }
 
         // Ensure UI update
@@ -146,12 +159,13 @@ impl PaneLifecycleController {
                 // (#536)。async refresh 完了や in_flight スキップを待たずに stale を防ぐ。
                 DirWatcherController::reattach_watcher(state, window, pane_index);
 
-                // Ensure the active tab's list view is visible
-                if let Some(pane) = state.ui.pane_manager.panes.get(pane_index)
-                    && let Some(lv) = &pane.active_tab().list_view
-                {
-                    lv.set_visible(true);
-                }
+                // 新しいアクティブタブの可視を確定する。**フォーカス復元より前**に行うこと
+                // （#681）: 次のタブが `home://` なら見せるのはホームビューで、一覧は隠れた
+                // ままにする。ここで一覧だけを可視にすると、下の `restore_active_pane_focus`
+                // が呼ぶ `HomeView::set_focus` が「まだ非表示」で no-op になり、キーボード
+                // フォーカスがどこにも戻らない（refresh は `NavKind::Replace` なので完了時にも
+                // focus を置かない）。
+                HomeController::sync(state, window, pane_index);
 
                 // タブ削除でアクティブタブの URL が変わるため、全 Panel へ通知する。
                 PanelHost::url_changed(state, window);
@@ -217,8 +231,30 @@ impl PaneLifecycleController {
                                     );
                                 }
                             }
+                            // ホームビュー（#681）も同様に採番し直す。`home_view_notify_handler`
+                            // は ID からペイン番号を引くため、`HOME_VIEW_2` のままだと昇格後の
+                            // カードのクリック／Enter が存在しない pane 1 へ送られて何も開かず、
+                            // フォーカス通知も不正な active index を立てる。
+                            if let Some(hv) = &pane.home_view {
+                                SetWindowLongPtrW(
+                                    hv.handle(),
+                                    GWLP_ID,
+                                    crate::presentation::constants::id::HOME_VIEW_1 as isize,
+                                );
+                            }
                         }
                     }
+
+                    // ホームの読み込み状態（ペイン番号で持つ）は**引き継がずに捨てる**。
+                    //
+                    // 進行中のワーカーは投入時のペイン番号を握ったままなので、右ペインの
+                    // 収集中に左ペインを閉じると、完了通知は昇格後も pane 1 宛てで届く。
+                    // 状態だけを 1→0 へ移すと、その通知は「存在しない pane 1」として捨てられる
+                    // 一方で、移した先の `pending` を消化する契機も、`in_flight` を下ろす契機も
+                    // 失われる。番号を持ち越さず捨てて、昇格後に**必ず読み直す**方が確実。
+                    // 旧ワーカーが握る `in_flight` は捨てた側の `Arc` なので、後から false に
+                    // なっても新しい状態には触れない。
+                    state.ui.home_load.clear();
 
                     state.ui.pane_manager.active_pane_index = 0;
 
@@ -246,6 +282,12 @@ impl PaneLifecycleController {
                     // ペイン削除（左ペイン削除時は pane 1 → 0 へ index ずれ）に合わせて
                     // 全ペインの監視を正しい表示フォルダーへ張り替える (#536)。
                     DirWatcherController::reattach_all_watchers(state, window);
+
+                    // 昇格したペインのホーム（#681）を可視・中身とも確定させる。上で読み込み
+                    // 状態を捨てているので、ホームならここで必ず読み直しが走る（進行中だった
+                    // 収集の結果は旧ペイン番号宛てで捨てられるため、これが無いと空のまま残る）。
+                    // フォーカス復元より前に置くこと（`HomeView::set_focus` は非表示だと no-op）。
+                    HomeController::sync(state, window, 0);
 
                     // Focus should already be on pane 0
                     LayoutController::restore_active_pane_focus(state);

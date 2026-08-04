@@ -19,6 +19,7 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | BreadcrumbBar（#676） | `components/breadcrumb_bar.rs` | [address_bar.md](address_bar.md) | 自前 `NextfilerBreadcrumbBar` | `BreadcrumbBarOperation` |
 | Toolbar＝コマンドバー（#677） | `components/toolbar.rs` | [toolbar.md](toolbar.md) | 自前 `NextfilerCommandBar` | `ToolbarOperation` |
 | DriveBar（#832） | `components/drive_bar.rs` | [drive_bar.md](drive_bar.md) | 自前 `NextfilerDriveBar` | `DriveBarOperation` |
+| HomeView（#681） | `components/home_view.rs` | [home_view.md](home_view.md) | 自前 `NextfilerHomeView`（`WS_CHILD` / `WS_VSCROLL`） | なし（ペインが直接保持） |
 | StatusBar | `components/status_bar.rs` | [status_bar.md](status_bar.md) | システム `STATUSCLASSNAMEW`（`CCS_NORESIZE`） | `StatusBarOperation` |
 | CloudStatusIcons | `components/cloud_status_icons.rs` | [status_bar.md](status_bar.md) | 独自クラス無し（ステータスバーのオーナードロー区画へ直接描画）＋ `TOOLTIPS_CLASS` | なし |
 | PreviewHost（#795） | `components/preview_host.rs` | — | 自前 `NextFilerPreviewHost`（`WS_CHILD`） | なし |

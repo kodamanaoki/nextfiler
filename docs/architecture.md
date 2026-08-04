@@ -384,7 +384,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | -- | ----------------------------- | -------------------------------------------------------- |
 | 1  | `OneDriveRootSchemeProvider`  | `onedrive-root://`（Personal / Business を束ねる合成ビュー） |
 | 2  | `SharePointRootSchemeProvider`| `sharepoint-root://` / `sharepoint-site://{url}`          |
-| 3  | `SectionSchemeProvider`       | セクション疑似ルート（`drives://` / `cloud://` / `pinned://` / `wsl://`） |
+| 3  | `SectionSchemeProvider`       | セクション疑似ルート（`home://` / `drives://` / `cloud://` / `pinned://` / `wsl://`） |
 | 4  | `SearchSchemeProvider`        | `VirtualPath::Search`（`search://`）                      |
 | 5  | `ArchiveSchemeProvider`       | `VirtualPath::Archive`（拡張子で `ArchiveProvider` を選択） |
 | 6  | `ShellSchemeProvider`         | `VirtualPath::Shell`（シェルネームスペース）              |
@@ -437,7 +437,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `smb_filesystem.rs`                         | SMB（ネットワーク共有）への**接続ライフサイクル管理**（`SmbConnectionManager`）。UNC パスのファイル操作自体は `LocalFileSystem` が扱うため、これ自体は `FileSystem` 実装ではない |
 | `shell_filesystem.rs`                       | シェルネームスペース（ごみ箱等）の `FileSystem` 実装     |
 | `search_filesystem.rs`                      | 検索結果（`search://`）を供給する疑似 FS（#482 / #650）      |
-| `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `wsl_root_filesystem.rs` | ツリーのセクション見出し（`drives://` / `cloud://` / `pinned://` / `wsl://`）を ListView で開いたときの中身を供給する読み取り専用の疑似 FS（#656 / #657 / #658）。3 セクション共通の実装を `SectionRootFileSystem` に集約し、各ファイルは子項目の供給だけを担う |
+| `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `wsl_root_filesystem.rs` / `home_root_filesystem.rs` | ツリーのセクション見出し（`drives://` / `cloud://` / `pinned://` / `wsl://`）を ListView で開いたときの中身を供給する読み取り専用の疑似 FS（#656 / #657 / #658）。共通の実装を `SectionRootFileSystem` に集約し、各ファイルは子項目の供給だけを担う。`home://`（#681）も同じ形で載るが**子を持たない**——中身は列挙ではなくカードビューが描く（[`specs/ui/home_view.md`](specs/ui/home_view.md)） |
+| `recent_files.rs`                           | ホーム画面の「最近のファイル」（#681）。シェルの Recent フォルダー（`FOLDERID_Recent`）の `.lnk` を新しい順に解決する |
 | `onedrive_root_filesystem.rs` / `sharepoint_root_filesystem.rs` | OneDrive トップ（`onedrive-root://`、#608）と SharePoint トップ／サイト（`sharepoint-root://` / `sharepoint-site://`、#609）の合成ビューを供給する疑似 FS |
 | `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`）。詳細: [`specs/auth/overview.md`](specs/auth/overview.md) |
 | `credential.rs` (`credential/`) / `dpapi_crypto.rs` | 資格情報・接続プロファイルの永続化（DPAPI / JSON）と DPAPI 暗号化プリミティブ |

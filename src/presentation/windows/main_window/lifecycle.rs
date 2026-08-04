@@ -425,6 +425,12 @@ pub unsafe fn handle(
                 let state = unsafe { &mut *state_ptr };
                 TreeController::refresh_drives_section(state, hwnd);
                 StatusUiController::refresh_drive_bar_items(state);
+                // ホーム（#681）のドライブカードも同じ真実（`list_drives()`）から作り直す。
+                // ここを呼ばないと、`home://` を開いたまま USB を抜き差ししてもカードが
+                // 離脱して戻るまで古いままになる。
+                crate::presentation::windows::window_state::HomeController::request_reload(
+                    state, hwnd,
+                );
                 Some(LRESULT(1))
             } else {
                 None

@@ -30,6 +30,7 @@ pub mod google_drive_filesystem;
 pub(crate) mod graph_api_utils;
 pub mod graph_filesystem;
 pub mod gz_provider;
+pub mod home_root_filesystem;
 pub mod http_client;
 pub mod i18n;
 pub mod internet_shortcut;
@@ -43,6 +44,7 @@ pub mod onedrive_root_filesystem;
 pub mod pinned_root_filesystem;
 pub mod preview_resolver;
 pub mod rar_provider;
+pub mod recent_files;
 pub mod registry;
 pub mod rest_cloud_filesystem;
 /// フラット id 系 REST provider（Box / Google Drive）共通の契約テストハーネス（#711）。

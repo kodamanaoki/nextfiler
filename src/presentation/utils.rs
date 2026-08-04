@@ -16,18 +16,22 @@ impl From<HWND> for WindowHandle {
     }
 }
 
-/// ホームノードに流用する UsersFiles シェルフォルダーの parsing name（#656）。
+/// ホームノードの**アイコン**に流用する UsersFiles シェルフォルダーの parsing name（#656）。
+///
+/// #681 でホームの行き先は `home://` 疑似ルートへ移ったが、ツリー上の見た目を変えないため
+/// アイコンだけは引き続きこのシェルフォルダーから引く
+/// （[`section_header_icon`](crate::presentation::icon_helper::section_header_icon)）。
 pub const HOME_PARSING_NAME: &str = "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}";
 
 /// ツリーのホーム/セクションノード（#656）の固定ローカライズ表示名。
 ///
-/// ツリー・タブ・アドレスバーで同じ名前を出すための単一ソース。ホームはシェルの
-/// 表示名（ユーザー名）ではなく固定で「ホーム」を使う。該当しないパスは `None`。
+/// ツリー・タブ・アドレスバーで同じ名前を出すための単一ソース。ホーム（`home://`）を含む
+/// セクション見出しはすべて scheme レジストリから引く（配線集約 #664 / #681）。
+/// 該当しないパスは `None`。
 pub fn section_display_name(vpath: &VirtualPath) -> Option<String> {
     match vpath {
-        VirtualPath::Shell(s) if s == HOME_PARSING_NAME => Some(crate::fl!("tree-home")),
-        // セクション見出し（`pinned://` / `drives://` / `cloud://`）の表示名は
-        // section_spec レジストリを単一ソースとして引く（配線集約 #664）。
+        // セクション見出し（`home://` / `pinned://` / `drives://` / `cloud://` / `wsl://`）の
+        // 表示名は scheme レジストリを単一ソースとして引く。
         VirtualPath::Physical(p) => {
             crate::application::navigator::section_spec_for(&p.to_string_lossy())
                 .map(|spec| (spec.display_name)())

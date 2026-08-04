@@ -149,6 +149,11 @@ pub struct UIState {
     /// [`disk_space`]: super::disk_space
     pub disk_space: super::disk_space::DiskSpaceState,
 
+    /// ホーム画面（#681）の読み込み状態をペイン番号ごとに持つ。中身の収集はドライブ列挙・
+    /// Recent の `.lnk` 解決・容量取得を含むため**背景スレッド**で走り、ペインごとに同時 1 本へ
+    /// 絞る。詳細は [`home_controller`](super::home_controller)。
+    pub home_load: std::collections::HashMap<usize, super::home_controller::HomeLoadState>,
+
     /// 表示中フォルダーの存在確認（#552）の進行状態（#1198）。判定は 1 秒周期のタイマーから
     /// **背景スレッドで**走らせ、結果を遅れて受け取る。詳細は [`folder_existence`]。
     ///

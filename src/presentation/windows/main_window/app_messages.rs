@@ -334,6 +334,20 @@ pub unsafe fn handle(
                     );
                 }
             }
+            // --- ホーム画面の中身 (#681) ---
+            AppMessage::HomeContentLoaded {
+                pane_index,
+                content,
+            } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::HomeController::handle_loaded(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        pane_index,
+                        *content,
+                    );
+                }
+            }
             // --- ローカルフォルダー監視 (#536/#537) ---
             AppMessage::FsChanged { pane_index } => {
                 if !state_ptr.is_null() {
@@ -892,6 +906,11 @@ pub unsafe fn handle(
                     if let Err(e) = NavigationController::refresh_pane(state, pane_idx, None) {
                         log::error!("Failed to refresh pane {}: {}", pane_idx, e);
                     }
+
+                    // ホーム（#681）と一覧の入れ替えも列挙完了を待たず即時に行う。
+                    crate::presentation::windows::window_state::HomeController::sync(
+                        state, hwnd, pane_idx,
+                    );
 
                     // タブ切替でアクティブ URL が変わるため、列挙完了を待たず即時に全 Panel へ
                     // 通知する（キーボード Ctrl+PageUp/Down 経路と挙動を揃える）。

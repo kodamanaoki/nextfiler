@@ -124,6 +124,11 @@ impl LayoutController {
                     lv.apply_theme(&state.ui.theme_state.theme, h_font);
                 }
             }
+            // ホームビュー（#681）は配色・DPI・フォント・カード寸法をまとめて取り直す
+            // （寸法が変わるので折り返しも計算し直される）。
+            if let Some(hv) = &pane.home_view {
+                hv.apply_theme(&state.ui.theme_state.theme);
+            }
             if let Some(tc) = &mut pane.tab_control {
                 tc.apply_theme(&state.ui.theme_state.theme, ui_font);
                 tc.set_dpi(state.ui.theme_state.theme.dpi);
@@ -285,11 +290,29 @@ impl LayoutController {
         }
     }
 
+    /// アクティブペインの**コンテンツビュー**へフォーカスを戻す。
+    ///
+    /// 一覧とホーム（#681）は同じ矩形に重なり、`home://` を表示している間は一覧が隠れている。
+    /// 常に一覧へ戻すと、ホームをクリックした後にダイアログを閉じる・レイアウトが変わる・
+    /// タブを閉じる等でフォーカスが**見えない一覧**へ移り、ホームの矢印／Enter／Space が
+    /// 効かなくなる。行き先は現在地で決める。
     pub fn restore_listview_focus(state: &WindowState) {
-        if let Some(lv) = &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
-            .active_tab()
-            .list_view
+        Self::focus_content_view(state, state.ui.pane_manager.active_pane_index);
+    }
+
+    /// `pane_index` のコンテンツビュー（ホーム表示中はホームビュー、それ以外は一覧）へ
+    /// フォーカスを移す。
+    pub fn focus_content_view(state: &WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        if super::HomeController::is_home(pane.get_current_path())
+            && let Some(hv) = &pane.home_view
         {
+            hv.set_focus();
+            return;
+        }
+        if let Some(lv) = &pane.active_tab().list_view {
             lv.set_focus();
         }
     }
@@ -542,6 +565,7 @@ mod tests {
     use crate::application::navigator::{SchemeKind, scheme_descriptors};
     use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
     use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+    use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
     use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
     use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH;
@@ -684,7 +708,8 @@ mod tests {
         // 疑似ルート（セクション見出し・クラウドのルート）は Physical に載る合成ビューで、
         // 一覧を出すのに認証が要らず from_string で往復できるため残す。
         // 一方 URL / ID ベースのクラウドルートは実サービスの場所そのものなので落とす。
-        let expected: [(&str, bool); 9] = [
+        let expected: [(&str, bool); 10] = [
+            (HOME_ROOT_PATH, true),
             (PINNED_ROOT_PATH, true),
             (DRIVES_ROOT_PATH, true),
             (CLOUD_ROOT_PATH, true),

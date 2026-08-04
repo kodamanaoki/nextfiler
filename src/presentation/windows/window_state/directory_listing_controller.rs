@@ -441,6 +441,17 @@ impl DirectoryListingController {
             StatusUiController::update_status_bar(state);
         }
 
+        // ホーム（`home://`, #681）かどうかでビューを入れ替える。ナビゲーション・refresh は
+        // すべてここを通るので、遷移で表示が食い違わない唯一の同期点になる。
+        super::HomeController::sync(
+            state,
+            state
+                .ui
+                .main_window
+                .unwrap_or(windows::Win32::Foundation::HWND(std::ptr::null_mut())),
+            pane_index,
+        );
+
         // 可視範囲ロール解決（アイコン）に当タブの items を登録し、
         // 現在の viewport で先頭の解決ジョブを投入する。タブが非アクティブで
         // ListView が非表示でも、ViewportRange::default()（空）で set_items のみ行い、
@@ -724,8 +735,10 @@ impl DirectoryListingController {
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.set_focus();
                 }
-            } else if let Some(lv) = &state.ui.pane_manager.panes[pane_idx].active_tab().list_view {
-                lv.set_focus();
+            } else {
+                // 遷移先が `home://` なら一覧は隠れている。行き先の判断は
+                // `focus_content_view` に委ねる（隠れたビューへフォーカスしない, #681）。
+                super::LayoutController::focus_content_view(state, pane_idx);
             }
         }
 

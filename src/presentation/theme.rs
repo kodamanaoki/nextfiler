@@ -226,6 +226,67 @@ impl BreadcrumbColors {
     }
 }
 
+/// ホーム画面（#681）のカード描画用カラーセット。
+///
+/// カードは**ページの地の上に浮く面**なので、面色はコンテンツレイヤーではなく
+/// `CardBackgroundFillColor*` を使う（`ColorTokens::card_fill_*`）。ページ自体の地は
+/// リスト本体と同じ `layer_fill_default` で、ペインの中身としてリスト表示と地続きに見せる。
+#[derive(Debug, Clone, Copy)]
+pub struct HomeColors {
+    /// ページの地。
+    pub page_bg: COLORREF,
+    /// カードの面。
+    pub card_bg: COLORREF,
+    /// hover 時のカードの面。
+    pub card_hover_bg: COLORREF,
+    /// カードの 1px 枠。
+    pub card_border: COLORREF,
+    /// カード見出し・セクション見出しの文字色。
+    pub text_color: COLORREF,
+    /// 副題（容量文言・ファイルの所在）の文字色。
+    pub subtext_color: COLORREF,
+    /// 容量バーの溝（未使用領域）。
+    pub bar_track: COLORREF,
+    /// 容量バーの使用領域。
+    pub bar_fill: COLORREF,
+    /// 空きが少ないドライブの使用領域（Explorer と同じ「残りわずか」の警告色）。
+    pub bar_fill_low: COLORREF,
+    /// キーボードフォーカス時の枠色。
+    pub focus_stroke: COLORREF,
+    /// ハイコントラストで hover を示す 1px 枠の色（#905）。
+    pub hover_stroke: COLORREF,
+    /// ハイコントラスト配色か。真のとき角丸を落とし、hover を塗りではなく枠で描く。
+    pub high_contrast: bool,
+}
+
+impl Default for HomeColors {
+    fn default() -> Self {
+        Self::from_tokens(&ColorTokens::default())
+    }
+}
+
+impl HomeColors {
+    /// カラートークンからホーム画面の配色を導出する。
+    pub fn from_tokens(tokens: &ColorTokens) -> Self {
+        Self {
+            page_bg: tokens.layer_fill_default,
+            card_bg: tokens.card_fill_default,
+            card_hover_bg: tokens.card_fill_secondary,
+            card_border: tokens.control_stroke_on_layer,
+            text_color: tokens.text_primary,
+            subtext_color: tokens.text_secondary,
+            // 溝はカードの面より一段沈んで見える必要がある。カード上の subtle 表現と同じ
+            // トークンを使うとカードの面と近すぎるため、枠と同じ濃さの面を使う。
+            bar_track: tokens.subtle_fill_tertiary,
+            bar_fill: tokens.accent_fill_default,
+            bar_fill_low: tokens.system_fill_critical,
+            focus_stroke: tokens.focus_stroke,
+            hover_stroke: tokens.hover_stroke,
+            high_contrast: tokens.high_contrast,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     System,
@@ -389,6 +450,11 @@ impl Theme {
     /// 現在のテーマモードに応じた DriveBar の配色を返す（#832）。
     pub fn drive_bar_colors(&self) -> DriveBarColors {
         DriveBarColors::from_tokens(&self.colors)
+    }
+
+    /// 現在のテーマモードに応じたホーム画面（#681）の配色を返す。
+    pub fn home_colors(&self) -> HomeColors {
+        HomeColors::from_tokens(&self.colors)
     }
 
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
