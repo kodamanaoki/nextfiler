@@ -901,18 +901,21 @@ mod tests {
         new_tab_button::rect_for(&tc.state.layouts, tc.state.client_width, tc.state.dpi)
     }
 
-    /// + ボタン（#679）は末尾タブの右に出て、タブとは重ならない。
+    /// 「+」ボタン（#679）は末尾タブの右に出て、タブとは重ならない。
     #[test]
     fn the_new_tab_button_sits_after_the_last_tab() {
         let tc = wide_bar_with_abc();
         let plus = new_tab_rect(&tc);
-        assert!(plus.left >= tc.state.layouts[2].tab_rect.right, "末尾タブの右");
+        assert!(
+            plus.left >= tc.state.layouts[2].tab_rect.right,
+            "末尾タブの右"
+        );
         assert!(plus.right <= tc.state.client_width, "帯の内側");
         // ボタンの上はどのタブでもない。
         assert_eq!(tc.hit_test(center(plus)), None);
     }
 
-    /// + の押下はタブを掴まない（#679）。掴むと、そのままドラッグ並べ替え（#901）が始まる。
+    /// 「+」の押下はタブを掴まない（#679）。掴むと、そのままドラッグ並べ替え（#901）が始まる。
     #[test]
     fn pressing_the_new_tab_button_never_grabs_a_tab() {
         let mut tc = wide_bar_with_abc();
@@ -958,7 +961,28 @@ mod tests {
         assert_eq!(tc.state.pressed_tab_index, None, "下のタブを掴まない");
     }
 
-    /// + から外れた位置で離したら発火しない（#679）。押下は必ず畳む。
+    /// 中クリックも「+」を優先する（#679）。重なった位置でタブを探すと、**見えていないタブ**が
+    /// 中クリックで閉じてしまう。
+    #[test]
+    fn middle_clicking_the_new_tab_button_targets_no_tab() {
+        let mut tc = tab_control_with_abc();
+        // タブ列が帯を超える幅にして + を末尾タブへ重ねる。
+        tc.state.client_width = tc.state.layouts[0].tab_rect.right;
+        let on_plus = center(new_tab_rect(&tc));
+        assert!(
+            tc.hit_test(on_plus).is_some(),
+            "重なった下にはタブが居る（居なければ重なりを検証できない）"
+        );
+
+        assert_eq!(event_handler::close_target(&tc.state, on_plus), None);
+        // + から外れたタブ上なら従来どおり閉じる対象になる。
+        assert_eq!(
+            event_handler::close_target(&tc.state, center(tc.state.layouts[0].tab_rect)),
+            Some(0)
+        );
+    }
+
+    /// 「+」から外れた位置で離したら発火しない（#679）。押下は必ず畳む。
     #[test]
     fn releasing_away_from_the_new_tab_button_cancels_it() {
         let mut tc = wide_bar_with_abc();
@@ -987,7 +1011,7 @@ mod tests {
         assert!(!tc.state.pressed_new_tab);
     }
 
-    /// + の hover はタブの hover と排他（#679）。両方点くと重なった位置で二重に光る。
+    /// 「+」の hover はタブの hover と排他（#679）。両方点くと重なった位置で二重に光る。
     #[test]
     fn hovering_the_new_tab_button_clears_the_tab_hover() {
         let mut tc = wide_bar_with_abc();

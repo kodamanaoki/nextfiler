@@ -130,7 +130,7 @@ enum ItemAction {
 
 /// 表示順 `index` に割り当てられたアクション。範囲外は `None`。
 ///
-/// + ボタンは常に**末尾 1 件**なので、境界はタブの枚数そのものになる。ここを 1 つ間違えると
+/// 「+」ボタンは常に**末尾 1 件**なので、境界はタブの枚数そのものになる。ここを 1 つ間違えると
 /// 「最後のタブを選んだつもりが新規タブが開く」形で出るため、写像だけ純関数にして固定する。
 fn action_for(index: usize, tab_count: usize) -> Option<ItemAction> {
     match index.cmp(&tab_count) {

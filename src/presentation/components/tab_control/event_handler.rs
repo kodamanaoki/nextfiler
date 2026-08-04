@@ -293,13 +293,25 @@ fn finish_drag(state: &mut TabState, window: HWND, drag: TabDrag) -> Option<AppM
 }
 
 /// WM_MBUTTONUP ハンドラ。中ボタンでタブを閉じる。
+/// 中クリックで閉じる対象のタブ。閉じるものが無ければ `None`。
+///
+/// 「+」ボタン（#679）の上は `None`。タブ列が帯を超えるとボタンは末尾タブへ重なるので、ここで
+/// タブを探すと**見えていないタブ**が中クリックで閉じてしまう。ポインタの判定は押下・ホバーと
+/// 同じく「+」を優先する。
+pub(crate) fn close_target(state: &TabState, pt: POINT) -> Option<usize> {
+    if hits_new_tab_button(state, pt) {
+        return None;
+    }
+    state
+        .layouts
+        .iter()
+        .position(|l| unsafe { PtInRect(&l.tab_rect, pt).as_bool() })
+}
+
 pub(crate) unsafe fn handle_mbutton_up(state: &TabState, window: HWND, lparam: LPARAM) -> LRESULT {
     unsafe {
         let pt = lparam_to_point(lparam);
-        let tab_idx = state
-            .layouts
-            .iter()
-            .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+        let tab_idx = close_target(state, pt);
         if let Some(idx) = tab_idx
             && let Ok(parent) = GetParent(window)
         {

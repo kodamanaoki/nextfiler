@@ -72,7 +72,10 @@ mod tests {
         assert_eq!(arc_start_degrees(PHASE_COUNT), 0.0);
         // 途中のコマは 1 回転ぶん進めても同じ角度。
         for phase in 0..PHASE_COUNT {
-            assert_eq!(arc_start_degrees(phase), arc_start_degrees(phase + PHASE_COUNT));
+            assert_eq!(
+                arc_start_degrees(phase),
+                arc_start_degrees(phase + PHASE_COUNT)
+            );
         }
     }
 

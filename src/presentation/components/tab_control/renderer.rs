@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
     DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, EndPaint,
     EndPath, ExtCreatePen, FillRect, FillRgn, FrameRect, HDC, HFONT, HRGN, LOGBRUSH, LineTo,
-    MoveToEx, PAINTSTRUCT, PS_ENDCAP_ROUND, PS_ENDCAP_SQUARE, PS_GEOMETRIC, PS_JOIN_MITER, PS_SOLID,
-    RGN_OR, SRCCOPY, SelectObject, SetBkMode, SetTextColor, StrokePath, TRANSPARENT,
+    MoveToEx, PAINTSTRUCT, PS_ENDCAP_ROUND, PS_ENDCAP_SQUARE, PS_GEOMETRIC, PS_JOIN_MITER,
+    PS_SOLID, RGN_OR, SRCCOPY, SelectObject, SetBkMode, SetTextColor, StrokePath, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
 
@@ -51,8 +51,25 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
         let _ = FillRect(mem_dc, &client_rect, bg_brush);
         let _ = DeleteObject(bg_brush.into());
 
+        // 中身は `mem_dc` を消す前に描き切る。GDI+ の描画面（`AaCanvas`）は HDC に紐づいて
+        // おり、`DeleteDC` の後まで生かすと解放時に無効な DC を触るため、ここで閉じ込める。
+        paint_into(mem_dc, state);
+
+        // mem_dc → hdc にコピー
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(window, &ps);
+        LRESULT(0)
+    }
+}
+
+/// バッファ DC（`hdc`）へ帯の中身（全タブと + ボタン）を描く。
+unsafe fn paint_into(hdc: HDC, state: &TabState) {
+    unsafe {
         // 角丸バックプレートとスピナーのアンチエイリアス描画面。1 枚だけ作って使い回す。
-        let canvas = AaCanvas::new(mem_dc);
+        let canvas = AaCanvas::new(hdc);
         let ctx = DrawContext {
             colors: &state.colors,
             font: state.font,
@@ -86,7 +103,7 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
                 let offset = dragging.as_ref().map_or(0, |(_, _, offsets)| offsets[i]);
                 let slid = drag::offset_layout(layout, offset);
                 draw_tab(
-                    mem_dc,
+                    hdc,
                     &slid,
                     item,
                     is_selected,
@@ -104,7 +121,7 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
             // 掴んでいる間は hover 扱いで描き、地から浮いて見えるようにする（選択中タブは
             // `draw_tab` が選択色を優先するのでそのまま）。×ボタンの hover は出さない。
             draw_tab(
-                mem_dc,
+                hdc,
                 &drag::offset_layout(layout, dx),
                 item,
                 state.selected_index == Some(dragged),
@@ -117,19 +134,11 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
         // 新規タブ(+)ボタン（#679）はタブの**後**に描く。タブ列が帯を超えたときは末尾タブへ
         // 重なる位置へクランプされるため、先に描くと下敷きになって消える。
         draw_new_tab_button(
-            mem_dc,
+            hdc,
             &new_tab_button::rect_for(&state.layouts, state.client_width, state.dpi),
             state.hovered_new_tab,
             &ctx,
         );
-
-        // mem_dc → hdc にコピー
-        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem_dc);
-        let _ = EndPaint(window, &ps);
-        LRESULT(0)
     }
 }
 

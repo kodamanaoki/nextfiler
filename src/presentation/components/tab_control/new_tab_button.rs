@@ -21,7 +21,7 @@ pub(crate) fn rect_for(layouts: &[TabLayout], client_width: i32, dpi: u32) -> RE
     button_rect(tabs_right, client_width, dpi)
 }
 
-/// + ボタンの矩形。`tabs_right` は末尾タブの右端（タブが 0 枚なら 0）、`client_width` は帯の幅。
+/// 「+」ボタンの矩形。`tabs_right` は末尾タブの右端（タブが 0 枚なら 0）、`client_width` は帯の幅。
 ///
 /// クランプが効いた場合、ボタンは末尾タブへ重なる。描画・ヒットテストとも**タブより +
 /// ボタンを優先**することで、重なっても押せる位置に保たれる。

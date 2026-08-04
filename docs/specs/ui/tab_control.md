@@ -275,7 +275,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 ### 8.2 タブを閉じる（中クリック）
 
-`WM_MBUTTONUP` でカーソル下のタブに `AppMessage::CloseTab` を送信します。
+`WM_MBUTTONUP` でカーソル下のタブに `AppMessage::CloseTab` を送信します。ただし + ボタンの上では何も閉じません（重なった位置で見えていないタブを閉じてしまうため。判定は `close_target`）。
 
 ### 8.3 ホバー
 
