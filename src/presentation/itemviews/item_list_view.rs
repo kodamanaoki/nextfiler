@@ -83,6 +83,7 @@ mod node_ops;
 mod placeholder;
 mod ports;
 mod renderer;
+mod rubber_band;
 mod selection_ops;
 mod uia;
 mod view_ops;
@@ -114,6 +115,9 @@ const BACKPLATE_RADIUS: i32 = 2;
 const BACKPLATE_INSET: i32 = 2;
 /// ホイール 1 ノッチあたりにスクロールする行数。
 const WHEEL_ROWS_PER_NOTCH: i32 = 3;
+/// ラバーバンド（#838）の選択矩形の塗りの不透明度（0〜255）。Explorer の選択矩形と同じく、
+/// 囲んだ行が透けて見える程度に薄くアクセント色を乗せる。枠は不透明の 1px。
+const RUBBER_BAND_FILL_ALPHA: u8 = 48;
 
 /// `WM_LBUTTONDOWN` の wparam に入る修飾キーフラグ（`MK_CONTROL` / `MK_SHIFT`）。
 /// カスタムアイコン（クラウド SVG 等）の iIcon オフセット。この値以上の iIcon は
@@ -561,9 +565,12 @@ struct ViewState {
     visible_columns: Option<Vec<ColumnId>>,
     /// ツリーモード固有の UI 状態（展開要求・選択差分通知・展開変化通知）。
     tree: TreeUiState,
-    /// 内部/外部 D&D（#587/#588/#590）の進行状態（ドラッグ元・ドロップ先の両役割）。#838 の
-    /// ラバーバンド矩形選択はこの構造体を拡張する土台。定義は [`dnd::DndState`]。
+    /// 内部/外部 D&D（#587/#588/#590）の進行状態（ドラッグ元・ドロップ先の両役割）。
+    /// 定義は [`dnd::DndState`]。
     dnd: dnd::DndState,
+    /// 余白ドラッグによる矩形（ラバーバンド）選択の進行状態（#838）。定義は
+    /// [`rubber_band::RubberBand`]。押下位置が行なら D&D、余白ならこちらへ分かれる。
+    rubber: rubber_band::RubberBand,
     /// ソート要求の保留状態（#540）。ヘッダークリックで確定した要求とトグル判定基準。
     sort: SortRequest,
     /// 即時フィルタ（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルタで隠れた選択も
@@ -998,6 +1005,7 @@ impl ItemListView {
             visible_columns: None,
             tree: TreeUiState::default(),
             dnd: dnd::DndState::default(),
+            rubber: rubber_band::RubberBand::default(),
             sort: SortRequest::default(),
             filter_sel_backup: None,
             hover: HoverState::default(),
@@ -1689,7 +1697,11 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == AUTOSCROLL_TIMER_ID => {
-                dnd::on_autoscroll_tick(hwnd);
+                // 端ホバーの自動スクロールはラバーバンド（#838）と D&D（#590）が同じタイマーを
+                // 使う（同時には起きない）。進行中のほうが処理する。
+                if !rubber_band::on_autoscroll_tick(hwnd) {
+                    dnd::on_autoscroll_tick(hwnd);
+                }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == SPRING_TIMER_ID => {
@@ -1717,6 +1729,13 @@ unsafe extern "system" fn dispatch(
                 // 内部 D&D（#587）進行中のみドラッグ追従。それ以外は既定処理。
                 else if state_mut(hwnd).is_some_and(|s| s.dnd.dragging) {
                     dnd::on_drag_move(hwnd, wparam.0);
+                    LRESULT(0)
+                }
+                // ラバーバンド（#838）進行中は矩形を伸ばす。hover 追跡はしない（選択中のため）。
+                else if state_mut(hwnd).is_some_and(|s| rubber_band::is_active(s)) {
+                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    rubber_band::on_mouse_move(hwnd, x, y);
                     LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| s.dnd.rdrag.is_some()) {
                     // 右ボタンドラッグ（#590）: 閾値超えの移動で右ドラッグを開始する。
@@ -1750,6 +1769,10 @@ unsafe extern "system" fn dispatch(
                 } else if state_mut(hwnd).is_some_and(|s| s.dnd.dragging) {
                     dnd::finish_drag(hwnd, wparam.0);
                     LRESULT(0)
+                } else if state_mut(hwnd).is_some_and(|s| rubber_band::is_active(s)) {
+                    // ラバーバンド（#838）を確定する。選択はそのまま残す。
+                    rubber_band::finish(hwnd);
+                    LRESULT(0)
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
@@ -1781,6 +1804,8 @@ unsafe extern "system" fn dispatch(
                     state.columns.resize = None;
                 }
                 dnd::cancel_drag(hwnd);
+                // ラバーバンド（#838）も中断し、開始時点の選択へ戻す。
+                rubber_band::cancel(hwnd);
                 LRESULT(0)
             }
             m if m == ILVM_DRAG_OVER => {
@@ -1872,9 +1897,20 @@ unsafe extern "system" fn dispatch(
                         return LRESULT(0);
                     }
                 }
+                let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
+                let shift = wparam.0 & MK_SHIFT_BIT != 0;
+                // ラバーバンド（#838）: 行の無い余白で押されたら、内部 D&D と同じく `DragDetect` で
+                // 閾値超えの移動を待つ。超えたら矩形選択、超えないまま離されたら下の
+                // `handle_click`（＝余白クリックで選択解除）へ落とす。
+                if state_mut(hwnd).is_some_and(|s| rubber_band::can_start(s, x, y)) {
+                    let mut pt = POINT { x, y };
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                    if DragDetect(hwnd, pt).as_bool() {
+                        rubber_band::begin(hwnd, x, y, ctrl);
+                        return LRESULT(0);
+                    }
+                }
                 if let Some(state) = state_mut(hwnd) {
-                    let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
-                    let shift = wparam.0 & MK_SHIFT_BIT != 0;
                     input::handle_click(hwnd, state, x, y, ctrl, shift);
                 }
                 // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
@@ -1993,6 +2029,13 @@ unsafe extern "system" fn dispatch(
                 if vk == VK_ESCAPE.0 && state_mut(hwnd).is_some_and(|s| s.dnd.dragging) {
                     let _ = ReleaseCapture();
                     dnd::cancel_drag(hwnd);
+                    return LRESULT(0);
+                }
+                // ラバーバンド（#838）中の Esc も同様に中断し、開始時点の選択へ戻す。
+                // `ReleaseCapture` が誘発する `WM_CAPTURECHANGED` 経由の再入は no-op。
+                if vk == VK_ESCAPE.0 && state_mut(hwnd).is_some_and(|s| rubber_band::is_active(s)) {
+                    let _ = ReleaseCapture();
+                    rubber_band::cancel(hwnd);
                     return LRESULT(0);
                 }
                 // Enter / Backspace は選択状態を変えず、親へ活性化 / 上移動として通知する
