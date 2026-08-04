@@ -162,15 +162,13 @@ fn apply(hwnd: HWND, state: &mut ViewState) {
     // 比例するのは矩形が実際に覆っている範囲だけで、一覧全体の走査は行わない。
     let indices = state.layouter.indices_in_rect(rect);
     let base = band.base.clone();
-    let Some(model) = state.model.as_deref() else {
-        return;
-    };
-    let outcome =
+    // モデルが未設定（一覧の差し替え直後など）でも矩形は伸ばして描く。選択は変えようがないが、
+    // ここで抜けると再描画されず「ドラッグに反応しない」ように見える。
+    if let Some(model) = state.model.as_deref() {
         ItemListController::on_rubber_band(&mut state.selection, model, &indices, base.as_ref());
-    if outcome.repaint {
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
-        }
+    }
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -194,7 +192,9 @@ pub(super) fn finish(hwnd: HWND) {
 /// ドラッグを中断する（Esc / キャプチャ喪失）。開始時点の選択・フォーカスへ戻す。
 /// 進行中でなければ何もしない（`ReleaseCapture` 由来の再入で二重実行されても安全）。
 pub(super) fn cancel(hwnd: HWND) {
-    stop_autoscroll(hwnd);
+    // `WM_CAPTURECHANGED` は D&D の終了でも届くため、**進行中を確かめてからタイマーへ触れる**。
+    // 先に `stop_autoscroll` すると、ラバーバンドと共有している `AUTOSCROLL_TIMER_ID` を
+    // D&D の自動スクロール中に横から止めてしまう。
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
     };
@@ -202,6 +202,7 @@ pub(super) fn cancel(hwnd: HWND) {
         return;
     };
     state.selection.restore(&band.restore);
+    stop_autoscroll(hwnd);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }

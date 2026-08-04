@@ -832,7 +832,10 @@ mod tests {
     fn indices_in_rect_detail_ignores_x() {
         let l = layouter();
         // 列合計幅は 550。その右の余白だけを縦にドラッグしても行は取れる（Explorer 準拠）。
-        assert!(l.hit_test(700, 30).is_none(), "余白なのでヒットテストは None");
+        assert!(
+            l.hit_test(700, 30).is_none(),
+            "余白なのでヒットテストは None"
+        );
         assert_eq!(
             l.indices_in_rect(rect_from_points((600, 24), (700, 63))),
             vec![0, 1]

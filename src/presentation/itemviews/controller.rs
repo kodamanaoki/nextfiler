@@ -1002,7 +1002,11 @@ mod tests {
         let base = sel.snapshot();
 
         ItemListController::on_rubber_band(&mut sel, &m, &[1, 2], Some(&base));
-        assert_eq!(sel.selected_indices(), vec![1, 2, 5], "開始時点の選択に加わる");
+        assert_eq!(
+            sel.selected_indices(),
+            vec![1, 2, 5],
+            "開始時点の選択に加わる"
+        );
         assert_eq!(sel.checked_indices(), vec![1, 2, 5]);
 
         // 矩形を縮めても、開始時点の 5 は残る（矩形から外れた 2 だけが戻る）。
