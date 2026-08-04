@@ -192,21 +192,18 @@ impl HomeController {
         pane_index: usize,
         content: HomeContent,
     ) {
-        let is_home = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .is_some_and(|pane| {
-                if Self::is_home(pane.get_current_path()) {
-                    if let Some(hv) = &pane.home_view {
-                        hv.set_content(content);
-                    }
-                    true
-                } else {
-                    false
-                }
-            });
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            // 収集中にペインごと消えた（2 ペイン → 1 ペイン、左ペインを閉じての昇格）。
+            // ワーカーは投入時のペイン番号を握ったままなので、この通知は宛先を失っている。
+            // 読み込み状態も一緒に片付ける（`entry().or_default()` で作り直すと、消えた
+            // ペインのゴミが残り続ける）。昇格側は `sync` が改めて読み直している。
+            state.ui.home_load.remove(&pane_index);
+            return;
+        };
+        let is_home = Self::is_home(pane.get_current_path());
+        if is_home && let Some(hv) = &pane.home_view {
+            hv.set_content(content);
+        }
 
         // 収集中に来た更新要求（ホットプラグ・ピン増減）を、収集が終わってから 1 度だけ拾う。
         // 途中で移動していた（`is_home == false`）なら次にホームを開いたときに読むので捨てる。

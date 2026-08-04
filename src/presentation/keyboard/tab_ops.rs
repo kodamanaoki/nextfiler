@@ -100,10 +100,12 @@ pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
             }
         }
 
-        let pane = &mut state.ui.pane_manager.panes[pane_idx];
-        if let Some(lv) = &pane.active_tab().list_view {
-            lv.set_visible(true);
-        }
+        // 新しいアクティブタブの可視を確定する。**フォーカス復元より前**に行うこと（#681）:
+        // 次のタブが `home://` なら見せるのはホームビューで、一覧は隠れたままにする。ここで
+        // 一覧だけを可視にすると、下の `restore_active_pane_focus` が呼ぶ
+        // `HomeView::set_focus` が「まだ非表示」で no-op になり、キーボードフォーカスが
+        // どこにも戻らない（refresh は `NavKind::Replace` なので完了時にも focus を置かない）。
+        crate::presentation::windows::window_state::HomeController::sync(state, window, pane_idx);
         let _ = NavigationController::refresh_pane(state, pane_idx, None);
         // タブクローズでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
         DirWatcherController::reattach_watcher(state, window, pane_idx);
