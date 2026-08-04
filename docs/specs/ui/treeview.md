@@ -43,7 +43,7 @@
 | `is_node_loaded(node)` | 子取得済みか（未ロードのコンテナ展開時に遅延ロードが要る判定） |
 | `reset_node_children(node)` | 「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用） |
 
-`set_children_ordered()` はセクション見出し直下の**固定配置**のためにあります（#656）。ツリーのトップレベルはホーム・セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`。セクション疑似 FS の詳細は [architecture.md](../../architecture.md) を参照）・単独シェルノード（ネットワーク／ごみ箱）で構成され、`main_window_initializer::build_tree_roots` が起動時に見出しの子を展開済みで取り付けます。このうち **ピン留め（config の登録順、#657）・クラウド（SharePoint→OneDrive→Google Drive→Dropbox→Box の固定順、#656）・WSL（列挙側で名前昇順に確定済み、#658）** の 3 セクションが `set_children_ordered()` を使い、名前ソートで並びが崩れないようにします。ドライブセクションは通常どおり `set_children()`（モデルのソート基準＝既定は名前順で並べ替え）です。
+`set_children_ordered()` はセクション見出し直下の**固定配置**のためにあります（#656）。ツリーのトップレベルはホーム（`home://`。カード型のホーム画面へ遷移する。子は持たない #681）・セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`。セクション疑似 FS の詳細は [architecture.md](../../architecture.md) を参照）・単独シェルノード（ネットワーク／ごみ箱）で構成され、`main_window_initializer::build_tree_roots` が起動時に見出しの子を展開済みで取り付けます。このうち **ピン留め（config の登録順、#657）・クラウド（SharePoint→OneDrive→Google Drive→Dropbox→Box の固定順、#656）・WSL（列挙側で名前昇順に確定済み、#658）** の 3 セクションが `set_children_ordered()` を使い、名前ソートで並びが崩れないようにします。ドライブセクションは通常どおり `set_children()`（モデルのソート基準＝既定は名前順で並べ替え）です。
 
 ### 展開・選択・可視
 
