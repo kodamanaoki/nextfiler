@@ -215,7 +215,7 @@ unsafe fn draw_card(
                 if let &Some((free, total)) = capacity
                     && total > 0
                 {
-                    draw_capacity_bar(hdc, canvas, colors, parts, free, total, scale);
+                    draw_capacity_bar(hdc, canvas, colors, parts, free, total);
                     draw_text(
                         hdc,
                         state.sub_font.get(),
@@ -242,7 +242,6 @@ unsafe fn draw_card(
 }
 
 /// 容量バー。溝を敷いてから使用領域を重ねる。空きが 10% を切ったら警告色。
-#[allow(clippy::too_many_arguments)]
 unsafe fn draw_capacity_bar(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
@@ -250,7 +249,6 @@ unsafe fn draw_capacity_bar(
     parts: CardParts,
     free: u64,
     total: u64,
-    scale: &impl Fn(i32) -> i32,
 ) {
     unsafe {
         let bar = parts.bar;
@@ -300,7 +298,6 @@ unsafe fn draw_capacity_bar(
                 }
             }
         }
-        let _ = scale;
     }
 }
 

@@ -794,10 +794,9 @@ tree-onedrive-business = OneDrive Business
 
 # Home page (home://, #681). The Drives / Pinned headings reuse the tree-section-* keys.
 home-section-recent = Recent Files
-# Shown centred when there is not a single card (drives not enumerated yet, no pins, empty Recent).
+# Shown centred once loading finished and there is not a single card (no pins, empty Recent).
+# While still collecting we show placeholder-loading instead (otherwise this lies for seconds).
 home-empty = Nothing to show here
-# Drive card capacity bar (accessible name / tooltip). $capacity is the formatted status-disk text.
-home-drive-capacity = { $drive }  —  { $capacity }
 
 # Cloud login confirmation dialog
 login-confirm-title = Login Required

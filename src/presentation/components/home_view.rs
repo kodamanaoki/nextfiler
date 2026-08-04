@@ -333,5 +333,10 @@ impl Drop for HomeView {
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.handle);
         }
+        // **フォントはここで捨てる。** 上で `GWLP_USERDATA` を外しているため、`DestroyWindow`
+        // が送る `WM_DESTROY` は状態を引けず素通りする（＝`release_fonts` が呼ばれない）。
+        // 2 ペインの切り替えのたびに `HomeView` が作り直されるので、捨てないと `HFONT` が
+        // 積み上がる。二重解放にはならない — `release_fonts` は捨てたスロットを無効化する。
+        self.state.release_fonts();
     }
 }

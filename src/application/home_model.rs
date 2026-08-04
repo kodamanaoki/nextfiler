@@ -270,6 +270,39 @@ mod tests {
         assert!(cards.iter().all(|c| c.kind == HomeCardKind::Folder));
     }
 
+    /// **容量の有無はカードの並びを変えない。**
+    ///
+    /// ホームの中身は 2 通に分けて届く（先にカード、あとから容量, #681）。アイコンは 1 通目の
+    /// 並びに合わせて 1 度だけ解決し、2 通目でも同じ列を使い回すため、容量を入れた途端に
+    /// セクションやカードの数がずれると**アイコンが 1 つずつずれて**別のカードの絵になる。
+    #[test]
+    fn capacities_do_not_change_the_card_order() {
+        let drives = [dir("C", "C:\\"), dir("D", "D:\\")];
+        let pinned = [dir("Desktop", "C:\\Users\\foo\\Desktop")];
+        let recent = [file("a.txt", "C:\\a.txt")];
+        let without = build_home_model(&drives, &HashMap::new(), &pinned, &recent);
+        let with = build_home_model(
+            &drives,
+            &HashMap::from([("C:\\".to_string(), (1u64, 2u64))]),
+            &pinned,
+            &recent,
+        );
+
+        let targets = |m: &HomeModel| -> Vec<PathBuf> {
+            m.sections
+                .iter()
+                .flat_map(|s| s.cards.iter())
+                .map(|c| c.target.clone())
+                .collect()
+        };
+        assert_eq!(ids(&without), ids(&with), "セクションの構成が変わっている");
+        assert_eq!(
+            targets(&without),
+            targets(&with),
+            "カードの並びが変わっている"
+        );
+    }
+
     /// 最近のファイルの副題は親フォルダー名。同名ファイルが別フォルダーにあっても区別が付く。
     #[test]
     fn recent_cards_are_labelled_with_the_parent_folder() {
