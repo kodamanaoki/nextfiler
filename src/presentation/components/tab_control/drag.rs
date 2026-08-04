@@ -10,8 +10,8 @@ use windows::Win32::Foundation::RECT;
 /// 掴んだタブが帯からはみ出さないよう移動量 `dx` を丸める。
 ///
 /// 上限/下限はクライアント幅ではなく**タブ列の実寸**（先頭タブの左端〜末尾タブの右端）で
-/// 決める。タブバーは横スクロールを持たず、幅を超えたタブは配置だけあって見えない（#1222）
-/// ため、クライアント幅で丸めると画面外のタブの位置へはドロップできなくなる。
+/// 決める。幅圧縮（#1255）の下限でも収まらない枚数では溢れたタブが配置だけあって見えない
+/// （#1222）ため、クライアント幅で丸めると画面外のタブの位置へはドロップできなくなる。
 pub(crate) fn clamp_offset(layouts: &[TabLayout], dragged: usize, dx: i32) -> i32 {
     let (Some(first), Some(last), Some(target)) =
         (layouts.first(), layouts.last(), layouts.get(dragged))

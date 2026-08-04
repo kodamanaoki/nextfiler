@@ -1,12 +1,9 @@
 use crate::presentation::components::specs::TabControlOperation;
-use crate::presentation::constants::layout::{
-    TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_ICON_GAP, TAB_ICON_SIZE,
-    TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
-};
+use crate::presentation::constants::layout::{TAB_CONTROL_HEIGHT, TAB_MIN_WIDTH};
 use crate::presentation::theme::Theme;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
-use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, HFONT, ReleaseDC, SelectObject};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -22,12 +19,13 @@ use windows::core::w;
 mod accessible;
 pub(crate) mod drag;
 mod event_handler;
+mod layout;
 mod new_tab_button;
 mod renderer;
 mod spinner;
 mod state;
 
-use state::{TabItem, TabLayout, TabState};
+use state::{TabItem, TabState};
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerTabBar");
@@ -148,10 +146,13 @@ impl TabControl {
                 // キャプチャを奪われたらドラッグ並べ替えを中止する（#901）。
                 WM_CAPTURECHANGED => event_handler::handle_capture_changed(&mut *state_ptr, window),
                 WM_MBUTTONUP => event_handler::handle_mbutton_up(&*state_ptr, window, lparam),
-                // 帯の幅は + ボタン（#679）の位置に効く。クラスに `CS_HREDRAW` があるので
+                // 帯の幅はタブの圧縮量（#1255）と + ボタン（#679）の位置に効くので、
+                // 幅を控えるだけでなく配置も作り直す。クラスに `CS_HREDRAW` があるので
                 // 再描画は OS 側が起こす。
                 WM_SIZE => {
-                    (*state_ptr).client_width = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let state = &mut *state_ptr;
+                    state.client_width = (lparam.0 & 0xFFFF) as i16 as i32;
+                    layout::recompute(state, window);
                     DefWindowProcW(window, message, wparam, lparam)
                 }
                 // スピナーのコマ送り（#679）。
@@ -164,96 +165,6 @@ impl TabControl {
                 }
                 _ => DefWindowProcW(window, message, wparam, lparam),
             }
-        }
-    }
-
-    fn scale(&self, px: i32) -> i32 {
-        px * self.state.dpi as i32 / 96
-    }
-
-    /// キャプション文字列のピクセル幅を計測する。
-    /// フォントが未設定の場合は文字数 × 8px (96dpi 基準) を DPI スケールした近似値を返す。
-    fn measure_text_width(&self, text: &str) -> i32 {
-        if self.state.font.is_invalid() || text.is_empty() {
-            return self.scale(text.chars().count() as i32 * 8);
-        }
-        unsafe {
-            let dc = GetDC(Some(self.handle));
-            if dc.is_invalid() {
-                return self.scale(text.chars().count() as i32 * 8);
-            }
-            let old_obj = SelectObject(dc, self.state.font.into());
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
-            SelectObject(dc, old_obj);
-            let _ = ReleaseDC(Some(self.handle), dc);
-            size.cx
-        }
-    }
-
-    /// 全タブのレイアウトを再計算する。
-    fn recompute_layout(&mut self) {
-        self.state.layouts.clear();
-
-        let tab_h = self.scale(TAB_CONTROL_HEIGHT);
-        let left_pad = self.scale(TAB_LEFT_PADDING);
-        let right_pad = self.scale(TAB_RIGHT_PADDING);
-        let icon_size = self.scale(TAB_ICON_SIZE);
-        let icon_gap = self.scale(TAB_ICON_GAP);
-        let close_gap = self.scale(TAB_CLOSE_GAP);
-        let close_size = self.scale(TAB_CLOSE_BUTTON_SIZE);
-        let min_w = self.scale(TAB_MIN_WIDTH);
-
-        let mut cursor_x = 0i32;
-
-        for item in &self.state.items {
-            let text_w = self.measure_text_width(&item.caption);
-            let tab_w =
-                (left_pad + icon_size + icon_gap + text_w + close_gap + close_size + right_pad)
-                    .max(min_w);
-
-            let tab_rect = RECT {
-                left: cursor_x,
-                top: 0,
-                right: cursor_x + tab_w,
-                bottom: tab_h,
-            };
-
-            // アイコン矩形（縦中央揃え）
-            let icon_top = (tab_h - icon_size) / 2;
-            let icon_rect = RECT {
-                left: tab_rect.left + left_pad,
-                top: icon_top,
-                right: tab_rect.left + left_pad + icon_size,
-                bottom: icon_top + icon_size,
-            };
-
-            // ×ボタン矩形（縦中央揃え）
-            let btn_top = (tab_h - close_size) / 2;
-            let close_btn_rect = RECT {
-                left: tab_rect.right - right_pad - close_size,
-                top: btn_top,
-                right: tab_rect.right - right_pad,
-                bottom: btn_top + close_size,
-            };
-
-            // テキスト矩形（アイコン右端 + icon_gap 〜 ×ボタン左端 - close_gap）
-            let text_rect = RECT {
-                left: icon_rect.right + icon_gap,
-                top: 0,
-                right: close_btn_rect.left - close_gap,
-                bottom: tab_h,
-            };
-
-            self.state.layouts.push(TabLayout {
-                tab_rect,
-                icon_rect,
-                text_rect,
-                close_btn_rect,
-            });
-
-            cursor_x += tab_w;
         }
     }
 
@@ -275,7 +186,7 @@ impl TabControl {
     }
 
     fn update_layout(&mut self) {
-        self.recompute_layout();
+        layout::recompute(&mut self.state, self.handle);
         self.invalidate();
     }
 
@@ -500,15 +411,23 @@ mod tests {
         TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_ICON_GAP, TAB_ICON_SIZE,
         TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
     };
+    use windows::Win32::Foundation::RECT;
+
+    /// ここでのテストが前提にする「余裕のある帯」の幅。タブ数枚が自然幅のまま収まる。
+    const ROOMY_BAR: i32 = 800;
 
     /// HWND を必要としないダミーの TabControl を組み立てるヘルパー。
     ///
-    /// 帯の幅は実機の初期値と同じ（`TabState::default`）。+ ボタン（#679）の位置は帯の幅にも
-    /// 依存するため、幅を要するテストは `state.client_width` を明示的に置き換える。
+    /// 帯の幅は**余裕のある値**を入れる。実機の初期値（`TabState::default` ＝ 生成時の
+    /// プレースホルダー幅）のままだと、タブ幅圧縮（#1255）が常に下限まで効いてしまい、
+    /// 幅に関係しないテストまで最小幅のタブを見ることになる。帯の狭さそのものを見る
+    /// テストは `state.client_width` を置き換えてから並べ直す。
     fn make_tab_control() -> TabControl {
+        let mut state = Box::<TabState>::default();
+        state.client_width = ROOMY_BAR;
         TabControl {
             handle: HWND(std::ptr::null_mut()),
-            state: Box::<TabState>::default(),
+            state,
         }
     }
 
@@ -900,10 +819,24 @@ mod tests {
         }
     }
 
-    /// タブ 3 枚を余裕のある幅の帯へ並べたバー。
+    /// タブ 3 枚を余裕のある幅の帯へ並べたバー（圧縮は効かない）。
     fn wide_bar_with_abc() -> TabControl {
-        let mut tc = tab_control_with_abc();
-        tc.state.client_width = 800;
+        tab_control_with_abc()
+    }
+
+    /// 最小幅まで詰めても収まらない枚数を狭い帯へ並べたバー（#1255 の圧縮が下限で止まる状態）。
+    ///
+    /// この枚数では帯を超えたタブが残るため、+ ボタンの右端クランプ（#679）は今も要る。
+    fn overflowing_bar() -> TabControl {
+        let mut tc = make_tab_control();
+        tc.state.client_width = 200;
+        for i in 0..8 {
+            tc.insert_tab(i, "T", None);
+        }
+        assert!(
+            tc.state.layouts.last().unwrap().tab_rect.right > tc.state.client_width,
+            "この幅・枚数ではタブ列が帯を超える前提のヘルパー"
+        );
         tc
     }
 
@@ -946,16 +879,14 @@ mod tests {
 
     /// タブ列が帯を超えたら + はタブへ重なるが、押せるのは + のまま（#679）。
     ///
-    /// タブバーは横スクロールも幅圧縮も持たないので、末尾タブへ素直に続けると + ごと
-    /// 画面外へ出てしまう。重なりを許してでも帯の内側へ留める。
+    /// 幅圧縮（#1255）が下限で止まる枚数では、末尾タブへ素直に続けると + ごと画面外へ
+    /// 出てしまう。重なりを許してでも帯の内側へ留める。
     #[test]
     fn the_new_tab_button_wins_over_a_tab_it_overlaps() {
-        let mut tc = tab_control_with_abc();
-        // タブ 3 枚ぶんに満たない幅にする。
-        tc.state.client_width = tc.state.layouts[0].tab_rect.right;
+        let mut tc = overflowing_bar();
         let plus = new_tab_rect(&tc);
         assert!(
-            plus.left < tc.state.layouts[2].tab_rect.right,
+            plus.left < tc.state.layouts.last().unwrap().tab_rect.right,
             "この幅ではタブへ重なる前提のテスト"
         );
 
@@ -975,9 +906,7 @@ mod tests {
     /// 中クリックで閉じてしまう。
     #[test]
     fn middle_clicking_the_new_tab_button_targets_no_tab() {
-        let mut tc = tab_control_with_abc();
-        // タブ列が帯を超える幅にして + を末尾タブへ重ねる。
-        tc.state.client_width = tc.state.layouts[0].tab_rect.right;
+        let tc = overflowing_bar();
         let on_plus = center(new_tab_rect(&tc));
         assert!(
             tc.hit_test(on_plus).is_some(),
@@ -1087,6 +1016,120 @@ mod tests {
 
     fn loading_flags(tc: &TabControl) -> Vec<bool> {
         tc.state.items.iter().map(|i| i.loading).collect()
+    }
+
+    /// タブ列の右端（＝並んでいる全タブの合計幅）。
+    fn strip_width(tc: &TabControl) -> i32 {
+        tc.state.layouts.last().map_or(0, |l| l.tab_rect.right)
+    }
+
+    /// タブに使える幅（+ ボタンのぶんを除いた帯）。
+    fn usable_width(tc: &TabControl) -> i32 {
+        tc.state.client_width - new_tab_button::reserved_width(tc.state.dpi)
+    }
+
+    /// キャプションの長いタブを `count` 枚並べたバー。既定の帯では 4 枚目あたりから圧縮が効く。
+    fn bar_with_long_captions(count: usize) -> TabControl {
+        let mut tc = make_tab_control();
+        for i in 0..count {
+            tc.insert_tab(i, "Long Folder Caption", None);
+        }
+        tc
+    }
+
+    /// タブが増えたら幅を詰めて全タブを帯に収める（#1255）。
+    ///
+    /// 収まっていれば、どのタブもクリックで選択でき、×も押せる。帯との重なりで決まる
+    /// 支援技術への `OFFSCREEN` 報告（#1222）も、これで「見えている」に揃う。
+    #[test]
+    fn every_tab_stays_reachable_once_they_shrink_to_fit() {
+        let tc = bar_with_long_captions(10);
+        assert!(
+            strip_width(&tc) > usable_width(&tc) / 2,
+            "圧縮が効かないほど短いキャプションでは前提が崩れる"
+        );
+        assert!(
+            strip_width(&tc) <= usable_width(&tc),
+            "タブ列が帯からはみ出した: {} > {}",
+            strip_width(&tc),
+            usable_width(&tc)
+        );
+
+        for i in 0..tc.state.items.len() {
+            let l = &tc.state.layouts[i];
+            assert_eq!(
+                tc.hit_test(center(l.tab_rect)),
+                Some(i),
+                "{i} 枚目を選べない"
+            );
+            // ×は自分のタブの内側にあり、その上でも同じタブが当たる（閉じる経路）。
+            assert!(
+                l.close_btn_rect.left >= l.tab_rect.left,
+                "{i} 枚目の×がタブ外"
+            );
+            assert_eq!(
+                event_handler::close_target(&tc.state, center(l.close_btn_rect)),
+                Some(i),
+                "{i} 枚目を閉じられない"
+            );
+            // キャプションを描く余地は残る（`DT_END_ELLIPSIS` で省略される）。
+            assert!(
+                l.text_rect.left < l.text_rect.right,
+                "{i} 枚目の文字領域が潰れた"
+            );
+        }
+    }
+
+    /// 帯の幅が変われば詰め直す（`WM_SIZE` が呼ぶのと同じ入口, #1255）。
+    ///
+    /// 圧縮量は状態として溜め込まないので、広げれば自然幅へ戻る。
+    #[test]
+    fn resizing_the_bar_recomputes_the_widths() {
+        let mut tc = bar_with_long_captions(3);
+        let roomy = strip_width(&tc);
+        assert!(roomy <= usable_width(&tc), "3 枚なら圧縮せずとも収まる前提");
+
+        tc.state.client_width = 400;
+        layout::recompute(&mut tc.state, tc.handle);
+        let narrow = strip_width(&tc);
+        assert!(narrow < roomy, "狭めたのに詰まらなかった");
+        assert!(narrow <= usable_width(&tc), "狭めた帯からはみ出した");
+
+        tc.state.client_width = ROOMY_BAR;
+        layout::recompute(&mut tc.state, tc.handle);
+        assert_eq!(strip_width(&tc), roomy, "広げても縮んだまま");
+    }
+
+    /// ドラッグ並べ替え（#901）の落とし先は圧縮後の幅で決まる（#1255）。
+    #[test]
+    fn dropping_a_tab_uses_the_shrunken_widths() {
+        let tc = bar_with_long_captions(8);
+        let w = strip_width(&tc) / 8; // 同じキャプションなので圧縮後は全タブ同じ幅
+        assert_eq!(
+            tc.state.layouts[0].tab_rect.right - tc.state.layouts[0].tab_rect.left,
+            w
+        );
+        assert!(
+            w < strip_width(&bar_with_long_captions(1)),
+            "圧縮が効いていない ＝ 自然幅で落とし先を測っているだけになる"
+        );
+
+        // 圧縮後の幅の半分を超えて動かせば隣のスロットへ移る。
+        assert_eq!(drag::drop_index(&tc.state.layouts, 0, w / 2 - 1), 0);
+        assert_eq!(drag::drop_index(&tc.state.layouts, 0, w / 2 + 1), 1);
+        // 端まで届く。
+        assert_eq!(drag::drop_index(&tc.state.layouts, 0, 10_000), 7);
+        assert_eq!(drag::drop_index(&tc.state.layouts, 7, -10_000), 0);
+    }
+
+    /// 圧縮が効いていれば + ボタン（#679）は右端クランプされず、末尾タブへ重ならない（#1255）。
+    #[test]
+    fn the_new_tab_button_stops_overlapping_once_tabs_shrink() {
+        let tc = bar_with_long_captions(10);
+        let plus = new_tab_rect(&tc);
+        assert!(plus.left >= strip_width(&tc), "+ が末尾タブへ重なった");
+        assert!(plus.right <= tc.state.client_width, "+ が帯の外へ出た");
+        assert_eq!(tc.hit_test(center(plus)), None, "+ の下にタブが居る");
     }
 
     #[test]

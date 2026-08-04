@@ -1,18 +1,26 @@
 //! 新規タブ(+)ボタン（#679）の配置。
 //!
 //! Win32 の描画・入力から切り離した純関数だけを置く。ボタンはタブ列の右端（末尾タブの直後）に
-//! 置くが、**タブ列が帯を超えたときは帯の右端へ留める**。タブバーは横スクロールも幅圧縮も
-//! 持たず、帯を超えたタブは配置だけあって見えない（#1222）ため、末尾タブに素直に続けると
-//! ボタンごと画面外へ出て押せなくなる。
+//! 置くが、**タブ列が帯を超えたときは帯の右端へ留める**。タブ幅圧縮（#1255）が下限（最小幅）で
+//! 止まる枚数では帯を超えたタブが残り、そのぶんは配置だけあって見えない（#1222）ため、
+//! 末尾タブに素直に続けるとボタンごと画面外へ出て押せなくなる。
 
+use super::layout::scale;
 use super::state::TabLayout;
 use crate::presentation::constants::layout::{
     TAB_CONTROL_HEIGHT, TAB_NEW_BUTTON_GAP, TAB_NEW_BUTTON_MARGIN, TAB_NEW_BUTTON_SIZE,
 };
 use windows::Win32::Foundation::RECT;
 
-fn scale(px: i32, dpi: u32) -> i32 {
-    px * dpi as i32 / 96
+/// タブ列に譲らない、帯の右端側の幅（#1255）。
+///
+/// タブ幅圧縮はここを差し引いた残りへタブを収める。[`button_rect`] のクランプが効き始める
+/// 境界そのものなので、**同じ定数から同じ順序で**導く（別々に組み立てると DPI スケールの
+/// 端数でずれ、圧縮したのにクランプが起きる）。
+pub(crate) fn reserved_width(dpi: u32) -> i32 {
+    scale(TAB_NEW_BUTTON_GAP, dpi)
+        + scale(TAB_NEW_BUTTON_SIZE, dpi)
+        + scale(TAB_NEW_BUTTON_MARGIN, dpi)
 }
 
 /// 現在のタブ配置に対する + ボタンの矩形。描画・ヒットテストの共通の導出元。
@@ -88,6 +96,29 @@ mod tests {
         assert_eq!(doubled.left, base.left * 2);
         assert_eq!(doubled.top, base.top * 2);
         assert_eq!(doubled.right - doubled.left, (base.right - base.left) * 2);
+    }
+
+    /// [`reserved_width`] を空けておけばクランプは起きず、1px でも超えれば起きる（#1255）。
+    ///
+    /// タブ幅圧縮はこの境界を拠り所に「圧縮が効けば + は末尾タブへ重ならない」を保証する。
+    /// 予約幅が過小ならクランプが残り、過大なら詰める必要のないタブまで縮む。
+    #[test]
+    fn reserving_the_button_width_is_exactly_what_avoids_the_clamp() {
+        for dpi in [96, 120, 144, 192] {
+            let gap = scale(TAB_NEW_BUTTON_GAP, dpi);
+            for client in [200, 401, 800, 1237] {
+                let fits = client - reserved_width(dpi);
+                assert_eq!(
+                    button_rect(fits, client, dpi).left,
+                    fits + gap,
+                    "dpi={dpi} client={client}: 予約ぶんを空けたのにクランプした"
+                );
+                assert!(
+                    button_rect(fits + 1, client, dpi).left < fits + 1 + gap,
+                    "dpi={dpi} client={client}: 1px 超えてもクランプしない ＝ 予約が過大"
+                );
+            }
+        }
     }
 
     /// 縦は帯の中央。
