@@ -290,11 +290,29 @@ impl LayoutController {
         }
     }
 
+    /// アクティブペインの**コンテンツビュー**へフォーカスを戻す。
+    ///
+    /// 一覧とホーム（#681）は同じ矩形に重なり、`home://` を表示している間は一覧が隠れている。
+    /// 常に一覧へ戻すと、ホームをクリックした後にダイアログを閉じる・レイアウトが変わる・
+    /// タブを閉じる等でフォーカスが**見えない一覧**へ移り、ホームの矢印／Enter／Space が
+    /// 効かなくなる。行き先は現在地で決める。
     pub fn restore_listview_focus(state: &WindowState) {
-        if let Some(lv) = &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
-            .active_tab()
-            .list_view
+        Self::focus_content_view(state, state.ui.pane_manager.active_pane_index);
+    }
+
+    /// `pane_index` のコンテンツビュー（ホーム表示中はホームビュー、それ以外は一覧）へ
+    /// フォーカスを移す。
+    pub fn focus_content_view(state: &WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        if super::HomeController::is_home(pane.get_current_path())
+            && let Some(hv) = &pane.home_view
         {
+            hv.set_focus();
+            return;
+        }
+        if let Some(lv) = &pane.active_tab().list_view {
             lv.set_focus();
         }
     }

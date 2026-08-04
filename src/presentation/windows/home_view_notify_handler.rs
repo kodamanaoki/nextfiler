@@ -9,7 +9,9 @@
 
 use crate::presentation::components::home_view::{HVN_GOT_FOCUS, HVN_ITEM_ACTIVATED};
 use crate::presentation::constants::id;
-use crate::presentation::windows::window_state::{HomeController, StatusUiController, WindowState};
+use crate::presentation::windows::window_state::{
+    FocusedPane, HomeController, StatusUiController, WindowState,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::NMHDR;
 
@@ -47,6 +49,14 @@ pub unsafe fn handle(
         }
         HVN_GOT_FOCUS => {
             state.ui.pane_manager.active_pane_index = pane_index;
+            // 一覧と同じフォーカス追跡へ載せる（#681）。載せないと、`last_focused_pane` が
+            // 前のまま／`last_focused_hwnd` が隠れた一覧のままになり、ダイアログを閉じた後の
+            // 復元やアドレスバーからの Tab 復帰が**見えない一覧**へ飛ぶ。
+            //
+            // `FocusedPane` は「ツリーか、ペインのコンテンツか」の 2 択で、ホームは後者。
+            // どちらの窓へ戻すかは `LayoutController::focus_content_view` が現在地で決める。
+            state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+            state.ui.last_focused_hwnd = Some(unsafe { (*(lparam.0 as *const NMHDR)).hwndFrom });
             StatusUiController::update_ui_state(state);
             Some(LRESULT(0))
         }

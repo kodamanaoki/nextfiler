@@ -735,8 +735,10 @@ impl DirectoryListingController {
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.set_focus();
                 }
-            } else if let Some(lv) = &state.ui.pane_manager.panes[pane_idx].active_tab().list_view {
-                lv.set_focus();
+            } else {
+                // 遷移先が `home://` なら一覧は隠れている。行き先の判断は
+                // `focus_content_view` に委ねる（隠れたビューへフォーカスしない, #681）。
+                super::LayoutController::focus_content_view(state, pane_idx);
             }
         }
 

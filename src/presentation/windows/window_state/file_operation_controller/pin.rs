@@ -95,11 +95,12 @@ impl FileOperationController {
     }
 }
 
-/// `pinned://` を表示中のペインを再列挙する（#657 レビュー）。
+/// ピンを表示している場所——`pinned://` のペインと**ホーム画面**——を追従させる（#657 / #681）。
 ///
 /// ピン一覧は疑似 FS の合成ビューでファイル監視が効かない（`pinned://` は絶対パスでないため
-/// watcher 登録対象外）ので、追加/解除のたびにツリーの差分更新と同時に ListView 側も
-/// 明示的に追従させる。
+/// watcher 登録対象外）ので、追加/解除のたびにツリーの差分更新と同時にこちらも明示的に
+/// 追従させる。ホーム（#681）はピンをカードで持つので同じ扱いが要る——呼ばないと、
+/// `home://` を開いたまま別ペインやツリーからピンを増減してもカードが古いままになる。
 fn refresh_pinned_listings(state: &mut WindowState) {
     let targets: Vec<usize> = (0..state.ui.pane_manager.panes.len())
         .filter(|&i| {
@@ -111,6 +112,8 @@ fn refresh_pinned_listings(state: &mut WindowState) {
     for i in targets {
         let _ = NavigationController::refresh_pane(state, i, None);
     }
+    let window = state.ui.main_window.unwrap_or(HWND(std::ptr::null_mut()));
+    crate::presentation::windows::window_state::HomeController::request_reload(state, window);
 }
 
 /// ピンの増減をタスクバーのジャンプリスト「ピン留め」へ反映する（#799）。

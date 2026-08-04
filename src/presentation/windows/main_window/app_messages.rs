@@ -342,6 +342,7 @@ pub unsafe fn handle(
                 if !state_ptr.is_null() {
                     crate::presentation::windows::window_state::HomeController::handle_loaded(
                         unsafe { &mut *state_ptr },
+                        hwnd,
                         pane_index,
                         *content,
                     );

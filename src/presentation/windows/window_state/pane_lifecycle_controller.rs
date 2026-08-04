@@ -227,7 +227,30 @@ impl PaneLifecycleController {
                                     );
                                 }
                             }
+                            // ホームビュー（#681）も同様に採番し直す。`home_view_notify_handler`
+                            // は ID からペイン番号を引くため、`HOME_VIEW_2` のままだと昇格後の
+                            // カードのクリック／Enter が存在しない pane 1 へ送られて何も開かず、
+                            // フォーカス通知も不正な active index を立てる。
+                            if let Some(hv) = &pane.home_view {
+                                SetWindowLongPtrW(
+                                    hv.handle(),
+                                    GWLP_ID,
+                                    crate::presentation::constants::id::HOME_VIEW_1 as isize,
+                                );
+                            }
                         }
+                    }
+
+                    // ホームの読み込み状態はペイン番号で持っている。昇格でペイン番号が
+                    // 変わるので一緒に移す（残すと、昇格後のペインが「収集中」の印を
+                    // 引き継げず二重に走る／完了通知を取りこぼす）。
+                    if removed_index == 0 {
+                        state.ui.home_load.remove(&0);
+                        if let Some(load) = state.ui.home_load.remove(&1) {
+                            state.ui.home_load.insert(0, load);
+                        }
+                    } else {
+                        state.ui.home_load.remove(&removed_index);
                     }
 
                     state.ui.pane_manager.active_pane_index = 0;

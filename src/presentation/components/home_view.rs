@@ -31,13 +31,14 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{NMHDR, WM_MOUSELEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetDlgCtrlID, GetParent, GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SIZE,
-    WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VSCROLL,
+    GetDlgCtrlID, GetParent, GetWindowLongPtrW, HMENU, IDC_ARROW, IsWindowVisible, LoadCursorW,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT,
+    WM_SETFOCUS, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -291,6 +292,18 @@ impl HomeView {
         self.state.relayout();
         event_handler::update_scrollbar(self.handle, &self.state);
         self.invalidate();
+    }
+
+    /// キーボードフォーカスをこのビューへ移す。
+    ///
+    /// 非表示のうちは何もしない。`SetFocus` は隠れたウィンドウにも通るため、ホームを
+    /// 表示していないのに呼ぶと**見えないビューが矢印キーを食う**。
+    pub fn set_focus(&self) {
+        unsafe {
+            if IsWindowVisible(self.handle).as_bool() {
+                let _ = SetFocus(Some(self.handle));
+            }
+        }
     }
 
     /// 表示/非表示を切り替える（一覧ビューとの入れ替え）。
