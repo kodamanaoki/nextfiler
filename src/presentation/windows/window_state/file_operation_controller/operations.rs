@@ -3786,7 +3786,8 @@ mod tests {
         use std::sync::Arc;
         use windows::Win32::Foundation::HWND;
 
-        let state_with = |pin: &str| pinned_source_state(Arc::new(MockFileSystem::new(vec![])), pin);
+        let state_with =
+            |pin: &str| pinned_source_state(Arc::new(MockFileSystem::new(vec![])), pin);
 
         // 前提: ソースペインの現在 FS が読み取り専用でなければ、本テストは何も検出しない。
         {
@@ -3800,51 +3801,71 @@ mod tests {
             );
         }
 
-        // (ピン, Ctrl, Shift, ドロップ効果, 期待するカーソル, 投入されるか, 説明)
-        let cases: &[(&str, bool, bool, DropEffectKind, Option<DropEffectKind>, bool, &str)] = &[
-            (
-                LOCAL_PIN,
-                false,
-                true,
-                DropEffectKind::Move,
-                Some(DropEffectKind::Move),
-                true,
-                "ローカルピンは move できる（ペイン FS を読むとカーソルだけが不可になる）",
-            ),
-            (
-                LOCAL_PIN,
-                true,
-                false,
-                DropEffectKind::Copy,
-                Some(DropEffectKind::Copy),
-                true,
-                "ローカルピンの copy は従来どおり可（対照）",
-            ),
-            (
-                CLOUD_PIN,
-                false,
-                true,
-                DropEffectKind::Move,
-                None,
-                false,
-                "クラウドピンは転送元にできない（move）",
-            ),
-            (
-                CLOUD_PIN,
-                true,
-                false,
-                DropEffectKind::Copy,
-                None,
-                false,
-                "クラウドピンは copy も不可（ペイン FS を読むとカーソルだけが可になる）",
-            ),
+        struct Case {
+            pin: &'static str,
+            /// カーソル側の修飾キー。投入側は確定済みの `effect` を受け取るため、
+            /// 同じ操作になるよう `ctrl`/`shift` と `effect` を対で書く。
+            ctrl: bool,
+            shift: bool,
+            effect: DropEffectKind,
+            cursor: Option<DropEffectKind>,
+            submitted: bool,
+            why: &'static str,
+        }
+
+        let cases = &[
+            Case {
+                pin: LOCAL_PIN,
+                ctrl: false,
+                shift: true,
+                effect: DropEffectKind::Move,
+                cursor: Some(DropEffectKind::Move),
+                submitted: true,
+                why: "ローカルピンは move できる（ペイン FS を読むとカーソルだけが不可になる）",
+            },
+            Case {
+                pin: LOCAL_PIN,
+                ctrl: true,
+                shift: false,
+                effect: DropEffectKind::Copy,
+                cursor: Some(DropEffectKind::Copy),
+                submitted: true,
+                why: "ローカルピンの copy は従来どおり可（対照）",
+            },
+            Case {
+                pin: CLOUD_PIN,
+                ctrl: false,
+                shift: true,
+                effect: DropEffectKind::Move,
+                cursor: None,
+                submitted: false,
+                why: "クラウドピンは転送元にできない（move）",
+            },
+            Case {
+                pin: CLOUD_PIN,
+                ctrl: true,
+                shift: false,
+                effect: DropEffectKind::Copy,
+                cursor: None,
+                submitted: false,
+                why: "クラウドピンは copy も不可（ペイン FS を読むとカーソルだけが可になる）",
+            },
         ];
 
         // 投入経路に入ったかは `current_op_label` が**消費されたか**で見る（`submit_transfer` が
         // 先頭で `take()` する）。テスト状態は `job_manager: None` なのでジョブは走らない。
         const SENTINEL: &str = "not-submitted";
 
-        for (pin, ctrl, shift, effect, cursor, submitted, why) in cases {
+        for Case {
+            pin,
+            ctrl,
+            shift,
+            effect,
+            cursor,
+            submitted,
+            why,
+        } in cases
+        {
             let mut state = state_with(pin);
             assert_eq!(
                 FileOperationController::drop_effect_at(
