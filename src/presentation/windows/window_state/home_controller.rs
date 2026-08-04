@@ -91,16 +91,30 @@ impl HomeController {
             .spawn(move || {
                 // `.lnk` の解決（`IShellLinkW`）とシェル表示名の取得に COM が要る。
                 let _com = crate::infrastructure::com_scope::ComScope::new();
-                let content = collect_content(&local_fs, &pinned);
+                let post = |content: HomeContent| {
+                    if hwnd_raw != 0 {
+                        post_app_message(
+                            HWND(hwnd_raw as *mut _),
+                            AppMessage::HomeContentLoaded {
+                                pane_index,
+                                content: Box::new(content),
+                            },
+                        );
+                    }
+                };
+
+                // 1 通目: 容量抜きのカード。**容量を待たない。**
+                // `GetDiskFreeSpaceExW` はコールドの NAS で実測 5.8 秒（#881）かかり、
+                // 揃うまで出さないとその間ホームが「読み込み中…」のままになる（実機で 9 秒
+                // 待っても出ないことがあった）。カードは先に出し、バーだけ遅れて載せる。
+                let sources = collect_sources(&local_fs, &pinned);
+                post(sources.to_content(&HashMap::new()));
+
+                // 2 通目: 容量入り。並びは変わらないので、ビューはスクロール位置を保つ。
+                let capacities = probe_capacities(&sources.drives);
                 in_flight.store(false, Ordering::SeqCst);
-                if hwnd_raw != 0 {
-                    post_app_message(
-                        HWND(hwnd_raw as *mut _),
-                        AppMessage::HomeContentLoaded {
-                            pane_index,
-                            content: Box::new(content),
-                        },
-                    );
+                if !capacities.is_empty() {
+                    post(sources.to_content(&capacities));
                 }
             })
             .is_ok();
@@ -178,11 +192,33 @@ impl HomeController {
     }
 }
 
-/// 3 つの供給元から中身を集める（**背景スレッドで実行される**）。
-fn collect_content(
+/// 3 つの供給元から集めた素材（**背景スレッドで実行される**）。
+///
+/// 容量の有無だけが違う内容を 2 度組み立てるため、素材は 1 度だけ集めて持ち回る。
+struct HomeSources {
+    drives: Vec<crate::domain::FileItem>,
+    pinned: Vec<crate::domain::FileItem>,
+    recent: Vec<crate::domain::FileItem>,
+    /// カードの通し番号順（レイアウトのフラット順と同じ）のアイコン索引。
+    icons: Vec<i32>,
+}
+
+impl HomeSources {
+    /// 与えた容量表で表示内容を組み立てる。
+    fn to_content(&self, capacities: &HashMap<String, (u64, u64)>) -> HomeContent {
+        HomeContent {
+            loaded: true,
+            model: build_home_model(&self.drives, capacities, &self.pinned, &self.recent),
+            icons: self.icons.clone(),
+        }
+    }
+}
+
+/// 3 つの供給元とアイコンを集める（**背景スレッドで実行される**）。容量は含まない。
+fn collect_sources(
     local_fs: &Arc<dyn crate::domain::FileSystem>,
     pinned: &Option<Arc<crate::application::pinned_folder_manager::PinnedFolderManager>>,
-) -> HomeContent {
+) -> HomeSources {
     use crate::infrastructure::drives_root_filesystem::build_drives_children;
     use crate::infrastructure::pinned_root_filesystem::build_pinned_children;
     use crate::infrastructure::recent_files::list_recent_files;
@@ -191,29 +227,35 @@ fn collect_content(
     let pinned_items = build_pinned_children(pinned);
     let recent = list_recent_files(MAX_RECENT_CARDS);
 
-    // 容量はここで**同期に**取る。UI スレッドではないので待ってよく、カードは容量が
-    // 揃った状態で一度に出るほうが良い（遅れて数字だけ現れると読み直しに見える）。
-    // 未準備メディア・切断済みドライブでのブロックは `with_fail_critical_errors` が抑える。
-    let capacities: HashMap<String, (u64, u64)> =
-        crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
-            drives
-                .iter()
-                .filter_map(|item| {
-                    let path = item.path.clone();
-                    crate::presentation::utils::disk_free_total(&path)
-                        .map(|value| (path.to_string_lossy().to_string(), value))
-                })
-                .collect()
-        });
-
-    let model = build_home_model(&drives, &capacities, &pinned_items, &recent);
-    // アイコンはカードの通し番号順（レイアウトのフラット順と同じ）に解決する。
-    let icons = model
+    // アイコンは容量に依らないので 1 度だけ解決する。順序はカードの通し番号順
+    // （＝ `build_home_model` が並べる順）でなければならない。
+    let icons = build_home_model(&drives, &HashMap::new(), &pinned_items, &recent)
         .sections
         .iter()
         .flat_map(|section| section.cards.iter())
         .map(|card| crate::infrastructure::system_icon::get_file_icon(&card.target).index)
         .collect();
 
-    HomeContent { model, icons }
+    HomeSources {
+        drives,
+        pinned: pinned_items,
+        recent,
+        icons,
+    }
+}
+
+/// ドライブごとの `(空き, 総容量)` を取る（**背景スレッドで実行される**）。
+///
+/// 取れなかったドライブは載せない（＝バーも数値も出さない）。未準備メディア・切断済み
+/// マップドライブでのダイアログ／長い待ちは `with_fail_critical_errors` が抑える。
+fn probe_capacities(drives: &[crate::domain::FileItem]) -> HashMap<String, (u64, u64)> {
+    crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+        drives
+            .iter()
+            .filter_map(|item| {
+                crate::presentation::utils::disk_free_total(&item.path)
+                    .map(|value| (item.path.to_string_lossy().to_string(), value))
+            })
+            .collect()
+    })
 }

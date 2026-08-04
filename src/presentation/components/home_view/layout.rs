@@ -59,9 +59,14 @@ impl HomeMetrics {
             section_gap: scale(SECTION_GAP),
             card_gap: scale(CARD_GAP),
             card_radius: scale(CARD_RADIUS),
-            drive_card: (scale(232), scale(84)),
-            folder_card: (scale(176), scale(52)),
-            file_card: (scale(232), scale(52)),
+            // 幅は「1 ペインに 2 枚並ぶこと」を下限に実測で決めた。単一ペイン・150% DPI・
+            // 1024px 幅の窓で、ビューのクライアント幅は 749px、そこから**縦スクロールバー**
+            // （実測 26px）とページ余白 60px を引いて内容幅が 663px（論理 442px）になる。
+            // 232px でも 220px でも 2 枚目が入らず 1 列に落ちた（スクロールバーぶんを
+            // 見落としていた）。210px なら 2 枚（210*2 + 間隔 10 = 430 ≤ 442）収まる。
+            drive_card: (scale(210), scale(84)),
+            folder_card: (scale(168), scale(52)),
+            file_card: (scale(210), scale(52)),
         }
     }
 
@@ -350,6 +355,27 @@ mod tests {
         HomeMetrics::scaled(|v| v)
     }
 
+    /// ドライブカードが 1 行 4 枚並ぶビューポート幅。
+    ///
+    /// 内容幅 = 1000 - 20*2 = 960、`(960 + 10) / (210 + 10)` = 4。折り返しと上下移動の
+    /// テストはこの「4 枚/行」を前提に書いてあるので、**カード幅を変えたらここで揃える**
+    /// （下の [`four_cards_per_row_at_the_test_width`] が前提そのものを検査する）。
+    const FOUR_COLUMN_WIDTH: i32 = 1000;
+
+    /// テストの前提（1 行 4 枚）が成り立っていること。これが崩れると、折り返し・上下移動の
+    /// テストが**別の配置を検査したまま緑**になる。
+    #[test]
+    fn four_cards_per_row_at_the_test_width() {
+        let m = model(vec![section(HomeSectionId::Drives, 4)]);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
+        let row0 = l.cards[0].rect.y;
+        assert_eq!(
+            l.cards.iter().filter(|c| c.rect.y == row0).count(),
+            4,
+            "テスト幅で 1 行 4 枚になっていない"
+        );
+    }
+
     fn card(title: &str, kind: HomeCardKind) -> HomeCard {
         HomeCard {
             title: title.to_string(),
@@ -386,7 +412,7 @@ mod tests {
             section(HomeSectionId::Drives, 2),
             section(HomeSectionId::Pinned, 3),
         ]);
-        let l = layout(&m, &metrics(), 1200);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         assert_eq!(l.cards.len(), 5);
         assert_eq!(
             l.cards.iter().map(|c| c.card_index).collect::<Vec<_>>(),
@@ -396,12 +422,11 @@ mod tests {
         assert_eq!(l.cards[2].index_in_section, 0);
     }
 
-    /// 幅が足りなくなったら折り返す。内容幅 = 1200 - 20*2 = 1160、ドライブカード 232 + 間隔 10
-    /// → (1160+10)/242 = 4 枚/行。
+    /// 幅が足りなくなったら折り返す（1 行 4 枚 = [`FOUR_COLUMN_WIDTH`]）。
     #[test]
     fn cards_wrap_at_the_viewport_width() {
         let m = model(vec![section(HomeSectionId::Drives, 6)]);
-        let l = layout(&m, &metrics(), 1200);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         let row0_y = l.cards[0].rect.y;
         assert!(
             l.cards[..4].iter().all(|c| c.rect.y == row0_y),
@@ -428,7 +453,7 @@ mod tests {
             section(HomeSectionId::Drives, 1),
             section(HomeSectionId::Pinned, 1),
         ]);
-        let l = layout(&m, &metrics(), 1200);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         assert_eq!(
             (l.cards[0].rect.width, l.cards[0].rect.height),
             metrics().drive_card
@@ -447,7 +472,7 @@ mod tests {
             section(HomeSectionId::Pinned, 1),
         ]);
         let met = metrics();
-        let l = layout(&m, &met, 1200);
+        let l = layout(&m, &met, FOUR_COLUMN_WIDTH);
         let last_drive_bottom = l.cards[..5]
             .iter()
             .map(|c| c.rect.y + c.rect.height)
@@ -467,7 +492,7 @@ mod tests {
     /// 空のモデルでもレイアウトは成立する（プレースホルダーだけを出す状態）。
     #[test]
     fn an_empty_model_has_no_cards() {
-        let l = layout(&HomeModel::default(), &metrics(), 1200);
+        let l = layout(&HomeModel::default(), &metrics(), FOUR_COLUMN_WIDTH);
         assert!(l.cards.is_empty() && l.headers.is_empty());
         assert!(l.content_height > 0, "余白ぶんの高さは残る");
     }
@@ -476,7 +501,7 @@ mod tests {
     #[test]
     fn hit_test_accounts_for_scrolling() {
         let m = model(vec![section(HomeSectionId::Drives, 2)]);
-        let l = layout(&m, &metrics(), 1200);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         let r = l.cards[0].rect;
         assert_eq!(l.hit_test(r.x + 1, r.y + 1, 0), Some(0));
         // 同じ画面座標でも、下へスクロールしていれば別の（あるいは無い）位置を指す。
@@ -491,7 +516,7 @@ mod tests {
     #[test]
     fn vertical_movement_picks_the_nearest_card_in_the_next_row() {
         let m = model(vec![section(HomeSectionId::Drives, 6)]); // 4 枚/行
-        let l = layout(&m, &metrics(), 1200);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         // 1 行目の 2 枚目（index 1）の真下は 2 行目の 2 枚目（index 5）。
         assert_eq!(l.vertical_neighbor(1, true), Some(5));
         assert_eq!(l.vertical_neighbor(5, false), Some(1));
@@ -504,7 +529,7 @@ mod tests {
     #[test]
     fn vertical_movement_falls_back_to_the_closest_card_in_a_short_row() {
         let m = model(vec![section(HomeSectionId::Drives, 5)]); // 2 行目は 1 枚だけ
-        let l = layout(&m, &metrics(), 1200);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         assert_eq!(
             l.vertical_neighbor(3, true),
             Some(4),
@@ -516,7 +541,7 @@ mod tests {
     #[test]
     fn reveal_offset_moves_the_minimum_amount() {
         let m = model(vec![section(HomeSectionId::Drives, 12)]);
-        let l = layout(&m, &metrics(), 1200);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         let viewport = 200;
         let max = (l.content_height - viewport).max(0);
         // 先頭は見えている。
@@ -625,7 +650,7 @@ mod tests {
     #[test]
     fn a_card_taller_than_the_viewport_is_aligned_to_its_top() {
         let m = model(vec![section(HomeSectionId::Drives, 3)]);
-        let l = layout(&m, &metrics(), 1200);
+        let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         let rect = l.card_rect(0).unwrap();
         let viewport = rect.height / 2;
         assert_eq!(l.reveal_offset(0, 0, viewport, l.content_height), rect.y);

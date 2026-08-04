@@ -70,13 +70,20 @@ unsafe fn paint_into(hdc: HDC, client: &RECT, state: &HomeViewState) {
         let dpi = state.dpi.get();
         let scale = move |v: i32| v * dpi as i32 / 96;
 
-        // カードが 1 枚も無い＝読み込み前・本当に空。中央に一言だけ出す（#897 のリスト
-        // プレースホルダーと同じ考え方で、無反応に見せない）。
+        // カードが 1 枚も無いときは中央に一言だけ出す（#897 のリストプレースホルダーと同じ
+        // 考え方で、無反応に見せない）。**収集中と「本当に空」を区別する**——収集は NAS を
+        // 含む構成で 5 秒前後かかり、その間「表示できる項目がありません」と言い切ると直後に
+        // カードが現れて嘘になる。
         if content.model.sections.is_empty() {
+            let message = if content.loaded {
+                crate::fl!("home-empty")
+            } else {
+                crate::fl!("placeholder-loading")
+            };
             draw_text(
                 hdc,
                 state.header_font.get(),
-                &crate::fl!("home-empty"),
+                &message,
                 *client,
                 colors.subtext_color,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,

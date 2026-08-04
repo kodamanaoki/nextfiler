@@ -236,14 +236,19 @@ impl HomeView {
         self.handle
     }
 
-    /// 表示内容を差し替える。配置を作り直し、スクロールは先頭へ戻す。
+    /// 表示内容を差し替える。配置を作り直す。
     ///
-    /// スクロール位置を残さないのは、中身が丸ごと入れ替わったあとの px 位置に意味が無いため
-    /// （同じ場所を指し続けるわけではない）。
+    /// **並んでいるカードが同じなら、スクロール位置とフォーカスは保つ。** 中身の収集は
+    /// 2 段階で届く（先にカード、あとから容量, #681）ため、2 通目で毎回先頭へ戻すと、
+    /// 読み始めた画面が数秒後に勝手に巻き戻る。カードの並びが変わったとき（別の読み込み・
+    /// ドライブのホットプラグ）は px 位置に意味が無いので先頭へ戻す。
     pub fn set_content(&self, content: HomeContent) {
+        let same_cards = targets_of(&self.state.content.borrow()) == targets_of(&content);
         *self.state.content.borrow_mut() = content;
-        self.state.scroll_offset.set(0);
-        self.state.focused_card.set(None);
+        if !same_cards {
+            self.state.scroll_offset.set(0);
+            self.state.focused_card.set(None);
+        }
         self.state.relayout();
         event_handler::update_scrollbar(self.handle, &self.state);
         self.invalidate();
@@ -305,6 +310,20 @@ impl HomeView {
             let _ = InvalidateRect(Some(self.handle), None, false);
         }
     }
+}
+
+/// 並んでいるカードの同一性を表す鍵（セクション順・カード順の行き先の列）。
+///
+/// 容量だけが違う 2 通目の内容を「同じ並び」と判定するために、行き先だけを見る
+/// （[`HomeView::set_content`] がスクロール位置を保つかの判断に使う）。
+fn targets_of(content: &HomeContent) -> Vec<&std::path::Path> {
+    content
+        .model
+        .sections
+        .iter()
+        .flat_map(|s| s.cards.iter())
+        .map(|c| c.target.as_path())
+        .collect()
 }
 
 impl Drop for HomeView {

@@ -16,6 +16,14 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 /// モデル構築と一緒に背景スレッドで済ませ、UI スレッドは描くだけにする（#1198 の教訓）。
 #[derive(Debug, Clone, Default)]
 pub struct HomeContent {
+    /// 一度でも収集が終わったか。**既定は `false`**（＝まだ何も読んでいない）。
+    ///
+    /// 「まだ読んでいない」と「読んだ結果カードが 1 枚も無い」を区別するために持つ。区別が
+    /// 無いと、収集中（実測: NAS を含む構成で 5 秒前後）ずっと「表示できる項目がありません」と
+    /// 出てしまい、直後にカードが現れる。収集は
+    /// [`collect_content`](crate::presentation::windows::window_state::home_controller) が
+    /// 必ず `true` にして返す。
+    pub loaded: bool,
     pub model: HomeModel,
     /// カードの**通し番号**（[`layout`](super::layout) と同じフラット順）に対応するアイコン索引。
     /// モデルのカード数と長さが揃わない場合、足りないぶんは既定アイコンで描く。
