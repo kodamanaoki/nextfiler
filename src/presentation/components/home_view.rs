@@ -1,0 +1,295 @@
+//! ホームビュー（#681）。`home://` で表示するカード型のホーム画面。
+//!
+//! Explorer の「ホーム」/ Files の「Home」に相当する画面で、ドライブ（容量バー付き）・
+//! ピン留め・最近のファイルをカードで並べ、**クリック 1 回でその場所へ移動する**。
+//!
+//! # なぜ一覧ビューと別の窓なのか
+//!
+//! [`ItemListView`](crate::presentation::itemviews::item_list_view) は「同じ形の行／セルが
+//! 均一に並ぶ」前提で選択・D&D・インライン編集・UIA・列ヘッダーが組まれている。ホームは
+//! セクション見出しを挟んだ**寸法の違うカード**の集まりで、選択もドラッグもリネームもしない。
+//! 既存ビューへモードを足すと、その全経路にホーム専用の分岐が入る。そこで Issue #681 の方針
+//! どおり、コマンドバー（#677）／パンくず（#676）／DriveBar（#832）と同じ流儀の**自前描画の
+//! 子ウィンドウ**として独立させ、ペインの中で一覧ビューと入れ替えて見せる。
+//!
+//! # 中身の供給
+//!
+//! 表示内容（[`HomeContent`]）は**呼び出し側が背景スレッドで作って渡す**。ドライブ列挙・
+//! ピンの表示名解決・Recent の `.lnk` 解決・アイコン解決・容量取得はいずれも切断ドライブや
+//! ネットワーク共有でブロックしうる（`Path::exists()` が SMB で最大 47 秒待った実測がある,
+//! #1198）。このビューは受け取った内容を描くだけで、自分からファイルシステムへは触らない。
+//!
+//! # 親への通知
+//!
+//! カードが活性化されたら [`HVN_ITEM_ACTIVATED`] を `WM_NOTIFY` で送る。親は
+//! [`HomeView::activated_target`] で行き先を引き取り、通常のナビゲーション経路へ流す。
+
+use crate::presentation::theme::{HomeColors, TextStyle, Theme};
+use std::path::PathBuf;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{HBRUSH, InvalidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{NMHDR, WM_MOUSELEAVE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetDlgCtrlID, GetParent, GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW,
+    SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SIZE,
+    WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VSCROLL,
+};
+use windows::core::w;
+
+pub mod layout;
+mod event_handler;
+mod renderer;
+mod state;
+
+pub use state::HomeContent;
+use event_handler::KeyOutcome;
+use state::HomeViewState;
+
+/// ウィンドウクラス名。
+const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerHomeView");
+
+/// カードが活性化された（クリック / Enter / Space）。親は通知元から
+/// [`HomeView::activated_target`] で行き先を引き取り、ナビゲーションへ流す。
+///
+/// 値は [`ItemListView`](crate::presentation::itemviews::item_list_view) の `ILVN_*`
+/// （`0x1B00` 台）と衝突しない帯を使う。
+pub const HVN_ITEM_ACTIVATED: u32 = 0x1C00;
+/// このビューがキーボードフォーカスを得た。親はアクティブペインを切り替える
+/// （`ILVN_GOT_FOCUS` と同じ役割）。
+pub const HVN_GOT_FOCUS: u32 = 0x1C01;
+
+/// ホーム画面の子ウィンドウ。
+pub struct HomeView {
+    handle: HWND,
+    state: Box<HomeViewState>,
+}
+
+impl HomeView {
+    pub fn new(parent: HWND, id: i32, theme: &Theme) -> Result<Self, windows::core::Error> {
+        let handle = unsafe { Self::create_window(parent, id)? };
+
+        let mut state = Box::new(HomeViewState::new());
+        unsafe {
+            SetWindowLongPtrW(
+                handle,
+                GWLP_USERDATA,
+                state.as_mut() as *mut HomeViewState as isize,
+            );
+        }
+
+        // 支援技術向けの名前（#802）。カード単位の公開は後続（#1222 の自前描画バーと同様）。
+        crate::presentation::accessibility::set_accessible_name(handle, &crate::fl!("tree-home"));
+
+        let view = Self { handle, state };
+        view.apply_theme(theme);
+        Ok(view)
+    }
+
+    unsafe fn create_window(parent: HWND, id: i32) -> Result<HWND, windows::core::Error> {
+        unsafe {
+            let h_instance = GetModuleHandleW(None)?;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(Self::wnd_proc),
+                hInstance: h_instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                // 全面を WM_PAINT で塗るため背景ブラシは持たない（`WM_ERASEBKGND` も潰す）。
+                hbrBackground: HBRUSH(std::ptr::null_mut()),
+                lpszClassName: CLASS_NAME,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc); // 既登録エラーは無視
+
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                CLASS_NAME,
+                w!(""),
+                // 生成時は非表示。`home://` を表示するときだけ一覧ビューと入れ替える。
+                WINDOW_STYLE(WS_CHILD.0 | WS_CLIPSIBLINGS.0 | WS_VSCROLL.0),
+                0,
+                0,
+                0,
+                0,
+                Some(parent),
+                Some(HMENU(id as isize as *mut _)),
+                Some(h_instance.into()),
+                None,
+            )
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *const HomeViewState;
+            if state_ptr.is_null() {
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+            let state = &*state_ptr;
+
+            match message {
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => renderer::paint(window, state),
+                WM_SIZE => event_handler::handle_size(state, window),
+                WM_MOUSEMOVE => event_handler::handle_mouse_move(state, window, lparam),
+                WM_MOUSELEAVE => event_handler::handle_mouse_leave(state, window),
+                WM_LBUTTONDOWN => event_handler::handle_lbutton_down(state, window, lparam),
+                WM_LBUTTONUP => {
+                    if let Some(card) = event_handler::handle_lbutton_up(state, lparam) {
+                        Self::notify_activation(window, state, card);
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSEWHEEL => event_handler::handle_mouse_wheel(state, window, wparam),
+                WM_VSCROLL => event_handler::handle_vscroll(state, window, wparam),
+                WM_GETDLGCODE => event_handler::handle_getdlgcode(),
+                WM_KEYDOWN => match event_handler::handle_key_down(state, window, wparam) {
+                    KeyOutcome::Activate(card) => {
+                        Self::notify_activation(window, state, card);
+                        LRESULT(0)
+                    }
+                    KeyOutcome::Handled => LRESULT(0),
+                    KeyOutcome::Ignored => DefWindowProcW(window, message, wparam, lparam),
+                },
+                WM_SETFOCUS => {
+                    state.focused.set(true);
+                    // フォーカスカードが未設定なら先頭を指す（キーボードだけで触り始められる）。
+                    if state.focused_card.get().is_none() && state.card_count() > 0 {
+                        state.focused_card.set(Some(0));
+                    }
+                    Self::notify_parent(window, HVN_GOT_FOCUS);
+                    event_handler::invalidate(window);
+                    LRESULT(0)
+                }
+                WM_KILLFOCUS => {
+                    state.focused.set(false);
+                    event_handler::invalidate(window);
+                    LRESULT(0)
+                }
+                WM_DESTROY => {
+                    state.release_fonts();
+                    DefWindowProcW(window, message, wparam, lparam)
+                }
+                _ => DefWindowProcW(window, message, wparam, lparam),
+            }
+        }
+    }
+
+    /// 活性化されたカードを状態へ記録してから親へ通知する。
+    ///
+    /// ウィンドウプロシージャは `GWLP_USERDATA` の `&HomeViewState` しか触れず、`HomeView`
+    /// 本体（`&self`）には届かない。そこで `ItemListView` の `take_pending_*` と同じ形で
+    /// 状態へ置き、通知を受けた親が [`Self::take_activated_target`] で引き取る。
+    unsafe fn notify_activation(window: HWND, state: &HomeViewState, card_index: usize) {
+        state.pending_activation.set(Some(card_index));
+        unsafe { Self::notify_parent(window, HVN_ITEM_ACTIVATED) };
+    }
+
+    /// 親へ `WM_NOTIFY` を送る。
+    unsafe fn notify_parent(window: HWND, code: u32) {
+        unsafe {
+            let Ok(parent) = GetParent(window) else {
+                return;
+            };
+            let id = GetDlgCtrlID(window);
+            let mut nmhdr = NMHDR {
+                hwndFrom: window,
+                idFrom: id as usize,
+                code,
+            };
+            SendMessageW(
+                parent,
+                WM_NOTIFY,
+                Some(WPARAM(id as usize)),
+                Some(LPARAM(&mut nmhdr as *mut NMHDR as isize)),
+            );
+        }
+    }
+
+    /// ウィンドウハンドル。
+    pub fn handle(&self) -> HWND {
+        self.handle
+    }
+
+    /// 表示内容を差し替える。配置を作り直し、スクロールは先頭へ戻す。
+    ///
+    /// スクロール位置を残さないのは、中身が丸ごと入れ替わったあとの px 位置に意味が無いため
+    /// （同じ場所を指し続けるわけではない）。
+    pub fn set_content(&self, content: HomeContent) {
+        *self.state.content.borrow_mut() = content;
+        self.state.scroll_offset.set(0);
+        self.state.focused_card.set(None);
+        self.state.relayout();
+        event_handler::update_scrollbar(self.handle, &self.state);
+        self.invalidate();
+    }
+
+    /// 直近に活性化されたカードの行き先を取り出す（1 回だけ取れる）。
+    /// `HVN_ITEM_ACTIVATED` を受けた親が呼ぶ。
+    pub fn take_activated_target(&self) -> Option<PathBuf> {
+        let card_index = self.state.pending_activation.take()?;
+        let content = self.state.content.borrow();
+        let mut seen = 0usize;
+        for section in &content.model.sections {
+            if card_index < seen + section.cards.len() {
+                return Some(section.cards[card_index - seen].target.clone());
+            }
+            seen += section.cards.len();
+        }
+        None
+    }
+
+    /// 配色・DPI・フォントを反映する（テーマ切替・DPI 変更で呼ぶ）。
+    pub fn apply_theme(&self, theme: &Theme) {
+        self.state.colors.set(HomeColors::from_tokens(theme.colors()));
+        self.state.dpi.set(theme.dpi());
+        self.state
+            .metrics
+            .set(layout::HomeMetrics::scaled(|v| theme.scale(v)));
+        self.state.set_fonts(
+            theme.create_text_font(TextStyle::BodyStrong),
+            theme.create_text_font(TextStyle::Caption),
+        );
+        // 寸法が変わったので折り返しから計算し直す。
+        self.state.relayout();
+        event_handler::update_scrollbar(self.handle, &self.state);
+        self.invalidate();
+    }
+
+    /// 表示/非表示を切り替える（一覧ビューとの入れ替え）。
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(self.handle, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    /// 現在の配色（テストと親からの問い合わせ用）。
+    pub fn colors(&self) -> HomeColors {
+        self.state.colors.get()
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.handle), None, false);
+        }
+    }
+}
+
+impl Drop for HomeView {
+    fn drop(&mut self) {
+        unsafe {
+            // 状態は `Box` で自分が持っているので、参照が残らないよう先に切り離す。
+            SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.handle);
+        }
+    }
+}
