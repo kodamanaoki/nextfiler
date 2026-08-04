@@ -291,6 +291,10 @@ impl MainWindow {
                 if filter.process_keydown(&message) {
                     continue;
                 }
+                // ホイールはフォーカスを持つ窓へ届くが、タブバーはフォーカスを取らないので
+                // 帯の上で回しても永久に届かない。カーソル下がタブバーのときだけ宛先を
+                // 振り替える（#1257）。他コントロールの経路はそのまま。
+                crate::presentation::components::tab_control::retarget_wheel(&mut message);
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

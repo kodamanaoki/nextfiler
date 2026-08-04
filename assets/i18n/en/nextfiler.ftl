@@ -960,6 +960,10 @@ acc-name-folder-tree = Folder tree
 acc-name-command-bar = Command bar
 acc-name-drive-bar = Drives
 acc-name-tab-bar = Tabs
+# Names of the tab bar's horizontal scroll chevrons (#1257). They only exist while the tabs do
+# not fit the bar even at their minimum width.
+acc-name-tab-scroll-left = Scroll tabs left
+acc-name-tab-scroll-right = Scroll tabs right
 acc-name-breadcrumb = Path
 acc-name-address-bar = Address
 acc-name-preview-pane = Preview

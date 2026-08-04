@@ -9,10 +9,11 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassExW, SetTimer,
-    SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_ERASEBKGND,
-    WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, RegisterClassExW,
+    SetTimer, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    WindowFromPoint,
 };
 use windows::core::w;
 
@@ -22,6 +23,7 @@ mod event_handler;
 mod layout;
 mod new_tab_button;
 mod renderer;
+mod scroll;
 mod spinner;
 mod state;
 
@@ -32,6 +34,32 @@ const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerTabBar");
 
 /// 読み込み中スピナー（#679）を回す `SetTimer` の ID。
 const SPINNER_TIMER_ID: usize = 1;
+
+/// ドラッグ中に帯の端で送り続ける（#1257）`SetTimer` の ID。
+const DRAG_SCROLL_TIMER_ID: usize = 2;
+
+/// `WM_MOUSEWHEEL` の宛先が「カーソル下のタブバー」になるよう振り替える（#1257）。
+///
+/// **メッセージループ（`MainWindow::run`）から毎メッセージ呼ぶ。** ホイールはフォーカスを持つ
+/// 窓へ届く仕様だが、タブバーは `set_focus` を呼ばれる経路が無く**フォーカスを持たない**ので、
+/// バー側で `WM_MOUSEWHEEL` を処理しても永久に届かない。
+///
+/// 振り替えるのはカーソル下がタブバーのときだけ。全コントロールをホバー優先にすると、
+/// 編集欄やコンボまで含めた既存の経路の意味が変わる（それは別の判断）。
+pub(crate) fn retarget_wheel(message: &mut MSG) {
+    if message.message != WM_MOUSEWHEEL {
+        return;
+    }
+    // ホイールの座標はスクリーン座標。
+    let pt = POINT {
+        x: (message.lParam.0 & 0xFFFF) as i16 as i32,
+        y: ((message.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
+    };
+    let under_cursor = unsafe { WindowFromPoint(pt) };
+    if crate::presentation::accessibility::bar::is_class(under_cursor, CLASS_NAME) {
+        message.hwnd = under_cursor;
+    }
+}
 
 pub struct TabControl {
     handle: HWND,
@@ -146,6 +174,9 @@ impl TabControl {
                 // キャプチャを奪われたらドラッグ並べ替えを中止する（#901）。
                 WM_CAPTURECHANGED => event_handler::handle_capture_changed(&mut *state_ptr, window),
                 WM_MBUTTONUP => event_handler::handle_mbutton_up(&*state_ptr, window, lparam),
+                // 帯の横スクロール（#1257）。ここへ届くのは `retarget_wheel` が宛先を
+                // 振り替えた場合だけ（このバーはフォーカスを持たない）。
+                WM_MOUSEWHEEL => event_handler::handle_mouse_wheel(&mut *state_ptr, window, wparam),
                 // 帯の幅はタブの圧縮量（#1255）と + ボタン（#679）の位置に効くので、
                 // 幅を控えるだけでなく配置も作り直す。クラスに `CS_HREDRAW` があるので
                 // 再描画は OS 側が起こす。
@@ -154,6 +185,11 @@ impl TabControl {
                     state.client_width = (lparam.0 & 0xFFFF) as i16 as i32;
                     layout::recompute(state, window);
                     DefWindowProcW(window, message, wparam, lparam)
+                }
+                // ドラッグ中の端送り（#1257）。ポインタが止まっていても進む。
+                WM_TIMER if wparam.0 == DRAG_SCROLL_TIMER_ID => {
+                    event_handler::on_drag_scroll_tick(&mut *state_ptr, window);
+                    LRESULT(0)
                 }
                 // スピナーのコマ送り（#679）。
                 WM_TIMER if wparam.0 == SPINNER_TIMER_ID => {
@@ -183,11 +219,26 @@ impl TabControl {
         self.state.drag = None;
         self.state.pressed_tab_index = None;
         self.state.press_origin = None;
+        // 掴んだ状態を捨てたら端送り（#1257）も止める。残すと帯だけが動き続ける。
+        event_handler::sync_drag_scroll_timer(&mut self.state, self.handle);
     }
 
     fn update_layout(&mut self) {
         layout::recompute(&mut self.state, self.handle);
         self.invalidate();
+    }
+
+    /// 表示順 `index` のタブが窓の中へ入るまで帯を送る（#1257）。
+    ///
+    /// **選択が変わる経路から呼ぶ。** 配置を作り直す
+    /// [`layout::recompute`](layout::recompute) では呼ばない — 背景の列挙がキャプションを
+    /// 書き換えるたびに、手で送った位置が巻き戻ってしまう。
+    fn scroll_into_view(&mut self, index: usize) {
+        let delta = scroll::into_view_delta(&self.state.layouts, &self.state.geometry, index);
+        let target = self.state.scroll_x + delta;
+        if scroll::set_scroll(&mut self.state, target) {
+            self.invalidate();
+        }
     }
 
     /// 読み込み中のタブの有無へタイマーを合わせる（#679）。**`loading` を変えうる操作の後で必ず呼ぶ。**
@@ -300,6 +351,9 @@ impl TabControlOperation for TabControl {
         self.state.hovered_tab_index = None;
         self.state.hovered_close_index = None;
         self.update_layout();
+        // 動かしたタブは見えるところへ（#1257）。端まで運んで落としたタブが、離した途端に
+        // 窓の外へ消えては何が起きたか分からない。
+        self.scroll_into_view(to);
     }
 
     fn set_item_text(&mut self, index: usize, text: &str) {
@@ -351,6 +405,8 @@ impl TabControlOperation for TabControl {
     fn set_current_sel(&mut self, index: usize) {
         if index < self.state.items.len() {
             self.state.selected_index = Some(index);
+            // キーボード（`Ctrl+Tab` 等）で選ばれたタブが窓の外なら送る（#1257）。
+            self.scroll_into_view(index);
             self.invalidate();
         }
     }
@@ -367,9 +423,9 @@ impl TabControlOperation for TabControl {
     }
 
     fn hit_test(&self, pt: POINT) -> Option<usize> {
-        self.state.layouts.iter().position(|l| unsafe {
-            windows::Win32::Graphics::Gdi::PtInRect(&l.tab_rect, pt).as_bool()
-        })
+        // 判定はバー内部のポインタ経路と同じ関門を通す（#1257）。ここを素の矩形走査にすると、
+        // 窓の外で見えていないタブがコンテキストメニューの「閉じる」の対象になる。
+        event_handler::tab_at(&self.state, pt)
     }
 }
 
@@ -387,6 +443,13 @@ impl Drop for TabControl {
                 let _ = KillTimer(Some(self.handle), SPINNER_TIMER_ID);
             }
             self.state.spinner_timer = false;
+        }
+        // ドラッグ中の端送り（#1257）も同様に対称へ畳む。
+        if self.state.drag_scroll_timer {
+            unsafe {
+                let _ = KillTimer(Some(self.handle), DRAG_SCROLL_TIMER_ID);
+            }
+            self.state.drag_scroll_timer = false;
         }
         // アイコンを解放
         for item in &mut self.state.items {
@@ -412,6 +475,7 @@ mod tests {
         TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
     };
     use windows::Win32::Foundation::RECT;
+    use windows::Win32::System::SystemServices::MK_LBUTTON;
 
     /// ここでのテストが前提にする「余裕のある帯」の幅。タブ数枚が自然幅のまま収まる。
     const ROOMY_BAR: i32 = 800;
@@ -728,6 +792,7 @@ mod tests {
             index: 1,
             origin_x: 5,
             dx: 60,
+            pointer_x: 65,
         });
 
         event_handler::handle_capture_changed(&mut tc.state, HWND(std::ptr::null_mut()));
@@ -770,6 +835,7 @@ mod tests {
                 index: 2,
                 origin_x: 5,
                 dx: 60,
+                pointer_x: 65,
             });
 
             match change {
@@ -796,6 +862,7 @@ mod tests {
             index: 0,
             origin_x: 5,
             dx: 200,
+            pointer_x: 205,
         });
 
         tc.move_tab(0, 2);
@@ -826,7 +893,7 @@ mod tests {
 
     /// 最小幅まで詰めても収まらない枚数を狭い帯へ並べたバー（#1255 の圧縮が下限で止まる状態）。
     ///
-    /// この枚数では帯を超えたタブが残るため、+ ボタンの右端クランプ（#679）は今も要る。
+    /// この枚数では横スクロール（#1257）へ切り替わり、シェブロンが出る。
     fn overflowing_bar() -> TabControl {
         let mut tc = make_tab_control();
         tc.state.client_width = 200;
@@ -834,14 +901,47 @@ mod tests {
             tc.insert_tab(i, "T", None);
         }
         assert!(
-            tc.state.layouts.last().unwrap().tab_rect.right > tc.state.client_width,
-            "この幅・枚数ではタブ列が帯を超える前提のヘルパー"
+            tc.state.geometry.overflow && tc.state.geometry.max_scroll > 0,
+            "この幅・枚数ではタブ列が窓を超える前提のヘルパー"
         );
         tc
     }
 
+    fn scroll_button_center(tc: &TabControl, dir: scroll::ScrollDir) -> POINT {
+        center(scroll::button_rect(
+            dir,
+            tc.state.client_width,
+            tc.state.dpi,
+        ))
+    }
+
+    /// `WM_MOUSEWHEEL` の `WPARAM`（上位ワードが回転量）。
+    fn wheel_wparam(delta: i32) -> WPARAM {
+        WPARAM((delta as i16 as u16 as usize) << 16)
+    }
+
+    /// タブ全体が窓の中に収まっているか。
+    fn fully_visible(tc: &TabControl, index: usize) -> bool {
+        let r = tc.state.layouts[index].tab_rect;
+        r.left >= tc.state.geometry.viewport_left && r.right <= tc.state.geometry.viewport_right
+    }
+
+    /// ▶ を 1 回押す。
+    fn click_chevron(tc: &mut TabControl, dir: scroll::ScrollDir) {
+        let pt = lparam_of(scroll_button_center(tc, dir));
+        unsafe {
+            event_handler::handle_lbutton_down(&mut tc.state, tc.handle, pt);
+            event_handler::handle_lbutton_up(&mut tc.state, tc.handle, pt);
+        }
+    }
+
     fn new_tab_rect(tc: &TabControl) -> RECT {
-        new_tab_button::rect_for(&tc.state.layouts, tc.state.client_width, tc.state.dpi)
+        new_tab_button::rect_for(
+            &tc.state.layouts,
+            &tc.state.geometry,
+            tc.state.client_width,
+            tc.state.dpi,
+        )
     }
 
     /// 「+」ボタン（#679）は末尾タブの右に出て、タブとは重ならない。
@@ -877,48 +977,321 @@ mod tests {
         assert!(tc.state.drag.is_none());
     }
 
-    /// タブ列が帯を超えたら + はタブへ重なるが、押せるのは + のまま（#679）。
+    /// 溢れていても + とシェブロンの下にタブは来ない（#1257）。
     ///
-    /// 幅圧縮（#1255）が下限で止まる枚数では、末尾タブへ素直に続けると + ごと画面外へ
-    /// 出てしまう。重なりを許してでも帯の内側へ留める。
+    /// #679 の頃はタブ列が帯いっぱいまで伸びて + へ重なり、「重なりでは + を優先する」規則で
+    /// 凌いでいた。横スクロールでは付属物のぶんを窓から外して確保するので、そもそも重ならない。
     #[test]
-    fn the_new_tab_button_wins_over_a_tab_it_overlaps() {
+    fn the_bar_furniture_never_has_a_tab_underneath() {
         let mut tc = overflowing_bar();
-        let plus = new_tab_rect(&tc);
-        assert!(
-            plus.left < tc.state.layouts.last().unwrap().tab_rect.right,
-            "この幅ではタブへ重なる前提のテスト"
-        );
+        let plus = center(new_tab_rect(&tc));
+        let back = center(scroll::button_rect(
+            scroll::ScrollDir::Left,
+            tc.state.client_width,
+            tc.state.dpi,
+        ));
+        let forward = center(scroll::button_rect(
+            scroll::ScrollDir::Right,
+            tc.state.client_width,
+            tc.state.dpi,
+        ));
 
-        let pt = center(plus);
-        assert!(
-            tc.hit_test(pt).is_some(),
-            "重なった下にはタブが居る（居なければ重なりを検証できない）"
-        );
+        for (name, pt) in [("+", plus), ("◀", back), ("▶", forward)] {
+            assert_eq!(tc.hit_test(pt), None, "{name} の下でタブが当たった");
+            assert_eq!(
+                event_handler::close_target(&tc.state, pt),
+                None,
+                "{name} の中クリックでタブが閉じる"
+            );
+        }
+
+        // 押下でもタブを掴まない（掴むとそのままドラッグ並べ替えが始まる, #901）。
         unsafe {
-            event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(pt));
+            event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(plus));
         }
         assert!(tc.state.pressed_new_tab);
-        assert_eq!(tc.state.pressed_tab_index, None, "下のタブを掴まない");
+        assert_eq!(tc.state.pressed_tab_index, None);
+
+        unsafe {
+            event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(forward));
+        }
+        assert_eq!(tc.state.pressed_scroll, Some(scroll::ScrollDir::Right));
+        assert_eq!(tc.state.pressed_tab_index, None);
+        assert!(!tc.state.pressed_new_tab);
     }
 
-    /// 中クリックも「+」を優先する（#679）。重なった位置でタブを探すと、**見えていないタブ**が
-    /// 中クリックで閉じてしまう。
+    /// 窓の外へ出たタブは掴めないし閉じられない（#1257）。
+    ///
+    /// 配置は窓の外まで続いているので、矩形だけで判定すると**見えていないタブ**が
+    /// 中クリックで閉じる。判定は `tab_at` 1 か所へ寄せてある。
     #[test]
-    fn middle_clicking_the_new_tab_button_targets_no_tab() {
-        let tc = overflowing_bar();
-        let on_plus = center(new_tab_rect(&tc));
+    fn tabs_outside_the_viewport_cannot_be_clicked() {
+        let mut tc = overflowing_bar();
+        // 末尾まで送る ＝ 先頭タブが窓の左外へ出る。
+        let max = tc.state.geometry.max_scroll;
+        assert!(max > 0, "この幅・枚数では送れる前提のテスト");
+        assert!(scroll::set_scroll(&mut tc.state, max));
+
+        let first = tc.state.layouts[0].tab_rect;
         assert!(
-            tc.hit_test(on_plus).is_some(),
-            "重なった下にはタブが居る（居なければ重なりを検証できない）"
+            first.right <= tc.state.geometry.viewport_left,
+            "窓の外に出た"
+        );
+        assert_eq!(tc.hit_test(center(first)), None);
+        assert_eq!(event_handler::close_target(&tc.state, center(first)), None);
+
+        // 窓の中に居るタブは従来どおり当たる。
+        let last = tc.state.layouts.last().unwrap().tab_rect;
+        assert_eq!(tc.hit_test(center(last)), Some(tc.state.items.len() - 1));
+    }
+
+    /// 最小幅でも収まらない枚数でも、**マウスだけでどのタブも選べて閉じられる**（受け入れ条件, #1257）。
+    ///
+    /// 送った先で当たり判定と×が付いてくることまで見る。矩形が動くだけで判定が追随しなければ、
+    /// 「見えているのに押せないタブ」が残る。
+    #[test]
+    fn every_tab_becomes_reachable_by_scrolling() {
+        let mut tc = overflowing_bar();
+        let count = tc.state.items.len();
+        assert!(
+            (0..count).any(|i| !fully_visible(&tc, i)),
+            "最初から全部見えているなら到達手段を検証できない"
         );
 
-        assert_eq!(event_handler::close_target(&tc.state, on_plus), None);
-        // + から外れたタブ上なら従来どおり閉じる対象になる。
-        assert_eq!(
-            event_handler::close_target(&tc.state, center(tc.state.layouts[0].tab_rect)),
-            Some(0)
+        let mut selectable = vec![false; count];
+        let mut closable = vec![false; count];
+        loop {
+            for i in 0..count {
+                if !fully_visible(&tc, i) {
+                    continue;
+                }
+                let tab = center(tc.state.layouts[i].tab_rect);
+                let close = center(tc.state.layouts[i].close_btn_rect);
+                selectable[i] |= tc.hit_test(tab) == Some(i);
+                closable[i] |= event_handler::close_target(&tc.state, close) == Some(i);
+            }
+            let before = tc.state.scroll_x;
+            click_chevron(&mut tc, scroll::ScrollDir::Right);
+            if tc.state.scroll_x == before {
+                break; // 末尾まで送り切った
+            }
+        }
+
+        assert!(
+            selectable.iter().all(|&ok| ok),
+            "選べないタブが残った: {selectable:?}"
         );
+        assert!(
+            closable.iter().all(|&ok| ok),
+            "閉じられないタブが残った: {closable:?}"
+        );
+    }
+
+    /// シェブロン 1 回で、切れていたタブがまるごと見える（#1257）。
+    #[test]
+    fn one_chevron_click_reveals_the_next_tab() {
+        let mut tc = overflowing_bar();
+        let cut = (0..tc.state.items.len())
+            .find(|&i| !fully_visible(&tc, i))
+            .expect("切れているタブがある前提");
+
+        click_chevron(&mut tc, scroll::ScrollDir::Right);
+        assert!(fully_visible(&tc, cut), "切れていたタブが出てこない");
+
+        // 戻せば元の位置に戻る（送り量は状態として溜め込むが、行き来は対称）。
+        click_chevron(&mut tc, scroll::ScrollDir::Left);
+        assert_eq!(tc.state.scroll_x, 0);
+    }
+
+    /// 端のシェブロンは無効 ＝ 押しても動かず、hover でも光らない（#1257）。
+    #[test]
+    fn a_chevron_at_the_end_neither_scrolls_nor_lights_up() {
+        let mut tc = overflowing_bar();
+        let back = lparam_of(scroll_button_center(&tc, scroll::ScrollDir::Left));
+
+        // 先頭では ◀ が無効。
+        unsafe {
+            event_handler::handle_mouse_move(
+                &mut tc.state,
+                tc.handle,
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                back,
+            );
+        }
+        assert_eq!(tc.state.hovered_scroll, None, "無効なのに光った");
+        click_chevron(&mut tc, scroll::ScrollDir::Left);
+        assert_eq!(tc.state.scroll_x, 0);
+
+        // 送った後は有効になる。
+        let max = tc.state.geometry.max_scroll;
+        assert!(scroll::set_scroll(&mut tc.state, max));
+        unsafe {
+            event_handler::handle_mouse_move(
+                &mut tc.state,
+                tc.handle,
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                back,
+            );
+        }
+        assert_eq!(tc.state.hovered_scroll, Some(scroll::ScrollDir::Left));
+
+        // 末尾では ▶ が無効。
+        click_chevron(&mut tc, scroll::ScrollDir::Right);
+        assert_eq!(tc.state.scroll_x, max);
+    }
+
+    /// ホイールで送れて、両端で止まる（#1257）。
+    #[test]
+    fn the_wheel_scrolls_the_strip_and_stops_at_both_ends() {
+        let mut tc = overflowing_bar();
+        unsafe {
+            event_handler::handle_mouse_wheel(&mut tc.state, tc.handle, wheel_wparam(-120));
+        }
+        assert!(tc.state.scroll_x > 0, "手前へ回しても送られない");
+
+        for _ in 0..20 {
+            unsafe {
+                event_handler::handle_mouse_wheel(&mut tc.state, tc.handle, wheel_wparam(-120));
+            }
+        }
+        assert_eq!(
+            tc.state.scroll_x, tc.state.geometry.max_scroll,
+            "末尾で止まる"
+        );
+
+        for _ in 0..20 {
+            unsafe {
+                event_handler::handle_mouse_wheel(&mut tc.state, tc.handle, wheel_wparam(120));
+            }
+        }
+        assert_eq!(tc.state.scroll_x, 0, "先頭で止まる");
+    }
+
+    /// 窓の外のタブへ切り替えたら、そのタブが見えるところまで送る（#1257）。
+    ///
+    /// `Ctrl+Tab` のようにキーボードから選ばれた場合の経路。選択だけ動いて帯が動かないと、
+    /// どのタブに居るのか分からなくなる。
+    #[test]
+    fn switching_to_a_tab_outside_the_viewport_scrolls_it_into_view() {
+        let mut tc = overflowing_bar();
+        let last = tc.state.items.len() - 1;
+        assert!(
+            !fully_visible(&tc, last),
+            "最初から見えていたら検証にならない"
+        );
+
+        tc.set_current_sel(last);
+        assert!(fully_visible(&tc, last), "末尾タブが窓の外のまま");
+
+        tc.set_current_sel(0);
+        assert!(fully_visible(&tc, 0));
+        assert_eq!(tc.state.scroll_x, 0, "先頭タブなら送りも先頭へ戻る");
+    }
+
+    /// 帯が広がって溢れが解消したら、送りは 0 に戻る（#1257）。
+    ///
+    /// 送り量を溜めたままだと、収まっているのにタブが左へずれて空白が空く。
+    #[test]
+    fn widening_the_bar_rewinds_the_scroll() {
+        let mut tc = overflowing_bar();
+        let max = tc.state.geometry.max_scroll;
+        assert!(scroll::set_scroll(&mut tc.state, max));
+
+        tc.state.client_width = ROOMY_BAR;
+        layout::recompute(&mut tc.state, tc.handle);
+
+        assert!(!tc.state.geometry.overflow, "広げたのに溢れたまま");
+        assert_eq!(tc.state.scroll_x, 0);
+        assert_eq!(tc.state.layouts[0].tab_rect.left, 0, "左端から並び直す");
+    }
+
+    /// 端まで運ぶと帯が送られ、掴んだタブはポインタの下に留まる（#1257 × #901）。
+    ///
+    /// 移動量をクライアント座標の差分で持つと、送りで配置が左へずれたぶん掴んだタブだけが
+    /// 帯と一緒に流れていく。開始点をタブ列座標で持つのはこれを打ち消すため。
+    #[test]
+    fn dragging_past_the_edge_scrolls_the_strip_under_the_grabbed_tab() {
+        let mut tc = overflowing_bar();
+        let grabbed = 0;
+        let start = center(tc.state.layouts[grabbed].tab_rect);
+        unsafe {
+            event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(start));
+        }
+
+        // 窓の右端より外へ運ぶ。
+        let beyond = POINT {
+            x: tc.state.geometry.viewport_right + 20,
+            y: start.y,
+        };
+        unsafe {
+            event_handler::handle_mouse_move(
+                &mut tc.state,
+                tc.handle,
+                WM_MOUSEMOVE,
+                WPARAM(MK_LBUTTON.0 as usize),
+                lparam_of(beyond),
+            );
+        }
+        assert!(tc.state.drag.is_some(), "しきい値を超えたのに掴めていない");
+        assert!(tc.state.drag_scroll_timer, "端に触れたのに送りが始まらない");
+
+        // 掴んだタブを描く位置（丸める前）は送りで動かない。
+        let painted = |tc: &TabControl| {
+            let d = tc.state.drag.as_ref().unwrap();
+            tc.state.layouts[d.index].tab_rect.left + d.dx
+        };
+        let before = (tc.state.scroll_x, painted(&tc));
+        event_handler::on_drag_scroll_tick(&mut tc.state, tc.handle);
+        assert!(tc.state.scroll_x > before.0, "送られなかった");
+        assert_eq!(painted(&tc), before.1, "掴んだタブが帯と一緒に流れた");
+
+        // 末尾まで送ったらタイマーは畳む（帯だけが動き続けない）。
+        for _ in 0..500 {
+            event_handler::on_drag_scroll_tick(&mut tc.state, tc.handle);
+        }
+        assert_eq!(tc.state.scroll_x, tc.state.geometry.max_scroll);
+        assert!(!tc.state.drag_scroll_timer, "端でタイマーが残った");
+
+        // 末尾まで送ったので、末尾のスロットへ落とせる。
+        let d = tc.state.drag.as_ref().unwrap();
+        assert_eq!(
+            drag::drop_index(&tc.state.layouts, d.index, d.dx, &tc.state.geometry),
+            tc.state.items.len() - 1
+        );
+    }
+
+    /// 掴んだ状態を捨てたら端送りも止まる（#1257）。残すと帯だけが動き続ける。
+    #[test]
+    fn losing_the_press_stops_the_edge_scrolling() {
+        for cancel in ["capture", "delete"] {
+            let mut tc = overflowing_bar();
+            let start = center(tc.state.layouts[0].tab_rect);
+            let beyond = lparam_of(POINT {
+                x: tc.state.geometry.viewport_right + 20,
+                y: start.y,
+            });
+            unsafe {
+                event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(start));
+                event_handler::handle_mouse_move(
+                    &mut tc.state,
+                    tc.handle,
+                    WM_MOUSEMOVE,
+                    WPARAM(MK_LBUTTON.0 as usize),
+                    beyond,
+                );
+            }
+            assert!(tc.state.drag_scroll_timer, "{cancel}: 前提が崩れた");
+
+            match cancel {
+                "capture" => {
+                    event_handler::handle_capture_changed(&mut tc.state, tc.handle);
+                }
+                _ => tc.delete_tab(0),
+            }
+            assert!(!tc.state.drag_scroll_timer, "{cancel} で送りが残った");
+        }
     }
 
     /// 「+」から外れた位置で離したら発火しない（#679）。押下は必ず畳む。
@@ -1115,11 +1488,23 @@ mod tests {
         );
 
         // 圧縮後の幅の半分を超えて動かせば隣のスロットへ移る。
-        assert_eq!(drag::drop_index(&tc.state.layouts, 0, w / 2 - 1), 0);
-        assert_eq!(drag::drop_index(&tc.state.layouts, 0, w / 2 + 1), 1);
+        assert_eq!(
+            drag::drop_index(&tc.state.layouts, 0, w / 2 - 1, &tc.state.geometry),
+            0
+        );
+        assert_eq!(
+            drag::drop_index(&tc.state.layouts, 0, w / 2 + 1, &tc.state.geometry),
+            1
+        );
         // 端まで届く。
-        assert_eq!(drag::drop_index(&tc.state.layouts, 0, 10_000), 7);
-        assert_eq!(drag::drop_index(&tc.state.layouts, 7, -10_000), 0);
+        assert_eq!(
+            drag::drop_index(&tc.state.layouts, 0, 10_000, &tc.state.geometry),
+            7
+        );
+        assert_eq!(
+            drag::drop_index(&tc.state.layouts, 7, -10_000, &tc.state.geometry),
+            0
+        );
     }
 
     /// 圧縮が効いていれば + ボタン（#679）は右端クランプされず、末尾タブへ重ならない（#1255）。

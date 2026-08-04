@@ -1,6 +1,9 @@
+use super::scroll::{self, ScrollDir};
 use super::state::{TabItem, TabLayout, TabState};
 use super::{drag, new_tab_button, spinner};
-use crate::presentation::constants::layout::{TAB_CORNER_RADIUS, TAB_NEW_BUTTON_GLYPH_SIZE};
+use crate::presentation::constants::layout::{
+    TAB_CORNER_RADIUS, TAB_NEW_BUTTON_GLYPH_SIZE, TAB_SCROLL_GLYPH_SIZE,
+};
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::glyph_icon;
 use crate::presentation::theme::TabColors;
@@ -9,9 +12,10 @@ use windows::Win32::Graphics::Gdi::{
     BS_SOLID, BeginPaint, BeginPath, BitBlt, CombineRgn, CreateCompatibleBitmap,
     CreateCompatibleDC, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
     DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, EndPaint,
-    EndPath, ExtCreatePen, FillRect, FillRgn, FrameRect, HDC, HFONT, HRGN, LOGBRUSH, LineTo,
-    MoveToEx, PAINTSTRUCT, PS_ENDCAP_ROUND, PS_ENDCAP_SQUARE, PS_GEOMETRIC, PS_JOIN_MITER,
-    PS_SOLID, RGN_OR, SRCCOPY, SelectObject, SetBkMode, SetTextColor, StrokePath, TRANSPARENT,
+    EndPath, ExtCreatePen, FillRect, FillRgn, FrameRect, HDC, HFONT, HRGN, IntersectClipRect,
+    LOGBRUSH, LineTo, MoveToEx, PAINTSTRUCT, PS_ENDCAP_ROUND, PS_ENDCAP_SQUARE, PS_GEOMETRIC,
+    PS_JOIN_MITER, PS_SOLID, RGN_OR, RestoreDC, SRCCOPY, SaveDC, SelectObject, SetBkMode,
+    SetTextColor, StrokePath, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
 
@@ -53,7 +57,7 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
 
         // 中身は `mem_dc` を消す前に描き切る。GDI+ の描画面（`AaCanvas`）は HDC に紐づいて
         // おり、`DeleteDC` の後まで生かすと解放時に無効な DC を触るため、ここで閉じ込める。
-        paint_into(mem_dc, state);
+        paint_into(mem_dc, state, client_rect);
 
         // mem_dc → hdc にコピー
         let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
@@ -65,26 +69,68 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
     }
 }
 
-/// バッファ DC（`hdc`）へ帯の中身（全タブと + ボタン）を描く。
-unsafe fn paint_into(hdc: HDC, state: &TabState) {
+/// バッファ DC（`hdc`）へ帯の中身（全タブと帯の付属物）を描く。
+///
+/// タブは**窓の中だけ**に描く。横スクロール（#1257）では窓の外までタブ列が続くので、切らずに
+/// 描くとシェブロンや + ボタンの上へ被さる。付属物はクリップを外してから描く。
+unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
+    unsafe {
+        // GDI+ の描画面はクリップを**張ってから**作る（`Graphics` は生成時の HDC のクリップを
+        // 引き継ぐので、後から張ってもスピナーの円弧には効かない）。
+        let saved = SaveDC(hdc);
+        let _ = IntersectClipRect(
+            hdc,
+            state.geometry.viewport_left,
+            client.top,
+            state.geometry.viewport_right,
+            client.bottom,
+        );
+        paint_tabs(hdc, state);
+        let _ = RestoreDC(hdc, saved);
+
+        // 帯の付属物（シェブロン #1257 / + ボタン #679）はクリップの外側。
+        let canvas = AaCanvas::new(hdc);
+        let ctx = draw_context(state, canvas.as_ref());
+        if state.geometry.overflow {
+            for dir in [ScrollDir::Left, ScrollDir::Right] {
+                draw_scroll_button(
+                    hdc,
+                    &scroll::button_rect(dir, state.client_width, state.dpi),
+                    dir,
+                    state.hovered_scroll == Some(dir),
+                    scroll::can_scroll(&state.geometry, state.scroll_x, dir),
+                    &ctx,
+                );
+            }
+        }
+        draw_new_tab_button(
+            hdc,
+            &new_tab_button::rect_for(
+                &state.layouts,
+                &state.geometry,
+                state.client_width,
+                state.dpi,
+            ),
+            state.hovered_new_tab,
+            &ctx,
+        );
+    }
+}
+
+/// 窓の中のタブを描く（クリップは呼び出し側で張ってある）。
+unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
     unsafe {
         // 角丸バックプレートとスピナーのアンチエイリアス描画面。1 枚だけ作って使い回す。
         let canvas = AaCanvas::new(hdc);
-        let ctx = DrawContext {
-            colors: &state.colors,
-            font: state.font,
-            dpi: state.dpi,
-            canvas: canvas.as_ref(),
-            spinner_phase: state.spinner_phase,
-        };
+        let ctx = draw_context(state, canvas.as_ref());
 
         // ドラッグ並べ替え中（#901）は、掴んでいないタブを「落とした後の並び」で詰め直し、
         // 掴んだタブだけをポインタに追従させて最後に（他タブの上へ）描く。
         let dragging = state.drag.as_ref().map(|d| {
-            let target = drag::drop_index(&state.layouts, d.index, d.dx);
+            let target = drag::drop_index(&state.layouts, d.index, d.dx, &state.geometry);
             (
                 d.index,
-                drag::clamp_offset(&state.layouts, d.index, d.dx),
+                drag::clamp_offset(&state.layouts, d.index, d.dx, &state.geometry),
                 drag::slide_offsets(&state.layouts, d.index, target),
             )
         });
@@ -130,15 +176,16 @@ unsafe fn paint_into(hdc: HDC, state: &TabState) {
                 &ctx,
             );
         }
+    }
+}
 
-        // 新規タブ(+)ボタン（#679）はタブの**後**に描く。タブ列が帯を超えたときは末尾タブへ
-        // 重なる位置へクランプされるため、先に描くと下敷きになって消える。
-        draw_new_tab_button(
-            hdc,
-            &new_tab_button::rect_for(&state.layouts, state.client_width, state.dpi),
-            state.hovered_new_tab,
-            &ctx,
-        );
+fn draw_context<'a>(state: &'a TabState, canvas: Option<&'a AaCanvas>) -> DrawContext<'a> {
+    DrawContext {
+        colors: &state.colors,
+        font: state.font,
+        dpi: state.dpi,
+        canvas,
+        spinner_phase: state.spinner_phase,
     }
 }
 
@@ -280,6 +327,66 @@ pub(crate) unsafe fn draw_new_tab_button(
     ctx: &DrawContext,
 ) {
     unsafe {
+        draw_bar_button(
+            hdc,
+            rect,
+            glyph_icon::glyph::ADD,
+            TAB_NEW_BUTTON_GLYPH_SIZE,
+            ctx.colors.tab_text_color,
+            is_hovered,
+            ctx,
+        );
+    }
+}
+
+/// 横スクロールのシェブロン（#1257）を描画する。
+///
+/// 見た目は + ボタンと同じ作り。これ以上送れない側は淡い色にして、押しても何も起きないことを
+/// 示す（hover のバックプレートも出さない — 呼び出し側が `is_hovered` を落とす）。
+pub(crate) unsafe fn draw_scroll_button(
+    hdc: HDC,
+    rect: &RECT,
+    dir: ScrollDir,
+    is_hovered: bool,
+    is_enabled: bool,
+    ctx: &DrawContext,
+) {
+    let glyph = match dir {
+        ScrollDir::Left => glyph_icon::glyph::CHEVRON_LEFT,
+        ScrollDir::Right => glyph_icon::glyph::CHEVRON_RIGHT,
+    };
+    let color = if is_enabled {
+        ctx.colors.tab_text_color
+    } else {
+        ctx.colors.tab_disabled_text_color
+    };
+    unsafe {
+        draw_bar_button(
+            hdc,
+            rect,
+            glyph,
+            TAB_SCROLL_GLYPH_SIZE,
+            color,
+            is_hovered && is_enabled,
+            ctx,
+        );
+    }
+}
+
+/// 帯の付属ボタン（+ / シェブロン）の共通描画。
+///
+/// 通常時は枠も塗りも描かず帯と一体にし、hover のときだけ角丸バックプレートを敷いてグリフを
+/// 載せる。ハイコントラスト（#905）では塗りではなく 1px 枠 — タブの hover と同じ扱い。
+unsafe fn draw_bar_button(
+    hdc: HDC,
+    rect: &RECT,
+    glyph: u16,
+    glyph_size: i32,
+    color: COLORREF,
+    is_hovered: bool,
+    ctx: &DrawContext,
+) {
+    unsafe {
         let colors = ctx.colors;
         if is_hovered {
             if colors.high_contrast {
@@ -300,14 +407,14 @@ pub(crate) unsafe fn draw_new_tab_button(
         }
 
         // HICON は作らず、アイコンフォントのまま描く（パンくずのシェブロン #676 と同じ）。
-        let glyph_px = glyph_icon::round_size(TAB_NEW_BUTTON_GLYPH_SIZE * ctx.dpi as i32 / 96);
+        let glyph_px = glyph_icon::round_size(glyph_size * ctx.dpi as i32 / 96);
         let old_font = SelectObject(hdc, glyph_icon::icon_font(glyph_px).into());
         let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, colors.tab_text_color);
+        let _ = SetTextColor(hdc, color);
         let mut glyph_rect = *rect;
         let _ = crate::presentation::text_draw::draw_text(
             hdc,
-            &String::from_utf16_lossy(&[glyph_icon::glyph::ADD]),
+            &String::from_utf16_lossy(&[glyph]),
             &mut glyph_rect,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );

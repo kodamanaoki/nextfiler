@@ -55,6 +55,10 @@ pub mod glyph {
     pub const SHOW_HIDDEN: u16 = 0xE890;
     /// 下向きシェブロン（`ChevronDown`）。DriveBar のドロップダウン記号（#832）。
     pub const CHEVRON_DOWN: u16 = 0xE70D;
+    /// 左向きシェブロン（`ChevronLeft`）。タブバーの横スクロール（#1257）。
+    pub const CHEVRON_LEFT: u16 = 0xE76B;
+    /// 右向きシェブロン（`ChevronRight`）。[`CHEVRON_LEFT`] と対。
+    pub const CHEVRON_RIGHT: u16 = 0xE76C;
     /// 開く（`OpenFile`）。コンテキストメニューの「開く」（#678）。
     pub const OPEN: u16 = 0xE8E5;
     /// プロパティ（`Info`）。コンテキストメニューの「プロパティ」（#678）。

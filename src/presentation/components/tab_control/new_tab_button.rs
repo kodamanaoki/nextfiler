@@ -1,11 +1,12 @@
 //! 新規タブ(+)ボタン（#679）の配置。
 //!
 //! Win32 の描画・入力から切り離した純関数だけを置く。ボタンはタブ列の右端（末尾タブの直後）に
-//! 置くが、**タブ列が帯を超えたときは帯の右端へ留める**。タブ幅圧縮（#1255）が下限（最小幅）で
-//! 止まる枚数では帯を超えたタブが残り、そのぶんは配置だけあって見えない（#1222）ため、
-//! 末尾タブに素直に続けるとボタンごと画面外へ出て押せなくなる。
+//! 置くが、**タブ列が窓を超えたときは帯の右端へ留める**。横スクロール（#1257）へ切り替わる
+//! 枚数では、タブ列は窓の外まで続いていて末尾タブの位置は送り量で動くため、素直に続けると
+//! ボタンが画面外へ出たり右シェブロンへ重なったりする。
 
 use super::layout::scale;
+use super::scroll::StripGeometry;
 use super::state::TabLayout;
 use crate::presentation::constants::layout::{
     TAB_CONTROL_HEIGHT, TAB_NEW_BUTTON_GAP, TAB_NEW_BUTTON_MARGIN, TAB_NEW_BUTTON_SIZE,
@@ -24,15 +25,28 @@ pub(crate) fn reserved_width(dpi: u32) -> i32 {
 }
 
 /// 現在のタブ配置に対する + ボタンの矩形。描画・ヒットテストの共通の導出元。
-pub(crate) fn rect_for(layouts: &[TabLayout], client_width: i32, dpi: u32) -> RECT {
-    let tabs_right = layouts.last().map_or(0, |l| l.tab_rect.right);
+///
+/// 横スクロール中（#1257）は末尾タブを見ない。送り量で末尾タブの右端が動くため、追従させると
+/// 末尾まで送ったときにボタンが右シェブロンの上へ戻ってしまう。窓の外側は最初からボタンの
+/// 場所として予約してあるので、右端固定でよい。
+pub(crate) fn rect_for(
+    layouts: &[TabLayout],
+    geometry: &StripGeometry,
+    client_width: i32,
+    dpi: u32,
+) -> RECT {
+    let tabs_right = if geometry.overflow {
+        client_width // 必ずクランプさせる ＝ 帯の右端へ留める
+    } else {
+        layouts.last().map_or(0, |l| l.tab_rect.right)
+    };
     button_rect(tabs_right, client_width, dpi)
 }
 
 /// 「+」ボタンの矩形。`tabs_right` は末尾タブの右端（タブが 0 枚なら 0）、`client_width` は帯の幅。
 ///
-/// クランプが効いた場合、ボタンは末尾タブへ重なる。描画・ヒットテストとも**タブより +
-/// ボタンを優先**することで、重なっても押せる位置に保たれる。
+/// クランプは横スクロール（#1257）のときの右端固定と、帯がボタン 1 個ぶんも無いときの保険を
+/// 兼ねる。描画・ヒットテストとも**タブより + ボタンを優先**するので、万一重なっても押せる。
 pub(crate) fn button_rect(tabs_right: i32, client_width: i32, dpi: u32) -> RECT {
     let size = scale(TAB_NEW_BUTTON_SIZE, dpi);
     let bar_height = scale(TAB_CONTROL_HEIGHT, dpi);
@@ -72,6 +86,58 @@ mod tests {
         let r = button_rect(2_000, client, 96);
         assert_eq!(r.right, client - TAB_NEW_BUTTON_MARGIN);
         assert!(r.left < client, "帯の内側に居る");
+    }
+
+    /// 横スクロール中（#1257）は末尾タブの位置に関わらず右端固定。
+    ///
+    /// 末尾まで送ると末尾タブの右端は窓の右端に来るので、追従させると + が右シェブロンの
+    /// 上へ戻ってしまう。
+    #[test]
+    fn the_button_is_pinned_to_the_right_while_the_strip_scrolls() {
+        let client = 400;
+        let overflow = StripGeometry {
+            viewport_left: 30,
+            viewport_right: 340,
+            overflow: true,
+            max_scroll: 500,
+        };
+        let pinned = button_rect(client, client, 96);
+        for tabs_right in [340, 500, 840] {
+            let layouts = [tab_at(tabs_right - 60, tabs_right)];
+            assert_eq!(
+                rect_for(&layouts, &overflow, client, 96).left,
+                pinned.left,
+                "tabs_right={tabs_right} で + が動いた"
+            );
+        }
+
+        // 溢れていなければ従来どおり末尾タブへ続く。
+        let roomy = StripGeometry {
+            viewport_left: 0,
+            viewport_right: 370,
+            overflow: false,
+            max_scroll: 0,
+        };
+        let layouts = [tab_at(100, 200)];
+        assert_eq!(
+            rect_for(&layouts, &roomy, client, 96).left,
+            200 + TAB_NEW_BUTTON_GAP
+        );
+    }
+
+    fn tab_at(left: i32, right: i32) -> TabLayout {
+        let rect = RECT {
+            left,
+            top: 0,
+            right,
+            bottom: 32,
+        };
+        TabLayout {
+            tab_rect: rect,
+            icon_rect: rect,
+            text_rect: rect,
+            close_btn_rect: rect,
+        }
     }
 
     /// 帯がボタン 1 個ぶんも無いときでも矩形は負の位置へ行かない。

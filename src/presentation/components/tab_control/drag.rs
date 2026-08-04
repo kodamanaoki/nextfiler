@@ -4,23 +4,32 @@
 //! [`layouts`](super::state::TabState::layouts) は動かさず、掴んだタブだけを描画時に平行移動
 //! する方式のため、ここでの計算はすべて「並べ替え前の配置」を入力に取る。
 
+use super::scroll::StripGeometry;
 use super::state::TabLayout;
 use windows::Win32::Foundation::RECT;
 
-/// 掴んだタブが帯からはみ出さないよう移動量 `dx` を丸める。
+/// 掴んだタブが見えている範囲から出ないよう移動量 `dx` を丸める。
 ///
-/// 上限/下限はクライアント幅ではなく**タブ列の実寸**（先頭タブの左端〜末尾タブの右端）で
-/// 決める。幅圧縮（#1255）の下限でも収まらない枚数では溢れたタブが配置だけあって見えない
-/// （#1222）ため、クライアント幅で丸めると画面外のタブの位置へはドロップできなくなる。
-pub(crate) fn clamp_offset(layouts: &[TabLayout], dragged: usize, dx: i32) -> i32 {
+/// 上限/下限は**タブ列の実寸（先頭タブの左端〜末尾タブの右端）と窓の交わり**で決める。
+///
+/// 窓で丸めるのは横スクロール（#1257）が入ってから。それ以前は画面外のタブの位置へも落とせる
+/// 必要があった（届く手段が他に無かった）が、いまは端まで運べば帯が送られるので、**落とし先は
+/// 常に見えている**という規則に揃えられる。見えない位置へ落とせると、何が起きたのか分からない。
+pub(crate) fn clamp_offset(
+    layouts: &[TabLayout],
+    dragged: usize,
+    dx: i32,
+    geometry: &StripGeometry,
+) -> i32 {
     let (Some(first), Some(last), Some(target)) =
         (layouts.first(), layouts.last(), layouts.get(dragged))
     else {
         return 0;
     };
-    let min = first.tab_rect.left - target.tab_rect.left;
-    let max = last.tab_rect.right - target.tab_rect.right;
-    // 掴んだタブが唯一のタブなら min > max になりうる。clamp は panic するので先に畳む。
+    let min = first.tab_rect.left.max(geometry.viewport_left) - target.tab_rect.left;
+    let max = last.tab_rect.right.min(geometry.viewport_right) - target.tab_rect.right;
+    // 掴んだタブが唯一のタブなら min > max になりうる。窓より広いタブでも同じ。
+    // clamp は panic するので先に畳む。
     if min >= max { 0 } else { dx.clamp(min, max) }
 }
 
@@ -29,11 +38,19 @@ pub(crate) fn clamp_offset(layouts: &[TabLayout], dragged: usize, dx: i32) -> i3
 /// 返す値は**掴んだタブを取り除いたあとの列**に対する挿入位置なので、
 /// `Vec::remove(from)` → `Vec::insert(to, _)` にそのまま渡せる。動かしていなければ
 /// `dragged` と同じ値を返す。
-pub(crate) fn drop_index(layouts: &[TabLayout], dragged: usize, dx: i32) -> usize {
+///
+/// 窓の外のスロットへは直接届かない（[`clamp_offset`]）。そこへ落とすには帯を送る — 端まで
+/// 運べば送りが始まり、スロットのほうが窓へ入ってくる（#1257）。
+pub(crate) fn drop_index(
+    layouts: &[TabLayout],
+    dragged: usize,
+    dx: i32,
+    geometry: &StripGeometry,
+) -> usize {
     if dragged >= layouts.len() {
         return dragged;
     }
-    let dx = clamp_offset(layouts, dragged, dx);
+    let dx = clamp_offset(layouts, dragged, dx, geometry);
     let center = center_x(offset_rect(layouts[dragged].tab_rect, dx));
     let width = layouts[dragged].tab_rect.right - layouts[dragged].tab_rect.left;
 
@@ -133,6 +150,17 @@ fn center_x(rect: RECT) -> i32 {
 mod tests {
     use super::*;
 
+    /// タブ列がまるごと収まる窓（横スクロールが要らない状態, #1257）。
+    /// この窓では丸めはタブ列の実寸で決まり、#901 当時の振る舞いと一致する。
+    fn roomy(layouts: &[TabLayout]) -> StripGeometry {
+        StripGeometry {
+            viewport_left: layouts.first().map_or(0, |l| l.tab_rect.left),
+            viewport_right: layouts.last().map_or(0, |l| l.tab_rect.right),
+            overflow: false,
+            max_scroll: 0,
+        }
+    }
+
     /// 幅 `width` のタブを `count` 枚、左詰めで並べた配置。
     fn strip(count: usize, width: i32) -> Vec<TabLayout> {
         (0..count)
@@ -158,7 +186,7 @@ mod tests {
     fn not_moving_keeps_the_tab_where_it_is() {
         let layouts = strip(4, 100);
         for dragged in 0..4 {
-            assert_eq!(drop_index(&layouts, dragged, 0), dragged);
+            assert_eq!(drop_index(&layouts, dragged, 0, &roomy(&layouts)), dragged);
             // 落とし先が元の位置なら、他のタブも動かない。
             assert_eq!(slide_offsets(&layouts, dragged, dragged), vec![0, 0, 0, 0]);
         }
@@ -169,19 +197,19 @@ mod tests {
     fn a_tab_swaps_once_it_is_closer_to_the_next_slot() {
         let layouts = strip(4, 100);
         assert_eq!(
-            drop_index(&layouts, 0, 49),
+            drop_index(&layouts, 0, 49, &roomy(&layouts)),
             0,
             "まだ元のスロットのほうが近い"
         );
         assert_eq!(
-            drop_index(&layouts, 0, 51),
+            drop_index(&layouts, 0, 51, &roomy(&layouts)),
             1,
             "隣のスロットのほうが近くなった"
         );
 
         // 左向きも対称。
-        assert_eq!(drop_index(&layouts, 3, -49), 3);
-        assert_eq!(drop_index(&layouts, 3, -51), 2);
+        assert_eq!(drop_index(&layouts, 3, -49, &roomy(&layouts)), 3);
+        assert_eq!(drop_index(&layouts, 3, -51, &roomy(&layouts)), 2);
     }
 
     /// 幅がまちまちでも両端へ落とせる（実機で踏んだ退行, #901）。
@@ -198,12 +226,12 @@ mod tests {
         }
 
         // いちばん広い先頭タブを右端へ。
-        assert_eq!(drop_index(&layouts, 0, 10_000), 2);
+        assert_eq!(drop_index(&layouts, 0, 10_000, &roomy(&layouts)), 2);
         // いちばん狭い末尾タブを左端へ。
-        assert_eq!(drop_index(&layouts, 2, -10_000), 0);
+        assert_eq!(drop_index(&layouts, 2, -10_000, &roomy(&layouts)), 0);
         // 動かさなければどれも据え置き。
         for dragged in 0..3 {
-            assert_eq!(drop_index(&layouts, dragged, 0), dragged);
+            assert_eq!(drop_index(&layouts, dragged, 0, &roomy(&layouts)), dragged);
         }
     }
 
@@ -211,28 +239,72 @@ mod tests {
     fn dragging_to_either_end_lands_at_the_end() {
         let layouts = strip(4, 100);
         // 末尾へ: 移動量は clamp されるので過大な値でも末尾で止まる。
-        assert_eq!(drop_index(&layouts, 0, 10_000), 3);
+        assert_eq!(drop_index(&layouts, 0, 10_000, &roomy(&layouts)), 3);
         // 先頭へ。
-        assert_eq!(drop_index(&layouts, 3, -10_000), 0);
+        assert_eq!(drop_index(&layouts, 3, -10_000, &roomy(&layouts)), 0);
     }
 
     #[test]
     fn the_offset_is_clamped_to_the_tab_strip() {
         let layouts = strip(3, 100);
         // 先頭タブは左へは動かせない。
-        assert_eq!(clamp_offset(&layouts, 0, -50), 0);
+        assert_eq!(clamp_offset(&layouts, 0, -50, &roomy(&layouts)), 0);
         // 末尾タブは右へは動かせない。
-        assert_eq!(clamp_offset(&layouts, 2, 50), 0);
+        assert_eq!(clamp_offset(&layouts, 2, 50, &roomy(&layouts)), 0);
         // 中間タブは両端まで。
-        assert_eq!(clamp_offset(&layouts, 1, -500), -100);
-        assert_eq!(clamp_offset(&layouts, 1, 500), 100);
+        assert_eq!(clamp_offset(&layouts, 1, -500, &roomy(&layouts)), -100);
+        assert_eq!(clamp_offset(&layouts, 1, 500, &roomy(&layouts)), 100);
+    }
+
+    /// 横スクロール中（#1257）は、掴んだタブは**窓の中**にしか行けない。
+    ///
+    /// 窓の外のスロットへは端で始まる送りで届く（送られた配置がここへ入力され直す）ので、
+    /// 見えない位置へ落とす経路は要らない。
+    #[test]
+    fn a_dragged_tab_stays_inside_the_viewport_while_the_strip_scrolls() {
+        // 幅 100 のタブ 6 枚 [0,600) を、窓 [0,250) で覗いている状態。
+        let layouts = strip(6, 100);
+        let geo = StripGeometry {
+            viewport_left: 0,
+            viewport_right: 250,
+            overflow: true,
+            max_scroll: 350,
+        };
+
+        // 先頭タブは窓の右端まで（150）で止まる。タブ列の実寸で丸めていた頃は 500 まで動けた。
+        assert_eq!(clamp_offset(&layouts, 0, 10_000, &geo), 150);
+        assert_eq!(
+            drop_index(&layouts, 0, 10_000, &geo),
+            1,
+            "見えているのは 2 枚半"
+        );
+        // 左へは窓の左端まで。
+        assert_eq!(clamp_offset(&layouts, 2, -10_000, &geo), -200);
+        assert_eq!(drop_index(&layouts, 2, -10_000, &geo), 0);
+
+        // 末尾まで送った状態（配置が左へ 350 ずれる）では、末尾のスロットが窓へ入ってくる。
+        let scrolled: Vec<TabLayout> = layouts.iter().map(|l| offset_layout(l, -350)).collect();
+        assert_eq!(drop_index(&scrolled, 3, 10_000, &geo), 5, "末尾まで届く");
+    }
+
+    /// 窓より広いタブは動かせない（`clamp` の panic 条件でもある）。
+    #[test]
+    fn a_tab_wider_than_the_viewport_does_not_move() {
+        let layouts = strip(3, 300);
+        let geo = StripGeometry {
+            viewport_left: 0,
+            viewport_right: 200,
+            overflow: true,
+            max_scroll: 700,
+        };
+        assert_eq!(clamp_offset(&layouts, 0, 500, &geo), 0);
     }
 
     #[test]
     fn a_lone_tab_cannot_be_dragged_anywhere() {
         let layouts = strip(1, 100);
-        assert_eq!(clamp_offset(&layouts, 0, 500), 0);
-        assert_eq!(drop_index(&layouts, 0, 500), 0);
+        assert_eq!(clamp_offset(&layouts, 0, 500, &roomy(&layouts)), 0);
+        assert_eq!(drop_index(&layouts, 0, 500, &roomy(&layouts)), 0);
         assert_eq!(slide_offsets(&layouts, 0, 0), vec![0]);
     }
 
