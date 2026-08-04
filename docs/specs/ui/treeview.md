@@ -104,7 +104,7 @@
 
 ドラッグ**元**のビューがドロップ確定時に `ILVN_DROP` を送り、駆動側は通知元のビューから `take_pending_drop()` で確定情報を引き取ります（ツリーが元なら `treeview_notify_handler`、リストが元なら `listview_notify_handler`）。宛先はその中の `target` HWND で決まるため、ツリー→リスト・リスト→ツリーのどちらの向きも同じ経路で扱えます。宛先がツリーだったときに `FileOperationController::resolve_drop_target` が `node_at()` でカーソル下のノードを引き、`item_map` の `VirtualPath` から宛先ディレクトリと宛先 FS を解決します（リストはフォルダー行なら当該フォルダー、ファイル行・余白なら現在ディレクトリ）。
 
-ドラッグ中のビュー端でのオートスクロールとフォルダーの自動展開は #590 でビュー側に閉じています。
+ドラッグ中のビュー端でのオートスクロールと、フォルダー上滞留 700ms でのスプリングローディング（ツリーは自動展開 #590 / リストは画面遷移 #902）はビュー側に閉じています。ツリーは `ILVN_SPRING_NAVIGATE` を送らず、展開だけで完結します。詳細は [listview.md のスプリングローディング](listview.md#スプリングローディング590--902) を参照してください。
 
 `get_handle()` / `set_focus()` / `invalidate()` / `set_visible()` も提供します。位置・サイズは `windows/main_window_layout.rs` が `get_handle()` を `DeferWindowPos` へ渡して与えます（#1194 でビュー側の `resize()` は廃止）。
 
