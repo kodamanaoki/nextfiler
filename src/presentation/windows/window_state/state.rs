@@ -308,17 +308,16 @@ pub struct UIState {
 /// スプリング遷移（#902）の直前に凍結したドラッグソース一式。
 ///
 /// 各フィールドは凍結時点で既存の導出式をそのまま評価した値で、凍結が無いときの挙動と 1 対 1 に
-/// 対応する（`pane_fs` と `transfer_fs` を分けて持つのはそのため——可否判定はアクティブペインの
-/// FS を、投入は `pinned://` 補正込みの FS を使う既存の食い違いを、そのまま写している）。
+/// 対応する。ソース FS は**可否判定と投入で 1 つ**（#1252）——分けて持つと、カーソルが不可を
+/// 出しているのに投入は通る（あるいはその逆）という食い違いを凍結側にも写してしまう。
 #[derive(Clone)]
 pub struct FrozenDragSource {
     /// 転送対象の `(パス, 表示名)`（`get_selected_items` の戻り値）。
     pub items: Vec<(std::path::PathBuf, String)>,
-    /// 可否判定（`drop_effect_at`）が使うソース FS（アクティブペインの現在 FS）。
-    pub pane_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-    /// 投入（`handle_internal_drop`）が使うソース FS（`transfer_source_fs` の結果）。
-    /// `None` は転送元にできない組み合わせ（`pinned://` のクラウドピン）。
-    pub transfer_fs: Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
+    /// 可否判定（`drop_effect_at`）と投入（`handle_internal_drop`）が共有するソース FS
+    /// （`transfer_source_fs` の結果）。`None` は転送元にできない組み合わせ
+    /// （`pinned://` のクラウドピン）で、両者とも「不可」になる。
+    pub src_fs: Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
     /// 選択にルート（ドライブ／クラウドサービスのルート／セクション見出し）が含まれるか（#1164）。
     pub contains_root: bool,
     /// move の Undo 戻し先（`selection_src_parent` の結果）。

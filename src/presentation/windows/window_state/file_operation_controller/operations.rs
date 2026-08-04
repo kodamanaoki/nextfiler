@@ -1193,8 +1193,9 @@ impl FileOperationController {
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         // pinned:// 一覧のローカルピンはローカル FS へ付け替える（#657）。クラウドピンは
         // ソースにできないため黙って無視（Eligible 以外を黙殺する本ハンドラのポリシーに合わせる）。
+        // 可否カーソル（`drop_effect_at`）も同じ導出を使う（#1252）。
         let Some(src_fs) = (match &frozen {
-            Some(f) => f.transfer_fs.clone(),
+            Some(f) => f.src_fs.clone(),
             None => Self::transfer_source_fs(state, &paths),
         }) else {
             LayoutController::restore_focus(state);
@@ -1465,10 +1466,8 @@ impl FileOperationController {
             return;
         }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
-        let active_index = state.ui.pane_manager.active_pane_index;
         state.ui.frozen_drag_source = Some(FrozenDragSource {
-            pane_fs: state.ui.pane_manager.panes[active_index].get_current_fs(),
-            transfer_fs: Self::transfer_source_fs(state, &paths),
+            src_fs: Self::transfer_source_fs(state, &paths),
             contains_root: Self::selection_contains_root(state),
             src_parent: Self::selection_src_parent(state),
             items,
@@ -1504,11 +1503,16 @@ impl FileOperationController {
             return None;
         }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
-        let active_index = state.ui.pane_manager.active_pane_index;
+        // ソース FS は**投入（`handle_internal_drop`）とまったく同じ導出**を使う（#1252）。
+        // ここでアクティブペインの現在 FS を直に読むと、`pinned://` 一覧のローカルピンで
+        // 読み取り専用のセクション疑似 FS を見てしまい（`transfer_source_fs` はローカル FS へ
+        // 付け替える）、カーソルは move を不可にするのに投入は通る、という食い違いになる。
+        // `None`（`pinned://` のクラウドピン）は投入側も弾くので不可。**Link 分岐より手前**に
+        // 置くのも投入側と揃えるため。
         let src_fs = match &frozen {
-            Some(f) => f.pane_fs.clone(),
-            None => state.ui.pane_manager.panes[active_index].get_current_fs(),
-        };
+            Some(f) => f.src_fs.clone(),
+            None => Self::transfer_source_fs(state, &paths),
+        }?;
 
         let (target_dir, dest_fs) = Self::resolve_drop_target(state, target, x, y)?;
 
@@ -3701,6 +3705,239 @@ mod tests {
                 *submitted,
                 "{why}"
             );
+        }
+    }
+
+    /// `pinned://` 一覧をアクティブペイン（＝ドラッグソース）にしたテスト状態を作る（#1252）。
+    /// 開始パスを `pinned://` にすることで、ルーターが**実物の** `SectionRootFileSystem`
+    /// （読み取り専用）をそのペインへ載せる。ソースのピンは `pin` 1 件だけを選択状態にする。
+    ///
+    /// ペイン 0 は宛先（`local` そのもの・書き込み可、カレント `C:\`）。宛先解決は
+    /// 「`list_view` を持つ最初のペイン」で止まるので、ペイン 0 にも空の一覧を据える——
+    /// 据えないとソースの `pinned://` ペインが宛先に選ばれ、読み取り専用宛先で全件不可になり、
+    /// 見たいソース FS の分岐まで到達しない。
+    fn pinned_source_state(
+        local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        pin: &str,
+    ) -> WindowState {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::presentation::components::pane::Pane;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockListView;
+
+        let mut state = create_test_state_with_fs(local);
+        let p0 = &state.ui.pane_manager.panes[0];
+        let pinned_pane = Pane::new(
+            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            p0.fs.clone(),
+            p0.shell_fs.clone(),
+            p0.cloud_fs.clone(),
+            p0.auth_services.clone(),
+            p0.sftp_connections.clone(),
+            p0.ftp_connections.clone(),
+            p0.webdav_connections.clone(),
+            p0.archive_factory.clone_box(),
+            p0.archive_providers.clone(),
+        );
+        state.ui.pane_manager.panes.push(pinned_pane);
+        state.ui.pane_manager.active_pane_index = 1;
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(Box::new(MockListView::new()));
+
+        let lv = MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "pin".to_string(),
+            PathBuf::from(pin),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        ));
+        *lv.item_count.lock().unwrap() = 1;
+        lv.checked_indices.lock().unwrap().push(0);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(lv));
+        state
+    }
+
+    /// ローカルピン（`transfer_source_fs` が共有ローカル FS へ付け替える, #657）。
+    const LOCAL_PIN: &str = "C:\\pinned\\folder";
+    /// クラウドピン（`is_absolute()` が偽＝`transfer_source_fs` が `None` を返す）。ルート
+    /// （`gdrive://root`）ではない id を使う——ルートだと #1164 の門番で落ちて、ソース FS の
+    /// 分岐まで到達しない。
+    const CLOUD_PIN: &str = "gdrive://abc123:docs";
+
+    /// 可否カーソル（`drop_effect_at`）と投入（`handle_internal_drop`）は**同じソース FS**を
+    /// 見る（#1252）。片方だけがアクティブペインの現在 FS を読むと、`pinned://` 一覧で
+    /// 両方向の食い違いが出る——`pinned://` の実体は読み取り専用のセクション疑似 FS だが、
+    /// `transfer_source_fs` はローカルピンだけを共有ローカル FS へ付け替え（#657）、
+    /// クラウドピン混在では `None`（転送元にできない）を返すため：
+    ///
+    /// - ローカルピンの **move**: ペイン FS を読むと `SrcReadOnly`＝カーソル不可。投入は
+    ///   付け替え済みなので通る（禁止カーソルのまま移動が走る）
+    /// - クラウドピンの **copy**: ペイン FS を読むと読み取り専用ソースからの copy は
+    ///   `Eligible`＝カーソル可。投入は `None` で黙って何もしない（許可カーソルの後に無反応）
+    ///
+    /// 表 1 つから両方を回すことで、どちらの向きの食い違いも 1 本で押さえる。
+    #[test]
+    fn drop_cursor_and_submit_share_the_source_fs() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+        use windows::Win32::Foundation::HWND;
+
+        let state_with =
+            |pin: &str| pinned_source_state(Arc::new(MockFileSystem::new(vec![])), pin);
+
+        // 前提: ソースペインの現在 FS が読み取り専用でなければ、本テストは何も検出しない。
+        {
+            let state = state_with(LOCAL_PIN);
+            assert!(
+                state.ui.pane_manager.panes[1]
+                    .get_current_fs()
+                    .as_writable()
+                    .is_none(),
+                "前提: pinned:// のペイン FS は読み取り専用（書き込み可だと食い違いが生じない）"
+            );
+        }
+
+        struct Case {
+            pin: &'static str,
+            /// カーソル側の修飾キー。投入側は確定済みの `effect` を受け取るため、
+            /// 同じ操作になるよう `ctrl`/`shift` と `effect` を対で書く。
+            ctrl: bool,
+            shift: bool,
+            effect: DropEffectKind,
+            cursor: Option<DropEffectKind>,
+            submitted: bool,
+            why: &'static str,
+        }
+
+        let cases = &[
+            Case {
+                pin: LOCAL_PIN,
+                ctrl: false,
+                shift: true,
+                effect: DropEffectKind::Move,
+                cursor: Some(DropEffectKind::Move),
+                submitted: true,
+                why: "ローカルピンは move できる（ペイン FS を読むとカーソルだけが不可になる）",
+            },
+            Case {
+                pin: LOCAL_PIN,
+                ctrl: true,
+                shift: false,
+                effect: DropEffectKind::Copy,
+                cursor: Some(DropEffectKind::Copy),
+                submitted: true,
+                why: "ローカルピンの copy は従来どおり可（対照）",
+            },
+            Case {
+                pin: CLOUD_PIN,
+                ctrl: false,
+                shift: true,
+                effect: DropEffectKind::Move,
+                cursor: None,
+                submitted: false,
+                why: "クラウドピンは転送元にできない（move）",
+            },
+            Case {
+                pin: CLOUD_PIN,
+                ctrl: true,
+                shift: false,
+                effect: DropEffectKind::Copy,
+                cursor: None,
+                submitted: false,
+                why: "クラウドピンは copy も不可（ペイン FS を読むとカーソルだけが可になる）",
+            },
+        ];
+
+        // 投入経路に入ったかは `current_op_label` が**消費されたか**で見る（`submit_transfer` が
+        // 先頭で `take()` する）。テスト状態は `job_manager: None` なのでジョブは走らない。
+        const SENTINEL: &str = "not-submitted";
+
+        for Case {
+            pin,
+            ctrl,
+            shift,
+            effect,
+            cursor,
+            submitted,
+            why,
+        } in cases
+        {
+            let mut state = state_with(pin);
+            assert_eq!(
+                FileOperationController::drop_effect_at(
+                    &mut state,
+                    HWND::default(),
+                    0,
+                    0,
+                    *ctrl,
+                    *shift
+                ),
+                *cursor,
+                "カーソル: {why}"
+            );
+
+            let mut state = state_with(pin);
+            state.ui.current_op_label = Some(SENTINEL.to_string());
+            FileOperationController::handle_internal_drop(
+                &mut state,
+                HWND::default(),
+                PendingDrop {
+                    target: HWND::default(),
+                    x: 0,
+                    y: 0,
+                    effect: *effect,
+                },
+            );
+            assert_eq!(
+                state.ui.current_op_label.as_deref() != Some(SENTINEL),
+                *submitted,
+                "投入: {why}"
+            );
+        }
+    }
+
+    /// スプリング遷移（#902）が凍結するソース FS も 1 つ（#1252）。凍結側で可否用と投入用を
+    /// 分けて持つと、遷移を挟んだドラッグでだけ食い違いが復活する。
+    ///
+    /// 凍結値が**ペインの現在 FS ではなく `transfer_source_fs` の結果**であることを、
+    /// `pinned://`（ペイン FS は読み取り専用のセクション疑似 FS）で見分ける。
+    #[test]
+    fn frozen_drag_source_holds_one_source_fs() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        // (ピン, 凍結される src_fs があるか, 説明)
+        let cases: &[(&str, bool, &str)] = &[
+            (
+                LOCAL_PIN,
+                true,
+                "ローカルピンは共有ローカル FS へ付け替わる（読み取り専用のペイン FS ではない）",
+            ),
+            (CLOUD_PIN, false, "クラウドピンは転送元にできない"),
+        ];
+
+        for (pin, has_fs, why) in cases {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let mut state = pinned_source_state(local.clone(), pin);
+
+            FileOperationController::freeze_drag_source(&mut state);
+
+            let frozen = state
+                .ui
+                .frozen_drag_source
+                .as_ref()
+                .expect("凍結されている");
+            assert_eq!(frozen.src_fs.is_some(), *has_fs, "{why}");
+            if let Some(src_fs) = &frozen.src_fs {
+                assert!(
+                    is_same_filesystem(src_fs.as_ref(), local.as_ref()),
+                    "{why}（共有ローカル FS そのもの）"
+                );
+            }
         }
     }
 
