@@ -786,6 +786,13 @@ tree-box = Box
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 
+# ホーム画面（home://, #681）。ドライブ／ピン留めの見出しは tree-section-* を共有する。
+home-section-recent = 最近のファイル
+# カードが 1 枚も無いとき（ドライブ列挙前・ピンも Recent も空）に中央へ出す文言。
+home-empty = 表示できる項目がありません
+# ドライブカードの容量バーの読み上げ・ツールチップ。$capacity は整形済みの status-disk 文字列。
+home-drive-capacity = { $drive }  —  { $capacity }
+
 # クラウドログイン確認ダイアログ
 login-confirm-title = ログインが必要です
 login-confirm-message = { $service } にログインしていません。ログインしますか？

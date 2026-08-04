@@ -176,9 +176,17 @@ pub enum SectionHeaderIcon {
 pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
     use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
     use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+    use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
     use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
-    if path_str == PINNED_ROOT_PATH {
+    if path_str == HOME_ROOT_PATH {
+        // 「ホーム」は UsersFiles シェルフォルダーのアイコンを流用する（#681）。ホームノードは
+        // #656 以来この見た目で、疑似ルート化（`home://`）でアイコンを変えるとツリー上の
+        // 同じ項目が別物に見えてしまう。
+        Some(SectionHeaderIcon::ShellFolder(
+            crate::presentation::utils::HOME_PARSING_NAME,
+        ))
+    } else if path_str == PINNED_ROOT_PATH {
         // 「ピン留め」は専用の押しピン SVG（res 114）。
         Some(SectionHeaderIcon::Svg {
             res_id: 114,

@@ -24,6 +24,7 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
 use crate::infrastructure::drives_root_filesystem::{DRIVES_ROOT_PATH, build_drives_children};
+use crate::infrastructure::home_root_filesystem::{HOME_ROOT_PATH, build_home_children};
 use crate::infrastructure::pinned_root_filesystem::{PINNED_ROOT_PATH, build_pinned_children};
 use crate::infrastructure::section_root_filesystem::SectionRootFileSystem;
 use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, build_wsl_children};
@@ -87,6 +88,27 @@ pub struct SchemeDescriptor {
 pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
     vec![
         // ─── セクション見出し（疑似ルート）───────────────────────────────
+        SchemeDescriptor {
+            root_path: HOME_ROOT_PATH,
+            display_name: || crate::fl!("tree-home"),
+            kind: SchemeKind::Section,
+            service_type: None,
+            svg_res_id: None,
+            root_vpath: None,
+            enabled: None,
+            // ホームの中身はカードビューが描くため、列挙側は常に空（#681）。依存も要らない。
+            make_fs: Some(|_local_fs, _cloud_fs| {
+                Arc::new(SectionRootFileSystem::new(
+                    HOME_ROOT_PATH,
+                    || crate::fl!("tree-home"),
+                    Box::new(build_home_children),
+                ))
+            }),
+            is_cloud: false,
+            is_section: true,
+            id_based: false,
+            requires_login: false,
+        },
         SchemeDescriptor {
             root_path: PINNED_ROOT_PATH,
             display_name: || crate::fl!("tree-section-pinned"),
@@ -512,6 +534,7 @@ mod tests {
 
     #[test]
     fn test_lookup_matches_known_section_roots() {
+        assert!(is_section_root("home://"));
         assert!(is_section_root("pinned://"));
         assert!(is_section_root("drives://"));
         assert!(is_section_root("cloud://"));
@@ -535,7 +558,10 @@ mod tests {
     #[test]
     fn test_section_specs_are_in_display_order() {
         let roots: Vec<_> = section_specs().iter().map(|s| s.root_path).collect();
-        assert_eq!(roots, vec!["pinned://", "drives://", "cloud://", "wsl://"]);
+        assert_eq!(
+            roots,
+            vec!["home://", "pinned://", "drives://", "cloud://", "wsl://"]
+        );
     }
 
     // ─── クラウド射影 ───────────────────────────────────────────────────
@@ -829,7 +855,7 @@ mod tests {
             .into_iter()
             .filter(|d| d.kind == SchemeKind::Section)
             .collect();
-        assert_eq!(sections.len(), 4, "セクションの増減時はガード対象も見直す");
+        assert_eq!(sections.len(), 5, "セクションの増減時はガード対象も見直す");
 
         for d in &sections {
             let make_fs = d.make_fs.expect("セクションは make_fs を持つ");

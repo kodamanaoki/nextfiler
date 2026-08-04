@@ -8,6 +8,7 @@ pub mod folder_compare;
 pub mod folder_size;
 pub mod folder_sync;
 pub mod history_manager;
+pub mod home_model;
 pub mod item_model;
 pub mod job_manager;
 pub mod jump_list;
