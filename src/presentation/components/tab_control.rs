@@ -3,7 +3,7 @@ use crate::presentation::constants::layout::{
     TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_ICON_GAP, TAB_ICON_SIZE,
     TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
 };
-use crate::presentation::theme::{TabColors, Theme};
+use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, HFONT, ReleaseDC, SelectObject};
@@ -12,23 +12,28 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SetWindowLongPtrW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_VISIBLE,
+    GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassExW, SetTimer,
+    SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 };
 use windows::core::w;
 
 mod accessible;
 pub(crate) mod drag;
 mod event_handler;
+mod new_tab_button;
 mod renderer;
+mod spinner;
 mod state;
 
 use state::{TabItem, TabLayout, TabState};
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerTabBar");
+
+/// 読み込み中スピナー（#679）を回す `SetTimer` の ID。
+const SPINNER_TIMER_ID: usize = 1;
 
 pub struct TabControl {
     handle: HWND,
@@ -71,21 +76,7 @@ impl TabControl {
                 None,
             )?;
 
-            let mut state = Box::new(TabState {
-                items: Vec::new(),
-                layouts: Vec::new(),
-                selected_index: None,
-                hovered_tab_index: None,
-                hovered_close_index: None,
-                pressed_tab_index: None,
-                press_origin: None,
-                drag: None,
-                font: HFONT::default(),
-                dpi: 96,
-                colors: TabColors::default(),
-                tracking_mouse: false,
-                last_a11y: Default::default(),
-            });
+            let mut state = Box::<TabState>::default();
 
             // 状態への生ポインタを GWLP_USERDATA に格納
             SetWindowLongPtrW(
@@ -157,6 +148,20 @@ impl TabControl {
                 // キャプチャを奪われたらドラッグ並べ替えを中止する（#901）。
                 WM_CAPTURECHANGED => event_handler::handle_capture_changed(&mut *state_ptr, window),
                 WM_MBUTTONUP => event_handler::handle_mbutton_up(&*state_ptr, window, lparam),
+                // 帯の幅は + ボタン（#679）の位置に効く。クラスに `CS_HREDRAW` があるので
+                // 再描画は OS 側が起こす。
+                WM_SIZE => {
+                    (*state_ptr).client_width = (lparam.0 & 0xFFFF) as i16 as i32;
+                    DefWindowProcW(window, message, wparam, lparam)
+                }
+                // スピナーのコマ送り（#679）。
+                WM_TIMER if wparam.0 == SPINNER_TIMER_ID => {
+                    let state = &mut *state_ptr;
+                    state.spinner_phase = state.spinner_phase.wrapping_add(1);
+                    let _ =
+                        windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+                    LRESULT(0)
+                }
                 _ => DefWindowProcW(window, message, wparam, lparam),
             }
         }
@@ -273,6 +278,37 @@ impl TabControl {
         self.recompute_layout();
         self.invalidate();
     }
+
+    /// 読み込み中のタブの有無へタイマーを合わせる（#679）。**`loading` を変えうる操作の後で必ず呼ぶ。**
+    ///
+    /// アニメーションを切っている環境（`SPI_GETCLIENTAREAANIMATION` が false）ではタイマーを
+    /// 張らない。スピナーはコマ 0 のまま静止して描かれ、「読み込み中である」ことは伝わる。
+    fn sync_spinner_timer(&mut self) {
+        // HWND を持たないダミー（単体テスト）は状態だけ持ち、OS のタイマーには触らない。
+        if self.handle.0.is_null() {
+            return;
+        }
+        let want =
+            self.state.items.iter().any(|i| i.loading) && spinner::client_area_animation_enabled();
+        if want == self.state.spinner_timer {
+            return;
+        }
+        unsafe {
+            if want {
+                SetTimer(
+                    Some(self.handle),
+                    SPINNER_TIMER_ID,
+                    crate::presentation::constants::layout::TAB_SPINNER_INTERVAL_MS,
+                    None,
+                );
+            } else {
+                let _ = KillTimer(Some(self.handle), SPINNER_TIMER_ID);
+                // 次に読み込みが始まったら真上から回り始める。
+                self.state.spinner_phase = 0;
+            }
+        }
+        self.state.spinner_timer = want;
+    }
 }
 
 impl TabControlOperation for TabControl {
@@ -297,6 +333,8 @@ impl TabControlOperation for TabControl {
             TabItem {
                 caption: text.to_owned(),
                 icon,
+                // 列挙はタブを作ったあとに投入される。立てるのは `set_tab_loading` の仕事。
+                loading: false,
             },
         );
         if let Some(sel) = self.state.selected_index
@@ -330,6 +368,8 @@ impl TabControlOperation for TabControl {
             other => other,
         };
         self.forget_press();
+        // 読み込み中のタブごと閉じられたら、最後の 1 枚だったときにタイマーを落とす（#679）。
+        self.sync_spinner_timer();
         self.update_layout();
     }
 
@@ -370,6 +410,29 @@ impl TabControlOperation for TabControl {
         }
     }
 
+    fn set_tab_loading(&mut self, tab_index: usize, loading: bool) {
+        let Some(item) = self.state.items.get_mut(tab_index) else {
+            return;
+        };
+        if item.loading == loading {
+            return;
+        }
+        item.loading = loading;
+        self.sync_spinner_timer();
+        // 幅は変わらない（スピナーはアイコンと同じ矩形を使う）ので再配置は要らない。
+        self.invalidate();
+    }
+
+    fn refresh_animation_setting(&mut self) {
+        let spinning = self.state.items.iter().any(|i| i.loading);
+        self.sync_spinner_timer();
+        // 止めた側はコマ 0 の静止画へ描き直す必要がある（`sync_spinner_timer` がコマ番号を
+        // 戻すだけで、次の再描画は起こさないため）。回っていなければ見た目は変わらない。
+        if spinning {
+            self.invalidate();
+        }
+    }
+
     fn get_current_sel(&self) -> Option<usize> {
         self.state.selected_index
     }
@@ -405,6 +468,15 @@ impl Drop for TabControl {
         unsafe {
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
         }
+        // スピナーのタイマーを落とす（#679）。`DestroyWindow` でも解放されるが、
+        // `GWLP_USERDATA` を消したあとの `WM_TIMER` は state を引けず素通りになるので、
+        // 明示的に止めて対称にしておく。
+        if self.state.spinner_timer {
+            unsafe {
+                let _ = KillTimer(Some(self.handle), SPINNER_TIMER_ID);
+            }
+            self.state.spinner_timer = false;
+        }
         // アイコンを解放
         for item in &mut self.state.items {
             if let Some(icon) = item.icon.take() {
@@ -430,24 +502,13 @@ mod tests {
     };
 
     /// HWND を必要としないダミーの TabControl を組み立てるヘルパー。
+    ///
+    /// 帯の幅は実機の初期値と同じ（`TabState::default`）。+ ボタン（#679）の位置は帯の幅にも
+    /// 依存するため、幅を要するテストは `state.client_width` を明示的に置き換える。
     fn make_tab_control() -> TabControl {
         TabControl {
             handle: HWND(std::ptr::null_mut()),
-            state: Box::new(TabState {
-                items: Vec::new(),
-                layouts: Vec::new(),
-                selected_index: None,
-                hovered_tab_index: None,
-                hovered_close_index: None,
-                pressed_tab_index: None,
-                press_origin: None,
-                drag: None,
-                font: HFONT::default(),
-                dpi: 96,
-                colors: TabColors::default(),
-                tracking_mouse: false,
-                last_a11y: Default::default(),
-            }),
+            state: Box::<TabState>::default(),
         }
     }
 
@@ -825,6 +886,207 @@ mod tests {
         assert_eq!(tc.state.pressed_tab_index, None);
         assert!(tc.state.press_origin.is_none());
         assert!(tc.state.drag.is_none());
+    }
+
+    /// クライアント座標を `WM_LBUTTONDOWN` などの `LPARAM` へ詰める。
+    fn lparam_of(pt: POINT) -> LPARAM {
+        LPARAM(((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF))
+    }
+
+    fn center(rect: RECT) -> POINT {
+        POINT {
+            x: (rect.left + rect.right) / 2,
+            y: (rect.top + rect.bottom) / 2,
+        }
+    }
+
+    /// タブ 3 枚を余裕のある幅の帯へ並べたバー。
+    fn wide_bar_with_abc() -> TabControl {
+        let mut tc = tab_control_with_abc();
+        tc.state.client_width = 800;
+        tc
+    }
+
+    fn new_tab_rect(tc: &TabControl) -> RECT {
+        new_tab_button::rect_for(&tc.state.layouts, tc.state.client_width, tc.state.dpi)
+    }
+
+    /// 「+」ボタン（#679）は末尾タブの右に出て、タブとは重ならない。
+    #[test]
+    fn the_new_tab_button_sits_after_the_last_tab() {
+        let tc = wide_bar_with_abc();
+        let plus = new_tab_rect(&tc);
+        assert!(
+            plus.left >= tc.state.layouts[2].tab_rect.right,
+            "末尾タブの右"
+        );
+        assert!(plus.right <= tc.state.client_width, "帯の内側");
+        // ボタンの上はどのタブでもない。
+        assert_eq!(tc.hit_test(center(plus)), None);
+    }
+
+    /// 「+」の押下はタブを掴まない（#679）。掴むと、そのままドラッグ並べ替え（#901）が始まる。
+    #[test]
+    fn pressing_the_new_tab_button_never_grabs_a_tab() {
+        let mut tc = wide_bar_with_abc();
+        let plus = center(new_tab_rect(&tc));
+
+        unsafe {
+            event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(plus));
+        }
+
+        assert!(tc.state.pressed_new_tab, "+ の押下として記録される");
+        assert_eq!(tc.state.pressed_tab_index, None);
+        assert!(
+            tc.state.press_origin.is_none(),
+            "開始点が残るとしきい値を超えた時点でドラッグが始まる"
+        );
+        assert!(tc.state.drag.is_none());
+    }
+
+    /// タブ列が帯を超えたら + はタブへ重なるが、押せるのは + のまま（#679）。
+    ///
+    /// タブバーは横スクロールも幅圧縮も持たないので、末尾タブへ素直に続けると + ごと
+    /// 画面外へ出てしまう。重なりを許してでも帯の内側へ留める。
+    #[test]
+    fn the_new_tab_button_wins_over_a_tab_it_overlaps() {
+        let mut tc = tab_control_with_abc();
+        // タブ 3 枚ぶんに満たない幅にする。
+        tc.state.client_width = tc.state.layouts[0].tab_rect.right;
+        let plus = new_tab_rect(&tc);
+        assert!(
+            plus.left < tc.state.layouts[2].tab_rect.right,
+            "この幅ではタブへ重なる前提のテスト"
+        );
+
+        let pt = center(plus);
+        assert!(
+            tc.hit_test(pt).is_some(),
+            "重なった下にはタブが居る（居なければ重なりを検証できない）"
+        );
+        unsafe {
+            event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(pt));
+        }
+        assert!(tc.state.pressed_new_tab);
+        assert_eq!(tc.state.pressed_tab_index, None, "下のタブを掴まない");
+    }
+
+    /// 中クリックも「+」を優先する（#679）。重なった位置でタブを探すと、**見えていないタブ**が
+    /// 中クリックで閉じてしまう。
+    #[test]
+    fn middle_clicking_the_new_tab_button_targets_no_tab() {
+        let mut tc = tab_control_with_abc();
+        // タブ列が帯を超える幅にして + を末尾タブへ重ねる。
+        tc.state.client_width = tc.state.layouts[0].tab_rect.right;
+        let on_plus = center(new_tab_rect(&tc));
+        assert!(
+            tc.hit_test(on_plus).is_some(),
+            "重なった下にはタブが居る（居なければ重なりを検証できない）"
+        );
+
+        assert_eq!(event_handler::close_target(&tc.state, on_plus), None);
+        // + から外れたタブ上なら従来どおり閉じる対象になる。
+        assert_eq!(
+            event_handler::close_target(&tc.state, center(tc.state.layouts[0].tab_rect)),
+            Some(0)
+        );
+    }
+
+    /// 「+」から外れた位置で離したら発火しない（#679）。押下は必ず畳む。
+    #[test]
+    fn releasing_away_from_the_new_tab_button_cancels_it() {
+        let mut tc = wide_bar_with_abc();
+        tc.state.pressed_new_tab = true;
+        let on_first_tab = lparam_of(center(tc.state.layouts[0].tab_rect));
+
+        unsafe {
+            event_handler::handle_lbutton_up(&mut tc.state, tc.handle, on_first_tab);
+        }
+
+        assert!(!tc.state.pressed_new_tab, "押下が残ると次の離しで発火する");
+        assert_eq!(
+            tc.state.selected_index, None,
+            "+ の押下から抜けた先でタブを選ばない"
+        );
+    }
+
+    /// キャプチャを奪われたら + の押下も畳む（#901 と同じ理由, #679）。
+    #[test]
+    fn capture_loss_cancels_a_new_tab_press() {
+        let mut tc = wide_bar_with_abc();
+        tc.state.pressed_new_tab = true;
+
+        event_handler::handle_capture_changed(&mut tc.state, tc.handle);
+
+        assert!(!tc.state.pressed_new_tab);
+    }
+
+    /// 「+」の hover はタブの hover と排他（#679）。両方点くと重なった位置で二重に光る。
+    #[test]
+    fn hovering_the_new_tab_button_clears_the_tab_hover() {
+        let mut tc = wide_bar_with_abc();
+        tc.state.hovered_tab_index = Some(1);
+        tc.state.hovered_close_index = Some(1);
+        let on_plus = lparam_of(center(new_tab_rect(&tc)));
+
+        unsafe {
+            event_handler::handle_mouse_move(
+                &mut tc.state,
+                tc.handle,
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                on_plus,
+            );
+        }
+
+        assert!(tc.state.hovered_new_tab);
+        assert_eq!(tc.state.hovered_tab_index, None);
+        assert_eq!(tc.state.hovered_close_index, None);
+    }
+
+    /// 帯から出たら + の hover も消える（#679）。
+    #[test]
+    fn leaving_the_bar_clears_the_new_tab_hover() {
+        let mut tc = wide_bar_with_abc();
+        tc.state.hovered_new_tab = true;
+
+        unsafe {
+            event_handler::handle_mouse_leave(&mut tc.state, tc.handle);
+        }
+
+        assert!(!tc.state.hovered_new_tab);
+    }
+
+    /// 読み込み中の印は index ではなく項目に付く（#679）。並べ替え・挿入・削除で追随する。
+    #[test]
+    fn the_loading_mark_belongs_to_the_tab_not_to_its_position() {
+        let mut tc = tab_control_with_abc();
+        tc.set_tab_loading(2, true); // C が列挙中
+
+        tc.move_tab(2, 0); // [C, A, B]
+        assert_eq!(loading_flags(&tc), vec![true, false, false]);
+
+        tc.insert_tab(0, "D", None); // [D, C, A, B]
+        assert_eq!(
+            loading_flags(&tc),
+            vec![false, true, false, false],
+            "新しいタブは読み込み中ではなく、C の印は 1 つ右へずれる"
+        );
+
+        tc.delete_tab(0); // [C, A, B]
+        assert_eq!(loading_flags(&tc), vec![true, false, false]);
+    }
+
+    /// 範囲外の index は黙って捨てる（タブが消えた後に完了通知が届く経路がある）。
+    #[test]
+    fn setting_loading_out_of_range_is_ignored() {
+        let mut tc = tab_control_with_abc();
+        tc.set_tab_loading(9, true);
+        assert_eq!(loading_flags(&tc), vec![false, false, false]);
+    }
+
+    fn loading_flags(tc: &TabControl) -> Vec<bool> {
+        tc.state.items.iter().map(|i| i.loading).collect()
     }
 
     #[test]

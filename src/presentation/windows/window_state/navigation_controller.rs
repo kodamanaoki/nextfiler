@@ -511,6 +511,9 @@ impl NavigationController {
                 lv.set_placeholder(ViewPlaceholder::Loading);
             }
         }
+        // タブのスピナー（#679）を今の in-flight に合わせる。投入できなかった場合は上で
+        // `take` した旧ジョブぶんが落ちているので、ここで消える側にも効く。
+        pane.sync_tab_loading();
     }
 
     pub fn refresh_pane(

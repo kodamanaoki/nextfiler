@@ -321,6 +321,21 @@ pub trait TabControlOperation {
     /// タブのアイコンを更新する。将来のフォルダ固有アイコン表示向け拡張ポイント。
     /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
     fn set_tab_icon(&mut self, tab_index: usize, icon: HICON);
+    /// タブが読み込み中（ディレクトリ列挙の進行中）かを設定する（#679）。
+    ///
+    /// 立っている間、そのタブのアイコンは回転するスピナーへ差し替わる。値の出どころは
+    /// [`Tab::in_flight_listing`](crate::presentation::windows::window_state::Tab::in_flight_listing)
+    /// で、[`Pane::sync_tab_loading`](crate::presentation::components::pane::Pane::sync_tab_loading)
+    /// がまとめて押し込む。
+    fn set_tab_loading(&mut self, tab_index: usize, loading: bool);
+    /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）を読み直してスピナーの回転を
+    /// 合わせ直す（#679）。読み込み状態は変えない。
+    ///
+    /// 子ウィンドウには `WM_SETTINGCHANGE` が届かないため、トップレベル側
+    /// （[`main_window::layout`](crate::presentation::windows::main_window::layout)）が
+    /// `SPI_SETCLIENTAREAANIMATION` を受けて呼ぶ。呼ばないと、列挙中に設定を切り替えても
+    /// 回りっぱなし／止まりっぱなしになる。
+    fn refresh_animation_setting(&mut self);
     fn get_current_sel(&self) -> Option<usize>;
     fn set_current_sel(&mut self, index: usize);
     fn apply_theme(&mut self, theme: &Theme, font: HFONT);

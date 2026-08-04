@@ -126,6 +126,13 @@ pub enum AppMessage {
         pane_index: usize,
         tab_index: usize,
     },
+    /// タブバー右端の新規タブ(+)ボタンが押された（#679）。開く場所は押されたバーのペインの
+    /// カレントパスで、`Ctrl+Insert`（[`tab_ops::open_new_tab`]）と同じ経路へ合流する。
+    ///
+    /// [`tab_ops::open_new_tab`]: crate::presentation::keyboard::tab_ops::open_new_tab
+    NewTab {
+        pane_index: usize,
+    },
     /// タブがドラッグで並べ替えられた（#901）。バーは落とし先を伝えるだけで、順序の実体
     /// （`Pane::tabs`）とバーの並びは受け取った側が一度に入れ替える。
     ///
@@ -191,7 +198,7 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 /// `AppMessage` を `Box` 化して `SendMessageW`（同期）で UI スレッドへ送る。
 ///
 /// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
-/// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / TabReordered /
+/// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / NewTab / TabReordered /
 /// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。KeyEvent も同期配送だが、テスト時に
 /// モックへ差し替えられるよう [`send_key_event_via`] が直接 `send_message` を呼ぶため、ここは通らない。
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {

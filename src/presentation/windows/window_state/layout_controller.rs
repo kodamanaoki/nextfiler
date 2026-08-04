@@ -10,6 +10,20 @@ use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
 pub struct LayoutController;
 
 impl LayoutController {
+    /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）の変更を、それを見ているコントロールへ
+    /// 配る（#679）。`WM_SETTINGCHANGE(SPI_SETCLIENTAREAANIMATION)` から呼ぶ。
+    ///
+    /// テーマ（[`apply_theme_all`](Self::apply_theme_all)）とは別経路にしてある — アニメーション
+    /// 可否は配色にもフォントにも DPI にも関係せず、こちらのために全コントロールの再構築を
+    /// 走らせる理由が無いため。現在の購読者はタブバーのスピナーだけ。
+    pub fn refresh_animation_setting(state: &mut WindowState) {
+        for pane in state.ui.pane_manager.panes.iter_mut() {
+            if let Some(tc) = &mut pane.tab_control {
+                tc.refresh_animation_setting();
+            }
+        }
+    }
+
     /// 全コントロールに現在のテーマとフォントを適用する
     pub fn apply_theme_all(state: &mut WindowState, window: HWND) {
         // システムのダーク/ライトとアクセントカラーを読み直してカラートークンを再構築する。
@@ -535,6 +549,47 @@ mod tests {
 
     fn strings(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// アニメーション設定の変更は**全ペイン**のタブバーへ届く（#679）。
+    ///
+    /// 子ウィンドウには `WM_SETTINGCHANGE` が来ないので、ここで配り漏らすと 2 ペイン目の
+    /// スピナーだけ設定に追随しなくなる。
+    #[test]
+    fn the_animation_setting_reaches_every_pane() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+        use crate::tests::mocks::ui_mock::MockTabControl;
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        assert_eq!(state.ui.pane_manager.panes.len(), 2, "2 ペインで試す");
+
+        let calls: Vec<_> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter_mut()
+            .map(|pane| {
+                let tc = Box::new(MockTabControl::new());
+                let calls = tc.calls.clone();
+                pane.tab_control = Some(tc);
+                calls
+            })
+            .collect();
+
+        LayoutController::refresh_animation_setting(&mut state);
+
+        for (i, c) in calls.iter().enumerate() {
+            assert!(
+                c.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "refresh_animation_setting"),
+                "ペイン {i} のタブバーへ届いていない"
+            );
+        }
     }
 
     /// 単一パスが保存対象として残るか。

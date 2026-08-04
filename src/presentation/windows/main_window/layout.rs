@@ -7,8 +7,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, MINMAXINFO, SPI_SETHIGHCONTRAST, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
+    GetClientRect, MINMAXINFO, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT, WM_SETTINGCHANGE,
+    WM_SIZE, WM_THEMECHANGED,
 };
 
 /// # Safety
@@ -174,6 +175,14 @@ pub unsafe fn handle(
             if wparam.0 as u32 == SPI_SETHIGHCONTRAST.0 {
                 let state = unsafe { &mut *state_ptr };
                 LayoutController::apply_theme_all(state, hwnd);
+                return None;
+            }
+            // 「アニメーションを表示する」の切り替え（#679）。子ウィンドウには
+            // `WM_SETTINGCHANGE` が届かないので、ここから購読者（タブバーのスピナー）へ配る。
+            // テーマとは無関係なので `apply_theme_all` は通さない。
+            if wparam.0 as u32 == SPI_SETCLIENTAREAANIMATION.0 {
+                let state = unsafe { &mut *state_ptr };
+                LayoutController::refresh_animation_setting(state);
                 return None;
             }
             // lparam が "ImmersiveColorSet" を指す場合のみダークモード変更として処理する

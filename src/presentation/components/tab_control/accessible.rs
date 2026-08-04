@@ -7,15 +7,20 @@
 //! タブは `items` と `layouts` が 1:1 なので、child id は素直に表示順 + 1 になる。ただし
 //! **帯からはみ出したタブ**（横スクロールを持たないため、幅を超えたぶんは単に見えない）は
 //! `OFFSCREEN` として報告する。
+//!
+//! 末尾には新規タブ(+)ボタン（#679）を 1 件足す。自前描画で子ウィンドウを持たないのはタブと
+//! 同じで、公開しなければマウスでしか押せないボタンになってしまう。**常に 1 件ある**ので、
+//! child id はタブの枚数 + 1 に固定される。
 
-use super::CLASS_NAME;
-use super::event_handler;
 use super::state::TabState;
+use super::{CLASS_NAME, event_handler, new_tab_button};
 use crate::presentation::accessibility::bar::{
     self, BarAccess, BarItem, BarSignature, BarSnapshot, ItemStateInput,
 };
 use windows::Win32::Foundation::{HWND, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PAGETABLIST};
+use windows::Win32::UI::Accessibility::{
+    ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PAGETABLIST, ROLE_SYSTEM_PUSHBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetClientRect, GetWindowLongPtrW};
 
 /// このバーの実装を共通プロバイダへ渡す口。
@@ -58,7 +63,7 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     }
     let action = crate::fl!("acc-action-switch");
 
-    let items = state
+    let mut items: Vec<BarItem> = state
         .items
         .iter()
         .enumerate()
@@ -88,6 +93,25 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
         })
         .collect();
 
+    // 末尾に新規タブ(+)ボタン（#679）。帯からはみ出したときも右端へクランプされるので、
+    // タブと違って画面外になることは無い（幅がボタン 1 個ぶんも無い間だけ掛からない）。
+    let plus_rect = new_tab_button::rect_for(&state.layouts, state.client_width, state.dpi);
+    items.push(BarItem {
+        name: crate::fl!("cmd-tab-new"),
+        role: ROLE_SYSTEM_PUSHBUTTON,
+        state: bar::item_state(ItemStateInput {
+            focusable: true,
+            bar_focused,
+            available: true,
+            pressed: state.pressed_new_tab,
+            on_screen: intersects(client, plus_rect),
+            bar_visible,
+            ..Default::default()
+        }),
+        rect: Some(plus_rect),
+        action: Some(crate::fl!("acc-action-press")),
+    });
+
     Some(BarSnapshot {
         role: ROLE_SYSTEM_PAGETABLIST,
         extra_state: 0,
@@ -95,16 +119,48 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     })
 }
 
-/// 表示順 `index` のタブへ切り替える。
+/// child id が指す項目の既定アクション。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ItemAction {
+    /// 表示順 `usize` のタブへ切り替える。
+    SelectTab(usize),
+    /// 新規タブ(+)ボタン（#679）を押す。
+    NewTab,
+}
+
+/// 表示順 `index` に割り当てられたアクション。範囲外は `None`。
+///
+/// 「+」ボタンは常に**末尾 1 件**なので、境界はタブの枚数そのものになる。ここを 1 つ間違えると
+/// 「最後のタブを選んだつもりが新規タブが開く」形で出るため、写像だけ純関数にして固定する。
+fn action_for(index: usize, tab_count: usize) -> Option<ItemAction> {
+    match index.cmp(&tab_count) {
+        std::cmp::Ordering::Less => Some(ItemAction::SelectTab(index)),
+        std::cmp::Ordering::Equal => Some(ItemAction::NewTab),
+        std::cmp::Ordering::Greater => None,
+    }
+}
+
+/// 表示順 `index` のタブへ切り替える。タブの枚数と同じ index は新規タブ(+)ボタン（#679）。
 fn do_default_action(hwnd: HWND, index: usize) -> bool {
     let message = {
         let Some(state) = (unsafe { live_state(hwnd) }) else {
             return false;
         };
-        if index >= state.items.len() {
-            return false;
+        match action_for(index, state.items.len()) {
+            None => return false,
+            Some(ItemAction::NewTab) => {
+                let ctrl_id = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::GWLP_ID,
+                    )
+                } as i32;
+                crate::presentation::windows::main_window::app_message::AppMessage::NewTab {
+                    pane_index: event_handler::ctrl_id_to_pane_idx(ctrl_id),
+                }
+            }
+            Some(ItemAction::SelectTab(i)) => event_handler::select_tab(state, hwnd, i),
         }
-        event_handler::select_tab(state, hwnd, index)
     };
     // 借用を手放してから送る（親はこの通知の中でタブ内容を差し替え、このバーを読み返す）。
     event_handler::send_to_parent(hwnd, message);
@@ -124,9 +180,11 @@ pub(super) fn notify_changes(hwnd: HWND) {
         };
         let current = BarSignature {
             structure: bar::digest(state.items.iter().map(|i| i.caption.as_str())),
-            // タブに可否の概念は無い（常に切り替えられる）。
+            // タブに可否の概念は無い（常に切り替えられる）。+ ボタン（#679）も常に押せる。
             states: 0,
-            item_count: state.items.len(),
+            // + ボタンのぶん 1 多い。スナップショットの件数と食い違うと、可否変化の通知が
+            // 末尾の child id へ届かなくなる。
+            item_count: state.items.len() + 1,
             focused: state.selected_index,
             selected: state.selected_index,
             bar_focused: bar::has_focus(hwnd),
@@ -167,6 +225,22 @@ mod tests {
         let client = rect(0, 200);
         assert!(!intersects(client, rect(200, 300)));
         assert!(!intersects(client, rect(400, 500)));
+    }
+
+    /// 末尾の 1 件は + ボタン、その先は無い（#679）。
+    #[test]
+    fn the_last_item_is_the_new_tab_button() {
+        assert_eq!(action_for(0, 3), Some(ItemAction::SelectTab(0)));
+        assert_eq!(action_for(2, 3), Some(ItemAction::SelectTab(2)));
+        assert_eq!(action_for(3, 3), Some(ItemAction::NewTab));
+        assert_eq!(action_for(4, 3), None);
+    }
+
+    /// タブが 1 枚も無くても + はある（`Pane` は必ず 1 枚持つが、公開側で前提にはしない）。
+    #[test]
+    fn a_bar_without_tabs_still_offers_the_new_tab_button() {
+        assert_eq!(action_for(0, 0), Some(ItemAction::NewTab));
+        assert_eq!(action_for(1, 0), None);
     }
 
     #[test]

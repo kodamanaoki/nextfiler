@@ -44,11 +44,24 @@ pub unsafe fn handle(
 /// Win32 window operations for tab management.
 pub unsafe fn open_new_tab(state: &mut WindowState, window: HWND) {
     let pane_idx = state.ui.pane_manager.active_pane_index;
-    let current_path = state.ui.pane_manager.panes[pane_idx]
-        .get_current_path()
-        .clone();
+    unsafe { open_new_tab_in_pane(state, window, pane_idx) };
+}
+
+/// `pane_index` のペインのカレントパスを新規タブで開く。
+///
+/// タブバー右端の + ボタン（#679）は**押されたバーのペイン**を指定してここへ来る。アクティブ
+/// ペインを見る [`open_new_tab`] では、非アクティブ側のバーの + が反対のペインにタブを作って
+/// しまう。開いたペインは `open_path_in_new_tab` がアクティブにする。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn open_new_tab_in_pane(state: &mut WindowState, window: HWND, pane_index: usize) {
+    let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        return;
+    };
+    let current_path = pane.get_current_path().clone();
     unsafe {
-        NavigationController::open_path_in_new_tab(state, window, pane_idx, current_path, None);
+        NavigationController::open_path_in_new_tab(state, window, pane_index, current_path, None);
     }
 }
 

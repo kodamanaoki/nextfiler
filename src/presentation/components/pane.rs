@@ -164,6 +164,21 @@ impl Pane {
         }
     }
 
+    /// 各タブの「読み込み中」表示をバーへ反映する（#679）。
+    ///
+    /// 出どころは [`Tab::in_flight_listing`](crate::presentation::windows::window_state::Tab::in_flight_listing)。
+    /// **列挙ジョブを投入した後と、完了で落とした後に呼ぶ。**全タブを毎回押し込むのは、
+    /// 変化した 1 枚だけを渡す形にすると呼び出し側が index を持ち回る必要があり、タブの
+    /// 増減・並べ替え（#901）と食い違う余地ができるため。バー側は値が変わったときだけ
+    /// 再描画するので、空振りは安い。
+    pub fn sync_tab_loading(&mut self) {
+        if let Some(tc) = self.tab_control.as_mut() {
+            for (i, tab) in self.tabs.iter().enumerate() {
+                tc.set_tab_loading(i, tab.in_flight_listing.is_some());
+            }
+        }
+    }
+
     pub fn update_active_tab_text(&mut self) {
         let index = self.active_tab_index;
         let name = self.active_tab().get_name();
@@ -327,6 +342,52 @@ mod tests {
                 .iter()
                 .any(|c: &String| c.contains("set_current_sel(0)"))
         );
+    }
+
+    /// 列挙中のタブだけがスピナー（#679）を立て、完了で落ちる。
+    #[test]
+    fn sync_tab_loading_mirrors_in_flight_listing() {
+        use crate::application::job_manager::JobId;
+
+        let mut pane = create_dummy_pane();
+        let mock_tc = Box::new(MockTabControl::new());
+        let loading = mock_tc.loading.clone();
+        pane.tab_control = Some(mock_tc);
+        pane.sync_tabs();
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
+
+        // 2 枚目だけ列挙中。
+        pane.tabs[1].in_flight_listing = Some(JobId::from_raw(1));
+        pane.sync_tab_loading();
+        assert_eq!(*loading.lock().unwrap(), vec![false, true]);
+
+        // 完了して in-flight が落ちればスピナーも消える。
+        pane.tabs[1].in_flight_listing = None;
+        pane.sync_tab_loading();
+        assert_eq!(*loading.lock().unwrap(), vec![false, false]);
+    }
+
+    /// 読み込み中の印は index ではなく**タブ**に付く（#679）。並べ替え（#901）で
+    /// 追随しないと、止まっているタブが回り続ける。
+    #[test]
+    fn the_loading_mark_follows_the_tab_through_a_reorder() {
+        use crate::application::job_manager::JobId;
+
+        let mut pane = create_dummy_pane();
+        let mock_tc = Box::new(MockTabControl::new());
+        let loading = mock_tc.loading.clone();
+        pane.tab_control = Some(mock_tc);
+        pane.sync_tabs();
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("E:\\")));
+
+        pane.tabs[2].in_flight_listing = Some(JobId::from_raw(1));
+        pane.sync_tab_loading();
+        assert_eq!(*loading.lock().unwrap(), vec![false, false, true]);
+
+        // 末尾を先頭へ。バー側の印も一緒に動く。
+        pane.move_tab(2, 0);
+        assert_eq!(*loading.lock().unwrap(), vec![true, false, false]);
     }
 
     #[test]

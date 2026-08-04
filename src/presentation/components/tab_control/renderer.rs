@@ -1,17 +1,34 @@
-use super::drag;
 use super::state::{TabItem, TabLayout, TabState};
-use crate::presentation::constants::layout::TAB_CORNER_RADIUS;
+use super::{drag, new_tab_button, spinner};
+use crate::presentation::constants::layout::{TAB_CORNER_RADIUS, TAB_NEW_BUTTON_GLYPH_SIZE};
+use crate::presentation::gdiplus::AaCanvas;
+use crate::presentation::glyph_icon;
 use crate::presentation::theme::TabColors;
 use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BS_SOLID, BeginPaint, BeginPath, BitBlt, CombineRgn, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush,
+    CreateCompatibleDC, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
     DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, EndPaint,
-    EndPath, ExtCreatePen, FillRect, FillRgn, HDC, HFONT, HRGN, LOGBRUSH, LineTo, MoveToEx,
-    PAINTSTRUCT, PS_ENDCAP_SQUARE, PS_GEOMETRIC, PS_JOIN_MITER, PS_SOLID, RGN_OR, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, StrokePath, TRANSPARENT,
+    EndPath, ExtCreatePen, FillRect, FillRgn, FrameRect, HDC, HFONT, HRGN, LOGBRUSH, LineTo,
+    MoveToEx, PAINTSTRUCT, PS_ENDCAP_ROUND, PS_ENDCAP_SQUARE, PS_GEOMETRIC, PS_JOIN_MITER,
+    PS_SOLID, RGN_OR, SRCCOPY, SelectObject, SetBkMode, SetTextColor, StrokePath, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
+
+/// タブ 1 枚を描くのに要る、タブ自身に紐づかない材料。
+///
+/// 配色・フォント・DPI に加えて、GDI+ の描画面（角丸とスピナー）とスピナーのコマ番号を運ぶ。
+/// `WM_PAINT` につき 1 度だけ組み立てて全タブで使い回す（[`AaCanvas`] を行ごとに作ると
+/// 生成コストが乗る）。
+pub(crate) struct DrawContext<'a> {
+    pub(crate) colors: &'a TabColors,
+    pub(crate) font: HFONT,
+    pub(crate) dpi: u32,
+    /// GDI+ が使えないときは `None`。呼び出し側は GDI 描画へフォールバックする。
+    pub(crate) canvas: Option<&'a AaCanvas>,
+    /// 読み込み中スピナーのコマ番号（#679）。
+    pub(crate) spinner_phase: u32,
+}
 
 /// WM_PAINT ハンドラ。ダブルバッファリングで全タブを描画する。
 pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
@@ -33,6 +50,33 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
         let bg_brush = CreateSolidBrush(state.colors.tab_normal_bg);
         let _ = FillRect(mem_dc, &client_rect, bg_brush);
         let _ = DeleteObject(bg_brush.into());
+
+        // 中身は `mem_dc` を消す前に描き切る。GDI+ の描画面（`AaCanvas`）は HDC に紐づいて
+        // おり、`DeleteDC` の後まで生かすと解放時に無効な DC を触るため、ここで閉じ込める。
+        paint_into(mem_dc, state);
+
+        // mem_dc → hdc にコピー
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(window, &ps);
+        LRESULT(0)
+    }
+}
+
+/// バッファ DC（`hdc`）へ帯の中身（全タブと + ボタン）を描く。
+unsafe fn paint_into(hdc: HDC, state: &TabState) {
+    unsafe {
+        // 角丸バックプレートとスピナーのアンチエイリアス描画面。1 枚だけ作って使い回す。
+        let canvas = AaCanvas::new(hdc);
+        let ctx = DrawContext {
+            colors: &state.colors,
+            font: state.font,
+            dpi: state.dpi,
+            canvas: canvas.as_ref(),
+            spinner_phase: state.spinner_phase,
+        };
 
         // ドラッグ並べ替え中（#901）は、掴んでいないタブを「落とした後の並び」で詰め直し、
         // 掴んだタブだけをポインタに追従させて最後に（他タブの上へ）描く。
@@ -59,15 +103,13 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
                 let offset = dragging.as_ref().map_or(0, |(_, _, offsets)| offsets[i]);
                 let slid = drag::offset_layout(layout, offset);
                 draw_tab(
-                    mem_dc,
+                    hdc,
                     &slid,
                     item,
                     is_selected,
                     is_hovered,
                     is_close_hovered,
-                    &state.colors,
-                    state.font,
-                    state.dpi,
+                    &ctx,
                 );
             }
         }
@@ -79,25 +121,24 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
             // 掴んでいる間は hover 扱いで描き、地から浮いて見えるようにする（選択中タブは
             // `draw_tab` が選択色を優先するのでそのまま）。×ボタンの hover は出さない。
             draw_tab(
-                mem_dc,
+                hdc,
                 &drag::offset_layout(layout, dx),
                 item,
                 state.selected_index == Some(dragged),
                 true,
                 false,
-                &state.colors,
-                state.font,
-                state.dpi,
+                &ctx,
             );
         }
 
-        // mem_dc → hdc にコピー
-        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem_dc);
-        let _ = EndPaint(window, &ps);
-        LRESULT(0)
+        // 新規タブ(+)ボタン（#679）はタブの**後**に描く。タブ列が帯を超えたときは末尾タブへ
+        // 重なる位置へクランプされるため、先に描くと下敷きになって消える。
+        draw_new_tab_button(
+            hdc,
+            &new_tab_button::rect_for(&state.layouts, state.client_width, state.dpi),
+            state.hovered_new_tab,
+            &ctx,
+        );
     }
 }
 
@@ -106,7 +147,6 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
 /// - `is_selected`: 選択中タブ（下辺区切り線を描画しない）
 /// - `is_hovered`: ホバー中タブ（背景色を変える）
 /// - `is_close_hovered`: ×ボタン上にカーソルあり（ホバー色で描画）
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_tab(
     hdc: HDC,
     layout: &TabLayout,
@@ -114,10 +154,9 @@ pub(crate) unsafe fn draw_tab(
     is_selected: bool,
     is_hovered: bool,
     is_close_hovered: bool,
-    colors: &TabColors,
-    font: HFONT,
-    dpi: u32,
+    ctx: &DrawContext,
 ) {
+    let (colors, font, dpi) = (ctx.colors, ctx.font, ctx.dpi);
     unsafe {
         // タブ背景
         let bg_color = if is_selected {
@@ -174,8 +213,11 @@ pub(crate) unsafe fn draw_tab(
             let _ = DeleteObject(sep_pen.into());
         }
 
-        // アイコン描画（#75 で設定されたアイコンがあれば）
-        if let Some(icon) = item.icon
+        // 列挙中（#679）はアイコンの代わりにスピナーを描く。フォルダーのアイコンは残したまま
+        // なので、完了して `loading` が下りればそのまま元の絵に戻る。
+        if item.loading {
+            draw_spinner(hdc, &layout.icon_rect, ctx);
+        } else if let Some(icon) = item.icon
             && !icon.is_invalid()
         {
             let icon_w = layout.icon_rect.right - layout.icon_rect.left;
@@ -223,6 +265,107 @@ pub(crate) unsafe fn draw_tab(
             colors.tab_close_normal_color
         };
         draw_close_button(hdc, &layout.close_btn_rect, close_color, dpi);
+    }
+}
+
+/// 新規タブ(+)ボタンを描画する（#679）。
+///
+/// コマンドバーの `AppBarButton`（#677）に倣い、通常時は枠も塗りも描かず帯と一体にする。
+/// hover のときだけ角丸バックプレートを敷き、その上へ Fluent の `Add` グリフを載せる。
+/// ハイコントラスト（#905）では塗りではなく 1px 枠で示す — タブの hover と同じ扱い。
+pub(crate) unsafe fn draw_new_tab_button(
+    hdc: HDC,
+    rect: &RECT,
+    is_hovered: bool,
+    ctx: &DrawContext,
+) {
+    unsafe {
+        let colors = ctx.colors;
+        if is_hovered {
+            if colors.high_contrast {
+                let brush = CreateSolidBrush(colors.hover_stroke);
+                let _ = FrameRect(hdc, rect, brush);
+                let _ = DeleteObject(brush.into());
+            } else {
+                let radius = TAB_CORNER_RADIUS * ctx.dpi as i32 / 96;
+                match ctx.canvas {
+                    Some(canvas) => canvas.fill_round_rect(*rect, radius, colors.tab_hover_bg),
+                    None => {
+                        let brush = CreateSolidBrush(colors.tab_hover_bg);
+                        let _ = FillRect(hdc, rect, brush);
+                        let _ = DeleteObject(brush.into());
+                    }
+                }
+            }
+        }
+
+        // HICON は作らず、アイコンフォントのまま描く（パンくずのシェブロン #676 と同じ）。
+        let glyph_px = glyph_icon::round_size(TAB_NEW_BUTTON_GLYPH_SIZE * ctx.dpi as i32 / 96);
+        let old_font = SelectObject(hdc, glyph_icon::icon_font(glyph_px).into());
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, colors.tab_text_color);
+        let mut glyph_rect = *rect;
+        let _ = crate::presentation::text_draw::draw_text(
+            hdc,
+            &String::from_utf16_lossy(&[glyph_icon::glyph::ADD]),
+            &mut glyph_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_font);
+    }
+}
+
+/// 読み込み中スピナー（#679）を `icon_rect` の中へ描画する。
+///
+/// GDI+ が使えるときはアンチエイリアス付きの円弧、使えないときは GDI の `AngleArc` で代替する
+/// （角度の向きは GDI+ と揃わないことがあるが、回っていることは伝わる）。
+unsafe fn draw_spinner(hdc: HDC, icon_rect: &RECT, ctx: &DrawContext) {
+    let ring = spinner::ring_rect(icon_rect, ctx.dpi);
+    let thickness = spinner::thickness(ctx.dpi);
+    let start = spinner::arc_start_degrees(ctx.spinner_phase);
+    let color = ctx.colors.tab_spinner_color;
+
+    if let Some(canvas) = ctx.canvas {
+        canvas.draw_arc(ring, color, thickness, start, spinner::SWEEP_DEGREES);
+        return;
+    }
+
+    unsafe {
+        let radius = ((ring.right - ring.left).min(ring.bottom - ring.top) / 2) - 1;
+        if radius <= 0 {
+            return;
+        }
+        let (cx, cy) = ((ring.left + ring.right) / 2, (ring.top + ring.bottom) / 2);
+        let lb = LOGBRUSH {
+            lbStyle: BS_SOLID,
+            lbColor: color,
+            lbHatch: 0,
+        };
+        let pen = ExtCreatePen(
+            PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_MITER,
+            thickness as u32,
+            &lb,
+            None,
+        );
+        let old_pen = SelectObject(hdc, pen.into());
+        // `AngleArc` は現在位置から円弧の始点まで線を引くので、始点へ移動してから呼ぶ。
+        let radians = start.to_radians();
+        let _ = MoveToEx(
+            hdc,
+            cx + (radius as f32 * radians.cos()) as i32,
+            cy - (radius as f32 * radians.sin()) as i32,
+            None,
+        );
+        let _ = windows::Win32::Graphics::Gdi::AngleArc(
+            hdc,
+            cx,
+            cy,
+            radius as u32,
+            start,
+            spinner::SWEEP_DEGREES,
+        );
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(pen.into());
     }
 }
 
