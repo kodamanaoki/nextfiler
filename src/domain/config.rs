@@ -270,6 +270,12 @@ impl AppConfig {
             .unwrap_or(true)
     }
 
+    /// 新規タブをホーム（`home://`, #681）で開くか（#1261）。**未設定は無効**＝カレント
+    /// パスで開く（従来の挙動）。`"home"` 以外の値（未知の文字列を含む）はすべて既定へ倒す。
+    pub fn new_tab_opens_home(&self) -> bool {
+        self.window.new_tab_location.as_deref() == Some(NEW_TAB_LOCATION_HOME)
+    }
+
     /// 前回の更新チェック時刻（RFC 3339）。未チェックなら `None`。
     pub fn update_check_last_checked(&self) -> Option<&str> {
         self.update_check
@@ -619,7 +625,20 @@ pub struct WindowConfig {
     /// `serde(default)` で `None`＝全展開。
     #[serde(default)]
     pub collapsed_tree_sections: Option<Vec<String>>,
+    /// 新規タブを開いたときの初期表示（#1261）。`"current"`（カレントパス・既定）か
+    /// `"home"`（ホーム画面 #681）。読み取りは [`AppConfig::new_tab_opens_home`] を使う。
+    ///
+    /// enum ではなく文字列で持つのは、未知の値が来ても config 全体をデフォルトへ落とさない
+    /// ため（`ConfigRepository::load` はデシリアライズ失敗を全体のフォールバックとして扱う）。
+    /// 未設定・未知の値はいずれも既定＝カレントパスになる。
+    #[serde(default)]
+    pub new_tab_location: Option<String>,
 }
+
+/// [`WindowConfig::new_tab_location`] の値: カレントパス（既定）。
+pub const NEW_TAB_LOCATION_CURRENT: &str = "current";
+/// [`WindowConfig::new_tab_location`] の値: ホーム画面（`home://`, #681）。
+pub const NEW_TAB_LOCATION_HOME: &str = "home";
 
 impl Default for WindowConfig {
     fn default() -> Self {
@@ -641,6 +660,7 @@ impl Default for WindowConfig {
             preview_visible: false,
             preview_width: None,
             collapsed_tree_sections: None,
+            new_tab_location: None,
         }
     }
 }
@@ -688,6 +708,54 @@ mod tests {
         assert_eq!(config.right_active_tab_index, None);
         // 既定は「折りたたみ無し」＝全セクション展開 (#659)
         assert_eq!(config.collapsed_tree_sections, None);
+        // 既定は未設定＝カレントパスで新規タブを開く (#1261)
+        assert_eq!(config.new_tab_location, None);
+    }
+
+    /// 新規タブの初期表示（#1261）。既定はカレントパスで、`"home"` のときだけホームになる。
+    #[test]
+    fn test_new_tab_opens_home_defaults_to_false() {
+        assert!(!AppConfig::default().new_tab_opens_home());
+
+        let config = AppConfig {
+            window: WindowConfig {
+                new_tab_location: Some(NEW_TAB_LOCATION_HOME.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(config.new_tab_opens_home());
+        // TOML 往復で設定が保たれる（再起動後も効く）。
+        assert!(roundtrip(config).new_tab_opens_home());
+    }
+
+    /// 明示された `"current"` と、未知の値はどちらも既定（カレントパス）へ倒す。
+    /// 未知の値で config 全体がデフォルトへ落ちないことも併せて確かめる。
+    #[test]
+    fn test_new_tab_location_unknown_value_falls_back_to_current() {
+        for value in [NEW_TAB_LOCATION_CURRENT, "Home", "desktop", ""] {
+            let toml_str = format!(
+                r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+new_tab_location = "{value}"
+"#
+            );
+            let loaded: AppConfig =
+                toml::from_str(&toml_str).unwrap_or_else(|e| panic!("{value:?} should parse: {e}"));
+            assert!(
+                !loaded.new_tab_opens_home(),
+                "{value:?} should fall back to the current path"
+            );
+            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            assert_eq!(loaded.window.width, 1024);
+        }
     }
 
     /// 折りたたみセクション一覧が TOML を往復しても順序込みで保たれること (#659)。

@@ -65,6 +65,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `preview_visible` | `bool` | `false` | プレビュー / 詳細情報ペインの表示状態（F11 でトグル） |
 | `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
 | `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
+| `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
 
 #### ThemeConfig
 
@@ -300,6 +301,7 @@ splitter_pos = 0.5
 preview_visible = true
 preview_width = 320
 collapsed_tree_sections = ["drives://"]
+new_tab_location = "home"
 
 [theme]
 mode = "dark"
@@ -415,7 +417,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 2 種（2 画面分割 / ツリービュー） | `window.is_dual_pane` / `window.show_tree_view` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 2 種（2 画面分割 / ツリービュー）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム） | `window.is_dual_pane` / `window.show_tree_view` / `window.new_tab_location` |
 | 外観 (3) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | テーマ (4) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
 | フォント (5) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |

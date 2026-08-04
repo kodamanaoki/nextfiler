@@ -1,6 +1,8 @@
+use crate::domain::config::AppConfig;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
-    DirWatcherController, NavigationController, RolesController,
+    DirWatcherController, HomeController, NavigationController, RolesController,
 };
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
@@ -47,11 +49,17 @@ pub unsafe fn open_new_tab(state: &mut WindowState, window: HWND) {
     unsafe { open_new_tab_in_pane(state, window, pane_idx) };
 }
 
-/// `pane_index` のペインのカレントパスを新規タブで開く。
+/// `pane_index` のペインで新規タブを開く。開く場所は設定
+/// （`window.new_tab_location`, #1261）に従い、既定はそのペインのカレントパス。
 ///
 /// タブバー右端の + ボタン（#679）は**押されたバーのペイン**を指定してここへ来る。アクティブ
 /// ペインを見る [`open_new_tab`] では、非アクティブ側のバーの + が反対のペインにタブを作って
 /// しまう。開いたペインは `open_path_in_new_tab` がアクティブにする。
+///
+/// 新規タブの入口（`Ctrl+Insert` / タブバーの + / メニュー `IDM_TAB_NEW`）は**すべてここへ
+/// 合流する**。設定の分岐をここ 1 か所に置くことで、入口が増えても取りこぼさない。逆に、
+/// パスを指定して開く経路（IPC・「新しいタブで開く」）は `open_path_in_new_tab` を直接呼ぶ
+/// ため、この設定の影響を受けない（開く場所が明示されているので当然）。
 ///
 /// # Safety
 /// Win32 window operations for tab management.
@@ -60,8 +68,27 @@ pub unsafe fn open_new_tab_in_pane(state: &mut WindowState, window: HWND, pane_i
         return;
     };
     let current_path = pane.get_current_path().clone();
+    // 設定は開くたびに読む。設定ダイアログで変えた直後の新規タブから効かせるため
+    // （`WindowState` 側に写しを持つと、ダイアログ側の保存と二重管理になる）。
+    let config = state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default();
+    let path = new_tab_path(&config, current_path);
     unsafe {
-        NavigationController::open_path_in_new_tab(state, window, pane_index, current_path, None);
+        NavigationController::open_path_in_new_tab(state, window, pane_index, path, None);
+    }
+}
+
+/// 新規タブを開く場所を決める（#1261）。設定が「ホーム」なら `home://`、それ以外
+/// （未設定・未知の値を含む）は `current_path` をそのまま返す。
+fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
+    if config.new_tab_opens_home() {
+        HomeController::home_path()
+    } else {
+        current_path
     }
 }
 
@@ -179,5 +206,51 @@ fn trigger_layout(window: HWND, state: &mut WindowState) {
             rect.right - rect.left,
             rect.bottom - rect.top,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::{NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME, WindowConfig};
+
+    fn config_with(location: Option<&str>) -> AppConfig {
+        AppConfig {
+            window: WindowConfig {
+                new_tab_location: location.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn current() -> VirtualPath {
+        VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo"))
+    }
+
+    /// 既定（未設定）はカレントパスのまま＝従来の挙動 (#1261)。
+    #[test]
+    fn test_new_tab_path_defaults_to_current_path() {
+        let path = new_tab_path(&config_with(None), current());
+        assert_eq!(path, current());
+        assert!(!HomeController::is_home(&path));
+    }
+
+    /// 「ホーム」設定なら `home://` を開く。`is_home` が真になる形であることまで確かめる
+    /// （文字列が一致していてもラップが違うとホームビューへ切り替わらない）。
+    #[test]
+    fn test_new_tab_path_home_setting_opens_home() {
+        let path = new_tab_path(&config_with(Some(NEW_TAB_LOCATION_HOME)), current());
+        assert!(HomeController::is_home(&path));
+        assert_eq!(path, HomeController::home_path());
+    }
+
+    /// 明示的な `"current"` と未知の値はどちらもカレントパスへ倒す。
+    #[test]
+    fn test_new_tab_path_current_and_unknown_stay_on_current_path() {
+        for value in [NEW_TAB_LOCATION_CURRENT, "somewhere-else"] {
+            let path = new_tab_path(&config_with(Some(value)), current());
+            assert_eq!(path, current(), "{value:?} should keep the current path");
+        }
     }
 }

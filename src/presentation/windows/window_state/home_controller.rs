@@ -85,6 +85,11 @@ impl HomeController {
         matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == HOME_ROOT_PATH)
     }
 
+    /// ホーム（`home://`）の [`VirtualPath`]。[`Self::is_home`] が `true` を返す唯一の形。
+    pub fn home_path() -> VirtualPath {
+        VirtualPath::Physical(std::path::PathBuf::from(HOME_ROOT_PATH))
+    }
+
     /// アクティブタブの現在地に合わせて、ペインのホームビューと一覧ビューの可視を入れ替える。
     ///
     /// ホームなら中身の読み込みも起こす。**ナビゲーション完了・タブ切り替え・ペイン再構築の
