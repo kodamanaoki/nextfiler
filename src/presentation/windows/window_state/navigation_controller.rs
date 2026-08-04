@@ -224,23 +224,24 @@ impl NavigationController {
             id::LIST_VIEW_2
         };
 
-        // 新タブ用の ListView を生成してアクティブ化する。
+        // 新タブ用の ListView を生成する。可視とフォーカスはここでは決めない（下記）。
         if let Ok(lv) = ItemListView::new(window, listview_id, &state.ui.theme_state.theme) {
             let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
             let pane = &mut state.ui.pane_manager.panes[pane_index];
             pane.active_tab_mut().list_view = Some(boxed_lv);
-            if let Some(lv_ref) = &pane.active_tab().list_view {
-                lv_ref.set_visible(true);
-                unsafe {
-                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
-                        lv_ref.get_handle(),
-                    ));
-                }
-            }
         }
 
         // IPC / 新規タブでは開いたペインをアクティブにする。
         state.ui.pane_manager.active_pane_index = pane_index;
+
+        // 新タブの可視とフォーカスは `HomeController::sync` → `focus_content_view` の 2 段で
+        // 決める（#681 でタブ切替・タブクローズを揃えたのと同じ 1 形）。生成した一覧を直接
+        // `set_visible(true)` + `SetFocus` してはいけない: `home://` で開いたとき（#1261 の
+        // 設定、または IPC が `home://` を渡したとき）、非同期の列挙完了時に走る `sync` は
+        // その一覧を隠してホームを出すだけで**フォーカスは移さない**ため、フォーカスが隠れた
+        // 一覧に残って矢印／Enter／Space がホームへ届かなくなる。
+        super::HomeController::sync(state, window, pane_index);
+        super::LayoutController::focus_content_view(state, pane_index);
 
         // 指定パスへナビゲート（target_name があれば完了後に選択）。
         NavigationController::navigate_to_path(state, window, pane_index, path, target_name);
