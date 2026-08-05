@@ -953,6 +953,10 @@ acc-name-folder-tree = フォルダーツリー
 acc-name-command-bar = コマンドバー
 acc-name-drive-bar = ドライブ
 acc-name-tab-bar = タブ
+# タブバーの横スクロール用シェブロンの名前（#1257）。最小幅でも帯に収まらない枚数のときだけ
+# 存在する。
+acc-name-tab-scroll-left = タブを左へスクロール
+acc-name-tab-scroll-right = タブを右へスクロール
 acc-name-breadcrumb = パス
 acc-name-address-bar = アドレス
 acc-name-preview-pane = プレビュー

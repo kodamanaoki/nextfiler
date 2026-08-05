@@ -1,3 +1,4 @@
+use super::scroll::{ScrollDir, StripGeometry};
 use crate::presentation::accessibility::bar::BarSignature;
 use crate::presentation::theme::TabColors;
 use windows::Win32::Foundation::{POINT, RECT};
@@ -32,11 +33,19 @@ pub(crate) struct TabLayout {
 pub(crate) struct TabDrag {
     /// 掴んだタブの表示順 index。
     pub(crate) index: usize,
-    /// 掴んだ時点のカーソル x。移動量はここからの差分で求める。
+    /// 掴んだ時点のカーソル x を**タブ列座標**（クライアント座標 + そのときの
+    /// [`scroll_x`](TabState::scroll_x)）で持つ。移動量はここからの差分で求める。
+    ///
+    /// クライアント座標のままだと、端で帯が送られた（#1257）ときに掴んだタブがポインタから
+    /// 置いていかれる — 配置が送りぶん左へずれるのに、差分は変わらないため。タブ列座標なら
+    /// 送りが差分へそのまま乗るので、配置のずれと打ち消し合ってポインタの下に留まる。
     pub(crate) origin_x: i32,
-    /// 現在の移動量（丸める前の生の差分。帯への収まりは
+    /// 現在の移動量（丸める前の生の差分。窓への収まりは
     /// [`clamp_offset`](super::drag::clamp_offset) が受け持つ）。
     pub(crate) dx: i32,
+    /// 直近のカーソル x（クライアント座標）。端での送り（#1257）は `WM_TIMER` で進むので、
+    /// ポインタが止まったままでも位置が要る。
+    pub(crate) pointer_x: i32,
 }
 
 /// `wnd_proc` から参照するタブバーの状態。
@@ -59,6 +68,23 @@ pub(crate) struct TabState {
     /// （#1255）もここを収まり先にするので、更新したら
     /// [`layout::recompute`](super::layout::recompute) で配置を作り直す。
     pub(crate) client_width: i32,
+    /// タブ列を左へ送った量（#1257）。0 が先頭。
+    ///
+    /// [`layouts`](Self::layouts) には**焼き込み済み**なので、矩形を読む側がここを足す必要は
+    /// 無い。書き換える入口は [`scroll::set_scroll`](super::scroll::set_scroll) 1 つだけ。
+    pub(crate) scroll_x: i32,
+    /// タブを見せる範囲と送り量の上限（#1257）。
+    /// [`layout::recompute`](super::layout::recompute) が作り直す。
+    pub(crate) geometry: StripGeometry,
+    /// 横スクロールのシェブロン上にカーソルがあるか（#1257）。
+    pub(crate) hovered_scroll: Option<ScrollDir>,
+    /// 横スクロールのシェブロンを押下中か（#1257）。+ ボタンと同じく、押したボタンの上で
+    /// 離したときだけ発火させる。
+    pub(crate) pressed_scroll: Option<ScrollDir>,
+    /// ホイールの端数（#1257）。高分解能ホイールの `WHEEL_DELTA` 未満の回転を溜める。
+    pub(crate) wheel_accum: i32,
+    /// ドラッグ中の端送り（#1257）用に `SetTimer` を張っているか。
+    pub(crate) drag_scroll_timer: bool,
     /// 新規タブ(+)ボタン上にカーソルがあるか（#679）。
     pub(crate) hovered_new_tab: bool,
     /// 新規タブ(+)ボタンを押下中か（#679）。押下したボタンの上で離したときだけ発火させる。
@@ -92,6 +118,12 @@ impl Default for TabState {
             // 生成時のプレースホルダー幅（`TabControl::new` が `CreateWindowExW` へ渡す値）。
             // 実寸は最初の `WM_SIZE` で入る。
             client_width: crate::presentation::constants::layout::TAB_MIN_WIDTH,
+            scroll_x: 0,
+            geometry: StripGeometry::default(),
+            hovered_scroll: None,
+            pressed_scroll: None,
+            wheel_accum: 0,
+            drag_scroll_timer: false,
             hovered_new_tab: false,
             pressed_new_tab: false,
             spinner_phase: 0,

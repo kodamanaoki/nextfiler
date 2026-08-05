@@ -37,6 +37,8 @@ pub struct TabColors {
     pub hover_stroke: COLORREF,
     /// 読み込み中スピナー（進行リング）の色（#679）。
     pub tab_spinner_color: COLORREF,
+    /// これ以上送れない横スクロールのシェブロン色（#1257）。押しても何も起きないことを見た目で示す。
+    pub tab_disabled_text_color: COLORREF,
     /// ハイコントラスト配色か（角丸と hover 塗りを落とす, #905）。
     pub high_contrast: bool,
 }
@@ -77,6 +79,7 @@ impl TabColors {
             } else {
                 tokens.accent_fill_default
             },
+            tab_disabled_text_color: tokens.text_disabled,
             high_contrast: tokens.high_contrast,
         }
     }

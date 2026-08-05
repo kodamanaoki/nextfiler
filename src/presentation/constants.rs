@@ -90,6 +90,22 @@ pub mod layout {
     /// ボタン内のグリフキャンバス寸法。
     pub const TAB_NEW_BUTTON_GLYPH_SIZE: i32 = 16;
 
+    // タブバーの横スクロール (#1257) — 最小幅でも収まらない枚数で出る左右のシェブロン。96dpi 基準。
+    /// シェブロン 1 つの一辺（正方形）。+ ボタンと同じ大きさで帯の高さに収める。
+    pub const TAB_SCROLL_BUTTON_SIZE: i32 = 24;
+    /// シェブロンとタブ列の間隔。
+    pub const TAB_SCROLL_BUTTON_GAP: i32 = 2;
+    /// 左シェブロンの左端〜帯の左端の余白（+ ボタンの右端側と対称）。
+    pub const TAB_SCROLL_BUTTON_MARGIN: i32 = 4;
+    /// シェブロン内のグリフキャンバス寸法。+ の `Add` より小さい記号なので 1 段下げる。
+    pub const TAB_SCROLL_GLYPH_SIZE: i32 = 12;
+    /// ホイール 1 ノッチで送る幅。最小幅のタブ 1 枚ぶん。
+    pub const TAB_SCROLL_WHEEL_STEP: i32 = 60;
+    /// ドラッグ並べ替え中に帯の端で送る 1 コマの幅（#901 との合流）。
+    pub const TAB_DRAG_SCROLL_STEP: i32 = 12;
+    /// 端で送り続ける間隔（ミリ秒）。`STEP` と合わせて 96dpi で毎秒 400px。
+    pub const TAB_DRAG_SCROLL_INTERVAL_MS: u32 = 30;
+
     // 読み込み中スピナー (#679) — タブのアイコン領域へ描く進行リング。96dpi 基準。
     /// リングの線幅。
     pub const TAB_SPINNER_THICKNESS: i32 = 2;
