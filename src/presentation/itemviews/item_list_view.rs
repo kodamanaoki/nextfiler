@@ -319,6 +319,22 @@ fn set_drag_in_progress(active: bool) {
     DRAG_IN_PROGRESS.store(active, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// ラバーバンド（#838）が進行中か（プロセスグローバル）。[`DRAG_IN_PROGRESS`] と同じ役割で、
+/// キーフィルタの Esc ハンドラが「ドラッグ中の Esc は中止のみ・**終了確認を出さない**」を判定する
+/// ために参照する。フィルタ（`keyboard::navigation`）はビューの `WM_KEYDOWN` より前に走るため、
+/// ビュー内の Esc 分岐だけでは終了確認を止められない。
+static RUBBER_BAND_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// ラバーバンド（#838）が進行中か。
+pub fn is_rubber_band_in_progress() -> bool {
+    RUBBER_BAND_IN_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_rubber_band_in_progress(active: bool) {
+    RUBBER_BAND_IN_PROGRESS.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 内部 D&D 中に表示すべきカーソルのハンドル（プロセスグローバル）。`0` は未設定。ドラッグ中は
 /// カーソル下のウィンドウ（ソース／対象どちらでも）が `WM_SETCURSOR` を受けたとき、これを再設定して
 /// クラスカーソルへの上書きを防ぐ。`apply_drag_cursor` で更新し、終了/中断時に `0` へ戻す。

@@ -95,6 +95,9 @@ pub(super) fn begin(hwnd: HWND, x: i32, y: i32, ctrl: bool) {
             autoscroll_dir: 0,
         });
     }
+    // キーフィルタ（`keyboard::navigation`）がビューの `WM_KEYDOWN` より前に Esc を解決するため、
+    // 「ドラッグ中の Esc は終了確認を出さない」はプロセスグローバルで伝える（#587 と同じ仕組み）。
+    set_rubber_band_in_progress(true);
     unsafe {
         SetCapture(hwnd);
     }
@@ -268,6 +271,7 @@ pub(super) fn finish(hwnd: HWND, x: i32, y: i32) {
     if let Some(state) = unsafe { state_mut(hwnd) } {
         state.rubber.active = None;
     }
+    set_rubber_band_in_progress(false);
     unsafe {
         let _ = ReleaseCapture();
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
@@ -300,6 +304,7 @@ pub(super) fn cancel(hwnd: HWND) {
     if !was_active {
         return;
     }
+    set_rubber_band_in_progress(false);
     // 借用を手放してからタイマーを止める。`ReleaseCapture` はここでは呼ばない: この関数は
     // キャプチャ喪失後（`WM_CAPTURECHANGED`）か、呼び出し側が解放済みの Esc から来るため、
     // ここで解放すると**キャプチャを奪った側**のキャプチャを落としかねない。
@@ -326,6 +331,7 @@ fn take_if_list_changed(state: &mut ViewState) -> bool {
         .is_some_and(|b| b.structure_epoch != state.selection.structure_epoch());
     if changed {
         state.rubber.active = None;
+        set_rubber_band_in_progress(false);
     }
     changed
 }
