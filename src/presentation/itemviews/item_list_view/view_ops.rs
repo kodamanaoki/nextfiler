@@ -15,12 +15,14 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // 検索結果の「場所」列（#653）の有無・可視カラム（#836）は現在の表示状態を維持する。
+        // 検索結果の「場所」列（#653）の有無・可視カラム（#836）・アイコンサイズ段（#883）は
+        // 現在の表示状態を維持する。
         let mut metrics = build_metrics_for(
             state.mode,
             state.dpi,
             state.show_location,
             state.visible_columns.as_deref(),
+            state.icon_size,
         );
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         state.headers = metrics
@@ -60,6 +62,7 @@ impl ItemListView {
             state.dpi,
             state.show_location,
             state.visible_columns.as_deref(),
+            state.icon_size,
         );
         // 可視カラムの切替で列を作り直しても、ユーザーが変更した列幅（#834）を維持する。
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
@@ -206,6 +209,7 @@ impl ItemListView {
             state.dpi,
             state.show_location,
             state.visible_columns.as_deref(),
+            state.icon_size,
         );
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         state.headers = metrics

@@ -710,6 +710,9 @@ impl DirWatcherController {
                 file_type: it.file_type,
                 name: it.name.clone(),
                 is_virtual: false, // ローカル監視のみ（#548 スコープ）。
+                // 差分で増えた行にも既存行と同じ要求サイズを載せる（#883）。ここを既定のままに
+                // すると、大/特大表示中に追加されたファイルだけ低解像度のサムネイルになる。
+                thumb_size: super::roles_controller::thumb_size_for_pane(state, pane_index),
             };
             state
                 .ui

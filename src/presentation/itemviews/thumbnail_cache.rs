@@ -86,10 +86,14 @@ impl ThumbnailCache {
         }
     }
 
-    /// 全件退避する（各 `Box` の drop で解放）。一覧差し替え・ビュー破棄時に呼ぶ。
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    /// 全件退避し（各 `Box` の drop で解放）、退避したキーを返す。一覧差し替え・ビュー破棄・
+    /// アイコンサイズ変更（#883）時に呼ぶ。
+    ///
+    /// 戻り値が要るのはアイコンサイズ変更の経路だけ（解決層で未解決へ戻し、新しい要求サイズで
+    /// 再投入する）。一覧差し替えとビュー破棄は解決層側も作り直す/捨てるため無視してよい。
+    pub fn clear(&mut self) -> Vec<usize> {
         self.order.clear();
+        self.entries.drain().map(|(k, _)| k).collect()
     }
 
     /// 容量まで退避し、退避したキー（最古から順）を返す。

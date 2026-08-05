@@ -156,20 +156,21 @@ const COL_RESIZE_GRIP: i32 = 5;
 /// 列をドラッグで縮められる下限幅（96 DPI 基準, #834）。0/負幅で列が消えるのを防ぐ。
 const COL_MIN_WIDTH: i32 = 40;
 
-// ---- グリッド（大アイコン）表示のセル寸法（96 DPI 基準, #535）----
-/// グリッド 1 セルのサムネイル/大アイコン枠の一辺。#534 の生成要求サイズ
-/// （[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE) = 96）
-/// に合わせ、100% DPI で等倍描画になるようにする。
-const GRID_THUMB_SIZE: i32 = 96;
-/// グリッド 1 セルの幅。サムネイル枠の左右へ余白を取る。
-const GRID_CELL_WIDTH: i32 = 120;
-/// グリッド 1 セルの高さ（上余白＋サムネイル枠＋ラベル領域）。
-const GRID_CELL_HEIGHT: i32 = 148;
+// ---- グリッド（大アイコン）表示のセル寸法（96 DPI 基準, #535 / #883）----
+//
+// サムネイル枠の一辺は段（[`IconSize`]）で変わるため定数を持たず、[`IconSize::thumb_px`] が返す。
+// セル寸法も枠から導く（[`IconSize::cell_width`] / [`IconSize::cell_height`]）ので、以下は
+// 枠のまわりに取る余白だけを定義する。中サイズでは #535 当時の実装値（枠 96・セル 120×148）と
+// 一致する。
+/// サムネイル枠の左右の余白（片側）。
+const GRID_CELL_SIDE_PADDING: i32 = 12;
 /// サムネイル枠の上端の余白。
 const GRID_CELL_TOP_PADDING: i32 = 8;
+/// ラベル領域の下端の余白。
+const GRID_CELL_BOTTOM_PADDING: i32 = 6;
 /// サムネイル枠とファイル名ラベルの間隔。
 const GRID_THUMB_LABEL_GAP: i32 = 4;
-/// ファイル名ラベル領域の高さ（2 行相当・末尾省略）。
+/// ファイル名ラベル領域の高さ（2 行相当・末尾省略）。段によらず固定。
 const GRID_LABEL_HEIGHT: i32 = 34;
 
 const CLASS_NAME: PCWSTR = w!("NextFilerItemListView");
@@ -248,6 +249,12 @@ pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 /// [`ItemListView::take_pending_rename`] で `(表示 index, 新しい名前)` を引き取り、既存の
 /// 改名ジョブ経路（Undo 登録込み）へ流す。無変更・空入力・`Esc` では送らない。
 pub const ILVN_RENAME_COMMIT: u32 = 0x1B0D;
+
+/// Ctrl+ホイールで表示段（表示モード＋アイコンサイズ）が変わった（#883）。親は通知元ビューから
+/// [`ItemListView::take_pending_icon_size`] で確定した `(ViewMode, IconSize)` を引き取り、
+/// サムネイル生成ゲートの更新・再投入と、`ViewProperties`（#478 経路）への保存を行う。
+/// ツリー（左ペイン）は段を持たないので送らない。
+pub const ILVN_ICON_SIZE_CHANGED: u32 = 0x1B0F;
 
 /// ドラッグ中にフォルダ行へ滞留したのでそのフォルダーへ画面遷移したい（spring-loaded folders,
 /// #902）。親は通知元ビューから [`ItemListView::take_pending_spring`] で遷移先の表示インデックス
@@ -427,6 +434,134 @@ impl ViewMode {
     }
 }
 
+/// グリッド表示のアイコンサイズ段（#883）。Explorer の「中/大/特大アイコン」に相当する。
+///
+/// 「小アイコン」に当たる段は設けない。本ビューの詳細表示（[`ViewMode::List`]）が 16px アイコン
+/// ＋1 行の一覧で Explorer の小アイコン相当の情報密度を担っており、[`Ladder`] でも詳細表示が
+/// 最小段として中サイズの下に繋がっている。
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum IconSize {
+    /// 中（サムネイル枠 96px）。#535 から続く既定サイズ。
+    #[default]
+    Medium,
+    /// 大（サムネイル枠 144px）。
+    Large,
+    /// 特大（サムネイル枠 192px）。
+    ExtraLarge,
+}
+
+impl IconSize {
+    /// 小さい順の全段。メニュー構築とホイールの段送りが同じ並びを見るようにする。
+    pub const ALL: [IconSize; 3] = [IconSize::Medium, IconSize::Large, IconSize::ExtraLarge];
+
+    /// サムネイル/大アイコン枠の一辺（96 DPI 基準の論理 px）。
+    ///
+    /// 中は #534 の生成要求サイズ（[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE)
+    /// = 96）と等しく、100% DPI で等倍描画になる。大/特大はその 1.5 倍・2 倍。
+    pub fn thumb_px(self) -> i32 {
+        match self {
+            IconSize::Medium => 96,
+            IconSize::Large => 144,
+            IconSize::ExtraLarge => 192,
+        }
+    }
+
+    /// グリッド 1 セルの幅（96 DPI 基準）。サムネイル枠の左右へ [`GRID_CELL_SIDE_PADDING`] ずつ
+    /// 余白を取る。中では #535 の実装値 120 と一致する。
+    pub fn cell_width(self) -> i32 {
+        self.thumb_px() + GRID_CELL_SIDE_PADDING * 2
+    }
+
+    /// グリッド 1 セルの高さ（96 DPI 基準）。上余白＋サムネイル枠＋間隔＋ラベル領域＋下余白。
+    /// 中では #535 の実装値 148 と一致する。ラベル領域は段によらず 2 行分で固定
+    /// （Explorer も同様で、枠だけが大きくなる）。
+    pub fn cell_height(self) -> i32 {
+        GRID_CELL_TOP_PADDING
+            + self.thumb_px()
+            + GRID_THUMB_LABEL_GAP
+            + GRID_LABEL_HEIGHT
+            + GRID_CELL_BOTTOM_PADDING
+    }
+
+    /// アイコンサイズ段を config へ永続化する安定文字列（#883・#478 の
+    /// `ViewProperties.icon_size`）。enum 名変更に永続化フォーマットを引きずられないための
+    /// 明示写像（`ViewMode::as_config_str` と同方針）。
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            IconSize::Medium => "medium",
+            IconSize::Large => "large",
+            IconSize::ExtraLarge => "extra-large",
+        }
+    }
+
+    /// config 文字列をアイコンサイズ段へ写す（#883）。未知の値は `None`（呼び出し側で
+    /// ハードコード既定＝中サイズへフォールバック）。
+    pub fn from_config_str(s: &str) -> Option<IconSize> {
+        IconSize::ALL.into_iter().find(|v| v.as_config_str() == s)
+    }
+}
+
+/// Ctrl+ホイールで辿る表示段（#883）。Explorer 準拠で、詳細表示を最小段としてアイコンサイズの
+/// 3 段が上に続く一直線の梯子になる。
+///
+/// 表示モードとアイコンサイズという別々の設定を 1 本の順序へ畳んでいるのは、ユーザーから見た
+/// 「ホイールを回すと表示が段階的に大きく/小さくなる」という 1 つの操作だからで、両端では
+/// クランプする（巡回しない）。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Ladder {
+    /// 詳細表示（[`ViewMode::List`]）。梯子の最下段。
+    Details,
+    /// グリッド表示（[`ViewMode::Grid`]）の各アイコンサイズ段。
+    Grid(IconSize),
+}
+
+impl Ladder {
+    /// 小さい順の全段（詳細 → 中 → 大 → 特大）。
+    const STEPS: [Ladder; 4] = [
+        Ladder::Details,
+        Ladder::Grid(IconSize::Medium),
+        Ladder::Grid(IconSize::Large),
+        Ladder::Grid(IconSize::ExtraLarge),
+    ];
+
+    /// 現在の表示モードとアイコンサイズから段を求める。`Tree` は梯子の対象外（`None`）。
+    pub fn of(mode: ViewMode, icon_size: IconSize) -> Option<Ladder> {
+        match mode {
+            ViewMode::List => Some(Ladder::Details),
+            ViewMode::Grid => Some(Ladder::Grid(icon_size)),
+            ViewMode::Tree => None,
+        }
+    }
+
+    /// 段を `steps` 段ぶん動かす（正で拡大・負で縮小）。両端ではクランプするため、端で
+    /// さらに回しても同じ段を返す（`==` で比較して no-op を判定できる）。
+    pub fn shifted(self, steps: i32) -> Ladder {
+        let current = Ladder::STEPS
+            .iter()
+            .position(|s| *s == self)
+            .unwrap_or(0) as i32;
+        let last = Ladder::STEPS.len() as i32 - 1;
+        Ladder::STEPS[current.saturating_add(steps).clamp(0, last) as usize]
+    }
+
+    /// この段が表す表示モード。
+    pub fn view_mode(self) -> ViewMode {
+        match self {
+            Ladder::Details => ViewMode::List,
+            Ladder::Grid(_) => ViewMode::Grid,
+        }
+    }
+
+    /// この段が表すアイコンサイズ。詳細表示の段はグリッドのサイズを持たないため、直前のサイズを
+    /// `current` として渡し、そのまま維持する（詳細へ落として戻したときにサイズが変わらない）。
+    pub fn icon_size(self, current: IconSize) -> IconSize {
+        match self {
+            Ladder::Details => current,
+            Ladder::Grid(size) => size,
+        }
+    }
+}
+
 // ============================================================
 // 配色
 // ============================================================
@@ -569,6 +704,13 @@ struct ViewState {
     scrolling: bool,
     /// 表示モード（List / Tree / Grid）。
     mode: ViewMode,
+    /// グリッド表示のアイコンサイズ段（#883）。Grid 以外のモードでも保持し続けるため、詳細へ
+    /// 落として戻したときに元のサイズへ復帰する。セル幾何（[`grid_metrics`] /
+    /// [`build_grid_metrics`]）と描画（`renderer::draw_grid_cell`）が参照する。
+    icon_size: IconSize,
+    /// Ctrl+ホイールで確定した新しい表示段（#883）。`ILVN_ICON_SIZE_CHANGED` を送る前に置き、
+    /// 親が [`ItemListView::take_pending_icon_size`] で引き取って永続化とサムネイル再投入を行う。
+    pending_icon_size: Option<(ViewMode, IconSize)>,
     /// 検索結果の「場所」列（#653）を表示中か。List モードでのみ意味を持つ。`set_model` が
     /// `ItemModel::has_location()` を見て切り替え、`apply_theme`（DPI/テーマ再適用）でも保持する。
     show_location: bool,
@@ -805,23 +947,23 @@ fn build_tree_metrics(dpi: u32) -> LayoutMetrics {
 
 /// グリッドモードの `LayoutMetrics`（#535）。ヘッダー無し・列無し。行高はセル高に一致させ、
 /// スクロール量算出（ホイール等）で行ベースのフォールバックが使われても破綻しないようにする。
-/// 実際のセル幾何は [`Layouter`] の [`GridMetrics`] が担う。
-fn build_grid_metrics(dpi: u32) -> LayoutMetrics {
+/// 実際のセル幾何は [`Layouter`] の [`GridMetrics`] が担う。セル高はアイコンサイズ段で変わる（#883）。
+fn build_grid_metrics(dpi: u32, icon_size: IconSize) -> LayoutMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
     LayoutMetrics {
-        row_height: scale(GRID_CELL_HEIGHT),
+        row_height: scale(icon_size.cell_height()),
         header_height: 0,
         indent_per_level: 0,
         columns: Vec::new(),
     }
 }
 
-/// グリッドモードのセル寸法（#535）。スケール後のピクセル値。
-fn grid_metrics(dpi: u32) -> GridMetrics {
+/// グリッドモードのセル寸法（#535）。スケール後のピクセル値。アイコンサイズ段（#883）で変わる。
+fn grid_metrics(dpi: u32, icon_size: IconSize) -> GridMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
     GridMetrics {
-        cell_width: scale(GRID_CELL_WIDTH),
-        cell_height: scale(GRID_CELL_HEIGHT),
+        cell_width: scale(icon_size.cell_width()),
+        cell_height: scale(icon_size.cell_height()),
     }
 }
 
@@ -833,11 +975,12 @@ fn build_metrics_for(
     dpi: u32,
     show_location: bool,
     visible: Option<&[ColumnId]>,
+    icon_size: IconSize,
 ) -> LayoutMetrics {
     match mode {
         ViewMode::List => build_metrics(dpi, show_location, visible),
         ViewMode::Tree => build_tree_metrics(dpi),
-        ViewMode::Grid => build_grid_metrics(dpi),
+        ViewMode::Grid => build_grid_metrics(dpi, icon_size),
     }
 }
 
@@ -860,11 +1003,140 @@ fn apply_width_overrides(specs: &mut [ColumnSpec], overrides: &HashMap<ColumnId,
 fn sync_grid_layout(state: &mut ViewState) {
     if state.mode == ViewMode::Grid {
         state.layouter.set_mode(LayoutMode::Grid);
-        state.layouter.set_grid_metrics(grid_metrics(state.dpi));
+        state
+            .layouter
+            .set_grid_metrics(grid_metrics(state.dpi, state.icon_size));
         state.layouter.set_viewport_width(state.client_width);
     } else {
         state.layouter.set_mode(LayoutMode::Detail);
     }
+}
+
+/// 表示モード（#535）とグリッドのアイコンサイズ段（#883）を適用し、幾何を作り直して再描画する。
+///
+/// `mode` / `icon_size` は `None` なら現状維持。両方が現状と同じなら完全な no-op（スクロール・
+/// 選択は動かない）。Tree モード（左ペイン）は List/Grid 切替の対象外なので、現在または指定が
+/// Tree なら何もしない。
+///
+/// 件数・ビューポート高・選択・チェック・解決済みアイコンは保持する。スクロールは:
+///
+/// - **モードが変わるとき**は先頭へ戻す。幾何単位（行 ⇔ セル行）がモード間で異なり、px 位置の
+///   保存が無意味なため（#535 からの挙動）。
+/// - **アイコンサイズだけ変わるとき**は上端に見えていた項目を上端に保つ。Ctrl+ホイールは 1 段ごとに
+///   ここを通るので、先頭へ戻すと拡大のたびに見ていた場所を失う。
+///
+/// サムネイル LRU は、**枠の一辺が変わるとき**（＝グリッドでアイコンサイズが変わるとき）だけ破棄し、
+/// 破棄した安定 ID を返す。旧サイズのビットマップを残すと、新サイズの生成が届くまで拡大表示されて
+/// 滲む（#883 の受け入れ基準）。呼び出し側はこの ID を解決層で未解決へ戻して再投入する。
+fn apply_display_geometry(
+    hwnd: HWND,
+    mode: Option<ViewMode>,
+    icon_size: Option<IconSize>,
+) -> Vec<usize> {
+    // 名前セルの幾何が変わるため、編集中なら畳む（#899）。
+    inline_edit::cancel(hwnd);
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return Vec::new();
+    };
+    let mode = mode.unwrap_or(state.mode);
+    let icon_size = icon_size.unwrap_or(state.icon_size);
+    // Tree は content ペインの List/Grid 切替の対象外。
+    if state.mode == ViewMode::Tree || mode == ViewMode::Tree {
+        return Vec::new();
+    }
+    let mode_changed = state.mode != mode;
+    let size_changed = state.icon_size != icon_size;
+    if !mode_changed && !size_changed {
+        return Vec::new();
+    }
+    // サイズだけ変わるときのスクロールアンカー（上端に見えている項目）。モードが変わるときは
+    // 先頭へ戻すので採らない。
+    let anchor = (!mode_changed).then(|| state.layouter.visible_range().0);
+    state.mode = mode;
+    state.icon_size = icon_size;
+    // グリッドで枠の一辺が変わったときだけ旧サムネイルを解放する。詳細表示はサムネイルを描かない
+    // ので、詳細のまま段だけ記憶する場合はキャッシュに触れない（次に Grid へ来たとき破棄される）。
+    let dropped = if size_changed && mode == ViewMode::Grid {
+        state.thumbnails.clear()
+    } else {
+        Vec::new()
+    };
+
+    // 「場所」列（#653）は List のみ。Grid では出さない。
+    let want_location =
+        mode == ViewMode::List && state.model.as_deref().is_some_and(|m| m.has_location());
+    state.show_location = want_location;
+
+    let count = state.model.as_deref().map_or(0, |m| m.count());
+    let mut metrics = build_metrics_for(
+        mode,
+        state.dpi,
+        want_location,
+        state.visible_columns.as_deref(),
+        icon_size,
+    );
+    // List へ戻したとき保存済みの列幅（#834）を維持する（Grid は列無しで no-op）。
+    apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
+    let mut layouter = Layouter::new(metrics.clone());
+    layouter.set_item_count(count);
+    layouter.set_viewport_height(state.viewport_height);
+
+    state.headers = metrics
+        .columns
+        .iter()
+        .map(|c| column_label(c.column))
+        .collect();
+    state.metrics = metrics;
+    state.layouter = layouter;
+    // グリッドなら幾何（モード・セル寸法・列数）を反映、List なら Detail へ戻す。
+    sync_grid_layout(state);
+    if let Some(anchor) = anchor {
+        // `offset_to_reveal` は「最小移動で全体が見える位置」なので、いったん末尾まで送ってから
+        // 呼ぶと上端合わせになる（下へ余地が無ければクランプされて末尾のまま）。
+        let max = state.layouter.max_scroll_offset();
+        state.layouter.set_scroll_offset(max);
+        let offset = state.layouter.offset_to_reveal(anchor);
+        state.layouter.set_scroll_offset(offset);
+    }
+
+    update_scrollbar(hwnd, state);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+    dropped
+}
+
+/// Ctrl+ホイール（#883）で表示段を 1 段動かし、動いたかを返す。
+///
+/// 段の並びは [`Ladder`]（詳細 → 中 → 大 → 特大）で、上回転が拡大・下回転が縮小。両端では
+/// クランプするので、端でさらに回しても `false`（親へ通知しない）。破棄したサムネイルの安定 ID は
+/// [`ViewState::pending_icon_size`] と一緒には返せない（親は `WM_NOTIFY` 受信時に自分で
+/// 再投入する）ため、ここでは捨てて**親が再 seed で全件投入し直す**。
+fn shift_display_ladder(hwnd: HWND, wheel_delta: i32) -> bool {
+    let steps = match wheel_delta.signum() {
+        0 => return false,
+        s => s,
+    };
+    let Some((mode, icon_size)) =
+        (unsafe { state_mut(hwnd) }).map(|s| (s.mode, s.icon_size))
+    else {
+        return false;
+    };
+    // ツリー（左ペイン）は段を持たない。
+    let Some(current) = Ladder::of(mode, icon_size) else {
+        return false;
+    };
+    let next = current.shifted(steps);
+    if next == current {
+        return false;
+    }
+    let next_mode = next.view_mode();
+    let next_size = next.icon_size(icon_size);
+    let _ = apply_display_geometry(hwnd, Some(next_mode), Some(next_size));
+    if let Some(state) = unsafe { state_mut(hwnd) } {
+        state.pending_icon_size = Some((next_mode, next_size));
+    }
+    true
 }
 
 /// ツリーモードのとき、唯一の名前列をクライアント幅へ追従させる（行がフル幅に広がる）。
@@ -990,7 +1262,8 @@ impl ItemListView {
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
         // 生成時は通常一覧（場所列なし・可視カラム既定＝全列）。検索結果表示は set_model が
         // has_location で切り替え、可視カラムは seed_roles_updater_for_pane が復元する（#836）。
-        let metrics = build_metrics_for(mode, dpi, false, None);
+        // アイコンサイズは既定（中）で作り、保存値の復元は seed_roles_updater_for_pane が行う（#883）。
+        let metrics = build_metrics_for(mode, dpi, false, None, IconSize::default());
         let headers = metrics
             .columns
             .iter()
@@ -1017,6 +1290,8 @@ impl ItemListView {
             thumbnails: crate::presentation::itemviews::thumbnail_cache::ThumbnailCache::default(),
             scrolling: false,
             mode,
+            icon_size: IconSize::default(),
+            pending_icon_size: None,
             show_location: false,
             visible_columns: None,
             tree: TreeUiState::default(),
@@ -1109,6 +1384,7 @@ impl ItemListView {
                 state.dpi,
                 want_location,
                 state.visible_columns.as_deref(),
+                state.icon_size,
             );
             apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
             state.headers = metrics
@@ -1246,6 +1522,7 @@ impl ItemListView {
             dpi,
             state.show_location,
             state.visible_columns.as_deref(),
+            state.icon_size,
         );
         // 列幅の上書き（#834）は 96dpi 論理 px。新 DPI で換算し直して維持する。
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, dpi);
@@ -1295,46 +1572,36 @@ impl ItemListView {
     /// モード間で異なり px 位置の保存が無意味なため）。列定義・セル寸法を作り直し再描画する。
     /// 生成ゲート（`thumbnails_enabled`）の ON/OFF と再投入は呼び出し側（PaneController）が行う。
     pub fn set_view_mode(&self, mode: ViewMode) {
-        // 名前セルの幾何がモードで変わるため、編集中なら畳む（#899）。
-        inline_edit::cancel(self.handle);
-        let Some(state) = (unsafe { state_mut(self.handle) }) else {
-            return;
-        };
-        // Tree は content ペインの List/Grid 切替の対象外。
-        if state.mode == ViewMode::Tree || mode == ViewMode::Tree || state.mode == mode {
-            return;
-        }
-        state.mode = mode;
-        // 「場所」列（#653）は List のみ。Grid では出さない。
-        let want_location =
-            mode == ViewMode::List && state.model.as_deref().is_some_and(|m| m.has_location());
-        state.show_location = want_location;
+        let _ = apply_display_geometry(self.handle, Some(mode), None);
+    }
 
-        let count = state.model.as_deref().map_or(0, |m| m.count());
-        let mut metrics = build_metrics_for(
-            mode,
-            state.dpi,
-            want_location,
-            state.visible_columns.as_deref(),
-        );
-        // List へ戻したとき保存済みの列幅（#834）を維持する（Grid は列無しで no-op）。
-        apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
-        let mut layouter = Layouter::new(metrics.clone());
-        layouter.set_item_count(count);
-        layouter.set_viewport_height(state.viewport_height);
+    /// 現在のグリッドアイコンサイズ段（#883）。ビュー未初期化なら `None`。Grid モード以外でも
+    /// 保持している値を返す（詳細表示中も「次にグリッドにしたときのサイズ」として意味を持つ）。
+    pub fn icon_size(&self) -> Option<IconSize> {
+        unsafe { state_mut(self.handle) }.map(|s| s.icon_size)
+    }
 
-        state.headers = metrics
-            .columns
-            .iter()
-            .map(|c| column_label(c.column))
-            .collect();
-        state.metrics = metrics;
-        state.layouter = layouter;
-        // グリッドなら幾何（モード・セル寸法・列数）を反映、List なら Detail へ戻す。
-        sync_grid_layout(state);
+    /// このビューが現在レイアウトに使っている DPI。ビュー未初期化なら `None`。
+    /// 論理 px の設定値（アイコンサイズ段など）を実ピクセルへ換算する呼び出し側が使う（#883）。
+    pub fn dpi(&self) -> Option<u32> {
+        unsafe { state_mut(self.handle) }.map(|s| s.dpi)
+    }
 
-        update_scrollbar(self.handle, state);
-        self.invalidate();
+    /// グリッドのアイコンサイズ段を設定する（#883）。同じ段なら no-op。
+    ///
+    /// セル幾何を作り直して再描画する。**サムネイル LRU キャッシュは破棄する**（枠の一辺が変われば
+    /// キャッシュ済みビットマップは要求サイズと合わず、拡大すると滲むため）。破棄した安定 ID は
+    /// 戻り値で返すので、呼び出し側は解決層で未解決へ戻し、新しいサイズで再投入する。
+    #[must_use = "破棄した安定 ID は roles_updater で未解決へ戻す必要がある"]
+    pub fn set_icon_size(&self, size: IconSize) -> Vec<usize> {
+        apply_display_geometry(self.handle, None, Some(size))
+    }
+
+    /// Ctrl+ホイールで確定した新しい表示段（表示モード＋アイコンサイズ）を取り出す（#883）。
+    /// 一度取ると `None` に戻る。親（`listview_notify_handler`）が `ILVN_ICON_SIZE_CHANGED`
+    /// 受信時に呼び、config へ保存してサムネイルを再投入する。
+    pub fn take_pending_icon_size(&self) -> Option<(ViewMode, IconSize)> {
+        unsafe { state_mut(self.handle) }.and_then(|s| s.pending_icon_size.take())
     }
 
     /// 表示/非表示を切り替える。
@@ -1687,6 +1954,16 @@ unsafe extern "system" fn dispatch(
                 }
                 inline_edit::reposition(hwnd);
                 on_scroll_activity(hwnd);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL if wparam.0 & MK_CONTROL_BIT != 0 => {
+                // Ctrl+ホイールは表示段の変更（#883・Explorer 準拠）。スクロールはしない。
+                let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                if shift_display_ladder(hwnd, wheel_delta) {
+                    // 段が実際に動いたときだけ親へ通知する（両端でさらに回しても no-op）。
+                    // 借用は `shift_display_ladder` 内で閉じており、ここでは保持していない。
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_ICON_SIZE_CHANGED);
+                }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -2771,13 +3048,13 @@ mod tests {
     #[test]
     fn build_metrics_for_selects_mode() {
         assert_eq!(
-            build_metrics_for(ViewMode::List, 96, false, None)
+            build_metrics_for(ViewMode::List, 96, false, None, IconSize::Medium)
                 .columns
                 .len(),
             4
         );
         assert_eq!(
-            build_metrics_for(ViewMode::Tree, 96, false, None).header_height,
+            build_metrics_for(ViewMode::Tree, 96, false, None, IconSize::Medium).header_height,
             0
         );
     }

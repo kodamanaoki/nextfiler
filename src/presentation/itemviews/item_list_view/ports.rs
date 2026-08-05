@@ -73,6 +73,18 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_view_mode(&self, mode: ViewMode) {
         self.set_view_mode(mode)
     }
+    fn icon_size(&self) -> Option<super::IconSize> {
+        self.icon_size()
+    }
+    fn set_icon_size(&self, size: super::IconSize) -> Vec<usize> {
+        self.set_icon_size(size)
+    }
+    fn take_pending_icon_size(&self) -> Option<(ViewMode, super::IconSize)> {
+        self.take_pending_icon_size()
+    }
+    fn dpi(&self) -> Option<u32> {
+        self.dpi()
+    }
     fn set_visible_columns(&self, visible: Option<Vec<ColumnId>>) {
         self.set_visible_columns(visible)
     }

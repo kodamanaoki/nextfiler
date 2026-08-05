@@ -58,7 +58,9 @@ impl Drop for GdiThumbBitmap {
 /// submitter（`RolesController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
 /// 失敗した場合や仮想パス（クラウド/アーカイブ）の場合はアイコン索引へフォールバックする。
 pub struct ThumbnailResolver {
-    /// 要求サイズ（正方・ピクセル）。
+    /// 既定の要求サイズ（正方・ピクセル）。1 件ごとの
+    /// [`RoleItem::thumb_size`](crate::application::roles_updater::RoleItem::thumb_size) が
+    /// 未指定（`0` 以下）のときに使うフォールバック。
     size: i32,
 }
 
@@ -69,9 +71,9 @@ impl ThumbnailResolver {
         }
     }
 
-    /// 実ファイルのサムネイルを生成する。失敗時は `Err` を返し、呼び出し側でアイコンへ
-    /// フォールバックする。
-    fn generate(&self, path: &std::path::Path) -> Result<Box<dyn ThumbBitmap>, AppError> {
+    /// 実ファイルのサムネイルを生成する。`size` は要求サイズ（正方・実ピクセル）。失敗時は `Err`
+    /// を返し、呼び出し側でアイコンへフォールバックする。
+    fn generate(&self, path: &std::path::Path, size: i32) -> Result<Box<dyn ThumbBitmap>, AppError> {
         let path_str = path.to_string_lossy();
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `path_wide` は null 終端 UTF-16。COM はワーカースレッドで STA 初期化済み。
@@ -82,8 +84,8 @@ impl ThumbnailResolver {
             let factory: IShellItemImageFactory =
                 item.cast().map_err(|e| AppError::Io(e.into()))?;
             let size = SIZE {
-                cx: self.size,
-                cy: self.size,
+                cx: size,
+                cy: size,
             };
             let hbitmap = factory
                 .GetImage(size, SIIGBF_BIGGERSIZEOK)
@@ -117,7 +119,13 @@ impl RoleResolver for ThumbnailResolver {
                 if item.is_virtual {
                     return Ok(self.icon_fallback(item));
                 }
-                match self.generate(&item.path) {
+                // 要求サイズはビューのアイコンサイズ段（#883）が 1 件ごとに載せる。未指定なら既定。
+                let size = if item.thumb_size > 0 {
+                    item.thumb_size
+                } else {
+                    self.size
+                };
+                match self.generate(&item.path, size) {
                     Ok(thumb) => Ok(RoleValue::Thumbnail(thumb)),
                     // 生成失敗（未対応拡張子・アクセス不可等）はアイコンへフォールバック。
                     Err(_) => Ok(self.icon_fallback(item)),
@@ -138,12 +146,18 @@ mod tests {
     use std::io::Write;
 
     fn make_role_item(path: std::path::PathBuf) -> RoleItem {
+        make_role_item_sized(path, 0)
+    }
+
+    /// 要求サイズ（#883）を明示した `RoleItem`。`0` はリゾルバの既定サイズを使う指示。
+    fn make_role_item_sized(path: std::path::PathBuf, thumb_size: i32) -> RoleItem {
         RoleItem {
             index: 0,
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             path,
             file_type: FileType::File,
             is_virtual: false,
+            thumb_size,
         }
     }
 
@@ -232,6 +246,7 @@ mod tests {
             file_type: FileType::File,
             name: "photo.jpg".into(),
             is_virtual: true,
+            thumb_size: 0,
         };
         let value = resolver.resolve(&item, RoleKind::Thumbnail).unwrap();
         assert!(

@@ -82,6 +82,101 @@ impl ViewSettingsController {
         DirectoryListingController::resolve_saved_show_hidden(state, path)
     }
 
+    /// アクティブペインのコンテンツビューが現在使っているアイコンサイズ段（#883）。
+    ///
+    /// 表示メニューのチェック表示（#1266 の `Command::checked` 経路）が「今どの段か」を引くための
+    /// 単一の入口。Grid 以外のモードでも段は保持されているのでそのまま返す（詳細表示中でも
+    /// 「次にグリッドにしたときのサイズ」にチェックが付く）。ペイン / ビュー不在では既定＝中。
+    pub fn current_icon_size(
+        state: &WindowState,
+    ) -> crate::presentation::itemviews::item_list_view::IconSize {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .and_then(|p| p.active_tab().list_view.as_ref())
+            .and_then(|lv| lv.icon_size())
+            .unwrap_or_default()
+    }
+
+    /// アクティブペインのコンテンツビューを、指定の表示段（表示モード＋アイコンサイズ）へ揃える
+    /// （#883）。メニューの「中/大/特大アイコン」と Ctrl+ホイールの両方がここへ合流する。
+    ///
+    /// メニュー経路は「グリッドにしてこのサイズ」なので `mode = Grid` を渡し、Ctrl+ホイール経路は
+    /// ビュー側が既に段を適用済みなので確定した `(mode, size)` をそのまま渡す（`already_applied`
+    /// ＝ `true`）。どちらの経路でも、
+    ///
+    /// 1. ビューの幾何とサムネイル LRU（サイズが変われば破棄）
+    /// 2. サムネイル／同期状態の解決ゲート
+    /// 3. 新しい要求サイズでのロール再投入
+    /// 4. `ViewProperties`（#478 経路）への表示モードとアイコンサイズの保存
+    ///
+    /// を必ず全部通す。ここが分かれると「メニューでは復元されるがホイールでは復元されない」
+    /// のような入口ごとの穴になる。Tree（左ペイン）や `list_view` 不在時は何もせず `false`。
+    pub fn set_display_ladder(
+        state: &mut WindowState,
+        mode: crate::presentation::itemviews::item_list_view::ViewMode,
+        size: crate::presentation::itemviews::item_list_view::IconSize,
+        already_applied: bool,
+    ) -> bool {
+        use crate::presentation::itemviews::item_list_view::ViewMode;
+        let pane_index = state.ui.pane_manager.active_pane_index;
+        let (view_id, want_sync_status) = {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return false;
+            };
+            let view_id = pane.active_tab().view_id;
+            let Some(lv) = pane.active_tab().list_view.as_ref() else {
+                return false;
+            };
+            // Tree（左ペイン）やビュー未初期化は対象外。
+            if !matches!(lv.view_mode(), Some(ViewMode::List) | Some(ViewMode::Grid)) {
+                return false;
+            }
+            if !already_applied {
+                lv.set_view_mode(mode);
+                // 破棄されたサムネイルの安定 ID は、下の `seed_role_items_for_pane` が `set_items`
+                // で解決状態ごと作り直すため個別に戻す必要がない。
+                let _ = lv.set_icon_size(size);
+            }
+            (
+                view_id,
+                super::roles_controller::sync_status_wanted(mode, &lv.visible_columns()),
+            )
+        };
+        state
+            .ui
+            .roles_updater
+            .set_thumbnails_enabled(view_id, mode == ViewMode::Grid);
+        // #1105: グリッドには列が無いので同期状態の解決も止める（#535 の切替と同じ扱い）。
+        state
+            .ui
+            .roles_updater
+            .set_sync_status_enabled(view_id, want_sync_status);
+        // 新しい要求サイズを載せて全件登録し直す。`update_viewport` だけでは、解決済みの行が
+        // 「解決済み」のまま再投入されず、旧サイズのままになる。
+        RolesController::seed_role_items_for_pane(state, pane_index);
+        DirectoryListingController::persist_view_mode_for_pane(state, pane_index, mode);
+        DirectoryListingController::persist_icon_size_for_pane(state, pane_index, size);
+        true
+    }
+
+    /// アクティブペインのアイコンサイズ段を指定の段にし、グリッド表示へ切り替える（#883）。
+    /// 表示メニューの「中/大/特大アイコン」から呼ぶ。詳細表示中でもグリッドへ切り替わる
+    /// （サイズを選ぶ＝アイコン表示にする、という Explorer と同じ意味）。
+    pub fn set_icon_size(
+        state: &mut WindowState,
+        size: crate::presentation::itemviews::item_list_view::IconSize,
+    ) -> bool {
+        Self::set_display_ladder(
+            state,
+            crate::presentation::itemviews::item_list_view::ViewMode::Grid,
+            size,
+            false,
+        )
+    }
+
     /// アクティブペインの「隠しファイル表示」をトグルする（#835）。現在の解決値（フォルダー個別 →
     /// グローバル既定 → false）を反転してこのフォルダーの `ViewProperties.show_hidden`（#478 経路）へ
     /// 即保存し、現在フォルダーを再列挙する。再列挙は `request_navigation` が保存済みの新値を

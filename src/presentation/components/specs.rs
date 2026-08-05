@@ -137,6 +137,34 @@ pub trait ListViewOperation {
     }
     /// コンテンツペインの表示モードを List ⇄ Grid で切り替える（#535）。未対応ビューは no-op。
     fn set_view_mode(&self, _mode: crate::presentation::itemviews::item_list_view::ViewMode) {}
+    /// 現在のグリッドアイコンサイズ段（#883）。未対応ビュー・未初期化は `None`。
+    fn icon_size(&self) -> Option<crate::presentation::itemviews::item_list_view::IconSize> {
+        None
+    }
+    /// グリッドのアイコンサイズ段を設定する（#883）。枠の一辺が変わると旧サムネイルは要求サイズと
+    /// 合わなくなるため破棄し、その安定 ID を返す（呼び出し側が解決層で未解決へ戻す）。
+    /// 未対応ビューは no-op（空）。
+    fn set_icon_size(
+        &self,
+        _size: crate::presentation::itemviews::item_list_view::IconSize,
+    ) -> Vec<usize> {
+        Vec::new()
+    }
+    /// Ctrl+ホイールで確定した新しい表示段（#883）を取り出す。一度取ると `None` に戻る。
+    /// 未対応ビューは常に `None`。
+    fn take_pending_icon_size(
+        &self,
+    ) -> Option<(
+        crate::presentation::itemviews::item_list_view::ViewMode,
+        crate::presentation::itemviews::item_list_view::IconSize,
+    )> {
+        None
+    }
+    /// このビューがレイアウトに使っている DPI（#883）。論理 px の設定値を実ピクセルへ換算する
+    /// 呼び出し側が使う。未対応ビュー・未初期化は `None`。
+    fn dpi(&self) -> Option<u32> {
+        None
+    }
     /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`None` は既定表示の列
     /// （「状態」列は既定非表示, #1105）。List モードでのみ列構成へ反映し、他モードは記憶のみ。
     /// 件数・スクロール・選択は保持する。未対応ビューは no-op。

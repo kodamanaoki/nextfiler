@@ -84,6 +84,15 @@ pub struct RoleItem {
     /// 仮想パス（URL/Shell/Archive など）かどうか。
     /// 真ならローカル FS のアイコン取得 API は使わず、virtual 側を使う。
     pub is_virtual: bool,
+    /// サムネイル生成の要求サイズ（正方・**実ピクセル**。DPI 換算後の値, #883）。
+    /// [`RoleKind::Thumbnail`] の解決でのみ使い、Icon / SyncStatus では無視される。
+    ///
+    /// ビュー単位の設定（アイコンサイズ段）を解決層ではなく **1 件ごとの入力**に載せているのは、
+    /// リゾルバがビュー間で共有された 1 つの `Arc<dyn RoleResolver>` で、そこにサイズを持たせると
+    /// 2 ペインが別サイズのときにワーカースレッド側で取り違えるため。`0` 以下ならリゾルバの
+    /// 既定サイズ（[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE)）
+    /// を使う。
+    pub thumb_size: i32,
 }
 
 /// 1 アイテム × 1 ロールの解決結果。
@@ -434,6 +443,7 @@ mod tests {
             file_type: FileType::File,
             name: format!("{}.txt", index),
             is_virtual: false,
+            thumb_size: 0,
         }
     }
 
