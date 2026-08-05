@@ -117,6 +117,18 @@ impl LayoutController {
         let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let caption_font = state.ui.theme_state.caption_font.unwrap_or_default();
 
+        // アクティブタブの一覧で DPI が変わったか（#883）。テーマ再適用は配色変更でも呼ばれるので、
+        // ロールの再投入は DPI が実際に動いたときだけに絞る（毎回やると accent 変更のたびに
+        // 可視範囲のサムネイルを取り消して再生成することになる）。判定は `apply_theme` が
+        // `state.dpi` を書き換える前に採る。
+        let dpi_before: Vec<Option<u32>> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .map(|p| p.active_tab().list_view.as_ref().and_then(|lv| lv.dpi()))
+            .collect();
+
         // Panes (ListViews and TabControls)
         for pane in state.ui.pane_manager.panes.iter_mut() {
             for tab in &pane.tabs {
@@ -132,6 +144,22 @@ impl LayoutController {
             if let Some(tc) = &mut pane.tab_control {
                 tc.apply_theme(&state.ui.theme_state.theme, ui_font);
                 tc.set_dpi(state.ui.theme_state.theme.dpi);
+            }
+        }
+
+        // DPI が変わったペインは、新しい実ピクセルでサムネイルを取り直す（#883）。`apply_theme` が
+        // 旧 DPI のビットマップを破棄済みなので、ここで再 seed しないとプレースホルダーのまま残る。
+        // `seed_role_items_for_pane` は `set_items` 経由で resolved/in-flight ごと作り直すため、
+        // 新しい `RoleItem.thumb_size` で全件投入し直される。
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            let after = state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .and_then(|lv| lv.dpi());
+            let before = dpi_before.get(pane_index).copied().flatten();
+            if after.is_some() && after != before {
+                super::RolesController::seed_role_items_for_pane(state, pane_index);
             }
         }
 

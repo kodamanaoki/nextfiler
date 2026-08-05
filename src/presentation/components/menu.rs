@@ -107,6 +107,13 @@ define_menu_ids! {
     IDM_VIEW_TREE;
     /// コンテンツペインを詳細/グリッド（大アイコン）表示でトグルする（#535）。
     IDM_VIEW_GRID;
+    /// グリッド表示のアイコンサイズを中（枠 96px）にする（#883）。詳細表示中ならグリッドへ
+    /// 切り替える。フォルダー単位で `ViewProperties.icon_size`（#478 経路）へ永続化する。
+    IDM_VIEW_ICON_SIZE_MEDIUM;
+    /// グリッド表示のアイコンサイズを大（枠 144px）にする（#883）。
+    IDM_VIEW_ICON_SIZE_LARGE;
+    /// グリッド表示のアイコンサイズを特大（枠 192px）にする（#883）。
+    IDM_VIEW_ICON_SIZE_EXTRA_LARGE;
     /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
     /// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
     IDM_VIEW_SHOW_HIDDEN;
@@ -450,6 +457,11 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_REFRESH),
             MenuNode::Item(IDM_VIEW_TREE),
             MenuNode::Item(IDM_VIEW_GRID),
+            // アイコンサイズ段（#883）。`MenuNode` はサブメニューを持たないため、グリッド切替の
+            // 直後に小さい順で平置きする。
+            MenuNode::Item(IDM_VIEW_ICON_SIZE_MEDIUM),
+            MenuNode::Item(IDM_VIEW_ICON_SIZE_LARGE),
+            MenuNode::Item(IDM_VIEW_ICON_SIZE_EXTRA_LARGE),
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
             MenuNode::Item(IDM_VIEW_PREVIEW),
             MenuNode::Item(IDM_VIEW_QUICK_LOOK),

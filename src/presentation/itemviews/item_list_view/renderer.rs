@@ -917,7 +917,8 @@ fn draw_grid_cell(
     cell: Rect,
 ) {
     let scale = |v: i32| v * state.dpi as i32 / 96;
-    let thumb = scale(GRID_THUMB_SIZE);
+    // 枠の一辺はアイコンサイズ段（#883）で変わる。セル幾何（`grid_metrics`）と同じ段を見る。
+    let thumb = scale(state.icon_size.thumb_px());
     let top_pad = scale(GRID_CELL_TOP_PADDING);
 
     // サムネイル/アイコン枠（セル内で水平中央・上寄せ）。
@@ -1265,7 +1266,7 @@ pub(super) fn name_cell_geometry(
 /// 共有する。
 pub(super) fn grid_label_rect(state: &ViewState, cell: Rect) -> RECT {
     let scale = |v: i32| v * state.dpi as i32 / 96;
-    let thumb = scale(GRID_THUMB_SIZE);
+    let thumb = scale(state.icon_size.thumb_px());
     let pad = scale(CELL_PADDING);
     let top = cell.y + scale(GRID_CELL_TOP_PADDING) + thumb + scale(GRID_THUMB_LABEL_GAP);
     RECT {

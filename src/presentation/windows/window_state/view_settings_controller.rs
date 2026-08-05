@@ -82,6 +82,106 @@ impl ViewSettingsController {
         DirectoryListingController::resolve_saved_show_hidden(state, path)
     }
 
+    /// アクティブペインのコンテンツビューが現在使っているアイコンサイズ段（#883）。
+    ///
+    /// 表示メニューのチェック表示（#1266 の `Command::checked` 経路）が「今どの段か」を引くための
+    /// 単一の入口。Grid 以外のモードでも段は保持されているのでそのまま返す（詳細表示中でも
+    /// 「次にグリッドにしたときのサイズ」にチェックが付く）。ペイン / ビュー不在では既定＝中。
+    pub fn current_icon_size(
+        state: &WindowState,
+    ) -> crate::presentation::itemviews::item_list_view::IconSize {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .and_then(|p| p.active_tab().list_view.as_ref())
+            .and_then(|lv| lv.icon_size())
+            .unwrap_or_default()
+    }
+
+    /// `pane_index` のコンテンツビューを、指定の表示段（表示モード＋アイコンサイズ）へ揃える
+    /// （#883）。メニューの「中/大/特大アイコン」と Ctrl+ホイールの両方がここへ合流する。
+    ///
+    /// メニュー経路は「グリッドにしてこのサイズ」なので `mode = Grid` を渡し、Ctrl+ホイール経路は
+    /// ビュー側が既に段を適用済みなので確定した `(mode, size)` をそのまま渡す（`already_applied`
+    /// ＝ `true`）。どちらの経路でも、
+    ///
+    /// 1. ビューの幾何とサムネイル LRU（サイズが変われば破棄）
+    /// 2. サムネイル／同期状態の解決ゲート
+    /// 3. 新しい要求サイズでのロール再投入
+    /// 4. `ViewProperties`（#478 経路）への表示モードとアイコンサイズの保存
+    ///
+    /// を必ず全部通す。ここが分かれると「メニューでは復元されるがホイールでは復元されない」
+    /// のような入口ごとの穴になる。Tree（左ペイン）や `list_view` 不在時は何もせず `false`。
+    ///
+    /// ペインは呼び出し側が渡す。ホイール経路は**通知元のペイン**を対象にする必要があり、
+    /// ここでアクティブペインを決め打ちすると、通知元がアクティブでない瞬間に「ビューは既に
+    /// 新しい段なのに、保存と再投入は別のペインへ行く」半端な状態になる。
+    pub fn set_display_ladder(
+        state: &mut WindowState,
+        pane_index: usize,
+        mode: crate::presentation::itemviews::item_list_view::ViewMode,
+        size: crate::presentation::itemviews::item_list_view::IconSize,
+        already_applied: bool,
+    ) -> bool {
+        use crate::presentation::itemviews::item_list_view::ViewMode;
+        let (view_id, want_sync_status) = {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return false;
+            };
+            let view_id = pane.active_tab().view_id;
+            let Some(lv) = pane.active_tab().list_view.as_ref() else {
+                return false;
+            };
+            // Tree（左ペイン）やビュー未初期化は対象外。
+            if !matches!(lv.view_mode(), Some(ViewMode::List) | Some(ViewMode::Grid)) {
+                return false;
+            }
+            if !already_applied {
+                lv.set_view_mode(mode);
+                // 破棄されたサムネイルの安定 ID は、下の `seed_role_items_for_pane` が `set_items`
+                // で解決状態ごと作り直すため個別に戻す必要がない。
+                let _ = lv.set_icon_size(size);
+            }
+            (
+                view_id,
+                super::roles_controller::sync_status_wanted(mode, &lv.visible_columns()),
+            )
+        };
+        state
+            .ui
+            .roles_updater
+            .set_thumbnails_enabled(view_id, mode == ViewMode::Grid);
+        // #1105: グリッドには列が無いので同期状態の解決も止める（#535 の切替と同じ扱い）。
+        state
+            .ui
+            .roles_updater
+            .set_sync_status_enabled(view_id, want_sync_status);
+        // 新しい要求サイズを載せて全件登録し直す。`update_viewport` だけでは、解決済みの行が
+        // 「解決済み」のまま再投入されず、旧サイズのままになる。
+        RolesController::seed_role_items_for_pane(state, pane_index);
+        DirectoryListingController::persist_view_mode_for_pane(state, pane_index, mode);
+        DirectoryListingController::persist_icon_size_for_pane(state, pane_index, size);
+        true
+    }
+
+    /// アクティブペインのアイコンサイズ段を指定の段にし、グリッド表示へ切り替える（#883）。
+    /// 表示メニューの「中/大/特大アイコン」から呼ぶ。詳細表示中でもグリッドへ切り替わる
+    /// （サイズを選ぶ＝アイコン表示にする、という Explorer と同じ意味）。
+    pub fn set_icon_size(
+        state: &mut WindowState,
+        size: crate::presentation::itemviews::item_list_view::IconSize,
+    ) -> bool {
+        Self::set_display_ladder(
+            state,
+            state.ui.pane_manager.active_pane_index,
+            crate::presentation::itemviews::item_list_view::ViewMode::Grid,
+            size,
+            false,
+        )
+    }
+
     /// アクティブペインの「隠しファイル表示」をトグルする（#835）。現在の解決値（フォルダー個別 →
     /// グローバル既定 → false）を反転してこのフォルダーの `ViewProperties.show_hidden`（#478 経路）へ
     /// 即保存し、現在フォルダーを再列挙する。再列挙は `request_navigation` が保存済みの新値を
@@ -210,6 +310,130 @@ mod tests {
         let items: Vec<crate::domain::FileItem> =
             (0..count).map(|i| mk_item(&format!("f{i}.txt"))).collect();
         seed_list_with_viewport(state, items, rows);
+    }
+
+    /// アクティブフォルダーの canonical URL（保存キー）。
+    fn active_url(state: &WindowState) -> String {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .to_canonical_url()
+    }
+
+    /// メニューからアイコンサイズを選ぶと、**表示モードとサイズの両方**がそのフォルダーへ保存され、
+    /// ビューにも適用される（#883）。
+    ///
+    /// サイズだけ保存して表示モードを保存し忘れると、詳細表示中に「大アイコン」を選んだフォルダーが
+    /// 次回は詳細表示のまま開き、選んだサイズだけが効かない状態になる。逆にビューへ適用しないと、
+    /// 保存はされるのに今見ている画面が変わらない。
+    #[test]
+    fn choosing_an_icon_size_applies_and_persists_both_the_mode_and_the_size() {
+        use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        let store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(store.clone());
+        let url = active_url(&state);
+
+        assert!(ViewSettingsController::set_icon_size(
+            &mut state,
+            IconSize::ExtraLarge
+        ));
+
+        // ビュー側: 詳細からグリッドへ切り替わり、段が適用されている。
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("list view");
+        assert_eq!(lv.view_mode(), Some(ViewMode::Grid));
+        assert_eq!(lv.icon_size(), Some(IconSize::ExtraLarge));
+
+        // config 側: 同じフォルダーのエントリに両方が載っている。
+        let saved = {
+            use crate::domain::config::ConfigStore;
+            store.load()
+        };
+        assert_eq!(saved.resolved_view_mode(&url), Some("grid".to_string()));
+        assert_eq!(
+            saved.resolved_icon_size(&url),
+            Some("extra-large".to_string())
+        );
+        // 保存値は再訪問時の解決経路（#478）でそのまま段へ戻る。
+        assert_eq!(
+            saved
+                .resolved_icon_size(&url)
+                .as_deref()
+                .and_then(IconSize::from_config_str),
+            Some(IconSize::ExtraLarge)
+        );
+    }
+
+    /// Ctrl+ホイール経路（ビュー側で適用済み）でも、メニュー経路と同じ保存が起きる（#883）。
+    ///
+    /// 入口ごとに保存を書くと必ずどちらかが落ちるので、両経路が同じ `set_display_ladder` を通る
+    /// ことをここで固定する。`already_applied = true` なのでビューへは再適用しない。
+    #[test]
+    fn the_wheel_path_persists_without_reapplying_to_the_view() {
+        use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        let store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(store.clone());
+        let url = active_url(&state);
+
+        assert!(ViewSettingsController::set_display_ladder(
+            &mut state,
+            0,
+            ViewMode::Grid,
+            IconSize::Large,
+            true,
+        ));
+
+        let saved = {
+            use crate::domain::config::ConfigStore;
+            store.load()
+        };
+        assert_eq!(saved.resolved_view_mode(&url), Some("grid".to_string()));
+        assert_eq!(saved.resolved_icon_size(&url), Some("large".to_string()));
+        // ビューへは触れていない（ホイール経路ではビューが先に自分で適用済みのため）。
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("list view");
+        assert_eq!(
+            lv.icon_size(),
+            Some(IconSize::Medium),
+            "already_applied のときビューへ再適用しないこと"
+        );
+    }
+
+    /// グリッドのアイコンサイズを選ぶと、サムネイル生成ゲートが立つ（#883 / #535）。
+    /// 詳細表示から入った場合にここを落とすと、セルは大きくなるのにサムネイルが永久に出ない。
+    #[test]
+    fn choosing_an_icon_size_from_details_enables_the_thumbnail_gate() {
+        use crate::presentation::itemviews::item_list_view::IconSize;
+        use crate::presentation::windows::window_state::pane_test_support::thumbnail_role_submitted;
+
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        assert!(
+            !thumbnail_role_submitted(&state, 0),
+            "詳細表示ではサムネイルを投入しない"
+        );
+        ViewSettingsController::set_icon_size(&mut state, IconSize::Large);
+        assert!(
+            thumbnail_role_submitted(&state, 0),
+            "グリッドへ切り替わったら可視行へサムネイルを投入すること"
+        );
     }
 
     /// 既定では「状態」列が無いので同期状態の解決は投入されない（#1105）。1 アイテムごとに

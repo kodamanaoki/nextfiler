@@ -510,9 +510,11 @@ impl StatusUiController {
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
             can_go_back: pane.active_tab().navigator.can_go_back(),
             can_go_forward: pane.active_tab().navigator.can_go_forward(),
-            // トグルの現在状態（#1266）はここでは取らない（上のコメント参照）。
+            // トグルの現在状態（#1266）はここでは取らない（上のコメント参照）。アイコンサイズ段
+            // （#883）も同じ扱いで、既定（中）のまま置く。
             tree_visible: false,
             grid_view: false,
+            icon_size: Default::default(),
             show_hidden: false,
             preview_visible: false,
         }
@@ -537,6 +539,9 @@ impl StatusUiController {
             // 表示モードはアクティブペインのアクティブタブのビューが持つ（#535）。ビュー未初期化
             // （タブ生成直後）は詳細扱い＝チェック無しにする。
             grid_view: list_view.and_then(|lv| lv.view_mode()) == Some(ViewMode::Grid),
+            // アイコンサイズ段（#883）もアクティブペインのビューが持つ。表示モードと独立に保持
+            // されるので、詳細表示中でも「次にグリッドにしたときのサイズ」にチェックが付く。
+            icon_size: ViewSettingsController::current_icon_size(state),
             // 隠しファイル表示はフォルダー単位（#835）。トグルの反転元と同じ読み取りを使う。
             show_hidden: ViewSettingsController::current_show_hidden(state),
             preview_visible: state.ui.layout_state.preview_visible,

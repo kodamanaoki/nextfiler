@@ -35,10 +35,14 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
 /// バッチの追記（[`RolesController::append_role_items_for_pane`]）が**同じ規則で登録する**ための
 /// 共有点。ここが分かれると、同じ一覧の中で行によって `is_virtual` の判定が変わり、一部の行だけ
 /// 実パスをシェル API へ渡してしまう。
+///
+/// `thumb_size` はこのビューのサムネイル要求サイズ（実 px, #883）。同じ一覧の中でサイズが混ざると
+/// 行ごとに解像度が変わるため、`is_virtual` と同じくここを唯一の決定点にする。
 fn build_role_item(
     stable_id: usize,
     item: &crate::domain::FileItem,
     is_cloud_section: bool,
+    thumb_size: i32,
 ) -> Option<crate::application::roles_updater::RoleItem> {
     let path_str = item.path.to_string_lossy();
     if is_cloud_section && crate::application::navigator::service_svg_id(&path_str).is_some() {
@@ -51,7 +55,27 @@ fn build_role_item(
         file_type: item.file_type,
         name: item.name.clone(),
         is_virtual,
+        thumb_size,
     })
+}
+
+/// ペインのアクティブタブが今サムネイルを要求すべきサイズ（正方・**実ピクセル**, #883）。
+///
+/// ビューのアイコンサイズ段を DPI 換算した値。ビューが無い（テスト等）ときは既定サイズ。
+/// グリッド以外でも値としては返す（詳細表示ではサムネイル自体が投入されないため影響しない）。
+pub(crate) fn thumb_size_for_pane(state: &WindowState, pane_index: usize) -> i32 {
+    let lv = state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)
+        .and_then(|p| p.active_tab().list_view.as_ref());
+    let Some(lv) = lv else {
+        return crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE;
+    };
+    let size = lv.icon_size().unwrap_or_default();
+    let dpi = lv.dpi().unwrap_or(96);
+    (size.thumb_px() * dpi as i32 / 96).max(1)
 }
 
 /// 投入する `RoleKind` ごとの解決バックエンドの束（#534/#1105）。
@@ -126,7 +150,8 @@ impl RolesController {
         // 保存が無ければ詳細（List）へ、可視カラムは無ければ全列。検索結果（search://）や config
         // 未設定は表示モード None ＝ 詳細・可視カラム既定＝全列になる。
         // #834: 保存済み列幅も同じく pane 借用前に解決する（無ければ None＝ハードコード既定）。
-        let (target_mode, target_columns, saved_widths) = {
+        // #883: アイコンサイズ段も同じく事前に解決する（無ければ既定＝中）。
+        let (target_mode, target_columns, saved_widths, target_icon_size) = {
             let path = state
                 .ui
                 .pane_manager
@@ -140,9 +165,13 @@ impl RolesController {
             let columns = path
                 .as_ref()
                 .map(|p| DirectoryListingController::resolve_saved_visible_columns(state, p));
+            let icon_size = path
+                .as_ref()
+                .and_then(|p| DirectoryListingController::resolve_saved_icon_size(state, p))
+                .unwrap_or_default();
             let widths = path
                 .and_then(|p| DirectoryListingController::resolve_saved_column_widths(state, &p));
-            (mode, columns, widths)
+            (mode, columns, widths, icon_size)
         };
 
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -157,6 +186,10 @@ impl RolesController {
             // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
             // 同一モードなら set_view_mode は no-op（スクロール・選択は保持）。
             lv.set_view_mode(target_mode);
+            // #883: 保存済みのアイコンサイズ段を適用する（グリッドならセル幾何へ即反映）。
+            // 破棄されたサムネイルの安定 ID は、この直後の `seed_role_items_for_pane` が
+            // `set_items` で解決状態ごと作り直すため個別に戻す必要がない。
+            let _ = lv.set_icon_size(target_icon_size);
             // #836: 保存済みの可視カラムを適用する（詳細モードのみ列構成へ反映・Grid/Tree は記憶のみ）。
             // 解決値は正準順・Name 必須へビュー側で正規化される。検索結果の場所列（#653）は別軸で維持。
             if let Some(columns) = target_columns {
@@ -199,6 +232,8 @@ impl RolesController {
     /// 適用済みなのでここだけを呼ぶ（#1121）。どちらも投入範囲はこの時点の `viewport_range()`
     /// ＝プログラム的スクロール後の可視範囲になる。
     pub(crate) fn seed_role_items_for_pane(state: &mut WindowState, pane_index: usize) {
+        // 全行に載せるサムネイル要求サイズ（#883）。pane 借用より前に解決する。
+        let thumb_size = thumb_size_for_pane(state, pane_index);
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
@@ -217,7 +252,7 @@ impl RolesController {
         let mut viewport = crate::application::roles_updater::ViewportRange::default();
         if let Some(lv) = tab.list_view.as_ref() {
             lv.for_each_item(&mut |_i, stable_id, item| {
-                if let Some(role) = build_role_item(stable_id, item, is_cloud_section) {
+                if let Some(role) = build_role_item(stable_id, item, is_cloud_section, thumb_size) {
                     role_items.push(role);
                 }
             });
@@ -240,6 +275,8 @@ impl RolesController {
         pane_index: usize,
         from_display_index: usize,
     ) {
+        // 追記分にも既存行と同じ要求サイズを載せる（#883）。混ざると行ごとに解像度が変わる。
+        let thumb_size = thumb_size_for_pane(state, pane_index);
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
@@ -259,7 +296,7 @@ impl RolesController {
                 continue;
             };
             let stable_id = lv.stable_id(i).unwrap_or(i);
-            if let Some(role) = build_role_item(stable_id, &item, is_cloud_section) {
+            if let Some(role) = build_role_item(stable_id, &item, is_cloud_section, thumb_size) {
                 appended.push((i, role));
             }
         }
@@ -390,6 +427,7 @@ impl RolesController {
         payload: crate::application::job_manager::RoleResolvedPayload,
     ) {
         let crate::application::job_manager::RoleResolvedPayload {
+            job_id,
             view_id,
             index,
             kind,
@@ -412,8 +450,14 @@ impl RolesController {
             return;
         }
 
-        // `mark_resolved` が false（既にキャンセル/上書き済み）なら UI 更新せず破棄する。
-        if !state.ui.roles_updater.mark_resolved(view_id, index, kind) {
+        // `mark_resolved` が false（既にキャンセル/上書き済み、または別ジョブの結果）なら UI 更新
+        // せず破棄する。`job_id` の照合で、取り消し済みジョブの遅れた通知が同じキーの新ジョブを
+        // 食い潰すのを防ぐ（#883）。
+        if !state
+            .ui
+            .roles_updater
+            .mark_resolved(view_id, index, kind, job_id)
+        {
             return;
         }
 
@@ -653,7 +697,7 @@ mod tests {
         use crate::application::roles_updater::{RoleKind, RoleValue};
         use crate::domain::sync_status::SyncStatus;
         use crate::presentation::windows::window_state::pane_test_support::{
-            create_test_state, mk_item, seed_list_with_viewport_observing_cells,
+            create_test_state, in_flight_job, mk_item, seed_list_with_viewport_observing_cells,
         };
         use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
 
@@ -663,10 +707,12 @@ mod tests {
         let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
         ViewSettingsController::toggle_column(&mut state, columns::STATUS);
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = in_flight_job(&state, 3, RoleKind::SyncStatus);
 
         RolesController::handle_role_resolved(
             &mut state,
             RoleResolvedPayload {
+                job_id,
                 view_id,
                 index: 3,
                 kind: RoleKind::SyncStatus,
@@ -690,7 +736,7 @@ mod tests {
         use crate::application::job_manager::RoleResolvedPayload;
         use crate::application::roles_updater::{RoleKind, RoleValue};
         use crate::presentation::windows::window_state::pane_test_support::{
-            create_test_state, mk_item, seed_list_with_viewport_observing_cells,
+            create_test_state, in_flight_job, mk_item, seed_list_with_viewport_observing_cells,
         };
         use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
 
@@ -700,10 +746,12 @@ mod tests {
         let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
         ViewSettingsController::toggle_column(&mut state, columns::STATUS);
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = in_flight_job(&state, 2, RoleKind::SyncStatus);
 
         RolesController::handle_role_resolved(
             &mut state,
             RoleResolvedPayload {
+                job_id,
                 view_id,
                 index: 2,
                 kind: RoleKind::SyncStatus,

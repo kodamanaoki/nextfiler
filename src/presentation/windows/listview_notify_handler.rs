@@ -19,13 +19,14 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS,
-    ILVN_HEADER_CLICK, ILVN_ITEM_ACTIVATED, ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
-    ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
+    ILVN_HEADER_CLICK, ILVN_ICON_SIZE_CHANGED, ILVN_ITEM_ACTIVATED, ILVN_RENAME_COMMIT,
+    ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
     DirectoryListingController, NavigationController, RolesController, StatusUiController,
+    ViewSettingsController,
 };
 use crate::presentation::windows::window_state::{SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
@@ -109,6 +110,10 @@ pub unsafe fn handle(
             handle_column_resized(state, pane_index);
             Some(LRESULT(0))
         }
+        ILVN_ICON_SIZE_CHANGED => {
+            handle_icon_size_changed(state, pane_index);
+            Some(LRESULT(0))
+        }
         ILVN_RENAME_COMMIT => {
             handle_rename_commit(state, window, pane_index);
             Some(LRESULT(0))
@@ -151,6 +156,30 @@ fn handle_column_resized(state: &mut WindowState, pane_index: usize) {
         return;
     };
     DirectoryListingController::persist_column_widths_for_pane(state, pane_index, widths);
+}
+
+/// Ctrl+ホイールでの表示段変更（`ILVN_ICON_SIZE_CHANGED`、#883）。通知元ペインのビューから確定した
+/// `(表示モード, アイコンサイズ)` を引き取り、メニュー経路と同じ後処理
+/// （[`ViewSettingsController::set_display_ladder`]）へ合流させる。
+///
+/// ビュー側は既に幾何とサムネイル LRU を更新済みなので `already_applied = true` で渡す。残るのは
+/// 解決ゲートの更新・新サイズでのロール再投入・`ViewProperties` への保存で、それらは入口ごとに
+/// 書かず必ずこの 1 か所へ寄せる。
+///
+/// 対象は**通知元のペイン**（`pane_index`）で、アクティブペインではない。実際にはホイールは
+/// フォーカスのあるビューへ届き、フォーカス取得でアクティブペインも切り替わるので普段は一致
+/// するが、一致を前提にすると外れたときに「ビューは新しい段なのに保存と再投入は別ペインへ行く」
+/// 半端な状態になる。
+fn handle_icon_size_changed(state: &mut WindowState, pane_index: usize) {
+    let Some((mode, size)) = ({
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        tab.list_view
+            .as_ref()
+            .and_then(|lv| lv.take_pending_icon_size())
+    }) else {
+        return;
+    };
+    ViewSettingsController::set_display_ladder(state, pane_index, mode, size, true);
 }
 
 /// この件数以上の一覧はソートを背景ジョブ化する（#540 Phase 2b 経路B）。これ未満は同期ソート

@@ -58,7 +58,9 @@ impl Drop for GdiThumbBitmap {
 /// submitter（`RolesController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
 /// 失敗した場合や仮想パス（クラウド/アーカイブ）の場合はアイコン索引へフォールバックする。
 pub struct ThumbnailResolver {
-    /// 要求サイズ（正方・ピクセル）。
+    /// 既定の要求サイズ（正方・ピクセル）。1 件ごとの
+    /// [`RoleItem::thumb_size`](crate::application::roles_updater::RoleItem::thumb_size) が
+    /// 未指定（`0` 以下）のときに使うフォールバック。
     size: i32,
 }
 
@@ -69,9 +71,13 @@ impl ThumbnailResolver {
         }
     }
 
-    /// 実ファイルのサムネイルを生成する。失敗時は `Err` を返し、呼び出し側でアイコンへ
-    /// フォールバックする。
-    fn generate(&self, path: &std::path::Path) -> Result<Box<dyn ThumbBitmap>, AppError> {
+    /// 実ファイルのサムネイルを生成する。`size` は要求サイズ（正方・実ピクセル）。失敗時は `Err`
+    /// を返し、呼び出し側でアイコンへフォールバックする。
+    fn generate(
+        &self,
+        path: &std::path::Path,
+        size: i32,
+    ) -> Result<Box<dyn ThumbBitmap>, AppError> {
         let path_str = path.to_string_lossy();
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `path_wide` は null 終端 UTF-16。COM はワーカースレッドで STA 初期化済み。
@@ -81,14 +87,24 @@ impl ThumbnailResolver {
                 .map_err(|e| AppError::Io(e.into()))?;
             let factory: IShellItemImageFactory =
                 item.cast().map_err(|e| AppError::Io(e.into()))?;
-            let size = SIZE {
-                cx: self.size,
-                cy: self.size,
-            };
+            let size = SIZE { cx: size, cy: size };
             let hbitmap = factory
                 .GetImage(size, SIIGBF_BIGGERSIZEOK)
                 .map_err(|e| AppError::Io(e.into()))?;
             Ok(Box::new(GdiThumbBitmap(hbitmap)))
+        }
+    }
+
+    /// この 1 件の要求サイズ（正方・実ピクセル, #883）。
+    ///
+    /// ビューのアイコンサイズ段が [`RoleItem::thumb_size`] に載っていればそれを、載っていない
+    /// （`0` 以下）ならこのリゾルバの既定サイズを使う。ツリーのアイコン解決のように段を持たない
+    /// 呼び出し元が `0` を渡すため、単純な `max` ではなく「未指定なら既定」の分岐にしている。
+    fn requested_size(&self, item: &RoleItem) -> i32 {
+        if item.thumb_size > 0 {
+            item.thumb_size
+        } else {
+            self.size
         }
     }
 
@@ -117,7 +133,7 @@ impl RoleResolver for ThumbnailResolver {
                 if item.is_virtual {
                     return Ok(self.icon_fallback(item));
                 }
-                match self.generate(&item.path) {
+                match self.generate(&item.path, self.requested_size(item)) {
                     Ok(thumb) => Ok(RoleValue::Thumbnail(thumb)),
                     // 生成失敗（未対応拡張子・アクセス不可等）はアイコンへフォールバック。
                     Err(_) => Ok(self.icon_fallback(item)),
@@ -138,12 +154,18 @@ mod tests {
     use std::io::Write;
 
     fn make_role_item(path: std::path::PathBuf) -> RoleItem {
+        make_role_item_sized(path, 0)
+    }
+
+    /// 要求サイズ（#883）を明示した `RoleItem`。`0` はリゾルバの既定サイズを使う指示。
+    fn make_role_item_sized(path: std::path::PathBuf, thumb_size: i32) -> RoleItem {
         RoleItem {
             index: 0,
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             path,
             file_type: FileType::File,
             is_virtual: false,
+            thumb_size,
         }
     }
 
@@ -221,6 +243,33 @@ mod tests {
         }
     }
 
+    /// 1 件ごとの要求サイズ（#883）が `GetImage` へ渡る値を決め、未指定（`0` 以下）だけが既定へ
+    /// 落ちる。
+    ///
+    /// 実際に返る `HBITMAP` の画素数は検証しない。`SIIGBF_BIGGERSIZEOK` で「要求以上」の
+    /// キャッシュ済みサイズが返り得るため、シェルの都合で寸法が変わる値を固定するとテストが
+    /// 環境依存で落ちる。ここで守りたいのは「ビューの段が要求へ届いているか」＝この分岐だけ。
+    #[test]
+    fn requested_size_prefers_the_per_item_value() {
+        let resolver = ThumbnailResolver::new();
+        let path = std::path::PathBuf::from("dummy.bmp");
+        for requested in [1, 96, 144, 192, 4096] {
+            assert_eq!(
+                resolver.requested_size(&make_role_item_sized(path.clone(), requested)),
+                requested,
+                "要求サイズ {requested} がそのまま使われること"
+            );
+        }
+        // 未指定（段を持たないツリー等）と不正値は既定へ落ちる。
+        for unset in [0, -1] {
+            assert_eq!(
+                resolver.requested_size(&make_role_item_sized(path.clone(), unset)),
+                DEFAULT_THUMBNAIL_SIZE,
+                "{unset}"
+            );
+        }
+    }
+
     /// 仮想パス（クラウド/アーカイブ）はサムネイル生成対象外で、アイコンへフォールバックする。
     #[test]
     fn virtual_item_falls_back_to_icon() {
@@ -232,6 +281,7 @@ mod tests {
             file_type: FileType::File,
             name: "photo.jpg".into(),
             is_virtual: true,
+            thumb_size: 0,
         };
         let value = resolver.resolve(&item, RoleKind::Thumbnail).unwrap();
         assert!(

@@ -714,6 +714,8 @@ impl TreeController {
                 file_type: FileType::Directory,
                 name: tv.node_text(node).unwrap_or_default(),
                 is_virtual,
+                // ツリーはアイコンのみ解決対象でサムネイルを投入しない（#534）ため要求サイズは不要。
+                thumb_size: 0,
             };
             let job_id = jm.request_role_resolve(
                 crate::application::roles_updater::TREE_VIEW_ID,

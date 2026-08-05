@@ -86,10 +86,14 @@ impl ThumbnailCache {
         }
     }
 
-    /// 全件退避する（各 `Box` の drop で解放）。一覧差し替え・ビュー破棄時に呼ぶ。
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    /// 全件退避し（各 `Box` の drop で解放）、退避したキーを返す。一覧差し替え・ビュー破棄・
+    /// アイコンサイズ変更（#883）時に呼ぶ。
+    ///
+    /// 戻り値が要るのはアイコンサイズ変更の経路だけ（解決層で未解決へ戻し、新しい要求サイズで
+    /// 再投入する）。一覧差し替えとビュー破棄は解決層側も作り直す/捨てるため無視してよい。
+    pub fn clear(&mut self) -> Vec<usize> {
         self.order.clear();
+        self.entries.drain().map(|(k, _)| k).collect()
     }
 
     /// 容量まで退避し、退避したキー（最古から順）を返す。
@@ -175,6 +179,32 @@ mod tests {
         assert!(cache.contains(2));
         assert!(cache.contains(3));
         assert_eq!(cache.len(), 2);
+    }
+
+    /// `clear` は全ハンドルを解放したうえで、**解放したキーを返す**（#883）。
+    ///
+    /// アイコンサイズ変更はこの戻り値で解決層の `resolved` を巻き戻す。ここが空のままだと、
+    /// 旧サイズのサムネイルを捨てたのに解決層は「解決済み」と思い続け、新サイズの生成が二度と
+    /// 投入されず、プレースホルダーのアイコンのまま残る。
+    #[test]
+    fn clear_frees_everything_and_reports_the_dropped_keys() {
+        let freed = Arc::new(AtomicUsize::new(0));
+        let mut cache = ThumbnailCache::new(8);
+        let _ = cache.insert(1, mock(101, &freed));
+        let _ = cache.insert(5, mock(105, &freed));
+        let _ = cache.insert(9, mock(109, &freed));
+
+        let mut dropped = cache.clear();
+        dropped.sort_unstable();
+        assert_eq!(
+            dropped,
+            vec![1, 5, 9],
+            "clear must report every dropped key"
+        );
+        assert_eq!(freed.load(Ordering::SeqCst), 3, "all handles must be freed");
+        assert!(cache.is_empty());
+        // 空のキャッシュを clear しても壊れず、返すキーも無い。
+        assert!(cache.clear().is_empty());
     }
 
     #[test]

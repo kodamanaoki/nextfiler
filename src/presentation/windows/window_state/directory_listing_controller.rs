@@ -133,6 +133,23 @@ impl DirectoryListingController {
         crate::presentation::itemviews::item_list_view::ViewMode::from_config_str(&mode_str)
     }
 
+    /// このフォルダー `path` の保存済みアイコンサイズ段を解決する（#883）。フォルダー個別 →
+    /// グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
+    /// 未設定・保存文字列が未知なら）`None`（呼び出し側でハードコード既定＝中サイズ）。
+    /// 検索結果（`search://`）は一時ビューで保存対象外のため常に `None`
+    /// （[`Self::resolve_saved_view_mode`] と同じ理由）。
+    pub(crate) fn resolve_saved_icon_size(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Option<crate::presentation::itemviews::item_list_view::IconSize> {
+        if path.search_base().is_some() {
+            return None;
+        }
+        let repo = state.services.config_repository.as_ref()?;
+        let size_str = repo.load().resolved_icon_size(&path.to_canonical_url())?;
+        crate::presentation::itemviews::item_list_view::IconSize::from_config_str(&size_str)
+    }
+
     /// このフォルダー `path` の保存済み「隠しファイル表示」を解決する（#835）。フォルダー個別 →
     /// グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
     /// 未設定なら）ハードコード既定＝非表示 `false`。`request_navigation` が列挙前にこれを
@@ -221,6 +238,30 @@ impl DirectoryListingController {
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_view_mode(key, mode_str.to_string());
+        let _ = repo.save(&config);
+    }
+
+    /// 確定したアイコンサイズ段を、アクティブタブの現在フォルダーへ即保存する（#883・#478/#535 と
+    /// 同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わるため保存しない。
+    /// `config_repository` 未設定（テスト）なら no-op。
+    pub(crate) fn persist_icon_size_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        size: crate::presentation::itemviews::item_list_view::IconSize,
+    ) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_icon_size(key, size.as_config_str().to_string());
         let _ = repo.save(&config);
     }
 
@@ -1955,9 +1996,15 @@ mod tests {
 
         // 遷移元で安定 ID 1 の解決が完了した状態を作る（in-flight → resolved）。
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = crate::presentation::windows::window_state::pane_test_support::in_flight_job(
+            &state,
+            1,
+            crate::application::roles_updater::RoleKind::Icon,
+        );
         RolesController::handle_role_resolved(
             &mut state,
             crate::application::job_manager::RoleResolvedPayload {
+                job_id,
                 view_id,
                 index: 1,
                 kind: crate::application::roles_updater::RoleKind::Icon,

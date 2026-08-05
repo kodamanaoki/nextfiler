@@ -137,6 +137,11 @@ Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を塗ら
   フローで、モードはフォルダー単位で config へ保存されます
   （`folder_view_properties.view_mode` ＝ `"details"` / `"grid"`）。`Tree` はフォルダー設定の
   対象外です。
+- グリッドのアイコンサイズは中（枠 96px）/ 大（144px）/ 特大（192px）の 3 段（#883）。切り替えは
+  表示メニューの「中/大/特大アイコン」と **Ctrl+マウスホイール**（詳細 → 中 → 大 → 特大 を
+  1 段ずつ、両端でクランプ）で、段もフォルダー単位で保存されます
+  （`folder_view_properties.icon_size` ＝ `"medium"` / `"large"` / `"extra-large"`）。
+  段の詳細は [listview.md](listview.md) を参照。
 - 単独の英字キーではインクリメンタルサーチは始まりません。開始は `Ctrl+英字` です
   （[インクリメンタルサーチ](../operations/incremental_search.md)）。
 - プレビューペインは `PreviewHost` を埋め込んだ子ウィンドウで、Quick Look（`F3`、#40）とホストを

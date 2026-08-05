@@ -69,6 +69,22 @@ dispatch_commands! {
         ViewSettingsController::toggle_content_view_mode(state);
     }
 
+    menu::IDM_VIEW_ICON_SIZE_MEDIUM => {
+        // グリッドのアイコンサイズを中にする（#883）。詳細表示中ならグリッドへ切り替える。
+        use crate::presentation::itemviews::item_list_view::IconSize;
+        ViewSettingsController::set_icon_size(state, IconSize::Medium);
+    }
+
+    menu::IDM_VIEW_ICON_SIZE_LARGE => {
+        use crate::presentation::itemviews::item_list_view::IconSize;
+        ViewSettingsController::set_icon_size(state, IconSize::Large);
+    }
+
+    menu::IDM_VIEW_ICON_SIZE_EXTRA_LARGE => {
+        use crate::presentation::itemviews::item_list_view::IconSize;
+        ViewSettingsController::set_icon_size(state, IconSize::ExtraLarge);
+    }
+
     menu::IDM_VIEW_SHOW_HIDDEN => {
         // 隠しファイル表示をトグルし、フォルダー単位で永続化して現在フォルダーを再列挙する（#835）。
         ViewSettingsController::toggle_show_hidden(state);

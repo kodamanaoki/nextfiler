@@ -84,6 +84,15 @@ pub struct RoleItem {
     /// 仮想パス（URL/Shell/Archive など）かどうか。
     /// 真ならローカル FS のアイコン取得 API は使わず、virtual 側を使う。
     pub is_virtual: bool,
+    /// サムネイル生成の要求サイズ（正方・**実ピクセル**。DPI 換算後の値, #883）。
+    /// [`RoleKind::Thumbnail`] の解決でのみ使い、Icon / SyncStatus では無視される。
+    ///
+    /// ビュー単位の設定（アイコンサイズ段）を解決層ではなく **1 件ごとの入力**に載せているのは、
+    /// リゾルバがビュー間で共有された 1 つの `Arc<dyn RoleResolver>` で、そこにサイズを持たせると
+    /// 2 ペインが別サイズのときにワーカースレッド側で取り違えるため。`0` 以下ならリゾルバの
+    /// 既定サイズ（[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE)）
+    /// を使う。
+    pub thumb_size: i32,
 }
 
 /// 1 アイテム × 1 ロールの解決結果。
@@ -314,15 +323,29 @@ impl ViewportRolesUpdater {
 
     /// 完了通知を受け取り、resolved に積み in-flight から外す。
     /// 戻り値はビュー側が UI 更新に使うべきかどうか（古い結果は false）。
-    pub fn mark_resolved(&mut self, view_id: ViewId, index: usize, kind: RoleKind) -> bool {
+    ///
+    /// `job_id` は結果を生んだジョブの ID で、**現在 in-flight のジョブと一致するときだけ**受け
+    /// 入れる（#883）。キーだけで判定すると、取り消したジョブの通知が「取り消し確認の通過後・
+    /// 送信前」で止まっていた場合に、同じキーで投入し直した新ジョブのエントリを食い潰す:
+    /// 古い値が適用され、後から届く本物の結果は in-flight が消えているため stale として捨てられる。
+    /// アイコンサイズ変更（#883）は同じキーを cancel 直後に再投入するので、この窓に最も入りやすい。
+    pub fn mark_resolved(
+        &mut self,
+        view_id: ViewId,
+        index: usize,
+        kind: RoleKind,
+        job_id: JobId,
+    ) -> bool {
         let Some(entry) = self.views.get_mut(&view_id) else {
             return false;
         };
-        let was_in_flight = entry.in_flight.remove(&(index, kind)).is_some();
-        if was_in_flight {
-            entry.resolved.insert((index, kind));
+        // 一致しないなら in-flight は**消さない**。現在のジョブの結果を待ち続ける。
+        if entry.in_flight.get(&(index, kind)) != Some(&job_id) {
+            return false;
         }
-        was_in_flight
+        entry.in_flight.remove(&(index, kind));
+        entry.resolved.insert((index, kind));
+        true
     }
 
     /// 解決済みマークを取り消し、未解決へ戻す（#534）。ビュー側 LRU キャッシュがサムネイルを退避
@@ -356,6 +379,17 @@ impl ViewportRolesUpdater {
         self.views
             .get(&view_id)
             .is_some_and(|entry| entry.in_flight.contains_key(&(index, kind)))
+    }
+
+    /// 現在 in-flight のジョブ ID（テスト専用, #883）。本番では完了通知が
+    /// [`RoleResolvedPayload`](crate::application::job_manager::RoleResolvedPayload) で運ぶ値に
+    /// 相当する。テストが「今投入されているジョブの結果が返ってきた」状況を、ID を手で決め打ち
+    /// せずに組み立てるために使う。
+    #[cfg(test)]
+    pub fn in_flight_job(&self, view_id: ViewId, index: usize, kind: RoleKind) -> Option<JobId> {
+        self.views
+            .get(&view_id)
+            .and_then(|entry| entry.in_flight.get(&(index, kind)).copied())
     }
 
     fn sync_view<F, C>(entry: &mut ViewState, mut submitter: F, mut canceler: C)
@@ -434,11 +468,27 @@ mod tests {
             file_type: FileType::File,
             name: format!("{}.txt", index),
             is_virtual: false,
+            thumb_size: 0,
         }
     }
 
     fn empty_canceler() -> impl FnMut(JobId) {
         |_| {}
+    }
+
+    /// 「今 in-flight のジョブの結果が届いた」を組み立てて `mark_resolved` する（#883）。
+    /// 本番の完了通知は自分の `JobId` を載せてくるので、テストも同じ形にする。投入されていない
+    /// キーは `false`（＝適用しない）。
+    fn resolve_current(
+        up: &mut ViewportRolesUpdater,
+        view: ViewId,
+        index: usize,
+        kind: RoleKind,
+    ) -> bool {
+        match up.in_flight_job(view, index, kind) {
+            Some(job_id) => up.mark_resolved(view, index, kind, job_id),
+            None => false,
+        }
     }
 
     #[test]
@@ -488,7 +538,7 @@ mod tests {
             },
             empty_canceler(),
         );
-        assert!(up.mark_resolved(view, 99, RoleKind::Icon));
+        assert!(resolve_current(&mut up, view, 99, RoleKind::Icon));
 
         // 表示順を反転（先頭が安定 ID 99）。
         let new_order: Vec<usize> = (0..100).rev().collect();
@@ -594,7 +644,7 @@ mod tests {
         );
         // 投入された index 0..15 を全て resolved にしておく
         for i in 0..15 {
-            up.mark_resolved(view, i, RoleKind::Icon);
+            resolve_current(&mut up, view, i, RoleKind::Icon);
         }
 
         let submitted = RefCell::new(0usize);
@@ -614,6 +664,72 @@ mod tests {
             0,
             "already-resolved indices must not be resubmitted"
         );
+    }
+
+    /// 取り消したジョブの遅れた通知が、同じキーで投入し直した**新ジョブの結果を食い潰さない**
+    /// （#883）。
+    ///
+    /// アイコンサイズを変えると `set_items` が旧ジョブを cancel し、同じ `(index, kind)` へ即座に
+    /// 新サイズのジョブを投入する。旧ジョブが「取り消し確認を通過した後・通知を送る前」で止まって
+    /// いると、その通知は再投入の**後**に届く。`(index, kind)` だけで受け入れると、旧サイズの画像が
+    /// 適用されたうえで in-flight が消え、後から来る新サイズの結果は stale として捨てられる——
+    /// 「サイズを変えたのに滲んだ画像が残る」状態そのもの。
+    #[test]
+    fn a_stale_completion_never_consumes_the_resubmitted_job() {
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        let mut counter: u64 = 1;
+        let mut submit = |_: &RoleItem, _: RoleKind| {
+            let id = JobId::from_raw(counter);
+            counter += 1;
+            id
+        };
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 1 },
+            &mut submit,
+            empty_canceler(),
+        );
+        let stale_job = up
+            .in_flight_job(view, 0, RoleKind::Thumbnail)
+            .expect("旧サイズのジョブが投入されていること");
+
+        // アイコンサイズ変更に相当する再 seed: 旧ジョブを cancel し、同じキーへ新ジョブを投入する。
+        let cancelled = RefCell::new(Vec::<JobId>::new());
+        up.set_items(view, (0..50).map(make_item).collect(), |id| {
+            cancelled.borrow_mut().push(id)
+        });
+        assert!(
+            cancelled.borrow().contains(&stale_job),
+            "再 seed は旧ジョブを cancel する"
+        );
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 1 },
+            &mut submit,
+            empty_canceler(),
+        );
+        let fresh_job = up
+            .in_flight_job(view, 0, RoleKind::Thumbnail)
+            .expect("新サイズのジョブが投入されていること");
+        assert_ne!(stale_job, fresh_job);
+
+        // 旧ジョブの遅れた通知: 受け付けず、in-flight も消さない。
+        assert!(
+            !up.mark_resolved(view, 0, RoleKind::Thumbnail, stale_job),
+            "取り消し済みジョブの結果は適用しない"
+        );
+        assert_eq!(
+            up.in_flight_job(view, 0, RoleKind::Thumbnail),
+            Some(fresh_job),
+            "新ジョブの in-flight は残っていること（消すと本物の結果が stale 扱いになる）"
+        );
+
+        // 新ジョブの結果は通常どおり適用される。
+        assert!(up.mark_resolved(view, 0, RoleKind::Thumbnail, fresh_job));
+        assert!(!up.is_in_flight(view, 0, RoleKind::Thumbnail));
     }
 
     #[test]
@@ -697,7 +813,7 @@ mod tests {
         );
         // index 0..15 の Thumbnail だけ解決済みにする。Icon は未解決のまま。
         for i in 0..15 {
-            assert!(up.mark_resolved(view, i, RoleKind::Thumbnail));
+            assert!(resolve_current(&mut up, view, i, RoleKind::Thumbnail));
         }
         let resubmitted = RefCell::new(Vec::<(usize, RoleKind)>::new());
         up.update_viewport(
@@ -741,7 +857,7 @@ mod tests {
         // index 0..12（0..2 + buffer 10）の Thumbnail を resolved に。Icon は mark_resolved しない
         // ままだと in_flight に残り再投入されないので、Icon は完了扱いにせず「範囲を動かして」検証する。
         for i in 0..12 {
-            up.mark_resolved(view, i, RoleKind::Thumbnail);
+            resolve_current(&mut up, view, i, RoleKind::Thumbnail);
         }
         // Icon を全て完了扱い（in_flight から除去、ただし resolved に入る）。
         // ここでは Icon の resolved 化はせず、代わりに Thumbnail 抑止のみを確認する目的で、
@@ -854,7 +970,7 @@ mod tests {
             empty_canceler(),
         );
         // index 0 の Thumbnail を解決済みにする。
-        assert!(up.mark_resolved(view, 0, RoleKind::Thumbnail));
+        assert!(resolve_current(&mut up, view, 0, RoleKind::Thumbnail));
         // 解決済みなので再投入されない。
         let suppressed = RefCell::new(false);
         up.update_viewport(

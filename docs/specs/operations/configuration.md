@@ -146,6 +146,7 @@ Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を 
 | `show_hidden` | `Option<bool>` | 隠しファイルを表示するか |
 | `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び） |
 | `column_widths` | `Option<BTreeMap<String, i32>>` | 列名 → 幅（96 DPI 論理ピクセル） |
+| `icon_size` | `Option<String>` | グリッドのアイコンサイズ段（`"medium"` / `"large"` / `"extra-large"`） |
 
 各フィールドは `Option` で、未指定は上位のフォールバックへ委ねる。解決順は
 **フォルダー個別（`folder_views[canonical_url]`）→ グローバル既定（`view_defaults`）→
@@ -153,12 +154,13 @@ Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を 
 
 | 用途 | メソッド |
 | --- | --- |
-| 解決 | `resolved_sort` / `resolved_view_mode` / `resolved_show_hidden` / `resolved_visible_columns` / `resolved_column_widths` |
-| 更新（部分 upsert） | `set_folder_sort` / `set_folder_view_mode` / `set_folder_show_hidden` / `set_folder_visible_columns` / `set_folder_column_widths` |
+| 解決 | `resolved_sort` / `resolved_view_mode` / `resolved_show_hidden` / `resolved_visible_columns` / `resolved_column_widths` / `resolved_icon_size` |
+| 更新（部分 upsert） | `set_folder_sort` / `set_folder_view_mode` / `set_folder_show_hidden` / `set_folder_visible_columns` / `set_folder_column_widths` / `set_folder_icon_size` |
 | サブツリー一括適用 | `resolved_view_properties`（スナップショット）/ `apply_view_properties_to`（エントリ全置換） |
 
-- `sort_role` / `view_mode` などは domain 層が application / presentation 層の enum に依存しない
-  よう**文字列**で保持し、`SortRole::from_config_str` などが相互変換する。
+- `sort_role` / `view_mode` / `icon_size` などは domain 層が application / presentation 層の enum に
+  依存しないよう**文字列**で保持し、`SortRole::from_config_str` / `IconSize::from_config_str` などが
+  相互変換する。未知の文字列は変換側が `None` を返し、その項目だけがハードコード既定へ落ちる。
 - `column_widths` だけは**列単位のオーバーレイ**（グローバル既定に個別を列ごとに重ねる）で、
   他の項目は「個別があれば個別、無ければ既定」のフォールバックになる。
 - `folder_views` のキーは `VirtualPath::to_canonical_url()` の文字列。`#[serde(flatten)]` は
@@ -314,6 +316,7 @@ sort_descending = false
 
 [folder_views."file:///C:/Users/user/Pictures"]
 view_mode = "grid"
+icon_size = "large"
 show_hidden = true
 
 [keybindings]
