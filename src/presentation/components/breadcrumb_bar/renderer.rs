@@ -75,12 +75,12 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &BreadcrumbState, glas
         // グラス時はテーマハンドルを 1 枚だけ開いて全テキストで使い回す（非グラス時は使わない）。
         let text_theme = if glass { Some(TextTheme::open()) } else { None };
 
-        if state.overflowed {
-            draw_overflow_mark(hdc, state, client_rect, text_theme.as_ref());
-        }
-
         // hover / pressed バックプレートはアンチエイリアス角丸で描く（グラス上でもアルファ 255）。
         let canvas = AaCanvas::new(hdc);
+
+        if state.overflow_rect.is_some() {
+            draw_overflow_mark(hdc, canvas.as_ref(), state, text_theme.as_ref());
+        }
 
         for layout in &state.layouts {
             let Some(segment) = state.segments.get(layout.index) else {
@@ -92,31 +92,80 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &BreadcrumbState, glas
                 text_theme.as_ref(),
                 layout,
                 &segment.label,
-                state.hovered == Some(layout.index),
-                state.pressed == Some(HitZone::Segment(layout.index)),
                 state,
             );
         }
     }
 }
 
+/// hover / 押下のバックプレートを描く。
+///
+/// 角丸はリスト/ツリーの選択（#675）と揃えて 2px。グラス上でもアルファ 255 で載るよう、
+/// GDI の `FillRgn` ではなく GDI+ の角丸塗りを使う（GDI+ が使えないフォールバック時のみ
+/// GDI 矩形へ落ちる）。
+///
+/// ハイコントラスト（#905）では角丸を落とし、塗りの代わりに `hover_stroke` の 1px 枠で
+/// 示す。ラベルは地の文字色のまま読めるので、面を作らないほうが確実。
+unsafe fn draw_backplate(
+    hdc: HDC,
+    canvas: Option<&AaCanvas>,
+    rect: RECT,
+    is_pressed: bool,
+    state: &BreadcrumbState,
+) {
+    unsafe {
+        let colors = &state.colors;
+        let bg = if is_pressed {
+            colors.pressed_bg
+        } else {
+            colors.hover_bg
+        };
+        if colors.high_contrast {
+            match canvas {
+                Some(c) => c.frame_round_rect(rect, 0, colors.hover_stroke, 1.0),
+                None => {
+                    let brush = CreateSolidBrush(colors.hover_stroke);
+                    let _ = windows::Win32::Graphics::Gdi::FrameRect(hdc, &rect, brush);
+                    let _ = DeleteObject(brush.into());
+                }
+            }
+            return;
+        }
+        let radius = BREADCRUMB_CORNER_RADIUS * state.dpi as i32 / 96;
+        match canvas {
+            Some(c) => c.fill_round_rect(rect, radius, bg),
+            None => {
+                let brush = CreateSolidBrush(bg);
+                let _ = FillRect(hdc, &rect, brush);
+                let _ = DeleteObject(brush.into());
+            }
+        }
+    }
+}
+
 /// 省略記号を帯の左端へ描く。
 ///
-/// クリックしても何も起きない（省略された祖先へのフライアウトは #825 の範囲）。
-/// ここでの役割は「左に続きがある」ことを示し、末尾（カレント）を必ず見せること。
+/// 「左に続きがある」ことを示すとともに、クリックで省略された祖先のフライアウトを出す
+/// 入口でもある（#825）ため、hover / 押下のバックプレートを持つ。
 unsafe fn draw_overflow_mark(
     hdc: HDC,
+    canvas: Option<&AaCanvas>,
     state: &BreadcrumbState,
-    client_rect: &RECT,
     text_theme: Option<&TextTheme>,
 ) {
     unsafe {
-        let rect = RECT {
-            left: super::side_padding(state.dpi),
-            top: client_rect.top,
-            right: super::side_padding(state.dpi) + super::overflow_mark_width(state.dpi),
-            bottom: client_rect.bottom,
+        let Some(rect) = state.overflow_rect else {
+            return;
         };
+        if state.hovered == Some(HitZone::Overflow) || state.pressed == Some(HitZone::Overflow) {
+            draw_backplate(
+                hdc,
+                canvas,
+                rect,
+                state.pressed == Some(HitZone::Overflow),
+                state,
+            );
+        }
         let flags = (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0;
         if !state.font.is_invalid() {
             SelectObject(hdc, state.font.into());
@@ -134,62 +183,21 @@ unsafe fn draw_overflow_mark(
 }
 
 /// セグメント 1 つ（バックプレート + ラベル + 直後のシェブロン）を描画する。
-#[allow(clippy::too_many_arguments)]
 unsafe fn draw_segment(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
     text_theme: Option<&TextTheme>,
     layout: &SegmentLayout,
     label: &str,
-    is_hovered: bool,
-    is_pressed: bool,
     state: &BreadcrumbState,
 ) {
     unsafe {
         let colors: &BreadcrumbColors = &state.colors;
+        let zone = HitZone::Segment(layout.index);
+        let is_pressed = state.pressed == Some(zone);
 
-        // hover / 押下のバックプレート。角丸はリスト/ツリーの選択（#675）と揃えて 2px。
-        // グラス上でもアルファ 255 で載るよう、GDI の FillRgn ではなく GDI+ の角丸塗りを使う
-        // （GDI+ が使えないフォールバック時のみ GDI 矩形へ落ちる）。
-        //
-        // ハイコントラスト（#905）では角丸を落とし、塗りの代わりに `hover_stroke` の 1px 枠で
-        // 示す。ラベルは地の文字色のまま読めるので、面を作らないほうが確実。
-        if is_hovered || is_pressed {
-            let bg = if is_pressed {
-                colors.pressed_bg
-            } else {
-                colors.hover_bg
-            };
-            let radius = if colors.high_contrast {
-                0
-            } else {
-                BREADCRUMB_CORNER_RADIUS * state.dpi as i32 / 96
-            };
-            if colors.high_contrast {
-                match canvas {
-                    Some(c) => {
-                        c.frame_round_rect(layout.segment_rect, radius, colors.hover_stroke, 1.0)
-                    }
-                    None => {
-                        let brush = CreateSolidBrush(colors.hover_stroke);
-                        let _ = windows::Win32::Graphics::Gdi::FrameRect(
-                            hdc,
-                            &layout.segment_rect,
-                            brush,
-                        );
-                        let _ = DeleteObject(brush.into());
-                    }
-                }
-            } else {
-                match canvas {
-                    Some(c) => c.fill_round_rect(layout.segment_rect, radius, bg),
-                    None => {
-                        let brush = CreateSolidBrush(bg);
-                        let _ = FillRect(hdc, &layout.segment_rect, brush);
-                        let _ = DeleteObject(brush.into());
-                    }
-                }
-            }
+        if state.hovered == Some(zone) || is_pressed {
+            draw_backplate(hdc, canvas, layout.segment_rect, is_pressed, state);
         }
 
         // ラベル
@@ -213,6 +221,14 @@ unsafe fn draw_segment(
 
         // 直後のシェブロン。HICON を都度作らず、アイコンフォントのまま描く。
         if let Some(chevron_rect) = layout.chevron_rect {
+            // 押せる要素（子フォルダーのフライアウト, #825）なので hover / 押下を返す。
+            // 子一覧の取得待ち（`pending_chevron`）も押下として描き、待っていることを見せる。
+            let chevron_zone = HitZone::Chevron(layout.index);
+            let chevron_pressed =
+                state.pressed == Some(chevron_zone) || state.pending_chevron == Some(layout.index);
+            if state.hovered == Some(chevron_zone) || chevron_pressed {
+                draw_backplate(hdc, canvas, chevron_rect, chevron_pressed, state);
+            }
             let size = super::chevron_glyph_size(state.dpi);
             let font = glyph_icon::icon_font(size);
             let old = SelectObject(hdc, font.into());

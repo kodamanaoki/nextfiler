@@ -1,7 +1,7 @@
 use super::state::{BreadcrumbState, HitZone};
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, PtInRect};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, PtInRect};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -16,6 +16,11 @@ pub(crate) fn lparam_to_point(lparam: LPARAM) -> POINT {
 
 /// `pt` が乗っている領域を判定する。
 fn hit_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
+    if let Some(mark) = state.overflow_rect
+        && unsafe { PtInRect(&mark, pt).as_bool() }
+    {
+        return HitZone::Overflow;
+    }
     for layout in &state.layouts {
         if unsafe { PtInRect(&layout.segment_rect, pt).as_bool() } {
             return HitZone::Segment(layout.index);
@@ -23,7 +28,7 @@ fn hit_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
         if let Some(chevron) = layout.chevron_rect
             && unsafe { PtInRect(&chevron, pt).as_bool() }
         {
-            return HitZone::Chevron;
+            return HitZone::Chevron(layout.index);
         }
     }
     HitZone::Blank
@@ -35,11 +40,13 @@ pub(crate) fn hit_zone_for_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
     hit_test(state, pt)
 }
 
-/// ホバー表示に使うセグメント。セグメント以外なら `None`。
-fn hovered_segment(state: &BreadcrumbState, pt: POINT) -> Option<usize> {
+/// ホバーのバックプレートを描く対象。真の空白なら `None`。
+///
+/// セグメントに加えてシェブロンと「…」も対象にする（どれも押せる＝押せることを見せる）。
+fn hovered_zone(state: &BreadcrumbState, pt: POINT) -> Option<HitZone> {
     match hit_test(state, pt) {
-        HitZone::Segment(i) => Some(i),
-        HitZone::Chevron | HitZone::Blank => None,
+        HitZone::Blank => None,
+        zone => Some(zone),
     }
 }
 
@@ -52,7 +59,7 @@ pub(crate) unsafe fn handle_mouse_move(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        let new_hovered = hovered_segment(state, lparam_to_point(lparam));
+        let new_hovered = hovered_zone(state, lparam_to_point(lparam));
 
         if state.hovered != new_hovered {
             state.hovered = new_hovered;
@@ -87,7 +94,7 @@ pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWN
     }
 }
 
-/// WM_LBUTTONDOWN ハンドラ。押下セグメントを記録してキャプチャを取る。
+/// WM_LBUTTONDOWN ハンドラ。押下位置を記録してキャプチャを取る。
 pub(crate) unsafe fn handle_lbutton_down(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -96,7 +103,8 @@ pub(crate) unsafe fn handle_lbutton_down(
     unsafe {
         let zone = hit_test(state, lparam_to_point(lparam));
         state.pressed = Some(zone);
-        if matches!(zone, HitZone::Segment(_)) {
+        // 空白以外は押下バックプレートを描くので再描画する。
+        if zone != HitZone::Blank {
             let _ = InvalidateRect(Some(window), None, false);
         }
         SetCapture(window);
@@ -106,9 +114,9 @@ pub(crate) unsafe fn handle_lbutton_down(
 
 /// WM_LBUTTONUP ハンドラ。
 ///
-/// 押下と同じセグメント上で離されたらそこへ移動、空白部で押して離されたら編集モードへ。
-/// 押下位置と離した位置が食い違う場合は、誤クリック扱いで何もしない。
-/// シェブロン上の押下・離しはどちらも no-op（フライアウトは #825 の範囲）。
+/// 押下と同じ場所で離されたときだけ動作する（食い違いは誤クリック扱いで何もしない）。
+/// セグメントならその階層へ移動、シェブロン / 「…」ならフライアウト（#825）、空白部なら
+/// 編集モードへ。
 pub(crate) unsafe fn handle_lbutton_up(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -132,8 +140,20 @@ pub(crate) unsafe fn handle_lbutton_up(
                     AppMessage::BreadcrumbSegmentClicked { segment_index: p },
                 );
             }
+            // シェブロンのクリック → その階層の子フォルダーのフライアウト（#825）
+            (Some(HitZone::Chevron(p)), HitZone::Chevron(r)) if p == r => {
+                if let Some(request) = flyout_request(state, window, FlyoutOrigin::Chevron(p)) {
+                    send_flyout_request(parent, request);
+                }
+            }
+            // 「…」のクリック → 省略された祖先のフライアウト（#825）
+            (Some(HitZone::Overflow), HitZone::Overflow) => {
+                if let Some(request) = flyout_request(state, window, FlyoutOrigin::Overflow) {
+                    send_flyout_request(parent, request);
+                }
+            }
             // 空白部のクリック → 編集モードへ（Explorer / Files と同じ）。
-            // シェブロン上のクリックはここに落とさない。
+            // シェブロン・「…」上のクリックはここに落とさない。
             (Some(HitZone::Blank), HitZone::Blank) => {
                 send_app_message(parent, AppMessage::BreadcrumbEditRequested);
             }
@@ -141,4 +161,64 @@ pub(crate) unsafe fn handle_lbutton_up(
         }
         LRESULT(0)
     }
+}
+
+/// フライアウトの出どころ。
+pub(crate) enum FlyoutOrigin {
+    /// セグメント直後のシェブロン。値はセグメントの絶対インデックス。
+    Chevron(usize),
+    /// 省略記号「…」。
+    Overflow,
+}
+
+/// フライアウトを開く要求（[`send_flyout_request`] へ渡す）。
+pub(crate) struct FlyoutRequest {
+    /// 子を出す対象セグメント。`None` は「…」（省略された祖先）。
+    pub segment_index: Option<usize>,
+    /// メニューを開くスクリーン座標。
+    pub anchor: POINT,
+}
+
+/// `origin` の矩形からフライアウトの要求を組み立てる（#825）。
+///
+/// アンカーは矩形の**左下**をスクリーン座標へ写したもので、メニューは帯の直下へ開く。
+/// 矩形が無い（畳まれた祖先・右端で潰れたシェブロン・省略なし）なら開く位置が決まらないので
+/// `None`。送信と分けてあるのは、バーの状態を借用したまま親へ同期送信しないため
+/// （親はこの通知の中でこのバーを読み書きする）。
+pub(crate) fn flyout_request(
+    state: &BreadcrumbState,
+    window: HWND,
+    origin: FlyoutOrigin,
+) -> Option<FlyoutRequest> {
+    let (rect, segment_index) = match origin {
+        FlyoutOrigin::Chevron(index) => {
+            let layout = state.layouts.iter().find(|l| l.index == index)?;
+            (layout.chevron_rect?, Some(index))
+        }
+        FlyoutOrigin::Overflow => (state.overflow_rect?, None),
+    };
+    let mut anchor = POINT {
+        x: rect.left,
+        y: rect.bottom,
+    };
+    unsafe {
+        let _ = ClientToScreen(window, &mut anchor);
+    }
+    Some(FlyoutRequest {
+        segment_index,
+        anchor,
+    })
+}
+
+/// フライアウトの表示を親へ依頼する。子一覧の取得は親（`OmnibarController`）が非同期に
+/// 投げるので、ここで渡すのは対象と位置だけ。
+pub(crate) fn send_flyout_request(parent: HWND, request: FlyoutRequest) {
+    send_app_message(
+        parent,
+        AppMessage::BreadcrumbFlyoutRequested {
+            segment_index: request.segment_index,
+            x: request.anchor.x,
+            y: request.anchor.y,
+        },
+    );
 }

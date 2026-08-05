@@ -51,6 +51,9 @@ pub struct UIComponents {
     /// `None`（まだ一度も使っていない）なら削除を伴わない
     /// [`SyncMode::default`](crate::application::folder_sync::SyncMode::default) で開く。
     pub sync_mode: Option<crate::application::folder_sync::SyncMode>,
+    /// 取得待ちのパンくずフライアウト（#825）。シェブロンを押してから子一覧が届くまでの間だけ
+    /// `Some`。到着した結果がこの要求のものかを照合し、古い結果を捨てるために持つ。
+    pub breadcrumb_flyout: Option<BreadcrumbFlyoutPending>,
     /// コマンドパレット（#42）で現在ドロップダウンに並んでいるコマンドの ID 列（表示順）。
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）からコマンド ID を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。
@@ -71,4 +74,21 @@ pub struct UIComponents {
     ///
     /// [`PreviewController::target_host`]: super::preview_controller::PreviewController
     pub quick_look: Option<QuickLookWindow>,
+}
+
+/// 取得中のパンくずフライアウト要求（#825）。
+///
+/// 子一覧は FS への I/O なので、押してから届くまでにユーザーは別の場所へ移れる。届いた結果を
+/// そのまま出すと「押した覚えのない場所の一覧」が開くため、**投入したジョブと投入時点の対象**を
+/// 覚えて照合する。`job_id` だけでは足りない（同じセグメント番号が別のフォルダーを指すように
+/// なるため）ので、対象パスも併せて確かめる。
+pub struct BreadcrumbFlyoutPending {
+    /// 投入した列挙ジョブ。到着した完了通知がこの要求のものかを識別する。
+    pub job_id: crate::application::job_manager::JobId,
+    /// 子を出す対象セグメントの絶対インデックス。
+    pub segment_index: usize,
+    /// 投入時点の対象パス。届いた時点で同じセグメントが別の場所を指していたら捨てる。
+    pub target: crate::domain::virtual_path::VirtualPath,
+    /// メニューを開くスクリーン座標（押されたシェブロンの左下）。
+    pub anchor: (i32, i32),
 }

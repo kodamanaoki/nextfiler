@@ -23,12 +23,18 @@
 //!
 //! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
 
+use super::ui_components::BreadcrumbFlyoutPending;
 use super::{LayoutController, WindowState};
+use crate::application::job_manager::ExpansionTarget;
+use crate::presentation::breadcrumb::{
+    FLYOUT_ITEM_LIMIT, FlyoutChildren, FlyoutEntry, flyout_children,
+};
 use crate::presentation::command_registry;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::windows::window_state::{
-    NavigationController, RolesController, StatusUiController,
+    DirectoryListingController, NavigationController, RolesController, StatusUiController,
+    TreeController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
@@ -112,6 +118,246 @@ impl OmnibarController {
         let idx = state.ui.pane_manager.active_pane_index;
         NavigationController::navigate_to_path(state, window, idx, target, None);
     }
+    // ===== パンくずのシェブロンフライアウト（#825）=====
+
+    /// シェブロン（または「…」）が押されたとき。
+    ///
+    /// `segment_index` が `Some(i)` なら **セグメント `i` の子フォルダー**を出す。ここは FS への
+    /// I/O になるため非同期で取りに行き、届いてから
+    /// [`on_breadcrumb_children_ready`](Self::on_breadcrumb_children_ready) がメニューを開く。
+    /// `None`（「…」）なら畳まれた祖先を出す。こちらは手元のセグメント列だけで作れるので同期。
+    pub fn on_breadcrumb_flyout_requested(
+        state: &mut WindowState,
+        window: HWND,
+        segment_index: Option<usize>,
+        x: i32,
+        y: i32,
+    ) {
+        match segment_index {
+            Some(index) => Self::request_breadcrumb_children(state, window, index, (x, y)),
+            None => Self::show_hidden_ancestors_flyout(state, window, (x, y)),
+        }
+    }
+
+    /// 「…」のフライアウト。幅不足で畳まれた祖先をそのまま並べる（#825）。
+    ///
+    /// 列挙は要らない（ラベルも移動先も既にセグメント列が持っている）ので、押した場で開く。
+    fn show_hidden_ancestors_flyout(state: &mut WindowState, window: HWND, anchor: (i32, i32)) {
+        let entries: Vec<FlyoutEntry> = state
+            .ui
+            .ui_components
+            .breadcrumb_bar
+            .as_ref()
+            .map(|bc| bc.hidden_ancestors())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|segment| FlyoutEntry {
+                label: segment.label,
+                target: segment.target,
+            })
+            .collect();
+        if entries.is_empty() {
+            // 押せたということは省略があったはずだが、レイアウトが入れ替わっていれば空になる。
+            return;
+        }
+        Self::show_flyout_menu(
+            state,
+            window,
+            FlyoutChildren {
+                entries,
+                dropped: 0,
+            },
+            anchor,
+        );
+    }
+
+    /// シェブロンの子フォルダー一覧を非同期に取りに行く（#825）。
+    ///
+    /// FS の解決はアクティブペインの `Navigator`（＝`FileSystemRouter`）へ委ねる。ルーターは
+    /// パスのスキームだけで FS を選ぶので、セクション疑似ルート・クラウド・アーカイブ・接続型が
+    /// 1 経路で揃う（ツリー側の `populate_tree_children` はノードハンドル前提の分岐なので使えない）。
+    fn request_breadcrumb_children(
+        state: &mut WindowState,
+        window: HWND,
+        segment_index: usize,
+        anchor: (i32, i32),
+    ) {
+        let Some(target) = state
+            .ui
+            .ui_components
+            .breadcrumb_bar
+            .as_ref()
+            .and_then(|bc| bc.segment_target(segment_index))
+        else {
+            return;
+        };
+        // 先の要求は捨てる（連続クリックで古い一覧が後から開かないように）。
+        Self::cancel_breadcrumb_flyout(state);
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let resolved = state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(&target);
+        let fs = match resolved {
+            Ok(fs) => fs,
+            Err(error) => {
+                // 未ログインのクラウドはツリー展開と同じくログイン確認へ誘導する（#780 の合流点）。
+                if let Some(service) = target.service_type()
+                    && state.services.cloud_fs.fs_for_service(service).is_none()
+                    && state.services.auth_services.get(service).is_some()
+                {
+                    TreeController::confirm_and_run_login(state, window, service);
+                    return;
+                }
+                Self::notify_error(state, window, &error);
+                return;
+            }
+        };
+
+        // 隠しフォルダーの扱いはリストペイン・ツリーと同じ解決（フォルダー個別 → 既定 → false, #835）。
+        let show_hidden = DirectoryListingController::resolve_saved_show_hidden(state, &target);
+        let Some(job_id) = state.services.job_manager.as_ref().and_then(|jm| {
+            jm.request_tree_expansion(
+                fs,
+                target.to_fs_path(),
+                ExpansionTarget::BreadcrumbFlyout,
+                show_hidden,
+            )
+        }) else {
+            return;
+        };
+        state.ui.ui_components.breadcrumb_flyout = Some(BreadcrumbFlyoutPending {
+            job_id,
+            segment_index,
+            target,
+            anchor,
+        });
+        // 待っていることをシェブロンで見せる（UI スレッドは止めないので、ここが唯一の手掛かり）。
+        if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
+            bc.set_pending_chevron(Some(segment_index));
+        }
+    }
+
+    /// 子フォルダーの列挙が終わったとき（`ExpansionTarget::BreadcrumbFlyout` 宛の完了通知）。
+    ///
+    /// 取得中にユーザーは別の場所へ移れるので、**投入したジョブか**・**同じセグメントが今も同じ
+    /// 場所を指しているか**・**まだパンくずモードか**を確かめてから開く。どれかが崩れていれば
+    /// 結果を捨てる（押した覚えのない場所の一覧が突然開くのを防ぐ）。
+    pub fn on_breadcrumb_children_ready(
+        state: &mut WindowState,
+        window: HWND,
+        job_id: crate::application::job_manager::JobId,
+        result: Result<Vec<crate::domain::FileItem>, crate::domain::error::AppError>,
+    ) {
+        let Some(pending) = state.ui.ui_components.breadcrumb_flyout.take() else {
+            return;
+        };
+        if pending.job_id != job_id {
+            // 別の（＝より新しい）要求が待っている。取り出した pending を戻して古い結果を捨てる。
+            state.ui.ui_components.breadcrumb_flyout = Some(pending);
+            return;
+        }
+        if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
+            bc.set_pending_chevron(None);
+        }
+        if state.ui.ui_components.omnibar_mode.uses_edit_control() {
+            return;
+        }
+        let still_same = state
+            .ui
+            .ui_components
+            .breadcrumb_bar
+            .as_ref()
+            .and_then(|bc| bc.segment_target(pending.segment_index))
+            .is_some_and(|now| now == pending.target);
+        if !still_same {
+            return;
+        }
+        // 失敗（アクセス拒否・キャンセル・通信断）は空一覧として扱う。メニューには「子フォルダーが
+        // ありません」が出るので、無反応にはならない。
+        let dirs = result.unwrap_or_default();
+        let children = flyout_children(&pending.target, &dirs, FLYOUT_ITEM_LIMIT);
+        Self::show_flyout_menu(state, window, children, pending.anchor);
+    }
+
+    /// フライアウトのメニューを開き、選ばれたフォルダーへ移動する（#825）。
+    ///
+    /// `TrackPopupMenu` は同期（閉じるまで戻らない）なので、ここでは `&mut WindowState` を
+    /// 握ったままメニューを回さない設計上の制約がある——アイコン付きの項目を組んで出し、
+    /// **閉じた後に**移動する。
+    fn show_flyout_menu(
+        state: &mut WindowState,
+        window: HWND,
+        children: FlyoutChildren,
+        anchor: (i32, i32),
+    ) {
+        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+        use crate::presentation::glyph_icon::glyph;
+
+        let Ok(builder) = MenuBuilder::new_popup() else {
+            return;
+        };
+        // アイコン（#678）はテーマ追従色・DPI スケール 16px。ハイコントラストでは付かない（#1110）。
+        let mut builder = builder.with_icon_style(MenuIconStyle::from_tokens(
+            state.ui.theme_state.theme.colors(),
+            state.ui.theme_state.theme.scale(16),
+        ));
+        if children.entries.is_empty() {
+            builder = builder.add_disabled_item(0, &crate::fl!("breadcrumb-flyout-empty"));
+        }
+        for (i, entry) in children.entries.iter().enumerate() {
+            // id 0 は「何も選ばれなかった」を表すので、項目は 1 始まりにする。
+            builder = builder.add_icon_item(i + 1, &entry.label, glyph::FOLDER);
+        }
+        if children.dropped > 0 {
+            // 上限で落とした分は黙って消さない（「全部出ている」と誤読させない）。
+            builder = builder.add_separator().add_disabled_item(
+                0,
+                &crate::fl!("breadcrumb-flyout-truncated", count = children.dropped),
+            );
+        }
+
+        let cmd = builder.show_popup(window, anchor.0, anchor.1);
+        let h_menu = builder.build();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
+        }
+        let Some(entry) = cmd
+            .ok()
+            .filter(|cmd| *cmd > 0)
+            .and_then(|cmd| children.entries.get(cmd - 1))
+        else {
+            return;
+        };
+        let idx = state.ui.pane_manager.active_pane_index;
+        NavigationController::navigate_to_path(state, window, idx, entry.target.clone(), None);
+    }
+
+    /// 待っているフライアウト要求を捨てる（#825）。列挙ジョブも止める。
+    fn cancel_breadcrumb_flyout(state: &mut WindowState) {
+        if let Some(pending) = state.ui.ui_components.breadcrumb_flyout.take()
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(pending.job_id);
+        }
+        if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
+            bc.set_pending_chevron(None);
+        }
+    }
+
+    /// 失敗を severity どおりの経路（トースト / モーダル）で知らせる。
+    fn notify_error(state: &mut WindowState, window: HWND, error: &crate::domain::error::AppError) {
+        let title = crate::fl!("error-title-default");
+        crate::presentation::error_notification::ErrorPresenter::notify(
+            state.services.dialog_service.as_ref(),
+            state.ui.toast_manager.as_mut(),
+            Some(window),
+            &title,
+            error,
+        );
+    }
+
     /// フィルタモードが有効か。
     pub fn is_active(state: &WindowState) -> bool {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Filter

@@ -93,7 +93,7 @@ on_tab_selected()（main_window/app_messages.rs）
 NavigationController::refresh_pane() で再列挙
 ```
 
-子ウィンドウ起点の通知（`CloseTab` / `TabSelected` / `ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`）は宛先の親が常に有効なので同期送信です。詳細は [async_message_flow.md](../../architecture/async_message_flow.md) を参照してください。
+子ウィンドウ起点の通知（`CloseTab` / `TabSelected` / `ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested` / `BreadcrumbFlyoutRequested`）は宛先の親が常に有効なので同期送信です。詳細は [async_message_flow.md](../../architecture/async_message_flow.md) を参照してください。
 
 ### ファイルダブルクリック
 

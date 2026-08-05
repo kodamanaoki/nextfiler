@@ -200,7 +200,7 @@ impl BreadcrumbBar {
     /// 押し出されるのが最悪の結果になるため。
     fn recompute_layout(&mut self) {
         self.state.layouts.clear();
-        self.state.overflowed = false;
+        self.state.overflow_rect = None;
 
         if self.state.segments.is_empty() || self.state.client_width <= 0 {
             return;
@@ -223,27 +223,33 @@ impl BreadcrumbBar {
         let n = seg_widths.len();
         let avail = self.state.client_width - side * 2;
 
-        // 末尾から順に、入るところまで先頭を伸ばす
+        // 末尾から順に、入るところまで先頭を伸ばす。シェブロンは**各セグメントの直後**に
+        // 1 つずつ置く（末尾も含む。カレント配下の子を出すため, #825）。
         let mut first_visible = 0usize;
-        let total: i32 = seg_widths.iter().sum::<i32>() + chevron_w * (n as i32 - 1);
+        let total: i32 = seg_widths.iter().sum::<i32>() + chevron_w * n as i32;
         if total > avail {
             let mark_w = overflow_mark_width(dpi);
             let mut used = 0i32;
             first_visible = n; // 1 つも入らない場合の初期値
             for i in (0..n).rev() {
-                // i を足したときの幅（i より後ろにはシェブロンが 1 つ挟まる）
-                let add = seg_widths[i] + if i + 1 < n { chevron_w } else { 0 };
+                let add = seg_widths[i] + chevron_w;
                 if used + add + mark_w > avail && i != n - 1 {
                     break;
                 }
                 used += add;
                 first_visible = i;
             }
-            self.state.overflowed = first_visible > 0;
         }
+        let overflowed = first_visible > 0;
 
         let mut cursor_x = side;
-        if self.state.overflowed {
+        if overflowed {
+            self.state.overflow_rect = Some(RECT {
+                left: side,
+                top: 0,
+                right: side + overflow_mark_width(dpi),
+                bottom: height,
+            });
             cursor_x += overflow_mark_width(dpi);
         }
 
@@ -269,9 +275,10 @@ impl BreadcrumbBar {
             };
             cursor_x = segment_rect.right;
 
-            // 末尾セグメントの後ろにはシェブロンを置かない（区切りとしての役割のため）。
-            // カレント配下の子を出す末尾シェブロンは #825 の範囲。
-            let chevron_rect = if i + 1 < n {
+            // シェブロンは全セグメントの直後に置く。末尾のものはカレント配下の子を出す
+            // （Explorer と同じ, #825）。右端で幅が残らず潰れたら `None` にして、描画も
+            // ヒットテストも支援技術への公開もしない（0 幅の当たり判定は押せない）。
+            let chevron_rect = {
                 let r = RECT {
                     left: cursor_x,
                     top: 0,
@@ -279,9 +286,7 @@ impl BreadcrumbBar {
                     bottom: height,
                 };
                 cursor_x = r.right;
-                Some(r)
-            } else {
-                None
+                (r.right > r.left).then_some(r)
             };
 
             self.state.layouts.push(SegmentLayout {
@@ -340,11 +345,30 @@ impl BreadcrumbBarOperation for BreadcrumbBar {
         self.state.segments = segments;
         self.state.hovered = None;
         self.state.pressed = None;
+        // 別の場所へ移った時点で、待っている子一覧はその場所のものではない。取得結果は
+        // 呼び出し元が陳腐化判定で捨てるので、ここでは「待っている」表示だけを畳む（#825）。
+        self.state.pending_chevron = None;
         self.update_layout();
     }
 
     fn segment_target(&self, index: usize) -> Option<crate::domain::virtual_path::VirtualPath> {
         self.state.segments.get(index).map(|s| s.target.clone())
+    }
+
+    fn hidden_ancestors(&self) -> Vec<BreadcrumbSegment> {
+        // 省略しているときの先頭の配置が「最初に見えているセグメント」。それより前が畳まれた分。
+        // `layouts` は幅不足だと先頭側が欠けるため、`segments` の添字とは一致しない（#676）。
+        let Some(first_visible) = self.state.layouts.first().map(|l| l.index) else {
+            return Vec::new();
+        };
+        self.state.segments[..first_visible].to_vec()
+    }
+
+    fn set_pending_chevron(&mut self, segment_index: Option<usize>) {
+        if self.state.pending_chevron != segment_index {
+            self.state.pending_chevron = segment_index;
+            self.invalidate_self();
+        }
     }
 
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32) {
@@ -493,7 +517,7 @@ mod tests {
         bar.state.segments = vec![seg("ドライブ"), seg("Users"), seg("test"), seg("Documents")];
         bar.recompute_layout();
 
-        assert!(bar.state.overflowed, "省略記号が立っていない");
+        assert!(bar.state.overflow_rect.is_some(), "省略記号が立っていない");
         let last = bar.state.layouts.last().expect("末尾は必ず残る");
         assert_eq!(
             last.index,
@@ -502,10 +526,17 @@ mod tests {
         );
     }
 
+    /// 矩形の中心。
+    fn mid(r: RECT) -> POINT {
+        POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        }
+    }
+
     #[test]
     fn hit_test_distinguishes_chevron_from_blank() {
-        // シェブロン上のクリックを空白と同一視すると、編集モードへ入ってしまう（#825 の
-        // フライアウトが載るまでは no-op であるべき）
+        // シェブロン上のクリックを空白と同一視すると、フライアウトではなく編集モードへ入る
         let mut bar = make_bar(1000);
         bar.state.segments = vec![seg("ドライブ"), seg("C:\\")];
         bar.recompute_layout();
@@ -513,22 +544,22 @@ mod tests {
         let chevron = bar.state.layouts[0]
             .chevron_rect
             .expect("セグメント間にシェブロンがある");
-        let mid = |r: RECT| POINT {
-            x: (r.left + r.right) / 2,
-            y: (r.top + r.bottom) / 2,
-        };
 
         assert_eq!(
             event_handler::hit_zone_for_test(&bar.state, mid(chevron)),
-            state::HitZone::Chevron
+            state::HitZone::Chevron(0)
         );
         assert_eq!(
             event_handler::hit_zone_for_test(&bar.state, mid(bar.state.layouts[0].segment_rect)),
             state::HitZone::Segment(0)
         );
-        // 末尾セグメントより右は真の空白
+        // 末尾シェブロンより右は真の空白（末尾セグメントの直後はシェブロン, #825）
         let blank = POINT {
-            x: bar.state.layouts[1].segment_rect.right + 50,
+            x: bar.state.layouts[1]
+                .chevron_rect
+                .expect("末尾にもシェブロンがある")
+                .right
+                + 50,
             y: 5,
         };
         assert_eq!(
@@ -538,15 +569,83 @@ mod tests {
     }
 
     #[test]
-    fn everything_fits_without_overflow_mark_when_wide_enough() {
+    fn every_chevron_reports_the_segment_it_expands() {
+        // シェブロンの当たり判定は「どのセグメントの子を出すか」を持つ。1 つずれると
+        // 兄弟のつもりで叔父を出す（Explorer と食い違う）
+        let mut bar = make_bar(1000);
+        bar.state.segments = vec![seg("ドライブ"), seg("C:\\"), seg("Users")];
+        bar.recompute_layout();
+
+        for index in 0..bar.state.segments.len() {
+            let chevron = bar.state.layouts[index]
+                .chevron_rect
+                .expect("全セグメントにシェブロンがある");
+            assert_eq!(
+                event_handler::hit_zone_for_test(&bar.state, mid(chevron)),
+                state::HitZone::Chevron(index),
+                "セグメント {index} のシェブロン"
+            );
+        }
+    }
+
+    #[test]
+    fn the_current_segment_also_gets_a_chevron() {
         let mut bar = make_bar(1000);
         bar.state.segments = vec![seg("ドライブ"), seg("C:\\")];
         bar.recompute_layout();
 
-        assert!(!bar.state.overflowed);
+        assert!(bar.state.overflow_rect.is_none());
         assert_eq!(bar.state.layouts.len(), 2);
-        // 末尾の後ろにシェブロンは置かない（区切りとしての役割のため, #825 で使う）
+        // 末尾（カレント）の後ろにもシェブロンを置く。ここが無いと現在フォルダーの子を
+        // 出す入口が消える（Explorer には有る, #825）
         assert!(bar.state.layouts[0].chevron_rect.is_some());
-        assert!(bar.state.layouts[1].chevron_rect.is_none());
+        assert!(
+            bar.state.layouts[1].chevron_rect.is_some(),
+            "カレントのシェブロンが無い"
+        );
+    }
+
+    #[test]
+    fn the_overflow_mark_is_its_own_hit_zone() {
+        // 「…」は畳まれた祖先のフライアウトを出す入口（#825）。セグメントや空白と混ざると、
+        // 狭いウィンドウで祖先へ戻る手段が無くなる
+        let mut bar = make_bar(160);
+        bar.state.segments = vec![seg("ドライブ"), seg("Users"), seg("test"), seg("Documents")];
+        bar.recompute_layout();
+
+        let mark = bar.state.overflow_rect.expect("省略記号が出ている");
+        assert_eq!(
+            event_handler::hit_zone_for_test(&bar.state, mid(mark)),
+            state::HitZone::Overflow
+        );
+    }
+
+    #[test]
+    fn hidden_ancestors_are_exactly_the_collapsed_head() {
+        // 「…」のフライアウトに並べるのは、畳まれた先頭側のセグメントだけ
+        let mut bar = make_bar(160);
+        bar.state.segments = vec![seg("ドライブ"), seg("Users"), seg("test"), seg("Documents")];
+        bar.recompute_layout();
+
+        let first_visible = bar.state.layouts[0].index;
+        assert!(first_visible > 0, "この幅では先頭側が畳まれる前提");
+        let hidden: Vec<String> = BreadcrumbBarOperation::hidden_ancestors(&bar)
+            .into_iter()
+            .map(|s| s.label)
+            .collect();
+        let expected: Vec<String> = bar.state.segments[..first_visible]
+            .iter()
+            .map(|s| s.label.clone())
+            .collect();
+        assert_eq!(hidden, expected);
+    }
+
+    #[test]
+    fn nothing_is_hidden_when_everything_fits() {
+        let mut bar = make_bar(1000);
+        bar.state.segments = vec![seg("ドライブ"), seg("C:\\")];
+        bar.recompute_layout();
+
+        assert!(BreadcrumbBarOperation::hidden_ancestors(&bar).is_empty());
     }
 }

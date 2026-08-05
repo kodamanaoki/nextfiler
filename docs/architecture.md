@@ -631,7 +631,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | --------------------- | ---------------------------- |
 | `command_handler.rs`    | コマンドハンドラ本体         |
 | `command_registry.rs`   | コマンドの単一レジストリ（#876）。メニューバーとコマンドバーが同じ定義を参照する |
-| `breadcrumb.rs`         | `VirtualPath` をクリック可能な階層セグメントの列へ落とす（#676） |
+| `breadcrumb.rs`         | `VirtualPath` をクリック可能な階層セグメントの列へ落とす（#676）。シェブロンのフライアウト項目（子フォルダー）の生成も持つ（#825） |
 | `key_event_filter.rs`   | キーイベントのフィルタリング |
 | `keyboard_handler.rs`   | キーボードハンドラ統合       |
 | `theme.rs`              | テーマ管理（配色）。`theme/color_tokens.rs` に Fluent カラートークン、`theme/typography.rs` に Windows 11 タイプランプを分割。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |

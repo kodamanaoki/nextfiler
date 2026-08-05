@@ -1,6 +1,6 @@
 use super::WindowState;
 use super::tree_view_state::NodeHandle;
-use crate::application::job_manager::TreeExpansionProducer;
+use crate::application::job_manager::{ExpansionTarget, TreeExpansionProducer};
 use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
 use crate::domain::file_system::{FileItem, FileType};
@@ -347,7 +347,12 @@ impl TreeController {
             &VirtualPath::from_string(&path.to_string_lossy()),
         );
         Self::submit_tree_expansion(state, node, |jm, node| {
-            jm.request_tree_expansion(fs, path, node as isize, show_hidden)
+            jm.request_tree_expansion(
+                fs,
+                path,
+                ExpansionTarget::TreeNode(node as isize),
+                show_hidden,
+            )
         });
     }
 
@@ -391,7 +396,7 @@ impl TreeController {
     /// ログイン成功後の再展開で実際の子を読み込む。ダイアログ本文は統合スキームレジストリの
     /// `service_display_label`（表示単一ソース）、認証の log_name は `ServiceType::brand_name`
     /// （`'static` 要求）を用いる。
-    fn confirm_and_run_login(state: &WindowState, hwnd: HWND, service: ServiceType) {
+    pub(crate) fn confirm_and_run_login(state: &WindowState, hwnd: HWND, service: ServiceType) {
         let label =
             crate::application::navigator::service_display_label(service).unwrap_or_default();
         if crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
@@ -568,17 +573,19 @@ impl TreeController {
     }
 
     /// `TreeExpansionJob` から届いた子要素リストをツリーに挿入する。
-    /// `AppMessage::TreeExpandComplete` ハンドラから呼ばれる。
+    /// `AppMessage::TreeExpandComplete` ハンドラ（`ExpansionTarget::TreeNode` 宛）から呼ばれる。
     ///
     /// 挿入後、sync_tree_with_current_path が中断中であればリトライして
     /// 深い階層のノードまで展開・選択を完了させる。
     pub fn handle_tree_expansion_complete(
         state: &mut WindowState,
         hwnd: HWND,
-        completion: crate::application::job_manager::TreeExpansionCompletion,
+        node: isize,
+        job_id: crate::application::job_manager::JobId,
+        result: Result<Vec<FileItem>, crate::domain::error::AppError>,
     ) {
-        // job_manager の h_item はオペークな isize 値。安定なノードハンドル（usize）へ戻す。
-        let h_item: NodeHandle = completion.h_item as NodeHandle;
+        // ジョブが運ぶノードはオペークな isize 値。安定なノードハンドル（usize）へ戻す。
+        let h_item: NodeHandle = node as NodeHandle;
 
         // 現在 in-flight として登録されている JobId と一致する場合のみ反映する。
         // 不一致 (= キャンセル済み / 上書き済み / 既に消費済み) の場合は payload を破棄して終了。
@@ -586,7 +593,7 @@ impl TreeController {
         // completion を送る。古い completion をそのまま反映すると、空 Vec で `delete_children`
         // が走り、再展開済みノードやリフレッシュ済みクラウドルートの子要素を消してしまう。
         let is_current =
-            state.ui.tree_view_state.in_flight_expansions.get(&h_item) == Some(&completion.job_id);
+            state.ui.tree_view_state.in_flight_expansions.get(&h_item) == Some(&job_id);
         if !is_current {
             return;
         }
@@ -598,7 +605,7 @@ impl TreeController {
 
         // 結果が Err（キャンセル/IO 失敗）の場合は空 Vec として扱い、ダミー削除のみ実行する
         // （旧 std::thread::spawn 実装の `Err(_) => Vec::new()` と同じ挙動）。
-        let dirs = completion.result.unwrap_or_default();
+        let dirs = result.unwrap_or_default();
 
         // アイテムが削除されていたら無視
         if !state.ui.tree_view_state.item_map.contains_key(&h_item) {
@@ -2020,7 +2027,7 @@ impl TreeController {
         });
 
         Self::submit_tree_expansion(state, h_item, |jm, node| {
-            jm.request_tree_expansion_custom(node as isize, producer)
+            jm.request_tree_expansion_custom(ExpansionTarget::TreeNode(node as isize), producer)
         });
     }
 

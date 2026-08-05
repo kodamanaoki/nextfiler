@@ -107,6 +107,10 @@ omnibar-filter-placeholder = フィルタ
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt)
+# パンくずのシェブロンから開くフライアウト（#825）。無効項目として並べる 2 つで、
+# 「開いたのに何も無い」「上限で切った」を黙らせないためにある。
+breadcrumb-flyout-empty = サブフォルダーはありません
+breadcrumb-flyout-truncated = 他 {$count} 件は表示していません
 search-result-name = 検索: {$term}
 error-transfer-into-search = 検索結果へはコピー/移動できません
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
@@ -976,6 +980,10 @@ acc-action-open = 開く
 acc-action-press = 押す
 acc-action-switch = 切り替える
 acc-action-navigate = 移動する
+acc-action-expand = 展開する
+# パンくずのシェブロン（#825）。押すとその階層の子フォルダーがフライアウトで開く。名前だけで
+# 「どの階層の下を見るのか」が分かるよう、セグメント名を含める。
+acc-name-breadcrumb-chevron = {$name} のサブフォルダー
 # 行の補足情報（種類・サイズ・更新日時）を 1 つの読み上げ文へ連結する区切り。句読点は言語ごとに
 # 違うため、コードではなくカタログに置く。
 acc-detail-separator = {"、"}

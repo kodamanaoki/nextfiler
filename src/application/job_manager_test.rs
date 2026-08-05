@@ -30,5 +30,7 @@ mod refactor_unit_tests;
 mod sharepoint_copy_tests;
 #[path = "job_manager_test/shortcut_resolve_tests.rs"]
 mod shortcut_resolve_tests;
+#[path = "job_manager_test/tree_expansion_tests.rs"]
+mod tree_expansion_tests;
 #[path = "job_manager_test/virtual_path_cross_fs_tests.rs"]
 mod virtual_path_cross_fs_tests;

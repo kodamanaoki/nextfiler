@@ -1,3 +1,4 @@
+use crate::application::job_manager::ExpansionTarget;
 use crate::domain::auth::{AuthConfig, ServiceType};
 use crate::domain::config::AppConfig;
 use crate::domain::error::AppError;
@@ -306,13 +307,30 @@ pub unsafe fn handle(
                     FolderSizeController::handle_update(unsafe { &mut *state_ptr }, payload);
                 }
             }
+            // 子フォルダー 1 階層の列挙結果。宛先はジョブが運ぶ `target` が決める（#825 で
+            // パンくずのフライアウトがツリー展開と同じジョブ・レーン・通知経路に相乗りした）。
             AppMessage::TreeExpandComplete(completion) => {
                 if !state_ptr.is_null() {
-                    TreeController::handle_tree_expansion_complete(
-                        unsafe { &mut *state_ptr },
-                        hwnd,
-                        completion,
-                    );
+                    let state = unsafe { &mut *state_ptr };
+                    match completion.target {
+                        ExpansionTarget::TreeNode(node) => {
+                            TreeController::handle_tree_expansion_complete(
+                                state,
+                                hwnd,
+                                node,
+                                completion.job_id,
+                                completion.result,
+                            );
+                        }
+                        ExpansionTarget::BreadcrumbFlyout => {
+                            OmnibarController::on_breadcrumb_children_ready(
+                                state,
+                                hwnd,
+                                completion.job_id,
+                                completion.result,
+                            );
+                        }
+                    }
                 }
             }
             AppMessage::VirtualMoveDelete(payload) => {
@@ -482,6 +500,23 @@ pub unsafe fn handle(
                 if !state_ptr.is_null() {
                     unsafe {
                         OmnibarController::activate_edit(&mut *state_ptr, hwnd);
+                    }
+                }
+            }
+            AppMessage::BreadcrumbFlyoutRequested {
+                segment_index,
+                x,
+                y,
+            } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        OmnibarController::on_breadcrumb_flyout_requested(
+                            &mut *state_ptr,
+                            hwnd,
+                            segment_index,
+                            x,
+                            y,
+                        );
                     }
                 }
             }
