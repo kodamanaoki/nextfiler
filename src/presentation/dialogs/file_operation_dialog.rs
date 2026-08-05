@@ -358,8 +358,13 @@ impl DialogState {
             .build()?;
 
         unsafe {
-            for (h, f) in [(label, LPARAM(1)), (combo, LPARAM(1))] {
-                let _ = SendMessageW(h, WM_SETFONT, Some(WPARAM(h_font.0 as usize)), Some(f));
+            for h in [label, combo] {
+                let _ = SendMessageW(
+                    h,
+                    WM_SETFONT,
+                    Some(WPARAM(h_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
             }
 
             // 並び順は `ArchiveFormat::ALL` そのまま。インデックスで引き戻すので順序が命。
@@ -404,12 +409,16 @@ impl DialogState {
 
         // Edit Box（幅は DIALOG_WIDTH - DIALOG_MARGIN_X * 2 を個別スケールで計算）
         let edit_w = s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) * 2;
+        // `WS_TABSTOP` が無いと `IsDialogMessageW` の Tab 巡回から外れ、いったん他の
+        // コントロールへ移ったあとキーボードでここへ戻れない（形式コンボ #866 を足して
+        // 初めて「戻る」操作が要るようになった）。
         let edit_h = ControlBuilder::new(window, dpi)
             .class(windows::core::w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
             .style(
                 WS_CHILD
                     | WS_VISIBLE
+                    | WS_TABSTOP
                     | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32),
             )
             .rect_raw(s(DIALOG_MARGIN_X), s(EDIT_Y), edit_w, s(EDIT_H))

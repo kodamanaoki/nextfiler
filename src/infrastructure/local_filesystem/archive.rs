@@ -26,18 +26,23 @@ struct WriteContext<'a> {
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
-/// `srcs` を走査して、アーカイブへ書き出す順にエントリを並べる。
+/// `srcs` を走査し、アーカイブへ書き出す順に 1 件ずつ `visit` へ渡す。
 ///
 /// 形式ごとに走査を書き起こすと「ディレクトリは `src.parent()` 起点で名前を作る」規則が
-/// 分岐の数だけ複製され、片方だけ直す事故になる。ZIP 専用だったころも「数える走査」と
-/// 「書く走査」で 2 周していたので、前者をこの関数へ置き換えても走査回数は増えていない。
-/// 走査中のキャンセル判定は数える側には無かったぶんだけ効きが良くなる。
-fn plan_entries(
+/// 分岐の数だけ複製され、片方だけ直す事故になるので、走査はここに 1 つだけ置く。
+/// キャンセル判定も同じ理由でここへ集約する（各 writer 側では見ない）。
+///
+/// **一覧を作らず逐次渡す**のは、`srcs` に巨大なツリーを指定されたときにエントリ数ぶんの
+/// `PathBuf` + `String` を抱え込まないため。ZIP 専用だったころも「数える走査」と「書く走査」の
+/// 2 周で、どちらも保持はしていなかった。
+fn for_each_entry<F>(
     srcs: &[PathBuf],
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Vec<PlannedEntry>, AppError> {
-    let mut plan = Vec::new();
-
+    mut visit: F,
+) -> Result<(), AppError>
+where
+    F: FnMut(PlannedEntry) -> Result<(), AppError>,
+{
     for src in srcs {
         check_cancellation(cancellation_token)?;
 
@@ -60,29 +65,44 @@ fn plan_entries(
                     .replace('\\', "/");
 
                 if path.is_file() {
-                    plan.push(PlannedEntry {
+                    visit(PlannedEntry {
                         path: path.to_path_buf(),
                         name,
                         is_dir: false,
-                    });
+                    })?;
                 } else if !name.is_empty() {
-                    plan.push(PlannedEntry {
+                    visit(PlannedEntry {
                         path: path.to_path_buf(),
                         name,
                         is_dir: true,
-                    });
+                    })?;
                 }
             }
         } else if let Some(name) = src.file_name() {
-            plan.push(PlannedEntry {
+            visit(PlannedEntry {
                 path: src.clone(),
                 name: name.to_string_lossy().into_owned(),
                 is_dir: false,
-            });
+            })?;
         }
     }
 
-    Ok(plan)
+    Ok(())
+}
+
+/// 進捗表示の分母（ファイル数）を先に数える。ディレクトリエントリは含めない。
+fn count_files(
+    srcs: &[PathBuf],
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<usize, AppError> {
+    let mut total = 0;
+    for_each_entry(srcs, cancellation_token, |entry| {
+        if !entry.is_dir {
+            total += 1;
+        }
+        Ok(())
+    })?;
+    Ok(total)
 }
 
 /// 1 ファイルぶんの書き出しを進捗通知で挟む。
@@ -122,7 +142,7 @@ where
     Ok(())
 }
 
-fn write_zip(dest: &Path, plan: &[PlannedEntry], ctx: &WriteContext<'_>) -> Result<(), AppError> {
+fn write_zip(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<(), AppError> {
     let file = File::create(dest).map_err(AppError::Io)?;
     let mut zip = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default()
@@ -130,58 +150,54 @@ fn write_zip(dest: &Path, plan: &[PlannedEntry], ctx: &WriteContext<'_>) -> Resu
         .unix_permissions(0o755);
 
     let mut processed = 0;
-    for entry in plan {
-        check_cancellation(ctx.cancellation_token)?;
-
+    for_each_entry(srcs, ctx.cancellation_token, |entry| {
         if entry.is_dir {
-            zip.add_directory(entry.name.as_str(), options)
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-        } else {
-            with_file_progress(entry, ctx, &mut processed, || {
-                zip.start_file(entry.name.as_str(), options)
-                    .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-                let mut f = File::open(&entry.path).map_err(AppError::Io)?;
-                let mut buffer = Vec::new();
-                f.read_to_end(&mut buffer).map_err(AppError::Io)?;
-                zip.write_all(&buffer).map_err(AppError::Io)?;
-                Ok(())
-            })?;
+            return zip
+                .add_directory(entry.name.as_str(), options)
+                .map_err(|e| AppError::ArchiveError(e.to_string()));
         }
-    }
+        with_file_progress(&entry, ctx, &mut processed, || {
+            zip.start_file(entry.name.as_str(), options)
+                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let mut f = File::open(&entry.path).map_err(AppError::Io)?;
+            let mut buffer = Vec::new();
+            f.read_to_end(&mut buffer).map_err(AppError::Io)?;
+            zip.write_all(&buffer).map_err(AppError::Io)?;
+            Ok(())
+        })
+    })?;
 
     zip.finish()
         .map_err(|e| AppError::ArchiveError(e.to_string()))?;
     Ok(())
 }
 
-fn write_7z(dest: &Path, plan: &[PlannedEntry], ctx: &WriteContext<'_>) -> Result<(), AppError> {
+fn write_7z(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<(), AppError> {
     let mut writer = sevenz_rust2::ArchiveWriter::create(dest)
         .map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
     let mut processed = 0;
-    for entry in plan {
-        check_cancellation(ctx.cancellation_token)?;
-
+    for_each_entry(srcs, ctx.cancellation_token, |entry| {
         if entry.is_dir {
-            writer
+            return writer
                 .push_archive_entry::<File>(
                     sevenz_rust2::ArchiveEntry::new_directory(&entry.name),
                     None,
                 )
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-        } else {
-            with_file_progress(entry, ctx, &mut processed, || {
-                let f = File::open(&entry.path).map_err(AppError::Io)?;
-                writer
-                    .push_archive_entry(
-                        sevenz_rust2::ArchiveEntry::from_path(&entry.path, entry.name.clone()),
-                        Some(f),
-                    )
-                    .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-                Ok(())
-            })?;
+                .map(|_| ())
+                .map_err(|e| AppError::ArchiveError(e.to_string()));
         }
-    }
+        with_file_progress(&entry, ctx, &mut processed, || {
+            let f = File::open(&entry.path).map_err(AppError::Io)?;
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&entry.path, entry.name.clone()),
+                    Some(f),
+                )
+                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            Ok(())
+        })
+    })?;
 
     writer.finish().map_err(AppError::Io)?;
     Ok(())
@@ -191,29 +207,22 @@ fn write_7z(dest: &Path, plan: &[PlannedEntry], ctx: &WriteContext<'_>) -> Resul
 ///
 /// 圧縮を掛ける形式は呼び出し側がエンコーダーで `w` を包んで渡し、戻った値を `finish()` する。
 /// tar 部分の組み立ては全 tar 系で完全に同一なので、ここだけを共有する。
-fn write_tar_into<W: Write>(
-    w: W,
-    plan: &[PlannedEntry],
-    ctx: &WriteContext<'_>,
-) -> Result<W, AppError> {
+fn write_tar_into<W: Write>(w: W, srcs: &[PathBuf], ctx: &WriteContext<'_>) -> Result<W, AppError> {
     let mut builder = tar::Builder::new(w);
 
     let mut processed = 0;
-    for entry in plan {
-        check_cancellation(ctx.cancellation_token)?;
-
+    for_each_entry(srcs, ctx.cancellation_token, |entry| {
         if entry.is_dir {
-            builder
+            return builder
                 .append_dir(&entry.name, &entry.path)
-                .map_err(AppError::Io)?;
-        } else {
-            with_file_progress(entry, ctx, &mut processed, || {
-                builder
-                    .append_path_with_name(&entry.path, &entry.name)
-                    .map_err(AppError::Io)
-            })?;
+                .map_err(AppError::Io);
         }
-    }
+        with_file_progress(&entry, ctx, &mut processed, || {
+            builder
+                .append_path_with_name(&entry.path, &entry.name)
+                .map_err(AppError::Io)
+        })
+    })?;
 
     builder.into_inner().map_err(AppError::Io)
 }
@@ -226,26 +235,26 @@ pub fn compress_items(
     progress_callback: ProgressCallback<'_>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
-    let plan = plan_entries(srcs, cancellation_token)?;
+    // 分母を先に数えてから書き出す（ZIP 専用だったころと同じ 2 周）。
     let ctx = WriteContext {
-        total_files: plan.iter().filter(|e| !e.is_dir).count(),
+        total_files: count_files(srcs, cancellation_token)?,
         progress_callback,
         cancellation_token,
     };
 
     // 圧縮レベルは各クレートの既定に任せる（設定項目にはしていない）。
     match format {
-        ArchiveFormat::Zip => write_zip(dest, &plan, &ctx),
-        ArchiveFormat::SevenZ => write_7z(dest, &plan, &ctx),
+        ArchiveFormat::Zip => write_zip(srcs, dest, &ctx),
+        ArchiveFormat::SevenZ => write_7z(srcs, dest, &ctx),
         ArchiveFormat::Tar => {
             let file = File::create(dest).map_err(AppError::Io)?;
-            write_tar_into(file, &plan, &ctx)?;
+            write_tar_into(file, srcs, &ctx)?;
             Ok(())
         }
         ArchiveFormat::TarGz => {
             let file = File::create(dest).map_err(AppError::Io)?;
             let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            write_tar_into(encoder, &plan, &ctx)?
+            write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
             Ok(())
@@ -253,7 +262,7 @@ pub fn compress_items(
         ArchiveFormat::TarBz2 => {
             let file = File::create(dest).map_err(AppError::Io)?;
             let encoder = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
-            write_tar_into(encoder, &plan, &ctx)?
+            write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
             Ok(())
@@ -261,7 +270,7 @@ pub fn compress_items(
         ArchiveFormat::TarXz => {
             let file = File::create(dest).map_err(AppError::Io)?;
             let encoder = xz2::write::XzEncoder::new(file, 6);
-            write_tar_into(encoder, &plan, &ctx)?
+            write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
             Ok(())
@@ -269,7 +278,7 @@ pub fn compress_items(
         ArchiveFormat::TarZst => {
             let file = File::create(dest).map_err(AppError::Io)?;
             let encoder = zstd::stream::write::Encoder::new(file, 0).map_err(AppError::Io)?;
-            write_tar_into(encoder, &plan, &ctx)?
+            write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
             Ok(())
