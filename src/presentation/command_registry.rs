@@ -89,6 +89,11 @@ pub struct CommandContext {
     //
     // ここから下は「実行可否」ではなく「いま ON か」を表す。メニューのチェックマークへ
     // 反映するために持つ（[`Command::checked`]）。既定（`Default`）は全て OFF。
+    //
+    // 埋めるのは `StatusUiController::menu_command_context`（`WM_INITMENUPOPUP` 用）だけで、
+    // 選択が動くたびに走る `command_context` は `false` のまま残す。隠しファイルの解決が
+    // config 読み取りを伴うため、ホットパスへ入れると矢印キー 1 打ごとに UI スレッドで
+    // ファイル I/O が走る。実行可否の判定はこれらのフィールドを見ないので影響しない。
     /// ツリーペインを表示している（`IDM_VIEW_TREE`）。ウィンドウ全体の状態。
     pub tree_visible: bool,
     /// アクティブコンテンツペインの表示モードがグリッド（`IDM_VIEW_GRID`、#535）。
