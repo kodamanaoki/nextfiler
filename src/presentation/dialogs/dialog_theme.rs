@@ -12,17 +12,23 @@
 //!
 //! の 3 点で実現する。本モジュールはその配色（[`DialogPalette`]）とブラシを一元管理する。
 //!
-//! # ライトモードは現状維持
+//! # ライトモードはほぼ現状維持
 //!
 //! 受け入れ条件はダークテーマのみを要求しており、19 種のダイアログのレイアウトは白地
 //! （`COLOR_WINDOW`）前提で組まれている。ライトのパレットは現行の描画が使っている
-//! システム色そのものを入れ、共通 wnd_proc もライト時は従来経路へ落とす。
+//! システム色そのものを入れ、共通 wnd_proc もライト時は基本的に従来経路へ落とす。
+//!
+//! 唯一の例外が `WM_CTLCOLORSTATIC` で、ここだけはライトでも答える（#1263）。既定処理が
+//! 返すのはクラスの背景ブラシ＝`COLOR_BTNFACE` なので、落とすとラベルがダイアログの地から
+//! 浮いて灰色の帯になる。同じ理由で [`apply_to_dialog`] の子孫走査もライトで行う——コンテナ
+//! （子を抱える `STATIC`）の子はダイアログ本体へ届かず、コンテナ自身に答えさせる必要がある。
 //!
 //! # ハイコントラスト（#905）
 //!
 //! **3 本目の分岐は要らない。** ライトのパレットは `GetSysColor` の写しそのもので、
 //! ハイコントラストではその戻り値がハイコントラストの配色になるため、ライト経路がそのまま
-//! 正解の配色を返す。`is_dark == false` なら [`on_ctl_color`] も `None` を返して OS の既定描画へ
+//! 正解の配色を返す。`is_dark == false` なら [`on_ctl_color`] は `WM_CTLCOLORSTATIC` の地を
+//! `COLOR_WINDOW` に揃えるだけで文字色には触れず、それ以外は `None` を返して OS の既定描画へ
 //! 落ちるので、システムコントロールも OS のハイコントラストテーマで描かれる。
 //!
 //! 必要なのは 2 点だけ:
@@ -55,7 +61,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
     COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DeleteObject, GetSysColor,
-    HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    GetSysColorBrush, HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -389,43 +395,100 @@ pub fn release(window: HWND) {
 // WM_CTLCOLOR*
 // ============================================================
 
-/// `WM_CTLCOLOR*` へ暗色の配色を与える。
+/// `WM_CTLCOLOR*` に対して何の面で塗るか。描画から切り離した判定の結果（[`ctl_color_fill`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtlColorFill {
+    /// 入力欄の面（[`DialogPalette::field_bg`]）で塗る。
+    Field,
+    /// ダイアログの地（[`static_bg_brush`]）で塗る。
+    Window,
+    /// 答えず、呼び出し元の既定処理へ落とす。
+    Default,
+}
+
+/// `WM_CTLCOLOR*` の応答を決める。
+///
+/// `is_edit` はメッセージ元のコントロールが `EDIT` クラスかどうか（読み取り専用／無効な EDIT は
+/// `WM_CTLCOLORSTATIC` で来るため、`WM_CTLCOLORSTATIC` のときだけ意味を持つ）。
+///
+/// # ライトでも `WM_CTLCOLORSTATIC` に答える（#1263）
+///
+/// ライトの配色は `GetSysColor` の写しなので、入力欄・ボタンは OS の既定描画がそのまま正解で
+/// `Default` へ落とせる。**`STATIC` だけは落とせない**——既定処理が返すのはクラスの背景ブラシ
+/// ＝ `COLOR_BTNFACE` で、ダイアログの地（`COLOR_WINDOW`）から浮いて灰色の帯になる。
+/// ダイアログ本体はもともとこの分岐を自前で持っていたが、コンテナ（設定ダイアログのパネル）の
+/// 子はダイアログ本体へ届かないため、ラベルだけが帯のまま残っていた。分岐をここへ寄せて
+/// 本体とコンテナが同じ答えを返すようにする。
+///
+/// なお `STATIC` はクラスを問わず地の色で答える（ライトは `field_bg == window_bg` なので
+/// 読み取り専用 EDIT を分ける必要が無い）。ここで EDIT を `Default` へ落とすと、ライトの
+/// 無効な入力欄が `COLOR_BTNFACE` へ退行する。
+fn ctl_color_fill(is_dark: bool, message: u32, is_edit: bool) -> CtlColorFill {
+    match message {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX if is_dark => CtlColorFill::Field,
+        // 読み取り専用／無効な EDIT は WM_CTLCOLORSTATIC で来る。ダークではダイアログの地に
+        // 溶けると入力欄に見えなくなるため、EDIT だけはフィールド色へ振り分ける。
+        WM_CTLCOLORSTATIC if is_dark && is_edit => CtlColorFill::Field,
+        WM_CTLCOLORSTATIC => CtlColorFill::Window,
+        WM_CTLCOLORBTN if is_dark => CtlColorFill::Window,
+        _ => CtlColorFill::Default,
+    }
+}
+
+/// `WM_CTLCOLOR*` へテーマの配色を与える。
 ///
 /// `host` はメッセージを受け取った側（ダイアログ本体、またはコンテナ）で、そこに凍結された
-/// モードで塗る。ライトテーマ、または対象外のメッセージでは `None` を返し、呼び出し元の
-/// 従来経路へ落とす。共通 wnd_proc とコンテナ用サブクラス（[`install_container_subclass`]）の
-/// 双方から使う。
+/// モードで塗る。対象外のメッセージ・配色を持ち込まない組み合わせでは `None` を返し、
+/// 呼び出し元の従来経路へ落とす（判定は [`ctl_color_fill`]）。共通 wnd_proc とコンテナ用
+/// サブクラス（[`install_container_subclass`]）の双方から使う。
 pub fn on_ctl_color(host: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let p = palette_for(host);
-    if !p.is_dark {
-        return None;
-    }
     let hdc = HDC(wparam.0 as *mut _);
     let ctl = HWND(lparam.0 as *mut _);
+    // クラス名の取得はダークの `WM_CTLCOLORSTATIC` でしか要らないので、そこでだけ払う。
+    let is_edit = p.is_dark
+        && message == WM_CTLCOLORSTATIC
+        && class_name_of(ctl).eq_ignore_ascii_case("EDIT");
 
-    match message {
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => Some(fill_field(hdc, &p, true)),
-        // 読み取り専用／無効な EDIT は WM_CTLCOLORSTATIC で来る。ダイアログの地に溶けると
-        // 入力欄に見えなくなるため、EDIT だけはフィールド色へ振り分ける。
-        WM_CTLCOLORSTATIC if class_name_of(ctl).eq_ignore_ascii_case("EDIT") => {
-            Some(fill_field(hdc, &p, is_enabled(ctl)))
-        }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+    match ctl_color_fill(p.is_dark, message, is_edit) {
+        CtlColorFill::Field => Some(fill_field(hdc, &p, is_enabled(ctl))),
+        CtlColorFill::Window => {
             unsafe {
                 let _ = SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(
-                    hdc,
-                    if is_enabled(ctl) {
-                        p.text
-                    } else {
-                        p.text_disabled
-                    },
-                );
-                SetBkColor(hdc, p.window_bg);
             }
-            Some(LRESULT(window_brush(p.is_dark).0 as isize))
+            if p.is_dark {
+                // 文字色を持ち込むのはダークだけ。ライトとハイコントラストでは OS の既定
+                // （有効なら `COLOR_WINDOWTEXT`、無効なら `COLOR_GRAYTEXT`）がそのまま正解で、
+                // 焼き付け済みのパレットから塗ると設定変更後にずれる余地を作るだけになる。
+                unsafe {
+                    SetTextColor(
+                        hdc,
+                        if is_enabled(ctl) {
+                            p.text
+                        } else {
+                            p.text_disabled
+                        },
+                    );
+                    SetBkColor(hdc, p.window_bg);
+                }
+            }
+            Some(LRESULT(static_bg_brush(&p).0 as isize))
         }
-        _ => None,
+        CtlColorFill::Default => None,
+    }
+}
+
+/// ダイアログの地を塗るブラシ（`WM_CTLCOLORSTATIC` / `WM_CTLCOLORBTN` の戻り値）。
+///
+/// ライトは `GetSysColorBrush` のシステムブラシを返す。[`window_brush`] のキャッシュは
+/// [`publish`] で作り直されると古いハンドルが `DeleteObject` されるため、開いたままのライト
+/// ダイアログが握り続けても安全なシステムブラシを使う（ダークは元から同じ寿命の問題を
+/// 抱えるが、色はキャッシュにしか無い）。
+pub fn static_bg_brush(p: &DialogPalette) -> HBRUSH {
+    if p.is_dark {
+        window_brush(true)
+    } else {
+        unsafe { GetSysColorBrush(COLOR_WINDOW) }
     }
 }
 
@@ -456,17 +519,24 @@ fn is_enabled(hwnd: HWND) -> bool {
 ///
 /// `WM_CREATE`（＝各ダイアログの `on_create` でコントロールを作り切ったあと）から 1 回呼ぶ。
 /// ここが実効モードを解決する唯一の点で、解決した値はこのダイアログが閉じるまで凍結される
-/// （[`freeze_is_dark`]）。ライトテーマではモードを焼き付けるだけで何もしない（ウィンドウは
-/// 毎回作り直されるため、暗色を戻す必要がない）。
+/// （[`freeze_is_dark`]）。
+///
+/// # ライトでも子孫を辿る（#1263）
+///
+/// 暗色を持ち込む処理（`SetWindowTheme` の配布・入力欄の枠描画）はダークだけの話だが、
+/// **コンテナ用サブクラスの設置は明暗どちらでも要る**。子を抱える `STATIC`（設定ダイアログの
+/// パネル）の子が出す `WM_CTLCOLORSTATIC` はダイアログ本体ではなくコンテナへ飛ぶので、
+/// ここで辿らないとライトのラベルが既定処理の `COLOR_BTNFACE` で灰色の帯になる。
+/// 以前はこの関数がライトで早期 return しており、[`on_ctl_color`] をライト対応させても
+/// コンテナにサブクラスが無いままで効かない。
 pub fn apply_to_dialog(window: HWND) {
     let is_dark = resolve_current();
     freeze_is_dark(window, is_dark);
     set_immersive_dark_titlebar(window, is_dark);
-    if !is_dark {
-        return;
+    if is_dark {
+        dark_mode::allow_dark_mode_for_window(window, true);
     }
-    dark_mode::allow_dark_mode_for_window(window, true);
-    theme_children(window, &palette_of(true));
+    theme_children(window, &palette_of(is_dark));
 }
 
 /// タイトルバーの明暗をテーマへ揃える。
@@ -492,12 +562,33 @@ fn theme_children(parent: HWND, p: &DialogPalette) {
     }
 }
 
-/// コントロール 1 個へクラス別のダークテーマを適用する。
+/// コントロール 1 個を処理する。暗色化はダークだけ、コンテナの走査は明暗共通。
 fn theme_control(hwnd: HWND, p: &DialogPalette) {
     let class = class_name_of(hwnd);
+    if p.is_dark {
+        darken_control(hwnd, &class, p);
+    }
+
+    if is_composite(&class) {
+        // COMBOBOX の内側 EDIT へ `SetWindowTheme` を掛けると `WM_CTLCOLOREDIT` が飛ばなくなり
+        // 暗色ブラシを返せない（#833 実測）。ListView のヘッダー等も同様に内部構造なので、
+        // 複合コントロールの内側へは降りない。
+        return;
+    }
+    if has_children(hwnd) {
+        // 設定ダイアログのパネルのように、子を抱える STATIC は「コンテナ」として振る舞う。
+        // 子の `WM_CTLCOLOR*` はダイアログではなくこのコンテナへ飛ぶため、サブクラスして
+        // 自分で答えさせる（ライトでも要る。#1263）。
+        install_container_subclass(hwnd, p.is_dark);
+        theme_children(hwnd, p);
+    }
+}
+
+/// コントロール 1 個へクラス別のダークテーマを適用する。ダークでのみ呼ぶ。
+fn darken_control(hwnd: HWND, class: &str, p: &DialogPalette) {
     dark_mode::allow_dark_mode_for_window(hwnd, true);
 
-    match class.as_str() {
+    match class {
         // 押しボタン・チェック・ラジオ。グリフと文字色はテーマが暗色で描く。
         "Button" | "BUTTON" | "ScrollBar" | "SCROLLBAR" => {
             set_theme(hwnd, w!("DarkMode_Explorer"));
@@ -537,20 +628,6 @@ fn theme_control(hwnd: HWND, p: &DialogPalette) {
         // 素の見た目のままにする。
         "msctls_progress32" => {}
         _ => {}
-    }
-
-    if is_composite(&class) {
-        // COMBOBOX の内側 EDIT へ `SetWindowTheme` を掛けると `WM_CTLCOLOREDIT` が飛ばなくなり
-        // 暗色ブラシを返せない（#833 実測）。ListView のヘッダー等も同様に内部構造なので、
-        // 複合コントロールの内側へは降りない。
-        return;
-    }
-    if has_children(hwnd) {
-        // 設定ダイアログのパネルのように、子を抱える STATIC は「コンテナ」として振る舞う。
-        // 子の `WM_CTLCOLOR*` はダイアログではなくこのコンテナへ飛ぶため、
-        // サブクラスして暗色ブラシを返させる。
-        install_container_subclass(hwnd);
-        theme_children(hwnd, p);
     }
 }
 
@@ -773,12 +850,17 @@ fn paint_field_border(window: HWND) {
 ///
 /// 二重適用は退避プロパティの有無で防ぐ。既存のサブクラス（設定ダイアログの
 /// `bm_panel_subclass_proc` 等）が居ても、その手前に挟まって残りを転送するだけなので壊さない。
-fn install_container_subclass(hwnd: HWND) {
+///
+/// ライト（`is_dark == false`）でも掛ける。[`on_ctl_color`] がライトの `WM_CTLCOLORSTATIC` に
+/// 答えるのはこのサブクラス経由で、掛けないままだと既定処理の `COLOR_BTNFACE` が返って
+/// ラベルが灰色の帯になる（#1263）。ライトで答えない他のメッセージは [`forward`] が退避先へ
+/// 素通しするので、サブクラスが増えても振る舞いは変わらない。
+fn install_container_subclass(hwnd: HWND, is_dark: bool) {
     if subclass(hwnd, PROP_OLD_PROC, container_subclass_proc) == 0 {
         return;
     }
     // 子の `WM_CTLCOLOR*` に答えるのはこのコンテナなので、モードもここへ焼き付ける。
-    freeze_is_dark(hwnd, true);
+    freeze_is_dark(hwnd, is_dark);
 }
 
 unsafe extern "system" fn container_subclass_proc(
@@ -800,6 +882,7 @@ unsafe extern "system" fn container_subclass_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORDLG;
 
     #[test]
     fn explicit_modes_ignore_the_system_setting() {
@@ -1046,6 +1129,122 @@ mod tests {
             let p = DialogPalette::build(is_dark, AccentColors::DEFAULT);
             assert_ne!(p.emphasis, p.text, "is_dark={is_dark}");
             assert_ne!(p.emphasis, p.window_bg, "is_dark={is_dark}");
+        }
+    }
+
+    /// `ctl_color_fill` の入力と期待値。`(is_dark, message, is_edit) -> fill`。
+    fn fill_cases() -> Vec<(bool, u32, bool, CtlColorFill, &'static str)> {
+        vec![
+            // --- #1263 の本題: ライトの STATIC には答える ---
+            (
+                false,
+                WM_CTLCOLORSTATIC,
+                false,
+                CtlColorFill::Window,
+                "ライトのラベル: 既定処理へ落とすと COLOR_BTNFACE の灰色の帯になる",
+            ),
+            (
+                false,
+                WM_CTLCOLORSTATIC,
+                true,
+                CtlColorFill::Window,
+                "ライトの読み取り専用/無効 EDIT: ライトは field_bg == window_bg なので地の色で答える",
+            ),
+            // --- ライトの残りは OS の既定描画がそのまま正解 ---
+            (
+                false,
+                WM_CTLCOLOREDIT,
+                false,
+                CtlColorFill::Default,
+                "ライトの入力欄",
+            ),
+            (
+                false,
+                WM_CTLCOLORLISTBOX,
+                false,
+                CtlColorFill::Default,
+                "ライトのリストボックス",
+            ),
+            (
+                false,
+                WM_CTLCOLORBTN,
+                false,
+                CtlColorFill::Default,
+                "ライトのボタン",
+            ),
+            // --- ダークは #903 の従来どおり ---
+            (
+                true,
+                WM_CTLCOLORSTATIC,
+                false,
+                CtlColorFill::Window,
+                "ダークのラベル",
+            ),
+            (
+                true,
+                WM_CTLCOLORSTATIC,
+                true,
+                CtlColorFill::Field,
+                "ダークの読み取り専用/無効 EDIT: 地に溶けると入力欄に見えない",
+            ),
+            (
+                true,
+                WM_CTLCOLOREDIT,
+                false,
+                CtlColorFill::Field,
+                "ダークの入力欄",
+            ),
+            (
+                true,
+                WM_CTLCOLORLISTBOX,
+                false,
+                CtlColorFill::Field,
+                "ダークのリストボックス",
+            ),
+            (
+                true,
+                WM_CTLCOLORBTN,
+                false,
+                CtlColorFill::Window,
+                "ダークのボタン",
+            ),
+        ]
+    }
+
+    #[test]
+    fn ctl_color_fill_answers_per_mode_and_message() {
+        for (is_dark, message, is_edit, expected, what) in fill_cases() {
+            assert_eq!(
+                ctl_color_fill(is_dark, message, is_edit),
+                expected,
+                "{what} (is_dark={is_dark}, is_edit={is_edit})"
+            );
+        }
+    }
+
+    #[test]
+    fn light_never_falls_back_for_a_label() {
+        // #1263 の退行ガード。ライトの `WM_CTLCOLORSTATIC` を `Default` へ戻すと、
+        // 既定処理がクラスの背景ブラシ（`COLOR_BTNFACE`）を返してラベルが灰色の帯になる。
+        // EDIT かどうかに関わらず答えること（ライトで EDIT だけ落とすと無効な入力欄が退行する）。
+        for is_edit in [false, true] {
+            assert_ne!(
+                ctl_color_fill(false, WM_CTLCOLORSTATIC, is_edit),
+                CtlColorFill::Default,
+                "ライトの STATIC が既定処理へ落ちている (is_edit={is_edit})"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_messages_are_left_alone() {
+        // `WM_CTLCOLOR*` 以外を掴むと、コンテナ用サブクラスが無関係なメッセージまで奪う。
+        for is_dark in [true, false] {
+            assert_eq!(
+                ctl_color_fill(is_dark, WM_CTLCOLORDLG, false),
+                CtlColorFill::Default,
+                "is_dark={is_dark}"
+            );
         }
     }
 
