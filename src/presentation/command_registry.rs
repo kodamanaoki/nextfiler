@@ -104,6 +104,13 @@ pub struct CommandContext {
     pub show_hidden: bool,
     /// プレビューペインを表示している（`IDM_VIEW_PREVIEW`、#795）。ウィンドウ全体の状態。
     pub preview_visible: bool,
+    /// アクティブコンテンツペインのグリッドアイコンサイズ段（#883）。表示メニューの
+    /// 「中/大/特大アイコン」はこの 1 つの値からラジオ的に**どれか 1 つだけ**チェックする
+    /// （3 つを別々の bool にすると、同時に 2 つチェックが付く状態を型で許してしまう）。
+    ///
+    /// 表示モードとは独立で、詳細表示中でも段は保持される（＝チェックは「次にグリッドにした
+    /// ときのサイズ」を指す）。`Default` は既定段の中。
+    pub icon_size: crate::presentation::itemviews::item_list_view::IconSize,
 }
 
 // ===== 有効条件の述語 =====
@@ -195,6 +202,18 @@ fn is_show_hidden(ctx: &CommandContext) -> bool {
 /// プレビューペイン表示中（`IDM_VIEW_PREVIEW`、#795）。
 fn is_preview_visible(ctx: &CommandContext) -> bool {
     ctx.preview_visible
+}
+/// アイコンサイズが中（`IDM_VIEW_ICON_SIZE_MEDIUM`、#883）。
+fn is_icon_size_medium(ctx: &CommandContext) -> bool {
+    ctx.icon_size == crate::presentation::itemviews::item_list_view::IconSize::Medium
+}
+/// アイコンサイズが大（`IDM_VIEW_ICON_SIZE_LARGE`、#883）。
+fn is_icon_size_large(ctx: &CommandContext) -> bool {
+    ctx.icon_size == crate::presentation::itemviews::item_list_view::IconSize::Large
+}
+/// アイコンサイズが特大（`IDM_VIEW_ICON_SIZE_EXTRA_LARGE`、#883）。
+fn is_icon_size_extra_large(ctx: &CommandContext) -> bool {
+    ctx.icon_size == crate::presentation::itemviews::item_list_view::IconSize::ExtraLarge
 }
 
 /// 全コマンドの単一ソース（3 画面の和集合）。
@@ -1034,6 +1053,8 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         // アイコンサイズ段（#883）も表示モードのトグルと同じく選択・件数に依らず常に有効。
         enabled: always,
+        // 現在の段にだけチェックを付ける（#1266 の経路へ相乗り）。3 項目は排他。
+        checked: Some(is_icon_size_medium),
     },
     Command {
         id: menu::IDM_VIEW_ICON_SIZE_LARGE,
@@ -1044,6 +1065,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["large", "icons", "iconsize"],
         in_palette: true,
         enabled: always,
+        checked: Some(is_icon_size_large),
     },
     Command {
         id: menu::IDM_VIEW_ICON_SIZE_EXTRA_LARGE,
@@ -1054,6 +1076,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["extralarge", "huge", "icons", "iconsize"],
         in_palette: true,
         enabled: always,
+        checked: Some(is_icon_size_extra_large),
     },
     Command {
         id: menu::IDM_VIEW_SHOW_HIDDEN,
@@ -1486,6 +1509,9 @@ mod tests {
             can_go_forward: true,
             tree_visible: true,
             grid_view: true,
+            // アイコンサイズ段（#883）は bool ではなく排他の値なので「全て ON」に相当する状態が
+            // 無い。既定（中）を置き、段のチェック述語は専用テストで個別に確かめる。
+            icon_size: Default::default(),
             show_hidden: true,
             preview_visible: true,
         }
@@ -1779,8 +1805,80 @@ mod tests {
         }
     }
 
-    /// `checked` を持つのは表示メニューの 4 トグルだけであること（#1266）。他のコマンドへ
-    /// 誤って付けると、押しても状態が変わらない項目にチェックが出続ける。
+    /// アイコンサイズ段（#883）のチェック対象。トグル（独立した ON/OFF）ではなく**ラジオ**で、
+    /// どの文脈でも 3 つのうち必ず 1 つだけがチェックされる。状態の持ち方が
+    /// [`CHECK_TOGGLES`] と違う（bool ではなく 1 つの値）ので表を分ける。
+    const CHECK_RADIOS: &[(
+        usize,
+        crate::presentation::itemviews::item_list_view::IconSize,
+    )] = &[
+        (
+            menu::IDM_VIEW_ICON_SIZE_MEDIUM,
+            crate::presentation::itemviews::item_list_view::IconSize::Medium,
+        ),
+        (
+            menu::IDM_VIEW_ICON_SIZE_LARGE,
+            crate::presentation::itemviews::item_list_view::IconSize::Large,
+        ),
+        (
+            menu::IDM_VIEW_ICON_SIZE_EXTRA_LARGE,
+            crate::presentation::itemviews::item_list_view::IconSize::ExtraLarge,
+        ),
+    ];
+
+    /// アイコンサイズ段（#883）は、どの段でも**ちょうど 1 つだけ**チェックされること。
+    ///
+    /// 述語を取り違えて 2 つ点いたり（「大」を選んだのに中と大の両方にチェック）、どれも点かない
+    /// （現在の段が分からない）状態を落とす。`CHECK_TOGGLES` 側のテストとは別に要る——
+    /// あちらは「全 OFF で誰もチェックされない」が前提だが、ラジオは常に 1 つ点いているのが正しい。
+    #[test]
+    fn icon_size_radios_check_exactly_the_current_step() {
+        for (_, size) in CHECK_RADIOS {
+            let ctx = CommandContext {
+                icon_size: *size,
+                ..CommandContext::default()
+            };
+            let checked_ids: Vec<usize> = CHECK_RADIOS
+                .iter()
+                .filter(|(id, _)| {
+                    let c = by_id(*id).expect("アイコンサイズ項目はレジストリに登録済み");
+                    let checked = c
+                        .checked
+                        .unwrap_or_else(|| panic!("id {id} は checked 述語を持つこと"));
+                    checked(&ctx)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let expected: Vec<usize> = CHECK_RADIOS
+                .iter()
+                .filter(|(_, s)| s == size)
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(checked_ids, expected, "{size:?} のときのチェック対象");
+        }
+    }
+
+    /// アイコンサイズのチェックは表示モードのトグルとは独立していること（#883）。
+    /// 詳細表示中でも段は保持されるので、「グリッドでないから段のチェックも消える」は誤り。
+    #[test]
+    fn icon_size_check_does_not_depend_on_the_view_mode() {
+        for grid_view in [false, true] {
+            let ctx = CommandContext {
+                icon_size: crate::presentation::itemviews::item_list_view::IconSize::Large,
+                grid_view,
+                ..CommandContext::default()
+            };
+            let large = by_id(menu::IDM_VIEW_ICON_SIZE_LARGE).expect("登録済み");
+            assert!(
+                (large.checked.expect("checked 述語"))(&ctx),
+                "grid_view={grid_view} でも現在の段にチェックが付くこと"
+            );
+        }
+    }
+
+    /// `checked` を持つのは表示メニューの 4 トグルとアイコンサイズの 3 段だけであること
+    /// （#1266 / #883）。他のコマンドへ誤って付けると、押しても状態が変わらない項目に
+    /// チェックが出続ける。
     #[test]
     fn only_view_toggles_have_check_predicates() {
         let mut actual: Vec<usize> = COMMANDS
@@ -1789,9 +1887,13 @@ mod tests {
             .map(|c| c.id)
             .collect();
         actual.sort_unstable();
-        let mut expected: Vec<usize> = CHECK_TOGGLES.iter().map(|(id, _)| *id).collect();
+        let mut expected: Vec<usize> = CHECK_TOGGLES
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(CHECK_RADIOS.iter().map(|(id, _)| *id))
+            .collect();
         expected.sort_unstable();
-        assert_eq!(actual, expected, "checked を持つコマンドは表の 4 つだけ");
+        assert_eq!(actual, expected, "checked を持つコマンドは 2 表の合計だけ");
     }
 
     /// 実物の `HMENU` へ当てて、`apply_menu_check` がチェックを付け外しできること（#1266）。
