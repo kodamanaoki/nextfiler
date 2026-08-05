@@ -1,3 +1,4 @@
+use super::archive_format::ArchiveFormat;
 use super::error::AppError;
 use super::virtual_path::VirtualPath;
 use std::path::{Path, PathBuf};
@@ -735,10 +736,15 @@ pub trait WritableFileSystem: Send + Sync {
 /// Operations for compression and extraction
 pub trait CompressibleFileSystem: Send + Sync {
     /// Compress items into a single archive
+    ///
+    /// `format` は UI で選ばれた形式で、`dest` の拡張子とは独立に効く（#866）。宛先名から
+    /// 推測しないのは、`backup.old` のように形式を表さない名前を付けても選んだ形式で
+    /// 書けるようにするため。
     fn compress_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
+        format: ArchiveFormat,
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,

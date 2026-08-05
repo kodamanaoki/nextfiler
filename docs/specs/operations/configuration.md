@@ -38,6 +38,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
 | `keybindings` | `Option<BTreeMap<String, String>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"` のマップで既定の割当を上書きする。詳細は [キーボード操作仕様](keyboard.md) |
 | `zip_filename_encoding` | `Option<u32>` | ZIP エントリ名復号に使う Windows コードページ番号。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
+| `last_compress_format` | `Option<String>` | 圧縮コマンドで前回選んだアーカイブ形式（`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`）。次回の初期選択に使う。未設定・未知の値は ZIP 扱い。設定ダイアログには出さず、圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューア）の登録。詳細は [1.6](#16-ビューアviewer) |

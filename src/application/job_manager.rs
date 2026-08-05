@@ -1,4 +1,5 @@
 use crate::domain::FileSystem;
+use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileTimestamps, ProgressInfo};
 use crate::domain::fs_boundary_path::join_child;
@@ -976,6 +977,7 @@ impl JobManager {
         src_fs: Arc<dyn FileSystem>,
         dst: PathBuf,
         _dest_fs: Arc<dyn FileSystem>,
+        format: ArchiveFormat,
     ) -> Option<JobId> {
         if srcs.is_empty() {
             return None;
@@ -984,6 +986,7 @@ impl JobManager {
             srcs,
             src_fs,
             dest: dst,
+            format,
         })))
     }
 

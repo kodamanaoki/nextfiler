@@ -4,6 +4,7 @@ use crate::application::file_signature::SignatureVerifier;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
 use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
 use crate::domain::FileSystem;
+use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, FileTimestamps, ProgressInfo, is_same_filesystem,
@@ -866,6 +867,8 @@ pub struct CompressJob {
     pub srcs: Vec<PathBuf>,
     pub src_fs: Arc<dyn FileSystem>,
     pub dest: PathBuf,
+    /// UI で選ばれたアーカイブ形式（#866）。`dest` の拡張子とは独立に効く。
+    pub format: ArchiveFormat,
 }
 
 impl FileJob for CompressJob {
@@ -880,6 +883,7 @@ impl FileJob for CompressJob {
                 c.compress_items(
                     &self.srcs,
                     &self.dest,
+                    self.format,
                     None,
                     Some(ctx.progress),
                     Some(ctx.cancellation_token),

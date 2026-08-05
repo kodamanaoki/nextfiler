@@ -4,16 +4,18 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CallWindowProcW,
+    DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
+    WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -32,19 +34,51 @@ const BUTTON_TOP_MARGIN: i32 = 12;
 const BUTTON_HEIGHT: i32 = 30;
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
 
-// 導出定数
+// 形式選択行（#866）。圧縮のときだけ入力欄の下に 1 行差し込む。
+const FORMAT_ROW_GAP: i32 = 10;
+const FORMAT_LABEL_W: i32 = 64;
+const FORMAT_LABEL_GAP: i32 = 8;
+const FORMAT_COMBO_H: i32 = 24;
+/// COMBOBOX は `CreateWindowExW` に渡した高さが**ドロップダウンを開いたときの高さ**になる
+/// （閉じた状態の高さはフォントから自動で決まる）。全形式が見える程度を確保する。
+const FORMAT_COMBO_DROPPED_H: i32 = 220;
+
+const ID_FORMAT_LABEL: i32 = 300;
+const ID_FORMAT_COMBO: i32 = 301;
+
+// 導出定数（96 DPI 基準）。形式行が無いときは #866 以前と同じ 51 / 63 / 105 になる。
 // EDIT_BOTTOM = EDIT_Y + EDIT_H = 39
-// button_area_top = EDIT_BOTTOM + SEPARATOR_GAP = 51
-// BUTTON_Y = button_area_top + BUTTON_TOP_MARGIN = 63
-// DIALOG_HEIGHT = button_area_top + BUTTON_TOP_MARGIN + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN = 105
-const BUTTON_AREA_TOP_96: i32 = EDIT_Y + EDIT_H + SEPARATOR_GAP; // 51
-const BUTTON_Y_96: i32 = BUTTON_AREA_TOP_96 + BUTTON_TOP_MARGIN; // 63
-const DIALOG_HEIGHT: i32 =
-    BUTTON_AREA_TOP_96 + BUTTON_TOP_MARGIN + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN; // 105
+// button_area_top = EDIT_BOTTOM + format_row_h + SEPARATOR_GAP
+// BUTTON_Y = button_area_top + BUTTON_TOP_MARGIN
+// DIALOG_HEIGHT = BUTTON_Y + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN
+const fn format_row_h(has_format_row: bool) -> i32 {
+    if has_format_row {
+        FORMAT_ROW_GAP + FORMAT_COMBO_H
+    } else {
+        0
+    }
+}
+const FORMAT_ROW_Y_96: i32 = EDIT_Y + EDIT_H + FORMAT_ROW_GAP;
+const fn button_area_top_96(has_format_row: bool) -> i32 {
+    EDIT_Y + EDIT_H + format_row_h(has_format_row) + SEPARATOR_GAP
+}
+const fn button_y_96(has_format_row: bool) -> i32 {
+    button_area_top_96(has_format_row) + BUTTON_TOP_MARGIN
+}
+const fn dialog_height(has_format_row: bool) -> i32 {
+    button_y_96(has_format_row) + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN
+}
 
 pub struct FileOperationDialog {
     parent: HWND,
     registered_folder_manager: Arc<RegisteredFolderManager>,
+}
+
+/// 形式選択コンボの状態（#866）。圧縮以外の用途（リネーム・展開先入力など）では `None`。
+struct FormatRow {
+    label: HWND,
+    combo: HWND,
+    selected: ArchiveFormat,
 }
 
 enum DialogMode {
@@ -65,6 +99,9 @@ struct DialogState {
     owned_font: Option<HFONT>,
     dpi: u32,
     registered_folder_manager: Arc<RegisteredFolderManager>,
+    /// 形式選択行（#866）。`Some` のときだけコンボを作り、レイアウトを 1 行ぶん伸ばす。
+    /// 初期値には呼び出し側から前回選択の形式が入る。
+    format_row: Option<FormatRow>,
 }
 
 impl DialogState {
@@ -278,7 +315,91 @@ impl DialogState {
         }
     }
 
-    unsafe fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<HWND> {
+    /// 形式選択行を作る。ラベルとコンボの HWND、および全形式を並べたコンボを返す。
+    unsafe fn create_format_row(
+        window: HWND,
+        h_font: HFONT,
+        dpi: u32,
+        selected: ArchiveFormat,
+    ) -> anyhow::Result<(HWND, HWND)> {
+        let s = |v: i32| v * dpi as i32 / 96;
+
+        let label = ControlBuilder::new(window, dpi)
+            .class(windows::core::w!("STATIC"))
+            .text(&crate::fl!("op-compress-format-label"))
+            .style(WS_CHILD | WS_VISIBLE)
+            .rect_raw(
+                s(DIALOG_MARGIN_X),
+                // ラベルは 1 行ぶん下げてコンボの文字位置と目線を合わせる。
+                s(FORMAT_ROW_Y_96) + s(4),
+                s(FORMAT_LABEL_W),
+                s(FORMAT_COMBO_H),
+            )
+            .id(ID_FORMAT_LABEL)
+            .build()?;
+
+        let combo_x = s(DIALOG_MARGIN_X) + s(FORMAT_LABEL_W) + s(FORMAT_LABEL_GAP);
+        let combo = ControlBuilder::new(window, dpi)
+            .class(windows::core::w!("COMBOBOX"))
+            .style(
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_VSCROLL
+                    | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            )
+            .rect_raw(
+                combo_x,
+                s(FORMAT_ROW_Y_96),
+                s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) - combo_x,
+                s(FORMAT_COMBO_DROPPED_H),
+            )
+            .id(ID_FORMAT_COMBO)
+            .build()?;
+
+        unsafe {
+            for (h, f) in [(label, LPARAM(1)), (combo, LPARAM(1))] {
+                let _ = SendMessageW(h, WM_SETFONT, Some(WPARAM(h_font.0 as usize)), Some(f));
+            }
+
+            // 並び順は `ArchiveFormat::ALL` そのまま。インデックスで引き戻すので順序が命。
+            for format in ArchiveFormat::ALL {
+                let text: Vec<u16> = format
+                    .label()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let _ = SendMessageW(
+                    combo,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(text.as_ptr() as isize)),
+                );
+            }
+            let index = ArchiveFormat::ALL
+                .iter()
+                .position(|f| *f == selected)
+                .unwrap_or(0);
+            let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), Some(LPARAM(0)));
+        }
+
+        Ok((label, combo))
+    }
+
+    /// コンボの現在選択から形式を引く。選択が無い（`CB_ERR`）ときは `None`。
+    fn selected_format(combo: HWND) -> Option<ArchiveFormat> {
+        let index = unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))) };
+        usize::try_from(index.0)
+            .ok()
+            .and_then(|i| ArchiveFormat::ALL.get(i).copied())
+    }
+
+    unsafe fn create_controls(
+        window: HWND,
+        h_font: HFONT,
+        dpi: u32,
+        format: Option<ArchiveFormat>,
+    ) -> anyhow::Result<(HWND, Option<(HWND, HWND)>)> {
         let s = |v: i32| v * dpi as i32 / 96;
 
         // Edit Box（幅は DIALOG_WIDTH - DIALOG_MARGIN_X * 2 を個別スケールで計算）
@@ -303,11 +424,16 @@ impl DialogState {
             );
         }
 
+        let format_handles = match format {
+            Some(selected) => Some(unsafe { Self::create_format_row(window, h_font, dpi, selected)? }),
+            None => None,
+        };
+
         use crate::presentation::constants::id;
 
         // OK/Cancel Buttons（右揃え）
         let x_positions = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, dpi);
-        let button_y = s(BUTTON_Y_96);
+        let button_y = s(button_y_96(format.is_some()));
         DialogHelper::create_ok_cancel_buttons(
             window,
             x_positions[0],
@@ -319,17 +445,18 @@ impl DialogState {
         )?;
 
         DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
-        Ok(edit_h)
+        Ok((edit_h, format_handles))
     }
 }
 
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
         let (h_font, initial_input, dpi) = (self.h_font, self.initial_input.clone(), self.dpi);
+        let initial_format = self.format_row.as_ref().map(|r| r.selected);
 
-        let edit_h_res = unsafe { Self::create_controls(window, h_font, dpi) };
-        let edit_h = match edit_h_res {
-            Ok(h) => h,
+        let controls_res = unsafe { Self::create_controls(window, h_font, dpi, initial_format) };
+        let (edit_h, format_handles) = match controls_res {
+            Ok(v) => v,
             Err(e) => {
                 log::error!(
                     "{}",
@@ -338,6 +465,11 @@ impl DialogHandler for DialogState {
                 return LRESULT(-1);
             }
         };
+
+        if let (Some(row), Some((label, combo))) = (self.format_row.as_mut(), format_handles) {
+            row.label = label;
+            row.combo = combo;
+        }
 
         self.window = window;
         self.edit_handle = edit_h;
@@ -414,6 +546,14 @@ impl DialogHandler for DialogState {
                     Some(WPARAM(new_font.0 as usize)),
                     Some(LPARAM(1)),
                 );
+                // 形式選択行はコントロール ID で引ける（`apply_font_to_controls` に任せる）。
+                if self.format_row.is_some() {
+                    DialogHelper::apply_font_to_controls(
+                        window,
+                        &[ID_FORMAT_LABEL, ID_FORMAT_COMBO],
+                        new_font,
+                    );
+                }
             }
 
             // EditBox を再配置（GWLP_USERDATA には親 HWND が格納されているので触らない）
@@ -426,8 +566,29 @@ impl DialogHandler for DialogState {
                 true,
             );
 
+            // 形式選択行を再配置（作成時と同じ式で組み立てる）
+            if let Some(row) = &self.format_row {
+                let combo_x = s(DIALOG_MARGIN_X) + s(FORMAT_LABEL_W) + s(FORMAT_LABEL_GAP);
+                let _ = MoveWindow(
+                    row.label,
+                    s(DIALOG_MARGIN_X),
+                    s(FORMAT_ROW_Y_96) + s(4),
+                    s(FORMAT_LABEL_W),
+                    s(FORMAT_COMBO_H),
+                    true,
+                );
+                let _ = MoveWindow(
+                    row.combo,
+                    combo_x,
+                    s(FORMAT_ROW_Y_96),
+                    s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) - combo_x,
+                    s(FORMAT_COMBO_DROPPED_H),
+                    true,
+                );
+            }
+
             // OK/Cancel ボタンを再配置
-            let button_y = s(BUTTON_Y_96);
+            let button_y = s(button_y_96(self.format_row.is_some()));
             let btn_w = new_dpi as i32; // dialog_helper::BUTTON_WIDTH (96) * new_dpi / 96
             let btn_h = s(BUTTON_HEIGHT);
             let x_positions = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, new_dpi);
@@ -472,6 +633,12 @@ impl DialogHandler for DialogState {
                     .unwrap_or_else(|| Self::get_edit_text(self.edit_handle)),
                 DialogMode::Normal => Self::get_edit_text(self.edit_handle),
             };
+            // コンボから読み直す。`CBN_SELCHANGE` を取りこぼしても確定値がずれない。
+            if let Some(row) = self.format_row.as_mut()
+                && let Some(selected) = Self::selected_format(row.combo)
+            {
+                row.selected = selected;
+            }
             self.result_path = Some(result);
             DialogHelper::restore_parent_and_close(window);
         } else if id == const_id::ID_CANCEL {
@@ -484,7 +651,41 @@ impl DialogHandler for DialogState {
 
     fn button_area_top(&self) -> Option<i32> {
         let s = |v: i32| v * self.dpi as i32 / 96;
-        Some(s(BUTTON_AREA_TOP_96)) // s(51)
+        Some(s(button_area_top_96(self.format_row.is_some())))
+    }
+
+    /// 形式コンボの選択変更を拾う（#866）。
+    ///
+    /// `on_command` には通知コード（`HIWORD(wparam)`）が渡らないので、`WM_COMMAND` を
+    /// ここで先に見る。`CBN_SELCHANGE` 以外は `None` を返して通常の経路へ流す。
+    fn on_message(
+        &mut self,
+        _window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        if message != WM_COMMAND
+            || (wparam.0 & 0xFFFF) as i32 != ID_FORMAT_COMBO
+            || ((wparam.0 >> 16) & 0xFFFF) as u32 != CBN_SELCHANGE
+        {
+            return None;
+        }
+
+        let row = self.format_row.as_mut()?;
+        let selected = Self::selected_format(row.combo)?;
+        row.selected = selected;
+
+        // 名前欄の拡張子を選んだ形式へ追従させる。ユーザーが名前部分を編集していても
+        // 拡張子だけを差し替えるので、入力内容は失われない。
+        let edit_handle = self.edit_handle;
+        let current = Self::get_edit_text(edit_handle);
+        let updated = selected.replace_extension(&current);
+        if updated != current {
+            Self::set_edit_text(edit_handle, &updated);
+        }
+
+        Some(LRESULT(0))
     }
 }
 
@@ -507,6 +708,35 @@ impl FileOperationDialog {
         history: Vec<String>,
         h_font: HFONT,
     ) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .show_inner(title, initial_path, history, h_font, None)?
+            .map(|(name, _)| name))
+    }
+
+    /// 形式選択コンボ付きで表示する（圧縮専用、#866）。
+    ///
+    /// 戻り値は「入力されたアーカイブ名」と「コンボで選ばれていた形式」の組。両者が食い違う
+    /// （手で `.7z` と打ちながらコンボは ZIP のまま、など）場合の調停は
+    /// [`ArchiveFormat::resolve_for_name`] が担当する——ここでは**見えているものをそのまま**返す。
+    pub fn show_with_format(
+        &self,
+        title: &str,
+        initial_name: &str,
+        initial_format: ArchiveFormat,
+        history: Vec<String>,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<(String, ArchiveFormat)>> {
+        self.show_inner(title, initial_name, history, h_font, Some(initial_format))
+    }
+
+    fn show_inner(
+        &self,
+        title: &str,
+        initial_path: &str,
+        history: Vec<String>,
+        h_font: HFONT,
+        initial_format: Option<ArchiveFormat>,
+    ) -> anyhow::Result<Option<(String, ArchiveFormat)>> {
         let class_name = w!("NextFilerFileOperationDialog");
 
         let dpi = unsafe {
@@ -528,6 +758,12 @@ impl FileOperationDialog {
             owned_font: None,
             dpi,
             registered_folder_manager: self.registered_folder_manager.clone(),
+            // HWND は `on_create` で埋まる。ここでは「行があるか」と初期選択だけを持たせる。
+            format_row: initial_format.map(|selected| FormatRow {
+                label: HWND(std::ptr::null_mut()),
+                combo: HWND(std::ptr::null_mut()),
+                selected,
+            }),
         }));
 
         // Raw pointer to pass to CreateWindow
@@ -539,7 +775,7 @@ impl FileOperationDialog {
                 class_name,
                 title,
                 width: scale(DIALOG_WIDTH),
-                height: scale(DIALOG_HEIGHT),
+                height: scale(dialog_height(initial_format.is_some())),
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<DialogState>,
@@ -556,7 +792,45 @@ impl FileOperationDialog {
 
         // Re-acquire Rc to get result
         let state = unsafe { Rc::from_raw(state_ptr) };
-        let res = state.borrow().result_path.clone();
+        let state = state.borrow();
+        // 形式行が無いときは既定（ZIP）を返す。この経路の呼び出し側は形式を捨てる。
+        let selected = state
+            .format_row
+            .as_ref()
+            .map(|r| r.selected)
+            .unwrap_or_default();
+        let res = state.result_path.clone().map(|name| (name, selected));
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// レイアウトの導出定数は、形式行が無いときに #866 以前の値（51 / 63 / 105）へ戻る。
+    /// ここがずれると、圧縮以外の全ダイアログ（リネーム・新規作成・展開先）の見た目が変わる。
+    #[test]
+    fn layout_without_the_format_row_matches_the_pre_866_values() {
+        assert_eq!(button_area_top_96(false), 51);
+        assert_eq!(button_y_96(false), 63);
+        assert_eq!(dialog_height(false), 105);
+    }
+
+    /// 形式行があるぶんだけ、ボタン帯とダイアログ高さが同じ量だけ下がる。
+    #[test]
+    fn the_format_row_shifts_everything_below_it_by_the_same_amount() {
+        let delta = format_row_h(true);
+        assert_eq!(delta, FORMAT_ROW_GAP + FORMAT_COMBO_H);
+        assert_eq!(button_area_top_96(true), button_area_top_96(false) + delta);
+        assert_eq!(button_y_96(true), button_y_96(false) + delta);
+        assert_eq!(dialog_height(true), dialog_height(false) + delta);
+    }
+
+    /// コンボは入力欄の下端より下に置かれ、ボタン帯の区切り線に食い込まない。
+    #[test]
+    fn the_format_row_sits_between_the_edit_and_the_button_area() {
+        assert!(FORMAT_ROW_Y_96 >= EDIT_Y + EDIT_H);
+        assert!(FORMAT_ROW_Y_96 + FORMAT_COMBO_H <= button_area_top_96(true));
     }
 }

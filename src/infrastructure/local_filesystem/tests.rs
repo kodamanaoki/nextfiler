@@ -791,8 +791,15 @@ fn test_compress_items() {
     let zip_path = temp_path.join("archive.zip");
     let fs = LocalFileSystem::new();
 
-    fs.compress_items(&[src1.clone(), src2.clone()], &zip_path, None, None, None)
-        .expect("Failed to compress items");
+    fs.compress_items(
+        &[src1.clone(), src2.clone()],
+        &zip_path,
+        ArchiveFormat::Zip,
+        None,
+        None,
+        None,
+    )
+    .expect("Failed to compress items");
 
     assert!(zip_path.exists());
 

@@ -86,6 +86,25 @@ Application
 
 `ArchiveFileSystem` は読み取り専用である。`as_writable()` および `as_compressible()` は常に `None` を返す。アーカイブ内での書き込みは現時点では未サポート。
 
+### 作成側（圧縮）との関係
+
+このページが扱うのは**閲覧（読み取り）側**である。アーカイブの**作成**は別系統で、
+`LocalFileSystem` の `CompressibleFileSystem` 実装（`src/infrastructure/local_filesystem/archive.rs`）が
+担当する。形式の識別も別で、読み側が「どのプロバイダーが `supports()` を返したか」でしか
+形式を表さないのに対し、作成側は `ArchiveFormat`（`src/domain/archive_format.rs`）という
+enum を持つ（#866）。目的が違うため統合していない——閲覧できる `.rar` / `.iso` / `.lzh` などは
+書き込み手段が無く、`ArchiveFormat` には載らない。
+
+作成できるのは ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz / TAR+zstd の 7 形式で、
+一覧は [commands.md の「圧縮」](../specs/operations/commands.md#圧縮) を参照。作成側に形式を
+足すときは `ArchiveFormat` のマクロ呼び出しに 1 行足し、`compress_items` の `match` を埋める
+（`ALL` も UI の選択肢もそこから生成される）。**読み側のプロバイダーが無い形式を作成側だけに
+足さないこと**——`archive.rs` のラウンドトリップテストが `ArchiveFormat::ALL` を回して、
+書いたものを対応するプロバイダーで読み戻せることを検証しているため、コンパイルが通らなくなる。
+
+**展開（`extract_items`）は ZIP 固定のまま**である。ZIP 以外の書庫は `archive://` として開いて
+中身をコピーする経路で扱う。
+
 ---
 
 ## 各プロバイダーの概要

@@ -367,6 +367,7 @@ toolbar-unpack = Extract
 
 op-run-title = Run
 op-compress-title = Compress
+op-compress-format-label = Format
 op-extract-title = Extract
 op-restore-title = Restore
 op-create-file = Create File

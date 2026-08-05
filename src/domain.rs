@@ -15,6 +15,7 @@ pub use job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
     NoopJobUiDelegate, OverwriteChoice,
 };
+pub mod archive_format;
 pub mod archive_provider;
 pub mod internet_shortcut;
 pub mod jump_list;
@@ -29,6 +30,7 @@ pub mod update_check;
 pub mod virtual_path;
 pub mod watcher;
 
+pub use archive_format::ArchiveFormat;
 pub use archive_provider::{ArchiveEntry, ArchiveFileSystemFactory, ArchiveProvider};
 pub use search_backend::SearchBackendProvider;
 

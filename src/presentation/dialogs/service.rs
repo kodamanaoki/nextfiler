@@ -44,6 +44,25 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
+    /// 圧縮ダイアログを表示する（#866）。アーカイブ名の入力欄に加えて形式選択コンボを持つ。
+    ///
+    /// 戻り値は「入力された名前」と「コンボで選ばれていた形式」の組。手入力の拡張子と
+    /// コンボが食い違う場合の調停は呼び出し側（[`ArchiveFormat::resolve_for_name`]）が行う。
+    #[allow(clippy::too_many_arguments)]
+    fn show_compress_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_name: &str,
+        initial_format: crate::domain::archive_format::ArchiveFormat,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat)>>;
+
     /// プログレスダイアログを作成する（total_items == 1 のとき単ファイル用ダイアログを返す）。
     ///
     /// `job_id` はキャンセルボタン押下時に対象ジョブを特定するために使う。
@@ -216,6 +235,27 @@ impl DialogService for WindowsDialogService {
             registered_folder_manager,
         );
         dialog.show(title, initial_value, history, h_font)
+    }
+
+    fn show_compress_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_name: &str,
+        initial_format: crate::domain::archive_format::ArchiveFormat,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat)>> {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            parent,
+            history_manager,
+            registered_folder_manager,
+        );
+        dialog.show_with_format(title, initial_name, initial_format, history, h_font)
     }
 
     fn create_progress_dialog(

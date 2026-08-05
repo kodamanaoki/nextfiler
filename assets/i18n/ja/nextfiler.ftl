@@ -365,6 +365,7 @@ toolbar-unpack = 展開
 
 op-run-title = 実行
 op-compress-title = 圧縮
+op-compress-format-label = 形式
 op-extract-title = 展開
 op-restore-title = 復元
 op-create-file = ファイル作成
