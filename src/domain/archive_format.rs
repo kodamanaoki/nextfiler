@@ -123,7 +123,11 @@ mod tests {
     fn all_formats_have_unique_extensions_and_labels() {
         for (i, a) in ArchiveFormat::ALL.iter().enumerate() {
             for b in &ArchiveFormat::ALL[i + 1..] {
-                assert_ne!(a.extension(), b.extension(), "{a:?} と {b:?} の拡張子が重複");
+                assert_ne!(
+                    a.extension(),
+                    b.extension(),
+                    "{a:?} と {b:?} の拡張子が重複"
+                );
                 assert_ne!(a.label(), b.label(), "{a:?} と {b:?} のラベルが重複");
             }
         }
@@ -218,7 +222,10 @@ mod tests {
             "report.2026.zip",
             "形式でない末尾は削らない"
         );
-        assert_eq!(ArchiveFormat::Zip.replace_extension("archive"), "archive.zip");
+        assert_eq!(
+            ArchiveFormat::Zip.replace_extension("archive"),
+            "archive.zip"
+        );
         assert_eq!(
             ArchiveFormat::SevenZ.replace_extension("photo.jpg"),
             "photo.jpg.7z"

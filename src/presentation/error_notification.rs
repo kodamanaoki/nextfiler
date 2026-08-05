@@ -182,7 +182,8 @@ mod tests {
             _registered_folder_manager: std::sync::Arc<
                 crate::application::registered_folder_manager::RegisteredFolderManager,
             >,
-        ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat)>> {
+        ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat)>>
+        {
             Ok(None)
         }
 

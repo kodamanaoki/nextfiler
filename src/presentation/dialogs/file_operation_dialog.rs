@@ -425,7 +425,9 @@ impl DialogState {
         }
 
         let format_handles = match format {
-            Some(selected) => Some(unsafe { Self::create_format_row(window, h_font, dpi, selected)? }),
+            Some(selected) => {
+                Some(unsafe { Self::create_format_row(window, h_font, dpi, selected)? })
+            }
             None => None,
         };
 
@@ -828,9 +830,13 @@ mod tests {
     }
 
     /// コンボは入力欄の下端より下に置かれ、ボタン帯の区切り線に食い込まない。
+    ///
+    /// すべて定数なので `const` ブロックで判定する（＝ビルド時に落ちる）。
     #[test]
     fn the_format_row_sits_between_the_edit_and_the_button_area() {
-        assert!(FORMAT_ROW_Y_96 >= EDIT_Y + EDIT_H);
-        assert!(FORMAT_ROW_Y_96 + FORMAT_COMBO_H <= button_area_top_96(true));
+        const {
+            assert!(FORMAT_ROW_Y_96 >= EDIT_Y + EDIT_H);
+            assert!(FORMAT_ROW_Y_96 + FORMAT_COMBO_H <= button_area_top_96(true));
+        }
     }
 }

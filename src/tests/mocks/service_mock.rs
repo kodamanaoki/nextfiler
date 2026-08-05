@@ -144,6 +144,8 @@ unsafe impl Send for MockProgressDialog {}
 unsafe impl Sync for MockProgressDialog {}
 
 type RegisteredFolderDialogResult = (Option<String>, bool);
+/// 圧縮ダイアログ（#866）の戻り値 ＝ (入力されたアーカイブ名, コンボで選ばれた形式)。
+type CompressDialogResult = (String, ArchiveFormat);
 
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -195,7 +197,7 @@ pub struct MockDialogService {
     /// ダイアログを開いたかどうかの判定にも使う。
     pub input_calls: Arc<Mutex<Vec<(String, String)>>>,
     /// 圧縮ダイアログ（#866）の戻り値。`None` を積むとキャンセル相当。
-    pub compress_results: Arc<Mutex<VecDeque<Option<(String, ArchiveFormat)>>>>,
+    pub compress_results: Arc<Mutex<VecDeque<Option<CompressDialogResult>>>>,
     /// 圧縮ダイアログに渡された `(初期名, 初期選択形式)` の記録。**初期選択まで記録する**のは、
     /// 前回選択の復元が効いていることをテストで確かめるため。
     pub compress_calls: Arc<Mutex<Vec<(String, ArchiveFormat)>>>,
@@ -236,7 +238,7 @@ impl MockDialogService {
         self.input_results.lock().unwrap().push_back(result);
     }
 
-    pub fn push_compress_result(&self, result: Option<(String, ArchiveFormat)>) {
+    pub fn push_compress_result(&self, result: Option<CompressDialogResult>) {
         self.compress_results.lock().unwrap().push_back(result);
     }
 

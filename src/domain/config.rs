@@ -891,7 +891,10 @@ show_tree_view = true
                 ArchiveFormat::Zip,
                 "{value:?} は既定へ倒すべき"
             );
-            assert_eq!(loaded.window.width, 1024, "{value:?}: 全体フォールバック禁止");
+            assert_eq!(
+                loaded.window.width, 1024,
+                "{value:?}: 全体フォールバック禁止"
+            );
         }
     }
 
