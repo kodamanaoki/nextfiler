@@ -1770,8 +1770,11 @@ unsafe extern "system" fn dispatch(
                     dnd::finish_drag(hwnd, wparam.0);
                     LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| rubber_band::is_active(s)) {
-                    // ラバーバンド（#838）を確定する。選択はそのまま残す。
-                    rubber_band::finish(hwnd);
+                    // ラバーバンド（#838）を確定する。選択はそのまま残す。離した位置は最後の
+                    // 矩形として反映されるため、ここで渡す。
+                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    rubber_band::finish(hwnd, x, y);
                     LRESULT(0)
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)

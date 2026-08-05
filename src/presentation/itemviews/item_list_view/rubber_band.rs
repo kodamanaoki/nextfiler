@@ -35,6 +35,14 @@ pub(super) struct ActiveBand {
     base: Option<SelectionSnapshot>,
     /// 中断（Esc / キャプチャ喪失）で戻すための開始時点の選択状態一式。
     restore: SelectionSnapshot,
+    /// 開始時点の並びの版数（[`SelectionManager::structure_epoch`]）。
+    ///
+    /// `base` / `restore` が持つのは**表示 index** なので、ドラッグ中に行の挿入・削除・並べ替え
+    /// （監視の差分適用・一覧の差し替え・ソート）が起きた時点で別の項目を指すようになる。live
+    /// selection のほうは安定 ID で再マップされるため、ズレるのはこの写しだけ。版数が変わったら
+    /// [`discard`] でドラッグを打ち切る（構造を変える側に「ラバーバンドを覚える」責務を持たせない
+    /// ため、経路を列挙せず `set_count` / `remap` が必ず進めるこの値で検出する）。
+    structure_epoch: u64,
     /// 端ホバーの自動スクロール方向（`-1`＝上 / `+1`＝下 / `0`＝停止）。向きが変わった瞬間だけ
     /// `AUTOSCROLL_TIMER_ID` を張り直す。
     autoscroll_dir: i32,
@@ -83,14 +91,30 @@ pub(super) fn begin(hwnd: HWND, x: i32, y: i32, ctrl: bool) {
             cur: POINT { x, y },
             base: ctrl.then(|| snapshot.clone()),
             restore: snapshot,
+            structure_epoch: state.selection.structure_epoch(),
             autoscroll_dir: 0,
         });
     }
     unsafe {
         SetCapture(hwnd);
     }
-    // 押下位置から閾値ぶん動いた時点の矩形を即座に反映する（掴んだ行が 1 行入ることがある）。
-    on_mouse_move(hwnd, x, y);
+    // 初回の矩形は**押下点ではなく現在のカーソル位置**で作る。`DragDetect` はカーソルが閾値を
+    // 越えるまで待ってから戻るので、この時点でカーソルは既に押下点から離れている。押下点のまま
+    // だと、閾値を越えた直後に離された場合（追従の `WM_MOUSEMOVE` が 1 度も来ない）に 1px の
+    // 矩形で確定してしまい、実際に横切った行を取りこぼす。
+    let (cx, cy) = cursor_client(hwnd).unwrap_or((x, y));
+    on_mouse_move(hwnd, cx, cy);
+}
+
+/// 現在のカーソル位置をこのビューのクライアント座標で返す。取得できなければ `None`。
+fn cursor_client(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() || ScreenToClient(hwnd, &mut pt).0 == 0 {
+            return None;
+        }
+    }
+    Some((pt.x, pt.y))
 }
 
 /// ドラッグ中のマウス移動。矩形を更新して選択へ反映し、端では自動スクロールを回す。
@@ -151,6 +175,10 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) -> bool {
 
 /// 現在の矩形から選択を作り直し、再描画を要求する。
 fn apply(hwnd: HWND, state: &mut ViewState) {
+    // 並びが変わっていたら、この先の `base` / `restore` はもう別の項目を指す。
+    if discard_if_list_changed(hwnd, state) {
+        return;
+    }
     let Some(band) = state.rubber.active.as_ref() else {
         return;
     };
@@ -172,11 +200,15 @@ fn apply(hwnd: HWND, state: &mut ViewState) {
     }
 }
 
-/// ドラッグを確定する（`WM_LBUTTONUP`）。選択はそのまま残す。
-pub(super) fn finish(hwnd: HWND) {
+/// ドラッグを確定する（`WM_LBUTTONUP`）。選択はそのまま残す。`(x, y)` は離した位置
+/// （クライアント座標）。
+pub(super) fn finish(hwnd: HWND, x: i32, y: i32) {
     if unsafe { state_mut(hwnd) }.is_none_or(|s| s.rubber.active.is_none()) {
         return;
     }
+    // 離した位置を最後に反映してから畳む。`DragDetect` の直後に離された場合など、追従の
+    // `WM_MOUSEMOVE` を 1 度も受けていないことがあるため（`begin` の初回反映と対）。
+    on_mouse_move(hwnd, x, y);
     stop_autoscroll(hwnd);
     // `ReleaseCapture` は `WM_CAPTURECHANGED`→[`cancel`] を誘発するため、先に状態を畳む
     // （`cancel` は `active` が `None` なら no-op）。
@@ -201,11 +233,42 @@ pub(super) fn cancel(hwnd: HWND) {
     let Some(band) = state.rubber.active.take() else {
         return;
     };
-    state.selection.restore(&band.restore);
+    // 並びが変わった後は復元しない（写しは古い表示 index なので、別項目を選択・チェックして
+    // しまう）。live selection は安定 ID で再マップ済みなのでそのまま残すのが正しい。
+    if band.structure_epoch == state.selection.structure_epoch() {
+        state.selection.restore(&band.restore);
+    }
     stop_autoscroll(hwnd);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
+}
+
+/// ドラッグ中に一覧の並びが変わっていたら、矩形だけを畳んでドラッグを打ち切る（#838）。
+/// 打ち切ったら `true`。
+///
+/// **現在の選択には触らない。** live selection は安定 ID で再マップ済みで正しく、ズレているのは
+/// `base` / `restore`（開始時点の表示 index の写し）だけだからで、ここで復元・加算すると
+/// ユーザーが見ていない項目を選択・チェックしてしまう（チェックはそのままコピー・削除の対象に
+/// なる）。キャプチャも手放し、以後の `WM_MOUSEMOVE` は通常の hover 追跡へ戻す。
+fn discard_if_list_changed(hwnd: HWND, state: &mut ViewState) -> bool {
+    let changed = state
+        .rubber
+        .active
+        .as_ref()
+        .is_some_and(|b| b.structure_epoch != state.selection.structure_epoch());
+    if !changed {
+        return false;
+    }
+    state.rubber.active = None;
+    stop_autoscroll(hwnd);
+    unsafe {
+        // `ReleaseCapture` は `WM_CAPTURECHANGED`→[`cancel`] を誘発するが、`active` を先に
+        // 落としてあるので no-op になる。
+        let _ = ReleaseCapture();
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+    true
 }
 
 /// 自動スクロールのタイマーを止める。確定・中断の双方から呼ぶ。
