@@ -100,7 +100,7 @@ impl ViewSettingsController {
             .unwrap_or_default()
     }
 
-    /// アクティブペインのコンテンツビューを、指定の表示段（表示モード＋アイコンサイズ）へ揃える
+    /// `pane_index` のコンテンツビューを、指定の表示段（表示モード＋アイコンサイズ）へ揃える
     /// （#883）。メニューの「中/大/特大アイコン」と Ctrl+ホイールの両方がここへ合流する。
     ///
     /// メニュー経路は「グリッドにしてこのサイズ」なので `mode = Grid` を渡し、Ctrl+ホイール経路は
@@ -114,14 +114,18 @@ impl ViewSettingsController {
     ///
     /// を必ず全部通す。ここが分かれると「メニューでは復元されるがホイールでは復元されない」
     /// のような入口ごとの穴になる。Tree（左ペイン）や `list_view` 不在時は何もせず `false`。
+    ///
+    /// ペインは呼び出し側が渡す。ホイール経路は**通知元のペイン**を対象にする必要があり、
+    /// ここでアクティブペインを決め打ちすると、通知元がアクティブでない瞬間に「ビューは既に
+    /// 新しい段なのに、保存と再投入は別のペインへ行く」半端な状態になる。
     pub fn set_display_ladder(
         state: &mut WindowState,
+        pane_index: usize,
         mode: crate::presentation::itemviews::item_list_view::ViewMode,
         size: crate::presentation::itemviews::item_list_view::IconSize,
         already_applied: bool,
     ) -> bool {
         use crate::presentation::itemviews::item_list_view::ViewMode;
-        let pane_index = state.ui.pane_manager.active_pane_index;
         let (view_id, want_sync_status) = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return false;
@@ -171,6 +175,7 @@ impl ViewSettingsController {
     ) -> bool {
         Self::set_display_ladder(
             state,
+            state.ui.pane_manager.active_pane_index,
             crate::presentation::itemviews::item_list_view::ViewMode::Grid,
             size,
             false,
@@ -386,6 +391,7 @@ mod tests {
 
         assert!(ViewSettingsController::set_display_ladder(
             &mut state,
+            0,
             ViewMode::Grid,
             IconSize::Large,
             true,

@@ -166,9 +166,10 @@ fn handle_column_resized(state: &mut WindowState, pane_index: usize) {
 /// 解決ゲートの更新・新サイズでのロール再投入・`ViewProperties` への保存で、それらは入口ごとに
 /// 書かず必ずこの 1 か所へ寄せる。
 ///
-/// 通知元がアクティブペインでない場合（非アクティブ側のビュー上でホイールした場合）は何もしない。
-/// `set_display_ladder` はアクティブペインに対して働くため、そのまま流すと**別のペインの設定を
-/// 書き換えてしまう**。
+/// 対象は**通知元のペイン**（`pane_index`）で、アクティブペインではない。実際にはホイールは
+/// フォーカスのあるビューへ届き、フォーカス取得でアクティブペインも切り替わるので普段は一致
+/// するが、一致を前提にすると外れたときに「ビューは新しい段なのに保存と再投入は別ペインへ行く」
+/// 半端な状態になる。
 fn handle_icon_size_changed(state: &mut WindowState, pane_index: usize) {
     let Some((mode, size)) = ({
         let tab = state.ui.pane_manager.panes[pane_index].active_tab();
@@ -178,10 +179,7 @@ fn handle_icon_size_changed(state: &mut WindowState, pane_index: usize) {
     }) else {
         return;
     };
-    if state.ui.pane_manager.active_pane_index != pane_index {
-        return;
-    }
-    ViewSettingsController::set_display_ladder(state, mode, size, true);
+    ViewSettingsController::set_display_ladder(state, pane_index, mode, size, true);
 }
 
 /// この件数以上の一覧はソートを背景ジョブ化する（#540 Phase 2b 経路B）。これ未満は同期ソート

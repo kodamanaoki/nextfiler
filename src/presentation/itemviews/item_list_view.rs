@@ -1952,8 +1952,13 @@ unsafe extern "system" fn dispatch(
                 on_scroll_activity(hwnd);
                 LRESULT(0)
             }
-            WM_MOUSEWHEEL if wparam.0 & MK_CONTROL_BIT != 0 => {
-                // Ctrl+ホイールは表示段の変更（#883・Explorer 準拠）。スクロールはしない。
+            // Ctrl+ホイールは表示段の変更（#883・Explorer 準拠）で、スクロールはしない。
+            // ガードでツリーを外しているのは、段を持たないツリーで Ctrl を押しているだけで
+            // スクロールが死なないようにするため（外すと下の通常アームへ落ちて従来どおり動く）。
+            WM_MOUSEWHEEL
+                if wparam.0 & MK_CONTROL_BIT != 0
+                    && state_mut(hwnd).is_some_and(|s| s.mode != ViewMode::Tree) =>
+            {
                 let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                 if shift_display_ladder(hwnd, wheel_delta) {
                     // 段が実際に動いたときだけ親へ通知する（両端でさらに回しても no-op）。
@@ -3064,6 +3069,42 @@ mod tests {
         assert_eq!(IconSize::Medium.thumb_px(), 96);
         assert_eq!(IconSize::Medium.cell_width(), 120);
         assert_eq!(IconSize::Medium.cell_height(), 148);
+    }
+
+    /// `IconSize::ALL` と `Ladder::STEPS` が **全 variant を漏れなく**並べている（#883）。
+    ///
+    /// どちらも手書きの配列なので、段を足したときに片方だけ更新すると静かに壊れる:
+    /// `ALL` から漏れた段は `from_config_str` が解決できず（設定に書いても既定へ落ちる）、
+    /// `STEPS` から漏れた段は `shifted` の `position` が外れて**詳細段へ飛ぶ**。列挙漏れは
+    /// コンパイルエラーにならないので、下の網羅 match を経由して検出する（#712 の型）。
+    #[test]
+    fn every_icon_size_variant_is_listed_in_all_and_in_the_ladder() {
+        for size in IconSize::ALL {
+            // variant が増えたらここがコンパイルエラーになり、配列の更新漏れに気付ける。
+            let expected_ladder = match size {
+                IconSize::Medium => Ladder::Grid(IconSize::Medium),
+                IconSize::Large => Ladder::Grid(IconSize::Large),
+                IconSize::ExtraLarge => Ladder::Grid(IconSize::ExtraLarge),
+            };
+            assert!(
+                Ladder::STEPS.contains(&expected_ladder),
+                "{size:?} が Ladder::STEPS に無い（shifted が詳細段へ飛ぶ）"
+            );
+        }
+        assert_eq!(
+            Ladder::STEPS.len(),
+            IconSize::ALL.len() + 1,
+            "梯子は詳細段 1 つ＋全アイコンサイズ段"
+        );
+        // 逆向き: STEPS のグリッド段はすべて ALL に居る。
+        for step in Ladder::STEPS {
+            if let Ladder::Grid(size) = step {
+                assert!(
+                    IconSize::ALL.contains(&size),
+                    "{size:?} が IconSize::ALL に無い"
+                );
+            }
+        }
     }
 
     /// 段が大きくなるほど枠もセルも単調に大きくなる（#883）。
