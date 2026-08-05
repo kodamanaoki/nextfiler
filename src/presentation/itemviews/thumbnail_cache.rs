@@ -181,6 +181,32 @@ mod tests {
         assert_eq!(cache.len(), 2);
     }
 
+    /// `clear` は全ハンドルを解放したうえで、**解放したキーを返す**（#883）。
+    ///
+    /// アイコンサイズ変更はこの戻り値で解決層の `resolved` を巻き戻す。ここが空のままだと、
+    /// 旧サイズのサムネイルを捨てたのに解決層は「解決済み」と思い続け、新サイズの生成が二度と
+    /// 投入されず、プレースホルダーのアイコンのまま残る。
+    #[test]
+    fn clear_frees_everything_and_reports_the_dropped_keys() {
+        let freed = Arc::new(AtomicUsize::new(0));
+        let mut cache = ThumbnailCache::new(8);
+        let _ = cache.insert(1, mock(101, &freed));
+        let _ = cache.insert(5, mock(105, &freed));
+        let _ = cache.insert(9, mock(109, &freed));
+
+        let mut dropped = cache.clear();
+        dropped.sort_unstable();
+        assert_eq!(
+            dropped,
+            vec![1, 5, 9],
+            "clear must report every dropped key"
+        );
+        assert_eq!(freed.load(Ordering::SeqCst), 3, "all handles must be freed");
+        assert!(cache.is_empty());
+        // 空のキャッシュを clear しても壊れず、返すキーも無い。
+        assert!(cache.clear().is_empty());
+    }
+
     #[test]
     fn reinsert_same_key_frees_previous_and_keeps_it_newest() {
         let freed = Arc::new(AtomicUsize::new(0));

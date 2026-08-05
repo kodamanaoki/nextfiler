@@ -1442,6 +1442,82 @@ label = "旧ラベル"
     }
 
     #[test]
+    fn test_resolved_icon_size_folder_over_defaults() {
+        // アイコンサイズ段（#883）も view_mode と同じ階層フォールバック。
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                icon_size: Some("large".to_string()),
+                ..Default::default()
+            }),
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    icon_size: Some("extra-large".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_icon_size("C:\\pics"),
+            Some("extra-large".to_string())
+        );
+        assert_eq!(
+            config.resolved_icon_size("C:\\other"),
+            Some("large".to_string())
+        );
+        assert_eq!(AppConfig::default().resolved_icon_size("C:\\any"), None);
+    }
+
+    /// アイコンサイズの保存は同じエントリの他項目（表示モード・ソート）を壊さない（#883）。
+    /// ここが全置換だと、サイズを変えるたびにそのフォルダーの他の表示設定が消える。
+    #[test]
+    fn test_set_folder_icon_size_upsert_preserves_other_fields() {
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    sort_role: Some("name".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.set_folder_icon_size("C:\\pics".to_string(), "large".to_string());
+        let entry = config
+            .folder_views
+            .as_ref()
+            .unwrap()
+            .get("C:\\pics")
+            .expect("pics entry");
+        assert_eq!(entry.icon_size, Some("large".to_string()));
+        assert_eq!(entry.view_mode, Some("grid".to_string()));
+        assert_eq!(entry.sort_role, Some("name".to_string()));
+    }
+
+    /// サブツリー一括適用（#485）のスナップショットにアイコンサイズが載ること。
+    /// `resolved_view_properties` は全フィールドを列挙する構造体リテラルなので、項目を足したのに
+    /// ここへ繋がなければ「フォルダーには保存されるが子孫へは配られない」片落ちになる。
+    #[test]
+    fn test_resolved_view_properties_includes_icon_size() {
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    icon_size: Some("extra-large".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_view_properties("C:\\pics").icon_size,
+            Some("extra-large".to_string())
+        );
+    }
+
+    #[test]
     fn test_set_folder_view_mode_upsert_preserves_sort() {
         // view_mode の保存は既存のソート項目を保持する（#535 ⇄ #478 の同一エントリ共存）。
         let mut config = AppConfig {

@@ -8,7 +8,7 @@ use crate::presentation::components::specs::{
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::components::view_factory::ViewFactory;
 use crate::presentation::itemviews::columns::ColumnId;
-use crate::presentation::itemviews::item_list_view::{ViewMode, ViewPlaceholder};
+use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode, ViewPlaceholder};
 use crate::presentation::theme::Theme;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -64,6 +64,9 @@ pub struct MockListView {
     /// 表示モード（#535）。既定は詳細（List）＝列を持つ状態。列トグルや「状態」列の解決ゲート
     /// （#1105）は List のときだけ効くため、既定を `None` にするとその配線がテストを素通りする。
     pub view_mode: Arc<Mutex<Option<ViewMode>>>,
+    /// グリッドのアイコンサイズ段（#883）。既定は実ビューと同じ中サイズ。表示モードと同じく、
+    /// Grid 以外のモードでも保持し続ける。
+    pub icon_size: Arc<Mutex<IconSize>>,
     /// `apply_resolved_cell_text` で反映された非同期セルテキスト（#1105）。キーは
     /// **(安定 ID, 列)** で実ビューの `cell_overrides` と同じ。空文字は削除として扱う。
     pub cell_texts: Arc<Mutex<HashMap<(usize, ColumnId), String>>>,
@@ -87,6 +90,7 @@ impl MockListView {
             stable_id_base: Arc::new(Mutex::new(0)),
             visible_columns: Arc::new(Mutex::new(None)),
             view_mode: Arc::new(Mutex::new(Some(ViewMode::List))),
+            icon_size: Arc::new(Mutex::new(IconSize::default())),
             cell_texts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -258,6 +262,18 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push(format!("set_view_mode({:?})", mode));
         *self.view_mode.lock().unwrap() = Some(mode);
+    }
+    fn icon_size(&self) -> Option<IconSize> {
+        Some(*self.icon_size.lock().unwrap())
+    }
+    fn set_icon_size(&self, size: IconSize) -> Vec<usize> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_icon_size({:?})", size));
+        *self.icon_size.lock().unwrap() = size;
+        // モックはサムネイル LRU を持たないので破棄キーは無い。
+        Vec::new()
     }
     fn set_visible_columns(&self, columns: Option<Vec<ColumnId>>) {
         self.calls

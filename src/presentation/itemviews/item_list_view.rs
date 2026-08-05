@@ -536,10 +536,7 @@ impl Ladder {
     /// 段を `steps` 段ぶん動かす（正で拡大・負で縮小）。両端ではクランプするため、端で
     /// さらに回しても同じ段を返す（`==` で比較して no-op を判定できる）。
     pub fn shifted(self, steps: i32) -> Ladder {
-        let current = Ladder::STEPS
-            .iter()
-            .position(|s| *s == self)
-            .unwrap_or(0) as i32;
+        let current = Ladder::STEPS.iter().position(|s| *s == self).unwrap_or(0) as i32;
         let last = Ladder::STEPS.len() as i32 - 1;
         Ladder::STEPS[current.saturating_add(steps).clamp(0, last) as usize]
     }
@@ -1117,8 +1114,7 @@ fn shift_display_ladder(hwnd: HWND, wheel_delta: i32) -> bool {
         0 => return false,
         s => s,
     };
-    let Some((mode, icon_size)) =
-        (unsafe { state_mut(hwnd) }).map(|s| (s.mode, s.icon_size))
+    let Some((mode, icon_size)) = (unsafe { state_mut(hwnd) }).map(|s| (s.mode, s.icon_size))
     else {
         return false;
     };
@@ -3056,6 +3052,108 @@ mod tests {
         assert_eq!(
             build_metrics_for(ViewMode::Tree, 96, false, None, IconSize::Medium).header_height,
             0
+        );
+    }
+
+    /// 中サイズのセル寸法が #535 当時のハードコード値（枠 96・セル 120×148）と一致する（#883）。
+    ///
+    /// 段の導入でセル寸法を定数から計算へ置き換えたので、既定サイズの見た目が変わっていないことを
+    /// ここで固定する。余白定数を触ったときに気付かず既定の見た目が動くのを防ぐ。
+    #[test]
+    fn medium_icon_size_keeps_the_original_grid_cell_geometry() {
+        assert_eq!(IconSize::Medium.thumb_px(), 96);
+        assert_eq!(IconSize::Medium.cell_width(), 120);
+        assert_eq!(IconSize::Medium.cell_height(), 148);
+    }
+
+    /// 段が大きくなるほど枠もセルも単調に大きくなる（#883）。
+    #[test]
+    fn icon_size_steps_grow_monotonically() {
+        let sizes: Vec<i32> = IconSize::ALL.iter().map(|s| s.thumb_px()).collect();
+        assert_eq!(sizes, vec![96, 144, 192]);
+        for pair in IconSize::ALL.windows(2) {
+            assert!(pair[0].cell_width() < pair[1].cell_width(), "{pair:?}");
+            assert!(pair[0].cell_height() < pair[1].cell_height(), "{pair:?}");
+        }
+    }
+
+    /// config 文字列との相互変換が全段で往復し、未知の値は `None`（#883）。
+    /// 未知値を既定以外へ落とすと、設定ファイルの打ち間違いが黙って別サイズになる。
+    #[test]
+    fn icon_size_config_strings_round_trip_and_reject_unknown() {
+        for size in IconSize::ALL {
+            assert_eq!(IconSize::from_config_str(size.as_config_str()), Some(size));
+        }
+        for unknown in ["", "small", "MEDIUM", "extra large", "96"] {
+            assert_eq!(IconSize::from_config_str(unknown), None, "{unknown}");
+        }
+    }
+
+    /// Ctrl+ホイールの段は 詳細 → 中 → 大 → 特大 の一直線で、両端ではクランプする（#883）。
+    /// 巡回させると、特大からもう一段回したつもりが詳細へ落ちる。
+    #[test]
+    fn display_ladder_walks_details_to_extra_large_and_clamps() {
+        let start = Ladder::of(ViewMode::List, IconSize::Medium).expect("詳細は梯子に載る");
+        assert_eq!(start, Ladder::Details);
+        // 上へ 1 段ずつ。
+        let up1 = start.shifted(1);
+        let up2 = up1.shifted(1);
+        let up3 = up2.shifted(1);
+        assert_eq!(up1, Ladder::Grid(IconSize::Medium));
+        assert_eq!(up2, Ladder::Grid(IconSize::Large));
+        assert_eq!(up3, Ladder::Grid(IconSize::ExtraLarge));
+        // 両端でクランプ（＝同じ段が返るので呼び出し側は no-op と判定できる）。
+        assert_eq!(up3.shifted(1), up3);
+        assert_eq!(Ladder::Details.shifted(-1), Ladder::Details);
+        // 下りも同じ並びを逆に辿る。
+        assert_eq!(up3.shifted(-1), up2);
+        assert_eq!(up1.shifted(-1), Ladder::Details);
+    }
+
+    /// ツリー（左ペイン）は段を持たない（#883）。ここが `Some` だと、ツリー上の Ctrl+ホイールが
+    /// コンテンツ用の表示モード切替を起こす。
+    #[test]
+    fn display_ladder_excludes_the_tree_mode() {
+        assert_eq!(Ladder::of(ViewMode::Tree, IconSize::Large), None);
+        assert_eq!(
+            Ladder::of(ViewMode::Grid, IconSize::Large),
+            Some(Ladder::Grid(IconSize::Large))
+        );
+    }
+
+    /// 詳細段まで下げてもアイコンサイズは失われず、上げ直すと元の段へ戻る（#883）。
+    /// ここで既定へ丸めると、特大で見ていたフォルダーが 1 往復で中サイズになる。
+    #[test]
+    fn dropping_to_details_keeps_the_previous_icon_size() {
+        let at_xl = Ladder::Grid(IconSize::ExtraLarge);
+        let details = at_xl.shifted(-3);
+        assert_eq!(details, Ladder::Details);
+        assert_eq!(
+            details.icon_size(IconSize::ExtraLarge),
+            IconSize::ExtraLarge
+        );
+        assert_eq!(details.view_mode(), ViewMode::List);
+    }
+
+    /// グリッドの `LayoutMetrics` / `GridMetrics` が段に追従する（#883）。幾何を作る 2 経路が
+    /// 別々の段を見ると、セルの当たり判定と描画がずれる。
+    #[test]
+    fn grid_metrics_follow_the_icon_size() {
+        for size in IconSize::ALL {
+            let g = grid_metrics(96, size);
+            assert_eq!(g.cell_width, size.cell_width(), "{size:?}");
+            assert_eq!(g.cell_height, size.cell_height(), "{size:?}");
+            // 行高（ホイールのフォールバック用）はセル高に一致する。
+            assert_eq!(
+                build_grid_metrics(96, size).row_height,
+                size.cell_height(),
+                "{size:?}"
+            );
+        }
+        // DPI スケールも段に比例する（200% で倍）。
+        assert_eq!(
+            grid_metrics(192, IconSize::Large).cell_width,
+            IconSize::Large.cell_width() * 2
         );
     }
 

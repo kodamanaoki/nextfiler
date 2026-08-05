@@ -199,6 +199,36 @@ impl crate::domain::config::ConfigStore for FixedConfigStore {
     }
 }
 
+/// 保存された `AppConfig` を覚えるテスト用 ConfigStore。`load()` は**最後に保存された内容**を
+/// 返すため、保存 → 再読込（＝フォルダーを開き直したときの復元）まで 1 つの店子で辿れる。
+///
+/// [`FixedConfigStore`] は保存を捨てるので「保存されたか」を観測できない。永続化そのものが要件
+/// （#478 系のフォルダー単位設定）のテストはこちらを使う。
+pub(crate) struct RecordingConfigStore(
+    pub(crate) std::sync::Mutex<crate::domain::config::AppConfig>,
+);
+
+impl RecordingConfigStore {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Mutex::new(
+            crate::domain::config::AppConfig::default(),
+        ))
+    }
+}
+
+impl crate::domain::config::ConfigStore for RecordingConfigStore {
+    fn load(&self) -> crate::domain::config::AppConfig {
+        self.0.lock().unwrap().clone()
+    }
+    fn save(
+        &self,
+        config: &crate::domain::config::AppConfig,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        *self.0.lock().unwrap() = config.clone();
+        Ok(())
+    }
+}
+
 pub(crate) fn mk_item(name: &str) -> FileItem {
     FileItem::new(
         name.to_string(),
@@ -353,6 +383,17 @@ pub(crate) fn icon_role_submitted(state: &WindowState, index: usize) -> bool {
         view_id,
         index,
         crate::application::roles_updater::RoleKind::Icon,
+    )
+}
+
+/// アクティブタブの一覧で、安定 ID `index` の行へサムネイル生成が投入済みか（#534/#883）。
+/// グリッド表示のフォルダーだけゲートが立つため、詳細表示では偽であること自体が要件。
+pub(crate) fn thumbnail_role_submitted(state: &WindowState, index: usize) -> bool {
+    let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+    state.ui.roles_updater.is_in_flight(
+        view_id,
+        index,
+        crate::application::roles_updater::RoleKind::Thumbnail,
     )
 }
 
