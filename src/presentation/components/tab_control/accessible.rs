@@ -46,16 +46,55 @@ unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a mut TabState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TabState).as_mut() }
 }
 
-/// `rect` が帯の内側に少しでも掛かっているか。
+/// `rect` が `band` に少しでも掛かっているか。
 ///
 /// 幅圧縮（#1255）の下限でも収まらない枚数では、窓の外のタブは配置だけ作られて画面に出ない
-/// （#1257 の横スクロールで送れば出てくる）。矩形の有無ではなく帯との重なりで判定しないと、
+/// （#1257 の横スクロールで送れば出てくる）。矩形の有無ではなく重なりで判定しないと、
 /// 見えないタブを「見えている」と報告してしまう。
-fn intersects(client: RECT, rect: RECT) -> bool {
-    rect.left < client.right
-        && rect.right > client.left
-        && rect.top < client.bottom
-        && rect.bottom > client.top
+fn intersects(band: RECT, rect: RECT) -> bool {
+    rect.left < band.right
+        && rect.right > band.left
+        && rect.top < band.bottom
+        && rect.bottom > band.top
+}
+
+/// タブが**実際に描かれる**範囲（クライアント矩形 ∩ 窓, #1257）。
+///
+/// 帯の付属物（+ ボタン・シェブロン）は窓の外に居るので、そちらの可視はクライアント矩形で
+/// 見る。タブをクライアント矩形で見てはいけない — 左へ送ってシェブロンの裏側へ回ったタブは
+/// クライアント矩形には掛かっているが、描画は窓でクリップされるので**見えていない**。
+fn visible_band(hwnd: HWND) -> (RECT, RECT) {
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let band = match unsafe { live_state(hwnd) } {
+        Some(state) => RECT {
+            left: client.left.max(state.geometry.viewport_left),
+            right: client.right.min(state.geometry.viewport_right),
+            ..client
+        },
+        None => client,
+    };
+    (client, band)
+}
+
+/// タブの可視と、端に着いたシェブロンの可否を並べたもの。
+///
+/// [`snapshot`] が報告する `OFFSCREEN` / `UNAVAILABLE` と、変化通知の版数
+/// （[`BarSignature::states`]）を**同じ導出から**作るために切り出してある。矩形そのものを
+/// 版数に混ぜると、送っていないただのリサイズでも状態変化として流れてしまう。
+fn item_states(state: &TabState, band: RECT) -> (Vec<bool>, [bool; 2]) {
+    let on_screen = state
+        .layouts
+        .iter()
+        .map(|l| intersects(band, l.tab_rect))
+        .collect();
+    let chevrons = [
+        scroll::can_scroll(&state.geometry, state.scroll_x, ScrollDir::Left),
+        scroll::can_scroll(&state.geometry, state.scroll_x, ScrollDir::Right),
+    ];
+    (on_screen, chevrons)
 }
 
 /// child id が指す項目の既定アクション。
@@ -85,13 +124,11 @@ fn item_actions(tab_count: usize, overflow: bool) -> Vec<ItemAction> {
 
 /// 現在並んでいる項目を数え上げる。
 fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
+    let (client, band) = visible_band(hwnd);
     let state = unsafe { live_state(hwnd) }?;
     let bar_focused = bar::has_focus(hwnd);
     let bar_visible = bar::is_visible(hwnd);
-    let mut client = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut client);
-    }
+    let (on_screen, chevron_enabled) = item_states(state, band);
     let switch = crate::fl!("acc-action-switch");
     let press = crate::fl!("acc-action-press");
 
@@ -114,7 +151,7 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                         bar_focused,
                         available: true,
                         pressed: state.pressed_tab_index == Some(index),
-                        on_screen: rect.is_some_and(|r| intersects(client, r)),
+                        on_screen: on_screen.get(index).copied().unwrap_or(false),
                         bar_visible,
                     }),
                     rect,
@@ -159,7 +196,7 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                     state: bar::item_state(ItemStateInput {
                         focusable: true,
                         bar_focused,
-                        available: scroll::can_scroll(&state.geometry, state.scroll_x, dir),
+                        available: chevron_enabled[usize::from(dir == ScrollDir::Right)],
                         pressed: state.pressed_scroll == Some(dir),
                         on_screen: intersects(client, rect),
                         bar_visible,
@@ -225,22 +262,19 @@ pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
 
 /// 前回通知時から変わっていれば WinEvent を送る。毎メッセージ後に呼ぶ前提。
 pub(super) fn notify_changes(hwnd: HWND) {
+    let (_, band) = visible_band(hwnd);
     let events = {
         let Some(state) = (unsafe { live_state(hwnd) }) else {
             return;
         };
+        let (on_screen, chevron_enabled) = item_states(state, band);
         let current = BarSignature {
             structure: bar::digest(state.items.iter().map(|i| i.caption.as_str())),
             // タブに可否の概念は無い（常に切り替えられる）。+ ボタン（#679）も常に押せる。
             // 変わるのは横スクロール（#1257）まわり — 端に着いたシェブロンの可否と、送りで
-            // 出入りするタブの可視。どちらも「見え方が変わった」ので状態変化として流す。
-            states: bar::digest(
-                state
-                    .layouts
-                    .iter()
-                    .map(|l| (l.tab_rect.left, l.tab_rect.right))
-                    .chain([(state.scroll_x, state.geometry.max_scroll)]),
-            ),
+            // 出入りするタブの可視。**報告する値そのもの**を版数にするので、ただのリサイズや
+            // 幅圧縮では流れず、見え方が実際に変わったときだけ通知が出る。
+            states: bar::digest(on_screen.into_iter().chain(chevron_enabled)),
             // 付属物のぶんだけ多い。スナップショットの件数と食い違うと、可否変化の通知が
             // 末尾の child id へ届かなくなる。
             item_count: item_actions(state.items.len(), state.geometry.overflow).len(),
@@ -286,6 +320,31 @@ mod tests {
         assert!(!intersects(client, rect(400, 500)));
         // 左へ送って窓の外へ出たタブも同じ。
         assert!(!intersects(client, rect(-120, -20)));
+    }
+
+    /// タブの可視は**クライアント矩形ではなく窓**で決まる（#1257）。
+    ///
+    /// 左へ送ってシェブロンの裏側へ回ったタブはクライアント矩形には掛かっているが、描画は
+    /// 窓でクリップされるので見えていない。クライアント矩形で判定すると、支援技術には
+    /// 「見えている」と報告しながら画面には出ていない状態になる。
+    #[test]
+    fn a_tab_hidden_behind_the_chevron_is_reported_offscreen() {
+        let client = rect(0, 200);
+        // 帯 [0,200) に対し、シェブロンぶんを除いた窓が [45,160)。
+        let band = RECT {
+            left: 45,
+            right: 160,
+            ..client
+        };
+        // 左シェブロンの裏側にだけ掛かっているタブ。
+        assert!(intersects(client, rect(-45, 45)), "帯には掛かっている");
+        assert!(!intersects(band, rect(-45, 45)), "窓には出ていない");
+        // 右シェブロン側も同じ。
+        assert!(intersects(client, rect(160, 250)));
+        assert!(!intersects(band, rect(160, 250)));
+        // 窓に 1px でも掛かっていれば見えている。
+        assert!(intersects(band, rect(-45, 46)));
+        assert!(intersects(band, rect(159, 250)));
     }
 
     /// 末尾の 1 件は + ボタン、その先は無い（#679）。
