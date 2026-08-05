@@ -591,7 +591,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `folder_compare_dialog.rs` / `sync_preview_dialog.rs` | フォルダー比較の条件指定（#861）と同期差分のプレビュー（#940） |
 | `property_dialog.rs`                                  | ファイルプロパティ表示ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
 | `timestamp_dialog.rs`                                 | タイムスタンプ変更ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
-| `settings_dialog.rs` (`settings_dialog/`)             | 設定ダイアログ（外観/表示/フォント/言語/テーマ/ブックマーク/クラウド/Google Drive/Box の各パネル） |
+| `settings_dialog.rs` (`settings_dialog/`)             | 設定ダイアログ（外観/表示/ビューア/フォント/言語/テーマ/ブックマーク/クラウド/Google Drive/Box の各パネル） |
 | `auth_dialog.rs`                                      | OAuth 認証ダイアログ                               |
 | `cloud_connections_dialog.rs` / `cloud_connection_edit_dialog.rs` | クラウド接続の一覧・編集                |
 | `sharepoint_site_dialog.rs`                           | SharePoint サイト入力ダイアログ                    |

@@ -27,6 +27,19 @@ mode = "system"
 # font_family = "Consolas"   # 省略時はタイプランプ既定の面（Segoe UI Variable 系）
 # font_size = 11             # pt 指定。省略時はタイプランプ既定（用途ごとの px サイズ）
 
+# --- ビューア（V キーで開く閲覧専用アプリ）---------------------------------
+# V キーで、選択中のファイルをここに登録したアプリで開きます（#855）。関連付けの
+# 既定アプリで開く X キー・エディタで開く E キーとは独立した枠です。
+#
+# 値はコマンドラインの「前置き」です。開くファイルのパスは起動時に引用符付きで末尾へ
+# 追加されるため、ここには書きません。引数を付けることもできます。
+# パスに空白を含む実行ファイルは、自分で " で囲んでください。
+# 設定ダイアログの「一般 > ビューア」からも登録できます。
+#
+# [viewer]
+# command = "notepad.exe"
+# command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
+
 # --- クラウドストレージの OAuth クライアント情報 ---------------------------
 # client_id は公開識別子のため平文で保存します。
 # client_secret / tenant_id（特定テナント GUID）/ 個人 URL 履歴は配布物に含めません。
@@ -141,10 +154,13 @@ mode = "system"
 # "Delete"      = "delete"            # 既定（D と Delete の 2 キー）
 # "Shift+Delete" = "delete_permanent" # 既定（Shift+D と Shift+Delete の 2 キー・完全削除）
 # "Backspace"   = ""                  # （※ Backspace は予約のため実際には無効）
+# "F"           = "copy_path"         # 既定キーの無いコマンドにキーを割り当てる例。
+# "Shift+F"     = "copy_name"         #   パス/名前のコピーは V をビューアへ譲ったため
+#                                     #   （#855）、既定ではキーを持ちません。
 #
 # 使えるコマンド名の一覧（値に指定できる名前）:
 #   フォーカス非依存:
-#     new_folder new_file execute duplicate delete delete_permanent copy move
+#     new_folder new_file execute view duplicate delete delete_permanent copy move
 #     rename rename_inline
 #     toggle_registered_folder pin_folder undo redo copy_path copy_name
 #     pane_sync_to_other pane_sync_from_other

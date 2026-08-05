@@ -750,6 +750,20 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        id: menu::IDM_FILE_VIEW,
+        name_key: "cmd-file-view",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["view", "viewer"],
+        in_palette: true,
+        // 「ビューアが登録済みか」はここで見ない。有効条件は `CommandContext` の組み立てで
+        // 評価され、そこはメニューを開くたび・選択が変わるたびに通るホットパスなので、
+        // config の読み込みを混ぜてはいけない（#1266）。未登録の判定は実行時にトーストで返す。
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
         id: menu::IDM_FILE_COMPRESS,
         name_key: "cmd-file-compress",
         menu_key: None,

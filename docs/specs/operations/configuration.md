@@ -40,6 +40,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `zip_filename_encoding` | `Option<u32>` | ZIP エントリ名復号に使う Windows コードページ番号。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
+| `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューア）の登録。詳細は [1.6](#16-ビューアviewer) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -266,6 +267,36 @@ recent_enabled = false
 `src/application/jump_list.rs`（カテゴリの組み立て）・
 `src/infrastructure/jump_list.rs`（`ICustomDestinationList` での登録）・
 `src/presentation/windows/window_state/jump_list_controller.rs`（更新の起点）。
+
+### 1.6 ビューア（viewer）
+
+`V` キーで、フォーカス中のファイルを「閲覧専用アプリ」で開く（#855）。Windows の関連付けに従う
+`X`（実行）や edit 動詞の `E`（編集）とは独立した枠で、拡張子に関わらず常に同じアプリへ渡す。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `command` | `Option<String>` | ビューアを起動するコマンドラインの**前置き**。未設定・空白のみは「未登録」 |
+
+```toml
+[viewer]
+command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
+```
+
+- 値は実行ファイルのパス**だけ**ではなく、コマンドラインの前置き。起動時にこの文字列をそのまま
+  先頭へ置き、末尾へ**引用符で囲んだ対象ファイルのパス**を足す。したがって引数付きの登録が
+  そのまま通る一方、前置き側の引用は利用者の責任になる（パスに空白を含む実行ファイルは自分で
+  `"` で囲む）。設定ダイアログの「一般 > ビューア」の「参照…」で選んだ場合は、必要なら
+  自動で囲まれる。
+- 設定ダイアログで入力欄を空にすると `command = ""` として保存される（キーごと消すと旧値が
+  残ってしまうため）。空文字列・空白のみは `AppConfig::viewer_command()` が未登録へ畳む。
+- 起動は `CreateProcessW` を直接呼ぶ。`ShellExecuteW` は何も起動できなくても成功値を返すことが
+  あり、登録の打ち間違いを利用者へ返せない。
+- 起動しない場合（未登録・フォルダー・非ローカル）は無反応にせずトーストで理由を知らせる。
+  詳細は [コマンド仕様の「閲覧」](commands.md#閲覧)。
+
+実装: `src/infrastructure/viewer_launch.rs`（コマンドラインの組み立てと起動）・
+`src/presentation/windows/window_state/file_execute_controller.rs`（対象と拒否条件の判定）・
+`src/presentation/dialogs/settings_dialog/panel_viewer.rs`（設定 UI）。
 
 ---
 

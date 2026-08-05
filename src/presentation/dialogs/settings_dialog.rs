@@ -37,6 +37,7 @@ pub mod panel_font;
 pub mod panel_google_drive;
 pub mod panel_language;
 pub mod panel_theme;
+pub mod panel_viewer;
 
 use layout::{
     BUTTON_AREA_TOP, BUTTON_Y, CATEGORY_KEYS, DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH,
@@ -148,7 +149,8 @@ impl DialogState {
         // ツリーノード挿入
         //   一般 (idx=0)
         //     ├── 言語 (idx=1)
-        //     └── 表示 (idx=2)
+        //     ├── 表示 (idx=2)
+        //     └── ビューア (idx=11)
         //   外観 (idx=3)
         //     ├── テーマ (idx=4)
         //     └── フォント (idx=5)
@@ -170,6 +172,15 @@ impl DialogState {
             &crate::fl!("dialog-settings-category-display"),
             h_general,
             2,
+        );
+        // ビューア（#855）はパネル配列の末尾（11）だが、ツリー上は「一般」の子として
+        // 表示・言語の並びに続ける。ノードの lParam とパネル index の対応さえ合っていれば
+        // 表示順は自由（クラウドの子 7/8 も既に配列順とは違う位置に置かれている）。
+        Self::insert_tree_node(
+            hwnd_tree,
+            &crate::fl!("dialog-settings-category-viewer"),
+            h_general,
+            11,
         );
         let h_appearance = Self::insert_tree_node(
             hwnd_tree,
@@ -271,6 +282,7 @@ impl DialogState {
             panel_box::create(containers[8], h_font, dpi, &config)?,
             Box::new(EmptyPanel::new(containers[9])),
             panel_cloud::create(containers[10], h_font, dpi, &config)?,
+            panel_viewer::create(containers[11], h_font, dpi, &config)?,
         ];
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
@@ -298,7 +310,11 @@ impl DialogState {
         self.current_panel = new_idx;
     }
 
-    unsafe extern "system" fn bm_panel_subclass_proc(
+    /// ボタンを持つカテゴリパネルのサブクラスプロシージャ。
+    ///
+    /// 子ボタンの `WM_COMMAND` はコンテナ（パネル）へ届くが、コマンドを捌くのはダイアログ本体
+    /// なので、そこへ転送する。転送しないとボタンが押しても無反応になる。
+    unsafe extern "system" fn panel_subclass_proc(
         window: HWND,
         message: u32,
         wparam: WPARAM,
@@ -341,22 +357,27 @@ impl DialogHandler for DialogState {
                 self.hwnd_tree = hwnd_tree;
                 self.panels = panels;
 
-                // 登録フォルダパネルはボタンを持つため、パネル内の WM_COMMAND を
-                // ダイアログ本体へ転送するようサブクラス化する（index=6）。
-                let bm_panel = self.panels[6].container();
-                let old_proc = unsafe {
-                    SetWindowLongPtrW(
-                        bm_panel,
-                        GWLP_WNDPROC,
-                        Self::bm_panel_subclass_proc as *const () as usize as isize,
-                    )
-                };
-                unsafe {
-                    let _ = SetPropW(
-                        bm_panel,
-                        w!("bm_panel_old_proc"),
-                        Some(HANDLE(old_proc as *mut _)),
-                    );
+                // ボタンを持つパネルは、パネル内の WM_COMMAND をダイアログ本体へ転送する
+                // ようサブクラス化する（登録フォルダ=6 の追加/削除/並べ替え、ビューア=11 の
+                // 「参照…」）。これを忘れるとコマンドはコンテナ止まりで、ボタンを押しても
+                // `DialogState::on_command` に届かず**無反応**になる（#855）。
+                // プロパティはウィンドウごとに独立なので、同じ名前を使い回してよい。
+                for idx in [6, 11] {
+                    let panel = self.panels[idx].container();
+                    let old_proc = unsafe {
+                        SetWindowLongPtrW(
+                            panel,
+                            GWLP_WNDPROC,
+                            Self::panel_subclass_proc as *const () as usize as isize,
+                        )
+                    };
+                    unsafe {
+                        let _ = SetPropW(
+                            panel,
+                            w!("bm_panel_old_proc"),
+                            Some(HANDLE(old_proc as *mut _)),
+                        );
+                    }
                 }
             }
             Err(e) => {
