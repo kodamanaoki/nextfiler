@@ -386,6 +386,25 @@ pub(crate) fn icon_role_submitted(state: &WindowState, index: usize) -> bool {
     )
 }
 
+/// アクティブタブの一覧で、安定 ID `index` の `kind` に**今投入されている**ジョブ ID（#883）。
+///
+/// 完了通知（`RoleResolvedPayload`）を組み立てるテスト用。本番では結果がジョブ自身の ID を
+/// 載せて返り、`mark_resolved` が in-flight と照合する。ID を決め打ちすると照合に落ちて
+/// 「通知が届いても何も起きない」テストになるので、必ずここから採る。投入されていなければ
+/// panic する（テストの前提が崩れていることを黙って通さない）。
+pub(crate) fn in_flight_job(
+    state: &WindowState,
+    index: usize,
+    kind: crate::application::roles_updater::RoleKind,
+) -> crate::application::job_manager::JobId {
+    let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+    state
+        .ui
+        .roles_updater
+        .in_flight_job(view_id, index, kind)
+        .unwrap_or_else(|| panic!("安定 ID {index} の {kind:?} が in-flight でない"))
+}
+
 /// アクティブタブの一覧で、安定 ID `index` の行へサムネイル生成が投入済みか（#534/#883）。
 /// グリッド表示のフォルダーだけゲートが立つため、詳細表示では偽であること自体が要件。
 pub(crate) fn thumbnail_role_submitted(state: &WindowState, index: usize) -> bool {

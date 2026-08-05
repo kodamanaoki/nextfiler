@@ -1534,6 +1534,13 @@ impl ItemListView {
             .collect();
         state.metrics = metrics;
         state.layouter = layouter;
+        // DPI が変わったら、旧 DPI の実ピクセルで生成したサムネイルは新しい枠と合わない（#883）。
+        // 枠だけ大きくなって旧ビットマップが拡大表示され続けるのを避けるため破棄する。サイズ段の
+        // 変更時と同じ扱いで、新しい実ピクセルでの再投入は呼び出し側（`LayoutController::
+        // apply_theme_all`）が `dpi_changed` を見て再 seed する。
+        if state.dpi != dpi {
+            let _ = state.thumbnails.clear();
+        }
         state.dpi = dpi;
         state.palette = Palette::from_tokens(theme.colors());
         // 表示中のチップは旧配色・旧 DPI のまま残るため畳む（次の hover で作り直す）。

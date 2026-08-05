@@ -1010,6 +1010,9 @@ impl FileJob for RoleResolveJob {
             }
             self.role_notifier
                 .notify_role_resolved(super::RoleResolvedPayload {
+                    // 自身の JobId を載せる。二度目のキャンセル確認をすり抜けた通知が、同じキーで
+                    // 投入し直された**別の**ジョブの結果として扱われないようにする（#883）。
+                    job_id: ctx.job_id,
                     view_id: self.view_id,
                     index: self.item.index,
                     kind: self.kind,

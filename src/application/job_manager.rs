@@ -321,6 +321,15 @@ pub trait RoleResolvedNotifier: Send + Sync {
 
 /// `AppMessage::RoleResolved` のペイロード。
 pub struct RoleResolvedPayload {
+    /// この結果を生んだジョブの ID。受信側は解決層の in-flight エントリと照合し、**同じジョブの
+    /// 結果だけ**を適用する（#883）。
+    ///
+    /// `(view_id, index, kind)` だけでは足りない。取り消したジョブが「取り消し確認を通過した後・
+    /// 通知を送る前」で止まっていると、UI スレッドが同じキーで次のジョブを投入した後にその通知が
+    /// 届く。ID が無いと受信側はそれを新ジョブの結果として受け入れ、古い値を適用したうえで
+    /// in-flight を消してしまい、**後から来る本物の結果は stale として捨てられる**。アイコン
+    /// サイズ変更（#883）は同じキーを cancel 直後に再投入するため、この窓に最も入りやすい。
+    pub job_id: JobId,
     pub view_id: crate::application::roles_updater::ViewId,
     pub index: usize,
     pub kind: crate::application::roles_updater::RoleKind,

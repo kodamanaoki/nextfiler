@@ -1996,9 +1996,15 @@ mod tests {
 
         // 遷移元で安定 ID 1 の解決が完了した状態を作る（in-flight → resolved）。
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = crate::presentation::windows::window_state::pane_test_support::in_flight_job(
+            &state,
+            1,
+            crate::application::roles_updater::RoleKind::Icon,
+        );
         RolesController::handle_role_resolved(
             &mut state,
             crate::application::job_manager::RoleResolvedPayload {
+                job_id,
                 view_id,
                 index: 1,
                 kind: crate::application::roles_updater::RoleKind::Icon,

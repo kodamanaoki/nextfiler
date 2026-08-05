@@ -427,6 +427,7 @@ impl RolesController {
         payload: crate::application::job_manager::RoleResolvedPayload,
     ) {
         let crate::application::job_manager::RoleResolvedPayload {
+            job_id,
             view_id,
             index,
             kind,
@@ -449,8 +450,14 @@ impl RolesController {
             return;
         }
 
-        // `mark_resolved` が false（既にキャンセル/上書き済み）なら UI 更新せず破棄する。
-        if !state.ui.roles_updater.mark_resolved(view_id, index, kind) {
+        // `mark_resolved` が false（既にキャンセル/上書き済み、または別ジョブの結果）なら UI 更新
+        // せず破棄する。`job_id` の照合で、取り消し済みジョブの遅れた通知が同じキーの新ジョブを
+        // 食い潰すのを防ぐ（#883）。
+        if !state
+            .ui
+            .roles_updater
+            .mark_resolved(view_id, index, kind, job_id)
+        {
             return;
         }
 
@@ -690,7 +697,7 @@ mod tests {
         use crate::application::roles_updater::{RoleKind, RoleValue};
         use crate::domain::sync_status::SyncStatus;
         use crate::presentation::windows::window_state::pane_test_support::{
-            create_test_state, mk_item, seed_list_with_viewport_observing_cells,
+            create_test_state, in_flight_job, mk_item, seed_list_with_viewport_observing_cells,
         };
         use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
 
@@ -700,10 +707,12 @@ mod tests {
         let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
         ViewSettingsController::toggle_column(&mut state, columns::STATUS);
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = in_flight_job(&state, 3, RoleKind::SyncStatus);
 
         RolesController::handle_role_resolved(
             &mut state,
             RoleResolvedPayload {
+                job_id,
                 view_id,
                 index: 3,
                 kind: RoleKind::SyncStatus,
@@ -727,7 +736,7 @@ mod tests {
         use crate::application::job_manager::RoleResolvedPayload;
         use crate::application::roles_updater::{RoleKind, RoleValue};
         use crate::presentation::windows::window_state::pane_test_support::{
-            create_test_state, mk_item, seed_list_with_viewport_observing_cells,
+            create_test_state, in_flight_job, mk_item, seed_list_with_viewport_observing_cells,
         };
         use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
 
@@ -737,10 +746,12 @@ mod tests {
         let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
         ViewSettingsController::toggle_column(&mut state, columns::STATUS);
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = in_flight_job(&state, 2, RoleKind::SyncStatus);
 
         RolesController::handle_role_resolved(
             &mut state,
             RoleResolvedPayload {
+                job_id,
                 view_id,
                 index: 2,
                 kind: RoleKind::SyncStatus,
