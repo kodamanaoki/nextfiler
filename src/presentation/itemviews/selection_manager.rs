@@ -15,6 +15,25 @@
 
 use std::collections::BTreeSet;
 
+/// 選択状態一式の写し（#838）。
+///
+/// ラバーバンドは「ドラッグ開始時点の選択」を基準に加算（Ctrl 併用）し、中断時にはそこへ戻す
+/// ため、開始時の状態を控えておく必要がある。[`SelectionManager::snapshot`] で採り、
+/// [`ItemListController::on_rubber_band`](crate::presentation::itemviews::controller::ItemListController::on_rubber_band)
+/// （加算のベース。`selected` / `checked` のみ参照）と [`SelectionManager::restore`]（中断時の
+/// 復元。フォーカス・アンカーも含めて戻す）が使う。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SelectionSnapshot {
+    /// ハイライト選択されていたインデックス（昇順）。
+    pub selected: Vec<usize>,
+    /// チェックされていたインデックス（昇順）。
+    pub checked: Vec<usize>,
+    /// フォーカス行。
+    pub current: Option<usize>,
+    /// Shift 範囲選択のアンカー。
+    pub anchor: Option<usize>,
+}
+
 /// 行の選択・フォーカス・チェック状態を保持する。インデックスは表示順の 0 始まり連番。
 #[derive(Debug, Default)]
 pub struct SelectionManager {
@@ -246,6 +265,40 @@ impl SelectionManager {
         }
         self.anchor = Some(anchor);
         self.current = Some(index);
+    }
+
+    /// ハイライト選択集合を `indices` で丸ごと置き換える（#838 ラバーバンド）。範囲外は捨てる。
+    ///
+    /// フォーカス・アンカーは触らない。矩形の追従では 1 回の移動ごとに選択集合が入れ替わる一方、
+    /// フォーカスは矩形の端に置き続けたいため、両者の更新契機を分けている。
+    pub fn replace_selection(&mut self, indices: impl IntoIterator<Item = usize>) {
+        let count = self.count;
+        *self.sel_mut() = indices.into_iter().filter(|&i| i < count).collect();
+    }
+
+    /// 現在の選択状態一式を控える（#838）。
+    pub fn snapshot(&self) -> SelectionSnapshot {
+        SelectionSnapshot {
+            selected: self.selected_indices(),
+            checked: self.checked_indices(),
+            current: self.current,
+            anchor: self.anchor,
+        }
+    }
+
+    /// 控えた [`SelectionSnapshot`] へ選択状態一式を戻す（#838 ドラッグ中断）。控えたあとに件数が
+    /// 減っていた場合に備え、範囲外は防御的に除外する。
+    pub fn restore(&mut self, snapshot: &SelectionSnapshot) {
+        let count = self.count;
+        self.replace_selection(snapshot.selected.iter().copied());
+        self.checked = snapshot
+            .checked
+            .iter()
+            .copied()
+            .filter(|&i| i < count)
+            .collect();
+        self.current = snapshot.current.filter(|&i| i < count);
+        self.anchor = snapshot.anchor.filter(|&i| i < count);
     }
 
     /// 矢印・Home・End によるフォーカス移動。
@@ -516,6 +569,10 @@ mod tests {
         assert_advanced(&m, "clear_selection");
         m.remap(10, [1, 2], [], Some(1), Some(1));
         assert_advanced(&m, "remap");
+        m.replace_selection([0, 1]);
+        assert_advanced(&m, "replace_selection");
+        m.restore(&SelectionSnapshot::default());
+        assert_advanced(&m, "restore");
         m.set_count(3);
         assert_advanced(&m, "set_count");
         m.reset();
@@ -597,6 +654,60 @@ mod tests {
         let before = m.selected_indices();
         m.extend_range_to(99, false);
         assert_eq!(m.selected_indices(), before, "範囲外は何もしない");
+    }
+
+    // ─── ラバーバンド（#838）が使うプリミティブ ─────────────────────
+
+    #[test]
+    fn replace_selection_swaps_the_set_without_touching_focus_or_checks() {
+        let mut m = manager(10);
+        m.select_single(2); // current = anchor = 2
+        m.set_checked(7, true);
+
+        m.replace_selection([4, 5, 6]);
+        assert_eq!(m.selected_indices(), vec![4, 5, 6]);
+        // 矩形の追従では選択集合だけが毎回入れ替わる。フォーカス・アンカー・チェックは別経路。
+        assert_eq!(m.current(), Some(2));
+        assert_eq!(m.anchor(), Some(2));
+        assert!(m.is_checked(7));
+        // 範囲外は捨てる。
+        m.replace_selection([1, 99]);
+        assert_eq!(m.selected_indices(), vec![1]);
+    }
+
+    #[test]
+    fn snapshot_and_restore_round_trip_the_whole_state() {
+        let mut m = manager(10);
+        m.select_single(3);
+        m.toggle_select(6); // selected = {3,6}, current = anchor = 6
+        m.set_checked(1, true);
+        let snapshot = m.snapshot();
+
+        // ドラッグ中の状態（矩形選択が全部を書き換えた想定）。
+        m.replace_selection([0, 1, 2]);
+        m.clear_checks();
+        m.set_focus(0);
+
+        m.restore(&snapshot);
+        assert_eq!(m.selected_indices(), vec![3, 6]);
+        assert_eq!(m.checked_indices(), vec![1]);
+        assert_eq!(m.current(), Some(6));
+        assert_eq!(m.anchor(), Some(6));
+    }
+
+    #[test]
+    fn restore_drops_state_that_fell_out_of_range() {
+        let mut m = manager(10);
+        m.select_single(8);
+        m.set_checked(9, true);
+        let snapshot = m.snapshot();
+        // 控えたあとに一覧が縮んだ（ドラッグ中の差し替え）。
+        m.set_count(5);
+        m.restore(&snapshot);
+        assert!(m.selected_indices().is_empty());
+        assert!(m.checked_indices().is_empty());
+        assert_eq!(m.current(), None);
+        assert_eq!(m.anchor(), None);
     }
 
     #[test]

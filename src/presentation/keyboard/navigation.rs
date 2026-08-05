@@ -861,9 +861,13 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         }
 
-        // 内部 D&D（#587）進行中の Esc はドラッグ中止のみ（終了確認を出さない）。キャプチャを
-        // 解放すると `WM_CAPTURECHANGED`→`cancel_drag` がソースビューで走る。
-        if crate::presentation::itemviews::item_list_view::is_drag_in_progress() {
+        // 内部 D&D（#587）/ ラバーバンド矩形選択（#838）進行中の Esc はドラッグ中止のみ
+        // （終了確認を出さない）。キャプチャを解放すると `WM_CAPTURECHANGED` がそのビューで走り、
+        // `cancel_drag` / `rubber_band::cancel` が状態を畳む。**このフィルタはビューの
+        // `WM_KEYDOWN` より前に走る**ので、ビュー内の Esc 分岐だけでは終了確認を止められない。
+        if crate::presentation::itemviews::item_list_view::is_drag_in_progress()
+            || crate::presentation::itemviews::item_list_view::is_rubber_band_in_progress()
+        {
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             }

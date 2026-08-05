@@ -21,6 +21,39 @@ pub struct Rect {
     pub height: i32,
 }
 
+/// 2 点から矩形を作り、負の幅・高さを正の向きへ畳む（#838 ラバーバンドのドラッグ方向吸収）。
+///
+/// 幅・高さは最低 1px にする。水平/垂直にだけ動かしたドラッグ（片方が 0px）でも、掴んだ位置の
+/// 行・セルを交差判定の対象に残すため。
+pub fn rect_from_points(a: (i32, i32), b: (i32, i32)) -> Rect {
+    normalize_rect(Rect {
+        x: a.0,
+        y: a.1,
+        width: b.0 - a.0,
+        height: b.1 - a.1,
+    })
+}
+
+/// 負の幅・高さを正の向きへ畳み、最低 1px を保証する。
+fn normalize_rect(rect: Rect) -> Rect {
+    let (x, width) = if rect.width < 0 {
+        (rect.x + rect.width, -rect.width)
+    } else {
+        (rect.x, rect.width)
+    };
+    let (y, height) = if rect.height < 0 {
+        (rect.y + rect.height, -rect.height)
+    } else {
+        (rect.y, rect.height)
+    };
+    Rect {
+        x,
+        y,
+        width: width.max(1),
+        height: height.max(1),
+    }
+}
+
 pub use super::columns::ColumnId;
 
 /// 1 列の定義。幅はスケール後のピクセル値。列の種別は [`ColumnId`]（列レジストリ #887）で表す。
@@ -398,6 +431,84 @@ impl Layouter {
         offset.clamp(0, self.max_scroll_offset())
     }
 
+    /// ビューポート座標の矩形 `rect` と交差する表示順インデックスを昇順で返す（#838 ラバーバンド）。
+    ///
+    /// `rect` は負の `width`/`height`（右下→左上のドラッグ）を許容し、内部で正規化する。幅・高さは
+    /// 最低 1px として扱うため、水平/垂直にだけ動かしたドラッグでも掴んだ位置の行が取れる。
+    ///
+    /// モードごとの判定:
+    ///
+    /// - **Detail**: y 方向の交差だけで判定し、x は見ない。詳細表示は行が横一杯を占める見た目
+    ///   （選択ハイライトも行全体）で、列幅より右の余白から始めたドラッグでも Explorer は行を
+    ///   選択するため。ヘッダー領域は行が無いので自然に外れる。
+    /// - **Grid**: セル矩形との交差（x・y 両方）。セル幅の整数倍に満たない右余白は列数
+    ///   [`Self::columns_per_row`] でクランプされ、存在しないセルを拾わない。
+    pub fn indices_in_rect(&self, rect: Rect) -> Vec<usize> {
+        let rect = normalize_rect(rect);
+        match self.mode {
+            LayoutMode::Detail => self.indices_in_rect_detail(rect),
+            LayoutMode::Grid => self.indices_in_rect_grid(rect),
+        }
+    }
+
+    /// 行ベース（Detail/Tree）の矩形交差。y 方向のみで判定する。
+    fn indices_in_rect_detail(&self, rect: Rect) -> Vec<usize> {
+        let row_h = self.metrics.row_height;
+        if self.item_count == 0 || row_h <= 0 {
+            return Vec::new();
+        }
+        // ビューポート座標 → ヘッダー直下を 0 とするコンテンツ座標。ヘッダー領域には行が
+        // 描かれないため、先にビューポート座標でヘッダー下端へクランプする（クランプ前に
+        // コンテンツ座標へ移すと、スクロール中はヘッダーに隠れた上方の行を拾ってしまう）。
+        let header_h = self.metrics.header_height;
+        let top_client = rect.y.max(header_h);
+        let bottom_client = (rect.y + rect.height).max(header_h);
+        if bottom_client <= top_client {
+            return Vec::new();
+        }
+        let top = top_client - header_h + self.scroll_offset;
+        let bottom = bottom_client - header_h + self.scroll_offset;
+        let first = (top / row_h) as usize;
+        let last_inclusive = ((bottom - 1) / row_h) as usize;
+        if first >= self.item_count {
+            return Vec::new();
+        }
+        (first..=last_inclusive.min(self.item_count - 1)).collect()
+    }
+
+    /// グリッドの矩形交差。セル行 × セル列の直積のうち、件数内のインデックスを昇順で返す。
+    fn indices_in_rect_grid(&self, rect: Rect) -> Vec<usize> {
+        let (cell_w, cell_h) = (self.grid.cell_width, self.grid.cell_height);
+        if self.item_count == 0 || cell_w <= 0 || cell_h <= 0 {
+            return Vec::new();
+        }
+        let top = rect.y + self.scroll_offset;
+        let bottom = top + rect.height;
+        let right = rect.x + rect.width;
+        if bottom <= 0 || right <= 0 {
+            return Vec::new();
+        }
+        let cols = self.columns_per_row();
+        let first_row = (top.max(0) / cell_h) as usize;
+        let last_row = ((bottom - 1) / cell_h) as usize;
+        let first_col = (rect.x.max(0) / cell_w) as usize;
+        let last_col = ((right - 1) / cell_w) as usize;
+        if first_col >= cols {
+            return Vec::new();
+        }
+        let last_col = last_col.min(cols - 1);
+        let mut out = Vec::new();
+        for row in first_row..=last_row {
+            for col in first_col..=last_col {
+                let index = row * cols + col;
+                if index < self.item_count {
+                    out.push(index);
+                }
+            }
+        }
+        out
+    }
+
     /// ビューポート座標 `x` がどの列に属するかを返す。列幅外なら `None`。
     pub fn hit_test_column(&self, x: i32) -> Option<usize> {
         if x < 0 {
@@ -662,6 +773,162 @@ mod tests {
         assert_eq!(l.hit_test_column(549), Some(3));
         assert_eq!(l.hit_test_column(550), None);
         assert_eq!(l.hit_test_column(-1), None);
+    }
+
+    // ============================================================
+    // 矩形交差（#838 ラバーバンド選択）
+    // ============================================================
+
+    #[test]
+    fn rect_from_points_normalizes_drag_direction() {
+        // 左上 → 右下。
+        assert_eq!(
+            rect_from_points((10, 20), (50, 80)),
+            Rect {
+                x: 10,
+                y: 20,
+                width: 40,
+                height: 60
+            }
+        );
+        // 右下 → 左上（負の幅・高さ）でも同じ矩形になる。
+        assert_eq!(
+            rect_from_points((50, 80), (10, 20)),
+            Rect {
+                x: 10,
+                y: 20,
+                width: 40,
+                height: 60
+            }
+        );
+        // 動いていない方向も 1px 残す（水平ドラッグで掴んだ行を取りこぼさない）。
+        assert_eq!(
+            rect_from_points((30, 40), (90, 40)),
+            Rect {
+                x: 30,
+                y: 40,
+                width: 60,
+                height: 1
+            }
+        );
+    }
+
+    #[test]
+    fn indices_in_rect_detail_covers_crossed_rows() {
+        let l = layouter(); // ヘッダー24・行高20・100件
+        // ヘッダー直下から 2 行分（y 24..64）。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 24), (100, 63))),
+            vec![0, 1]
+        );
+        // 行の途中から途中へ跨ぐと、掛かった行がすべて入る。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 35), (100, 70))),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn indices_in_rect_detail_ignores_x() {
+        let l = layouter();
+        // 列合計幅は 550。その右の余白だけを縦にドラッグしても行は取れる（Explorer 準拠）。
+        assert!(
+            l.hit_test(700, 30).is_none(),
+            "余白なのでヒットテストは None"
+        );
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((600, 24), (700, 63))),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn indices_in_rect_detail_respects_scroll_and_header() {
+        let mut l = layouter();
+        l.set_scroll_offset(40); // 2 行分スクロール
+        // ヘッダー直下は index 2。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 24), (100, 43))),
+            vec![2]
+        );
+        // ヘッダーに掛かる部分は行が無いので、行領域に入った分だけが対象。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 0), (100, 43))),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn indices_in_rect_detail_clamps_to_item_count() {
+        let mut l = Layouter::new(metrics());
+        l.set_item_count(3);
+        l.set_viewport_height(224);
+        // 3 行(60px)より下まで伸ばしても末尾で止まる。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 24), (100, 500))),
+            vec![0, 1, 2]
+        );
+        // 行のない下方だけを囲むと空。
+        assert!(
+            l.indices_in_rect(rect_from_points((10, 200), (100, 300)))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn indices_in_rect_detail_empty_when_no_items() {
+        let mut l = Layouter::new(metrics());
+        l.set_viewport_height(224);
+        assert!(
+            l.indices_in_rect(rect_from_points((0, 0), (500, 500)))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn indices_in_rect_grid_covers_crossed_cells() {
+        let l = grid_layouter(); // セル100x120・3列・10件
+        // 1 セル目だけを囲む。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 10), (90, 100))),
+            vec![0]
+        );
+        // 列 0..1 × 行 0..1 の 4 セル。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 10), (110, 130))),
+            vec![0, 1, 3, 4]
+        );
+    }
+
+    #[test]
+    fn indices_in_rect_grid_excludes_untouched_columns() {
+        let l = grid_layouter();
+        // 列 2 のみを縦に貫く（行 0..1）。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((210, 10), (290, 130))),
+            vec![2, 5]
+        );
+        // セル幅の整数倍を超えた右余白（x >= 300）だけでは何も取れない。
+        assert!(
+            l.indices_in_rect(rect_from_points((310, 10), (340, 130)))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn indices_in_rect_grid_respects_scroll_and_item_count() {
+        let mut l = grid_layouter();
+        l.set_scroll_offset(120); // 1 セル行分
+        // ビューポート上端は 2 セル行目（index 3..5）。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((0, 0), (299, 10))),
+            vec![3, 4, 5]
+        );
+        // 末尾セル行は 10 件で頭打ち（index 9 まで。row 3 は col 0 のみ）。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((0, 0), (299, 300))),
+            vec![3, 4, 5, 6, 7, 8, 9]
+        );
     }
 
     // ============================================================

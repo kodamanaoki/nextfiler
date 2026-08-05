@@ -11,7 +11,7 @@
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::ItemModel;
 use crate::application::name_matcher::NameMatcher;
-use crate::presentation::itemviews::selection_manager::SelectionManager;
+use crate::presentation::itemviews::selection_manager::{SelectionManager, SelectionSnapshot};
 
 /// フォーカス移動を伴うキー入力の抽象。ビューが仮想キーコードから変換する。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -139,6 +139,60 @@ impl ItemListController {
     pub fn on_empty_click(sel: &mut SelectionManager) -> InputOutcome {
         sel.clear_selection();
         sel.clear_checks();
+        InputOutcome {
+            repaint: true,
+            ensure_visible: None,
+        }
+    }
+
+    /// ラバーバンド（余白からのドラッグ矩形）による選択（#838）。`rect_indices` は
+    /// [`Layouter::indices_in_rect`](crate::presentation::itemviews::layouter::Layouter::indices_in_rect)
+    /// が返す、矩形と交差する表示順インデックス（昇順）。
+    ///
+    /// `base` は Ctrl 併用（加算）のときだけ `Some`：ドラッグ開始時点の選択・チェックへ矩形を
+    /// **加える**。`None`（無修飾）なら矩形の内容で置き換える。ドラッグ中は毎回この関数で
+    /// 「開始時点 + 現在の矩形」を作り直すため、矩形を縮めて外れた行は元の状態へ戻る。
+    ///
+    /// チェック（＝ファイル操作の対象集合）は Shift / Ctrl クリック（#600・[`Self::on_row_click`]）と
+    /// 同じくハイライト選択へ連動させる。連動させないと、矩形で囲んだ行が選択表示されているのに
+    /// コピー・削除の対象にならない（対象が空でフォーカス 1 件へ落ちる）。`..` は連動でもチェック
+    /// しない。
+    ///
+    /// フォーカス・アンカーは矩形の先頭行へ置く（矩形が空なら、無修飾のときだけ解除）。ドラッグ中に
+    /// スクロールを起こしたくないため `ensure_visible` は返さない。
+    pub fn on_rubber_band(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        rect_indices: &[usize],
+        base: Option<&SelectionSnapshot>,
+    ) -> InputOutcome {
+        // ハイライト選択: 加算なら開始時点との和、置換なら矩形のみ。
+        let mut selected = rect_indices.to_vec();
+        if let Some(base) = base {
+            selected.extend(base.selected.iter().copied());
+        }
+        sel.replace_selection(selected);
+
+        // チェックも同じ規則で作り直す（加算のベースは開始時点のチェック集合）。
+        sel.clear_checks();
+        if let Some(base) = base {
+            for &i in &base.checked {
+                sel.set_checked(i, true);
+            }
+        }
+        for &i in rect_indices {
+            if !is_protected(model, i) {
+                sel.set_checked(i, true);
+            }
+        }
+
+        match rect_indices.first() {
+            Some(&first) => sel.set_focus(first),
+            // 矩形が空になった無修飾ドラッグは余白クリックと同じ状態（選択もフォーカスも無し）へ。
+            // 加算中は開始時点のフォーカスを保つ。
+            None if base.is_none() => sel.clear_selection(),
+            None => {}
+        }
         InputOutcome {
             repaint: true,
             ensure_visible: None,
@@ -893,5 +947,108 @@ mod tests {
             },
         );
         assert_eq!(sel.checked_indices(), vec![2]);
+    }
+
+    // ─── ラバーバンド矩形選択（#838） ───────────────────────────────
+    //
+    // 幾何（矩形 → インデックス）は `Layouter::indices_in_rect` 側のテストが持つ。ここは
+    // 「交差したインデックス」を選択・チェック・フォーカスへどう反映するかだけを固定する。
+
+    #[test]
+    fn rubber_band_replaces_the_selection_and_mirrors_it_to_checks() {
+        let (mut sel, m) = setup(6);
+        let outcome = ItemListController::on_rubber_band(&mut sel, &m, &[2, 3, 4], None);
+        assert_eq!(sel.selected_indices(), vec![2, 3, 4]);
+        // チェック（＝ファイル操作の対象）はハイライト選択へ連動する（#600 のクリック規約と同じ）。
+        assert_eq!(sel.checked_indices(), vec![2, 3, 4]);
+        // フォーカス・アンカーは矩形の先頭行。
+        assert_eq!(sel.current(), Some(2));
+        assert_eq!(sel.anchor(), Some(2));
+        // ドラッグ中にスクロールを起こさないため可視追従は要求しない。
+        assert_eq!(
+            outcome,
+            InputOutcome {
+                repaint: true,
+                ensure_visible: None
+            }
+        );
+    }
+
+    #[test]
+    fn rubber_band_shrinking_drops_rows_that_left_the_rect() {
+        let (mut sel, m) = setup(6);
+        ItemListController::on_rubber_band(&mut sel, &m, &[1, 2, 3], None);
+        // 矩形を縮める（毎回作り直すので、外れた行は選択・チェックとも落ちる）。
+        ItemListController::on_rubber_band(&mut sel, &m, &[1], None);
+        assert_eq!(sel.selected_indices(), vec![1]);
+        assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    #[test]
+    fn rubber_band_never_checks_the_parent_entry() {
+        let (mut sel, m) = setup(6);
+        // 表示順 0 は `..`。ハイライトはされるがチェックはされない。
+        ItemListController::on_rubber_band(&mut sel, &m, &[0, 1], None);
+        assert_eq!(sel.selected_indices(), vec![0, 1]);
+        assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    #[test]
+    fn rubber_band_with_ctrl_adds_to_the_starting_selection() {
+        let (mut sel, m) = setup(8);
+        // ドラッグ開始前に 5 を選択・チェックしておく。
+        ItemListController::on_row_click(&mut sel, &m, 5, false, false);
+        sel.set_checked(5, true);
+        let base = sel.snapshot();
+
+        ItemListController::on_rubber_band(&mut sel, &m, &[1, 2], Some(&base));
+        assert_eq!(
+            sel.selected_indices(),
+            vec![1, 2, 5],
+            "開始時点の選択に加わる"
+        );
+        assert_eq!(sel.checked_indices(), vec![1, 2, 5]);
+
+        // 矩形を縮めても、開始時点の 5 は残る（矩形から外れた 2 だけが戻る）。
+        ItemListController::on_rubber_band(&mut sel, &m, &[1], Some(&base));
+        assert_eq!(sel.selected_indices(), vec![1, 5]);
+        assert_eq!(sel.checked_indices(), vec![1, 5]);
+    }
+
+    #[test]
+    fn rubber_band_with_ctrl_keeps_base_checks_outside_the_rect() {
+        let (mut sel, m) = setup(8);
+        // 手で付けたチェック（ハイライト選択とは独立）も加算のベースとして保たれる。
+        sel.set_checked(6, true);
+        let base = sel.snapshot();
+        ItemListController::on_rubber_band(&mut sel, &m, &[1], Some(&base));
+        assert_eq!(sel.checked_indices(), vec![1, 6]);
+        assert_eq!(sel.selected_indices(), vec![1]);
+    }
+
+    #[test]
+    fn rubber_band_empty_rect_clears_when_not_additive() {
+        let (mut sel, m) = setup(6);
+        ItemListController::on_row_click(&mut sel, &m, 3, false, false);
+        sel.set_checked(3, true);
+        // 行に触れない余白だけのドラッグ＝余白クリックと同じ状態へ。
+        ItemListController::on_rubber_band(&mut sel, &m, &[], None);
+        assert!(sel.selected_indices().is_empty());
+        assert!(sel.checked_indices().is_empty());
+        assert_eq!(sel.current(), None);
+        assert_eq!(sel.anchor(), None);
+    }
+
+    #[test]
+    fn rubber_band_empty_rect_keeps_the_base_when_additive() {
+        let (mut sel, m) = setup(6);
+        ItemListController::on_row_click(&mut sel, &m, 3, false, false);
+        sel.set_checked(3, true);
+        let base = sel.snapshot();
+        ItemListController::on_rubber_band(&mut sel, &m, &[], Some(&base));
+        assert_eq!(sel.selected_indices(), vec![3]);
+        assert_eq!(sel.checked_indices(), vec![3]);
+        // 加算中はフォーカスも開始時点のまま。
+        assert_eq!(sel.current(), Some(3));
     }
 }
