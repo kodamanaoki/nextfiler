@@ -47,8 +47,10 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
   - [`post_app_message`] … `PostMessageW`（非同期）。背景スレッド → UI の通知全般。
   - [`send_app_message`] … `SendMessageW`（同期）。UIスレッド上の子ウィンドウ → 親ウィンドウの通知専用
     （宛先が常に有効）。`CloseTab` / `TabSelected`（タブコントロール）・`ShowCommandOverflow`
-    （コマンドバー）・`BreadcrumbSegmentClicked` / `BreadcrumbEditRequested` /
-    `BreadcrumbFlyoutRequested`（パンくず）の 6 バリアントが使う。
+    （コマンドバー）・`BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`（パンくず）の
+    5 バリアントが使う。**例外はパンくずの `BreadcrumbFlyoutRequested`（#825）で、子ウィンドウ
+    起点だが投函する**——親の処理がそのバーの状態を書き換えるため、同期にすると `wnd_proc` が
+    握っている `&mut BreadcrumbState` の内側で同じ状態をもう一度可変借用することになる。
   - [`send_key_event_via`] … `KeyboardStateProvider` 抽象経由で `KeyEvent` を同期送信（テスト可能化）。
     同じく `WM_APP_DISPATCH` の同期配送だが、モックへ差し替えられるよう [`send_app_message`] は経由しない。
 - 受信は `app_messages::handle` が [`from_lparam`] で所有権をちょうど 1 回だけ回収し、
@@ -95,7 +97,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `ShowCommandOverflow` | `{ x, y }` | Send | コマンドバーの「…」押下（#677）。メニュー構築は i18n とコマンド可否を握る親側の責務のため、画面座標を添えて親へ依頼する |
 | `BreadcrumbSegmentClicked` | `{ segment_index }` | Send | パンくずのセグメントクリック（#676）。`BreadcrumbBarOperation::segment_target` で移動先を引く |
 | `BreadcrumbEditRequested` | — | Send | パンくずの空白部クリック（#676）。編集モード（COMBOBOX）へ切り替える |
-| `BreadcrumbFlyoutRequested` | `{ segment_index, x, y }` | Send | パンくずのシェブロン（`segment_index = Some(i)`）または「…」（`None`）の押下（#825）。親が子フォルダーを非同期に取り、`TreeExpandComplete` で戻ってからフライアウトを開く。「…」は手元のセグメント列で作れるため同期 |
+| `BreadcrumbFlyoutRequested` | `{ segment_index, x, y }` | Post | パンくずのシェブロン（`segment_index = Some(i)`）または「…」（`None`）の押下（#825）。親が子フォルダーを非同期に取り、`TreeExpandComplete` で戻ってからフライアウトを開く（「…」は手元のセグメント列で作れるため列挙なしで即開く）。**子ウィンドウ起点だが Post** ＝ 親の処理がバーの状態を書き換えるため、同期にすると `wnd_proc` の `&mut BreadcrumbState` と二重借用になる |
 | `SyncTree` | — | Post | ツリービュー同期・リフレッシュ要求 |
 | `ApplyTheme` | — | Post | テーマ適用処理 |
 | `SettingsChanged` | — | Post | 設定変更の反映通知 |
@@ -337,8 +339,8 @@ match app_msg { /* バリアントごとに分岐 */ }
 
 `send_key_event_via` は `KeyboardStateProvider` 抽象経由で送るため、テスト時はモックの
 `send_message` が送信を記録できる。子ウィンドウ起点の同期メッセージ（`CloseTab` / `TabSelected` /
-`ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested` /
-`BreadcrumbFlyoutRequested`）は [`send_app_message`] を直接使う。
+`ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`）は
+[`send_app_message`] を直接使う（`BreadcrumbFlyoutRequested` だけは上表のとおり投函）。
 
 **参照:** [`src/presentation/key_event_filter.rs`](../../src/presentation/key_event_filter.rs) /
 [`src/presentation/keyboard/handlers/global.rs`](../../src/presentation/keyboard/handlers/global.rs)

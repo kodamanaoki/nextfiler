@@ -26,7 +26,7 @@
 //! 並んでいるセグメント項目が既に果たしている。
 
 use super::CLASS_NAME;
-use super::event_handler::{FlyoutOrigin, FlyoutRequest, flyout_request, send_flyout_request};
+use super::event_handler::{FlyoutOrigin, FlyoutRequest, flyout_request, post_flyout_request};
 use super::state::{BreadcrumbState, HitZone};
 use crate::presentation::accessibility::bar::{
     self, BarAccess, BarItem, BarSignature, BarSnapshot, ItemStateInput,
@@ -182,7 +182,7 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
                 AppMessage::BreadcrumbSegmentClicked { segment_index },
             );
         }
-        Send::Flyout(request) => send_flyout_request(parent, request),
+        Send::Flyout(request) => post_flyout_request(parent, request),
     }
     true
 }

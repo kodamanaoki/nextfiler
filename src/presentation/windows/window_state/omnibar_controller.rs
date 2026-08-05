@@ -274,9 +274,19 @@ impl OmnibarController {
         if !still_same {
             return;
         }
-        // 失敗（アクセス拒否・キャンセル・通信断）は空一覧として扱う。メニューには「子フォルダーが
-        // ありません」が出るので、無反応にはならない。
-        let dirs = result.unwrap_or_default();
+        // 列挙の失敗（アクセス拒否・通信断）は**空一覧として扱わない**。「サブフォルダーは
+        // ありません」と出すと、読めなかっただけのフォルダーを「空」と偽って伝えてしまう。
+        // キャンセルは押した本人の操作（次のシェブロンを押した）の結果なので黙って捨てる
+        // ——ただしキャンセル時は pending も同時に差し替わるので、通常は上の job_id 照合で
+        // 弾かれてここへは来ない。
+        let dirs = match result {
+            Ok(dirs) => dirs,
+            Err(crate::domain::error::AppError::OperationCancelled) => return,
+            Err(error) => {
+                Self::notify_error(state, window, &error);
+                return;
+            }
+        };
         let children = flyout_children(&pending.target, &dirs, FLYOUT_ITEM_LIMIT);
         Self::show_flyout_menu(state, window, children, pending.anchor);
     }

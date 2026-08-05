@@ -1,5 +1,7 @@
 use super::state::{BreadcrumbState, HitZone};
-use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, post_app_message, send_app_message,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, PtInRect};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -143,13 +145,13 @@ pub(crate) unsafe fn handle_lbutton_up(
             // シェブロンのクリック → その階層の子フォルダーのフライアウト（#825）
             (Some(HitZone::Chevron(p)), HitZone::Chevron(r)) if p == r => {
                 if let Some(request) = flyout_request(state, window, FlyoutOrigin::Chevron(p)) {
-                    send_flyout_request(parent, request);
+                    post_flyout_request(parent, request);
                 }
             }
             // 「…」のクリック → 省略された祖先のフライアウト（#825）
             (Some(HitZone::Overflow), HitZone::Overflow) => {
                 if let Some(request) = flyout_request(state, window, FlyoutOrigin::Overflow) {
-                    send_flyout_request(parent, request);
+                    post_flyout_request(parent, request);
                 }
             }
             // 空白部のクリック → 編集モードへ（Explorer / Files と同じ）。
@@ -171,7 +173,7 @@ pub(crate) enum FlyoutOrigin {
     Overflow,
 }
 
-/// フライアウトを開く要求（[`send_flyout_request`] へ渡す）。
+/// フライアウトを開く要求（[`post_flyout_request`] へ渡す）。
 pub(crate) struct FlyoutRequest {
     /// 子を出す対象セグメント。`None` は「…」（省略された祖先）。
     pub segment_index: Option<usize>,
@@ -183,7 +185,7 @@ pub(crate) struct FlyoutRequest {
 ///
 /// アンカーは矩形の**左下**をスクリーン座標へ写したもので、メニューは帯の直下へ開く。
 /// 矩形が無い（畳まれた祖先・右端で潰れたシェブロン・省略なし）なら開く位置が決まらないので
-/// `None`。送信と分けてあるのは、バーの状態を借用したまま親へ同期送信しないため
+/// `None`。送信と分けてあるのは、バーの状態を借用したまま親へ送らないため
 /// （親はこの通知の中でこのバーを読み書きする）。
 pub(crate) fn flyout_request(
     state: &BreadcrumbState,
@@ -212,8 +214,14 @@ pub(crate) fn flyout_request(
 
 /// フライアウトの表示を親へ依頼する。子一覧の取得は親（`OmnibarController`）が非同期に
 /// 投げるので、ここで渡すのは対象と位置だけ。
-pub(crate) fn send_flyout_request(parent: HWND, request: FlyoutRequest) {
-    send_app_message(
+///
+/// 他の子ウィンドウ起点の通知と違い、**同期送信（`send_app_message`）ではなく投函する**。
+/// 親の処理はこのバーの状態を書き換える（取得待ちのシェブロンを押下状態にする）ので、同期に
+/// すると `wnd_proc` が握っている `&mut BreadcrumbState` の内側で同じ状態がもう一度可変借用
+/// される。投函なら `wnd_proc` が戻ってから処理されるため、その入れ子が構造的に起きない。
+/// フライアウト自体もともと非同期（子一覧の列挙を待つ）なので、1 メッセージ分の遅れは見えない。
+pub(crate) fn post_flyout_request(parent: HWND, request: FlyoutRequest) {
+    post_app_message(
         parent,
         AppMessage::BreadcrumbFlyoutRequested {
             segment_index: request.segment_index,

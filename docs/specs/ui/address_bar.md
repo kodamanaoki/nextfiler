@@ -212,7 +212,9 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 固まります。ツリー展開と**同じジョブ・同じ Concurrent レーン・同じ通知経路**へ相乗りし、宛先だけを
 `ExpansionTarget::BreadcrumbFlyout` で区別します（[async_message_flow.md](../../architecture/async_message_flow.md) §2）。
 
-1. シェブロン押下 → `BreadcrumbFlyoutRequested { segment_index: Some(i), x, y }`
+1. シェブロン押下 → `BreadcrumbFlyoutRequested { segment_index: Some(i), x, y }` を**投函**
+   （他の子ウィンドウ起点の通知と違い同期送信しない。親が待機中のシェブロン表示のためにバーの
+   状態を書き換えるので、同期だと `wnd_proc` の `&mut BreadcrumbState` と二重借用になる）
 2. `OmnibarController` が `Navigator::resolve_fs`（＝`FileSystemRouter`）で FS を解決し、
    `request_tree_expansion` を投入。**待っている間はそのシェブロンを押下状態で描く**（UI は
    止めないので、これが唯一の手掛かり）
@@ -227,6 +229,9 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
   列挙は要りません。
 - 項目は最大 100 件（`FLYOUT_ITEM_LIMIT`）。超過分は無効項目で残り件数を示します（黙って切ると
   「全部出ている」と誤読されます）。0 件のときも無効項目で「サブフォルダーはありません」と出します。
+- **列挙が失敗したときは空一覧として開きません**。アクセス拒否や通信断を「サブフォルダーは
+  ありません」と出すと、読めなかっただけのフォルダーを空だと偽って伝えることになるため、
+  `ErrorPresenter` へ回します。
 - 項目のアイコンは Fluent の `Folder` グリフを `MenuBuilder::add_icon_item` で載せます（#678 と同じ
   経路。ハイコントラストではアイコンなし, #1110）。
 
