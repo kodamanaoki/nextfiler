@@ -53,7 +53,7 @@ enum ItemKind {
 /// 公開順インデックスを [`ItemKind`] へ写す。
 fn item_kind_of(index: usize) -> ItemKind {
     let segment = index / 2;
-    if index % 2 == 0 {
+    if index.is_multiple_of(2) {
         ItemKind::Segment(segment)
     } else {
         ItemKind::Chevron(segment)
@@ -192,6 +192,36 @@ pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     bar::on_get_object(hwnd, wparam, ACCESS)
 }
 
+/// 前回通知時から変わっていれば WinEvent を送る。毎メッセージ後に呼ぶ前提。
+pub(super) fn notify_changes(hwnd: HWND) {
+    let events = {
+        let Some(state) = (unsafe { live_state(hwnd) }) else {
+            return;
+        };
+        let current = BarSignature {
+            // ナビゲートするとセグメント列が丸ごと入れ替わる。同じ深さの別フォルダーへ
+            // 移った場合も名前が変わるので、この版数で捉えられる。シェブロンは 1 セグメントに
+            // 1 つで名前もセグメント名から作るため、ラベル列だけで child id の指す先が定まる。
+            structure: bar::digest(state.segments.iter().map(|s| s.label.as_str())),
+            // セグメントは常に移動できるが、**シェブロンは矩形の有無で可否が変わる**（帯の幅が
+            // 縮んで祖先が畳まれると開けなくなる, #825）。ここを 0 に固定すると、支援技術は
+            // 「押せます」と言ったままのシェブロンを持ち続ける。
+            states: bar::digest(
+                (0..state.segments.len())
+                    .map(|i| layout_of(state, i).and_then(|l| l.chevron_rect).is_some()),
+            ),
+            item_count: state.segments.len() * 2,
+            focused: None,
+            selected: None,
+            bar_focused: bar::has_focus(hwnd),
+        };
+        bar::events_for(current, &mut state.last_a11y)
+    };
+    // 借用を手放してから送る。WinEvent フックはインプロセスで同期的に走り得るため、
+    // クライアントがこのバーを読み返しても状態を二重借用しない。
+    bar::emit(hwnd, events);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,34 +253,4 @@ mod tests {
             assert_eq!(seen_chevrons, expected, "segments={segments}");
         }
     }
-}
-
-/// 前回通知時から変わっていれば WinEvent を送る。毎メッセージ後に呼ぶ前提。
-pub(super) fn notify_changes(hwnd: HWND) {
-    let events = {
-        let Some(state) = (unsafe { live_state(hwnd) }) else {
-            return;
-        };
-        let current = BarSignature {
-            // ナビゲートするとセグメント列が丸ごと入れ替わる。同じ深さの別フォルダーへ
-            // 移った場合も名前が変わるので、この版数で捉えられる。シェブロンは 1 セグメントに
-            // 1 つで名前もセグメント名から作るため、ラベル列だけで child id の指す先が定まる。
-            structure: bar::digest(state.segments.iter().map(|s| s.label.as_str())),
-            // セグメントは常に移動できるが、**シェブロンは矩形の有無で可否が変わる**（帯の幅が
-            // 縮んで祖先が畳まれると開けなくなる, #825）。ここを 0 に固定すると、支援技術は
-            // 「押せます」と言ったままのシェブロンを持ち続ける。
-            states: bar::digest(
-                (0..state.segments.len())
-                    .map(|i| layout_of(state, i).and_then(|l| l.chevron_rect).is_some()),
-            ),
-            item_count: state.segments.len() * 2,
-            focused: None,
-            selected: None,
-            bar_focused: bar::has_focus(hwnd),
-        };
-        bar::events_for(current, &mut state.last_a11y)
-    };
-    // 借用を手放してから送る。WinEvent フックはインプロセスで同期的に走り得るため、
-    // クライアントがこのバーを読み返しても状態を二重借用しない。
-    bar::emit(hwnd, events);
 }
