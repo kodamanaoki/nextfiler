@@ -83,6 +83,11 @@ impl FileExecuteController {
     ///
     /// 起動しない 3 条件（未登録・フォルダー・非ローカル）はいずれもトーストで返す。無反応に
     /// すると「キーが効いていない」のか「そういう仕様」なのか利用者に区別が付かない。
+    ///
+    /// 文言に「設定 > 一般 > ビューア」のような**誘導先は入れない**。トーストの幅は固定
+    /// （実測 480px @144dpi）で、超えた分は省略記号で切られる——実機で
+    /// 「ビューアアプリが登録されていません（設定 > 一般 > ビュ…」と肝心の誘導先が
+    /// 読めなくなった。登録場所は設定ダイアログを開けばツリーに見える。
     pub fn handle_view_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
