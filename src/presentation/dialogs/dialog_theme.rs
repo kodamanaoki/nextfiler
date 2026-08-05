@@ -451,7 +451,14 @@ pub fn on_ctl_color(host: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) ->
         && class_name_of(ctl).eq_ignore_ascii_case("EDIT");
 
     match ctl_color_fill(p.is_dark, message, is_edit) {
-        CtlColorFill::Field => Some(fill_field(hdc, &p, is_enabled(ctl))),
+        CtlColorFill::Field => {
+            // 有効／無効を見るのは `WM_CTLCOLORSTATIC` へ化けて来た EDIT だけ。EDIT・LISTBOX が
+            // 自分のメッセージで来ている間は有効として塗る（`WM_CTLCOLORLISTBOX` は無効でも
+            // `WM_CTLCOLORSTATIC` に化けないので、ここで `is_enabled` を見ると無効な LISTBOX の
+            // 文字色が #903 から変わってしまう）。
+            let enabled = message != WM_CTLCOLORSTATIC || is_enabled(ctl);
+            Some(fill_field(hdc, &p, enabled))
+        }
         CtlColorFill::Window => {
             unsafe {
                 let _ = SetBkMode(hdc, TRANSPARENT);
@@ -480,10 +487,11 @@ pub fn on_ctl_color(host: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) ->
 
 /// ダイアログの地を塗るブラシ（`WM_CTLCOLORSTATIC` / `WM_CTLCOLORBTN` の戻り値）。
 ///
-/// ライトは `GetSysColorBrush` のシステムブラシを返す。[`window_brush`] のキャッシュは
-/// [`publish`] で作り直されると古いハンドルが `DeleteObject` されるため、開いたままのライト
-/// ダイアログが握り続けても安全なシステムブラシを使う（ダークは元から同じ寿命の問題を
-/// 抱えるが、色はキャッシュにしか無い）。
+/// ライトは [`window_brush`] のキャッシュではなく `GetSysColorBrush` を返す。キャッシュの
+/// ブラシは [`publish`] が [`CacheKey`] の変化を見て作り直すまで組み立て時の `GetSysColor` の
+/// 値を保持するのに対し、システムブラシは常に現在のシステム色で塗る。ライトの地は
+/// `COLOR_WINDOW` そのもの（[`DialogPalette::build`]）なので、追随の遅れる余地がないほうを採る。
+/// ダークの地はシステム色から導けないため、キャッシュのブラシを使うほかない。
 pub fn static_bg_brush(p: &DialogPalette) -> HBRUSH {
     if p.is_dark {
         window_brush(true)
