@@ -117,9 +117,52 @@ fn cursor_client(hwnd: HWND) -> Option<(i32, i32)> {
     Some((pt.x, pt.y))
 }
 
+/// `ViewState` の借用を手放した**あと**に行う Win32 側の後始末（#838）。
+///
+/// タイマー API とキャプチャ解放を借用中に呼ばないための受け渡し。とくに `ReleaseCapture` は
+/// **同期で `WM_CAPTURECHANGED` を送る**ため、`&mut ViewState` を持ったまま呼ぶとハンドラが
+/// `state_mut` で同じ状態への 2 本目の可変参照を作ってしまう。
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Post {
+    /// 何もしない。
+    Nothing,
+    /// 端に入った: 自動スクロールタイマーを張る。
+    StartScroll,
+    /// 端から出た: 自動スクロールタイマーを止める。
+    StopScroll,
+    /// ドラッグを破棄した: タイマー停止・キャプチャ解放・再描画。
+    Discarded,
+}
+
+/// [`Post`] を実行する。借用スコープを抜けてから呼ぶこと。
+fn run_post(hwnd: HWND, post: Post) {
+    unsafe {
+        match post {
+            Post::Nothing => {}
+            Post::StartScroll => {
+                SetTimer(
+                    Some(hwnd),
+                    AUTOSCROLL_TIMER_ID,
+                    AUTOSCROLL_INTERVAL_MS,
+                    None,
+                );
+            }
+            Post::StopScroll => {
+                let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
+            }
+            Post::Discarded => {
+                let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
+                // 誘発される `WM_CAPTURECHANGED`→[`cancel`] は `active` が既に `None` なので no-op。
+                let _ = ReleaseCapture();
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+}
+
 /// ドラッグ中のマウス移動。矩形を更新して選択へ反映し、端では自動スクロールを回す。
 pub(super) fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
-    let (start_scroll, stop_scroll) = {
+    let post = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
@@ -130,57 +173,65 @@ pub(super) fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         };
         band.cur = POINT { x, y };
         let prev_dir = std::mem::replace(&mut band.autoscroll_dir, dir);
-        apply(hwnd, state);
-        (dir != 0 && dir != prev_dir, dir == 0 && prev_dir != 0)
-    };
-    unsafe {
-        if start_scroll {
-            SetTimer(
-                Some(hwnd),
-                AUTOSCROLL_TIMER_ID,
-                AUTOSCROLL_INTERVAL_MS,
-                None,
-            );
-        } else if stop_scroll {
-            let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
+        // 破棄したらタイマーは張らない（`active` が無いのに共有タイマーだけが回り続けるため）。
+        if apply(hwnd, state) {
+            Post::Discarded
+        } else if dir != 0 && dir != prev_dir {
+            Post::StartScroll
+        } else if dir == 0 && prev_dir != 0 {
+            Post::StopScroll
+        } else {
+            Post::Nothing
         }
-    }
+    };
+    run_post(hwnd, post);
 }
 
 /// `AUTOSCROLL_TIMER_ID` の発火をラバーバンドとして処理したなら `true`。進行中でなければ
 /// `false` を返し、呼び出し側は D&D の自動スクロール（[`dnd::on_autoscroll_tick`]）へ回す。
 pub(super) fn on_autoscroll_tick(hwnd: HWND) -> bool {
-    let Some(state) = (unsafe { state_mut(hwnd) }) else {
-        return false;
+    let post = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return false;
+        };
+        let Some(dir) = state.rubber.active.as_ref().map(|b| b.autoscroll_dir) else {
+            return false;
+        };
+        if dir == 0 {
+            return true; // ラバーバンド中ではあるが端から離れている（タイマーは次の移動で止まる）。
+        }
+        let cmd = if dir < 0 {
+            SB_LINEUP.0 as u32
+        } else {
+            SB_LINEDOWN.0 as u32
+        };
+        handle_vscroll(hwnd, state, cmd);
+        // 内容が動いた＝起点（コンテンツ座標に固定）に対する矩形が伸びる。カーソルは動いていない
+        // ので `cur` はそのまま使う。
+        if apply(hwnd, state) {
+            Post::Discarded
+        } else {
+            Post::Nothing
+        }
     };
-    let Some(dir) = state.rubber.active.as_ref().map(|b| b.autoscroll_dir) else {
-        return false;
-    };
-    if dir == 0 {
-        return true; // ラバーバンド中ではあるが端から離れている（タイマーは次の移動で止まる）。
-    }
-    let cmd = if dir < 0 {
-        SB_LINEUP.0 as u32
-    } else {
-        SB_LINEDOWN.0 as u32
-    };
-    handle_vscroll(hwnd, state, cmd);
-    // 内容が動いた＝起点（コンテンツ座標に固定）に対する矩形が伸びる。カーソルは動いていない
-    // ので `cur` はそのまま使う。
-    apply(hwnd, state);
+    run_post(hwnd, post);
     // 通常スクロールと同じ scroll activity として扱い、ロール解決の pause/resume に乗せる。
     on_scroll_activity(hwnd);
     true
 }
 
 /// 現在の矩形から選択を作り直し、再描画を要求する。
-fn apply(hwnd: HWND, state: &mut ViewState) {
+///
+/// ドラッグ中に一覧の並びが変わっていたら `active` を落として `true`（＝破棄した）を返す。
+/// Win32 側の後始末（タイマー停止・キャプチャ解放）は呼び出し側が借用を手放してから
+/// [`run_post`] で行う。
+fn apply(hwnd: HWND, state: &mut ViewState) -> bool {
     // 並びが変わっていたら、この先の `base` / `restore` はもう別の項目を指す。
-    if discard_if_list_changed(hwnd, state) {
-        return;
+    if take_if_list_changed(state) {
+        return true;
     }
     let Some(band) = state.rubber.active.as_ref() else {
-        return;
+        return false;
     };
     let rect = rect_from_points(
         (band.anchor_x, band.anchor_client_y(state)),
@@ -195,9 +246,11 @@ fn apply(hwnd: HWND, state: &mut ViewState) {
     if let Some(model) = state.model.as_deref() {
         ItemListController::on_rubber_band(&mut state.selection, model, &indices, base.as_ref());
     }
+    // `InvalidateRect` は `WM_PAINT` をキューに積むだけで再入しないため、借用中でも安全。
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
+    false
 }
 
 /// ドラッグを確定する（`WM_LBUTTONUP`）。選択はそのまま残す。`(x, y)` は離した位置
@@ -225,50 +278,56 @@ pub(super) fn finish(hwnd: HWND, x: i32, y: i32) {
 /// 進行中でなければ何もしない（`ReleaseCapture` 由来の再入で二重実行されても安全）。
 pub(super) fn cancel(hwnd: HWND) {
     // `WM_CAPTURECHANGED` は D&D の終了でも届くため、**進行中を確かめてからタイマーへ触れる**。
-    // 先に `stop_autoscroll` すると、ラバーバンドと共有している `AUTOSCROLL_TIMER_ID` を
-    // D&D の自動スクロール中に横から止めてしまう。
-    let Some(state) = (unsafe { state_mut(hwnd) }) else {
-        return;
+    // 先に止めると、ラバーバンドと共有している `AUTOSCROLL_TIMER_ID` を D&D の自動スクロール
+    // 中に横から止めてしまう。
+    let was_active = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        match state.rubber.active.take() {
+            Some(band) => {
+                // 並びが変わった後は復元しない（写しは古い表示 index なので、別項目を選択・
+                // チェックしてしまう）。live selection は安定 ID で再マップ済みなのでそのまま
+                // 残すのが正しい。
+                if band.structure_epoch == state.selection.structure_epoch() {
+                    state.selection.restore(&band.restore);
+                }
+                true
+            }
+            None => false,
+        }
     };
-    let Some(band) = state.rubber.active.take() else {
+    if !was_active {
         return;
-    };
-    // 並びが変わった後は復元しない（写しは古い表示 index なので、別項目を選択・チェックして
-    // しまう）。live selection は安定 ID で再マップ済みなのでそのまま残すのが正しい。
-    if band.structure_epoch == state.selection.structure_epoch() {
-        state.selection.restore(&band.restore);
     }
+    // 借用を手放してからタイマーを止める。`ReleaseCapture` はここでは呼ばない: この関数は
+    // キャプチャ喪失後（`WM_CAPTURECHANGED`）か、呼び出し側が解放済みの Esc から来るため、
+    // ここで解放すると**キャプチャを奪った側**のキャプチャを落としかねない。
     stop_autoscroll(hwnd);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
 }
 
-/// ドラッグ中に一覧の並びが変わっていたら、矩形だけを畳んでドラッグを打ち切る（#838）。
-/// 打ち切ったら `true`。
+/// ドラッグ中に一覧の並びが変わっていたら `active` を落とす（#838）。落としたら `true`。
 ///
 /// **現在の選択には触らない。** live selection は安定 ID で再マップ済みで正しく、ズレているのは
 /// `base` / `restore`（開始時点の表示 index の写し）だけだからで、ここで復元・加算すると
 /// ユーザーが見ていない項目を選択・チェックしてしまう（チェックはそのままコピー・削除の対象に
-/// なる）。キャプチャも手放し、以後の `WM_MOUSEMOVE` は通常の hover 追跡へ戻す。
-fn discard_if_list_changed(hwnd: HWND, state: &mut ViewState) -> bool {
+/// なる）。
+///
+/// ここでは**状態を落とすだけ**で Win32 には触れない。タイマー停止・キャプチャ解放は
+/// 呼び出し側が借用を手放してから [`run_post`] で行う（`Post::Discarded`）。
+fn take_if_list_changed(state: &mut ViewState) -> bool {
     let changed = state
         .rubber
         .active
         .as_ref()
         .is_some_and(|b| b.structure_epoch != state.selection.structure_epoch());
-    if !changed {
-        return false;
+    if changed {
+        state.rubber.active = None;
     }
-    state.rubber.active = None;
-    stop_autoscroll(hwnd);
-    unsafe {
-        // `ReleaseCapture` は `WM_CAPTURECHANGED`→[`cancel`] を誘発するが、`active` を先に
-        // 落としてあるので no-op になる。
-        let _ = ReleaseCapture();
-        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
-    }
-    true
+    changed
 }
 
 /// 自動スクロールのタイマーを止める。確定・中断の双方から呼ぶ。
