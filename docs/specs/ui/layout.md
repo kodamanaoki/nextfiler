@@ -75,6 +75,17 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 セクションの `title_key`（`menu-*`）から、各メニュー項目の文言は `command_registry` の `menu_key`
 から i18n で解決します。
 
+項目の状態は**メニューを開くたび**に `WM_INITMENUPOPUP`（`main_window/lifecycle.rs`）で付け直します。
+`StatusUiController::menu_command_context` が組み立てた 1 つの `CommandContext` から、実行可否を
+`command_registry::apply_menu_enable`（#876）が、トグル項目のチェックマークを `apply_menu_check`
+（#1266）が反映します。チェックを持つのは `Command::checked` を
+持つコマンド＝表示メニューの `IDM_VIEW_TREE` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` /
+`IDM_VIEW_PREVIEW` の 4 つです。状態はウィンドウ全体（ツリー / プレビュー）・アクティブペイン
+（表示モード）・カレントフォルダー（隠しファイル）と持ち主が異なるため、コマンド実行時ではなく
+開く直前に引き直します（実行時に更新すると、ペイン・タブ・フォルダーの切替で取り残される）。
+ポップアップに無い id への `EnableMenuItem` / `CheckMenuItem` は no-op なので、開いたサブメニューの
+項目だけが実際に更新されます。
+
 ### 2.3 ヘッダー帯（Omnibar 行 + コマンドバー行）
 
 2 行をまとめて 1 枚の「帯」として扱い、Windows 11 の Mica を透かします（#822）。総高さは

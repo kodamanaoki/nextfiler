@@ -318,8 +318,13 @@ pub unsafe fn handle(
                 // 同じ `CommandContext`・同じレジストリで判定し、開いたサブメニューに含まれる
                 // 文脈依存コマンド（コピー / 移動 / 削除 / 名前の変更 / すべて選択 / 新規フォルダー）
                 // だけを灰色化する（そのサブメニューに無い id への `EnableMenuItem` は no-op）。
-                let ctx = StatusUiController::command_context(state);
+                let ctx = StatusUiController::menu_command_context(state);
                 crate::presentation::command_registry::apply_menu_enable(hmenu, &ctx);
+                // トグル項目（ツリー / グリッド / 隠しファイル / プレビュー）の現在状態を
+                // チェックマークへ反映する（#1266）。状態はペイン・タブ・フォルダー単位で
+                // 変わるので、実行時ではなくメニューを開くこの瞬間に同じ `CommandContext` から
+                // 付け直す（そのサブメニューに無い id への `CheckMenuItem` は no-op）。
+                crate::presentation::command_registry::apply_menu_check(hmenu, &ctx);
             }
             Some(LRESULT(0))
         }

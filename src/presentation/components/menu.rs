@@ -565,6 +565,32 @@ mod tests {
         }
     }
 
+    /// チェック状態を持つコマンド（#1266）がメニューバーに載っていること。
+    ///
+    /// 反映は `WM_INITMENUPOPUP` で開いたサブメニューへ `CheckMenuItem` を当てる形なので、
+    /// メニューバーに無いコマンドに `checked` を付けても状態はどこにも出ない（`hmenu` に無い
+    /// id への `CheckMenuItem` は no-op）。定義だけ足して掲載を忘れる、を防ぐ。
+    #[test]
+    fn checkable_commands_are_listed_in_the_menubar() {
+        use crate::presentation::command_registry::COMMANDS;
+
+        let listed: Vec<usize> = MENUBAR
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .filter_map(|n| match n {
+                MenuNode::Item(id) => Some(*id),
+                MenuNode::Separator => None,
+            })
+            .collect();
+        for c in COMMANDS.iter().filter(|c| c.checked.is_some()) {
+            assert!(
+                listed.contains(&c.id),
+                "checked を持つコマンド id {} がメニューバーに載っていない",
+                c.id
+            );
+        }
+    }
+
     /// `IDM_*` がマクロの外で定義されていないこと（#1015）。
     ///
     /// マクロの外に `pub const IDM_FOO: usize = 126;` と書くと [`ALL_MENU_IDS`] に載らず、

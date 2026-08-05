@@ -1,12 +1,13 @@
 use super::WindowState;
 use super::{
     disk_space, file_operation_controller::FileOperationController, state::FocusedPane,
-    tree_controller::TreeController,
+    tree_controller::TreeController, view_settings_controller::ViewSettingsController,
 };
 use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toolbar::CommandContext;
+use crate::presentation::itemviews::item_list_view::ViewMode;
 use crate::presentation::utils::{
     SelectionSummary, format_disk_free_total, format_size, local_disk_query_path,
     spawn_disk_free_total,
@@ -460,6 +461,11 @@ impl StatusUiController {
     /// あれはフォーカスがツリーにあるときツリーのノードを対象にするので、ここでリストだけを
     /// 見るとボタンが「押せないのにメニューからは実行できる」状態になる。パスや名前は要らない
     /// ため、有無の判定だけで済ませる。
+    ///
+    /// トグル項目の現在状態（#1266）は**埋めない**（`false` のまま）。この関数は選択行が動く
+    /// たびに呼ばれる（`update_command_states`）ので、config 読み取りを伴う解決をここへ入れる
+    /// と矢印キー 1 打ごとに UI スレッドでファイル I/O が走る。チェック表示が要るメニューは
+    /// [`menu_command_context`](Self::menu_command_context) を使う。
     pub(crate) fn command_context(state: &WindowState) -> CommandContext {
         let Some(pane) = state
             .ui
@@ -504,6 +510,37 @@ impl StatusUiController {
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
             can_go_back: pane.active_tab().navigator.can_go_back(),
             can_go_forward: pane.active_tab().navigator.can_go_forward(),
+            // トグルの現在状態（#1266）はここでは取らない（上のコメント参照）。
+            tree_visible: false,
+            grid_view: false,
+            show_hidden: false,
+            preview_visible: false,
+        }
+    }
+
+    /// メニュー用の文脈。[`command_context`](Self::command_context) に、トグル項目の現在状態
+    /// （#1266）を足して返す。`WM_INITMENUPOPUP` から呼ぶ。
+    ///
+    /// 状態は**それぞれの持ち主から毎回引き直す**（ツリー / プレビューはウィンドウ、表示モードは
+    /// アクティブペインのビュー、隠しファイルはカレントフォルダーの解決値）。メニューを開くたびに
+    /// ここを通るので、ペイン / タブ / フォルダーを切り替えてもチェック表示が取り残されない。
+    /// 隠しファイルの解決は config 読み取りを伴うが、メニューを開く頻度なら払ってよい。
+    pub(crate) fn menu_command_context(state: &WindowState) -> CommandContext {
+        let list_view = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .and_then(|p| p.active_tab().list_view.as_ref());
+        CommandContext {
+            tree_visible: state.ui.layout_state.show_tree_view,
+            // 表示モードはアクティブペインのアクティブタブのビューが持つ（#535）。ビュー未初期化
+            // （タブ生成直後）は詳細扱い＝チェック無しにする。
+            grid_view: list_view.and_then(|lv| lv.view_mode()) == Some(ViewMode::Grid),
+            // 隠しファイル表示はフォルダー単位（#835）。トグルの反転元と同じ読み取りを使う。
+            show_hidden: ViewSettingsController::current_show_hidden(state),
+            preview_visible: state.ui.layout_state.preview_visible,
+            ..Self::command_context(state)
         }
     }
 
@@ -586,6 +623,35 @@ mod tests {
         let contexts = toolbar.contexts.clone();
         state.ui.ui_components.toolbar = Some(Box::new(toolbar));
         contexts
+    }
+
+    /// トグル項目の現在状態（#1266）を運ぶのはメニュー用の文脈だけで、選択のたびに走る
+    /// `command_context` は埋めないこと。
+    ///
+    /// 隠しファイルの解決は config 読み取りを伴うため、ホットパスへ混ざると矢印キー 1 打ごとに
+    /// UI スレッドでファイル I/O が走る。「メニューでは付く」ことと「ホットパスでは取らない」
+    /// ことは同時に固定しないと、どちらか一方だけの実装へ戻ってしまう。
+    #[test]
+    fn only_the_menu_context_carries_toggle_states() {
+        let mut state = create_test_state();
+        state.ui.layout_state.show_tree_view = true;
+        state.ui.layout_state.preview_visible = true;
+
+        let hot = StatusUiController::command_context(&state);
+        assert!(
+            !hot.tree_visible && !hot.preview_visible,
+            "選択のたびに走る文脈はトグル状態を埋めない"
+        );
+
+        let menu = StatusUiController::menu_command_context(&state);
+        assert!(
+            menu.tree_visible && menu.preview_visible,
+            "メニュー用の文脈は現在のトグル状態を運ぶ"
+        );
+        assert_eq!(
+            menu.has_parent, hot.has_parent,
+            "実行可否の判定材料は両者で同じ（menu 側は command_context を土台にする）"
+        );
     }
 
     /// ツリーへフォーカスが移っただけ（選択は動かない）でも、コマンド可否が
