@@ -83,9 +83,7 @@ fn handler_text_color<T: DialogHandler>(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
-    use windows::Win32::Graphics::Gdi::{
-        COLOR_WINDOW, GetSysColorBrush, HDC, SetBkColor, SetBkMode, TRANSPARENT,
-    };
+    use windows::Win32::Graphics::Gdi::{HDC, SetBkColor, SetBkMode, TRANSPARENT};
     use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
 
     let state_ptr =
@@ -104,11 +102,7 @@ fn handler_text_color<T: DialogHandler>(
         SetTextColor(hdc, color);
         SetBkColor(hdc, palette.window_bg);
     }
-    Some(LRESULT(if palette.is_dark {
-        dialog_theme::window_brush(true).0 as isize
-    } else {
-        unsafe { GetSysColorBrush(COLOR_WINDOW) }.0 as isize
-    }))
+    Some(LRESULT(dialog_theme::static_bg_brush(&palette).0 as isize))
 }
 
 /// # Safety
@@ -146,8 +140,10 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         return LRESULT(-1);
     }
 
-    // WM_CTLCOLOR*: ダークテーマでは暗色ブラシを返す（#903）。
-    // ライトテーマでは従来どおり、ラベル等の背景をダイアログ背景色（COLOR_WINDOW）に統一する。
+    // WM_CTLCOLOR*: ダークテーマでは暗色ブラシを返す（#903）。ライトテーマでもラベル等の
+    // 背景はダイアログ背景色（COLOR_WINDOW）へ統一する（既定処理は COLOR_BTNFACE で灰色の
+    // 帯になる）。明暗の分岐は `dialog_theme::on_ctl_color` が一手に持つ——ここに同じ分岐を
+    // 置くと、コンテナ用サブクラス側と 2 か所へ増えて片方だけ直す事故が起きる（#1263）。
     if matches!(
         message,
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
@@ -161,16 +157,6 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         }
         if let Some(res) = dialog_theme::on_ctl_color(window, message, wparam, lparam) {
             return res;
-        }
-        if message == WM_CTLCOLORSTATIC {
-            use windows::Win32::Graphics::Gdi::{
-                COLOR_WINDOW, GetSysColorBrush, HDC, SetBkMode, TRANSPARENT,
-            };
-            let hdc = HDC(wparam.0 as *mut _);
-            unsafe {
-                let _ = SetBkMode(hdc, TRANSPARENT);
-                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
-            }
         }
     }
 
