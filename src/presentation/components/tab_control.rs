@@ -404,9 +404,15 @@ impl TabControlOperation for TabControl {
 
     fn set_current_sel(&mut self, index: usize) {
         if index < self.state.items.len() {
+            // 送る（#1257）のは選択が**変わった**ときだけ。同じ index の押し直しでも送ると、
+            // `update_active_tab_text` がキャプション更新のたびにこれを呼ぶため、手で送った
+            // 位置が背景の列挙完了で巻き戻る。
+            let changed = self.state.selected_index != Some(index);
             self.state.selected_index = Some(index);
-            // キーボード（`Ctrl+Tab` 等）で選ばれたタブが窓の外なら送る（#1257）。
-            self.scroll_into_view(index);
+            if changed {
+                // キーボード（`Ctrl+Tab` 等）で選ばれたタブが窓の外なら送る。
+                self.scroll_into_view(index);
+            }
             self.invalidate();
         }
     }
@@ -1188,6 +1194,30 @@ mod tests {
         tc.set_current_sel(0);
         assert!(fully_visible(&tc, 0));
         assert_eq!(tc.state.scroll_x, 0, "先頭タブなら送りも先頭へ戻る");
+    }
+
+    /// 選択が**変わっていない**押し直しでは送らない（#1257）。
+    ///
+    /// `update_active_tab_text` はキャプションを差し替えるたびに `set_current_sel` を同じ
+    /// index で呼ぶ。ここで送ると、手で送った位置が背景の列挙完了のたびに巻き戻る。
+    #[test]
+    fn re_asserting_the_same_selection_does_not_rewind_the_scroll() {
+        let mut tc = overflowing_bar();
+        tc.set_current_sel(0);
+        assert_eq!(tc.state.scroll_x, 0);
+
+        // 手で末尾まで送る。
+        let max = tc.state.geometry.max_scroll;
+        assert!(scroll::set_scroll(&mut tc.state, max));
+
+        // キャプション更新の経路（`set_item_text` → `set_current_sel` の押し直し）。
+        tc.set_item_text(0, "Renamed");
+        tc.set_current_sel(0);
+        assert_eq!(tc.state.scroll_x, max, "送った位置が巻き戻った");
+
+        // 選択が動いたときは従来どおり送る。
+        tc.set_current_sel(1);
+        assert!(fully_visible(&tc, 1));
     }
 
     /// 帯が広がって溢れが解消したら、送りは 0 に戻る（#1257）。
