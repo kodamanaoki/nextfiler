@@ -79,6 +79,30 @@ fn visible_band(hwnd: HWND) -> (RECT, RECT) {
     (client, band)
 }
 
+/// タブの矩形を窓で切り取る（#1257）。
+///
+/// 支援技術へ渡す矩形は**描画・マウスのヒットテストと同じ境界**にする。切り取らずに渡すと、
+/// 共通プロバイダの `accHitTest` は項目を先頭から走査する（タブが付属物より前に並ぶ）ため、
+/// シェブロンの裏へ一部だけ残ったタブがシェブロンより先にヒットし、`accLocation` も付属物の
+/// 下まで広がった境界を報告する。
+///
+/// 窓に掛からないタブは幅 0 になり、`PtInRect` に勝てなくなる。`rect: None` にはしない —
+/// 共通プロバイダの `accLocation` は `None` をバー全体へフォールバックさせるので、かえって
+/// 大きく嘘をつく。
+fn clip_to_band(rect: RECT, band: RECT) -> RECT {
+    // 帯より窓が広い/反転した並びでも `clamp` が panic しないよう先に畳む。
+    let (band_left, band_right) = (band.left, band.right.max(band.left));
+    let (band_top, band_bottom) = (band.top, band.bottom.max(band.top));
+    let left = rect.left.clamp(band_left, band_right);
+    let top = rect.top.clamp(band_top, band_bottom);
+    RECT {
+        left,
+        top,
+        right: rect.right.clamp(band_left, band_right).max(left),
+        bottom: rect.bottom.clamp(band_top, band_bottom).max(top),
+    }
+}
+
 /// タブの可視と、端に着いたシェブロンの可否を並べたもの。
 ///
 /// [`snapshot`] が報告する `OFFSCREEN` / `UNAVAILABLE` と、変化通知の版数
@@ -136,7 +160,11 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
         .into_iter()
         .map(|action| match action {
             ItemAction::SelectTab(index) => {
-                let rect = state.layouts.get(index).map(|l| l.tab_rect);
+                // 描画と同じ境界で公開する（窓の外にはみ出した部分は渡さない）。
+                let rect = state
+                    .layouts
+                    .get(index)
+                    .map(|l| clip_to_band(l.tab_rect, band));
                 let selected = state.selected_index == Some(index);
                 BarItem {
                     name: state.items[index].caption.clone(),
@@ -187,6 +215,7 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
             // 同じだけ支援技術にも伝える。
             ItemAction::Scroll(dir) => {
                 let rect = scroll::button_rect(dir, state.client_width, state.dpi);
+                let enabled = chevron_enabled[usize::from(dir == ScrollDir::Right)];
                 BarItem {
                     name: match dir {
                         ScrollDir::Left => crate::fl!("acc-name-tab-scroll-left"),
@@ -196,14 +225,18 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                     state: bar::item_state(ItemStateInput {
                         focusable: true,
                         bar_focused,
-                        available: chevron_enabled[usize::from(dir == ScrollDir::Right)],
+                        available: enabled,
                         pressed: state.pressed_scroll == Some(dir),
                         on_screen: intersects(client, rect),
                         bar_visible,
                         ..Default::default()
                     }),
                     rect: Some(rect),
-                    action: Some(press.clone()),
+                    // 端に着いたら既定アクションごと落とす。共通プロバイダは
+                    // 「アクションを持たない項目＝無効なボタン」として `accDoDefaultAction` を
+                    // `S_FALSE` で断る。`UNAVAILABLE` と言いながら押せるアクションを見せると、
+                    // 支援技術からは「成功したのに何も起きない」状態になる。
+                    action: enabled.then(|| press.clone()),
                 }
             }
         })
@@ -227,14 +260,21 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
             None => return false,
             // スクロール（#1257）は親へ知らせるものが無い（帯の中で完結する）。
             Some(ItemAction::Scroll(dir)) => {
+                // 端に着いていたら**失敗**を返す。`snapshot` 側で既定アクションごと落として
+                // あるので通常はここへ届かないが、成否を可否と同じ 1 つの条件から出しておく
+                // （「成功したのに何も起きない」が起きえない形にする）。
+                if !scroll::can_scroll(&state.geometry, state.scroll_x, *dir) {
+                    return false;
+                }
                 let delta = scroll::step_delta(&state.layouts, &state.geometry, *dir);
-                if scroll::set_scroll(state, state.scroll_x + delta) {
+                let moved = scroll::set_scroll(state, state.scroll_x + delta);
+                if moved {
                     unsafe {
                         let _ =
                             windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                     }
                 }
-                return true;
+                return moved;
             }
             Some(ItemAction::NewTab) => {
                 let ctrl_id = unsafe {
@@ -268,8 +308,18 @@ pub(super) fn notify_changes(hwnd: HWND) {
             return;
         };
         let (on_screen, chevron_enabled) = item_states(state, band);
+        let actions = item_actions(state.items.len(), state.geometry.overflow);
         let current = BarSignature {
-            structure: bar::digest(state.items.iter().map(|i| i.caption.as_str())),
+            // **公開する child の並びそのもの**を版数にする。キャプションだけだと、溢れの
+            // 有無でシェブロン 2 件が出入りしても値が変わらず（#1257）、`EVENT_OBJECT_REORDER`
+            // が飛ばないまま支援技術が古い child id 列を握り続ける。
+            structure: bar::digest(actions.iter().map(|action| match action {
+                ItemAction::SelectTab(i) => state.items[*i].caption.as_str(),
+                // キャプションと衝突しないよう、付属物には識別子を割り当てる。
+                ItemAction::NewTab => "\u{0}new-tab",
+                ItemAction::Scroll(ScrollDir::Left) => "\u{0}scroll-left",
+                ItemAction::Scroll(ScrollDir::Right) => "\u{0}scroll-right",
+            })),
             // タブに可否の概念は無い（常に切り替えられる）。+ ボタン（#679）も常に押せる。
             // 変わるのは横スクロール（#1257）まわり — 端に着いたシェブロンの可否と、送りで
             // 出入りするタブの可視。**報告する値そのもの**を版数にするので、ただのリサイズや
@@ -277,7 +327,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
             states: bar::digest(on_screen.into_iter().chain(chevron_enabled)),
             // 付属物のぶんだけ多い。スナップショットの件数と食い違うと、可否変化の通知が
             // 末尾の child id へ届かなくなる。
-            item_count: item_actions(state.items.len(), state.geometry.overflow).len(),
+            item_count: actions.len(),
             focused: state.selected_index,
             selected: state.selected_index,
             bar_focused: bar::has_focus(hwnd),
@@ -382,6 +432,69 @@ mod tests {
     #[test]
     fn a_bar_without_tabs_still_offers_the_new_tab_button() {
         assert_eq!(item_actions(0, false), vec![ItemAction::NewTab]);
+    }
+
+    /// 支援技術へ渡す矩形は窓で切り取る（#1257, PR#1265 レビュー指摘）。
+    ///
+    /// 共通プロバイダの `accHitTest` は項目を**先頭から**走査し、タブは付属物より前に並ぶ。
+    /// 切り取らずに渡すと、シェブロンの裏へ一部だけ残ったタブがシェブロンより先にヒットする。
+    #[test]
+    fn the_rect_handed_to_assistive_tech_stops_at_the_viewport() {
+        let band = RECT {
+            left: 45,
+            top: 0,
+            right: 160,
+            bottom: 30,
+        };
+
+        // まるごと窓の中なら素通し。
+        assert_eq!(clip_to_band(rect(60, 140), band), rect(60, 140));
+
+        // 左右に食み出したぶんは落とす。
+        assert_eq!(clip_to_band(rect(-20, 90), band), rect(45, 90));
+        assert_eq!(clip_to_band(rect(120, 250), band), rect(120, 160));
+
+        // 窓に掛からないタブは幅 0 ＝ `PtInRect` に勝てない（`None` にするとプロバイダが
+        // バー全体へフォールバックしてしまうので、潰した矩形を渡す）。
+        let hidden = clip_to_band(rect(-120, -20), band);
+        assert_eq!(hidden.right - hidden.left, 0);
+        assert!(hidden.left >= band.left && hidden.right <= band.right);
+        let hidden = clip_to_band(rect(200, 300), band);
+        assert_eq!(hidden.right - hidden.left, 0);
+
+        // 窓が潰れていても矩形は反転しない（`clamp` の panic 条件でもある）。
+        let empty = RECT {
+            left: 60,
+            right: 40,
+            ..band
+        };
+        let clipped = clip_to_band(rect(0, 100), empty);
+        assert!(clipped.left <= clipped.right && clipped.top <= clipped.bottom);
+    }
+
+    /// 溢れの有無で公開する child の並びが変われば `structure` も変わる（#1257, PR#1265）。
+    ///
+    /// キャプションだけの版数だと、シェブロン 2 件の出入りで `EVENT_OBJECT_REORDER` が飛ばず、
+    /// 支援技術が古い child id 列を握り続ける。
+    #[test]
+    fn the_structure_signature_notices_the_chevrons_coming_and_going() {
+        let captions = ["A", "B", "C"];
+        let structure =
+            |overflow: bool| {
+                bar::digest(item_actions(captions.len(), overflow).iter().map(
+                    |action| match action {
+                        ItemAction::SelectTab(i) => captions[*i],
+                        ItemAction::NewTab => "\u{0}new-tab",
+                        ItemAction::Scroll(ScrollDir::Left) => "\u{0}scroll-left",
+                        ItemAction::Scroll(ScrollDir::Right) => "\u{0}scroll-right",
+                    },
+                ))
+            };
+        assert_ne!(
+            structure(true),
+            structure(false),
+            "シェブロンが出入りしても版数が同じ ＝ reorder が飛ばない"
+        );
     }
 
     #[test]
