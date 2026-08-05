@@ -155,6 +155,10 @@ impl SettingsPanel for BookmarkPanel {
         DialogHelper::apply_font_to_controls(self.container, &ALL_IDS, font);
     }
 
+    fn forwards_commands(&self) -> bool {
+        true
+    }
+
     fn on_command(&self, window: HWND, id: i32) -> bool {
         match id {
             ID_BM_BTN_ADD => {

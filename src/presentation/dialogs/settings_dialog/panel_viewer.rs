@@ -19,10 +19,14 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use super::layout::scale_to_dpi as s;
 use super::panel::SettingsPanel;
 
-pub const ID_VIEWER_DESC_LABEL: i32 = 900;
-pub const ID_VIEWER_COMMAND_LABEL: i32 = 901;
-pub const ID_VIEWER_COMMAND_EDIT: i32 = 902;
-pub const ID_VIEWER_BTN_BROWSE: i32 = 903;
+// コントロール id はパネルごとに 100 番台の帯を分ける（900 番台はクラウドが使用中）。
+// 各コントロールは自パネルのコンテナの子なので `GetDlgItem` は帯が重なっても引けるが、
+// **`WM_COMMAND` をダイアログ本体へ転送するパネル**では id がダイアログ全体で一意でないと、
+// `DialogState::on_command` のパネル走査が別パネルの id を掴みうる。
+pub const ID_VIEWER_DESC_LABEL: i32 = 1000;
+pub const ID_VIEWER_COMMAND_LABEL: i32 = 1001;
+pub const ID_VIEWER_COMMAND_EDIT: i32 = 1002;
+pub const ID_VIEWER_BTN_BROWSE: i32 = 1003;
 
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 56);
 const LABEL: (i32, i32, i32, i32) = (16, 80, 200, 20);
@@ -134,6 +138,10 @@ impl SettingsPanel for ViewerPanel {
 
     fn apply_font(&self, font: HFONT) {
         DialogHelper::apply_font_to_controls(self.container, &ALL_IDS, font);
+    }
+
+    fn forwards_commands(&self) -> bool {
+        true
     }
 
     fn on_command(&self, window: HWND, id: i32) -> bool {

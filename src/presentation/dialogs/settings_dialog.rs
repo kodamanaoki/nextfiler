@@ -320,7 +320,7 @@ impl DialogState {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let old_proc = unsafe { GetPropW(window, w!("bm_panel_old_proc")).0 as isize };
+        let old_proc = unsafe { GetPropW(window, w!("panel_old_proc")).0 as isize };
 
         if message == WM_COMMAND
             && let Ok(parent) = unsafe { GetParent(window) }
@@ -357,24 +357,24 @@ impl DialogHandler for DialogState {
                 self.hwnd_tree = hwnd_tree;
                 self.panels = panels;
 
-                // ボタンを持つパネルは、パネル内の WM_COMMAND をダイアログ本体へ転送する
-                // ようサブクラス化する（登録フォルダ=6 の追加/削除/並べ替え、ビューア=11 の
-                // 「参照…」）。これを忘れるとコマンドはコンテナ止まりで、ボタンを押しても
-                // `DialogState::on_command` に届かず**無反応**になる（#855）。
+                // ボタンを持つパネル（登録フォルダの追加/削除/並べ替え、ビューアの「参照…」）は
+                // パネル内の WM_COMMAND をダイアログ本体へ転送するようサブクラス化する。
+                // 対象は index の直書きではなく各パネル自身の申告（`forwards_commands`）で決める
+                // ——パネルを足すときに直す場所を 1 か所に保つため（#855）。
                 // プロパティはウィンドウごとに独立なので、同じ名前を使い回してよい。
-                for idx in [6, 11] {
-                    let panel = self.panels[idx].container();
+                for panel in self.panels.iter().filter(|p| p.forwards_commands()) {
+                    let container = panel.container();
                     let old_proc = unsafe {
                         SetWindowLongPtrW(
-                            panel,
+                            container,
                             GWLP_WNDPROC,
                             Self::panel_subclass_proc as *const () as usize as isize,
                         )
                     };
                     unsafe {
                         let _ = SetPropW(
-                            panel,
-                            w!("bm_panel_old_proc"),
+                            container,
+                            w!("panel_old_proc"),
                             Some(HANDLE(old_proc as *mut _)),
                         );
                     }
