@@ -203,10 +203,7 @@ mod tests {
     #[test]
     fn unc_paths_are_passed_through_unchanged() {
         let command_line = command_line_for("notepad.exe", Path::new(r"\\server\share\a.txt"));
-        assert_eq!(
-            text(&command_line),
-            r#"notepad.exe "\\server\share\a.txt""#
-        );
+        assert_eq!(text(&command_line), r#"notepad.exe "\\server\share\a.txt""#);
     }
 
     /// 妥当な UTF-16 でないファイル名（未対のサロゲート）も欠落させない。

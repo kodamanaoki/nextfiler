@@ -388,12 +388,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         menu::IDM_FILE_EXECUTE,
         Category::FileOps,
     ),
-    c(
-        "view",
-        Scope::Any,
-        menu::IDM_FILE_VIEW,
-        Category::FileOps,
-    ),
+    c("view", Scope::Any, menu::IDM_FILE_VIEW, Category::FileOps),
     c(
         "duplicate",
         Scope::Any,
