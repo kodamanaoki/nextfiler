@@ -1355,7 +1355,11 @@ pub fn apply_menu_check(hmenu: HMENU, ctx: &CommandContext) {
         let Some(checked) = c.checked else {
             continue;
         };
-        let flag = if checked(ctx) { MF_CHECKED } else { MF_UNCHECKED };
+        let flag = if checked(ctx) {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
         unsafe {
             CheckMenuItem(hmenu, c.id as u32, MF_BYCOMMAND.0 | flag.0);
         }
@@ -1694,7 +1698,10 @@ mod tests {
     /// 述語（`Command::checked`）とテストが同じ入力から出発するように、状態の持ち込み方を
     /// この 1 表に集約する。項目ごとに別々の ctx を手で組むと、述語を取り違えていても
     /// （例: プレビューの項目にグリッドの述語）両方 true の ctx で緑になってしまう。
-    const CHECK_TOGGLES: &[(usize, fn(&mut CommandContext))] = &[
+    /// 「その状態だけ」を立てる書き換え。
+    type ToggleSetter = fn(&mut CommandContext);
+
+    const CHECK_TOGGLES: &[(usize, ToggleSetter)] = &[
         (menu::IDM_VIEW_TREE, |c| c.tree_visible = true),
         (menu::IDM_VIEW_GRID, |c| c.grid_view = true),
         (menu::IDM_VIEW_SHOW_HIDDEN, |c| c.show_hidden = true),
