@@ -1,12 +1,13 @@
 use super::WindowState;
 use super::{
     disk_space, file_operation_controller::FileOperationController, state::FocusedPane,
-    tree_controller::TreeController,
+    tree_controller::TreeController, view_settings_controller::ViewSettingsController,
 };
 use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toolbar::CommandContext;
+use crate::presentation::itemviews::item_list_view::ViewMode;
 use crate::presentation::utils::{
     SelectionSummary, format_disk_free_total, format_size, local_disk_query_path,
     spawn_disk_free_total,
@@ -454,12 +455,16 @@ impl StatusUiController {
         }
     }
 
-    /// コマンドの実行可否の判定材料を集める。
+    /// コマンドの実行可否とトグル状態（#1266）の判定材料を集める。
     ///
     /// 「操作対象があるか」は `FileOperationController::get_selected_items` と**同じ規則**で数える。
     /// あれはフォーカスがツリーにあるときツリーのノードを対象にするので、ここでリストだけを
     /// 見るとボタンが「押せないのにメニューからは実行できる」状態になる。パスや名前は要らない
     /// ため、有無の判定だけで済ませる。
+    ///
+    /// トグル状態は**それぞれの持ち主から毎回引き直す**（表示モードはアクティブペインのビュー、
+    /// 隠しファイルはカレントフォルダーの解決値）。メニューを開くたびにここを通るので、ペイン /
+    /// タブ / フォルダーを切り替えてもチェック表示が取り残されない。
     pub(crate) fn command_context(state: &WindowState) -> CommandContext {
         let Some(pane) = state
             .ui
@@ -504,6 +509,14 @@ impl StatusUiController {
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
             can_go_back: pane.active_tab().navigator.can_go_back(),
             can_go_forward: pane.active_tab().navigator.can_go_forward(),
+            // ===== トグルの現在状態（#1266）=====
+            tree_visible: state.ui.layout_state.show_tree_view,
+            // 表示モードはアクティブペインのアクティブタブのビューが持つ（#535）。ビュー未初期化
+            // （タブ生成直後）は詳細扱い＝チェック無しにする。
+            grid_view: list_view.and_then(|lv| lv.view_mode()) == Some(ViewMode::Grid),
+            // 隠しファイル表示はフォルダー単位（#835）。トグルの反転元と同じ読み取りを使う。
+            show_hidden: ViewSettingsController::current_show_hidden(state),
+            preview_visible: state.ui.layout_state.preview_visible,
         }
     }
 

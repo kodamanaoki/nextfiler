@@ -56,6 +56,32 @@ impl ViewSettingsController {
         is_grid
     }
 
+    /// アクティブペインのカレントフォルダーで「隠しファイル表示」が現在 ON か（#835）。
+    ///
+    /// 検索結果（`search://`）はフォルダー単位で永続化できないためタブの transient オーバーライド
+    /// （URL 一致時のみ有効）を優先し、それ以外は config 解決（フォルダー個別 → グローバル既定 →
+    /// false）を返す。[`toggle_show_hidden`](Self::toggle_show_hidden) の反転元とメニューの
+    /// チェック表示（#1266）はここを共有する。ペイン不在（テスト）では `false`。
+    pub fn current_show_hidden(state: &WindowState) -> bool {
+        let pane_index = state.ui.pane_manager.active_pane_index;
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            let url = path.to_canonical_url();
+            if let Some((_, v)) = pane
+                .active_tab()
+                .show_hidden_override
+                .as_ref()
+                .filter(|(k, _)| *k == url)
+            {
+                return *v;
+            }
+        }
+        DirectoryListingController::resolve_saved_show_hidden(state, path)
+    }
+
     /// アクティブペインの「隠しファイル表示」をトグルする（#835）。現在の解決値（フォルダー個別 →
     /// グローバル既定 → false）を反転してこのフォルダーの `ViewProperties.show_hidden`（#478 経路）へ
     /// 即保存し、現在フォルダーを再列挙する。再列挙は `request_navigation` が保存済みの新値を
@@ -69,22 +95,11 @@ impl ViewSettingsController {
         };
         let path = pane.active_tab().navigator.get_current_path().clone();
         let is_search = path.search_base().is_some();
-        // 現在の実効値を反転する。検索結果は transient オーバーライド（あれば）から、通常フォルダーは
-        // config 解決から取る。これでメニュー/パレット/コマンドバーのどの入口からでも同じ結果になる。
         let url = path.to_canonical_url();
-        let current = if is_search {
-            pane.active_tab()
-                .show_hidden_override
-                .as_ref()
-                .filter(|(k, _)| *k == url)
-                .map(|(_, v)| *v)
-                .unwrap_or_else(|| {
-                    DirectoryListingController::resolve_saved_show_hidden(state, &path)
-                })
-        } else {
-            DirectoryListingController::resolve_saved_show_hidden(state, &path)
-        };
-        let next = !current;
+        // 現在の実効値を反転する。読み取りは `current_show_hidden` と共用する（メニューの
+        // チェック表示・#1266 と同じ値でないと、チェック無しの状態から押しても変わらない、
+        // という食い違いになる）。
+        let next = !Self::current_show_hidden(state);
 
         if is_search {
             // #835 P2: 検索結果（search://）はフォルダー単位で永続化できないため、トグル値をタブへ
@@ -306,6 +321,50 @@ mod tests {
             Some((url, true)),
             "検索結果のトグルは URL キー付き transient を載せる"
         );
+    }
+
+    #[test]
+    fn current_show_hidden_uses_search_transient_override() {
+        // #1266: メニューのチェックはこの読み取りから来る。検索結果では URL 一致の transient
+        // オーバーライドが config 解決より優先される（トグル直後にチェックが付かない、を防ぐ）。
+        let mut state = create_test_state();
+        let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
+        let url = search.to_canonical_url();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let idx = pane.add_tab(search);
+        pane.active_tab_index = idx;
+
+        assert!(
+            !ViewSettingsController::current_show_hidden(&state),
+            "override 未設定なら config 解決（既定 false）"
+        );
+
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .show_hidden_override = Some((url, true));
+        assert!(
+            ViewSettingsController::current_show_hidden(&state),
+            "URL 一致の override は config 解決より優先される"
+        );
+
+        // 別 URL の残骸は効かない（URL キーでの絞り込みが効いていること）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .show_hidden_override = Some(("search://other?q=x".to_string(), true));
+        assert!(
+            !ViewSettingsController::current_show_hidden(&state),
+            "URL が違う override は無視する"
+        );
+    }
+
+    #[test]
+    fn toggle_show_hidden_flips_current_show_hidden() {
+        // #1266: トグルの反転元とメニューのチェック表示が同じ読み取りを共有していること。
+        // ここがずれると「チェックが付いていないのに押しても付かない（既に true 扱い）」になる。
+        let mut state = create_test_state(); // アクティブは C:\（通常フォルダー）
+        let before = ViewSettingsController::current_show_hidden(&state);
+        let next = ViewSettingsController::toggle_show_hidden(&mut state);
+        assert_eq!(next, !before, "トグルの戻り値は現在値の反転");
     }
 
     #[test]

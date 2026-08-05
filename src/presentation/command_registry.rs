@@ -15,7 +15,8 @@
 use crate::presentation::components::menu;
 use crate::presentation::glyph_icon::glyph;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnableMenuItem, HMENU, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
+    CheckMenuItem, EnableMenuItem, HMENU, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED,
+    MF_GRAYED, MF_UNCHECKED,
 };
 
 /// 1 コマンドの定義。3 画面ぶんのメタデータと有効条件を 1 か所へ集約する。
@@ -44,9 +45,16 @@ pub struct Command {
     pub in_palette: bool,
     /// 現在の文脈で実行可能か判定する純粋関数。文脈非依存のコマンドは [`always`] を指す。
     pub enabled: fn(&CommandContext) -> bool,
+    /// トグルコマンドの「いま ON か」を判定する純粋関数（#1266）。トグルでないコマンドは
+    /// `None`＝チェック状態を持たない（[`apply_menu_check`] は触らない）。
+    ///
+    /// 状態はペイン / フォルダー単位で変わるため、実行時ではなく**メニューを開くたび**に
+    /// [`CommandContext`] から引き直す。コマンド実行時に更新する形だと、ペイン切替・タブ切替・
+    /// フォルダー移動で表示が取り残される。
+    pub checked: Option<fn(&CommandContext) -> bool>,
 }
 
-/// 実行可否の判定に必要な、アクティブペインの状態。
+/// 実行可否とトグル状態の判定に必要な、現在の UI 状態。
 ///
 /// 「操作対象があるか」は `Pane::get_selected_items` と同じ意味に揃える（チェック集合が空なら
 /// フォーカス行が対象になる）。ここがずれるとボタンは押せるのに何も起きない／押せないのに
@@ -76,6 +84,21 @@ pub struct CommandContext {
     pub can_go_back: bool,
     /// アクティブタブのナビゲーション履歴に進み先がある（#900）。
     pub can_go_forward: bool,
+
+    // ===== トグルコマンドの現在状態（#1266）=====
+    //
+    // ここから下は「実行可否」ではなく「いま ON か」を表す。メニューのチェックマークへ
+    // 反映するために持つ（[`Command::checked`]）。既定（`Default`）は全て OFF。
+    /// ツリーペインを表示している（`IDM_VIEW_TREE`）。ウィンドウ全体の状態。
+    pub tree_visible: bool,
+    /// アクティブコンテンツペインの表示モードがグリッド（`IDM_VIEW_GRID`、#535）。
+    /// ペイン / タブ単位で変わる。
+    pub grid_view: bool,
+    /// アクティブペインのカレントフォルダーで隠しファイルを表示している
+    /// （`IDM_VIEW_SHOW_HIDDEN`、#835）。フォルダー単位で変わる。
+    pub show_hidden: bool,
+    /// プレビューペインを表示している（`IDM_VIEW_PREVIEW`、#795）。ウィンドウ全体の状態。
+    pub preview_visible: bool,
 }
 
 // ===== 有効条件の述語 =====
@@ -147,6 +170,28 @@ fn needs_history_forward(ctx: &CommandContext) -> bool {
     ctx.can_go_forward
 }
 
+// ===== トグル状態の述語（#1266）=====
+//
+// [`Command::checked`] 用。有効条件の述語と同じく `CommandContext` だけを見る純粋関数にして、
+// メニュー・ツールバーのどこから引いても同じ答えになるようにする。
+
+/// ツリー表示中（`IDM_VIEW_TREE`）。
+fn is_tree_visible(ctx: &CommandContext) -> bool {
+    ctx.tree_visible
+}
+/// グリッド表示中（`IDM_VIEW_GRID`、#535）。
+fn is_grid_view(ctx: &CommandContext) -> bool {
+    ctx.grid_view
+}
+/// 隠しファイル表示中（`IDM_VIEW_SHOW_HIDDEN`、#835）。
+fn is_show_hidden(ctx: &CommandContext) -> bool {
+    ctx.show_hidden
+}
+/// プレビューペイン表示中（`IDM_VIEW_PREVIEW`、#795）。
+fn is_preview_visible(ctx: &CommandContext) -> bool {
+    ctx.preview_visible
+}
+
 /// 全コマンドの単一ソース（3 画面の和集合）。
 ///
 /// 並びはパレットの同点タイブレーク（安定ソート）にも効くため、パレット掲載コマンドは
@@ -162,6 +207,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["open"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_PROPERTIES,
@@ -172,6 +218,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["properties", "property", "prop"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_NAV_UP,
@@ -184,6 +231,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["up", "parent"],
         in_palette: true,
         enabled: needs_parent,
+        checked: None,
     },
     // ナビゲーション履歴の戻る / 進む（#900）。入口はマウスのサイドボタン（XBUTTON1/2）・
     // キーボードの `Alt+←` / `Alt+→`（#1037）・コマンドバーのボタン（#1038）で、メニューバーには
@@ -197,6 +245,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["back", "history"],
         in_palette: true,
         enabled: needs_history_back,
+        checked: None,
     },
     Command {
         id: menu::IDM_NAV_FORWARD,
@@ -207,6 +256,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["forward", "history"],
         in_palette: true,
         enabled: needs_history_forward,
+        checked: None,
     },
     // 2 ペインのパス同期（#869）。メニューバーには載せない（ペインモード切替の `1` / `2` と同じく
     // キーボード / パレット専用）。単一ペイン時は実行しても警告トーストで済むため、`CommandContext`
@@ -220,6 +270,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["syncother", "syncpane", "sync"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_PANE_SYNC_FROM_OTHER,
@@ -230,6 +281,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["syncfromother", "syncself", "syncactive"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_EXIT,
@@ -240,6 +292,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["exit", "quit"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     // ===== 編集 =====
     Command {
@@ -251,6 +304,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["copy", "cp"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_EDIT_MOVE,
@@ -261,6 +315,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["move", "mv", "cut"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_EDIT_DELETE,
@@ -271,6 +326,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["delete", "del", "remove"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_EDIT_DELETE_PERMANENT,
@@ -281,6 +337,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["delete permanently", "permanent delete", "wipe"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_EDIT_RENAME,
@@ -291,6 +348,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["rename", "ren"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_BATCH_RENAME,
@@ -303,6 +361,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["batchrename", "bulkrename", "batch", "bulk"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_CLIPBOARD_COPY,
@@ -314,6 +373,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["clipboardcopy", "clipcopy", "oscopy"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_CLIPBOARD_CUT,
@@ -324,6 +384,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["clipboardcut", "clipcut", "oscut"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     // ショートカット（`.lnk`）作成（#882）。生成先はアクティブペインのカレントで、Ctrl+Shift
     // ドロップ（#590）と同じジョブ・同じ命名規則へ合流する。
@@ -337,6 +398,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["createshortcut", "shortcut", "link", "lnk"],
         in_palette: true,
         enabled: needs_local_dest,
+        checked: None,
     },
     // パス文字列のテキストコピー（#863）。上の 2 件がファイルの実体を載せるのに対し、
     // こちらは `CF_UNICODETEXT` に文字列だけを載せる。
@@ -349,6 +411,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["copypath", "fullpath", "path"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_COPY_NAME,
@@ -359,6 +422,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["copyname", "filename", "name"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_COPY_PARENT_PATH,
@@ -372,6 +436,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["copyparentpath", "copyfolderpath", "folderpath", "dirpath"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_CLIPBOARD_PASTE,
@@ -383,6 +448,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["clipboardpaste", "clippaste", "paste"],
         in_palette: true,
         enabled: needs_paste,
+        checked: None,
     },
     Command {
         id: menu::IDM_EDIT_SELECT_ALL,
@@ -395,6 +461,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["selectall", "all"],
         in_palette: true,
         enabled: needs_items,
+        checked: None,
     },
     // パターン一括マーク（#860）。3 つとも `FileOpsHandler` が配線済みなのでパレットにも載せる。
     // 有効条件は `needs_items`（項目のある文脈でのみ意味を持つ）。
@@ -407,6 +474,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["markpattern", "mark", "group"],
         in_palette: true,
         enabled: needs_items,
+        checked: None,
     },
     Command {
         id: menu::IDM_MARK_PATTERN_TOGGLE,
@@ -417,6 +485,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["markpatterntoggle", "remark"],
         in_palette: true,
         enabled: needs_items,
+        checked: None,
     },
     Command {
         id: menu::IDM_MARK_INVERT,
@@ -427,6 +496,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["markinvert", "invert"],
         in_palette: true,
         enabled: needs_items,
+        checked: None,
     },
     // フォルダ比較マーク（#861）。2 ペイン表示でなければハンドラが toast で知らせるため、
     // 有効条件は他のマーク系と同じ `needs_items` に揃える。
@@ -439,6 +509,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["compare", "comparemark", "diff"],
         in_palette: true,
         enabled: needs_items,
+        checked: None,
     },
     // フォルダーの同期（#940）。選択ではなくフォルダー全体が対象なので、選択の有無に依らず
     // 常に有効。2 ペイン表示でなければハンドラが toast で知らせる（比較マークと同じ扱い）。
@@ -451,6 +522,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["sync", "foldersync", "mirror"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     // 空フォルダーの検索（#941）。現在フォルダー配下が対象なので選択の有無に依らず常に有効。
     // 基底がローカルフォルダーでなければ（クラウド等）ナビゲーションが通常のエラーになる。
@@ -464,6 +536,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["empty", "emptyfolders", "cleanup"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     // ファイル検証（#643）。選択ファイルが対象なので `needs_target`。FS の別（ローカル /
     // アーカイブ内 / クラウド / 接続型）では絞らない——`open_read` はどれも実装しており、
@@ -478,6 +551,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["hash", "sha256", "md5", "checksum", "verify", "digest"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     // フォルダーサイズ計算（#39）。選択項目が対象なので `needs_target`。FS の別では絞らない
     // （`list_directory` はどの FS も実装している）。
@@ -491,6 +565,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["size", "foldersize", "du", "calcsize"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     // 重複ファイルの検索（#879）。**選択が無くても現在フォルダー配下を探す**ので `always`
     // （選択フォルダーがあればそれを起点にするだけで、選択は必須ではない）。FS の別では
@@ -506,6 +581,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["duplicate", "duplicates", "dupe", "dedupe", "identical"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     // ターミナルをここで開く（#877）。カレントフォルダーが対象なので選択の有無に依らないが、
     // 作業ディレクトリに渡せる実体を持つローカル（UNC 共有を含む）でのみ有効。
@@ -520,6 +596,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["terminal", "wt", "powershell", "console", "shell"],
         in_palette: true,
         enabled: needs_local_folder,
+        checked: None,
     },
     Command {
         id: menu::IDM_EDIT_RESTORE,
@@ -530,6 +607,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["restore"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_EDIT_UNDO,
@@ -540,6 +618,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["undo"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_EDIT_REDO,
@@ -550,6 +629,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["redo"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     // ===== ディレクトリ =====
     Command {
@@ -561,6 +641,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["newfolder", "mkdir", "newdir", "folder"],
         in_palette: true,
         enabled: needs_writable,
+        checked: None,
     },
     Command {
         id: menu::IDM_TOGGLE_REGISTERED_FOLDER,
@@ -571,6 +652,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["register", "bookmark", "favorite"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
@@ -581,6 +663,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["registered", "folders", "bookmarks"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     // ===== キーボードのファイル操作（#878）=====
     // キーボード束縛（[`keyboard::binding`](crate::presentation::keyboard::binding)）で Command ID を
@@ -595,6 +678,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["newfile", "file", "touch"],
         in_palette: true,
         enabled: needs_writable,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_EDIT,
@@ -605,6 +689,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["edit"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_INFO,
@@ -616,6 +701,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["info", "details", "shellproperties"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_DUPLICATE,
@@ -626,6 +712,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["duplicate", "dup"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_EXECUTE,
@@ -636,6 +723,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["execute", "run", "exec"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_COMPRESS,
@@ -646,6 +734,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["compress", "zip", "archive"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_EXTRACT,
@@ -656,6 +745,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["extract", "unzip", "decompress"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_FILE_TIMESTAMP,
@@ -666,6 +756,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["timestamp", "date", "mtime"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_PIN_FOLDER,
@@ -677,6 +768,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         // カレントフォルダー自身のピン留めトグル。選択に依らず常時有効。
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_TRANSFER_REGISTERED_COPY,
@@ -687,6 +779,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["copytoregistered", "transfercopy"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     Command {
         id: menu::IDM_TRANSFER_REGISTERED_MOVE,
@@ -697,6 +790,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["movetoregistered", "transfermove"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
     },
     // ===== キーボード専用（ショートカット一覧の表示名, #906）=====
     //
@@ -722,6 +816,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_SELECT_TOGGLE,
@@ -732,6 +827,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_SELECT_ALL_TOGGLE,
@@ -742,6 +838,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NAV_GOTO,
@@ -752,6 +849,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NAV_ROOT,
@@ -762,6 +860,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_OMNIBAR_EDIT,
@@ -772,6 +871,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_VIEW_SINGLE_PANE,
@@ -782,6 +882,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_VIEW_DUAL_PANE,
@@ -792,6 +893,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_TAB_NEW,
@@ -802,6 +904,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_TAB_CLOSE,
@@ -812,6 +915,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_TAB_PREV,
@@ -822,6 +926,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_TAB_NEXT,
@@ -832,6 +937,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     // ツリーフォーカス版（リストの `I` / `A` / `T` とは別コマンド）。
     Command {
@@ -843,6 +949,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_TREE_ATTRIBUTES,
@@ -853,6 +960,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_TREE_TIMESTAMP,
@@ -863,6 +971,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     // ===== 表示 =====
     Command {
@@ -874,6 +983,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["refresh", "reload", "update"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_OMNIBAR_SEARCH,
@@ -884,6 +994,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["search", "find"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_VIEW_TREE,
@@ -894,6 +1005,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["tree", "treeview"],
         in_palette: true,
         enabled: always,
+        checked: Some(is_tree_visible),
     },
     Command {
         id: menu::IDM_VIEW_GRID,
@@ -905,6 +1017,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         // 表示モードのトグル（#535）は選択・件数に依らず常に有効（空フォルダーでも切替可能）。
         enabled: always,
+        checked: Some(is_grid_view),
     },
     Command {
         id: menu::IDM_VIEW_SHOW_HIDDEN,
@@ -916,6 +1029,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         // 隠しファイル表示のトグル（#835）も状態に依らず常時有効。
         enabled: always,
+        checked: Some(is_show_hidden),
     },
     Command {
         id: menu::IDM_VIEW_PREVIEW,
@@ -926,6 +1040,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["preview", "pane", "peek"],
         in_palette: true,
         enabled: always,
+        checked: Some(is_preview_visible),
     },
     Command {
         id: menu::IDM_VIEW_QUICK_LOOK,
@@ -937,6 +1052,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         // 表示のトグル（#40）。対象が無ければフォルダー情報を出すので、選択の有無に依らず有効。
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_VIEW_APPLY_VIEWPROPS,
@@ -948,6 +1064,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     // ===== 設定 / ヘルプ =====
     Command {
@@ -959,6 +1076,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["settings", "config", "preferences", "options"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_HELP_ABOUT,
@@ -970,6 +1088,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         in_palette: false,
         enabled: always,
+        checked: None,
     },
     // キーボードショートカット一覧（#906）。既定キーは `F1`（束縛テーブル側で定義）。
     Command {
@@ -981,6 +1100,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["shortcuts", "keys", "keyboard", "cheatsheet", "help"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     // ===== ネットワーク / クラウド（先頭エイリアス＝表示名に含まれない情報的な代表語）=====
     Command {
@@ -992,6 +1112,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["connect", "smb", "network"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_SMB_CONNECTIONS,
@@ -1002,6 +1123,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["connections", "smb", "network"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_SFTP_CONNECT,
@@ -1012,6 +1134,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["connect", "sftp", "ssh", "network"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_FTP_CONNECT,
@@ -1022,6 +1145,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["connect", "ftp", "ftps", "network"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_WEBDAV_CONNECT,
@@ -1040,6 +1164,7 @@ pub const COMMANDS: &[Command] = &[
         ],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_M365_LOGIN,
@@ -1050,6 +1175,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["login", "microsoft", "m365", "365", "office", "signin"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_M365_LOGOUT,
@@ -1060,6 +1186,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["logout", "microsoft", "m365", "365", "office", "signout"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_ODP_LOGIN,
@@ -1070,6 +1197,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["login", "onedrive", "signin"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_ODP_LOGOUT,
@@ -1080,6 +1208,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["logout", "onedrive", "signout"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_GD_LOGIN,
@@ -1090,6 +1219,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["login", "google", "drive", "gdrive", "signin"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_GD_LOGOUT,
@@ -1100,6 +1230,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["logout", "google", "drive", "gdrive", "signout"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_DROPBOX_LOGIN,
@@ -1110,6 +1241,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["login", "dropbox", "signin"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_DROPBOX_LOGOUT,
@@ -1120,6 +1252,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["logout", "dropbox", "signout"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_BOX_LOGIN,
@@ -1130,6 +1263,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["login", "box", "signin"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_NET_BOX_LOGOUT,
@@ -1140,6 +1274,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["logout", "box", "signout"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
     Command {
         id: menu::IDM_CLOUD_MANAGE,
@@ -1150,6 +1285,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["cloud", "manage", "connections"],
         in_palette: true,
         enabled: always,
+        checked: None,
     },
 ];
 
@@ -1203,6 +1339,25 @@ pub fn apply_menu_enable(hmenu: HMENU, ctx: &CommandContext) {
         };
         unsafe {
             let _ = EnableMenuItem(hmenu, c.id as u32, MENU_ITEM_FLAGS(MF_BYCOMMAND.0 | flag.0));
+        }
+    }
+}
+
+/// メニューバーのポップアップ `hmenu` に対して、トグルコマンドの現在状態をチェックマークとして
+/// 反映する（#1266）。[`apply_menu_enable`] と同じく `WM_INITMENUPOPUP` から呼ぶ。
+///
+/// 触るのは [`Command::checked`] を持つコマンドだけ。状態はペイン / タブ / フォルダー単位で
+/// 変わるため、**メニューを開くたびに現在値から付け直す**（実行時に更新する形だと、切替で
+/// 取り残されて実物とずれる）。`hmenu` に無い id への `CheckMenuItem` は `-1` を返す no-op
+/// なので、開いたサブメニューに含まれる項目だけが実際に更新される。
+pub fn apply_menu_check(hmenu: HMENU, ctx: &CommandContext) {
+    for c in COMMANDS {
+        let Some(checked) = c.checked else {
+            continue;
+        };
+        let flag = if checked(ctx) { MF_CHECKED } else { MF_UNCHECKED };
+        unsafe {
+            CheckMenuItem(hmenu, c.id as u32, MF_BYCOMMAND.0 | flag.0);
         }
     }
 }
@@ -1276,7 +1431,8 @@ fn is_subsequence(q: &str, t: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// 全条件が揃った状態。個々のテストは必要な条件だけを崩す。
+    /// 全条件が揃った状態。個々のテストは必要な条件だけを崩す。トグル状態（#1266）も
+    /// すべて ON にしておき、チェック述語のテストは必要なものだけを落とす。
     fn full() -> CommandContext {
         CommandContext {
             has_target: true,
@@ -1288,6 +1444,10 @@ mod tests {
             local_dest: true,
             can_go_back: true,
             can_go_forward: true,
+            tree_visible: true,
+            grid_view: true,
+            show_hidden: true,
+            preview_visible: true,
         }
     }
 
@@ -1525,6 +1685,118 @@ mod tests {
             !up.aliases.contains(&"back"),
             "`back` は履歴の戻る専用のエイリアス"
         );
+    }
+
+    // ===== トグル項目のチェック反映（#1266）=====
+
+    /// チェック反映の対象と、「その状態だけ」を立てるための `CommandContext` の書き換え。
+    ///
+    /// 述語（`Command::checked`）とテストが同じ入力から出発するように、状態の持ち込み方を
+    /// この 1 表に集約する。項目ごとに別々の ctx を手で組むと、述語を取り違えていても
+    /// （例: プレビューの項目にグリッドの述語）両方 true の ctx で緑になってしまう。
+    const CHECK_TOGGLES: &[(usize, fn(&mut CommandContext))] = &[
+        (menu::IDM_VIEW_TREE, |c| c.tree_visible = true),
+        (menu::IDM_VIEW_GRID, |c| c.grid_view = true),
+        (menu::IDM_VIEW_SHOW_HIDDEN, |c| c.show_hidden = true),
+        (menu::IDM_VIEW_PREVIEW, |c| c.preview_visible = true),
+    ];
+
+    /// 表示メニューの 4 トグルが `checked` 述語を持ち、**自分の状態だけ**を見ていること（#1266）。
+    ///
+    /// 1 項目だけ ON の ctx を作って全項目の述語を評価し、ON にした項目だけが true になることを
+    /// 確かめる。これで述語の取り違え（他項目の状態を見ている）が落ちる。
+    #[test]
+    fn view_toggles_check_only_their_own_state() {
+        for (id, set) in CHECK_TOGGLES {
+            let mut ctx = CommandContext::default();
+            set(&mut ctx);
+            for (other, _) in CHECK_TOGGLES {
+                let c = by_id(*other).expect("トグル項目はレジストリに登録済み");
+                let checked = c
+                    .checked
+                    .unwrap_or_else(|| panic!("id {other} は checked 述語を持つこと"));
+                assert_eq!(
+                    checked(&ctx),
+                    other == id,
+                    "id {other} の checked は自分の状態だけを見ること（ON にしたのは id {id}）"
+                );
+            }
+        }
+    }
+
+    /// 全 OFF の文脈ではどのトグルもチェックされないこと（#1266）。`Default` に引きずられて
+    /// 常時 true になる述語（`|_| true` の書き間違い等）を落とす。
+    #[test]
+    fn view_toggles_are_unchecked_by_default() {
+        let ctx = CommandContext::default();
+        for (id, _) in CHECK_TOGGLES {
+            let c = by_id(*id).expect("トグル項目はレジストリに登録済み");
+            let checked = c.checked.expect("checked 述語を持つこと");
+            assert!(!checked(&ctx), "既定（全 OFF）で id {id} はチェックしない");
+        }
+    }
+
+    /// `checked` を持つのは表示メニューの 4 トグルだけであること（#1266）。他のコマンドへ
+    /// 誤って付けると、押しても状態が変わらない項目にチェックが出続ける。
+    #[test]
+    fn only_view_toggles_have_check_predicates() {
+        let mut actual: Vec<usize> = COMMANDS
+            .iter()
+            .filter(|c| c.checked.is_some())
+            .map(|c| c.id)
+            .collect();
+        actual.sort_unstable();
+        let mut expected: Vec<usize> = CHECK_TOGGLES.iter().map(|(id, _)| *id).collect();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "checked を持つコマンドは表の 4 つだけ");
+    }
+
+    /// 実物の `HMENU` へ当てて、`apply_menu_check` がチェックを付け外しできること（#1266）。
+    ///
+    /// 述語の単体テストだけでは、`CheckMenuItem` の id 指定（`MF_BYCOMMAND`）や フラグの
+    /// 組み立てを間違えて**全項目が no-op**になっていても緑になる。ここは `GetMenuState` で
+    /// メニュー側の実際の状態を読み返す。
+    #[test]
+    fn apply_menu_check_toggles_real_menu_items() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetMenuState, MF_STRING,
+        };
+
+        unsafe {
+            let hmenu = CreatePopupMenu().expect("ポップアップメニューを作れること");
+            for (id, _) in CHECK_TOGGLES {
+                AppendMenuW(hmenu, MF_STRING, *id, windows::core::w!("item"))
+                    .expect("項目を追加できること");
+            }
+
+            let is_checked = |id: usize| -> bool {
+                let s = GetMenuState(hmenu, id as u32, MF_BYCOMMAND);
+                assert_ne!(s, u32::MAX, "id {id} がメニューに存在すること");
+                s & MF_CHECKED.0 != 0
+            };
+
+            // 全 OFF → どれもチェックされない。
+            apply_menu_check(hmenu, &CommandContext::default());
+            for (id, _) in CHECK_TOGGLES {
+                assert!(!is_checked(*id), "全 OFF の文脈で id {id} は未チェック");
+            }
+
+            // 1 つずつ ON にして、その項目だけがチェックされる（＝前回のチェックも外れる）。
+            for (id, set) in CHECK_TOGGLES {
+                let mut ctx = CommandContext::default();
+                set(&mut ctx);
+                apply_menu_check(hmenu, &ctx);
+                for (other, _) in CHECK_TOGGLES {
+                    assert_eq!(
+                        is_checked(*other),
+                        other == id,
+                        "id {id} だけを ON にした文脈で、id {other} のチェック状態が合わない"
+                    );
+                }
+            }
+
+            let _ = DestroyMenu(hmenu);
+        }
     }
 
     #[test]
