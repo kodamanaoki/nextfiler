@@ -86,24 +86,32 @@ Application
 
 `ArchiveFileSystem` は読み取り専用である。`as_writable()` および `as_compressible()` は常に `None` を返す。アーカイブ内での書き込みは現時点では未サポート。
 
-### 作成側（圧縮）との関係
+### 作成側（圧縮・展開）との関係
 
-このページが扱うのは**閲覧（読み取り）側**である。アーカイブの**作成**は別系統で、
+このページが扱うのは**閲覧（読み取り）側**である。アーカイブの**作成と展開**は別系統で、
 `LocalFileSystem` の `CompressibleFileSystem` 実装（`src/infrastructure/local_filesystem/archive.rs`）が
 担当する。形式の識別も別で、読み側が「どのプロバイダーが `supports()` を返したか」でしか
 形式を表さないのに対し、作成側は `ArchiveFormat`（`src/domain/archive_format.rs`）という
 enum を持つ（#866）。目的が違うため統合していない——閲覧できる `.rar` / `.iso` / `.lzh` などは
 書き込み手段が無く、`ArchiveFormat` には載らない。
 
-作成できるのは ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz / TAR+zstd の 7 形式で、
-一覧は [commands.md の「圧縮」](../specs/operations/commands.md#圧縮) を参照。作成側に形式を
-足すときは `ArchiveFormat` のマクロ呼び出しに 1 行足し、`compress_items` の `match` を埋める
-（`ALL` も UI の選択肢もそこから生成される）。**読み側のプロバイダーが無い形式を作成側だけに
-足さないこと**——`archive.rs` のラウンドトリップテストが `ArchiveFormat::ALL` を回して、
-書いたものを対応するプロバイダーで読み戻せることを検証しているため、コンパイルが通らなくなる。
+作成・展開できるのは ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz / TAR+zstd の 7 形式で、
+一覧は [commands.md の「圧縮」](../specs/operations/commands.md#圧縮) を参照。形式を
+足すときは `ArchiveFormat` のマクロ呼び出しに 1 行足し、`compress_items` と `extract_items` の
+`match` を埋める（`ALL` も UI の選択肢もそこから生成される）。**読み側のプロバイダーが無い形式を
+作成側だけに足さないこと**——`archive.rs` のラウンドトリップテストが `ArchiveFormat::ALL` を
+回して、書いたものを対応するプロバイダーで読み戻せることを検証しているため、コンパイルが
+通らなくなる。マクロの `| "別名"` に足す別名拡張子も**閲覧側が引き受ける綴りだけ**にすること
+（`every_format_extension_is_also_accepted_by_the_browsing_provider` が両側を突き合わせている）。
 
-**展開（`extract_items`）は ZIP 固定のまま**である。ZIP 以外の書庫は `archive://` として開いて
-中身をコピーする経路で扱う。
+**展開（`extract_items`）はプロバイダーへ委譲していない**（#1275）。プロバイダーの `read_entry`
+はエントリごとに書庫を開き直して線形に探すので、閲覧の 1 件取り出しには妥当でも、全件展開に
+使うとエントリ数の 2 乗で効く（`.tar.gz` や 7z ソリッドでは毎回ストリーム全体を復号し直す）。
+展開側は各形式のクレートを直接使い、**書庫を 1 回開いて先頭から順に**書き出す。結果として、
+閲覧だけできる `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮は展開コマンドの対象外
+（`AppError::UnsupportedArchiveFormat`）で、従来どおり `archive://` として開いて中身をコピー
+する経路で扱う。これらまで展開したくなったら、`ArchiveProvider` に**先頭から全エントリを
+順に流す**入口を足すのが筋で、`read_entry` を回すのでは足りない。
 
 ---
 

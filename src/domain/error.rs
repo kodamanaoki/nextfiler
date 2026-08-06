@@ -55,6 +55,17 @@ pub enum AppError {
     #[error("Archive entry exceeds the read limit: {0}")]
     ArchiveEntryTooLarge(String),
 
+    /// 展開コマンドが対象書庫の形式を扱えない（#1275）。`0` は書庫のファイル名。
+    ///
+    /// 展開できるのは作成できる 7 形式（[`ArchiveFormat`]）だけで、閲覧だけできる
+    /// `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮はここへ落ちる。汎用の
+    /// [`AppError::ArchiveError`] と分けるのは、これが**破損ではなく未対応**であり
+    /// 「`archive://` として開けば中身は取り出せる」と案内すべき唯一のケースだから。
+    ///
+    /// [`ArchiveFormat`]: crate::domain::archive_format::ArchiveFormat
+    #[error("Unsupported archive format for extraction: {0}")]
+    UnsupportedArchiveFormat(String),
+
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
@@ -151,6 +162,7 @@ impl AppError {
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive",
             AppError::ArchiveEntryTooLarge(_) => "error-archive-entry-too-large",
+            AppError::UnsupportedArchiveFormat(_) => "error-archive-format-unsupported",
             AppError::ConfigError(_) => "error-config",
             AppError::Unknown(_) => "error-unknown",
             AppError::InternalError(_) => "error-internal",
@@ -192,6 +204,7 @@ impl AppError {
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],
             AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone())],
+            AppError::UnsupportedArchiveFormat(name) => vec![("name", name.clone())],
             AppError::ConfigError(m) => vec![("message", m.clone())],
             AppError::Unknown(m) => vec![("message", m.clone())],
             AppError::InternalError(m) => vec![("message", m.clone())],
