@@ -253,10 +253,15 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_CARET), Scope::Any, menu::IDM_PIN_FOLDER),
     b(Chord::plain(KEY_Z), Scope::Any, menu::IDM_EDIT_UNDO),
     b(Chord::plain(KEY_Y), Scope::Any, menu::IDM_EDIT_REDO),
-    // パス / 名前のテキストコピー（#863）。フォルダーパス（`IDM_COPY_PARENT_PATH`）は
-    // 既定キーを持たない（英字 1 文字あたりの枠が単独と `Shift+` の 2 つしか無いため）。
-    b(Chord::plain(KEY_V), Scope::Any, menu::IDM_COPY_PATH),
-    b(Chord::shift(KEY_V), Scope::Any, menu::IDM_COPY_NAME),
+    // 登録ビューアで開く（#855）。FD / あふ流の `V` = View。`X`（関連付け実行）・`E`（編集）
+    // とは独立した閲覧専用アプリの枠で、対象はフォーカス中の単一ファイル。
+    //
+    // この `V` はもともとパスのテキストコピー（#863）が持っていた。#855 は #863 より先に
+    // 起票されており、`V` = View は FD / あふ系ファイラーの手癖そのものなので本来の割当へ
+    // 戻した。パスコピー（`copy_path` / `copy_name`）は既定キーを失うが、コマンドパレット・
+    // コンテキストメニューから実行でき、`[keybindings]` で好きな chord へ割り当て直せる
+    // （カタログには残してある）。
+    b(Chord::plain(KEY_V), Scope::Any, menu::IDM_FILE_VIEW),
     // 2 ペインのパス同期（#869）。`Shift+O` は明示束縛が必須で、無いと Shift フォールバックで
     // `O`（逆方向）へ落ちる。
     b(
@@ -383,6 +388,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         menu::IDM_FILE_EXECUTE,
         Category::FileOps,
     ),
+    c("view", Scope::Any, menu::IDM_FILE_VIEW, Category::FileOps),
     c(
         "duplicate",
         Scope::Any,
@@ -429,6 +435,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     ),
     c("undo", Scope::Any, menu::IDM_EDIT_UNDO, Category::FileOps),
     c("redo", Scope::Any, menu::IDM_EDIT_REDO, Category::FileOps),
+    // パス / 名前のテキストコピー（#863）。#855 で `V` / `Shift+V` をビューアへ明け渡した
+    // ため**既定キーを持たない**が、カタログには残す（`[keybindings]` で割り当て直せる）。
     c(
         "copy_path",
         Scope::Any,
@@ -1204,17 +1212,19 @@ mod tests {
     }
 
     #[test]
-    fn path_copy_keys_resolve_in_both_scopes() {
-        // V / Shift+V はフォーカス非依存（#863）。ツリーフォーカス時は選択ノードが対象になる。
+    fn viewer_key_resolves_in_both_scopes() {
+        // `V` はフォーカス非依存（#855）。対象の選び方はコントローラー側がフォーカスで決める。
         for scope in [Scope::List, Scope::Tree] {
             assert_eq!(
                 command_for(Chord::plain(KEY_V), scope),
-                Some(menu::IDM_COPY_PATH)
+                Some(menu::IDM_FILE_VIEW)
             );
-            // Shift 専用束縛が完全一致で先に決まり、修飾フォールバックで V へ落ちない。
+            // `Shift+V` は明示束縛を持たないので、修飾フォールバックで `V` へ落ちる
+            // （`Shift+K` → 新規フォルダーと同じ）。#863 の名前コピーは既定キーを失ったので、
+            // ここで別コマンドへ分かれることは無い。
             assert_eq!(
                 command_for(Chord::shift(KEY_V), scope),
-                Some(menu::IDM_COPY_NAME)
+                Some(menu::IDM_FILE_VIEW)
             );
         }
         // 横取り対象（リストの型入力へ流さない）。
@@ -1222,14 +1232,23 @@ mod tests {
     }
 
     #[test]
-    fn parent_path_copy_has_no_default_binding() {
-        // フォルダーパスのコピーはメニュー / パレット専用（#863）。既定表に現れないことを保証する
-        // （現れたらカタログ未掲載との不整合になり catalog_covers_every_default_binding が落ちる）。
-        assert!(
-            !BINDINGS
-                .iter()
-                .any(|b| b.command == menu::IDM_COPY_PARENT_PATH)
-        );
+    fn path_copy_commands_have_no_default_binding() {
+        // パス / 名前 / フォルダーパスのコピー（#863）はメニュー・パレット専用。
+        //
+        // `V` / `Shift+V` は #855 でビューアへ明け渡した。既定キーは無いが、カタログには
+        // 残っているので `[keybindings]` で好きな chord へ割り当て直せる（そちらは
+        // catalog_entries_point_at_real_commands と `catalog_names_documented_in_example`
+        // が担保する）。ここは「既定表へ戻っていないこと」だけを見る。
+        for command in [
+            menu::IDM_COPY_PATH,
+            menu::IDM_COPY_NAME,
+            menu::IDM_COPY_PARENT_PATH,
+        ] {
+            assert!(
+                !BINDINGS.iter().any(|b| b.command == command),
+                "コマンド {command} に既定キーが復活している"
+            );
+        }
     }
 
     #[test]
@@ -1353,16 +1372,20 @@ mod tests {
     }
 
     #[test]
-    fn catalog_entries_all_appear_in_defaults() {
-        // カタログの各コマンドは既定表にも現れる（宙に浮いた名前を作らない）。
+    fn catalog_entries_point_at_real_commands() {
+        // カタログの各コマンドは実在する Command ID を指す（宙に浮いた名前を作らない）。
+        //
+        // **既定キーを持つことまでは要求しない**（#855）。`copy_path` / `copy_name` は
+        // `V` / `Shift+V` をビューアへ明け渡して既定キーを失ったが、`[keybindings]` で
+        // 割り当て直せるようカタログには残っている。ここで既定表への出現を強制すると、
+        // 「既定キーを外す」＝「二度と割り当てられなくする」になってしまう。
+        // 一覧（#906）側は `cheat_sheet::bound_entry` がキー無しの行を落とすので追随不要。
         for spec in COMMAND_CATALOG {
             assert!(
-                BINDINGS
-                    .iter()
-                    .any(|b| b.scope == spec.scope && b.command == spec.command),
-                "カタログ '{}' (scope={:?}) が既定表に無い",
+                menu::ALL_MENU_IDS.iter().any(|(_, id)| *id == spec.command),
+                "カタログ '{}' の Command ID {} が menu.rs に無い",
                 spec.name,
-                spec.scope
+                spec.command
             );
         }
     }

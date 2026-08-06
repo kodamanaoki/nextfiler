@@ -73,6 +73,7 @@ pub mod terminal_launch;
 pub mod thumbnail;
 pub(crate) mod transfer_utils;
 pub(crate) mod upload_config;
+pub mod viewer_launch;
 pub mod webdav_filesystem;
 pub mod wsl_root_filesystem;
 pub mod xz_provider;

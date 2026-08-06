@@ -123,6 +123,9 @@ dispatch_commands! {
     menu::IDM_FILE_EXECUTE => {
         FileExecuteController::handle_execute_file(state, active_idx, window);
     }
+    menu::IDM_FILE_VIEW => {
+        FileExecuteController::handle_view_file(state, active_idx, window);
+    }
     menu::IDM_FILE_COMPRESS => {
         FileOperationController::handle_compress_paths(state, window);
     }

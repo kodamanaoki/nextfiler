@@ -207,6 +207,10 @@ pub struct AppConfig {
     /// （「最近」を載せる）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_list: Option<JumpListConfig>,
+    /// 閲覧専用アプリ（ビューア）の登録（#855）。セクションごと無い旧 config は「未登録」
+    /// として扱う（`V` はトーストで知らせて何もしない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<ViewerConfig>,
 }
 
 impl AppConfig {
@@ -277,6 +281,20 @@ impl AppConfig {
     /// パスで開く（従来の挙動）。`"home"` 以外の値（未知の文字列を含む）はすべて既定へ倒す。
     pub fn new_tab_opens_home(&self) -> bool {
         self.window.new_tab_location.as_deref() == Some(NEW_TAB_LOCATION_HOME)
+    }
+
+    /// 登録済みビューアのコマンドライン前置き（#855）。未登録なら `None`。
+    ///
+    /// **空白のみの値は未登録として扱う**。設定ダイアログの入力欄を空にした結果は
+    /// `Some("")` として保存されるため（書き出し側で `None` へ畳むと「消したのに残る」に
+    /// なる）、判定はここへ寄せて 1 か所にする。前後の空白は落とすが、間の空白は
+    /// 引数の区切りなのでそのまま残す。
+    pub fn viewer_command(&self) -> Option<&str> {
+        self.viewer
+            .as_ref()
+            .and_then(|c| c.command.as_deref())
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
     }
 
     /// 前回の更新チェック時刻（RFC 3339）。未チェックなら `None`。
@@ -536,6 +554,22 @@ pub struct UpdateCheckConfig {
     /// 書き換える。成否ではなく「試みた」時刻なので、オフラインでも更新される。
     #[serde(default)]
     pub last_checked: Option<String>,
+}
+
+/// 閲覧専用アプリ（ビューア）の登録（#855）。`[viewer]` セクション。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ViewerConfig {
+    /// ビューアを起動するコマンドラインの**前置き**。`None`/未設定・空白のみは「未登録」で、
+    /// `V` を押しても起動せずトーストで知らせる。
+    ///
+    /// 実行ファイルのパスだけでなく引数も書ける（例:
+    /// `"C:\\Program Files\\Notepad++\\notepad++.exe" -multiInst`）。起動時はこの文字列を
+    /// **そのまま**コマンドラインの先頭に置き、末尾へ引用符で囲んだ対象ファイルのパスを足す
+    /// （[`viewer_launch`](crate::infrastructure::viewer_launch)）。したがって前置き側の
+    /// 引用は利用者の責任で、パスに空白を含む実行ファイルは自分で `"` で囲む必要がある
+    /// （設定ダイアログの「参照…」で選んだ場合は必要なら自動で囲む）。
+    #[serde(default)]
+    pub command: Option<String>,
 }
 
 /// タスクバーのジャンプリスト設定（#799）。`[jump_list]` セクション。

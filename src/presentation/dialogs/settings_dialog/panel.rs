@@ -25,8 +25,24 @@ pub trait SettingsPanel {
     fn apply_font(&self, _font: HFONT) {}
 
     /// WM_COMMAND を処理したら `true` を返す（未処理なら `false`）。
-    /// ボタン等を持つパネル（登録フォルダ）でのみオーバーライドする。
+    /// ボタン等を持つパネル（登録フォルダ・ビューア）でのみオーバーライドする。
     fn on_command(&self, _window: HWND, _id: i32) -> bool {
+        false
+    }
+
+    /// このパネルのコンテナをサブクラス化し、パネル内の `WM_COMMAND` をダイアログ本体へ
+    /// 転送する必要があるか。
+    ///
+    /// 子ボタンの `WM_COMMAND` はコンテナ止まりで、転送しないと
+    /// [`on_command`](Self::on_command) まで届かない（＝ボタンを押しても無反応）。
+    /// **[`on_command`](Self::on_command) をオーバーライドするパネルは必ずこれも `true` に
+    /// する。** 両者を同じ `impl` ブロックへ並べるのは、転送対象を `settings_dialog.rs` 側の
+    /// index リストで持つと、パネルを足すたびに離れた 2 か所を直す必要があり、片方を忘れると
+    /// 「ボタンはあるが押しても何も起きない」形で静かに壊れるため。
+    ///
+    /// 既定が `false` なのは、`EDIT` の `EN_CHANGE` などボタン以外の通知まで本体へ流すと、
+    /// パネル間で id が重なったときに別パネルの `on_command` を誤って起こしうるから。
+    fn forwards_commands(&self) -> bool {
         false
     }
 }

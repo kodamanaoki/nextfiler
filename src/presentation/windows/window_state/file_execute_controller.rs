@@ -27,6 +27,39 @@ enum LinkOpen {
     Report(AppError),
 }
 
+/// `V`（登録ビューアで開く、#855）を押したときに実際に何が起きるか。
+///
+/// プロセス起動を伴わない判定部分をここへ切り出し、表として検証できるようにする
+/// （拒否の 3 条件はどれも「無反応にしない」ことが受け入れ条件なので、取りこぼしは
+/// 実機でしか気付けない）。
+#[derive(Debug, PartialEq, Eq)]
+enum ViewerAction {
+    /// このコマンドライン前置きとパスでビューアを起動する。
+    Launch {
+        command: String,
+        path: std::path::PathBuf,
+    },
+    /// 起動できない理由をトーストで知らせる。
+    Warn(ViewerBlocked),
+    /// 対象そのものが無い（フォーカス行なし）。コマンドは無効化済みなので黙って戻る。
+    Nothing,
+}
+
+/// ビューアを起動できない理由（#855）。
+///
+/// 判定順は「利用者が次に取れる行動が最短になる順」にする。未登録を最初に見るのは、
+/// フォルダーにカーソルがある状態で押したときに「フォルダーは開けません」→ ファイルへ移動 →
+/// 「ビューアが未登録です」と 2 段で気付かせるより、最初から設定へ誘導したほうが早いため。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum ViewerBlocked {
+    /// 設定にビューアアプリが登録されていない。
+    NotConfigured,
+    /// 対象がフォルダー（閲覧専用アプリに渡す意味が無い）。
+    IsDirectory,
+    /// 外部プロセスへ渡せる実体パスが無い（クラウド／アーカイブ／疑似 FS／検索結果）。
+    NotLocal,
+}
+
 pub struct FileExecuteController;
 
 impl FileExecuteController {
@@ -37,6 +70,91 @@ impl FileExecuteController {
         {
             let _ = shell_fs.edit(&item.path, Some(window.0 as isize));
         }
+    }
+
+    /// フォーカス中のファイルを、設定に登録した**閲覧専用アプリ**で開く（#855、`V`）。
+    ///
+    /// `X`（[`handle_execute_file`](Self::handle_execute_file)）が Windows の関連付けに従う
+    /// のに対し、こちらは拡張子に関係なく常に同じ登録アプリへ渡す。FD / あふ系ファイラーの
+    /// `V` = View に相当し、「中身をざっと見る」ためのアプリを 1 つ決め打ちできる。
+    ///
+    /// 起動は速い（`CreateProcessW` 1 回で、`.lnk` 解決のようなネットワーク I/O を伴う読み取りは
+    /// 挟まらない）ので UI スレッドで呼ぶ。#877 のターミナル起動と同じ扱い。
+    ///
+    /// 起動しない 3 条件（未登録・フォルダー・非ローカル）はいずれもトーストで返す。無反応に
+    /// すると「キーが効いていない」のか「そういう仕様」なのか利用者に区別が付かない。
+    ///
+    /// 文言に「設定 > 一般 > ビューア」のような**誘導先は入れない**。トーストの幅は固定
+    /// （実測 480px @144dpi）で、超えた分は省略記号で切られる——実機で
+    /// 「ビューアアプリが登録されていません（設定 > 一般 > ビュ…」と肝心の誘導先が
+    /// 読めなくなった。登録場所は設定ダイアログを開けばツリーに見える。
+    pub fn handle_view_file(state: &mut WindowState, active_idx: usize, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        match Self::viewer_action(state, active_idx) {
+            ViewerAction::Launch { command, path } => {
+                if let Err(error) =
+                    crate::infrastructure::viewer_launch::open_in_viewer(&command, &path)
+                {
+                    Self::notify_error(state, window, &error);
+                }
+            }
+            ViewerAction::Warn(reason) => {
+                let message = match reason {
+                    ViewerBlocked::NotConfigured => crate::fl!("toast-viewer-not-configured"),
+                    ViewerBlocked::IsDirectory => crate::fl!("toast-viewer-file-only"),
+                    ViewerBlocked::NotLocal => crate::fl!("toast-viewer-local-only"),
+                };
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(message));
+                }
+            }
+            ViewerAction::Nothing => {}
+        }
+    }
+
+    /// `V` の判定本体。プロセスは起動せず、何をすべきかだけを返す。
+    ///
+    /// 対象は**アクティブペインのカーソル行 1 件**（チェック済みの複数選択ではない）。ビューアは
+    /// 1 ファイルを見るための道具で、チェックした 10 件を一斉に別プロセスで開くのは事故に近い。
+    /// 束縛は `Scope::Any` だが、ツリーにフォーカスがあるときも対象はアクティブペインの
+    /// カーソル行のまま（ツリーの選択ノードは常にフォルダーで、ビューアへ渡す意味が無い）。
+    ///
+    /// ローカル判定は #877（ターミナル）・#882（`.lnk` 作成）と同じ
+    /// [`FileOperationController::local_physical_dest_ok`] を共有する。外部プロセスへ渡せるのは
+    /// OS のファイルシステムパスだけで、クラウド／アーカイブ／疑似 FS の項目には対応する実体が
+    /// 無い。`VirtualPath::Physical` かどうかだけでは足りない（疑似ルートも `Physical`）。
+    ///
+    /// なお検索結果（`search://`, #482）は項目自体はローカル実体でも、ペインの FS が
+    /// `SearchFileSystem` なのでここで弾かれる。#877 / #882 と同じ制約。
+    fn viewer_action(state: &WindowState, pane_index: usize) -> ViewerAction {
+        use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+
+        let Some(item) = NavigationController::get_focused_item(state, pane_index) else {
+            return ViewerAction::Nothing;
+        };
+        let is_dir = item.file_type.is_dir();
+        let path = item.path.clone();
+
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+        let Some(command) = config.viewer_command() else {
+            return ViewerAction::Warn(ViewerBlocked::NotConfigured);
+        };
+        let command = command.to_string();
+
+        if is_dir {
+            return ViewerAction::Warn(ViewerBlocked::IsDirectory);
+        }
+        if !FileOperationController::local_physical_dest_ok(state, pane_index) {
+            return ViewerAction::Warn(ViewerBlocked::NotLocal);
+        }
+
+        ViewerAction::Launch { command, path }
     }
 
     /// 非ディレクトリ項目を「実行」する（Enter / ダブルクリック共通の唯一の経路、#857 / #858）。
@@ -1515,6 +1633,159 @@ mod tests {
                 .any(|c| matches!(c, CallLog::Execute(_))),
             "切替後のタブの FS で実行してもいけない: {:?}",
             pane_fs.get_calls()
+        );
+    }
+
+    // ===== 登録ビューアで開く（#855、`V`）=====
+
+    /// 固定の `AppConfig` を返す `ConfigStore`。ビューアの登録有無だけを切り替えるために使う。
+    struct FixedConfigStore(crate::domain::config::AppConfig);
+
+    impl crate::domain::config::ConfigStore for FixedConfigStore {
+        fn load(&self) -> crate::domain::config::AppConfig {
+            self.0.clone()
+        }
+        fn save(
+            &self,
+            _config: &crate::domain::config::AppConfig,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    /// `state` のビューア登録を差し替える。`None` は「セクションごと無い」旧 config 相当。
+    fn set_viewer_command(state: &mut WindowState, command: Option<&str>) {
+        let config = crate::domain::config::AppConfig {
+            viewer: command.map(|c| crate::domain::config::ViewerConfig {
+                command: Some(c.to_string()),
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+    }
+
+    /// アクティブタブへ `MockListView` を差し込み、`item` にフォーカスを当てる。
+    fn focus_item(state: &mut WindowState, item: crate::domain::FileItem) {
+        let mock = crate::tests::mocks::MockListView::new();
+        mock.model_items.lock().unwrap().push(item);
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    }
+
+    fn local_state() -> WindowState {
+        // `local_physical_dest_ok` は「ペインの FS がアプリのローカル FS と同一」まで見るので、
+        // 同じ Arc を両方へ据える（`create_test_state_with_fs` がそうしている）。
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        create_test_state_with_fs(fs)
+    }
+
+    fn file_item(name: &str) -> crate::domain::FileItem {
+        crate::presentation::windows::window_state::pane_test_support::mk_item(name)
+    }
+
+    fn dir_item(name: &str) -> crate::domain::FileItem {
+        crate::domain::FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            crate::domain::FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 登録済みのビューアと、フォーカス中のローカルファイルが揃えば起動する（#855）。
+    ///
+    /// 前置きは加工せずそのまま渡す（引数付きの登録を通すため）。対象は**フォーカス行**で、
+    /// コマンドラインの組み立ては `viewer_launch` 側の責務なのでここでは触らない。
+    #[test]
+    fn viewer_action_launches_for_a_focused_local_file() {
+        let mut state = local_state();
+        set_viewer_command(&mut state, Some(r#""C:\app\v.exe" -readonly"#));
+        focus_item(&mut state, file_item("a.txt"));
+
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Launch {
+                command: r#""C:\app\v.exe" -readonly"#.to_string(),
+                path: PathBuf::from(r"C:\a.txt"),
+            }
+        );
+    }
+
+    /// 起動しない 3 条件は、どれも**理由の違うトースト**になる（#855 の受け入れ条件）。
+    ///
+    /// 無反応にすると「キーが効いていない」のか「そういう仕様」なのか区別が付かない。特に
+    /// 未登録は設定を開かせないと解決しないので、他の理由に埋もれさせない。
+    #[test]
+    fn viewer_action_warns_with_a_distinct_reason_for_each_refusal() {
+        // 未登録（セクションごと無い旧 config）。
+        let mut state = local_state();
+        focus_item(&mut state, file_item("a.txt"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NotConfigured),
+            "config に viewer セクションが無ければ未登録"
+        );
+
+        // 空文字列の登録も未登録（設定ダイアログで消した状態は `Some("")` で保存される）。
+        let mut state = local_state();
+        set_viewer_command(&mut state, Some("   "));
+        focus_item(&mut state, file_item("a.txt"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NotConfigured),
+            "空白のみの登録は未登録として扱うべき"
+        );
+
+        // フォルダー。
+        let mut state = local_state();
+        set_viewer_command(&mut state, Some("notepad.exe"));
+        focus_item(&mut state, dir_item("sub"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::IsDirectory)
+        );
+
+        // 非ローカル（クラウド／アーカイブ／疑似 FS）。外部プロセスへ渡せる実体が無い。
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_viewer_command(&mut state, Some("notepad.exe"));
+        focus_item(&mut state, file_item("a.txt"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NotLocal)
+        );
+    }
+
+    /// 未登録の判定はフォルダー判定より**先**（#855）。
+    ///
+    /// 逆順だと、フォルダーにカーソルがある状態で押した利用者は「フォルダーは開けません」→
+    /// ファイルへ移動 → 「ビューアが未登録です」と 2 段でしか設定へ辿り着けない。
+    #[test]
+    fn viewer_action_reports_missing_registration_before_the_directory_check() {
+        let mut state = local_state();
+        focus_item(&mut state, dir_item("sub"));
+
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NotConfigured)
+        );
+    }
+
+    /// フォーカス行が無ければ何もしない（トーストも出さない）。
+    ///
+    /// コマンドは `needs_target` で無効化済みなので、ここへ来るのは一覧が空のときだけ。
+    /// 空の一覧で `V` を押すたびに警告が出るのはノイズにしかならない。
+    #[test]
+    fn viewer_action_is_silent_without_a_focused_item() {
+        let mut state = local_state();
+        set_viewer_command(&mut state, Some("notepad.exe"));
+
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Nothing
         );
     }
 }
