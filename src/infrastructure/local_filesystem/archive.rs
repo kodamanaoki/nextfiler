@@ -291,6 +291,9 @@ pub fn compress_items(
 struct ExtractContext<'a> {
     /// 展開先ディレクトリ。
     dest: &'a Path,
+    /// 展開先を実パスへ解決したもの（`canonicalize`）。書き込み先が本当にこの配下かを
+    /// 確かめる基準で、junction / symlink を辿った先の比較に使う。
+    dest_real: PathBuf,
     /// 進捗表示の分母。**ディレクトリエントリも含む**書庫内の総エントリ数（ZIP 専用
     /// だったころの `ZipArchive::len()` と同じ数え方）。
     total_items: usize,
@@ -328,6 +331,41 @@ fn safe_out_path(dest: &Path, name: &str) -> Option<PathBuf> {
     pushed.then_some(out)
 }
 
+/// `outpath` が本当に `dest_real` の配下へ書かれるかを、**実パスまで解決して**確かめる。
+///
+/// [`safe_out_path`] は名前を字句で見るだけなので、これだけでは足りない（PR#1282 レビュー
+/// P2）。展開先に既存の directory junction `link`（実体は `C:\outside`）があると、書庫内の
+/// `link/victim.txt` は `..` も絶対パスも含まないため字句検査を通り、`C:\outside\victim.txt`
+/// を作ってしまう。junction は書庫側では作れないが、展開先に前から在れば成立する。
+///
+/// 検査するのは **`outpath` の祖先のうち既に存在する最も深いもの**。そこから下は自分で作る
+/// ディレクトリなので reparse point にはなり得ない。`canonicalize` は junction / symlink を
+/// 辿るので、辿った先が `dest_real` の外なら弾ける。`outpath` 自身が既存のリンクである
+/// （リンク越しに既存ファイルを上書きさせる）ケースも同じ検査で落ちる。
+fn resolves_within_dest(dest_real: &Path, outpath: &Path) -> bool {
+    let mut existing = outpath;
+    loop {
+        // `exists()` はリンクを辿るが、辿った先を `canonicalize` で照合するので問題ない。
+        if existing.exists() {
+            break;
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            // 展開先まで遡っても存在しない（呼び出し側が展開先を作ってから来るので起きない）。
+            None => return false,
+        }
+    }
+
+    match std::fs::canonicalize(existing) {
+        Ok(real) => real.starts_with(dest_real),
+        // 解決できないものへは書かない（消えた・アクセス不可）。
+        Err(e) => {
+            log::warn!("展開先の解決に失敗しました（{}）: {e}", existing.display());
+            false
+        }
+    }
+}
+
 /// 展開先に何を作るか。「作らない」を `None` で表すとディレクトリと区別できず、tar の
 /// シンボリックリンクがリンク名のディレクトリになる。
 enum EntryBody<'a> {
@@ -355,7 +393,13 @@ fn extract_entry(
 ) -> Result<(), AppError> {
     check_cancellation(ctx.cancellation_token)?;
 
-    match (safe_out_path(ctx.dest, name), body) {
+    // 字句の検査（`..` / 絶対パス）と実パスの検査（junction / symlink）は**両方**要る。
+    // どちらか片方だけでは展開先の外へ書ける。実パスの検査は必ず作成・書き込みの手前で行う
+    // （`create_dir_all` 自体が junction を辿って外にディレクトリを作るため）。
+    let target = safe_out_path(ctx.dest, name)
+        .filter(|outpath| resolves_within_dest(&ctx.dest_real, outpath));
+
+    match (target, body) {
         (_, EntryBody::Skip) => {}
         (Some(outpath), EntryBody::Directory) => {
             std::fs::create_dir_all(&outpath).map_err(AppError::Io)?;
@@ -392,6 +436,7 @@ fn extract_entry(
 struct ExtractRequest<'a> {
     src: &'a Path,
     dest: &'a Path,
+    dest_real: PathBuf,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
@@ -400,6 +445,7 @@ impl<'a> ExtractRequest<'a> {
     fn context(&self, total_items: usize) -> ExtractContext<'a> {
         ExtractContext {
             dest: self.dest,
+            dest_real: self.dest_real.clone(),
             total_items,
             progress_callback: self.progress_callback,
             cancellation_token: self.cancellation_token,
@@ -575,9 +621,16 @@ pub fn extract_items(
     let format = ArchiveFormat::from_file_name(&file_name)
         .ok_or_else(|| AppError::UnsupportedArchiveFormat(file_name.clone()))?;
 
+    // 展開先の実パスを 1 回だけ求め、以降の全エントリでこれと照合する（PR#1282 レビュー P2）。
+    // `canonicalize` は実在するパスにしか使えないので、先に作る。エントリごとに解決し直さない
+    // のは、途中で展開先自身が差し替えられても基準がぶれないようにするため。
+    std::fs::create_dir_all(dest).map_err(AppError::Io)?;
+    let dest_real = std::fs::canonicalize(dest).map_err(AppError::Io)?;
+
     let req = ExtractRequest {
         src,
         dest,
+        dest_real,
         progress_callback,
         cancellation_token,
     };
@@ -1041,6 +1094,133 @@ mod tests {
             events.last().copied(),
             Some((2, 2)),
             "飛ばしたぶんも数えて分母へ到達すべき: {events:?}"
+        );
+    }
+
+    /// エントリ名 `names` を持つ ZIP を作る（内容は名前そのまま）。危険な名前も検査せず書く。
+    fn make_zip_with_entry_names(archive_path: &Path, names: &[&str]) {
+        let file = File::create(archive_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        for name in names {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(name.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        // クレートが名前を正規化していたら、この書庫は狙った形をしていない。
+        let mut archive = zip::ZipArchive::new(File::open(archive_path).unwrap()).unwrap();
+        let actual: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        for name in names {
+            assert!(
+                actual.iter().any(|a| a == name),
+                "書庫に {name} がそのまま入っていない（実際: {actual:?}）"
+            );
+        }
+    }
+
+    /// **展開先に前から在る junction を辿らない**（PR#1282 レビュー P2）。
+    ///
+    /// `link/victim.txt` は `..` も絶対パスも含まないので字句検査（`safe_out_path`）を通る。
+    /// 展開先の `link` が `C:\outside` を指す directory junction だと、そのまま書けば展開先の
+    /// 外へファイルを作ってしまう。junction は書庫側では作れないが、展開先に前から在れば成立する。
+    #[test]
+    fn extract_does_not_follow_a_junction_out_of_the_destination() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest_dir = temp_dir.path().join("dest");
+        let outside_dir = temp_dir.path().join("outside");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        // ディレクトリ junction は昇格なしで作れる（ディレクトリ symlink とは違う）。
+        let link = dest_dir.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside_dir)
+            .status()
+            .expect("mklink を起動できない");
+        assert!(status.success(), "junction を作れなかった: {status}");
+        // 作れていなければこの検査は何も試していない。実体が外を指すことまで確かめる。
+        assert_eq!(
+            std::fs::canonicalize(&link).unwrap(),
+            std::fs::canonicalize(&outside_dir).unwrap(),
+            "junction が展開先の外を指していない"
+        );
+
+        let archive_path = temp_dir.path().join("evil.zip");
+        make_zip_with_entry_names(&archive_path, &["link/victim.txt", "safe.txt"]);
+
+        let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+        extract_items(
+            &archive_path,
+            &dest_dir,
+            None,
+            Some(&|info: ProgressInfo| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((info.total_items, info.processed_items));
+            }),
+            None,
+        )
+        .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+
+        assert!(
+            !outside_dir.join("victim.txt").exists(),
+            "junction を辿って展開先の外へ書き出された"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
+            "safe.txt",
+            "安全なエントリは通常どおり展開される"
+        );
+        assert_eq!(
+            events.into_inner().unwrap().last().copied(),
+            Some((2, 2)),
+            "飛ばしたぶんも数えて分母へ到達すべき"
+        );
+    }
+
+    /// 展開先自身が junction でも、その配下への展開は通る（過剰に弾かない）。
+    ///
+    /// 基準を「`canonicalize` した展開先」に取っているので成立する。生の `dest` と比べると
+    /// 全エントリが弾かれ、junction 越しに開いたフォルダーで展開できなくなる。
+    #[test]
+    fn extract_works_when_the_destination_itself_is_a_junction() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let real_dir = temp_dir.path().join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let dest_link = temp_dir.path().join("dest_link");
+
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&dest_link)
+            .arg(&real_dir)
+            .status()
+            .expect("mklink を起動できない");
+        assert!(status.success(), "junction を作れなかった: {status}");
+
+        let src_dir = make_source_tree(temp_dir.path());
+        let archive_path = temp_dir.path().join("test.zip");
+        compress_items(
+            std::slice::from_ref(&src_dir),
+            &archive_path,
+            ArchiveFormat::Zip,
+            None,
+            None,
+            None,
+        )
+        .expect("compress failed");
+
+        extract_items(&archive_path, &dest_link, None, None, None)
+            .expect("junction 越しの展開先でも展開できるべき");
+
+        assert_eq!(
+            fs::read_to_string(real_dir.join("src").join("file1.txt")).unwrap(),
+            "Content 1",
+            "junction の実体側へ展開されているべき"
         );
     }
 
