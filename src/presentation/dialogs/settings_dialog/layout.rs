@@ -11,7 +11,7 @@ pub const ID_SETTINGS_TREE: i32 = 100;
 pub const ID_PANEL_BASE: i32 = 200;
 
 /// カテゴリパネルの総数（カテゴリ一覧のエントリ数と一致）
-pub const PANEL_COUNT: usize = 12;
+pub const PANEL_COUNT: usize = 13;
 
 /// カテゴリの i18n キー一覧（インデックスがパネル ID に対応）
 pub const CATEGORY_KEYS: [&str; PANEL_COUNT] = [
@@ -27,6 +27,7 @@ pub const CATEGORY_KEYS: [&str; PANEL_COUNT] = [
     "dialog-settings-category-cloud",         // 9（親・グルーピング）
     "dialog-settings-category-cloud-general", // 10（クラウドの子・全般/有効無効トグル）
     "dialog-settings-category-viewer",        // 11（一般の子・#855）
+    "dialog-settings-category-user-commands", // 12（一般の子・#867）
 ];
 
 pub use crate::presentation::dialogs::dialog_helper::scale_to_dpi;
