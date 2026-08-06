@@ -460,30 +460,32 @@ fn extract_7z(req: &ExtractRequest<'_>) -> Result<(), AppError> {
     // `for_each_entries` はブロック単位で回すため、コールバックからエラーで抜けられない
     // （戻り値は「続けるか」の bool だけ）。中断理由は外へ持ち出して呼び出し後に判定する。
     let mut failure: Option<AppError> = None;
-    reader
-        .for_each_entries(
-            &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
-                // ディレクトリは上で作成済み。二重に数えない。
-                if entry.is_directory() {
-                    return Ok(true);
+    let walked = reader.for_each_entries(
+        &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
+            // ディレクトリは上で作成済み。二重に数えない。
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            let name = entry.name().replace('\\', "/");
+            let size = entry.size();
+            match extract_entry(&ctx, &mut processed, &name, size, EntryBody::File(body)) {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    failure = Some(e);
+                    Ok(false)
                 }
-                let name = entry.name().replace('\\', "/");
-                let size = entry.size();
-                match extract_entry(&ctx, &mut processed, &name, size, EntryBody::File(body)) {
-                    Ok(()) => Ok(true),
-                    Err(e) => {
-                        failure = Some(e);
-                        Ok(false)
-                    }
-                }
-            },
-        )
-        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            }
+        },
+    );
 
-    match failure {
-        Some(e) => Err(e),
-        None => Ok(()),
+    // **こちらを先に見る。** 打ち切った後にクレート側が別のエラーで戻ると、`walked` を先に
+    // `?` した場合はキャンセル（`OperationCancelled`）が `ArchiveError` に化け、呼び出し側が
+    // 「ユーザーが止めた」と「書庫が壊れている」を区別できなくなる。
+    if let Some(e) = failure {
+        return Err(e);
     }
+    walked.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+    Ok(())
 }
 
 /// tar 本体を読み出すストリームを開く。圧縮を掛けた形式はデコーダーで包む。
