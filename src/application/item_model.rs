@@ -146,9 +146,13 @@ pub struct ItemRoles {
     pub expandable: bool,
     /// 現在展開されているか（ツリー表示時のみ意味を持つ）。
     pub expanded: bool,
-    /// 行テキスト色の上書き（#887 拡張基盤）。`None` は既定パレット（`palette.text`）。色は
-    /// `0x00BB_GGRR`（Win32 `COLORREF` の生値）。拡張子別色分け（#865）等の [`RowDecorator`] が
-    /// ここへ色を入れると、List/Grid 双方の renderer がその色でラベルを描く。
+    /// 名前（ラベル）の文字色の上書き（#887 拡張基盤）。`None` は既定パレット（`palette.text`）。
+    /// 色は `0x00BB_GGRR`（Win32 `COLORREF` の生値）。拡張子別色分け（#865）等の
+    /// [`RowDecorator`] がここへ色を入れると、List/Grid 双方の renderer がその色でラベルを描く。
+    ///
+    /// **効くのは名前だけ**で、詳細表示のサイズ・種類・更新日時といった他の列や、チェックボックス /
+    /// 展開トグルには及ばない（行全体を染めると一覧が読みにくく、操作部品の状態も誤って伝わる）。
+    /// 行そのものの状態を表したいときは [`dimmed`](Self::dimmed) を使う。
     pub text_color: Option<u32>,
     /// 行に重ねるオーバーレイ/バッジのリスト（#887 拡張基盤）。既定は空。状態オーバーレイ（#479）・
     /// フォルダ比較マーク（#861）等の [`RowDecorator`] が記述子を積むと renderer が隅へ描く。
