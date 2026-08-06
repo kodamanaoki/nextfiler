@@ -40,7 +40,8 @@ use windows::Win32::Foundation::HWND;
 #[derive(Debug, PartialEq, Eq)]
 enum LauncherAction {
     /// この表示名の並びでポップアップを出す（並びは帯 id の index と一致する）。
-    Show(Vec<String>),
+    /// `dropped` は帯の上限で載せられなかった件数。
+    Show { names: Vec<String>, dropped: usize },
     /// 開けない理由をトーストで知らせる。
     Warn(UserCommandBlocked),
 }
@@ -87,18 +88,18 @@ impl UserCommandController {
     /// （[`menu::USER_CMD_FIRST`]）で振り、選択された id を `user_cmd_index` で index へ
     /// 戻す——`WM_COMMAND` で同じ id が届いたときとまったく同じ経路で実行するため。
     pub fn open_launcher(state: &mut WindowState, window: HWND) {
-        let names = match Self::launcher_action(state) {
-            LauncherAction::Show(names) => names,
+        let (names, dropped) = match Self::launcher_action(state) {
+            LauncherAction::Show { names, dropped } => (names, dropped),
             LauncherAction::Warn(reason) => {
                 Self::warn(state, reason);
                 return;
             }
         };
 
-        let Some(index) = Self::show_launcher_menu(state, window, &names) else {
+        let Some(index) = Self::show_launcher_menu(state, window, &names, dropped) else {
             return;
         };
-        Self::run_by_index(state, window, index);
+        Self::run_by_index(state, index);
     }
 
     /// ランチャーに並べる表示名。登録が 1 件も無ければ理由を返す。
@@ -107,9 +108,9 @@ impl UserCommandController {
     /// ポップアップ側で明示する**（黙って消すと「全部出ている」と誤読される）。
     fn launcher_action(state: &WindowState) -> LauncherAction {
         let config = Self::config(state);
-        let names: Vec<String> = config
-            .user_commands()
-            .into_iter()
+        let runnable = config.user_commands();
+        let names: Vec<String> = runnable
+            .iter()
             .take(menu::USER_CMD_CAPACITY)
             .filter_map(|entry| entry.display_name().map(str::to_string))
             .collect();
@@ -117,7 +118,10 @@ impl UserCommandController {
         if names.is_empty() {
             return LauncherAction::Warn(UserCommandBlocked::NotConfigured);
         }
-        LauncherAction::Show(names)
+        LauncherAction::Show {
+            dropped: runnable.len() - names.len(),
+            names,
+        }
     }
 
     /// ポップアップを出し、選ばれた項目の index を返す。閉じただけなら `None`。
@@ -129,13 +133,10 @@ impl UserCommandController {
         state: &mut WindowState,
         window: HWND,
         names: &[String],
+        dropped: usize,
     ) -> Option<usize> {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
 
-        let dropped = Self::config(state)
-            .user_commands()
-            .len()
-            .saturating_sub(names.len());
         let anchor = Self::popup_anchor(state, window);
 
         let mut builder =
@@ -190,7 +191,7 @@ impl UserCommandController {
     }
 
     /// 帯 id から戻した index の登録を起動する（ポップアップ選択と `WM_COMMAND` の共通経路）。
-    pub fn run_by_index(state: &mut WindowState, window: HWND, index: usize) {
+    pub fn run_by_index(state: &mut WindowState, index: usize) {
         match Self::run_action(state, index) {
             RunAction::Launch(launch) => {
                 let Launch { entry, values } = *launch;
@@ -211,7 +212,6 @@ impl UserCommandController {
                         },
                     );
                 }
-                let _ = window;
             }
             RunAction::Warn(reason) => Self::warn(state, reason),
             RunAction::Nothing => {}
@@ -230,14 +230,19 @@ impl UserCommandController {
         let values = Self::macro_values(state, pane_index);
 
         // マクロを使う登録は、対象がローカルの実体でなければ実行しない。マクロを使わない
-        // 登録（アプリを起動するだけ）はどこを開いていても動いてよい。
-        let uses_macros = !crate::domain::user_command::macros_used(
-            &crate::domain::user_command::parse_template(entry.args()),
-        )
-        .is_empty()
-            || entry
-                .working_dir()
-                .is_some_and(|dir| !crate::domain::user_command::parse_template(dir).is_empty());
+        // 登録（アプリを起動するだけ・作業ディレクトリを固定パスで書いた登録を含む）は
+        // どこを開いていても動いてよい。**「テンプレートが空でない」で代用しない**——
+        // 固定パスの作業ディレクトリまでマクロ扱いになり、クラウドを開いているだけで
+        // 起動できなくなる。
+        let uses_macros = [Some(entry.args()), entry.working_dir()]
+            .into_iter()
+            .flatten()
+            .any(|template| {
+                !crate::domain::user_command::macros_used(
+                    &crate::domain::user_command::parse_template(template),
+                )
+                .is_empty()
+            });
         if uses_macros && !Self::has_any_local_target(state, pane_index) {
             return RunAction::Warn(UserCommandBlocked::NotLocal);
         }
@@ -464,7 +469,10 @@ mod tests {
 
         assert_eq!(
             UserCommandController::launcher_action(&state),
-            LauncherAction::Show(vec!["差分".to_string(), "エディタ".to_string()])
+            LauncherAction::Show {
+                names: vec!["差分".to_string(), "エディタ".to_string()],
+                dropped: 0,
+            }
         );
 
         // 実行側の index も同じ並びを指す（表示 1 番目 = エディタではなく差分）。
@@ -591,5 +599,30 @@ mod tests {
             UserCommandController::run_action(&state, 0),
             RunAction::Warn(UserCommandBlocked::NotLocal)
         );
+    }
+
+    /// **固定パスの作業ディレクトリはマクロではない**ので、非ローカルでも起動できる。
+    ///
+    /// 「テンプレートが空でないか」で代用すると、この登録まで「ローカル項目だけです」で
+    /// 拒否される（クラウドを開いているだけで、対象を取らないコマンドが使えなくなる）。
+    #[test]
+    fn a_literal_working_directory_does_not_require_a_local_target() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_user_commands(
+            &mut state,
+            vec![UserCommandConfig {
+                name: Some("ビルド".to_string()),
+                program: Some("build.exe".to_string()),
+                args: None,
+                working_dir: Some(r"C:\work".to_string()),
+            }],
+        );
+
+        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 0) else {
+            panic!("マクロを含まない登録は場所に依らず起動できるべき");
+        };
+        assert_eq!(launch.entry.display_name(), Some("ビルド"));
     }
 }

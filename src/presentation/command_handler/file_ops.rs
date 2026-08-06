@@ -32,7 +32,7 @@ dispatch_commands! {
         // 動的帯なので、index へ戻して同じ設定を引く。ランチャーのポップアップは
         // `TPM_RETURNCMD` で同期に id を受け取るが、実行はこの経路と同じ関数へ合流する。
         if let Some(index) = menu::user_cmd_index(id_val) {
-            UserCommandController::run_by_index(state, window, index);
+            UserCommandController::run_by_index(state, index);
             return Some(LRESULT(0));
         }
         let active_idx = state.ui.pane_manager.active_pane_index;
