@@ -1579,6 +1579,94 @@ mod tests {
         }
     }
 
+    /// 宛先が入力そのものになる場合はジョブを投入しない（PR#1273 レビュー P1）。
+    ///
+    /// 書き出し側は走査より先に宛先を `File::create` で truncate するため、通せば入力書庫が
+    /// 空になってから読まれる＝中身が消える。**大小違い**（`BACKUP.ZIP` を選んで `backup.zip`
+    /// と打つ）でも塞げることを見る——Windows ローカルでは同じファイルなのに、素の `PathBuf`
+    /// 比較では別物になって素通りする。
+    #[test]
+    fn compress_refuses_to_write_over_its_own_input() {
+        use crate::domain::archive_format::ArchiveFormat;
+
+        for typed in ["BACKUP.ZIP", "backup.zip", "Backup.Zip"] {
+            let (mut state, dialog_service, fs) = setup_test_state();
+            let window = HWND(std::ptr::null_mut());
+
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+
+            let pane = &mut state.ui.pane_manager.panes[0];
+            pane.active_tab_mut().list_view =
+                Some(single_selected_lv("BACKUP.ZIP", "C:\\BACKUP.ZIP"));
+            state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+            dialog_service.push_compress_result(Some((typed.to_string(), ArchiveFormat::Zip)));
+
+            FileOperationController::handle_compress_paths(&mut state, window);
+
+            assert!(
+                fs.get_calls().is_empty(),
+                "{typed}: 入力自身を宛先にした圧縮を投入してはいけない"
+            );
+            assert_eq!(state.ui.processing_tasks_count, 0, "{typed}: ジョブ 0 件");
+        }
+    }
+
+    /// 入力と同名にならない宛先は通常どおり通る（上の拒否が効きすぎていないことの対照）。
+    #[test]
+    fn compress_still_runs_when_the_destination_differs_from_the_input() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("BACKUP.ZIP", "C:\\BACKUP.ZIP"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(Some(("backup~1.zip".to_string(), ArchiveFormat::Zip)));
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+        assert_eq!(fs.get_calls().len(), 1, "別名なら通常どおり投入される");
+    }
+
+    /// 既定のアーカイブ名が選択項目と衝突しない（PR#1273 レビュー P1）。
+    ///
+    /// `backup.zip` を選んだ状態で既定名も `backup.zip` になると、そのまま Enter を押す最も
+    /// 自然な操作が上の拒否に当たって何も起きない。既定値の側で避ける。
+    #[test]
+    fn compress_default_name_does_not_collide_with_the_selection() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("backup.zip", "C:\\backup.zip"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(None);
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        let calls = dialog_service.compress_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0, "backup~1.zip",
+            "既定名が選択項目そのものになってはいけない"
+        );
+    }
+
     /// 圧縮ダイアログをキャンセルしたら、ジョブも投入されず前回形式も書き換わらない。
     #[test]
     fn cancelling_the_compress_dialog_changes_nothing() {

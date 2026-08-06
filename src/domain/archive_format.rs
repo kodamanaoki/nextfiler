@@ -7,6 +7,8 @@
 //! 「書けるか」）ので統合しない。実際、閲覧できる `.rar` / `.iso` / `.lzh` などは
 //! 書き込み手段が無くここには載らない。
 
+use crate::domain::file_system::NameEquivalence;
+
 /// 形式の一覧・拡張子・表示ラベルを **1 か所** から生成する。
 ///
 /// `ALL` と `extension()` / `label()` を別々に書くと、形式を足したときに片方だけ更新して
@@ -112,6 +114,37 @@ impl ArchiveFormat {
             None => name,
         };
         format!("{}.{}", stem, self.extension())
+    }
+}
+
+/// 圧縮の既定アーカイブ名を決める（#866 / PR#1273 レビュー P1）。
+///
+/// 基本は `<base_stem>.<形式の拡張子>` だが、それが**選択項目のいずれかと同名になる**ときは
+/// 拡張子の手前へ `~1` を挟んで避ける。
+///
+/// 避けないと実害が出る: `backup.7z` を選んだ状態で 7z を選ぶと既定名がその `backup.7z` 自身に
+/// なる。書き出し側は走査より先に `File::create(dest)` で宛先を truncate するため、**そのまま
+/// 確定すると入力書庫が空になってから読まれる**（＝中身が消える）。既定値のまま Enter を押す
+/// のが最も自然な操作なので、既定値の側で衝突しないようにする。
+///
+/// これは「うっかり」を減らすだけで、保証は呼び出し側の宛先チェックが担う（手入力で同名を
+/// 打つ経路が残るため）。`~1` は複製（`resolve_duplicate_name`）と同じ表記に揃えている。
+pub fn default_archive_name(
+    base_stem: &str,
+    format: ArchiveFormat,
+    selected_names: &[String],
+    case: NameEquivalence,
+) -> String {
+    let candidate = format!("{}.{}", base_stem, format.extension());
+    let collides = |name: &str| {
+        selected_names
+            .iter()
+            .any(|s| case.name_key(s) == case.name_key(name))
+    };
+    if collides(&candidate) {
+        format!("{}~1.{}", base_stem, format.extension())
+    } else {
+        candidate
     }
 }
 
@@ -235,6 +268,64 @@ mod tests {
     #[test]
     fn default_is_zip() {
         assert_eq!(ArchiveFormat::default(), ArchiveFormat::Zip);
+    }
+
+    /// 既定名が選択項目と衝突しないこと。全形式で確かめる（形式を足すと自動で広がる）。
+    ///
+    /// 衝突したまま確定すると、書き出し側が読む前に宛先を truncate するので入力が消える。
+    #[test]
+    fn default_archive_name_avoids_colliding_with_the_selection() {
+        for format in ArchiveFormat::ALL {
+            let ext = format.extension();
+            // 選択項目そのものが `backup.<ext>` ＝ 素直に組むと同名になるケース。
+            let selected = vec![format!("backup.{ext}")];
+            assert_eq!(
+                default_archive_name("backup", *format, &selected, NameEquivalence::IgnoreCase),
+                format!("backup~1.{ext}"),
+                "{format:?}: 選択項目と同名の既定値を出してはいけない"
+            );
+        }
+    }
+
+    /// 衝突しないなら素直な名前のまま（`~1` を無条件に付けない）。
+    #[test]
+    fn default_archive_name_stays_plain_when_there_is_no_collision() {
+        let selected = vec!["report.txt".to_string(), "sub".to_string()];
+        assert_eq!(
+            default_archive_name(
+                "report",
+                ArchiveFormat::Zip,
+                &selected,
+                NameEquivalence::IgnoreCase
+            ),
+            "report.zip"
+        );
+    }
+
+    /// 衝突判定は FS の名前規則に従う。Windows ローカル（`IgnoreCase`）では大小違いも同名。
+    #[test]
+    fn default_archive_name_follows_the_filesystem_name_rule() {
+        let selected = vec!["BACKUP.ZIP".to_string()];
+        assert_eq!(
+            default_archive_name(
+                "backup",
+                ArchiveFormat::Zip,
+                &selected,
+                NameEquivalence::IgnoreCase
+            ),
+            "backup~1.zip",
+            "大小を区別しない FS では BACKUP.ZIP と backup.zip は同名"
+        );
+        assert_eq!(
+            default_archive_name(
+                "backup",
+                ArchiveFormat::Zip,
+                &selected,
+                NameEquivalence::Exact
+            ),
+            "backup.zip",
+            "区別する FS では別名なので避ける必要がない"
+        );
     }
 
     #[test]
