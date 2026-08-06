@@ -342,11 +342,17 @@ fn safe_out_path(dest: &Path, name: &str) -> Option<PathBuf> {
 /// ディレクトリなので reparse point にはなり得ない。`canonicalize` は junction / symlink を
 /// 辿るので、辿った先が `dest_real` の外なら弾ける。`outpath` 自身が既存のリンクである
 /// （リンク越しに既存ファイルを上書きさせる）ケースも同じ検査で落ちる。
+///
+/// **存在判定は `symlink_metadata`**（`exists()` ではない）。`exists()` はリンクを辿るので、
+/// リンク先がまだ無い dangling symlink を「存在しない」と答える。`dest\victim.txt` が
+/// `C:\outside\victim.txt` への dangling file symlink だと、`exists()` では展開先まで遡って
+/// 「内側」と判定され、続く `File::create` がリンクを辿って**外側に実体を作ってしまう**
+/// （PR#1282 レビュー追記）。`symlink_metadata` はリンク自体を見るので dangling でも
+/// 検出でき、その後の `canonicalize` が解決に失敗して拒否側へ落ちる。
 fn resolves_within_dest(dest_real: &Path, outpath: &Path) -> bool {
     let mut existing = outpath;
     loop {
-        // `exists()` はリンクを辿るが、辿った先を `canonicalize` で照合するので問題ない。
-        if existing.exists() {
+        if std::fs::symlink_metadata(existing).is_ok() {
             break;
         }
         match existing.parent() {
@@ -358,7 +364,7 @@ fn resolves_within_dest(dest_real: &Path, outpath: &Path) -> bool {
 
     match std::fs::canonicalize(existing) {
         Ok(real) => real.starts_with(dest_real),
-        // 解決できないものへは書かない（消えた・アクセス不可）。
+        // 解決できないものへは書かない（dangling link・消えた・アクセス不可）。
         Err(e) => {
             log::warn!("展開先の解決に失敗しました（{}）: {e}", existing.display());
             false
@@ -1180,6 +1186,57 @@ mod tests {
             events.into_inner().unwrap().last().copied(),
             Some((2, 2)),
             "飛ばしたぶんも数えて分母へ到達すべき"
+        );
+    }
+
+    /// **リンク先がまだ無い symlink も辿らない**（PR#1282 レビュー追記）。
+    ///
+    /// `dest\victim.txt` が `outside\victim.txt` への dangling file symlink のとき、存在判定に
+    /// `exists()` を使うとリンクを辿って「無い」と答えるため展開先の内側と誤判定し、続く
+    /// `File::create` がリンクを辿って**外側に実体を作る**。junction を使った検査だけでは
+    /// この経路は塞げているか分からない（`exists()` の版でも junction は弾けるため）。
+    #[test]
+    fn extract_does_not_follow_a_dangling_symlink_out_of_the_destination() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest_dir = temp_dir.path().join("dest");
+        let outside_dir = temp_dir.path().join("outside");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        // リンク先はまだ作らない。`File::create` が辿った先に実体を作るのが穴の本体。
+        let link = dest_dir.join("victim.txt");
+        let target = outside_dir.join("victim.txt");
+        std::os::windows::fs::symlink_file(&target, &link).unwrap_or_else(|e| {
+            panic!(
+                "ファイル symlink を作れない（開発者モードか昇格が要る）: {e}。\
+                 この検査は dangling link を作れないと何も試せないので、黙って通さない"
+            )
+        });
+        // 狙った形になっているか——リンク自体は在り、辿った先は無い。
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "symlink が作られていない"
+        );
+        assert!(
+            !link.exists(),
+            "リンク先が既に在ると dangling を試せていない"
+        );
+        assert!(!target.exists(), "リンク先が既に在る");
+
+        let archive_path = temp_dir.path().join("evil.zip");
+        make_zip_with_entry_names(&archive_path, &["victim.txt", "safe.txt"]);
+
+        extract_items(&archive_path, &dest_dir, None, None, None)
+            .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+
+        assert!(
+            !target.exists(),
+            "dangling symlink を辿って展開先の外へ実体が作られた"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
+            "safe.txt",
+            "安全なエントリは通常どおり展開される"
         );
     }
 
