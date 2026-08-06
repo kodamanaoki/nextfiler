@@ -1519,7 +1519,10 @@ mod tests {
             .map(|e| e.path.trim_end_matches('/').to_string())
             .collect();
         listed.sort();
-        assert_eq!(listed, extracted, "一覧に出る名前と展開結果が食い違っている");
+        assert_eq!(
+            listed, extracted,
+            "一覧に出る名前と展開結果が食い違っている"
+        );
     }
 
     /// UTF-8 フラグ付きの ZIP は、どのコードページ設定でも名前が劣化しない（#1283）。
