@@ -5,7 +5,7 @@ use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
 };
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
