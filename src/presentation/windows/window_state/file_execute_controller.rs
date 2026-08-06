@@ -56,7 +56,8 @@ enum ViewerBlocked {
     NotConfigured,
     /// 対象がフォルダー（閲覧専用アプリに渡す意味が無い）。
     IsDirectory,
-    /// 外部プロセスへ渡せる実体パスが無い（クラウド／アーカイブ／疑似 FS／検索結果）。
+    /// 外部プロセスへ渡せる実体パスが無い（クラウド／アーカイブ／疑似 FS／ごみ箱）。
+    /// 検索結果（`search://`）の項目は実ローカルファイルなのでここには落ちない（#1278）。
     NotLocal,
 }
 
@@ -120,13 +121,16 @@ impl FileExecuteController {
     /// 束縛は `Scope::Any` だが、ツリーにフォーカスがあるときも対象はアクティブペインの
     /// カーソル行のまま（ツリーの選択ノードは常にフォルダーで、ビューアへ渡す意味が無い）。
     ///
-    /// ローカル判定は #877（ターミナル）・#882（`.lnk` 作成）と同じ
-    /// [`FileOperationController::local_physical_dest_ok`] を共有する。外部プロセスへ渡せるのは
-    /// OS のファイルシステムパスだけで、クラウド／アーカイブ／疑似 FS の項目には対応する実体が
-    /// 無い。`VirtualPath::Physical` かどうかだけでは足りない（疑似ルートも `Physical`）。
+    /// ローカル判定は**対象項目**を見る
+    /// [`FileOperationController::local_physical_source_ok`] を使う（#1278）。外部プロセスへ
+    /// 渡せるのは OS のファイルシステムパスだけで、クラウド／アーカイブ／疑似 FS／ごみ箱の
+    /// 項目には対応する実体が無い。
     ///
-    /// なお検索結果（`search://`, #482）は項目自体はローカル実体でも、ペインの FS が
-    /// `SearchFileSystem` なのでここで弾かれる。#877 / #882 と同じ制約。
+    /// #877（ターミナル）・#882（`.lnk` 作成）の `local_physical_dest_ok` を**流用しない**。
+    /// あちらは「カレントが書き込み先になれるか」で、対象がカレントフォルダー自身のコマンド
+    /// 用の判定。`V` の対象はフォーカス行なので観点が違い、検索結果（`search://`, #482）で
+    /// 食い違う——カレントは実体を持たない検索ロケーションだが、項目は実ローカルファイルで
+    /// 渡せる。兄弟の `E`（編集）が検索結果で動くのと同じ観点へ揃えてある。
     fn viewer_action(state: &WindowState, pane_index: usize) -> ViewerAction {
         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
 
@@ -150,7 +154,7 @@ impl FileExecuteController {
         if is_dir {
             return ViewerAction::Warn(ViewerBlocked::IsDirectory);
         }
-        if !FileOperationController::local_physical_dest_ok(state, pane_index) {
+        if !FileOperationController::local_physical_source_ok(state, pane_index) {
             return ViewerAction::Warn(ViewerBlocked::NotLocal);
         }
 
@@ -1673,8 +1677,9 @@ mod tests {
     }
 
     fn local_state() -> WindowState {
-        // `local_physical_dest_ok` は「ペインの FS がアプリのローカル FS と同一」まで見るので、
-        // 同じ Arc を両方へ据える（`create_test_state_with_fs` がそうしている）。
+        // ローカル判定（`local_physical_dest_ok` / `local_physical_source_ok`）はどちらも
+        // 「ペインの FS がアプリのローカル FS と同一」まで見るので、同じ Arc を両方へ据える
+        // （`create_test_state_with_fs` がそうしている）。
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
         create_test_state_with_fs(fs)
     }
@@ -1753,6 +1758,115 @@ mod tests {
         state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         set_viewer_command(&mut state, Some("notepad.exe"));
         focus_item(&mut state, file_item("a.txt"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NotLocal)
+        );
+    }
+
+    /// 検索結果（`search://`, #482）のペインを模した状態を作る（#1278）。
+    ///
+    /// ペインの FS は**実物の `SearchFileSystem`** を据える。`as_shell_actionable` の
+    /// 基底への委譲こそが「項目は OS のパスを持つ」根拠なので、そこをスタブで模すと
+    /// 委譲が壊れても緑のままになる。カレントも本番同様 `VirtualPath::Search` へ進める
+    /// （実体を持たないカレントで判定が落ちないことが要件そのもの）。
+    fn search_state(base_fs: Arc<MockFileSystem>, app_fs: Arc<MockFileSystem>) -> WindowState {
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::infrastructure::search_filesystem::SearchFileSystem;
+
+        let mut state = create_test_state_with_fs(app_fs);
+        let query = SearchQuery::new("a");
+        let search_fs = Arc::new(SearchFileSystem::new(
+            base_fs,
+            PathBuf::from("C:\\"),
+            query.clone(),
+        ));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::Search {
+                    base: Box::new(VirtualPath::from_physical(PathBuf::from("C:\\"))),
+                    query,
+                },
+                fs: search_fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        state
+    }
+
+    /// 検索結果のヒット行。base 直下とは限らないので、実体の絶対パスをそのまま持つ。
+    fn found_item(path: &str) -> crate::domain::FileItem {
+        crate::domain::FileItem::new(
+            std::path::Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            PathBuf::from(path),
+            crate::domain::FileType::File,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 検索結果（`search://`）のヒット行でもビューアは起動する（#1278）。
+    ///
+    /// カレントは実体を持たない検索ロケーションだが、項目は実ローカルファイル。宛先判定
+    /// （`local_physical_dest_ok`）を対象に流用していた頃はここで「ローカルのみ」の
+    /// トーストになり、兄弟の `E`（編集）とだけ挙動が食い違っていた。
+    ///
+    /// 渡すパスは**項目が持つ実体の絶対パス**で、base 直下への読み替えはしない。
+    #[test]
+    fn viewer_action_launches_for_a_search_result_backed_by_the_local_filesystem() {
+        let local = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = search_state(local.clone(), local);
+        set_viewer_command(&mut state, Some("notepad.exe"));
+        focus_item(&mut state, found_item(r"C:\docs\deep\a.txt"));
+
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Launch {
+                command: "notepad.exe".to_string(),
+                path: PathBuf::from(r"C:\docs\deep\a.txt"),
+            }
+        );
+    }
+
+    /// 基底がクラウドの検索（#652 想定）は従来どおり弾く（#1278）。
+    ///
+    /// 「カレントが `search://` なら通す」という直しでは基底を見ないので、クラウドを
+    /// 基底にした検索まで通ってしまう。ここを落とせることが、**基底が何か**まで見て
+    /// いることの対照になる（`search://` という見た目で通しているのではない）。
+    #[test]
+    fn viewer_action_still_refuses_a_search_over_a_non_local_filesystem() {
+        let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let app_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = search_state(cloud, app_fs);
+        set_viewer_command(&mut state, Some("notepad.exe"));
+        focus_item(&mut state, found_item(r"C:\docs\a.txt"));
+
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NotLocal)
+        );
+    }
+
+    /// ごみ箱のようにシェル能力を持つ**別の** FS は弾いたまま（#1278）。
+    ///
+    /// `ShellFileSystem` も `as_shell_actionable` を返すが、項目のパスはシェルの解析名で
+    /// 外部プロセスへ渡せない。能力の有無だけで判定すると、ここが素通りする。
+    #[test]
+    fn viewer_action_refuses_another_shell_backend_such_as_the_recycle_bin() {
+        let shell_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(shell_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_viewer_command(&mut state, Some("notepad.exe"));
+        focus_item(&mut state, file_item("a.txt"));
+
         assert_eq!(
             FileExecuteController::viewer_action(&state, 0),
             ViewerAction::Warn(ViewerBlocked::NotLocal)
