@@ -1367,10 +1367,18 @@ impl FileOperationController {
             .get_current_path()
             .fs_boundary_path();
 
+        // 対象が空なら「ローカル限定」の警告へ落とさず no-op で戻る（#1274）。`..` にカーソルが
+        // あるだけの状態は中央フィルタで対象が空になる常態で、そのまま流すとローカルフォルダー
+        // にいるのに「ここでは作れない」という誤った理由を通知することになる。
+        let targets = Self::get_selected_items(state);
+        if targets.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
         // 対象が非ローカル（クラウド／アーカイブ／疑似 FS）なら `plan_shortcuts` が空を返す。
         // 宛先不可と合わせて、同じ「ローカル限定」の警告で返す。
         let items = if Self::local_physical_dest_ok(state, active_idx) {
-            let targets = Self::get_selected_items(state);
             Self::plan_shortcuts(dest_fs.as_ref(), &dest_dir, &targets)
         } else {
             Vec::new()
@@ -1762,6 +1770,16 @@ impl FileOperationController {
     pub fn handle_clipboard_transfer(state: &mut WindowState, cut: bool) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
+
+        // 対象が空なら capability 判定へ落とさず no-op で戻る（#1274）。`..` にカーソルがある
+        // だけの状態は中央フィルタで対象が空になる**常態**なので、そのまま下へ流すと
+        // `drag_source_local_paths` / `drag_source_virtual_entries` が「載せられない」と同じ
+        // `None` を返し、**ローカルフォルダーにいるのに**「ローカル限定」「コピー非対応」という
+        // 誤った理由で警告してしまう。空はここで分ける。
+        if Self::get_selected_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
 
         if let Some(paths) = Self::drag_source_local_paths(state) {
             // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が

@@ -1661,13 +1661,20 @@ fn duplicate_scan_deletes_nothing_when_the_dialog_is_closed() {
 ///
 /// フォルダーを開いた直後そのもの。チェック 0 件のときフォーカス行へフォールバックする規則が
 /// あるため、`..` にカーソルがあるだけでファイル操作の対象になり得る。
-fn attach_focused_item(setup: &mut TestSetup, items: Vec<FileItem>, focused: i32) {
+/// 戻り値はビューの呼び出しログ。`set_focus`（＝`restore_focus` が通ったか）の観測に使う。
+fn attach_focused_item(
+    setup: &mut TestSetup,
+    items: Vec<FileItem>,
+    focused: i32,
+) -> Arc<Mutex<Vec<String>>> {
     let view = crate::tests::mocks::MockListView::new();
+    let calls = view.calls.clone();
     view.set_model(Box::new(FileItemModel::new(items)));
     *view.selected_index.lock().unwrap() = Some(focused);
     setup.state.ui.pane_manager.panes[0]
         .active_tab_mut()
         .list_view = Some(Box::new(view));
+    calls
 }
 
 /// `..` の `FileItem`。実装（`local_filesystem/query.rs` の合成）と同じく **path は親フォルダー
@@ -1737,6 +1744,37 @@ fn compress_uses_the_focused_file_when_nothing_is_checked() {
     let calls = dialogs.compress_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "圧縮ダイアログが 1 回開くべき");
     assert_eq!(calls[0].0, "a.zip", "既定名は選択ファイルの stem から作る");
+}
+
+/// `..` にカーソルがあるだけなら、クリップボードとショートカット作成は**黙って no-op**（#1274 レビュー）。
+///
+/// 中央フィルタで対象が空になるのは `..` にカーソルがあるだけの**常態**なので、そのまま
+/// capability 判定へ落とすと「ローカル限定」「コピー非対応」という**誤った理由**の警告が
+/// ローカルフォルダーで出る。トースト自体はテストから観測できない（`ToastManager` は実 Win32 で
+/// テストでは `None`）ため、誤警告の枝ではなく no-op + フォーカス復元の枝を通ったことを
+/// 一覧の `set_focus` で見る（警告の枝はフォーカスを戻さずに `return` する）。
+#[test]
+fn clipboard_and_shortcut_are_silent_no_ops_on_the_parent_dir_entry() {
+    for id in [
+        menu::IDM_CLIPBOARD_COPY,
+        menu::IDM_CLIPBOARD_CUT,
+        menu::IDM_FILE_CREATE_SHORTCUT,
+    ] {
+        let mut setup = TestSetup::new();
+        let calls = attach_focused_item(
+            &mut setup,
+            vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+            0,
+        );
+        let window = HWND(std::ptr::null_mut());
+
+        FileOpsHandler::handle(window, &mut setup.state, id as u32);
+
+        assert!(
+            calls.lock().unwrap().contains(&"set_focus".to_string()),
+            "id={id}: `..` では no-op + フォーカス復元で戻るべき（誤った理由の警告へ落ちている）"
+        );
+    }
 }
 
 /// `..` にカーソルがあるだけなら改名ダイアログを開かない（#1274 の棚卸しで見つかった 2 件目）。
