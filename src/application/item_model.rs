@@ -677,6 +677,19 @@ impl FileItemModel {
         true
     }
 
+    /// 即時フィルタ（#642）だけを掛けた表示順。フィルタ無効なら `None`（＝`order` 直参照）。
+    /// `order` の並びをそのまま保って該当分だけを残すため、ソート順は維持される。
+    fn filtered_order(&self) -> Option<Vec<usize>> {
+        let keys = &self.keys;
+        self.filter.as_ref().map(|f| {
+            self.order
+                .iter()
+                .copied()
+                .filter(|&aid| keys[aid].is_parent || f.matches(&keys[aid].name_lower))
+                .collect()
+        })
+    }
+
     /// 現在の `filter` と `group` に基づき可視ビュー `view` を `order` から再計算する
     /// （#642 / #880）。
     ///
@@ -688,14 +701,7 @@ impl FileItemModel {
     /// ここで 1 回だけ捕まえて全件へ渡す（1 件ずつ現在時刻を取ると、真夜中をまたいだ瞬間に
     /// 同じ再構築の中で「今日」と「昨日」へ分かれる）。
     fn rebuild_view(&mut self) {
-        let keys = &self.keys;
-        let filtered: Option<Vec<usize>> = self.filter.as_ref().map(|f| {
-            self.order
-                .iter()
-                .copied()
-                .filter(|&aid| keys[aid].is_parent || f.matches(&keys[aid].name_lower))
-                .collect()
-        });
+        let filtered = self.filtered_order();
 
         let Some(role) = self.group else {
             self.groups.clear();
@@ -798,14 +804,26 @@ impl FileItemModel {
     /// このメソッドを使った後に差分 API（[`insert_item`](Self::insert_item) 等）を呼んではならない。
     /// 列挙完了時にモデルを丸ごと作り直す（最終ソート）前提で使う。
     pub fn append_items(&mut self, items: impl IntoIterator<Item = FileItem>) {
+        // 列挙中はグループの再分配を**行わない**（#880）。本メソッドはソートも維持しない高速経路
+        // （列挙完了時にモデルを丸ごと作り直す前提）で、そこへ毎バッチの再分配を足すと、
+        // バッチ（256 件）ごとに全件の O(n log n) 分配が走り、大規模フォルダーで UI スレッドが
+        // 止まる。到着分は他の項目と同じくソートもグループも無い到着順で並び、見出しは列挙完了時の
+        // `set_model`（`build_list_model` が改めてソートとグループを適用する）で付く。
+        //
+        // 落とした射影は、次に `rebuild_view` を通る操作（基準の変更・フィルタ）で戻る。列挙後の
+        // ウォッチャー差分は、完了時に作り直された別のモデル（このメソッドを通っていない＝
+        // ソート済み）に対して走るので、そちらではグループが維持される。
+        if !self.groups.is_empty() {
+            self.groups.clear();
+            self.leading_ungrouped = 0;
+            self.view = self.filtered_order();
+        }
         for item in items {
             let arena_id = self.items.len();
             let key = SortKey::from_item(&item);
             // フィルタ有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
-            // `order` と同じ到着順を保つため `view` へも末尾追記でよい。グループ化中
-            // （#880）は末尾追記では区間が崩れるため、下でバッチ末に作り直す。
-            if self.group.is_none()
-                && let Some(view) = &mut self.view
+            // `order` と同じ到着順を保つため `view` へも末尾追記でよい。
+            if let Some(view) = &mut self.view
                 && let Some(f) = &self.filter
                 && (key.is_parent || f.matches(&key.name_lower))
             {
@@ -814,11 +832,6 @@ impl FileItemModel {
             Arc::make_mut(&mut self.keys).push(key);
             self.items.push(item);
             self.order.push(arena_id);
-        }
-        // グループ化中はバケットごとの連続区間を保つ必要があるため、バッチ 1 回につき
-        // 1 度だけ作り直す（1 件ごとに作り直すと列挙が O(n²) になる）。
-        if self.group.is_some() {
-            self.rebuild_view();
         }
     }
 
@@ -2301,19 +2314,53 @@ mod tests {
     }
 
     #[test]
-    fn streaming_append_rebuilds_groups_once_per_batch() {
-        // ストリーミング列挙（#533）は末尾追記でソートしない。グループ化中は末尾追記だと
-        // バケットの連続区間が崩れるため、バッチ末に射影を作り直す。
-        let mut model = FileItemModel::new(vec![item("..", FileType::ParentDir, 0, 0)]);
+    fn streaming_append_drops_grouping_until_the_listing_is_rebuilt() {
+        // ストリーミング列挙（#533）はソートを維持しない高速経路なので、グループも維持しない。
+        // ここで毎バッチ再分配すると、256 件のバッチごとに全件 O(n log n) が走り、大規模
+        // フォルダーで UI スレッドが止まる。見出しは列挙完了時の `set_model` で付く。
+        let mut items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("apple.txt", FileType::File, 1, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_group_role(Some(SortRole::Name));
+        assert_eq!(model.group_spans().len(), 1, "初回バッチにはグループが付く");
+
+        model.append_items(vec![
+            item("banana.txt", FileType::File, 2, 0),
+            item("almond.txt", FileType::File, 3, 0),
+        ]);
+        assert!(
+            model.group_spans().is_empty(),
+            "列挙中はグループを畳んで到着順のまま並べる"
+        );
+        assert_eq!(model.leading_ungrouped(), 0);
+        assert_eq!(model.count(), 4, "到着分がすべて可視");
+        assert_eq!(model.data(3).unwrap().name, "almond.txt", "到着順のまま");
+    }
+
+    #[test]
+    fn changing_the_group_role_during_streaming_restores_the_headers() {
+        // 列挙中に落としたグループは、次に射影を作り直す操作（基準の変更・フィルタ）で戻る。
+        // 通常はそれ以前に列挙完了の `set_model` が新しいモデルへ差し替えるが、列挙中に
+        // ユーザーが基準を選んだときに見出しが出ないままにはしない。
+        let mut items = vec![item("..", FileType::ParentDir, 0, 0)];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
         model.set_group_role(Some(SortRole::Name));
         model.append_items(vec![
             item("banana.txt", FileType::File, 1, 0),
             item("apple.txt", FileType::File, 2, 0),
-            item("blueberry.txt", FileType::File, 3, 0),
         ]);
-        assert_eq!(model.group_spans().len(), 2);
-        assert_eq!(model.data(1).unwrap().name, "apple.txt");
-        let b_names: Vec<String> = (2..4).map(|i| model.data(i).unwrap().name).collect();
-        assert_eq!(b_names, vec!["banana.txt", "blueberry.txt"]);
+        assert!(model.group_spans().is_empty());
+
+        model.set_group_role(Some(SortRole::Type));
+        assert_eq!(
+            model.group_spans().len(),
+            1,
+            "拡張子は同じなので 1 グループ"
+        );
+        assert_eq!(model.leading_ungrouped(), 1, "`..` は先頭のまま");
     }
 }
