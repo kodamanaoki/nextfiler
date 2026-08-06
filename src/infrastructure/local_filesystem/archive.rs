@@ -5,7 +5,7 @@ use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
 };
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
@@ -159,10 +159,11 @@ fn write_zip(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<()
         with_file_progress(&entry, ctx, &mut processed, || {
             zip.start_file(entry.name.as_str(), options)
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            // 7z / tar 系と同じくストリーミングで流し込む（#1276）。`read_to_end` だと
+            // 入力サイズぶんの `Vec` を一度に確保するので、巨大なファイルでそのまま破綻する。
+            // `ZipWriter` は `start_file` の後 `Write` なので `io::copy` がそのまま使える。
             let mut f = File::open(&entry.path).map_err(AppError::Io)?;
-            let mut buffer = Vec::new();
-            f.read_to_end(&mut buffer).map_err(AppError::Io)?;
-            zip.write_all(&buffer).map_err(AppError::Io)?;
+            std::io::copy(&mut f, &mut zip).map_err(AppError::Io)?;
             Ok(())
         })
     })?;
@@ -348,6 +349,7 @@ mod tests {
     use crate::domain::archive_provider::ArchiveProvider;
     use crate::domain::file_system::ProgressInfo;
     use std::fs;
+    use std::io::Read;
 
     /// 形式に対応する読み取りプロバイダー。
     ///
