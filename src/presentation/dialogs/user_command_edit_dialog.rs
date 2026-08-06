@@ -71,7 +71,11 @@ const WORKDIR_EDIT_Y: i32 = WORKDIR_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const LEGEND_Y: i32 = WORKDIR_EDIT_Y + EDIT_H + FIELD_GAP;
 /// 凡例は「見出し 1 行 + マクロ 1 行ずつ」。行数から高さを出すので、マクロを足しても
 /// 切れない（定数で持つと足した分だけ静かに隠れる）。
-const LEGEND_LINE_H: i32 = 16;
+///
+/// 行の高さは**実測**（ダイアログフォントで 144dpi 実測 30px ＝ 96dpi 換算 20px）。
+/// ラベル 1 行分の [`LABEL_H`] を流用して 16〜18 に置くと、最後の 1 行が枠の下へ落ちて
+/// 静かに切れる——実際 16 では `$O` の行が出なかった（#867 の実機検証で発見）。
+const LEGEND_LINE_H: i32 = 20;
 const LEGEND_H: i32 = LEGEND_LINE_H * (CommandMacro::ALL.len() as i32 + 1);
 const BUTTON_Y: i32 = LEGEND_Y + LEGEND_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
@@ -558,6 +562,10 @@ mod tests {
     /// 凡例の高さは行数から出す（マクロを足すと自動で伸びる）。
     ///
     /// 定数で持つと、足したマクロの行が枠の外に落ちて**静かに見えなくなる**。
+    ///
+    /// **1 行あたりの高さが足りているかはここでは分からない**（実フォントの行送りに依存する）。
+    /// [`LEGEND_LINE_H`] が 16 だったときこのテストは緑のまま `$O` の行が切れていた——
+    /// そちらは実機の描画でしか確かめられない（#867 の検証で実測して 20 にした）。
     #[test]
     fn the_legend_area_grows_with_the_macro_count() {
         assert_eq!(
