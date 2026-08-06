@@ -316,8 +316,7 @@ impl Layouter {
 
     /// 表示順 `index` の行番号（見出し行を含む通し番号）。グループ化していなければ `index` 自身。
     fn row_of_index(&self, index: usize) -> usize {
-        self.group_layout()
-            .map_or(index, |g| g.row_of_index(index))
+        self.group_layout().map_or(index, |g| g.row_of_index(index))
     }
 
     /// 行 `row` より前にあるアイテム行の数＝その位置に来る表示順 index。

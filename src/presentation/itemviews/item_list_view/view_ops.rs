@@ -559,8 +559,8 @@ where
 /// 折りたたみは可視 index 空間そのものを変えるため、選択の追従は
 /// [`reorder_with_selection`] と共用する。
 pub(super) fn toggle_group_header_at(handle: HWND, x: i32, y: i32) -> bool {
-    let Some(g) = (unsafe { state_mut(handle) })
-        .and_then(|state| state.layouter.hit_test_group_header(x, y))
+    let Some(g) =
+        (unsafe { state_mut(handle) }).and_then(|state| state.layouter.hit_test_group_header(x, y))
     else {
         return false;
     };

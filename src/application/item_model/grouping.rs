@@ -472,7 +472,10 @@ mod tests {
         // ディレクトリ → 拡張子無し → 拡張子あり（昇順）。
         assert_eq!(g.groups[0].total, 1, "フォルダーは独立グループ");
         assert_eq!(g.groups[1].total, 1, "拡張子なしは拡張子ありより前");
-        assert_eq!(g.groups[2].total, 2, "大文字小文字違いの拡張子は同じグループ");
+        assert_eq!(
+            g.groups[2].total, 2,
+            "大文字小文字違いの拡張子は同じグループ"
+        );
     }
 
     #[test]
@@ -504,7 +507,7 @@ mod tests {
     fn date_buckets_use_the_injected_now() {
         // 2026-08-05（水）を基準に、各バケットへ 1 件ずつ。実時刻を使うと曜日によって
         // 今週/先週の判定が動き、CI が日替わりで落ちる。
-        let items = vec![
+        let items = [
             file("today", 1, at(2026, 8, 5)),
             file("yesterday", 1, at(2026, 8, 4)),
             file("this-week", 1, at(2026, 8, 3)), // 同じ ISO 週の月曜
@@ -553,15 +556,12 @@ mod tests {
         let base: Vec<usize> = (0..items.len()).collect();
         let mut collapsed = HashSet::new();
         collapsed.insert(name_key("banana.txt"));
-        let g = group_items(
-            &items,
-            &base,
-            SortRole::Name,
-            false,
-            &collapsed,
-            now(),
+        let g = group_items(&items, &base, SortRole::Name, false, &collapsed, now());
+        assert_eq!(
+            g.view,
+            vec![0, 2],
+            "畳んだグループの項目は可視 index から消える"
         );
-        assert_eq!(g.view, vec![0, 2], "畳んだグループの項目は可視 index から消える");
         assert_eq!(g.groups.len(), 3, "ヘッダーは残る");
         assert!(g.groups[1].collapsed);
         assert_eq!(g.groups[1].total, 1, "件数は畳んでも実件数");

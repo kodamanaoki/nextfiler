@@ -228,7 +228,10 @@ fn is_icon_size_extra_large(ctx: &CommandContext) -> bool {
 }
 
 /// グループ表示の基準が `role`（`None` はグループ化しない）か（#880）。5 項目は排他。
-fn is_group_role(ctx: &CommandContext, role: Option<crate::application::item_model::SortRole>) -> bool {
+fn is_group_role(
+    ctx: &CommandContext,
+    role: Option<crate::application::item_model::SortRole>,
+) -> bool {
     ctx.group_role == role
 }
 fn is_group_none(ctx: &CommandContext) -> bool {
