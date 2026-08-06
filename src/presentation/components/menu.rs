@@ -336,6 +336,13 @@ define_menu_ids! {
     /// 結果はステータスバーの合計と、行ごとのサイズ列に出る。`list_directory` を持つ FS すべてが
     /// 対象。既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FOLDER_SIZE;
+    /// ユーザー定義外部コマンドのランチャーを開く（#867、`Shift+X`）。設定
+    /// `[[user_commands]]` に登録した外部ツールをカーソル位置のポップアップに並べ、選んだ
+    /// ものを選択ファイル（マクロ展開）を引数にして起動する。個々の登録は固定 id を持てない
+    /// ため、ポップアップの項目は動的帯（[`USER_CMD_FIRST`]）で振る。登録 0 件のときは
+    /// ポップアップを出さずトーストで知らせる。
+    IDM_TOOLS_USER_COMMANDS;
+
     /// 重複ファイルの検索（#879）。選択フォルダー（無ければ現在フォルダー）配下を再帰走査し、
     /// **内容が一致する**ファイルを組にして出す。判定はサイズ → 先頭ブロックのハッシュ →
     /// 全体のハッシュの段階比較で、名前や更新日時は見ない。結果ダイアログから既存の削除へ
@@ -367,6 +374,29 @@ pub fn shellnew_cmd_index(id: usize) -> Option<usize> {
 
 /// 帯に載せられるテンプレートの最大件数（#884）。
 pub const SHELLNEW_CMD_CAPACITY: usize = SHELLNEW_CMD_LAST - SHELLNEW_CMD_FIRST + 1;
+
+/// ユーザー定義外部コマンド（#867）に貸し出すコマンド id 帯の先頭。
+///
+/// 登録は設定ファイルの内容で件数も並びも変わるため、「新規作成」テンプレート（#884）と
+/// 同じく固定 id を振れない。ランチャー構築時の並び順 index を `USER_CMD_FIRST + index`
+/// として振り、選択された id を index へ戻して**同じ設定の同じ並び**を引く。
+///
+/// 帯は `IDM_*`（3 桁台）・テンプレート帯（`0x1000`）・シェルメニュー帯（`0x8000` 以降,
+/// #797）のいずれとも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
+pub const USER_CMD_FIRST: usize = 0x2000;
+/// ユーザー定義外部コマンド帯の末尾（64 枠）。ランチャーは 1 画面に収まる件数で使うものなので、
+/// テンプレート帯より狭くてよい。溢れた分はポップアップに載せない。
+pub const USER_CMD_LAST: usize = USER_CMD_FIRST + 0x3F;
+
+/// コマンド id がユーザー定義外部コマンド帯に属するなら、その index を返す（#867）。
+pub fn user_cmd_index(id: usize) -> Option<usize> {
+    (USER_CMD_FIRST..=USER_CMD_LAST)
+        .contains(&id)
+        .then(|| id - USER_CMD_FIRST)
+}
+
+/// 帯に載せられるユーザー定義外部コマンドの最大件数（#867）。
+pub const USER_CMD_CAPACITY: usize = USER_CMD_LAST - USER_CMD_FIRST + 1;
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
@@ -481,6 +511,11 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
             MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
+            MenuNode::Separator,
+            // 登録した外部ツールのランチャー（#867）。個々の登録はここに並べず、選ぶと開く
+            // ポップアップへ載せる——メニューバーは起動時に 1 度だけ組み立てるので、設定を
+            // 変えたのに次の起動まで反映されない状態になる。
+            MenuNode::Item(IDM_TOOLS_USER_COMMANDS),
         ],
     },
     MenuSection {
@@ -625,22 +660,41 @@ mod tests {
         );
     }
 
-    /// 「新規作成」テンプレート帯（#884）が `IDM_*` ともシェル帯（#797）とも重ならないこと。
+    /// 動的帯（#884 の新規作成テンプレート / #867 のユーザー定義外部コマンド）が、`IDM_*` とも
+    /// シェル帯（#797）とも、互いとも重ならないこと。
     ///
-    /// 重なると、右クリックで選んだテンプレートが無関係なコマンドとして実行される（#862 と
-    /// 同じ壊れ方）。帯は動的に配るため、個々の id を重複検査に載せられない。境界で見張る。
+    /// 重なると、選んだ項目が無関係なコマンドとして実行される（#862 と同じ壊れ方）。帯は
+    /// 動的に配るため個々の id を重複検査に載せられないので、境界で見張る。
     #[test]
-    fn shellnew_band_is_disjoint_from_other_ids() {
-        for &(name, id) in ALL_MENU_IDS {
+    fn command_bands_are_mutually_disjoint() {
+        // (帯の名前, 先頭, 末尾)。`IDM_*` より上、シェル帯より下で、互いに重ならないこと。
+        let bands = [
+            ("新規作成テンプレート帯", SHELLNEW_CMD_FIRST, SHELLNEW_CMD_LAST),
+            ("ユーザー定義外部コマンド帯", USER_CMD_FIRST, USER_CMD_LAST),
+        ];
+
+        for &(band, first, last) in &bands {
+            assert!(first <= last, "{band} の範囲が逆転している");
+            for &(name, id) in ALL_MENU_IDS {
+                assert!(
+                    id < first,
+                    "{name} = {id} が{band}（{first:#x} 以降）に入っている"
+                );
+            }
             assert!(
-                id < SHELLNEW_CMD_FIRST,
-                "{name} = {id} が新規作成テンプレート帯（{SHELLNEW_CMD_FIRST:#x} 以降）に入っている"
+                last < SHELL_CMD_FIRST as usize,
+                "{band}がシェル帯へ踏み込んでいる"
             );
         }
-        assert!(
-            SHELLNEW_CMD_LAST < SHELL_CMD_FIRST as usize,
-            "新規作成テンプレート帯がシェル帯へ踏み込んでいる"
-        );
+
+        for (left, right) in [(bands[0], bands[1]), (bands[1], bands[0])] {
+            assert!(
+                left.2 < right.1 || right.2 < left.1,
+                "{} と {} が重なっている",
+                left.0,
+                right.0
+            );
+        }
     }
 
     /// 帯の id ↔ index が往復すること。境界の外は `None`（他コマンドを取り違えない）。
@@ -654,6 +708,22 @@ mod tests {
         assert_eq!(shellnew_cmd_index(SHELLNEW_CMD_FIRST - 1), None);
         assert_eq!(shellnew_cmd_index(SHELLNEW_CMD_LAST + 1), None);
         assert_eq!(shellnew_cmd_index(IDM_DIR_NEW), None);
+        // 別の動的帯（#867）の id をテンプレートとして受け取らない。
+        assert_eq!(shellnew_cmd_index(USER_CMD_FIRST), None);
+    }
+
+    /// ユーザー定義外部コマンド帯（#867）も id ↔ index が往復すること。
+    ///
+    /// ずれると「ランチャーで選んだのと違うコマンドが起動する」形で現れる。境界の外を
+    /// `None` にするのは、`IDM_*` や別の帯の id を index として読まないため。
+    #[test]
+    fn user_cmd_index_round_trips() {
+        assert_eq!(user_cmd_index(USER_CMD_FIRST), Some(0));
+        assert_eq!(user_cmd_index(USER_CMD_LAST), Some(USER_CMD_CAPACITY - 1));
+        assert_eq!(user_cmd_index(USER_CMD_FIRST - 1), None);
+        assert_eq!(user_cmd_index(USER_CMD_LAST + 1), None);
+        assert_eq!(user_cmd_index(IDM_TOOLS_USER_COMMANDS), None);
+        assert_eq!(user_cmd_index(SHELLNEW_CMD_FIRST), None);
     }
 
     /// 一覧が空でない（マクロの展開が壊れていない）ことの番人。上の 2 テストは

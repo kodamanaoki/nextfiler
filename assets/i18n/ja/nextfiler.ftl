@@ -33,6 +33,11 @@ toast-terminal-local-only = ターミナルはローカルフォルダーでの�
 toast-viewer-not-configured = ビューアアプリが登録されていません
 toast-viewer-file-only = ビューアで開けるのはファイルだけです
 toast-viewer-local-only = ビューアで開けるのはローカルファイルだけです
+toast-user-command-not-configured = 外部コマンドが登録されていません
+toast-user-command-local-only = 外部コマンドに渡せるのはローカル項目だけです
+toast-user-command-missing-value = { $macro_name } に渡せる対象がありません
+toast-user-command-failed = 外部コマンドを起動できませんでした
+user-commands-truncated = ほか { $count } 件は表示していません
 toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要です
 toast-compare-needs-dual = フォルダ比較には 2 ペイン表示が必要です
 toast-compare-marked = 差分 {$count} 件をマークしました
@@ -86,6 +91,7 @@ menu-folder-size = フォルダーサイズを計算(&Z)
 menu-file-verify = ファイルの検証(&V)...
 menu-find-duplicates = 重複ファイルを検索(&D)...
 menu-open-terminal = ターミナルをここで開く(&T)
+menu-user-commands = ユーザーコマンド(&U)...
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
 menu-help = ヘルプ(&H)
@@ -222,6 +228,7 @@ cmd-folder-size = フォルダーサイズを計算（配下を合計）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）
 cmd-find-duplicates = 重複ファイルを検索（内容の一致で判定）
 cmd-open-terminal = ターミナルをここで開く
+cmd-user-commands = ユーザーコマンド
 cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
 cmd-pane-sync-from-other = このペインを逆ペインに合わせる
 cmd-shortcuts-help = キーボードショートカット一覧
@@ -269,6 +276,7 @@ accel-copy-name = Shift+V
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
 accel-help-shortcuts = F1
+accel-user-commands = Shift+X
 
 # ショートカット一覧ダイアログ（#906）。
 # 一覧の中身は束縛テーブルとコマンドレジストリから組み立てるので、ここにあるのは

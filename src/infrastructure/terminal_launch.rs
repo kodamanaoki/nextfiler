@@ -25,12 +25,9 @@
 //! 開くため。`pwsh` / `powershell` は `lpCurrentDirectory` をそのまま作業ディレクトリにする。
 
 use crate::domain::error::AppError;
+use crate::infrastructure::process_launch::{push_quoted, spawn_detached, to_wide};
 use std::path::Path;
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
-};
-use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
 
 /// 起動を試みるターミナルの 1 候補。
 pub struct TerminalCandidate {
@@ -56,39 +53,18 @@ pub const CANDIDATES: &[TerminalCandidate] = &[
     },
 ];
 
-const QUOTE: u16 = b'"' as u16;
-const BACKSLASH: u16 = b'\\' as u16;
-
 /// `candidate` を `dir` で起動するためのコマンドライン（NUL 終端）。
 ///
-/// パスは `String` を経由せず **UTF-16 のまま**組み立てる。Windows のファイル名は
-/// 妥当な UTF-16 とは限らず（未対のサロゲートを含みうる）、`to_string_lossy()` を挟むと
-/// U+FFFD へ置換されて別のパスになってしまう。
+/// パスは `String` を経由せず **UTF-16 のまま**組み立てる（理由は
+/// [`process_launch`](crate::infrastructure::process_launch)）。
 fn command_line_for(candidate: &TerminalCandidate, dir: &Path) -> Vec<u16> {
     let mut command_line: Vec<u16> = candidate.program.encode_utf16().collect();
     if candidate.dir_as_arg {
         command_line.extend(" -d ".encode_utf16());
-        push_quoted(&mut command_line, dir);
+        push_quoted(&mut command_line, dir.as_os_str());
     }
     command_line.push(0);
     command_line
-}
-
-/// Win32 の引用規則で引数 1 個を囲んで `out` へ足す。
-///
-/// 閉じ引用符の直前の `\` は引用符をエスケープしてしまうため、そこだけ倍にする
-/// （`C:\` → `"C:\\"`）。これを怠るとドライブ直下や末尾が `\` のパスで
-/// `CommandLineToArgvW` が引用符を食べ、`wt.exe` に壊れたパスが渡る。
-fn push_quoted(out: &mut Vec<u16>, value: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-
-    let wide: Vec<u16> = value.as_os_str().encode_wide().collect();
-    let trailing = wide.iter().rev().take_while(|&&c| c == BACKSLASH).count();
-
-    out.push(QUOTE);
-    out.extend_from_slice(&wide);
-    out.extend(std::iter::repeat_n(BACKSLASH, trailing));
-    out.push(QUOTE);
 }
 
 /// `dir` を作業ディレクトリとしてターミナルを開く。
@@ -125,54 +101,13 @@ pub fn open_terminal_at(dir: &Path) -> Result<(), AppError> {
 }
 
 /// 1 候補を起動する。未インストールなら `CreateProcessW` が失敗する。
+///
+/// `CREATE_NEW_CONSOLE` を付けるのはこの経路だけ。開くのがコンソールアプリなので、
+/// 付けないと NextFiler 自身のコンソール（あれば）を掴んでしまう。
 fn launch(candidate: &TerminalCandidate, dir: &Path) -> windows::core::Result<()> {
-    // `CreateProcessW` はコマンドラインバッファを書き換えることがあるため可変で渡す。
     let mut command_line = command_line_for(candidate, dir);
     let directory = to_wide(dir.as_os_str());
-
-    let startup_info = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut process_info = PROCESS_INFORMATION::default();
-
-    // SAFETY: 2 つのワイド文字列は null 終端で、呼び出し中は生存している。
-    //         `lpApplicationName` を `None` にして PATH 解決（＝アプリ実行エイリアスの解決）を
-    //         OS に任せる。ハンドルは継承させない（`false`）ので、開いたシェルの入出力が
-    //         NextFiler の標準ハンドルへ流れ込まず、コンソールアプリは自前のコンソールを持つ。
-    let result = unsafe {
-        CreateProcessW(
-            None,
-            Some(PWSTR(command_line.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_NEW_CONSOLE,
-            None,
-            PCWSTR(directory.as_ptr()),
-            &startup_info,
-            &mut process_info,
-        )
-    };
-
-    if result.is_ok() {
-        // 端末はユーザーが閉じるまで生きるので待たない。こちらが持つハンドルだけ閉じる
-        // （閉じないとプロセスオブジェクトが終了後も解放されない）。
-        // SAFETY: 成功時にだけ返る、まだ閉じていない有効なハンドル。
-        unsafe {
-            let _ = CloseHandle(process_info.hProcess);
-            let _ = CloseHandle(process_info.hThread);
-        }
-    }
-    result
-}
-
-/// ワイド文字列（NUL 終端）へ変換する。`String` を経由しないので、妥当な UTF-16 でない
-/// ファイル名も欠落しない。
-fn to_wide(value: &std::ffi::OsStr) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-
-    value.encode_wide().chain(std::iter::once(0)).collect()
+    spawn_detached(&mut command_line, Some(&directory), CREATE_NEW_CONSOLE)
 }
 
 #[cfg(test)]
@@ -218,20 +153,13 @@ mod tests {
 
     /// 末尾の `\` は倍にして閉じ引用符を守る。`"C:\"` のままでは `CommandLineToArgvW` が
     /// 引用符をエスケープ済みとみなし、`wt.exe` へ `C:"` が渡る（ドライブ直下で必ず起きる）。
+    ///
+    /// 引用規則そのものの検証は [`process_launch`](crate::infrastructure::process_launch) に
+    /// あるので、ここでは**この経路が実際にその規則を通っている**ことだけを見る。
     #[test]
     fn trailing_backslashes_are_doubled_before_the_closing_quote() {
-        let quoted = |path: &str| {
-            let mut out = Vec::new();
-            push_quoted(&mut out, Path::new(path));
-            String::from_utf16(&out).expect("妥当な UTF-16")
-        };
-
-        assert_eq!(quoted(r"C:\"), r#""C:\\""#);
-        assert_eq!(quoted(r"C:\dir\"), r#""C:\dir\\""#);
-        // 途中の `\` はそのまま。
-        assert_eq!(quoted(r"C:\dir\sub"), r#""C:\dir\sub""#);
-        // 空白を含むパスは引用符で守られる。
-        assert_eq!(quoted(r"C:\Program Files\x"), r#""C:\Program Files\x""#);
+        let command_line = command_line_for(&CANDIDATES[0], Path::new(r"C:\"));
+        assert_eq!(text(&command_line), r#"wt.exe -d "C:\\""#);
     }
 
     /// UNC 共有（`\\server\share`）もそのまま渡す（#877）。Windows Terminal は UNC を
@@ -261,7 +189,7 @@ mod tests {
         let mut expected: Vec<u16> = "wt.exe -d \"".encode_utf16().collect();
         expected.extend_from_slice(&raw);
         // 末尾の `\` を倍にしてから閉じる。
-        expected.extend_from_slice(&[BACKSLASH, QUOTE, 0]);
+        expected.extend("\\\"".encode_utf16().chain(std::iter::once(0)));
         assert_eq!(command_line, expected);
         // 置換文字が混ざっていないこと（U+FFFD）。
         assert!(!command_line.contains(&0xFFFD));

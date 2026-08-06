@@ -1,6 +1,7 @@
 use crate::presentation::components::menu;
 use crate::presentation::windows::window_state::{
     NavigationController, RolesController, StatusUiController, TreeController,
+    UserCommandController,
 };
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController,
@@ -25,6 +26,13 @@ dispatch_commands! {
         // 個々の id が `IDM_*` として存在しないため、下の表（`HANDLED_IDS`）ではなくここで捌く。
         if let Some(index) = menu::shellnew_cmd_index(id_val) {
             FileOperationController::handle_create_from_template(state, index);
+            return Some(LRESULT(0));
+        }
+        // ユーザー定義外部コマンド（#867）。こちらも固定 id ではなく設定の並び順に振った
+        // 動的帯なので、index へ戻して同じ設定を引く。ランチャーのポップアップは
+        // `TPM_RETURNCMD` で同期に id を受け取るが、実行はこの経路と同じ関数へ合流する。
+        if let Some(index) = menu::user_cmd_index(id_val) {
+            UserCommandController::run_by_index(state, window, index);
             return Some(LRESULT(0));
         }
         let active_idx = state.ui.pane_manager.active_pane_index;
@@ -63,6 +71,12 @@ dispatch_commands! {
     // ターミナルをここで開く（#877）。対象はカレントフォルダーで、選択項目は見ない。
     menu::IDM_TOOLS_OPEN_TERMINAL => {
         FileExecuteController::open_terminal_here(state, window);
+    }
+
+    // ユーザー定義外部コマンドのランチャー（#867）。押した時点の設定でポップアップを組み、
+    // 選ばれた登録を上の動的帯と同じ経路で起動する。
+    menu::IDM_TOOLS_USER_COMMANDS => {
+        UserCommandController::open_launcher(state, window);
     }
 
     // ファイル検証（#643）。計算ジョブを投げ、完了通知で結果ダイアログへ繋ぐ（#940 と同型）。

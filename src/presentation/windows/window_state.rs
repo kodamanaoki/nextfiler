@@ -35,6 +35,7 @@ pub mod status_ui_controller;
 pub mod tab;
 pub mod tree_controller;
 pub mod undo_controller;
+pub mod user_command_controller;
 pub mod view_settings_controller;
 
 pub mod layout_state;
@@ -72,4 +73,5 @@ pub use status_ui_controller::StatusUiController;
 pub use tab::{PendingSelection, SelectionRestore};
 pub use tree_controller::TreeController;
 pub use undo_controller::{OperationRecord, UndoController};
+pub use user_command_controller::UserCommandController;
 pub use view_settings_controller::ViewSettingsController;
