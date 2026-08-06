@@ -1649,3 +1649,128 @@ fn duplicate_scan_deletes_nothing_when_the_dialog_is_closed() {
         "閉じただけで削除の確認へ進んではならない"
     );
 }
+
+// ---- `..`（ParentDir）を操作対象にしない（#1274） ----
+//
+// 除外そのものは `Pane::get_selected_file_items` の単体テストが押さえる。ここでは「コマンド id
+// → ハンドラー → ダイアログ」の実経路で `..` が落ちていることを見る。#1274 は**入口ごとに
+// ガードを置いていたために圧縮と改名ダイアログで漏れた**不具合なので、漏れていた 2 つを
+// コマンド id から確かめる。
+
+/// アクティブペインへ一覧を据え、`focused` をフォーカス行にする（チェックはしない）。
+///
+/// フォルダーを開いた直後そのもの。チェック 0 件のときフォーカス行へフォールバックする規則が
+/// あるため、`..` にカーソルがあるだけでファイル操作の対象になり得る。
+fn attach_focused_item(setup: &mut TestSetup, items: Vec<FileItem>, focused: i32) {
+    let view = crate::tests::mocks::MockListView::new();
+    view.set_model(Box::new(FileItemModel::new(items)));
+    *view.selected_index.lock().unwrap() = Some(focused);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(view));
+}
+
+/// `..` の `FileItem`。実装（`local_filesystem/query.rs` の合成）と同じく **path は親フォルダー
+/// 自身**にする——ここを `..` という相対パスにすると、落とし損ねても無害に見えてしまう。
+fn parent_dir_of_test_dir() -> FileItem {
+    FileItem::new(
+        "..".to_string(),
+        std::path::PathBuf::from("C:\\"),
+        FileType::ParentDir,
+        0,
+        None,
+        0,
+    )
+}
+
+fn test_dir_file(name: &str) -> FileItem {
+    FileItem::new(
+        name.to_string(),
+        std::path::PathBuf::from(format!(r"C:\test_dir\{name}")),
+        FileType::File,
+        0,
+        None,
+        0,
+    )
+}
+
+/// `..` にカーソルがあるだけなら圧縮ダイアログを開かない（#1274 の本体）。
+///
+/// 通っていた頃は既定名が `...zip` になり、そのまま実行すると**親フォルダー配下がまるごと**
+/// 書庫に入った。観測点をダイアログにするのは、ここが「対象を確定した」最初の地点だから。
+#[test]
+fn compress_ignores_the_parent_dir_entry() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_focused_item(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        0,
+    );
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FILE_COMPRESS as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    assert!(
+        dialogs.compress_calls.lock().unwrap().is_empty(),
+        "`..` に対して圧縮ダイアログを開いてはならない: {:?}",
+        dialogs.compress_calls.lock().unwrap()
+    );
+}
+
+/// 対照: 通常ファイルにカーソルがあれば（チェック 0 件でも）これまでどおり圧縮できる。
+///
+/// 除外が広すぎて「フォーカス行へのフォールバックごと殺した」場合にここが赤くなる。
+#[test]
+fn compress_uses_the_focused_file_when_nothing_is_checked() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_focused_item(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        1,
+    );
+    let window = HWND(std::ptr::null_mut());
+
+    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FILE_COMPRESS as u32);
+
+    let calls = dialogs.compress_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "圧縮ダイアログが 1 回開くべき");
+    assert_eq!(calls[0].0, "a.zip", "既定名は選択ファイルの stem から作る");
+}
+
+/// `..` にカーソルがあるだけなら改名ダイアログを開かない（#1274 の棚卸しで見つかった 2 件目）。
+///
+/// `F2` のインライン経路（`start_inline_rename_at`）だけがガードされていて、メニュー「名前の
+/// 変更」（`IDM_EDIT_RENAME` → `handle_rename_path`）は素通しだった。通すと**親フォルダーの
+/// 名前**を変える改名ダイアログが開く。
+#[test]
+fn rename_dialog_ignores_the_parent_dir_entry() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    attach_focused_item(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        0,
+    );
+    let window = HWND(std::ptr::null_mut());
+
+    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_EDIT_RENAME as u32);
+    assert!(
+        dialogs.rename_calls.lock().unwrap().is_empty(),
+        "`..` に対して改名ダイアログを開いてはならない: {:?}",
+        dialogs.rename_calls.lock().unwrap()
+    );
+
+    // 対照: 通常行にカーソルがあれば開く（`..` の除外が改名経路ごと殺していない）。
+    attach_focused_item(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        1,
+    );
+    FileOpsHandler::handle(window, &mut setup.state, menu::IDM_EDIT_RENAME as u32);
+    assert_eq!(
+        dialogs.rename_calls.lock().unwrap().clone(),
+        vec!["a.txt".to_string()]
+    );
+}

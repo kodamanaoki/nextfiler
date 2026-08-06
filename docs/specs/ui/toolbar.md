@@ -125,6 +125,8 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 `CommandContext`（`command_registry`）は `has_target` / `has_items` / `writable` / `has_parent` / `clipboard_has_files` / `has_real_dest` / `local_dest` / `can_go_back` / `can_go_forward` で、`StatusUiController::command_context` がアクティブペインの状態から組み立てます。履歴の 2 つはペインではなく**アクティブタブ**の `Navigator` から取ります（タブを切り替えれば履歴も切り替わる）。「操作対象があるか」は `Pane::get_selected_items` と同じ規則で数えます（チェック集合が空ならフォーカス行が対象。フォーカスがツリーにあればツリーのノード）。ここがずれると「押せるのに何も起きない／押せないのにメニューからは実行できる」不一致になります。
 
+例外は `..`（`ParentDir`）にフォーカスがあるときです（#1274）。`Pane::get_selected_file_items` は `..` を対象から落とす（＝ファイル操作は空振りする）一方、`has_target` は真のままにします。「開く」（`X`）は `..` でも上へ移動として正当に働き、その対象は選択ではなく `NavigationController::get_focused_item` から来るためです。「実行できるのに押せない」ほうが害が大きい、という実行可否の述語のポリシーに従っています。
+
 同じ `CommandContext` は、トグルコマンドの**現在状態**も併せて運びます（#1266）: `tree_visible` / `grid_view` / `show_hidden` / `preview_visible`。これは実行可否ではなくメニューのチェックマーク（`Command::checked`）用で、コマンドバーのボタン外観には現在使っていません。埋めるのは `WM_INITMENUPOPUP` 用の `StatusUiController::menu_command_context` だけで、**`command_context` は `false` のまま残します**——こちらは選択行が動くたびに走るため、config 読み取りを伴う隠しファイルの解決を入れると矢印キー 1 打ごとに UI スレッドでファイル I/O が走ります。詳細は [レイアウト仕様の「メニューバー」](layout.md#22-メニューバー) を参照してください。
 
 更新の入口は `StatusUiController::update_command_states` です。呼び出し経路は 3 本あります。

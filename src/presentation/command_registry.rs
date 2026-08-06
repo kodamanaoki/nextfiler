@@ -59,6 +59,12 @@ pub struct Command {
 /// 「操作対象があるか」は `Pane::get_selected_items` と同じ意味に揃える（チェック集合が空なら
 /// フォーカス行が対象になる）。ここがずれるとボタンは押せるのに何も起きない／押せないのに
 /// メニューからは実行できる、という不一致になる。
+///
+/// **例外は `..`（`ParentDir`）にフォーカスがあるとき**（#1274）。`get_selected_items` は `..` を
+/// 落とす（対象が無い）が、`has_target` は真のままにする——「開く」（`X`）は `..` でも上へ移動
+/// として正当に働き、その対象はここではなく `NavigationController::get_focused_item` から来る。
+/// ここを偽にすると開くまでグレーになり、[`needs_target`] のポリシー（「実行できるのに押せない」
+/// のほうが害が大きい）に反する。代わりに `..` 上でのファイル操作は空振りする。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CommandContext {
     /// 操作対象がある（チェック済みが 1 件以上、またはフォーカス行がある）。

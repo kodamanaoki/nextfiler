@@ -568,10 +568,11 @@ impl FileOperationController {
         permanent: bool,
     ) {
         // `..`（`ParentDir`）を落とす。`..` の `FileItem` は **path が親フォルダー自身**なので、
-        // 通すとカレントの親フォルダーを削除してしまう。チェックでは `..` を選べないが、
-        // `get_selected_items` はチェック 0 件のときフォーカス行へフォールバックするため、
-        // `..` にフォーカスがあるとここへ到達する（#935 の一括リネームと同じ穴）。恒久削除
-        // （#862）ではごみ箱にも残らず取り返しがつかないため、入口で落とす。
+        // 通すとカレントの親フォルダーを削除してしまう。選択経由の対象は
+        // [`Pane::get_selected_file_items`] が中央で落とす（#1274）が、この関数は重複ファイル
+        // 検索（#879）の結果ダイアログからも呼ばれる——**選択とは別のソース**なので中央の
+        // フィルタが効かない。恒久削除（#862）はごみ箱にも残らず取り返しがつかないため、
+        // 別ソースの経路にもガードを残す。`(パス, 表示名)` しか無い層なので判定は名前で行う。
         let items: Vec<(PathBuf, String)> =
             items.into_iter().filter(|(_, name)| name != "..").collect();
         if items.is_empty() {
@@ -895,10 +896,9 @@ impl FileOperationController {
     fn open_batch_rename(state: &mut WindowState, items: Vec<(PathBuf, String)>, window: HWND) {
         // 親ディレクトリ（`..`）を対象から外す。`..` の `FileItem` は **path が親ディレクトリ
         // 自身**（`local_filesystem/query.rs` の合成）なので、これを通すとカレントの親フォルダー
-        // を改名できてしまう。チェックでは `..` を選べない（`select_all` / `toggle_selection` が
-        // 除外する）が、`get_selected_items` はチェック 0 件のときフォーカス行へフォールバック
-        // するため、`..` にフォーカスがあるとここへ到達する。この UI の対象は「カレント
-        // フォルダー内の選択ファイル」なので、入口で落とす。
+        // を改名できてしまう。選択経由の対象は [`Pane::get_selected_file_items`] が中央で落とす
+        // （#1274）。この UI の対象は「カレントフォルダー内の選択ファイル」で、`items` を組み立てて
+        // 直接呼ぶ経路が増えても不変なので、入口側のガードも残す。
         let items: Vec<(PathBuf, String)> =
             items.into_iter().filter(|(_, name)| name != "..").collect();
         if items.is_empty() {

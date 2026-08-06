@@ -94,26 +94,14 @@ impl Pane {
     /// 選択中アイテムの (path, 表示名) ペアを返す。表示名は `FileItem.name` で、
     /// パス由来の `file_name()` ではないため、Google Drive の `gdrive://{id}` のように
     /// パスと表示名が一致しない FS でも実名を保持できる。
+    ///
+    /// 対象の規則（`..` の除外を含む）は [`get_selected_file_items`](Self::get_selected_file_items)
+    /// と同一——同じ関数から導く。
     pub fn get_selected_items(&self) -> Vec<(PathBuf, String)> {
-        let mut items = Vec::new();
-        let tab = self.active_tab();
-        if let Some(lv) = &tab.list_view {
-            let count = lv.get_item_count();
-            for i in 0..count {
-                if lv.is_selected(i)
-                    && let Some(item) = lv.item_at(i as usize)
-                {
-                    items.push((item.path.clone(), item.name.clone()));
-                }
-            }
-            if items.is_empty()
-                && let Some(index) = lv.get_focused_item_index()
-                && let Some(item) = lv.item_at(index as usize)
-            {
-                items.push((item.path.clone(), item.name.clone()));
-            }
-        }
-        items
+        self.get_selected_file_items()
+            .into_iter()
+            .map(|item| (item.path, item.name))
+            .collect()
     }
 
     pub fn get_selected_paths(&self) -> Vec<PathBuf> {
@@ -125,7 +113,19 @@ impl Pane {
 
     /// 選択中アイテムの完全な [`FileItem`] を返す（#939）。属性・更新日時を含むため、属性/
     /// タイムスタンプ一括変更の対象収集と旧値捕捉に使う。選択が無いときはフォーカス行 1 件へ
-    /// フォールバックする（`get_selected_items` と同じ規則）。
+    /// フォールバックする。
+    ///
+    /// **`..`（[`FileType::ParentDir`](crate::domain::FileType::ParentDir)）は返さない**（#1274）。
+    /// `..` の `FileItem` は **path が親フォルダー自身**（`local_filesystem/query.rs` の合成）
+    /// なので、通した先の操作はカレントではなく親フォルダーを対象にしてしまう（圧縮は親配下を
+    /// まるごと書庫にし、改名ダイアログは親フォルダーの名前を変える）。チェックでは `..` を
+    /// 選べないが、上のフォールバックが `..` にフォーカスのある状態を拾うため、ここで落とす。
+    ///
+    /// **落とすのは中央のここ 1 か所**。ガードを入口ごとに置いていた頃は、入口を足すたびに
+    /// 取りこぼしが再発した（削除 #862 / 複製 #1103 / プロパティ #1113 / 一括リネーム #935 は
+    /// 個別に手当てされ、圧縮と改名ダイアログが漏れていた ＝ #1274）。`..` を対象にしたい
+    /// 呼び出しは無い——「開く」「上へ」はここではなく `NavigationController::get_focused_item`
+    /// を見るので影響しない。
     pub fn get_selected_file_items(&self) -> Vec<crate::domain::FileItem> {
         let mut items = Vec::new();
         let tab = self.active_tab();
@@ -145,6 +145,7 @@ impl Pane {
                 items.push(item);
             }
         }
+        items.retain(|item| item.file_type != crate::domain::FileType::ParentDir);
         items
     }
 
@@ -494,6 +495,91 @@ mod tests {
 
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0], PathBuf::from("C:\\item2"));
+    }
+
+    /// `..` を先頭に、通常ファイルを 1 件持つ一覧を据える（フォルダーを開いた直後の形）。
+    /// `..` の `FileItem` は実装（`local_filesystem/query.rs`）と同じく **path が親フォルダー
+    /// 自身**にする——ここを `..` という相対パスにすると、落とし損ねても無害に見えてしまう。
+    #[allow(clippy::type_complexity)]
+    fn attach_parent_dir_listing(
+        pane: &mut Pane,
+    ) -> (
+        Arc<std::sync::Mutex<Option<i32>>>,
+        Arc<std::sync::Mutex<Vec<i32>>>,
+    ) {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::{FileItem, FileType};
+        use crate::presentation::components::specs::ListViewOperation;
+
+        let mock_lv = Box::new(MockListView::new());
+        let focused = mock_lv.selected_index.clone();
+        let checked = mock_lv.checked_indices.clone();
+        let items = vec![
+            FileItem::new(
+                "..".to_string(),
+                PathBuf::from("C:\\parent"),
+                FileType::ParentDir,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "item1".to_string(),
+                PathBuf::from("C:\\parent\\current\\item1"),
+                FileType::File,
+                0,
+                None,
+                0,
+            ),
+        ];
+        // set_model は選択状態をリセットするため、チェック設定より先に呼ぶ。
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        (focused, checked)
+    }
+
+    /// `..` にフォーカスがあるだけ（チェック 0 件）のとき、操作対象は空になる（#1274）。
+    ///
+    /// チェックが空のときのフォーカス行へのフォールバックがそのまま `..` を拾うと、その path は
+    /// **親フォルダー自身**なので、圧縮は親配下をまるごと書庫にし、改名ダイアログは親フォルダー
+    /// の名前を変えてしまう。3 アクセサすべてを見るのは、入口によってどれを使うかが違うため。
+    #[test]
+    fn selection_excludes_the_parent_dir_entry_on_focus_fallback() {
+        let mut pane = create_dummy_pane();
+        let (focused, _checked) = attach_parent_dir_listing(&mut pane);
+        *focused.lock().unwrap() = Some(0);
+
+        assert!(
+            pane.get_selected_file_items().is_empty(),
+            "`..` を操作対象にしてはならない"
+        );
+        assert!(pane.get_selected_items().is_empty());
+        assert!(pane.get_selected_paths().is_empty());
+
+        // 対照: 通常行にフォーカスがあればフォールバックはこれまでどおり効く。
+        *focused.lock().unwrap() = Some(1);
+        assert_eq!(
+            pane.get_selected_paths(),
+            vec![PathBuf::from("C:\\parent\\current\\item1")]
+        );
+    }
+
+    /// チェック集合に `..` が混ざっても落とす（#1274）。
+    ///
+    /// 実ビューの `select_all` / `toggle_selection` は `..` を除外するが、除外の根拠を
+    /// 「チェックできないこと」に置くと、選択経路が増えたときに黙って通る。
+    #[test]
+    fn selection_excludes_the_parent_dir_entry_even_when_checked() {
+        let mut pane = create_dummy_pane();
+        let (_focused, checked) = attach_parent_dir_listing(&mut pane);
+        // `MockListView` のチェック集合は表示 index の生の列。ここへ `..` を混ぜる。
+        *checked.lock().unwrap() = vec![0, 1];
+
+        assert_eq!(
+            pane.get_selected_paths(),
+            vec![PathBuf::from("C:\\parent\\current\\item1")],
+            "`..` だけが落ち、通常の選択は残るべき"
+        );
     }
 
     #[test]
