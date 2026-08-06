@@ -248,12 +248,7 @@ mod tests {
     fn program_and_macro_values_are_quoted_but_literals_are_not() {
         // (説明, 実行ファイル, 引数テンプレート, 期待するコマンドライン)
         let cases = [
-            (
-                "引数なしの登録",
-                "notepad.exe",
-                "",
-                r#""notepad.exe""#,
-            ),
+            ("引数なしの登録", "notepad.exe", "", r#""notepad.exe""#),
             (
                 "空白を含む実行ファイルは利用者が囲まなくてよい",
                 r"C:\Program Files\Tool\tool.exe",
@@ -386,8 +381,8 @@ mod tests {
             ..Default::default()
         };
 
-        let command_line = command_line_for("tool.exe", &parse_template("$F"), &values)
-            .expect("値は揃っている");
+        let command_line =
+            command_line_for("tool.exe", &parse_template("$F"), &values).expect("値は揃っている");
 
         let mut expected: Vec<u16> = r#""tool.exe" ""#.encode_utf16().collect();
         expected.extend_from_slice(&raw);

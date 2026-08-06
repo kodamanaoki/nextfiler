@@ -191,11 +191,7 @@ mod tests {
                 "$MF",
                 vec![Token::Macro(CommandMacro::Marked)],
             ),
-            (
-                "$$ は $ 1 文字へ畳む",
-                "$$F",
-                vec![literal("$F")],
-            ),
+            ("$$ は $ 1 文字へ畳む", "$$F", vec![literal("$F")]),
             (
                 "$$ の直後のマクロは生きる",
                 "$$ $F",
@@ -206,11 +202,7 @@ mod tests {
                 "-D$JAVA_HOME",
                 vec![literal("-D$JAVA_HOME")],
             ),
-            (
-                "末尾の裸の $ もリテラル",
-                "a$",
-                vec![literal("a$")],
-            ),
+            ("末尾の裸の $ もリテラル", "a$", vec![literal("a$")]),
             (
                 "小文字綴りも同じマクロ",
                 "$f",
@@ -268,14 +260,8 @@ mod tests {
         let mut seen: Vec<&str> = Vec::new();
         for command_macro in CommandMacro::ALL {
             let spelling = command_macro.spelling();
-            assert!(
-                spelling.starts_with('$'),
-                "{spelling} は $ で始まるべき"
-            );
-            assert!(
-                !seen.contains(&spelling),
-                "綴り {spelling} が重複している"
-            );
+            assert!(spelling.starts_with('$'), "{spelling} は $ で始まるべき");
+            assert!(!seen.contains(&spelling), "綴り {spelling} が重複している");
             seen.push(spelling);
         }
     }

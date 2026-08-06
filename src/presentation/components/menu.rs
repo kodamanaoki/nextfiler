@@ -669,7 +669,11 @@ mod tests {
     fn command_bands_are_mutually_disjoint() {
         // (帯の名前, 先頭, 末尾)。`IDM_*` より上、シェル帯より下で、互いに重ならないこと。
         let bands = [
-            ("新規作成テンプレート帯", SHELLNEW_CMD_FIRST, SHELLNEW_CMD_LAST),
+            (
+                "新規作成テンプレート帯",
+                SHELLNEW_CMD_FIRST,
+                SHELLNEW_CMD_LAST,
+            ),
             ("ユーザー定義外部コマンド帯", USER_CMD_FIRST, USER_CMD_LAST),
         ];
 

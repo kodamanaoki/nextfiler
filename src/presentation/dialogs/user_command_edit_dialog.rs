@@ -350,7 +350,8 @@ impl DialogHandler for DialogState {
                 }
             }
 
-            let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, new_dpi), 2, new_dpi);
+            let btn_xs =
+                DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, new_dpi), 2, new_dpi);
             for (ctrl_id, x) in [(ID_OK_BTN, btn_xs[0]), (ID_CANCEL_BTN, btn_xs[1])] {
                 if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
                     let _ = SetWindowPos(
@@ -503,8 +504,7 @@ impl UserCommandEditDialog {
             Ok(hwnd) => {
                 DialogHelper::run_modal_loop(parent, hwnd);
                 let state = unsafe { Rc::from_raw(state_ptr) };
-                let result = state.borrow_mut().result.take();
-                result
+                state.borrow_mut().result.take()
             }
             Err(e) => {
                 log::error!("UserCommandEditDialog: failed to create window: {e}");
@@ -560,11 +560,16 @@ mod tests {
     /// 定数で持つと、足したマクロの行が枠の外に落ちて**静かに見えなくなる**。
     #[test]
     fn the_legend_area_grows_with_the_macro_count() {
-        assert_eq!(LEGEND_H, LEGEND_LINE_H * (CommandMacro::ALL.len() as i32 + 1));
-        assert!(BUTTON_Y > LEGEND_Y + LEGEND_H, "ボタンが凡例に重なっている");
-        assert!(
-            DIALOG_CLIENT_HEIGHT > BUTTON_Y + 30,
-            "ボタンがダイアログの外に出ている"
+        assert_eq!(
+            LEGEND_H,
+            LEGEND_LINE_H * (CommandMacro::ALL.len() as i32 + 1)
         );
+        const { assert!(BUTTON_Y > LEGEND_Y + LEGEND_H, "ボタンが凡例に重なっている") };
+        const {
+            assert!(
+                DIALOG_CLIENT_HEIGHT > BUTTON_Y + 30,
+                "ボタンがダイアログの外に出ている"
+            )
+        };
     }
 }

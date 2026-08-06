@@ -42,6 +42,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューア）の登録。詳細は [1.6](#16-ビューアviewer) |
+| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャーに並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -298,6 +299,48 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 実装: `src/infrastructure/viewer_launch.rs`（コマンドラインの組み立てと起動）・
 `src/presentation/windows/window_state/file_execute_controller.rs`（対象と拒否条件の判定）・
 `src/presentation/dialogs/settings_dialog/panel_viewer.rs`（設定 UI）。
+
+### 1.7 ユーザー定義外部コマンド（user_commands）
+
+`Shift+X` のランチャーに並べる外部コマンドの登録（#867）。配列の**並び順がランチャーの並び順**で、
+設定ダイアログの「一般 > ユーザーコマンド」で編集する。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `name` | `Option<String>` | ランチャーに出す表示名。空欄の登録は一覧に出さない |
+| `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。空欄の登録は一覧に出さない |
+| `args` | `Option<String>` | 引数テンプレート（マクロが使える）。未設定・空欄は「引数なし」 |
+| `working_dir` | `Option<String>` | 作業ディレクトリのテンプレート。未設定・空欄は NextFiler と同じ |
+
+```toml
+[[user_commands]]
+name = "差分を取る"
+program = 'C:\Program Files\WinMerge\WinMergeU.exe'
+args = "$D $O"
+
+[[user_commands]]
+name = "エディターで開く"
+program = "notepad.exe"
+args = "$MF"
+```
+
+- **引用はすべて NextFiler が行う**。実行ファイルもマクロで差し込むパスも 1 引数として囲まれる
+  ので、`args = '"$F"'` のように自分で囲む必要はない（囲むと二重引用になる）。テンプレートの
+  リテラル部分は囲まないため、`--input=$F` のような綴りも壊れない。ビューア（[1.6](#16-ビューアviewer)）が
+  「前置き 1 本・引用は利用者の責任」なのとは規約が違う。
+- 使えるマクロは [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)を参照。
+  `$$` は `$` そのもの、未知の綴り（`$JAVA_HOME` など）はリテラルとして通る。
+- 表示名か実行ファイルを欠く登録は `AppConfig::user_commands()` が落とす（設定ダイアログは
+  打ちかけの登録もそのまま保存するため、判定は 1 か所に寄せてある）。
+- 設定ダイアログで全部消すと `user_commands = []` として保存される（キーごと消すと旧値が
+  残ってしまうため）。
+
+実装: `src/domain/user_command.rs`（マクロの定義とテンプレートの解析）・
+`src/infrastructure/user_command_launch.rs`（値の差し込み・引用・起動）・
+`src/infrastructure/process_launch.rs`（`CreateProcessW` と Win32 引用規則の共通部）・
+`src/presentation/windows/window_state/user_command_controller.rs`（ランチャーと対象の判定）・
+`src/presentation/dialogs/settings_dialog/panel_user_commands.rs`・
+`src/presentation/dialogs/user_command_edit_dialog.rs`（設定 UI）。
 
 ---
 

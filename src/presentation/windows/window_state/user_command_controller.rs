@@ -48,15 +48,19 @@ enum LauncherAction {
 /// ランチャーの項目を選んだときに実際に何が起きるか。
 #[derive(Debug, PartialEq, Eq)]
 enum RunAction {
-    /// この登録を、この値で起動する。
-    Launch {
-        entry: UserCommandConfig,
-        values: MacroValues,
-    },
+    /// この登録を、この値で起動する（`Box` は他の枝との大きさの差を詰めるため）。
+    Launch(Box<Launch>),
     /// 起動できない理由をトーストで知らせる。
     Warn(UserCommandBlocked),
     /// 指した登録がもう無い（設定が入れ替わった後の遅れた選択）。黙って戻る。
     Nothing,
+}
+
+/// 起動 1 回分の材料（登録の内容と、そこへ差し込む値）。
+#[derive(Debug, PartialEq, Eq)]
+struct Launch {
+    entry: UserCommandConfig,
+    values: MacroValues,
 }
 
 /// 外部コマンドを起動できない理由（#867）。
@@ -128,15 +132,19 @@ impl UserCommandController {
     ) -> Option<usize> {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
 
-        let dropped = Self::config(state).user_commands().len().saturating_sub(names.len());
+        let dropped = Self::config(state)
+            .user_commands()
+            .len()
+            .saturating_sub(names.len());
         let anchor = Self::popup_anchor(state, window);
 
-        let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(
-            MenuIconStyle::from_tokens(
-                state.ui.theme_state.theme.colors(),
-                state.ui.theme_state.theme.scale(16),
-            ),
-        );
+        let mut builder =
+            MenuBuilder::new_popup()
+                .ok()?
+                .with_icon_style(MenuIconStyle::from_tokens(
+                    state.ui.theme_state.theme.colors(),
+                    state.ui.theme_state.theme.scale(16),
+                ));
         for (index, name) in names.iter().enumerate() {
             builder = builder.add_item(menu::USER_CMD_FIRST + index, name);
         }
@@ -184,7 +192,8 @@ impl UserCommandController {
     /// 帯 id から戻した index の登録を起動する（ポップアップ選択と `WM_COMMAND` の共通経路）。
     pub fn run_by_index(state: &mut WindowState, window: HWND, index: usize) {
         match Self::run_action(state, index) {
-            RunAction::Launch { entry, values } => {
+            RunAction::Launch(launch) => {
+                let Launch { entry, values } = *launch;
                 let result = crate::infrastructure::user_command_launch::run_user_command(
                     entry.program().unwrap_or_default(),
                     entry.args(),
@@ -233,7 +242,7 @@ impl UserCommandController {
             return RunAction::Warn(UserCommandBlocked::NotLocal);
         }
 
-        RunAction::Launch { entry, values }
+        RunAction::Launch(Box::new(Launch { entry, values }))
     }
 
     /// 現在のペインからマクロへ差し込める値を集める。
@@ -460,10 +469,10 @@ mod tests {
 
         // 実行側の index も同じ並びを指す（表示 1 番目 = エディタではなく差分）。
         focus_item(&mut state, file_item("a.txt"));
-        let RunAction::Launch { entry, .. } = UserCommandController::run_action(&state, 1) else {
+        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 1) else {
             panic!("2 番目の登録は起動できるはず");
         };
-        assert_eq!(entry.display_name(), Some("エディタ"));
+        assert_eq!(launch.entry.display_name(), Some("エディタ"));
     }
 
     /// 帯に載らない index（設定を入れ替えた後の遅れた選択）では何も起動しない。
@@ -473,7 +482,10 @@ mod tests {
         set_user_commands(&mut state, vec![entry("エディタ", "notepad.exe", "$F")]);
         focus_item(&mut state, file_item("a.txt"));
 
-        assert_eq!(UserCommandController::run_action(&state, 1), RunAction::Nothing);
+        assert_eq!(
+            UserCommandController::run_action(&state, 1),
+            RunAction::Nothing
+        );
     }
 
     /// カーソル行・チェック項目・カレント・逆ペインがマクロの値になる（#867）。
@@ -550,10 +562,10 @@ mod tests {
         );
 
         // マクロを使わない登録（アプリを起動するだけ）はどこを開いていても実行できる。
-        let RunAction::Launch { entry, .. } = UserCommandController::run_action(&state, 1) else {
+        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 1) else {
             panic!("マクロを使わない登録は場所に依らず起動できるべき");
         };
-        assert_eq!(entry.display_name(), Some("電卓"));
+        assert_eq!(launch.entry.display_name(), Some("電卓"));
     }
 
     /// 作業ディレクトリだけがマクロを使う登録も、非ローカルでは弾く。

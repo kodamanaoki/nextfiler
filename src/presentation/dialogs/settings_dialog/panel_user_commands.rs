@@ -325,10 +325,12 @@ mod tests {
         );
         // 名前が無い登録も行としては出る（実行ファイルだけ書いた打ちかけ）。
         let unnamed = list_label(&entry(None, Some("diff.exe")));
-        assert!(unnamed.ends_with("diff.exe"), "実行ファイルは出す: {unnamed}");
+        assert!(
+            unnamed.ends_with("diff.exe"),
+            "実行ファイルは出す: {unnamed}"
+        );
         assert_ne!(
-            unnamed,
-            "  —  diff.exe",
+            unnamed, "  —  diff.exe",
             "名前欄が空でも空白ではなくその旨を出す"
         );
     }
@@ -338,7 +340,10 @@ mod tests {
     /// 重なると押せないボタンができる（DPI を上げたときに顕在化する）。
     #[test]
     fn the_buttons_sit_below_the_list_without_overlapping() {
-        assert!(BTN_Y >= LISTBOX.1 + LISTBOX.3, "ボタンがリストに重なっている");
+        assert!(
+            BTN_Y >= LISTBOX.1 + LISTBOX.3,
+            "ボタンがリストに重なっている"
+        );
         for pair in BUTTONS.windows(2) {
             let (_, left_x, left_w) = pair[0];
             let (_, right_x, _) = pair[1];
