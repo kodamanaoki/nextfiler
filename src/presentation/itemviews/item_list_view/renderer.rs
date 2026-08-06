@@ -633,6 +633,72 @@ fn draw_row_backplates(
     }
 }
 
+/// グループ見出し行（#880）を描く。可視な見出しだけを描き、行の描画とは独立に走る。
+///
+/// 見た目は Explorer に倣い、行の面は塗らずに「シェブロン＋ラベル＋件数」と、行の下辺へ
+/// 引く 1px の区切り線だけで見出しを示す。件数は畳んでいるときも実件数を出す
+/// （畳んだ結果 0 件に見えると、そのグループが空だと誤解される）。
+fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
+    let Some(model) = state.model.as_deref() else {
+        return;
+    };
+    let spans = model.group_spans();
+    let (first, last) = state.layouter.visible_group_range();
+    if first >= last {
+        return;
+    }
+    let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
+    // シェブロンは行高いっぱいの正方形に収める（ツリーの展開トグルと同じ描き方）。
+    let glyph_w = scale(CHECKBOX_SIZE) + 2 * CELL_PADDING;
+    unsafe {
+        let line_brush = CreateSolidBrush(state.palette.grid);
+        for g in first..last {
+            let (Some(rect), Some(span)) = (state.layouter.header_rect(g), spans.get(g)) else {
+                continue;
+            };
+            let glyph = RECT {
+                left: rect.x,
+                top: rect.y,
+                right: rect.x + glyph_w,
+                bottom: rect.y + rect.height,
+            };
+            draw_expander(hdc, glyph, !span.collapsed, state.palette.text);
+
+            let label = format!(
+                "{} {}",
+                span.label,
+                crate::fl!("group-header-count", count = span.total)
+            );
+            let mut buf: Vec<u16> = label.encode_utf16().collect();
+            let mut text = RECT {
+                left: glyph.right,
+                top: rect.y,
+                // 見出しは行と違って全幅に伸ばす（列の合計幅で切らない）。当たり判定
+                // （`hit_test_group_header`）が x を見ないのと歩調を合わせる。
+                right: state.client_width - CELL_PADDING,
+                bottom: rect.y + rect.height,
+            };
+            SetTextColor(hdc, state.palette.text);
+            let _ = DrawTextW(
+                hdc,
+                &mut buf,
+                &mut text,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+
+            // 行の下辺へ 1px の区切り線。グループの切れ目を面の塗りなしで示す。
+            let line = RECT {
+                left: rect.x,
+                top: rect.y + rect.height - 1,
+                right: state.client_width,
+                bottom: rect.y + rect.height,
+            };
+            let _ = FillRect(hdc, &line, line_brush);
+        }
+        let _ = DeleteObject(line_brush.into());
+    }
+}
+
 fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
     let Some(model) = state.model.as_deref() else {
         return;
@@ -641,6 +707,9 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
 
     // パス 1: GDI+ で背景・枠を全行分描き切る（GDI と混ぜられないため）。
     draw_row_backplates(hdc, state, has_focus, first, last);
+
+    // グループ見出し（#880）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
+    draw_group_headers(hdc, state);
 
     // パス 2: 以降は GDI のみ。チェックボックス／展開トグル・アイコン・文字を描く。
     unsafe {

@@ -82,6 +82,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_icon_size(&self) -> Option<(ViewMode, super::IconSize)> {
         self.take_pending_icon_size()
     }
+    fn group_role(&self) -> Option<crate::application::item_model::SortRole> {
+        self.group_role()
+    }
+    fn set_group_role(&self, role: Option<crate::application::item_model::SortRole>) {
+        self.set_group_role(role)
+    }
     fn dpi(&self) -> Option<u32> {
         self.dpi()
     }

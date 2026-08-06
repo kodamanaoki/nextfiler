@@ -104,6 +104,13 @@ pub(super) fn resolve_for_model(
 /// 常に先頭へ置かれ、フィルタでも落ちない（#642）ため、先頭 1 件だけ見れば O(1) で判る
 /// （ステータスバーの件数表示と同じ手）。
 pub(super) fn content_row_count(model: &dyn ItemModel) -> usize {
+    // グループ表示（#880）中は、畳んだぶんを含む総件数で数える。可視件数で数えると、
+    // 全グループを畳んだだけで「このフォルダーは空です」が出てしまう（見出しは描かれている）。
+    let spans = model.group_spans();
+    if !spans.is_empty() {
+        // `..` はどのグループにも属さないので、この合計に含まれない。
+        return spans.iter().map(|s| s.total).sum();
+    }
     let count = model.count();
     let has_parent = model
         .item_at(0)
@@ -389,6 +396,59 @@ mod tests {
         // 完全に空。
         let model = FileItemModel::new(Vec::new());
         assert_eq!(content_row_count(&model), 0);
+    }
+
+    /// 全グループを畳んでも「このフォルダーは空です」を出さないこと（#880）。
+    ///
+    /// 折りたたみは可視 index から項目を落とす実装なので、`count()` で数えると全部畳んだ瞬間に
+    /// 中身 0 件になる。見出しは描かれていてフォルダーも空ではないので、畳んだぶんを含む
+    /// 総件数で数える必要がある。
+    #[test]
+    fn collapsing_every_group_does_not_look_like_an_empty_folder() {
+        use crate::application::item_model::{FileItemModel, SortRole, sort_in_display_order};
+        use crate::domain::FileItem;
+
+        let mk = |name: &str| {
+            FileItem::new(
+                name.to_string(),
+                std::path::PathBuf::from(name),
+                FileType::File,
+                0,
+                None,
+                0,
+            )
+        };
+        let mut items = vec![
+            FileItem::new(
+                "..".to_string(),
+                std::path::PathBuf::from(".."),
+                FileType::ParentDir,
+                0,
+                None,
+                0,
+            ),
+            mk("apple.txt"),
+            mk("banana.txt"),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_group_role(Some(SortRole::Name));
+        assert_eq!(content_row_count(&model), 2);
+
+        for g in (0..model.group_spans().len()).rev() {
+            model.toggle_group_collapsed(g);
+        }
+        assert_eq!(model.count(), 1, "可視は `..` だけになる（前提の確認）");
+        assert_eq!(
+            content_row_count(&model),
+            2,
+            "畳んでも中身の件数は変わらない＝空フォルダー扱いにしない"
+        );
+        assert_eq!(
+            resolve_for_model(Some(&model), &ViewPlaceholder::None),
+            None,
+            "プレースホルダーは出さない"
+        );
     }
 
     /// `..` だけのフォルダーへフィルタを掛けても中身 0 件のままで、フィルタ由来の

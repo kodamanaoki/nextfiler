@@ -1,6 +1,7 @@
 use super::WindowState;
 use super::tree_controller::TreeController;
 use super::{DirectoryListingController, NavigationController, RolesController};
+use crate::application::item_model::SortRole;
 
 pub struct ViewSettingsController;
 
@@ -180,6 +181,42 @@ impl ViewSettingsController {
             size,
             false,
         )
+    }
+
+    /// アクティブペインのコンテンツビューが現在使っているグループ表示の基準（#880）。
+    ///
+    /// 表示メニューのチェック表示（#1266 の `Command::checked` 経路）が「今どの基準か」を引く
+    /// 単一の入口。config ではなく**ビューの実状態**から取る（トグル直後にチェックが付かない、
+    /// を防ぐ）。ペイン / ビュー不在ではグループ化なし。
+    pub fn current_group_role(state: &WindowState) -> Option<SortRole> {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .and_then(|p| p.active_tab().list_view.as_ref())
+            .and_then(|lv| lv.group_role())
+    }
+
+    /// アクティブペインのグループ表示の基準を設定する（#880）。`None` で解除。
+    ///
+    /// ビューへ即適用し、同じ値をこのフォルダーの `ViewProperties.group_role`（#478 経路）へ
+    /// 保存する。再列挙は不要（グループ化は列挙結果の並べ替えであって、項目集合は変わらない）。
+    /// 詳細（List）表示でのみ意味を持つ幾何なので、Grid では基準を記憶するだけで見た目は変わらない
+    /// （グリッドのグループ化は別 Issue）。検索結果（`search://`）は `persist_*` が保存しないため
+    /// 一時的な切替に留まる。
+    pub fn set_group_role(state: &mut WindowState, role: Option<SortRole>) {
+        let pane_index = state.ui.pane_manager.active_pane_index;
+        {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return;
+            };
+            let Some(lv) = pane.active_tab().list_view.as_ref() else {
+                return;
+            };
+            lv.set_group_role(role);
+        }
+        DirectoryListingController::persist_group_role_for_pane(state, pane_index, role);
     }
 
     /// アクティブペインの「隠しファイル表示」をトグルする（#835）。現在の解決値（フォルダー個別 →
@@ -413,6 +450,75 @@ mod tests {
             lv.icon_size(),
             Some(IconSize::Medium),
             "already_applied のときビューへ再適用しないこと"
+        );
+    }
+
+    /// メニューからグループ基準を選ぶと、ビューへ適用され、同じ値がフォルダーへ保存される（#880）。
+    ///
+    /// 保存だけしてビューへ適用しないと「次に開くまで効かない」、逆に適用だけして保存しないと
+    /// 「再訪問で戻る」。#883 と同じく、両方を 1 つの入口で通すことをここで固定する。
+    #[test]
+    fn choosing_a_group_role_applies_and_persists_it() {
+        use crate::application::item_model::SortRole;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        let store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(store.clone());
+        let url = active_url(&state);
+
+        ViewSettingsController::set_group_role(&mut state, Some(SortRole::Type));
+
+        assert_eq!(
+            ViewSettingsController::current_group_role(&state),
+            Some(SortRole::Type),
+            "ビューへ適用されること（メニューのチェックはここを読む）"
+        );
+        let saved = {
+            use crate::domain::config::ConfigStore;
+            store.load()
+        };
+        assert_eq!(saved.resolved_group_role(&url), Some("type".to_string()));
+        // 保存値は再訪問時の解決経路（#478）でそのまま基準へ戻る。
+        assert_eq!(
+            saved
+                .resolved_group_role(&url)
+                .as_deref()
+                .and_then(SortRole::from_config_str),
+            Some(SortRole::Type)
+        );
+    }
+
+    /// 「グループ化しない」を選ぶと、ビューで解除され、**解除も保存される**（#880）。
+    ///
+    /// グローバル既定でグループ化しているとき、解除でキーを消す実装だと再訪問で戻ってしまう。
+    #[test]
+    fn choosing_no_grouping_clears_the_view_and_persists_the_clear() {
+        use crate::application::item_model::SortRole;
+        use crate::domain::config::GROUP_ROLE_NONE;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        let store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(store.clone());
+        let url = active_url(&state);
+
+        ViewSettingsController::set_group_role(&mut state, Some(SortRole::Name));
+        ViewSettingsController::set_group_role(&mut state, None);
+
+        assert_eq!(ViewSettingsController::current_group_role(&state), None);
+        let saved = {
+            use crate::domain::config::ConfigStore;
+            store.load()
+        };
+        assert_eq!(
+            saved.resolved_group_role(&url),
+            Some(GROUP_ROLE_NONE.to_string()),
+            "解除も明示的に保存する"
         );
     }
 

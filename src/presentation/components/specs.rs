@@ -150,6 +150,13 @@ pub trait ListViewOperation {
     ) -> Vec<usize> {
         Vec::new()
     }
+    /// 現在のグループ表示の基準（#880）。グループ化していない・未対応ビューは `None`。
+    fn group_role(&self) -> Option<crate::application::item_model::SortRole> {
+        None
+    }
+    /// グループ表示の基準を設定する（#880）。`None` で解除。表示順と件数（折りたたみ）が変わるため
+    /// 選択は安定 ID で追従する。未対応ビュー（ツリー）は no-op。
+    fn set_group_role(&self, _role: Option<crate::application::item_model::SortRole>) {}
     /// Ctrl+ホイールで確定した新しい表示段（#883）を取り出す。一度取ると `None` に戻る。
     /// 未対応ビューは常に `None`。
     fn take_pending_icon_size(
