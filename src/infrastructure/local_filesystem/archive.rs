@@ -804,6 +804,39 @@ mod tests {
         }
     }
 
+    /// **他実装が書いた書庫**でも展開できる（#1275）。
+    ///
+    /// `tests/fixtures/third_party/` の 7 ファイルは libarchive（Windows 同梱の `bsdtar`）で
+    /// 作った、`make_source_tree` と同じ構成の書庫である。自作書庫の往復だけで確かめると
+    /// 「自分が書いたものだけ読める」実装でも緑になる——ヘッダーの選び方（tar の PAX 拡張、
+    /// ZIP のデータディスクリプタ、7z のブロック構成）は実装ごとに違い、そこが読めなければ
+    /// 実際のユーザーの書庫は開けない。静的にコミットしてあるので期待値は固定できる。
+    #[test]
+    fn extract_handles_archives_written_by_another_implementation() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("third_party");
+
+        for format in ArchiveFormat::ALL {
+            let archive_path = fixtures.join(format!("test.{}", format.extension()));
+            assert!(
+                archive_path.exists(),
+                "{format:?}: fixture が無い（{}）。形式を足したら bsdtar で作って追加する",
+                archive_path.display()
+            );
+
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dest_dir = temp_dir.path().join("dest");
+            fs::create_dir_all(&dest_dir).unwrap();
+
+            extract_items(&archive_path, &dest_dir, None, None, None)
+                .unwrap_or_else(|e| panic!("{format:?}: 他実装の書庫を展開できない: {e}"));
+
+            assert_source_tree_extracted(&dest_dir, *format);
+        }
+    }
+
     /// 空ファイルと空ディレクトリも復元される。
     ///
     /// 本体を持たないエントリは形式ごとに扱いが分かれる（7z は `for_each_entries` が
