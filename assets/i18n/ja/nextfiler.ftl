@@ -10,6 +10,7 @@ toast-pinned-added = ピン留めに追加しました
 toast-pinned-removed = ピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-compress-unsupported = この場所は圧縮に対応していません
+toast-compress-dest-is-source = 圧縮対象と同じ名前は指定できません
 toast-extract-unsupported = この場所は展開に対応していません
 toast-attr-unsupported = この場所は属性変更に対応していません
 toast-properties-unsupported = この場所はプロパティの表示に対応していません
@@ -365,6 +366,7 @@ toolbar-unpack = 展開
 
 op-run-title = 実行
 op-compress-title = 圧縮
+op-compress-format-label = 形式
 op-extract-title = 展開
 op-restore-title = 復元
 op-create-file = ファイル作成

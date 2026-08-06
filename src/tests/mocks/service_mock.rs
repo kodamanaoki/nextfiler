@@ -1,5 +1,6 @@
 use crate::application::job_manager::{FileOperationNotifier, JobId};
 use crate::domain::ProgressInfo;
+use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::error::AppError;
 use crate::presentation::dialogs::duplicate_dialog::DeleteTarget;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
@@ -143,6 +144,8 @@ unsafe impl Send for MockProgressDialog {}
 unsafe impl Sync for MockProgressDialog {}
 
 type RegisteredFolderDialogResult = (Option<String>, bool);
+/// 圧縮ダイアログ（#866）の戻り値 ＝ (入力されたアーカイブ名, コンボで選ばれた形式)。
+type CompressDialogResult = (String, ArchiveFormat);
 
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -193,6 +196,11 @@ pub struct MockDialogService {
     /// 入力ダイアログに渡された `(タイトル, 初期値)` の記録（#1087 の複製名の検証用）。
     /// ダイアログを開いたかどうかの判定にも使う。
     pub input_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// 圧縮ダイアログ（#866）の戻り値。`None` を積むとキャンセル相当。
+    pub compress_results: Arc<Mutex<VecDeque<Option<CompressDialogResult>>>>,
+    /// 圧縮ダイアログに渡された `(初期名, 初期選択形式)` の記録。**初期選択まで記録する**のは、
+    /// 前回選択の復元が効いていることをテストで確かめるため。
+    pub compress_calls: Arc<Mutex<Vec<(String, ArchiveFormat)>>>,
 }
 
 impl MockDialogService {
@@ -221,11 +229,17 @@ impl MockDialogService {
             input_results: Arc::new(Mutex::new(VecDeque::new())),
             input_calls: Arc::new(Mutex::new(Vec::new())),
             progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
+            compress_results: Arc::new(Mutex::new(VecDeque::new())),
+            compress_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     pub fn push_input_result(&self, result: Option<String>) {
         self.input_results.lock().unwrap().push_back(result);
+    }
+
+    pub fn push_compress_result(&self, result: Option<CompressDialogResult>) {
+        self.compress_results.lock().unwrap().push_back(result);
     }
 
     pub fn push_compare_result(
@@ -321,6 +335,26 @@ impl DialogService for MockDialogService {
             .unwrap()
             .push((title.to_string(), initial_value.to_string()));
         Ok(self.input_results.lock().unwrap().pop_front().flatten())
+    }
+
+    fn show_compress_dialog(
+        &self,
+        _parent: HWND,
+        _title: &str,
+        initial_name: &str,
+        initial_format: ArchiveFormat,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        _registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, ArchiveFormat)>> {
+        self.compress_calls
+            .lock()
+            .unwrap()
+            .push((initial_name.to_string(), initial_format));
+        Ok(self.compress_results.lock().unwrap().pop_front().flatten())
     }
 
     fn create_progress_dialog(

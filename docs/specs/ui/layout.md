@@ -180,7 +180,7 @@ Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を塗ら
 
 `L`（パス直接入力）で開くダイアログです（`dialogs/file_operation_dialog.rs`、ウィンドウクラス
 `NextFilerFileOperationDialog`）。実体は 1 行のテキスト入力を伴う操作の共通ダイアログで、
-`DialogService::show_input_dialog` 経由で新規フォルダー作成・複製・圧縮 / 展開の名前入力や、
+`DialogService::show_input_dialog` 経由で新規フォルダー作成・複製・展開の名前入力や、
 **1 ペイン時のみ**表示されるコピー / 移動の宛先入力にも同じものが使われます。表題だけが
 用途ごとに差し替わります。
 
@@ -189,10 +189,17 @@ Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を塗ら
 1. タイトルバー（`WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER`。表題は用途ごとに差し替え）
 2. パス入力テキストボックス（`EDIT` ＋ `ES_AUTOHSCROLL`。カーソルキー上で履歴参照、
    カーソルキー下で登録フォルダー呼び出し）
-3. OK / キャンセルボタン（右揃え）
+3. **形式選択行（圧縮のときだけ）**——「形式」ラベル ＋ `COMBOBOX`（`CBS_DROPDOWNLIST`）
+4. OK / キャンセルボタン（右揃え）
 
 コマンドバー・ステータスバーは持ちません。入力欄は `COMBOBOX` ではなく単一の `EDIT` で、
 履歴と登録フォルダーの選択は上下キーによるモード遷移（`DialogMode`）で行います。
+
+圧縮（`P`）だけは `DialogService::show_compress_dialog` から開き、3. の形式選択行が 1 行ぶん
+差し込まれてボタン帯とダイアログ高さがその分下がります（#866）。それ以外の用途では行が無く、
+レイアウトは #866 以前と同一です。コンボの選択を変えると入力欄の拡張子が追従し、確定時は
+「入力された名前」と「コンボの選択」の両方が返ります。選択肢と既定値の仕様は
+[圧縮コマンド](../operations/commands.md#圧縮) を参照。
 
 > 関連: [登録フォルダー](../operations/registered_folders.md)
 

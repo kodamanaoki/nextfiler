@@ -10,6 +10,7 @@ toast-pinned-added = Pinned to sidebar
 toast-pinned-removed = Pin removed
 toast-no-registered-folders = No registered folders
 toast-compress-unsupported = Compression is not supported in this location
+toast-compress-dest-is-source = Cannot use the name of an item being compressed
 toast-extract-unsupported = Extraction is not supported in this location
 toast-attr-unsupported = Attribute change is not supported in this location
 toast-properties-unsupported = Showing properties is not supported in this location
@@ -367,6 +368,7 @@ toolbar-unpack = Extract
 
 op-run-title = Run
 op-compress-title = Compress
+op-compress-format-label = Format
 op-extract-title = Extract
 op-restore-title = Restore
 op-create-file = Create File

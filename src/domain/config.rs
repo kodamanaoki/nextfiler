@@ -1,3 +1,4 @@
+use crate::domain::archive_format::ArchiveFormat;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -199,6 +200,14 @@ pub struct AppConfig {
     /// `None` の場合、初回起動時にシステムの ANSI コードページを取得してこのフィールドに
     /// 保存する。例: 932 (CP932/Shift-JIS), 437 (CP437), 1252 (Windows-1252), 65001 (UTF-8)。
     pub zip_filename_encoding: Option<u32>,
+    /// 圧縮コマンドで前回選んだアーカイブ形式（#866）。[`ArchiveFormat::config_key`] の文字列
+    /// （`"zip"` / `"7z"` / `"tar.gz"` …）で保存する。`None` および未知の値は既定（ZIP）扱い。
+    ///
+    /// enum を直に載せないのは、未知の値 1 つで `AppConfig` 全体のデシリアライズが失敗し、
+    /// `ConfigRepository::load` が**設定をまるごと既定へ戻して**しまうため（`new_tab_location`
+    /// と同じ理由）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_compress_format: Option<String>,
     /// 起動時の更新チェック（#803）。セクションごと無い旧 config は既定（有効・未チェック）
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +304,14 @@ impl AppConfig {
             .and_then(|c| c.command.as_deref())
             .map(str::trim)
             .filter(|command| !command.is_empty())
+    }
+
+    /// 圧縮ダイアログの初期選択に使う形式（#866）。未設定・未知の値は既定（ZIP）へ倒す。
+    pub fn last_compress_format(&self) -> ArchiveFormat {
+        self.last_compress_format
+            .as_deref()
+            .and_then(ArchiveFormat::from_config_key)
+            .unwrap_or_default()
     }
 
     /// 前回の更新チェック時刻（RFC 3339）。未チェックなら `None`。
@@ -820,6 +837,64 @@ new_tab_location = "{value}"
             );
             // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
             assert_eq!(loaded.window.width, 1024);
+        }
+    }
+
+    /// 前回の圧縮形式（#866）が TOML を往復すること。全形式で確かめるので、形式を足したら
+    /// この検証も自動で広がる。
+    #[test]
+    fn test_last_compress_format_roundtrip() {
+        for format in ArchiveFormat::ALL {
+            let config = AppConfig {
+                last_compress_format: Some(format.config_key().to_string()),
+                ..Default::default()
+            };
+            let toml_str = toml::to_string(&config).expect("serialize");
+            let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+            assert_eq!(
+                loaded.last_compress_format(),
+                *format,
+                "{format:?} が TOML を往復しない"
+            );
+        }
+    }
+
+    /// 未設定・未知の値はどちらも既定（ZIP）へ倒し、**他のキーを巻き添えにしない**。
+    /// `Option<String>` で持っている理由そのものの検証。
+    #[test]
+    fn test_last_compress_format_unknown_value_falls_back_to_zip() {
+        assert_eq!(
+            AppConfig::default().last_compress_format(),
+            ArchiveFormat::Zip,
+            "未設定は ZIP"
+        );
+
+        for value in ["rar", "ZIP", "", "tar.lz4"] {
+            let toml_str = format!(
+                r#"
+last_compress_format = "{value}"
+
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+"#
+            );
+            let loaded: AppConfig =
+                toml::from_str(&toml_str).unwrap_or_else(|e| panic!("{value:?} should parse: {e}"));
+            assert_eq!(
+                loaded.last_compress_format(),
+                ArchiveFormat::Zip,
+                "{value:?} は既定へ倒すべき"
+            );
+            assert_eq!(
+                loaded.window.width, 1024,
+                "{value:?}: 全体フォールバック禁止"
+            );
         }
     }
 

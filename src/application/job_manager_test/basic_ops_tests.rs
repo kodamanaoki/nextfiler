@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::domain::archive_format::ArchiveFormat;
 use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 use std::sync::Arc;
 use std::time::Duration;
@@ -540,17 +541,26 @@ fn test_request_compress_items() {
     let service = JobManager::new(notifier.clone());
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
+    // 宛先の拡張子（`.zip`）と選んだ形式（7z）をわざとずらし、ジョブが**形式のほうを**
+    // 運んでいることを確かめる（#866）。一致させると取り違えても緑になる。
     let dst = PathBuf::from("C:\\dst\\archive.zip");
-    service.request_compress_items(srcs.clone(), fs.clone(), dst.clone(), fs.clone());
+    service.request_compress_items(
+        srcs.clone(),
+        fs.clone(),
+        dst.clone(),
+        fs.clone(),
+        ArchiveFormat::SevenZ,
+    );
 
     notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
     match &calls[0] {
-        CallLog::CompressItems(s, d) => {
+        CallLog::CompressItems(s, d, format) => {
             assert_eq!(s, &srcs);
             assert_eq!(d, &dst);
+            assert_eq!(*format, ArchiveFormat::SevenZ);
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
@@ -671,6 +681,7 @@ fn test_request_empty_lists_no_call() {
                 fs.clone(),
                 PathBuf::from("C:\\test.zip"),
                 fs.clone(),
+                ArchiveFormat::Zip,
             )
             .is_none()
     );

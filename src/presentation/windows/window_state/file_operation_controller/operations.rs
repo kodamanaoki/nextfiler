@@ -2,6 +2,7 @@ use super::FileOperationController;
 use super::context::OperationContext;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::application::job_manager::DuplicateNameResolveRequest;
+use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::fs_boundary_path::join_child;
@@ -2631,36 +2632,95 @@ impl FileOperationController {
 
         let title = crate::fl!("op-compress-title");
 
+        // 形式の初期選択は前回選んだもの（#866）。設定は毎回読み直す——`WindowState` に写しを
+        // 持つと、設定を変えた直後の 1 回が古い値のままになる（`new_tab_location` と同じ規約）。
+        let initial_format = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load().last_compress_format())
+            .unwrap_or_default();
+
         // 既定名は先頭選択ファイルの実名 (`FileItem.name`) を基底にする。パス由来の
-        // `file_name()` は GD では file_id になるため避ける。拡張子は除いて `<stem>.zip` とする。
+        // `file_name()` は GD では file_id になるため避ける。拡張子は除いて
+        // `<stem>.<選択形式の拡張子>` とする。選択項目と同名になる場合は
+        // `default_archive_name` が `~1` を挟んで避ける（宛先＝入力になると入力が消えるため）。
         let base_name = std::path::Path::new(&items[0].1)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| items[0].1.clone());
-        let default_name = base_name + ".zip";
+        let selected_names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
+        let name_case = ctx.active_fs.name_equivalence();
+        let default_name = crate::domain::archive_format::default_archive_name(
+            &base_name,
+            initial_format,
+            &selected_names,
+            name_case,
+        );
 
         let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
 
-        if let Some(archive_name) = ctx
+        if let Some((archive_name, chosen_format)) = ctx
             .dialog_service
-            .show_input_dialog(
+            .show_compress_dialog(
                 window,
                 title.as_str(),
                 &default_name,
+                initial_format,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
                 ctx.registered_folder_manager,
             )
             .unwrap_or_else(|e| {
-                log::error!("show_input_dialog failed: {}", e);
+                log::error!("show_compress_dialog failed: {}", e);
                 None
             })
-            .filter(|name| !name.is_empty())
+            .filter(|(name, _)| !name.is_empty())
         {
+            // 手入力の拡張子はコンボの選択より優先する（`resolve_for_name` の規約）。
+            let format = ArchiveFormat::resolve_for_name(&archive_name, chosen_format);
+            let archive_path = current_path.join(&archive_name);
+
+            // **宛先が入力そのものなら投入しない。** 書き出し側は走査より先に
+            // `File::create(dest)`（7z は `ArchiveWriter::create`）で宛先を truncate するため、
+            // 宛先＝入力だと空になってから読まれて中身が消える。既定値の衝突は
+            // `default_archive_name` が避けるが、手入力でその名前を打つ経路が残るのでここで塞ぐ。
+            // 比較は FS の名前規則（`NameEquivalence`）に従う——Windows ローカルで
+            // `BACKUP.ZIP` と `backup.zip` を別物と見ると、大小違いで素通りする。
+            if paths
+                .iter()
+                .any(|src| name_case.key(src) == name_case.key(&archive_path))
+            {
+                use crate::presentation::components::toast_notification::ToastOptions;
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!(
+                        "toast-compress-dest-is-source"
+                    )));
+                }
+                LayoutController::restore_focus(state);
+                return;
+            }
+
+            // 次回の初期選択として記憶する。config の読み書きは UI スレッドから行う規約。
+            if format != initial_format
+                && let Some(repo) = state.services.config_repository.as_ref()
+            {
+                let mut config = repo.load();
+                config.last_compress_format = Some(format.config_key().to_string());
+                if let Err(e) = repo.save(&config) {
+                    log::warn!("圧縮形式の保存に失敗: {e}");
+                }
+            }
+
             Self::with_job_manager(state, |fs| {
-                let archive_path = current_path.join(archive_name);
-                fs.request_compress_items(paths, ctx.active_fs.clone(), archive_path, ctx.active_fs)
+                fs.request_compress_items(
+                    paths,
+                    ctx.active_fs.clone(),
+                    archive_path,
+                    ctx.active_fs,
+                    format,
+                )
             });
         }
         LayoutController::restore_focus(state);

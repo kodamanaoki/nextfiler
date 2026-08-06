@@ -1505,6 +1505,234 @@ mod tests {
         );
     }
 
+    // ─── 圧縮形式の選択（#866）─────────────────────────────────────────────
+
+    /// 圧縮ダイアログを開いてから FS へ届くまでの、形式の往復を 1 本で見る。
+    ///
+    /// - 初期選択と既定名は **config の前回値**から作られる
+    /// - 手入力の拡張子は**コンボの選択より優先**される（`resolve_for_name`）
+    /// - 実際に使われた形式が config へ保存され、FS まで届く
+    ///
+    /// 手入力（`.tar.gz`）とコンボ（前回値の 7z）を**わざとずらす**。揃えてしまうと、
+    /// どちらを採用していても緑になり調停の実装を検証できない。
+    #[test]
+    fn compress_resolves_the_format_and_remembers_it() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // 前回は 7z を選んだ、という状態から始める。
+        let config_store = Arc::new(RecordingConfigStore::new());
+        {
+            let mut config = config_store.load();
+            config.last_compress_format = Some(ArchiveFormat::SevenZ.config_key().to_string());
+            config_store.save(&config).unwrap();
+        }
+        state.services.config_repository = Some(config_store.clone());
+
+        // 完了を待てるよう、通知先を自前の Capturing に差し替えてからジョブ基盤を作る。
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("report.txt", "C:\\report.txt"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // コンボは前回値（7z）のまま、名前欄には `.tar.gz` と手入力した状況。
+        dialog_service
+            .push_compress_result(Some(("report.tar.gz".to_string(), ArchiveFormat::SevenZ)));
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        // 既定名・初期選択は前回値から作られる。
+        assert_eq!(
+            *dialog_service.compress_calls.lock().unwrap(),
+            vec![("report.7z".to_string(), ArchiveFormat::SevenZ)],
+            "既定名の拡張子と初期選択は前回選んだ形式に従うべき"
+        );
+
+        // 手入力の拡張子が勝ち、その形式が記憶される。
+        assert_eq!(
+            config_store.load().last_compress_format(),
+            ArchiveFormat::TarGz,
+            "保存されるのはコンボの選択ではなく実際に使われた形式"
+        );
+
+        // FS まで同じ形式が届く（宛先パスも入力名で組み立てられる）。
+        notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+        let calls = fs.get_calls();
+        match calls.as_slice() {
+            [crate::tests::mocks::CallLog::CompressItems(srcs, dest, format)] => {
+                assert_eq!(srcs, &[PathBuf::from("C:\\report.txt")]);
+                assert_eq!(dest, &PathBuf::from("C:\\report.tar.gz"));
+                assert_eq!(*format, ArchiveFormat::TarGz);
+            }
+            other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+        }
+    }
+
+    /// 宛先が入力そのものになる場合はジョブを投入しない（PR#1273 レビュー P1）。
+    ///
+    /// 書き出し側は走査より先に宛先を `File::create` で truncate するため、通せば入力書庫が
+    /// 空になってから読まれる＝中身が消える。**大小違い**（`BACKUP.ZIP` を選んで `backup.zip`
+    /// と打つ）でも塞げることを見る——Windows ローカルでは同じファイルなのに、素の `PathBuf`
+    /// 比較では別物になって素通りする。
+    #[test]
+    fn compress_refuses_to_write_over_its_own_input() {
+        use crate::domain::archive_format::ArchiveFormat;
+
+        for typed in ["BACKUP.ZIP", "backup.zip", "Backup.Zip"] {
+            let (mut state, dialog_service, fs) = setup_test_state();
+            let window = HWND(std::ptr::null_mut());
+
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+
+            let pane = &mut state.ui.pane_manager.panes[0];
+            pane.active_tab_mut().list_view =
+                Some(single_selected_lv("BACKUP.ZIP", "C:\\BACKUP.ZIP"));
+            state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+            dialog_service.push_compress_result(Some((typed.to_string(), ArchiveFormat::Zip)));
+
+            FileOperationController::handle_compress_paths(&mut state, window);
+
+            assert!(
+                fs.get_calls().is_empty(),
+                "{typed}: 入力自身を宛先にした圧縮を投入してはいけない"
+            );
+            assert_eq!(state.ui.processing_tasks_count, 0, "{typed}: ジョブ 0 件");
+        }
+    }
+
+    /// 入力と同名にならない宛先は通常どおり通る（上の拒否が効きすぎていないことの対照）。
+    #[test]
+    fn compress_still_runs_when_the_destination_differs_from_the_input() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("BACKUP.ZIP", "C:\\BACKUP.ZIP"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(Some(("backup~1.zip".to_string(), ArchiveFormat::Zip)));
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+        assert_eq!(fs.get_calls().len(), 1, "別名なら通常どおり投入される");
+    }
+
+    /// 既定のアーカイブ名が選択項目と衝突しない（PR#1273 レビュー P1）。
+    ///
+    /// `backup.zip` を選んだ状態で既定名も `backup.zip` になると、そのまま Enter を押す最も
+    /// 自然な操作が上の拒否に当たって何も起きない。既定値の側で避ける。
+    #[test]
+    fn compress_default_name_does_not_collide_with_the_selection() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("backup.zip", "C:\\backup.zip"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(None);
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        let calls = dialog_service.compress_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0, "backup~1.zip",
+            "既定名が選択項目そのものになってはいけない"
+        );
+    }
+
+    /// 複数選択で `~1` まで埋まっているときは、空く番号まで進む（PR#1273 レビュー P2）。
+    ///
+    /// `~1` で止まると既定値のまま Enter が宛先チェックに毎回弾かれ、既定値で衝突を避ける
+    /// 意味が無くなる。単一選択の対照（上のテスト）と合わせて、進み方が選択内容で決まる
+    /// ことを固定する。
+    #[test]
+    fn compress_default_name_skips_suffixes_taken_by_other_selected_items() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
+            ("backup.zip", "C:\\backup.zip"),
+            ("backup~1.zip", "C:\\backup~1.zip"),
+        ]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(None);
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        let calls = dialog_service.compress_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0, "backup~2.zip",
+            "`~1` も選択項目なら `~2` まで進むべき"
+        );
+    }
+
+    /// 圧縮ダイアログをキャンセルしたら、ジョブも投入されず前回形式も書き換わらない。
+    #[test]
+    fn cancelling_the_compress_dialog_changes_nothing() {
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let config_store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(config_store.clone());
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("report.txt", "C:\\report.txt"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(None);
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        assert_eq!(
+            dialog_service.compress_calls.lock().unwrap().len(),
+            1,
+            "ダイアログ自体は開く"
+        );
+        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブは投入されない");
+        assert!(fs.get_calls().is_empty(), "FS も触らない");
+        assert_eq!(
+            config_store.load().last_compress_format,
+            None,
+            "キャンセルで前回形式を書き換えてはいけない"
+        );
+    }
+
     #[test]
     fn test_handle_toggle_registered_folder_remove() {
         let (mut state, _dialog_service, _fs) = setup_test_state();
