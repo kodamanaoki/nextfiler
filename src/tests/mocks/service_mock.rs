@@ -151,6 +151,9 @@ pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub confirm_results: Arc<Mutex<VecDeque<bool>>>,
     pub rename_results: Arc<Mutex<VecDeque<Option<String>>>>,
+    /// 単一リネームダイアログに渡された現在名の記録（#1274 の `..` 除外の検証用）。
+    /// 「開いたかどうか」を戻り値の積み残しではなく呼び出し列で観測する。
+    pub rename_calls: Arc<Mutex<Vec<String>>>,
     pub delete_confirm_results: Arc<Mutex<VecDeque<bool>>>,
     /// 直近の削除確認ダイアログに渡された表示名一覧（実名が渡ることの検証用）。
     pub delete_confirm_names: Arc<Mutex<Vec<String>>>,
@@ -209,6 +212,7 @@ impl MockDialogService {
             error_calls: Arc::new(Mutex::new(Vec::new())),
             confirm_results: Arc::new(Mutex::new(VecDeque::new())),
             rename_results: Arc::new(Mutex::new(VecDeque::new())),
+            rename_calls: Arc::new(Mutex::new(Vec::new())),
             delete_confirm_results: Arc::new(Mutex::new(VecDeque::new())),
             delete_confirm_names: Arc::new(Mutex::new(Vec::new())),
             delete_confirm_permanent: Arc::new(Mutex::new(None)),
@@ -371,7 +375,7 @@ impl DialogService for MockDialogService {
     fn show_rename_dialog(
         &self,
         _parent: HWND,
-        _current_name: &str,
+        current_name: &str,
         _history: Vec<String>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
@@ -379,6 +383,10 @@ impl DialogService for MockDialogService {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
     ) -> anyhow::Result<Option<String>> {
+        self.rename_calls
+            .lock()
+            .unwrap()
+            .push(current_name.to_string());
         Ok(self.rename_results.lock().unwrap().pop_front().flatten())
     }
 

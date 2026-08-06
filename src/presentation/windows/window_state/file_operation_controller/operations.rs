@@ -568,10 +568,11 @@ impl FileOperationController {
         permanent: bool,
     ) {
         // `..`（`ParentDir`）を落とす。`..` の `FileItem` は **path が親フォルダー自身**なので、
-        // 通すとカレントの親フォルダーを削除してしまう。チェックでは `..` を選べないが、
-        // `get_selected_items` はチェック 0 件のときフォーカス行へフォールバックするため、
-        // `..` にフォーカスがあるとここへ到達する（#935 の一括リネームと同じ穴）。恒久削除
-        // （#862）ではごみ箱にも残らず取り返しがつかないため、入口で落とす。
+        // 通すとカレントの親フォルダーを削除してしまう。選択経由の対象は
+        // [`Pane::get_selected_file_items`] が中央で落とす（#1274）が、この関数は重複ファイル
+        // 検索（#879）の結果ダイアログからも呼ばれる——**選択とは別のソース**なので中央の
+        // フィルタが効かない。恒久削除（#862）はごみ箱にも残らず取り返しがつかないため、
+        // 別ソースの経路にもガードを残す。`(パス, 表示名)` しか無い層なので判定は名前で行う。
         let items: Vec<(PathBuf, String)> =
             items.into_iter().filter(|(_, name)| name != "..").collect();
         if items.is_empty() {
@@ -895,10 +896,9 @@ impl FileOperationController {
     fn open_batch_rename(state: &mut WindowState, items: Vec<(PathBuf, String)>, window: HWND) {
         // 親ディレクトリ（`..`）を対象から外す。`..` の `FileItem` は **path が親ディレクトリ
         // 自身**（`local_filesystem/query.rs` の合成）なので、これを通すとカレントの親フォルダー
-        // を改名できてしまう。チェックでは `..` を選べない（`select_all` / `toggle_selection` が
-        // 除外する）が、`get_selected_items` はチェック 0 件のときフォーカス行へフォールバック
-        // するため、`..` にフォーカスがあるとここへ到達する。この UI の対象は「カレント
-        // フォルダー内の選択ファイル」なので、入口で落とす。
+        // を改名できてしまう。選択経由の対象は [`Pane::get_selected_file_items`] が中央で落とす
+        // （#1274）。この UI の対象は「カレントフォルダー内の選択ファイル」で、`items` を組み立てて
+        // 直接呼ぶ経路が増えても不変なので、入口側のガードも残す。
         let items: Vec<(PathBuf, String)> =
             items.into_iter().filter(|(_, name)| name != "..").collect();
         if items.is_empty() {
@@ -1389,10 +1389,18 @@ impl FileOperationController {
             .get_current_path()
             .fs_boundary_path();
 
+        // 対象が空なら「ローカル限定」の警告へ落とさず no-op で戻る（#1274）。`..` にカーソルが
+        // あるだけの状態は中央フィルタで対象が空になる常態で、そのまま流すとローカルフォルダー
+        // にいるのに「ここでは作れない」という誤った理由を通知することになる。
+        let targets = Self::get_selected_items(state);
+        if targets.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
         // 対象が非ローカル（クラウド／アーカイブ／疑似 FS）なら `plan_shortcuts` が空を返す。
         // 宛先不可と合わせて、同じ「ローカル限定」の警告で返す。
         let items = if Self::local_physical_dest_ok(state, active_idx) {
-            let targets = Self::get_selected_items(state);
             Self::plan_shortcuts(dest_fs.as_ref(), &dest_dir, &targets)
         } else {
             Vec::new()
@@ -1784,6 +1792,16 @@ impl FileOperationController {
     pub fn handle_clipboard_transfer(state: &mut WindowState, cut: bool) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
+
+        // 対象が空なら capability 判定へ落とさず no-op で戻る（#1274）。`..` にカーソルがある
+        // だけの状態は中央フィルタで対象が空になる**常態**なので、そのまま下へ流すと
+        // `drag_source_local_paths` / `drag_source_virtual_entries` が「載せられない」と同じ
+        // `None` を返し、**ローカルフォルダーにいるのに**「ローカル限定」「コピー非対応」という
+        // 誤った理由で警告してしまう。空はここで分ける。
+        if Self::get_selected_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
 
         if let Some(paths) = Self::drag_source_local_paths(state) {
             // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
@@ -2625,6 +2643,10 @@ impl FileOperationController {
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
         let items = Self::get_selected_items(state);
         if items.is_empty() {
+            // `..` にカーソルがあるだけの状態がここへ来る（#1274）。フォルダーを開いた直後の
+            // 常態なので、メニューから来たときにフォーカスを一覧へ戻さないと「メニューを閉じた
+            // だけで操作不能」に見える。他の早期 return と揃える。
+            LayoutController::restore_focus(state);
             return;
         }
 
@@ -2828,6 +2850,9 @@ impl FileOperationController {
     pub fn handle_restore_items(state: &mut WindowState, window: HWND) {
         let paths = Self::get_selected_paths(state);
         if paths.is_empty() {
+            // 圧縮（#1274）と同じ理由でフォーカスを戻す。ごみ箱の一覧でも `..` にカーソルが
+            // あるだけの状態がここへ来る。
+            LayoutController::restore_focus(state);
             return;
         }
 
