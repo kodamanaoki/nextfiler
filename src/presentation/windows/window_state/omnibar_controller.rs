@@ -229,6 +229,8 @@ impl OmnibarController {
         };
         state.ui.ui_components.breadcrumb_flyout = Some(BreadcrumbFlyoutPending {
             job_id,
+            // 押したタブを覚える。列挙待ちの間にタブ／ペインを切り替えられるため（レビュー指摘）。
+            view_id: state.ui.pane_manager.panes[active_idx].active_tab().view_id,
             segment_index,
             target,
             anchor,
@@ -241,9 +243,9 @@ impl OmnibarController {
 
     /// 子フォルダーの列挙が終わったとき（`ExpansionTarget::BreadcrumbFlyout` 宛の完了通知）。
     ///
-    /// 取得中にユーザーは別の場所へ移れるので、**投入したジョブか**・**同じセグメントが今も同じ
-    /// 場所を指しているか**・**まだパンくずモードか**を確かめてから開く。どれかが崩れていれば
-    /// 結果を捨てる（押した覚えのない場所の一覧が突然開くのを防ぐ）。
+    /// 取得中にユーザーは別の場所へ移れるので、**投入したジョブか**・**押したタブのままか**・
+    /// **同じセグメントが今も同じ場所を指しているか**・**まだパンくずモードか**を確かめてから
+    /// 開く。どれかが崩れていれば結果を捨てる（押した覚えのない場所の一覧が突然開くのを防ぐ）。
     pub fn on_breadcrumb_children_ready(
         state: &mut WindowState,
         window: HWND,
@@ -264,14 +266,20 @@ impl OmnibarController {
         if state.ui.ui_components.omnibar_mode.uses_edit_control() {
             return;
         }
-        let still_same = state
+        // 押したタブと今のアクティブタブ、押した階層と今のセグメントの両方を照合する。
+        let active_view = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .map(|pane| pane.active_tab().view_id);
+        let segment_now = state
             .ui
             .ui_components
             .breadcrumb_bar
             .as_ref()
-            .and_then(|bc| bc.segment_target(pending.segment_index))
-            .is_some_and(|now| now == pending.target);
-        if !still_same {
+            .and_then(|bc| bc.segment_target(pending.segment_index));
+        if !pending.still_targets(active_view, segment_now.as_ref()) {
             return;
         }
         // 列挙の失敗（アクセス拒否・通信断）は**空一覧として扱わない**。「サブフォルダーは

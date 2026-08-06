@@ -79,16 +79,91 @@ pub struct UIComponents {
 /// 取得中のパンくずフライアウト要求（#825）。
 ///
 /// 子一覧は FS への I/O なので、押してから届くまでにユーザーは別の場所へ移れる。届いた結果を
-/// そのまま出すと「押した覚えのない場所の一覧」が開くため、**投入したジョブと投入時点の対象**を
-/// 覚えて照合する。`job_id` だけでは足りない（同じセグメント番号が別のフォルダーを指すように
-/// なるため）ので、対象パスも併せて確かめる。
+/// そのまま出すと「押した覚えのない場所の一覧」が開くため、**投入したジョブ・投入元のタブ・
+/// 投入時点の対象**を覚えて照合する。3 つとも要る:
+///
+/// - `job_id` … どの要求の結果かの識別。
+/// - `view_id` … 押した**タブ**の同定。パンくずは常にアクティブタブを映す 1 本の帯なので、
+///   列挙待ちの間にタブやペインを切り替えられる。
+/// - `target` … 同じセグメント番号が別のフォルダーを指すようになる場合の検出。
+///
+/// `target` だけでは足りない。`C:\Users\A` で `C:\Users` のシェブロンを押し、完了前に
+/// `C:\Users\B` の別タブ／別ペインへ切り替えると、同じ添字が同じ祖先を指したまま照合が通り、
+/// 切り替えた先で突然フライアウトが開いて選択もそちらへ適用されてしまう。
 pub struct BreadcrumbFlyoutPending {
     /// 投入した列挙ジョブ。到着した完了通知がこの要求のものかを識別する。
     pub job_id: crate::application::job_manager::JobId,
+    /// 投入元のタブ（`Tab::view_id` はタブ生成時に発行される一意な ID なので、ペインとタブの
+    /// 両方をこれ 1 つで同定できる）。
+    pub view_id: crate::application::roles_updater::ViewId,
     /// 子を出す対象セグメントの絶対インデックス。
     pub segment_index: usize,
     /// 投入時点の対象パス。届いた時点で同じセグメントが別の場所を指していたら捨てる。
     pub target: crate::domain::virtual_path::VirtualPath,
     /// メニューを開くスクリーン座標（押されたシェブロンの左下）。
     pub anchor: (i32, i32),
+}
+
+impl BreadcrumbFlyoutPending {
+    /// 押したときと同じタブ・同じ場所のままか（`job_id` の一致を確認した後に使う）。
+    ///
+    /// 引数はどちらも**現在**の値で、`None`（アクティブタブが取れない／セグメントが消えた）は
+    /// 不一致として扱う。
+    pub fn still_targets(
+        &self,
+        view_id: Option<crate::application::roles_updater::ViewId>,
+        segment_target: Option<&crate::domain::virtual_path::VirtualPath>,
+    ) -> bool {
+        view_id == Some(self.view_id) && segment_target == Some(&self.target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BreadcrumbFlyoutPending;
+    use crate::application::job_manager::JobId;
+    use crate::application::roles_updater::ViewId;
+    use crate::domain::virtual_path::VirtualPath;
+
+    fn users() -> VirtualPath {
+        VirtualPath::from_string(r"C:\Users")
+    }
+
+    /// `C:\Users\A` のタブで `C:\Users` のシェブロンを押した状態。
+    fn pending() -> BreadcrumbFlyoutPending {
+        BreadcrumbFlyoutPending {
+            job_id: JobId::from_raw(7),
+            view_id: ViewId(1),
+            segment_index: 2,
+            target: users(),
+            anchor: (10, 20),
+        }
+    }
+
+    #[test]
+    fn the_same_tab_at_the_same_place_is_accepted() {
+        assert!(pending().still_targets(Some(ViewId(1)), Some(&users())));
+    }
+
+    #[test]
+    fn switching_to_a_tab_that_shares_the_ancestor_is_rejected() {
+        // `C:\Users\A` で押し、完了前に `C:\Users\B` の別タブ／別ペインへ切り替えた場合。
+        // 同じ添字が同じ祖先（`C:\Users`）を指したままなので**パスの照合だけでは通ってしまう**。
+        // 通すと、切り替えた先で押した覚えのないフライアウトが開き、選択もそちらへ適用される。
+        assert!(!pending().still_targets(Some(ViewId(2)), Some(&users())));
+    }
+
+    #[test]
+    fn navigating_the_same_tab_elsewhere_is_rejected() {
+        // 同じタブのまま別階層へ移り、その添字が別の場所を指すようになった場合。
+        let other = VirtualPath::from_string(r"C:\Windows");
+        assert!(!pending().still_targets(Some(ViewId(1)), Some(&other)));
+    }
+
+    #[test]
+    fn a_missing_tab_or_segment_is_rejected() {
+        // アクティブタブが取れない／セグメントが溢れて消えたときは採用しない。
+        assert!(!pending().still_targets(None, Some(&users())));
+        assert!(!pending().still_targets(Some(ViewId(1)), None));
+    }
 }
