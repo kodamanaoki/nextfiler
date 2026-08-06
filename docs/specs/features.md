@@ -26,10 +26,10 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 各ストレージの詳細仕様: [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md) / [圧縮形式プロバイダー](../development/archive_providers.md) / [認証](auth/overview.md)
 
 なお、アーカイブの**ブラウズ**は上記の全形式に対応しますが、作成・展開はその一部だけです。
-[圧縮](operations/commands.md#圧縮) コマンドが作れるのは ZIP / 7z / TAR / TAR+gzip /
-TAR+bzip2 / TAR+xz / TAR+zstd の 7 形式（作成時にドロップダウンで選択、前回選択を記憶）、
-[展開](operations/commands.md#展開) コマンドが読めるのは ZIP のみです。どちらも対象はローカル
-ファイルシステムに限られます。
+[圧縮](operations/commands.md#圧縮) コマンドが作れるのも [展開](operations/commands.md#展開)
+コマンドが読めるのも、ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz / TAR+zstd の同じ 7 形式です
+（圧縮時はドロップダウンで選択し、前回選択を記憶します）。どちらも対象はローカルファイル
+システムに限られます。
 
 ---
 

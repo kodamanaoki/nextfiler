@@ -412,6 +412,7 @@ menu-box-logout = Box Lo&gout
 error-archive = Archive error: {$message}
 archive-nested-too-large = The nested archive is too large to open (limit {$limit} MB): {$name}
 error-archive-entry-too-large = The archive entry exceeds the read limit: {$name}
+error-archive-format-unsupported = Extraction does not support this archive format: {$name}. Open the archive to browse it and copy the contents out.
 error-config = Configuration error: {$message}
 error-sharepoint = SharePoint error occurred: {$message}
 error-onedrive = OneDrive error occurred: {$message}

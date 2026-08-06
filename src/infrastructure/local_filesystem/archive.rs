@@ -287,11 +287,278 @@ pub fn compress_items(
     }
 }
 
-/// アーカイブを展開する。
+/// 全形式の展開が共有する文脈。
+struct ExtractContext<'a> {
+    /// 展開先ディレクトリ。
+    dest: &'a Path,
+    /// 進捗表示の分母。**ディレクトリエントリも含む**書庫内の総エントリ数（ZIP 専用
+    /// だったころの `ZipArchive::len()` と同じ数え方）。
+    total_items: usize,
+    progress_callback: ProgressCallback<'a>,
+    cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+/// 書庫内の名前を展開先の実パスへ落とす。展開先の外を指す名前は `None`。
 ///
-/// **ZIP 専用のまま**である（#866 で対応したのは作成側だけ）。ZIP 以外の形式は、一覧から
-/// `archive://` として開いて中身をコピーする経路なら扱える。展開コマンド自体の多形式化は
-/// 別 Issue。
+/// `..` や絶対パス・ドライブ文字を含むエントリ名で展開先の外へ書かせる攻撃（zip-slip）を
+/// 防ぐ。ZIP では `zip` クレートの `enclosed_name()` が同じ検査をしていたが、tar と 7z の
+/// クレートは生の名前をそのまま渡してくるので、**書き出しの手前に 1 つだけ**置いて全形式で
+/// 通す（形式ごとに書くと、足した形式で入れ忘れて穴が開く）。
+///
+/// `Component::Normal` 以外（`RootDir` / `Prefix` / `ParentDir`）を 1 つでも含めば拒否する。
+/// Windows の `Path` は `/` と `\` の双方を区切りとして分解するので、`..\..\x` のように
+/// 逆スラッシュで書かれた名前も同じ判定に掛かる。
+fn safe_out_path(dest: &Path, name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut out = dest.to_path_buf();
+    let mut pushed = false;
+    for component in Path::new(name).components() {
+        match component {
+            Component::Normal(part) => {
+                out.push(part);
+                pushed = true;
+            }
+            // `./foo` の `.` は無害なので読み飛ばす。
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    // 名前が空、または `.` だけ（展開先そのものを指す）。
+    pushed.then_some(out)
+}
+
+/// 展開先に何を作るか。「作らない」を `None` で表すとディレクトリと区別できず、tar の
+/// シンボリックリンクがリンク名のディレクトリになる。
+enum EntryBody<'a> {
+    Directory,
+    File(&'a mut dyn Read),
+    /// 実体を作らずに飛ばす。件数だけ進める。
+    Skip,
+}
+
+/// 1 エントリぶんを展開先へ書き出し、進捗を通知する。
+///
+/// 「1 エントリにつき通知 1 回・書き出した後に `processed_bytes = total_bytes = エントリの
+/// サイズ`」という通知契約は ZIP 専用だったころから進捗ダイアログ側が前提にしているので、
+/// 全形式でここを通す。
+///
+/// **飛ばしたエントリでも件数は進める**。分母は書庫内の総エントリ数なので、進めないと
+/// `processed_items` が分母に届かず、完了と判定する側（`FileOperationWindowsNotifier`）が
+/// 最後まで完了を検出できない。
+fn extract_entry(
+    ctx: &ExtractContext<'_>,
+    processed: &mut usize,
+    name: &str,
+    size: u64,
+    body: EntryBody<'_>,
+) -> Result<(), AppError> {
+    check_cancellation(ctx.cancellation_token)?;
+
+    match (safe_out_path(ctx.dest, name), body) {
+        (_, EntryBody::Skip) => {}
+        (Some(outpath), EntryBody::Directory) => {
+            std::fs::create_dir_all(&outpath).map_err(AppError::Io)?;
+        }
+        (Some(outpath), EntryBody::File(reader)) => {
+            if let Some(parent) = outpath.parent()
+                && !parent.exists()
+            {
+                std::fs::create_dir_all(parent).map_err(AppError::Io)?;
+            }
+            let mut outfile = File::create(&outpath).map_err(AppError::Io)?;
+            std::io::copy(reader, &mut outfile).map_err(AppError::Io)?;
+        }
+        (None, _) => {
+            log::warn!("展開先の外を指すエントリを飛ばしました: {name}");
+        }
+    }
+
+    *processed += 1;
+    notify_progress(
+        ctx.progress_callback,
+        ctx.total_items,
+        *processed,
+        size,
+        size,
+        name.to_string(),
+        ByteProgressScope::Item,
+    );
+    Ok(())
+}
+
+/// 展開の引数一式。形式ごとの関数は総エントリ数を自分で数えてから
+/// [`ExtractContext`] を組み立てるため、開く前の材料をまとめて受け取る。
+struct ExtractRequest<'a> {
+    src: &'a Path,
+    dest: &'a Path,
+    progress_callback: ProgressCallback<'a>,
+    cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl<'a> ExtractRequest<'a> {
+    fn context(&self, total_items: usize) -> ExtractContext<'a> {
+        ExtractContext {
+            dest: self.dest,
+            total_items,
+            progress_callback: self.progress_callback,
+            cancellation_token: self.cancellation_token,
+        }
+    }
+}
+
+fn extract_zip(req: &ExtractRequest<'_>) -> Result<(), AppError> {
+    let file = File::open(req.src).map_err(AppError::Io)?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+    // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
+    let ctx = req.context(archive.len());
+
+    let mut processed = 0;
+    for i in 0..ctx.total_items {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        let name = entry.name().to_string();
+        let size = entry.size();
+        let body = if entry.is_dir() {
+            EntryBody::Directory
+        } else {
+            EntryBody::File(&mut entry)
+        };
+        extract_entry(&ctx, &mut processed, &name, size, body)?;
+    }
+    Ok(())
+}
+
+/// 7z を展開する。
+///
+/// ディレクトリはヘッダーの一覧から先に作り、ファイル本体は `for_each_entries` の
+/// **1 パス**で書き出す。エントリごとに開き直す（`read_entry` の形）とソリッドアーカイブでは
+/// 対象へ着くまで先行エントリを毎回展開し直すことになり、エントリ数の 2 乗で効く。
+fn extract_7z(req: &ExtractRequest<'_>) -> Result<(), AppError> {
+    use sevenz_rust2::{ArchiveReader, Password};
+
+    let mut reader = ArchiveReader::open(req.src, Password::empty())
+        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+    // ヘッダーだけで全エントリが分かるので、分母は展開前に確定する。
+    let directories: Vec<String> = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|e| e.is_directory())
+        .map(|e| e.name().replace('\\', "/"))
+        .collect();
+    let ctx = req.context(reader.archive().files.len());
+
+    let mut processed = 0;
+    for name in &directories {
+        extract_entry(&ctx, &mut processed, name, 0, EntryBody::Directory)?;
+    }
+
+    // `for_each_entries` はブロック単位で回すため、コールバックからエラーで抜けられない
+    // （戻り値は「続けるか」の bool だけ）。中断理由は外へ持ち出して呼び出し後に判定する。
+    let mut failure: Option<AppError> = None;
+    reader
+        .for_each_entries(
+            &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
+                // ディレクトリは上で作成済み。二重に数えない。
+                if entry.is_directory() {
+                    return Ok(true);
+                }
+                let name = entry.name().replace('\\', "/");
+                let size = entry.size();
+                match extract_entry(&ctx, &mut processed, &name, size, EntryBody::File(body)) {
+                    Ok(()) => Ok(true),
+                    Err(e) => {
+                        failure = Some(e);
+                        Ok(false)
+                    }
+                }
+            },
+        )
+        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// tar 本体を読み出すストリームを開く。圧縮を掛けた形式はデコーダーで包む。
+///
+/// デコーダーの選択は閲覧側（`tar_provider::open_tar`）と同じにする。特に gzip は
+/// 単一メンバーの `GzDecoder`（連結メンバーを読む `MultiGzDecoder` ではない）で揃えて
+/// おかないと、同じ書庫で「一覧に見える件数」と「展開される件数」が食い違う。
+fn open_tar_stream(src: &Path, format: ArchiveFormat) -> Result<Box<dyn Read>, AppError> {
+    let file = File::open(src).map_err(AppError::Io)?;
+    Ok(match format {
+        ArchiveFormat::Tar => Box::new(file),
+        ArchiveFormat::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
+        ArchiveFormat::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
+        ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(file)),
+        ArchiveFormat::TarZst => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
+        ArchiveFormat::Zip | ArchiveFormat::SevenZ => {
+            return Err(AppError::ArchiveError(format!(
+                "not a tar-family format: {format:?}"
+            )));
+        }
+    })
+}
+
+/// tar 系を展開する。
+///
+/// tar は末尾まで読まないと件数が分からないので、**数える走査と書き出す走査の 2 周**を回す
+/// （作成側の `compress_items` と同じ形）。分母を諦めて「これまでに見た件数」を送ると
+/// `processed_items >= total_items` が毎回成立し、完了判定と進捗表示の双方が壊れる。
+/// 圧縮を掛けた形式では数える走査もストリームを最後まで復号するが、書き出しは無い。
+fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), AppError> {
+    let mut total_items = 0;
+    for entry in tar::Archive::new(open_tar_stream(req.src, format)?)
+        .entries()
+        .map_err(AppError::Io)?
+    {
+        check_cancellation(req.cancellation_token)?;
+        entry.map_err(AppError::Io)?;
+        total_items += 1;
+    }
+    let ctx = req.context(total_items);
+
+    let mut processed = 0;
+    for entry in tar::Archive::new(open_tar_stream(req.src, format)?)
+        .entries()
+        .map_err(AppError::Io)?
+    {
+        let mut entry = entry.map_err(AppError::Io)?;
+        // 名前は tar のバイト列そのままで、UTF-8 とは限らない。閲覧側と同じく lossy で読む。
+        let name = String::from_utf8_lossy(&entry.path_bytes()).replace('\\', "/");
+        let size = entry.size();
+        let entry_type = entry.header().entry_type();
+        // シンボリックリンク・ハードリンク・デバイスなどは本体を持たない。Windows では
+        // 対応する実体を作れないので飛ばすが、`extract_entry` が件数は進めるので分母とは
+        // 食い違わない。**`Directory` で飛ばしてはいけない**——リンク名のディレクトリが
+        // できてしまう。
+        let body = if entry_type.is_dir() || name.ends_with('/') {
+            EntryBody::Directory
+        } else if entry_type.is_file() {
+            EntryBody::File(&mut entry)
+        } else {
+            log::warn!("展開できない種別のエントリを飛ばしました: {name} ({entry_type:?})");
+            EntryBody::Skip
+        };
+        extract_entry(&ctx, &mut processed, &name, size, body)?;
+    }
+    Ok(())
+}
+
+/// アーカイブを展開する（#1275）。
+///
+/// 対象は**作成できる 7 形式**（[`ArchiveFormat`]）。形式は書庫のファイル名から決める
+/// （作成側は UI で選ばれた形式を明示パラメータで運ぶが、展開側には「この書庫は何か」を
+/// 名前以外に伝えるものが無い）。閲覧だけできる `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮は
+/// [`AppError::UnsupportedArchiveFormat`] になり、従来どおり `archive://` として開いて
+/// 中身をコピーする経路で扱う。
 pub fn extract_items(
     src: &Path,
     dest: &Path,
@@ -299,48 +566,29 @@ pub fn extract_items(
     progress_callback: ProgressCallback<'_>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
-    let file = std::fs::File::open(src).map_err(AppError::Io)?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
-    let total_files = archive.len();
+    let file_name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let format = ArchiveFormat::from_file_name(&file_name)
+        .ok_or_else(|| AppError::UnsupportedArchiveFormat(file_name.clone()))?;
 
-    for i in 0..total_files {
-        check_cancellation(cancellation_token)?;
+    let req = ExtractRequest {
+        src,
+        dest,
+        progress_callback,
+        cancellation_token,
+    };
 
-        let mut file = archive
-            .by_index(i)
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-        let name = file.name().to_string();
-        let file_size = file.size();
-
-        let outpath = match file.enclosed_name() {
-            Some(path) => dest.join(path),
-            None => continue,
-        };
-
-        if file.name().ends_with('/') {
-            std::fs::create_dir_all(&outpath).map_err(AppError::Io)?;
-        } else {
-            if let Some(p) = outpath.parent()
-                && !p.exists()
-            {
-                std::fs::create_dir_all(p).map_err(AppError::Io)?;
-            }
-            let mut outfile = std::fs::File::create(&outpath).map_err(AppError::Io)?;
-            std::io::copy(&mut file, &mut outfile).map_err(AppError::Io)?;
-        }
-
-        notify_progress(
-            progress_callback,
-            total_files,
-            i + 1,
-            file_size,
-            file_size,
-            name,
-            ByteProgressScope::Item,
-        );
+    match format {
+        ArchiveFormat::Zip => extract_zip(&req),
+        ArchiveFormat::SevenZ => extract_7z(&req),
+        ArchiveFormat::Tar
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarBz2
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarZst => extract_tar(&req, format),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -503,6 +751,401 @@ mod tests {
 
         assert_eq!(fs::read_to_string(extracted_file1).unwrap(), "Content 1");
         assert_eq!(fs::read_to_string(extracted_file2).unwrap(), "Content 2");
+    }
+
+    /// 展開先へ復元されたツリーが `make_source_tree` と一致することを確かめる。
+    fn assert_source_tree_extracted(dest: &Path, format: ArchiveFormat) {
+        for (rel, expected) in [
+            ("src/file1.txt", "Content 1"),
+            ("src/sub/file2.txt", "Content 2"),
+        ] {
+            let path = dest.join(rel.replace('/', "\\"));
+            assert!(path.exists(), "{format:?}: {rel} が展開されていない");
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                expected,
+                "{format:?}: {rel} の内容が違う"
+            );
+        }
+        assert!(
+            dest.join("src").join("sub").is_dir(),
+            "{format:?}: ディレクトリ構造が復元されていない"
+        );
+    }
+
+    /// 作成できる全形式が展開コマンドで元のツリーへ戻せる（#1275 の受け入れ基準）。
+    ///
+    /// `ArchiveFormat::ALL` を回すので、形式を 1 行足せばこの検査も自動で広がる。
+    #[test]
+    fn extract_round_trips_for_every_created_format() {
+        for format in ArchiveFormat::ALL {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let src_dir = make_source_tree(temp_dir.path());
+            let archive_path = temp_dir.path().join(format!("test.{}", format.extension()));
+            let dest_dir = temp_dir.path().join("dest");
+            fs::create_dir_all(&dest_dir).unwrap();
+
+            compress_items(
+                std::slice::from_ref(&src_dir),
+                &archive_path,
+                *format,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+
+            extract_items(&archive_path, &dest_dir, None, None, None)
+                .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+
+            assert_source_tree_extracted(&dest_dir, *format);
+        }
+    }
+
+    /// 空ファイルと空ディレクトリも復元される。
+    ///
+    /// 本体を持たないエントリは形式ごとに扱いが分かれる（7z は `for_each_entries` が
+    /// ストリームのあるエントリしか回さない可能性がある）。通常のツリーだけで確かめると、
+    /// 取りこぼしても緑のままになる。進捗が分母へ到達することも同時に見る。
+    #[test]
+    fn extract_restores_empty_files_and_directories_for_every_format() {
+        for format in ArchiveFormat::ALL {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let src_dir = temp_dir.path().join("src");
+            fs::create_dir_all(src_dir.join("emptydir")).unwrap();
+            fs::write(src_dir.join("empty.txt"), b"").unwrap();
+            fs::write(src_dir.join("filled.txt"), b"x").unwrap();
+
+            let archive_path = temp_dir.path().join(format!("test.{}", format.extension()));
+            let dest_dir = temp_dir.path().join("dest");
+            fs::create_dir_all(&dest_dir).unwrap();
+
+            compress_items(
+                std::slice::from_ref(&src_dir),
+                &archive_path,
+                *format,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+
+            let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+            extract_items(
+                &archive_path,
+                &dest_dir,
+                None,
+                Some(&|info: ProgressInfo| {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push((info.total_items, info.processed_items));
+                }),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+
+            let empty = dest_dir.join("src").join("empty.txt");
+            assert!(empty.is_file(), "{format:?}: 空ファイルが復元されていない");
+            assert_eq!(
+                empty.metadata().unwrap().len(),
+                0,
+                "{format:?}: 空ファイルのサイズが 0 でない"
+            );
+            assert!(
+                dest_dir.join("src").join("emptydir").is_dir(),
+                "{format:?}: 空ディレクトリが復元されていない"
+            );
+
+            let events = events.into_inner().unwrap();
+            let (total, _) = events[0];
+            assert_eq!(
+                events.last().copied(),
+                Some((total, total)),
+                "{format:?}: 本体の無いエントリを取りこぼすと分母へ到達しない: {events:?}"
+            );
+        }
+    }
+
+    /// 別名拡張子（`.tgz` など）の書庫も展開できる。形式は名前からしか決められないので、
+    /// 閲覧側が開ける綴りを展開側が取りこぼすと「見えるのに展開できない」が生まれる。
+    #[test]
+    fn extract_accepts_alias_extensions() {
+        let mut checked = 0;
+        for format in ArchiveFormat::ALL {
+            for alias in &format.extensions()[1..] {
+                let temp_dir = tempfile::tempdir().unwrap();
+                let src_dir = make_source_tree(temp_dir.path());
+                let archive_path = temp_dir.path().join(format!("test.{alias}"));
+                let dest_dir = temp_dir.path().join("dest");
+                fs::create_dir_all(&dest_dir).unwrap();
+
+                compress_items(
+                    std::slice::from_ref(&src_dir),
+                    &archive_path,
+                    *format,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 圧縮に失敗: {e}"));
+
+                extract_items(&archive_path, &dest_dir, None, None, None)
+                    .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 展開に失敗: {e}"));
+
+                assert_source_tree_extracted(&dest_dir, *format);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "別名を持つ形式が無い（この検査が空回りする）");
+    }
+
+    /// 作成できる形式の拡張子（別名を含む）は、すべて閲覧側プロバイダーも引き受ける。
+    ///
+    /// 展開できる形式の一覧と閲覧できる形式の一覧が食い違うと、「一覧では中が見えるのに
+    /// 展開できない」あるいはその逆になる。`ArchiveFormat` へ綴りを足したときに気付けるよう、
+    /// 両側を突き合わせておく。
+    #[test]
+    fn every_format_extension_is_also_accepted_by_the_browsing_provider() {
+        for format in ArchiveFormat::ALL {
+            let provider = reader_for(*format);
+            for ext in format.extensions() {
+                let name = PathBuf::from(format!("archive.{ext}"));
+                assert!(
+                    provider.supports(&name),
+                    "{format:?}: 閲覧側プロバイダーが .{ext} を引き受けない"
+                );
+            }
+        }
+    }
+
+    /// 展開できない形式は `UnsupportedArchiveFormat`。破損を表す `ArchiveError` と混ぜると、
+    /// 呼び出し側が「`archive://` で開けば取り出せる」と案内できない。
+    #[test]
+    fn extract_rejects_formats_it_cannot_handle() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest_dir = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        // 閲覧はできるが作成できない形式、および拡張子を持たない名前。
+        for name in ["archive.rar", "disc.iso", "old.lzh", "data.cab", "noext"] {
+            let path = temp_dir.path().join(name);
+            fs::write(&path, b"not really an archive").unwrap();
+
+            let err = extract_items(&path, &dest_dir, None, None, None)
+                .expect_err("{name}: 未対応形式は Err になるべき");
+            assert!(
+                matches!(&err, AppError::UnsupportedArchiveFormat(n) if n == name),
+                "{name}: UnsupportedArchiveFormat 以外で戻った: {err:?}"
+            );
+        }
+    }
+
+    /// 展開先の外を指すエントリ（zip-slip）は書かずに飛ばす。
+    #[test]
+    fn extract_skips_entries_that_escape_the_destination() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("evil.zip");
+        let dest_dir = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        {
+            let file = File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = SimpleFileOptions::default();
+            writer.start_file("../escaped.txt", options).unwrap();
+            writer.write_all(b"pwned").unwrap();
+            writer.start_file("safe.txt", options).unwrap();
+            writer.write_all(b"ok").unwrap();
+            writer.finish().unwrap();
+        }
+
+        // クレート側が名前を正規化していたら、この検査は zip-slip を何も試していない。
+        // 「書庫に `..` を含む名前が実在する」ことを先に確かめてから展開する。
+        let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.contains("..")),
+            "書庫に `..` を含むエントリが無い（zip-slip を試せていない）: {names:?}"
+        );
+
+        let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+        extract_items(
+            &archive_path,
+            &dest_dir,
+            None,
+            Some(&|info: ProgressInfo| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((info.total_items, info.processed_items));
+            }),
+            None,
+        )
+        .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+
+        assert!(
+            !temp_dir.path().join("escaped.txt").exists(),
+            "展開先の外へ書き出された"
+        );
+        assert!(
+            !dest_dir.join("escaped.txt").exists(),
+            "危険なエントリを展開先へ読み替えて書いてはいけない"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
+            "ok",
+            "安全なエントリは通常どおり展開される"
+        );
+
+        // 飛ばしたエントリでも件数は進む。進めないと完了判定が最後まで成立しない。
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events.last().copied(),
+            Some((2, 2)),
+            "飛ばしたぶんも数えて分母へ到達すべき: {events:?}"
+        );
+    }
+
+    /// 展開の進捗は**書庫内の総エントリ数**を分母にし、最後の通知で分母へ到達する。
+    ///
+    /// 到達しないと `processed_items >= total_items` で完了を見る側
+    /// （`FileOperationWindowsNotifier`）がスロットリングを解除できない。逆に毎回
+    /// `total_items == processed_items` を送ると 1 件目で完了扱いになる。
+    #[test]
+    fn extract_reports_progress_that_reaches_the_total_for_every_format() {
+        for format in ArchiveFormat::ALL {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let src_dir = make_source_tree(temp_dir.path());
+            let archive_path = temp_dir.path().join(format!("test.{}", format.extension()));
+            let dest_dir = temp_dir.path().join("dest");
+            fs::create_dir_all(&dest_dir).unwrap();
+
+            compress_items(
+                std::slice::from_ref(&src_dir),
+                &archive_path,
+                *format,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+
+            let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+            extract_items(
+                &archive_path,
+                &dest_dir,
+                None,
+                Some(&|info: ProgressInfo| {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push((info.total_items, info.processed_items));
+                }),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+
+            let events = events.into_inner().unwrap();
+            let (total, _) = events[0];
+            assert!(
+                total >= 2,
+                "{format:?}: 分母が小さすぎる（ファイル 2 件を含む書庫）: {events:?}"
+            );
+            assert_eq!(
+                events.len(),
+                total,
+                "{format:?}: 通知はエントリ 1 件につき 1 回: {events:?}"
+            );
+            for (i, (t, p)) in events.iter().enumerate() {
+                assert_eq!(*t, total, "{format:?}: 分母が途中で変わった: {events:?}");
+                assert_eq!(
+                    *p,
+                    i + 1,
+                    "{format:?}: 件数は 1 ずつ単調に進むべき: {events:?}"
+                );
+            }
+            assert_eq!(
+                events.last().copied(),
+                Some((total, total)),
+                "{format:?}: 最後の通知で分母へ到達すべき"
+            );
+        }
+    }
+
+    /// キャンセル済みのトークンを渡したら、どの形式でも 1 件も書かずに
+    /// `OperationCancelled` で戻る。
+    #[test]
+    fn extract_honors_cancellation_for_every_format() {
+        for format in ArchiveFormat::ALL {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let src_dir = make_source_tree(temp_dir.path());
+            let archive_path = temp_dir.path().join(format!("test.{}", format.extension()));
+            let dest_dir = temp_dir.path().join("dest");
+            fs::create_dir_all(&dest_dir).unwrap();
+
+            compress_items(
+                std::slice::from_ref(&src_dir),
+                &archive_path,
+                *format,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+
+            let token = std::sync::atomic::AtomicBool::new(true);
+            let err = extract_items(&archive_path, &dest_dir, None, None, Some(&token))
+                .expect_err("キャンセル済みなら Err になるべき");
+
+            assert!(
+                matches!(err, AppError::OperationCancelled),
+                "{format:?}: OperationCancelled 以外で戻った: {err}"
+            );
+            assert_eq!(
+                fs::read_dir(&dest_dir).unwrap().count(),
+                0,
+                "{format:?}: キャンセル済みなら 1 件も書かれない"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_out_path_rejects_names_that_escape_the_destination() {
+        let dest = Path::new("C:\\dest");
+
+        for name in [
+            "../escaped.txt",
+            "sub/../../escaped.txt",
+            "..\\escaped.txt",
+            "/absolute.txt",
+            "C:\\absolute.txt",
+            "",
+            ".",
+        ] {
+            assert_eq!(
+                safe_out_path(dest, name),
+                None,
+                "{name:?}: 展開先の外を指す／実体を持たない名前は拒否すべき"
+            );
+        }
+
+        assert_eq!(
+            safe_out_path(dest, "sub/file.txt"),
+            Some(dest.join("sub").join("file.txt"))
+        );
+        assert_eq!(
+            safe_out_path(dest, "./sub/file.txt"),
+            Some(dest.join("sub").join("file.txt")),
+            "先頭の `./` は無害なので読み飛ばす"
+        );
+        assert_eq!(
+            safe_out_path(dest, "trailing/"),
+            Some(dest.join("trailing")),
+            "ディレクトリエントリの末尾 `/` は落ちる"
+        );
     }
 
     /// 進捗通知の契約（開始 → 完了の 2 回）は形式を問わず同じ。ZIP だけで確かめると、

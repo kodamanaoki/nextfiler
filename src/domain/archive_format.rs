@@ -15,8 +15,12 @@ use crate::domain::file_system::NameEquivalence;
 /// も型検査を通ってしまう（`ALL` は単なる配列リテラルなので網羅を強制できない）。マクロで
 /// 同じ定義から展開することで、ここに 1 行足せば一覧・拡張子・ラベル・それらを回す
 /// テストがすべて追随する。
+///
+/// `| "別名"` を続けると**判定にだけ使う別名拡張子**になる（`.tar.gz` に対する `.tgz` など）。
+/// 作成時に付ける名前と形式コンボの表示は常に主拡張子（先頭）で、別名は
+/// [`from_file_name`](ArchiveFormat::from_file_name) の入力側だけに効く。
 macro_rules! archive_formats {
-    ($( $variant:ident => $ext:literal , $label:literal );* $(;)?) => {
+    ($( $variant:ident => $ext:literal $(| $alias:literal)* , $label:literal );* $(;)?) => {
         /// 圧縮コマンドで作成できるアーカイブ形式。
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum ArchiveFormat {
@@ -32,6 +36,11 @@ macro_rules! archive_formats {
                 match self { $( ArchiveFormat::$variant => $ext, )* }
             }
 
+            /// この形式として受け付ける拡張子すべて。**先頭が主拡張子**で、以降は別名。
+            pub const fn extensions(self) -> &'static [&'static str] {
+                match self { $( ArchiveFormat::$variant => &[$ext $(, $alias)*], )* }
+            }
+
             /// 形式選択コンボボックスに出す表示名。形式名は固有名詞なので翻訳しない。
             pub const fn label(self) -> &'static str {
                 match self { $( ArchiveFormat::$variant => $label, )* }
@@ -40,14 +49,17 @@ macro_rules! archive_formats {
     };
 }
 
+// 別名は**閲覧側プロバイダーが引き受ける綴りだけ**を載せる（`tar_provider` の
+// `supported_extensions` と同じ集合）。片側にしか無い綴りを足すと「作れるのに開けない」
+// あるいはその逆が生まれる。`.tar.zst` に別名が無いのは閲覧側に `.tzst` が無いため。
 archive_formats! {
-    Zip    => "zip",     "ZIP (.zip)";
-    SevenZ => "7z",      "7z (.7z)";
-    Tar    => "tar",     "TAR (.tar)";
-    TarGz  => "tar.gz",  "TAR + gzip (.tar.gz)";
-    TarBz2 => "tar.bz2", "TAR + bzip2 (.tar.bz2)";
-    TarXz  => "tar.xz",  "TAR + xz (.tar.xz)";
-    TarZst => "tar.zst", "TAR + zstd (.tar.zst)";
+    Zip    => "zip",               "ZIP (.zip)";
+    SevenZ => "7z",                "7z (.7z)";
+    Tar    => "tar",               "TAR (.tar)";
+    TarGz  => "tar.gz"  | "tgz",   "TAR + gzip (.tar.gz)";
+    TarBz2 => "tar.bz2" | "tbz2",  "TAR + bzip2 (.tar.bz2)";
+    TarXz  => "tar.xz"  | "txz",   "TAR + xz (.tar.xz)";
+    TarZst => "tar.zst",           "TAR + zstd (.tar.zst)";
 }
 
 impl Default for ArchiveFormat {
@@ -72,23 +84,33 @@ impl ArchiveFormat {
         Self::ALL.iter().copied().find(|f| f.config_key() == key)
     }
 
-    /// ファイル名の拡張子から形式を判定する。大文字小文字は区別しない。
+    /// ファイル名の拡張子から形式と、**実際に一致した拡張子**を返す。大文字小文字は区別しない。
     ///
     /// `.tar.gz` と `.tar` のように一方が他方の接尾辞になる組み合わせがあるため、
     /// **一致した中で最も長い拡張子**を採る。`foo.tar.gz` は `.tar` では終わらないので
     /// 現在の一覧では実際には競合しないが、`.gz` 単体を将来足したときに黙って壊れないよう
     /// 長さで決めておく。
-    pub fn from_file_name(name: &str) -> Option<Self> {
+    ///
+    /// 主拡張子ではなく一致した綴りを返すのは、`data.tgz` のような別名から
+    /// [`replace_extension`](Self::replace_extension) が剥がす長さを決めるため。主拡張子の
+    /// 長さ（`tar.gz` = 6）で切ると別名（`tgz` = 3）では名前本体まで削れる。
+    pub fn matched_extension(name: &str) -> Option<(Self, &'static str)> {
         let lower = name.to_lowercase();
         Self::ALL
             .iter()
             .copied()
-            .filter(|f| {
-                let suffix = format!(".{}", f.extension());
+            .flat_map(|f| f.extensions().iter().map(move |ext| (f, *ext)))
+            .filter(|(_, ext)| {
+                let suffix = format!(".{ext}");
                 // 拡張子だけのファイル名（`.zip`）は「名前が空」なので形式とみなさない。
                 lower.len() > suffix.len() && lower.ends_with(&suffix)
             })
-            .max_by_key(|f| f.extension().len())
+            .max_by_key(|(_, ext)| ext.len())
+    }
+
+    /// ファイル名の拡張子から形式を判定する。大文字小文字は区別しない。
+    pub fn from_file_name(name: &str) -> Option<Self> {
+        Self::matched_extension(name).map(|(format, _)| format)
     }
 
     /// 圧縮ダイアログの確定時に、実際に使う形式を決める（#866）。
@@ -108,9 +130,12 @@ impl ArchiveFormat {
     /// 既知の作成可能形式の拡張子で終わっているときだけ剥がし、それ以外は末尾へ足す。
     /// `report.2026` のような「拡張子に見えるが形式ではない」末尾を削らないための規則で、
     /// 形式コンボの選択変更で名前欄を書き換えるときに使う。
+    ///
+    /// 剥がす長さは**一致した綴り**から決める。別名（`data.tgz`）を主拡張子の長さで切ると
+    /// 名前本体まで削れる。付け直すのは常に主拡張子なので `data.tgz` → `data.tar.gz`。
     pub fn replace_extension(self, name: &str) -> String {
-        let stem = match Self::from_file_name(name) {
-            Some(current) => &name[..name.len() - current.extension().len() - 1],
+        let stem = match Self::matched_extension(name) {
+            Some((_, matched)) => &name[..name.len() - matched.len() - 1],
             None => name,
         };
         format!("{}.{}", stem, self.extension())
@@ -172,7 +197,27 @@ mod tests {
                     "{a:?} と {b:?} の拡張子が重複"
                 );
                 assert_ne!(a.label(), b.label(), "{a:?} と {b:?} のラベルが重複");
+                for ext in a.extensions() {
+                    assert!(
+                        !b.extensions().contains(ext),
+                        "{a:?} と {b:?} が拡張子 {ext} を取り合う（別名を含めて一意でないと \
+                         from_file_name の判定が宣言順に依存する）"
+                    );
+                }
             }
+        }
+    }
+
+    /// 主拡張子は必ず `extensions()` の先頭。別名を足したときにここが入れ替わると、
+    /// 作成時に付く名前が黙って別名側になる。
+    #[test]
+    fn extensions_start_with_the_primary_extension() {
+        for f in ArchiveFormat::ALL {
+            assert_eq!(
+                f.extensions().first().copied(),
+                Some(f.extension()),
+                "{f:?}: extensions() の先頭が主拡張子でない"
+            );
         }
     }
 
@@ -218,6 +263,53 @@ mod tests {
                 Some(*f),
                 "{name}: 大文字でも同じ形式になるべき"
             );
+        }
+    }
+
+    /// 別名拡張子（`.tgz` など）も同じ形式として判定される。宣言に別名を足せば自動で広がる。
+    #[test]
+    fn from_file_name_detects_alias_extensions() {
+        let mut checked = 0;
+        for f in ArchiveFormat::ALL {
+            for alias in &f.extensions()[1..] {
+                let name = format!("archive.{alias}");
+                assert_eq!(
+                    ArchiveFormat::from_file_name(&name),
+                    Some(*f),
+                    "{name}: 別名から形式を判定できない"
+                );
+                assert_eq!(
+                    ArchiveFormat::from_file_name(&name.to_uppercase()),
+                    Some(*f),
+                    "{name}: 別名でも大文字小文字は区別しない"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 0,
+            "別名を持つ形式が 1 つも無い（この検査が空回りする）"
+        );
+    }
+
+    /// 別名で終わる名前は、剥がす長さを**一致した綴り**から決める。主拡張子の長さで切ると
+    /// `data.tgz`（別名 3 文字）から 6 文字削って名前本体を壊す。
+    #[test]
+    fn replace_extension_strips_the_matched_alias_not_the_primary() {
+        for f in ArchiveFormat::ALL {
+            for alias in &f.extensions()[1..] {
+                let name = format!("data.{alias}");
+                assert_eq!(
+                    f.replace_extension(&name),
+                    format!("data.{}", f.extension()),
+                    "{name}: 別名から主拡張子へ正規化されるべき"
+                );
+                assert_eq!(
+                    ArchiveFormat::Zip.replace_extension(&name),
+                    "data.zip",
+                    "{name}: 別名を剥がして別形式の拡張子を付けるべき"
+                );
+            }
         }
     }
 

@@ -410,6 +410,7 @@ menu-box-logout = Box ログアウト(&B)
 error-archive = アーカイブエラーが発生しました: {$message}
 archive-nested-too-large = 内側のアーカイブが大きすぎて開けません（上限 {$limit} MB）: {$name}
 error-archive-entry-too-large = アーカイブ内の項目が読み取りの上限を超えています: {$name}
+error-archive-format-unsupported = 展開に対応していない形式です: {$name}。書庫を開いて中身をコピーすれば取り出せます。
 error-config = 設定エラーが発生しました: {$message}
 error-sharepoint = SharePointエラーが発生しました: {$message}
 error-onedrive = OneDriveエラーが発生しました: {$message}
