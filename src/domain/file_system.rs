@@ -275,6 +275,26 @@ pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     )
 }
 
+/// `a` と `b` が **同じ OS シェルバックエンド**へ項目を渡すか（#1278）。
+///
+/// [`is_same_filesystem`] では足りない場面がある。[`FileSystem::as_shell_actionable`] を
+/// **委譲する** FS があるためで、検索結果（`search://`）の `SearchFileSystem` は
+/// 基底 FS の能力をそのまま返す。FS 自身の同一性で見ると、基底がローカル実体 FS
+/// であっても「別の FS」と判定され、項目が OS のパスを持つのに弾かれてしまう。
+///
+/// 逆に「どちらも `as_shell_actionable` を持つ」だけでは緩すぎる。ごみ箱の
+/// `ShellFileSystem` もこの能力を持つが、項目のパスはシェルの解析名で
+/// 外部プロセスへ渡せる OS のパスではない。**同一インスタンスまで**見て区別する。
+pub fn is_same_shell_backend(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
+    match (a.as_shell_actionable(), b.as_shell_actionable()) {
+        (Some(x), Some(y)) => std::ptr::eq(
+            x as *const dyn ShellActionFileSystem as *const (),
+            y as *const dyn ShellActionFileSystem as *const (),
+        ),
+        _ => false,
+    }
+}
+
 /// Abstract interactions with the file system
 pub trait FileSystem: Send + Sync {
     /// List items in the directory.

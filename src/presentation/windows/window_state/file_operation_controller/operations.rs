@@ -4,7 +4,7 @@ use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::application::job_manager::DuplicateNameResolveRequest;
 use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
-use crate::domain::file_system::is_same_filesystem;
+use crate::domain::file_system::{is_same_filesystem, is_same_shell_backend};
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
@@ -1347,6 +1347,28 @@ impl FileOperationController {
         pane.get_current_path().is_physical()
             && is_same_filesystem(fs.as_ref(), state.services.file_system.as_ref())
             && fs.as_writable().is_some()
+    }
+
+    /// `pane_index` に**並んでいる項目**が、外部プロセスへ渡せる OS のパスを持つか
+    /// （#1278、`V` の登録ビューア起動）。
+    ///
+    /// [`local_physical_dest_ok`](Self::local_physical_dest_ok) と**対にして選ぶ**。
+    /// あちらは「カレントが書き込み先になれるか」で、対象がカレントフォルダー自身の
+    /// コマンド（#877 ターミナル / #882 `.lnk` 作成 / #884 テンプレート作成）用。
+    /// こちらは「一覧の項目をそのまま外部へ渡せるか」で、対象がフォーカス行のコマンド用。
+    ///
+    /// 取り違えると検索結果（`search://`）で食い違う。カレントは実体を持たない検索
+    /// ロケーションなので宛先にはなれないが、項目は実ローカルファイルなので渡せる。
+    /// 判定は [`is_same_shell_backend`] へ委ね、委譲する FS（検索）を通しつつ
+    /// ごみ箱・クラウド・アーカイブ・疑似 FS は落とす。
+    pub(crate) fn local_physical_source_ok(state: &WindowState, pane_index: usize) -> bool {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        is_same_shell_backend(
+            pane.get_current_fs().as_ref(),
+            state.services.file_system.as_ref(),
+        )
     }
 
     /// 選択項目へのショートカット（`.lnk`）をカレントフォルダーへ作成する（#882）。
