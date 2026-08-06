@@ -97,9 +97,18 @@ pub struct FlyoutChildren {
 /// 子 `FileItem` は `path` に file_id しか持たないため、`from_string` だけで組むと
 /// セグメントの表示名が落ちてパンくずが file_id を晒す。
 ///
+/// `.` / `..` は落とす。FS の列挙はこれらを**含んだまま**返し（一覧ペインは `..` で上へ戻る
+/// 導線に使う）、除外は受け取り側の責務になっている——ツリーの
+/// `handle_tree_expansion_complete` も同じ位置で落としている。ここを忘れると「サブフォルダーの
+/// 一覧」に親へ戻る項目が混ざる（実機で確認）。
+///
 /// `dirs` の並びは呼び出し元（列挙ジョブ）が決めた順をそのまま保つ。
 pub fn flyout_children(parent: &VirtualPath, dirs: &[FileItem], limit: usize) -> FlyoutChildren {
-    let entries: Vec<FlyoutEntry> = dirs
+    let listed: Vec<&FileItem> = dirs
+        .iter()
+        .filter(|dir| dir.name != "." && dir.name != "..")
+        .collect();
+    let entries: Vec<FlyoutEntry> = listed
         .iter()
         .take(limit)
         .map(|dir| {
@@ -118,7 +127,8 @@ pub fn flyout_children(parent: &VirtualPath, dirs: &[FileItem], limit: usize) ->
         })
         .collect();
     FlyoutChildren {
-        dropped: dirs.len().saturating_sub(entries.len()),
+        // 落とした件数は「上限で並べなかった数」だけを数える（`.` / `..` は元から項目ではない）。
+        dropped: listed.len().saturating_sub(entries.len()),
         entries,
     }
 }
@@ -311,6 +321,49 @@ mod tests {
         assert_eq!(children.entries.len(), 4);
         assert_eq!(children.dropped, 6);
         assert_eq!(children.entries.last().unwrap().label, "d3");
+    }
+
+    #[test]
+    fn flyout_children_drop_the_dot_entries() {
+        // FS の列挙は `..` を含んだまま返す（一覧ペインが上へ戻る導線に使う）。落とし忘れると
+        // 「サブフォルダーの一覧」に親へ戻る項目が混ざる（実機で確認した欠陥）。
+        let parent = VirtualPath::from_string(r"C:\Windows\System32");
+        let dirs = [
+            dir("..", r"C:\Windows"),
+            dir(".", r"C:\Windows\System32"),
+            dir("drivers", r"C:\Windows\System32\drivers"),
+        ];
+        let children = flyout_children(&parent, &dirs, FLYOUT_ITEM_LIMIT);
+
+        assert_eq!(
+            children
+                .entries
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["drivers"]
+        );
+        // 元から項目でないものを「上限で落とした件数」に数えない。
+        assert_eq!(children.dropped, 0);
+    }
+
+    #[test]
+    fn the_cap_counts_only_real_children() {
+        // `..` が上限の枠を食ったり、残り件数の表示を狂わせたりしないこと。
+        let parent = VirtualPath::from_string(r"C:\many");
+        let mut dirs = vec![dir("..", r"C:\")];
+        dirs.extend((0..5).map(|i| dir(&format!("d{i}"), &format!(r"C:\many\d{i}"))));
+        let children = flyout_children(&parent, &dirs, 2);
+
+        assert_eq!(
+            children
+                .entries
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d0", "d1"]
+        );
+        assert_eq!(children.dropped, 3);
     }
 
     #[test]
