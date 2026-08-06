@@ -264,6 +264,12 @@ pub struct UIState {
     /// 自分が載せたデータがまだ current のときだけフラッシュする。
     pub clipboard: crate::presentation::itemviews::clipboard::ClipboardState,
 
+    /// 拡張子別の色分けと隠しファイルの淡色表示（#865）の解決済み色表。各リストモデルへ差した
+    /// `FileColorDecorator` がここを共有参照する。テーマ再適用（`LayoutController::apply_theme_all`）
+    /// が現在のトークンと設定から中身を組み直すので、テーマ/設定が変わってもモデルの作り直しは
+    /// 要らない（次の再描画で新しい色になる）。
+    pub file_colors: crate::presentation::itemviews::file_colors::FileColorState,
+
     /// 進行中のリンク項目（`.lnk` / `.url`）参照先解決ジョブ（#1054）。`(投入元ペイン, JobId)`。
     ///
     /// 解決は応答しない参照先で待たされうるので、次の「開く」と**投入元ペインの**ナビゲーション

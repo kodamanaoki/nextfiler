@@ -18,6 +18,7 @@
 //! infrastructure 層（`SearchFileSystem`）が行う。
 
 use crate::domain::file_system::FileItem;
+use crate::domain::file_type_group::FileTypeGroup;
 use chrono::{Local, NaiveDate, TimeZone};
 use std::time::SystemTime;
 
@@ -36,76 +37,6 @@ const KEY_EMPTY: &str = "empty";
 /// [`KEY_EMPTY`] に指定できる唯一の値。将来 `empty:files`（0 バイトファイル）等を足せるよう、
 /// 値を取る形にしておく（値が違えば条件なし扱い）。
 const EMPTY_VALUE_FOLDERS: &str = "folders";
-
-/// 拡張子グループ（`type=image` 等）。Dolphin の DolphinQuery 相当。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileTypeGroup {
-    Image,
-    Audio,
-    Video,
-    Document,
-    Archive,
-    /// フォルダーのみ
-    Folder,
-    /// フォルダー以外すべて
-    File,
-}
-
-impl FileTypeGroup {
-    /// URL / Omnibar での表記。
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Image => "image",
-            Self::Audio => "audio",
-            Self::Video => "video",
-            Self::Document => "document",
-            Self::Archive => "archive",
-            Self::Folder => "folder",
-            Self::File => "file",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "image" => Some(Self::Image),
-            "audio" => Some(Self::Audio),
-            "video" => Some(Self::Video),
-            "document" => Some(Self::Document),
-            "archive" => Some(Self::Archive),
-            "folder" => Some(Self::Folder),
-            "file" => Some(Self::File),
-            _ => None,
-        }
-    }
-
-    /// このグループに属する拡張子（小文字・ドットなし）。
-    /// `Folder` / `File` は拡張子ではなく項目の種別で判定するため空。
-    fn extensions(&self) -> &'static [&'static str] {
-        match self {
-            Self::Image => &[
-                "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "svg", "ico", "heic",
-                "heif", "avif", "psd", "raw", "cr2", "nef", "arw", "dng",
-            ],
-            Self::Audio => &[
-                "mp3", "wav", "flac", "aac", "m4a", "ogg", "oga", "opus", "wma", "aiff", "aif",
-                "alac", "mid", "midi",
-            ],
-            Self::Video => &[
-                "mp4", "m4v", "mkv", "avi", "mov", "wmv", "flv", "webm", "mpg", "mpeg", "mts",
-                "m2ts", "ts", "3gp",
-            ],
-            Self::Document => &[
-                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt",
-                "ods", "odp", "csv", "epub", "html", "htm", "xml", "json",
-            ],
-            Self::Archive => &[
-                "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "lzh",
-                "lha", "cab", "iso",
-            ],
-            Self::Folder | Self::File => &[],
-        }
-    }
-}
 
 /// `type` フィルタ。拡張子グループ指定と生の拡張子指定のどちらか。
 #[derive(Debug, Clone, PartialEq, Eq)]

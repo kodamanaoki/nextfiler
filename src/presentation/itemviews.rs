@@ -8,6 +8,7 @@ pub mod columns;
 pub mod controller;
 pub mod drag_source;
 pub mod external_drop_target;
+pub mod file_colors;
 pub mod item_list_view;
 pub mod layouter;
 pub mod selection_manager;

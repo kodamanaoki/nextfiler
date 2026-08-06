@@ -164,7 +164,7 @@ pub struct ItemRoles {
 /// 列挙結果から作った基本 [`ItemRoles`] に対し、拡張子・状態・比較結果などデータソースが
 /// 列挙とは別軸にある装飾を上書きするための seam。拡張子別色分け（#865）・状態オーバーレイ
 /// （#479）・フォルダ比較マーク（#861）は、この trait を 1 つ実装して
-/// [`FileItemModel::set_decorator`] で差し込むだけで List/Grid の描画へ反映される。
+/// [`FileItemModel::set_decorators`] で差し込むだけで List/Grid の描画へ反映される。
 /// 既定（デコレータ未設定）では [`ItemRoles`] は無装飾のまま＝現行描画と完全一致する。
 ///
 /// **性能上の注意**: [`decorate`](Self::decorate) は `roles_for` 経由で `data()` が呼ばれるたびに
@@ -484,10 +484,14 @@ pub struct FileItemModel {
     /// `data()` が「場所」列テキスト（`base` 基準の相対フォルダーパス）を計算する。通常の
     /// ディレクトリ一覧では `None`（場所列なし）。
     location_base: Option<PathBuf>,
-    /// 行の描画属性（色・オーバーレイ）を後付けで解決するデコレータ（#887 拡張基盤）。`None`
-    /// （既定）では無装飾＝現行描画と完全一致。拡張子別色分け（#865）・状態オーバーレイ（#479）・
-    /// フォルダ比較マーク（#861）はここへ実装を差し込むだけで List/Grid の描画に載る。
-    decorator: Option<Arc<dyn RowDecorator>>,
+    /// 行の描画属性（色・オーバーレイ）を後付けで解決するデコレータ列（#887 拡張基盤）。空
+    /// （既定）では無装飾＝現行描画と完全一致。切り取り薄表示（#872）・拡張子別色分け（#865）・
+    /// 状態オーバーレイ（#479）・フォルダ比較マーク（#861）はここへ実装を並べるだけで
+    /// List/Grid の描画に載る。
+    ///
+    /// 単一スロットでなく列なのは、装飾の軸（色・薄表示・オーバーレイ）が互いに独立で、
+    /// 同時に 2 つ以上効かせたいため。1 つしか差せないと後から来た装飾が先客を追い出す。
+    decorators: Vec<Arc<dyn RowDecorator>>,
 }
 
 impl FileItemModel {
@@ -514,16 +518,20 @@ impl FileItemModel {
             filter: None,
             view: None,
             location_base,
-            decorator: None,
+            decorators: Vec::new(),
         }
     }
 
     /// 行の描画属性デコレータ（#887）を差し込む。以後 `data()` が返す [`ItemRoles`] は、基本ロールを
-    /// 組んだ後に [`RowDecorator::decorate`] を 1 回通す。拡張子別色分け（#865）・状態オーバーレイ
-    /// （#479）・フォルダ比較マーク（#861）はこのメソッドで装飾器を渡すだけで反映される。
-    /// `None` を渡すと無装飾（現行描画）へ戻す。
-    pub fn set_decorator(&mut self, decorator: Option<Arc<dyn RowDecorator>>) {
-        self.decorator = decorator;
+    /// 組んだ後に [`RowDecorator::decorate`] を**渡した順に**通す。切り取り薄表示（#872）・拡張子別
+    /// 色分け（#865）・状態オーバーレイ（#479）・フォルダ比較マーク（#861）はこのメソッドで装飾器を
+    /// 渡すだけで反映される。空の `Vec` を渡すと無装飾（現行描画）へ戻す。
+    ///
+    /// 同じ [`ItemRoles`] のフィールドを 2 つの装飾器が書くと**後勝ち**になる。互いに別の軸
+    /// （色 / 薄表示 / オーバーレイ）を触る装飾器を並べる前提で、衝突する組み合わせを足すときは
+    /// 順序が意味を持つことに注意する。
+    pub fn set_decorators(&mut self, decorators: Vec<Arc<dyn RowDecorator>>) {
+        self.decorators = decorators;
     }
 
     /// `order` が現在の `self.sort` で [`key_cmp`] 昇順に整列しているか（不変条件の検証用）。
@@ -749,7 +757,7 @@ impl FileItemModel {
             self.expanded.contains(&src_idx),
             self.location_base.as_deref(),
         );
-        if let Some(decorator) = &self.decorator {
+        for decorator in &self.decorators {
             decorator.decorate(item, &mut roles);
         }
         roles
@@ -1148,7 +1156,7 @@ mod tests {
             item("a.txt", FileType::File, 0, 0),
             item("b.bin", FileType::File, 0, 0),
         ]);
-        model.set_decorator(Some(Arc::new(ExtColor)));
+        model.set_decorators(vec![Arc::new(ExtColor)]);
         // a.txt は装飾される。
         let a = model.data(0).unwrap();
         assert_eq!(a.text_color, Some(0x0000_00FF));
@@ -1165,8 +1173,32 @@ mod tests {
         assert_eq!(b.text_color, None);
         assert!(b.overlays.is_empty());
         // デコレータを外すと無装飾へ戻る。
-        model.set_decorator(None);
+        model.set_decorators(Vec::new());
         assert_eq!(model.data(0).unwrap().text_color, None);
+    }
+
+    #[test]
+    fn decorators_compose_across_independent_axes() {
+        // #865: 拡張子色（text_color）と切り取り薄表示（dimmed）は別軸なので、2 つ並べたら
+        // 両方が載る。単一スロットのままだと後から差した側が先客を追い出し、色を足した
+        // 瞬間に切り取り表示が消える——この退行をここで止める。
+        struct Color;
+        impl RowDecorator for Color {
+            fn decorate(&self, _item: &FileItem, roles: &mut ItemRoles) {
+                roles.text_color = Some(0x0000_00FF);
+            }
+        }
+        struct Dim;
+        impl RowDecorator for Dim {
+            fn decorate(&self, _item: &FileItem, roles: &mut ItemRoles) {
+                roles.dimmed = true;
+            }
+        }
+        let mut model = FileItemModel::new(vec![item("a.txt", FileType::File, 0, 0)]);
+        model.set_decorators(vec![Arc::new(Color), Arc::new(Dim)]);
+        let roles = model.data(0).unwrap();
+        assert_eq!(roles.text_color, Some(0x0000_00FF));
+        assert!(roles.dimmed);
     }
 
     #[test]

@@ -43,6 +43,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューア）の登録。詳細は [1.6](#16-ビューアviewer) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャーに並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
+| `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -346,6 +347,54 @@ args = "$MF"
 `src/presentation/windows/window_state/user_command_controller.rs`（ランチャーと対象の判定）・
 `src/presentation/dialogs/settings_dialog/panel_user_commands.rs`・
 `src/presentation/dialogs/user_command_edit_dialog.rs`（設定 UI）。
+
+---
+
+### 1.8 拡張子別の色分け（file_colors）
+
+一覧の行テキスト色を拡張子グループごとに変え、隠し属性の項目を淡色で表示する（#865）。
+セクションごと無い設定ファイルは既定（内蔵パレットで色分け・隠しは淡色）として扱う。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `enabled` | `Option<bool>` | 拡張子グループごとの色分けを行うか。未設定は**有効** |
+| `dim_hidden` | `Option<bool>` | 隠し属性（`FILE_ATTRIBUTE_HIDDEN`）の項目を淡色にするか。未設定は**有効** |
+| `light` | `Option<BTreeMap<String, String>>` | ライトテーマでの色の上書き。「グループ名 → `"#RRGGBB"`」 |
+| `dark` | `Option<BTreeMap<String, String>>` | ダークテーマでの色の上書き。形式は `light` と同じ |
+
+```toml
+[file_colors]
+enabled = true
+dim_hidden = true
+
+[file_colors.light]
+executable = "#B3261E"
+archive = "#7A3E9D"
+```
+
+- グループ名は検索の `type=` フィルタと**同じ綴り**（`executable` / `archive` / `image` /
+  `video` / `audio` / `document`）。拡張子とグループの対応は `domain/file_type_group.rs` の
+  `FileTypeGroup` が単一定義として持ち、検索と色分けが共有する（表を 2 か所に持つと、
+  片方だけ更新して静かに食い違う）。`folder` / `file` は拡張子を持たない検索専用の擬似
+  グループなので、色は指定できない。
+- 書いたグループだけが内蔵既定を置き換える。**解釈できない項目はその 1 行だけを捨てる**
+  （未知のグループ名・読めない色）。enum や色を型で持つと、値 1 つの誤りで `AppConfig` 全体の
+  デシリアライズが失敗し、`ConfigRepository::load` が設定をまるごと既定へ戻してしまうため、
+  ここは文字列で保持する（`last_compress_format` と同じ理由）。
+- 既定色はライト / ダークそれぞれの下地に対し WCAG 2.1 の本文基準（4.5:1）以上のコントラストを
+  満たす。単体テスト `default_colors_are_readable_on_both_themes` が門になっており、
+  `config.toml.example` に載せた既定値との食い違いも
+  `config_example_documents_the_current_defaults` が検出する。
+- **ハイコントラスト表示中は、この設定に関わらず色分け・淡色表示とも行わない**（#905 と同じ
+  判断。コントラストを保証したい配色に、システムの想定外の色を混ぜない）。
+- `enabled` と `dim_hidden` は独立に効く。色分けを切っても隠しファイルの淡色表示は残る。
+- 反映はテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。テーマ変更と設定変更が
+  どちらもここを通るため、色表の再計算フックは 1 か所で足りる。一覧モデルは色表を `Arc` で
+  共有しているので、色が変わってもモデルの作り直しは要らない。
+
+実装: `src/domain/file_type_group.rs`（拡張子とグループの対応）・
+`src/presentation/itemviews/file_colors.rs`（色の解決と `RowDecorator`）・
+`src/presentation/windows/window_state/directory_listing_controller.rs`（モデルへの配線）。
 
 ---
 
