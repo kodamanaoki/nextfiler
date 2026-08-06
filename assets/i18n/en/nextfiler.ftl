@@ -332,6 +332,25 @@ file-type-file = {$ext} File
 file-type-file-generic = File
 file-date-unknown = ----
 
+# Group headers for grouped list view (#880)
+group-header-count = ({$count})
+group-name-digits = 0-9
+group-name-symbols = Symbols
+group-name-other = Other
+group-date-today = Today
+group-date-yesterday = Yesterday
+group-date-this-week = This week
+group-date-last-week = Last week
+group-date-this-month = This month
+group-date-this-year = This year
+group-date-older = Older
+group-date-unknown = Unknown date
+group-size-empty = 0 bytes
+group-size-small = Small (under 1 MB)
+group-size-medium = Medium (under 128 MB)
+group-size-large = Large (under 1 GB)
+group-size-huge = Huge (1 GB and over)
+
 op-duplicate-title = Duplicate
 op-copy-title = Copy to...
 op-move-title = Move to...

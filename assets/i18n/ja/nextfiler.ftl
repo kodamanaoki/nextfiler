@@ -330,6 +330,25 @@ file-type-file = {$ext} ファイル
 file-type-file-generic = ファイル
 file-date-unknown = ----
 
+# グループ表示（#880）のグループ見出し
+group-header-count = ({$count})
+group-name-digits = 0-9
+group-name-symbols = 記号
+group-name-other = その他
+group-date-today = 今日
+group-date-yesterday = 昨日
+group-date-this-week = 今週
+group-date-last-week = 先週
+group-date-this-month = 今月
+group-date-this-year = 今年
+group-date-older = それ以前
+group-date-unknown = 日時不明
+group-size-empty = 0 バイト
+group-size-small = 小 (1 MB 未満)
+group-size-medium = 中 (128 MB 未満)
+group-size-large = 大 (1 GB 未満)
+group-size-huge = 巨大 (1 GB 以上)
+
 op-duplicate-title = 複製
 op-copy-title = コピー先...
 op-move-title = 移動先...

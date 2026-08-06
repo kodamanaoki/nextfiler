@@ -11,6 +11,10 @@
 //! ([roles_updater](crate::application::roles_updater)) が担い、本モジュールは列挙直後に
 //! 表示する仮アイコン (placeholder) までを `data()` で返す。
 
+mod grouping;
+
+pub use grouping::{GroupKey, GroupSpan};
+
 use crate::application::name_matcher::NameMatcher;
 use crate::domain::file_system::{FileItem, FileType};
 use std::collections::HashSet;
@@ -253,6 +257,33 @@ pub trait ItemModel {
         None
     }
 
+    /// グループ化の基準を設定し、可視 index 列を作り直す（#880）。`None` でグループ化を解除する。
+    /// グループ化に対応しない実装（ツリー・テストスタブ）は既定の no-op。
+    fn set_group_role(&mut self, _role: Option<SortRole>) {}
+
+    /// 現在のグループ境界（#880）。表示順に並んだグループの一覧で、先頭の `..` はどのグループにも
+    /// 含まれない（[`leading_ungrouped`](Self::leading_ungrouped) 参照）。グループ化していないとき、
+    /// および非対応の実装では空。
+    ///
+    /// ビュー（`Layouter` / renderer）が可視行の幾何とヘッダー描画のたびに引くため、
+    /// 参照を返して割り当てを起こさない。
+    fn group_spans(&self) -> &[GroupSpan] {
+        &[]
+    }
+
+    /// 可視 index 列の先頭にある「どのグループにも属さない行」の数（#880）。`..`（`ParentDir`）が
+    /// あれば 1、無ければ 0。グループ化していないときは 0。
+    fn leading_ungrouped(&self) -> usize {
+        0
+    }
+
+    /// [`group_spans`](Self::group_spans) の `group_index` 番目のグループの折りたたみを反転する
+    /// （#880）。可視 index 列が変わったら `true`（＝ビューは件数と幾何を作り直す）。範囲外や
+    /// 非対応の実装では `false`。
+    fn toggle_group_collapsed(&mut self, _group_index: usize) -> bool {
+        false
+    }
+
     /// 表示順 `index` のアイテムが展開されているか。
     fn is_expanded(&self, index: usize) -> bool;
 
@@ -481,9 +512,21 @@ pub struct FileItemModel {
     /// 即時フィルタ（#642 / #859）。`None` はフィルタ無効。大文字小文字無視で
     /// `keys[*].name_lower` と照合する（部分一致 or ワイルドカードマスクの全体一致）。
     filter: Option<NameMatcher>,
-    /// フィルタ該当アイテムの表示順 source index 列（#642）。`None` はフィルタ無効＝`order` をそのまま使う。
-    /// `order` から該当分だけを抜き出すため `order` のソート順をそのまま保つ。`..`（ParentDir）は常に含む。
+    /// 可視アイテムの表示順 source index 列。`None` は射影なし＝`order` をそのまま使う。
+    ///
+    /// 即時フィルタ（#642）とグループ化（#880）の**合成結果**で、
+    /// `order` → フィルタで絞る → グループのバケットごとに安定分配して畳んだ分を除く、の順に作る。
+    /// フィルタだけのときは `order` のソート順がそのまま残り、`..`（ParentDir）は常に先頭に含まれる。
     view: Option<Vec<usize>>,
+    /// グループ化の基準ロール（#880）。`None` はグループ化なし。
+    group: Option<SortRole>,
+    /// 折りたたみ中のグループキー集合（#880）。ロケール非依存のキーで持つため、言語を切り替えても
+    /// 畳んだままになる。一覧を作り直す（＝別のモデルになる）と失われる。
+    collapsed_groups: HashSet<GroupKey>,
+    /// 現在のグループ境界（#880）。`group` が `None` のときは空。
+    groups: Vec<GroupSpan>,
+    /// `view` 先頭の非グループ行（`..`）の数（#880）。0 か 1。
+    leading_ungrouped: usize,
     /// 検索結果（`search://`）の検索起点 `base` の実体パス（#653）。`Some` のとき各項目の
     /// `data()` が「場所」列テキスト（`base` 基準の相対フォルダーパス）を計算する。通常の
     /// ディレクトリ一覧では `None`（場所列なし）。
@@ -521,6 +564,10 @@ impl FileItemModel {
             expanded: HashSet::new(),
             filter: None,
             view: None,
+            group: None,
+            collapsed_groups: HashSet::new(),
+            groups: Vec::new(),
+            leading_ungrouped: 0,
             location_base,
             decorators: Vec::new(),
         }
@@ -583,22 +630,92 @@ impl FileItemModel {
     }
 
     /// フィルタが有効か（#642）。
+    ///
+    /// グループ化（#880）も同じ `view` を使うため、`view.is_some()` では代用できない。
+    /// ここが真になるのは即時フィルタが掛かっているときだけで、ビューはこれを見て
+    /// 「該当 0 件」のプレースホルダーを出す。
     pub fn is_filtered(&self) -> bool {
-        self.view.is_some()
+        self.filter.is_some()
     }
 
-    /// 現在の `filter` に基づき可視ビュー `view` を `order` から再計算する（#642）。
-    /// `order` の並びをそのまま保ち該当分だけを残すため、ソート順は維持される。
-    /// フィルタ無効時は `view` を `None`（＝`order` 直参照）に戻す。
+    /// グループ化の基準を設定する（#880）。`None` で解除。基準が変わると折りたたみ状態は
+    /// 引き継げない（キーの意味が変わる）ので破棄する。
+    pub fn set_group_role(&mut self, role: Option<SortRole>) {
+        if self.group == role {
+            return;
+        }
+        self.group = role;
+        self.collapsed_groups.clear();
+        self.rebuild_view();
+    }
+
+    /// 現在のグループ化基準（#880）。
+    pub fn group_role(&self) -> Option<SortRole> {
+        self.group
+    }
+
+    /// 現在のグループ境界（#880）。グループ化していなければ空。
+    pub fn group_spans(&self) -> &[GroupSpan] {
+        &self.groups
+    }
+
+    /// `view` 先頭の非グループ行（`..`）の数（#880）。
+    pub fn leading_ungrouped(&self) -> usize {
+        self.leading_ungrouped
+    }
+
+    /// `group_index` 番目のグループの折りたたみを反転する（#880）。可視 index 列が変わったら `true`。
+    pub fn toggle_group_collapsed(&mut self, group_index: usize) -> bool {
+        let Some(span) = self.groups.get(group_index) else {
+            return false;
+        };
+        let key = span.key.clone();
+        if !self.collapsed_groups.remove(&key) {
+            self.collapsed_groups.insert(key);
+        }
+        self.rebuild_view();
+        true
+    }
+
+    /// 現在の `filter` と `group` に基づき可視ビュー `view` を `order` から再計算する
+    /// （#642 / #880）。
+    ///
+    /// 1. 即時フィルタで絞る（`order` の並びをそのまま保つ＝ソート順は維持）。
+    /// 2. グループ化が有効なら、バケットごとの連続区間へ**安定に**再分配し、折りたたみ中の
+    ///    グループの項目を落とす。
+    ///
+    /// どちらも無効なら `view` を `None`（＝`order` 直参照）に戻す。日時バケットの基準時刻は
+    /// ここで 1 回だけ捕まえて全件へ渡す（1 件ずつ現在時刻を取ると、真夜中をまたいだ瞬間に
+    /// 同じ再構築の中で「今日」と「昨日」へ分かれる）。
     fn rebuild_view(&mut self) {
         let keys = &self.keys;
-        self.view = self.filter.as_ref().map(|f| {
+        let filtered: Option<Vec<usize>> = self.filter.as_ref().map(|f| {
             self.order
                 .iter()
                 .copied()
                 .filter(|&aid| keys[aid].is_parent || f.matches(&keys[aid].name_lower))
                 .collect()
         });
+
+        let Some(role) = self.group else {
+            self.groups.clear();
+            self.leading_ungrouped = 0;
+            self.view = filtered;
+            return;
+        };
+
+        let base: &[usize] = filtered.as_deref().unwrap_or(&self.order);
+        let grouped = grouping::group_items(
+            &self.items,
+            base,
+            role,
+            self.descending,
+            &self.collapsed_groups,
+            chrono::Local::now(),
+        );
+        self.groups = grouped.groups;
+        self.leading_ungrouped = grouped.leading;
+        self.view = Some(grouped.view);
     }
 
     /// 現在の `sort` に従って `order` を並べ替える。比較は事前計算済みキー同士で行い、
@@ -685,8 +802,10 @@ impl FileItemModel {
             let arena_id = self.items.len();
             let key = SortKey::from_item(&item);
             // フィルタ有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
-            // `order` と同じ到着順を保つため `view` へも末尾追記でよい。
-            if let Some(view) = &mut self.view
+            // `order` と同じ到着順を保つため `view` へも末尾追記でよい。グループ化中
+            // （#880）は末尾追記では区間が崩れるため、下でバッチ末に作り直す。
+            if self.group.is_none()
+                && let Some(view) = &mut self.view
                 && let Some(f) = &self.filter
                 && (key.is_parent || f.matches(&key.name_lower))
             {
@@ -695,6 +814,11 @@ impl FileItemModel {
             Arc::make_mut(&mut self.keys).push(key);
             self.items.push(item);
             self.order.push(arena_id);
+        }
+        // グループ化中はバケットごとの連続区間を保つ必要があるため、バッチ 1 回につき
+        // 1 度だけ作り直す（1 件ごとに作り直すと列挙が O(n²) になる）。
+        if self.group.is_some() {
+            self.rebuild_view();
         }
     }
 
@@ -909,7 +1033,27 @@ impl ItemModel for FileItemModel {
     }
 
     fn is_filtered(&self) -> bool {
-        self.view.is_some()
+        FileItemModel::is_filtered(self)
+    }
+
+    fn group_role(&self) -> Option<SortRole> {
+        FileItemModel::group_role(self)
+    }
+
+    fn set_group_role(&mut self, role: Option<SortRole>) {
+        FileItemModel::set_group_role(self, role);
+    }
+
+    fn group_spans(&self) -> &[GroupSpan] {
+        FileItemModel::group_spans(self)
+    }
+
+    fn leading_ungrouped(&self) -> usize {
+        FileItemModel::leading_ungrouped(self)
+    }
+
+    fn toggle_group_collapsed(&mut self, group_index: usize) -> bool {
+        FileItemModel::toggle_group_collapsed(self, group_index)
     }
 
     fn has_location(&self) -> bool {
@@ -1984,5 +2128,192 @@ mod tests {
         let resort = t1.elapsed();
 
         println!("N={N}: sort_in_display_order={listing:?}, set_sort_role(Size)={resort:?}");
+    }
+
+    // ============================================================
+    // グループ表示（#880）
+    // ============================================================
+
+    /// `..` 付きの一覧を名前でグループ化したモデル。
+    fn grouped_model() -> FileItemModel {
+        let mut items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("apple.txt", FileType::File, 1, 0),
+            item("avocado.txt", FileType::File, 2, 0),
+            item("banana.txt", FileType::File, 3, 0),
+            item("cherry.txt", FileType::File, 4, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_group_role(Some(SortRole::Name));
+        model
+    }
+
+    #[test]
+    fn grouping_keeps_parent_dir_at_visible_index_zero() {
+        // `..` をチェック対象から外す規約（`controller::is_protected`）は「表示 index 0 かつ
+        // 名前が `..`」で判定している。グループ化で `..` がどこかのグループへ入ると、
+        // この判定が外れて `..` をチェックできてしまう。
+        let model = grouped_model();
+        assert_eq!(model.data(0).unwrap().name, "..");
+        assert_eq!(model.leading_ungrouped(), 1);
+        assert_eq!(
+            model.group_spans().iter().map(|s| s.total).sum::<usize>(),
+            4,
+            "グループの総件数に `..` は含まれない"
+        );
+    }
+
+    #[test]
+    fn collapsing_a_group_removes_its_items_from_the_visible_index_space() {
+        // 折りたたみを「モデルの可視 index から消す」形にしているのが本 Issue の設計の要。
+        // 隠れた index が可視 index 空間に残ると、選択・キー移動・矩形選択・インクリメンタル
+        // サーチが「見えていない行」を掴んでしまう。
+        let mut model = grouped_model();
+        assert_eq!(model.count(), 5); // .. + a×2 + b + c
+        let a_group = model
+            .group_spans()
+            .iter()
+            .position(|s| s.total == 2)
+            .expect("a 始まりの 2 件グループ");
+
+        assert!(model.toggle_group_collapsed(a_group));
+        assert_eq!(model.count(), 3, "畳んだ 2 件が可視 index から消える");
+        assert_eq!(model.data(0).unwrap().name, "..");
+        assert_eq!(model.data(1).unwrap().name, "banana.txt");
+        assert!(model.group_spans()[a_group].collapsed);
+        assert_eq!(
+            model.group_spans()[a_group].total,
+            2,
+            "ヘッダーに出す件数は畳んでも実件数のまま"
+        );
+
+        // 展開すると元に戻る。
+        assert!(model.toggle_group_collapsed(a_group));
+        assert_eq!(model.count(), 5);
+        assert_eq!(model.data(1).unwrap().name, "apple.txt");
+    }
+
+    #[test]
+    fn collapsed_items_have_no_visible_index() {
+        // 安定 ID → 表示 index の逆引きが `None` を返すこと。ここが古い index を返すと、
+        // 非同期に解決したアイコン／サムネイルが別の行へ貼られる。
+        let mut model = grouped_model();
+        let apple_id = model.source_id_of("apple.txt").expect("apple の安定 ID");
+        assert!(model.visible_index_of(apple_id).is_some());
+
+        let a_group = model
+            .group_spans()
+            .iter()
+            .position(|s| s.total == 2)
+            .unwrap();
+        model.toggle_group_collapsed(a_group);
+        assert_eq!(model.visible_index_of(apple_id), None);
+    }
+
+    #[test]
+    fn grouping_alone_does_not_report_the_model_as_filtered() {
+        // ビューは `is_filtered()` を見て「フィルタ該当 0 件」のプレースホルダーを出す。
+        // グループ化も同じ `view` を使うため、`view.is_some()` を流用すると、全グループを
+        // 畳んだだけで「絞り込み結果なし」が出てしまう。
+        let mut model = grouped_model();
+        assert!(!model.is_filtered());
+        for i in (0..model.group_spans().len()).rev() {
+            model.toggle_group_collapsed(i);
+        }
+        assert_eq!(model.count(), 1, "残るのは `..` だけ");
+        assert!(!model.is_filtered(), "全部畳んでもフィルタ扱いにしない");
+    }
+
+    #[test]
+    fn grouping_composes_with_the_instant_filter() {
+        // フィルタ（#642）で絞ってからグループ化する。フィルタで消えた項目はグループの
+        // 件数にも現れない。
+        let mut model = grouped_model();
+        model.set_filter(Some("a"));
+        assert!(model.is_filtered());
+        // apple / avocado / banana が該当（部分一致）。`..` は常に残る。
+        assert_eq!(model.count(), 4);
+        assert_eq!(
+            model.group_spans().iter().map(|s| s.total).sum::<usize>(),
+            3,
+            "cherry はフィルタで落ちるのでグループにも入らない"
+        );
+        model.set_filter(None);
+        assert_eq!(model.count(), 5);
+    }
+
+    #[test]
+    fn descending_sort_reverses_the_group_order() {
+        // グループの見出しが A→Z なのに中身が Z→A、という非単調な並びを作らない。
+        let mut model = grouped_model();
+        model.set_sort(SortRole::Name, true);
+        let labels: Vec<String> = model
+            .group_spans()
+            .iter()
+            .map(|s| s.label.clone())
+            .collect();
+        assert_eq!(labels, vec!["C", "B", "A"]);
+        assert_eq!(model.data(0).unwrap().name, "..", "降順でも `..` は先頭");
+        assert_eq!(model.data(1).unwrap().name, "cherry.txt");
+    }
+
+    #[test]
+    fn changing_the_group_role_drops_the_collapsed_state() {
+        // グループキーは基準ごとに意味が変わるので、基準を変えたら折りたたみは持ち越さない。
+        // 持ち越すと、別基準の同じ `order` 値を持つ無関係なグループが畳まれたまま開く。
+        let mut model = grouped_model();
+        model.toggle_group_collapsed(0);
+        assert!(model.group_spans()[0].collapsed);
+        model.set_group_role(Some(SortRole::Size));
+        assert!(
+            model.group_spans().iter().all(|s| !s.collapsed),
+            "基準を変えたら全グループが展開状態"
+        );
+        assert_eq!(model.count(), 5);
+    }
+
+    #[test]
+    fn clearing_the_group_role_restores_the_plain_sort_order() {
+        let mut model = grouped_model();
+        model.toggle_group_collapsed(0);
+        model.set_group_role(None);
+        assert!(model.group_spans().is_empty());
+        assert_eq!(model.leading_ungrouped(), 0);
+        assert_eq!(model.count(), 5, "折りたたみで隠れていた項目も戻る");
+    }
+
+    #[test]
+    fn diff_insert_keeps_groups_contiguous() {
+        // 差分挿入（#538）は `order` を二分探索で維持する。グループ化はその後段の射影なので、
+        // 挿入後もグループが連続していること（＝射影が作り直されていること）を固定する。
+        let mut model = grouped_model();
+        model.insert_item(item("almond.txt", FileType::File, 9, 0));
+        let a_group = model
+            .group_spans()
+            .iter()
+            .position(|s| s.total == 3)
+            .expect("a 始まりが 3 件になる");
+        assert_eq!(a_group, 0);
+        // `..` の次から 3 件連続で a 始まりが並ぶ。
+        let names: Vec<String> = (1..4).map(|i| model.data(i).unwrap().name).collect();
+        assert_eq!(names, vec!["almond.txt", "apple.txt", "avocado.txt"]);
+    }
+
+    #[test]
+    fn streaming_append_rebuilds_groups_once_per_batch() {
+        // ストリーミング列挙（#533）は末尾追記でソートしない。グループ化中は末尾追記だと
+        // バケットの連続区間が崩れるため、バッチ末に射影を作り直す。
+        let mut model = FileItemModel::new(vec![item("..", FileType::ParentDir, 0, 0)]);
+        model.set_group_role(Some(SortRole::Name));
+        model.append_items(vec![
+            item("banana.txt", FileType::File, 1, 0),
+            item("apple.txt", FileType::File, 2, 0),
+            item("blueberry.txt", FileType::File, 3, 0),
+        ]);
+        assert_eq!(model.group_spans().len(), 2);
+        assert_eq!(model.data(1).unwrap().name, "apple.txt");
+        let b_names: Vec<String> = (2..4).map(|i| model.data(i).unwrap().name).collect();
+        assert_eq!(b_names, vec!["banana.txt", "blueberry.txt"]);
     }
 }
