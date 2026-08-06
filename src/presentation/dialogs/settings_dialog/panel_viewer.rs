@@ -201,6 +201,9 @@ fn browse_viewer_executable(parent: HWND) -> Option<String> {
 
     unsafe {
         let filters = [
+            // `.bat` / `.cmd` も載せる。`viewer_launch` は `lpApplicationName = None` で
+            // `CreateProcessW` を呼ぶため、バッチもコマンドインタープリター経由で起動できる
+            // （実測。詳細は `viewer_launch` のモジュールドキュメント）。
             COMDLG_FILTERSPEC {
                 pszName: windows::core::PCWSTR(exe_label.as_ptr()),
                 pszSpec: w!("*.exe;*.com;*.bat;*.cmd"),
