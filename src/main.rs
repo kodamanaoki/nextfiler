@@ -153,14 +153,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dark_mode::set_preferred_app_mode(preferred);
     }
 
-    let fs = Arc::new(LocalFileSystem);
+    // 初回起動時の初期化で常に `Some(_)` になるが、保険として UTF-8 にフォールバック。
+    // この 1 つの値を**閲覧側（`ZipArchiveProvider`）と展開側（`LocalFileSystem`）の双方**へ
+    // 配る。片方だけに配ると、同じ書庫で一覧の名前と展開されるファイル名が食い違う（#1283）。
+    let zip_code_page = config
+        .zip_filename_encoding
+        .unwrap_or(nextfiler::infrastructure::zip_utils::CP_UTF8);
+
+    let fs = Arc::new(LocalFileSystem::with_zip_code_page(zip_code_page));
     let shell_fs = Arc::new(nextfiler::infrastructure::shell_filesystem::ShellFileSystem::new());
     let history_manager = Arc::new(HistoryManager::new());
     let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
 
     let factory = Box::new(ArchiveFileSystemFactoryImpl);
-    // 初回起動時の初期化で常に `Some(_)` になるが、保険として UTF-8 (65001) にフォールバック。
-    let zip_code_page = config.zip_filename_encoding.unwrap_or(65001);
     let zip_provider = Arc::new(ZipArchiveProvider::new(zip_code_page));
     let sevenz_provider = Arc::new(SevenZArchiveProvider);
     let tar_provider = Arc::new(TarArchiveProvider);

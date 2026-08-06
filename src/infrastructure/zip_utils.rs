@@ -1,6 +1,14 @@
 use crate::infrastructure::dos_time;
 use std::time::SystemTime;
 
+/// UTF-8 を表す Windows コードページ番号 (`CP_UTF8`)。
+///
+/// 設定 `zip_filename_encoding` が未確定のときのフォールバック値。閲覧側
+/// ([`ZipArchiveProvider`](crate::infrastructure::zip_provider::ZipArchiveProvider)) と展開側
+/// ([`LocalFileSystem`](crate::infrastructure::local_filesystem::LocalFileSystem)) の双方が
+/// 使うため、`decode_entry_name` と同じ場所に 1 つだけ置く。
+pub const CP_UTF8: u32 = 65001;
+
 /// ZIPのエントリ名からMacOS固有のメタデータ（__MACOSX/等）かどうかを判定する
 pub fn is_macosx_metadata(name: &str) -> bool {
     name.starts_with("__MACOSX/") || name == "__MACOSX"
@@ -122,8 +130,6 @@ mod tests {
     const CP932: u32 = 932;
     /// CP437 (Windows コードページ番号)
     const CP437: u32 = 437;
-    /// UTF-8 (Windows コードページ番号)
-    const CP_UTF8: u32 = 65001;
 
     #[test]
     fn test_decode_entry_name_ascii_uses_zip_decoded_result() {

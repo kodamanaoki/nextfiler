@@ -443,6 +443,8 @@ struct ExtractRequest<'a> {
     src: &'a Path,
     dest: &'a Path,
     dest_real: PathBuf,
+    /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページ。ZIP 以外の形式は使わない。
+    zip_code_page: u32,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
@@ -459,7 +461,18 @@ impl<'a> ExtractRequest<'a> {
     }
 }
 
+/// ZIP を展開する。
+///
+/// エントリ名は**閲覧側と同じ経路で復号する**（#1283）。`ZipFile::name()` は UTF-8 フラグが
+/// 立っていなければ CP437 として復号した名前を返すので、Shift-JIS 等で名前が書かれた書庫では
+/// 一覧（`archive://` で開いたとき）と展開結果でファイル名が食い違う。
+///
+/// 復号は名前を取り出す**この 1 箇所**で済ませる。[`extract_entry`] が受け取った名前を
+/// zip-slip ガード・実パス検査・進捗通知のすべてに使うので、ここで渡す名前を復号後のものに
+/// すれば「復号前の名前で検査して復号後の名前で書く」というずれ自体が生まれない。
 fn extract_zip(req: &ExtractRequest<'_>) -> Result<(), AppError> {
+    use crate::infrastructure::zip_utils;
+
     let file = File::open(req.src).map_err(AppError::Io)?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
@@ -471,9 +484,14 @@ fn extract_zip(req: &ExtractRequest<'_>) -> Result<(), AppError> {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-        let name = entry.name().to_string();
+        let name = zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page);
         let size = entry.size();
-        let body = if entry.is_dir() {
+        // ディレクトリ判定も**復号後の名前**で行う。`ZipFile::is_dir()` は「クレートが復号した
+        // 名前の末尾が `/` か `\`」を見るので、CP932 の「表」(0x95 0x5C) のように**第 2 バイトが
+        // 0x5C の文字**で終わる名前は CP437 復号だと `\` 終わりに見え、ファイルをディレクトリと
+        // 誤判定して中身を捨ててしまう。判定規則そのものはクレートと同じものを使う。
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
+        let body = if is_dir {
             EntryBody::Directory
         } else {
             EntryBody::File(&mut entry)
@@ -613,10 +631,16 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
 /// 名前以外に伝えるものが無い）。閲覧だけできる `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮は
 /// [`AppError::UnsupportedArchiveFormat`] になり、従来どおり `archive://` として開いて
 /// 中身をコピーする経路で扱う。
+///
+/// `zip_code_page` は UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページ（設定
+/// `zip_filename_encoding`）。閲覧側の `ZipArchiveProvider` と**同じ値**を渡すことで、
+/// 一覧に出る名前と展開されるファイル名が一致する（#1283）。ZIP 以外の形式は使わない
+/// ——tar はバイト列を lossy に読み、7z はヘッダーが UTF-16 で名前を持つ。
 pub fn extract_items(
     src: &Path,
     dest: &Path,
     _owner: Option<isize>,
+    zip_code_page: u32,
     progress_callback: ProgressCallback<'_>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
@@ -637,6 +661,7 @@ pub fn extract_items(
         src,
         dest,
         dest_real,
+        zip_code_page,
         progress_callback,
         cancellation_token,
     };
@@ -657,8 +682,18 @@ mod tests {
     use super::*;
     use crate::domain::archive_provider::ArchiveProvider;
     use crate::domain::file_system::ProgressInfo;
+    use crate::infrastructure::zip_utils::CP_UTF8;
+    use crate::tests::zip_fixtures::{
+        CP437_HYOU_DIR, CP437_NIHONGO_TXT, SJIS_HYOU, SJIS_NIHONGO_TXT,
+        make_zip_with_raw_entry_names,
+    };
     use std::fs;
     use std::io::Read;
+
+    /// CP932（Shift-JIS）の Windows コードページ番号。
+    const CP932: u32 = 932;
+    /// CP437（`zip` クレートが UTF-8 フラグ無しのとき使う既定）の番号。
+    const CP437: u32 = 437;
 
     /// 形式に対応する読み取りプロバイダー。
     ///
@@ -803,7 +838,7 @@ mod tests {
 
         // Test extract
         fs::create_dir_all(&dest_dir).unwrap();
-        extract_items(&zip_path, &dest_dir, None, None, None).expect("Failed to extract");
+        extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None).expect("Failed to extract");
 
         // Verify extracted content
         // Note: compress_items uses the full name including "src" because of how we passed it
@@ -856,7 +891,7 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
 
-            extract_items(&archive_path, &dest_dir, None, None, None)
+            extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None)
                 .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
 
             assert_source_tree_extracted(&dest_dir, *format);
@@ -889,7 +924,7 @@ mod tests {
             let dest_dir = temp_dir.path().join("dest");
             fs::create_dir_all(&dest_dir).unwrap();
 
-            extract_items(&archive_path, &dest_dir, None, None, None)
+            extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None)
                 .unwrap_or_else(|e| panic!("{format:?}: 他実装の書庫を展開できない: {e}"));
 
             assert_source_tree_extracted(&dest_dir, *format);
@@ -929,6 +964,7 @@ mod tests {
                 &archive_path,
                 &dest_dir,
                 None,
+                CP_UTF8,
                 Some(&|info: ProgressInfo| {
                     events
                         .lock()
@@ -984,7 +1020,7 @@ mod tests {
                 )
                 .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 圧縮に失敗: {e}"));
 
-                extract_items(&archive_path, &dest_dir, None, None, None)
+                extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None)
                     .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 展開に失敗: {e}"));
 
                 assert_source_tree_extracted(&dest_dir, *format);
@@ -1026,7 +1062,7 @@ mod tests {
             let path = temp_dir.path().join(name);
             fs::write(&path, b"not really an archive").unwrap();
 
-            let err = extract_items(&path, &dest_dir, None, None, None)
+            let err = extract_items(&path, &dest_dir, None, CP_UTF8, None, None)
                 .expect_err("{name}: 未対応形式は Err になるべき");
             assert!(
                 matches!(&err, AppError::UnsupportedArchiveFormat(n) if n == name),
@@ -1070,6 +1106,7 @@ mod tests {
             &archive_path,
             &dest_dir,
             None,
+            CP_UTF8,
             Some(&|info: ProgressInfo| {
                 events
                     .lock()
@@ -1163,6 +1200,7 @@ mod tests {
             &archive_path,
             &dest_dir,
             None,
+            CP_UTF8,
             Some(&|info: ProgressInfo| {
                 events
                     .lock()
@@ -1226,7 +1264,7 @@ mod tests {
         let archive_path = temp_dir.path().join("evil.zip");
         make_zip_with_entry_names(&archive_path, &["victim.txt", "safe.txt"]);
 
-        extract_items(&archive_path, &dest_dir, None, None, None)
+        extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None)
             .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
 
         assert!(
@@ -1271,7 +1309,7 @@ mod tests {
         )
         .expect("compress failed");
 
-        extract_items(&archive_path, &dest_link, None, None, None)
+        extract_items(&archive_path, &dest_link, None, CP_UTF8, None, None)
             .expect("junction 越しの展開先でも展開できるべき");
 
         assert_eq!(
@@ -1310,6 +1348,7 @@ mod tests {
                 &archive_path,
                 &dest_dir,
                 None,
+                CP_UTF8,
                 Some(&|info: ProgressInfo| {
                     events
                         .lock()
@@ -1369,7 +1408,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
 
             let token = std::sync::atomic::AtomicBool::new(true);
-            let err = extract_items(&archive_path, &dest_dir, None, None, Some(&token))
+            let err = extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, Some(&token))
                 .expect_err("キャンセル済みなら Err になるべき");
 
             assert!(
@@ -1382,6 +1421,194 @@ mod tests {
                 "{format:?}: キャンセル済みなら 1 件も書かれない"
             );
         }
+    }
+
+    /// 展開先に実際に作られた項目を、相対パス（区切りは `/`）の昇順で並べる。
+    fn extracted_relative_paths(dest: &Path) -> Vec<String> {
+        let mut out: Vec<String> = walkdir::WalkDir::new(dest)
+            .min_depth(1)
+            .into_iter()
+            .map(|e| {
+                e.unwrap()
+                    .path()
+                    .strip_prefix(dest)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// UTF-8 フラグ無しの ZIP は**設定のコードページ**でエントリ名を復号して書き出す（#1283）。
+    #[test]
+    fn extract_decodes_zip_entry_names_with_the_configured_code_page() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("sjis.zip");
+        make_zip_with_raw_entry_names(&archive_path, &[(SJIS_NIHONGO_TXT, b"content")]);
+
+        let dest_932 = temp_dir.path().join("dest932");
+        fs::create_dir_all(&dest_932).unwrap();
+        extract_items(&archive_path, &dest_932, None, CP932, None, None).expect("展開に失敗");
+        assert_eq!(
+            fs::read_to_string(dest_932.join("日本語.txt")).unwrap_or_else(|e| panic!(
+                "CP932 の名前で書かれていない（{e}）: {:?}",
+                extracted_relative_paths(&dest_932)
+            )),
+            "content"
+        );
+
+        // **対照**: 別のコードページを渡すと名前も変わる。これが無いと、名前が固定で
+        // 埋め込まれている実装（例: 常に CP932）でも緑になる。
+        let dest_437 = temp_dir.path().join("dest437");
+        fs::create_dir_all(&dest_437).unwrap();
+        extract_items(&archive_path, &dest_437, None, CP437, None, None).expect("展開に失敗");
+        assert_eq!(
+            extracted_relative_paths(&dest_437),
+            vec![CP437_NIHONGO_TXT.to_string()],
+            "CP437 を渡したのに CP437 の名前で書かれていない"
+        );
+    }
+
+    /// 展開されるファイル名は**一覧に出る名前と一致する**（#1283 の受け入れ基準）。
+    ///
+    /// 閲覧側（`ZipArchiveProvider`）と展開側は別々の実装なので、双方に同じコードページを
+    /// 渡したときに同じ名前になることを直接突き合わせる。期待値も併記しておく——両側が
+    /// 同じように壊れると、突き合わせだけでは気付けない。
+    #[test]
+    fn extracted_names_match_the_names_listed_by_the_browsing_provider() {
+        use crate::infrastructure::zip_provider::ZipArchiveProvider;
+
+        // CP932 の「フォルダ/」「フォルダ/日本語.txt」「日本語.txt」。
+        const SJIS_FOLDER: &[u8] = b"\x83\x74\x83\x48\x83\x8b\x83\x5f/";
+        const SJIS_FOLDER_CHILD: &[u8] =
+            b"\x83\x74\x83\x48\x83\x8b\x83\x5f/\x93\xfa\x96\x7b\x8c\xea.txt";
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("sjis.zip");
+        make_zip_with_raw_entry_names(
+            &archive_path,
+            &[
+                (SJIS_FOLDER, b""),
+                (SJIS_FOLDER_CHILD, b"child"),
+                (SJIS_NIHONGO_TXT, b"top"),
+            ],
+        );
+
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        extract_items(&archive_path, &dest, None, CP932, None, None).expect("展開に失敗");
+        let extracted = extracted_relative_paths(&dest);
+
+        assert_eq!(
+            extracted,
+            vec![
+                "フォルダ".to_string(),
+                "フォルダ/日本語.txt".to_string(),
+                "日本語.txt".to_string(),
+            ],
+            "CP932 の名前で展開されていない"
+        );
+
+        // 一覧側（ディレクトリエントリは末尾の `/` を持つので落として比べる）。
+        let mut listed: Vec<String> = ZipArchiveProvider::new(CP932)
+            .list_entries(&archive_path)
+            .expect("一覧に失敗")
+            .into_iter()
+            .map(|e| e.path.trim_end_matches('/').to_string())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, extracted, "一覧に出る名前と展開結果が食い違っている");
+    }
+
+    /// UTF-8 フラグ付きの ZIP は、どのコードページ設定でも名前が劣化しない（#1283）。
+    #[test]
+    fn extract_keeps_utf8_flagged_names_regardless_of_the_code_page() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("utf8.zip");
+        {
+            let file = File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("日本語.txt", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"utf8").unwrap();
+            writer.finish().unwrap();
+        }
+        // 前提: UTF-8 フラグが立っている（生バイト列 == クレートの復号結果）。立っていなければ
+        // この検査はコードページ復号の経路を通ってしまい、狙いと違うものを見ている。
+        {
+            let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+            let entry = archive.by_index(0).unwrap();
+            assert_eq!(
+                entry.name_raw(),
+                entry.name().as_bytes(),
+                "UTF-8 フラグが立っていない"
+            );
+        }
+
+        for code_page in [CP932, CP437, CP_UTF8] {
+            let dest = temp_dir.path().join(format!("dest{code_page}"));
+            fs::create_dir_all(&dest).unwrap();
+            extract_items(&archive_path, &dest, None, code_page, None, None)
+                .unwrap_or_else(|e| panic!("cp{code_page}: 展開に失敗: {e}"));
+            assert_eq!(
+                extracted_relative_paths(&dest),
+                vec!["日本語.txt".to_string()],
+                "cp{code_page}: UTF-8 フラグ付きの名前が壊れた"
+            );
+        }
+    }
+
+    /// ディレクトリ判定も展開先の外の検査も**復号後の名前**で行う（#1283）。
+    ///
+    /// CP932 の「表」は `0x95 0x5C` で **2 バイト目が `\`**。`ZipFile::is_dir()` はクレートが
+    /// CP437 復号した名前の末尾を見るので、この名前のファイルは「ディレクトリ」に見え、
+    /// そのまま使うと中身が捨てられる。`..` を含む名前は復号しても展開先の外を指すので
+    /// 飛ばされる（検査を復号前の名前で済ませると、書き出す名前とずれる）。
+    #[test]
+    fn directory_and_escape_decisions_use_the_decoded_name() {
+        // `..\` + CP932 の `日本語.txt`。
+        const SJIS_ESCAPING: &[u8] = b"..\\\x93\xfa\x96\x7b\x8c\xea.txt";
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("sjis.zip");
+        make_zip_with_raw_entry_names(
+            &archive_path,
+            &[(SJIS_HYOU, b"hyou"), (SJIS_ESCAPING, b"pwned")],
+        );
+
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        extract_items(&archive_path, &dest, None, CP932, None, None).expect("展開に失敗");
+
+        assert_eq!(
+            extracted_relative_paths(&dest),
+            vec!["表".to_string()],
+            "「表」はファイル（CP437 の名前で判定するとディレクトリになる）。\
+             展開先の外を指すエントリは書かない"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("表")).unwrap(),
+            "hyou",
+            "ディレクトリと誤判定すると中身が捨てられる"
+        );
+        assert!(
+            !temp_dir.path().join("日本語.txt").exists(),
+            "展開先の外へ書き出された"
+        );
+
+        // **対照**: CP437 として読むと同じエントリがディレクトリになる（判定に復号後の名前が
+        // 効いていることの裏返し）。
+        let dest_437 = temp_dir.path().join("dest437");
+        fs::create_dir_all(&dest_437).unwrap();
+        extract_items(&archive_path, &dest_437, None, CP437, None, None).expect("展開に失敗");
+        assert!(
+            dest_437.join(CP437_HYOU_DIR).is_dir(),
+            "CP437 では `ò\\` 終わりでディレクトリになるはず: {:?}",
+            extracted_relative_paths(&dest_437)
+        );
     }
 
     #[test]
@@ -1529,6 +1756,7 @@ mod tests {
             &zip_path,
             &dest_dir,
             None,
+            CP_UTF8,
             Some(&|info: ProgressInfo| {
                 events
                     .lock()
@@ -1571,7 +1799,7 @@ mod tests {
 
         // Test extract
         fs::create_dir_all(&dest_dir).unwrap();
-        extract_items(&zip_path, &dest_dir, None, None, None)
+        extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None)
             .expect("Failed to extract single file");
 
         let extracted_file = dest_dir.join("test.txt");

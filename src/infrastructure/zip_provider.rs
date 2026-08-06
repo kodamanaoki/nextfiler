@@ -6,10 +6,6 @@ use std::fs::File;
 use std::path::Path;
 use zip::read::ZipArchive;
 
-/// UTF-8 を表す Windows コードページ番号 (`CP_UTF8`)。
-/// `ZipArchiveProvider` のデフォルト値および設定未指定時のフォールバックに使用する。
-const CP_UTF8: u32 = 65001;
-
 pub struct ZipArchiveProvider {
     /// UTF-8 フラグ未設定エントリ名の復号に使うコードページ番号。
     code_page: u32,
@@ -61,7 +57,7 @@ impl Default for ZipArchiveProvider {
     /// 設定なしで構築されるテスト・後方互換用フォールバック。
     /// UTF-8 を仮定するため、ASCII / UTF-8 ファイル名のみで構成された ZIP は問題なく扱える。
     fn default() -> Self {
-        Self::new(CP_UTF8)
+        Self::new(zip_utils::CP_UTF8)
     }
 }
 

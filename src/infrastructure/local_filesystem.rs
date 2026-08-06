@@ -5,6 +5,7 @@ use crate::domain::file_system::{
     TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
+use crate::infrastructure::zip_utils;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,11 @@ pub mod win32_error_codes;
 #[path = "local_filesystem/tests.rs"]
 mod tests;
 
-pub struct LocalFileSystem;
+pub struct LocalFileSystem {
+    /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページ（設定
+    /// `zip_filename_encoding`）。展開コマンドが使う（#1283）。
+    zip_code_page: u32,
+}
 
 impl Default for LocalFileSystem {
     fn default() -> Self {
@@ -33,8 +38,19 @@ impl Default for LocalFileSystem {
 }
 
 impl LocalFileSystem {
+    /// 設定なしで構築する。ZIP エントリ名は UTF-8 として扱う。
+    ///
+    /// 閲覧側の [`ZipArchiveProvider::default`](crate::infrastructure::zip_provider::ZipArchiveProvider)
+    /// と同じ後方互換フォールバックで、ASCII / UTF-8 のファイル名だけで構成された ZIP なら
+    /// これで問題なく展開できる。設定を反映するのはアプリ本体（`main.rs`）だけなので、
+    /// そこは [`Self::with_zip_code_page`] を使う。
     pub fn new() -> Self {
-        LocalFileSystem
+        Self::with_zip_code_page(zip_utils::CP_UTF8)
+    }
+
+    /// ZIP エントリ名の復号に使うコードページを指定して構築する。
+    pub fn with_zip_code_page(zip_code_page: u32) -> Self {
+        LocalFileSystem { zip_code_page }
     }
 }
 
@@ -326,7 +342,14 @@ impl CompressibleFileSystem for LocalFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        archive::extract_items(src, dest, owner, progress_callback, cancellation_token)
+        archive::extract_items(
+            src,
+            dest,
+            owner,
+            self.zip_code_page,
+            progress_callback,
+            cancellation_token,
+        )
     }
 }
 
