@@ -101,6 +101,146 @@ pub struct GridMetrics {
     pub cell_height: i32,
 }
 
+/// グループ表示（#880）の行構成。可視 index 空間の並びに 1 対 1 で対応する。
+///
+/// 可視行は「先頭の非グループ行（`..`）→ グループごとに『見出し 1 行＋アイテム行』」の順に
+/// 積む。**折りたたみ中のグループはモデル側で既に可視 index から落とされている**ので、ここでは
+/// アイテム 0 件のグループ（見出しだけ）として現れる。隠れた index を幾何側で読み替える必要が
+/// 無いのが要点で、[`Layouter`] の公開 API は今までどおり全てモデルの可視 index 空間で話せる。
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct GroupLayout {
+    /// 先頭の非グループ行数（`..` があれば 1、無ければ 0）。
+    leading: usize,
+    /// 各グループの可視アイテム数（折りたたみ中は 0）。
+    lens: Vec<usize>,
+    /// 各グループ先頭アイテムの可視 index（`lens` の累積 + `leading`）。
+    /// 折りたたみ中のグループは直後のグループと同じ値になる。
+    starts: Vec<usize>,
+}
+
+/// 可視行 1 行の正体（#880）。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RowKind {
+    /// アイテム行。値はモデルの可視 index。
+    Item(usize),
+    /// グループ見出し行。値は [`GroupLayout`] のグループ位置。
+    Header(usize),
+}
+
+impl GroupLayout {
+    /// 先頭の非グループ行数と、各グループの可視アイテム数から構成する。
+    pub fn new(leading: usize, lens: Vec<usize>) -> Self {
+        let mut starts = Vec::with_capacity(lens.len());
+        let mut acc = leading;
+        for len in &lens {
+            starts.push(acc);
+            acc += len;
+        }
+        Self {
+            leading,
+            lens,
+            starts,
+        }
+    }
+
+    /// このレイアウトが表す可視 index の総数（`leading` ＋ 全グループのアイテム数）。
+    pub fn item_count(&self) -> usize {
+        self.starts
+            .last()
+            .zip(self.lens.last())
+            .map_or(self.leading, |(start, len)| start + len)
+    }
+
+    /// グループ数（＝見出し行の数）。
+    pub fn group_count(&self) -> usize {
+        self.lens.len()
+    }
+
+    /// 見出しを含めた総行数。
+    pub fn total_rows(&self) -> usize {
+        self.item_count() + self.lens.len()
+    }
+
+    /// グループ `g` の見出し行番号。`g` が範囲外なら `None`。
+    ///
+    /// 見出しより前にある行は「先頭の非グループ行 + それ以前のグループのアイテム」＝`starts[g]` 行と、
+    /// 「それ以前のグループの見出し」＝`g` 行。
+    pub fn header_row(&self, g: usize) -> Option<usize> {
+        self.starts.get(g).map(|start| start + g)
+    }
+
+    /// 可視 index `index` より前にある見出しの数。
+    fn headers_before_index(&self, index: usize) -> usize {
+        // `starts` は非減少。`starts[g] <= index` を満たす最後の g を採る。折りたたみ中の
+        // グループは直後のグループと同じ `starts` を持つが、そこにアイテムは無いので
+        // 「同値なら後ろを採る」この探索でちょうど正しい見出し数になる。
+        self.starts.partition_point(|&start| start <= index)
+    }
+
+    /// 可視 index `index` の行番号。
+    pub fn row_of_index(&self, index: usize) -> usize {
+        index + self.headers_before_index(index)
+    }
+
+    /// 行 `row` の正体。範囲外なら `None`。
+    pub fn row_kind(&self, row: usize) -> Option<RowKind> {
+        if row >= self.total_rows() {
+            return None;
+        }
+        if row < self.leading {
+            return Some(RowKind::Item(row));
+        }
+        // 各グループが占める行区間の先頭（＝見出し行）は `starts[g] + g` で、g について狭義単調増加。
+        let g = self.groups_before_row(row + 1).saturating_sub(1);
+        let region_start = self.starts[g] + g;
+        if row == region_start {
+            Some(RowKind::Header(g))
+        } else {
+            Some(RowKind::Item(row - g - 1))
+        }
+    }
+
+    /// 行 `row` より前（`[0, row)`）にあるアイテム行の数＝その位置に来る可視 index。
+    ///
+    /// 可視 index 空間はアイテム行そのものなので、可視行の範囲 `[r0, r1)` を可視 index の
+    /// 半開区間へ移すのに使う（見出し行が挟まっても index は単調に増えるため、区間は連続のまま）。
+    pub fn indices_before_row(&self, row: usize) -> usize {
+        if row >= self.total_rows() {
+            return self.item_count();
+        }
+        if row <= self.leading {
+            return row;
+        }
+        // `row` の直前の行が属するグループ。見出し行の位置 `starts[g] + g` は狭義単調増加。
+        let g = self.groups_before_row(row).saturating_sub(1);
+        let Some(&start) = self.starts.get(g) else {
+            return self.item_count();
+        };
+        let region_start = start + g;
+        // 見出し 1 行を差し引いた残りが、このグループで数えるアイテム行数。
+        let consumed = row.saturating_sub(region_start + 1);
+        start + consumed.min(self.lens[g])
+    }
+
+    /// 見出し行が `row` より上にあるグループの数（＝`starts[g] + g < row` を満たす g の個数）。
+    ///
+    /// 見出し行の位置 `starts[g] + g` は g について狭義単調増加なので二分探索できる。
+    /// `starts` そのものは折りたたみで同値が続き得るため、`+ g` した値で探す必要がある
+    /// （`starts.partition_point` では畳んだグループを取りこぼす）。
+    pub fn groups_before_row(&self, row: usize) -> usize {
+        let (mut lo, mut hi) = (0usize, self.starts.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.starts[mid] + mid < row {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+}
+
 /// インデックスとピクセル座標の対応を計算する。
 ///
 /// 状態は「アイテム件数」「ビューポート高」「縦スクロールオフセット」の 3 つ。
@@ -118,6 +258,9 @@ pub struct Layouter {
     mode: LayoutMode,
     /// グリッドモードのセル寸法（#535）。`mode == Grid` のときのみ参照される。
     grid: GridMetrics,
+    /// グループ表示（#880）の行構成。`None` はグループ化なし＝全行がアイテム行。
+    /// **`mode == Detail` のときだけ効く**（グリッドのグループ化は別 Issue）。
+    groups: Option<GroupLayout>,
 }
 
 impl Layouter {
@@ -135,7 +278,52 @@ impl Layouter {
                 cell_width: 1,
                 cell_height: 1,
             },
+            groups: None,
         }
+    }
+
+    /// グループ表示（#880）の行構成を設定する。`None` でグループ化なしへ戻す。
+    /// アイテム件数（[`set_item_count`](Self::set_item_count)）と整合していること
+    /// （呼び出し側が同じモデルの可視 index 空間から両方を作る）。
+    pub fn set_group_layout(&mut self, groups: Option<GroupLayout>) {
+        debug_assert!(
+            groups
+                .as_ref()
+                .is_none_or(|g| g.item_count() == self.item_count),
+            "group layout item count must match the layouter's item count"
+        );
+        self.groups = groups;
+        self.clamp_scroll();
+    }
+
+    /// 現在のグループ行構成（#880）。グループ化していない、または幾何がグリッドなら `None`。
+    ///
+    /// グリッドのグループ化は本 Issue のスコープ外のため、`mode == Grid` では設定済みでも
+    /// 無視して従来どおりのフラットなセル配置にする（「メニューで選べるのに効かない」を
+    /// 幾何側で作らないよう、メニューの側でも Grid ではグループ項目を無効化している）。
+    fn group_layout(&self) -> Option<&GroupLayout> {
+        match self.mode {
+            LayoutMode::Detail => self.groups.as_ref(),
+            LayoutMode::Grid => None,
+        }
+    }
+
+    /// 見出しを含めた総行数（Detail のみ）。グループ化していなければアイテム件数と同じ。
+    pub fn total_rows(&self) -> usize {
+        self.group_layout()
+            .map_or(self.item_count, |g| g.total_rows())
+    }
+
+    /// 表示順 `index` の行番号（見出し行を含む通し番号）。グループ化していなければ `index` 自身。
+    fn row_of_index(&self, index: usize) -> usize {
+        self.group_layout()
+            .map_or(index, |g| g.row_of_index(index))
+    }
+
+    /// 行 `row` より前にあるアイテム行の数＝その位置に来る表示順 index。
+    fn indices_before_row(&self, row: usize) -> usize {
+        self.group_layout()
+            .map_or(row.min(self.item_count), |g| g.indices_before_row(row))
     }
 
     /// 幾何モードを切り替える（#535）。スクロール量は新モードの最大値に丸める。
@@ -200,7 +388,8 @@ impl Layouter {
     /// グリッドモードでは `ceil(件数 / 列数) * セル高`（#535）。
     pub fn content_height(&self) -> i32 {
         match self.mode {
-            LayoutMode::Detail => (self.item_count as i32) * self.metrics.row_height,
+            // グループ表示（#880）では見出し行も 1 行分の高さを占める。
+            LayoutMode::Detail => (self.total_rows() as i32) * self.metrics.row_height,
             LayoutMode::Grid => (self.grid_row_count() as i32) * self.grid.cell_height,
         }
     }
@@ -234,14 +423,61 @@ impl Layouter {
         if index >= self.item_count {
             return None;
         }
-        let y = self.metrics.header_height + (index as i32) * self.metrics.row_height
+        Some(self.rect_of_row(self.row_of_index(index)))
+    }
+
+    /// 行番号 `row`（見出し行を含む通し番号）の矩形。
+    fn rect_of_row(&self, row: usize) -> Rect {
+        let y = self.metrics.header_height + (row as i32) * self.metrics.row_height
             - self.scroll_offset;
-        Some(Rect {
+        Rect {
             x: 0,
             y,
             width: self.total_columns_width(),
             height: self.metrics.row_height,
-        })
+        }
+    }
+
+    /// グループ `g` の見出し行の矩形（#880）。グループ化していない・グリッド・範囲外なら `None`。
+    ///
+    /// 幅は列の合計幅だが、見出しは Explorer と同じくクライアント幅いっぱいに描く想定で、
+    /// 横方向の当たり判定（[`hit_test_group_header`](Self::hit_test_group_header)）は x を見ない。
+    pub fn header_rect(&self, g: usize) -> Option<Rect> {
+        let row = self.group_layout()?.header_row(g)?;
+        Some(self.rect_of_row(row))
+    }
+
+    /// 現在のスクロール状態で見出しが可視となるグループ位置の半開区間 `[first, last)`（#880）。
+    /// グループ化していない・グリッドなら `(0, 0)`。
+    pub fn visible_group_range(&self) -> (usize, usize) {
+        let Some(groups) = self.group_layout() else {
+            return (0, 0);
+        };
+        let (first_row, last_row) = self.visible_row_range();
+        if first_row >= last_row {
+            return (0, 0);
+        }
+        // 見出し行 `starts[g] + g` は g について狭義単調増加なので、可視行区間へ落ちる g も連続。
+        (
+            groups.groups_before_row(first_row),
+            groups.groups_before_row(last_row),
+        )
+    }
+
+    /// 現在のスクロール状態で可視となる**行番号**（見出し行込み）の半開区間 `[first, last)`。
+    /// グループ化していないときは表示順 index の区間と同じ値になる。
+    fn visible_row_range(&self) -> (usize, usize) {
+        let row_h = self.metrics.row_height;
+        let total = self.total_rows();
+        // 行描画領域が無いと `bottom - 1` が負になり先頭行を誤って可視扱いするため弾く。
+        if total == 0 || row_h <= 0 || self.rows_viewport_height() <= 0 {
+            return (0, 0);
+        }
+        let first = (self.scroll_offset / row_h).max(0) as usize;
+        let bottom = self.scroll_offset + self.rows_viewport_height();
+        // bottom 直前のピクセルが属する行までを含める。
+        let last_inclusive = ((bottom - 1) / row_h) as usize;
+        ((first).min(total), (last_inclusive + 1).min(total))
     }
 
     /// 全列の合計幅（px）。
@@ -312,18 +548,22 @@ impl Layouter {
     }
 
     /// 行ベース（Detail/Tree）の可視範囲。
+    ///
+    /// グループ表示（#880）では可視行に見出しが混ざるが、**折りたたみ中の項目は可視 index 空間に
+    /// そもそも存在しない**ため、可視行区間に対応する表示順 index は連続したまま。可視行の
+    /// 区間をアイテム行の通し番号（＝表示順 index）へ移して返す。
     fn visible_range_detail(&self) -> (usize, usize) {
-        let row_h = self.metrics.row_height;
-        // 行描画領域が無いと `bottom - 1` が負になり先頭行を誤って可視扱いするため弾く。
-        if self.item_count == 0 || row_h <= 0 || self.rows_viewport_height() <= 0 {
+        if self.item_count == 0 {
             return (0, 0);
         }
-        let first = (self.scroll_offset / row_h).max(0) as usize;
-        let bottom = self.scroll_offset + self.rows_viewport_height();
-        // bottom 直前のピクセルが属する行までを含める。
-        let last_inclusive = ((bottom - 1) / row_h) as usize;
-        let last = (last_inclusive + 1).min(self.item_count);
-        (first.min(self.item_count), last)
+        let (first_row, last_row) = self.visible_row_range();
+        if first_row >= last_row {
+            return (0, 0);
+        }
+        (
+            self.indices_before_row(first_row),
+            self.indices_before_row(last_row),
+        )
     }
 
     /// グリッドの可視範囲（#535）。可視セル行に属する表示順インデックスの半開区間を返す。
@@ -352,10 +592,23 @@ impl Layouter {
         }
     }
 
-    /// 行ベース（Detail/Tree）のヒットテスト。
+    /// 行ベース（Detail/Tree）のヒットテスト。グループ見出し行は「アイテムではない」ので `None`
+    /// （見出しの当たり判定は [`hit_test_group_header`](Self::hit_test_group_header)）。
     fn hit_test_detail(&self, x: i32, y: i32) -> Option<usize> {
         // ヘッダー領域や列幅の外は対象外。
-        if y < self.metrics.header_height || x < 0 || x >= self.total_columns_width() {
+        if x < 0 || x >= self.total_columns_width() {
+            return None;
+        }
+        match self.row_at(y)? {
+            RowKind::Item(index) => Some(index),
+            RowKind::Header(_) => None,
+        }
+    }
+
+    /// ビューポート座標 `y` にある行の正体。列ヘッダー領域・行のない余白は `None`。
+    /// グループ化していないときは常に [`RowKind::Item`]。
+    fn row_at(&self, y: i32) -> Option<RowKind> {
+        if y < self.metrics.header_height {
             return None;
         }
         let row_h = self.metrics.row_height;
@@ -366,11 +619,22 @@ impl Layouter {
         if content_y < 0 {
             return None;
         }
-        let index = (content_y / row_h) as usize;
-        if index < self.item_count {
-            Some(index)
-        } else {
-            None
+        let row = (content_y / row_h) as usize;
+        match self.group_layout() {
+            Some(groups) => groups.row_kind(row),
+            None => (row < self.item_count).then_some(RowKind::Item(row)),
+        }
+    }
+
+    /// ビューポート座標 `(x, y)` にあるグループ見出しの位置を返す（#880）。見出し行でなければ `None`。
+    ///
+    /// **x は見ない。** 見出しはクライアント幅いっぱいに描くため、列の合計幅より右の余白を
+    /// クリックしても折りたたみが効くようにする（[`indices_in_rect`](Self::indices_in_rect) の
+    /// Detail 判定が x を見ないのと同じ理由）。
+    pub fn hit_test_group_header(&self, _x: i32, y: i32) -> Option<usize> {
+        match self.row_at(y)? {
+            RowKind::Header(g) => Some(g),
+            RowKind::Item(_) => None,
         }
     }
 
@@ -408,8 +672,9 @@ impl Layouter {
     pub fn offset_to_reveal(&self, index: usize) -> i32 {
         // モードごとに「その index が属するセル行の上端/高さ」を求め、あとは共通ロジック。
         let (row_top, row_h) = match self.mode {
+            // グループ表示（#880）では見出し行のぶんだけ下にずれる。
             LayoutMode::Detail => (
-                (index as i32) * self.metrics.row_height,
+                (self.row_of_index(index) as i32) * self.metrics.row_height,
                 self.metrics.row_height,
             ),
             LayoutMode::Grid => {
@@ -468,12 +733,16 @@ impl Layouter {
         }
         let top = top_client - header_h + self.scroll_offset;
         let bottom = bottom_client - header_h + self.scroll_offset;
-        let first = (top / row_h) as usize;
-        let last_inclusive = ((bottom - 1) / row_h) as usize;
-        if first >= self.item_count {
+        let first_row = (top / row_h) as usize;
+        let last_row_inclusive = ((bottom - 1) / row_h) as usize;
+        // グループ表示（#880）では掛かった行のうちアイテム行だけを拾う。行 → 表示順 index は
+        // 「その行より前にあるアイテム行の数」で、見出しを跨いでも index は連続する。
+        let first = self.indices_before_row(first_row);
+        let last = self.indices_before_row(last_row_inclusive + 1);
+        if first >= self.item_count || first >= last {
             return Vec::new();
         }
-        (first..=last_inclusive.min(self.item_count - 1)).collect()
+        (first..last.min(self.item_count)).collect()
     }
 
     /// グリッドの矩形交差。セル行 × セル列の直積のうち、件数内のインデックスを昇順で返す。
@@ -1084,6 +1353,211 @@ mod tests {
         // 下方スクロール中に上のセル行へ → 上端合わせ。
         l.set_scroll_offset(240);
         assert_eq!(l.offset_to_reveal(0), 0);
+    }
+
+    // ============================================================
+    // グループ表示（#880）
+    // ============================================================
+
+    /// `..` 1 行 ＋ 3 グループ（2 件 / 折りたたみ / 1 件）のレイアウト。行の並びは
+    ///
+    /// ```text
+    /// row 0: ..            (index 0)
+    /// row 1: [見出し 0]
+    /// row 2: index 1
+    /// row 3: index 2
+    /// row 4: [見出し 1]     ← 折りたたみ中（アイテム 0 件）
+    /// row 5: [見出し 2]
+    /// row 6: index 3
+    /// ```
+    fn grouped_layouter() -> Layouter {
+        let mut l = Layouter::new(metrics());
+        l.set_item_count(4);
+        l.set_group_layout(Some(GroupLayout::new(1, vec![2, 0, 1])));
+        l.set_viewport_height(24 + 200); // ヘッダー24 + 行領域200(=10行) → 全 7 行が見える
+        l
+    }
+
+    #[test]
+    fn group_layout_maps_indices_to_rows_across_headers() {
+        let g = GroupLayout::new(1, vec![2, 0, 1]);
+        assert_eq!(g.item_count(), 4);
+        assert_eq!(g.total_rows(), 7);
+        assert_eq!(g.row_of_index(0), 0, "`..` は見出しより前");
+        assert_eq!(g.row_of_index(1), 2);
+        assert_eq!(g.row_of_index(2), 3);
+        // 畳んだグループの見出し 1 行を跨ぐので、index 3 は 2 行ぶん飛ぶ。
+        assert_eq!(g.row_of_index(3), 6);
+        assert_eq!(g.header_row(0), Some(1));
+        assert_eq!(g.header_row(1), Some(4));
+        assert_eq!(g.header_row(2), Some(5));
+        assert_eq!(g.header_row(3), None);
+    }
+
+    #[test]
+    fn group_layout_row_kind_identifies_every_row() {
+        let g = GroupLayout::new(1, vec![2, 0, 1]);
+        let kinds: Vec<Option<RowKind>> = (0..8).map(|r| g.row_kind(r)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                Some(RowKind::Item(0)),
+                Some(RowKind::Header(0)),
+                Some(RowKind::Item(1)),
+                Some(RowKind::Item(2)),
+                Some(RowKind::Header(1)),
+                Some(RowKind::Header(2)),
+                Some(RowKind::Item(3)),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn group_layout_row_kind_and_row_of_index_are_inverse() {
+        // 写像が食い違うと、クリックした行と選択される行がずれる。全行で往復を固定する。
+        let g = GroupLayout::new(1, vec![2, 0, 1]);
+        for row in 0..g.total_rows() {
+            if let Some(RowKind::Item(index)) = g.row_kind(row) {
+                assert_eq!(g.row_of_index(index), row, "row {row} の往復");
+            }
+        }
+    }
+
+    #[test]
+    fn group_layout_without_leading_row() {
+        // `..` が無い一覧（ドライブ直下以外の検索結果など）でも先頭グループの見出しが row 0。
+        let g = GroupLayout::new(0, vec![2, 3]);
+        assert_eq!(g.header_row(0), Some(0));
+        assert_eq!(g.row_of_index(0), 1);
+        assert_eq!(g.header_row(1), Some(3));
+        assert_eq!(g.row_of_index(2), 4);
+        assert_eq!(g.total_rows(), 7);
+    }
+
+    #[test]
+    fn grouped_row_rect_leaves_room_for_headers() {
+        let l = grouped_layouter();
+        // index 0（`..`）はヘッダー直下。
+        assert_eq!(l.row_rect(0).unwrap().y, 24);
+        // index 1 は見出し 1 行を挟んで row 2。
+        assert_eq!(l.row_rect(1).unwrap().y, 24 + 2 * 20);
+        assert_eq!(l.row_rect(3).unwrap().y, 24 + 6 * 20);
+        assert!(l.row_rect(4).is_none(), "件数外");
+        // 見出しの矩形は行と同じ高さで、行の隙間へ収まる。
+        assert_eq!(l.header_rect(0).unwrap().y, 24 + 20);
+        assert_eq!(l.header_rect(2).unwrap().y, 24 + 5 * 20);
+        assert!(l.header_rect(3).is_none());
+    }
+
+    #[test]
+    fn grouped_content_height_counts_header_rows() {
+        let l = grouped_layouter();
+        // アイテム 4 行 + 見出し 3 行 = 7 行。見出しを数え落とすと末尾までスクロールできない。
+        assert_eq!(l.content_height(), 140);
+    }
+
+    #[test]
+    fn grouped_hit_test_returns_none_on_a_header_row() {
+        let l = grouped_layouter();
+        assert_eq!(l.hit_test(10, 24), Some(0), "row 0 は `..`");
+        assert_eq!(l.hit_test(10, 24 + 20), None, "row 1 は見出し");
+        assert_eq!(l.hit_test(10, 24 + 2 * 20), Some(1));
+        assert_eq!(l.hit_test(10, 24 + 4 * 20), None, "折りたたみ中の見出し");
+        assert_eq!(l.hit_test(10, 24 + 6 * 20), Some(3));
+    }
+
+    #[test]
+    fn grouped_hit_test_group_header_ignores_x() {
+        let l = grouped_layouter();
+        assert_eq!(l.hit_test_group_header(10, 24 + 20), Some(0));
+        assert_eq!(l.hit_test_group_header(10, 24 + 4 * 20), Some(1));
+        assert_eq!(l.hit_test_group_header(10, 24), None, "アイテム行");
+        // 列の合計幅（550）より右の余白でも見出しは掴める（見出しは全幅に描くため）。
+        assert!(
+            l.hit_test(700, 24 + 20).is_none(),
+            "アイテムのヒットテストは列幅外を拾わない"
+        );
+        assert_eq!(l.hit_test_group_header(700, 24 + 20), Some(0));
+    }
+
+    #[test]
+    fn grouped_visible_range_skips_header_rows() {
+        let mut l = grouped_layouter();
+        l.set_viewport_height(24 + 60); // 行領域 60px = 3 行
+        // row 0..3 = `..`, 見出し0, index1 → 表示順 index は 0..2。
+        assert_eq!(l.visible_range(), (0, 2));
+        // 見出しは row 1 の 1 つだけが可視。
+        assert_eq!(l.visible_group_range(), (0, 1));
+
+        l.set_scroll_offset(4 * 20); // row 4 から
+        // row 4..7 = 見出し1, 見出し2, index3 → 表示順 index は 3..4。
+        assert_eq!(l.visible_range(), (3, 4));
+        assert_eq!(l.visible_group_range(), (1, 3));
+    }
+
+    #[test]
+    fn grouped_indices_in_rect_excludes_headers() {
+        let l = grouped_layouter();
+        // row 1（見出し）だけを囲むと空。
+        assert!(
+            l.indices_in_rect(rect_from_points((10, 24 + 20), (100, 24 + 39)))
+                .is_empty()
+        );
+        // row 0..3（`..` 〜 index 2）を囲むと、見出しを除いた 3 件。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 24), (100, 24 + 79))),
+            vec![0, 1, 2]
+        );
+        // 折りたたみ中の見出し 2 行を跨いでも、拾うのはアイテム行だけ（row 3..=6）。
+        assert_eq!(
+            l.indices_in_rect(rect_from_points((10, 24 + 3 * 20), (100, 24 + 7 * 20 - 1))),
+            vec![2, 3]
+        );
+        // 見出し 2 行だけに掛かる範囲（row 4..=5）は空。
+        assert!(
+            l.indices_in_rect(rect_from_points((10, 24 + 4 * 20), (100, 24 + 6 * 20 - 1)))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn grouped_offset_to_reveal_accounts_for_headers() {
+        let mut l = grouped_layouter();
+        l.set_viewport_height(24 + 60); // 3 行ぶんの行領域
+        // index 3 は row 6。bottom = 7*20 = 140、view = 60 → 80。
+        assert_eq!(l.offset_to_reveal(3), 80);
+        // 上方向へ戻すときも行番号基準。index 1 は row 2 → 上端合わせで 40。
+        l.set_scroll_offset(80);
+        assert_eq!(l.offset_to_reveal(1), 40);
+    }
+
+    #[test]
+    fn grid_mode_ignores_the_group_layout() {
+        // グリッドのグループ化は本 Issue のスコープ外。設定済みでも幾何は従来どおりフラット。
+        let mut l = grouped_layouter();
+        l.set_mode(LayoutMode::Grid);
+        l.set_grid_metrics(GridMetrics {
+            cell_width: 100,
+            cell_height: 120,
+        });
+        l.set_viewport_width(350);
+        assert_eq!(l.total_rows(), 4, "グリッドでは見出し行を数えない");
+        assert!(l.header_rect(0).is_none());
+        assert_eq!(l.visible_group_range(), (0, 0));
+        // 4 件 / 3 列 = 2 セル行。
+        assert_eq!(l.content_height(), 240);
+    }
+
+    #[test]
+    fn clearing_the_group_layout_restores_flat_geometry() {
+        let mut l = grouped_layouter();
+        l.set_group_layout(None);
+        assert_eq!(l.total_rows(), 4);
+        assert_eq!(l.content_height(), 80);
+        assert_eq!(l.row_rect(1).unwrap().y, 24 + 20);
+        assert_eq!(l.hit_test(10, 24 + 20), Some(1));
+        assert_eq!(l.visible_group_range(), (0, 0));
     }
 
     #[test]
