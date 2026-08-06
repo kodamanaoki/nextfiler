@@ -7,7 +7,7 @@
 //!
 //! 拡張子表を 2 か所に持つと、片方だけ更新して素通りする事故（#866 で同型の失敗をした）
 //! が起きるため、グループ名・拡張子・列挙のすべてを [`file_type_groups!`] の 1 呼び出しから
-//! 生成する。グループを 1 行足せば `ALL` も `parse` も `of_extension` も同時に追随する。
+//! 生成する。グループを 1 行足せば `ALL` も `parse` も `extensions` も同時に追随する。
 
 /// グループ定義から enum・名前・拡張子表・全列挙をまとめて生成する。
 ///
@@ -28,7 +28,8 @@ macro_rules! file_type_groups {
         }
 
         impl FileTypeGroup {
-            /// 全グループ。検索の候補列挙と、色分けの既定パレット構築が共有する。
+            /// 全グループ。表の網羅・重複を見張るテスト（拡張子がグループ間で重複していないか、
+            /// 拡張子を持つグループすべてに既定色が割り当たっているか）が列挙に使う。
             pub const ALL: &'static [Self] = &[$(Self::$variant),*];
 
             /// URL / Omnibar / 設定ファイルでの表記。
@@ -88,47 +89,17 @@ file_type_groups! {
     File => "file", [];
 }
 
-impl FileTypeGroup {
-    /// 拡張子（ドットなし。大文字小文字は問わない）が属するグループ。どこにも属さなければ `None`。
-    ///
-    /// 拡張子を持たない項目・ディレクトリの判定は呼び出し側の責務。擬似グループ
-    /// （`Folder` / `File`）は拡張子表が空なので決してここから返らない。
-    pub fn of_extension(ext: &str) -> Option<Self> {
-        // 拡張子は ASCII 前提ではないため `to_lowercase`（`to_ascii_lowercase` ではない）。
-        let lower = ext.to_lowercase();
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|g| g.extensions().contains(&lower.as_str()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
 
     #[test]
-    fn every_extension_maps_back_to_its_own_group() {
-        // 単一定義から生成しているので、表と逆引きが食い違うことは本来ない。
-        // それでも押さえるのは、将来 `of_extension` に索引や早期 return を足したときに
-        // 「一部の拡張子だけ引けない」退行を検出できるようにするため。
-        for group in FileTypeGroup::ALL {
-            for ext in group.extensions() {
-                assert_eq!(
-                    FileTypeGroup::of_extension(ext),
-                    Some(*group),
-                    "{ext} が {} へ戻らない",
-                    group.as_str()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn extensions_are_unique_across_groups() {
-        // 重複があると `of_extension` は宣言順で先に来たグループを返す＝後ろのグループの色が
-        // 静かに出なくなる。表を足すときにここで落ちる。
+        // 拡張子 → 色の表（`FileColorTable`）はグループ順に `insert` して組むので、重複が
+        // あると後から入れたグループが前を上書きする＝前のグループの色が静かに出なくなる。
+        // 検索の `type=` も同じ表を引くため、影響は色分けだけに留まらない。表を足すときに
+        // ここで落ちる。
         let mut owner: HashMap<&str, &'static str> = HashMap::new();
         for group in FileTypeGroup::ALL {
             for ext in group.extensions() {
@@ -141,8 +112,9 @@ mod tests {
 
     #[test]
     fn extensions_are_lowercase_and_dotless() {
-        // 逆引きは小文字化した拡張子で `contains` するため、表側に大文字やドットが混じると
-        // その行だけ永久に一致しなくなる。
+        // 引く側（`FileColorTable::color_for_extension` / 検索の `matches`）はどちらも
+        // 小文字・ドットなしに正規化した拡張子で照合するため、表側に大文字やドットが
+        // 混じると、その行だけ永久に一致しなくなる。
         for group in FileTypeGroup::ALL {
             for ext in group.extensions() {
                 assert!(
@@ -152,19 +124,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn of_extension_is_case_insensitive() {
-        assert_eq!(
-            FileTypeGroup::of_extension("EXE"),
-            Some(FileTypeGroup::Executable)
-        );
-        assert_eq!(
-            FileTypeGroup::of_extension("Zip"),
-            Some(FileTypeGroup::Archive)
-        );
-        assert_eq!(FileTypeGroup::of_extension("unknown-ext"), None);
     }
 
     #[test]
