@@ -1476,6 +1476,9 @@ mod tests {
     /// 閲覧側（`ZipArchiveProvider`）と展開側は別々の実装なので、双方に同じコードページを
     /// 渡したときに同じ名前になることを直接突き合わせる。期待値も併記しておく——両側が
     /// 同じように壊れると、突き合わせだけでは気付けない。
+    ///
+    /// 一致を見るのは**名前の復号**についてであって、両側が同じエントリ集合を返すという主張では
+    /// ない（一覧側は `__MACOSX/` を除外するが展開側は書き出す。#1283 とは別の話）。
     #[test]
     fn extracted_names_match_the_names_listed_by_the_browsing_provider() {
         use crate::infrastructure::zip_provider::ZipArchiveProvider;
