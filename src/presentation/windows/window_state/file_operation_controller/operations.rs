@@ -2603,6 +2603,10 @@ impl FileOperationController {
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
         let items = Self::get_selected_items(state);
         if items.is_empty() {
+            // `..` にカーソルがあるだけの状態がここへ来る（#1274）。フォルダーを開いた直後の
+            // 常態なので、メニューから来たときにフォーカスを一覧へ戻さないと「メニューを閉じた
+            // だけで操作不能」に見える。他の早期 return と揃える。
+            LayoutController::restore_focus(state);
             return;
         }
 
@@ -2806,6 +2810,9 @@ impl FileOperationController {
     pub fn handle_restore_items(state: &mut WindowState, window: HWND) {
         let paths = Self::get_selected_paths(state);
         if paths.is_empty() {
+            // 圧縮（#1274）と同じ理由でフォーカスを戻す。ごみ箱の一覧でも `..` にカーソルが
+            // あるだけの状態がここへ来る。
+            LayoutController::restore_focus(state);
             return;
         }
 
