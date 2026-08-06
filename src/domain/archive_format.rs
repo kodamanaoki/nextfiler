@@ -91,11 +91,6 @@ impl ArchiveFormat {
             .max_by_key(|f| f.extension().len())
     }
 
-    /// `name` の拡張子を `self` のものへ置き換える。
-    ///
-    /// 既知の作成可能形式の拡張子で終わっているときだけ剥がし、それ以外は末尾へ足す。
-    /// `report.2026` のような「拡張子に見えるが形式ではない」末尾を削らないための規則で、
-    /// 形式コンボの選択変更で名前欄を書き換えるときに使う。
     /// 圧縮ダイアログの確定時に、実際に使う形式を決める（#866）。
     ///
     /// 入力された名前の拡張子が既知の作成可能形式なら**そちらを優先**する。コンボを触らずに
@@ -108,6 +103,11 @@ impl ArchiveFormat {
         Self::from_file_name(name).unwrap_or(chosen)
     }
 
+    /// `name` の拡張子を `self` のものへ置き換える。
+    ///
+    /// 既知の作成可能形式の拡張子で終わっているときだけ剥がし、それ以外は末尾へ足す。
+    /// `report.2026` のような「拡張子に見えるが形式ではない」末尾を削らないための規則で、
+    /// 形式コンボの選択変更で名前欄を書き換えるときに使う。
     pub fn replace_extension(self, name: &str) -> String {
         let stem = match Self::from_file_name(name) {
             Some(current) => &name[..name.len() - current.extension().len() - 1],
@@ -127,25 +127,35 @@ impl ArchiveFormat {
 /// 確定すると入力書庫が空になってから読まれる**（＝中身が消える）。既定値のまま Enter を押す
 /// のが最も自然な操作なので、既定値の側で衝突しないようにする。
 ///
+/// 連番は**衝突しなくなるまで進める**。`backup.7z` と `backup~1.7z` を同時に選んでいると
+/// `~1` も別の入力そのものになり、既定値のまま Enter が毎回拒否される（PR#1273 レビュー P2）。
+///
 /// これは「うっかり」を減らすだけで、保証は呼び出し側の宛先チェックが担う（手入力で同名を
-/// 打つ経路が残るため）。`~1` は複製（`resolve_duplicate_name`）と同じ表記に揃えている。
+/// 打つ経路が残るため）。`~N` は複製（`resolve_duplicate_name`）と同じ表記に揃えている。
 pub fn default_archive_name(
     base_stem: &str,
     format: ArchiveFormat,
     selected_names: &[String],
     case: NameEquivalence,
 ) -> String {
-    let candidate = format!("{}.{}", base_stem, format.extension());
+    let ext = format.extension();
     let collides = |name: &str| {
         selected_names
             .iter()
             .any(|s| case.name_key(s) == case.name_key(name))
     };
-    if collides(&candidate) {
-        format!("{}~1.{}", base_stem, format.extension())
-    } else {
-        candidate
+
+    let plain = format!("{base_stem}.{ext}");
+    if !collides(&plain) {
+        return plain;
     }
+
+    // 鳩の巣原理: 候補を選択件数 + 1 個ぶん試せば、必ず 1 つは空いている
+    // （選択項目は高々 `selected_names.len()` 個しか塞げない）。`unwrap_or` は到達しない。
+    (1..=selected_names.len() + 1)
+        .map(|n| format!("{base_stem}~{n}.{ext}"))
+        .find(|candidate| !collides(candidate))
+        .unwrap_or(plain)
 }
 
 #[cfg(test)]
@@ -300,6 +310,57 @@ mod tests {
             ),
             "report.zip"
         );
+    }
+
+    /// `~1` 自体が別の選択項目と衝突するなら、空くまで連番を進める（PR#1273 レビュー P2）。
+    ///
+    /// 進めないと `backup.7z` と `backup~1.7z` を同時に選んだとき、既定値のまま Enter が
+    /// 宛先チェックに毎回弾かれ、「既定値の側で衝突を避ける」契約が成立しない。
+    #[test]
+    fn default_archive_name_advances_the_suffix_until_it_is_free() {
+        for format in ArchiveFormat::ALL {
+            let ext = format.extension();
+            let selected = vec![format!("backup.{ext}"), format!("backup~1.{ext}")];
+            assert_eq!(
+                default_archive_name("backup", *format, &selected, NameEquivalence::IgnoreCase),
+                format!("backup~2.{ext}"),
+                "{format:?}: `~1` も選択項目なら `~2` へ進むべき"
+            );
+        }
+
+        // 連続して埋まっていても空きまで進む。
+        let selected: Vec<String> = ["backup.zip", "backup~1.zip", "backup~2.zip", "backup~3.zip"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            default_archive_name(
+                "backup",
+                ArchiveFormat::Zip,
+                &selected,
+                NameEquivalence::IgnoreCase
+            ),
+            "backup~4.zip"
+        );
+    }
+
+    /// 選択件数 + 1 個ぶん試せば必ず空きがある（鳩の巣原理）ことを、全形式で
+    /// 「返り値が選択項目のどれとも一致しない」形で固定する。
+    #[test]
+    fn default_archive_name_never_returns_a_selected_name() {
+        for format in ArchiveFormat::ALL {
+            let ext = format.extension();
+            // 素の名前と `~1`..`~3` を全部埋めておく。
+            let mut selected = vec![format!("backup.{ext}")];
+            selected.extend((1..=3).map(|n| format!("backup~{n}.{ext}")));
+
+            let name =
+                default_archive_name("backup", *format, &selected, NameEquivalence::IgnoreCase);
+            assert!(
+                !selected.iter().any(|s| s.eq_ignore_ascii_case(&name)),
+                "{format:?}: 既定名 {name} が選択項目と衝突している"
+            );
+        }
     }
 
     /// 衝突判定は FS の名前規則に従う。Windows ローカル（`IgnoreCase`）では大小違いも同名。

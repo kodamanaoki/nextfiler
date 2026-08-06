@@ -1667,6 +1667,35 @@ mod tests {
         );
     }
 
+    /// 複数選択で `~1` まで埋まっているときは、空く番号まで進む（PR#1273 レビュー P2）。
+    ///
+    /// `~1` で止まると既定値のまま Enter が宛先チェックに毎回弾かれ、既定値で衝突を避ける
+    /// 意味が無くなる。単一選択の対照（上のテスト）と合わせて、進み方が選択内容で決まる
+    /// ことを固定する。
+    #[test]
+    fn compress_default_name_skips_suffixes_taken_by_other_selected_items() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
+            ("backup.zip", "C:\\backup.zip"),
+            ("backup~1.zip", "C:\\backup~1.zip"),
+        ]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(None);
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        let calls = dialog_service.compress_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0, "backup~2.zip",
+            "`~1` も選択項目なら `~2` まで進むべき"
+        );
+    }
+
     /// 圧縮ダイアログをキャンセルしたら、ジョブも投入されず前回形式も書き換わらない。
     #[test]
     fn cancelling_the_compress_dialog_changes_nothing() {
