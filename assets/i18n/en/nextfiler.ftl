@@ -111,6 +111,10 @@ omnibar-filter-placeholder = Filter
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt)
+# The flyout opened from a breadcrumb chevron (#825). Both are disabled entries, there so that
+# "opened but nothing in it" and "cut off at the cap" are never silent.
+breadcrumb-flyout-empty = No subfolders
+breadcrumb-flyout-truncated = {$count} more not shown
 search-result-name = Search: {$term}
 error-transfer-into-search = Cannot copy or move items into search results
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
@@ -994,6 +998,10 @@ acc-action-open = Open
 acc-action-press = Press
 acc-action-switch = Switch
 acc-action-navigate = Go to
+acc-action-expand = Expand
+# The breadcrumb chevrons (#825). Pressing one opens a flyout with that level's subfolders. The
+# name carries the segment so it is clear whose subfolders are listed.
+acc-name-breadcrumb-chevron = Subfolders of {$name}
 # Joins a row's supporting details (type, size, modified) into one spoken phrase. Punctuation
 # differs per language, so the separator belongs here rather than in the code.
 acc-detail-separator = {","}{" "}

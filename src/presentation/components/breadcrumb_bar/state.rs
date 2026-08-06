@@ -7,14 +7,16 @@ use windows::Win32::Graphics::Gdi::HFONT;
 /// クリック位置が帯のどこに当たったか。
 ///
 /// シェブロンと真の空白を区別する。両者を混ぜると、シェブロン上のクリックが空白扱いになり
-/// 編集モードへ入ってしまう（編集の入口は「空白部クリック」で、シェブロンのフライアウトは
-/// #825 の範囲）。
+/// 編集モードへ入ってしまう（編集の入口は「空白部クリック」、シェブロンはフライアウト）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HitZone {
     /// セグメントのラベル/バックプレート上。値は `segments` の絶対インデックス。
     Segment(usize),
-    /// セグメント間のシェブロン上。現時点では何もしない（#825 でフライアウトを出す）。
-    Chevron,
+    /// セグメント直後のシェブロン上。値は**そのシェブロンが子を出すセグメント**の絶対
+    /// インデックス（#825）。末尾セグメントのシェブロンはカレント配下の子を出す。
+    Chevron(usize),
+    /// 幅不足で省略した祖先を示す「…」の上（#825）。省略された祖先へ直接移動できる。
+    Overflow,
     /// どのセグメントにもシェブロンにも当たらない空白。
     Blank,
 }
@@ -30,7 +32,8 @@ pub(crate) struct SegmentLayout {
     pub segment_rect: RECT,
     /// ラベル描画矩形（左右パディングを除いた内側）。
     pub text_rect: RECT,
-    /// 直後のシェブロン矩形。末尾セグメントの後ろには置かないため `None`。
+    /// 直後のシェブロン矩形。**末尾セグメントにも置く**（カレント配下の子を出す, #825）。
+    /// 帯の右端で幅が残らず潰れた場合だけ `None`（描画もヒットテストもしない）。
     pub chevron_rect: Option<RECT>,
 }
 
@@ -38,10 +41,14 @@ pub(crate) struct BreadcrumbState {
     /// 最上位の祖先が先頭・カレントが末尾。
     pub segments: Vec<BreadcrumbSegment>,
     pub layouts: Vec<SegmentLayout>,
-    /// 幅不足で先頭側を省略したか（省略記号を描く）。
-    pub overflowed: bool,
-    /// hover 中のセグメント（バックプレートを描く対象）。シェブロン/空白上では `None`。
-    pub hovered: Option<usize>,
+    /// 幅不足で先頭側を省略したときの「…」の矩形。省略していなければ `None`。
+    /// クリックで省略された祖先のフライアウトを出す（#825）。
+    pub overflow_rect: Option<RECT>,
+    /// hover 中の位置（バックプレートを描く対象）。空白上では `None`。
+    pub hovered: Option<HitZone>,
+    /// 子一覧の取得を待っているシェブロン（#825）。値はセグメントの絶対インデックス。
+    /// 押下状態のまま描いて「読み込み中」を示す（UI スレッドは止めない）。
+    pub pending_chevron: Option<usize>,
     /// 押下が始まった位置。`None` はボタンが押されていない状態で、
     /// `Some(HitZone::Blank)`（空白で押した）とは区別する。
     pub pressed: Option<HitZone>,
@@ -65,8 +72,9 @@ impl BreadcrumbState {
         Self {
             segments: Vec::new(),
             layouts: Vec::new(),
-            overflowed: false,
+            overflow_rect: None,
             hovered: None,
+            pending_chevron: None,
             pressed: None,
             font: HFONT::default(),
             dpi: 96,

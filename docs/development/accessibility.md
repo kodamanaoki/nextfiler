@@ -152,12 +152,12 @@ child id で公開する。技術は 4 つとも同じなので、COM の作法�
 | --- | --- | --- | --- |
 | コマンドバー | `TOOLBAR` | `PUSHBUTTON`（「…」は `BUTTONDROPDOWN`） | 押す |
 | タブバー | `PAGETABLIST` | `PAGETAB` | 切り替える |
-| パンくず | `TOOLBAR` | `PUSHBUTTON` | 移動する |
+| パンくず | `TOOLBAR` | セグメントは `PUSHBUTTON`、シェブロンは `BUTTONMENU`（`HASPOPUP`, #825） | 移動する / 展開する |
 | ドライブバー | `COMBOBOX`（`HASPOPUP`） | `LISTITEM` | 移動する |
 
 実行は既存の経路（`WM_COMMAND(IDM_*)` / `AppMessage::TabSelected` /
-`AppMessage::BreadcrumbSegmentClicked` / `WM_COMMAND(id, CBN_SELCHANGE)`）へ流すだけで、支援技術
-専用の実行経路は持たない。
+`AppMessage::BreadcrumbSegmentClicked` / `AppMessage::BreadcrumbFlyoutRequested` /
+`WM_COMMAND(id, CBN_SELCHANGE)`）へ流すだけで、支援技術専用の実行経路は持たない。
 
 行と違ってバーの項目は多くて 20 個程度なので、`ViewState` を直接読む代わりに**呼び出しごとに
 スナップショットを作る**。COM オブジェクトへ状態の借用を渡さずに済むぶん、再入で借用が競合する
@@ -171,12 +171,21 @@ child id で公開する。技術は 4 つとも同じなので、COM の作法�
 - 溢れて省略されたパンくずの祖先と、閉じたドロップダウンの中のドライブは `OFFSCREEN` のみ。
   移動は絶対インデックスで送るので**画面に出ていなくても実行できる**。ここを落とすと「画面が
   狭いときだけ祖先へ戻れない」という支援技術側の制約になる。
+- **同じ帯でも要素ごとに分かれる**。パンくずのシェブロン（#825）は矩形からフライアウトを開く位置を
+  起こすので、畳まれた祖先のシェブロンは `OFFSCREEN` ＋ `UNAVAILABLE` でアクションも報告しない
+  （祖先そのものはセグメント項目から移動できる）。可否が帯の幅で動くぶん、`BarSignature.states` に
+  可否列を入れて `EVENT_OBJECT_STATECHANGE` を出す必要がある。
 
 child id はどのバーも表示順 + 1 だが、**コマンドバーだけは「配置順」ではなく「宣言順」**
 （`commands::PRIMARY` の並び + 「…」）で通す。配置（`layouts`）の添字は帯の幅で動くため、それを
 child id にするとウィンドウ幅を変えただけで支援技術のキャッシュが別のボタンを指す。配置との
 対応は `layout_index_of` / `item_index_of` が写し、両者は幅が足りているときしか一致しない
 （`overflow_index` が `buttons.len()` とずれるのと同じ理由）。
+
+**パンくずは 1 セグメントにつき 2 項目**（セグメント本体とその直後のシェブロン, #825）を、
+`2i` / `2i+1` の順で公開する。写像の定義元は `breadcrumb_bar/accessible.rs` の `item_kind_of` 1 つで、
+数え上げ（`snapshot`）と実行（`do_default_action`）の両方がここを通る。片方だけ直すと「移動する」の
+つもりでフライアウトが開く。
 
 ### 変化の通知
 
@@ -194,7 +203,7 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 | 列構成（可視カラムの切替・「場所」列の増減・表示モード切替） | —（MSAA は列を公開しない） | `StructureChanged(ChildrenInvalidated)` |
 | 選択集合（行） | `EVENT_OBJECT_SELECTIONWITHIN` | `Selection_Invalidated` |
 | 選択（タブ・ドライブ） | `EVENT_OBJECT_SELECTION` | —（バーは MSAA のみ） |
-| 項目の可否（コマンドバー） | `EVENT_OBJECT_STATECHANGE` | 同上 |
+| 項目の可否（コマンドバーのボタン、パンくずのシェブロン） | `EVENT_OBJECT_STATECHANGE` | 同上 |
 | フォーカス行／項目、またはコントロールがフォーカスを得た | `EVENT_OBJECT_FOCUS`（行はさらに `EVENT_OBJECT_SELECTION`） | `AutomationFocusChanged`（行はさらに `SelectionItem_ElementSelected`） |
 
 UIA 側は `UiaClientsAreListening()` が偽なら何も作らずに帰る。行が数万件あるビューでは、毎メッセージ

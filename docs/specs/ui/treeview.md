@@ -132,9 +132,11 @@
 ## 5. 非同期展開フロー
 
 1. ユーザーがコンテナノードを展開 → ビューが展開待ちノードを保持し、`ILVN_EXPAND_NEEDED` を通知。
-2. `treeview_notify_handler` → `tree_controller` が `take_pending_expand()` で対象ノードを取得し、`item_map` から `VirtualPath` を解決して `JobManager` の **Concurrent レーン**へ列挙ジョブを投入（`request_tree_expansion`）。同じノードに先行ジョブが残っていればキャンセルし、`in_flight_expansions` を新しい `JobId` で上書きする。
+2. `treeview_notify_handler` → `tree_controller` が `take_pending_expand()` で対象ノードを取得し、`item_map` から `VirtualPath` を解決して `JobManager` の **Concurrent レーン**へ列挙ジョブを投入（`request_tree_expansion(…, ExpansionTarget::TreeNode(node), …)`）。同じノードに先行ジョブが残っていればキャンセルし、`in_flight_expansions` を新しい `JobId` で上書きする。
 3. 取得完了後、`AppMessage::TreeExpandComplete` を `post_app_message`（`WM_APP_DISPATCH` を `PostMessageW`）で親ウィンドウへ通知。
-4. 受信側（`handle_tree_expansion_complete`）が `JobId` を照合して古い completion を捨て、`set_children()` で子を取り付ける。
+4. 受信側が `ExpansionTarget` で宛先を振り分け、`TreeNode` なら `handle_tree_expansion_complete` が `JobId` を照合して古い completion を捨て、`set_children()` で子を取り付ける。
+
+このジョブはパンくずのシェブロンフライアウト（#825）も使います（宛先 `ExpansionTarget::BreadcrumbFlyout`）。列挙の中身（フォルダーだけ・隠しは設定どおり・名前順）は共通で、違うのは結果の届け先だけです。
 
 ノード選択時は `selected_node()`／選択変化通知（`ILVN_TREE_SELECTION_CHANGED`）でノードハンドルを取り、`item_map` から `VirtualPath` を引いて `NavigationController::navigate_to_path()` でペインのナビゲーションと連動します。`item_map` の値を直接使うため、パスと乖離する表示名（`gdrive://{id}` 等）もそのまま保たれます。
 

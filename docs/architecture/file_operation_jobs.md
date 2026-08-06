@@ -45,7 +45,7 @@ Application  JobManager (job_manager.rs)
 | ジョブ | `op_type` | 導入 |
 | --- | --- | --- |
 | `ListDirectoryJob` | `LIST_DIR` | #451 |
-| `TreeExpansionJob` | `TREE_EXPAND` | #452 |
+| `TreeExpansionJob` | `TREE_EXPAND` | #452（宛先は `ExpansionTarget`。ツリー展開とパンくずのシェブロンフライアウト #825 が共用） |
 | `RoleResolveJob` | `ROLE_RESOLVE` | #477 |
 | `ApplyViewPropsJob` | `APPLY_VIEW_PROPS` | #485 |
 | `SortJob` | `SORT` | #540 |

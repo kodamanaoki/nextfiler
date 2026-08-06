@@ -167,6 +167,21 @@ pub enum AppMessage {
     },
     /// パンくずの空白部がクリックされた（#676）。編集モード（COMBOBOX）へ切り替える。
     BreadcrumbEditRequested,
+    /// パンくずのシェブロン（または「…」）が押された（#825）。その階層の子フォルダーを
+    /// フライアウトで出す。
+    ///
+    /// `segment_index` が `Some(i)` ならセグメント `i` 直後のシェブロン（`i` 配下の子を出す。
+    /// 末尾なら現在フォルダーの子、その 1 つ前なら現在フォルダーの兄弟）、`None` なら幅不足で
+    /// 畳まれた祖先の「…」。`(x, y)` はメニューを出す画面座標。
+    ///
+    /// 子一覧の取得は FS への I/O を伴うため親側が非同期ジョブへ投げる（バーは押された場所だけ
+    /// 知らせる）。メニューの構築に i18n・アイコン・FS 解決が要るのも `ShowCommandOverflow` と
+    /// 同じ理由。
+    BreadcrumbFlyoutRequested {
+        segment_index: Option<usize>,
+        x: i32,
+        y: i32,
+    },
 
     /// 新しいリリースが見つかった（#803）。起動時の更新チェックを行った背景スレッドが
     /// `post_app_message` で載せる。UI 側はクリックでリリースページを開くトーストを出す。
@@ -211,7 +226,8 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 ///
 /// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
 /// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / NewTab / TabReordered /
-/// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。KeyEvent も同期配送だが、テスト時に
+/// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested /
+/// BreadcrumbFlyoutRequested）専用。KeyEvent も同期配送だが、テスト時に
 /// モックへ差し替えられるよう [`send_key_event_via`] が直接 `send_message` を呼ぶため、ここは通らない。
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     let ptr = Box::into_raw(Box::new(msg));

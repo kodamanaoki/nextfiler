@@ -1434,9 +1434,12 @@ use crate::domain::file_system::FileItem;
 pub type TreeExpansionProducer =
     Box<dyn FnOnce(&std::sync::atomic::AtomicBool) -> Result<Vec<FileItem>, AppError> + Send>;
 
-/// tree view の子要素展開ジョブ。Concurrent レーンで `thread::spawn` 実行される。
+/// 子フォルダー列挙ジョブ。Concurrent レーンで `thread::spawn` 実行される。
+///
+/// 宛先はツリーのノードとパンくずのフライアウト（#825）の 2 通りで、
+/// [`ExpansionTarget`](super::ExpansionTarget) が運ぶ。列挙そのものは同一。
 pub struct TreeExpansionJob {
-    pub h_item: isize,
+    pub target: super::ExpansionTarget,
     // `&self` でしか呼べない `execute` の中で FnOnce を消費するため、Mutex+Option で take する。
     producer: std::sync::Mutex<Option<TreeExpansionProducer>>,
     pub tree_notifier: Arc<dyn super::TreeExpansionNotifier>,
@@ -1449,12 +1452,12 @@ impl TreeExpansionJob {
     pub fn new_for_directory(
         fs: Arc<dyn FileSystem>,
         path: PathBuf,
-        h_item: isize,
+        target: super::ExpansionTarget,
         tree_notifier: Arc<dyn super::TreeExpansionNotifier>,
         show_hidden: bool,
     ) -> Self {
         Self::new_custom(
-            h_item,
+            target,
             Box::new(move |_token| {
                 let items = crate::domain::file_system::collect_directory(fs.as_ref(), &path)?;
                 let mut dirs: Vec<FileItem> = items
@@ -1471,12 +1474,12 @@ impl TreeExpansionJob {
     /// カスタム展開: `producer` クロージャが任意ロジックで `Vec<FileItem>` を組み立てる。
     /// OneDrive ルート展開（OAuth API + ラベル動的構築）等で使用する。
     pub fn new_custom(
-        h_item: isize,
+        target: super::ExpansionTarget,
         producer: TreeExpansionProducer,
         tree_notifier: Arc<dyn super::TreeExpansionNotifier>,
     ) -> Self {
         Self {
-            h_item,
+            target,
             producer: std::sync::Mutex::new(Some(producer)),
             tree_notifier,
         }
@@ -1525,12 +1528,12 @@ impl FileJob for TreeExpansionJob {
         };
 
         // 完了通知は成功・失敗・キャンセルのいずれでも必ず 1 回送る。受信側 (UI スレッド) で
-        // `Box::from_raw` による回収・`completion.job_id == in_flight_expansions[h_item]` の
-        // 照合・不一致時の payload 破棄を行う。
+        // `Box::from_raw` による回収・`target` による宛先の振り分け・`completion.job_id` と
+        // 宛先側の in-flight 記録の照合・不一致時の payload 破棄を行う。
         self.tree_notifier
             .notify_tree_expansion_complete(super::TreeExpansionCompletion {
                 job_id: ctx.job_id,
-                h_item: self.h_item,
+                target: self.target,
                 result,
             });
 

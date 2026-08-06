@@ -295,14 +295,32 @@ pub trait TreeExpansionNotifier: Send + Sync {
     fn notify_tree_expansion_complete(&self, completion: TreeExpansionCompletion);
 }
 
+/// 子フォルダー列挙ジョブ（`TreeExpansionJob`）の要求元。
+///
+/// 「子フォルダーを 1 階層だけ非同期に読む」処理はツリー展開とパンくずのシェブロン
+/// フライアウト（#825）で完全に同型なので、ジョブ型・レーン・通知経路を共有し、**結果の
+/// 宛先だけ**をこの enum で区別する。受信側（`app_messages`）がここで分岐する。
+///
+/// 番兵値（負の `h_item` 等）で区別しないのは、値の意味が呼び出し側と受信側の暗黙の
+/// 取り決めになり、片方だけ変えても気付けないため。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpansionTarget {
+    /// ツリービューのノード。値は presentation 層のノードハンドル（オペークな isize）。
+    TreeNode(isize),
+    /// パンくずのシェブロンフライアウト（#825）。どの要求かは `job_id` が識別するため、
+    /// ここに追加の情報は要らない。
+    BreadcrumbFlyout,
+}
+
 /// `AppMessage::TreeExpandComplete` のペイロード。
 ///
-/// 受信側 (UI スレッド) は `h_item` から対象ツリーアイテムを特定し、
-/// `tree_view_state.in_flight_expansions[h_item] == job_id` の場合のみ
-/// 結果を反映する（古い展開要求は破棄）。
+/// 受信側 (UI スレッド) は `target` で宛先を振り分け、ツリーなら `h_item` から対象ツリー
+/// アイテムを特定して `tree_view_state.in_flight_expansions[h_item] == job_id` の場合のみ
+/// 結果を反映する（古い展開要求は破棄）。フライアウトも同じく `job_id` の照合で
+/// 陳腐化した結果を捨てる。
 pub struct TreeExpansionCompletion {
     pub job_id: JobId,
-    pub h_item: isize,
+    pub target: ExpansionTarget,
     pub result: Result<Vec<crate::domain::file_system::FileItem>, AppError>,
 }
 
@@ -1020,22 +1038,22 @@ impl JobManager {
         })))
     }
 
-    /// tree view の子要素展開（標準的なディレクトリ列挙）を Concurrent レーンに投入する。
+    /// 子フォルダーの標準的なディレクトリ列挙を Concurrent レーンに投入する。
     ///
-    /// 完了結果は `tree_notifier.notify_tree_expansion_complete` 経由で
-    /// `AppMessage::TreeExpandComplete` として UI スレッドへ通知される。
-    /// 古い展開要求は `request_cancel` で中断できる。
+    /// 宛先（ツリーのノード / パンくずのフライアウト）は `target` が決める。完了結果は
+    /// `tree_notifier.notify_tree_expansion_complete` 経由で `AppMessage::TreeExpandComplete`
+    /// として UI スレッドへ通知される。古い要求は `request_cancel` で中断できる。
     pub fn request_tree_expansion(
         &self,
         fs: Arc<dyn FileSystem>,
         path: PathBuf,
-        h_item: isize,
+        target: ExpansionTarget,
         show_hidden: bool,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(TreeExpansionJob::new_for_directory(
             fs,
             path,
-            h_item,
+            target,
             self.tree_notifier.clone(),
             show_hidden,
         ))))
@@ -1046,11 +1064,11 @@ impl JobManager {
     /// を実行し、`Vec<FileItem>` を返す。完了通知経路は `request_tree_expansion` と同じ。
     pub fn request_tree_expansion_custom(
         &self,
-        h_item: isize,
+        target: ExpansionTarget,
         producer: TreeExpansionProducer,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(TreeExpansionJob::new_custom(
-            h_item,
+            target,
             producer,
             self.tree_notifier.clone(),
         ))))

@@ -490,6 +490,11 @@ pub trait BreadcrumbBarOperation {
     fn set_segments(&mut self, segments: Vec<BreadcrumbSegment>);
     /// `index` 番目のセグメントの移動先。範囲外なら `None`。
     fn segment_target(&self, index: usize) -> Option<VirtualPath>;
+    /// 幅不足で省略した祖先（「…」に畳まれた先頭側）を、並び順のまま返す（#825）。
+    /// 省略が無ければ空。
+    fn hidden_ancestors(&self) -> Vec<BreadcrumbSegment>;
+    /// 子一覧の取得を待っているシェブロンを設定する（#825）。待機中は押下状態で描く。
+    fn set_pending_chevron(&mut self, segment_index: Option<usize>);
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
     /// 可視/不可視を切り替える（編集モードでは COMBOBOX と入れ替わる）。
     fn set_visible(&self, visible: bool);
