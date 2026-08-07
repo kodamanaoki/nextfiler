@@ -196,9 +196,9 @@ c("file_hash", Scope::List, menu::IDM_FILE_HASH, Category::FileOps),
 > `BINDINGS` を突き合わせて落とします。束縛テーブルを経由せずに効くキー（`IDM_NAV_UP` の
 > `Backspace`）だけは `ACCEL_WITHOUT_BINDING` へ理由付きで載せます。
 > **キーを外すときは `accel_key: None` と ftl の行削除を同時に**行ってください。`accel_key` を
-> 残して ftl だけ消すと、`tr()` が未定義キーをそのまま返すため
-> `フルパスのコピー (accel-copy-path)` と無言で表示されます（`accel_keys_exist_in_both_catalogs`
-> が検出します）。
+> 残して ftl だけ消しても `tr()` は失敗しないので、ビルドもテストも通ったまま**画面にだけ**
+> `すべて選択␉No localization for id: "accel-edit-select-all"` が出ます（実測）。
+> `accel_keys_exist_in_both_catalogs` が検出します。
 
 既定キーを持たせない（メニュー / コマンドパレット専用にする）場合は、`BINDINGS` にも
 `COMMAND_CATALOG` にも載せません。カタログは「既定表に現れるコマンド」の一覧である

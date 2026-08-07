@@ -470,8 +470,10 @@ pub const COMMANDS: &[Command] = &[
         glyph: Some(glyph::COPY),
         // 既定のキー割当を持たない（#1288）。かつての `V` は #855 で登録ビューア
         // （`IDM_FILE_VIEW`）へ明け渡した。`accel-copy-path` を残すと、`V` を押すとビューアが
-        // 起動するのに「フルパスのコピー (V)」と表示される。`[keybindings]` の `copy_path` で
-        // 割り当て直せる（`accel-*` は手書きの既定表記なので、再割当は反映されない）。
+        // 起動するのに「フルパスのコピー (V)」と表示される。**ftl の行だけ消すのでは不足**で、
+        // `tr` は失敗せず `No localization for id: "accel-copy-path"` を画面へ出す（実測）。
+        // `[keybindings]` の `copy_path` で割り当て直せる（`accel-*` は手書きの既定表記なので、
+        // 再割当は反映されない）。
         accel_key: None,
         aliases: &["copypath", "fullpath", "path"],
         in_palette: true,
@@ -1728,9 +1730,9 @@ mod tests {
 
     /// ロケール `src`（ftl 全文）から `key` の値を引く。無ければ `None`。
     ///
-    /// `tr()` は使えない。i18n 未初期化の単体テストでは未定義キーと同じく `message_id` を
-    /// そのまま返すため、「値が正しい」と「そもそも定義が無い」を区別できない
-    /// （この無言のフォールバックこそ #1288 で塞ぐ穴そのもの）。
+    /// `tr()` は使えない。単体テストでは i18n ローダーが未初期化で、`tr()` はキーの定義有無に
+    /// 関わらず `message_id` をそのまま返す（`i18n.rs` の `None` 分岐）ため、「値が正しい」と
+    /// 「そもそも定義が無い」を区別できない。だからカタログの実ファイルを直接読む。
     fn ftl_value<'a>(src: &'a str, key: &str) -> Option<&'a str> {
         src.lines().find_map(|l| {
             l.strip_prefix(key)
@@ -1749,9 +1751,11 @@ mod tests {
 
     /// `accel_key` の指す i18n キーが ja / en 両方に実在する（#1288）。
     ///
-    /// 欠けても `tr` が `message_id` を返すだけなのでビルドもテストも通り、画面に
-    /// `フルパスのコピー (accel-copy-path)` と**無言で**出る。`accel_key: None` にせず ftl
-    /// だけ消した場合がこれにあたる。
+    /// 欠けても `tr` はエラーを返さないのでビルドもテストも通り、**画面にだけ**壊れた文言が
+    /// 出る。`accel_key: None` にせず ftl だけ消した場合がこれで、実機のオーバーフロー
+    /// メニューは `すべて選択␉No localization for id: "accel-edit-select-all"` と表示した
+    /// （実測。ローダー初期化済みでは `FluentLanguageLoader::get` がこの文字列を返す。
+    /// `message_id` がそのまま出るのは未初期化時＝単体テストのほう）。
     #[test]
     fn accel_keys_exist_in_both_catalogs() {
         for c in COMMANDS {
@@ -1765,7 +1769,8 @@ mod tests {
                 assert!(
                     ftl_value(src, key).is_some(),
                     "accel_key '{key}'（id={}）が {lang} カタログに無い。\
-                     tr() は未定義キーをそのまま返すので、画面にキー名が出る",
+                     tr() は失敗しないので、画面にだけ \
+                     'No localization for id: \"{key}\"' が出る",
                     c.id
                 );
             }
