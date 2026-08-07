@@ -900,6 +900,10 @@ fn draw_grid(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
     // パス 1: GDI+ で選択/hover/フォーカスのバックプレートを描き切る（GDI と混ぜられない）。
     draw_grid_backplates(hdc, state, has_focus, first, last);
 
+    // グループ見出し（#1291）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
+    // 詳細表示と同じ関数を通す＝見出しの見た目は表示モードによらず同じになる。
+    draw_group_headers(hdc, state, has_focus);
+
     // パス 2: 以降は GDI。サムネイル/大アイコンとラベル。
     for index in first..last {
         let Some(cell) = state.layouter.cell_rect(index) else {
@@ -937,6 +941,9 @@ fn draw_grid_backplates(
     let hc = state.palette.high_contrast;
     let radius = if hc { 0 } else { scale(BACKPLATE_RADIUS) };
     let inset = scale(BACKPLATE_INSET);
+    // 見出し（#1291）がフォーカスを持っている間はセルの枠を描かない。枠を 2 本描くと
+    // 「どちらが今のフォーカスか」が画面から読めなくなる（詳細表示の行と同じ扱い）。
+    let header_has_focus = group_focus::focused(state).is_some();
 
     unsafe {
         let canvas = AaCanvas::new(hdc);
@@ -988,7 +995,7 @@ fn draw_grid_backplates(
                 );
             }
             // キーボードフォーカスセルの実線枠。
-            if has_focus && state.selection.current() == Some(index) {
+            if has_focus && state.selection.current() == Some(index) && !header_has_focus {
                 frame_backplate(
                     hdc,
                     canvas.as_ref(),

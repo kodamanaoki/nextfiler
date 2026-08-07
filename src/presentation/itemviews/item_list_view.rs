@@ -28,7 +28,8 @@ use crate::presentation::icon_helper;
 use crate::presentation::itemviews::columns::{self, ColumnId};
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{
-    ColumnSpec, GridMetrics, GroupLayout, LayoutMetrics, LayoutMode, Layouter, Rect, RowKind,
+    ColumnSpec, GridMetrics, GridSpot, GroupLayout, LayoutMetrics, LayoutMode, Layouter, Rect,
+    RowKind,
 };
 use crate::presentation::itemviews::selection_manager::SelectionManager;
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
@@ -978,11 +979,16 @@ fn build_grid_metrics(dpi: u32, icon_size: IconSize) -> LayoutMetrics {
 }
 
 /// グリッドモードのセル寸法（#535）。スケール後のピクセル値。アイコンサイズ段（#883）で変わる。
+///
+/// グループ見出し帯（#1291）はアイコンサイズ段に**追随させない**。見出しは文字 1 行なので、
+/// セル高（特大なら 200px 超）へ合わせると帯だけで画面が埋まる。詳細表示の行高（`ROW_HEIGHT`）に
+/// 揃えることで、見出しの見た目が表示モードによらず同じになる。
 fn grid_metrics(dpi: u32, icon_size: IconSize) -> GridMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
     GridMetrics {
         cell_width: scale(icon_size.cell_width()),
         cell_height: scale(icon_size.cell_height()),
+        group_header_height: scale(ROW_HEIGHT),
     }
 }
 
@@ -1111,9 +1117,10 @@ fn apply_display_geometry(
     // サイズだけ変わるときのスクロールアンカー（上端に見えている項目）。モードが変わるときは
     // 先頭へ戻すので採らない。
     let anchor = (!mode_changed).then(|| state.layouter.visible_range().0);
-    // グリッドには見出しが無い（#880）ので、モードが変わったら見出しのキーボードフォーカス
-    // （#1292）は捨てる。`group_focus::focused` はグリッドで `None` を返すが、生の値は残るため、
-    // 詳細表示へ戻したときに古い見出しフォーカスが**復活してしまう**。
+    // モードが変わったら見出しのキーボードフォーカス（#1292）は捨てる。見出し自体は詳細表示にも
+    // グリッドにもある（#1291）が、**幾何が丸ごと作り直され、スクロールも先頭へ戻る**ので、
+    // 画面から消えた位置のフォーカスだけが残る。ここで落とさないと、切替後の最初のキーが
+    // 「どこにも見えていない見出し」を畳んだり展開したりする。
     if mode_changed {
         let _ = group_focus::clear(state);
     }

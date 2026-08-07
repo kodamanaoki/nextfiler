@@ -24,13 +24,13 @@
 //!   フォーカスが移る**。以後の Enter / Space / 矢印も、支援技術が読む名前と状態も、別のグループを
 //!   指したまま動く。キーで引き直せば、並びが変わっても同じグループを追い、消えていれば自然に
 //!   `None` になる（[`grouping::GroupSpan::key`] は折りたたみの同定にも使っている安定キー）。
-//! - 見出しフォーカスへ**入れるのはキーボード（←）だけ**。マウス操作は [`clear`] で必ず外す
-//!   （#880 のマウス挙動を変えない）。
+//! - 見出しフォーカスへ**入れるのはキーボードだけ**（詳細表示は ←、グリッドは上下移動で見出しを
+//!   停留点として踏む。#1291）。マウス操作は [`clear`] で必ず外す（#880 のマウス挙動を変えない）。
 //! - **見出しが「今は無い」だけの状態では捨てない／「もう無い」なら捨てる**を区別する。
-//!   [`focused`] はグリッドで `None` を返すが、それは幾何の都合で一時的に隠れているだけ。
+//!   [`focused`] はグループ化していないビューで `None` を返すが、それは基準を外しているだけ。
 //!   一方、表示モードの切替とモデルの差し替えは見出しの世界そのものが入れ替わるので、
-//!   `apply_display_geometry` / `set_model` が生の値を明示的に落とす。落とさないと、詳細表示へ
-//!   戻したときに古い見出しフォーカスが復活する。
+//!   `apply_display_geometry` / `set_model` が生の値を明示的に落とす。落とさないと、
+//!   幾何が作り直された後に古い見出しフォーカスが復活する。
 //!
 //! [`grouping::GroupSpan::key`]: crate::application::item_model::GroupSpan::key
 
@@ -70,17 +70,22 @@ pub(super) enum GroupAction {
 /// キー `vk` を見出し操作へ解釈する。解釈しないなら `None`（呼び出し側は通常処理へ渡す）。
 ///
 /// `layout` と `spans` は同じモデルから採ること（グループ位置 `g` の意味が両者で揃う）。
+///
+/// `grid` はグリッド表示（#1291）かどうか。**グリッドでは ← が水平移動なので奪えない**ため、
+/// アイテムからの ← は解釈しない。グリッドで見出しへ入る経路は上下移動（`Layouter::grid_neighbor`
+/// が見出しを停留点として返す）で、そこから先の ← / → / Enter / Space は詳細表示と共通。
 pub(super) fn action_for(
     vk: u16,
     focus: FocusSpot,
     layout: &GroupLayout,
     spans: &[GroupSpan],
+    grid: bool,
 ) -> Option<GroupAction> {
     match focus {
         FocusSpot::Header(g) => header_action(vk, g, layout, spans),
         // アイテムからは ← で「自分の属するグループを畳む」だけ（Explorer と同じ）。
         // → は「そのグループは既に展開済み」なので解釈しない。
-        FocusSpot::Item(index) if vk == VK_LEFT.0 => {
+        FocusSpot::Item(index) if !grid && vk == VK_LEFT.0 => {
             let g = layout.group_of_index(index)?;
             (!spans.get(g)?.collapsed).then_some(GroupAction::Collapse(g))
         }
@@ -158,7 +163,7 @@ pub(super) fn position_of(spans: &[GroupSpan], key: &GroupKey) -> Option<usize> 
 /// 見出しにあるキーボードフォーカス。現在のモデル・幾何で解決済み（モジュール冒頭「不変条件」）。
 pub(super) fn focused(state: &ViewState) -> Option<usize> {
     let key = state.focus_group.as_ref()?;
-    // 幾何が見出しを持たない（グループ解除・グリッド）なら、値が残っていても無効。
+    // 幾何が見出しを持たない（グループ解除）なら、値が残っていても無効。
     state.layouter.group_layout()?;
     position_of(state.model.as_deref()?.group_spans(), key)
 }
@@ -170,6 +175,16 @@ pub(super) fn set(state: &mut ViewState, g: usize) {
         .as_deref()
         .and_then(|model| model.group_spans().get(g))
         .map(|span| span.key.clone());
+}
+
+/// グループ位置 `g` の見出しへフォーカスを移し、見出しが見えるまでスクロールして再描画する。
+///
+/// グリッドの上下移動（#1291）が見出しを停留点として返したときの適用口。折りたたみ状態は
+/// 変えないので、親への `ILVN_GROUP_CHANGED` は不要。
+pub(super) fn move_to_header(hwnd: HWND, state: &mut ViewState, g: usize) {
+    set(state, g);
+    let offset = state.layouter.offset_to_reveal_header(g);
+    reveal(hwnd, state, offset);
 }
 
 /// 見出しフォーカスを外す。外すものがあったら `true`（呼び出し側は再描画する）。
@@ -198,8 +213,9 @@ pub(super) fn handle_keydown(hwnd: HWND, vk: u16) -> bool {
             return false;
         };
         let focus = spot(state);
+        let grid = state.mode == ViewMode::Grid;
         let resolved = match (state.layouter.group_layout(), state.model.as_deref()) {
-            (Some(layout), Some(model)) => action_for(vk, focus, layout, model.group_spans()),
+            (Some(layout), Some(model)) => action_for(vk, focus, layout, model.group_spans(), grid),
             _ => None,
         };
         if resolved.is_none() {
@@ -311,8 +327,14 @@ mod tests {
             .collect()
     }
 
+    /// 詳細表示（見出しの入口が ←）としての解釈。
     fn act(vk: u16, focus: FocusSpot) -> Option<GroupAction> {
-        action_for(vk, focus, &layout(), &spans())
+        action_for(vk, focus, &layout(), &spans(), false)
+    }
+
+    /// グリッド（#1291。←/→ は水平移動なので奪えない）としての解釈。
+    fn act_grid(vk: u16, focus: FocusSpot) -> Option<GroupAction> {
+        action_for(vk, focus, &layout(), &spans(), true)
     }
 
     /// フォーカス先は**安定キー**で追う。並びが変わっても同じグループを指し続けること。
@@ -374,6 +396,29 @@ mod tests {
         assert_eq!(
             act(VK_LEFT.0, FocusSpot::Item(3)),
             Some(GroupAction::Collapse(2))
+        );
+    }
+
+    /// グリッド（#1291）ではアイテムの ← を解釈しない。← は水平移動に割り当て済みで、奪うと
+    /// 「セルの左隣へ動けない」になる。見出しへは上下移動で入るので、往復は失われない。
+    #[test]
+    fn in_the_grid_left_stays_a_horizontal_move_for_items() {
+        for index in [1, 2, 3] {
+            assert_eq!(act_grid(VK_LEFT.0, FocusSpot::Item(index)), None, "{index}");
+            // 詳細表示なら同じ入力が折りたたみになる（対照）。
+            assert!(act(VK_LEFT.0, FocusSpot::Item(index)).is_some(), "{index}");
+        }
+        // 見出しにフォーカスがあるときの解釈は表示モードによらず同じ。
+        assert_eq!(
+            act_grid(VK_LEFT.0, FocusSpot::Header(0)),
+            Some(GroupAction::Collapse(0))
+        );
+        assert_eq!(
+            act_grid(VK_RIGHT.0, FocusSpot::Header(1)),
+            Some(GroupAction::Expand {
+                group: 1,
+                first_item: 3
+            })
         );
     }
 
@@ -459,14 +504,14 @@ mod tests {
         let no_leading = GroupLayout::new(0, vec![2]);
         let one = &spans()[..1];
         assert_eq!(
-            action_for(VK_UP.0, FocusSpot::Header(0), &no_leading, one),
+            action_for(VK_UP.0, FocusSpot::Header(0), &no_leading, one, false),
             Some(GroupAction::Keep)
         );
         // 末尾の畳んだグループの見出しより下にはアイテムが無い。
         let trailing = GroupLayout::new(0, vec![2, 0]);
         let two = &spans()[..2];
         assert_eq!(
-            action_for(VK_DOWN.0, FocusSpot::Header(1), &trailing, two),
+            action_for(VK_DOWN.0, FocusSpot::Header(1), &trailing, two, false),
             Some(GroupAction::Keep)
         );
         // 畳んだ見出しの ← も同様。
