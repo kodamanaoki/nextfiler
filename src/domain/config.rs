@@ -10,6 +10,10 @@ use std::collections::BTreeMap;
 ///
 /// version フィールドが存在しない設定ファイルは v0 とみなされる
 /// （version 番号導入前のスキーマ）。
+///
+/// 逆に**読みを緩めるだけの変更は migration 不要**。たとえば必須フィールドへの
+/// `#[serde(default)]` 付与（#1289）は、キー名も型も変えず、既に書かれている値の読み方も
+/// 変えない（欠けていたキーが失敗ではなく既定になるだけ）ため、バージョンは据え置く。
 pub const CURRENT_CONFIG_VERSION: u32 = 2;
 
 pub trait ConfigStore: Send + Sync {
@@ -132,7 +136,68 @@ where
     }))
 }
 
+/// `registered_folders` を読み込み、**`path` を持たない（または空白だけの）エントリだけ**を
+/// 捨てる（#1289）。他のエントリと設定ファイル全体はそのまま残る。
+///
+/// `path` は値が無いと意味を成さない（登録フォルダーの同定・トグル解除が `path` の等値比較）
+/// ため、`#[serde(default)]` で空文字にすると「どこへも行かない空行」がブックマーク一覧に
+/// 出てしまう。かといって必須フィールドのままだと 1 エントリの書き損じで
+/// [`ConfigRepository::load`] が**設定ファイルを丸ごと捨てて**既定へ落ちる。
+/// そこで「そのエントリだけ捨てる」を選ぶ（`FileColorConfig` の「解釈できない項目は
+/// その 1 行だけを捨てる」と同じ方針）。
+///
+/// [`ConfigRepository::load`]: crate::infrastructure::config_repository::ConfigRepository
+fn deserialize_registered_folders<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<RegisteredFolder>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+    }
+    let entries: Option<Vec<Entry>> = Option::deserialize(deserializer)?;
+    Ok(entries.map(|list| {
+        list.into_iter()
+            .filter_map(|entry| {
+                let path = entry.path?;
+                if path.trim().is_empty() {
+                    return None;
+                }
+                Some(RegisteredFolder {
+                    path,
+                    label: entry.label,
+                })
+            })
+            .collect()
+    }))
+}
+
+/// アプリケーション全体の設定（`config.toml` のトップレベル）。
+///
+/// # 欠損フィールドは全体を巻き込まない（#1289）
+///
+/// struct 全体に `#[serde(default)]` を付け、**書かれていないキーはそのフィールドだけが
+/// [`AppConfig::default`] の値になる**ようにしている。これが無いと、必須フィールドを 1 つでも
+/// 欠く設定ファイルはデシリアライズに失敗し、[`ConfigRepository::load`] が
+/// **設定ファイルを丸ごと捨てて**既定へ戻してしまう（利用者からは「書いた設定が全部効かない」
+/// という実装バグに見える）。`last_compress_format` / `new_tab_location` を enum ではなく
+/// 文字列で持つのと同じ配慮を、フィールドの有無についても効かせる。
+///
+/// フィールド単位ではなく**コンテナ属性**なのは、後から非 `Option` のフィールドを足しても
+/// 同じ壊れ方が再発しないようにするため（入口ごとの手当ては入口を足すたびに漏れる）。
+/// ネストしたセクションにも同じ理由で個別に付けてある（[`WindowConfig`] /
+/// [`HistoryConfig`] / [`ThemeConfig`]）。
+///
+/// なお全体フォールバックが残るのは「TOML として壊れている」「型が合わない」場合だけになる。
+///
+/// [`ConfigRepository::load`]: crate::infrastructure::config_repository::ConfigRepository
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
 pub struct AppConfig {
     /// 設定スキーマのバージョン番号。
     ///
@@ -141,6 +206,8 @@ pub struct AppConfig {
     /// 保存時は常に `CURRENT_CONFIG_VERSION` が書き込まれる。
     #[serde(default)]
     pub version: u32,
+    /// ウィンドウ位置・サイズ・ペイン構成。`[window]` セクションごと無い設定ファイルでも
+    /// このフィールドだけが既定になる（struct 全体の `#[serde(default)]` が効く）。
     pub window: WindowConfig,
     pub language: Option<String>,
     pub theme: Option<ThemeConfig>,
@@ -153,6 +220,11 @@ pub struct AppConfig {
     /// `box_storage` とし、toml セクション名は `[box]` になるよう serde で rename する。
     #[serde(rename = "box")]
     pub box_storage: Option<BoxConfig>,
+    /// 登録フォルダー（ブックマーク）の一覧。
+    ///
+    /// `path` を欠くエントリは読み込み時に**そのエントリだけ**捨てる
+    /// （[`deserialize_registered_folders`] を参照）。
+    #[serde(default, deserialize_with = "deserialize_registered_folders")]
     pub registered_folders: Option<Vec<RegisteredFolder>>,
     /// 左ペイン「ピン留め」セクション（#657）のピン一覧。`registered_folders`（登録フォルダー
     /// 機能）とは独立した別管理で、Explorer のクイックアクセスとも非連動。`VirtualPath` の
@@ -651,14 +723,27 @@ impl AppConfig {
     }
 }
 
+/// ナビゲーション履歴とアドレスバーの入力履歴（`[history]` セクション）。
+///
+/// `#[serde(default)]` はセクションを部分的に書いても他のフィールドが既定になるだけで済ませる
+/// ため（#1289）。`history` だけ書いて `current_index` を省いた設定ファイルでも
+/// `AppConfig` 全体が既定へ落ちない。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct HistoryConfig {
     pub history: Vec<String>,
     pub current_index: usize,
     pub input_history: Vec<String>,
 }
 
+/// 配色とフォントの設定（`[theme]` セクション）。
+///
+/// `#[serde(default)]` は `mode` を省いて `font_size` だけ書いた設定ファイルで
+/// `AppConfig` 全体が既定へ落ちるのを防ぐため（#1289）。`mode` の既定は空文字だが、
+/// 解決側（`ThemeMode::from`）が未知の文字列を `System` へ倒すので、
+/// `[theme]` セクションごと無い場合と同じ挙動になる。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct ThemeConfig {
     pub mode: String, // "system", "light", "dark"
     pub font_family: Option<String>,
@@ -872,7 +957,14 @@ pub struct BoxConfig {
     pub enabled: Option<bool>,
 }
 
+/// ウィンドウの位置・サイズ・ペイン構成（`[window]` セクション）。
+///
+/// `#[serde(default)]` を**コンテナ属性として**付けているのは、欠けたフィールドを
+/// [`WindowConfig::default`]（x=100 / width=1024 …）から埋めるため（#1289）。
+/// フィールド単位の `#[serde(default)]` はフィールド**型**の `Default` を使うので、
+/// `width` が `i32::default()` ＝ **0** になり幅ゼロのウィンドウが復元されてしまう。
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
 pub struct WindowConfig {
     pub x: i32,
     pub y: i32,
