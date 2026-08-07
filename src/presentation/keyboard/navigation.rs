@@ -742,78 +742,77 @@ impl KeyboardHandler {
             }
         }
 
-        // フォーカス位置の判定 (通常時のペイン切り替え)
+        // 現在地を解決 → 次を決める → 移す。3 段に分けているのは、真ん中（順序の決定）だけが
+        // このアプリ固有の規則で、両端は Win32 のフォーカス操作だからである（#827）。
         let focus_hwnd = unsafe { GetFocus() };
-        let mut is_tree_focused = state
-            .ui
-            .tree_view_state
-            .view
-            .as_ref()
-            .map(|tv| focus_hwnd == tv.get_handle())
-            .unwrap_or(false);
-
-        // リストビューにフォーカスがあるか確認
-        let mut current_pane_index = None;
-        for (i, pane) in state.ui.pane_manager.panes.iter().enumerate() {
-            if let Some(lv) = &pane.active_tab().list_view
-                && focus_hwnd == lv.get_handle()
-            {
-                current_pane_index = Some(i);
-                break;
-            }
+        let current = Self::current_tab_stop(state, focus_hwnd);
+        if let Some(next) = TabCycle::of(state).next(current) {
+            Self::focus_tab_stop(state, window, next);
         }
-
-        // 何もフォーカスされていない場合や、他のコントロール（アドレスバー等）の場合は
-        // TreeViewが表示されていればTreeViewから、そうでなければPane 0から開始するとみなす
-        if !is_tree_focused && current_pane_index.is_none() {
-            if state.ui.layout_state.show_tree_view && state.ui.tree_view_state.view.is_some() {
-                is_tree_focused = true;
-            } else {
-                current_pane_index = Some(state.ui.pane_manager.panes.len() - 1); // 次へ進むと 0 になるように
-            }
-        }
-
-        // 次のフォーカス先を決定
-        if is_tree_focused {
-            // Tree -> Pane 0 (if valid)
-            if !state.ui.pane_manager.panes.is_empty() {
-                state.ui.pane_manager.active_pane_index = 0;
-                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
-                PanelHost::url_changed(state, window);
-                if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
-                    lv.set_focus();
-                }
-            }
-        } else if let Some(idx) = current_pane_index {
-            // Pane N -> Pane N+1 or Tree
-            let next_idx = idx + 1;
-            if next_idx < state.ui.pane_manager.panes.len() {
-                // Go to next pane
-                state.ui.pane_manager.active_pane_index = next_idx;
-                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
-                PanelHost::url_changed(state, window);
-                if let Some(lv) = &state.ui.pane_manager.panes[next_idx].active_tab().list_view {
-                    lv.set_focus();
-                }
-            } else {
-                // End of panes -> TreeView (if shown) or loop to Pane 0
-                if state.ui.layout_state.show_tree_view && state.ui.tree_view_state.view.is_some() {
-                    if let Some(tv) = &state.ui.tree_view_state.view {
-                        tv.set_focus();
-                    }
-                } else {
-                    // Loop to Pane 0
-                    state.ui.pane_manager.active_pane_index = 0;
-                    // ペイン切替もアクティブ URL の変更。全 Panel へ通知する。
-                    PanelHost::url_changed(state, window);
-                    if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
-                        lv.set_focus();
-                    }
-                }
-            }
-        }
-
         Some(LRESULT(0))
+    }
+
+    /// フォーカスのある `HWND` が巡回のどこに当たるか。どこでもなければ `None`。
+    ///
+    /// ペインの当たり判定に**ホームビュー（#681）も含める**。`home://` を表示している間は
+    /// 一覧が隠れてホームが手前に居るため、一覧のハンドルだけを見ると「どこでもない」に落ちて
+    /// 巡回が先頭へ飛ぶ。
+    fn current_tab_stop(state: &WindowState, focus_hwnd: HWND) -> Option<TabStop> {
+        if focus_hwnd.is_invalid() {
+            return None;
+        }
+        if let Some(tb) = &state.ui.ui_components.toolbar
+            && focus_hwnd == tb.get_handle()
+        {
+            return Some(TabStop::CommandBar);
+        }
+        if let Some(tv) = &state.ui.tree_view_state.view
+            && focus_hwnd == tv.get_handle()
+        {
+            return Some(TabStop::Tree);
+        }
+        state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .position(|pane| {
+                let on_list = pane
+                    .active_tab()
+                    .list_view
+                    .as_ref()
+                    .is_some_and(|lv| lv.get_handle() == focus_hwnd);
+                let on_home = pane
+                    .home_view
+                    .as_ref()
+                    .is_some_and(|hv| hv.handle() == focus_hwnd);
+                on_list || on_home
+            })
+            .map(TabStop::Pane)
+    }
+
+    /// 巡回の立ち寄り先へフォーカスを移す。
+    fn focus_tab_stop(state: &mut WindowState, window: HWND, stop: TabStop) {
+        match stop {
+            TabStop::CommandBar => {
+                if let Some(tb) = &state.ui.ui_components.toolbar {
+                    tb.set_focus();
+                }
+            }
+            TabStop::Tree => {
+                if let Some(tv) = &state.ui.tree_view_state.view {
+                    tv.set_focus();
+                }
+            }
+            TabStop::Pane(index) => {
+                state.ui.pane_manager.active_pane_index = index;
+                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+                PanelHost::url_changed(state, window);
+                // 行き先は現在地で決める（`home://` 表示中はホーム、それ以外は一覧）。一覧へ
+                // 直に移すと、ホームを表示しているペインでは**隠れた一覧**へフォーカスが乗る（#1261）。
+                LayoutController::focus_content_view(state, index);
+            }
+        }
     }
 
     fn handle_escape_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
@@ -924,6 +923,66 @@ impl KeyboardHandler {
     }
 }
 
+/// `Tab` 巡回（#827）の立ち寄り先。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum TabStop {
+    /// コマンドバー（#677 の自前描画 1 枚窓）。
+    CommandBar,
+    /// フォルダーツリー。
+    Tree,
+    /// `index` 番目のペインのコンテンツビュー（一覧、`home://` 表示中はホーム）。
+    Pane(usize),
+}
+
+/// いま巡回に参加している立ち寄り先の並び（#827）。
+///
+/// 順序は画面の読み上げ順 ―― 帯（コマンドバー）→ 左のツリー → 右のペイン群 ―― で、末尾から
+/// 先頭へ折り返す。**表示されていない要素は並びから抜けるだけ**なので、「ツリー非表示」
+/// 「1 ペイン」「バー未生成」を分岐で書き分けない。ツリーとペイン群の相対順は #827 以前と同じで、
+/// 折り返し点にコマンドバーが 1 つ挿さる。
+///
+/// メインループに `IsDialogMessage` が無いため `WS_TABSTOP` は効かず、巡回はここが唯一の定義元。
+struct TabCycle(Vec<TabStop>);
+
+impl TabCycle {
+    fn of(state: &WindowState) -> Self {
+        Self::new(
+            state.ui.ui_components.toolbar.is_some(),
+            state.ui.layout_state.show_tree_view && state.ui.tree_view_state.view.is_some(),
+            state.ui.pane_manager.panes.len(),
+        )
+    }
+
+    fn new(has_command_bar: bool, has_tree: bool, pane_count: usize) -> Self {
+        let mut stops = Vec::with_capacity(pane_count + 2);
+        if has_command_bar {
+            stops.push(TabStop::CommandBar);
+        }
+        if has_tree {
+            stops.push(TabStop::Tree);
+        }
+        stops.extend((0..pane_count).map(TabStop::Pane));
+        Self(stops)
+    }
+
+    /// `current` の次の立ち寄り先。末尾からは先頭へ折り返す。
+    ///
+    /// 現在地が巡回に無い（アドレスバーなど別のコントロールにフォーカスがある／どこにも無い）
+    /// ときは先頭ペインから始める。従来の「不明なら Pane 0」を保つためで、コマンドバーを
+    /// 並びの先頭に置いた今も、フォーカスを失った状態の `Tab` がバーへ入らないようにする。
+    fn next(&self, current: Option<TabStop>) -> Option<TabStop> {
+        match current.and_then(|c| self.0.iter().position(|&s| s == c)) {
+            Some(pos) => self.0.get((pos + 1) % self.0.len()).copied(),
+            None => self
+                .0
+                .iter()
+                .find(|s| matches!(s, TabStop::Pane(_)))
+                .or_else(|| self.0.first())
+                .copied(),
+        }
+    }
+}
+
 /// [`KeyboardHandler::try_resolve_id_cloud_display`] の結果。表示形式パス
 /// （"Google Drive/..." 等）を ID クラウド VirtualPath へ解決する試行の 3 状態。
 enum IdCloudResolve {
@@ -1004,6 +1063,222 @@ fn resolve_cloud_display_path(
 #[cfg(test)]
 mod tests {
     use super::KeyboardHandler;
+    use super::{TabCycle, TabStop};
+
+    /// `Tab` 巡回の全遷移（#827）。宣言した並びから遷移を導くので、期待値は「順序」1 か所しか
+    /// 書かない。末尾 → 先頭の折り返しも同じループが押さえる。
+    ///
+    /// コマンドバー無しの行は **#827 以前の巡回そのもの**で、既存挙動の非回帰にあたる。
+    #[test]
+    fn tab_walks_every_stop_in_reading_order_and_wraps() {
+        use TabStop::{CommandBar, Pane, Tree};
+
+        // (コマンドバー, ツリー表示, ペイン数, 期待する巡回順)
+        let cases: &[(bool, bool, usize, &[TabStop])] = &[
+            (true, true, 2, &[CommandBar, Tree, Pane(0), Pane(1)]),
+            (true, true, 1, &[CommandBar, Tree, Pane(0)]),
+            (true, false, 2, &[CommandBar, Pane(0), Pane(1)]),
+            (true, false, 1, &[CommandBar, Pane(0)]),
+            (false, true, 2, &[Tree, Pane(0), Pane(1)]),
+            (false, true, 1, &[Tree, Pane(0)]),
+            (false, false, 2, &[Pane(0), Pane(1)]),
+            (false, false, 1, &[Pane(0)]),
+        ];
+
+        for &(bar, tree, panes, order) in cases {
+            let cycle = TabCycle::new(bar, tree, panes);
+            for (i, stop) in order.iter().enumerate() {
+                let expected = order[(i + 1) % order.len()];
+                assert_eq!(
+                    cycle.next(Some(*stop)),
+                    Some(expected),
+                    "bar={bar} tree={tree} panes={panes}: {stop:?} の次は {expected:?}"
+                );
+            }
+        }
+    }
+
+    /// 巡回に無いところからの `Tab` は先頭ペインへ（#827 以前と同じ）。
+    ///
+    /// コマンドバーを並びの**先頭**へ置いたので、ここを素直に「並びの先頭」にすると、
+    /// フォーカスを持っていない状態の `Tab` がいきなりバーへ入る。入口はあくまでペイン。
+    #[test]
+    fn an_unresolved_focus_starts_at_the_first_pane() {
+        for (bar, tree) in [(true, true), (true, false), (false, true), (false, false)] {
+            let cycle = TabCycle::new(bar, tree, 2);
+            assert_eq!(
+                cycle.next(None),
+                Some(TabStop::Pane(0)),
+                "bar={bar} tree={tree}"
+            );
+        }
+        // 並びに含まれない立ち寄り先（畳んだツリー・閉じたペイン・未生成のバー）も同じ扱い。
+        let cycle = TabCycle::new(false, false, 2);
+        assert_eq!(cycle.next(Some(TabStop::Tree)), Some(TabStop::Pane(0)));
+        assert_eq!(
+            cycle.next(Some(TabStop::CommandBar)),
+            Some(TabStop::Pane(0))
+        );
+        assert_eq!(cycle.next(Some(TabStop::Pane(9))), Some(TabStop::Pane(0)));
+    }
+
+    /// 立ち寄り先が 1 つも無ければ行き先も無い。`next` の剰余がゼロ除算で落ちないこと。
+    #[test]
+    fn an_empty_cycle_has_nowhere_to_go() {
+        let cycle = TabCycle::new(false, false, 0);
+        assert_eq!(cycle.next(None), None);
+        assert_eq!(cycle.next(Some(TabStop::Tree)), None);
+    }
+
+    /// ペインが無ければ、バーとツリーだけで巡回が閉じる。
+    #[test]
+    fn without_panes_the_bar_and_the_tree_still_form_a_ring() {
+        let cycle = TabCycle::new(true, true, 0);
+        assert_eq!(cycle.next(Some(TabStop::CommandBar)), Some(TabStop::Tree));
+        assert_eq!(cycle.next(Some(TabStop::Tree)), Some(TabStop::CommandBar));
+        // 行き先のペインが無いので、不明なフォーカスは先頭（バー）へ落ちる。
+        assert_eq!(cycle.next(None), Some(TabStop::CommandBar));
+    }
+
+    /// `start` から一周して戻るまでの並び。閉じない（`next` が `None` を返す・戻ってこない）
+    /// 場合はその場で落とす。
+    fn ring_from(cycle: &TabCycle, start: TabStop) -> Vec<TabStop> {
+        let mut ring = vec![start];
+        let mut current = start;
+        loop {
+            let next = cycle.next(Some(current)).expect("巡回に行き止まりは無い");
+            if next == start {
+                return ring;
+            }
+            assert!(ring.len() < 8, "巡回が閉じない: {ring:?}");
+            ring.push(next);
+            current = next;
+        }
+    }
+
+    /// `WindowState` から並びを組む配線（#827）。`next` の表がどれだけ正しくても、ここで
+    /// 「非表示のツリーを載せる」「無いバーを載せる」をやれば巡回は壊れる。受け入れ条件の
+    /// 「ツリー非表示時・ペイン数 1/2 の分岐が既存どおり動く」を実際に支えているのはこの変換。
+    #[test]
+    fn the_cycle_is_built_from_what_is_actually_on_screen() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+        use crate::tests::mocks::{MockToolbar, MockTreeView};
+        use TabStop::{CommandBar, Pane, Tree};
+
+        // (バーを持つ, ツリービューを持つ, ツリー表示, ペイン数, 期待する巡回)
+        let cases: &[(bool, bool, bool, usize, &[TabStop])] = &[
+            (true, true, true, 2, &[Pane(0), Pane(1), CommandBar, Tree]),
+            // 表示オフのツリーは載せない（ビューは生きている）。
+            (true, true, false, 2, &[Pane(0), Pane(1), CommandBar]),
+            // ビューそのものが無ければ、表示オンでも載せない。
+            (true, false, true, 2, &[Pane(0), Pane(1), CommandBar]),
+            (true, true, true, 1, &[Pane(0), CommandBar, Tree]),
+            // バー未生成（テストの既定）は #827 以前の巡回のまま。
+            (false, true, true, 2, &[Pane(0), Pane(1), Tree]),
+            (false, false, false, 1, &[Pane(0)]),
+        ];
+
+        for &(bar, tree_view, show_tree, panes, expected) in cases {
+            let mut state = create_test_state();
+            if panes == 2 {
+                push_second_pane(&mut state);
+            }
+            if bar {
+                state.ui.ui_components.toolbar = Some(Box::new(MockToolbar::new()));
+            }
+            if tree_view {
+                state.ui.tree_view_state.view = Some(Box::new(MockTreeView::new(Vec::new())));
+            }
+            state.ui.layout_state.show_tree_view = show_tree;
+
+            assert_eq!(
+                ring_from(&TabCycle::of(&state), Pane(0)),
+                expected,
+                "bar={bar} tree_view={tree_view} show_tree={show_tree} panes={panes}"
+            );
+        }
+    }
+
+    /// フォーカスのある `HWND` から現在地を引く（#827）。ここを取り違えると、巡回の表が
+    /// どれだけ正しくても行き先が 1 つずれる。
+    #[test]
+    fn the_focused_window_resolves_to_its_stop() {
+        use crate::presentation::keyboard::handlers::test_support::test_hwnd;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+        use crate::tests::mocks::{MockListView, MockToolbar, MockTreeView};
+
+        let (bar, tree, list0, list1, stranger) = (
+            test_hwnd(1),
+            test_hwnd(2),
+            test_hwnd(3),
+            test_hwnd(4),
+            test_hwnd(9),
+        );
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+
+        let mut toolbar = MockToolbar::new();
+        toolbar.handle = bar;
+        state.ui.ui_components.toolbar = Some(Box::new(toolbar));
+
+        let mut tree_view = MockTreeView::new(Vec::new());
+        tree_view.handle = tree;
+        state.ui.tree_view_state.view = Some(Box::new(tree_view));
+
+        for (index, handle) in [list0, list1].into_iter().enumerate() {
+            let mut lv = MockListView::new();
+            lv.handle = handle;
+            state.ui.pane_manager.panes[index]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
+        }
+
+        let cases: &[(windows::Win32::Foundation::HWND, Option<TabStop>, &str)] = &[
+            (bar, Some(TabStop::CommandBar), "コマンドバー"),
+            (tree, Some(TabStop::Tree), "ツリー"),
+            (list0, Some(TabStop::Pane(0)), "左ペインの一覧"),
+            (list1, Some(TabStop::Pane(1)), "右ペインの一覧"),
+            (stranger, None, "巡回に居ないコントロール"),
+            (
+                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                None,
+                "フォーカス無し",
+            ),
+        ];
+        for &(focus, expected, why) in cases {
+            assert_eq!(
+                KeyboardHandler::current_tab_stop(&state, focus),
+                expected,
+                "{why}"
+            );
+        }
+    }
+
+    /// コマンドバーへの移動は帯そのものへ `set_focus`（#827）。どのボタンを指すかは
+    /// `WM_SETFOCUS` を受けた帯自身が決めるので、ここが呼ばれることが到達の全て。
+    #[test]
+    fn moving_to_the_command_bar_focuses_the_bar_itself() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockToolbar;
+
+        let mut state = create_test_state();
+        let toolbar = MockToolbar::new();
+        let focus_calls = toolbar.focus_calls.clone();
+        state.ui.ui_components.toolbar = Some(Box::new(toolbar));
+
+        KeyboardHandler::focus_tab_stop(
+            &mut state,
+            windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            TabStop::CommandBar,
+        );
+
+        assert_eq!(*focus_calls.lock().unwrap(), 1);
+    }
 
     #[test]
     fn empty_body_cloud_scheme_survives_trim() {

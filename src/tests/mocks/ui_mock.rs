@@ -882,8 +882,14 @@ impl StatusBarOperation for MockStatusBar {
 /// 可否が追随することを検証できるようにする。
 #[derive(Default)]
 pub struct MockToolbar {
+    /// 帯のウィンドウハンドル。既定は null。`Tab` 巡回（#827）はフォーカスのある `HWND` で
+    /// 現在地を判定するため、巡回を検証するテストはここへ他のモックと重ならない値を入れる。
+    pub handle: HWND,
     /// `set_command_context` に渡された文脈を受け取った順に保持する。
     pub contexts: Arc<Mutex<Vec<CommandContext>>>,
+    /// `set_focus` が呼ばれた回数（#827）。`Box<dyn ToolbarOperation>` へ入れた後は中を
+    /// 覗けないため、差し込む前にこのハンドルを複製して観測する。
+    pub focus_calls: Arc<Mutex<usize>>,
     /// 本番と同じく DriveBar を内包する（#976）。観測したいテストは `Box` へ入れる前に
     /// `toolbar.drive_bar.clone()` でハンドルを取る。
     pub drive_bar: MockDriveBar,
@@ -902,7 +908,10 @@ impl MockToolbar {
 
 impl ToolbarOperation for MockToolbar {
     fn get_handle(&self) -> HWND {
-        HWND(std::ptr::null_mut())
+        self.handle
+    }
+    fn set_focus(&self) {
+        *self.focus_calls.lock().unwrap() += 1;
     }
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation> {
         Some(&self.drive_bar)
