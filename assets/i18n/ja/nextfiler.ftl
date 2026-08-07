@@ -463,10 +463,12 @@ error-internal = 内部エラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}
 error-title-default = エラー
 error-unsupported = サポートされていない操作です。
-# 検索（search://）を実行できない場合の外枠。{$message} には下の search-unsupported-* が入る（#652）。
-error-search-unsupported = 検索できません: {$message}
-search-unsupported-cloud-content = クラウド上の場所では内容検索（content:）に対応していません。名前・種類・更新日時での検索は利用できます。
-search-unsupported-base = この場所（{$location}）を起点にした検索には対応していません。
+# 検索（search://）を実行できない理由（#652）。理由の選択は presentation 側で行い、選んだ文を
+# そのまま差し込む（AppError はキーを 1 つしか持てないため）。
+# トーストは幅 320 論理 px の単一行・末尾省略なので、いずれも全角 18 文字程度に収めること。
+error-search-unsupported = {$message}
+search-unsupported-cloud-content = クラウドでは内容検索を使えません
+search-unsupported-base = この場所では検索できません
 error-overwrite-unsupported = 保存先が上書きに対応していないため、{$name} を上書きできません。別名でコピー／移動するか、宛先の項目を先に削除してください。
 error-external-open = 外部アプリで開けませんでした（{$scheme}）。対応するアプリがインストールされているか確認してください。
 error-external-open-unavailable = このファイルを開くための URL を取得できませんでした。

@@ -279,13 +279,15 @@ impl SearchUnsupportedReason {
     }
 
     /// 表示用のローカライズ済みの文。そのまま [`AppError::SearchUnsupported`] に載る。
-    fn message(&self, base: &VirtualPath) -> String {
+    ///
+    /// **場所を文面に含めない。** この通知はトースト（`Recoverable`）で出るが、トーストは
+    /// 幅 320 論理 px の単一行・末尾省略（`DT_SINGLELINE | DT_END_ELLIPSIS`）で、クラウドの
+    /// 共有リンクのような長い URL を差し込むと肝心の理由まで省略で消える（実機で確認）。
+    /// 利用者は今その場所に立っているので、場所を繰り返す価値も薄い。
+    fn message(&self) -> String {
         match self {
             Self::CloudContent => crate::fl!("search-unsupported-cloud-content"),
-            Self::Base => crate::fl!(
-                "search-unsupported-base",
-                location = base.address_bar_path()
-            ),
+            Self::Base => crate::fl!("search-unsupported-base"),
         }
     }
 }
@@ -314,7 +316,7 @@ impl SchemeProvider for SearchSchemeProvider {
             }
         }
         Err(AppError::SearchUnsupported(
-            SearchUnsupportedReason::of(base, query).message(base),
+            SearchUnsupportedReason::of(base, query).message(),
         ))
     }
 }
