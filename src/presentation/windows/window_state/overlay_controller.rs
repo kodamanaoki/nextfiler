@@ -5,12 +5,19 @@
 //! ひとつで SMB が 47 秒ブロックした #1198 と同じ理由で、UI スレッドから呼んではならない。
 //! 結果は [`AppMessage::OverlayStatesScanned`] で戻し、UI スレッドは表へ入れて描き直すだけ。
 //!
-//! # 同じフォルダーへ二重に走らせない
+//! # 同じフォルダーへ二重に走らせない（ただし要求は捨てない）
 //!
 //! 走査を起こす経路は「列挙の完了」「起動直後」「テーマ/設定の再適用」の 3 つあり、短い間に
 //! 重なって呼ばれる。ディスク容量の問い合わせ（#1192）と同じく**進行中のディレクトリを印で
 //! 押さえて**、同じフォルダーへ 2 本目を起こさない。印は [`ScanTicket`] の `Drop` で下りるので、
 //! スレッドを起こせなかった場合にも残らない。
+//!
+//! **押さえた要求は覚えておき、完了後に 1 回だけ走らせ直す**（ホームの読み込み #681 と同じ形）。
+//! 捨てると、走査中に同じフォルダーが**再列挙**されたとき——F5・ファイル操作の完了は全ペインを
+//! 再列挙する——その要求だけが落ちる。走り終えた側は「今もこのフォルダーを表示している」としか
+//! 見ないので、**再列挙より前の Git 状態**を次の更新まで出し続けることになる（例: 新規作成した
+//! ファイルに未追跡バッジが付かない）。覚えた要求がある結果は、古いと分かっているので取り込まず
+//! に捨て、集め直す。
 //!
 //! # 途中で止めないこと
 //!
@@ -31,38 +38,61 @@ use crate::presentation::itemviews::overlay_badges::dir_key;
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use windows::Win32::Foundation::HWND;
 
-/// 進行中の走査（#479）。キーは [`dir_key`]。
+/// 走査の進行中・保留中の印（#479）。キーは [`dir_key`]。
+#[derive(Default)]
+struct ScanMarks {
+    /// 走査中のディレクトリ。
+    in_flight: HashSet<String>,
+    /// 走査中に届いた再走査要求。**完了後に 1 回だけ**走らせ直す。
+    ///
+    /// 何回要求が来ても走らせ直すのは 1 回で足りる（毎回その時点の一覧を集め直すため）。
+    pending: HashSet<String>,
+}
+
+/// 進行中の走査（#479）。
 #[derive(Default)]
 pub struct OverlayScanState {
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    marks: Arc<Mutex<ScanMarks>>,
 }
 
 /// 進行中の走査 1 件を表す引換券。**`Drop` で印が下りる**（#1192 の `ProbeTicket` と同じ形）。
 pub(crate) struct ScanTicket {
     key: String,
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    marks: Arc<Mutex<ScanMarks>>,
 }
 
 impl Drop for ScanTicket {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.in_flight.lock() {
-            set.remove(&self.key);
+        if let Ok(mut marks) = self.marks.lock() {
+            marks.in_flight.remove(&self.key);
         }
     }
 }
 
 impl OverlayScanState {
-    /// `key` の走査を始めてよいなら引換券を返す。既に走っていれば `None`。
+    /// `key` の走査を始めてよいなら引換券を返す。
+    ///
+    /// 既に走っていれば `None` を返し、**要求は保留として覚える**
+    /// （[`take_pending`](Self::take_pending) が完了後に返す）。覚えずに捨てると、走査中に
+    /// 起きた再列挙の結果が反映されない（モジュールドキュメント参照）。
     fn begin(&self, key: &str) -> Option<ScanTicket> {
-        let inserted = self
-            .in_flight
-            .lock()
-            .map(|mut set| set.insert(key.to_string()))
-            .unwrap_or(false);
-        inserted.then(|| ScanTicket {
+        let mut marks = self.marks.lock().ok()?;
+        if !marks.in_flight.insert(key.to_string()) {
+            marks.pending.insert(key.to_string());
+            return None;
+        }
+        Some(ScanTicket {
             key: key.to_string(),
-            in_flight: Arc::clone(&self.in_flight),
+            marks: Arc::clone(&self.marks),
         })
+    }
+
+    /// 走査中に `key` への再走査要求があったか。**印は取り出して消す**（1 回だけ効く）。
+    fn take_pending(&self, key: &str) -> bool {
+        self.marks
+            .lock()
+            .map(|mut marks| marks.pending.remove(key))
+            .unwrap_or(false)
     }
 }
 
@@ -161,11 +191,21 @@ impl OverlayController {
 
     /// 背景で集めた状態を表へ取り込む（[`AppMessage::OverlayStatesScanned`]）。
     ///
-    /// 走査中に移動していたら**捨てる**。今どのタブも表示していないフォルダーの結果を
-    /// 入れても誰も見ないうえ、表だけが育つ。
+    /// 次の 2 つは取り込まない:
+    ///
+    /// - **走査中に移動していた**。今どのタブも表示していないフォルダーの結果を入れても誰も
+    ///   見ないうえ、表だけが育つ。
+    /// - **走査中に同じフォルダーが再列挙されていた**（保留の印がある）。この結果は再列挙より
+    ///   前の状態なので、入れると古いバッジが次の更新まで残る。捨てて集め直す。
     pub fn handle_scanned(state: &mut WindowState, scanned_dir: String, states: OverlayStates) {
+        // 印は結果の採否に関わらず必ず落とす（表示していないフォルダーへ走らせ直さない）。
+        let superseded = state.ui.overlay_scan.take_pending(&scanned_dir);
         let displayed = Self::displayed_dirs(state);
         if !displayed.contains(&scanned_dir) {
+            return;
+        }
+        if superseded {
+            Self::refresh_panes_showing(state, &scanned_dir);
             return;
         }
         state
@@ -176,6 +216,26 @@ impl OverlayController {
         // 積み上がると、長く使うほど表が育つ。
         state.ui.overlay_badges.retain_dirs(&displayed);
         Self::invalidate_views_showing(state, &scanned_dir);
+    }
+
+    /// `dir` を表示しているペインへ走査を掛け直す。
+    ///
+    /// 走査中に来た再列挙の要求を、走り終えた後に消化するための入口。対象のペイン番号を先に
+    /// 集めてから回すのは、[`refresh_for_pane`](Self::refresh_for_pane) が `state` を可変借用
+    /// するため。
+    fn refresh_panes_showing(state: &mut WindowState, dir: &str) {
+        let targets: Vec<usize> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .filter(|(_, pane)| dir_key(pane.active_tab().navigator.get_current_path()) == dir)
+            .map(|(index, _)| index)
+            .collect();
+        for pane_index in targets {
+            Self::refresh_for_pane(state, pane_index);
+        }
     }
 
     /// いずれかのペイン・タブが今表示しているフォルダーの [`dir_key`] 一式。
@@ -275,6 +335,28 @@ mod tests {
         assert!(scan.begin("c:/repo").is_some(), "完了後に再開できない");
     }
 
+    /// 走査中に押さえた要求を覚えていること。捨てると、走査中に起きた再列挙の結果が
+    /// 次の更新まで反映されない。
+    #[test]
+    fn a_suppressed_request_is_remembered_once() {
+        let scan = OverlayScanState::default();
+        let ticket = scan.begin("c:/repo");
+        assert!(!scan.take_pending("c:/repo"), "まだ要求は来ていない");
+
+        // 走査中に 2 回要求が来ても、走らせ直すのは 1 回で足りる。
+        assert!(scan.begin("c:/repo").is_none());
+        assert!(scan.begin("c:/repo").is_none());
+        drop(ticket);
+
+        assert!(scan.take_pending("c:/repo"), "押さえた要求を覚えていない");
+        assert!(
+            !scan.take_pending("c:/repo"),
+            "印が消えていない（何度も走らせ直す）"
+        );
+        // 押さえられなかったフォルダーには印が立たない。
+        assert!(!scan.take_pending("c:/other"));
+    }
+
     #[test]
     fn a_dropped_ticket_releases_the_mark() {
         // スレッドを起こせなかったときも印が残らないこと。残るとそのフォルダーは
@@ -317,6 +399,51 @@ mod tests {
         assert!(decorate_in(&badges, &left, &items[0]).overlays.is_empty());
 
         // 表示中のフォルダーの結果は入る。
+        OverlayController::handle_scanned(&mut state, here.clone(), states);
+        assert_eq!(decorate_in(&badges, &here, &items[0]).overlays.len(), 1);
+    }
+
+    /// 走査中に同じフォルダーが再列挙されていたら、走り終えた結果は**取り込まない**こと
+    /// （PR#1300 レビュー P2）。取り込むと、F5 やファイル操作の完了で一覧が変わったのに
+    /// 再列挙より前の Git 状態が次の更新まで残る（新規作成したファイルに未追跡バッジが
+    /// 付かない、など）。
+    #[test]
+    fn a_result_superseded_by_a_relisting_is_not_applied() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        state.ui.overlay_badges.refresh_colors(
+            &ColorTokens::new(false, AccentColors::DEFAULT),
+            &crate::domain::config::AppConfig::default(),
+        );
+        let badges = state.ui.overlay_badges.clone();
+        let here_path = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+        let here = dir_key(&here_path);
+        let items = vec![item("C:", "a.txt")];
+        let mut registry = OverlayProviderRegistry::new();
+        registry.register(Arc::new(AlwaysModified));
+        let states = registry.scan(&here_path, &items);
+
+        // 走査中に同じフォルダーの再列挙が来た状況を作る（1 本目の印を立てたまま 2 本目を要求）。
+        let ticket = state.ui.overlay_scan.begin(&here);
+        assert!(ticket.is_some());
+        assert!(
+            state.ui.overlay_scan.begin(&here).is_none(),
+            "押さえられていない"
+        );
+        drop(ticket);
+
+        OverlayController::handle_scanned(&mut state, here.clone(), states.clone());
+        assert!(
+            decorate_in(&badges, &here, &items[0]).overlays.is_empty(),
+            "再列挙に追い越された結果を取り込んでいる"
+        );
+
+        // 保留の印は 1 回で消える。次に届いた結果は通常どおり取り込む。
         OverlayController::handle_scanned(&mut state, here.clone(), states);
         assert_eq!(decorate_in(&badges, &here, &items[0]).overlays.len(), 1);
     }
