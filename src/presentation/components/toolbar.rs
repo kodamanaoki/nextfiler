@@ -497,6 +497,12 @@ impl super::specs::ToolbarOperation for Toolbar {
         self.handle
     }
 
+    fn set_focus(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
+        }
+    }
+
     fn get_drive_bar(&self) -> Option<&dyn super::specs::DriveBarOperation> {
         self.drive_bar
             .as_ref()

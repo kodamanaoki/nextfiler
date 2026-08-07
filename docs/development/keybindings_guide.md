@@ -40,7 +40,7 @@ src/presentation/keyboard/
 |---|---|
 | `constants.rs` | `u16` 仮想キーコード定数を集約。新しいキーはここに追加する。 |
 | `handler.rs` | `KeyboardHandler::dispatch` が転送されたキーイベントを受け取り、特殊段（Omnibar 起動・検索・Enter/Esc/Tab/Backspace）を順に通したのち、束縛テーブルで Command ID を引いて `WM_COMMAND` を送る。特殊段の実体は `search.rs` / `navigation.rs` にある。 |
-| `navigation.rs` | `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（`handle_navigation`）。Omnibar 各モード連携・アドレス入力の正規化・SMB 接続・D&D 中止・ペイン間フォーカス移動などのフォーカス文脈カスケードを持つ。 |
+| `navigation.rs` | `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（`handle_navigation`）。Omnibar 各モード連携・アドレス入力の正規化・SMB 接続・D&D 中止・フォーカス巡回などのフォーカス文脈カスケードを持つ。`Tab` の巡回順（コマンドバー → ツリー → 各ペイン, #827）は `TabCycle` が唯一の定義元。 |
 | `search.rs` | インクリメンタルサーチの特殊段（`handle_search`）と、前方 / 後方への再ジャンプ。 |
 | `tab_ops.rs` | タブの追加 / クローズ / 切替の実処理。`Ctrl` 併用のタブ操作コマンドの実行先。 |
 | `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名カタログ `COMMAND_CATALOG`、引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。 |

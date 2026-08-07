@@ -604,6 +604,11 @@ pub trait StatusBarOperation {
 /// コマンドの実行可否は [`CommandContext`] で受け取る。
 pub trait ToolbarOperation {
     fn get_handle(&self) -> HWND;
+    /// 帯そのものへフォーカスを移す（#827 の `Tab` 巡回の入口）。
+    ///
+    /// バーは自前描画の 1 枚窓で、どのボタンを指しているかは帯自身が持つ（`WM_SETFOCUS` で
+    /// 先頭の有効ボタンから始まる）。したがって移す先はボタンではなく常に帯。
+    fn set_focus(&self);
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation>;
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
     /// 配色・DPI・フォントを反映する。テーマ切替と DPI 変更の双方から呼ばれる。
