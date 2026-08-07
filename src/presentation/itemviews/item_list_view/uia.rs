@@ -54,6 +54,7 @@
 #![allow(non_upper_case_globals)]
 
 mod cell;
+mod group;
 mod header;
 mod model;
 mod root;
@@ -148,11 +149,15 @@ fn with_generation<R>(
 }
 
 /// 現在の `ViewState` から木の形を採る。
-fn shape_of(state: &ViewState) -> Shape {
+///
+/// グループ行構成を借りるため、返り値は `state` の借用に縛られる（[`Shape`]）。木を辿る側は
+/// `with_state` の中で [`model::navigate`] まで済ませること。
+fn shape_of(state: &ViewState) -> Shape<'_> {
     Shape::new(
         state.mode,
         state.model.as_deref().map_or(0, |m| m.count()),
         state.metrics.columns.len(),
+        state.layouter.group_layout(),
     )
 }
 
@@ -192,6 +197,7 @@ fn fragment_for(hwnd: HWND, element: Element) -> IRawElementProviderFragment {
             header::HeaderItemProvider::new(hwnd, column, generation).into()
         }
         Element::Row(index) => row::RowProvider::new(hwnd, index, generation).into(),
+        Element::GroupHeader(g) => group::GroupProvider::new(hwnd, g, generation).into(),
         Element::Cell { row, column } => {
             cell::CellProvider::new(hwnd, row, column, generation).into()
         }
@@ -345,6 +351,7 @@ fn client_rect_of(state: &ViewState, element: Element) -> Option<Rect> {
             ViewMode::Grid => state.layouter.cell_rect(index),
             ViewMode::List | ViewMode::Tree => state.layouter.row_rect(index),
         },
+        Element::GroupHeader(g) => state.layouter.header_rect(g),
         Element::Cell { row, column } => state.layouter.column_rect(row, column),
     }
 }
@@ -377,10 +384,16 @@ fn is_offscreen(hwnd: HWND, state: &ViewState, element: Element) -> bool {
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return true;
     }
+    // 見出しはアイテムの可視範囲では測れない（可視 index を占めない）ので、見出し専用の区間で見る。
+    if let Element::GroupHeader(g) = element {
+        let (first, last) = state.layouter.visible_group_range();
+        return g < first || g >= last;
+    }
     let row = match element {
         Element::Root | Element::Header | Element::HeaderItem(_) => return false,
         Element::Row(index) => index,
         Element::Cell { row, .. } => row,
+        Element::GroupHeader(_) => unreachable!("上で処理済み"),
     };
     let (first, last) = state.layouter.visible_range();
     row < first || row >= last
@@ -413,15 +426,17 @@ fn common_property(
 
 /// 要素が今キーボードフォーカスを持っているか。
 ///
-/// ビューが非アクティブなら誰も持たない。フォーカス行が無いときだけビュー自身が持つ
-/// （MSAA 側で `FOCUSED` をコンテナへ落とすのと同じ規約）。
+/// ビューが非アクティブなら誰も持たない。フォーカス行も見出し（#1292）も無いときだけビュー自身が
+/// 持つ（MSAA 側で `FOCUSED` をコンテナへ落とすのと同じ規約）。
 fn has_keyboard_focus(hwnd: HWND, state: &ViewState, element: Element) -> bool {
     if !view_has_focus(hwnd) {
         return false;
     }
-    match (element, state.selection.current()) {
+    let focus = accessible::focus_target(state);
+    match (element, focus) {
         (Element::Root, None) => true,
-        (Element::Row(index), Some(current)) => index == current,
+        (Element::Row(index), Some(accessible::Target::Item(current))) => index == current,
+        (Element::GroupHeader(g), Some(accessible::Target::Header(current))) => g == current,
         _ => false,
     }
 }
@@ -488,6 +503,7 @@ pub(super) fn notify_changes(hwnd: HWND, events: accessible::PendingEvents) {
         let element = match target {
             accessible::Target::Container => Element::Root,
             accessible::Target::Item(index) => Element::Row(index),
+            accessible::Target::Header(g) => Element::GroupHeader(g),
         };
         let Ok(provider) = simple_for(hwnd, element) else {
             return;

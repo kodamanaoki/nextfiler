@@ -614,7 +614,12 @@ fn draw_row_backplates(
             // 選択枠と同じ矩形へ後描きするため、重なったときはフォーカス枠が勝つ（Explorer と
             // 同じ合成, #731）。バックプレートと同じ角丸・インセットに揃える（#675）。
             // ネイティブ LV 同様、ビューがフォーカスを持つときだけ描く。
-            if has_focus && state.selection.current() == Some(index) {
+            // グループ見出しがフォーカスを持っている間は描かない（#1292）——枠を 2 本描くと
+            // 「どちらが今のフォーカスか」が画面から読めなくなる。
+            if has_focus
+                && state.selection.current() == Some(index)
+                && group_focus::focused(state).is_none()
+            {
                 frame_backplate(
                     hdc,
                     canvas.as_ref(),
@@ -638,7 +643,7 @@ fn draw_row_backplates(
 /// 見た目は Explorer に倣い、行の面は塗らずに「シェブロン＋ラベル＋件数」と、行の下辺へ
 /// 引く 1px の区切り線だけで見出しを示す。件数は畳んでいるときも実件数を出す
 /// （畳んだ結果 0 件に見えると、そのグループが空だと誤解される）。
-fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
+fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
     let Some(model) = state.model.as_deref() else {
         return;
     };
@@ -647,11 +652,15 @@ fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState
     if first >= last {
         return;
     }
+    // 見出しへキーボードフォーカスがある間だけ枠を描く（#1292）。行のフォーカス枠と同じく、
+    // ビュー自身がフォーカスを持たないときは描かない。
+    let focused_group = has_focus.then(|| group_focus::focused(state)).flatten();
     let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
     // シェブロンは行高いっぱいの正方形に収める（ツリーの展開トグルと同じ描き方）。
     let glyph_w = scale(CHECKBOX_SIZE) + 2 * CELL_PADDING;
     unsafe {
         let line_brush = CreateSolidBrush(state.palette.grid);
+        let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
         for g in first..last {
             let (Some(rect), Some(span)) = (state.layouter.header_rect(g), spans.get(g)) else {
                 continue;
@@ -664,11 +673,7 @@ fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState
             };
             draw_expander(hdc, glyph, !span.collapsed, state.palette.text);
 
-            let label = format!(
-                "{} {}",
-                span.label,
-                crate::fl!("group-header-count", count = span.total)
-            );
+            let label = group_header_text(span);
             let mut buf: Vec<u16> = label.encode_utf16().collect();
             let mut text = RECT {
                 left: glyph.right,
@@ -694,8 +699,21 @@ fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState
                 bottom: rect.y + rect.height,
             };
             let _ = FillRect(hdc, &line, line_brush);
+
+            // キーボードフォーカス枠（#1292）。見出しは面を塗らないので、行のような角丸
+            // バックプレートではなく 1px の実線矩形にする。区切り線より後に描いて重なりで勝たせる。
+            if focused_group == Some(g) {
+                let frame = RECT {
+                    left: rect.x,
+                    top: rect.y,
+                    right: state.client_width,
+                    bottom: rect.y + rect.height,
+                };
+                let _ = FrameRect(hdc, &frame, focus_brush);
+            }
         }
         let _ = DeleteObject(line_brush.into());
+        let _ = DeleteObject(focus_brush.into());
     }
 }
 
@@ -709,7 +727,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
     draw_row_backplates(hdc, state, has_focus, first, last);
 
     // グループ見出し（#880）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
-    draw_group_headers(hdc, state);
+    draw_group_headers(hdc, state, has_focus);
 
     // パス 2: 以降は GDI のみ。チェックボックス／展開トグル・アイコン・文字を描く。
     unsafe {

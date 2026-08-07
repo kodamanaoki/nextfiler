@@ -28,7 +28,7 @@ use crate::presentation::icon_helper;
 use crate::presentation::itemviews::columns::{self, ColumnId};
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{
-    ColumnSpec, GridMetrics, GroupLayout, LayoutMetrics, LayoutMode, Layouter, Rect,
+    ColumnSpec, GridMetrics, GroupLayout, LayoutMetrics, LayoutMode, Layouter, Rect, RowKind,
 };
 use crate::presentation::itemviews::selection_manager::SelectionManager;
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
@@ -77,6 +77,7 @@ use windows::core::{PCWSTR, w};
 
 mod accessible;
 mod dnd;
+mod group_focus;
 mod inline_edit;
 mod input;
 mod node_ops;
@@ -666,6 +667,16 @@ struct ViewState {
     layouter: Layouter,
     /// 選択・フォーカス・チェック状態。
     selection: SelectionManager,
+    /// キーボードフォーカスがグループ見出しにあるとき、そのグループ位置（#1292）。
+    ///
+    /// 見出しはモデルの可視 index 空間に存在しない（#880: 見出しは `Layouter` だけが知る行）ため、
+    /// `SelectionManager::current()` では「見出しにフォーカス」を表せない。畳んだ瞬間にフォーカス行が
+    /// 可視 index から落ちるので、これが無いと **← で畳めても → で戻せない**。
+    ///
+    /// **読み出しは [`group_focus::focused`] を通す**（現在のグループ数で検証して範囲外を `None` へ
+    /// 畳む）。並べ替え・フィルタ・グループ基準の変更でグループ数が変わっても、入口ごとにクリアを
+    /// 撒かずに自己修復させるため。
+    focus_group: Option<usize>,
     /// レイアウト定数のスケール後コピー（列定義・行高をビュー側でも参照するため保持）。
     metrics: LayoutMetrics,
     /// 各列のヘッダーラベル（`metrics.columns` と同順・同数）。
@@ -1034,6 +1045,19 @@ fn group_layout_of(model: &dyn ItemModel) -> Option<GroupLayout> {
     ))
 }
 
+/// グループ見出しに出す文字列（「ラベル (件数)」, #880）。
+///
+/// **描画（[`renderer`]）と支援技術への公開（[`accessible`] / [`uia`], #1292）で同じ関数を通す。**
+/// 片方だけ書式を変えると、画面に見えている見出しと読み上げられる名前が食い違う。件数は
+/// 折りたたみ中でも実件数を出す（畳んだ結果 0 件に見えるとそのグループが空だと誤解される）。
+fn group_header_text(span: &crate::application::item_model::GroupSpan) -> String {
+    format!(
+        "{} {}",
+        span.label,
+        crate::fl!("group-header-count", count = span.total)
+    )
+}
+
 fn sync_grid_layout(state: &mut ViewState) {
     if state.mode == ViewMode::Grid {
         state.layouter.set_mode(LayoutMode::Grid);
@@ -1309,6 +1333,7 @@ impl ItemListView {
             model: None,
             layouter: Layouter::new(metrics.clone()),
             selection: SelectionManager::new(),
+            focus_group: None,
             metrics,
             headers,
             viewport_height: 0,
@@ -1454,6 +1479,9 @@ impl ItemListView {
         // 直後だけで、そこから一覧が入れ替わったなら再武装してよい状況にほかならない。
         state.dnd.spring_disarmed = false;
         state.selection.reset();
+        // 旧一覧のグループ見出しを指したままのキーボードフォーカス（#1292）も落とす。件数が同じ
+        // 一覧へ差し替わると `focused` の範囲検証だけでは古い値が残り得る。
+        state.focus_group = None;
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
         // （pane_controller の set_selected_item(index_to_select) 相当）。
@@ -1922,6 +1950,14 @@ unsafe extern "system" fn dispatch(
         ) && let Some(state) = state_mut(hwnd)
         {
             cancel_info_tip(hwnd, state);
+        }
+        // グループ見出しのキーボードフォーカス（#1292）へ**入れるのはキーボードだけ**。
+        // マウスを押した時点で必ず外し、以降は選択のカレント行がフォーカスに戻る。個々の
+        // クリック処理（行選択・見出しトグル・ラバーバンド・D&D）へ散らすと入口を足すたびに漏れる。
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN)
+            && let Some(state) = state_mut(hwnd)
+        {
+            group_focus::clear_on_mouse(state);
         }
         match msg {
             WM_NCCREATE => {
@@ -2395,6 +2431,13 @@ unsafe extern "system" fn dispatch(
                 if vk == VK_ESCAPE.0 && state_mut(hwnd).is_some_and(|s| rubber_band::is_active(s)) {
                     let _ = ReleaseCapture();
                     rubber_band::cancel(hwnd);
+                    return LRESULT(0);
+                }
+                // グループ見出し（#1292）のキー操作。見出しにフォーカスがある間は Enter / Space も
+                // 見出しのトグルへ回すため、行の活性化（VK_RETURN）より前に判定する。扱わないキーは
+                // ここで見出しフォーカスを外し、通常処理へ落ちる。
+                if group_focus::handle_keydown(hwnd, vk) {
+                    notify_viewport_changed(hwnd);
                     return LRESULT(0);
                 }
                 // Enter / Backspace は選択状態を変えず、親へ活性化 / 上移動として通知する

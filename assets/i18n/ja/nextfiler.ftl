@@ -308,6 +308,9 @@ shortcut-category-misc = その他
 shortcut-scope-list = 一覧にフォーカス時
 shortcut-scope-tree = ツリーにフォーカス時
 shortcut-scope-address-bar = アドレスバー入力中
+shortcut-scope-list-group = 一覧をグループ表示中
+shortcut-special-group-collapse = グループを折りたたむ（見出しへフォーカス）
+shortcut-special-group-expand = グループを展開（先頭の項目へフォーカス）
 shortcut-special-open = 開く（フォルダーは移動、ファイルは実行）
 shortcut-special-parent = 親フォルダーへ移動
 shortcut-special-cycle-focus = フォーカスを循環切り替え
@@ -1052,6 +1055,8 @@ acc-action-press = 押す
 acc-action-switch = 切り替える
 acc-action-navigate = 移動する
 acc-action-expand = 展開する
+# グループ見出し（#1292）の既定アクション。展開中の見出しに対する側。
+acc-action-collapse = 折りたたむ
 # パンくずのシェブロン（#825）。押すとその階層の子フォルダーがフライアウトで開く。名前だけで
 # 「どの階層の下を見るのか」が分かるよう、セグメント名を含める。
 acc-name-breadcrumb-chevron = {$name} のサブフォルダー

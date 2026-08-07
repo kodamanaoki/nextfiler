@@ -49,7 +49,7 @@ fn navigate(
     direction: NavigateDirection,
 ) -> windows::core::Result<IRawElementProviderFragment> {
     let target = with_generation(hwnd, element, generation, |state| {
-        model::navigate(shape_of(state), element, direction).ok_or_else(no_value)
+        model::navigate(&shape_of(state), element, direction).ok_or_else(no_value)
     })?;
     Ok(fragment_for(hwnd, target))
 }

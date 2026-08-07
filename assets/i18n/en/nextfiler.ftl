@@ -310,6 +310,9 @@ shortcut-category-misc = Other
 shortcut-scope-list = when the list has focus
 shortcut-scope-tree = when the tree has focus
 shortcut-scope-address-bar = while typing in the address bar
+shortcut-scope-list-group = while the list is grouped
+shortcut-special-group-collapse = Collapse the group (focus moves to its header)
+shortcut-special-group-expand = Expand the group (focus moves to its first item)
 shortcut-special-open = Open (enter folders, run files)
 shortcut-special-parent = Go to the parent folder
 shortcut-special-cycle-focus = Cycle focus
@@ -1059,6 +1062,8 @@ acc-action-press = Press
 acc-action-switch = Switch
 acc-action-navigate = Go to
 acc-action-expand = Expand
+# Default action for a group header (#1292) that is currently expanded.
+acc-action-collapse = Collapse
 # The breadcrumb chevrons (#825). Pressing one opens a flyout with that level's subfolders. The
 # name carries the segment so it is clear whose subfolders are listed.
 acc-name-breadcrumb-chevron = Subfolders of {$name}

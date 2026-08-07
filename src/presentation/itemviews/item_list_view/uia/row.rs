@@ -237,8 +237,11 @@ impl IRawElementProviderFragment_Impl for RowProvider_Impl {
         &self,
         direction: NavigateDirection,
     ) -> windows::core::Result<IRawElementProviderFragment> {
-        let shape = self.with_state(|state| Ok(shape_of(state)))?;
-        let target = model::navigate(shape, self.element(), direction).ok_or_else(no_value)?;
+        let element = self.element();
+        // `Shape` はビューのグループ行構成を借りるので、走査も借用の中で済ませる。
+        let target = self.with_state(|state| {
+            model::navigate(&shape_of(state), element, direction).ok_or_else(no_value)
+        })?;
         Ok(fragment_for(self.hwnd, target))
     }
 

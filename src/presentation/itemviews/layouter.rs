@@ -182,6 +182,26 @@ impl GroupLayout {
         index + self.headers_before_index(index)
     }
 
+    /// 可視 index `index` が属するグループ位置。先頭の非グループ行（`..`）と範囲外は `None`。
+    ///
+    /// `index` が属するグループを g とすると `starts[g] <= index < starts[g] + lens[g]` で、
+    /// このとき `lens[g] > 0` なので直後のグループの `starts` は `index` を超える。よって
+    /// [`headers_before_index`](Self::headers_before_index) はちょうど `g + 1` を返す
+    /// （折りたたみ中のグループは `starts` が同値だがアイテムを持たないので混ざらない）。
+    pub fn group_of_index(&self, index: usize) -> Option<usize> {
+        if index >= self.item_count() {
+            return None;
+        }
+        self.headers_before_index(index).checked_sub(1)
+    }
+
+    /// グループ `g` の先頭アイテムの可視 index。折りたたみ中は「そこにアイテムがあれば来る位置」
+    /// ＝**展開した直後の先頭アイテムの可視 index** と同じ値になる（`g` より前のグループの
+    /// アイテム数は展開で変わらないため）。範囲外なら `None`。
+    pub fn first_index_of(&self, g: usize) -> Option<usize> {
+        self.starts.get(g).copied()
+    }
+
     /// 行 `row` の正体。範囲外なら `None`。
     pub fn row_kind(&self, row: usize) -> Option<RowKind> {
         if row >= self.total_rows() {
@@ -301,7 +321,7 @@ impl Layouter {
     /// グリッドのグループ化は本 Issue のスコープ外のため、`mode == Grid` では設定済みでも
     /// 無視して従来どおりのフラットなセル配置にする（「メニューで選べるのに効かない」を
     /// 幾何側で作らないよう、メニューの側でも Grid ではグループ項目を無効化している）。
-    fn group_layout(&self) -> Option<&GroupLayout> {
+    pub fn group_layout(&self) -> Option<&GroupLayout> {
         match self.mode {
             LayoutMode::Detail => self.groups.as_ref(),
             LayoutMode::Grid => None,
@@ -684,6 +704,24 @@ impl Layouter {
                 )
             }
         };
+        self.offset_revealing(row_top, row_h)
+    }
+
+    /// グループ `g` の見出し行全体が見えるための最小スクロールオフセット（px, #1292）。
+    /// グループ化していない・グリッド・範囲外なら `None`。
+    ///
+    /// 見出しはキーボードフォーカスを持ち得る（`focus_group`）ため、アイテム行と同じく
+    /// フォーカス追従でスクロールする必要がある。
+    pub fn offset_to_reveal_header(&self, g: usize) -> Option<i32> {
+        let row = self.group_layout()?.header_row(g)?;
+        Some(self.offset_revealing(
+            (row as i32) * self.metrics.row_height,
+            self.metrics.row_height,
+        ))
+    }
+
+    /// 上端 `row_top`・高さ `row_h` の行全体が見えるための最小スクロールオフセット（px）。
+    fn offset_revealing(&self, row_top: i32, row_h: i32) -> i32 {
         let row_bottom = row_top + row_h;
         let view = self.rows_viewport_height();
         let mut offset = self.scroll_offset;
@@ -1423,6 +1461,42 @@ mod tests {
         }
     }
 
+    /// 可視 index → グループ位置。`..` はどのグループにも属さない（#880 の規約）。
+    ///
+    /// これが 1 つずれると、← で「隣のグループを畳む」になる（#1292）。
+    #[test]
+    fn group_layout_maps_each_index_to_the_group_that_contains_it() {
+        let g = GroupLayout::new(1, vec![2, 0, 1]);
+        // 0 = `..`、1,2 = グループ 0、（グループ 1 は畳んで 0 件）、3 = グループ 2。
+        let owners: Vec<Option<usize>> = (0..5).map(|i| g.group_of_index(i)).collect();
+        assert_eq!(owners, vec![None, Some(0), Some(0), Some(2), None]);
+        // 逆向き（グループ → 先頭アイテムの可視 index）と突き合わせる。畳んだグループの
+        // `first_index_of` は「展開したらそこへ来る位置」＝次のグループの先頭と同じ値。
+        assert_eq!(g.first_index_of(0), Some(1));
+        assert_eq!(g.first_index_of(1), Some(3));
+        assert_eq!(g.first_index_of(2), Some(3));
+        assert_eq!(g.first_index_of(3), None);
+        for i in 0..g.item_count() {
+            if let Some(owner) = g.group_of_index(i) {
+                assert!(
+                    g.first_index_of(owner).is_some_and(|first| first <= i),
+                    "index {i} はグループ {owner} の先頭より後ろにある"
+                );
+            }
+        }
+    }
+
+    /// `..` が無い一覧では可視 index 0 が先頭グループの最初のアイテム。
+    #[test]
+    fn group_of_index_without_a_leading_row() {
+        let g = GroupLayout::new(0, vec![2, 3]);
+        assert_eq!(g.group_of_index(0), Some(0));
+        assert_eq!(g.group_of_index(1), Some(0));
+        assert_eq!(g.group_of_index(2), Some(1));
+        assert_eq!(g.group_of_index(5), None, "件数外");
+        assert_eq!(g.first_index_of(0), Some(0));
+    }
+
     #[test]
     fn group_layout_without_leading_row() {
         // `..` が無い一覧（ドライブ直下以外の検索結果など）でも先頭グループの見出しが row 0。
@@ -1529,6 +1603,26 @@ mod tests {
         // 上方向へ戻すときも行番号基準。index 1 は row 2 → 上端合わせで 40。
         l.set_scroll_offset(80);
         assert_eq!(l.offset_to_reveal(1), 40);
+    }
+
+    /// 見出しへフォーカスが移ったときのスクロール追従（#1292）。アイテム行と同じ算術で、
+    /// 基準になる行だけが見出し行に変わる。
+    #[test]
+    fn offset_to_reveal_header_scrolls_the_header_row_into_view() {
+        let mut l = grouped_layouter();
+        l.set_viewport_height(24 + 60); // 3 行ぶんの行領域
+        // グループ 2 の見出しは row 5。bottom = 6*20 = 120、view = 60 → 60。
+        assert_eq!(l.offset_to_reveal_header(2), Some(60));
+        // 上方向へ戻すときも行番号基準。グループ 0 の見出しは row 1 → 上端合わせで 20。
+        l.set_scroll_offset(60);
+        assert_eq!(l.offset_to_reveal_header(0), Some(20));
+        // 既に全体が見えているならスクロールしない。
+        l.set_scroll_offset(20);
+        assert_eq!(l.offset_to_reveal_header(0), Some(20));
+        assert_eq!(l.offset_to_reveal_header(3), None, "範囲外");
+        // グループ化していなければ見出しは存在しない。
+        l.set_group_layout(None);
+        assert_eq!(l.offset_to_reveal_header(0), None);
     }
 
     #[test]

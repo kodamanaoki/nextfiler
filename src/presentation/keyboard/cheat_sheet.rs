@@ -124,6 +124,8 @@ const fn g(key: u16, ctrl: bool, shift: bool) -> Chord {
 const NOTE_TREE: Option<&str> = Some("shortcut-scope-tree");
 /// アドレスバー（Omnibar）で入力しているときだけの注記。
 const NOTE_ADDRESS_BAR: Option<&str> = Some("shortcut-scope-address-bar");
+/// 一覧をグループ表示している（#880）ときだけの注記。
+const NOTE_LIST_GROUP: Option<&str> = Some("shortcut-scope-list-group");
 
 /// 束縛テーブルに載らないキーの正典（#906）。
 ///
@@ -176,6 +178,22 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         &[g(VK_LEFT.0, false, false)],
     ),
     // ---- 表示 ----
+    // グループ見出しの折りたたみ/展開（#1292）。ツリーの ←/→ と同じ chord だが、効くフォーカスが
+    // 違う（あちらはツリー、こちらはグループ表示中の一覧）ので別の行として出す。
+    sk(
+        Category::View,
+        "←",
+        "shortcut-special-group-collapse",
+        NOTE_LIST_GROUP,
+        &[g(VK_LEFT.0, false, false)],
+    ),
+    sk(
+        Category::View,
+        "→",
+        "shortcut-special-group-expand",
+        NOTE_LIST_GROUP,
+        &[g(VK_RIGHT.0, false, false)],
+    ),
     sk(
         Category::View,
         "F11",

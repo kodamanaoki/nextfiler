@@ -54,13 +54,23 @@ MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せ�
 
 `WM_GETOBJECT`（`OBJID_CLIENT`）に応答して `IAccessible` を返す。
 
-- **child id の規約**: `CHILDID_SELF`（0）がビュー自身。行は **表示順インデックス + 1**。
+- **child id の規約**: `CHILDID_SELF`（0）がビュー自身。子は **行番号 + 1**。グループ表示（#880）
+  していなければ行番号＝表示順インデックスなので、値は「表示順インデックス + 1」と同じ。
   変換は `target_of` / `child_id_of` が単一の定義元。
-- **ロール**: コンテナは List / Outline、行は ListItem / OutlineItem（`ViewMode` で決まる）。
-- **名前**: `ItemRoles.name`（ファイル名）。
+- **ロール**: コンテナは List / Outline、行は ListItem / OutlineItem（`ViewMode` で決まる）、
+  グループ見出しは `Grouping`。
+- **名前**: `ItemRoles.name`（ファイル名）。グループ見出しは画面に描いているのと同じ
+  「ラベル (件数)」で、描画と同じ `group_header_text` を通す。
 - **説明**: 種類・サイズ・更新日時を連結。区切り文字は i18n（`acc-detail-separator`）。
 - **状態**: 選択 / フォーカス / チェック / 展開・折りたたみ / 画面外 / 非表示。
-- **操作**: `accSelect`（フォーカス・選択の変更）、`accDoDefaultAction`（Enter 相当の「開く」）。
+  グループ見出しは `FOCUSABLE` と `EXPANDED` / `COLLAPSED` を持ち、**`SELECTABLE` は持たない**
+  （選択集合に入らないので、立てると支援技術が「選べる」と誤解する）。
+- **操作**: `accSelect`（フォーカス・選択の変更）、`accDoDefaultAction`（Enter 相当の「開く」／
+  グループ見出しは折りたたみ状態の反転）。
+
+**グループ見出しは行の兄弟**（#1292）。MSAA の単純要素（child id で表す子）は自分の子を持てないので、
+見出しを「配下の行を含むコンテナ」にはできない。見出しは行と同じ並びに交ざる。UIA 側も同じ形にして
+ある（同じビューの同じ見出しが支援技術ごとに別の構造で見えないようにする）。
 
 公開する COM オブジェクトは **HWND だけ**を持ち、呼ばれるたびに `GWLP_USERDATA` から
 `ViewState` を読み直す。`WM_DESTROY` が `ViewState` を解放して `GWLP_USERDATA` を 0 にするため、
@@ -77,6 +87,7 @@ COM 参照カウントに縛られない**。
 Root (List / Tree)
 ├─ Header            ← 詳細表示のみ
 │  └─ HeaderItem × 列数
+├─ GroupHeader       ← グループ表示中（#880）だけ。行の並びに挟まる
 └─ Row × 件数
    └─ Cell × 列数     ← 詳細表示のみ
 ```
@@ -85,6 +96,7 @@ Root (List / Tree)
 | --- | --- | --- |
 | Root | `List`（ツリーは `Tree`） | Selection / Scroll ＋ Grid・Table（詳細表示のみ） |
 | Header / HeaderItem | `Header` / `HeaderItem` | なし |
+| GroupHeader | `Group` | ExpandCollapse / Invoke / ScrollItem |
 | Row | `ListItem`（ツリーは `TreeItem`） | SelectionItem / Invoke / ScrollItem ＋ ExpandCollapse（ツリー）・Toggle（一覧。`..` を除く） |
 | Cell | `Text` | GridItem / TableItem / Value（読み取り専用） |
 
@@ -99,7 +111,7 @@ Root (List / Tree)
 
   | 軸 | 由来 | 動く条件 | 依存する要素 |
   | --- | --- | --- | --- |
-  | 行の並び | `SelectionManager::structure_epoch` | 並べ替え・フィルタ・差し替え | Row / Cell |
+  | 行の並び | `SelectionManager::structure_epoch` | 並べ替え・フィルタ・差し替え・グループ基準の切替・畳み替え | Row / GroupHeader / Cell |
   | 列構成 | `column_signature`（`metrics.columns` から導出） | 可視カラムの切替（#836）・「場所」列（#653）の増減・表示モード切替 | Header / HeaderItem / Cell |
 
   依存しない軸は見ない（列を 1 つ隠しただけで全行が作り直しになるのを避ける）。どの要素がどの軸を
@@ -119,6 +131,12 @@ Root (List / Tree)
   `ITableItemProvider::GetColumnHeaderItems` はヘッダー**要素そのもの**を返す契約で、ここを空に
   すると Table パターンを名乗っても支援技術は列に名前を付けられず、「12 KB」がどの列の値か
   分からないまま読み上げられる。
+- **グループ見出しは配下の行を含まない**（#1292）。UIA の一般的なグループ表現は
+  `List → Group → ListItem` の入れ子だが、このビューの見出しは幾何・入力の両方で「行の一種」
+  でしかなく（#880: 折りたたみは可視 index から項目を落とす射影で、見出しは `Layouter` だけが
+  知る追加行）、入れ子にすると Row の親が「先頭の `..` は Root・それ以外は見出し」と動的に変わる。
+  MSAA 側は単純要素が子を持てないので**そもそも入れ子にできない**——両者で木の形を変えると、
+  同じ見出しが支援技術ごとに別の構造で見えることになる。
 - **行の補足情報（種類・サイズ・更新日時）は、セルの無いモードでだけ** `FullDescription` に載せる。
   詳細表示では同じ値がセルとしても並ぶので、載せると二重に読み上げられる。
 - **操作は利用者の操作と同じ経路へ流す**。展開はキー操作と同じ `input::on_tree_toggle`（子が未
