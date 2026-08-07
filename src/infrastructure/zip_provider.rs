@@ -6,10 +6,6 @@ use std::fs::File;
 use std::path::Path;
 use zip::read::ZipArchive;
 
-/// UTF-8 を表す Windows コードページ番号 (`CP_UTF8`)。
-/// `ZipArchiveProvider` のデフォルト値および設定未指定時のフォールバックに使用する。
-const CP_UTF8: u32 = 65001;
-
 pub struct ZipArchiveProvider {
     /// UTF-8 フラグ未設定エントリ名の復号に使うコードページ番号。
     code_page: u32,
@@ -61,7 +57,7 @@ impl Default for ZipArchiveProvider {
     /// 設定なしで構築されるテスト・後方互換用フォールバック。
     /// UTF-8 を仮定するため、ASCII / UTF-8 ファイル名のみで構成された ZIP は問題なく扱える。
     fn default() -> Self {
-        Self::new(CP_UTF8)
+        Self::new(zip_utils::CP_UTF8)
     }
 }
 
@@ -89,7 +85,10 @@ impl ArchiveProvider for ZipArchiveProvider {
                 continue;
             }
 
-            let is_dir = file.is_dir();
+            // ディレクトリ判定も復号後の名前で行う。`file.is_dir()`（クレートの CP437 復号名を
+            // 見る）のままだと、CP932 の「表」(0x95 0x5C) で終わる**ファイル**をディレクトリと
+            // 分類し、展開側の扱い（#1283 で復号後の名前へ揃えた）と食い違う。
+            let is_dir = zip_utils::is_dir_entry_name(&name);
             let size = file.size();
             let compressed_size = file.compressed_size();
 
@@ -139,9 +138,10 @@ impl ArchiveProvider for ZipArchiveProvider {
                     let last_modified = file
                         .last_modified()
                         .and_then(zip_utils::zip_datetime_to_system_time);
+                    let is_dir = zip_utils::is_dir_entry_name(&name);
                     raw_entries.push((
                         name,
-                        file.is_dir(),
+                        is_dir,
                         file.size(),
                         file.compressed_size(),
                         last_modified,
@@ -279,6 +279,10 @@ impl ArchiveProvider for ZipArchiveProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // UTF-8 フラグ無しの書庫を組み立てる fixture。展開側（`local_filesystem::archive`）の
+    // テストと**同じ書庫**を材料にするため共有モジュールに置いてある。
+    use crate::tests::zip_fixtures::{SJIS_HYOU, build_legacy_zip, make_zip_with_raw_entry_names};
+
     #[test]
     fn test_zip_provider_integration() {
         use std::fs;
@@ -601,91 +605,6 @@ mod tests {
         assert!(root_entries.iter().any(|e| e.name == "data"));
     }
 
-    /// 標準的な CRC-32 (ISO 3309 / ITU-T V.42 / 多項式 0xEDB88320) を計算する。
-    /// テストで生のバイナリ ZIP を組み立てるために使用する。
-    fn crc32(data: &[u8]) -> u32 {
-        let mut crc: u32 = 0xFFFFFFFF;
-        for &byte in data {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                let mask = 0u32.wrapping_sub(crc & 1);
-                crc = (crc >> 1) ^ (0xEDB88320 & mask);
-            }
-        }
-        !crc
-    }
-
-    /// UTF-8 フラグ (汎用ビット 11) を立てずに、Stored 圧縮で ZIP バイナリを組み立てる。
-    /// `zip` クレートの書き込み API は UTF-8 フラグを自動で立ててしまうため、
-    /// 非 UTF-8 ファイル名の検証には生のバイナリを構築する必要がある。
-    fn build_legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
-        let mut data = Vec::new();
-        // (lfh_offset, crc, size, name)
-        let mut cd_records: Vec<(u32, u32, u32, &[u8])> = Vec::new();
-
-        for &(name, content) in entries {
-            let lfh_offset = data.len() as u32;
-            let crc = crc32(content);
-            let size = content.len() as u32;
-
-            // Local File Header
-            data.extend_from_slice(&0x04034b50u32.to_le_bytes()); // signature
-            data.extend_from_slice(&0x0014u16.to_le_bytes()); // version needed (2.0)
-            data.extend_from_slice(&0x0000u16.to_le_bytes()); // gp bit flag (UTF-8 OFF)
-            data.extend_from_slice(&0x0000u16.to_le_bytes()); // compression Stored
-            data.extend_from_slice(&0x0000u16.to_le_bytes()); // mod time
-            data.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date (1980-01-01)
-            data.extend_from_slice(&crc.to_le_bytes());
-            data.extend_from_slice(&size.to_le_bytes()); // compressed size
-            data.extend_from_slice(&size.to_le_bytes()); // uncompressed size
-            data.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            data.extend_from_slice(&0u16.to_le_bytes()); // extra length
-            data.extend_from_slice(name);
-            data.extend_from_slice(content);
-
-            cd_records.push((lfh_offset, crc, size, name));
-        }
-
-        let cd_offset = data.len() as u32;
-
-        for &(lfh_offset, crc, size, name) in &cd_records {
-            // Central Directory File Header
-            data.extend_from_slice(&0x02014b50u32.to_le_bytes()); // signature
-            data.extend_from_slice(&0x0014u16.to_le_bytes()); // version made by
-            data.extend_from_slice(&0x0014u16.to_le_bytes()); // version needed
-            data.extend_from_slice(&0x0000u16.to_le_bytes()); // gp bit flag (UTF-8 OFF)
-            data.extend_from_slice(&0x0000u16.to_le_bytes()); // compression Stored
-            data.extend_from_slice(&0x0000u16.to_le_bytes()); // mod time
-            data.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date
-            data.extend_from_slice(&crc.to_le_bytes());
-            data.extend_from_slice(&size.to_le_bytes());
-            data.extend_from_slice(&size.to_le_bytes());
-            data.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            data.extend_from_slice(&0u16.to_le_bytes()); // extra length
-            data.extend_from_slice(&0u16.to_le_bytes()); // comment length
-            data.extend_from_slice(&0u16.to_le_bytes()); // disk number
-            data.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-            data.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-            data.extend_from_slice(&lfh_offset.to_le_bytes());
-            data.extend_from_slice(name);
-        }
-
-        let cd_size = data.len() as u32 - cd_offset;
-        let n_records = cd_records.len() as u16;
-
-        // End of Central Directory Record
-        data.extend_from_slice(&0x06054b50u32.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes()); // this disk
-        data.extend_from_slice(&0u16.to_le_bytes()); // disk where CD starts
-        data.extend_from_slice(&n_records.to_le_bytes()); // CD records on this disk
-        data.extend_from_slice(&n_records.to_le_bytes()); // total CD records
-        data.extend_from_slice(&cd_size.to_le_bytes());
-        data.extend_from_slice(&cd_offset.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes()); // comment length
-
-        data
-    }
-
     #[test]
     fn test_zip_provider_utf8_flag_japanese_filename() {
         // zip クレートは非 ASCII ファイル名で UTF-8 フラグを自動で立てる。
@@ -805,6 +724,62 @@ mod tests {
         assert_eq!(entries[0].name, "│.txt");
 
         assert!(provider.exists(&zip_path, Path::new("│.txt")));
+    }
+
+    /// ディレクトリ判定は**復号後の名前**で行う（PR#1284 レビュー P2）。
+    ///
+    /// CP932 の「表」は `0x95 0x5C` で 2 バイト目が `\`。`ZipFile::is_dir()` はクレートが
+    /// CP437 復号した名前の末尾を見るため、このファイルを「ディレクトリ」と分類してしまう。
+    /// 展開側は復号後の名前で判定する（#1283）ので、一覧側が揃っていないと同じエントリを
+    /// 一覧はフォルダー・展開はファイルとして扱い、閲覧側から開けなくなる。
+    #[test]
+    fn entry_type_is_decided_by_the_decoded_name() {
+        use std::fs;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("cp932-dirlike.zip");
+        make_zip_with_raw_entry_names(&zip_path, &[(SJIS_HYOU, b"hyou")]);
+
+        // 前提: クレート自身は（CP437 復号の名前が `ò\` になるので）ディレクトリだと答える。
+        // ここが false なら、この検査は何も試していない。
+        {
+            let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+            assert!(
+                archive.by_index(0).unwrap().is_dir(),
+                "前提: `ZipFile::is_dir()` は CP437 復号名の末尾 `\\` を見てディレクトリと答える"
+            );
+        }
+
+        let provider = ZipArchiveProvider::new(932);
+
+        let entries = provider
+            .list_entries(&zip_path)
+            .expect("list_entries failed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "表");
+        assert!(
+            !entries[0].is_dir,
+            "list_entries: 復号後の名前は `表` でディレクトリではない"
+        );
+        assert_eq!(entries[0].size, 4);
+
+        let root = provider
+            .list_directory(&zip_path, Path::new(""))
+            .expect("list_directory failed");
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].name, "表");
+        assert!(
+            !root[0].is_dir,
+            "list_directory: 復号後の名前は `表` でディレクトリではない"
+        );
+
+        // ファイルとして分類する以上、中身も取り出せる。
+        assert_eq!(
+            provider
+                .read_entry(&zip_path, Path::new("表"))
+                .expect("read_entry failed"),
+            b"hyou"
+        );
     }
 
     #[test]

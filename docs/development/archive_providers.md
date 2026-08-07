@@ -126,6 +126,9 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   UTF-8 フラグ未設定エントリ名の復号用コードページ番号を渡す。値は設定
   `zip_filename_encoding`（初回起動時に `GetACP()` を保存。[configuration.md 1.3](../specs/operations/configuration.md#13-zip_filename_encoding-の初回確定)）から
   `main.rs` が供給する。`Default` 実装は `CP_UTF8`（65001）を仮定するテスト・後方互換用。
+  同じコードページは**展開コマンドも使う**（`LocalFileSystem::with_zip_code_page`。#1283）。
+  展開はプロバイダーを経由せず `zip` クレートを直接使うが、名前の復号だけは
+  `zip_utils::decode_entry_name` を共有するので、一覧と展開結果の名前が一致する。
 
 ### RarArchiveProvider
 

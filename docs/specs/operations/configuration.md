@@ -196,6 +196,11 @@ ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディン
 コードページ（`GetACP()`）を取得してこのフィールドへ書き込み、設定ファイルへ保存する。
 以後は保存済みの値を使う。例: `932`（CP932/Shift-JIS）、`1252`（Windows-1252）、`65001`（UTF-8）。
 
+この値は**閲覧（書庫を `archive://` として開いたときの一覧）と展開（[展開コマンド](commands.md#展開)）
+の双方**が使う。`main.rs` が 1 つの値を `ZipArchiveProvider::new(code_page)` と
+`LocalFileSystem::with_zip_code_page(code_page)` の両方へ配る。片方だけに配ると、同じ書庫で
+一覧に出る名前と展開されるファイル名が食い違う（#1283）。
+
 ### 1.4 更新チェック（update_check）
 
 起動時に GitHub Releases の最新リリースを確認し、新版があればトーストで知らせる（#803）。

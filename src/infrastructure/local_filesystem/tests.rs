@@ -846,6 +846,50 @@ fn test_extract_items() {
     assert_eq!(content, "Hello World");
 }
 
+/// 展開は `LocalFileSystem` が持つコードページで ZIP エントリ名を復号する（#1283）。
+///
+/// 復号そのものは `archive.rs` 側で検査済みだが、**設定を受け取る経路が繋がっているか**は
+/// 別の話で、`with_zip_code_page` の値が `archive::extract_items` まで届かなければ
+/// アプリでは何も直らない。既定（`new()`）との違いも併せて見る。
+#[test]
+fn extract_items_uses_the_code_page_given_to_the_filesystem() {
+    use crate::tests::zip_fixtures::{SJIS_NIHONGO_TXT, make_zip_with_raw_entry_names};
+
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let zip_path = temp_dir.path().join("sjis.zip");
+    make_zip_with_raw_entry_names(&zip_path, &[(SJIS_NIHONGO_TXT, b"content")]);
+
+    let dest_932 = temp_dir.path().join("cp932");
+    std::fs::create_dir(&dest_932).unwrap();
+    LocalFileSystem::with_zip_code_page(932)
+        .extract_items(&zip_path, &dest_932, None, None, None)
+        .expect("Failed to extract items");
+    assert_eq!(
+        std::fs::read_to_string(dest_932.join("日本語.txt")).expect("CP932 の名前で書かれていない"),
+        "content"
+    );
+
+    // **対照**: 既定（UTF-8）は CP932 として読まないので別の名前になる。これが無いと、
+    // コードページを無視して常に CP932 で復号する実装でも緑になる。
+    // （閲覧側の `ZipArchiveProvider::default()` と同じく、UTF-8 として復号した結果になる。
+    //   `zip` クレートの CP437 復号結果へ戻るわけではない。）
+    let dest_default = temp_dir.path().join("default");
+    std::fs::create_dir(&dest_default).unwrap();
+    LocalFileSystem::new()
+        .extract_items(&zip_path, &dest_default, None, None, None)
+        .expect("Failed to extract items");
+    let default_names: Vec<String> = std::fs::read_dir(&dest_default)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(default_names.len(), 1, "1 件だけ展開されるはず");
+    assert_ne!(
+        default_names[0], "日本語.txt",
+        "既定のコードページ（UTF-8）では CP932 として復号されないはず"
+    );
+}
+
 /// `FileSystem::exists` の正/負。`Path::exists()` ではなく実装側の判定を通す。
 /// 上書き確認（`job_manager`）や一意名生成（`unique_name`）はこのメソッドの結果で
 /// 分岐するため、ディレクトリ・ファイル・不在の3ケースを固定する。
