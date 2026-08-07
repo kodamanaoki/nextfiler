@@ -76,7 +76,14 @@ pub fn current_language_code() -> Option<String> {
 }
 
 /// 実行時に決まるメッセージ ID（リテラルでない）を解決する。`fl!` マクロはリテラル ID しか
-/// 受けないため、カタログのように動的な ID を引く場合に使う。未初期化/未定義は ID をそのまま返す。
+/// 受けないため、カタログのように動的な ID を引く場合に使う。
+///
+/// **失敗を返さない**ので、呼び出し側は「キーが実在すること」を別の手段で保証すること
+/// （#1288 の `accel_keys_exist_in_both_catalogs` が一例）。返る文字列は 2 通りで、混同しやすい:
+///
+/// - **ローダー未初期化**（単体テスト・lock 失敗）: `message_id` をそのまま返す。
+/// - **初期化済みでキーが未定義**: `FluentLanguageLoader::get` が
+///   `No localization for id: "..."` を返す（実測。ID そのままではない）。
 pub fn tr(message_id: &str) -> String {
     match LOADER.read() {
         Ok(guard) => match guard.as_ref() {

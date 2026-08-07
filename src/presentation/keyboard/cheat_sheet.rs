@@ -277,7 +277,7 @@ fn bound_entry(spec: &CommandSpec) -> Option<ShortcutEntry> {
     let keys: Vec<String> = binding::effective()
         .iter()
         .filter(|b| b.command == spec.command && b.scope == spec.scope)
-        .map(|b| display_chord(b.chord))
+        .map(|b| parse::display_chord(b.chord))
         .collect();
     if keys.is_empty() {
         return None;
@@ -303,36 +303,6 @@ fn scope_note(scope: Scope) -> Option<String> {
         Scope::Any => None,
         Scope::List => Some(tr("shortcut-scope-list")),
         Scope::Tree => Some(tr("shortcut-scope-tree")),
-    }
-}
-
-/// chord の表示表記。[`parse::format_chord`] と同じ組み立てで、矢印キーだけ記号へ置き換える
-/// （既存の `accel-nav-back = Alt+←` と揃えるため）。
-///
-/// 往復可能な正規形は `format_chord` の責務なので、そちらは変えない。
-fn display_chord(chord: Chord) -> String {
-    let mut s = String::new();
-    if chord.ctrl {
-        s.push_str("Ctrl+");
-    }
-    if chord.alt {
-        s.push_str("Alt+");
-    }
-    if chord.shift {
-        s.push_str("Shift+");
-    }
-    s.push_str(&display_key(chord.key));
-    s
-}
-
-/// キー名の表示表記。矢印だけ記号にする。
-fn display_key(vk: u16) -> String {
-    match vk {
-        x if x == VK_LEFT.0 => "←".into(),
-        x if x == VK_RIGHT.0 => "→".into(),
-        x if x == VK_UP.0 => "↑".into(),
-        x if x == VK_DOWN.0 => "↓".into(),
-        _ => parse::vk_to_name(vk),
     }
 }
 
@@ -405,7 +375,7 @@ mod tests {
             .flat_map(|e| e.keys.split(KEY_SEPARATOR))
             .collect();
         for bnd in BINDINGS {
-            let keys = display_chord(bnd.chord);
+            let keys = parse::display_chord(bnd.chord);
             assert!(
                 shown.contains(&keys.as_str()),
                 "既定束縛 {keys} が一覧に出ていない"
@@ -478,12 +448,15 @@ mod tests {
             shift: false,
             alt: true,
         };
-        assert_eq!(display_chord(alt(VK_LEFT.0)), "Alt+←");
-        assert_eq!(display_chord(alt(VK_RIGHT.0)), "Alt+→");
-        assert_eq!(display_chord(g(VK_DELETE.0, false, true)), "Shift+Delete");
+        assert_eq!(parse::display_chord(alt(VK_LEFT.0)), "Alt+←");
+        assert_eq!(parse::display_chord(alt(VK_RIGHT.0)), "Alt+→");
+        assert_eq!(
+            parse::display_chord(g(VK_DELETE.0, false, true)),
+            "Shift+Delete"
+        );
         let plain_delete = g(VK_DELETE.0, false, false);
         assert_eq!(
-            display_chord(plain_delete),
+            parse::display_chord(plain_delete),
             parse::format_chord(plain_delete)
         );
     }
