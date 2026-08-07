@@ -85,6 +85,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             backup
                 .parent()
                 .and_then(|dir| dir.to_str())
+                // 相対パスの `config.toml`（exe パスが UTF-8 でないときのフォールバック）だと
+                // `parent()` は空文字を返す。空文字を渡すと `ShellExecuteW` が失敗するだけなので、
+                // クリック先を持たせない。
+                .filter(|dir| !dir.is_empty())
                 .map(|dir| dir.to_string())
         });
     // キーバインディングのカスタマイズ（#41）を反映する。config の `[keybindings]` を
