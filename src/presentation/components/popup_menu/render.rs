@@ -18,7 +18,7 @@
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
     DT_VCENTER, DeleteObject, EndPaint, FillRect, HDC, IntersectClipRect, PAINTSTRUCT,
     SelectObject,
 };
@@ -203,7 +203,7 @@ unsafe fn draw_item_content(
             &item.label,
             text_rect,
             color,
-            (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0,
+            super::LABEL_TEXT_FLAGS | DT_END_ELLIPSIS.0,
         );
         SelectObject(hdc, old);
 

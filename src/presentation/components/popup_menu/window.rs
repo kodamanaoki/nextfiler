@@ -9,7 +9,7 @@ use std::sync::Once;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DeleteObject, GetDC, HFONT, ReleaseDC, SelectObject,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DeleteObject, GetDC, HFONT, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -124,11 +124,12 @@ unsafe fn measure(items: &[RenderItem], font: HFONT) -> Vec<ItemMetrics> {
                 let mut width = 0;
                 if !item.separator && !item.label.is_empty() {
                     let mut rc = RECT::default();
+                    // 描画と同じフラグで測る（[`LABEL_TEXT_FLAGS`](super::LABEL_TEXT_FLAGS)）。
                     crate::presentation::text_draw::draw_text(
                         hdc,
                         &item.label,
                         &mut rc,
-                        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                        DRAW_TEXT_FORMAT(DT_CALCRECT.0 | super::LABEL_TEXT_FLAGS),
                     );
                     width = rc.right - rc.left;
                 }

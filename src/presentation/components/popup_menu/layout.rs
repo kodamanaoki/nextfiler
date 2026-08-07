@@ -272,11 +272,32 @@ pub(crate) fn edge_selection(selectable: &[bool], first: bool) -> Option<usize> 
     }
 }
 
-/// 先頭文字が `ch` に一致する項目を `after` の次から巡回して探す（アクセラレータ）。
+/// 項目のアクセラレータ文字。
 ///
-/// 大小・全半角の違いは畳まない（`to_lowercase` のみ）。同じ文字で複数当たるときは
-/// 押すたびに次の候補へ回る。
-pub(crate) fn find_by_prefix(
+/// 文言の `&` の直後の 1 文字（`開く(&O)` なら `O`）。`&&` はリテラルの `&` なので飛ばす。
+/// `&` を持たない文言は先頭の 1 文字を使う（区切り線など文言が空なら `None`）。
+pub(crate) fn mnemonic(label: &str) -> Option<char> {
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            continue;
+        }
+        match chars.peek() {
+            // `&&` は表示上の `&` 1 文字。アクセラレータではないので読み飛ばす。
+            Some('&') => {
+                chars.next();
+            }
+            Some(&next) => return Some(next),
+            None => break,
+        }
+    }
+    label.chars().next()
+}
+
+/// アクセラレータが `ch` に一致する項目を `after` の次から巡回して探す。
+///
+/// 大小の違いは畳む（`to_lowercase`）。同じ文字で複数当たるときは押すたびに次の候補へ回る。
+pub(crate) fn find_by_mnemonic(
     labels: &[String],
     selectable: &[bool],
     ch: char,
@@ -293,13 +314,11 @@ pub(crate) fn find_by_prefix(
         if !selectable.get(i).copied().unwrap_or(false) {
             continue;
         }
-        let head: Vec<char> = labels[i]
-            .chars()
-            .next()
+        let key: Vec<char> = mnemonic(&labels[i])
             .into_iter()
             .flat_map(|c| c.to_lowercase())
             .collect();
-        if head == want {
+        if key == want {
             return Some(i);
         }
     }
@@ -563,32 +582,55 @@ mod tests {
     }
 
     #[test]
-    fn typing_a_letter_cycles_through_the_items_that_start_with_it() {
-        let labels: Vec<String> = ["開く", "コピー", "切り取り", "コピー先"]
+    fn the_mnemonic_is_the_letter_after_the_ampersand() {
+        // 文言は i18n カタログどおり `開く(&O)` の形。ここで `&` を読まずに先頭文字を採ると、
+        // 日本語 UI ではアクセラレータが全部「開」「コ」…になって用を成さない。
+        assert_eq!(mnemonic("開く(&O)"), Some('O'));
+        assert_eq!(mnemonic("&New"), Some('N'));
+        // `&&` は表示上の `&` 1 文字。アクセラレータではないので次の `&` を見る。
+        assert_eq!(mnemonic("A && B (&C)"), Some('C'));
+        // `&` を持たない文言は先頭文字（ユーザー定義コマンド名など素のラベル）。
+        assert_eq!(mnemonic("フルパス"), Some('フ'));
+        assert_eq!(mnemonic(""), None);
+        // 末尾の裸の `&` は指す文字が無いので先頭文字へ落ちる。
+        assert_eq!(mnemonic("末尾&"), Some('末'));
+    }
+
+    #[test]
+    fn typing_a_letter_cycles_through_the_items_with_that_mnemonic() {
+        let labels: Vec<String> = ["開く(&O)", "コピー(&C)", "切り取り(&T)", "コピー先(&C)"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let selectable = [true, true, true, true];
-        assert_eq!(find_by_prefix(&labels, &selectable, 'コ', None), Some(1));
+        assert_eq!(find_by_mnemonic(&labels, &selectable, 'c', None), Some(1));
         // 同じ文字をもう一度押すと次の候補へ。
-        assert_eq!(find_by_prefix(&labels, &selectable, 'コ', Some(1)), Some(3));
+        assert_eq!(
+            find_by_mnemonic(&labels, &selectable, 'c', Some(1)),
+            Some(3)
+        );
         // 末尾まで行ったら先頭へ回る。
-        assert_eq!(find_by_prefix(&labels, &selectable, 'コ', Some(3)), Some(1));
+        assert_eq!(
+            find_by_mnemonic(&labels, &selectable, 'c', Some(3)),
+            Some(1)
+        );
         // 大小は畳む。
-        let ascii: Vec<String> = ["Open", "Copy"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(find_by_prefix(&ascii, &[true, true], 'c', None), Some(1));
+        assert_eq!(find_by_mnemonic(&labels, &selectable, 'C', None), Some(1));
         // 当たらない文字。
-        assert_eq!(find_by_prefix(&labels, &selectable, 'z', None), None);
+        assert_eq!(find_by_mnemonic(&labels, &selectable, 'z', None), None);
     }
 
     #[test]
     fn typing_skips_disabled_items() {
-        let labels: Vec<String> = ["コピー", "コピー先"]
+        let labels: Vec<String> = ["コピー(&C)", "コピー先(&C)"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         // 先頭が無効なら次の候補へ飛ぶ（無効項目へフォーカスを置くと Enter が無反応になる）。
-        assert_eq!(find_by_prefix(&labels, &[false, true], 'コ', None), Some(1));
+        assert_eq!(
+            find_by_mnemonic(&labels, &[false, true], 'c', None),
+            Some(1)
+        );
     }
 
     #[test]

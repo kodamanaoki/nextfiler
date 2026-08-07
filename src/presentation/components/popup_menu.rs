@@ -136,6 +136,19 @@ pub unsafe fn track(
     unsafe { session::run(items, style, owner, anchor) }
 }
 
+/// 項目の文言を測る／描くときの `DT_*` フラグ。
+///
+/// **測定と描画で必ず同じものを使う**（片方だけ `DT_HIDEPREFIX` を落とすと、`&` 1 文字ぶん
+/// 幅がずれて末尾が省略記号で切れる）。
+///
+/// `DT_HIDEPREFIX` は文言の `&`（`開く(&O)` のアクセラレータ表記）を**消して描く**指定。
+/// Windows 11 の標準メニューも既定ではアクセラレータの下線を出さない（Alt を押すと出る）ため、
+/// これが置き換え前と同じ姿になる。`DT_NOPREFIX` にすると `&` がそのまま表示される。
+pub(crate) const LABEL_TEXT_FLAGS: u32 = {
+    use windows::Win32::Graphics::Gdi::{DT_HIDEPREFIX, DT_LEFT, DT_SINGLELINE, DT_VCENTER};
+    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_HIDEPREFIX.0
+};
+
 /// ポップアップの配色。トークンからの導出規則をここ 1 か所に置く。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MenuColors {

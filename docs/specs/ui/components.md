@@ -26,6 +26,7 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | QuickLookWindow（#40） | `components/quick_look_window.rs` | — | 自前 `NextFilerQuickLook`（`WS_POPUP`・トップレベル） | なし |
 | ToastNotification | `components/toast_notification.rs` | [toast_notification.md](toast_notification.md) | 自前 `NextFilerToast`（`WS_POPUP` ×N） | なし |
 | InfoTip（#896） | `components/info_tip.rs` | — | 自前 `NextFilerInfoTip`（`WS_POPUP`） | なし |
+| PopupMenu（#853） | `components/popup_menu.rs`＋`components/menu_builder.rs` | [popup_menu.md](popup_menu.md) | 自前 `NextFilerPopupMenu`（`WS_POPUP` ×N） | なし（`MenuBuilder` が直接開く） |
 | Tooltip | `components/tooltip.rs` | [toolbar.md](toolbar.md) | システム `TOOLTIPS_CLASS` | なし |
 | DateTimeField（#996） | `components/date_time_field.rs` | [dialogs/properties.md](dialogs/properties.md) | 自前 `NextfilerDateTimeField` | `DateTimeFieldOperation` |
 

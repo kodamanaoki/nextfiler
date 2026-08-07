@@ -404,12 +404,13 @@ impl Session<'_> {
         };
         let labels: Vec<String> = items.iter().map(|item| item.label.clone()).collect();
         let flags = self.selectable_flags(level);
-        let Some(index) = layout::find_by_prefix(&labels, &flags, ch, self.selected(level)) else {
+        let Some(index) = layout::find_by_mnemonic(&labels, &flags, ch, self.selected(level))
+        else {
             return;
         };
         // 候補が 1 つだけなら標準メニューと同じくその場で実行する。複数あるときは
         // 選択を送るだけにして、続けて同じ文字を押せば次の候補へ回る。
-        let unique = layout::find_by_prefix(&labels, &flags, ch, Some(index)) == Some(index);
+        let unique = layout::find_by_mnemonic(&labels, &flags, ch, Some(index)) == Some(index);
         if unique {
             unsafe { self.activate(level, index) };
         } else {

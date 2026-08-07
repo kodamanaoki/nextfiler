@@ -142,7 +142,7 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 | `components/toolbar.rs` | `Toolbar` 内で `Option<DriveBar>` として保持し、配置・配色・Mica 可否を伝播 |
 | `gdiplus::AaCanvas` | 島の角丸不透明塗り・枠 |
 | `glass_buffer::{GlassBuffer, TextTheme}` | Mica 面への 32bpp DIB 描画とアルファ付きテキスト |
-| `components/menu_builder.rs` | ドロップダウン（`TrackPopupMenu`） |
+| `components/menu_builder.rs` | ドロップダウン（自前ポップアップ #853。[popup_menu.md](popup_menu.md)） |
 | `components/tooltip.rs` | 島の空き容量ツールチップ（矩形単位・ツール 1 個 #881） |
 | `presentation/utils.rs` | 容量取得 `disk_free_total` と文言整形 `format_disk_free_total`（#881） |
 | `infrastructure/drives_root_filesystem.rs` | 各ワーカースレッドで容量問い合わせを包む `with_fail_critical_errors`（#881） |
