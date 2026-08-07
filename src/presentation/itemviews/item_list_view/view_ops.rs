@@ -307,6 +307,11 @@ impl ItemListView {
             model.set_group_role(role);
             true
         });
+        // 基準が変わればグループの意味そのものが変わる。同じ位置に別のグループが来るので、
+        // 見出しへのキーボードフォーカス（#1292）は範囲検証では守れない——ここで落とす。
+        if let Some(state) = unsafe { state_mut(self.handle) } {
+            let _ = group_focus::clear(state);
+        }
     }
 
     /// 現在のグループ表示の基準（#880）。グループ化していなければ `None`。

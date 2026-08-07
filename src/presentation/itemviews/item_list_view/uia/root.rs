@@ -120,8 +120,10 @@ impl IRawElementProviderFragment_Impl for RootProvider_Impl {
         &self,
         direction: NavigateDirection,
     ) -> windows::core::Result<IRawElementProviderFragment> {
-        let shape = self.with_state(|state| Ok(shape_of(state)))?;
-        let target = model::navigate(shape, Element::Root, direction).ok_or_else(no_value)?;
+        // `Shape` はビューのグループ行構成を借りるので、走査も借用の中で済ませる。
+        let target = self.with_state(|state| {
+            model::navigate(&shape_of(state), Element::Root, direction).ok_or_else(no_value)
+        })?;
         Ok(fragment_for(self.hwnd, target))
     }
 
@@ -191,7 +193,12 @@ impl IRawElementProviderFragmentRoot_Impl for RootProvider_Impl {
                 });
             }
             let Some(row) = state.layouter.hit_test(point.x, point.y) else {
-                return Ok(Element::Root);
+                // 見出し行はアイテムの当たり判定に出てこない（#880）ので、別に問い合わせる。
+                // 見出しは子（セル）を持たないのでここで打ち止め。
+                return Ok(state
+                    .layouter
+                    .hit_test_group_header(point.x, point.y)
+                    .map_or(Element::Root, Element::GroupHeader));
             };
             Ok(match column_at(point.x).filter(|_| shape.has_columns()) {
                 Some(column) => Element::Cell { row, column },
@@ -201,15 +208,21 @@ impl IRawElementProviderFragmentRoot_Impl for RootProvider_Impl {
         Ok(fragment_for(hwnd, element))
     }
 
-    /// キーボードフォーカスのある子孫。ビューにフォーカスが無い、または行が無ければ「該当なし」。
+    /// キーボードフォーカスのある子孫（行またはグループ見出し, #1292）。
+    /// ビューにフォーカスが無い、またはどこにも無ければ「該当なし」。
     fn GetFocus(&self) -> windows::core::Result<IRawElementProviderFragment> {
         if !view_has_focus(self.hwnd) {
             return Err(no_value());
         }
-        let index = self
-            .with_state(|state| Ok(state.selection.current()))?
+        let target = self
+            .with_state(|state| Ok(accessible::focus_target(state)))?
             .ok_or_else(no_value)?;
-        Ok(fragment_for(self.hwnd, Element::Row(index)))
+        let element = match target {
+            accessible::Target::Item(index) => Element::Row(index),
+            accessible::Target::Header(g) => Element::GroupHeader(g),
+            accessible::Target::Container => return Err(no_value()),
+        };
+        Ok(fragment_for(self.hwnd, element))
     }
 }
 

@@ -55,8 +55,8 @@ use windows::Win32::System::Variant::{VARIANT, VT_EMPTY, VT_I4};
 use windows::Win32::UI::Accessibility::{
     IAccessible, IAccessible_Impl, LresultFromObject, NAVDIR_DOWN, NAVDIR_FIRSTCHILD,
     NAVDIR_LASTCHILD, NAVDIR_LEFT, NAVDIR_NEXT, NAVDIR_PREVIOUS, NAVDIR_RIGHT, NAVDIR_UP,
-    NotifyWinEvent, ROLE_SYSTEM_LIST, ROLE_SYSTEM_LISTITEM, ROLE_SYSTEM_OUTLINE,
-    ROLE_SYSTEM_OUTLINEITEM, SELFLAG_ADDSELECTION, SELFLAG_EXTENDSELECTION,
+    NotifyWinEvent, ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_LIST, ROLE_SYSTEM_LISTITEM,
+    ROLE_SYSTEM_OUTLINE, ROLE_SYSTEM_OUTLINEITEM, SELFLAG_ADDSELECTION, SELFLAG_EXTENDSELECTION,
     SELFLAG_REMOVESELECTION, SELFLAG_TAKEFOCUS, SELFLAG_TAKESELECTION,
 };
 // `STATE_SYSTEM_FOCUSABLE` / `_INVISIBLE` / `_OFFSCREEN` だけは windows-rs のメタデータ上
@@ -85,20 +85,45 @@ pub(super) enum Target {
     Container,
     /// 表示順 `index` の行。
     Item(usize),
+    /// グループ見出し（#1292）。値は [`GroupLayout`] のグループ位置。
+    Header(usize),
 }
 
 /// child id を [`Target`] へ写す。負値は不正（`None`）。
-pub(super) fn target_of(child_id: i32) -> Option<Target> {
-    match child_id {
-        0 => Some(Target::Container),
-        n if n > 0 => Some(Target::Item((n - 1) as usize)),
-        _ => None,
+///
+/// `groups` はビューの現在のグループ行構成（グループ化していなければ `None`）。
+pub(super) fn target_of(child_id: i32, groups: Option<&GroupLayout>) -> Option<Target> {
+    let row = match child_id {
+        0 => return Some(Target::Container),
+        n if n > 0 => (n - 1) as usize,
+        _ => return None,
+    };
+    match groups {
+        // グループ化していなければ行番号＝表示順インデックス（#802 以来の対応）。
+        None => Some(Target::Item(row)),
+        Some(groups) => match groups.row_kind(row)? {
+            RowKind::Item(index) => Some(Target::Item(index)),
+            RowKind::Header(g) => Some(Target::Header(g)),
+        },
     }
 }
 
-/// 表示順インデックスを child id へ写す（[`target_of`] の逆）。
-pub(super) fn child_id_of(index: usize) -> i32 {
-    index as i32 + 1
+/// [`Target`] を child id へ写す（[`target_of`] の逆）。グループ化していないビューの見出しは
+/// 存在しないので `None`。
+pub(super) fn child_id_of(target: Target, groups: Option<&GroupLayout>) -> Option<i32> {
+    let row = match (target, groups) {
+        (Target::Container, _) => return Some(CHILDID_SELF as i32),
+        (Target::Item(index), None) => index,
+        (Target::Item(index), Some(groups)) => groups.row_of_index(index),
+        (Target::Header(_), None) => return None,
+        (Target::Header(g), Some(groups)) => groups.header_row(g)?,
+    };
+    Some(row as i32 + 1)
+}
+
+/// 表示順インデックスの child id。[`child_id_of`] の行版で、行は必ず child id を持つ。
+fn item_child_id(index: usize, groups: Option<&GroupLayout>) -> i32 {
+    child_id_of(Target::Item(index), groups).unwrap_or_else(|| index as i32 + 1)
 }
 
 /// コンテナ自身のロール。ツリーは outline、一覧（List / Grid）は list。
@@ -115,6 +140,15 @@ pub(super) fn item_role(mode: ViewMode) -> u32 {
         ViewMode::Tree => ROLE_SYSTEM_OUTLINEITEM,
         ViewMode::List | ViewMode::Grid => ROLE_SYSTEM_LISTITEM,
     }
+}
+
+/// グループ見出しのロール（#1292）。表示モードには依らない（グループ化は詳細表示だけ）。
+///
+/// MSAA の単純要素（child id で表す子）は**自分の子を持てない**ため、見出しは配下の行を含む
+/// コンテナにはできず、行と並ぶ兄弟として出す。`ROLE_SYSTEM_GROUPING` は「名前と展開状態を持つ
+/// 区切り」を表すロールで、Explorer のリストビューのグループもこれを名乗る。
+pub(super) fn header_role() -> u32 {
+    ROLE_SYSTEM_GROUPING
 }
 
 /// コンテナ自身の状態ビット。
@@ -186,6 +220,43 @@ pub(super) fn item_state(input: ItemStateInput) -> u32 {
     } else if !input.on_screen {
         // ビューは見えているがスクロールで画面外。`INVISIBLE` とは意味が違い、
         // 「スクロールすれば見える」を表す。
+        state |= STATE_SYSTEM_OFFSCREEN.0;
+    }
+    state
+}
+
+/// グループ見出しの状態ビットを組み立てる材料（#1292）。[`ItemStateInput`] の見出し版。
+#[derive(Copy, Clone, Default, Debug)]
+pub(super) struct HeaderStateInput {
+    /// この見出しがキーボードフォーカスを持っているか（`ViewState::focus_group`）。
+    pub focused: bool,
+    /// ビュー自身がキーボードフォーカスを持っているか。
+    pub view_focused: bool,
+    /// 折りたたみ中か。
+    pub collapsed: bool,
+    /// 現在のスクロール位置で画面に出ているか。
+    pub on_screen: bool,
+    /// ビュー自身が可視か。
+    pub view_visible: bool,
+}
+
+/// グループ見出しの状態ビット。
+///
+/// **`SELECTABLE` は立てない。** 見出しは選択集合に入らない（`accSelection` にも現れない）ので、
+/// 立てると支援技術が「選べる」と誤解する。`FOCUSABLE` は立てる——← で実際に到達できる。
+pub(super) fn header_state(input: HeaderStateInput) -> u32 {
+    let mut state = STATE_SYSTEM_FOCUSABLE.0;
+    if input.focused && input.view_focused {
+        state |= STATE_SYSTEM_FOCUSED;
+    }
+    state |= if input.collapsed {
+        STATE_SYSTEM_COLLAPSED
+    } else {
+        STATE_SYSTEM_EXPANDED
+    };
+    if !input.view_visible {
+        state |= STATE_SYSTEM_INVISIBLE.0;
+    } else if !input.on_screen {
         state |= STATE_SYSTEM_OFFSCREEN.0;
     }
     state
@@ -267,8 +338,8 @@ pub(super) fn resolve_select(flags: u32) -> Option<SelectRequest> {
 /// これ自体は「何を変化とみなすか」の定義であり、比較は [`Snapshot::events_since`] が担う。
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub(super) struct Snapshot {
-    /// フォーカス行（表示順）。
-    pub focus: Option<usize>,
+    /// フォーカス位置。行（表示順）またはグループ見出し（#1292）。どちらも無ければ `None`。
+    pub focus: Option<Target>,
     /// 選択集合の版数（`SelectionManager::epoch`）。
     pub selection_epoch: u64,
     /// 並びの版数（`SelectionManager::structure_epoch`）。
@@ -325,8 +396,9 @@ impl Snapshot {
         let selection = self.selection_epoch != prev.selection_epoch;
         let gained_focus = self.view_focused && !prev.view_focused;
         let moved = self.focus != prev.focus;
+        // フォーカス先が無いときはコンテナ自身が持つ（MSAA の規約）。
         let focus = if self.view_focused && (gained_focus || moved) {
-            Some(self.focus.map_or(Target::Container, Target::Item))
+            Some(self.focus.unwrap_or(Target::Container))
         } else {
             None
         };
@@ -343,6 +415,17 @@ impl Snapshot {
 // ViewState からの読み出し（HWND 依存）
 // ============================================================
 
+/// ビューの矩形を `RECT` へ。存在しない要素は `E_INVALIDARG`。
+fn rect_of(rect: Option<Rect>) -> windows::core::Result<RECT> {
+    let r = rect.ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+    Ok(RECT {
+        left: r.x,
+        top: r.y,
+        right: r.x + r.width,
+        bottom: r.y + r.height,
+    })
+}
+
 /// 行の矩形（クライアント座標）。List / Tree は行、Grid はセル。
 fn item_rect(state: &ViewState, index: usize) -> Option<Rect> {
     match state.mode {
@@ -354,6 +437,40 @@ fn item_rect(state: &ViewState, index: usize) -> Option<Rect> {
 /// このビューがキーボードフォーカスを持っているか。
 fn view_has_focus(hwnd: HWND) -> bool {
     unsafe { GetFocus() == hwnd }
+}
+
+/// 現在のフォーカス位置を [`Target`] で表す（#1292）。見出しが優先。
+pub(super) fn focus_target(state: &ViewState) -> Option<Target> {
+    match group_focus::spot(state) {
+        group_focus::FocusSpot::Header(g) => Some(Target::Header(g)),
+        group_focus::FocusSpot::Item(index) => Some(Target::Item(index)),
+        group_focus::FocusSpot::Nowhere => None,
+    }
+}
+
+/// グループ `g` の定義。範囲外・グループ化していないときは `E_INVALIDARG`。
+fn span_at(
+    state: &ViewState,
+    g: usize,
+) -> windows::core::Result<&crate::application::item_model::GroupSpan> {
+    state
+        .model
+        .as_deref()
+        .and_then(|m| m.group_spans().get(g))
+        .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))
+}
+
+/// グループ `g` の見出しの状態ビットを現在の `ViewState` から組み立てる。
+fn header_state_of(hwnd: HWND, state: &ViewState, g: usize) -> windows::core::Result<u32> {
+    let collapsed = span_at(state, g)?.collapsed;
+    let (first, last) = state.layouter.visible_group_range();
+    Ok(header_state(HeaderStateInput {
+        focused: group_focus::focused(state) == Some(g),
+        view_focused: view_has_focus(hwnd),
+        collapsed,
+        on_screen: g >= first && g < last,
+        view_visible: unsafe { IsWindowVisible(hwnd).as_bool() },
+    }))
 }
 
 /// 行の状態ビットを現在の `ViewState` から組み立てる。
@@ -407,10 +524,10 @@ fn child_id_from(variant: &VARIANT) -> Option<i32> {
     }
 }
 
-/// `varChild` を [`Target`] へ解決する。不正な型・負値は `E_INVALIDARG`。
-fn target_from(variant: &VARIANT) -> windows::core::Result<Target> {
+/// `varChild` を [`Target`] へ解決する。不正な型・負値・存在しない行は `E_INVALIDARG`。
+fn target_from(variant: &VARIANT, state: &ViewState) -> windows::core::Result<Target> {
     child_id_from(variant)
-        .and_then(target_of)
+        .and_then(|id| target_of(id, state.layouter.group_layout()))
         .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))
 }
 
@@ -446,6 +563,49 @@ impl ItemListAccessible {
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
     ) -> windows::core::Result<R> {
         f(unsafe { live_state(self.hwnd) }?)
+    }
+
+    /// `varChild` を現在のグループ行構成で [`Target`] へ解決する（#1292）。
+    ///
+    /// child id は**行番号 + 1** で、行番号がアイテムを指すか見出しを指すかはビューの状態次第。
+    /// 解決に `ViewState` が要るので、`target_from` を直接呼ぶ代わりにここを通す。
+    fn target(&self, variant: &VARIANT) -> windows::core::Result<Target> {
+        self.with_state(|state| target_from(variant, state))
+    }
+
+    /// 支援技術からグループ見出しへキーボードフォーカスを移す（#1292）。
+    ///
+    /// 見出しは選択集合に入らないので、`SELFLAG_TAKEFOCUS` 以外のフラグを伴う要求は断る。
+    fn take_header_focus(&self, g: usize, flags: u32) -> windows::core::Result<()> {
+        let invalid = || windows::core::Error::from(E_INVALIDARG);
+        let request = resolve_select(flags).ok_or_else(invalid)?;
+        if !request.take_focus || request.change.is_some() {
+            return Err(invalid());
+        }
+        let hwnd = self.hwnd;
+        self.with_state_mut(|state| {
+            span_at(state, g)?;
+            group_focus::set(state, g);
+            Ok(())
+        })?;
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+        Ok(())
+    }
+
+    /// グループ `g` の折りたたみを反転する（見出しの既定アクション, #1292）。
+    ///
+    /// 折りたたみ方は利用者操作（マウス・キーボード）と同じ [`view_ops::reorder_with_selection`]
+    /// を通す。畳んだグループの項目を選択から落とす作法をここへ書き写すと、片方だけ直る。
+    fn toggle_header(&self, g: usize) -> windows::core::Result<()> {
+        let hwnd = self.hwnd;
+        // 範囲外の見出しを黙って no-op にしない（クライアントは実行されたと解釈する）。
+        self.with_state(|state| span_at(state, g).map(|_| ()))?;
+        view_ops::reorder_with_selection(hwnd, |model| model.toggle_group_collapsed(g));
+        notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
+        Ok(())
     }
 }
 
@@ -540,8 +700,10 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         }
     }
 
+    /// 子の数は**行数**（#1292）。グループ見出しも 1 行を占めるので子として数える。
+    /// グループ化していなければ行数＝アイテム件数で、#802 以来の値と変わらない。
     fn accChildCount(&self) -> windows::core::Result<i32> {
-        self.with_state(|state| Ok(state.model.as_deref().map_or(0, |m| m.count()) as i32))
+        self.with_state(|state| Ok(state.layouter.total_rows() as i32))
     }
 
     /// 行はすべて「単純要素」（自前の `IDispatch` を持たない child id）なので、規約どおり
@@ -550,14 +712,18 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         Err(windows::core::Error::from(S_FALSE))
     }
 
-    /// コンテナはウィンドウテキスト（i18n のアクセシブル名）、行はファイル名。
+    /// コンテナはウィンドウテキスト（i18n のアクセシブル名）、行はファイル名、
+    /// グループ見出しは画面に描いているのと同じ「ラベル (件数)」（#1292）。
     fn get_accName(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
-        match target_from(varchild)? {
+        match self.target(varchild)? {
             Target::Container => Ok(BSTR::from(
                 crate::presentation::accessibility::accessible_name(self.hwnd),
             )),
             Target::Item(index) => {
                 self.with_state(|state| Ok(BSTR::from(roles_at(state, index)?.name)))
+            }
+            Target::Header(g) => {
+                self.with_state(|state| Ok(BSTR::from(group_header_text(span_at(state, g)?))))
             }
         }
     }
@@ -569,7 +735,7 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
 
     /// 行の補足情報（種類・サイズ・更新日時）。名前の後に読み上げられる。
     fn get_accDescription(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
-        let Target::Item(index) = target_from(varchild)? else {
+        let Target::Item(index) = self.target(varchild)? else {
             return Err(windows::core::Error::from(S_FALSE));
         };
         self.with_state(|state| {
@@ -588,19 +754,21 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
     }
 
     fn get_accRole(&self, varchild: &VARIANT) -> windows::core::Result<VARIANT> {
-        let target = target_from(varchild)?;
+        let target = self.target(varchild)?;
         self.with_state(|state| {
             Ok(variant_i4(match target {
                 Target::Container => container_role(state.mode) as i32,
                 Target::Item(_) => item_role(state.mode) as i32,
+                Target::Header(_) => header_role() as i32,
             }))
         })
     }
 
     fn get_accState(&self, varchild: &VARIANT) -> windows::core::Result<VARIANT> {
-        let target = target_from(varchild)?;
+        let target = self.target(varchild)?;
         let hwnd = self.hwnd;
         self.with_state(|state| match target {
+            Target::Header(g) => header_state_of(hwnd, state, g).map(|s| variant_i4(s as i32)),
             Target::Container => {
                 // 一覧そのものはテキスト入力の対象ではないので READONLY を立てる（Explorer の
                 // リストビューと同じ表明）。行の選択・実行はできるが、それは READONLY と両立する。
@@ -634,26 +802,28 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         Err(windows::core::Error::from(S_FALSE))
     }
 
-    /// キーボードフォーカスのある行。ビュー自身にフォーカスが無ければ「該当なし」。
+    /// キーボードフォーカスのある行、またはグループ見出し（#1292）。
+    /// ビュー自身にフォーカスが無ければ「該当なし」。
     fn accFocus(&self) -> windows::core::Result<VARIANT> {
         if !view_has_focus(self.hwnd) {
             return Ok(variant_empty());
         }
         self.with_state(|state| {
-            Ok(state
-                .selection
-                .current()
-                .map_or_else(variant_empty, |i| variant_i4(child_id_of(i))))
+            let groups = state.layouter.group_layout();
+            Ok(focus_target(state)
+                .and_then(|target| child_id_of(target, groups))
+                .map_or_else(variant_empty, variant_i4))
         })
     }
 
     /// 選択集合。0 件は `VT_EMPTY`、1 件は `VT_I4`、複数件は `IEnumVARIANT`（MSAA の規約）。
     fn accSelection(&self) -> windows::core::Result<VARIANT> {
         let selected: Vec<i32> = self.with_state(|state| {
+            let groups = state.layouter.group_layout();
             Ok(state
                 .selection
                 .selected_iter()
-                .map(child_id_of)
+                .map(|index| item_child_id(index, groups))
                 .collect::<Vec<_>>())
         })?;
         match selected.len() {
@@ -673,16 +843,32 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
     }
 
     /// 行の既定アクションは「開く」（フォルダーなら進入、ファイルなら実行）。
+    /// グループ見出しは折りたたみ/展開なので、今の状態に応じて名前を変える（#1292）。
     fn get_accDefaultAction(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
-        match target_from(varchild)? {
+        match self.target(varchild)? {
             Target::Container => Err(windows::core::Error::from(S_FALSE)),
             Target::Item(_) => Ok(BSTR::from(crate::fl!("acc-action-open"))),
+            Target::Header(g) => self.with_state(|state| {
+                Ok(BSTR::from(if span_at(state, g)?.collapsed {
+                    crate::fl!("acc-action-expand")
+                } else {
+                    crate::fl!("acc-action-collapse")
+                }))
+            }),
         }
     }
 
     /// 支援技術からの選択操作。`SelectionManager` の語彙へ写す。
+    ///
+    /// グループ見出し（#1292）は選択集合に入らないので、受け付けるのは `SELFLAG_TAKEFOCUS`
+    /// だけ。選択フラグ付きの要求は `E_INVALIDARG` にする（黙って無視すると、クライアントは
+    /// 「見出しを選択した」と信じたまま進む）。
     fn accSelect(&self, flagsselect: i32, varchild: &VARIANT) -> windows::core::Result<()> {
-        let Target::Item(index) = target_from(varchild)? else {
+        let target = self.target(varchild)?;
+        if let Target::Header(g) = target {
+            return self.take_header_focus(g, flagsselect as u32);
+        }
+        let Target::Item(index) = target else {
             return Err(windows::core::Error::from(E_INVALIDARG));
         };
         let request = resolve_select(flagsselect as u32)
@@ -714,6 +900,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             // 順序を逆にすると「外してフォーカスも当てる」要求で当たらなくなる。
             if request.take_focus {
                 state.selection.set_focus(index);
+                // 行がフォーカスを取るなら、見出しは手放す（#1292）。
+                let _ = group_focus::clear(state);
             }
             Ok(())
         })?;
@@ -728,7 +916,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         Ok(())
     }
 
-    /// スクリーン座標での位置。コンテナはクライアント矩形、行は行（Grid はセル）の矩形。
+    /// スクリーン座標での位置。コンテナはクライアント矩形、行は行（Grid はセル）の矩形、
+    /// グループ見出しは見出し行の矩形（#1292）。
     fn accLocation(
         &self,
         pxleft: *mut i32,
@@ -737,7 +926,7 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         pcyheight: *mut i32,
         varchild: &VARIANT,
     ) -> windows::core::Result<()> {
-        let target = target_from(varchild)?;
+        let target = self.target(varchild)?;
         let hwnd = self.hwnd;
         let rect = match target {
             Target::Container => {
@@ -745,16 +934,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
                 unsafe { GetClientRect(hwnd, &mut rc)? };
                 rc
             }
-            Target::Item(index) => self.with_state(|state| {
-                let r = item_rect(state, index)
-                    .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
-                Ok(RECT {
-                    left: r.x,
-                    top: r.y,
-                    right: r.x + r.width,
-                    bottom: r.y + r.height,
-                })
-            })?,
+            Target::Item(index) => self.with_state(|state| rect_of(item_rect(state, index)))?,
+            Target::Header(g) => self.with_state(|state| rect_of(state.layouter.header_rect(g)))?,
         };
         let mut top_left = POINT {
             x: rect.left,
@@ -770,25 +951,37 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         Ok(())
     }
 
-    /// 空間・論理ナビゲーション。行は 1 次元の並びとして扱う（Grid も表示順で辿る）。
+    /// 空間・論理ナビゲーション。
+    ///
+    /// **行番号（見出し込み）の 1 次元の並び**として辿る（#1292）。child id がそのまま
+    /// `行番号 + 1` なので、走査はグループ行構成を読み解かずに child id の加減算で済む
+    /// （Grid も表示順で辿る点は従来どおり）。
     fn accNavigate(&self, navdir: i32, varstart: &VARIANT) -> windows::core::Result<VARIANT> {
-        let start = target_from(varstart)?;
-        let count = self.with_state(|state| Ok(state.model.as_deref().map_or(0, |m| m.count())))?;
+        let (start, rows) = self
+            .with_state(|state| Ok((target_from(varstart, state)?, state.layouter.total_rows())))?;
+        // 走査は child id 空間（1 始まり）で行う。`Container` は 0 で、子ではない。
+        let row = match start {
+            Target::Container => None,
+            Target::Item(_) | Target::Header(_) => self.with_state(|state| {
+                Ok(child_id_of(start, state.layouter.group_layout()).map(|id| id - 1))
+            })?,
+        };
         let dir = navdir as u32;
-        let next = match (start, dir) {
-            (Target::Container, NAVDIR_FIRSTCHILD) if count > 0 => Some(0),
-            (Target::Container, NAVDIR_LASTCHILD) if count > 0 => Some(count - 1),
-            (Target::Item(i), NAVDIR_NEXT | NAVDIR_DOWN | NAVDIR_RIGHT) if i + 1 < count => {
-                Some(i + 1)
+        let next = match (row, dir) {
+            (None, NAVDIR_FIRSTCHILD) if rows > 0 => Some(0),
+            (None, NAVDIR_LASTCHILD) if rows > 0 => Some(rows as i32 - 1),
+            (Some(r), NAVDIR_NEXT | NAVDIR_DOWN | NAVDIR_RIGHT) if (r + 1) < rows as i32 => {
+                Some(r + 1)
             }
-            (Target::Item(i), NAVDIR_PREVIOUS | NAVDIR_UP | NAVDIR_LEFT) if i > 0 => Some(i - 1),
+            (Some(r), NAVDIR_PREVIOUS | NAVDIR_UP | NAVDIR_LEFT) if r > 0 => Some(r - 1),
             _ => None,
         };
         // 行き先が無いときは `VT_EMPTY` を S_OK で返す（クライアントは「これ以上無い」と読む）。
-        Ok(next.map_or_else(variant_empty, |i| variant_i4(child_id_of(i))))
+        Ok(next.map_or_else(variant_empty, |row| variant_i4(row + 1)))
     }
 
-    /// スクリーン座標のヒットテスト。行の上なら child id、ビュー内の余白なら自身、外なら該当なし。
+    /// スクリーン座標のヒットテスト。行・グループ見出しの上なら child id、ビュー内の余白なら
+    /// 自身、外なら該当なし。
     fn accHitTest(&self, xleft: i32, ytop: i32) -> windows::core::Result<VARIANT> {
         let hwnd = self.hwnd;
         let mut point = POINT { x: xleft, y: ytop };
@@ -802,16 +995,30 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             }
         }
         self.with_state(|state| {
-            Ok(state.layouter.hit_test(point.x, point.y).map_or_else(
-                || variant_i4(CHILDID_SELF as i32),
-                |i| variant_i4(child_id_of(i)),
-            ))
+            let groups = state.layouter.group_layout();
+            // 見出し行はアイテムの当たり判定に出てこない（#880）ので、別に問い合わせる。
+            let target = match state.layouter.hit_test(point.x, point.y) {
+                Some(index) => Some(Target::Item(index)),
+                None => state
+                    .layouter
+                    .hit_test_group_header(point.x, point.y)
+                    .map(Target::Header),
+            };
+            let child = target
+                .and_then(|target| child_id_of(target, groups))
+                .unwrap_or(CHILDID_SELF as i32);
+            Ok(variant_i4(child))
         })
     }
 
-    /// 既定アクション（開く）の実行。フォーカスを移してから、Enter と同じ活性化通知を親へ送る。
+    /// 既定アクションの実行。行は「開く」（フォーカスを移してから Enter と同じ活性化通知）、
+    /// グループ見出しは折りたたみ/展開の反転（#1292）。
     fn accDoDefaultAction(&self, varchild: &VARIANT) -> windows::core::Result<()> {
-        let Target::Item(index) = target_from(varchild)? else {
+        let target = self.target(varchild)?;
+        if let Target::Header(g) = target {
+            return self.toggle_header(g);
+        }
+        let Target::Item(index) = target else {
             return Err(windows::core::Error::from(S_FALSE));
         };
         let hwnd = self.hwnd;
@@ -928,7 +1135,7 @@ pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
         return PendingEvents::default();
     };
     let current = Snapshot {
-        focus: state.selection.current(),
+        focus: focus_target(state),
         selection_epoch: state.selection.epoch(),
         structure_epoch: state.selection.structure_epoch(),
         column_signature: column_signature(state),
@@ -945,6 +1152,12 @@ pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
 /// クライアントがこのビューを読み返しても `ViewState` を二重借用しないようにする。
 pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
     let client = OBJID_CLIENT.0;
+    // child id は行番号ベース（#1292）なので、フォーカス先の解決に現在のグループ行構成が要る。
+    // 借用はこの式の中で閉じ、`NotifyWinEvent` の同期フックへは持ち込まない。
+    let focus_child = events.focus.and_then(|target| {
+        let state = unsafe { state_mut(hwnd) }?;
+        child_id_of(target, state.layouter.group_layout())
+    });
     unsafe {
         if events.reorder {
             NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd, client, CHILDID_SELF as i32);
@@ -957,15 +1170,12 @@ pub(super) fn notify_changes(hwnd: HWND, events: PendingEvents) {
                 CHILDID_SELF as i32,
             );
         }
-        if let Some(target) = events.focus {
-            let child = match target {
-                Target::Container => CHILDID_SELF as i32,
-                Target::Item(index) => child_id_of(index),
-            };
+        if let Some(child) = focus_child {
             NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, client, child);
             // フォーカス行は Explorer と同じく選択の起点でもある。フォーカスだけが動いた
             // ケースでも「今どれが対象か」を支援技術が追えるよう選択イベントも添える。
-            if child != CHILDID_SELF as i32 {
+            // 見出しは選択集合に入らないので添えない（#1292）。
+            if matches!(events.focus, Some(Target::Item(_))) {
                 NotifyWinEvent(EVENT_OBJECT_SELECTION, hwnd, client, child);
             }
         }
@@ -989,19 +1199,153 @@ pub(super) fn apply_accessible_name(hwnd: HWND, mode: ViewMode) {
 mod tests {
     use super::*;
 
+    /// グループ表示（#1292）の行構成。`..` が 1 行、3 グループ（2 件 / 折りたたみ / 1 件）。
+    ///
+    /// 行の並び: `0=..` `1=見出し0` `2,3=アイテム` `4=見出し1（畳）` `5=見出し2` `6=アイテム`。
+    fn grouped() -> GroupLayout {
+        GroupLayout::new(1, vec![2, 0, 1])
+    }
+
+    /// [`grouped`] の全行と child id の対応。**この 1 つの表から両方向を突き合わせる**
+    /// （片方だけ直す事故を防ぐ）。
+    const GROUPED_ROWS: &[(i32, Target)] = &[
+        (1, Target::Item(0)),   // `..`
+        (2, Target::Header(0)), // 見出し（2 件）
+        (3, Target::Item(1)),
+        (4, Target::Item(2)),
+        (5, Target::Header(1)), // 折りたたみ中＝配下のアイテム行は無い
+        (6, Target::Header(2)), // 折りたたみの直後にもう次の見出しが来る
+        (7, Target::Item(3)),
+    ];
+
     #[test]
-    fn child_id_and_target_round_trip() {
+    fn child_id_and_target_round_trip_without_groups() {
         for index in [0usize, 1, 41, 99_999] {
-            let id = child_id_of(index);
-            assert_eq!(target_of(id), Some(Target::Item(index)), "child id {id}");
+            let id = child_id_of(Target::Item(index), None).expect("行は child id を持つ");
+            // グループ化していなければ #802 以来の「表示順 index + 1」のまま。
+            assert_eq!(id, index as i32 + 1);
+            assert_eq!(
+                target_of(id, None),
+                Some(Target::Item(index)),
+                "child id {id}"
+            );
         }
+        // 見出しはグループ化していないビューには存在しない。
+        assert_eq!(child_id_of(Target::Header(0), None), None);
+    }
+
+    #[test]
+    fn child_id_and_target_round_trip_across_group_headers() {
+        let groups = grouped();
+        for (id, target) in GROUPED_ROWS {
+            assert_eq!(
+                target_of(*id, Some(&groups)),
+                Some(*target),
+                "child id {id} の解決"
+            );
+            assert_eq!(
+                child_id_of(*target, Some(&groups)),
+                Some(*id),
+                "{target:?} の child id"
+            );
+        }
+        // 表が行を取りこぼしていないこと（行数と表の長さが一致する）。
+        assert_eq!(groups.total_rows(), GROUPED_ROWS.len());
+        // 末尾より先の child id は解決できない。
+        assert_eq!(
+            target_of(GROUPED_ROWS.len() as i32 + 1, Some(&groups)),
+            None
+        );
     }
 
     #[test]
     fn child_id_zero_is_the_container_and_negatives_are_rejected() {
-        assert_eq!(target_of(0), Some(Target::Container));
-        assert_eq!(target_of(-1), None);
-        assert_eq!(target_of(i32::MIN), None);
+        let groups = grouped();
+        for g in [None, Some(&groups)] {
+            assert_eq!(target_of(0, g), Some(Target::Container));
+            assert_eq!(target_of(-1, g), None);
+            assert_eq!(target_of(i32::MIN, g), None);
+            assert_eq!(child_id_of(Target::Container, g), Some(CHILDID_SELF as i32));
+        }
+    }
+
+    /// 見出しは選択できないが、← で到達できるのでフォーカスは受け取れる。
+    #[test]
+    fn group_headers_are_focusable_but_not_selectable() {
+        let state = header_state(HeaderStateInput {
+            collapsed: false,
+            on_screen: true,
+            view_visible: true,
+            ..Default::default()
+        });
+        assert_ne!(state & STATE_SYSTEM_FOCUSABLE.0, 0);
+        assert_eq!(state & STATE_SYSTEM_SELECTABLE, 0);
+        assert_eq!(state & STATE_SYSTEM_SELECTED, 0);
+    }
+
+    /// 折りたたみ状態がそのまま `EXPANDED` / `COLLAPSED` に出る。どちらか一方だけが立つ。
+    #[test]
+    fn group_headers_report_exactly_one_of_expanded_and_collapsed() {
+        let base = HeaderStateInput {
+            on_screen: true,
+            view_visible: true,
+            ..Default::default()
+        };
+        let expanded = header_state(HeaderStateInput {
+            collapsed: false,
+            ..base
+        });
+        assert_ne!(expanded & STATE_SYSTEM_EXPANDED, 0);
+        assert_eq!(expanded & STATE_SYSTEM_COLLAPSED, 0);
+        let collapsed = header_state(HeaderStateInput {
+            collapsed: true,
+            ..base
+        });
+        assert_ne!(collapsed & STATE_SYSTEM_COLLAPSED, 0);
+        assert_eq!(collapsed & STATE_SYSTEM_EXPANDED, 0);
+    }
+
+    /// 行と同じく、ビューが非アクティブなら見出しも `FOCUSED` を主張しない。
+    #[test]
+    fn group_headers_only_claim_focus_while_the_view_has_it() {
+        let base = HeaderStateInput {
+            focused: true,
+            on_screen: true,
+            view_visible: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            header_state(HeaderStateInput {
+                view_focused: true,
+                ..base
+            }) & STATE_SYSTEM_FOCUSED,
+            0
+        );
+        assert_eq!(
+            header_state(HeaderStateInput {
+                view_focused: false,
+                ..base
+            }) & STATE_SYSTEM_FOCUSED,
+            0
+        );
+    }
+
+    /// 画面外（スクロール）とビューごと不可視は別物。行の状態ビットと同じ区別をする。
+    #[test]
+    fn group_headers_distinguish_offscreen_from_invisible() {
+        let offscreen = header_state(HeaderStateInput {
+            on_screen: false,
+            view_visible: true,
+            ..Default::default()
+        });
+        assert_ne!(offscreen & STATE_SYSTEM_OFFSCREEN.0, 0);
+        assert_eq!(offscreen & STATE_SYSTEM_INVISIBLE.0, 0);
+        let hidden = header_state(HeaderStateInput {
+            on_screen: true,
+            view_visible: false,
+            ..Default::default()
+        });
+        assert_ne!(hidden & STATE_SYSTEM_INVISIBLE.0, 0);
     }
 
     #[test]
@@ -1212,7 +1556,7 @@ mod tests {
 
     /// テスト用のスナップショット。第 3 引数は並びの版数、第 4 引数は列構成の版数。
     fn snap(
-        focus: Option<usize>,
+        focus: Option<Target>,
         epoch: u64,
         structure: u64,
         columns: u64,
@@ -1229,14 +1573,14 @@ mod tests {
 
     #[test]
     fn no_change_emits_nothing() {
-        let s = snap(Some(3), 7, 100, 0, true);
+        let s = snap(Some(Target::Item(3)), 7, 100, 0, true);
         assert_eq!(s.events_since(&s), PendingEvents::default());
     }
 
     #[test]
     fn moving_the_focus_row_emits_focus_for_that_row() {
-        let prev = snap(Some(3), 7, 100, 0, true);
-        let next = snap(Some(4), 7, 100, 0, true);
+        let prev = snap(Some(Target::Item(3)), 7, 100, 0, true);
+        let next = snap(Some(Target::Item(4)), 7, 100, 0, true);
         let events = next.events_since(&prev);
         assert_eq!(events.focus, Some(Target::Item(4)));
         assert!(!events.reorder && !events.selection);
@@ -1245,29 +1589,29 @@ mod tests {
     #[test]
     fn gaining_focus_emits_even_when_the_row_did_not_move() {
         // ペイン切替は行が同じままフォーカスだけ移る。行の差分だけを見ていると無音になる。
-        let prev = snap(Some(3), 7, 100, 0, false);
-        let next = snap(Some(3), 7, 100, 0, true);
+        let prev = snap(Some(Target::Item(3)), 7, 100, 0, false);
+        let next = snap(Some(Target::Item(3)), 7, 100, 0, true);
         assert_eq!(next.events_since(&prev).focus, Some(Target::Item(3)));
     }
 
     #[test]
     fn losing_focus_emits_nothing() {
         // フォーカス先のコントロールが自分で送るため、失った側は黙る。
-        let prev = snap(Some(3), 7, 100, 0, true);
-        let next = snap(Some(3), 7, 100, 0, false);
+        let prev = snap(Some(Target::Item(3)), 7, 100, 0, true);
+        let next = snap(Some(Target::Item(3)), 7, 100, 0, false);
         assert_eq!(next.events_since(&prev).focus, None);
     }
 
     #[test]
     fn selection_and_structure_map_to_their_own_events() {
-        let prev = snap(Some(0), 7, 100, 0, true);
-        let selection_changed = snap(Some(0), 8, 100, 0, true);
+        let prev = snap(Some(Target::Item(0)), 7, 100, 0, true);
+        let selection_changed = snap(Some(Target::Item(0)), 8, 100, 0, true);
         let events = selection_changed.events_since(&prev);
         assert!(events.selection && !events.reorder);
 
         // 並びの版数だけが進む＝件数も選択も同じまま順序が変わった（並べ替え・同件数の移動）。
         // 件数を見ていた頃はこれを取りこぼしていた。
-        let reordered = snap(Some(0), 7, 101, 0, true);
+        let reordered = snap(Some(Target::Item(0)), 7, 101, 0, true);
         let events = reordered.events_since(&prev);
         assert!(events.reorder && !events.selection);
     }
@@ -1276,8 +1620,8 @@ mod tests {
     fn a_column_change_is_its_own_event() {
         // 可視カラムの切替（#836）や「場所」列（#653）の増減は行の並びを変えない。並びの版数だけを
         // 見ていると、列番号と実際の列の対応が変わったことを支援技術へ伝えられない。
-        let prev = snap(Some(0), 7, 100, 0x12, true);
-        let columns_changed = snap(Some(0), 7, 100, 0x13, true);
+        let prev = snap(Some(Target::Item(0)), 7, 100, 0x12, true);
+        let columns_changed = snap(Some(Target::Item(0)), 7, 100, 0x13, true);
         let events = columns_changed.events_since(&prev);
         assert!(events.columns);
         assert!(!events.reorder && !events.selection);
@@ -1286,7 +1630,7 @@ mod tests {
 
     #[test]
     fn focus_falls_back_to_the_container_when_no_row_is_current() {
-        let prev = snap(Some(3), 7, 100, 0, false);
+        let prev = snap(Some(Target::Item(3)), 7, 100, 0, false);
         let next = snap(None, 7, 100, 0, true);
         assert_eq!(next.events_since(&prev).focus, Some(Target::Container));
     }
