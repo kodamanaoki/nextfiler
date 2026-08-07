@@ -63,14 +63,14 @@ impl GroupProvider_Impl {
     /// `UIA_E_ELEMENTNOTAVAILABLE`。
     ///
     /// 世代（[`Element::depends_on`](super::model::Element::depends_on)）だけでは足りない。
-    /// **表示モードの切替（List → Grid）は `structure_epoch` を進めず**、見出しは列構成にも
-    /// 依存しないので、切替前に作られたプロバイダがそのまま通ってしまう。モデルの `group_spans`
-    /// はグリッドでも残るため、素通しすると「木に出ていない見出し」の名前が読め、
-    /// ExpandCollapse / Invoke / SetFocus まで成功する——グリッド表示中にグループを畳んだり、
-    /// どこにも見えない要素へフォーカスを置けたりする。
+    /// **グループ基準の解除は `structure_epoch` を進める経路を必ずしも通らず**、見出しは列構成にも
+    /// 依存しないので、解除前に作られたプロバイダがそのまま通ってしまう。モデルの `group_spans`
+    /// はビューの幾何と別に更新されるため、素通しすると「木に出ていない見出し」の名前が読め、
+    /// ExpandCollapse / Invoke / SetFocus まで成功する——どこにも見えない要素を畳んだり、
+    /// そこへフォーカスを置けたりする。
     ///
-    /// そこで**幾何が見出しを持つこと**（`Layouter::group_layout`。グループ解除・グリッドでは
-    /// `None`）と**グループが実在すること**を毎回ここで確かめる。
+    /// そこで**幾何が見出しを持つこと**（`Layouter::group_layout`。グループ解除では `None`。
+    /// 表示モードは詳細・グリッドとも持つ。#1291）と**グループが実在すること**を毎回ここで確かめる。
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,

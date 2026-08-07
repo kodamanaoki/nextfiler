@@ -202,9 +202,8 @@ impl ViewSettingsController {
     ///
     /// ビューへ即適用し、同じ値をこのフォルダーの `ViewProperties.group_role`（#478 経路）へ
     /// 保存する。再列挙は不要（グループ化は列挙結果の並べ替えであって、項目集合は変わらない）。
-    /// 詳細（List）表示でのみ意味を持つ幾何なので、Grid では基準を記憶するだけで見た目は変わらない
-    /// （グリッドのグループ化は別 Issue）。検索結果（`search://`）は `persist_*` が保存しないため
-    /// 一時的な切替に留まる。
+    /// 詳細（List）表示・グリッド表示（#1291）のどちらでも見出しが出る。検索結果（`search://`）は
+    /// `persist_*` が保存しないため一時的な切替に留まる。
     pub fn set_group_role(state: &mut WindowState, role: Option<SortRole>) {
         let pane_index = state.ui.pane_manager.active_pane_index;
         {

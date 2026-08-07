@@ -190,6 +190,12 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
             None => return,
         }
     } else if let Some(nav) = nav_from_vk(vk, state.mode == ViewMode::Grid) {
+        // グリッドでグループ表示中（#1291）は幾何から行き先を引き直す。末尾のセル行が列数に
+        // 満たないため、`±列数` の算術ではグループ境界を跨いだ瞬間に別グループの途中へ飛ぶ。
+        if state.mode == ViewMode::Grid && state.layouter.group_layout().is_some() {
+            grid_group_nav(hwnd, state, nav, shift, page);
+            return;
+        }
         // グリッド（#535）は上下＝列数刻み・左右＝1 刻み。行ベースは列数 1（左右は未マップ）。
         let columns = if state.mode == ViewMode::Grid {
             state.layouter.columns_per_row()
@@ -201,6 +207,77 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
         return;
     };
     apply_outcome(hwnd, state, outcome);
+}
+
+/// グリッドでグループ表示中のフォーカス移動（#1291）。
+///
+/// 上下は [`Layouter::grid_neighbor`](crate::presentation::itemviews::Layouter::grid_neighbor) で
+/// 同じ列を保ったまま 1 セル行動き、ブロックの端では**見出しを停留点として踏む**。見出しはグリッドで
+/// 折りたたみ操作へ入る唯一のキーボード経路（そこから ← / → / Enter / Space が #1292 の
+/// [`group_focus`] へ渡る）。左右・End は可視 index の ±1 / 末尾で、詳細表示と同じ。
+///
+/// **Shift による範囲拡張のときは見出しを踏まない。** 選択できない要素で範囲選択が止まると、
+/// 「Shift+↓ を押し続けても選択が伸びない」になる。
+fn grid_group_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, page: usize) {
+    let count = state.selection.count();
+    if count == 0 {
+        return;
+    }
+    let last = count - 1;
+    // フォーカス未確定（empty クリック後など）は既存の規約どおり先頭/末尾へ向かわせる。
+    let Some(index) = state.selection.current() else {
+        let outcome = ItemListController::on_nav(&mut state.selection, nav, shift, page, 1);
+        apply_outcome(hwnd, state, outcome);
+        return;
+    };
+    let step = |down: bool| {
+        if shift {
+            // Shift 中は見出しを飛ばしてアイテムだけを辿る。
+            state
+                .layouter
+                .grid_neighbor_item(index, down)
+                .map(GridSpot::Item)
+        } else {
+            state.layouter.grid_neighbor(index, down)
+        }
+    };
+    let target = match nav {
+        NavKey::Home => Some(GridSpot::Item(0)),
+        NavKey::End => Some(GridSpot::Item(last)),
+        NavKey::Left => Some(GridSpot::Item(index.saturating_sub(1))),
+        NavKey::Right => Some(GridSpot::Item((index + 1).min(last))),
+        NavKey::Up => step(false),
+        NavKey::Down => step(true),
+        // ページ移動は「1 段ぶんの移動を page 回」。見出しは踏まずに跨ぐ——1 画面ぶん飛ぶ操作の
+        // 途中でグループの切れ目に引っかかると、押した回数と進んだ量が対応しなくなる。
+        NavKey::PageUp | NavKey::PageDown => {
+            let down = nav == NavKey::PageDown;
+            let mut at = index;
+            for _ in 0..page.max(1) {
+                match state.layouter.grid_neighbor_item(at, down) {
+                    Some(next) => at = next,
+                    None => break,
+                }
+            }
+            (at != index).then_some(GridSpot::Item(at))
+        }
+    };
+    match target {
+        Some(GridSpot::Item(target)) => {
+            state.selection.move_to(target, shift);
+            apply_outcome(
+                hwnd,
+                state,
+                InputOutcome {
+                    repaint: true,
+                    ensure_visible: Some(target),
+                },
+            );
+        }
+        Some(GridSpot::Header(g)) => group_focus::move_to_header(hwnd, state, g),
+        // 行き先が無い（先頭ブロックの先頭行から ↑ 等）。選択もスクロールも動かさない。
+        None => {}
+    }
 }
 
 /// ツリーモードのキー操作。←/→で折畳/展開・親子移動、Home/End/矢印/PageUp/Down でフォーカス移動。
