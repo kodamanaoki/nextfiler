@@ -359,9 +359,12 @@ font_size = 14
             check: |config| {
                 let theme = config.theme.as_ref().expect("theme が読めていない");
                 assert_eq!(theme.font_size, Some(14));
-                // mode の既定は空文字。ThemeMode::from が System へ倒すため
-                // [theme] セクションごと無い場合と同じ挙動になる。
-                assert_eq!(theme.mode, "");
+                // mode の既定は空文字だが、大事なのは解決結果が
+                // [theme] セクションごと無い場合と同じ System になること。
+                assert_eq!(
+                    crate::presentation::theme::ThemeMode::from(theme.mode.as_str()),
+                    crate::presentation::theme::ThemeMode::System
+                );
             },
         },
         PartialCase {
