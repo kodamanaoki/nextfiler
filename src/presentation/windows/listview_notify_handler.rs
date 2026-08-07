@@ -19,8 +19,9 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS,
-    ILVN_HEADER_CLICK, ILVN_ICON_SIZE_CHANGED, ILVN_ITEM_ACTIVATED, ILVN_RENAME_COMMIT,
-    ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
+    ILVN_GROUP_CHANGED, ILVN_HEADER_CLICK, ILVN_ICON_SIZE_CHANGED, ILVN_ITEM_ACTIVATED,
+    ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_SPRING_NAVIGATE,
+    ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -71,6 +72,13 @@ pub unsafe fn handle(
         }
         ILVN_VIEWPORT_CHANGED => {
             RolesController::update_roles_viewport_for_active_tab(state, pane_index);
+            Some(LRESULT(0))
+        }
+        ILVN_GROUP_CHANGED => {
+            // グループ見出しの折りたたみ/展開で可視集合と表示順が変わった（#880）。
+            // `update_viewport` だけでは `entry.items` が旧い並びのまま残り、可視 index と
+            // 解決対象がずれるため、可視集合を組み直してから再投入する。
+            RolesController::resync_role_items_for_pane(state, pane_index);
             Some(LRESULT(0))
         }
         ILVN_GOT_FOCUS => {

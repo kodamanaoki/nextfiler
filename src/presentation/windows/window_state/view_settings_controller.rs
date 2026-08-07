@@ -216,6 +216,9 @@ impl ViewSettingsController {
             };
             lv.set_group_role(role);
         }
+        // 表示順が変わったので `roles_updater` の可視集合も追従させる。ここを飛ばすと
+        // `entry.items` が変更前の並びのまま残り、可視 index と解決対象がずれる（#880）。
+        RolesController::resync_role_items_for_pane(state, pane_index);
         DirectoryListingController::persist_group_role_for_pane(state, pane_index, role);
     }
 
@@ -488,6 +491,42 @@ mod tests {
                 .as_deref()
                 .and_then(SortRole::from_config_str),
             Some(SortRole::Type)
+        );
+    }
+
+    /// グループ基準を変えたら `roles_updater` の可視集合も組み直される（#880）。
+    ///
+    /// `entry.items` の位置がそのまま可視 index として解決対象の選択に使われるため、ここを
+    /// 通さないと画面の行と Icon/Thumbnail/SyncStatus の解決対象がずれる。実装（`set_visible_items`）
+    /// と配線（`ViewSettingsController` から呼ぶこと）は別物なので、配線側をここで固定する。
+    ///
+    /// 観測は「窓を遠くへ動かしてから基準を変えると、その窓の行へ投入される」で行う。再同期を
+    /// 落とすと `update_viewport` 自体が走らず、動かした先の行は未投入のままになる。
+    #[test]
+    fn changing_the_group_role_resyncs_the_roles_updater_viewport() {
+        use crate::application::item_model::SortRole;
+        use crate::presentation::windows::window_state::pane_test_support::icon_role_submitted;
+
+        let mut state = create_test_state();
+        let viewport = {
+            let items: Vec<crate::domain::FileItem> =
+                (0..60).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+            crate::presentation::windows::window_state::pane_test_support::seed_list_with_viewport(
+                &mut state, items, 5,
+            )
+        };
+        assert!(
+            !icon_role_submitted(&state, 50),
+            "初期の窓は先頭なので 50 行目へは投入されていない（前提）"
+        );
+
+        // ビューの窓だけを遠くへ動かす（親へは通知しない＝再同期はまだ走っていない状態）。
+        *viewport.lock().unwrap() = Some((50, 55));
+
+        ViewSettingsController::set_group_role(&mut state, Some(SortRole::Type));
+        assert!(
+            icon_role_submitted(&state, 50),
+            "基準変更で可視集合を組み直し、現在の窓へ投入し直すこと"
         );
     }
 

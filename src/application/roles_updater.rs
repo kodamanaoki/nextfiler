@@ -213,6 +213,26 @@ impl ViewportRolesUpdater {
         entry.viewport = ViewportRange::default();
     }
 
+    /// **同じモデル**の可視集合と表示順だけを差し替える（#880 グループ表示）。
+    ///
+    /// [`set_items`](Self::set_items) との違いは `resolved` / `in_flight` を**残す**こと。あちらは
+    /// 新規列挙・フォルダ移動用で、アリーナが作り直されて安定 ID の意味が変わるため全部捨てる。
+    /// こちらはグループ基準の変更・見出しの折りたたみのように「同じアリーナのまま並びと可視集合が
+    /// 変わる」場面で使うので、安定 ID をキーにした解決状態はそのまま通用する。
+    ///
+    /// [`reorder`](Self::reorder) では足りない。あれは ID 集合が不変な純粋な置換で、折りたたみで
+    /// 可視集合が減ると外れた項目の [`RoleItem`] ごと落ちてしまい、展開し直したときに復元できない。
+    /// ここは表示順の全件を毎回組み直す（呼び出し側がモデルから走査して渡す）。
+    ///
+    /// 解決状態を残すのは効率の話に留まらない。畳むたびに `set_items` で全件を未解決へ戻すと、
+    /// 展開のたびに可視行ぶんの解決ジョブが再投入され、アイコンとサムネイルが一瞬仮画像へ戻る。
+    pub fn set_visible_items(&mut self, view_id: ViewId, items: Vec<RoleItem>) {
+        let entry = self.views.entry(view_id).or_default();
+        entry.items = items;
+        // 可視 index の意味が変わったので、直前の viewport との比較で早期 return させない。
+        entry.viewport = ViewportRange::default();
+    }
+
     /// 差分挿入: 表示位置 `pos` に 1 件の `RoleItem` を挿入する（#548）。`entry.items` を表示順に
     /// 保つだけで、`resolved`/`in_flight`（安定キー = `RoleItem.index`）は不変。挿入後に呼び出し側が
     /// `update_viewport` を再実行すると、新規に可視となった未解決アイテムへ解決ジョブが投入される。
@@ -558,6 +578,72 @@ mod tests {
         let s = submitted.borrow();
         // 先頭の安定 ID 99 は解決済みなので投入されず、残り 98..=89 が新表示順で投入される。
         assert_eq!(s.as_slice(), &[98, 97, 96, 95, 94, 93, 92, 91, 90, 89]);
+    }
+
+    /// #880: 折りたたみで可視集合が**減る**とき、`set_visible_items` は表示順を組み直しつつ
+    /// 解決済み状態を残す。`reorder`（ID 集合不変の置換）では外れた項目の `RoleItem` ごと落ちて
+    /// 展開し直せず、`set_items` では畳むたびに全件が未解決へ戻ってアイコンが仮画像へ落ちる。
+    #[test]
+    fn set_visible_items_shrinks_and_restores_without_losing_resolved() {
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..100).map(make_item).collect(), empty_canceler());
+        // 安定 ID 0 を解決済みにしておく。
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 1 },
+            |_item, _kind| {
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        assert!(resolve_current(&mut up, view, 0, RoleKind::Icon));
+
+        // 先頭グループだけ残して畳み、安定 ID 1..50 が可視から外れた状態。
+        let visible: Vec<usize> = std::iter::once(0).chain(50..100).collect();
+        up.set_visible_items(view, visible.iter().copied().map(make_item).collect());
+        let submitted = RefCell::new(Vec::<usize>::new());
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |item, _kind| {
+                submitted.borrow_mut().push(item.index);
+                JobId::from_raw(99)
+            },
+            empty_canceler(),
+        );
+        {
+            let s = submitted.borrow();
+            // 可視 index 0 は解決済みの安定 ID 0、index 1 以降は畳んだ分を飛ばした 50,51…。
+            // 旧い並びのままなら 1,2,3… が投入され、画面外の項目へジョブが飛ぶ。
+            assert!(!s.contains(&0), "解決済みは再投入しない");
+            assert_eq!(
+                s.as_slice(),
+                &[50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60],
+                "可視 index が畳んだ後の並びで解決対象を選ぶこと"
+            );
+        }
+
+        // 展開し直すと元の可視集合へ戻り、解決済みだった安定 ID 0 は解決済みのまま。
+        up.set_visible_items(view, (0..100).map(make_item).collect());
+        let submitted = RefCell::new(Vec::<usize>::new());
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 1 },
+            |item, _kind| {
+                submitted.borrow_mut().push(item.index);
+                JobId::from_raw(100)
+            },
+            empty_canceler(),
+        );
+        let s = submitted.borrow();
+        assert!(
+            !s.contains(&0),
+            "展開し直しても解決済みは維持され、再投入されない"
+        );
     }
 
     #[test]

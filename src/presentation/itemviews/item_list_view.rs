@@ -262,6 +262,16 @@ pub const ILVN_ICON_SIZE_CHANGED: u32 = 0x1B0F;
 /// このコードを送らない。
 pub const ILVN_SPRING_NAVIGATE: u32 = 0x1B0E;
 
+/// グループ見出しの折りたたみ/展開で**可視集合と表示順が変わった**（#880）。親は
+/// `roles_updater` の可視集合を新しい表示順へ組み直して可視範囲を再投入する。
+///
+/// [`ILVN_VIEWPORT_CHANGED`] では足りない。あちらは「同じ並びのままスクロールした」通知で、
+/// 親は `update_viewport` だけを呼ぶ。`entry.items` の位置がそのまま可視 index として解決対象の
+/// 選択に使われるため、並びが変わったときに更新しないと画面の行と解決対象がずれる。
+/// メニューからのグループ基準変更は親（`ViewSettingsController`）が同じ再同期を直接呼ぶので、
+/// このコードはビュー内で完結する折りたたみ操作の口になる。
+pub const ILVN_GROUP_CHANGED: u32 = 0x1B10;
+
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
 // ソースビューがマウスキャプチャ中に、カーソル直下の対象ビューへ送る。同一ウィンドウクラスの
@@ -2187,7 +2197,7 @@ unsafe extern "system" fn dispatch(
                 // ではないので、ラバーバンド（#838）の開始判定より先に捌かないと、見出しから
                 // ドラッグしたときに矩形選択が始まってしまう。
                 if view_ops::toggle_group_header_at(hwnd, x, y) {
-                    notify_viewport_changed(hwnd);
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
                     return LRESULT(0);
                 }
                 // 内部 D&D（#587）: 行上で押されたら DragDetect で閾値超えの移動を待つ。閾値を
@@ -2353,7 +2363,7 @@ unsafe extern "system" fn dispatch(
                 // ため、見出しを連打しただけで `..` が開いて親フォルダーへ飛ぶ。列ヘッダーの
                 // ソート（直上）と同じく、高速/低速の再クリックを同じ挙動に揃える。
                 if view_ops::toggle_group_header_at(hwnd, x, y) {
-                    notify_viewport_changed(hwnd);
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
                     return LRESULT(0);
                 }
                 // コンテンツペイン（List/Grid, #535）のダブルクリックは活性化を親へ通知する。
