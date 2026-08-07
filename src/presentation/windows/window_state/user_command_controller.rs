@@ -229,22 +229,30 @@ impl UserCommandController {
         let pane_index = state.ui.pane_manager.active_pane_index;
         let values = Self::macro_values(state, pane_index);
 
-        // マクロを使う登録は、対象がローカルの実体でなければ実行しない。マクロを使わない
-        // 登録（アプリを起動するだけ・作業ディレクトリを固定パスで書いた登録を含む）は
-        // どこを開いていても動いてよい。**「テンプレートが空でない」で代用しない**——
-        // 固定パスの作業ディレクトリまでマクロ扱いになり、クラウドを開いているだけで
-        // 起動できなくなる。
-        let uses_macros = [Some(entry.args()), entry.working_dir()]
+        // 可否は「**実際に使っているマクロ**へ差し込む値があるか」で決める（PR #1286
+        // レビュー P2）。アクティブペインがローカルかどうかで一括に決めると、`$O` しか
+        // 使わない登録が「アクティブはクラウド・逆ペインはローカル」で拒否される——値は
+        // 揃っているのに実行できない。マクロを使わない登録（アプリを起動するだけ・作業
+        // ディレクトリを固定パスで書いた登録を含む）はどこを開いていても動く。
+        let used: Vec<_> = [Some(entry.args()), entry.working_dir()]
             .into_iter()
             .flatten()
-            .any(|template| {
-                !crate::domain::user_command::macros_used(
+            .flat_map(|template| {
+                crate::domain::user_command::macros_used(
                     &crate::domain::user_command::parse_template(template),
                 )
-                .is_empty()
+            })
+            .collect();
+
+        if let Some(&missing) = used.iter().find(|&&m| !values.has_value(m)) {
+            // 理由は利用者が次に取れる行動で選ぶ。ローカルの実体をまったく開いていない
+            // なら「ローカルのみ」（場所を移せば解決する）、開いているのに値が無いなら
+            // どのマクロが埋まらなかったか（選択やペイン構成の問題）を示す。
+            return RunAction::Warn(if Self::has_any_local_target(state, pane_index) {
+                UserCommandBlocked::Missing(missing)
+            } else {
+                UserCommandBlocked::NotLocal
             });
-        if uses_macros && !Self::has_any_local_target(state, pane_index) {
-            return RunAction::Warn(UserCommandBlocked::NotLocal);
         }
 
         RunAction::Launch(Box::new(Launch { entry, values }))
@@ -598,6 +606,45 @@ mod tests {
         assert_eq!(
             UserCommandController::run_action(&state, 0),
             RunAction::Warn(UserCommandBlocked::NotLocal)
+        );
+    }
+
+    /// アクティブペインが非ローカルでも、`$O` だけを使う登録は**逆ペインがローカルなら**
+    /// 起動できる（PR #1286 レビュー P2）。
+    ///
+    /// アクティブペインだけを見て一括で拒否すると、値は揃っているのに
+    /// 「ローカル項目だけです」で実行できない。判定は**実際に使うマクロの値**で行う。
+    #[test]
+    fn a_command_using_only_the_other_pane_runs_when_that_pane_is_local() {
+        let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(cloud);
+        // アプリのローカル FS を据えてから 2 枚目を足す（2 枚目はこの FS を使う）。
+        state.services.file_system = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        push_second_pane(&mut state);
+        set_user_commands(&mut state, vec![entry("逆ペインを開く", "tool.exe", "$O")]);
+
+        assert_eq!(
+            UserCommandController::macro_values(&state, 0).other_pane,
+            Some(PathBuf::from("C:\\")),
+            "逆ペインの値は取れているはず"
+        );
+        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 0) else {
+            panic!("逆ペインがローカルなら $O だけの登録は起動できるべき");
+        };
+        assert_eq!(launch.entry.display_name(), Some("逆ペインを開く"));
+    }
+
+    /// ローカルの実体を開いているのに値が無いときは、**どのマクロが埋まらなかったか**を返す
+    /// （「ローカルのみ」では利用者に何をすればよいか伝わらない）。
+    #[test]
+    fn a_missing_value_names_the_macro_when_the_pane_is_local() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("差分", "diff.exe", "$D $O")]);
+
+        assert_eq!(
+            UserCommandController::run_action(&state, 0),
+            RunAction::Warn(UserCommandBlocked::Missing(CommandMacro::OtherPane)),
+            "1 ペイン表示なら $O が埋まらない"
         );
     }
 

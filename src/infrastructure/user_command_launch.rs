@@ -54,6 +54,14 @@ pub struct MacroValues {
 pub struct MissingMacro(pub CommandMacro);
 
 impl MacroValues {
+    /// このマクロへ差し込める値があるか。
+    ///
+    /// 起動前の可否判定（UI 側）と実際の組み立てが**同じ判断**を使うために公開する。
+    /// 別々に持つと「起動できると判定したのに組み立てで拒否される」がずれて出る。
+    pub fn has_value(&self, command_macro: CommandMacro) -> bool {
+        !self.values(command_macro).is_empty()
+    }
+
     /// マクロ 1 つが展開する値の並び。値が無ければ空。
     fn values(&self, command_macro: CommandMacro) -> Vec<OsString> {
         match command_macro {

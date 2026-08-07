@@ -121,6 +121,12 @@ pub fn parse_template(template: &str) -> Vec<Token> {
 }
 
 /// `text` の先頭に一致するマクロと、その綴りのバイト長。
+///
+/// **綴りの直後が識別子の続き（ASCII 英数字か `_`）なら一致とみなさない**（PR #1286 レビュー
+/// P2）。接頭辞だけで確定すると、リテラルであるはずの `$FOO` が `$F` + `OO` に割れ、
+/// `-D$FOO` が選択パスを含む別の引数へ静かに化ける（外部ツールが意図しない対象で動く）。
+/// 逆に `$D$N` の連続や `$F.txt` のような区切りは、`$` も `.` も識別子の続きではないので
+/// これまでどおり展開される。
 fn matched_macro(text: &str) -> Option<(CommandMacro, usize)> {
     CommandMacro::ALL
         .iter()
@@ -128,8 +134,14 @@ fn matched_macro(text: &str) -> Option<(CommandMacro, usize)> {
         .filter_map(|command_macro| {
             let spelling = command_macro.spelling();
             let head = text.get(..spelling.len())?;
-            head.eq_ignore_ascii_case(spelling)
-                .then_some((command_macro, spelling.len()))
+            if !head.eq_ignore_ascii_case(spelling) {
+                return None;
+            }
+            let continues = text[spelling.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            (!continues).then_some((command_macro, spelling.len()))
         })
         .max_by_key(|(_, len)| *len)
 }
@@ -201,6 +213,33 @@ mod tests {
                 "未知の綴りはリテラルとして通す",
                 "-D$JAVA_HOME",
                 vec![literal("-D$JAVA_HOME")],
+            ),
+            // 既知マクロの綴りで**始まる**未知語（PR #1286 レビュー P2）。接頭辞だけで
+            // 確定すると `$F` + `OO` に割れ、`-D$FOO` が選択パス入りの別の引数に化ける。
+            (
+                "既知マクロで始まる未知語も丸ごとリテラル",
+                "$FOO",
+                vec![literal("$FOO")],
+            ),
+            ("$FILE も同じ", "-D$FILE", vec![literal("-D$FILE")]),
+            ("$DIR も同じ", "$DIR", vec![literal("$DIR")]),
+            ("複数文字綴りの続きも同じ", "$MFX", vec![literal("$MFX")]),
+            ("数字が続く場合も未知語", "$F1", vec![literal("$F1")]),
+            ("`_` も識別子の続き", "$D_TMP", vec![literal("$D_TMP")]),
+            (
+                "未知語の後ろのマクロは生きる",
+                "$FOO $D",
+                vec![literal("$FOO "), Token::Macro(CommandMacro::Dir)],
+            ),
+            (
+                "識別子でない文字が続けば展開する（拡張子の付与）",
+                "$F.bak",
+                vec![Token::Macro(CommandMacro::FullPath), literal(".bak")],
+            ),
+            (
+                "日本語が続く場合も展開する",
+                "$F を開く",
+                vec![Token::Macro(CommandMacro::FullPath), literal(" を開く")],
             ),
             ("末尾の裸の $ もリテラル", "a$", vec![literal("a$")]),
             (
