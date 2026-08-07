@@ -585,7 +585,7 @@ impl ItemListAccessible {
         let hwnd = self.hwnd;
         self.with_state_mut(|state| {
             span_at(state, g)?;
-            state.focus_group = Some(g);
+            group_focus::set(state, g);
             Ok(())
         })?;
         unsafe {

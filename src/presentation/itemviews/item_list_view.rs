@@ -15,7 +15,7 @@
 //! - ダーク/ライトはテーマモードに応じた配色 [`Palette`] を使う。
 
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
-use crate::application::item_model::{IconRef, ItemModel, SortRole};
+use crate::application::item_model::{GroupKey, GroupSpan, IconRef, ItemModel, SortRole};
 use crate::application::name_matcher::NameMatcher;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
@@ -667,16 +667,17 @@ struct ViewState {
     layouter: Layouter,
     /// 選択・フォーカス・チェック状態。
     selection: SelectionManager,
-    /// キーボードフォーカスがグループ見出しにあるとき、そのグループ位置（#1292）。
+    /// キーボードフォーカスがグループ見出しにあるとき、そのグループの**安定キー**（#1292）。
     ///
     /// 見出しはモデルの可視 index 空間に存在しない（#880: 見出しは `Layouter` だけが知る行）ため、
     /// `SelectionManager::current()` では「見出しにフォーカス」を表せない。畳んだ瞬間にフォーカス行が
     /// 可視 index から落ちるので、これが無いと **← で畳めても → で戻せない**。
     ///
-    /// **読み出しは [`group_focus::focused`] を通す**（現在のグループ数で検証して範囲外を `None` へ
-    /// 畳む）。並べ替え・フィルタ・グループ基準の変更でグループ数が変わっても、入口ごとにクリアを
-    /// 撒かずに自己修復させるため。
-    focus_group: Option<usize>,
+    /// **位置ではなくキーで持つ。** 位置だと、降順への切替（グループの並びごと反転する）・差分更新・
+    /// 背景ソートでグループ数が変わらないまま順序だけ変わったとき、同じ位置の別グループへ黙って
+    /// フォーカスが移る。読み出し（[`group_focus::focused`]）はキーから現在位置を引き直すので、
+    /// 並びが変わっても同じグループを追い、消えていれば `None` になる。
+    focus_group: Option<GroupKey>,
     /// レイアウト定数のスケール後コピー（列定義・行高をビュー側でも参照するため保持）。
     metrics: LayoutMetrics,
     /// 各列のヘッダーラベル（`metrics.columns` と同順・同数）。
@@ -1050,7 +1051,7 @@ fn group_layout_of(model: &dyn ItemModel) -> Option<GroupLayout> {
 /// **描画（[`renderer`]）と支援技術への公開（[`accessible`] / [`uia`], #1292）で同じ関数を通す。**
 /// 片方だけ書式を変えると、画面に見えている見出しと読み上げられる名前が食い違う。件数は
 /// 折りたたみ中でも実件数を出す（畳んだ結果 0 件に見えるとそのグループが空だと誤解される）。
-fn group_header_text(span: &crate::application::item_model::GroupSpan) -> String {
+fn group_header_text(span: &GroupSpan) -> String {
     format!(
         "{} {}",
         span.label,
@@ -1954,10 +1955,15 @@ unsafe extern "system" fn dispatch(
         // グループ見出しのキーボードフォーカス（#1292）へ**入れるのはキーボードだけ**。
         // マウスを押した時点で必ず外し、以降は選択のカレント行がフォーカスに戻る。個々の
         // クリック処理（行選択・見出しトグル・ラバーバンド・D&D）へ散らすと入口を足すたびに漏れる。
+        //
+        // **外したらここで再描画も要求する。** 後続の処理が必ず invalidate するとは限らない
+        // ——行に当たらない右クリックは `DefWindowProcW` へ抜けるだけ、右ドラッグ候補は capture を
+        // 取って早期 return する。状態だけ先に外れると、画面に旧見出しのフォーカス枠が残る。
         if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN)
             && let Some(state) = state_mut(hwnd)
+            && group_focus::clear(state)
         {
-            group_focus::clear_on_mouse(state);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
         match msg {
             WM_NCCREATE => {

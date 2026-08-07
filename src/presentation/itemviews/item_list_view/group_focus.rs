@@ -18,11 +18,16 @@
 //!
 //! - `focus_group` が [`focused`] で `Some` に見える間、それがビューのキーボードフォーカス。
 //!   行のフォーカス枠（`selection.current()`）は描かず、支援技術へもこちらを報告する。
-//! - 生の `focus_group` は**信用しない**。並べ替え・フィルタ・グループ基準の変更でグループ数は
-//!   変わるので、[`focused`] が現在のグループ数と幾何で検証して範囲外を `None` へ畳む。入口ごとに
-//!   クリアを撒くと、入口が増えるたびに取りこぼす。
+//! - **フォーカス先はグループ位置ではなく安定キー（[`GroupKey`]）で覚える。** 位置で覚えると、
+//!   降順への切替（#880 はグループの並びごと反転する）・ウォッチャーの差分更新・背景ソートで
+//!   グループの順序が変わったとき、**グループ数が同じなら検証をすり抜けて同じ位置の別グループへ
+//!   フォーカスが移る**。以後の Enter / Space / 矢印も、支援技術が読む名前と状態も、別のグループを
+//!   指したまま動く。キーで引き直せば、並びが変わっても同じグループを追い、消えていれば自然に
+//!   `None` になる（[`grouping::GroupSpan::key`] は折りたたみの同定にも使っている安定キー）。
 //! - 見出しフォーカスへ**入れるのはキーボード（←）だけ**。マウス操作は [`clear`] で必ず外す
 //!   （#880 のマウス挙動を変えない）。
+//!
+//! [`grouping::GroupSpan::key`]: crate::application::item_model::GroupSpan::key
 
 use super::*;
 use crate::application::item_model::GroupSpan;
@@ -137,13 +142,29 @@ fn header_action(
 // ViewState との接続（HWND 依存）
 // ============================================================
 
-/// 見出しにあるキーボードフォーカス。現在のモデル・幾何で検証済み（モジュール冒頭「不変条件」）。
+/// 安定キー `key` を持つグループの現在位置。並びが変わっても同じグループを追える。
+///
+/// グループ数は高々数十なので線形走査で足りる（読み手は描画 1 回・キー 1 打・支援技術の
+/// 問い合わせ 1 回の単位で呼ぶ）。
+pub(super) fn position_of(spans: &[GroupSpan], key: &GroupKey) -> Option<usize> {
+    spans.iter().position(|span| &span.key == key)
+}
+
+/// 見出しにあるキーボードフォーカス。現在のモデル・幾何で解決済み（モジュール冒頭「不変条件」）。
 pub(super) fn focused(state: &ViewState) -> Option<usize> {
-    let g = state.focus_group?;
+    let key = state.focus_group.as_ref()?;
     // 幾何が見出しを持たない（グループ解除・グリッド）なら、値が残っていても無効。
     state.layouter.group_layout()?;
-    let groups = state.model.as_deref().map_or(0, |m| m.group_spans().len());
-    (g < groups).then_some(g)
+    position_of(state.model.as_deref()?.group_spans(), key)
+}
+
+/// グループ位置 `g` の見出しへフォーカスを移す。範囲外なら外す。
+pub(super) fn set(state: &mut ViewState, g: usize) {
+    state.focus_group = state
+        .model
+        .as_deref()
+        .and_then(|model| model.group_spans().get(g))
+        .map(|span| span.key.clone());
 }
 
 /// 見出しフォーカスを外す。外すものがあったら `true`（呼び出し側は再描画する）。
@@ -195,11 +216,6 @@ pub(super) fn handle_keydown(hwnd: HWND, vk: u16) -> bool {
     true
 }
 
-/// マウス操作で見出しフォーカスを外す（モジュール冒頭「不変条件」）。
-pub(super) fn clear_on_mouse(state: &mut ViewState) {
-    let _ = clear(state);
-}
-
 /// 解釈済みの操作を適用する。折りたたみ状態を変えたら `true`。
 fn apply(hwnd: HWND, action: GroupAction) -> bool {
     match action {
@@ -213,7 +229,7 @@ fn apply(hwnd: HWND, action: GroupAction) -> bool {
             // 畳んだグループのアイテムは可視 index から落ち、`current` は `None` になる。
             // フォーカスの受け皿として見出しを立てるのはこの後。
             if let Some(state) = unsafe { state_mut(hwnd) } {
-                state.focus_group = Some(g);
+                set(state, g);
                 let offset = state.layouter.offset_to_reveal_header(g);
                 reveal(hwnd, state, offset);
             }
@@ -232,7 +248,7 @@ fn focus_item(hwnd: HWND, index: usize) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
     };
-    state.focus_group = None;
+    let _ = clear(state);
     if index >= state.selection.count() {
         invalidate(hwnd);
         return;
@@ -292,6 +308,50 @@ mod tests {
 
     fn act(vk: u16, focus: FocusSpot) -> Option<GroupAction> {
         action_for(vk, focus, &layout(), &spans())
+    }
+
+    /// フォーカス先は**安定キー**で追う。並びが変わっても同じグループを指し続けること。
+    ///
+    /// 位置で覚えていると、降順への切替（#880 はグループの並びごと反転する）や差分更新で
+    /// グループ数が同じまま順序だけ変わったとき、同じ位置の別グループへ黙って移る。
+    #[test]
+    fn the_focused_group_follows_its_key_when_the_order_changes() {
+        let spans = spans();
+        let key_of_c = spans[2].key.clone();
+        assert_eq!(position_of(&spans, &key_of_c), Some(2));
+        // 降順ソートはグループの並びごと反転する。C は末尾から先頭へ動く。
+        let mut reversed = spans.clone();
+        reversed.reverse();
+        assert_eq!(position_of(&reversed, &key_of_c), Some(0));
+        // 差分更新で先頭に別のグループが挿入されても追える（件数は変わっている）。
+        let mut inserted = spans.clone();
+        inserted.insert(
+            0,
+            GroupSpan {
+                key: GroupKey {
+                    order: 99,
+                    text: "new".into(),
+                },
+                label: "0".into(),
+                total: 1,
+                collapsed: false,
+            },
+        );
+        assert_eq!(position_of(&inserted, &key_of_c), Some(3));
+        // グループ数が同じまま中身が総入れ替えになったら、追う先は無い（＝フォーカスが外れる）。
+        let replaced: Vec<GroupSpan> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, s)| GroupSpan {
+                key: GroupKey {
+                    order: 50 + i as u32,
+                    text: "other".into(),
+                },
+                ..s.clone()
+            })
+            .collect();
+        assert_eq!(replaced.len(), spans.len());
+        assert_eq!(position_of(&replaced, &key_of_c), None);
     }
 
     #[test]

@@ -531,6 +531,9 @@ fn draw_row_backplates(
     let hc = state.palette.high_contrast;
     let radius = if hc { 0 } else { scale(BACKPLATE_RADIUS) };
     let inset = scale(BACKPLATE_INSET);
+    // グループ見出し（#1292）がフォーカスを持っている間は行の枠を描かない。解決は安定キーから
+    // グループを引き直す線形走査なので、行ごとではなく 1 回だけ引く。
+    let header_has_focus = group_focus::focused(state).is_some();
 
     unsafe {
         // 角丸は GDI+ でアンチエイリアス描画する（#675）。GDI 側の RoundRect /
@@ -616,10 +619,7 @@ fn draw_row_backplates(
             // ネイティブ LV 同様、ビューがフォーカスを持つときだけ描く。
             // グループ見出しがフォーカスを持っている間は描かない（#1292）——枠を 2 本描くと
             // 「どちらが今のフォーカスか」が画面から読めなくなる。
-            if has_focus
-                && state.selection.current() == Some(index)
-                && group_focus::focused(state).is_none()
-            {
+            if has_focus && state.selection.current() == Some(index) && !header_has_focus {
                 frame_backplate(
                     hdc,
                     canvas.as_ref(),

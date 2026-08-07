@@ -59,26 +59,30 @@ impl GroupProvider_Impl {
         Element::GroupHeader(self.group)
     }
 
-    /// `ViewState` を読んで `f` を適用する。
+    /// `ViewState` を読んで `f` を適用する。ビューが既に無い・**この見出しが今の木に無い**なら
+    /// `UIA_E_ELEMENTNOTAVAILABLE`。
     ///
-    /// ビューが既に無い場合と、**並びが作成時から変わっている**場合は
-    /// `UIA_E_ELEMENTNOTAVAILABLE`。グループ基準の切替・畳み替え・並べ替えで、同じグループ位置が
-    /// 別のグループを指すようになるため（[`Element::depends_on`](super::model::Element::depends_on)）。
+    /// 世代（[`Element::depends_on`](super::model::Element::depends_on)）だけでは足りない。
+    /// **表示モードの切替（List → Grid）は `structure_epoch` を進めず**、見出しは列構成にも
+    /// 依存しないので、切替前に作られたプロバイダがそのまま通ってしまう。モデルの `group_spans`
+    /// はグリッドでも残るため、素通しすると「木に出ていない見出し」の名前が読め、
+    /// ExpandCollapse / Invoke / SetFocus まで成功する——グリッド表示中にグループを畳んだり、
+    /// どこにも見えない要素へフォーカスを置けたりする。
+    ///
+    /// そこで**幾何が見出しを持つこと**（`Layouter::group_layout`。グループ解除・グリッドでは
+    /// `None`）と**グループが実在すること**を毎回ここで確かめる。
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
     ) -> windows::core::Result<R> {
-        with_generation(self.hwnd, self.element(), self.generation, f)
-    }
-
-    /// このグループが今も存在することを確かめてから `f` を適用する。
-    fn with_live_group<R>(
-        &self,
-        f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
-    ) -> windows::core::Result<R> {
         let group = self.group;
-        self.with_state(|state| {
-            span_of(state, group)?;
+        with_generation(self.hwnd, self.element(), self.generation, move |state| {
+            if state.layouter.group_layout().is_none() {
+                return Err(element_not_available());
+            }
+            if group >= state.model.as_deref().map_or(0, |m| m.group_spans().len()) {
+                return Err(element_not_available());
+            }
             f(state)
         })
     }
@@ -86,8 +90,7 @@ impl GroupProvider_Impl {
     /// 折りたたみを `collapsed` へ揃える。既にその状態なら何もしない。
     fn set_collapsed(&self, collapsed: bool) -> windows::core::Result<()> {
         let group = self.group;
-        let changed =
-            self.with_live_group(|state| Ok(span_of(state, group)?.collapsed != collapsed))?;
+        let changed = self.with_state(|state| Ok(span_of(state, group)?.collapsed != collapsed))?;
         if !changed {
             return Ok(());
         }
@@ -100,7 +103,7 @@ impl GroupProvider_Impl {
         let group = self.group;
         // 存在確認は借用の中で済ませ、実際の変更は借用を手放してから行う
         // （`reorder_with_selection` が自分で `ViewState` を取り直す）。
-        self.with_live_group(|_| Ok(()))?;
+        self.with_state(|_| Ok(()))?;
         view_ops::reorder_with_selection(hwnd, |model| model.toggle_group_collapsed(group));
         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
         Ok(())
@@ -190,8 +193,8 @@ impl IRawElementProviderFragment_Impl for GroupProvider_Impl {
     /// キーボードフォーカスをこの見出しへ移す。ビュー自身のフォーカスも取る。
     fn SetFocus(&self) -> windows::core::Result<()> {
         let group = self.group;
-        self.with_live_group(|state| {
-            state.focus_group = Some(group);
+        self.with_state(|state| {
+            group_focus::set(state, group);
             Ok(())
         })?;
         unsafe {
@@ -238,7 +241,7 @@ impl IScrollItemProvider_Impl for GroupProvider_Impl {
     fn ScrollIntoView(&self) -> windows::core::Result<()> {
         let hwnd = self.hwnd;
         let group = self.group;
-        self.with_live_group(|state| {
+        self.with_state(|state| {
             let offset = state
                 .layouter
                 .offset_to_reveal_header(group)
