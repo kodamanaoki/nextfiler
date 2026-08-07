@@ -844,6 +844,21 @@ impl Layouter {
         }
     }
 
+    /// グリッドでグループ表示中、**見出し `g` から**上下へ 1 段動いた行き先（#1291）。
+    /// グリッドでない・グループ化していない・範囲外なら `None`。
+    ///
+    /// 見出しからの移動も幾何で解く。可視 index 空間の算術（[`GroupLayout::first_index_of`]）は
+    /// 畳んだグループの次の見出しを飛ばしてしまい、全グループを畳むと可視アイテムが尽きて
+    /// どこへも進めなくなる。
+    pub fn grid_neighbor_of_header(&self, g: usize, down: bool) -> Option<GridSpot> {
+        let grid = self.grid_groups()?;
+        if down {
+            grid.neighbor_down_from_header(g)
+        } else {
+            grid.neighbor_up_from_header(g)
+        }
+    }
+
     /// [`grid_neighbor`](Self::grid_neighbor) の**見出しを踏まない**版（#1291）。
     ///
     /// Shift での範囲拡張とページ移動で使う。見出しは選択できないので、そこで止まると

@@ -294,6 +294,40 @@ impl GridGroupGeometry {
         }
     }
 
+    /// 見出し `g` の 1 つ下の行き先（#1291）。
+    ///
+    /// 展開中なら自分の先頭セル、畳んでいてセル行を持たないなら**次のグループの見出し**。
+    /// ここで次の見出しを飛ばして「その先のアイテム」へ送ると、↓ で辿れない見出しができ、
+    /// **全グループを畳んだ状態では 1 つ目の見出しから下へ進めなくなる**（可視アイテムが
+    /// 1 件も無いため）。
+    pub(super) fn neighbor_down_from_header(&self, g: usize) -> Option<GridSpot> {
+        let bi = g.checked_add(self.first_group_block)?;
+        let block = self.blocks.get(bi)?;
+        if block.rows > 0 {
+            return Some(GridSpot::Item(block.start));
+        }
+        // 見出しを持たないのは先頭ブロックだけなので、`bi + 1` は必ずグループのブロック。
+        self.blocks.get(bi + 1).map(|_| GridSpot::Header(g + 1))
+    }
+
+    /// 見出し `g` の 1 つ上の行き先（#1291）。[`Self::neighbor_down_from_header`] の対称。
+    ///
+    /// 直前のブロックにアイテムがあればその末尾アイテム、無ければ（畳んだグループなら）その見出し。
+    /// 先頭ブロックより上には行き先が無い。
+    pub(super) fn neighbor_up_from_header(&self, g: usize) -> Option<GridSpot> {
+        let bi = g.checked_add(self.first_group_block)?;
+        if bi >= self.blocks.len() {
+            return None;
+        }
+        let prev = self.blocks.get(bi.checked_sub(1)?)?;
+        if prev.len > 0 {
+            return Some(GridSpot::Item(prev.start + prev.len - 1));
+        }
+        // アイテムを持たないブロックは畳んだグループだけ（先頭ブロックは `leading > 0` の
+        // ときしか作らない）。
+        g.checked_sub(1).map(GridSpot::Header)
+    }
+
     /// 可視 index `index` が属するブロックの位置。範囲外なら `None`。
     ///
     /// `start` は非減少で、折りたたみ中のブロックは直後のブロックと同値になる。「同値なら後ろを
@@ -488,6 +522,47 @@ mod tests {
         // 先頭ブロック（`..`）は見出しを持たないので上には行けない。
         assert_eq!(g.neighbor_up(0), None);
         assert_eq!(g.neighbor_down(0), Some(GridSpot::Header(0)));
+    }
+
+    /// 見出しからの上下も**見出しを停留点として辿る**。畳んだグループを跨いで
+    /// 「その先のアイテム」へ飛ぶと、↓ で辿り着けない見出しができる。
+    #[test]
+    fn vertical_navigation_from_a_header_visits_every_header() {
+        let g = geometry();
+        // 展開中のグループ 0: ↓ は自分の先頭セル、↑ は先頭ブロック（`..`）の末尾。
+        assert_eq!(g.neighbor_down_from_header(0), Some(GridSpot::Item(1)));
+        assert_eq!(g.neighbor_up_from_header(0), Some(GridSpot::Item(0)));
+        // 畳んだグループ 1: ↓ は次のグループの見出し（その先頭セルではない）。
+        assert_eq!(g.neighbor_down_from_header(1), Some(GridSpot::Header(2)));
+        // ↑ は直前のグループ 0 の末尾アイテム。
+        assert_eq!(g.neighbor_up_from_header(1), Some(GridSpot::Item(5)));
+        // 畳んだグループの直後の見出しから ↑ は、その畳んだ見出しへ戻る（往復が成立する）。
+        assert_eq!(g.neighbor_up_from_header(2), Some(GridSpot::Header(1)));
+        assert_eq!(g.neighbor_down_from_header(2), Some(GridSpot::Item(6)));
+        // 末尾のグループより下、範囲外は行き先無し。
+        assert_eq!(g.neighbor_down_from_header(3), None);
+        assert_eq!(g.neighbor_up_from_header(3), None);
+    }
+
+    /// 全グループを畳むと可視アイテムは `..` だけになる。見出しどうしが繋がっていないと、
+    /// ここで 1 つ目の見出しから先へ進めなくなる。
+    #[test]
+    fn headers_stay_reachable_when_every_group_is_collapsed() {
+        let g = GridGroupGeometry::new(&GroupLayout::new(1, vec![0, 0, 0]), 3, 100, 120, 20);
+        assert_eq!(g.neighbor_down_from_header(0), Some(GridSpot::Header(1)));
+        assert_eq!(g.neighbor_down_from_header(1), Some(GridSpot::Header(2)));
+        assert_eq!(g.neighbor_down_from_header(2), None, "末尾");
+        assert_eq!(g.neighbor_up_from_header(2), Some(GridSpot::Header(1)));
+        assert_eq!(g.neighbor_up_from_header(1), Some(GridSpot::Header(0)));
+        assert_eq!(
+            g.neighbor_up_from_header(0),
+            Some(GridSpot::Item(0)),
+            "`..`"
+        );
+        // `..` すら無ければ先頭の見出しより上には何も無い。
+        let bare = GridGroupGeometry::new(&GroupLayout::new(0, vec![0, 0]), 3, 100, 120, 20);
+        assert_eq!(bare.neighbor_up_from_header(0), None);
+        assert_eq!(bare.neighbor_down_from_header(0), Some(GridSpot::Header(1)));
     }
 
     /// 列数が変わるとブロックの高さが変わる＝同じ index でも別の位置に来る。
