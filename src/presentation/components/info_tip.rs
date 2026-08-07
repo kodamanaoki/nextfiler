@@ -115,6 +115,16 @@ pub fn build_content(roles: &ItemRoles) -> Option<InfoTipContent> {
             roles.modified_text.clone(),
         ));
     }
+    // 状態オーバーレイ（#479）の意味。色の丸だけでは何を表すか伝わらないので、名前を出せる
+    // バッジはここで文字にする。ラベルを持たないバッジ（フォルダ比較マーク等）は飛ばす。
+    for overlay in &roles.overlays {
+        if let Some(key) = overlay.label_key {
+            details.push((
+                crate::fl!("overlay-tip-label"),
+                crate::infrastructure::i18n::tr(key),
+            ));
+        }
+    }
     if details.is_empty() {
         return None;
     }

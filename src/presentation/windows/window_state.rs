@@ -22,6 +22,7 @@ pub mod jump_list_controller;
 pub mod layout_controller;
 pub mod navigation_controller;
 pub mod omnibar_controller;
+pub mod overlay_controller;
 pub mod pane_controller;
 pub mod pane_lifecycle_controller;
 #[cfg(test)]
@@ -62,6 +63,7 @@ pub use jump_list_controller::JumpListController;
 pub use layout_controller::LayoutController;
 pub use navigation_controller::NavigationController;
 pub use omnibar_controller::OmnibarController;
+pub use overlay_controller::{OverlayController, OverlayScanState};
 pub use pane_controller::PaneController;
 pub use pane_lifecycle_controller::PaneLifecycleController;
 pub use preview_controller::PreviewController;

@@ -61,6 +61,14 @@ impl LayoutController {
                 .ui
                 .file_colors
                 .refresh(state.ui.theme_state.theme.colors(), &config);
+            // 状態オーバーレイ（#479）の色表も同じ 1 か所で組み直す。設定でバッジを後から
+            // 有効にした場合はここで走査も起こす（次のフォルダー移動を待たずに出す）。
+            // 無効・ハイコントラストなら色表が空になり、`refresh_all_panes` は何もしない。
+            state
+                .ui
+                .overlay_badges
+                .refresh_colors(state.ui.theme_state.theme.colors(), &config);
+            super::OverlayController::refresh_all_panes(state);
         }
 
         // ダイアログ群（#903）はメインウィンドウの `Theme` を持たないため、設定モードと

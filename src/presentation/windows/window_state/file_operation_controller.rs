@@ -635,6 +635,9 @@ mod tests {
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
+            overlay_providers: Arc::new(
+                crate::application::overlay_provider::OverlayProviderRegistry::new(),
+            ),
             archive_factory: Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,
             ),
@@ -695,6 +698,8 @@ mod tests {
             active_shell_menu: None,
             clipboard: Default::default(),
             file_colors: Default::default(),
+            overlay_badges: Default::default(),
+            overlay_scan: Default::default(),
             in_flight_shortcut: None,
             in_flight_duplicate_name: None,
             frozen_drag_source: None,

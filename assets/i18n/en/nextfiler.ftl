@@ -632,6 +632,14 @@ sync-status-always-available = Always available on this device
 sync-status-pending = Sync pending
 sync-status-excluded = Excluded (not syncing)
 
+# Item state overlays (#479). Info-tip heading and the meaning of one badge.
+overlay-tip-label = State
+overlay-state-modified = Modified
+overlay-state-added = Added
+overlay-state-removed = Removed
+overlay-state-conflict = Conflict
+overlay-state-untracked = Untracked
+
 # New internal errors
 error-serialize-failed = Failed to serialize data.
 error-mutex-poison-history = History shared data (Mutex) is poisoned.

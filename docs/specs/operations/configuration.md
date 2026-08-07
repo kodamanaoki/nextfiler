@@ -44,6 +44,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューア）の登録。詳細は [1.6](#16-ビューアviewer) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャーに並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
+| `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -404,6 +405,45 @@ archive = "#7A3E9D"
 実装: `src/domain/file_type_group.rs`（拡張子とグループの対応）・
 `src/presentation/itemviews/file_colors.rs`（色の解決と `RowDecorator`）・
 `src/presentation/windows/window_state/directory_listing_controller.rs`（モデルへの配線）。
+
+---
+
+### 1.9 アイテム状態オーバーレイ（overlays）
+
+一覧のアイコン枠の隅に、そのアイテムの状態を小さな丸で重ねる（#479）。状態の提供元は
+[`OverlayProvider`](../../development/columns_and_roles.md#アイテム状態オーバーレイの提供元479) で、
+現在の実装は Git 作業ツリーの状態のみ。セクションごと無い設定ファイルは既定（有効）として扱う。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `enabled` | `Option<bool>` | 状態バッジを出すか。未設定は**有効** |
+
+```toml
+[overlays]
+enabled = true
+```
+
+- **切ると走査ごと止まる。** バッジを描かないだけでなく、[`OverlayProvider::begin`] への
+  問い合わせ自体を行わない。状態の取得は外部プロセスの起動やネットワーク I/O を伴うため、
+  出しもしない値のためにフォルダーを走査する理由が無い。判定は色表 1 つ
+  （`OverlayBadgeState::is_active`）に寄せてあり、「描くのに走査しない」「走査するのに描かない」
+  の食い違いが起こらない。
+- **ハイコントラスト表示中は、この設定に関わらずバッジを描かない**（#905 / #865 と同じ判断）。
+  したがって走査も起きない。
+- 個々の提供元ごとの切り替えは持たない。提供元が 2 つ以上になってから足す。
+- 既定色はライト / ダークそれぞれの下地に対し WCAG 2.1 の非テキスト基準（1.4.11、3:1）以上の
+  コントラストを満たす。単体テスト `default_colors_are_visible_on_both_themes` が門になる。
+- 色だけで意味を伝えない。各バッジは i18n メッセージ ID を持ち、項目のインフォチップ（#896）が
+  「状態」の行として文字で出す。
+- 反映は色分け（#865）と同じくテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。
+  設定で後から有効にしたときは、そこで全ペインの走査も起こすため次のフォルダー移動を待たない。
+
+[`OverlayProvider::begin`]: ../../development/columns_and_roles.md#アイテム状態オーバーレイの提供元479
+
+実装: `src/domain/overlay_state.rs`（状態の意味）・`src/application/overlay_provider.rs`
+（提供口とレジストリ）・`src/infrastructure/overlay/git_status.rs`（Git の提供元）・
+`src/presentation/itemviews/overlay_badges.rs`（色の解決と `RowDecorator`）・
+`src/presentation/windows/window_state/overlay_controller.rs`（走査の起動と取り込み）。
 
 ---
 

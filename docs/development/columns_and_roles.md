@@ -19,12 +19,15 @@ Application（ビュー非依存のデータ層）
   RowDecorator (trait)             src/application/item_model.rs
     └── decorate(&FileItem, &mut ItemRoles)。色・オーバーレイを後付けで解決する拡張点。
   FileItemModel                    src/application/item_model.rs
-    └── set_decorator(Option<Arc<dyn RowDecorator>>) で装飾器を差し込む。
-        data() が基本ロールを組んだ後に 1 回 decorate を通す。
+    └── set_decorators(Vec<Arc<dyn RowDecorator>>) で装飾器を差し込む（複数可・渡した順）。
+        data() が基本ロールを組んだ後に順に decorate を通す。
   roles_updater                    src/application/roles_updater.rs
     └── RoleKind / RoleValue / RoleResolver と可視範囲ベースの投入管理。
         1 アイテム単位の I/O が要る値（アイコン #898・サムネイル #534・
         クラウド同期状態 #1105）はここを通って非同期に解決される。
+  overlay_provider                 src/application/overlay_provider.rs
+    └── OverlayProvider / OverlaySession / OverlayProviderRegistry（★状態バッジの提供元）。
+        1 ディレクトリ単位で状態を集める（#479）。実行は背景スレッド。
 
 Presentation（ピクセル幾何・Win32 描画）
   columns (module)                 src/presentation/itemviews/columns.rs
@@ -151,28 +154,94 @@ pub trait RowDecorator: Send + Sync {
 }
 ```
 
-`FileItemModel::set_decorator(Some(Arc::new(MyDecorator)))` で差し込むと、`data()` が返す各
-`ItemRoles` は基本ロールを組んだ後に `decorate` を 1 回通る。装飾器の実装は presentation 層に置いて
-テーマ色を参照してよい（trait は application、実装はどの層でもよい）。
+`FileItemModel::set_decorators(vec![Arc::new(MyDecorator)])` で差し込むと、`data()` が返す各
+`ItemRoles` は基本ロールを組んだ後に各装飾器の `decorate` を**渡した順に**通る。装飾器の実装は
+presentation 層に置いてテーマ色を参照してよい（trait は application、実装はどの層でもよい）。
 
-> **装飾器は 1 つしか差せない**（`Option<Arc<dyn RowDecorator>>`）。現在は切り取り薄表示
-> （#872 の `CutDecorator`）が使っている。複数の装飾軸を同時に載せるには、まず合成できる形へ
-> 広げる必要がある。また `decorate` は同期呼び出しなので、値の取得に I/O が要るものは
-> ここでは解決できない（→ 非同期解決経路）。
+> **装飾器は複数差せる**（#865 で `Option<Arc<_>>` から `Vec<Arc<_>>` へ広げた）。現在は
+> 拡張子別色分け（#865 の `FileColorDecorator`）・切り取り薄表示（#872 の `CutDecorator`）・
+> 状態オーバーレイ（#479 の `OverlayDecorator`）の 3 つが載っている。束ねているのは
+> `directory_listing_controller.rs` の `RowDecorators` で、**装飾器を足すときはそこだけを直せば**
+> `build_list_model` の全呼び出しに行き渡る。
+>
+> `decorate` は同期呼び出しなので、値の取得に I/O が要るものはここでは解決できない。
+> 列のセル値なら非同期解決経路（`roles_updater`）へ、状態バッジなら次節の
+> `OverlayProvider` へ載せ、`decorate` は**組み終わった表を引くだけ**にする。
 
 ### 下流機能をこの基盤で実装するには
 
 - **拡張子別色分け（#865）**: `decorate` で `item.path.extension()` を見て `roles.text_color` を
   設定する `RowDecorator` を 1 つ実装し、モデル構築時に差し込むだけ。
 - **状態オーバーレイ（#479）／フォルダ比較マーク（#861）**: `decorate` で `roles.overlays` に
-  `RowOverlay { kind: OverlayKind::Dot { color }, corner }` を積む。renderer が List/Grid とも
-  アイコン枠の隅へ描く。新しい見た目が要るときは `OverlayKind` にバリアントを足し、`draw_overlays`
-  の `match` に 1 アーム加える。
+  `RowOverlay { kind: OverlayKind::Dot { color }, corner, label_key }` を積む。renderer が
+  List/Grid ともアイコン枠の隅へ描く。新しい見た目が要るときは `OverlayKind` にバリアントを足し、
+  `draw_overlays` の `match` に 1 アーム加える。**`label_key` は省略しない**——色だけで意味を
+  伝えると、色を区別しづらい利用者に手掛かりが残らない（インフォチップ #896 がここを読む）。
+  値そのものを集める側は次節。
 - **クラウド同期状態（#1105）はここではなく列で実装した**。#898 の実測で、Windows 11 の
   OneDrive 同期状態は**シェルのアイコンオーバーレイとして提供されない**ことが確定している
   （オーバーレイハンドラの `IsMemberOf` は S_OK を返すが `SHGetFileInfoW` / `IShellIconOverlay` は
   いずれも overlay 0）。Explorer 自身も「状態」列に描いている。#479 のオーバーレイ基盤は
   VCS 状態など**アプリ側が値を持つ**バッジ向けで、シェル由来の同期状態はそこに載らない。
+
+## アイテム状態オーバーレイの提供元（#479）
+
+VCS の作業ツリー状態やファイルロックのように、**FS の列挙では得られない 1 ディレクトリ分の状態**を
+集める拡張点。Dolphin の `KVersionControlPlugin` に対応する。
+
+```rust
+pub trait OverlayProvider: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn corner(&self) -> OverlayCorner;              // 既定は右下
+    fn begin(&self, dir: &VirtualPath) -> Result<Option<Box<dyn OverlaySession>>, AppError>;
+}
+pub trait OverlaySession {
+    fn state(&self, item: &FileItem) -> Option<OverlayState>;
+}
+```
+
+Dolphin の 3 メソッド契約との対応は `beginRetrieval`→`begin` / `itemVersion`→`OverlaySession::state`
+/ `endRetrieval`→`OverlaySession` の `Drop`。3 番目を型の寿命へ写しているのは、`&self` のまま
+`begin` で内部状態を書き換える形にすると内部可変性が要り、1 つのプロバイダを複数ディレクトリへ
+同時に使ったときに壊れるため。セッション型に分けると「begin が返したものだけが state に答えられる」
+ことが型で保証され、後始末の呼び忘れも起こらない。
+
+### 実行と反映の経路
+
+```text
+ナビ/再列挙の完了（apply_items_to_pane）
+  → OverlayController::refresh_for_pane      … 進行中の同一フォルダーは押さえる
+  → 背景スレッドで OverlayProviderRegistry::scan(dir, items)
+       各 provider: begin(dir) → 各 item に state() → Drop（= endRetrieval）
+  → AppMessage::OverlayStatesScanned
+  → OverlayController::handle_scanned         … 表示中でないフォルダーの結果は捨てる
+  → OverlayBadgeState（ディレクトリ → 結果）
+  → OverlayDecorator が ItemRoles.overlays を埋める → renderer が隅へ描く
+```
+
+### プロバイダを 1 つ足す手順
+
+1. `src/infrastructure/overlay/` に `OverlayProvider` の実装を置く（OS・外部コマンド・
+   ネットワークへ触るため infrastructure）。対象外のディレクトリは `Ok(None)` を返す——
+   **`Err` にしない**。非対象フォルダーを開くたびに警告ログが出て、本物の失敗が埋もれる。
+2. `initialization.rs` の `build_overlay_providers()` へ登録する。**登録順が優先順**で、
+   同じ隅を要求した 2 つ目は無視される。既存と別の隅を選ぶこと。
+3. 新しい意味の状態が要るなら `domain/overlay_state.rs` に `OverlayState` のバリアントを、
+   `label_key` に 1 行、`overlay_badges.rs` の `DEFAULT_COLORS` に 1 行（ライト/ダーク）、
+   i18n カタログの en/ja 両方に 1 メッセージを足す。**産出者のいないバリアントは置かない**
+   （表示口の検証ができない）。
+
+### 決めごと
+
+- **UI スレッドから呼ばない。** `begin` は外部プロセスの起動やネットワーク I/O を行ってよい
+  （`Path::exists()` ひとつで SMB が 47 秒ブロックした #1198 と同じ理由）。
+- **1 ディレクトリ 1 回。** アイテムごとの I/O は禁止。`state` は `begin` が組んだ表を引くだけ。
+- **走査は中断しない。** 重い部分が `begin` の 1 回に閉じていて、それは外部プロセスの中なので
+  どのみち割り込めない。移動した後に返った結果は受け取る側が捨てる。
+- 結果の置き場所は**ディレクトリ単位の 2 段**（`dir → パス → バッジ`）。1 段の平坦なパス表に
+  すると、タブを渡り歩くたびに古いフォルダーの結果が残って際限なく育つ。
+- シェル由来のアイコンオーバーレイ（#898）とは**表示口が別**。あちらは `IconRef.overlay` として
+  ベースアイコンへ合成され、こちらは隅のバッジ。両方出ても衝突しない。
 
 ## FileItem メタデータの拡張方針（設計判断）
 
@@ -207,11 +276,13 @@ attributes の固定フィールドを持つ。追加のメタデータをどこ
 | 行の色・オーバーレイ | 装飾器が持つ任意のマップ | `RowDecorator::decorate` が `ItemRoles` を装飾 |
 | **列のセル値** | ビュー側 `ViewState.cell_overrides`（安定 ID × 列） | `apply_resolved_cell_text` → renderer が直接引く |
 
-セル値に `RowDecorator` を使わないのは 2 つの理由による。`FileItemModel` は装飾器を 1 つしか
-持てず（`Option<Arc<dyn RowDecorator>>`）、既に切り取り薄表示（#872）が使っている。加えて
-`decorate` は同期呼び出しなので、I/O を伴う値をそこで解決できない。値の取得自体は
-`roles_updater` の非同期解決に載せ、結果だけをビュー側サイドテーブルへ格納する
+セル値に `RowDecorator` を使わないのは、`decorate` が同期呼び出しで I/O を伴う値をそこで
+解決できないため（装飾器を複数差せるようになった #865 以降も、この理由は変わらない）。値の取得
+自体は `roles_updater` の非同期解決に載せ、結果だけをビュー側サイドテーブルへ格納する
 （前節「値が非同期解決になる列を足す手順」）。
+
+行の色・オーバーレイ側も同じで、**取得は装飾器の外**で行う。1 アイテム単位なら `roles_updater`、
+1 ディレクトリ単位なら `OverlayProvider`（#479）へ載せ、装飾器は組み終わった表を引くだけにする。
 
 タグ（#641）を実装する際は、タグストア（安定キー → タグ集合）を持ち、`RowDecorator` で該当行へ
 色／オーバーレイを付け、必要なら「タグ」列を足す。タグがローカルの同期ストアなら

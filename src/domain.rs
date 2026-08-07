@@ -23,6 +23,7 @@ pub mod internet_shortcut;
 pub mod jump_list;
 pub mod office_uri;
 pub mod onedrive_models;
+pub mod overlay_state;
 pub mod search_backend;
 pub mod sharepoint_models;
 pub mod shell_new;

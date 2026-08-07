@@ -101,6 +101,8 @@ pub(crate) fn create_test_state_observing_dialogs(
             active_shell_menu: None,
             clipboard: Default::default(),
             file_colors: Default::default(),
+            overlay_badges: Default::default(),
+            overlay_scan: Default::default(),
             in_flight_shortcut: None,
             in_flight_duplicate_name: None,
             frozen_drag_source: None,
@@ -147,6 +149,11 @@ pub(crate) fn create_test_state_observing_dialogs(
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
+            // テストのペインでは状態オーバーレイのプロバイダを登録しない。登録すると
+            // 一覧を組むテストがそのたびに外部プロセスを起こす。
+            overlay_providers: Arc::new(
+                crate::application::overlay_provider::OverlayProviderRegistry::new(),
+            ),
             archive_factory,
             archive_providers: Vec::new(),
             dialog_service: dialog_service.clone(),

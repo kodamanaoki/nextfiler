@@ -341,6 +341,9 @@ pub struct AppConfig {
     /// 色分け・隠しファイルは淡色）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_colors: Option<FileColorConfig>,
+    /// アイテム状態オーバーレイ（#479）。セクションごと無い旧 config は既定（有効）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlays: Option<OverlayConfig>,
 }
 
 impl AppConfig {
@@ -417,6 +420,21 @@ impl AppConfig {
     /// 同じオプトアウト設定で、Issue の「既定のグループ/色セットを内蔵し」に対応する）。
     pub fn file_colors_enabled(&self) -> bool {
         self.file_colors
+            .as_ref()
+            .and_then(|c| c.enabled)
+            .unwrap_or(true)
+    }
+
+    /// アイテム状態オーバーレイ（#479）を出すか。**未設定は有効**（色分け #865 と同じ
+    /// オプトアウト設定）。
+    ///
+    /// 切ると色表が空になり、[`OverlayProvider`] への問い合わせ自体も起こさない。バッジを
+    /// 消すだけでなく**走査ごと止める**のは、状態の取得が外部プロセスの起動やネットワーク
+    /// I/O を伴うため——出さない値のために毎回フォルダーを走査する理由が無い。
+    ///
+    /// [`OverlayProvider`]: crate::application::overlay_provider::OverlayProvider
+    pub fn overlays_enabled(&self) -> bool {
+        self.overlays
             .as_ref()
             .and_then(|c| c.enabled)
             .unwrap_or(true)
@@ -817,6 +835,20 @@ pub struct FileColorConfig {
     /// ダークテーマでの色の上書き。形式は [`light`](Self::light) と同じ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dark: Option<BTreeMap<String, String>>,
+}
+
+/// アイテム状態オーバーレイ（#479）。`[overlays]` セクション。
+///
+/// 状態の提供元（[`OverlayProvider`]）は Git のように**外部プロセスやネットワークへ触る**ので、
+/// 丸ごと止められる口を 1 つ用意する。個々のプロバイダごとの切り替えは、プロバイダが 2 つ以上に
+/// なってから足す（今 1 つしか無い軸を先に分けても、設定が増えるだけで選べる幅は変わらない）。
+///
+/// [`OverlayProvider`]: crate::application::overlay_provider::OverlayProvider
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct OverlayConfig {
+    /// 状態バッジを出すか。`None`/未設定は**有効**（既定オン）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 /// 閲覧専用アプリ（ビューア）の登録（#855）。`[viewer]` セクション。

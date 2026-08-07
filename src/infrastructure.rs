@@ -41,6 +41,7 @@ pub mod lz4_provider;
 pub mod lzh_provider;
 pub mod onedrive_filesystem;
 pub mod onedrive_root_filesystem;
+pub mod overlay;
 pub mod pinned_root_filesystem;
 pub mod preview_resolver;
 pub mod process_launch;
