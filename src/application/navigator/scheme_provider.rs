@@ -9,8 +9,11 @@
 //! 「provider 1 つ + レジストリ登録」で完結させる。
 //!
 //! [`build_scheme_providers`] が構築するベクタは **先頭一致**で評価されるため、
-//! 「任意の `Physical` を受ける」[`LocalSchemeProvider`] は必ず末尾に置く。疑似ルート
-//! （`onedrive-root://` 等の `://` 入り `Physical`）はそれより前で先取りされる。
+//! 「任意の `Physical` を受ける」[`LocalSchemeProvider`] は `Physical` を受けるものの中で
+//! 必ず末尾に置く。疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）はそれより前で
+//! 先取りされる。検索（[`SearchSchemeProvider`]）だけは基底の解決に他のプロバイダーを必要と
+//! するため、それらが揃ってから最後に積む（#652）。`VirtualPath::Search` にしか一致しないので、
+//! キャッチオールより後ろでも取り違えは起きない。
 
 use super::{CloudFileSystems, is_section_root, section_spec_for};
 use crate::application::auth_service::AuthService;
@@ -249,20 +252,41 @@ struct SearchSchemeProvider {
     backends: Vec<Arc<dyn SearchBackendProvider>>,
 }
 
-/// どの検索バックエンドも引き受けなかったときに見せる理由（#652）。
+/// どの検索バックエンドも引き受けなかったときの理由（#652）。
 ///
 /// 「この場所では検索できない」と「この条件がこの場所では使えない」は利用者にとって別の話で、
 /// 前者は場所を変える・後者は条件を外すという別の対処になる。同じ出口から出るので、ここで
-/// 区別して文言を選ぶ。返すのは**ローカライズ済みの文**で、そのまま
-/// [`AppError::SearchUnsupported`] に載る。
-fn search_unsupported_reason(base: &VirtualPath, query: &SearchQuery) -> String {
-    if base.is_cloud() && !query.content.is_empty() {
-        crate::fl!("search-unsupported-cloud-content")
-    } else {
-        crate::fl!(
-            "search-unsupported-base",
-            location = base.address_bar_path()
-        )
+/// 区別する。
+///
+/// **判定（[`of`](Self::of)）と文言（[`message`](Self::message)）を分けてある。** 文言だけを
+/// 返す形にすると、単体テストでは i18n が未初期化でキー名がそのまま返るため、分岐を取り違えても
+/// 「別の文字列が返った」以上のことが言えず、どちらを選んだのかを固定できない。
+#[derive(Debug, PartialEq, Eq)]
+enum SearchUnsupportedReason {
+    /// 基底そのものが走査の起点にならない（相対パス・アーカイブ・接続型 FS など）。
+    Base,
+    /// クラウド基底での内容検索。基底自体は検索できるが、この条件だけが使えない。
+    CloudContent,
+}
+
+impl SearchUnsupportedReason {
+    fn of(base: &VirtualPath, query: &SearchQuery) -> Self {
+        if base.is_cloud() && !query.content.is_empty() {
+            Self::CloudContent
+        } else {
+            Self::Base
+        }
+    }
+
+    /// 表示用のローカライズ済みの文。そのまま [`AppError::SearchUnsupported`] に載る。
+    fn message(&self, base: &VirtualPath) -> String {
+        match self {
+            Self::CloudContent => crate::fl!("search-unsupported-cloud-content"),
+            Self::Base => crate::fl!(
+                "search-unsupported-base",
+                location = base.address_bar_path()
+            ),
+        }
     }
 }
 
@@ -289,9 +313,9 @@ impl SchemeProvider for SearchSchemeProvider {
                 return backend.create(base, query);
             }
         }
-        Err(AppError::SearchUnsupported(search_unsupported_reason(
-            base, query,
-        )))
+        Err(AppError::SearchUnsupported(
+            SearchUnsupportedReason::of(base, query).message(base),
+        ))
     }
 }
 
@@ -841,6 +865,41 @@ mod tests {
     /// ないため、`open_archive_fs_bounded` へ小さい値を直接渡す。本番入口が本番値を渡すことは
     /// [`production_entry_point_passes_the_configured_limit`] が別途固定する。
     const TEST_LIMIT: u64 = 64;
+
+    // ─── 検索の非対応理由（#652）──────────────────────────────────────────
+
+    /// クラウド基底 + `content:` は「条件が使えない」、それ以外は「場所が使えない」。
+    ///
+    /// 文言ではなく**判定**を突いている。単体テストでは i18n が未初期化でキー名がそのまま
+    /// 返るため、文字列で比べても「違う文字列だった」までしか言えず、取り違えを検出できない。
+    #[test]
+    fn cloud_content_search_is_reported_as_a_condition_problem() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let cloud = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/Work".to_string(),
+        };
+        assert_eq!(
+            SearchUnsupportedReason::of(&cloud, &SearchQuery::parse_omnibar_text("content:needle")),
+            SearchUnsupportedReason::CloudContent
+        );
+        // 条件を外せば、クラウド基底自体は対応バックエンドが引き受ける（ここへは来ない）。
+        // 万一来た場合に「場所が使えない」と説明するのは正しい。
+        assert_eq!(
+            SearchUnsupportedReason::of(&cloud, &SearchQuery::new("report")),
+            SearchUnsupportedReason::Base
+        );
+        // 非クラウド基底では、`content:` 付きでも理由は場所側。ローカルの内容検索は
+        // 既定バックエンドが引き受けるので、ここへ来るのは走査できない基底に限られる。
+        let relative = VirtualPath::Physical(PathBuf::from(r"work\sub"));
+        assert_eq!(
+            SearchUnsupportedReason::of(
+                &relative,
+                &SearchQuery::parse_omnibar_text("content:needle")
+            ),
+            SearchUnsupportedReason::Base
+        );
+    }
 
     /// 拡張子 `zip` だけを受け持つ最小 provider。`open_archive_fs` は provider を
     /// 「選ぶ」だけで中身は読まないため、読み取り系は呼ばれない。
