@@ -1111,6 +1111,12 @@ fn apply_display_geometry(
     // サイズだけ変わるときのスクロールアンカー（上端に見えている項目）。モードが変わるときは
     // 先頭へ戻すので採らない。
     let anchor = (!mode_changed).then(|| state.layouter.visible_range().0);
+    // グリッドには見出しが無い（#880）ので、モードが変わったら見出しのキーボードフォーカス
+    // （#1292）は捨てる。`group_focus::focused` はグリッドで `None` を返すが、生の値は残るため、
+    // 詳細表示へ戻したときに古い見出しフォーカスが**復活してしまう**。
+    if mode_changed {
+        let _ = group_focus::clear(state);
+    }
     state.mode = mode;
     state.icon_size = icon_size;
     // グリッドで枠の一辺が変わったときだけ旧サムネイルを解放する。詳細表示はサムネイルを描かない
