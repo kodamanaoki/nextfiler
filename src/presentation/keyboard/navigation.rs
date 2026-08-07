@@ -1115,7 +1115,10 @@ mod tests {
         // 並びに含まれない立ち寄り先（畳んだツリー・閉じたペイン・未生成のバー）も同じ扱い。
         let cycle = TabCycle::new(false, false, 2);
         assert_eq!(cycle.next(Some(TabStop::Tree)), Some(TabStop::Pane(0)));
-        assert_eq!(cycle.next(Some(TabStop::CommandBar)), Some(TabStop::Pane(0)));
+        assert_eq!(
+            cycle.next(Some(TabStop::CommandBar)),
+            Some(TabStop::Pane(0))
+        );
         assert_eq!(cycle.next(Some(TabStop::Pane(9))), Some(TabStop::Pane(0)));
     }
 
@@ -1169,7 +1172,9 @@ mod tests {
         for (index, handle) in [list0, list1].into_iter().enumerate() {
             let mut lv = MockListView::new();
             lv.handle = handle;
-            state.ui.pane_manager.panes[index].active_tab_mut().list_view = Some(Box::new(lv));
+            state.ui.pane_manager.panes[index]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
         }
 
         let cases: &[(windows::Win32::Foundation::HWND, Option<TabStop>, &str)] = &[
