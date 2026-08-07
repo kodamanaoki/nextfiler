@@ -173,8 +173,12 @@ impl RowDecorator for FileColorDecorator {
         };
         // ディレクトリは拡張子を持ち得る（`foo.bak\`）が、グループ分けは中身の種別を表すもの
         // なので付けない。検索の `type=` フィルタが `!item.is_dir()` を課すのと同じ判断。
+        //
+        // 拡張子は `path` ではなく実名から取る（[`FileItem::extension_str`]）。Google Drive / Box は
+        // `path` が `gdrive://{id}` / `box://{id}` の不透明 ID で拡張子を持たず、`path` を見ると
+        // これらの FS のファイルが**丸ごと無色**になる。
         if !item.is_dir()
-            && let Some(ext) = item.path.extension().and_then(|e| e.to_str())
+            && let Some(ext) = item.extension_str()
             && let Some(color) = table.color_for_extension(ext)
         {
             roles.text_color = Some(color.0);
@@ -253,17 +257,22 @@ mod tests {
         ColorTokens::new(dark, AccentColors::DEFAULT)
     }
 
+    /// ローカル FS の項目（`path` の末尾が `name` と一致する）。
     fn item(name: &str, file_type: FileType, attributes: u32) -> FileItem {
-        let mut item = FileItem::new(
+        item_at(name, &format!("C:\\dir\\{name}"), file_type, attributes)
+    }
+
+    /// `name` と `path` を独立に与える。フラット ID の FS（`gdrive://` / `box://`）のように、
+    /// パスから実名を復元できない項目を組み立てるため。
+    fn item_at(name: &str, path: &str, file_type: FileType, attributes: u32) -> FileItem {
+        FileItem::new(
             name.to_string(),
-            PathBuf::from(format!("C:\\dir\\{name}")),
+            PathBuf::from(path),
             file_type,
             0,
             None,
             attributes,
-        );
-        item.name = name.to_string();
-        item
+        )
     }
 
     fn decorate(state: &FileColorState, item: &FileItem) -> ItemRoles {
@@ -382,6 +391,39 @@ mod tests {
         assert_eq!(
             decorate(&state, &item("SETUP.EXE", FileType::File, 0)).text_color,
             Some(expected)
+        );
+    }
+
+    #[test]
+    fn flat_id_filesystems_are_colored_by_display_name() {
+        // Google Drive / Box の `path` は `gdrive://{id}` / `box://{id}` という不透明 ID で、
+        // 拡張子を持たない。`path` から拡張子を取る実装ではこれらの FS のファイルが丸ごと
+        // 無色になる（PR#1285 レビュー P2）。判定は実名（`name`）から行う。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        let document = to_colorref(DEFAULT_COLORS[5].1).0; // Document / ライト
+        for path in ["gdrive://1a2B3c4D5e", "box://1234567890"] {
+            assert_eq!(
+                decorate(&state, &item_at("report.pdf", path, FileType::File, 0)).text_color,
+                Some(document),
+                "{path} が実名で色分けされない"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_id_path_is_never_read_as_an_extension() {
+        // 逆向きの守り: ID に `.` が紛れ込んでも、それを拡張子と誤読して色を付けない。
+        // 実名に拡張子が無ければ無色が正しい。
+        let state = FileColorState::new();
+        state.refresh(&tokens(false), &default_config());
+        assert_eq!(
+            decorate(
+                &state,
+                &item_at("README", "gdrive://abc.exe", FileType::File, 0)
+            )
+            .text_color,
+            None
         );
     }
 
