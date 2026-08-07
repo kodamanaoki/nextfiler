@@ -55,6 +55,9 @@ pub mod glyph {
     pub const SHOW_HIDDEN: u16 = 0xE890;
     /// 下向きシェブロン（`ChevronDown`）。DriveBar のドロップダウン記号（#832）。
     pub const CHEVRON_DOWN: u16 = 0xE70D;
+    /// 上向きシェブロン（`ChevronUp`）。[`CHEVRON_DOWN`] と対。自前ポップアップメニューが
+    /// 画面に収まらないときのスクロール矢印（#853）。
+    pub const CHEVRON_UP: u16 = 0xE70E;
     /// 左向きシェブロン（`ChevronLeft`）。タブバーの横スクロール（#1257）。
     pub const CHEVRON_LEFT: u16 = 0xE76B;
     /// 右向きシェブロン（`ChevronRight`）。[`CHEVRON_LEFT`] と対。
@@ -90,6 +93,9 @@ pub mod glyph {
     pub const TERMINAL: u16 = 0xE756;
     /// 追加（`Add`＝＋）。タブバー右端の新規タブボタン（#679）。
     pub const ADD: u16 = 0xE710;
+    /// チェックマーク（`CheckMark`）。自前ポップアップメニューのチェック項目（#853）。
+    /// 標準メニューの `MF_CHECKED` が描いていた印を、アイコン列の同じ位置へ自前で置く。
+    pub const CHECK: u16 = 0xE73E;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。

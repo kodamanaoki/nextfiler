@@ -10,6 +10,7 @@
 //! 対象ビューへ送って駆動する。ドラッグ中のカーソルは OLE 既定（返した `DROPEFFECT` に追従して
 //! コピー／移動／禁止が自動表示される）に委ねるため、自前のカーソル制御は行わない。
 
+use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
 use crate::presentation::itemviews::item_list_view::{
     send_external_drag_leave, send_external_drag_over,
@@ -100,17 +101,20 @@ impl ExternalDropTarget {
         shift: bool,
     ) -> bool {
         let effect: Option<DropEffectKind> = if right {
-            let allow_link = self
+            let (allow_link, style) = self
                 .with_state(|_p, state| {
-                    FileOperationController::drop_effect_at(
-                        state, self.view, client.x, client.y, true, true,
+                    (
+                        FileOperationController::drop_effect_at(
+                            state, self.view, client.x, client.y, true, true,
+                        )
+                        .is_some(),
+                        MenuPopupStyle::from_theme(&state.ui.theme_state.theme),
                     )
-                    .is_some()
                 })
-                .unwrap_or(false);
-            unsafe { GetParent(self.view) }
-                .ok()
-                .and_then(|p| FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link))
+                .map_or((false, None), |(allow, style)| (allow, Some(style)));
+            unsafe { GetParent(self.view) }.ok().and_then(|p| {
+                FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link, style)
+            })
         } else {
             // 修飾キーから内部 D&D と同じ判定（可否・既定 move/copy を含む）で効果を求める。
             self.with_state(|_p, state| {
@@ -300,18 +304,23 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         // 効果の決定: 右ドラッグはドロップ時メニュー、左ドラッグは修飾キー。メニューが返した効果を
         // handle_external_drop へ修飾キー相当（ctrl/shift）に翻訳して渡す。
         let modifiers: Option<(bool, bool)> = if right {
-            let allow_link = self
+            let (allow_link, style) = self
                 .with_state(|_p, state| {
                     let paths = self.paths.borrow();
-                    FileOperationController::external_drop_effect_at(
-                        state, self.view, client.x, client.y, true, true, &paths,
+                    (
+                        FileOperationController::external_drop_effect_at(
+                            state, self.view, client.x, client.y, true, true, &paths,
+                        )
+                        .is_some(),
+                        MenuPopupStyle::from_theme(&state.ui.theme_state.theme),
                     )
-                    .is_some()
                 })
-                .unwrap_or(false);
+                .map_or((false, None), |(allow, style)| (allow, Some(style)));
             unsafe { GetParent(self.view) }
                 .ok()
-                .and_then(|p| FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link))
+                .and_then(|p| {
+                    FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link, style)
+                })
                 .map(modifiers_for)
         } else {
             Some((

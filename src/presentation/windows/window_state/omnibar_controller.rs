@@ -317,10 +317,16 @@ impl OmnibarController {
             return;
         };
         // アイコン（#678）はテーマ追従色・DPI スケール 16px。ハイコントラストでは付かない（#1110）。
-        let mut builder = builder.with_icon_style(MenuIconStyle::from_tokens(
-            state.ui.theme_state.theme.colors(),
-            state.ui.theme_state.theme.scale(16),
-        ));
+        let mut builder = builder
+            .with_icon_style(MenuIconStyle::from_tokens(
+                state.ui.theme_state.theme.colors(),
+                state.ui.theme_state.theme.scale(16),
+            ))
+            .with_style(
+                crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
+                    &state.ui.theme_state.theme,
+                ),
+            );
         if children.entries.is_empty() {
             builder = builder.add_disabled_item(0, &crate::fl!("breadcrumb-flyout-empty"));
         }

@@ -569,6 +569,11 @@ impl StatusUiController {
         let Ok(mut menu) = MenuBuilder::new_popup() else {
             return;
         };
+        menu = menu.with_style(
+            crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
+                &state.ui.theme_state.theme,
+            ),
+        );
         for (id, enabled) in items {
             let text = commands::display_name(id);
             menu = if enabled {

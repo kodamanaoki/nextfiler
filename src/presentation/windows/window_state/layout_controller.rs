@@ -227,8 +227,11 @@ impl LayoutController {
         let bar_colors = state.ui.theme_state.theme.command_bar_colors();
         let drive_colors = state.ui.theme_state.theme.drive_bar_colors();
         let dpi = state.ui.theme_state.theme.dpi;
+        let menu_style = crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
+            &state.ui.theme_state.theme,
+        );
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
-            tb.apply_theme(bar_colors, drive_colors, dpi, ui_font);
+            tb.apply_theme(bar_colors, drive_colors, menu_style, dpi, ui_font);
             tb.set_mica_active(mica_active);
         }
 

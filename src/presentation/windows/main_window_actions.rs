@@ -200,6 +200,7 @@ impl MainWindowActions {
 
                 // ポップアップメニューを作成
                 use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+                use crate::presentation::components::popup_menu::MenuPopupStyle;
                 use crate::presentation::glyph_icon::glyph;
                 // アイコン（#678）はテーマ追従色（text_primary）・DPI スケール 16px で描く。
                 // ハイコントラストでは `None`（アイコンなし, #1110）。メニューは開くたびに
@@ -209,7 +210,11 @@ impl MainWindowActions {
                     state.ui.theme_state.theme.scale(16),
                 );
                 if let Ok(builder) = MenuBuilder::new_popup() {
-                    let builder = builder.with_icon_style(icon_style);
+                    // Windows 11 スタイルの自前ポップアップ（#853）で出す。サブメニューは
+                    // 親のスタイルを引き継ぐので、ここだけに与えればよい。
+                    let builder = builder
+                        .with_icon_style(icon_style)
+                        .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
                     let mut builder = if has_selection {
                         // 選択あり: ファイル操作メニュー
                         let builder = builder
@@ -400,7 +405,9 @@ impl MainWindowActions {
                     if has_selection
                         && !is_pinned_listing
                         && let Some(paths) = FileOperationController::drag_source_local_paths(state)
-                        && let Ok(sub) = MenuBuilder::new_popup()
+                        // シェルが `HMENU` へ直接埋める中身は項目モデルを持たないため、
+                        // このサブメニューだけは標準メニューで開く（#853 / #797）。
+                        && let Ok(sub) = MenuBuilder::new_popup().map(MenuBuilder::mark_os_populated)
                     {
                         if let Some(scm) = ShellContextMenu::query(&paths, sub.h_menu, 0) {
                             builder = builder
@@ -485,8 +492,11 @@ impl MainWindowActions {
 
                 if let Some((cmd_id, label)) = menu_item {
                     use crate::presentation::components::menu_builder::MenuBuilder;
+                    use crate::presentation::components::popup_menu::MenuPopupStyle;
                     if let Ok(builder) = MenuBuilder::new_popup() {
-                        let builder = builder.add_item(cmd_id, &label);
+                        let builder = builder
+                            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
+                            .add_item(cmd_id, &label);
                         if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y) {
                             let _ = DestroyMenu(builder.build());
                             if cmd != 0 {
@@ -524,6 +534,7 @@ impl MainWindowActions {
         point: POINT,
     ) {
         use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
         use crate::presentation::itemviews::columns::{self, ColumnId};
 
         // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
@@ -543,6 +554,7 @@ impl MainWindowActions {
         // ときはここも手編集が要る。将来 #836 の可視カラム拡張時に `columns::toggleable_columns()` を
         // 走査してメニューを組み立てる形へ寄せると、列追加がテーブル 1 行で完結するようになる。
         let builder = builder
+            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
             // Name は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
             .add_check_item(
                 menu::IDM_VIEW_COL_NAME,

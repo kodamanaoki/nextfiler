@@ -1,0 +1,295 @@
+//! Windows 11 スタイルの自前ポップアップメニュー（#853 / #678 Phase 2）。
+//!
+//! [`MenuBuilder`](super::menu_builder::MenuBuilder) の `show_popup` が `TrackPopupMenu` の
+//! 代わりに使う描画・操作系。標準メニューでは OS が持っていた見た目（角丸 8px・Acrylic・
+//! 広い余白・角丸ホバー）と操作（↑↓/Enter/Esc/アクセラレータ・サブメニュー・スクロール）を
+//! 自前で持ち直す。
+//!
+//! # 責務の分かれ方
+//!
+//! | モジュール | 持つもの |
+//! | --- | --- |
+//! | [`layout`] | 寸法・配置・キーボード送り（**HWND も DC も出てこない純粋ロジック**） |
+//! | [`window`] | ウィンドウクラス・生成/破棄・`WM_PAINT` などの受け口 |
+//! | [`render`] | 1 枚の `WM_PAINT` の中身 |
+//! | [`session`] | ポップアップの入れ子と**自前モーダルループ**（入力の交通整理） |
+//! | [`accessible`] | 支援技術への公開（`WM_GETOBJECT`） |
+//!
+//! # シェルのサブメニューだけは標準メニューのまま
+//!
+//! `IContextMenu::QueryContextMenu`（#797）はシェル拡張のオーナードロー項目と遅延生成の
+//! サブメニューを `HMENU` へ直接埋め、その描画は**メニューモーダルループが配る**
+//! `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` に依存している。自前ウィンドウでは
+//! これを供給できないため、[`PopupItemKind::OsSubmenu`] だけは `TrackPopupMenu` で開く。
+//! Windows 11 自身も「その他のオプションを表示」で従来メニューへ落とすので、見た目の系譜も
+//! これで揃う。
+//!
+//! # ハイコントラスト
+//!
+//! 角丸も Acrylic も張らず、地・文字・選択はシステム配色（`COLOR_WINDOW` /
+//! `COLOR_HIGHLIGHT`）で描く。**アイコンは項目の状態に応じて色を変える**ので、静的な 1 色では
+//! 両状態を満たせず #1110 でアイコンごと落とした制約はここで解ける。
+
+pub(crate) mod accessible;
+pub(crate) mod layout;
+pub(crate) mod render;
+pub(crate) mod session;
+pub(crate) mod window;
+
+use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::UI::WindowsAndMessaging::HMENU;
+
+use crate::presentation::theme::{ColorTokens, Theme};
+
+/// ポップアップの描画に要るテーマ情報。
+///
+/// [`Theme`] そのものを持ち回さないのは、`MenuBuilder` が `WindowState` を借りずに使われる
+/// ところ（ドライブバー #832 など）があるため。`Copy` なので値のまま各所へ渡せる。
+#[derive(Clone, Copy)]
+pub struct MenuPopupStyle {
+    /// 配色トークン（ハイコントラストか否かもここが持つ）。
+    pub tokens: ColorTokens,
+    /// 描画先の DPI。寸法はすべてここから導出する。
+    pub dpi: u32,
+}
+
+impl MenuPopupStyle {
+    /// 現在のテーマからスタイルを取る。
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            tokens: *theme.colors(),
+            dpi: theme.dpi(),
+        }
+    }
+}
+
+/// ポップアップ 1 項目の中身。
+pub enum PopupItemKind {
+    /// コマンドを返す項目。選ばれると `id` が [`track`] の戻り値になる。
+    Command {
+        /// `MenuBuilder` へ渡されたコマンド id。
+        id: usize,
+    },
+    /// 自前描画のサブメニュー。
+    Submenu(Vec<PopupItem>),
+    /// 中身を OS（`IContextMenu`）が `HMENU` へ埋めたサブメニュー（#797）。
+    /// 開くときだけ `TrackPopupMenu` へ委ねる。
+    OsSubmenu(HMENU),
+    /// 区切り線。選択もホバーもしない。
+    Separator,
+}
+
+/// ポップアップ 1 項目。
+pub struct PopupItem {
+    /// 表示文言。
+    pub label: String,
+    /// 左のアイコン列に描く Fluent グリフ（#672）。`None` ならアイコン無し。
+    pub glyph: Option<u16>,
+    /// 選択できるか。偽なら淡色で描き、キーボードでも飛ばす。
+    pub enabled: bool,
+    /// チェック済みか。真ならアイコン列にチェックマークを描く
+    /// （[`glyph`](Self::glyph) より優先。標準メニューの `MF_CHECKED` と同じ位置）。
+    pub checked: bool,
+    /// 種別。
+    pub kind: PopupItemKind,
+}
+
+impl PopupItem {
+    /// 区切り線か。
+    fn is_separator(&self) -> bool {
+        matches!(self.kind, PopupItemKind::Separator)
+    }
+
+    /// サブメニュー（自前・OS 問わず）を持つか。
+    fn has_submenu(&self) -> bool {
+        matches!(
+            self.kind,
+            PopupItemKind::Submenu(_) | PopupItemKind::OsSubmenu(_)
+        )
+    }
+
+    /// キーボード／マウスで選べる項目か。
+    fn selectable(&self) -> bool {
+        !self.is_separator() && self.enabled
+    }
+}
+
+/// ポップアップを `anchor`（スクリーン座標）へ出し、選ばれたコマンド id を返す。
+///
+/// 戻り値は `TrackPopupMenu(TPM_RETURNCMD)` と同じ意味論で、**0 は「何も選ばれなかった」**。
+/// ウィンドウを作れなかったときだけ `None` を返す（呼び出し側は標準メニューへ落とす）。
+///
+/// `owner` は所有者ウィンドウ。OS のサブメニュー（#797）を開くときの `TrackPopupMenu` の
+/// オーナーにもなるため、シェルメニューを装着しているときはメッセージ転送を受ける
+/// メインウィンドウを渡すこと。
+///
+/// # Safety
+///
+/// UI スレッドから、有効な `owner` を渡して呼ぶこと。内部で自前のモーダルループを回すため、
+/// 呼び出し元のスタックが戻るのはメニューが閉じたあと（`TrackPopupMenu` と同じ）。
+pub unsafe fn track(
+    items: &[PopupItem],
+    style: MenuPopupStyle,
+    owner: HWND,
+    anchor: (i32, i32),
+) -> Option<usize> {
+    unsafe { session::run(items, style, owner, anchor) }
+}
+
+/// ポップアップの配色。トークンからの導出規則をここ 1 か所に置く。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuColors {
+    /// 地の色。Acrylic が効いているときは塗らない。
+    pub background: COLORREF,
+    /// 外周 1px の枠。
+    pub border: COLORREF,
+    /// 通常項目の文字とアイコン。
+    pub text: COLORREF,
+    /// 無効項目の文字とアイコン。
+    pub text_disabled: COLORREF,
+    /// ホバー/選択中のバックプレート。
+    pub hover_fill: COLORREF,
+    /// ホバー/選択中の文字とアイコン。
+    pub hover_text: COLORREF,
+    /// 区切り線。
+    pub separator: COLORREF,
+    /// ハイコントラストか。角丸・Acrylic を張るかの判断に使う。
+    pub high_contrast: bool,
+}
+
+impl MenuColors {
+    /// カラートークンから配色を導出する。
+    ///
+    /// ライト/ダークのホバーは Fluent の `SubtleFillSecondary`（地の数階調ずれた淡色）で、
+    /// 文字色は据え置き。**ハイコントラストだけは選択の地が `COLOR_HIGHLIGHT` へ跳ぶ**ので
+    /// 文字とアイコンも `COLOR_HIGHLIGHTTEXT` へ差し替える。この出し分けができることが、
+    /// 自前ポップアップにしてハイコントラストでもアイコンを出せるようになった理由（#1110）。
+    pub fn from_tokens(t: &ColorTokens) -> Self {
+        Self {
+            background: t.solid_background_base,
+            border: t.control_stroke_default,
+            text: t.text_primary,
+            text_disabled: t.text_disabled,
+            hover_fill: if t.high_contrast {
+                t.selection_fill
+            } else {
+                t.subtle_fill_secondary
+            },
+            hover_text: if t.high_contrast {
+                t.selection_text
+            } else {
+                t.text_primary
+            },
+            separator: t.divider_stroke_default,
+            high_contrast: t.high_contrast,
+        }
+    }
+
+    /// `enabled` / `selected` の組から文字・アイコンの色を選ぶ。
+    pub fn foreground(&self, enabled: bool, selected: bool) -> COLORREF {
+        if !enabled {
+            self.text_disabled
+        } else if selected {
+            self.hover_text
+        } else {
+            self.text
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::theme::{AccentColors, SystemColors};
+
+    /// ハイコントラスト「砂漠」に近い合成システム配色（`menu_builder` のテストと同じ値）。
+    fn high_contrast_sys() -> SystemColors {
+        SystemColors {
+            window: COLORREF(0x00_FF_FF_FF),
+            window_text: COLORREF(0x00_3D_3D_3D),
+            highlight: COLORREF(0x00_09_39_90),
+            highlight_text: COLORREF(0x00_FF_FF_FF),
+            gray_text: COLORREF(0x00_A0_A0_A0),
+            hotlight: COLORREF(0x00_00_66_00),
+        }
+    }
+
+    /// `COLORREF`（0x00BBGGRR）の相対輝度。
+    fn luminance(c: COLORREF) -> f64 {
+        let channel = |v: u32| {
+            let s = (v & 0xFF) as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let r = channel(c.0);
+        let g = channel(c.0 >> 8);
+        let b = channel(c.0 >> 16);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// WCAG のコントラスト比。
+    fn contrast(a: COLORREF, b: COLORREF) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        let (hi, lo) = if x > y { (x, y) } else { (y, x) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn high_contrast_flips_the_foreground_with_the_selection() {
+        // 受け入れ条件の核心（#1110 の解消）: ハイコントラストでは選択中の地が
+        // `COLOR_HIGHLIGHT` へ跳ぶので、文字とアイコンも `COLOR_HIGHLIGHTTEXT` へ移す。
+        // ここを 1 色に固定すると、選択中か非選択のどちらかでアイコンが読めなくなる。
+        let tokens = ColorTokens::high_contrast(high_contrast_sys());
+        let colors = MenuColors::from_tokens(&tokens);
+        assert!(colors.high_contrast);
+        assert_eq!(colors.foreground(true, false), tokens.text_primary);
+        assert_eq!(colors.foreground(true, true), tokens.selection_text);
+        assert_eq!(colors.hover_fill, tokens.selection_fill);
+
+        // 両状態ともコントラストが確保されていること（4.5:1 = WCAG AA）。
+        assert!(
+            contrast(colors.foreground(true, false), colors.background) >= 4.5,
+            "非選択"
+        );
+        assert!(
+            contrast(colors.foreground(true, true), colors.hover_fill) >= 4.5,
+            "選択中"
+        );
+    }
+
+    #[test]
+    fn light_and_dark_keep_one_foreground_across_states() {
+        // ライト/ダークのホバーは地の数階調ずれた淡色なので、文字色は据え置きで足りる。
+        for is_dark in [false, true] {
+            let tokens = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            let colors = MenuColors::from_tokens(&tokens);
+            assert!(!colors.high_contrast, "is_dark={is_dark}");
+            assert_eq!(colors.foreground(true, false), tokens.text_primary);
+            assert_eq!(colors.foreground(true, true), tokens.text_primary);
+            assert_eq!(colors.hover_fill, tokens.subtle_fill_secondary);
+
+            // ホバー地の上でも本文コントラストを保てていること。
+            assert!(
+                contrast(colors.foreground(true, true), colors.hover_fill) >= 4.5,
+                "is_dark={is_dark}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_items_use_the_disabled_token_in_every_theme() {
+        for tokens in [
+            ColorTokens::new(false, AccentColors::DEFAULT),
+            ColorTokens::new(true, AccentColors::DEFAULT),
+            ColorTokens::high_contrast(high_contrast_sys()),
+        ] {
+            let colors = MenuColors::from_tokens(&tokens);
+            // 無効項目は選択状態に関わらず淡色（無効項目はそもそも選択できない）。
+            assert_eq!(colors.foreground(false, false), tokens.text_disabled);
+            assert_eq!(colors.foreground(false, true), tokens.text_disabled);
+        }
+    }
+}

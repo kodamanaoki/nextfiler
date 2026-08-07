@@ -1065,6 +1065,9 @@ acc-name-preview-pane = Preview
 # Name of the column header band exposed by the UI Automation provider (#1223). The individual
 # headings reuse the column labels (label-col-*); this names the band that groups them.
 acc-name-column-header = Column headers
+# Name of the custom-drawn popup menu itself (#853). Replacing the standard menu drops the name
+# the OS used to supply, so it is provided here as the window title.
+acc-name-menu = Menu
 # Default action reported for a row (Enter / double click).
 acc-action-open = Open
 # Default actions reported for items on the custom-drawn bars (#1222). Assistive technology reads
