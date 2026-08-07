@@ -35,7 +35,7 @@ pub mod watcher;
 
 pub use archive_format::ArchiveFormat;
 pub use archive_provider::{ArchiveEntry, ArchiveFileSystemFactory, ArchiveProvider};
-pub use search_backend::SearchBackendProvider;
+pub use search_backend::{SearchBackendProvider, SearchBaseResolver};
 
 #[cfg(test)]
 mod tests {

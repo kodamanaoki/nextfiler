@@ -465,6 +465,12 @@ error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
 error-title-default = Error
 error-unsupported = Unsupported operation.
+# Why a search:// location cannot run (#652). The presentation layer picks the reason and the
+# chosen sentence is substituted as-is (an AppError variant can only carry one key).
+# Toasts are a single 320-logical-px line with end ellipsis; keep these short.
+error-search-unsupported = {$message}
+search-unsupported-cloud-content = Content search is unavailable here
+search-unsupported-base = Cannot search from this location
 error-overwrite-unsupported = Cannot overwrite { $name } because the destination does not support overwriting. Copy or move it under a different name, or delete the destination item first.
 error-external-open = Could not open with an external app ({$scheme}). Check that the corresponding app is installed.
 error-external-open-unavailable = Could not determine a URL to open this file with.

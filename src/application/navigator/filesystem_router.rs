@@ -790,6 +790,134 @@ mod tests {
         }
     }
 
+    // ─── 検索（search://）の基底解決（#652）──────────────────────────────
+
+    /// クラウドフォルダーを基底にした `search://` が、そのサービスの FS で走査されること。
+    ///
+    /// 検索バックエンドは基底 FS を**このレジストリへ戻って**解決する。配線が切れていると
+    /// 「この場所では検索できません」に落ちるので、結果が返ることまで見る。
+    #[test]
+    fn search_with_cloud_base_walks_the_cloud_filesystem() {
+        use crate::domain::file_system::{FileItem, FileType, collect_directory};
+        use crate::domain::virtual_path::SearchQuery;
+
+        let base_url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
+        let cloud = Arc::new(MockFileSystem::new(vec![]));
+        cloud.set_directory_listing(
+            PathBuf::from(base_url),
+            vec![
+                FileItem::new(
+                    "report.txt".to_string(),
+                    PathBuf::from(format!("{base_url}/report.txt")),
+                    FileType::File,
+                    1,
+                    None,
+                    0,
+                ),
+                FileItem::new(
+                    "notes.md".to_string(),
+                    PathBuf::from(format!("{base_url}/notes.md")),
+                    FileType::File,
+                    1,
+                    None,
+                    0,
+                ),
+            ],
+        );
+
+        let mut router = make_router(Some(cloud));
+        let local = router.local_fs();
+        let path = VirtualPath::Search {
+            base: Box::new(VirtualPath::SharePoint {
+                url: base_url.to_string(),
+            }),
+            query: SearchQuery::new("report"),
+        };
+        let search_fs = router
+            .resolve(&path, &local, &dummy_physical())
+            .expect("クラウド基底の検索が解決できるべき");
+        let items =
+            collect_directory(search_fs.as_ref(), &PathBuf::from(path.to_canonical_url())).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["report.txt"]);
+    }
+
+    /// 未ログインのクラウドを基底にした検索は、**そのフォルダーを直接開いたときと同じエラー**に
+    /// なる（#652）。ここが `SearchUnsupported` に化けると、「ログインしてください」ではなく
+    /// 「この場所では検索できません」と案内してしまい、利用者の次の一手が変わる。
+    #[test]
+    fn search_with_unauthenticated_cloud_base_reports_the_cloud_error() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let base = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+        };
+        // 基底を直接解決したときのエラーと、検索経由のエラーが同種であること。
+        let direct = router
+            .resolve(&base, &local, &dummy_physical())
+            .err()
+            .expect("未ログインでは解決できない");
+        assert!(matches!(direct, AppError::SharePointError(_)));
+
+        let path = VirtualPath::Search {
+            base: Box::new(base),
+            query: SearchQuery::new("report"),
+        };
+        let via_search = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("未ログインでは検索も解決できない");
+        assert!(
+            matches!(via_search, AppError::SharePointError(_)),
+            "認証誘導はナビゲーションと同じ見え方にすべき。got {via_search:?}"
+        );
+    }
+
+    /// クラウド基底の内容検索（`content:`）は、条件を黙って落とさずに非対応として返る（#652）。
+    #[test]
+    fn search_with_cloud_base_and_content_query_is_reported_unsupported() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        // 認証済み相当（FS 投入済み）でも、条件そのものが非対応。
+        let mut router = make_router(Some(Arc::new(MockFileSystem::new(vec![]))));
+        let local = router.local_fs();
+        let path = VirtualPath::Search {
+            base: Box::new(VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+            }),
+            query: SearchQuery::parse_omnibar_text("content:needle"),
+        };
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("クラウド基底の内容検索は非対応");
+        assert!(
+            matches!(err, AppError::SearchUnsupported(_)),
+            "非対応は専用エラーで説明すべき。got {err:?}"
+        );
+    }
+
+    /// 走査できない基底（相対パス等）は非対応として返る。旧実装の生の `InvalidPath` から
+    /// 説明付きの [`AppError::SearchUnsupported`] へ移した経路の回帰。
+    #[test]
+    fn search_with_unsupported_base_is_reported_unsupported() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from(r"work\sub"))),
+            query: SearchQuery::new("report"),
+        };
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("相対パス基底は非対応");
+        assert!(matches!(err, AppError::SearchUnsupported(_)), "got {err:?}");
+    }
+
     /// WebDAV は他スキームのプロバイダーに横取りされないこと（先頭一致の順序回帰）。
     #[test]
     fn webdav_is_not_captured_by_local_provider() {
