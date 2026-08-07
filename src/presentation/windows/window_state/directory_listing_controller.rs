@@ -11,6 +11,43 @@ use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::HWND;
 
+/// 一覧モデルへ差す行装飾器（#887 の拡張点）一式。
+///
+/// 装飾器は `state` から取り出すが、モデルを組む時点では pane を可変借用している。まとめて
+/// 先に取り出しておくための入れ物で、**装飾器を足すときはここだけを直せば
+/// [`build_list_model`](DirectoryListingController::build_list_model) の全呼び出しに行き渡る**
+/// （呼び出しごとに引数を足すと、増やすたびに 4 か所を直すことになり、片方を忘れると
+/// 「あるフォルダーの開き方でだけ装飾が効かない」形で静かに壊れる）。
+struct RowDecorators {
+    /// 切り取り中の項目を薄表示にする（#872）。
+    cut: crate::presentation::itemviews::clipboard::CutDecorator,
+    /// 拡張子グループごとの文字色と、隠しファイルの淡色表示（#865）。
+    file_colors: crate::presentation::itemviews::file_colors::FileColorDecorator,
+}
+
+impl RowDecorators {
+    /// pane を可変借用する前に、`state` から共有ハンドルを取り出す（いずれも `Arc` の clone）。
+    fn collect(state: &WindowState) -> Self {
+        Self {
+            cut: state.ui.clipboard.decorator(),
+            file_colors: state.ui.file_colors.decorator(),
+        }
+    }
+
+    /// [`FileItemModel::set_decorators`] へ渡す形へ畳む。
+    ///
+    /// 色分けを先、切り取り薄表示を後に置く。両者が触る `ItemRoles` のフィールドは
+    /// `text_color` と `dimmed` で重ならない（隠しファイルと切り取りはどちらも `dimmed` を
+    /// 立てるだけで、消し合わない）ため結果は順序に依らないが、「地の色 → その上の状態表現」
+    /// という読み順に合わせておく。
+    fn into_vec(self) -> Vec<std::sync::Arc<dyn crate::application::item_model::RowDecorator>> {
+        vec![
+            std::sync::Arc::new(self.file_colors),
+            std::sync::Arc::new(self.cut),
+        ]
+    }
+}
+
 /// 列挙が確定した一覧 `items` と表示先 `path` から、ビュー内プレースホルダー（#897）の状態を決める。
 ///
 /// 中身の有無は `..`（ParentDir）を除いて数える。ローカル FS の一覧は空フォルダーでも `..` を
@@ -74,7 +111,7 @@ impl DirectoryListingController {
         items: Vec<FileItem>,
         path: &VirtualPath,
         saved_sort: Option<(SortRole, bool)>,
-        cut_decorator: crate::presentation::itemviews::clipboard::CutDecorator,
+        decorators: RowDecorators,
     ) -> Box<dyn ItemModel> {
         let location_base = path
             .search_base()
@@ -88,8 +125,7 @@ impl DirectoryListingController {
                 model.set_sort(role, descending);
             }
         }
-        // 切り取り中の項目を薄表示にする装飾（#872）。カット中でなければ集合は空で無装飾。
-        model.set_decorator(Some(std::sync::Arc::new(cut_decorator)));
+        model.set_decorators(decorators.into_vec());
         Box::new(model)
     }
 
@@ -400,8 +436,9 @@ impl DirectoryListingController {
         // #478: 保存済みソートの解決には config_repository（＝state 不変借用）が要るが、直後に
         // pane を可変借用するため、Arc を先に clone して借用を切っておく（clone は refcount++ で安価）。
         let config_repo = state.services.config_repository.clone();
-        // #872: 切り取り薄表示の装飾ハンドルも、pane を可変借用する前に取り出しておく。
-        let cut_decorator = state.ui.clipboard.decorator();
+        // #887: 行装飾器（切り取り薄表示 #872 / 拡張子色 #865）も、pane を可変借用する前に
+        // 取り出しておく。
+        let decorators = RowDecorators::collect(state);
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             // 新しいモデルで一覧を差し替えるので、進行中の背景ソートは陳腐化する（#540 経路B）。
@@ -447,7 +484,7 @@ impl DirectoryListingController {
                     items,
                     &current_path,
                     saved_sort,
-                    cut_decorator,
+                    decorators,
                 ));
 
                 // 復帰先は**モデル反映後の表示順**で決める。保存済みソート（#478）は
@@ -666,7 +703,7 @@ impl DirectoryListingController {
                 .get_current_path()
                 .clone();
             let saved_sort = DirectoryListingController::resolve_saved_sort(state, &current_path);
-            let cut_decorator = state.ui.clipboard.decorator();
+            let decorators = RowDecorators::collect(state);
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
@@ -678,7 +715,7 @@ impl DirectoryListingController {
                     items,
                     &current_path,
                     saved_sort,
-                    cut_decorator,
+                    decorators,
                 );
                 lv.set_model(model);
                 // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
@@ -856,8 +893,9 @@ impl DirectoryListingController {
             (None, None, None, None)
         };
 
-        // #872: 切り取り薄表示の装飾ハンドルを、pane を可変借用する前に取り出しておく。
-        let cut_decorator = state.ui.clipboard.decorator();
+        // #887: 行装飾器（切り取り薄表示 #872 / 拡張子色 #865）を、pane を可変借用する前に
+        // 取り出しておく。
+        let decorators = RowDecorators::collect(state);
         let pane = &mut state.ui.pane_manager.panes[pane_idx];
         let tab = &mut pane.tabs[tab_idx];
         let Some(lv) = tab.list_view.as_ref() else {
@@ -893,13 +931,13 @@ impl DirectoryListingController {
                     items,
                     &commit.path,
                     saved_sort,
-                    cut_decorator,
+                    decorators,
                 ),
                 None => DirectoryListingController::build_list_model(
                     items,
                     tab.navigator.get_current_path(),
                     saved_sort,
-                    cut_decorator,
+                    decorators,
                 ),
             };
             // #897: 初回バッチが着いた時点で「読み込み中」を畳む（Issue の「初回バッチ未着の

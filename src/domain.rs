@@ -10,6 +10,8 @@ pub mod fs_boundary_path;
 
 pub mod file_system;
 pub use file_system::*;
+pub mod file_type_group;
+pub use file_type_group::FileTypeGroup;
 pub mod job_ui;
 pub use job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,

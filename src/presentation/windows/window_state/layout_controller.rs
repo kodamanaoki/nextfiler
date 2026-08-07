@@ -50,6 +50,19 @@ impl LayoutController {
             dark_mode::flush_menu_themes();
         }
 
+        // 拡張子別色分け（#865）の色表を、確定したトークンと現在の設定から組み直す。ここへ相乗り
+        // するのは、テーマ変更（`WM_SETTINGCHANGE`）と設定変更（`AppMessage::SettingsChanged`）が
+        // どちらもこの関数を通るため——フックが 1 か所で済み、片方だけ古い色が残る事故が起きない。
+        // 各モデルの装飾器は `Arc` で同じ表を見ているので、モデルの作り直しは不要
+        // （この関数の末尾で走る再描画に新しい色が乗る）。
+        if let Some(repo) = &state.services.config_repository {
+            let config = repo.load();
+            state
+                .ui
+                .file_colors
+                .refresh(state.ui.theme_state.theme.colors(), &config);
+        }
+
         // ダイアログ群（#903）はメインウィンドウの `Theme` を持たないため、設定モードと
         // アクセントをここから流し込む。実効モード（System の解決）はダイアログ側が
         // 表示のたびに読み直すので、ここでは設定値をそのまま渡せばよい。

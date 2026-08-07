@@ -18,6 +18,7 @@
 //! infrastructure 層（`SearchFileSystem`）が行う。
 
 use crate::domain::file_system::FileItem;
+use crate::domain::file_type_group::FileTypeGroup;
 use chrono::{Local, NaiveDate, TimeZone};
 use std::time::SystemTime;
 
@@ -36,76 +37,6 @@ const KEY_EMPTY: &str = "empty";
 /// [`KEY_EMPTY`] に指定できる唯一の値。将来 `empty:files`（0 バイトファイル）等を足せるよう、
 /// 値を取る形にしておく（値が違えば条件なし扱い）。
 const EMPTY_VALUE_FOLDERS: &str = "folders";
-
-/// 拡張子グループ（`type=image` 等）。Dolphin の DolphinQuery 相当。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileTypeGroup {
-    Image,
-    Audio,
-    Video,
-    Document,
-    Archive,
-    /// フォルダーのみ
-    Folder,
-    /// フォルダー以外すべて
-    File,
-}
-
-impl FileTypeGroup {
-    /// URL / Omnibar での表記。
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Image => "image",
-            Self::Audio => "audio",
-            Self::Video => "video",
-            Self::Document => "document",
-            Self::Archive => "archive",
-            Self::Folder => "folder",
-            Self::File => "file",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "image" => Some(Self::Image),
-            "audio" => Some(Self::Audio),
-            "video" => Some(Self::Video),
-            "document" => Some(Self::Document),
-            "archive" => Some(Self::Archive),
-            "folder" => Some(Self::Folder),
-            "file" => Some(Self::File),
-            _ => None,
-        }
-    }
-
-    /// このグループに属する拡張子（小文字・ドットなし）。
-    /// `Folder` / `File` は拡張子ではなく項目の種別で判定するため空。
-    fn extensions(&self) -> &'static [&'static str] {
-        match self {
-            Self::Image => &[
-                "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "svg", "ico", "heic",
-                "heif", "avif", "psd", "raw", "cr2", "nef", "arw", "dng",
-            ],
-            Self::Audio => &[
-                "mp3", "wav", "flac", "aac", "m4a", "ogg", "oga", "opus", "wma", "aiff", "aif",
-                "alac", "mid", "midi",
-            ],
-            Self::Video => &[
-                "mp4", "m4v", "mkv", "avi", "mov", "wmv", "flv", "webm", "mpg", "mpeg", "mts",
-                "m2ts", "ts", "3gp",
-            ],
-            Self::Document => &[
-                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt",
-                "ods", "odp", "csv", "epub", "html", "htm", "xml", "json",
-            ],
-            Self::Archive => &[
-                "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "lzh",
-                "lha", "cab", "iso",
-            ],
-            Self::Folder | Self::File => &[],
-        }
-    }
-}
 
 /// `type` フィルタ。拡張子グループ指定と生の拡張子指定のどちらか。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,10 +87,12 @@ impl TypeFilter {
 }
 
 /// 項目の拡張子（小文字・ドットなし）。拡張子を持たなければ `None`。
+///
+/// 実名（`FileItem::name`）から取る（[`FileItem::extension_str`] 参照）。`path` から取ると
+/// Google Drive / Box のようなフラット ID の FS で `gdrive://{id}` を見ることになり、
+/// `type=pdf` が通常のファイルに一切一致しなくなる。
 fn extension_lower(item: &FileItem) -> Option<String> {
-    item.path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
+    item.extension_str().map(|e| e.to_lowercase())
 }
 
 /// 検索条件（`search://` URL のクエリ部）。
@@ -462,6 +395,32 @@ mod tests {
         // `type=archive` はグループ、`type=zip` は拡張子。両者は別条件として共存する。
         assert!(TypeFilter::parse("archive").unwrap().matches(&file("a.7z")));
         assert!(!TypeFilter::parse("zip").unwrap().matches(&file("a.7z")));
+    }
+
+    #[test]
+    fn type_filter_reads_the_extension_from_the_display_name() {
+        // Google Drive / Box は `path` が `gdrive://{id}` / `box://{id}` の不透明 ID で拡張子を
+        // 持たない。`path` から拡張子を取ると、これらの FS では `type=` が通常のファイルに
+        // 一切一致しなくなる（PR#1285 レビュー P2）。
+        let flat = |name: &str, path: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::File,
+                0,
+                None,
+                0,
+            )
+        };
+        let gdrive = flat("report.pdf", "gdrive://1a2B3c4D5e");
+        let boxed = flat("report.pdf", "box://1234567890");
+        for item in [&gdrive, &boxed] {
+            assert!(TypeFilter::parse("pdf").unwrap().matches(item));
+            assert!(TypeFilter::parse("document").unwrap().matches(item));
+        }
+        // ID に紛れ込んだ `.` を拡張子と誤読しない。
+        let misleading = flat("README", "gdrive://abc.pdf");
+        assert!(!TypeFilter::parse("pdf").unwrap().matches(&misleading));
     }
 
     // ===== 照合 =====

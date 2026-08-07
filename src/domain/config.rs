@@ -227,6 +227,10 @@ pub struct AppConfig {
     /// 知らせて何もしない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_commands: Option<Vec<UserCommandConfig>>,
+    /// 拡張子別の色分け表示（#865）。セクションごと無い旧 config は既定（内蔵パレットで
+    /// 色分け・隠しファイルは淡色）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_colors: Option<FileColorConfig>,
 }
 
 impl AppConfig {
@@ -297,6 +301,43 @@ impl AppConfig {
     /// パスで開く（従来の挙動）。`"home"` 以外の値（未知の文字列を含む）はすべて既定へ倒す。
     pub fn new_tab_opens_home(&self) -> bool {
         self.window.new_tab_location.as_deref() == Some(NEW_TAB_LOCATION_HOME)
+    }
+
+    /// 拡張子グループごとの色分け表示を行うか（#865）。**未設定は有効**（更新チェックと
+    /// 同じオプトアウト設定で、Issue の「既定のグループ/色セットを内蔵し」に対応する）。
+    pub fn file_colors_enabled(&self) -> bool {
+        self.file_colors
+            .as_ref()
+            .and_then(|c| c.enabled)
+            .unwrap_or(true)
+    }
+
+    /// 隠し属性の項目を淡色にするか（#865）。**未設定は有効**（Explorer 準拠）。
+    /// [`file_colors_enabled`](Self::file_colors_enabled) とは独立に効く。
+    pub fn dim_hidden_files(&self) -> bool {
+        self.file_colors
+            .as_ref()
+            .and_then(|c| c.dim_hidden)
+            .unwrap_or(true)
+    }
+
+    /// 指定テーマでの色の上書き（#865）。「グループ名 → `"#RRGGBB"`」。未設定なら空を返す。
+    ///
+    /// 値の妥当性（グループ名が実在するか・色が読めるか）はここでは判定しない。壊れた 1 行で
+    /// 他のグループまで落とさないよう、解釈は読み手が項目ごとに行う。
+    pub fn file_color_overrides(&self, dark: bool) -> &BTreeMap<String, String> {
+        static EMPTY: std::sync::LazyLock<BTreeMap<String, String>> =
+            std::sync::LazyLock::new(BTreeMap::new);
+        self.file_colors
+            .as_ref()
+            .and_then(|c| {
+                if dark {
+                    c.dark.as_ref()
+                } else {
+                    c.light.as_ref()
+                }
+            })
+            .unwrap_or(&EMPTY)
     }
 
     /// 登録済みビューアのコマンドライン前置き（#855）。未登録なら `None`。
@@ -592,6 +633,40 @@ pub struct UpdateCheckConfig {
     /// 書き換える。成否ではなく「試みた」時刻なので、オフラインでも更新される。
     #[serde(default)]
     pub last_checked: Option<String>,
+}
+
+/// 拡張子別の色分け表示（#865）。`[file_colors]` セクション。
+///
+/// 色は `"#RRGGBB"` の文字列で保持し、グループ名は [`FileTypeGroup::as_str`] の綴り
+/// （`executable` / `archive` / `image` / `video` / `audio` / `document`）をキーにする。
+///
+/// **enum も色も文字列で持つ**のは、未知のグループ名や壊れた色を 1 つ書いただけで
+/// `AppConfig` 全体のデシリアライズが失敗し、`ConfigRepository::load` が**設定をまるごと
+/// 既定へ戻して**しまうため（`last_compress_format` と同じ理由）。解釈できない項目は
+/// 読み手側が個別に無視し、他のグループの色と無関係な設定はそのまま生き残る。
+///
+/// [`FileTypeGroup::as_str`]: crate::domain::file_type_group::FileTypeGroup::as_str
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct FileColorConfig {
+    /// 拡張子グループごとに文字色を変えるか。`None`/未設定は**有効**（既定オン）。
+    /// `false` にすると [`light`](Self::light) / [`dark`](Self::dark) の上書きも含めて
+    /// 一切適用せず、テーマ既定の文字色一律に戻る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// 隠し属性（`FILE_ATTRIBUTE_HIDDEN`）の項目を淡色にするか。`None`/未設定は**有効**
+    /// （既定オン。Explorer 準拠）。[`enabled`](Self::enabled) とは独立で、色分けを切っても
+    /// 淡色表示だけ残せる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_hidden: Option<bool>,
+    /// ライトテーマでの色の上書き。「グループ名 → `"#RRGGBB"`」。書いたグループだけが
+    /// 内蔵既定を置き換える（未記載のグループは既定のまま）。
+    ///
+    /// BTreeMap でキー順を安定させ TOML 差分を抑える（`folder_views` と同じ理由）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<BTreeMap<String, String>>,
+    /// ダークテーマでの色の上書き。形式は [`light`](Self::light) と同じ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<BTreeMap<String, String>>,
 }
 
 /// 閲覧専用アプリ（ビューア）の登録（#855）。`[viewer]` セクション。
@@ -1398,6 +1473,88 @@ label = "旧ラベル"
         let folder = roundtrip_single_folder(path);
         let vpath = VirtualPath::from_string(&folder.path);
         assert!(vpath.is_smb(), "UNC path should be recognized as SMB");
+    }
+
+    #[test]
+    fn test_file_colors_defaults_when_section_absent() {
+        // #865: セクションごと無い旧 config は「内蔵パレットで色分け・隠しは淡色」。
+        let config = AppConfig::default();
+        assert!(config.file_colors_enabled());
+        assert!(config.dim_hidden_files());
+        assert!(config.file_color_overrides(false).is_empty());
+        assert!(config.file_color_overrides(true).is_empty());
+    }
+
+    #[test]
+    fn test_file_colors_toml_roundtrip() {
+        let config = AppConfig {
+            file_colors: Some(FileColorConfig {
+                enabled: Some(false),
+                dim_hidden: Some(true),
+                light: Some(BTreeMap::from([(
+                    "executable".to_string(),
+                    "#B3261E".to_string(),
+                )])),
+                dark: Some(BTreeMap::from([(
+                    "archive".to_string(),
+                    "#D9A6F2".to_string(),
+                )])),
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(toml_str.contains("[file_colors]"), "{toml_str}");
+        assert!(toml_str.contains("[file_colors.light]"), "{toml_str}");
+        let parsed: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(parsed.file_colors, config.file_colors);
+        assert!(!parsed.file_colors_enabled());
+        assert!(parsed.dim_hidden_files());
+        assert_eq!(
+            parsed
+                .file_color_overrides(true)
+                .get("archive")
+                .map(String::as_str),
+            Some("#D9A6F2")
+        );
+        // 逆のテーマ側は空（片方だけ書いた設定がもう片方へ漏れない）。
+        assert!(parsed.file_color_overrides(false).get("archive").is_none());
+    }
+
+    #[test]
+    fn test_file_colors_absent_section_is_not_serialized() {
+        // 使っていないセクションを書き出さない（`skip_serializing_if`）。既定 config を保存
+        // しただけで見覚えのないセクションが増えるのを避ける。
+        let toml_str = toml::to_string(&AppConfig::default()).expect("serialize");
+        assert!(!toml_str.contains("file_colors"), "{toml_str}");
+    }
+
+    #[test]
+    fn test_file_colors_unknown_entries_do_not_fail_the_whole_config() {
+        // 未知のグループ名・壊れた色があっても `AppConfig` 全体のデシリアライズは通り、
+        // 他の設定（ここでは language）が既定へ巻き戻らないこと。
+        // 既定 config を土台にする（`[window]` 等の必須フィールドを手書きしないため）。
+        // セクションは末尾に足す——TOML はテーブル見出し以降が同じテーブルに属するので、
+        // 途中へ挟むとトップレベルのキーがそのテーブルへ吸い込まれる。
+        let base = AppConfig {
+            language: Some("ja".to_string()),
+            ..Default::default()
+        };
+        // 色の `#` が閉じ記号と衝突しないよう `r##"…"##`。
+        let toml_str = format!(
+            "{}{}",
+            toml::to_string(&base).expect("serialize"),
+            r##"
+[file_colors]
+enabled = true
+
+[file_colors.light]
+executable = "not-a-color"
+nonexistent-group = "#FFFFFF"
+"##
+        );
+        let parsed: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(parsed.language.as_deref(), Some("ja"));
+        assert_eq!(parsed.file_color_overrides(false).len(), 2);
     }
 
     #[test]

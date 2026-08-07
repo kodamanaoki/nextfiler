@@ -662,8 +662,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             let row_y = row_rect.y;
             let row_h = row_rect.height;
 
-            // 行テキスト色: デコレータ（#887）が `text_color` を上書きしていればそれを、
-            // 無ければ既定パレットを使う。行内の全列に効く。切り取り中（#872）は背景へ 50% 寄せて
+            // 行テキスト色。切り取り中・隠しファイル（#872 / #865）は背景へ 50% 寄せて
             // グレーアウトする（アイコンの半透明ゴーストと歩調を合わせる）。
             //
             // 選択行は `sel_text` を既定にする。ライト/ダークでは `text` と同値なので見た目は
@@ -674,13 +673,19 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             } else {
                 state.palette.text
             };
-            let base_text = roles.text_color.map(COLORREF).unwrap_or(default_text);
-            let row_text = if roles.dimmed {
-                dim_toward(base_text, state.palette.bg)
-            } else {
-                base_text
+            let dim = |color: COLORREF| {
+                if roles.dimmed {
+                    dim_toward(color, state.palette.bg)
+                } else {
+                    color
+                }
             };
-            SetTextColor(hdc, row_text);
+            // デコレータ（#887）の `text_color`（拡張子別色分け #865）は**名前列だけ**に効かせる。
+            // 行全体へ広げると、サイズ・種類・更新日時まで色が付いて一覧が読みにくくなる。
+            // 薄表示（`dimmed`）は逆に行の状態そのものなので、全列とグリフに一律で効く。
+            let name_text = dim(roles.text_color.map(COLORREF).unwrap_or(default_text));
+            let cell_text = dim(default_text);
+            SetTextColor(hdc, cell_text);
 
             let mut x = 0;
             for spec in &state.metrics.columns {
@@ -690,13 +695,15 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     let geom = name_cell_geometry(state, x, row_y, row_h, spec.width, roles.level);
                     let glyph = geom.glyph;
                     // チェックのレ点も展開トグルも行の面の上に載るため、行テキストと同じ色で描く
-                    // （ハイコントラストの選択行では地が変わる, #905）。
+                    // （ハイコントラストの選択行では地が変わる, #905）。拡張子別色（#865）は
+                    // 名前そのものに掛ける色なので**使わない**——赤いチェックボックスは操作部品の
+                    // 状態を誤って伝える。
                     if state.mode == ViewMode::Tree {
                         if roles.expandable {
-                            draw_expander(hdc, glyph, roles.expanded, row_text);
+                            draw_expander(hdc, glyph, roles.expanded, cell_text);
                         }
                     } else {
-                        draw_checkbox(hdc, glyph, state.selection.is_checked(index), row_text);
+                        draw_checkbox(hdc, glyph, state.selection.is_checked(index), cell_text);
                     }
                     let (icon_x, icon_y) = (geom.icon_x, geom.icon_y);
                     // 実 HICON を取り出し DrawIconEx で icon_w×icon_h（ウィンドウ DPI 基準）へ
@@ -759,7 +766,11 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     );
                     // インライン編集中の行（#899）は EDIT が名前を表示しているため描かない。
                     if !inline_edit::is_editing_index(state, index) {
+                        // 名前だけ拡張子別色（#865）で描き、他の列のために既定色へ戻す。
+                        // 戻し忘れると以降の列も色付きになり「名前列だけ」が崩れる。
+                        SetTextColor(hdc, name_text);
                         draw_text(hdc, &roles.name, geom.text, false);
+                        SetTextColor(hdc, cell_text);
                     }
                 } else {
                     let cell = RECT {

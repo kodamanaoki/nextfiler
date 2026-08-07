@@ -10,7 +10,10 @@ mod wsl;
 
 pub use display::VirtualPathDisplay;
 pub use ops::VirtualPathOps;
-pub use search_query::{FileTypeGroup, SearchMatcher, SearchQuery, TypeFilter};
+// `FileTypeGroup` の定義は domain 直下（#865 で描画側と共用するため引き上げた）。検索の
+// `type=` フィルタと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
+pub use crate::domain::file_type_group::FileTypeGroup;
+pub use search_query::{SearchMatcher, SearchQuery, TypeFilter};
 pub use url_normalizer::{is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes};
 pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
 

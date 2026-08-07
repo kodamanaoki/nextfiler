@@ -184,6 +184,22 @@ impl FileItem {
         self.file_type == FileType::Directory
     }
 
+    /// 拡張子（先頭のドットを含まない。大文字小文字は元のまま）。持たなければ `None`。
+    ///
+    /// **判定は `path` ではなく [`name`](Self::name) から行う。** Google Drive / Box のような
+    /// フラット ID の FS では `path` が `gdrive://{id}` / `box://{id}` という不透明な識別子で、
+    /// 拡張子を持たない（あるいは ID に紛れ込んだ `.` を拡張子と誤読する）。実名は `name` にしか
+    /// 無いため、拡張子で振る舞いを変える判定（拡張子別色分け #865・検索の `type=` フィルタ #650）は
+    /// すべてここを通す。
+    ///
+    /// 大文字小文字は畳まない。呼び出し側の照合方法（そのまま引く / 小文字化して引く）に委ねる
+    /// ことで、行ごとに走る経路が無駄な確保を避けられるようにしてある。
+    pub fn extension_str(&self) -> Option<&str> {
+        std::path::Path::new(&self.name)
+            .extension()
+            .and_then(|e| e.to_str())
+    }
+
     /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）か（#835）。ローカル FS のみ属性ビットを立て、
     /// クラウド/アーカイブは `attributes == 0` のため常に false。`..`（`ParentDir`）は合成時に
     /// ディレクトリ属性のみを持つため false。domain 層を windows crate へ依存させないため、
@@ -804,6 +820,39 @@ mod tests {
         );
         // `..`（ParentDir）はディレクトリ属性のみで合成されるため非隠し。
         assert!(!mk(0x10, FileType::ParentDir).is_hidden());
+    }
+
+    #[test]
+    fn file_item_extension_comes_from_the_display_name() {
+        // #865 / PR#1285 レビュー P2: フラット ID の FS（`gdrive://` / `box://`）は `path` に
+        // 拡張子を持たない。実名から取ることで、パスの形に関係なく同じ答えになる。
+        let mk = |name: &str, path: &str| {
+            FileItem::new(name.into(), PathBuf::from(path), FileType::File, 0, None, 0)
+        };
+        assert_eq!(
+            mk("report.pdf", "C:\\d\\report.pdf").extension_str(),
+            Some("pdf")
+        );
+        assert_eq!(
+            mk("report.pdf", "gdrive://1a2B3c").extension_str(),
+            Some("pdf")
+        );
+        assert_eq!(mk("report.pdf", "box://123").extension_str(), Some("pdf"));
+        // ID 側の `.` は拡張子ではない。
+        assert_eq!(mk("README", "gdrive://abc.pdf").extension_str(), None);
+        // 大文字小文字は畳まない（照合方法は呼び出し側に委ねる）。
+        assert_eq!(
+            mk("SETUP.EXE", "C:\\d\\SETUP.EXE").extension_str(),
+            Some("EXE")
+        );
+        // 多段拡張子は最後の 1 つ。ドットで始まる名前は拡張子なし。
+        assert_eq!(
+            mk("a.tar.gz", "C:\\d\\a.tar.gz").extension_str(),
+            Some("gz")
+        );
+        assert_eq!(mk(".gitignore", "C:\\d\\.gitignore").extension_str(), None);
+        assert_eq!(mk("noext", "C:\\d\\noext").extension_str(), None);
+        assert_eq!(mk("..", "C:\\d\\..").extension_str(), None);
     }
 
     #[test]
