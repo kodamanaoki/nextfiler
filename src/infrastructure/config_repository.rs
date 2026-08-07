@@ -1,12 +1,20 @@
-use crate::domain::config::{AppConfig, CURRENT_CONFIG_VERSION, ConfigStore};
+use crate::domain::config::{AppConfig, CURRENT_CONFIG_VERSION, ConfigLoadFailure, ConfigStore};
 use crate::infrastructure::config_migration::{migrate, read_version};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use tempfile;
 
 pub struct ConfigRepository {
     file_path: PathBuf,
+    /// 読めなかった原本を退避できていない（#1290）。真のあいだ [`ConfigStore::save`] は
+    /// 書き込みを拒否する。
+    ///
+    /// 退避が失敗しても save を許すと、既定へ落ちた `AppConfig` の保存が**唯一残っている
+    /// 原本を上書きして消す**。保存を止めるほうは設定が 1 回分保存されないだけで、
+    /// 書いた設定は手元に残る。
+    save_blocked: AtomicBool,
 }
 
 impl ConfigStore for ConfigRepository {
@@ -24,37 +32,28 @@ impl ConfigStore for ConfigRepository {
     /// を確認した上で `migrate` により現行スキーマ（`CURRENT_CONFIG_VERSION`）へ
     /// 段階的に変換してから `AppConfig` へデシリアライズする。
     /// version フィールドが無い古いファイルは v0 とみなされる。
+    ///
+    /// # 失敗の通知
+    /// 既定へ落ちた事実を知る必要がある起動時の 1 回だけは
+    /// [`ConfigRepository::load_reporting`] を使う（#1290）。ここは従来どおり失敗を捨てる
+    /// ——読み直しは選択が動くたびにも走るため、都度通知する類のものではない。
     fn load(&self) -> AppConfig {
-        if self.file_path.exists() {
-            match fs::read_to_string(&self.file_path) {
-                Ok(content) => match toml::from_str::<toml::Value>(&content) {
-                    Ok(mut value) => {
-                        let from = read_version(&value);
-                        migrate(&mut value, from);
-                        match value.try_into::<AppConfig>() {
-                            Ok(config) => return config,
-                            Err(e) => log::warn!(
-                                "Failed to deserialize migrated config, falling back to defaults: {:?}",
-                                e
-                            ),
-                        }
-                    }
-                    Err(e) => log::warn!(
-                        "Failed to parse config TOML, falling back to defaults: {:?}",
-                        e
-                    ),
-                },
-                Err(e) => log::warn!(
-                    "Failed to read config file, falling back to defaults: {:?}",
-                    e
-                ),
-            }
-        }
-        // ファイルが存在しない場合もデフォルト値を返す（初回起動時の正常系）
-        AppConfig::default()
+        self.load_reporting().0
     }
 
+    /// 設定ファイルへ書き込む。
+    ///
+    /// 読めなかった原本を退避できていないあいだ（`save_blocked`）は書き込みを拒否する。
+    /// この状態で書くと、既定へ落ちた `AppConfig` が唯一残っている原本を上書きして消すため
+    /// （#1290）。
     fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+        if self.save_blocked.load(Ordering::Relaxed) {
+            return Err(format!(
+                "refusing to overwrite {} with defaults: the unreadable original could not be preserved",
+                self.file_path.display()
+            )
+            .into());
+        }
         // 保存時は常に現行バージョンを書き込む。
         let mut config = config.clone();
         config.version = CURRENT_CONFIG_VERSION;
@@ -117,9 +116,121 @@ fn serialize_config(config: &AppConfig) -> Result<String, Box<dyn std::error::Er
 }
 
 impl ConfigRepository {
-    pub fn new(file_name: &str) -> Self {
-        let file_path = PathBuf::from(file_name);
-        Self { file_path }
+    /// 設定ファイルのパスを指定してリポジトリを作る。
+    ///
+    /// `&str` ではなくパスを受けるのは、**非 UTF-8 のパスでも取りこぼさない**ため。
+    /// `to_str()` を通す設計だと、exe のパスが UTF-8 でない環境で呼び出し側が相対名へ
+    /// フォールバックし、読む対象そのものが別ファイル（CWD の `config.toml`）に化ける。
+    pub fn new(file_path: impl AsRef<Path>) -> Self {
+        Self {
+            file_path: file_path.as_ref().to_path_buf(),
+            save_blocked: AtomicBool::new(false),
+        }
+    }
+
+    /// 設定を読み込み、**設定全体が既定へ落ちたか**も併せて返す（#1290）。
+    ///
+    /// 手順は [`ConfigStore::load`] と同一で、違いは失敗を呼び出し側へ渡すことだけ
+    /// （`load` はこの関数へ委譲している）。失敗の詳細は従来どおりここで warn ログに残す。
+    ///
+    /// 失敗でないのは**ファイルが無いときだけ**（初回起動の正常系）。判定に
+    /// `Path::exists()` は使わない——metadata の取得失敗も `false` へ潰すため、ACL や
+    /// 一時的な I/O エラーで読めないだけの既存ファイルが「無い」に化け、通知も退避も
+    /// されないまま既定で上書きされる。`ErrorKind::NotFound` だけを欠損として扱う。
+    pub fn load_reporting(&self) -> (AppConfig, Option<ConfigLoadFailure>) {
+        let content = match fs::read_to_string(&self.file_path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // ファイルが無い場合はデフォルト値を返す（初回起動時の正常系）
+                return (AppConfig::default(), None);
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to read config file, falling back to defaults: {:?}",
+                    e
+                );
+                return (AppConfig::default(), Some(ConfigLoadFailure::Read));
+            }
+        };
+
+        let mut value = match toml::from_str::<toml::Value>(&content) {
+            Ok(value) => value,
+            Err(e) => {
+                log::warn!(
+                    "Failed to parse config TOML, falling back to defaults: {:?}",
+                    e
+                );
+                return (AppConfig::default(), Some(ConfigLoadFailure::Parse));
+            }
+        };
+
+        let from = read_version(&value);
+        migrate(&mut value, from);
+        match value.try_into::<AppConfig>() {
+            Ok(config) => (config, None),
+            Err(e) => {
+                log::warn!(
+                    "Failed to deserialize migrated config, falling back to defaults: {:?}",
+                    e
+                );
+                (AppConfig::default(), Some(ConfigLoadFailure::Deserialize))
+            }
+        }
+    }
+
+    /// 読めなかった設定ファイルを `<元の名前>.invalid` へ退避し、その保存先を返す（#1290）。
+    ///
+    /// 既定へ落ちた `AppConfig` は**この起動の途中でそのまま保存される**——`main` が
+    /// `zip_filename_encoding` の初期化などで早々に `save` を呼ぶため、利用者が通知を見た
+    /// ときには原本がファイルからも消えている。通知だけでは書いた設定を取り戻せないので、
+    /// **最初の `save` より前**にここを通すこと。
+    ///
+    /// `rename` ではなく `copy` なのは、退避に失敗しても原本をその場に残すため。
+    /// 退避先が既にある場合は上書きする——同じ壊れ方を繰り返したときは新しいほうが
+    /// 現状に近い。
+    ///
+    /// **退避できなかったときは以降の [`ConfigStore::save`] を止める**。原本を残しても
+    /// 直後の保存が上書きしてしまえば同じことで、「残す」という契約が守れないため
+    /// （退避先が読み取り専用・ディレクトリだった、といったケース）。
+    ///
+    /// 引数は [`load_reporting`](Self::load_reporting) が返した失敗で、`None`（読めた／
+    /// ファイルが無い）なら何もしない。判定を呼び出し側に置くと、正常な設定ファイルまで
+    /// 起動のたびに複製する事故が起きうるため、ここで受け取る。
+    pub fn preserve_if_unreadable(&self, failure: Option<ConfigLoadFailure>) -> Option<PathBuf> {
+        failure?;
+        let backup = self.preserve_unreadable();
+        if backup.is_none() {
+            // 保存を許すと、既定へ落ちた AppConfig が唯一残っている原本を消す。
+            self.save_blocked.store(true, Ordering::Relaxed);
+            log::error!(
+                "Config saving is disabled for this session to keep the unreadable {} intact",
+                self.file_path.display()
+            );
+        }
+        backup
+    }
+
+    fn preserve_unreadable(&self) -> Option<PathBuf> {
+        let mut name = self.file_path.clone().into_os_string();
+        name.push(".invalid");
+        let backup = PathBuf::from(name);
+        match fs::copy(&self.file_path, &backup) {
+            Ok(_) => {
+                log::warn!(
+                    "Preserved unreadable config as {} before it gets overwritten by defaults",
+                    backup.display()
+                );
+                Some(backup)
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to preserve unreadable config to {}: {:?}",
+                    backup.display(),
+                    e
+                );
+                None
+            }
+        }
     }
 }
 
@@ -455,6 +566,253 @@ path = 'C:\\Projects'
                 case.name
             );
         }
+    }
+
+    /// 読み込み結果の 1 ケース（#1290）。
+    struct LoadOutcomeCase {
+        /// 失敗時に出す説明。
+        name: &'static str,
+        /// 設定ファイルの中身。`None` はファイルを置かない（初回起動の正常系）。
+        toml: Option<&'static str>,
+        /// 期待する失敗種別。
+        expected: Option<ConfigLoadFailure>,
+    }
+
+    /// 「設定全体が既定へ落ちた」ことを `load_reporting` が種別付きで返す（#1290）。
+    ///
+    /// **ファイルが無い場合を失敗に含めない**のがこの表の要点——初回起動は正常系で、
+    /// ここを失敗にすると全ユーザーの初回起動でトーストが出る。
+    const LOAD_OUTCOME_CASES: &[LoadOutcomeCase] = &[
+        LoadOutcomeCase {
+            name: "TOML として壊れている",
+            toml: Some("invalid_toml_content = ["),
+            expected: Some(ConfigLoadFailure::Parse),
+        },
+        LoadOutcomeCase {
+            name: "キーの型が合わない（width が文字列）",
+            toml: Some("[window]\nwidth = \"wide\"\n"),
+            expected: Some(ConfigLoadFailure::Deserialize),
+        },
+        LoadOutcomeCase {
+            name: "空ファイル（TOML としては妥当）",
+            toml: Some(""),
+            expected: None,
+        },
+        LoadOutcomeCase {
+            name: "部分設定（#1289 で許容済み）",
+            toml: Some("language = \"ja\"\n"),
+            expected: None,
+        },
+        LoadOutcomeCase {
+            name: "ファイルが無い（初回起動の正常系）",
+            toml: None,
+            expected: None,
+        },
+    ];
+
+    #[test]
+    fn load_reporting_returns_failure_kind() {
+        for case in LOAD_OUTCOME_CASES {
+            let temp_dir =
+                tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+            let file_path = temp_dir.path().join("config.toml");
+            if let Some(toml) = case.toml {
+                fs::write(&file_path, toml).expect("テスト用 TOML 書き込みに失敗しました");
+            }
+            let repo = ConfigRepository::new(
+                file_path
+                    .to_str()
+                    .expect("一時ファイルパスの文字列変換に失敗しました"),
+            );
+
+            let (config, failure) = repo.load_reporting();
+            assert_eq!(failure, case.expected, "ケース「{}」", case.name);
+            // 失敗したケースでは既定へ落ちていること（返り値と種別が食い違わない）。
+            if case.expected.is_some() {
+                assert_eq!(config.window.width, 1024, "ケース「{}」", case.name);
+            }
+        }
+    }
+
+    /// ファイルはあるのに読み取れない場合は `Read` として報告される（#1290）。
+    ///
+    /// 読み取り不能を作るのに権限をいじると環境依存になるため、設定ファイルの位置に
+    /// **ディレクトリ**を置く（`exists()` は真、`read_to_string` は失敗する）。
+    #[test]
+    fn load_reporting_reports_read_failure() {
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let dir_as_config = temp_dir.path().join("config.toml");
+        fs::create_dir(&dir_as_config).expect("ディレクトリの作成に失敗しました");
+        let repo = ConfigRepository::new(
+            dir_as_config
+                .to_str()
+                .expect("一時ファイルパスの文字列変換に失敗しました"),
+        );
+
+        let (_, failure) = repo.load_reporting();
+        assert_eq!(failure, Some(ConfigLoadFailure::Read));
+    }
+
+    /// 読めなかった設定ファイルは、既定値で上書きされる前に `.invalid` へ退避される（#1290）。
+    #[test]
+    fn preserve_if_unreadable_copies_original_before_overwrite() {
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let file_path = temp_dir.path().join("config.toml");
+        let broken = "language = \"ja\"\ninvalid_toml_content = [";
+        fs::write(&file_path, broken).expect("テスト用 TOML 書き込みに失敗しました");
+        let repo = ConfigRepository::new(
+            file_path
+                .to_str()
+                .expect("一時ファイルパスの文字列変換に失敗しました"),
+        );
+
+        let (config, failure) = repo.load_reporting();
+        let backup = repo
+            .preserve_if_unreadable(failure)
+            .expect("退避先が返るべき");
+
+        // 退避先は元の名前 + `.invalid` で、中身は原本そのまま。
+        assert_eq!(backup, temp_dir.path().join("config.toml.invalid"));
+        assert_eq!(
+            fs::read_to_string(&backup).expect("退避先を読めない"),
+            broken
+        );
+        // `copy` なので原本もこの時点では残っている（続く save で上書きされる）。
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("原本を読めない"),
+            broken
+        );
+
+        // 退避後に既定を保存しても、退避先は書いた内容を保ったまま（実害の再現）。
+        repo.save(&config).expect("設定の保存に失敗しました");
+        assert_ne!(
+            fs::read_to_string(&file_path).expect("原本を読めない"),
+            broken,
+            "既定で上書きされるからこそ退避に意味がある"
+        );
+        assert_eq!(
+            fs::read_to_string(&backup).expect("退避先を読めない"),
+            broken
+        );
+    }
+
+    /// 読めた設定ファイルは退避しない（#1290）。
+    ///
+    /// 判定を呼び出し側に置くと正常な設定ファイルまで起動のたびに複製しかねないので、
+    /// `preserve_if_unreadable` が失敗の有無で分岐することを固定する。
+    #[test]
+    fn preserve_if_unreadable_does_nothing_without_failure() {
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let file_path = temp_dir.path().join("config.toml");
+        fs::write(&file_path, "language = \"ja\"\n").expect("テスト用 TOML 書き込みに失敗しました");
+        let repo = ConfigRepository::new(
+            file_path
+                .to_str()
+                .expect("一時ファイルパスの文字列変換に失敗しました"),
+        );
+
+        let (_, failure) = repo.load_reporting();
+        assert_eq!(failure, None);
+        assert!(repo.preserve_if_unreadable(failure).is_none());
+        assert!(
+            !temp_dir.path().join("config.toml.invalid").exists(),
+            "読めた設定ファイルの複製を作ってはいけない"
+        );
+    }
+
+    /// 退避に失敗したら、以降の `save` を止めて原本を残す（#1290）。
+    ///
+    /// 「`rename` ではなく `copy` だから原本は残る」は、直後の `save` が上書きしてしまえば
+    /// 成立しない。退避先をディレクトリにして `fs::copy` を失敗させ、**原本が既定値で
+    /// 壊されないこと**まで確かめる。
+    #[test]
+    fn save_is_refused_when_the_original_could_not_be_preserved() {
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let file_path = temp_dir.path().join("config.toml");
+        let broken = "language = \"ja\"\nbroken = [";
+        fs::write(&file_path, broken).expect("テスト用 TOML 書き込みに失敗しました");
+        // 退避先をディレクトリにしておくと fs::copy は失敗する。
+        fs::create_dir(temp_dir.path().join("config.toml.invalid"))
+            .expect("退避先ディレクトリの作成に失敗しました");
+        let repo = ConfigRepository::new(&file_path);
+
+        let (config, failure) = repo.load_reporting();
+        assert_eq!(failure, Some(ConfigLoadFailure::Parse));
+        assert!(
+            repo.preserve_if_unreadable(failure).is_none(),
+            "退避は失敗するはず"
+        );
+
+        // 退避できていないので保存は拒否され、原本は書いたまま残る。
+        assert!(
+            repo.save(&config).is_err(),
+            "退避できていないのに既定値で上書きしてはいけない"
+        );
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("原本を読めない"),
+            broken
+        );
+    }
+
+    /// 退避できたときは保存を止めない（上のガードが常時 ON にならないことの対照）。
+    #[test]
+    fn save_still_works_after_a_successful_preserve() {
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let file_path = temp_dir.path().join("config.toml");
+        fs::write(&file_path, "broken = [").expect("テスト用 TOML 書き込みに失敗しました");
+        let repo = ConfigRepository::new(&file_path);
+
+        let (config, failure) = repo.load_reporting();
+        assert!(repo.preserve_if_unreadable(failure).is_some());
+        assert!(repo.save(&config).is_ok());
+    }
+
+    /// 「ファイルが無い」と「読めない」を `Path::exists()` で判定しない（#1290）。
+    ///
+    /// `exists()` は metadata 取得の失敗も `false` に潰すため、判定に使うと読めないだけの
+    /// 既存ファイルが初回起動の正常系に化ける。ここでは欠損（`NotFound`）だけが `None` に
+    /// なることを、読めないケース（`load_reporting_reports_read_failure`）と対で固定する。
+    #[test]
+    fn missing_file_is_the_only_non_failure() {
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let missing = temp_dir.path().join("nonexistent_config.toml");
+        let repo = ConfigRepository::new(&missing);
+
+        let (config, failure) = repo.load_reporting();
+        assert_eq!(failure, None);
+        assert_eq!(config.window.width, 1024);
+        // 欠損では退避もしない（複製する原本が無い）。
+        assert!(repo.preserve_if_unreadable(failure).is_none());
+        assert!(
+            !temp_dir
+                .path()
+                .join("nonexistent_config.toml.invalid")
+                .exists()
+        );
+    }
+
+    /// 退避先が既にある場合は新しいほうで上書きする（#1290）。
+    #[test]
+    fn preserve_if_unreadable_overwrites_existing_backup() {
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let file_path = temp_dir.path().join("config.toml");
+        let backup_path = temp_dir.path().join("config.toml.invalid");
+        fs::write(&backup_path, "# 前回の退避\n").expect("退避先の作成に失敗しました");
+        fs::write(&file_path, "broken = [").expect("テスト用 TOML 書き込みに失敗しました");
+        let repo = ConfigRepository::new(
+            file_path
+                .to_str()
+                .expect("一時ファイルパスの文字列変換に失敗しました"),
+        );
+
+        let (_, failure) = repo.load_reporting();
+        repo.preserve_if_unreadable(failure)
+            .expect("退避先が返るべき");
+
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("退避先を読めない"),
+            "broken = ["
+        );
     }
 
     /// `config.toml.example` をそのままコピーした設定ファイルが実際に読めることを保証する

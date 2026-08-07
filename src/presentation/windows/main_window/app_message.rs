@@ -187,6 +187,17 @@ pub enum AppMessage {
     /// `post_app_message` で載せる。UI 側はクリックでリリースページを開くトーストを出す。
     UpdateAvailable(crate::domain::update_check::ReleaseInfo),
 
+    /// 設定ファイルを読めず、設定**全体**が既定へ落ちた（#1290）。`main` が起動時の
+    /// 読み込み結果から載せる（トーストを出す `ToastManager` はウィンドウ生成時に
+    /// 初期化済みなので、`ApplyTheme` と同じくメッセージループ開始前に積んでよい）。
+    ///
+    /// `backup_dir` は退避した `config.toml.invalid` を置いたフォルダー。クリックで開く先に
+    /// 使う。退避できなかったときは `None`（クリックは閉じるだけになる）。
+    ConfigLoadFailed {
+        failure: crate::domain::config::ConfigLoadFailure,
+        backup_dir: Option<String>,
+    },
+
     // --- 単発 ---
     SyncTree,
     ApplyTheme,

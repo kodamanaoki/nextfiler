@@ -72,8 +72,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exe_path = std::env::current_exe().unwrap_or_default();
     let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
     let config_path = exe_dir.join("config.toml");
-    let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
-    let mut config = config_repo.load();
+    let config_repo = ConfigRepository::new(&config_path);
+    // 起動時の読み込みだけは失敗も受け取る（#1290）。設定全体が既定へ落ちたことは warn ログ
+    // 1 行では利用者に届かず、「書いたのに効かない」が実装のバグと区別できないため。
+    // 原本の退避はファイルを書き換えるので、single-instance の判定が済むまで行わない（後述）。
+    let (mut config, config_load_failure) = config_repo.load_reporting();
     // キーバインディングのカスタマイズ（#41）を反映する。config の `[keybindings]` を
     // 既定表へ重ねた実効束縛表を確定する（不正エントリは warn してフォールバック）。
     nextfiler::presentation::keyboard::binding::init_from_config(&config);
@@ -115,6 +118,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             }
         };
+
+    // 設定を読めなかったなら、この後の save で原本が上書きされる前に退避する（#1290）。
+    // 既定へ落ちた config はこの起動の途中（`zip_filename_encoding` の初期化など）で
+    // 書き戻されるため、通知が出るころには原本がファイルからも消えている。
+    //
+    // **single-instance の判定より後**に置くこと。退避はファイルを書き換える操作で、
+    // 判定前に行うと同時起動した全プロセスが同じ `.invalid` へ書く。先行プロセスが既定を
+    // 保存した後に後発プロセスがコピーすると、保全したはずの原本を既定値で上書きしてから
+    // Secondary と判って終了する（読み込み自体は i18n のために先行させる必要がある）。
+    // Secondary はここへ到達せず（上で return 済み）、退避は Primary / 単独起動だけが行う。
+    let config_backup_dir = config_repo
+        .preserve_if_unreadable(config_load_failure)
+        .and_then(|backup| {
+            backup
+                .parent()
+                // 退避先の親が非 UTF-8 ならクリック先は持たせない（トーストの導線が無くなる
+                // だけで、退避そのものは済んでいる）。相対パスなら `parent()` は空文字で、
+                // 渡しても `ShellExecuteW` が失敗するだけなので同じく落とす。
+                .and_then(|dir| dir.to_str())
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| dir.to_string())
+        });
 
     // reqwest を rustls-no-provider 構成にしているため、TLS 用の暗号 provider (ring) を
     // プロセス既定として起動時に登録しておく (登録前に Client を生成すると panic する)。
@@ -396,6 +421,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use nextfiler::presentation::windows::main_window::app_message::{
         AppMessage, post_app_message,
     };
+
+    // 設定が丸ごと既定へ落ちていたことを知らせる（#1290）。トーストを出す `ToastManager` は
+    // `MainWindow::new` の中で初期化済みなので、メッセージループ開始前に積んでよい。
+    if let Some(failure) = config_load_failure {
+        post_app_message(
+            window.handle,
+            AppMessage::ConfigLoadFailed {
+                failure,
+                backup_dir: config_backup_dir,
+            },
+        );
+    }
+
     if let Some(ipc_server) = ipc_server {
         let hwnd_val = window.handle.0 as isize;
         std::thread::spawn(move || {

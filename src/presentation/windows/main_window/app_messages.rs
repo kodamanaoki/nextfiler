@@ -528,6 +528,16 @@ pub unsafe fn handle(
                 }
             }
 
+            AppMessage::ConfigLoadFailed {
+                failure,
+                backup_dir,
+            } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    on_config_load_failed(state, failure, backup_dir);
+                }
+            }
+
             // --- 単発 ---
             AppMessage::SyncTree => {
                 if !state_ptr.is_null() {
@@ -650,6 +660,36 @@ pub unsafe fn handle(
                 .with_duration(UPDATE_TOAST_DURATION_MS)
                 .with_click_uri(release.html_url),
         );
+    }
+
+    /// 設定ファイルを読めず全体が既定へ落ちたことを知らせる（#1290）。
+    ///
+    /// 出さないと「書いたのに効かない」が実装のバグと区別できない。既定 3 秒では気づけない
+    /// ので更新通知（#803）と同じく長めに出す。文面が短いのはトーストが幅固定・単一行で
+    /// 溢れると省略記号に落ちるため（#855）＝失敗の詳細は warn ログに残してある。
+    fn on_config_load_failed(
+        state: &mut WindowState,
+        failure: crate::domain::config::ConfigLoadFailure,
+        backup_dir: Option<String>,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        /// 設定フォールバック通知の表示時間 (ms)。
+        const CONFIG_TOAST_DURATION_MS: u32 = 10_000;
+
+        let Some(toast) = &mut state.ui.toast_manager else {
+            log::warn!(
+                "config fell back to defaults ({failure:?}) but the toast manager is not ready"
+            );
+            return;
+        };
+        let mut options = ToastOptions::warning(crate::fl!("toast-config-load-failed"))
+            .with_duration(CONFIG_TOAST_DURATION_MS);
+        // 退避先そのものではなくフォルダーを開く。`.invalid` に関連付けは無く、ファイルを
+        // 直接開こうとすると「ファイルを開くプログラムの選択」に化ける。
+        if let Some(dir) = backup_dir {
+            options = options.with_click_uri(dir);
+        }
+        toast.show(options);
     }
 
     /// トークンリフレッシュ成功の共通処理: ログ出力＋ステータスバー更新。
