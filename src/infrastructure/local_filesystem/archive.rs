@@ -486,12 +486,10 @@ fn extract_zip(req: &ExtractRequest<'_>) -> Result<(), AppError> {
             .map_err(|e| AppError::ArchiveError(e.to_string()))?;
         let name = zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page);
         let size = entry.size();
-        // ディレクトリ判定も**復号後の名前**で行う。`ZipFile::is_dir()` は「クレートが復号した
-        // 名前の末尾が `/` か `\`」を見るので、CP932 の「表」(0x95 0x5C) のように**第 2 バイトが
-        // 0x5C の文字**で終わる名前は CP437 復号だと `\` 終わりに見え、ファイルをディレクトリと
-        // 誤判定して中身を捨ててしまう。判定規則そのものはクレートと同じものを使う。
-        let is_dir = name.ends_with('/') || name.ends_with('\\');
-        let body = if is_dir {
+        // ディレクトリ判定も**復号後の名前**で行う（`ZipFile::is_dir()` を使わない理由は
+        // [`zip_utils::is_dir_entry_name`] の doc を参照）。閲覧側と同じ helper を通すことで、
+        // 同じエントリを一覧はディレクトリ・展開はファイルと扱う食い違いが起きない。
+        let body = if zip_utils::is_dir_entry_name(&name) {
             EntryBody::Directory
         } else {
             EntryBody::File(&mut entry)
@@ -1425,16 +1423,26 @@ mod tests {
 
     /// 展開先に実際に作られた項目を、相対パス（区切りは `/`）の昇順で並べる。
     fn extracted_relative_paths(dest: &Path) -> Vec<String> {
-        let mut out: Vec<String> = walkdir::WalkDir::new(dest)
+        extracted_entries(dest)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect()
+    }
+
+    /// 展開先に実際に作られた項目を `(相対パス, ディレクトリか)` の昇順で並べる。
+    fn extracted_entries(dest: &Path) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = walkdir::WalkDir::new(dest)
             .min_depth(1)
             .into_iter()
             .map(|e| {
-                e.unwrap()
+                let e = e.unwrap();
+                let rel = e
                     .path()
                     .strip_prefix(dest)
                     .unwrap()
                     .to_string_lossy()
-                    .replace('\\', "/")
+                    .replace('\\', "/");
+                (rel, e.file_type().is_dir())
             })
             .collect();
         out.sort();
@@ -1474,13 +1482,17 @@ mod tests {
     /// 展開されるファイル名は**一覧に出る名前と一致する**（#1283 の受け入れ基準）。
     ///
     /// 閲覧側（`ZipArchiveProvider`）と展開側は別々の実装なので、双方に同じコードページを
-    /// 渡したときに同じ名前になることを直接突き合わせる。期待値も併記しておく——両側が
-    /// 同じように壊れると、突き合わせだけでは気付けない。
+    /// 渡したときに同じ名前・同じ種別（ファイル / ディレクトリ）になることを直接突き合わせる。
+    /// 期待値も併記しておく——両側が同じように壊れると、突き合わせだけでは気付けない。
     ///
-    /// 一致を見るのは**名前の復号**についてであって、両側が同じエントリ集合を返すという主張では
-    /// ない（一覧側は `__MACOSX/` を除外するが展開側は書き出す。#1283 とは別の話）。
+    /// **種別まで見る**のは、名前だけ揃えても分類がずれるとその項目を閲覧側から開けないため
+    /// （PR#1284 レビュー P2）。CP932 の「表」(`0x95 0x5C`) は 2 バイト目が `\` なので、
+    /// CP437 復号の名前で判定するとファイルがディレクトリに化ける。
+    ///
+    /// 一致を見るのは**名前の復号と種別**についてであって、両側が同じエントリ集合を返すという
+    /// 主張ではない（一覧側は `__MACOSX/` を除外するが展開側は書き出す。#1283 とは別の話）。
     #[test]
-    fn extracted_names_match_the_names_listed_by_the_browsing_provider() {
+    fn extracted_entries_match_the_entries_listed_by_the_browsing_provider() {
         use crate::infrastructure::zip_provider::ZipArchiveProvider;
 
         // CP932 の「フォルダ/」「フォルダ/日本語.txt」「日本語.txt」。
@@ -1496,35 +1508,37 @@ mod tests {
                 (SJIS_FOLDER, b""),
                 (SJIS_FOLDER_CHILD, b"child"),
                 (SJIS_NIHONGO_TXT, b"top"),
+                (SJIS_HYOU, b"hyou"),
             ],
         );
 
         let dest = temp_dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
         extract_items(&archive_path, &dest, None, CP932, None, None).expect("展開に失敗");
-        let extracted = extracted_relative_paths(&dest);
+        let extracted = extracted_entries(&dest);
 
         assert_eq!(
             extracted,
             vec![
-                "フォルダ".to_string(),
-                "フォルダ/日本語.txt".to_string(),
-                "日本語.txt".to_string(),
+                ("フォルダ".to_string(), true),
+                ("フォルダ/日本語.txt".to_string(), false),
+                ("日本語.txt".to_string(), false),
+                ("表".to_string(), false),
             ],
-            "CP932 の名前で展開されていない"
+            "CP932 の名前・種別で展開されていない"
         );
 
         // 一覧側（ディレクトリエントリは末尾の `/` を持つので落として比べる）。
-        let mut listed: Vec<String> = ZipArchiveProvider::new(CP932)
+        let mut listed: Vec<(String, bool)> = ZipArchiveProvider::new(CP932)
             .list_entries(&archive_path)
             .expect("一覧に失敗")
             .into_iter()
-            .map(|e| e.path.trim_end_matches('/').to_string())
+            .map(|e| (e.path.trim_end_matches('/').to_string(), e.is_dir))
             .collect();
         listed.sort();
         assert_eq!(
             listed, extracted,
-            "一覧に出る名前と展開結果が食い違っている"
+            "一覧に出る名前・種別と展開結果が食い違っている"
         );
     }
 

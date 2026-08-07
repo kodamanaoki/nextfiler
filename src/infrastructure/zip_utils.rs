@@ -69,6 +69,20 @@ fn decode_with_code_page(bytes: &[u8], code_page: u32) -> String {
     }
 }
 
+/// ZIP のエントリ名がディレクトリを表すか（末尾が `/` または `\`）。
+///
+/// 判定規則は `zip` クレートと同じだが、**渡す名前が違う**。`ZipFile::is_dir()` はクレートが
+/// 復号した名前（UTF-8 フラグ無しなら CP437）を見るため、CP932 の「表」(`0x95 0x5C`) のように
+/// **第 2 バイトが 0x5C の文字**で終わる名前が `\` 終わりに見え、ファイルをディレクトリと
+/// 誤判定する。[`decode_entry_name`] を通した名前をここへ渡せば起きない。
+///
+/// 閲覧側（`ZipArchiveProvider`）と展開側（`local_filesystem::archive`）が同じ判定を使うための
+/// 共有点。片方だけ復号後の名前で判定すると、同じエントリを一覧はディレクトリ・展開はファイルと
+/// 扱う食い違いになる（#1283）。
+pub fn is_dir_entry_name(name: &str) -> bool {
+    name.ends_with('/') || name.ends_with('\\')
+}
+
 /// zip::DateTime を SystemTime に変換する
 ///
 /// ZIP のローカルヘッダー/セントラルディレクトリが持つ日時は MS-DOS 形式で、
@@ -115,6 +129,30 @@ mod tests {
         assert!(is_macosx_metadata("__MACOSX/test.txt"));
         assert!(!is_macosx_metadata("test.txt"));
         assert!(!is_macosx_metadata("folder/__MACOSX"));
+    }
+
+    /// ディレクトリ判定は名前の末尾だけを見る。CP932 の「表」(0x95 0x5C) を CP437 として
+    /// 復号した `ò\` は「ディレクトリ」に見えるが、正しく復号した `表` はファイルになる
+    /// ——この差が閲覧側と展開側の分類を揃えるための要（#1283 / PR#1284 レビュー P2）。
+    #[test]
+    fn test_is_dir_entry_name() {
+        assert!(is_dir_entry_name("dir/"));
+        assert!(
+            is_dir_entry_name("dir\\"),
+            "`\\` 終わりも zip クレートと同じく扱う"
+        );
+        assert!(!is_dir_entry_name("file.txt"));
+        assert!(!is_dir_entry_name(""));
+
+        let raw: &[u8] = b"\x95\x5c";
+        assert!(
+            is_dir_entry_name(&decode_entry_name(raw, "ò\\", CP437)),
+            "CP437 復号ではディレクトリに見える"
+        );
+        assert!(
+            !is_dir_entry_name(&decode_entry_name(raw, "ò\\", CP932)),
+            "CP932 で復号すれば `表` というファイル"
+        );
     }
 
     #[test]
