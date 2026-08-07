@@ -379,24 +379,26 @@ fn bounding_rect(hwnd: HWND, rect: Option<Rect>) -> UiaRect {
 /// 要素が現在のスクロール位置で画面に出ていないか。
 ///
 /// ビューごと隠れている（非表示ペイン）場合もすべての要素が画面外。行はスクロール位置で決まり、
-/// セルは属する行に従う。ヘッダーは行領域の外に固定されているのでビューの可視性だけで決まる。
+/// セルは属する行に従う。列ヘッダーは行領域の外に固定されているのでビューの可視性だけで決まる。
 fn is_offscreen(hwnd: HWND, state: &ViewState, element: Element) -> bool {
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return true;
     }
-    // 見出しはアイテムの可視範囲では測れない（可視 index を占めない）ので、見出し専用の区間で見る。
-    if let Element::GroupHeader(g) = element {
-        let (first, last) = state.layouter.visible_group_range();
-        return g < first || g >= last;
+    /// 表示順 `index` の行が可視範囲の外か。
+    fn row_offscreen(state: &ViewState, index: usize) -> bool {
+        let (first, last) = state.layouter.visible_range();
+        index < first || index >= last
     }
-    let row = match element {
-        Element::Root | Element::Header | Element::HeaderItem(_) => return false,
-        Element::Row(index) => index,
-        Element::Cell { row, .. } => row,
-        Element::GroupHeader(_) => unreachable!("上で処理済み"),
-    };
-    let (first, last) = state.layouter.visible_range();
-    row < first || row >= last
+    match element {
+        Element::Root | Element::Header | Element::HeaderItem(_) => false,
+        // 見出しは可視 index を占めない（#880）ので、アイテムの可視範囲では測れない。
+        Element::GroupHeader(g) => {
+            let (first, last) = state.layouter.visible_group_range();
+            g < first || g >= last
+        }
+        Element::Row(index) => row_offscreen(state, index),
+        Element::Cell { row, .. } => row_offscreen(state, row),
+    }
 }
 
 // ============================================================
