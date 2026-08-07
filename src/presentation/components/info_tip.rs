@@ -610,6 +610,35 @@ mod tests {
         }
     }
 
+    /// 状態バッジ（#479）の意味がチップへ文字で出ること。色の丸だけでは何を表すか伝わらず、
+    /// 色を区別しづらい利用者には手掛かりが残らない（ホバーは合成入力が自前描画のビューへ
+    /// 届かないため実機で自動検証できない。ここが唯一の門になる）。
+    #[test]
+    fn overlay_badges_add_their_meaning_as_a_row() {
+        use crate::application::item_model::{OverlayCorner, OverlayKind, RowOverlay};
+
+        let mut r = roles("a.txt", "3", "TXT ファイル", "2026/07/26 10:00", false);
+        r.overlays.push(RowOverlay {
+            kind: OverlayKind::Dot { color: 0 },
+            corner: OverlayCorner::BottomRight,
+            label_key: Some(crate::domain::overlay_state::OverlayState::Modified.label_key()),
+        });
+        // ラベルを持たないバッジ（フォルダ比較マーク #861 等）は行を増やさない。
+        r.overlays.push(RowOverlay {
+            kind: OverlayKind::Dot { color: 0 },
+            corner: OverlayCorner::TopLeft,
+            label_key: None,
+        });
+
+        let content = build_content(&r).expect("チップを出す");
+        assert_eq!(
+            content.details.len(),
+            4,
+            "状態の行がちょうど 1 本増えること: {:?}",
+            content.details
+        );
+    }
+
     #[test]
     fn file_shows_type_size_and_modified() {
         let content = build_content(&roles(
