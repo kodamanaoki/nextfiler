@@ -51,6 +51,12 @@ pub struct MenuPopupStyle {
     pub tokens: ColorTokens,
     /// 描画先の DPI。寸法はすべてここから導出する。
     pub dpi: u32,
+    /// 実効テーマがダークか。
+    ///
+    /// **配色トークンとは別に要る。** `DWMSBT_TRANSIENTWINDOW` の Acrylic を DWM が明暗どちらで
+    /// 描くかは `DWMWA_USE_IMMERSIVE_DARK_MODE` で決まり、トークンからは導けない。ここを渡さないと
+    /// ダークテーマでも素材だけライトのまま出て、白い文字がほぼ読めなくなる（実機で確認）。
+    pub dark: bool,
 }
 
 impl MenuPopupStyle {
@@ -59,6 +65,7 @@ impl MenuPopupStyle {
         Self {
             tokens: *theme.colors(),
             dpi: theme.dpi(),
+            dark: theme.get_current_mode() == crate::presentation::theme::ThemeMode::Dark,
         }
     }
 }

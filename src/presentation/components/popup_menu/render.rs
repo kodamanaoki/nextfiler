@@ -78,12 +78,21 @@ unsafe fn draw_background(
     let canvas = AaCanvas::new(hdc);
     unsafe {
         if state.acrylic {
-            // 地は塗らない（素材を透かす）。枠だけを描いて、その 1px の輪だけ不透明にする。
+            // 地の色を**素材の上へ薄く重ねる**（真っさらに透かさない）。
+            //
+            // DWM の Acrylic が返す面は `solid_background_base` から大きく離れる（実測: ダークで
+            // `#545454`、トークンの地は `#202020` 台）。そこへ地の色から導いた配色を載せると
+            // 破綻し、とくに hover バックプレートが**周囲より暗く**なって Fluent と逆になる。
+            // ここで地の色をほぼ不透明に重ねると、面はトークンの地の近くへ戻り、素材の揺らぎだけが
+            // 残る（それが Acrylic の見え方）。
             if let Some(c) = &canvas {
+                // 前乗算済みの面にするので、色をあらかじめ不透明度ぶん暗くしてから塗る。
+                c.fill_round_rect(client, corner, premultiply(colors.background, TINT_ALPHA));
                 c.frame_round_rect(client, corner, colors.border, 1.0);
             }
+            // 外周 1px の輪だけ不透明にし、内側は地のティントの不透明度にする。
             buffer.set_alpha_round_rect(client, corner, 0xFF);
-            buffer.set_alpha_round_rect(inset(client, 1), (corner - 1).max(0), 0x00);
+            buffer.set_alpha_round_rect(inset(client, 1), (corner - 1).max(0), TINT_ALPHA);
         } else {
             match &canvas {
                 Some(c) => {
@@ -319,6 +328,24 @@ unsafe fn draw_glyph(
         );
         SelectObject(hdc, old);
     }
+}
+
+/// Acrylic の上へ重ねる地の不透明度（85%）。
+///
+/// 高いほどトークンの地に近づき、低いほど素材が強く出る。85% で「配色は破綻しないが、
+/// 背後の明暗はうっすら透ける」という Windows 11 のメニューに近い見え方になる。
+const TINT_ALPHA: u8 = 0xD9;
+
+/// `color` を不透明度 `alpha` で**前乗算**した色。
+///
+/// 延長フレーム上の 32bpp DIB は前乗算アルファで合成されるので、半透明に見せたい塗りは
+/// 先に色のほうを暗くしておく必要がある（アルファだけ下げると色が明るいまま残って濁る）。
+fn premultiply(color: COLORREF, alpha: u8) -> COLORREF {
+    let scale = |shift: u32| {
+        let channel = (color.0 >> shift) & 0xFF;
+        (channel * alpha as u32 / 255) << shift
+    };
+    COLORREF(scale(0) | scale(8) | scale(16))
 }
 
 /// `rect` を全辺 `amount` だけ内側へ寄せる。

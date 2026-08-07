@@ -193,6 +193,7 @@ pub(crate) unsafe fn create(
     // ハイコントラストでは角丸も Acrylic も張らない（#905 の規約。面の濃淡と半透明は
     // 「見える／見えない」の 2 値で組まれた配色を壊す）。
     let rounded = !colors.high_contrast && apply_round_corners(hwnd);
+    apply_dark_mode(hwnd, style.dark);
     let acrylic = !colors.high_contrast && apply_acrylic(hwnd);
 
     let state = Box::new(PopupWindowState {
@@ -277,6 +278,27 @@ fn apply_round_corners(hwnd: HWND) -> bool {
         )
     }
     .is_ok()
+}
+
+/// このウィンドウの DWM 明暗を実効テーマへ揃える。
+///
+/// **Acrylic の見た目はこれで決まる。** `DWMSBT_TRANSIENTWINDOW` の素材を DWM が明暗どちらで
+/// 描くかは `DWMWA_USE_IMMERSIVE_DARK_MODE` を見ており、アプリ側のカラートークンとは無関係。
+/// 立てないとダークテーマでも素材はライトのまま出るため、`text_primary`（白）の文言が
+/// 明るい地に載ってほとんど読めなくなる（実機で確認: 地 `#D3D3D3` に白文字）。
+/// **Acrylic を張る前に呼ぶこと。**
+fn apply_dark_mode(hwnd: HWND, dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    // 属性は BOOL（4 バイト）。0/1 を i32 で渡す。
+    let value: i32 = i32::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&value) as u32,
+        );
+    }
 }
 
 /// Acrylic（`DWMSBT_TRANSIENTWINDOW`）を要求する。
