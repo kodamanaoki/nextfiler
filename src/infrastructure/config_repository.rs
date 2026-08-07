@@ -299,6 +299,191 @@ sort_descending = true
         );
     }
 
+    /// 部分的にしか書かれていない設定ファイルの 1 ケース。
+    struct PartialCase {
+        /// 失敗時に出す説明。
+        name: &'static str,
+        /// `config.toml` の中身（書かれていないセクション・キーは既定になるべき）。
+        toml: &'static str,
+        /// 読めた `AppConfig` に対する検証。
+        check: fn(&AppConfig),
+    }
+
+    /// 部分的な `config.toml` が、**書いた値を保ったまま**読めることを確かめる（#1289）。
+    ///
+    /// 必須フィールド（`Option` でも `#[serde(default)]` でもないフィールド）が 1 つでも
+    /// 欠けると `try_into::<AppConfig>()` が失敗し、`load` が設定ファイルを丸ごと捨てて
+    /// `AppConfig::default()` を返す。この壊れ方は「デシリアライズが成功すること」を見る
+    /// テストでは捕まらない（既定へ落ちた `AppConfig` も型としては正常）ため、
+    /// **書いた値が実際に反映されていること**を各ケースでアサートする。
+    ///
+    /// 併せて「書いていない値が既定になる」ことも確かめる。ここは `WindowConfig::default()`
+    /// の値（x=100 / width=1024 …）であって、フィールド**型**の既定（`i32` なら 0）では
+    /// ないことを固定する——`#[serde(default)]` をコンテナではなくフィールドに付けると
+    /// 幅 0 のウィンドウが復元されるため。
+    const PARTIAL_CASES: &[PartialCase] = &[
+        PartialCase {
+            name: "[[user_commands]] だけ（Issue #1289 の再現手順）",
+            toml: "\
+[[user_commands]]
+name = \"PowerShell\"
+program = \"powershell.exe\"
+",
+            check: |config| {
+                let commands = config
+                    .user_commands
+                    .as_ref()
+                    .expect("user_commands が読めていない");
+                assert_eq!(commands.len(), 1);
+                assert_eq!(commands[0].display_name(), Some("PowerShell"));
+                assert_eq!(commands[0].program(), Some("powershell.exe"));
+                // 書いていない [window] は既定。型の既定（0）ではない。
+                assert_eq!(config.window.width, 1024);
+                assert_eq!(config.window.x, 100);
+            },
+        },
+        PartialCase {
+            name: "トップレベルの language だけ",
+            toml: "language = \"ja\"\n",
+            check: |config| {
+                assert_eq!(config.language, Some("ja".to_string()));
+                assert_eq!(config.window.height, 768);
+            },
+        },
+        PartialCase {
+            name: "[theme] に font_size だけ（mode を省く）",
+            toml: "\
+[theme]
+font_size = 14
+",
+            check: |config| {
+                let theme = config.theme.as_ref().expect("theme が読めていない");
+                assert_eq!(theme.font_size, Some(14));
+                // mode の既定は空文字だが、大事なのは解決結果が
+                // [theme] セクションごと無い場合と同じ System になること。
+                assert_eq!(
+                    crate::presentation::theme::ThemeMode::from(theme.mode.as_str()),
+                    crate::presentation::theme::ThemeMode::System
+                );
+            },
+        },
+        PartialCase {
+            name: "[window] に width だけ",
+            toml: "\
+[window]
+width = 1600
+",
+            check: |config| {
+                assert_eq!(config.window.width, 1600);
+                // 残りは WindowConfig::default()。型の既定（0 / false）ではない。
+                assert_eq!(config.window.height, 768);
+                assert_eq!(config.window.x, 100);
+                assert_eq!(config.window.y, 100);
+                assert!(config.window.show_tree_view);
+                assert!(!config.window.is_maximized);
+            },
+        },
+        PartialCase {
+            name: "[history] に history だけ（current_index / input_history を省く）",
+            toml: "\
+[history]
+history = [\"file:///C:/work\"]
+",
+            check: |config| {
+                let history = config.history.as_ref().expect("history が読めていない");
+                assert_eq!(history.history, vec!["file:///C:/work"]);
+                assert_eq!(history.current_index, 0);
+                assert!(history.input_history.is_empty());
+            },
+        },
+        PartialCase {
+            name: "registered_folders の 1 件が path を欠く（そのエントリだけ捨てる）",
+            toml: "\
+language = \"ja\"
+registered_folders = [
+    { label = \"path のない壊れたエントリ\" },
+    { path = 'D:\\Archive', label = \"書庫\" },
+]
+",
+            check: |config| {
+                let folders = config
+                    .registered_folders
+                    .as_ref()
+                    .expect("registered_folders が読めていない");
+                assert_eq!(folders.len(), 1, "path を欠くエントリだけが捨てられる");
+                assert_eq!(folders[0].path, "D:\\Archive");
+                assert_eq!(folders[0].label, Some("書庫".to_string()));
+                // 壊れたエントリは他の設定を巻き込まない。
+                assert_eq!(config.language, Some("ja".to_string()));
+            },
+        },
+        PartialCase {
+            name: "[[registered_folders]] テーブル配列で path が空白だけ",
+            toml: "\
+[[registered_folders]]
+path = \"   \"
+label = \"空白\"
+
+[[registered_folders]]
+path = 'C:\\Projects'
+",
+            check: |config| {
+                let folders = config
+                    .registered_folders
+                    .as_ref()
+                    .expect("registered_folders が読めていない");
+                assert_eq!(folders.len(), 1, "空白だけの path は捨てられる");
+                assert_eq!(folders[0].path, "C:\\Projects");
+            },
+        },
+    ];
+
+    #[test]
+    fn test_partial_config_keeps_written_values() {
+        for case in PARTIAL_CASES {
+            let (_temp_file, repo) = setup_temp_config();
+            fs::write(_temp_file.path(), case.toml).expect("テスト用 TOML 書き込みに失敗しました");
+
+            let config = repo.load();
+            (case.check)(&config);
+
+            // ついでに: 部分 config でも migration は現行バージョンまで進む。
+            assert_eq!(
+                config.version,
+                crate::domain::config::CURRENT_CONFIG_VERSION,
+                "ケース「{}」",
+                case.name
+            );
+        }
+    }
+
+    /// `config.toml.example` をそのままコピーした設定ファイルが実際に読めることを保証する
+    /// （#1289）。example は `[window]` を含まず「空のままで構いません」と案内しているが、
+    /// `AppConfig.window` が必須だった頃は**このファイルをコピーしただけで設定が丸ごと
+    /// 無視されていた**（`language = "ja"` すら効かない）。
+    ///
+    /// 実ファイルを `include_str!` で取り込むため、example 側が後から必須フィールドを
+    /// 欠く形へドリフトしてもここで止まる。
+    #[test]
+    fn test_config_example_loads_as_written() {
+        let example = include_str!("../../config.toml.example");
+        assert!(
+            !example.contains("\n[window]"),
+            "example が [window] を持つようになったらこのテストの前提を見直すこと"
+        );
+
+        let (_temp_file, repo) = setup_temp_config();
+        fs::write(_temp_file.path(), example).expect("テスト用 TOML 書き込みに失敗しました");
+
+        let config = repo.load();
+        // example に書かれている値が実際に効いていること。
+        assert_eq!(config.language, Some("ja".to_string()));
+        let theme = config.theme.expect("[theme] が読めていない");
+        assert_eq!(theme.mode, "system");
+        // 書かれていない [window] は既定。
+        assert_eq!(config.window.width, 1024);
+    }
+
     /// registered_folders がインラインテーブルの配列としてまとめて書き出され、
     /// テーブル配列（`[[registered_folders]]`）にならないことを確認する。
     #[test]
