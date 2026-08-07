@@ -677,11 +677,13 @@ pub unsafe fn handle(
         const CONFIG_TOAST_DURATION_MS: u32 = 10_000;
 
         let Some(toast) = &mut state.ui.toast_manager else {
-            log::warn!("config fell back to defaults ({failure:?}) but the toast manager is not ready");
+            log::warn!(
+                "config fell back to defaults ({failure:?}) but the toast manager is not ready"
+            );
             return;
         };
-        let mut options =
-            ToastOptions::warning(crate::fl!("toast-config-load-failed")).with_duration(CONFIG_TOAST_DURATION_MS);
+        let mut options = ToastOptions::warning(crate::fl!("toast-config-load-failed"))
+            .with_duration(CONFIG_TOAST_DURATION_MS);
         // 退避先そのものではなくフォルダーを開く。`.invalid` に関連付けは無く、ファイルを
         // 直接開こうとすると「ファイルを開くプログラムの選択」に化ける。
         if let Some(dir) = backup_dir {

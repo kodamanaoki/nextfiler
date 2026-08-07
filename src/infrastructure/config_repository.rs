@@ -121,7 +121,10 @@ impl ConfigRepository {
                                     "Failed to deserialize migrated config, falling back to defaults: {:?}",
                                     e
                                 );
-                                return (AppConfig::default(), Some(ConfigLoadFailure::Deserialize));
+                                return (
+                                    AppConfig::default(),
+                                    Some(ConfigLoadFailure::Deserialize),
+                                );
                             }
                         }
                     }
@@ -568,7 +571,8 @@ path = 'C:\\Projects'
     #[test]
     fn load_reporting_returns_failure_kind() {
         for case in LOAD_OUTCOME_CASES {
-            let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+            let temp_dir =
+                tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
             let file_path = temp_dir.path().join("config.toml");
             if let Some(toml) = case.toml {
                 fs::write(&file_path, toml).expect("テスト用 TOML 書き込みに失敗しました");
@@ -689,7 +693,8 @@ path = 'C:\\Projects'
         );
 
         let (_, failure) = repo.load_reporting();
-        repo.preserve_if_unreadable(failure).expect("退避先が返るべき");
+        repo.preserve_if_unreadable(failure)
+            .expect("退避先が返るべき");
 
         assert_eq!(
             fs::read_to_string(&backup_path).expect("退避先を読めない"),
