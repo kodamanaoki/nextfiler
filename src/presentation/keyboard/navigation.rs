@@ -1140,6 +1140,67 @@ mod tests {
         assert_eq!(cycle.next(None), Some(TabStop::CommandBar));
     }
 
+    /// `start` から一周して戻るまでの並び。閉じない（`next` が `None` を返す・戻ってこない）
+    /// 場合はその場で落とす。
+    fn ring_from(cycle: &TabCycle, start: TabStop) -> Vec<TabStop> {
+        let mut ring = vec![start];
+        let mut current = start;
+        loop {
+            let next = cycle.next(Some(current)).expect("巡回に行き止まりは無い");
+            if next == start {
+                return ring;
+            }
+            assert!(ring.len() < 8, "巡回が閉じない: {ring:?}");
+            ring.push(next);
+            current = next;
+        }
+    }
+
+    /// `WindowState` から並びを組む配線（#827）。`next` の表がどれだけ正しくても、ここで
+    /// 「非表示のツリーを載せる」「無いバーを載せる」をやれば巡回は壊れる。受け入れ条件の
+    /// 「ツリー非表示時・ペイン数 1/2 の分岐が既存どおり動く」を実際に支えているのはこの変換。
+    #[test]
+    fn the_cycle_is_built_from_what_is_actually_on_screen() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+        use crate::tests::mocks::{MockToolbar, MockTreeView};
+        use TabStop::{CommandBar, Pane, Tree};
+
+        // (バーを持つ, ツリービューを持つ, ツリー表示, ペイン数, 期待する巡回)
+        let cases: &[(bool, bool, bool, usize, &[TabStop])] = &[
+            (true, true, true, 2, &[Pane(0), Pane(1), CommandBar, Tree]),
+            // 表示オフのツリーは載せない（ビューは生きている）。
+            (true, true, false, 2, &[Pane(0), Pane(1), CommandBar]),
+            // ビューそのものが無ければ、表示オンでも載せない。
+            (true, false, true, 2, &[Pane(0), Pane(1), CommandBar]),
+            (true, true, true, 1, &[Pane(0), CommandBar, Tree]),
+            // バー未生成（テストの既定）は #827 以前の巡回のまま。
+            (false, true, true, 2, &[Pane(0), Pane(1), Tree]),
+            (false, false, false, 1, &[Pane(0)]),
+        ];
+
+        for &(bar, tree_view, show_tree, panes, expected) in cases {
+            let mut state = create_test_state();
+            if panes == 2 {
+                push_second_pane(&mut state);
+            }
+            if bar {
+                state.ui.ui_components.toolbar = Some(Box::new(MockToolbar::new()));
+            }
+            if tree_view {
+                state.ui.tree_view_state.view = Some(Box::new(MockTreeView::new(Vec::new())));
+            }
+            state.ui.layout_state.show_tree_view = show_tree;
+
+            assert_eq!(
+                ring_from(&TabCycle::of(&state), Pane(0)),
+                expected,
+                "bar={bar} tree_view={tree_view} show_tree={show_tree} panes={panes}"
+            );
+        }
+    }
+
     /// フォーカスのある `HWND` から現在地を引く（#827）。ここを取り違えると、巡回の表が
     /// どれだけ正しくても行き先が 1 つずれる。
     #[test]
