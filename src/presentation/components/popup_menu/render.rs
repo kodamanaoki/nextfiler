@@ -85,10 +85,16 @@ unsafe fn draw_background(
             // 破綻し、とくに hover バックプレートが**周囲より暗く**なって Fluent と逆になる。
             // ここで地の色をほぼ不透明に重ねると、面はトークンの地の近くへ戻り、素材の揺らぎだけが
             // 残る（それが Acrylic の見え方）。
-            if let Some(c) = &canvas {
-                // 前乗算済みの面にするので、色をあらかじめ不透明度ぶん暗くしてから塗る。
-                c.fill_round_rect(client, corner, premultiply(colors.background, TINT_ALPHA));
-                c.frame_round_rect(client, corner, colors.border, 1.0);
+            // 前乗算済みの面にするので、色をあらかじめ不透明度ぶん暗くしてから塗る。
+            let tinted = premultiply(colors.background, TINT_ALPHA);
+            match &canvas {
+                Some(c) => {
+                    c.fill_round_rect(client, corner, tinted);
+                    c.frame_round_rect(client, corner, colors.border, 1.0);
+                }
+                // GDI+ が使えない環境では角丸をあきらめて素の矩形で塗る。ここを塗らずに
+                // アルファだけ立てると、地が黒（DIB の初期値）のまま素材へ重なって真っ暗になる。
+                None => fill_solid(hdc, client, tinted),
             }
             // 外周 1px の輪だけ不透明にし、内側は地のティントの不透明度にする。
             buffer.set_alpha_round_rect(client, corner, 0xFF);

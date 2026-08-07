@@ -170,7 +170,7 @@ pub(crate) unsafe fn create(
     // ウィンドウタイトルはそのまま支援技術のコンテナ名になる（`bar` の `get_accName` が
     // `WM_GETTEXT` を引く）。見た目には出ない（枠の無いポップアップなので）。
     let title = windows::core::HSTRING::from(crate::fl!("acc-name-menu"));
-    let hwnd = unsafe {
+    let created = unsafe {
         CreateWindowExW(
             // フォーカスを奪わない（`WS_EX_NOACTIVATE`）。標準メニューと同じく、開いている間も
             // キーボードフォーカスは呼び出し元に残したままモーダルループで入力を横取りする。
@@ -187,8 +187,15 @@ pub(crate) unsafe fn create(
             None,
             None,
         )
-    }
-    .ok()?;
+    };
+    // フォントの所有権が [`PopupWindowState`] へ渡るのはこの下。ここで諦めるなら自分で解放する
+    // （呼び出し側は標準メニューへフォールバックするので、この経路は毎回のメニュー表示で通り得る）。
+    let Ok(hwnd) = created else {
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
+        return None;
+    };
 
     // ハイコントラストでは角丸も Acrylic も張らない（#905 の規約。面の濃淡と半透明は
     // 「見える／見えない」の 2 値で組まれた配色を壊す）。
