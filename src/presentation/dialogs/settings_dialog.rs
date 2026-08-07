@@ -37,6 +37,7 @@ pub mod panel_font;
 pub mod panel_google_drive;
 pub mod panel_language;
 pub mod panel_theme;
+pub mod panel_user_commands;
 pub mod panel_viewer;
 
 use layout::{
@@ -150,7 +151,8 @@ impl DialogState {
         //   一般 (idx=0)
         //     ├── 言語 (idx=1)
         //     ├── 表示 (idx=2)
-        //     └── ビューア (idx=11)
+        //     ├── ビューア (idx=11)
+        //     └── ユーザーコマンド (idx=12)
         //   外観 (idx=3)
         //     ├── テーマ (idx=4)
         //     └── フォント (idx=5)
@@ -181,6 +183,13 @@ impl DialogState {
             &crate::fl!("dialog-settings-category-viewer"),
             h_general,
             11,
+        );
+        // ユーザーコマンド（#867）も「一般」の子。ビューア（単一アプリの登録）と並べる。
+        Self::insert_tree_node(
+            hwnd_tree,
+            &crate::fl!("dialog-settings-category-user-commands"),
+            h_general,
+            12,
         );
         let h_appearance = Self::insert_tree_node(
             hwnd_tree,
@@ -283,6 +292,7 @@ impl DialogState {
             Box::new(EmptyPanel::new(containers[9])),
             panel_cloud::create(containers[10], h_font, dpi, &config)?,
             panel_viewer::create(containers[11], h_font, dpi, &config)?,
+            panel_user_commands::create(containers[12], h_font, dpi, &config)?,
         ];
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);

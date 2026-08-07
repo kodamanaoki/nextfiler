@@ -220,6 +220,13 @@ pub struct AppConfig {
     /// として扱う（`V` はトーストで知らせて何もしない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer: Option<ViewerConfig>,
+    /// ユーザー定義外部コマンド（ランチャー）の登録（#867）。`[[user_commands]]` の配列で、
+    /// **並び順がランチャーの並び順**（利用者が設定ダイアログで入れ替える）。
+    ///
+    /// セクションごと無い旧 config は「登録 0 件」として扱う（`Shift+X` はトーストで
+    /// 知らせて何もしない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_commands: Option<Vec<UserCommandConfig>>,
 }
 
 impl AppConfig {
@@ -304,6 +311,20 @@ impl AppConfig {
             .and_then(|c| c.command.as_deref())
             .map(str::trim)
             .filter(|command| !command.is_empty())
+    }
+
+    /// ランチャーに出せるユーザー定義外部コマンド（#867）。登録順のまま返す。
+    ///
+    /// **表示名か実行ファイルを欠く登録は落とす**。設定ダイアログは編集途中の空欄も
+    /// そのまま保存できる（打ちかけの登録を消さない）ので、「選べない項目がランチャーに
+    /// 並ぶ」のを防ぐ判定はここへ寄せて 1 か所にする（`viewer_command` と同じ方針）。
+    pub fn user_commands(&self) -> Vec<&UserCommandConfig> {
+        self.user_commands
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry.is_runnable())
+            .collect()
     }
 
     /// 圧縮ダイアログの初期選択に使う形式（#866）。未設定・未知の値は既定（ZIP）へ倒す。
@@ -587,6 +608,65 @@ pub struct ViewerConfig {
     /// （設定ダイアログの「参照…」で選んだ場合は必要なら自動で囲む）。
     #[serde(default)]
     pub command: Option<String>,
+}
+
+/// ユーザー定義外部コマンド 1 件の登録（#867）。`[[user_commands]]` の 1 要素。
+///
+/// ビューア（[`ViewerConfig`]）が「前置きの文字列 1 本」なのに対し、こちらは実行ファイルと
+/// 引数を分けて持つ。引数はマクロ（`$F` / `$MF` …）で対象ファイルを差し込むテンプレートで、
+/// **どこに差し込むか**を利用者が決められる必要があるため（`-diff $F $O` のように末尾とは
+/// 限らない）。引用は組み立て側（[`user_command_launch`]）が行うので、テンプレートに
+/// `"` を書く必要はない。
+///
+/// [`user_command_launch`]: crate::infrastructure::user_command_launch
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserCommandConfig {
+    /// ランチャーに出す表示名。空欄の登録は一覧に出さない（選べない項目になるため）。
+    #[serde(default)]
+    pub name: Option<String>,
+    /// 実行ファイルのパス（`C:\tools\diff.exe`）または PATH 上の名前（`notepad.exe`）。
+    /// 空白を含んでいても利用者が引用する必要はない——組み立て側が 1 引数として囲む。
+    #[serde(default)]
+    pub program: Option<String>,
+    /// 引数テンプレート（[`user_command`](crate::domain::user_command) のマクロが使える）。
+    /// 未設定・空欄は「引数なし」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    /// 作業ディレクトリのテンプレート。未設定・空欄は NextFiler と同じ（＝指定しない）。
+    /// 対象は絶対パスで渡るので、通常は指定しなくても動く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+}
+
+impl UserCommandConfig {
+    /// 前後の空白を落とした表示名。空欄なら `None`。
+    pub fn display_name(&self) -> Option<&str> {
+        Self::non_empty(self.name.as_deref())
+    }
+
+    /// 前後の空白を落とした実行ファイル。空欄なら `None`。
+    pub fn program(&self) -> Option<&str> {
+        Self::non_empty(self.program.as_deref())
+    }
+
+    /// 引数テンプレート。未設定・空欄は `""`（引数なし）。**間の空白は区切りなので残す**。
+    pub fn args(&self) -> &str {
+        self.args.as_deref().map(str::trim).unwrap_or_default()
+    }
+
+    /// 作業ディレクトリのテンプレート。未設定・空欄なら `None`。
+    pub fn working_dir(&self) -> Option<&str> {
+        Self::non_empty(self.working_dir.as_deref())
+    }
+
+    /// ランチャーに出せる登録か（表示名と実行ファイルの両方がある）。
+    pub fn is_runnable(&self) -> bool {
+        self.display_name().is_some() && self.program().is_some()
+    }
+
+    fn non_empty(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
 }
 
 /// タスクバーのジャンプリスト設定（#799）。`[jump_list]` セクション。

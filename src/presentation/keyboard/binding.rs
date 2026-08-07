@@ -262,6 +262,14 @@ pub const BINDINGS: &[Binding] = &[
     // コンテキストメニューから実行でき、`[keybindings]` で好きな chord へ割り当て直せる
     // （カタログには残してある）。
     b(Chord::plain(KEY_V), Scope::Any, menu::IDM_FILE_VIEW),
+    // ユーザー定義外部コマンドのランチャー（#867）。`X`（関連付け実行）の対として
+    // 「登録した外部ツールで実行」を `Shift+X` に置く。明示束縛が必須で、無いと shift
+    // フォールバックで `X`（実行）へ落ちる（`Shift+O` / `Shift+D` と同じ事情）。
+    b(
+        Chord::shift(KEY_X),
+        Scope::Any,
+        menu::IDM_TOOLS_USER_COMMANDS,
+    ),
     // 2 ペインのパス同期（#869）。`Shift+O` は明示束縛が必須で、無いと Shift フォールバックで
     // `O`（逆方向）へ落ちる。
     b(
@@ -389,6 +397,12 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         Category::FileOps,
     ),
     c("view", Scope::Any, menu::IDM_FILE_VIEW, Category::FileOps),
+    c(
+        "user_commands",
+        Scope::Any,
+        menu::IDM_TOOLS_USER_COMMANDS,
+        Category::FileOps,
+    ),
     c(
         "duplicate",
         Scope::Any,

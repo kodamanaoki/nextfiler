@@ -628,6 +628,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_local_folder,
         checked: None,
     },
+    // ユーザー定義外部コマンドのランチャー（#867）。ここで開くのはポップアップだけなので
+    // 常に有効にし、登録 0 件・対象なしはコントローラー側がトーストで返す。有効条件へ
+    // 「登録が 1 件以上か」を入れると `CommandContext` が config 読み取りを抱えることになり、
+    // 選択が動くたびに UI スレッドでファイル I/O が走る（#1266 と同じ理由）。
+    Command {
+        id: menu::IDM_TOOLS_USER_COMMANDS,
+        name_key: "cmd-user-commands",
+        menu_key: Some("menu-user-commands"),
+        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
+        glyph: None,
+        accel_key: Some("accel-user-commands"),
+        aliases: &["user", "commands", "launcher", "external", "tools", "run"],
+        in_palette: true,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_EDIT_RESTORE,
         name_key: "cmd-edit-restore",

@@ -1,0 +1,675 @@
+//! ユーザー定義外部コマンド（ランチャー）の起動（#867、`Shift+X`）。
+//!
+//! 設定 `[[user_commands]]` に登録した外部ツールをポップアップに並べ、選ばれたものを
+//! 選択状態から作った引数で起動する。伝統的ファイラー（だいなファイラーの「外部コマンド」・
+//! あふw の `B`）のランチャーに相当し、`X`（関連付け実行）・`E`（編集）・`V`（登録ビューア、
+//! #855）とは独立した枠。
+//!
+//! # 個々の登録をメニューバーへ並べない理由
+//!
+//! メニューバーは起動時に 1 度だけ組み立てる（[`menu::create_menu`]）。登録をそこへ直接
+//! 並べると、設定ダイアログで足したコマンドが次回起動まで出てこない。ポップアップは押した
+//! ときに毎回組むので、この陳腐化が構造的に起きない。
+//!
+//! # 対象の取り方
+//!
+//! - `$F` / `$N`（カーソル項目）は [`NavigationController::get_focused_item`] から取り、
+//!   `..`（[`FileType::ParentDir`]）は落とす。`..` の `FileItem` は **path が親フォルダー
+//!   自身**なので、通すと外部ツールが親フォルダーを対象に動く（#1103 / #1113 と同型）。
+//! - `$MF`（チェック項目）は [`Pane::get_selected_file_items`] 由来なので `..` の除外は
+//!   中央のフィルタ（#1274）に従う。未チェックならカーソル行 1 件へフォールバックする。
+//! - 外部プロセスへ渡せるのは OS のファイルシステムパスだけなので、項目は
+//!   `local_physical_source_ok`（#1278 と同じ観点）、フォルダーは `local_physical_dest_ok`
+//!   （#877 と同じ観点）で絞る。**両者を取り違えると検索結果（`search://`）で食い違う**。
+//!
+//! [`menu::create_menu`]: crate::presentation::components::menu::create_menu
+//! [`FileType::ParentDir`]: crate::domain::FileType::ParentDir
+//! [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
+
+use super::{NavigationController, WindowState};
+use crate::domain::config::UserCommandConfig;
+use crate::domain::user_command::CommandMacro;
+use crate::infrastructure::user_command_launch::{MacroValues, UserCommandError};
+use crate::presentation::components::menu;
+use windows::Win32::Foundation::HWND;
+
+/// ランチャー（`Shift+X`）を押したときに実際に何が起きるか。
+///
+/// プロセス起動もメニュー表示も伴わない判定部分をここへ切り出し、表として検証できるように
+/// する（#855 の `ViewerAction` と同型）。
+#[derive(Debug, PartialEq, Eq)]
+enum LauncherAction {
+    /// この表示名の並びでポップアップを出す（並びは帯 id の index と一致する）。
+    /// `dropped` は帯の上限で載せられなかった件数。
+    Show { names: Vec<String>, dropped: usize },
+    /// 開けない理由をトーストで知らせる。
+    Warn(UserCommandBlocked),
+}
+
+/// ランチャーの項目を選んだときに実際に何が起きるか。
+#[derive(Debug, PartialEq, Eq)]
+enum RunAction {
+    /// この登録を、この値で起動する（`Box` は他の枝との大きさの差を詰めるため）。
+    Launch(Box<Launch>),
+    /// 起動できない理由をトーストで知らせる。
+    Warn(UserCommandBlocked),
+    /// 指した登録がもう無い（設定が入れ替わった後の遅れた選択）。黙って戻る。
+    Nothing,
+}
+
+/// 起動 1 回分の材料（登録の内容と、そこへ差し込む値）。
+#[derive(Debug, PartialEq, Eq)]
+struct Launch {
+    entry: UserCommandConfig,
+    values: MacroValues,
+}
+
+/// 外部コマンドを起動できない理由（#867）。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum UserCommandBlocked {
+    /// 設定に外部コマンドが 1 件も登録されていない。
+    NotConfigured,
+    /// 対象がローカルの実体ではない（クラウド／アーカイブ／疑似 FS／ごみ箱）。
+    /// マクロを使わない登録（アプリを起動するだけ）はここで止めない。
+    NotLocal,
+    /// 使っているマクロの値が今の状態から取れない（1 ペイン表示で `$O` を使う等）。
+    Missing(CommandMacro),
+    /// `CreateProcessW` が失敗した（実行ファイルが無い・登録の打ち間違い）。
+    LaunchFailed,
+}
+
+pub struct UserCommandController;
+
+impl UserCommandController {
+    /// ランチャーのポップアップを開き、選ばれた登録を起動する（`Shift+X`）。
+    ///
+    /// `TrackPopupMenu` は同期（閉じるまで戻らない）なので、**閉じた後に**起動する
+    /// （#825 のブレッドクラムフライアウトと同じ形）。項目 id は動的帯
+    /// （[`menu::USER_CMD_FIRST`]）で振り、選択された id を `user_cmd_index` で index へ
+    /// 戻す——`WM_COMMAND` で同じ id が届いたときとまったく同じ経路で実行するため。
+    pub fn open_launcher(state: &mut WindowState, window: HWND) {
+        let (names, dropped) = match Self::launcher_action(state) {
+            LauncherAction::Show { names, dropped } => (names, dropped),
+            LauncherAction::Warn(reason) => {
+                Self::warn(state, reason);
+                return;
+            }
+        };
+
+        let Some(index) = Self::show_launcher_menu(state, window, &names, dropped) else {
+            return;
+        };
+        Self::run_by_index(state, index);
+    }
+
+    /// ランチャーに並べる表示名。登録が 1 件も無ければ理由を返す。
+    ///
+    /// 帯に載る上限（[`menu::USER_CMD_CAPACITY`]）を超える分は落とすが、**落としたことは
+    /// ポップアップ側で明示する**（黙って消すと「全部出ている」と誤読される）。
+    fn launcher_action(state: &WindowState) -> LauncherAction {
+        let config = Self::config(state);
+        let runnable = config.user_commands();
+        let names: Vec<String> = runnable
+            .iter()
+            .take(menu::USER_CMD_CAPACITY)
+            .filter_map(|entry| entry.display_name().map(str::to_string))
+            .collect();
+
+        if names.is_empty() {
+            return LauncherAction::Warn(UserCommandBlocked::NotConfigured);
+        }
+        LauncherAction::Show {
+            dropped: runnable.len() - names.len(),
+            names,
+        }
+    }
+
+    /// ポップアップを出し、選ばれた項目の index を返す。閉じただけなら `None`。
+    ///
+    /// 表示位置は**アクティブペインの一覧の左上**にする。キーボード（`Shift+X`）やコマンド
+    /// パレットからも開くコマンドなので、マウスカーソル位置に出すと「別モニターのどこか」に
+    /// 開きうる。一覧の角なら常に画面内で、操作対象の近くになる。
+    fn show_launcher_menu(
+        state: &mut WindowState,
+        window: HWND,
+        names: &[String],
+        dropped: usize,
+    ) -> Option<usize> {
+        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+
+        let anchor = Self::popup_anchor(state, window);
+
+        let mut builder =
+            MenuBuilder::new_popup()
+                .ok()?
+                .with_icon_style(MenuIconStyle::from_tokens(
+                    state.ui.theme_state.theme.colors(),
+                    state.ui.theme_state.theme.scale(16),
+                ));
+        for (index, name) in names.iter().enumerate() {
+            builder = builder.add_item(menu::USER_CMD_FIRST + index, name);
+        }
+        if dropped > 0 {
+            builder = builder
+                .add_separator()
+                // 無効項目の id は「何も選ばれなかった」と同じ 0 にする。
+                .add_disabled_item(0, &crate::fl!("user-commands-truncated", count = dropped));
+        }
+
+        let cmd = builder.show_popup(window, anchor.0, anchor.1);
+        let h_menu = builder.build();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
+        }
+        cmd.ok().and_then(menu::user_cmd_index)
+    }
+
+    /// ポップアップを出す画面座標（アクティブペインの一覧の左上から少し内側）。
+    ///
+    /// 一覧がまだ無い（起動直後・ヘッドレス）ときはウィンドウの左上へ落とす。
+    fn popup_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+            .map(|list_view| list_view.get_handle())
+            .filter(|hwnd| !hwnd.0.is_null())
+            .unwrap_or(window);
+
+        let mut rect = RECT::default();
+        // SAFETY: 有効なウィンドウハンドルと、書き込み先の RECT を渡している。
+        if unsafe { GetWindowRect(target, &mut rect) }.is_err() {
+            return (0, 0);
+        }
+        let offset = state.ui.theme_state.theme.scale(8);
+        (rect.left + offset, rect.top + offset)
+    }
+
+    /// 帯 id から戻した index の登録を起動する（ポップアップ選択と `WM_COMMAND` の共通経路）。
+    pub fn run_by_index(state: &mut WindowState, index: usize) {
+        match Self::run_action(state, index) {
+            RunAction::Launch(launch) => {
+                let Launch { entry, values } = *launch;
+                let result = crate::infrastructure::user_command_launch::run_user_command(
+                    entry.program().unwrap_or_default(),
+                    entry.args(),
+                    entry.working_dir(),
+                    &values,
+                );
+                if let Err(error) = result {
+                    Self::warn(
+                        state,
+                        match error {
+                            UserCommandError::Missing(command_macro) => {
+                                UserCommandBlocked::Missing(command_macro)
+                            }
+                            UserCommandError::LaunchFailed => UserCommandBlocked::LaunchFailed,
+                        },
+                    );
+                }
+            }
+            RunAction::Warn(reason) => Self::warn(state, reason),
+            RunAction::Nothing => {}
+        }
+    }
+
+    /// 起動の判定本体。プロセスは起動せず、何をすべきかだけを返す。
+    fn run_action(state: &WindowState, index: usize) -> RunAction {
+        let config = Self::config(state);
+        let Some(entry) = config.user_commands().get(index).map(|e| (*e).clone()) else {
+            // 設定を差し替えた直後の遅れた選択。無効な index で別のコマンドを起動しない。
+            return RunAction::Nothing;
+        };
+
+        let pane_index = state.ui.pane_manager.active_pane_index;
+        let values = Self::macro_values(state, pane_index);
+
+        // 可否は「**実際に使っているマクロ**へ差し込む値があるか」で決める（PR #1286
+        // レビュー P2）。アクティブペインがローカルかどうかで一括に決めると、`$O` しか
+        // 使わない登録が「アクティブはクラウド・逆ペインはローカル」で拒否される——値は
+        // 揃っているのに実行できない。マクロを使わない登録（アプリを起動するだけ・作業
+        // ディレクトリを固定パスで書いた登録を含む）はどこを開いていても動く。
+        let used: Vec<_> = [Some(entry.args()), entry.working_dir()]
+            .into_iter()
+            .flatten()
+            .flat_map(|template| {
+                crate::domain::user_command::macros_used(
+                    &crate::domain::user_command::parse_template(template),
+                )
+            })
+            .collect();
+
+        if let Some(&missing) = used.iter().find(|&&m| !values.has_value(m)) {
+            // 理由は利用者が次に取れる行動で選ぶ。ローカルの実体をまったく開いていない
+            // なら「ローカルのみ」（場所を移せば解決する）、開いているのに値が無いなら
+            // どのマクロが埋まらなかったか（選択やペイン構成の問題）を示す。
+            return RunAction::Warn(if Self::has_any_local_target(state, pane_index) {
+                UserCommandBlocked::Missing(missing)
+            } else {
+                UserCommandBlocked::NotLocal
+            });
+        }
+
+        RunAction::Launch(Box::new(Launch { entry, values }))
+    }
+
+    /// 現在のペインからマクロへ差し込める値を集める。
+    fn macro_values(state: &WindowState, pane_index: usize) -> MacroValues {
+        use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+
+        let source_ok = FileOperationController::local_physical_source_ok(state, pane_index);
+        let dest_ok = FileOperationController::local_physical_dest_ok(state, pane_index);
+        let panes = &state.ui.pane_manager.panes;
+
+        // `..` は落とす（path が親フォルダー自身なので、通すと親を対象に動く）。
+        let focused = source_ok
+            .then(|| NavigationController::get_focused_item(state, pane_index))
+            .flatten()
+            .filter(|item| item.file_type != crate::domain::FileType::ParentDir)
+            .map(|item| item.path);
+
+        let marked = if source_ok {
+            panes
+                .get(pane_index)
+                .map(|pane| pane.get_selected_paths())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let current_dir = dest_ok
+            .then(|| {
+                panes
+                    .get(pane_index)
+                    .map(|pane| pane.get_current_path().fs_boundary_path())
+            })
+            .flatten();
+
+        // 逆ペインは 2 ペイン表示のときだけ。こちらもローカルの実体フォルダーに限る。
+        let other_index = (panes.len() > 1).then(|| usize::from(pane_index == 0));
+        let other_pane = other_index
+            .filter(|&other| FileOperationController::local_physical_dest_ok(state, other))
+            .and_then(|other| {
+                panes
+                    .get(other)
+                    .map(|pane| pane.get_current_path().fs_boundary_path())
+            });
+
+        MacroValues {
+            focused,
+            current_dir,
+            marked,
+            other_pane,
+        }
+    }
+
+    /// マクロへ渡せるローカルの実体が、項目側かフォルダー側のどちらかにあるか。
+    ///
+    /// 両方を見るのは、検索結果（`search://`）ではカレントが実体を持たない一方で項目は
+    /// 実ローカルファイルであり、逆に `..` しかない空フォルダーでは項目が無くてもカレントは
+    /// 渡せるため。片方だけで判定すると、そのどちらかで「ローカルなのに使えない」になる。
+    fn has_any_local_target(state: &WindowState, pane_index: usize) -> bool {
+        use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+
+        FileOperationController::local_physical_source_ok(state, pane_index)
+            || FileOperationController::local_physical_dest_ok(state, pane_index)
+    }
+
+    fn config(state: &WindowState) -> crate::domain::config::AppConfig {
+        state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default()
+    }
+
+    /// 起動しなかった理由をトーストで知らせる。
+    ///
+    /// 文言に「設定 > ユーザーコマンド」のような**誘導先は入れない**——トーストの幅は固定で、
+    /// 超えた分は省略記号に落ちる（#855 で実測）。登録場所は設定ダイアログを開けば見える。
+    fn warn(state: &mut WindowState, reason: UserCommandBlocked) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let message = match reason {
+            UserCommandBlocked::NotConfigured => crate::fl!("toast-user-command-not-configured"),
+            UserCommandBlocked::NotLocal => crate::fl!("toast-user-command-local-only"),
+            UserCommandBlocked::Missing(command_macro) => crate::fl!(
+                "toast-user-command-missing-value",
+                macro_name = command_macro.spelling()
+            ),
+            UserCommandBlocked::LaunchFailed => crate::fl!("toast-user-command-failed"),
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::{AppConfig, ConfigStore};
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state_with_fs, push_second_pane,
+    };
+    use crate::tests::mocks::MockFileSystem;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// 固定の `AppConfig` を返す `ConfigStore`。登録内容だけを差し替えるために使う。
+    struct FixedConfigStore(AppConfig);
+
+    impl ConfigStore for FixedConfigStore {
+        fn load(&self) -> AppConfig {
+            self.0.clone()
+        }
+        fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    fn entry(name: &str, program: &str, args: &str) -> UserCommandConfig {
+        UserCommandConfig {
+            name: Some(name.to_string()),
+            program: Some(program.to_string()),
+            args: (!args.is_empty()).then(|| args.to_string()),
+            working_dir: None,
+        }
+    }
+
+    fn set_user_commands(state: &mut WindowState, entries: Vec<UserCommandConfig>) {
+        let config = AppConfig {
+            user_commands: Some(entries),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+    }
+
+    fn local_state() -> WindowState {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        create_test_state_with_fs(fs)
+    }
+
+    fn focus_item(state: &mut WindowState, item: crate::domain::FileItem) {
+        let mock = crate::tests::mocks::MockListView::new();
+        mock.model_items.lock().unwrap().push(item);
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    }
+
+    fn file_item(name: &str) -> crate::domain::FileItem {
+        crate::presentation::windows::window_state::pane_test_support::mk_item(name)
+    }
+
+    fn parent_dir_item() -> crate::domain::FileItem {
+        crate::domain::FileItem::new(
+            "..".to_string(),
+            // `..` の FileItem は path が**親フォルダー自身**（#1274）。
+            PathBuf::from("C:\\"),
+            crate::domain::FileType::ParentDir,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 登録が無ければポップアップを出さず、未登録として知らせる（#867）。
+    ///
+    /// 空のメニューを出すと「壊れている」ように見え、無反応にすると「キーが効いていない」のか
+    /// 区別が付かない。
+    #[test]
+    fn the_launcher_reports_when_nothing_is_registered() {
+        let state = local_state();
+        assert_eq!(
+            UserCommandController::launcher_action(&state),
+            LauncherAction::Warn(UserCommandBlocked::NotConfigured),
+            "config に user_commands が無ければ未登録"
+        );
+
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![]);
+        assert_eq!(
+            UserCommandController::launcher_action(&state),
+            LauncherAction::Warn(UserCommandBlocked::NotConfigured),
+            "空の配列も未登録"
+        );
+
+        // 表示名か実行ファイルを欠く登録は選べないので、あっても未登録扱い。
+        let mut state = local_state();
+        set_user_commands(
+            &mut state,
+            vec![
+                entry("", "tool.exe", ""),
+                UserCommandConfig {
+                    name: Some("名前だけ".to_string()),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(
+            UserCommandController::launcher_action(&state),
+            LauncherAction::Warn(UserCommandBlocked::NotConfigured),
+            "実行できない登録だけならランチャーは開かない"
+        );
+    }
+
+    /// ランチャーの並びは登録順そのもの（帯 id の index と一致する）。
+    ///
+    /// ここがずれると「選んだのと違うコマンドが起動する」。不完全な登録を**飛ばす**のではなく
+    /// **落とした後の詰めた並び**である点が肝で、実行側も同じ `user_commands()` を引く。
+    #[test]
+    fn the_launcher_lists_runnable_entries_in_registration_order() {
+        let mut state = local_state();
+        set_user_commands(
+            &mut state,
+            vec![
+                entry("差分", "diff.exe", "$D $O"),
+                entry("", "broken.exe", ""),
+                entry("エディタ", "notepad.exe", "$F"),
+            ],
+        );
+
+        assert_eq!(
+            UserCommandController::launcher_action(&state),
+            LauncherAction::Show {
+                names: vec!["差分".to_string(), "エディタ".to_string()],
+                dropped: 0,
+            }
+        );
+
+        // 実行側の index も同じ並びを指す（表示 1 番目 = エディタではなく差分）。
+        focus_item(&mut state, file_item("a.txt"));
+        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 1) else {
+            panic!("2 番目の登録は起動できるはず");
+        };
+        assert_eq!(launch.entry.display_name(), Some("エディタ"));
+    }
+
+    /// 帯に載らない index（設定を入れ替えた後の遅れた選択）では何も起動しない。
+    #[test]
+    fn a_stale_index_launches_nothing() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("エディタ", "notepad.exe", "$F")]);
+        focus_item(&mut state, file_item("a.txt"));
+
+        assert_eq!(
+            UserCommandController::run_action(&state, 1),
+            RunAction::Nothing
+        );
+    }
+
+    /// カーソル行・チェック項目・カレント・逆ペインがマクロの値になる（#867）。
+    #[test]
+    fn macro_values_come_from_the_current_selection() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$F")]);
+        focus_item(&mut state, file_item("a.txt"));
+        push_second_pane(&mut state);
+
+        let values = UserCommandController::macro_values(&state, 0);
+        assert_eq!(values.focused, Some(PathBuf::from("C:\\a.txt")));
+        assert_eq!(values.marked, vec![PathBuf::from("C:\\a.txt")]);
+        assert_eq!(values.current_dir, Some(PathBuf::from("C:\\")));
+        assert_eq!(
+            values.other_pane,
+            Some(PathBuf::from("C:\\")),
+            "2 ペイン表示なら逆ペインのカレントが取れる"
+        );
+    }
+
+    /// 1 ペイン表示では逆ペインの値が無い（`$O` を使う登録は起動時に弾かれる）。
+    #[test]
+    fn the_other_pane_value_is_absent_in_single_pane_mode() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("差分", "diff.exe", "$D $O")]);
+
+        assert_eq!(
+            UserCommandController::macro_values(&state, 0).other_pane,
+            None
+        );
+    }
+
+    /// `..` にカーソルがあるときは `$F` の値にしない（#1274 と同型）。
+    ///
+    /// `..` の `FileItem` は path が親フォルダー自身なので、通すと外部ツールが**親フォルダー**
+    /// を対象に動く（#1103 では複製が祖父フォルダーへ、#1113 ではプロパティが親を開いた）。
+    #[test]
+    fn the_parent_dir_row_is_not_a_macro_value() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$F")]);
+        focus_item(&mut state, parent_dir_item());
+
+        let values = UserCommandController::macro_values(&state, 0);
+        assert_eq!(values.focused, None, "`..` は $F の値にしない");
+        assert!(values.marked.is_empty(), "`..` は $MF にも入らない");
+        assert_eq!(
+            values.current_dir,
+            Some(PathBuf::from("C:\\")),
+            "カレント自身は渡せる"
+        );
+    }
+
+    /// 非ローカル（クラウド／アーカイブ／疑似 FS）ではマクロを使う登録を起動しない。
+    ///
+    /// 外部プロセスへ渡せるのは OS のファイルシステムパスだけで、これらの項目には対応する
+    /// 実体が無い。空のまま起動すると外部ツールが別の対象に対して動く。
+    #[test]
+    fn macro_commands_are_refused_outside_the_local_filesystem() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_user_commands(
+            &mut state,
+            vec![
+                entry("ツール", "tool.exe", "$F"),
+                entry("電卓", "calc.exe", ""),
+            ],
+        );
+
+        assert_eq!(
+            UserCommandController::run_action(&state, 0),
+            RunAction::Warn(UserCommandBlocked::NotLocal)
+        );
+
+        // マクロを使わない登録（アプリを起動するだけ）はどこを開いていても実行できる。
+        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 1) else {
+            panic!("マクロを使わない登録は場所に依らず起動できるべき");
+        };
+        assert_eq!(launch.entry.display_name(), Some("電卓"));
+    }
+
+    /// 作業ディレクトリだけがマクロを使う登録も、非ローカルでは弾く。
+    ///
+    /// 引数テンプレートだけを見ていると、`working_dir = "$D"` の登録が非ローカルのまま
+    /// 起動して「値が無い」という別の理由の警告になる（利用者には原因が伝わらない）。
+    #[test]
+    fn a_macro_in_the_working_directory_also_requires_a_local_target() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_user_commands(
+            &mut state,
+            vec![UserCommandConfig {
+                name: Some("ツール".to_string()),
+                program: Some("tool.exe".to_string()),
+                args: None,
+                working_dir: Some("$D".to_string()),
+            }],
+        );
+
+        assert_eq!(
+            UserCommandController::run_action(&state, 0),
+            RunAction::Warn(UserCommandBlocked::NotLocal)
+        );
+    }
+
+    /// アクティブペインが非ローカルでも、`$O` だけを使う登録は**逆ペインがローカルなら**
+    /// 起動できる（PR #1286 レビュー P2）。
+    ///
+    /// アクティブペインだけを見て一括で拒否すると、値は揃っているのに
+    /// 「ローカル項目だけです」で実行できない。判定は**実際に使うマクロの値**で行う。
+    #[test]
+    fn a_command_using_only_the_other_pane_runs_when_that_pane_is_local() {
+        let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(cloud);
+        // アプリのローカル FS を据えてから 2 枚目を足す（2 枚目はこの FS を使う）。
+        state.services.file_system = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        push_second_pane(&mut state);
+        set_user_commands(&mut state, vec![entry("逆ペインを開く", "tool.exe", "$O")]);
+
+        assert_eq!(
+            UserCommandController::macro_values(&state, 0).other_pane,
+            Some(PathBuf::from("C:\\")),
+            "逆ペインの値は取れているはず"
+        );
+        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 0) else {
+            panic!("逆ペインがローカルなら $O だけの登録は起動できるべき");
+        };
+        assert_eq!(launch.entry.display_name(), Some("逆ペインを開く"));
+    }
+
+    /// ローカルの実体を開いているのに値が無いときは、**どのマクロが埋まらなかったか**を返す
+    /// （「ローカルのみ」では利用者に何をすればよいか伝わらない）。
+    #[test]
+    fn a_missing_value_names_the_macro_when_the_pane_is_local() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("差分", "diff.exe", "$D $O")]);
+
+        assert_eq!(
+            UserCommandController::run_action(&state, 0),
+            RunAction::Warn(UserCommandBlocked::Missing(CommandMacro::OtherPane)),
+            "1 ペイン表示なら $O が埋まらない"
+        );
+    }
+
+    /// **固定パスの作業ディレクトリはマクロではない**ので、非ローカルでも起動できる。
+    ///
+    /// 「テンプレートが空でないか」で代用すると、この登録まで「ローカル項目だけです」で
+    /// 拒否される（クラウドを開いているだけで、対象を取らないコマンドが使えなくなる）。
+    #[test]
+    fn a_literal_working_directory_does_not_require_a_local_target() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_user_commands(
+            &mut state,
+            vec![UserCommandConfig {
+                name: Some("ビルド".to_string()),
+                program: Some("build.exe".to_string()),
+                args: None,
+                working_dir: Some(r"C:\work".to_string()),
+            }],
+        );
+
+        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 0) else {
+            panic!("マクロを含まない登録は場所に依らず起動できるべき");
+        };
+        assert_eq!(launch.entry.display_name(), Some("ビルド"));
+    }
+}
