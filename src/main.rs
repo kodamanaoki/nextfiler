@@ -73,7 +73,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
     let config_path = exe_dir.join("config.toml");
     let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
-    let mut config = config_repo.load();
+    // 起動時の読み込みだけは失敗も受け取る（#1290）。設定全体が既定へ落ちたことは warn ログ
+    // 1 行では利用者に届かず、「書いたのに効かない」が実装のバグと区別できないため。
+    let (mut config, config_load_failure) = config_repo.load_reporting();
+    // 失敗していたら、この後の save で原本が上書きされる前に退避しておく。既定へ落ちた
+    // config はこの起動の途中（`zip_filename_encoding` の初期化など）で書き戻されるので、
+    // 通知が出るころには原本がファイルからも消えている。
+    let config_backup_dir = config_repo
+        .preserve_if_unreadable(config_load_failure)
+        .and_then(|backup| {
+            backup
+                .parent()
+                .and_then(|dir| dir.to_str())
+                .map(|dir| dir.to_string())
+        });
     // キーバインディングのカスタマイズ（#41）を反映する。config の `[keybindings]` を
     // 既定表へ重ねた実効束縛表を確定する（不正エントリは warn してフォールバック）。
     nextfiler::presentation::keyboard::binding::init_from_config(&config);
@@ -396,6 +409,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use nextfiler::presentation::windows::main_window::app_message::{
         AppMessage, post_app_message,
     };
+
+    // 設定が丸ごと既定へ落ちていたことを知らせる（#1290）。トーストを出す `ToastManager` は
+    // `MainWindow::new` の中で初期化済みなので、メッセージループ開始前に積んでよい。
+    if let Some(failure) = config_load_failure {
+        post_app_message(
+            window.handle,
+            AppMessage::ConfigLoadFailed {
+                failure,
+                backup_dir: config_backup_dir,
+            },
+        );
+    }
+
     if let Some(ipc_server) = ipc_server {
         let hwnd_val = window.handle.0 as isize;
         std::thread::spawn(move || {

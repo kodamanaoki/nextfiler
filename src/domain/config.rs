@@ -21,6 +21,28 @@ pub trait ConfigStore: Send + Sync {
     fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>>;
 }
 
+/// 設定ファイルを読めず、設定**全体**が既定へ落ちたときの失敗種別（#1290）。
+///
+/// [`ConfigStore::load`] は起動を妨げないために失敗を握り潰して `AppConfig::default()` を
+/// 返す。この静かさのままだと利用者には「書いたのに効かない」としか見えず、実装のバグと
+/// 区別が付かない（#1289 の原因特定が実際に遠回りになった）。そのため起動時の 1 回だけは
+/// `ConfigRepository::load_reporting` で失敗を受け取り、トーストで通知する。
+///
+/// `load` を通す残りの呼び出し（選択が動くたびに走るホットパスを含む）は従来どおり
+/// 失敗を無視する。通知は起動時に 1 度だけ出すもので、読み直しのたびに出すものではない。
+///
+/// 失敗の詳細（`missing field ...` などの原文）はトーストの幅に載らないため、
+/// 種別だけを持ち、詳細は従来どおり warn ログに残す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigLoadFailure {
+    /// ファイルは存在するが読み取れなかった（権限・ロック・I/O エラー）。
+    Read,
+    /// TOML として解析できなかった（構文が壊れている）。
+    Parse,
+    /// TOML としては読めたが `AppConfig` へ変換できなかった（キーの型が合わないなど）。
+    Deserialize,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RegisteredFolder {
     pub path: String,

@@ -1024,6 +1024,11 @@ duplicate-delete = 削除(&D)
 # 更新チェック（#803）
 toast-update-available = 新しいバージョン {$version} があります（クリックで開く）
 
+# 設定ファイルの読み込み失敗（#1290）
+# トーストは幅固定・単一行で溢れると省略記号になるため短く保つこと。
+# 失敗の詳細（missing field ... など）は warn ログ側にある。
+toast-config-load-failed = 設定を読み込めず既定で起動しました
+
 # タスクバーのジャンプリスト（#799）
 jump-list-pinned = ピン留め
 jump-list-recent = 最近使った場所
