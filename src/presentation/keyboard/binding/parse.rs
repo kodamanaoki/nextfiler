@@ -127,8 +127,9 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
 ///
 /// **[`parse_chord`] と往復できる表記であることが不変条件**（`round_trips_via_format` が固定）。
 /// 画面に出す表記は [`display_key`] がこれを土台に矢印だけ記号へ置き換えたもので、往復性は
-/// ここが担う。
-pub fn vk_to_name(vk: u16) -> String {
+/// ここが担う。モジュール外の読者は [`format_chord`] / [`display_chord`] のどちらかを使うので、
+/// この関数自体は私有でよい。
+fn vk_to_name(vk: u16) -> String {
     // 英字（0x41..0x5A）/ 数字（0x30..0x39）はそのまま 1 文字。
     if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
         return char::from(vk as u8).to_string();
@@ -208,7 +209,11 @@ pub fn display_chord(chord: Chord) -> String {
 }
 
 /// キー名の表示表記。矢印だけ記号にする（それ以外は [`vk_to_name`] の正規形そのまま）。
-pub fn display_key(vk: u16) -> String {
+///
+/// 外へ出すのは chord 単位の [`display_chord`] だけ（キー単体の表記を必要とする呼び出し元が
+/// 無い）。`lib.rs` を持つこのクレートでは未使用の `pub fn` が `dead_code` に掛からないため、
+/// 呼び出し元ができるまで私有のままにする。
+fn display_key(vk: u16) -> String {
     match vk {
         x if x == VK_LEFT.0 => "←".into(),
         x if x == VK_RIGHT.0 => "→".into(),
