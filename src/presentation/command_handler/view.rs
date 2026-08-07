@@ -85,6 +85,32 @@ dispatch_commands! {
         ViewSettingsController::set_icon_size(state, IconSize::ExtraLarge);
     }
 
+    menu::IDM_VIEW_GROUP_NONE => {
+        // グループ表示を解除する（#880）。
+        ViewSettingsController::set_group_role(state, None);
+    }
+
+    menu::IDM_VIEW_GROUP_NAME => {
+        // 名前（頭文字）でグループ化する（#880）。グループ内の並びは現在のソートのまま。
+        use crate::application::item_model::SortRole;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Name));
+    }
+
+    menu::IDM_VIEW_GROUP_TYPE => {
+        use crate::application::item_model::SortRole;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Type));
+    }
+
+    menu::IDM_VIEW_GROUP_MODIFIED => {
+        use crate::application::item_model::SortRole;
+        ViewSettingsController::set_group_role(state, Some(SortRole::ModifiedTime));
+    }
+
+    menu::IDM_VIEW_GROUP_SIZE => {
+        use crate::application::item_model::SortRole;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Size));
+    }
+
     menu::IDM_VIEW_SHOW_HIDDEN => {
         // 隠しファイル表示をトグルし、フォルダー単位で永続化して現在フォルダーを再列挙する（#835）。
         ViewSettingsController::toggle_show_hidden(state);

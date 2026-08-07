@@ -67,6 +67,10 @@ pub struct MockListView {
     /// グリッドのアイコンサイズ段（#883）。既定は実ビューと同じ中サイズ。表示モードと同じく、
     /// Grid 以外のモードでも保持し続ける。
     pub icon_size: Arc<Mutex<IconSize>>,
+    /// グループ表示の基準（#880）。既定はグループ化なし。実ビューではモデルが持つ状態だが、
+    /// モックはモデルを保持しない（`set_model` で件数と名前へ畳む）ため、ここへ記録して
+    /// 「ビューへ適用されたか」を観測できるようにする。
+    pub group_role: Arc<Mutex<Option<crate::application::item_model::SortRole>>>,
     /// `apply_resolved_cell_text` で反映された非同期セルテキスト（#1105）。キーは
     /// **(安定 ID, 列)** で実ビューの `cell_overrides` と同じ。空文字は削除として扱う。
     pub cell_texts: Arc<Mutex<HashMap<(usize, ColumnId), String>>>,
@@ -91,6 +95,7 @@ impl MockListView {
             visible_columns: Arc::new(Mutex::new(None)),
             view_mode: Arc::new(Mutex::new(Some(ViewMode::List))),
             icon_size: Arc::new(Mutex::new(IconSize::default())),
+            group_role: Arc::new(Mutex::new(None)),
             cell_texts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -274,6 +279,16 @@ impl ListViewOperation for MockListView {
         *self.icon_size.lock().unwrap() = size;
         // モックはサムネイル LRU を持たないので破棄キーは無い。
         Vec::new()
+    }
+    fn group_role(&self) -> Option<crate::application::item_model::SortRole> {
+        *self.group_role.lock().unwrap()
+    }
+    fn set_group_role(&self, role: Option<crate::application::item_model::SortRole>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_group_role({:?})", role));
+        *self.group_role.lock().unwrap() = role;
     }
     fn set_visible_columns(&self, columns: Option<Vec<ColumnId>>) {
         self.calls

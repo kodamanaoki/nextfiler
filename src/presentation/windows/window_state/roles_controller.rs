@@ -232,20 +232,59 @@ impl RolesController {
     /// 適用済みなのでここだけを呼ぶ（#1121）。どちらも投入範囲はこの時点の `viewport_range()`
     /// ＝プログラム的スクロール後の可視範囲になる。
     pub(crate) fn seed_role_items_for_pane(state: &mut WindowState, pane_index: usize) {
-        // 全行に載せるサムネイル要求サイズ（#883）。pane 借用より前に解決する。
-        let thumb_size = thumb_size_for_pane(state, pane_index);
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        let Some((view_id, role_items, viewport)) = Self::collect_role_items(state, pane_index)
+        else {
             return;
         };
+        RolesController::submit_role_jobs(state, view_id, Some(role_items), viewport);
+    }
+
+    /// グループ表示（#880）で**可視集合と表示順だけ**が変わったときに `roles_updater` を追従させる。
+    ///
+    /// `entry.items` の位置がそのまま可視 index として解決対象の選択に使われるため、グループ基準の
+    /// 変更や見出しの折りたたみで表示順が変わったのにここを更新しないと、画面上の行と
+    /// Icon / Thumbnail / SyncStatus の解決対象がずれる（新しく可視になった行は未解決のまま残り、
+    /// 画面外の旧位置へジョブが飛ぶ）。ソート経路が `roles_updater.reorder` を通すのと同じ役割。
+    ///
+    /// `seed_role_items_for_pane` ではなく [`set_visible_items`] を使うのは、解決済み状態を捨てない
+    /// ため。畳んで開くたびに全件が未解決へ戻ると、アイコンとサムネイルが毎回仮画像へ落ちる。
+    ///
+    /// [`set_visible_items`]: crate::application::roles_updater::ViewportRolesUpdater::set_visible_items
+    pub(crate) fn resync_role_items_for_pane(state: &mut WindowState, pane_index: usize) {
+        let Some((view_id, role_items, viewport)) = Self::collect_role_items(state, pane_index)
+        else {
+            return;
+        };
+        state
+            .ui
+            .roles_updater
+            .set_visible_items(view_id, role_items);
+        RolesController::submit_role_jobs(state, view_id, None, viewport);
+    }
+
+    /// アクティブタブのモデルを表示順に走査して `RoleItem` 列と現在の可視範囲を組む。
+    ///
+    /// `entry.items` は表示順で保持し、各 `RoleItem.index` は安定 ID（source index）にする。
+    /// 解決結果の `apply_resolved_icon` / icon_overrides も同じ安定 ID で引く (#548)。新規列挙時は
+    /// モデルの order が恒等（表示 index == source index）。列ヘッダー再ソート（#540 Phase 2）や
+    /// グループ表示（#880）の後は安定 ID が表示順とは別物（source index）になるため、表示順は
+    /// 走査順 i、安定キーは `for_each_item` が渡す stable_id を使う。
+    ///
+    /// 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
+    /// 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
+    fn collect_role_items(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> Option<(
+        crate::application::roles_updater::ViewId,
+        Vec<crate::application::roles_updater::RoleItem>,
+        crate::application::roles_updater::ViewportRange,
+    )> {
+        // 全行に載せるサムネイル要求サイズ（#883）。pane 借用より前に解決する。
+        let thumb_size = thumb_size_for_pane(state, pane_index);
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let tab = pane.active_tab();
         let view_id = tab.view_id;
-        // `entry.items` は表示順で保持し、各 `RoleItem.index` は安定 ID（source index）にする。
-        // 解決結果の `apply_resolved_icon` / icon_overrides も同じ安定 ID で引く (#548)。新規列挙時は
-        // モデルの order が恒等（表示 index == source index）。列ヘッダー再ソート（#540 Phase 2）後は
-        // 安定 ID が表示順とは別物（source index）になるため、表示順は走査順 i、安定キーは
-        // `for_each_item` が渡す stable_id を使う。
-        // 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
-        // 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
         let is_cloud_section =
             crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
         let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
@@ -258,7 +297,7 @@ impl RolesController {
             });
             viewport = lv.viewport_range();
         }
-        RolesController::submit_role_jobs(state, view_id, Some(role_items), viewport);
+        Some((view_id, role_items, viewport))
     }
 
     /// ストリーミング列挙（#533）の後続バッチで**末尾へ追記された行**（表示位置

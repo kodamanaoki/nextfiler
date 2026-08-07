@@ -130,7 +130,7 @@ impl ItemListView {
             tree.set_node_expanded(node, expanded);
             tree.count()
         };
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         state.selection.set_count(count);
         restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
@@ -175,7 +175,7 @@ impl ItemListView {
             let handle = tree.append_child(parent, item)?;
             (handle, tree.count())
         };
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         state.selection.set_count(count);
         restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
@@ -199,7 +199,7 @@ impl ItemListView {
             tree.reset_node_children(node);
             tree.count()
         };
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         state.selection.set_count(count);
         restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
@@ -225,7 +225,7 @@ impl ItemListView {
         if !removed {
             return false;
         }
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         state.selection.set_count(count);
         restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
@@ -250,7 +250,7 @@ impl ItemListView {
             tree.update_child(parent, child, item);
             tree.count()
         };
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         state.selection.set_count(count);
         restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
@@ -547,7 +547,7 @@ impl ItemListView {
 
         // 件数を更新。set_item_count は clamp_scroll のみでスクロール offset（px）を保持する。
         let count = state.model.as_deref().map_or(0, |m| m.count());
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
 
         // 退避した安定 ID を新しい表示 index へ再マップし、選択・チェック・フォーカス・アンカーを
         // 「同じアイテム」へ追従させる（削除されたアイテムは visible_index_of=None で自然に脱落）。

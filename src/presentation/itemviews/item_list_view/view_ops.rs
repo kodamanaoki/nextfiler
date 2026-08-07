@@ -293,60 +293,26 @@ impl ItemListView {
     where
         F: FnOnce(&mut dyn ItemModel) -> bool,
     {
-        // 並べ替えで全 index がずれる。編集中のインラインリネーム（#899）は畳む。
-        inline_edit::cancel(self.handle);
-        let Some(state) = (unsafe { state_mut(self.handle) }) else {
-            return;
-        };
-        // 変更前の選択状態を安定 ID で退避（並べ替えで全 index がずれるため）。
-        let model_ref = state.model.as_deref();
-        let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
-            idxs.into_iter()
-                .filter_map(|i| m.and_then(|m| m.stable_id(i)))
-                .collect()
-        };
-        let sel_sids = to_sids(state.selection.selected_indices(), model_ref);
-        let chk_sids = to_sids(state.selection.checked_indices(), model_ref);
-        let cur_sid = state
-            .selection
-            .current()
-            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
-        let anc_sid = state
-            .selection
-            .anchor()
-            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+        reorder_with_selection(self.handle, mutate);
+    }
 
-        // 並べ替えを適用。`mutate` が false（フラットモデル以外）なら何もしない。
-        {
-            let Some(model) = state.model.as_deref_mut() else {
-                return;
-            };
-            if !mutate(model) {
-                return;
+    /// グループ表示（#880）の基準を設定する。`None` で解除。基準が変わると表示順と件数
+    /// （折りたたみ）が変わるため、[`reorder_with_selection`] と同じ作法で選択を安定 ID で
+    /// 追従させる。フラットモデル以外（ツリー）では何もしない。
+    pub fn set_group_role(&self, role: Option<SortRole>) {
+        self.reorder_with_selection(|model| {
+            if model.as_flat_mut().is_none() {
+                return false;
             }
-        }
+            model.set_group_role(role);
+            true
+        });
+    }
 
-        // 退避した安定 ID を新しい表示 index へ再マップする。
-        let count = state.model.as_deref().map_or(0, |m| m.count());
-        let m2 = state.model.as_deref();
-        let to_idx = |sids: &[usize]| -> Vec<usize> {
-            sids.iter()
-                .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
-                .collect()
-        };
-        let selected = to_idx(&sel_sids);
-        let checked = to_idx(&chk_sids);
-        let current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
-        let anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
-
-        state
-            .selection
-            .remap(count, selected, checked, current, anchor);
-
-        // 件数は不変だが offset を保ったままスクロールバー・描画を更新する。
-        state.layouter.set_item_count(count);
-        update_scrollbar(self.handle, state);
-        self.invalidate();
+    /// 現在のグループ表示の基準（#880）。グループ化していなければ `None`。
+    pub fn group_role(&self) -> Option<SortRole> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.model.as_deref().and_then(|m| m.group_role())
     }
 
     /// ソートロールと昇順/降順を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。
@@ -478,7 +444,7 @@ impl ItemListView {
         state
             .selection
             .remap(count, selected, checked, current, anchor);
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
@@ -517,4 +483,87 @@ impl ItemListView {
         state.placeholder = placeholder;
         self.invalidate();
     }
+}
+
+/// [`ItemListView::reorder_with_selection`] の本体（ウィンドウハンドル版）。
+///
+/// `WndProc` 側（グループ見出しのクリック, #880）からも呼ぶため、`&self` メソッドではなく
+/// ハンドルを取る自由関数にしてある。選択の退避・再マップを 2 か所へ書くと、片方だけが
+/// 「畳んで消えた項目の選択を落とす」といった食い違いを起こす。
+pub(super) fn reorder_with_selection<F>(handle: HWND, mutate: F)
+where
+    F: FnOnce(&mut dyn ItemModel) -> bool,
+{
+    // 並べ替えで全 index がずれる。編集中のインラインリネーム（#899）は畳む。
+    inline_edit::cancel(handle);
+    let Some(state) = (unsafe { state_mut(handle) }) else {
+        return;
+    };
+    // 変更前の選択状態を安定 ID で退避（並べ替えで全 index がずれるため）。
+    let model_ref = state.model.as_deref();
+    let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
+        idxs.into_iter()
+            .filter_map(|i| m.and_then(|m| m.stable_id(i)))
+            .collect()
+    };
+    let sel_sids = to_sids(state.selection.selected_indices(), model_ref);
+    let chk_sids = to_sids(state.selection.checked_indices(), model_ref);
+    let cur_sid = state
+        .selection
+        .current()
+        .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+    let anc_sid = state
+        .selection
+        .anchor()
+        .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+
+    // 並べ替えを適用。`mutate` が false（フラットモデル以外）なら何もしない。
+    {
+        let Some(model) = state.model.as_deref_mut() else {
+            return;
+        };
+        if !mutate(model) {
+            return;
+        }
+    }
+
+    // 退避した安定 ID を新しい表示 index へ再マップする。グループを畳んで可視 index から
+    // 消えた項目は `visible_index_of` が `None` を返し、選択から自然に脱落する（#880）。
+    let count = state.model.as_deref().map_or(0, |m| m.count());
+    let m2 = state.model.as_deref();
+    let to_idx = |sids: &[usize]| -> Vec<usize> {
+        sids.iter()
+            .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
+            .collect()
+    };
+    let selected = to_idx(&sel_sids);
+    let checked = to_idx(&chk_sids);
+    let current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+    let anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+
+    state
+        .selection
+        .remap(count, selected, checked, current, anchor);
+
+    // 件数とグループ行構成を同期し、offset を保ったままスクロールバー・描画を更新する。
+    sync_model_layout(state);
+    update_scrollbar(handle, state);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(handle), None, false);
+    }
+}
+
+/// グループ見出し行のクリックで折りたたみ/展開を反転する（#880）。見出し行でなければ `false` を
+/// 返し、呼び出し側は通常の行クリック処理へ進む。
+///
+/// 折りたたみは可視 index 空間そのものを変えるため、選択の追従は
+/// [`reorder_with_selection`] と共用する。
+pub(super) fn toggle_group_header_at(handle: HWND, x: i32, y: i32) -> bool {
+    let Some(g) =
+        (unsafe { state_mut(handle) }).and_then(|state| state.layouter.hit_test_group_header(x, y))
+    else {
+        return false;
+    };
+    reorder_with_selection(handle, |model| model.toggle_group_collapsed(g));
+    true
 }

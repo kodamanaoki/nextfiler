@@ -117,6 +117,11 @@ pub struct CommandContext {
     /// 表示モードとは独立で、詳細表示中でも段は保持される（＝チェックは「次にグリッドにした
     /// ときのサイズ」を指す）。`Default` は既定段の中。
     pub icon_size: crate::presentation::itemviews::item_list_view::IconSize,
+    /// アクティブコンテンツペインのグループ表示の基準（#880）。表示メニューの
+    /// 「グループ化しない / 名前 / 種類 / 更新日時 / サイズ」はこの 1 つの値からラジオ的に
+    /// **どれか 1 つだけ**チェックする（`icon_size` と同じ理由で、5 つの bool にはしない）。
+    /// `None` はグループ化しない＝`Default`。
+    pub group_role: Option<crate::application::item_model::SortRole>,
 }
 
 // ===== 有効条件の述語 =====
@@ -220,6 +225,32 @@ fn is_icon_size_large(ctx: &CommandContext) -> bool {
 /// アイコンサイズが特大（`IDM_VIEW_ICON_SIZE_EXTRA_LARGE`、#883）。
 fn is_icon_size_extra_large(ctx: &CommandContext) -> bool {
     ctx.icon_size == crate::presentation::itemviews::item_list_view::IconSize::ExtraLarge
+}
+
+/// グループ表示の基準が `role`（`None` はグループ化しない）か（#880）。5 項目は排他。
+fn is_group_role(
+    ctx: &CommandContext,
+    role: Option<crate::application::item_model::SortRole>,
+) -> bool {
+    ctx.group_role == role
+}
+fn is_group_none(ctx: &CommandContext) -> bool {
+    is_group_role(ctx, None)
+}
+fn is_group_name(ctx: &CommandContext) -> bool {
+    is_group_role(ctx, Some(crate::application::item_model::SortRole::Name))
+}
+fn is_group_type(ctx: &CommandContext) -> bool {
+    is_group_role(ctx, Some(crate::application::item_model::SortRole::Type))
+}
+fn is_group_modified(ctx: &CommandContext) -> bool {
+    is_group_role(
+        ctx,
+        Some(crate::application::item_model::SortRole::ModifiedTime),
+    )
+}
+fn is_group_size(ctx: &CommandContext) -> bool {
+    is_group_role(ctx, Some(crate::application::item_model::SortRole::Size))
 }
 
 /// 全コマンドの単一ソース（3 画面の和集合）。
@@ -1115,6 +1146,63 @@ pub const COMMANDS: &[Command] = &[
         checked: Some(is_icon_size_extra_large),
     },
     Command {
+        id: menu::IDM_VIEW_GROUP_NONE,
+        name_key: "cmd-view-group-none",
+        menu_key: Some("menu-view-group-none"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["group", "ungroup", "nogroup"],
+        in_palette: true,
+        // グループ表示の基準（#880）も表示モードのトグルと同じく選択・件数に依らず常に有効。
+        enabled: always,
+        // 現在の基準にだけチェックを付ける（#1266 の経路へ相乗り）。5 項目は排他。
+        checked: Some(is_group_none),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_NAME,
+        name_key: "cmd-view-group-name",
+        menu_key: Some("menu-view-group-name"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["group", "groupby", "name"],
+        in_palette: true,
+        enabled: always,
+        checked: Some(is_group_name),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_TYPE,
+        name_key: "cmd-view-group-type",
+        menu_key: Some("menu-view-group-type"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["group", "groupby", "type", "extension"],
+        in_palette: true,
+        enabled: always,
+        checked: Some(is_group_type),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_MODIFIED,
+        name_key: "cmd-view-group-modified",
+        menu_key: Some("menu-view-group-modified"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["group", "groupby", "modified", "date"],
+        in_palette: true,
+        enabled: always,
+        checked: Some(is_group_modified),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_SIZE,
+        name_key: "cmd-view-group-size",
+        menu_key: Some("menu-view-group-size"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["group", "groupby", "size"],
+        in_palette: true,
+        enabled: always,
+        checked: Some(is_group_size),
+    },
+    Command {
         id: menu::IDM_VIEW_SHOW_HIDDEN,
         name_key: "cmd-view-show-hidden",
         menu_key: Some("menu-view-show-hidden"),
@@ -1548,6 +1636,8 @@ mod tests {
             // アイコンサイズ段（#883）は bool ではなく排他の値なので「全て ON」に相当する状態が
             // 無い。既定（中）を置き、段のチェック述語は専用テストで個別に確かめる。
             icon_size: Default::default(),
+            // グループ表示の基準（#880）も同じく排他の値。既定（グループ化なし）を置く。
+            group_role: None,
             show_hidden: true,
             preview_visible: true,
         }
@@ -1894,6 +1984,68 @@ mod tests {
         }
     }
 
+    /// グループ表示の基準（#880）のチェック対象。アイコンサイズ段と同じくラジオで、どの文脈でも
+    /// 5 つのうち必ず 1 つだけがチェックされる（「グループ化しない」も 1 つの状態）。
+    const CHECK_GROUP_RADIOS: &[(usize, Option<crate::application::item_model::SortRole>)] = &[
+        (menu::IDM_VIEW_GROUP_NONE, None),
+        (
+            menu::IDM_VIEW_GROUP_NAME,
+            Some(crate::application::item_model::SortRole::Name),
+        ),
+        (
+            menu::IDM_VIEW_GROUP_TYPE,
+            Some(crate::application::item_model::SortRole::Type),
+        ),
+        (
+            menu::IDM_VIEW_GROUP_MODIFIED,
+            Some(crate::application::item_model::SortRole::ModifiedTime),
+        ),
+        (
+            menu::IDM_VIEW_GROUP_SIZE,
+            Some(crate::application::item_model::SortRole::Size),
+        ),
+    ];
+
+    /// グループ表示の基準（#880）は、どの基準でも**ちょうど 1 つだけ**チェックされること。
+    ///
+    /// 「グループ化しない」を含めて 5 項目が排他。ここが 2 つ点くと現在の基準が読めなくなり、
+    /// どれも点かないと「今グループ化されているのか」がメニューから判らない。
+    #[test]
+    fn group_role_radios_check_exactly_the_current_role() {
+        for (_, role) in CHECK_GROUP_RADIOS {
+            let ctx = CommandContext {
+                group_role: *role,
+                ..CommandContext::default()
+            };
+            let checked_ids: Vec<usize> = CHECK_GROUP_RADIOS
+                .iter()
+                .filter(|(id, _)| {
+                    let c = by_id(*id).expect("グループ項目はレジストリに登録済み");
+                    let checked = c
+                        .checked
+                        .unwrap_or_else(|| panic!("id {id} は checked 述語を持つこと"));
+                    checked(&ctx)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let expected: Vec<usize> = CHECK_GROUP_RADIOS
+                .iter()
+                .filter(|(_, r)| r == role)
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(checked_ids, expected, "{role:?} のときのチェック対象");
+        }
+    }
+
+    /// 既定（グループ化なし）では「グループ化しない」にチェックが付くこと（#880）。
+    /// ここが空になると、メニューを開いた初期状態がどのラジオも点かない見た目になる。
+    #[test]
+    fn group_role_defaults_to_the_no_grouping_radio() {
+        let ctx = CommandContext::default();
+        let none = by_id(menu::IDM_VIEW_GROUP_NONE).expect("登録済み");
+        assert!((none.checked.expect("checked 述語"))(&ctx));
+    }
+
     /// アイコンサイズのチェックは表示モードのトグルとは独立していること（#883）。
     /// 詳細表示中でも段は保持されるので、「グリッドでないから段のチェックも消える」は誤り。
     #[test]
@@ -1912,9 +2064,9 @@ mod tests {
         }
     }
 
-    /// `checked` を持つのは表示メニューの 4 トグルとアイコンサイズの 3 段だけであること
-    /// （#1266 / #883）。他のコマンドへ誤って付けると、押しても状態が変わらない項目に
-    /// チェックが出続ける。
+    /// `checked` を持つのは表示メニューの 4 トグル・アイコンサイズの 3 段・グループ表示の 5 基準
+    /// だけであること（#1266 / #883 / #880）。他のコマンドへ誤って付けると、押しても状態が
+    /// 変わらない項目にチェックが出続ける。
     #[test]
     fn only_view_toggles_have_check_predicates() {
         let mut actual: Vec<usize> = COMMANDS
@@ -1927,9 +2079,10 @@ mod tests {
             .iter()
             .map(|(id, _)| *id)
             .chain(CHECK_RADIOS.iter().map(|(id, _)| *id))
+            .chain(CHECK_GROUP_RADIOS.iter().map(|(id, _)| *id))
             .collect();
         expected.sort_unstable();
-        assert_eq!(actual, expected, "checked を持つコマンドは 2 表の合計だけ");
+        assert_eq!(actual, expected, "checked を持つコマンドは 3 表の合計だけ");
     }
 
     /// 実物の `HMENU` へ当てて、`apply_menu_check` がチェックを付け外しできること（#1266）。

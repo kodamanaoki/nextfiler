@@ -141,7 +141,7 @@ pub(super) fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize, se
         let pending = if was { None } else { model.pending_load(index) };
         (model.count(), pending)
     };
-    state.layouter.set_item_count(count);
+    sync_model_layout(state);
     state.selection.set_count(count);
     if select {
         state.selection.select_single(index);

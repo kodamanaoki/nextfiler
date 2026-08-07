@@ -28,7 +28,7 @@ use crate::presentation::icon_helper;
 use crate::presentation::itemviews::columns::{self, ColumnId};
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{
-    ColumnSpec, GridMetrics, LayoutMetrics, LayoutMode, Layouter, Rect,
+    ColumnSpec, GridMetrics, GroupLayout, LayoutMetrics, LayoutMode, Layouter, Rect,
 };
 use crate::presentation::itemviews::selection_manager::SelectionManager;
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
@@ -261,6 +261,16 @@ pub const ILVN_ICON_SIZE_CHANGED: u32 = 0x1B0F;
 /// を引き取り、ダブルクリックと同じフォルダー進入経路へ流す。ツリーは展開で完結する（#590）ので
 /// このコードを送らない。
 pub const ILVN_SPRING_NAVIGATE: u32 = 0x1B0E;
+
+/// グループ見出しの折りたたみ/展開で**可視集合と表示順が変わった**（#880）。親は
+/// `roles_updater` の可視集合を新しい表示順へ組み直して可視範囲を再投入する。
+///
+/// [`ILVN_VIEWPORT_CHANGED`] では足りない。あちらは「同じ並びのままスクロールした」通知で、
+/// 親は `update_viewport` だけを呼ぶ。`entry.items` の位置がそのまま可視 index として解決対象の
+/// 選択に使われるため、並びが変わったときに更新しないと画面の行と解決対象がずれる。
+/// メニューからのグループ基準変更は親（`ViewSettingsController`）が同じ再同期を直接呼ぶので、
+/// このコードはビュー内で完結する折りたたみ操作の口になる。
+pub const ILVN_GROUP_CHANGED: u32 = 0x1B10;
 
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
@@ -997,6 +1007,33 @@ fn apply_width_overrides(specs: &mut [ColumnSpec], overrides: &HashMap<ColumnId,
 
 /// グリッドモードのとき、[`Layouter`] にグリッド幾何（モード・セル寸法・ビューポート幅）を反映する
 /// （#535）。List/Tree モードでは Detail 幾何に戻す。`WM_SIZE`・DPI 再適用・モード切替で呼ぶ。
+/// モデルの可視 index 空間（件数とグループ行構成）を `Layouter` へ同期し、件数を返す（#880）。
+///
+/// **件数とグループ行構成は必ず同時に入れる。** 件数だけ更新してグループ行構成を入れ忘れると、
+/// 見出し行のぶんだけ行がずれ、「クリックした行と選択される行が 1 つずれる」形で表面化する。
+/// 件数が変わる経路は 10 か所以上に散っているので、入口ごとに 2 行書くのではなくここへ集約する。
+fn sync_model_layout(state: &mut ViewState) -> usize {
+    let (count, groups) = match state.model.as_deref() {
+        Some(model) => (model.count(), group_layout_of(model)),
+        None => (0, None),
+    };
+    state.layouter.set_item_count(count);
+    state.layouter.set_group_layout(groups);
+    count
+}
+
+/// モデルのグループ境界を [`GroupLayout`] へ写す（#880）。グループ化していなければ `None`。
+fn group_layout_of(model: &dyn ItemModel) -> Option<GroupLayout> {
+    let spans = model.group_spans();
+    if spans.is_empty() {
+        return None;
+    }
+    Some(GroupLayout::new(
+        model.leading_ungrouped(),
+        spans.iter().map(|s| s.visible_len()).collect(),
+    ))
+}
+
 fn sync_grid_layout(state: &mut ViewState) {
     if state.mode == ViewMode::Grid {
         state.layouter.set_mode(LayoutMode::Grid);
@@ -1076,6 +1113,7 @@ fn apply_display_geometry(
     apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
     let mut layouter = Layouter::new(metrics.clone());
     layouter.set_item_count(count);
+    layouter.set_group_layout(state.model.as_deref().and_then(group_layout_of));
     layouter.set_viewport_height(state.viewport_height);
 
     state.headers = metrics
@@ -1392,7 +1430,7 @@ impl ItemListView {
             state.metrics = metrics;
         }
         let count = model.count();
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         state.layouter.set_scroll_offset(0);
         // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
         state.icon_overrides.clear();
@@ -1446,7 +1484,7 @@ impl ItemListView {
             flat.append_items(items);
             flat.count()
         };
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         state.selection.set_count(count);
         update_scrollbar(self.handle, state);
         self.invalidate();
@@ -1524,6 +1562,7 @@ impl ItemListView {
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, dpi);
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
+        layouter.set_group_layout(state.model.as_deref().and_then(group_layout_of));
         layouter.set_viewport_height(state.viewport_height);
         layouter.set_scroll_offset(state.layouter.scroll_offset());
 
@@ -1691,7 +1730,7 @@ impl ItemListView {
             };
             (handles, model.count())
         };
-        state.layouter.set_item_count(count);
+        sync_model_layout(state);
         state.selection.set_count(count);
         restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
@@ -2154,6 +2193,13 @@ unsafe extern "system" fn dispatch(
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
                     return LRESULT(0);
                 }
+                // グループ見出し行のクリックは折りたたみ/展開（#880）。見出し行は「行の無い余白」
+                // ではないので、ラバーバンド（#838）の開始判定より先に捌かないと、見出しから
+                // ドラッグしたときに矩形選択が始まってしまう。
+                if view_ops::toggle_group_header_at(hwnd, x, y) {
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
+                    return LRESULT(0);
+                }
                 // 内部 D&D（#587）: 行上で押されたら DragDetect で閾値超えの移動を待つ。閾値を
                 // 超えたら通常クリック（選択変更）を行わずにドラッグを開始し、複数選択を保持する。
                 let grabbed = state_mut(hwnd).and_then(|s| dnd::drag_candidate_index(s, x, y));
@@ -2309,6 +2355,15 @@ unsafe extern "system" fn dispatch(
                 // ではなくソートトグルとして扱う。これで高速/低速の再クリックが同じ挙動になる（#540 P2）。
                 if header_click_to_pending_sort(hwnd, x, y) {
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
+                    return LRESULT(0);
+                }
+                // グループ見出し行の再クリックも折りたたみ/展開として扱う（#880）。ここを
+                // 落とすと、素早い 2 連打の 2 打目が `WM_LBUTTONDBLCLK` として届き、下の
+                // `notify_activated` が**ヒットテストに関係なく**フォーカス行を活性化する
+                // ため、見出しを連打しただけで `..` が開いて親フォルダーへ飛ぶ。列ヘッダーの
+                // ソート（直上）と同じく、高速/低速の再クリックを同じ挙動に揃える。
+                if view_ops::toggle_group_header_at(hwnd, x, y) {
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
                     return LRESULT(0);
                 }
                 // コンテンツペイン（List/Grid, #535）のダブルクリックは活性化を親へ通知する。

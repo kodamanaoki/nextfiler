@@ -111,6 +111,7 @@ impl DirectoryListingController {
         items: Vec<FileItem>,
         path: &VirtualPath,
         saved_sort: Option<(SortRole, bool)>,
+        saved_group: Option<SortRole>,
         decorators: RowDecorators,
     ) -> Box<dyn ItemModel> {
         let location_base = path
@@ -125,8 +126,26 @@ impl DirectoryListingController {
                 model.set_sort(role, descending);
             }
         }
+        // #880: グループ表示の基準。ソートを適用した後に設定する（グループ化はソート済みの
+        // 表示順を安定に再分配する後段の射影なので、順序が逆だと再ソートで作り直しになる）。
+        if let Some(role) = saved_group {
+            model.set_group_role(Some(role));
+        }
+        // 行の装飾（切り取りの薄表示 #872 / 拡張子別の色分け #865）。
         model.set_decorators(decorators.into_vec());
         Box::new(model)
+    }
+
+    /// `repo` から `path` の保存済みグループ基準を解決する純粋ヘルパ（#880）。
+    /// [`Self::resolve_sort_from_repo`] と同じく、pane を可変借用中の経路から呼べるよう
+    /// `state` を借用しない形にしてある。
+    fn resolve_group_from_repo(repo: &dyn ConfigStore, path: &VirtualPath) -> Option<SortRole> {
+        if path.search_base().is_some() {
+            return None;
+        }
+        let config = repo.load();
+        let role_str = config.resolved_group_role(&path.to_canonical_url())?;
+        SortRole::from_config_str(&role_str)
     }
 
     /// このフォルダー `path` の保存済みソートを解決する（#478）。フォルダー個別 → グローバル既定の
@@ -167,6 +186,23 @@ impl DirectoryListingController {
         let config = repo.load();
         let mode_str = config.resolved_view_mode(&path.to_canonical_url())?;
         crate::presentation::itemviews::item_list_view::ViewMode::from_config_str(&mode_str)
+    }
+
+    /// このフォルダー `path` の保存済みグループ表示の基準を解決する（#880）。フォルダー個別 →
+    /// グローバル既定の順にフォールバックし、どちらにも無い（または保存文字列が未知＝
+    /// [`GROUP_ROLE_NONE`](crate::domain::config::GROUP_ROLE_NONE)）なら `None`＝グループ化しない。
+    /// 検索結果（`search://`）は一時ビューで保存対象外のため常に `None`
+    /// （[`Self::resolve_saved_view_mode`] と同じ理由）。
+    pub(crate) fn resolve_saved_group_role(
+        state: &WindowState,
+        path: &VirtualPath,
+    ) -> Option<SortRole> {
+        if path.search_base().is_some() {
+            return None;
+        }
+        let repo = state.services.config_repository.as_ref()?;
+        let role_str = repo.load().resolved_group_role(&path.to_canonical_url())?;
+        SortRole::from_config_str(&role_str)
     }
 
     /// このフォルダー `path` の保存済みアイコンサイズ段を解決する（#883）。フォルダー個別 →
@@ -298,6 +334,31 @@ impl DirectoryListingController {
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_icon_size(key, size.as_config_str().to_string());
+        let _ = repo.save(&config);
+    }
+
+    /// 確定したグループ表示の基準を、アクティブタブの現在フォルダーへ即保存する（#880・#478/#535 と
+    /// 同じ即時保存方針）。`None`（グループ化しない）も明示的に保存する（グローバル既定で
+    /// グループ化しているとき、キーを消す実装だと解除が効かない）。検索結果（`search://`）は毎検索で
+    /// キーが変わるため保存しない。`config_repository` 未設定（テスト）なら no-op。
+    pub(crate) fn persist_group_role_for_pane(
+        state: &WindowState,
+        pane_index: usize,
+        role: Option<SortRole>,
+    ) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path();
+        if path.search_base().is_some() {
+            return;
+        }
+        let key = path.to_canonical_url();
+        let mut config = repo.load();
+        config.set_folder_group_role(key, role.map(|r| r.as_config_str().to_string()));
         let _ = repo.save(&config);
     }
 
@@ -477,6 +538,13 @@ impl DirectoryListingController {
                 let saved_sort = config_repo.as_ref().and_then(|repo| {
                     DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), &current_path)
                 });
+                // #880: グループ表示の基準も同じ経路で復元する。
+                let saved_group = config_repo.as_ref().and_then(|repo| {
+                    DirectoryListingController::resolve_group_from_repo(
+                        repo.as_ref(),
+                        &current_path,
+                    )
+                });
                 // #897: 列挙が確定したので「読み込み中」を畳み、0 件なら理由を出す。items が
                 // モデルへ move される前に判定する。
                 lv.set_placeholder(placeholder_for_listing(&items, &current_path));
@@ -484,6 +552,7 @@ impl DirectoryListingController {
                     items,
                     &current_path,
                     saved_sort,
+                    saved_group,
                     decorators,
                 ));
 
@@ -703,6 +772,8 @@ impl DirectoryListingController {
                 .get_current_path()
                 .clone();
             let saved_sort = DirectoryListingController::resolve_saved_sort(state, &current_path);
+            let saved_group =
+                DirectoryListingController::resolve_saved_group_role(state, &current_path);
             let decorators = RowDecorators::collect(state);
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
@@ -715,6 +786,7 @@ impl DirectoryListingController {
                     items,
                     &current_path,
                     saved_sort,
+                    saved_group,
                     decorators,
                 );
                 lv.set_model(model);
@@ -870,7 +942,7 @@ impl DirectoryListingController {
         // モデルを作らないため不要。表示モード・可視カラム・列幅を初回バッチで適用しないと、設定の異なる
         // フォルダー間の移動で列挙完了（apply_items_to_pane→seed）まで旧フォルダーの構成のまま表示される
         // （#535/#836 レビュー）。クラウドや大量項目では全列挙完了まで旧構成が長く残るため初回で揃える。
-        let (saved_sort, target_mode, target_columns, saved_widths) = if is_first {
+        let (saved_sort, saved_group, target_mode, target_columns, saved_widths) = if is_first {
             let path_for_sort = match nav.as_ref() {
                 Some(commit) => commit.path.clone(),
                 None => state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
@@ -879,6 +951,9 @@ impl DirectoryListingController {
                     .clone(),
             };
             let sort = DirectoryListingController::resolve_saved_sort(state, &path_for_sort);
+            // #880: グループ基準も初回バッチから適用する。完了時まで待つと、列挙中だけ
+            // グループ無しで並び、完了の瞬間に全行が組み替わって見える。
+            let group = DirectoryListingController::resolve_saved_group_role(state, &path_for_sort);
             // 保存が無ければ既定＝詳細（List）。search:// は resolve 側で常に None＝詳細。
             let mode = DirectoryListingController::resolve_saved_view_mode(state, &path_for_sort)
                 .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
@@ -888,9 +963,9 @@ impl DirectoryListingController {
             // #834: 保存済み列幅も初回バッチで適用し、列挙完了を待たず正しい列幅で描画を始める。
             let widths =
                 DirectoryListingController::resolve_saved_column_widths(state, &path_for_sort);
-            (sort, Some(mode), Some(columns), widths)
+            (sort, group, Some(mode), Some(columns), widths)
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
 
         // #887: 行装飾器（切り取り薄表示 #872 / 拡張子色 #865）を、pane を可変借用する前に
@@ -931,12 +1006,14 @@ impl DirectoryListingController {
                     items,
                     &commit.path,
                     saved_sort,
+                    saved_group,
                     decorators,
                 ),
                 None => DirectoryListingController::build_list_model(
                     items,
                     tab.navigator.get_current_path(),
                     saved_sort,
+                    saved_group,
                     decorators,
                 ),
             };

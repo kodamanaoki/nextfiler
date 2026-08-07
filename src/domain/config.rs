@@ -68,6 +68,16 @@ impl RegisteredFolder {
 /// `sort_role` は application 層の `SortRole` と文字列で相互変換する（domain 層は application に
 /// 依存しないため、enum ではなく文字列で保持し、変換は `SortRole::as_config_str` /
 /// `SortRole::from_config_str` が担う）。
+/// `ViewProperties.group_role` に入れる「明示的にグループ化しない」の値（#880）。
+///
+/// このフィールドは 3 状態を持つ: キー無し（＝上位へフォールバック）/ この値（＝グループ化
+/// しないと決めた）/ ロール名（＝その基準でグループ化）。キーを消す実装にすると、グローバル
+/// 既定でグループ化しているときにフォルダー個別の解除が効かなくなる。
+///
+/// `SortRole::from_config_str` はこの値を未知として `None` を返すため、解決側は素通しで
+/// 「グループ化なし」になる。
+pub const GROUP_ROLE_NONE: &str = "none";
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct ViewProperties {
     /// 表示モード（"details" / "grid" 等）。将来 #535 が使用。
@@ -91,6 +101,12 @@ pub struct ViewProperties {
     /// グリッド表示のアイコンサイズ段（"medium" / "large" / "extra-large"）。#883 が使用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_size: Option<String>,
+    /// グループ表示の基準（"name" / "size" / "modified" / "type"）。#880 が使用。
+    ///
+    /// `sort_role` と同じ文字列空間（`SortRole::as_config_str`）を使う。キーが無い＝グループ化
+    /// しない、が既定。折りたたみ状態は保存しない（一覧を開き直せば全展開）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_role: Option<String>,
 }
 
 /// `pinned_folders` を文字列配列（現行）と `{path=...}` テーブル配列（旧形式）の
@@ -482,6 +498,32 @@ impl AppConfig {
         entry.icon_size = Some(size);
     }
 
+    /// グループ表示の基準を階層フォールバックで解決する（#880）: フォルダー個別 → グローバル既定。
+    /// どちらにも `group_role` が無ければ `None`（＝グループ化しない）。
+    ///
+    /// 返す値は `sort_role` と同じ文字列（"name" / "size" / "modified" / "type"）で、呼び出し側
+    /// （presentation 層）が `SortRole::from_config_str` で enum へ変換する。未知の文字列は
+    /// 変換側で `None` へ落ち、グループ化なしへフォールバックする。
+    pub fn resolved_group_role(&self, canonical_url: &str) -> Option<String> {
+        let folder = self.folder_view(canonical_url);
+        let defaults = self.view_defaults.as_ref();
+        folder
+            .and_then(|p| p.group_role.clone())
+            .or_else(|| defaults.and_then(|p| p.group_role.clone()))
+    }
+
+    /// `canonical_url` のフォルダー個別ビュー設定へグループ表示の基準を upsert する（#880）。
+    /// `role` が `None` のときは「グループ化しない」を明示的に保存する（キーを消すと、グローバル
+    /// 既定でグループ化しているフォルダーで解除が効かない）。他フィールドは保持する。
+    pub fn set_folder_group_role(&mut self, canonical_url: String, role: Option<String>) {
+        let entry = self
+            .folder_views
+            .get_or_insert_with(BTreeMap::new)
+            .entry(canonical_url)
+            .or_default();
+        entry.group_role = role.or_else(|| Some(GROUP_ROLE_NONE.to_string()));
+    }
+
     /// 隠しファイル表示を階層フォールバックで解決する（#835）: フォルダー個別 → グローバル既定。
     /// どちらにも `show_hidden` が無ければ `None`（呼び出し側でハードコード既定＝非表示 false を使う）。
     pub fn resolved_show_hidden(&self, canonical_url: &str) -> Option<bool> {
@@ -593,6 +635,7 @@ impl AppConfig {
             visible_columns: self.resolved_visible_columns(canonical_url),
             column_widths: self.resolved_column_widths(canonical_url),
             icon_size: self.resolved_icon_size(canonical_url),
+            group_role: self.resolved_group_role(canonical_url),
         }
     }
 
@@ -1860,6 +1903,105 @@ nonexistent-group = "#FFFFFF"
         assert_eq!(
             config.resolved_view_properties("C:\\pics").icon_size,
             Some("extra-large".to_string())
+        );
+    }
+
+    /// グループ表示の基準（#880）も view_mode と同じ階層フォールバック。
+    #[test]
+    fn test_resolved_group_role_folder_over_defaults() {
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                group_role: Some("type".to_string()),
+                ..Default::default()
+            }),
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    group_role: Some("modified".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_group_role("C:\\pics"),
+            Some("modified".to_string())
+        );
+        assert_eq!(
+            config.resolved_group_role("C:\\other"),
+            Some("type".to_string())
+        );
+        assert_eq!(AppConfig::default().resolved_group_role("C:\\any"), None);
+    }
+
+    /// 「グループ化しない」は**キーを消さずに番兵値で保存する**（#880）。
+    ///
+    /// キーを消す実装だと、グローバル既定（`view_defaults.group_role`）でグループ化している
+    /// ときにフォルダー個別の解除が上位へフォールバックして戻ってしまう。
+    #[test]
+    fn test_set_folder_group_role_none_overrides_the_global_default() {
+        let mut config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                group_role: Some("type".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.set_folder_group_role("C:\\pics".to_string(), None);
+        assert_eq!(
+            config.resolved_group_role("C:\\pics"),
+            Some(GROUP_ROLE_NONE.to_string()),
+            "解除は番兵値として残り、グローバル既定へは戻らない"
+        );
+        // 番兵値は `SortRole::from_config_str` が未知として弾く＝解決側でグループ化なしになる。
+        assert_eq!(
+            crate::application::item_model::SortRole::from_config_str(GROUP_ROLE_NONE),
+            None
+        );
+    }
+
+    /// グループ基準の保存は同じエントリの他項目を壊さない（#880）。
+    #[test]
+    fn test_set_folder_group_role_upsert_preserves_other_fields() {
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    sort_role: Some("name".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        config.set_folder_group_role("C:\\pics".to_string(), Some("size".to_string()));
+        let entry = config
+            .folder_views
+            .as_ref()
+            .unwrap()
+            .get("C:\\pics")
+            .expect("pics entry");
+        assert_eq!(entry.group_role, Some("size".to_string()));
+        assert_eq!(entry.view_mode, Some("grid".to_string()));
+        assert_eq!(entry.sort_role, Some("name".to_string()));
+    }
+
+    /// サブツリー一括適用（#485）のスナップショットにグループ基準が載ること（#880）。
+    #[test]
+    fn test_resolved_view_properties_includes_group_role() {
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    group_role: Some("modified".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_view_properties("C:\\pics").group_role,
+            Some("modified".to_string())
         );
     }
 

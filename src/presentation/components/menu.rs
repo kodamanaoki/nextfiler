@@ -114,6 +114,14 @@ define_menu_ids! {
     IDM_VIEW_ICON_SIZE_LARGE;
     /// グリッド表示のアイコンサイズを特大（枠 192px）にする（#883）。
     IDM_VIEW_ICON_SIZE_EXTRA_LARGE;
+    /// 詳細表示のグループ表示（#880）の基準。5 つで排他のラジオ扱いにし、フォルダー単位で
+    /// `ViewProperties.group_role`（#478 経路）へ永続化する。グループ内の並びは現在のソートの
+    /// まま（グループ化はソート済みの表示順を安定に再分配する後段の射影）。
+    IDM_VIEW_GROUP_NONE;
+    IDM_VIEW_GROUP_NAME;
+    IDM_VIEW_GROUP_TYPE;
+    IDM_VIEW_GROUP_MODIFIED;
+    IDM_VIEW_GROUP_SIZE;
     /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
     /// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
     IDM_VIEW_SHOW_HIDDEN;
@@ -496,6 +504,15 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_ICON_SIZE_MEDIUM),
             MenuNode::Item(IDM_VIEW_ICON_SIZE_LARGE),
             MenuNode::Item(IDM_VIEW_ICON_SIZE_EXTRA_LARGE),
+            MenuNode::Separator,
+            // グループ表示の基準（#880）。`MenuNode` はサブメニューを持たないため、「なし」を
+            // 先頭にした 5 項目のラジオとして平置きする。
+            MenuNode::Item(IDM_VIEW_GROUP_NONE),
+            MenuNode::Item(IDM_VIEW_GROUP_NAME),
+            MenuNode::Item(IDM_VIEW_GROUP_TYPE),
+            MenuNode::Item(IDM_VIEW_GROUP_MODIFIED),
+            MenuNode::Item(IDM_VIEW_GROUP_SIZE),
+            MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
             MenuNode::Item(IDM_VIEW_PREVIEW),
             MenuNode::Item(IDM_VIEW_QUICK_LOOK),

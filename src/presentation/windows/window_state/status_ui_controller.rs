@@ -512,10 +512,11 @@ impl StatusUiController {
             can_go_back: pane.active_tab().navigator.can_go_back(),
             can_go_forward: pane.active_tab().navigator.can_go_forward(),
             // トグルの現在状態（#1266）はここでは取らない（上のコメント参照）。アイコンサイズ段
-            // （#883）も同じ扱いで、既定（中）のまま置く。
+            // （#883）とグループ表示の基準（#880）も同じ扱いで、既定のまま置く。
             tree_visible: false,
             grid_view: false,
             icon_size: Default::default(),
+            group_role: None,
             show_hidden: false,
             preview_visible: false,
         }
@@ -543,6 +544,9 @@ impl StatusUiController {
             // アイコンサイズ段（#883）もアクティブペインのビューが持つ。表示モードと独立に保持
             // されるので、詳細表示中でも「次にグリッドにしたときのサイズ」にチェックが付く。
             icon_size: ViewSettingsController::current_icon_size(state),
+            // グループ表示の基準（#880）もアクティブペインのビューが持つ。config ではなくビューの
+            // 実状態から引く（切替直後にチェックが付かない、を防ぐ）。
+            group_role: ViewSettingsController::current_group_role(state),
             // 隠しファイル表示はフォルダー単位（#835）。トグルの反転元と同じ読み取りを使う。
             show_hidden: ViewSettingsController::current_show_hidden(state),
             preview_visible: state.ui.layout_state.preview_visible,
