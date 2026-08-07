@@ -323,6 +323,20 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.as_shell_actionable()
     }
 
+    /// 外部オープン能力も基底 FS へ委譲する（#652）。
+    ///
+    /// 実行経路（`FileExecuteController::open_file_item`）は **現在地の FS**、つまり検索中は
+    /// この FS に対して `as_shell_actionable()` → 無ければ `as_web_openable()` の順で能力を
+    /// 尋ねる。基底がローカルなら 1 つ目で決着するのでここまで来ないが、クラウド基底では
+    /// 1 つ目が `None` になる。ここを委譲しないと、検索結果のクラウドファイルを開こうとした
+    /// だけで「開く先が無い」（[`AppError::ExternalOpenUnavailable`]）になる。
+    ///
+    /// 渡るパスは検索結果項目の実体パス（クラウドの URL / id）なので、基底 FS がそのまま
+    /// 解決できる。検索ロケーション自身が開く対象になることはない。
+    fn as_web_openable(&self) -> Option<&dyn crate::domain::file_system::WebOpenableFileSystem> {
+        self.base_fs.as_web_openable()
+    }
+
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         // 圧縮は宛先既定パスが検索ロケーション URL になり実体を持たないため非対応
         None
@@ -1077,6 +1091,37 @@ mod tests {
         assert!(search_fs.as_writable().is_some());
         // 圧縮は宛先が検索 URL になるため非対応のまま
         assert!(search_fs.as_compressible().is_none());
+    }
+
+    /// 外部オープン能力（`as_web_openable`）も基底 FS へ委譲する（#652）。
+    ///
+    /// 実行経路は現在地の FS へ `as_shell_actionable()` → `as_web_openable()` の順で尋ねる。
+    /// **ローカル基底では 1 つ目で決着するため、この委譲漏れは露見しない。** クラウド基底では
+    /// 1 つ目が `None` になり、ここが `None` だと検索結果のファイルを開こうとしただけで
+    /// 「開く先が無い」通知になる（実機で踏んだ）。
+    #[test]
+    fn web_open_capability_delegates_to_base_fs() {
+        // クラウド相当: シェル実行は不可、Web URL は出せる。
+        let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let search_fs = SearchFileSystem::new(
+            cloud.clone(),
+            PathBuf::from("root"),
+            SearchQuery::new("report"),
+        );
+        assert!(
+            search_fs.as_shell_actionable().is_none(),
+            "クラウド基底ではシェル実行の能力は無い（この前提が崩れると本テストは無意味）"
+        );
+        assert!(
+            search_fs.as_web_openable().is_some(),
+            "クラウド基底の検索結果を外部で開けるよう Web URL 能力を委譲すべき"
+        );
+
+        // 能力を持たない基底では委譲しても None のまま（勝手に生やさない）。
+        let plain = Arc::new(MockFileSystem::new(vec![]));
+        let plain_search =
+            SearchFileSystem::new(plain, PathBuf::from("root"), SearchQuery::new("report"));
+        assert!(plain_search.as_web_openable().is_none());
     }
 
     // ─── 検索バックエンドレジストリ（#886）────────────────────────────────
