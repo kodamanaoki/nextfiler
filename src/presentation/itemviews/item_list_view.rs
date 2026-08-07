@@ -2347,6 +2347,15 @@ unsafe extern "system" fn dispatch(
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
                     return LRESULT(0);
                 }
+                // グループ見出し行の再クリックも折りたたみ/展開として扱う（#880）。ここを
+                // 落とすと、素早い 2 連打の 2 打目が `WM_LBUTTONDBLCLK` として届き、下の
+                // `notify_activated` が**ヒットテストに関係なく**フォーカス行を活性化する
+                // ため、見出しを連打しただけで `..` が開いて親フォルダーへ飛ぶ。列ヘッダーの
+                // ソート（直上）と同じく、高速/低速の再クリックを同じ挙動に揃える。
+                if view_ops::toggle_group_header_at(hwnd, x, y) {
+                    notify_viewport_changed(hwnd);
+                    return LRESULT(0);
+                }
                 // コンテンツペイン（List/Grid, #535）のダブルクリックは活性化を親へ通知する。
                 let is_content = state_mut(hwnd)
                     .is_some_and(|s| matches!(s.mode, ViewMode::List | ViewMode::Grid));
