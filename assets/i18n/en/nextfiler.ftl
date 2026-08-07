@@ -1034,7 +1034,7 @@ toast-update-available = Update available: {$version} (click to open)
 # Config load failure (#1290)
 # Keep this short: toasts are fixed-width, single-line, and overflow is ellipsized.
 # The failure details (missing field ... etc.) stay in the warn log.
-toast-config-load-failed = Could not read settings; using defaults
+toast-config-load-failed = Config unreadable; using defaults (click to open)
 
 # Taskbar jump list (#799)
 jump-list-pinned = Pinned
