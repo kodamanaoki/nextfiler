@@ -81,11 +81,22 @@ impl OverlayController {
         if !state.ui.overlay_badges.is_active() || state.services.overlay_providers.is_empty() {
             return;
         }
+        // 結果の届け先が無いなら走らせない。走らせても通知は捨てられるうえ、印が立っている間は
+        // 届け先が確定した後の走査まで抑止してしまう。
+        let Some(hwnd) = state.ui.main_window else {
+            return;
+        };
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
         let tab = pane.active_tab();
         let dir = tab.navigator.get_current_path().clone();
+        let key = dir_key(&dir);
+        // **一覧を集める前に**印を取る。走査を起こす経路は重なって呼ばれるので、抑止される側で
+        // 全項目のクローンだけ作って捨てることになる（巨大フォルダーでは UI スレッドの無駄）。
+        let Some(ticket) = state.ui.overlay_scan.begin(&key) else {
+            return; // 同じフォルダーを走査中。
+        };
         let Some(lv) = tab.list_view.as_ref() else {
             return;
         };
@@ -94,16 +105,11 @@ impl OverlayController {
         let mut items: Vec<FileItem> = Vec::new();
         lv.for_each_unfiltered_item(&mut |item| items.push(item.clone()));
         if items.is_empty() {
-            return;
+            return; // `ticket` はここで落ち、印も下りる。
         }
 
-        let key = dir_key(&dir);
-        let Some(ticket) = state.ui.overlay_scan.begin(&key) else {
-            return; // 同じフォルダーを走査中。
-        };
         let registry = Arc::clone(&state.services.overlay_providers);
-        let hwnd_raw = state.ui.main_window.map(|h| h.0 as isize).unwrap_or(0);
-        Self::spawn_scan(registry, dir, items, key, ticket, hwnd_raw);
+        Self::spawn_scan(registry, dir, items, key, ticket, hwnd.0 as isize);
     }
 
     /// 全ペインへ [`refresh_for_pane`](Self::refresh_for_pane) を掛ける。
