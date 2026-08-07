@@ -88,6 +88,17 @@ pub enum AppError {
     #[error("Unsupported operation")]
     Unsupported,
 
+    /// `search://` の検索を、その基底と条件の組では実行できない（#652）。
+    /// `0` は**表示用にローカライズ済みの理由文**（「クラウド上の場所では内容検索に対応して
+    /// いません」等）。他の多くのバリアントが英語の内部メッセージを差し込むのと違い、これは
+    /// そのままユーザーへ見せる文になる。
+    ///
+    /// 生成元は検索スキームの解決（`SearchSchemeProvider`）に限られ、どのバックエンドも
+    /// 引き受けなかったときの唯一の出口。検索語や条件を変えれば進めるため、操作をブロックしない
+    /// トースト（`Recoverable`）にする。
+    #[error("Search is not supported here: {0}")]
+    SearchUnsupported(String),
+
     /// 宛先に同名項目があり上書きを選んだが、その保存先が上書きに対応していない
     /// （コピー #1102 / 移動 #1124）。`0` は対象の項目名。
     ///
@@ -172,6 +183,7 @@ impl AppError {
             AppError::DropboxError(_) => "error-dropbox",
             AppError::BoxError(_) => "error-box",
             AppError::Unsupported => "error-unsupported",
+            AppError::SearchUnsupported(_) => "error-search-unsupported",
             AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
             AppError::ExternalOpenFailed(_) => "error-external-open",
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
@@ -214,6 +226,7 @@ impl AppError {
             AppError::DropboxError(m) => vec![("message", m.clone())],
             AppError::BoxError(m) => vec![("message", m.clone())],
             AppError::Unsupported => vec![],
+            AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone())],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
             AppError::ExternalOpenUnavailable => vec![],
@@ -236,6 +249,7 @@ impl AppError {
             }
             AppError::AlreadyExists(_)
             | AppError::Unsupported
+            | AppError::SearchUnsupported(_)
             | AppError::OverwriteUnsupported(_)
             | AppError::ExternalOpenFailed(_)
             | AppError::ExternalOpenUnavailable

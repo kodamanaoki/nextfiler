@@ -465,6 +465,10 @@ error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
 error-title-default = Error
 error-unsupported = Unsupported operation.
+# Outer frame shown when a search:// location cannot run. {$message} carries one of the search-unsupported-* messages below (#652).
+error-search-unsupported = Cannot search: {$message}
+search-unsupported-cloud-content = Content search (content:) is not supported for cloud locations. Searching by name, type, and modified date is available.
+search-unsupported-base = Searching from this location ({$location}) is not supported.
 error-overwrite-unsupported = Cannot overwrite { $name } because the destination does not support overwriting. Copy or move it under a different name, or delete the destination item first.
 error-external-open = Could not open with an external app ({$scheme}). Check that the corresponding app is installed.
 error-external-open-unavailable = Could not determine a URL to open this file with.

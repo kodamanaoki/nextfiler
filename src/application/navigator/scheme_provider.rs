@@ -21,8 +21,8 @@ use crate::domain::archive_provider::{
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
-use crate::domain::search_backend::SearchBackendProvider;
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::box_filesystem::BoxFileSystem;
 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
@@ -211,13 +211,59 @@ impl SchemeProvider for SectionSchemeProvider {
     }
 }
 
+/// 検索起点 `base` を、その場所を実際に読める FS へ解決する [`SearchBaseResolver`]（#652）。
+///
+/// 保持するのは **`SearchSchemeProvider` 以外**のプロバイダー一覧。`search://` の基底が
+/// `search://` になることは無い（Omnibar の再検索は base を引き継ぐ）ので取りこぼしは無く、
+/// 自分自身を含めないことで解決が循環しないことが構造で保証される。
+///
+/// 現在地の文脈（[`ResolveContext::current`]）は渡さない。検索起点は現在地と無関係に URL から
+/// 復元されるため、アーカイブ FS の再利用のような文脈依存の最適化を効かせる根拠が無い
+/// （#1199 と同じ理由で、解決対象自身を現在地として渡してはいけない）。
+struct SchemeBaseResolver {
+    providers: Vec<Arc<dyn SchemeProvider>>,
+}
+
+impl SearchBaseResolver for SchemeBaseResolver {
+    fn resolve_base(&self, base: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
+        let ctx = ResolveContext { current: None };
+        for provider in &self.providers {
+            if provider.supports(base) {
+                return provider.resolve(base, &ctx);
+            }
+        }
+        Err(AppError::InvalidPath(format!(
+            "No scheme provider for search base: {}",
+            base.to_string_lossy()
+        )))
+    }
+}
+
 /// 検索結果ロケーション（`search://{base}?q={term}...`, #482）。base とクエリ条件に応じて
 /// [`SearchBackendProvider`] レジストリからバックエンドを選び、その検索結果疑似 FS を返す
 /// （#886）。クエリごとに状態が異なるため毎回構築する。既定は絶対ローカルフォルダーを
-/// 走査する再帰走査バックエンド。対応するバックエンドが無い基底は明示エラーになる。
+/// 走査する再帰走査バックエンドで、クラウドフォルダーは専用バックエンドが受ける（#652）。
+/// 対応するバックエンドが無い組み合わせは、理由を添えた明示エラーになる。
 struct SearchSchemeProvider {
     /// 検索バックエンドの登録済みレジストリ（先頭一致で評価）。
     backends: Vec<Arc<dyn SearchBackendProvider>>,
+}
+
+/// どの検索バックエンドも引き受けなかったときに見せる理由（#652）。
+///
+/// 「この場所では検索できない」と「この条件がこの場所では使えない」は利用者にとって別の話で、
+/// 前者は場所を変える・後者は条件を外すという別の対処になる。同じ出口から出るので、ここで
+/// 区別して文言を選ぶ。返すのは**ローカライズ済みの文**で、そのまま
+/// [`AppError::SearchUnsupported`] に載る。
+fn search_unsupported_reason(base: &VirtualPath, query: &SearchQuery) -> String {
+    if base.is_cloud() && !query.content.is_empty() {
+        crate::fl!("search-unsupported-cloud-content")
+    } else {
+        crate::fl!(
+            "search-unsupported-base",
+            location = base.address_bar_path()
+        )
+    }
 }
 
 impl SchemeProvider for SearchSchemeProvider {
@@ -243,9 +289,8 @@ impl SchemeProvider for SearchSchemeProvider {
                 return backend.create(base, query);
             }
         }
-        Err(AppError::InvalidPath(format!(
-            "no search backend supports base: {}",
-            base.to_string_lossy()
+        Err(AppError::SearchUnsupported(search_unsupported_reason(
+            base, query,
         )))
     }
 }
@@ -596,8 +641,12 @@ impl SchemeProvider for WebDavSchemeProvider {
 /// スキーム解決プロバイダーの登録済みベクタを構築する。
 ///
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
-/// 受ける [`LocalSchemeProvider`] を **末尾**に置く。非 `Physical` バリアント（Search /
-/// Archive / Shell / クラウド）は互いに衝突しないため順序は自由。
+/// 受ける [`LocalSchemeProvider`] を **`Physical` を受けるものの中で末尾**に置く。非 `Physical`
+/// バリアント（Search / Archive / Shell / クラウド）は互いに衝突しないため順序は自由。
+///
+/// 検索（[`SearchSchemeProvider`]）だけは**他のプロバイダーが揃ってから**組む（#652）。検索起点が
+/// クラウドフォルダーのとき、走査にはそのサービスの FS が要り、その解決は他のプロバイダーが
+/// 持っているためで、[`SchemeBaseResolver`] として渡す。自分自身を含めないので解決は循環しない。
 ///
 /// 各クラウドの `AuthService` は [`AuthServices`] レジストリから [`ServiceType`] で引く
 /// （旧: 6 個の `Option<Arc<AuthService>>` 引数）。
@@ -613,7 +662,8 @@ pub(super) fn build_scheme_providers(
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> Vec<Arc<dyn SchemeProvider>> {
-    vec![
+    let search_local_fs = local_fs.clone();
+    let mut providers: Vec<Arc<dyn SchemeProvider>> = vec![
         // ── 疑似ルート（Physical の特殊文字列）。Local より前で先取りする ──
         Arc::new(OneDriveRootSchemeProvider {
             onedrive_personal_auth_service: auth_services.get(ServiceType::OneDrivePersonal),
@@ -627,9 +677,6 @@ pub(super) fn build_scheme_providers(
             cloud_fs: cloud_fs.clone(),
         }),
         // ── 非 Physical バリアント ──
-        Arc::new(SearchSchemeProvider {
-            backends: build_search_backends(local_fs.clone()),
-        }),
         Arc::new(ArchiveSchemeProvider {
             providers: archive_providers,
             archive_fs_factory,
@@ -729,9 +776,19 @@ pub(super) fn build_scheme_providers(
                 )
             }),
         }),
-        // ── キャッチオール（任意の Physical）。必ず末尾に置く ──
+        // ── キャッチオール（任意の Physical）。Physical を受けるものの中で必ず末尾に置く ──
         Arc::new(LocalSchemeProvider { local_fs }),
-    ]
+    ];
+
+    // 検索は上で組んだ一覧を基底の解決に使う。`VirtualPath::Search` にしか一致しないため、
+    // `LocalSchemeProvider` より後ろに積んでもキャッチオールの規約とは干渉しない。
+    let base_resolver = Arc::new(SchemeBaseResolver {
+        providers: providers.clone(),
+    });
+    providers.push(Arc::new(SearchSchemeProvider {
+        backends: build_search_backends(search_local_fs, base_resolver),
+    }));
+    providers
 }
 
 /// 内側アーカイブが上限を超えて進入できないことを伝えるエラー（#1094）。

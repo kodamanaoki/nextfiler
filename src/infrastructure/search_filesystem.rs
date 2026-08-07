@@ -24,14 +24,18 @@
 //! 検索結果は通常のロケーションとしてタブ/履歴/登録フォルダーに乗る（Dolphin の
 //! `baloosearch://` / DolphinQuery 相当）。走査は `sink.push_batch` で逐次供給し、
 //! `cancel` で中途キャンセルできる（#533 のストリーミング列挙と同じ契約）。
-//! 基底はローカルフォルダーのみ。バックエンド差し替え（Everything 等）は将来の拡張。
+//!
+//! **基底 FS はローカルとは限らない（#652）。** 走査は `base_fs: Arc<dyn FileSystem>` に対する
+//! `list_directory` の再帰でしかないため、クラウド FS を渡せばクラウドフォルダー配下の検索に
+//! そのままなる。どの基底をどの FS で走査するかはバックエンド
+//! （[`RecursiveWalkSearchBackend`] / [`CloudRecursiveWalkSearchBackend`]）が決める。
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ShellActionFileSystem,
     VecSink, WritableFileSystem,
 };
-use crate::domain::search_backend::SearchBackendProvider;
+use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
 use crate::domain::virtual_path::{SearchMatcher, SearchQuery, VirtualPath};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -53,9 +57,10 @@ fn is_search_location(path: &Path) -> bool {
 }
 
 pub struct SearchFileSystem {
-    /// 走査・委譲先の基底 FS（ローカル FS）
+    /// 走査・委譲先の基底 FS（ローカル FS またはクラウド FS）
     base_fs: Arc<dyn FileSystem>,
-    /// 検索対象のルートフォルダー（実体の絶対パス）
+    /// 検索対象のルートフォルダーを `base_fs` が読める形で表したもの（ローカルは実体の
+    /// 絶対パス、クラウドは URL または裸の id）
     base_path: PathBuf,
     /// 検索条件
     query: SearchQuery,
@@ -367,13 +372,79 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
     }
 }
 
+/// クラウド（Google Drive / OneDrive / SharePoint / Dropbox / Box）フォルダーを基底とする
+/// 検索バックエンド（#652）。
+///
+/// 走査そのものは [`RecursiveWalkSearchBackend`] と同じ [`SearchFileSystem`] で、違いは
+/// **どの FS を走査するか**だけ。`SearchFileSystem` は基底 FS を `Arc<dyn FileSystem>` として
+/// 受けるので、クラウド FS を渡せば列挙・照合・キャンセルの仕組みはそのまま成立する。各
+/// クラウド FS は列挙で返した `FileItem.path` をそのまま `list_directory` へ渡せる形にして
+/// いる（フラット id 系は `gdrive://{id}` の接頭辞を provider 側が剥がす）ため、再帰も繋がる。
+///
+/// 能力:
+/// - **基底**: [`VirtualPath::is_cloud`] が真のもの。疑似ルート（`onedrive-root://` 等）は
+///   `Physical` なのでここには来ない（サービスをまたぐ合成ビューであり、走査の起点にならない）。
+/// - **クエリ条件**: 内容検索（`content=`）**以外**の全種別。内容検索を引き受けないのは、
+///   再帰走査での内容照合が「名前・種類・更新日時の条件を通った全ファイルを 1 件ずつ
+///   ダウンロードする」ことを意味し、条件次第でサブツリー全体の転送になるため。クラウドの
+///   内容検索は各サービスのサーバーサイド全文検索で行うべきもので、そちらは別 Issue。
+///   引き受けないことで、呼び出し元が「対応していない」と明示できる（黙って条件を落とさない）。
+///
+/// **速度特性**: 1 フォルダーにつき 1 往復の API 呼び出しになる。結果は `push_batch` で
+/// 逐次表示され、キャンセルはフォルダー境界ごとに効く。
+pub struct CloudRecursiveWalkSearchBackend {
+    /// 基底 `VirtualPath` を、認証済みのクラウド FS へ解決する入口。
+    resolver: Arc<dyn SearchBaseResolver>,
+}
+
+impl CloudRecursiveWalkSearchBackend {
+    pub fn new(resolver: Arc<dyn SearchBaseResolver>) -> Self {
+        Self { resolver }
+    }
+}
+
+impl SearchBackendProvider for CloudRecursiveWalkSearchBackend {
+    fn supports(&self, base: &VirtualPath, query: &SearchQuery) -> bool {
+        base.is_cloud() && query.content.is_empty()
+    }
+
+    fn create(
+        &self,
+        base: &VirtualPath,
+        query: &SearchQuery,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        if !base.is_cloud() {
+            return Err(AppError::InvalidPath(format!(
+                "cloud search backend supports only cloud folders: {}",
+                base.to_string_lossy()
+            )));
+        }
+        // 未ログイン・未設定ならここで、そのフォルダーへ直接ナビゲートしたときと同じ
+        // エラーが返る（認証誘導の見え方を既存経路に合わせる）。
+        let base_fs = self.resolver.resolve_base(base)?;
+        // 走査の起点は FS 境界の表記（URL 系は URL、フラット id 系は裸 id）。列挙が返す
+        // 子の `path` も同じ FS が読める形なので、この 1 点だけ合っていれば再帰は繋がる。
+        Ok(Arc::new(SearchFileSystem::new(
+            base_fs,
+            base.to_fs_path(),
+            query.clone(),
+        )))
+    }
+}
+
 /// 検索バックエンドの登録済みレジストリを構築する（先頭一致で評価）。
 ///
-/// **新バックエンドの追加はこのベクタへ 1 行足すだけで完結する**（Everything #651 /
-/// 内容検索 #800 / クラウド基底 #652）。より特殊なバックエンドを前に、汎用のフォールバック
-/// （現状は [`RecursiveWalkSearchBackend`]）を末尾に置く。
-pub fn build_search_backends(local_fs: Arc<dyn FileSystem>) -> Vec<Arc<dyn SearchBackendProvider>> {
-    vec![Arc::new(RecursiveWalkSearchBackend::new(local_fs))]
+/// **新バックエンドの追加はこのベクタへ 1 行足すだけで完結する**（Everything #651）。より
+/// 特殊なバックエンドを前に、汎用のフォールバック（現状は [`RecursiveWalkSearchBackend`]）を
+/// 末尾に置く。
+pub fn build_search_backends(
+    local_fs: Arc<dyn FileSystem>,
+    base_resolver: Arc<dyn SearchBaseResolver>,
+) -> Vec<Arc<dyn SearchBackendProvider>> {
+    vec![
+        Arc::new(CloudRecursiveWalkSearchBackend::new(base_resolver)),
+        Arc::new(RecursiveWalkSearchBackend::new(local_fs)),
+    ]
 }
 
 #[cfg(test)]
@@ -381,6 +452,7 @@ mod tests {
     use super::*;
     use crate::domain::file_system::collect_directory;
     use crate::infrastructure::local_filesystem::LocalFileSystem;
+    use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
     use std::fs;
 
     /// 名前の部分一致だけで検索する FS。
@@ -686,9 +758,6 @@ mod tests {
     /// ため、呼び出しそのものを固定する。
     #[test]
     fn content_search_reads_through_bounded_entry_point() {
-        use crate::tests::mocks::file_system_mock::CallLog;
-        use crate::tests::mocks::file_system_mock::MockFileSystem;
-
         let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
         base.set_read_data(PathBuf::from("/base/a.txt"), b"needle here".to_vec());
 
@@ -731,9 +800,6 @@ mod tests {
     /// 実装が呼ばれず全量展開に戻る。
     #[test]
     fn bounded_read_is_forwarded_to_base_fs() {
-        use crate::tests::mocks::file_system_mock::CallLog;
-        use crate::tests::mocks::file_system_mock::MockFileSystem;
-
         let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
         base.set_read_data(PathBuf::from("/base/a.txt"), b"hello".to_vec());
         let fs = SearchFileSystem::new(base.clone(), PathBuf::from("/base"), SearchQuery::new(""));
@@ -1039,7 +1105,8 @@ mod tests {
             &VirtualPath::Physical(PathBuf::from("onedrive-root://")),
             &q
         ));
-        // 非 Physical バリアント（クラウド等）は #652 まで非対応。
+        // 非 Physical バリアント（クラウド等）は引き受けない。クラウドは専用バックエンド
+        // （[`CloudRecursiveWalkSearchBackend`], #652）が受ける。
         assert!(!backend.supports(
             &VirtualPath::Dropbox {
                 url: "dropbox://root".to_string(),
@@ -1078,7 +1145,7 @@ mod tests {
 
     #[test]
     fn registry_selects_default_backend_for_local_base() {
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()));
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
         // 既定レジストリには少なくとも再帰走査バックエンドが 1 つ登録されている。
         assert!(!backends.is_empty());
         let q = SearchQuery::new("x");
@@ -1086,6 +1153,298 @@ mod tests {
         assert!(
             backends.iter().any(|b| b.supports(&base, &q)),
             "絶対ローカル基底に対応するバックエンドが登録されているべき"
+        );
+    }
+
+    // ─── クラウド基底の検索（#652）─────────────────────────────────────────
+
+    /// テスト用の [`SearchBaseResolver`]。`fs` が `None` なら未ログイン相当のエラーを返す。
+    /// 要求された base を記録するので、「何を解決しに行ったか」まで固定できる。
+    struct StubBaseResolver {
+        fs: Option<Arc<dyn FileSystem>>,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SearchBaseResolver for StubBaseResolver {
+        fn resolve_base(&self, base: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
+            self.seen.lock().unwrap().push(base.to_string_lossy());
+            match &self.fs {
+                Some(fs) => Ok(fs.clone()),
+                None => Err(AppError::GoogleDriveError(
+                    "Google Drive is not configured or not logged in".to_string(),
+                )),
+            }
+        }
+    }
+
+    fn stub_resolver(fs: Option<Arc<dyn FileSystem>>) -> Arc<StubBaseResolver> {
+        Arc::new(StubBaseResolver {
+            fs,
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// クラウド一覧が返す項目。`path` は**その FS がそのまま読める形**（フラット id 系は
+    /// `gdrive://{id}`、URL 系は完全 URL）で、これが再帰の繋ぎ目になる。
+    fn cloud_item(name: &str, path: &str, dir: bool) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            if dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            },
+            1,
+            None,
+            0,
+        )
+    }
+
+    /// 5 バリアントすべてのクラウド基底を引き受け、`content:` 付きだけ引き受けない。
+    #[test]
+    fn cloud_backend_supports_cloud_bases_except_content_search() {
+        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(None));
+        let q = SearchQuery::new("x");
+        let cloud_bases = [
+            VirtualPath::GoogleDrive {
+                segments: vec![("root".into(), "Google Drive".into())],
+            },
+            VirtualPath::Box {
+                segments: vec![("0".into(), "Box".into())],
+            },
+            VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home".to_string(),
+            },
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents".to_string(),
+            },
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string(),
+            },
+        ];
+        for base in &cloud_bases {
+            assert!(
+                backend.supports(base, &q),
+                "クラウド基底を引き受けるべき: {}",
+                base.to_string_lossy()
+            );
+            // 内容検索は「全ファイルのダウンロード」になるため引き受けない。条件を黙って
+            // 落とさず、呼び出し元が非対応として説明できるようにする。
+            assert!(
+                !backend.supports(base, &SearchQuery::parse_omnibar_text("content:needle")),
+                "content: 付きは引き受けないべき: {}",
+                base.to_string_lossy()
+            );
+        }
+        // ローカル基底は既定バックエンドの領分。
+        assert!(!backend.supports(&abs_local_base(), &q));
+    }
+
+    /// **未ログインは `supports` ではなく `create` で現れる。** ここを `supports` で偽にすると
+    /// 「この場所では検索できません」に化け、フォルダーを直接開いたときの案内と食い違う。
+    #[test]
+    fn cloud_backend_supports_does_not_depend_on_authentication() {
+        // resolver がエラーしか返さない（＝未ログイン）状態でも能力宣言は真。
+        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(None));
+        let base = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home".to_string(),
+        };
+        assert!(backend.supports(&base, &SearchQuery::new("x")));
+
+        let result = backend.create(&base, &SearchQuery::new("x"));
+        // ナビゲーションと同じエラーがそのまま伝わる。
+        assert!(matches!(result, Err(AppError::GoogleDriveError(_))));
+    }
+
+    /// フラット id 系（Google Drive / Box）の配下を再帰走査できる。
+    ///
+    /// 観測点は **子の列挙に `item.path` をそのまま渡していること**。ここで裸 id へ加工したり
+    /// 親パスへ join したりすると、実 FS では「1 階層目だけ結果が出て以降は静かに 0 件」になる。
+    #[test]
+    fn cloud_backend_walks_flat_id_tree_using_item_paths() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        // base（走査起点）は裸 id、子は `gdrive://{id}`。
+        mock.set_directory_listing(
+            PathBuf::from("workid"),
+            vec![
+                cloud_item("report.txt", "gdrive://f1", false),
+                cloud_item("sub", "gdrive://subid", true),
+            ],
+        );
+        mock.set_directory_listing(
+            PathBuf::from("gdrive://subid"),
+            vec![cloud_item("Annual_Report.docx", "gdrive://f2", false)],
+        );
+
+        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let base = VirtualPath::GoogleDrive {
+            segments: vec![
+                ("root".into(), "Google Drive".into()),
+                ("workid".into(), "work".into()),
+            ],
+        };
+        let search_fs = backend.create(&base, &SearchQuery::new("report")).unwrap();
+
+        let mut names: Vec<String> = collect_directory(search_fs.as_ref(), &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["Annual_Report.docx", "report.txt"]);
+        assert!(
+            mock.get_calls().iter().any(
+                |c| matches!(c, CallLog::ListDirectory(p) if p == Path::new("gdrive://subid"))
+            ),
+            "子フォルダーの列挙は item.path をそのまま渡すべき: {:?}",
+            mock.get_calls()
+        );
+    }
+
+    /// 走査の起点は base の**最終セグメントの id**（`to_fs_path()`）。正規 URL
+    /// （`gdrive://root/workid:work`）を渡すと実 FS では存在しない id を引くことになる。
+    /// 取り違えても型は通り、結果が静かに 0 件になるだけなので呼び出しを固定する。
+    #[test]
+    fn cloud_backend_walk_root_is_the_fs_boundary_path() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(PathBuf::from("workid"), vec![]);
+
+        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let base = VirtualPath::GoogleDrive {
+            segments: vec![
+                ("root".into(), "Google Drive".into()),
+                ("workid".into(), "work".into()),
+            ],
+        };
+        let search_fs = backend.create(&base, &SearchQuery::new("x")).unwrap();
+        collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+
+        assert_eq!(
+            mock.get_calls(),
+            vec![CallLog::ListDirectory(PathBuf::from("workid"))],
+            "走査起点は最終セグメントの id であるべき"
+        );
+    }
+
+    /// URL 系（OneDrive / SharePoint / Dropbox）の配下も同じ仕組みで走査できる。
+    ///
+    /// Graph の一覧は先頭に親（`..`）を混ぜてくる。走査側はこれを**結果にも出さない**。
+    /// `..` は `FileItem::is_dir()` が偽になる（`ParentDir` は `Directory` ではない）ので、
+    /// 除外を外すと `type:file` のようなファイル条件に素通りで一致し、開くことも消すことも
+    /// できない `..` が検索結果に並ぶ。ここを `q=` の名前条件で確かめても、`..` という名前は
+    /// 実用的な検索語に一致しないため何も検出できない。
+    #[test]
+    fn cloud_backend_walks_url_tree_and_never_yields_parent_entries() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        let base_url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Work";
+        let sub_url = format!("{base_url}/Sub");
+        let mut base_listing = vec![FileItem::new(
+            "..".to_string(),
+            PathBuf::from("https://contoso.sharepoint.com/sites/Team/Shared%20Documents"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        base_listing.push(cloud_item(
+            "report.txt",
+            &format!("{base_url}/report.txt"),
+            false,
+        ));
+        base_listing.push(cloud_item("Sub", &sub_url, true));
+        mock.set_directory_listing(PathBuf::from(base_url), base_listing);
+        mock.set_directory_listing(
+            PathBuf::from(&sub_url),
+            vec![cloud_item(
+                "report_2024.pdf",
+                &format!("{sub_url}/report_2024.pdf"),
+                false,
+            )],
+        );
+
+        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let base = VirtualPath::SharePoint {
+            url: base_url.to_string(),
+        };
+        // ファイル条件だけで引く。`..` を取りこぼしていればここに並ぶ。
+        let search_fs = backend
+            .create(&base, &SearchQuery::parse_omnibar_text("type:file"))
+            .unwrap();
+
+        let mut names: Vec<String> = collect_directory(search_fs.as_ref(), &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["report.txt", "report_2024.pdf"]);
+        // 上へ登らないこと（親を走査すると際限なく遡る）。
+        assert!(
+            !mock.get_calls().iter().any(|c| matches!(
+                c,
+                CallLog::ListDirectory(p)
+                    if p == Path::new("https://contoso.sharepoint.com/sites/Team/Shared%20Documents")
+            )),
+            "親（..）へは走査しないべき: {:?}",
+            mock.get_calls()
+        );
+    }
+
+    /// `type:` / `after:` はクラウド基底でもそのまま効く（照合は FS 非依存の `SearchMatcher`）。
+    #[test]
+    fn cloud_backend_applies_type_filter() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from("0"),
+            vec![
+                cloud_item("holiday.png", "box://f1", false),
+                cloud_item("notes.txt", "box://f2", false),
+            ],
+        );
+
+        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock)));
+        let base = VirtualPath::Box {
+            segments: vec![("0".into(), "Box".into())],
+        };
+        let search_fs = backend
+            .create(&base, &SearchQuery::parse_omnibar_text("type:image"))
+            .unwrap();
+
+        let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["holiday.png"]);
+    }
+
+    #[test]
+    fn cloud_backend_create_rejects_non_cloud_base() {
+        let resolver = stub_resolver(Some(Arc::new(MockFileSystem::new(vec![]))));
+        let backend = CloudRecursiveWalkSearchBackend::new(resolver.clone());
+        let result = backend.create(&abs_local_base(), &SearchQuery::new("x"));
+        assert!(matches!(result, Err(AppError::InvalidPath(_))));
+        // 非対応の基底では解決へ行かない（無用な認証要求を出さない）。
+        assert!(resolver.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn registry_selects_cloud_backend_for_cloud_base() {
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        let base = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home".to_string(),
+        };
+        assert!(
+            backends
+                .iter()
+                .any(|b| b.supports(&base, &SearchQuery::new("x"))),
+            "クラウド基底に対応するバックエンドが登録されているべき"
+        );
+        // `content:` 付きのクラウド基底はどのバックエンドも引き受けない（＝非対応として
+        // 説明する経路へ落ちる）。
+        assert!(
+            !backends
+                .iter()
+                .any(|b| b.supports(&base, &SearchQuery::parse_omnibar_text("content:needle"))),
+            "クラウド基底の内容検索は引き受けないべき"
         );
     }
 }

@@ -3,7 +3,8 @@
 `search://` の検索実行を、単一のローカル再帰走査実装に固定するのをやめ、
 `SearchBackendProvider` トレイトを中心とするプロバイダーパターンで差し替え可能にする仕組み（#886）。
 アーカイブの [`ArchiveProvider`](archive_providers.md) と同型で、新バックエンドの追加は
-「provider 実装 1 つ + レジストリ登録 1 行」で完結する。
+「provider 実装 1 つ + レジストリ登録 1 行」で完結する。基底はローカルフォルダーに限らず、
+クラウドフォルダー（Google Drive / OneDrive / SharePoint / Dropbox / Box）も受ける（#652）。
 
 ## アーキテクチャ概要
 
@@ -13,14 +14,19 @@
 Domain
   SearchBackendProvider (trait)     src/domain/search_backend.rs
     └── supports(base, query) / create(base, query) -> Arc<dyn FileSystem>
+  SearchBaseResolver (trait)        src/domain/search_backend.rs
+    └── resolve_base(base) -> Arc<dyn FileSystem>。基底の場所を読める FS を引く入口。
   SearchQuery (struct)              src/domain/virtual_path/search_query.rs
     └── term / file_type / modified_since / content / empty_folders と照合ロジック（matcher）
 
 Infrastructure
   SearchFileSystem                  src/infrastructure/search_filesystem.rs
     └── base 配下を再帰走査し SearchQuery で照合する検索結果疑似 FS。
+        基底 FS は Arc<dyn FileSystem> なのでローカルとは限らない。
   RecursiveWalkSearchBackend        src/infrastructure/search_filesystem.rs
     └── 既定バックエンド。絶対ローカル基底を受け、SearchFileSystem を生成。
+  CloudRecursiveWalkSearchBackend   src/infrastructure/search_filesystem.rs
+    └── クラウド基底（#652）。SearchBaseResolver で基底 FS を引いて同じ走査を行う。
   build_search_backends()           src/infrastructure/search_filesystem.rs
     └── バックエンドの登録済みレジストリを構築する（★追加はここに 1 行）。
 
@@ -28,6 +34,8 @@ Application
   SearchSchemeProvider              src/application/navigator/scheme_provider.rs
     └── VirtualPath::Search を担当する SchemeProvider。
         backends レジストリを先頭一致で評価し、対応バックエンドの FS を返す。
+  SchemeBaseResolver                src/application/navigator/scheme_provider.rs
+    └── SearchBaseResolver の実装。検索以外の SchemeProvider 一覧で基底を解決する。
 ```
 
 ### データフロー
@@ -37,7 +45,8 @@ Application
 2. `SearchSchemeProvider` は `base` と `query` を取り出し、`backends` レジストリを
    **先頭一致**で評価して最初に `supports(base, query)` が真になったバックエンドを選ぶ。
 3. 選んだバックエンドの `create(base, query)` が検索結果の `FileSystem` を生成する。
-   どのバックエンドも対応しなければ `AppError::InvalidPath` を返す。
+   どのバックエンドも対応しなければ、理由を添えた `AppError::SearchUnsupported` を返す
+   （「この場所では検索できない」と「この条件がこの場所では使えない」を文言で区別する）。
 4. `Navigator` はその `FileSystem` を通じて検索結果を列挙・表示する。
 
 ### 能力宣言（supports）
@@ -45,6 +54,11 @@ Application
 各バックエンドは「対応する基底スキーム」（`base` の種別・絶対性）と「対応するクエリ条件」
 （`query` の内容）の双方を `supports(base, query)` で宣言する。レジストリは登録順の先頭一致で
 評価するため、**より特殊なバックエンドを前に、汎用のフォールバックを後ろに**置く。
+
+`supports` で**認証状態を見てはならない**。未ログインのクラウドを「非対応」にすると
+「この場所では検索できません」に化け、そのフォルダーを直接開いたときの「ログインしてください」と
+案内が食い違う。認証は `create` が基底 FS を解決する時点で、通常のナビゲーションと同じエラーと
+して現れる。
 
 ## 既定バックエンド
 
@@ -59,9 +73,12 @@ Application
 #### 内容検索（content, #800）
 
 内容検索は**別バックエンドではなく、このバックエンドの追加クエリ条件**として実装した。
-Everything（#651）やクラウド基底（#652）が検索エンジン自体を差し替えるのに対し、内容検索は
-同じローカル再帰走査に「各ファイルの中身を読んで照合」を一段足すだけで、走査ロジック
-（reparse 除外 / ストリーミング / キャンセル）を丸ごと共有できるためである。
+Everything（#651）が検索エンジン自体を差し替えるのに対し、内容検索は同じローカル再帰走査に
+「各ファイルの中身を読んで照合」を一段足すだけで、走査ロジック（reparse 除外 / ストリーミング /
+キャンセル）を丸ごと共有できるためである。
+
+クラウド基底（#652）はさらに別の切り口で、走査ロジックも `SearchQuery` の解釈も共有したまま、
+**基底 FS だけを差し替える**（[クラウド基底のバックエンド](#クラウド基底のバックエンド)）。
 
 `SearchFileSystem::walk` は、メタデータ条件（名前 / 種類 / 更新日時）を通過した項目に対して、
 `SearchMatcher::content_needle()` が語を返すときだけ `content_matches()` を追加 AND として
@@ -76,11 +93,54 @@ infrastructure 側で行う。暴走防止として次を不一致（スキッ�
 照合は大文字小文字を区別しない literal 部分一致（正規表現は非対応）。ファイル読み取りが
 走査の重い部分なので、内容照合の直前にファイルごとキャンセルを確認して即応する。
 
+## クラウド基底のバックエンド
+
+### CloudRecursiveWalkSearchBackend（#652）
+
+- **対応する基底**: `VirtualPath::is_cloud()` が真のもの（Google Drive / OneDrive /
+  SharePoint / Dropbox / Box）。疑似ルート（`onedrive-root://` 等）は `Physical` なので
+  ここには来ない — サービスをまたぐ合成ビューであり、走査の起点にならない。
+- **対応するクエリ条件**: 内容検索（`content=`）**以外**の全種別。
+- **実装**: `SearchBaseResolver` で基底 FS を引き、既定バックエンドと同じ `SearchFileSystem`
+  を生成する。走査ロジックは共通で、違うのは「どの FS を走査するか」だけ。
+
+#### なぜクラウド FS でも同じ走査で足りるのか
+
+`SearchFileSystem` の走査は `base_fs.list_directory(item.path)` の再帰でしかない。各クラウド
+FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` へ渡せる形**にしている
+（フラット id 系は `gdrive://{id}` / `box://{id}` の接頭辞を provider 側が剥がす）ため、
+再帰がそのまま繋がる。走査の起点だけは `base.to_fs_path()`（URL 系は URL、フラット id 系は
+最終セグメントの裸 id）で与える。ここを正規 URL にすると実在しない id を引くことになり、
+**型は通るのに結果が静かに 0 件になる**。
+
+#### 内容検索（content:）を引き受けない理由
+
+再帰走査での内容照合は「名前・種類・更新日時の条件を通った全ファイルを 1 件ずつダウンロード
+する」ことを意味し、条件次第でサブツリー全体の転送になる。クラウドの内容検索は各サービスの
+サーバーサイド全文検索で行うべきもので、そちらは別 Issue。`supports` で引き受けないことで、
+条件を黙って落とさず「クラウド上の場所では内容検索に対応していません」と説明できる。
+
+#### 速度特性
+
+1 フォルダーにつき 1 往復の API 呼び出しになる。結果は `push_batch` で逐次表示され、
+キャンセルはフォルダー境界ごとに効く。各サービスのサーバーサイド検索 API による高速化は
+別 Issue（Graph / Dropbox / Box は配下限定検索に対応するが、**Google Drive は `q` で
+サブツリーを限定できない**ため、いずれにせよ再帰走査が残る）。
+
+#### 既知の制限
+
+- **「場所」列（#653）が出ない。** 列のテキストは基底の実体パス
+  （`VirtualPath::as_physical_path()`）を起点に相対化するため、クラウド基底では `None` になり
+  列自体が現れない。
+- **フラット id 系の結果から入るとパンくずが痩せる。** 検索結果項目のナビゲーションは
+  `VirtualPath::from_string(item.path)` で復元するため、`gdrive://{id}` は単一セグメントに
+  なる。開く・入るは id ベースなので機能するが、祖先チェーンは失われる。
+
 ## 新しいバックエンドを追加する手順
 
-将来の Everything（#651）/ クラウド基底検索（#652）はこの手順で差し込む。検索エンジン自体を
-差し替えるバックエンドが対象で、内容検索（#800）のように既存走査へ条件を足すだけの拡張は
-`SearchQuery` の条件追加で済ませる（[内容検索](#内容検索content-800)を参照）。
+将来の Everything（#651）はこの手順で差し込む。検索エンジン自体を差し替えるバックエンドが
+対象で、内容検索（#800）のように既存走査へ条件を足すだけの拡張は `SearchQuery` の条件追加で
+済ませる（[内容検索](#内容検索content-800)を参照）。
 
 ### 1. バックエンドを実装する
 
@@ -114,16 +174,24 @@ impl SearchBackendProvider for EverythingSearchBackend {
 ```rust
 pub fn build_search_backends(
     local_fs: Arc<dyn FileSystem>,
+    base_resolver: Arc<dyn SearchBaseResolver>,
 ) -> Vec<Arc<dyn SearchBackendProvider>> {
     vec![
         Arc::new(EverythingSearchBackend::new(/* ... */)), // ← 追加（特殊は前へ）
+        Arc::new(CloudRecursiveWalkSearchBackend::new(base_resolver)),
         Arc::new(RecursiveWalkSearchBackend::new(local_fs)),
     ]
 }
 ```
 
-必要な依存（`cloud_fs` 等）が `local_fs` だけで足りない場合は、`build_search_backends()` の
-引数を増やし、呼び出し元（`build_scheme_providers`、`scheme_provider.rs`）から渡す。
+基底の場所を読む FS が要るだけなら `SearchBaseResolver` を使う（クラウドの遅延生成・認証は
+その先が持っている）。それ以外の依存が必要なら `build_search_backends()` の引数を増やし、
+呼び出し元（`build_scheme_providers`、`scheme_provider.rs`）から渡す。
+
+**検索プロバイダーは他のプロバイダーが揃ってから組む。** `build_scheme_providers` は
+検索以外を先に並べ、その一覧を `SchemeBaseResolver` として `SearchSchemeProvider` へ渡す。
+自分自身を含めないので基底の解決は循環しない（`search://` の基底が `search://` になることも
+無い — Omnibar の再検索は base を引き継ぐ）。
 
 ### 3. テストを書く
 
