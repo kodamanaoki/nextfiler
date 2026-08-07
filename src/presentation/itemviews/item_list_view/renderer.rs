@@ -23,16 +23,31 @@ fn draw_drop_highlight(
     match state.dnd.drop_highlight {
         DropHighlight::None => {}
         DropHighlight::Row(index) => {
-            if let Some(rect) = state.layouter.row_rect(index) {
+            // ドロップ先の枠は**そのモードの実幾何**から採る。グリッド（#535）の項目は行ではなく
+            // セルで、`row_rect` の行モデル（グループ表示中は見出し行を含む）では位置が合わない。
+            // 枠の左右も、行なら全幅・セルならそのセルの幅にする（全幅で描くと、同じセル行に並ぶ
+            // 隣の項目までドロップ先に見える）。
+            let is_grid = state.mode == ViewMode::Grid;
+            let rect = if is_grid {
+                state.layouter.cell_rect(index)
+            } else {
+                state.layouter.row_rect(index)
+            };
+            if let Some(rect) = rect {
                 let top = rect.y.max(header_h);
                 let bottom = (rect.y + rect.height).min(height);
+                let (left, right) = if is_grid {
+                    (rect.x, rect.x + rect.width)
+                } else {
+                    (0, width)
+                };
                 if bottom > top {
                     draw_frame(
                         hdc,
                         RECT {
-                            left: 0,
+                            left,
                             top,
-                            right: width,
+                            right,
                             bottom,
                         },
                         color,

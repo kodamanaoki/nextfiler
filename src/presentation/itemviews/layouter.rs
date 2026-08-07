@@ -489,6 +489,10 @@ impl Layouter {
     ///
     /// `x` は 0（左端）、`width` は全列幅の合計。`y` はヘッダー直下を 0 起点に
     /// スクロール量を引いた値で、画面外（負や下方）になり得る。
+    ///
+    /// **行ベース（Detail/Tree）専用。** グリッドの項目は行ではなくセルなので、`mode == Grid`
+    /// では [`cell_rect`](Self::cell_rect) を使うこと（こちらは行モデルの位置を返し続けるので、
+    /// 取り違えても `None` にはならず、静かに別の場所を指す）。
     pub fn row_rect(&self, index: usize) -> Option<Rect> {
         if index >= self.item_count {
             return None;
