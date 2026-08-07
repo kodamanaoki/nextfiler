@@ -266,6 +266,10 @@ cmd-overflow = その他のコマンド
 
 # コマンドバーのツールチップ／オーバーフローメニューに併記するショートカット表記。
 # 本アプリのショートカットは修飾キーなしの単独キー（キーボード操作の項を参照）。
+#
+# 値は束縛テーブル（binding.rs の BINDINGS）と一致していること。手書きのため #855 で `V` を
+# 手放した際に古い表記が残った（#1288）。command_registry の
+# accel_key_matches_the_binding_table が両カタログの値を機械的に突き合わせる。
 accel-edit-copy = C
 accel-edit-move = M
 accel-edit-delete = D
@@ -273,7 +277,6 @@ accel-edit-delete-permanent = Shift+D
 accel-edit-rename = R
 accel-dir-new = K
 accel-file-properties = A
-accel-edit-select-all = Home
 accel-mark-pattern = G
 accel-mark-pattern-toggle = End
 accel-mark-invert = Shift+Home
@@ -281,8 +284,6 @@ accel-compare-mark = W
 accel-nav-up = Backspace
 accel-nav-back = Alt+←
 accel-nav-forward = Alt+→
-accel-copy-path = V
-accel-copy-name = Shift+V
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
 accel-help-shortcuts = F1

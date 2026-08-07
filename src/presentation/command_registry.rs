@@ -468,7 +468,11 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-path",
         menu_key: Some("menu-copy-path"),
         glyph: Some(glyph::COPY),
-        accel_key: Some("accel-copy-path"),
+        // 既定のキー割当を持たない（#1288）。かつての `V` は #855 で登録ビューア
+        // （`IDM_FILE_VIEW`）へ明け渡した。`accel-copy-path` を残すと、`V` を押すとビューアが
+        // 起動するのに「フルパスのコピー (V)」と表示される。`[keybindings]` の `copy_path` で
+        // 割り当て直せる（`accel-*` は手書きの既定表記なので、再割当は反映されない）。
+        accel_key: None,
         aliases: &["copypath", "fullpath", "path"],
         in_palette: true,
         enabled: needs_target,
@@ -479,7 +483,8 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-name",
         menu_key: Some("menu-copy-name"),
         glyph: Some(glyph::COPY),
-        accel_key: Some("accel-copy-name"),
+        // 同上（#1288）。かつての `Shift+V` は `V`（ビューア）への修飾フォールバックになった。
+        accel_key: None,
         aliases: &["copyname", "filename", "name"],
         in_palette: true,
         enabled: needs_target,
@@ -516,7 +521,11 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-select-all",
         menu_key: Some("menu-edit-select-all"),
         glyph: Some(glyph::MORE),
-        accel_key: Some("accel-edit-select-all"),
+        // 既定のキー割当を持たない（#1288）。`Home` は全選択トグル（`IDM_SELECT_ALL_TOGGLE`、
+        // 全選択 ⇄ 全解除）の束縛で、トグルしないこのコマンドとは別物（`menu.rs` 参照）。
+        // `accel-edit-select-all = Home` はコマンドバーの「…」に「すべて選択␉Home」と出て
+        // いたが、docs/specs/operations/commands.md はこのコマンドを「メニューのみ」と定めている。
+        accel_key: None,
         // `FileOpsHandler` が `WM_COMMAND(IDM_EDIT_SELECT_ALL)` を配線済み（#677）のためパレットにも
         // 載せる。有効条件は `needs_items` なので、項目のある文脈でだけ候補に現れる。
         aliases: &["selectall", "all"],
@@ -1696,6 +1705,134 @@ mod tests {
                     c.id
                 );
             }
+        }
+    }
+
+    // ===== `accel_key` と実際のキー束縛の整合（#1288）=====
+    //
+    // `accel-*` は手書きのキー表記なので、束縛を動かしても自動では追随しない。#855 で `V` を
+    // 登録ビューアへ移した際に `accel-copy-path = V` が取り残され、コマンドバーの「…」には
+    // 別コマンドのキーを名乗る `すべて選択␉Home` が出ていた。以下 3 本で機械的に見張る。
+
+    /// `BINDINGS` に対応する束縛を持たないまま掲載してよい `accel_key` の許可リスト。
+    ///
+    /// **素朴な「`accel_key` ⇒ `BINDINGS` に束縛がある」は偽陽性で落ちる。** 束縛テーブルを
+    /// 経由せずに効くキーが実在するため、ここへ明示的に載せ、どこで処理されるかを併記する
+    /// （`cheat_sheet::SPECIAL_KEYS` と同じ形）。値は ftl に書いてある表記そのもの。
+    const ACCEL_WITHOUT_BINDING: &[(usize, &str)] = &[
+        // `Backspace` は予約キー（`parse::is_reserved`）で `BINDINGS` に載せられないが、一覧
+        // ビューの `LVN_KEYDOWN(VK_BACK)` 相当（`item_list_view` の `ILVN_BACKSPACE`）が親へ
+        // 通知し、`listview_notify_handler` が親フォルダーへの移動として処理する＝実際に動く。
+        (menu::IDM_NAV_UP, "Backspace"),
+    ];
+
+    /// ロケール `src`（ftl 全文）から `key` の値を引く。無ければ `None`。
+    ///
+    /// `tr()` は使えない。i18n 未初期化の単体テストでは未定義キーと同じく `message_id` を
+    /// そのまま返すため、「値が正しい」と「そもそも定義が無い」を区別できない
+    /// （この無言のフォールバックこそ #1288 で塞ぐ穴そのもの）。
+    fn ftl_value<'a>(src: &'a str, key: &str) -> Option<&'a str> {
+        src.lines().find_map(|l| {
+            l.strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix(" = "))
+        })
+    }
+
+    /// ロケールごとの (言語名, ftl 全文)。`include_str!` はこのソースからの相対パスで
+    /// コンパイル時に解決される。
+    fn accel_catalogs() -> [(&'static str, &'static str); 2] {
+        [
+            ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
+            ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
+        ]
+    }
+
+    /// `accel_key` の指す i18n キーが ja / en 両方に実在する（#1288）。
+    ///
+    /// 欠けても `tr` が `message_id` を返すだけなのでビルドもテストも通り、画面に
+    /// `フルパスのコピー (accel-copy-path)` と**無言で**出る。`accel_key: None` にせず ftl
+    /// だけ消した場合がこれにあたる。
+    #[test]
+    fn accel_keys_exist_in_both_catalogs() {
+        for c in COMMANDS {
+            let Some(key) = c.accel_key else { continue };
+            assert!(
+                key.starts_with("accel-"),
+                "{} の accel_key '{key}' は accel-*",
+                c.id
+            );
+            for (lang, src) in accel_catalogs() {
+                assert!(
+                    ftl_value(src, key).is_some(),
+                    "accel_key '{key}'（id={}）が {lang} カタログに無い。\
+                     tr() は未定義キーをそのまま返すので、画面にキー名が出る",
+                    c.id
+                );
+            }
+        }
+    }
+
+    /// `accel_key` の表記が実際のキー束縛と一致する（#1288）。
+    ///
+    /// 突合は **ftl に書かれた実値** と `display_chord`（表記の単一ソース）で行う。複数 chord を
+    /// 持つコマンド（削除 = `D` / `Delete`）は代表 1 つだけを載せているため、**いずれか 1 つと
+    /// 一致すれば良い**とする。
+    ///
+    /// 正とするのは実効表ではなく既定表 `BINDINGS`。`accel-*` は手書きの**既定**表記で、
+    /// `[keybindings]`（#41）で再割当しても追随しない（実行時の実効表記はショートカット一覧
+    /// (#906) が担う）。ここで `effective()` を見ると、設定を読み込んだ環境でだけ落ちる
+    /// テストになってしまう。
+    #[test]
+    fn accel_key_matches_the_binding_table() {
+        use crate::presentation::keyboard::binding::{BINDINGS, parse};
+
+        for c in COMMANDS {
+            let Some(key) = c.accel_key else { continue };
+            for (lang, src) in accel_catalogs() {
+                let Some(text) = ftl_value(src, key) else {
+                    continue; // 存在は accel_keys_exist_in_both_catalogs の担当。
+                };
+                if ACCEL_WITHOUT_BINDING.contains(&(c.id, text)) {
+                    continue;
+                }
+                let bound: Vec<String> = BINDINGS
+                    .iter()
+                    .filter(|b| b.command == c.id)
+                    .map(|b| parse::display_chord(b.chord))
+                    .collect();
+                assert!(
+                    bound.iter().any(|k| k == text),
+                    "{lang} の '{key} = {text}'（id={}）が実際のキー束縛と食い違う。\
+                     BINDINGS のこのコマンドの束縛は {bound:?}。\
+                     表記を直すか、束縛テーブルを経由しないキーなら \
+                     ACCEL_WITHOUT_BINDING へ理由付きで載せること",
+                    c.id
+                );
+            }
+        }
+    }
+
+    /// 許可リストが古くならない（#1288）。
+    ///
+    /// 載せてよいのは「`BINDINGS` から引けない」項目だけ。将来そのキーを正式な束縛へ格上げ
+    /// したら（`F5` が #1044 でそうなったように）ここが落ちて、許可リストからの削除を促す。
+    /// `cheat_sheet::special_keys_never_shadow_the_binding_table` と同型。
+    #[test]
+    fn accel_allow_list_never_shadows_the_binding_table() {
+        use crate::presentation::keyboard::binding::{BINDINGS, parse};
+
+        for &(id, text) in ACCEL_WITHOUT_BINDING {
+            assert!(
+                by_id(id).is_some_and(|c| c.accel_key.is_some()),
+                "許可リストの id={id} は accel_key を持つコマンドを指すこと"
+            );
+            assert!(
+                !BINDINGS
+                    .iter()
+                    .any(|b| b.command == id && parse::display_chord(b.chord) == text),
+                "id={id} の '{text}' は BINDINGS から引けるようになった。\
+                 許可リストの項目は不要なので削除すること"
+            );
         }
     }
 

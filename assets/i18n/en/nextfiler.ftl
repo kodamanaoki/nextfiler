@@ -267,6 +267,10 @@ cmd-overflow = More commands
 
 # Shortcut hints shown in command bar tooltips and the overflow menu.
 # This app's shortcuts are single keys without modifiers.
+#
+# Values must match the binding table (BINDINGS in binding.rs). They are hand-written, so a
+# stale hint survived #855 handing `V` over to the viewer (#1288). command_registry's
+# accel_key_matches_the_binding_table cross-checks both catalogs mechanically.
 accel-edit-copy = C
 accel-edit-move = M
 accel-edit-delete = D
@@ -274,7 +278,6 @@ accel-edit-delete-permanent = Shift+D
 accel-edit-rename = R
 accel-dir-new = K
 accel-file-properties = A
-accel-edit-select-all = Home
 accel-mark-pattern = G
 accel-mark-pattern-toggle = End
 accel-mark-invert = Shift+Home
@@ -282,8 +285,6 @@ accel-compare-mark = W
 accel-nav-up = Backspace
 accel-nav-back = Alt+←
 accel-nav-forward = Alt+→
-accel-copy-path = V
-accel-copy-name = Shift+V
 accel-pane-sync-to-other = O
 accel-pane-sync-from-other = Shift+O
 accel-help-shortcuts = F1

@@ -126,9 +126,8 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
 /// 仮想キーコード → 表示用のキー名（正規形）。[`format_chord`] と往復するための逆引き。
 ///
 /// **[`parse_chord`] と往復できる表記であることが不変条件**（`round_trips_via_format` が固定）。
-/// ショートカット一覧（#906）はこれを土台に、矢印だけを記号へ置き換えて表示する
-/// （[`cheat_sheet`](super::super::cheat_sheet)）。往復性はここが担うので、記号への
-/// 置き換えは向こう側で行う。
+/// 画面に出す表記は [`display_key`] がこれを土台に矢印だけ記号へ置き換えたもので、往復性は
+/// ここが担う。
 pub fn vk_to_name(vk: u16) -> String {
     // 英字（0x41..0x5A）/ 数字（0x30..0x39）はそのまま 1 文字。
     if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
@@ -177,6 +176,46 @@ pub fn format_chord(chord: Chord) -> String {
     }
     s.push_str(&vk_to_name(chord.key));
     s
+}
+
+/// [`Chord`] を**人が読む表記**へ。[`format_chord`] と同じ連結順で、矢印キーだけを記号へ
+/// 置き換える。
+///
+/// 往復可能な正規形は [`format_chord`] の責務で、そちらは変えない（`Left` ⇄ `←` の往復は
+/// [`parse_chord`] が受けないため）。こちらは画面に出す表記の単一ソースで、読者は 2 人いる:
+///
+/// - ショートカット一覧（#906、[`cheat_sheet`](super::super::cheat_sheet)）— 表示そのもの。
+/// - `Command::accel_key` の突合テスト（#1288、[`command_registry`]）— 手書きの `accel-*` が
+///   実際の束縛と食い違っていないかを、この表記で照合する。
+///
+/// 表記の基準は既存の `accel-nav-back = Alt+←`（矢印は記号）に合わせてある。ここを変えると
+/// 両方が同時に動くので、片方だけ古くなることが無い。
+///
+/// [`command_registry`]: crate::presentation::command_registry
+pub fn display_chord(chord: Chord) -> String {
+    let mut s = String::new();
+    if chord.ctrl {
+        s.push_str("Ctrl+");
+    }
+    if chord.alt {
+        s.push_str("Alt+");
+    }
+    if chord.shift {
+        s.push_str("Shift+");
+    }
+    s.push_str(&display_key(chord.key));
+    s
+}
+
+/// キー名の表示表記。矢印だけ記号にする（それ以外は [`vk_to_name`] の正規形そのまま）。
+pub fn display_key(vk: u16) -> String {
+    match vk {
+        x if x == VK_LEFT.0 => "←".into(),
+        x if x == VK_RIGHT.0 => "→".into(),
+        x if x == VK_UP.0 => "↑".into(),
+        x if x == VK_DOWN.0 => "↓".into(),
+        _ => vk_to_name(vk),
+    }
 }
 
 /// この chord が「束縛テーブルへ到達せず効かない」予約キーか（#41）。

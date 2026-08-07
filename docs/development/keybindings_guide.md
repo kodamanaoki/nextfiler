@@ -188,6 +188,18 @@ c("file_hash", Scope::List, menu::IDM_FILE_HASH, Category::FileOps),
 `accel_key: None` で登録してください（`accel-*` は掲載先を持つ項目だけの手書きキー表記で、
 一覧はこれを読みません）。
 
+> **`accel_key` を持たせる場合は、既定束縛を動かすたびに表記も直してください（#1288）。**
+> `accel-*` は自動生成ではなく手書きで、コマンドバーのツールチップと「…」オーバーフロー
+> メニューに出ます。#855 で `V` を登録ビューアへ移した際に `accel-copy-path = V` が取り残され、
+> 「`V` を押すとビューアが起動するのに『フルパスのコピー (V)』と出る」状態が残りました。
+> `command_registry` の `accel_key_matches_the_binding_table` が ja / en 両カタログの実値と
+> `BINDINGS` を突き合わせて落とします。束縛テーブルを経由せずに効くキー（`IDM_NAV_UP` の
+> `Backspace`）だけは `ACCEL_WITHOUT_BINDING` へ理由付きで載せます。
+> **キーを外すときは `accel_key: None` と ftl の行削除を同時に**行ってください。`accel_key` を
+> 残して ftl だけ消すと、`tr()` が未定義キーをそのまま返すため
+> `フルパスのコピー (accel-copy-path)` と無言で表示されます（`accel_keys_exist_in_both_catalogs`
+> が検出します）。
+
 既定キーを持たせない（メニュー / コマンドパレット専用にする）場合は、`BINDINGS` にも
 `COMMAND_CATALOG` にも載せません。カタログは「既定表に現れるコマンド」の一覧である
 （`catalog_entries_all_appear_in_defaults` が強制）ため、既定キーの無いコマンドは
