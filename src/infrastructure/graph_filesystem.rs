@@ -16,8 +16,8 @@ use crate::domain::file_system::{
     ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
     SearchableFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
-use crate::domain::virtual_path::SearchQuery;
 use crate::domain::fs_boundary_path::join_child;
+use crate::domain::virtual_path::SearchQuery;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils::{
     self, GraphItem, GraphMonitorResponse, GraphResponse,

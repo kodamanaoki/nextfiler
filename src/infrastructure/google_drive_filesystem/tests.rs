@@ -934,7 +934,10 @@ fn search_maps_name_and_content_to_separate_predicates() {
 fn search_follows_the_page_token() {
     let mut server = Server::new();
     let _p1 = server
-        .mock("GET", Matcher::Regex(r"^/files\?q=[^&]*&fields=[^&]*&pageSize=\d+$".to_string()))
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=[^&]*&fields=[^&]*&pageSize=\d+$".to_string()),
+        )
         .with_status(200)
         .with_body(
             r#"{"files": [{"id": "1", "name": "a.txt", "mimeType": "text/plain"}],

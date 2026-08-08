@@ -786,10 +786,7 @@ fn search_capability_declines_sharing_link_bases() {
     let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
     let q = SearchQuery::new("report");
     assert!(
-        fs.supports_search(
-            Path::new("https://onedrive.live.com/Documents/Work"),
-            &q
-        ),
+        fs.supports_search(Path::new("https://onedrive.live.com/Documents/Work"), &q),
         "通常のフォルダー起点は引き受けるべき"
     );
     assert!(

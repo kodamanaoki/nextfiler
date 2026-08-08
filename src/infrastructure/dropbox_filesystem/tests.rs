@@ -14,8 +14,8 @@ use crate::domain::file_system::{
     FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem, WritableFileSystem,
     collect_directory,
 };
-use crate::domain::virtual_path::SearchQuery;
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate, OverwriteChoice};
+use crate::domain::virtual_path::SearchQuery;
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};

@@ -164,8 +164,7 @@ impl CloudProvider for GoogleDriveProvider {
     ///
     /// 5 サービスの中でここだけ「基底に依存する」ため、能力宣言は `base` を受け取る形になっている。
     fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
-        extract_file_id(base) == ROOT_ID
-            && (!query.term.is_empty() || !query.content.is_empty())
+        extract_file_id(base) == ROOT_ID && (!query.term.is_empty() || !query.content.is_empty())
     }
 
     /// 検索の 1 ページ。`q` は複数の述語を `and` で繋げるため、名前条件と内容条件を
@@ -183,7 +182,10 @@ impl CloudProvider for GoogleDriveProvider {
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
         let mut clauses = vec!["trashed = false".to_string()];
         if !query.term.is_empty() {
-            clauses.push(format!("name contains '{}'", escape_drive_literal(&query.term)));
+            clauses.push(format!(
+                "name contains '{}'",
+                escape_drive_literal(&query.term)
+            ));
         }
         if !query.content.is_empty() {
             clauses.push(format!(

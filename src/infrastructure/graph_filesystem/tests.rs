@@ -773,5 +773,8 @@ fn search_capability_declines_queries_it_cannot_express() {
     assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("type:image")));
     assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("after:2026-01-01")));
     // 空フォルダーは配下の再帰的な構成を見ないと決まらない。
-    assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("report empty:folders")));
+    assert!(!fs.supports_search(
+        base,
+        &SearchQuery::parse_omnibar_text("report empty:folders")
+    ));
 }

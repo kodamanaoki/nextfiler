@@ -1982,7 +1982,10 @@ mod tests {
         let searched = mock.searched.lock().unwrap();
         assert_eq!(searched.len(), 1, "検索 API を 1 度だけ呼ぶべき");
         // 起点は FS 境界の表記（`to_fs_path()`）。正規 URL を渡すと実 FS では別物になる。
-        assert_eq!(searched[0].0, PathBuf::from("https://www.dropbox.com/home/Work"));
+        assert_eq!(
+            searched[0].0,
+            PathBuf::from("https://www.dropbox.com/home/Work")
+        );
         assert_eq!(searched[0].1, SearchQuery::new("report"));
     }
 
@@ -2094,7 +2097,10 @@ mod tests {
         );
         let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
         let search_fs = backend
-            .create(&dropbox_base(), &SearchQuery::parse_omnibar_text("type:file"))
+            .create(
+                &dropbox_base(),
+                &SearchQuery::parse_omnibar_text("type:file"),
+            )
             .unwrap();
 
         let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();

@@ -1043,7 +1043,10 @@ fn search_advances_the_offset_until_total_count() {
 async fn search_stops_the_cursor_before_the_offset_limit() {
     let mut server = Server::new_async().await;
     let _m = server
-        .mock("GET", Matcher::Regex(r"^/search\?.*offset=10000$".to_string()))
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/search\?.*offset=10000$".to_string()),
+        )
         .with_status(200)
         .with_body(
             r#"{"entries": [{"type": "file", "id": "1", "name": "a.txt"}],
