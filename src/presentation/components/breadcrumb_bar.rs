@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
 };
 use windows::core::w;
 
@@ -39,6 +39,9 @@ use state::{BreadcrumbState, SegmentLayout};
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerBreadcrumbBar");
+
+/// hover のフェード（#682）を進める `SetTimer` の ID。この帯が張る唯一のタイマー。
+const HOVER_FADE_TIMER_ID: usize = 1;
 
 /// DPI 換算した帯の左右余白。
 fn side_padding(dpi: u32) -> i32 {
@@ -162,6 +165,9 @@ impl BreadcrumbBar {
                     lparam,
                 ),
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
+                WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
+                    event_handler::on_hover_fade_tick(&mut *state_ptr, window)
+                }
                 WM_LBUTTONDOWN => {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
@@ -343,7 +349,9 @@ impl BreadcrumbBarOperation for BreadcrumbBar {
             return;
         }
         self.state.segments = segments;
-        self.state.hovered = None;
+        // hover のキーはセグメントの位置なので、フェード（#682）も残すと**別のセグメント**が
+        // 光りながら消える。
+        self.state.hover.clear();
         self.state.pressed = None;
         // 別の場所へ移った時点で、待っている子一覧はその場所のものではない。取得結果は
         // 呼び出し元が陳腐化判定で捨てるので、ここでは「待っている」表示だけを畳む（#825）。
@@ -420,6 +428,8 @@ impl BreadcrumbBarOperation for BreadcrumbBar {
 
 impl Drop for BreadcrumbBar {
     fn drop(&mut self) {
+        // 進行中の hover フェード（#682）のタイマーを落とす。
+        self.state.hover.stop(self.handle);
         unsafe {
             // 破棄後に wnd_proc が dangling な state を触らないよう、先に切り離す
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);

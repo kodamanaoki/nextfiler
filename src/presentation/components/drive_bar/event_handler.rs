@@ -33,9 +33,7 @@ pub(crate) unsafe fn handle_mouse_move(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if !state.hovered.get() {
-            state.hovered.set(true);
-            invalidate(window);
+        if state.set_hover(window, true) {
             // hover の開始点で空き容量を取り直す（#881）。待たずに投げるだけなので、島を
             // マウスが素通りしてもカクつかない。表示にはキャッシュ（直前の問い合わせ結果）を使う。
             capacity::refresh_tooltip(state, window, true);
@@ -56,11 +54,14 @@ pub(crate) unsafe fn handle_mouse_move(
 
 /// WM_MOUSELEAVE ハンドラ。hover を消す。
 pub(crate) unsafe fn handle_mouse_leave(state: &DriveBarState, window: HWND) -> LRESULT {
-    if state.hovered.get() {
-        state.hovered.set(false);
-        invalidate(window);
-    }
+    state.set_hover(window, false);
     state.tracking_mouse.set(false);
+    LRESULT(0)
+}
+
+/// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
+pub(crate) fn on_hover_fade_tick(state: &DriveBarState, window: HWND) -> LRESULT {
+    state.tick_hover(window);
     LRESULT(0)
 }
 

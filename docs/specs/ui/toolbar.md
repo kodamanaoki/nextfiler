@@ -31,7 +31,7 @@ pub struct Toolbar {
 | `drive_bar` | `Option<DriveBar>` | 帯の左端に置く `DriveBar`（親の子ウィンドウ） |
 | `tooltip` | `Option<Tooltip>` | 矩形単位のツールチップ（子 HWND が無いため「HWND ごと」ではなく「矩形ごと」に登録する） |
 
-`CommandBarState`（`toolbar/state.rs`）はボタン実体（`Vec<ButtonItem>` と「…」の `overflow`）、配置（`Vec<ButtonLayout>` と `primary_shown` / `separators`）、hover / pressed / focused、コマンド可否の文脈（`CommandContext`）、配色（`CommandBarColors`）、DPI、Mica 可否（`mica_active`）を保持します。
+`CommandBarState`（`toolbar/state.rs`）はボタン実体（`Vec<ButtonItem>` と「…」の `overflow`）、配置（`Vec<ButtonLayout>` と `primary_shown` / `separators`）、hover（`WindowHoverFade<usize>`。フェードの濃さまで持つ, #682）/ pressed / focused、コマンド可否の文脈（`CommandContext`）、配色（`CommandBarColors`）、DPI、Mica 可否（`mica_active`）を保持します。
 
 | 型 | 役割 |
 | --- | --- |
@@ -155,6 +155,8 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 WinUI の `AppBarButton` に倣い、通常時はボタンの枠も塗りも描かず帯と一体にします。hover / pressed のときだけ角丸バックプレートを敷き、その上へグリフを載せます。角丸は #675 で導入した `AaCanvas`（GDI+）でアンチエイリアス描画します（GDI の `RoundRect` は角が階段状に濁る）。GDI+ が使えない場合は角丸なしの矩形へフォールバックします。
 
+hover のバックプレートは即時に現れず、短いフェードで出入りします（#682。入場 167ms / 退場 83ms）。Mica 帯（#822）では地を塗らずグラスを透かすため補間の始点になる地の色が無く、ここだけ `AaCanvas::fill_round_rect_alpha` の ARGB 塗りで重ねます。押下（pressed）は手応えなのでフェードしません。詳細は[テーマ 5.5](theme.md)。
+
 - **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描き、背景を塗らず Mica を透かす。アイコン（`DrawIconEx`）と角丸バックプレート（GDI+）はアルファを持つためグラス上でもそのまま載る。区切り線もアルファ付きの GDI+ で描く（GDI の `FillRect` はアルファ 0 で消える）。
 - **Mica 無効時:** 従来どおり DDB ＋不透明背景（`bar_bg`）へフォールバックする。`bar_bg` は親の `WM_PAINT` と同色のため、境目が見えないまま溶け込む。
 
@@ -205,6 +207,7 @@ Space / Enter による実行の直前に、キューへ積まれた `WM_CHAR` �
 | --- | --- |
 | `WM_PAINT` / `WM_ERASEBKGND` | 帯全体の自前描画（背景消去は抑止） |
 | `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡（`TrackMouseEvent(TME_LEAVE)`） |
+| `WM_TIMER`（ID 1） | hover フェードのコマ送り（#682）。進行中だけ張る |
 | `WM_LBUTTONDOWN` / `WM_LBUTTONUP` | 押下・実行（`SetCapture` / `ReleaseCapture`） |
 | `WM_GETDLGCODE` | ←→ と Space / Enter を自前処理すると宣言 |
 | `WM_KEYDOWN` | フォーカス移動・実行 |

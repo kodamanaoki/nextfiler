@@ -9,6 +9,7 @@ use super::state::{ButtonItem, ButtonLayout, CommandBarState};
 use crate::presentation::constants::layout::COMMAND_BAR_CORNER_RADIUS;
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::glass_buffer::GlassBuffer;
+use crate::presentation::motion;
 use crate::presentation::theme::CommandBarColors;
 use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -89,7 +90,7 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &CommandBarState, glas
                     canvas.as_ref(),
                     layout,
                     button,
-                    state.hovered == Some(i),
+                    state.hover.alpha(i),
                     state.pressed == Some(i),
                     state.focused == Some(i),
                     &state.colors,
@@ -109,7 +110,7 @@ unsafe fn draw_button(
     canvas: Option<&AaCanvas>,
     layout: &ButtonLayout,
     button: &ButtonItem,
-    is_hovered: bool,
+    hover_alpha: f32,
     is_pressed: bool,
     is_focused: bool,
     colors: &CommandBarColors,
@@ -126,19 +127,25 @@ unsafe fn draw_button(
         };
 
         if button.enabled {
-            let backplate = if is_pressed {
-                Some(colors.button_pressed_bg)
-            } else if is_hovered {
-                Some(colors.button_hover_bg)
-            } else {
-                None
-            };
             if colors.high_contrast {
-                if backplate.is_some() {
+                // HC は塗りでなく 1px 枠。フェードしない（#682 は面の濃さでしか表せない）ので
+                // hover の有無だけを見る。
+                if is_pressed || hover_alpha > 0.0 {
                     frame_backplate(hdc, canvas, layout.rect, radius, colors.hover_stroke);
                 }
-            } else if let Some(color) = backplate {
-                fill_backplate(hdc, canvas, layout.rect, radius, color);
+            } else if is_pressed {
+                // 押下は手応えなので待たせない（フェードするのは hover だけ）。
+                fill_backplate(hdc, canvas, layout.rect, radius, colors.button_pressed_bg);
+            } else {
+                fade_backplate(
+                    hdc,
+                    canvas,
+                    layout.rect,
+                    radius,
+                    colors.button_hover_bg,
+                    colors.bar_bg,
+                    hover_alpha,
+                );
             }
         }
 
@@ -183,6 +190,36 @@ unsafe fn fill_backplate(
         Some(c) => c.fill_round_rect(rect, radius, color),
         None => unsafe {
             let brush = CreateSolidBrush(color);
+            let _ = FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(brush.into());
+        },
+    }
+}
+
+/// hover のバックプレートを濃さ `alpha`（0..=1）で敷く（#682）。
+///
+/// Mica 帯（#822）では地を塗らずグラスを透かすので、補間の始点になる「地の色」が存在しない。
+/// GDI+ が使えるならアルファ付きで**重ねる**ことでどちらの経路も同じ 1 本で扱える。
+/// GDI+ が無いときだけ `ground`（帯の地）との補間へ落とす — このフォールバックは `alpha == 1`
+/// で従来の不透明塗りに一致するので、グラス上でも hover 自体が消えることはない。
+unsafe fn fade_backplate(
+    hdc: HDC,
+    canvas: Option<&AaCanvas>,
+    rect: RECT,
+    radius: i32,
+    color: COLORREF,
+    ground: COLORREF,
+    alpha: f32,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    match canvas {
+        Some(c) => c.fill_round_rect_alpha(rect, radius, color, (alpha * 255.0).round() as u8),
+        None => unsafe {
+            let blended = motion::lerp_color(ground, color, alpha);
+            let brush = CreateSolidBrush(blended);
             let _ = FillRect(hdc, &rect, brush);
             let _ = DeleteObject(brush.into());
         },

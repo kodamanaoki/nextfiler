@@ -47,10 +47,10 @@ pub(crate) unsafe fn handle_mouse_move(
 ) -> LRESULT {
     unsafe {
         let hovered = hit_test(state, lparam_to_point(lparam));
-        if state.hovered != hovered {
-            state.hovered = hovered;
-            invalidate(window);
-        }
+        // フェード（#682）が再描画とタイマーまで面倒を見る。
+        state
+            .hover
+            .set_target(window, hovered, state.colors.high_contrast);
 
         if !state.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
@@ -69,11 +69,16 @@ pub(crate) unsafe fn handle_mouse_move(
 
 /// WM_MOUSELEAVE ハンドラ。hover を消す。
 pub(crate) unsafe fn handle_mouse_leave(state: &mut CommandBarState, window: HWND) -> LRESULT {
-    if state.hovered.is_some() {
-        state.hovered = None;
-        invalidate(window);
-    }
+    state
+        .hover
+        .set_target(window, None, state.colors.high_contrast);
     state.tracking_mouse = false;
+    LRESULT(0)
+}
+
+/// フェード（#682）のコマ送り（`WM_TIMER`）。
+pub(crate) fn handle_hover_fade_tick(state: &mut CommandBarState, window: HWND) -> LRESULT {
+    state.hover.tick(window);
     LRESULT(0)
 }
 
@@ -308,7 +313,9 @@ pub(crate) unsafe fn handle_kill_focus(state: &mut CommandBarState, window: HWND
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::components::toolbar::HOVER_FADE_TIMER_ID;
     use crate::presentation::components::toolbar::state::{ButtonItem, ButtonLayout};
+    use crate::presentation::motion::WindowHoverFade;
     use crate::presentation::theme::CommandBarColors;
     use windows::Win32::Foundation::RECT;
 
@@ -348,7 +355,7 @@ mod tests {
             layouts,
             primary_shown: enabled.len(),
             separators: Vec::new(),
-            hovered: None,
+            hover: WindowHoverFade::new(HOVER_FADE_TIMER_ID),
             pressed: None,
             focused: None,
             tracking_mouse: false,

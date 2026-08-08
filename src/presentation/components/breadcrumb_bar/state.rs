@@ -1,5 +1,6 @@
 use crate::presentation::accessibility::bar::BarSignature;
 use crate::presentation::breadcrumb::BreadcrumbSegment;
+use crate::presentation::motion::WindowHoverFade;
 use crate::presentation::theme::BreadcrumbColors;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -44,8 +45,9 @@ pub(crate) struct BreadcrumbState {
     /// 幅不足で先頭側を省略したときの「…」の矩形。省略していなければ `None`。
     /// クリックで省略された祖先のフライアウトを出す（#825）。
     pub overflow_rect: Option<RECT>,
-    /// hover 中の位置（バックプレートを描く対象）。空白上では `None`。
-    pub hovered: Option<HitZone>,
+    /// hover 中の位置（バックプレートを描く対象）と、そこへ出入りするフェード（#682）。
+    /// 空白上では `None`。
+    pub hover: WindowHoverFade<HitZone>,
     /// 子一覧の取得を待っているシェブロン（#825）。値はセグメントの絶対インデックス。
     /// 押下状態のまま描いて「読み込み中」を示す（UI スレッドは止めない）。
     pub pending_chevron: Option<usize>,
@@ -73,7 +75,7 @@ impl BreadcrumbState {
             segments: Vec::new(),
             layouts: Vec::new(),
             overflow_rect: None,
-            hovered: None,
+            hover: WindowHoverFade::new(super::HOVER_FADE_TIMER_ID),
             pending_chevron: None,
             pressed: None,
             font: HFONT::default(),

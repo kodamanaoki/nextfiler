@@ -62,11 +62,10 @@ pub(crate) unsafe fn handle_mouse_move(
 ) -> LRESULT {
     unsafe {
         let new_hovered = hovered_zone(state, lparam_to_point(lparam));
-
-        if state.hovered != new_hovered {
-            state.hovered = new_hovered;
-            let _ = InvalidateRect(Some(window), None, false);
-        }
+        // フェード（#682）が再描画とタイマーまで面倒を見る。
+        state
+            .hover
+            .set_target(window, new_hovered, state.colors.high_contrast);
 
         // WM_MOUSELEAVE を受け取るためにトラッキング登録
         if !state.tracking_mouse {
@@ -86,14 +85,17 @@ pub(crate) unsafe fn handle_mouse_move(
 
 /// WM_MOUSELEAVE ハンドラ。ホバーを消して再描画する。
 pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
-    unsafe {
-        if state.hovered.is_some() {
-            state.hovered = None;
-            let _ = InvalidateRect(Some(window), None, false);
-        }
-        state.tracking_mouse = false;
-        LRESULT(0)
-    }
+    state
+        .hover
+        .set_target(window, None, state.colors.high_contrast);
+    state.tracking_mouse = false;
+    LRESULT(0)
+}
+
+/// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
+pub(crate) fn on_hover_fade_tick(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
+    state.hover.tick(window);
+    LRESULT(0)
 }
 
 /// WM_LBUTTONDOWN ハンドラ。押下位置を記録してキャプチャを取る。

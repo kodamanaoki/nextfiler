@@ -107,7 +107,7 @@ pub struct DriveBar {
 
 `WM_PAINT` はダブルバッファリングで島を描きます。
 
-- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描画し、島の外周を塗らず Mica を透かす。GDI / GDI+ の `HDC` 経由描画は DIB のアルファを書かず 0 のまま残す（延長フレームでは DWM に透明扱いされて消える）ため、描画後に `GlassBuffer::opacify_round_rect` で**島の角丸領域のアルファを 255 に立てて不透明化**する（角丸の 4 隅はアルファ 0 のまま Mica を透かす）。ドライブ名とシェブロンは `TextTheme`（`DrawThemeTextEx` の `DTT_COMPOSITED`）でアルファ付きに載せる。
+- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描画し、島の外周を塗らず Mica を透かす。描画後に `GlassBuffer::opacify_round_rect` で**島の角丸領域のアルファを 255 に立てて不透明化**する（角丸の 4 隅はアルファ 0 のまま Mica を透かす）。GDI+ の塗りはアルファ 255 を自分で書くのでこの呼び出しは通常経路では冗長だが、GDI+ が使えない環境のフォールバック（GDI の `FillRect`）は書かない（延長フレームでは DWM に透明扱いされて消える）ため、経路によらず島が不透明になることをここで保証する。ドライブ名とシェブロンは `TextTheme`（`DrawThemeTextEx` の `DTT_COMPOSITED`）でアルファ付きに載せる。どの描画がアルファを書くかは `glass_buffer` のモジュール doc が正典（実測をテストで固定してある）。
 - **Mica 無効時（非対応 OS）:** 従来どおり DDB＋不透明背景（島の外周は帯地 `band_bg` で塗る）へフォールバックし、劣化しない。
 
 ### Z オーダー（重要）
@@ -121,6 +121,8 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 
 ハイコントラスト（#905）では Mica 自体が無効になるため常に不透明経路を通り、島の角丸は 0 になります。hover は面ではなく**枠の色**（`field_border` → `hover_stroke`）で示します。ハイコントラストの面はシステム配色の 2 値しかなく、hover 用の中間色を作れないためです。
 
+hover の出入りは短いフェードで繋ぎます（#682。入場 167ms / 退場 83ms）。島はグラス上でもアルファ 255 で塗るため地の色が分かっており、`field_bg` → `field_hover_bg` の補間で足ります。ハイコントラストでは（枠の色は補間してもフェードにならないので）即時切替のままです。詳細は[テーマ 5.5](theme.md)。
+
 ---
 
 ## 8. Win32 メッセージ
@@ -129,6 +131,7 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 | --- | --- |
 | `WM_PAINT` / `WM_ERASEBKGND` | 島の自前描画（背景消去は抑止） |
 | `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡。hover 開始で空き容量ツールチップを張り替える（#881） |
+| `WM_TIMER`（ID 1） | hover フェードのコマ送り（#682）。進行中だけ張る |
 | `WM_LBUTTONDOWN` | ドロップダウンを開く |
 | `WM_KEYDOWN` / `WM_GETDLGCODE` | 下矢印 / F4 / Space / Enter でドロップダウンを開く |
 | `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |

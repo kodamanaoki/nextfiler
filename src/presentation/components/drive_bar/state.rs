@@ -9,8 +9,10 @@ use super::capacity::{CapacityCache, new_cache};
 use crate::presentation::accessibility::bar::BarSignature;
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::components::tooltip::Tooltip;
+use crate::presentation::motion::WindowHoverFade;
 use crate::presentation::theme::DriveBarColors;
 use std::cell::{Cell, RefCell};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
 /// ウィンドウプロシージャが `GWLP_USERDATA` 経由で触る可変状態。
@@ -22,8 +24,12 @@ pub(crate) struct DriveBarState {
     /// 選択中のインデックス。`set_cur_sel` / `select_drive_from_path` で更新する。
     /// これらは表示同期のみで、親へ `CBN_SELCHANGE` を送らない（`CB_SETCURSEL` と同じ意味論）。
     pub(crate) selected: Cell<Option<usize>>,
-    /// フィールドを hover 中か。
-    pub(crate) hovered: Cell<bool>,
+    /// フィールドの hover と、そこへ出入りするフェード（#682）。
+    ///
+    /// この島の hover 対象は 1 つだけなのでキーは `()`。読み書きは
+    /// [`set_hover`](Self::set_hover) / [`hover_alpha`](Self::hover_alpha) を通す
+    /// （`Cell` は中身を取り出して書き戻す必要があり、素で触ると更新を落としやすい）。
+    pub(crate) hover: Cell<WindowHoverFade<()>>,
     /// キーボードフォーカス中か。
     pub(crate) focused: Cell<bool>,
     /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される。
@@ -57,7 +63,7 @@ impl DriveBarState {
         Self {
             drives: RefCell::new(Vec::new()),
             selected: Cell::new(None),
-            hovered: Cell::new(false),
+            hover: Cell::new(WindowHoverFade::new(super::HOVER_FADE_TIMER_ID)),
             focused: Cell::new(false),
             tracking_mouse: Cell::new(false),
             colors: Cell::new(DriveBarColors::default()),
@@ -75,5 +81,37 @@ impl DriveBarState {
     pub(crate) fn selected_drive(&self) -> Option<String> {
         let idx = self.selected.get()?;
         self.drives.borrow().get(idx).cloned()
+    }
+
+    /// hover を切り替える（#682）。状態が変わったら `true`。再描画とコマ送りタイマーは
+    /// [`WindowHoverFade`] が面倒を見る。
+    pub(crate) fn set_hover(&self, window: HWND, hovered: bool) -> bool {
+        let mut fade = self.hover.get();
+        let changed = fade.set_target(
+            window,
+            hovered.then_some(()),
+            self.colors.get().high_contrast,
+        );
+        self.hover.set(fade);
+        changed
+    }
+
+    /// フェードを 1 コマ進める（#682）。
+    pub(crate) fn tick_hover(&self, window: HWND) {
+        let mut fade = self.hover.get();
+        fade.tick(window);
+        self.hover.set(fade);
+    }
+
+    /// 現在の hover の濃さ（0..=1, #682）。
+    pub(crate) fn hover_alpha(&self) -> f32 {
+        self.hover.get().alpha(())
+    }
+
+    /// フェードのタイマーを落とす（`Drop`, #682）。
+    pub(crate) fn stop_hover(&self, window: HWND) {
+        let mut fade = self.hover.get();
+        fade.stop(window);
+        self.hover.set(fade);
     }
 }

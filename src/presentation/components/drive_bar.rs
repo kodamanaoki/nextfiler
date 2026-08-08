@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, HMENU, HWND_TOP, IDC_ARROW, LoadCursorW, RegisterClassExW, SWP_NOACTIVATE,
     SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_GETDLGCODE,
     WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -43,6 +43,9 @@ use state::DriveBarState;
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerDriveBar");
+
+/// hover のフェード（#682）を進める `SetTimer` の ID。この島が張る唯一のタイマー。
+const HOVER_FADE_TIMER_ID: usize = 1;
 
 /// `path` のドライブレター（`X:`）に一致する `drives` 内のインデックスを返す。
 ///
@@ -175,6 +178,9 @@ impl DriveBar {
                     event_handler::handle_mouse_move(state, window, message, wparam, lparam)
                 }
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(state, window),
+                WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
+                    event_handler::on_hover_fade_tick(state, window)
+                }
                 WM_LBUTTONDOWN => event_handler::handle_lbutton_down(state, window),
                 WM_GETDLGCODE => event_handler::handle_getdlgcode(),
                 WM_KEYDOWN => {
@@ -307,6 +313,8 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
 
 impl Drop for DriveBar {
     fn drop(&mut self) {
+        // 進行中の hover フェード（#682）のタイマーを落とす。
+        self.state.stop_hover(self.handle);
         unsafe {
             // 破棄後に wnd_proc が dangling な state を触らないよう先に切り離す。
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);

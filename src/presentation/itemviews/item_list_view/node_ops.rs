@@ -100,7 +100,7 @@ impl ItemListView {
         };
         // 可視行のみ部分再描画。不可視ならアイコンはモデルに保持され、可視化時に描画される。
         if let Some(index) = visible_index {
-            invalidate_row(self.handle, state, index);
+            invalidate_item(self.handle, state, index);
         }
     }
 
@@ -345,7 +345,7 @@ impl ItemListView {
         let model = state.model.as_deref();
         for i in start..end {
             if model.and_then(|m| m.stable_id(i)) == Some(source_id) {
-                invalidate_row(self.handle, state, i);
+                invalidate_item(self.handle, state, i);
                 break;
             }
         }
@@ -374,7 +374,7 @@ impl ItemListView {
         let model = state.model.as_deref();
         for i in start..end {
             if model.and_then(|m| m.stable_id(i)) == Some(source_id) {
-                invalidate_row(self.handle, state, i);
+                invalidate_item(self.handle, state, i);
                 break;
             }
         }

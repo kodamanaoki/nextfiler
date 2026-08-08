@@ -5,8 +5,10 @@
 
 use super::layout::{HomeLayout, HomeMetrics};
 use crate::application::home_model::HomeModel;
+use crate::presentation::motion::WindowHoverFade;
 use crate::presentation::theme::HomeColors;
 use std::cell::{Cell, RefCell};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 
 /// ビューが表示する中身（モデル＋カードごとのアイコン索引）。
@@ -45,8 +47,11 @@ pub(crate) struct HomeViewState {
     pub(crate) client_height: Cell<i32>,
     pub(crate) dpi: Cell<u32>,
     pub(crate) colors: Cell<HomeColors>,
-    /// hover 中のカードの通し番号。
-    pub(crate) hovered: Cell<Option<usize>>,
+    /// hover 中のカードの通し番号と、そこへ出入りするフェード（#682）。
+    ///
+    /// 読み書きは [`set_hover`](Self::set_hover) / [`hover_alpha`](Self::hover_alpha) を通す
+    /// （`Cell` は中身を取り出して書き戻す必要があり、素で触ると更新を落としやすい）。
+    pub(crate) hover: Cell<WindowHoverFade<usize>>,
     /// キーボードフォーカス中のカードの通し番号。ビュー自体がフォーカスを持つかは
     /// [`focused`](Self::focused) が別に持つ（フォーカス枠を出すかの判断に要る）。
     pub(crate) focused_card: Cell<Option<usize>>,
@@ -67,6 +72,32 @@ pub(crate) struct HomeViewState {
 }
 
 impl HomeViewState {
+    /// hover 対象を移す（#682）。再描画とコマ送りタイマーは [`WindowHoverFade`] が面倒を見る。
+    pub(crate) fn set_hover(&self, window: HWND, card: Option<usize>) {
+        let mut fade = self.hover.get();
+        fade.set_target(window, card, self.colors.get().high_contrast);
+        self.hover.set(fade);
+    }
+
+    /// フェードを 1 コマ進める（#682）。
+    pub(crate) fn tick_hover(&self, window: HWND) {
+        let mut fade = self.hover.get();
+        fade.tick(window);
+        self.hover.set(fade);
+    }
+
+    /// カード `index` に載っている hover の濃さ（0..=1, #682）。
+    pub(crate) fn hover_alpha(&self, index: usize) -> f32 {
+        self.hover.get().alpha(index)
+    }
+
+    /// フェードのタイマーを落とす（`Drop`, #682）。
+    pub(crate) fn stop_hover(&self, window: HWND) {
+        let mut fade = self.hover.get();
+        fade.stop(window);
+        self.hover.set(fade);
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             content: RefCell::new(HomeContent::default()),
@@ -77,7 +108,7 @@ impl HomeViewState {
             client_height: Cell::new(0),
             dpi: Cell::new(96),
             colors: Cell::new(HomeColors::default()),
-            hovered: Cell::new(None),
+            hover: Cell::new(WindowHoverFade::new(super::HOVER_FADE_TIMER_ID)),
             focused_card: Cell::new(None),
             focused: Cell::new(false),
             tracking_mouse: Cell::new(false),
@@ -124,7 +155,10 @@ impl HomeViewState {
             self.focused_card.set(None);
         }
         // hover はマウス位置から毎回引き直されるが、配置が変わった時点で無効になる。
-        self.hovered.set(None);
+        // フェード（#682）も捨てる（キーが通し番号なので、残すと別のカードが光りながら消える）。
+        let mut fade = self.hover.get();
+        fade.clear();
+        self.hover.set(fade);
     }
 
     /// フォントを差し替える。**古いフォントは必ず破棄する**（テーマ・DPI 変更のたびに

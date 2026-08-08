@@ -20,6 +20,7 @@ use crate::presentation::constants::layout::{
     COMMAND_BAR_ICON_SIZE, COMMAND_BAR_SEPARATOR_HEIGHT, COMMAND_BAR_SEPARATOR_MARGIN,
 };
 use crate::presentation::glyph_icon::{self, glyph};
+use crate::presentation::motion::WindowHoverFade;
 use crate::presentation::theme::{CommandBarColors, DriveBarColors};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, HFONT, InvalidateRect};
@@ -30,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetWindowLongPtrW, HICON, IDC_ARROW, LoadCursorW, RegisterClassExW,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
     WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_TABSTOP, WS_VISIBLE,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -46,6 +47,9 @@ use state::{ButtonItem, ButtonLayout, CommandBarState};
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerCommandBar");
+
+/// hover のフェード（#682）を進める `SetTimer` の ID。このバーが張る唯一のタイマー。
+const HOVER_FADE_TIMER_ID: usize = 1;
 
 /// バーのクライアント座標で、`rect` の中央に `size` 四方の矩形を作る。
 fn centered(rect: RECT, size: i32) -> RECT {
@@ -97,7 +101,7 @@ impl Toolbar {
             layouts: Vec::new(),
             primary_shown: 0,
             separators: Vec::new(),
-            hovered: None,
+            hover: WindowHoverFade::new(HOVER_FADE_TIMER_ID),
             pressed: None,
             focused: None,
             tracking_mouse: false,
@@ -216,6 +220,9 @@ impl Toolbar {
                     lparam,
                 ),
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
+                WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
+                    event_handler::handle_hover_fade_tick(&mut *state_ptr, window)
+                }
                 WM_LBUTTONDOWN => {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
@@ -305,7 +312,16 @@ impl Toolbar {
         }
         // 無効になったボタンに hover / 押下 / フォーカスを残さない（押しても何も起きない
         // ボタンがフォーカス枠を持ったままになる）。
-        self.state.hovered = self.state.hovered.filter(|&i| self.state.enabled_at(i));
+        if self
+            .state
+            .hover
+            .target()
+            .is_some_and(|i| !self.state.enabled_at(i))
+        {
+            self.state
+                .hover
+                .set_target(self.handle, None, self.state.colors.high_contrast);
+        }
         self.state.pressed = self.state.pressed.filter(|&i| self.state.enabled_at(i));
         self.state.focused = self.state.focused.filter(|&i| self.state.enabled_at(i));
 
@@ -552,6 +568,9 @@ impl Drop for Toolbar {
         unsafe {
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
         }
+        // 進行中の hover フェード（#682）のタイマーを落とす。`GWLP_USERDATA` を切った後に
+        // `WM_TIMER` が来ても状態を引けず素通りするだけだが、張りっぱなしにはしない。
+        self.state.hover.stop(self.handle);
         for item in self
             .state
             .buttons
@@ -603,7 +622,7 @@ mod tests {
                 layouts: Vec::new(),
                 primary_shown: 0,
                 separators: Vec::new(),
-                hovered: None,
+                hover: WindowHoverFade::new(HOVER_FADE_TIMER_ID),
                 pressed: None,
                 focused: None,
                 tracking_mouse: false,

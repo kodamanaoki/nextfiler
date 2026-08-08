@@ -3,6 +3,7 @@ use crate::presentation::constants::layout::BREADCRUMB_CORNER_RADIUS;
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::glass_buffer::{GlassBuffer, TextTheme};
 use crate::presentation::glyph_icon;
+use crate::presentation::motion;
 use crate::presentation::theme::BreadcrumbColors;
 use windows::Win32::Foundation::{HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -111,10 +112,16 @@ unsafe fn draw_backplate(
     canvas: Option<&AaCanvas>,
     rect: RECT,
     is_pressed: bool,
+    hover_alpha: f32,
     state: &BreadcrumbState,
 ) {
     unsafe {
         let colors = &state.colors;
+        // 押下は手応えなので待たせない。hover だけを濃さで表す（#682）。
+        let alpha = if is_pressed { 1.0 } else { hover_alpha };
+        if alpha <= 0.0 {
+            return;
+        }
         let bg = if is_pressed {
             colors.pressed_bg
         } else {
@@ -132,10 +139,13 @@ unsafe fn draw_backplate(
             return;
         }
         let radius = BREADCRUMB_CORNER_RADIUS * state.dpi as i32 / 96;
+        // Mica 帯（#822）では地を塗らずグラスを透かすので、補間の始点になる地の色が無い。
+        // GDI+ が使えるならアルファ付きで重ね、無いときだけ帯の地との補間へ落とす
+        // （`alpha == 1` で従来の不透明塗りに一致する）。
         match canvas {
-            Some(c) => c.fill_round_rect(rect, radius, bg),
+            Some(c) => c.fill_round_rect_alpha(rect, radius, bg, (alpha * 255.0).round() as u8),
             None => {
-                let brush = CreateSolidBrush(bg);
+                let brush = CreateSolidBrush(motion::lerp_color(colors.bg, bg, alpha));
                 let _ = FillRect(hdc, &rect, brush);
                 let _ = DeleteObject(brush.into());
             }
@@ -157,15 +167,14 @@ unsafe fn draw_overflow_mark(
         let Some(rect) = state.overflow_rect else {
             return;
         };
-        if state.hovered == Some(HitZone::Overflow) || state.pressed == Some(HitZone::Overflow) {
-            draw_backplate(
-                hdc,
-                canvas,
-                rect,
-                state.pressed == Some(HitZone::Overflow),
-                state,
-            );
-        }
+        draw_backplate(
+            hdc,
+            canvas,
+            rect,
+            state.pressed == Some(HitZone::Overflow),
+            state.hover.alpha(HitZone::Overflow),
+            state,
+        );
         let flags = (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0;
         if !state.font.is_invalid() {
             SelectObject(hdc, state.font.into());
@@ -196,9 +205,14 @@ unsafe fn draw_segment(
         let zone = HitZone::Segment(layout.index);
         let is_pressed = state.pressed == Some(zone);
 
-        if state.hovered == Some(zone) || is_pressed {
-            draw_backplate(hdc, canvas, layout.segment_rect, is_pressed, state);
-        }
+        draw_backplate(
+            hdc,
+            canvas,
+            layout.segment_rect,
+            is_pressed,
+            state.hover.alpha(zone),
+            state,
+        );
 
         // ラベル
         if !state.font.is_invalid() {
@@ -226,9 +240,14 @@ unsafe fn draw_segment(
             let chevron_zone = HitZone::Chevron(layout.index);
             let chevron_pressed =
                 state.pressed == Some(chevron_zone) || state.pending_chevron == Some(layout.index);
-            if state.hovered == Some(chevron_zone) || chevron_pressed {
-                draw_backplate(hdc, canvas, chevron_rect, chevron_pressed, state);
-            }
+            draw_backplate(
+                hdc,
+                canvas,
+                chevron_rect,
+                chevron_pressed,
+                state.hover.alpha(chevron_zone),
+                state,
+            );
             let size = super::chevron_glyph_size(state.dpi);
             let font = glyph_icon::icon_font(size);
             let old = SelectObject(hdc, font.into());

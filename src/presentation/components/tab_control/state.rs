@@ -1,5 +1,6 @@
 use super::scroll::{ScrollDir, StripGeometry};
 use crate::presentation::accessibility::bar::BarSignature;
+use crate::presentation::motion::WindowHoverFade;
 use crate::presentation::theme::TabColors;
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -17,6 +18,18 @@ pub(crate) struct TabItem {
     /// [`items`](TabState::items) ごと動いてほしいため。別の Vec に持つと `move_tab` の
     /// たびに同じ追随を書く羽目になる。
     pub(crate) loading: bool,
+}
+
+/// 帯の上で hover し得るもの（#682）。× ボタンだけは
+/// [`TabState::close_hover`] が別に追う（タブ本体と同時に hover するため）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabHoverTarget {
+    /// 表示順 `index` のタブ本体。
+    Tab(usize),
+    /// 新規タブ(+)ボタン（#679）。
+    NewTab,
+    /// 横スクロールのシェブロン（#1257）。
+    Scroll(ScrollDir),
 }
 
 pub(crate) struct TabLayout {
@@ -54,8 +67,15 @@ pub(crate) struct TabState {
     pub(crate) items: Vec<TabItem>,
     pub(crate) layouts: Vec<TabLayout>,
     pub(crate) selected_index: Option<usize>,
-    pub(crate) hovered_tab_index: Option<usize>,
-    pub(crate) hovered_close_index: Option<usize>,
+    /// 帯の上で今 hover しているもの（タブ本体 / + ボタン / シェブロン）と、そこへ出入りする
+    /// フェード（#682）。3 つは幾何的に排他（[`tab_at`](super::event_handler::tab_at) が付属物を
+    /// 避ける）なので 1 本にまとめられる。
+    pub(crate) hover: WindowHoverFade<TabHoverTarget>,
+    /// × ボタンの hover とフェード（#682）。
+    ///
+    /// [`hover`](Self::hover) と分けてあるのは、× がタブ本体の内側にあり**同時に hover する**
+    /// ため。1 本の追跡に混ぜると、× へ入った瞬間にタブ本体の面が消えてしまう。
+    pub(crate) close_hover: WindowHoverFade<usize>,
     pub(crate) pressed_tab_index: Option<usize>,
     /// 左ボタンを押した位置（#901）。ドラッグ開始のしきい値判定にだけ使う。
     pub(crate) press_origin: Option<POINT>,
@@ -76,8 +96,6 @@ pub(crate) struct TabState {
     /// タブを見せる範囲と送り量の上限（#1257）。
     /// [`layout::recompute`](super::layout::recompute) が作り直す。
     pub(crate) geometry: StripGeometry,
-    /// 横スクロールのシェブロン上にカーソルがあるか（#1257）。
-    pub(crate) hovered_scroll: Option<ScrollDir>,
     /// 横スクロールのシェブロンを押下中か（#1257）。+ ボタンと同じく、押したボタンの上で
     /// 離したときだけ発火させる。
     pub(crate) pressed_scroll: Option<ScrollDir>,
@@ -85,8 +103,6 @@ pub(crate) struct TabState {
     pub(crate) wheel_accum: i32,
     /// ドラッグ中の端送り（#1257）用に `SetTimer` を張っているか。
     pub(crate) drag_scroll_timer: bool,
-    /// 新規タブ(+)ボタン上にカーソルがあるか（#679）。
-    pub(crate) hovered_new_tab: bool,
     /// 新規タブ(+)ボタンを押下中か（#679）。押下したボタンの上で離したときだけ発火させる。
     pub(crate) pressed_new_tab: bool,
     /// スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える。剰余は
@@ -110,8 +126,8 @@ impl Default for TabState {
             items: Vec::new(),
             layouts: Vec::new(),
             selected_index: None,
-            hovered_tab_index: None,
-            hovered_close_index: None,
+            hover: WindowHoverFade::new(super::HOVER_FADE_TIMER_ID),
+            close_hover: WindowHoverFade::new(super::CLOSE_FADE_TIMER_ID),
             pressed_tab_index: None,
             press_origin: None,
             drag: None,
@@ -120,11 +136,9 @@ impl Default for TabState {
             client_width: crate::presentation::constants::layout::TAB_MIN_WIDTH,
             scroll_x: 0,
             geometry: StripGeometry::default(),
-            hovered_scroll: None,
             pressed_scroll: None,
             wheel_accum: 0,
             drag_scroll_timer: false,
-            hovered_new_tab: false,
             pressed_new_tab: false,
             spinner_phase: 0,
             spinner_timer: false,

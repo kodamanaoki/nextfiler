@@ -81,19 +81,17 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | `items` | `Vec<TabItem>` | タブアイテムの一覧 |
 | `layouts` | `Vec<TabLayout>` | 各タブの矩形（`layout::recompute` で再計算） |
 | `selected_index` | `Option<usize>` | 選択中タブのインデックス |
-| `hovered_tab_index` | `Option<usize>` | ホバー中タブのインデックス |
-| `hovered_close_index` | `Option<usize>` | ホバー中クローズボタンのタブインデックス |
+| `hover` | `WindowHoverFade<TabHoverTarget>` | ホバー中の対象（タブ本体 / + ボタン / シェブロン）とフェード（#682）。3 者は幾何的に排他なので 1 本 |
+| `close_hover` | `WindowHoverFade<usize>` | ホバー中クローズボタンのタブインデックスとフェード（#682）。× はタブ本体と**同時に**ホバーするので別建て |
 | `pressed_tab_index` | `Option<usize>` | マウス押下中のタブインデックス |
 | `press_origin` | `Option<POINT>` | 左ボタンを押した位置（#901）。ドラッグ開始のしきい値判定にだけ使う |
 | `drag` | `Option<TabDrag>` | 進行中のドラッグ並べ替え（#901） |
 | `client_width` | `i32` | 帯の幅（#679）。`WM_SIZE` で更新し、タブ幅圧縮（#1255）と + ボタンの位置に使う |
 | `scroll_x` | `i32` | タブ列を左へ送った量（#1257）。0 が先頭。`layouts` には焼き込み済み |
 | `geometry` | `StripGeometry` | タブを見せる範囲・溢れているか・送り量の上限（#1257） |
-| `hovered_scroll` | `Option<ScrollDir>` | ホバー中のシェブロン（#1257） |
 | `pressed_scroll` | `Option<ScrollDir>` | 押下中のシェブロン（#1257） |
 | `wheel_accum` | `i32` | 高分解能ホイールの `WHEEL_DELTA` 未満の回転を溜める（#1257） |
 | `drag_scroll_timer` | `bool` | ドラッグ中の端送り用 `SetTimer` を張っているか（#1257） |
-| `hovered_new_tab` | `bool` | + ボタン上にカーソルがあるか（#679） |
 | `pressed_new_tab` | `bool` | + ボタンを押下中か（#679） |
 | `spinner_phase` | `u32` | スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える |
 | `spinner_timer` | `bool` | スピナー用 `SetTimer` を張っているか（#679） |
@@ -190,7 +188,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | 状態 | 使用色 |
 | --- | --- |
 | 選択中 | `tab_selected_bg` |
-| ホバー中（非選択） | `tab_hover_bg` |
+| ホバー中（非選択） | `tab_hover_bg`（`tab_normal_bg` からの補間で出入りする, #682） |
 | 通常 | `tab_normal_bg` |
 
 選択中またはホバー中のタブは **上辺のみ角丸** で描画します。
@@ -347,6 +345,8 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 `WM_MOUSEMOVE` でホバー中タブ・クローズボタン・+ ボタン・シェブロンを特定し、変化があれば再描画します。
 ウィンドウ外への移動を検知するため `TrackMouseEvent(TME_LEAVE)` を登録し、`WM_MOUSELEAVE` でホバー状態をリセットします。
+
+ホバーの出入りは即時ではなく短いフェードで繋ぎます（#682。入場 167ms / 退場 83ms）。再描画とコマ送りタイマー（ID 3 = 本体・4 = ×）は `WindowHoverFade` が持つので、ここは対象を渡すだけです。並べ替え（`move_tab`）ではフェードごと捨てます — キーが表示順 index なので、残すと別のタブが光りながら消えます。詳細は[テーマ 5.5](theme.md)。
 
 帯の付属物を**先に**判定し、その上ではタブのホバーを立てません（重なった位置で二重に光るのを防ぐ）。端に着いたシェブロンは押しても動かないので、ホバーも立てません。
 

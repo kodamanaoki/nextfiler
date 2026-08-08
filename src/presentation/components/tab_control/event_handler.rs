@@ -1,5 +1,5 @@
 use super::scroll::{self, ScrollDir};
-use super::state::{TabDrag, TabState};
+use super::state::{TabDrag, TabHoverTarget, TabState};
 use super::{DRAG_SCROLL_TIMER_ID, drag, new_tab_button};
 use crate::presentation::constants::layout::TAB_DRAG_SCROLL_INTERVAL_MS;
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
@@ -44,18 +44,19 @@ pub(crate) unsafe fn handle_mouse_move(
         let new_close =
             new_tab.filter(|&i| PtInRect(&state.layouts[i].close_btn_rect, pt).as_bool());
 
-        let changed = state.hovered_tab_index != new_tab
-            || state.hovered_close_index != new_close
-            || state.hovered_new_tab != on_new_tab
-            || state.hovered_scroll != on_scroll;
-
-        if changed {
-            state.hovered_tab_index = new_tab;
-            state.hovered_close_index = new_close;
-            state.hovered_new_tab = on_new_tab;
-            state.hovered_scroll = on_scroll;
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
-        }
+        // 付属物 → タブ本体の優先順で 1 つに畳む（3 者は幾何的に排他だが、順序を明示して
+        // おけば当たり判定が将来重なっても 2 か所が同時に光ることはない）。
+        let target = if on_new_tab {
+            Some(TabHoverTarget::NewTab)
+        } else if let Some(dir) = on_scroll {
+            Some(TabHoverTarget::Scroll(dir))
+        } else {
+            new_tab.map(TabHoverTarget::Tab)
+        };
+        // フェード（#682）が再描画とタイマーまで面倒を見る。
+        let hc = state.colors.high_contrast;
+        state.hover.set_target(window, target, hc);
+        state.close_hover.set_target(window, new_close, hc);
 
         // WM_MOUSELEAVE を受け取るためにトラッキング登録
         if !state.tracking_mouse {
@@ -265,21 +266,21 @@ pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRES
 
 /// WM_MOUSELEAVE ハンドラ。ホバー状態をクリアして再描画する。
 pub(crate) unsafe fn handle_mouse_leave(state: &mut TabState, window: HWND) -> LRESULT {
-    unsafe {
-        if state.hovered_tab_index.is_some()
-            || state.hovered_close_index.is_some()
-            || state.hovered_new_tab
-            || state.hovered_scroll.is_some()
-        {
-            state.hovered_tab_index = None;
-            state.hovered_close_index = None;
-            state.hovered_new_tab = false;
-            state.hovered_scroll = None;
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
-        }
-        state.tracking_mouse = false;
-        LRESULT(0)
-    }
+    let hc = state.colors.high_contrast;
+    state.hover.set_target(window, None, hc);
+    state.close_hover.set_target(window, None, hc);
+    state.tracking_mouse = false;
+    LRESULT(0)
+}
+
+/// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
+pub(crate) fn on_hover_fade_tick(state: &mut TabState, window: HWND) {
+    state.hover.tick(window);
+}
+
+/// × ボタンの hover フェード（#682）のコマ送り（`WM_TIMER`）。
+pub(crate) fn on_close_fade_tick(state: &mut TabState, window: HWND) {
+    state.close_hover.tick(window);
 }
 
 /// WM_LBUTTONDOWN ハンドラ。押下タブを記録してマウスキャプチャを取得する。
