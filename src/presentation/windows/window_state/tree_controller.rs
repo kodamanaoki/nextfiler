@@ -157,19 +157,23 @@ impl TreeController {
                             .view
                             .as_ref()
                             .is_some_and(|tv| tv.is_node_loaded(h_parent));
-                        let first_reload =
-                            state.ui.tree_view_state.reloaded_ancestors.insert(h_parent);
-                        if !loaded || first_reload {
+                        // 記録を消費するのは**取り直すときだけ**。未ロードの初回取得でも
+                        // 消費すると、その完了後に取り直しが要る状況（取得が古い一覧を
+                        // 返した等）で 1 度も取り直せなくなる。
+                        let load = if loaded {
+                            ChildLoad::Reload
+                        } else {
+                            ChildLoad::IfMissing
+                        };
+                        let allowed = load == ChildLoad::IfMissing
+                            || state.ui.tree_view_state.reloaded_ancestors.insert(h_parent);
+                        if allowed {
                             Self::load_tree_children(
                                 state,
                                 hwnd,
                                 h_parent,
                                 &parent_path.to_path_buf(),
-                                if loaded {
-                                    ChildLoad::Reload
-                                } else {
-                                    ChildLoad::IfMissing
-                                },
+                                load,
                             );
                         }
                         async_load_triggered = true;
