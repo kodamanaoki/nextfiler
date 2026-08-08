@@ -191,6 +191,7 @@ pub fn split_file(
         total_bytes,
         part_size,
         expected_parts,
+        size_display,
         &taken,
         progress,
         cancel,
@@ -218,6 +219,7 @@ fn split_stream(
     total_bytes: u64,
     part_size: u64,
     expected_parts: u64,
+    size_display: &str,
     taken: &dyn Fn(&str) -> bool,
     progress: ProgressFn<'_>,
     cancel: Option<&AtomicBool>,
@@ -262,6 +264,12 @@ fn split_stream(
         }
 
         index += 1;
+        // 上限は見積もり（`expected_parts`）だけでなく**実際に作った数**でも見る。分母は一覧が
+        // 持つサイズなので、列挙してから分割するまでにファイルが育っていれば見積もりを超えて
+        // 作り続けてしまう。ここが無いと、その状況で上限が素通りする。
+        if index > MAX_PARTS {
+            return Err(AppError::SplitTooManyParts(size_display.to_string()));
+        }
         let name = part_name(base_name, index);
         // 実サイズが `total_bytes` を超えると事前検査の範囲外の名前が出る。書く直前に確かめる。
         if taken(&name) {
@@ -609,6 +617,31 @@ mod tests {
         .expect_err("パートが多すぎるので拒否される");
 
         assert!(matches!(err, AppError::SplitTooManyParts(ref size) if size == "10"));
+    }
+
+    /// 上限は**実際に作った数**でも効く。分母は一覧が持つサイズなので、列挙してから分割する
+    /// までにファイルが育っていると見積もりが小さいまま作り続けてしまう（見積もりだけを
+    /// 見ていると、この状況で上限が素通りする）。
+    #[test]
+    fn split_stops_at_the_part_limit_even_when_the_listed_size_was_stale() {
+        // 一覧では 1 バイトだったが、実際は上限を超える数に割れるだけの中身がある。
+        let data = vec![1u8; (MAX_PARTS + 10) as usize];
+        let fs = mock_with_source("C:/work", "growing.log", &data);
+
+        let err = split_file(
+            &fs,
+            Path::new("C:/work/growing.log"),
+            "growing.log",
+            Path::new("C:/work"),
+            1,
+            1,
+            "1",
+            None,
+            None,
+        )
+        .expect_err("実際に作った数が上限を超えたら止まる");
+
+        assert!(matches!(err, AppError::SplitTooManyParts(ref size) if size == "1"));
     }
 
     /// キャンセルすると、作りかけのパートを残さない（恒久削除で片付ける）。

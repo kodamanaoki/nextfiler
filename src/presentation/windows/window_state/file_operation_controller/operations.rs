@@ -2853,6 +2853,29 @@ impl FileOperationController {
         items.next().is_none().then_some(first)
     }
 
+    /// 分割・結合の出力先として、アクティブペインのカレントを使えるか（#868）。
+    ///
+    /// **`as_writable()` だけでは足りない。** 検索結果ロケーション（`search://`）の
+    /// `SearchFileSystem::as_writable()` は基底 FS へ委譲するので真を返すが、そこは複数の
+    /// 実フォルダーの寄せ集めで書き込み先になる実体を持たない（#873 の `has_real_dest` と
+    /// 同じ判断）。通せば `search://…/<名前>.001` という無効なパスへ書きに行く。
+    ///
+    /// 圧縮（#866）が同じ穴に落ちないのは `SearchFileSystem` が `as_compressible()` を
+    /// **委譲していない**からで、汎用の読み書きしか使わない分割・結合は自前で見る必要がある。
+    ///
+    /// メニュー側も `command_registry` の `needs_real_dest_target` でグレーにするが、
+    /// `[keybindings]` で割り当てたキーは `WM_COMMAND` を直接投げるため、ここが最後の砦になる。
+    fn can_write_to_current(
+        state: &WindowState,
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> bool {
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        fs.as_writable().is_some()
+            && !state.ui.pane_manager.panes[active_idx]
+                .get_current_path()
+                .is_search()
+    }
+
     /// 警告トーストを出してフォーカスを一覧へ戻す（分割・結合の早期 return 用）。
     fn warn_and_restore(state: &mut WindowState, message: String) {
         use crate::presentation::components::toast_notification::ToastOptions;
@@ -2881,8 +2904,8 @@ impl FileOperationController {
             .fs_boundary_path();
         let ctx = OperationContext::from_state(state);
 
-        // 書き込めない場所（アーカイブ内など）は、ダイアログを出す前に不可を伝える（#468）。
-        if ctx.active_fs.as_writable().is_none() {
+        // 書き込めない場所（アーカイブ内・検索結果など）は、ダイアログを出す前に不可を伝える（#468）。
+        if !Self::can_write_to_current(state, &ctx.active_fs) {
             Self::warn_and_restore(state, crate::fl!("toast-split-unsupported"));
             return;
         }
@@ -2977,7 +3000,7 @@ impl FileOperationController {
             .fs_boundary_path();
         let ctx = OperationContext::from_state(state);
 
-        if ctx.active_fs.as_writable().is_none() {
+        if !Self::can_write_to_current(state, &ctx.active_fs) {
             Self::warn_and_restore(state, crate::fl!("toast-join-unsupported"));
             return;
         }

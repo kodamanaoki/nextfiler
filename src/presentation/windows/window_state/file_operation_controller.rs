@@ -1892,6 +1892,38 @@ mod tests {
         assert_eq!(initial, "report.pdf", "拡張子ごと元の名前へ戻す");
     }
 
+    /// 検索結果ロケーション（`search://`）では分割・結合を始めない（#868）。
+    ///
+    /// `SearchFileSystem::as_writable()` は基底 FS へ委譲するので**書き込み可否だけでは
+    /// 弾けない**。通すと `search://…/<名前>.001` という無効なパスへ書きに行く。メニューは
+    /// レジストリ側で無効になるが、`[keybindings]` で割り当てたキーは `WM_COMMAND` を
+    /// 直接投げるためここが最後の砦になる。
+    #[test]
+    fn split_and_join_refuse_a_search_result_location() {
+        for open_dialog in [
+            FileOperationController::handle_split_file as fn(&mut WindowState, HWND),
+            FileOperationController::handle_join_files,
+        ] {
+            let (mut state, dialog_service, fs, _notifier) =
+                setup_split_state("report.pdf.001", vec![0u8; 10]);
+            let window = HWND(std::ptr::null_mut());
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(VirtualPath::from_string("search://C:\\work?q=report"));
+
+            open_dialog(&mut state, window);
+
+            assert!(
+                dialog_service.split_calls.lock().unwrap().is_empty()
+                    && dialog_service.input_calls.lock().unwrap().is_empty(),
+                "ダイアログを開かない"
+            );
+            assert_eq!(state.ui.processing_tasks_count, 0, "ジョブも投入しない");
+            assert!(fs.get_calls().is_empty(), "FS も触らない");
+        }
+    }
+
     /// 連番でない名前ではダイアログを開かない（出力名の既定値が作れない）。
     #[test]
     fn join_on_a_non_part_name_never_opens_the_dialog() {
