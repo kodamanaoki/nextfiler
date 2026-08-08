@@ -164,13 +164,13 @@ impl SearchFileSystem {
         let mut subdirs: Vec<FileItem> = Vec::new();
         // 自身が実質空になり得ないと確定させる要因（ファイル・reparse point の存在）。
         let mut has_blocker = false;
-        for mut item in dir_sink.items {
+        for item in dir_sink.items {
             if item.file_type == FileType::ParentDir {
                 continue;
             }
             // 結果にも再帰にも回る前に所在を載せる。`subdirs` 経由で後から出る空フォルダー
             // （#941）も、出す主体はこのフレームなので同じ所在でよい。
-            item.relative_dir = rel_arc.clone();
+            let item = item.with_relative_dir(rel_arc.clone());
             // reparse point（directory junction / symlink / mount point）は再帰しない。
             // LocalFileSystem は junction も FileType::Directory として返すため、属性で
             // 判定しないと junction cycle（例: C:\Users\...\Application Data）や volume
@@ -1650,14 +1650,19 @@ mod tests {
                 ("report3.txt".to_string(), Some("sub/deep".to_string())),
             ]
         );
-        // 対照: 所在は `path` からは復元できない（単一セグメントの不透明な id）。
+        // 対照: 所在は `path` からは復元できない。`path` は不透明な id ひとつで、祖先の
+        // 名前（`sub` / `deep`）をどこにも含まない——パスを相対化する実装ならここが空になる。
         let deep = collect_directory(search_fs.as_ref(), &search_url())
             .unwrap()
             .into_iter()
             .find(|i| i.name == "report3.txt")
             .unwrap();
         assert_eq!(deep.path, PathBuf::from("gdrive://f3"));
-        assert_eq!(deep.path.parent(), Some(Path::new("gdrive:/")));
+        let path_text = deep.path.to_string_lossy();
+        assert!(
+            !path_text.contains("sub") && !path_text.contains("deep"),
+            "path に祖先の名前は含まれない: {path_text}"
+        );
     }
 
     /// 空フォルダー検索（#941）の結果は**親フレームから流れる**ので、所在は親の所在。
