@@ -14,6 +14,7 @@ pub mod job_manager;
 pub mod jump_list;
 pub mod name_matcher;
 pub mod navigator;
+pub mod overlay_provider;
 pub mod pinned_folder_manager;
 pub mod preview;
 pub mod registered_folder_manager;

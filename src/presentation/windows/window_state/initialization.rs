@@ -20,6 +20,20 @@ use windows::Win32::Graphics::Gdi::DeleteObject;
 // Constant for the second List View ID
 // Duplicate definition removed
 
+/// アイテム状態オーバーレイ（#479）の提供元を組む。**登録順が優先順**で、同じ隅を要求した
+/// ときは先に登録した方が勝つ。
+///
+/// 設定でバッジを切っているときも登録自体は行う（走査を起こすかどうかは
+/// `OverlayBadgeState::is_active` が握る）。起動後に設定を有効へ変えたときに、登録が無いせいで
+/// 再起動まで出ない、という形にしないため。
+fn build_overlay_providers() -> crate::application::overlay_provider::OverlayProviderRegistry {
+    let mut registry = crate::application::overlay_provider::OverlayProviderRegistry::new();
+    registry.register(Arc::new(
+        crate::infrastructure::overlay::git_status::GitStatusProvider::new(),
+    ));
+    registry
+}
+
 impl Drop for UIState {
     fn drop(&mut self) {
         if let Some(h_font) = self.theme_state.h_font {
@@ -286,6 +300,8 @@ impl WindowState {
             active_shell_menu: None,
             clipboard: Default::default(),
             file_colors: Default::default(),
+            overlay_badges: Default::default(),
+            overlay_scan: Default::default(),
             in_flight_shortcut: None,
             in_flight_duplicate_name: None,
             frozen_drag_source: None,
@@ -315,6 +331,7 @@ impl WindowState {
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
+            overlay_providers: Arc::new(build_overlay_providers()),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),

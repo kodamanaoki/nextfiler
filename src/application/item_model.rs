@@ -101,6 +101,13 @@ pub struct RowOverlay {
     pub kind: OverlayKind,
     /// アイコン枠のどの隅へ置くか。
     pub corner: OverlayCorner,
+    /// このバッジが何を表すかの i18n メッセージ ID（`fl!` ではなく
+    /// [`tr`](crate::infrastructure::i18n::tr) で動的解決する前提）。`None` はラベルを持たない。
+    ///
+    /// **色だけで意味を伝えないため**に持つ。丸の色は見分けられても何色が何を指すかは
+    /// 説明が要るし、色を区別しづらい利用者には手掛かりが何も残らない。インフォチップ
+    /// （#896）がここを読んで 1 行足す。
+    pub label_key: Option<&'static str>,
 }
 
 /// [`RowOverlay`] の描画種別（#887）。まずは単色ドットのみ。新しい見た目（グリフ等）を足すときは
@@ -1309,6 +1316,7 @@ mod tests {
                     roles.overlays.push(RowOverlay {
                         kind: OverlayKind::Dot { color: 0x0000_FF00 },
                         corner: OverlayCorner::BottomRight,
+                        label_key: None,
                     });
                 }
             }
@@ -1327,6 +1335,7 @@ mod tests {
             RowOverlay {
                 kind: OverlayKind::Dot { color: 0x0000_FF00 },
                 corner: OverlayCorner::BottomRight,
+                label_key: None,
             }
         );
         // b.bin は対象外＝無装飾のまま。

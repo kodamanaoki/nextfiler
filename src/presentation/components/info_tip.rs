@@ -115,6 +115,16 @@ pub fn build_content(roles: &ItemRoles) -> Option<InfoTipContent> {
             roles.modified_text.clone(),
         ));
     }
+    // 状態オーバーレイ（#479）の意味。色の丸だけでは何を表すか伝わらないので、名前を出せる
+    // バッジはここで文字にする。ラベルを持たないバッジ（フォルダ比較マーク等）は飛ばす。
+    for overlay in &roles.overlays {
+        if let Some(key) = overlay.label_key {
+            details.push((
+                crate::fl!("overlay-tip-label"),
+                crate::infrastructure::i18n::tr(key),
+            ));
+        }
+    }
     if details.is_empty() {
         return None;
     }
@@ -598,6 +608,35 @@ mod tests {
             is_dir,
             ..Default::default()
         }
+    }
+
+    /// 状態バッジ（#479）の意味がチップへ文字で出ること。色の丸だけでは何を表すか伝わらず、
+    /// 色を区別しづらい利用者には手掛かりが残らない（ホバーは合成入力が自前描画のビューへ
+    /// 届かないため実機で自動検証できない。ここが唯一の門になる）。
+    #[test]
+    fn overlay_badges_add_their_meaning_as_a_row() {
+        use crate::application::item_model::{OverlayCorner, OverlayKind, RowOverlay};
+
+        let mut r = roles("a.txt", "3", "TXT ファイル", "2026/07/26 10:00", false);
+        r.overlays.push(RowOverlay {
+            kind: OverlayKind::Dot { color: 0 },
+            corner: OverlayCorner::BottomRight,
+            label_key: Some(crate::domain::overlay_state::OverlayState::Modified.label_key()),
+        });
+        // ラベルを持たないバッジ（フォルダ比較マーク #861 等）は行を増やさない。
+        r.overlays.push(RowOverlay {
+            kind: OverlayKind::Dot { color: 0 },
+            corner: OverlayCorner::TopLeft,
+            label_key: None,
+        });
+
+        let content = build_content(&r).expect("チップを出す");
+        assert_eq!(
+            content.details.len(),
+            4,
+            "状態の行がちょうど 1 本増えること: {:?}",
+            content.details
+        );
     }
 
     #[test]

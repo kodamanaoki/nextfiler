@@ -342,6 +342,16 @@ pub unsafe fn handle(
                     );
                 }
             }
+            // --- アイテム状態オーバーレイの走査結果 (#479) ---
+            AppMessage::OverlayStatesScanned { dir_key, states } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::OverlayController::handle_scanned(
+                        unsafe { &mut *state_ptr },
+                        dir_key,
+                        *states,
+                    );
+                }
+            }
             // --- ステータスバーのディスク空き容量 (#1192) ---
             AppMessage::DiskSpaceProbed { query, value } => {
                 if !state_ptr.is_null() {

@@ -23,6 +23,9 @@ struct RowDecorators {
     cut: crate::presentation::itemviews::clipboard::CutDecorator,
     /// 拡張子グループごとの文字色と、隠しファイルの淡色表示（#865）。
     file_colors: crate::presentation::itemviews::file_colors::FileColorDecorator,
+    /// アイテム状態オーバーレイ（#479）。表示するフォルダーが決まらないと装飾器を作れないため、
+    /// ここでは共有ハンドルだけ持ち、[`into_vec`](RowDecorators::into_vec) で組み立てる。
+    overlay_badges: crate::presentation::itemviews::overlay_badges::OverlayBadgeState,
 }
 
 impl RowDecorators {
@@ -31,19 +34,28 @@ impl RowDecorators {
         Self {
             cut: state.ui.clipboard.decorator(),
             file_colors: state.ui.file_colors.decorator(),
+            overlay_badges: state.ui.overlay_badges.clone(),
         }
     }
 
-    /// [`FileItemModel::set_decorators`] へ渡す形へ畳む。
+    /// [`FileItemModel::set_decorators`] へ渡す形へ畳む。`path` はこのモデルが表示する
+    /// フォルダーで、状態オーバーレイ（#479）が自分の走査結果を引くキーになる。
     ///
     /// 色分けを先、切り取り薄表示を後に置く。両者が触る `ItemRoles` のフィールドは
     /// `text_color` と `dimmed` で重ならない（隠しファイルと切り取りはどちらも `dimmed` を
     /// 立てるだけで、消し合わない）ため結果は順序に依らないが、「地の色 → その上の状態表現」
-    /// という読み順に合わせておく。
-    fn into_vec(self) -> Vec<std::sync::Arc<dyn crate::application::item_model::RowDecorator>> {
+    /// という読み順に合わせておく。状態オーバーレイは `overlays` しか触らないので、
+    /// どこへ置いても他の 2 つと干渉しない。
+    fn into_vec(
+        self,
+        path: &VirtualPath,
+    ) -> Vec<std::sync::Arc<dyn crate::application::item_model::RowDecorator>> {
         vec![
             std::sync::Arc::new(self.file_colors),
             std::sync::Arc::new(self.cut),
+            std::sync::Arc::new(self.overlay_badges.decorator(
+                crate::presentation::itemviews::overlay_badges::dir_key(path),
+            )),
         ]
     }
 }
@@ -132,7 +144,7 @@ impl DirectoryListingController {
             model.set_group_role(Some(role));
         }
         // 行の装飾（切り取りの薄表示 #872 / 拡張子別の色分け #865）。
-        model.set_decorators(decorators.into_vec());
+        model.set_decorators(decorators.into_vec(path));
         Box::new(model)
     }
 
@@ -604,6 +616,12 @@ impl DirectoryListingController {
         // ListView が非表示でも、ViewportRange::default()（空）で set_items のみ行い、
         // 後でアクティブ化したタイミングで実際の可視範囲が `update_viewport` 経由で投入される。
         RolesController::seed_roles_updater_for_pane(state, pane_index);
+
+        // アイテム状態オーバーレイ（#479）を背景で集め直す。列挙が確定したここで起こすので、
+        // ナビゲーション・F5・ファイル操作後の再列挙のいずれでも新しい状態になる
+        // （ソートや絞り込みのようにモデルを組み直すだけの経路では走らせない——フォルダーの
+        // 中身が変わっていないのに `git` を起こす理由が無い）。
+        super::OverlayController::refresh_for_pane(state, pane_index);
 
         Ok(())
     }

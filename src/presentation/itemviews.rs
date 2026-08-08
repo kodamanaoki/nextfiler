@@ -11,6 +11,7 @@ pub mod external_drop_target;
 pub mod file_colors;
 pub mod item_list_view;
 pub mod layouter;
+pub mod overlay_badges;
 pub mod selection_manager;
 pub mod shell_binding;
 pub mod shell_context_menu;

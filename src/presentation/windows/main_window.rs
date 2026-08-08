@@ -251,6 +251,13 @@ impl MainWindow {
                 for pane_index in 0..state.ui.pane_manager.panes.len() {
                     RolesController::seed_roles_updater_for_pane(state, pane_index);
                 }
+                // 状態オーバーレイ（#479）も同じ理由でここから起こす。初期表示は WM_CREATE 内で
+                // 同期構築されるため `apply_items_to_pane` の走査は HWND 確定前に走り、結果の
+                // 通知先（`post_app_message`）が無くて捨てられる。起動直後のフォルダーだけ
+                // バッジが出ない、という形になるのを防ぐ。
+                crate::presentation::windows::window_state::OverlayController::refresh_all_panes(
+                    state,
+                );
                 // 初期表示フォルダーの監視を装着する (#536)。WM_CREATE での初期列挙は
                 // `handle_list_dir_complete` を通らないため、HWND 確定後にここで全ペインへ張る。
                 DirWatcherController::reattach_all_watchers(state, handle);

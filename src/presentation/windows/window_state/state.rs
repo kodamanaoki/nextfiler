@@ -106,6 +106,9 @@ pub struct WindowServices {
     /// `RoleKind::SyncStatus` の投入時に submitter（`RolesController::submit_role_jobs`）が
     /// kind で選び分ける（#1105）。
     pub sync_status_resolver: Arc<dyn RoleResolver>,
+    /// アイテム状態オーバーレイの提供元一式（#479）。`OverlayController` がナビゲーション完了
+    /// ごとに背景スレッドから `scan` を呼ぶ。登録が空なら走査自体を起こさない。
+    pub overlay_providers: Arc<crate::application::overlay_provider::OverlayProviderRegistry>,
     /// プレビュー解決のバックエンド（WIC 画像デコード + テキスト読み）。`PreviewController` が
     /// `JobManager::request_preview` 経由で使う（#795）。
     pub preview_resolver: Arc<dyn PreviewResolver>,
@@ -269,6 +272,15 @@ pub struct UIState {
     /// が現在のトークンと設定から中身を組み直すので、テーマ/設定が変わってもモデルの作り直しは
     /// 要らない（次の再描画で新しい色になる）。
     pub file_colors: crate::presentation::itemviews::file_colors::FileColorState,
+
+    /// アイテム状態オーバーレイ（#479）の色表とディレクトリごとの走査結果。各リストモデルへ
+    /// 差した `OverlayDecorator` がここを共有参照する。色はテーマ再適用
+    /// （`LayoutController::apply_theme_all`）が組み直し、走査結果は
+    /// `OverlayController::handle_scanned` が入れる。
+    pub overlay_badges: crate::presentation::itemviews::overlay_badges::OverlayBadgeState,
+
+    /// 進行中のオーバーレイ走査（#479）。同じディレクトリへ二重にワーカーを起こさないための印。
+    pub overlay_scan: super::overlay_controller::OverlayScanState,
 
     /// 進行中のリンク項目（`.lnk` / `.url`）参照先解決ジョブ（#1054）。`(投入元ペイン, JobId)`。
     ///

@@ -61,6 +61,17 @@ pub enum AppMessage {
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 
+    /// アイテム状態オーバーレイ（#479）の走査完了。`dir_key` は走査したフォルダー
+    /// （[`dir_key`](crate::presentation::itemviews::overlay_badges::dir_key)）で、走査中に
+    /// 移動していれば結果は捨てる（今どのタブも表示していないフォルダーの状態は誰も見ない）。
+    ///
+    /// 中身は `Box` で運ぶ。1 フォルダーぶんの状態表は他バリアントより大きくなりうるため
+    /// （enum 全体のサイズが引きずられる）。
+    OverlayStatesScanned {
+        dir_key: String,
+        states: Box<crate::application::overlay_provider::OverlayStates>,
+    },
+
     /// ステータスバーのディスク空き容量の問い合わせ完了（#1192）。`GetDiskFreeSpaceExW` は
     /// コールドなマップネットワークドライブで実測 5.8 秒かかるため背景スレッドで走らせ、
     /// 結果をここで受け取る。`query` は問い合わせ先のパスで、受信時の現在パスと一致するときだけ

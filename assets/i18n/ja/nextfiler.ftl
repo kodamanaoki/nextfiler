@@ -632,6 +632,14 @@ sync-status-always-available = このデバイスで常に使用可能
 sync-status-pending = 同期保留中
 sync-status-excluded = 除外 (非同期)
 
+# アイテム状態オーバーレイ（#479）。インフォチップの見出しと、バッジ 1 個ぶんの意味。
+overlay-tip-label = 状態
+overlay-state-modified = 変更あり
+overlay-state-added = 追加
+overlay-state-removed = 削除
+overlay-state-conflict = 衝突
+overlay-state-untracked = 未追跡
+
 # New internal errors
 error-serialize-failed = シリアライズに失敗しました。
 error-mutex-poison-history = 履歴の共有データ(Mutex)が破損しています。
