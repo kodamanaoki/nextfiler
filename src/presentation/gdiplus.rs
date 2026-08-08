@@ -47,10 +47,15 @@ pub fn shutdown(token: GdiplusToken) {
 
 /// COLORREF (0x00BBGGRR) を GDI+ の不透明 ARGB へ変換する。
 fn to_argb(color: COLORREF) -> u32 {
+    to_argb_alpha(color, 0xFF)
+}
+
+/// COLORREF (0x00BBGGRR) を指定アルファの GDI+ ARGB へ変換する。
+fn to_argb_alpha(color: COLORREF, alpha: u8) -> u32 {
     let r = color.0 & 0xFF;
     let g = (color.0 >> 8) & 0xFF;
     let b = (color.0 >> 16) & 0xFF;
-    0xFF00_0000 | (r << 16) | (g << 8) | b
+    ((alpha as u32) << 24) | (r << 16) | (g << 8) | b
 }
 
 /// HDC に紐づくアンチエイリアス描画面。
@@ -88,6 +93,32 @@ impl AaCanvas {
         unsafe {
             let mut brush = std::ptr::null_mut();
             if GdipCreateSolidFill(to_argb(color), &mut brush) == Status(0) && !brush.is_null() {
+                let _ = GdipFillPath(self.graphics, brush as *mut _, path.0);
+                let _ = GdipDeleteBrush(brush as *mut _);
+            }
+        }
+    }
+
+    /// 角丸矩形をアルファ付きで塗る（#682）。`alpha` は 0（透明）..=255（不透明）。
+    ///
+    /// 地の色が分かっている面では [`lerp_color`](crate::presentation::motion::lerp_color) で
+    /// 補間した不透明色を [`fill_round_rect`](Self::fill_round_rect) へ渡せば足りる。こちらは
+    /// **地が無い面**（Mica 帯上のコマンドバーは背景を塗らずグラスを透かす, #822）で hover を
+    /// フェードさせるために要る。GDI+ が既にバッファへ入っている画素と合成するので、
+    /// 32bpp DIB（[`GlassBuffer`](crate::presentation::glass_buffer::GlassBuffer)）でも
+    /// 従来の DDB でも同じ呼び方で使える。
+    pub fn fill_round_rect_alpha(&self, rect: RECT, radius: i32, color: COLORREF, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        let Some(path) = RoundPath::new(rect, radius, 0.0) else {
+            return;
+        };
+        unsafe {
+            let mut brush = std::ptr::null_mut();
+            if GdipCreateSolidFill(to_argb_alpha(color, alpha), &mut brush) == Status(0)
+                && !brush.is_null()
+            {
                 let _ = GdipFillPath(self.graphics, brush as *mut _, path.0);
                 let _ = GdipDeleteBrush(brush as *mut _);
             }
@@ -211,5 +242,14 @@ mod tests {
     fn to_argb_is_always_opaque() {
         assert_eq!(to_argb(COLORREF(0x00000000)), 0xFF000000);
         assert_eq!(to_argb(COLORREF(0x00FFFFFF)), 0xFFFFFFFF);
+    }
+
+    #[test]
+    fn to_argb_alpha_keeps_the_color_and_only_changes_the_alpha_byte() {
+        // 同じ COLORREF なら下位 24bit は不透明版と一致し、上位 8bit だけが差し替わる。
+        let color = COLORREF(0x00E8F3E5);
+        assert_eq!(to_argb_alpha(color, 0xFF), to_argb(color));
+        assert_eq!(to_argb_alpha(color, 0x80), 0x80E5F3E8);
+        assert_eq!(to_argb_alpha(color, 0x00), 0x00E5F3E8);
     }
 }
