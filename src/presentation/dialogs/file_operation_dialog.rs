@@ -5,12 +5,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST,
-    CallWindowProcW,
-    DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
-    WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CallWindowProcW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+    WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 

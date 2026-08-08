@@ -302,7 +302,14 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         );
-        dialog.show_with_size(title, initial_name, initial_size, size_choices, history, h_font)
+        dialog.show_with_size(
+            title,
+            initial_name,
+            initial_size,
+            size_choices,
+            history,
+            h_font,
+        )
     }
 
     fn create_progress_dialog(

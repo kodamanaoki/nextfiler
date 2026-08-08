@@ -146,6 +146,10 @@ unsafe impl Sync for MockProgressDialog {}
 type RegisteredFolderDialogResult = (Option<String>, bool);
 /// 圧縮ダイアログ（#866）の戻り値 ＝ (入力されたアーカイブ名, コンボで選ばれた形式)。
 type CompressDialogResult = (String, ArchiveFormat);
+/// 分割ダイアログ（#868）の戻り値 ＝ (入力された基底名, サイズ欄の文字列)。
+type SplitDialogResult = (String, String);
+/// 分割ダイアログへ渡された引数 ＝ (初期名, 初期サイズ, プリセット候補)。
+type SplitDialogCall = (String, String, Vec<String>);
 
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -205,10 +209,10 @@ pub struct MockDialogService {
     /// 前回選択の復元が効いていることをテストで確かめるため。
     pub compress_calls: Arc<Mutex<Vec<(String, ArchiveFormat)>>>,
     /// 分割ダイアログ（#868）の戻り値 `(基底名, サイズ欄の文字列)`。`None` はキャンセル相当。
-    pub split_results: Arc<Mutex<VecDeque<Option<(String, String)>>>>,
+    pub split_results: Arc<Mutex<VecDeque<Option<SplitDialogResult>>>>,
     /// 分割ダイアログに渡された `(初期名, 初期サイズ, プリセット候補)` の記録。**候補まで
     /// 記録する**のは、プリセットが訳文込みで組み立てられて届くことをテストで確かめるため。
-    pub split_calls: Arc<Mutex<Vec<(String, String, Vec<String>)>>>,
+    pub split_calls: Arc<Mutex<Vec<SplitDialogCall>>>,
 }
 
 impl MockDialogService {
@@ -254,7 +258,7 @@ impl MockDialogService {
     }
 
     /// 分割ダイアログの戻り値を積む（#868）。`(基底名, サイズ欄の文字列)`。
-    pub fn push_split_result(&self, result: Option<(String, String)>) {
+    pub fn push_split_result(&self, result: Option<SplitDialogResult>) {
         self.split_results.lock().unwrap().push_back(result);
     }
 

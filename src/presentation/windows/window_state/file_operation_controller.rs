@@ -1798,16 +1798,16 @@ mod tests {
         // （`single_selected_lv` はサイズ 0 固定のためここでは使えない）。
         use crate::presentation::components::specs::ListViewOperation;
         let lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        lv.set_model(Box::new(crate::application::item_model::FileItemModel::new(
-            vec![FileItem::new(
+        lv.set_model(Box::new(
+            crate::application::item_model::FileItemModel::new(vec![FileItem::new(
                 name.to_string(),
                 path,
                 FileType::File,
                 data.len() as u64,
                 None,
                 0,
-            )],
-        )));
+            )]),
+        ));
         lv.checked_indices.lock().unwrap().push(0);
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(lv);
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
@@ -1826,7 +1826,8 @@ mod tests {
         use crate::domain::split_size::parse_split_size;
 
         let data: Vec<u8> = (0u8..=255).cycle().take(2500).collect();
-        let (mut state, dialog_service, fs, notifier) = setup_split_state("report.pdf", data.clone());
+        let (mut state, dialog_service, fs, notifier) =
+            setup_split_state("report.pdf", data.clone());
         let window = HWND(std::ptr::null_mut());
 
         dialog_service.push_split_result(Some(("report.pdf".to_string(), "1 KB".to_string())));

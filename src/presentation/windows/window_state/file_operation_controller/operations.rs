@@ -2895,7 +2895,9 @@ impl FileOperationController {
         );
         let choices: Vec<String> = PRESETS
             .iter()
-            .map(|p| p.display_with_note(p.note_key.map(crate::infrastructure::i18n::tr).as_deref()))
+            .map(|p| {
+                p.display_with_note(p.note_key.map(crate::infrastructure::i18n::tr).as_deref())
+            })
             .collect();
 
         let title = crate::fl!("op-split-title");

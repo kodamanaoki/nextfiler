@@ -154,7 +154,8 @@ pub fn part_name(base: &str, index: u64) -> String {
 /// 999 を超えて桁が伸びた `.1000` は上限が無いのでそのまま読める。
 pub fn parse_part_name(name: &str) -> Option<(&str, u64)> {
     let (base, digits) = name.rsplit_once('.')?;
-    if base.is_empty() || digits.len() < PART_DIGITS || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if base.is_empty() || digits.len() < PART_DIGITS || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     Some((base, digits.parse().ok()?))

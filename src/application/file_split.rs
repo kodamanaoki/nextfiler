@@ -367,7 +367,16 @@ pub fn join_files(
     let total_bytes: u64 = parts.iter().map(|(_, size)| *size).sum();
     let target = prepare_target(w_fs, dest_dir, out_name)?;
 
-    let result = join_stream(fs, w_fs, &parts, &target, out_name, total_bytes, progress, cancel);
+    let result = join_stream(
+        fs,
+        w_fs,
+        &parts,
+        &target,
+        out_name,
+        total_bytes,
+        progress,
+        cancel,
+    );
 
     match result {
         Ok(()) => Ok(target),
@@ -422,9 +431,7 @@ fn join_stream(
             if filled == 0 {
                 break;
             }
-            writer
-                .write_all(&buffer[..filled])
-                .map_err(AppError::Io)?;
+            writer.write_all(&buffer[..filled]).map_err(AppError::Io)?;
             written += filled as u64;
             report(done, written);
         }
@@ -653,7 +660,9 @@ mod tests {
     fn split_progress_is_monotonic_and_reaches_the_totals() {
         let data = vec![9u8; 5000];
         let fs = mock_with_source("C:/work", "data.bin", &data);
-        let log: Arc<Mutex<Vec<(usize, u64, usize, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        /// 1 回の進捗通知から見たい 4 つの値 ＝ (処理済み件数, 処理済みバイト, 総件数, 総バイト)。
+        type ProgressSample = (usize, u64, usize, u64);
+        let log: Arc<Mutex<Vec<ProgressSample>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = log.clone();
         let progress = move |info: ProgressInfo| {
             sink.lock().unwrap().push((
