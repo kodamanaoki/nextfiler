@@ -160,6 +160,7 @@ define_menu_ids! {
     IDM_NET_FTP_CONNECT;
     /// WebDAV 接続（#870）。
     IDM_NET_WEBDAV_CONNECT;
+    IDM_NET_S3_CONNECT;
     IDM_NET_GD_LOGIN;
     IDM_NET_GD_LOGOUT;
     IDM_CLOUD_MANAGE;
@@ -453,6 +454,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_NET_SFTP_CONNECT),
             MenuNode::Item(IDM_NET_FTP_CONNECT),
             MenuNode::Item(IDM_NET_WEBDAV_CONNECT),
+            MenuNode::Item(IDM_NET_S3_CONNECT),
             MenuNode::Separator,
             MenuNode::Item(IDM_NET_M365_LOGIN),
             MenuNode::Item(IDM_NET_ODP_LOGIN),

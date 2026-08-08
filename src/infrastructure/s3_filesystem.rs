@@ -59,7 +59,11 @@ pub mod path;
 pub mod sigv4;
 pub mod xml;
 
+mod connections;
+mod repository;
 mod transfer;
 
-pub use client::{S3Client, S3Endpoint, S3_DEFAULT_PORT_HTTP, S3_DEFAULT_PORT_HTTPS};
+pub use client::{S3_DEFAULT_PORT_HTTP, S3_DEFAULT_PORT_HTTPS, S3Client, S3Endpoint};
+pub use connections::{S3Connections, default_port};
 pub use filesystem::S3FileSystem;
+pub use repository::S3ConnectionRepository;

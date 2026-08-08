@@ -131,8 +131,8 @@ impl S3FileSystem {
         bucket: &str,
         prefix: &str,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<String>, AppError> {
-        let mut keys = Vec::new();
+    ) -> Result<Vec<(String, u64)>, AppError> {
+        let mut keys: Vec<(String, u64)> = Vec::new();
         let mut token: Option<String> = None;
         loop {
             if is_cancelled(cancel) {
@@ -144,7 +144,7 @@ impl S3FileSystem {
                 None,
                 token.as_deref(),
             ))??;
-            keys.extend(page.objects.into_iter().map(|o| o.key));
+            keys.extend(page.objects.into_iter().map(|o| (o.key, o.size)));
             match page.next_continuation_token {
                 Some(next) => token = Some(next),
                 None => break,
@@ -153,18 +153,22 @@ impl S3FileSystem {
         Ok(keys)
     }
 
-    /// 対象がフォルダーなら配下の全キー、ファイルならそのキー 1 件を返す。
+    /// 対象がフォルダーなら配下の全キー、ファイルならそのキー 1 件を `(キー, サイズ)` で返す。
     ///
     /// 第 2 要素はフォルダーかどうか（宛先キーの組み立て方が変わる）。
+    ///
+    /// サイズを一緒に返すのは、コピーで **5 GiB 超は単一 `CopyObject` を使えない**ため
+    /// （[`S3Client::copy_object_sized`] が分岐に使う）。一覧の応答に元から入っている値なので
+    /// 追加の往復は要らない。
     fn expand_source(
         &self,
         bucket: &str,
         key: &str,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(Vec<String>, bool), AppError> {
+    ) -> Result<(Vec<(String, u64)>, bool), AppError> {
         // ファイルとして存在するならそれ 1 件。
-        if block_on_async(self.client.head_object(bucket, key))?.is_ok() {
-            return Ok((vec![key.to_string()], false));
+        if let Ok(meta) = block_on_async(self.client.head_object(bucket, key))? {
+            return Ok((vec![(key.to_string(), meta.size)], false));
         }
         let prefix = format!("{}/", key.trim_end_matches('/'));
         let keys = self.collect_keys(bucket, &prefix, cancel)?;
@@ -216,8 +220,10 @@ impl S3FileSystem {
 
         if self.dest_exists(dest_bucket, &join_key(dest_parent_key, &dest_name)) {
             let src_path = PathBuf::from(to_fs_path(src_bucket, src_key));
-            let dest_path =
-                PathBuf::from(to_fs_path(dest_bucket, &join_key(dest_parent_key, &dest_name)));
+            let dest_path = PathBuf::from(to_fs_path(
+                dest_bucket,
+                &join_key(dest_parent_key, &dest_name),
+            ));
             // 比較材料は尋ねると決まったときだけ集める（「すべて〜」確定後の往復を省く）。
             let info = if conflict.will_ask() {
                 self.conflict_info(&src_path, &dest_path, name)
@@ -244,7 +250,7 @@ impl S3FileSystem {
 
         let dest_key_base = join_key(dest_parent_key, &dest_name);
         let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
-        for key in &keys {
+        for (key, size) in &keys {
             if is_cancelled(cancel) {
                 return Err(AppError::OperationCancelled);
             }
@@ -255,16 +261,19 @@ impl S3FileSystem {
             } else {
                 dest_key_base.clone()
             };
-            block_on_async(
-                self.client
-                    .copy_object(src_bucket, key, dest_bucket, &dest_key),
-            )??;
+            block_on_async(self.client.copy_object_sized(
+                src_bucket,
+                key,
+                dest_bucket,
+                &dest_key,
+                *size,
+            ))??;
         }
 
         if delete_source {
             // 移動は「コピーしてから消す」。**先に消すと失敗時に実体を失う**ため順序は固定
             // （#1153 と同じ判断）。フォルダーマーカーは `keys` に含まれている。
-            for key in &keys {
+            for (key, _) in &keys {
                 block_on_async(self.client.delete_object(src_bucket, key))??;
             }
         }
@@ -433,9 +442,8 @@ impl FileSystem for S3FileSystem {
                 token.as_deref(),
             ))??;
 
-            let mut items: Vec<FileItem> = Vec::with_capacity(
-                page.common_prefixes.len() + page.objects.len(),
-            );
+            let mut items: Vec<FileItem> =
+                Vec::with_capacity(page.common_prefixes.len() + page.objects.len());
             for child_prefix in &page.common_prefixes {
                 items.push(dir_item(
                     &prefix_display_name(child_prefix),
@@ -565,17 +573,23 @@ impl WritableFileSystem for S3FileSystem {
 
         let (keys, is_dir) = self.expand_source(bucket, key, None)?;
         let src_prefix = format!("{}/", key.trim_end_matches('/'));
-        for source in &keys {
+        for (source, size) in &keys {
             let target_key = if is_dir {
                 let relative = source.strip_prefix(&src_prefix).unwrap_or(source);
                 format!("{dest_key}/{relative}")
             } else {
                 dest_key.clone()
             };
-            block_on_async(self.client.copy_object(bucket, source, bucket, &target_key))??;
+            block_on_async(self.client.copy_object_sized(
+                bucket,
+                source,
+                bucket,
+                &target_key,
+                *size,
+            ))??;
         }
         // フォルダーマーカーは `keys` に含まれている（[`Self::collect_keys`] 参照）。
-        for source in &keys {
+        for (source, _) in &keys {
             block_on_async(self.client.delete_object(bucket, source))??;
         }
         Ok(())
@@ -612,7 +626,7 @@ impl WritableFileSystem for S3FileSystem {
 
             // フォルダーなら配下の全キー（マーカーを含む）、ファイルならそのキー 1 件。
             let (keys, _is_dir) = self.expand_source(bucket, key, cancellation_token)?;
-            for target in &keys {
+            for (target, _) in &keys {
                 if is_cancelled(cancellation_token) {
                     return Err(AppError::OperationCancelled);
                 }
@@ -689,17 +703,20 @@ impl WritableFileSystem for S3FileSystem {
 
         let (keys, is_dir) = self.expand_source(src_bucket, src_key, None)?;
         let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
-        for key in &keys {
+        for (key, size) in &keys {
             let target_key = if is_dir {
                 let relative = key.strip_prefix(&src_prefix).unwrap_or(key);
                 format!("{dest_key}/{relative}")
             } else {
                 dest_key.clone()
             };
-            block_on_async(
-                self.client
-                    .copy_object(src_bucket, key, dest_bucket, &target_key),
-            )??;
+            block_on_async(self.client.copy_object_sized(
+                src_bucket,
+                key,
+                dest_bucket,
+                &target_key,
+                *size,
+            ))??;
         }
         Ok(())
     }

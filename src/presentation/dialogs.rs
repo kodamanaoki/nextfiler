@@ -18,6 +18,7 @@ pub mod layout_constants;
 pub mod overwrite_confirm_dialog;
 pub mod property_dialog;
 pub mod registered_folder_dialog;
+pub mod s3_connect_dialog;
 pub mod service;
 pub mod settings_dialog;
 pub mod sftp_connect_dialog;

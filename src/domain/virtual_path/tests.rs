@@ -3348,8 +3348,7 @@ fn test_s3_parse_default_port_when_omitted() {
 fn test_s3_short_scheme_is_https() {
     // `s3://` を平文へ割り当てると、AWS の実エンドポイントへ平文で繋ごうとして
     // 黙って失敗する。短い綴りが HTTPS であることを固定する（FTP / WebDAV とは逆）。
-    let VirtualPath::S3 { secure, .. } = VirtualPath::from_string("s3://s3.amazonaws.com/b")
-    else {
+    let VirtualPath::S3 { secure, .. } = VirtualPath::from_string("s3://s3.amazonaws.com/b") else {
         panic!("s3:// must parse into the S3 variant");
     };
     assert!(secure, "s3:// must mean HTTPS");

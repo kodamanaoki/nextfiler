@@ -1361,6 +1361,19 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        id: menu::IDM_NET_S3_CONNECT,
+        name_key: "cmd-s3-connect",
+        menu_key: Some("menu-s3-connect"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[
+            "connect", "s3", "aws", "amazon", "minio", "wasabi", "r2", "bucket", "network",
+        ],
+        in_palette: true,
+        enabled: always,
+        checked: None,
+    },
+    Command {
         id: menu::IDM_NET_M365_LOGIN,
         name_key: "cmd-m365-login",
         menu_key: Some("menu-microsoft365-login"),

@@ -13,7 +13,10 @@ fn error_xml(code: &str, message: &str) -> String {
 /// `PermissionDenied` に畳むと、ユーザーはシークレットではなく IAM ポリシーを疑う。
 #[test]
 fn test_signature_mismatch_is_authentication_not_permission() {
-    let body = error_xml("SignatureDoesNotMatch", "The request signature we calculated does not match");
+    let body = error_xml(
+        "SignatureDoesNotMatch",
+        "The request signature we calculated does not match",
+    );
     let err = map_error_response(StatusCode::FORBIDDEN, &body, "GET /b/k");
     assert!(
         matches!(err, AppError::AuthenticationError(_)),
@@ -32,17 +35,29 @@ fn test_access_denied_is_permission() {
 /// 時計ずれは資格情報の問題ではないので、その旨をメッセージに出す。
 #[test]
 fn test_clock_skew_mentions_the_clock() {
-    let body = error_xml("RequestTimeTooSkewed", "The difference between the request time and the current time is too large");
+    let body = error_xml(
+        "RequestTimeTooSkewed",
+        "The difference between the request time and the current time is too large",
+    );
     let err = map_error_response(StatusCode::FORBIDDEN, &body, "GET /b/k");
     let text = err.to_string();
-    assert!(matches!(err, AppError::AuthenticationError(_)), "got {err:?}");
-    assert!(text.contains("clock"), "message should point at the clock: {text}");
+    assert!(
+        matches!(err, AppError::AuthenticationError(_)),
+        "got {err:?}"
+    );
+    assert!(
+        text.contains("clock"),
+        "message should point at the clock: {text}"
+    );
 }
 
 /// リージョン違いはエンドポイント設定の誤り。原因を文面に載せる。
 #[test]
 fn test_wrong_region_mentions_region() {
-    let body = error_xml("AuthorizationHeaderMalformed", "The authorization header is malformed; the region 'us-east-1' is wrong");
+    let body = error_xml(
+        "AuthorizationHeaderMalformed",
+        "The authorization header is malformed; the region 'us-east-1' is wrong",
+    );
     let err = map_error_response(StatusCode::BAD_REQUEST, &body, "GET /b");
     assert!(err.to_string().contains("region"), "got {err}");
 }
@@ -64,7 +79,10 @@ fn test_no_such_bucket_is_path_not_found() {
 /// バケットが別リージョンにある場合の誘導。
 #[test]
 fn test_permanent_redirect_points_at_endpoint() {
-    let body = error_xml("PermanentRedirect", "The bucket you are attempting to access must be addressed using the specified endpoint");
+    let body = error_xml(
+        "PermanentRedirect",
+        "The bucket you are attempting to access must be addressed using the specified endpoint",
+    );
     let err = map_error_response(StatusCode::MOVED_PERMANENTLY, &body, "GET /b");
     let text = err.to_string();
     assert!(text.contains("endpoint"), "got {text}");

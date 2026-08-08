@@ -41,12 +41,7 @@ fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 /// スイートのケースを 1 件流して `Authorization` を返す。
-fn sign_case(
-    method: &str,
-    path: &str,
-    query: &[(&str, &str)],
-    headers: &[(&str, &str)],
-) -> String {
+fn sign_case(method: &str, path: &str, query: &[(&str, &str)], headers: &[(&str, &str)]) -> String {
     let query = pairs(query);
     let headers = pairs(headers);
     let req = SignableRequest {
@@ -255,12 +250,7 @@ fn test_canonical_query_empty() {
 #[test]
 fn test_signing_key_matches_known_vector() {
     // get-vanilla の署名は、この署名鍵で署名文字列を HMAC した値。
-    let key = signing_key(
-        SUITE_SECRET_KEY,
-        "20150830",
-        SUITE_REGION,
-        SUITE_SERVICE,
-    );
+    let key = signing_key(SUITE_SECRET_KEY, "20150830", SUITE_REGION, SUITE_SERVICE);
     let sts = "AWS4-HMAC-SHA256\n\
                20150830T123600Z\n\
                20150830/us-east-1/service/aws4_request\n\

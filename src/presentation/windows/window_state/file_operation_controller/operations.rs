@@ -3844,6 +3844,7 @@ mod tests {
             p0.sftp_connections.clone(),
             p0.ftp_connections.clone(),
             p0.webdav_connections.clone(),
+            p0.s3_connections.clone(),
             p0.archive_factory.clone_box(),
             p0.archive_providers.clone(),
         );

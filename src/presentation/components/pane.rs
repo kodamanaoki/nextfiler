@@ -4,6 +4,7 @@ use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::presentation::components::specs::TabControlOperation;
@@ -28,6 +29,7 @@ pub struct Pane {
     pub sftp_connections: Arc<SftpConnections>,
     pub ftp_connections: Arc<FtpConnections>,
     pub webdav_connections: Arc<WebDavConnections>,
+    pub s3_connections: Arc<S3Connections>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 }
@@ -43,6 +45,7 @@ impl Pane {
         sftp_connections: Arc<SftpConnections>,
         ftp_connections: Arc<FtpConnections>,
         webdav_connections: Arc<WebDavConnections>,
+        s3_connections: Arc<S3Connections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -55,6 +58,7 @@ impl Pane {
             sftp_connections.clone(),
             ftp_connections.clone(),
             webdav_connections.clone(),
+            s3_connections.clone(),
             factory.clone_box(),
             providers.clone(),
         );
@@ -70,6 +74,7 @@ impl Pane {
             sftp_connections,
             ftp_connections,
             webdav_connections,
+            s3_connections,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
         }
@@ -206,6 +211,7 @@ impl Pane {
             self.sftp_connections.clone(),
             self.ftp_connections.clone(),
             self.webdav_connections.clone(),
+            self.s3_connections.clone(),
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -325,6 +331,7 @@ mod tests {
             SftpConnections::for_test(),
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
+            S3Connections::for_test(),
             factory,
             providers,
         );

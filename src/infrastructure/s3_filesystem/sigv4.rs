@@ -108,7 +108,7 @@ pub fn canonical_uri(path: &str) -> String {
     if path.is_empty() {
         return "/".to_string();
     }
-    let encoded: Vec<String> = path.split('/').map(|seg| percent_encode(seg)).collect();
+    let encoded: Vec<String> = path.split('/').map(percent_encode).collect();
     let joined = encoded.join("/");
     if joined.starts_with('/') {
         joined
@@ -230,7 +230,12 @@ fn hmac_sha256(key: &[u8], data: &str) -> Vec<u8> {
 }
 
 /// 署名鍵を導出する（日付 → リージョン → サービス → `aws4_request` の 4 段）。
-pub fn signing_key(secret_access_key: &str, date_stamp: &str, region: &str, service: &str) -> Vec<u8> {
+pub fn signing_key(
+    secret_access_key: &str,
+    date_stamp: &str,
+    region: &str,
+    service: &str,
+) -> Vec<u8> {
     let k_date = hmac_sha256(format!("AWS4{}", secret_access_key).as_bytes(), date_stamp);
     let k_region = hmac_sha256(&k_date, region);
     let k_service = hmac_sha256(&k_region, service);
@@ -249,13 +254,7 @@ pub fn sign(
 ) -> SignedRequest {
     let date_stamp = &amz_date[..8];
     let (canonical, signed_headers) = canonical_request(req);
-    let to_sign = string_to_sign(
-        amz_date,
-        date_stamp,
-        &creds.region,
-        service,
-        &canonical,
-    );
+    let to_sign = string_to_sign(amz_date, date_stamp, &creds.region, service, &canonical);
     let key = signing_key(&creds.secret_access_key, date_stamp, &creds.region, service);
     let signature = hex::encode(hmac_sha256(&key, &to_sign));
 

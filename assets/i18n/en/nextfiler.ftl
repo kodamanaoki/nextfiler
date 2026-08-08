@@ -214,6 +214,7 @@ cmd-smb-connections = SMB Connections
 cmd-sftp-connect = SFTP Connect
 cmd-ftp-connect = FTP Connect
 cmd-webdav-connect = WebDAV Connect
+cmd-s3-connect = S3 Connect
 cmd-m365-login = Sign in to Microsoft 365
 cmd-m365-logout = Sign out of Microsoft 365
 cmd-onedrive-login = Sign in to OneDrive
@@ -1094,3 +1095,22 @@ acc-name-breadcrumb-chevron = Subfolders of {$name}
 # Joins a row's supporting details (type, size, modified) into one spoken phrase. Punctuation
 # differs per language, so the separator belongs here rather than in the code.
 acc-detail-separator = {","}{" "}
+# S3 / S3 互換ストレージ（#407）
+s3-connect-dialog-title = Connect to S3 Storage
+s3-connect-dialog-endpoint = Endpoint:
+s3-connect-dialog-port = Port:
+s3-connect-dialog-region = Region:
+s3-connect-dialog-path = Bucket / path:
+s3-connect-dialog-access-key = Access key ID:
+s3-connect-dialog-secret-key = Secret access key:
+s3-connect-dialog-use-tls = Use HTTPS (recommended)
+s3-connect-dialog-plain-warning = ⚠ Plain HTTP is not encrypted
+s3-connect-dialog-save-credentials = Save credentials
+s3-connect-dialog-connect = Connect
+s3-connect-dialog-error-empty-endpoint = Please enter an endpoint (for example s3.ap-northeast-1.amazonaws.com)
+s3-connect-dialog-error-invalid-port = Please enter a valid port number (1-65535)
+s3-connect-dialog-error-empty-access-key = Please enter an access key ID
+s3-connect-dialog-error-empty-secret-key = Please enter a secret access key
+menu-s3-connect = Connect to S3 Storage(&3)...
+s3-connect-error-title = S3 Connection Error
+s3-connect-error-failed = Failed to connect: { $message }

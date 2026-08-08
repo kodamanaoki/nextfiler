@@ -60,8 +60,8 @@ fn test_part_size_scales_so_that_parts_fit_the_limit() {
     for size in [
         1_u64,
         100 * 1024 * 1024,
-        80 * 1024 * 1024 * 1024,      // 80 GiB
-        1024 * 1024 * 1024 * 1024,    // 1 TiB
+        80 * 1024 * 1024 * 1024,       // 80 GiB
+        1024 * 1024 * 1024 * 1024,     // 1 TiB
         5 * 1024 * 1024 * 1024 * 1024, // 5 TiB（S3 の最大オブジェクトサイズ）
     ] {
         let part = part_size_for(Some(size)) as u64;
@@ -247,7 +247,10 @@ fn test_multipart_does_not_send_an_empty_final_part() {
         .create();
     let _complete = server
         .mock("POST", "/b/k.bin")
-        .match_query(mockito::Matcher::UrlEncoded("uploadId".into(), "UP1".into()))
+        .match_query(mockito::Matcher::UrlEncoded(
+            "uploadId".into(),
+            "UP1".into(),
+        ))
         .with_status(200)
         .with_body("<CompleteMultipartUploadResult/>")
         .create();
@@ -279,16 +282,17 @@ fn test_failed_part_aborts_the_multipart_upload() {
         .create();
     let abort = server
         .mock("DELETE", "/b/k.bin")
-        .match_query(mockito::Matcher::UrlEncoded("uploadId".into(), "UP1".into()))
+        .match_query(mockito::Matcher::UrlEncoded(
+            "uploadId".into(),
+            "UP1".into(),
+        ))
         .with_status(204)
         .expect(1)
         .create();
 
     let mut w = writer(mock_client(&server), 8);
     // 失敗は write か flush のどちらかで表面化する（送信のタイミング次第）。
-    let result = w
-        .write_all(&[b'x'; 20])
-        .and_then(|_| w.flush());
+    let result = w.write_all(&[b'x'; 20]).and_then(|_| w.flush());
     let err = result.expect_err("パートの失敗はアップロードの失敗");
     assert!(err.to_string().contains("InternalError"), "got {err}");
 

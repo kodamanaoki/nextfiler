@@ -297,7 +297,9 @@ async fn upload_loop(
                             Ok(id) => upload_id = Some(id),
                             Err(e) => {
                                 let _ = ack.send(Err(to_io(e)));
-                                return Err(io::Error::other("failed to start the S3 multipart upload"));
+                                return Err(io::Error::other(
+                                    "failed to start the S3 multipart upload",
+                                ));
                             }
                         }
                     }
@@ -320,10 +322,7 @@ async fn upload_loop(
                 let last = pending.take().unwrap_or_default();
                 return match upload_id {
                     // 一度もパートを送っていない＝ファイル全体が 1 チャンクに収まった。
-                    None => client
-                        .put_object(bucket, key, last)
-                        .await
-                        .map_err(to_io),
+                    None => client.put_object(bucket, key, last).await.map_err(to_io),
                     Some(id) => {
                         // 最終パートは 5 MiB 未満でよい。空なら送らない
                         // （S3 は 0 バイトのパートを受け付けない）。

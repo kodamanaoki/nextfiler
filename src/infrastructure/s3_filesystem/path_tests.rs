@@ -79,10 +79,7 @@ fn test_display_name() {
 fn test_to_fs_path_roundtrip() {
     for raw in ["/b", "/b/a.txt", "/b/x/y/z"] {
         let location = parse_location_str(raw);
-        let rebuilt = to_fs_path(
-            location.bucket().unwrap(),
-            location.key(),
-        );
+        let rebuilt = to_fs_path(location.bucket().unwrap(), location.key());
         assert_eq!(rebuilt, raw, "round trip failed for {raw}");
     }
 }

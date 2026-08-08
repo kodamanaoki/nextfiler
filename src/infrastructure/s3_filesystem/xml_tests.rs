@@ -52,7 +52,8 @@ fn test_parse_list_buckets_ignores_owner_display_name() {
 
 #[test]
 fn test_parse_list_buckets_empty_account() {
-    let xml = r#"<ListAllMyBucketsResult><Owner><ID>x</ID></Owner><Buckets/></ListAllMyBucketsResult>"#;
+    let xml =
+        r#"<ListAllMyBucketsResult><Owner><ID>x</ID></Owner><Buckets/></ListAllMyBucketsResult>"#;
     assert_eq!(parse_list_buckets(xml).unwrap(), Vec::new());
 }
 
@@ -94,7 +95,10 @@ fn test_parse_list_objects_v2() {
     assert_eq!(page.objects.len(), 2);
     assert_eq!(page.objects[0].key, "photos/a.jpg");
     assert_eq!(page.objects[0].size, 434_234);
-    assert_eq!(epoch_secs(page.objects[0].last_modified.unwrap()), 1_255_369_830);
+    assert_eq!(
+        epoch_secs(page.objects[0].last_modified.unwrap()),
+        1_255_369_830
+    );
     assert_eq!(page.objects[1].key, "photos/b.jpg");
     assert_eq!(page.objects[1].size, 17);
 
@@ -130,7 +134,10 @@ fn test_parse_list_objects_v2_truncated_returns_token() {
         <Contents><Key>a</Key><Size>1</Size></Contents>
     </ListBucketResult>"#;
     let page = parse_list_objects_v2(xml).unwrap();
-    assert_eq!(page.next_continuation_token.as_deref(), Some("1ueGcxLPRx1Tr"));
+    assert_eq!(
+        page.next_continuation_token.as_deref(),
+        Some("1ueGcxLPRx1Tr")
+    );
 }
 
 /// `IsTruncated=false` なのにトークンを返すサーバーがある。**続きを取りに行くと
@@ -214,7 +221,10 @@ fn test_parse_error() {
 /// 解析失敗そのものをエラーにすると、本来のステータスコードの情報が失われる。
 #[test]
 fn test_parse_error_returns_none_for_non_xml() {
-    assert_eq!(parse_error("<html><body>502 Bad Gateway</body></html>"), None);
+    assert_eq!(
+        parse_error("<html><body>502 Bad Gateway</body></html>"),
+        None
+    );
     assert_eq!(parse_error(""), None);
     assert_eq!(parse_error("not xml at all"), None);
 }
@@ -231,16 +241,14 @@ fn test_parse_upload_id() {
 
 #[test]
 fn test_parse_upload_id_missing_is_error() {
-    let xml = r#"<InitiateMultipartUploadResult><Bucket>b</Bucket></InitiateMultipartUploadResult>"#;
+    let xml =
+        r#"<InitiateMultipartUploadResult><Bucket>b</Bucket></InitiateMultipartUploadResult>"#;
     assert!(parse_upload_id(xml).is_err());
 }
 
 #[test]
 fn test_build_complete_multipart_upload() {
-    let parts = vec![
-        (1, "\"aaa\"".to_string()),
-        (2, "\"bbb\"".to_string()),
-    ];
+    let parts = vec![(1, "\"aaa\"".to_string()), (2, "\"bbb\"".to_string())];
     assert_eq!(
         build_complete_multipart_upload(&parts),
         "<CompleteMultipartUpload>\

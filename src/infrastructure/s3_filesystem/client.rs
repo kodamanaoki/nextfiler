@@ -47,6 +47,18 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// `ListObjectsV2` の 1 ページあたり最大件数（S3 の上限）。
 const MAX_KEYS_PER_PAGE: u32 = 1000;
 
+/// 単一の `CopyObject` で扱えるオブジェクトサイズの上限（S3 の仕様）。
+/// これを超えると `InvalidRequest`（"The specified copy source is larger than the maximum
+/// allowable size"）になるため、マルチパートコピー（`UploadPartCopy`）へ切り替える。
+pub const MAX_SINGLE_COPY_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+
+/// マルチパートコピーの既定パートサイズ。データはサーバー内で動くので大きめに取り、
+/// 往復回数を抑える。
+const COPY_PART_SIZE: u64 = 1024 * 1024 * 1024;
+
+/// S3 のマルチパート最大パート数。
+const MAX_PARTS: u64 = 10_000;
+
 /// S3 エンドポイント（接続の identity のうち非秘匿部）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3Endpoint {
@@ -290,11 +302,7 @@ impl S3Client {
     }
 
     /// リクエストを送り、成功／失敗だけを返す（本文は捨てる）。
-    async fn send_for_status(
-        &self,
-        request: S3Request<'_>,
-        context: &str,
-    ) -> Result<(), AppError> {
+    async fn send_for_status(&self, request: S3Request<'_>, context: &str) -> Result<(), AppError> {
         self.send_for_body(request, context).await.map(|_| ())
     }
 
@@ -303,7 +311,10 @@ impl S3Client {
     /// アカウントのバケット一覧（`s3://…/` ＝ ルートの中身）。
     pub async fn list_buckets(&self) -> Result<Vec<xml::BucketEntry>, AppError> {
         let body = self
-            .send_for_body(S3Request::empty(Method::GET, None, ""), "GET / (ListBuckets)")
+            .send_for_body(
+                S3Request::empty(Method::GET, None, ""),
+                "GET / (ListBuckets)",
+            )
             .await?;
         xml::parse_list_buckets(&body)
     }
@@ -380,12 +391,7 @@ impl S3Client {
     ///
     /// 0 バイトでも `Content-Length: 0` が付く（`reqwest` は長さ 0 のボディに長さヘッダーを
     /// 付けないため #1077 で 411 を踏んだ経緯があり、S3 でも同じ轍を踏まないよう明示する）。
-    pub async fn put_object(
-        &self,
-        bucket: &str,
-        key: &str,
-        body: Vec<u8>,
-    ) -> Result<(), AppError> {
+    pub async fn put_object(&self, bucket: &str, key: &str, body: Vec<u8>) -> Result<(), AppError> {
         let context = format!("PUT /{bucket}/{key}");
         let request = S3Request::empty(Method::PUT, Some(bucket), key).payload(&body);
         let response = self
@@ -434,6 +440,86 @@ impl S3Client {
             Ok(())
         } else {
             Err(map_error_response(StatusCode::OK, &body, &context))
+        }
+    }
+
+    /// サイズに応じて `CopyObject` とマルチパートコピーを選ぶ。
+    ///
+    /// 5 GiB を超えるオブジェクトは単一の `CopyObject` では扱えない（S3 の仕様）。
+    /// 上限を超えたら `UploadPartCopy` の連なりへ切り替える——ダウンロード＋アップロードへ
+    /// 落とすのではなく**サーバー内で完結させる**（数十 GiB の往復を避けるため）。
+    pub async fn copy_object_sized(
+        &self,
+        src_bucket: &str,
+        src_key: &str,
+        dst_bucket: &str,
+        dst_key: &str,
+        size: u64,
+    ) -> Result<(), AppError> {
+        if size <= MAX_SINGLE_COPY_SIZE {
+            self.copy_object(src_bucket, src_key, dst_bucket, dst_key)
+                .await
+        } else {
+            self.copy_object_multipart(src_bucket, src_key, dst_bucket, dst_key, size)
+                .await
+        }
+    }
+
+    /// `UploadPartCopy` による大容量オブジェクトのサーバーサイドコピー。
+    ///
+    /// 失敗したら中断要求を出して破片（未完了のマルチパート）を残さない。
+    async fn copy_object_multipart(
+        &self,
+        src_bucket: &str,
+        src_key: &str,
+        dst_bucket: &str,
+        dst_key: &str,
+        size: u64,
+    ) -> Result<(), AppError> {
+        let part_size = copy_part_size(size);
+        let upload_id = self.create_multipart_upload(dst_bucket, dst_key).await?;
+
+        let mut parts: Vec<(u32, String)> = Vec::new();
+        let mut offset = 0u64;
+        let mut number = 1u32;
+        while offset < size {
+            // 範囲は両端を含むので終端は -1。
+            let end = (offset + part_size).min(size) - 1;
+            match self
+                .upload_part_copy(
+                    src_bucket,
+                    src_key,
+                    dst_bucket,
+                    dst_key,
+                    &upload_id,
+                    number,
+                    (offset, end),
+                )
+                .await
+            {
+                Ok(etag) => parts.push((number, etag)),
+                Err(e) => {
+                    let _ = self
+                        .abort_multipart_upload(dst_bucket, dst_key, &upload_id)
+                        .await;
+                    return Err(e);
+                }
+            }
+            offset = end + 1;
+            number += 1;
+        }
+
+        match self
+            .complete_multipart_upload(dst_bucket, dst_key, &upload_id, &parts)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = self
+                    .abort_multipart_upload(dst_bucket, dst_key, &upload_id)
+                    .await;
+                Err(e)
+            }
         }
     }
 
@@ -520,7 +606,10 @@ impl S3Client {
         if let Some(error) = xml::parse_error(&text) {
             return Err(map_error_response(
                 StatusCode::OK,
-                &format!("<Error><Code>{}</Code><Message>{}</Message></Error>", error.code, error.message),
+                &format!(
+                    "<Error><Code>{}</Code><Message>{}</Message></Error>",
+                    error.code, error.message
+                ),
                 &context,
             ));
         }
@@ -544,6 +633,7 @@ impl S3Client {
 
     /// `UploadPartCopy`。5 GiB を超えるサーバーサイドコピーで使う。
     /// `range` は元オブジェクトのバイト範囲（両端含む）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_part_copy(
         &self,
         src_bucket: &str,
@@ -554,8 +644,7 @@ impl S3Client {
         part_number: u32,
         range: (u64, u64),
     ) -> Result<String, AppError> {
-        let context =
-            format!("PUT /{dst_bucket}/{dst_key}?partNumber={part_number} (copy range)");
+        let context = format!("PUT /{dst_bucket}/{dst_key}?partNumber={part_number} (copy range)");
         let request = S3Request::empty(Method::PUT, Some(dst_bucket), dst_key)
             .query("partNumber", &part_number.to_string())
             .query("uploadId", upload_id)
@@ -568,6 +657,15 @@ impl S3Client {
         xml::parse_copy_result_etag(&body)
             .ok_or_else(|| map_error_response(StatusCode::OK, &body, &context))
     }
+}
+
+/// マルチパートコピーのパートサイズを決める。
+///
+/// 既定は 1 GiB。10,000 パートに収まらないサイズ（10 TiB 超。S3 の最大オブジェクトは
+/// 5 TiB なので実際には来ないが、上限に当たらないことを式として保証しておく）では
+/// `ceil(size / 10000)` へ引き上げる。
+fn copy_part_size(size: u64) -> u64 {
+    COPY_PART_SIZE.max(size.div_ceil(MAX_PARTS))
 }
 
 /// `x-amz-copy-source` の値（`/バケット/キー`。キーはパーセントエンコードする）。
@@ -594,7 +692,9 @@ fn last_modified(response: &reqwest::Response) -> Option<SystemTime> {
         .get(reqwest::header::LAST_MODIFIED)?
         .to_str()
         .ok()?;
-    let timestamp = chrono::DateTime::parse_from_rfc2822(raw.trim()).ok()?.timestamp();
+    let timestamp = chrono::DateTime::parse_from_rfc2822(raw.trim())
+        .ok()?
+        .timestamp();
     (timestamp >= 0).then(|| UNIX_EPOCH + Duration::from_secs(timestamp as u64))
 }
 

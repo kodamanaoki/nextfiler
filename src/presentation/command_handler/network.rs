@@ -5,6 +5,7 @@ use crate::presentation::components::menu;
 use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::ftp_connect_dialog::FtpConnectDialog;
+use crate::presentation::dialogs::s3_connect_dialog::S3ConnectDialog;
 use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
@@ -33,6 +34,9 @@ dispatch_commands! {
     }
     menu::IDM_NET_WEBDAV_CONNECT => {
         Self::handle_webdav_connect(window, state, None, None, None, None, None);
+    }
+    menu::IDM_NET_S3_CONNECT => {
+        Self::handle_s3_connect(window, state, None, None, None, None, None);
     }
 
     menu::IDM_NET_M365_LOGIN => { Self::handle_m365_login(window, state); }
@@ -547,6 +551,86 @@ impl NetworkHandler {
                     host: result.host,
                     port: result.port,
                     user: result.user,
+                    path: result.path,
+                    secure: result.secure,
+                };
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
+            }
+            Err(e) => {
+                show_error(window, &e);
+                LayoutController::restore_active_pane_focus(state);
+            }
+        }
+    }
+
+    /// S3 / S3 互換ストレージへ接続する（#407）。
+    ///
+    /// `initial_*` はアドレスバーで `s3://` / `s3http://` を開こうとして未接続だった場合の
+    /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
+    ///
+    /// WebDAV との違いは 2 点:
+    ///
+    /// - **証明書 TOFU が無い。** 対象が公的 CA の証明書を持つサービス（AWS / Wasabi / R2）
+    ///   なので通常の検証に委ね、自己署名の開発サーバーは平文 `s3http://` を使う。
+    /// - **アクセスキー ID を `VirtualPath` に載せる。** 同じエンドポイントを複数アカウントで
+    ///   使い分けられるようにするため（接続の identity の一部）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_s3_connect(
+        window: HWND,
+        state: &mut WindowState,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_path: Option<&str>,
+        initial_access_key_id: Option<&str>,
+        initial_secure: Option<bool>,
+    ) {
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let Some(result) = S3ConnectDialog::show(
+            window,
+            h_font,
+            initial_host,
+            initial_port,
+            initial_path,
+            initial_access_key_id,
+            initial_secure,
+        ) else {
+            LayoutController::restore_active_pane_focus(state);
+            return;
+        };
+
+        let connections = state.services.s3_connections.clone();
+        let show_error = |window: HWND, e: &crate::domain::error::AppError| {
+            DialogHelper::show_error_message(
+                window,
+                &crate::fl!("s3-connect-error-title"),
+                &crate::fl!("s3-connect-error-failed", message = e.to_string()),
+            );
+        };
+
+        // 資格情報を事前検証する（実際に ListBuckets まで通す）。誤資格情報のまま register
+        // すると、遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・
+        // キャッシュ済みになりうる（WebDAV と同じ判断）。
+        if let Err(e) =
+            connections.probe_auth(&result.host, result.port, result.secure, &result.credential)
+        {
+            show_error(window, &e);
+            LayoutController::restore_active_pane_focus(state);
+            return;
+        }
+
+        match connections.register(
+            &result.host,
+            result.port,
+            result.secure,
+            result.credential,
+            result.save_credentials,
+        ) {
+            Ok(_fs) => {
+                let vpath = crate::domain::virtual_path::VirtualPath::S3 {
+                    host: result.host,
+                    port: result.port,
+                    user: result.access_key_id,
                     path: result.path,
                     secure: result.secure,
                 };

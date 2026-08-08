@@ -202,6 +202,34 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
 
+            // s3:// / s3http:// で未接続なら接続ダイアログへ誘導する（webdav:// と同じ位置づけ）。
+            if (path_str.starts_with("s3://") || path_str.starts_with("s3http://"))
+                && let crate::domain::virtual_path::VirtualPath::S3 {
+                    host,
+                    port,
+                    user,
+                    path,
+                    secure,
+                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
+                && state
+                    .services
+                    .s3_connections
+                    .resolve(&host, port, &user, secure)
+                    .is_err()
+            {
+                use crate::presentation::command_handler::network::NetworkHandler;
+                NetworkHandler::handle_s3_connect(
+                    window,
+                    state,
+                    Some(&host),
+                    Some(port),
+                    Some(path.as_str()),
+                    (!user.is_empty()).then_some(user.as_str()),
+                    Some(secure),
+                );
+                return Some(LRESULT(0));
+            }
+
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
 
@@ -629,6 +657,34 @@ impl KeyboardHandler {
             {
                 use crate::presentation::command_handler::network::NetworkHandler;
                 NetworkHandler::handle_webdav_connect(
+                    window,
+                    state,
+                    Some(&host),
+                    Some(port),
+                    Some(path.as_str()),
+                    (!user.is_empty()).then_some(user.as_str()),
+                    Some(secure),
+                );
+                return Some(LRESULT(0));
+            }
+
+            // s3:// / s3http:// で未接続なら接続ダイアログへ誘導する（同上）。
+            if (target_path.starts_with("s3://") || target_path.starts_with("s3http://"))
+                && let crate::domain::virtual_path::VirtualPath::S3 {
+                    host,
+                    port,
+                    user,
+                    path,
+                    secure,
+                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
+                && state
+                    .services
+                    .s3_connections
+                    .resolve(&host, port, &user, secure)
+                    .is_err()
+            {
+                use crate::presentation::command_handler::network::NetworkHandler;
+                NetworkHandler::handle_s3_connect(
                     window,
                     state,
                     Some(&host),

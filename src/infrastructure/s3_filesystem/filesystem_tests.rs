@@ -68,7 +68,10 @@ fn test_list_root_shows_buckets_as_folders() {
     let fs = fs_for(&server);
     let items = list(&fs, "/");
     assert_eq!(items.len(), 2);
-    assert!(items.iter().all(|i| i.is_dir()), "バケットはフォルダーに見せる");
+    assert!(
+        items.iter().all(|i| i.is_dir()),
+        "バケットはフォルダーに見せる"
+    );
     // 名前順に整える（S3 の返却順に依存しない）。
     assert_eq!(items[0].name, "alpha");
     assert_eq!(items[1].name, "zeta");
@@ -170,8 +173,14 @@ fn test_list_follows_continuation_token() {
 
     let fs = fs_for(&server);
     let names: Vec<String> = list(&fs, "/b").into_iter().map(|i| i.name).collect();
-    assert!(names.contains(&"a.txt".to_string()), "1 ページ目: {names:?}");
-    assert!(names.contains(&"b.txt".to_string()), "2 ページ目: {names:?}");
+    assert!(
+        names.contains(&"a.txt".to_string()),
+        "1 ページ目: {names:?}"
+    );
+    assert!(
+        names.contains(&"b.txt".to_string()),
+        "2 ページ目: {names:?}"
+    );
 }
 
 // ─── get_item ────────────────────────────────────────────────────────
@@ -409,7 +418,10 @@ fn test_copy_without_conflict_does_not_ask() {
         .with_header("Content-Length", "1")
         .create();
     // 宛先は存在しない（HEAD 404 → 一覧も空）。
-    let _dest_head = server.mock("HEAD", "/b/dst/a.txt").with_status(404).create();
+    let _dest_head = server
+        .mock("HEAD", "/b/dst/a.txt")
+        .with_status(404)
+        .create();
     let _dest_list = server
         .mock("GET", "/b")
         .match_query(mockito::Matcher::Any)

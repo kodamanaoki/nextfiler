@@ -65,7 +65,9 @@ fn local_name(raw: &[u8]) -> String {
 
 /// ISO 8601 / RFC 3339（`2009-10-12T17:50:30.000Z`）を [`SystemTime`] へ変換する。
 fn parse_iso8601(text: &str) -> Option<SystemTime> {
-    let timestamp = chrono::DateTime::parse_from_rfc3339(text.trim()).ok()?.timestamp();
+    let timestamp = chrono::DateTime::parse_from_rfc3339(text.trim())
+        .ok()?
+        .timestamp();
     if timestamp >= 0 {
         Some(UNIX_EPOCH + Duration::from_secs(timestamp as u64))
     } else {
@@ -114,9 +116,7 @@ where
     };
 
     loop {
-        let event = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| invalid(&e))?;
+        let event = reader.read_event_into(&mut buf).map_err(|e| invalid(&e))?;
         match event {
             Event::Start(e) => {
                 path.push(local_name(e.name().as_ref()));

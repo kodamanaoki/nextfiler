@@ -41,11 +41,15 @@ fn endpoint(host: &str, port: u16, secure: bool, path_style: bool) -> S3Endpoint
 #[test]
 fn test_default_path_style_by_host() {
     // AWS は virtual-hosted、それ以外は path-style。
-    assert!(!S3Endpoint::default_path_style("s3.ap-northeast-1.amazonaws.com"));
+    assert!(!S3Endpoint::default_path_style(
+        "s3.ap-northeast-1.amazonaws.com"
+    ));
     assert!(!S3Endpoint::default_path_style("s3.amazonaws.com"));
     assert!(S3Endpoint::default_path_style("localhost"));
     assert!(S3Endpoint::default_path_style("minio.internal"));
-    assert!(S3Endpoint::default_path_style("account.r2.cloudflarestorage.com"));
+    assert!(S3Endpoint::default_path_style(
+        "account.r2.cloudflarestorage.com"
+    ));
     // IP 直指定は名前解決できないので必ず path-style。
     assert!(S3Endpoint::default_path_style("192.0.2.10"));
     assert!(S3Endpoint::default_path_style("::1"));
@@ -56,7 +60,10 @@ fn test_default_path_style_by_host() {
 #[test]
 fn test_authority_virtual_hosted_prefixes_the_bucket() {
     let ep = endpoint("s3.amazonaws.com", 443, true, false);
-    assert_eq!(ep.authority(Some("my-bucket")), "my-bucket.s3.amazonaws.com");
+    assert_eq!(
+        ep.authority(Some("my-bucket")),
+        "my-bucket.s3.amazonaws.com"
+    );
     // バケット無し（ListBuckets）はホストのまま。
     assert_eq!(ep.authority(None), "s3.amazonaws.com");
 }
@@ -94,7 +101,10 @@ fn test_request_path_by_addressing_style() {
     assert_eq!(path_style.request_path(None, ""), "/");
 
     let virtual_hosted = endpoint("s3.amazonaws.com", 443, true, false);
-    assert_eq!(virtual_hosted.request_path(Some("b"), "a/k.txt"), "/a/k.txt");
+    assert_eq!(
+        virtual_hosted.request_path(Some("b"), "a/k.txt"),
+        "/a/k.txt"
+    );
     assert_eq!(virtual_hosted.request_path(Some("b"), ""), "/");
 }
 
@@ -428,6 +438,161 @@ async fn test_upload_part_without_etag_is_an_error() {
         .await
         .expect_err("ETag 無しは失敗");
     assert!(err.to_string().contains("ETag"), "got {err}");
+}
+
+// ─── 大容量のサーバーサイドコピー ────────────────────────────────────
+
+/// パートサイズは既定 1 GiB で、**10,000 パートの上限に当たらない**こと。
+#[test]
+fn test_copy_part_size_fits_the_part_limit() {
+    assert_eq!(copy_part_size(1), COPY_PART_SIZE);
+    for size in [
+        6 * 1024 * 1024 * 1024_u64,    // 6 GiB（単一コピーの上限直上）
+        1024 * 1024 * 1024 * 1024,     // 1 TiB
+        5 * 1024 * 1024 * 1024 * 1024, // 5 TiB（S3 の最大オブジェクトサイズ）
+    ] {
+        let part = copy_part_size(size);
+        assert!(part >= COPY_PART_SIZE);
+        assert!(
+            size.div_ceil(part) <= MAX_PARTS,
+            "size {size} needs {} parts of {part} bytes",
+            size.div_ceil(part)
+        );
+    }
+}
+
+/// 5 GiB 以下は単一 `CopyObject`（マルチパートを起こさない）。
+#[tokio::test]
+async fn test_copy_object_sized_uses_single_copy_under_the_limit() {
+    let mut server = mockito::Server::new_async().await;
+    let copy = server
+        .mock("PUT", "/dst/b.txt")
+        .match_query(mockito::Matcher::Missing)
+        .with_status(200)
+        .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        .expect(1)
+        .create_async()
+        .await;
+    let create = server
+        .mock("POST", "/dst/b.txt")
+        .match_query(mockito::Matcher::UrlEncoded("uploads".into(), "".into()))
+        .with_status(200)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    client
+        .copy_object_sized("src", "a.txt", "dst", "b.txt", MAX_SINGLE_COPY_SIZE)
+        .await
+        .unwrap();
+    copy.assert_async().await;
+    create.assert_async().await;
+}
+
+/// **5 GiB 超は `UploadPartCopy` へ切り替える。** 単一 `CopyObject` のままだと
+/// S3 が `InvalidRequest` を返してコピーが必ず失敗する。
+#[tokio::test]
+async fn test_copy_object_sized_switches_to_multipart_over_the_limit() {
+    let mut server = mockito::Server::new_async().await;
+    let _create = server
+        .mock("POST", "/dst/b.bin")
+        .match_query(mockito::Matcher::UrlEncoded("uploads".into(), "".into()))
+        .with_status(200)
+        .with_body("<InitiateMultipartUploadResult><UploadId>UP1</UploadId></InitiateMultipartUploadResult>")
+        .create_async()
+        .await;
+    // 6 GiB を 1 GiB パートで → 6 パート。範囲の両端が隙間なく連なること。
+    let part1 = server
+        .mock("PUT", "/dst/b.bin")
+        .match_query(mockito::Matcher::AllOf(vec![mockito::Matcher::UrlEncoded(
+            "partNumber".into(),
+            "1".into(),
+        )]))
+        .match_header("x-amz-copy-source-range", "bytes=0-1073741823")
+        .with_status(200)
+        .with_body("<CopyPartResult><ETag>\"e1\"</ETag></CopyPartResult>")
+        .expect(1)
+        .create_async()
+        .await;
+    let part2 = server
+        .mock("PUT", "/dst/b.bin")
+        .match_query(mockito::Matcher::AllOf(vec![mockito::Matcher::UrlEncoded(
+            "partNumber".into(),
+            "2".into(),
+        )]))
+        .match_header("x-amz-copy-source-range", "bytes=1073741824-2147483647")
+        .with_status(200)
+        .with_body("<CopyPartResult><ETag>\"e2\"</ETag></CopyPartResult>")
+        .expect(1)
+        .create_async()
+        .await;
+    let _rest = server
+        .mock("PUT", "/dst/b.bin")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<CopyPartResult><ETag>\"eN\"</ETag></CopyPartResult>")
+        .create_async()
+        .await;
+    let complete = server
+        .mock("POST", "/dst/b.bin")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "uploadId".into(),
+            "UP1".into(),
+        ))
+        .with_status(200)
+        .with_body("<CompleteMultipartUploadResult/>")
+        .expect(1)
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    client
+        .copy_object_sized("src", "a.bin", "dst", "b.bin", 6 * 1024 * 1024 * 1024)
+        .await
+        .unwrap();
+
+    part1.assert_async().await;
+    part2.assert_async().await;
+    complete.assert_async().await;
+}
+
+/// マルチパートコピーが途中で失敗したら**中断要求を出して破片を残さない**。
+#[tokio::test]
+async fn test_failed_multipart_copy_aborts() {
+    let mut server = mockito::Server::new_async().await;
+    let _create = server
+        .mock("POST", "/dst/b.bin")
+        .match_query(mockito::Matcher::UrlEncoded("uploads".into(), "".into()))
+        .with_status(200)
+        .with_body("<InitiateMultipartUploadResult><UploadId>UP1</UploadId></InitiateMultipartUploadResult>")
+        .create_async()
+        .await;
+    let _part = server
+        .mock("PUT", "/dst/b.bin")
+        .match_query(mockito::Matcher::Any)
+        .with_status(500)
+        .with_body("<Error><Code>InternalError</Code><Message>boom</Message></Error>")
+        .create_async()
+        .await;
+    let abort = server
+        .mock("DELETE", "/dst/b.bin")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "uploadId".into(),
+            "UP1".into(),
+        ))
+        .with_status(204)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    let err = client
+        .copy_object_sized("src", "a.bin", "dst", "b.bin", 6 * 1024 * 1024 * 1024)
+        .await
+        .expect_err("パートの失敗はコピーの失敗");
+    assert!(err.to_string().contains("InternalError"), "got {err}");
+    abort.assert_async().await;
 }
 
 /// エラー本文の `<Code>` が種別に反映されること（配線の確認。写像自体は error_tests で担保）。

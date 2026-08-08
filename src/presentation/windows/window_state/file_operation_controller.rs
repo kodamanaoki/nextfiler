@@ -608,6 +608,7 @@ mod tests {
         let ftp_connections = crate::infrastructure::ftp_filesystem::FtpConnections::for_test();
         let webdav_connections =
             crate::infrastructure::webdav_filesystem::WebDavConnections::for_test();
+        let s3_connections = crate::infrastructure::s3_filesystem::S3Connections::for_test();
         let services = WindowServices {
             job_manager: None,
             auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
@@ -622,6 +623,7 @@ mod tests {
             sftp_connections: sftp_connections.clone(),
             ftp_connections: ftp_connections.clone(),
             webdav_connections: webdav_connections.clone(),
+            s3_connections: s3_connections.clone(),
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -675,6 +677,7 @@ mod tests {
             sftp_connections.clone(),
             ftp_connections.clone(),
             webdav_connections.clone(),
+            s3_connections.clone(),
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -1094,6 +1097,7 @@ mod tests {
             state.services.sftp_connections.clone(),
             state.services.ftp_connections.clone(),
             state.services.webdav_connections.clone(),
+            state.services.s3_connections.clone(),
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
