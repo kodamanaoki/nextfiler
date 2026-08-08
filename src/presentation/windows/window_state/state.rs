@@ -59,6 +59,9 @@ pub struct WindowServices {
     pub history_manager: Arc<HistoryManager>,
     pub registered_folder_manager: Arc<RegisteredFolderManager>,
     pub config_repository: Option<Arc<dyn ConfigStore>>,
+    /// タグ（#1317）の永続化先（`tags.toml`）。付け外し・タグ定義の変更のたびに保存する。
+    /// `None` はタグ機能が配線されていない（テスト等）。
+    pub tag_repository: Option<Arc<crate::infrastructure::tag_repository::TagRepository>>,
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
     /// 全ペイン/タブのルーターと共有するクラウド FS 保管庫。ログイン/ログアウトで
@@ -283,6 +286,11 @@ pub struct UIState {
 
     /// 進行中のオーバーレイ走査（#479）。同じディレクトリへ二重にワーカーを起こさないための印。
     pub overlay_scan: super::overlay_controller::OverlayScanState,
+
+    /// ファイルタグ（#1317）の色表と付与ストア。各リストモデルへ差した `TagDecorator` が
+    /// ここを共有参照する。色はテーマ再適用（`LayoutController::apply_theme_all`）が組み直し、
+    /// 付与は `TagManager` が持つので、付け外ししてもモデルの作り直しは要らない。
+    pub tags: crate::presentation::itemviews::tag_badges::TagState,
 
     /// 進行中のリンク項目（`.lnk` / `.url`）参照先解決ジョブ（#1054）。`(投入元ペイン, JobId)`。
     ///

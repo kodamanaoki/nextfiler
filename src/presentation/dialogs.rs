@@ -27,6 +27,7 @@ pub mod shortcut_help_dialog;
 pub mod smb_connect_dialog;
 pub mod smb_connections_dialog;
 pub mod sync_preview_dialog;
+pub mod tag_manage_dialog;
 pub mod timestamp_dialog;
 pub mod user_command_edit_dialog;
 pub mod webdav_connect_dialog;

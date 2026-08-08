@@ -72,6 +72,9 @@ pub const MODIFIED: ColumnId = ColumnId("modified");
 /// クラウド同期状態列（#1105）。値は非同期のロール解決（`RoleKind::SyncStatus`）で埋まるため
 /// `ItemRoles` には対応フィールドが無い。既定非表示。
 pub const STATUS: ColumnId = ColumnId("status");
+/// タグ列（`ItemRoles.tags_text`, #1317）。値は同期的に引けるが、供給元は FS の外
+/// （タグストア）なので `RowDecorator` が `ItemRoles` へ埋める。既定非表示。
+pub const TAGS: ColumnId = ColumnId("tags");
 /// 場所列（`ItemRoles.location_text`）。検索結果（`search://`）表示時のみ現れる自動軸（#653）。
 pub const LOCATION: ColumnId = ColumnId("location");
 
@@ -138,6 +141,22 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         // 1 アイテムごとにシェルのプロパティストアを開くため、既定では出さない（#1105）。
         default_visible: false,
         resolved_role: Some(RoleKind::SyncStatus),
+    },
+    ColumnDef {
+        id: TAGS,
+        label_key: "label-col-tags",
+        default_width: 160,
+        right_aligned: false,
+        // ソート対象外。値は「付いているタグ名を定義順に連ねた文字列」で、辞書順に並べても
+        // 意味のある順序にならない（先頭タグが同じ行の中では 2 番目のタグ名で並ぶ）。タグで
+        // まとめて見たいときは横断集約ビュー（#1318）が受け持つ。
+        sort_role: None,
+        value: |r| &r.tags_text,
+        toggleable: true,
+        // タグを 1 つも使っていない利用者には空列にしかならないので、既定では出さない。
+        default_visible: false,
+        // 値は同期的に引ける（タグストアはメモリ上）。非同期解決の経路は通らない。
+        resolved_role: None,
     },
     ColumnDef {
         id: LOCATION,
@@ -271,7 +290,7 @@ mod tests {
 
     #[test]
     fn column_index_is_unique_and_bounded_by_the_registry() {
-        let ids = [NAME, SIZE, TYPE, MODIFIED, STATUS, LOCATION];
+        let ids = [NAME, SIZE, TYPE, MODIFIED, STATUS, TAGS, LOCATION];
         let mut seen = Vec::new();
         for id in ids {
             let index = column_index(id).expect("組み込み列は必ず引ける");
@@ -286,21 +305,25 @@ mod tests {
 
     #[test]
     fn toggleable_columns_are_canonical_base_set() {
-        // トグル可能列は Name→Size→Type→Modified→Status の正準順、場所列は含まない（#836/#653）。
+        // トグル可能列は Name→Size→Type→Modified→Status→Tags の正準順、場所列は
+        // 含まない（#836 / #653 / #1317）。
         let cols: Vec<ColumnId> = toggleable_columns().collect();
-        assert_eq!(cols, vec![NAME, SIZE, TYPE, MODIFIED, STATUS]);
+        assert_eq!(cols, vec![NAME, SIZE, TYPE, MODIFIED, STATUS, TAGS]);
         assert!(!cols.contains(&LOCATION));
     }
 
     /// 既定表示はトグル可能列より狭い。「状態」列（#1105）は 1 アイテムごとの I/O を伴うため、
-    /// メニューには並ぶが最初は出ない。
+    /// 「タグ」列（#1317）はタグを使っていなければ空列にしかならないため、メニューには並ぶが
+    /// 最初は出ない。
     #[test]
-    fn default_columns_exclude_the_status_column() {
+    fn default_columns_exclude_the_status_and_tags_columns() {
         let defaults: Vec<ColumnId> = default_columns().collect();
         assert_eq!(defaults, vec![NAME, SIZE, TYPE, MODIFIED]);
         let toggleable: Vec<ColumnId> = toggleable_columns().collect();
-        assert!(toggleable.contains(&STATUS));
-        assert!(!defaults.contains(&STATUS));
+        for hidden in [STATUS, TAGS] {
+            assert!(toggleable.contains(&hidden), "{hidden:?}");
+            assert!(!defaults.contains(&hidden), "{hidden:?}");
+        }
         // 既定集合はトグル可能列の部分集合で、正準順も保つ。
         assert!(defaults.iter().all(|c| toggleable.contains(c)));
     }
@@ -309,7 +332,9 @@ mod tests {
     #[test]
     fn only_the_status_column_is_resolved_asynchronously() {
         assert_eq!(resolved_role(STATUS), Some(RoleKind::SyncStatus));
-        for id in [NAME, SIZE, TYPE, MODIFIED, LOCATION] {
+        // タグ（#1317）は供給元が FS の外だが、値はメモリ上のストアから同期で引ける
+        // （`RowDecorator` が `ItemRoles` へ埋める）ので非同期解決の経路は通らない。
+        for id in [NAME, SIZE, TYPE, MODIFIED, TAGS, LOCATION] {
             assert_eq!(resolved_role(id), None, "{id:?}");
         }
     }

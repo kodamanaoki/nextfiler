@@ -4,6 +4,9 @@ menu-unregister-folder = Remove from Bookmarks(&B)
 menu-pin-add = Pin to Sidebar(&P)
 menu-pin-remove = Remove Pin(&P)
 menu-show-registered-folders = Bookmarks(&L)
+menu-tags-submenu = Ta&gs
+menu-tags-manage = Manage Tags...
+menu-tags-empty = No tags
 toast-folder-registered = Added to bookmarks
 toast-folder-unregistered = Removed from bookmarks
 toast-pinned-added = Pinned to sidebar
@@ -391,6 +394,24 @@ dialog-timestamp-modified = Change modified
 dialog-timestamp-accessed = Change accessed
 dialog-attr-target-multiple = {$count} items
 
+# File tags (#641 / #1317)
+dialog-tags-title = Manage Tags
+dialog-tags-label-name = Name
+dialog-tags-label-color = Color
+dialog-tags-btn-add = Add
+dialog-tags-btn-update = Update
+dialog-tags-btn-delete = Delete
+dialog-tags-btn-close = Close
+dialog-tags-delete-confirm-title = Delete Tag
+dialog-tags-delete-confirm = Delete the tag "{ $name }". It will be removed from { $count } item(s). Continue?
+tag-color-red = Red
+tag-color-orange = Orange
+tag-color-yellow = Yellow
+tag-color-green = Green
+tag-color-blue = Blue
+tag-color-purple = Purple
+tag-color-gray = Gray
+
 dialog-registered-folders-title = Bookmarks
 dialog-registered-folders-btn-go = Go
 dialog-registered-folders-btn-move = Move
@@ -632,6 +653,7 @@ label-col-size = Size
 label-col-type = Type
 label-col-modified = Modified
 label-col-status = Status
+label-col-tags = Tags
 label-col-location = Location
 
 # Cloud sync status values (System.StorageProviderState)

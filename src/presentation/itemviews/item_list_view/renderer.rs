@@ -209,10 +209,21 @@ fn draw_shell_overlay(
 /// 行オーバーレイ/バッジ（#887）をアイコン枠 `(ix, iy, iw, ih)` の隅へ描く。List/Grid 共通。
 ///
 /// `overlays` が空（既定）なら即 return し、現行描画と完全に一致する。状態オーバーレイ（#479）・
-/// フォルダ比較マーク（#861）は [`RowDecorator`](crate::application::item_model::RowDecorator) が
-/// この描画リストを [`ItemRoles::overlays`](crate::application::item_model::ItemRoles::overlays) へ
-/// 積むだけで表示される。新しい見た目を足すときは [`OverlayKind`] にバリアントを追加し、下の
-/// `match` に 1 アームを加える。
+/// タグ（#1317）・フォルダ比較マーク（#861）は
+/// [`RowDecorator`](crate::application::item_model::RowDecorator) がこの描画リストを
+/// [`ItemRoles::overlays`](crate::application::item_model::ItemRoles::overlays) へ積むだけで
+/// 表示される。新しい見た目を足すときは [`OverlayKind`] にバリアントを追加し、下の `match` に
+/// 1 アームを加える。
+///
+/// # 同じ隅に複数来たとき（#1317）
+///
+/// タグは 1 アイテムに何個でも付くので、隅ごとに 1 個という前提では足りない。同じ隅のバッジは
+/// **少しずつずらして重ねる**（Finder のリスト表示と同じ見え方）。全部を横に並べないのは、詳細
+/// 表示のアイコン枠が 16 論理 px しかなく、2 個目で隣の領域へはみ出すため。
+///
+/// **アイコン枠に収まる個数までしか描かない。** 溢れたぶんは黙って落ちるので、
+/// 付いているタグの全体は「タグ」列とインフォチップ（#896）が受け持つ——バッジは
+/// 「何か付いている」ことと主要な 1 つの色を伝えるところまでを担当する。
 #[allow(clippy::too_many_arguments)]
 fn draw_overlays(
     hdc: windows::Win32::Graphics::Gdi::HDC,
@@ -223,44 +234,79 @@ fn draw_overlays(
     ih: i32,
     dpi: u32,
 ) {
-    use crate::application::item_model::{OverlayCorner, OverlayKind};
+    use crate::application::item_model::OverlayCorner;
     if overlays.is_empty() {
         return;
     }
     // バッジ径は 96dpi 基準 9px を DPI スケール。アイコン枠が小さくても最低 4px は確保する。
     let diameter = (9 * dpi as i32 / 96).max(4);
-    for ov in overlays {
+    // 重ねる間隔。径の 1/3 なら、3 個並べても径 + 2 段 ≒ 15px で 16px の枠に収まる。
+    let step = (diameter / 3).max(2);
+
+    for corner in [
+        OverlayCorner::TopLeft,
+        OverlayCorner::TopRight,
+        OverlayCorner::BottomLeft,
+        OverlayCorner::BottomRight,
+    ] {
+        let in_corner: Vec<_> = overlays.iter().filter(|ov| ov.corner == corner).collect();
+        if in_corner.is_empty() {
+            continue;
+        }
         // 隅にバッジ中心を置き、アイコン端へわずかに食い込ませる（Explorer のオーバーレイ流儀）。
-        let (cx, cy) = match ov.corner {
+        let (cx, cy) = match corner {
             OverlayCorner::TopLeft => (ix, iy),
             OverlayCorner::TopRight => (ix + iw, iy),
             OverlayCorner::BottomLeft => (ix, iy + ih),
             OverlayCorner::BottomRight => (ix + iw, iy + ih),
         };
-        let left = cx - diameter / 2;
-        let top = cy - diameter / 2;
-        match ov.kind {
-            OverlayKind::Dot { color } => unsafe {
-                let brush = CreateSolidBrush(COLORREF(color));
-                let old_brush = SelectObject(hdc, brush.into());
-                // 視認性のため 1px の縁取り（背景・アイコンに紛れないよう）。まずはテーマ非依存の
-                // 白固定とする（塗り色でコントラストを出す前提の中立な縁）。#479/#861 が比較/状態色を
-                // 本格運用する際は、ここを `state.palette` 由来のテーマ追従色へ差し替える余地がある。
-                let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF_FFFF));
-                let old_pen = SelectObject(hdc, pen.into());
-                let _ = windows::Win32::Graphics::Gdi::Ellipse(
-                    hdc,
-                    left,
-                    top,
-                    left + diameter,
-                    top + diameter,
-                );
-                SelectObject(hdc, old_pen);
-                SelectObject(hdc, old_brush);
-                let _ = DeleteObject(pen.into());
-                let _ = DeleteObject(brush.into());
-            },
+        // 枠幅に収まる個数だけ。1 個目は隅そのものなので必ず描く。
+        let fits = (iw / step + 1).max(1) as usize;
+        let drawn = in_corner.len().min(fits);
+        // ずらす向きは隅の側による（右隅なら内側＝左へ）。
+        let dx = match corner {
+            OverlayCorner::TopLeft | OverlayCorner::BottomLeft => step,
+            OverlayCorner::TopRight | OverlayCorner::BottomRight => -step,
+        };
+        // 後ろから描く＝先頭のバッジが最前面に来る。積む側は重要な順に積めばよい。
+        for i in (0..drawn).rev() {
+            let left = cx + dx * i as i32 - diameter / 2;
+            let top = cy - diameter / 2;
+            draw_overlay_badge(hdc, in_corner[i], left, top, diameter);
         }
+    }
+}
+
+/// バッジ 1 個を `(left, top)` から `diameter` 角の枠へ描く。
+fn draw_overlay_badge(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    overlay: &crate::application::item_model::RowOverlay,
+    left: i32,
+    top: i32,
+    diameter: i32,
+) {
+    use crate::application::item_model::OverlayKind;
+    match overlay.kind {
+        OverlayKind::Dot { color } => unsafe {
+            let brush = CreateSolidBrush(COLORREF(color));
+            let old_brush = SelectObject(hdc, brush.into());
+            // 視認性のため 1px の縁取り（背景・アイコンに紛れないよう）。まずはテーマ非依存の
+            // 白固定とする（塗り色でコントラストを出す前提の中立な縁）。重ねて描くときは、
+            // この縁が隣のバッジとの境目も兼ねる。
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF_FFFF));
+            let old_pen = SelectObject(hdc, pen.into());
+            let _ = windows::Win32::Graphics::Gdi::Ellipse(
+                hdc,
+                left,
+                top,
+                left + diameter,
+                top + diameter,
+            );
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+            let _ = DeleteObject(pen.into());
+            let _ = DeleteObject(brush.into());
+        },
     }
 }
 

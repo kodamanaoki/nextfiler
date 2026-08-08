@@ -1,6 +1,6 @@
 use crate::presentation::components::menu;
 use crate::presentation::windows::window_state::{
-    NavigationController, RolesController, StatusUiController, TreeController,
+    NavigationController, RolesController, StatusUiController, TagController, TreeController,
     UserCommandController,
 };
 use crate::presentation::windows::window_state::{
@@ -33,6 +33,12 @@ dispatch_commands! {
         // `TPM_RETURNCMD` で同期に id を受け取るが、実行はこの経路と同じ関数へ合流する。
         if let Some(index) = menu::user_cmd_index(id_val) {
             UserCommandController::run_by_index(state, index);
+            return Some(LRESULT(0));
+        }
+        // ファイルタグの付与/解除（#1317）。これも固定 id ではなくタグ一覧の並び順に振った
+        // 動的帯なので、index へ戻して同じ一覧を引く。
+        if let Some(index) = menu::tag_cmd_index(id_val) {
+            TagController::handle_toggle_tag(state, index, window);
             return Some(LRESULT(0));
         }
         let active_idx = state.ui.pane_manager.active_pane_index;
@@ -261,6 +267,10 @@ dispatch_commands! {
 
     menu::IDM_TOGGLE_PINNED_ITEM => {
         FileOperationController::handle_toggle_pinned_item(state, window);
+    }
+
+    menu::IDM_TAGS_MANAGE => {
+        TagController::handle_manage_tags(state, window);
     }
 
     menu::IDM_UNPIN => {

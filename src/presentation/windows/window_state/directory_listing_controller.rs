@@ -26,6 +26,9 @@ struct RowDecorators {
     /// アイテム状態オーバーレイ（#479）。表示するフォルダーが決まらないと装飾器を作れないため、
     /// ここでは共有ハンドルだけ持ち、[`into_vec`](RowDecorators::into_vec) で組み立てる。
     overlay_badges: crate::presentation::itemviews::overlay_badges::OverlayBadgeState,
+    /// ファイルタグ（#1317）。表示するロケーションから行の正規 URL を組むため、状態
+    /// オーバーレイと同じく共有ハンドルだけ持つ。
+    tags: crate::presentation::itemviews::tag_badges::TagState,
 }
 
 impl RowDecorators {
@@ -35,6 +38,7 @@ impl RowDecorators {
             cut: state.ui.clipboard.decorator(),
             file_colors: state.ui.file_colors.decorator(),
             overlay_badges: state.ui.overlay_badges.clone(),
+            tags: state.ui.tags.clone(),
         }
     }
 
@@ -44,8 +48,12 @@ impl RowDecorators {
     /// 色分けを先、切り取り薄表示を後に置く。両者が触る `ItemRoles` のフィールドは
     /// `text_color` と `dimmed` で重ならない（隠しファイルと切り取りはどちらも `dimmed` を
     /// 立てるだけで、消し合わない）ため結果は順序に依らないが、「地の色 → その上の状態表現」
-    /// という読み順に合わせておく。状態オーバーレイは `overlays` しか触らないので、
-    /// どこへ置いても他の 2 つと干渉しない。
+    /// という読み順に合わせておく。状態オーバーレイとタグは `overlays`（と `tags_text`）しか
+    /// 触らないので、どこへ置いても他と干渉しない。
+    ///
+    /// **タグを状態オーバーレイより先に積む**。両者は別の隅を使うので重ならないが、renderer は
+    /// 同じ隅のバッジを「先頭が最前面」で描く。タグ同士が重なったときに前へ出るのは定義順の
+    /// 先頭であってほしいので、積む順も定義順に合わせておく。
     fn into_vec(
         self,
         path: &VirtualPath,
@@ -53,6 +61,7 @@ impl RowDecorators {
         vec![
             std::sync::Arc::new(self.file_colors),
             std::sync::Arc::new(self.cut),
+            std::sync::Arc::new(self.tags.decorator(path.clone())),
             std::sync::Arc::new(self.overlay_badges.decorator(
                 crate::presentation::itemviews::overlay_badges::dir_key(path),
             )),

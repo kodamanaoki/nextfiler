@@ -1,6 +1,7 @@
 mod ancestry;
 mod cloud_file_systems;
 mod filesystem_router;
+mod item_location;
 mod navigation_history;
 mod path_resolver;
 mod scheme_provider;
@@ -10,6 +11,7 @@ mod sharing_url_resolver;
 pub use ancestry::ancestor_chain;
 pub use cloud_file_systems::CloudFileSystems;
 pub use filesystem_router::FileSystemRouter;
+pub use item_location::item_canonical_url;
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::PathResolver;
 pub use scheme_registry::{

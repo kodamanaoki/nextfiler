@@ -61,20 +61,12 @@ impl NavigationController {
     /// アクティブペインでフォーカス中のディレクトリ項目を、ピン留め/登録フォルダー管理が
     /// 保存・照合に使う正規 URL として返す（#657 レビュー）。
     ///
-    /// - `pinned://` 一覧: `item.path` が実体ロケーション（ローカルは絶対パス、クラウドは
-    ///   正規 URL）なので、それを正規化して返す。カレント（疑似ルート）との `join` は
-    ///   `"pinned://\名前"` のようなゴミパスになるため使わない。
-    /// - Google Drive / Box 一覧: 項目は ID アドレス型。`join(&name)` は表示名を ID として
-    ///   連結してしまう（API が 404 を返す）ため、`item.path` の ID から child を作る
-    ///   （ダブルクリックのナビゲーションと同じ規則）。
-    /// - シェル/その他のセクション見出し（`drives://` / `cloud://` / `wsl://`）のカレント:
-    ///   対象外（`None`）。これらの一覧項目は `join` で子を導出できず（`"drives://\C:"` の
-    ///   ようなゴミパスになる）、判定はスキームレジストリ（`is_section_root`）へ委ねるので
-    ///   セクションが増えてもここは変更不要（#658）。
-    ///
-    /// フォーカスが無い・項目がディレクトリでない場合も `None`。
+    /// 導出そのものは
+    /// [`item_canonical_url`](crate::application::navigator::item_canonical_url) に閉じている
+    /// （合成一覧・フラット ID のクラウド・セクション見出しの扱いはそちらの doc を参照）。
+    /// ここが足すのは「アクティブペインのフォーカス項目」という取り出しと、**ディレクトリに
+    /// 限る**という絞り込みだけ。フォーカスが無い・項目がディレクトリでない場合は `None`。
     pub fn focused_dir_canonical_url(state: &WindowState, pane_index: usize) -> Option<String> {
-        use crate::presentation::utils;
         let tab = state.ui.pane_manager.panes[pane_index].active_tab();
         let lv = tab.list_view.as_ref()?;
         let index = lv.get_focused_item_index()?;
@@ -86,35 +78,7 @@ impl NavigationController {
             return None;
         }
         let current = state.ui.pane_manager.panes[pane_index].get_current_path();
-        if utils::is_pinned_root(current) {
-            return Some(VirtualPath::from_string(&item.path.to_string_lossy()).to_canonical_url());
-        }
-        if current.is_shell()
-            || matches!(current, VirtualPath::Physical(p)
-                if crate::application::navigator::is_section_root(&p.to_string_lossy()))
-        {
-            return None;
-        }
-        let child = match current {
-            VirtualPath::GoogleDrive { .. } => {
-                let file_id_cow = item.path.to_string_lossy();
-                let file_id = file_id_cow
-                    .strip_prefix("gdrive://")
-                    .unwrap_or(&file_id_cow);
-                current
-                    .google_drive_child(file_id, &item.name)
-                    .unwrap_or_else(|| VirtualPath::from_string(&file_id_cow))
-            }
-            VirtualPath::Box { .. } => {
-                let file_id_cow = item.path.to_string_lossy();
-                let file_id = file_id_cow.strip_prefix("box://").unwrap_or(&file_id_cow);
-                current
-                    .box_child(file_id, &item.name)
-                    .unwrap_or_else(|| VirtualPath::from_string(&file_id_cow))
-            }
-            _ => current.join(&item.name),
-        };
-        Some(child.to_canonical_url())
+        crate::application::navigator::item_canonical_url(current, &item)
     }
 
     /// パス指定での非同期ナビゲーション（フォルダを開く / アドレスバー Enter / メニュー Open 等）。
