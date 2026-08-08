@@ -223,7 +223,7 @@ src/
 │   │   ├── sharepoint_site_dialog.rs # SharePoint サイト入力
 │   │   ├── smb_connect_dialog.rs / smb_connections_dialog.rs # SMB 接続
 │   │   ├── sftp_connect_dialog.rs / ftp_connect_dialog.rs / webdav_connect_dialog.rs # 接続型FS
-│   │   ├── settings_dialog.rs     # 設定ダイアログ（+ settings_dialog/ パネル群）
+│   │   ├── settings_dialog.rs     # 設定ダイアログ（+ settings_dialog/category/ パネル群）
 │   │   ├── registered_folder_dialog.rs # 登録フォルダー編集
 │   │   ├── file_operation_dialog.rs  # コピー/移動/削除パス入力
 │   │   ├── file_progress_dialog.rs   # ファイル操作進捗
