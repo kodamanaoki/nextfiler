@@ -1362,10 +1362,12 @@ mod tests {
 
     /// クラウドの存在確認は **UI スレッドで走らせない**（#1198 / #1206 と同じ禁じ手）。
     ///
-    /// 判定も祖先探索もワーカー側で終える。同期実装ならその場でフォールバックの列挙が投入される
-    /// ので、戻った直後に `in_flight_listing` が空であることで非同期性を検出できる。あわせて、
-    /// **消えた自分 → 親 の順に問い合わせて打ち切る**ことをチャネルで観測する（「何も起きない」
-    /// 実装が緑になるのを防ぐ）。
+    /// 判定も祖先探索もワーカー側で終える。**問い合わせを実行したスレッドを直接見る。**
+    /// `in_flight_listing` の空だけを見ていても足りない——結果の適用は `post_app_message` 越しで、
+    /// テストの `HWND` は null なので、同期に走らせる実装でも状態の差として現れない（実測）。
+    ///
+    /// あわせて **消えた自分 → 親 の順に問い合わせて打ち切る**ことも見る（「何も起きない」実装や
+    /// 祖先探索を UI スレッドへ戻す実装が緑になるのを防ぐ）。
     #[test]
     fn cloud_existence_probe_walks_ancestors_on_a_worker() {
         let mut state = create_test_state();
@@ -1380,14 +1382,23 @@ mod tests {
         );
         assert!(
             !in_flight_listing(&state),
-            "確認は背景で走るべきで、その場でフォールバック列挙は投入されない"
+            "その場でフォールバック列挙は投入されない"
         );
 
-        assert_eq!(next_probe(&rx), PathBuf::from("id3"), "まず自分を確かめる");
+        let ui_thread = std::thread::current().id();
+        let own = next_probe(&rx);
+        assert_eq!(own.path, PathBuf::from("id3"), "まず自分を確かめる");
+        assert_ne!(own.thread, ui_thread, "判定を UI スレッドで走らせない");
+
+        let parent = next_probe(&rx);
         assert_eq!(
-            next_probe(&rx),
+            parent.path,
             PathBuf::from("id1"),
-            "消えていたら祖先探索もワーカー側で続ける"
+            "消えていたら祖先探索も続ける"
+        );
+        assert_ne!(
+            parent.thread, ui_thread,
+            "祖先探索も UI スレッドへ戻さない（1 段ごとにサービスへ往復する）"
         );
     }
 

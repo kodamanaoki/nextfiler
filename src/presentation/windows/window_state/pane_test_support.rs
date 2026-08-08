@@ -479,10 +479,22 @@ pub(crate) fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
 /// [`AppError::PathNotFound`]: crate::domain::error::AppError::PathNotFound
 /// [`folder_existence::is_in_flight`]: super::folder_existence::is_in_flight
 pub(crate) struct ProbingFileSystem {
-    calls: std::sync::Mutex<std::sync::mpsc::Sender<PathBuf>>,
+    calls: std::sync::Mutex<std::sync::mpsc::Sender<Probe>>,
     missing: Vec<String>,
     /// 握られている間 `get_item` を待たせるゲート。
     gate: Arc<std::sync::Mutex<()>>,
+}
+
+/// [`ProbingFileSystem`] が受けた 1 件の存在確認。
+///
+/// `thread` を運ぶのは「**UI スレッドで確かめていない**」を実測するため。呼び出しの有無や
+/// 順序だけを見ていると、判定を同期で走らせる実装（#1198 / #1206 で潰した禁じ手）が緑のまま
+/// 通る——結果の適用は `post_app_message` 越しで、テストの `HWND` は null だから何も起きず、
+/// 状態の差として現れない。
+#[derive(Debug)]
+pub(crate) struct Probe {
+    pub(crate) path: PathBuf,
+    pub(crate) thread: std::thread::ThreadId,
 }
 
 impl crate::domain::FileSystem for ProbingFileSystem {
@@ -507,7 +519,10 @@ impl crate::domain::FileSystem for ProbingFileSystem {
             .calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .send(path.to_path_buf());
+            .send(Probe {
+                path: path.to_path_buf(),
+                thread: std::thread::current().id(),
+            });
         if self.missing.contains(&path.to_string_lossy().to_string()) {
             return Err(crate::domain::error::AppError::PathNotFound(
                 path.to_string_lossy().to_string(),
@@ -526,7 +541,7 @@ pub(crate) fn probing_fs(
     missing: &[&str],
 ) -> (
     Arc<ProbingFileSystem>,
-    std::sync::mpsc::Receiver<PathBuf>,
+    std::sync::mpsc::Receiver<Probe>,
     ProbeGate,
 ) {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -543,7 +558,7 @@ pub(crate) fn probing_fs(
 }
 
 /// ワーカーが投げた存在確認を 1 件受け取る。届かなければタイムアウトで落ちる。
-pub(crate) fn next_probe(rx: &std::sync::mpsc::Receiver<PathBuf>) -> PathBuf {
+pub(crate) fn next_probe(rx: &std::sync::mpsc::Receiver<Probe>) -> Probe {
     rx.recv_timeout(std::time::Duration::from_secs(10))
         .expect("ワーカーが存在確認を投げるはず")
 }

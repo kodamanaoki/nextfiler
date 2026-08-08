@@ -1627,7 +1627,7 @@ mod tests {
         );
 
         assert_eq!(
-            next_probe(&rx),
+            next_probe(&rx).path,
             PathBuf::from("id3"),
             "空の一覧が返っただけでは健在の証明にならないので、項目自身を確かめる"
         );
@@ -1715,7 +1715,7 @@ mod tests {
             },
         );
 
-        assert_eq!(next_probe(&rx), PathBuf::from("id3"));
+        assert_eq!(next_probe(&rx).path, PathBuf::from("id3"));
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
             "自分が消えただけならエラーは出さず祖先へ移る"
