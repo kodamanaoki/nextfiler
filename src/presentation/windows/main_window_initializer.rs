@@ -38,6 +38,13 @@ impl MainWindowInitializer {
         state.ui.tree_view_state.resolved_role_handles.clear();
         state.ui.tree_view_state.in_flight_expansions.clear();
         state.ui.tree_view_state.in_flight_role_jobs.clear();
+        // ノードハンドル依存の台帳はここで全部捨てる。再取得の記録（#1306）だけ残すと、
+        // 現在 URL が同じままクラウド構成を再構築したときに `reload_target` が一致して
+        // クリアされず、**再利用された数値ハンドル**が別ノードの「取り直し済み」として
+        // 扱われて必要な Reload が抑止される（レビュー指摘）。
+        state.ui.tree_view_state.reload_target = None;
+        state.ui.tree_view_state.reloaded_ancestors.clear();
+        state.ui.tree_view_state.pending_parent_reload = None;
 
         // ノード 1 件分の仕様: 表示名・パス・VirtualPath・初期 iIcon・
         // アイコン確定済みでロール解決対象から外すか（SVG カスタム/疑似パス #477）。

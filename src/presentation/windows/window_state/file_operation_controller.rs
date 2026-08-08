@@ -125,7 +125,7 @@ impl FileOperationController {
             CompletionRoute::GenericNoRefresh => LayoutController::restore_focus(state),
             // `Dedicated` は冒頭で早期 return 済み。ここへは来ない。
             CompletionRoute::Generic | CompletionRoute::Dedicated => {
-                Self::refresh_ui_after_op(state, window)
+                Self::refresh_ui_after_op(state, window, Some((job_id, op_type)))
             }
         }
 
@@ -194,7 +194,11 @@ impl FileOperationController {
         state.ui.progress_rate = Default::default();
     }
 
-    pub(self) fn refresh_ui_after_op(state: &mut WindowState, hwnd: HWND) {
+    pub(self) fn refresh_ui_after_op(
+        state: &mut WindowState,
+        hwnd: HWND,
+        completed: Option<(crate::application::job_manager::JobId, usize)>,
+    ) {
         let _ = NavigationController::refresh_all_panes(state);
         // ファイル操作後はパス不変でもツリー内容が変わり得るため、強制再同期する。
         crate::presentation::panels::PanelHost::reload(state, hwnd);
@@ -202,7 +206,7 @@ impl FileOperationController {
         // （#537）のある FS はイベントで差分が入るが、クラウド・接続型 FS には監視が無く、
         // 作成・削除・移動がツリーへ反映されないままになる（#1306）。監視を持たない FS の
         // ときだけ、カレントフォルダーの子を非同期で取り直す。
-        super::TreeController::reload_unwatched_current_folders(state, hwnd);
+        super::TreeController::reload_unwatched_current_folders(state, hwnd, completed);
         LayoutController::restore_focus(state);
     }
 

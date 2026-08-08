@@ -77,8 +77,14 @@ impl FileOperationController {
     {
         // 投入直前にセットされた操作ラベルを取り出し、採番された JobId に紐付ける。
         let label = state.ui.current_op_label.take();
+        // 操作元は**投入時にしか分からない**（#1306）。ツリーの選択ノードを対象にした操作は
+        // そのノード自身を消す/差し替えることがあり、完了後に親を取り直さないとノードが
+        // 残る。完了時のフォーカスで判定すると、投入後にユーザーが一覧へフォーカスを移した
+        // だけで取りこぼす（逆に一覧の操作を誤ってツリー由来と読むこともある）。
+        let tree_parent = TreeController::tree_selected_parent_vpath(state);
         let job_id = state.services.job_manager.as_ref().and_then(f);
         if let Some(id) = job_id {
+            state.ui.tree_view_state.pending_parent_reload = tree_parent.map(|vpath| (id, vpath));
             state.ui.processing_tasks_count += 1;
             if let Some(label) = label {
                 state.ui.pending_op_labels.insert(id, label);
@@ -2878,7 +2884,9 @@ impl FileOperationController {
             );
         }
 
-        Self::refresh_ui_after_op(state, window);
+        // ここは同期実行の後始末で、完了通知（job_id / op_type）を持たない経路。
+        // ツリー由来の投入記録は消費しない（対応するジョブの完了で消費される）。
+        Self::refresh_ui_after_op(state, window, None);
     }
 }
 
