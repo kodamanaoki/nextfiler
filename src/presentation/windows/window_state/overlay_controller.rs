@@ -5,6 +5,14 @@
 //! ひとつで SMB が 47 秒ブロックした #1198 と同じ理由で、UI スレッドから呼んではならない。
 //! 結果は [`AppMessage::OverlayStatesScanned`] で戻し、UI スレッドは表へ入れて描き直すだけ。
 //!
+//! # 走査の単位はフォルダー
+//!
+//! 結果は `dir_key` をキーに保持していてペインには依らないので、同じフォルダーを何ペインが
+//! 表示していても**投入は 1 本**にする。そのぶん対象の項目は、そのフォルダーを表示している
+//! **全ペインぶんを合併**する。1 ペインの一覧だけを見ると、別のペインだけが再列挙されて新しい
+//! 項目を持っている場合（片方だけ F5 した直後など）にその項目が走査対象から外れ、そのペインの
+//! 行にだけバッジが出ない。
+//!
 //! # 同じフォルダーへ二重に走らせない（ただし要求は捨てない）
 //!
 //! 走査を起こす経路は「列挙の完了」「起動直後」「テーマ/設定の再適用」の 3 つあり、短い間に
@@ -27,7 +35,8 @@
 //! どのみち中断できない。移動した後に届いた結果は [`OverlayController::handle_scanned`] が
 //! **受け取ってから捨てる**（表示中でないディレクトリの結果は入れない）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::WindowState;
@@ -104,10 +113,36 @@ impl OverlayController {
     /// **列挙が確定した後に呼ぶこと**（`apply_items_to_pane` の末尾）。走査はモデルが持つ
     /// 全項目（絞り込みで隠れているものも含む）に対して行うので、途中の一覧に対して呼ぶと
     /// その時点の項目ぶんしか状態が載らない。
+    pub fn refresh_for_pane(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let dir = pane.active_tab().navigator.get_current_path().clone();
+        Self::refresh_dir(state, &dir);
+    }
+
+    /// 表示中の各フォルダーの状態を背景で集める。
+    ///
+    /// 起動直後（HWND 確定後）とテーマ/設定の再適用から呼ぶ。設定でバッジを後から有効にした
+    /// ときも、次のフォルダー移動を待たずに出る。
+    pub fn refresh_all_panes(state: &mut WindowState) {
+        for dir in Self::distinct_active_dirs(state) {
+            Self::refresh_dir(state, &dir);
+        }
+    }
+
+    /// 1 フォルダーぶんの走査を起こす。**走査の単位はペインではなくフォルダー**。
+    ///
+    /// 走査結果は `dir_key` をキーに保持していてペインには依らないので、同じフォルダーを
+    /// 何ペインが表示していても投入は 1 本でよい（畳まないと、2 本目が毎回 `pending` を立てて
+    /// 結果を捨てて走らせ直す往復が終わらない）。そのぶん**対象の項目は、そのフォルダーを
+    /// 表示している全ペインぶんを合併する**——1 ペインの一覧だけを見ると、別のペインだけが
+    /// 再列挙されて新しい項目を持っている場合にその項目が走査対象から外れ、そのペインの行に
+    /// だけバッジが出ない（PR#1300 レビュー 3 巡目）。
     ///
     /// 次のいずれかなら何もしない: バッジが無効（設定オフ・ハイコントラスト）／プロバイダ
-    /// 未登録／一覧が空／同じフォルダーを走査中。
-    pub fn refresh_for_pane(state: &mut WindowState, pane_index: usize) {
+    /// 未登録／結果の届け先が未確定／一覧が空／同じフォルダーを走査中。
+    fn refresh_dir(state: &mut WindowState, dir: &VirtualPath) {
         if !state.ui.overlay_badges.is_active() || state.services.overlay_providers.is_empty() {
             return;
         }
@@ -116,38 +151,58 @@ impl OverlayController {
         let Some(hwnd) = state.ui.main_window else {
             return;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
-        };
-        let tab = pane.active_tab();
-        let dir = tab.navigator.get_current_path().clone();
-        let key = dir_key(&dir);
+        let key = dir_key(dir);
         // **一覧を集める前に**印を取る。走査を起こす経路は重なって呼ばれるので、抑止される側で
         // 全項目のクローンだけ作って捨てることになる（巨大フォルダーでは UI スレッドの無駄）。
         let Some(ticket) = state.ui.overlay_scan.begin(&key) else {
             return; // 同じフォルダーを走査中。
         };
-        let Some(lv) = tab.list_view.as_ref() else {
-            return;
-        };
-        // 絞り込み（#642）で隠れている項目も含めて集める。隠れているだけの項目に状態を載せて
-        // おかないと、絞り込みを解いた瞬間だけバッジの無い一覧が出る。
-        let mut items: Vec<FileItem> = Vec::new();
-        lv.for_each_unfiltered_item(&mut |item| items.push(item.clone()));
+        let items = Self::items_shown_in(state, &key);
         if items.is_empty() {
             return; // `ticket` はここで落ち、印も下りる。
         }
 
         let registry = Arc::clone(&state.services.overlay_providers);
-        Self::spawn_scan(registry, dir, items, key, ticket, hwnd.0 as isize);
+        Self::spawn_scan(registry, dir.clone(), items, key, ticket, hwnd.0 as isize);
     }
 
-    /// 全ペインへ [`refresh_for_pane`](Self::refresh_for_pane) を掛ける。
+    /// `key` のフォルダーを表示している全ペインのアクティブタブの項目を合併する。
     ///
-    /// 起動直後（HWND 確定後）とテーマ/設定の再適用から呼ぶ。設定でバッジを後から有効にした
-    /// ときも、次のフォルダー移動を待たずに出る。
-    pub fn refresh_all_panes(state: &mut WindowState) {
-        Self::refresh_panes(state, None);
+    /// 絞り込み（#642）で隠れている項目も含めて集める。隠れているだけの項目に状態を載せて
+    /// おかないと、絞り込みを解いた瞬間だけバッジの無い一覧が出る。
+    ///
+    /// 重複はパスで畳む。同じフォルダーを表示していてもモデルの新しさはペインごとに違いうる
+    /// （片方だけ F5 した直後など）ので、**どれか 1 つを選ぶのではなく全部を足す**。
+    fn items_shown_in(state: &WindowState, key: &str) -> Vec<FileItem> {
+        let mut by_path: HashMap<PathBuf, FileItem> = HashMap::new();
+        for pane in &state.ui.pane_manager.panes {
+            let tab = pane.active_tab();
+            if dir_key(tab.navigator.get_current_path()) != key {
+                continue;
+            }
+            let Some(lv) = tab.list_view.as_ref() else {
+                continue;
+            };
+            lv.for_each_unfiltered_item(&mut |item| {
+                by_path
+                    .entry(item.path.clone())
+                    .or_insert_with(|| item.clone());
+            });
+        }
+        by_path.into_values().collect()
+    }
+
+    /// アクティブタブが表示しているフォルダー（重複なし）。走査の投入単位。
+    fn distinct_active_dirs(state: &WindowState) -> Vec<VirtualPath> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut dirs = Vec::new();
+        for pane in &state.ui.pane_manager.panes {
+            let dir = pane.active_tab().navigator.get_current_path();
+            if seen.insert(dir_key(dir)) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
     }
 
     /// 走査を背景スレッドで走らせ、結果を [`AppMessage::OverlayStatesScanned`] で戻す。
@@ -203,7 +258,7 @@ impl OverlayController {
             return;
         }
         if superseded {
-            Self::refresh_panes_showing(state, &scanned_dir);
+            Self::refresh_dir_by_key(state, &scanned_dir);
             return;
         }
         state
@@ -216,43 +271,19 @@ impl OverlayController {
         Self::invalidate_views_showing(state, &scanned_dir);
     }
 
-    /// `dir` を表示しているペインへ走査を掛け直す。走査中に来た再列挙の要求を、走り終えた後に
+    /// `key` のフォルダーへ走査を掛け直す。走査中に来た再列挙の要求を、走り終えた後に
     /// 消化するための入口。
-    fn refresh_panes_showing(state: &mut WindowState, dir: &str) {
-        Self::refresh_panes(state, Some(dir));
-    }
-
-    /// 走査を掛ける。`only_dir` を渡すとそのフォルダーを表示するペインだけが対象。
     ///
-    /// **同じフォルダーを表示するペインは 1 つに畳む。** 畳まないと、2 ペインが同じフォルダーを
-    /// 表示しているときに 2 本目の要求が毎回 `pending` を立て、完了のたびに結果を捨てて走らせ
-    /// 直す——という終わらない往復になる（PR#1300 レビュー）。走査結果は `dir_key` をキーに
-    /// 保持していてペインには依らないので、1 本で足りる。描き直しは
-    /// [`invalidate_views_showing`](Self::invalidate_views_showing) が同じフォルダーの全ペインへ
-    /// 掛かる。
-    ///
-    /// 対象のペイン番号を先に集めてから回すのは、[`refresh_for_pane`](Self::refresh_for_pane) が
-    /// `state` を可変借用するため。
-    fn refresh_panes(state: &mut WindowState, only_dir: Option<&str>) {
-        for pane_index in Self::panes_to_scan(state, only_dir) {
-            Self::refresh_for_pane(state, pane_index);
-        }
-    }
-
-    /// 走査を掛けるペインを選ぶ。フォルダーごとに先頭の 1 ペインだけを返す。
-    fn panes_to_scan(state: &WindowState, only_dir: Option<&str>) -> Vec<usize> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut targets = Vec::new();
-        for (index, pane) in state.ui.pane_manager.panes.iter().enumerate() {
-            let key = dir_key(pane.active_tab().navigator.get_current_path());
-            if only_dir.is_some_and(|dir| key != dir) {
-                continue;
-            }
-            if seen.insert(key) {
-                targets.push(index);
-            }
-        }
-        targets
+    /// 掛け直しは 1 本（[`refresh_dir`](Self::refresh_dir)）で、対象の項目はそのフォルダーを
+    /// 表示している全ペインぶんの合併になる。
+    fn refresh_dir_by_key(state: &mut WindowState, key: &str) {
+        let Some(dir) = Self::distinct_active_dirs(state)
+            .into_iter()
+            .find(|dir| dir_key(dir) == key)
+        else {
+            return; // どのペインも表示していない（呼び出し側が確認済みなので通常は来ない）。
+        };
+        Self::refresh_dir(state, &dir);
     }
 
     /// いずれかのペイン・タブが今表示しているフォルダーの [`dir_key`] 一式。
@@ -465,16 +496,53 @@ mod tests {
         assert_eq!(decorate_in(&badges, &here, &items[0]).overlays.len(), 1);
     }
 
-    /// 同じフォルダーを表示するペインは 1 つに畳んで走査すること（PR#1300 レビュー 2 巡目）。
+    /// 走査の単位はペインではなくフォルダーであること（PR#1300 レビュー 2 巡目）。
     ///
     /// 畳まないと、2 ペインが同じフォルダーを表示しているときに 2 本目の要求が毎回 `pending` を
     /// 立て、完了のたびに結果を捨てて走らせ直す往復が終わらない（結果が一度も適用されないまま
-    /// `git` を回し続ける）。
+    /// `git` を回し続ける）。別々のフォルダーなら畳まないことも同時に見る（畳みすぎの逆向きの
+    /// 守り）。
     #[test]
-    fn panes_showing_the_same_folder_are_scanned_once() {
+    fn one_scan_per_folder_not_per_pane() {
+        use crate::application::navigator::NavKind;
         use crate::presentation::windows::window_state::pane_test_support::{
-            create_test_state, push_second_pane,
+            create_test_state, nav_commit, push_second_pane,
         };
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state); // 2 ペインとも `C:\`
+        assert_eq!(state.ui.pane_manager.panes.len(), 2);
+        assert_eq!(
+            OverlayController::distinct_active_dirs(&state).len(),
+            1,
+            "同じフォルダーの 2 ペインへ二重に走査を掛けている"
+        );
+
+        let fs = state.services.file_system.clone();
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(nav_commit("D:\\work", fs, NavKind::Push));
+        assert_eq!(
+            OverlayController::distinct_active_dirs(&state).len(),
+            2,
+            "別フォルダーのペインまで畳んでいる"
+        );
+    }
+
+    /// 走査の対象は、そのフォルダーを表示している**全ペインの項目の合併**であること
+    /// （PR#1300 レビュー 3 巡目）。
+    ///
+    /// どれか 1 ペインの一覧だけを見ると、別のペインだけが再列挙されて新しい項目を持っている
+    /// 場合（片方だけ F5 した直後など）にその項目が走査対象から外れ、そのペインの行にだけ
+    /// バッジが出ない。しかも保留の印は消えているので、次の更新まで直らない。
+    #[test]
+    fn the_scan_covers_items_from_every_pane_showing_the_folder() {
+        use crate::presentation::windows::window_state::DirectoryListingController;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_mock_list_view, create_test_state, push_second_pane,
+        };
+        use crate::tests::mocks::ui_mock::MockListView;
 
         let mut state = create_test_state();
         push_second_pane(&mut state); // 2 ペインとも `C:\`
@@ -484,41 +552,27 @@ mod tests {
                 .navigator
                 .get_current_path(),
         );
-        assert_eq!(state.ui.pane_manager.panes.len(), 2);
 
-        assert_eq!(
-            OverlayController::panes_to_scan(&state, None),
-            vec![0],
-            "同じフォルダーの 2 ペインへ二重に走査を掛けている"
+        // ペイン 0 は再列挙前の一覧、ペイン 1 だけが新しい項目を持っている。
+        attach_mock_list_view(&mut state);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view =
+            Some(Box::new(MockListView::new()));
+        let old = vec![item("C:", "old.txt")];
+        let fresh = vec![item("C:", "old.txt"), item("C:", "brand-new.txt")];
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, old, None, true)
+            .expect("ペイン 0 の一覧");
+        DirectoryListingController::apply_items_to_pane(&mut state, 1, fresh, None, true)
+            .expect("ペイン 1 の一覧");
+
+        let names: HashSet<String> = OverlayController::items_shown_in(&state, &here)
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        assert!(
+            names.contains("brand-new.txt"),
+            "新しい項目を持つペインの一覧が走査対象から外れている: {names:?}"
         );
-        assert_eq!(
-            OverlayController::panes_to_scan(&state, Some(&here)),
-            vec![0],
-            "再走査でも二重に掛けている"
-        );
-        // 別フォルダーを指定すれば対象は無い。
-        assert!(OverlayController::panes_to_scan(&state, Some("file://C:\\other")).is_empty());
-    }
-
-    /// 別々のフォルダーを表示するペインは、それぞれ走査すること（畳みすぎの逆向きの守り）。
-    #[test]
-    fn panes_showing_different_folders_are_all_scanned() {
-        use crate::presentation::windows::window_state::pane_test_support::{
-            create_test_state, push_second_pane,
-        };
-
-        use crate::application::navigator::NavKind;
-        use crate::presentation::windows::window_state::pane_test_support::nav_commit;
-
-        let mut state = create_test_state();
-        push_second_pane(&mut state);
-        let fs = state.services.file_system.clone();
-        state.ui.pane_manager.panes[1]
-            .active_tab_mut()
-            .navigator
-            .begin_navigation(nav_commit("D:\\work", fs, NavKind::Push));
-
-        assert_eq!(OverlayController::panes_to_scan(&state, None), vec![0, 1]);
+        assert!(names.contains("old.txt"), "{names:?}");
     }
 
     /// 表示中のフォルダーの結果を入れるついでに、誰も見ていないフォルダーの結果を落とすこと。
