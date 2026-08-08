@@ -278,7 +278,9 @@ mod tests {
         assert_eq!(loaded, TagSnapshot::default());
         assert_eq!(failure, Some(TagLoadFailure::Parse));
 
-        let backup = repo.preserve_if_unreadable(failure).expect("退避できるはず");
+        let backup = repo
+            .preserve_if_unreadable(failure)
+            .expect("退避できるはず");
         assert_eq!(backup, dir.path().join("tags.toml.invalid"));
         assert_eq!(
             fs::read_to_string(&backup).unwrap(),
@@ -378,6 +380,9 @@ color = "red"
         let (dir, repo) = temp_repo();
         repo.save(&sample()).expect("保存できるはず");
         let text = fs::read_to_string(dir.path().join("tags.toml")).unwrap();
-        assert!(text.contains(&format!("version = {CURRENT_TAGS_VERSION}")), "{text}");
+        assert!(
+            text.contains(&format!("version = {CURRENT_TAGS_VERSION}")),
+            "{text}"
+        );
     }
 }

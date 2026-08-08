@@ -122,8 +122,8 @@ mod tests {
             matches!(search, VirtualPath::Search { .. }),
             "検索 URL として解釈されること: {search:?}"
         );
-        let url = item_canonical_url(&search, &item("a.txt", r"C:\work\sub\a.txt"))
-            .expect("検索結果");
+        let url =
+            item_canonical_url(&search, &item("a.txt", r"C:\work\sub\a.txt")).expect("検索結果");
         assert_eq!(url, physical(r"C:\work\sub\a.txt").to_canonical_url());
     }
 
@@ -145,8 +145,7 @@ mod tests {
         let current = VirtualPath::Box {
             segments: vec![("0".into(), "Box".into())],
         };
-        let url =
-            item_canonical_url(&current, &item("report.docx", "box://99887")).expect("Box");
+        let url = item_canonical_url(&current, &item("report.docx", "box://99887")).expect("Box");
         assert!(url.contains("99887"), "{url}");
     }
 

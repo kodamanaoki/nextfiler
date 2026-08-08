@@ -135,9 +135,9 @@ pub fn show(parent: HWND, store: &Arc<TagManager>, h_font: HFONT) -> bool {
 
     DialogHelper::run_modal_loop(parent, handle);
 
+    // `Rc::from_raw` で所有権を取り戻してから読む（取り戻さないと生成側の 1 個が漏れる）。
     let state = unsafe { Rc::from_raw(state_ptr) };
-    let changed = state.borrow().changed;
-    changed
+    state.borrow().changed
 }
 
 struct DialogState {
@@ -277,7 +277,10 @@ impl DialogState {
             }
         }
         if let Ok(combo) = unsafe { GetDlgItem(Some(window), ID_COMBO_COLOR) } {
-            let pos = TagColor::ALL.iter().position(|c| *c == tag.color).unwrap_or(0);
+            let pos = TagColor::ALL
+                .iter()
+                .position(|c| *c == tag.color)
+                .unwrap_or(0);
             unsafe {
                 let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(pos)), None);
             }

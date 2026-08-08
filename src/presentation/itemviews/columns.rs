@@ -337,7 +337,10 @@ mod tests {
         for id in toggleable_columns() {
             let cmd = toggle_command_id(id)
                 .unwrap_or_else(|| panic!("{id:?} にメニューのコマンド id が無い"));
-            assert!(!seen.contains(&cmd), "{id:?} のコマンド id が他の列と衝突している");
+            assert!(
+                !seen.contains(&cmd),
+                "{id:?} のコマンド id が他の列と衝突している"
+            );
             seen.push(cmd);
         }
         // トグルできない列（場所列）はコマンドを持たない。

@@ -337,7 +337,11 @@ mod tests {
                 .iter()
                 .map(|(_, l, d)| if dark { *d } else { *l })
                 .collect();
-            assert_eq!(used.len(), DEFAULT_COLORS.len(), "同じ色を 2 つが使っている");
+            assert_eq!(
+                used.len(),
+                DEFAULT_COLORS.len(),
+                "同じ色を 2 つが使っている"
+            );
         }
     }
 

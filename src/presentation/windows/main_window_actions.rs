@@ -125,12 +125,7 @@ fn tags_submenu(
     } else {
         for (index, tag) in tags[..shown].iter().enumerate() {
             let checked = TagController::all_selected_have(state, &tag.id);
-            builder = builder.add_check_item(
-                menu::TAG_CMD_FIRST + index,
-                &tag.name,
-                checked,
-                true,
-            );
+            builder = builder.add_check_item(menu::TAG_CMD_FIRST + index, &tag.name, checked, true);
         }
     }
     Some(
@@ -612,7 +607,8 @@ impl MainWindowActions {
         //
         // 分岐側（`command_handler::view`）だけは `dispatch_commands!` がリテラル id を要求する
         // ため列ごとのままだが、その抜けは `every_command_id_reaches_a_handler` が捕まえる。
-        let mut builder = builder.with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+        let mut builder =
+            builder.with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
         for id in columns::toggleable_columns() {
             let Some(cmd) = columns::toggle_command_id(id) else {
                 continue;

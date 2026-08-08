@@ -341,10 +341,7 @@ mod tests {
             color: TagColor::Red,
         };
         let mut assignments = HashMap::new();
-        assignments.insert(
-            r"C:\work\a.txt".to_string(),
-            vec![TagId::new("t1")],
-        );
+        assignments.insert(r"C:\work\a.txt".to_string(), vec![TagId::new("t1")]);
         mgr.load_state(TagSnapshot {
             tags: vec![tag],
             assignments,
