@@ -177,6 +177,29 @@ pub fn column_def(id: ColumnId) -> Option<&'static ColumnDef> {
     BUILTIN_COLUMNS.iter().find(|d| d.id == id)
 }
 
+/// トグル可能列 ↔ ヘッダーの列選択メニューのコマンド id（#836 / #1105 / #1317）。
+///
+/// ヘッダーメニューはまだレジストリ非駆動で、項目を列ごとに手で並べている（#887 の「未対応」）。
+/// **`toggleable: true` にしただけでは列は出せない**——メニュー項目とコマンド分岐が無ければ、
+/// 利用者はその列を一生表示できない。対応をここへ 1 か所に集め、
+/// `every_toggleable_column_has_a_menu_command` が抜けを赤にする。
+///
+/// メニュー構築側（`main_window_actions`）はこの表を引いて項目を作る。コマンド分岐
+/// （`command_handler::view`）は `dispatch_commands!` がリテラル id を要求するため個別のままだが、
+/// そちらの抜けは `every_command_id_reaches_a_handler` が捕まえる。
+pub fn toggle_command_id(id: ColumnId) -> Option<usize> {
+    use crate::presentation::components::menu;
+    match id {
+        NAME => Some(menu::IDM_VIEW_COL_NAME),
+        SIZE => Some(menu::IDM_VIEW_COL_SIZE),
+        TYPE => Some(menu::IDM_VIEW_COL_TYPE),
+        MODIFIED => Some(menu::IDM_VIEW_COL_MODIFIED),
+        STATUS => Some(menu::IDM_VIEW_COL_STATUS),
+        TAGS => Some(menu::IDM_VIEW_COL_TAGS),
+        _ => None,
+    }
+}
+
 /// config 文字列から列 ID を復元する（[`ColumnId::as_str`] の逆）。未知文字列は `None`。
 pub fn column_by_config_str(s: &str) -> Option<ColumnId> {
     BUILTIN_COLUMNS.iter().find(|d| d.id.0 == s).map(|d| d.id)
@@ -301,6 +324,25 @@ mod tests {
         // 全列を数え上げている（レジストリへ列を足したらこのテストも足す）。
         assert_eq!(seen.len(), column_count());
         assert_eq!(column_index(ColumnId("bogus")), None);
+    }
+
+    /// トグル可能列には必ずメニューのコマンド id がある（#1317）。
+    ///
+    /// `toggleable: true` にしただけでは列は出せない——ヘッダーメニューの項目とコマンド分岐が
+    /// 無ければ、利用者はその列を一生表示できない。レジストリへ 1 行足しただけで満足すると
+    /// 「定義はあるのに出せない列」が静かに増えるので、ここで赤にする。
+    #[test]
+    fn every_toggleable_column_has_a_menu_command() {
+        let mut seen = Vec::new();
+        for id in toggleable_columns() {
+            let cmd = toggle_command_id(id)
+                .unwrap_or_else(|| panic!("{id:?} にメニューのコマンド id が無い"));
+            assert!(!seen.contains(&cmd), "{id:?} のコマンド id が他の列と衝突している");
+            seen.push(cmd);
+        }
+        // トグルできない列（場所列）はコマンドを持たない。
+        assert_eq!(toggle_command_id(LOCATION), None);
+        assert_eq!(toggle_command_id(ColumnId("bogus")), None);
     }
 
     #[test]

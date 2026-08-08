@@ -605,44 +605,26 @@ impl MainWindowActions {
         let Ok(builder) = MenuBuilder::new_popup() else {
             return;
         };
-        // NOTE(#887): 列選択メニューはまだレジストリ非駆動。項目（ラベル `fl!` + `IDM_VIEW_COL_*` +
-        // 対応する `command_handler::view` の分岐）を列ごとに手で並べている。トグル可能な列を新設する
-        // ときはここも手編集が要る。将来 #836 の可視カラム拡張時に `columns::toggleable_columns()` を
-        // 走査してメニューを組み立てる形へ寄せると、列追加がテーブル 1 行で完結するようになる。
-        let builder = builder
-            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
-            // Name は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
-            .add_check_item(
-                menu::IDM_VIEW_COL_NAME,
-                &crate::fl!("label-col-name"),
-                true,
-                false,
-            )
-            .add_check_item(
-                menu::IDM_VIEW_COL_SIZE,
-                &crate::fl!("label-col-size"),
-                has(columns::SIZE),
-                true,
-            )
-            .add_check_item(
-                menu::IDM_VIEW_COL_TYPE,
-                &crate::fl!("label-col-type"),
-                has(columns::TYPE),
-                true,
-            )
-            .add_check_item(
-                menu::IDM_VIEW_COL_MODIFIED,
-                &crate::fl!("label-col-modified"),
-                has(columns::MODIFIED),
-                true,
-            )
-            // クラウド同期状態（#1105）。既定非表示なので、初期状態はチェック無し。
-            .add_check_item(
-                menu::IDM_VIEW_COL_STATUS,
-                &crate::fl!("label-col-status"),
-                has(columns::STATUS),
-                true,
-            );
+        // 列選択メニューはレジストリ（`columns::toggleable_columns`）を走査して組む（#1317）。
+        // 以前は項目を列ごとに手で並べていたため、`toggleable: true` の列を足してもここを
+        // 直し忘れると「定義はあるのに一生表示できない列」ができた。ラベルは動的キー解決
+        // （`tr`）で、コマンド id は `columns::toggle_command_id` が単一ソース。
+        //
+        // 分岐側（`command_handler::view`）だけは `dispatch_commands!` がリテラル id を要求する
+        // ため列ごとのままだが、その抜けは `every_command_id_reaches_a_handler` が捕まえる。
+        let mut builder = builder.with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+        for id in columns::toggleable_columns() {
+            let Some(cmd) = columns::toggle_command_id(id) else {
+                continue;
+            };
+            let label = columns::column_def(id)
+                .map(|d| crate::infrastructure::i18n::tr(d.label_key))
+                .unwrap_or_default();
+            // 名前列は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
+            let required = id == columns::NAME;
+            builder = builder.add_check_item(cmd, &label, required || has(id), !required);
+        }
+        let builder = builder;
 
         unsafe {
             if let Ok(cmd) = builder.show_popup(hwnd_target, point.x, point.y) {
