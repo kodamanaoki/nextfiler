@@ -23,6 +23,15 @@ pub struct TreeViewState {
     pub ignore_selection_change: bool,
     pub item_map: HashMap<NodeHandle, VirtualPath>,
     pub pending_selection_path: Option<VirtualPath>,
+    /// 「ロード済みの祖先を再取得した」記録の対象となる遷移先（正規 URL, #1306）。
+    /// 遷移先が変わると [`reloaded_ancestors`](Self::reloaded_ancestors) を捨てる。
+    pub reload_target: Option<String>,
+    /// 現在の遷移先に対して既に子を取り直した祖先ノード（#1306）。
+    ///
+    /// 監視の無い FS では「ロード済みの親の下に、取り付け後に作られた子」がツリーへ現れない
+    /// ため、祖先チェーンの補完で取り直す。ただし取り直しても現れない子（非表示設定の隠し
+    /// フォルダー等）があるので、同じ遷移先では 1 ノード 1 回に抑えて往復の無限ループを断つ。
+    pub reloaded_ancestors: std::collections::HashSet<NodeHandle>,
     /// 実行中のツリー展開ジョブ ID。node → JobId。
     /// - 二重ロード防止: 新規投入時に既存エントリがあれば `request_cancel(old_id)` で
     ///   旧ジョブを止め、新ジョブで上書きする。

@@ -28,6 +28,20 @@ fn site_display_name(site_url: &str) -> &str {
     site_url.rsplit('/').next().unwrap_or(site_url)
 }
 
+/// ツリーノードの子取得をどこまで許すか（#1306）。
+///
+/// 既定の [`ChildLoad::IfMissing`] は「未ロードのときだけ取りに行く」で、▶ の遅延ロードと
+/// 再展開の二重取得防止に要る。[`ChildLoad::Reload`] は**ロード済みでも取り直す**。
+/// ディレクトリ監視（#537）を持たない FS——クラウド・接続型 FS・アーカイブ——では、
+/// フォルダーの中身が変わってもイベントが来ないため、こちらでしか追従できない。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChildLoad {
+    /// 未ロードのときだけ子を取得する。
+    IfMissing,
+    /// ロード済みでも子を取り直す。
+    Reload,
+}
+
 pub struct TreeController;
 
 impl TreeController {
@@ -99,6 +113,15 @@ impl TreeController {
         // 前回の非同期待ち状態をリセットしてから再開始する
         state.ui.tree_view_state.pending_selection_path = None;
 
+        // 遷移先が変わったら「ロード済み祖先の再取得」の記録を捨てる（#1306）。記録は
+        // 同一の遷移先に対する再取得を 1 ノードあたり 1 回に抑える無限ループ止めなので、
+        // 別の場所へ移ったら効力を失わせる。
+        let reload_target = current_vpath.to_canonical_url();
+        if state.ui.tree_view_state.reload_target.as_deref() != Some(reload_target.as_str()) {
+            state.ui.tree_view_state.reload_target = Some(reload_target);
+            state.ui.tree_view_state.reloaded_ancestors.clear();
+        }
+
         if state.ui.tree_view_state.view.is_some() {
             state.ui.tree_view_state.ignore_selection_change = true;
 
@@ -120,12 +143,35 @@ impl TreeController {
                         && let Some(h_parent) =
                             Self::find_tree_item_by_virtual_path(state, &parent_path)
                     {
-                        Self::populate_tree_children(
-                            state,
-                            hwnd,
-                            h_parent,
-                            &parent_path.to_path_buf(),
-                        );
+                        // 親が**ロード済みなのに遷移先の子が居ない**なら、その子は取り付け後に
+                        // 作られたもの。ディレクトリ監視（#537）のある FS ならイベントで足されるが、
+                        // クラウド・接続型 FS・アーカイブには監視が無く、ここで取り直さない限り
+                        // ツリーに永久に現れない（#1306）。
+                        //
+                        // ただし取り直しても現れない子はある（隠しフォルダーを非表示設定のまま
+                        // 開いた場合など）。再取得 → 完了 → 再同期 → また再取得、の往復が
+                        // 終わらなくなるので、同じ遷移先に対しては 1 ノード 1 回だけにする。
+                        let loaded = state
+                            .ui
+                            .tree_view_state
+                            .view
+                            .as_ref()
+                            .is_some_and(|tv| tv.is_node_loaded(h_parent));
+                        let first_reload =
+                            state.ui.tree_view_state.reloaded_ancestors.insert(h_parent);
+                        if !loaded || first_reload {
+                            Self::load_tree_children(
+                                state,
+                                hwnd,
+                                h_parent,
+                                &parent_path.to_path_buf(),
+                                if loaded {
+                                    ChildLoad::Reload
+                                } else {
+                                    ChildLoad::IfMissing
+                                },
+                            );
+                        }
                         async_load_triggered = true;
                     }
 
@@ -330,14 +376,17 @@ impl TreeController {
         node: NodeHandle,
         fs: Arc<dyn FileSystem>,
         path: PathBuf,
+        load: ChildLoad,
     ) {
         // 既に子をロード済みなら何もしない（ネイティブ TreeView の「ダミー子あり」判定の置換）。
+        // `Reload` はこのガードを外す——外部で内容が変わった可能性を前提にした要求なので、
+        // 「ロード済み」は取りに行かない理由にならない（#1306）。
         let needs_load = if let Some(tv) = &state.ui.tree_view_state.view {
             !tv.is_node_loaded(node)
         } else {
             return;
         };
-        if !needs_load {
+        if !needs_load && load == ChildLoad::IfMissing {
             return;
         }
         // #835: 展開する親フォルダーの per-folder「隠しファイル表示」を解決し、リストペインと同じ
@@ -416,11 +465,40 @@ impl TreeController {
 
     /// 指定されたツリー項目の子要素を Concurrent レーンのジョブとして非同期に読み込む。
     /// 完了後、`AppMessage::TreeExpandComplete` メッセージで UI スレッドに通知する。
+    ///
+    /// 未ロードのときだけ取得する（▶ の遅延ロード）。ロード済みでも取り直したい場合は
+    /// [`reload_tree_children`](Self::reload_tree_children) を使う。
     pub fn populate_tree_children(
         state: &mut WindowState,
         hwnd: HWND,
         h_item: NodeHandle,
         path: &Path,
+    ) {
+        Self::load_tree_children(state, hwnd, h_item, path, ChildLoad::IfMissing);
+    }
+
+    /// [`populate_tree_children`](Self::populate_tree_children) と同じ経路で、**ロード済みでも
+    /// 子を取り直す**（#1306）。
+    ///
+    /// ディレクトリ監視（#537）を持たない FS ではフォルダーの中身が変わってもイベントが
+    /// 来ないため、ツリーの追従はこの明示的な再取得だけが担う。同期列挙する
+    /// [`refresh_tree_path`](Self::refresh_tree_path) と違って展開ジョブ（Concurrent レーン）
+    /// 経由なので、クラウドの往復で UI スレッドが止まらない。
+    pub fn reload_tree_children(
+        state: &mut WindowState,
+        hwnd: HWND,
+        h_item: NodeHandle,
+        path: &Path,
+    ) {
+        Self::load_tree_children(state, hwnd, h_item, path, ChildLoad::Reload);
+    }
+
+    fn load_tree_children(
+        state: &mut WindowState,
+        hwnd: HWND,
+        h_item: NodeHandle,
+        path: &Path,
+        load: ChildLoad,
     ) {
         // SharePoint 親ノードは登録済みサイトを同期的に展開する
         let path_str = path.to_string_lossy();
@@ -429,7 +507,7 @@ impl TreeController {
         // ルート解決と同じ section_spec レジストリから構築する（配線集約 #664）。
         if let Some(spec) = crate::application::navigator::section_spec_for(&path_str) {
             let fs = (spec.make_fs)(&state.services.file_system, &state.services.cloud_fs);
-            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf(), load);
             return;
         }
         if path_str == SHAREPOINT_ROOT_PATH {
@@ -524,7 +602,7 @@ impl TreeController {
                 .service_type()
                 .and_then(|s| state.services.cloud_fs.fs_for_service(s))
             {
-                Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+                Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf(), load);
             }
             return;
         }
@@ -534,7 +612,7 @@ impl TreeController {
             VirtualPath::SharePoint { .. }
         ) {
             if let Some(fs) = state.services.cloud_fs.sharepoint() {
-                Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+                Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf(), load);
             }
             return;
         }
@@ -556,7 +634,7 @@ impl TreeController {
             };
             match state.services.cloud_fs.fs_for_service(service) {
                 Some(fs) => {
-                    Self::spawn_tree_expansion_job(state, h_item, fs, vp.to_fs_path());
+                    Self::spawn_tree_expansion_job(state, h_item, fs, vp.to_fs_path(), load);
                 }
                 // 未ログイン: 確認ダイアログ → 承諾なら認証起動。ダミー子はそのまま残す。
                 None => Self::confirm_and_run_login(state, hwnd, service),
@@ -569,7 +647,7 @@ impl TreeController {
         } else {
             state.services.file_system.clone()
         };
-        Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+        Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf(), load);
     }
 
     /// `TreeExpansionJob` から届いた子要素リストをツリーに挿入する。
@@ -605,7 +683,26 @@ impl TreeController {
 
         // 結果が Err（キャンセル/IO 失敗）の場合は空 Vec として扱い、ダミー削除のみ実行する
         // （旧 std::thread::spawn 実装の `Err(_) => Vec::new()` と同じ挙動）。
-        let dirs = result.unwrap_or_default();
+        //
+        // ただし**既に子が付いているノードの取り直し**（#1306 の `ChildLoad::Reload`）が失敗した
+        // ときは何もしない。空 Vec を当てると、通信断・認証切れ・権限エラーのたびに「見えていた
+        // サブツリーが一斉に消える」実害になる。子が無い状態からの遅延ロードでは空 Vec と
+        // 同義なので、従来の挙動はそのまま残る。
+        let dirs = match result {
+            Ok(items) => items,
+            Err(_) => {
+                let has_children = state
+                    .ui
+                    .tree_view_state
+                    .view
+                    .as_ref()
+                    .is_some_and(|tv| !tv.node_children(h_item).is_empty());
+                if has_children {
+                    return;
+                }
+                Vec::new()
+            }
+        };
 
         // アイテムが削除されていたら無視
         if !state.ui.tree_view_state.item_map.contains_key(&h_item) {
@@ -890,6 +987,55 @@ impl TreeController {
             .is_some_and(|tv| tv.is_node_loaded(h_item));
         if loaded {
             Self::refresh_tree_path(state, path);
+        }
+    }
+
+    /// ファイル操作の完了後、**ディレクトリ監視（#537）を持たない FS** を開いているペインの
+    /// カレントフォルダーについて、ツリーの当該ノードがロード済みなら子を取り直す（#1306）。
+    ///
+    /// ローカルは監視が新規作成・削除・改名を差分でツリーへ反映する（#549）が、クラウド・
+    /// 接続型 FS には監視が無く、操作でフォルダー構成が変わってもツリーが古いまま残る。
+    /// 追従の入口はここ 1 箇所——`sync_tree_with_current_path` はカレントノード自身を
+    /// populate しない規約（#659 / 実機指摘 #11）なので、そちらでは拾えない。
+    ///
+    /// 対象は「操作の影響が及びうる表示中フォルダー」＝各ペインのカレント。両ペインが同じ
+    /// フォルダーを開いていても取り直しは 1 回でよいので正規 URL で畳む。
+    pub fn reload_unwatched_current_folders(state: &mut WindowState, hwnd: HWND) {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let targets: Vec<VirtualPath> = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .filter(|pane| pane.get_current_fs().as_watchable().is_none())
+            .map(|pane| pane.get_current_path().clone())
+            .filter(|vpath| seen.insert(vpath.to_canonical_url()))
+            .collect();
+
+        for vpath in targets {
+            // セクション見出し（`cloud://` / `pinned://` / `drives://` / `wsl://`）は除く。
+            // 中身は config とデバイス列挙から決まるもので、ファイル操作では変わらない。
+            // しかも子は**固定順**で取り付けられており（`set_children_ordered`, #656 / #657）、
+            // 展開ジョブ経由で取り直すと名前順に並べ替えられてしまう。
+            if crate::application::navigator::is_section_root(
+                &vpath.to_path_buf().to_string_lossy(),
+            ) {
+                continue;
+            }
+            let Some(node) = Self::find_tree_item_by_virtual_path(state, &vpath) else {
+                continue;
+            };
+            // 未ロードなら取り直す子がない（展開したときに最新が読まれる）。
+            let loaded = state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .is_some_and(|tv| tv.is_node_loaded(node));
+            if !loaded {
+                continue;
+            }
+            Self::reload_tree_children(state, hwnd, node, &vpath.to_path_buf());
         }
     }
 
@@ -3377,6 +3523,487 @@ mod tests {
                 .in_flight_role_jobs
                 .contains_key(&target),
             "スクロールで初めて可視になった行にもロール解決が投入される（#1104）"
+        );
+    }
+
+    // ─── 監視を持たない FS でのツリー追従（#1306） ──────────────────────────
+    //
+    // ローカルはディレクトリ監視（#537 / #549）が作成・削除・改名を差分でツリーへ入れる。
+    // クラウド・接続型 FS には監視が無く、追従の経路は 2 本しかない:
+    //
+    // 1. 遷移したとき、祖先チェーンの補完がロード済みの親を取り直す
+    // 2. ファイル操作の完了後にカレントフォルダーを取り直す
+    //
+    // どちらも「ロード済みなら取りに行かない」ガード（▶ の二重ロード防止）と正面から
+    // ぶつかるため、両方の向き——取り直すべきときに取り直す／取り直さなくてよいときは
+    // 往復を増やさない——を固定する。
+
+    /// Google Drive の `gdrive://{id}` 形式のノード（フラット ID 系）。
+    fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
+        VirtualPath::GoogleDrive {
+            segments: segments
+                .iter()
+                .map(|(id, name)| (id.to_string(), name.to_string()))
+                .collect(),
+        }
+    }
+
+    fn gd_child_item(id: &str, name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("gdrive://{id}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// Dropbox の URL チェーン系ノード（フラット ID ではない側の対照）。
+    const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
+
+    fn dropbox_item(url: &str, name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(url),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 「クラウドドライブ」見出しの下にサービスルートを 1 つ置いたツリーを作る。
+    /// 返り値はサービスルートのノードハンドル。
+    fn install_cloud_tree(state: &mut WindowState, service_root: FileItem) -> NodeHandle {
+        let roots = install_view(
+            state,
+            vec![(
+                VirtualPath::from_string("cloud://"),
+                FileItem::new(
+                    "クラウドドライブ".to_string(),
+                    PathBuf::from("cloud://"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+            )],
+        );
+        expand_and_load(state, roots[0], vec![service_root])[0]
+    }
+
+    /// `current` へ遷移した体でツリーを同期し、`node` に投入された展開ジョブへ `children` を
+    /// 返す。投入されていなければ panic する（前提が崩れたまま緑にしない）。
+    fn sync_and_complete(
+        state: &mut WindowState,
+        current: &VirtualPath,
+        node: NodeHandle,
+        children: Vec<FileItem>,
+    ) {
+        let hwnd = HWND(std::ptr::null_mut());
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(current.clone());
+        TreeController::sync_tree_with_current_path(state, hwnd);
+        let job = *state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .get(&node)
+            .unwrap_or_else(|| panic!("ノード {node} へ展開ジョブが投入されているはず"));
+        TreeController::handle_tree_expansion_complete(
+            state,
+            hwnd,
+            node as isize,
+            job,
+            Ok(children),
+        );
+    }
+
+    /// Google Drive を「ルート → Folder1 → Folder1/Folder2」まで辿った状態を用意する。
+    /// この時点で Folder1 のノードは**ロード済み**（子は Folder2 だけ）。
+    fn gdrive_tree_with_loaded_folder1() -> (WindowState, NodeHandle) {
+        let mut state = {
+            let (state, _fs) = create_test_state();
+            state
+        };
+        enable_role_resolve_jobs(&mut state);
+        let gd_fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.services.cloud_fs.set_google_drive(Some(gd_fs));
+        let gd_root = install_cloud_tree(&mut state, gd_child_item("root", "Google Drive"));
+
+        let f1 = gd_path(&[("root", "Google Drive"), ("id1", "Folder1")]);
+        sync_and_complete(
+            &mut state,
+            &f1,
+            gd_root,
+            vec![gd_child_item("id1", "Folder1")],
+        );
+        let f1_node =
+            TreeController::find_tree_item_by_virtual_path(&state, &f1).expect("Folder1 が現れる");
+
+        let f2 = gd_path(&[
+            ("root", "Google Drive"),
+            ("id1", "Folder1"),
+            ("id2", "Folder2"),
+        ]);
+        sync_and_complete(
+            &mut state,
+            &f2,
+            f1_node,
+            vec![gd_child_item("id2", "Folder2")],
+        );
+        assert!(
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).is_some(),
+            "前提: 既に在るフォルダーへの遷移はツリーへ反映される"
+        );
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .is_node_loaded(f1_node),
+            "前提: Folder1 はロード済みになっている"
+        );
+        (state, f1_node)
+    }
+
+    /// ロード済みの親の下に**あとから作られた**フォルダーへ遷移したら、親を取り直して
+    /// そのノードを出す（#1306 の実機再現: `Folder1` で `Folder3` を作って開く）。
+    #[test]
+    fn navigating_to_a_folder_created_after_its_parent_was_loaded_reloads_the_parent() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+
+        let f3 = gd_path(&[
+            ("root", "Google Drive"),
+            ("id1", "Folder1"),
+            ("id3", "Folder3"),
+        ]);
+        sync_and_complete(
+            &mut state,
+            &f3,
+            f1_node,
+            vec![
+                gd_child_item("id2", "Folder2"),
+                gd_child_item("id3", "Folder3"),
+            ],
+        );
+
+        assert!(
+            TreeController::find_tree_item_by_virtual_path(&state, &f3).is_some(),
+            "新しく作られた Folder3 もツリーへ現れるべき（#1306）"
+        );
+    }
+
+    /// 同じ形は URL チェーン系（Dropbox）でも起きる。原因は FS のパス表現ではなく
+    /// 「監視が無い」ことなので、フラット ID 系（GD/Box）に閉じた話にしない。
+    #[test]
+    fn the_same_reload_applies_to_url_chain_clouds() {
+        let (mut state, _fs) = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let db_fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.services.cloud_fs.set_dropbox(Some(db_fs));
+        let db_root = install_cloud_tree(&mut state, dropbox_item(DROPBOX_HOME, "Dropbox"));
+
+        let f1 = VirtualPath::from_string(&format!("{DROPBOX_HOME}/Folder1"));
+        sync_and_complete(
+            &mut state,
+            &f1,
+            db_root,
+            vec![dropbox_item(&format!("{DROPBOX_HOME}/Folder1"), "Folder1")],
+        );
+        let f1_node =
+            TreeController::find_tree_item_by_virtual_path(&state, &f1).expect("Folder1 が現れる");
+
+        let f2 = VirtualPath::from_string(&format!("{DROPBOX_HOME}/Folder1/Folder2"));
+        sync_and_complete(
+            &mut state,
+            &f2,
+            f1_node,
+            vec![dropbox_item(
+                &format!("{DROPBOX_HOME}/Folder1/Folder2"),
+                "Folder2",
+            )],
+        );
+
+        let f3 = VirtualPath::from_string(&format!("{DROPBOX_HOME}/Folder1/Folder3"));
+        sync_and_complete(
+            &mut state,
+            &f3,
+            f1_node,
+            vec![
+                dropbox_item(&format!("{DROPBOX_HOME}/Folder1/Folder2"), "Folder2"),
+                dropbox_item(&format!("{DROPBOX_HOME}/Folder1/Folder3"), "Folder3"),
+            ],
+        );
+        assert!(
+            TreeController::find_tree_item_by_virtual_path(&state, &f3).is_some(),
+            "Dropbox でも新しいフォルダーがツリーへ現れるべき（#1306）"
+        );
+    }
+
+    /// 取り直しても現れない子（非表示設定の隠しフォルダー等）で、再取得 → 再同期 →
+    /// 再取得の往復が終わらなくならないこと。同じ遷移先では 1 ノード 1 回に抑える。
+    #[test]
+    fn a_loaded_ancestor_is_reloaded_at_most_once_per_navigation_target() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+
+        // 取り直しても現れない子へ遷移する。
+        let ghost = gd_path(&[
+            ("root", "Google Drive"),
+            ("id1", "Folder1"),
+            ("id9", "Ghost"),
+        ]);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(ghost.clone());
+        TreeController::sync_tree_with_current_path(&mut state, hwnd);
+        let job = *state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .get(&f1_node)
+            .expect("1 回目は取り直す");
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            f1_node as isize,
+            job,
+            Ok(vec![gd_child_item("id2", "Folder2")]),
+        );
+
+        // 完了で再同期が走った後、2 回目の取り直しは投入されない。
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&f1_node),
+            "同じ遷移先に対する再取得は 1 回だけ（無限ループ止め・#1306）"
+        );
+
+        // 別の場所へ移れば記録は失効し、また取り直せる。
+        let f3 = gd_path(&[
+            ("root", "Google Drive"),
+            ("id1", "Folder1"),
+            ("id3", "Folder3"),
+        ]);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(f3);
+        TreeController::sync_tree_with_current_path(&mut state, hwnd);
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&f1_node),
+            "遷移先が変われば再取得の記録は失効すべき"
+        );
+    }
+
+    /// ファイル操作の完了で、監視の無い FS のカレントフォルダーは取り直される（#1306）。
+    /// 削除の追従（子が消える）まで見る——遷移では拾えない向き。
+    #[test]
+    fn a_file_operation_reloads_the_current_folder_on_an_unwatched_filesystem() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f1 = gd_path(&[("root", "Google Drive"), ("id1", "Folder1")]);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(f1);
+        assert_eq!(
+            child_names(&state, f1_node),
+            vec!["Folder2"],
+            "前提: 操作前は Folder2 だけが居る"
+        );
+
+        TreeController::reload_unwatched_current_folders(&mut state, hwnd);
+        let job = *state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .get(&f1_node)
+            .expect("操作完了でカレントフォルダーが取り直されるべき（#1306）");
+        // Folder2 を消して Folder3 を作った、という結果を返す。
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            f1_node as isize,
+            job,
+            Ok(vec![gd_child_item("id3", "Folder3")]),
+        );
+
+        assert_eq!(
+            child_names(&state, f1_node),
+            vec!["Folder3"],
+            "削除された Folder2 は消え、作られた Folder3 が入るべき"
+        );
+    }
+
+    /// セクション見出しは取り直さない。子は config 由来で**固定順**に取り付けられており
+    /// （`set_children_ordered`, #656 / #657）、展開ジョブ経由で取り直すと名前順へ並べ替えられる。
+    /// 逆ペインがセクション見出しを開いたまま操作したときに踏む。
+    #[test]
+    fn a_file_operation_does_not_reload_section_headers() {
+        let (mut state, _f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let cloud = VirtualPath::from_string("cloud://");
+        let cloud_node = TreeController::find_tree_item_by_virtual_path(&state, &cloud)
+            .expect("クラウド見出しが在る");
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(cloud);
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .is_node_loaded(cloud_node),
+            "前提: 見出しは子を取り付け済み"
+        );
+
+        TreeController::reload_unwatched_current_folders(&mut state, hwnd);
+
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&cloud_node),
+            "セクション見出しの固定順を壊さないため取り直さない"
+        );
+    }
+
+    /// 配線: ファイル操作の完了通知が実際にこの取り直しへつながっていること。
+    /// 取り直しの実装が正しくても、完了経路から呼ばれていなければ実機では何も起きない
+    /// （#708 の教訓: 実装のテストと配線のテストは別物）。
+    #[test]
+    fn the_file_operation_completion_is_wired_to_the_reload() {
+        use crate::presentation::windows::file_operation_notifier::CompletePayload;
+
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f1 = gd_path(&[("root", "Google Drive"), ("id1", "Folder1")]);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(f1);
+
+        crate::presentation::windows::window_state::FileOperationController::handle_file_op_complete(
+            &mut state,
+            hwnd,
+            CompletePayload {
+                job_id: crate::application::job_manager::JobId::from_raw(9999),
+                // `Generic`（＝再列挙する）完了経路を持つ操作。フォルダー作成は #1306 の
+                // 実機再現そのもの。
+                op_type: crate::application::job_manager::file_op::CREATE_DIR,
+                result: Ok(()),
+                transfer_undo: None,
+            },
+        );
+
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&f1_node),
+            "ファイル操作の完了からカレントフォルダーの取り直しへ配線されているべき（#1306）"
+        );
+    }
+
+    /// 監視のある FS（ローカル）では取り直さない。監視が同じ更新を差分で入れるので、
+    /// ここで再列挙すると往復が二重になり、展開済みサブツリーも畳み直される。
+    #[test]
+    fn a_file_operation_does_not_reload_when_the_filesystem_is_watched() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f1 = gd_path(&[("root", "Google Drive"), ("id1", "Folder1")]);
+        {
+            let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+            nav.set_current_path_for_test(f1);
+            nav.set_current_fs_for_test(Arc::new(
+                crate::infrastructure::local_filesystem::LocalFileSystem::new(),
+            ));
+        }
+
+        TreeController::reload_unwatched_current_folders(&mut state, hwnd);
+
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&f1_node),
+            "監視のある FS では取り直さない（差分適用と二重になる）"
+        );
+    }
+
+    /// 取り直しが失敗しても、既に見えている子を消さない。通信断・認証切れのたびに
+    /// サブツリーが一斉に消えるのは、追従できないことより重い実害になる。
+    #[test]
+    fn a_failed_reload_keeps_the_children_it_already_had() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f1 = gd_path(&[("root", "Google Drive"), ("id1", "Folder1")]);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(f1);
+
+        TreeController::reload_unwatched_current_folders(&mut state, hwnd);
+        let job = *state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .get(&f1_node)
+            .expect("取り直しが投入される");
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            f1_node as isize,
+            job,
+            Err(crate::domain::error::AppError::Io(std::io::Error::other(
+                "network down",
+            ))),
+        );
+
+        assert_eq!(
+            child_names(&state, f1_node),
+            vec!["Folder2"],
+            "失敗した取り直しで既存の子を消してはいけない（#1306）"
+        );
+    }
+
+    /// ▶ の遅延ロードは従来どおり「未ロードのときだけ」。ロード済みノードを再展開しても
+    /// 列挙し直さない（クラウドでは往復がそのまま体感になる）。
+    #[test]
+    fn expanding_an_already_loaded_node_still_does_not_refetch() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f1 = gd_path(&[("root", "Google Drive"), ("id1", "Folder1")]);
+
+        TreeController::populate_tree_children(&mut state, hwnd, f1_node, &f1.to_path_buf());
+
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&f1_node),
+            "▶ の再展開で列挙し直さない（遅延ロードのガードは残す）"
         );
     }
 }

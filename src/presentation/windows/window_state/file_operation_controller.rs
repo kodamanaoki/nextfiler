@@ -198,6 +198,11 @@ impl FileOperationController {
         let _ = NavigationController::refresh_all_panes(state);
         // ファイル操作後はパス不変でもツリー内容が変わり得るため、強制再同期する。
         crate::presentation::panels::PanelHost::reload(state, hwnd);
+        // 再同期はカレントノード自身の子を取り直さない（#659 の規約）。ディレクトリ監視
+        // （#537）のある FS はイベントで差分が入るが、クラウド・接続型 FS には監視が無く、
+        // 作成・削除・移動がツリーへ反映されないままになる（#1306）。監視を持たない FS の
+        // ときだけ、カレントフォルダーの子を非同期で取り直す。
+        super::TreeController::reload_unwatched_current_folders(state, hwnd);
         LayoutController::restore_focus(state);
     }
 
