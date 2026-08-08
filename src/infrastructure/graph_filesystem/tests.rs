@@ -646,8 +646,10 @@ fn search_follows_next_link_and_pushes_each_page() {
             base
         ))
         .create();
+    // nextLink には `$select` が補われる（`next_link_keeps_the_parent_reference_select`）ため、
+    // パス完全一致ではなく前方一致で受ける。
     let _p2 = server
-        .mock("GET", "/page2")
+        .mock("GET", Matcher::Regex(r"^/page2".to_string()))
         .with_status(200)
         .with_body(format!(
             r#"{{"value": [{}]}}"#,
@@ -723,6 +725,30 @@ fn search_decodes_percent_encoded_parent_paths() {
         .unwrap();
 
     assert_eq!(sink.items[0].path, PathBuf::from("My Docs/a.txt"));
+}
+
+/// `@odata.nextLink` が `$select` を引き継がなかった場合は補う。
+///
+/// 引き継がれるのが通常だが、そうでなかったときに起きることが悪すぎる——2 ページ目以降の
+/// 項目がすべて `parentReference` を欠き、「親が分からない」として捨てられる。エラーにならず
+/// 件数が減るだけなので実行中は気付けない。すでに乗っていれば触らない。
+#[test]
+fn next_link_keeps_the_parent_reference_select() {
+    // 引き継がれていれば URL はそのまま。
+    let with_select = "https://graph.example/next?$select=id,parentReference&$skiptoken=X";
+    assert_eq!(ensure_select(with_select), with_select);
+    // エンコード済みの表記でも「乗っている」と見なす。
+    let encoded = "https://graph.example/next?%24select=id%2CparentReference";
+    assert_eq!(ensure_select(encoded), encoded);
+    // 落ちていれば補う。既存のクエリがあるので区切りは `&`。
+    let without = "https://graph.example/next?$skiptoken=X";
+    let fixed = ensure_select(without);
+    assert!(
+        fixed.starts_with(without) && fixed.contains("parentReference"),
+        "既存のクエリを保ったまま $select を足すべき: {fixed}"
+    );
+    // クエリが 1 つも無ければ区切りは `?`。
+    assert!(ensure_select("https://graph.example/next").contains("?$select="));
 }
 
 /// 検索語のシングルクォートは OData のリテラル境界。素通しにするとクエリが壊れるので
