@@ -608,12 +608,21 @@ impl NetworkHandler {
             );
         };
 
-        // 資格情報を事前検証する（実際に ListBuckets まで通す）。誤資格情報のまま register
-        // すると、遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・
-        // キャッシュ済みになりうる（WebDAV と同じ判断）。
-        if let Err(e) =
-            connections.probe_auth(&result.host, result.port, result.secure, &result.credential)
-        {
+        // 資格情報を事前検証する（実際に S3 を 1 回叩く）。誤資格情報のまま register すると、
+        // 遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・キャッシュ
+        // 済みになりうる（WebDAV と同じ判断）。
+        //
+        // 開始パスにバケットが含まれるならそれを渡す。**`ListBuckets` に固定すると
+        // `s3:ListAllMyBuckets` を持たない最小権限キー（特定バケットだけに権限を与えた
+        // 通常の構成）が登録すらできない** — あれは別のアクションだから。
+        let probe_bucket = probe_bucket_from_path(&result.path);
+        if let Err(e) = connections.probe_auth(
+            &result.host,
+            result.port,
+            result.secure,
+            probe_bucket.as_deref(),
+            &result.credential,
+        ) {
             show_error(window, &e);
             LayoutController::restore_active_pane_focus(state);
             return;
@@ -859,5 +868,44 @@ impl NetworkHandler {
 
             StatusUiController::update_status_bar(state);
         }
+    }
+}
+
+/// S3 接続ダイアログの開始パス（`/バケット/キー`）から、資格情報の検証に使うバケット名を
+/// 取り出す（#407）。ルート（`/`）を指定した場合は `None`。
+///
+/// バケットが分かるなら `ListBuckets`（別アクション `s3:ListAllMyBuckets` が要る）ではなく
+/// **そのバケットの列挙**で検証する。特定バケットにだけ権限を与えた最小権限キーを
+/// 「資格情報が不正」として弾かないため。
+fn probe_bucket_from_path(path: &str) -> Option<String> {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.split('/').next().unwrap_or(trimmed).to_string())
+}
+
+#[cfg(test)]
+mod s3_probe_bucket_tests {
+    use super::probe_bucket_from_path;
+
+    #[test]
+    fn root_has_no_bucket_to_probe() {
+        // ルートから始める接続はバケット一覧の権限が要るので `ListBuckets` で検証する。
+        assert_eq!(probe_bucket_from_path("/"), None);
+        assert_eq!(probe_bucket_from_path(""), None);
+    }
+
+    #[test]
+    fn first_segment_is_the_bucket() {
+        assert_eq!(
+            probe_bucket_from_path("/my-bucket"),
+            Some("my-bucket".to_string())
+        );
+        assert_eq!(
+            probe_bucket_from_path("/my-bucket/photos/2026"),
+            Some("my-bucket".to_string()),
+            "キーがあってもバケットは先頭 1 セグメントだけ"
+        );
     }
 }

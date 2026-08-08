@@ -125,10 +125,14 @@ impl S3Connections {
 
     /// クライアントを組み立てる（この時点では接続しない）。
     ///
-    /// アドレス指定形式（path-style / virtual-hosted）は**ホスト名から導く**
+    /// アドレス指定形式（path-style / virtual-hosted）の**既定**はホスト名から導く
     /// （[`S3Endpoint::default_path_style`]）。ユーザーに選ばせないのは、対象として
     /// 挙がっているサービス（AWS / Wasabi / R2 / MinIO）はいずれも既定で正しく動き、
     /// 設定項目を 1 つ増やすほうが取り違えの余地を作るため。
+    ///
+    /// 既定が virtual-hosted でも、**バケット名が DNS 名にできないときは
+    /// リクエスト単位で path-style へ落ちる**（[`S3Endpoint::use_path_style`]）。
+    /// ドット入りバケットが HTTPS の wildcard 証明書に一致しない問題はここで吸収する。
     fn build_client(
         &self,
         host: &str,
@@ -158,24 +162,39 @@ impl S3Connections {
         Ok(Arc::new(S3FileSystem::new(Arc::new(client), label)))
     }
 
-    /// 資格情報を事前検証する: 実際に `ListBuckets` を投げて確かめる。
+    /// 資格情報を事前検証する（実際に S3 を 1 回叩く）。
     ///
     /// [`register`](Self::register) は遅延接続のため資格情報が誤っていてもその時点では
     /// 失敗しない。接続ダイアログのフローでは register の**前に**本関数で確かめ、失敗なら
     /// 即時に提示して保存・キャッシュを回避する（WebDAV の `probe_auth` と同じ役割）。
     ///
-    /// `ListBuckets` を選ぶのは、バケット名を知らなくても投げられる唯一の操作だから。
-    /// 権限を絞ったキー（特定バケットのみ）では 403 になりうるが、その場合も「繋がって
-    /// いるが一覧の権限が無い」ことが分かる文面になる。
+    /// # 何を投げるかは「開始バケットを指定したか」で変える
+    ///
+    /// **`ListBuckets` に固定してはいけない。** あれは `s3:ListAllMyBuckets` という
+    /// **別のアクション**を要求する。特定のバケットにだけ権限を与えたアクセスキー
+    /// （最小権限として普通の構成）はそこで 403 になり、接続を登録することすらできない。
+    ///
+    /// - 開始パスにバケットが含まれる → **そのバケットを 1 件だけ列挙**して確かめる
+    ///   （`s3:ListBucket` だけで通る）。
+    /// - バケット未指定（ルートから始める） → `ListBuckets`。ルート一覧を出すには
+    ///   どのみちこの権限が要るので、ここで確かめるのが正しい。
     pub fn probe_auth(
         &self,
         host: &str,
         port: u16,
         secure: bool,
+        bucket: Option<&str>,
         credential: &Credential,
     ) -> Result<(), AppError> {
         let client = self.build_client(host, port, secure, Some(credential))?;
-        block_on_async(client.list_buckets())??;
+        match bucket {
+            Some(bucket) if !bucket.is_empty() => {
+                block_on_async(client.list_objects_v2(bucket, "", Some("/"), None))??;
+            }
+            _ => {
+                block_on_async(client.list_buckets())??;
+            }
+        }
         Ok(())
     }
 

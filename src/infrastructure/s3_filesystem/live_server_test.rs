@@ -534,6 +534,7 @@ fn live_register_connection_for_gui() {
             &config.host,
             config.port,
             config.secure,
+            Some(config.bucket.as_str()),
             &config.credential(),
         )
         .expect("probe_auth（資格情報の事前検証）");

@@ -32,18 +32,40 @@ const LIST_BUCKETS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 #[test]
 fn test_parse_list_buckets() {
-    let buckets = parse_list_buckets(LIST_BUCKETS_XML).unwrap();
+    let page = parse_list_buckets(LIST_BUCKETS_XML).unwrap();
+    let buckets = page.buckets;
     assert_eq!(buckets.len(), 2);
     assert_eq!(buckets[0].name, "my-bucket");
     assert_eq!(buckets[1].name, "backup-2026");
     assert_eq!(epoch_secs(buckets[0].creation_date.unwrap()), 1_576_107_167);
+    // 続きが無ければトークンも無い。
+    assert_eq!(page.continuation_token, None);
+}
+
+/// **ページングされた `ListBuckets` の継続トークンを拾うこと。**
+///
+/// AWS はバケット quota が 10,000 を超えるアカウントで unpaginated 要求を拒否する。
+/// 要素名は `<ContinuationToken>` で、`ListObjectsV2` の `<NextContinuationToken>` とは違う。
+#[test]
+fn test_parse_list_buckets_continuation_token() {
+    let xml = r#"<ListAllMyBucketsResult>
+      <Buckets><Bucket><Name>a</Name></Bucket></Buckets>
+      <Owner><ID>x</ID></Owner>
+      <ContinuationToken>eyJNYXJrZXIiOiBudWxs</ContinuationToken>
+    </ListAllMyBucketsResult>"#;
+    let page = parse_list_buckets(xml).unwrap();
+    assert_eq!(
+        page.continuation_token.as_deref(),
+        Some("eyJNYXJrZXIiOiBudWxs")
+    );
+    assert_eq!(page.buckets.len(), 1);
 }
 
 /// `<Owner><DisplayName>` をバケット名として拾わないこと。
 /// 拾うとバケット一覧の先頭に所有者名の偽フォルダーが出る。
 #[test]
 fn test_parse_list_buckets_ignores_owner_display_name() {
-    let buckets = parse_list_buckets(LIST_BUCKETS_XML).unwrap();
+    let buckets = parse_list_buckets(LIST_BUCKETS_XML).unwrap().buckets;
     assert!(
         buckets.iter().all(|b| b.name != "webfile"),
         "owner display name must not be listed as a bucket: {buckets:?}"
@@ -54,7 +76,7 @@ fn test_parse_list_buckets_ignores_owner_display_name() {
 fn test_parse_list_buckets_empty_account() {
     let xml =
         r#"<ListAllMyBucketsResult><Owner><ID>x</ID></Owner><Buckets/></ListAllMyBucketsResult>"#;
-    assert_eq!(parse_list_buckets(xml).unwrap(), Vec::new());
+    assert_eq!(parse_list_buckets(xml).unwrap().buckets, Vec::new());
 }
 
 // ─── ListObjectsV2 ───────────────────────────────────────────────────
@@ -186,6 +208,70 @@ fn test_parse_list_objects_v2_decodes_entities_in_key() {
     </ListBucketResult>"#;
     let page = parse_list_objects_v2(xml).unwrap();
     assert_eq!(page.objects[0].key, "a & b/c<d>.txt");
+}
+
+/// **キーの前後空白を保持すること。** S3 では `" report.txt"` と `"report.txt"` は
+/// 別オブジェクト。畳むと一覧から得たパスで別物を操作し、本物へは辿り着けなくなる。
+#[test]
+fn test_leading_and_trailing_spaces_in_keys_are_preserved() {
+    let xml = "<ListBucketResult>\
+        <IsTruncated>false</IsTruncated>\
+        <Contents><Key> report.txt</Key><Size>1</Size></Contents>\
+        <Contents><Key>report.txt </Key><Size>2</Size></Contents>\
+        <Contents><Key>report.txt</Key><Size>3</Size></Contents>\
+        <CommonPrefixes><Prefix> spaced/</Prefix></CommonPrefixes>\
+        </ListBucketResult>";
+    let page = parse_list_objects_v2(xml).unwrap();
+    assert_eq!(
+        page.objects
+            .iter()
+            .map(|o| o.key.as_str())
+            .collect::<Vec<_>>(),
+        vec![" report.txt", "report.txt ", "report.txt"],
+        "3 つは別のキーとして区別されること"
+    );
+    assert_eq!(page.common_prefixes, vec![" spaced/"]);
+}
+
+/// 空白だけのキーも消さないこと（S3 では有効）。
+#[test]
+fn test_whitespace_only_key_is_preserved() {
+    let xml = "<ListBucketResult><IsTruncated>false</IsTruncated>\
+        <Contents><Key> </Key><Size>1</Size></Contents></ListBucketResult>";
+    let page = parse_list_objects_v2(xml).unwrap();
+    assert_eq!(page.objects.len(), 1);
+    assert_eq!(page.objects[0].key, " ");
+}
+
+/// 一方で、空白に意味が無い値（数値・真偽・トークン・コード）は畳むこと。
+/// 整形して返すサーバーでも解釈が壊れないようにするため。
+#[test]
+fn test_scalars_are_trimmed() {
+    let xml = "<ListBucketResult>\n  <IsTruncated>\n  true\n  </IsTruncated>\n  \
+        <NextContinuationToken>\n  T2\n  </NextContinuationToken>\n  \
+        <Contents><Key>a</Key><Size>\n 42 \n</Size></Contents>\n</ListBucketResult>";
+    let page = parse_list_objects_v2(xml).unwrap();
+    assert_eq!(page.next_continuation_token.as_deref(), Some("T2"));
+    assert_eq!(page.objects[0].size, 42);
+}
+
+/// エラーコードは `match` の分岐キーなので必ず畳むこと。
+#[test]
+fn test_error_code_is_trimmed() {
+    let xml =
+        "<Error>\n  <Code>\n  NoSuchKey\n  </Code>\n  <Message>\n  gone\n  </Message>\n</Error>";
+    let err = parse_error(xml).unwrap();
+    assert_eq!(err.code, "NoSuchKey");
+    assert_eq!(err.message, "gone");
+}
+
+/// 整形された XML で、子要素を持つ要素のインデントが値として拾われないこと。
+#[test]
+fn test_indentation_is_not_mistaken_for_a_value() {
+    let page = parse_list_objects_v2(LIST_OBJECTS_XML).unwrap();
+    // `<Contents>` 自身はテキストを持たない扱いになるので、キーは正確に取れる。
+    assert_eq!(page.objects[0].key, "photos/a.jpg");
+    assert_eq!(page.common_prefixes, vec!["photos/2006/", "photos/2007/"]);
 }
 
 /// 接頭辞付きの名前空間でも解析できること（S3 互換実装の保険）。

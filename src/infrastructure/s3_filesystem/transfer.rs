@@ -208,7 +208,11 @@ impl S3Writer {
         }
     }
 
-    /// 中途アップロードを破棄する（キャンセル時）。
+    /// 中途アップロードを破棄する（キャンセル・`flush` されずに drop されたとき）。
+    ///
+    /// 送信端を落とすだけ。アップロードスレッドは `rx.recv()` が `Err` になったのを見て
+    /// **開始済みのマルチパートを abort し、何も確定しない**。単発 `PutObject` の経路では
+    /// まだ 1 バイトも送っていないので、宛先には何も生まれない。
     fn abort(&mut self) {
         self.finalized = true;
         self.tx.take();
@@ -247,13 +251,23 @@ impl Write for S3Writer {
 }
 
 impl Drop for S3Writer {
+    /// **Drop では確定しない。中断する。**
+    ///
+    /// 共通層（`job_manager::cross_fs_copy_items`）は writer を作った後、キャンセルや
+    /// `reader.read()` の失敗で **`flush()` を呼ばずに return する**（`job_manager.rs` の
+    /// 転送ループ。`?` と `return Err(OperationCancelled)` がいずれも `flush()` より前にある）。
+    /// ここで `finalize()` を呼ぶと:
+    ///
+    /// - 一度も書かれなかった writer → **空の `PutObject`**
+    /// - 途中まで書かれた writer → **部分データの `PutObject` / マルチパート完了**
+    ///
+    /// になる。S3 の `PutObject` は無条件に上書きするので、**キャンセルや読み込み失敗が
+    /// 既存の宛先を 0 バイトや途中までの内容へ壊す**。Dropbox で同型の経路を潰した
+    /// #1080 と同じ判断で、実体の確定は明示的な `flush()` だけに限る。
     fn drop(&mut self) {
         if !self.finalized {
-            // flush されずに drop された（保険）。Drop からはエラーを伝播できないので
-            // ログにだけ残す（通常は共通層が flush 済みで no-op）。
-            if let Err(e) = self.finalize() {
-                log::warn!("S3 upload finalize on drop failed: {e}");
-            }
+            log::debug!("S3 upload dropped without flush: aborting instead of finalizing");
+            self.abort();
         }
     }
 }

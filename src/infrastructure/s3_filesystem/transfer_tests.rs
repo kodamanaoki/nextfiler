@@ -313,6 +313,96 @@ fn test_cancel_aborts_without_interrupted_kind() {
     assert!(err.to_string().contains("cancelled"), "got {err}");
 }
 
+// ─── flush されずに drop された writer ───────────────────────────────
+
+/// **一度も書かれずに drop された writer は何も作らない。**
+///
+/// 共通層は writer を作った後、キャンセルや読み込み失敗で `flush()` を呼ばずに return する。
+/// ここで確定してしまうと、S3 の無条件上書きにより**既存の宛先が 0 バイトになる**（#1080 と同型）。
+#[test]
+fn test_unused_writer_dropped_without_flush_uploads_nothing() {
+    let mut server = mockito::Server::new();
+    let put = server
+        .mock("PUT", "/b/k.bin")
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    {
+        let _w = writer(mock_client(&server), 1024);
+    } // ここで drop
+
+    // アップロードスレッドが送るとしたらここまでに送られる。
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    put.assert();
+}
+
+/// **途中まで書かれて drop された writer も確定しない。** 部分データで既存を上書きしない。
+#[test]
+fn test_partially_written_writer_dropped_without_flush_uploads_nothing() {
+    let mut server = mockito::Server::new();
+    let put = server
+        .mock("PUT", "/b/k.bin")
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    {
+        let mut w = writer(mock_client(&server), 1024);
+        w.write_all(b"partial").unwrap();
+    } // flush せずに drop
+
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    put.assert();
+}
+
+/// マルチパートを開始した後に drop されたら、**中断要求を出して破片を残さない**。
+#[test]
+fn test_multipart_dropped_without_flush_is_aborted() {
+    let mut server = mockito::Server::new();
+    let _create = server
+        .mock("POST", "/b/k.bin")
+        .match_query(mockito::Matcher::UrlEncoded("uploads".into(), "".into()))
+        .with_status(200)
+        .with_body("<InitiateMultipartUploadResult><UploadId>UP1</UploadId></InitiateMultipartUploadResult>")
+        .create();
+    let _part = server
+        .mock("PUT", "/b/k.bin")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("ETag", "\"e1\"")
+        .create();
+    // 完了は投げてはならない。
+    let complete = server
+        .mock("POST", "/b/k.bin")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "uploadId".into(),
+            "UP1".into(),
+        ))
+        .with_status(200)
+        .expect(0)
+        .create();
+    let abort = server
+        .mock("DELETE", "/b/k.bin")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "uploadId".into(),
+            "UP1".into(),
+        ))
+        .with_status(204)
+        .expect(1)
+        .create();
+
+    {
+        // パートサイズ 8 バイトに 20 バイト → マルチパートが始まる。
+        let mut w = writer(mock_client(&server), 8);
+        w.write_all(&[b'x'; 20]).unwrap();
+    } // flush せずに drop
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    complete.assert();
+    abort.assert();
+}
+
 #[test]
 fn test_write_after_flush_errors() {
     let mut server = mockito::Server::new();

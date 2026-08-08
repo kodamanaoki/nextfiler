@@ -93,15 +93,22 @@ impl S3FileSystem {
                 Ok(dir_item(bucket, &to_fs_path(bucket, "")))
             }
             S3Location::Object { bucket, key } => {
-                if let Ok(meta) = block_on_async(self.client.head_object(bucket, key))? {
-                    return Ok(FileItem::new(
-                        key_base_name(key),
-                        PathBuf::from(to_fs_path(bucket, key)),
-                        FileType::File,
-                        meta.size,
-                        meta.last_modified,
-                        0,
-                    ));
+                match block_on_async(self.client.head_object(bucket, key))? {
+                    Ok(meta) => {
+                        return Ok(FileItem::new(
+                            key_base_name(key),
+                            PathBuf::from(to_fs_path(bucket, key)),
+                            FileType::File,
+                            meta.size,
+                            meta.last_modified,
+                            0,
+                        ));
+                    }
+                    // オブジェクトとしては無い＝フォルダーかもしれないので続ける。
+                    Err(AppError::PathNotFound(_)) => {}
+                    // **権限・通信・署名の失敗は潰さない。** ここで握り潰すと呼び出し側の
+                    // `dest_exists` が「無い」と読み、無確認の上書きへ進む。
+                    Err(e) => return Err(e),
                 }
                 let page = block_on_async(self.client.list_objects_v2(
                     bucket,
@@ -160,31 +167,67 @@ impl S3FileSystem {
     /// サイズを一緒に返すのは、コピーで **5 GiB 超は単一 `CopyObject` を使えない**ため
     /// （[`S3Client::copy_object_sized`] が分岐に使う）。一覧の応答に元から入っている値なので
     /// 追加の往復は要らない。
+    ///
+    /// # オブジェクトとプレフィックスは同名で共存できる
+    ///
+    /// S3 は `foo` というオブジェクトと `foo/bar.txt` を**同時に持てる**。親を一覧すると
+    /// ファイル `foo` とフォルダー `foo` の両方が出るが、FS 境界のパスはどちらも
+    /// `/バケット/foo` になり区別が付かない。「オブジェクトを優先」で畳むと、**フォルダーを
+    /// 削除・移動したつもりでファイルの方が消える**。
+    ///
+    /// そこで破壊的操作の入口であるここで両方の存在を確かめ、**衝突していたら投げる前に
+    /// 止める**。誤った実体を壊すより、扱えないと言うほうがよい。
+    /// （表示だけの [`Self::stat`] はオブジェクトを優先したままにしてある——読み取りは
+    /// どちらを選んでも実体を壊さないうえ、`get_item` は列挙のたびに走るホットパスなので。）
     fn expand_source(
         &self,
         bucket: &str,
         key: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<(Vec<(String, u64)>, bool), AppError> {
-        // ファイルとして存在するならそれ 1 件。
-        if let Ok(meta) = block_on_async(self.client.head_object(bucket, key))? {
-            return Ok((vec![(key.to_string(), meta.size)], false));
-        }
+        let object = match block_on_async(self.client.head_object(bucket, key))? {
+            Ok(meta) => Some(meta),
+            Err(AppError::PathNotFound(_)) => None,
+            // 権限・通信・署名の失敗を「無い」に潰さない（`dest_exists` と同じ判断）。
+            Err(e) => return Err(e),
+        };
         let prefix = format!("{}/", key.trim_end_matches('/'));
-        let keys = self.collect_keys(bucket, &prefix, cancel)?;
-        if keys.is_empty() {
-            return Err(AppError::PathNotFound(format!(
+        let children = self.collect_keys(bucket, &prefix, cancel)?;
+
+        match (object, children.is_empty()) {
+            // オブジェクトだけ ＝ ファイル。
+            (Some(meta), true) => Ok((vec![(key.to_string(), meta.size)], false)),
+            // プレフィックスだけ ＝ フォルダー。
+            (None, false) => Ok((children, true)),
+            // どちらも無い。
+            (None, true) => Err(AppError::PathNotFound(format!(
                 "{}{}",
                 self.endpoint_label,
                 to_fs_path(bucket, key)
-            )));
+            ))),
+            // **両方ある。** どちらを操作すべきか決められないので手前で止める。
+            (Some(_), false) => Err(AppError::InvalidPath(format!(
+                "{}{} is both an object and a folder prefix in S3; \
+                 rename one of them before copying, moving or deleting it",
+                self.endpoint_label,
+                to_fs_path(bucket, key)
+            ))),
         }
-        Ok((keys, true))
     }
 
     /// 宛先に同名の項目があるか（ファイル・フォルダーのどちらでも真）。
-    fn dest_exists(&self, bucket: &str, key: &str) -> bool {
-        self.stat(Path::new(&to_fs_path(bucket, key))).is_ok()
+    ///
+    /// **「確認できなかった」を「存在しない」に潰さない。** `is_ok()` で畳むと
+    /// `AccessDenied`・タイムアウト・TLS/署名エラー・XML 解析失敗まで「無い」になり、
+    /// その直後の `CopyObject`（S3 は無条件に上書きする）が**既存の宛先を無確認で壊す**。
+    /// 判定できたときだけ真偽を返し、それ以外は転送を止めるためエラーを伝播する。
+    fn dest_exists(&self, bucket: &str, key: &str) -> Result<bool, AppError> {
+        match self.stat(Path::new(&to_fs_path(bucket, key))) {
+            Ok(_) => Ok(true),
+            // 「確かに無い」と言えるのは明示的な不在だけ。
+            Err(AppError::PathNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// 競合ダイアログへ渡す比較材料（#801 / #1186）。取れなかった側は空のまま渡す。
@@ -247,7 +290,7 @@ impl S3FileSystem {
             }
         }
 
-        if self.dest_exists(dest_bucket, &join_key(dest_parent_key, &dest_name)) {
+        if self.dest_exists(dest_bucket, &join_key(dest_parent_key, &dest_name))? {
             let src_path = PathBuf::from(to_fs_path(src_bucket, src_key));
             let dest_path = PathBuf::from(to_fs_path(
                 dest_bucket,
@@ -318,7 +361,7 @@ impl S3FileSystem {
         let mut taken = vec![name.to_string()];
         for _ in 0..KEEP_BOTH_MAX_ATTEMPTS {
             let candidate = resolve_duplicate_name(name, |c| taken.iter().any(|t| t == c));
-            if !self.dest_exists(bucket, &join_key(parent_key, &candidate)) {
+            if !self.dest_exists(bucket, &join_key(parent_key, &candidate))? {
                 return Ok(candidate);
             }
             taken.push(candidate);
@@ -595,7 +638,7 @@ impl WritableFileSystem for S3FileSystem {
             None => String::new(),
         };
         let dest_key = join_key(&parent_key, new_name);
-        if self.dest_exists(bucket, &dest_key) {
+        if self.dest_exists(bucket, &dest_key)? {
             return Err(AppError::AlreadyExists(dest_key));
         }
 
@@ -725,7 +768,7 @@ impl WritableFileSystem for S3FileSystem {
             return Err(reject_bucket_level("duplicate a bucket"));
         }
         let dest_key = join_key(dest_location.key(), new_name);
-        if self.dest_exists(dest_bucket, &dest_key) {
+        if self.dest_exists(dest_bucket, &dest_key)? {
             return Err(AppError::AlreadyExists(dest_key));
         }
 

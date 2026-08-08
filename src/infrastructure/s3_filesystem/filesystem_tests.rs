@@ -34,6 +34,19 @@ fn fs_for(server: &mockito::Server) -> S3FileSystem {
     S3FileSystem::new(Arc::new(client), "minio.local".to_string())
 }
 
+/// 「このプレフィックスの配下には何も無い」を返す一覧モック。
+///
+/// `expand_source` は**オブジェクトとフォルダーの同名衝突を検出するため常に一覧も引く**ので、
+/// ファイルを対象にするテストにも空の一覧応答が要る。
+fn mock_empty_listing(server: &mut mockito::Server, bucket: &str) -> mockito::Mock {
+    server
+        .mock("GET", format!("/{bucket}").as_str())
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .create()
+}
+
 fn list(fs: &S3FileSystem, path: &str) -> Vec<FileItem> {
     let mut sink = VecSink::default();
     fs.list_directory(Path::new(path), &mut sink, None).unwrap();
@@ -56,6 +69,7 @@ fn test_list_root_shows_buckets_as_folders() {
     let mut server = mockito::Server::new();
     let _m = server
         .mock("GET", "/")
+        .match_query(mockito::Matcher::Any)
         .with_status(200)
         .with_body(
             "<ListAllMyBucketsResult><Buckets>\
@@ -330,6 +344,7 @@ fn test_delete_file_sends_one_delete() {
         .with_status(204)
         .expect(1)
         .create();
+    let _empty = mock_empty_listing(&mut server, "b");
 
     let fs = fs_for(&server);
     fs.as_writable()
@@ -395,6 +410,7 @@ fn test_delete_reports_no_trashed_items() {
         .with_header("Content-Length", "1")
         .create();
     let _delete = server.mock("DELETE", "/b/a.txt").with_status(204).create();
+    let _empty = mock_empty_listing(&mut server, "b");
 
     let fs = fs_for(&server);
     let trashed = fs
@@ -475,6 +491,7 @@ fn test_copy_conflict_skip_does_not_touch_the_destination() {
         .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
         .expect(0)
         .create();
+    let _empty = mock_empty_listing(&mut server, "b");
 
     let fs = fs_for(&server);
     let ui = FixedChoice(OverwriteChoice::Skip);
@@ -514,6 +531,7 @@ fn test_copy_conflict_overwrite_copies_over() {
         .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
         .expect(1)
         .create();
+    let _empty = mock_empty_listing(&mut server, "b");
 
     let fs = fs_for(&server);
     let ui = FixedChoice(OverwriteChoice::Overwrite);
@@ -547,6 +565,7 @@ fn test_copy_conflict_cancel_stops_the_operation() {
         .with_status(200)
         .with_header("Content-Length", "9")
         .create();
+    let _empty = mock_empty_listing(&mut server, "b");
 
     let fs = fs_for(&server);
     let ui = FixedChoice(OverwriteChoice::Cancel);
@@ -565,6 +584,125 @@ fn test_copy_conflict_cancel_stops_the_operation() {
         )
         .unwrap_err();
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+}
+
+// ─── object と同名 prefix の共存 ─────────────────────────────────────
+
+/// **S3 では `foo` オブジェクトと `foo/bar.txt` が共存できる。**
+///
+/// 親を一覧するとファイル `foo` とフォルダー `foo` の両方が出るが、FS 境界のパスは
+/// どちらも `/b/foo` で区別が付かない。「オブジェクトを優先」で畳むと、フォルダーを
+/// 削除したつもりで**ファイルの方が消える**。破壊的操作の入口で止めること。
+#[test]
+fn test_object_colliding_with_a_prefix_is_rejected_instead_of_guessing() {
+    let mut server = mockito::Server::new();
+    // `foo` はオブジェクトとして存在する。
+    let _head = server
+        .mock("HEAD", "/b/foo")
+        .with_status(200)
+        .with_header("Content-Length", "3")
+        .create();
+    // 同時に `foo/` 配下にもキーがある。
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>foo/bar.txt</Key><Size>7</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+    // どちらの実体も触ってはならない。
+    let delete_object = server
+        .mock("DELETE", "/b/foo")
+        .with_status(204)
+        .expect(0)
+        .create();
+    let delete_child = server
+        .mock("DELETE", "/b/foo/bar.txt")
+        .with_status(204)
+        .expect(0)
+        .create();
+
+    let fs = fs_for(&server);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .delete_items(&[PathBuf::from("/b/foo")], None, None, None, None)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("both an object and a folder prefix"),
+        "曖昧であることを伝える文面にする: {err}"
+    );
+
+    delete_object.assert();
+    delete_child.assert();
+}
+
+// ─── 存在確認のエラーを潰さない ──────────────────────────────────────
+
+/// **「確認できなかった」を「存在しない」に潰さない。**
+///
+/// 宛先の確認が 403 で失敗したのに「無い」と読むと、S3 の無条件 `CopyObject` が
+/// 既存の宛先を無確認で壊す。転送そのものを止めること。
+#[test]
+fn test_destination_probe_failure_stops_the_transfer() {
+    let mut server = mockito::Server::new();
+    let _src_head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    let _src_list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "prefix".into(),
+            "a.txt/".into(),
+        ))
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .create();
+    // 宛先の確認が権限エラーで失敗する。
+    let _dest_head = server
+        .mock("HEAD", "/b/dst/a.txt")
+        .with_status(403)
+        .create();
+    let _dest_list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(403)
+        .with_body("<Error><Code>AccessDenied</Code><Message>nope</Message></Error>")
+        .create();
+    let copy = server
+        .mock("PUT", "/b/dst/a.txt")
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .copy_items(
+            &[PathBuf::from("/b/a.txt")],
+            None,
+            Path::new("/b/dst"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::PermissionDenied(_)),
+        "確認できなかった理由がそのまま出ること: {err:?}"
+    );
+
+    copy.assert();
 }
 
 // ─── 自己・自己配下への転送 ──────────────────────────────────────────
@@ -591,6 +729,7 @@ fn test_move_onto_itself_is_rejected_before_deleting() {
         .with_status(204)
         .expect(0)
         .create();
+    let _empty = mock_empty_listing(&mut server, "b");
 
     let fs = fs_for(&server);
     let ui = FixedChoice(OverwriteChoice::Overwrite);
@@ -683,6 +822,7 @@ fn test_same_key_in_another_bucket_is_not_self() {
         .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
         .expect(1)
         .create();
+    let _empty = mock_empty_listing(&mut server, "src");
 
     let fs = fs_for(&server);
     let ui = FixedChoice(OverwriteChoice::Cancel);

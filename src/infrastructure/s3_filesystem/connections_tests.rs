@@ -75,6 +75,77 @@ fn test_signing_credentials_carry_the_region() {
     assert_eq!(signing.access_key_id, "AKIA1");
 }
 
+/// **`probe_auth` は開始バケットが分かるならそれを列挙して検証する。**
+///
+/// `ListBuckets` に固定すると `s3:ListAllMyBuckets` を持たない最小権限キー
+/// （特定バケットにだけ権限を与えた通常の構成）が接続を登録すらできない。別アクションなので、
+/// バケットの一覧権限があっても 403 になる。
+#[test]
+fn test_probe_auth_uses_the_bucket_when_one_is_given() {
+    let mut server = mockito::Server::new();
+    let url = url::Url::parse(&server.url()).unwrap();
+    // アカウント全体の一覧は拒否される（最小権限キーの再現）。
+    let list_all = server
+        .mock("GET", "/")
+        .match_query(mockito::Matcher::Any)
+        .with_status(403)
+        .with_body("<Error><Code>AccessDenied</Code><Message>no ListAllMyBuckets</Message></Error>")
+        .expect(0)
+        .create();
+    // 指定バケットの一覧は通る。
+    let list_bucket = server
+        .mock("GET", "/my-bucket")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .expect(1)
+        .create();
+
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    conns
+        .probe_auth(
+            url.host_str().unwrap(),
+            url.port().unwrap(),
+            false,
+            Some("my-bucket"),
+            &access_key("AKIA1"),
+        )
+        .expect("バケット指定なら ListBuckets を投げずに検証できること");
+
+    list_all.assert();
+    list_bucket.assert();
+}
+
+/// バケット未指定（ルートから始める接続）は `ListBuckets` で検証する
+/// ——ルート一覧を出すにはどのみちその権限が要るため。
+#[test]
+fn test_probe_auth_falls_back_to_list_buckets_at_the_root() {
+    let mut server = mockito::Server::new();
+    let url = url::Url::parse(&server.url()).unwrap();
+    let list_all = server
+        .mock("GET", "/")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>")
+        .expect(1)
+        .create();
+
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    conns
+        .probe_auth(
+            url.host_str().unwrap(),
+            url.port().unwrap(),
+            false,
+            None,
+            &access_key("AKIA1"),
+        )
+        .expect("ルート指定なら ListBuckets で検証する");
+
+    list_all.assert();
+}
+
 #[test]
 fn test_resolve_unregistered_endpoint_reports_not_connected() {
     let dir = tempfile::tempdir().unwrap();

@@ -93,6 +93,66 @@ fn test_authority_omits_default_port() {
     );
 }
 
+/// **ドットを含むバケットは virtual-hosted にしない。**
+///
+/// `logs.example.com.s3.amazonaws.com` は wildcard 証明書 `*.s3.amazonaws.com` に一致せず
+/// HTTPS で繋げない。落とさないと「一覧には出るのに開けないバケット」ができる。
+#[test]
+fn test_dotted_bucket_falls_back_to_path_style() {
+    let aws = endpoint("s3.ap-northeast-1.amazonaws.com", 443, true, false);
+
+    // 通常のバケットは virtual-hosted のまま。
+    assert_eq!(
+        aws.authority(Some("my-bucket")),
+        "my-bucket.s3.ap-northeast-1.amazonaws.com"
+    );
+    assert_eq!(aws.request_path(Some("my-bucket"), "k.txt"), "/k.txt");
+
+    // ドット入りは path-style へ落ちる（ホストは素のまま、パスにバケットが入る）。
+    assert_eq!(
+        aws.authority(Some("logs.example.com")),
+        "s3.ap-northeast-1.amazonaws.com"
+    );
+    assert_eq!(
+        aws.request_path(Some("logs.example.com"), "k.txt"),
+        "/logs.example.com/k.txt"
+    );
+}
+
+/// DNS 名にできないレガシーバケット（大文字・アンダースコア・短すぎる）も path-style。
+#[test]
+fn test_non_dns_compatible_bucket_falls_back_to_path_style() {
+    let aws = endpoint("s3.amazonaws.com", 443, true, false);
+    for bucket in ["MyBucket", "my_bucket", "ab", "-leading", "trailing-"] {
+        assert_eq!(
+            aws.authority(Some(bucket)),
+            "s3.amazonaws.com",
+            "{bucket} は virtual-hosted にできない"
+        );
+        assert_eq!(
+            aws.request_path(Some(bucket), "k"),
+            format!("/{bucket}/k"),
+            "{bucket} は path-style で組み立てる"
+        );
+    }
+}
+
+#[test]
+fn test_virtual_hosted_compatibility_rules() {
+    assert!(is_virtual_hosted_compatible("my-bucket"));
+    assert!(is_virtual_hosted_compatible("abc"));
+    assert!(is_virtual_hosted_compatible("a1b2c3"));
+    // ドットは不可（wildcard 証明書を跨ぐ）。
+    assert!(!is_virtual_hosted_compatible("logs.example.com"));
+    // DNS 規則違反。
+    assert!(!is_virtual_hosted_compatible("ab"));
+    assert!(!is_virtual_hosted_compatible(&"a".repeat(64)));
+    assert!(!is_virtual_hosted_compatible("MyBucket"));
+    assert!(!is_virtual_hosted_compatible("my_bucket"));
+    assert!(!is_virtual_hosted_compatible("-lead"));
+    assert!(!is_virtual_hosted_compatible("trail-"));
+}
+
 #[test]
 fn test_request_path_by_addressing_style() {
     let path_style = endpoint("localhost", 9000, false, true);
@@ -100,12 +160,14 @@ fn test_request_path_by_addressing_style() {
     assert_eq!(path_style.request_path(Some("b"), ""), "/b");
     assert_eq!(path_style.request_path(None, ""), "/");
 
+    // virtual-hosted を選ぶには**バケット名が DNS 準拠であること**が要る
+    // （1 文字の `b` は 3 文字未満なので path-style へ落ちる）。
     let virtual_hosted = endpoint("s3.amazonaws.com", 443, true, false);
     assert_eq!(
-        virtual_hosted.request_path(Some("b"), "a/k.txt"),
+        virtual_hosted.request_path(Some("buck"), "a/k.txt"),
         "/a/k.txt"
     );
-    assert_eq!(virtual_hosted.request_path(Some("b"), ""), "/");
+    assert_eq!(virtual_hosted.request_path(Some("buck"), ""), "/");
 }
 
 /// `x-amz-copy-source` はキーをパーセントエンコードする（空白・`+` を含むキー対策）。
@@ -125,6 +187,7 @@ async fn test_request_carries_signing_headers() {
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/")
+        .match_query(mockito::Matcher::Any)
         .match_header("authorization", mockito::Matcher::Regex(
             r"^AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/\d{8}/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$".to_string(),
         ))
@@ -146,6 +209,7 @@ async fn test_list_buckets_parses_names() {
     let mut server = mockito::Server::new_async().await;
     let _m = server
         .mock("GET", "/")
+        .match_query(mockito::Matcher::Any)
         .with_status(200)
         .with_body(
             "<ListAllMyBucketsResult><Buckets>\
@@ -162,6 +226,57 @@ async fn test_list_buckets_parses_names() {
         buckets.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
         vec!["alpha", "beta"]
     );
+}
+
+/// **`ListBuckets` はページングして送ること。**
+///
+/// AWS は「paginated `ListBuckets` だけを使うことを強く推奨」し、バケット quota が
+/// 10,000 を超えるアカウントでは **unpaginated 要求をすべて拒否する**（公式ドキュメント）。
+/// `max-buckets` を付けないと、そうしたアカウントではルート一覧が必ず失敗する。
+#[tokio::test]
+async fn test_list_buckets_sends_pagination_and_follows_the_token() {
+    let mut server = mockito::Server::new_async().await;
+    // **2 ページ目のモックを先に作る。** mockito は作成順に照合するので、トークン付きの
+    // 要求を先に受けさせないと 1 ページ目のモックが両方を飲み込んで無限に回る。
+    let second = server
+        .mock("GET", "/")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "continuation-token".into(),
+            "T2".into(),
+        ))
+        .with_status(200)
+        .with_body(
+            "<ListAllMyBucketsResult><Buckets><Bucket><Name>beta</Name></Bucket></Buckets>\
+             </ListAllMyBucketsResult>",
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    // 1 ページ目: `max-buckets` 付き。
+    let first = server
+        .mock("GET", "/")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "max-buckets".into(),
+            "1000".into(),
+        ))
+        .with_status(200)
+        .with_body(
+            "<ListAllMyBucketsResult><Buckets><Bucket><Name>alpha</Name></Bucket></Buckets>\
+             <ContinuationToken>T2</ContinuationToken></ListAllMyBucketsResult>",
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    let buckets = client.list_buckets().await.unwrap();
+    assert_eq!(
+        buckets.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+        vec!["alpha", "beta"],
+        "2 ページ目まで取ること"
+    );
+    first.assert_async().await;
+    second.assert_async().await;
 }
 
 /// 一覧のクエリが**名前順に正規化**されて送られること（署名対象と一致させるため、
@@ -601,6 +716,7 @@ async fn test_error_body_drives_the_error_kind() {
     let mut server = mockito::Server::new_async().await;
     let _m = server
         .mock("GET", "/")
+        .match_query(mockito::Matcher::Any)
         .with_status(403)
         .with_body("<Error><Code>SignatureDoesNotMatch</Code><Message>nope</Message></Error>")
         .create_async()

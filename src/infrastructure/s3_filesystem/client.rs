@@ -47,6 +47,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// `ListObjectsV2` の 1 ページあたり最大件数（S3 の上限）。
 const MAX_KEYS_PER_PAGE: u32 = 1000;
 
+/// `ListBuckets` の 1 ページあたり最大件数。仕様上の上限は 10,000 だが、AWS のドキュメントの
+/// 例と同じ 1,000 にして 1 応答を小さく保つ（続きは継続トークンで取る）。
+const MAX_BUCKETS_PER_PAGE: u32 = 1000;
+
 /// 単一の `CopyObject` で扱えるオブジェクトサイズの上限（S3 の仕様）。
 /// これを超えると `InvalidRequest`（"The specified copy source is larger than the maximum
 /// allowable size"）になるため、マルチパートコピー（`UploadPartCopy`）へ切り替える。
@@ -99,6 +103,29 @@ impl S3Endpoint {
         if self.secure { "https" } else { "http" }
     }
 
+    /// **この 1 リクエストで** path-style を使うか。
+    ///
+    /// エンドポイントの既定（[`Self::path_style`]）が真ならいつも path-style。偽
+    /// （virtual-hosted）でも、**バケット名が virtual-hosted に適さないなら落とす**:
+    ///
+    /// - **ドットを含む**（`logs.example.com`）— AWS の wildcard 証明書
+    ///   `*.s3.amazonaws.com` はドットを跨がないため、`logs.example.com.s3.amazonaws.com`
+    ///   は TLS 検証に通らない。AWS 自身が「ドット入りバケットに virtual-hosted-style を
+    ///   HTTPS で使うことはできない」と案内している。落とさないと、**一覧には出るのに
+    ///   開けないバケット**ができる。
+    /// - **DNS 名にできない**（大文字・アンダースコア・3 文字未満・63 文字超）— 旧 `us-east-1`
+    ///   で作られたレガシーバケットに存在しうる。
+    fn use_path_style(&self, bucket: Option<&str>) -> bool {
+        if self.path_style {
+            return true;
+        }
+        match bucket {
+            // バケットが絡まない要求（`ListBuckets`）はどちらでも同じ形になる。
+            None => false,
+            Some(bucket) => !is_virtual_hosted_compatible(bucket),
+        }
+    }
+
     /// `host` ヘッダー（＝署名対象）に載せる authority。
     ///
     /// **既定ポートのときは `:port` を書かない。** reqwest（url クレート）が URL を正規化する
@@ -107,7 +134,9 @@ impl S3Endpoint {
     pub fn authority(&self, bucket: Option<&str>) -> String {
         let host = match bucket {
             // virtual-hosted-style ではバケット名がホストの接頭辞になる。
-            Some(bucket) if !self.path_style => format!("{}.{}", bucket, self.host),
+            Some(bucket) if !self.use_path_style(Some(bucket)) => {
+                format!("{}.{}", bucket, self.host)
+            }
             _ => self.host.clone(),
         };
         if self.port == Self::default_port(self.secure) {
@@ -122,7 +151,7 @@ impl S3Endpoint {
     /// path-style は `/バケット/キー`、virtual-hosted-style は `/キー`。
     fn request_path(&self, bucket: Option<&str>, key: &str) -> String {
         match bucket {
-            Some(bucket) if self.path_style => {
+            Some(bucket) if self.use_path_style(Some(bucket)) => {
                 if key.is_empty() {
                     format!("/{}", bucket)
                 } else {
@@ -308,15 +337,33 @@ impl S3Client {
 
     // ─── バケット ────────────────────────────────────────────────────
 
-    /// アカウントのバケット一覧（`s3://…/` ＝ ルートの中身）。
+    /// アカウントのバケット一覧（`s3://…/` ＝ ルートの中身）。**全ページを取る。**
+    ///
+    /// AWS のドキュメントは「paginated `ListBuckets` だけを使うことを強く推奨」し、
+    /// **general purpose bucket quota が 10,000 を超えるアカウントでは unpaginated な
+    /// 要求をすべて拒否する**と明記している。ページングを付けないと、そうしたアカウントでは
+    /// ルート一覧も接続時の資格情報検証も必ず失敗する。
+    ///
+    /// 応答の継続トークンは **`<ContinuationToken>`**（`ListObjectsV2` の
+    /// `<NextContinuationToken>` とは要素名が違う。取り違えると 1 ページ目で打ち切る）。
     pub async fn list_buckets(&self) -> Result<Vec<xml::BucketEntry>, AppError> {
-        let body = self
-            .send_for_body(
-                S3Request::empty(Method::GET, None, ""),
-                "GET / (ListBuckets)",
-            )
-            .await?;
-        xml::parse_list_buckets(&body)
+        let mut all: Vec<xml::BucketEntry> = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut request = S3Request::empty(Method::GET, None, "")
+                .query("max-buckets", &MAX_BUCKETS_PER_PAGE.to_string());
+            if let Some(t) = &token {
+                request = request.query("continuation-token", t);
+            }
+            let body = self.send_for_body(request, "GET / (ListBuckets)").await?;
+            let page = xml::parse_list_buckets(&body)?;
+            all.extend(page.buckets);
+            match page.continuation_token {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        Ok(all)
     }
 
     /// バケットの存在確認。
@@ -657,6 +704,29 @@ impl S3Client {
         xml::parse_copy_result_etag(&body)
             .ok_or_else(|| map_error_response(StatusCode::OK, &body, &context))
     }
+}
+
+/// バケット名を virtual-hosted-style のホスト接頭辞にできるか（DNS 準拠か）。
+///
+/// **ドットを許さない**のが要点。`logs.example.com` は S3 のバケット名としては有効だが、
+/// `logs.example.com.s3.amazonaws.com` は wildcard 証明書 `*.s3.amazonaws.com` に一致せず
+/// HTTPS で繋げない。
+fn is_virtual_hosted_compatible(bucket: &str) -> bool {
+    if !(3..=63).contains(&bucket.len()) {
+        return false;
+    }
+    if bucket.contains('.') {
+        return false;
+    }
+    // 小文字英数字とハイフンのみ。先頭末尾は英数字。
+    if !bucket
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return false;
+    }
+    let first_last_ok = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    first_last_ok(bucket.chars().next()) && first_last_ok(bucket.chars().last())
 }
 
 /// マルチパートコピーのパートサイズを決める。

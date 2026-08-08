@@ -98,8 +98,18 @@ enum Node<'a> {
 /// `.txt` になる）、実体参照を含むキーが静かに壊れる。
 ///
 /// そこで要素ごとにバッファを積み、`GeneralRef` を復元しながら連結して、要素を閉じるときに
-/// [`Node::Text`] を 1 度だけ渡す。前後の空白はここで落とす（`trim_text` を使わないのは、
-/// 分割された断片を個別にトリムすると実体参照の前後の空白が消えるため）。
+/// [`Node::Text`] を 1 度だけ渡す。
+///
+/// # 前後の空白は落とさない
+///
+/// **S3 のキーは前後に空白を含められる。** `" report.txt"` と `"report.txt"` は別オブジェクト
+/// なので、ここで `trim()` すると一覧から得たパスで別のオブジェクトを操作し、本物へは
+/// 二度と辿り着けなくなる。よって渡すのは**生のテキスト**で、`trim()` は数値・真偽・日時など
+/// 空白が意味を持たない値の側（各 parser）で行う。
+///
+/// 代わりに「要素の入れ子で生じる整形用の空白」を落とすため、**子要素を持つ要素には
+/// [`Node::Text`] を渡さない**（葉要素だけがテキストを持つ、という XML の使い方に依存する）。
+/// `trim()` して空なら捨てる形にしないのは、空白だけのキー（S3 では有効）が消えるため。
 fn walk<F>(xml: &str, what: &str, mut visit: F) -> Result<(), AppError>
 where
     F: FnMut(Node<'_>),
@@ -107,8 +117,13 @@ where
     let mut reader = Reader::from_reader(xml.as_bytes());
 
     let mut path: Vec<String> = Vec::new();
-    // 開いている各要素のテキスト蓄積（`path` と同じ深さ）。
-    let mut texts: Vec<String> = Vec::new();
+    /// 開いている 1 要素のテキスト蓄積と、子要素を持ったか。
+    struct Pending {
+        text: String,
+        has_child: bool,
+    }
+    // `path` と同じ深さ。
+    let mut texts: Vec<Pending> = Vec::new();
     let mut buf = Vec::new();
 
     let invalid = |e: &dyn std::fmt::Display| {
@@ -119,21 +134,29 @@ where
         let event = reader.read_event_into(&mut buf).map_err(|e| invalid(&e))?;
         match event {
             Event::Start(e) => {
+                if let Some(parent) = texts.last_mut() {
+                    parent.has_child = true;
+                }
                 path.push(local_name(e.name().as_ref()));
-                texts.push(String::new());
+                texts.push(Pending {
+                    text: String::new(),
+                    has_child: false,
+                });
             }
             Event::End(_) => {
-                if let Some(text) = texts.pop() {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        visit(Node::Text(&path, trimmed));
-                    }
+                if let Some(pending) = texts.pop()
+                    && !pending.has_child
+                {
+                    visit(Node::Text(&path, &pending.text));
                 }
                 visit(Node::End(&path));
                 path.pop();
             }
             // 空要素（`<LastModified/>`）は開始と終了が同時に来る。テキストは持たない。
             Event::Empty(e) => {
+                if let Some(parent) = texts.last_mut() {
+                    parent.has_child = true;
+                }
                 path.push(local_name(e.name().as_ref()));
                 visit(Node::End(&path));
                 path.pop();
@@ -141,14 +164,14 @@ where
             Event::Text(t) => {
                 let text = t.decode().map_err(|e| invalid(&e))?;
                 if let Some(top) = texts.last_mut() {
-                    top.push_str(text.as_ref());
+                    top.text.push_str(text.as_ref());
                 }
             }
             // CDATA はそのまま本文として扱う。
             Event::CData(t) => {
                 let text = t.decode().map_err(|e| invalid(&e))?;
                 if let Some(top) = texts.last_mut() {
-                    top.push_str(text.as_ref());
+                    top.text.push_str(text.as_ref());
                 }
             }
             // 実体参照・文字参照。`&name;` の形へ戻してから解決する
@@ -159,7 +182,7 @@ where
                     .map_err(|e| invalid(&e))?
                     .into_owned();
                 if let Some(top) = texts.last_mut() {
-                    top.push_str(&resolved);
+                    top.text.push_str(&resolved);
                 }
             }
             Event::Eof => break,
@@ -175,15 +198,35 @@ fn ends_with(path: &[String], parent: &str, child: &str) -> bool {
     path.len() >= 2 && path[path.len() - 1] == child && path[path.len() - 2] == parent
 }
 
-/// `ListAllMyBucketsResult` を解析してバケット一覧を返す。
-pub fn parse_list_buckets(xml: &str) -> Result<Vec<BucketEntry>, AppError> {
-    let mut buckets: Vec<BucketEntry> = Vec::new();
+/// `ListBuckets` の 1 ページ。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListBucketsPage {
+    pub buckets: Vec<BucketEntry>,
+    /// `<ContinuationToken>`（**`NextContinuationToken` ではない**。`ListObjectsV2` と
+    /// 要素名が違うので取り違えると 1 ページ目で打ち切ってしまう）。
+    /// 続きがあるときだけ返る（`IsTruncated` に当たる要素は無い）。
+    pub continuation_token: Option<String>,
+}
+
+/// `ListAllMyBucketsResult` を解析して 1 ページ分を返す。
+pub fn parse_list_buckets(xml: &str) -> Result<ListBucketsPage, AppError> {
+    let mut page = ListBucketsPage::default();
+    let buckets = &mut page.buckets;
     let mut current = BucketEntry::default();
+    let mut token: Option<String> = None;
 
     walk(xml, "ListBuckets", |node| match node {
+        // 最上位の `<ContinuationToken>`。`<Bucket>` の中には現れない。
+        Node::Text(path, text)
+            if path.last().is_some_and(|n| n == "ContinuationToken")
+                && !path.iter().any(|n| n == "Bucket") =>
+        {
+            token = Some(text.trim().to_string());
+        }
         // `<Buckets><Bucket><Name>`。`<Owner><DisplayName>` と取り違えない。
+        // バケット名は DNS 規則で空白を含められないので trim してよい。
         Node::Text(path, text) if ends_with(path, "Bucket", "Name") => {
-            current.name = text.to_string();
+            current.name = text.trim().to_string();
         }
         Node::Text(path, text) if ends_with(path, "Bucket", "CreationDate") => {
             current.creation_date = parse_iso8601(text);
@@ -199,7 +242,8 @@ pub fn parse_list_buckets(xml: &str) -> Result<Vec<BucketEntry>, AppError> {
         _ => {}
     })?;
 
-    Ok(buckets)
+    page.continuation_token = token.filter(|t| !t.is_empty());
+    Ok(page)
 }
 
 /// `ListBucketResult`（ListObjectsV2）を解析して 1 ページ分を返す。
@@ -211,6 +255,8 @@ pub fn parse_list_objects_v2(xml: &str) -> Result<ListObjectsPage, AppError> {
     let mut token: Option<String> = None;
 
     walk(xml, "ListObjectsV2", |node| match node {
+        // **キーは生のまま。** S3 のキーは前後に空白を含められ、`" a.txt"` と `"a.txt"` は
+        // 別オブジェクト。trim すると一覧から得たパスで別物を操作することになる。
         Node::Text(path, text) if ends_with(path, "Contents", "Key") => {
             current.key = text.to_string();
         }
@@ -221,14 +267,16 @@ pub fn parse_list_objects_v2(xml: &str) -> Result<ListObjectsPage, AppError> {
             current.last_modified = parse_iso8601(text);
         }
         // 最上位の `<Prefix>`（要求のエコーバック）はここに来ない。
+        // キーと同じ理由で生のまま（フォルダー名も前後空白を持ちうる）。
         Node::Text(path, text) if ends_with(path, "CommonPrefixes", "Prefix") => {
             page.common_prefixes.push(text.to_string());
         }
         Node::Text(path, text) if path.last().is_some_and(|n| n == "IsTruncated") => {
             is_truncated = text.trim().eq_ignore_ascii_case("true");
         }
+        // 継続トークンは不透明な識別子で空白に意味は無い。整形して返すサーバーに備えて畳む。
         Node::Text(path, text) if path.last().is_some_and(|n| n == "NextContinuationToken") => {
-            token = Some(text.to_string());
+            token = Some(text.trim().to_string());
         }
         Node::End(path) if path.last().is_some_and(|n| n == "Contents") => {
             if current.key.is_empty() {
@@ -253,12 +301,13 @@ pub fn parse_error(xml: &str) -> Option<S3ErrorBody> {
     let mut seen = false;
 
     let result = walk(xml, "Error", |node| match node {
+        // コードは `match` の分岐に使うので必ず畳む（空白が混ざると全部が未知コード扱いになる）。
         Node::Text(path, text) if ends_with(path, "Error", "Code") => {
-            error.code = text.to_string();
+            error.code = text.trim().to_string();
             seen = true;
         }
         Node::Text(path, text) if ends_with(path, "Error", "Message") => {
-            error.message = text.to_string();
+            error.message = text.trim().to_string();
             seen = true;
         }
         _ => {}
@@ -278,7 +327,7 @@ pub fn parse_upload_id(xml: &str) -> Result<String, AppError> {
         if let Node::Text(path, text) = node
             && path.last().is_some_and(|n| n == "UploadId")
         {
-            upload_id = Some(text.to_string());
+            upload_id = Some(text.trim().to_string());
         }
     })?;
     upload_id.ok_or_else(|| {
@@ -299,7 +348,9 @@ pub fn parse_copy_result_etag(xml: &str) -> Option<String> {
         if let Node::Text(path, text) = node
             && path.last().is_some_and(|n| n == "ETag")
         {
-            etag = Some(text.to_string());
+            // ETag はそのまま `CompleteMultipartUpload` の本文へ載せるので、
+            // 整形由来の空白が混じると `InvalidPart` になる。畳んでおく。
+            etag = Some(text.trim().to_string());
         }
     });
     result.ok().and(etag)
