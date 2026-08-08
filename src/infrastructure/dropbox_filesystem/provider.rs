@@ -1,11 +1,12 @@
 use super::models::{
-    DropboxEntry, ListFolderContinueResponse, ListFolderResponse, file_preview_url,
-    path_display_to_url, url_to_api_path,
+    DropboxEntry, ListFolderContinueResponse, ListFolderResponse, SearchV2Response,
+    file_preview_url, path_display_to_url, url_to_api_path,
 };
 use super::{API_BASE_URL, CONTENT_BASE_URL, DropboxProvider, header_safe_json};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
 use crate::domain::fs_boundary_path::join_child;
+use crate::domain::virtual_path::SearchQuery;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use crate::infrastructure::rest_cloud_filesystem::{
     CloudHttp, CloudProvider, RestCloudFileSystem, sort_folders_first,
@@ -15,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
+
+/// 検索（#1301）の 1 ページあたり取得件数（`options.max_results`）。
+const SEARCH_PAGE_SIZE: u32 = 200;
 
 /// Dropbox API レスポンスのステータスを確認し、エラーの場合はエラーを返す。
 pub(crate) async fn check_dropbox_response(
@@ -115,6 +119,79 @@ impl CloudProvider for DropboxProvider {
 
         let items = entries.iter().map(|e| e.to_file_item()).collect();
         let next = if has_more { Some(next_cursor) } else { None };
+        Ok((items, next))
+    }
+
+    /// `files/search_v2` は `options.path` で配下限定検索ができるので、起点は問わない。
+    ///
+    /// 送れる自由文は `query` 1 つだけなので、条件は
+    /// [`SearchQuery::server_search_needle`] が選んだ 1 語に畳む。
+    fn supports_search(&self, _base: &Path, query: &SearchQuery) -> bool {
+        query.server_search_needle().is_some()
+    }
+
+    /// 検索の 1 ページ。カーソルの有無で `search_v2` と `search/continue_v2` を使い分ける。
+    ///
+    /// **`filename_only` は内容条件の有無で切り替える。** 既定（`false`）のままだと名前だけの
+    /// 検索でも本文が対象に入り、検索語をたまたま含む無関係な文書が並ぶ。名前条件は
+    /// `SearchMatcher` で再照合されるので実害は「余計な往復」だが、明示しない理由もない。
+    ///
+    /// なお **Dropbox の全文検索は Professional / Business 以上のプラン限定**で、Basic では
+    /// `filename_only: false` を送っても名前しか索引されない。プランは API から素直に取れず、
+    /// 取れたとしても「内容検索が使えない」と宣言してしまうと再帰走査へ落ちて全ファイルの
+    /// ダウンロードになる——それは内容検索を引き受けないと決めた理由そのもの。ここでは
+    /// 引き受け、結果が出ないことをプランの制約として `docs` に記す。
+    async fn search_page<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        base: &'a Path,
+        query: &'a SearchQuery,
+        cursor: Option<String>,
+    ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
+        let (url, body) = match &cursor {
+            Some(c) => (
+                format!("{}/files/search/continue_v2", http.base_url),
+                serde_json::json!({ "cursor": c }),
+            ),
+            None => {
+                let needle = query.server_search_needle().unwrap_or_default();
+                (
+                    format!("{}/files/search_v2", http.base_url),
+                    serde_json::json!({
+                        "query": needle,
+                        "options": {
+                            "path": url_to_api_path(&base.to_string_lossy()),
+                            "max_results": SEARCH_PAGE_SIZE,
+                            "file_status": "active",
+                            "filename_only": query.content.is_empty(),
+                        },
+                    }),
+                )
+            }
+        };
+
+        let resp = http
+            .client
+            .post(&url)
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        let resp = check_dropbox_response(resp, "search_v2").await?;
+        let r: SearchV2Response = resp
+            .json()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+
+        let items: Vec<FileItem> = r
+            .matches
+            .iter()
+            // `.tag` が `metadata` 以外（削除済み等）の一致は実体を持たない。
+            .filter_map(|m| m.metadata.metadata.as_ref())
+            .map(|e| e.to_file_item())
+            .collect();
+        let next = if r.has_more { r.cursor } else { None };
         Ok((items, next))
     }
 

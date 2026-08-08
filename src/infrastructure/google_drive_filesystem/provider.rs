@@ -1,7 +1,7 @@
 use super::models::{DriveFile, FOLDER_MIME, FileListResponse, ROOT_ID};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
@@ -56,6 +56,15 @@ pub(crate) async fn check_drive_response(
 pub(crate) fn extract_file_id(path: &Path) -> String {
     let s = path.to_string_lossy();
     s.strip_prefix("gdrive://").unwrap_or(&s).to_string()
+}
+
+/// Google Drive の `q` に埋め込む文字列リテラルをエスケープする。
+///
+/// バックスラッシュを先に退避してからシングルクォートを処理する。順序を逆にすると、
+/// クォート用に足したバックスラッシュ自身がもう一度エスケープされて `\\'` になり、
+/// リテラルが閉じてクエリが壊れる。
+pub(crate) fn escape_drive_literal(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 /// `file_id` の DriveFile メタデータを取得する（`fields` で要求フィールドを指定する）。
@@ -115,7 +124,7 @@ impl CloudProvider for GoogleDriveProvider {
         let folder_id = extract_file_id(parent);
         let q = format!(
             "'{}' in parents and trashed = false",
-            folder_id.replace('\'', "\\'")
+            escape_drive_literal(&folder_id)
         );
         let fields = format!("nextPageToken,files({})", FIELDS);
         let mut url = format!(
@@ -138,6 +147,71 @@ impl CloudProvider for GoogleDriveProvider {
             .await
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
         let resp = check_drive_response(resp, "list_children").await?;
+        let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+        })?;
+
+        let items: Vec<FileItem> = page.files.iter().map(|f| f.to_file_item()).collect();
+        Ok((items, page.next_page_token))
+    }
+
+    /// **ドライブルート起点のときだけ**引き受ける（#1301）。
+    ///
+    /// Google Drive の `q` にサブツリーを限定する書き方は無い。`'{id}' in parents` は**直下
+    /// のみ**で、配下全体を絞るにはヒットごとに祖先を辿って基底の下かどうかを確かめるしかなく、
+    /// それは「速くするために検索 API を使う」という目的を打ち消す。ルート起点なら限定自体が
+    /// 不要なので、そこだけサーバーサイドへ寄せ、サブフォルダー起点は再帰走査に残す。
+    ///
+    /// 5 サービスの中でここだけ「基底に依存する」ため、能力宣言は `base` を受け取る形になっている。
+    fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
+        extract_file_id(base) == ROOT_ID
+            && (!query.term.is_empty() || !query.content.is_empty())
+    }
+
+    /// 検索の 1 ページ。`q` は複数の述語を `and` で繋げるため、名前条件と内容条件を
+    /// **別々に**送れる（自由文 1 つに畳む他 3 サービスとの違い）。
+    ///
+    /// 起点はドライブルート限定（[`supports_search`](Self::supports_search)）なので、親に
+    /// よる絞り込みは付けない。`trashed = false` はごみ箱を除くための必須条件で、これが無いと
+    /// 削除済みファイルが結果に混ざる。
+    async fn search_page<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        _base: &'a Path,
+        query: &'a SearchQuery,
+        cursor: Option<String>,
+    ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
+        let mut clauses = vec!["trashed = false".to_string()];
+        if !query.term.is_empty() {
+            clauses.push(format!("name contains '{}'", escape_drive_literal(&query.term)));
+        }
+        if !query.content.is_empty() {
+            clauses.push(format!(
+                "fullText contains '{}'",
+                escape_drive_literal(&query.content)
+            ));
+        }
+        let q = clauses.join(" and ");
+        let fields = format!("nextPageToken,files({})", FIELDS);
+        let mut url = format!(
+            "{}/files?q={}&fields={}&pageSize={}",
+            http.base_url,
+            urlencoding::encode(&q),
+            urlencoding::encode(&fields),
+            PAGE_SIZE,
+        );
+        if let Some(pt) = &cursor {
+            url.push_str(&format!("&pageToken={}", urlencoding::encode(pt)));
+        }
+
+        let resp = http
+            .client
+            .get(&url)
+            .bearer_auth(http.token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+        let resp = check_drive_response(resp, "search").await?;
         let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
             AppError::GoogleDriveError(format!("JSON parse error: {}", e))
         })?;

@@ -50,6 +50,18 @@ pub struct BoxFolderItems {
     pub limit: u64,
 }
 
+/// `GET /2.0/search` のレスポンス（#1301）。形は `/folders/{id}/items` と同じ
+/// offset/limit ページネーションだが、`entries` に任意の深さの項目が並ぶ。
+#[derive(Deserialize, Debug)]
+pub struct BoxSearchResults {
+    #[serde(default)]
+    pub entries: Vec<BoxEntry>,
+    #[serde(default)]
+    pub total_count: u64,
+    #[serde(default)]
+    pub offset: u64,
+}
+
 /// simple upload（`POST /files/content` ／ `/files/{id}/content`）のレスポンス。
 /// 作成・更新されたファイルが `entries` に 1 件返る。
 #[derive(Deserialize, Debug)]

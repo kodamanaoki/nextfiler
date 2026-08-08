@@ -133,6 +133,27 @@ impl SearchQuery {
             && !self.empty_folders
     }
 
+    /// サーバーサイド検索 API（#1301）へ渡す**唯一の検索語**。条件が 1 語も無ければ `None`。
+    ///
+    /// クラウドの検索 API はたいてい自由文の入力が 1 つしかなく（Graph の `q`、Dropbox の
+    /// `query`、Box の `query`）、名前と内容を別々の条件として渡せない。そこで**内容語を
+    /// 優先**する——名前条件は結果に対して
+    /// [`SearchMatcher::matches`] で正確に効かせられるのに対し、内容はサーバーに聞くしか
+    /// 確かめる術が無いためである。内容語が無ければ検索語を送る。
+    ///
+    /// 語が無い場合（`type:image` だけ、`after:` だけ）に `None` を返すのは、空の検索語を
+    /// 受け付けるかどうかがサービスごとに違い、「全件返る」と「エラー」のどちらにも転ぶため。
+    /// 呼び出し側（`supports_search`）はこれが `None` なら引き受けず、再帰走査へ譲る。
+    pub fn server_search_needle(&self) -> Option<&str> {
+        if !self.content.is_empty() {
+            Some(&self.content)
+        } else if !self.term.is_empty() {
+            Some(&self.term)
+        } else {
+            None
+        }
+    }
+
     /// 1 回の走査で使い回す照合器を作る。検索語・内容語の小文字化と日付の絶対時刻への解決を、
     /// 項目ごとに繰り返さないための前処理。
     pub fn matcher(&self) -> SearchMatcher<'_> {

@@ -27,6 +27,46 @@ pub(crate) struct GraphItem {
     pub(crate) last_modified: String,
     #[serde(rename = "webUrl")]
     pub(crate) web_url: Option<String>,
+    /// 親フォルダーの参照（#1301）。
+    ///
+    /// 一覧（`/children`）では親が呼び出し側の文脈で分かっているため要らないが、検索
+    /// （`/search(q=…)`）はドライブ内の任意の深さから項目を返すため、これが無いと結果の
+    /// パスを組み立てられない。**`$select` で明示的に要求しないと返らない**。
+    #[serde(rename = "parentReference")]
+    pub(crate) parent_reference: Option<GraphParentReference>,
+}
+
+/// driveItem の `parentReference`（#1301）。必要なのは親のパスだけ。
+#[derive(Deserialize, Debug)]
+pub(crate) struct GraphParentReference {
+    /// `/drive/root:/Docs/Sub` や `/drives/{drive-id}/root:/Docs/Sub` 形式の親パス。
+    /// ドライブルート直下の項目では `/drive/root:` のように `root:` で終わる。
+    pub(crate) path: Option<String>,
+}
+
+/// `parentReference.path` から、ドライブルート起点の item_path を取り出す（#1301）。
+///
+/// `/drives/{id}/root:/Docs/Sub` → `Docs/Sub`、`/drive/root:` → `""`（ルート直下）。
+/// パスは**パーセントエンコードされて返る**ため、セグメントごとにデコードして
+/// `build_result_path` が期待する生の item_path に戻す。
+///
+/// `root:` を含まない形（`remoteItem` 由来など、このドライブ外の項目）は `None`。呼び出し側は
+/// その項目を捨てる——推測でパスを組み立てると、開けも消せもしない項目が結果に並ぶ。
+pub(crate) fn item_path_from_parent_reference(parent_path: &str) -> Option<String> {
+    let rest = parent_path.split_once("root:")?.1;
+    let trimmed = rest.trim_start_matches('/');
+    Some(
+        trimmed
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                urlencoding::decode(s)
+                    .map(|d| d.into_owned())
+                    .unwrap_or_else(|_| s.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
 }
 
 /// 非同期 copy 等の進捗モニター応答。
