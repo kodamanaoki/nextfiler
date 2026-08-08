@@ -56,20 +56,38 @@ fn is_search_location(path: &Path) -> bool {
     path.to_string_lossy().starts_with(SEARCH_URL_PREFIX)
 }
 
-/// 「場所」列（#653 / #1303）が階層を区切る文字。ローカルもクラウドも同じ文字で並べる
-/// （同じ列に 2 種類の区切りを混在させない）。
-const LOCATION_SEPARATOR: char = '\\';
+/// ローカル基底の「場所」列（#653 / #1303）が階層を区切る文字＝Windows のパス区切り。
+pub const LOCAL_LOCATION_SEPARATOR: char = '\\';
+
+/// クラウド基底の「場所」列が階層を区切る文字＝URL の区切り。
+pub const CLOUD_LOCATION_SEPARATOR: char = '/';
+
+/// 「場所」列の区切り文字を基底の種別から決める（#1303）。**単一ソース。**
+///
+/// パンくず・アドレスバーがその場所を見せている書き方に合わせる——ローカルは
+/// `C:\Users\me\docs`、クラウドは `https://.../Documents/docs`。列だけ別の流儀にすると、
+/// 同じ階層が画面の場所によって違う顔で出る。
+///
+/// 1 つの検索結果ビューの基底は 1 つなので、**同じ列に 2 種類が混ざることはない**
+/// （混在して見えるのは基底の違う別タブを見比べたときだけで、それは違って当然）。
+fn location_separator(base: &VirtualPath) -> char {
+    if base.is_cloud() {
+        CLOUD_LOCATION_SEPARATOR
+    } else {
+        LOCAL_LOCATION_SEPARATOR
+    }
+}
 
 /// 所在の相対表示パスへ 1 段下のフォルダー名を足す（#1303）。`parent` が空（＝検索起点）
 /// なら `name` そのもの。
 ///
 /// **パスとして結合しない。** 組み立てるのは表示用の名前チェーンで、フラット id の
 /// クラウド FS では項目の `path`（`gdrive://{id}`）と階層構造がそもそも一致しない。
-fn join_location(parent: &str, name: &str) -> String {
+fn join_location(parent: &str, name: &str, separator: char) -> String {
     if parent.is_empty() {
         name.to_string()
     } else {
-        format!("{parent}{LOCATION_SEPARATOR}{name}")
+        format!("{parent}{separator}{name}")
     }
 }
 
@@ -81,14 +99,23 @@ pub struct SearchFileSystem {
     base_path: PathBuf,
     /// 検索条件
     query: SearchQuery,
+    /// 「場所」列（#1303）が階層を区切る文字。基底の種別で決まる（[`location_separator`]）ため、
+    /// 走査する側では持ち回るだけ。
+    separator: char,
 }
 
 impl SearchFileSystem {
-    pub fn new(base_fs: Arc<dyn FileSystem>, base_path: PathBuf, query: SearchQuery) -> Self {
+    pub fn new(
+        base_fs: Arc<dyn FileSystem>,
+        base_path: PathBuf,
+        query: SearchQuery,
+        separator: char,
+    ) -> Self {
         Self {
             base_fs,
             base_path,
             query,
+            separator,
         }
     }
 
@@ -193,7 +220,7 @@ impl SearchFileSystem {
         // になる。自身も空なら親へ判断を委ね、ここでは列挙しない（親ごと削除されるため）。
         let mut empty_children: Vec<FileItem> = Vec::new();
         for subdir in subdirs {
-            let child_rel = join_location(rel, &subdir.name);
+            let child_rel = join_location(rel, &subdir.name, self.separator);
             if self.walk(&subdir.path, &child_rel, matcher, sink, cancel, false)? {
                 empty_children.push(subdir);
             } else {
@@ -413,6 +440,7 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
             self.local_fs.clone(),
             p.clone(),
             query.clone(),
+            location_separator(base),
         )))
     }
 }
@@ -473,6 +501,7 @@ impl SearchBackendProvider for CloudRecursiveWalkSearchBackend {
             base_fs,
             base.to_fs_path(),
             query.clone(),
+            location_separator(base),
         )))
     }
 }
@@ -506,6 +535,7 @@ mod tests {
             Arc::new(LocalFileSystem::new()),
             base.to_path_buf(),
             SearchQuery::new(term),
+            LOCAL_LOCATION_SEPARATOR,
         )
     }
 
@@ -515,6 +545,7 @@ mod tests {
             Arc::new(LocalFileSystem::new()),
             base.to_path_buf(),
             SearchQuery::parse_omnibar_text(omnibar_text),
+            LOCAL_LOCATION_SEPARATOR,
         )
     }
 
@@ -818,6 +849,7 @@ mod tests {
             base.clone(),
             PathBuf::from("/base"),
             SearchQuery::parse_omnibar_text("content:needle"),
+            LOCAL_LOCATION_SEPARATOR,
         );
 
         assert!(fs.content_matches(&item, "needle"));
@@ -847,7 +879,12 @@ mod tests {
     fn bounded_read_is_forwarded_to_base_fs() {
         let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
         base.set_read_data(PathBuf::from("/base/a.txt"), b"hello".to_vec());
-        let fs = SearchFileSystem::new(base.clone(), PathBuf::from("/base"), SearchQuery::new(""));
+        let fs = SearchFileSystem::new(
+            base.clone(),
+            PathBuf::from("/base"),
+            SearchQuery::new(""),
+            LOCAL_LOCATION_SEPARATOR,
+        );
 
         fs.open_read_bounded(Path::new("/base/a.txt"), 3)
             .expect("bounded read failed");
@@ -1138,6 +1175,7 @@ mod tests {
             cloud.clone(),
             PathBuf::from("root"),
             SearchQuery::new("report"),
+            CLOUD_LOCATION_SEPARATOR,
         );
         assert!(
             search_fs.as_shell_actionable().is_none(),
@@ -1150,8 +1188,12 @@ mod tests {
 
         // 能力を持たない基底では委譲しても None のまま（勝手に生やさない）。
         let plain = Arc::new(MockFileSystem::new(vec![]));
-        let plain_search =
-            SearchFileSystem::new(plain, PathBuf::from("root"), SearchQuery::new("report"));
+        let plain_search = SearchFileSystem::new(
+            plain,
+            PathBuf::from("root"),
+            SearchQuery::new("report"),
+            CLOUD_LOCATION_SEPARATOR,
+        );
         assert!(plain_search.as_web_openable().is_none());
     }
 
@@ -1565,6 +1607,10 @@ mod tests {
     /// **フラット id のクラウドでも所在が出る（#1303 の核心）。** 項目の `path` は
     /// `gdrive://{id}` で親を辿る手段が無く、パスから相対化する実装ではここが空になる。
     /// 所在を走査が組んでいることの対照として、`path` に祖先が無いことも併せて固定する。
+    ///
+    /// 区切りは **URL の `/`**（ローカル基底の `\` とは違う）。パンくず・アドレスバーが
+    /// クラウドの階層を `/` で見せているので、列だけ `\` にすると同じ階層が画面の場所に
+    /// よって違う顔で出る。
     #[test]
     fn flat_id_cloud_results_carry_their_location() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
@@ -1601,7 +1647,7 @@ mod tests {
             vec![
                 ("report.txt".to_string(), None),
                 ("report2.txt".to_string(), Some("sub".to_string())),
-                ("report3.txt".to_string(), Some(r"sub\deep".to_string())),
+                ("report3.txt".to_string(), Some("sub/deep".to_string())),
             ]
         );
         // 対照: 所在は `path` からは復元できない（単一セグメントの不透明な id）。
@@ -1628,6 +1674,73 @@ mod tests {
         assert_eq!(
             found_locations(&make_filtered_fs(base, "empty:folders")),
             vec![("hollow".to_string(), Some("parent".to_string()))]
+        );
+    }
+
+    /// 区切り文字は**基底の種別**で決まる（#1303）。ローカルは Windows の `\`、クラウド 5 系統は
+    /// URL の `/`。クラウドを 1 つでも取りこぼすと、そのサービスだけ列が別の流儀になる。
+    #[test]
+    fn location_separator_follows_the_base_kind() {
+        assert_eq!(location_separator(&abs_local_base()), '\\');
+        let cloud_bases = [
+            VirtualPath::GoogleDrive {
+                segments: vec![("root".into(), "Google Drive".into())],
+            },
+            VirtualPath::Box {
+                segments: vec![("0".into(), "Box".into())],
+            },
+            VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home".to_string(),
+            },
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents".to_string(),
+            },
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string(),
+            },
+        ];
+        for base in &cloud_bases {
+            assert_eq!(
+                location_separator(base),
+                '/',
+                "クラウド基底は URL の区切り: {}",
+                base.to_string_lossy()
+            );
+        }
+    }
+
+    /// URL 系クラウド（Dropbox）でも走査が所在を組む。**基底 URL の文字列相対化ではない**——
+    /// 区切りが `/` なのは基底の種別で決めているからで、`path` を切った結果ではない。
+    #[test]
+    fn url_cloud_results_carry_their_location_with_url_separator() {
+        let home = "https://www.dropbox.com/home";
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from(home),
+            vec![cloud_item("Work", &format!("{home}/Work"), true)],
+        );
+        mock.set_directory_listing(
+            PathBuf::from(format!("{home}/Work")),
+            vec![cloud_item("2024", &format!("{home}/Work/2024"), true)],
+        );
+        mock.set_directory_listing(
+            PathBuf::from(format!("{home}/Work/2024")),
+            vec![cloud_item(
+                "report.txt",
+                &format!("{home}/Work/2024/report.txt"),
+                false,
+            )],
+        );
+
+        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let base = VirtualPath::Dropbox {
+            url: home.to_string(),
+        };
+        let search_fs = backend.create(&base, &SearchQuery::new("report")).unwrap();
+
+        assert_eq!(
+            found_locations(search_fs.as_ref()),
+            vec![("report.txt".to_string(), Some("Work/2024".to_string()))]
         );
     }
 }

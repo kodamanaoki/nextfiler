@@ -1781,6 +1781,7 @@ mod tests {
             base_fs,
             PathBuf::from("C:\\"),
             query.clone(),
+            crate::infrastructure::search_filesystem::LOCAL_LOCATION_SEPARATOR,
         ));
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
