@@ -1397,5 +1397,23 @@ mod tests {
         assert_eq!(KeyboardHandler::scheme_prefix_end("C:/Users"), None);
         assert_eq!(KeyboardHandler::scheme_prefix_end("//server/share"), None);
         assert_eq!(KeyboardHandler::scheme_prefix_end("://nohost"), None);
+        // ドライブレター + 二重スラッシュは 1 文字スキームではなく物理パス（#1302）。
+        // ここを URL 扱いにすると、同じ規則を共有する解決側（`UnsupportedSchemeProvider`）が
+        // `C://Windows` を「未対応スキーム `C://`」として弾く。
+        assert_eq!(KeyboardHandler::scheme_prefix_end("C://Windows"), None);
+        assert_eq!(KeyboardHandler::scheme_prefix_end("c://"), None);
+    }
+
+    /// #1302: ドライブレターは URL 分岐へ入らず、ドライブレター補完側で処理される。
+    ///
+    /// スキーム判定を domain の `url_scheme` へ寄せた際に、1 文字スキームを除いたことで
+    /// `C://` がこちらへ回るようになった（従来は `C://` のまま返っていた）。
+    #[test]
+    fn drive_letter_with_double_slash_takes_the_drive_letter_branch() {
+        assert_eq!(KeyboardHandler::normalize_address_input("C://"), "C:\\");
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("C://Windows"),
+            "C://Windows"
+        );
     }
 }

@@ -189,7 +189,15 @@ impl SchemeProvider for UnsupportedSchemeProvider {
         path: &VirtualPath,
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        Err(unsupported_location_error(&path.to_string_lossy()))
+        // `supports()` が見たのと**同じ文字列**（`PathBuf` の中身）から判定する。
+        // `VirtualPath::to_string_lossy()` は `to_canonical_url()` で、`Physical` を
+        // `file://…` へ percent-encode して書き出す経路を持つ（生のまま返るのは
+        // `contains("://")` に当たる場合だけ、という別の規則）。そちらを読むと、
+        // 引き受けたのは `dropbox://home` なのに文言は `file://` になりうる。
+        let VirtualPath::Physical(p) = path else {
+            return Err(AppError::InvalidPath(path.to_string_lossy()));
+        };
+        Err(unsupported_location_error(&p.to_string_lossy()))
     }
 }
 
