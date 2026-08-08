@@ -42,13 +42,17 @@ pub const ID_MIGEMO_PATH_EDIT: i32 = 1203;
 pub const ID_MIGEMO_BTN_BROWSE: i32 = 1204;
 pub const ID_MIGEMO_STATUS_LABEL: i32 = 1205;
 
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 56);
-const ENABLED: (i32, i32, i32, i32) = (16, 76, 460, 20);
-const PATH_LABEL: (i32, i32, i32, i32) = (16, 104, 200, 20);
-const PATH_EDIT: (i32, i32, i32, i32) = (16, 128, 356, 24);
+// 高さは**文言が最も嵩む言語**で決める。行送りは 96dpi 換算で 20px（144dpi 実測 30px、#867）。
+// 説明は英語で 4 行になる（日本語は 3 行）ので 4 行ぶん + 余白を確保する。56 で切ったところ、
+// 英語ロケールで 4 行目が枠外へ出たうえ 3 行目がチェックボックスに重なった。
+const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
+const ENABLED: (i32, i32, i32, i32) = (16, 106, 460, 20);
+const PATH_LABEL: (i32, i32, i32, i32) = (16, 134, 200, 20);
+const PATH_EDIT: (i32, i32, i32, i32) = (16, 158, 356, 24);
 // 入力欄の右隣。16 + 356 + 8 = 380（右端は説明と揃えて 476）。
-const BROWSE: (i32, i32, i32, i32) = (380, 128, 96, 24);
-const STATUS: (i32, i32, i32, i32) = (16, 160, 460, 40);
+const BROWSE: (i32, i32, i32, i32) = (380, 158, 96, 24);
+// 状態はエラー理由（OS のメッセージ + 指定したパス）を含みうるので 3 行ぶん取る。
+const STATUS: (i32, i32, i32, i32) = (16, 190, 460, 60);
 
 const ALL_IDS: [i32; 6] = [
     ID_MIGEMO_DESC_LABEL,
@@ -377,6 +381,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// コントロールが縦に重ならず、ボタン領域より上に収まっている。
+    ///
+    /// 実機で英語ロケールの説明が 4 行になり、**3 行目がチェックボックスへ食い込んだ**
+    /// （#867 と同型の行送り見積もり誤り）。文言の長さそのものはテストで測れないが、
+    /// 「各コントロールに割り当てた高さぶんは他と重ならない」ことはここで固定できる。
+    #[test]
+    fn controls_do_not_overlap_and_fit_above_the_buttons() {
+        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+
+        // 生成順（＝上から下）に並べる。
+        let rows = [
+            ("説明", DESC),
+            ("有効化", ENABLED),
+            ("辞書ラベル", PATH_LABEL),
+            ("辞書入力", PATH_EDIT),
+            ("状態", STATUS),
+        ];
+
+        for pair in rows.windows(2) {
+            let (upper_name, upper) = pair[0];
+            let (lower_name, lower) = pair[1];
+            assert!(
+                upper.1 + upper.3 <= lower.1,
+                "{upper_name}（y={}..{}）が {lower_name}（y={}）に食い込んでいる",
+                upper.1,
+                upper.1 + upper.3,
+                lower.1
+            );
+        }
+
+        // 「参照…」は入力欄と同じ行。横に重ならないこと。
+        assert_eq!(BROWSE.1, PATH_EDIT.1, "参照ボタンは入力欄と同じ行");
+        assert!(
+            PATH_EDIT.0 + PATH_EDIT.2 <= BROWSE.0,
+            "入力欄と参照ボタンが横に重なっている"
+        );
+
+        let bottom = STATUS.1 + STATUS.3;
+        assert!(
+            bottom <= BUTTON_AREA_TOP,
+            "最下端 {bottom} が OK/キャンセルの領域（{BUTTON_AREA_TOP}）へはみ出している"
+        );
     }
 
     /// `status_text` が全バリアントを i18n キーへ割り当てている（未初期化のテスト環境では

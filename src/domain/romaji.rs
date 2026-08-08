@@ -186,10 +186,16 @@ fn convert(romaji: &str) -> Reading {
         }
 
         // 表の最長一致。
+        //
+        // 切り出しは `str::get` で行う。`&romaji[i..i + len]` と直接スライスすると、
+        // 非 ASCII を含む入力（`kあ` など）で文字境界を割って **panic** する。今の呼び出し元は
+        // インクリメンタルサーチの `A-Z` だけだが、この関数は `pub` なので入力を選ばない。
         let mut matched = false;
         let max = MAX_ROMAJI_LEN.min(bytes.len() - i);
         for len in (1..=max).rev() {
-            let spell = &romaji[i..i + len];
+            let Some(spell) = romaji.get(i..i + len) else {
+                continue;
+            };
             if let Some(k) = lookup(spell) {
                 kana.push_str(k);
                 i += len;
@@ -341,6 +347,22 @@ mod tests {
         let reading = &to_readings("kaq")[0];
         assert_eq!(reading.kana, "か");
         assert_eq!(reading.pending, "q");
+    }
+
+    #[test]
+    fn non_ascii_input_does_not_panic() {
+        // 直接スライスしていた頃は、非 ASCII の途中でバイト境界を割って panic した。
+        // 変換できるところまで進み、残りを未確定として返す。
+        let reading = &to_readings("kあ")[0];
+        assert_eq!(reading.kana, "");
+        assert_eq!(reading.pending, "kあ", "k 単独は表に無いのでそこから未確定");
+
+        let reading = &to_readings("kaあい")[0];
+        assert_eq!(reading.kana, "か");
+        assert_eq!(reading.pending, "あい");
+
+        // 先頭から非 ASCII でも落ちない。
+        assert_eq!(to_readings("あ")[0].pending, "あ");
     }
 
     #[test]

@@ -4,9 +4,9 @@
 //! 配布物に含められないため、利用者が置いた辞書を設定で指すと有効になる。辞書が無ければ
 //! インクリメンタルサーチは従来どおりの ASCII 前方一致で動く。
 //!
-//! 読み込み（ファイル I/O とエンコーディング）は
-//! [`infrastructure::migemo_dict_loader`](crate::infrastructure::migemo_dict_loader) が持ち、
-//! ここはテキストを受け取ってからの純粋な処理だけを扱う。
+//! 読み込み（ファイル I/O とエンコーディング）は `infrastructure::migemo_dict_loader` が持ち、
+//! ここはテキストを受け取ってからの純粋な処理だけを扱う（application から infrastructure へは
+//! doc リンクであっても向けないので、名前だけ挙げる）。
 
 pub mod candidates;
 pub mod dictionary;
