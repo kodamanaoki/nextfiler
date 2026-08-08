@@ -14,7 +14,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | プレビューペイン | 非表示 | `F11` / 表示メニュー「プレビュー」 | `window.preview_visible`（既定 `false`）・`window.preview_width` |
 
 - ペイン分割・ツリー表示は設定ダイアログの「表示」カテゴリからも切り替えられます
-  （`settings_dialog/panel_display.rs`）。
+  （`settings_dialog/category/panel_display.rs`）。
 - `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` は `command_registry` に登録されていないため、
   メニューバー・コマンドバー・コマンドパレットのいずれにも現れません。実行経路は
   **`1` / `2` キーと設定ダイアログのチェックボックスだけ**です。

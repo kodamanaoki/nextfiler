@@ -510,7 +510,7 @@ impl AppConfig {
 `cloud_services()` は `enabled` でフィルタするため、UI 配線を怠ると新サービスは設定画面から有効化
 できず、ユーザーが手で `config.toml` を編集しない限りツリーにも一覧にも現れない。
 
-- **`src/presentation/dialogs/settings_dialog/panel_cloud.rs`** — サービス数が随所に固定で埋まっているため、
+- **`src/presentation/dialogs/settings_dialog/category/panel_cloud.rs`** — サービス数が随所に固定で埋まっているため、
   次をすべて新サービス分だけ拡張する:
   - `CloudChecks`（現状 5 サービス固定のチェックボックス集合）にフィールドを 1 つ追加
   - `create`（チェックボックス生成・`config.*_enabled()` での初期化）
@@ -542,9 +542,13 @@ impl AppConfig {
 >   `resolve_or_migrate_my_service_secret`（`resolve_or_migrate_google_drive_secret` に倣う）を追加。
 > - **`src/main.rs`** — 起動時に `resolve_or_migrate_*` で secret を解決し（移行が起きたら config を
 >   再保存して toml の平文を除去）、`AuthConfig::for_my_service(client_id, secret)` を組む。
-> - **`src/presentation/dialogs/settings_dialog/panel_my_service.rs`** — `panel_box.rs` /
+> - **`src/presentation/dialogs/settings_dialog/category/panel_my_service.rs`** — `panel_box.rs` /
 >   `panel_google_drive.rs` に倣った専用パネル（`client_id` と `client_secret` 入力欄。secret 欄は DPAPI
 >   ストアの値で初期化）を新設する（`enabled` チェックボックスの `panel_cloud.rs` とは別）。
+> - **`src/presentation/dialogs/settings_dialog/category.rs`** — 上のパネルを `pub mod panel_my_service;`
+>   で宣言し、`CATEGORIES` へ `parent: Some("cloud")` のエントリを 1 つ足す。**これを怠るとパネルは
+>   コンパイルされるがツリーに現れず、設定画面から資格情報を入力できない**（詳細は
+>   [`specs/operations/configuration.md` 3.1](../specs/operations/configuration.md#31-全体構成)）。
 > - **`src/presentation/dialogs/settings_dialog.rs`** — 適用時に入力 secret を `DpapiSecretStore` へ
 >   `save` / 空なら `clear` する。
 > - **実行中 `AuthService` への反映** — 設定適用後、`AuthConfig::for_my_service(...)` を組んで
@@ -632,13 +636,14 @@ SchemeDescriptor {
 | 1 | `src/infrastructure.rs` | `pub mod my_service_filesystem;` を追加 |
 | 2 | `src/application/navigator/scheme_provider.rs` | `build_scheme_providers` に `CloudSchemeProvider` を 1 件追加 |
 | 3 | `src/domain/config.rs` | `MyServiceConfig`（`client_secret` に `#[serde(skip_serializing, default)]`・`enabled` 含む）+ `AppConfig` フィールド + `my_service_enabled()` |
-| 3 | `src/presentation/dialogs/settings_dialog/panel_cloud.rs` | `CloudChecks` / `create` / `read_values` / `ALL_IDS` / `ROW_Y` / `reposition()` の `ids` 配列を新サービス分拡張（有効トグルの UI） |
+| 3 | `src/presentation/dialogs/settings_dialog/category/panel_cloud.rs` | `CloudChecks` / `create` / `read_values` / `ALL_IDS` / `ROW_Y` / `reposition()` の `ids` 配列を新サービス分拡張（有効トグルの UI） |
 | 3 | `src/presentation/dialogs/settings_dialog.rs` | `read_values` の適用処理に新サービスを追加 |
 | 4 | `src/domain/auth.rs` | `ServiceType` バリアント + `from_my_service_config`（BYO なら `for_my_service`）+ `*_SCOPES`（BYO なら `is_ready()`） |
 | 4 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_MY_SERVICE`（トークン用） |
 | 4 | `src/main.rs` | `AuthService` 生成 + `auth_services.insert(ServiceType::…)` + `try_restore_session()`（BYO なら secret の `resolve_or_migrate_*` も） |
 | 4（BYO のみ） | `src/infrastructure/auth/dpapi_secret_store.rs` | `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` + `resolve_or_migrate_my_service_secret` |
-| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog/panel_my_service.rs` | 専用資格情報パネル（`client_id`/`client_secret`。secret は DPAPI ストアで初期化） |
+| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog/category/panel_my_service.rs` | 専用資格情報パネル（`client_id`/`client_secret`。secret は DPAPI ストアで初期化） |
+| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog/category.rs` | 上のパネルの `pub mod` 宣言 + `CATEGORIES` へ `parent: Some("cloud")` のエントリを 1 件（**無いとツリーに現れない**） |
 | 4（BYO のみ） | `src/presentation/dialogs/settings_dialog.rs` | 適用時に secret を `DpapiSecretStore` へ `save`／空なら `clear` |
 | 4（BYO のみ） | `src/presentation/windows/main_window/app_messages.rs` | 設定適用後 `auth.update_config(for_my_service(...))` で実行中反映 |
 | 5 | `src/domain/virtual_path.rs` | バリアント + `is_my_service()` |

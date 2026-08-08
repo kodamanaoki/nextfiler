@@ -312,7 +312,7 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 
 実装: `src/infrastructure/viewer_launch.rs`（コマンドラインの組み立てと起動）・
 `src/presentation/windows/window_state/file_execute_controller.rs`（対象と拒否条件の判定）・
-`src/presentation/dialogs/settings_dialog/panel_viewer.rs`（設定 UI）。
+`src/presentation/dialogs/settings_dialog/category/panel_viewer.rs`（設定 UI）。
 
 ### 1.7 ユーザー定義外部コマンド（user_commands）
 
@@ -353,7 +353,7 @@ args = "$MF"
 `src/infrastructure/user_command_launch.rs`（値の差し込み・引用・起動）・
 `src/infrastructure/process_launch.rs`（`CreateProcessW` と Win32 引用規則の共通部）・
 `src/presentation/windows/window_state/user_command_controller.rs`（ランチャーと対象の判定）・
-`src/presentation/dialogs/settings_dialog/panel_user_commands.rs`・
+`src/presentation/dialogs/settings_dialog/category/panel_user_commands.rs`・
 `src/presentation/dialogs/user_command_edit_dialog.rs`（設定 UI）。
 
 ---
@@ -638,15 +638,17 @@ load 時、ファイル読み込み・TOML パース・デシリアライズの�
 `category.rs` の `parent_ids_exist_and_precede_children` が保証する）。
 `make_panel: None` はコントロールを持たないグルーピング用の親カテゴリで、`EmptyPanel` になる。
 
-カテゴリを足す手順は次の 3 つ:
+カテゴリを足す手順は次の 2 つ:
 
-1. `settings_dialog/panel_xxx.rs` を作る（`SettingsPanel` 実装 + `create`）。
-2. `settings_dialog.rs` へ `pub mod panel_xxx;` を足す。
-3. `CATEGORIES` へエントリを 1 つ足す。
+1. `settings_dialog/category/panel_xxx.rs` を作る（`SettingsPanel` 実装 + `create`）。
+2. `category.rs` へ `pub mod panel_xxx;` と `CATEGORIES` のエントリを 1 つずつ足す。
 
-> 1 と 2 は Rust のファイル宣言そのもので、**抜ければコンパイルエラーになる**
-> （`super::panel_xxx` が解決できない）。パネルを持たないグルーピング用カテゴリなら 3 だけで済む。
-> 対して**ツリー上の位置・パネル index・展開・`write_to_config` の走査順は 3 だけで決まる**——
+> パネル本体を `category/` 配下に置き、その `pub mod` 宣言も `category.rs` に持たせているのは、
+> **カテゴリ登録で編集するファイルを `category.rs` 1 本に閉じる**ため（#1315）。以前は宣言が
+> `settings_dialog.rs` にあり、登録が 2 ファイルに跨っていた。パネルを持たないグルーピング用
+> カテゴリなら `CATEGORIES` のエントリだけで済む。
+>
+> **ツリー上の位置・パネル index・展開・`write_to_config` の走査順は `CATEGORIES` だけで決まる**——
 > これらは以前は複数箇所へ手書きされ、食い違っても**コンパイルは通ってしまう**（ツリーのノードが
 > 別のパネルを開く等）のが #791 の解消対象だった。
 

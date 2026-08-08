@@ -7,7 +7,7 @@
 //! マクロを足したときにダイアログの説明だけが古いまま残る（利用者にとっては「効かない
 //! マクロが書いてある」状態になる）。
 //!
-//! [`panel_user_commands`]: crate::presentation::dialogs::settings_dialog::panel_user_commands
+//! [`panel_user_commands`]: crate::presentation::dialogs::settings_dialog::category::panel_user_commands
 
 use std::cell::RefCell;
 use std::rc::Rc;
