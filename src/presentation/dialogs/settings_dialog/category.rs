@@ -1,4 +1,4 @@
-//! 設定ダイアログのカテゴリ定義（#791）。
+//! 設定ダイアログのカテゴリ定義（#791）と、各カテゴリの右ペインパネル（`category/panel_*.rs`）。
 //!
 //! 左ペインのツリー構造・右ペインのパネル生成・パネル index（ツリーノードの `lParam`）を
 //! [`CATEGORIES`] 1 箇所から導出する。ツリー挿入・親子配線・展開・パネル `Vec` の構築は
@@ -10,14 +10,15 @@
 //!
 //! # カテゴリを足すとき
 //!
-//! 1. `settings_dialog/panel_xxx.rs` を作る（[`SettingsPanel`] 実装 + `create`）。
-//! 2. `settings_dialog.rs` へ `pub mod panel_xxx;` を足す。
-//! 3. [`CATEGORIES`] へエントリを 1 つ足す。
+//! 1. `settings_dialog/category/panel_xxx.rs` を作る（[`SettingsPanel`] 実装 + `create`）。
+//! 2. **このファイル**へ `pub mod panel_xxx;` と [`CATEGORIES`] のエントリを 1 つずつ足す。
 //!
-//! **1 と 2 は Rust のファイル宣言そのもので、抜ければコンパイルエラーになる**（`super::panel_xxx`
-//! が解決できない）。パネルを持たないグルーピング用カテゴリなら 3 だけで済む。
+//! パネルの `pub mod` 宣言をここに置き、パネル本体を `category/` 配下に置いているのは、
+//! **カテゴリ登録で編集するファイルをこの 1 本に閉じる**ため（#1315）。以前は宣言が
+//! `settings_dialog.rs` にあり、登録が 2 ファイルに跨っていた。パネルを持たないグルーピング用
+//! カテゴリなら [`CATEGORIES`] のエントリだけで済む。
 //!
-//! 対して**ツリー上の位置・パネル index・展開・`write_to_config` の走査順は 3 だけで決まる**
+//! **ツリー上の位置・パネル index・展開・`write_to_config` の走査順は [`CATEGORIES`] だけで決まる**
 //! ——これらは以前は複数箇所へ手書きされ、食い違っても**コンパイルは通ってしまう**（ツリーの
 //! ノードが別のパネルを開く等）のが #791 の解消対象だった。
 
@@ -30,6 +31,17 @@ use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::config::AppConfig;
 
 use super::panel::SettingsPanel;
+
+pub mod panel_bookmark;
+pub mod panel_box;
+pub mod panel_cloud;
+pub mod panel_display;
+pub mod panel_font;
+pub mod panel_google_drive;
+pub mod panel_language;
+pub mod panel_theme;
+pub mod panel_user_commands;
+pub mod panel_viewer;
 
 /// パネル生成が必要とする依存一式。
 ///
@@ -76,7 +88,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-language",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_language::create(hwnd, font, dpi, deps.config)
+            panel_language::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
@@ -84,7 +96,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-display",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_display::create(hwnd, font, dpi, deps.config)
+            panel_display::create(hwnd, font, dpi, deps.config)
         }),
     },
     // ビューア（#855）・ユーザーコマンド（#867）はどちらも「一般」の子。
@@ -93,7 +105,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-viewer",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_viewer::create(hwnd, font, dpi, deps.config)
+            panel_viewer::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
@@ -101,7 +113,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-user-commands",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_user_commands::create(hwnd, font, dpi, deps.config)
+            panel_user_commands::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
@@ -114,24 +126,20 @@ pub const CATEGORIES: &[CategorySpec] = &[
         id: "theme",
         i18n_key: "dialog-settings-category-theme",
         parent: Some("appearance"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_theme::create(hwnd, font, dpi, deps.config)
-        }),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_theme::create(hwnd, font, dpi, deps.config)),
     },
     CategorySpec {
         id: "font",
         i18n_key: "dialog-settings-category-font",
         parent: Some("appearance"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_font::create(hwnd, font, dpi, deps.config)
-        }),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_font::create(hwnd, font, dpi, deps.config)),
     },
     CategorySpec {
         id: "bookmarks",
         i18n_key: "dialog-settings-category-bookmarks",
         parent: None,
         make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_bookmark::create(hwnd, font, dpi, deps.registered_folder_manager.clone())
+            panel_bookmark::create(hwnd, font, dpi, deps.registered_folder_manager.clone())
         }),
     },
     // クラウド（親）配下に「全般（有効/無効）」「Google Drive」「Box」の 3 ページを並べる。
@@ -145,25 +153,21 @@ pub const CATEGORIES: &[CategorySpec] = &[
         id: "cloud-general",
         i18n_key: "dialog-settings-category-cloud-general",
         parent: Some("cloud"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_cloud::create(hwnd, font, dpi, deps.config)
-        }),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_cloud::create(hwnd, font, dpi, deps.config)),
     },
     CategorySpec {
         id: "google-drive",
         i18n_key: "dialog-settings-category-google-drive",
         parent: Some("cloud"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_google_drive::create(hwnd, font, dpi, deps.config)
+            panel_google_drive::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
         id: "box",
         i18n_key: "dialog-settings-category-box",
         parent: Some("cloud"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            super::panel_box::create(hwnd, font, dpi, deps.config)
-        }),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_box::create(hwnd, font, dpi, deps.config)),
     },
 ];
 

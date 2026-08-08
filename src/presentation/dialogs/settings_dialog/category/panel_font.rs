@@ -11,8 +11,8 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use super::layout::scale_to_dpi as s;
-use super::panel::SettingsPanel;
+use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_FONT_FAMILY_LABEL: i32 = 600;
 pub const ID_FONT_FAMILY_EDIT: i32 = 601;

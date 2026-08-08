@@ -23,8 +23,8 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::user_command_edit_dialog::UserCommandEditDialog;
 
-use super::layout::scale_to_dpi as s;
-use super::panel::SettingsPanel;
+use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // コントロール id はダイアログ全体で一意にする（#855）。1000 番台はビューアが使用中。
 pub const ID_UC_DESC_LABEL: i32 = 1100;

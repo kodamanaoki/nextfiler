@@ -13,8 +13,8 @@ use crate::infrastructure::auth::dpapi_secret_store::{
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use super::layout::scale_to_dpi as s;
-use super::panel::SettingsPanel;
+use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_BOX_DESC_LABEL: i32 = 810;
 pub const ID_BOX_CLIENT_ID_LABEL: i32 = 811;

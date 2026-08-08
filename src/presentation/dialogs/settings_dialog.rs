@@ -29,16 +29,6 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 pub mod category;
 pub mod layout;
 pub mod panel;
-pub mod panel_bookmark;
-pub mod panel_box;
-pub mod panel_cloud;
-pub mod panel_display;
-pub mod panel_font;
-pub mod panel_google_drive;
-pub mod panel_language;
-pub mod panel_theme;
-pub mod panel_user_commands;
-pub mod panel_viewer;
 
 use category::{CATEGORIES, PanelDeps};
 use layout::{

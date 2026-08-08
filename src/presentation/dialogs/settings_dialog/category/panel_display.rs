@@ -9,8 +9,8 @@ use crate::domain::config::{AppConfig as Config, NEW_TAB_LOCATION_CURRENT, NEW_T
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use super::layout::scale_to_dpi as s;
-use super::panel::SettingsPanel;
+use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_CHECK_DUAL_PANE: i32 = 400;
 pub const ID_CHECK_TREE_VIEW: i32 = 401;

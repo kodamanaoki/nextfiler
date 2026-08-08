@@ -115,7 +115,7 @@ enum AddressBarMode {
 
 ### 3.3 設定ダイアログのブックマークパネル
 
-`src/presentation/dialogs/settings_dialog/panel_bookmark.rs`。設定ダイアログ内で登録フォルダーを
+`src/presentation/dialogs/settings_dialog/category/panel_bookmark.rs`。設定ダイアログ内で登録フォルダーを
 CRUD・並べ替えする。
 
 | ボタン | 動作 |

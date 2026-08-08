@@ -332,7 +332,7 @@ pub struct ThemeState {
 
 ### 5.1 テーマパネル
 
-`src/presentation/dialogs/settings_dialog/panel_theme.rs`。System / Light / Dark のラジオボタンで構成。
+`src/presentation/dialogs/settings_dialog/category/panel_theme.rs`。System / Light / Dark のラジオボタンで構成。
 初期状態は `config.theme.mode` を読んで該当ボタンをチェックする。OK まで設定には反映しない。
 
 フォント（`font_family` / `font_size`）は同じ `[theme]` セクションだが**別パネル**

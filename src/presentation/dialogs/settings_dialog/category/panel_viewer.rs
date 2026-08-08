@@ -16,8 +16,8 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use super::layout::scale_to_dpi as s;
-use super::panel::SettingsPanel;
+use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // コントロール id はパネルごとに 100 番台の帯を分ける（900 番台はクラウドが使用中）。
 // 各コントロールは自パネルのコンテナの子なので `GetDlgItem` は帯が重なっても引けるが、
