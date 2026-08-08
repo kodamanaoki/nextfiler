@@ -1041,6 +1041,51 @@ impl TreeController {
             }
             Self::reload_tree_children(state, hwnd, node, &vpath.to_path_buf());
         }
+
+        Self::reload_tree_parent_of_selection(state, hwnd);
+    }
+
+    /// ツリーの選択ノードを対象にした操作（`get_selected_items` の `TreeView` 分岐）の後始末。
+    /// 変わるのは**選択ノードの親**の子集合で、削除ならノード自身が消える（#1306）。
+    ///
+    /// ペインのカレントを取り直すだけでは足りない。ツリーのノードを選ぶとそこへナビゲート
+    /// するため、削除したノード＝カレントになっていることが多く、その列挙は当然失敗して
+    /// 終わる——消えたはずのノードがツリーに残り、もう一度削除すると存在しない id を叩いて
+    /// エラーになる（実機で観測）。
+    ///
+    /// 親だけを取り直すのは**ツリーにフォーカスがあったときに限る**。一覧側の操作でも親を
+    /// 取り直すと、カレントフォルダーのノードが作り直されて展開済みのサブツリーが毎回畳まれる。
+    fn reload_tree_parent_of_selection(state: &mut WindowState, hwnd: HWND) {
+        if state.ui.layout_state.last_focused_pane
+            != crate::presentation::windows::window_state::FocusedPane::TreeView
+        {
+            return;
+        }
+        let Some((parent, parent_vpath)) = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .and_then(|tv| {
+                let node = tv.selected_node()?;
+                let parent = tv.node_parent(node)?;
+                // 未ロードなら取り直す子がない。
+                tv.is_node_loaded(parent).then_some(parent)
+            })
+            .and_then(|parent| {
+                let vpath = state.ui.tree_view_state.item_map.get(&parent)?.clone();
+                Some((parent, vpath))
+            })
+        else {
+            return;
+        };
+        // 監視（#537）を提供するのは `as_watchable()` を持つローカル FS だけで、ツリー上で
+        // それに当たるのは `Physical` ノード（`desired_tree_watch_paths` と同じ基準）。
+        // そちらは差分適用が削除を拾うので取り直さない。
+        if matches!(parent_vpath, VirtualPath::Physical(_)) {
+            return;
+        }
+        Self::reload_tree_children(state, hwnd, parent, &parent_vpath.to_path_buf());
     }
 
     pub fn refresh_tree_path(state: &mut WindowState, path: &Path) {
@@ -3850,6 +3895,96 @@ mod tests {
             child_names(&state, f1_node),
             vec!["Folder3"],
             "削除された Folder2 は消え、作られた Folder3 が入るべき"
+        );
+    }
+
+    /// ツリーのノードを選んで削除すると、そのノードは**カレントフォルダー自身**であることが
+    /// 多い（選択がナビゲートを起こすため）。カレントの取り直しは消えたフォルダーの列挙に
+    /// なって失敗するだけなので、選択ノードの**親**を取り直してノードを消す（#1306 実機）。
+    #[test]
+    fn a_delete_from_the_tree_reloads_the_parent_of_the_selected_node() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f2 = gd_path(&[
+            ("root", "Google Drive"),
+            ("id1", "Folder1"),
+            ("id2", "Folder2"),
+        ]);
+        let f2_node =
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+        // ツリーで Folder2 を選ぶ＝そこへナビゲートするので、カレントも Folder2 になる。
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(f2_node);
+        state.ui.layout_state.last_focused_pane =
+            crate::presentation::windows::window_state::FocusedPane::TreeView;
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(f2.clone());
+
+        TreeController::reload_unwatched_current_folders(&mut state, hwnd);
+
+        let job = *state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .get(&f1_node)
+            .expect("選択ノードの親（Folder1）を取り直すべき（#1306）");
+        // Folder2 が消えた結果を返す。
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            f1_node as isize,
+            job,
+            Ok(vec![]),
+        );
+        assert!(
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).is_none(),
+            "削除された Folder2 のノードはツリーから消えるべき"
+        );
+    }
+
+    /// 一覧側の操作では親を取り直さない。取り直すとカレントフォルダーのノードが作り直され、
+    /// 展開済みのサブツリーがファイル操作のたびに畳まれる。
+    #[test]
+    fn a_list_side_operation_does_not_reload_the_parent() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f2 = gd_path(&[
+            ("root", "Google Drive"),
+            ("id1", "Folder1"),
+            ("id2", "Folder2"),
+        ]);
+        let f2_node =
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(f2_node);
+        state.ui.layout_state.last_focused_pane =
+            crate::presentation::windows::window_state::FocusedPane::ListView;
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(f2);
+
+        TreeController::reload_unwatched_current_folders(&mut state, hwnd);
+
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&f1_node),
+            "一覧側の操作で親まで取り直さない（サブツリーが畳まれる）"
         );
     }
 
