@@ -2,8 +2,8 @@ use super::state::{BreadcrumbState, HitZone, SegmentLayout};
 use crate::presentation::constants::layout::BREADCRUMB_CORNER_RADIUS;
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::glass_buffer::{GlassBuffer, TextTheme};
-use crate::presentation::motion;
 use crate::presentation::glyph_icon;
+use crate::presentation::motion;
 use crate::presentation::theme::BreadcrumbColors;
 use windows::Win32::Foundation::{HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{

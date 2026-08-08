@@ -626,7 +626,10 @@ mod tests {
         let restore = ANIMATIONS.load(Ordering::Relaxed);
 
         store(true);
-        assert!(fade_enabled(false), "通常配色＋アニメ有効だけがフェードする");
+        assert!(
+            fade_enabled(false),
+            "通常配色＋アニメ有効だけがフェードする"
+        );
         assert!(!fade_enabled(true), "ハイコントラストは常に即時");
 
         store(false);

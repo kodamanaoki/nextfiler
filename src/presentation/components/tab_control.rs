@@ -501,11 +501,11 @@ impl Drop for TabControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use state::TabHoverTarget;
     use crate::presentation::constants::layout::{
         TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_ICON_GAP, TAB_ICON_SIZE,
         TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
     };
+    use state::TabHoverTarget;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::System::SystemServices::MK_LBUTTON;
 

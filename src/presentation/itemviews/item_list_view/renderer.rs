@@ -36,7 +36,11 @@ impl BackplateColors {
     fn fill(&self, selected: bool, alpha: f32) -> Option<COLORREF> {
         if selected {
             // 選択面は hover が無くても塗る。hover ぶんはそこから濃い面へ寄せる。
-            return Some(motion::lerp_color(self.selected, self.selected_hover, alpha));
+            return Some(motion::lerp_color(
+                self.selected,
+                self.selected_hover,
+                alpha,
+            ));
         }
         // ハイコントラストでは未選択行の hover を塗らない（#905）。行テキストの上へ面が来ると、
         // デコレータ（#887）が色を上書きしうる以上、面に合わせて前景を選び直せる保証が無い。

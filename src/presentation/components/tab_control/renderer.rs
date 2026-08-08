@@ -1,12 +1,12 @@
 use super::scroll::{self, ScrollDir};
 use super::state::{TabHoverTarget, TabItem, TabLayout, TabState};
 use super::{drag, new_tab_button, spinner};
-use crate::presentation::motion;
 use crate::presentation::constants::layout::{
     TAB_CORNER_RADIUS, TAB_NEW_BUTTON_GLYPH_SIZE, TAB_SCROLL_GLYPH_SIZE,
 };
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::glyph_icon;
+use crate::presentation::motion;
 use crate::presentation::theme::TabColors;
 use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
