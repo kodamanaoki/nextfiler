@@ -115,8 +115,17 @@ pub fn build_content(roles: &ItemRoles) -> Option<InfoTipContent> {
             roles.modified_text.clone(),
         ));
     }
+    // 付いているタグ（#1317）。タグのバッジは `label_key` を持てない——名前は利用者が付けるので
+    // 静的なメッセージ ID では表せない——ため、下のループでは文字にならない。色の丸だけで
+    // 終わらせないよう、ここで名前を出す。列を出していなくてもホバーで読める。
+    if !roles.tags_text.is_empty() {
+        details.push((
+            crate::infrastructure::i18n::tr("label-col-tags"),
+            roles.tags_text.clone(),
+        ));
+    }
     // 状態オーバーレイ（#479）の意味。色の丸だけでは何を表すか伝わらないので、名前を出せる
-    // バッジはここで文字にする。ラベルを持たないバッジ（フォルダ比較マーク等）は飛ばす。
+    // バッジはここで文字にする。ラベルを持たないバッジ（タグ・フォルダ比較マーク等）は飛ばす。
     for overlay in &roles.overlays {
         if let Some(key) = overlay.label_key {
             details.push((
@@ -637,6 +646,48 @@ mod tests {
             "状態の行がちょうど 1 本増えること: {:?}",
             content.details
         );
+    }
+
+    /// 付いているタグ（#1317）がチップへ文字で出ること。
+    ///
+    /// タグのバッジは `label_key` を持てない（名前は利用者が付けるので静的なメッセージ ID では
+    /// 表せない）ため、上のバッジ経路では 1 行も増えない。ここが無いと、タグの丸は色以外の
+    /// 手掛かりを持たないまま残る。
+    #[test]
+    fn assigned_tags_add_a_row_even_though_their_badges_have_no_label_key() {
+        use crate::application::item_model::{OverlayCorner, OverlayKind, RowOverlay};
+
+        let mut r = roles("a.txt", "3", "TXT ファイル", "2026/07/26 10:00", false);
+        r.tags_text = "作業中, あとで読む".to_string();
+        r.overlays.push(RowOverlay {
+            kind: OverlayKind::Dot { color: 0 },
+            corner: OverlayCorner::TopRight,
+            label_key: None,
+        });
+
+        let content = build_content(&r).expect("チップを出す");
+        assert_eq!(
+            content.details.len(),
+            4,
+            "タグの行がちょうど 1 本増えること: {:?}",
+            content.details
+        );
+        assert!(
+            content
+                .details
+                .iter()
+                .any(|(_, v)| v == "作業中, あとで読む"),
+            "{:?}",
+            content.details
+        );
+    }
+
+    /// タグが付いていなければ行は増えない。
+    #[test]
+    fn no_tags_means_no_tag_row() {
+        let content = build_content(&roles("a.txt", "3", "TXT", "2026/07/26 10:00", false))
+            .expect("チップを出す");
+        assert_eq!(content.details.len(), 3);
     }
 
     #[test]
