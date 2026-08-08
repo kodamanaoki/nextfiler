@@ -159,6 +159,19 @@ pub struct FileItem {
     pub size: u64,
     pub last_modified: Option<SystemTime>,
     pub attributes: u32,
+    /// **再帰列挙の起点から見た、この項目の所在フォルダーの相対表示パス**（#1303）。
+    ///
+    /// 起点直下の項目と、起点＝表示フォルダーである通常の一覧では `None`。検索結果
+    /// （`search://`）の「場所」列（#653）はこの値をそのまま表示する。
+    ///
+    /// **所在を決めるのは列挙する側**という契約にしてある。項目の `path` から親を辿る
+    /// 復元は、フラット id のクラウド FS（`gdrive://{id}` / `box://{id}`）では原理的に
+    /// できない——id から親へ遡る手段が無い。走査は降りてきた道を知っているので、そこで
+    /// 名前チェーンを組むほうが全 FS で同じ 1 本の経路になる。
+    ///
+    /// フォルダー単位で 1 本作って同じフォルダーの全項目で共有できるよう `Arc<str>` にして
+    /// ある（大量ヒットでも確保がヒット件数でなくフォルダー数で済む）。
+    pub relative_dir: Option<Arc<str>>,
 }
 
 impl FileItem {
@@ -177,7 +190,15 @@ impl FileItem {
             size,
             last_modified,
             attributes,
+            relative_dir: None,
         }
+    }
+
+    /// 所在フォルダー [`relative_dir`](Self::relative_dir) を載せる（#1303）。再帰列挙
+    /// （`SearchFileSystem` の走査）だけが呼ぶ。`rel` は同じフォルダーの全項目で使い回す。
+    pub fn with_relative_dir(mut self, rel: Option<Arc<str>>) -> Self {
+        self.relative_dir = rel;
+        self
     }
 
     pub fn is_dir(&self) -> bool {

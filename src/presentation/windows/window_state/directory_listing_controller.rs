@@ -111,8 +111,8 @@ pub struct DirectoryListingController;
 
 impl DirectoryListingController {
     /// 一覧 `items` と表示対象パス `path` からリストモデルを構築する。検索結果（`search://`）
-    /// のときは検索起点 `base` の実体パスを `location_base` として渡し、モデル側で「場所」列
-    /// （#653）のテキストを計算させる。それ以外は通常の一覧モデル。ビュー（`ItemListView`）は
+    /// のときは「場所」列（#653）を有効にし、各項目が持つ所在（`FileItem::relative_dir`,
+    /// #1303）を表示させる。それ以外は通常の一覧モデル。ビュー（`ItemListView`）は
     /// `set_model` 時に `ItemModel::has_location()` を見て場所列の有無を自動で切り替える。
     ///
     /// `saved_sort`（#478）はこのフォルダーの保存済みソート（フォルダー個別 → グローバル既定で
@@ -126,11 +126,10 @@ impl DirectoryListingController {
         saved_group: Option<SortRole>,
         decorators: RowDecorators,
     ) -> Box<dyn ItemModel> {
-        let location_base = path
-            .search_base()
-            .and_then(|base| base.as_physical_path())
-            .map(|p| p.to_path_buf());
-        let mut model = FileItemModel::with_location_base(items, location_base);
+        // 「場所」列を出すのは検索結果か否かだけで決まる（#1303）。基底が実体パスを持つか
+        // （＝ローカルか）は見ない——所在の値は列挙側が項目へ載せて来るので、クラウド基底でも
+        // そのまま出せる。
+        let mut model = FileItemModel::with_location(items, path.search_base().is_some());
         if let Some((role, descending)) = saved_sort {
             // presorted は Name 昇順表示順。既定（Name 昇順）と一致するなら再ソート不要。
             let is_default_order = role == SortRole::Name && !descending;
@@ -1304,6 +1303,45 @@ mod tests {
             placeholder_for_listing(&[mk_item("report.txt")], &search),
             ViewPlaceholder::None
         );
+    }
+
+    /// 「場所」列（#653）は**クラウド基底の検索でも出る**（#1303）。
+    ///
+    /// 以前は検索起点の実体パス（`as_physical_path()`）を必要としたため、クラウド基底では
+    /// 列ごと消えていた。所在は項目が持って来るので、列を出すか否かは「検索結果か」だけで決まる。
+    #[test]
+    fn location_column_is_enabled_for_cloud_search_bases_too() {
+        let state = create_test_state();
+        let cases = [
+            "search://file:///C:/pics?q=report",
+            "search://gdrive://root/workid:work?q=report",
+            "search://https://www.dropbox.com/home/Work?q=report",
+        ];
+        for url in cases {
+            let path = VirtualPath::from_string(url);
+            assert!(
+                path.search_base().is_some(),
+                "search:// を構築できていること: {url}"
+            );
+            let model = DirectoryListingController::build_list_model(
+                vec![mk_item("report.txt")],
+                &path,
+                None,
+                None,
+                RowDecorators::collect(&state),
+            );
+            assert!(model.has_location(), "場所列が有効になるべき: {url}");
+        }
+        // 通常のフォルダー一覧では出ない（＝検索結果限定の自動軸のまま）。
+        let folder = VirtualPath::from_physical(PathBuf::from(r"C:\pics"));
+        let model = DirectoryListingController::build_list_model(
+            vec![mk_item("report.txt")],
+            &folder,
+            None,
+            None,
+            RowDecorators::collect(&state),
+        );
+        assert!(!model.has_location());
     }
 
     /// 列挙完了で 0 件だったら、ビューへ「このフォルダーは空です」を出すよう伝わること。

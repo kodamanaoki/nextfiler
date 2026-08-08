@@ -56,6 +56,23 @@ fn is_search_location(path: &Path) -> bool {
     path.to_string_lossy().starts_with(SEARCH_URL_PREFIX)
 }
 
+/// 「場所」列（#653 / #1303）が階層を区切る文字。ローカルもクラウドも同じ文字で並べる
+/// （同じ列に 2 種類の区切りを混在させない）。
+const LOCATION_SEPARATOR: char = '\\';
+
+/// 所在の相対表示パスへ 1 段下のフォルダー名を足す（#1303）。`parent` が空（＝検索起点）
+/// なら `name` そのもの。
+///
+/// **パスとして結合しない。** 組み立てるのは表示用の名前チェーンで、フラット id の
+/// クラウド FS では項目の `path`（`gdrive://{id}`）と階層構造がそもそも一致しない。
+fn join_location(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}{LOCATION_SEPARATOR}{name}")
+    }
+}
+
 pub struct SearchFileSystem {
     /// 走査・委譲先の基底 FS（ローカル FS またはクラウド FS）
     base_fs: Arc<dyn FileSystem>,
@@ -79,6 +96,11 @@ impl SearchFileSystem {
     /// `is_root` のとき（検索起点 base 自身）の列挙エラーは呼び出し元へ伝播し、
     /// 配下のエラー（アクセス拒否等）は黙ってスキップして走査を続ける。
     ///
+    /// `rel` は検索起点から見た `dir` の相対表示パス（起点自身は空）。このフレームから流す
+    /// 項目すべてに [`FileItem::relative_dir`] として載せ、「場所」列（#653 / #1303）の
+    /// テキストにする。**所在は降りてきた道から組む。** 項目の `path` から復元する形にすると、
+    /// フラット id のクラウド FS（`gdrive://{id}`）では親を辿れず列が出せない。
+    ///
     /// 戻り値は「`dir` が**実質空**か」（#941）。実質空 ＝ ファイルを 1 つも含まず、含む
     /// サブフォルダーがすべて実質空。空フォルダー条件が無いときも値は返るが使われない。
     /// 中身を確認できないもの（reparse point・列挙に失敗したサブフォルダー）を含むフォルダーは
@@ -86,6 +108,7 @@ impl SearchFileSystem {
     fn walk(
         &self,
         dir: &Path,
+        rel: &str,
         matcher: &SearchMatcher<'_>,
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
@@ -107,14 +130,20 @@ impl SearchFileSystem {
 
         let empty_only = matcher.empty_folders_only();
         let content_needle = matcher.content_needle();
+        // このフレームの項目が共有する所在（#1303）。フォルダーごとに 1 本だけ確保し、
+        // 同じフォルダーで見つかった項目は Arc を複製して指す。起点直下は `None`。
+        let rel_arc: Option<Arc<str>> = (!rel.is_empty()).then(|| Arc::from(rel));
         let mut matches: Vec<FileItem> = Vec::new();
         let mut subdirs: Vec<FileItem> = Vec::new();
         // 自身が実質空になり得ないと確定させる要因（ファイル・reparse point の存在）。
         let mut has_blocker = false;
-        for item in dir_sink.items {
+        for mut item in dir_sink.items {
             if item.file_type == FileType::ParentDir {
                 continue;
             }
+            // 結果にも再帰にも回る前に所在を載せる。`subdirs` 経由で後から出る空フォルダー
+            // （#941）も、出す主体はこのフレームなので同じ所在でよい。
+            item.relative_dir = rel_arc.clone();
             // reparse point（directory junction / symlink / mount point）は再帰しない。
             // LocalFileSystem は junction も FileType::Directory として返すため、属性で
             // 判定しないと junction cycle（例: C:\Users\...\Application Data）や volume
@@ -164,7 +193,8 @@ impl SearchFileSystem {
         // になる。自身も空なら親へ判断を委ね、ここでは列挙しない（親ごと削除されるため）。
         let mut empty_children: Vec<FileItem> = Vec::new();
         for subdir in subdirs {
-            if self.walk(&subdir.path, matcher, sink, cancel, false)? {
+            let child_rel = join_location(rel, &subdir.name);
+            if self.walk(&subdir.path, &child_rel, matcher, sink, cancel, false)? {
                 empty_children.push(subdir);
             } else {
                 all_children_empty = false;
@@ -260,7 +290,8 @@ impl FileSystem for SearchFileSystem {
         }
         let matcher = self.query.matcher();
         // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
-        self.walk(&self.base_path, &matcher, sink, cancel, true)?;
+        // 起点の所在は空＝base 直下の項目は「場所」列が空欄になる（#653）。
+        self.walk(&self.base_path, "", &matcher, sink, cancel, true)?;
         Ok(())
     }
 
@@ -1490,6 +1521,113 @@ mod tests {
                 .iter()
                 .any(|b| b.supports(&base, &SearchQuery::parse_omnibar_text("content:needle"))),
             "クラウド基底の内容検索は引き受けないべき"
+        );
+    }
+
+    // ─── 結果項目の所在＝「場所」列（#1303）───────────────────────────────
+
+    /// 結果を `(名前, 所在)` の組で名前昇順に集める。所在は [`FileItem::relative_dir`]。
+    fn found_locations(fs: &dyn FileSystem) -> Vec<(String, Option<String>)> {
+        let mut rows: Vec<(String, Option<String>)> = collect_directory(fs, &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i.name.clone(),
+                    i.relative_dir.as_ref().map(|r| r.to_string()),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// 所在は検索起点からの名前チェーン。起点直下は `None`（＝「場所」列は空欄）。
+    #[test]
+    fn results_carry_their_location_relative_to_the_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("report.txt"), b"x").unwrap();
+        fs::create_dir_all(base.join("sub").join("deep")).unwrap();
+        fs::write(base.join("sub").join("report2.txt"), b"x").unwrap();
+        fs::write(base.join("sub").join("deep").join("report3.txt"), b"x").unwrap();
+
+        assert_eq!(
+            found_locations(&make_search_fs(base, "report")),
+            vec![
+                ("report.txt".to_string(), None),
+                ("report2.txt".to_string(), Some("sub".to_string())),
+                ("report3.txt".to_string(), Some(r"sub\deep".to_string())),
+            ]
+        );
+    }
+
+    /// **フラット id のクラウドでも所在が出る（#1303 の核心）。** 項目の `path` は
+    /// `gdrive://{id}` で親を辿る手段が無く、パスから相対化する実装ではここが空になる。
+    /// 所在を走査が組んでいることの対照として、`path` に祖先が無いことも併せて固定する。
+    #[test]
+    fn flat_id_cloud_results_carry_their_location() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from("workid"),
+            vec![
+                cloud_item("report.txt", "gdrive://f1", false),
+                cloud_item("sub", "gdrive://subid", true),
+            ],
+        );
+        mock.set_directory_listing(
+            PathBuf::from("gdrive://subid"),
+            vec![
+                cloud_item("report2.txt", "gdrive://f2", false),
+                cloud_item("deep", "gdrive://deepid", true),
+            ],
+        );
+        mock.set_directory_listing(
+            PathBuf::from("gdrive://deepid"),
+            vec![cloud_item("report3.txt", "gdrive://f3", false)],
+        );
+
+        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let base = VirtualPath::GoogleDrive {
+            segments: vec![
+                ("root".into(), "Google Drive".into()),
+                ("workid".into(), "work".into()),
+            ],
+        };
+        let search_fs = backend.create(&base, &SearchQuery::new("report")).unwrap();
+
+        assert_eq!(
+            found_locations(search_fs.as_ref()),
+            vec![
+                ("report.txt".to_string(), None),
+                ("report2.txt".to_string(), Some("sub".to_string())),
+                ("report3.txt".to_string(), Some(r"sub\deep".to_string())),
+            ]
+        );
+        // 対照: 所在は `path` からは復元できない（単一セグメントの不透明な id）。
+        let deep = collect_directory(search_fs.as_ref(), &search_url())
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == "report3.txt")
+            .unwrap();
+        assert_eq!(deep.path, PathBuf::from("gdrive://f3"));
+        assert_eq!(deep.path.parent(), Some(Path::new("gdrive:/")));
+    }
+
+    /// 空フォルダー検索（#941）の結果は**親フレームから流れる**ので、所在は親の所在。
+    /// 自分自身の名前を所在に含めてしまうと、列と名前が同じ語を二重に並べる。
+    #[test]
+    fn empty_folder_hits_carry_the_location_of_their_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // 親はファイルを持つので非空。その直下の空フォルダーが最外殻になる。
+        fs::create_dir(base.join("parent")).unwrap();
+        fs::write(base.join("parent").join("keep.txt"), b"x").unwrap();
+        fs::create_dir(base.join("parent").join("hollow")).unwrap();
+
+        assert_eq!(
+            found_locations(&make_filtered_fs(base, "empty:folders")),
+            vec![("hollow".to_string(), Some("parent".to_string()))]
         );
     }
 }
