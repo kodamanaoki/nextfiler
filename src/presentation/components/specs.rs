@@ -3,6 +3,7 @@ use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::breadcrumb::BreadcrumbSegment;
+use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::theme::{CommandBarColors, DriveBarColors, Theme};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT};
@@ -618,10 +619,13 @@ pub trait ToolbarOperation {
     /// テーマへの参照を持ったままバーを可変借用できない。
     /// `drive_colors` は DriveBar（#832）用の別配色。DriveBar は Mica 帯上の不透明な島として
     /// 描くため、コマンドバー本体とは配色の導出が異なる。
+    /// `menu_style` は DriveBar のドロップダウンを自前ポップアップ（#853）で描くためのテーマ。
+    /// 導出元のトークンを丸ごと要るので、`DriveBarColors`（薄い導出ビュー）とは別に渡す。
     fn apply_theme(
         &mut self,
         colors: CommandBarColors,
         drive_colors: DriveBarColors,
+        menu_style: MenuPopupStyle,
         dpi: u32,
         font: HFONT,
     );

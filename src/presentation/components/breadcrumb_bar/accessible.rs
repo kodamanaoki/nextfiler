@@ -136,6 +136,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     Some(BarSnapshot {
         role: ROLE_SYSTEM_TOOLBAR,
         extra_state: 0,
+        // フォーカスは Win32 のもの（クリックで受け取る帯）。
+        focus_authority: None,
         items,
     })
 }

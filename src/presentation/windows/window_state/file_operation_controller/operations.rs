@@ -1448,6 +1448,7 @@ impl FileOperationController {
         screen_x: i32,
         screen_y: i32,
         allow_link: bool,
+        style: Option<crate::presentation::components::popup_menu::MenuPopupStyle>,
     ) -> Option<DropEffectKind> {
         use crate::presentation::components::menu_builder::MenuBuilder;
         const ID_COPY: usize = 1;
@@ -1455,8 +1456,13 @@ impl FileOperationController {
         const ID_LINK: usize = 3;
         const ID_CANCEL: usize = 4;
 
-        let mut builder = MenuBuilder::new_popup()
-            .ok()?
+        let mut builder = MenuBuilder::new_popup().ok()?;
+        // テーマを取れなかったときは標準メニューのまま出す（`WindowState` が既に無い＝
+        // 破棄途中のドロップ）。見た目が OS 標準へ落ちるだけで選択肢と動作は変わらない。
+        if let Some(style) = style {
+            builder = builder.with_style(style);
+        }
+        let mut builder = builder
             .add_item(ID_COPY, &crate::fl!("drag-menu-copy"))
             .add_item(ID_MOVE, &crate::fl!("drag-menu-move"));
         builder = if allow_link {

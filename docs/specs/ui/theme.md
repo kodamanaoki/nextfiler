@@ -59,7 +59,8 @@ font_size = 12
 | `TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` | 各コンポーネントの配色。いずれも `from_tokens(&ColorTokens)` による薄い導出ビュー。この 4 つだけは `theme.rs` に同居し、`Theme` のアクセサ（`tab_colors()` など）から取る |
 | `Palette` | 一覧ビュー（`itemviews/item_list_view.rs`）の行・ヘッダー配色。list / tree の両モードを 1 つの型で賄う（`tree_sel_*` を併せ持つ）。ビューの内部でしか使わないため型も `from_tokens` も非公開 |
 | `TipPalette` / `ToastColors` / `PreviewColors` | 同じく `from_tokens(&ColorTokens)` の導出ビュー。自前描画のポップアップ・ペイン（InfoTip #896 / トースト #1108 / プレビュー #1109）は `theme.rs` ではなく各コンポーネント側に配色型を持ち、`apply_theme_all` が各 `HWND` へ配る（§5.2） |
-| `MenuIconStyle` | メニュー項目アイコン（#678）のグリフ色とキャンバス寸法（`components/menu_builder.rs`）。**`from_tokens` が `Option` を返す唯一の導出**で、ハイコントラストでは `None`＝アイコンを付けない（#1110, §2.5.5）。メニューは開くたびに組み直すため配布の配線は無い |
+| `MenuIconStyle` | メニュー項目アイコン（#678）のグリフ色とキャンバス寸法（`components/menu_builder.rs`）。**`from_tokens` が `Option` を返す唯一の導出**で、ハイコントラストでは `None`＝アイコンを付けない（#1110, §2.5.5）。`TrackPopupMenu` へ落ちる経路専用（#853 以降） |
+| `MenuPopupStyle` / `MenuColors` | 自前ポップアップメニュー（#853）のテーマ（`components/popup_menu.rs`）。前者は `ColorTokens` + DPI を運ぶ `Copy` な値で、`MenuBuilder::with_style` に渡す。後者が地・枠・ホバー・区切り線の導出規則を持ち、**項目の状態（有効/選択中）で前景色を出し分ける唯一の配色型**（[popup_menu.md](popup_menu.md)） |
 
 ---
 
@@ -216,9 +217,14 @@ hover を枠にするのは、**前景色を差し替えられない箇所があ
 ハイコントラストで `None` を返し、アイコンを付けない（見えないアイコンがあるより良い）。項目の
 文言・ID・動作は変わらない。
 
-項目の状態に応じて描き分ける本格対応は #853（コンテキストメニューの自前ポップアップ化）の領分。
 `hbmpItem = HBMMENU_CALLBACK` で描画だけ引き取る案は、`WM_DRAWITEM`（`wParam == 0`）を
 シェルコンテキストメニュー（#797）への転送が先に飲むため、そのままでは自前項目の描画を奪われる。
+
+**#853 で自前ポップアップ（[popup_menu.md](popup_menu.md)）へ移り、この制約は解けた。** 描画を
+自分で持つので項目の状態を知っており、ハイコントラストでは選択中だけ前景を `selection_text`
+（`COLOR_HIGHLIGHTTEXT`）へ差し替えてアイコンを出せる（`MenuColors::foreground`）。上記の
+`MenuIconStyle` は、スタイル未指定・ウィンドウ生成失敗で `TrackPopupMenu` へ落ちる経路のために
+残っている——**そちらは今も 1 色しか置けないので、`None` を返す規則も据え置き**。
 
 ### 2.5.6 既知の限界
 

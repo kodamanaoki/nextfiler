@@ -16,6 +16,7 @@
 //! 通知の**条件**だけはその後システム COMBOBOX から意図的に外している（#972。同一項目の
 //! 再選択でも通知する。[`event_handler`] 参照）。
 
+use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::theme::DriveBarColors;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, HFONT, InvalidateRect};
@@ -193,8 +194,18 @@ impl DriveBar {
     }
 
     /// 配色・DPI・フォントを反映する（`Toolbar` のテーマ適用・DPI 変更から呼ばれる）。
-    pub fn apply_theme(&self, colors: DriveBarColors, dpi: u32, font: HFONT) {
+    ///
+    /// `menu_style` はドロップダウンを自前ポップアップ（#853）で描くためのテーマ。開くたびに
+    /// 読むので、ここで最新へ差し替えておけばテーマ切替は次に開いた時点で反映される。
+    pub fn apply_theme(
+        &self,
+        colors: DriveBarColors,
+        menu_style: MenuPopupStyle,
+        dpi: u32,
+        font: HFONT,
+    ) {
         self.state.colors.set(colors);
+        self.state.menu_style.set(Some(menu_style));
         self.state.dpi.set(dpi);
         self.state.font.set(font);
         self.invalidate_self();

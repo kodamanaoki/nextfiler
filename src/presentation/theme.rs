@@ -406,34 +406,7 @@ impl Theme {
     pub fn create_system_menu_font(
         &self,
     ) -> Result<windows::Win32::Graphics::Gdi::HFONT, windows::core::Error> {
-        unsafe {
-            let mut ncm = NONCLIENTMETRICSW {
-                cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-                ..Default::default()
-            };
-
-            SystemParametersInfoW(
-                SPI_GETNONCLIENTMETRICS,
-                ncm.cbSize,
-                Some(&mut ncm as *mut _ as *mut std::ffi::c_void),
-                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )?;
-
-            // lfMenuFont を使用
-            let mut logfont = ncm.lfMenuFont;
-
-            // SystemParametersInfo returns metrics for 96 DPI usually.
-            // We need to rescale the height manually based on the theme's current DPI.
-            logfont.lfHeight = (logfont.lfHeight * self.dpi as i32) / 96;
-
-            // Cap the height to avoid overflow in small bars (around 11pt equivalent)
-            let max_scaled_height = -((11 * self.dpi as i32) / 72);
-            if logfont.lfHeight < max_scaled_height {
-                logfont.lfHeight = max_scaled_height;
-            }
-
-            Ok(CreateFontIndirectW(&logfont))
-        }
+        create_menu_font(self.dpi)
     }
 
     /// 現在のテーマモードに応じたタブカラーを返す
@@ -619,6 +592,47 @@ impl Theme {
             return effective_mode(self.mode, true, false);
         }
         effective_mode(self.mode, false, is_system_dark_mode())
+    }
+}
+
+/// システムのメニューフォント（`lfMenuFont`）を `dpi` に合わせて作る。
+///
+/// `Theme` を持たない自前ポップアップメニュー（#853）からも使うため、`Theme` のメソッドでは
+/// なく自由関数にしてある（[`Theme::create_system_menu_font`] はこれへ委譲する）。ここが
+/// 参照するのは DPI だけで、利用者のフォント設定（`font_family` / `font_size`）は**通さない**
+/// ——置き換え対象の標準メニューが `lfMenuFont` で描かれているため、そちらへ揃える。
+///
+/// 呼び出し元は不要になったフォントを `DeleteObject` で解放する責任を持つ。
+pub fn create_menu_font(
+    dpi: u32,
+) -> Result<windows::Win32::Graphics::Gdi::HFONT, windows::core::Error> {
+    unsafe {
+        let mut ncm = NONCLIENTMETRICSW {
+            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+
+        SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            ncm.cbSize,
+            Some(&mut ncm as *mut _ as *mut std::ffi::c_void),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )?;
+
+        // lfMenuFont を使用
+        let mut logfont = ncm.lfMenuFont;
+
+        // SystemParametersInfo returns metrics for 96 DPI usually.
+        // We need to rescale the height manually based on the theme's current DPI.
+        logfont.lfHeight = (logfont.lfHeight * dpi as i32) / 96;
+
+        // Cap the height to avoid overflow in small bars (around 11pt equivalent)
+        let max_scaled_height = -((11 * dpi as i32) / 72);
+        if logfont.lfHeight < max_scaled_height {
+            logfont.lfHeight = max_scaled_height;
+        }
+
+        Ok(CreateFontIndirectW(&logfont))
     }
 }
 

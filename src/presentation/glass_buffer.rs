@@ -102,6 +102,18 @@ impl GlassBuffer {
     /// # Safety
     /// `begin` で得た有効なバッファに対してのみ呼ぶこと。
     pub unsafe fn opacify_round_rect(&self, rect: RECT, radius: i32) {
+        unsafe { self.set_alpha_round_rect(rect, radius, 0xFF) }
+    }
+
+    /// [`opacify_round_rect`](Self::opacify_round_rect) の一般形。`rect`（角丸半径 `radius`）の
+    /// 内側の全ピクセルのアルファを `alpha` にする。
+    ///
+    /// `0` を指定すると**透明へ戻せる**。外周だけを不透明にしたいとき（自前ポップアップメニューの
+    /// 1px 枠, #853）に、外側を 255・内側を 0 と 2 回塗って輪を作る用途で使う。
+    ///
+    /// # Safety
+    /// `begin` で得た有効なバッファに対してのみ呼ぶこと。
+    pub unsafe fn set_alpha_round_rect(&self, rect: RECT, radius: i32, alpha: u8) {
         let left = rect.left.max(0);
         let top = rect.top.max(0);
         let right = rect.right.min(self.width);
@@ -130,7 +142,7 @@ impl GlassBuffer {
             for x in row_left..row_right {
                 let off = ((y * self.width + x) * 4 + 3) as usize;
                 unsafe {
-                    *self.bits.add(off) = 0xFF;
+                    *self.bits.add(off) = alpha;
                 }
             }
         }

@@ -123,6 +123,9 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
         let Ok(mut builder) = MenuBuilder::new_popup() else {
             return;
         };
+        if let Some(style) = state.menu_style.get() {
+            builder = builder.with_style(style);
+        }
         let selected = state.selected.get();
         // 各ドライブの空き容量を併記する（#881）。問い合わせは背景スレッドへ出し、上限時間だけ
         // 待って間に合ったぶんを使う（`capacity` のモジュールコメント参照。実機のマップネット

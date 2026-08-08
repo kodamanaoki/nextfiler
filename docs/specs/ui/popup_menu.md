@@ -1,0 +1,140 @@
+# ポップアップメニュー（#678 / #853）
+
+コンテキストメニュー・ドロップダウン・オーバーフローなど、**同期で開いて選ばれた項目の id を返す**
+ポップアップの仕様。実装は `src/presentation/components/menu_builder.rs`（組み立て）と
+`src/presentation/components/popup_menu/`（自前描画・操作）。
+
+## 1. 2 つの表示経路
+
+`MenuBuilder` は 1 つの組み立て API から**2 通りの姿**を出す。
+
+| 経路 | 使うもの | いつ |
+| --- | --- | --- |
+| 自前ポップアップ（#853） | `popup_menu::track` — 独自ウィンドウクラス `NextFilerPopupMenu` | `with_style` でテーマを与えたとき（通常はこちら） |
+| 標準メニュー | `TrackPopupMenu(TPM_RETURNCMD)` | `with_style` を与えていない／ポップアップの生成に失敗したとき |
+
+戻り値の意味論は両者で同一（**0 = 何も選ばれなかった**）。呼び出し側は `show_popup` の結果を
+`WM_COMMAND` へ回すなり自分で解釈するなりする点も変わらない。
+
+### なぜ `HMENU` を残しているのか
+
+`MenuBuilder` の各 `add_*` は `HMENU` への `AppendMenuW` と項目モデル（`PopupItem`）への追加を
+**両方**行う「二重帳簿」になっている。`HMENU` を捨てられないのは 2 つの理由による。
+
+1. **シェルの `IContextMenu`（#797）が `HMENU` へ直接項目を埋める。** オーナードロー項目と遅延生成の
+   サブメニューは、メニューモーダルループが配る `WM_INITMENUPOPUP` / `WM_DRAWITEM` /
+   `WM_MEASUREITEM` に依存していて、自前ウィンドウでは供給できない。
+2. **メニューバー**（`menu::create_menu`）は `SetMenu` に `HMENU` そのものを渡す。
+
+そのため「その他のオプション」サブメニューだけは `MenuBuilder::mark_os_populated` で印を付け、
+`PopupItemKind::OsSubmenu` として**開くときに `TrackPopupMenu` へ委ねる**。Windows 11 自身も
+「その他のオプションを表示」で従来メニューへ落とすので、見た目の系譜もこれで揃う。
+
+> **落とし穴**: 片方だけ直すと「見た目は正しいのに実行される id が違う」形で静かにずれる。
+> `menu_builder` の `the_item_model_mirrors_the_hmenu_for_every_kind_of_item` が、同じ builder
+> 呼び出しから `HMENU` とモデルが同じ並び・同じ id・同じ可否になることを実 `HMENU` で固定している。
+
+## 2. 見た目
+
+Windows 11 のコンテキストメニュー実測に合わせた寸法トークンを `layout::Metrics` が持つ
+（96 DPI 基準の論理値。`Metrics::for_dpi` が唯一の作り方）。
+
+| 要素 | 値 |
+| --- | --- |
+| 外形の角丸 | 8px（DWM の `DWMWCP_ROUND`） |
+| 背景素材 | Acrylic（`DWMSBT_TRANSIENTWINDOW` ＋クライアント全面へのフレーム延長） |
+| 項目 1 段 | 32px |
+| ホバー/選択バックプレート | 角丸 4px・左右 4px インセット |
+| アイコン列 | 16px グリフ、項目左端から 12px |
+| テキスト開始 | 項目左端から 40px |
+
+- **角丸は `DWMWCP_ROUND`（8px）で、Issue 本文の `DWMWCP_ROUNDSMALL`（4px）ではない。** 受け入れ
+  条件の「角丸 8px」を採った。Windows 10 以前は属性が未知で失敗するだけ（直角のまま）。
+- **Acrylic は属性を立てるだけでは効かない。** 素材が出る場所（非クライアント領域）を持たない
+  `WS_POPUP` なので、`DwmExtendFrameIntoClientArea(-1)`（シート オブ グラス）でクライアント全面を
+  延長フレームにして初めて透ける。どちらかが失敗したら不透明で描く側へ落ちる（`window::apply_acrylic`）。
+- **ハイコントラストでは角丸も Acrylic も張らない**（#905 の規約）。地・文字・選択はシステム配色。
+
+### アルファの扱い（`render.rs`）
+
+Acrylic が効いているとき、クライアントは**アルファ 0 の箇所に素材が透ける**面になる。GDI / GDI+ の
+描画はアルファを書かないので、不透明に見せたい部分は塗ったあとに
+`GlassBuffer::set_alpha_round_rect` で自分でアルファを立てる。
+
+| 部分 | アルファ |
+| --- | --- |
+| 地 | 0（素材が透ける） |
+| 外周 1px の枠 | 255（外側を 255 → 内側を 0 と 2 回塗って輪にする） |
+| ホバー/選択バックプレート | 255（素材の上の不透明な島） |
+| スクロール矢印の帯 | 255（透けたままだと下の項目と重なって見える） |
+| 文言・アイコン | `DrawThemeTextEx(DTT_COMPOSITED)` が自分で書く |
+
+Acrylic が効いていない経路（非対応 OS・ハイコントラスト・属性拒否）では地を不透明で塗るが、
+**テキストを描く前に地のアルファを 255 にしておく**必要がある。`DTT_COMPOSITED` は前乗算済みの面を
+前提に混ぜるので、ここを飛ばすとアンチエイリアスの縁が黒ずむ。
+
+### アクセラレータ表記
+
+文言は i18n カタログどおり `開く(&O)` の形。測定・描画とも `LABEL_TEXT_FLAGS`（`DT_HIDEPREFIX` を
+含む）を使い、`&` は**消して**描く（Windows 11 の標準メニューも既定では下線を出さない）。
+**測定と描画で同じフラグを使うこと** —— 片方だけ `DT_NOPREFIX` にすると `&` 1 文字ぶん幅がずれ、
+末尾が省略記号で切れる。
+
+## 3. 操作（`session.rs`）
+
+`TrackPopupMenu` が OS の中で回していたモーダルループを自前で持つ。開いているポップアップを親から
+子へ積んだ `levels` として持ち、入力を「どの階層のどの項目か」へ翻訳する。
+
+- **フォーカスは奪わない**（`WS_EX_NOACTIVATE`）。標準メニューと同じ。
+- そのためキーボードメッセージの宛先は呼び出し元のビューのままなので、**キーとマウスはループの中で
+  直接解釈し、`DispatchMessage` へ配らない**。配ると ↑↓ が一覧のカーソル移動として食われ、
+  アプリのキーフィルタ（#838）やアクセラレータにも横取りされる。
+- マウスはルートへ `SetCapture` して集める。**捕捉を奪われたら閉じる**（`WM_CAPTURECHANGED` は
+  WndProc へ `SendMessage` されてループには現れないので、毎周 `GetCapture` を見る）。
+
+| 入力 | 動き |
+| --- | --- |
+| ↑ / ↓ | 選択を送る。区切り線と無効項目は飛ばし、端で回り込む |
+| Home / End | 選べる最初 / 最後の項目 |
+| → | サブメニューを開いて先頭を選ぶ |
+| ← / Esc | サブメニューを畳む（ルートなら Esc で閉じる） |
+| Enter / Space | 実行 |
+| 文字 | アクセラレータ（`&` の直後の文字）。候補が 1 つならその場で実行、複数なら次の候補へ送る |
+| ホイール | 画面に収まらないメニューをスクロール |
+| 区切り線の hover | サブメニューは 300ms の猶予後に開く（通り過ぎただけで開かない） |
+
+画面より高いメニューは上下に矢印帯を出してスクロールする（`TrackPopupMenu` の自動スクロールの
+代わり）。キーボードで選択を送ったときは `layout::scroll_to_reveal` が見える位置まで送り、**両端では
+上下パディングぶん余分に送って端へ吸着させる**（縁でちょうど止めると「まだ先がある」ように見える）。
+
+## 4. 支援技術（`accessible.rs`）
+
+標準メニューは OS が中身を公開していた。自前描画に替えると、そのままでは「空のウィンドウ」に
+しか見えない。`accessibility::bar` の共通プロバイダへ載せ、`ROLE_SYSTEM_MENUPOPUP` のコンテナと
+`ROLE_SYSTEM_MENUITEM` / `ROLE_SYSTEM_SEPARATOR` の項目として公開する。
+
+- コンテナ名はウィンドウタイトル（`acc-name-menu`）。枠の無いポップアップなので画面には出ない。
+- **`bar_focused` は常に真として報告する。** Win32 のフォーカスは取らないが、開いている間の入力を
+  受けているのはこのポップアップで、ここを偽にすると選択中の項目が `STATE_SYSTEM_FOCUSED` を
+  主張できず読み上げ位置が伝わらない。
+- 帯の外にある項目（スクロールで隠れている）は矩形を持たず `OFFSCREEN`。
+- サブメニューを持つ項目には `STATE_SYSTEM_HASPOPUP` を立てる。
+- 既定アクションはモーダルループへ**私用メッセージ `WM_POPUP_INVOKE` を Post** して頼む。
+  ループの状態はスタック上にあって直接触れないため。宛先の HWND で階層が決まるので、深い
+  サブメニューの項目でも正しい階層へ届く。
+
+## 5. 関連ファイル
+
+| ファイル | 役割 |
+| --- | --- |
+| `components/menu_builder.rs` | 組み立て（`HMENU` ＋項目モデル）と表示経路の選択 |
+| `components/popup_menu.rs` | 公開型（`MenuPopupStyle` / `PopupItem` / `PopupItemKind`）と配色 `MenuColors` |
+| `components/popup_menu/layout.rs` | 寸法・配置・キーボード送り（HWND も DC も出てこない純粋ロジック） |
+| `components/popup_menu/window.rs` | クラス登録・生成/破棄・DWM 属性・`WM_PAINT` の受け口 |
+| `components/popup_menu/render.rs` | 1 枚の `WM_PAINT` の中身 |
+| `components/popup_menu/session.rs` | モーダルループ（捕捉・入れ子・スクロール・OS サブメニュー） |
+| `components/popup_menu/accessible.rs` | MSAA 公開 |
+| `itemviews/shell_context_menu.rs` | シェル `IContextMenu` の合成（#797） |
+
+関連仕様: [theme.md](theme.md)（配色トークン） / [listview.md](listview.md)（コンテキストメニューの出所） /
+[drive_bar.md](drive_bar.md)（ドロップダウン）

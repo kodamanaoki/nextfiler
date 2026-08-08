@@ -7,6 +7,7 @@
 
 use super::capacity::{CapacityCache, new_cache};
 use crate::presentation::accessibility::bar::BarSignature;
+use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::components::tooltip::Tooltip;
 use crate::presentation::theme::DriveBarColors;
 use std::cell::{Cell, RefCell};
@@ -29,6 +30,9 @@ pub(crate) struct DriveBarState {
     pub(crate) tracking_mouse: Cell<bool>,
     /// 現在の配色。テーマ切替で `Toolbar` から差し替わる。
     pub(crate) colors: Cell<DriveBarColors>,
+    /// ドロップダウンを自前ポップアップ（#853）で描くためのテーマ。テーマ適用前
+    /// （`apply_theme` を一度も通っていない起動直後）は `None` で、そのときだけ標準メニューで出る。
+    pub(crate) menu_style: Cell<Option<MenuPopupStyle>>,
     pub(crate) dpi: Cell<u32>,
     /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき島の外周を塗らずグラスを残し、
     /// 島とテキストをアルファ付きで描く。false（非対応 OS）では従来どおり不透明。
@@ -57,6 +61,7 @@ impl DriveBarState {
             focused: Cell::new(false),
             tracking_mouse: Cell::new(false),
             colors: Cell::new(DriveBarColors::default()),
+            menu_style: Cell::new(None),
             dpi: Cell::new(96),
             mica_active: Cell::new(false),
             font: Cell::new(HFONT(std::ptr::null_mut())),

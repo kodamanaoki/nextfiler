@@ -136,16 +136,17 @@ impl UserCommandController {
         dropped: usize,
     ) -> Option<usize> {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
 
         let anchor = Self::popup_anchor(state, window);
 
-        let mut builder =
-            MenuBuilder::new_popup()
-                .ok()?
-                .with_icon_style(MenuIconStyle::from_tokens(
-                    state.ui.theme_state.theme.colors(),
-                    state.ui.theme_state.theme.scale(16),
-                ));
+        let mut builder = MenuBuilder::new_popup()
+            .ok()?
+            .with_icon_style(MenuIconStyle::from_tokens(
+                state.ui.theme_state.theme.colors(),
+                state.ui.theme_state.theme.scale(16),
+            ))
+            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
         for (index, name) in names.iter().enumerate() {
             builder = builder.add_item(menu::USER_CMD_FIRST + index, name);
         }

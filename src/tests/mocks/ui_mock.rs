@@ -921,6 +921,7 @@ impl ToolbarOperation for MockToolbar {
         &mut self,
         _: crate::presentation::theme::CommandBarColors,
         _: crate::presentation::theme::DriveBarColors,
+        _: crate::presentation::components::popup_menu::MenuPopupStyle,
         _: u32,
         _: HFONT,
     ) {

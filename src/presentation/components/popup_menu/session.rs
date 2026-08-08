@@ -1,0 +1,744 @@
+//! 自前ポップアップメニューのモーダルループ（#853）。
+//!
+//! `TrackPopupMenu` が OS の中で回していたループを持ち直す部分。開いているポップアップを
+//! 親から子へ積んだ [`Session::levels`] として持ち、入力を「どの階層のどの項目か」へ翻訳する。
+//!
+//! # なぜメッセージを配らずにここで処理するのか
+//!
+//! ポップアップは `WS_EX_NOACTIVATE` でフォーカスを奪わない（標準メニューと同じ）。つまり
+//! キーボードメッセージの宛先は呼び出し元のビューのままで、素直に `DispatchMessage` すると
+//! ↑↓ が一覧のカーソル移動として食われ、アプリのキーフィルタ（#838）やアクセラレータにも
+//! 横取りされる。**キーとマウスはループの中で直接解釈し、配らない**。
+//!
+//! マウスはルートのポップアップへ `SetCapture` して集める。捕捉が誰かに奪われたら（別ウィンドウの
+//! `SetCapture`・`WM_CANCELMODE` 相当）、メニューを閉じる方へ倒す。
+
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PtInRect,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, GetWindowRect, HMENU, KillTimer, MSG, PostQuitMessage, SetTimer,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, TranslateMessage, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+};
+
+use super::layout::{self, Hit};
+use super::window::{self, RenderItem};
+use super::{MenuPopupStyle, PopupItem, PopupItemKind};
+
+/// サブメニューを hover で開くまでの猶予（ミリ秒）。標準メニューと同じく、項目の上を
+/// 通り過ぎただけで開かないための間。
+const SUBMENU_DELAY_MS: u32 = 300;
+/// スクロール矢印を hover しているときの送り間隔（ミリ秒）。
+const SCROLL_INTERVAL_MS: u32 = 60;
+
+const TIMER_SUBMENU: usize = 1;
+const TIMER_SCROLL: usize = 2;
+
+/// 開いているポップアップ 1 枚。
+///
+/// 位置と大きさは `GetWindowRect` で都度読む（ウィンドウが唯一の真値。ここへ写しを置くと
+/// スクロールや再配置で食い違う）。
+struct Level {
+    hwnd: HWND,
+    /// ルートからこの階層に至る項目インデックスの列。ルートは空。
+    path: Vec<usize>,
+}
+
+/// メニュー表示中の状態。
+struct Session<'a> {
+    root: &'a [PopupItem],
+    style: MenuPopupStyle,
+    owner: HWND,
+    /// 親から子の順に積んだポップアップ。先頭がルートで、少なくとも 1 枚ある。
+    levels: Vec<Level>,
+    /// 選ばれたコマンド id。0 は「何も選ばれなかった」。
+    result: usize,
+    /// ループを抜けるか。
+    finished: bool,
+    /// スクロール矢印を hover 中の (階層, 1 回あたりの送り量)。
+    scrolling: Option<(usize, i32)>,
+}
+
+/// ポップアップを出して、選ばれたコマンド id を返す。
+///
+/// # Safety
+///
+/// UI スレッドから、有効な `owner` を渡して呼ぶこと。
+pub(crate) unsafe fn run(
+    items: &[PopupItem],
+    style: MenuPopupStyle,
+    owner: HWND,
+    anchor: (i32, i32),
+) -> Option<usize> {
+    if items.is_empty() {
+        return Some(0);
+    }
+    let work = work_area(POINT {
+        x: anchor.0,
+        y: anchor.1,
+    });
+    let (hwnd, width, height) =
+        unsafe { window::create(owner, render_items(items), style, work.bottom - work.top) }?;
+    let (x, y) = layout::place_root(anchor, (width, height), work);
+    unsafe { window::show_at(hwnd, x, y, width, height) };
+
+    let mut session = Session {
+        root: items,
+        style,
+        owner,
+        levels: vec![Level {
+            hwnd,
+            path: Vec::new(),
+        }],
+        result: 0,
+        finished: false,
+        scrolling: None,
+    };
+    unsafe { session.pump() };
+    Some(session.result)
+}
+
+impl Session<'_> {
+    /// ルートのポップアップ（捕捉とタイマーの宛先）。
+    fn root_hwnd(&self) -> HWND {
+        self.levels[0].hwnd
+    }
+
+    /// 一番手前のポップアップの階層番号。
+    fn top(&self) -> usize {
+        self.levels.len() - 1
+    }
+
+    /// モーダルループ。
+    ///
+    /// # Safety
+    /// UI スレッドから 1 回だけ呼ぶこと。
+    unsafe fn pump(&mut self) {
+        let root = self.root_hwnd();
+        unsafe {
+            SetCapture(root);
+            let mut msg = MSG::default();
+            while !self.finished {
+                let got = GetMessageW(&mut msg, None, 0, 0);
+                if got.0 <= 0 {
+                    // WM_QUIT（0）または失敗（-1）。終了要求は握り潰さず投げ直す。
+                    if got.0 == 0 {
+                        PostQuitMessage(msg.wParam.0 as i32);
+                    }
+                    break;
+                }
+                if !self.handle(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                // 捕捉を奪われた（別ウィンドウの SetCapture・ドラッグ開始など）ら閉じる。
+                // `WM_CAPTURECHANGED` は WndProc へ SendMessage されるためこのループには
+                // 現れない。毎回 1 回の API 呼び出しで見るほうが取りこぼしが無い。
+                if !self.finished && GetCapture() != root {
+                    self.cancel();
+                }
+            }
+            let _ = KillTimer(Some(root), TIMER_SUBMENU);
+            let _ = KillTimer(Some(root), TIMER_SCROLL);
+            // **自分が持っているときだけ**手放す。`ReleaseCapture` はスレッドの現在の捕捉を
+            // 解くので、上の「奪われたら閉じる」経路で無条件に呼ぶと、**奪った側**の捕捉まで
+            // 解いてしまう（始まったばかりのドラッグが捕捉なしで宙に浮く）。捕捉を失った側は
+            // 自分の状態を畳むだけでよい。
+            if GetCapture() == root {
+                let _ = ReleaseCapture();
+            }
+            while let Some(level) = self.levels.pop() {
+                window::destroy(level.hwnd);
+            }
+        }
+    }
+
+    /// メッセージをメニューの操作として解釈する。消費したら `true`。
+    ///
+    /// # Safety
+    /// [`pump`](Self::pump) の中からのみ呼ぶこと。
+    unsafe fn handle(&mut self, msg: &MSG) -> bool {
+        unsafe {
+            match msg.message {
+                WM_MOUSEMOVE => {
+                    self.on_mouse_move(msg.pt);
+                    true
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                    // 外側の押下で閉じる。内側は離したときに実行する（標準メニューと同じ）。
+                    if self.level_at(msg.pt).is_none() {
+                        self.cancel();
+                    }
+                    true
+                }
+                WM_LBUTTONUP | WM_RBUTTONUP => {
+                    self.on_button_up(msg.pt);
+                    true
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as u16 as i16;
+                    self.on_wheel(msg.pt, delta);
+                    true
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    self.on_key(msg.wParam.0 as u16);
+                    true
+                }
+                WM_CHAR => {
+                    self.on_char(msg.wParam.0 as u32);
+                    true
+                }
+                // 対になるメッセージも配らない（配ると下のビューへ半端な入力が漏れる）。
+                WM_KEYUP | WM_SYSKEYUP | WM_SYSCHAR | WM_DEADCHAR => true,
+                WM_TIMER if msg.hwnd == self.root_hwnd() => {
+                    self.on_timer(msg.wParam.0);
+                    true
+                }
+                // 支援技術からの既定アクション（`accessible::do_default_action`）。宛先の
+                // HWND がこのメニューの階層のときだけ受ける。
+                window::WM_POPUP_INVOKE => {
+                    if let Some(level) = self.levels.iter().position(|level| level.hwnd == msg.hwnd)
+                    {
+                        self.activate(level, msg.wParam.0);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // マウス
+    // ------------------------------------------------------------
+
+    /// `pt`（スクリーン座標）がどの階層の上にあるか。手前の階層を優先する。
+    fn level_at(&self, pt: POINT) -> Option<usize> {
+        for (index, level) in self.levels.iter().enumerate().rev() {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(level.hwnd, &mut rect) }.is_ok()
+                && unsafe { PtInRect(&rect, pt) }.as_bool()
+            {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// `level` のクライアント座標に直したうえでヒットテストする。
+    fn hit(&self, level: usize, pt: POINT) -> Hit {
+        let Some(state) = (unsafe { window::state_of(self.levels[level].hwnd) }) else {
+            return Hit::None;
+        };
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.levels[level].hwnd, &mut rect) }.is_err() {
+            return Hit::None;
+        }
+        layout::hit_test(
+            &state.layout,
+            state.metrics,
+            pt.y - rect.top,
+            state.scroll.get(),
+        )
+    }
+
+    unsafe fn on_mouse_move(&mut self, pt: POINT) {
+        let Some(level) = self.level_at(pt) else {
+            // ポップアップの外。選択は保ったまま（標準メニューも外へ出ただけでは消さない）。
+            self.stop_scrolling();
+            return;
+        };
+        match self.hit(level, pt) {
+            Hit::Item(index) => {
+                self.stop_scrolling();
+                let selectable = self
+                    .items_at(level)
+                    .and_then(|items| items.get(index))
+                    .is_some_and(|item| item.selectable());
+                self.select(level, selectable.then_some(index));
+
+                // この項目の下に開いている子は畳む（別の項目へ移ったとき）。
+                let child_is_mine = self
+                    .levels
+                    .get(level + 1)
+                    .is_some_and(|child| child.path.last() == Some(&index));
+                if !child_is_mine {
+                    self.close_below(level);
+                }
+                unsafe {
+                    let _ = KillTimer(Some(self.root_hwnd()), TIMER_SUBMENU);
+                    if selectable
+                        && !child_is_mine
+                        && self
+                            .items_at(level)
+                            .and_then(|items| items.get(index))
+                            .is_some_and(|item| item.has_submenu())
+                    {
+                        SetTimer(
+                            Some(self.root_hwnd()),
+                            TIMER_SUBMENU,
+                            SUBMENU_DELAY_MS,
+                            None,
+                        );
+                    }
+                }
+            }
+            Hit::ScrollUp | Hit::ScrollDown => {
+                let step = if matches!(self.hit(level, pt), Hit::ScrollUp) {
+                    -1
+                } else {
+                    1
+                };
+                let amount = unsafe { window::state_of(self.levels[level].hwnd) }
+                    .map_or(0, |s| s.metrics.item_height)
+                    * step;
+                if self.scrolling != Some((level, amount)) {
+                    self.scrolling = Some((level, amount));
+                    unsafe {
+                        SetTimer(
+                            Some(self.root_hwnd()),
+                            TIMER_SCROLL,
+                            SCROLL_INTERVAL_MS,
+                            None,
+                        );
+                    }
+                }
+                self.select(level, None);
+            }
+            Hit::None => {
+                self.stop_scrolling();
+                self.select(level, None);
+            }
+        }
+    }
+
+    unsafe fn on_button_up(&mut self, pt: POINT) {
+        let Some(level) = self.level_at(pt) else {
+            self.cancel();
+            return;
+        };
+        if let Hit::Item(index) = self.hit(level, pt) {
+            unsafe { self.activate(level, index) };
+        }
+    }
+
+    unsafe fn on_wheel(&mut self, pt: POINT, delta: i16) {
+        let Some(level) = self.level_at(pt).or_else(|| Some(self.top())) else {
+            return;
+        };
+        let Some(state) = (unsafe { window::state_of(self.levels[level].hwnd) }) else {
+            return;
+        };
+        if !state.layout.scrollable {
+            return;
+        }
+        // 1 ノッチ（120）で 3 段送る。
+        let step = -(delta as i32) / 120 * state.metrics.item_height * 3;
+        self.scroll_by(level, step);
+    }
+
+    // ------------------------------------------------------------
+    // キーボード
+    // ------------------------------------------------------------
+
+    unsafe fn on_key(&mut self, vk: u16) {
+        let level = self.top();
+        match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk) {
+            VK_ESCAPE => {
+                if level == 0 {
+                    self.cancel();
+                } else {
+                    self.close_below(level - 1);
+                }
+            }
+            VK_UP | VK_DOWN => {
+                let forward = vk == VK_DOWN.0;
+                let flags = self.selectable_flags(level);
+                let current = self.selected(level);
+                if let Some(next) = layout::step_selection(&flags, current, forward) {
+                    self.select_by_keyboard(level, next);
+                }
+            }
+            VK_HOME | VK_END => {
+                let flags = self.selectable_flags(level);
+                if let Some(next) = layout::edge_selection(&flags, vk == VK_HOME.0) {
+                    self.select_by_keyboard(level, next);
+                }
+            }
+            VK_LEFT => {
+                if level > 0 {
+                    self.close_below(level - 1);
+                }
+            }
+            VK_RIGHT => {
+                if let Some(index) = self.selected(level)
+                    && self
+                        .items_at(level)
+                        .and_then(|items| items.get(index))
+                        .is_some_and(|item| item.has_submenu())
+                {
+                    unsafe { self.activate(level, index) };
+                }
+            }
+            VK_RETURN | VK_SPACE => {
+                if let Some(index) = self.selected(level) {
+                    unsafe { self.activate(level, index) };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn on_char(&mut self, code: u32) {
+        let Some(ch) = char::from_u32(code) else {
+            return;
+        };
+        if ch.is_control() {
+            return;
+        }
+        let level = self.top();
+        let Some(items) = self.items_at(level) else {
+            return;
+        };
+        let labels: Vec<String> = items.iter().map(|item| item.label.clone()).collect();
+        let flags = self.selectable_flags(level);
+        let Some(index) = layout::find_by_mnemonic(&labels, &flags, ch, self.selected(level))
+        else {
+            return;
+        };
+        // 候補が 1 つだけなら標準メニューと同じくその場で実行する。複数あるときは
+        // 選択を送るだけにして、続けて同じ文字を押せば次の候補へ回る。
+        let unique = layout::find_by_mnemonic(&labels, &flags, ch, Some(index)) == Some(index);
+        if unique {
+            unsafe { self.activate(level, index) };
+        } else {
+            self.select_by_keyboard(level, index);
+        }
+    }
+
+    // ------------------------------------------------------------
+    // タイマー
+    // ------------------------------------------------------------
+
+    unsafe fn on_timer(&mut self, id: usize) {
+        match id {
+            TIMER_SUBMENU => {
+                unsafe {
+                    let _ = KillTimer(Some(self.root_hwnd()), TIMER_SUBMENU);
+                }
+                let level = self.top();
+                if let Some(index) = self.selected(level)
+                    && self
+                        .items_at(level)
+                        .and_then(|items| items.get(index))
+                        .is_some_and(|item| matches!(item.kind, PopupItemKind::Submenu(_)))
+                {
+                    unsafe { self.open_submenu(level, index, false) };
+                }
+            }
+            TIMER_SCROLL => {
+                if let Some((level, amount)) = self.scrolling {
+                    self.scroll_by(level, amount);
+                } else {
+                    unsafe {
+                        let _ = KillTimer(Some(self.root_hwnd()), TIMER_SCROLL);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------
+    // 状態遷移
+    // ------------------------------------------------------------
+
+    /// `level` の項目一覧。階層の経路が壊れていれば `None`。
+    fn items_at(&self, level: usize) -> Option<&[PopupItem]> {
+        items_of(self.root, &self.levels[level].path)
+    }
+
+    /// `level` の各項目が選べるかの並び。
+    fn selectable_flags(&self, level: usize) -> Vec<bool> {
+        self.items_at(level)
+            .map(|items| items.iter().map(|item| item.selectable()).collect())
+            .unwrap_or_default()
+    }
+
+    /// `level` の現在の選択。
+    fn selected(&self, level: usize) -> Option<usize> {
+        unsafe { window::state_of(self.levels[level].hwnd) }.and_then(|s| s.selected.get())
+    }
+
+    /// `level` の選択を差し替えて再描画する。
+    fn select(&self, level: usize, index: Option<usize>) {
+        let Some(state) = (unsafe { window::state_of(self.levels[level].hwnd) }) else {
+            return;
+        };
+        if state.selected.get() == index {
+            return;
+        }
+        state.selected.set(index);
+        unsafe {
+            window::refresh(self.levels[level].hwnd);
+        }
+        super::accessible::notify_changes(self.levels[level].hwnd);
+    }
+
+    /// キーボードで選択を移す。開いている子は畳み、必要ならスクロールして見える位置へ送る。
+    fn select_by_keyboard(&mut self, level: usize, index: usize) {
+        self.close_below(level);
+        if let Some(state) = unsafe { window::state_of(self.levels[level].hwnd) } {
+            let next =
+                layout::scroll_to_reveal(&state.layout, state.metrics, index, state.scroll.get());
+            state.scroll.set(next);
+        }
+        self.select(level, Some(index));
+    }
+
+    /// `level` を `amount` ぶんスクロールする。
+    fn scroll_by(&self, level: usize, amount: i32) {
+        let Some(state) = (unsafe { window::state_of(self.levels[level].hwnd) }) else {
+            return;
+        };
+        let next = (state.scroll.get() + amount).clamp(0, state.layout.max_scroll);
+        if next == state.scroll.get() {
+            return;
+        }
+        state.scroll.set(next);
+        unsafe { window::refresh(self.levels[level].hwnd) };
+    }
+
+    fn stop_scrolling(&mut self) {
+        if self.scrolling.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.root_hwnd()), TIMER_SCROLL);
+            }
+        }
+    }
+
+    /// `level` より深い階層を閉じる。
+    fn close_below(&mut self, level: usize) {
+        while self.levels.len() > level + 1 {
+            let child = self
+                .levels
+                .pop()
+                .expect("level+1 以上あることは条件が保証する");
+            unsafe { window::destroy(child.hwnd) };
+        }
+    }
+
+    /// 項目を実行する。コマンドなら結果を確定し、サブメニューなら開く。
+    ///
+    /// # Safety
+    /// モーダルループの中から呼ぶこと。
+    unsafe fn activate(&mut self, level: usize, index: usize) {
+        let Some(item) = self.items_at(level).and_then(|items| items.get(index)) else {
+            return;
+        };
+        if !item.selectable() {
+            return;
+        }
+        match &item.kind {
+            PopupItemKind::Command { id } => {
+                self.result = *id;
+                self.finished = true;
+            }
+            PopupItemKind::Submenu(_) => unsafe { self.open_submenu(level, index, true) },
+            PopupItemKind::OsSubmenu(hmenu) => unsafe {
+                self.open_os_submenu(level, index, *hmenu)
+            },
+            PopupItemKind::Separator => {}
+        }
+    }
+
+    /// `level` の `index` のサブメニューを開く。`focus_first` ならキーボード操作として
+    /// 先頭項目を選んだ状態で開く。
+    ///
+    /// # Safety
+    /// モーダルループの中から呼ぶこと。
+    unsafe fn open_submenu(&mut self, level: usize, index: usize, focus_first: bool) {
+        // 既に開いているなら選択だけ整える。
+        if self
+            .levels
+            .get(level + 1)
+            .is_some_and(|child| child.path.last() == Some(&index))
+        {
+            if focus_first {
+                self.focus_first(level + 1);
+            }
+            return;
+        }
+        self.close_below(level);
+
+        let mut path = self.levels[level].path.clone();
+        path.push(index);
+        let Some(items) = items_of(self.root, &path) else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let Some(anchor) = self.item_screen_top(level, index) else {
+            return;
+        };
+        let work = work_area(POINT {
+            x: anchor.0,
+            y: anchor.1,
+        });
+        let Some((hwnd, width, height)) = (unsafe {
+            window::create(
+                self.owner,
+                render_items(items),
+                self.style,
+                work.bottom - work.top,
+            )
+        }) else {
+            return;
+        };
+        let mut parent_rect = RECT::default();
+        let _ = unsafe { GetWindowRect(self.levels[level].hwnd, &mut parent_rect) };
+        let pad_y = unsafe { window::state_of(hwnd) }.map_or(0, |s| s.metrics.pad_y);
+        let (x, y) = layout::place_submenu(parent_rect, anchor.1, (width, height), pad_y, work);
+        unsafe { window::show_at(hwnd, x, y, width, height) };
+
+        self.levels.push(Level { hwnd, path });
+        if focus_first {
+            self.focus_first(self.levels.len() - 1);
+        }
+    }
+
+    /// シェルが `HMENU` へ埋めたサブメニュー（#797）を標準メニューとして開く。
+    ///
+    /// オーナードロー項目と遅延生成のサブメニューはメニューモーダルループが配る
+    /// `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` に依存していて、自前ウィンドウでは
+    /// 供給できない。Windows 11 の「その他のオプションを表示」と同じ落とし方をする。
+    ///
+    /// # これを開いたらメニュー全体が終わる
+    ///
+    /// `TrackPopupMenu` の戻り 0 は「Esc で親へ戻りたい」だけでなく、**外側クリック・オーナーの
+    /// 非アクティブ化・オーナーの破棄**でも返る。呼び出し側からは区別が付かないので、0 を
+    /// 「親へ戻る」と決め打つと、外側クリックで閉じたのに自前の親メニューが残って捕捉を
+    /// 取り直す（しかもオーナーが破棄されていれば死んだ HWND へ `SetCapture` する）。
+    /// **どの経路でもセッションごと閉じる**ほうが常に正しく、Windows 11 が「その他のオプション」で
+    /// モダンメニューを畳んでしまうのとも一致する。捕捉は標準メニュー側が持って返さないので、
+    /// ここで取り直さない（[`pump`](Self::pump) の後始末は自分が持つときだけ解放する）。
+    ///
+    /// # Safety
+    /// モーダルループの中から、生きている `HMENU` を渡して呼ぶこと。
+    unsafe fn open_os_submenu(&mut self, level: usize, index: usize, hmenu: HMENU) {
+        let Some((x, y)) = self.item_screen_right(level, index) else {
+            return;
+        };
+        unsafe {
+            // 標準メニューは自分で捕捉を取る。先に手放しておく。
+            if GetCapture() == self.root_hwnd() {
+                let _ = ReleaseCapture();
+            }
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TRACK_POPUP_MENU_FLAGS(
+                    (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON)
+                        .0,
+                ),
+                x,
+                y,
+                Some(0),
+                self.owner,
+                None,
+            );
+            self.result = cmd.0.max(0) as usize;
+            self.finished = true;
+        }
+    }
+
+    /// `level` の先頭の選べる項目を選ぶ。
+    fn focus_first(&mut self, level: usize) {
+        let flags = self.selectable_flags(level);
+        if let Some(index) = layout::edge_selection(&flags, true) {
+            self.select(level, Some(index));
+        }
+    }
+
+    /// `level` の `index` の項目の左上（スクリーン座標）。帯の外にあるときは `None`。
+    fn item_screen_top(&self, level: usize, index: usize) -> Option<(i32, i32)> {
+        let state = unsafe { window::state_of(self.levels[level].hwnd) }?;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(self.levels[level].hwnd, &mut rect) }.ok()?;
+        let top = *state.layout.tops.get(index)?;
+        Some((
+            rect.left,
+            rect.top + state.layout.viewport_top(state.metrics) - state.scroll.get() + top,
+        ))
+    }
+
+    /// `level` の `index` の項目の右上（スクリーン座標）。標準メニューを開く位置に使う。
+    fn item_screen_right(&self, level: usize, index: usize) -> Option<(i32, i32)> {
+        let (_, y) = self.item_screen_top(level, index)?;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(self.levels[level].hwnd, &mut rect) }.ok()?;
+        Some((rect.right, y))
+    }
+
+    /// 何も選ばずに閉じる。
+    fn cancel(&mut self) {
+        self.result = 0;
+        self.finished = true;
+    }
+}
+
+/// モデルの階層を `path` に沿って辿る。
+fn items_of<'a>(root: &'a [PopupItem], path: &[usize]) -> Option<&'a [PopupItem]> {
+    let mut current = root;
+    for &index in path {
+        match current.get(index).map(|item| &item.kind) {
+            Some(PopupItemKind::Submenu(sub)) => current = sub,
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+/// モデルから描画用の項目を写す。
+fn render_items(items: &[PopupItem]) -> Vec<RenderItem> {
+    items
+        .iter()
+        .map(|item| RenderItem {
+            label: item.label.clone(),
+            glyph: item.glyph,
+            enabled: item.enabled,
+            checked: item.checked,
+            separator: item.is_separator(),
+            has_submenu: item.has_submenu(),
+        })
+        .collect()
+}
+
+/// `anchor` のあるモニターの作業領域（スクリーン座標）。取得できないときは仮想画面全体扱い。
+fn work_area(anchor: POINT) -> RECT {
+    unsafe {
+        let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: i32::MIN / 2,
+                top: i32::MIN / 2,
+                right: i32::MAX / 2,
+                bottom: i32::MAX / 2,
+            }
+        }
+    }
+}

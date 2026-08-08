@@ -9,6 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::presentation::components::popup_menu::{self, MenuPopupStyle, PopupItem, PopupItemKind};
 use crate::presentation::glyph_icon;
 use crate::presentation::theme::ColorTokens;
 
@@ -45,6 +46,18 @@ impl MenuIconStyle {
     }
 }
 
+/// メニューを組み立てる。
+///
+/// # `HMENU` と項目モデルの二重帳簿（#853）
+///
+/// 各 `add_*` は従来どおり `HMENU` へ `AppendMenuW` すると同時に、同じ内容を
+/// [`items`](Self::items) へ [`PopupItem`] として積む。ポップアップ表示（[`show_popup`](Self::show_popup)）は
+/// [`with_style`](Self::with_style) が与えられていればモデルのほうを自前描画で出し、
+/// 与えられていなければ `HMENU` を `TrackPopupMenu` へ渡す。
+///
+/// `HMENU` を残しているのは、**シェルの `IContextMenu` が `HMENU` へ直接項目を埋める**（#797）
+/// のと、メニューバー（[`new_menubar`](Self::new_menubar)）が `HMENU` そのものを OS へ渡すため。
+/// どちらもモデルでは代替できない。
 pub struct MenuBuilder {
     pub h_menu: HMENU,
     /// アイテムへ付与したアイコン用 HBITMAP（#678）。メニュー表示中のみ OS が参照するため、
@@ -55,25 +68,64 @@ pub struct MenuBuilder {
     /// `None`（未設定・またはハイコントラスト）なら [`add_icon_item`](Self::add_icon_item) は
     /// 素の項目にフォールバックする。
     icon_style: Option<MenuIconStyle>,
+    /// 自前ポップアップ（#853）用の項目モデル。`HMENU` と同じ並び・同じ id を持つ。
+    items: Vec<PopupItem>,
+    /// 自前ポップアップの配色・DPI。`None` なら標準メニューで表示する。
+    style: Option<MenuPopupStyle>,
+    /// 中身を OS が `HMENU` へ埋めたか（[`mark_os_populated`](Self::mark_os_populated)）。
+    os_populated: bool,
 }
 
 impl MenuBuilder {
     pub fn new_popup() -> Result<Self, windows::core::Error> {
         let h_menu = unsafe { CreatePopupMenu()? };
-        Ok(Self {
-            h_menu,
-            icons: Vec::new(),
-            icon_style: None,
-        })
+        Ok(Self::wrap(h_menu))
     }
 
     pub fn new_menubar() -> Result<Self, windows::core::Error> {
         let h_menu = unsafe { CreateMenu()? };
-        Ok(Self {
+        Ok(Self::wrap(h_menu))
+    }
+
+    fn wrap(h_menu: HMENU) -> Self {
+        Self {
             h_menu,
             icons: Vec::new(),
             icon_style: None,
-        })
+            items: Vec::new(),
+            style: None,
+            os_populated: false,
+        }
+    }
+
+    /// 自前ポップアップ（#853）で表示するためのテーマを与える。
+    ///
+    /// 設定しなければ従来どおり `TrackPopupMenu` で表示する（見た目は OS 標準のまま）。
+    /// サブメニューへは [`add_submenu`](Self::add_submenu) 経由で親のスタイルが使われるため、
+    /// 親にだけ与えればよい。
+    pub fn with_style(mut self, style: MenuPopupStyle) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    /// このメニューの中身を **OS が `HMENU` へ直接埋めた**ことを示す（#797 のシェルメニュー）。
+    ///
+    /// 項目モデルを持たないので自前描画では出せない。[`add_submenu`](Self::add_submenu) で
+    /// 親へ挿すと、そのサブメニューだけ `TrackPopupMenu` で開く経路になる。
+    pub fn mark_os_populated(mut self) -> Self {
+        self.os_populated = true;
+        self
+    }
+
+    /// モデルへ 1 項目積む。`HMENU` への追加と対で必ず呼ぶ。
+    fn push(&mut self, label: &str, glyph: Option<u16>, enabled: bool, checked: bool, id: usize) {
+        self.items.push(PopupItem {
+            label: label.to_string(),
+            glyph,
+            enabled,
+            checked,
+            kind: PopupItemKind::Command { id },
+        });
     }
 
     /// アイコン項目（#678）の共通スタイルを設定する。以降 [`add_icon_item`](Self::add_icon_item)
@@ -86,7 +138,7 @@ impl MenuBuilder {
         self
     }
 
-    pub fn add_item(self, id: usize, text: &str) -> Self {
+    pub fn add_item(mut self, id: usize, text: &str) -> Self {
         let wide_str = windows::core::HSTRING::from(text);
         unsafe {
             let _ = AppendMenuW(
@@ -96,6 +148,7 @@ impl MenuBuilder {
                 PCWSTR(wide_str.as_ptr()),
             );
         }
+        self.push(text, None, true, false, id);
         self
     }
 
@@ -130,13 +183,17 @@ impl MenuBuilder {
             }
             self.icons.push(hbmp);
         }
+        // モデルへは `icon_style` に関わらずグリフを積む。自前ポップアップ（#853）は項目の
+        // 状態ごとに色を出し分けられるので、ハイコントラストでもアイコンを落とす必要が無い
+        // （落としていたのは 1 色しか置けない標準メニューの制約, #1110）。
+        self.push(text, Some(glyph), true, false, id);
         self
     }
 
     /// チェック可能な項目を追加する（#836 の列表示トグル等）。`checked` が真なら先頭にチェック
     /// マークを付ける。`enabled` が偽なら灰色表示・選択不可にする（必須項目を「チェック済だが
     /// 外せない」状態で見せる用途）。
-    pub fn add_check_item(self, id: usize, text: &str, checked: bool, enabled: bool) -> Self {
+    pub fn add_check_item(mut self, id: usize, text: &str, checked: bool, enabled: bool) -> Self {
         let wide_str = windows::core::HSTRING::from(text);
         let mut flags = MF_STRING.0;
         if checked {
@@ -153,10 +210,11 @@ impl MenuBuilder {
                 PCWSTR(wide_str.as_ptr()),
             );
         }
+        self.push(text, None, enabled, checked, id);
         self
     }
 
-    pub fn add_disabled_item(self, id: usize, text: &str) -> Self {
+    pub fn add_disabled_item(mut self, id: usize, text: &str) -> Self {
         let wide_str = windows::core::HSTRING::from(text);
         unsafe {
             let _ = AppendMenuW(
@@ -166,6 +224,7 @@ impl MenuBuilder {
                 PCWSTR(wide_str.as_ptr()),
             );
         }
+        self.push(text, None, false, false, id);
         self
     }
 
@@ -182,10 +241,24 @@ impl MenuBuilder {
         // サブメニューのアイコン所有権を親へ移す（寿命を親の Drop まで延長）。移譲後の
         // submenu は空の icons を持って通常どおり drop する（HMENU は親が所有・破棄）。
         self.icons.append(&mut submenu.icons);
+        // 項目モデルも同じく親へ移す。OS が中身を埋めたサブメニュー（#797）はモデルが空なので、
+        // 開くときに使う `HMENU` のほうを持っておく。
+        let kind = if submenu.os_populated {
+            PopupItemKind::OsSubmenu(submenu.h_menu)
+        } else {
+            PopupItemKind::Submenu(std::mem::take(&mut submenu.items))
+        };
+        self.items.push(PopupItem {
+            label: text.to_string(),
+            glyph: None,
+            enabled: true,
+            checked: false,
+            kind,
+        });
         self
     }
 
-    pub fn add_separator(self) -> Self {
+    pub fn add_separator(mut self) -> Self {
         unsafe {
             let _ = AppendMenuW(
                 self.h_menu,
@@ -194,6 +267,13 @@ impl MenuBuilder {
                 PCWSTR::null(),
             );
         }
+        self.items.push(PopupItem {
+            label: String::new(),
+            glyph: None,
+            enabled: false,
+            checked: false,
+            kind: PopupItemKind::Separator,
+        });
         self
     }
 
@@ -201,8 +281,17 @@ impl MenuBuilder {
         self.h_menu
     }
 
-    /// Track the popup menu at the specified coordinates.
+    /// ポップアップを `(x, y)`（スクリーン座標）へ出し、選ばれたコマンド id を返す（0 = 未選択）。
+    ///
+    /// [`with_style`](Self::with_style) が与えられていれば Windows 11 スタイルの自前ポップアップ
+    /// （#853）で表示する。スタイルが無いときと、ウィンドウを作れなかったときは従来どおり
+    /// `TrackPopupMenu` で表示する（見た目が OS 標準へ落ちるだけで、動作と戻り値は同じ）。
     pub fn show_popup(&self, window: HWND, x: i32, y: i32) -> Result<usize, windows::core::Error> {
+        if let Some(style) = self.style
+            && let Some(cmd) = unsafe { popup_menu::track(&self.items, style, window, (x, y)) }
+        {
+            return Ok(cmd);
+        }
         let cmd = unsafe {
             TrackPopupMenu(
                 self.h_menu,
@@ -337,6 +426,149 @@ mod tests {
             unsafe {
                 let _ = DestroyMenu(h_menu);
             }
+        }
+    }
+
+    /// 位置 `index` の項目の (種別フラグ, 状態フラグ, コマンド id) を実 `HMENU` から読む。
+    ///
+    /// # Safety
+    ///
+    /// `h_menu` は生存している `HMENU` で、`index` の項目が存在すること。
+    unsafe fn read_item_at(h_menu: HMENU, index: u32) -> (u32, u32, u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemInfoW, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
+        };
+        let mut mii = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID,
+            ..Default::default()
+        };
+        // SAFETY: mii は cbSize/fMask を設定済み。h_menu と index は呼び出し側が保証する。
+        unsafe { GetMenuItemInfoW(h_menu, index, true, &mut mii) }.expect("項目情報が読めること");
+        (mii.fType.0, mii.fState.0, mii.wID)
+    }
+
+    #[test]
+    fn the_item_model_mirrors_the_hmenu_for_every_kind_of_item() {
+        // #853 で `MenuBuilder` は HMENU と項目モデルの二重帳簿になった。自前ポップアップは
+        // モデルを描き、フォールバック（スタイル未指定・ウィンドウ生成失敗）は HMENU を描く。
+        // 片方だけ直すと「見た目は正しいのに実行される id が違う」形で静かにずれるので、
+        // **同じ builder 呼び出しから両者が同じ並び・同じ id・同じ可否になる**ことを固定する。
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyMenu, GetMenuItemCount, MFS_CHECKED, MFS_DISABLED, MFT_SEPARATOR,
+        };
+
+        let sub = MenuBuilder::new_popup()
+            .expect("HMENU を確保できること")
+            .add_item(11, "フルパス");
+        let builder = MenuBuilder::new_popup()
+            .expect("HMENU を確保できること")
+            .add_item(1, "開く")
+            .add_icon_item(2, "コピー", crate::presentation::glyph_icon::glyph::COPY)
+            .add_check_item(3, "サイズ", true, true)
+            .add_check_item(4, "名前", true, false)
+            .add_disabled_item(5, "貼り付け")
+            .add_separator()
+            .add_submenu(sub, "パスのコピー");
+        let h_menu = builder.h_menu;
+
+        // SAFETY: builder が生存中なので h_menu は有効。
+        let count = unsafe { GetMenuItemCount(Some(h_menu)) };
+        assert_eq!(count as usize, builder.items.len(), "項目数");
+
+        let expected_ids = [1usize, 2, 3, 4, 5, 0, 0];
+        for (index, item) in builder.items.iter().enumerate() {
+            // SAFETY: 上で数えた範囲内の位置を読む。
+            let (ftype, fstate, id) = unsafe { read_item_at(h_menu, index as u32) };
+            let is_separator = ftype & MFT_SEPARATOR.0 != 0;
+            assert_eq!(
+                is_separator,
+                matches!(item.kind, PopupItemKind::Separator),
+                "位置 {index}: 区切り線の一致"
+            );
+            // 区切り線は OS が問答無用で `MFS_DISABLED` を立てる（モデル側の `enabled` は
+            // 「選べない」の意味で false）。可否の突き合わせは項目のほうだけで行う。
+            if !is_separator {
+                assert_eq!(
+                    fstate & MFS_DISABLED.0 == 0,
+                    item.enabled,
+                    "位置 {index}: 可否の一致"
+                );
+                assert_eq!(
+                    fstate & MFS_CHECKED.0 != 0,
+                    item.checked,
+                    "位置 {index}: チェックの一致"
+                );
+            }
+            if let PopupItemKind::Command { id: model_id } = item.kind {
+                assert_eq!(id as usize, model_id, "位置 {index}: コマンド id の一致");
+                assert_eq!(model_id, expected_ids[index], "位置 {index}: 宣言順");
+            }
+        }
+
+        // サブメニューは中身ごとモデルへ移っている（親の Drop で HMENU ごと破棄されるため、
+        // ここで取り違えると自前ポップアップだけ空のサブメニューになる）。
+        match &builder.items[6].kind {
+            PopupItemKind::Submenu(children) => {
+                assert_eq!(children.len(), 1);
+                assert_eq!(children[0].label, "フルパス");
+            }
+            _ => panic!("サブメニューとして積まれること"),
+        }
+
+        drop(builder);
+        // SAFETY: 上で作った HMENU を、以後参照しないので破棄する（サブメニューも一緒に消える）。
+        unsafe {
+            let _ = DestroyMenu(h_menu);
+        }
+    }
+
+    #[test]
+    fn an_os_populated_submenu_keeps_its_hmenu_instead_of_a_model() {
+        // シェルが `QueryContextMenu` で埋めるサブメニュー（#797）はモデルを持てない。
+        // `mark_os_populated` を落とすと空のサブメニューが自前描画で出てしまうので、
+        // 印が `OsSubmenu`（= `TrackPopupMenu` で開く経路）になることを固定する。
+        use windows::Win32::UI::WindowsAndMessaging::DestroyMenu;
+
+        let sub = MenuBuilder::new_popup()
+            .expect("HMENU を確保できること")
+            .mark_os_populated();
+        let sub_menu = sub.h_menu;
+        let builder = MenuBuilder::new_popup()
+            .expect("HMENU を確保できること")
+            .add_submenu(sub, "その他のオプション");
+        let h_menu = builder.h_menu;
+
+        match builder.items[0].kind {
+            PopupItemKind::OsSubmenu(handle) => assert_eq!(handle, sub_menu),
+            _ => panic!("OS が埋めたサブメニューとして積まれること"),
+        }
+
+        drop(builder);
+        // SAFETY: 上で作った HMENU を、以後参照しないので破棄する。
+        unsafe {
+            let _ = DestroyMenu(h_menu);
+        }
+    }
+
+    #[test]
+    fn icon_items_keep_their_glyph_in_the_model_even_in_high_contrast() {
+        // #1110 でアイコンを落としたのは「標準メニューは 1 色しか置けない」という制約が理由。
+        // 自前ポップアップは状態ごとに色を出し分けられるので、モデルにはハイコントラストでも
+        // グリフを残す（落とすと #853 の受け入れ条件「アイコンが反映される」を満たせない）。
+        let builder = MenuBuilder::new_popup()
+            .expect("HMENU を確保できること")
+            .with_icon_style(None)
+            .add_icon_item(1, "開く", crate::presentation::glyph_icon::glyph::OPEN);
+        assert_eq!(
+            builder.items[0].glyph,
+            Some(crate::presentation::glyph_icon::glyph::OPEN)
+        );
+        let h_menu = builder.h_menu;
+        drop(builder);
+        // SAFETY: 上で作った HMENU を、以後参照しないので破棄する。
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
         }
     }
 

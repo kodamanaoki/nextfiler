@@ -279,6 +279,7 @@ impl Toolbar {
         &mut self,
         colors: CommandBarColors,
         drive_colors: DriveBarColors,
+        menu_style: crate::presentation::components::popup_menu::MenuPopupStyle,
         dpi: u32,
         font: HFONT,
     ) {
@@ -286,7 +287,7 @@ impl Toolbar {
         self.state.dpi = dpi;
         self.rebuild_icons();
         if let Some(db) = &self.drive_bar {
-            db.apply_theme(drive_colors, dpi, font);
+            db.apply_theme(drive_colors, menu_style, dpi, font);
         }
         // 言語切替でもツールチップ文言が変わるため、ここで一緒に張り替える。
         self.refresh_tooltips();
@@ -517,10 +518,11 @@ impl super::specs::ToolbarOperation for Toolbar {
         &mut self,
         colors: CommandBarColors,
         drive_colors: DriveBarColors,
+        menu_style: crate::presentation::components::popup_menu::MenuPopupStyle,
         dpi: u32,
         font: HFONT,
     ) {
-        self.apply_theme(colors, drive_colors, dpi, font);
+        self.apply_theme(colors, drive_colors, menu_style, dpi, font);
     }
 
     fn set_command_context(&mut self, context: CommandContext) {
