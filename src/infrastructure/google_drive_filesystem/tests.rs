@@ -216,7 +216,9 @@ async fn test_get_metadata_maps_404_to_path_not_found() {
     let _m = server
         .mock("GET", Matcher::Regex(r"^/files/GONE".to_string()))
         .with_status(404)
-        .with_body(r#"{"error":{"code":404,"message":"File not found: GONE.","status":"NOT_FOUND"}}"#)
+        .with_body(
+            r#"{"error":{"code":404,"message":"File not found: GONE.","status":"NOT_FOUND"}}"#,
+        )
         .create_async()
         .await;
 

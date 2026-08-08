@@ -336,11 +336,7 @@ impl DirWatcherController {
     /// [`AppError::PathNotFound`]: crate::domain::error::AppError::PathNotFound
     /// [`DirectoryListingController::handle_list_dir_complete`]:
     ///     crate::presentation::windows::window_state::DirectoryListingController::handle_list_dir_complete
-    pub fn begin_existence_probe(
-        state: &mut WindowState,
-        window: HWND,
-        pane_index: usize,
-    ) -> bool {
+    pub fn begin_existence_probe(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, post_app_message,
         };

@@ -1690,10 +1690,9 @@ mod tests {
             show_gdrive_folder,
         };
 
-        let (mut state, dialogs) =
-            create_test_state_observing_dialogs(Arc::new(crate::tests::mocks::MockFileSystem::new(
-                vec![],
-            )));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
         enable_role_resolve_jobs(&mut state);
         attach_mock_list_view(&mut state);
         let (probe, rx, _gate) = probing_fs(&["id3"]);
@@ -1731,10 +1730,9 @@ mod tests {
             show_gdrive_folder,
         };
 
-        let (mut state, dialogs) =
-            create_test_state_observing_dialogs(Arc::new(crate::tests::mocks::MockFileSystem::new(
-                vec![],
-            )));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
         enable_role_resolve_jobs(&mut state);
         attach_mock_list_view(&mut state);
         let (probe, _rx, gate) = probing_fs(&["id3"]);

@@ -82,6 +82,7 @@ pub(crate) fn begin_probe(
 /// スレッドで立て、ワーカーが引換券を落とすまで下りないので、ワーカーを待たせておけば
 /// 「起きた／起きていない」を競合なしで見分けられる（チャネルへの到着を待たない判定は、
 /// 速いマシンでだけ緑になる）。
+#[cfg(test)]
 pub(crate) fn is_in_flight(state: &FolderExistenceState, pane_index: usize) -> bool {
     state
         .in_flight
