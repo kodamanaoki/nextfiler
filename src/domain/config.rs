@@ -344,6 +344,9 @@ pub struct AppConfig {
     /// アイテム状態オーバーレイ（#479）。セクションごと無い旧 config は既定（有効）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlays: Option<OverlayConfig>,
+    /// ファイルタグ（#641 / #1317）。セクションごと無い旧 config は既定（有効）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<TagConfig>,
 }
 
 impl AppConfig {
@@ -438,6 +441,15 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.enabled)
             .unwrap_or(true)
+    }
+
+    /// ファイルタグ（#641 / #1317）を使うか。**未設定は有効**（オーバーレイ #479 と同じ
+    /// オプトアウト設定）。
+    ///
+    /// 切ると色表が空になり、行のバッジもタグ列の値も出なくなる。付与そのもの
+    /// （`tags.toml` の内容）は消さない——設定を戻せばそのまま元どおり出る。
+    pub fn tags_enabled(&self) -> bool {
+        self.tags.as_ref().and_then(|c| c.enabled).unwrap_or(true)
     }
 
     /// 隠し属性の項目を淡色にするか（#865）。**未設定は有効**（Explorer 準拠）。
@@ -847,6 +859,20 @@ pub struct FileColorConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct OverlayConfig {
     /// 状態バッジを出すか。`None`/未設定は**有効**（既定オン）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// ファイルタグ（#641 / #1317）の `[tags]` セクション。
+///
+/// タグの**定義と付与そのものは `config.toml` に置かない**。設定は終了時に全体を書き戻す
+/// ため（#1289 / #1290）、件数が伸びる付与表を混ぜると、設定が既定へ落ちた 1 回で
+/// タグまで巻き添えになる。実データは exe 隣の `tags.toml`
+/// （[`TagRepository`](crate::infrastructure::tag_repository::TagRepository)）が持ち、
+/// ここにあるのは表示の可否だけ。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct TagConfig {
+    /// タグのバッジ・タグ列を出すか。`None`/未設定は**有効**（既定オン）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 }

@@ -29,6 +29,7 @@ pub mod sharepoint_models;
 pub mod shell_new;
 pub mod shortcut;
 pub mod sync_status;
+pub mod tag;
 pub mod update_check;
 pub mod user_command;
 pub mod virtual_path;
