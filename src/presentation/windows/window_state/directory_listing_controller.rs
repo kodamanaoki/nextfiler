@@ -762,6 +762,10 @@ impl DirectoryListingController {
                 if let Some(lv) = &tab.list_view {
                     lv.set_placeholder(placeholder);
                 }
+                // 自己削除の確認中でも**プレースホルダーは立てたまま**にする（伏せるのは通知だけ）。
+                // 「読み込み中」に差し替えると、確認が健在・判定不能に転んだとき——例えば列挙は
+                // 404 でも直後の `get_item` が通ってしまった場合——回転し続けて終わる。祖先へ移れば
+                // その列挙が畳むので、出るのは一瞬。
                 if probing_self_deletion {
                     return;
                 }

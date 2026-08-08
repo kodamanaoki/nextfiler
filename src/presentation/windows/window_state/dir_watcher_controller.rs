@@ -325,8 +325,18 @@ impl DirWatcherController {
     ///   サービスを叩き続けないための制約であると同時に、`in_flight_listing` が下りた後に
     ///   起こすことで [`Self::apply_fallback`] の in-flight ガードと競合しない。
     ///
-    /// ルート（サービスのトップ・セクション見出し）は確かめない。中身は config とデバイス列挙から
-    /// 決まるもので、ファイル操作では消えない。
+    /// 対象外にするものが 2 つある:
+    ///
+    /// - **ルート**（サービスのトップ・セクション見出し）。中身は config とデバイス列挙から決まる
+    ///   もので、ファイル操作では消えない。
+    /// - **シェル名前空間**（`shell://`、ごみ箱等）。`ShellFileSystem::get_item` は
+    ///   `SHCreateItemFromParsingName`＝**COM を初期化したスレッドでしか成功しない**呼び出しで、
+    ///   ここで起こすワーカーは初期化していない。しかも実装はパース失敗を一律
+    ///   [`AppError::PathNotFound`] へ落とすため、そのまま通すと**健在の名前空間を「消えた」と
+    ///   読んで**表示中の場所から飛ばしてしまう。
+    ///
+    /// 残るアーカイブと検索結果は通しても無害。アーカイブは失敗を `ArchiveError` で返し、検索結果は
+    /// `search://` 自身の `get_item` が必ず成功するので、どちらも「確かに無い」にはならない。
     ///
     /// 確認を起こしたら `true`。ローカル表示・ルート・列挙が進行中・確認が既に走っている、の
     /// いずれかで起こさなかったときは `false`。列挙失敗の経路はこの戻り値でエラー通知を伏せるか
@@ -353,7 +363,7 @@ impl DirWatcherController {
             return false;
         }
         let current = pane.get_current_path().clone();
-        if current.is_root_location() {
+        if current.is_root_location() || current.is_shell() {
             return false;
         }
         let fs = pane.get_current_fs();
@@ -1431,6 +1441,35 @@ mod tests {
         let (fs, _rx, gate) = probing_fs(&[]);
         let held = gate.lock().unwrap();
         show_gdrive_folder(&mut state, &[("root", "Google Drive")], fs);
+
+        assert!(!DirWatcherController::begin_existence_probe(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0
+        ));
+        assert!(!existence_probe_in_flight(&state, 0));
+        drop(held);
+    }
+
+    /// シェル名前空間（ごみ箱等）は確かめない。
+    ///
+    /// `ShellFileSystem::get_item` は `SHCreateItemFromParsingName`＝COM を初期化したスレッドで
+    /// しか成功しない呼び出しで、確認ワーカーは初期化していない。しかも実装はパース失敗を一律
+    /// `PathNotFound` へ落とすので、通すと**健在のごみ箱を「消えた」と読んで**表示中の場所から
+    /// 飛ばしてしまう。
+    #[test]
+    fn cloud_existence_probe_is_not_started_for_shell_namespaces() {
+        let mut state = create_test_state();
+        let (fs, _rx, gate) = probing_fs(&[]);
+        let held = gate.lock().unwrap();
+        {
+            let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+            // ごみ箱の parsing name。
+            nav.set_current_path_for_test(VirtualPath::Shell(
+                "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string(),
+            ));
+            nav.set_current_fs_for_test(fs);
+        }
 
         assert!(!DirWatcherController::begin_existence_probe(
             &mut state,
