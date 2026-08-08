@@ -63,6 +63,10 @@ mod connections;
 mod repository;
 mod transfer;
 
+// 実 S3 / S3 互換サーバーに依存するライブ検証（`#[ignore]`、CI 非対象）。
+#[cfg(test)]
+mod live_server_test;
+
 pub use client::{S3_DEFAULT_PORT_HTTP, S3_DEFAULT_PORT_HTTPS, S3Client, S3Endpoint};
 pub use connections::{S3Connections, default_port};
 pub use filesystem::S3FileSystem;

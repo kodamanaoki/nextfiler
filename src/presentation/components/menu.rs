@@ -160,6 +160,7 @@ define_menu_ids! {
     IDM_NET_FTP_CONNECT;
     /// WebDAV 接続（#870）。
     IDM_NET_WEBDAV_CONNECT;
+    /// S3 / S3 互換ストレージ接続（#407）。
     IDM_NET_S3_CONNECT;
     IDM_NET_GD_LOGIN;
     IDM_NET_GD_LOGOUT;
@@ -763,5 +764,28 @@ mod tests {
                 .iter()
                 .any(|&(name, id)| { name == "IDM_EDIT_CUT" && id == IDM_EDIT_CUT })
         );
+    }
+}
+
+#[cfg(test)]
+mod id_probe {
+    //! 実機検証スクリプト向けのコマンド id 一覧出力（`#[ignore]`・CI 非対象）。
+    //!
+    //! 実機で「メニュー項目を押した」ことにするには `WM_COMMAND` を `PostMessage` するしかなく、
+    //! そこには **id の実値**が要る。ところが値は宣言順の自動採番（#1158）なので、検証スクリプトへ
+    //! 固定値を書くと**リベースで別のコマンドを叩く**（#1164 で実際に 121→108 とずれ、
+    //! 「モーダルが出ない＝回帰」と誤読しかけた）。検証のたびにここから実値を引く。
+    //!
+    //! ```text
+    //! cargo test --lib menu::id_probe -- --ignored --nocapture
+    //! ```
+
+    /// 全コマンド id を `名前=値` で 1 行ずつ出す。
+    #[test]
+    #[ignore]
+    fn print_all_menu_ids() {
+        for (name, id) in super::ALL_MENU_IDS {
+            eprintln!("{name}={id}");
+        }
     }
 }

@@ -66,8 +66,10 @@ const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
 // レイアウト定数（96 DPI 基準）
 const MARGIN_LEFT: i32 = 20;
-const LABEL_WIDTH: i32 = 130;
-const EDIT_X: i32 = 160;
+/// ラベル列の幅。**最長ラベルは「シークレットアクセスキー:」**で、WebDAV 版の 100 はもちろん
+/// 130 でも実機（150% DPI・日本語）で末尾が見切れた（実測して調整）。
+const LABEL_WIDTH: i32 = 165;
+const EDIT_X: i32 = 195;
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X;
 const EDIT_HEIGHT: i32 = 22;
 const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT;
