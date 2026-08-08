@@ -207,7 +207,14 @@ impl CloudProvider for DropboxProvider {
                         locations
                             .entry(parent.clone())
                             .or_insert_with(|| {
-                                let rel = relative_location(&base_api_path, &parent);
+                                // 所在の照合は provider の名前規則に従う。起点はユーザー
+                                // 入力由来、親は `path_display`（サーバーの表示表記）由来で、
+                                // 同じフォルダーでも大小がずれる。
+                                let rel = relative_location(
+                                    &base_api_path,
+                                    &parent,
+                                    self.name_equivalence(),
+                                );
                                 (!rel.is_empty()).then(|| Arc::from(rel.as_str()))
                             })
                             .clone()

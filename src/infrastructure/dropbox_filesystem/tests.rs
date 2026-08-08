@@ -1660,6 +1660,54 @@ fn search_results_carry_their_location_relative_to_the_base() {
     );
 }
 
+/// **起点と `path_display` の大小がずれても所在は相対化される**（#1301 のレビュー指摘）。
+///
+/// 起点はアドレス入力や保存済みパス由来、`path_display` はサーバーの表示表記由来なので、
+/// 同じフォルダーでも大小が食い違う。Dropbox は `name_equivalence()` が `IgnoreCase`。
+/// 大小区別で比べていると所在が `Sub` ではなく `Work/Sub` になる。
+#[test]
+fn search_locations_ignore_case_differences_between_base_and_response() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/files/search_v2")
+        .with_status(200)
+        .with_body(
+            r#"{"matches": [
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "direct.txt",
+                    "path_display": "/Work/direct.txt"}}},
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "nested.txt",
+                    "path_display": "/Work/Sub/nested.txt"}}}
+               ], "has_more": false}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    // 起点は小文字。応答は `Work`。
+    fs.search(&home_url("work"), &SearchQuery::new("txt"), &mut sink, None)
+        .unwrap();
+
+    let rows: Vec<(String, Option<String>)> = sink
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.name.clone(),
+                i.relative_dir.as_ref().map(|r| r.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("direct.txt".to_string(), None),
+            ("nested.txt".to_string(), Some("Sub".to_string())),
+        ]
+    );
+}
+
 /// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
 #[test]
 fn search_capability_requires_a_needle() {

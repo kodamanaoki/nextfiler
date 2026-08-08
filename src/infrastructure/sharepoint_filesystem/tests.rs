@@ -1626,6 +1626,76 @@ fn search_results_carry_their_location_relative_to_the_base() {
     );
 }
 
+/// **起点と応答の大小がずれても所在は相対化される**（#1301 のレビュー指摘）。
+///
+/// 起点はアドレス入力や保存済みパス由来、所在はサービスの canonical 表記由来なので、同じ
+/// フォルダーでも大小が食い違う。SharePoint は `name_equivalence()` が `IgnoreCase` なので
+/// 同じ場所として扱わなければならない。
+///
+/// 大小区別で比べていると、`work` 起点に対する `/Work/Sub` は「起点の外」と判定され、所在が
+/// `Sub` ではなく `Work/Sub`、直下なら空欄ではなく `Work` になる。**表示は応答側の表記**
+/// （`Sub`）で、比較用に畳んだキーを見せてはいけない。
+#[test]
+fn search_locations_ignore_case_differences_between_base_and_response() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _search = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root:/work:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "1", "name": "direct.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work"}},
+                 {"id": "2", "name": "nested.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work/Sub"}}
+               ]}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    // 起点は小文字。応答は canonical な `Work`。
+    fs.search(
+        Path::new("testsite|testdrive|work"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    let rows: Vec<(String, Option<String>)> = sink
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.name.clone(),
+                i.relative_dir.as_ref().map(|r| r.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("direct.txt".to_string(), None),
+            ("nested.txt".to_string(), Some("Sub".to_string())),
+        ]
+    );
+}
+
 /// **何ページ目で 401 を受けても refresh して継続する**（#1301 のレビュー指摘）。
 ///
 /// 一度は「1 件も流していないときだけ再試行」というガードを入れていたが、過剰だった。

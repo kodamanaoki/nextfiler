@@ -456,7 +456,13 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             let relative_dir = locations
                 .entry(parent_item_path.clone())
                 .or_insert_with(|| {
-                    let rel = relative_location(&item_path, &parent_item_path);
+                    // 所在の照合は FS の名前規則に従う。起点はユーザー入力由来、親は
+                    // サーバーの canonical 表記由来で、同じフォルダーでも大小がずれる。
+                    let rel = relative_location(
+                        &item_path,
+                        &parent_item_path,
+                        <Self as FileSystem>::name_equivalence(self),
+                    );
                     (!rel.is_empty()).then(|| Arc::from(rel.as_str()))
                 })
                 .clone();
