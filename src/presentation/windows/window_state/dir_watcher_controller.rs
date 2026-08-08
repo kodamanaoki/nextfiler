@@ -181,8 +181,19 @@ impl DirWatcherController {
             nearest_existing_ancestor(&current, |p| {
                 !crate::presentation::utils::path_presence(p).is_missing()
             })
+            .map(VirtualPath::from_physical)
         });
         true
+    }
+
+    /// ペインが表示中の場所（ローカル・非ローカルを問わない）。
+    fn current_pane_path(state: &WindowState, pane_index: usize) -> Option<VirtualPath> {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.get_current_path().clone())
     }
 
     /// 「消えている」と判定されたペインを祖先へ移す (#552)。同期経路
@@ -195,7 +206,7 @@ impl DirWatcherController {
         state: &mut WindowState,
         window: HWND,
         pane_index: usize,
-        ancestor: impl FnOnce() -> Option<std::path::PathBuf>,
+        ancestor: impl FnOnce() -> Option<VirtualPath>,
     ) {
         // 消えているが、既にこのペインで列挙が進行中ならフォールバックを再投入しない
         // (#552 PR #555 P1)。削除済みフォルダーは列挙完了まで `current_path` が更新されない
@@ -214,24 +225,24 @@ impl DirWatcherController {
         let Some(ancestor) = ancestor() else {
             return;
         };
-        NavigationController::navigate_to_path(
-            state,
-            window,
-            pane_index,
-            VirtualPath::from_physical(ancestor),
-            None,
-        );
+        NavigationController::navigate_to_path(state, window, pane_index, ancestor, None);
     }
 
-    /// 全ペインの表示中フォルダーが健在かを**背景スレッドで**確かめ始める (#552 / #1198)。
-    /// 親より上の階層の外部削除は監視で検知できないため、存在確認タイマー (`WM_TIMER`) から
-    /// 毎秒呼ばれる。
+    /// 全ペインの表示中**ローカル**フォルダーが健在かを**背景スレッドで**確かめ始める
+    /// (#552 / #1198)。親より上の階層の外部削除は監視で検知できないため、存在確認タイマー
+    /// (`WM_TIMER`) から毎秒呼ばれる。
     ///
     /// **UI スレッドはここでファイルシステム API を一切呼ばない。** 判定を軽い
     /// `GetFileAttributesW` へ移してもなお、ネットワーク越しの問い合わせを毎秒 UI スレッドで
     /// 回すのは #1192 で踏んだのと同じ賭けになる。結果は
     /// `AppMessage::FolderExistenceProbed` として戻り、[`Self::handle_existence_probed`] が
     /// 受ける。ワーカーはペインごとに 1 本だけ（`folder_existence` の引換券）。
+    ///
+    /// **非ローカル表示（クラウド・接続型 FS・アーカイブ）はここでは見ない (#1310)。** 判定手段が
+    /// `GetFileAttributesW` ではなくサービスへの 1 往復になるため、毎秒回すとペインの数だけ
+    /// API を叩き続けることになる（クォータ・課金・レート制限）。監視を持たない FS は代わりに
+    /// **列挙が終わった直後**に一度だけ確かめる（[`Self::begin_existence_probe`]）。監視の有無で
+    /// 起こし方だけが違い、判定と祖先探索は同じ経路を通る。
     pub fn check_panes_self_deletion(state: &mut WindowState, window: HWND) {
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, post_app_message,
@@ -264,7 +275,8 @@ impl DirWatcherController {
                         .spawn(move || {
                             // 祖先探索も含めてワーカー側で済ませる。祖先を辿る分だけ
                             // ファイルシステムを叩くので、UI スレッドへ戻してからでは遅い。
-                            let fallback = DirWatcherController::probe_fallback(&probe_path);
+                            let fallback = DirWatcherController::probe_fallback(&probe_path)
+                                .map(VirtualPath::from_physical);
                             // 先に印を下ろす。UI が結果を受けて次の確認を起こせるようにしてから通知する。
                             drop(ticket);
                             if hwnd_raw != 0 {
@@ -272,7 +284,7 @@ impl DirWatcherController {
                                     HWND(hwnd_raw as *mut _),
                                     AppMessage::FolderExistenceProbed {
                                         pane_index,
-                                        path: probe_path,
+                                        path: VirtualPath::from_physical(probe_path),
                                         fallback,
                                     },
                                 );
@@ -298,26 +310,159 @@ impl DirWatcherController {
         nearest_existing_ancestor(path, |p| !path_presence(p).is_missing())
     }
 
-    /// 背景の存在確認（#1198）の結果を受け取る。
+    /// 監視を持たない FS（クラウド・接続型・アーカイブ）のペインについて、表示中フォルダーが
+    /// 健在かを**背景スレッドで**一度だけ確かめ始める (#1310)。
+    ///
+    /// ローカルとの違いは 2 点だけで、判定後の振る舞い（[`Self::apply_fallback`]）も結果の受け口
+    /// （[`Self::handle_existence_probed`]）も共有する:
+    ///
+    /// - **判定手段**: `GetFileAttributesW` ではなく `FileSystem::get_item` の失敗を
+    ///   [`presence_from_app_error`] で振り分ける。「確かに無い」は各 FS が
+    ///   [`AppError::PathNotFound`] として表明しており、通信断・認証切れは `Unknown` ＝在る側に
+    ///   倒れるので、ネットワークが切れただけで表示中フォルダーから飛ばされることはない。
+    /// - **起こす頻度**: 周期タイマーではなく、**列挙が終わった直後に 1 回だけ**
+    ///   （呼び出し元は [`DirectoryListingController::handle_list_dir_complete`]）。1 秒周期で
+    ///   サービスを叩き続けないための制約であると同時に、`in_flight_listing` が下りた後に
+    ///   起こすことで [`Self::apply_fallback`] の in-flight ガードと競合しない。
+    ///
+    /// 対象外にするものが 2 つある:
+    ///
+    /// - **ルート**（サービスのトップ・セクション見出し）。中身は config とデバイス列挙から決まる
+    ///   もので、ファイル操作では消えない。
+    /// - **シェル名前空間**（`shell://`、ごみ箱等）。`ShellFileSystem::get_item` は
+    ///   `SHCreateItemFromParsingName`＝**COM を初期化したスレッドでしか成功しない**呼び出しで、
+    ///   ここで起こすワーカーは初期化していない。しかも実装はパース失敗を一律
+    ///   [`AppError::PathNotFound`] へ落とすため、そのまま通すと**健在の名前空間を「消えた」と
+    ///   読んで**表示中の場所から飛ばしてしまう。
+    ///
+    /// 残るアーカイブと検索結果は通しても無害。アーカイブは失敗を `ArchiveError` で返し、検索結果は
+    /// `search://` 自身の `get_item` が必ず成功するので、どちらも「確かに無い」にはならない。
+    ///
+    /// 確認を起こしたら `true`。ローカル表示・ルート・列挙が進行中・確認が既に走っている、の
+    /// いずれかで起こさなかったときは `false`。列挙失敗の経路はこの戻り値でエラー通知を伏せるか
+    /// 決めるので、**起こさなかったのに黙る**ということが構造的に起きない。
+    ///
+    /// [`presence_from_app_error`]: crate::presentation::utils::presence_from_app_error
+    /// [`AppError::PathNotFound`]: crate::domain::error::AppError::PathNotFound
+    /// [`DirectoryListingController::handle_list_dir_complete`]:
+    ///     crate::presentation::windows::window_state::DirectoryListingController::handle_list_dir_complete
+    pub fn begin_existence_probe(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+        use crate::presentation::windows::window_state::folder_existence;
+
+        // ローカル表示は周期タイマー（`check_panes_self_deletion`）の担当。二重に確かめない。
+        if DirWatcherController::watched_local_path(state, pane_index).is_some() {
+            return false;
+        }
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        // 列挙が進行中のペインはフォールバックできない（PR #555 P1）ので確認ごと省く。
+        if pane.active_tab().in_flight_listing.is_some() {
+            return false;
+        }
+        let current = pane.get_current_path().clone();
+        if current.is_root_location() || current.is_shell() {
+            return false;
+        }
+        let fs = pane.get_current_fs();
+
+        let hwnd_raw = window.0 as isize;
+        let mut started = false;
+        folder_existence::begin_probe(&state.ui.folder_existence, pane_index, |ticket| {
+            let spawned = std::thread::Builder::new()
+                .name("nf-folder-exists".to_string())
+                .spawn(move || {
+                    // 祖先探索も含めてワーカー側で済ませる。祖先 1 段ごとにサービスへ 1 往復
+                    // するので、UI スレッドへ戻してからでは遅い。
+                    let fallback =
+                        DirWatcherController::probe_fallback_vpath(fs.as_ref(), &current);
+                    // 先に印を下ろす。UI が結果を受けて次の確認を起こせるようにしてから通知する。
+                    drop(ticket);
+                    if hwnd_raw != 0 {
+                        post_app_message(
+                            HWND(hwnd_raw as *mut _),
+                            AppMessage::FolderExistenceProbed {
+                                pane_index,
+                                path: current,
+                                fallback,
+                            },
+                        );
+                    }
+                });
+            // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路なので
+            // プロセスごと落ちる）。`Builder` で受けて次の列挙完了に委ねる。
+            match spawned {
+                Ok(_) => started = true,
+                Err(e) => log::warn!("Failed to spawn folder existence probe: {e}"),
+            }
+        });
+        if !started {
+            // ここまで来て起こせなかったのは「同じペインの確認が既に進行中」か「スレッドを
+            // 起こせなかった」のどちらか。**要求を落としたままにしない**（レビュー P2）。
+            // 監視を持たない FS には周期タイマーが無いので、この 1 回を逃すと二度と確かめ
+            // られない。引換券が空く瞬間（[`Self::handle_existence_probed`]）に拾い直す。
+            folder_existence::mark_pending(&state.ui.folder_existence, pane_index);
+        }
+        started
+    }
+
+    /// 監視を持たない FS 向けの存在確認本体 (#1310)。背景スレッドで走る。
+    /// `path` が確かに消えていれば遡るべき祖先を返し、健在・判定不能・祖先全滅なら `None`。
+    fn probe_fallback_vpath(
+        fs: &dyn crate::domain::file_system::FileSystem,
+        path: &VirtualPath,
+    ) -> Option<VirtualPath> {
+        use crate::presentation::utils::fs_path_presence;
+        if !fs_path_presence(fs, path).is_missing() {
+            return None;
+        }
+        nearest_existing_ancestor_vpath(path, |p| fs_path_presence(fs, p))
+    }
+
+    /// 背景の存在確認（#1198 / #1310）の結果を受け取る。
     ///
     /// 確認中にそのペインが別の場所へ移っていれば捨てる（今いる場所と無関係な祖先へ飛ばさない）。
     /// `fallback` が `None` なのは健在・判定不能・祖先全滅のいずれかで、どれも何もしないのが正しい。
+    ///
+    /// 同定は canonical URL で行う。`VirtualPath` / `PathBuf` の直接比較はドライブ相対表記や
+    /// フラット ID の表記ゆれで取りこぼす（#958 / #1164）。
+    ///
+    /// **結果は捨てても、確認の要求は捨てない**（レビュー P2）。ここは引換券が空いた直後に呼ばれる
+    /// 唯一の UI スレッド地点なので、進行中の確認に阻まれて起こせなかった要求
+    /// （`folder_existence::mark_pending`）を拾い直す場所も兼ねる。監視を持たない FS には周期
+    /// タイマーが無いため、ここで拾わないとその場所は二度と確かめられない — タブ切替は
+    /// `NavKind::Replace` の再列挙を起こす（`tab_ops::switch_tab`）ので、確認中のタブ切替で
+    /// 現実に踏む。
     pub fn handle_existence_probed(
         state: &mut WindowState,
         window: HWND,
         pane_index: usize,
-        path: std::path::PathBuf,
-        fallback: Option<std::path::PathBuf>,
+        path: VirtualPath,
+        fallback: Option<VirtualPath>,
     ) {
-        if fallback.is_none() {
+        use crate::presentation::windows::window_state::folder_existence;
+
+        let probed_current = DirWatcherController::current_pane_path(state, pane_index)
+            .is_some_and(|current| current.to_canonical_url() == path.to_canonical_url());
+
+        if probed_current {
+            // 今の場所を確かめた結果。取りこぼした要求はもう意味を持たないので印を落とす
+            // （落とさないと、確認済みの場所へ無駄な往復をもう 1 回投げることになる）。
+            folder_existence::take_pending(&state.ui.folder_existence, pane_index);
+            if fallback.is_some() {
+                DirWatcherController::apply_fallback(state, window, pane_index, || fallback);
+            }
             return;
         }
-        if DirWatcherController::watched_local_path(state, pane_index).as_deref()
-            != Some(path.as_path())
-        {
-            return;
+
+        // 確認中に移動していた。結果は捨てるが、移動先の確認が「既に確認中」で弾かれていたなら
+        // ここで起こし直す。
+        if folder_existence::take_pending(&state.ui.folder_existence, pane_index) {
+            DirWatcherController::begin_existence_probe(state, window, pane_index);
         }
-        DirWatcherController::apply_fallback(state, window, pane_index, || fallback);
     }
 
     /// `AppMessage::FsChanged` 受信時にペインの監視イベントをドレインし、リストへ差分適用する (#548)。
@@ -757,6 +902,40 @@ fn nearest_existing_ancestor(
         .map(|p| p.to_path_buf())
 }
 
+/// [`nearest_existing_ancestor`] の `VirtualPath` 版 (#1310)。監視を持たない FS
+/// （クラウド・接続型・アーカイブ）でフォールバック先を求めるのに使う。
+///
+/// ローカル版と違って **1 段ごとにサービスへ 1 往復する**ため、`ancestors()` を全部舐めて
+/// 述語を当てる形にはできない。段ごとに 3 値で受けて早く打ち切る:
+///
+/// - `Present` … そこへ移る。
+/// - `Missing` … さらに上へ遡る。
+/// - `Unknown`（通信断・認証切れ）… **`None` を返して動かさない。** 判定不能なまま遡り続けると、
+///   一時的な障害で階層をいくつも駆け上がることになる。
+///
+/// ルート（サービスのトップ・セクション見出し）に達したら**確かめずにそこを行き先にする**。
+/// ルートより上は別の FS が持つ場所で、この FS では確かめようがない。ルート自身は config と
+/// デバイス列挙から決まるのでファイル操作では消えない。
+///
+/// 存在判定を引数で受けることで I/O に依存せず単体テストできる（ローカル版と同じ形）。
+fn nearest_existing_ancestor_vpath(
+    path: &VirtualPath,
+    presence: impl Fn(&VirtualPath) -> crate::presentation::utils::PathPresence,
+) -> Option<VirtualPath> {
+    use crate::presentation::utils::PathPresence;
+    let mut current = path.parent()?;
+    loop {
+        if current.is_root_location() {
+            return Some(current);
+        }
+        match presence(&current) {
+            PathPresence::Present => return Some(current),
+            PathPresence::Unknown => return None,
+            PathPresence::Missing => current = current.parent()?,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,8 +1005,8 @@ mod tests {
             &mut state,
             window,
             0,
-            PathBuf::from("C:\\gone"),
-            Some(PathBuf::from("C:\\")),
+            VirtualPath::from_physical(PathBuf::from("C:\\gone")),
+            Some(VirtualPath::from_physical(PathBuf::from("C:\\"))),
         );
 
         assert!(
@@ -1129,5 +1308,354 @@ mod tests {
     fn nearest_existing_ancestor_none_when_all_gone() {
         let path = PathBuf::from("C:\\foo\\bar");
         assert_eq!(nearest_existing_ancestor(&path, |_| false), None);
+    }
+
+    // ---- 監視を持たない FS（クラウド・接続型）の自己削除フォールバック (#1310) ----------
+
+    use crate::presentation::utils::PathPresence;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        existence_probe_in_flight, gd_path, next_probe, probing_fs, show_gdrive_folder,
+    };
+
+    /// `Folder1/Folder3` を開いている状態の 3 段。`Folder3` が削除される側。
+    const FOLDER3: &[(&str, &str)] = &[
+        ("root", "Google Drive"),
+        ("id1", "Folder1"),
+        ("id3", "Folder3"),
+    ];
+
+    fn gd_folder3() -> VirtualPath {
+        gd_path(FOLDER3)
+    }
+
+    fn gd_folder1() -> VirtualPath {
+        gd_path(&[("root", "Google Drive"), ("id1", "Folder1")])
+    }
+
+    fn presence_of(missing: &[&str], present: &[&str]) -> impl Fn(&VirtualPath) -> PathPresence {
+        let missing: Vec<String> = missing.iter().map(|s| s.to_string()).collect();
+        let present: Vec<String> = present.iter().map(|s| s.to_string()).collect();
+        move |p: &VirtualPath| {
+            let id = p.fs_boundary_path().to_string_lossy().to_string();
+            if missing.contains(&id) {
+                PathPresence::Missing
+            } else if present.contains(&id) {
+                PathPresence::Present
+            } else {
+                PathPresence::Unknown
+            }
+        }
+    }
+
+    /// 親が健在ならそこへ。自身は除外する（ローカル版と同じ規約）。
+    #[test]
+    fn ancestor_walk_stops_at_the_first_living_parent() {
+        assert_eq!(
+            nearest_existing_ancestor_vpath(&gd_folder3(), presence_of(&["id3"], &["id1"])),
+            Some(gd_folder1())
+        );
+    }
+
+    /// 親も消えていれば祖父まで遡る。祖父がサービスのルートなら**確かめずに**そこへ。
+    /// ルートは config とデバイス列挙から決まり、ファイル操作では消えない。
+    #[test]
+    fn ancestor_walk_climbs_past_missing_parents_to_the_service_root() {
+        assert_eq!(
+            nearest_existing_ancestor_vpath(&gd_folder3(), presence_of(&["id3", "id1"], &[])),
+            Some(gd_path(&[("root", "Google Drive")]))
+        );
+    }
+
+    /// **判定不能（通信断・認証切れ）では動かさない。** ここを「無い側」に倒すと、ネットワークが
+    /// 一瞬切れただけで階層を駆け上がることになる。
+    #[test]
+    fn ancestor_walk_gives_up_when_a_step_is_unknown() {
+        // id1 はどちらの一覧にも無い＝ Unknown。
+        assert_eq!(
+            nearest_existing_ancestor_vpath(&gd_folder3(), presence_of(&["id3"], &[])),
+            None
+        );
+    }
+
+    /// 親を 1 段も持たない場所（`parent()` が `None`）では何も返さない。
+    #[test]
+    fn ancestor_walk_returns_none_without_a_parent() {
+        let orphan = VirtualPath::Shell("no-separator".to_string());
+        assert!(orphan.parent().is_none(), "前提: 親を持たない");
+        assert_eq!(
+            nearest_existing_ancestor_vpath(&orphan, |_| PathPresence::Missing),
+            None
+        );
+    }
+
+    /// クラウドの存在確認は **UI スレッドで走らせない**（#1198 / #1206 と同じ禁じ手）。
+    ///
+    /// 判定も祖先探索もワーカー側で終える。**問い合わせを実行したスレッドを直接見る。**
+    /// `in_flight_listing` の空だけを見ていても足りない——結果の適用は `post_app_message` 越しで、
+    /// テストの `HWND` は null なので、同期に走らせる実装でも状態の差として現れない（実測）。
+    ///
+    /// あわせて **消えた自分 → 親 の順に問い合わせて打ち切る**ことも見る（「何も起きない」実装や
+    /// 祖先探索を UI スレッドへ戻す実装が緑になるのを防ぐ）。
+    #[test]
+    fn cloud_existence_probe_walks_ancestors_on_a_worker() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        let (fs, rx, _gate) = probing_fs(&["id3"]);
+        show_gdrive_folder(&mut state, FOLDER3, fs);
+
+        assert!(
+            DirWatcherController::begin_existence_probe(&mut state, window, 0),
+            "非ローカル表示では確認を起こす"
+        );
+        assert!(
+            !in_flight_listing(&state),
+            "その場でフォールバック列挙は投入されない"
+        );
+
+        let ui_thread = std::thread::current().id();
+        let own = next_probe(&rx);
+        assert_eq!(own.path, PathBuf::from("id3"), "まず自分を確かめる");
+        assert_ne!(own.thread, ui_thread, "判定を UI スレッドで走らせない");
+
+        let parent = next_probe(&rx);
+        assert_eq!(
+            parent.path,
+            PathBuf::from("id1"),
+            "消えていたら祖先探索も続ける"
+        );
+        assert_ne!(
+            parent.thread, ui_thread,
+            "祖先探索も UI スレッドへ戻さない（1 段ごとにサービスへ往復する）"
+        );
+    }
+
+    /// ローカル表示では起こさない。周期タイマー（`check_panes_self_deletion`）の担当で、
+    /// 二重に確かめる意味がない。
+    #[test]
+    fn cloud_existence_probe_is_not_started_for_local_panes() {
+        let mut state = create_test_state();
+        let (fs, _rx, gate) = probing_fs(&[]);
+        let held = gate.lock().unwrap();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(fs);
+        // 表示中パスは `create_test_state` の初期値 `C:\`（ローカル）。
+
+        assert!(!DirWatcherController::begin_existence_probe(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0
+        ));
+        assert!(
+            !existence_probe_in_flight(&state, 0),
+            "ローカルは Win32 の軽い判定に任せる（FS へは問い合わせない）"
+        );
+        drop(held);
+    }
+
+    /// サービスのルートやセクション見出しは確かめない。中身は config とデバイス列挙から決まり、
+    /// ファイル操作では消えないので、毎回の再列挙ごとに 1 往復増やす意味がない。
+    #[test]
+    fn cloud_existence_probe_is_not_started_for_roots() {
+        let mut state = create_test_state();
+        let (fs, _rx, gate) = probing_fs(&[]);
+        let held = gate.lock().unwrap();
+        show_gdrive_folder(&mut state, &[("root", "Google Drive")], fs);
+
+        assert!(!DirWatcherController::begin_existence_probe(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0
+        ));
+        assert!(!existence_probe_in_flight(&state, 0));
+        drop(held);
+    }
+
+    /// シェル名前空間（ごみ箱等）は確かめない。
+    ///
+    /// `ShellFileSystem::get_item` は `SHCreateItemFromParsingName`＝COM を初期化したスレッドで
+    /// しか成功しない呼び出しで、確認ワーカーは初期化していない。しかも実装はパース失敗を一律
+    /// `PathNotFound` へ落とすので、通すと**健在のごみ箱を「消えた」と読んで**表示中の場所から
+    /// 飛ばしてしまう。
+    #[test]
+    fn cloud_existence_probe_is_not_started_for_shell_namespaces() {
+        let mut state = create_test_state();
+        let (fs, _rx, gate) = probing_fs(&[]);
+        let held = gate.lock().unwrap();
+        {
+            let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+            // ごみ箱の parsing name。
+            nav.set_current_path_for_test(VirtualPath::Shell(
+                "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string(),
+            ));
+            nav.set_current_fs_for_test(fs);
+        }
+
+        assert!(!DirWatcherController::begin_existence_probe(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0
+        ));
+        assert!(!existence_probe_in_flight(&state, 0));
+        drop(held);
+    }
+
+    /// 確認結果が届いたら、クラウドのペインが**実際に**祖先へ移ること（Issue #1310 の完了条件）。
+    ///
+    /// 判定と祖先探索が正しくても、結果を受けて遷移が投入されなければ実機では何も起きない
+    /// （#708 の教訓: 実装のテストと配線のテストは別物）。
+    #[test]
+    fn cloud_existence_probe_result_moves_the_pane_to_the_ancestor() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let (fs, _rx, _gate) = probing_fs(&["id3"]);
+        show_gdrive_folder(&mut state, FOLDER3, fs);
+
+        DirWatcherController::handle_existence_probed(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0,
+            gd_folder3(),
+            Some(gd_folder1()),
+        );
+
+        assert!(
+            in_flight_listing(&state),
+            "確かに消えていたら最寄りの祖先への列挙を投入する"
+        );
+    }
+
+    /// 確認中にそのペインが別のクラウド階層へ移っていれば結果は捨てる。同定は canonical URL で
+    /// 行うので、末尾 ID しか返さない `to_path_buf()` で比べて取りこぼすことがない（#1164）。
+    #[test]
+    fn cloud_existence_probe_result_is_dropped_when_pane_moved_away() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let (fs, _rx, _gate) = probing_fs(&[]);
+        show_gdrive_folder(&mut state, FOLDER3, fs);
+
+        // 確認したのは別階層の `id9`。今見ているのは `Folder3`。
+        let elsewhere = gd_path(&[
+            ("root", "Google Drive"),
+            ("id9", "Other"),
+            ("id3", "Folder3"),
+        ]);
+        DirWatcherController::handle_existence_probed(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0,
+            elsewhere,
+            Some(gd_folder1()),
+        );
+
+        assert!(
+            !in_flight_listing(&state),
+            "確認中に移動していれば結果は捨てるべき（末尾 ID だけを見ると取り違える）"
+        );
+    }
+
+    /// **進行中の確認に阻まれて起こせなかった要求を落とさない**（レビュー P2）。
+    ///
+    /// 引換券は `pane_index` だけをキーにしているので、タブ A の確認中に同じペインでタブ B へ
+    /// 切り替わると、B の `Replace` 列挙が完了しても確認が起動されない。そのあと A の結果は
+    /// パス不一致で捨てられ、非ローカルには周期タイマーも無いため **B は二度と確かめられない**
+    /// ——Google Drive なら削除済みフォルダーが空のまま居座る。
+    ///
+    /// 引換券が空く瞬間（結果の受け取り）に拾い直すこと、そのとき確かめるのが**移動先**の場所で
+    /// あることを見る。
+    #[test]
+    fn a_probe_request_refused_while_another_is_in_flight_is_re_armed() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            existence_probe_pending, hold_existence_ticket,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        // 移動先（タブ B 相当）の場所。`id9` が消えている＝確かめれば祖先へ移るべき場所。
+        let elsewhere = gd_path(&[
+            ("root", "Google Drive"),
+            ("id1", "Folder1"),
+            ("id9", "Gone"),
+        ]);
+        let (fs, rx, _gate) = probing_fs(&["id9"]);
+        show_gdrive_folder(&mut state, FOLDER3, fs);
+
+        // タブ A の確認が進行中（ワーカーは起こさず引換券だけ握る＝競合なしに再現できる）。
+        let ticket = hold_existence_ticket(&state, 0);
+
+        // ペインが B の場所へ移り、その `Replace` 完了が確認を起こそうとして弾かれる。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(elsewhere.clone());
+        assert!(
+            !DirWatcherController::begin_existence_probe(&mut state, window, 0),
+            "前提: 進行中の確認に阻まれて起こせない"
+        );
+        assert!(
+            existence_probe_pending(&state, 0),
+            "起こせなかった要求を覚えておくこと（ここで落とすと二度と確かめられない）"
+        );
+
+        // A の確認が終わり（引換券が空き）、その結果が届く。今の場所とは一致しないので捨てられる。
+        drop(ticket);
+        DirWatcherController::handle_existence_probed(
+            &mut state,
+            window,
+            0,
+            gd_folder3(),
+            Some(gd_folder1()),
+        );
+
+        assert_eq!(
+            next_probe(&rx).path,
+            PathBuf::from("id9"),
+            "捨てた要求を拾い直し、**移動先**の場所を確かめること"
+        );
+        assert!(
+            !existence_probe_pending(&state, 0),
+            "拾い直した印は使い切る（溜め込まない）"
+        );
+    }
+
+    /// 逆向き: 今の場所を確かめた結果が届いたら、覚えていた要求は**用済みとして捨てる**。
+    /// 残すと、確認済みの場所へ無駄な往復をもう 1 回投げることになる。
+    #[test]
+    fn a_pending_request_is_dropped_once_the_current_place_was_probed() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            existence_probe_pending, hold_existence_ticket,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        // ゲートを握っておく。拾い直しが起きた場合はワーカーが引換券を握ったまま止まるので、
+        // 「起きていない」を引換券で競合なしに見分けられる（チャネルの空振りでは見られない）。
+        let (fs, _rx, gate) = probing_fs(&[]);
+        let held = gate.lock().unwrap();
+        show_gdrive_folder(&mut state, FOLDER3, fs);
+
+        let ticket = hold_existence_ticket(&state, 0);
+        assert!(!DirWatcherController::begin_existence_probe(
+            &mut state, window, 0
+        ));
+        assert!(existence_probe_pending(&state, 0), "前提: 印が立っている");
+
+        // 移動していない（確認したのは今いる `Folder3`）。健在だったので fallback は None。
+        drop(ticket);
+        DirWatcherController::handle_existence_probed(&mut state, window, 0, gd_folder3(), None);
+
+        assert!(
+            !existence_probe_pending(&state, 0),
+            "今の場所を確かめた結果が来たら印は落とす"
+        );
+        assert!(
+            !existence_probe_in_flight(&state, 0),
+            "拾い直しの確認を起こさない（印を落とすだけ）"
+        );
+        drop(held);
     }
 }

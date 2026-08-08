@@ -68,6 +68,15 @@ pub(crate) fn escape_drive_literal(s: &str) -> String {
 }
 
 /// `file_id` の DriveFile メタデータを取得する（`fields` で要求フィールドを指定する）。
+///
+/// **404 は [`AppError::PathNotFound`] へ落とす（#1310）。** 呼び出し元にとって「その項目は
+/// 無い」は他の失敗（通信断・認証切れ・クォータ）と意味が違い、表示中フォルダーの自己削除判定は
+/// この区別だけを頼りに「畳んで祖先へ飛ぶ」という後戻りできない動作を決める。生の
+/// `GoogleDriveError` のままだと「判定不能」に倒れて何も起きない。Graph / Dropbox / Box /
+/// WebDAV / SFTP / FTP は既に同じ形で返しており、Google Drive だけが取り残されていた。
+///
+/// 一覧（`list_page`）は対象外。Google Drive の列挙は `q` クエリなので、**存在しない親 ID でも
+/// 200 + 空リスト**が返り、そもそも 404 にならない。
 async fn fetch_drive_file(
     http: &CloudHttp<'_>,
     file_id: &str,
@@ -86,6 +95,9 @@ async fn fetch_drive_file(
         .send()
         .await
         .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(AppError::PathNotFound(format!("gdrive://{}", file_id)));
+    }
     let resp = check_drive_response(resp, "get_drive_file").await?;
     resp.json()
         .await

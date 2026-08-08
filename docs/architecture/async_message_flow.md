@@ -82,7 +82,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `TreeExpandComplete` | `TreeExpansionCompletion` | Post | 子フォルダー 1 階層の非同期読み込み完了。宛先はペイロードの `ExpansionTarget` が持ち、受信側が `TreeNode`（ツリー展開）と `BreadcrumbFlyout`（パンくずのシェブロンフライアウト、#825）へ振り分ける |
 | `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |
 | `DiskSpaceProbed` | `{ query, value }` | Post | ステータスバーのディスク空き容量の問い合わせ完了（#1192。`GetDiskFreeSpaceExW` はコールドなマップドライブで実測 5.8 秒のため背景スレッドで走らせ、`query` が受信時の現在パスと一致するときだけ採用する） |
-| `FolderExistenceProbed` | `{ pane_index, path, fallback }` | Post | 表示中フォルダーの存在確認の完了（#552 / #1198。`Path::exists()` はマップネットワークドライブで実測 47.6 秒ブロックのため周期確認は背景スレッドで走らせ、`path` が受信時の表示中パスと一致するときだけ採用する） |
+| `FolderExistenceProbed` | `{ pane_index, path, fallback }` | Post | 表示中フォルダーの存在確認の完了（#552 / #1198 / #1310。`Path::exists()` はマップネットワークドライブで実測 47.6 秒ブロックのため確認は背景スレッドで走らせ、`path` が受信時の表示中パスと一致するときだけ採用する。起こし方はローカルが 1 秒周期のタイマー、監視を持たない FS（クラウド・接続型）は列挙完了時の 1 回） |
 | `FsChanged` | `{ pane_index }` | Post | ローカルフォルダーの外部変更検知（リストビュー、#536） |
 | `FsEventsStatted` | `ListStatResult` | Post | 監視イベントの差分適用に要る per-item stat の完了（#1206。`get_item` はマップネットワークドライブで実測 12〜20 秒ブロックのため背景スレッドでバッチまとめて取り、`dir` / `view_id` が受信時の表示と一致するときだけ採用する）。**進行中の印（引換券）をペイロードで運び、受信側が差分適用を終えてから落とす**（ワーカー側で落とすと次のバッチが先に完了してイベント順序が入れ替わる） |
 | `TreeFsChanged` | — | Post | ツリー再帰監視の外部変更検知（#537） |

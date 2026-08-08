@@ -448,3 +448,152 @@ pub(crate) fn nav_commit(
         target_name: None,
     }
 }
+
+// ─── 監視を持たない FS（クラウド・接続型）の検証用 (#1310) ──────────────────────
+
+/// Google Drive の `VirtualPath` を `(id, 表示名)` の連なりから組む。
+///
+/// フラット ID 系の階層は `VirtualPath` 自身が持つ（`to_path_buf()` は末尾 ID しか返さない、
+/// #1164）ため、祖先を扱うテストは必ずこの形で組み立てる。
+pub(crate) fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
+    VirtualPath::GoogleDrive {
+        segments: segments
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .collect(),
+    }
+}
+
+/// `get_item` の呼び出しを記録し、`missing` に載せたパスだけ [`AppError::PathNotFound`] を返す
+/// テスト用 FS（#1310）。
+///
+/// 存在確認は背景スレッドで走るので、「確かめたかどうか」は戻り値では観測できない。観測の向きで
+/// 手段を分ける:
+///
+/// - **確かめたこと**は呼び出しをチャネルへ流し、[`next_probe`] で**待ち合わせて**見る
+///   （sleep で待つと遅い環境で flaky になる）。
+/// - **確かめていないこと**はチャネルでは見られない。「まだ届いていない」と「来ない」を
+///   区別できないため、`gate` を握ってワーカーを止め、引換券
+///   （[`folder_existence::is_in_flight`]）で見る。
+///
+/// [`AppError::PathNotFound`]: crate::domain::error::AppError::PathNotFound
+/// [`folder_existence::is_in_flight`]: super::folder_existence::is_in_flight
+pub(crate) struct ProbingFileSystem {
+    calls: std::sync::Mutex<std::sync::mpsc::Sender<Probe>>,
+    missing: Vec<String>,
+    /// 握られている間 `get_item` を待たせるゲート。
+    gate: Arc<std::sync::Mutex<()>>,
+}
+
+/// [`ProbingFileSystem`] が受けた 1 件の存在確認。
+///
+/// `thread` を運ぶのは「**UI スレッドで確かめていない**」を実測するため。呼び出しの有無や
+/// 順序だけを見ていると、判定を同期で走らせる実装（#1198 / #1206 で潰した禁じ手）が緑のまま
+/// 通る——結果の適用は `post_app_message` 越しで、テストの `HWND` は null だから何も起きず、
+/// 状態の差として現れない。
+#[derive(Debug)]
+pub(crate) struct Probe {
+    pub(crate) path: PathBuf,
+    pub(crate) thread: std::thread::ThreadId,
+}
+
+impl crate::domain::FileSystem for ProbingFileSystem {
+    fn list_directory(
+        &self,
+        _: &std::path::Path,
+        _: &mut dyn crate::domain::file_system::ListingSink,
+        _: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), crate::domain::error::AppError> {
+        Ok(())
+    }
+    fn exists(&self, _: &std::path::Path) -> bool {
+        true
+    }
+    fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
+        Ok(vec![])
+    }
+    fn get_item(&self, path: &std::path::Path) -> Result<FileItem, crate::domain::error::AppError> {
+        // ゲートが握られている間は進まない（確認が起きたかを引換券で見るため）。
+        let _held = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(Probe {
+                path: path.to_path_buf(),
+                thread: std::thread::current().id(),
+            });
+        if self.missing.contains(&path.to_string_lossy().to_string()) {
+            return Err(crate::domain::error::AppError::PathNotFound(
+                path.to_string_lossy().to_string(),
+            ));
+        }
+        Ok(mk_item(&path.to_string_lossy()))
+    }
+}
+
+/// 存在確認を止めておくためのゲート。テスト側で `lock()` を握っている間、
+/// [`ProbingFileSystem::get_item`] は進まない。
+pub(crate) type ProbeGate = Arc<std::sync::Mutex<()>>;
+
+/// [`ProbingFileSystem`] と、その `get_item` 呼び出しを受け取る側、そしてゲートを作る。
+pub(crate) fn probing_fs(
+    missing: &[&str],
+) -> (
+    Arc<ProbingFileSystem>,
+    std::sync::mpsc::Receiver<Probe>,
+    ProbeGate,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate: ProbeGate = Arc::new(std::sync::Mutex::new(()));
+    (
+        Arc::new(ProbingFileSystem {
+            calls: std::sync::Mutex::new(tx),
+            missing: missing.iter().map(|s| s.to_string()).collect(),
+            gate: Arc::clone(&gate),
+        }),
+        rx,
+        gate,
+    )
+}
+
+/// ワーカーが投げた存在確認を 1 件受け取る。届かなければタイムアウトで落ちる。
+pub(crate) fn next_probe(rx: &std::sync::mpsc::Receiver<Probe>) -> Probe {
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("ワーカーが存在確認を投げるはず")
+}
+
+/// ペイン `pane_index` の存在確認が進行中か（引換券が立っているか）。
+pub(crate) fn existence_probe_in_flight(state: &WindowState, pane_index: usize) -> bool {
+    super::folder_existence::is_in_flight(&state.ui.folder_existence, pane_index)
+}
+
+/// ペイン `pane_index` の「起こせなかった確認要求」が覚えられているか（#1310 レビュー P2）。
+pub(crate) fn existence_probe_pending(state: &WindowState, pane_index: usize) -> bool {
+    super::folder_existence::is_pending(&state.ui.folder_existence, pane_index)
+}
+
+/// 存在確認の引換券を**テストが握る**（＝そのペインの確認が進行中の状態を作る）。
+///
+/// ワーカーを起こさずに「進行中」を作れるので、後から来る確認要求が弾かれる経路を競合なしに
+/// 再現できる。返り値を落とすと印が下りる。
+pub(crate) fn hold_existence_ticket(state: &WindowState, pane_index: usize) -> impl Drop + use<> {
+    let mut held = None;
+    super::folder_existence::begin_probe(&state.ui.folder_existence, pane_index, |t| {
+        held = Some(t);
+    });
+    held.expect("確認が進行中でなければ引換券は取れる")
+}
+
+/// ペイン 0 を Google Drive の `segments` 表示にし、`fs` を現在の FS に据える。
+/// あわせてルーターの `gdrive://` 解決先も同じ FS にする（実機のログイン済み状態に相当）。
+pub(crate) fn show_gdrive_folder(
+    state: &mut WindowState,
+    segments: &[(&str, &str)],
+    fs: Arc<dyn crate::domain::FileSystem>,
+) {
+    state.services.cloud_fs.set_google_drive(Some(fs.clone()));
+    let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+    nav.set_current_path_for_test(gd_path(segments));
+    nav.set_current_fs_for_test(fs);
+}

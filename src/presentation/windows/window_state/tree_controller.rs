@@ -2428,7 +2428,7 @@ mod tests {
     use crate::presentation::windows::window_state::layout_state::LayoutState;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
     use crate::presentation::windows::window_state::pane_test_support::{
-        ViewportHandle, enable_role_resolve_jobs,
+        ViewportHandle, enable_role_resolve_jobs, gd_path,
     };
     use crate::presentation::windows::window_state::search_state::SearchState;
     use crate::presentation::windows::window_state::state::WindowServices;
@@ -3633,15 +3633,8 @@ mod tests {
     // ぶつかるため、両方の向き——取り直すべきときに取り直す／取り直さなくてよいときは
     // 往復を増やさない——を固定する。
 
-    /// Google Drive の `gdrive://{id}` 形式のノード（フラット ID 系）。
-    fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
-        VirtualPath::GoogleDrive {
-            segments: segments
-                .iter()
-                .map(|(id, name)| (id.to_string(), name.to_string()))
-                .collect(),
-        }
-    }
+    // Google Drive の `gdrive://{id}` 形式のノード（フラット ID 系）は
+    // `pane_test_support::gd_path` で組む（#1310 で共有化）。
 
     fn gd_child_item(id: &str, name: &str) -> FileItem {
         FileItem::new(

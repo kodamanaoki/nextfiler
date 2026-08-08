@@ -205,6 +205,66 @@ async fn test_get_metadata_strips_gdrive_scheme() {
     m.assert_async().await;
 }
 
+/// 消えた項目の 404 は [`AppError::PathNotFound`] へ落とす（#1310）。
+///
+/// 表示中フォルダーの自己削除判定は「確かに無い」と「判定不能」の区別だけを頼りに、畳んで祖先へ
+/// 飛ぶという後戻りできない動作を決める。生の `GoogleDriveError` のままだと判定不能に倒れて
+/// フォールバックが起きない。Graph / Dropbox / Box / WebDAV / SFTP / FTP は既に同じ形で返す。
+#[tokio::test]
+async fn test_get_metadata_maps_404_to_path_not_found() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/GONE".to_string()))
+        .with_status(404)
+        .with_body(
+            r#"{"error":{"code":404,"message":"File not found: GONE.","status":"NOT_FOUND"}}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .get_metadata(&http!(client, url), Path::new("gdrive://GONE"))
+        .await
+        .expect_err("404 should error");
+
+    match err {
+        AppError::PathNotFound(p) => assert!(p.contains("GONE"), "対象が分かること: {p}"),
+        other => panic!("expected PathNotFound, got {other:?}"),
+    }
+}
+
+/// 対照: 404 **以外**の失敗は従来どおり `GoogleDriveError`（生本文込み）のまま。ここまで
+/// `PathNotFound` に畳むと、サーバー障害や権限不足で表示中フォルダーから飛ばされる。
+#[tokio::test]
+async fn test_get_metadata_keeps_other_failures_as_google_drive_error() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(500)
+        .with_body(r#"{"error":{"code":500,"message":"Internal Error"}}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .get_metadata(&http!(client, url), Path::new("gdrive://ABC"))
+        .await
+        .expect_err("500 should error");
+
+    match err {
+        AppError::GoogleDriveError(msg) => {
+            assert!(msg.contains("get_drive_file"), "context preserved: {msg}");
+            assert!(msg.contains("500"), "status preserved: {msg}");
+        }
+        other => panic!("expected GoogleDriveError, got {other:?}"),
+    }
+}
+
 /// `open_read` は `gdrive://{id}` を裸 id に正規化して `/files/{id}?alt=media` をダウンロードする
 /// （#462, GD→ローカルコピー）。
 #[test]
