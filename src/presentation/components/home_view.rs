@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT,
-    WM_SETFOCUS, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VSCROLL,
+    WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -53,6 +53,9 @@ use state::HomeViewState;
 
 /// ウィンドウクラス名。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerHomeView");
+
+/// hover のフェード（#682）を進める `SetTimer` の ID。このビューが張る唯一のタイマー。
+const HOVER_FADE_TIMER_ID: usize = 1;
 
 /// カードが活性化された（クリック / Enter / Space）。親は通知元から
 /// [`HomeView::take_activated`] で行き先を引き取り、ナビゲーションへ流す。
@@ -159,6 +162,9 @@ impl HomeView {
                 WM_SIZE => event_handler::handle_size(state, window),
                 WM_MOUSEMOVE => event_handler::handle_mouse_move(state, window, lparam),
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(state, window),
+                WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
+                    event_handler::on_hover_fade_tick(state, window)
+                }
                 WM_LBUTTONDOWN => event_handler::handle_lbutton_down(state, window, lparam),
                 WM_LBUTTONUP => {
                     if let Some(card) = event_handler::handle_lbutton_up(state, lparam) {
@@ -341,6 +347,8 @@ fn targets_of(content: &HomeContent) -> Vec<&std::path::Path> {
 
 impl Drop for HomeView {
     fn drop(&mut self) {
+        // 進行中の hover フェード（#682）のタイマーを落とす。
+        self.state.stop_hover(self.handle);
         unsafe {
             // 状態は `Box` で自分が持っているので、参照が残らないよう先に切り離す。
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);

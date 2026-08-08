@@ -367,8 +367,8 @@ impl TabControlOperation for TabControl {
         // 並べ替えでタブの位置が変わるので、押下もホバーも引き直させる。hover のキーは
         // 表示順 index なので、フェード（#682）も残すと**別のタブ**が光りながら消える。
         self.forget_press();
-        self.state.hover.clear(self.handle);
-        self.state.close_hover.clear(self.handle);
+        self.state.hover.clear();
+        self.state.close_hover.clear();
         self.update_layout();
         // 動かしたタブは見えるところへ（#1257）。端まで運んで落としたタブが、離した途端に
         // 窓の外へ消えては何が起きたか分からない。

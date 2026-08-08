@@ -177,10 +177,14 @@ pub unsafe fn handle(
                 LayoutController::apply_theme_all(state, hwnd);
                 return None;
             }
-            // 「アニメーションを表示する」の切り替え（#679）。子ウィンドウには
-            // `WM_SETTINGCHANGE` が届かないので、ここから購読者（タブバーのスピナー）へ配る。
+            // 「アニメーションを表示する」の切り替え（#679 / #682）。子ウィンドウには
+            // `WM_SETTINGCHANGE` が届かないので、ここが唯一の入口になる。
             // テーマとは無関係なので `apply_theme_all` は通さない。
             if wparam.0 as u32 == SPI_SETCLIENTAREAANIMATION.0 {
+                // hover のフェード（#682）は全コントロールがこの写しを見るので、まず更新する。
+                // 各コントロールへ bool を配る配線は要らない（次の hover から新しい値で動く）。
+                crate::presentation::motion::refresh_from_system();
+                // タイマーを張り直す必要があるスピナー（#679）だけは個別に配る。
                 let state = unsafe { &mut *state_ptr };
                 LayoutController::refresh_animation_setting(state);
                 return None;

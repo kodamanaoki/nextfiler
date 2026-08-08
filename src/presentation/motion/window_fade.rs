@@ -82,9 +82,12 @@ impl<K: Copy + PartialEq> WindowHoverFade<K> {
 
     /// hover もフェードも無い状態へ戻す（対象の並びが作り直されたときなど。
     /// キーが index なら、並べ替えの前後で同じ index が別のものを指す）。
-    pub fn clear(&mut self, window: HWND) {
+    ///
+    /// タイマーは張ったままにする — 次のコマで [`tick`](Self::tick) が「もう動いていない」と
+    /// 見て自分で落とす。窓を要求しないので、ハンドルを持たない状態オブジェクトからも呼べる。
+    /// **再描画は呼び出し側の責任**（並びの作り直しにはどのみち再描画が伴う）。
+    pub fn clear(&mut self) {
         self.fade.clear();
-        self.stop(window);
     }
 
     /// タイマーを落とす。`WM_DESTROY` から必ず呼ぶ。
@@ -154,7 +157,7 @@ mod tests {
     fn clear_drops_the_hover() {
         let mut fade: WindowHoverFade<usize> = WindowHoverFade::new(1);
         fade.set_target(HWND::default(), Some(2), false);
-        fade.clear(HWND::default());
+        fade.clear();
         assert_eq!(fade.target(), None);
         assert_eq!(fade.alpha(2), 0.0);
     }

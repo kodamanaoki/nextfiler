@@ -47,19 +47,13 @@ pub(crate) fn thickness(dpi: u32) -> f32 {
 ///
 /// ユーザーが「Windows でアニメーションを表示する」を切っている、または「視覚効果を減らす」を
 /// 選んでいるときは false。回転を止めるだけで、スピナー自体は静止画として描く（読み込み中で
-/// あることは伝える）。取得に失敗したら有効側へ倒す — 既定は有効なので、そちらのほうが
-/// 期待外れになりにくい。
+/// あることは伝える）。
+///
+/// 値の出どころは [`motion::animations_enabled`](crate::presentation::motion::animations_enabled)
+/// 1 か所（#682）。以前はここが直接 `SystemParametersInfo` を叩いていたが、hover のフェードも
+/// 同じ設定を見るようになったため、写しと更新経路をまとめた。
 pub(crate) fn client_area_animation_enabled() -> bool {
-    let mut enabled = windows::core::BOOL::from(true);
-    let ok = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
-            windows::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some(&mut enabled as *mut _ as *mut std::ffi::c_void),
-            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    ok.is_err() || enabled.as_bool()
+    crate::presentation::motion::animations_enabled()
 }
 
 #[cfg(test)]

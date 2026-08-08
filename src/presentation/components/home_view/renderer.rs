@@ -16,6 +16,7 @@ use super::state::HomeViewState;
 use crate::application::home_model::{HomeCard, HomeCardKind};
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::itemviews::layouter::Rect;
+use crate::presentation::motion;
 use crate::presentation::theme::HomeColors;
 use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -139,7 +140,7 @@ unsafe fn paint_into(hdc: HDC, client: &RECT, state: &HomeViewState) {
                 icon,
                 rect,
                 radius,
-                state.hovered.get() == Some(placed.card_index),
+                state.hover_alpha(placed.card_index),
                 state.focused.get() && state.focused_card.get() == Some(placed.card_index),
                 &scale,
             );
@@ -158,18 +159,19 @@ unsafe fn draw_card(
     icon: i32,
     rect: Rect,
     radius: i32,
-    hovered: bool,
+    hover_alpha: f32,
     focused: bool,
     scale: &impl Fn(i32) -> i32,
 ) {
     unsafe {
         let hc = colors.high_contrast;
-        let fill = if hovered && !hc {
-            colors.card_hover_bg
-        } else {
+        // カードの面は不透明なので、地の色との補間で hover を表せる（#682）。
+        let fill = if hc {
             colors.card_bg
+        } else {
+            motion::lerp_color(colors.card_bg, colors.card_hover_bg, hover_alpha)
         };
-        let border = if hc && hovered {
+        let border = if hc && hover_alpha > 0.0 {
             colors.hover_stroke
         } else {
             colors.card_border

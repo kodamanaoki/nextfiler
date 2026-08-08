@@ -10,12 +10,17 @@ use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
 pub struct LayoutController;
 
 impl LayoutController {
-    /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）の変更を、それを見ているコントロールへ
-    /// 配る（#679）。`WM_SETTINGCHANGE(SPI_SETCLIENTAREAANIMATION)` から呼ぶ。
+    /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）の変更を、**タイマーを張り直す必要が
+    /// あるコントロール**へ配る（#679）。`WM_SETTINGCHANGE(SPI_SETCLIENTAREAANIMATION)` から呼ぶ。
     ///
     /// テーマ（[`apply_theme_all`](Self::apply_theme_all)）とは別経路にしてある — アニメーション
     /// 可否は配色にもフォントにも DPI にも関係せず、こちらのために全コントロールの再構築を
-    /// 走らせる理由が無いため。現在の購読者はタブバーのスピナーだけ。
+    /// 走らせる理由が無いため。
+    ///
+    /// 購読者はタブバーのスピナーだけ。スピナーは「読み込み中はずっと回り続ける」ので、設定が
+    /// 切り替わった時点でタイマーを止め／再開しないと次の読み込みまで反映されない。hover の
+    /// フェード（#682）は [`motion::animations_enabled`](crate::presentation::motion::animations_enabled)
+    /// を直接見ており、次に hover した時点で新しい値で動くため配る必要が無い。
     pub fn refresh_animation_setting(state: &mut WindowState) {
         for pane in state.ui.pane_manager.panes.iter_mut() {
             if let Some(tc) = &mut pane.tab_control {

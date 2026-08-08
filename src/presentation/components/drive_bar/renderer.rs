@@ -12,6 +12,7 @@ use super::state::DriveBarState;
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::glass_buffer::{GlassBuffer, TextTheme};
 use crate::presentation::glyph_icon::{self, glyph};
+use crate::presentation::motion;
 use crate::presentation::theme::DriveBarColors;
 use windows::Win32::Foundation::{HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -91,12 +92,15 @@ unsafe fn paint_into(
         // 面はシステム配色の 2 値（地か選択か）しか無く、hover 用の中間色を作れないため。
         let hc = colors.high_contrast;
         let radius = if hc { 0 } else { layout.radius };
-        let field_bg = if state.hovered.get() && !hc {
-            colors.field_hover_bg
-        } else {
+        let hover_alpha = state.hover_alpha();
+        // 島は不透明に塗る（グラス上でもアルファ 255）ので、地の色が分かっており
+        // 補間で足りる（#682）。
+        let field_bg = if hc {
             colors.field_bg
+        } else {
+            motion::lerp_color(colors.field_bg, colors.field_hover_bg, hover_alpha)
         };
-        let border = if hc && state.hovered.get() {
+        let border = if hc && hover_alpha > 0.0 {
             colors.hover_stroke
         } else {
             colors.field_border

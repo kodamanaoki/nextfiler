@@ -93,20 +93,20 @@ pub(crate) fn handle_mouse_move(state: &HomeViewState, window: HWND, lparam: LPA
         .layout
         .borrow()
         .hit_test(pt.x, pt.y, state.scroll_offset.get());
-    if state.hovered.get() != hit {
-        state.hovered.set(hit);
-        invalidate(window);
-    }
+    state.set_hover(window, hit);
     LRESULT(0)
 }
 
 /// カーソルが出たら hover を落とす。
 pub(crate) fn handle_mouse_leave(state: &HomeViewState, window: HWND) -> LRESULT {
     state.tracking_mouse.set(false);
-    if state.hovered.get().is_some() {
-        state.hovered.set(None);
-        invalidate(window);
-    }
+    state.set_hover(window, None);
+    LRESULT(0)
+}
+
+/// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
+pub(crate) fn on_hover_fade_tick(state: &HomeViewState, window: HWND) -> LRESULT {
+    state.tick_hover(window);
     LRESULT(0)
 }
 
