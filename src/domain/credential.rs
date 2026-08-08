@@ -16,6 +16,8 @@ pub enum CredentialKind {
     PrivateKey,
     /// SSH エージェント（OpenSSH agent / Pageant）に署名を委ねる（SFTP、#949）。
     SshAgent,
+    /// アクセスキー ID + シークレットアクセスキー（S3 / S3 互換、#407）。
+    AccessKey,
     /// OAuth 2.0 トークン（クラウドストレージ）。
     Oauth,
 }
@@ -54,6 +56,19 @@ pub enum Credential {
     /// SSH エージェント認証（#949）。鍵も署名鍵の所在もエージェントが持つため、
     /// この variant 自体は**秘匿情報を含まない**（ユーザー名のみ）。
     SshAgent { username: String },
+    /// アクセスキー ID + シークレットアクセスキー（S3 / S3 互換、#407）。
+    ///
+    /// `access_key_id` は非秘匿の識別子（AWS の `AKIA…`）で、AWS Signature Version 4 の
+    /// `Credential=` にそのまま現れる。`secret_access_key` が秘匿部。
+    ///
+    /// `region` は認証情報そのものではないが**署名の資格情報スコープに入る**ため、
+    /// 秘密鍵と 1 組で持つ（AWS は `ap-northeast-1` 等、Cloudflare R2 は `auto`、
+    /// MinIO は既定 `us-east-1`）。ずれると署名が `SignatureDoesNotMatch` で弾かれる。
+    AccessKey {
+        access_key_id: String,
+        secret_access_key: String,
+        region: String,
+    },
     /// OAuth 2.0 トークン。既存の [`AuthToken`] をそのまま保持する。
     Oauth(AuthToken),
 }
@@ -65,16 +80,22 @@ impl Credential {
             Credential::UsernamePassword { .. } => CredentialKind::UsernamePassword,
             Credential::PrivateKey { .. } => CredentialKind::PrivateKey,
             Credential::SshAgent { .. } => CredentialKind::SshAgent,
+            Credential::AccessKey { .. } => CredentialKind::AccessKey,
             Credential::Oauth(_) => CredentialKind::Oauth,
         }
     }
 
     /// 非秘匿のユーザー名を返す（OAuth は保持しないため `None`）。
+    ///
+    /// S3 のアクセスキー ID は「接続を識別する非秘匿の名前」として同じ位置づけなので
+    /// ここから返す（接続プロファイルの `username` に載り、`s3://AKIA…@host/…` の形で
+    /// 正規 URL にも現れる）。
     pub fn username(&self) -> Option<&str> {
         match self {
             Credential::UsernamePassword { username, .. }
             | Credential::PrivateKey { username, .. }
             | Credential::SshAgent { username } => Some(username.as_str()),
+            Credential::AccessKey { access_key_id, .. } => Some(access_key_id.as_str()),
             Credential::Oauth(_) => None,
         }
     }
@@ -135,6 +156,13 @@ mod tests {
         };
         assert_eq!(agent.kind(), CredentialKind::SshAgent);
 
+        let access_key = Credential::AccessKey {
+            access_key_id: "AKIAEXAMPLE".to_string(),
+            secret_access_key: "secret".to_string(),
+            region: "us-east-1".to_string(),
+        };
+        assert_eq!(access_key.kind(), CredentialKind::AccessKey);
+
         let oauth = Credential::Oauth(sample_oauth_token());
         assert_eq!(oauth.kind(), CredentialKind::Oauth);
     }
@@ -159,6 +187,14 @@ mod tests {
             username: "carol".to_string(),
         };
         assert_eq!(agent.username(), Some("carol"));
+
+        // アクセスキー ID は非秘匿の識別子なので username として露出する。
+        let access_key = Credential::AccessKey {
+            access_key_id: "AKIAEXAMPLE".to_string(),
+            secret_access_key: "secret".to_string(),
+            region: "ap-northeast-1".to_string(),
+        };
+        assert_eq!(access_key.username(), Some("AKIAEXAMPLE"));
 
         let oauth = Credential::Oauth(sample_oauth_token());
         assert_eq!(oauth.username(), None);
@@ -216,6 +252,32 @@ mod tests {
         let data = value["data"].as_object().unwrap();
         assert_eq!(data.len(), 1, "SshAgent must carry username only: {data:?}");
         assert_eq!(data["username"], "carol");
+    }
+
+    #[test]
+    fn test_access_key_roundtrip() {
+        let cred = Credential::AccessKey {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            region: "ap-northeast-1".to_string(),
+        };
+        let json = serde_json::to_string(&cred).unwrap();
+        let restored: Credential = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, cred);
+    }
+
+    #[test]
+    fn test_access_key_carries_region() {
+        // リージョンは署名の資格情報スコープに入るため、秘密鍵と 1 組で永続化されること。
+        // 落とすと復元後の署名が SignatureDoesNotMatch になる。
+        let cred = Credential::AccessKey {
+            access_key_id: "AKIAEXAMPLE".to_string(),
+            secret_access_key: "secret".to_string(),
+            region: "auto".to_string(),
+        };
+        let value: serde_json::Value = serde_json::to_value(&cred).unwrap();
+        assert_eq!(value["type"], "AccessKey");
+        assert_eq!(value["data"]["region"], "auto");
     }
 
     #[test]

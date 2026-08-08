@@ -297,6 +297,32 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            Self::S3 {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // `/バケット/キー` の親。ルート `/`（バケット一覧）に親は無い。
+                // バケット直下（`/bucket`）の親はルート＝バケット一覧になる。
+                if path == "/" || path.is_empty() {
+                    None
+                } else {
+                    let trimmed = path.trim_end_matches('/');
+                    let parent_path = match trimmed.rfind('/') {
+                        Some(0) | None => "/".to_string(),
+                        Some(pos) => trimmed[..pos].to_string(),
+                    };
+                    Some(Self::S3 {
+                        host: host.clone(),
+                        port: *port,
+                        user: user.clone(),
+                        path: parent_path,
+                        secure: *secure,
+                    })
+                }
+            }
             // 検索結果の親は検索を開始したフォルダー（base）
             Self::Search { base, .. } => Some((**base).clone()),
         }
@@ -331,11 +357,17 @@ impl VirtualPathOps for VirtualPath {
             Self::Dropbox { url } => url == DROPBOX_HOME,
             // ルートで `parent()` が `None` を返す系（SharePoint ライブラリルート /
             // OneDrive ドライブルート / サーバー絶対パスの `/`）。
+            //
+            // S3 でルートに当たるのは `/`（バケット一覧）だけ。個々のバケット（`/bucket`）は
+            // 一覧の中の 1 項目なので**ここでは弾かない** — ローカルへのダウンロードは
+            // 通してよく、S3 内へのコピー（バケット作成が要る）だけを FS 側の
+            // `create_dir` が明示エラーで止める。
             Self::SharePoint { .. }
             | Self::OneDrive { .. }
             | Self::Sftp { .. }
             | Self::Ftp { .. }
-            | Self::WebDav { .. } => self.parent().is_none(),
+            | Self::WebDav { .. }
+            | Self::S3 { .. } => self.parent().is_none(),
             // アーカイブのルートは「圧縮ファイルそのもの」＝親フォルダーの中の 1 項目なので
             // 転送できる。シェル名前空間・検索結果も入れ物ではない。
             Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } => false,
@@ -441,6 +473,23 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            Self::S3 {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // ルート直下なら子はバケット、それ以外はキーの 1 セグメント。
+                let base = path.trim_end_matches('/');
+                Self::S3 {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    path: format!("{}/{}", base, child),
+                    secure: *secure,
+                }
+            }
             // 検索結果内の子は base 配下の実体を指す（検索は読み取り専用ビュー）
             Self::Search { base, .. } => base.join(child),
         }
@@ -518,7 +567,9 @@ impl VirtualPathOps for VirtualPath {
             }
             Self::Sftp { host, path, .. }
             | Self::Ftp { host, path, .. }
-            | Self::WebDav { host, path, .. } => {
+            | Self::WebDav { host, path, .. }
+            // S3 も同型。ルート `/`（バケット一覧）の表示名はエンドポイントのホスト名。
+            | Self::S3 { host, path, .. } => {
                 let trimmed = path.trim_end_matches('/');
                 if trimmed.is_empty() {
                     // サーバールート `/` の表示名はホスト名（タブ名等に使う）。
@@ -657,6 +708,27 @@ impl VirtualPathOps for VirtualPath {
                 // サーバー上の絶対パスの `.` / `..` を解決し、先頭 `/` を復元する。
                 let normalized = normalize_url_path(path);
                 Self::WebDav {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    path: format!("/{}", normalized),
+                    secure: *secure,
+                }
+            }
+            Self::S3 {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // ナビゲーション（`..` で親フォルダーへ）のための正規化。**キーそのものの
+                // 正規化ではない**点に注意 — S3 のキーは `..` を含みうるが、それは
+                // `VirtualPath` としてユーザーが辿る対象ではないので、ここでは他の
+                // 接続型 FS と同じ POSIX 解決でよい（署名側の `canonical_uri` は
+                // 正規化しない、という S3 の要件とは層が違う）。
+                let normalized = normalize_url_path(path);
+                Self::S3 {
                     host: host.clone(),
                     port: *port,
                     user: user.clone(),

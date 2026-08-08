@@ -118,6 +118,33 @@ pub enum VirtualPath {
         path: String,
         secure: bool,
     },
+    /// Amazon S3 / S3 互換ストレージ上のパス（#407）。
+    ///
+    /// host / port はエンドポイント identity（AWS なら `s3.ap-northeast-1.amazonaws.com`、
+    /// Cloudflare R2 なら `{account}.r2.cloudflarestorage.com`、MinIO なら `localhost:9000`）、
+    /// `user` はアクセスキー ID（非秘匿の識別子。同じエンドポイントを別アカウントで
+    /// 使い分けられるよう identity に含める）。
+    ///
+    /// `path` は **`/バケット名/キー`** 形式で、ルート `/` はバケット一覧を指す。S3 のキー空間は
+    /// フラットだが、`ListObjectsV2` の `delimiter=/` が返す `CommonPrefixes` をフォルダーとして
+    /// 見せるため、UI からは通常の階層に見える。
+    ///
+    /// `secure` が真なら HTTPS（`s3://`）、偽なら平文 HTTP（`s3http://`）。**既定の短い
+    /// スキーム側を HTTPS に割り当てている**のは、`s3://` が AWS のツール群で実サービス
+    /// （常に TLS）を指す綴りとして定着しているため。平文は開発用の MinIO などに限られる
+    /// ので、FTP / WebDAV とは逆に長い綴りを平文へ割り当てた。
+    ///
+    /// シークレットアクセスキーは URL に含めず、接続リポジトリ（DPAPI 暗号化）が保持する。
+    ///
+    /// 例: S3 { host: "s3.ap-northeast-1.amazonaws.com".into(), port: 443,
+    ///          user: "AKIAEXAMPLE".into(), path: "/my-bucket/reports".into(), secure: true }
+    S3 {
+        host: String,
+        port: u16,
+        user: String,
+        path: String,
+        secure: bool,
+    },
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
@@ -196,6 +223,22 @@ impl PartialEq for VirtualPath {
                     secure: s1,
                 },
                 Self::WebDav {
+                    host: h2,
+                    port: p2,
+                    user: u2,
+                    path: pa2,
+                    secure: s2,
+                },
+            ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2 && s1 == s2,
+            (
+                Self::S3 {
+                    host: h1,
+                    port: p1,
+                    user: u1,
+                    path: pa1,
+                    secure: s1,
+                },
+                Self::S3 {
                     host: h2,
                     port: p2,
                     user: u2,
@@ -432,6 +475,11 @@ impl VirtualPath {
         matches!(self, Self::WebDav { .. })
     }
 
+    /// Amazon S3 / S3 互換（`s3://` / `s3http://`）かどうか
+    pub fn is_s3(&self) -> bool {
+        matches!(self, Self::S3 { .. })
+    }
+
     /// 検索結果ロケーション（`search://`）かどうか
     pub fn is_search(&self) -> bool {
         matches!(self, Self::Search { .. })
@@ -468,6 +516,7 @@ impl VirtualPath {
             | Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
+            | Self::S3 { .. }
             | Self::Search { .. } => false,
         }
     }
@@ -487,11 +536,12 @@ impl VirtualPath {
             Self::GoogleDrive { .. } => Some(ServiceType::GoogleDrive),
             Self::Dropbox { .. } => Some(ServiceType::Dropbox),
             Self::Box { .. } => Some(ServiceType::Box),
-            // SFTP / FTP / WebDAV は接続型（ConnectionProfile + Credential）で認証し、OAuth 前提の
-            // ServiceType とは別系統のため None。
+            // SFTP / FTP / WebDAV / S3 は接続型（ConnectionProfile + Credential）で認証し、
+            // OAuth 前提の ServiceType とは別系統のため None。
             Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
+            | Self::S3 { .. }
             | Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -513,6 +563,7 @@ impl VirtualPath {
             | Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
+            | Self::S3 { .. }
             | Self::Search { .. } => false,
         }
     }
@@ -527,10 +578,12 @@ impl VirtualPath {
             Self::Physical(p) => p.clone(),
             Self::SharePoint { url } => PathBuf::from(url),
             Self::Archive { internal_path, .. } => internal_path.clone(),
-            // SFTP / FTP / WebDAV は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
-            Self::Sftp { path, .. } | Self::Ftp { path, .. } | Self::WebDav { path, .. } => {
-                PathBuf::from(path)
-            }
+            // SFTP / FTP / WebDAV はサーバー上の絶対パス（`/home/...`）、S3 は
+            // `/バケット/キー` を FS 操作へ渡す。いずれも `/` 区切りの絶対パス。
+            Self::Sftp { path, .. }
+            | Self::Ftp { path, .. }
+            | Self::WebDav { path, .. }
+            | Self::S3 { path, .. } => PathBuf::from(path),
             Self::GoogleDrive { .. }
             | Self::Box { .. }
             | Self::OneDrive { .. }
@@ -571,6 +624,7 @@ impl VirtualPath {
             | VirtualPath::Sftp { .. }
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
+            | VirtualPath::S3 { .. }
             | VirtualPath::Search { .. } => None,
         }
     }
@@ -665,10 +719,12 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
-            // SFTP / FTP / WebDAV は FS 操作へサーバー上の絶対パス（`/home/...`）を渡す。
+            // SFTP / FTP / WebDAV はサーバー上の絶対パス（`/home/...`）、S3 は
+            // `/バケット/キー` を FS 操作へ渡す。
             VirtualPath::Sftp { path, .. }
             | VirtualPath::Ftp { path, .. }
-            | VirtualPath::WebDav { path, .. } => PathBuf::from(path),
+            | VirtualPath::WebDav { path, .. }
+            | VirtualPath::S3 { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
@@ -718,9 +774,10 @@ impl VirtualPath {
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_else(|| PathBuf::from("0")),
             // URL 系クラウドと同じく正規 URL を丸ごと保持する（表示・ログ用）。
-            VirtualPath::Sftp { .. } | VirtualPath::Ftp { .. } | VirtualPath::WebDav { .. } => {
-                PathBuf::from(self.to_canonical_url())
-            }
+            VirtualPath::Sftp { .. }
+            | VirtualPath::Ftp { .. }
+            | VirtualPath::WebDav { .. }
+            | VirtualPath::S3 { .. } => PathBuf::from(self.to_canonical_url()),
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
     }
