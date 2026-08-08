@@ -4200,6 +4200,51 @@ mod tests {
         );
     }
 
+    /// **削除の実投入経路**（`submit_delete`）がツリー由来の控えを残すこと。
+    ///
+    /// `submit_delete` / `submit_transfer` / `submit_batch_rename` は投入後の後始末を自前で
+    /// 書いており、共有ファネルを通っていなかった。そのため控えが取られず、実機で
+    /// 「ツリーから削除したノードが残る」が再発した。ファネルを 1 本にした上で、**実際の
+    /// 投入関数を通して**控えが残ることを固定する（ファネルの単体テストでは素通りする）。
+    #[test]
+    fn the_real_delete_submission_records_the_tree_source() {
+        let (mut state, _f1_node) = gdrive_tree_with_loaded_folder1();
+        let f2 = folder2_path();
+        let f2_node =
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(f2_node);
+        state.ui.layout_state.last_focused_pane =
+            crate::presentation::windows::window_state::FocusedPane::TreeView;
+
+        let fs = state.services.file_system.clone();
+        crate::presentation::windows::window_state::FileOperationController::submit_delete(
+            &mut state,
+            vec![f2.to_path_buf()],
+            vec!["Folder2".to_string()],
+            fs,
+            HWND(std::ptr::null_mut()),
+            false,
+        );
+
+        let (_job, parent) = state
+            .ui
+            .tree_view_state
+            .pending_parent_reload
+            .clone()
+            .expect("削除の投入でツリー由来の控えが残るべき（#1306 レビュー後の再発）");
+        assert_eq!(
+            parent.to_canonical_url(),
+            gd_path(&[("root", "Google Drive"), ("id1", "Folder1")]).to_canonical_url(),
+            "控えるのは選択ノードの親（Folder1）"
+        );
+    }
+
     /// 別ジョブの完了で、ツリー由来の控えを取り違えない。
     #[test]
     fn another_jobs_completion_does_not_consume_the_pending_parent_reload() {
