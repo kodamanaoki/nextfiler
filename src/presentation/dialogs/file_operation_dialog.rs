@@ -455,9 +455,12 @@ impl DialogState {
                 let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), Some(LPARAM(0)));
             }
             // 編集可能なコンボは候補の選択ではなく文字列で初期化する（候補に無い値も初期値に
-            // できる＝前回打った任意サイズをそのまま出せる）。
+            // できる＝手で打った任意サイズをそのまま出せる）。`set_edit_text` を使わないのは、
+            // あちらが続けて送る `EM_SETSEL` が EDIT 専用で、COMBOBOX には効かないため
+            // （無視されるだけだが、効かないメッセージを送る形を残さない）。
             if let Some(text) = kind.initial_text() {
-                Self::set_edit_text(combo, text);
+                let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = SetWindowTextW(combo, PCWSTR(wide.as_ptr()));
             }
         }
 
