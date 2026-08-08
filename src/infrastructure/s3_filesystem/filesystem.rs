@@ -217,6 +217,35 @@ impl S3FileSystem {
     ) -> Result<bool, AppError> {
         let (keys, is_dir) = self.expand_source(src_bucket, src_key, cancel)?;
         let mut dest_name = name.to_string();
+        let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
+
+        // **自分自身・自分の配下への転送を弾く。衝突確認より前で。**
+        //
+        // move は「コピーしてから消す」ので、宛先が転送元と同じキーになると
+        // *自分自身をコピーしてから消す* ことになり、実体が消える（#1153 で
+        // フラット ID 系に同型のデータ損失があった）。フォルダーを自分の配下へ移すと、
+        // 先に集めた `keys` の外へ複製が生まれたうえで元が消え、木が壊れる。
+        //
+        // 衝突確認の**前**に置くのが要点。後ろに置くと、宛先がたまたま存在するときに
+        // 「どうせ断る転送」の上書き確認を先にユーザーへ見せてしまう（実測して判明）。
+        //
+        // UI 側にも no-op ガード（`domain::drop_target::is_redundant_transfer`）と
+        // 自己/子孫ガードがあるが、それらは入口ごとの防御で、入口が増えるたびに
+        // 取りこぼしが再発する（#1274 の教訓）。実体を壊す側の操作は FS でも止める。
+        if src_bucket == dest_bucket {
+            if join_key(dest_parent_key, name) == src_key {
+                return Err(AppError::InvalidPath(format!(
+                    "cannot copy or move {} onto itself",
+                    to_fs_path(src_bucket, src_key)
+                )));
+            }
+            if is_dir && (dest_parent_key == src_key || dest_parent_key.starts_with(&src_prefix)) {
+                return Err(AppError::InvalidPath(format!(
+                    "cannot copy or move {} into itself",
+                    to_fs_path(src_bucket, src_key)
+                )));
+            }
+        }
 
         if self.dest_exists(dest_bucket, &join_key(dest_parent_key, &dest_name)) {
             let src_path = PathBuf::from(to_fs_path(src_bucket, src_key));
@@ -249,7 +278,6 @@ impl S3FileSystem {
         }
 
         let dest_key_base = join_key(dest_parent_key, &dest_name);
-        let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
         for (key, size) in &keys {
             if is_cancelled(cancel) {
                 return Err(AppError::OperationCancelled);

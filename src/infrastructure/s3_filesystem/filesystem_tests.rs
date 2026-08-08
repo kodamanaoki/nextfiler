@@ -567,6 +567,141 @@ fn test_copy_conflict_cancel_stops_the_operation() {
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
 }
 
+// ─── 自己・自己配下への転送 ──────────────────────────────────────────
+
+/// **同じ場所への移動は実体を失う。** move は「コピーしてから消す」ので、宛先が転送元と
+/// 同じキーになると自分自身をコピーしてから消すことになる（#1153 でフラット ID 系に
+/// 同型のデータ損失があった）。UI 側の no-op ガードに頼らず FS でも止める。
+#[test]
+fn test_move_onto_itself_is_rejected_before_deleting() {
+    let mut server = mockito::Server::new();
+    let _head = server
+        .mock("HEAD", "/b/dir/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "5")
+        .create();
+    // コピーも削除も**投げてはならない**。
+    let copy = server
+        .mock("PUT", "/b/dir/a.txt")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let delete = server
+        .mock("DELETE", "/b/dir/a.txt")
+        .with_status(204)
+        .expect(0)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .move_items(
+            &[PathBuf::from("/b/dir/a.txt")],
+            None,
+            Path::new("/b/dir"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("onto itself"), "got {err}");
+
+    copy.assert();
+    delete.assert();
+}
+
+/// フォルダーを自分の配下へ移すと、先に集めたキー一覧の外へ複製が生まれたうえで
+/// 元が消え、木が壊れる。投げる前に止める。
+#[test]
+fn test_move_a_folder_into_its_own_descendant_is_rejected() {
+    let mut server = mockito::Server::new();
+    let _head = server.mock("HEAD", "/b/photos").with_status(404).create();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>photos/a.jpg</Key><Size>1</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+    let delete = server
+        .mock("DELETE", "/b/photos/a.jpg")
+        .with_status(204)
+        .expect(0)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .move_items(
+            &[PathBuf::from("/b/photos")],
+            None,
+            Path::new("/b/photos/2026"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("into itself"), "got {err}");
+
+    delete.assert();
+}
+
+/// 別バケットの同名キーは**自己ではない**ので通ること（ガードを効かせすぎない）。
+#[test]
+fn test_same_key_in_another_bucket_is_not_self() {
+    let mut server = mockito::Server::new();
+    let _src_head = server
+        .mock("HEAD", "/src/dir/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "5")
+        .create();
+    let _dest_head = server
+        .mock("HEAD", "/dst/dir/a.txt")
+        .with_status(404)
+        .create();
+    let _dest_list = server
+        .mock("GET", "/dst")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .create();
+    let copy = server
+        .mock("PUT", "/dst/dir/a.txt")
+        .match_header("x-amz-copy-source", "/src/dir/a.txt")
+        .with_status(200)
+        .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.as_writable()
+        .unwrap()
+        .copy_items(
+            &[PathBuf::from("/src/dir/a.txt")],
+            None,
+            Path::new("/dst/dir"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap();
+    copy.assert();
+}
+
 // ─── 読み書き ────────────────────────────────────────────────────────
 
 #[test]

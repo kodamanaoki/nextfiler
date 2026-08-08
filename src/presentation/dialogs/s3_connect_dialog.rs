@@ -410,9 +410,16 @@ impl DialogState {
 
         let secure = Self::is_checked(window, ID_SECURE);
 
-        // ポート: 空ならエンドポイント欄に書かれたポート、それも無ければスキームの既定。
+        // ポートの決め方:
+        //
+        // 1. ポート欄が空、または**スキームの既定値のまま**なら、エンドポイント欄に書かれた
+        //    ポートを優先する。ポート欄には起動時に既定値を入れてあるので、「空のときだけ」に
+        //    するとこの経路が死に、`localhost:9000` を貼っても 443 のままになる（実機で発見）。
+        // 2. ユーザーが既定と違う値を打っていればそれを尊重する。
         let port_raw = Self::get_edit_text(window, ID_PORT_EDIT);
-        let port = if port_raw.trim().is_empty() {
+        let port_is_untouched =
+            port_raw.trim().is_empty() || port_raw.trim() == default_port(secure).to_string();
+        let port = if port_is_untouched {
             extract_port(&host_raw).unwrap_or_else(|| default_port(secure))
         } else {
             match port_raw.trim().parse::<u16>() {
@@ -722,6 +729,35 @@ mod tests {
         assert_eq!(extract_port("s3.example.com"), None);
         assert_eq!(extract_port("host:0"), None);
         assert_eq!(extract_port("host:99999"), None);
+    }
+
+    /// ポート欄が**既定値のまま**なら、エンドポイント欄に書かれたポートを優先すること。
+    ///
+    /// ポート欄には起動時に既定値が入るので、「空のときだけ」取り込む規則だと
+    /// [`extract_port`] が事実上死に、`localhost:9000` を貼っても 443 のまま繋ぎに行く。
+    /// `validate_and_collect` はウィンドウを要するため、判定式そのものをここで固定する。
+    fn resolve_port(host_raw: &str, port_field: &str, secure: bool) -> u16 {
+        let untouched =
+            port_field.trim().is_empty() || port_field.trim() == default_port(secure).to_string();
+        if untouched {
+            extract_port(host_raw).unwrap_or_else(|| default_port(secure))
+        } else {
+            port_field.trim().parse::<u16>().unwrap()
+        }
+    }
+
+    #[test]
+    fn test_pasted_endpoint_port_wins_over_the_untouched_default() {
+        // 既定値のまま → 貼られたポートを採る。
+        assert_eq!(resolve_port("localhost:9000", "443", true), 9000);
+        assert_eq!(resolve_port("localhost:9000", "80", false), 9000);
+        // 空欄でも同じ。
+        assert_eq!(resolve_port("localhost:9000", "", true), 9000);
+        // ユーザーが既定と違う値を打っていればそちらを尊重する。
+        assert_eq!(resolve_port("localhost:9000", "9443", true), 9443);
+        // エンドポイントにポートが無ければスキームの既定。
+        assert_eq!(resolve_port("s3.example.com", "443", true), 443);
+        assert_eq!(resolve_port("s3.example.com", "", false), 80);
     }
 
     #[test]
