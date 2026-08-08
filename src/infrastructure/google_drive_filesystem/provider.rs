@@ -58,6 +58,15 @@ pub(crate) fn extract_file_id(path: &Path) -> String {
     s.strip_prefix("gdrive://").unwrap_or(&s).to_string()
 }
 
+/// Google Drive の `q` に埋め込む文字列リテラルをエスケープする。
+///
+/// バックスラッシュを先に退避してからシングルクォートを処理する。順序を逆にすると、
+/// クォート用に足したバックスラッシュ自身がもう一度エスケープされて `\\'` になり、
+/// リテラルが閉じてクエリが壊れる。
+pub(crate) fn escape_drive_literal(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 /// `file_id` の DriveFile メタデータを取得する（`fields` で要求フィールドを指定する）。
 async fn fetch_drive_file(
     http: &CloudHttp<'_>,
@@ -115,7 +124,7 @@ impl CloudProvider for GoogleDriveProvider {
         let folder_id = extract_file_id(parent);
         let q = format!(
             "'{}' in parents and trashed = false",
-            folder_id.replace('\'', "\\'")
+            escape_drive_literal(&folder_id)
         );
         let fields = format!("nextPageToken,files({})", FIELDS);
         let mut url = format!(
@@ -145,6 +154,32 @@ impl CloudProvider for GoogleDriveProvider {
         let items: Vec<FileItem> = page.files.iter().map(|f| f.to_file_item()).collect();
         Ok((items, page.next_page_token))
     }
+
+    // ─── サーバーサイド検索（#1301）は引き受けない ──────────────────────
+    //
+    // Google Drive だけは [`CloudProvider::supports_search`] を既定（`false`）のままにして、
+    // `search://` を従来どおり再帰走査に任せる。理由は 2 つあり、**どちらも実測で確定した**:
+    //
+    // 1. **サブツリーを限定できない。** `q` の `'{id}' in parents` は直下のみで、配下全体を
+    //    絞る書き方が無い。ヒットごとに祖先を辿れば厳密にできるが、それは「速くするために
+    //    検索 API を使う」目的を打ち消す。
+    // 2. **ルート起点でも基底の外へ広がる。** 「マイドライブ全体なら限定が要らない」と考えたが、
+    //    `files.list` が既定で見る `user` corpus は「利用者がアクセスできるファイル」で、
+    //    マイドライブに無い共有アイテム（Shared with me）も含む。通常の列挙も再帰走査も
+    //    `'root' in parents` から辿ってマイドライブ配下しか見ないため、サーバーサイド検索だけが
+    //    基底の外の項目を返してしまう（実機で確認: 共有ファイル 1 件が結果に現れた）。
+    //
+    // 2 の絞り込みは次のどちらでも成立しなかった:
+    //
+    // - `q` に `sharedWithMe = false` → **400 Bad Request**。ドキュメントは `=` / `!=` を
+    //   サポートと書いているが、実際には受け付けない。
+    // - `q` に `'me' in owners` → 200 になり共有ファイルは外れるが、「マイドライブ配下」とは
+    //   **厳密に一致しない**。他人所有でマイドライブに追加したファイルが逆に落ち、走査との
+    //   不整合が別方向に生まれる。
+    //
+    // 保証できない絞り込みで宣言すると、「速いが結果が信用できない検索」になる。#652 の
+    // 再帰走査は遅いが基底の外を返さない。ここでは正しさを取る。
+    // 内容検索（`content:`）も従って非対応のまま（`CloudSearchBackend` が通知する）。
 
     async fn get_metadata<'a>(
         &'a self,

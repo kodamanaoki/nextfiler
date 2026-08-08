@@ -1,8 +1,10 @@
 use super::*;
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem};
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::file_system::{
+    FileSystem, FileType, SearchableFileSystem, WebOpenableFileSystem, WritableFileSystem,
+};
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
 use crate::infrastructure::rest_cloud_test_support::{
     self, EndpointFixture, ListPageFixture, PaginationFixture, RestCloudProviderCase,
@@ -852,4 +854,49 @@ fn move_items_into_same_folder_never_deletes_the_source() {
     delete.assert();
     patch.assert();
     assert!(!conflict.overwrote());
+}
+
+// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+
+/// **Google Drive はサーバーサイド検索を引き受けない**（`search://` は再帰走査のまま）。
+///
+/// 実測で 2 つが確定している:
+///
+/// 1. `q` にサブツリーを限定する書き方が無い（`'{id}' in parents` は直下のみ）。
+/// 2. **ルート起点でも基底の外へ広がる**。`files.list` の既定 `user` corpus はマイドライブに
+///    無い共有アイテム（Shared with me）も含み、通常の列挙・再帰走査（`'root' in parents`）と
+///    範囲が食い違う。絞り込みは `sharedWithMe = false` が 400、`'me' in owners` は
+///    マイドライブ配下と厳密に一致しない。
+///
+/// 一度「ルート起点だけ引き受ける」実装を入れて共有ファイルが結果に出たので、**宣言が
+/// 戻っていないこと**を固定する。ここが真になると、速いが基底の外を返す検索に逆戻りする。
+#[test]
+fn search_capability_is_never_declared() {
+    let fs = create_test_fs("https://www.googleapis.com/drive/v3");
+    for base in ["root", "gdrive://root", "workid", "gdrive://workid"] {
+        for query in [
+            SearchQuery::new("report"),
+            SearchQuery::parse_omnibar_text("content:needle"),
+            SearchQuery::parse_omnibar_text("report type:image"),
+        ] {
+            assert!(
+                !fs.supports_search(Path::new(base), &query),
+                "base={base} query={query:?} は引き受けないべき"
+            );
+        }
+    }
+}
+
+/// `q` の文字列リテラルはバックスラッシュを先に退避してからクォートを処理する。
+/// 順序が逆だと、クォート用に足したバックスラッシュ自身がもう一度エスケープされて
+/// `\\'` になり、リテラルが閉じてクエリが壊れる。
+///
+/// 検索は引き受けなくなったが、この関数は一覧（`'{id}' in parents`）が使い続ける。
+#[test]
+fn drive_literals_escape_backslashes_before_quotes() {
+    use provider::escape_drive_literal;
+    assert_eq!(escape_drive_literal("it's"), r"it\'s");
+    assert_eq!(escape_drive_literal(r"a\b"), r"a\\b");
+    // 両方入っている場合が本番。`a\'b` になれば正しく、`a\\'b` ならリテラルが閉じる。
+    assert_eq!(escape_drive_literal(r"a\'b"), r"a\\\'b");
 }

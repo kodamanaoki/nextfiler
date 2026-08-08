@@ -1,7 +1,9 @@
 use super::*;
 use crate::domain::auth::ServiceType;
-use crate::domain::file_system::{FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem};
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::file_system::{
+    FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem, WritableFileSystem,
+};
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use crate::infrastructure::rest_cloud_test_support::{
@@ -928,4 +930,224 @@ fn browser_url_is_synthesized_from_the_item_id() {
 fn document_url_is_unavailable() {
     let fs = create_test_fs("https://api.box.com/2.0");
     assert!(fs.document_url(&PathBuf::from("box://123456")).is_err());
+}
+
+// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+
+/// 名前検索は `ancestor_folder_ids` に**基底の id** を、`content_types` に `name` だけを載せる。
+///
+/// `ancestor_folder_ids` が抜けるとアカウント全体が対象になり、フォルダーを起点に絞った
+/// つもりが無関係な場所のファイルまで並ぶ。結果を見ても「たまたま無かった」と区別できない
+/// ので、要求 URL 側で固定する。
+#[test]
+fn search_scopes_to_the_base_folder_by_name_only() {
+    let mut server = Server::new();
+    let m = server
+        .mock(
+            "GET",
+            Matcher::Regex(
+                r"^/search\?query=report&ancestor_folder_ids=99&content_types=name&".to_string(),
+            ),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "22", "name": "report.txt", "size": 42,
+                  "modified_at": "2026-01-02T03:04:05+00:00"}
+               ], "total_count": 1, "offset": 0}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("box://99"),
+        &SearchQuery::new("report"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    m.assert();
+    assert_eq!(sink.items.len(), 1);
+    assert_eq!(sink.items[0].name, "report.txt");
+    // 結果のパスは `box://{id}`。裸 id のままだと再帰列挙や外部オープンが繋がらない。
+    assert_eq!(sink.items[0].path, PathBuf::from("box://22"));
+}
+
+/// `content:` を指定したときだけ `file_content` を対象に加える。
+#[test]
+fn search_adds_file_content_for_content_queries() {
+    let mut server = Server::new();
+    let m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"content_types=name%2Cfile_content".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"entries": [], "total_count": 0, "offset": 0}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("0"),
+        &SearchQuery::parse_omnibar_text("content:needle"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    m.assert();
+}
+
+/// `total_count` に届くまで offset を進める。1 ページで打ち切ると「見つからない」と誤読される。
+#[test]
+fn search_advances_the_offset_until_total_count() {
+    let mut server = Server::new();
+    let _p1 = server
+        .mock("GET", Matcher::Regex(r"^/search\?.*offset=0$".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [{"type": "file", "id": "1", "name": "a.txt"}],
+                "total_count": 2, "offset": 0}"#,
+        )
+        .create();
+    let _p2 = server
+        .mock("GET", Matcher::Regex(r"^/search\?.*offset=1$".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [{"type": "file", "id": "2", "name": "b.txt"}],
+                "total_count": 2, "offset": 1}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(Path::new("0"), &SearchQuery::new("x"), &mut sink, None)
+        .unwrap();
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["a.txt", "b.txt"]);
+}
+
+/// offset が 10000 を超える要求は Box が 400 で拒否するため、そこで継続カーソルを止める。
+/// 止めないと、件数の多い検索が最後に必ずエラーで終わる。
+///
+/// **`total_count` がまだ残っていると申告している応答**で確かめる。残件が無い応答では、
+/// 通常の打ち切り（`fetched >= total_count`）と区別できず上限の判定を素通りしても緑になる。
+#[tokio::test]
+async fn search_stops_the_cursor_before_the_offset_limit() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/search\?.*offset=10000$".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [{"type": "file", "id": "1", "name": "a.txt"}],
+                "total_count": 50000, "offset": 10000}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let (items, next) = BoxProvider
+        .search_page(
+            &http!(client, url),
+            Path::new("0"),
+            &SearchQuery::new("a"),
+            Some("10000".to_string()),
+        )
+        .await
+        .expect("search_page should succeed");
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        next, None,
+        "offset 上限に達したら継続カーソルを返さないべき（残件があっても）"
+    );
+}
+
+/// **サーバーサイド検索の結果にも「場所」列が出る**（#1301 × #1303）。
+///
+/// Box の検索結果は id しか返さないので `fields=path_collection` を要求し、**起点 id より
+/// 後ろの名前だけ**を繋ぐ。起点自身とその上まで含めると、利用者が見ている場所より上の階層が
+/// 列に出る。起点直下（`None`）・1 段下・起点が見つからない場合、の 3 通りを並べる。
+#[test]
+fn search_results_carry_their_location_relative_to_the_base() {
+    let mut server = Server::new();
+    let m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"fields=[^&]*path_collection".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "1", "name": "direct.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "All Files"}, {"id": "99", "name": "Work"}]}},
+                 {"type": "file", "id": "2", "name": "nested.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "All Files"}, {"id": "99", "name": "Work"},
+                    {"id": "100", "name": "2024"}, {"id": "101", "name": "Q1"}]}},
+                 {"type": "file", "id": "3", "name": "elsewhere.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "All Files"}, {"id": "500", "name": "Other"}]}}
+               ], "total_count": 3, "offset": 0}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("box://99"),
+        &SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    m.assert();
+    let rows: Vec<(String, Option<String>)> = sink
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.name.clone(),
+                i.relative_dir.as_ref().map(|r| r.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            // 起点自身が末尾＝起点直下。起点を含めてしまうと "Work" と出る。
+            ("direct.txt".to_string(), None),
+            ("nested.txt".to_string(), Some("2024/Q1".to_string())),
+            // 起点 id がチェーンに無い。相対にできないので全体を出す。
+            (
+                "elsewhere.txt".to_string(),
+                Some("All Files/Other".to_string())
+            ),
+        ]
+    );
+}
+
+/// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
+#[test]
+fn search_capability_requires_a_needle() {
+    let fs = create_test_fs("https://api.box.com/2.0");
+    let base = Path::new("box://99");
+    assert!(fs.supports_search(base, &SearchQuery::new("report")));
+    assert!(fs.supports_search(base, &SearchQuery::parse_omnibar_text("content:needle")));
+    assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("type:image")));
+    assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("x empty:folders")));
 }

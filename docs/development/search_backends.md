@@ -19,14 +19,19 @@ Domain
   SearchQuery (struct)              src/domain/virtual_path/search_query.rs
     └── term / file_type / modified_since / content / empty_folders と照合ロジック（matcher）
 
+  SearchableFileSystem (trait)      src/domain/file_system.rs
+    └── サーバーサイド検索 API を持つ FS の能力（#1301）。FileSystem::as_searchable() で公開。
+        supports_search(base, query) / search(base, query, sink, cancel)
+
 Infrastructure
   SearchFileSystem                  src/infrastructure/search_filesystem.rs
-    └── base 配下を再帰走査し SearchQuery で照合する検索結果疑似 FS。
+    └── 検索結果疑似 FS。集め方は 2 通り（再帰走査／基底 FS のサーバーサイド検索）。
         基底 FS は Arc<dyn FileSystem> なのでローカルとは限らない。
   RecursiveWalkSearchBackend        src/infrastructure/search_filesystem.rs
     └── 既定バックエンド。絶対ローカル基底を受け、SearchFileSystem を生成。
-  CloudRecursiveWalkSearchBackend   src/infrastructure/search_filesystem.rs
-    └── クラウド基底（#652）。SearchBaseResolver で基底 FS を引いて同じ走査を行う。
+  CloudSearchBackend                src/infrastructure/search_filesystem.rs
+    └── クラウド基底（#652 / #1301）。SearchBaseResolver で基底 FS を引き、その能力宣言に
+        従ってサーバーサイド検索と再帰走査を選ぶ。
   build_search_backends()           src/infrastructure/search_filesystem.rs
     └── バックエンドの登録済みレジストリを構築する（★追加はここに 1 行）。
 
@@ -45,15 +50,25 @@ Application
 2. `SearchSchemeProvider` は `base` と `query` を取り出し、`backends` レジストリを
    **先頭一致**で評価して最初に `supports(base, query)` が真になったバックエンドを選ぶ。
 3. 選んだバックエンドの `create(base, query)` が検索結果の `FileSystem` を生成する。
-   どのバックエンドも対応しなければ、理由を添えた `AppError::SearchUnsupported` を返す
-   （「この場所では検索できない」と「この条件がこの場所では使えない」を文言で区別する）。
+   どのバックエンドも基底を引き受けなければ「この場所では検索できません」の
+   `AppError::SearchUnsupported` になる。
 4. `Navigator` はその `FileSystem` を通じて検索結果を列挙・表示する。
+
+**「この条件がこの場所では使えない」は `create` の中から返す。** 条件の可否は基底 FS の能力
+宣言に尋ねないと分からず、その解決には認証が要る——`supports` で認証状態を見てはならない以上、
+レジストリの段階では決められない。バックエンドは基底ごと引き受け、使えないと分かった時点で
+条件側の `SearchUnsupported` を返す。判定点を 1 つに保つための分担で、呼び出し元が理由を
+推測し直すと実装の宣言と二重管理になる。
 
 ### 能力宣言（supports）
 
 各バックエンドは「対応する基底スキーム」（`base` の種別・絶対性）と「対応するクエリ条件」
-（`query` の内容）の双方を `supports(base, query)` で宣言する。レジストリは登録順の先頭一致で
+（`query` の内容）を `supports(base, query)` で宣言する。レジストリは登録順の先頭一致で
 評価するため、**より特殊なバックエンドを前に、汎用のフォールバックを後ろに**置く。
+
+条件を `supports` で宣言できるのは、**基底 FS を解決しなくても可否が決まるときだけ**。
+クラウドのように「その FS に聞かないと分からない」条件は `supports` では判定できない
+（認証が要るため）。その場合は基底ごと引き受け、`create` の中で判定する（上記データフロー）。
 
 `supports` で**認証状態を見てはならない**。未ログインのクラウドを「非対応」にすると
 「この場所では検索できません」に化け、そのフォルダーを直接開いたときの「ログインしてください」と
@@ -95,14 +110,23 @@ infrastructure 側で行う。暴走防止として次を不一致（スキッ�
 
 ## クラウド基底のバックエンド
 
-### CloudRecursiveWalkSearchBackend（#652）
+### CloudSearchBackend（#652 / #1301）
 
 - **対応する基底**: `VirtualPath::is_cloud()` が真のもの（Google Drive / OneDrive /
   SharePoint / Dropbox / Box）。疑似ルート（`onedrive-root://` 等）は `Physical` なので
   ここには来ない — サービスをまたぐ合成ビューであり、走査の起点にならない。
-- **対応するクエリ条件**: 内容検索（`content=`）**以外**の全種別。
-- **実装**: `SearchBaseResolver` で基底 FS を引き、既定バックエンドと同じ `SearchFileSystem`
-  を生成する。走査ロジックは共通で、違うのは「どの FS を走査するか」だけ。
+- **対応するクエリ条件**: `supports` では全種別（上記「データフロー」参照）。
+- **実装**: `SearchBaseResolver` で基底 FS を引き、**その FS の能力宣言だけで**集め方を選ぶ。
+  1. `as_searchable()` が `Some` で `supports_search(base, query)` も真 →
+     [サーバーサイド検索](#サーバーサイド検索1301)（`SearchFileSystem::with_server_search`）
+  2. そうでなければ[再帰走査](#再帰走査へのフォールバック)（`SearchFileSystem::new`）。
+     このとき `content:` は引き受けられないので `SearchUnsupported` を返す。
+
+### 再帰走査へのフォールバック
+
+基底 FS がサーバーサイド検索を宣言しないとき（Google Drive のサブフォルダー起点、条件を
+検索 API で表現できないとき）は、既定バックエンドと同じ `SearchFileSystem` を生成する。
+走査ロジックは共通で、違うのは「どの FS を走査するか」だけ。
 
 #### なぜクラウド FS でも同じ走査で足りるのか
 
@@ -115,17 +139,15 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 
 #### 内容検索（content:）を引き受けない理由
 
-再帰走査での内容照合は「名前・種類・更新日時の条件を通った全ファイルを 1 件ずつダウンロード
+走査での内容照合は「名前・種類・更新日時の条件を通った全ファイルを 1 件ずつダウンロード
 する」ことを意味し、条件次第でサブツリー全体の転送になる。クラウドの内容検索は各サービスの
-サーバーサイド全文検索で行うべきもので、そちらは別 Issue。`supports` で引き受けないことで、
-条件を黙って落とさず「クラウド上の場所では内容検索に対応していません」と説明できる。
+サーバーサイド全文検索の領分なので、走査へ落ちた場合は引き受けない。条件を黙って落とさず
+「クラウドでは内容検索を使えません」と説明する。
 
 #### 速度特性
 
 1 フォルダーにつき 1 往復の API 呼び出しになる。結果は `push_batch` で逐次表示され、
-キャンセルはフォルダー境界ごとに効く。各サービスのサーバーサイド検索 API による高速化は
-別 Issue（Graph / Dropbox / Box は配下限定検索に対応するが、**Google Drive は `q` で
-サブツリーを限定できない**ため、いずれにせよ再帰走査が残る）。
+キャンセルはフォルダー境界ごとに効く。
 
 #### 結果項目の「場所」（#1303）
 
@@ -154,6 +176,135 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 こと。** 実行経路は現在地の FS へ `as_shell_actionable()` → `as_web_openable()` の順で尋ねるため、
 ローカル基底では 1 つ目で決着して委譲漏れが露見せず、クラウド基底にした瞬間「開く先が無い」に
 なる。
+
+## サーバーサイド検索（#1301）
+
+各クラウドは自前の検索エンドポイントを持ち、多くは本文も索引している。これを使えば
+「1 フォルダーにつき 1 往復」が「1 リクエスト＋ページング」に変わり、同時に内容検索
+（#800 がクラウド分を委譲した分）も成立する。
+
+### 能力の宣言は FS 側にしか置かない
+
+`SearchableFileSystem`（`src/domain/file_system.rs`）を実装した FS が
+`FileSystem::as_searchable()` で公開し、`supports_search(base, query)` で引き受ける条件を
+宣言する。**バックエンド側に「どのサービスが何に対応しているか」の表を置かないこと。**
+実装の宣言と二重管理になって必ずドリフトする。`CloudSearchBackend` はこの答えにのみ従う。
+
+`supports_search` が `base` も受け取るのは、配下限定検索の可否が起点に依存するサービスが
+あるため（下記 Google Drive）。認証状態を見てはならないのは `SearchBackendProvider::supports`
+と同じ。
+
+### サーバーの答えをそのまま信じない
+
+検索 API の語義は `SearchQuery` と一致しない（`type:` の拡張子グループを表現できない、
+`after:` の粒度が違う、語の分かち書きが違う）。そのため `SearchFileSystem` は結果を
+`SearchMatcher::matches` で**再照合してから**表示する（`FilteringSink`）。各 FS の実装は
+「サーバーで絞れるだけ絞る」でよく、絞り切れなくてよい。
+
+内容条件（`content:`）だけは再照合しない。中身の照合はサーバー側の全文索引が答えで、
+確かめ直すと結局「全ファイルをダウンロードする」——サーバーサイド検索を使う理由が消える。
+その代わり、名前が内容語に一致しただけの項目が混ざることがある（自由文 1 つに畳むサービス
+では区別できない）。
+
+### クエリの写像
+
+| サービス | エンドポイント | 配下限定 | 名前 / 内容の分離 | ページング |
+| --- | --- | --- | --- | --- |
+| OneDrive / SharePoint | `…/root:/{path}:/search(q='…')`（`$select` 無し） | 可 | 不可（`q` 1 つ） | `@odata.nextLink` |
+| Dropbox | `files/search_v2` → `files/search/continue_v2` | `options.path` | 不可（`query` 1 つ、`filename_only` で本文の可否だけ切替） | cursor |
+| Box | `GET /2.0/search` | `ancestor_folder_ids` | 不可（`query` 1 つ、`content_types` で対象を切替） | offset（上限 10000） |
+| Google Drive | **引き受けない**（再帰走査のまま） | — | — | — |
+
+自由文が 1 つしかないサービスでは `SearchQuery::server_search_needle()` が送る語を 1 つ選ぶ。
+**内容語を優先**する——名前条件は結果に対して `SearchMatcher` で正確に効かせられるが、内容は
+サーバーに聞くしか確かめる術が無いため。語が 1 つも無い条件（`type:` だけ、`after:` だけ）は
+引き受けない。空の検索語を受け付けるかどうかがサービスごとに違い、「全件返る」と「エラー」の
+どちらにも転ぶためで、この場合は走査へ譲る。
+
+空フォルダー条件（`empty:folders`, #941）はどのサービスの検索 API でも表現できないので、
+`RestCloudFileSystem` / `GraphFileSystem` の双方が宣言の段階で落とす。
+
+### サービス固有の事情
+
+- **Graph（OneDrive / SharePoint）の結果パス組み立ては双子で挙動が違う**（実測 2026-08-08）。
+  検索はドライブ内の任意の深さから項目を返すので親が要るが、検索応答の driveItem は簡略版で、
+  通常の取得（`/items/{id}`）とは返るフィールドが揃っていない。
+
+  | | `parentReference.path` | `webUrl` |
+  | --- | --- | --- |
+  | OneDrive 個人用 | **返る**（`/drive/root:`） | `…/?id=…&cid=…`（ポータル URL。パス形式ではない） |
+  | SharePoint | **返らない**（`driveType`/`driveId`/`id`/`siteId` のみ） | `https://{site}/{library}/{path}` |
+
+  そこで **`path` があればそれ、無ければ `parentReference.id` から `/items/{id}` を 1 回引く**
+  （通常の取得なら `path` が入る）。解決結果はページをまたいでキャッシュするので、往復は
+  「ヒットを含むフォルダーの数」で頭打ちになり、再帰走査（フォルダー数ぶん）より必ず少ない。
+
+  **`webUrl` は使わない。** SharePoint はそのまま使える実 URL を返すこともあるが、拡張子を
+  持たない項目などでは `…/Forms/AllItems.aspx?ID=137` というフォーム URL を返す。これを結果
+  パスにすると、開けないうえに種類列が `ASPX?ID=137` になる（実機で確認）。
+
+  **`$select` も付けない。** `$select=parentReference` を明示しても SharePoint は `path` を
+  返さず、絞る意味が無いうえに材料を落とす危険だけが残る。親を解決できない項目は捨てる——
+  推測でパスを組むと開けも消せもしない項目が並ぶ。
+- **Google Drive はサーバーサイド検索を引き受けない**（`search://` は再帰走査のまま、
+  `content:` も非対応）。理由は 2 つあり、どちらも実測で確定した:
+  1. **配下限定検索ができない。** `q` の `'{id}' in parents` は**直下のみ**で、サブツリーを
+     絞るにはヒットごとに祖先を辿るしかなく、それは高速化の目的を打ち消す。
+  2. **ルート起点でも基底の外へ広がる。** 「マイドライブ全体なら限定が要らない」は誤りで、
+     `files.list` が既定で見る `user` corpus はマイドライブに無い共有アイテム
+     （Shared with me）も含む。通常の列挙も再帰走査も `'root' in parents` から辿るので、
+     サーバーサイド検索だけが基底の外の項目を返す（実機で共有ファイルが 1 件現れた）。
+
+  2 の絞り込みは成立しなかった。`q` に `sharedWithMe = false` を足すと **400 Bad Request**
+  （ドキュメントは `=` / `!=` をサポートと書いているが受け付けない）。`'me' in owners` は
+  200 になり共有ファイルは外れるが、「マイドライブ配下」と**厳密に一致しない**——他人所有で
+  マイドライブに追加したファイルが逆に落ち、走査との不整合が別方向に生まれる。
+
+  **保証できない絞り込みで宣言すると「速いが結果が信用できない検索」になる。** 再帰走査は
+  遅いが基底の外を返さない。ここでは正しさを取る。
+- **Dropbox の全文検索はプラン依存。** Professional / Business 以上でのみ本文が索引され、
+  Basic では `filename_only: false` を送っても名前しか一致しない。プランは API から素直に
+  取れず、取れたとしても「内容検索は使えない」と宣言すれば再帰走査へ落ちて全ファイルの
+  ダウンロードになる——引き受けない理由そのもの。ここでは引き受け、Basic では結果が出ない
+  ことを制約として受け入れる。
+- **Box の offset は 10000 で頭打ち**（超えると 400）。そこで継続カーソルを止める。
+
+### 「場所」列（#1303）はサーバーサイド検索でも出す
+
+所在を決めるのは列挙する側という契約（`FileItem::relative_dir`）は、走査でもサーバーサイド
+検索でも同じ。走査は「降りてきた道」を知っているが、検索は任意の深さから結果が返るので、
+**各クラウド FS の `search` 実装が起点からの相対を載せる**。
+
+| サービス | 所在の材料 |
+| --- | --- |
+| OneDrive / SharePoint | 親の item_path（`parentReference.path` か id 解決で得たもの） |
+| Dropbox | `path_display` の親部分 |
+| Box | `fields=path_collection`（id しか返らないため明示要求が要る）。**起点 id より後ろだけ**を繋ぐ |
+
+相対化は `cloud_primitives::relative_location` に集約している。**境界まで見て切ること**——
+単なる `strip_prefix` だと起点 `Work` が `Workshop` にも前方一致し、存在しない階層（`shop`）が
+所在として出る。起点の外にある所在は切らずにそのまま出す（空にすると起点直下と区別が付かない）。
+
+ここを実装し忘れると、**走査では出ていた列がサーバーサイド検索に切り替わった瞬間に空欄へ
+戻る**。エラーにならないので、結果の件数だけを見ていると気付けない。
+
+### ページ送りと逐次表示
+
+`SearchableFileSystem::search` はページを 1 つ取るたびに `sink` へ流し、キャンセルを見る。
+全ページ揃うまで溜めると逐次表示にならない——再帰走査（#652）が既に持っている性質で、
+サーバーサイドへ移して失うわけにはいかない。
+
+ページ送りを**同期側で回している**のは `ListingSink` が `Send` ではなく、`block_on_async` に
+渡す future へ持ち込めないため。非同期側は「1 ページ取って返す」までを担う
+（`GraphFileSystem::search_page_async` / `CloudProvider::search_page`）。
+
+**Graph の 401 再試行は「そのページだけ」をやり直す。** `next_link` は失敗したページを指した
+ままなので、既に流したページを取り直すことはなく、何ページ目で 401 を受けても重複しない。
+検索全体を最初から実行し直す形（`list_directory` のように全件を溜めてから返す実装）なら重複
+するが、ページ単位で進むこの形では起きない。
+
+一度「まだ 1 件も流していないときだけ再試行する」というガードを入れたが、重複を防ぐ効果は無く
+（そもそも重複しない）、長い検索の途中でトークンが切れた瞬間に refresh されなくなるだけだった。
 
 #### 既知の制限
 
@@ -203,7 +354,7 @@ pub fn build_search_backends(
 ) -> Vec<Arc<dyn SearchBackendProvider>> {
     vec![
         Arc::new(EverythingSearchBackend::new(/* ... */)), // ← 追加（特殊は前へ）
-        Arc::new(CloudRecursiveWalkSearchBackend::new(base_resolver)),
+        Arc::new(CloudSearchBackend::new(base_resolver)),
         Arc::new(RecursiveWalkSearchBackend::new(local_fs)),
     ]
 }
@@ -233,6 +384,30 @@ pub fn build_search_backends(
 返すことを検証する。既定バックエンドのテスト（`recursive_walk_backend_*`）が雛形。所在は
 `results_carry_their_location_relative_to_the_base` /
 `flat_id_cloud_results_carry_their_location` が雛形。
+
+## サーバーサイド検索を新しい FS へ足す手順
+
+既存の FS に検索エンドポイントを生やす場合はバックエンドを増やさない。
+
+1. `SearchableFileSystem` を実装し、`FileSystem::as_searchable()` で公開する。
+   `RestCloudFileSystem<P>` 配下（Dropbox / Box / Google Drive）はこれが済んでいるので、
+   provider の `supports_search` / `search_page` を実装するだけでよい。
+2. テストは `mockito` で **要求 URL / ボディにクエリが正しく写ること**まで固定する。応答側
+   だけを見ると、配下限定のパラメータを落としても「たまたま結果が同じ」で緑になる。ページング
+   の継続と打ち切り条件も同様に、残件があると申告する応答で確かめる。
+3. 実アカウントでの確認は別途必要。モックは「こちらが送る形」しか固定できず、サービスが
+   その構文を受けるかも、**応答に何が入っているかも**分からない。#1301 では
+   `parentReference.path` が返る前提で実装したところ、SharePoint だけが返さず
+   `200 OK` のまま全件 0 件になった。ステータスと件数だけを見ていると気付けないので、
+   最初の疎通では**応答の生ボディまで**見ること。
+
+### 実機検証で分かること・分からないこと
+
+起動時のタブ復元（`config.toml` の `left_tabs` に `search://…` を書く）で検索結果を開くと、
+**`AppError::SearchUnsupported` はトーストにならず「一致する項目はありません」の 0 件表示**に
+なる。バックエンドが引き受けない条件（クラウドの `content:` など）の通知を、この手順では
+確認できない。これは検索に限らない起動時復元の挙動で、走査できない基底（相対パス）でも
+同じ見え方になる。通知そのものは Omnibar から検索したときの経路で出る。
 
 ## 現行仕様との互換
 

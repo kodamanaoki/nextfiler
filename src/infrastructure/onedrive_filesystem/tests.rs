@@ -770,3 +770,34 @@ fn test_personal_overwrite_move_is_unsupported() {
     }
     no_patch.assert();
 }
+
+// ─── サーバーサイド検索の能力境界（#1301）────────────────────────────────
+
+/// **共有リンクを起点にした検索は引き受けない。**
+///
+/// 共有リンク（`1drv.ms` / `/:f:/g/`）の列挙は `list_sharing_url` という別経路で解決して
+/// いて、`resolve_context` はこれらの URL を site/drive へ解けない。引き受けてしまうと、
+/// 列挙は開けるのに検索だけがエラーになる。走査へ譲れば列挙側の解決がそのまま効く。
+#[test]
+fn search_capability_declines_sharing_link_bases() {
+    use crate::domain::file_system::SearchableFileSystem;
+    use crate::domain::virtual_path::SearchQuery;
+
+    let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
+    let q = SearchQuery::new("report");
+    assert!(
+        fs.supports_search(Path::new("https://onedrive.live.com/Documents/Work"), &q),
+        "通常のフォルダー起点は引き受けるべき"
+    );
+    assert!(
+        !fs.supports_search(Path::new("https://1drv.ms/f/c/abc123"), &q),
+        "個人用の短縮共有リンクは引き受けないべき"
+    );
+    assert!(
+        !fs.supports_search(
+            Path::new("https://contoso-my.sharepoint.com/:f:/g/personal/u/AbC"),
+            &q
+        ),
+        "Business の共有リンクも引き受けないべき"
+    );
+}

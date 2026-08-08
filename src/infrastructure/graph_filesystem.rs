@@ -13,11 +13,13 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest,
-    TrashedItem, WebOpenableFileSystem, WritableFileSystem,
+    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
+    SearchableFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::domain::fs_boundary_path::join_child;
+use crate::domain::virtual_path::SearchQuery;
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::cloud_primitives::relative_location;
 use crate::infrastructure::graph_api_utils::{
     self, GraphItem, GraphMonitorResponse, GraphResponse,
 };
@@ -139,6 +141,29 @@ pub struct GraphFileSystem<P: GraphProvider> {
     /// 共有リンク URL → 正規 webUrl のキャッシュ（BackSpace ナビゲーション用）
     pub(crate) sharing_url_cache: RwLock<HashMap<String, String>>,
     pub(crate) provider: P,
+}
+
+/// 検索の 1 ページあたり取得件数。
+const SEARCH_PAGE_SIZE: u32 = 200;
+
+/// `{content_root}/root/search(q='…')` または
+/// `{content_root}/root:/{encoded_item_path}:/search(q='…')` を返す（#1301）。
+///
+/// 検索語は OData の文字列リテラルとして埋め込むため、シングルクォートを 2 個続けて
+/// エスケープしてから URL エンコードする。ここを素通しにすると、`'` を含む検索語で
+/// リテラルが閉じてクエリが壊れる。
+pub(crate) fn search_url(content_root: &str, item_path: &str, needle: &str) -> String {
+    let q = urlencoding::encode(&needle.replace('\'', "''")).into_owned();
+    if item_path.is_empty() {
+        format!("{}/root/search(q='{}')", content_root, q)
+    } else {
+        format!(
+            "{}/root:/{}:/search(q='{}')",
+            content_root,
+            graph_api_utils::encode_item_path_for_api(item_path),
+            q
+        )
+    }
 }
 
 /// `{content_root}/root` または `{content_root}/root:/{encoded_item_path}` を返す。
@@ -329,6 +354,231 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
 
         Ok(items)
+    }
+
+    // ─── search（サーバーサイド検索, #1301）──────────────────────────────
+
+    /// `path` 配下を Graph の `search(q=…)` で検索し、ページごとに `sink` へ流す。
+    ///
+    /// `q` は「filename・メタデータ・**ファイル本文**」を横断する単一の自由文で、条件ごとに
+    /// 分けて渡すことはできない。そのため
+    /// [`search_needle`](crate::domain::virtual_path::SearchQuery::server_search_needle) が選んだ
+    /// 1 語だけをサーバーへ送り、残りの条件（種類・更新日時・名前）は呼び出し元の
+    /// `SearchMatcher` が結果に対して適用する。
+    ///
+    /// **`$select` は付けない。** 検索はドライブ内の任意の深さから項目を返すため結果のパスを
+    /// 組み立てる材料（`parentReference.path` / `webUrl`）が要るが、**どちらが返るかはサービスに
+    /// よって違う**（[`search_result_path`](Self::search_result_path) 参照）。`$select` で絞ると
+    /// 片方しか要求できず、返らなかった側で全件が「置き場所不明」になって静かに 0 件になる。
+    /// 実測では `$select=parentReference` を明示しても SharePoint は `path` を返さなかったので、
+    /// 絞る意味自体が薄い。
+    ///
+    /// **1 ページ分だけ**返す。ページ送りは同期側（[`SearchableFileSystem::search`]）が回す——
+    /// `ListingSink` は `Send` ではなく、`block_on_async` に渡す future へ持ち込めないため。
+    /// 結果としてページごとに `sink` へ流れ、キャンセルもページ境界で効く。
+    async fn search_page_async(
+        &self,
+        path: &Path,
+        needle: &str,
+        next_link: Option<&str>,
+        parent_paths: &mut HashMap<String, String>,
+    ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
+        // 文脈はページごとに引き直す。OneDrive は同期 parse 相当、SharePoint は drive を
+        // キャッシュ済みなので、ページ数分の再解決は実質ただ。
+        let ctx = self.provider.resolve_context(self, path).await?;
+        let item_path = P::item_path(&ctx).to_string();
+        let content_root = P::content_root(self, &ctx);
+        let token = self.get_token()?;
+
+        let url = match next_link {
+            Some(link) => link.to_string(),
+            None => format!(
+                "{}?$top={}",
+                search_url(&content_root, &item_path, needle),
+                SEARCH_PAGE_SIZE,
+            ),
+        };
+
+        log::debug!("[{}::search] GET {}", P::SERVICE_NAME, url);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        log::debug!("[{}::search] status {}", P::SERVICE_NAME, response.status());
+
+        // 一覧と同じく、SharePoint は 401 を同期ラッパー側で force_refresh するため
+        // check_graph_response の手前で Unauthorized に落とす。
+        if P::should_refresh_on_unauthorized()
+            && response.status() == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(AppError::Unauthorized);
+        }
+
+        let response =
+            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
+                .await?;
+        let json: GraphResponse<GraphItem> = response
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        let received = json.value.len();
+        let mut items = Vec::with_capacity(received);
+        // 「場所」列（#1303）はフォルダー単位で 1 本作って使い回す。大量ヒットでも確保が
+        // ヒット件数ではなくフォルダー数で済む（走査経路と同じ考え方）。
+        let mut locations: HashMap<String, Option<Arc<str>>> = HashMap::new();
+        for gi in json.value {
+            // 置き場所を決められない項目は捨てる。推測でパスを組み立てると、開けも消せも
+            // しない項目が結果に並ぶ。
+            let Some(parent_item_path) = self
+                .resolve_search_parent(&content_root, gi.parent_reference.as_ref(), parent_paths)
+                .await?
+            else {
+                continue;
+            };
+            let full_item_path = if parent_item_path.is_empty() {
+                gi.name.clone()
+            } else {
+                format!("{}/{}", parent_item_path, gi.name)
+            };
+            let path = P::build_result_path(&ctx, &full_item_path);
+            let file_type = if gi.folder.is_some() {
+                FileType::Directory
+            } else {
+                FileType::File
+            };
+            let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
+                .ok()
+                .map(SystemTime::from);
+            let relative_dir = locations
+                .entry(parent_item_path.clone())
+                .or_insert_with(|| {
+                    // 所在の照合は FS の名前規則に従う。起点はユーザー入力由来、親は
+                    // サーバーの canonical 表記由来で、同じフォルダーでも大小がずれる。
+                    let rel = relative_location(
+                        &item_path,
+                        &parent_item_path,
+                        <Self as FileSystem>::name_equivalence(self),
+                    );
+                    (!rel.is_empty()).then(|| Arc::from(rel.as_str()))
+                })
+                .clone();
+            items.push(
+                FileItem::new(gi.name, path, file_type, gi.size, last_modified, 0)
+                    .with_relative_dir(relative_dir),
+            );
+        }
+        log::debug!(
+            "[{}::search] {} of {} hits placed (next_link={})",
+            P::SERVICE_NAME,
+            items.len(),
+            received,
+            json.next_link.is_some()
+        );
+        Ok((items, json.next_link))
+    }
+
+    /// 検索ヒットの親フォルダーを、ドライブルート起点の item_path へ解決する（#1301）。
+    /// 決められなければ `None`（呼び出し元はその項目を捨てる）。
+    ///
+    /// **検索応答の `parentReference` は簡略版**（実測 2026-08-08）。個人用 OneDrive は
+    /// `path` を返すが、SharePoint は `driveType` / `driveId` / `id` / `siteId` しか返さない。
+    /// `path` があればそれで決まり、無ければ `id` を手掛かりに `/items/{id}` を 1 回引く
+    /// （通常の driveItem 取得なら `parentReference.path` が入る）。
+    ///
+    /// **`webUrl` は使わない。** SharePoint はそのまま使える実 URL を返すこともあるが、
+    /// 拡張子を持たない項目などでは `…/Forms/AllItems.aspx?ID=137` というフォーム URL を
+    /// 返す。これを結果パスにすると、開けないうえに種類列が `ASPX?ID=137` になる（実機で確認）。
+    ///
+    /// 解決結果は `parent_paths` にキャッシュする。往復は「ヒットを含むフォルダーの数」で
+    /// 頭打ちになり、再帰走査（フォルダー数ぶん）より必ず少ない。
+    ///
+    /// **落とすのは「その親が本当に無い」ときだけ**（`Ok(None)`）。SharePoint ではヒットごとに
+    /// この GET が要るので、トークン失効・通信障害・429/5xx まで `None` に畳むと、認証や API の
+    /// 障害が「成功扱いの 0 件 / 部分結果」に化け、401 のリフレッシュ経路にも入らない。
+    /// 404 以外は `Err` で上位へ返す。
+    async fn resolve_search_parent(
+        &self,
+        content_root: &str,
+        parent: Option<&graph_api_utils::GraphParentReference>,
+        parent_paths: &mut HashMap<String, String>,
+    ) -> Result<Option<String>, AppError> {
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        if let Some(from_path) = parent
+            .path
+            .as_deref()
+            .and_then(graph_api_utils::item_path_from_parent_reference)
+        {
+            return Ok(Some(from_path));
+        }
+        let Some(id) = parent.id.as_deref() else {
+            return Ok(None);
+        };
+        if let Some(cached) = parent_paths.get(id) {
+            return Ok(Some(cached.clone()));
+        }
+        match self.item_path_by_id(content_root, id).await {
+            Ok(resolved) => {
+                parent_paths.insert(id.to_string(), resolved.clone());
+                Ok(Some(resolved))
+            }
+            // 親が消えている（他の端末で削除された等）。この項目だけ落として走査を続ける。
+            Err(AppError::PathNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// driveItem id から、ドライブルート起点の item_path（デコード済み）を引く（#1301）。
+    /// ドライブルート自身は空文字。
+    async fn item_path_by_id(&self, content_root: &str, id: &str) -> Result<String, AppError> {
+        let token = self.get_token()?;
+        let url = format!("{}/items/{}", content_root, id);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        // 検索リクエストと同じ扱いにする。ここで潰すと、SharePoint の 401 が
+        // 「親を置けない項目」に化けて refresh 経路へ届かない。
+        if P::should_refresh_on_unauthorized()
+            && response.status() == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(AppError::Unauthorized);
+        }
+        // 「本当に消えた親」だけを呼び出し元が区別できるようにする。
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::PathNotFound(url));
+        }
+        let response =
+            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
+                .await?;
+        let gi: GraphItem = response
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        // ルート自身には `parentReference.path` が無い（親がいない）。item_path は空。
+        let Some(grandparent) = gi
+            .parent_reference
+            .as_ref()
+            .and_then(|p| p.path.as_deref())
+            .and_then(graph_api_utils::item_path_from_parent_reference)
+        else {
+            return Ok(String::new());
+        };
+        Ok(if grandparent.is_empty() {
+            gi.name
+        } else {
+            format!("{}/{}", grandparent, gi.name)
+        })
     }
 
     // ─── get_item ────────────────────────────────────────────────────────
@@ -860,6 +1110,14 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         Some(self)
     }
 
+    /// Graph の `search(q=…)` によるサーバーサイド検索に対応する（#1301）。
+    ///
+    /// OneDrive / SharePoint とも同じエンドポイントを持ち、`q` は本文も対象にするため、
+    /// 双子で共通に公開できる。
+    fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
+        Some(self)
+    }
+
     /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する
     /// （#857 / #858）。Graph 双子はすべてブラウザ用 URL を用意できるため無条件に公開し、
     /// Office 直リンクを持つかどうかは `document_url()` 側で判断する。
@@ -910,6 +1168,79 @@ impl<P: GraphProvider> WebOpenableFileSystem for GraphFileSystem<P> {
 
     fn document_url(&self, path: &Path) -> Result<String, AppError> {
         self.provider.document_url(self, path)
+    }
+}
+
+// ─── SearchableFileSystem 実装（#1301）───────────────────────────────────
+
+impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
+    /// 配下限定検索（`/root:/{path}:/search(q=…)`）に対応するので、起点は基本的に問わない。
+    ///
+    /// 引き受けないのは 3 つ:
+    /// - 検索語が 1 語も無いとき（`type:` や `after:` だけ）。`q=''` の扱いはサービス仕様が
+    ///   あいまいで、「全件返る」と「エラー」のどちらにも転ぶ。走査へ譲る。
+    /// - 空フォルダー条件。配下の再帰的な構成を見ないと決まらず、検索 API では表現できない。
+    /// - **共有リンク（`1drv.ms` / `/:f:/s/` 等）の起点。** 列挙は
+    ///   [`GraphProvider::list_sharing_url`] という別経路で解決しており、`resolve_context` は
+    ///   これらの URL を site/drive へ解けない。走査へ譲れば列挙側の解決がそのまま効く。
+    fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
+        !P::is_sharing_url(&base.to_string_lossy())
+            && !query.empty_folders
+            && query.server_search_needle().is_some()
+    }
+
+    fn search(
+        &self,
+        base: &Path,
+        query: &SearchQuery,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        let needle = query
+            .server_search_needle()
+            .ok_or_else(|| P::make_error("search requires a term or content needle".to_string()))?;
+
+        // 親フォルダーの解決結果はページをまたいで使い回す（同じフォルダーを何度も引かない）。
+        let mut parent_paths: HashMap<String, String> = HashMap::new();
+        let mut next_link: Option<String> = None;
+        loop {
+            check_cancellation(cancel)?;
+            let page = block_on_async(self.search_page_async(
+                base,
+                needle,
+                next_link.as_deref(),
+                &mut parent_paths,
+            ))?;
+            // 一覧と同じく、401 は block_in_place を使わない同期コンテキストでリフレッシュして
+            // 1 度だけ再試行する（SharePoint のみ）。
+            //
+            // **再試行は「そのページだけ」をやり直す。** `next_link` は失敗したページを指した
+            // ままなので、既に流したページを取り直すことはなく、何ページ目で 401 を受けても
+            // 重複しない。検索全体を最初から実行し直す形（`list_directory` のように全件を
+            // 溜めてから返す実装）なら重複するが、ここはページ単位で進むためその心配が無い。
+            // 「まだ 1 件も流していないときだけ再試行する」というガードを一度入れたが、長い
+            // 検索の途中でトークンが切れた瞬間に refresh されなくなるだけで、過剰だった。
+            let (items, next) = match page {
+                Err(AppError::Unauthorized) if P::should_refresh_on_unauthorized() => {
+                    self.auth_service.force_refresh()?;
+                    block_on_async(self.search_page_async(
+                        base,
+                        needle,
+                        next_link.as_deref(),
+                        &mut parent_paths,
+                    ))??
+                }
+                other => other?,
+            };
+
+            if !items.is_empty() {
+                sink.push_batch(items);
+            }
+            match next {
+                Some(link) => next_link = Some(link),
+                None => return Ok(()),
+            }
+        }
     }
 }
 

@@ -7,6 +7,7 @@
 //! だけを差し込む。
 
 use crate::domain::error::AppError;
+use crate::domain::file_system::NameEquivalence;
 use std::future::Future;
 use std::io::{self, Read};
 use std::sync::mpsc;
@@ -182,4 +183,44 @@ pub fn display_name_at(names: Option<&[String]>, i: usize, fallback: &str) -> St
         .and_then(|n| n.get(i))
         .cloned()
         .unwrap_or_else(|| fallback.to_string())
+}
+
+/// 所在フォルダーのパスを、検索起点から見た相対表示パスへ直す（#1301 / #1303）。
+/// 起点直下なら空文字（「場所」列は空欄）。
+///
+/// サーバーサイド検索は結果を任意の深さから返すので、走査のように「降りてきた道」を
+/// 持っていない。代わりにサービスが返す所在（Graph の item_path、Dropbox の `path_display`）
+/// から起点ぶんを落として相対にする。区切りは `/` を前提（クラウドの表記）。
+///
+/// **セグメント単位で照合する。** 文字列の `strip_prefix` だと起点 `Work` が `Workshop` にも
+/// 前方一致し、別フォルダーの所在が `hop/...` という存在しない階層として出る。バイト位置で
+/// 切る実装は非 ASCII 名で UTF-8 境界を割る危険もある。
+///
+/// **照合は `equivalence` に委ねる。** 起点はユーザー入力や保存済みパス由来、所在はサービスの
+/// canonical / display 表記由来で、**同じフォルダーでも大小がずれる**。OneDrive / SharePoint /
+/// Dropbox は [`NameEquivalence::IgnoreCase`] なので、起点 `/work` に対して応答が `/Work/Sub`
+/// でも同じ場所——ここを大小区別で比べると相対化に失敗し、所在が `Sub` ではなく `Work/Sub`
+/// に、直下なら空欄ではなく `Work` になる。
+///
+/// **表示は元の `parent` から切り出す。** 比較のために畳んだキーをそのまま見せると、利用者が
+/// パンくずで見ている表記と列の表記が食い違う。
+///
+/// 起点の外にある所在は切らずにそのまま返す。基底からの相対にはできないが、「どこにあるか」
+/// は正しく伝わる（空文字にすると起点直下と区別が付かなくなる）。
+pub fn relative_location(base: &str, parent: &str, equivalence: NameEquivalence) -> String {
+    let base_segs: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    let parent_segs: Vec<&str> = parent.split('/').filter(|s| !s.is_empty()).collect();
+    if base_segs.is_empty() {
+        return parent_segs.join("/");
+    }
+    let under_base = parent_segs.len() >= base_segs.len()
+        && base_segs
+            .iter()
+            .zip(&parent_segs)
+            .all(|(b, p)| equivalence.name_key(b) == equivalence.name_key(p));
+    if under_base {
+        parent_segs[base_segs.len()..].join("/")
+    } else {
+        parent_segs.join("/")
+    }
 }

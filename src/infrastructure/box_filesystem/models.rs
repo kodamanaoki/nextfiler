@@ -27,6 +27,19 @@ pub struct BoxEntry {
     /// 親フォルダー（resolve_virtual_path で親チェーンを補完するために使う）。
     #[serde(default)]
     pub parent: Option<BoxParent>,
+    /// ルートからこの項目の親までの祖先チェーン（#1301 の「場所」列）。
+    ///
+    /// 検索結果は任意の深さから返るため、`parent` 1 段だけでは所在を組み立てられない。
+    /// `fields=path_collection` を要求したときだけ入る。
+    #[serde(default)]
+    pub path_collection: Option<BoxPathCollection>,
+}
+
+/// `path_collection`。`entries` はルートから順に並ぶ（末尾が直接の親）。
+#[derive(Deserialize, Debug, Clone)]
+pub struct BoxPathCollection {
+    #[serde(default)]
+    pub entries: Vec<BoxParent>,
 }
 
 /// Box アイテムの親フォルダー参照。
@@ -48,6 +61,18 @@ pub struct BoxFolderItems {
     pub offset: u64,
     #[serde(default)]
     pub limit: u64,
+}
+
+/// `GET /2.0/search` のレスポンス（#1301）。形は `/folders/{id}/items` と同じ
+/// offset/limit ページネーションだが、`entries` に任意の深さの項目が並ぶ。
+#[derive(Deserialize, Debug)]
+pub struct BoxSearchResults {
+    #[serde(default)]
+    pub entries: Vec<BoxEntry>,
+    #[serde(default)]
+    pub total_count: u64,
+    #[serde(default)]
+    pub offset: u64,
 }
 
 /// simple upload（`POST /files/content` ／ `/files/{id}/content`）のレスポンス。

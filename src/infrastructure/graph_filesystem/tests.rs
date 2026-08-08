@@ -15,6 +15,7 @@
 //! （#705 で実測）。
 
 use super::*;
+use crate::domain::file_system::VecSink;
 use crate::infrastructure::upload_config::SESSION_CHUNK_SIZE;
 use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};
@@ -522,4 +523,292 @@ fn open_read_surfaces_error_status_on_first_read() {
         "サービス名と応答本文がエラーに載るべき: {}",
         msg
     );
+}
+
+// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+
+/// フィクスチャが申告する更新時刻（`2026-01-02T03:04:05Z`）の UNIX 秒。
+const HIT_MODIFIED_EPOCH: u64 = 1_767_323_045;
+
+/// 検索結果 1 件分の driveItem。`parent` は `parentReference.path` にそのまま載る。
+fn search_hit(name: &str, parent: &str) -> String {
+    format!(
+        r#"{{"id": "1", "name": "{name}", "size": 7,
+             "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+             "parentReference": {{ "path": "{parent}" }}}}"#
+    )
+}
+
+/// 検索は `…/root:/{item_path}:/search(q='…')` を叩く。
+///
+/// **`$select` は付けない。** 結果パスの材料（`parentReference.path` / `webUrl`）はサービスに
+/// よって返る側が違うので、絞ると返らなかった側で全件が捨てられる。実測では
+/// `$select=parentReference` を明示しても SharePoint は `path` を返さなかった。
+#[test]
+fn search_requests_the_subtree_endpoint() {
+    let mut server = Server::new();
+    let m = server
+        .mock(
+            "GET",
+            Matcher::Regex(
+                r"^/drives/testdrive/root:/folder:/search\(q='report'\)\?\$top=200$".to_string(),
+            ),
+        )
+        .match_header("authorization", &format!("Bearer {}", TEST_TOKEN) as &str)
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [{}]}}"#,
+            search_hit("report.txt", "/drives/testdrive/root:/folder/Sub")
+        ))
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("folder"),
+        &SearchQuery::new("report"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    m.assert();
+    assert_eq!(sink.items.len(), 1);
+    assert_eq!(sink.items[0].name, "report.txt");
+    // 結果のパスは `parentReference.path` から復元した item_path。ここを取り違えると
+    // 型は通るのに開けない項目になる。
+    assert_eq!(sink.items[0].path, PathBuf::from("folder/Sub/report.txt"));
+    assert_eq!(sink.items[0].size, 7);
+    assert_eq!(sink.items[0].file_type, FileType::File);
+    assert_eq!(
+        sink.items[0].last_modified,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(HIT_MODIFIED_EPOCH))
+    );
+}
+
+/// ドライブルート起点では `…/root/search(q='…')`（`root:` 形式ではない）。
+/// ルート直下の項目は `parentReference.path` が `root:` で終わり、item_path は名前だけになる。
+#[test]
+fn search_from_drive_root_uses_the_root_endpoint() {
+    let mut server = Server::new();
+    let m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/drives/testdrive/root/search\(q='memo'\)".to_string()),
+        )
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [{}]}}"#,
+            search_hit("memo.txt", "/drives/testdrive/root:")
+        ))
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(Path::new(""), &SearchQuery::new("memo"), &mut sink, None)
+        .expect("ルート起点の検索も成功するべき");
+
+    m.assert();
+    assert_eq!(sink.items[0].path, PathBuf::from("memo.txt"));
+}
+
+/// `@odata.nextLink` があれば続きを取りに行き、**ページごとに** sink へ流す。
+/// 全ページ揃うまで溜めると逐次表示にならない。
+#[test]
+fn search_follows_next_link_and_pushes_each_page() {
+    /// バッチの区切りを保持する sink。1 回で全部来たのか、ページごとに来たのかを見る。
+    #[derive(Default)]
+    struct BatchSink {
+        batches: Vec<Vec<String>>,
+    }
+    impl ListingSink for BatchSink {
+        fn push_batch(&mut self, items: Vec<FileItem>) {
+            self.batches
+                .push(items.into_iter().map(|i| i.name).collect());
+        }
+    }
+
+    let mut server = Server::new();
+    let base = server.url();
+    let _p1 = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/drives/testdrive/root:/folder:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [{}], "@odata.nextLink": "{}/page2"}}"#,
+            search_hit("a.txt", "/drives/testdrive/root:/folder"),
+            base
+        ))
+        .create();
+    // nextLink には `$select` が補われる（`next_link_keeps_the_parent_reference_select`）ため、
+    // パス完全一致ではなく前方一致で受ける。
+    let _p2 = server
+        .mock("GET", Matcher::Regex(r"^/page2".to_string()))
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [{}]}}"#,
+            search_hit("b.txt", "/drives/testdrive/root:/folder")
+        ))
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = BatchSink::default();
+    fs.search(Path::new("folder"), &SearchQuery::new("x"), &mut sink, None)
+        .unwrap();
+
+    assert_eq!(
+        sink.batches,
+        vec![vec!["a.txt".to_string()], vec!["b.txt".to_string()]],
+        "ページごとに push するべき"
+    );
+}
+
+/// 親が分からない項目は捨てる。`parentReference` を欠く応答（他ドライブの `remoteItem` 等）で
+/// パスを推測すると、開けも消せもしない項目が結果に並ぶ。
+#[test]
+fn search_drops_items_without_a_resolvable_parent() {
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/drives/testdrive/root:/folder:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [
+                {{"id": "1", "name": "orphan.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z"}},
+                {{"id": "2", "name": "elsewhere.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {{ "path": "/drives/other/items/xyz" }}}},
+                {}
+            ]}}"#,
+            search_hit("ok.txt", "/drives/testdrive/root:/folder")
+        ))
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(Path::new("folder"), &SearchQuery::new("x"), &mut sink, None)
+        .unwrap();
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["ok.txt"]);
+}
+
+/// `parentReference.path` はパーセントエンコードされて返る。デコードせずに繋ぐと
+/// `My%20Docs/a.txt` という実在しないパスになり、開くことも消すこともできない。
+#[test]
+fn search_decodes_percent_encoded_parent_paths() {
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/drives/testdrive/root:/folder:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [{}]}}"#,
+            search_hit("a.txt", "/drives/testdrive/root:/My%20Docs")
+        ))
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(Path::new("folder"), &SearchQuery::new("a"), &mut sink, None)
+        .unwrap();
+
+    assert_eq!(sink.items[0].path, PathBuf::from("My Docs/a.txt"));
+}
+
+/// **`webUrl` は結果パスに使わない**（#1301）。
+///
+/// SharePoint はそのまま使える実 URL を返すこともあるが、拡張子を持たない項目などでは
+/// `…/Forms/AllItems.aspx?ID=137` というフォーム URL を返す。これを結果パスにすると、開けない
+/// うえに種類列が `ASPX?ID=137` になる（実機で確認）。親を辿れない項目は捨てる。
+#[test]
+fn search_never_falls_back_to_the_web_url() {
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/drives/testdrive/root:/folder:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [
+                {{"id": "1", "name": "New File", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "webUrl": "https://example.invalid/Shared%20Documents/Forms/AllItems.aspx?ID=137"}},
+                {}
+            ]}}"#,
+            search_hit("ok.txt", "/drives/testdrive/root:/folder")
+        ))
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(Path::new("folder"), &SearchQuery::new("x"), &mut sink, None)
+        .unwrap();
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["ok.txt"]);
+}
+
+/// 検索語のシングルクォートは OData のリテラル境界。素通しにするとクエリが壊れるので
+/// 2 個続けてエスケープしてから URL エンコードする。
+#[test]
+fn search_escapes_single_quotes_in_the_needle() {
+    assert_eq!(
+        search_url("https://x/drives/d", "", "it's"),
+        "https://x/drives/d/root/search(q='it%27%27s')"
+    );
+}
+
+/// `content:` はそのまま検索語としてサーバーへ渡る（`q` は本文も対象にする）。
+/// 名前条件と併記されたときは**内容語を優先**する——名前は結果に対して正確に効かせられるが、
+/// 内容はサーバーに聞くしか確かめる術が無い。
+#[test]
+fn search_sends_the_content_needle_when_both_are_given() {
+    let mut server = Server::new();
+    let m = server
+        .mock("GET", Matcher::Regex(r"search\(q='needle'\)".to_string()))
+        .with_status(200)
+        .with_body(r#"{"value": []}"#)
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("folder"),
+        &SearchQuery::parse_omnibar_text("report content:needle"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    m.assert();
+}
+
+/// 能力宣言の境界。検索語が 1 語も無い条件と空フォルダー条件は引き受けない
+/// （前者は `q=''` の扱いがサービス仕様であいまい、後者は検索 API で表現できない）。
+#[test]
+fn search_capability_declines_queries_it_cannot_express() {
+    let fs = test_fs("http://localhost");
+    let base = Path::new("folder");
+    assert!(fs.supports_search(base, &SearchQuery::new("report")));
+    assert!(fs.supports_search(base, &SearchQuery::parse_omnibar_text("content:needle")));
+    // 種類・更新日時だけでは送る語が無い。
+    assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("type:image")));
+    assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("after:2026-01-01")));
+    // 空フォルダーは配下の再帰的な構成を見ないと決まらない。
+    assert!(!fs.supports_search(
+        base,
+        &SearchQuery::parse_omnibar_text("report empty:folders")
+    ));
 }

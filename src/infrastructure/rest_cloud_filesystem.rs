@@ -25,9 +25,9 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo,
-    TransferDest, TrashedItem, WritableFileSystem,
+    SearchableFileSystem, TransferDest, TrashedItem, WritableFileSystem,
 };
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -72,6 +72,38 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         parent: &'a Path,
         cursor: Option<String>,
     ) -> impl Future<Output = Result<(Vec<FileItem>, Option<String>), AppError>> + Send + 'a;
+
+    /// サーバーサイド検索（#1301）で `base` 起点の `query` を引き受けられるか。既定 `false`
+    /// （＝検索 API を実装していない provider は再帰走査のまま）。
+    ///
+    /// **`base` も見る**のは、配下限定検索の可否が起点に依存する provider があるため。
+    /// Google Drive の `q` は `'{id}' in parents`（直下のみ）しか書けず、サブツリーを限定
+    /// できない——ドライブルート起点のときだけ「限定不要」として成立する。
+    ///
+    /// 表現できない条件では偽を返すこと（黙って落とさない）。詳細は
+    /// [`SearchableFileSystem::supports_search`] を参照。
+    ///
+    /// [`SearchableFileSystem::supports_search`]:
+    ///     crate::domain::file_system::SearchableFileSystem::supports_search
+    fn supports_search(&self, _base: &Path, _query: &SearchQuery) -> bool {
+        false
+    }
+
+    /// 検索結果を 1 ページ取得する（#1301）。カーソルの意味は
+    /// [`list_page`](Self::list_page) と同じ。
+    ///
+    /// [`supports_search`](Self::supports_search) が真を返した組み合わせでのみ呼ばれる。
+    /// 既定は「実装していない」を表すエラーで、`supports_search` を偽のままにしておけば
+    /// 呼ばれることはない。
+    fn search_page<'a>(
+        &'a self,
+        _http: &'a CloudHttp<'a>,
+        _base: &'a Path,
+        _query: &'a SearchQuery,
+        _cursor: Option<String>,
+    ) -> impl Future<Output = Result<(Vec<FileItem>, Option<String>), AppError>> + Send + 'a {
+        async { Err(AppError::Unsupported) }
+    }
 
     /// 単一アイテムのメタデータを取得する。
     fn get_metadata<'a>(
@@ -746,6 +778,12 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         Some(self)
     }
 
+    /// サーバーサイド検索に対応する（#1301）。実際に引き受けるかは provider の
+    /// [`CloudProvider::supports_search`] 次第で、偽なら呼び出し元は再帰走査へ落ちる。
+    fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
+        Some(self)
+    }
+
     /// OS シェルで直接実行できない代わりに、ブラウザ経由の外部オープンに対応する（#858）。
     /// 実際に URL を出せるかは provider の [`CloudProvider::browser_url`] 次第で、
     /// 出せない場合は実行時に「開く先が無い」旨が通知される。
@@ -765,6 +803,53 @@ impl<P: CloudProvider> crate::domain::file_system::WebOpenableFileSystem
 {
     fn browser_url(&self, path: &Path) -> Result<String, AppError> {
         self.provider.browser_url(self, path)
+    }
+}
+
+// ─── SearchableFileSystem トレイト実装（#1301）────────────────────────────
+
+impl<P: CloudProvider> SearchableFileSystem for RestCloudFileSystem<P> {
+    fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
+        // 空フォルダー条件（#941）は配下の再帰的な構成を見ないと決まらず、どのサービスの
+        // 検索 API でも表現できない。provider の宣言以前にここで落とす。
+        !query.empty_folders && self.provider.supports_search(base, query)
+    }
+
+    /// ページを 1 つ取るたびに `sink` へ流し、キャンセルを見る。
+    ///
+    /// 全ページを溜めてから返す [`list_all`](RestCloudFileSystem::list_all) と違うのは、検索が
+    /// 「いつ終わるか分からない長い列挙」だから。逐次表示とページ境界でのキャンセルは
+    /// 再帰走査（#652）が既に持っている性質で、サーバーサイドへ移して失うわけにはいかない。
+    ///
+    /// ページごとに `block_on_async` を回すのは、`ListingSink` が `Send` ではなく非同期
+    /// ブロックへ持ち込めないため。トークンもページごとに取り直すが、`get_token()` は
+    /// キャッシュ済みトークンを返すだけなので往復は増えない。
+    fn search(
+        &self,
+        base: &Path,
+        query: &SearchQuery,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        let mut cursor: Option<String> = None;
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(AppError::OperationCancelled);
+            }
+            let (items, next) = block_on_async(async {
+                let token = self.get_token()?;
+                let http = self.http(&token);
+                self.provider.search_page(&http, base, query, cursor).await
+            })??;
+
+            if !items.is_empty() {
+                sink.push_batch(items);
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => return Ok(()),
+            }
+        }
     }
 }
 

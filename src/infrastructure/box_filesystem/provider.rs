@@ -1,7 +1,9 @@
-use super::models::{BoxEntry, BoxFolderItems, BoxUploadResult, BoxUploadSession, ROOT_ID};
+use super::models::{
+    BoxEntry, BoxFolderItems, BoxSearchResults, BoxUploadResult, BoxUploadSession, ROOT_ID,
+};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, NameEquivalence};
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
@@ -22,6 +24,16 @@ const ITEM_FIELDS: &str = "id,name,type,size,modified_at";
 const FIELDS_WITH_PARENT: &str = "id,name,type,size,modified_at,parent";
 /// 1 ページあたりの取得件数（Box の上限）。
 const PAGE_LIMIT: u64 = 1000;
+/// 検索（#1301）で要求するフィールド。
+///
+/// 一覧と違い **`path_collection` を足す**。検索は任意の深さから項目を返すので、
+/// 「場所」列（#1303）に出す所在を `parent` 1 段だけでは組み立てられない。
+const SEARCH_FIELDS: &str = "id,name,type,size,modified_at,path_collection";
+
+/// 検索（#1301）の 1 ページあたり取得件数。`/search` の上限は 200 で、一覧の 1000 より小さい。
+const SEARCH_PAGE_LIMIT: u64 = 200;
+/// 検索の offset 上限。これを超える要求は Box が 400 で拒否する。
+const SEARCH_MAX_OFFSET: u64 = 10_000;
 
 // ─── HTTP ユーティリティ ──────────────────────────────────────────────────────
 
@@ -198,6 +210,30 @@ async fn get_box_folder(http: &CloudHttp<'_>, id: &str) -> Result<BoxEntry, AppE
 
 // ─── CloudProvider 実装 ──────────────────────────────────────────────────────
 
+/// 検索ヒットの所在を、検索起点から見た相対表示パスへ組む（#1301 / #1303）。
+/// 起点直下なら `None`（「場所」列は空欄）。
+///
+/// Box の検索結果は id しか返さず、`path_collection`（ルートから直接の親まで）が唯一の
+/// 手掛かり。**起点 id より後ろの名前だけ**を繋ぐ——起点自身とその上を含めると、利用者が
+/// 見ている場所より上の階層まで列に出る。
+///
+/// 起点 id が見つからない場合（`ancestor_folder_ids` の外から返った等）は、チェーン全体を
+/// ルートから繋いだものを所在にする。相対にはできないが「どこにあるか」は正しく伝わる。
+fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<Arc<str>> {
+    let entries = &entry.path_collection.as_ref()?.entries;
+    let start = entries
+        .iter()
+        .position(|p| p.id == base_id)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let names: Vec<&str> = entries[start.min(entries.len())..]
+        .iter()
+        .map(|p| p.name.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    (!names.is_empty()).then(|| Arc::from(names.join("/").as_str()))
+}
+
 /// Box 固有点を実装する provider。
 ///
 /// Box はフラット id 系（`box://{id}`、ルート `"0"`）で、id だけでは file/folder を判別
@@ -253,6 +289,78 @@ impl CloudProvider for BoxProvider {
         let items: Vec<FileItem> = page.entries.iter().map(|e| e.to_file_item()).collect();
         let fetched = page.offset + page.entries.len() as u64;
         let next = if page.entries.is_empty() || fetched >= page.total_count {
+            None
+        } else {
+            Some(fetched.to_string())
+        };
+        Ok((items, next))
+    }
+
+    /// `GET /2.0/search` は `ancestor_folder_ids` で配下限定検索ができるので、起点は問わない。
+    fn supports_search(&self, _base: &Path, query: &SearchQuery) -> bool {
+        query.server_search_needle().is_some()
+    }
+
+    /// 検索の 1 ページ（offset ページネーション）。
+    ///
+    /// **`content_types` を内容条件の有無で切り替える。** 既定は名前・説明・本文・コメント・
+    /// タグの全部が対象で、名前だけの検索でも本文一致が混ざる。名前条件は `SearchMatcher` で
+    /// 再照合されるため誤って出ることはないが、無駄な往復とページ送りが増える。
+    ///
+    /// **offset は 10000 で頭打ち**（超えると Box が 400 を返す）。そこまで来たら打ち切る——
+    /// 400 を出して検索全体を失敗させるより、取れた分を返して止まるほうが実害が小さい。
+    async fn search_page<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        base: &'a Path,
+        query: &'a SearchQuery,
+        cursor: Option<String>,
+    ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
+        let offset: u64 = cursor.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let needle = query.server_search_needle().unwrap_or_default();
+        let content_types = if query.content.is_empty() {
+            "name"
+        } else {
+            "name,file_content"
+        };
+
+        let url = format!(
+            "{}/search?query={}&ancestor_folder_ids={}&content_types={}&fields={}&limit={}&offset={}",
+            http.base_url,
+            urlencoding::encode(needle),
+            urlencoding::encode(&extract_file_id(base)),
+            urlencoding::encode(content_types),
+            urlencoding::encode(SEARCH_FIELDS),
+            SEARCH_PAGE_LIMIT,
+            offset,
+        );
+        let resp = http
+            .client
+            .get(&url)
+            .bearer_auth(http.token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        let resp = check_box_response(resp, "search").await?;
+        let page: BoxSearchResults = resp
+            .json()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))?;
+
+        let base_id = extract_file_id(base);
+        let items: Vec<FileItem> = page
+            .entries
+            .iter()
+            .map(|e| {
+                let item = e.to_file_item();
+                item.with_relative_dir(search_relative_dir(e, &base_id))
+            })
+            .collect();
+        let fetched = page.offset + page.entries.len() as u64;
+        let next = if page.entries.is_empty()
+            || fetched >= page.total_count
+            || fetched > SEARCH_MAX_OFFSET
+        {
             None
         } else {
             Some(fetched.to_string())

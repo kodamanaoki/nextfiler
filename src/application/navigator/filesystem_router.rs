@@ -988,12 +988,18 @@ mod tests {
         );
     }
 
-    /// クラウド基底の内容検索（`content:`）は、条件を黙って落とさずに非対応として返る（#652）。
+    /// **サーバーサイド検索を持たない**クラウド基底での内容検索（`content:`）は、条件を黙って
+    /// 落とさずに非対応として返る（#652 / #1301）。
+    ///
+    /// 投入する `MockFileSystem` は `as_searchable()` を公開しないので、解決は再帰走査へ落ちる
+    /// ——走査での内容照合は全ファイルのダウンロードになるため引き受けられない、という経路。
+    /// 実サービス（Graph / Dropbox / Box）は検索 API を持つので `content:` は通る（その分岐は
+    /// `search_filesystem` のバックエンドテストが持つ）。
     #[test]
     fn search_with_cloud_base_and_content_query_is_reported_unsupported() {
         use crate::domain::virtual_path::SearchQuery;
 
-        // 認証済み相当（FS 投入済み）でも、条件そのものが非対応。
+        // 認証済み相当（FS 投入済み）でも、能力が無ければ条件そのものが非対応。
         let mut router = make_router(Some(Arc::new(MockFileSystem::new(vec![]))));
         let local = router.local_fs();
         let path = VirtualPath::Search {

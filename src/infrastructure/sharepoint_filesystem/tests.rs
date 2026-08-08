@@ -1,6 +1,8 @@
 use super::*;
 use crate::domain::auth::ServiceType;
-use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
+use crate::domain::file_system::{
+    FileSystem, SearchableFileSystem, WritableFileSystem, collect_directory,
+};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use crate::tests::mocks::cloud_auth_mock::{
     auth_service_logged_out, auth_service_refreshing, auth_service_with_token,
@@ -1470,4 +1472,426 @@ fn test_move_items_folder_conflict_is_overwrite_unsupported() {
         other => panic!("expected OverwriteUnsupported, got {:?}", other),
     }
     no_patch.assert();
+}
+
+// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+
+/// **SharePoint の検索応答は `parentReference.path` を返さない**（実測 2026-08-08。`$select` で
+/// 明示要求しても `driveType` / `driveId` / `id` / `siteId` しか入らない）。その場合は
+/// `parentReference.id` から `/items/{id}` を 1 回引いて親の item_path を得る。
+///
+/// ここが動かないと、SharePoint の検索は**エラーにならず全件 0 件**になる（実際にそうなった）。
+/// 解決を 1 回で済ませていること（同じ親のヒットが 2 件でも `/items/{id}` は 1 回）まで見る。
+#[test]
+fn search_resolves_parent_paths_by_id_and_caches_them() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    // 検索応答は path を持たず、親 id だけを返す（実サービスと同じ形）。
+    let _search = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "1", "name": "a.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"driveId": "drive1", "id": "PARENT"}},
+                 {"id": "2", "name": "b.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"driveId": "drive1", "id": "PARENT"}}
+               ]}"#,
+        )
+        .create();
+    // 親の解決は 1 回だけ（2 件が同じ親なのでキャッシュが効く）。
+    let parent = server
+        .mock("GET", "/drives/drive1/items/PARENT")
+        .with_status(200)
+        .with_body(
+            r#"{"id": "PARENT", "name": "Sub", "size": 0,
+                "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                "parentReference": {"path": "/drives/drive1/root:/Work"}}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|"),
+        &crate::domain::virtual_path::SearchQuery::new("a"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    parent.assert();
+    let paths: Vec<String> = sink
+        .items
+        .iter()
+        .map(|i| i.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "https://testsite/testdrive/Work/Sub/a.txt".to_string(),
+            "https://testsite/testdrive/Work/Sub/b.txt".to_string(),
+        ],
+        "親 id から解決した item_path で結果パスを組むべき"
+    );
+}
+
+/// **サーバーサイド検索の結果にも「場所」列が出る**（#1301 × #1303）。
+///
+/// 所在を決めるのは列挙する側という契約（`FileItem::relative_dir`）に従い、検索の実装が
+/// 起点からの相対を載せる。ここが抜けると、走査では出ていた列がサーバーサイド検索に
+/// 切り替わった瞬間に空欄になる——エラーにならないので気付きにくい。
+///
+/// 起点直下（`None`）・1 段下・起点の外、の 3 通りを並べる。1 つだけだと「常に親の名前を
+/// 出す」実装でも緑になる。
+#[test]
+fn search_results_carry_their_location_relative_to_the_base() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _search = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root:/Work:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "1", "name": "direct.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work"}},
+                 {"id": "2", "name": "nested.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work/2024/Q1"}},
+                 {"id": "3", "name": "outside.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Workshop"}}
+               ]}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|Work"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    let rows: Vec<(String, Option<String>)> = sink
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.name.clone(),
+                i.relative_dir.as_ref().map(|r| r.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            // 起点直下は空欄。
+            ("direct.txt".to_string(), None),
+            // 起点から 2 段下。区切りはクラウドの `/`。
+            ("nested.txt".to_string(), Some("2024/Q1".to_string())),
+            // `Work` は `Workshop` の接頭辞。境界を見ずに切ると `shop` になる。
+            ("outside.txt".to_string(), Some("Workshop".to_string())),
+        ]
+    );
+}
+
+/// **起点と応答の大小がずれても所在は相対化される**（#1301 のレビュー指摘）。
+///
+/// 起点はアドレス入力や保存済みパス由来、所在はサービスの canonical 表記由来なので、同じ
+/// フォルダーでも大小が食い違う。SharePoint は `name_equivalence()` が `IgnoreCase` なので
+/// 同じ場所として扱わなければならない。
+///
+/// 大小区別で比べていると、`work` 起点に対する `/Work/Sub` は「起点の外」と判定され、所在が
+/// `Sub` ではなく `Work/Sub`、直下なら空欄ではなく `Work` になる。**表示は応答側の表記**
+/// （`Sub`）で、比較用に畳んだキーを見せてはいけない。
+#[test]
+fn search_locations_ignore_case_differences_between_base_and_response() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _search = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root:/work:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "1", "name": "direct.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work"}},
+                 {"id": "2", "name": "nested.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work/Sub"}}
+               ]}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    // 起点は小文字。応答は canonical な `Work`。
+    fs.search(
+        Path::new("testsite|testdrive|work"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    let rows: Vec<(String, Option<String>)> = sink
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.name.clone(),
+                i.relative_dir.as_ref().map(|r| r.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("direct.txt".to_string(), None),
+            ("nested.txt".to_string(), Some("Sub".to_string())),
+        ]
+    );
+}
+
+/// **何ページ目で 401 を受けても refresh して継続する**（#1301 のレビュー指摘）。
+///
+/// 一度は「1 件も流していないときだけ再試行」というガードを入れていたが、過剰だった。
+/// 再試行は `next_link` が指す**そのページだけ**をやり直すので、既に流したページを取り直す
+/// ことはなく重複しない。ガードがあると、長い検索の途中でトークンが切れた瞬間に refresh
+/// されないまま失敗する。
+///
+/// **トークンでページを区別する**（同じ URL に 401 と 200 を積むと、どちらが使われたか
+/// mockito の内部順序に依存する）。2 ページ目は refresh 後のトークンでしか 200 にならないので、
+/// 結果が 2 件そろっていること自体が「refresh が効いた」証拠になる。
+#[test]
+fn search_refreshes_and_continues_when_a_later_page_is_unauthorized() {
+    let mut server = Server::new();
+    let base = server.url();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    // 1 ページ目は初期トークンで通り、次ページへのリンクを返す。
+    let _page1 = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+        )
+        .match_header("authorization", "Bearer initial_token")
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [
+                 {{"id": "1", "name": "a.txt", "size": 1,
+                   "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                   "parentReference": {{"path": "/drives/drive1/root:/Work"}}}}
+               ], "@odata.nextLink": "{base}/page2"}}"#
+        ))
+        .create();
+    // 2 ページ目は初期トークンだと 401。ここで打ち切ると a.txt しか出ない。
+    let _page2_stale = server
+        .mock("GET", "/page2")
+        .match_header("authorization", "Bearer initial_token")
+        .with_status(401)
+        .with_body(r#"{"error": {"code": "InvalidAuthenticationToken"}}"#)
+        .create();
+    // refresh 後のトークンなら通る。
+    let page2_fresh = server
+        .mock("GET", "/page2")
+        .match_header("authorization", "Bearer refreshed_token")
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "2", "name": "b.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work"}}
+               ]}"#,
+        )
+        .expect(1)
+        .create();
+
+    let auth = auth_service_refreshing(
+        "initial_token",
+        std::time::Duration::from_secs(3600),
+        "refreshed_token",
+        ServiceType::SharePoint,
+    );
+    let fs = SharePointFileSystem::new(auth).with_base_url(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .expect("2 ページ目の 401 は refresh して続けるべき");
+
+    page2_fresh.assert();
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["a.txt", "b.txt"],
+        "1 ページ目を重複させず、2 ページ目も取り切るべき"
+    );
+}
+
+/// **親解決の一時障害を「結果の欠落」に変えない**（#1301 のレビュー指摘）。
+///
+/// SharePoint はヒットごとにこの GET が要るため、トークン失効・通信障害・429/5xx まで
+/// 「この項目だけ置き場所不明」に畳むと、**認証や API の障害が成功扱いの 0 件 / 部分結果に
+/// 化ける**。404（本当に消えた親）だけを skip し、それ以外は `Err` で上げる。
+///
+/// 対照は下の [`search_drops_only_the_items_whose_parent_cannot_be_resolved`]（404 は落として続行）。
+/// 両方を並べないと「全部 Err」「全部 skip」のどちらに倒しても片方が緑になる。
+#[test]
+fn search_surfaces_transient_parent_resolution_failures() {
+    for status in [401, 429, 503] {
+        let mut server = Server::new();
+        let _site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create();
+        let _drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create();
+        let _search = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+            )
+            .with_status(200)
+            .with_body(
+                r#"{"value": [
+                     {"id": "1", "name": "a.txt", "size": 1,
+                      "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                      "parentReference": {"driveId": "drive1", "id": "PARENT"}}
+                   ]}"#,
+            )
+            .create();
+        let _parent = server
+            .mock("GET", "/drives/drive1/items/PARENT")
+            .with_status(status)
+            .with_body(r#"{"error": {"code": "transient"}}"#)
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        let mut sink = crate::domain::file_system::VecSink::default();
+        let result = fs.search(
+            Path::new("testsite|testdrive|"),
+            &crate::domain::virtual_path::SearchQuery::new("a"),
+            &mut sink,
+            None,
+        );
+
+        assert!(
+            result.is_err(),
+            "HTTP {status} は障害として上げるべき（0 件成功に化けさせない）"
+        );
+        assert!(
+            sink.items.is_empty(),
+            "HTTP {status}: 障害時に部分結果を出さない"
+        );
+    }
+}
+
+/// 親を解決できない項目だけを落とし、検索全体は続ける。
+#[test]
+fn search_drops_only_the_items_whose_parent_cannot_be_resolved() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _search = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "1", "name": "gone.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"driveId": "drive1", "id": "MISSING"}},
+                 {"id": "2", "name": "ok.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work"}}
+               ]}"#,
+        )
+        .create();
+    let _missing = server
+        .mock("GET", "/drives/drive1/items/MISSING")
+        .with_status(404)
+        .with_body(r#"{"error": {"code": "itemNotFound"}}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .expect("解決できない項目があっても検索自体は成功するべき");
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["ok.txt"]);
 }

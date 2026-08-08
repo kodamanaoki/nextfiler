@@ -38,6 +38,30 @@ pub struct CreateFolderResult {
     pub metadata: DropboxEntry,
 }
 
+/// `files/search_v2` / `files/search/continue_v2` の応答（#1301）。
+///
+/// `cursor` は `has_more` が真のときだけ意味を持つ。
+#[derive(Deserialize)]
+pub struct SearchV2Response {
+    pub matches: Vec<SearchV2Match>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SearchV2Match {
+    pub metadata: SearchV2MatchMetadata,
+}
+
+/// `MetadataV2` union。`.tag` が `metadata` のときだけ実体を持つ（`deleted` 等は持たない）。
+#[derive(Deserialize)]
+pub struct SearchV2MatchMetadata {
+    #[serde(default)]
+    pub metadata: Option<DropboxEntry>,
+}
+
 impl DropboxEntry {
     pub fn to_file_item(&self) -> FileItem {
         let file_type = if self.tag == "folder" {
