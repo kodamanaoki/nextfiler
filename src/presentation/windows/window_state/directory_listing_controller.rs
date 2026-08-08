@@ -1600,7 +1600,7 @@ mod tests {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         attach_mock_list_view(&mut state);
-        let (probe, rx) = probing_fs(&["id3"]);
+        let (probe, rx, _gate) = probing_fs(&["id3"]);
         let fs: Arc<dyn crate::domain::FileSystem> = probe;
         show_gdrive_folder(&mut state, FOLDER3, fs.clone());
 
@@ -1638,13 +1638,16 @@ mod tests {
     #[test]
     fn an_unwatched_pane_does_not_check_itself_on_ordinary_navigation() {
         use crate::presentation::windows::window_state::pane_test_support::{
-            gd_path, probing_fs, show_gdrive_folder,
+            existence_probe_in_flight, gd_path, probing_fs, show_gdrive_folder,
         };
 
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         attach_mock_list_view(&mut state);
-        let (probe, rx) = probing_fs(&["id3"]);
+        // ゲートを握ってワーカーを止めておく。「確認が起きていない」はチャネルの空振りでは
+        // 見られない（まだ届いていないだけかもしれない）ので、引換券で見る。
+        let (probe, _rx, gate) = probing_fs(&["id3"]);
+        let held = gate.lock().unwrap();
         let fs: Arc<dyn crate::domain::FileSystem> = probe;
         show_gdrive_folder(&mut state, FOLDER3, fs.clone());
 
@@ -1670,7 +1673,11 @@ mod tests {
             },
         );
 
-        assert!(rx.try_recv().is_err(), "移動のたびに往復を増やさない");
+        assert!(
+            !existence_probe_in_flight(&state, 0),
+            "移動のたびに往復を増やさない"
+        );
+        drop(held);
     }
 
     /// 表示中のクラウドフォルダーの列挙が「確かに無い」で失敗したら、**エラーを出さずに**
@@ -1689,7 +1696,7 @@ mod tests {
             )));
         enable_role_resolve_jobs(&mut state);
         attach_mock_list_view(&mut state);
-        let (probe, rx) = probing_fs(&["id3"]);
+        let (probe, rx, _gate) = probing_fs(&["id3"]);
         show_gdrive_folder(&mut state, FOLDER3, probe);
 
         let job = JobId::from_raw(1);
@@ -1720,7 +1727,8 @@ mod tests {
     #[test]
     fn an_auth_failure_on_a_cloud_folder_still_alerts() {
         use crate::presentation::windows::window_state::pane_test_support::{
-            create_test_state_observing_dialogs, gd_path, probing_fs, show_gdrive_folder,
+            create_test_state_observing_dialogs, existence_probe_in_flight, gd_path, probing_fs,
+            show_gdrive_folder,
         };
 
         let (mut state, dialogs) =
@@ -1729,7 +1737,8 @@ mod tests {
             )));
         enable_role_resolve_jobs(&mut state);
         attach_mock_list_view(&mut state);
-        let (probe, rx) = probing_fs(&["id3"]);
+        let (probe, _rx, gate) = probing_fs(&["id3"]);
+        let held = gate.lock().unwrap();
         show_gdrive_folder(&mut state, FOLDER3, probe);
 
         let job = JobId::from_raw(1);
@@ -1753,9 +1762,10 @@ mod tests {
             "判定不能は失敗として知らせる"
         );
         assert!(
-            rx.try_recv().is_err(),
+            !existence_probe_in_flight(&state, 0),
             "判定不能では表示中フォルダーから動かさない"
         );
+        drop(held);
     }
 
     #[test]

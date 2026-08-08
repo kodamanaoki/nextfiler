@@ -1286,7 +1286,7 @@ mod tests {
 
     use crate::presentation::utils::PathPresence;
     use crate::presentation::windows::window_state::pane_test_support::{
-        gd_path, next_probe, probing_fs, show_gdrive_folder,
+        existence_probe_in_flight, gd_path, next_probe, probing_fs, show_gdrive_folder,
     };
 
     /// `Folder1/Folder3` を開いている状態の 3 段。`Folder3` が削除される側。
@@ -1371,7 +1371,7 @@ mod tests {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         let window = HWND(std::ptr::null_mut());
-        let (fs, rx) = probing_fs(&["id3"]);
+        let (fs, rx, _gate) = probing_fs(&["id3"]);
         show_gdrive_folder(&mut state, FOLDER3, fs);
 
         assert!(
@@ -1396,7 +1396,8 @@ mod tests {
     #[test]
     fn cloud_existence_probe_is_not_started_for_local_panes() {
         let mut state = create_test_state();
-        let (fs, rx) = probing_fs(&[]);
+        let (fs, _rx, gate) = probing_fs(&[]);
+        let held = gate.lock().unwrap();
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -1409,9 +1410,10 @@ mod tests {
             0
         ));
         assert!(
-            rx.try_recv().is_err(),
+            !existence_probe_in_flight(&state, 0),
             "ローカルは Win32 の軽い判定に任せる（FS へは問い合わせない）"
         );
+        drop(held);
     }
 
     /// サービスのルートやセクション見出しは確かめない。中身は config とデバイス列挙から決まり、
@@ -1419,7 +1421,8 @@ mod tests {
     #[test]
     fn cloud_existence_probe_is_not_started_for_roots() {
         let mut state = create_test_state();
-        let (fs, rx) = probing_fs(&[]);
+        let (fs, _rx, gate) = probing_fs(&[]);
+        let held = gate.lock().unwrap();
         show_gdrive_folder(&mut state, &[("root", "Google Drive")], fs);
 
         assert!(!DirWatcherController::begin_existence_probe(
@@ -1427,7 +1430,8 @@ mod tests {
             HWND(std::ptr::null_mut()),
             0
         ));
-        assert!(rx.try_recv().is_err());
+        assert!(!existence_probe_in_flight(&state, 0));
+        drop(held);
     }
 
     /// 確認結果が届いたら、クラウドのペインが**実際に**祖先へ移ること（Issue #1310 の完了条件）。
@@ -1438,7 +1442,7 @@ mod tests {
     fn cloud_existence_probe_result_moves_the_pane_to_the_ancestor() {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
-        let (fs, _rx) = probing_fs(&["id3"]);
+        let (fs, _rx, _gate) = probing_fs(&["id3"]);
         show_gdrive_folder(&mut state, FOLDER3, fs);
 
         DirWatcherController::handle_existence_probed(
@@ -1461,7 +1465,7 @@ mod tests {
     fn cloud_existence_probe_result_is_dropped_when_pane_moved_away() {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
-        let (fs, _rx) = probing_fs(&[]);
+        let (fs, _rx, _gate) = probing_fs(&[]);
         show_gdrive_folder(&mut state, FOLDER3, fs);
 
         // 確認したのは別階層の `id9`。今見ているのは `Folder3`。

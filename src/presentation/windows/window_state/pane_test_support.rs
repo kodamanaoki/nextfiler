@@ -467,14 +467,22 @@ pub(crate) fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
 /// `get_item` の呼び出しを記録し、`missing` に載せたパスだけ [`AppError::PathNotFound`] を返す
 /// テスト用 FS（#1310）。
 ///
-/// 存在確認は背景スレッドで走るので、「確かめたかどうか」は戻り値では観測できない。呼び出しを
-/// チャネルへ流し、[`next_probe`] で**待ち合わせて**観測する（sleep で待つと遅い環境で flaky に
-/// なり、待たないと速い環境でだけ緑になる）。
+/// 存在確認は背景スレッドで走るので、「確かめたかどうか」は戻り値では観測できない。観測の向きで
+/// 手段を分ける:
+///
+/// - **確かめたこと**は呼び出しをチャネルへ流し、[`next_probe`] で**待ち合わせて**見る
+///   （sleep で待つと遅い環境で flaky になる）。
+/// - **確かめていないこと**はチャネルでは見られない。「まだ届いていない」と「来ない」を
+///   区別できないため、`gate` を握ってワーカーを止め、引換券
+///   （[`folder_existence::is_in_flight`]）で見る。
 ///
 /// [`AppError::PathNotFound`]: crate::domain::error::AppError::PathNotFound
+/// [`folder_existence::is_in_flight`]: super::folder_existence::is_in_flight
 pub(crate) struct ProbingFileSystem {
     calls: std::sync::Mutex<std::sync::mpsc::Sender<PathBuf>>,
     missing: Vec<String>,
+    /// 握られている間 `get_item` を待たせるゲート。
+    gate: Arc<std::sync::Mutex<()>>,
 }
 
 impl crate::domain::FileSystem for ProbingFileSystem {
@@ -493,6 +501,8 @@ impl crate::domain::FileSystem for ProbingFileSystem {
         Ok(vec![])
     }
     fn get_item(&self, path: &std::path::Path) -> Result<FileItem, crate::domain::error::AppError> {
+        // ゲートが握られている間は進まない（確認が起きたかを引換券で見るため）。
+        let _held = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
             .calls
             .lock()
@@ -507,17 +517,28 @@ impl crate::domain::FileSystem for ProbingFileSystem {
     }
 }
 
-/// [`ProbingFileSystem`] と、その `get_item` 呼び出しを受け取る側を作る。
+/// 存在確認を止めておくためのゲート。テスト側で `lock()` を握っている間、
+/// [`ProbingFileSystem::get_item`] は進まない。
+pub(crate) type ProbeGate = Arc<std::sync::Mutex<()>>;
+
+/// [`ProbingFileSystem`] と、その `get_item` 呼び出しを受け取る側、そしてゲートを作る。
 pub(crate) fn probing_fs(
     missing: &[&str],
-) -> (Arc<ProbingFileSystem>, std::sync::mpsc::Receiver<PathBuf>) {
+) -> (
+    Arc<ProbingFileSystem>,
+    std::sync::mpsc::Receiver<PathBuf>,
+    ProbeGate,
+) {
     let (tx, rx) = std::sync::mpsc::channel();
+    let gate: ProbeGate = Arc::new(std::sync::Mutex::new(()));
     (
         Arc::new(ProbingFileSystem {
             calls: std::sync::Mutex::new(tx),
             missing: missing.iter().map(|s| s.to_string()).collect(),
+            gate: Arc::clone(&gate),
         }),
         rx,
+        gate,
     )
 }
 
@@ -525,6 +546,11 @@ pub(crate) fn probing_fs(
 pub(crate) fn next_probe(rx: &std::sync::mpsc::Receiver<PathBuf>) -> PathBuf {
     rx.recv_timeout(std::time::Duration::from_secs(10))
         .expect("ワーカーが存在確認を投げるはず")
+}
+
+/// ペイン `pane_index` の存在確認が進行中か（引換券が立っているか）。
+pub(crate) fn existence_probe_in_flight(state: &WindowState, pane_index: usize) -> bool {
+    super::folder_existence::is_in_flight(&state.ui.folder_existence, pane_index)
 }
 
 /// ペイン 0 を Google Drive の `segments` 表示にし、`fs` を現在の FS に据える。

@@ -76,6 +76,20 @@ pub(crate) fn begin_probe(
     });
 }
 
+/// `pane_index` の確認が進行中か。
+///
+/// テストで「確認が**起きていない**こと」を観測するための入口。印は [`begin_probe`] が呼び出し
+/// スレッドで立て、ワーカーが引換券を落とすまで下りないので、ワーカーを待たせておけば
+/// 「起きた／起きていない」を競合なしで見分けられる（チャネルへの到着を待たない判定は、
+/// 速いマシンでだけ緑になる）。
+pub(crate) fn is_in_flight(state: &FolderExistenceState, pane_index: usize) -> bool {
+    state
+        .in_flight
+        .lock()
+        .map(|set| set.contains(&pane_index))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
