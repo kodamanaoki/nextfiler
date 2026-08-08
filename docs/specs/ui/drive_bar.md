@@ -107,7 +107,7 @@ pub struct DriveBar {
 
 `WM_PAINT` はダブルバッファリングで島を描きます。
 
-- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描画し、島の外周を塗らず Mica を透かす。GDI / GDI+ の `HDC` 経由描画は DIB のアルファを書かず 0 のまま残す（延長フレームでは DWM に透明扱いされて消える）ため、描画後に `GlassBuffer::opacify_round_rect` で**島の角丸領域のアルファを 255 に立てて不透明化**する（角丸の 4 隅はアルファ 0 のまま Mica を透かす）。ドライブ名とシェブロンは `TextTheme`（`DrawThemeTextEx` の `DTT_COMPOSITED`）でアルファ付きに載せる。
+- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描画し、島の外周を塗らず Mica を透かす。描画後に `GlassBuffer::opacify_round_rect` で**島の角丸領域のアルファを 255 に立てて不透明化**する（角丸の 4 隅はアルファ 0 のまま Mica を透かす）。GDI+ の塗りはアルファ 255 を自分で書くのでこの呼び出しは通常経路では冗長だが、GDI+ が使えない環境のフォールバック（GDI の `FillRect`）は書かない（延長フレームでは DWM に透明扱いされて消える）ため、経路によらず島が不透明になることをここで保証する。ドライブ名とシェブロンは `TextTheme`（`DrawThemeTextEx` の `DTT_COMPOSITED`）でアルファ付きに載せる。どの描画がアルファを書くかは `glass_buffer` のモジュール doc が正典（実測をテストで固定してある）。
 - **Mica 無効時（非対応 OS）:** 従来どおり DDB＋不透明背景（島の外周は帯地 `band_bg` で塗る）へフォールバックし、劣化しない。
 
 ### Z オーダー（重要）

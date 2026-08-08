@@ -43,8 +43,11 @@ pub(crate) unsafe fn paint(window: HWND, state: &DriveBarState) -> LRESULT {
             && let Some(buf) = GlassBuffer::begin(hdc, width, height)
         {
             paint_into(buf.hdc(), &client_rect, &layout, state, true);
-            // GDI/GDI+ の HDC 描画はアルファを書かないため、島の領域を不透明化する
-            // （角丸の外周はアルファ 0 のまま Mica を透かす）。
+            // 島の領域を不透明化する（角丸の外周はアルファ 0 のまま Mica を透かす）。
+            //
+            // GDI+ の塗りはアルファ 255 を自分で書くので通常経路では冗長だが、GDI+ が
+            // 使えない環境のフォールバック（GDI の `FillRect`）は書かない。島が透けると
+            // ドライブ名が読めなくなるため、経路によらずここで立てる。
             buf.opacify_round_rect(layout.field, layout.radius);
             buf.commit(hdc);
             let _ = EndPaint(window, &ps);
