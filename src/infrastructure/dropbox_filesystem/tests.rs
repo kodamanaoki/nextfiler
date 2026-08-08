@@ -1609,6 +1609,57 @@ fn search_skips_matches_without_metadata() {
     assert_eq!(names, vec!["ok.txt"]);
 }
 
+/// **サーバーサイド検索の結果にも「場所」列が出る**（#1301 × #1303）。
+///
+/// 所在は `path_display` の親部分から起点ぶんを落として組む。起点直下（`None`）・1 段下・
+/// 起点の外、の 3 通りを並べる。1 つだけだと「常に親の名前を出す」実装でも緑になる。
+#[test]
+fn search_results_carry_their_location_relative_to_the_base() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/files/search_v2")
+        .with_status(200)
+        .with_body(
+            r#"{"matches": [
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "direct.txt",
+                    "path_display": "/Work/direct.txt"}}},
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "nested.txt",
+                    "path_display": "/Work/2024/Q1/nested.txt"}}},
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "outside.txt",
+                    "path_display": "/Workshop/outside.txt"}}}
+               ], "has_more": false}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(&home_url("Work"), &SearchQuery::new("txt"), &mut sink, None)
+        .unwrap();
+
+    let rows: Vec<(String, Option<String>)> = sink
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.name.clone(),
+                i.relative_dir.as_ref().map(|r| r.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("direct.txt".to_string(), None),
+            ("nested.txt".to_string(), Some("2024/Q1".to_string())),
+            // `/Work` は `/Workshop` の接頭辞。境界を見ずに切ると `shop` になる。
+            ("outside.txt".to_string(), Some("Workshop".to_string())),
+        ]
+    );
+}
+
 /// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
 #[test]
 fn search_capability_requires_a_needle() {

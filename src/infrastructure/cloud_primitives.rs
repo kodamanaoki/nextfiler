@@ -183,3 +183,30 @@ pub fn display_name_at(names: Option<&[String]>, i: usize, fallback: &str) -> St
         .cloned()
         .unwrap_or_else(|| fallback.to_string())
 }
+
+/// 所在フォルダーのパスを、検索起点から見た相対表示パスへ直す（#1301 / #1303）。
+/// 起点直下なら空文字（「場所」列は空欄）。
+///
+/// サーバーサイド検索は結果を任意の深さから返すので、走査のように「降りてきた道」を
+/// 持っていない。代わりにサービスが返す所在（Graph の item_path、Dropbox の `path_display`）
+/// から起点ぶんを落として相対にする。区切りは `/` を前提（クラウドの表記）。
+///
+/// **境界まで見て切る。** 単なる `strip_prefix` だと起点 `Work` が `Workshop` にも前方一致し、
+/// 別フォルダーの所在が `hop/...` という存在しない階層として出る。
+///
+/// 起点の外にある所在は切らずにそのまま返す。基底からの相対にはできないが、「どこにあるか」
+/// は正しく伝わる（空文字にすると起点直下と区別が付かなくなる）。
+pub fn relative_location(base: &str, parent: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let parent = parent.trim_end_matches('/');
+    if base.is_empty() {
+        return parent.trim_start_matches('/').to_string();
+    }
+    if parent == base {
+        return String::new();
+    }
+    match parent.strip_prefix(base) {
+        Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/').to_string(),
+        _ => parent.trim_start_matches('/').to_string(),
+    }
+}

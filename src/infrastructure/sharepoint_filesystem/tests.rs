@@ -1551,6 +1551,81 @@ fn search_resolves_parent_paths_by_id_and_caches_them() {
     );
 }
 
+/// **サーバーサイド検索の結果にも「場所」列が出る**（#1301 × #1303）。
+///
+/// 所在を決めるのは列挙する側という契約（`FileItem::relative_dir`）に従い、検索の実装が
+/// 起点からの相対を載せる。ここが抜けると、走査では出ていた列がサーバーサイド検索に
+/// 切り替わった瞬間に空欄になる——エラーにならないので気付きにくい。
+///
+/// 起点直下（`None`）・1 段下・起点の外、の 3 通りを並べる。1 つだけだと「常に親の名前を
+/// 出す」実装でも緑になる。
+#[test]
+fn search_results_carry_their_location_relative_to_the_base() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _search = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root:/Work:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "1", "name": "direct.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work"}},
+                 {"id": "2", "name": "nested.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work/2024/Q1"}},
+                 {"id": "3", "name": "outside.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Workshop"}}
+               ]}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|Work"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    let rows: Vec<(String, Option<String>)> = sink
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.name.clone(),
+                i.relative_dir.as_ref().map(|r| r.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            // 起点直下は空欄。
+            ("direct.txt".to_string(), None),
+            // 起点から 2 段下。区切りはクラウドの `/`。
+            ("nested.txt".to_string(), Some("2024/Q1".to_string())),
+            // `Work` は `Workshop` の接頭辞。境界を見ずに切ると `shop` になる。
+            ("outside.txt".to_string(), Some("Workshop".to_string())),
+        ]
+    );
+}
+
 /// **何ページ目で 401 を受けても refresh して継続する**（#1301 のレビュー指摘）。
 ///
 /// 一度は「1 件も流していないときだけ再試行」というガードを入れていたが、過剰だった。

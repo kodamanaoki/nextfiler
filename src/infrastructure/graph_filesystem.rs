@@ -19,6 +19,7 @@ use crate::domain::file_system::{
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::SearchQuery;
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::cloud_primitives::relative_location;
 use crate::infrastructure::graph_api_utils::{
     self, GraphItem, GraphMonitorResponse, GraphResponse,
 };
@@ -426,6 +427,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
         let received = json.value.len();
         let mut items = Vec::with_capacity(received);
+        // 「場所」列（#1303）はフォルダー単位で 1 本作って使い回す。大量ヒットでも確保が
+        // ヒット件数ではなくフォルダー数で済む（走査経路と同じ考え方）。
+        let mut locations: HashMap<String, Option<Arc<str>>> = HashMap::new();
         for gi in json.value {
             // 置き場所を決められない項目は捨てる。推測でパスを組み立てると、開けも消せも
             // しない項目が結果に並ぶ。
@@ -449,14 +453,17 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
                 .ok()
                 .map(SystemTime::from);
-            items.push(FileItem::new(
-                gi.name,
-                path,
-                file_type,
-                gi.size,
-                last_modified,
-                0,
-            ));
+            let relative_dir = locations
+                .entry(parent_item_path.clone())
+                .or_insert_with(|| {
+                    let rel = relative_location(&item_path, &parent_item_path);
+                    (!rel.is_empty()).then(|| Arc::from(rel.as_str()))
+                })
+                .clone();
+            items.push(
+                FileItem::new(gi.name, path, file_type, gi.size, last_modified, 0)
+                    .with_relative_dir(relative_dir),
+            );
         }
         log::debug!(
             "[{}::search] {} of {} hits placed (next_link={})",

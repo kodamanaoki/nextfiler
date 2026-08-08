@@ -7,10 +7,13 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::SearchQuery;
-use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
+use crate::infrastructure::cloud_primitives::{
+    check_rest_response, display_name_at, relative_location,
+};
 use crate::infrastructure::rest_cloud_filesystem::{
     CloudHttp, CloudProvider, RestCloudFileSystem, sort_folders_first,
 };
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -184,12 +187,33 @@ impl CloudProvider for DropboxProvider {
             .await
             .map_err(|e| AppError::DropboxError(e.to_string()))?;
 
+        // 「場所」列（#1303）はフォルダー単位で 1 本作って使い回す。
+        let base_api_path = url_to_api_path(&base.to_string_lossy());
+        let mut locations: HashMap<String, Option<Arc<str>>> = HashMap::new();
         let items: Vec<FileItem> = r
             .matches
             .iter()
             // `.tag` が `metadata` 以外（削除済み等）の一致は実体を持たない。
             .filter_map(|m| m.metadata.metadata.as_ref())
-            .map(|e| e.to_file_item())
+            .map(|e| {
+                let item = e.to_file_item();
+                // 所在は `path_display`（`/Work/Sub/report.txt`）の親部分。起点の API パスを
+                // 落として相対にする。`path_display` が無い応答は所在を出さない。
+                let relative_dir = e
+                    .path_display
+                    .as_deref()
+                    .and_then(|p| p.rsplit_once('/').map(|(parent, _)| parent.to_string()))
+                    .and_then(|parent| {
+                        locations
+                            .entry(parent.clone())
+                            .or_insert_with(|| {
+                                let rel = relative_location(&base_api_path, &parent);
+                                (!rel.is_empty()).then(|| Arc::from(rel.as_str()))
+                            })
+                            .clone()
+                    });
+                item.with_relative_dir(relative_dir)
+            })
             .collect();
         let next = if r.has_more { r.cursor } else { None };
         Ok((items, next))

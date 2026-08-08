@@ -1074,6 +1074,73 @@ async fn search_stops_the_cursor_before_the_offset_limit() {
     );
 }
 
+/// **サーバーサイド検索の結果にも「場所」列が出る**（#1301 × #1303）。
+///
+/// Box の検索結果は id しか返さないので `fields=path_collection` を要求し、**起点 id より
+/// 後ろの名前だけ**を繋ぐ。起点自身とその上まで含めると、利用者が見ている場所より上の階層が
+/// 列に出る。起点直下（`None`）・1 段下・起点が見つからない場合、の 3 通りを並べる。
+#[test]
+fn search_results_carry_their_location_relative_to_the_base() {
+    let mut server = Server::new();
+    let m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"fields=[^&]*path_collection".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "1", "name": "direct.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "All Files"}, {"id": "99", "name": "Work"}]}},
+                 {"type": "file", "id": "2", "name": "nested.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "All Files"}, {"id": "99", "name": "Work"},
+                    {"id": "100", "name": "2024"}, {"id": "101", "name": "Q1"}]}},
+                 {"type": "file", "id": "3", "name": "elsewhere.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "All Files"}, {"id": "500", "name": "Other"}]}}
+               ], "total_count": 3, "offset": 0}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("box://99"),
+        &SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    m.assert();
+    let rows: Vec<(String, Option<String>)> = sink
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.name.clone(),
+                i.relative_dir.as_ref().map(|r| r.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            // 起点自身が末尾＝起点直下。起点を含めてしまうと "Work" と出る。
+            ("direct.txt".to_string(), None),
+            ("nested.txt".to_string(), Some("2024/Q1".to_string())),
+            // 起点 id がチェーンに無い。相対にできないので全体を出す。
+            (
+                "elsewhere.txt".to_string(),
+                Some("All Files/Other".to_string())
+            ),
+        ]
+    );
+}
+
 /// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
 #[test]
 fn search_capability_requires_a_needle() {
