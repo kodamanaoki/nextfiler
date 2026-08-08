@@ -93,17 +93,21 @@ pub enum AppMessage {
         content: Box<crate::presentation::components::home_view::HomeContent>,
     },
 
-    /// 表示中フォルダーの存在確認（#552）の完了（#1198）。1 秒周期のタイマーから背景スレッドで
-    /// 走らせ、結果をここで受け取る。`path` は確認したパスで、受信時にそのペインがまだ同じ場所を
-    /// 表示しているときだけ採用する（確認中に移動していれば捨てる）。
+    /// 表示中フォルダーの存在確認（#552）の完了（#1198 / #1310）。背景スレッドで走らせ、結果を
+    /// ここで受け取る。`path` は確認した場所で、受信時にそのペインがまだ同じ場所を表示している
+    /// ときだけ採用する（確認中に移動していれば捨てる）。
+    ///
+    /// 起こし方は監視の有無で 2 通りある。ローカルは 1 秒周期のタイマー、監視を持たない FS
+    /// （クラウド・接続型・アーカイブ）は列挙が終わった直後に 1 回だけ（#1310）。判定と祖先探索は
+    /// どちらも同じ経路を通り、このメッセージで戻る。
     ///
     /// `fallback` が `Some` なのは「確かに消えていて、遡れる祖先が見つかった」ときだけで、その
     /// 場合のみ祖先へフォールバックする。健在・判定不能（ネットワーク断など）・祖先も全滅、は
     /// いずれも `None`＝何もしない。
     FolderExistenceProbed {
         pane_index: usize,
-        path: std::path::PathBuf,
-        fallback: Option<std::path::PathBuf>,
+        path: crate::domain::virtual_path::VirtualPath,
+        fallback: Option<crate::domain::virtual_path::VirtualPath>,
     },
 
     // --- ローカルフォルダー監視（infra → UI, PostMessageW）---

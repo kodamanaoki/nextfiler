@@ -377,6 +377,41 @@ fn presence_from_error(code: u32) -> PathPresence {
     }
 }
 
+/// ファイルシステム呼び出しの失敗を [`PathPresence`] へ振り分ける（#1310）。
+///
+/// [`presence_from_error`] のクラウド／接続型 FS 版。あちらが Win32 の失敗コードを見るのに対し、
+/// こちらは [`AppError`] のバリアントを見る。判定の重み（`Missing` は後戻りできない動作に繋がる）
+/// も安全側の倒し方も同じで、**確かに無いと分かったときだけ** `Missing` にする。
+///
+/// `Missing` は [`AppError::PathNotFound`] だけ。クラウドの「無い」は各 FS が HTTP 404 や
+/// SFTP の `NoSuchFile` からこのバリアントへ落としており、ここはその表明をそのまま受ける
+/// （振り分けを FS ごとに散らさない）。
+///
+/// 残りはすべて `Unknown` ＝**在る側**。とくに [`AppError::Unauthorized`] /
+/// [`AppError::AuthenticationError`] は「見えないだけで在る」典型で、認証が切れた瞬間に表示中
+/// フォルダーから飛ばされては困る。通信断（`Io` / 各サービスのエラー文字列）も同じ。
+pub fn presence_from_app_error(err: &crate::domain::error::AppError) -> PathPresence {
+    use crate::domain::error::AppError;
+    match err {
+        AppError::PathNotFound(_) => PathPresence::Missing,
+        _ => PathPresence::Unknown,
+    }
+}
+
+/// `fs` にとって `path` が在るか（#1310）。[`path_presence`] のファイルシステム版。
+///
+/// **ネットワーク往復を伴うので UI スレッドから呼ばないこと。** クラウド FS の `get_item` は
+/// `block_on_async` で同期 HTTP になる（#1198 / #1206 で潰した禁じ手そのもの）。
+pub fn fs_path_presence(
+    fs: &dyn crate::domain::file_system::FileSystem,
+    path: &crate::domain::virtual_path::VirtualPath,
+) -> PathPresence {
+    match fs.get_item(&path.fs_boundary_path()) {
+        Ok(_) => PathPresence::Present,
+        Err(e) => presence_from_app_error(&e),
+    }
+}
+
 /// verbatim 化すると**意味が変わる**パスか（#1198・PR#1204 レビュー指摘）。
 ///
 /// `\\?\` を付けると OS はパスを一切正規化しなくなる。通常名前空間が黙って行っている解決に
@@ -658,6 +693,37 @@ mod tests {
         ] {
             assert_eq!(presence_from_error(code), PathPresence::Unknown, "{code}");
             assert!(!presence_from_error(code).is_missing());
+        }
+    }
+
+    /// クラウド／接続型 FS 側の振り分け（#1310）。`Missing` は
+    /// [`AppError::PathNotFound`] だけ＝各 FS が「確かに無い」と表明したときだけ。
+    #[test]
+    fn presence_from_app_error_reports_missing_only_for_path_not_found() {
+        use crate::domain::error::AppError;
+        assert_eq!(
+            presence_from_app_error(&AppError::PathNotFound("gdrive://id3".into())),
+            PathPresence::Missing
+        );
+    }
+
+    /// 認証切れ・通信断・サービス側のエラーは **在る側**。ここを `Missing` に倒すと、トークンが
+    /// 切れた瞬間や電波が途切れた瞬間に、表示中フォルダーから勝手に飛ばされる。
+    #[test]
+    fn presence_from_app_error_keeps_auth_and_network_failures_unknown() {
+        use crate::domain::error::AppError;
+        let errors = [
+            AppError::Unauthorized,
+            AppError::AuthenticationError("expired".into()),
+            AppError::AuthorizationScopeInsufficient("Google Drive".into()),
+            AppError::GoogleDriveError("get_drive_file: HTTP 500".into()),
+            AppError::DropboxError("timed out".into()),
+            AppError::Io(std::io::Error::other("connection reset")),
+            AppError::PermissionDenied("gdrive://id3".into()),
+        ];
+        for e in &errors {
+            assert_eq!(presence_from_app_error(e), PathPresence::Unknown, "{e:?}");
+            assert!(!presence_from_app_error(e).is_missing(), "{e:?}");
         }
     }
 

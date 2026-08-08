@@ -190,7 +190,8 @@ pub enum FsEvent {
 - `fs.as_watchable()` 経由で新しいパスへ監視を付け替える（旧監視は `None` 代入で自動 `Drop`）
 - 同一パスへの遷移では張り替えをスキップして無駄を避ける
 - 非ローカルパス（クラウド等）、および疑似 Physical パス（`onedrive-root://` 等、`is_absolute()==false`）では
-  監視を解除する
+  監視を解除する。これらの自己削除は
+  [監視を持たない FS の自己削除](#411-監視を持たない-fs-の自己削除1310)が別経路で拾う
 - 表示フォルダー**自身**の削除/リネームは自分の監視では報告できないため、親ディレクトリにも監視を張る
   （#552、`events = None` で「変化あり」通知のみ）。この通知は `handle_self_deletion()` による存在確認の
   きっかけとして働く（差分適用がドレインするのは self-watcher 側の `events` 列だけで、親の通知そのものが
@@ -246,6 +247,33 @@ UI スレッド
 なお、親より上の階層が丸ごと削除された場合は監視自体が届かないため、存在確認タイマー（`WM_TIMER`）からも
 `DirWatcherController::check_panes_self_deletion()` を定期実行し、表示中フォルダーが消えていれば最寄りの
 存在する祖先へフォールバックナビする（#552）。
+
+### 4.1.1 監視を持たない FS の自己削除（#1310）
+
+クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）と接続型 FS（SFTP / FTP / WebDAV）、
+アーカイブには監視が無く、上の 2 経路——親ディレクトリ監視も存在確認タイマーも——が働かない。
+**判定と祖先探索は同じ経路（`AppMessage::FolderExistenceProbed`）を通し、起こし方だけを変えている。**
+
+| | ローカル | 監視を持たない FS |
+| --- | --- | --- |
+| 判定手段 | `path_presence()`（`GetFileAttributesW`） | `FileSystem::get_item()` の失敗を `presence_from_app_error()` で振り分け |
+| 起こす場所 | 1 秒周期の `WM_TIMER` | 列挙完了（`handle_list_dir_complete`）— 再列挙 (`Replace`) の成功時と、表示中パスの列挙が「確かに無い」で失敗したとき |
+| 「確かに無い」 | `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME` / `ERROR_INVALID_DRIVE` | `AppError::PathNotFound`（各 FS が HTTP 404 や `NoSuchFile` から落とす） |
+
+周期タイマーに載せないのは、判定 1 回がサービスへの往復になるため。ペインの数だけ毎秒 API を叩くことに
+なり、クォータとレート制限を焼く。逆に列挙完了で起こせば、ファイル操作の完了（`refresh_ui_after_op` →
+全ペイン再列挙）と F5 が拾われ、通常のナビゲーション（`Push`/`Back`/`Forward`）では往復が増えない。
+
+- **列挙の成功は「フォルダーが健在」の証明にならない。** Google Drive の列挙は `'{id}' in parents` という
+  クエリなので、**消えた親 ID でも 200 + 空リスト**が返る。削除済みフォルダーが「空のフォルダー」として
+  居座るのが Issue #1310 の実機症状で、判定には項目自身のメタデータ取得が要る。
+- **判定不能では動かさない。** 認証切れ・通信断は `PathPresence::Unknown` ＝在る側。祖先を遡る途中で
+  `Unknown` に当たった場合も、そこで打ち切って何もしない（一時的な障害で階層を駆け上がらない）。
+- **祖先探索はサービスのルートで止まる。** ルート（`gdrive://root` 等）とセクション見出し（`cloud://`）は
+  config とデバイス列挙から決まるので確かめずに行き先にする。フラット ID 系（Google Drive / Box）でも
+  階層は `VirtualPath` の `segments` が持っているため、パスから祖先を導ける。
+- 判定・祖先探索とも背景スレッド（`nf-folder-exists`）で走り、結果を受けた UI スレッドが確認中に
+  ペインが移動していないか canonical URL で照合してからフォールバックする。
 
 ### 4.2 差分適用
 

@@ -448,3 +448,94 @@ pub(crate) fn nav_commit(
         target_name: None,
     }
 }
+
+// ─── 監視を持たない FS（クラウド・接続型）の検証用 (#1310) ──────────────────────
+
+/// Google Drive の `VirtualPath` を `(id, 表示名)` の連なりから組む。
+///
+/// フラット ID 系の階層は `VirtualPath` 自身が持つ（`to_path_buf()` は末尾 ID しか返さない、
+/// #1164）ため、祖先を扱うテストは必ずこの形で組み立てる。
+pub(crate) fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
+    VirtualPath::GoogleDrive {
+        segments: segments
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .collect(),
+    }
+}
+
+/// `get_item` の呼び出しを記録し、`missing` に載せたパスだけ [`AppError::PathNotFound`] を返す
+/// テスト用 FS（#1310）。
+///
+/// 存在確認は背景スレッドで走るので、「確かめたかどうか」は戻り値では観測できない。呼び出しを
+/// チャネルへ流し、[`next_probe`] で**待ち合わせて**観測する（sleep で待つと遅い環境で flaky に
+/// なり、待たないと速い環境でだけ緑になる）。
+///
+/// [`AppError::PathNotFound`]: crate::domain::error::AppError::PathNotFound
+pub(crate) struct ProbingFileSystem {
+    calls: std::sync::Mutex<std::sync::mpsc::Sender<PathBuf>>,
+    missing: Vec<String>,
+}
+
+impl crate::domain::FileSystem for ProbingFileSystem {
+    fn list_directory(
+        &self,
+        _: &std::path::Path,
+        _: &mut dyn crate::domain::file_system::ListingSink,
+        _: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), crate::domain::error::AppError> {
+        Ok(())
+    }
+    fn exists(&self, _: &std::path::Path) -> bool {
+        true
+    }
+    fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
+        Ok(vec![])
+    }
+    fn get_item(&self, path: &std::path::Path) -> Result<FileItem, crate::domain::error::AppError> {
+        let _ = self
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(path.to_path_buf());
+        if self.missing.contains(&path.to_string_lossy().to_string()) {
+            return Err(crate::domain::error::AppError::PathNotFound(
+                path.to_string_lossy().to_string(),
+            ));
+        }
+        Ok(mk_item(&path.to_string_lossy()))
+    }
+}
+
+/// [`ProbingFileSystem`] と、その `get_item` 呼び出しを受け取る側を作る。
+pub(crate) fn probing_fs(
+    missing: &[&str],
+) -> (Arc<ProbingFileSystem>, std::sync::mpsc::Receiver<PathBuf>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (
+        Arc::new(ProbingFileSystem {
+            calls: std::sync::Mutex::new(tx),
+            missing: missing.iter().map(|s| s.to_string()).collect(),
+        }),
+        rx,
+    )
+}
+
+/// ワーカーが投げた存在確認を 1 件受け取る。届かなければタイムアウトで落ちる。
+pub(crate) fn next_probe(rx: &std::sync::mpsc::Receiver<PathBuf>) -> PathBuf {
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("ワーカーが存在確認を投げるはず")
+}
+
+/// ペイン 0 を Google Drive の `segments` 表示にし、`fs` を現在の FS に据える。
+/// あわせてルーターの `gdrive://` 解決先も同じ FS にする（実機のログイン済み状態に相当）。
+pub(crate) fn show_gdrive_folder(
+    state: &mut WindowState,
+    segments: &[(&str, &str)],
+    fs: Arc<dyn crate::domain::FileSystem>,
+) {
+    state.services.cloud_fs.set_google_drive(Some(fs.clone()));
+    let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+    nav.set_current_path_for_test(gd_path(segments));
+    nav.set_current_fs_for_test(fs);
+}

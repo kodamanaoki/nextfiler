@@ -732,9 +732,25 @@ impl DirectoryListingController {
                 // 実害のある取り違えなので、パス一致を条件にする。同定は config 層と同じ
                 // canonical URL で行う（`VirtualPath` の直接比較はドライブ相対表記などで
                 // 取りこぼす, #958）。
-                let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
-                let displays_failed_path = tab.navigator.get_current_path().to_canonical_url()
+                let displays_failed_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                    .navigator
+                    .get_current_path()
+                    .to_canonical_url()
                     == requested_path.to_canonical_url();
+
+                // 監視を持たない FS（クラウド・接続型）で、表示中フォルダー自身の列挙が
+                // 「確かに無い」で失敗したとき (#1310)。上のローカル経路と同じく祖先へ移るが、
+                // 祖先探索がサービスへの往復になるため判定ごと背景へ出す（その場で畳める
+                // `handle_self_deletion` には乗らない）。通信断・認証切れは `Unknown` に倒れて
+                // ここへ来ないので、従来どおりエラーになる。
+                //
+                // **エラー通知を伏せるのは確認を起こせたときだけ。** 起こせなかった（既に確認中・
+                // ルート表示など）のに黙ると、失敗が何処にも出ないまま「読み込み中」で固まる。
+                let probing_self_deletion = displays_failed_path
+                    && crate::presentation::utils::presence_from_app_error(&e).is_missing()
+                    && DirWatcherController::begin_existence_probe(state, window, pane_idx);
+
+                let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
                 let placeholder = if displays_failed_path {
                     ViewPlaceholder::Error(
                         crate::presentation::error_notification::ErrorPresenter::localize(&e),
@@ -745,6 +761,9 @@ impl DirectoryListingController {
                 };
                 if let Some(lv) = &tab.list_view {
                     lv.set_placeholder(placeholder);
+                }
+                if probing_self_deletion {
+                    return;
                 }
                 let title = crate::fl!("error-title-default");
                 crate::presentation::error_notification::ErrorPresenter::notify(
@@ -889,6 +908,20 @@ impl DirectoryListingController {
         // 防ぐ。別フォルダー遷移では直前の `reattach_watcher` が watcher ごと差し替えており、
         // 旧フォルダーのイベントは既に破棄済みで、ここでは新 watcher の空イベントを drain するだけ。
         DirWatcherController::apply_fs_events(state, window, pane_idx);
+        // 監視を持たない FS（クラウド・接続型）の再列挙 (Replace) が終わったら、表示中フォルダー
+        // 自身がまだ在るかを背景で確かめる (#1310)。ファイル操作の完了時（`refresh_ui_after_op`）と
+        // F5 がここを通る。
+        //
+        // **再列挙の成功は「フォルダーが健在」の証明にならない。** Google Drive の列挙は
+        // `'{id}' in parents` というクエリなので、消えた親 ID でも 200 + 空リストが返り、削除済みの
+        // フォルダーが「空のフォルダー」として居座る。判定には項目自身のメタデータ取得が要る。
+        //
+        // 起こすのを列挙完了後にしているのは、`in_flight_listing` が下りてからでないと
+        // `apply_fallback` の in-flight ガード（PR #555 P1）に弾かれるため。通常のナビゲーション
+        // (Push/Back/Forward) では起こさないので、往復が増えるのは再列挙のときだけ。
+        if kind == NavKind::Replace {
+            DirWatcherController::begin_existence_probe(state, window, pane_idx);
+        }
         // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
         if is_active_pane && kind != NavKind::Replace {
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
@@ -1537,6 +1570,192 @@ mod tests {
         );
 
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::Loading);
+    }
+
+    // ─── 監視を持たない FS の自己削除フォールバック配線（#1310） ────────────────
+    //
+    // 判定と祖先探索そのものは `dir_watcher_controller` 側で固定している。ここで見るのは
+    // **列挙の完了がその確認へ繋がっているか**（#708 の教訓: 実装のテストと配線のテストは別物）。
+    // 起こす条件を間違えると、実機では何も起きないか、逆にナビゲーションのたびにクラウドへ
+    // 余計な往復が増える。
+
+    /// 削除される側のフォルダー（`Google Drive/Folder1/Folder3`）。
+    const FOLDER3: &[(&str, &str)] = &[
+        ("root", "Google Drive"),
+        ("id1", "Folder1"),
+        ("id3", "Folder3"),
+    ];
+
+    /// 再列挙 (Replace) が**成功**しても、表示中フォルダー自身の健在を確かめること。
+    ///
+    /// Google Drive の列挙は `'{id}' in parents` というクエリなので、**消えた親 ID でも
+    /// 200 + 空リスト**が返る。列挙の成否だけを見ていると、削除済みフォルダーが「空のフォルダー」
+    /// として居座る（Issue #1310 の実機症状そのもの）。
+    #[test]
+    fn an_unwatched_pane_checks_itself_after_a_successful_refresh() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            gd_path, next_probe, probing_fs, show_gdrive_folder,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        attach_mock_list_view(&mut state);
+        let (probe, rx) = probing_fs(&["id3"]);
+        let fs: Arc<dyn crate::domain::FileSystem> = probe;
+        show_gdrive_folder(&mut state, FOLDER3, fs.clone());
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: gd_path(FOLDER3),
+                result: Ok(PreparedListing {
+                    path: gd_path(FOLDER3),
+                    fs,
+                    items: vec![],
+                    kind: NavKind::Replace,
+                    target_name: None,
+                }),
+            },
+        );
+
+        assert_eq!(
+            next_probe(&rx),
+            PathBuf::from("id3"),
+            "空の一覧が返っただけでは健在の証明にならないので、項目自身を確かめる"
+        );
+    }
+
+    /// 通常のナビゲーション (Push) では確かめない。移った先は今まさに列挙できた場所なので、
+    /// 1 往復増やす理由がない（クラウドは往復がそのまま API クォータになる）。
+    #[test]
+    fn an_unwatched_pane_does_not_check_itself_on_ordinary_navigation() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            gd_path, probing_fs, show_gdrive_folder,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        attach_mock_list_view(&mut state);
+        let (probe, rx) = probing_fs(&["id3"]);
+        let fs: Arc<dyn crate::domain::FileSystem> = probe;
+        show_gdrive_folder(&mut state, FOLDER3, fs.clone());
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: gd_path(FOLDER3),
+                result: Ok(PreparedListing {
+                    path: gd_path(FOLDER3),
+                    fs,
+                    items: vec![],
+                    kind: NavKind::Push,
+                    target_name: None,
+                }),
+            },
+        );
+
+        assert!(rx.try_recv().is_err(), "移動のたびに往復を増やさない");
+    }
+
+    /// 表示中のクラウドフォルダーの列挙が「確かに無い」で失敗したら、**エラーを出さずに**
+    /// 祖先へ移る確認を起こす。Graph / Dropbox / Box / WebDAV / SFTP / FTP は削除済み
+    /// フォルダーの列挙が 404 相当で失敗するため、現状はここでモーダルが出ていた。
+    #[test]
+    fn a_missing_cloud_folder_falls_back_instead_of_alerting() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state_observing_dialogs, gd_path, next_probe, probing_fs,
+            show_gdrive_folder,
+        };
+
+        let (mut state, dialogs) =
+            create_test_state_observing_dialogs(Arc::new(crate::tests::mocks::MockFileSystem::new(
+                vec![],
+            )));
+        enable_role_resolve_jobs(&mut state);
+        attach_mock_list_view(&mut state);
+        let (probe, rx) = probing_fs(&["id3"]);
+        show_gdrive_folder(&mut state, FOLDER3, probe);
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: gd_path(FOLDER3),
+                result: Err(AppError::PathNotFound("id3".to_string())),
+            },
+        );
+
+        assert_eq!(next_probe(&rx), PathBuf::from("id3"));
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "自分が消えただけならエラーは出さず祖先へ移る"
+        );
+    }
+
+    /// 対照: **判定不能**（認証切れ・通信断）では従来どおりエラーを出し、確認も起こさない。
+    /// ここを一緒に伏せると、トークンが切れただけで「無反応のまま何も起きない」ことになる。
+    #[test]
+    fn an_auth_failure_on_a_cloud_folder_still_alerts() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state_observing_dialogs, gd_path, probing_fs, show_gdrive_folder,
+        };
+
+        let (mut state, dialogs) =
+            create_test_state_observing_dialogs(Arc::new(crate::tests::mocks::MockFileSystem::new(
+                vec![],
+            )));
+        enable_role_resolve_jobs(&mut state);
+        attach_mock_list_view(&mut state);
+        let (probe, rx) = probing_fs(&["id3"]);
+        show_gdrive_folder(&mut state, FOLDER3, probe);
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: gd_path(FOLDER3),
+                result: Err(AppError::Unauthorized),
+            },
+        );
+
+        assert!(
+            !dialogs.error_calls.lock().unwrap().is_empty(),
+            "判定不能は失敗として知らせる"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "判定不能では表示中フォルダーから動かさない"
+        );
     }
 
     #[test]
