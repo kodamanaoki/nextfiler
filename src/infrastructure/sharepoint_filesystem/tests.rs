@@ -1551,6 +1551,93 @@ fn search_resolves_parent_paths_by_id_and_caches_them() {
     );
 }
 
+/// **何ページ目で 401 を受けても refresh して継続する**（#1301 のレビュー指摘）。
+///
+/// 一度は「1 件も流していないときだけ再試行」というガードを入れていたが、過剰だった。
+/// 再試行は `next_link` が指す**そのページだけ**をやり直すので、既に流したページを取り直す
+/// ことはなく重複しない。ガードがあると、長い検索の途中でトークンが切れた瞬間に refresh
+/// されないまま失敗する。
+///
+/// **トークンでページを区別する**（同じ URL に 401 と 200 を積むと、どちらが使われたか
+/// mockito の内部順序に依存する）。2 ページ目は refresh 後のトークンでしか 200 にならないので、
+/// 結果が 2 件そろっていること自体が「refresh が効いた」証拠になる。
+#[test]
+fn search_refreshes_and_continues_when_a_later_page_is_unauthorized() {
+    let mut server = Server::new();
+    let base = server.url();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    // 1 ページ目は初期トークンで通り、次ページへのリンクを返す。
+    let _page1 = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+        )
+        .match_header("authorization", "Bearer initial_token")
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [
+                 {{"id": "1", "name": "a.txt", "size": 1,
+                   "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                   "parentReference": {{"path": "/drives/drive1/root:/Work"}}}}
+               ], "@odata.nextLink": "{base}/page2"}}"#
+        ))
+        .create();
+    // 2 ページ目は初期トークンだと 401。ここで打ち切ると a.txt しか出ない。
+    let _page2_stale = server
+        .mock("GET", "/page2")
+        .match_header("authorization", "Bearer initial_token")
+        .with_status(401)
+        .with_body(r#"{"error": {"code": "InvalidAuthenticationToken"}}"#)
+        .create();
+    // refresh 後のトークンなら通る。
+    let page2_fresh = server
+        .mock("GET", "/page2")
+        .match_header("authorization", "Bearer refreshed_token")
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "2", "name": "b.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work"}}
+               ]}"#,
+        )
+        .expect(1)
+        .create();
+
+    let auth = auth_service_refreshing(
+        "initial_token",
+        std::time::Duration::from_secs(3600),
+        "refreshed_token",
+        ServiceType::SharePoint,
+    );
+    let fs = SharePointFileSystem::new(auth).with_base_url(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .expect("2 ページ目の 401 は refresh して続けるべき");
+
+    page2_fresh.assert();
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["a.txt", "b.txt"],
+        "1 ページ目を重複させず、2 ページ目も取り切るべき"
+    );
+}
+
 /// **親解決の一時障害を「結果の欠落」に変えない**（#1301 のレビュー指摘）。
 ///
 /// SharePoint はヒットごとにこの GET が要るため、トークン失効・通信障害・429/5xx まで

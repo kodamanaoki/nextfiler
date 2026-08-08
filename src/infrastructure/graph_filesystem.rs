@@ -1190,7 +1190,6 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
         // 親フォルダーの解決結果はページをまたいで使い回す（同じフォルダーを何度も引かない）。
         let mut parent_paths: HashMap<String, String> = HashMap::new();
         let mut next_link: Option<String> = None;
-        let mut pushed = 0usize;
         loop {
             check_cancellation(cancel)?;
             let page = block_on_async(self.search_page_async(
@@ -1202,14 +1201,14 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
             // 一覧と同じく、401 は block_in_place を使わない同期コンテキストでリフレッシュして
             // 1 度だけ再試行する（SharePoint のみ）。
             //
-            // **再試行できるのは 1 件も流していないときだけ。** 検索はページごとに sink へ
-            // 流すため、2 ページ目以降で 401 を受けてからやり直すと 1 ページ目が二重に並ぶ。
-            // 全件を溜めてから返す一覧（`list_directory`）には無い制約なので、そちらの
-            // 書き方をそのまま持ってくると気付かないまま重複する。
+            // **再試行は「そのページだけ」をやり直す。** `next_link` は失敗したページを指した
+            // ままなので、既に流したページを取り直すことはなく、何ページ目で 401 を受けても
+            // 重複しない。検索全体を最初から実行し直す形（`list_directory` のように全件を
+            // 溜めてから返す実装）なら重複するが、ここはページ単位で進むためその心配が無い。
+            // 「まだ 1 件も流していないときだけ再試行する」というガードを一度入れたが、長い
+            // 検索の途中でトークンが切れた瞬間に refresh されなくなるだけで、過剰だった。
             let (items, next) = match page {
-                Err(AppError::Unauthorized)
-                    if P::should_refresh_on_unauthorized() && pushed == 0 =>
-                {
+                Err(AppError::Unauthorized) if P::should_refresh_on_unauthorized() => {
                     self.auth_service.force_refresh()?;
                     block_on_async(self.search_page_async(
                         base,
@@ -1222,7 +1221,6 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
             };
 
             if !items.is_empty() {
-                pushed += items.len();
                 sink.push_batch(items);
             }
             match next {
