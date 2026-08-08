@@ -609,6 +609,16 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         menu::IDM_FILE_EXTRACT,
         Category::FileOps,
     ),
+    // 分割 / 結合（#868）。使う頻度が低いので**既定キーを持たない**が、`copy_path` /
+    // `copy_name` と同じくカタログには載せる（`[keybindings]` で好きなキーを割り当てられる）。
+    // 常設の入口はツールメニューとコマンドパレット。
+    c(
+        "split",
+        Scope::List,
+        menu::IDM_FILE_SPLIT,
+        Category::FileOps,
+    ),
+    c("join", Scope::List, menu::IDM_FILE_JOIN, Category::FileOps),
     c(
         "registered_copy",
         Scope::List,

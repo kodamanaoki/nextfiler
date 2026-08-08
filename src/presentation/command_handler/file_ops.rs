@@ -146,6 +146,12 @@ dispatch_commands! {
     menu::IDM_FILE_EXTRACT => {
         FileOperationController::handle_extract_paths(state, window);
     }
+    menu::IDM_FILE_SPLIT => {
+        FileOperationController::handle_split_file(state, window);
+    }
+    menu::IDM_FILE_JOIN => {
+        FileOperationController::handle_join_files(state, window);
+    }
     menu::IDM_FILE_TIMESTAMP => {
         FilePropertiesController::handle_update_timestamp(state, active_idx, window);
     }

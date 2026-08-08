@@ -920,6 +920,74 @@ impl FileJob for ExtractJob {
     }
 }
 
+/// 選択ファイルを指定サイズのパートへ分割するジョブ（#868）。
+///
+/// 実体は [`file_split::split_file`](crate::application::file_split::split_file) で、FS の能力
+/// （`CompressibleFileSystem` のような）ではなく `open_read` + `open_write` だけで動く。
+/// ここはジョブの器（進捗とキャンセルトークンの受け渡し）に徹する。
+pub struct SplitFileJob {
+    pub src: PathBuf,
+    pub fs: Arc<dyn FileSystem>,
+    pub dest_dir: PathBuf,
+    /// 出力パートの基底名。`base_name.001`, `.002`, … が作られる。
+    pub base_name: String,
+    /// 元ファイルのサイズ（進捗の分母）。一覧が持つ値をそのまま運ぶ。
+    pub total_bytes: u64,
+    pub part_size: u64,
+    /// ユーザーが打ったサイズの綴り。パート数が多すぎるときのエラー文へ差し込む。
+    pub size_display: String,
+}
+
+impl FileJob for SplitFileJob {
+    fn op_type(&self) -> usize {
+        file_op::SPLIT_FILE
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        crate::application::file_split::split_file(
+            self.fs.as_ref(),
+            &self.src,
+            &self.base_name,
+            &self.dest_dir,
+            self.total_bytes,
+            self.part_size,
+            &self.size_display,
+            Some(ctx.progress),
+            Some(ctx.cancellation_token),
+        )
+        .map(|_| ())
+    }
+}
+
+/// 連番パートを 1 本のファイルへ結合するジョブ（#868）。[`SplitFileJob`] の逆。
+pub struct JoinFilesJob {
+    /// 選択されたパートの実名。フラット id の FS ではパスから復元できないため選択時の値を
+    /// 運ぶ（#467 と同じ理由）。途中のパートでもよく、結合は常に `.001` から始まる。
+    pub selected_part: String,
+    pub fs: Arc<dyn FileSystem>,
+    pub dest_dir: PathBuf,
+    /// 出力ファイル名（通常は `.NNN` を剥がした元の名前）。
+    pub out_name: String,
+}
+
+impl FileJob for JoinFilesJob {
+    fn op_type(&self) -> usize {
+        file_op::JOIN_FILES
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        crate::application::file_split::join_files(
+            self.fs.as_ref(),
+            &self.selected_part,
+            &self.dest_dir,
+            &self.out_name,
+            Some(ctx.progress),
+            Some(ctx.cancellation_token),
+        )
+        .map(|_| ())
+    }
+}
+
 /// 複数対象のタイムスタンプを一括変更するジョブ（#939）。
 ///
 /// 各 `(パス, FileTimestamps)` の `Some` の種別のみ設定し、`None` は据え置く。forward は全 entries

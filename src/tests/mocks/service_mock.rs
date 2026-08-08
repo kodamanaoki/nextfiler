@@ -204,6 +204,11 @@ pub struct MockDialogService {
     /// 圧縮ダイアログに渡された `(初期名, 初期選択形式)` の記録。**初期選択まで記録する**のは、
     /// 前回選択の復元が効いていることをテストで確かめるため。
     pub compress_calls: Arc<Mutex<Vec<(String, ArchiveFormat)>>>,
+    /// 分割ダイアログ（#868）の戻り値 `(基底名, サイズ欄の文字列)`。`None` はキャンセル相当。
+    pub split_results: Arc<Mutex<VecDeque<Option<(String, String)>>>>,
+    /// 分割ダイアログに渡された `(初期名, 初期サイズ, プリセット候補)` の記録。**候補まで
+    /// 記録する**のは、プリセットが訳文込みで組み立てられて届くことをテストで確かめるため。
+    pub split_calls: Arc<Mutex<Vec<(String, String, Vec<String>)>>>,
 }
 
 impl MockDialogService {
@@ -235,6 +240,8 @@ impl MockDialogService {
             progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
             compress_results: Arc::new(Mutex::new(VecDeque::new())),
             compress_calls: Arc::new(Mutex::new(Vec::new())),
+            split_results: Arc::new(Mutex::new(VecDeque::new())),
+            split_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -244,6 +251,11 @@ impl MockDialogService {
 
     pub fn push_compress_result(&self, result: Option<CompressDialogResult>) {
         self.compress_results.lock().unwrap().push_back(result);
+    }
+
+    /// 分割ダイアログの戻り値を積む（#868）。`(基底名, サイズ欄の文字列)`。
+    pub fn push_split_result(&self, result: Option<(String, String)>) {
+        self.split_results.lock().unwrap().push_back(result);
     }
 
     pub fn push_compare_result(
@@ -359,6 +371,28 @@ impl DialogService for MockDialogService {
             .unwrap()
             .push((initial_name.to_string(), initial_format));
         Ok(self.compress_results.lock().unwrap().pop_front().flatten())
+    }
+
+    fn show_split_dialog(
+        &self,
+        _parent: HWND,
+        _title: &str,
+        initial_name: &str,
+        initial_size: &str,
+        size_choices: &[String],
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        _registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        self.split_calls.lock().unwrap().push((
+            initial_name.to_string(),
+            initial_size.to_string(),
+            size_choices.to_vec(),
+        ));
+        Ok(self.split_results.lock().unwrap().pop_front().flatten())
     }
 
     fn create_progress_dialog(

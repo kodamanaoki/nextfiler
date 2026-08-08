@@ -1,0 +1,827 @@
+//! ファイルの分割と結合（#868）。
+//!
+//! [`FileSystem::open_read`] と [`WritableFileSystem::open_write`] だけを相手にし、どの FS から
+//! 来たストリームかは問わない。圧縮（`CompressibleFileSystem`）のように FS の能力として
+//! 足さないのは、分割・結合が**形式を持たない純粋なバイト操作**だからで、この 2 つを備えた
+//! FS（ローカル・クラウド・接続型）なら実装を 1 本で共有できる。ジョブ側から見た形は
+//! `job_manager` のストリーミングコピー（`cross_fs_copy_items`）と同じ。
+//!
+//! ## 規約（[`split_size`] が単一ソース）
+//!
+//! パート名は**元の実名 + `.001`**（`report.pdf` → `report.pdf.001`）。拡張子を落とさない
+//! ので、結合は `.NNN` を剥がすだけで元の名前が無損失で戻る。
+//!
+//! ## 途中で失敗したら何も残さない
+//!
+//! 分割・結合とも、**エラーやキャンセルで抜けるときは自分が作ったものを消す**。半端に残った
+//! `.001` は「揃っていない連番」として結合側の入力になり得るし、途中までの結合結果は中身が
+//! 欠けたファイルそのもの。元ファイルには触れないので、消しても失うものは無い。
+//!
+//! [`FileSystem::open_read`]: crate::domain::file_system::FileSystem::open_read
+//! [`WritableFileSystem::open_write`]: crate::domain::file_system::WritableFileSystem::open_write
+//! [`split_size`]: crate::domain::split_size
+
+use crate::domain::error::AppError;
+use crate::domain::file_system::{
+    ByteProgressScope, FileSystem, FileType, ProgressInfo, WritableFileSystem, collect_directory,
+};
+use crate::domain::fs_boundary_path::join_child;
+use crate::domain::split_size::{MAX_PARTS, parse_part_name, part_name};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 1 回の `read` / `write` で運ぶバイト数。
+///
+/// ストリーミングコピー（8 KiB）より大きく取るのは、分割・結合が 1 ファイルを端から端まで
+/// 流すだけで、チャンクごとに増える判断（競合確認・項目の切り替え）が無いため。64 KiB は
+/// ハッシュ計算（`file_hash`）と揃えてあり、キャンセルの応答性と読み書き効率の折り合い。
+const CHUNK_SIZE: usize = 64 * 1024;
+
+/// 進捗コールバックの型（`FileSystem` の各操作と同じ形）。
+type ProgressFn<'a> = Option<&'a (dyn Fn(ProgressInfo) + Send + Sync)>;
+
+/// 列挙した 1 項目のうち、分割・結合が使うぶんだけ。
+struct DirEntry {
+    path: PathBuf,
+    size: u64,
+    is_file: bool,
+}
+
+/// キャンセル済みなら `true`。トークンが無いときは常に `false`。
+fn is_cancelled(token: Option<&AtomicBool>) -> bool {
+    token.is_some_and(|t| t.load(Ordering::Relaxed))
+}
+
+/// 作ってしまったファイルを消す（後始末専用の best-effort）。
+///
+/// 恒久削除を宣言している FS（ローカル等）ではごみ箱を経由しない。**自分が今作った半端な
+/// 中間物**を片付けるだけなので、ユーザーのごみ箱に置いても復元する意味が無く、むしろ
+/// 「消した覚えのないもの」が溜まる。宣言していない FS では通常削除へ落ちる。
+///
+/// ここでの失敗は握り潰す。呼び出し側は既に別のエラー（またはキャンセル）を返す途中で、
+/// 後始末の失敗でそれを差し替えると原因が消える。
+fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let result = if w_fs.supports_permanent_delete() {
+        w_fs.delete_items_permanently(paths, None, None, None, None)
+    } else {
+        w_fs.delete_items(paths, None, None, None, None).map(|_| ())
+    };
+    if let Err(e) = result {
+        log::warn!("分割・結合の後始末に失敗（{} 件）: {e}", paths.len());
+    }
+}
+
+/// `dir` 直下の項目を「名前キー → [`DirEntry`]」で引ける表にする。
+///
+/// 合成パスの [`exists`](FileSystem::exists) で済ませないのは、フラット id の FS
+/// （`gdrive://{id}` / `box://{id}`）では `{dir}/{name}` が有効な id にならず**常に存在しない**
+/// と答えるため（#774 と同型）。1 回の列挙なら階層パスの FS でも往復が増えない。
+///
+/// キーは FS の名前規則（[`NameEquivalence`]）で畳む。Windows ローカルで `A.TXT.001` と
+/// `a.txt.001` を別物と見ると、既存パートの検出をすり抜けて上書きしてしまう。
+///
+/// フォルダーも載せる。名前の衝突判定はファイルに限らないし、逆に**結合の入力はファイルだけ**
+/// に絞る必要がある（`report.pdf.002` という名前のフォルダーをパートと見なすと、サイズ 0 の
+/// 項目として黙って飛ばされ、中身の欠けたファイルができる）。
+///
+/// [`NameEquivalence`]: crate::domain::file_system::NameEquivalence
+fn index_directory(fs: &dyn FileSystem, dir: &Path) -> Result<HashMap<String, DirEntry>, AppError> {
+    let equivalence = fs.name_equivalence();
+    Ok(collect_directory(fs, dir)?
+        .into_iter()
+        .filter(|item| item.file_type != FileType::ParentDir)
+        .map(|item| {
+            (
+                equivalence.name_key(&item.name),
+                DirEntry {
+                    path: item.path,
+                    size: item.size,
+                    // 「ファイルである」ではなく「ディレクトリでない」で判定する。書庫
+                    // （[`FileType::Archive`]）や symlink も中身を読める実体で、`File` だけに
+                    // 絞ると `report.zip.001` のようなパートを取りこぼす。
+                    is_file: !item.file_type.is_dir(),
+                },
+            )
+        })
+        .collect())
+}
+
+/// 書き込み先のハンドルを用意する。
+///
+/// id ベースの FS（Google Drive）は書き込み前に実体を作らないと id が得られないため、
+/// [`create_file`](WritableFileSystem::create_file) の戻り値を使う。階層パスの FS は
+/// [`join_child`] で組んだパスをそのまま渡す（`dest_dir.join(name)` は Windows で `\` を挿し、
+/// URL / サーバー絶対パス / id チェーンに対して規約を破る。#1086 と同型）。
+fn prepare_target(
+    w_fs: &dyn WritableFileSystem,
+    dest_dir: &Path,
+    name: &str,
+) -> Result<PathBuf, AppError> {
+    if w_fs.requires_create_before_write() {
+        w_fs.create_file(dest_dir, name)
+    } else {
+        Ok(join_child(dest_dir, name))
+    }
+}
+
+/// この FS の書き込み能力。持たない FS（アーカイブ内など）はここで弾く。
+fn writable(fs: &dyn FileSystem) -> Result<&dyn WritableFileSystem, AppError> {
+    fs.as_writable().ok_or(AppError::Unsupported)
+}
+
+/// `src` を `part_size` バイトずつに分けて `dest_dir` へ書き出す。
+///
+/// `base_name` は出力パートの基底名で、`base_name.001`, `base_name.002`, … が作られる。
+/// `total_bytes` は進捗の分母（元ファイルのサイズ）で、実際の書き出しは**ストリームの終端まで**
+/// 行う。分母が実サイズとずれていても中身が欠けることはない。`size_display` はユーザーが
+/// 指定したサイズの綴りで、パート数が多すぎるときのエラー文へそのまま差し込む。
+///
+/// 戻り値は作成したパートのパス（連番順）。
+///
+/// 既存のパートがあれば **1 バイトも書かずに** [`AppError::AlreadyExists`] を返す。上書きすると
+/// 「前回の分割の残骸と今回のパートが混ざった連番」ができ、結合すると壊れたファイルになる。
+#[allow(clippy::too_many_arguments)]
+pub fn split_file(
+    fs: &dyn FileSystem,
+    src: &Path,
+    base_name: &str,
+    dest_dir: &Path,
+    total_bytes: u64,
+    part_size: u64,
+    size_display: &str,
+    progress: ProgressFn<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PathBuf>, AppError> {
+    let w_fs = writable(fs)?;
+    if part_size == 0 {
+        return Err(AppError::SplitTooManyParts(size_display.to_string()));
+    }
+
+    // 空ファイルでも 1 個は作る（`.001` が 0 バイト）。結合すれば元どおり空で戻る。
+    let expected_parts = total_bytes.div_ceil(part_size).max(1);
+    if expected_parts > MAX_PARTS {
+        return Err(AppError::SplitTooManyParts(size_display.to_string()));
+    }
+
+    let equivalence = fs.name_equivalence();
+    let existing = index_directory(fs, dest_dir)?;
+    let taken = |name: &str| existing.contains_key(&equivalence.name_key(name));
+
+    // 書き始める前に、これから作る名前が空いていることを**まとめて**確かめる。1 個ずつ
+    // 確かめながら進めると、途中で衝突に気づいたときには既にパートが出来ている。
+    for index in 1..=expected_parts {
+        let name = part_name(base_name, index);
+        if taken(&name) {
+            return Err(AppError::AlreadyExists(name));
+        }
+    }
+
+    let mut created: Vec<PathBuf> = Vec::new();
+    let result = split_stream(
+        fs,
+        w_fs,
+        src,
+        base_name,
+        dest_dir,
+        total_bytes,
+        part_size,
+        expected_parts,
+        &taken,
+        progress,
+        cancel,
+        &mut created,
+    );
+
+    match result {
+        Ok(()) => Ok(created),
+        Err(e) => {
+            cleanup(w_fs, &created);
+            Err(e)
+        }
+    }
+}
+
+/// [`split_file`] の本体（読み書きのループ）。作成したパートは `created` へ積み、失敗しても
+/// 呼び出し側が後始末できるようにする。
+#[allow(clippy::too_many_arguments)]
+fn split_stream(
+    fs: &dyn FileSystem,
+    w_fs: &dyn WritableFileSystem,
+    src: &Path,
+    base_name: &str,
+    dest_dir: &Path,
+    total_bytes: u64,
+    part_size: u64,
+    expected_parts: u64,
+    taken: &dyn Fn(&str) -> bool,
+    progress: ProgressFn<'_>,
+    cancel: Option<&AtomicBool>,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), AppError> {
+    let report = |done: usize, written: u64, name: &str| {
+        if let Some(progress) = progress {
+            progress(ProgressInfo {
+                total_items: expected_parts as usize,
+                processed_items: done,
+                total_bytes,
+                processed_bytes: written,
+                current_item_name: name.to_string(),
+                byte_scope: ByteProgressScope::Job,
+            });
+        }
+    };
+
+    let mut reader = fs.open_read(src)?;
+    let mut buffer = vec![0u8; CHUNK_SIZE];
+    // `buffer[carry..filled]` が「読み終えたがまだ書いていない」ぶん。パートの境界は読み出し
+    // 単位と揃わないので、あふれたぶんを次のパートの先頭へ持ち越す。
+    let mut carry = 0usize;
+    let mut filled = 0usize;
+    let mut eof = false;
+    let mut written_total: u64 = 0;
+    let mut index: u64 = 0;
+
+    loop {
+        // 次のパートを開くには最低 1 バイト要る。ただし空ファイルだけは例外で、0 バイトの
+        // `.001` を 1 個作る（作らないと結合で戻せる対象が無くなる）。
+        if carry == filled && !eof {
+            if is_cancelled(cancel) {
+                return Err(AppError::OperationCancelled);
+            }
+            filled = reader.read(&mut buffer).map_err(AppError::Io)?;
+            carry = 0;
+            eof = filled == 0;
+        }
+        if carry == filled && eof && index > 0 {
+            break;
+        }
+
+        index += 1;
+        let name = part_name(base_name, index);
+        // 実サイズが `total_bytes` を超えると事前検査の範囲外の名前が出る。書く直前に確かめる。
+        if taken(&name) {
+            return Err(AppError::AlreadyExists(name));
+        }
+        let target = prepare_target(w_fs, dest_dir, &name)?;
+        created.push(target.clone());
+        report(created.len() - 1, written_total, &name);
+
+        let mut writer = w_fs.open_write(&target, Some(part_size), None, None)?;
+        let mut part_written: u64 = 0;
+        while part_written < part_size {
+            if is_cancelled(cancel) {
+                return Err(AppError::OperationCancelled);
+            }
+            if carry == filled {
+                if eof {
+                    break;
+                }
+                filled = reader.read(&mut buffer).map_err(AppError::Io)?;
+                carry = 0;
+                if filled == 0 {
+                    eof = true;
+                    break;
+                }
+            }
+            let room = (part_size - part_written) as usize;
+            let take = room.min(filled - carry);
+            writer
+                .write_all(&buffer[carry..carry + take])
+                .map_err(AppError::Io)?;
+            carry += take;
+            part_written += take as u64;
+            written_total += take as u64;
+            report(created.len() - 1, written_total, &name);
+        }
+        // クラウド FS では `flush` の完了がアップロードの完了。ここを待たずに次のパートへ
+        // 進むと、進捗の「n 個目まで完了」が実際より先行する。
+        writer.flush().map_err(AppError::Io)?;
+        report(created.len(), written_total, &name);
+
+        if eof && carry == filled {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// `selected_part` と同じ基底名を持つ連番を 1 本のファイルへ結合して `dest_dir` へ書き出す。
+///
+/// `selected_part` は選択されたパートの実名（`report.pdf.002` のような途中のパートでもよい。
+/// 結合は常に `.001` から行う）。`out_name` は出力ファイル名で、通常は `.NNN` を剥がした元の名前。
+///
+/// パスは**すべて `dest_dir` の列挙から取る**。選択項目のパスを持ち回らないのは、列挙が返す
+/// パスがどの FS でも実体を指す（フラット id のクラウドでは実 id）ため、そちらが常に正しいから。
+///
+/// `.001` から最大番号まで**揃っていなければ 1 バイトも書かない**（[`AppError::SplitPartsMissing`]）。
+/// 欠けたところで打ち切ると、エラーも出さずに中身が途中までのファイルができる。
+pub fn join_files(
+    fs: &dyn FileSystem,
+    selected_part: &str,
+    dest_dir: &Path,
+    out_name: &str,
+    progress: ProgressFn<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, AppError> {
+    let w_fs = writable(fs)?;
+    let (base, _) = parse_part_name(selected_part)
+        .ok_or_else(|| AppError::InvalidFileName(selected_part.to_string()))?;
+
+    let equivalence = fs.name_equivalence();
+    let entries = index_directory(fs, dest_dir)?;
+    let base_key = equivalence.name_key(base);
+
+    // 同じ基底名を持つパートの**最大番号**を求める。「見つからなくなるまで」で止めると、
+    // 途中が欠けた連番を「そこまでが全部」と誤認して静かに切り詰めたファイルを作る。
+    //
+    // ここではファイルかどうかを見ない。番号を数える側で弾くと、パートと同じ名前の
+    // フォルダーがあったときにその番号ごと存在しないことになり、結局「そこまでが全部」と
+    // 誤認して切り詰める。読めない実体は下の突き合わせで欠番として扱う。
+    let max_index = entries
+        .keys()
+        .filter_map(|key| parse_part_name(key))
+        .filter(|(b, _)| *b == base_key)
+        .map(|(_, i)| i)
+        .max()
+        .unwrap_or(1);
+
+    let mut parts: Vec<(PathBuf, u64)> = Vec::with_capacity(max_index as usize);
+    for index in 1..=max_index {
+        let name = part_name(base, index);
+        match entries.get(&equivalence.name_key(&name)) {
+            Some(entry) if entry.is_file => parts.push((entry.path.clone(), entry.size)),
+            _ => return Err(AppError::SplitPartsMissing(name)),
+        }
+    }
+
+    if entries.contains_key(&equivalence.name_key(out_name)) {
+        return Err(AppError::AlreadyExists(out_name.to_string()));
+    }
+
+    let total_bytes: u64 = parts.iter().map(|(_, size)| *size).sum();
+    let target = prepare_target(w_fs, dest_dir, out_name)?;
+
+    let result = join_stream(fs, w_fs, &parts, &target, out_name, total_bytes, progress, cancel);
+
+    match result {
+        Ok(()) => Ok(target),
+        Err(e) => {
+            cleanup(w_fs, std::slice::from_ref(&target));
+            Err(e)
+        }
+    }
+}
+
+/// [`join_files`] の本体（読み書きのループ）。
+#[allow(clippy::too_many_arguments)]
+fn join_stream(
+    fs: &dyn FileSystem,
+    w_fs: &dyn WritableFileSystem,
+    parts: &[(PathBuf, u64)],
+    target: &Path,
+    out_name: &str,
+    total_bytes: u64,
+    progress: ProgressFn<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AppError> {
+    let report = |done: usize, written: u64| {
+        if let Some(progress) = progress {
+            progress(ProgressInfo {
+                total_items: parts.len(),
+                processed_items: done,
+                total_bytes,
+                processed_bytes: written,
+                current_item_name: out_name.to_string(),
+                byte_scope: ByteProgressScope::Job,
+            });
+        }
+    };
+
+    let mut writer = w_fs.open_write(target, Some(total_bytes), None, None)?;
+    let mut buffer = vec![0u8; CHUNK_SIZE];
+    let mut written: u64 = 0;
+
+    for (done, (path, _)) in parts.iter().enumerate() {
+        if is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
+        report(done, written);
+
+        let mut reader = fs.open_read(path)?;
+        loop {
+            if is_cancelled(cancel) {
+                return Err(AppError::OperationCancelled);
+            }
+            let filled = reader.read(&mut buffer).map_err(AppError::Io)?;
+            if filled == 0 {
+                break;
+            }
+            writer
+                .write_all(&buffer[..filled])
+                .map_err(AppError::Io)?;
+            written += filled as u64;
+            report(done, written);
+        }
+    }
+
+    // クラウド FS ではここでアップロードが完了する。完了の進捗はその後に送る。
+    writer.flush().map_err(AppError::Io)?;
+    report(parts.len(), written);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::FileItem;
+    use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem, MockReadOnlyFs};
+    use std::sync::{Arc, Mutex};
+
+    fn file_item(dir: &str, name: &str, size: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("{dir}/{name}")),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    /// 内容を仕込んだ 1 ファイルだけがあるフォルダーの模擬 FS。
+    fn mock_with_source(dir: &str, name: &str, data: &[u8]) -> MockFileSystem {
+        let fs = MockFileSystem::new(vec![dir]);
+        fs.set_read_data(PathBuf::from(format!("{dir}/{name}")), data.to_vec());
+        fs.set_directory_listing(
+            PathBuf::from(dir),
+            vec![file_item(dir, name, data.len() as u64)],
+        );
+        fs
+    }
+
+    #[test]
+    fn split_writes_one_part_per_chunk_and_keeps_the_original_name_as_the_base() {
+        let data: Vec<u8> = (0u8..=255).cycle().take(2500).collect();
+        let fs = mock_with_source("C:/work", "report.pdf", &data);
+
+        let parts = split_file(
+            &fs,
+            Path::new("C:/work/report.pdf"),
+            "report.pdf",
+            Path::new("C:/work"),
+            data.len() as u64,
+            1000,
+            "1000",
+            None,
+            None,
+        )
+        .expect("分割できる");
+
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("C:/work/report.pdf.001"),
+                PathBuf::from("C:/work/report.pdf.002"),
+                PathBuf::from("C:/work/report.pdf.003"),
+            ],
+            "拡張子を落とさず `.NNN` を足した連番になる"
+        );
+        // 連結すると元のバイト列に戻り、最後のパートだけが端数。
+        let written: Vec<u8> = parts
+            .iter()
+            .flat_map(|p| fs.get_write_data(p).expect("パートが書かれている"))
+            .collect();
+        assert_eq!(written, data);
+        assert_eq!(fs.get_write_data(&parts[2]).unwrap().len(), 500);
+    }
+
+    /// ちょうど割り切れるときに、0 バイトの余分なパートを作らない。
+    #[test]
+    fn split_does_not_append_an_empty_part_when_the_size_divides_evenly() {
+        let data = vec![7u8; 2048];
+        let fs = mock_with_source("C:/work", "blob.bin", &data);
+
+        let parts = split_file(
+            &fs,
+            Path::new("C:/work/blob.bin"),
+            "blob.bin",
+            Path::new("C:/work"),
+            data.len() as u64,
+            1024,
+            "1 KB",
+            None,
+            None,
+        )
+        .expect("分割できる");
+
+        assert_eq!(parts.len(), 2);
+    }
+
+    /// 空ファイルは 0 バイトのパートを 1 個。作らないと結合で戻せる対象が無くなる。
+    #[test]
+    fn split_of_an_empty_file_still_produces_one_part() {
+        let fs = mock_with_source("C:/work", "empty.bin", &[]);
+
+        let parts = split_file(
+            &fs,
+            Path::new("C:/work/empty.bin"),
+            "empty.bin",
+            Path::new("C:/work"),
+            0,
+            1024,
+            "1 KB",
+            None,
+            None,
+        )
+        .expect("分割できる");
+
+        assert_eq!(parts, vec![PathBuf::from("C:/work/empty.bin.001")]);
+        assert_eq!(fs.get_write_data(&parts[0]).unwrap().len(), 0);
+    }
+
+    /// 既存のパートがあるときは **1 バイトも書かない**。上書きすると前回の残骸と混ざった
+    /// 連番ができ、結合結果が静かに壊れる。
+    #[test]
+    fn split_refuses_to_start_when_a_part_name_is_already_taken() {
+        let data = vec![1u8; 3000];
+        let fs = MockFileSystem::new(vec!["C:/work"]);
+        fs.set_read_data(PathBuf::from("C:/work/report.pdf"), data.clone());
+        fs.set_directory_listing(
+            PathBuf::from("C:/work"),
+            vec![
+                file_item("C:/work", "report.pdf", data.len() as u64),
+                // 大小違いでも同じ名前とみなす FS（Windows ローカル相当）。
+                file_item("C:/work", "REPORT.PDF.002", 10),
+            ],
+        );
+
+        let err = split_file(
+            &fs,
+            Path::new("C:/work/report.pdf"),
+            "report.pdf",
+            Path::new("C:/work"),
+            data.len() as u64,
+            1000,
+            "1000",
+            None,
+            None,
+        )
+        .expect_err("既存パートがあるので拒否される");
+
+        assert!(matches!(err, AppError::AlreadyExists(ref name) if name == "report.pdf.002"));
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::OpenWrite(_))),
+            "書き込みを一切始めていない"
+        );
+    }
+
+    /// 単位の打ち間違い（`10 MB` のつもりの `10`）は、パート数の上限で弾く。
+    #[test]
+    fn split_rejects_a_size_that_would_produce_too_many_parts() {
+        let fs = mock_with_source("C:/work", "big.bin", &[]);
+
+        let err = split_file(
+            &fs,
+            Path::new("C:/work/big.bin"),
+            "big.bin",
+            Path::new("C:/work"),
+            MAX_PARTS * 10 + 1,
+            10,
+            "10",
+            None,
+            None,
+        )
+        .expect_err("パートが多すぎるので拒否される");
+
+        assert!(matches!(err, AppError::SplitTooManyParts(ref size) if size == "10"));
+    }
+
+    /// キャンセルすると、作りかけのパートを残さない（恒久削除で片付ける）。
+    #[test]
+    fn cancelling_a_split_removes_the_parts_it_had_already_created() {
+        let data = vec![3u8; 10_000];
+        let fs = mock_with_source("C:/work", "movie.mkv", &data);
+        // 1 パート目を書き終えた時点でキャンセルする。
+        let cancel = AtomicBool::new(false);
+        let flag = &cancel;
+        let progress = move |info: ProgressInfo| {
+            if info.processed_items >= 1 {
+                flag.store(true, Ordering::Relaxed);
+            }
+        };
+
+        let err = split_file(
+            &fs,
+            Path::new("C:/work/movie.mkv"),
+            "movie.mkv",
+            Path::new("C:/work"),
+            data.len() as u64,
+            1000,
+            "1000",
+            Some(&progress),
+            Some(&cancel),
+        )
+        .expect_err("キャンセルされる");
+
+        assert!(matches!(err, AppError::OperationCancelled));
+        let deleted: Vec<Vec<PathBuf>> = fs
+            .get_calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                CallLog::DeleteItemsPermanently(paths) => Some(paths),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted.len(), 1, "後始末は 1 回だけ");
+        assert!(
+            deleted[0].contains(&PathBuf::from("C:/work/movie.mkv.001")),
+            "作ったパートが片付けられている: {:?}",
+            deleted[0]
+        );
+    }
+
+    /// 進捗は単調に増え、最後はパート数・総バイトとも分母に届く（完了判定が成立する）。
+    #[test]
+    fn split_progress_is_monotonic_and_reaches_the_totals() {
+        let data = vec![9u8; 5000];
+        let fs = mock_with_source("C:/work", "data.bin", &data);
+        let log: Arc<Mutex<Vec<(usize, u64, usize, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let progress = move |info: ProgressInfo| {
+            sink.lock().unwrap().push((
+                info.processed_items,
+                info.processed_bytes,
+                info.total_items,
+                info.total_bytes,
+            ));
+        };
+
+        let parts = split_file(
+            &fs,
+            Path::new("C:/work/data.bin"),
+            "data.bin",
+            Path::new("C:/work"),
+            data.len() as u64,
+            2000,
+            "2000",
+            Some(&progress),
+            None,
+        )
+        .expect("分割できる");
+
+        let log = log.lock().unwrap();
+        assert!(!log.is_empty());
+        let mut previous = (0usize, 0u64);
+        for (done, bytes, total_items, total_bytes) in log.iter().copied() {
+            assert_eq!(total_items, parts.len());
+            assert_eq!(total_bytes, data.len() as u64);
+            assert!(
+                (done, bytes) >= previous,
+                "進捗が戻っている: {previous:?} → {:?}",
+                (done, bytes)
+            );
+            previous = (done, bytes);
+        }
+        assert_eq!(previous, (parts.len(), data.len() as u64));
+    }
+
+    /// 連番の途中が欠けていたら **1 バイトも書かない**。欠けたところで打ち切ると、エラーも
+    /// 出さずに中身が途中までのファイルができる。
+    #[test]
+    fn join_refuses_a_sequence_with_a_hole_in_it() {
+        let fs = MockFileSystem::new(vec!["C:/work"]);
+        for name in ["report.pdf.001", "report.pdf.003"] {
+            fs.set_read_data(PathBuf::from(format!("C:/work/{name}")), vec![0u8; 10]);
+        }
+        fs.set_directory_listing(
+            PathBuf::from("C:/work"),
+            vec![
+                file_item("C:/work", "report.pdf.001", 10),
+                file_item("C:/work", "report.pdf.003", 10),
+            ],
+        );
+
+        let err = join_files(
+            &fs,
+            "report.pdf.001",
+            Path::new("C:/work"),
+            "report.pdf",
+            None,
+            None,
+        )
+        .expect_err("002 が無いので拒否される");
+
+        assert!(matches!(err, AppError::SplitPartsMissing(ref name) if name == "report.pdf.002"));
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::OpenWrite(_))),
+            "書き込みを一切始めていない"
+        );
+    }
+
+    /// パートと同じ名前のフォルダーは**欠番として扱う**（読めない実体を 0 バイトのパートと
+    /// して素通りさせない）。番号を数える段で除くと、その番号ごと存在しないことになり
+    /// 「そこまでが全部」と誤認して切り詰めたファイルができる。
+    #[test]
+    fn join_does_not_treat_a_directory_as_a_part() {
+        let fs = MockFileSystem::new(vec!["C:/work"]);
+        fs.set_read_data(PathBuf::from("C:/work/report.pdf.001"), vec![1u8; 8]);
+        let mut dir_entry = file_item("C:/work", "report.pdf.002", 0);
+        dir_entry.file_type = FileType::Directory;
+        fs.set_directory_listing(
+            PathBuf::from("C:/work"),
+            vec![file_item("C:/work", "report.pdf.001", 8), dir_entry],
+        );
+
+        let err = join_files(
+            &fs,
+            "report.pdf.001",
+            Path::new("C:/work"),
+            "report.pdf",
+            None,
+            None,
+        )
+        .expect_err("002 はフォルダーなのでパートではない");
+
+        assert!(matches!(err, AppError::SplitPartsMissing(ref name) if name == "report.pdf.002"));
+    }
+
+    /// 途中のパート（`.002`）を選んでも結合は常に `.001` から始める。そこから先だけを繋いだ
+    /// 半端なファイルは作らない。
+    #[test]
+    fn join_from_a_middle_part_still_starts_at_the_first_one() {
+        let fs = mock_with_source("C:/work", "report.pdf.002", &[0u8; 4]);
+
+        let err = join_files(
+            &fs,
+            "report.pdf.002",
+            Path::new("C:/work"),
+            "report.pdf",
+            None,
+            None,
+        )
+        .expect_err("先頭が無いので結合しない");
+
+        assert!(matches!(err, AppError::SplitPartsMissing(ref name) if name == "report.pdf.001"));
+    }
+
+    /// 出力名が既に使われていたら書かない（結合結果で既存ファイルを潰さない）。
+    #[test]
+    fn join_refuses_to_overwrite_an_existing_output() {
+        let fs = MockFileSystem::new(vec!["C:/work"]);
+        fs.set_read_data(PathBuf::from("C:/work/report.pdf.001"), vec![1u8; 8]);
+        fs.set_directory_listing(
+            PathBuf::from("C:/work"),
+            vec![
+                file_item("C:/work", "report.pdf.001", 8),
+                file_item("C:/work", "report.pdf", 999),
+            ],
+        );
+
+        let err = join_files(
+            &fs,
+            "report.pdf.001",
+            Path::new("C:/work"),
+            "report.pdf",
+            None,
+            None,
+        )
+        .expect_err("既存の出力を潰さない");
+
+        assert!(matches!(err, AppError::AlreadyExists(ref name) if name == "report.pdf"));
+    }
+
+    /// 書き込み能力を持たない FS（アーカイブ内など）は、読めても分割・結合できない。
+    #[test]
+    fn split_and_join_need_a_writable_file_system() {
+        let fs = MockReadOnlyFs(MockFileSystem::new(vec!["C:/work"]));
+
+        assert!(matches!(
+            split_file(
+                &fs,
+                Path::new("C:/work/a.bin"),
+                "a.bin",
+                Path::new("C:/work"),
+                10,
+                5,
+                "5",
+                None,
+                None,
+            ),
+            Err(AppError::Unsupported)
+        ));
+        assert!(matches!(
+            join_files(&fs, "a.bin.001", Path::new("C:/work"), "a.bin", None, None),
+            Err(AppError::Unsupported)
+        ));
+    }
+}

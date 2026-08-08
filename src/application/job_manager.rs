@@ -21,9 +21,9 @@ pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
     DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateScanJob, ExtractJob,
-    FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, ListDirectoryJob, MoveJob,
-    PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
-    ShortcutResolveRequest, SortJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
+    FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob,
+    MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
+    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
     TreeExpansionProducer, UpdateTimestampsJob,
 };
 
@@ -129,6 +129,10 @@ pub mod file_op {
         DUPLICATE_ITEM => Generic;
         COMPRESS_ITEMS => Generic;
         EXTRACT_ITEMS => Generic;
+        /// 選択ファイルを指定サイズのパートへ分割するジョブ（#868）。
+        SPLIT_FILE => Generic;
+        /// 連番パートを 1 本のファイルへ結合するジョブ（#868）。
+        JOIN_FILES => Generic;
         UPDATE_TIMESTAMPS => Generic;
         /// list view のディレクトリ列挙ジョブ（Concurrent レーン）。結果は
         /// `AppMessage::ListDirComplete`。
@@ -1001,6 +1005,48 @@ impl JobManager {
             src,
             src_fs,
             dest: dst,
+        })))
+    }
+
+    /// 選択ファイルを `part_size` バイトずつのパートへ分割する（#868）。
+    ///
+    /// パートは `base_name.001`, `.002`, … として `dest_dir` へ作られる。`size_display` は
+    /// ユーザーが打ったサイズの綴りで、パート数が多すぎるときのエラー文に使う。
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_split_file(
+        &self,
+        src: PathBuf,
+        fs: Arc<dyn FileSystem>,
+        dest_dir: PathBuf,
+        base_name: String,
+        total_bytes: u64,
+        part_size: u64,
+        size_display: String,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(SplitFileJob {
+            src,
+            fs,
+            dest_dir,
+            base_name,
+            total_bytes,
+            part_size,
+            size_display,
+        })))
+    }
+
+    /// `selected_part` と同じ基底名の連番（`.001` から）を `out_name` へ結合する（#868）。
+    pub fn request_join_files(
+        &self,
+        selected_part: String,
+        fs: Arc<dyn FileSystem>,
+        dest_dir: PathBuf,
+        out_name: String,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(JoinFilesJob {
+            selected_part,
+            fs,
+            dest_dir,
+            out_name,
         })))
     }
 
