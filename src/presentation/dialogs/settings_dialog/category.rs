@@ -17,10 +17,6 @@ use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::config::AppConfig;
 
 use super::panel::SettingsPanel;
-use super::{
-    panel_bookmark, panel_box, panel_cloud, panel_display, panel_font, panel_google_drive,
-    panel_language, panel_theme, panel_user_commands, panel_viewer,
-};
 
 /// パネル生成が必要とする依存一式。
 ///
@@ -67,7 +63,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-language",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_language::create(hwnd, font, dpi, deps.config)
+            super::panel_language::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
@@ -75,7 +71,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-display",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_display::create(hwnd, font, dpi, deps.config)
+            super::panel_display::create(hwnd, font, dpi, deps.config)
         }),
     },
     // ビューア（#855）・ユーザーコマンド（#867）はどちらも「一般」の子。
@@ -84,7 +80,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-viewer",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_viewer::create(hwnd, font, dpi, deps.config)
+            super::panel_viewer::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
@@ -92,7 +88,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-user-commands",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_user_commands::create(hwnd, font, dpi, deps.config)
+            super::panel_user_commands::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
@@ -105,20 +101,24 @@ pub const CATEGORIES: &[CategorySpec] = &[
         id: "theme",
         i18n_key: "dialog-settings-category-theme",
         parent: Some("appearance"),
-        make_panel: Some(|hwnd, font, dpi, deps| panel_theme::create(hwnd, font, dpi, deps.config)),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            super::panel_theme::create(hwnd, font, dpi, deps.config)
+        }),
     },
     CategorySpec {
         id: "font",
         i18n_key: "dialog-settings-category-font",
         parent: Some("appearance"),
-        make_panel: Some(|hwnd, font, dpi, deps| panel_font::create(hwnd, font, dpi, deps.config)),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            super::panel_font::create(hwnd, font, dpi, deps.config)
+        }),
     },
     CategorySpec {
         id: "bookmarks",
         i18n_key: "dialog-settings-category-bookmarks",
         parent: None,
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_bookmark::create(hwnd, font, dpi, deps.registered_folder_manager.clone())
+            super::panel_bookmark::create(hwnd, font, dpi, deps.registered_folder_manager.clone())
         }),
     },
     // クラウド（親）配下に「全般（有効/無効）」「Google Drive」「Box」の 3 ページを並べる。
@@ -132,21 +132,25 @@ pub const CATEGORIES: &[CategorySpec] = &[
         id: "cloud-general",
         i18n_key: "dialog-settings-category-cloud-general",
         parent: Some("cloud"),
-        make_panel: Some(|hwnd, font, dpi, deps| panel_cloud::create(hwnd, font, dpi, deps.config)),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            super::panel_cloud::create(hwnd, font, dpi, deps.config)
+        }),
     },
     CategorySpec {
         id: "google-drive",
         i18n_key: "dialog-settings-category-google-drive",
         parent: Some("cloud"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_google_drive::create(hwnd, font, dpi, deps.config)
+            super::panel_google_drive::create(hwnd, font, dpi, deps.config)
         }),
     },
     CategorySpec {
         id: "box",
         i18n_key: "dialog-settings-category-box",
         parent: Some("cloud"),
-        make_panel: Some(|hwnd, font, dpi, deps| panel_box::create(hwnd, font, dpi, deps.config)),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            super::panel_box::create(hwnd, font, dpi, deps.config)
+        }),
     },
 ];
 
