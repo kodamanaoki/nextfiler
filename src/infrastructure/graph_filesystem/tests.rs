@@ -539,21 +539,19 @@ fn search_hit(name: &str, parent: &str) -> String {
     )
 }
 
-/// 検索は `…/root:/{item_path}:/search(q='…')` を叩き、`parentReference` を `$select` で
-/// 明示的に要求する。
+/// 検索は `…/root:/{item_path}:/search(q='…')` を叩く。
 ///
-/// **`$select` に `parentReference` が無いと結果のパスを組み立てられない。** 既定の応答には
-/// 含まれないため、落とすと全件が捨てられて静かに 0 件になる——結果だけを見ても気付けないので
-/// 要求 URL 側で固定する。
+/// **`$select` は付けない。** 結果パスの材料（`parentReference.path` / `webUrl`）はサービスに
+/// よって返る側が違うので、絞ると返らなかった側で全件が捨てられる。実測では
+/// `$select=parentReference` を明示しても SharePoint は `path` を返さなかった。
 #[test]
-fn search_requests_the_subtree_endpoint_with_parent_reference() {
+fn search_requests_the_subtree_endpoint() {
     let mut server = Server::new();
     let m = server
         .mock(
             "GET",
             Matcher::Regex(
-                r"^/drives/testdrive/root:/folder:/search\(q='report'\)\?.*parentReference"
-                    .to_string(),
+                r"^/drives/testdrive/root:/folder:/search\(q='report'\)\?\$top=200$".to_string(),
             ),
         )
         .match_header("authorization", &format!("Bearer {}", TEST_TOKEN) as &str)
@@ -727,28 +725,38 @@ fn search_decodes_percent_encoded_parent_paths() {
     assert_eq!(sink.items[0].path, PathBuf::from("My Docs/a.txt"));
 }
 
-/// `@odata.nextLink` が `$select` を引き継がなかった場合は補う。
+/// **`webUrl` は結果パスに使わない**（#1301）。
 ///
-/// 引き継がれるのが通常だが、そうでなかったときに起きることが悪すぎる——2 ページ目以降の
-/// 項目がすべて `parentReference` を欠き、「親が分からない」として捨てられる。エラーにならず
-/// 件数が減るだけなので実行中は気付けない。すでに乗っていれば触らない。
+/// SharePoint はそのまま使える実 URL を返すこともあるが、拡張子を持たない項目などでは
+/// `…/Forms/AllItems.aspx?ID=137` というフォーム URL を返す。これを結果パスにすると、開けない
+/// うえに種類列が `ASPX?ID=137` になる（実機で確認）。親を辿れない項目は捨てる。
 #[test]
-fn next_link_keeps_the_parent_reference_select() {
-    // 引き継がれていれば URL はそのまま。
-    let with_select = "https://graph.example/next?$select=id,parentReference&$skiptoken=X";
-    assert_eq!(ensure_select(with_select), with_select);
-    // エンコード済みの表記でも「乗っている」と見なす。
-    let encoded = "https://graph.example/next?%24select=id%2CparentReference";
-    assert_eq!(ensure_select(encoded), encoded);
-    // 落ちていれば補う。既存のクエリがあるので区切りは `&`。
-    let without = "https://graph.example/next?$skiptoken=X";
-    let fixed = ensure_select(without);
-    assert!(
-        fixed.starts_with(without) && fixed.contains("parentReference"),
-        "既存のクエリを保ったまま $select を足すべき: {fixed}"
-    );
-    // クエリが 1 つも無ければ区切りは `?`。
-    assert!(ensure_select("https://graph.example/next").contains("?$select="));
+fn search_never_falls_back_to_the_web_url() {
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/drives/testdrive/root:/folder:/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"value": [
+                {{"id": "1", "name": "New File", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "webUrl": "https://example.invalid/Shared%20Documents/Forms/AllItems.aspx?ID=137"}},
+                {}
+            ]}}"#,
+            search_hit("ok.txt", "/drives/testdrive/root:/folder")
+        ))
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(Path::new("folder"), &SearchQuery::new("x"), &mut sink, None)
+        .unwrap();
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["ok.txt"]);
 }
 
 /// 検索語のシングルクォートは OData のリテラル境界。素通しにするとクエリが壊れるので

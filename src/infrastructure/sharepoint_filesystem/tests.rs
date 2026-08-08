@@ -1,6 +1,8 @@
 use super::*;
 use crate::domain::auth::ServiceType;
-use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
+use crate::domain::file_system::{
+    FileSystem, SearchableFileSystem, WritableFileSystem, collect_directory,
+};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use crate::tests::mocks::cloud_auth_mock::{
     auth_service_logged_out, auth_service_refreshing, auth_service_with_token,
@@ -1470,4 +1472,132 @@ fn test_move_items_folder_conflict_is_overwrite_unsupported() {
         other => panic!("expected OverwriteUnsupported, got {:?}", other),
     }
     no_patch.assert();
+}
+
+// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+
+/// **SharePoint の検索応答は `parentReference.path` を返さない**（実測 2026-08-08。`$select` で
+/// 明示要求しても `driveType` / `driveId` / `id` / `siteId` しか入らない）。その場合は
+/// `parentReference.id` から `/items/{id}` を 1 回引いて親の item_path を得る。
+///
+/// ここが動かないと、SharePoint の検索は**エラーにならず全件 0 件**になる（実際にそうなった）。
+/// 解決を 1 回で済ませていること（同じ親のヒットが 2 件でも `/items/{id}` は 1 回）まで見る。
+#[test]
+fn search_resolves_parent_paths_by_id_and_caches_them() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    // 検索応答は path を持たず、親 id だけを返す（実サービスと同じ形）。
+    let _search = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "1", "name": "a.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"driveId": "drive1", "id": "PARENT"}},
+                 {"id": "2", "name": "b.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"driveId": "drive1", "id": "PARENT"}}
+               ]}"#,
+        )
+        .create();
+    // 親の解決は 1 回だけ（2 件が同じ親なのでキャッシュが効く）。
+    let parent = server
+        .mock("GET", "/drives/drive1/items/PARENT")
+        .with_status(200)
+        .with_body(
+            r#"{"id": "PARENT", "name": "Sub", "size": 0,
+                "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                "parentReference": {"path": "/drives/drive1/root:/Work"}}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|"),
+        &crate::domain::virtual_path::SearchQuery::new("a"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    parent.assert();
+    let paths: Vec<String> = sink
+        .items
+        .iter()
+        .map(|i| i.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "https://testsite/testdrive/Work/Sub/a.txt".to_string(),
+            "https://testsite/testdrive/Work/Sub/b.txt".to_string(),
+        ],
+        "親 id から解決した item_path で結果パスを組むべき"
+    );
+}
+
+/// 親を解決できない項目だけを落とし、検索全体は続ける。
+#[test]
+fn search_drops_only_the_items_whose_parent_cannot_be_resolved() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _search = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"value": [
+                 {"id": "1", "name": "gone.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"driveId": "drive1", "id": "MISSING"}},
+                 {"id": "2", "name": "ok.txt", "size": 1,
+                  "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                  "parentReference": {"path": "/drives/drive1/root:/Work"}}
+               ]}"#,
+        )
+        .create();
+    let _missing = server
+        .mock("GET", "/drives/drive1/items/MISSING")
+        .with_status(404)
+        .with_body(r#"{"error": {"code": "itemNotFound"}}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .expect("解決できない項目があっても検索自体は成功するべき");
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["ok.txt"]);
 }

@@ -36,12 +36,17 @@ pub(crate) struct GraphItem {
     pub(crate) parent_reference: Option<GraphParentReference>,
 }
 
-/// driveItem の `parentReference`（#1301）。必要なのは親のパスだけ。
+/// driveItem の `parentReference`（#1301）。
 #[derive(Deserialize, Debug)]
 pub(crate) struct GraphParentReference {
     /// `/drive/root:/Docs/Sub` や `/drives/{drive-id}/root:/Docs/Sub` 形式の親パス。
     /// ドライブルート直下の項目では `/drive/root:` のように `root:` で終わる。
+    ///
+    /// **検索応答では返らないことがある**（実測 2026-08-08: SharePoint は返さない）。
+    /// その場合は [`id`](Self::id) から解決する。
     pub(crate) path: Option<String>,
+    /// 親フォルダーの driveItem id。`path` が無いときの手掛かり。
+    pub(crate) id: Option<String>,
 }
 
 /// `parentReference.path` から、ドライブルート起点の item_path を取り出す（#1301）。

@@ -142,12 +142,6 @@ pub struct GraphFileSystem<P: GraphProvider> {
     pub(crate) provider: P,
 }
 
-/// 検索（#1301）で要求する driveItem のフィールド。
-///
-/// **`parentReference` を必ず含めること。** 検索はドライブ内の任意の深さから項目を返すため、
-/// 親が分からないと結果のパスを組み立てられない（既定の応答には含まれない）。
-const SEARCH_SELECT: &str = "id,name,folder,size,lastModifiedDateTime,parentReference";
-
 /// 検索の 1 ページあたり取得件数。
 const SEARCH_PAGE_SIZE: u32 = 200;
 
@@ -169,27 +163,6 @@ pub(crate) fn search_url(content_root: &str, item_path: &str, needle: &str) -> S
             q
         )
     }
-}
-
-/// `@odata.nextLink` に `$select` が乗っていなければ足す（#1301）。
-///
-/// Graph の nextLink は通常もとのクエリパラメーターを引き継ぐが、**引き継がなかった場合に
-/// 起きることが悪すぎる**: 2 ページ目以降の項目がすべて `parentReference` を欠き、「親が
-/// 分からない」として捨てられる。エラーにならず件数が減るだけなので、実行中は気付けない。
-///
-/// すでに乗っていれば何もしない（サーバーが返した URL は極力そのまま使う）。エンコード済みの
-/// `%24select` 表記も見る。
-fn ensure_select(next_link: &str) -> String {
-    if next_link.contains("$select=") || next_link.contains("%24select=") {
-        return next_link.to_string();
-    }
-    let sep = if next_link.contains('?') { '&' } else { '?' };
-    format!(
-        "{}{}$select={}",
-        next_link,
-        sep,
-        urlencoding::encode(SEARCH_SELECT)
-    )
 }
 
 /// `{content_root}/root` または `{content_root}/root:/{encoded_item_path}` を返す。
@@ -392,9 +365,12 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// 1 語だけをサーバーへ送り、残りの条件（種類・更新日時・名前）は呼び出し元の
     /// `SearchMatcher` が結果に対して適用する。
     ///
-    /// **`$select` で `parentReference` を明示的に要求する。** 検索はドライブ内の任意の深さから
-    /// 項目を返すため、親が分からないと結果のパスを組み立てられない。既定の応答には含まれない
-    /// ので、落とすと全件が「置き場所不明」で捨てられ、静かに 0 件になる。
+    /// **`$select` は付けない。** 検索はドライブ内の任意の深さから項目を返すため結果のパスを
+    /// 組み立てる材料（`parentReference.path` / `webUrl`）が要るが、**どちらが返るかはサービスに
+    /// よって違う**（[`search_result_path`](Self::search_result_path) 参照）。`$select` で絞ると
+    /// 片方しか要求できず、返らなかった側で全件が「置き場所不明」になって静かに 0 件になる。
+    /// 実測では `$select=parentReference` を明示しても SharePoint は `path` を返さなかったので、
+    /// 絞る意味自体が薄い。
     ///
     /// **1 ページ分だけ**返す。ページ送りは同期側（[`SearchableFileSystem::search`]）が回す——
     /// `ListingSink` は `Send` ではなく、`block_on_async` に渡す future へ持ち込めないため。
@@ -404,6 +380,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         path: &Path,
         needle: &str,
         next_link: Option<&str>,
+        parent_paths: &mut HashMap<String, String>,
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
         // 文脈はページごとに引き直す。OneDrive は同期 parse 相当、SharePoint は drive を
         // キャッシュ済みなので、ページ数分の再解決は実質ただ。
@@ -413,15 +390,15 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let token = self.get_token()?;
 
         let url = match next_link {
-            Some(link) => ensure_select(link),
+            Some(link) => link.to_string(),
             None => format!(
-                "{}?$select={}&$top={}",
+                "{}?$top={}",
                 search_url(&content_root, &item_path, needle),
-                urlencoding::encode(SEARCH_SELECT),
                 SEARCH_PAGE_SIZE,
             ),
         };
 
+        log::debug!("[{}::search] GET {}", P::SERVICE_NAME, url);
         let response = self
             .client
             .get(&url)
@@ -429,6 +406,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string()))?;
+        log::debug!("[{}::search] status {}", P::SERVICE_NAME, response.status());
 
         // 一覧と同じく、SharePoint は 401 を同期ラッパー側で force_refresh するため
         // check_graph_response の手前で Unauthorized に落とす。
@@ -446,15 +424,14 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .await
             .map_err(|e| P::make_error(e.to_string()))?;
 
-        let mut items = Vec::with_capacity(json.value.len());
+        let received = json.value.len();
+        let mut items = Vec::with_capacity(received);
         for gi in json.value {
-            // 親が分からない項目（`parentReference` が無い／このドライブ外の `remoteItem`）は
-            // 捨てる。推測でパスを組み立てると、開けも消せもしない項目が結果に並ぶ。
-            let Some(parent_item_path) = gi
-                .parent_reference
-                .as_ref()
-                .and_then(|p| p.path.as_deref())
-                .and_then(graph_api_utils::item_path_from_parent_reference)
+            // 置き場所を決められない項目は捨てる。推測でパスを組み立てると、開けも消せも
+            // しない項目が結果に並ぶ。
+            let Some(parent_item_path) = self
+                .resolve_search_parent(&content_root, gi.parent_reference.as_ref(), parent_paths)
+                .await
             else {
                 continue;
             };
@@ -463,6 +440,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             } else {
                 format!("{}/{}", parent_item_path, gi.name)
             };
+            let path = P::build_result_path(&ctx, &full_item_path);
             let file_type = if gi.folder.is_some() {
                 FileType::Directory
             } else {
@@ -473,14 +451,95 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .map(SystemTime::from);
             items.push(FileItem::new(
                 gi.name,
-                P::build_result_path(&ctx, &full_item_path),
+                path,
                 file_type,
                 gi.size,
                 last_modified,
                 0,
             ));
         }
+        log::debug!(
+            "[{}::search] {} of {} hits placed (next_link={})",
+            P::SERVICE_NAME,
+            items.len(),
+            received,
+            json.next_link.is_some()
+        );
         Ok((items, json.next_link))
+    }
+
+    /// 検索ヒットの親フォルダーを、ドライブルート起点の item_path へ解決する（#1301）。
+    /// 決められなければ `None`（呼び出し元はその項目を捨てる）。
+    ///
+    /// **検索応答の `parentReference` は簡略版**（実測 2026-08-08）。個人用 OneDrive は
+    /// `path` を返すが、SharePoint は `driveType` / `driveId` / `id` / `siteId` しか返さない。
+    /// `path` があればそれで決まり、無ければ `id` を手掛かりに `/items/{id}` を 1 回引く
+    /// （通常の driveItem 取得なら `parentReference.path` が入る）。
+    ///
+    /// **`webUrl` は使わない。** SharePoint はそのまま使える実 URL を返すこともあるが、
+    /// 拡張子を持たない項目などでは `…/Forms/AllItems.aspx?ID=137` というフォーム URL を
+    /// 返す。これを結果パスにすると、開けないうえに種類列が `ASPX?ID=137` になる（実機で確認）。
+    ///
+    /// 解決結果は `parent_paths` にキャッシュする。往復は「ヒットを含むフォルダーの数」で
+    /// 頭打ちになり、再帰走査（フォルダー数ぶん）より必ず少ない。解決に失敗した親は
+    /// キャッシュせず、その項目だけを落とす——検索全体を巻き込まない。
+    async fn resolve_search_parent(
+        &self,
+        content_root: &str,
+        parent: Option<&graph_api_utils::GraphParentReference>,
+        parent_paths: &mut HashMap<String, String>,
+    ) -> Option<String> {
+        let parent = parent?;
+        if let Some(from_path) = parent
+            .path
+            .as_deref()
+            .and_then(graph_api_utils::item_path_from_parent_reference)
+        {
+            return Some(from_path);
+        }
+        let id = parent.id.as_deref()?;
+        if let Some(cached) = parent_paths.get(id) {
+            return Some(cached.clone());
+        }
+        let resolved = self.item_path_by_id(content_root, id).await.ok()?;
+        parent_paths.insert(id.to_string(), resolved.clone());
+        Some(resolved)
+    }
+
+    /// driveItem id から、ドライブルート起点の item_path（デコード済み）を引く（#1301）。
+    /// ドライブルート自身は空文字。
+    async fn item_path_by_id(&self, content_root: &str, id: &str) -> Result<String, AppError> {
+        let token = self.get_token()?;
+        let url = format!("{}/items/{}", content_root, id);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        let response =
+            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
+                .await?;
+        let gi: GraphItem = response
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        // ルート自身には `parentReference.path` が無い（親がいない）。item_path は空。
+        let Some(grandparent) = gi
+            .parent_reference
+            .as_ref()
+            .and_then(|p| p.path.as_deref())
+            .and_then(graph_api_utils::item_path_from_parent_reference)
+        else {
+            return Ok(String::new());
+        };
+        Ok(if grandparent.is_empty() {
+            gi.name
+        } else {
+            format!("{}/{}", grandparent, gi.name)
+        })
     }
 
     // ─── get_item ────────────────────────────────────────────────────────
@@ -1102,11 +1161,18 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
             .server_search_needle()
             .ok_or_else(|| P::make_error("search requires a term or content needle".to_string()))?;
 
+        // 親フォルダーの解決結果はページをまたいで使い回す（同じフォルダーを何度も引かない）。
+        let mut parent_paths: HashMap<String, String> = HashMap::new();
         let mut next_link: Option<String> = None;
         let mut pushed = 0usize;
         loop {
             check_cancellation(cancel)?;
-            let page = block_on_async(self.search_page_async(base, needle, next_link.as_deref()))?;
+            let page = block_on_async(self.search_page_async(
+                base,
+                needle,
+                next_link.as_deref(),
+                &mut parent_paths,
+            ))?;
             // 一覧と同じく、401 は block_in_place を使わない同期コンテキストでリフレッシュして
             // 1 度だけ再試行する（SharePoint のみ）。
             //
@@ -1119,7 +1185,12 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
                     if P::should_refresh_on_unauthorized() && pushed == 0 =>
                 {
                     self.auth_service.force_refresh()?;
-                    block_on_async(self.search_page_async(base, needle, next_link.as_deref()))??
+                    block_on_async(self.search_page_async(
+                        base,
+                        needle,
+                        next_link.as_deref(),
+                        &mut parent_paths,
+                    ))??
                 }
                 other => other?,
             };

@@ -210,7 +210,7 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 
 | サービス | エンドポイント | 配下限定 | 名前 / 内容の分離 | ページング |
 | --- | --- | --- | --- | --- |
-| OneDrive / SharePoint | `…/root:/{path}:/search(q='…')` | 可 | 不可（`q` 1 つ） | `@odata.nextLink` |
+| OneDrive / SharePoint | `…/root:/{path}:/search(q='…')`（`$select` 無し） | 可 | 不可（`q` 1 つ） | `@odata.nextLink` |
 | Dropbox | `files/search_v2` → `files/search/continue_v2` | `options.path` | 不可（`query` 1 つ、`filename_only` で本文の可否だけ切替） | cursor |
 | Box | `GET /2.0/search` | `ancestor_folder_ids` | 不可（`query` 1 つ、`content_types` で対象を切替） | offset（上限 10000） |
 | Google Drive | `GET /files?q=…` | **不可** | 可（`name contains` と `fullText contains` を `and`） | `nextPageToken` |
@@ -226,10 +226,26 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 
 ### サービス固有の事情
 
-- **Graph（OneDrive / SharePoint）**: 検索はドライブ内の任意の深さから項目を返すため、結果の
-  パス組み立てに `parentReference` が要る。**既定の応答には含まれない**ので `$select` で明示
-  要求する（落とすと全件が「置き場所不明」で捨てられ、静かに 0 件になる）。親を解決できない
-  項目（他ドライブの `remoteItem` 等）は捨てる——推測でパスを組むと開けも消せもしない項目が並ぶ。
+- **Graph（OneDrive / SharePoint）の結果パス組み立ては双子で挙動が違う**（実測 2026-08-08）。
+  検索はドライブ内の任意の深さから項目を返すので親が要るが、検索応答の driveItem は簡略版で、
+  通常の取得（`/items/{id}`）とは返るフィールドが揃っていない。
+
+  | | `parentReference.path` | `webUrl` |
+  | --- | --- | --- |
+  | OneDrive 個人用 | **返る**（`/drive/root:`） | `…/?id=…&cid=…`（ポータル URL。パス形式ではない） |
+  | SharePoint | **返らない**（`driveType`/`driveId`/`id`/`siteId` のみ） | `https://{site}/{library}/{path}` |
+
+  そこで **`path` があればそれ、無ければ `parentReference.id` から `/items/{id}` を 1 回引く**
+  （通常の取得なら `path` が入る）。解決結果はページをまたいでキャッシュするので、往復は
+  「ヒットを含むフォルダーの数」で頭打ちになり、再帰走査（フォルダー数ぶん）より必ず少ない。
+
+  **`webUrl` は使わない。** SharePoint はそのまま使える実 URL を返すこともあるが、拡張子を
+  持たない項目などでは `…/Forms/AllItems.aspx?ID=137` というフォーム URL を返す。これを結果
+  パスにすると、開けないうえに種類列が `ASPX?ID=137` になる（実機で確認）。
+
+  **`$select` も付けない。** `$select=parentReference` を明示しても SharePoint は `path` を
+  返さず、絞る意味が無いうえに材料を落とす危険だけが残る。親を解決できない項目は捨てる——
+  推測でパスを組むと開けも消せもしない項目が並ぶ。
 - **Google Drive は配下限定検索ができない。** `q` の `'{id}' in parents` は**直下のみ**で、
   サブツリーを絞るにはヒットごとに祖先を辿るしかなく、それは高速化の目的を打ち消す。そのため
   **ドライブルート起点のときだけ**引き受け（限定自体が不要）、サブフォルダー起点は再帰走査に
@@ -345,7 +361,18 @@ pub fn build_search_backends(
    だけを見ると、配下限定のパラメータを落としても「たまたま結果が同じ」で緑になる。ページング
    の継続と打ち切り条件も同様に、残件があると申告する応答で確かめる。
 3. 実アカウントでの確認は別途必要。モックは「こちらが送る形」しか固定できず、サービスが
-   その構文を受けるかは分からない。
+   その構文を受けるかも、**応答に何が入っているかも**分からない。#1301 では
+   `parentReference.path` が返る前提で実装したところ、SharePoint だけが返さず
+   `200 OK` のまま全件 0 件になった。ステータスと件数だけを見ていると気付けないので、
+   最初の疎通では**応答の生ボディまで**見ること。
+
+### 実機検証で分かること・分からないこと
+
+起動時のタブ復元（`config.toml` の `left_tabs` に `search://…` を書く）で検索結果を開くと、
+**`AppError::SearchUnsupported` はトーストにならず「一致する項目はありません」の 0 件表示**に
+なる。バックエンドが引き受けない条件（クラウドの `content:` など）の通知を、この手順では
+確認できない。これは検索に限らない起動時復元の挙動で、走査できない基底（相対パス）でも
+同じ見え方になる。通知そのものは Omnibar から検索したときの経路で出る。
 
 ## 現行仕様との互換
 
