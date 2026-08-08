@@ -1,0 +1,587 @@
+//! [`filesystem`](super) の単体テスト（mockito のモックサーバーに対して実行）。
+//!
+//! 重点は 3 つ:
+//!
+//! 1. **フラットなキー空間を階層に見せる写像**（`CommonPrefixes` ＝ フォルダー、
+//!    フォルダーマーカーを中身として出さない）。
+//! 2. **衝突解決**。S3 には「既存なら失敗する」書き込みが無いので、事前確認を怠ると
+//!    既存を無確認で壊す（#1153）。
+//! 3. **バケット境界のガード**。ルート直下の作成・削除はバケット操作になるため、
+//!    生の API エラーではなく理由の分かるエラーで止める。
+
+use super::*;
+use crate::domain::file_system::VecSink;
+use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
+use crate::infrastructure::s3_filesystem::client::S3Endpoint;
+use crate::infrastructure::s3_filesystem::sigv4::SigningCredentials;
+
+fn fs_for(server: &mockito::Server) -> S3FileSystem {
+    let url = url::Url::parse(&server.url()).unwrap();
+    let client = S3Client::new(
+        S3Endpoint {
+            host: url.host_str().unwrap().to_string(),
+            port: url.port().unwrap(),
+            secure: false,
+            path_style: true,
+        },
+        SigningCredentials {
+            access_key_id: "AKIAEXAMPLE".to_string(),
+            secret_access_key: "secret".to_string(),
+            region: "us-east-1".to_string(),
+        },
+    )
+    .unwrap();
+    S3FileSystem::new(Arc::new(client), "minio.local".to_string())
+}
+
+fn list(fs: &S3FileSystem, path: &str) -> Vec<FileItem> {
+    let mut sink = VecSink::default();
+    fs.list_directory(Path::new(path), &mut sink, None).unwrap();
+    sink.items
+}
+
+/// 常に指定の選択を返す競合 UI。
+struct FixedChoice(OverwriteChoice);
+
+impl JobUiDelegate for FixedChoice {
+    fn ask_overwrite(&self, _conflict: &ConflictInfo, _multiple: bool) -> OverwriteChoice {
+        self.0
+    }
+}
+
+// ─── 一覧 ────────────────────────────────────────────────────────────
+
+#[test]
+fn test_list_root_shows_buckets_as_folders() {
+    let mut server = mockito::Server::new();
+    let _m = server
+        .mock("GET", "/")
+        .with_status(200)
+        .with_body(
+            "<ListAllMyBucketsResult><Buckets>\
+             <Bucket><Name>zeta</Name></Bucket>\
+             <Bucket><Name>alpha</Name></Bucket>\
+             </Buckets></ListAllMyBucketsResult>",
+        )
+        .create();
+
+    let fs = fs_for(&server);
+    let items = list(&fs, "/");
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.is_dir()), "バケットはフォルダーに見せる");
+    // 名前順に整える（S3 の返却順に依存しない）。
+    assert_eq!(items[0].name, "alpha");
+    assert_eq!(items[1].name, "zeta");
+    // 子のパスは `/バケット`。
+    assert_eq!(items[0].path.to_string_lossy(), "/alpha");
+}
+
+#[test]
+fn test_list_folder_maps_common_prefixes_to_folders() {
+    let mut server = mockito::Server::new();
+    let _m = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Prefix>photos/</Prefix>\
+             <CommonPrefixes><Prefix>photos/2026/</Prefix></CommonPrefixes>\
+             <Contents><Key>photos/a.jpg</Key><Size>10</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+
+    let fs = fs_for(&server);
+    let items = list(&fs, "/b/photos");
+    assert_eq!(items.len(), 2);
+    // フォルダー優先。
+    assert_eq!(items[0].name, "2026");
+    assert!(items[0].is_dir());
+    assert_eq!(items[0].path.to_string_lossy(), "/b/photos/2026");
+    assert_eq!(items[1].name, "a.jpg");
+    assert!(!items[1].is_dir());
+    assert_eq!(items[1].size, 10);
+}
+
+/// **フォルダーマーカーを中身として出さない。** 出すと、フォルダーを開くたびに
+/// 自分自身が子として並び、際限なく潜れてしまう。
+#[test]
+fn test_list_hides_the_folder_marker_object() {
+    let mut server = mockito::Server::new();
+    let _m = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Prefix>photos/</Prefix>\
+             <Contents><Key>photos/</Key><Size>0</Size></Contents>\
+             <Contents><Key>photos/a.jpg</Key><Size>10</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+
+    let fs = fs_for(&server);
+    let items = list(&fs, "/b/photos");
+    assert_eq!(
+        items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+        vec!["a.jpg"],
+        "フォルダーマーカーは中身に出さない"
+    );
+}
+
+/// 一覧はページを跨いで全件返すこと（`IsTruncated` の続きを取りに行く）。
+#[test]
+fn test_list_follows_continuation_token() {
+    let mut server = mockito::Server::new();
+    let _page1 = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Missing)
+        .with_status(200)
+        .create();
+    let _first = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::AllOf(vec![mockito::Matcher::UrlEncoded(
+            "list-type".into(),
+            "2".into(),
+        )]))
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>true</IsTruncated>\
+             <NextContinuationToken>T2</NextContinuationToken>\
+             <Contents><Key>a.txt</Key><Size>1</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+    let _second = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::AllOf(vec![mockito::Matcher::UrlEncoded(
+            "continuation-token".into(),
+            "T2".into(),
+        )]))
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>b.txt</Key><Size>2</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+
+    let fs = fs_for(&server);
+    let names: Vec<String> = list(&fs, "/b").into_iter().map(|i| i.name).collect();
+    assert!(names.contains(&"a.txt".to_string()), "1 ページ目: {names:?}");
+    assert!(names.contains(&"b.txt".to_string()), "2 ページ目: {names:?}");
+}
+
+// ─── get_item ────────────────────────────────────────────────────────
+
+#[test]
+fn test_get_item_file() {
+    let mut server = mockito::Server::new();
+    let _m = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "42")
+        .create();
+
+    let fs = fs_for(&server);
+    let item = fs.get_item(Path::new("/b/a.txt")).unwrap();
+    assert_eq!(item.name, "a.txt");
+    assert!(!item.is_dir());
+    assert_eq!(item.size, 42);
+}
+
+/// マーカーの無い**暗黙フォルダー**もフォルダーとして解決できること。
+#[test]
+fn test_get_item_implicit_folder() {
+    let mut server = mockito::Server::new();
+    let _head = server.mock("HEAD", "/b/photos").with_status(404).create();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::AllOf(vec![mockito::Matcher::UrlEncoded(
+            "prefix".into(),
+            "photos/".into(),
+        )]))
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>photos/a.jpg</Key><Size>1</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+
+    let fs = fs_for(&server);
+    let item = fs.get_item(Path::new("/b/photos")).unwrap();
+    assert!(item.is_dir(), "配下にキーがあればフォルダー");
+    assert_eq!(item.name, "photos");
+}
+
+#[test]
+fn test_get_item_missing_is_path_not_found() {
+    let mut server = mockito::Server::new();
+    let _head = server.mock("HEAD", "/b/nope").with_status(404).create();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .create();
+
+    let fs = fs_for(&server);
+    let err = fs.get_item(Path::new("/b/nope")).unwrap_err();
+    assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
+    assert!(!fs.exists(Path::new("/b/nope")));
+}
+
+// ─── 作成 ────────────────────────────────────────────────────────────
+
+/// フォルダー作成は `key/` の 0 バイトマーカーを置く。
+#[test]
+fn test_create_dir_puts_a_marker_object() {
+    let mut server = mockito::Server::new();
+    let put = server
+        .mock("PUT", "/b/photos/")
+        .match_header("content-length", "0")
+        .with_status(200)
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let created = fs
+        .as_writable()
+        .unwrap()
+        .create_dir(Path::new("/b/photos"), None)
+        .unwrap();
+    // 返すのは末尾 `/` の無い通常のパス（子を join する親になる）。
+    assert_eq!(created.to_string_lossy(), "/b/photos");
+    put.assert();
+}
+
+#[test]
+fn test_create_file_puts_an_empty_object() {
+    let mut server = mockito::Server::new();
+    let put = server
+        .mock("PUT", "/b/photos/New%20File.txt")
+        .match_header("content-length", "0")
+        .with_status(200)
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let created = fs
+        .as_writable()
+        .unwrap()
+        .create_file(Path::new("/b/photos"), "New File.txt")
+        .unwrap();
+    assert_eq!(created.to_string_lossy(), "/b/photos/New File.txt");
+    put.assert();
+}
+
+// ─── バケット境界のガード ────────────────────────────────────────────
+
+/// ルート直下のフォルダー作成は**バケット作成**なので、理由の分かるエラーで止める。
+#[test]
+fn test_create_dir_at_root_is_rejected_with_a_reason() {
+    let server = mockito::Server::new();
+    let fs = fs_for(&server);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .create_dir(Path::new("/new-bucket"), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("bucket"), "got {err}");
+}
+
+/// バケットそのものの削除も同様に止める（誤操作でバケットが消えない）。
+#[test]
+fn test_delete_bucket_is_rejected_with_a_reason() {
+    let server = mockito::Server::new();
+    let fs = fs_for(&server);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .delete_items(&[PathBuf::from("/my-bucket")], None, None, None, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("bucket"), "got {err}");
+}
+
+// ─── 削除 ────────────────────────────────────────────────────────────
+
+#[test]
+fn test_delete_file_sends_one_delete() {
+    let mut server = mockito::Server::new();
+    let _head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    let delete = server
+        .mock("DELETE", "/b/a.txt")
+        .with_status(204)
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    fs.as_writable()
+        .unwrap()
+        .delete_items(&[PathBuf::from("/b/a.txt")], None, None, None, None)
+        .unwrap();
+    delete.assert();
+}
+
+/// **フォルダー削除は配下のキーを 1 件ずつ消す**（S3 に再帰削除は無い）。
+#[test]
+fn test_delete_folder_removes_every_key_under_the_prefix() {
+    let mut server = mockito::Server::new();
+    let _head = server.mock("HEAD", "/b/photos").with_status(404).create();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>photos/</Key><Size>0</Size></Contents>\
+             <Contents><Key>photos/a.jpg</Key><Size>1</Size></Contents>\
+             <Contents><Key>photos/2026/b.jpg</Key><Size>2</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+    // マーカー（`photos/`）はプレフィックス列挙に含まれるので **1 回だけ** DELETE される。
+    // 列挙とは別に消しに行くと同じキーへ 2 回飛ぶ（実装当初そうなっていた）。
+    let d_marker = server
+        .mock("DELETE", "/b/photos/")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let d_a = server
+        .mock("DELETE", "/b/photos/a.jpg")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let d_b = server
+        .mock("DELETE", "/b/photos/2026/b.jpg")
+        .with_status(204)
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    fs.as_writable()
+        .unwrap()
+        .delete_items(&[PathBuf::from("/b/photos")], None, None, None, None)
+        .unwrap();
+
+    d_a.assert();
+    d_b.assert();
+    d_marker.assert();
+}
+
+/// 削除はごみ箱を経由しない → `TrashedItem` は返さない（Undo 対象外）。
+#[test]
+fn test_delete_reports_no_trashed_items() {
+    let mut server = mockito::Server::new();
+    let _head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    let _delete = server.mock("DELETE", "/b/a.txt").with_status(204).create();
+
+    let fs = fs_for(&server);
+    let trashed = fs
+        .as_writable()
+        .unwrap()
+        .delete_items(&[PathBuf::from("/b/a.txt")], None, None, None, None)
+        .unwrap();
+    assert!(trashed.is_empty());
+    assert!(fs.as_writable().unwrap().supports_permanent_delete());
+}
+
+// ─── 衝突解決 ────────────────────────────────────────────────────────
+
+/// 宛先に同名が無ければ確認せずコピーする。
+#[test]
+fn test_copy_without_conflict_does_not_ask() {
+    let mut server = mockito::Server::new();
+    let _src_head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    // 宛先は存在しない（HEAD 404 → 一覧も空）。
+    let _dest_head = server.mock("HEAD", "/b/dst/a.txt").with_status(404).create();
+    let _dest_list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .create();
+    let copy = server
+        .mock("PUT", "/b/dst/a.txt")
+        .match_header("x-amz-copy-source", "/b/a.txt")
+        .with_status(200)
+        .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.as_writable()
+        .unwrap()
+        .copy_items(
+            &[PathBuf::from("/b/a.txt")],
+            None,
+            Path::new("/b/dst"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap();
+    copy.assert();
+}
+
+/// **宛先が既存なら必ず尋ねる。** `Skip` を選んだらコピーを 1 本も投げないこと
+/// （S3 の `CopyObject` は無条件に上書きするため、投げた時点で既存が消える）。
+#[test]
+fn test_copy_conflict_skip_does_not_touch_the_destination() {
+    let mut server = mockito::Server::new();
+    let _src_head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    let _dest_head = server
+        .mock("HEAD", "/b/dst/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "9")
+        .create();
+    let copy = server
+        .mock("PUT", "/b/dst/a.txt")
+        .with_status(200)
+        .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        .expect(0)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.as_writable()
+        .unwrap()
+        .copy_items(
+            &[PathBuf::from("/b/a.txt")],
+            None,
+            Path::new("/b/dst"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap();
+    copy.assert();
+}
+
+/// `Overwrite` を選んだらそのまま上書きする。
+#[test]
+fn test_copy_conflict_overwrite_copies_over() {
+    let mut server = mockito::Server::new();
+    let _src_head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    let _dest_head = server
+        .mock("HEAD", "/b/dst/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "9")
+        .create();
+    let copy = server
+        .mock("PUT", "/b/dst/a.txt")
+        .with_status(200)
+        .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    fs.as_writable()
+        .unwrap()
+        .copy_items(
+            &[PathBuf::from("/b/a.txt")],
+            None,
+            Path::new("/b/dst"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap();
+    copy.assert();
+}
+
+/// `Cancel` は転送全体を中止する。
+#[test]
+fn test_copy_conflict_cancel_stops_the_operation() {
+    let mut server = mockito::Server::new();
+    let _src_head = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    let _dest_head = server
+        .mock("HEAD", "/b/dst/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "9")
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .copy_items(
+            &[PathBuf::from("/b/a.txt")],
+            None,
+            Path::new("/b/dst"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+}
+
+// ─── 読み書き ────────────────────────────────────────────────────────
+
+#[test]
+fn test_open_read_on_a_bucket_is_rejected() {
+    let server = mockito::Server::new();
+    let fs = fs_for(&server);
+    assert!(fs.open_read(Path::new("/b")).is_err());
+    assert!(fs.open_read(Path::new("/")).is_err());
+}
+
+#[test]
+fn test_name_equivalence_is_exact() {
+    let server = mockito::Server::new();
+    let fs = fs_for(&server);
+    // S3 のキーは大小を区別する。粗く畳むと別物が衝突と読まれる（#1162）。
+    assert_eq!(fs.name_equivalence(), NameEquivalence::Exact);
+}
+
+#[test]
+fn test_timestamps_cannot_be_set() {
+    let server = mockito::Server::new();
+    let fs = fs_for(&server);
+    let writable = fs.as_writable().unwrap();
+    assert_eq!(writable.timestamp_change_support(), TimestampSupport::None);
+    assert!(
+        writable
+            .update_timestamps(Path::new("/b/a.txt"), None, None, None, None)
+            .is_err()
+    );
+}

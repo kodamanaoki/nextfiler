@@ -54,7 +54,12 @@
 
 pub mod client;
 pub mod error;
+pub mod filesystem;
+pub mod path;
 pub mod sigv4;
 pub mod xml;
 
+mod transfer;
+
 pub use client::{S3Client, S3Endpoint, S3_DEFAULT_PORT_HTTP, S3_DEFAULT_PORT_HTTPS};
+pub use filesystem::S3FileSystem;
