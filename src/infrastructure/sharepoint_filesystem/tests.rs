@@ -1551,6 +1551,68 @@ fn search_resolves_parent_paths_by_id_and_caches_them() {
     );
 }
 
+/// **親解決の一時障害を「結果の欠落」に変えない**（#1301 のレビュー指摘）。
+///
+/// SharePoint はヒットごとにこの GET が要るため、トークン失効・通信障害・429/5xx まで
+/// 「この項目だけ置き場所不明」に畳むと、**認証や API の障害が成功扱いの 0 件 / 部分結果に
+/// 化ける**。404（本当に消えた親）だけを skip し、それ以外は `Err` で上げる。
+///
+/// 対照は下の [`search_drops_only_the_items_whose_parent_cannot_be_resolved`]（404 は落として続行）。
+/// 両方を並べないと「全部 Err」「全部 skip」のどちらに倒しても片方が緑になる。
+#[test]
+fn search_surfaces_transient_parent_resolution_failures() {
+    for status in [401, 429, 503] {
+        let mut server = Server::new();
+        let _site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create();
+        let _drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create();
+        let _search = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+            )
+            .with_status(200)
+            .with_body(
+                r#"{"value": [
+                     {"id": "1", "name": "a.txt", "size": 1,
+                      "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                      "parentReference": {"driveId": "drive1", "id": "PARENT"}}
+                   ]}"#,
+            )
+            .create();
+        let _parent = server
+            .mock("GET", "/drives/drive1/items/PARENT")
+            .with_status(status)
+            .with_body(r#"{"error": {"code": "transient"}}"#)
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        let mut sink = crate::domain::file_system::VecSink::default();
+        let result = fs.search(
+            Path::new("testsite|testdrive|"),
+            &crate::domain::virtual_path::SearchQuery::new("a"),
+            &mut sink,
+            None,
+        );
+
+        assert!(
+            result.is_err(),
+            "HTTP {status} は障害として上げるべき（0 件成功に化けさせない）"
+        );
+        assert!(
+            sink.items.is_empty(),
+            "HTTP {status}: 障害時に部分結果を出さない"
+        );
+    }
+}
+
 /// 親を解決できない項目だけを落とし、検索全体は続ける。
 #[test]
 fn search_drops_only_the_items_whose_parent_cannot_be_resolved() {

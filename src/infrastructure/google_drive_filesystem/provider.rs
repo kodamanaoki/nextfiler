@@ -1,7 +1,7 @@
 use super::models::{DriveFile, FOLDER_MIME, FileListResponse, ROOT_ID};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
-use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
@@ -155,72 +155,31 @@ impl CloudProvider for GoogleDriveProvider {
         Ok((items, page.next_page_token))
     }
 
-    /// **ドライブルート起点のときだけ**引き受ける（#1301）。
-    ///
-    /// Google Drive の `q` にサブツリーを限定する書き方は無い。`'{id}' in parents` は**直下
-    /// のみ**で、配下全体を絞るにはヒットごとに祖先を辿って基底の下かどうかを確かめるしかなく、
-    /// それは「速くするために検索 API を使う」という目的を打ち消す。ルート起点なら限定自体が
-    /// 不要なので、そこだけサーバーサイドへ寄せ、サブフォルダー起点は再帰走査に残す。
-    ///
-    /// 5 サービスの中でここだけ「基底に依存する」ため、能力宣言は `base` を受け取る形になっている。
-    fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
-        extract_file_id(base) == ROOT_ID && (!query.term.is_empty() || !query.content.is_empty())
-    }
-
-    /// 検索の 1 ページ。`q` は複数の述語を `and` で繋げるため、名前条件と内容条件を
-    /// **別々に**送れる（自由文 1 つに畳む他 3 サービスとの違い）。
-    ///
-    /// 起点はドライブルート限定（[`supports_search`](Self::supports_search)）なので、親に
-    /// よる絞り込みは付けない。`trashed = false` はごみ箱を除くための必須条件で、これが無いと
-    /// 削除済みファイルが結果に混ざる。
-    async fn search_page<'a>(
-        &'a self,
-        http: &'a CloudHttp<'a>,
-        _base: &'a Path,
-        query: &'a SearchQuery,
-        cursor: Option<String>,
-    ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
-        let mut clauses = vec!["trashed = false".to_string()];
-        if !query.term.is_empty() {
-            clauses.push(format!(
-                "name contains '{}'",
-                escape_drive_literal(&query.term)
-            ));
-        }
-        if !query.content.is_empty() {
-            clauses.push(format!(
-                "fullText contains '{}'",
-                escape_drive_literal(&query.content)
-            ));
-        }
-        let q = clauses.join(" and ");
-        let fields = format!("nextPageToken,files({})", FIELDS);
-        let mut url = format!(
-            "{}/files?q={}&fields={}&pageSize={}",
-            http.base_url,
-            urlencoding::encode(&q),
-            urlencoding::encode(&fields),
-            PAGE_SIZE,
-        );
-        if let Some(pt) = &cursor {
-            url.push_str(&format!("&pageToken={}", urlencoding::encode(pt)));
-        }
-
-        let resp = http
-            .client
-            .get(&url)
-            .bearer_auth(http.token)
-            .send()
-            .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
-        let resp = check_drive_response(resp, "search").await?;
-        let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
-        })?;
-
-        let items: Vec<FileItem> = page.files.iter().map(|f| f.to_file_item()).collect();
-        Ok((items, page.next_page_token))
-    }
+    // ─── サーバーサイド検索（#1301）は引き受けない ──────────────────────
+    //
+    // Google Drive だけは [`CloudProvider::supports_search`] を既定（`false`）のままにして、
+    // `search://` を従来どおり再帰走査に任せる。理由は 2 つあり、**どちらも実測で確定した**:
+    //
+    // 1. **サブツリーを限定できない。** `q` の `'{id}' in parents` は直下のみで、配下全体を
+    //    絞る書き方が無い。ヒットごとに祖先を辿れば厳密にできるが、それは「速くするために
+    //    検索 API を使う」目的を打ち消す。
+    // 2. **ルート起点でも基底の外へ広がる。** 「マイドライブ全体なら限定が要らない」と考えたが、
+    //    `files.list` が既定で見る `user` corpus は「利用者がアクセスできるファイル」で、
+    //    マイドライブに無い共有アイテム（Shared with me）も含む。通常の列挙も再帰走査も
+    //    `'root' in parents` から辿ってマイドライブ配下しか見ないため、サーバーサイド検索だけが
+    //    基底の外の項目を返してしまう（実機で確認: 共有ファイル 1 件が結果に現れた）。
+    //
+    // 2 の絞り込みは次のどちらでも成立しなかった:
+    //
+    // - `q` に `sharedWithMe = false` → **400 Bad Request**。ドキュメントは `=` / `!=` を
+    //   サポートと書いているが、実際には受け付けない。
+    // - `q` に `'me' in owners` → 200 になり共有ファイルは外れるが、「マイドライブ配下」とは
+    //   **厳密に一致しない**。他人所有でマイドライブに追加したファイルが逆に落ち、走査との
+    //   不整合が別方向に生まれる。
+    //
+    // 保証できない絞り込みで宣言すると、「速いが結果が信用できない検索」になる。#652 の
+    // 再帰走査は遅いが基底の外を返さない。ここでは正しさを取る。
+    // 内容検索（`content:`）も従って非対応のまま（`CloudSearchBackend` が通知する）。
 
     async fn get_metadata<'a>(
         &'a self,

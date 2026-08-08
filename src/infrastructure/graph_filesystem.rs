@@ -431,7 +431,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             // しない項目が結果に並ぶ。
             let Some(parent_item_path) = self
                 .resolve_search_parent(&content_root, gi.parent_reference.as_ref(), parent_paths)
-                .await
+                .await?
             else {
                 continue;
             };
@@ -481,29 +481,43 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// 返す。これを結果パスにすると、開けないうえに種類列が `ASPX?ID=137` になる（実機で確認）。
     ///
     /// 解決結果は `parent_paths` にキャッシュする。往復は「ヒットを含むフォルダーの数」で
-    /// 頭打ちになり、再帰走査（フォルダー数ぶん）より必ず少ない。解決に失敗した親は
-    /// キャッシュせず、その項目だけを落とす——検索全体を巻き込まない。
+    /// 頭打ちになり、再帰走査（フォルダー数ぶん）より必ず少ない。
+    ///
+    /// **落とすのは「その親が本当に無い」ときだけ**（`Ok(None)`）。SharePoint ではヒットごとに
+    /// この GET が要るので、トークン失効・通信障害・429/5xx まで `None` に畳むと、認証や API の
+    /// 障害が「成功扱いの 0 件 / 部分結果」に化け、401 のリフレッシュ経路にも入らない。
+    /// 404 以外は `Err` で上位へ返す。
     async fn resolve_search_parent(
         &self,
         content_root: &str,
         parent: Option<&graph_api_utils::GraphParentReference>,
         parent_paths: &mut HashMap<String, String>,
-    ) -> Option<String> {
-        let parent = parent?;
+    ) -> Result<Option<String>, AppError> {
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
         if let Some(from_path) = parent
             .path
             .as_deref()
             .and_then(graph_api_utils::item_path_from_parent_reference)
         {
-            return Some(from_path);
+            return Ok(Some(from_path));
         }
-        let id = parent.id.as_deref()?;
+        let Some(id) = parent.id.as_deref() else {
+            return Ok(None);
+        };
         if let Some(cached) = parent_paths.get(id) {
-            return Some(cached.clone());
+            return Ok(Some(cached.clone()));
         }
-        let resolved = self.item_path_by_id(content_root, id).await.ok()?;
-        parent_paths.insert(id.to_string(), resolved.clone());
-        Some(resolved)
+        match self.item_path_by_id(content_root, id).await {
+            Ok(resolved) => {
+                parent_paths.insert(id.to_string(), resolved.clone());
+                Ok(Some(resolved))
+            }
+            // 親が消えている（他の端末で削除された等）。この項目だけ落として走査を続ける。
+            Err(AppError::PathNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// driveItem id から、ドライブルート起点の item_path（デコード済み）を引く（#1301）。
@@ -518,6 +532,18 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string()))?;
+
+        // 検索リクエストと同じ扱いにする。ここで潰すと、SharePoint の 401 が
+        // 「親を置けない項目」に化けて refresh 経路へ届かない。
+        if P::should_refresh_on_unauthorized()
+            && response.status() == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(AppError::Unauthorized);
+        }
+        // 「本当に消えた親」だけを呼び出し元が区別できるようにする。
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::PathNotFound(url));
+        }
         let response =
             graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
                 .await?;

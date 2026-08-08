@@ -2,7 +2,7 @@ use super::*;
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem, WritableFileSystem,
+    FileSystem, FileType, SearchableFileSystem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
@@ -858,113 +858,42 @@ fn move_items_into_same_folder_never_deletes_the_source() {
 
 // ─── サーバーサイド検索（#1301）──────────────────────────────────────────
 
-/// **ドライブルート起点のときだけ**引き受ける。
+/// **Google Drive はサーバーサイド検索を引き受けない**（`search://` は再帰走査のまま）。
 ///
-/// Google Drive の `q` にサブツリーを限定する書き方は無い（`'{id}' in parents` は直下のみ）。
-/// サブフォルダー起点で引き受けてしまうと、基底の外の一致まで検索結果に並ぶ——「速くなった」
-/// ように見えて、実は別のフォルダーの中身を出している。ここが 5 サービスで唯一
-/// 基底に依存する宣言なので、両側を固定する。
+/// 実測で 2 つが確定している:
+///
+/// 1. `q` にサブツリーを限定する書き方が無い（`'{id}' in parents` は直下のみ）。
+/// 2. **ルート起点でも基底の外へ広がる**。`files.list` の既定 `user` corpus はマイドライブに
+///    無い共有アイテム（Shared with me）も含み、通常の列挙・再帰走査（`'root' in parents`）と
+///    範囲が食い違う。絞り込みは `sharedWithMe = false` が 400、`'me' in owners` は
+///    マイドライブ配下と厳密に一致しない。
+///
+/// 一度「ルート起点だけ引き受ける」実装を入れて共有ファイルが結果に出たので、**宣言が
+/// 戻っていないこと**を固定する。ここが真になると、速いが基底の外を返す検索に逆戻りする。
 #[test]
-fn search_capability_is_limited_to_the_drive_root() {
+fn search_capability_is_never_declared() {
     let fs = create_test_fs("https://www.googleapis.com/drive/v3");
-    let q = SearchQuery::new("report");
-    assert!(fs.supports_search(Path::new("root"), &q), "ルート起点は可");
-    assert!(
-        fs.supports_search(Path::new("gdrive://root"), &q),
-        "スキーム付きのルートも可"
-    );
-    assert!(
-        !fs.supports_search(Path::new("workid"), &q),
-        "サブフォルダー起点は配下限定にできないため不可"
-    );
-    // ルート起点でも、送る語が無い条件と空フォルダー条件は引き受けない。
-    assert!(!fs.supports_search(
-        Path::new("root"),
-        &SearchQuery::parse_omnibar_text("type:image")
-    ));
-    assert!(!fs.supports_search(
-        Path::new("root"),
-        &SearchQuery::parse_omnibar_text("x empty:folders")
-    ));
-}
-
-/// 名前条件と内容条件は `q` の別々の述語になる（自由文 1 つに畳む他 3 サービスとの違い）。
-/// `trashed = false` を落とすとごみ箱の中身が結果に混ざる。
-#[test]
-fn search_maps_name_and_content_to_separate_predicates() {
-    let mut server = Server::new();
-    let m = server
-        .mock(
-            "GET",
-            Matcher::Regex(
-                // `trashed = false and name contains 'report' and fullText contains 'needle'`
-                // （空白は %20、`=` は %3D、`'` は %27）
-                r"q=trashed%20%3D%20false%20and%20name%20contains%20%27report%27%20and%20fullText%20contains%20%27needle%27"
-                    .to_string(),
-            ),
-        )
-        .with_status(200)
-        .with_body(
-            r#"{"files": [
-                 {"id": "22", "name": "report.txt", "mimeType": "text/plain",
-                  "size": "42", "modifiedTime": "2026-01-02T03:04:05Z"}
-               ]}"#,
-        )
-        .expect(1)
-        .create();
-
-    let fs = create_test_fs(&server.url());
-    let mut sink = VecSink::default();
-    fs.search(
-        Path::new("root"),
-        &SearchQuery::parse_omnibar_text("report content:needle"),
-        &mut sink,
-        None,
-    )
-    .expect("検索は成功するべき");
-
-    m.assert();
-    assert_eq!(sink.items.len(), 1);
-    // 結果のパスは `gdrive://{id}`。裸 id のままだと再帰列挙や外部オープンが繋がらない。
-    assert_eq!(sink.items[0].path, PathBuf::from("gdrive://22"));
-}
-
-/// `nextPageToken` があれば続きを取りに行く。
-#[test]
-fn search_follows_the_page_token() {
-    let mut server = Server::new();
-    let _p1 = server
-        .mock(
-            "GET",
-            Matcher::Regex(r"^/files\?q=[^&]*&fields=[^&]*&pageSize=\d+$".to_string()),
-        )
-        .with_status(200)
-        .with_body(
-            r#"{"files": [{"id": "1", "name": "a.txt", "mimeType": "text/plain"}],
-                "nextPageToken": "TOK"}"#,
-        )
-        .create();
-    let _p2 = server
-        .mock("GET", Matcher::Regex(r"pageToken=TOK".to_string()))
-        .with_status(200)
-        .with_body(r#"{"files": [{"id": "2", "name": "b.txt", "mimeType": "text/plain"}]}"#)
-        .expect(1)
-        .create();
-
-    let fs = create_test_fs(&server.url());
-    let mut sink = VecSink::default();
-    fs.search(Path::new("root"), &SearchQuery::new("x"), &mut sink, None)
-        .unwrap();
-
-    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(names, vec!["a.txt", "b.txt"]);
+    for base in ["root", "gdrive://root", "workid", "gdrive://workid"] {
+        for query in [
+            SearchQuery::new("report"),
+            SearchQuery::parse_omnibar_text("content:needle"),
+            SearchQuery::parse_omnibar_text("report type:image"),
+        ] {
+            assert!(
+                !fs.supports_search(Path::new(base), &query),
+                "base={base} query={query:?} は引き受けないべき"
+            );
+        }
+    }
 }
 
 /// `q` の文字列リテラルはバックスラッシュを先に退避してからクォートを処理する。
 /// 順序が逆だと、クォート用に足したバックスラッシュ自身がもう一度エスケープされて
 /// `\\'` になり、リテラルが閉じてクエリが壊れる。
+///
+/// 検索は引き受けなくなったが、この関数は一覧（`'{id}' in parents`）が使い続ける。
 #[test]
-fn search_escapes_backslashes_before_quotes() {
+fn drive_literals_escape_backslashes_before_quotes() {
     use provider::escape_drive_literal;
     assert_eq!(escape_drive_literal("it's"), r"it\'s");
     assert_eq!(escape_drive_literal(r"a\b"), r"a\\b");

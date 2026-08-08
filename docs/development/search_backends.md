@@ -213,7 +213,7 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 | OneDrive / SharePoint | `…/root:/{path}:/search(q='…')`（`$select` 無し） | 可 | 不可（`q` 1 つ） | `@odata.nextLink` |
 | Dropbox | `files/search_v2` → `files/search/continue_v2` | `options.path` | 不可（`query` 1 つ、`filename_only` で本文の可否だけ切替） | cursor |
 | Box | `GET /2.0/search` | `ancestor_folder_ids` | 不可（`query` 1 つ、`content_types` で対象を切替） | offset（上限 10000） |
-| Google Drive | `GET /files?q=…` | **不可** | 可（`name contains` と `fullText contains` を `and`） | `nextPageToken` |
+| Google Drive | **引き受けない**（再帰走査のまま） | — | — | — |
 
 自由文が 1 つしかないサービスでは `SearchQuery::server_search_needle()` が送る語を 1 つ選ぶ。
 **内容語を優先**する——名前条件は結果に対して `SearchMatcher` で正確に効かせられるが、内容は
@@ -246,10 +246,22 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
   **`$select` も付けない。** `$select=parentReference` を明示しても SharePoint は `path` を
   返さず、絞る意味が無いうえに材料を落とす危険だけが残る。親を解決できない項目は捨てる——
   推測でパスを組むと開けも消せもしない項目が並ぶ。
-- **Google Drive は配下限定検索ができない。** `q` の `'{id}' in parents` は**直下のみ**で、
-  サブツリーを絞るにはヒットごとに祖先を辿るしかなく、それは高速化の目的を打ち消す。そのため
-  **ドライブルート起点のときだけ**引き受け（限定自体が不要）、サブフォルダー起点は再帰走査に
-  残す。そちらでは `content:` も従来どおり非対応。
+- **Google Drive はサーバーサイド検索を引き受けない**（`search://` は再帰走査のまま、
+  `content:` も非対応）。理由は 2 つあり、どちらも実測で確定した:
+  1. **配下限定検索ができない。** `q` の `'{id}' in parents` は**直下のみ**で、サブツリーを
+     絞るにはヒットごとに祖先を辿るしかなく、それは高速化の目的を打ち消す。
+  2. **ルート起点でも基底の外へ広がる。** 「マイドライブ全体なら限定が要らない」は誤りで、
+     `files.list` が既定で見る `user` corpus はマイドライブに無い共有アイテム
+     （Shared with me）も含む。通常の列挙も再帰走査も `'root' in parents` から辿るので、
+     サーバーサイド検索だけが基底の外の項目を返す（実機で共有ファイルが 1 件現れた）。
+
+  2 の絞り込みは成立しなかった。`q` に `sharedWithMe = false` を足すと **400 Bad Request**
+  （ドキュメントは `=` / `!=` をサポートと書いているが受け付けない）。`'me' in owners` は
+  200 になり共有ファイルは外れるが、「マイドライブ配下」と**厳密に一致しない**——他人所有で
+  マイドライブに追加したファイルが逆に落ち、走査との不整合が別方向に生まれる。
+
+  **保証できない絞り込みで宣言すると「速いが結果が信用できない検索」になる。** 再帰走査は
+  遅いが基底の外を返さない。ここでは正しさを取る。
 - **Dropbox の全文検索はプラン依存。** Professional / Business 以上でのみ本文が索引され、
   Basic では `filename_only: false` を送っても名前しか一致しない。プランは API から素直に
   取れず、取れたとしても「内容検索は使えない」と宣言すれば再帰走査へ落ちて全ファイルの
