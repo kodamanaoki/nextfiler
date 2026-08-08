@@ -1062,6 +1062,16 @@ pub unsafe fn handle(
             }
         }
 
+        // migemo 辞書の反映（#864）。辞書が変わっていなければ読み直さないので、
+        // migemo と無関係な設定変更でここを通っても実費は無い。
+        {
+            let migemo_config = config.migemo.clone().unwrap_or_default();
+            state.ui.migemo.apply_config(
+                migemo_config.is_enabled(),
+                migemo_config.dict_path.as_ref().map(std::path::Path::new),
+            );
+        }
+
         // テーマ・フォントの即時反映
         let current_dpi = state.ui.theme_state.theme.dpi;
         let new_theme = crate::presentation::theme::Theme::new(&config.theme);

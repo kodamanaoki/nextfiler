@@ -50,6 +50,9 @@ struct DialogState {
     config_store: Arc<dyn ConfigStore>,
     parent_hwnd: HWND,
     registered_folder_manager: Arc<RegisteredFolderManager>,
+    /// migemo 辞書の読み込み状態（#864）。`MigemoState` は `Arc` 共有なので、
+    /// これを複製してもメインウィンドウが持つものと同じスロットを指す。
+    migemo: crate::presentation::windows::window_state::MigemoState,
 }
 
 impl DialogState {
@@ -91,6 +94,7 @@ impl DialogState {
         dpi: u32,
         config_store: &Arc<dyn ConfigStore>,
         registered_folder_manager: &Arc<RegisteredFolderManager>,
+        migemo: &crate::presentation::windows::window_state::MigemoState,
     ) -> anyhow::Result<(HWND, Vec<Box<dyn SettingsPanel>>)> {
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
@@ -195,6 +199,7 @@ impl DialogState {
         let deps = PanelDeps {
             config: &config,
             registered_folder_manager,
+            migemo,
         };
 
         // パネルはツリーノードの lParam（= パネル ID）と一致する index 順に並べる。
@@ -274,6 +279,7 @@ impl DialogHandler for DialogState {
             self.dpi,
             &self.config_store.clone(),
             &self.registered_folder_manager.clone(),
+            &self.migemo.clone(),
         ) {
             Ok((hwnd_tree, panels)) => {
                 self.hwnd_tree = hwnd_tree;
@@ -470,6 +476,7 @@ pub struct SettingsDialog {
     parent: HWND,
     config_store: Arc<dyn ConfigStore>,
     registered_folder_manager: Arc<RegisteredFolderManager>,
+    migemo: crate::presentation::windows::window_state::MigemoState,
 }
 
 impl SettingsDialog {
@@ -477,11 +484,13 @@ impl SettingsDialog {
         parent: HWND,
         config_store: Arc<dyn ConfigStore>,
         registered_folder_manager: Arc<RegisteredFolderManager>,
+        migemo: crate::presentation::windows::window_state::MigemoState,
     ) -> Self {
         Self {
             parent,
             config_store,
             registered_folder_manager,
+            migemo,
         }
     }
 
@@ -502,6 +511,7 @@ impl SettingsDialog {
             config_store: self.config_store.clone(),
             parent_hwnd: self.parent,
             registered_folder_manager: self.registered_folder_manager.clone(),
+            migemo: self.migemo.clone(),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());

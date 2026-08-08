@@ -83,7 +83,8 @@ cargo build --release
 | [コマンド仕様](specs/operations/commands.md)              | 各コマンドの意味・動作仕様         |
 | [キーバインド](specs/operations/keyboard.md)              | キーボードショートカット           |
 | [キーバインド実装ガイド](development/keybindings_guide.md) | 束縛テーブルとキー追加手順         |
-| [インクリメンタルサーチ](specs/operations/incremental_search.md) | 前方一致ジャンプの仕様         |
+| [インクリメンタルサーチ](specs/operations/incremental_search.md) | 前方一致ジャンプ・migemo の仕様 |
+| [migemo 辞書の入手](development/migemo_dictionary.md)     | 辞書を同梱しない理由と選び方       |
 | [登録フォルダー](specs/operations/registered_folders.md)  | ブックマークの登録・呼び出し       |
 | [設定・構成](specs/operations/configuration.md)           | Config構造・永続化・設定ダイアログ |
 | [設定のマイグレーション](development/config_migration.md) | 設定スキーマ変更時の移行           |

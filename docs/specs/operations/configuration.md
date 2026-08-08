@@ -45,6 +45,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャーに並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
+| `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -444,6 +445,47 @@ enabled = true
 （提供口とレジストリ）・`src/infrastructure/overlay/git_status.rs`（Git の提供元）・
 `src/presentation/itemviews/overlay_badges.rs`（色の解決と `RowDecorator`）・
 `src/presentation/windows/window_state/overlay_controller.rs`（走査の起動と取り込み）。
+
+### 1.10 migemo（migemo）
+
+`Ctrl+[A-Z]` で始まる[インクリメンタルサーチ](incremental_search.md)を、ローマ字入力のまま
+日本語ファイル名へ当てられるようにする（#864）。`kessan` と打つと「決算資料.xlsx」へ飛ぶ。
+
+**辞書は同梱していない。** C/Migemo の標準辞書は SKK 辞書から生成された GPL であり、
+配布物に含められないため、利用者が置いたファイルを `dict_path` で指したときだけ有効になる。
+辞書の入手先と選び方は [migemo 辞書の入手](../../development/migemo_dictionary.md)。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `enabled` | `Option<bool>` | migemo を使うか。未設定は**有効**。辞書のパスを消さずに一時的に切るためのもので、無効なら辞書を読み込まない |
+| `dict_path` | `Option<String>` | 辞書ファイルのパス。未設定・空欄は「辞書なし」 |
+
+```toml
+[migemo]
+enabled = true
+dict_path = 'C:\tools\migemo\migemo-dict'
+```
+
+- パスは**リテラル文字列（`'…'`）で書く**。`"…"` だと `\t` 等がエスケープとして解釈され、
+  TOML として壊れて設定全体が既定へ戻る。
+- **辞書が無い間は従来どおり**の ASCII 前方一致で動く。辞書があるときも ASCII 前方一致は
+  生きており、migemo の候補一致が**加わる**だけなので、これまで当たっていた名前が
+  当たらなくなることはない。
+- 辞書の読み込みは**背景スレッド**で行う。実測で 2.6MB / 89,177 エントリに 180ms（debug
+  ビルド）かかり、ネットワークドライブ上ならさらに伸びる。UI スレッドで待つと最初のキー
+  入力が固まる（#1198 と同型）。読み終わるまでは ASCII 前方一致で動く。
+- 同じ辞書を指したまま設定ダイアログで OK しても読み直さない。ただし**前回失敗していれば
+  読み直す**（辞書を置き直した利用者が、パスを変えずに再試行できる必要がある）。
+- 候補が多すぎる入力（子音 1 文字は読みが行全体へ広がり、実辞書で 14,000 件を超える）では
+  候補集合を作らず ASCII 前方一致だけに落ちる。絞り込めていない候補で飛ぶと、利用者から見て
+  無関係な項目へカーソルが動くため。上限は `MAX_CANDIDATES`（5,000）。
+- 読み込み結果（読みの件数・失敗の理由）は設定ダイアログの「一般 > migemo」に出る。
+  パスを間違えても検索は黙って従来動作へ落ちるので、表示が無いと原因が分からない。
+
+実装: `src/domain/romaji.rs`（ローマ字 → 読み）・`src/application/migemo/`（辞書と候補展開）・
+`src/application/incremental_matcher.rs`（該当判定の単一ソース）・
+`src/infrastructure/migemo_dict_loader.rs`（ファイル読み込みとエンコーディング）・
+`src/presentation/windows/window_state/migemo_state.rs`（背景読み込みと状態）。
 
 ---
 

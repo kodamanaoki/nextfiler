@@ -39,6 +39,7 @@ pub mod panel_display;
 pub mod panel_font;
 pub mod panel_google_drive;
 pub mod panel_language;
+pub mod panel_migemo;
 pub mod panel_theme;
 pub mod panel_user_commands;
 pub mod panel_viewer;
@@ -50,6 +51,9 @@ pub mod panel_viewer;
 pub struct PanelDeps<'a> {
     pub config: &'a AppConfig,
     pub registered_folder_manager: &'a Arc<RegisteredFolderManager>,
+    /// migemo 辞書の読み込み状態（#864）。パネルが「設定したのに効いていない」を出すために使う。
+    /// 辞書はここで読まない——パネルは UI スレッドで作られるため（読み込みは背景スレッド）。
+    pub migemo: &'a crate::presentation::windows::window_state::MigemoState,
 }
 
 /// カテゴリのパネルを生成する関数。引数は (コンテナ HWND, フォント, DPI, 依存)。
@@ -114,6 +118,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_user_commands::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // migemo 対応インクリメンタルサーチ（#864）。辞書は同梱しないので、置き場所を指す
+    // 設定と読み込み状態の表示がここに要る。
+    CategorySpec {
+        id: "migemo",
+        i18n_key: "dialog-settings-category-migemo",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_migemo::create(hwnd, font, dpi, deps.config, deps.migemo)
         }),
     },
     CategorySpec {

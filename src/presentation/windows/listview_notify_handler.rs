@@ -585,9 +585,10 @@ fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item
 /// 検索中はクエリ末尾を削り、そうでなければ親フォルダーへ移動する。
 fn handle_backspace(state: &mut WindowState, window: HWND, pane_index: usize) {
     if state.ui.search_state.is_searching {
-        // 検索中: クエリ末尾1文字削除、1文字なら検索終了
-        if state.ui.search_state.query.len() > 1 {
-            state.ui.search_state.query.pop();
+        // 検索中: クエリ末尾1文字削除、1文字なら検索終了。
+        // 削るときは照合器も組み直す必要があるので `pop_char` を通す（#864）。
+        let dict = state.ui.migemo.dictionary();
+        if state.ui.search_state.pop_char(dict.as_deref()) {
             state.ui.search_state.last_match_index = None;
             KeyboardHandler::perform_search_and_jump(state, false);
         } else {
