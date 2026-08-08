@@ -1,6 +1,6 @@
 use super::archive_format::ArchiveFormat;
 use super::error::AppError;
-use super::virtual_path::VirtualPath;
+use super::virtual_path::{SearchQuery, VirtualPath};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -465,6 +465,13 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// サーバーサイド検索 API を持つ FS を返す（#1301）。既定 `None`（＝配下を自前で走査
+    /// するしかない FS）。クラウド FS が `Some` を返し、検索バックエンドはこれがあるときだけ
+    /// 1 リクエストの検索へ切り替える（無ければ従来どおり `list_directory` の再帰走査）。
+    fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
+        None
+    }
+
     /// フォルダーの外部変更を監視できる FS を返す（#693）。監視の受け皿（ケイパビリティ）で、
     /// presentation はこれ経由で監視を張る（Win32 watcher への直接依存を排除）。既定 `None`
     /// （監視不可＝呼び出し側は監視なしへフォールバック）。ローカル FS のみ Some を返し、
@@ -556,6 +563,56 @@ pub trait WebOpenableFileSystem: Send + Sync {
     fn document_url(&self, _path: &Path) -> Result<String, AppError> {
         Err(AppError::ExternalOpenUnavailable)
     }
+}
+
+/// サーバーサイドの検索 API で配下を検索する能力（#1301）。
+///
+/// クラウド（OneDrive / SharePoint / Dropbox / Box / Google Drive）は自前の検索エンドポイントを
+/// 持ち、多くは本文も索引している。これを使えば `search://` の再帰走査（1 フォルダーにつき
+/// 1 往復）が 1 リクエストのページングに変わり、同時に内容検索（`content:`, #800）も成立する。
+///
+/// **能力の宣言はこの trait だけが持つ。** 検索バックエンド側に「どのサービスが何に対応して
+/// いるか」の表を置くと、実装の宣言と二重管理になって必ずドリフトする。バックエンドは
+/// [`FileSystem::as_searchable`] と [`supports_search`](Self::supports_search) の答えにのみ従い、
+/// 偽なら再帰走査へフォールバックする。
+pub trait SearchableFileSystem: Send + Sync {
+    /// `base`（FS 境界の表記）を起点に `query` をサーバーサイド検索で引き受けられるか。
+    ///
+    /// **`base` も見る**のは、配下限定検索の可否がサービスによっては起点に依存するため。
+    /// Google Drive の `q` は `'{id}' in parents`（直下のみ）しか書けず、サブツリー限定に
+    /// できない——ドライブルートが起点のときだけ「限定不要」として成立する。
+    ///
+    /// 表現できない条件は偽を返すこと（黙って落とさない）。空フォルダー条件
+    /// （`empty:folders`, #941）は配下の再帰的な構成を見ないと決まらず、どのサービスの
+    /// 検索 API でも表現できない。
+    ///
+    /// **認証状態を見てはならない**（[`SearchBackendProvider::supports`] と同じ理由）。
+    /// 未ログインは検索を実行する時点で通常のナビゲーションと同じエラーとして現れる。
+    ///
+    /// [`SearchBackendProvider::supports`]: crate::domain::search_backend::SearchBackendProvider::supports
+    fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool;
+
+    /// `base` 配下を検索し、一致した項目を `sink` へ流す。
+    ///
+    /// 呼び出し元は [`supports_search`](Self::supports_search) が真のときのみ呼ぶ。契約は
+    /// [`FileSystem::list_directory`] と同じで、結果は 1 回以上のバッチで渡し、`cancel` が
+    /// セットされたら `Err(AppError::OperationCancelled)` を返してよい。**ページごとに
+    /// push しキャンセルを見ること**——検索は全ページ揃うまで待つと逐次表示にならない。
+    ///
+    /// 返す `FileItem.path` は、その FS が `list_directory` / `open_read` へそのまま渡せる
+    /// 形でなければならない（検索結果からの操作はすべて基底 FS へ委譲されるため）。
+    ///
+    /// サーバーの語義は [`SearchQuery`] と一致しない（`type:` や `after:` を正確に表現
+    /// できない、語の分かち書きが違う 等）。**メタデータ条件の最終判定は呼び出し元の
+    /// [`SearchMatcher`](crate::domain::virtual_path::SearchMatcher) が行う**ので、実装は
+    /// 「サーバーで絞れるだけ絞る」でよく、絞り切れなくてもよい。
+    fn search(
+        &self,
+        base: &Path,
+        query: &SearchQuery,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError>;
 }
 
 /// Operations that modify the file system

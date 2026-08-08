@@ -28,7 +28,7 @@
 //! **基底 FS はローカルとは限らない（#652）。** 走査は `base_fs: Arc<dyn FileSystem>` に対する
 //! `list_directory` の再帰でしかないため、クラウド FS を渡せばクラウドフォルダー配下の検索に
 //! そのままなる。どの基底をどの FS で走査するかはバックエンド
-//! （[`RecursiveWalkSearchBackend`] / [`CloudRecursiveWalkSearchBackend`]）が決める。
+//! （[`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`]）が決める。
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
@@ -91,6 +91,39 @@ fn join_location(parent: &str, name: &str, separator: char) -> String {
     }
 }
 
+/// 一致項目を集める手段（#1301）。委譲（書き込み・シェル・外部オープン・読み取り）は
+/// どちらでも同じなので、変わるのは検索ロケーション自身を列挙するときだけ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchStrategy {
+    /// 基底 FS の `list_directory` を深さ優先で再帰する（既定）。
+    Walk,
+    /// 基底 FS の [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem)
+    /// にサーバーサイド検索を任せ、返った項目をメタデータ条件で再照合する。
+    Server,
+}
+
+/// サーバーサイド検索の結果を、メタデータ条件（名前・種類・更新日時）で絞ってから
+/// 本来の sink へ渡す中継（#1301）。
+///
+/// 絞り込みを sink 側に置くのは、バッチが届くたびに——全ページが揃うのを待たずに——
+/// 適用するため。ページごとの逐次表示は残しつつ、条件外の項目が一瞬でも一覧に出ることを防ぐ。
+struct FilteringSink<'a, 'm> {
+    matcher: &'a SearchMatcher<'m>,
+    sink: &'a mut dyn ListingSink,
+}
+
+impl ListingSink for FilteringSink<'_, '_> {
+    fn push_batch(&mut self, items: Vec<FileItem>) {
+        let kept: Vec<FileItem> = items
+            .into_iter()
+            .filter(|item| item.file_type != FileType::ParentDir && self.matcher.matches(item))
+            .collect();
+        if !kept.is_empty() {
+            self.sink.push_batch(kept);
+        }
+    }
+}
+
 pub struct SearchFileSystem {
     /// 走査・委譲先の基底 FS（ローカル FS またはクラウド FS）
     base_fs: Arc<dyn FileSystem>,
@@ -102,9 +135,12 @@ pub struct SearchFileSystem {
     /// 「場所」列（#1303）が階層を区切る文字。基底の種別で決まる（[`location_separator`]）ため、
     /// 走査する側では持ち回るだけ。
     separator: char,
+    /// 一致項目の集め方
+    strategy: SearchStrategy,
 }
 
 impl SearchFileSystem {
+    /// 基底 FS を再帰走査する検索 FS。
     pub fn new(
         base_fs: Arc<dyn FileSystem>,
         base_path: PathBuf,
@@ -116,7 +152,57 @@ impl SearchFileSystem {
             base_path,
             query,
             separator,
+            strategy: SearchStrategy::Walk,
         }
+    }
+
+    /// 基底 FS のサーバーサイド検索 API に任せる検索 FS（#1301）。
+    ///
+    /// 呼び出し元（[`CloudSearchBackend`]）は `base_fs.as_searchable()` が
+    /// `supports_search(base_path, query)` に真を返したときだけこちらを使う。
+    ///
+    /// `separator` は走査経路と同じく持ち回るだけ。「場所」列（#1303）の値そのものは
+    /// **各クラウド FS の `search` 実装が載せる**（所在を決めるのは列挙する側、という
+    /// [`FileItem::relative_dir`](crate::domain::file_system::FileItem::relative_dir) の契約）。
+    pub fn with_server_search(
+        base_fs: Arc<dyn FileSystem>,
+        base_path: PathBuf,
+        query: SearchQuery,
+        separator: char,
+    ) -> Self {
+        Self {
+            base_fs,
+            base_path,
+            query,
+            separator,
+            strategy: SearchStrategy::Server,
+        }
+    }
+
+    /// サーバーサイド検索 API に検索を任せ、返った項目を条件で再照合して sink へ流す。
+    ///
+    /// **サーバーの答えをそのまま信じない。** 各サービスの検索構文は [`SearchQuery`] と
+    /// 一致しない（`type:` の拡張子グループを表現できない、`after:` の粒度が違う、語の
+    /// 分かち書きが違う）ため、名前・種類・更新日時は [`SearchMatcher`] で必ず再判定する。
+    /// これが無いと、サーバーが緩く拾った項目がそのまま「条件に一致した」として出る。
+    ///
+    /// 内容条件（`content:`）だけは再判定しない。中身の照合はサーバー側の全文索引が答えで、
+    /// ここで確かめ直すと結局「全ファイルをダウンロードする」——サーバーサイド検索を使う
+    /// 理由そのものが消える。
+    fn search_via_server(
+        &self,
+        matcher: &SearchMatcher<'_>,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        let searchable = self.base_fs.as_searchable().ok_or_else(|| {
+            AppError::InvalidPath(format!(
+                "server-side search requested for a base filesystem without the capability: {}",
+                self.base_path.display()
+            ))
+        })?;
+        let mut filtered = FilteringSink { matcher, sink };
+        searchable.search(&self.base_path, &self.query, &mut filtered, cancel)
     }
 
     /// `dir` 配下を深さ優先で走査し、条件を満たす項目を sink へ流す。
@@ -316,10 +402,15 @@ impl FileSystem for SearchFileSystem {
             return Ok(());
         }
         let matcher = self.query.matcher();
-        // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
-        // 起点の所在は空＝base 直下の項目は「場所」列が空欄になる（#653）。
-        self.walk(&self.base_path, "", &matcher, sink, cancel, true)?;
-        Ok(())
+        match self.strategy {
+            SearchStrategy::Server => self.search_via_server(&matcher, sink, cancel),
+            // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
+            // 起点の所在は空＝base 直下の項目は「場所」列が空欄になる（#653）。
+            SearchStrategy::Walk => {
+                self.walk(&self.base_path, "", &matcher, sink, cancel, true)?;
+                Ok(())
+            }
+        }
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -446,39 +537,41 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
 }
 
 /// クラウド（Google Drive / OneDrive / SharePoint / Dropbox / Box）フォルダーを基底とする
-/// 検索バックエンド（#652）。
+/// 検索バックエンド（#652 / #1301）。
 ///
-/// 走査そのものは [`RecursiveWalkSearchBackend`] と同じ [`SearchFileSystem`] で、違いは
-/// **どの FS を走査するか**だけ。`SearchFileSystem` は基底 FS を `Arc<dyn FileSystem>` として
-/// 受けるので、クラウド FS を渡せば列挙・照合・キャンセルの仕組みはそのまま成立する。各
-/// クラウド FS は列挙で返した `FileItem.path` をそのまま `list_directory` へ渡せる形にして
-/// いる（フラット id 系は `gdrive://{id}` の接頭辞を provider 側が剥がす）ため、再帰も繋がる。
+/// 集め方は 2 通りあり、**基底 FS 自身の宣言だけで決まる**:
+///
+/// 1. **サーバーサイド検索**（#1301）。基底 FS が
+///    [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem) を公開し、
+///    その `supports_search(base, query)` が真なら、検索 API へ 1 リクエスト（＋ページング）で
+///    投げる。内容検索（`content:`）が成立するのもこの経路だけ。
+/// 2. **再帰走査**（#652）。上が偽なら、既定バックエンドと同じ [`SearchFileSystem`] で
+///    `list_directory` を再帰する。違うのは**どの FS を走査するか**だけで、各クラウド FS は
+///    列挙で返した `FileItem.path` をそのまま `list_directory` へ渡せる形にしている
+///    （フラット id 系は `gdrive://{id}` の接頭辞を provider 側が剥がす）ため再帰が繋がる。
+///    1 フォルダーにつき 1 往復になるが、結果は逐次表示されキャンセルもフォルダー境界で効く。
 ///
 /// 能力:
 /// - **基底**: [`VirtualPath::is_cloud`] が真のもの。疑似ルート（`onedrive-root://` 等）は
 ///   `Physical` なのでここには来ない（サービスをまたぐ合成ビューであり、走査の起点にならない）。
-/// - **クエリ条件**: 内容検索（`content=`）**以外**の全種別。内容検索を引き受けないのは、
-///   再帰走査での内容照合が「名前・種類・更新日時の条件を通った全ファイルを 1 件ずつ
-///   ダウンロードする」ことを意味し、条件次第でサブツリー全体の転送になるため。クラウドの
-///   内容検索は各サービスのサーバーサイド全文検索で行うべきもので、そちらは別 Issue。
-///   引き受けないことで、呼び出し元が「対応していない」と明示できる（黙って条件を落とさない）。
-///
-/// **速度特性**: 1 フォルダーにつき 1 往復の API 呼び出しになる。結果は `push_batch` で
-/// 逐次表示され、キャンセルはフォルダー境界ごとに効く。
-pub struct CloudRecursiveWalkSearchBackend {
+/// - **クエリ条件**: 全種別を[`supports`](SearchBackendProvider::supports)で引き受ける。
+///   内容検索が使えるかどうかは基底 FS に尋ねないと分からず、その解決には認証が要る——
+///   `supports` で認証状態を見てはならない以上、ここでは決められない。使えないと分かった
+///   時点（`create` の中）で、条件を黙って落とさずに [`AppError::SearchUnsupported`] を返す。
+pub struct CloudSearchBackend {
     /// 基底 `VirtualPath` を、認証済みのクラウド FS へ解決する入口。
     resolver: Arc<dyn SearchBaseResolver>,
 }
 
-impl CloudRecursiveWalkSearchBackend {
+impl CloudSearchBackend {
     pub fn new(resolver: Arc<dyn SearchBaseResolver>) -> Self {
         Self { resolver }
     }
 }
 
-impl SearchBackendProvider for CloudRecursiveWalkSearchBackend {
-    fn supports(&self, base: &VirtualPath, query: &SearchQuery) -> bool {
-        base.is_cloud() && query.content.is_empty()
+impl SearchBackendProvider for CloudSearchBackend {
+    fn supports(&self, base: &VirtualPath, _query: &SearchQuery) -> bool {
+        base.is_cloud()
     }
 
     fn create(
@@ -495,11 +588,33 @@ impl SearchBackendProvider for CloudRecursiveWalkSearchBackend {
         // 未ログイン・未設定ならここで、そのフォルダーへ直接ナビゲートしたときと同じ
         // エラーが返る（認証誘導の見え方を既存経路に合わせる）。
         let base_fs = self.resolver.resolve_base(base)?;
-        // 走査の起点は FS 境界の表記（URL 系は URL、フラット id 系は裸 id）。列挙が返す
-        // 子の `path` も同じ FS が読める形なので、この 1 点だけ合っていれば再帰は繋がる。
+        // 検索の起点は FS 境界の表記（URL 系は URL、フラット id 系は裸 id）。走査でも
+        // サーバーサイド検索でも、基底 FS が読める形はこの 1 つ。ここを正規 URL にすると
+        // 実在しない id を引くことになり、型は通るのに結果が静かに 0 件になる。
+        let base_path = base.to_fs_path();
+        let server_capable = base_fs
+            .as_searchable()
+            .is_some_and(|s| s.supports_search(&base_path, query));
+
+        if server_capable {
+            return Ok(Arc::new(SearchFileSystem::with_server_search(
+                base_fs,
+                base_path,
+                query.clone(),
+                location_separator(base),
+            )));
+        }
+        // 走査へ落ちるなら内容検索は引き受けられない。再帰走査での内容照合は「名前・種類・
+        // 更新日時の条件を通った全ファイルを 1 件ずつダウンロードする」ことを意味し、条件
+        // 次第でサブツリー全体の転送になる。黙って条件を落とさず、使えないと伝える。
+        if !query.content.is_empty() {
+            return Err(AppError::SearchUnsupported(crate::fl!(
+                "search-unsupported-cloud-content"
+            )));
+        }
         Ok(Arc::new(SearchFileSystem::new(
             base_fs,
-            base.to_fs_path(),
+            base_path,
             query.clone(),
             location_separator(base),
         )))
@@ -516,7 +631,7 @@ pub fn build_search_backends(
     base_resolver: Arc<dyn SearchBaseResolver>,
 ) -> Vec<Arc<dyn SearchBackendProvider>> {
     vec![
-        Arc::new(CloudRecursiveWalkSearchBackend::new(base_resolver)),
+        Arc::new(CloudSearchBackend::new(base_resolver)),
         Arc::new(RecursiveWalkSearchBackend::new(local_fs)),
     ]
 }
@@ -524,7 +639,7 @@ pub fn build_search_backends(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::file_system::collect_directory;
+    use crate::domain::file_system::{SearchableFileSystem, collect_directory};
     use crate::infrastructure::local_filesystem::LocalFileSystem;
     use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
     use std::fs;
@@ -1224,7 +1339,7 @@ mod tests {
             &q
         ));
         // 非 Physical バリアント（クラウド等）は引き受けない。クラウドは専用バックエンド
-        // （[`CloudRecursiveWalkSearchBackend`], #652）が受ける。
+        // （[`CloudSearchBackend`], #652）が受ける。
         assert!(!backend.supports(
             &VirtualPath::Dropbox {
                 url: "dropbox://root".to_string(),
@@ -1319,10 +1434,14 @@ mod tests {
         )
     }
 
-    /// 5 バリアントすべてのクラウド基底を引き受け、`content:` 付きだけ引き受けない。
+    /// 5 バリアントすべてのクラウド基底を、**条件によらず**引き受ける。
+    ///
+    /// `content:` の可否は基底 FS の能力宣言に尋ねないと分からず、その解決には認証が要る。
+    /// `supports` で認証を見てはならない以上ここでは決められないので、基底ごと引き受けて
+    /// `create` の中で判断する（[`cloud_backend_rejects_content_search_without_server_search`]）。
     #[test]
-    fn cloud_backend_supports_cloud_bases_except_content_search() {
-        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(None));
+    fn cloud_backend_supports_every_cloud_base_regardless_of_conditions() {
+        let backend = CloudSearchBackend::new(stub_resolver(None));
         let q = SearchQuery::new("x");
         let cloud_bases = [
             VirtualPath::GoogleDrive {
@@ -1347,11 +1466,9 @@ mod tests {
                 "クラウド基底を引き受けるべき: {}",
                 base.to_string_lossy()
             );
-            // 内容検索は「全ファイルのダウンロード」になるため引き受けない。条件を黙って
-            // 落とさず、呼び出し元が非対応として説明できるようにする。
             assert!(
-                !backend.supports(base, &SearchQuery::parse_omnibar_text("content:needle")),
-                "content: 付きは引き受けないべき: {}",
+                backend.supports(base, &SearchQuery::parse_omnibar_text("content:needle")),
+                "content: 付きでも基底ごと引き受けるべき: {}",
                 base.to_string_lossy()
             );
         }
@@ -1364,7 +1481,7 @@ mod tests {
     #[test]
     fn cloud_backend_supports_does_not_depend_on_authentication() {
         // resolver がエラーしか返さない（＝未ログイン）状態でも能力宣言は真。
-        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(None));
+        let backend = CloudSearchBackend::new(stub_resolver(None));
         let base = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home".to_string(),
         };
@@ -1395,7 +1512,7 @@ mod tests {
             vec![cloud_item("Annual_Report.docx", "gdrive://f2", false)],
         );
 
-        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
         let base = VirtualPath::GoogleDrive {
             segments: vec![
                 ("root".into(), "Google Drive".into()),
@@ -1428,7 +1545,7 @@ mod tests {
         let mock = Arc::new(MockFileSystem::new(vec![]));
         mock.set_directory_listing(PathBuf::from("workid"), vec![]);
 
-        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
         let base = VirtualPath::GoogleDrive {
             segments: vec![
                 ("root".into(), "Google Drive".into()),
@@ -1481,7 +1598,7 @@ mod tests {
             )],
         );
 
-        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
         let base = VirtualPath::SharePoint {
             url: base_url.to_string(),
         };
@@ -1521,7 +1638,7 @@ mod tests {
             ],
         );
 
-        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock)));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
         let base = VirtualPath::Box {
             segments: vec![("0".into(), "Box".into())],
         };
@@ -1537,7 +1654,7 @@ mod tests {
     #[test]
     fn cloud_backend_create_rejects_non_cloud_base() {
         let resolver = stub_resolver(Some(Arc::new(MockFileSystem::new(vec![]))));
-        let backend = CloudRecursiveWalkSearchBackend::new(resolver.clone());
+        let backend = CloudSearchBackend::new(resolver.clone());
         let result = backend.create(&abs_local_base(), &SearchQuery::new("x"));
         assert!(matches!(result, Err(AppError::InvalidPath(_))));
         // 非対応の基底では解決へ行かない（無用な認証要求を出さない）。
@@ -1556,13 +1673,13 @@ mod tests {
                 .any(|b| b.supports(&base, &SearchQuery::new("x"))),
             "クラウド基底に対応するバックエンドが登録されているべき"
         );
-        // `content:` 付きのクラウド基底はどのバックエンドも引き受けない（＝非対応として
-        // 説明する経路へ落ちる）。
+        // `content:` 付きでもクラウドバックエンドが引き受ける。使えるかどうかは基底 FS の
+        // 能力宣言次第で、それは `create` の中でしか分からない。
         assert!(
-            !backends
+            backends
                 .iter()
                 .any(|b| b.supports(&base, &SearchQuery::parse_omnibar_text("content:needle"))),
-            "クラウド基底の内容検索は引き受けないべき"
+            "クラウド基底は条件によらず引き受けるべき"
         );
     }
 
@@ -1633,7 +1750,7 @@ mod tests {
             vec![cloud_item("report3.txt", "gdrive://f3", false)],
         );
 
-        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
         let base = VirtualPath::GoogleDrive {
             segments: vec![
                 ("root".into(), "Google Drive".into()),
@@ -1737,7 +1854,7 @@ mod tests {
             )],
         );
 
-        let backend = CloudRecursiveWalkSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
         let base = VirtualPath::Dropbox {
             url: home.to_string(),
         };
@@ -1747,5 +1864,241 @@ mod tests {
             found_locations(search_fs.as_ref()),
             vec![("report.txt".to_string(), Some("Work/2024".to_string()))]
         );
+    }
+    // ─── サーバーサイド検索（#1301）───────────────────────────────────────
+
+    /// サーバーサイド検索を持つ基底 FS のスタブ。`supports_search` の答えと、`search` が
+    /// 受け取った引数・返す項目を差し替えられる。
+    struct SearchableMock {
+        /// `supports_search` が返す値。
+        capable: bool,
+        /// `search` が sink へ流す項目（1 バッチ）。
+        results: Vec<FileItem>,
+        /// `search` が受け取った (base, query) の記録。呼ばれなければ空のまま。
+        searched: std::sync::Mutex<Vec<(PathBuf, SearchQuery)>>,
+        /// 走査経路へ落ちたことを検出するための一覧応答。
+        listing: Vec<FileItem>,
+    }
+
+    impl SearchableMock {
+        fn new(capable: bool, results: Vec<FileItem>) -> Arc<Self> {
+            Arc::new(Self {
+                capable,
+                results,
+                searched: std::sync::Mutex::new(Vec::new()),
+                listing: Vec::new(),
+            })
+        }
+
+        /// 走査経路で列挙される項目を仕込んだスタブ（サーバーサイド検索は非対応）。
+        fn walkable(listing: Vec<FileItem>) -> Arc<Self> {
+            Arc::new(Self {
+                capable: false,
+                results: Vec::new(),
+                searched: std::sync::Mutex::new(Vec::new()),
+                listing,
+            })
+        }
+    }
+
+    impl FileSystem for SearchableMock {
+        fn list_directory(
+            &self,
+            _path: &Path,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            if !self.listing.is_empty() {
+                sink.push_batch(self.listing.clone());
+            }
+            Ok(())
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _path: &Path) -> Result<FileItem, AppError> {
+            Err(AppError::PathNotFound(String::new()))
+        }
+        fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
+            Some(self)
+        }
+    }
+
+    impl SearchableFileSystem for SearchableMock {
+        fn supports_search(&self, _base: &Path, _query: &SearchQuery) -> bool {
+            self.capable
+        }
+
+        fn search(
+            &self,
+            base: &Path,
+            query: &SearchQuery,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.searched
+                .lock()
+                .unwrap()
+                .push((base.to_path_buf(), query.clone()));
+            if !self.results.is_empty() {
+                sink.push_batch(self.results.clone());
+            }
+            Ok(())
+        }
+    }
+
+    fn dropbox_base() -> VirtualPath {
+        VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/Work".to_string(),
+        }
+    }
+
+    /// 基底 FS がサーバーサイド検索を宣言していれば、走査ではなく検索 API を使う。
+    ///
+    /// 観測点は **`list_directory` が 1 度も呼ばれないこと**。結果だけを見ると、走査経路でも
+    /// 同じ項目が出せてしまい経路の取り違えを検出できない。
+    #[test]
+    fn cloud_backend_uses_server_search_when_the_base_fs_declares_it() {
+        let mock = SearchableMock::new(
+            true,
+            vec![cloud_item(
+                "report.txt",
+                "https://www.dropbox.com/home/Work/Sub/report.txt",
+                false,
+            )],
+        );
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let search_fs = backend
+            .create(&dropbox_base(), &SearchQuery::new("report"))
+            .unwrap();
+
+        let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "report.txt");
+
+        let searched = mock.searched.lock().unwrap();
+        assert_eq!(searched.len(), 1, "検索 API を 1 度だけ呼ぶべき");
+        // 起点は FS 境界の表記（`to_fs_path()`）。正規 URL を渡すと実 FS では別物になる。
+        assert_eq!(searched[0].0, PathBuf::from("https://www.dropbox.com/home/Work"));
+        assert_eq!(searched[0].1, SearchQuery::new("report"));
+    }
+
+    /// 宣言が偽なら従来どおり走査へ落ちる（能力の有無だけで経路が決まる）。
+    #[test]
+    fn cloud_backend_falls_back_to_walk_when_server_search_is_unavailable() {
+        let mock = SearchableMock::walkable(vec![cloud_item(
+            "report.txt",
+            "https://www.dropbox.com/home/Work/report.txt",
+            false,
+        )]);
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let search_fs = backend
+            .create(&dropbox_base(), &SearchQuery::new("report"))
+            .unwrap();
+
+        let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            mock.searched.lock().unwrap().is_empty(),
+            "非対応を宣言した FS の検索 API を呼んではいけない"
+        );
+    }
+
+    /// サーバーサイド検索が使えない基底で `content:` を指定したら、黙って条件を落とさず
+    /// [`AppError::SearchUnsupported`] にする。走査での内容照合は全ファイルのダウンロードに
+    /// なるため引き受けられない。
+    #[test]
+    fn cloud_backend_rejects_content_search_without_server_search() {
+        let mock = SearchableMock::walkable(vec![]);
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
+        let result = backend.create(
+            &dropbox_base(),
+            &SearchQuery::parse_omnibar_text("content:needle"),
+        );
+        assert!(
+            matches!(result, Err(AppError::SearchUnsupported(_))),
+            "got {:?}",
+            result.err()
+        );
+    }
+
+    /// サーバーサイド検索が使えるなら `content:` はそのまま通る（#800 のクラウド分）。
+    #[test]
+    fn cloud_backend_accepts_content_search_with_server_search() {
+        let mock = SearchableMock::new(true, vec![]);
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let query = SearchQuery::parse_omnibar_text("content:needle");
+        let search_fs = backend.create(&dropbox_base(), &query).unwrap();
+        collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+
+        // 内容条件は落とさずそのまま FS へ渡る（サーバーの全文索引が答えになる）。
+        assert_eq!(mock.searched.lock().unwrap()[0].1, query);
+    }
+
+    /// **サーバーの答えをそのまま信じない。** 検索 API の語義は `SearchQuery` と一致しない
+    /// （`type:` の拡張子グループを表現できない、語の分かち書きが違う）ため、名前・種類・
+    /// 更新日時は `SearchMatcher` で再判定してから出す。
+    ///
+    /// 再照合を外すと 3 件すべてが並ぶので、この観測点は落ちる。
+    #[test]
+    fn server_search_results_are_rechecked_against_metadata_conditions() {
+        let mock = SearchableMock::new(
+            true,
+            vec![
+                // 条件どおり。
+                cloud_item("holiday_report.png", "box://f1", false),
+                // サーバーが名前条件を緩く拾った（term に一致しない）。
+                cloud_item("holiday.png", "box://f2", false),
+                // サーバーが種類を絞れなかった（`type:image` に一致しない）。
+                cloud_item("report.txt", "box://f3", false),
+            ],
+        );
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
+        let base = VirtualPath::Box {
+            segments: vec![("0".into(), "Box".into())],
+        };
+        let search_fs = backend
+            .create(&base, &SearchQuery::parse_omnibar_text("report type:image"))
+            .unwrap();
+
+        let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["holiday_report.png"]);
+    }
+
+    /// 検索 API が親（`..`）を返してきても結果には出さない。`ParentDir` は `Directory` では
+    /// ないため `type:file` のようなファイル条件に素通りで一致し、開くことも消すこともできない
+    /// 項目が並ぶ（走査経路で同じ罠を踏んだのが #652）。
+    #[test]
+    fn server_search_never_yields_parent_entries() {
+        let mock = SearchableMock::new(
+            true,
+            vec![
+                FileItem::new(
+                    "..".to_string(),
+                    PathBuf::from("https://www.dropbox.com/home"),
+                    FileType::ParentDir,
+                    0,
+                    None,
+                    0,
+                ),
+                cloud_item(
+                    "report.txt",
+                    "https://www.dropbox.com/home/Work/report.txt",
+                    false,
+                ),
+            ],
+        );
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
+        let search_fs = backend
+            .create(&dropbox_base(), &SearchQuery::parse_omnibar_text("type:file"))
+            .unwrap();
+
+        let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["report.txt"]);
     }
 }
