@@ -51,6 +51,10 @@ const MAX_KEYS_PER_PAGE: u32 = 1000;
 /// 例と同じ 1,000 にして 1 応答を小さく保つ（続きは継続トークンで取る）。
 const MAX_BUCKETS_PER_PAGE: u32 = 1000;
 
+/// virtual-hosted-style で扱えない予約キー（AWS の
+/// [Naming Amazon S3 objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html)）。
+const SOAP_RESERVED_KEY: &str = "soap";
+
 /// 単一の `CopyObject` で扱えるオブジェクトサイズの上限（S3 の仕様）。
 /// これを超えると `InvalidRequest`（"The specified copy source is larger than the maximum
 /// allowable size"）になるため、マルチパートコピー（`UploadPartCopy`）へ切り替える。
@@ -115,8 +119,25 @@ impl S3Endpoint {
     ///   開けないバケット**ができる。
     /// - **DNS 名にできない**（大文字・アンダースコア・3 文字未満・63 文字超）— 旧 `us-east-1`
     ///   で作られたレガシーバケットに存在しうる。
-    fn use_path_style(&self, bucket: Option<&str>) -> bool {
+    ///
+    /// さらに **キーが `soap` ちょうどのときも落とす**。AWS の
+    /// [Naming Amazon S3 objects] に次の注記がある:
+    ///
+    /// > Object key names with the value `"soap"` aren't supported for virtual-hosted-style
+    /// > requests. For object key name values where `"soap"` is used, a path-style URL must be
+    /// > used instead.
+    ///
+    /// SOAP API 自体の EOL とは無関係で、**REST リクエストのキー値に対するサービス側の
+    /// アドレス指定制約**（virtual-hosted では `GET /soap` が旧 SOAP エンドポイントと衝突する）。
+    /// 判定はキー全体の一致にする——注記の主文が "with the value" と言っており、
+    /// 部分一致まで広げると不必要に path-style へ倒すため。
+    ///
+    /// [Naming Amazon S3 objects]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
+    fn use_path_style(&self, bucket: Option<&str>, key: &str) -> bool {
         if self.path_style {
+            return true;
+        }
+        if key == SOAP_RESERVED_KEY {
             return true;
         }
         match bucket {
@@ -131,10 +152,13 @@ impl S3Endpoint {
     /// **既定ポートのときは `:port` を書かない。** reqwest（url クレート）が URL を正規化する
     /// 際に既定ポートを落とすため、ここで付けると署名した `host` と実際に送られる `Host` が
     /// 食い違い、`SignatureDoesNotMatch` になる。
-    pub fn authority(&self, bucket: Option<&str>) -> String {
+    /// `key` も受けるのは、アドレス指定形式の判定にキーが効く場合があるため
+    /// （[`Self::use_path_style`] の `soap`）。`host` とパスは同じ判定から導かないと
+    /// 食い違って `SignatureDoesNotMatch` になる。
+    pub fn authority(&self, bucket: Option<&str>, key: &str) -> String {
         let host = match bucket {
             // virtual-hosted-style ではバケット名がホストの接頭辞になる。
-            Some(bucket) if !self.use_path_style(Some(bucket)) => {
+            Some(bucket) if !self.use_path_style(Some(bucket), key) => {
                 format!("{}.{}", bucket, self.host)
             }
             _ => self.host.clone(),
@@ -151,7 +175,7 @@ impl S3Endpoint {
     /// path-style は `/バケット/キー`、virtual-hosted-style は `/キー`。
     fn request_path(&self, bucket: Option<&str>, key: &str) -> String {
         match bucket {
-            Some(bucket) if self.use_path_style(Some(bucket)) => {
+            Some(bucket) if self.use_path_style(Some(bucket), key) => {
                 if key.is_empty() {
                     format!("/{}", bucket)
                 } else {
@@ -264,7 +288,7 @@ impl S3Client {
     ///
     /// ストリーミング `GET` は本体を送らずビルダーだけ要るため、送信と分けてある。
     fn build(&self, request: &S3Request<'_>) -> RequestBuilder {
-        let authority = self.endpoint.authority(request.bucket);
+        let authority = self.endpoint.authority(request.bucket, request.key);
         let path = self.endpoint.request_path(request.bucket, request.key);
         let amz_date = Self::amz_date();
 

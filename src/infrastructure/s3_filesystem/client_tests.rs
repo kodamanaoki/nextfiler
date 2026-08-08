@@ -61,17 +61,17 @@ fn test_default_path_style_by_host() {
 fn test_authority_virtual_hosted_prefixes_the_bucket() {
     let ep = endpoint("s3.amazonaws.com", 443, true, false);
     assert_eq!(
-        ep.authority(Some("my-bucket")),
+        ep.authority(Some("my-bucket"), ""),
         "my-bucket.s3.amazonaws.com"
     );
     // バケット無し（ListBuckets）はホストのまま。
-    assert_eq!(ep.authority(None), "s3.amazonaws.com");
+    assert_eq!(ep.authority(None, ""), "s3.amazonaws.com");
 }
 
 #[test]
 fn test_authority_path_style_keeps_the_host() {
     let ep = endpoint("localhost", 9000, false, true);
-    assert_eq!(ep.authority(Some("my-bucket")), "localhost:9000");
+    assert_eq!(ep.authority(Some("my-bucket"), ""), "localhost:9000");
 }
 
 /// **既定ポートは `host` に書かない。** 書くと署名した `host` と reqwest が送る `Host` が
@@ -79,16 +79,16 @@ fn test_authority_path_style_keeps_the_host() {
 #[test]
 fn test_authority_omits_default_port() {
     assert_eq!(
-        endpoint("s3.amazonaws.com", 443, true, true).authority(None),
+        endpoint("s3.amazonaws.com", 443, true, true).authority(None, ""),
         "s3.amazonaws.com"
     );
     assert_eq!(
-        endpoint("example.com", 80, false, true).authority(None),
+        endpoint("example.com", 80, false, true).authority(None, ""),
         "example.com"
     );
     // 非既定ポートは書く。
     assert_eq!(
-        endpoint("example.com", 8443, true, true).authority(None),
+        endpoint("example.com", 8443, true, true).authority(None, ""),
         "example.com:8443"
     );
 }
@@ -103,14 +103,14 @@ fn test_dotted_bucket_falls_back_to_path_style() {
 
     // 通常のバケットは virtual-hosted のまま。
     assert_eq!(
-        aws.authority(Some("my-bucket")),
+        aws.authority(Some("my-bucket"), ""),
         "my-bucket.s3.ap-northeast-1.amazonaws.com"
     );
     assert_eq!(aws.request_path(Some("my-bucket"), "k.txt"), "/k.txt");
 
     // ドット入りは path-style へ落ちる（ホストは素のまま、パスにバケットが入る）。
     assert_eq!(
-        aws.authority(Some("logs.example.com")),
+        aws.authority(Some("logs.example.com"), ""),
         "s3.ap-northeast-1.amazonaws.com"
     );
     assert_eq!(
@@ -125,7 +125,7 @@ fn test_non_dns_compatible_bucket_falls_back_to_path_style() {
     let aws = endpoint("s3.amazonaws.com", 443, true, false);
     for bucket in ["MyBucket", "my_bucket", "ab", "-leading", "trailing-"] {
         assert_eq!(
-            aws.authority(Some(bucket)),
+            aws.authority(Some(bucket), ""),
             "s3.amazonaws.com",
             "{bucket} は virtual-hosted にできない"
         );
@@ -133,6 +133,52 @@ fn test_non_dns_compatible_bucket_falls_back_to_path_style() {
             aws.request_path(Some(bucket), "k"),
             format!("/{bucket}/k"),
             "{bucket} は path-style で組み立てる"
+        );
+    }
+}
+
+/// **キーがちょうど `soap` のときは path-style へ落とす。**
+///
+/// AWS の [Naming Amazon S3 objects] に「Object key names with the value `"soap"` aren't
+/// supported for virtual-hosted-style requests. For object key name values where `"soap"` is
+/// used, a path-style URL must be used instead.」と明記されている。SOAP API の EOL とは
+/// 別で、REST リクエストのキー値に対するサービス側の制約。
+///
+/// **`host` とパスは同じ判定から導くこと。** 片方だけ落とすと署名した `host` と実際の URL が
+/// 食い違い `SignatureDoesNotMatch` になる。
+///
+/// [Naming Amazon S3 objects]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
+#[test]
+fn test_soap_key_falls_back_to_path_style() {
+    let aws = endpoint("s3.ap-northeast-1.amazonaws.com", 443, true, false);
+
+    assert_eq!(
+        aws.authority(Some("my-bucket"), "soap"),
+        "s3.ap-northeast-1.amazonaws.com",
+        "host からバケット接頭辞を外すこと"
+    );
+    assert_eq!(
+        aws.request_path(Some("my-bucket"), "soap"),
+        "/my-bucket/soap",
+        "パスにバケットを入れること"
+    );
+}
+
+/// 判定は**キー全体の一致**。`soap` を含むだけ・前後に何か付くキーは通常どおり
+/// virtual-hosted のまま（不必要に path-style へ倒さない）。
+#[test]
+fn test_only_the_exact_soap_key_falls_back() {
+    let aws = endpoint("s3.amazonaws.com", 443, true, false);
+    for key in ["soap.xml", "a/soap", "soaps", "SOAP", "presoap"] {
+        assert_eq!(
+            aws.authority(Some("my-bucket"), key),
+            "my-bucket.s3.amazonaws.com",
+            "{key} は予約キーではない"
+        );
+        assert_eq!(
+            aws.request_path(Some("my-bucket"), key),
+            format!("/{key}"),
+            "{key} は virtual-hosted のまま"
         );
     }
 }
