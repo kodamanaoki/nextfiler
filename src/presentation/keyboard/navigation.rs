@@ -1,7 +1,7 @@
 use super::KeyboardHandler;
 use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::auth::ServiceType;
-use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes};
+use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes, url_scheme};
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
@@ -497,20 +497,13 @@ impl KeyboardHandler {
     }
 
     /// 入力が `scheme://` 形式なら、`://` の直後（ボディ開始）のバイト位置を返す。
-    /// スキームは `[a-zA-Z][a-zA-Z0-9+.-]*` に一致する必要がある（`C:/Users` や
-    /// `//server/share` は該当しない）。
+    ///
+    /// 「URL の形か」の判定そのものは domain の [`url_scheme`] が唯一の規則を持つ（#1302）。
+    /// ここが独自の規則を持っていると、**入力の正規化では URL 扱いなのに解決では物理パス扱い**
+    /// （あるいはその逆）という食い違いが生まれる。`C://Users` がドライブレターとして
+    /// 扱われる（`C` スキームの URL ではない）のもその規則による。
     fn scheme_prefix_end(s: &str) -> Option<usize> {
-        let sep = s.find("://")?;
-        let scheme = &s[..sep];
-        let mut chars = scheme.chars();
-        let first = chars.next()?;
-        if !first.is_ascii_alphabetic() {
-            return None;
-        }
-        if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
-            return None;
-        }
-        Some(sep + 3)
+        Some(url_scheme(s)?.len() + 3)
     }
 
     /// `L`（[`menu::IDM_NAV_GOTO`](crate::presentation::components::menu::IDM_NAV_GOTO)）:

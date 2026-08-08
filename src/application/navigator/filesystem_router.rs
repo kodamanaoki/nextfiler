@@ -293,6 +293,119 @@ mod tests {
         assert!(Arc::ptr_eq(&result, &local));
     }
 
+    // ─── 未対応スキーム（#1302）─────────────────────────────────────────────
+
+    /// 既知のどのスキームにも一致しない `scheme://` は、ローカル FS へ落ちる前に止まる。
+    ///
+    /// 落ちてしまうと Win32 のファイル名規則（`:` は禁止文字）で弾かれ、**入力が URL
+    /// だったことに触れない**「無効なファイル名です」になる。`Ok(local_fs)` になっていないこと
+    /// ではなく、**この型のエラーであること**を見るのが要点で、前者だけだと後段の別の失敗と
+    /// 区別が付かない。
+    #[test]
+    fn unknown_scheme_is_rejected_before_reaching_the_local_filesystem() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        for (input, scheme) in [
+            ("dropbox://home", "dropbox://"),
+            ("foo://bar", "foo://"),
+            ("ms-excel://ofe/open", "ms-excel://"),
+        ] {
+            let path = VirtualPath::Physical(PathBuf::from(input));
+            let err = router
+                .resolve(&path, &local, &dummy_physical())
+                .err()
+                .unwrap_or_else(|| panic!("{input} は解決できてはいけない"));
+            assert!(
+                matches!(&err, AppError::UnsupportedScheme(s) if s == scheme),
+                "{input} は未対応スキームとして説明されるべき。got {err:?}"
+            );
+        }
+    }
+
+    /// 対応クラウドのどれでもない `https://` は、スキームではなく **URL** として説明する。
+    /// https 自体は SharePoint / OneDrive / Dropbox が使うので、「このスキームには対応して
+    /// いません: https://」は事実に反する。
+    #[test]
+    fn unrecognized_https_url_is_reported_as_an_unsupported_url() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Physical(PathBuf::from("https://example.com/docs"));
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("未対応 URL は解決できない");
+        assert!(
+            matches!(&err, AppError::UnsupportedUrl(u) if u == "https://example.com/docs"),
+            "got {err:?}"
+        );
+    }
+
+    /// ローカルの各パス形は巻き込まれない（#1302）。ドライブレター・UNC・ネイティブ表記の
+    /// アーカイブ内パスは、今までどおりローカル FS へ振り分けられる。
+    #[test]
+    fn local_path_forms_still_resolve_to_the_local_filesystem() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        for input in [
+            r"C:\Users",
+            "C://Windows",
+            r"\\server\share\folder",
+            r"C:\work\src.zip\docs",
+        ] {
+            let path = VirtualPath::Physical(PathBuf::from(input));
+            let result = router
+                .resolve(&path, &local, &dummy_physical())
+                .unwrap_or_else(|e| panic!("{input} はローカル FS へ振り分けられるべき: {e:?}"));
+            assert!(Arc::ptr_eq(&result, &local), "input={input}");
+        }
+    }
+
+    /// **登録済みの全スキームが未対応判定に巻き込まれないこと**（#1302）。
+    ///
+    /// 未対応判定は「疑似ルートを全部通り過ぎた `scheme://`」という**順序**で成立している。
+    /// 既知スキームの一覧を持たない代わりに、順序が崩れたり新しい疑似ルートが
+    /// `UnsupportedSchemeProvider` より後ろへ挿されたりすると、対応しているのに未対応と
+    /// 言い出す。対象を統合レジストリ（[`scheme_descriptors`]）から生成しているので、
+    /// スキームが増えてもこのテストは自動で追随する。
+    ///
+    /// 未ログインのクラウドはここでは解決に失敗するが、それは別種のエラー（`SharePointError`
+    /// 等）なので、見るのは**未対応スキーム／URL でないこと**に限る。
+    #[test]
+    fn every_registered_scheme_escapes_the_unsupported_guard() {
+        use crate::application::navigator::scheme_descriptors;
+        use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX;
+
+        let mut router = make_router(None);
+        let local = router.local_fs();
+
+        let mut targets: Vec<(String, VirtualPath)> = scheme_descriptors()
+            .into_iter()
+            .map(|d| {
+                let vpath = match d.root_vpath {
+                    Some(f) => f(),
+                    None => VirtualPath::Physical(PathBuf::from(d.root_path)),
+                };
+                (d.root_path.to_string(), vpath)
+            })
+            .collect();
+        assert!(!targets.is_empty(), "スキームが 1 つも登録されていない");
+        // サイトノードはルートではなく接頭辞なので、レジストリからは生成できない。
+        let site = format!("{SHAREPOINT_SITE_PREFIX}https://contoso.sharepoint.com/sites/Team");
+        targets.push((site.clone(), VirtualPath::Physical(PathBuf::from(&site))));
+
+        for (label, vpath) in targets {
+            if let Err(err) = router.resolve(&vpath, &local, &dummy_physical()) {
+                assert!(
+                    !matches!(
+                        err,
+                        AppError::UnsupportedScheme(_) | AppError::UnsupportedUrl(_)
+                    ),
+                    "{label} は対応済みのスキームなのに未対応として弾かれた: {err:?}"
+                );
+            }
+        }
+    }
+
     // ─── セクション疑似ルート（#656） ─────────────────────────────────────
 
     #[test]

@@ -34,6 +34,25 @@ pub enum AppError {
     #[error("Invalid path: {0}")]
     InvalidPath(String),
 
+    /// `scheme://` の形をしているが、どのスキームにも対応していない場所（#1302）。
+    /// `0` は `://` まで含めたスキーム部（例: `"dropbox://"`）。
+    ///
+    /// これを [`AppError::InvalidPath`] や、ローカル FS まで届いた結果の
+    /// [`AppError::InvalidFileName`] と分けるのは、**利用者の次の一手が違う**から。
+    /// 「パスの綴りが悪い」のではなく「その入り口が存在しない」ので、綴りを直しても
+    /// 直らない。入力が URL だったことに触れないメッセージを出さないための型。
+    #[error("Unsupported scheme: {0}")]
+    UnsupportedScheme(String),
+
+    /// `http://` / `https://` だが、対応クラウド（SharePoint / OneDrive / Dropbox）の
+    /// いずれとしても解釈できない URL（#1302）。`0` は入力された URL 全体。
+    ///
+    /// [`AppError::UnsupportedScheme`] と分けるのは、https 自体は対応しているためで、
+    /// 「このスキームには対応していません: https://」と言うと事実に反する。対応可否は
+    /// スキームではなく URL（ホスト）で決まる、という違いをそのまま型にする。
+    #[error("Unsupported URL: {0}")]
+    UnsupportedUrl(String),
+
     #[error("Invalid file name: {0}")]
     InvalidFileName(String),
 
@@ -169,6 +188,8 @@ impl AppError {
             AppError::Unauthorized => "error-authentication",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
             AppError::InvalidPath(_) => "error-invalid-path",
+            AppError::UnsupportedScheme(_) => "error-unsupported-scheme",
+            AppError::UnsupportedUrl(_) => "error-unsupported-url",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive",
@@ -212,6 +233,8 @@ impl AppError {
                 vec![("service", service.clone())]
             }
             AppError::InvalidPath(p) => vec![("message", p.clone())],
+            AppError::UnsupportedScheme(scheme) => vec![("scheme", scheme.clone())],
+            AppError::UnsupportedUrl(url) => vec![("url", url.clone())],
             AppError::InvalidFileName(n) => vec![("name", n.clone())],
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],
@@ -289,6 +312,10 @@ mod tests {
         for err in [
             AppError::PermissionDenied("p".into()),
             AppError::PathNotFound("p".into()),
+            // 未対応スキーム／URL は入力し直しを促すためモーダルで止める（#1302）。現行の
+            // 「無効なファイル名です」ダイアログと同じ出方のまま、文言だけを直す位置づけ。
+            AppError::UnsupportedScheme("dropbox://".into()),
+            AppError::UnsupportedUrl("https://example.com/".into()),
             AppError::AuthenticationError("a".into()),
             AppError::CredentialsNotConfigured("Google Drive".into()),
             AppError::Unauthorized,
@@ -322,6 +349,16 @@ mod tests {
         assert_eq!(
             AppError::AuthorizationScopeInsufficient("Google Drive".into()).message_args(),
             vec![("service", "Google Drive".to_string())]
+        );
+        // 未対応スキームは `scheme`、未対応 URL は `url`（#1302）。差し込み先が違うので
+        // 片方の引数名でもう片方のメッセージを埋めると `{$...}` が生のまま出る。
+        assert_eq!(
+            AppError::UnsupportedScheme("dropbox://".into()).message_args(),
+            vec![("scheme", "dropbox://".to_string())]
+        );
+        assert_eq!(
+            AppError::UnsupportedUrl("https://example.com/x".into()).message_args(),
+            vec![("url", "https://example.com/x".to_string())]
         );
         // 引数を取らないバリアントは空。
         assert!(AppError::OperationCancelled.message_args().is_empty());

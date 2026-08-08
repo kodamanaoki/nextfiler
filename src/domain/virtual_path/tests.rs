@@ -377,6 +377,55 @@ fn test_drive_letter_with_double_slash_is_not_pseudo_root() {
     }
 }
 
+/// #1302: 「URL の形か」の唯一の規則。アドレスバー入力の正規化・疑似ルート判定・未対応
+/// スキームの切り分けがこの 1 つを共有するので、ここが崩れると 3 者が同時に食い違う。
+///
+/// 表で持つのは、真の側だけを並べても**偽であるべき入力を巻き込んでいない**ことが言えない
+/// ため。ローカルパスの各形（ドライブレター / UNC / 相対 / アーカイブ成分 / シェル名）を
+/// 同じ表に入れて、片側だけの緩和・厳格化が必ずどちらかの行を割るようにしてある。
+#[test]
+fn test_url_scheme_accepts_only_real_schemes() {
+    use super::url_scheme;
+
+    // スキームとして受けるもの（`://` を含まないスキーム名を返す）
+    for (input, expected) in [
+        ("dropbox://home", "dropbox"),
+        ("foo://bar", "foo"),
+        ("gdrive://root", "gdrive"),
+        ("onedrive-root://", "onedrive-root"),
+        (
+            "sharepoint-site://https://contoso.sharepoint.com",
+            "sharepoint-site",
+        ),
+        ("archive:///C:/work/src.zip!/docs", "archive"),
+        ("https://www.dropbox.com/home", "https"),
+        ("ms-excel://ofe/open", "ms-excel"),
+        ("webdav+1://host", "webdav+1"),
+    ] {
+        assert_eq!(url_scheme(input), Some(expected), "input={input:?}");
+    }
+
+    // スキームではないもの。ドライブレター（1 文字）・UNC・相対・シェル名前空間・
+    // ネイティブ表記のアーカイブ内パスは、今までどおり物理パスとして通す。
+    for input in [
+        r"C:\Users",
+        "C://Windows",
+        "c://",
+        r"\\server\share",
+        r"\\server\share://x",
+        "//server/share",
+        r"C:\work\src.zip\docs",
+        "::{645FF040-5081-101B-9F08-00AA002F954E}",
+        "shell:Desktop",
+        "1drv://x",
+        "://x",
+        "",
+        "dropbox:/home",
+    ] {
+        assert_eq!(url_scheme(input), None, "input={input:?}");
+    }
+}
+
 // #958: ドライブ相対の補完が他のパス形を壊さないこと。
 #[test]
 fn test_normalize_path_buf_preserves_other_forms() {
