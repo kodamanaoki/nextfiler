@@ -1,8 +1,10 @@
 use super::*;
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem};
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::file_system::{
+    FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem, WritableFileSystem,
+};
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
 use crate::infrastructure::rest_cloud_test_support::{
     self, EndpointFixture, ListPageFixture, PaginationFixture, RestCloudProviderCase,
@@ -852,4 +854,117 @@ fn move_items_into_same_folder_never_deletes_the_source() {
     delete.assert();
     patch.assert();
     assert!(!conflict.overwrote());
+}
+
+// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+
+/// **ドライブルート起点のときだけ**引き受ける。
+///
+/// Google Drive の `q` にサブツリーを限定する書き方は無い（`'{id}' in parents` は直下のみ）。
+/// サブフォルダー起点で引き受けてしまうと、基底の外の一致まで検索結果に並ぶ——「速くなった」
+/// ように見えて、実は別のフォルダーの中身を出している。ここが 5 サービスで唯一
+/// 基底に依存する宣言なので、両側を固定する。
+#[test]
+fn search_capability_is_limited_to_the_drive_root() {
+    let fs = create_test_fs("https://www.googleapis.com/drive/v3");
+    let q = SearchQuery::new("report");
+    assert!(fs.supports_search(Path::new("root"), &q), "ルート起点は可");
+    assert!(
+        fs.supports_search(Path::new("gdrive://root"), &q),
+        "スキーム付きのルートも可"
+    );
+    assert!(
+        !fs.supports_search(Path::new("workid"), &q),
+        "サブフォルダー起点は配下限定にできないため不可"
+    );
+    // ルート起点でも、送る語が無い条件と空フォルダー条件は引き受けない。
+    assert!(!fs.supports_search(
+        Path::new("root"),
+        &SearchQuery::parse_omnibar_text("type:image")
+    ));
+    assert!(!fs.supports_search(
+        Path::new("root"),
+        &SearchQuery::parse_omnibar_text("x empty:folders")
+    ));
+}
+
+/// 名前条件と内容条件は `q` の別々の述語になる（自由文 1 つに畳む他 3 サービスとの違い）。
+/// `trashed = false` を落とすとごみ箱の中身が結果に混ざる。
+#[test]
+fn search_maps_name_and_content_to_separate_predicates() {
+    let mut server = Server::new();
+    let m = server
+        .mock(
+            "GET",
+            Matcher::Regex(
+                // `trashed = false and name contains 'report' and fullText contains 'needle'`
+                // （空白は %20、`=` は %3D、`'` は %27）
+                r"q=trashed%20%3D%20false%20and%20name%20contains%20%27report%27%20and%20fullText%20contains%20%27needle%27"
+                    .to_string(),
+            ),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"files": [
+                 {"id": "22", "name": "report.txt", "mimeType": "text/plain",
+                  "size": "42", "modifiedTime": "2026-01-02T03:04:05Z"}
+               ]}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("root"),
+        &SearchQuery::parse_omnibar_text("report content:needle"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    m.assert();
+    assert_eq!(sink.items.len(), 1);
+    // 結果のパスは `gdrive://{id}`。裸 id のままだと再帰列挙や外部オープンが繋がらない。
+    assert_eq!(sink.items[0].path, PathBuf::from("gdrive://22"));
+}
+
+/// `nextPageToken` があれば続きを取りに行く。
+#[test]
+fn search_follows_the_page_token() {
+    let mut server = Server::new();
+    let _p1 = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=[^&]*&fields=[^&]*&pageSize=\d+$".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"files": [{"id": "1", "name": "a.txt", "mimeType": "text/plain"}],
+                "nextPageToken": "TOK"}"#,
+        )
+        .create();
+    let _p2 = server
+        .mock("GET", Matcher::Regex(r"pageToken=TOK".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files": [{"id": "2", "name": "b.txt", "mimeType": "text/plain"}]}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(Path::new("root"), &SearchQuery::new("x"), &mut sink, None)
+        .unwrap();
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["a.txt", "b.txt"]);
+}
+
+/// `q` の文字列リテラルはバックスラッシュを先に退避してからクォートを処理する。
+/// 順序が逆だと、クォート用に足したバックスラッシュ自身がもう一度エスケープされて
+/// `\\'` になり、リテラルが閉じてクエリが壊れる。
+#[test]
+fn search_escapes_backslashes_before_quotes() {
+    use provider::escape_drive_literal;
+    assert_eq!(escape_drive_literal("it's"), r"it\'s");
+    assert_eq!(escape_drive_literal(r"a\b"), r"a\\b");
+    // 両方入っている場合が本番。`a\'b` になれば正しく、`a\\'b` ならリテラルが閉じる。
+    assert_eq!(escape_drive_literal(r"a\'b"), r"a\\\'b");
 }

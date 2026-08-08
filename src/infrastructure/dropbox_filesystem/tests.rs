@@ -11,8 +11,10 @@ use super::{DropboxFileSystem, DropboxProvider, header_safe_json};
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileSystem, FileType, WebOpenableFileSystem, WritableFileSystem, collect_directory,
+    FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem, WritableFileSystem,
+    collect_directory,
 };
+use crate::domain::virtual_path::SearchQuery;
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate, OverwriteChoice};
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
@@ -1463,4 +1465,157 @@ fn document_url_is_unavailable() {
         fs.document_url(&PathBuf::from("https://www.dropbox.com/home/q4.xlsx"))
             .is_err()
     );
+}
+
+// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+
+/// 名前検索は `files/search_v2` へ、**基底を `options.path` に載せ**、`filename_only` を
+/// 立てて送る。
+///
+/// `options.path` が抜けるとドライブ全体が対象になり、フォルダーを起点に絞ったつもりが
+/// 無関係な場所のファイルまで並ぶ。結果を見ても「たまたま無かった」と区別できないため、
+/// 要求ボディで固定する。
+#[test]
+fn search_sends_the_base_folder_and_filename_only() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/search_v2")
+        .match_body(Matcher::Json(serde_json::json!({
+            "query": "report",
+            "options": {
+                "path": "/Work",
+                "max_results": 200,
+                "file_status": "active",
+                "filename_only": true,
+            },
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"matches": [
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "report.txt",
+                    "path_display": "/Work/Sub/report.txt", "size": 12,
+                    "server_modified": "2026-01-02T03:04:05Z"}}}
+               ], "has_more": false}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        &home_url("Work"),
+        &SearchQuery::new("report"),
+        &mut sink,
+        None,
+    )
+    .expect("検索は成功するべき");
+
+    m.assert();
+    assert_eq!(sink.items.len(), 1);
+    assert_eq!(sink.items[0].name, "report.txt");
+    // 結果のパスは Web URL 形式。ここが API パスのままだと、開くことも列挙することもできない。
+    assert_eq!(sink.items[0].path, home_url("Work/Sub/report.txt"));
+    assert_eq!(sink.items[0].size, 12);
+}
+
+/// `content:` を指定したときだけ `filename_only` を落とす（＝本文も索引対象にする）。
+#[test]
+fn search_enables_full_text_for_content_queries() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/search_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "query": "needle",
+            "options": { "filename_only": false },
+        })))
+        .with_status(200)
+        .with_body(r#"{"matches": [], "has_more": false}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        &home_url(""),
+        &SearchQuery::parse_omnibar_text("content:needle"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    m.assert();
+}
+
+/// `has_more` の間は `search/continue_v2` でカーソルを進める。カーソルを無視すると
+/// 1 ページ目だけで打ち切られ、「見つからない」と誤読される。
+#[test]
+fn search_follows_the_continuation_cursor() {
+    let mut server = Server::new();
+    let _p1 = server
+        .mock("POST", "/files/search_v2")
+        .with_status(200)
+        .with_body(
+            r#"{"matches": [
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "a.txt", "path_display": "/a.txt"}}}
+               ], "has_more": true, "cursor": "CUR"}"#,
+        )
+        .create();
+    let _p2 = server
+        .mock("POST", "/files/search/continue_v2")
+        .match_body(Matcher::Json(serde_json::json!({ "cursor": "CUR" })))
+        .with_status(200)
+        .with_body(
+            r#"{"matches": [
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "b.txt", "path_display": "/b.txt"}}}
+               ], "has_more": false}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(&home_url(""), &SearchQuery::new("x"), &mut sink, None)
+        .unwrap();
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["a.txt", "b.txt"]);
+}
+
+/// 実体を持たない一致（`.tag` が `metadata` 以外）は捨てる。
+#[test]
+fn search_skips_matches_without_metadata() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/files/search_v2")
+        .with_status(200)
+        .with_body(
+            r#"{"matches": [
+                 {"metadata": {".tag": "deleted"}},
+                 {"metadata": {".tag": "metadata", "metadata": {
+                    ".tag": "file", "name": "ok.txt", "path_display": "/ok.txt"}}}
+               ], "has_more": false}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(&home_url(""), &SearchQuery::new("x"), &mut sink, None)
+        .unwrap();
+
+    let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["ok.txt"]);
+}
+
+/// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
+#[test]
+fn search_capability_requires_a_needle() {
+    let fs = create_test_fs("https://api.dropboxapi.com/2");
+    let base = home_url("Work");
+    assert!(fs.supports_search(&base, &SearchQuery::new("report")));
+    assert!(fs.supports_search(&base, &SearchQuery::parse_omnibar_text("content:needle")));
+    assert!(!fs.supports_search(&base, &SearchQuery::parse_omnibar_text("type:image")));
+    assert!(!fs.supports_search(&base, &SearchQuery::parse_omnibar_text("x empty:folders")));
 }
