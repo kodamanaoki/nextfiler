@@ -607,28 +607,37 @@ load 時、ファイル読み込み・TOML パース・デシリアライズの�
 
 ### 3.1 全体構成
 
-左ペインのツリーは 11 カテゴリで構成される（`layout.rs` の `CATEGORY_KEYS`。要素数は同ファイルの
-`PANEL_COUNT` と一致する）。ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
+左ペインのツリーは 13 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+**1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
+ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
 ```text
 一般 (idx=0)
   ├── 言語 (idx=1)
-  └── 表示 (idx=2)
-外観 (idx=3)
-  ├── テーマ (idx=4)
-  └── フォント (idx=5)
-登録フォルダー (idx=6)
+  ├── 表示 (idx=2)
+  ├── ビューア (idx=3)
+  └── ユーザーコマンド (idx=4)
+外観 (idx=5)
+  ├── テーマ (idx=6)
+  └── フォント (idx=7)
+登録フォルダー (idx=8)
 クラウド (idx=9)
   ├── 全般 (idx=10)
-  ├── Google Drive (idx=7)
-  └── Box (idx=8)
+  ├── Google Drive (idx=11)
+  └── Box (idx=12)
 ```
 
-> インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORY_KEYS` の並び順に対応する。
-> クラウド配下は**表示順とインデックス順が一致しない**（表示は 全般 → Google Drive → Box、
-> インデックスは 7=Google Drive / 8=Box / 9=クラウド親 / 10=全般）。これは OK 時の書き込み順
-> （[3.3](#33-保存フロー)）が同じインデックス順で走り、`client_id` を書く Google Drive / Box を
-> `enabled` を書く「全般」より先に置く必要があるためで、意図的な不一致である。
+> インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
+> 並び順は「ツリーの表示順」「パネル index」「OK 時の `write_to_config` の走査順」を兼ねる。
+> 走査順に意味を持たせないため、同じ config セクションを触るパネルは clone-modify-write する
+> 規約になっている（[3.3](#33-保存フロー)）。
+
+**カテゴリの追加は `CATEGORIES` へ 1 エントリ足すだけ**で済む。エントリは
+`{ id, i18n_key, parent, make_panel }` を持ち、`settings_dialog.rs` の共通走査が
+コンテナ生成・ツリー挿入（`parent` の `id` 参照で親子を解決）・子を持つノードの展開・
+パネル `Vec` の構築をまとめて行う。親は自身より前に定義する（挿入が 1 パスのため。
+`category.rs` の `parent_ids_exist_and_precede_children` が保証する）。
+`make_panel: None` はコントロールを持たないグルーピング用の親カテゴリで、`EmptyPanel` になる。
 
 各パネルは右ペインに重ねて生成され、選択中のものだけを `ShowWindow` で表示する。
 レイアウト定数（ダイアログサイズ・左ペイン幅など）は `layout.rs` に集約され、DPI に応じてスケールする。
@@ -652,41 +661,49 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 2 種（2 画面分割 / ツリービュー）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム） | `window.is_dual_pane` / `window.show_tree_view` / `window.new_tab_location` |
-| 外観 (3) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (4) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
-| フォント (5) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (6) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| Google Drive (7) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
-| Box (8) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| ビューア (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
+| ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
+| 外観 (5) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (6) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
+| フォント (7) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (8) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
 | クラウド (9) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 全般 (10) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (11) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
+| Box (12) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
 
 > 「一般」「外観」「クラウド」はツリーの親ノードとして機能するのみで、専用コントロールを持たない。
-> パネル自体は他と同様に生成されるが `EmptyPanel`（`panel.rs`）で中身は空。
-> `panel_appearance.rs` はこの事情を記した説明コメントだけのファイルで、コードを持たない。
+> `CATEGORIES` 上は `make_panel: None` で、パネル自体は他と同様に生成されるが
+> `EmptyPanel`（`panel.rs`）で中身は空。
 
 各パネルの `create` はダイアログ生成時に現在の `config`（Google Drive / Box は加えて DPAPI ストア）を
 読んでコントロールの初期状態を設定し、確定時は `write_to_config` で値を書き出す。登録フォルダー
 パネルは `RegisteredFolderManager` を介して追加・削除・並べ替えを行い、ダイアログ内で即座にリストへ
-反映する（ボタンを持つため、このパネルだけコンテナをサブクラス化して `WM_COMMAND` をダイアログ本体へ
-転送する）。
+反映する。
+
+> ボタンを持つパネル（登録フォルダー・ビューア・ユーザーコマンド）は、子ボタンの `WM_COMMAND` が
+> コンテナ止まりでダイアログ本体へ届かないため、コンテナをサブクラス化して転送する。対象は
+> `settings_dialog.rs` 側の index リストではなく各パネルの `forwards_commands()` の申告で決まる
+> （`on_command` を実装するパネルは必ずこれも `true` にする）。
 
 ### 3.3 保存フロー
 
 OK ボタン押下時（`on_command` の `ID_OK`）の処理:
 
 1. `config_store.load()` で現在の設定を読み込む。
-2. 全パネルを**インデックス順に**走査し、`write_to_config(&mut config)` で UI の値を反映する。
-   登録フォルダーは `RegisteredFolderManager::to_vec()` の結果が入り、Google Drive / Box の
-   `client_secret` はこの時点で DPAPI ストアへ保存される（`config` には残さない）。
+2. 全パネルを**インデックス順（＝`CATEGORIES` の並び順）に**走査し、`write_to_config(&mut config)`
+   で UI の値を反映する。登録フォルダーは `RegisteredFolderManager::to_vec()` の結果が入り、
+   Google Drive / Box の `client_secret` はこの時点で DPAPI ストアへ保存される（`config` には残さない）。
 3. `config_store.save(&config)` で TOML へ保存する。
 4. 保存成功時、メインウィンドウへ `AppMessage::SettingsChanged` を `post_app_message` で投函する
    （搬送は `WM_APP_DISPATCH` 1 本。詳細は [非同期メッセージフロー](../../architecture/async_message_flow.md)）。
 
-> **書き込み順の依存**: パネルは `CATEGORY_KEYS` のインデックス順に `write_to_config` される。
-> Google Drive (7) / Box (8) が `client_id` を書いた後にクラウド全般 (10) が同じセクションの
-> `enabled` を書くため、`enabled` の書き込みが `client_id` を破壊しない。パネルの並び順を
-> 変えるときはこの依存に注意する。
+> **走査順に依存しないための規約**: 同じ config セクションを触るパネルが複数ある
+> （Google Drive / Box の `client_id` とクラウド全般の `enabled`、テーマの `mode` とフォントの
+> `font_family`）。いずれも `write_to_config` で **clone-modify-write** する
+> （`config.google_drive.clone().unwrap_or_default()` を変更して書き戻す）ため、どの順で走っても
+> 結果は同じで、`CATEGORIES` の並べ替えが保存結果を変えない。セクションごと差し替える書き方を
+> すると、この性質が壊れて「どちらが勝つか」が並び順依存になる。
 
 キャンセル時は何も保存せずダイアログを閉じる。
 

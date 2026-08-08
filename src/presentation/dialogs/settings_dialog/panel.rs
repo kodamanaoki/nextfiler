@@ -16,6 +16,14 @@ pub trait SettingsPanel {
 
     /// OK 押下時にコントロールの値を `config` へ書き出す（DPAPI 保存を含む）。
     /// 値を持たない親/グルーピングパネルは何もしない。
+    ///
+    /// **他パネルと同じ config セクションを触る場合は clone-modify-write する。**
+    /// 例: `let mut gd = config.google_drive.clone().unwrap_or_default(); gd.client_id = …;`。
+    /// セクションごと差し替える（`config.google_drive = Some(GoogleDriveConfig { … })`）と、
+    /// 同じセクションの別フィールドを書く他パネル（Google Drive の `client_id` とクラウド全般の
+    /// `enabled`、テーマの `mode` とフォントの `font_family`）の結果を潰し、**どちらが勝つかが
+    /// 走査順＝[`CATEGORIES`](super::category::CATEGORIES) の並び順に依存する**。この規約がある
+    /// おかげでカテゴリの並べ替えが保存結果を変えない。
     fn write_to_config(&self, _config: &mut AppConfig) {}
 
     /// DPI 変更時にパネル内コントロールを再配置する。

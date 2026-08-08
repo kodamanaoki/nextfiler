@@ -1,0 +1,260 @@
+//! 設定ダイアログのカテゴリ定義（#791）。
+//!
+//! 左ペインのツリー構造・右ペインのパネル生成・パネル index（ツリーノードの `lParam`）を
+//! [`CATEGORIES`] 1 箇所から導出する。カテゴリの追加は**この配列へ 1 エントリ足すだけ**で、
+//! ツリー挿入・親子配線・展開・パネル `Vec` の構築は `settings_dialog.rs` の共通走査が行う。
+//!
+//! 以前はカテゴリ数（`PANEL_COUNT`）・i18n キー表（`CATEGORY_KEYS`）・ツリーノードの手書き挿入・
+//! パネル `Vec` の 4 箇所へ index を散らしており、非連続な index と親子関係を手で合わせる必要が
+//! あった。設計は `application::navigator::scheme_registry` の記述子テーブルに倣う。
+
+use std::sync::Arc;
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::HFONT;
+
+use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::domain::config::AppConfig;
+
+use super::panel::SettingsPanel;
+use super::{
+    panel_bookmark, panel_box, panel_cloud, panel_display, panel_font, panel_google_drive,
+    panel_language, panel_theme, panel_user_commands, panel_viewer,
+};
+
+/// パネル生成が必要とする依存一式。
+///
+/// パネルごとに必要なものが違う（多くは `config` だけ、登録フォルダーは `RegisteredFolderManager`）
+/// ため、[`MakePanel`] の署名を 1 本に保つ受け皿としてまとめて渡す。
+pub struct PanelDeps<'a> {
+    pub config: &'a AppConfig,
+    pub registered_folder_manager: &'a Arc<RegisteredFolderManager>,
+}
+
+/// カテゴリのパネルを生成する関数。引数は (コンテナ HWND, フォント, DPI, 依存)。
+pub type MakePanel = fn(HWND, HFONT, u32, &PanelDeps<'_>) -> anyhow::Result<Box<dyn SettingsPanel>>;
+
+/// 設定ダイアログのカテゴリ 1 件。[`CATEGORIES`] の要素。
+pub struct CategorySpec {
+    /// 親参照に使う安定キー。i18n キーとは独立（表示名の変更で親子配線が壊れないように）。
+    pub id: &'static str,
+    /// ツリー表示名の i18n キー。`fl!` はリテラル必須なので解決は `i18n::tr` で行う。
+    pub i18n_key: &'static str,
+    /// 親カテゴリの [`id`](Self::id)。`None` はルート直下。
+    /// 親は**自身より前**に定義すること（ツリー挿入が 1 パスで親 `HTREEITEM` を解決するため。
+    /// `parent_ids_exist_and_precede_children` が保証する）。
+    pub parent: Option<&'static str>,
+    /// 右ペインのパネル生成。`None` はコントロールを持たないグルーピング用の親カテゴリで、
+    /// `EmptyPanel`（show/hide の受け皿）になる。
+    pub make_panel: Option<MakePanel>,
+}
+
+/// 設定ダイアログの全カテゴリ。**唯一の定義ソース**。
+///
+/// 並び順がそのまま「ツリーの表示順」であり「パネル index（ツリーノードの `lParam`）」であり
+/// 「OK 時の `write_to_config` の走査順」でもある。走査順に意味を持たせないため、同じ config
+/// セクションを触るパネルは clone-modify-write する規約になっている
+/// （[`SettingsPanel::write_to_config`] のドキュメント参照）。
+pub const CATEGORIES: &[CategorySpec] = &[
+    CategorySpec {
+        id: "general",
+        i18n_key: "dialog-settings-category-general",
+        parent: None,
+        make_panel: None,
+    },
+    CategorySpec {
+        id: "language",
+        i18n_key: "dialog-settings-category-language",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_language::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    CategorySpec {
+        id: "display",
+        i18n_key: "dialog-settings-category-display",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_display::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ビューア（#855）・ユーザーコマンド（#867）はどちらも「一般」の子。
+    CategorySpec {
+        id: "viewer",
+        i18n_key: "dialog-settings-category-viewer",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_viewer::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    CategorySpec {
+        id: "user-commands",
+        i18n_key: "dialog-settings-category-user-commands",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_user_commands::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    CategorySpec {
+        id: "appearance",
+        i18n_key: "dialog-settings-category-appearance",
+        parent: None,
+        make_panel: None,
+    },
+    CategorySpec {
+        id: "theme",
+        i18n_key: "dialog-settings-category-theme",
+        parent: Some("appearance"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_theme::create(hwnd, font, dpi, deps.config)),
+    },
+    CategorySpec {
+        id: "font",
+        i18n_key: "dialog-settings-category-font",
+        parent: Some("appearance"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_font::create(hwnd, font, dpi, deps.config)),
+    },
+    CategorySpec {
+        id: "bookmarks",
+        i18n_key: "dialog-settings-category-bookmarks",
+        parent: None,
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_bookmark::create(hwnd, font, dpi, deps.registered_folder_manager.clone())
+        }),
+    },
+    // クラウド（親）配下に「全般（有効/無効）」「Google Drive」「Box」の 3 ページを並べる。
+    CategorySpec {
+        id: "cloud",
+        i18n_key: "dialog-settings-category-cloud",
+        parent: None,
+        make_panel: None,
+    },
+    CategorySpec {
+        id: "cloud-general",
+        i18n_key: "dialog-settings-category-cloud-general",
+        parent: Some("cloud"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_cloud::create(hwnd, font, dpi, deps.config)),
+    },
+    CategorySpec {
+        id: "google-drive",
+        i18n_key: "dialog-settings-category-google-drive",
+        parent: Some("cloud"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_google_drive::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    CategorySpec {
+        id: "box",
+        i18n_key: "dialog-settings-category-box",
+        parent: Some("cloud"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_box::create(hwnd, font, dpi, deps.config)),
+    },
+];
+
+/// `id` のカテゴリが子を持つか。ツリーの初期展開の判定に使う。
+pub fn has_children(id: &str) -> bool {
+    CATEGORIES.iter().any(|c| c.parent == Some(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ロケールごとの (言語名, ftl 全文)。`include_str!` はこのソースからの相対パスで
+    /// コンパイル時に解決される。
+    fn catalogs() -> [(&'static str, &'static str); 2] {
+        [
+            (
+                "ja",
+                include_str!("../../../../assets/i18n/ja/nextfiler.ftl"),
+            ),
+            (
+                "en",
+                include_str!("../../../../assets/i18n/en/nextfiler.ftl"),
+            ),
+        ]
+    }
+
+    fn ftl_has_key(src: &str, key: &str) -> bool {
+        src.lines()
+            .any(|l| l.strip_prefix(key).is_some_and(|r| r.starts_with(" = ")))
+    }
+
+    /// 親 `id` が実在し、かつ**自分より前**に定義されている。
+    ///
+    /// ツリー挿入は先頭から 1 パスで走り、親の `HTREEITEM` を既出のものから引く。前方参照が
+    /// あると親が未挿入のまま `TVI_ROOT` 扱いになり、階層が静かに崩れる。この規則は循環参照も
+    /// 同時に排除する。
+    #[test]
+    fn parent_ids_exist_and_precede_children() {
+        for (i, c) in CATEGORIES.iter().enumerate() {
+            let Some(parent) = c.parent else { continue };
+            let pos = CATEGORIES.iter().position(|p| p.id == parent);
+            let pos = pos.unwrap_or_else(|| panic!("'{}' の親 '{parent}' が存在しない", c.id));
+            assert!(
+                pos < i,
+                "'{}' の親 '{parent}' が後ろに定義されている（前方参照は階層が崩れる）",
+                c.id
+            );
+        }
+    }
+
+    /// `id` と i18n キーはどちらも一意。
+    ///
+    /// `id` が重複すると親参照がどちらを指すか不定になり、i18n キーの重複は
+    /// ツリーに同名ノードが並ぶ（＝どちらかのカテゴリが実質到達不能）。
+    #[test]
+    fn ids_and_i18n_keys_are_unique() {
+        for (i, c) in CATEGORIES.iter().enumerate() {
+            for other in &CATEGORIES[i + 1..] {
+                assert_ne!(c.id, other.id, "id '{}' が重複している", c.id);
+                assert_ne!(
+                    c.i18n_key, other.i18n_key,
+                    "i18n キー '{}' が重複している",
+                    c.i18n_key
+                );
+            }
+        }
+    }
+
+    /// 全カテゴリの i18n キーが ja / en 両方に実在する。
+    ///
+    /// 欠けても `tr` はエラーを返さないのでビルドもテストも通り、**画面にだけ**
+    /// `No localization for id: "..."` というノード名が出る（#1288 と同じ失敗形）。
+    #[test]
+    fn category_keys_exist_in_both_catalogs() {
+        for c in CATEGORIES {
+            assert!(
+                c.i18n_key.starts_with("dialog-settings-category-"),
+                "'{}' の i18n キー '{}' は dialog-settings-category-* にする",
+                c.id,
+                c.i18n_key
+            );
+            for (lang, src) in catalogs() {
+                assert!(
+                    ftl_has_key(src, c.i18n_key),
+                    "i18n キー '{}'（id={}）が {lang} カタログに無い。tr() は失敗しないので、\
+                     ツリーに 'No localization for id: \"{}\"' がそのまま出る",
+                    c.i18n_key,
+                    c.id,
+                    c.i18n_key
+                );
+            }
+        }
+    }
+
+    /// パネルを持たないカテゴリ（`EmptyPanel`）は必ず子を持つ。
+    ///
+    /// 子の無い `make_panel: None` は「クリックしても何も出ない行き止まりノード」になる。
+    #[test]
+    fn grouping_categories_have_children() {
+        for c in CATEGORIES {
+            if c.make_panel.is_none() {
+                assert!(
+                    has_children(c.id),
+                    "'{}' はパネルも子も持たない（クリックしても空のまま）",
+                    c.id
+                );
+            }
+        }
+    }
+}

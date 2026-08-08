@@ -25,8 +25,9 @@ const BST_UNCHECKED: usize = 0;
 
 /// クラウド（全般）カテゴリのパネル。各サービスの有効/無効チェックボックスを保持する。
 ///
-/// 各サービスの `client_id`（GD=7/Box=8）よりも後の index（10）で `write_to_config`
-/// されるため、`enabled` の書き込みが client_id を破壊しない。
+/// `enabled` を書くセクションは Google Drive / Box パネルが `client_id` を書くセクションと
+/// 同じなので、`write_to_config` は clone-modify-write する（走査順に依存しない。
+/// [`SettingsPanel::write_to_config`] の規約）。
 pub struct CloudPanel {
     container: HWND,
     sharepoint: HWND,

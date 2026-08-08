@@ -26,9 +26,9 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
+pub mod category;
 pub mod layout;
 pub mod panel;
-pub mod panel_appearance;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
@@ -40,9 +40,10 @@ pub mod panel_theme;
 pub mod panel_user_commands;
 pub mod panel_viewer;
 
+use category::{CATEGORIES, PanelDeps};
 use layout::{
-    BUTTON_AREA_TOP, BUTTON_Y, CATEGORY_KEYS, DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH,
-    ID_PANEL_BASE, ID_SETTINGS_TREE, LEFT_PANE_WIDTH, PANEL_COUNT, scale_to_dpi as s,
+    BUTTON_AREA_TOP, BUTTON_Y, DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH, ID_PANEL_BASE,
+    ID_SETTINGS_TREE, LEFT_PANE_WIDTH, scale_to_dpi as s,
 };
 use panel::{EmptyPanel, SettingsPanel};
 
@@ -132,168 +133,89 @@ impl DialogState {
         let right_w = s(DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH, dpi);
         let right_h = s(BUTTON_AREA_TOP, dpi);
 
-        let mut containers = [HWND(std::ptr::null_mut()); PANEL_COUNT];
-        for (i, _key) in CATEGORY_KEYS.iter().enumerate() {
+        // 以降はカテゴリ定義（category.rs の `CATEGORIES`）を走査するだけで、コンテナ・
+        // ツリーノード・パネルが揃う。index（= ツリーノードの lParam = パネル ID）は
+        // `CATEGORIES` の並び順そのもの。
+        let mut containers: Vec<HWND> = Vec::with_capacity(CATEGORIES.len());
+        for i in 0..CATEGORIES.len() {
             let panel_id = ID_PANEL_BASE + i as i32;
+            // 起動時に見えているのは先頭カテゴリのパネル（`current_panel` の初期値と対応）。
             let style = if i == 0 {
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS
             } else {
                 WS_CHILD | WS_CLIPSIBLINGS
             };
-            containers[i] = ControlBuilder::new(window, dpi)
-                .style(style)
-                .rect_raw(right_x, 0, right_w, right_h)
-                .id(panel_id)
-                .build()?;
+            containers.push(
+                ControlBuilder::new(window, dpi)
+                    .style(style)
+                    .rect_raw(right_x, 0, right_w, right_h)
+                    .id(panel_id)
+                    .build()?,
+            );
         }
 
-        // ツリーノード挿入
-        //   一般 (idx=0)
-        //     ├── 言語 (idx=1)
-        //     ├── 表示 (idx=2)
-        //     ├── ビューア (idx=11)
-        //     └── ユーザーコマンド (idx=12)
-        //   外観 (idx=3)
-        //     ├── テーマ (idx=4)
-        //     └── フォント (idx=5)
-        //   登録フォルダ (idx=6)
-        let h_general = Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-general"),
-            TVI_ROOT,
-            0,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-language"),
-            h_general,
-            1,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-display"),
-            h_general,
-            2,
-        );
-        // ビューア（#855）はパネル配列の末尾（11）だが、ツリー上は「一般」の子として
-        // 表示・言語の並びに続ける。ノードの lParam とパネル index の対応さえ合っていれば
-        // 表示順は自由（クラウドの子 7/8 も既に配列順とは違う位置に置かれている）。
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-viewer"),
-            h_general,
-            11,
-        );
-        // ユーザーコマンド（#867）も「一般」の子。ビューア（単一アプリの登録）と並べる。
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-user-commands"),
-            h_general,
-            12,
-        );
-        let h_appearance = Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-appearance"),
-            TVI_ROOT,
-            3,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-theme"),
-            h_appearance,
-            4,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-font"),
-            h_appearance,
-            5,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-bookmarks"),
-            TVI_ROOT,
-            6,
-        );
-        // クラウド（親）配下に「有効/無効」「Google Drive」「Box」の 3 ページを並べる。
-        let h_cloud = Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-cloud"),
-            TVI_ROOT,
-            9,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-cloud-general"),
-            h_cloud,
-            10,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-google-drive"),
-            h_cloud,
-            7,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-box"),
-            h_cloud,
-            8,
-        );
+        // ツリーノード挿入。親は `CATEGORIES` 上で必ず自分より前に定義されている
+        // （`category::tests::parent_ids_exist_and_precede_children` が保証）ので、
+        // 既に挿入済みのものから親 `HTREEITEM` を引ける。
+        let mut items: Vec<(&'static str, HTREEITEM)> = Vec::with_capacity(CATEGORIES.len());
+        for (i, spec) in CATEGORIES.iter().enumerate() {
+            let parent = spec
+                .parent
+                .and_then(|parent_id| {
+                    items
+                        .iter()
+                        .find(|(id, _)| *id == parent_id)
+                        .map(|(_, item)| *item)
+                })
+                .unwrap_or(TVI_ROOT);
+            // 表示名は実行時に決まるキーで引くため `fl!`（リテラル必須）ではなく `tr`。
+            let item = Self::insert_tree_node(
+                hwnd_tree,
+                &crate::infrastructure::i18n::tr(spec.i18n_key),
+                parent,
+                i,
+            );
+            items.push((spec.id, item));
+        }
 
         unsafe {
-            SendMessageW(
-                hwnd_tree,
-                TVM_EXPAND,
-                Some(WPARAM(TVE_EXPAND.0 as usize)),
-                Some(LPARAM(h_general.0)),
-            );
-            SendMessageW(
-                hwnd_tree,
-                TVM_EXPAND,
-                Some(WPARAM(TVE_EXPAND.0 as usize)),
-                Some(LPARAM(h_appearance.0)),
-            );
-            SendMessageW(
-                hwnd_tree,
-                TVM_EXPAND,
-                Some(WPARAM(TVE_EXPAND.0 as usize)),
-                Some(LPARAM(h_cloud.0)),
-            );
-            SendMessageW(
-                hwnd_tree,
-                TVM_SELECTITEM,
-                Some(WPARAM(TVGN_CARET as usize)),
-                Some(LPARAM(h_general.0)),
-            );
+            // 子を持つカテゴリは開いた状態で見せる。
+            for (id, item) in &items {
+                if category::has_children(id) {
+                    SendMessageW(
+                        hwnd_tree,
+                        TVM_EXPAND,
+                        Some(WPARAM(TVE_EXPAND.0 as usize)),
+                        Some(LPARAM(item.0)),
+                    );
+                }
+            }
+            // 初期選択は先頭カテゴリ（index 0 = 起動時に可視のパネル）。
+            if let Some((_, first)) = items.first() {
+                SendMessageW(
+                    hwnd_tree,
+                    TVM_SELECTITEM,
+                    Some(WPARAM(TVGN_CARET as usize)),
+                    Some(LPARAM(first.0)),
+                );
+            }
         }
 
         let config = config_store.load();
+        let deps = PanelDeps {
+            config: &config,
+            registered_folder_manager,
+        };
 
         // パネルはツリーノードの lParam（= パネル ID）と一致する index 順に並べる。
-        // 親/グルーピングノード（0=一般 / 3=外観 / 9=クラウド）は EmptyPanel。
-        // OK 時の write_to_config はこの index 順に走るため、同一 config セクションを
-        // 触る GD/Box(client_id) → クラウド(enabled) の依存関係が保たれる。
-        let panels: Vec<Box<dyn SettingsPanel>> = vec![
-            Box::new(EmptyPanel::new(containers[0])),
-            panel_language::create(containers[1], h_font, dpi, &config)?,
-            panel_display::create(containers[2], h_font, dpi, &config)?,
-            Box::new(EmptyPanel::new(containers[3])),
-            panel_theme::create(containers[4], h_font, dpi, &config)?,
-            panel_font::create(containers[5], h_font, dpi, &config)?,
-            panel_bookmark::create(
-                containers[6],
-                h_font,
-                dpi,
-                registered_folder_manager.clone(),
-            )?,
-            panel_google_drive::create(containers[7], h_font, dpi, &config)?,
-            panel_box::create(containers[8], h_font, dpi, &config)?,
-            Box::new(EmptyPanel::new(containers[9])),
-            panel_cloud::create(containers[10], h_font, dpi, &config)?,
-            panel_viewer::create(containers[11], h_font, dpi, &config)?,
-            panel_user_commands::create(containers[12], h_font, dpi, &config)?,
-        ];
+        // コントロールを持たないグルーピング用の親カテゴリは EmptyPanel。
+        let mut panels: Vec<Box<dyn SettingsPanel>> = Vec::with_capacity(CATEGORIES.len());
+        for (spec, container) in CATEGORIES.iter().zip(containers) {
+            panels.push(match spec.make_panel {
+                Some(make) => make(container, h_font, dpi, &deps)?,
+                None => Box::new(EmptyPanel::new(container)),
+            });
+        }
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
