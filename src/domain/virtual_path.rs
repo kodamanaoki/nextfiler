@@ -14,7 +14,9 @@ pub use ops::VirtualPathOps;
 // `type=` フィルタと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
 pub use crate::domain::file_type_group::FileTypeGroup;
 pub use search_query::{SearchMatcher, SearchQuery, TypeFilter};
-pub use url_normalizer::{is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes};
+pub use url_normalizer::{
+    is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes, url_scheme,
+};
 pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
 
 /// `archive://` スキームの接頭辞。`!/` を階層境界として解釈する

@@ -133,16 +133,44 @@ pub fn trim_url_body_trailing_slashes<'a>(scheme_prefix: &str, body: &'a str) ->
     }
 }
 
+/// 文字列が `scheme://` 形式で始まるなら、そのスキーム名（`://` を含まない）を返す。
+///
+/// 「URL の形をしているか」を判定する**唯一の規則**。アドレスバー入力の正規化
+/// （`normalize_address_input`）・疑似ルート判定（[`is_pseudo_root_path`]）・未知スキームの
+/// 切り分け（`UnsupportedSchemeProvider`, #1302）が同じ答えを返すために共有する。判定が
+/// 場所ごとに割れると、「入力としては URL 扱いなのに解決では物理パス扱い」のような食い違いが
+/// そのままバグになる。
+///
+/// スキームは `[A-Za-z][A-Za-z0-9+.-]+` に一致し、**2 文字以上**でなければならない。
+/// 1 文字を除くのはドライブレターと分けるためで、`C://Windows` は二重スラッシュの物理パス
+/// （`C:\Windows`）であって `C` スキームの URL ではない。物理パスで `:` が現れるのは先頭の
+/// ドライブレターだけなので、この 1 点で両者を分けられる。
+///
+/// 先頭からの一致になる（`\\server\share://x` のようにスキーム位置に `\` を含むものは
+/// 文字種で弾かれる）。
+pub fn url_scheme(s: &str) -> Option<&str> {
+    let sep = s.find("://")?;
+    let scheme = &s[..sep];
+    if scheme.len() < 2 {
+        return None;
+    }
+    let mut chars = scheme.chars();
+    if !chars.next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    Some(scheme)
+}
+
 /// `VirtualPath::Physical` に載るクラウド疑似ルート（`onedrive-root://` / `drives://` /
 /// `cloud://` / `pinned://` / `sharepoint-root://` / `sharepoint-site://`）かどうか。
 ///
-/// `C://Windows` はドライブレター + 二重スラッシュの物理パスなので、スキーム名が 2 文字
-/// 以上のときだけ疑似ルートとみなす（1 文字ならドライブレター）。物理パスで `:` が現れる
-/// のは先頭のドライブレターだけなので、この判定で両者を分けられる。
+/// 判定は [`url_scheme`] に委ねる（`C://Windows` がドライブレター + 二重スラッシュの
+/// 物理パスとして除かれる理由もそちら）。
 pub fn is_pseudo_root_path(path: &Path) -> bool {
-    path.to_string_lossy()
-        .find("://")
-        .is_some_and(|scheme_len| scheme_len >= 2)
+    url_scheme(&path.to_string_lossy()).is_some()
 }
 
 /// PathBuf を正規化するヘルパー関数。

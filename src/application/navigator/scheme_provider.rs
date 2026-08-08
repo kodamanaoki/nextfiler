@@ -11,7 +11,10 @@
 //! [`build_scheme_providers`] が構築するベクタは **先頭一致**で評価されるため、
 //! 「任意の `Physical` を受ける」[`LocalSchemeProvider`] は `Physical` を受けるものの中で
 //! 必ず末尾に置く。疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）はそれより前で
-//! 先取りされる。検索（[`SearchSchemeProvider`]）だけは基底の解決に他のプロバイダーを必要と
+//! 先取りされる。その**直前**に [`UnsupportedSchemeProvider`] を置き、疑似ルートを全部通り
+//! 過ぎた `scheme://` を未対応として止める（#1302）。順序がこの 2 者の役割そのものなので、
+//! 新しい `Physical` プロバイダーは必ずこの 2 つより前へ挿す。
+//! 検索（[`SearchSchemeProvider`]）だけは基底の解決に他のプロバイダーを必要と
 //! するため、それらが揃ってから最後に積む（#652）。`VirtualPath::Search` にしか一致しないので、
 //! キャッチオールより後ろでも取り違えは起きない。
 
@@ -25,7 +28,7 @@ use crate::domain::archive_provider::{
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
-use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+use crate::domain::virtual_path::{SearchQuery, VirtualPath, url_scheme};
 use crate::infrastructure::box_filesystem::BoxFileSystem;
 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
@@ -130,6 +133,71 @@ impl SchemeProvider for LocalSchemeProvider {
         self.local_fs
             .get_item(p)
             .is_ok_and(|item| is_enterable_archive_item(&item))
+    }
+}
+
+/// スキーム付き URL の形をしているのに、**どの実スキームにも引き受けられなかった**
+/// `Physical`（#1302）。[`LocalSchemeProvider`] の **1 つ手前**に置く。
+///
+/// `VirtualPath::from_string` は既知のどのスキームにも一致しない文字列を
+/// `Physical(入力そのまま)` へ落とす。ここが無いとキャッチオールのローカル FS が受け、
+/// `dropbox://home` は Win32 のファイル名規則（`:` は禁止文字）で弾かれて
+/// 「無効なファイル名です」になる — **入力が URL だったことに一言も触れないメッセージ**で、
+/// 綴りを直しても直らない。
+///
+/// 既知スキームの一覧をここへ持たないのが要点。レジストリは先頭一致なので、疑似ルート
+/// （`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://` / セクション見出し）は
+/// すべて手前で先取り済みであり、**この位置に届いた時点で未対応であることが構造で決まる**。
+/// 一覧を持つと疑似ルートを増やすたびに二重管理が生まれ、追随漏れがそのまま
+/// 「対応しているのに未対応と言う」退行になる。
+///
+/// 例外は OneDrive の未ログインプレースホルダー（`onedrive-personal://` /
+/// `onedrive-business://`）で、これらは presentation 層がナビゲーションの手前で
+/// ログイン導線へ振り替えるためルーターには届かない。
+struct UnsupportedSchemeProvider;
+
+/// 未対応の入力に対する [`AppError`] を選ぶ（#1302）。
+///
+/// **判定を文言から切り離してある。** `fl!` は i18n 未初期化のテスト環境ではキー名をそのまま
+/// 返すので、文言だけを返す形にすると分岐を取り違えても「別の文字列だった」以上のことが
+/// 言えない（#652 の `SearchUnsupportedReason` と同じ理由）。
+///
+/// `http` / `https` を分けるのは、**https 自体は対応している**から。SharePoint / OneDrive /
+/// Dropbox の URL はこのスキームで届くので、「このスキームには対応していません: https://」は
+/// 事実に反する。対応可否がスキームではなくホストで決まる側は、URL 全体を見せて区別する。
+fn unsupported_location_error(input: &str) -> AppError {
+    match url_scheme(input) {
+        Some(scheme)
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            AppError::UnsupportedUrl(input.to_string())
+        }
+        Some(scheme) => AppError::UnsupportedScheme(format!("{scheme}://")),
+        // `supports()` が真のときだけ呼ばれるのでここへは来ない。panic させる価値は無いので、
+        // 汎用の無効パスとして返す。
+        None => AppError::InvalidPath(input.to_string()),
+    }
+}
+
+impl SchemeProvider for UnsupportedSchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        matches!(path, VirtualPath::Physical(p) if url_scheme(&p.to_string_lossy()).is_some())
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        // `supports()` が見たのと**同じ文字列**（`PathBuf` の中身）から判定する。
+        // `VirtualPath::to_string_lossy()` は `to_canonical_url()` で、`Physical` を
+        // `file://…` へ percent-encode して書き出す経路を持つ（生のまま返るのは
+        // `contains("://")` に当たる場合だけ、という別の規則）。そちらを読むと、
+        // 引き受けたのは `dropbox://home` なのに文言は `file://` になりうる。
+        let VirtualPath::Physical(p) = path else {
+            return Err(AppError::InvalidPath(path.to_string_lossy()));
+        };
+        Err(unsupported_location_error(&p.to_string_lossy()))
     }
 }
 
@@ -802,6 +870,10 @@ pub(super) fn build_scheme_providers(
                 )
             }),
         }),
+        // ── 未対応スキーム（#1302）。疑似ルートを全部通り過ぎた `scheme://` を、ローカル FS
+        //    へ落ちる前にここで止める。**必ず LocalSchemeProvider の直前**（後ろに置くと
+        //    キャッチオールに先取りされて何も起きない）──
+        Arc::new(UnsupportedSchemeProvider),
         // ── キャッチオール（任意の Physical）。Physical を受けるものの中で必ず末尾に置く ──
         Arc::new(LocalSchemeProvider { local_fs }),
     ];
@@ -867,6 +939,49 @@ mod tests {
     /// ないため、`open_archive_fs_bounded` へ小さい値を直接渡す。本番入口が本番値を渡すことは
     /// [`production_entry_point_passes_the_configured_limit`] が別途固定する。
     const TEST_LIMIT: u64 = 64;
+
+    // ─── 未対応スキーム／URL の切り分け（#1302）──────────────────────────
+
+    /// スキーム部だけを見せる側と URL 全体を見せる側の**振り分け**を突く。
+    ///
+    /// 文言ではなく型で見るのは、`fl!` が i18n 未初期化のテスト環境ではキー名を返すため。
+    /// 文字列比較では「違う文字列だった」までしか言えず、どちらを選んだのかを固定できない。
+    #[test]
+    fn http_and_https_are_explained_as_urls_not_as_schemes() {
+        // https は SharePoint / OneDrive / Dropbox が使うので、スキームのせいにはできない。
+        for input in [
+            "https://example.com/docs",
+            "http://example.com/",
+            "HTTPS://Example.com/",
+        ] {
+            assert!(
+                matches!(unsupported_location_error(input), AppError::UnsupportedUrl(u) if u == input),
+                "input={input}"
+            );
+        }
+        // それ以外はスキームそのものが未対応。差し込むのは `://` まで含めたスキーム部。
+        for (input, scheme) in [
+            ("dropbox://home", "dropbox://"),
+            ("foo://bar", "foo://"),
+            ("ms-excel://ofe/open", "ms-excel://"),
+        ] {
+            assert!(
+                matches!(unsupported_location_error(input), AppError::UnsupportedScheme(s) if s == scheme),
+                "input={input}"
+            );
+        }
+    }
+
+    /// `supports()` を満たさない入力（URL の形ですらない）は、未対応スキームを名乗らない。
+    /// 到達しない経路だが、名乗ると「`C:\Users` スキームには対応していません」のような
+    /// 意味不明な文言になりうる。
+    #[test]
+    fn non_url_input_does_not_claim_an_unsupported_scheme() {
+        assert!(matches!(
+            unsupported_location_error(r"C:\Users"),
+            AppError::InvalidPath(_)
+        ));
+    }
 
     // ─── 検索の非対応理由（#652）──────────────────────────────────────────
 
