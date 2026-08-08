@@ -44,7 +44,7 @@ impl MainWindowInitializer {
         // 扱われて必要な Reload が抑止される（レビュー指摘）。
         state.ui.tree_view_state.reload_target = None;
         state.ui.tree_view_state.reloaded_ancestors.clear();
-        state.ui.tree_view_state.pending_parent_reload = None;
+        state.ui.tree_view_state.pending_parent_reloads.clear();
 
         // ノード 1 件分の仕様: 表示名・パス・VirtualPath・初期 iIcon・
         // アイコン確定済みでロール解決対象から外すか（SVG カスタム/疑似パス #477）。

@@ -89,7 +89,14 @@ impl FileOperationController {
         let tree_parent = TreeController::tree_selected_parent_vpath(state);
         let job_id = state.services.job_manager.as_ref().and_then(f);
         if let Some(id) = job_id {
-            state.ui.tree_view_state.pending_parent_reload = tree_parent.map(|vpath| (id, vpath));
+            // 他の未完了操作の控えを消さない（同時に走るため）。
+            if let Some(vpath) = tree_parent {
+                state
+                    .ui
+                    .tree_view_state
+                    .pending_parent_reloads
+                    .insert(id, vpath);
+            }
             state.ui.processing_tasks_count += 1;
             if let Some(label) = label {
                 state.ui.pending_op_labels.insert(id, label);

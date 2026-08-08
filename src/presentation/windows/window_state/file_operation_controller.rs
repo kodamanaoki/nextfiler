@@ -45,6 +45,14 @@ impl FileOperationController {
             return;
         }
 
+        // ツリー由来の操作元の控え（#1306）は**このジョブのぶんだけ**を取り出す。ここで
+        // 必ず取り除くので、再列挙しない完了経路（`GenericNoRefresh`）でもエントリは残らない。
+        let operated_parent = state
+            .ui
+            .tree_view_state
+            .pending_parent_reloads
+            .remove(&job_id);
+
         // サブツリー一括適用（#485）: 走査ジョブが集めた子孫 URL 群へスナップショットを
         // この UI スレッドで適用・保存する（config 書き込みを UI スレッド単独に保つ）。成功時のみ
         // 適用し、キャンセル・エラー時は部分適用を避ける。ダイアログ close・processing カウント
@@ -125,7 +133,7 @@ impl FileOperationController {
             CompletionRoute::GenericNoRefresh => LayoutController::restore_focus(state),
             // `Dedicated` は冒頭で早期 return 済み。ここへは来ない。
             CompletionRoute::Generic | CompletionRoute::Dedicated => {
-                Self::refresh_ui_after_op(state, window, Some((job_id, op_type)))
+                Self::refresh_ui_after_op(state, window, operated_parent.map(|p| (p, op_type)))
             }
         }
 
@@ -197,7 +205,7 @@ impl FileOperationController {
     pub(self) fn refresh_ui_after_op(
         state: &mut WindowState,
         hwnd: HWND,
-        completed: Option<(crate::application::job_manager::JobId, usize)>,
+        operated: Option<(crate::domain::virtual_path::VirtualPath, usize)>,
     ) {
         let _ = NavigationController::refresh_all_panes(state);
         // ファイル操作後はパス不変でもツリー内容が変わり得るため、強制再同期する。
@@ -206,7 +214,7 @@ impl FileOperationController {
         // （#537）のある FS はイベントで差分が入るが、クラウド・接続型 FS には監視が無く、
         // 作成・削除・移動がツリーへ反映されないままになる（#1306）。監視を持たない FS の
         // ときだけ、カレントフォルダーの子を非同期で取り直す。
-        super::TreeController::reload_unwatched_current_folders(state, hwnd, completed);
+        super::TreeController::reload_unwatched_current_folders(state, hwnd, operated);
         LayoutController::restore_focus(state);
     }
 

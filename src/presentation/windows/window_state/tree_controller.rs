@@ -1007,11 +1007,11 @@ impl TreeController {
     pub fn reload_unwatched_current_folders(
         state: &mut WindowState,
         hwnd: HWND,
-        completed: Option<(crate::application::job_manager::JobId, usize)>,
+        operated: Option<(VirtualPath, usize)>,
     ) {
         // 親を**先に**取り直す。カレントと同時に走らせると、親の `set_children` がカレントの
         // ノードを作り直し、カレント側の完了が古いハンドル宛として捨てられる（レビュー指摘）。
-        let reloaded_parent = Self::reload_tree_parent_of_operated_node(state, hwnd, completed);
+        let reloaded_parent = Self::reload_tree_parent_of_operated_node(state, hwnd, operated);
 
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let targets: Vec<VirtualPath> = state
@@ -1065,23 +1065,18 @@ impl TreeController {
     }
 
     /// ツリーの選択ノードを対象にした操作が、そのノード自身を消す/差し替えるものだったときに、
-    /// **投入時に控えた親**（`pending_parent_reload`）を取り直す（#1306）。取り直したノードを返す。
+    /// **投入時に控えた親**を取り直す（#1306）。取り直したノードを返す。
     ///
     /// 判定材料を投入時（操作元）と完了時（操作種別）に分けているのは、どちらもその時点でしか
     /// 分からないため。操作元を完了時のフォーカスで見ると、投入後にフォーカスが移っただけで
     /// 取りこぼす。操作種別を投入時に見ることはできない（種別は完了通知が運ぶ）。
+    /// 控えの JobId 照合は `handle_file_op_complete` が済ませ、ここには当該ジョブぶんだけが来る。
     fn reload_tree_parent_of_operated_node(
         state: &mut WindowState,
         hwnd: HWND,
-        completed: Option<(crate::application::job_manager::JobId, usize)>,
+        operated: Option<(VirtualPath, usize)>,
     ) -> Option<NodeHandle> {
-        // 別ジョブの完了で控えを消さない（並行投入があり得る）。
-        let (job_id, op_type) = completed?;
-        let (pending_job, parent_vpath) = state.ui.tree_view_state.pending_parent_reload.clone()?;
-        if pending_job != job_id {
-            return None;
-        }
-        state.ui.tree_view_state.pending_parent_reload = None;
+        let (parent_vpath, op_type) = operated?;
         // 選択ノード自身を消す/差し替えない操作（作成など）では親の子集合は変わらない。
         // ここで取り直すと、カレント（＝選択ノード）の取り直しと競合するだけで得るものがない。
         if !replaces_selected_node(op_type) {
@@ -3964,7 +3959,16 @@ mod tests {
         selected: NodeHandle,
         selected_path: &VirtualPath,
     ) -> crate::application::job_manager::JobId {
-        let job = crate::application::job_manager::JobId::from_raw(4242);
+        submit_from_tree_selection_as(state, selected, selected_path, 4242)
+    }
+
+    fn submit_from_tree_selection_as(
+        state: &mut WindowState,
+        selected: NodeHandle,
+        selected_path: &VirtualPath,
+        raw_job: u64,
+    ) -> crate::application::job_manager::JobId {
+        let job = crate::application::job_manager::JobId::from_raw(raw_job);
         state
             .ui
             .tree_view_state
@@ -4011,6 +4015,10 @@ mod tests {
         );
     }
 
+    fn folder1_path() -> VirtualPath {
+        gd_path(&[("root", "Google Drive"), ("id1", "Folder1")])
+    }
+
     fn folder2_path() -> VirtualPath {
         gd_path(&[
             ("root", "Google Drive"),
@@ -4029,12 +4037,15 @@ mod tests {
         let f2 = folder2_path();
         let f2_node =
             TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
-        let job = submit_from_tree_selection(&mut state, f2_node, &f2);
+        submit_from_tree_selection(&mut state, f2_node, &f2);
 
         TreeController::reload_unwatched_current_folders(
             &mut state,
             hwnd,
-            Some((job, crate::application::job_manager::file_op::DELETE_ITEMS)),
+            Some((
+                folder1_path(),
+                crate::application::job_manager::file_op::DELETE_ITEMS,
+            )),
         );
 
         let reload = *state
@@ -4067,7 +4078,7 @@ mod tests {
         let f2 = folder2_path();
         let f2_node =
             TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
-        let job = submit_from_tree_selection(&mut state, f2_node, &f2);
+        submit_from_tree_selection(&mut state, f2_node, &f2);
         // 投入後にユーザーが一覧へフォーカスを移した。
         state.ui.layout_state.last_focused_pane =
             crate::presentation::windows::window_state::FocusedPane::ListView;
@@ -4075,7 +4086,10 @@ mod tests {
         TreeController::reload_unwatched_current_folders(
             &mut state,
             hwnd,
-            Some((job, crate::application::job_manager::file_op::DELETE_ITEMS)),
+            Some((
+                folder1_path(),
+                crate::application::job_manager::file_op::DELETE_ITEMS,
+            )),
         );
 
         assert!(
@@ -4116,11 +4130,20 @@ mod tests {
             None,
             |_jm| Some(job),
         );
+        assert!(
+            state.ui.tree_view_state.pending_parent_reloads.is_empty(),
+            "一覧側の投入ではツリー由来の控えを残さない"
+        );
 
-        TreeController::reload_unwatched_current_folders(
+        crate::presentation::windows::window_state::FileOperationController::handle_file_op_complete(
             &mut state,
             hwnd,
-            Some((job, crate::application::job_manager::file_op::DELETE_ITEMS)),
+            crate::presentation::windows::file_operation_notifier::CompletePayload {
+                job_id: job,
+                op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+                result: Ok(()),
+                transfer_undo: None,
+            },
         );
 
         assert!(
@@ -4145,12 +4168,15 @@ mod tests {
             TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
         // Folder2 をロード済みにしておく（カレント側の取り直し対象になる条件）。
         load_node(&mut state, f2_node, &f2, vec![]);
-        let job = submit_from_tree_selection(&mut state, f2_node, &f2);
+        submit_from_tree_selection(&mut state, f2_node, &f2);
 
         TreeController::reload_unwatched_current_folders(
             &mut state,
             hwnd,
-            Some((job, crate::application::job_manager::file_op::CREATE_DIR)),
+            Some((
+                folder1_path(),
+                crate::application::job_manager::file_op::CREATE_DIR,
+            )),
         );
 
         assert!(
@@ -4182,12 +4208,15 @@ mod tests {
         let f2_node =
             TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
         load_node(&mut state, f2_node, &f2, vec![]);
-        let job = submit_from_tree_selection(&mut state, f2_node, &f2);
+        submit_from_tree_selection(&mut state, f2_node, &f2);
 
         TreeController::reload_unwatched_current_folders(
             &mut state,
             hwnd,
-            Some((job, crate::application::job_manager::file_op::DELETE_ITEMS)),
+            Some((
+                folder1_path(),
+                crate::application::job_manager::file_op::DELETE_ITEMS,
+            )),
         );
 
         assert!(
@@ -4232,52 +4261,105 @@ mod tests {
             false,
         );
 
-        let (_job, parent) = state
+        let parent = state
             .ui
             .tree_view_state
-            .pending_parent_reload
-            .clone()
+            .pending_parent_reloads
+            .values()
+            .next()
+            .cloned()
             .expect("削除の投入でツリー由来の控えが残るべき（#1306 レビュー後の再発）");
         assert_eq!(
             parent.to_canonical_url(),
-            gd_path(&[("root", "Google Drive"), ("id1", "Folder1")]).to_canonical_url(),
+            folder1_path().to_canonical_url(),
             "控えるのは選択ノードの親（Folder1）"
         );
     }
 
-    /// 別ジョブの完了で、ツリー由来の控えを取り違えない。
+    /// 操作は同時に走る。**先のツリー操作が完了する前に別のジョブを投入しても控えを失わない**
+    /// （レビュー再確認の指摘: 単一スロットだと上書きされる）。
     #[test]
-    fn another_jobs_completion_does_not_consume_the_pending_parent_reload() {
+    fn a_later_submission_does_not_overwrite_an_earlier_tree_sources_record() {
+        use crate::presentation::windows::file_operation_notifier::CompletePayload;
+        use crate::presentation::windows::window_state::FileOperationController;
+
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
             TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
-        let job = submit_from_tree_selection(&mut state, f2_node, &f2);
-        let other = crate::application::job_manager::JobId::from_raw(9999);
+        let job_a = submit_from_tree_selection_as(&mut state, f2_node, &f2, 4242);
 
-        TreeController::reload_unwatched_current_folders(
+        // まだ完了していないうちに、一覧由来の操作をキューへ足す。
+        state.ui.layout_state.last_focused_pane =
+            crate::presentation::windows::window_state::FocusedPane::ListView;
+        let job_b = crate::application::job_manager::JobId::from_raw(777);
+        FileOperationController::with_job_manager_history(&mut state, None, |_jm| Some(job_b));
+
+        // 先に投入したツリー操作が完了する。
+        FileOperationController::handle_file_op_complete(
             &mut state,
             hwnd,
-            Some((
-                other,
-                crate::application::job_manager::file_op::DELETE_ITEMS,
-            )),
+            CompletePayload {
+                job_id: job_a,
+                op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+                result: Ok(()),
+                transfer_undo: None,
+            },
         );
+
         assert!(
-            !state
+            state
                 .ui
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "別ジョブの完了では親を取り直さない"
+            "後続の投入で先のツリー操作の控えを失ってはいけない（#1306 レビュー再確認）"
         );
+    }
 
-        // 本来のジョブが完了したら取り直される（控えが消費されていない）。
-        TreeController::reload_unwatched_current_folders(
+    /// 完了は**自分の控えだけ**を消費し、消費したら残さない（溜め込まない）。
+    #[test]
+    fn each_completion_consumes_only_its_own_record() {
+        use crate::presentation::windows::file_operation_notifier::CompletePayload;
+        use crate::presentation::windows::window_state::FileOperationController;
+
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f2 = folder2_path();
+        let f2_node =
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+        let job_a = submit_from_tree_selection_as(&mut state, f2_node, &f2, 4242);
+        let unrelated = crate::application::job_manager::JobId::from_raw(9999);
+
+        FileOperationController::handle_file_op_complete(
             &mut state,
             hwnd,
-            Some((job, crate::application::job_manager::file_op::DELETE_ITEMS)),
+            CompletePayload {
+                job_id: unrelated,
+                op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+                result: Ok(()),
+                transfer_undo: None,
+            },
+        );
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .pending_parent_reloads
+                .contains_key(&job_a),
+            "他人の完了で控えを消さない"
+        );
+
+        FileOperationController::handle_file_op_complete(
+            &mut state,
+            hwnd,
+            CompletePayload {
+                job_id: job_a,
+                op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+                result: Ok(()),
+                transfer_undo: None,
+            },
         );
         assert!(
             state
@@ -4285,7 +4367,11 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "控えは対応するジョブの完了まで残るべき"
+            "自分の完了で親が取り直される"
+        );
+        assert!(
+            state.ui.tree_view_state.pending_parent_reloads.is_empty(),
+            "消費した控えは残さない（溜め込まない）"
         );
     }
 
