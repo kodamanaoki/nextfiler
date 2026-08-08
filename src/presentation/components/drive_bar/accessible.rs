@@ -88,6 +88,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
         role: ROLE_SYSTEM_COMBOBOX,
         // 島はドロップダウンを持つ。ここを言わないと支援技術が「開ける」ことを伝えられない。
         extra_state: STATE_SYSTEM_HASPOPUP,
+        // フォーカスは Win32 のもの（クリックで受け取る帯）。
+        focus_authority: None,
         items,
     })
 }

@@ -90,8 +90,29 @@ pub(crate) struct BarSnapshot {
     /// コンテナ自身の**追加**状態。フォーカス・可視は [`container_state`] が共通で足すので、
     /// ここにはバー固有のもの（`STATE_SYSTEM_HASPOPUP` など）だけを入れる。
     pub extra_state: u32,
+    /// 「このバーがキーボードフォーカスを持っているか」の判断をバー側が引き取るか。
+    ///
+    /// `None` なら Win32 のフォーカス（[`has_focus`] = `GetFocus() == hwnd`）に従う。帯は
+    /// クリックでフォーカスを受け取るのでこれで足りる。
+    ///
+    /// `Some(_)` は **`WS_EX_NOACTIVATE` で Win32 のフォーカスを取らないまま入力を受ける**
+    /// 自前ポップアップメニュー（#853）のためにある。そこでは `GetFocus()` が永久に一致せず、
+    /// 項目側だけ `STATE_SYSTEM_FOCUSED` を主張してもコンテナの状態と [`accFocus`] が
+    /// 食い違い、支援技術は通知を受けても現在項目を問い合わせ直せない。**フォーカスの権威を
+    /// 1 か所に揃える**ための口。
+    ///
+    /// [`accFocus`]: IAccessible
+    pub focus_authority: Option<bool>,
     /// 表示順の項目。child id はこの並びの添字 + 1。
     pub items: Vec<BarItem>,
+}
+
+impl BarSnapshot {
+    /// このバーがキーボードフォーカスを持っているか。[`focus_authority`](Self::focus_authority)
+    /// があればそれ、無ければ Win32 のフォーカス。
+    fn bar_focused(&self, hwnd: HWND) -> bool {
+        self.focus_authority.unwrap_or_else(|| has_focus(hwnd))
+    }
 }
 
 /// バーごとの実装を挿す口。関数ポインタなので、公開するオブジェクトは状態を持たずに済む。
@@ -535,7 +556,7 @@ impl IAccessible_Impl for BarAccessible_Impl {
         Ok(variant_i4(match target {
             Target::Container => container_state(
                 snapshot.extra_state,
-                has_focus(self.hwnd),
+                snapshot.bar_focused(self.hwnd),
                 is_visible(self.hwnd),
             ) as i32,
             Target::Item(index) => item_at(&snapshot, index)?.state as i32,
@@ -562,10 +583,13 @@ impl IAccessible_Impl for BarAccessible_Impl {
 
     /// キーボードフォーカスのある項目。バー自身にフォーカスが無ければ「該当なし」。
     fn accFocus(&self) -> windows::core::Result<VARIANT> {
-        if !has_focus(self.hwnd) {
+        let snapshot = self.snapshot()?;
+        // フォーカスの権威は項目状態（`item_state` の `bar_focused`）と同じものを使う。
+        // ここを `has_focus` に固定すると、`WS_EX_NOACTIVATE` のポップアップメニュー（#853）で
+        // 項目だけ FOCUSED を主張して `accFocus` が空になる（`BarSnapshot::focus_authority`）。
+        if !snapshot.bar_focused(self.hwnd) {
             return Ok(variant_empty());
         }
-        let snapshot = self.snapshot()?;
         Ok(focused_index(&snapshot).map_or_else(variant_empty, |i| variant_i4(child_id_of(i))))
     }
 
@@ -822,6 +846,30 @@ pub(crate) fn is_client_object(lparam: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 項目を持たない検査用スナップショット。
+    fn snapshot(focus_authority: Option<bool>) -> BarSnapshot {
+        BarSnapshot {
+            role: 0,
+            extra_state: 0,
+            focus_authority,
+            items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn focus_authority_overrides_the_win32_focus() {
+        // `WS_EX_NOACTIVATE` のポップアップメニュー（#853）は Win32 のフォーカスを取らない。
+        // `bar_focused` がここで `GetFocus()` を見に行ってしまうと、項目だけ FOCUSED を主張して
+        // `accFocus` とコンテナ状態が永久に非 focused になる（＝支援技術が現在項目を
+        // 問い合わせ直せない）。**指定があるときは HWND を見ない**ことを固定する。
+        //
+        // フォーカスを持たないスレッドから呼ぶので、`GetFocus()` は NULL を返す。`None` の側は
+        // その NULL と突き合わせる素の経路なので、ここでは指定ありの 2 通りだけを見る。
+        let stale = HWND(usize::MAX as *mut std::ffi::c_void);
+        assert!(snapshot(Some(true)).bar_focused(stale));
+        assert!(!snapshot(Some(false)).bar_focused(stale));
+    }
 
     #[test]
     fn child_id_and_target_round_trip() {

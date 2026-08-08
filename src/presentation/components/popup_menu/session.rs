@@ -148,7 +148,13 @@ impl Session<'_> {
             }
             let _ = KillTimer(Some(root), TIMER_SUBMENU);
             let _ = KillTimer(Some(root), TIMER_SCROLL);
-            let _ = ReleaseCapture();
+            // **自分が持っているときだけ**手放す。`ReleaseCapture` はスレッドの現在の捕捉を
+            // 解くので、上の「奪われたら閉じる」経路で無条件に呼ぶと、**奪った側**の捕捉まで
+            // 解いてしまう（始まったばかりのドラッグが捕捉なしで宙に浮く）。捕捉を失った側は
+            // 自分の状態を畳むだけでよい。
+            if GetCapture() == root {
+                let _ = ReleaseCapture();
+            }
             while let Some(level) = self.levels.pop() {
                 window::destroy(level.hwnd);
             }
@@ -616,6 +622,16 @@ impl Session<'_> {
     /// `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` に依存していて、自前ウィンドウでは
     /// 供給できない。Windows 11 の「その他のオプションを表示」と同じ落とし方をする。
     ///
+    /// # これを開いたらメニュー全体が終わる
+    ///
+    /// `TrackPopupMenu` の戻り 0 は「Esc で親へ戻りたい」だけでなく、**外側クリック・オーナーの
+    /// 非アクティブ化・オーナーの破棄**でも返る。呼び出し側からは区別が付かないので、0 を
+    /// 「親へ戻る」と決め打つと、外側クリックで閉じたのに自前の親メニューが残って捕捉を
+    /// 取り直す（しかもオーナーが破棄されていれば死んだ HWND へ `SetCapture` する）。
+    /// **どの経路でもセッションごと閉じる**ほうが常に正しく、Windows 11 が「その他のオプション」で
+    /// モダンメニューを畳んでしまうのとも一致する。捕捉は標準メニュー側が持って返さないので、
+    /// ここで取り直さない（[`pump`](Self::pump) の後始末は自分が持つときだけ解放する）。
+    ///
     /// # Safety
     /// モーダルループの中から、生きている `HMENU` を渡して呼ぶこと。
     unsafe fn open_os_submenu(&mut self, level: usize, index: usize, hmenu: HMENU) {
@@ -623,8 +639,10 @@ impl Session<'_> {
             return;
         };
         unsafe {
-            // 標準メニューは自分で捕捉を取る。先に手放し、戻ったら取り直す。
-            let _ = ReleaseCapture();
+            // 標準メニューは自分で捕捉を取る。先に手放しておく。
+            if GetCapture() == self.root_hwnd() {
+                let _ = ReleaseCapture();
+            }
             let cmd = TrackPopupMenu(
                 hmenu,
                 TRACK_POPUP_MENU_FLAGS(
@@ -637,11 +655,8 @@ impl Session<'_> {
                 self.owner,
                 None,
             );
-            SetCapture(self.root_hwnd());
-            if cmd.0 != 0 {
-                self.result = cmd.0 as usize;
-                self.finished = true;
-            }
+            self.result = cmd.0.max(0) as usize;
+            self.finished = true;
         }
     }
 
