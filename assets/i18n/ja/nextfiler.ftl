@@ -213,6 +213,7 @@ cmd-smb-connections = SMB 接続の一覧
 cmd-sftp-connect = SFTP 接続
 cmd-ftp-connect = FTP 接続
 cmd-webdav-connect = WebDAV 接続
+cmd-s3-connect = S3 接続
 cmd-m365-login = Microsoft 365 にログイン
 cmd-m365-logout = Microsoft 365 からログアウト
 cmd-onedrive-login = OneDrive にログイン
@@ -1087,3 +1088,22 @@ acc-name-breadcrumb-chevron = {$name} のサブフォルダー
 # 行の補足情報（種類・サイズ・更新日時）を 1 つの読み上げ文へ連結する区切り。句読点は言語ごとに
 # 違うため、コードではなくカタログに置く。
 acc-detail-separator = {"、"}
+# S3 / S3 互換ストレージ（#407）
+s3-connect-dialog-title = S3 ストレージへ接続
+s3-connect-dialog-endpoint = エンドポイント:
+s3-connect-dialog-port = ポート:
+s3-connect-dialog-region = リージョン:
+s3-connect-dialog-path = バケット / パス:
+s3-connect-dialog-access-key = アクセスキー ID:
+s3-connect-dialog-secret-key = シークレットアクセスキー:
+s3-connect-dialog-use-tls = HTTPS を使う (推奨)
+s3-connect-dialog-plain-warning = ⚠ 平文 HTTP は暗号化されません
+s3-connect-dialog-save-credentials = 資格情報を保存する
+s3-connect-dialog-connect = 接続
+s3-connect-dialog-error-empty-endpoint = エンドポイントを入力してください (例: s3.ap-northeast-1.amazonaws.com)
+s3-connect-dialog-error-invalid-port = 有効なポート番号 (1-65535) を入力してください
+s3-connect-dialog-error-empty-access-key = アクセスキー ID を入力してください
+s3-connect-dialog-error-empty-secret-key = シークレットアクセスキーを入力してください
+menu-s3-connect = S3 ストレージへ接続(&3)...
+s3-connect-error-title = S3 接続エラー
+s3-connect-error-failed = 接続に失敗しました: { $message }

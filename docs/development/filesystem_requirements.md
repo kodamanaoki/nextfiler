@@ -28,6 +28,8 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 │   │                      （例: OneDrive / SharePoint）
 │   │        ※ WebDAV（PROPFIND/XML マルチステータス）は HTTP だが REST-JSON/cursor と
 │   │           構造が異なり ①② に乗らない → FileSystem を直接実装（§4 の写像を参照）。
+│   │        ※ S3（SigV4 署名 + XML）も同様。認証がリクエストごとの署名で、①の
+│   │           「1 操作 1 トークン」に乗らない → FileSystem を直接実装（§4）。
 │   └─ No ── ステートフルな接続型プロトコル（セッション確立・接続維持・再接続が要る）か？
 │            └─ Yes → ③ ConnectionFileSystem<P> + trait ConnectionProvider
 │                      （例: SFTP / FTP・FTPS）
@@ -317,6 +319,51 @@ HTTP 接続の再利用は reqwest の内部プールが担うため、接続プ
 
 ロック（`LOCK`/`UNLOCK`）・版管理（DeltaV）・Nextcloud 固有拡張（共有 API・チャンクアップロード）・
 サーバー側変更監視は初回スコープ外（必要時に別 Issue）。
+
+### S3 / S3 互換（#407）の写像
+
+実装済み（`infrastructure/s3_filesystem/`）。**3 基盤のいずれにも乗せず `FileSystem` /
+`WritableFileSystem` を直接実装**した。理由は WebDAV と同型で、加えて認証方式が決定的:
+
+- ① の `CloudProvider` は「**OAuth + REST-JSON + cursor ページング**」前提で、`CloudHttp` が
+  1 操作分のベアラートークンを持ち回る。S3 は **AWS Signature Version 4 でリクエストごとに
+  署名**するため、この形に乗らない（`OAuthTokenProvider` も流用できない）。
+- ③ の接続型基盤は tokio 非依存が設計原則で、HTTP の S3 は乗らない。
+
+AWS SDK（`aws-sdk-s3`）は採らず、既存の reqwest + rustls + quick-xml の上に SigV4 を自前実装した
+（`reqwest_dav` を採らなかった WebDAV と同じ判断）。SDK は独自の HTTP スタックと TLS backend
+（既定は aws-lc-rs 系＝`russh` / `suppaftp` で明示的に避けてきた C 依存）を持ち込むのに対し、
+自前実装は **Cargo.lock に新規クレートを 1 つも増やさない**（`hmac` は `zip`、`hex` は `ssh-key`
+が同じバージョンを既に引いている）。
+
+| 要素 | 実装 |
+|------|----------|
+| クレート | 既存の `reqwest`（rustls）+ `quick-xml`（応答 XML）+ `hmac` / `sha2` / `hex`（SigV4） |
+| 接続単位 | `S3Client`（エンドポイント + アクセスキー）。エンドポイント同一性は **(scheme, host, port, アクセスキー ID)** — WebDAV と違いアクセスキーも含めるのは、同じエンドポイントを複数アカウントで使い分けるのが S3 では普通のため |
+| スキーム | **`s3://` が HTTPS**、`s3http://` が平文 HTTP（FTP / WebDAV とは割り当てが逆。`s3://` が AWS のツール群で実サービスを指す綴りとして定着しているため） |
+| 認証 | `Credential::AccessKey`（アクセスキー ID + シークレット + **リージョン**）。リージョンは署名の資格情報スコープに入るので秘密鍵と 1 組で DPAPI 保存する。匿名接続は扱わない（署名なしではバケット一覧すら取れない）。接続時の事前検証は **`ListBuckets` に固定しない** — それは `s3:ListAllMyBuckets` という別アクションで、特定バケットにだけ権限を与えた最小権限キーが登録すらできなくなる。開始パスにバケットがあればそのバケットの列挙で検証する |
+| 署名 | `sigv4.rs`（HTTP 非依存）。期待値は **AWS 公式テストスイート**（`aws-sig-v4-test-suite`）の実ファイルから取った。S3 固有として **URI パスを正規化しない**（キーに `..` を含められるため）・`x-amz-content-sha256` が必須 |
+| アドレス指定 | path-style（`https://host/bucket/key`）と virtual-hosted-style（`https://bucket.host/key`）を**ホスト名から自動判定**（`*.amazonaws.com` と IP 直指定以外は path-style）。どちらを選ぶかは正規 URI と `host` ヘッダーの**両方**に効く。さらに **virtual-hosted は「バケット名が DNS 名にできる」ときだけ**で、そうでなければリクエスト単位で path-style へ落とす — ドットを含むバケット（`logs.example.com`）は `logs.example.com.s3.amazonaws.com` が wildcard 証明書 `*.s3.amazonaws.com` に一致せず HTTPS で繋げないため（落とさないと**一覧には出るのに開けないバケット**ができる）。大文字・アンダースコアのレガシーバケットも同じ扱い。**キーがちょうど `soap` のときも path-style**（AWS の [Naming Amazon S3 objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html) が virtual-hosted-style 非対応と明記。SOAP API の EOL とは別で、キー値に対するアドレス指定制約）。`host` とパスは**同じ判定から導く**こと（片方だけ落とすと署名と実際の要求が食い違う） |
+| TLS | 通常の証明書検証（FTPS / WebDAV のような指紋 TOFU は持たない）。対象が公的 CA の証明書を持つサービスで、自己署名の開発サーバーは平文 `s3http://` を使えるため |
+| 階層の見せ方 | S3 のキー空間はフラット。`ListObjectsV2` に `delimiter=/` を渡したときの `CommonPrefixes` をフォルダー、`Contents` をファイルとして見せる。ルート（`/`）は **`ListBuckets`** ＝ バケット一覧で、**全ページを取る**（AWS はバケット quota が 10,000 を超えるアカウントで unpaginated 要求を拒否する。継続トークンの要素名は `<ContinuationToken>` で `ListObjectsV2` の `<NextContinuationToken>` とは違う） |
+| object と同名 prefix | S3 は `foo` オブジェクトと `foo/bar.txt` を**同時に持てる**。一覧では両方が出るが FS 境界のパスはどちらも `/バケット/foo` で区別が付かない。表示（`get_item`）はオブジェクトを優先し、**破壊的操作の入口（`expand_source`）は衝突を検出して投げる前に止める** — 「フォルダーを消したつもりでファイルが消える」を防ぐため |
+| キーの前後空白 | 応答 XML の `Key` / `CommonPrefixes/Prefix` は **trim しない**。`" report.txt"` と `"report.txt"` は別オブジェクトで、畳むと一覧から得たパスで別物を操作し本物へ辿り着けなくなる。trim するのは数値・真偽・トークン・エラーコードなど空白が意味を持たない値だけ |
+| フォルダー | 明示（`key/` の 0 バイトマーカー）と暗黙（配下にキーがあるだけ）の 2 種類を同じフォルダーとして扱う。マーカーは一覧では**隠す**（出すと自分自身が子として並ぶ）。`create_dir` はマーカーを `PUT` する |
+| `get_item` | 最大 2 往復（`HeadObject` → 失敗なら `prefix={key}/` で 1 件だけ列挙）。マーカーはプレフィックス列挙に含まれるので専用の往復は要らない |
+| `open_read` | `GetObject` を共通の `spawn_streaming_download` でストリーミング（WebDAV と同じヘルパー） |
+| `open_write` | **パート単位でバッファしてから実ハッシュを付ける**（`UNSIGNED-PAYLOAD` は使わない。平文 HTTP の互換サーバーで拒否されうるうえ本文が署名で守られない）。1 チャンクに収まれば `PutObject` 1 本、超えたらマルチパートへ切り替え。パートサイズは `ceil(size/10000)` を下限に取り 10,000 パートの上限に当たらないようにする（8 MiB 固定だと 80 GiB で頭打ち）。0 バイトでも実体を作る。**`Drop` では確定せず中断する** — 共通層はキャンセルや読み込み失敗で `flush()` を呼ばずに return するので、そこで確定すると S3 の無条件上書きが既存の宛先を 0 バイトや途中までの内容へ壊す（#1080 と同型） |
+| `copy_one` / native | `CopyObject` があるので `supports_native_transfer = true`。**代償として衝突解決が FS の責務**になる（#1153）。ただし WebDAV の `Overwrite: F` に当たる仕組みが S3 には無く（`PutObject` も `CopyObject` も無条件に上書きする）、**転送前に宛先の存在を確かめる**（1 往復増える）。この確認は**「確認できなかった」を「存在しない」に潰さない** — 403 やタイムアウトを不在と読むと無確認の上書きになるため、判定できないときは転送を止める。フォルダー同士の上書きは投げる前に `OverwriteUnsupported`（#1102 / #1124 と同じ判断）。自分自身・自分の配下への転送も手前で弾く（move は「コピーしてから消す」ので実体を失う） |
+| 大容量コピー | 5 GiB を超えるオブジェクトは単一 `CopyObject` では扱えない（S3 の仕様）。`UploadPartCopy` の連なりへ切り替えて**サーバー内で完結させる**（ダウンロード＋アップロードへ落とさない）。サイズは一覧の応答に元から入っているので判定に追加の往復は要らない |
+| 移動・改名 | S3 に move / rename は無い。**コピーしてから消す**（先に消すと失敗時に実体を失う） |
+| 再帰操作 | フォルダーのコピー・削除は `delimiter` 無しの `ListObjectsV2` で配下のキーを全部集め、1 件ずつ処理する（`DeleteObjects` のバッチ削除は未使用。件数ベースの進捗とキャンセルを他 FS と揃えるため） |
+| `name_equivalence` | `Exact`（S3 のキーはバイト列として比較され大小を区別する） |
+| バケットの作成・削除 | **対象外**。ルート直下の作成・削除・転送は理由の分かるエラーで手前から止める（誤操作でバケットが消えない） |
+| 外部オープン | `as_web_openable()` を実装しない。S3 のオブジェクト URL は既定で非公開なのでブラウザへ渡しても 403 になる（署名付き URL は別 Issue） |
+| サーバーサイド検索 | 非対応（`supports_search` を偽のまま）。S3 の一覧はプレフィックス前方一致しかできず、`SearchQuery` を表現できない（#652 の「表現できない条件では偽を返す」に従う） |
+
+IAM ロール / STS AssumeRole / インスタンスプロファイル・ストレージクラス操作・バケットポリシー /
+ACL・バージョニング・署名付き URL・自己署名証明書の HTTPS エンドポイントは初回スコープ外
+（必要時に別 Issue）。
 
 ---
 

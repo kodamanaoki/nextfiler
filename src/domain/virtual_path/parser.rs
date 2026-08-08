@@ -98,6 +98,18 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → WebDav branch");
             return parse_webdav(rest, false);
         }
+        // S3 / S3 互換（#407）。**`s3://` が HTTPS**、`s3http://` が平文 HTTP。
+        // FTP / WebDAV とは割り当てが逆で、短い綴りを TLS 側に置いている（`s3://` は
+        // AWS のツール群で実サービスを指す綴りとして定着しているため）。`s3http://` は
+        // `s3://` を接頭に持たない（`s3h…`）ので順序依存は無い。
+        if let Some(rest) = path_str.strip_prefix("s3http://") {
+            debug!("[VirtualPath::from_string] → S3 branch");
+            return parse_s3(rest, false);
+        }
+        if let Some(rest) = path_str.strip_prefix("s3://") {
+            debug!("[VirtualPath::from_string] → S3(secure) branch");
+            return parse_s3(rest, true);
+        }
         if let Some(body) = path_str.strip_prefix("file://") {
             debug!("[VirtualPath::from_string] → file:// (Physical)");
             return Self::Physical(url_body_to_physical(body));
@@ -427,6 +439,55 @@ fn parse_webdav(rest: &str, secure: bool) -> VirtualPath {
             .join("/")
     };
     VirtualPath::WebDav {
+        host,
+        port,
+        user,
+        path: decoded_path,
+        secure,
+    }
+}
+
+/// S3 の既定ポート。`s3://`（HTTPS）は 443、`s3http://`（平文 HTTP）は 80。
+///
+/// MinIO の 9000 のような非既定ポートは URL に明示する（`s3http://localhost:9000/...`）。
+fn s3_default_port(secure: bool) -> u16 {
+    if secure { 443 } else { 80 }
+}
+
+/// `s3://` / `s3http://` を除いた本体 `[access_key_id@]host[:port][/bucket[/key]]` を
+/// `VirtualPath::S3` へ解析する。`secure` は `s3://`（HTTPS）か `s3http://`（平文 HTTP）かを表す。
+///
+/// [`parse_webdav`] と同じ規則:
+/// - `access_key_id@` は省略可（省略時は空。接続時にプロファイル／ダイアログで補完する）
+/// - `:port` は省略可（省略時は HTTPS 443 / HTTP 80）
+/// - `/path` は省略可（省略時はルート `/` ＝ バケット一覧）。各セグメントはパーセントデコードする
+fn parse_s3(rest: &str, secure: bool) -> VirtualPath {
+    let default_port = s3_default_port(secure);
+    // authority（最初の `/` まで）と path を分割する。
+    let (authority, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    // `access_key_id@` を分離する（`@` は最後のものを境界とする）。
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (u.to_string(), hp),
+        None => (String::new(), authority),
+    };
+    // `host:port` を分離する（最後の `:` を境界とする。IPv6 角括弧表記は非対応）。
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+        None => (host_port.to_string(), default_port),
+    };
+    // path の各セグメントをデコードして格納する（絶対パスの先頭 `/` を保つ）。
+    let decoded_path = if path.is_empty() || path == "/" {
+        "/".to_string()
+    } else {
+        path.split('/')
+            .map(decode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    VirtualPath::S3 {
         host,
         port,
         user,

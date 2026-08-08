@@ -1738,6 +1738,44 @@ round_trip_table! {
             "davs://alice@cloud.example.com:443/remote.php/dav/files/alice/My%20Docs/%E8%B3%87%E6%96%99",
         ),
     ],
+    S3: VirtualPath::S3 { .. } => [
+        // **短い `s3://` が HTTPS**、平文 HTTP が `s3http://`（FTP / WebDAV とは逆）。
+        rt(
+            "s3_secure_key",
+            sample_s3("/my-bucket/reports/2026", true),
+            "s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/reports/2026",
+        ),
+        rt(
+            "s3_plain_http",
+            sample_s3("/my-bucket", false),
+            "s3http://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:80/my-bucket",
+        ),
+        // ルート `/` はバケット一覧。
+        rt(
+            "s3_root_is_bucket_list",
+            sample_s3("/", true),
+            "s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/",
+        ),
+        // アクセスキー ID 省略（接続時にプロファイルから補完する入口）。
+        // MinIO の非既定ポートもそのまま保持する。
+        rt(
+            "s3_empty_access_key_and_custom_port",
+            VirtualPath::S3 {
+                host: "localhost".to_string(),
+                port: 9000,
+                user: String::new(),
+                path: "/bucket".to_string(),
+                secure: false,
+            },
+            "s3http://localhost:9000/bucket",
+        ),
+        // キーのスペース・マルチバイトはパーセントエンコードされる。
+        rt(
+            "s3_space_and_multibyte_key",
+            sample_s3("/my-bucket/My Docs/資料.txt", true),
+            "s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/My%20Docs/%E8%B3%87%E6%96%99.txt",
+        ),
+    ],
     Search: VirtualPath::Search { .. } => [
         rt(
             "search_local_base_term",
@@ -3278,6 +3316,171 @@ fn sample_webdav(path: &str, secure: bool) -> VirtualPath {
         path: path.to_string(),
         secure,
     }
+}
+
+/// 往復表用の S3 サンプル。`user` はアクセスキー ID。
+fn sample_s3(path: &str, secure: bool) -> VirtualPath {
+    VirtualPath::S3 {
+        host: "s3.ap-northeast-1.amazonaws.com".to_string(),
+        port: if secure { 443 } else { 80 },
+        user: "AKIAEXAMPLE".to_string(),
+        path: path.to_string(),
+        secure,
+    }
+}
+
+// ─── S3 / S3 互換（#407）─────────────────────────────────────────────
+
+#[test]
+fn test_s3_parse_default_port_when_omitted() {
+    // :port 省略時は s3=443（HTTPS）/ s3http=80（平文 HTTP）。
+    assert_eq!(
+        VirtualPath::from_string("s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com/my-bucket"),
+        sample_s3("/my-bucket", true)
+    );
+    assert_eq!(
+        VirtualPath::from_string("s3http://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com/my-bucket"),
+        sample_s3("/my-bucket", false)
+    );
+}
+
+#[test]
+fn test_s3_short_scheme_is_https() {
+    // `s3://` を平文へ割り当てると、AWS の実エンドポイントへ平文で繋ごうとして
+    // 黙って失敗する。短い綴りが HTTPS であることを固定する（FTP / WebDAV とは逆）。
+    let VirtualPath::S3 { secure, .. } = VirtualPath::from_string("s3://s3.amazonaws.com/b") else {
+        panic!("s3:// must parse into the S3 variant");
+    };
+    assert!(secure, "s3:// must mean HTTPS");
+
+    let VirtualPath::S3 { secure, .. } = VirtualPath::from_string("s3http://localhost:9000/b")
+    else {
+        panic!("s3http:// must parse into the S3 variant");
+    };
+    assert!(!secure, "s3http:// must mean plain HTTP");
+}
+
+#[test]
+fn test_s3_parse_no_path_is_bucket_list_root() {
+    assert_eq!(
+        VirtualPath::from_string("s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443"),
+        sample_s3("/", true)
+    );
+}
+
+#[test]
+fn test_s3_parent_join_file_name() {
+    // キー階層 → バケット → バケット一覧（ルート）の順に遡る。
+    assert_eq!(
+        sample_s3("/my-bucket/reports/2026", true).expect_parent("s3 parent"),
+        sample_s3("/my-bucket/reports", true)
+    );
+    assert_eq!(
+        sample_s3("/my-bucket", true).expect_parent("s3 parent to root"),
+        sample_s3("/", true)
+    );
+    assert_eq!(sample_s3("/", true).parent(), None);
+    assert_eq!(
+        sample_s3("/my-bucket", true).join("reports"),
+        sample_s3("/my-bucket/reports", true)
+    );
+    assert_eq!(
+        sample_s3("/my-bucket/reports", true).file_name().as_deref(),
+        Some("reports")
+    );
+    // ルート（バケット一覧）の表示名はエンドポイントのホスト名。
+    assert_eq!(
+        sample_s3("/", true).file_name().as_deref(),
+        Some("s3.ap-northeast-1.amazonaws.com")
+    );
+}
+
+#[test]
+fn test_s3_is_root_location_only_for_bucket_list() {
+    // ルート（バケット一覧）は転送元にできない（#1164 のガード）。
+    assert!(sample_s3("/", true).is_root_location());
+    // バケットは一覧の中の 1 項目なので**ここでは弾かない**（ローカルへのダウンロードは
+    // 通してよい）。S3 内へのコピーはバケット作成が要るので FS 側が止める。
+    assert!(!sample_s3("/my-bucket", true).is_root_location());
+    assert!(!sample_s3("/my-bucket/key", true).is_root_location());
+}
+
+#[test]
+fn test_s3_predicates_and_boundary() {
+    let vp = sample_s3("/my-bucket/reports", true);
+    assert!(vp.is_s3());
+    assert!(!vp.is_webdav());
+    assert!(!vp.is_ftp());
+    assert!(!vp.is_sftp());
+    // 接続型ファミリーなので OAuth 前提の「クラウド」判定には入らない。
+    assert!(!vp.is_cloud());
+    assert!(!vp.is_id_based());
+    assert_eq!(vp.service_type(), None);
+    assert_eq!(vp.as_physical_path(), None);
+    // FS 操作・転送境界には `/バケット/キー` を渡す。
+    assert_eq!(vp.to_fs_path(), PathBuf::from("/my-bucket/reports"));
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/my-bucket/reports"));
+}
+
+#[test]
+fn test_s3_fs_boundary_differs_from_to_path_buf() {
+    // WebDAV と同じ回帰防止（#870 で実サーバー検証中に発覚した型）。FS へ渡すのは
+    // `fs_boundary_path()`（`/バケット/キー`）で、`to_path_buf()` の正規 URL を渡すと
+    // `PUT /s3://AKIA...@host:443/bucket/key` のような不正な要求になる。
+    let vp = sample_s3("/my-bucket/reports", true);
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/my-bucket/reports"));
+    assert_eq!(
+        vp.to_path_buf(),
+        PathBuf::from("s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/reports")
+    );
+}
+
+#[test]
+fn test_s3_partial_eq_distinguishes_secure_endpoint_and_access_key() {
+    // secure 違いは別エンドポイント。
+    assert_ne!(sample_s3("/b", false), sample_s3("/b", true));
+    // ポート違いも別エンドポイント。
+    assert_ne!(
+        sample_s3("/b", true),
+        VirtualPath::S3 {
+            host: "s3.ap-northeast-1.amazonaws.com".to_string(),
+            port: 9000,
+            user: "AKIAEXAMPLE".to_string(),
+            path: "/b".to_string(),
+            secure: true,
+        }
+    );
+    // **アクセスキー ID 違いも別**（同じエンドポイントを別アカウントで使い分ける）。
+    assert_ne!(
+        sample_s3("/b", true),
+        VirtualPath::S3 {
+            host: "s3.ap-northeast-1.amazonaws.com".to_string(),
+            port: 443,
+            user: "AKIAOTHER".to_string(),
+            path: "/b".to_string(),
+            secure: true,
+        }
+    );
+    // 他プロトコルとは同一パスでも等しくない。
+    assert_ne!(
+        sample_s3("/b", true),
+        VirtualPath::WebDav {
+            host: "s3.ap-northeast-1.amazonaws.com".to_string(),
+            port: 443,
+            user: "AKIAEXAMPLE".to_string(),
+            path: "/b".to_string(),
+            secure: true,
+        }
+    );
+}
+
+#[test]
+fn test_s3_address_bar_path_is_human_readable() {
+    let vp = sample_s3("/my-bucket/My Docs", true);
+    assert_eq!(
+        vp.address_bar_path(),
+        "s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/My Docs"
+    );
 }
 
 #[test]

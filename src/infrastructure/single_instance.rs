@@ -584,6 +584,7 @@ mod tests {
                 VirtualPath::Sftp { .. } => "Sftp",
                 VirtualPath::Ftp { .. } => "Ftp",
                 VirtualPath::WebDav { .. } => "WebDav",
+                VirtualPath::S3 { .. } => "S3",
                 VirtualPath::Search { .. } => "Search",
             }
         }

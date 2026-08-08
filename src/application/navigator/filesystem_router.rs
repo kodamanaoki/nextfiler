@@ -6,6 +6,7 @@ use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider}
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use std::sync::Arc;
@@ -32,6 +33,7 @@ impl FileSystemRouter {
         sftp_connections: Arc<SftpConnections>,
         ftp_connections: Arc<FtpConnections>,
         webdav_connections: Arc<WebDavConnections>,
+        s3_connections: Arc<S3Connections>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -45,6 +47,7 @@ impl FileSystemRouter {
             sftp_connections,
             ftp_connections,
             webdav_connections,
+            s3_connections,
             archive_fs_factory,
             providers,
         );
@@ -273,6 +276,7 @@ mod tests {
             SftpConnections::for_test(),
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
+            S3Connections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -492,6 +496,7 @@ mod tests {
             SftpConnections::for_test(),
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
+            S3Connections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -529,6 +534,7 @@ mod tests {
             SftpConnections::for_test(),
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
+            S3Connections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -584,6 +590,7 @@ mod tests {
             SftpConnections::for_test(),
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
+            S3Connections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -624,6 +631,7 @@ mod tests {
             SftpConnections::for_test(),
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
+            S3Connections::for_test(),
             Box::new(FixedFsFactory(inner_fs)),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -663,6 +671,7 @@ mod tests {
             SftpConnections::for_test(),
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
+            S3Connections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -734,6 +743,7 @@ mod tests {
             SftpConnections::for_test(),
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
+            S3Connections::for_test(),
             Box::new(MockFactory),
             vec![],
         );
@@ -853,6 +863,7 @@ mod tests {
                 SftpConnections::for_test(),
                 FtpConnections::for_test(),
                 WebDavConnections::for_test(),
+                S3Connections::for_test(),
                 Box::new(MockFactory),
                 vec![Arc::new(MockArchiveProvider)],
             )
@@ -1035,6 +1046,55 @@ mod tests {
             .err()
             .expect("相対パス基底は非対応");
         assert!(matches!(err, AppError::SearchUnsupported(_)), "got {err:?}");
+    }
+
+    // ─── S3 / S3 互換（#407）────────────────────────────────────────────
+
+    /// `s3://` / `s3http://` が S3 プロバイダーへ振り分けられること。
+    ///
+    /// 判定の仕方は WebDAV と同じ（実装と配線のテストは別物 — #708）。プロバイダーへ
+    /// 届いていれば [`AppError::CredentialsNotConfigured`]、どこにも一致しなければ
+    /// [`AppError::InvalidPath`] になる。
+    #[test]
+    fn s3_dispatches_to_s3_provider() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        for secure in [true, false] {
+            let path = VirtualPath::S3 {
+                host: "s3.example.com".to_string(),
+                port: if secure { 443 } else { 80 },
+                user: "AKIAEXAMPLE".to_string(),
+                path: "/my-bucket".to_string(),
+                secure,
+            };
+            let err = router
+                .resolve(&path, &local, &dummy_physical())
+                .err()
+                .expect("未接続エンドポイントは解決できない");
+            assert!(
+                matches!(err, AppError::CredentialsNotConfigured(_)),
+                "S3 プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
+            );
+        }
+    }
+
+    /// S3 は他スキームのプロバイダーに横取りされないこと（先頭一致の順序回帰）。
+    #[test]
+    fn s3_is_not_captured_by_local_provider() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::S3 {
+            host: "localhost".to_string(),
+            port: 9000,
+            user: String::new(),
+            path: "/".to_string(),
+            secure: false,
+        };
+        let result = router.resolve(&path, &local, &dummy_physical());
+        assert!(
+            result.is_err(),
+            "S3 パスが LocalSchemeProvider に取られている"
+        );
     }
 
     /// WebDAV は他スキームのプロバイダーに横取りされないこと（先頭一致の順序回帰）。

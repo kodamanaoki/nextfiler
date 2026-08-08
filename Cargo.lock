@@ -2027,6 +2027,8 @@ dependencies = [
  "fluent-syntax",
  "futures-core",
  "hadris-iso",
+ "hex",
+ "hmac",
  "i18n-embed",
  "i18n-embed-fl",
  "icu_normalizer",

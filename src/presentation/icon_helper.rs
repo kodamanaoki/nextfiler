@@ -144,10 +144,13 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                     None => load_stock_icon_copy(SIID_MYNETWORK),
                 }
             }
-            // SFTP / FTP / WebDAV はリモートサーバーを表すネットワークのストックアイコン
-            VirtualPath::Sftp { .. } | VirtualPath::Ftp { .. } | VirtualPath::WebDav { .. } => {
-                load_stock_icon_copy(SIID_MYNETWORK)
-            }
+            // SFTP / FTP / WebDAV / S3 はリモートサーバーを表すネットワークのストックアイコン。
+            // S3 は接続型ファミリー（エンドポイント + 資格情報）なので、OAuth クラウド 5 種の
+            // ようなサービスロゴは持たせず兄弟と揃える。
+            VirtualPath::Sftp { .. }
+            | VirtualPath::Ftp { .. }
+            | VirtualPath::WebDav { .. }
+            | VirtualPath::S3 { .. } => load_stock_icon_copy(SIID_MYNETWORK),
             // 検索結果タブは検索のストックアイコン（虫めがね）
             VirtualPath::Search { .. } => load_stock_icon_copy(SIID_FIND),
         }

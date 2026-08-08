@@ -35,6 +35,7 @@ use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
+use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::search_filesystem::build_search_backends;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
@@ -704,6 +705,42 @@ impl SchemeProvider for WebDavSchemeProvider {
     }
 }
 
+/// S3 / S3 互換（`s3://` / `s3http://`）を接続ホルダー（[`S3Connections`]）経由で解決する。
+///
+/// エンドポイント (secure, host, port, アクセスキー ID) の [`FileSystem`] をホルダーから引く。
+/// WebDAV と違い**アクセスキー ID も identity に含める**（同じエンドポイントを複数
+/// アカウントで使い分けるのが S3 では普通のため）。未接続なら
+/// [`AppError::CredentialsNotConfigured`] を返し、UI 層が接続ダイアログへ誘導する。
+struct S3SchemeProvider {
+    connections: Arc<S3Connections>,
+}
+
+impl SchemeProvider for S3SchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        path.is_s3()
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        match path {
+            VirtualPath::S3 {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => self.connections.resolve(host, *port, user, *secure),
+            other => Err(AppError::InvalidPath(format!(
+                "not an s3 path: {}",
+                other.to_string_lossy()
+            ))),
+        }
+    }
+}
+
 /// スキーム解決プロバイダーの登録済みベクタを構築する。
 ///
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
@@ -725,6 +762,7 @@ pub(super) fn build_scheme_providers(
     sftp_connections: Arc<SftpConnections>,
     ftp_connections: Arc<FtpConnections>,
     webdav_connections: Arc<WebDavConnections>,
+    s3_connections: Arc<S3Connections>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> Vec<Arc<dyn SchemeProvider>> {
@@ -748,7 +786,7 @@ pub(super) fn build_scheme_providers(
             archive_fs_factory,
         }),
         Arc::new(ShellSchemeProvider { shell_fs }),
-        // ── SFTP / FTP / WebDAV（リモート接続、エンドポイント単位で遅延生成）──
+        // ── SFTP / FTP / WebDAV / S3（リモート接続、エンドポイント単位で遅延生成）──
         Arc::new(SftpSchemeProvider {
             connections: sftp_connections,
         }),
@@ -757,6 +795,9 @@ pub(super) fn build_scheme_providers(
         }),
         Arc::new(WebDavSchemeProvider {
             connections: webdav_connections,
+        }),
+        Arc::new(S3SchemeProvider {
+            connections: s3_connections,
         }),
         // ── クラウド（遅延生成、汎用実装の 6 インスタンス）──
         Arc::new(CloudSchemeProvider {
