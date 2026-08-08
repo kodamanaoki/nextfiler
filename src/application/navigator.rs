@@ -539,6 +539,12 @@ impl Navigator {
     pub fn set_current_path_for_test(&mut self, path: VirtualPath) {
         self.current_path = path;
     }
+
+    /// 現在の FS を差し替える。ケイパビリティ（`as_watchable` 等）で分岐する UI の挙動を
+    /// 「監視あり／なし」の両側で固定するためのテスト seam（#1306）。
+    pub fn set_current_fs_for_test(&mut self, fs: Arc<dyn FileSystem>) {
+        self.current_fs = fs;
+    }
 }
 
 #[cfg(test)]

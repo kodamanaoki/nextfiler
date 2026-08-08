@@ -23,6 +23,25 @@ pub struct TreeViewState {
     pub ignore_selection_change: bool,
     pub item_map: HashMap<NodeHandle, VirtualPath>,
     pub pending_selection_path: Option<VirtualPath>,
+    /// 「ロード済みの祖先を再取得した」記録の対象となる遷移先（正規 URL, #1306）。
+    /// 遷移先が変わると [`reloaded_ancestors`](Self::reloaded_ancestors) を捨てる。
+    pub reload_target: Option<String>,
+    /// 現在の遷移先に対して既に子を取り直した祖先ノード（#1306）。
+    ///
+    /// 監視の無い FS では「ロード済みの親の下に、取り付け後に作られた子」がツリーへ現れない
+    /// ため、祖先チェーンの補完で取り直す。ただし取り直しても現れない子（非表示設定の隠し
+    /// フォルダー等）があるので、同じ遷移先では 1 ノード 1 回に抑えて往復の無限ループを断つ。
+    pub reloaded_ancestors: std::collections::HashSet<NodeHandle>,
+    /// ツリーの選択ノードを対象に投入した操作の「そのノードの親」を JobId ごとに控える（#1306）。
+    ///
+    /// 操作元は**投入時にしか分からない**ので投入時に控える。完了時のフォーカスで判定すると、
+    /// 投入後にフォーカスが一覧へ移っただけで取りこぼす。保持するのはノードハンドルではなく
+    /// `VirtualPath`——親の取り直しやツリー再構築でハンドルは無効化・再利用されるため。
+    ///
+    /// **単一スロットにはできない。** 操作は同時に走るので、先のツリー操作が完了する前に
+    /// 別のジョブを投入すると記録が上書きされ、最初の完了で親を取り直せなくなる。エントリは
+    /// 対応する完了で必ず取り除く（`handle_file_op_complete`）。
+    pub pending_parent_reloads: HashMap<JobId, VirtualPath>,
     /// 実行中のツリー展開ジョブ ID。node → JobId。
     /// - 二重ロード防止: 新規投入時に既存エントリがあれば `request_cancel(old_id)` で
     ///   旧ジョブを止め、新ジョブで上書きする。

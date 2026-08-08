@@ -60,25 +60,43 @@ impl FileOperationController {
             &crate::application::job_manager::JobManager,
         ) -> Option<crate::application::job_manager::JobId>,
     {
-        Self::with_job_manager_history(state, record.map(JobHistoryContext::Forward), f);
+        let _ = Self::with_job_manager_history(state, record.map(JobHistoryContext::Forward), f);
     }
 
     /// `with_job_manager_recorded` の一般化版。前向きレコードを `Forward` 固定ではなく任意の
     /// [`JobHistoryContext`] として pending 登録する（#939 の一括変更は「実際に適用できた
     /// subset だけを記録する」ため専用文脈 `ForwardBulkChange` が要る）。
+    /// **すべてのファイル操作ジョブはここを通す。** 投入時にしか分からない材料（操作ラベル・
+    /// 操作元, #1306）をここ 1 箇所で拾うため、同じ後始末を自前で書いた投入経路があると
+    /// 静かに取りこぼす（実際 delete / copy・move / 一括リネームが独自に書いており、#1306 の
+    /// 「ツリーから削除したノードが残る」が再発した）。
     pub(in crate::presentation::windows::window_state) fn with_job_manager_history<F>(
         state: &mut WindowState,
         ctx: Option<JobHistoryContext>,
         f: F,
-    ) where
+    ) -> Option<crate::application::job_manager::JobId>
+    where
         F: FnOnce(
             &crate::application::job_manager::JobManager,
         ) -> Option<crate::application::job_manager::JobId>,
     {
         // 投入直前にセットされた操作ラベルを取り出し、採番された JobId に紐付ける。
         let label = state.ui.current_op_label.take();
+        // 操作元は**投入時にしか分からない**（#1306）。ツリーの選択ノードを対象にした操作は
+        // そのノード自身を消す/差し替えることがあり、完了後に親を取り直さないとノードが
+        // 残る。完了時のフォーカスで判定すると、投入後にユーザーが一覧へフォーカスを移した
+        // だけで取りこぼす（逆に一覧の操作を誤ってツリー由来と読むこともある）。
+        let tree_parent = TreeController::tree_selected_parent_vpath(state);
         let job_id = state.services.job_manager.as_ref().and_then(f);
         if let Some(id) = job_id {
+            // 他の未完了操作の控えを消さない（同時に走るため）。
+            if let Some(vpath) = tree_parent {
+                state
+                    .ui
+                    .tree_view_state
+                    .pending_parent_reloads
+                    .insert(id, vpath);
+            }
             state.ui.processing_tasks_count += 1;
             if let Some(label) = label {
                 state.ui.pending_op_labels.insert(id, label);
@@ -90,6 +108,7 @@ impl FileOperationController {
             // 表示中ダイアログがあれば、増えた残り件数を反映する。
             Self::refresh_active_dialog_label(state);
         }
+        job_id
     }
 
     /// move の Undo の戻し先となる「コピー元ディレクトリ」を、現在の選択経路から決める（#542）。
@@ -129,7 +148,6 @@ impl FileOperationController {
         window: HWND,
         undo_src_dir: Option<PathBuf>,
     ) -> Option<crate::application::job_manager::JobId> {
-        let label = state.ui.current_op_label.take();
         let src_dir = undo_src_dir;
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer {
@@ -139,37 +157,31 @@ impl FileOperationController {
                 dest_dir: target_dir.clone(),
                 src_dir,
             };
-        let job_id = state.services.job_manager.as_ref().and_then(|jm| {
-            if is_move {
-                jm.request_move_items(
-                    paths,
-                    names,
-                    src_fs,
-                    target_dir,
-                    dest_fs,
-                    Some(window.into()),
-                )
-            } else {
-                jm.request_copy_items(
-                    paths,
-                    names,
-                    src_fs,
-                    target_dir,
-                    dest_fs,
-                    Some(window.into()),
-                )
-            }
-        });
-        if let Some(id) = job_id {
-            state.ui.processing_tasks_count += 1;
-            if let Some(label) = label {
-                state.ui.pending_op_labels.insert(id, label);
-            }
-            UndoController::register_forward_transfer(state, id, pending);
-            StatusUiController::update_status_bar(state);
-            Self::refresh_active_dialog_label(state);
-        }
-        job_id
+        Self::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardTransfer(pending)),
+            |jm| {
+                if is_move {
+                    jm.request_move_items(
+                        paths,
+                        names,
+                        src_fs,
+                        target_dir,
+                        dest_fs,
+                        Some(window.into()),
+                    )
+                } else {
+                    jm.request_copy_items(
+                        paths,
+                        names,
+                        src_fs,
+                        target_dir,
+                        dest_fs,
+                        Some(window.into()),
+                    )
+                }
+            },
+        )
     }
 
     /// delete を投入し、Undo 基盤（#563）へ `ForwardDelete` 文脈を登録する。完了通知の
@@ -177,7 +189,7 @@ impl FileOperationController {
     ///
     /// `permanent` が true の恒久削除（#862）はごみ箱内パスが生まれず復元できないため、
     /// `ForwardDelete` 文脈を登録せず Undo 履歴にも積まない。
-    pub(super) fn submit_delete(
+    pub(in crate::presentation::windows::window_state) fn submit_delete(
         state: &mut WindowState,
         paths: Vec<PathBuf>,
         names: Vec<String>,
@@ -185,30 +197,20 @@ impl FileOperationController {
         window: HWND,
         permanent: bool,
     ) {
-        let label = state.ui.current_op_label.take();
         let pending = crate::presentation::windows::window_state::undo_controller::PendingDelete {
             fs: active_fs.clone(),
             paths: paths.clone(),
             names: names.clone(),
         };
-        let job_id = state.services.job_manager.as_ref().and_then(|jm| {
+        // 恒久削除（#862）はごみ箱内パスが生まれず復元できないため文脈を登録しない。
+        let ctx = (!permanent).then(|| JobHistoryContext::ForwardDelete(pending));
+        let _ = Self::with_job_manager_history(state, ctx, |jm| {
             if permanent {
                 jm.request_delete_items_permanently(paths, names, active_fs, Some(window.into()))
             } else {
                 jm.request_delete_items(paths, names, active_fs, Some(window.into()))
             }
         });
-        if let Some(id) = job_id {
-            state.ui.processing_tasks_count += 1;
-            if let Some(label) = label {
-                state.ui.pending_op_labels.insert(id, label);
-            }
-            if !permanent {
-                UndoController::register_forward_delete(state, id, pending);
-            }
-            StatusUiController::update_status_bar(state);
-            Self::refresh_active_dialog_label(state);
-        }
     }
 
     pub(super) fn get_selected_paths(state: &WindowState) -> Vec<PathBuf> {
@@ -950,26 +952,16 @@ impl FileOperationController {
         undo: BatchRenameUndo,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     ) {
-        let label = state.ui.current_op_label.take();
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingBatchRename {
                 fs: active_fs.clone(),
                 undo,
             };
-        let job_id = state
-            .services
-            .job_manager
-            .as_ref()
-            .and_then(|jm| jm.request_batch_rename(plan, active_fs));
-        if let Some(id) = job_id {
-            state.ui.processing_tasks_count += 1;
-            if let Some(label) = label {
-                state.ui.pending_op_labels.insert(id, label);
-            }
-            UndoController::register_forward_batch_rename(state, id, pending);
-            StatusUiController::update_status_bar(state);
-            Self::refresh_active_dialog_label(state);
-        }
+        let _ = Self::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardBatchRename(pending)),
+            |jm| jm.request_batch_rename(plan, active_fs),
+        );
     }
 
     /// アクティブペインを転送ソース FS として解決する（#657 レビュー）。
@@ -2878,7 +2870,9 @@ impl FileOperationController {
             );
         }
 
-        Self::refresh_ui_after_op(state, window);
+        // ここは同期実行の後始末で、完了通知（job_id / op_type）を持たない経路。
+        // ツリー由来の投入記録は消費しない（対応するジョブの完了で消費される）。
+        Self::refresh_ui_after_op(state, window, None);
     }
 }
 
