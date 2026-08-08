@@ -24,7 +24,7 @@
 //! ときだけ、その行の正規 URL を 1 つ組んでハッシュを 1 回引く。
 //!
 //! 正規 URL の導出を装飾器の中で行うのは、**付与側と同じ関数**
-//! （[`item_canonical_url`](crate::application::navigator::item_canonical_url)）を通すため。
+//! （[`item_identity_key`](crate::application::navigator::item_identity_key)）を通すため。
 //! 事前計算した表を渡す形にすると、その表を組む側が導出をもう 1 か所持つことになり、
 //! フラット ID のクラウド（#774）のような例外を片方だけ取りこぼす。
 //!
@@ -41,7 +41,7 @@ use windows::Win32::Foundation::COLORREF;
 use crate::application::item_model::{
     ItemRoles, OverlayCorner, OverlayKind, RowDecorator, RowOverlay,
 };
-use crate::application::navigator::item_canonical_url;
+use crate::application::navigator::item_identity_key;
 use crate::application::tag_manager::TagManager;
 use crate::domain::config::AppConfig;
 use crate::domain::file_system::{FileItem, FileType};
@@ -163,7 +163,7 @@ impl RowDecorator for TagDecorator {
         if store.is_empty() {
             return;
         }
-        let Some(key) = item_canonical_url(&self.dir, item) else {
+        let Some(key) = item_identity_key(&self.dir, item) else {
             return; // セクション見出しの配下など、覚えられない場所。
         };
         let tags = store.tags_for(&key);
@@ -291,7 +291,7 @@ mod tests {
         let store = Arc::new(TagManager::new());
         let red = store.create("作業中", TagColor::Red).id;
         let blue = store.create("あとで読む", TagColor::Blue).id;
-        let key = item_canonical_url(&dir(), &item("a.txt")).expect("導出できる");
+        let key = item_identity_key(&dir(), &item("a.txt")).expect("導出できる");
         store.assign(&key, &red);
         store.assign(&key, &blue);
         let state = TagState::new(store.clone());
@@ -453,7 +453,7 @@ mod tests {
             0,
         );
         // 付与側と同じ導出。
-        let key = item_canonical_url(&gdrive, &item).expect("Google Drive の項目");
+        let key = item_identity_key(&gdrive, &item).expect("Google Drive の項目");
         store.assign(&key, &tag);
 
         let state = TagState::new(store);

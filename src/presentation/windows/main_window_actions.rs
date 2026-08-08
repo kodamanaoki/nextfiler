@@ -123,8 +123,11 @@ fn tags_submenu(
         // 理由が分からない。
         builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
     } else {
+        // 選択項目のキーは**ここで 1 回だけ**求める。タグごとに求め直すと選択数 × タグ数の
+        // 導出になり、大きなフォルダーで全選択して右クリックすると体感で止まる。
+        let keys = TagController::selected_keys(state);
         for (index, tag) in tags[..shown].iter().enumerate() {
-            let checked = TagController::all_selected_have(state, &tag.id);
+            let checked = TagController::all_have(state, &keys, &tag.id);
             builder = builder.add_check_item(menu::TAG_CMD_FIRST + index, &tag.name, checked, true);
         }
     }

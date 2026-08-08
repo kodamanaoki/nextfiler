@@ -12,7 +12,7 @@
 //! チェック）なので、見えている状態と押した結果が一致する。
 
 use super::WindowState;
-use crate::application::navigator::item_canonical_url;
+use crate::application::navigator::item_identity_key;
 use crate::domain::tag::{Tag, TagId, TagStore};
 use windows::Win32::Foundation::HWND;
 
@@ -32,18 +32,22 @@ impl TagController {
             .unwrap_or_default()
     }
 
-    /// アクティブペインで選択中の項目の正規 URL 一覧（重複なし・選択順）。
+    /// アクティブペインで選択中の項目のタグキー一覧（重複なし・選択順）。
     ///
-    /// 導出は付与側・表示側と共通の
-    /// [`item_canonical_url`](crate::application::navigator::item_canonical_url)。覚えられない
+    /// 導出は表示側（`TagDecorator`）と共通の
+    /// [`item_identity_key`](crate::application::navigator::item_identity_key)。覚えられない
     /// 場所（セクション見出しの配下など）の項目は落ちる。
+    ///
+    /// **1 回のメニュー構築につき 1 回だけ呼ぶこと。** 選択項目ごとにキーを組み直すので、
+    /// タグの件数ぶん呼び直すと選択数 × タグ数の導出になる（大きなフォルダーで全選択して
+    /// 右クリックすると体感で止まる）。
     pub fn selected_keys(state: &WindowState) -> Vec<String> {
         let idx = state.ui.pane_manager.active_pane_index;
         let pane = &state.ui.pane_manager.panes[idx];
         let current = pane.get_current_path().clone();
         let mut keys: Vec<String> = Vec::new();
         for item in pane.get_selected_file_items() {
-            if let Some(key) = item_canonical_url(&current, &item)
+            if let Some(key) = item_identity_key(&current, &item)
                 && !keys.contains(&key)
             {
                 keys.push(key);
@@ -52,14 +56,16 @@ impl TagController {
         keys
     }
 
-    /// 選択の**全部**に `tag` が付いているか（メニューのチェック状態）。
+    /// `keys` の**全部**に `tag` が付いているか（メニューのチェック状態）。
     ///
-    /// 選択が空なら偽。空を真にすると、何も選んでいないのに全項目チェック済みに見える。
-    pub fn all_selected_have(state: &WindowState, tag: &TagId) -> bool {
+    /// `keys` が空なら偽。空を真にすると、何も選んでいないのに全項目チェック済みに見える。
+    ///
+    /// キーを引数で受けるのは、メニュー構築が [`selected_keys`](Self::selected_keys) を
+    /// 1 回だけ呼んで使い回すため（上記の理由）。
+    pub fn all_have(state: &WindowState, keys: &[String], tag: &TagId) -> bool {
         let Some(store) = state.ui.tags.store() else {
             return false;
         };
-        let keys = Self::selected_keys(state);
         !keys.is_empty()
             && keys
                 .iter()

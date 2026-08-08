@@ -60,6 +60,37 @@ fn is_section_listing(current: &VirtualPath) -> bool {
         if super::is_section_root(&p.to_string_lossy()))
 }
 
+/// 一覧の 1 項目を、**アイテムの同一性**を表すキーへ直す（#1317）。導出できない場所なら `None`。
+///
+/// タグの付与先はこちらを使う。[`item_canonical_url`] との違いはフラット ID のクラウド
+/// （Google Drive / Box）だけで、そこでは**その項目自身の不透明 ID** をキーにする。
+///
+/// # なぜ「行ける場所」と分けるのか
+///
+/// ピン留め（#657）が欲しいのは**そこへ行ける表現**なので、Google Drive の正規 URL は
+/// `gdrive://root:Google%20Drive/abc123:報告書` のように祖先と表示名を連ねた形になる。これを
+/// タグのキーに使うと、**ファイルを 1 回リネームしただけでキーが変わり、付けたタグが黙って
+/// 外れる**（移動でも同じ）。検索結果の一覧では項目が `gdrive://abc123` の形で届くため、
+/// 同じファイルなのに通常閲覧時と別のキーになる、という食い違いも出る。
+///
+/// 不透明 ID はそのファイル自身を指し、名前にも置き場所にも依らない。タグが欲しいのは
+/// まさにその同一性なので、こちらを採る。
+///
+/// ローカル・その他の FS では [`item_canonical_url`] と同じ値になる（パスが同一性そのもの）。
+/// そちらの移動追従は #1319 が扱う。
+pub fn item_identity_key(current: &VirtualPath, item: &FileItem) -> Option<String> {
+    if matches!(
+        current,
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+    ) {
+        // `item.path` は `gdrive://{id}` / `box://{id}`。表示名セグメントを持たないので、
+        // `from_string` → `to_canonical_url` の往復で ID だけの正規形に落ちる。合成一覧
+        // （検索結果）から来た同じ項目も、この経路で同じ文字列になる。
+        return Some(VirtualPath::from_string(&item.path.to_string_lossy()).to_canonical_url());
+    }
+    item_canonical_url(current, item)
+}
+
 /// フラット ID のクラウド（Google Drive / Box）で、`item.path` の ID から子パスを組む。
 ///
 /// child を組めない（カレントがそのサービスのパスでない等）ときは `item.path` をそのまま
@@ -147,6 +178,58 @@ mod tests {
         };
         let url = item_canonical_url(&current, &item("report.docx", "box://99887")).expect("Box");
         assert!(url.contains("99887"), "{url}");
+    }
+
+    /// タグのキー（#1317）は、フラット ID のクラウドでは**項目自身の ID だけ**になる。
+    ///
+    /// 「行ける場所」（表示名を連ねた形）をキーにすると、ファイルをリネームした瞬間にキーが
+    /// 変わって付けたタグが黙って外れる。検索結果から来た同じ項目とも食い違う。
+    #[test]
+    fn the_tag_key_of_a_flat_id_cloud_item_is_just_its_id() {
+        let browsing = VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        };
+        let it = item("報告書.docx", "gdrive://abc123");
+
+        let navigable = item_canonical_url(&browsing, &it).expect("行ける場所");
+        let identity = item_identity_key(&browsing, &it).expect("同一性キー");
+        assert_ne!(navigable, identity, "2 つは別物であるべき");
+        assert_eq!(identity, "gdrive://abc123");
+
+        // リネーム後も同じキー。「行ける場所」のほうは変わってしまう。
+        let renamed = item("最終報告書.docx", "gdrive://abc123");
+        assert_eq!(
+            item_identity_key(&browsing, &renamed).as_deref(),
+            Some("gdrive://abc123")
+        );
+        assert_ne!(
+            item_canonical_url(&browsing, &renamed).as_deref(),
+            Some(navigable.as_str())
+        );
+
+        // 検索結果から来た同じ項目とも一致する。
+        let search = VirtualPath::from_string("search://gdrive://root?q=report");
+        assert_eq!(
+            item_identity_key(&search, &it).as_deref(),
+            Some("gdrive://abc123")
+        );
+
+        // Box も同じ規則。
+        let box_dir = VirtualPath::Box {
+            segments: vec![("0".into(), "Box".into())],
+        };
+        assert_eq!(
+            item_identity_key(&box_dir, &item("report.docx", "box://99887")).as_deref(),
+            Some("box://99887")
+        );
+    }
+
+    /// ローカルではタグのキーと「行ける場所」は同じ（パスが同一性そのもの）。
+    #[test]
+    fn the_tag_key_of_a_local_item_matches_its_location() {
+        let dir = physical(r"C:\work");
+        let it = item("a.txt", r"C:\work\a.txt");
+        assert_eq!(item_identity_key(&dir, &it), item_canonical_url(&dir, &it));
     }
 
     /// セクション見出しの配下は導出できない。個別列挙ではなくレジストリへ委ねているので、
