@@ -12,7 +12,23 @@
 //! 従来どおり不透明に描ける。
 //!
 //! テキストだけは GDI の `DrawTextW` がアルファ 0 を残して消えるため、トップダウン DIB 前提で
-//! アルファ付き描画を行う `DrawThemeTextEx(DTT_COMPOSITED)` を [`draw_composited_text`] で使う。
+//! アルファ付き描画を行う `DrawThemeTextEx(DTT_COMPOSITED)` を [`TextTheme::draw`] で使う。
+//!
+//! # どの描画がアルファを書くか
+//!
+//! **「HDC 経由の描画はアルファを書かない」は GDI だけの話で、GDI+ には当てはまらない。**
+//! 両者を混同すると、要らない `opacify_round_rect` を足したり、逆に要る箇所で落としたりする。
+//! 実測（`tests` の 3 本が固定している）:
+//!
+//! | 描画 | アルファ |
+//! | --- | --- |
+//! | GDI の `FillRect` / `DrawTextW` | **書かない**（0 のまま＝Mica 側で消える） |
+//! | GDI+ の塗り（[`AaCanvas`](crate::presentation::gdiplus::AaCanvas)） | 書く。半透明で塗れば**前乗算**の BGRA になる |
+//! | `DrawThemeTextEx(DTT_COMPOSITED)` | 書く |
+//!
+//! したがって [`opacify_round_rect`](GlassBuffer::opacify_round_rect) が要るのは GDI 経路だけ。
+//! hover のフェード（#682）が GDI+ のアルファ塗りで済むのもこのため — わざわざ 255 で塗り潰すと、
+//! フェードの途中で背後の Mica が隠れて「不透明な島が明滅する」見え方になる。
 
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -34,8 +50,8 @@ pub struct GlassBuffer {
     width: i32,
     height: i32,
     /// DIB のピクセル先頭（トップダウン BGRA、行ストライド = `width * 4`）。
-    /// GDI/GDI+ の HDC 経由描画はアルファを書かないため、[`opacify_round_rect`](Self::opacify_round_rect)
-    /// で不透明にしたい領域のアルファをここへ直接 255 に書き込む。
+    /// GDI の HDC 経由描画はアルファを書かないため、[`opacify_round_rect`](Self::opacify_round_rect)
+    /// で不透明にしたい領域のアルファをここへ直接 255 に書き込む（GDI+ の塗りは自分で書くので不要）。
     bits: *mut u8,
 }
 
@@ -94,10 +110,12 @@ impl GlassBuffer {
 
     /// `rect`（角丸半径 `radius`）の内側の全ピクセルのアルファを 255 にして不透明化する。
     ///
-    /// GDI / GDI+ の `HDC` 経由描画は 32bpp DIB のアルファを書かず 0 のまま残すため、延長
-    /// フレーム（Mica）上ではその塗りが DWM に透明扱いされて消える。**不透明の島**として
-    /// 見せたい領域は描画後にここでアルファを立てる。角丸の 4 隅（半径の外側）は 0 のまま
+    /// GDI（`FillRect` / `DrawTextW`）の `HDC` 経由描画は 32bpp DIB のアルファを書かず 0 のまま
+    /// 残すため、延長フレーム（Mica）上ではその塗りが DWM に透明扱いされて消える。**不透明の島**
+    /// として見せたい領域は描画後にここでアルファを立てる。角丸の 4 隅（半径の外側）は 0 のまま
     /// 残すので、島の周りは Mica が透ける。
+    ///
+    /// **GDI+ の塗りには要らない**（あちらは自分でアルファを書く。モジュール doc の表を参照）。
     ///
     /// # Safety
     /// `begin` で得た有効なバッファに対してのみ呼ぶこと。
@@ -244,5 +262,103 @@ impl Drop for TextTheme {
                 let _ = CloseThemeData(self.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::gdiplus::{self, AaCanvas};
+
+    /// バッファの (x, y) の BGRA を読む。
+    unsafe fn pixel(buf: &GlassBuffer, x: i32, y: i32) -> (u8, u8, u8, u8) {
+        let off = ((y * buf.width + x) * 4) as usize;
+        unsafe {
+            (
+                *buf.bits.add(off),
+                *buf.bits.add(off + 1),
+                *buf.bits.add(off + 2),
+                *buf.bits.add(off + 3),
+            )
+        }
+    }
+
+    const RED: COLORREF = COLORREF(0x00_00_00_FF);
+    const FULL: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 16,
+        bottom: 16,
+    };
+
+    /// **GDI+ は 32bpp DIB のアルファを前乗算で書く。** hover のフェード（#682）が Mica 帯の上で
+    /// 成立する前提そのもので、崩れると「フェード中だけ帯が透ける／消える」形で壊れる。
+    ///
+    /// 前乗算（`RGB = 色 × α`）であることまで確かめるのは、`commit` した DIB を DWM が
+    /// 前乗算 BGRA として合成するため。非前乗算だと半透明の間だけ色が明るく浮く。
+    #[test]
+    fn gdiplus_writes_premultiplied_alpha_into_the_glass_buffer() {
+        let token = gdiplus::startup();
+        for alpha in [0x40u8, 0x80, 0xC0, 0xFF] {
+            // Mica の地はアルファ 0。まっさらなバッファへ 1 回だけ塗る。
+            let buf = unsafe { GlassBuffer::begin(HDC::default(), 16, 16) }.expect("DIB");
+            {
+                let canvas = AaCanvas::new(buf.hdc()).expect("gdi+");
+                canvas.fill_round_rect_alpha(FULL, 0, RED, alpha);
+            }
+            let (b, g, r, a) = unsafe { pixel(&buf, 8, 8) };
+            unsafe { buf.commit(HDC::default()) };
+            assert_eq!(a, alpha, "アルファが書かれていない（alpha={alpha:#04X}）");
+            assert_eq!(r, alpha, "R が前乗算されていない（255 × α/255 = α）");
+            assert_eq!((b, g), (0, 0));
+        }
+        if let Some(t) = token {
+            gdiplus::shutdown(t);
+        }
+    }
+
+    /// 不透明な GDI+ 塗りはアルファ 255 を書く。#682 でフェードを入れる前後で、収束状態の
+    /// ピクセルが変わらないことの根拠（`fill_round_rect_alpha(.., 255)` も同じ結果になる）。
+    #[test]
+    fn an_opaque_gdiplus_fill_is_fully_opaque_either_way() {
+        let token = gdiplus::startup();
+        for use_alpha_api in [false, true] {
+            let buf = unsafe { GlassBuffer::begin(HDC::default(), 16, 16) }.expect("DIB");
+            {
+                let canvas = AaCanvas::new(buf.hdc()).expect("gdi+");
+                if use_alpha_api {
+                    canvas.fill_round_rect_alpha(FULL, 0, RED, 0xFF);
+                } else {
+                    canvas.fill_round_rect(FULL, 0, RED);
+                }
+            }
+            let p = unsafe { pixel(&buf, 8, 8) };
+            unsafe { buf.commit(HDC::default()) };
+            assert_eq!(p, (0, 0, 255, 255), "use_alpha_api={use_alpha_api}");
+        }
+        if let Some(t) = token {
+            gdiplus::shutdown(t);
+        }
+    }
+
+    /// 対照: **プレーン GDI はアルファを書かない**（0 のまま＝Mica 側では透明に扱われて消える）。
+    /// [`opacify_round_rect`](GlassBuffer::opacify_round_rect) が要るのはこちらの経路だけで、
+    /// GDI+ の塗りには要らない。両者を 1 本のテストで並べて取り違いを防ぐ。
+    #[test]
+    fn plain_gdi_leaves_the_alpha_channel_untouched() {
+        let buf = unsafe { GlassBuffer::begin(HDC::default(), 16, 16) }.expect("DIB");
+        unsafe {
+            let brush = windows::Win32::Graphics::Gdi::CreateSolidBrush(RED);
+            let _ = windows::Win32::Graphics::Gdi::FillRect(buf.hdc(), &FULL, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        let (b, g, r, a) = unsafe { pixel(&buf, 8, 8) };
+        assert_eq!((b, g, r), (0, 0, 255), "色は書かれる");
+        assert_eq!(a, 0, "アルファは 0 のまま");
+
+        // opacify_round_rect を通せば不透明になる。
+        unsafe { buf.opacify_round_rect(FULL, 0) };
+        assert_eq!(unsafe { pixel(&buf, 8, 8) }.3, 0xFF);
+        unsafe { buf.commit(HDC::default()) };
     }
 }
