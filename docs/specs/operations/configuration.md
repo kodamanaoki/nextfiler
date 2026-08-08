@@ -632,12 +632,23 @@ load 時、ファイル読み込み・TOML パース・デシリアライズの�
 > 走査順に意味を持たせないため、同じ config セクションを触るパネルは clone-modify-write する
 > 規約になっている（[3.3](#33-保存フロー)）。
 
-**カテゴリの追加は `CATEGORIES` へ 1 エントリ足すだけ**で済む。エントリは
-`{ id, i18n_key, parent, make_panel }` を持ち、`settings_dialog.rs` の共通走査が
+エントリは `{ id, i18n_key, parent, make_panel }` を持ち、`settings_dialog.rs` の共通走査が
 コンテナ生成・ツリー挿入（`parent` の `id` 参照で親子を解決）・子を持つノードの展開・
 パネル `Vec` の構築をまとめて行う。親は自身より前に定義する（挿入が 1 パスのため。
 `category.rs` の `parent_ids_exist_and_precede_children` が保証する）。
 `make_panel: None` はコントロールを持たないグルーピング用の親カテゴリで、`EmptyPanel` になる。
+
+カテゴリを足す手順は次の 3 つ:
+
+1. `settings_dialog/panel_xxx.rs` を作る（`SettingsPanel` 実装 + `create`）。
+2. `settings_dialog.rs` へ `pub mod panel_xxx;` を足す。
+3. `CATEGORIES` へエントリを 1 つ足す。
+
+> 1 と 2 は Rust のファイル宣言そのもので、**抜ければコンパイルエラーになる**
+> （`super::panel_xxx` が解決できない）。パネルを持たないグルーピング用カテゴリなら 3 だけで済む。
+> 対して**ツリー上の位置・パネル index・展開・`write_to_config` の走査順は 3 だけで決まる**——
+> これらは以前は複数箇所へ手書きされ、食い違っても**コンパイルは通ってしまう**（ツリーのノードが
+> 別のパネルを開く等）のが #791 の解消対象だった。
 
 各パネルは右ペインに重ねて生成され、選択中のものだけを `ShowWindow` で表示する。
 レイアウト定数（ダイアログサイズ・左ペイン幅など）は `layout.rs` に集約され、DPI に応じてスケールする。
