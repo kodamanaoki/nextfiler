@@ -34,6 +34,12 @@ use std::sync::{Arc, Mutex};
 pub struct FolderExistenceState {
     /// 確認中のペイン。同じペインへ重複してワーカーを起こさないための印。
     in_flight: Arc<Mutex<HashSet<usize>>>,
+    /// 進行中の確認に阻まれて**起こせなかった**要求のペイン（#1310 レビュー P2）。
+    ///
+    /// 周期タイマーを持つローカルは次の 1 秒で拾い直せるので印は要らない。監視を持たない FS は
+    /// 「列挙が終わった直後の 1 回」しか機会が無いため、そこで弾かれた要求を覚えておかないと
+    /// **二度と確かめられない**。引換券が空いたとき（結果を受け取ったとき）に拾い直す。
+    pending: Arc<Mutex<HashSet<usize>>>,
 }
 
 /// 進行中の確認 1 件を表す引換券。**`Drop` で印が下りる。**
@@ -86,6 +92,32 @@ pub(crate) fn begin_probe(
 pub(crate) fn is_in_flight(state: &FolderExistenceState, pane_index: usize) -> bool {
     state
         .in_flight
+        .lock()
+        .map(|set| set.contains(&pane_index))
+        .unwrap_or(false)
+}
+
+/// 起こせなかった確認要求を覚えておく（#1310 レビュー P2）。
+pub(crate) fn mark_pending(state: &FolderExistenceState, pane_index: usize) {
+    if let Ok(mut set) = state.pending.lock() {
+        set.insert(pane_index);
+    }
+}
+
+/// 覚えていた要求を **1 回だけ**取り出す。真なら呼び出し側が確認を起こし直す。
+pub(crate) fn take_pending(state: &FolderExistenceState, pane_index: usize) -> bool {
+    state
+        .pending
+        .lock()
+        .map(|mut set| set.remove(&pane_index))
+        .unwrap_or(false)
+}
+
+/// 起こせなかった要求が覚えられているか（テスト用の観測点）。
+#[cfg(test)]
+pub(crate) fn is_pending(state: &FolderExistenceState, pane_index: usize) -> bool {
+    state
+        .pending
         .lock()
         .map(|set| set.contains(&pane_index))
         .unwrap_or(false)

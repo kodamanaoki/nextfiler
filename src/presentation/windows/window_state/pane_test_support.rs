@@ -568,6 +568,23 @@ pub(crate) fn existence_probe_in_flight(state: &WindowState, pane_index: usize) 
     super::folder_existence::is_in_flight(&state.ui.folder_existence, pane_index)
 }
 
+/// ペイン `pane_index` の「起こせなかった確認要求」が覚えられているか（#1310 レビュー P2）。
+pub(crate) fn existence_probe_pending(state: &WindowState, pane_index: usize) -> bool {
+    super::folder_existence::is_pending(&state.ui.folder_existence, pane_index)
+}
+
+/// 存在確認の引換券を**テストが握る**（＝そのペインの確認が進行中の状態を作る）。
+///
+/// ワーカーを起こさずに「進行中」を作れるので、後から来る確認要求が弾かれる経路を競合なしに
+/// 再現できる。返り値を落とすと印が下りる。
+pub(crate) fn hold_existence_ticket(state: &WindowState, pane_index: usize) -> impl Drop + use<> {
+    let mut held = None;
+    super::folder_existence::begin_probe(&state.ui.folder_existence, pane_index, |t| {
+        held = Some(t);
+    });
+    held.expect("確認が進行中でなければ引換券は取れる")
+}
+
 /// ペイン 0 を Google Drive の `segments` 表示にし、`fs` を現在の FS に据える。
 /// あわせてルーターの `gdrive://` 解決先も同じ FS にする（実機のログイン済み状態に相当）。
 pub(crate) fn show_gdrive_folder(

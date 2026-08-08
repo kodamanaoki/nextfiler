@@ -350,6 +350,7 @@ impl DirWatcherController {
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, post_app_message,
         };
+        use crate::presentation::windows::window_state::folder_existence;
 
         // ローカル表示は周期タイマー（`check_panes_self_deletion`）の担当。二重に確かめない。
         if DirWatcherController::watched_local_path(state, pane_index).is_some() {
@@ -370,38 +371,41 @@ impl DirWatcherController {
 
         let hwnd_raw = window.0 as isize;
         let mut started = false;
-        crate::presentation::windows::window_state::folder_existence::begin_probe(
-            &state.ui.folder_existence,
-            pane_index,
-            |ticket| {
-                let spawned = std::thread::Builder::new()
-                    .name("nf-folder-exists".to_string())
-                    .spawn(move || {
-                        // 祖先探索も含めてワーカー側で済ませる。祖先 1 段ごとにサービスへ 1 往復
-                        // するので、UI スレッドへ戻してからでは遅い。
-                        let fallback =
-                            DirWatcherController::probe_fallback_vpath(fs.as_ref(), &current);
-                        // 先に印を下ろす。UI が結果を受けて次の確認を起こせるようにしてから通知する。
-                        drop(ticket);
-                        if hwnd_raw != 0 {
-                            post_app_message(
-                                HWND(hwnd_raw as *mut _),
-                                AppMessage::FolderExistenceProbed {
-                                    pane_index,
-                                    path: current,
-                                    fallback,
-                                },
-                            );
-                        }
-                    });
-                // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路なので
-                // プロセスごと落ちる）。`Builder` で受けて次の列挙完了に委ねる。
-                match spawned {
-                    Ok(_) => started = true,
-                    Err(e) => log::warn!("Failed to spawn folder existence probe: {e}"),
-                }
-            },
-        );
+        folder_existence::begin_probe(&state.ui.folder_existence, pane_index, |ticket| {
+            let spawned = std::thread::Builder::new()
+                .name("nf-folder-exists".to_string())
+                .spawn(move || {
+                    // 祖先探索も含めてワーカー側で済ませる。祖先 1 段ごとにサービスへ 1 往復
+                    // するので、UI スレッドへ戻してからでは遅い。
+                    let fallback =
+                        DirWatcherController::probe_fallback_vpath(fs.as_ref(), &current);
+                    // 先に印を下ろす。UI が結果を受けて次の確認を起こせるようにしてから通知する。
+                    drop(ticket);
+                    if hwnd_raw != 0 {
+                        post_app_message(
+                            HWND(hwnd_raw as *mut _),
+                            AppMessage::FolderExistenceProbed {
+                                pane_index,
+                                path: current,
+                                fallback,
+                            },
+                        );
+                    }
+                });
+            // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路なので
+            // プロセスごと落ちる）。`Builder` で受けて次の列挙完了に委ねる。
+            match spawned {
+                Ok(_) => started = true,
+                Err(e) => log::warn!("Failed to spawn folder existence probe: {e}"),
+            }
+        });
+        if !started {
+            // ここまで来て起こせなかったのは「同じペインの確認が既に進行中」か「スレッドを
+            // 起こせなかった」のどちらか。**要求を落としたままにしない**（レビュー P2）。
+            // 監視を持たない FS には周期タイマーが無いので、この 1 回を逃すと二度と確かめ
+            // られない。引換券が空く瞬間（[`Self::handle_existence_probed`]）に拾い直す。
+            folder_existence::mark_pending(&state.ui.folder_existence, pane_index);
+        }
         started
     }
 
@@ -425,6 +429,13 @@ impl DirWatcherController {
     ///
     /// 同定は canonical URL で行う。`VirtualPath` / `PathBuf` の直接比較はドライブ相対表記や
     /// フラット ID の表記ゆれで取りこぼす（#958 / #1164）。
+    ///
+    /// **結果は捨てても、確認の要求は捨てない**（レビュー P2）。ここは引換券が空いた直後に呼ばれる
+    /// 唯一の UI スレッド地点なので、進行中の確認に阻まれて起こせなかった要求
+    /// （`folder_existence::mark_pending`）を拾い直す場所も兼ねる。監視を持たない FS には周期
+    /// タイマーが無いため、ここで拾わないとその場所は二度と確かめられない — タブ切替は
+    /// `NavKind::Replace` の再列挙を起こす（`tab_ops::switch_tab`）ので、確認中のタブ切替で
+    /// 現実に踏む。
     pub fn handle_existence_probed(
         state: &mut WindowState,
         window: HWND,
@@ -432,15 +443,26 @@ impl DirWatcherController {
         path: VirtualPath,
         fallback: Option<VirtualPath>,
     ) {
-        if fallback.is_none() {
+        use crate::presentation::windows::window_state::folder_existence;
+
+        let probed_current = DirWatcherController::current_pane_path(state, pane_index)
+            .is_some_and(|current| current.to_canonical_url() == path.to_canonical_url());
+
+        if probed_current {
+            // 今の場所を確かめた結果。取りこぼした要求はもう意味を持たないので印を落とす
+            // （落とさないと、確認済みの場所へ無駄な往復をもう 1 回投げることになる）。
+            folder_existence::take_pending(&state.ui.folder_existence, pane_index);
+            if fallback.is_some() {
+                DirWatcherController::apply_fallback(state, window, pane_index, || fallback);
+            }
             return;
         }
-        let moved_away = DirWatcherController::current_pane_path(state, pane_index)
-            .is_none_or(|current| current.to_canonical_url() != path.to_canonical_url());
-        if moved_away {
-            return;
+
+        // 確認中に移動していた。結果は捨てるが、移動先の確認が「既に確認中」で弾かれていたなら
+        // ここで起こし直す。
+        if folder_existence::take_pending(&state.ui.folder_existence, pane_index) {
+            DirWatcherController::begin_existence_probe(state, window, pane_index);
         }
-        DirWatcherController::apply_fallback(state, window, pane_index, || fallback);
     }
 
     /// `AppMessage::FsChanged` 受信時にペインの監視イベントをドレインし、リストへ差分適用する (#548)。
@@ -1532,5 +1554,108 @@ mod tests {
             !in_flight_listing(&state),
             "確認中に移動していれば結果は捨てるべき（末尾 ID だけを見ると取り違える）"
         );
+    }
+
+    /// **進行中の確認に阻まれて起こせなかった要求を落とさない**（レビュー P2）。
+    ///
+    /// 引換券は `pane_index` だけをキーにしているので、タブ A の確認中に同じペインでタブ B へ
+    /// 切り替わると、B の `Replace` 列挙が完了しても確認が起動されない。そのあと A の結果は
+    /// パス不一致で捨てられ、非ローカルには周期タイマーも無いため **B は二度と確かめられない**
+    /// ——Google Drive なら削除済みフォルダーが空のまま居座る。
+    ///
+    /// 引換券が空く瞬間（結果の受け取り）に拾い直すこと、そのとき確かめるのが**移動先**の場所で
+    /// あることを見る。
+    #[test]
+    fn a_probe_request_refused_while_another_is_in_flight_is_re_armed() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            existence_probe_pending, hold_existence_ticket,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        // 移動先（タブ B 相当）の場所。`id9` が消えている＝確かめれば祖先へ移るべき場所。
+        let elsewhere = gd_path(&[
+            ("root", "Google Drive"),
+            ("id1", "Folder1"),
+            ("id9", "Gone"),
+        ]);
+        let (fs, rx, _gate) = probing_fs(&["id9"]);
+        show_gdrive_folder(&mut state, FOLDER3, fs);
+
+        // タブ A の確認が進行中（ワーカーは起こさず引換券だけ握る＝競合なしに再現できる）。
+        let ticket = hold_existence_ticket(&state, 0);
+
+        // ペインが B の場所へ移り、その `Replace` 完了が確認を起こそうとして弾かれる。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(elsewhere.clone());
+        assert!(
+            !DirWatcherController::begin_existence_probe(&mut state, window, 0),
+            "前提: 進行中の確認に阻まれて起こせない"
+        );
+        assert!(
+            existence_probe_pending(&state, 0),
+            "起こせなかった要求を覚えておくこと（ここで落とすと二度と確かめられない）"
+        );
+
+        // A の確認が終わり（引換券が空き）、その結果が届く。今の場所とは一致しないので捨てられる。
+        drop(ticket);
+        DirWatcherController::handle_existence_probed(
+            &mut state,
+            window,
+            0,
+            gd_folder3(),
+            Some(gd_folder1()),
+        );
+
+        assert_eq!(
+            next_probe(&rx).path,
+            PathBuf::from("id9"),
+            "捨てた要求を拾い直し、**移動先**の場所を確かめること"
+        );
+        assert!(
+            !existence_probe_pending(&state, 0),
+            "拾い直した印は使い切る（溜め込まない）"
+        );
+    }
+
+    /// 逆向き: 今の場所を確かめた結果が届いたら、覚えていた要求は**用済みとして捨てる**。
+    /// 残すと、確認済みの場所へ無駄な往復をもう 1 回投げることになる。
+    #[test]
+    fn a_pending_request_is_dropped_once_the_current_place_was_probed() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            existence_probe_pending, hold_existence_ticket,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        // ゲートを握っておく。拾い直しが起きた場合はワーカーが引換券を握ったまま止まるので、
+        // 「起きていない」を引換券で競合なしに見分けられる（チャネルの空振りでは見られない）。
+        let (fs, _rx, gate) = probing_fs(&[]);
+        let held = gate.lock().unwrap();
+        show_gdrive_folder(&mut state, FOLDER3, fs);
+
+        let ticket = hold_existence_ticket(&state, 0);
+        assert!(!DirWatcherController::begin_existence_probe(
+            &mut state, window, 0
+        ));
+        assert!(existence_probe_pending(&state, 0), "前提: 印が立っている");
+
+        // 移動していない（確認したのは今いる `Folder3`）。健在だったので fallback は None。
+        drop(ticket);
+        DirWatcherController::handle_existence_probed(&mut state, window, 0, gd_folder3(), None);
+
+        assert!(
+            !existence_probe_pending(&state, 0),
+            "今の場所を確かめた結果が来たら印は落とす"
+        );
+        assert!(
+            !existence_probe_in_flight(&state, 0),
+            "拾い直しの確認を起こさない（印を落とすだけ）"
+        );
+        drop(held);
     }
 }
