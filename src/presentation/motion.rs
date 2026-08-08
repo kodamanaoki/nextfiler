@@ -1,8 +1,9 @@
 //! Fluent モーション（#682）。ホバー等の状態変化を即時切替ではなく短いフェードで繋ぐ。
 //!
 //! Win11 の Fluent は状態変化に固有の時間とイージングを定めている。ここにはその基準値と、
-//! Win32 から切り離した「進捗の計算」だけを置く。タイマー（`SetTimer`）と描画は各コントロールの
-//! 領分で、この module は HDC も HWND も触らない（＝単体テストで挙動を固定できる）。
+//! Win32 から切り離した「進捗の計算」だけを置く。この module 本体は HDC も HWND も触らない
+//! （＝単体テストで挙動を固定できる）。タイマーと再描画の配線は
+//! [`window_fade`]（窓ごと描き直すバー類の共通配線）と、部分再描画が要る一覧ビューの個別実装が持つ。
 //!
 //! # なぜ色を補間するのか（アルファ合成ではなく）
 //!
@@ -24,6 +25,10 @@
 //! - ハイコントラスト（#905）でも省く。HC の hover は「面」ではなく 1px 枠で表されるので、
 //!   枠の色を補間しても淡く現れる代わりに**違う色の枠**が出るだけでフェードにならない。
 //!   判定は [`fade_enabled`]。
+
+pub mod window_fade;
+
+pub use window_fade::WindowHoverFade;
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
@@ -190,14 +195,19 @@ pub struct HoverFade<K: Copy + PartialEq> {
 
 impl<K: Copy + PartialEq> Default for HoverFade<K> {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Copy + PartialEq> HoverFade<K> {
+    /// hover もフェードも無い初期状態。
+    pub const fn new() -> Self {
         Self {
             incoming: None,
             outgoing: None,
         }
     }
-}
 
-impl<K: Copy + PartialEq> HoverFade<K> {
     /// hover 対象を `key` へ移す。変化が無ければ `false`（呼び出し側は再描画もタイマーも不要）。
     ///
     /// 入場中・退場中どちらのキーも、今出ている濃さを始点にして向きだけを変える。0 から数え
@@ -288,6 +298,11 @@ pub struct FadeClock {
 }
 
 impl FadeClock {
+    /// 未計時の初期状態。
+    pub const fn new() -> Self {
+        Self { last: None }
+    }
+
     /// 計時を開始／再開する（タイマーを張るときに呼ぶ）。
     pub fn start(&mut self) {
         self.last = Some(Instant::now());
@@ -307,6 +322,12 @@ impl FadeClock {
     /// 計時を止める（タイマーを落とすときに呼ぶ）。
     pub fn stop(&mut self) {
         self.last = None;
+    }
+
+    /// 計時中か。呼び出し側が `SetTimer` / `KillTimer` を二重に発行しないための目印
+    /// （タイマーの有無を別のフラグで持つと、こちらとずれる）。
+    pub fn is_running(&self) -> bool {
+        self.last.is_some()
     }
 }
 

@@ -38,6 +38,15 @@ const SPINNER_TIMER_ID: usize = 1;
 /// ドラッグ中に帯の端で送り続ける（#1257）`SetTimer` の ID。
 const DRAG_SCROLL_TIMER_ID: usize = 2;
 
+/// タブ本体 / + / シェブロンの hover フェード（#682）を進める `SetTimer` の ID。
+const HOVER_FADE_TIMER_ID: usize = 3;
+
+/// × ボタンの hover フェード（#682）を進める `SetTimer` の ID。
+///
+/// タブ本体と分けるのは、× がタブの内側にあり**同時に hover する**ため
+/// （[`TabState::close_hover`](state::TabState::close_hover)）。
+const CLOSE_FADE_TIMER_ID: usize = 4;
+
 /// `WM_MOUSEWHEEL` の宛先が「カーソル下のタブバー」になるよう振り替える（#1257）。
 ///
 /// **メッセージループ（`MainWindow::run`）から毎メッセージ呼ぶ。** ホイールはフォーカスを持つ
@@ -189,6 +198,15 @@ impl TabControl {
                 // ドラッグ中の端送り（#1257）。ポインタが止まっていても進む。
                 WM_TIMER if wparam.0 == DRAG_SCROLL_TIMER_ID => {
                     event_handler::on_drag_scroll_tick(&mut *state_ptr, window);
+                    LRESULT(0)
+                }
+                // hover のフェードのコマ送り（#682）。
+                WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
+                    event_handler::on_hover_fade_tick(&mut *state_ptr, window);
+                    LRESULT(0)
+                }
+                WM_TIMER if wparam.0 == CLOSE_FADE_TIMER_ID => {
+                    event_handler::on_close_fade_tick(&mut *state_ptr, window);
                     LRESULT(0)
                 }
                 // スピナーのコマ送り（#679）。
@@ -346,10 +364,11 @@ impl TabControlOperation for TabControl {
             .state
             .selected_index
             .map(|sel| drag::follow_index(sel, from, to));
-        // 並べ替えでタブの位置が変わるので、押下もホバーも引き直させる。
+        // 並べ替えでタブの位置が変わるので、押下もホバーも引き直させる。hover のキーは
+        // 表示順 index なので、フェード（#682）も残すと**別のタブ**が光りながら消える。
         self.forget_press();
-        self.state.hovered_tab_index = None;
-        self.state.hovered_close_index = None;
+        self.state.hover.clear(self.handle);
+        self.state.close_hover.clear(self.handle);
         self.update_layout();
         // 動かしたタブは見えるところへ（#1257）。端まで運んで落としたタブが、離した途端に
         // 窓の外へ消えては何が起きたか分からない。
@@ -450,6 +469,12 @@ impl Drop for TabControl {
             }
             self.state.spinner_timer = false;
         }
+        // hover のフェード（#682）のタイマーも落とす。
+        self.state.hover.stop(self.handle);
+        self.state.close_hover.stop(self.handle);
+        // hover のフェード（#682）のタイマーも落とす。
+        self.state.hover.stop(self.handle);
+        self.state.close_hover.stop(self.handle);
         // ドラッグ中の端送り（#1257）も同様に対称へ畳む。
         if self.state.drag_scroll_timer {
             unsafe {
@@ -476,6 +501,7 @@ impl Drop for TabControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use state::TabHoverTarget;
     use crate::presentation::constants::layout::{
         TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_ICON_GAP, TAB_ICON_SIZE,
         TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
@@ -728,6 +754,14 @@ mod tests {
         tc.state.items.iter().map(|i| i.caption.as_str()).collect()
     }
 
+    /// hover を直接組み立てる（#682）。ダミーの `HWND` ではフェードが即座に終端へ落ちるので、
+    /// これだけで「hover し切った状態」になる。
+    fn set_hover(tc: &mut TabControl, target: Option<TabHoverTarget>, close: Option<usize>) {
+        let hc = tc.state.colors.high_contrast;
+        tc.state.hover.set_target(tc.handle, target, hc);
+        tc.state.close_hover.set_target(tc.handle, close, hc);
+    }
+
     /// 並べ替えは items だけでなく配置も作り直す（#901）。
     /// 幅はキャプションで変わるので、動かしたあとのヒットテストが新しい並びを指す。
     #[test]
@@ -860,8 +894,7 @@ mod tests {
     #[test]
     fn test_move_tab_drops_transient_pointer_state() {
         let mut tc = tab_control_with_abc();
-        tc.state.hovered_tab_index = Some(0);
-        tc.state.hovered_close_index = Some(0);
+        set_hover(&mut tc, Some(TabHoverTarget::Tab(0)), Some(0));
         tc.state.pressed_tab_index = Some(0);
         tc.state.press_origin = Some(POINT { x: 5, y: 5 });
         tc.state.drag = Some(state::TabDrag {
@@ -873,8 +906,8 @@ mod tests {
 
         tc.move_tab(0, 2);
 
-        assert_eq!(tc.state.hovered_tab_index, None);
-        assert_eq!(tc.state.hovered_close_index, None);
+        assert_eq!(tc.state.hover.target(), None);
+        assert_eq!(tc.state.close_hover.target(), None);
         assert_eq!(tc.state.pressed_tab_index, None);
         assert!(tc.state.press_origin.is_none());
         assert!(tc.state.drag.is_none());
@@ -1125,7 +1158,7 @@ mod tests {
                 back,
             );
         }
-        assert_eq!(tc.state.hovered_scroll, None, "無効なのに光った");
+        assert_eq!(tc.state.hover.target(), None, "無効なのに光った");
         click_chevron(&mut tc, scroll::ScrollDir::Left);
         assert_eq!(tc.state.scroll_x, 0);
 
@@ -1141,7 +1174,10 @@ mod tests {
                 back,
             );
         }
-        assert_eq!(tc.state.hovered_scroll, Some(scroll::ScrollDir::Left));
+        assert_eq!(
+            tc.state.hover.target(),
+            Some(TabHoverTarget::Scroll(scroll::ScrollDir::Left))
+        );
 
         // 末尾では ▶ が無効。
         click_chevron(&mut tc, scroll::ScrollDir::Right);
@@ -1357,8 +1393,7 @@ mod tests {
     #[test]
     fn hovering_the_new_tab_button_clears_the_tab_hover() {
         let mut tc = wide_bar_with_abc();
-        tc.state.hovered_tab_index = Some(1);
-        tc.state.hovered_close_index = Some(1);
+        set_hover(&mut tc, Some(TabHoverTarget::Tab(1)), Some(1));
         let on_plus = lparam_of(center(new_tab_rect(&tc)));
 
         unsafe {
@@ -1371,22 +1406,21 @@ mod tests {
             );
         }
 
-        assert!(tc.state.hovered_new_tab);
-        assert_eq!(tc.state.hovered_tab_index, None);
-        assert_eq!(tc.state.hovered_close_index, None);
+        assert_eq!(tc.state.hover.target(), Some(TabHoverTarget::NewTab));
+        assert_eq!(tc.state.close_hover.target(), None);
     }
 
     /// 帯から出たら + の hover も消える（#679）。
     #[test]
     fn leaving_the_bar_clears_the_new_tab_hover() {
         let mut tc = wide_bar_with_abc();
-        tc.state.hovered_new_tab = true;
+        set_hover(&mut tc, Some(TabHoverTarget::NewTab), None);
 
         unsafe {
             event_handler::handle_mouse_leave(&mut tc.state, tc.handle);
         }
 
-        assert!(!tc.state.hovered_new_tab);
+        assert_eq!(tc.state.hover.target(), None);
     }
 
     /// 読み込み中の印は index ではなく項目に付く（#679）。並べ替え・挿入・削除で追随する。

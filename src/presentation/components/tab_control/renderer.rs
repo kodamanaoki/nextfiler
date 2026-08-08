@@ -1,6 +1,7 @@
 use super::scroll::{self, ScrollDir};
-use super::state::{TabItem, TabLayout, TabState};
+use super::state::{TabHoverTarget, TabItem, TabLayout, TabState};
 use super::{drag, new_tab_button, spinner};
+use crate::presentation::motion;
 use crate::presentation::constants::layout::{
     TAB_CORNER_RADIUS, TAB_NEW_BUTTON_GLYPH_SIZE, TAB_SCROLL_GLYPH_SIZE,
 };
@@ -97,7 +98,7 @@ unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
                     hdc,
                     &scroll::button_rect(dir, state.client_width, state.dpi),
                     dir,
-                    state.hovered_scroll == Some(dir),
+                    state.hover.alpha(TabHoverTarget::Scroll(dir)),
                     scroll::can_scroll(&state.geometry, state.scroll_x, dir),
                     &ctx,
                 );
@@ -111,7 +112,7 @@ unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
                 state.client_width,
                 state.dpi,
             ),
-            state.hovered_new_tab,
+            state.hover.alpha(TabHoverTarget::NewTab),
             &ctx,
         );
     }
@@ -144,8 +145,8 @@ unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
             }
             if let Some(item) = state.items.get(i) {
                 let is_selected = state.selected_index == Some(i);
-                let is_hovered = state.hovered_tab_index == Some(i);
-                let is_close_hovered = state.hovered_close_index == Some(i);
+                let hover_alpha = state.hover.alpha(TabHoverTarget::Tab(i));
+                let close_alpha = state.close_hover.alpha(i);
                 let offset = dragging.as_ref().map_or(0, |(_, _, offsets)| offsets[i]);
                 let slid = drag::offset_layout(layout, offset);
                 draw_tab(
@@ -153,8 +154,8 @@ unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
                     &slid,
                     item,
                     is_selected,
-                    is_hovered,
-                    is_close_hovered,
+                    hover_alpha,
+                    close_alpha,
                     &ctx,
                 );
             }
@@ -171,8 +172,8 @@ unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
                 &drag::offset_layout(layout, dx),
                 item,
                 state.selected_index == Some(dragged),
-                true,
-                false,
+                1.0,
+                0.0,
                 &ctx,
             );
         }
@@ -192,26 +193,26 @@ fn draw_context<'a>(state: &'a TabState, canvas: Option<&'a AaCanvas>) -> DrawCo
 /// タブ一枚を GDI で描画する。
 ///
 /// - `is_selected`: 選択中タブ（下辺区切り線を描画しない）
-/// - `is_hovered`: ホバー中タブ（背景色を変える）
-/// - `is_close_hovered`: ×ボタン上にカーソルあり（ホバー色で描画）
+/// - `hover_alpha`: タブ本体に載っている hover の濃さ（0..=1, #682）
+/// - `close_alpha`: ×ボタンに載っている hover の濃さ（0..=1, #682）
 pub(crate) unsafe fn draw_tab(
     hdc: HDC,
     layout: &TabLayout,
     item: &TabItem,
     is_selected: bool,
-    is_hovered: bool,
-    is_close_hovered: bool,
+    hover_alpha: f32,
+    close_alpha: f32,
     ctx: &DrawContext,
 ) {
     let (colors, font, dpi) = (ctx.colors, ctx.font, ctx.dpi);
+    let is_hovered = hover_alpha > 0.0;
     unsafe {
-        // タブ背景
+        // タブ背景。hover は帯の地から hover 色へ寄せる（#682）。選択タブは hover しても
+        // 選択面のまま（#679 以来の扱い）。
         let bg_color = if is_selected {
             colors.tab_selected_bg
-        } else if is_hovered {
-            colors.tab_hover_bg
         } else {
-            colors.tab_normal_bg
+            motion::lerp_color(colors.tab_normal_bg, colors.tab_hover_bg, hover_alpha)
         };
         let bg_brush = CreateSolidBrush(bg_color);
 
@@ -304,13 +305,14 @@ pub(crate) unsafe fn draw_tab(
 
         // ×ボタン描画。選択タブの上では文字と同じ色に揃える（ハイコントラストで選択面へ沈むのを
         // 防ぐ。ライト/ダークでは補助色のままにして従来の見た目を保つ, #905）。
-        let close_color = if is_close_hovered {
-            colors.tab_close_hover_color
-        } else if is_selected && colors.high_contrast {
+        let close_base = if is_selected && colors.high_contrast {
             colors.tab_selected_text_color
         } else {
             colors.tab_close_normal_color
         };
+        // hover の濃さで警告色へ寄せる（#682）。ハイコントラストではフェードが止まっていて
+        // `close_alpha` は 0 か 1 しか取らないので、補間しても従来の 2 色のままになる。
+        let close_color = motion::lerp_color(close_base, colors.tab_close_hover_color, close_alpha);
         draw_close_button(hdc, &layout.close_btn_rect, close_color, dpi);
     }
 }
@@ -323,7 +325,7 @@ pub(crate) unsafe fn draw_tab(
 pub(crate) unsafe fn draw_new_tab_button(
     hdc: HDC,
     rect: &RECT,
-    is_hovered: bool,
+    hover_alpha: f32,
     ctx: &DrawContext,
 ) {
     unsafe {
@@ -333,7 +335,7 @@ pub(crate) unsafe fn draw_new_tab_button(
             glyph_icon::glyph::ADD,
             TAB_NEW_BUTTON_GLYPH_SIZE,
             ctx.colors.tab_text_color,
-            is_hovered,
+            hover_alpha,
             ctx,
         );
     }
@@ -342,12 +344,12 @@ pub(crate) unsafe fn draw_new_tab_button(
 /// 横スクロールのシェブロン（#1257）を描画する。
 ///
 /// 見た目は + ボタンと同じ作り。これ以上送れない側は淡い色にして、押しても何も起きないことを
-/// 示す（hover のバックプレートも出さない — 呼び出し側が `is_hovered` を落とす）。
+/// 示す（hover のバックプレートも出さない — 呼び出し側が濃さを 0 へ落とす）。
 pub(crate) unsafe fn draw_scroll_button(
     hdc: HDC,
     rect: &RECT,
     dir: ScrollDir,
-    is_hovered: bool,
+    hover_alpha: f32,
     is_enabled: bool,
     ctx: &DrawContext,
 ) {
@@ -367,7 +369,7 @@ pub(crate) unsafe fn draw_scroll_button(
             glyph,
             TAB_SCROLL_GLYPH_SIZE,
             color,
-            is_hovered && is_enabled,
+            if is_enabled { hover_alpha } else { 0.0 },
             ctx,
         );
     }
@@ -383,22 +385,26 @@ unsafe fn draw_bar_button(
     glyph: u16,
     glyph_size: i32,
     color: COLORREF,
-    is_hovered: bool,
+    hover_alpha: f32,
     ctx: &DrawContext,
 ) {
     unsafe {
         let colors = ctx.colors;
-        if is_hovered {
+        if hover_alpha > 0.0 {
             if colors.high_contrast {
                 let brush = CreateSolidBrush(colors.hover_stroke);
                 let _ = FrameRect(hdc, rect, brush);
                 let _ = DeleteObject(brush.into());
             } else {
+                // 帯の地から hover 色へ寄せる（#682）。帯は `tab_normal_bg` で塗り潰されて
+                // いるので、地の色が分かっており補間で足りる（グラスではない）。
+                let fill =
+                    motion::lerp_color(colors.tab_normal_bg, colors.tab_hover_bg, hover_alpha);
                 let radius = TAB_CORNER_RADIUS * ctx.dpi as i32 / 96;
                 match ctx.canvas {
-                    Some(canvas) => canvas.fill_round_rect(*rect, radius, colors.tab_hover_bg),
+                    Some(canvas) => canvas.fill_round_rect(*rect, radius, fill),
                     None => {
-                        let brush = CreateSolidBrush(colors.tab_hover_bg);
+                        let brush = CreateSolidBrush(fill);
                         let _ = FillRect(hdc, rect, brush);
                         let _ = DeleteObject(brush.into());
                     }

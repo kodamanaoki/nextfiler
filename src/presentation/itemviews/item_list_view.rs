@@ -32,6 +32,7 @@ use crate::presentation::itemviews::layouter::{
     RowKind,
 };
 use crate::presentation::itemviews::selection_manager::SelectionManager;
+use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
 use crate::presentation::windows::window_state::{FileOperationController, WindowState};
 use std::collections::HashMap;
@@ -409,6 +410,8 @@ const INFOTIP_AUTOPOP_TIMER_ID: usize = 5;
 /// 画面に残る。マウスが動かない限り `WM_MOUSELEAVE` は来ないため、ネイティブツールチップと
 /// 同じく時間で畳む。
 const INFOTIP_AUTOPOP_MS: u32 = 8000;
+/// hover のフェード（#682）を進める `SetTimer` の ID。フェードが進行中のときだけ張る。
+const HOVER_FADE_TIMER_ID: usize = 6;
 
 /// ビューの表示モード。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -832,9 +835,14 @@ struct SortRequest {
 /// hover 行とマウス追跡購読の状態（#731）。
 #[derive(Default)]
 struct HoverState {
-    /// hover 中（カーソル直下）の行。`WM_MOUSEMOVE` で更新し、`WM_MOUSELEAVE` で消す。非選択行に
-    /// だけ hover 背景を描く。
-    hot_index: Option<usize>,
+    /// hover 中（カーソル直下）の行と、そこへ出入りするフェード（#682）。
+    /// `WM_MOUSEMOVE` で更新し、`WM_MOUSELEAVE` で消す。非選択行にだけ hover 背景を描く。
+    ///
+    /// 現在の hover 行は [`HoverFade::target`]。「今どの行がどれだけ濃いか」までを持つので、
+    /// 退場中の行（カーソルが去った直後の行）もここから引ける。
+    fade: HoverFade<usize>,
+    /// フェードのコマ送り時計。`WM_TIMER` の実間隔で進めるためのもの。
+    clock: FadeClock,
     /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される。
     mouse_tracking: bool,
 }
@@ -1484,8 +1492,10 @@ impl ItemListView {
         // 新規一覧では即時フィルタの選択バックアップも破棄する（#642）。
         state.filter_sel_backup = None;
         // 旧一覧の hover 行は無効（次の WM_MOUSEMOVE で追従し直す）。インフォチップ（#896）も
-        // 旧一覧の項目を指しているため畳む。
-        state.hover.hot_index = None;
+        // 旧一覧の項目を指しているため畳む。hover は index キーなので、フェード（#682）も
+        // 途中で止めて捨てる——残すと新しい一覧の**別の項目**が薄く光りながら消える。
+        state.hover.fade.clear();
+        stop_hover_fade(self.handle, state);
         cancel_info_tip(self.handle, state);
         // 一覧が入れ替わった＝スプリング遷移（#902）の遷移先が届いた。ここで初めて再武装する
         // （遷移が非同期なので、古い一覧の上で連続発火させないためのガード）。スプリング以外の
@@ -2108,6 +2118,11 @@ unsafe extern "system" fn dispatch(
                 show_info_tip(hwnd);
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
+                // hover のフェードを 1 コマ進める（#682）。
+                on_hover_fade_tick(hwnd);
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == INFOTIP_AUTOPOP_TIMER_ID => {
                 if let Some(state) = state_mut(hwnd) {
                     cancel_info_tip(hwnd, state);
@@ -2145,12 +2160,11 @@ unsafe extern "system" fn dispatch(
                 }
             }
             WM_MOUSELEAVE => {
-                // カーソルがビューを離れたら hover を消す（#731）。
+                // カーソルがビューを離れたら hover を消す（#731）。フェード（#682）でも
+                // 「離れる」は行から行への移動と同じ扱いで、直前の行が退場していく。
                 if let Some(state) = state_mut(hwnd) {
                     state.hover.mouse_tracking = false;
-                    if let Some(old) = state.hover.hot_index.take() {
-                        invalidate_row(hwnd, state, old);
-                    }
+                    set_hover_target(hwnd, state, None);
                 }
                 LRESULT(0)
             }
@@ -2491,6 +2505,7 @@ unsafe extern "system" fn dispatch(
                 let _ = KillTimer(Some(hwnd), SPRING_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), INFOTIP_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), INFOTIP_AUTOPOP_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), HOVER_FADE_TIMER_ID);
                 // 外部ドロップ（#588）の IDropTarget 登録を解除する（new_with_mode と対称）。
                 let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState;
@@ -2626,26 +2641,109 @@ fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
     }
 }
 
-/// 行 `index` の領域だけを `InvalidateRect` して部分再描画する（不可視なら Win32 がクリップ）。
-/// アイコン解決反映（List の index キー / Tree の node キー）から共用する。
-fn invalidate_row(hwnd: HWND, state: &ViewState, index: usize) {
-    let Some(rect) = state.layouter.row_rect(index) else {
-        return;
+/// 項目 `index` の領域だけを `InvalidateRect` して部分再描画する（不可視なら Win32 がクリップ）。
+/// アイコン解決反映（List の index キー / Tree の node キー）と hover のフェード（#682）で共用する。
+///
+/// **グリッドは行ではなくセルなので `cell_rect` を使う。** 行ベースの `row_rect` はモードを見ずに
+/// 行モデルの位置を返し続け、グリッドでは幅（＝全列幅の合計）が 0 になるため空矩形になる
+/// ——`InvalidateRect` は黙って何もせず、再描画されないまま気付けない。
+fn invalidate_item(hwnd: HWND, state: &ViewState, index: usize) {
+    let invalid = match state.mode {
+        ViewMode::Grid => {
+            let Some(cell) = state.layouter.cell_rect(index) else {
+                return;
+            };
+            RECT {
+                left: cell.x,
+                top: cell.y,
+                right: cell.x + cell.width,
+                bottom: cell.y + cell.height,
+            }
+        }
+        ViewMode::List | ViewMode::Tree => {
+            let Some(rect) = state.layouter.row_rect(index) else {
+                return;
+            };
+            // 列ヘッダーの下から始める（ヘッダーの下へ潜り込んだ行は隠れている）。
+            let top = rect.y.max(state.metrics.header_height);
+            RECT {
+                left: 0,
+                top,
+                right: rect.width,
+                bottom: rect.y + rect.height,
+            }
+        }
     };
-    let header_h = state.metrics.header_height;
-    let top = rect.y.max(header_h);
-    let bottom = rect.y + rect.height;
-    if bottom <= top {
+    if invalid.bottom <= invalid.top || invalid.right <= invalid.left {
         return;
     }
-    let invalid = RECT {
-        left: 0,
-        top,
-        right: rect.width,
-        bottom,
-    };
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), Some(&invalid), false);
+    }
+}
+
+/// hover のフェードに関わっている項目（入場中・退場中）をまとめて部分再描画する（#682）。
+fn invalidate_fading(hwnd: HWND, state: &ViewState, keys: [Option<usize>; 2]) {
+    for index in keys.into_iter().flatten() {
+        invalidate_item(hwnd, state, index);
+    }
+}
+
+/// hover 対象を `hot` へ移し、フェードを開始（または即時反映）する（#682）。
+///
+/// 変化が無ければ何もしない。変化したら入場・退場の両方を部分再描画し、フェードするなら
+/// コマ送りタイマーを張る。アニメーション無効・ハイコントラストでは 1 コマも回さず終端へ落とす。
+fn set_hover_target(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
+    let before = state.hover.fade.keys();
+    if !state.hover.fade.set_target(hot) {
+        return;
+    }
+    if motion::fade_enabled(state.palette.high_contrast) {
+        arm_hover_fade(hwnd, state);
+    } else {
+        state.hover.fade.snap();
+        stop_hover_fade(hwnd, state);
+    }
+    invalidate_fading(hwnd, state, before);
+    invalidate_fading(hwnd, state, state.hover.fade.keys());
+}
+
+/// フェードのコマ送りタイマーを張る（既に進行中なら何もしない）。
+fn arm_hover_fade(hwnd: HWND, state: &mut ViewState) {
+    if !state.hover.fade.is_animating() {
+        stop_hover_fade(hwnd, state);
+        return;
+    }
+    if state.hover.clock.is_running() {
+        return;
+    }
+    state.hover.clock.start();
+    unsafe {
+        SetTimer(Some(hwnd), HOVER_FADE_TIMER_ID, motion::TICK_MS, None);
+    }
+}
+
+/// フェードのコマ送りタイマーを落とす。収束したら必ず通り、CPU を焼き続けないようにする。
+fn stop_hover_fade(hwnd: HWND, state: &mut ViewState) {
+    if state.hover.clock.is_running() {
+        state.hover.clock.stop();
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOVER_FADE_TIMER_ID);
+        }
+    }
+}
+
+/// フェードを 1 コマ進める（`WM_TIMER`）。収束したらタイマーを止める。
+fn on_hover_fade_tick(hwnd: HWND) {
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return;
+    };
+    let dt = state.hover.clock.elapsed_ms();
+    let keys = state.hover.fade.keys();
+    let animating = state.hover.fade.tick(dt);
+    invalidate_fading(hwnd, state, keys);
+    if !animating {
+        stop_hover_fade(hwnd, state);
     }
 }
 
@@ -2671,7 +2769,7 @@ fn ensure_mouse_leave_tracked(hwnd: HWND, state: &mut ViewState) {
 /// 行が変わったらインフォチップ（#896）を畳み、新しい行の上なら表示待ちタイマーを張り直す。
 /// 同一行内でマウスが動いただけでは張り直さない（滞留判定が永久にリセットされないように）。
 fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
-    if hot == state.hover.hot_index {
+    if hot == state.hover.fade.target() {
         return;
     }
     cancel_info_tip(hwnd, state);
@@ -2680,13 +2778,7 @@ fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
             SetTimer(Some(hwnd), INFOTIP_TIMER_ID, INFOTIP_DELAY_MS, None);
         }
     }
-    let old = std::mem::replace(&mut state.hover.hot_index, hot);
-    if let Some(old) = old {
-        invalidate_row(hwnd, state, old);
-    }
-    if let Some(new) = hot {
-        invalidate_row(hwnd, state, new);
-    }
+    set_hover_target(hwnd, state, hot);
 }
 
 /// インフォチップ（#896）を畳み、表示待ち・自動消灯タイマーも止める。
@@ -2712,7 +2804,7 @@ fn show_info_tip(hwnd: HWND) {
     let Some(index) = cursor_hot_index(hwnd, state) else {
         return;
     };
-    if Some(index) != state.hover.hot_index {
+    if Some(index) != state.hover.fade.target() {
         return;
     }
     let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {

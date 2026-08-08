@@ -10,6 +10,54 @@
 
 use super::*;
 
+/// 選択・hover バックプレートの配色一式（#682）。行（Detail/Tree）とセル（Grid）で共有する。
+///
+/// 3 状態（通常 / hover / 選択 / 選択+hover）の色そのものは #675 / #731 が決めたまま。ここが
+/// 足すのは「hover が途中まで載っている」状態で、地と hover 色の間を補間して表す。
+#[derive(Clone, Copy)]
+struct BackplateColors {
+    /// hover が 0 のときに見えている地。補間の始点。
+    ground: COLORREF,
+    /// 選択行の面。
+    selected: COLORREF,
+    /// 選択行に hover が乗り切った面。
+    selected_hover: COLORREF,
+    /// 未選択行に hover が乗り切った面。
+    hover: COLORREF,
+    /// ハイコントラスト配色か（#905）。未選択行の hover は塗らず、枠で示す。
+    high_contrast: bool,
+}
+
+impl BackplateColors {
+    /// hover の濃さ `alpha`（0..=1）を織り込んだバックプレートの色。`None` は「塗らない」。
+    ///
+    /// `alpha` の両端は #682 以前の見た目と完全に一致する（0 = hover 前、1 = hover 中）。
+    /// フェードは間を埋めるだけで、静止した状態の配色は動かさない。
+    fn fill(&self, selected: bool, alpha: f32) -> Option<COLORREF> {
+        if selected {
+            // 選択面は hover が無くても塗る。hover ぶんはそこから濃い面へ寄せる。
+            return Some(motion::lerp_color(self.selected, self.selected_hover, alpha));
+        }
+        // ハイコントラストでは未選択行の hover を塗らない（#905）。行テキストの上へ面が来ると、
+        // デコレータ（#887）が色を上書きしうる以上、面に合わせて前景を選び直せる保証が無い。
+        if self.high_contrast || alpha <= 0.0 {
+            return None;
+        }
+        Some(motion::lerp_color(self.ground, self.hover, alpha))
+    }
+}
+
+/// 項目 `index` に載っている hover の濃さ（#682）。
+///
+/// ドラッグ中は hover を出さない（#587: ドロップ先ハイライトと二重に光る）。
+fn hover_alpha(state: &ViewState, index: usize) -> f32 {
+    if state.dnd.dragging {
+        0.0
+    } else {
+        state.hover.fade.alpha(index)
+    }
+}
+
 /// 内部 D&D（#587）のドロップ先ハイライトを描く。`Row` はフォルダ行/ノード行の枠、`View` は
 /// ビュー外周（行領域）の枠。
 fn draw_drop_highlight(
@@ -544,6 +592,13 @@ fn draw_row_backplates(
     // ハイコントラストでは角丸を落とす（#905）。丸めは面と地の境界をぼかす装飾で、
     // コントラストを担保したい配色では邪魔にしかならない。
     let hc = state.palette.high_contrast;
+    let backplate = BackplateColors {
+        ground: state.palette.bg,
+        selected: sel_bg,
+        selected_hover: sel_hover_bg,
+        hover: hover_bg,
+        high_contrast: hc,
+    };
     let radius = if hc { 0 } else { scale(BACKPLATE_RADIUS) };
     let inset = scale(BACKPLATE_INSET);
     // グループ見出し（#1292）がフォーカスを持っている間は行の枠を描かない。解決は安定キーから
@@ -572,29 +627,19 @@ fn draw_row_backplates(
             // 選択・hover のバックプレート（#675）。行の左右へインセットを取り、角丸で
             // 「行の内側に浮かぶ」形にする。上下はインセットせず行高いっぱい（行高が 20px と
             // 低く、上下も詰めると帯が痩せて読めなくなるため）。
-            let hovered = !state.dnd.dragging && state.hover.hot_index == Some(index);
+            let alpha = hover_alpha(state, index);
             let bg = RECT {
                 left: inset,
                 top: row_y,
                 right: total_width - inset,
                 bottom: row_y + row_h,
             };
-            // hover / selected / selected+hover の 3 状態。選択が hover に優先し、
-            // 選択中の hover はさらに一段濃い面で表す。
-            //
-            // ハイコントラストでは未選択行の hover を**塗らない**（#905）。塗ると行テキストが
-            // その面の上へ載るが、デコレータ（#887）が色を上書きしうる以上、面に合わせて
-            // 前景を選び直せる保証が無い。代わりに下で 1px 枠を描く。
-            let fill = match (selected, hovered) {
-                (true, true) => Some(sel_hover_bg),
-                (true, false) => Some(sel_bg),
-                (false, true) if !hc => Some(hover_bg),
-                _ => None,
-            };
-            if let Some(color) = fill {
+            // hover / selected / selected+hover の 3 状態（#675）を、hover の濃さ `alpha` で
+            // 連続的に繋ぐ（#682）。選択が hover に優先し、選択中の hover はさらに一段濃い面。
+            if let Some(color) = backplate.fill(selected, alpha) {
                 fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
             }
-            if hc && hovered && !selected {
+            if hc && alpha > 0.0 && !selected {
                 frame_backplate(
                     hdc,
                     canvas.as_ref(),
@@ -950,10 +995,16 @@ fn draw_grid_backplates(
     } else {
         state.palette.sel_hover_bg_inactive
     };
-    let hover_bg = state.palette.hover_bg;
     let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
     // 行と同じ扱い: ハイコントラストは角丸なし・未選択 hover は枠のみ（#905）。
     let hc = state.palette.high_contrast;
+    let backplate = BackplateColors {
+        ground: state.palette.bg,
+        selected: sel_bg,
+        selected_hover: sel_hover_bg,
+        hover: state.palette.hover_bg,
+        high_contrast: hc,
+    };
     let radius = if hc { 0 } else { scale(BACKPLATE_RADIUS) };
     let inset = scale(BACKPLATE_INSET);
     // 見出し（#1291）がフォーカスを持っている間はセルの枠を描かない。枠を 2 本描くと
@@ -971,7 +1022,7 @@ fn draw_grid_backplates(
                 continue;
             };
             let selected = state.selection.is_selected(index);
-            let hovered = !state.dnd.dragging && state.hover.hot_index == Some(index);
+            let alpha = hover_alpha(state, index);
             // セル全体から左右上下へインセットした角丸矩形を選択面にする。
             let bg = RECT {
                 left: cell.x + inset,
@@ -979,16 +1030,10 @@ fn draw_grid_backplates(
                 right: cell.x + cell.width - inset,
                 bottom: cell.y + cell.height - inset,
             };
-            let fill = match (selected, hovered) {
-                (true, true) => Some(sel_hover_bg),
-                (true, false) => Some(sel_bg),
-                (false, true) if !hc => Some(hover_bg),
-                _ => None,
-            };
-            if let Some(color) = fill {
+            if let Some(color) = backplate.fill(selected, alpha) {
                 fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
             }
-            if hc && hovered && !selected {
+            if hc && alpha > 0.0 && !selected {
                 frame_backplate(
                     hdc,
                     canvas.as_ref(),
@@ -1581,8 +1626,61 @@ fn draw_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{Rect, dim_toward, grid_overlay_rect};
+    use super::{BackplateColors, Rect, dim_toward, grid_overlay_rect};
     use windows::Win32::Foundation::COLORREF;
+
+    const GROUND: COLORREF = COLORREF(0x0000_0000);
+    const SELECTED: COLORREF = COLORREF(0x0000_0040);
+    const SELECTED_HOVER: COLORREF = COLORREF(0x0000_0080);
+    const HOVER: COLORREF = COLORREF(0x0000_0020);
+
+    fn colors(high_contrast: bool) -> BackplateColors {
+        BackplateColors {
+            ground: GROUND,
+            selected: SELECTED,
+            selected_hover: SELECTED_HOVER,
+            hover: HOVER,
+            high_contrast,
+        }
+    }
+
+    #[test]
+    fn a_settled_backplate_matches_the_pre_motion_colors() {
+        // フェード（#682）は状態の**間**を埋めるだけで、静止した見た目は #675 / #731 のまま。
+        // 端がずれると、アニメーションを切っている環境で配色が変わってしまう。
+        let c = colors(false);
+        assert_eq!(c.fill(false, 0.0), None, "hover 無しの未選択行は塗らない");
+        assert_eq!(c.fill(false, 1.0), Some(HOVER));
+        assert_eq!(c.fill(true, 0.0), Some(SELECTED));
+        assert_eq!(c.fill(true, 1.0), Some(SELECTED_HOVER));
+    }
+
+    #[test]
+    fn a_partial_hover_lands_between_the_two_states() {
+        let c = colors(false);
+        let midway = c.fill(false, 0.5).expect("途中の hover は塗る");
+        assert!(
+            midway.0 > GROUND.0 && midway.0 < HOVER.0,
+            "地と hover の間に無い: {midway:?}"
+        );
+        let midway = c.fill(true, 0.5).expect("選択行は常に塗る");
+        assert!(
+            midway.0 > SELECTED.0 && midway.0 < SELECTED_HOVER.0,
+            "選択面と選択+hover 面の間に無い: {midway:?}"
+        );
+    }
+
+    #[test]
+    fn high_contrast_never_fills_an_unselected_hover() {
+        // HC の hover は面ではなく 1px 枠（#905）。濃さに関わらず塗らない。
+        let c = colors(true);
+        for alpha in [0.0, 0.5, 1.0] {
+            assert_eq!(c.fill(false, alpha), None, "alpha={alpha}");
+        }
+        // 選択面は HC でも塗る（塗らないとどれが選択中か分からない）。
+        assert_eq!(c.fill(true, 0.0), Some(SELECTED));
+        assert_eq!(c.fill(true, 1.0), Some(SELECTED_HOVER));
+    }
 
     #[test]
     fn grid_overlay_sits_at_bottom_left_of_the_drawn_image() {

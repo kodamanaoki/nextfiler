@@ -2,6 +2,7 @@
 
 use super::commands::CommandContext;
 use crate::presentation::accessibility::bar::BarSignature;
+use crate::presentation::motion::WindowHoverFade;
 use crate::presentation::theme::CommandBarColors;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
@@ -44,8 +45,8 @@ pub(crate) struct CommandBarState {
     /// #1038）と「主ボタン群と「…」の間」の 1 本を左から順に持つ。幅が足りず 1 個も
     /// 並べられないときは空。
     pub(crate) separators: Vec<RECT>,
-    /// hover 中のボタン（`layouts` のインデックス）。
-    pub(crate) hovered: Option<usize>,
+    /// hover 中のボタン（`layouts` のインデックス）と、そこへ出入りするフェード（#682）。
+    pub(crate) hover: WindowHoverFade<usize>,
     /// 押下中のボタン（`layouts` のインデックス）。
     pub(crate) pressed: Option<usize>,
     /// キーボードフォーカス中のボタン（`layouts` のインデックス）。フォーカスが無いバーでは `None`。
