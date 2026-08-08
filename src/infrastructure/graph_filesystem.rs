@@ -1055,14 +1055,19 @@ impl<P: GraphProvider> WebOpenableFileSystem for GraphFileSystem<P> {
 // ─── SearchableFileSystem 実装（#1301）───────────────────────────────────
 
 impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
-    /// 配下限定検索（`/root:/{path}:/search(q=…)`）に対応するので、起点は問わない。
+    /// 配下限定検索（`/root:/{path}:/search(q=…)`）に対応するので、起点は基本的に問わない。
     ///
-    /// 引き受けないのは 2 つだけ:
+    /// 引き受けないのは 3 つ:
     /// - 検索語が 1 語も無いとき（`type:` や `after:` だけ）。`q=''` の扱いはサービス仕様が
     ///   あいまいで、「全件返る」と「エラー」のどちらにも転ぶ。走査へ譲る。
     /// - 空フォルダー条件。配下の再帰的な構成を見ないと決まらず、検索 API では表現できない。
-    fn supports_search(&self, _base: &Path, query: &SearchQuery) -> bool {
-        !query.empty_folders && query.server_search_needle().is_some()
+    /// - **共有リンク（`1drv.ms` / `/:f:/s/` 等）の起点。** 列挙は
+    ///   [`GraphProvider::list_sharing_url`] という別経路で解決しており、`resolve_context` は
+    ///   これらの URL を site/drive へ解けない。走査へ譲れば列挙側の解決がそのまま効く。
+    fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
+        !P::is_sharing_url(&base.to_string_lossy())
+            && !query.empty_folders
+            && query.server_search_needle().is_some()
     }
 
     fn search(
