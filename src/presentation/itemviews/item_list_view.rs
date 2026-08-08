@@ -2648,11 +2648,33 @@ fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
 /// 行モデルの位置を返し続け、グリッドでは幅（＝全列幅の合計）が 0 になるため空矩形になる
 /// ——`InvalidateRect` は黙って何もせず、再描画されないまま気付けない。
 fn invalidate_item(hwnd: HWND, state: &ViewState, index: usize) {
-    let invalid = match state.mode {
+    let Some(invalid) = item_invalid_rect(
+        state.mode,
+        &state.layouter,
+        state.metrics.header_height,
+        index,
+    ) else {
+        return;
+    };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), Some(&invalid), false);
+    }
+}
+
+/// [`invalidate_item`] が渡す矩形。空（面積 0）になるなら `None`。
+///
+/// `InvalidateRect` から切り離してあるのは、**空矩形が黙って無視される**ため。幾何を間違えても
+/// 症状は「再描画されない」だけで、エラーにもパニックにもならない。ここを純関数にしておけば
+/// モードごとの矩形をテストで固定できる。
+fn item_invalid_rect(
+    mode: ViewMode,
+    layouter: &Layouter,
+    header_height: i32,
+    index: usize,
+) -> Option<RECT> {
+    let invalid = match mode {
         ViewMode::Grid => {
-            let Some(cell) = state.layouter.cell_rect(index) else {
-                return;
-            };
+            let cell = layouter.cell_rect(index)?;
             RECT {
                 left: cell.x,
                 top: cell.y,
@@ -2661,25 +2683,17 @@ fn invalidate_item(hwnd: HWND, state: &ViewState, index: usize) {
             }
         }
         ViewMode::List | ViewMode::Tree => {
-            let Some(rect) = state.layouter.row_rect(index) else {
-                return;
-            };
+            let rect = layouter.row_rect(index)?;
             // 列ヘッダーの下から始める（ヘッダーの下へ潜り込んだ行は隠れている）。
-            let top = rect.y.max(state.metrics.header_height);
             RECT {
                 left: 0,
-                top,
+                top: rect.y.max(header_height),
                 right: rect.width,
                 bottom: rect.y + rect.height,
             }
         }
     };
-    if invalid.bottom <= invalid.top || invalid.right <= invalid.left {
-        return;
-    }
-    unsafe {
-        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), Some(&invalid), false);
-    }
+    (invalid.bottom > invalid.top && invalid.right > invalid.left).then_some(invalid)
 }
 
 /// hover のフェードに関わっている項目（入場中・退場中）をまとめて部分再描画する（#682）。
@@ -3216,6 +3230,76 @@ fn removal_focus_neighbor(old_pos: usize, count: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 詳細表示の `Layouter`（列 4 本・行高 20・ヘッダー 24）。
+    fn detail_layouter() -> Layouter {
+        let mut l = Layouter::new(build_metrics(96, false, None));
+        l.set_item_count(50);
+        l.set_viewport_height(224);
+        l
+    }
+
+    /// グリッド表示の `Layouter`（列を持たない。セル幾何は `GridMetrics` が担う）。
+    fn grid_layouter() -> Layouter {
+        let mut l = Layouter::new(build_grid_metrics(96, IconSize::default()));
+        l.set_mode(LayoutMode::Grid);
+        l.set_grid_metrics(grid_metrics(96, IconSize::default()));
+        l.set_item_count(50);
+        l.set_viewport_width(400);
+        l.set_viewport_height(400);
+        l
+    }
+
+    #[test]
+    fn the_invalid_rect_of_a_row_spans_every_column() {
+        let l = detail_layouter();
+        let r = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1).expect("行 1 は可視");
+        assert_eq!(r.left, 0);
+        assert_eq!(r.right, l.total_columns_width(), "全列を覆うこと");
+        assert_eq!(r.top, HEADER_HEIGHT + ROW_HEIGHT);
+        assert_eq!(r.bottom, HEADER_HEIGHT + ROW_HEIGHT * 2);
+    }
+
+    #[test]
+    fn the_invalid_rect_of_a_row_starts_below_the_column_header() {
+        // 先頭行の上端はヘッダーの下端。ヘッダーの下へ潜り込んだぶんは隠れている。
+        let l = detail_layouter();
+        let r = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 0).expect("行 0 は可視");
+        assert_eq!(r.top, HEADER_HEIGHT);
+    }
+
+    /// グリッドの項目は行ではなくセル。**行の矩形を流用すると幅が 0 になり**、
+    /// `InvalidateRect` は空矩形を黙って無視して再描画が起きない（#682 で発見）。
+    #[test]
+    fn the_invalid_rect_of_a_grid_cell_is_the_cell_not_the_row() {
+        let l = grid_layouter();
+        // 前提: 行の矩形は幅 0（列を 1 本も持たないため）。取り違えても None にはならない。
+        assert_eq!(
+            l.row_rect(3).expect("行モデルは位置を返し続ける").width,
+            0,
+            "この 0 が空矩形の正体"
+        );
+
+        let r = item_invalid_rect(ViewMode::Grid, &l, 0, 3).expect("セル 3 は可視");
+        let cell = l.cell_rect(3).expect("セル 3 は可視");
+        assert_eq!(r.left, cell.x);
+        assert_eq!(r.right, cell.x + cell.width);
+        assert_eq!(r.top, cell.y);
+        assert_eq!(r.bottom, cell.y + cell.height);
+        assert!(r.right > r.left, "面積を持つこと");
+    }
+
+    #[test]
+    fn an_out_of_range_item_has_no_invalid_rect() {
+        assert_eq!(
+            item_invalid_rect(ViewMode::List, &detail_layouter(), HEADER_HEIGHT, 999),
+            None
+        );
+        assert_eq!(
+            item_invalid_rect(ViewMode::Grid, &grid_layouter(), 0, 999),
+            None
+        );
+    }
 
     #[test]
     fn removal_focus_neighbor_picks_promoted_row() {
