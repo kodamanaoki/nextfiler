@@ -20,6 +20,7 @@ dispatch_commands! {
                 window,
                 repo.clone(),
                 state.services.registered_folder_manager.clone(),
+                state.ui.migemo.clone(),
             );
             let _ = dialog.show(ui_font);
         }

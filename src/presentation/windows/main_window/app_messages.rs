@@ -571,6 +571,16 @@ pub unsafe fn handle(
                 }
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
+            AppMessage::MigemoDictionaryLoaded => {
+                // 検索中に辞書が届いた（#864）。読み込み中に打たれた分はクエリが
+                // 末尾 1 文字へリセットされている場合があるので、打鍵列で評価し直す。
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::keyboard::KeyboardHandler::on_migemo_dictionary_loaded(
+                        state,
+                    );
+                }
+            }
             AppMessage::AuthDialogClosed => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -1060,6 +1070,16 @@ pub unsafe fn handle(
                 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
                 MainWindowInitializer::rebuild_tree_roots(state);
             }
+        }
+
+        // migemo 辞書の反映（#864）。辞書が変わっていなければ読み直さないので、
+        // migemo と無関係な設定変更でここを通っても実費は無い。
+        {
+            let migemo_config = config.migemo.clone().unwrap_or_default();
+            state.ui.migemo.apply_config(
+                migemo_config.is_enabled(),
+                migemo_config.dict_path.as_ref().map(std::path::Path::new),
+            );
         }
 
         // テーマ・フォントの即時反映

@@ -225,6 +225,13 @@ pub enum AppMessage {
     SettingsChanged,
     AuthDialogClosed,
 
+    /// migemo 辞書の読み込みが終わった（#864）。読み込みスレッドが `post_app_message` で載せる。
+    ///
+    /// 検索中なら、その場でクエリを migemo で評価し直してジャンプする。読み込みは数百 ms
+    /// （ネットワーク上の辞書ならそれ以上）かかることがあり、その間に打ち終えた利用者は
+    /// 何もせず待っている——ここで拾わないと、次にキーを押すまで結果が出ない。
+    MigemoDictionaryLoaded,
+
     /// 外部アプリ / コマンドライン / 二重起動からの要求（#487）。IPC 受信スレッド（背景）が
     /// `post_app_message` で載せるほか、第 1 インスタンス自身の起動引数もこの経路で処理する。
     IpcCommand(crate::infrastructure::single_instance::IpcCommand),

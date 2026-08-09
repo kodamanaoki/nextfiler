@@ -20,7 +20,8 @@ impl KeyboardHandler {
         // Shift+Ctrl: 逆方向サーチ
         if shift_pressed && ctrl_pressed {
             let c_lower = c.to_ascii_lowercase();
-            if state.ui.search_state.is_searching && state.ui.search_state.query.ends_with(c_lower)
+            if state.ui.search_state.is_searching
+                && state.ui.search_state.query().ends_with(c_lower)
             {
                 // 前項目サーチ: 現在位置より前のマッチへ移動
                 state.ui.search_state.last_input = std::time::Instant::now();
@@ -57,7 +58,8 @@ impl KeyboardHandler {
         // Ctrlキー押下時: 常に検索入力として処理（新規開始または追加）
         if ctrl_pressed {
             let c_lower = c.to_ascii_lowercase();
-            if state.ui.search_state.is_searching && state.ui.search_state.query.ends_with(c_lower)
+            if state.ui.search_state.is_searching
+                && state.ui.search_state.query().ends_with(c_lower)
             {
                 state.ui.search_state.last_input = std::time::Instant::now();
                 Self::perform_search_and_jump(state, true);
@@ -73,23 +75,33 @@ impl KeyboardHandler {
                     );
                 }
             } else {
-                let mut start_from_current = false;
-                let mut current_focused_index = None;
+                // 現在の項目が既に新しいクエリへ該当するなら、その**次**のマッチへ飛ぶ。
+                //
+                // 判定は `start_search` で照合器を組んだ**後**に行う（#864）。ここで
+                // `starts_with` を直に書くと、走査側が migemo で当てる名前をこちらだけが
+                // 見落とし、同じキーを押しているのに 1 回目だけ現在位置に留まる。
+                SearchController::start_search(state, window, c);
 
-                {
+                let current_focused_index = {
                     let active_pane =
                         &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index];
-                    if let Some(lv) = &active_pane.active_tab().list_view
-                        && let Some(idx) = lv.get_focused_item_index()
-                        && let Some(item) = lv.item_at(idx as usize)
-                        && item.name.to_lowercase().starts_with(c_lower)
-                    {
-                        start_from_current = true;
-                        current_focused_index = Some(idx);
-                    }
-                }
-
-                SearchController::start_search(state, window, c);
+                    active_pane
+                        .active_tab()
+                        .list_view
+                        .as_ref()
+                        .and_then(|lv| lv.get_focused_item_index())
+                };
+                let start_from_current = current_focused_index
+                    .and_then(|idx| {
+                        let active_pane =
+                            &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index];
+                        active_pane
+                            .active_tab()
+                            .list_view
+                            .as_ref()
+                            .and_then(|lv| lv.item_at(idx as usize))
+                    })
+                    .is_some_and(|item| state.ui.search_state.matches(&item.name));
 
                 if start_from_current {
                     state.ui.search_state.last_match_index = current_focused_index;
@@ -110,7 +122,46 @@ impl KeyboardHandler {
         None
     }
 
+    /// migemo 辞書の読み込みが終わった（#864、`AppMessage::MigemoDictionaryLoaded`）。
+    ///
+    /// 読み込み中に打たれた分は、該当が無いたびにクエリが末尾 1 文字へリセットされている
+    /// （その挙動は従来どおりで正しい）。辞書が届いた今なら、**打鍵列そのもの**で当たる
+    /// 可能性があるので、そちらで評価し直して当たれば採用する。
+    ///
+    /// 当たらなければ現在のクエリへ戻す——打鍵列が単なる打ち間違いだった場合に、画面の
+    /// クエリ表示だけが勝手に伸びるのを避ける。
+    pub fn on_migemo_dictionary_loaded(state: &mut WindowState) {
+        if !state.ui.search_state.is_searching {
+            return;
+        }
+        let dict = state.ui.migemo.dictionary();
+        let typed = state.ui.search_state.typed().to_string();
+        if typed == state.ui.search_state.query() {
+            // 打った内容がそのままクエリ。走査のやり直しだけで足りる。
+            Self::perform_search_and_jump(state, false);
+            return;
+        }
+
+        let fallback = state.ui.search_state.query().to_string();
+        state.ui.search_state.restore_typed(dict.clone());
+        if SearchController::find_matching_item_from(state, None).is_some() {
+            state.ui.search_state.last_match_index = None;
+            Self::perform_search_and_jump(state, false);
+        } else {
+            state
+                .ui
+                .search_state
+                .reset_query_keeping_typed(fallback, dict);
+        }
+    }
+
     pub fn perform_search_and_jump_backward(state: &mut WindowState, find_prev: bool) {
+        // 辞書の読み込みが背景で終わっていたら、走査の前に照合器を追随させる（#864）。
+        // 次項目・前項目サーチは `set_query` を通らないので、ここで拾わないと
+        // 「読み込み完了後も、その検索だけ日本語名に当たらない」が残る。
+        let dict = state.ui.migemo.dictionary();
+        state.ui.search_state.sync_matcher(dict);
+
         let start_from = if find_prev {
             state.ui.search_state.last_match_index
         } else {
@@ -137,12 +188,16 @@ impl KeyboardHandler {
         if let Some(sb) = &state.ui.ui_components.status_bar {
             sb.set_text(&crate::fl!(
                 "status-search",
-                query = state.ui.search_state.query.clone()
+                query = state.ui.search_state.query().to_string()
             ));
         }
     }
 
     pub fn perform_search_and_jump(state: &mut WindowState, find_next: bool) {
+        // 逆方向と同じく、走査の前に辞書の差し替えへ追随する（#864）。
+        let dict = state.ui.migemo.dictionary();
+        state.ui.search_state.sync_matcher(dict);
+
         let start_from = if find_next {
             state.ui.search_state.last_match_index
         } else {
@@ -167,7 +222,7 @@ impl KeyboardHandler {
         if let Some(sb) = &state.ui.ui_components.status_bar {
             sb.set_text(&crate::fl!(
                 "status-search",
-                query = state.ui.search_state.query.clone()
+                query = state.ui.search_state.query().to_string()
             ));
         }
     }
@@ -178,7 +233,6 @@ impl KeyboardHandler {
         c: char,
     ) {
         let c_lower = c.to_ascii_lowercase();
-        let current_query = state.ui.search_state.query.clone();
 
         // タイマーリセット
         use crate::presentation::constants::{time, timer};
@@ -192,20 +246,372 @@ impl KeyboardHandler {
             );
         }
 
-        let combined_query = format!("{}{}", current_query, c_lower);
-        state.ui.search_state.query = combined_query.clone();
+        // 辞書は `Arc` で取り出してから渡す（`search_state` の可変借用と同居させるため）。
+        let dict = state.ui.migemo.dictionary();
+        state.ui.search_state.extend_query(c_lower, dict.clone());
 
-        if SearchController::find_matching_item_from(state, None).is_some() {
-            state.ui.search_state.last_input = std::time::Instant::now();
-            state.ui.search_state.last_match_index = None;
-            Self::perform_search_and_jump(state, false);
-        } else {
-            state.ui.search_state.query.clear();
-            state.ui.search_state.query.push(c_lower);
-            state.ui.search_state.last_input = std::time::Instant::now();
-            state.ui.search_state.last_match_index = None;
-            Self::perform_search_and_jump(state, false);
+        // 拡張したクエリに該当が無ければ、入力した 1 文字だけのクエリへ置き換えて検索し直す。
+        //
+        // **この挙動は辞書の有無・読み込み状態にかかわらず一定**（#864）。読み込み中だけ
+        // リセットを止めると、そのあいだ ASCII 前方一致の当たり方が従来と変わってしまう
+        // （`nice.txt` へ飛べなくなる）。打った内容は `SearchState::typed` が別に保つので、
+        // 辞書が遅れて届いたときはそちらで評価し直せばよい（[`on_migemo_dictionary_loaded`]）。
+        //
+        // [`on_migemo_dictionary_loaded`]: Self::on_migemo_dictionary_loaded
+        if SearchController::find_matching_item_from(state, None).is_none() {
+            state
+                .ui
+                .search_state
+                .reset_query_keeping_typed(c_lower.to_string(), dict);
         }
+        state.ui.search_state.last_input = std::time::Instant::now();
+        state.ui.search_state.last_match_index = None;
+        Self::perform_search_and_jump(state, false);
+    }
+}
+
+#[cfg(test)]
+mod migemo_wiring_tests {
+    //! migemo（#864）が**インクリメンタルサーチの 3 つの入口すべて**へ届いていること。
+    //!
+    //! 該当判定は元々、順方向の走査・逆方向の走査・検索開始時の「現在の項目が既に該当するか」
+    //! の 3 か所に `starts_with` が直接書かれていた。判定を [`SearchState::matches`] へ寄せた
+    //! のはそのためだが、**寄せたことと 3 つの入口が実際にそこを通ることは別**（#708）。
+    //! ここは後者を見る——1 つでも直書きに戻れば、日本語名がその経路でだけ当たらなくなる。
+
+    use super::*;
+    use crate::application::migemo::MigemoDictionary;
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, seed_list_with_viewport,
+    };
+    use std::path::PathBuf;
+    use windows::Win32::Foundation::HWND;
+
+    fn item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 「決算資料.xlsx」を 3 番目に置いた一覧。前後は英字名なので、ASCII 前方一致では
+    /// `kessan` はどれにも当たらない（＝当たったなら migemo が効いている）。
+    fn state_with_japanese_names() -> WindowState {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                item("alpha.txt"),
+                item("bravo.txt"),
+                item("決算資料.xlsx"),
+                item("charlie.txt"),
+            ],
+            10,
+        );
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
+        state
+    }
+
+    /// 入口 1: 順方向の走査（`Ctrl+[A-Z]` の初回ジャンプ・次項目サーチ）。
+    #[test]
+    fn forward_scan_finds_japanese_name_by_romaji() {
+        let mut state = state_with_japanese_names();
+        let dict = state.ui.migemo.dictionary();
+        state.ui.search_state.set_query("kessan", dict);
+
+        assert_eq!(
+            SearchController::find_matching_item_from(&state, None),
+            Some(2),
+            "順方向の走査がローマ字で日本語名へ当たる"
+        );
+    }
+
+    /// 入口 2: 逆方向の走査（`Shift+Ctrl+[A-Z]`）。
+    #[test]
+    fn backward_scan_finds_japanese_name_by_romaji() {
+        let mut state = state_with_japanese_names();
+        let dict = state.ui.migemo.dictionary();
+        state.ui.search_state.set_query("kessan", dict);
+
+        assert_eq!(
+            SearchController::find_matching_item_before(&state, None),
+            Some(2),
+            "逆方向の走査も同じ規則で当たる"
+        );
+    }
+
+    /// 入口 3: 検索開始時の「現在の項目が既に該当するか」。
+    ///
+    /// 該当していれば**次**のマッチへ進む。ここだけ `starts_with` のままだと、
+    /// カーソルが既に「決算資料.xlsx」にある状態で `Ctrl+K` を押しても先頭から探し直し、
+    /// 同じ行に留まる（同じキーをもう一度押して初めて動く）。
+    ///
+    /// 該当を **2 件**置いて 1 件目にカーソルを乗せるのがこのテストの肝。1 件しか無いと
+    /// 「現在項目から次へ」も「先頭から」もラップアラウンドで同じ行に着き、判定が
+    /// どちらに転んでも結果が変わらない＝入口 3 を見張れないテストになる。
+    #[test]
+    fn start_search_sees_the_current_item_through_the_same_rule() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                item("alpha.txt"),
+                item("決算資料.xlsx"),
+                item("bravo.txt"),
+                item("決算報告.docx"),
+            ],
+            10,
+        );
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
+
+        // 1 件目の該当（index 1）にカーソルを置く。
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .set_selected_item(1);
+
+        // `Ctrl+K`。`k` は「決算(けっさん)」の読みの 1 文字目。
+        KeyboardHandler::handle_search(&mut state, HWND::default(), b'K' as u16, true, false);
+
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(3),
+            "現在の項目が該当と判定され、その次の該当（index 3）へ進んでいる。\
+             index 1 に留まったなら現在項目チェックが migemo を見ていない"
+        );
+        assert!(
+            state.ui.search_state.has_migemo_candidates(),
+            "検索開始時点で migemo の候補が組まれている"
+        );
+    }
+
+    /// 通常のキー入力経路で `Ctrl+K` → `essan` と打つ。
+    fn type_kessan(state: &mut WindowState) {
+        KeyboardHandler::handle_search(state, HWND::default(), b'K' as u16, true, false);
+        for &c in b"ESSAN" {
+            KeyboardHandler::handle_search(state, HWND::default(), c as u16, false, false);
+        }
+    }
+
+    /// 日本語名しか無い一覧を、辞書の読み込み中に**通常のキー入力経路で**打ち切る。
+    ///
+    /// レビュー（PR#1321）で 2 度指摘された end-to-end の穴。`handle_search_input` は
+    /// 拡張したクエリに該当が無いと末尾 1 文字へリセットするので、辞書が届く前は 1 文字ごとに
+    /// 空振りし、`kessan` が `n` まで潰れる。照合器だけ組み直しても**元の入力が残っていない**。
+    ///
+    /// リセット自体は従来どおり起こる（止めると下の ASCII fallback が壊れる）。打鍵列を
+    /// `SearchState::typed` が別に保ち、辞書が届いた時点でそちらを使う。
+    #[test]
+    fn typed_input_survives_the_reset_and_is_used_once_the_dictionary_arrives() {
+        let mut state = create_test_state();
+        // 英字名を置かない。置くと途中のクエリが偶然当たってリセットを免れ、
+        // 打鍵列を保っていなくてもテストが通ってしまう。
+        seed_list_with_viewport(
+            &mut state,
+            vec![item("決算資料.xlsx"), item("報告書.docx")],
+            10,
+        );
+        state.ui.migemo.set_loading_for_test();
+
+        type_kessan(&mut state);
+
+        assert_eq!(
+            state.ui.search_state.query(),
+            "n",
+            "クエリは従来どおり末尾 1 文字へリセットされる"
+        );
+        assert_eq!(
+            state.ui.search_state.typed(),
+            "kessan",
+            "打鍵列はリセットの影響を受けず残る"
+        );
+
+        // 読み込み完了 → 完了通知の処理。
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
+        KeyboardHandler::on_migemo_dictionary_loaded(&mut state);
+
+        assert_eq!(
+            state.ui.search_state.query(),
+            "kessan",
+            "打鍵列で当たったのでクエリもそちらへ戻る"
+        );
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(0),
+            "「決算資料.xlsx」へ飛ぶ"
+        );
+    }
+
+    /// **読み込み中でも ASCII 前方一致の当たり方は従来どおり。**
+    ///
+    /// レビューで指摘された退行。読み込み中だけリセットを止めていた版では、この一覧で
+    /// `kessan` と打つとクエリが `kessan` のまま何も選ばれなかった。辞書の状態に関わらず
+    /// `n` へリセットして `nice.txt` へ飛ぶのが従来の挙動。
+    #[test]
+    fn ascii_fallback_is_unchanged_while_the_dictionary_is_loading() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("nice.txt")], 10);
+        state.ui.migemo.set_loading_for_test();
+
+        type_kessan(&mut state);
+
+        assert_eq!(
+            state.ui.search_state.query(),
+            "n",
+            "読み込み中でも末尾 1 文字へリセットする"
+        );
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(1),
+            "`n` で `nice.txt` に当たる（従来どおり）"
+        );
+    }
+
+    /// 辞書を使わない構成でも同じ（対照）。
+    #[test]
+    fn ascii_fallback_is_unchanged_without_a_dictionary() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("nice.txt")], 10);
+        // 辞書は無効（`Disabled`）のまま。
+
+        type_kessan(&mut state);
+
+        assert_eq!(state.ui.search_state.query(), "n");
+        assert_eq!(state.ui.search_state.last_match_index, Some(1));
+    }
+
+    /// 打鍵列でも当たらないなら、クエリ表示は勝手に伸びない。
+    ///
+    /// 打ち間違いで終わった検索に辞書が届いたとき、画面のクエリだけが `kessan` へ伸びて
+    /// 何も選ばれない、という状態を作らない。
+    #[test]
+    fn dictionary_arrival_keeps_the_query_when_the_typed_input_still_misses() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("nice.txt")], 10);
+        state.ui.migemo.set_loading_for_test();
+
+        type_kessan(&mut state);
+        assert_eq!(
+            state.ui.search_state.query(),
+            "n",
+            "前提: `n` へリセット済み"
+        );
+
+        // 「けっさん」を引けない辞書が届く。
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("ほうこく\t報告\n"));
+        KeyboardHandler::on_migemo_dictionary_loaded(&mut state);
+
+        assert_eq!(
+            state.ui.search_state.query(),
+            "n",
+            "打鍵列でも当たらないのでクエリは戻さない"
+        );
+        assert_eq!(state.ui.search_state.last_match_index, Some(1));
+    }
+
+    /// 検索の途中で辞書の読み込みが終わったら、次のジャンプから migemo が効く。
+    ///
+    /// 起動直後は辞書が背景で読み込まれており、その間に打ったクエリは ASCII の照合器で
+    /// 固定される。**次項目サーチは `set_query` を通らない**ので、走査の入口で辞書へ
+    /// 追随していないと「読み込みが終わっているのに、その検索だけ日本語名に当たらない」
+    /// が残る。ここは走査の入口（`perform_search_and_jump`）がそれを拾うことを見る。
+    #[test]
+    fn jump_picks_up_a_dictionary_that_finished_loading_mid_search() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![item("alpha.txt"), item("bravo.txt"), item("決算資料.xlsx")],
+            10,
+        );
+
+        // 読み込み中に `kessan` まで打った状態（辞書はまだ無い）。
+        state.ui.search_state.set_query("kessan", None);
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        assert_eq!(
+            state.ui.search_state.last_match_index, None,
+            "前提: 辞書が無いうちは日本語名に当たらない"
+        );
+
+        // ここで読み込みが完了する。
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
+
+        // 次項目サーチ（`set_query` を通らない経路）でも当たる。
+        KeyboardHandler::perform_search_and_jump(&mut state, true);
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(2),
+            "読み込み完了後は同じクエリのまま日本語名へ飛ぶ"
+        );
+    }
+
+    /// 逆方向の走査も同じく辞書へ追随する。
+    #[test]
+    fn backward_jump_picks_up_a_dictionary_that_finished_loading() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![item("alpha.txt"), item("bravo.txt"), item("決算資料.xlsx")],
+            10,
+        );
+        state.ui.search_state.set_query("kessan", None);
+
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
+
+        KeyboardHandler::perform_search_and_jump_backward(&mut state, false);
+        assert_eq!(state.ui.search_state.last_match_index, Some(2));
+    }
+
+    /// 辞書が無ければ 3 つの入口すべてが従来どおり（受け入れ基準の 2 つ目）。
+    #[test]
+    fn without_dictionary_all_entry_points_keep_ascii_behaviour() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![item("alpha.txt"), item("決算資料.xlsx"), item("kessan.txt")],
+            10,
+        );
+        state.ui.search_state.set_query("kessan", None);
+
+        assert_eq!(
+            SearchController::find_matching_item_from(&state, None),
+            Some(2),
+            "辞書が無ければ ASCII 前方一致の `kessan.txt` だけに当たる"
+        );
+        assert_eq!(
+            SearchController::find_matching_item_before(&state, None),
+            Some(2),
+            "逆方向も同じ"
+        );
+        assert!(
+            !state.ui.search_state.has_migemo_candidates(),
+            "候補集合を持たない"
+        );
     }
 }
 
@@ -266,7 +672,7 @@ mod tests {
     #[test]
     fn forward_jump_submits_role_resolve_for_revealed_row() {
         let mut state = state_with_far_match();
-        state.ui.search_state.query = "zebra".to_string();
+        state.ui.search_state.set_query("zebra", None);
 
         KeyboardHandler::perform_search_and_jump(&mut state, false);
 
@@ -284,7 +690,7 @@ mod tests {
     #[test]
     fn backward_jump_submits_role_resolve_for_revealed_row() {
         let mut state = state_with_far_match();
-        state.ui.search_state.query = "zebra".to_string();
+        state.ui.search_state.set_query("zebra", None);
 
         // 逆方向は末尾から探すので、先頭にいる状態でも末尾の一致行へ飛ぶ。
         KeyboardHandler::perform_search_and_jump_backward(&mut state, false);

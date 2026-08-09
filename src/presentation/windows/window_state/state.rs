@@ -148,6 +148,11 @@ pub struct UIState {
     pub theme_state: ThemeState,
     pub search_state: SearchState,
 
+    /// migemo 辞書（#864）。インクリメンタルサーチをローマ字で日本語ファイル名へ当てる。
+    /// 辞書は同梱せず設定で指したものを**背景スレッドで**読み、読み終わるまで／設定が無ければ
+    /// 従来の ASCII 前方一致で動く。詳細は [`migemo_state`](super::migemo_state)。
+    pub migemo: super::migemo_state::MigemoState,
+
     /// アクティブペインの現在パスがあるドライブの空き容量（#680 / #1192）。
     /// `GetDiskFreeSpaceExW` は遅いことがある（コールドなマップドライブで実測 5.8 秒）ため、
     /// ナビゲーション・ファイル操作完了など [`StatusUiController::update_status_bar`] を通る

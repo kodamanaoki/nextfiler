@@ -272,6 +272,15 @@ impl WindowState {
         let ui_components = UIComponents::default();
         let search_state = SearchState::default();
 
+        // migemo 辞書（#864）。読み込みは背景スレッドなのでここでは戻りを待たない。
+        // 読み終わるまでインクリメンタルサーチは従来の ASCII 前方一致で動く。
+        let migemo = super::migemo_state::MigemoState::default();
+        let migemo_config = config.migemo.clone().unwrap_or_default();
+        migemo.apply_config(
+            migemo_config.is_enabled(),
+            migemo_config.dict_path.as_ref().map(std::path::Path::new),
+        );
+
         let ui = UIState {
             pane_manager,
             tree_view_state,
@@ -285,6 +294,7 @@ impl WindowState {
             // If the intent was to remove `search_state`, please provide a snippet that
             // correctly removes it or replaces it with a valid field.
             search_state,
+            migemo,
             disk_space: Default::default(),
             home_load: Default::default(),
             folder_existence: Default::default(),

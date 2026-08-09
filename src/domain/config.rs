@@ -347,6 +347,10 @@ pub struct AppConfig {
     /// ファイルタグ（#641 / #1317）。セクションごと無い旧 config は既定（有効）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<TagConfig>,
+    /// migemo 対応インクリメンタルサーチ（#864）。セクションごと無い旧 config は
+    /// 「辞書未設定」として扱う（従来どおりの ASCII 前方一致）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migemo: Option<MigemoConfig>,
 }
 
 impl AppConfig {
@@ -875,6 +879,36 @@ pub struct TagConfig {
     /// タグのバッジ・タグ列を出すか。`None`/未設定は**有効**（既定オン）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+}
+
+/// migemo 対応インクリメンタルサーチ（#864）。`[migemo]` セクション。
+///
+/// **辞書は同梱しない。** C/Migemo の標準辞書は SKK 辞書から生成された GPL であり、
+/// アプリのライセンスが未確定のまま配布物へ含められないため、利用者が置いた辞書を
+/// [`dict_path`](Self::dict_path) で指したときだけ有効になる。辞書の入手先は
+/// `docs/development/migemo_dictionary.md` を参照。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct MigemoConfig {
+    /// migemo を使うか。`None`/未設定は**有効**（既定オン）。
+    ///
+    /// 辞書のパスを消さずに一時的に切りたい場合に使う。無効なら辞書は読み込まない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// 辞書ファイルのパス。`None`/未設定・空欄は「辞書なし」で、インクリメンタルサーチは
+    /// 従来どおりの ASCII 前方一致で動く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dict_path: Option<String>,
+}
+
+impl MigemoConfig {
+    /// migemo が有効か。未設定は有効扱い（既定オン）。
+    ///
+    /// 有効でも [`dict_path`](Self::dict_path) が無ければ何も起きない。「有効かどうか」と
+    /// 「辞書があるかどうか」は別で、設定ダイアログはその 2 つを分けて見せる。
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
 }
 
 /// 閲覧専用アプリ（ビューア）の登録（#855）。`[viewer]` セクション。
