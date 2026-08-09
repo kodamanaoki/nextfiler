@@ -13,6 +13,16 @@ pub struct SearchState {
     pub is_searching: bool,
     /// 小文字化済みの検索クエリ。読み出しは [`query`](SearchState::query)。
     query: String,
+    /// 検索開始から**実際に打たれた**文字列（#864）。
+    ///
+    /// `query` は該当が無いと末尾 1 文字へリセットされる（既存仕様）。日本語名しか無い
+    /// フォルダーで辞書の読み込み中に `kessan` と打つと 1 文字ごとに空振りするため、
+    /// 読み込みが終わる頃には `query` が `n` まで潰れていて、打った内容が残らない。
+    ///
+    /// リセットそのものは**変えない**——変えると読み込み中だけ ASCII 前方一致の挙動が
+    /// 従来と違ってしまう（`nice.txt` へ飛べなくなる）。代わりに打鍵列をここへ別に貯め、
+    /// 辞書が届いた時点でこちらを使って評価し直す。
+    typed: String,
     /// `query` から組んだ照合器。判定はすべてこれを通す。
     matcher: IncrementalMatcher,
     /// [`matcher`](Self::matcher) を組んだときの辞書。読み込み完了・設定変更で辞書が
@@ -27,6 +37,7 @@ impl Default for SearchState {
         Self {
             is_searching: false,
             query: String::new(),
+            typed: String::new(),
             matcher: IncrementalMatcher::empty(),
             built_with: None,
             last_input: Instant::now(),
@@ -41,11 +52,49 @@ impl SearchState {
         &self.query
     }
 
-    /// クエリを差し替え、照合器を組み直す。
+    /// 実際に打たれた文字列（リセットの影響を受けない）。
+    pub fn typed(&self) -> &str {
+        &self.typed
+    }
+
+    /// クエリを差し替え、照合器を組み直す。打鍵列も同じ内容へそろえる。
     ///
     /// `dict` を渡すと migemo が効く。`None` なら従来どおりの ASCII 前方一致。
     pub fn set_query(&mut self, query: impl Into<String>, dict: Option<Arc<MigemoDictionary>>) {
-        self.query = query.into().to_lowercase();
+        let query = query.into().to_lowercase();
+        self.typed = query.clone();
+        self.assign(query, dict);
+    }
+
+    /// 打鍵を 1 文字足してクエリを伸ばす。打鍵列も伸びる。
+    pub fn extend_query(&mut self, c: char, dict: Option<Arc<MigemoDictionary>>) {
+        let c = c.to_ascii_lowercase();
+        self.typed.push(c);
+        let mut extended = self.query.clone();
+        extended.push(c);
+        self.assign(extended, dict);
+    }
+
+    /// クエリだけを差し替える（打鍵列は保つ）。
+    ///
+    /// 伸ばしたクエリに該当が無かったときのリセット用。ここで打鍵列まで捨てると、
+    /// 辞書が遅れて届いたときに「利用者が何を打ったか」が分からなくなる。
+    pub fn reset_query_keeping_typed(
+        &mut self,
+        query: impl Into<String>,
+        dict: Option<Arc<MigemoDictionary>>,
+    ) {
+        self.assign(query.into().to_lowercase(), dict);
+    }
+
+    /// 打鍵列をクエリに戻して組み直す。辞書が遅れて届いたときに使う。
+    pub fn restore_typed(&mut self, dict: Option<Arc<MigemoDictionary>>) {
+        let typed = self.typed.clone();
+        self.assign(typed, dict);
+    }
+
+    fn assign(&mut self, query: String, dict: Option<Arc<MigemoDictionary>>) {
+        self.query = query;
         self.matcher = IncrementalMatcher::new(&self.query, dict.as_deref());
         self.built_with = dict;
     }
@@ -71,8 +120,8 @@ impl SearchState {
         if unchanged {
             return;
         }
-        self.matcher = IncrementalMatcher::new(&self.query, dict.as_deref());
-        self.built_with = dict;
+        let query = self.query.clone();
+        self.assign(query, dict);
     }
 
     /// クエリの末尾 1 文字を削る。削って空になる場合は削らず `false` を返す
@@ -90,6 +139,7 @@ impl SearchState {
     /// クエリを空にする。検索モードの終了時に使う。
     pub fn clear_query(&mut self) {
         self.query.clear();
+        self.typed.clear();
         self.matcher = IncrementalMatcher::empty();
         self.built_with = None;
     }
