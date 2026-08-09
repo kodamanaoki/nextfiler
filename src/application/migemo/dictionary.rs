@@ -6,6 +6,7 @@
 //! [`BTreeMap`] へ入れ直してから引く。ソート済みを前提にストリームで舐める実装にすると、
 //! 片方の辞書でだけ何も引けなくなる。
 
+use super::normalize_for_match;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 読み → 単語群。
@@ -19,6 +20,13 @@ impl MigemoDictionary {
     ///
     /// 行区切りは CRLF / LF のどちらでもよい（配布物によって異なる）。タブを含まない行と
     /// 単語が 1 つも無い行は読み飛ばす。同じ読みが複数行に現れた場合は単語を足し合わせる。
+    ///
+    /// 読みも単語も取り込みの時点で [`normalize_for_match`] を通す。**読みを素のまま入れると、
+    /// 分解済み（`か` + U+3099）で作られた辞書が引けなくなる**——引く側の読みはローマ字から
+    /// 作るので必ず合成済みで、前方一致しない。揃える場所を照合側だけにすると、この非対称が
+    /// 残る。
+    ///
+    /// [`normalize_for_match`]: super::normalize_for_match
     pub fn parse(text: &str) -> Self {
         let mut entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -28,11 +36,12 @@ impl MigemoDictionary {
             let Some(reading) = fields.next().filter(|r| !r.is_empty()) else {
                 continue;
             };
+            let reading = normalize_for_match(reading);
             for word in fields.filter(|w| !w.is_empty()) {
                 entries
-                    .entry(reading.to_string())
+                    .entry(reading.clone())
                     .or_default()
-                    .push(word.to_string());
+                    .push(normalize_for_match(word));
             }
         }
 
@@ -168,6 +177,22 @@ mod tests {
             out,
             BTreeSet::from(["愛".to_string(), "藍".to_string()]),
             "同じ読みが複数行に現れたら足し合わせる"
+        );
+    }
+
+    #[test]
+    fn normalizes_readings_and_words_on_ingest() {
+        // 分解済み（`か` + U+3099）で作られた辞書でも、合成済みの読みで引ける。
+        // 揃える場所を照合側だけにすると、引く側の読み（ローマ字由来なので必ず合成済み）と
+        // 非対称になり、この辞書からは 1 件も引けなくなる。
+        let dict = MigemoDictionary::parse("か\u{3099}っこう\tか\u{3099}くえん\n");
+
+        let mut out = BTreeSet::new();
+        assert!(dict.collect_words("がっこう", 100, &mut out));
+        assert_eq!(
+            out,
+            BTreeSet::from(["がくえん".to_string()]),
+            "読みも単語も合成済みで持つ"
         );
     }
 

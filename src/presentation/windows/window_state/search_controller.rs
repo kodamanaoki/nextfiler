@@ -18,10 +18,7 @@ impl SearchController {
         state.ui.search_state.is_searching = true;
         // 辞書は `Arc` で取り出してから渡す。`search_state` の可変借用と同居させるため。
         let dict = state.ui.migemo.dictionary();
-        state
-            .ui
-            .search_state
-            .set_query(c.to_string(), dict.as_deref());
+        state.ui.search_state.set_query(c.to_string(), dict);
         state.ui.search_state.last_input = Instant::now();
         state.ui.search_state.last_match_index = None;
 

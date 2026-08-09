@@ -1,5 +1,6 @@
 use crate::application::incremental_matcher::IncrementalMatcher;
 use crate::application::migemo::MigemoDictionary;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// インクリメンタルサーチの状態。
@@ -14,6 +15,9 @@ pub struct SearchState {
     query: String,
     /// `query` から組んだ照合器。判定はすべてこれを通す。
     matcher: IncrementalMatcher,
+    /// [`matcher`](Self::matcher) を組んだときの辞書。読み込み完了・設定変更で辞書が
+    /// 差し替わったことを [`sync_matcher`](Self::sync_matcher) が見分けるために持つ。
+    built_with: Option<Arc<MigemoDictionary>>,
     pub last_input: Instant,
     pub last_match_index: Option<i32>,
 }
@@ -24,6 +28,7 @@ impl Default for SearchState {
             is_searching: false,
             query: String::new(),
             matcher: IncrementalMatcher::empty(),
+            built_with: None,
             last_input: Instant::now(),
             last_match_index: None,
         }
@@ -39,14 +44,40 @@ impl SearchState {
     /// クエリを差し替え、照合器を組み直す。
     ///
     /// `dict` を渡すと migemo が効く。`None` なら従来どおりの ASCII 前方一致。
-    pub fn set_query(&mut self, query: impl Into<String>, dict: Option<&MigemoDictionary>) {
+    pub fn set_query(&mut self, query: impl Into<String>, dict: Option<Arc<MigemoDictionary>>) {
         self.query = query.into().to_lowercase();
-        self.matcher = IncrementalMatcher::new(&self.query, dict);
+        self.matcher = IncrementalMatcher::new(&self.query, dict.as_deref());
+        self.built_with = dict;
+    }
+
+    /// 辞書が差し替わっていたら照合器を組み直す。
+    ///
+    /// **走査の直前に必ず呼ぶ。** 照合器はクエリを打った時点の辞書のスナップショットなので、
+    /// 呼ばないと次の穴が残る: 起動直後は辞書の読み込みが背景で走っており、その間に
+    /// `Ctrl+K` から `kessan` まで打つと ASCII の照合器のまま固定される。読み込みが終わっても
+    /// **次項目サーチ（同じ末尾文字の `Ctrl+[A-Z]`）は `set_query` を通らない**ので、
+    /// 何文字か打ち直すまで日本語名に当たらない。
+    ///
+    /// 設定ダイアログで辞書を差し替えた直後の検索も同じ経路で追随する。
+    pub fn sync_matcher(&mut self, dict: Option<Arc<MigemoDictionary>>) {
+        if self.query.is_empty() {
+            return;
+        }
+        let unchanged = match (&self.built_with, &dict) {
+            (None, None) => true,
+            (Some(built), Some(current)) => Arc::ptr_eq(built, current),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        self.matcher = IncrementalMatcher::new(&self.query, dict.as_deref());
+        self.built_with = dict;
     }
 
     /// クエリの末尾 1 文字を削る。削って空になる場合は削らず `false` を返す
     /// （クエリ 1 文字での `Backspace` は検索モードの終了であって短縮ではない）。
-    pub fn pop_char(&mut self, dict: Option<&MigemoDictionary>) -> bool {
+    pub fn pop_char(&mut self, dict: Option<Arc<MigemoDictionary>>) -> bool {
         if self.query.chars().count() <= 1 {
             return false;
         }
@@ -60,6 +91,7 @@ impl SearchState {
     pub fn clear_query(&mut self) {
         self.query.clear();
         self.matcher = IncrementalMatcher::empty();
+        self.built_with = None;
     }
 
     /// 表示名が現在のクエリに該当するか。
@@ -80,8 +112,8 @@ impl SearchState {
 mod tests {
     use super::*;
 
-    fn dict() -> MigemoDictionary {
-        MigemoDictionary::parse("けっさん\t決算\n")
+    fn dict() -> Arc<MigemoDictionary> {
+        Arc::new(MigemoDictionary::parse("けっさん\t決算\n"))
     }
 
     #[test]
@@ -89,12 +121,12 @@ mod tests {
         let dict = dict();
         let mut state = SearchState::default();
 
-        state.set_query("kessan", Some(&dict));
+        state.set_query("kessan", Some(dict.clone()));
         assert_eq!(state.query(), "kessan");
         assert!(state.matches("決算資料.xlsx"));
 
         // クエリを差し替えたら照合も追随する。
-        state.set_query("re", Some(&dict));
+        state.set_query("re", Some(dict));
         assert_eq!(state.query(), "re");
         assert!(state.matches("README.md"));
         assert!(!state.matches("決算資料.xlsx"));
@@ -112,9 +144,9 @@ mod tests {
     fn pop_char_shortens_and_rebuilds() {
         let dict = dict();
         let mut state = SearchState::default();
-        state.set_query("kessan", Some(&dict));
+        state.set_query("kessan", Some(dict.clone()));
 
-        assert!(state.pop_char(Some(&dict)));
+        assert!(state.pop_char(Some(dict)));
         assert_eq!(state.query(), "kessa");
         assert!(
             state.matches("決算資料.xlsx"),
@@ -134,10 +166,66 @@ mod tests {
     fn clear_query_drops_the_matcher() {
         let dict = dict();
         let mut state = SearchState::default();
-        state.set_query("kessan", Some(&dict));
+        state.set_query("kessan", Some(dict));
         assert!(state.has_migemo_candidates(), "前提: 候補を持っている");
 
         state.clear_query();
+        assert!(state.query().is_empty());
+        assert!(!state.has_migemo_candidates());
+    }
+
+    #[test]
+    fn sync_matcher_picks_up_a_dictionary_that_finished_loading() {
+        // 起動直後は辞書の読み込みが背景で走っている。その間に打ったクエリは ASCII の
+        // 照合器で固定されるので、読み込み完了後に走査の前で組み直せているか。
+        let mut state = SearchState::default();
+        state.set_query("kessan", None);
+        assert!(!state.matches("決算資料.xlsx"), "前提: まだ当たらない");
+
+        state.sync_matcher(Some(dict()));
+
+        assert!(
+            state.matches("決算資料.xlsx"),
+            "読み込み完了後は同じクエリのまま日本語名に当たる"
+        );
+        assert_eq!(state.query(), "kessan", "クエリは変えない");
+    }
+
+    #[test]
+    fn sync_matcher_follows_a_replaced_dictionary() {
+        // 設定ダイアログで別の辞書へ差し替えたときも追随する。
+        let first = Arc::new(MigemoDictionary::parse("けっさん\t決算\n"));
+        let second = Arc::new(MigemoDictionary::parse("けっさん\t結審\n"));
+
+        let mut state = SearchState::default();
+        state.set_query("kessan", Some(first));
+        assert!(state.matches("決算資料.xlsx"));
+
+        state.sync_matcher(Some(second));
+
+        assert!(state.matches("結審記録.txt"), "新しい辞書の語に当たる");
+        assert!(!state.matches("決算資料.xlsx"), "古い辞書の語は落ちる");
+    }
+
+    #[test]
+    fn sync_matcher_is_a_no_op_for_the_same_dictionary() {
+        // 走査のたびに呼ばれるので、同じ辞書なら組み直さない（候補構築は毎回数 ms かかる）。
+        let dict = dict();
+        let mut state = SearchState::default();
+        state.set_query("kessan", Some(dict.clone()));
+
+        state.sync_matcher(Some(dict.clone()));
+        state.sync_matcher(Some(dict));
+
+        assert!(state.matches("決算資料.xlsx"));
+        assert_eq!(state.query(), "kessan");
+    }
+
+    #[test]
+    fn sync_matcher_ignores_an_empty_query() {
+        // 検索していない間に辞書が届いても何も起きない。
+        let mut state = SearchState::default();
+        state.sync_matcher(Some(dict()));
         assert!(state.query().is_empty());
         assert!(!state.has_migemo_candidates());
     }

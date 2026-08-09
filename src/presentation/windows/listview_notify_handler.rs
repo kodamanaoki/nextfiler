@@ -588,7 +588,7 @@ fn handle_backspace(state: &mut WindowState, window: HWND, pane_index: usize) {
         // 検索中: クエリ末尾1文字削除、1文字なら検索終了。
         // 削るときは照合器も組み直す必要があるので `pop_char` を通す（#864）。
         let dict = state.ui.migemo.dictionary();
-        if state.ui.search_state.pop_char(dict.as_deref()) {
+        if state.ui.search_state.pop_char(dict) {
             state.ui.search_state.last_match_index = None;
             KeyboardHandler::perform_search_and_jump(state, false);
         } else {

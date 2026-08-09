@@ -13,7 +13,7 @@
 //!
 //! migemo 辞書が無い・無効・候補が多すぎるときは、**従来と同一の ASCII 前方一致**に落ちる。
 
-use crate::application::migemo::{CandidateSet, MigemoDictionary, candidates};
+use crate::application::migemo::{CandidateSet, MigemoDictionary, candidates, normalize_for_match};
 
 /// クエリ 1 つ分の照合器。
 ///
@@ -30,7 +30,9 @@ pub struct IncrementalMatcher {
 impl IncrementalMatcher {
     /// クエリと（あれば）辞書から照合器を組む。
     pub fn new(query: &str, dict: Option<&MigemoDictionary>) -> Self {
-        let query_lower = query.to_lowercase();
+        // 表示名側と同じ正規形にしておく（クエリは `A-Z` 由来なので実質は小文字化だけだが、
+        // 比べる 2 つを別の関数で作らないほうが後で食い違わない）。
+        let query_lower = normalize_for_match(query);
         let candidates = dict.and_then(|dict| candidates::build(&query_lower, dict));
         Self {
             query_lower,
@@ -48,16 +50,17 @@ impl IncrementalMatcher {
 
     /// 表示名 `name` が現在のクエリに該当するか。
     ///
-    /// 大文字小文字は区別しない。migemo の候補があれば、ASCII 前方一致に**加えて**
-    /// 候補一致でも該当とする（従来当たっていた名前が当たらなくなることはない）。
+    /// 大文字小文字は区別せず、Unicode の合成形も揃えてから比べる
+    /// （[`candidates::normalize_for_match`]）。migemo の候補があれば、ASCII 前方一致に
+    /// **加えて**候補一致でも該当とする（従来当たっていた名前が当たらなくなることはない）。
     pub fn matches(&self, name: &str) -> bool {
-        let name_lower = name.to_lowercase();
-        if name_lower.starts_with(&self.query_lower) {
+        let name_key = normalize_for_match(name);
+        if name_key.starts_with(&self.query_lower) {
             return true;
         }
         self.candidates
             .as_ref()
-            .is_some_and(|set| set.matches_prefix(&name_lower))
+            .is_some_and(|set| set.matches_prefix(&name_key))
     }
 
     /// migemo の候補集合を持っているか（テストと診断用）。
@@ -123,6 +126,20 @@ mod tests {
         assert!(
             !matcher.matches("2026年決算.xlsx"),
             "前方一致であって部分一致ではない"
+        );
+    }
+
+    #[test]
+    fn matches_decomposed_names() {
+        // 走査は生の表示名を渡してくるので、正規化はこの型の責任。
+        // 分解済みの濁点（macOS 由来のファイル名）でも当たること。
+        let dict = MigemoDictionary::parse("がっこう\t学校\n");
+        let matcher = IncrementalMatcher::new("gakkou", Some(&dict));
+
+        assert!(matcher.matches("学校案内.pdf"), "合成済みの漢字名");
+        assert!(
+            matcher.matches("か\u{3099}っこう.txt"),
+            "分解済みのひらがな名（素の to_lowercase() だけでは当たらない）"
         );
     }
 }

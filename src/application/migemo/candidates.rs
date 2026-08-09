@@ -9,7 +9,7 @@
 //! 絞り込めていない候補で飛ぶと、利用者から見て無関係な項目へカーソルが動くため、
 //! 従来どおりの ASCII 前方一致だけに任せる。
 
-use super::MigemoDictionary;
+use super::{MigemoDictionary, normalize_for_match};
 use crate::domain::romaji;
 use std::collections::{BTreeSet, HashSet};
 
@@ -30,13 +30,16 @@ pub struct CandidateSet {
 }
 
 impl CandidateSet {
-    /// 小文字化済みの表示名 `name_lower` が、いずれかの候補で始まるか。
-    pub fn matches_prefix(&self, name_lower: &str) -> bool {
-        for (count, (idx, ch)) in name_lower.char_indices().enumerate() {
+    /// 表示名が、いずれかの候補で始まるか。
+    ///
+    /// `name_key` は [`normalize_for_match`] を通した形であること（候補側も同じ形で
+    /// 持っているため、片方だけ生のまま渡すと分解済みの濁点が当たらない）。
+    pub fn matches_prefix(&self, name_key: &str) -> bool {
+        for (count, (idx, ch)) in name_key.char_indices().enumerate() {
             if count >= self.max_chars {
                 break;
             }
-            if self.words.contains(&name_lower[..idx + ch.len_utf8()]) {
+            if self.words.contains(&name_key[..idx + ch.len_utf8()]) {
                 return true;
             }
         }
@@ -99,7 +102,10 @@ pub fn build(query: &str, dict: &MigemoDictionary) -> Option<CandidateSet> {
         return None;
     }
 
-    let words: HashSet<String> = words.into_iter().map(|w| w.to_lowercase()).collect();
+    // 候補も表示名と同じ正規形へ揃える（[`normalize_for_match`]）。文字数の上限は
+    // **揃えた後**で数える——分解済みのまま数えると、合成後より長い値になって
+    // 走査が無駄に伸びる（短くなることは無いので取りこぼしはしない）。
+    let words: HashSet<String> = words.iter().map(|w| normalize_for_match(w)).collect();
     let max_chars = words.iter().map(|w| w.chars().count()).max().unwrap_or(0);
     Some(CandidateSet { words, max_chars })
 }
@@ -217,6 +223,43 @@ mod tests {
         let set = build("s", &sample_dict()).expect("子音 1 文字でも候補は組める");
         assert!(set.matches_prefix("しゃしん.jpg"));
         assert!(!set.matches_prefix("報告書.docx"));
+    }
+
+    #[test]
+    fn matches_decomposed_names() {
+        // macOS 由来のファイル名は濁点が分解済み（`か` + U+3099）で来る。辞書側は合成済み
+        // （`が` = U+304C）なので、揃えないと日本語名検索が生成元によって欠落する。
+        let dict = MigemoDictionary::parse("がっこう\t学校\n");
+        let set = build("gakkou", &dict).expect("候補が組める");
+
+        let decomposed = "か\u{3099}っこう.txt";
+        assert_ne!(
+            decomposed, "がっこう.txt",
+            "前提: 分解済みと合成済みはバイト列として別物"
+        );
+        assert!(
+            set.matches_prefix(&normalize_for_match(decomposed)),
+            "分解済みのひらがな名にも当たる"
+        );
+        assert!(
+            set.matches_prefix(&normalize_for_match("学校案内.pdf")),
+            "合成済みの漢字名にも当たる"
+        );
+    }
+
+    #[test]
+    fn candidates_are_stored_in_the_normalized_form() {
+        // 辞書側の**単語**が分解済みでも、候補は正規形で持つ（表示名が合成済みでも当たる）。
+        //
+        // 単語を読みと別の綴りにしてあるのが肝。同じにすると、読みそのものから作る候補
+        // （ローマ字由来なので必ず合成済み）が先に当たってしまい、辞書単語の正規化が
+        // 抜けていても素通りする。
+        let dict = MigemoDictionary::parse("か\u{3099}っこう\tか\u{3099}くえん\n");
+        let set = build("gakkou", &dict).expect("候補が組める");
+        assert!(
+            set.matches_prefix(&normalize_for_match("がくえん.txt")),
+            "辞書の単語が分解済みでも合成済みの名前に当たる"
+        );
     }
 
     #[test]

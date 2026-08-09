@@ -123,6 +123,12 @@ impl KeyboardHandler {
     }
 
     pub fn perform_search_and_jump_backward(state: &mut WindowState, find_prev: bool) {
+        // 辞書の読み込みが背景で終わっていたら、走査の前に照合器を追随させる（#864）。
+        // 次項目・前項目サーチは `set_query` を通らないので、ここで拾わないと
+        // 「読み込み完了後も、その検索だけ日本語名に当たらない」が残る。
+        let dict = state.ui.migemo.dictionary();
+        state.ui.search_state.sync_matcher(dict);
+
         let start_from = if find_prev {
             state.ui.search_state.last_match_index
         } else {
@@ -155,6 +161,10 @@ impl KeyboardHandler {
     }
 
     pub fn perform_search_and_jump(state: &mut WindowState, find_next: bool) {
+        // 逆方向と同じく、走査の前に辞書の差し替えへ追随する（#864）。
+        let dict = state.ui.migemo.dictionary();
+        state.ui.search_state.sync_matcher(dict);
+
         let start_from = if find_next {
             state.ui.search_state.last_match_index
         } else {
@@ -210,14 +220,11 @@ impl KeyboardHandler {
         state
             .ui
             .search_state
-            .set_query(combined_query, dict.as_deref());
+            .set_query(combined_query, dict.clone());
 
         // 拡張したクエリに該当が無ければ、入力した 1 文字だけのクエリへ置き換えて検索し直す。
         if SearchController::find_matching_item_from(state, None).is_none() {
-            state
-                .ui
-                .search_state
-                .set_query(c_lower.to_string(), dict.as_deref());
+            state.ui.search_state.set_query(c_lower.to_string(), dict);
         }
         state.ui.search_state.last_input = std::time::Instant::now();
         state.ui.search_state.last_match_index = None;
@@ -281,7 +288,7 @@ mod migemo_wiring_tests {
     fn forward_scan_finds_japanese_name_by_romaji() {
         let mut state = state_with_japanese_names();
         let dict = state.ui.migemo.dictionary();
-        state.ui.search_state.set_query("kessan", dict.as_deref());
+        state.ui.search_state.set_query("kessan", dict);
 
         assert_eq!(
             SearchController::find_matching_item_from(&state, None),
@@ -295,7 +302,7 @@ mod migemo_wiring_tests {
     fn backward_scan_finds_japanese_name_by_romaji() {
         let mut state = state_with_japanese_names();
         let dict = state.ui.migemo.dictionary();
-        state.ui.search_state.set_query("kessan", dict.as_deref());
+        state.ui.search_state.set_query("kessan", dict);
 
         assert_eq!(
             SearchController::find_matching_item_before(&state, None),
@@ -352,6 +359,64 @@ mod migemo_wiring_tests {
             state.ui.search_state.has_migemo_candidates(),
             "検索開始時点で migemo の候補が組まれている"
         );
+    }
+
+    /// 検索の途中で辞書の読み込みが終わったら、次のジャンプから migemo が効く。
+    ///
+    /// 起動直後は辞書が背景で読み込まれており、その間に打ったクエリは ASCII の照合器で
+    /// 固定される。**次項目サーチは `set_query` を通らない**ので、走査の入口で辞書へ
+    /// 追随していないと「読み込みが終わっているのに、その検索だけ日本語名に当たらない」
+    /// が残る。ここは走査の入口（`perform_search_and_jump`）がそれを拾うことを見る。
+    #[test]
+    fn jump_picks_up_a_dictionary_that_finished_loading_mid_search() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![item("alpha.txt"), item("bravo.txt"), item("決算資料.xlsx")],
+            10,
+        );
+
+        // 読み込み中に `kessan` まで打った状態（辞書はまだ無い）。
+        state.ui.search_state.set_query("kessan", None);
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+        assert_eq!(
+            state.ui.search_state.last_match_index, None,
+            "前提: 辞書が無いうちは日本語名に当たらない"
+        );
+
+        // ここで読み込みが完了する。
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
+
+        // 次項目サーチ（`set_query` を通らない経路）でも当たる。
+        KeyboardHandler::perform_search_and_jump(&mut state, true);
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(2),
+            "読み込み完了後は同じクエリのまま日本語名へ飛ぶ"
+        );
+    }
+
+    /// 逆方向の走査も同じく辞書へ追随する。
+    #[test]
+    fn backward_jump_picks_up_a_dictionary_that_finished_loading() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![item("alpha.txt"), item("bravo.txt"), item("決算資料.xlsx")],
+            10,
+        );
+        state.ui.search_state.set_query("kessan", None);
+
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
+
+        KeyboardHandler::perform_search_and_jump_backward(&mut state, false);
+        assert_eq!(state.ui.search_state.last_match_index, Some(2));
     }
 
     /// 辞書が無ければ 3 つの入口すべてが従来どおり（受け入れ基準の 2 つ目）。
