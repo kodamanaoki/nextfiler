@@ -97,6 +97,47 @@ fn new_item_submenu(
     Some(builder)
 }
 
+/// コンテキストメニューの「タグ」サブメニュー（#1317）を組み立てる。
+///
+/// 登録済みタグを並べ、**選択の全部に付いているタグだけ**チェックを立てる（押した結果と
+/// 見えている状態を一致させる規則は `TagController` の doc を参照）。末尾に管理ダイアログの
+/// 入口を置くので、タグが 0 件でもサブメニューは意味を持つ。
+///
+/// id は [`TagController::tags`] の並び順から `TAG_CMD_FIRST + index` で振る。**実行側も同じ
+/// 関数を index で引く**ので、対応表をどこかへ控える必要はない（#884 / #867 と同じ作法）。
+/// 帯（64 枠）に収まらない分は載せない。
+///
+/// `HMENU` の確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
+fn tags_submenu(
+    state: &WindowState,
+    icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
+) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
+    use crate::presentation::components::menu_builder::MenuBuilder;
+    use crate::presentation::windows::window_state::TagController;
+
+    let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
+    let tags = TagController::tags(state);
+    let shown = tags.len().min(menu::TAG_CMD_CAPACITY);
+    if shown == 0 {
+        // 「タグがありません」を無効項目として出す。空のサブメニューは、開いても何も無い
+        // 理由が分からない。
+        builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
+    } else {
+        // 選択項目のキーは**ここで 1 回だけ**求める。タグごとに求め直すと選択数 × タグ数の
+        // 導出になり、大きなフォルダーで全選択して右クリックすると体感で止まる。
+        let keys = TagController::selected_keys(state);
+        for (index, tag) in tags[..shown].iter().enumerate() {
+            let checked = TagController::all_have(state, &keys, &tag.id);
+            builder = builder.add_check_item(menu::TAG_CMD_FIRST + index, &tag.name, checked, true);
+        }
+    }
+    Some(
+        builder
+            .add_separator()
+            .add_item(menu::IDM_TAGS_MANAGE, &crate::fl!("menu-tags-manage")),
+    )
+}
+
 pub struct MainWindowActions;
 
 impl MainWindowActions {
@@ -297,6 +338,19 @@ impl MainWindowActions {
                                 &crate::fl!("menu-file-properties"),
                                 glyph::PROPERTIES,
                             );
+                        // タグ（#1317）。ごみ箱の中の項目は元の場所へ戻る前提のもので、
+                        // 今のパスに付けても復元後には残らないため出さない。設定オフ・
+                        // ハイコントラストでも出さない（付けても見えないため）。
+                        let builder = if !is_in_recycle_bin && state.ui.tags.is_active() {
+                            match tags_submenu(state, icon_style) {
+                                Some(submenu) => builder
+                                    .add_separator()
+                                    .add_submenu(submenu, &crate::fl!("menu-tags-submenu")),
+                                None => builder,
+                            }
+                        } else {
+                            builder
+                        };
                         if selected_is_dir && !is_in_recycle_bin {
                             let reg_label = if selected_is_registered {
                                 crate::fl!("menu-unregister-folder")
@@ -549,44 +603,27 @@ impl MainWindowActions {
         let Ok(builder) = MenuBuilder::new_popup() else {
             return;
         };
-        // NOTE(#887): 列選択メニューはまだレジストリ非駆動。項目（ラベル `fl!` + `IDM_VIEW_COL_*` +
-        // 対応する `command_handler::view` の分岐）を列ごとに手で並べている。トグル可能な列を新設する
-        // ときはここも手編集が要る。将来 #836 の可視カラム拡張時に `columns::toggleable_columns()` を
-        // 走査してメニューを組み立てる形へ寄せると、列追加がテーブル 1 行で完結するようになる。
-        let builder = builder
-            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
-            // Name は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
-            .add_check_item(
-                menu::IDM_VIEW_COL_NAME,
-                &crate::fl!("label-col-name"),
-                true,
-                false,
-            )
-            .add_check_item(
-                menu::IDM_VIEW_COL_SIZE,
-                &crate::fl!("label-col-size"),
-                has(columns::SIZE),
-                true,
-            )
-            .add_check_item(
-                menu::IDM_VIEW_COL_TYPE,
-                &crate::fl!("label-col-type"),
-                has(columns::TYPE),
-                true,
-            )
-            .add_check_item(
-                menu::IDM_VIEW_COL_MODIFIED,
-                &crate::fl!("label-col-modified"),
-                has(columns::MODIFIED),
-                true,
-            )
-            // クラウド同期状態（#1105）。既定非表示なので、初期状態はチェック無し。
-            .add_check_item(
-                menu::IDM_VIEW_COL_STATUS,
-                &crate::fl!("label-col-status"),
-                has(columns::STATUS),
-                true,
-            );
+        // 列選択メニューはレジストリ（`columns::toggleable_columns`）を走査して組む（#1317）。
+        // 以前は項目を列ごとに手で並べていたため、`toggleable: true` の列を足してもここを
+        // 直し忘れると「定義はあるのに一生表示できない列」ができた。ラベルは動的キー解決
+        // （`tr`）で、コマンド id は `columns::toggle_command_id` が単一ソース。
+        //
+        // 分岐側（`command_handler::view`）だけは `dispatch_commands!` がリテラル id を要求する
+        // ため列ごとのままだが、その抜けは `every_command_id_reaches_a_handler` が捕まえる。
+        let mut builder =
+            builder.with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+        for id in columns::toggleable_columns() {
+            let Some(cmd) = columns::toggle_command_id(id) else {
+                continue;
+            };
+            let label = columns::column_def(id)
+                .map(|d| crate::infrastructure::i18n::tr(d.label_key))
+                .unwrap_or_default();
+            // 名前列は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
+            let required = id == columns::NAME;
+            builder = builder.add_check_item(cmd, &label, required || has(id), !required);
+        }
+        let builder = builder;
 
         unsafe {
             if let Ok(cmd) = builder.show_popup(hwnd_target, point.x, point.y) {

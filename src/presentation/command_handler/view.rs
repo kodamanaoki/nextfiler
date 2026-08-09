@@ -157,6 +157,10 @@ dispatch_commands! {
             crate::presentation::itemviews::columns::STATUS,
         );
     }
+    menu::IDM_VIEW_COL_TAGS => {
+        // ファイルタグ（#1317）。値は装飾器が同期で埋めるので、解決の投入ゲートは要らない。
+        ViewSettingsController::toggle_column(state, crate::presentation::itemviews::columns::TAGS);
+    }
 
     menu::IDM_VIEW_TREE => {
         state.ui.layout_state.show_tree_view = !state.ui.layout_state.show_tree_view;

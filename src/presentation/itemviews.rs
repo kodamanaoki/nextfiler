@@ -15,5 +15,6 @@ pub mod overlay_badges;
 pub mod selection_manager;
 pub mod shell_binding;
 pub mod shell_context_menu;
+pub mod tag_badges;
 pub mod thumbnail_cache;
 pub mod virtual_data_object;

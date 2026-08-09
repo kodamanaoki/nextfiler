@@ -114,6 +114,18 @@ impl WindowState {
         );
         cloud_fs.set_pinned_folder_manager(pinned_folder_manager);
 
+        // ファイルタグ（#1317）。`config.toml` とは別ファイル（`tags.toml`）から読み込む。
+        // 読めなかった原本は最初の保存より前に退避しておく——空のタグ集合を書き戻すと、
+        // 手で付けたタグを取り戻す方法が無くなる（#1290 と同じ順序）。
+        let tag_repository = Arc::new(crate::infrastructure::tag_repository::TagRepository::new(
+            crate::infrastructure::app_paths::tags_file(),
+        ));
+        let (tag_snapshot, tag_failure) = tag_repository.load();
+        tag_repository.preserve_if_unreadable(tag_failure);
+        let tag_manager = Arc::new(crate::application::tag_manager::TagManager::new());
+        tag_manager.load_state(tag_snapshot);
+        let tag_state = crate::presentation::itemviews::tag_badges::TagState::new(tag_manager);
+
         // SFTP（sftp://）接続の共有ホルダー。専用 tokio ランタイム・known_hosts・接続キャッシュを
         // 全ペイン/タブで共有する（クラウドの cloud_fs に相当）。ランタイムは初回の sftp:// 使用時に
         // 遅延生成されるため、sftp を使わない起動ではスレッドを立てない。
@@ -307,6 +319,7 @@ impl WindowState {
             file_colors: Default::default(),
             overlay_badges: Default::default(),
             overlay_scan: Default::default(),
+            tags: tag_state,
             in_flight_shortcut: None,
             in_flight_duplicate_name: None,
             frozen_drag_source: None,
@@ -318,6 +331,7 @@ impl WindowState {
             history_manager,
             registered_folder_manager,
             config_repository: Some(config_store),
+            tag_repository: Some(tag_repository),
             file_system: fs,
             shell_fs,
             cloud_fs,

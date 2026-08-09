@@ -1,0 +1,48 @@
+//! アプリが持つデータファイル（`config.toml` / `tags.toml`）の置き場所（#1317）。
+//!
+//! NextFiler はポータブル運用を前提に、設定を **実行ファイルの隣**へ置く（`%APPDATA%` では
+//! ない）。導出をファイルごとに書くと、`main` が `config.toml` を読む場所と別のモジュールが
+//! `tags.toml` を読む場所が食い違いうる——同じ「アプリのデータ置き場」を指すものは、ここ 1 か所
+//! から派生させる。
+//!
+//! 実行ファイルのパスが取れない環境ではカレントディレクトリへ落とす。これは
+//! `ConfigRepository` が以前から持っていた振る舞いと同じで、起動を妨げないための最後の手段。
+
+use std::path::PathBuf;
+
+/// アプリのデータファイルを置くディレクトリ（実行ファイルのある場所）。
+pub fn data_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 設定ファイル（`config.toml`）のパス。
+pub fn config_file() -> PathBuf {
+    data_dir().join("config.toml")
+}
+
+/// タグファイル（`tags.toml`, #1317）のパス。
+pub fn tags_file() -> PathBuf {
+    data_dir().join("tags.toml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 設定とタグは**同じディレクトリ**に置く。別々に導出していると、片方だけ相対パスへ
+    /// フォールバックしたときに離れた場所を読み書きする。
+    #[test]
+    fn config_and_tags_live_side_by_side() {
+        assert_eq!(config_file().parent(), tags_file().parent());
+        assert_eq!(config_file().parent(), Some(data_dir().as_path()));
+    }
+
+    #[test]
+    fn file_names_are_what_the_docs_say() {
+        assert_eq!(config_file().file_name().unwrap(), "config.toml");
+        assert_eq!(tags_file().file_name().unwrap(), "tags.toml");
+    }
+}

@@ -144,6 +144,13 @@ pub struct ItemRoles {
     /// 検索起点 `base` 基準の相対パスで表す。通常のディレクトリ一覧・ツリーでは常に空。
     /// base 直下の項目は空（＝検索起点そのもの）。
     pub location_text: String,
+    /// タグ列のテキスト（#1317）。付いているタグの名前を定義順に `, ` で連ねたもの。
+    /// タグが無い項目・タグ機能が無効なときは空。
+    ///
+    /// `FileItem` から導けない（データソースが FS の外にある）ので、基本ロールを組む
+    /// `file_item_roles` ではなく [`RowDecorator`] が埋める。バッジと同じ表から引くため、
+    /// 「バッジは出ているのに列は空」という食い違いは起きない。
+    pub tags_text: String,
     /// 列挙直後に表示する仮アイコン（システムイメージリストの iIcon）。オーバーレイは持たない。
     /// 実アイコンは [roles_updater](crate::application::roles_updater) が非同期に差し替え、
     /// そこで初めてシェルのオーバーレイ索引（#898）が入る。
@@ -986,6 +993,9 @@ pub fn file_item_roles(
         type_text,
         modified_text,
         location_text,
+        // タグは FS の列挙では得られない（データソースが外にある）ので、ここでは空。
+        // 付いていれば `TagDecorator` が埋める（#1317）。
+        tags_text: String::new(),
         icon: IconRef::plain(crate::infrastructure::system_icon::placeholder_icon_index(
             &item.file_type,
         )),

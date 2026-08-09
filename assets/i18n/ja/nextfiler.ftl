@@ -4,6 +4,11 @@ menu-unregister-folder = 登録フォルダーから削除(&B)
 menu-pin-add = ピン留めに追加(&P)
 menu-pin-remove = ピン留めを解除(&P)
 menu-show-registered-folders = 登録フォルダー一覧(&L)
+menu-tags-submenu = タグ(&G)
+menu-tags-manage = タグの管理...
+menu-tags-empty = タグがありません
+# トーストは単一行・末尾省略なので短く保つ（長いと肝心の結論が省略で消える, #652）。
+toast-tags-save-failed = タグを保存できませんでした。変更は失われます
 toast-folder-registered = 登録フォルダーに追加しました
 toast-folder-unregistered = 登録フォルダーから削除しました
 toast-pinned-added = ピン留めに追加しました
@@ -389,6 +394,24 @@ dialog-timestamp-modified = 更新日時を変更
 dialog-timestamp-accessed = アクセス日時を変更
 dialog-attr-target-multiple = {$count} 個の項目
 
+# ファイルタグ（#641 / #1317）
+dialog-tags-title = タグの管理
+dialog-tags-label-name = 名前
+dialog-tags-label-color = 色
+dialog-tags-btn-add = 追加
+dialog-tags-btn-update = 更新
+dialog-tags-btn-delete = 削除
+dialog-tags-btn-close = 閉じる
+dialog-tags-delete-confirm-title = タグの削除
+dialog-tags-delete-confirm = タグ「{ $name }」を削除します。{ $count } 件のアイテムからこのタグが外れます。よろしいですか？
+tag-color-red = 赤
+tag-color-orange = オレンジ
+tag-color-yellow = 黄
+tag-color-green = 緑
+tag-color-blue = 青
+tag-color-purple = 紫
+tag-color-gray = グレー
+
 dialog-registered-folders-title = 登録フォルダー
 dialog-registered-folders-btn-go = 移動
 dialog-registered-folders-btn-move = 移動
@@ -626,6 +649,7 @@ label-col-size = サイズ
 label-col-type = 種類
 label-col-modified = 更新日時
 label-col-status = 状態
+label-col-tags = タグ
 label-col-location = 場所
 
 # クラウド同期状態の値（System.StorageProviderState）

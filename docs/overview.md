@@ -101,6 +101,7 @@ cargo build --release
 | [コマンドバー](specs/ui/toolbar.md)                 | 上部のコマンドボタン帯               |
 | [ドライブバー](specs/ui/drive_bar.md)               | ドライブ・クラウドの選択             |
 | [ステータスバー](specs/ui/status_bar.md)            | 選択数・サイズ・メッセージ           |
+| [ファイルタグ](specs/ui/tags.md)                    | 色付きタグの付与・表示・永続化       |
 | [トースト通知](specs/ui/toast_notification.md)      | 一時的な通知表示                     |
 | [テーマ](specs/ui/theme.md)                         | ダークモード・カラートークン         |
 | [進捗ダイアログ](specs/ui/dialogs/progress.md)      | ファイル操作の進捗表示               |

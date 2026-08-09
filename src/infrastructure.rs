@@ -1,3 +1,4 @@
+pub mod app_paths;
 /// アーカイブプロバイダーの列挙結果を比較するためのテスト共通ヘルパー（#710）。
 #[cfg(test)]
 pub mod archive_entry_test_support;
@@ -70,6 +71,7 @@ pub mod smb_connection_repository;
 pub mod smb_filesystem;
 pub mod sync_status;
 pub mod system_icon;
+pub mod tag_repository;
 pub mod tar_provider;
 pub mod temp_spill;
 pub mod terminal_launch;

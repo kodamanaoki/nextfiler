@@ -74,6 +74,12 @@ impl LayoutController {
                 .overlay_badges
                 .refresh_colors(state.ui.theme_state.theme.colors(), &config);
             super::OverlayController::refresh_all_panes(state);
+            // ファイルタグ（#1317）の色表も同じ 1 か所で。こちらは走査を伴わない（付与は
+            // メモリ上のストアがそのまま持っている）ので、色を組み直すだけで次の再描画に乗る。
+            state
+                .ui
+                .tags
+                .refresh_colors(state.ui.theme_state.theme.colors(), &config);
         }
 
         // ダイアログ群（#903）はメインウィンドウの `Theme` を持たないため、設定モードと

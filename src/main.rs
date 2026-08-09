@@ -69,9 +69,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 設定と i18n を先に初期化する。単一インスタンスの転送失敗時に i18n 化したエラー
     // ダイアログを出すため、single-instance 判定より前に済ませておく (#487 P2)。
-    let exe_path = std::env::current_exe().unwrap_or_default();
-    let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
-    let config_path = exe_dir.join("config.toml");
+    // 設定・タグの置き場所は `app_paths` が単一ソース（#1317）。実行ファイルの隣という規約を
+    // ファイルごとに書き下すと、片方だけ別の場所を読む食い違いが生まれる。
+    let config_path = infrastructure::app_paths::config_file();
     let config_repo = ConfigRepository::new(&config_path);
     // 起動時の読み込みだけは失敗も受け取る（#1290）。設定全体が既定へ落ちたことは warn ログ
     // 1 行では利用者に届かず、「書いたのに効かない」が実装のバグと区別できないため。

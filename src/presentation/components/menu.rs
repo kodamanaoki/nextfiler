@@ -135,6 +135,8 @@ define_menu_ids! {
     IDM_VIEW_COL_MODIFIED;
     /// クラウド同期状態の「状態」列（#1105）。既定非表示で、ここから出し入れする。
     IDM_VIEW_COL_STATUS;
+    /// ファイルタグの「タグ」列（#1317）。既定非表示で、ここから出し入れする。
+    IDM_VIEW_COL_TAGS;
     /// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
     /// Dolphin ApplyViewPropsJob 相当）。「表示」メニューとファイル一覧の右クリックから呼ぶ。
     IDM_VIEW_APPLY_VIEWPROPS;
@@ -358,6 +360,10 @@ define_menu_ids! {
     /// 全体のハッシュの段階比較で、名前や更新日時は見ない。結果ダイアログから既存の削除へ
     /// 繋がる。既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FIND_DUPLICATES;
+
+    /// タグの管理（#1317）。作成・改名・色変更・削除を行うダイアログを開く。付与/解除そのものは
+    /// タグ一覧の帯（[`TAG_CMD_FIRST`]）が受け持つ。
+    IDM_TAGS_MANAGE;
 }
 
 /// 「新規作成」テンプレート（#884）に貸し出すコマンド id 帯の先頭。
@@ -407,6 +413,31 @@ pub fn user_cmd_index(id: usize) -> Option<usize> {
 
 /// 帯に載せられるユーザー定義外部コマンドの最大件数（#867）。
 pub const USER_CMD_CAPACITY: usize = USER_CMD_LAST - USER_CMD_FIRST + 1;
+
+/// ファイルタグ（#1317）の付与/解除に貸し出すコマンド id 帯の先頭。
+///
+/// 登録済みタグは利用者が作った数だけあり、並びも変わるため固定 id を振れない。コンテキスト
+/// メニュー構築時の並び順 index を `TAG_CMD_FIRST + index` として振り、選択された id を index へ
+/// 戻して**同じ並びのタグ一覧**を引く（テンプレート #884・ユーザーコマンド #867 と同じ作法）。
+///
+/// メニューは開くたびに組み直され、その場のタグ一覧をそのまま index の元にするので、
+/// 「メニューを開いている最中に別経路でタグが増減する」ことは起こらない。
+///
+/// 帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
+pub const TAG_CMD_FIRST: usize = 0x3000;
+/// ファイルタグ帯の末尾（64 枠）。タグは 1 つのポップアップに並べて選ぶものなので、
+/// ユーザー定義コマンド帯と同じ広さで足りる。溢れた分はメニューに載せない。
+pub const TAG_CMD_LAST: usize = TAG_CMD_FIRST + 0x3F;
+
+/// コマンド id がファイルタグ帯に属するなら、その index を返す（#1317）。
+pub fn tag_cmd_index(id: usize) -> Option<usize> {
+    (TAG_CMD_FIRST..=TAG_CMD_LAST)
+        .contains(&id)
+        .then(|| id - TAG_CMD_FIRST)
+}
+
+/// 帯に載せられるタグの最大件数（#1317）。
+pub const TAG_CMD_CAPACITY: usize = TAG_CMD_LAST - TAG_CMD_FIRST + 1;
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
@@ -680,14 +711,18 @@ mod tests {
         );
     }
 
-    /// 動的帯（#884 の新規作成テンプレート / #867 のユーザー定義外部コマンド）が、`IDM_*` とも
-    /// シェル帯（#797）とも、互いとも重ならないこと。
+    /// 動的帯（#884 の新規作成テンプレート / #867 のユーザー定義外部コマンド / #1317 のタグ）が、
+    /// `IDM_*` ともシェル帯（#797）とも、互いとも重ならないこと。
     ///
     /// 重なると、選んだ項目が無関係なコマンドとして実行される（#862 と同じ壊れ方）。帯は
     /// 動的に配るため個々の id を重複検査に載せられないので、境界で見張る。
+    ///
+    /// **比較は総当たり**にしてある。帯を足したときに組み合わせを書き足す形だと、足した帯だけ
+    /// 検査から漏れても緑のままになる。
     #[test]
     fn command_bands_are_mutually_disjoint() {
         // (帯の名前, 先頭, 末尾)。`IDM_*` より上、シェル帯より下で、互いに重ならないこと。
+        // **帯を足したらここへ 1 行足す**（下の総当たりが自動で見る）。
         let bands = [
             (
                 "新規作成テンプレート帯",
@@ -695,6 +730,7 @@ mod tests {
                 SHELLNEW_CMD_LAST,
             ),
             ("ユーザー定義外部コマンド帯", USER_CMD_FIRST, USER_CMD_LAST),
+            ("タグ帯", TAG_CMD_FIRST, TAG_CMD_LAST),
         ];
 
         for &(band, first, last) in &bands {
@@ -711,14 +747,31 @@ mod tests {
             );
         }
 
-        for (left, right) in [(bands[0], bands[1]), (bands[1], bands[0])] {
-            assert!(
-                left.2 < right.1 || right.2 < left.1,
-                "{} と {} が重なっている",
-                left.0,
-                right.0
-            );
+        for (i, left) in bands.iter().enumerate() {
+            for right in &bands[i + 1..] {
+                assert!(
+                    left.2 < right.1 || right.2 < left.1,
+                    "{} と {} が重なっている",
+                    left.0,
+                    right.0
+                );
+            }
         }
+    }
+
+    /// タグ帯（#1317）も id ↔ index が往復すること。
+    ///
+    /// ずれると「メニューで選んだのと違うタグが付く」形で現れる。境界の外を `None` にするのは、
+    /// `IDM_*` や別の帯の id を index として読まないため。
+    #[test]
+    fn tag_cmd_index_round_trips() {
+        assert_eq!(tag_cmd_index(TAG_CMD_FIRST), Some(0));
+        assert_eq!(tag_cmd_index(TAG_CMD_LAST), Some(TAG_CMD_CAPACITY - 1));
+        assert_eq!(tag_cmd_index(TAG_CMD_FIRST - 1), None);
+        assert_eq!(tag_cmd_index(TAG_CMD_LAST + 1), None);
+        assert_eq!(tag_cmd_index(IDM_TAGS_MANAGE), None);
+        assert_eq!(tag_cmd_index(USER_CMD_FIRST), None);
+        assert_eq!(tag_cmd_index(SHELLNEW_CMD_FIRST), None);
     }
 
     /// 帯の id ↔ index が往復すること。境界の外は `None`（他コマンドを取り違えない）。
@@ -732,8 +785,9 @@ mod tests {
         assert_eq!(shellnew_cmd_index(SHELLNEW_CMD_FIRST - 1), None);
         assert_eq!(shellnew_cmd_index(SHELLNEW_CMD_LAST + 1), None);
         assert_eq!(shellnew_cmd_index(IDM_DIR_NEW), None);
-        // 別の動的帯（#867）の id をテンプレートとして受け取らない。
+        // 別の動的帯（#867 / #1317）の id をテンプレートとして受け取らない。
         assert_eq!(shellnew_cmd_index(USER_CMD_FIRST), None);
+        assert_eq!(shellnew_cmd_index(TAG_CMD_FIRST), None);
     }
 
     /// ユーザー定義外部コマンド帯（#867）も id ↔ index が往復すること。
@@ -748,6 +802,7 @@ mod tests {
         assert_eq!(user_cmd_index(USER_CMD_LAST + 1), None);
         assert_eq!(user_cmd_index(IDM_TOOLS_USER_COMMANDS), None);
         assert_eq!(user_cmd_index(SHELLNEW_CMD_FIRST), None);
+        assert_eq!(user_cmd_index(TAG_CMD_FIRST), None);
     }
 
     /// 一覧が空でない（マクロの展開が壊れていない）ことの番人。上の 2 テストは
