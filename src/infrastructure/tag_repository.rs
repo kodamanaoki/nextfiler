@@ -37,6 +37,7 @@ use crate::domain::tag::{Tag, TagColor, TagId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -99,6 +100,17 @@ impl TagRepository {
     }
 
     /// 書き込む。読めなかった原本を退避できていないあいだは拒否する。
+    ///
+    /// # 原子的に置き換える
+    ///
+    /// **既存ファイルを直接 truncate して書き直さない。** このファイルはタグ定義と全付与の
+    /// 唯一のコピーで、書き込みはタグを 1 つ付け外しするたびに全体を書き直す形で走る。途中で
+    /// 失敗（ディスク枯渇・プロセス終了・電源断）すると、残るのは空か途中まで書けた TOML に
+    /// なる——起動時の `.invalid` 退避も、その時点では壊れた内容しか救えない。
+    ///
+    /// そこで同じディレクトリの一時ファイルへ**書き切って `sync_all` まで済ませてから**
+    /// 置き換える。こうすると、どの時点で落ちても旧版か新版のどちらかが必ず残る。同一
+    /// ディレクトリに置くのは、別ボリュームだと置き換えがコピーになって原子性が崩れるため。
     pub fn save(&self, snapshot: &TagSnapshot) -> Result<(), Box<dyn std::error::Error>> {
         if self.save_blocked.load(Ordering::Relaxed) {
             return Err(format!(
@@ -108,7 +120,15 @@ impl TagRepository {
             .into());
         }
         let content = toml::to_string(&TagFile::from_snapshot(snapshot))?;
-        fs::write(&self.file_path, content)?;
+        let dir = self.file_path.parent().unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(content.as_bytes())?;
+        // メタデータだけ先に置き換わって中身が後追いになる事故を避けるため、置き換え前に
+        // ディスクまで送る。
+        tmp.as_file().sync_all()?;
+        // 宛先が既にあっても置き換わる（Windows では MOVEFILE_REPLACE_EXISTING）。失敗時は
+        // 一時ファイルごと戻ってくるので、原本には触れていない。
+        tmp.persist(&self.file_path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -372,6 +392,41 @@ color = "red"
         assert_eq!(loaded.tags.len(), 1, "書いてあるタグは残る");
         assert_eq!(loaded.next_id, 0, "未設定は 0 で、load_state が繰り上げる");
         assert!(loaded.assignments.is_empty());
+    }
+
+    /// 既存ファイルの上へ**繰り返し**保存できること。
+    ///
+    /// 置き換えは一時ファイル → rename で行う。Windows の `rename` は宛先が存在すると失敗する
+    /// ので、置き換えを許す API を使えていないと **2 回目の保存だけが落ちる**（初回しか走らない
+    /// テストではすり抜ける）。付け外しのたびに保存する経路なので、2 回目が本番の常態。
+    #[test]
+    fn saving_over_an_existing_file_replaces_it() {
+        let (dir, repo) = temp_repo();
+        let path = dir.path().join("tags.toml");
+
+        repo.save(&TagSnapshot::default()).expect("1 回目");
+        let first = fs::read_to_string(&path).unwrap();
+
+        let second_snapshot = sample();
+        repo.save(&second_snapshot).expect("2 回目も置き換えられる");
+        let second = fs::read_to_string(&path).unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(repo.load().0, second_snapshot);
+    }
+
+    /// 保存後にディレクトリへ一時ファイルが残らない（付け外しのたびにゴミが増えない）。
+    #[test]
+    fn saving_leaves_no_temporary_files_behind() {
+        let (dir, repo) = temp_repo();
+        for _ in 0..3 {
+            repo.save(&sample()).expect("保存できるはず");
+        }
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["tags.toml".to_string()], "{names:?}");
     }
 
     /// 保存したファイルにスキーマ版が入る（将来の移行の手掛かり）。

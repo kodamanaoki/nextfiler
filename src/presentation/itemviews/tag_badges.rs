@@ -28,10 +28,18 @@
 //! 事前計算した表を渡す形にすると、その表を組む側が導出をもう 1 か所持つことになり、
 //! フラット ID のクラウド（#774）のような例外を片方だけ取りこぼす。
 //!
-//! # ハイコントラスト
+//! # ハイコントラストで止めるのは「色」だけ
 //!
-//! ハイコントラスト時は色表を空にし、バッジも列も出さない（#905 / #865 / #479 と同じ判断。
-//! コントラストを保証したい配色に、システムの想定外の色を混ぜない）。
+//! ハイコントラスト時は色表を空にし、**バッジ（色の丸）だけ**を描かない（#905 / #865 / #479 と
+//! 同じ判断。コントラストを保証したい配色に、システムの想定外の色を混ぜない）。
+//!
+//! **タグ名・「タグ」列・インフォチップ・付与/解除メニューは残す。** 止めるべきは独自色の表現で
+//! あって機能そのものではない——ここを 1 つのフラグにまとめると、ハイコントラスト利用者だけが
+//! 非色覚的な手掛かり（タグ名）まで失い、付与も管理もできなくなる。そのため「機能が使えるか」
+//! （[`TagState::is_active`]、設定だけで決まる）と「色を描けるか」（色表が空でないか）を
+//! 別の軸として持つ。
+//!
+//! 設定 `[tags] enabled = false` は利用者自身の明示的なオプトアウトなので、こちらは全部止める。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -70,10 +78,15 @@ const DEFAULT_COLORS: &[(TagColor, u32, u32)] = &[
     (TagColor::Gray, 0x5A5A5A, 0xBDBDBD),
 ];
 
-/// 解決済みの色表。**空＝タグを出さない**（ハイコントラスト・設定で無効）。
+/// 解決済みの色表と、タグ機能そのものの可否。
+///
+/// 2 つを別に持つのが要点（モジュールドキュメント「ハイコントラストで止めるのは『色』だけ」）。
 #[derive(Debug, Default)]
 struct TagPalette {
+    /// タグ色 → 描画色。**空＝色の丸を描かない**（ハイコントラスト・設定で無効）。
     colors: HashMap<TagColor, COLORREF>,
+    /// タグ機能を使うか（設定 `[tags] enabled`）。ハイコントラストでは**落とさない**。
+    enabled: bool,
 }
 
 /// 色表とタグストアの共有ハンドル。`WindowState` が 1 つ持ち、各モデルへ差した
@@ -99,22 +112,20 @@ impl TagState {
     /// 次の再描画で新しい色になる。
     pub fn refresh_colors(&self, tokens: &ColorTokens, config: &AppConfig) {
         let colors = build_colors(tokens, config);
+        let enabled = config.tags_enabled();
         if let Ok(mut guard) = self.palette.write() {
             guard.colors = colors;
+            guard.enabled = enabled;
         }
     }
 
-    /// タグを表示する状態か（＝色表が空でない）。設定オフとハイコントラストのどちらでも偽。
+    /// タグ機能が使えるか（設定 `[tags] enabled` と、ストアが配線されているか）。
     ///
-    /// 判定を色表 1 つに寄せているので、「バッジは出るのに列は空」のような食い違いが起きない
-    /// （#479 の `is_active` と同じ理由）。
+    /// **ハイコントラストでは落とさない。** 止めるのは色の丸だけで、タグ名の表示・付与/解除・
+    /// 管理は残す（モジュールドキュメント参照）。コンテキストメニューの「タグ」サブメニューを
+    /// 出すかどうかはこれで決める。
     pub fn is_active(&self) -> bool {
-        self.store.is_some()
-            && self
-                .palette
-                .read()
-                .map(|g| !g.colors.is_empty())
-                .unwrap_or(false)
+        self.store.is_some() && self.palette.read().map(|g| g.enabled).unwrap_or(false)
     }
 
     /// 付与を読み書きするストア。タグ機能が配線されていなければ `None`。
@@ -155,8 +166,8 @@ impl RowDecorator for TagDecorator {
         let Ok(palette) = self.palette.read() else {
             return;
         };
-        if palette.colors.is_empty() {
-            return; // ハイコントラスト・設定で無効。
+        if !palette.enabled {
+            return; // 設定で無効（利用者自身のオプトアウト）。
         }
         // ここから先は正規 URL を 1 つ組む。付与が 1 件も無いあいだに来ないよう、
         // 先に安い判定で落としておく。
@@ -170,6 +181,9 @@ impl RowDecorator for TagDecorator {
         if tags.is_empty() {
             return;
         }
+        // 色の丸は色表があるときだけ。ハイコントラストでは空になるので描かないが、
+        // 下の `tags_text` は**必ず**埋める——タグ名は非色覚的な手掛かりで、色を出せない
+        // ときこそ要る（「タグ」列とインフォチップがここを読む）。
         for tag in &tags {
             if let Some(color) = palette.colors.get(&tag.color) {
                 roles.overlays.push(RowOverlay {
@@ -395,24 +409,35 @@ mod tests {
         assert!(roles.tags_text.is_empty());
     }
 
-    /// #905: ハイコントラストでは独自色を混ぜない。付与は保持したまま色だけ落とす。
+    /// #905: ハイコントラストでは独自色を混ぜない。**止めるのは色の丸だけ**で、タグ名・
+    /// 「タグ」列・インフォチップ・付与メニューは残す。
+    ///
+    /// ここを 1 つのフラグにまとめると、ハイコントラスト利用者だけが非色覚的な手掛かりまで
+    /// 失い、付与も管理もできなくなる（PR#1322 レビュー指摘）。
     #[test]
-    fn high_contrast_shows_no_tags() {
+    fn high_contrast_drops_the_colored_dots_but_keeps_the_names() {
         let (state, _, _, _) = state_with_tags();
         state.refresh_colors(&hc_tokens(), &AppConfig::default());
 
         let roles = decorate(&state, &item("a.txt"));
-        assert!(roles.overlays.is_empty());
-        assert!(roles.tags_text.is_empty(), "列も出さない");
-        assert!(!state.is_active());
+        assert!(roles.overlays.is_empty(), "色の丸は描かない");
+        assert_eq!(
+            roles.tags_text, "作業中, あとで読む",
+            "タグ名は残す（列とインフォチップが読む）"
+        );
+        assert!(
+            state.is_active(),
+            "付与/解除メニューはハイコントラストでも出す"
+        );
 
-        // 抜ければ、付け直さずに出る。
+        // 抜ければ、付け直さずに丸も出る。
         state.refresh_colors(&tokens(false), &AppConfig::default());
         assert_eq!(decorate(&state, &item("a.txt")).overlays.len(), 2);
     }
 
+    /// 設定 `[tags] enabled = false` は利用者自身のオプトアウトなので、こちらは全部止める。
     #[test]
-    fn the_config_switch_turns_tags_off() {
+    fn the_config_switch_turns_tags_off_entirely() {
         let (state, _, _, _) = state_with_tags();
         let off = AppConfig {
             tags: Some(TagConfig {
@@ -424,7 +449,23 @@ mod tests {
 
         let roles = decorate(&state, &item("a.txt"));
         assert!(roles.overlays.is_empty());
-        assert!(roles.tags_text.is_empty());
+        assert!(roles.tags_text.is_empty(), "名前も出さない");
+        assert!(!state.is_active(), "メニューも出さない");
+    }
+
+    /// 設定オフはハイコントラストより強い（ハイコントラスト中に設定を切ったら全部止まる）。
+    #[test]
+    fn the_config_switch_wins_over_high_contrast() {
+        let (state, _, _, _) = state_with_tags();
+        let off = AppConfig {
+            tags: Some(TagConfig {
+                enabled: Some(false),
+            }),
+            ..AppConfig::default()
+        };
+        state.refresh_colors(&hc_tokens(), &off);
+
+        assert!(decorate(&state, &item("a.txt")).tags_text.is_empty());
         assert!(!state.is_active());
     }
 

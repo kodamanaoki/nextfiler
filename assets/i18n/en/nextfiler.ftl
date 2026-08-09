@@ -7,6 +7,8 @@ menu-show-registered-folders = Bookmarks(&L)
 menu-tags-submenu = Ta&gs
 menu-tags-manage = Manage Tags...
 menu-tags-empty = No tags
+# Toasts are single-line with end ellipsis; keep this short or the point gets cut off (#652).
+toast-tags-save-failed = Could not save tags; the change will be lost.
 toast-folder-registered = Added to bookmarks
 toast-folder-unregistered = Removed from bookmarks
 toast-pinned-added = Pinned to sidebar

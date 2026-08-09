@@ -14,6 +14,7 @@
 use super::WindowState;
 use crate::application::navigator::item_identity_key;
 use crate::domain::tag::{Tag, TagId, TagStore};
+use crate::presentation::components::toast_notification::ToastOptions;
 use windows::Win32::Foundation::HWND;
 
 pub struct TagController;
@@ -119,12 +120,22 @@ impl TagController {
     ///
     /// モデルは組み直さない。装飾器は `Arc` 越しに同じストアを見ているので、再描画するだけで
     /// 新しい付与が出る（#865 / #479 の色表更新と同じ理屈）。
+    ///
+    /// **保存の失敗はログに落とさず利用者へ見せる。** 変更は先にメモリ上へ入っているので、
+    /// 黙って続けると画面には成功として出たまま、そのセッションのタグが次回起動で消える
+    /// （exe の隣が書き込み不可・ディスク枯渇・退避に失敗して保存を止めている場合に起こる）。
+    /// 「消えたこと」に気づけるのが次の起動時では遅い。
     fn persist_and_refresh(state: &mut WindowState, _window: HWND) {
-        if let Some(store) = state.ui.tags.store()
-            && let Some(repo) = &state.services.tag_repository
-            && let Err(e) = repo.save(&store.snapshot())
-        {
+        let failure = match (state.ui.tags.store(), &state.services.tag_repository) {
+            (Some(store), Some(repo)) => repo.save(&store.snapshot()).err(),
+            // ストアかリポジトリが無い＝タグ機能が配線されていない（テスト等）。
+            _ => None,
+        };
+        if let Some(e) = failure {
             log::warn!("Failed to save tags: {e:?}");
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::error(crate::fl!("toast-tags-save-failed")));
+            }
         }
         super::FileOperationController::invalidate_all_list_views(state);
     }

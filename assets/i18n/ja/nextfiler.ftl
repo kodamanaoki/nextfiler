@@ -7,6 +7,8 @@ menu-show-registered-folders = 登録フォルダー一覧(&L)
 menu-tags-submenu = タグ(&G)
 menu-tags-manage = タグの管理...
 menu-tags-empty = タグがありません
+# トーストは単一行・末尾省略なので短く保つ（長いと肝心の結論が省略で消える, #652）。
+toast-tags-save-failed = タグを保存できませんでした。変更は失われます
 toast-folder-registered = 登録フォルダーに追加しました
 toast-folder-unregistered = 登録フォルダーから削除しました
 toast-pinned-added = ピン留めに追加しました
