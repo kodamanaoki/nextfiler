@@ -1762,6 +1762,187 @@ mod tests {
         );
     }
 
+    /// 分割対象 1 件を選択した状態を、内容とフォルダー列挙ごと組み立てる（#868）。
+    fn setup_split_state(
+        name: &str,
+        data: Vec<u8>,
+    ) -> (
+        WindowState,
+        Arc<MockDialogService>,
+        Arc<MockFileSystem>,
+        Arc<crate::tests::mocks::service_mock::CapturingFileOperationNotifier>,
+    ) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let path = PathBuf::from(format!("C:\\{name}"));
+        fs.set_read_data(path.clone(), data.clone());
+        fs.set_directory_listing(
+            PathBuf::from("C:\\"),
+            vec![FileItem::new(
+                name.to_string(),
+                path.clone(),
+                FileType::File,
+                data.len() as u64,
+                None,
+                0,
+            )],
+        );
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        // 一覧のサイズが進捗の分母（`total_bytes`）になるので、実データと揃える
+        // （`single_selected_lv` はサイズ 0 固定のためここでは使えない）。
+        use crate::presentation::components::specs::ListViewOperation;
+        let lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        lv.set_model(Box::new(
+            crate::application::item_model::FileItemModel::new(vec![FileItem::new(
+                name.to_string(),
+                path,
+                FileType::File,
+                data.len() as u64,
+                None,
+                0,
+            )]),
+        ));
+        lv.checked_indices.lock().unwrap().push(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(lv);
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        (state, dialog_service, fs, notifier)
+    }
+
+    /// 分割の導線が端から端まで繋がる（#868）:
+    ///
+    /// - ダイアログの既定名は**元ファイルの実名**（拡張子を落とさない）
+    /// - プリセットは**訳文の注記込み**で渡る（そのまま確定値になるので読める綴りであること）
+    /// - サイズ欄の文字列がパースされてジョブへ渡り、パートが書き出される
+    #[test]
+    fn split_parses_the_size_and_writes_the_parts() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::split_size::parse_split_size;
+
+        let data: Vec<u8> = (0u8..=255).cycle().take(2500).collect();
+        let (mut state, dialog_service, fs, notifier) =
+            setup_split_state("report.pdf", data.clone());
+        let window = HWND(std::ptr::null_mut());
+
+        dialog_service.push_split_result(Some(("report.pdf".to_string(), "1 KB".to_string())));
+
+        FileOperationController::handle_split_file(&mut state, window);
+
+        {
+            let calls = dialog_service.split_calls.lock().unwrap();
+            let (initial_name, initial_size, choices) = calls.first().expect("ダイアログが開く");
+            assert_eq!(initial_name, "report.pdf", "既定名は元ファイルの実名");
+            assert!(
+                parse_split_size(initial_size).is_some(),
+                "初期サイズは読める綴り: {initial_size}"
+            );
+            assert!(!choices.is_empty(), "プリセットが渡る");
+            for choice in choices {
+                assert!(
+                    parse_split_size(choice).is_some(),
+                    "候補はそのまま確定値になるので読めること: {choice}"
+                );
+            }
+        }
+
+        notifier.wait_for_completion(file_op::SPLIT_FILE);
+        let written: Vec<u8> = (1..=3)
+            .flat_map(|i| {
+                fs.get_write_data(&PathBuf::from(format!("C:\\report.pdf.{i:03}")))
+                    .unwrap_or_else(|| panic!("パート {i} が書かれている"))
+            })
+            .collect();
+        assert_eq!(written, data, "連結すると元のバイト列に戻る");
+    }
+
+    /// 読めないサイズはジョブにしない（進捗ダイアログが一瞬開いて失敗するのを避ける）。
+    #[test]
+    fn split_with_an_unreadable_size_does_not_submit_a_job() {
+        let (mut state, dialog_service, fs, _notifier) =
+            setup_split_state("report.pdf", vec![0u8; 10]);
+        let window = HWND(std::ptr::null_mut());
+
+        dialog_service.push_split_result(Some(("report.pdf".to_string(), "たくさん".to_string())));
+
+        FileOperationController::handle_split_file(&mut state, window);
+
+        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブは投入されない");
+        assert!(fs.get_calls().is_empty(), "FS も触らない");
+    }
+
+    /// 結合の既定の出力名は `.NNN` を剥がした元の名前（#868）。
+    #[test]
+    fn join_defaults_the_output_name_to_the_stripped_base() {
+        let (mut state, dialog_service, _fs, _notifier) =
+            setup_split_state("report.pdf.001", vec![0u8; 10]);
+        let window = HWND(std::ptr::null_mut());
+
+        dialog_service.push_input_result(None);
+
+        FileOperationController::handle_join_files(&mut state, window);
+
+        let calls = dialog_service.input_calls.lock().unwrap();
+        let (_, initial) = calls.first().expect("ダイアログが開く");
+        assert_eq!(initial, "report.pdf", "拡張子ごと元の名前へ戻す");
+    }
+
+    /// 検索結果ロケーション（`search://`）では分割・結合を始めない（#868）。
+    ///
+    /// `SearchFileSystem::as_writable()` は基底 FS へ委譲するので**書き込み可否だけでは
+    /// 弾けない**。通すと `search://…/<名前>.001` という無効なパスへ書きに行く。メニューは
+    /// レジストリ側で無効になるが、`[keybindings]` で割り当てたキーは `WM_COMMAND` を
+    /// 直接投げるためここが最後の砦になる。
+    #[test]
+    fn split_and_join_refuse_a_search_result_location() {
+        for open_dialog in [
+            FileOperationController::handle_split_file as fn(&mut WindowState, HWND),
+            FileOperationController::handle_join_files,
+        ] {
+            let (mut state, dialog_service, fs, _notifier) =
+                setup_split_state("report.pdf.001", vec![0u8; 10]);
+            let window = HWND(std::ptr::null_mut());
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(VirtualPath::from_string("search://C:\\work?q=report"));
+
+            open_dialog(&mut state, window);
+
+            assert!(
+                dialog_service.split_calls.lock().unwrap().is_empty()
+                    && dialog_service.input_calls.lock().unwrap().is_empty(),
+                "ダイアログを開かない"
+            );
+            assert_eq!(state.ui.processing_tasks_count, 0, "ジョブも投入しない");
+            assert!(fs.get_calls().is_empty(), "FS も触らない");
+        }
+    }
+
+    /// 連番でない名前ではダイアログを開かない（出力名の既定値が作れない）。
+    #[test]
+    fn join_on_a_non_part_name_never_opens_the_dialog() {
+        let (mut state, dialog_service, fs, _notifier) =
+            setup_split_state("report.pdf", vec![0u8; 10]);
+        let window = HWND(std::ptr::null_mut());
+
+        FileOperationController::handle_join_files(&mut state, window);
+
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "ダイアログを開かない"
+        );
+        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブも投入しない");
+        assert!(fs.get_calls().is_empty(), "FS も触らない");
+    }
+
     #[test]
     fn test_handle_toggle_registered_folder_remove() {
         let (mut state, _dialog_service, _fs) = setup_test_state();

@@ -187,6 +187,23 @@ mod tests {
             Ok(None)
         }
 
+        fn show_split_dialog(
+            &self,
+            _parent: HWND,
+            _title: &str,
+            _initial_name: &str,
+            _initial_size: &str,
+            _size_choices: &[String],
+            _history: Vec<String>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+            _registered_folder_manager: std::sync::Arc<
+                crate::application::registered_folder_manager::RegisteredFolderManager,
+            >,
+        ) -> anyhow::Result<Option<(String, String)>> {
+            Ok(None)
+        }
+
         fn create_progress_dialog(
             &self,
             _parent: HWND,

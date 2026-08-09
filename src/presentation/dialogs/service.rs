@@ -63,6 +63,31 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat)>>;
 
+    /// 分割ダイアログを表示する（#868）。パートの基底名の入力欄に加えて分割サイズの
+    /// **編集可能な**コンボを持つ。
+    ///
+    /// `size_choices` はドロップダウンに並べるプリセットの表示文字列で、注記の訳文を
+    /// 解決済みの状態で渡す（domain はここで i18n へ依存しない）。
+    ///
+    /// 戻り値は「入力された基底名」と「サイズ欄の文字列」の組。文字列のまま返すのは、
+    /// プリセットを選んでも手で打っても同じ 1 本のパーサーで解釈するため。読めない綴りの
+    /// 扱いは呼び出し側が決める。
+    #[allow(clippy::too_many_arguments)]
+    fn show_split_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_name: &str,
+        initial_size: &str,
+        size_choices: &[String],
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, String)>>;
+
     /// プログレスダイアログを作成する（total_items == 1 のとき単ファイル用ダイアログを返す）。
     ///
     /// `job_id` はキャンセルボタン押下時に対象ジョブを特定するために使う。
@@ -256,6 +281,35 @@ impl DialogService for WindowsDialogService {
             registered_folder_manager,
         );
         dialog.show_with_format(title, initial_name, initial_format, history, h_font)
+    }
+
+    fn show_split_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_name: &str,
+        initial_size: &str,
+        size_choices: &[String],
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            parent,
+            history_manager,
+            registered_folder_manager,
+        );
+        dialog.show_with_size(
+            title,
+            initial_name,
+            initial_size,
+            size_choices,
+            history,
+            h_font,
+        )
     }
 
     fn create_progress_dialog(

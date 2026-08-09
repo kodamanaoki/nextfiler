@@ -913,7 +913,14 @@ impl UndoController {
         use crate::application::job_manager::file_op as op;
         matches!(
             op_type,
-            op::COPY_ITEMS | op::MOVE_ITEMS | op::COMPRESS_ITEMS | op::EXTRACT_ITEMS
+            op::COPY_ITEMS
+                | op::MOVE_ITEMS
+                | op::COMPRESS_ITEMS
+                | op::EXTRACT_ITEMS
+                // 分割・結合は圧縮・展開と同じ扱い（#868）。元は消さないので失われるものは
+                // 無いが、生成物を消す逆操作は持たないため「記録するだけ」に留める。
+                | op::SPLIT_FILE
+                | op::JOIN_FILES
         )
     }
 

@@ -28,6 +28,7 @@ pub mod search_backend;
 pub mod sharepoint_models;
 pub mod shell_new;
 pub mod shortcut;
+pub mod split_size;
 pub mod sync_status;
 pub mod tag;
 pub mod update_check;

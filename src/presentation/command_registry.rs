@@ -183,6 +183,17 @@ fn needs_local_dest(ctx: &CommandContext) -> bool {
 fn needs_local_folder(ctx: &CommandContext) -> bool {
     ctx.local_dest
 }
+/// 操作対象があり、かつカレントが**実体のあるフォルダー**のときだけ有効
+/// （ファイルの分割 / 結合, #868）。
+///
+/// `has_real_dest` まで見るのは検索結果ロケーション（`search://`）のため。分割・結合の出力先は
+/// 常にアクティブペインのカレントで、検索結果は複数の実フォルダーの寄せ集めなので書き込み先に
+/// できない。**`writable` だけでは弾けない**——`SearchFileSystem::as_writable()` は基底 FS へ
+/// 委譲するので真になる（圧縮が同じ穴に落ちないのは `as_compressible()` を委譲していないから
+/// で、こちらは汎用の読み書きしか使わないぶん自前で見る必要がある）。
+fn needs_real_dest_target(ctx: &CommandContext) -> bool {
+    ctx.has_target && ctx.has_real_dest
+}
 /// 履歴に戻り先があるときだけ有効（戻る, #900）。履歴が空でも `prepare_go_back` は再列挙へ
 /// フォールバックするので実害は無いが、押しても何も起きないボタンは出さない。
 fn needs_history_back(ctx: &CommandContext) -> bool {
@@ -847,6 +858,28 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["extract", "unzip", "decompress"],
         in_palette: true,
         enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_FILE_SPLIT,
+        name_key: "cmd-file-split",
+        menu_key: Some("menu-file-split"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["split", "divide"],
+        in_palette: true,
+        enabled: needs_real_dest_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_FILE_JOIN,
+        name_key: "cmd-file-join",
+        menu_key: Some("menu-file-join"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["join", "merge", "concat"],
+        in_palette: true,
+        enabled: needs_real_dest_target,
         checked: None,
     },
     Command {
@@ -1975,9 +2008,26 @@ mod tests {
             ..full()
         };
         assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
-        // 実体のある宛先を要求するのは貼り付けだけ。他は影響を受けない。
+        // 分割・結合も出力先はアクティブペインのカレントなので同じ条件で無効にする（#868）。
+        assert!(!enabled(menu::IDM_FILE_SPLIT, &ctx));
+        assert!(!enabled(menu::IDM_FILE_JOIN, &ctx));
+        // 実体のある宛先を要求するのはそれらだけ。他は影響を受けない。
         assert!(enabled(menu::IDM_DIR_NEW, &ctx));
         assert!(enabled(menu::IDM_CLIPBOARD_COPY, &ctx));
+        assert!(enabled(menu::IDM_FILE_COMPRESS, &ctx));
+    }
+
+    /// 分割・結合は対象が無ければ無効（実体のある宛先だけでは足りない）。
+    #[test]
+    fn split_and_join_need_a_target_as_well_as_a_real_destination() {
+        assert!(enabled(menu::IDM_FILE_SPLIT, &full()));
+        assert!(enabled(menu::IDM_FILE_JOIN, &full()));
+        let ctx = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_FILE_SPLIT, &ctx));
+        assert!(!enabled(menu::IDM_FILE_JOIN, &ctx));
     }
 
     #[test]

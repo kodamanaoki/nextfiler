@@ -16,6 +16,8 @@ impl FileOperationLogic {
             op::DUPLICATE_ITEM => crate::fl!("op-duplicate-title"),
             op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
             op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
+            op::SPLIT_FILE => crate::fl!("op-split-title"),
+            op::JOIN_FILES => crate::fl!("op-join-title"),
             op::RESTORE_ITEMS => crate::fl!("op-restore-title"),
             op::APPLY_VIEW_PROPS => crate::fl!("progress-operation-apply-viewprops"),
             op::SYNC_SCAN => crate::fl!("progress-operation-sync-scan"),
@@ -44,6 +46,8 @@ mod tests {
             (op::DUPLICATE_ITEM, "op-duplicate-title"),
             (op::COMPRESS_ITEMS, "op-compress-title"),
             (op::EXTRACT_ITEMS, "op-extract-title"),
+            (op::SPLIT_FILE, "op-split-title"),
+            (op::JOIN_FILES, "op-join-title"),
         ];
 
         for (op_type, _expected_key) in test_cases {

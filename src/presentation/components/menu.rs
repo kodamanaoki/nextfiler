@@ -208,6 +208,10 @@ define_menu_ids! {
     IDM_FILE_COMPRESS;
     /// `U`: 選択アーカイブを展開。
     IDM_FILE_EXTRACT;
+    /// 選択ファイルを指定サイズのパートへ分割（#868）。既定のキー割当は持たない。
+    IDM_FILE_SPLIT;
+    /// 選択した連番の先頭（`.001`）から元のファイルを結合（#868）。既定のキー割当は持たない。
+    IDM_FILE_JOIN;
     /// `T`: 選択項目のタイムスタンプを更新。
     IDM_FILE_TIMESTAMP;
     /// `^`（CARET）: カレントフォルダーをピン留めにトグル（#657）。`Q`=登録フォルダーと対。
@@ -562,6 +566,12 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
             MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
+            MenuNode::Separator,
+            // 分割・結合（#868）。既定のキー割当を持たないので、ここが唯一の常設の入口
+            // （ほかはコマンドパレットと `[keybindings]` での任意割当）。低頻度の操作ほど
+            // キーを覚えていないため、メニューから探せる場所に置く。
+            MenuNode::Item(IDM_FILE_SPLIT),
+            MenuNode::Item(IDM_FILE_JOIN),
             MenuNode::Separator,
             // 登録した外部ツールのランチャー（#867）。個々の登録はここに並べず、選ぶと開く
             // ポップアップへ載せる——メニューバーは起動時に 1 度だけ組み立てるので、設定を

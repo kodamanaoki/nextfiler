@@ -4,6 +4,7 @@ pub mod batch_rename;
 pub mod duplicate_finder;
 pub mod file_hash;
 pub mod file_signature;
+pub mod file_split;
 pub mod folder_compare;
 pub mod folder_size;
 pub mod folder_sync;

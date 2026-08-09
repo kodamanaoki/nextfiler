@@ -246,6 +246,8 @@ mode = "system"
 # "F"           = "copy_path"         # 既定キーの無いコマンドにキーを割り当てる例。
 # "Shift+F"     = "copy_name"         #   パス/名前のコピーは V をビューアへ譲ったため
 #                                     #   （#855）、既定ではキーを持ちません。
+# "Shift+P"     = "split"             # ファイルの分割・結合（#868）も既定キーを持ちません
+# "Shift+U"     = "join"              #   （常設の入口はツールメニューとコマンドパレット）。
 #
 # 使えるコマンド名の一覧（値に指定できる名前）:
 #   フォーカス非依存:
@@ -262,7 +264,7 @@ mode = "system"
 #     select_toggle select_all_toggle mark_pattern mark_pattern_toggle mark_invert
 #     compare_mark
 #     edit info properties timestamp
-#     compress extract registered_copy registered_move
+#     compress extract split join registered_copy registered_move
 #   ツリーフォーカス専用（リスト版とは別動作）:
 #     tree_info tree_attributes tree_timestamp
 #

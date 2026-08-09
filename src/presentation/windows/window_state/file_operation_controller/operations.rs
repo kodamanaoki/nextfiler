@@ -2836,6 +2836,200 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
+    /// 分割・結合の対象を 1 件だけ取り出す（#868）。
+    ///
+    /// どちらも**単一ファイル**が対象で、ディレクトリと `..` は落とす（`..` の除外自体は
+    /// [`Pane::get_selected_file_items`](crate::presentation::components::pane::Pane::get_selected_file_items)
+    /// が中央で行う。#1274）。ツリー選択を見ないのは、対象のサイズと実名が要るため——
+    /// ツリーはフォルダーしか指さない。
+    fn single_selected_file(state: &WindowState) -> Option<crate::domain::FileItem> {
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let mut items = state.ui.pane_manager.panes[active_idx]
+            .get_selected_file_items()
+            .into_iter()
+            .filter(|item| !item.is_dir());
+        let first = items.next()?;
+        // 2 件以上は対象を決められないので何もしない（展開 #1275 と同じ規約）。
+        items.next().is_none().then_some(first)
+    }
+
+    /// 分割・結合の出力先として、アクティブペインのカレントを使えるか（#868）。
+    ///
+    /// **`as_writable()` だけでは足りない。** 検索結果ロケーション（`search://`）の
+    /// `SearchFileSystem::as_writable()` は基底 FS へ委譲するので真を返すが、そこは複数の
+    /// 実フォルダーの寄せ集めで書き込み先になる実体を持たない（#873 の `has_real_dest` と
+    /// 同じ判断）。通せば `search://…/<名前>.001` という無効なパスへ書きに行く。
+    ///
+    /// 圧縮（#866）が同じ穴に落ちないのは `SearchFileSystem` が `as_compressible()` を
+    /// **委譲していない**からで、汎用の読み書きしか使わない分割・結合は自前で見る必要がある。
+    ///
+    /// メニュー側も `command_registry` の `needs_real_dest_target` でグレーにするが、
+    /// `[keybindings]` で割り当てたキーは `WM_COMMAND` を直接投げるため、ここが最後の砦になる。
+    fn can_write_to_current(
+        state: &WindowState,
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> bool {
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        fs.as_writable().is_some()
+            && !state.ui.pane_manager.panes[active_idx]
+                .get_current_path()
+                .is_search()
+    }
+
+    /// 警告トーストを出してフォーカスを一覧へ戻す（分割・結合の早期 return 用）。
+    fn warn_and_restore(state: &mut WindowState, message: String) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 選択ファイルを指定サイズのパートへ分割する（#868）。
+    ///
+    /// パートは**カレントフォルダー**へ `<名前>.001`, `.002`, … として作られ、元ファイルは
+    /// そのまま残る。
+    pub fn handle_split_file(state: &mut WindowState, window: HWND) {
+        use crate::domain::split_size::{DEFAULT_PRESET_INDEX, PRESETS, parse_split_size};
+
+        let Some(item) = Self::single_selected_file(state) else {
+            Self::warn_and_restore(state, crate::fl!("toast-split-needs-single-file"));
+            return;
+        };
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        // FS 境界のパスを渡す（圧縮 #866 と同じ規約）。
+        let dest_dir = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .fs_boundary_path();
+        let ctx = OperationContext::from_state(state);
+
+        // 書き込めない場所（アーカイブ内・検索結果など）は、ダイアログを出す前に不可を伝える（#468）。
+        if !Self::can_write_to_current(state, &ctx.active_fs) {
+            Self::warn_and_restore(state, crate::fl!("toast-split-unsupported"));
+            return;
+        }
+
+        let initial_size = PRESETS[DEFAULT_PRESET_INDEX].display_with_note(
+            PRESETS[DEFAULT_PRESET_INDEX]
+                .note_key
+                .map(crate::infrastructure::i18n::tr)
+                .as_deref(),
+        );
+        let choices: Vec<String> = PRESETS
+            .iter()
+            .map(|p| {
+                p.display_with_note(p.note_key.map(crate::infrastructure::i18n::tr).as_deref())
+            })
+            .collect();
+
+        let title = crate::fl!("op-split-title");
+        let Some((base_name, size_text)) = ctx
+            .dialog_service
+            .show_split_dialog(
+                window,
+                title.as_str(),
+                &item.name,
+                &initial_size,
+                &choices,
+                ctx.history,
+                ctx.font,
+                ctx.history_manager,
+                ctx.registered_folder_manager,
+            )
+            .unwrap_or_else(|e| {
+                log::error!("show_split_dialog failed: {}", e);
+                None
+            })
+            .filter(|(name, _)| !name.is_empty())
+        else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+
+        // 読めないサイズはジョブを起こさずここで返す。ジョブにすると進捗ダイアログが一瞬
+        // 開いてから失敗し、何を直せばよいのかが伝わりにくい。
+        let Some(part_size) = parse_split_size(&size_text) else {
+            Self::warn_and_restore(
+                state,
+                crate::fl!("toast-split-invalid-size", size = size_text.clone()),
+            );
+            return;
+        };
+
+        Self::with_job_manager(state, |jm| {
+            jm.request_split_file(
+                item.path,
+                ctx.active_fs,
+                dest_dir,
+                base_name,
+                item.size,
+                part_size,
+                size_text,
+            )
+        });
+        LayoutController::restore_focus(state);
+    }
+
+    /// 選択したパートと同じ基底名の連番を 1 本のファイルへ結合する（#868）。
+    ///
+    /// 途中のパートを選んでも結合は `.001` から始まる。連番が欠けていればジョブ側が
+    /// [`AppError::SplitPartsMissing`](crate::domain::error::AppError::SplitPartsMissing) で
+    /// 止める（半端なファイルを作らない）。
+    pub fn handle_join_files(state: &mut WindowState, window: HWND) {
+        use crate::domain::split_size::parse_part_name;
+
+        let Some(item) = Self::single_selected_file(state) else {
+            Self::warn_and_restore(state, crate::fl!("toast-join-needs-single-file"));
+            return;
+        };
+
+        // 連番でない名前はここで返す。出力名の既定値が作れず、ジョブにしても同じ結論になる。
+        let Some((base, _)) = parse_part_name(&item.name) else {
+            Self::warn_and_restore(
+                state,
+                crate::fl!("toast-join-not-a-part", name = item.name.clone()),
+            );
+            return;
+        };
+        let default_name = base.to_string();
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let dest_dir = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .fs_boundary_path();
+        let ctx = OperationContext::from_state(state);
+
+        if !Self::can_write_to_current(state, &ctx.active_fs) {
+            Self::warn_and_restore(state, crate::fl!("toast-join-unsupported"));
+            return;
+        }
+
+        let title = crate::fl!("op-join-title");
+        if let Some(out_name) = ctx
+            .dialog_service
+            .show_input_dialog(
+                window,
+                title.as_str(),
+                &default_name,
+                ctx.history,
+                ctx.font,
+                ctx.history_manager,
+                ctx.registered_folder_manager,
+            )
+            .unwrap_or_else(|e| {
+                log::error!("show_input_dialog failed: {}", e);
+                None::<String>
+            })
+            .filter(|name| !name.is_empty())
+        {
+            Self::with_job_manager(state, |jm| {
+                jm.request_join_files(item.name, ctx.active_fs, dest_dir, out_name)
+            });
+        }
+        LayoutController::restore_focus(state);
+    }
+
     pub fn handle_file_op_cancel(
         state: &mut WindowState,
         id: crate::application::job_manager::JobId,

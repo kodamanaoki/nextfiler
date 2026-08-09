@@ -85,6 +85,35 @@ pub enum AppError {
     #[error("Unsupported archive format for extraction: {0}")]
     UnsupportedArchiveFormat(String),
 
+    /// 指定した分割サイズでは 1 回の分割で作るパートが多すぎる（#868）。
+    /// `0` は指定されたサイズの表示（`10` / `10 MB` など、ユーザーが打った綴りそのもの）。
+    ///
+    /// 上限（[`MAX_PARTS`]）そのものが目的ではなく、**単位の打ち間違いを事故にしない**ため
+    /// のもの。「10 MB」のつもりで `10` と打つと 10 バイト刻みになり、桁違いの数のファイルが
+    /// 生まれる。サイズを打ち直せば進めるためトースト（Recoverable）。
+    ///
+    /// [`MAX_PARTS`]: crate::domain::split_size::MAX_PARTS
+    #[error("Too many parts for the given split size: {0}")]
+    SplitTooManyParts(String),
+
+    /// 結合しようとした連番の途中が欠けている（#868）。`0` は**最初に見つからなかった**
+    /// パート名（`report.pdf.003` 等）。
+    ///
+    /// 欠けたところで打ち切って結合すると、**エラーも出さずに中身が途中までのファイル**が
+    /// できる。それが起きないよう、先頭から最大番号までが揃っていなければ 1 バイトも書かない。
+    /// 足りないパートを揃えれば進めるためトースト（Recoverable）。
+    #[error("Missing part in the sequence: {0}")]
+    SplitPartsMissing(String),
+
+    /// 結合しようとした連番に**同じ名前のパートが複数ある**（#868）。`0` は重複しているパート名。
+    ///
+    /// Google Drive は同じフォルダーに完全に同じ名前の項目を複数置ける（#466 / #774）。列挙順で
+    /// 片方を選ぶと、別々の分割のパートが混ざった「成功したように見える壊れた出力」ができる。
+    /// どちらを読むべきか決められない以上、書き始めない。重複を解消すれば進めるためトースト
+    /// （Recoverable）。
+    #[error("Ambiguous duplicate part in the sequence: {0}")]
+    SplitPartsAmbiguous(String),
+
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
@@ -201,6 +230,9 @@ impl AppError {
             AppError::ArchiveError(_) => "error-archive",
             AppError::ArchiveEntryTooLarge(_) => "error-archive-entry-too-large",
             AppError::UnsupportedArchiveFormat(_) => "error-archive-format-unsupported",
+            AppError::SplitTooManyParts(_) => "error-split-too-many-parts",
+            AppError::SplitPartsMissing(_) => "error-split-parts-missing",
+            AppError::SplitPartsAmbiguous(_) => "error-split-parts-ambiguous",
             AppError::ConfigError(_) => "error-config",
             AppError::Unknown(_) => "error-unknown",
             AppError::InternalError(_) => "error-internal",
@@ -246,6 +278,9 @@ impl AppError {
             AppError::ArchiveError(m) => vec![("message", m.clone())],
             AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone())],
             AppError::UnsupportedArchiveFormat(name) => vec![("name", name.clone())],
+            AppError::SplitTooManyParts(size) => vec![("size", size.clone())],
+            AppError::SplitPartsMissing(name) => vec![("name", name.clone())],
+            AppError::SplitPartsAmbiguous(name) => vec![("name", name.clone())],
             AppError::ConfigError(m) => vec![("message", m.clone())],
             AppError::Unknown(m) => vec![("message", m.clone())],
             AppError::InternalError(m) => vec![("message", m.clone())],
@@ -282,7 +317,10 @@ impl AppError {
             | AppError::OverwriteUnsupported(_)
             | AppError::ExternalOpenFailed(_)
             | AppError::ExternalOpenUnavailable
-            | AppError::ShortcutTargetNotFound(_) => ErrorSeverity::Recoverable,
+            | AppError::ShortcutTargetNotFound(_)
+            | AppError::SplitTooManyParts(_)
+            | AppError::SplitPartsMissing(_)
+            | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
     }

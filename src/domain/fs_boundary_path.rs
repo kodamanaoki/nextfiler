@@ -36,6 +36,25 @@ pub fn join_child(dir: &Path, name: &str) -> PathBuf {
     PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), name))
 }
 
+/// `name` が [`join_child`] に渡してよい「1 セグメントの実名」か。
+///
+/// [`join_child`] は渡された綴りをそのまま連結するだけなので、**`dir` の直下を指す保証は
+/// 呼び出し側にある**。ユーザーが打った名前をそのまま渡す経路（#868 の分割・結合の出力名）は、
+/// 先にこれで弾く。素通しすると `..\important` や `C:\Windows\x` がカレント外を指し、
+/// 「同じフォルダーに同名が無いか」を先に確かめていても検出できないまま、書き込みが既存の
+/// ファイルを切り詰める。
+///
+/// 弾くもの:
+///
+/// - 空、`.`、`..` — 名前ではなくフォルダーそのものを指す
+/// - 区切り（`/` `\`）を含む — どの FS でもパスの階層を跨ぐ
+/// - `:` を含む — Windows ではドライブ指定（`C:x` はそのドライブのカレント基準）と代替
+///   データストリーム（`report.pdf:x`）の両方になる。パスを合成する FS のどれでも実名に
+///   使えない文字なので、一律で弾いて構わない
+pub fn is_plain_child_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +110,44 @@ mod tests {
             join_child(Path::new("gdrive://root/0B1a"), "New File"),
             PathBuf::from("gdrive://root/0B1a/New File")
         );
+    }
+
+    /// カレント外を指し得る綴りは「1 セグメントの実名」ではない（#868 レビュー P1）。
+    /// ここが緩むと、同じフォルダーの衝突検査を素通りして別の場所の既存ファイルを潰す。
+    #[test]
+    fn names_that_can_escape_the_directory_are_not_plain_child_names() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "..\\important",
+            "../important",
+            "sub/child.txt",
+            "sub\\child.txt",
+            // ドライブ指定（絶対・ドライブ相対の両方）。
+            "C:\\Windows\\x",
+            "C:x",
+            // 代替データストリーム。
+            "report.pdf:evil",
+        ] {
+            assert!(!is_plain_child_name(name), "弾けていない: {name:?}");
+        }
+    }
+
+    /// 普通の名前は通す（弾きすぎない）。
+    #[test]
+    fn ordinary_names_are_plain_child_names() {
+        for name in [
+            "report.pdf",
+            "report.pdf.001",
+            "dotted.name.tar.gz",
+            "日本語 の 名前.txt",
+            // 先頭のドットや連続ドットは名前として正当（`.` `..` そのものだけが特別）。
+            ".gitignore",
+            "...three",
+        ] {
+            assert!(is_plain_child_name(name), "弾いてしまった: {name:?}");
+        }
     }
 
     /// 末尾スラッシュがあっても二重にしない。
