@@ -571,6 +571,19 @@ pub unsafe fn handle(
                 }
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
+            AppMessage::MigemoDictionaryLoaded => {
+                // 検索中に辞書が届いた（#864）。`perform_search_and_jump` が先頭で
+                // `sync_matcher` を通すので、ここは走査をやり直させるだけでよい。
+                // 現在位置から探し直す（`false`）ため、既に当たっている項目からは動かない。
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    if state.ui.search_state.is_searching {
+                        crate::presentation::keyboard::KeyboardHandler::perform_search_and_jump(
+                            state, false,
+                        );
+                    }
+                }
+            }
             AppMessage::AuthDialogClosed => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };

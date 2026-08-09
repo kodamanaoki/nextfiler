@@ -56,6 +56,13 @@ impl Default for Slot {
 #[derive(Debug, Clone, Default)]
 pub struct MigemoState {
     slot: Arc<RwLock<Slot>>,
+    /// 読み込み完了を知らせる先のメインウィンドウ。`HWND` は `Send` でないので
+    /// `isize` で持ち、投函の直前に組み直す（`main.rs` の IPC / 更新チェックと同じ流儀）。
+    ///
+    /// 起動時の `apply_config` はウィンドウ生成より前に走るため、宛先は後から
+    /// [`set_notify_target`](Self::set_notify_target) で入る。それまでに読み込みが終わった
+    /// 場合は通知が飛ばないが、そのときはまだ誰も検索を始められていない。
+    notify_target: Arc<RwLock<Option<isize>>>,
 }
 
 impl MigemoState {
@@ -101,6 +108,13 @@ impl MigemoState {
         }
     }
 
+    /// 読み込み完了の通知先を確定させる（`WM_CREATE`）。
+    pub fn set_notify_target(&self, hwnd: windows::Win32::Foundation::HWND) {
+        if let Ok(mut target) = self.notify_target.write() {
+            *target = Some(hwnd.0 as isize);
+        }
+    }
+
     /// 使用可能な辞書。読み込み前・失敗時・無効時は `None`。
     ///
     /// `Arc` を複製して返すので、呼び出し側は `UIState` の他のフィールドを同時に
@@ -124,28 +138,48 @@ impl MigemoState {
     /// migemo を諦める（インクリメンタルサーチ自体は従来動作で動き続ける）。
     fn spawn_load(&self, path: PathBuf, generation: u64) {
         let slot = Arc::clone(&self.slot);
+        let notify_target = Arc::clone(&self.notify_target);
         let spawned = std::thread::Builder::new()
             .name("nf-migemo-dict".to_string())
             .spawn(move || {
                 let loaded = crate::infrastructure::migemo_dict_loader::load(&path);
 
-                let Ok(mut slot) = slot.write() else {
-                    return;
+                let ready = {
+                    let Ok(mut slot) = slot.write() else {
+                        return;
+                    };
+                    if slot.generation != generation {
+                        // 後から新しい読み込みが要求されている。この結果は捨てる。
+                        return;
+                    }
+                    match loaded {
+                        Ok(dict) => {
+                            slot.status = MigemoStatus::Ready(dict.len());
+                            slot.dictionary = Some(Arc::new(dict));
+                            true
+                        }
+                        Err(err) => {
+                            log::warn!("migemo dictionary load failed: {err}");
+                            slot.status = MigemoStatus::Failed(err.to_string());
+                            slot.dictionary = None;
+                            false
+                        }
+                    }
                 };
-                if slot.generation != generation {
-                    // 後から新しい読み込みが要求されている。この結果は捨てる。
-                    return;
-                }
-                match loaded {
-                    Ok(dict) => {
-                        slot.status = MigemoStatus::Ready(dict.len());
-                        slot.dictionary = Some(Arc::new(dict));
-                    }
-                    Err(err) => {
-                        log::warn!("migemo dictionary load failed: {err}");
-                        slot.status = MigemoStatus::Failed(err.to_string());
-                        slot.dictionary = None;
-                    }
+
+                // 検索中に辞書が届いたら、その場で検索をやり直させる（#864）。読み込みは
+                // 数百 ms かかることがあり、その間に打ち終えた利用者は「打ったのに何も
+                // 起きない」まま待つことになる。**ロックを手放してから**投函する。
+                if ready
+                    && let Ok(target) = notify_target.read()
+                    && let Some(hwnd_val) = *target
+                {
+                    let hwnd =
+                        windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void);
+                    crate::presentation::windows::main_window::app_message::post_app_message(
+                        hwnd,
+                        crate::presentation::windows::main_window::app_message::AppMessage::MigemoDictionaryLoaded,
+                    );
                 }
             })
             .is_ok();
@@ -170,6 +204,19 @@ impl MigemoState {
             slot.generation += 1;
             slot.status = MigemoStatus::Ready(dict.len());
             slot.dictionary = Some(Arc::new(dict));
+        }
+    }
+
+    /// 読み込み中の状態を作る（テスト用）。
+    ///
+    /// 実際の [`apply_config`](Self::apply_config) はワーカーを起こしてすぐ決着してしまうため、
+    /// 「読み込み中に打ち始める」経路を再現するには状態だけを置ける口が要る。
+    #[cfg(test)]
+    pub(crate) fn set_loading_for_test(&self) {
+        if let Ok(mut slot) = self.slot.write() {
+            slot.generation += 1;
+            slot.status = MigemoStatus::Loading;
+            slot.dictionary = None;
         }
     }
 

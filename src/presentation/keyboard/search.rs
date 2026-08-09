@@ -216,6 +216,11 @@ impl KeyboardHandler {
 
         // 辞書は `Arc` で取り出してから渡す（`search_state` の可変借用と同居させるため）。
         let dict = state.ui.migemo.dictionary();
+        // 辞書がまだ読み込み中か（#864）。下のリセット判定で使う。
+        let dictionary_loading = matches!(
+            state.ui.migemo.status(),
+            crate::presentation::windows::window_state::MigemoStatus::Loading
+        );
         let combined_query = format!("{}{}", current_query, c_lower);
         state
             .ui
@@ -223,7 +228,14 @@ impl KeyboardHandler {
             .set_query(combined_query, dict.clone());
 
         // 拡張したクエリに該当が無ければ、入力した 1 文字だけのクエリへ置き換えて検索し直す。
-        if SearchController::find_matching_item_from(state, None).is_none() {
+        //
+        // **ただし辞書の読み込み中はリセットしない（#864）。** リセットは「打ち間違い、または
+        // 別のファイルを探し始めた」と読むための仕組みだが、読み込み中に該当が無いのはクエリの
+        // せいではなく辞書がまだ無いせいでもある。日本語名しか無いフォルダーで `kessan` と
+        // 打つと 1 文字ごとに空振りし、`ke` の時点で `e`、最後は `n` だけが残る——読み込みが
+        // 終わった頃には元の入力が消えている。読み込み中は入力列を保ち、完了時に届く
+        // `MigemoDictionaryLoaded` でクエリ全体を評価し直す。
+        if !dictionary_loading && SearchController::find_matching_item_from(state, None).is_none() {
             state.ui.search_state.set_query(c_lower.to_string(), dict);
         }
         state.ui.search_state.last_input = std::time::Instant::now();
@@ -358,6 +370,78 @@ mod migemo_wiring_tests {
         assert!(
             state.ui.search_state.has_migemo_candidates(),
             "検索開始時点で migemo の候補が組まれている"
+        );
+    }
+
+    /// 日本語名しか無い一覧を、辞書の読み込み中に**通常のキー入力経路で**打ち切る。
+    ///
+    /// レビュー（PR#1321）で指摘された end-to-end の穴。`handle_search_input` は拡張した
+    /// クエリに該当が無いと末尾 1 文字へリセットするので、辞書が届く前は 1 文字ごとに空振りし、
+    /// `kessan` が `n` まで潰れる。`sync_matcher` で照合器を組み直しても、その頃には
+    /// **元の入力が残っていない**。読み込み中はリセットを抑え、完了時にクエリ全体を
+    /// 評価し直す（`MigemoDictionaryLoaded` の処理に相当）。
+    #[test]
+    fn query_survives_typing_while_the_dictionary_is_still_loading() {
+        let mut state = create_test_state();
+        // 英字名を置かない。置くと途中のクエリが偶然当たってリセットを免れ、
+        // 抑制が効いていなくてもテストが通ってしまう。
+        seed_list_with_viewport(
+            &mut state,
+            vec![item("決算資料.xlsx"), item("報告書.docx")],
+            10,
+        );
+        state.ui.migemo.set_loading_for_test();
+
+        // `Ctrl+K` → `e` `s` `s` `a` `n`。すべて通常のキー入力経路を通す。
+        KeyboardHandler::handle_search(&mut state, HWND::default(), b'K' as u16, true, false);
+        for &c in b"ESSAN" {
+            KeyboardHandler::handle_search(&mut state, HWND::default(), c as u16, false, false);
+        }
+
+        assert_eq!(
+            state.ui.search_state.query(),
+            "kessan",
+            "読み込み中は空振りでリセットせず入力列を保つ"
+        );
+
+        // 読み込み完了 → 完了通知の処理（走査のやり直し）。
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
+        KeyboardHandler::perform_search_and_jump(&mut state, false);
+
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(0),
+            "完了後、打ち切った `kessan` のまま「決算資料.xlsx」へ飛ぶ"
+        );
+    }
+
+    /// 辞書を使わない構成では、リセットの挙動は従来どおり。
+    ///
+    /// 上の抑制は**読み込み中に限る**。常に抑えてしまうと、打ち間違えたクエリが
+    /// 伸び続けて別のファイルを探し直せなくなる（既存仕様の退行）。
+    #[test]
+    fn query_still_resets_when_no_dictionary_is_loading() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("nice.txt")], 10);
+        // 辞書は無効（`Disabled`）のまま。
+
+        KeyboardHandler::handle_search(&mut state, HWND::default(), b'K' as u16, true, false);
+        for &c in b"ESSAN" {
+            KeyboardHandler::handle_search(&mut state, HWND::default(), c as u16, false, false);
+        }
+
+        assert_eq!(
+            state.ui.search_state.query(),
+            "n",
+            "該当が無ければ末尾 1 文字へリセットする（従来どおり）"
+        );
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(1),
+            "`n` で `nice.txt` に当たる"
         );
     }
 

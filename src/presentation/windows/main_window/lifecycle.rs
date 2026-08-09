@@ -334,6 +334,9 @@ pub unsafe fn handle(
                 // 背景スレッドが `AppMessage` を投函する宛先を確定させる（#1192）。初期化より前に
                 // 置くのは、初期表示の列挙・ステータスバー更新が既にここを通るため。
                 state.ui.main_window = Some(hwnd);
+                // migemo 辞書の読み込み完了を受け取る宛先（#864）。読み込みは
+                // `WindowState::new` の時点で走り始めており、そこではまだ宛先が無い。
+                state.ui.migemo.set_notify_target(hwnd);
 
                 // Detect DPI as early as possible (at window creation)
                 let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
