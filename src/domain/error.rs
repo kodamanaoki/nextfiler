@@ -105,6 +105,15 @@ pub enum AppError {
     #[error("Missing part in the sequence: {0}")]
     SplitPartsMissing(String),
 
+    /// 結合しようとした連番に**同じ名前のパートが複数ある**（#868）。`0` は重複しているパート名。
+    ///
+    /// Google Drive は同じフォルダーに完全に同じ名前の項目を複数置ける（#466 / #774）。列挙順で
+    /// 片方を選ぶと、別々の分割のパートが混ざった「成功したように見える壊れた出力」ができる。
+    /// どちらを読むべきか決められない以上、書き始めない。重複を解消すれば進めるためトースト
+    /// （Recoverable）。
+    #[error("Ambiguous duplicate part in the sequence: {0}")]
+    SplitPartsAmbiguous(String),
+
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
@@ -223,6 +232,7 @@ impl AppError {
             AppError::UnsupportedArchiveFormat(_) => "error-archive-format-unsupported",
             AppError::SplitTooManyParts(_) => "error-split-too-many-parts",
             AppError::SplitPartsMissing(_) => "error-split-parts-missing",
+            AppError::SplitPartsAmbiguous(_) => "error-split-parts-ambiguous",
             AppError::ConfigError(_) => "error-config",
             AppError::Unknown(_) => "error-unknown",
             AppError::InternalError(_) => "error-internal",
@@ -270,6 +280,7 @@ impl AppError {
             AppError::UnsupportedArchiveFormat(name) => vec![("name", name.clone())],
             AppError::SplitTooManyParts(size) => vec![("size", size.clone())],
             AppError::SplitPartsMissing(name) => vec![("name", name.clone())],
+            AppError::SplitPartsAmbiguous(name) => vec![("name", name.clone())],
             AppError::ConfigError(m) => vec![("message", m.clone())],
             AppError::Unknown(m) => vec![("message", m.clone())],
             AppError::InternalError(m) => vec![("message", m.clone())],
@@ -308,7 +319,8 @@ impl AppError {
             | AppError::ExternalOpenUnavailable
             | AppError::ShortcutTargetNotFound(_)
             | AppError::SplitTooManyParts(_)
-            | AppError::SplitPartsMissing(_) => ErrorSeverity::Recoverable,
+            | AppError::SplitPartsMissing(_)
+            | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
     }

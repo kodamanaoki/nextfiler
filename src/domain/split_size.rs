@@ -151,14 +151,20 @@ pub fn part_name(base: &str, index: u64) -> String {
 ///
 /// 連番と認めるのは**最後の `.` 以降がすべて ASCII 数字**で、桁数が [`PART_DIGITS`] 以上の
 /// ときだけ。`report.pdf` や `photo.2026` を誤ってパートと見なさないための下限で、
-/// 999 を超えて桁が伸びた `.1000` は上限が無いのでそのまま読める。
+/// 999 を超えて桁が伸びた `.1000` もそのまま読める。
+///
+/// **番号の上限は [`MAX_PARTS`]**。分割はそれを超えるパートを作らないので、それより大きい
+/// 番号はこの規約で作られた連番ではない。上限を置かないと、`x.999999999999` のような名前が
+/// 結合側で「その番号まで揃っているか」の走査範囲になり、欠番エラーへ到達する前に巨大な
+/// 確保でプロセスごと落ちる（#868 レビュー P2）。
 pub fn parse_part_name(name: &str) -> Option<(&str, u64)> {
     let (base, digits) = name.rsplit_once('.')?;
     if base.is_empty() || digits.len() < PART_DIGITS || !digits.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
-    Some((base, digits.parse().ok()?))
+    let index: u64 = digits.parse().ok()?;
+    (index <= MAX_PARTS).then_some((base, index))
 }
 
 #[cfg(test)]
@@ -272,8 +278,17 @@ mod tests {
             ".001",
             // 拡張子が無い。
             "plain",
+            // 上限を超える番号は、この規約で作られた連番ではない（#868 レビュー P2）。
+            // ここを通すと結合側の走査範囲になり、巨大な確保でプロセスごと落ちる。
+            "x.999999999999",
+            "x.100000",
         ] {
             assert_eq!(parse_part_name(name), None, "名前: {name}");
         }
+        // 上限ちょうどは通す（境界を 1 つずらしていないことの対照）。
+        assert_eq!(
+            parse_part_name(&format!("x.{MAX_PARTS}")),
+            Some(("x", MAX_PARTS))
+        );
     }
 }

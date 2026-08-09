@@ -476,6 +476,7 @@ error-archive-entry-too-large = アーカイブ内の項目が読み取りの上
 error-archive-format-unsupported = 展開に対応していない形式です: {$name}。書庫を開いて中身をコピーすれば取り出せます。
 error-split-too-many-parts = 分割サイズ {$size} ではファイルが多くなりすぎます。もっと大きなサイズ（例: 10MB）を指定してください
 error-split-parts-missing = 連番の一部が見つかりません: {$name}
+error-split-parts-ambiguous = 同じ名前のパートが複数あり、どれを読むべきか決められません: {$name}
 error-config = 設定エラーが発生しました: {$message}
 error-sharepoint = SharePointエラーが発生しました: {$message}
 error-onedrive = OneDriveエラーが発生しました: {$message}

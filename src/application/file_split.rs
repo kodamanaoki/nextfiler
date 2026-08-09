@@ -25,7 +25,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, FileSystem, FileType, ProgressInfo, WritableFileSystem, collect_directory,
 };
-use crate::domain::fs_boundary_path::join_child;
+use crate::domain::fs_boundary_path::{is_plain_child_name, join_child};
 use crate::domain::split_size::{MAX_PARTS, parse_part_name, part_name};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -89,26 +89,35 @@ fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
 /// に絞る必要がある（`report.pdf.002` という名前のフォルダーをパートと見なすと、サイズ 0 の
 /// 項目として黙って飛ばされ、中身の欠けたファイルができる）。
 ///
+/// **同名の項目は畳まずに全部持つ。** Google Drive は同じフォルダーに**完全に同じ名前**の
+/// 項目を複数置ける（#466 / #774）。1 件へ潰すと、`report.pdf.001` が 2 つあるときに列挙順で
+/// どちらか一方だけが読まれ、別々の分割のパートが混ざった「成功したように見える壊れた出力」が
+/// できる（#868 レビュー P1）。曖昧なまま進めないよう、件数は呼び出し側で見る。
+///
 /// [`NameEquivalence`]: crate::domain::file_system::NameEquivalence
-fn index_directory(fs: &dyn FileSystem, dir: &Path) -> Result<HashMap<String, DirEntry>, AppError> {
+fn index_directory(
+    fs: &dyn FileSystem,
+    dir: &Path,
+) -> Result<HashMap<String, Vec<DirEntry>>, AppError> {
     let equivalence = fs.name_equivalence();
-    Ok(collect_directory(fs, dir)?
-        .into_iter()
-        .filter(|item| item.file_type != FileType::ParentDir)
-        .map(|item| {
-            (
-                equivalence.name_key(&item.name),
-                DirEntry {
-                    path: item.path,
-                    size: item.size,
-                    // 「ファイルである」ではなく「ディレクトリでない」で判定する。書庫
-                    // （[`FileType::Archive`]）や symlink も中身を読める実体で、`File` だけに
-                    // 絞ると `report.zip.001` のようなパートを取りこぼす。
-                    is_file: !item.file_type.is_dir(),
-                },
-            )
-        })
-        .collect())
+    let mut index: HashMap<String, Vec<DirEntry>> = HashMap::new();
+    for item in collect_directory(fs, dir)? {
+        if item.file_type == FileType::ParentDir {
+            continue;
+        }
+        index
+            .entry(equivalence.name_key(&item.name))
+            .or_default()
+            .push(DirEntry {
+                path: item.path,
+                size: item.size,
+                // 「ファイルである」ではなく「ディレクトリでない」で判定する。書庫
+                // （[`FileType::Archive`]）や symlink も中身を読める実体で、`File` だけに
+                // 絞ると `report.zip.001` のようなパートを取りこぼす。
+                is_file: !item.file_type.is_dir(),
+            });
+    }
+    Ok(index)
 }
 
 /// 書き込み先のハンドルを用意する。
@@ -158,6 +167,13 @@ pub fn split_file(
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<PathBuf>, AppError> {
     let w_fs = writable(fs)?;
+    // 出力名は**カレント直下の 1 セグメント**でなければならない。`join_child` は渡された綴りを
+    // そのまま連結するだけなので、`..\important` や `C:\Windows\x` を通すとカレント外を指し、
+    // 下の「同じフォルダーに同名が無いか」では検出できないまま既存ファイルを切り詰める
+    // （#868 レビュー P1）。
+    if !is_plain_child_name(base_name) {
+        return Err(AppError::InvalidFileName(base_name.to_string()));
+    }
     if part_size == 0 {
         return Err(AppError::SplitTooManyParts(size_display.to_string()));
     }
@@ -340,6 +356,10 @@ pub fn join_files(
     let w_fs = writable(fs)?;
     let (base, _) = parse_part_name(selected_part)
         .ok_or_else(|| AppError::InvalidFileName(selected_part.to_string()))?;
+    // 出力名はカレント直下の 1 セグメントに限る（分割側と同じ理由。#868 レビュー P1）。
+    if !is_plain_child_name(out_name) {
+        return Err(AppError::InvalidFileName(out_name.to_string()));
+    }
 
     let equivalence = fs.name_equivalence();
     let entries = index_directory(fs, dest_dir)?;
@@ -359,11 +379,23 @@ pub fn join_files(
         .max()
         .unwrap_or(1);
 
-    let mut parts: Vec<(PathBuf, u64)> = Vec::with_capacity(max_index as usize);
+    // 走査範囲は列挙した名前から決まる。番号の上限は `parse_part_name` が持つので
+    // （[`MAX_PARTS`]）、ここで巨大な範囲を回すことはない。事前確保はしない——分量を
+    // 外から来た値から決める必要が無い（#868 レビュー P2）。
+    let mut parts: Vec<(PathBuf, u64)> = Vec::new();
     for index in 1..=max_index {
         let name = part_name(base, index);
         match entries.get(&equivalence.name_key(&name)) {
-            Some(entry) if entry.is_file => parts.push((entry.path.clone(), entry.size)),
+            // 同名が複数あるときは**どれを読むか決められない**（Google Drive は同名を共存
+            // させられる）。列挙順で片方を選ぶと、別々の分割のパートが混ざった壊れた出力が
+            // 「成功」として出来上がる（#868 レビュー P1）。
+            Some(found) if found.len() > 1 => {
+                return Err(AppError::SplitPartsAmbiguous(name));
+            }
+            Some(found) if found.first().is_some_and(|e| e.is_file) => {
+                let entry = &found[0];
+                parts.push((entry.path.clone(), entry.size));
+            }
             _ => return Err(AppError::SplitPartsMissing(name)),
         }
     }
@@ -840,6 +872,119 @@ mod tests {
         .expect_err("既存の出力を潰さない");
 
         assert!(matches!(err, AppError::AlreadyExists(ref name) if name == "report.pdf"));
+    }
+
+    /// 出力名でカレント外を指せてはいけない（#868 レビュー P1）。`join_child` は綴りを
+    /// そのまま連結するだけなので、素通しすると同じフォルダーの衝突検査を回避したまま
+    /// 別の場所の既存ファイルを切り詰める。
+    #[test]
+    fn split_and_join_refuse_output_names_that_escape_the_directory() {
+        for name in [
+            "..\\important",
+            "../important",
+            "sub/child",
+            "C:\\Windows\\x",
+        ] {
+            let fs = mock_with_source("C:/work", "report.pdf", &[0u8; 8]);
+            let err = split_file(
+                &fs,
+                Path::new("C:/work/report.pdf"),
+                name,
+                Path::new("C:/work"),
+                8,
+                4,
+                "4",
+                None,
+                None,
+            )
+            .expect_err("カレント外を指す基底名は拒否される");
+            assert!(
+                matches!(err, AppError::InvalidFileName(ref n) if n == name),
+                "{name}"
+            );
+            assert!(
+                !fs.get_calls()
+                    .iter()
+                    .any(|c| matches!(c, CallLog::OpenWrite(_))),
+                "{name}: 書き込みを始めていない"
+            );
+
+            let fs = mock_with_source("C:/work", "report.pdf.001", &[0u8; 8]);
+            let err = join_files(
+                &fs,
+                "report.pdf.001",
+                Path::new("C:/work"),
+                name,
+                None,
+                None,
+            )
+            .expect_err("カレント外を指す出力名は拒否される");
+            assert!(
+                matches!(err, AppError::InvalidFileName(ref n) if n == name),
+                "{name}"
+            );
+        }
+    }
+
+    /// 同名のパートが複数あるときは、どちらを読むか決められないので書き始めない
+    /// （#868 レビュー P1）。Google Drive は同じフォルダーに同名を共存させられる。
+    #[test]
+    fn join_refuses_a_sequence_with_duplicate_part_names() {
+        let fs = MockFileSystem::new(vec!["C:/work"]);
+        fs.set_read_data(PathBuf::from("C:/work/a"), vec![1u8; 8]);
+        fs.set_read_data(PathBuf::from("C:/work/b"), vec![2u8; 8]);
+        // 同じ名前 `report.pdf.001` を持つ別実体が 2 つ（フラット id の FS 相当）。
+        let mut dup_a = file_item("C:/work", "report.pdf.001", 8);
+        dup_a.path = PathBuf::from("C:/work/a");
+        let mut dup_b = file_item("C:/work", "report.pdf.001", 8);
+        dup_b.path = PathBuf::from("C:/work/b");
+        fs.set_directory_listing(PathBuf::from("C:/work"), vec![dup_a, dup_b]);
+
+        let err = join_files(
+            &fs,
+            "report.pdf.001",
+            Path::new("C:/work"),
+            "report.pdf",
+            None,
+            None,
+        )
+        .expect_err("どちらのパートを読むべきか決められない");
+
+        assert!(matches!(err, AppError::SplitPartsAmbiguous(ref name) if name == "report.pdf.001"));
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::OpenWrite(_))),
+            "書き込みを一切始めていない"
+        );
+    }
+
+    /// 上限を超える番号のファイルが同じ基底名で転がっていても、走査範囲にはしない
+    /// （#868 レビュー P2）。ここが素通りすると欠番エラーへ到達する前に確保で落ちる。
+    #[test]
+    fn join_ignores_part_numbers_beyond_the_limit() {
+        let fs = MockFileSystem::new(vec!["C:/work"]);
+        fs.set_read_data(PathBuf::from("C:/work/report.pdf.001"), vec![1u8; 8]);
+        fs.set_directory_listing(
+            PathBuf::from("C:/work"),
+            vec![
+                file_item("C:/work", "report.pdf.001", 8),
+                file_item("C:/work", "report.pdf.999999999999", 8),
+            ],
+        );
+
+        let joined = join_files(
+            &fs,
+            "report.pdf.001",
+            Path::new("C:/work"),
+            "report.pdf",
+            None,
+            None,
+        )
+        .expect("上限超えの番号は連番の一部ではないので、001 だけで結合できる");
+
+        assert_eq!(joined, PathBuf::from("C:/work/report.pdf"));
+        assert_eq!(fs.get_write_data(&joined).unwrap().len(), 8);
     }
 
     /// 書き込み能力を持たない FS（アーカイブ内など）は、読めても分割・結合できない。

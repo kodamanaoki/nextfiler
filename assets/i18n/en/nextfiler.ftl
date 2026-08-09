@@ -478,6 +478,7 @@ error-archive-entry-too-large = The archive entry exceeds the read limit: {$name
 error-archive-format-unsupported = Extraction does not support this archive format: {$name}. Open the archive to browse it and copy the contents out.
 error-split-too-many-parts = The part size {$size} would create too many files. Specify a larger size (for example 10MB).
 error-split-parts-missing = A part of the sequence is missing: {$name}
+error-split-parts-ambiguous = More than one part shares this name, so it is unclear which to read: {$name}
 error-config = Configuration error: {$message}
 error-sharepoint = SharePoint error occurred: {$message}
 error-onedrive = OneDrive error occurred: {$message}
