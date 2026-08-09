@@ -153,10 +153,14 @@ pub fn part_name(base: &str, index: u64) -> String {
 /// ときだけ。`report.pdf` や `photo.2026` を誤ってパートと見なさないための下限で、
 /// 999 を超えて桁が伸びた `.1000` もそのまま読める。
 ///
-/// **番号の上限は [`MAX_PARTS`]**。分割はそれを超えるパートを作らないので、それより大きい
-/// 番号はこの規約で作られた連番ではない。上限を置かないと、`x.999999999999` のような名前が
-/// 結合側で「その番号まで揃っているか」の走査範囲になり、欠番エラーへ到達する前に巨大な
-/// 確保でプロセスごと落ちる（#868 レビュー P2）。
+/// **番号の範囲は `1..=`[`MAX_PARTS`]**。分割は `.001` から始めて上限を超えるパートを作らない
+/// ので、その外側の番号はこの規約で作られた連番ではない。どちら側も、外すと結合が黙って
+/// 壊れる（#868 レビュー P2）:
+///
+/// - 上限が無いと、`x.999999999999` のような名前が結合側で「その番号まで揃っているか」の
+///   走査範囲になり、欠番エラーへ到達する前に巨大な確保でプロセスごと落ちる。
+/// - 下限が無いと、`x.000` が `(x, 0)` として通る。結合の最大番号が 0 になり、突き合わせの
+///   `1..=0` が空回りして**入力を 1 件も読まないまま空ファイルを作り、成功として返す**。
 pub fn parse_part_name(name: &str) -> Option<(&str, u64)> {
     let (base, digits) = name.rsplit_once('.')?;
     if base.is_empty() || digits.len() < PART_DIGITS || !digits.bytes().all(|b| b.is_ascii_digit())
@@ -164,7 +168,7 @@ pub fn parse_part_name(name: &str) -> Option<(&str, u64)> {
         return None;
     }
     let index: u64 = digits.parse().ok()?;
-    (index <= MAX_PARTS).then_some((base, index))
+    (1..=MAX_PARTS).contains(&index).then_some((base, index))
 }
 
 #[cfg(test)]
@@ -282,10 +286,15 @@ mod tests {
             // ここを通すと結合側の走査範囲になり、巨大な確保でプロセスごと落ちる。
             "x.999999999999",
             "x.100000",
+            // 0 番も同じく連番ではない。通すと結合の最大番号が 0 になり、突き合わせが
+            // 空回りして**入力を 1 件も読まないまま空ファイルを成功として作る**。
+            "x.000",
+            "x.0000",
         ] {
             assert_eq!(parse_part_name(name), None, "名前: {name}");
         }
-        // 上限ちょうどは通す（境界を 1 つずらしていないことの対照）。
+        // 両端ちょうどは通す（境界を 1 つずらしていないことの対照）。
+        assert_eq!(parse_part_name("x.001"), Some(("x", 1)));
         assert_eq!(
             parse_part_name(&format!("x.{MAX_PARTS}")),
             Some(("x", MAX_PARTS))

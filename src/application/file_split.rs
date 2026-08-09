@@ -959,6 +959,38 @@ mod tests {
         );
     }
 
+    /// `.000` を選んでも空ファイルを「成功」として作らない（#868 再レビュー P2）。
+    ///
+    /// 0 番を連番として受けると結合の最大番号が 0 になり、突き合わせの `1..=0` が空回りして
+    /// **入力を 1 件も読まないまま出力を作り flush する**。番号の下限が無いとここが通る。
+    #[test]
+    fn join_from_a_zero_numbered_name_does_not_produce_an_empty_output() {
+        let fs = MockFileSystem::new(vec!["C:/work"]);
+        fs.set_read_data(PathBuf::from("C:/work/report.pdf.000"), vec![1u8; 8]);
+        fs.set_directory_listing(
+            PathBuf::from("C:/work"),
+            vec![file_item("C:/work", "report.pdf.000", 8)],
+        );
+
+        let err = join_files(
+            &fs,
+            "report.pdf.000",
+            Path::new("C:/work"),
+            "report.pdf",
+            None,
+            None,
+        )
+        .expect_err("0 番はこの規約の連番ではない");
+
+        assert!(matches!(err, AppError::InvalidFileName(ref n) if n == "report.pdf.000"));
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::OpenWrite(_))),
+            "空の出力ファイルを作っていない"
+        );
+    }
+
     /// 上限を超える番号のファイルが同じ基底名で転がっていても、走査範囲にはしない
     /// （#868 レビュー P2）。ここが素通りすると欠番エラーへ到達する前に確保で落ちる。
     #[test]
