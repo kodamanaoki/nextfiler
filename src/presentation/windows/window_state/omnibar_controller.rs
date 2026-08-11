@@ -775,33 +775,19 @@ impl OmnibarController {
     /// 掲載対象はパレット掲載（`in_palette`）かつ**現在の文脈で実行可能**なコマンドに限る（#876）。
     /// COMBOBOX はグレーアウト表示ができないため、選択が無いときの「コピー」等、実行できない
     /// コマンドは候補から外す。
+    ///
+    /// 絞り込み・並べ替え・行の文言はレジストリ側（[`command_registry::palette_candidates`] /
+    /// [`command_registry::palette_label`]）が持つ。ここで組み立て直すと、レジストリのテストが
+    /// 通っても実機の並びだけが別物になりうる（#1355）。
     fn populate_command_candidates(state: &mut WindowState, query: &str) {
         let ctx = StatusUiController::command_context(state);
-        let mut scored: Vec<(i32, usize, String)> = command_registry::COMMANDS
-            .iter()
-            .filter(|c| c.in_palette && (c.enabled)(&ctx))
-            .filter_map(|c| {
-                let name = crate::infrastructure::i18n::tr(c.name_key);
-                // 表示名（日本語含む）＋英語エイリアスの最大スコアで照合する。
-                let score = command_registry::best_score(query, &name, c.aliases)?;
-                // 代表単語は「全コマンドで一意な語」のときだけ併記する（login/logout のように
-                // 重複する語は打っても唯一に絞れないため併記しない）。
-                let label = match command_registry::representative(c) {
-                    Some(kw) => format!("{name}  —  {kw}"),
-                    None => name,
-                };
-                Some((score, c.id, label))
-            })
-            .collect();
-        // スコア降順。同点は元の並び（安定ソート）で維持。
-        scored.sort_by_key(|(score, _, _)| std::cmp::Reverse(*score));
+        let candidates = command_registry::palette_candidates(query, &ctx);
 
-        state.ui.ui_components.omnibar_command_results =
-            scored.iter().map(|(_, id, _)| *id).collect();
+        state.ui.ui_components.omnibar_command_results = candidates.iter().map(|c| c.id).collect();
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.clear_items();
-            for (_, _, label) in &scored {
-                ab.add_plain_item(label);
+            for c in &candidates {
+                ab.add_plain_item(&command_registry::palette_label(c));
             }
         }
     }

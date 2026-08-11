@@ -29,6 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub struct Command {
     /// コマンド id（`menu::IDM_*`）。実行時に `WM_COMMAND(id)` として送る。
     pub id: usize,
+    /// コマンド名。全コマンドで**一意**な英語名で、パレットのドロップダウンにも常に併記する
+    /// （#1355）。命名規約は `docs/specs/operations/commands.md` 参照。
+    pub name: &'static str,
     /// 表示名の i18n キー（`cmd-*`）。ツールバー / パレット / ツールチップ用。
     pub name_key: &'static str,
     /// メニューバー掲載時のラベルの i18n キー（`menu-*`、ニーモニック付き）。非掲載は `None`。
@@ -38,8 +41,10 @@ pub struct Command {
     pub glyph: Option<u16>,
     /// ツールチップ / メニューに併記するショートカット表記の i18n キー（`accel-*`）。無ければ `None`。
     pub accel_key: Option<&'static str>,
-    /// パレット検索用の英語エイリアス。表示名が日本語でも IME なしで絞り込めるようにする。
-    /// 小文字で持ち、先頭要素は「代表単語」も兼ねる（[`representative`] 参照）。パレット非掲載は空。
+    /// パレット検索用のエイリアス（[`name`](Self::name) の短縮形・別名）。0 個でもよい。
+    ///
+    /// コマンド名とエイリアスを合わせた語空間は**全体で一意**で、1 つの語は必ず 1 コマンドを
+    /// 指す（#1355。`aliases_are_globally_unique` が見張る）。パレット非掲載は空。
     pub aliases: &'static [&'static str],
     /// コマンドパレット（#42）に掲載するか。`WM_COMMAND` 配線済みのコマンドだけ `true`。
     pub in_palette: bool,
@@ -272,28 +277,31 @@ pub const COMMANDS: &[Command] = &[
     // ===== ファイル / ナビゲーション =====
     Command {
         id: menu::IDM_FILE_OPEN,
+        name: "open",
         name_key: "cmd-file-open",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["open"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_PROPERTIES,
+        name: "properties",
         name_key: "cmd-file-properties",
         menu_key: None,
         glyph: Some(glyph::MORE),
         accel_key: Some("accel-file-properties"),
-        aliases: &["properties", "property", "prop"],
+        aliases: &["prop", "property"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_NAV_UP,
+        name: "go-up",
         name_key: "cmd-nav-up",
         menu_key: None,
         glyph: Some(glyph::UP),
@@ -310,22 +318,24 @@ pub const COMMANDS: &[Command] = &[
     // 載せない（`IDM_NAV_UP` と同じくキーボード / パレット / マウス専用）。
     Command {
         id: menu::IDM_NAV_BACK,
+        name: "go-back",
         name_key: "cmd-nav-back",
         menu_key: None,
         glyph: Some(glyph::BACK),
         accel_key: Some("accel-nav-back"),
-        aliases: &["back", "history"],
+        aliases: &["back"],
         in_palette: true,
         enabled: needs_history_back,
         checked: None,
     },
     Command {
         id: menu::IDM_NAV_FORWARD,
+        name: "go-forward",
         name_key: "cmd-nav-forward",
         menu_key: None,
         glyph: Some(glyph::FORWARD),
         accel_key: Some("accel-nav-forward"),
-        aliases: &["forward", "history"],
+        aliases: &["forward"],
         in_palette: true,
         enabled: needs_history_forward,
         checked: None,
@@ -335,33 +345,36 @@ pub const COMMANDS: &[Command] = &[
     // にペイン数を持たせず `always` にする（迷ったら有効にする方針）。
     Command {
         id: menu::IDM_PANE_SYNC_TO_OTHER,
+        name: "sync-to-other",
         name_key: "cmd-pane-sync-to-other",
         menu_key: None,
         glyph: None,
         accel_key: Some("accel-pane-sync-to-other"),
-        aliases: &["syncother", "syncpane", "sync"],
+        aliases: &["sync-pane", "sync-other"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_PANE_SYNC_FROM_OTHER,
+        name: "sync-from-other",
         name_key: "cmd-pane-sync-from-other",
         menu_key: None,
         glyph: None,
         accel_key: Some("accel-pane-sync-from-other"),
-        aliases: &["syncfromother", "syncself", "syncactive"],
+        aliases: &["sync-self", "sync-active"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_EXIT,
+        name: "exit",
         name_key: "cmd-file-exit",
         menu_key: Some("menu-file-exit"),
         glyph: None,
         accel_key: None,
-        aliases: &["exit", "quit"],
+        aliases: &["quit"],
         in_palette: true,
         enabled: always,
         checked: None,
@@ -369,91 +382,99 @@ pub const COMMANDS: &[Command] = &[
     // ===== 編集 =====
     Command {
         id: menu::IDM_EDIT_COPY,
+        name: "copy",
         name_key: "cmd-edit-copy",
         menu_key: Some("menu-edit-copy"),
         glyph: Some(glyph::COPY),
         accel_key: Some("accel-edit-copy"),
-        aliases: &["copy", "cp"],
+        aliases: &["cp"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_EDIT_MOVE,
+        name: "move",
         name_key: "cmd-edit-move",
         menu_key: Some("menu-edit-move"),
         glyph: Some(glyph::MOVE),
         accel_key: Some("accel-edit-move"),
-        aliases: &["move", "mv", "cut"],
+        aliases: &["mv"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_EDIT_DELETE,
+        name: "delete",
         name_key: "cmd-edit-delete",
         menu_key: Some("menu-edit-delete"),
         glyph: Some(glyph::DELETE),
         accel_key: Some("accel-edit-delete"),
-        aliases: &["delete", "del", "remove"],
+        aliases: &["del", "rm", "remove", "trash"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_EDIT_DELETE_PERMANENT,
+        name: "delete-permanent",
         name_key: "cmd-edit-delete-permanent",
         menu_key: Some("menu-edit-delete-permanent"),
         glyph: Some(glyph::DELETE),
         accel_key: Some("accel-edit-delete-permanent"),
-        aliases: &["delete permanently", "permanent delete", "wipe"],
+        aliases: &["wipe", "shred"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_EDIT_RENAME,
+        name: "rename",
         name_key: "cmd-edit-rename",
         menu_key: Some("menu-edit-rename"),
         glyph: Some(glyph::RENAME),
         accel_key: Some("accel-edit-rename"),
-        aliases: &["rename", "ren"],
+        aliases: &["ren"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_BATCH_RENAME,
+        name: "batch-rename",
         name_key: "cmd-batch-rename",
         menu_key: Some("menu-batch-rename"),
         glyph: None,
         accel_key: None,
         // `F2` / `R` は選択数で単一/一括を分岐する `IDM_EDIT_RENAME` に束縛されており、本コマンドは
         // 常に一括ダイアログを開く明示経路。専用の既定キーは持たない（accel_key: None）。
-        aliases: &["batchrename", "bulkrename", "batch", "bulk"],
+        aliases: &["bulk-rename", "bulk"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_CLIPBOARD_COPY,
+        name: "clipboard-copy",
         name_key: "cmd-clipboard-copy",
         menu_key: Some("menu-clipboard-copy"),
         glyph: Some(glyph::COPY),
         // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #872）。
         accel_key: None,
-        aliases: &["clipboardcopy", "clipcopy", "oscopy"],
+        aliases: &["clip-copy", "os-copy"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_CLIPBOARD_CUT,
+        name: "clipboard-cut",
         name_key: "cmd-clipboard-cut",
         menu_key: Some("menu-clipboard-cut"),
         glyph: Some(glyph::CUT),
         accel_key: None,
-        aliases: &["clipboardcut", "clipcut", "oscut"],
+        aliases: &["clip-cut", "os-cut", "cut"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
@@ -462,12 +483,13 @@ pub const COMMANDS: &[Command] = &[
     // ドロップ（#590）と同じジョブ・同じ命名規則へ合流する。
     Command {
         id: menu::IDM_FILE_CREATE_SHORTCUT,
+        name: "create-shortcut",
         name_key: "cmd-create-shortcut",
         menu_key: Some("menu-create-shortcut"),
         glyph: Some(glyph::LINK),
         // 既定のキー割当は持たない（`Ctrl`+英字はインクリメンタルサーチ予約, 単独英字も空きが無い）。
         accel_key: None,
-        aliases: &["createshortcut", "shortcut", "link", "lnk"],
+        aliases: &["shortcut", "link", "lnk"],
         in_palette: true,
         enabled: needs_local_dest,
         checked: None,
@@ -476,6 +498,7 @@ pub const COMMANDS: &[Command] = &[
     // こちらは `CF_UNICODETEXT` に文字列だけを載せる。
     Command {
         id: menu::IDM_COPY_PATH,
+        name: "copy-path",
         name_key: "cmd-copy-path",
         menu_key: Some("menu-copy-path"),
         glyph: Some(glyph::COPY),
@@ -486,25 +509,27 @@ pub const COMMANDS: &[Command] = &[
         // `[keybindings]` の `copy_path` で割り当て直せる（`accel-*` は手書きの既定表記なので、
         // 再割当は反映されない）。
         accel_key: None,
-        aliases: &["copypath", "fullpath", "path"],
+        aliases: &["full-path", "path"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_COPY_NAME,
+        name: "copy-name",
         name_key: "cmd-copy-name",
         menu_key: Some("menu-copy-name"),
         glyph: Some(glyph::COPY),
         // 同上（#1288）。かつての `Shift+V` は `V`（ビューア）への修飾フォールバックになった。
         accel_key: None,
-        aliases: &["copyname", "filename", "name"],
+        aliases: &["file-name"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_COPY_PARENT_PATH,
+        name: "copy-parent-path",
         name_key: "cmd-copy-parent-path",
         menu_key: Some("menu-copy-parent-path"),
         glyph: Some(glyph::COPY),
@@ -512,25 +537,27 @@ pub const COMMANDS: &[Command] = &[
         // 2 枠しか無く（`Ctrl`+英字はインクリメンタルサーチ予約）、フルパスと名前のみで
         // `V` / `Shift+V` を使い切るため、こちらはメニュー / パレット専用にする。
         accel_key: None,
-        aliases: &["copyparentpath", "copyfolderpath", "folderpath", "dirpath"],
+        aliases: &["copy-folder-path", "folder-path", "dir-path"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_CLIPBOARD_PASTE,
+        name: "clipboard-paste",
         name_key: "cmd-clipboard-paste",
         menu_key: Some("menu-clipboard-paste"),
         glyph: Some(glyph::PASTE),
         // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #873）。
         accel_key: None,
-        aliases: &["clipboardpaste", "clippaste", "paste"],
+        aliases: &["clip-paste", "paste"],
         in_palette: true,
         enabled: needs_paste,
         checked: None,
     },
     Command {
         id: menu::IDM_EDIT_SELECT_ALL,
+        name: "select-all",
         name_key: "cmd-edit-select-all",
         menu_key: Some("menu-edit-select-all"),
         glyph: Some(glyph::MORE),
@@ -541,7 +568,7 @@ pub const COMMANDS: &[Command] = &[
         accel_key: None,
         // `FileOpsHandler` が `WM_COMMAND(IDM_EDIT_SELECT_ALL)` を配線済み（#677）のためパレットにも
         // 載せる。有効条件は `needs_items` なので、項目のある文脈でだけ候補に現れる。
-        aliases: &["selectall", "all"],
+        aliases: &["all"],
         in_palette: true,
         enabled: needs_items,
         checked: None,
@@ -550,33 +577,36 @@ pub const COMMANDS: &[Command] = &[
     // 有効条件は `needs_items`（項目のある文脈でのみ意味を持つ）。
     Command {
         id: menu::IDM_MARK_PATTERN,
+        name: "mark-pattern",
         name_key: "cmd-mark-pattern",
         menu_key: Some("menu-mark-pattern"),
         glyph: None,
         accel_key: Some("accel-mark-pattern"),
-        aliases: &["markpattern", "mark", "group"],
+        aliases: &["mark", "glob", "wildcard"],
         in_palette: true,
         enabled: needs_items,
         checked: None,
     },
     Command {
         id: menu::IDM_MARK_PATTERN_TOGGLE,
+        name: "mark-pattern-toggle",
         name_key: "cmd-mark-pattern-toggle",
         menu_key: Some("menu-mark-pattern-toggle"),
         glyph: None,
         accel_key: Some("accel-mark-pattern-toggle"),
-        aliases: &["markpatterntoggle", "remark"],
+        aliases: &["remark"],
         in_palette: true,
         enabled: needs_items,
         checked: None,
     },
     Command {
         id: menu::IDM_MARK_INVERT,
+        name: "mark-invert",
         name_key: "cmd-mark-invert",
         menu_key: Some("menu-mark-invert"),
         glyph: None,
         accel_key: Some("accel-mark-invert"),
-        aliases: &["markinvert", "invert"],
+        aliases: &["invert"],
         in_palette: true,
         enabled: needs_items,
         checked: None,
@@ -585,11 +615,12 @@ pub const COMMANDS: &[Command] = &[
     // 有効条件は他のマーク系と同じ `needs_items` に揃える。
     Command {
         id: menu::IDM_COMPARE_MARK,
+        name: "compare-mark",
         name_key: "cmd-compare-mark",
         menu_key: Some("menu-compare-mark"),
         glyph: None,
         accel_key: Some("accel-compare-mark"),
-        aliases: &["compare", "comparemark", "diff"],
+        aliases: &["diff", "compare-folders"],
         in_palette: true,
         enabled: needs_items,
         checked: None,
@@ -598,11 +629,12 @@ pub const COMMANDS: &[Command] = &[
     // 常に有効。2 ペイン表示でなければハンドラが toast で知らせる（比較マークと同じ扱い）。
     Command {
         id: menu::IDM_FOLDER_SYNC,
+        name: "sync-folders",
         name_key: "cmd-folder-sync",
         menu_key: Some("menu-folder-sync"),
         glyph: None,
         accel_key: None,
-        aliases: &["sync", "foldersync", "mirror"],
+        aliases: &["mirror"],
         in_palette: true,
         enabled: always,
         checked: None,
@@ -612,11 +644,12 @@ pub const COMMANDS: &[Command] = &[
     // 同じ制約を持つ検索モード起動（[`menu::IDM_OMNIBAR_SEARCH`]）と扱いを揃える。
     Command {
         id: menu::IDM_TOOLS_FIND_EMPTY_FOLDERS,
+        name: "find-empty-folders",
         name_key: "cmd-find-empty-folders",
         menu_key: Some("menu-find-empty-folders"),
         glyph: None,
         accel_key: None,
-        aliases: &["empty", "emptyfolders", "cleanup"],
+        aliases: &["empty", "cleanup"],
         in_palette: true,
         enabled: always,
         checked: None,
@@ -626,12 +659,13 @@ pub const COMMANDS: &[Command] = &[
     // 読めない FS はディレクトリしか持たないので実行時に「対象のファイルが無い」で落ちる。
     Command {
         id: menu::IDM_TOOLS_FILE_VERIFY,
+        name: "verify-file",
         name_key: "cmd-file-verify",
         menu_key: Some("menu-file-verify"),
         // コマンドバーには載せない（「ツール」系の扱いを #940 / #941 / #877 と揃える）。
         glyph: None,
         accel_key: None,
-        aliases: &["hash", "sha256", "md5", "checksum", "verify", "digest"],
+        aliases: &["hash", "checksum", "sha256", "md5", "digest", "signature"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
@@ -640,12 +674,13 @@ pub const COMMANDS: &[Command] = &[
     // （`list_directory` はどの FS も実装している）。
     Command {
         id: menu::IDM_TOOLS_FOLDER_SIZE,
+        name: "folder-size",
         name_key: "cmd-folder-size",
         menu_key: Some("menu-folder-size"),
         // コマンドバーには載せない（「ツール」系の扱いを #643 / #940 / #941 / #877 と揃える）。
         glyph: None,
         accel_key: None,
-        aliases: &["size", "foldersize", "du", "calcsize"],
+        aliases: &["du", "calc-size"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
@@ -656,12 +691,13 @@ pub const COMMANDS: &[Command] = &[
     // 起点でエラーになって通常のエラー通知に乗る。
     Command {
         id: menu::IDM_TOOLS_FIND_DUPLICATES,
+        name: "find-duplicates",
         name_key: "cmd-find-duplicates",
         menu_key: Some("menu-find-duplicates"),
         // コマンドバーには載せない（「ツール」系の扱いを #940 / #941 / #643 / #877 と揃える）。
         glyph: None,
         accel_key: None,
-        aliases: &["duplicate", "duplicates", "dupe", "dedupe", "identical"],
+        aliases: &["duplicates", "dupes", "dedupe", "identical"],
         in_palette: true,
         enabled: always,
         checked: None,
@@ -670,13 +706,14 @@ pub const COMMANDS: &[Command] = &[
     // 作業ディレクトリに渡せる実体を持つローカル（UNC 共有を含む）でのみ有効。
     Command {
         id: menu::IDM_TOOLS_OPEN_TERMINAL,
+        name: "open-terminal",
         name_key: "cmd-open-terminal",
         menu_key: Some("menu-open-terminal"),
         // コマンドバーには載せない（#940 / #941 と同じ「ツール」系の扱い）ため glyph は持たない。
         // コンテキストメニューのアイコンは掲載側が明示する。
         glyph: None,
         accel_key: None,
-        aliases: &["terminal", "wt", "powershell", "console", "shell"],
+        aliases: &["terminal", "console", "shell", "powershell", "wt", "cmd"],
         in_palette: true,
         enabled: needs_local_folder,
         checked: None,
@@ -687,45 +724,49 @@ pub const COMMANDS: &[Command] = &[
     // 選択が動くたびに UI スレッドでファイル I/O が走る（#1266 と同じ理由）。
     Command {
         id: menu::IDM_TOOLS_USER_COMMANDS,
+        name: "user-commands",
         name_key: "cmd-user-commands",
         menu_key: Some("menu-user-commands"),
         // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
         glyph: None,
         accel_key: Some("accel-user-commands"),
-        aliases: &["user", "commands", "launcher", "external", "tools", "run"],
+        aliases: &["launcher", "external", "tools"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_EDIT_RESTORE,
+        name: "restore",
         name_key: "cmd-edit-restore",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["restore"],
+        aliases: &["undelete"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_EDIT_UNDO,
+        name: "undo",
         name_key: "cmd-edit-undo",
         menu_key: Some("menu-edit-undo"),
         glyph: None,
         accel_key: None,
-        aliases: &["undo"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_EDIT_REDO,
+        name: "redo",
         name_key: "cmd-edit-redo",
         menu_key: Some("menu-edit-redo"),
         glyph: None,
         accel_key: None,
-        aliases: &["redo"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
@@ -733,33 +774,36 @@ pub const COMMANDS: &[Command] = &[
     // ===== ディレクトリ =====
     Command {
         id: menu::IDM_DIR_NEW,
+        name: "new-folder",
         name_key: "cmd-dir-new",
         menu_key: Some("menu-dir-new"),
         glyph: Some(glyph::NEW_FOLDER),
         accel_key: Some("accel-dir-new"),
-        aliases: &["newfolder", "mkdir", "newdir", "folder"],
+        aliases: &["mkdir", "new-dir"],
         in_palette: true,
         enabled: needs_writable,
         checked: None,
     },
     Command {
         id: menu::IDM_TOGGLE_REGISTERED_FOLDER,
+        name: "register-folder",
         name_key: "cmd-register-folder",
         menu_key: Some("menu-register-folder"),
         glyph: None,
         accel_key: None,
-        aliases: &["register", "bookmark", "favorite"],
+        aliases: &["bookmark", "favorite"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
+        name: "registered-folders",
         name_key: "cmd-show-registered-folders",
         menu_key: Some("menu-show-registered-folders"),
         glyph: None,
         accel_key: None,
-        aliases: &["registered", "folders", "bookmarks"],
+        aliases: &["bookmarks", "favorites"],
         in_palette: true,
         enabled: always,
         checked: None,
@@ -770,67 +814,73 @@ pub const COMMANDS: &[Command] = &[
     // メニューバー / ツールバーには出さない（`menu_key` / `glyph` は None）。
     Command {
         id: menu::IDM_FILE_NEW,
+        name: "new-file",
         name_key: "cmd-file-new",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["newfile", "file", "touch"],
+        aliases: &["touch"],
         in_palette: true,
         enabled: needs_writable,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_EDIT,
+        name: "edit",
         name_key: "cmd-file-edit",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["edit"],
+        aliases: &["editor"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_INFO,
+        name: "shell-properties",
         name_key: "cmd-file-info",
         menu_key: None,
         glyph: None,
         accel_key: None,
         // シェルのプロパティ（[`IDM_FILE_PROPERTIES`] の属性編集ダイアログとは別）。
-        aliases: &["info", "details", "shellproperties"],
+        aliases: &["info", "details"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_DUPLICATE,
+        name: "duplicate",
         name_key: "cmd-file-duplicate",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["duplicate", "dup"],
+        aliases: &["dup", "clone"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_EXECUTE,
+        name: "execute",
         name_key: "cmd-file-execute",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["execute", "run", "exec"],
+        aliases: &["run", "exec", "launch"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_VIEW,
+        name: "view",
         name_key: "cmd-file-view",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["view", "viewer"],
+        aliases: &["viewer"],
         in_palette: true,
         // 「ビューアが登録済みか」はここで見ない。有効条件は `CommandContext` の組み立てで
         // 評価され、そこはメニューを開くたび・選択が変わるたびに通るホットパスなので、
@@ -840,66 +890,72 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_FILE_COMPRESS,
+        name: "compress",
         name_key: "cmd-file-compress",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["compress", "zip", "archive"],
+        aliases: &["zip", "archive"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_EXTRACT,
+        name: "extract",
         name_key: "cmd-file-extract",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["extract", "unzip", "decompress"],
+        aliases: &["unzip", "decompress", "unpack"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_SPLIT,
+        name: "split",
         name_key: "cmd-file-split",
         menu_key: Some("menu-file-split"),
         glyph: None,
         accel_key: None,
-        aliases: &["split", "divide"],
+        aliases: &["divide"],
         in_palette: true,
         enabled: needs_real_dest_target,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_JOIN,
+        name: "join",
         name_key: "cmd-file-join",
         menu_key: Some("menu-file-join"),
         glyph: None,
         accel_key: None,
-        aliases: &["join", "merge", "concat"],
+        aliases: &["merge", "concat"],
         in_palette: true,
         enabled: needs_real_dest_target,
         checked: None,
     },
     Command {
         id: menu::IDM_FILE_TIMESTAMP,
+        name: "timestamp",
         name_key: "cmd-file-timestamp",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["timestamp", "date", "mtime"],
+        aliases: &["mtime", "date"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_PIN_FOLDER,
+        name: "pin-folder",
         name_key: "cmd-pin-folder",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["pin", "pinned"],
+        aliases: &["pin", "unpin"],
         in_palette: true,
         // カレントフォルダー自身のピン留めトグル。選択に依らず常時有効。
         enabled: always,
@@ -907,22 +963,24 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_TRANSFER_REGISTERED_COPY,
+        name: "copy-to-registered",
         name_key: "cmd-transfer-registered-copy",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["copytoregistered", "transfercopy"],
+        aliases: &["transfer-copy"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
     },
     Command {
         id: menu::IDM_TRANSFER_REGISTERED_MOVE,
+        name: "move-to-registered",
         name_key: "cmd-transfer-registered-move",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["movetoregistered", "transfermove"],
+        aliases: &["transfer-move"],
         in_palette: true,
         enabled: needs_target,
         checked: None,
@@ -944,6 +1002,7 @@ pub const COMMANDS: &[Command] = &[
     //   これを読まない。ここへ足すと「実装と乖離しない」という本 Issue の目的に逆行する。
     Command {
         id: menu::IDM_EDIT_RENAME_INLINE,
+        name: "rename-inline",
         name_key: "cmd-edit-rename-inline",
         menu_key: None,
         glyph: None,
@@ -955,6 +1014,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_SELECT_TOGGLE,
+        name: "select-toggle",
         name_key: "cmd-select-toggle",
         menu_key: None,
         glyph: None,
@@ -966,6 +1026,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_SELECT_ALL_TOGGLE,
+        name: "select-all-toggle",
         name_key: "cmd-select-all-toggle",
         menu_key: None,
         glyph: None,
@@ -977,6 +1038,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_NAV_GOTO,
+        name: "goto",
         name_key: "cmd-nav-goto",
         menu_key: None,
         glyph: None,
@@ -988,6 +1050,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_NAV_ROOT,
+        name: "go-root",
         name_key: "cmd-nav-root",
         menu_key: None,
         glyph: None,
@@ -999,6 +1062,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_OMNIBAR_EDIT,
+        name: "focus-address-bar",
         name_key: "cmd-omnibar-edit",
         menu_key: None,
         glyph: None,
@@ -1010,6 +1074,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_VIEW_SINGLE_PANE,
+        name: "single-pane",
         name_key: "cmd-view-single-pane",
         menu_key: None,
         glyph: None,
@@ -1021,6 +1086,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_VIEW_DUAL_PANE,
+        name: "dual-pane",
         name_key: "cmd-view-dual-pane",
         menu_key: None,
         glyph: None,
@@ -1032,6 +1098,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_TAB_NEW,
+        name: "new-tab",
         name_key: "cmd-tab-new",
         menu_key: None,
         glyph: None,
@@ -1043,6 +1110,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_TAB_CLOSE,
+        name: "close-tab",
         name_key: "cmd-tab-close",
         menu_key: None,
         glyph: None,
@@ -1054,6 +1122,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_TAB_PREV,
+        name: "prev-tab",
         name_key: "cmd-tab-prev",
         menu_key: None,
         glyph: None,
@@ -1065,6 +1134,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_TAB_NEXT,
+        name: "next-tab",
         name_key: "cmd-tab-next",
         menu_key: None,
         glyph: None,
@@ -1077,6 +1147,7 @@ pub const COMMANDS: &[Command] = &[
     // ツリーフォーカス版（リストの `I` / `A` / `T` とは別コマンド）。
     Command {
         id: menu::IDM_TREE_INFO,
+        name: "folder-info",
         name_key: "cmd-tree-info",
         menu_key: None,
         glyph: None,
@@ -1088,6 +1159,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_TREE_ATTRIBUTES,
+        name: "folder-attributes",
         name_key: "cmd-tree-attributes",
         menu_key: None,
         glyph: None,
@@ -1099,6 +1171,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_TREE_TIMESTAMP,
+        name: "folder-timestamp",
         name_key: "cmd-tree-timestamp",
         menu_key: None,
         glyph: None,
@@ -1111,44 +1184,48 @@ pub const COMMANDS: &[Command] = &[
     // ===== 表示 =====
     Command {
         id: menu::IDM_VIEW_REFRESH,
+        name: "refresh",
         name_key: "cmd-view-refresh",
         menu_key: Some("menu-view-refresh"),
         glyph: None,
         accel_key: None,
-        aliases: &["refresh", "reload", "update"],
+        aliases: &["reload"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_OMNIBAR_SEARCH,
+        name: "search",
         name_key: "cmd-search",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &["search", "find"],
+        aliases: &["find", "grep"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_VIEW_TREE,
+        name: "toggle-tree",
         name_key: "cmd-view-tree",
         menu_key: Some("menu-view-tree"),
         glyph: None,
         accel_key: None,
-        aliases: &["tree", "treeview"],
+        aliases: &["tree", "tree-view", "tree-pane"],
         in_palette: true,
         enabled: always,
         checked: Some(is_tree_visible),
     },
     Command {
         id: menu::IDM_VIEW_GRID,
+        name: "toggle-grid",
         name_key: "cmd-view-grid",
         menu_key: Some("menu-view-grid"),
         glyph: Some(glyph::GRID),
         accel_key: None,
-        aliases: &["grid", "icons", "thumbnails", "gallery"],
+        aliases: &["grid", "thumbnails", "gallery"],
         in_palette: true,
         // 表示モードのトグル（#535）は選択・件数に依らず常に有効（空フォルダーでも切替可能）。
         enabled: always,
@@ -1156,11 +1233,12 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_VIEW_ICON_SIZE_MEDIUM,
+        name: "icon-size-medium",
         name_key: "cmd-view-icon-size-medium",
         menu_key: Some("menu-view-icon-size-medium"),
         glyph: None,
         accel_key: None,
-        aliases: &["medium", "icons", "iconsize"],
+        aliases: &["medium-icons"],
         in_palette: true,
         // アイコンサイズ段（#883）も表示モードのトグルと同じく選択・件数に依らず常に有効。
         enabled: always,
@@ -1169,33 +1247,36 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_VIEW_ICON_SIZE_LARGE,
+        name: "icon-size-large",
         name_key: "cmd-view-icon-size-large",
         menu_key: Some("menu-view-icon-size-large"),
         glyph: None,
         accel_key: None,
-        aliases: &["large", "icons", "iconsize"],
+        aliases: &["large-icons"],
         in_palette: true,
         enabled: always,
         checked: Some(is_icon_size_large),
     },
     Command {
         id: menu::IDM_VIEW_ICON_SIZE_EXTRA_LARGE,
+        name: "icon-size-extra-large",
         name_key: "cmd-view-icon-size-extra-large",
         menu_key: Some("menu-view-icon-size-extra-large"),
         glyph: None,
         accel_key: None,
-        aliases: &["extralarge", "huge", "icons", "iconsize"],
+        aliases: &["extra-large-icons", "huge-icons"],
         in_palette: true,
         enabled: always,
         checked: Some(is_icon_size_extra_large),
     },
     Command {
         id: menu::IDM_VIEW_GROUP_NONE,
+        name: "group-none",
         name_key: "cmd-view-group-none",
         menu_key: Some("menu-view-group-none"),
         glyph: None,
         accel_key: None,
-        aliases: &["group", "ungroup", "nogroup"],
+        aliases: &["ungroup", "no-group"],
         in_palette: true,
         // グループ表示の基準（#880）も表示モードのトグルと同じく選択・件数に依らず常に有効。
         enabled: always,
@@ -1204,55 +1285,60 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_VIEW_GROUP_NAME,
+        name: "group-by-name",
         name_key: "cmd-view-group-name",
         menu_key: Some("menu-view-group-name"),
         glyph: None,
         accel_key: None,
-        aliases: &["group", "groupby", "name"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: Some(is_group_name),
     },
     Command {
         id: menu::IDM_VIEW_GROUP_TYPE,
+        name: "group-by-type",
         name_key: "cmd-view-group-type",
         menu_key: Some("menu-view-group-type"),
         glyph: None,
         accel_key: None,
-        aliases: &["group", "groupby", "type", "extension"],
+        aliases: &["group-by-extension"],
         in_palette: true,
         enabled: always,
         checked: Some(is_group_type),
     },
     Command {
         id: menu::IDM_VIEW_GROUP_MODIFIED,
+        name: "group-by-modified",
         name_key: "cmd-view-group-modified",
         menu_key: Some("menu-view-group-modified"),
         glyph: None,
         accel_key: None,
-        aliases: &["group", "groupby", "modified", "date"],
+        aliases: &["group-by-date"],
         in_palette: true,
         enabled: always,
         checked: Some(is_group_modified),
     },
     Command {
         id: menu::IDM_VIEW_GROUP_SIZE,
+        name: "group-by-size",
         name_key: "cmd-view-group-size",
         menu_key: Some("menu-view-group-size"),
         glyph: None,
         accel_key: None,
-        aliases: &["group", "groupby", "size"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: Some(is_group_size),
     },
     Command {
         id: menu::IDM_VIEW_SHOW_HIDDEN,
+        name: "toggle-hidden",
         name_key: "cmd-view-show-hidden",
         menu_key: Some("menu-view-show-hidden"),
         glyph: Some(glyph::SHOW_HIDDEN),
         accel_key: None,
-        aliases: &["hidden", "dotfiles", "showhidden"],
+        aliases: &["hidden", "dotfiles", "show-hidden"],
         in_palette: true,
         // 隠しファイル表示のトグル（#835）も状態に依らず常時有効。
         enabled: always,
@@ -1260,22 +1346,24 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_VIEW_PREVIEW,
+        name: "toggle-preview",
         name_key: "cmd-view-preview",
         menu_key: Some("menu-view-preview"),
         glyph: None,
         accel_key: None,
-        aliases: &["preview", "pane", "peek"],
+        aliases: &["preview", "peek"],
         in_palette: true,
         enabled: always,
         checked: Some(is_preview_visible),
     },
     Command {
         id: menu::IDM_VIEW_QUICK_LOOK,
+        name: "toggle-quick-look",
         name_key: "cmd-view-quick-look",
         menu_key: Some("menu-view-quick-look"),
         glyph: None,
         accel_key: None,
-        aliases: &["quicklook", "quick look", "popup", "view", "f3"],
+        aliases: &["quick-look", "popup"],
         in_palette: true,
         // 表示のトグル（#40）。対象が無ければフォルダー情報を出すので、選択の有無に依らず有効。
         enabled: always,
@@ -1283,6 +1371,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: menu::IDM_VIEW_APPLY_VIEWPROPS,
+        name: "apply-view-props",
         // メニュー専用（`cmd-*` キーを持たない）。`name_key` はここでは参照されない。
         name_key: "menu-view-apply-viewprops",
         menu_key: Some("menu-view-apply-viewprops"),
@@ -1296,17 +1385,19 @@ pub const COMMANDS: &[Command] = &[
     // ===== 設定 / ヘルプ =====
     Command {
         id: menu::IDM_SETTINGS_OPEN,
+        name: "settings",
         name_key: "cmd-settings-open",
         menu_key: Some("menu-settings-open"),
         glyph: None,
         accel_key: None,
-        aliases: &["settings", "config", "preferences", "options"],
+        aliases: &["config", "preferences", "options"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_HELP_ABOUT,
+        name: "about",
         // メニュー専用（`cmd-*` キーを持たない）。
         name_key: "menu-help-about",
         menu_key: Some("menu-help-about"),
@@ -1320,11 +1411,12 @@ pub const COMMANDS: &[Command] = &[
     // キーボードショートカット一覧（#906）。既定キーは `F1`（束縛テーブル側で定義）。
     Command {
         id: menu::IDM_HELP_SHORTCUTS,
+        name: "shortcuts",
         name_key: "cmd-shortcuts-help",
         menu_key: Some("menu-help-shortcuts"),
         glyph: None,
         accel_key: Some("accel-help-shortcuts"),
-        aliases: &["shortcuts", "keys", "keyboard", "cheatsheet", "help"],
+        aliases: &["keys", "keyboard", "cheatsheet", "help"],
         in_palette: true,
         enabled: always,
         checked: None,
@@ -1332,197 +1424,204 @@ pub const COMMANDS: &[Command] = &[
     // ===== ネットワーク / クラウド（先頭エイリアス＝表示名に含まれない情報的な代表語）=====
     Command {
         id: menu::IDM_NET_SMB_CONNECT,
+        name: "smb-connect",
         name_key: "cmd-smb-connect",
         menu_key: Some("menu-smb-connect"),
         glyph: None,
         accel_key: None,
-        aliases: &["connect", "smb", "network"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_SMB_CONNECTIONS,
+        name: "smb-connections",
         name_key: "cmd-smb-connections",
         menu_key: Some("menu-smb-connections"),
         glyph: None,
         accel_key: None,
-        aliases: &["connections", "smb", "network"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_SFTP_CONNECT,
+        name: "sftp-connect",
         name_key: "cmd-sftp-connect",
         menu_key: Some("menu-sftp-connect"),
         glyph: None,
         accel_key: None,
-        aliases: &["connect", "sftp", "ssh", "network"],
+        aliases: &["ssh"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_FTP_CONNECT,
+        name: "ftp-connect",
         name_key: "cmd-ftp-connect",
         menu_key: Some("menu-ftp-connect"),
         glyph: None,
         accel_key: None,
-        aliases: &["connect", "ftp", "ftps", "network"],
+        aliases: &["ftps"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_WEBDAV_CONNECT,
+        name: "webdav-connect",
         name_key: "cmd-webdav-connect",
         menu_key: Some("menu-webdav-connect"),
         glyph: None,
         accel_key: None,
-        aliases: &[
-            "connect",
-            "webdav",
-            "davs",
-            "nextcloud",
-            "owncloud",
-            "nas",
-            "network",
-        ],
+        aliases: &["davs", "nextcloud", "owncloud", "nas"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_S3_CONNECT,
+        name: "s3-connect",
         name_key: "cmd-s3-connect",
         menu_key: Some("menu-s3-connect"),
         glyph: None,
         accel_key: None,
-        aliases: &[
-            "connect", "s3", "aws", "amazon", "minio", "wasabi", "r2", "bucket", "network",
-        ],
+        aliases: &["aws", "amazon", "minio", "wasabi", "r2", "bucket"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_M365_LOGIN,
+        name: "m365-login",
         name_key: "cmd-m365-login",
         menu_key: Some("menu-microsoft365-login"),
         glyph: None,
         accel_key: None,
-        aliases: &["login", "microsoft", "m365", "365", "office", "signin"],
+        aliases: &["microsoft-login", "office-login"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_M365_LOGOUT,
+        name: "m365-logout",
         name_key: "cmd-m365-logout",
         menu_key: Some("menu-microsoft365-logout"),
         glyph: None,
         accel_key: None,
-        aliases: &["logout", "microsoft", "m365", "365", "office", "signout"],
+        aliases: &["microsoft-logout", "office-logout"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_ODP_LOGIN,
+        name: "onedrive-login",
         name_key: "cmd-onedrive-login",
         menu_key: Some("menu-onedrive-personal-login"),
         glyph: None,
         accel_key: None,
-        aliases: &["login", "onedrive", "signin"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_ODP_LOGOUT,
+        name: "onedrive-logout",
         name_key: "cmd-onedrive-logout",
         menu_key: Some("menu-onedrive-personal-logout"),
         glyph: None,
         accel_key: None,
-        aliases: &["logout", "onedrive", "signout"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_GD_LOGIN,
+        name: "google-drive-login",
         name_key: "cmd-google-drive-login",
         menu_key: Some("menu-google-drive-login"),
         glyph: None,
         accel_key: None,
-        aliases: &["login", "google", "drive", "gdrive", "signin"],
+        aliases: &["gdrive-login"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_GD_LOGOUT,
+        name: "google-drive-logout",
         name_key: "cmd-google-drive-logout",
         menu_key: Some("menu-google-drive-logout"),
         glyph: None,
         accel_key: None,
-        aliases: &["logout", "google", "drive", "gdrive", "signout"],
+        aliases: &["gdrive-logout"],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_DROPBOX_LOGIN,
+        name: "dropbox-login",
         name_key: "cmd-dropbox-login",
         menu_key: Some("menu-dropbox-login"),
         glyph: None,
         accel_key: None,
-        aliases: &["login", "dropbox", "signin"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_DROPBOX_LOGOUT,
+        name: "dropbox-logout",
         name_key: "cmd-dropbox-logout",
         menu_key: Some("menu-dropbox-logout"),
         glyph: None,
         accel_key: None,
-        aliases: &["logout", "dropbox", "signout"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_BOX_LOGIN,
+        name: "box-login",
         name_key: "cmd-box-login",
         menu_key: Some("menu-box-login"),
         glyph: None,
         accel_key: None,
-        aliases: &["login", "box", "signin"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_NET_BOX_LOGOUT,
+        name: "box-logout",
         name_key: "cmd-box-logout",
         menu_key: Some("menu-box-logout"),
         glyph: None,
         accel_key: None,
-        aliases: &["logout", "box", "signout"],
+        aliases: &[],
         in_palette: true,
         enabled: always,
         checked: None,
     },
     Command {
         id: menu::IDM_CLOUD_MANAGE,
+        name: "cloud-manage",
         name_key: "cmd-cloud-manage",
         menu_key: Some("menu-cloud-manage"),
         glyph: None,
         accel_key: None,
-        aliases: &["cloud", "manage", "connections"],
+        aliases: &["cloud-connections", "cloud-accounts"],
         in_palette: true,
         enabled: always,
         checked: None,
@@ -1636,28 +1735,101 @@ pub fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
     None
 }
 
-/// ドロップダウンに併記する「代表単語」。先頭エイリアスが**全パレットコマンドで一意**（その語を
-/// 持つコマンドがこの 1 つだけ）のときだけ返す。`login`/`logout` のように複数コマンドで重複する
-/// 語は、打っても唯一に絞れず併記が識別に役立たないため `None`（併記しない）。
-pub fn representative(entry: &Command) -> Option<&'static str> {
-    let rep = *entry.aliases.first()?;
-    let count = COMMANDS
-        .iter()
-        .filter(|c| c.in_palette && c.aliases.contains(&rep))
-        .count();
-    (count == 1).then_some(rep)
+/// コマンド名の完全一致スコア。[`fuzzy_score`] のどの帯（前方一致 3000 / 部分一致 2000 /
+/// 部分列 1000）よりも高い。
+const SCORE_EXACT_NAME: i32 = 6000;
+/// エイリアスの完全一致スコア。コマンド名の完全一致には劣るが、他のどの一致より高い。
+///
+/// この 2 段が #1325（`duplicate` と打つと「重複ファイルを検索」が先頭に来て「複製」が実行
+/// できない）の再発を止める。語空間が一意（`aliases_are_globally_unique`）なので、完全一致した
+/// 時点で候補は 1 つに定まる。
+const SCORE_EXACT_ALIAS: i32 = 5000;
+
+/// 照合用の正規化。小文字化し、語の区切り（`-` / `_`）を落とす。
+///
+/// コマンド名は `copy-path` のようにハイフン区切りで持つが、ユーザーは `copypath` と詰めて
+/// 打つことがある。ここで両者を同じ語に畳んでおくと、どちらでも完全一致として扱える。
+/// `_` も落とすのは、`config.toml` の `[keybindings]` が #1355 以前は snake_case で書かれて
+/// いたため（`delete_permanent` を `delete-permanent` として引けるようにする）。
+fn normalized(s: &str) -> String {
+    s.to_lowercase().replace(['-', '_'], "")
 }
 
-/// 表示名とエイリアス群のうち、最も良い（最大の）ファジースコアを返す。非マッチは `None`。
-/// 表示名が日本語でも、英語エイリアスで IME なしに絞り込めるようにするため。
-pub fn best_score(query: &str, name: &str, aliases: &[&str]) -> Option<i32> {
-    let mut best = fuzzy_score(query, name);
-    for a in aliases {
-        if let Some(s) = fuzzy_score(query, a) {
-            best = Some(best.map_or(s, |b| b.max(s)));
+/// コマンド名からコマンド定義を引く。区切り（`-` / `_`）と大文字小文字は無視する。
+///
+/// `config.toml` の `[keybindings]`（#41）がユーザーの書いたコマンド名を引き当てるのに使う。
+/// キー割当と パレットで別々の名前を持たせないための単一の入口である（#1355）。
+pub fn by_name(name: &str) -> Option<&'static Command> {
+    let q = normalized(name);
+    (!q.is_empty())
+        .then(|| COMMANDS.iter().find(|c| normalized(c.name) == q))
+        .flatten()
+}
+
+/// 機能名 / コマンド名 / エイリアスのうち最も良いスコアを返す。非マッチは `None`。
+///
+/// 優先度は「コマンド名の完全一致 > エイリアスの完全一致 > 前方一致 > 部分一致 > 部分列」。
+/// 機能名（日本語）には完全一致の段を設けない——IME で打てる利点はあっても、識別子として
+/// 一意なのはコマンド名だけだからである。
+pub fn best_score(query: &str, display_name: &str, name: &str, aliases: &[&str]) -> Option<i32> {
+    let q = normalized(query);
+    if !q.is_empty() {
+        if normalized(name) == q {
+            return Some(SCORE_EXACT_NAME);
+        }
+        if aliases.iter().any(|a| normalized(a) == q) {
+            return Some(SCORE_EXACT_ALIAS);
+        }
+    }
+
+    let mut best = fuzzy_score(query, display_name);
+    let mut consider = |s: Option<i32>| {
+        if let Some(s) = s {
+            best = Some(best.map_or(s, |b: i32| b.max(s)));
+        }
+    };
+    for t in std::iter::once(name).chain(aliases.iter().copied()) {
+        consider(fuzzy_score(query, t));
+        // ハイフンを落とした形でも当てる。`copyp` は `copy-path` の前方一致にならないが、
+        // `copypath` の前方一致にはなる（素の照合だけだと部分列の弱い一致に落ちる）。
+        let nt = normalized(t);
+        if nt != t {
+            consider(fuzzy_score(&q, &nt));
         }
     }
     best
+}
+
+/// コマンドパレット（#42）の候補を、スコアの高い順に返す。
+///
+/// 掲載対象はパレット掲載（`in_palette`）かつ**現在の文脈で実行可能**なコマンドに限る（#876）。
+/// 同点は宣言順（安定ソート）を保つ。
+///
+/// 絞り込みと並べ替えをここへ置くのは、テストが UI と同じ経路を叩けるようにするため（#1355）。
+/// 呼び出し側で組み立て直すと、テストが通っても実機のパレットは直らない。
+pub fn palette_candidates(query: &str, ctx: &CommandContext) -> Vec<&'static Command> {
+    let mut scored: Vec<(i32, &'static Command)> = COMMANDS
+        .iter()
+        .filter(|c| c.in_palette && (c.enabled)(ctx))
+        .filter_map(|c| {
+            let display = crate::infrastructure::i18n::tr(c.name_key);
+            best_score(query, &display, c.name, c.aliases).map(|s| (s, c))
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().map(|(_, c)| c).collect()
+}
+
+/// パレットのドロップダウンに出す 1 行。機能名に**常に**コマンド名を併記する（#1355）。
+///
+/// 併記が「一意なときだけ」だった頃（`representative`）は、`login` / `logout` のように重複する
+/// 語を持つコマンドが英語名を一切名乗らず、IME なしで何と打てばよいか画面から分からなかった。
+pub fn palette_label(entry: &Command) -> String {
+    format!(
+        "{}  —  {}",
+        crate::infrastructure::i18n::tr(entry.name_key),
+        entry.name
+    )
 }
 
 /// `q` の文字が `t` に順序を保って（連続でなくても）すべて現れるか。
@@ -2433,47 +2605,199 @@ mod tests {
 
     #[test]
     fn best_score_matches_via_alias() {
-        assert!(best_score("copy", "コピー", &["copy", "cp"]).is_some());
-        assert!(best_score("config", "設定", &["settings", "config"]).is_some());
-        assert_eq!(best_score("zzz", "コピー", &["copy", "cp"]), None);
+        assert!(best_score("cp", "コピー", "copy", &["cp"]).is_some());
+        assert!(best_score("config", "設定", "settings", &["config"]).is_some());
+        assert_eq!(best_score("zzz", "コピー", "copy", &["cp"]), None);
     }
 
     #[test]
     fn best_score_takes_the_maximum() {
-        let via_alias = best_score("set", "設定", &["settings"]).unwrap();
-        let alias_prefix = fuzzy_score("set", "settings").unwrap();
-        assert_eq!(via_alias, alias_prefix);
+        // 完全一致に届かないクエリは、機能名 / コマンド名 / エイリアスの最大値になる。
+        let via_name = best_score("set", "設定", "settings", &[]).unwrap();
+        assert_eq!(via_name, fuzzy_score("set", "settings").unwrap());
+    }
+
+    // ===== コマンド名 / エイリアスの 3 層構造（#1355）=====
+
+    /// コマンド名・エイリアスの語形。小文字 ASCII とハイフン区切りだけを許す。
+    ///
+    /// 空白入り（かつて `"delete permanently"`）や詰め語（`newfolder`）が混在すると、規約が
+    /// 「読めばわかる」ものでなくなり、追加のたびに揺れが増える。
+    fn is_well_formed(word: &str) -> bool {
+        !word.is_empty()
+            && !word.starts_with('-')
+            && !word.ends_with('-')
+            && !word.contains("--")
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     }
 
     #[test]
-    fn representative_is_shown_only_when_globally_unique() {
-        let copy = by_id(menu::IDM_EDIT_COPY).unwrap();
-        assert_eq!(representative(copy), Some("copy"));
-        // login/logout は複数コマンドで重複するため代表を出さない。
+    fn command_names_are_well_formed() {
         for c in COMMANDS {
-            if c.name_key.ends_with("-login") || c.name_key.ends_with("-logout") {
-                assert_eq!(representative(c), None, "{} は代表を出さない", c.name_key);
+            assert!(
+                is_well_formed(c.name),
+                "コマンド名 '{}' が語形規約に反する（{}）",
+                c.name,
+                c.name_key
+            );
+            for a in c.aliases {
+                assert!(
+                    is_well_formed(a),
+                    "エイリアス '{a}' が語形規約に反する（{}）",
+                    c.name_key
+                );
             }
         }
-        // 表示される代表語は、その語を持つパレットコマンドが唯一であることを保証する。
+    }
+
+    /// コマンド名とエイリアスを合わせた語空間が**全体で一意**であること（#1355 / #1325）。
+    ///
+    /// 比較はハイフンを落とした形で行う。照合（[`best_score`]）が `copy-path` と `copypath` を
+    /// 同じ語として扱う以上、一意性もその形で保証しないと「別名のつもりが実は同じ語」を
+    /// 見逃す。パレット非掲載のコマンドも含めて見るのは、名前空間を欠けなく確保するため
+    /// （ユーザー定義コマンドの割当先になる、#1344）。
+    #[test]
+    fn aliases_are_globally_unique() {
+        let mut owner: std::collections::HashMap<String, (&str, &str)> =
+            std::collections::HashMap::new();
         for c in COMMANDS {
-            if let Some(rep) = representative(c) {
-                let n = COMMANDS
-                    .iter()
-                    .filter(|x| x.in_palette && x.aliases.contains(&rep))
-                    .count();
-                assert_eq!(n, 1, "代表語 {rep} は一意でない");
+            for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
+                let key = normalized(word);
+                if let Some((prev_word, prev_key)) = owner.insert(key, (word, c.name_key)) {
+                    panic!(
+                        "語 '{word}'（{}）が '{prev_word}'（{prev_key}）と衝突している",
+                        c.name_key
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn every_palette_command_is_searchable_without_ime() {
-        // すべてのパレットコマンドが英字クエリのいずれかで到達できる。
+    fn exact_name_beats_exact_alias_beats_prefix() {
+        let exact_name = best_score("copy", "コピー", "copy", &[]).unwrap();
+        let exact_alias = best_score("cp", "コピー", "copy", &["cp"]).unwrap();
+        let prefix = best_score("cop", "コピー", "copy", &[]).unwrap();
+        assert!(exact_name > exact_alias, "{exact_name} > {exact_alias}");
+        assert!(exact_alias > prefix, "{exact_alias} > {prefix}");
+    }
+
+    /// ハイフンを詰めて打っても完全一致として扱う。
+    #[test]
+    fn exact_match_ignores_hyphens() {
+        let hyphenated = best_score("copy-path", "フルパスのコピー", "copy-path", &[]);
+        let squashed = best_score("copypath", "フルパスのコピー", "copy-path", &[]);
+        assert_eq!(hyphenated, squashed);
+        assert_eq!(squashed, Some(SCORE_EXACT_NAME));
+    }
+
+    #[test]
+    fn every_palette_command_has_an_ascii_name() {
+        // すべてのパレットコマンドが英字クエリ（コマンド名）で到達できる。
         for c in COMMANDS.iter().filter(|c| c.in_palette) {
             assert!(
-                c.aliases.iter().any(|a| a.is_ascii() && !a.is_empty()),
-                "{} は英字エイリアスを持たない",
+                c.name.is_ascii() && !c.name.is_empty(),
+                "{} は英字のコマンド名を持たない",
+                c.name_key
+            );
+        }
+    }
+
+    // ===== パレットの並び（#1355）=====
+    //
+    // 並べ替えは [`palette_candidates`] が持つ。UI 側（`omnibar_controller`）はこれを呼ぶだけ
+    // なので、ここで確かめた順序がそのまま実機のドロップダウンの順序になる。
+
+    /// #1325 の回帰。`duplicate` / `dup` は「複製」を、`duplicates` は「重複ファイルを検索」を
+    /// 先頭に出す。エイリアス衝突があった頃は前者が「重複ファイルを検索」に奪われていた。
+    #[test]
+    fn duplicate_queries_resolve_to_the_intended_command() {
+        let ctx = full();
+        for q in ["duplicate", "dup"] {
+            let top = palette_candidates(q, &ctx);
+            assert_eq!(
+                top.first().map(|c| c.id),
+                Some(menu::IDM_FILE_DUPLICATE),
+                "'{q}' の先頭が「複製」でない"
+            );
+        }
+        let top = palette_candidates("duplicates", &ctx);
+        assert_eq!(
+            top.first().map(|c| c.id),
+            Some(menu::IDM_TOOLS_FIND_DUPLICATES),
+            "'duplicates' の先頭が「重複ファイルを検索」でない"
+        );
+    }
+
+    /// コマンド名を打てば、そのコマンドが必ず先頭に来る（語空間が一意であることの帰結）。
+    #[test]
+    fn typing_a_command_name_puts_that_command_first() {
+        let ctx = full();
+        for c in COMMANDS.iter().filter(|c| c.in_palette) {
+            let candidates = palette_candidates(c.name, &ctx);
+            assert_eq!(
+                candidates.first().map(|x| x.id),
+                Some(c.id),
+                "'{}' の先頭が {} でない",
+                c.name,
+                c.name_key
+            );
+        }
+    }
+
+    /// 実行できないコマンドは候補に出ない（#876 の絞り込みが `palette_candidates` に載っている）。
+    #[test]
+    fn palette_candidates_exclude_disabled_commands() {
+        let empty = CommandContext::default();
+        assert!(
+            !palette_candidates("copy", &empty)
+                .iter()
+                .any(|c| c.id == menu::IDM_EDIT_COPY),
+            "対象が無い文脈でコピーが候補に出ている"
+        );
+        assert!(
+            palette_candidates("copy", &full())
+                .iter()
+                .any(|c| c.id == menu::IDM_EDIT_COPY)
+        );
+    }
+
+    /// 空クエリでは実行可能なパレットコマンドが全件出る（起動直後の一覧）。
+    #[test]
+    fn empty_query_lists_every_enabled_palette_command() {
+        let ctx = full();
+        let expected = COMMANDS
+            .iter()
+            .filter(|c| c.in_palette && (c.enabled)(&ctx))
+            .count();
+        assert_eq!(palette_candidates("", &ctx).len(), expected);
+    }
+
+    /// ドロップダウンの行は機能名にコマンド名を併記する。
+    #[test]
+    fn palette_label_always_appends_the_command_name() {
+        let login = by_id(menu::IDM_NET_ODP_LOGIN).unwrap();
+        assert!(
+            palette_label(login).ends_with("  —  onedrive-login"),
+            "{}",
+            palette_label(login)
+        );
+    }
+
+    /// 命名規約と全コマンド名がドキュメントに載っていること（#1355 の作業内容 6）。
+    ///
+    /// 表を人力で同期する限りドリフトは必ず起きる。カタログを直接読んで突き合わせる
+    /// （`accel_keys_exist_in_both_catalogs` と同じ手口）。
+    #[test]
+    fn command_names_are_documented() {
+        const DOC: &str = include_str!("../../docs/specs/operations/commands.md");
+        for c in COMMANDS {
+            assert!(
+                DOC.contains(&format!("`{}`", c.name)),
+                "コマンド名 '{}' が commands.md に載っていない（{}）",
+                c.name,
                 c.name_key
             );
         }

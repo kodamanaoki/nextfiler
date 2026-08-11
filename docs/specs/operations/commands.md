@@ -1,7 +1,200 @@
 # コマンド仕様
 
-NextFiler で使用できるコマンドの仕様である。各コマンド名をクリックすると詳細な動作仕様にジャンプする。
+NextFiler で使用できるコマンドの仕様である。各機能名をクリックすると詳細な動作仕様にジャンプする。
+コマンドの識別子（コマンド名）とパレット用のエイリアスは
+[コマンド名の体系](#コマンド名の体系コマンド名--エイリアス--機能名) にまとめてある。
 キーボードショートカットの完全な一覧は [キーバインド](keyboard.md) を参照すること。
+
+## コマンド名の体系（コマンド名 / エイリアス / 機能名）
+
+各コマンドは 3 つの層で表される（#1355）。正典は `src/presentation/command_registry.rs` の
+`COMMANDS` で、本節の表はそこから写したものである。
+
+| 層 | 定義 | 個数 |
+| :--- | :--- | :--- |
+| **コマンド名** | 英単語、あるいはそれらを連結した一意な識別子 | 必ず 1 個 |
+| **エイリアス** | コマンド名の短縮形、または同義の別語 | 0 個以上 |
+| **機能名** | 機能の自然言語表現（ローカライズあり。Fluent の `cmd-*`） | 必ず 1 個 |
+
+### 命名規約
+
+1. **語形** — 小文字 ASCII と数字、語の区切りはハイフン（`^[a-z0-9]+(-[a-z0-9]+)*$`）。
+   空白入り（`delete permanently`）も詰め語（`newfolder`）も使わない。
+2. **語順は打ち始め優先** — ユーザーが最初に打つ語を先頭に置く。一般の操作は動詞→目的語
+   （`copy-path` / `find-duplicates` / `open-terminal`）、対象が固有名のものは固有名→動作
+   （`smb-connect` / `onedrive-login`）。
+3. **略語はコマンド名にしない** — `cp` / `mv` / `dup` / `du` はエイリアスへ回す。
+4. **語空間は全体で一意** — コマンド名とエイリアスを合わせた全語（現在 256 語）で重複を許さない。
+   1 つの語は必ず 1 コマンドを指す。比較はハイフンを落とした形で行うため、`copy-path` と
+   `copypath` は同じ語とみなす。
+5. **分類語はエイリアスにしない** — `connect` や `login` のように複数コマンドに当てはまる語は、
+   どのコマンドの語彙にも入れない。コマンド名の部分一致（`smb-connect` / `onedrive-login` …）が
+   拾うので、入力の入口は失われない。
+
+規約 4 と 5 は #1325（`duplicate` が「重複ファイルの検索」と「複製」に重複し、複製を実行できな
+かった）の再発防止である。`command_names_are_well_formed` / `aliases_are_globally_unique` /
+`command_names_are_documented` が機械的に見張っており、本節の表に無いコマンド名を追加すると
+テストが落ちる。
+
+### パレットでの絞り込み
+
+コマンドパレット（`:`）は、機能名・コマンド名・エイリアスの 3 つすべてを照合対象にし、最も良い
+スコアで並べ替える。優先度は次のとおり:
+
+| 順位 | 一致の種類 | 例（クエリ → コマンド） |
+| :---: | :--- | :--- |
+| 1 | コマンド名の完全一致 | `duplicate` → 複製 |
+| 2 | エイリアスの完全一致 | `dup` → 複製 |
+| 3 | 前方一致 | `dupl` → 複製 |
+| 4 | 部分一致 | `connect` → SMB 接続 / SFTP 接続 … |
+| 5 | 部分列（ファジー） | `cpp` → フルパスのコピー |
+
+語空間が一意なので、完全一致した時点で候補は 1 つに定まる。ドロップダウンの各行には機能名に
+続けてコマンド名を併記する（`複製  —  duplicate`）。現在の文脈で実行できないコマンドは候補に
+出ない。
+
+### 設定ファイルでの利用
+
+`config.toml` の `[keybindings]`（#41）でユーザーが書くコマンド名は、ここで定めたコマンド名
+**そのもの**である。引き当ては `binding::spec_for_name` が行い、区切りの `-` / `_` と大文字
+小文字を無視する（`new-folder` と `new_folder` は同じ）。
+
+- キーを割り当てられるのは `COMMAND_CATALOG` に載るコマンドだけ（フォーカス文脈が決まって
+  いる必要があるため）。一覧は [`config.toml.example`](../../../config.toml.example) 参照。
+- #1355 より前の綴り（`nav_back` / `tab_new` / `view_tree` / `info` / `quick_look` /
+  `tree_info` など 24 件）は `DEPRECATED_COMMAND_NAMES` が受け付け、既存の設定ファイルは
+  そのまま動く。新規に書くときは本節の名前を使う。
+
+### コマンド名一覧
+
+#### ファイル / ナビゲーション
+
+| コマンド名 | エイリアス | 機能名 | パレット |
+| :--- | :--- | :--- | :---: |
+| `open` | — | 開く | ○ |
+| `properties` | `prop` `property` | プロパティ | ○ |
+| `go-up` | `up` `parent` | 上へ | ○ |
+| `go-back` | `back` | 戻る | ○ |
+| `go-forward` | `forward` | 進む | ○ |
+| `sync-to-other` | `sync-pane` `sync-other` | 逆ペインをこのペインに合わせる | ○ |
+| `sync-from-other` | `sync-self` `sync-active` | このペインを逆ペインに合わせる | ○ |
+| `exit` | `quit` | 終了 | ○ |
+
+#### 編集 / ファイル操作
+
+| コマンド名 | エイリアス | 機能名 | パレット |
+| :--- | :--- | :--- | :---: |
+| `copy` | `cp` | コピー | ○ |
+| `move` | `mv` | 移動 | ○ |
+| `delete` | `del` `rm` `remove` `trash` | 削除 | ○ |
+| `delete-permanent` | `wipe` `shred` | 完全に削除 | ○ |
+| `rename` | `ren` | 名前の変更 | ○ |
+| `batch-rename` | `bulk-rename` `bulk` | 一括リネーム | ○ |
+| `clipboard-copy` | `clip-copy` `os-copy` | クリップボードにコピー | ○ |
+| `clipboard-cut` | `clip-cut` `os-cut` `cut` | クリップボードに切り取り | ○ |
+| `create-shortcut` | `shortcut` `link` `lnk` | ショートカットの作成 | ○ |
+| `copy-path` | `full-path` `path` | フルパスのコピー | ○ |
+| `copy-name` | `file-name` | 名前のコピー | ○ |
+| `copy-parent-path` | `copy-folder-path` `folder-path` `dir-path` | フォルダーパスのコピー | ○ |
+| `clipboard-paste` | `clip-paste` `paste` | クリップボードから貼り付け | ○ |
+| `select-all` | `all` | すべて選択 | ○ |
+| `mark-pattern` | `mark` `glob` `wildcard` | パターンでマーク | ○ |
+| `mark-pattern-toggle` | `remark` | 直前パターンのマークを切り替え | ○ |
+| `mark-invert` | `invert` | マークを反転 | ○ |
+| `compare-mark` | `diff` `compare-folders` | フォルダ比較でマーク | ○ |
+| `sync-folders` | `mirror` | フォルダーの同期 | ○ |
+| `find-empty-folders` | `empty` `cleanup` | 空フォルダーを検索 | ○ |
+| `verify-file` | `hash` `checksum` `sha256` `md5` `digest` `signature` | ファイルの検証（ハッシュ計算・照合・デジタル署名） | ○ |
+| `folder-size` | `du` `calc-size` | フォルダーサイズを計算（配下を合計） | ○ |
+| `find-duplicates` | `duplicates` `dupes` `dedupe` `identical` | 重複ファイルを検索（内容の一致で判定） | ○ |
+| `open-terminal` | `terminal` `console` `shell` `powershell` `wt` `cmd` | ターミナルをここで開く | ○ |
+| `user-commands` | `launcher` `external` `tools` | ユーザーコマンド | ○ |
+| `restore` | `undelete` | 復元 | ○ |
+| `undo` | — | 元に戻す | ○ |
+| `redo` | — | やり直し | ○ |
+| `new-folder` | `mkdir` `new-dir` | 新しいフォルダー | ○ |
+| `register-folder` | `bookmark` `favorite` | 登録フォルダーの切替 | ○ |
+| `registered-folders` | `bookmarks` `favorites` | 登録フォルダーの一覧 | ○ |
+| `new-file` | `touch` | 新しいファイル | ○ |
+| `edit` | `editor` | 編集 | ○ |
+| `shell-properties` | `info` `details` | シェルのプロパティ | ○ |
+| `duplicate` | `dup` `clone` | 複製 | ○ |
+| `execute` | `run` `exec` `launch` | 実行 | ○ |
+| `view` | `viewer` | ビューアで開く | ○ |
+| `compress` | `zip` `archive` | 圧縮 | ○ |
+| `extract` | `unzip` `decompress` `unpack` | 展開 | ○ |
+| `split` | `divide` | ファイルの分割 | ○ |
+| `join` | `merge` `concat` | ファイルの結合 | ○ |
+| `timestamp` | `mtime` `date` | タイムスタンプの変更 | ○ |
+| `pin-folder` | `pin` `unpin` | ピン留めの切替 | ○ |
+| `copy-to-registered` | `transfer-copy` | 登録フォルダーへコピー | ○ |
+| `move-to-registered` | `transfer-move` | 登録フォルダーへ移動 | ○ |
+
+#### キーボード専用（パレット非掲載）
+
+| コマンド名 | エイリアス | 機能名 | パレット |
+| :--- | :--- | :--- | :---: |
+| `rename-inline` | — | 名前の変更（その場編集） | — |
+| `select-toggle` | — | 選択の切替（次の項目へ） | — |
+| `select-all-toggle` | — | すべてマーク／すべて解除 | — |
+| `goto` | — | 指定場所へ移動 | — |
+| `go-root` | — | ドライブのルートへ移動 | — |
+| `focus-address-bar` | — | アドレスバーにフォーカス | — |
+| `single-pane` | — | シングルペイン表示 | — |
+| `dual-pane` | — | デュアルペイン表示 | — |
+| `new-tab` | — | 新しいタブ | — |
+| `close-tab` | — | タブを閉じる | — |
+| `prev-tab` | — | 前のタブ | — |
+| `next-tab` | — | 次のタブ | — |
+| `folder-info` | — | フォルダー情報 | — |
+| `folder-attributes` | — | フォルダーの属性変更 | — |
+| `folder-timestamp` | — | フォルダーのタイムスタンプ変更 | — |
+
+#### 表示 / 設定
+
+| コマンド名 | エイリアス | 機能名 | パレット |
+| :--- | :--- | :--- | :---: |
+| `refresh` | `reload` | 更新 | ○ |
+| `search` | `find` `grep` | 検索 | ○ |
+| `toggle-tree` | `tree` `tree-view` `tree-pane` | ツリー表示の切替 | ○ |
+| `toggle-grid` | `grid` `thumbnails` `gallery` | グリッド/詳細表示の切替 | ○ |
+| `icon-size-medium` | `medium-icons` | 中アイコン (96px) | ○ |
+| `icon-size-large` | `large-icons` | 大アイコン (144px) | ○ |
+| `icon-size-extra-large` | `extra-large-icons` `huge-icons` | 特大アイコン (192px) | ○ |
+| `group-none` | `ungroup` `no-group` | グループ化しない | ○ |
+| `group-by-name` | — | 名前でグループ化 | ○ |
+| `group-by-type` | `group-by-extension` | 種類でグループ化 | ○ |
+| `group-by-modified` | `group-by-date` | 更新日時でグループ化 | ○ |
+| `group-by-size` | — | サイズでグループ化 | ○ |
+| `toggle-hidden` | `hidden` `dotfiles` `show-hidden` | 隠しファイルの表示切替 | ○ |
+| `toggle-preview` | `preview` `peek` | プレビューの表示切替 | ○ |
+| `toggle-quick-look` | `quick-look` `popup` | クイックルックの表示切替 | ○ |
+| `apply-view-props` | — | このフォルダー以下すべてに表示設定を適用 | — |
+| `settings` | `config` `preferences` `options` | 設定 | ○ |
+| `about` | — | バージョン情報 | — |
+| `shortcuts` | `keys` `keyboard` `cheatsheet` `help` | キーボードショートカット一覧 | ○ |
+
+#### ネットワーク / クラウド
+
+| コマンド名 | エイリアス | 機能名 | パレット |
+| :--- | :--- | :--- | :---: |
+| `smb-connect` | — | SMB 接続 | ○ |
+| `smb-connections` | — | SMB 接続の一覧 | ○ |
+| `sftp-connect` | `ssh` | SFTP 接続 | ○ |
+| `ftp-connect` | `ftps` | FTP 接続 | ○ |
+| `webdav-connect` | `davs` `nextcloud` `owncloud` `nas` | WebDAV 接続 | ○ |
+| `s3-connect` | `aws` `amazon` `minio` `wasabi` `r2` `bucket` | S3 接続 | ○ |
+| `m365-login` | `microsoft-login` `office-login` | Microsoft 365 にログイン | ○ |
+| `m365-logout` | `microsoft-logout` `office-logout` | Microsoft 365 からログアウト | ○ |
+| `onedrive-login` | — | OneDrive にログイン | ○ |
+| `onedrive-logout` | — | OneDrive からログアウト | ○ |
+| `google-drive-login` | `gdrive-login` | Google Drive にログイン | ○ |
+| `google-drive-logout` | `gdrive-logout` | Google Drive からログアウト | ○ |
+| `dropbox-login` | — | Dropbox にログイン | ○ |
+| `dropbox-logout` | — | Dropbox からログアウト | ○ |
+| `box-login` | — | Box にログイン | ○ |
+| `box-logout` | — | Box からログアウト | ○ |
+| `cloud-manage` | `cloud-connections` `cloud-accounts` | クラウド接続の管理 | ○ |
 
 ---
 
@@ -1205,10 +1398,15 @@ OneDrive 個人用 / Google Drive / Dropbox / Box）は、認証済みならメ�
 
 #### コマンドパレット
 
-- **動作**: 入力欄を空にしてコマンドモードへ入り、コマンド名で絞り込んで選んだコマンドを実行する。
+- **動作**: 入力欄を空にしてコマンドモードへ入り、機能名 / コマンド名 / エイリアスで絞り込んで
+  選んだコマンドを実行する。
 - **詳細**:
-  - 起動直後は全コマンドを候補として一覧表示し、入力に応じてあいまい一致で絞り込む。
-  - `Enter` で選択中（未選択なら先頭）の候補を実行する。
+  - 起動直後は全コマンドを候補として一覧表示し、入力に応じてあいまい一致で絞り込む。照合対象と
+    優先度は [コマンド名の体系 § パレットでの絞り込み](#パレットでの絞り込み) を参照。
+  - 各行は機能名にコマンド名を併記する（`複製  —  duplicate`）。IME を使わずに打てる語が
+    常に画面に出ている状態にするため。
+  - `Enter` で選択中（未選択なら先頭）の候補を実行する。コマンド名やエイリアスを打ち切った
+    ときは、そのコマンドが必ず先頭に来る（語空間が一意なため）。
   - キー割当を持たないコマンド（[フォルダーパスのコピー](#フォルダーパスのコピー)・
     [一括リネーム](#一括リネーム)・[フォルダーの同期](#フォルダーの同期)・
     [空フォルダーを検索](#空フォルダーを検索)・[ターミナルをここで開く](#ターミナルをここで開く)・

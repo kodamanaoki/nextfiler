@@ -14,13 +14,15 @@
 //! 次はいずれも `log::warn!` して**そのエントリだけ無視**し、他は適用する:
 //! - パース不能な chord 文字列
 //! - [`COMMAND_CATALOG`](super::COMMAND_CATALOG) に無いコマンド名 → その chord は既定のまま
+//!   （引き当ては [`spec_for_name`](super::spec_for_name)。区切り `-` / `_` と大文字小文字は
+//!   無視し、#1355 以前の旧名も受け付ける）
 //! - 予約キー（[`parse::is_reserved`]）への割当（特殊段が先に消費するため効かない）
 //! - 別表記で同一 chord への重複指定（後の指定が勝つ）
 //!
 //! 値が空文字列のエントリはその chord を無効化する（既定束縛を除去する）。
 
 use super::parse;
-use super::{Binding, COMMAND_CATALOG, Chord};
+use super::{Binding, Chord};
 use crate::domain::config::AppConfig;
 
 /// 既定表を `config.toml` の `[keybindings]` で上書きした実効束縛表を作る。
@@ -57,7 +59,7 @@ pub fn build_effective(config: &AppConfig) -> Vec<Binding> {
             continue;
         }
 
-        let Some(spec) = COMMAND_CATALOG.iter().find(|s| s.name == name) else {
+        let Some(spec) = super::spec_for_name(name) else {
             log::warn!(
                 "keybindings: 不明なコマンド名 '{name}'（chord '{chord_str}'）。既定へフォールバックします。"
             );
