@@ -270,10 +270,7 @@ mod tests {
             })
         }
 
-        fn slow(
-            tree: Tree,
-            delay: Duration,
-        ) -> Arc<Self> {
+        fn slow(tree: Tree, delay: Duration) -> Arc<Self> {
             Arc::new(Self {
                 tree,
                 list_calls: AtomicUsize::new(0),
