@@ -314,7 +314,11 @@ fn update_timestamps_on_a_junction_does_not_touch_the_link_target() {
         base,
         "リンク先の更新日時が書き換わっている（リンクを辿っている）",
     );
-    assert_close(own_modified(&link), new_time, "ジャンクション自体の更新日時");
+    assert_close(
+        own_modified(&link),
+        new_time,
+        "ジャンクション自体の更新日時",
+    );
     fx.assert_target_dir_intact("ジャンクションのタイムスタンプ変更");
 }
 
