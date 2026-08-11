@@ -734,6 +734,9 @@ impl TreeViewOperation for MockTreeView {
 /// へ入れた後は中を覗けないので、差し込む前に観測用ハンドルを取っておく。
 #[derive(Clone, Default)]
 pub struct MockAddressBar {
+    /// 帯のウィンドウハンドル。既定は null。`Tab` 巡回（#1532）はフォーカスのある `HWND` で
+    /// 現在地を判定するため、巡回を検証するテストはここへ他のモックと重ならない値を入れる。
+    pub handle: HWND,
     path: Arc<Mutex<String>>,
 }
 
@@ -751,7 +754,7 @@ impl MockAddressBar {
 
 impl AddressBarOperation for MockAddressBar {
     fn get_handle(&self) -> HWND {
-        HWND(null_mut())
+        self.handle
     }
     fn set_focus(&self) {}
     fn invalidate(&self) {}

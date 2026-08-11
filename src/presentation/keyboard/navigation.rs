@@ -20,14 +20,19 @@ impl KeyboardHandler {
     /// D&D 中止・ペイン/アドレスバー間フォーカス移動といったフォーカス文脈カスケードを持つため、
     /// 固定 chord→command の束縛テーブル（[`binding`](super::binding)）ではなくここで扱う。
     /// これ以外のキーは `None` を返し、[`dispatch`](KeyboardHandler) が束縛テーブルへ委ねる。
-    pub fn handle_navigation(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
+    pub fn handle_navigation(
+        state: &mut WindowState,
+        window: HWND,
+        vkey: u16,
+        shift: bool,
+    ) -> Option<LRESULT> {
         match vkey {
             v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
             // Ctrl の有無を問わず親移動。アドレスバーの Ctrl+Backspace（単語削除）は
             // `AddressBarKeyHandler` が完結させるようになったため、ここへは転送されない（#1139）。
             // ListView も `ILVN_BACKSPACE` を Ctrl 非依存で出すので、それに揃える。
             v if v == VK_BACK.0 => Self::handle_back_key(state, window),
-            v if v == VK_TAB.0 => Self::handle_tab_key(state, window),
+            v if v == VK_TAB.0 => Self::handle_tab_key(state, window, shift),
             v if v == VK_ESCAPE.0 => Self::handle_escape_key(state, window),
             _ => None,
         }
@@ -770,33 +775,42 @@ impl KeyboardHandler {
         Some(LRESULT(0))
     }
 
-    fn handle_tab_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        // アドレスバーにフォーカスがあるか確認
-        let is_ab_focus = if let Some(ab) = &state.ui.ui_components.address_bar {
-            let focus_hwnd = unsafe { GetFocus() };
-            let ab_hwnd = ab.get_handle();
-            focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() }
-        } else {
-            false
-        };
-
-        if is_ab_focus {
-            // アドレスバーからの Tab は「直前のビューへの復帰」
-            if let Some(last_hwnd) = state.ui.last_focused_hwnd {
-                unsafe {
-                    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-                    let _ = SetFocus(Some(last_hwnd));
-                }
-                return Some(LRESULT(0));
-            }
-        }
-
+    /// `Tab` / `Shift+Tab`: 巡回の隣へフォーカスを移す（#827 / #1532）。
+    ///
+    /// アドレスバーは巡回の立ち寄り先であると同時に、フィルタ・コマンドパレット・検索・マークの
+    /// 入力欄でもある（Omnibar, #644）。**どちらとして扱うかはモードで決める**（#1532）:
+    ///
+    /// - パンくず / パス編集（[`shows_current_path`](crate::presentation::components::omnibar::OmnibarMode::shows_current_path)）＝帯が現在地を表している姿。
+    ///   このときのアドレスバーは巡回の一員なので、`Tab` は次（`Shift+Tab` は前）の立ち寄り先へ進む。
+    /// - フィルタ / コマンド / 検索 / マーク＝ビューから呼び出した一時的な入力モード。
+    ///   `Tab` は**呼び出し元のビューへ戻る**（#827 以前からの挙動）。絞り込んだ結果を
+    ///   キー操作したいのであって、巡回を続けたいわけではないため。
+    fn handle_tab_key(state: &mut WindowState, window: HWND, shift: bool) -> Option<LRESULT> {
         // 現在地を解決 → 次を決める → 移す。3 段に分けているのは、真ん中（順序の決定）だけが
         // このアプリ固有の規則で、両端は Win32 のフォーカス操作だからである（#827）。
         let focus_hwnd = unsafe { GetFocus() };
         let current = Self::current_tab_stop(state, focus_hwnd);
-        if let Some(next) = TabCycle::of(state).next(current) {
-            Self::focus_tab_stop(state, window, next);
+
+        // 一時的な入力モードの Omnibar 上に居るなら、巡回ではなく呼び出し元へ復帰する。
+        if current == Some(TabStop::AddressBar)
+            && !state.ui.ui_components.omnibar_mode.shows_current_path()
+            && let Some(last_hwnd) = state.ui.last_focused_hwnd
+        {
+            unsafe {
+                use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+                let _ = SetFocus(Some(last_hwnd));
+            }
+            return Some(LRESULT(0));
+        }
+
+        let cycle = TabCycle::of(state);
+        let target = if shift {
+            cycle.prev(current)
+        } else {
+            cycle.next(current)
+        };
+        if let Some(target) = target {
+            Self::focus_tab_stop(state, window, target);
         }
         Some(LRESULT(0))
     }
@@ -806,9 +820,20 @@ impl KeyboardHandler {
     /// ペインの当たり判定に**ホームビュー（#681）も含める**。`home://` を表示している間は
     /// 一覧が隠れてホームが手前に居るため、一覧のハンドルだけを見ると「どこでもない」に落ちて
     /// 巡回が先頭へ飛ぶ。
+    ///
+    /// アドレスバーは COMBOBOX で、`GetFocus` が返すのは入力部の **EDIT 子ウィンドウ**なので
+    /// [`IsChild`] まで見る（#1532）。`Tab` の経路ではここが唯一の当たり判定で、
+    /// [`handle_tab_key`](Self::handle_tab_key) は現在地が `AddressBar` かどうかだけを見る
+    /// （`Enter` / `Esc` は Omnibar のモード別処理が主で、それぞれ自前の判定を持っている）。
     fn current_tab_stop(state: &WindowState, focus_hwnd: HWND) -> Option<TabStop> {
         if focus_hwnd.is_invalid() {
             return None;
+        }
+        if let Some(ab) = &state.ui.ui_components.address_bar {
+            let ab_hwnd = ab.get_handle();
+            if focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() } {
+                return Some(TabStop::AddressBar);
+            }
         }
         if let Some(tb) = &state.ui.ui_components.toolbar
             && focus_hwnd == tb.get_handle()
@@ -843,6 +868,18 @@ impl KeyboardHandler {
     /// 巡回の立ち寄り先へフォーカスを移す。
     fn focus_tab_stop(state: &mut WindowState, window: HWND, stop: TabStop) {
         match stop {
+            TabStop::AddressBar => {
+                // 立ち寄り先は**パス編集モード**（#1532）。既定のパンくずは `set_focus` を持たない
+                // 純マウス専用コントロールなので、そちらへ寄せると打つ手の無い立ち寄り先になる。
+                // 入口は `4` キー（[`menu::IDM_OMNIBAR_EDIT`](crate::presentation::components::menu::IDM_OMNIBAR_EDIT)）
+                // と同じ `activate_edit` で、フォーカスと全選択まで済ませる。
+                //
+                // 去るときの後始末は要らない。次の立ち寄り先へ `set_focus` した時点で COMBOBOX が
+                // `CBN_KILLFOCUS` を出し、`OmnibarController::on_edit_focus_lost` がパンくずへ戻す。
+                crate::presentation::windows::window_state::OmnibarController::activate_edit(
+                    state, window,
+                );
+            }
             TabStop::CommandBar => {
                 if let Some(tb) = &state.ui.ui_components.toolbar {
                     tb.set_focus();
@@ -975,6 +1012,9 @@ impl KeyboardHandler {
 /// `Tab` 巡回（#827）の立ち寄り先。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum TabStop {
+    /// アドレスバー行（#1532）。パンくずと COMBOBOX が重なる 1 行で、立ち寄り先としては 1 つ
+    /// （ペインごとではない）。
+    AddressBar,
     /// コマンドバー（#677 の自前描画 1 枚窓）。
     CommandBar,
     /// フォルダーツリー。
@@ -983,12 +1023,13 @@ enum TabStop {
     Pane(usize),
 }
 
-/// いま巡回に参加している立ち寄り先の並び（#827）。
+/// いま巡回に参加している立ち寄り先の並び（#827 / #1532）。
 ///
-/// 順序は画面の読み上げ順 ―― 帯（コマンドバー）→ 左のツリー → 右のペイン群 ―― で、末尾から
-/// 先頭へ折り返す。**表示されていない要素は並びから抜けるだけ**なので、「ツリー非表示」
-/// 「1 ペイン」「バー未生成」を分岐で書き分けない。ツリーとペイン群の相対順は #827 以前と同じで、
-/// 折り返し点にコマンドバーが 1 つ挿さる。
+/// 順序は画面の読み上げ順 ―― アドレスバー行 → コマンドバー → 左のツリー → 右のペイン群 ―― で、
+/// 末尾から先頭へ折り返す。上 2 段の順は実レイアウト（`MainWindowLayout::layout_header` が
+/// アドレスバーを `top_margin`、ツールバーをその下へ置く）どおり。**表示されていない要素は
+/// 並びから抜けるだけ**なので、「ツリー非表示」「1 ペイン」「バー未生成」を分岐で書き分けない。
+/// ツリーとペイン群の相対順は #827 以前と同じ。
 ///
 /// メインループに `IsDialogMessage` が無いため `WS_TABSTOP` は効かず、巡回はここが唯一の定義元。
 struct TabCycle(Vec<TabStop>);
@@ -996,14 +1037,23 @@ struct TabCycle(Vec<TabStop>);
 impl TabCycle {
     fn of(state: &WindowState) -> Self {
         Self::new(
+            state.ui.ui_components.address_bar.is_some(),
             state.ui.ui_components.toolbar.is_some(),
             state.ui.layout_state.show_tree_view && state.ui.tree_view_state.view.is_some(),
             state.ui.pane_manager.panes.len(),
         )
     }
 
-    fn new(has_command_bar: bool, has_tree: bool, pane_count: usize) -> Self {
-        let mut stops = Vec::with_capacity(pane_count + 2);
+    fn new(
+        has_address_bar: bool,
+        has_command_bar: bool,
+        has_tree: bool,
+        pane_count: usize,
+    ) -> Self {
+        let mut stops = Vec::with_capacity(pane_count + 3);
+        if has_address_bar {
+            stops.push(TabStop::AddressBar);
+        }
         if has_command_bar {
             stops.push(TabStop::CommandBar);
         }
@@ -1015,13 +1065,32 @@ impl TabCycle {
     }
 
     /// `current` の次の立ち寄り先。末尾からは先頭へ折り返す。
-    ///
-    /// 現在地が巡回に無い（アドレスバーなど別のコントロールにフォーカスがある／どこにも無い）
-    /// ときは先頭ペインから始める。従来の「不明なら Pane 0」を保つためで、コマンドバーを
-    /// 並びの先頭に置いた今も、フォーカスを失った状態の `Tab` がバーへ入らないようにする。
     fn next(&self, current: Option<TabStop>) -> Option<TabStop> {
+        self.step(current, 1)
+    }
+
+    /// `current` の前の立ち寄り先（`Shift+Tab`, #1532）。先頭からは末尾へ折り返す。
+    ///
+    /// 立ち寄り先が増えるほど「行き過ぎて 1 つ戻りたい」が遠くなるので、逆回りを用意する。
+    /// `Tab` は修飾に依らず [`is_reserved`](super::binding::parse::is_reserved) なので、
+    /// `Shift+Tab` を `[keybindings]` で奪われる心配はなく、ここが唯一の定義元でいられる。
+    fn prev(&self, current: Option<TabStop>) -> Option<TabStop> {
+        self.step(current, -1)
+    }
+
+    /// 並びを `delta` 個ぶん進める（負なら戻る）。`next` / `prev` の共通本体。
+    ///
+    /// 現在地が巡回に無い（畳んだツリーなど、並びから抜けた立ち寄り先／どこにも無い）ときは
+    /// **向きに依らず**先頭ペインから始める。従来の「不明なら Pane 0」を保つためで、
+    /// アドレスバーとコマンドバーを並びの先頭に置いた今も、フォーカスを失った状態の
+    /// `Tab` / `Shift+Tab` がいきなり帯へ入らないようにする。
+    fn step(&self, current: Option<TabStop>, delta: isize) -> Option<TabStop> {
+        let len = self.0.len();
         match current.and_then(|c| self.0.iter().position(|&s| s == c)) {
-            Some(pos) => self.0.get((pos + 1) % self.0.len()).copied(),
+            Some(pos) => {
+                let next = (pos as isize + delta).rem_euclid(len as isize) as usize;
+                self.0.get(next).copied()
+            }
             None => self
                 .0
                 .iter()
@@ -1114,79 +1183,119 @@ mod tests {
     use super::KeyboardHandler;
     use super::{TabCycle, TabStop};
 
-    /// `Tab` 巡回の全遷移（#827）。宣言した並びから遷移を導くので、期待値は「順序」1 か所しか
-    /// 書かない。末尾 → 先頭の折り返しも同じループが押さえる。
+    /// `Tab` / `Shift+Tab` の全遷移（#827 / #1532）。
     ///
-    /// コマンドバー無しの行は **#827 以前の巡回そのもの**で、既存挙動の非回帰にあたる。
+    /// 期待値は**巡回順 1 か所しか書かない**。どの立ち寄り先が居るか（`TabCycle::new` への
+    /// 入力）はその並びから導くので、「フラグでは載せたのに期待値に書き忘れた」という表の
+    /// 食い違いが原理的に起きない。両方向の遷移も折り返しも同じ 1 本のループが押さえる。
+    ///
+    /// アドレスバーは**先頭**（画面ではコマンドバーより上の段）。アドレスバーが居ない行は
+    /// **#1532 以前の巡回そのもの**、そのうちコマンドバーも居ない行は **#827 以前**にあたり、
+    /// どちらも既存挙動の非回帰になっている。
     #[test]
-    fn tab_walks_every_stop_in_reading_order_and_wraps() {
-        use TabStop::{CommandBar, Pane, Tree};
+    fn tab_walks_every_stop_in_reading_order_and_wraps_both_ways() {
+        use TabStop::{AddressBar, CommandBar, Pane, Tree};
 
-        // (コマンドバー, ツリー表示, ペイン数, 期待する巡回順)
-        let cases: &[(bool, bool, usize, &[TabStop])] = &[
-            (true, true, 2, &[CommandBar, Tree, Pane(0), Pane(1)]),
-            (true, true, 1, &[CommandBar, Tree, Pane(0)]),
-            (true, false, 2, &[CommandBar, Pane(0), Pane(1)]),
-            (true, false, 1, &[CommandBar, Pane(0)]),
-            (false, true, 2, &[Tree, Pane(0), Pane(1)]),
-            (false, true, 1, &[Tree, Pane(0)]),
-            (false, false, 2, &[Pane(0), Pane(1)]),
-            (false, false, 1, &[Pane(0)]),
+        let cases: &[&[TabStop]] = &[
+            &[AddressBar, CommandBar, Tree, Pane(0), Pane(1)],
+            &[AddressBar, CommandBar, Tree, Pane(0)],
+            &[AddressBar, CommandBar, Pane(0), Pane(1)],
+            &[AddressBar, Tree, Pane(0), Pane(1)],
+            &[AddressBar, Pane(0)],
+            // ここから下はアドレスバー無し ＝ #1532 以前の巡回（非回帰）。
+            &[CommandBar, Tree, Pane(0), Pane(1)],
+            &[CommandBar, Tree, Pane(0)],
+            &[CommandBar, Pane(0), Pane(1)],
+            &[CommandBar, Pane(0)],
+            &[Tree, Pane(0), Pane(1)],
+            &[Tree, Pane(0)],
+            &[Pane(0), Pane(1)],
+            &[Pane(0)],
         ];
 
-        for &(bar, tree, panes, order) in cases {
-            let cycle = TabCycle::new(bar, tree, panes);
+        for &order in cases {
+            let cycle = TabCycle::new(
+                order.contains(&AddressBar),
+                order.contains(&CommandBar),
+                order.contains(&Tree),
+                order.iter().filter(|s| matches!(s, Pane(_))).count(),
+            );
+            let n = order.len();
             for (i, stop) in order.iter().enumerate() {
-                let expected = order[(i + 1) % order.len()];
+                let forward = order[(i + 1) % n];
                 assert_eq!(
                     cycle.next(Some(*stop)),
-                    Some(expected),
-                    "bar={bar} tree={tree} panes={panes}: {stop:?} の次は {expected:?}"
+                    Some(forward),
+                    "{order:?}: {stop:?} の次は {forward:?}"
+                );
+                let backward = order[(i + n - 1) % n];
+                assert_eq!(
+                    cycle.prev(Some(*stop)),
+                    Some(backward),
+                    "{order:?}: {stop:?} の前は {backward:?}"
                 );
             }
         }
     }
 
-    /// 巡回に無いところからの `Tab` は先頭ペインへ（#827 以前と同じ）。
+    /// 巡回に無いところからの `Tab` / `Shift+Tab` は先頭ペインへ（#827 以前と同じ）。
     ///
-    /// コマンドバーを並びの**先頭**へ置いたので、ここを素直に「並びの先頭」にすると、
-    /// フォーカスを持っていない状態の `Tab` がいきなりバーへ入る。入口はあくまでペイン。
+    /// アドレスバーとコマンドバーを並びの**先頭**へ置いたので、ここを素直に「並びの先頭
+    /// （逆回りなら末尾）」にすると、フォーカスを持っていない状態の打鍵がいきなり帯へ入る。
+    /// 入口はあくまでペインで、**向きに依らない**。
     #[test]
     fn an_unresolved_focus_starts_at_the_first_pane() {
-        for (bar, tree) in [(true, true), (true, false), (false, true), (false, false)] {
-            let cycle = TabCycle::new(bar, tree, 2);
+        for ab in [true, false] {
+            for (bar, tree) in [(true, true), (true, false), (false, true), (false, false)] {
+                let cycle = TabCycle::new(ab, bar, tree, 2);
+                let why = format!("ab={ab} bar={bar} tree={tree}");
+                assert_eq!(cycle.next(None), Some(TabStop::Pane(0)), "{why}");
+                assert_eq!(cycle.prev(None), Some(TabStop::Pane(0)), "{why}");
+            }
+        }
+        // 並びに含まれない立ち寄り先（畳んだツリー・閉じたペイン・未生成の帯）も同じ扱い。
+        let cycle = TabCycle::new(false, false, false, 2);
+        for absent in [
+            TabStop::AddressBar,
+            TabStop::CommandBar,
+            TabStop::Tree,
+            TabStop::Pane(9),
+        ] {
             assert_eq!(
-                cycle.next(None),
+                cycle.next(Some(absent)),
                 Some(TabStop::Pane(0)),
-                "bar={bar} tree={tree}"
+                "{absent:?}"
+            );
+            assert_eq!(
+                cycle.prev(Some(absent)),
+                Some(TabStop::Pane(0)),
+                "{absent:?}"
             );
         }
-        // 並びに含まれない立ち寄り先（畳んだツリー・閉じたペイン・未生成のバー）も同じ扱い。
-        let cycle = TabCycle::new(false, false, 2);
-        assert_eq!(cycle.next(Some(TabStop::Tree)), Some(TabStop::Pane(0)));
-        assert_eq!(
-            cycle.next(Some(TabStop::CommandBar)),
-            Some(TabStop::Pane(0))
-        );
-        assert_eq!(cycle.next(Some(TabStop::Pane(9))), Some(TabStop::Pane(0)));
     }
 
-    /// 立ち寄り先が 1 つも無ければ行き先も無い。`next` の剰余がゼロ除算で落ちないこと。
+    /// 立ち寄り先が 1 つも無ければ行き先も無い。`step` の剰余がゼロ除算で落ちないこと。
     #[test]
     fn an_empty_cycle_has_nowhere_to_go() {
-        let cycle = TabCycle::new(false, false, 0);
+        let cycle = TabCycle::new(false, false, false, 0);
         assert_eq!(cycle.next(None), None);
         assert_eq!(cycle.next(Some(TabStop::Tree)), None);
+        assert_eq!(cycle.prev(None), None);
+        assert_eq!(cycle.prev(Some(TabStop::Tree)), None);
     }
 
-    /// ペインが無ければ、バーとツリーだけで巡回が閉じる。
+    /// ペインが無ければ、帯とツリーだけで巡回が閉じる。
     #[test]
-    fn without_panes_the_bar_and_the_tree_still_form_a_ring() {
-        let cycle = TabCycle::new(true, true, 0);
-        assert_eq!(cycle.next(Some(TabStop::CommandBar)), Some(TabStop::Tree));
-        assert_eq!(cycle.next(Some(TabStop::Tree)), Some(TabStop::CommandBar));
-        // 行き先のペインが無いので、不明なフォーカスは先頭（バー）へ落ちる。
-        assert_eq!(cycle.next(None), Some(TabStop::CommandBar));
+    fn without_panes_the_bars_and_the_tree_still_form_a_ring() {
+        let cycle = TabCycle::new(true, true, true, 0);
+        assert_eq!(
+            cycle.next(Some(TabStop::AddressBar)),
+            Some(TabStop::CommandBar)
+        );
+        assert_eq!(cycle.next(Some(TabStop::Tree)), Some(TabStop::AddressBar));
+        assert_eq!(cycle.prev(Some(TabStop::AddressBar)), Some(TabStop::Tree));
+        // 行き先のペインが無いので、不明なフォーカスは先頭（アドレスバー）へ落ちる。
+        assert_eq!(cycle.next(None), Some(TabStop::AddressBar));
     }
 
     /// `start` から一周して戻るまでの並び。閉じない（`next` が `None` を返す・戻ってこない）
@@ -1205,52 +1314,94 @@ mod tests {
         }
     }
 
-    /// `WindowState` から並びを組む配線（#827）。`next` の表がどれだけ正しくても、ここで
-    /// 「非表示のツリーを載せる」「無いバーを載せる」をやれば巡回は壊れる。受け入れ条件の
+    /// `WindowState` から並びを組む配線（#827 / #1532）。`next` の表がどれだけ正しくても、
+    /// ここで「非表示のツリーを載せる」「無い帯を載せる」をやれば巡回は壊れる。受け入れ条件の
     /// 「ツリー非表示時・ペイン数 1/2 の分岐が既存どおり動く」を実際に支えているのはこの変換。
+    ///
+    /// アドレスバー行は表示/非表示の切り替えを持たない（パンくずと COMBOBOX のどちらかが
+    /// 常に出ている）ので、条件は**コントロールの有無だけ**。
     #[test]
     fn the_cycle_is_built_from_what_is_actually_on_screen() {
         use crate::presentation::windows::window_state::pane_test_support::{
             create_test_state, push_second_pane,
         };
-        use crate::tests::mocks::{MockToolbar, MockTreeView};
-        use TabStop::{CommandBar, Pane, Tree};
+        use crate::tests::mocks::{MockAddressBar, MockToolbar, MockTreeView};
+        // 表を 1 行 1 ケースに保つための短縮名。失敗時の表示は `Debug` なので正式名が出る。
+        use TabStop::{AddressBar as Ab, CommandBar as Cb, Pane as P, Tree as Tv};
 
-        // (バーを持つ, ツリービューを持つ, ツリー表示, ペイン数, 期待する巡回)
-        let cases: &[(bool, bool, bool, usize, &[TabStop])] = &[
-            (true, true, true, 2, &[Pane(0), Pane(1), CommandBar, Tree]),
+        // (画面に何が居るか, 期待する巡回)
+        let cases: &[(OnScreen, &[TabStop])] = &[
+            (screen(true, true, true, true, 2), &[P(0), P(1), Ab, Cb, Tv]),
             // 表示オフのツリーは載せない（ビューは生きている）。
-            (true, true, false, 2, &[Pane(0), Pane(1), CommandBar]),
+            (screen(true, true, true, false, 2), &[P(0), P(1), Ab, Cb]),
             // ビューそのものが無ければ、表示オンでも載せない。
-            (true, false, true, 2, &[Pane(0), Pane(1), CommandBar]),
-            (true, true, true, 1, &[Pane(0), CommandBar, Tree]),
-            // バー未生成（テストの既定）は #827 以前の巡回のまま。
-            (false, true, true, 2, &[Pane(0), Pane(1), Tree]),
-            (false, false, false, 1, &[Pane(0)]),
+            (screen(true, true, false, true, 2), &[P(0), P(1), Ab, Cb]),
+            (screen(true, true, true, true, 1), &[P(0), Ab, Cb, Tv]),
+            // アドレスバー未生成（テストの既定）は #1532 以前の巡回のまま。
+            (screen(false, true, true, true, 2), &[P(0), P(1), Cb, Tv]),
+            // 帯が両方とも未生成なら #827 以前の巡回のまま。
+            (screen(false, false, true, true, 2), &[P(0), P(1), Tv]),
+            (screen(false, false, false, false, 1), &[P(0)]),
         ];
 
-        for &(bar, tree_view, show_tree, panes, expected) in cases {
+        for &(on_screen, expected) in cases {
             let mut state = create_test_state();
-            if panes == 2 {
+            if on_screen.panes == 2 {
                 push_second_pane(&mut state);
             }
-            if bar {
+            if on_screen.address_bar {
+                state.ui.ui_components.address_bar = Some(Box::new(MockAddressBar::new()));
+            }
+            if on_screen.toolbar {
                 state.ui.ui_components.toolbar = Some(Box::new(MockToolbar::new()));
             }
-            if tree_view {
+            if on_screen.tree_view {
                 state.ui.tree_view_state.view = Some(Box::new(MockTreeView::new(Vec::new())));
             }
-            state.ui.layout_state.show_tree_view = show_tree;
+            state.ui.layout_state.show_tree_view = on_screen.show_tree;
 
             assert_eq!(
-                ring_from(&TabCycle::of(&state), Pane(0)),
+                ring_from(&TabCycle::of(&state), P(0)),
                 expected,
-                "bar={bar} tree_view={tree_view} show_tree={show_tree} panes={panes}"
+                "{on_screen:?}"
             );
         }
     }
 
-    /// フォーカスのある `HWND` から現在地を引く（#827）。ここを取り違えると、巡回の表が
+    /// [`the_cycle_is_built_from_what_is_actually_on_screen`] の 1 ケースぶんの画面構成。
+    ///
+    /// `TabCycle::of` が見る 5 つの条件を束ねる。生のタプルで並べると読み手が bool を数えることに
+    /// なるうえ、`clippy::type_complexity` にも触れる。
+    #[derive(Clone, Copy, Debug)]
+    struct OnScreen {
+        /// アドレスバー（Omnibar の COMBOBOX）が生成されているか。
+        address_bar: bool,
+        /// コマンドバーが生成されているか。
+        toolbar: bool,
+        /// ツリービューが生成されているか（表示オン/オフとは別）。
+        tree_view: bool,
+        /// ツリーの表示設定。ビューが生きていてもオフなら巡回に載らない。
+        show_tree: bool,
+        panes: usize,
+    }
+
+    const fn screen(
+        address_bar: bool,
+        toolbar: bool,
+        tree_view: bool,
+        show_tree: bool,
+        panes: usize,
+    ) -> OnScreen {
+        OnScreen {
+            address_bar,
+            toolbar,
+            tree_view,
+            show_tree,
+            panes,
+        }
+    }
+
+    /// フォーカスのある `HWND` から現在地を引く（#827 / #1532）。ここを取り違えると、巡回の表が
     /// どれだけ正しくても行き先が 1 つずれる。
     #[test]
     fn the_focused_window_resolves_to_its_stop() {
@@ -1258,18 +1409,23 @@ mod tests {
         use crate::presentation::windows::window_state::pane_test_support::{
             create_test_state, push_second_pane,
         };
-        use crate::tests::mocks::{MockListView, MockToolbar, MockTreeView};
+        use crate::tests::mocks::{MockAddressBar, MockListView, MockToolbar, MockTreeView};
 
-        let (bar, tree, list0, list1, stranger) = (
+        let (address, bar, tree, list0, list1, stranger) = (
             test_hwnd(1),
             test_hwnd(2),
             test_hwnd(3),
             test_hwnd(4),
+            test_hwnd(5),
             test_hwnd(9),
         );
 
         let mut state = create_test_state();
         push_second_pane(&mut state);
+
+        let mut address_bar = MockAddressBar::new();
+        address_bar.handle = address;
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar));
 
         let mut toolbar = MockToolbar::new();
         toolbar.handle = bar;
@@ -1288,6 +1444,7 @@ mod tests {
         }
 
         let cases: &[(windows::Win32::Foundation::HWND, Option<TabStop>, &str)] = &[
+            (address, Some(TabStop::AddressBar), "アドレスバー"),
             (bar, Some(TabStop::CommandBar), "コマンドバー"),
             (tree, Some(TabStop::Tree), "ツリー"),
             (list0, Some(TabStop::Pane(0)), "左ペインの一覧"),

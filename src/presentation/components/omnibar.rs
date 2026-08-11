@@ -55,13 +55,59 @@ impl OmnibarMode {
         !matches!(self, Self::Breadcrumb)
     }
 
+    /// 帯が**現在地そのもの**を表しているモードか。
+    ///
+    /// [`Breadcrumb`](Self::Breadcrumb)（見る姿）と [`Edit`](Self::Edit)（打ち直す姿）は同じ
+    /// 現在地の 2 つの姿。残る Filter / Command / Search / Mark は、ビューから呼び出して用が
+    /// 済んだら畳む**一時的な入力モード**で、帯は現在地を表していない。
+    ///
+    /// この線引きは「現在パスを書いてよいか」（[`allows_path_refresh`](Self::allows_path_refresh)）
+    /// と「`Tab` 巡回の立ち寄り先として振る舞うか」（#1532）の両方が使う。
+    pub fn shows_current_path(self) -> bool {
+        matches!(self, Self::Breadcrumb | Self::Edit)
+    }
+
     /// 現在パスの背景 refresh が Omnibar へ書き込んでよいモードか。
     ///
     /// Filter / Command / Search / Mark は入力中の照合語を保持する必要があるため偽
-    /// （[#531] と同型の上書き防止）。
+    /// （[#531] と同型の上書き防止）。判定は
+    /// [`shows_current_path`](Self::shows_current_path) と同一 ―― 現在地を表していない帯へ
+    /// 現在地を書き込む理由が無いため。
     ///
     /// [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
     pub fn allows_path_refresh(self) -> bool {
-        matches!(self, Self::Breadcrumb | Self::Edit)
+        self.shows_current_path()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OmnibarMode;
+
+    /// 帯の 3 つの述語を全モードぶん 1 枚の表で押さえる。
+    ///
+    /// `shows_current_path` は「アドレスバーからの `Tab` が巡回へ合流するか、呼び出し元の
+    /// ビューへ戻るか」（#1532、`KeyboardHandler::handle_tab_key`）と「背景 refresh が現在パスを
+    /// 書き込んでよいか」（#531）の**両方**を決める。モードを足したとき、ここに行を足さずに
+    /// 済ませられないようにしておく。
+    #[test]
+    fn each_mode_declares_what_the_bar_currently_is() {
+        use OmnibarMode::{Breadcrumb, Command, Edit, Filter, Mark, Search};
+
+        // (モード, COMBOBOX を出す, 現在地を表している, パスの背景 refresh を許す)
+        let cases: &[(OmnibarMode, bool, bool, bool)] = &[
+            (Breadcrumb, false, true, true),
+            (Edit, true, true, true),
+            (Filter, true, false, false),
+            (Command, true, false, false),
+            (Search, true, false, false),
+            (Mark, true, false, false),
+        ];
+
+        for &(mode, uses_edit, shows_path, allows_refresh) in cases {
+            assert_eq!(mode.uses_edit_control(), uses_edit, "{mode:?}");
+            assert_eq!(mode.shows_current_path(), shows_path, "{mode:?}");
+            assert_eq!(mode.allows_path_refresh(), allows_refresh, "{mode:?}");
+        }
     }
 }
