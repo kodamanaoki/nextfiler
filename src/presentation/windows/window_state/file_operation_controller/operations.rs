@@ -248,6 +248,11 @@ impl FileOperationController {
 
     pub fn handle_create_dir(state: &mut WindowState, window: HWND) {
         let ctx = OperationContext::from_state(state);
+        // 読み取り専用の場所（アーカイブ等）には作れない（#1328）。メニュー・パレットは
+        // `needs_writable` でグレーになるが、`[keybindings]` のキーはそこを通らない。
+        if !Self::writable_or_warn(state, &ctx.active_fs) {
+            return;
+        }
         let active_idx = state.ui.pane_manager.active_pane_index;
         // FS へ渡すのは「FS 境界のパス」（#778 の `fs_boundary_path`）。`to_path_buf()` は
         // 接続型（sftp/ftp/webdav）で**正規 URL**を返すため、そのまま渡すと
@@ -335,6 +340,10 @@ impl FileOperationController {
         // FS 境界のパスを渡す（接続型で正規 URL になるのを避ける。`handle_create_dir` 参照）。
         let current_path = pane.get_current_path().fs_boundary_path();
         let active_fs = pane.get_current_fs();
+        // 読み取り専用の場所には作れない（#1328。`handle_create_dir` と同じ理由）。
+        if !Self::writable_or_warn(state, &active_fs) {
+            return;
+        }
         let pending = PendingCreateFile {
             fs: active_fs.clone(),
             parent: current_path.clone(),
@@ -545,6 +554,12 @@ impl FileOperationController {
         Self::handle_delete_paths_direct(state, items, window, true);
     }
 
+    /// アクティブペインの**選択**を対象に削除する。
+    ///
+    /// 対象は [`Self::get_selected_items`] 由来なので、ツリーにフォーカスがあるときの対象は
+    /// ツリーのノードで、ここで渡す `active_fs` はその対象の FS とは限らない（#1545）。
+    /// 読み取り専用ガードを効かせてよいかを [`Self::selection_target_fs_is_certain`] で判断し、
+    /// 明示 FS の経路（[`Self::handle_delete_paths_with_fs`]）とは扱いを分ける。
     pub fn handle_delete_paths_direct(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
@@ -553,7 +568,8 @@ impl FileOperationController {
     ) {
         let active_fs =
             state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
-        Self::handle_delete_paths_with_fs(state, items, active_fs, window, permanent);
+        let fs_is_target = Self::selection_target_fs_is_certain(state);
+        Self::delete_paths_inner(state, items, active_fs, window, permanent, fs_is_target);
     }
 
     /// 削除する FS を**明示して**削除する。
@@ -562,12 +578,30 @@ impl FileOperationController {
     /// 現在 FS を使うが、対象を集めてから削除するまでに時間が空く経路（重複ファイル検索 #879 の
     /// 走査 → 結果ダイアログ）では、その間にペインが別の場所（別 FS）へ移りうる。集めたときの
     /// FS で消さなければ、別の FS に対して同じパスを消しにいくことになる。
+    ///
+    /// `active_fs` は呼び出し側が対象そのものの FS として渡すので、読み取り専用ガード（#1328）は
+    /// **フォーカスに関係なく必ず適用する**。ここを選択由来の入口と同じ扱いにすると、走査中に
+    /// ユーザーがツリーへフォーカスを移しただけで判定が抜け、読み取り専用 FS の重複結果で
+    /// 「確認ダイアログのあとにジョブが失敗する」#1328 の症状が戻る（PR #1543 レビュー指摘）。
     pub fn handle_delete_paths_with_fs(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
         permanent: bool,
+    ) {
+        Self::delete_paths_inner(state, items, active_fs, window, permanent, true);
+    }
+
+    /// 削除の実体。`fs_is_target` は `active_fs` が**対象そのものの FS だと言い切れるか**で、
+    /// 読み取り専用ガード（#1328）を適用するかどうかを決める。判断は呼び出し口が持つ。
+    fn delete_paths_inner(
+        state: &mut WindowState,
+        items: Vec<(PathBuf, String)>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        window: HWND,
+        permanent: bool,
+        fs_is_target: bool,
     ) {
         // `..`（`ParentDir`）を落とす。`..` の `FileItem` は **path が親フォルダー自身**なので、
         // 通すとカレントの親フォルダーを削除してしまう。選択経由の対象は
@@ -579,6 +613,13 @@ impl FileOperationController {
             items.into_iter().filter(|(_, name)| name != "..").collect();
         if items.is_empty() {
             LayoutController::restore_focus(state);
+            return;
+        }
+
+        // 読み取り専用の場所（アーカイブ等）では消せない（#1328）。**確認ダイアログより前**に
+        // 弾く——通してしまうと「削除しますか」に答えたあとでジョブが失敗する。`active_fs` が
+        // 対象の FS だと言い切れるときだけ判定する（判断は呼び出し口。上の doc を参照）。
+        if fs_is_target && !Self::writable_or_warn(state, &active_fs) {
             return;
         }
 
@@ -647,6 +688,15 @@ impl FileOperationController {
                 // 対象ではあるが（折り畳み等で）その場編集を開始できないときだけダイアログへ。
                 Self::handle_rename_path(state, window);
             }
+            return;
+        }
+        // 読み取り専用の場所（アーカイブ等）では改名できない（#1328）。その場編集を**始める前**に
+        // 弾く——始めてしまうと、名前を打ち換えて Enter を押したあとで失敗が返る。ツリー側の対象は
+        // ノードの FS 次第でここからは引けないため、確定時の合流点（[`Self::submit_single_rename`]）が
+        // 受け持つ。
+        let active_fs =
+            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
+        if !Self::writable_or_warn(state, &active_fs) {
             return;
         }
         // 複数選択のときは一括リネーム側の判断に従う（インラインは単一の UI）。
@@ -771,6 +821,12 @@ impl FileOperationController {
                 return;
             }
         };
+        // 読み取り専用のノード（アーカイブ内のフォルダー等）は改名できない（#1328）。ここは
+        // **対象ノードの FS が確定している唯一の経路**なので、アクティブペインを見る
+        // [`Self::active_selection_writable_or_warn`] ではなく素の判定を使う。
+        if !Self::writable_or_warn(state, &fs) {
+            return;
+        }
         // カーソル追従（#1049）の対象はアクティブペイン。ツリーで改名したフォルダーが一覧にも
         // 見えている場合はその行へ、見えていなければ一覧の元のカーソル位置が保たれる。
         Self::submit_single_rename(
@@ -810,6 +866,11 @@ impl FileOperationController {
         let (path, current_name) = items.into_iter().next().unwrap();
 
         let ctx = OperationContext::from_state(state);
+        // 読み取り専用の場所では改名できない（#1328）。**ダイアログより前**に弾く。ツリー
+        // フォーカス時は対象がアクティブペインの外にありうるので判定しない。
+        if !Self::active_selection_writable_or_warn(state, &ctx.active_fs) {
+            return;
+        }
 
         if let Some(new_name) = ctx
             .dialog_service
@@ -909,6 +970,11 @@ impl FileOperationController {
         }
         let ctx = OperationContext::from_state(state);
         let active_fs = ctx.active_fs.clone();
+        // 読み取り専用の場所では改名できない（#1328）。ダイアログを開く前に弾く。ツリー
+        // フォーカス時は判定しない（[`Self::active_selection_writable_or_warn`]）。
+        if !Self::active_selection_writable_or_warn(state, &active_fs) {
+            return;
+        }
 
         let Some(plan) =
             ctx.dialog_service
@@ -1054,6 +1120,13 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
+        // 移動は出所の削除を伴うので、読み取り専用の場所（アーカイブ等）からは行えない（#1328）。
+        // コピーは同じ状況でも正当（書庫の中身を外へ取り出す）ため、`is_move` のときだけ見る。
+        // 宛先側の可否は転送経路（`evaluate_drop` の `DestReadOnly`）が持つ。ツリーフォーカス時に
+        // 判定しないのは削除・改名と同じ理由。
+        if is_move && !Self::active_selection_writable_or_warn(state, &active_fs) {
+            return;
+        }
 
         let target_info = if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
@@ -1965,6 +2038,15 @@ impl FileOperationController {
     pub fn handle_clipboard_paste(state: &mut WindowState, window: HWND) {
         use crate::presentation::itemviews::clipboard;
 
+        // 貼り付け先はどの経路でもアクティブペインのカレント。読み取り専用（アーカイブ等）なら
+        // 3 経路とも書けないので、分岐より前に 1 か所で弾く（#1328）。メニューは `needs_paste` で
+        // グレーになるが、`[keybindings]` のキーはそこを通らない。
+        let active_fs =
+            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
+        if !Self::writable_or_warn(state, &active_fs) {
+            return;
+        }
+
         // 自前の仮想データ（#874）。アプリ側の記録とクリップボード実体のマーカーが揃うときだけ、
         // IStream 実体化を経由しない効率経路に入る（別アプリのコピーで差し替わっていれば通常経路）。
         if state.ui.clipboard.own_virtual_source().is_some()
@@ -2592,6 +2674,11 @@ impl FileOperationController {
         // FS 境界のパスで渡す（接続型で正規 URL になるのを避ける）。
         let dest_dir = pane.get_current_path().fs_boundary_path();
         let (view_id, fs) = (pane.active_tab().view_id, pane.get_current_fs());
+        // 複製先が読み取り専用（アーカイブ等）なら作れない（#1328）。一意名の解決ジョブを投げる
+        // **前**に弾く——通すと名前を訊くダイアログまで開いてから失敗する。
+        if !Self::writable_or_warn(state, &fs) {
+            return;
+        }
         let Some(jm) = state.services.job_manager.as_ref() else {
             LayoutController::restore_focus(state);
             return;
@@ -2923,7 +3010,64 @@ impl FileOperationController {
                 .is_search()
     }
 
-    /// 警告トーストを出してフォーカスを一覧へ戻す（分割・結合の早期 return 用）。
+    /// 書き込み系操作の「最後の砦」。`fs` が書き込みに対応していなければ警告トーストを出して
+    /// 偽を返す（#1328）。
+    ///
+    /// 呼ぶのは**確認ダイアログ・入力ダイアログを出すより前**。アーカイブ（読み取り専用）を
+    /// 開いた状態の削除・名前の変更は、ここが無いとダイアログまで通常どおり進み、ジョブ層の
+    /// `unsupported_write_err` まで行ってから I/O エラーで落ちていた。
+    ///
+    /// メニュー・コマンドバー・パレットは `command_registry` の `needs_writable_target` /
+    /// `needs_writable` で先にグレーにするが、`[keybindings]` で割り当てたキーは `WM_COMMAND` を
+    /// 直接投げるためそこを通らない（分割・結合の [`Self::can_write_to_current`] と同じ関係）。
+    ///
+    /// 判定は `as_writable()` の有無だけで、「アーカイブかどうか」は**見ない**。書庫への直接
+    /// 書き込み（#1477）が入って `ArchiveFileSystem::as_writable()` が `Some` を返すようになれば、
+    /// ここは何も変えずに通るようになる。
+    pub(in crate::presentation::windows::window_state) fn writable_or_warn(
+        state: &mut WindowState,
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> bool {
+        if fs.as_writable().is_some() {
+            return true;
+        }
+        Self::warn_and_restore(state, crate::fl!("toast-readonly-location"));
+        false
+    }
+
+    /// 選択由来の操作で、アクティブペインのカレント FS が**対象そのものの FS だと言い切れるか**
+    /// （#1328）。
+    ///
+    /// 削除・改名・移動の対象は [`Self::get_selected_items`] が返すもので、これは
+    /// **フォーカスがどちらにあるか**で切り替わる。コンテンツペインなら対象は今の一覧の項目
+    /// なのでカレントの FS と一致する。ツリーにあるときの対象はツリーのノードで、アクティブ
+    /// ペインとは別の場所を指しうる（アーカイブを開いたままツリー上のローカルフォルダーを消す等）
+    /// ため一致しない。対象 FS の解決そのものは #1545 で直す。
+    fn selection_target_fs_is_certain(state: &WindowState) -> bool {
+        state.ui.layout_state.last_focused_pane == FocusedPane::ListView
+    }
+
+    /// 対象が**アクティブペインの選択**から来る操作用の [`Self::writable_or_warn`]（#1328）。
+    ///
+    /// 対象 FS が確定しないとき（＝ツリーフォーカス）は**判定しない**。
+    /// `CommandContext::target_writable` がツリーフォーカス時に真のまま通すのと同じ規則で、
+    /// グレーアウトと実行時ガードの両層を一致させる。
+    ///
+    /// ツリー対象の改名（`F2`）だけは対象ノードの FS が確定するので、その合流点
+    /// （[`Self::commit_inline_rename_tree`]）で素の [`Self::writable_or_warn`] を使う。
+    /// 対象 FS を明示して呼ぶ経路（[`Self::handle_delete_paths_with_fs`]）も同様に素の判定を
+    /// 使うこと——そちらでフォーカスを見ると、判定が抜けて #1328 の症状が戻る。
+    fn active_selection_writable_or_warn(
+        state: &mut WindowState,
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> bool {
+        if !Self::selection_target_fs_is_certain(state) {
+            return true;
+        }
+        Self::writable_or_warn(state, fs)
+    }
+
+    /// 警告トーストを出してフォーカスを一覧へ戻す（書き込み系ガード・分割・結合の早期 return 用）。
     fn warn_and_restore(state: &mut WindowState, message: String) {
         use crate::presentation::components::toast_notification::ToastOptions;
         if let Some(toast) = &mut state.ui.toast_manager {

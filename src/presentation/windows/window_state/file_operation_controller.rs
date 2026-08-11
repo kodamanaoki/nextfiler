@@ -836,6 +836,227 @@ mod tests {
         assert_eq!(names, vec!["real_name.txt".to_string()]);
     }
 
+    /// アクティブペインのカレントを読み取り専用 FS（アーカイブ相当）に差し替える。
+    fn make_pane_read_only(state: &mut WindowState) {
+        use crate::tests::mocks::MockReadOnlyFs;
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+    }
+
+    /// 1 件選択された状態のリストを、読み取り専用ペインに用意する（#1328 のガード検証用）。
+    fn read_only_pane_with_selection() -> (WindowState, Arc<MockDialogService>) {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(single_selected_lv("test.txt", "C:\\test.txt"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        make_pane_read_only(&mut state);
+        (state, dialog_service)
+    }
+
+    /// 読み取り専用の場所（アーカイブ等）の削除は、**確認ダイアログを出す前**に弾くこと（#1328）。
+    ///
+    /// ガードが無いと「削除しますか」に答えたあとでジョブ層まで進み、`Unsupported` の I/O エラーで
+    /// 落ちていた。「はい」を積んだうえでダイアログが 1 度も開かないことを見る——戻り値が消費
+    /// されずに残っていることが、開いていない証拠になる。
+    #[test]
+    fn read_only_fs_blocks_delete_before_the_confirm_dialog() {
+        let (mut state, dialog_service) = read_only_pane_with_selection();
+        dialog_service.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            dialog_service
+                .delete_confirm_names
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "確認ダイアログを開いてはいけない"
+        );
+        assert!(
+            !dialog_service
+                .delete_confirm_results
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "積んだ戻り値が消費されていない＝ダイアログは開いていない"
+        );
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    /// 恒久削除（#862）も同じく確認ダイアログの前で弾くこと（#1328）。取り返しがつかない側の
+    /// 入口だけガードが抜ける、を防ぐ。
+    #[test]
+    fn read_only_fs_blocks_permanent_delete_before_the_confirm_dialog() {
+        let (mut state, dialog_service) = read_only_pane_with_selection();
+        dialog_service.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths_permanently(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+        );
+
+        assert!(
+            dialog_service
+                .delete_confirm_names
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "確認ダイアログを開いてはいけない"
+        );
+    }
+
+    /// 読み取り専用の場所の名前の変更も、**ダイアログを出す前**に弾くこと（#1328）。
+    #[test]
+    fn read_only_fs_blocks_rename_before_the_dialog() {
+        let (mut state, dialog_service) = read_only_pane_with_selection();
+        dialog_service.push_rename_result(Some("renamed.txt".to_string()));
+
+        FileOperationController::handle_rename_path(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            dialog_service.rename_calls.lock().unwrap().is_empty(),
+            "リネームダイアログを開いてはいけない"
+        );
+    }
+
+    /// ツリーで実階層のフォルダー（`C:\dir\sub`）を選択した状態を作る。
+    ///
+    /// **親ノードを持たせるのが要点**。ルートノードはセクション見出し等の疑似ノード扱いで
+    /// `is_renamable_tree_node` が偽を返し（#1050）、改名がガードの手前で空振りしてしまう。
+    fn with_selected_tree_node(state: &mut WindowState) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
+        let dir_item = |path: &str, name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+        let tv = MockTreeView::new(vec![dir_item("C:\\dir", "dir")]);
+        tv.expand_node(0);
+        let children =
+            TreeViewOperation::set_children(&tv, 0, vec![dir_item("C:\\dir\\sub", "sub")]);
+        let sub = children[0];
+        TreeViewOperation::select_node(&tv, sub);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::Physical(PathBuf::from("C:\\dir")));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(sub, VirtualPath::Physical(PathBuf::from("C:\\dir\\sub")));
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    }
+
+    /// **ツリー**にフォーカスがあるときは、アクティブペインが読み取り専用でも実行側ガードが
+    /// 判定しないこと（#1328、PR #1543 のレビュー指摘）。
+    ///
+    /// ツリーの対象はアクティブペインとは別の場所を指しうる（アーカイブを開いたままツリー上の
+    /// ローカルフォルダーを消す等）。ここでアクティブペインの FS を見て弾くと、正当な操作まで
+    /// 潰れる。`CommandContext::target_writable` がツリーフォーカス時に真のまま通す契約と
+    /// 一致させ、**両層とも「対象 FS が確定しないときは判定しない」**で揃える。
+    /// 対象 FS の解決そのものを直すのは #1545。
+    #[test]
+    fn read_only_pane_does_not_block_delete_when_the_tree_has_focus() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        with_selected_tree_node(&mut state);
+        make_pane_read_only(&mut state);
+
+        // キャンセルを積む（ダイアログまで進むことだけを見て、実際には消さない）。
+        dialog_service.push_delete_confirm_result(false);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            dialog_service.delete_confirm_names.lock().unwrap().clone(),
+            vec!["sub".to_string()],
+            "ツリー対象の削除は、読み取り専用ペインを開いていても確認ダイアログまで進む"
+        );
+    }
+
+    /// 対象 FS を**明示して**呼ぶ削除（重複ファイル検索 #879 の結果ダイアログ経路）は、
+    /// フォーカスがどこにあっても読み取り専用ガードを適用すること（#1328、PR #1543 レビュー指摘）。
+    ///
+    /// 渡される FS は走査時に捕まえた対象そのものの FS なので、フォーカスで見送る理由が無い。
+    /// 選択由来の入口と同じ扱いにすると、走査中にユーザーがツリーへフォーカスを移しただけで
+    /// 判定が抜け、「確認ダイアログのあとにジョブが失敗する」#1328 の症状が戻る。
+    #[test]
+    fn explicit_target_fs_is_guarded_even_when_the_tree_has_focus() {
+        use crate::tests::mocks::MockReadOnlyFs;
+
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        with_selected_tree_node(&mut state); // フォーカスはツリー
+        // アクティブペインは書き込み可能なまま——見送りが「フォーカス由来」でないことを示す。
+        let scanned_fs = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+
+        dialog_service.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths_with_fs(
+            &mut state,
+            vec![(PathBuf::from("C:\\dup\\a.txt"), "a.txt".to_string())],
+            scanned_fs,
+            HWND(std::ptr::null_mut()),
+            false,
+        );
+
+        assert!(
+            dialog_service
+                .delete_confirm_names
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "明示された対象 FS が読み取り専用なら、フォーカスに関係なく確認ダイアログを出さない"
+        );
+    }
+
+    /// 名前の変更も同じく、ツリーフォーカス時はアクティブペインの可否で弾かないこと（#1328）。
+    #[test]
+    fn read_only_pane_does_not_block_rename_when_the_tree_has_focus() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        with_selected_tree_node(&mut state);
+        make_pane_read_only(&mut state);
+
+        dialog_service.push_rename_result(None); // キャンセル
+        FileOperationController::handle_rename_path(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            dialog_service.rename_calls.lock().unwrap().clone(),
+            vec!["sub".to_string()],
+            "ツリー対象の改名は、読み取り専用ペインを開いていてもダイアログまで進む"
+        );
+    }
+
+    /// 新規フォルダーも、**名前を訊くダイアログを出す前**に弾くこと（#1328）。
+    ///
+    /// メニュー・コマンドバーは `needs_writable` でグレーになるが、`[keybindings]` で割り当てた
+    /// キーは `WM_COMMAND` を直接投げてここへ来る。
+    #[test]
+    fn read_only_fs_blocks_new_folder_before_the_input_dialog() {
+        let (mut state, dialog_service) = read_only_pane_with_selection();
+        dialog_service.push_input_result(Some("newdir".to_string()));
+
+        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "入力ダイアログを開いてはいけない"
+        );
+    }
+
     #[test]
     fn test_handle_rename_success() {
         let (mut state, dialog_service, _fs) = setup_test_state();
