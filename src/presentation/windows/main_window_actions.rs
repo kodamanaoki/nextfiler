@@ -402,12 +402,14 @@ impl MainWindowActions {
                         // ローカルならシェルのテンプレート（`ShellNew`）を並べる（`HMENU` 確保に
                         // 失敗したらフラットな従来項目へ戻す）。
                         let local_ok = FileOperationController::local_physical_dest_ok(state, idx);
+                        // このメニューの可否判定はすべてこの 1 つの文脈から引く。取り直すと
+                        // クリップボードの形式問い合わせが項目ごとに走るうえ、その間に中身が
+                        // 変われば同じメニュー内で判定がずれる。
+                        let ctx = StatusUiController::command_context(state);
                         // 読み取り専用（アーカイブ等）では作れないので淡色にする（#1328）。判定は
                         // メニューバー・コマンドバーと同じレジストリから引く。
-                        let can_create = crate::presentation::command_registry::enabled(
-                            menu::IDM_DIR_NEW,
-                            &StatusUiController::command_context(state),
-                        );
+                        let can_create =
+                            crate::presentation::command_registry::enabled(menu::IDM_DIR_NEW, &ctx);
                         let new_label = crate::fl!("menu-dir-new");
                         let builder = match new_item_submenu(icon_style, local_ok, can_create) {
                             Some(submenu) => {
@@ -447,7 +449,7 @@ impl MainWindowActions {
                         let paste_label = crate::fl!("menu-clipboard-paste");
                         let can_paste = crate::presentation::command_registry::enabled(
                             menu::IDM_CLIPBOARD_PASTE,
-                            &StatusUiController::command_context(state),
+                            &ctx,
                         );
                         let builder = builder.add_separator();
                         let builder = if can_paste {
