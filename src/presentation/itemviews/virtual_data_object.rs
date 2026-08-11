@@ -21,8 +21,19 @@
 //! なるため自前で供給する、(2) move（カット）は扱わない。遅延レンダリングのまま元を消すと、
 //! 貼り付けが起きる前・複数回貼り付け・そもそも貼り付けられずに終わる、のいずれとも整合しない
 //! ため、クリップボードはコピー固定にする（`allow_move = false`, `move_sources` 空）。
+//!
+//! # エントリ列そのものも遅延解決する（#1521）
+//!
+//! 記述子（`CFSTR_FILEDESCRIPTORW`）に載せるエントリ列は、フォルダーを含む選択では配下の
+//! **再帰列挙**になる。これを D&D 開始時／クリップボード投入時に行うと、非ローカル FS では
+//! その間 UI スレッドが固まる。そこでエントリ列は [`collect::EntrySet`] が背景スレッドで用意し、
+//! `GetData` が要求された時点で待ち合わせる（[`collect`] のモジュールドキュメント参照）。
+//! ドラッグ開始とクリップボード投入は待たないので、UI スレッドは止まらない。
+
+pub mod collect;
 
 use crate::domain::FileSystem;
+use collect::EntrySet;
 use std::ffi::c_void;
 use std::io::Read;
 use std::mem::ManuallyDrop;
@@ -293,7 +304,8 @@ pub struct VirtualMoveDeletePayload {
 #[implement(IDataObject, IDataObjectAsyncCapability)]
 struct VirtualFileDataObject {
     fs: Arc<dyn FileSystem>,
-    entries: Arc<Vec<VirtualEntry>>,
+    /// 記述子に載せるエントリ列。収集が終わっていなければ `GetData` を呼んだスレッドが待つ（#1521）。
+    entries: Arc<EntrySet>,
     /// 外部 move 完了時の削除対象 top-level（path, 表示名）。
     move_sources: Vec<(PathBuf, String)>,
     /// 削除要求の投函先メインウィンドウ（`WindowState` を持つ）。`HWND` は Send でないため isize で保持。
@@ -327,7 +339,7 @@ struct VirtualFileDataObject {
 impl VirtualFileDataObject {
     fn new(
         fs: Arc<dyn FileSystem>,
-        entries: Vec<VirtualEntry>,
+        entries: Arc<EntrySet>,
         move_sources: Vec<(PathBuf, String)>,
         main_hwnd: HWND,
         allow_move: bool,
@@ -336,7 +348,7 @@ impl VirtualFileDataObject {
         let reg = |s: PCWSTR| unsafe { RegisterClipboardFormatW(s) } as u16;
         Self {
             fs,
-            entries: Arc::new(entries),
+            entries,
             move_sources,
             main_hwnd: main_hwnd.0 as isize,
             allow_move,
@@ -384,6 +396,16 @@ impl VirtualFileDataObject {
                 payload,
             ),
         );
+    }
+}
+
+/// データオブジェクトが誰にも要らなくなったら、進行中の収集を打ち切る（#1521）。
+///
+/// ドラッグならドロップされずに終わったとき、クリップボードなら別のデータで置き換えられた
+/// ときにここへ来る。非同期転送の最中は OS 側が参照を持っているため、途中で切れる心配はない。
+impl Drop for VirtualFileDataObject {
+    fn drop(&mut self) {
+        self.entries.cancel();
     }
 }
 
@@ -489,7 +511,13 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> WinResult<STGMEDIUM> {
         let f = unsafe { &*pformatetcin };
         if f.cfFormat == self.cf_filedescriptor && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
-            let bytes = serialize_group_descriptor(&self.entries);
+            // 収集が終わっていなければここで待つ（#1521）。呼び出し元はドロップ先／貼り付け先の
+            // スレッドで、NextFiler の UI スレッドではない。
+            let entries = self
+                .entries
+                .wait()
+                .ok_or(windows::core::Error::from(E_FAIL))?;
+            let bytes = serialize_group_descriptor(&entries);
             let h = unsafe { alloc_hglobal(&bytes)? };
             Ok(hglobal_medium(h))
         } else if f.cfFormat == self.cf_filecontents && f.tymed & TYMED_ISTREAM.0 as u32 != 0 {
@@ -498,8 +526,13 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             } else {
                 f.lindex as usize
             };
-            let entry = self
+            // 本体要求は記述子の後に来るので通常は待たない（記述子の索引が前提なので、
+            // 同じエントリ列を見る必要がある）。
+            let entries = self
                 .entries
+                .wait()
+                .ok_or(windows::core::Error::from(E_FAIL))?;
+            let entry = entries
                 .get(idx)
                 .ok_or_else(|| windows::core::Error::from(DV_E_FORMATETC))?;
             if entry.is_dir {
@@ -683,6 +716,10 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
 /// `main_hwnd` は `WindowState` を持つメインウィンドウ（非同期転送完了時の元削除要求の投函先）。
 /// `move_sources` は外部 move 完了時に削除する top-level（path, 表示名）。
 ///
+/// `entries` は**収集中でもよい**（#1521）。`DoDragDrop` は待たずに始まり、記述子が要求された
+/// 時点でドロップ先のスレッドが待ち合わせる。空判定（早期 return）は上位項目の件数で行うので、
+/// ここも収集の完了を待たない。ドロップまで至らなかった場合は復帰時に収集を打ち切る。
+///
 /// 戻り値は「**同期フォールバック**で呼び出し側が即時に元削除すべきか」。非同期転送が採用された
 /// （`StartOperation` が呼ばれた）場合は元削除を `EndOperation` に委ねるため常に `false`。ドロップ先
 /// が非同期を採らず同期ドロップになった場合のみ、`DoDragDrop` 復帰時点で転送は完了済みなので、
@@ -691,7 +728,7 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
 pub fn run_virtual_file_drag(
     main_hwnd: HWND,
     fs: Arc<dyn FileSystem>,
-    entries: Vec<VirtualEntry>,
+    entries: Arc<EntrySet>,
     move_sources: Vec<(PathBuf, String)>,
     right: bool,
 ) -> bool {
@@ -700,6 +737,7 @@ pub fn run_virtual_file_drag(
     }
     let allow_move = fs.as_writable().is_some();
     // 効果は `dwOKEffects` で伝わるため `CFSTR_PREFERREDDROPEFFECT` は供給しない（None）。
+    let pending = entries.clone();
     let obj = VirtualFileDataObject::new(fs, entries, move_sources, main_hwnd, allow_move, None);
     let performed = obj.performed_effect.clone();
     let performed_notified = obj.performed_notified.clone();
@@ -720,6 +758,11 @@ pub fn run_virtual_file_drag(
         return false;
     }
 
+    // 非同期転送に入っていないなら、この時点で記述子はもう要求されない（同期ドロップなら
+    // `DoDragDrop` の復帰時点で読み終わっている）。走ったままの収集があれば打ち切る（#1521）。
+    // ドロップされずに終わったドラッグ——内部ペインへのドロップを含む——がここに来る。
+    pending.cancel();
+
     // 同期フォールバック: DoDragDrop 復帰時点で転送は完了済み。performed（権威ある通知）を最優先し、
     // 通知が無いときだけ DoDragDrop の返却効果にフォールバックして move 判定する。
     let performed = performed_notified
@@ -738,7 +781,7 @@ pub fn run_virtual_file_drag(
 /// ため（Issue #874 の方針）。`allow_move = false` なので `EndOperation` からの元削除要求も出ない。
 pub fn make_virtual_clipboard_data_object(
     fs: Arc<dyn FileSystem>,
-    entries: Vec<VirtualEntry>,
+    entries: Arc<EntrySet>,
 ) -> IDataObject {
     VirtualFileDataObject::new(
         fs,
@@ -809,7 +852,7 @@ mod tests {
     fn clipboard_object() -> IDataObject {
         make_virtual_clipboard_data_object(
             Arc::new(MockFileSystem::new(vec![])),
-            vec![file_entry("a.txt", 3)],
+            EntrySet::ready(vec![file_entry("a.txt", 3)]),
         )
     }
 
@@ -847,7 +890,7 @@ mod tests {
         // （供給するとドロップ先が修飾キーより優先して読み、Ctrl / Shift が効かなくなり得る）。
         let data: IDataObject = VirtualFileDataObject::new(
             Arc::new(MockFileSystem::new(vec![])),
-            vec![file_entry("a.txt", 3)],
+            EntrySet::ready(vec![file_entry("a.txt", 3)]),
             Vec::new(),
             HWND::default(),
             false,
@@ -877,6 +920,103 @@ mod tests {
         let fd = make_descriptor(&entry);
         let attrs = fd.dwFileAttributes;
         assert_eq!(attrs, FILE_ATTRIBUTE_DIRECTORY.0);
+    }
+
+    // ===================== エントリ列の遅延解決（#1521） =====================
+
+    fn dir_entry(path: &str, rel_name: &str) -> VirtualEntry {
+        VirtualEntry {
+            path: PathBuf::from(path),
+            rel_name: rel_name.to_string(),
+            size: 0,
+            is_dir: true,
+        }
+    }
+
+    /// 直下に `f.txt` を 1 件だけ持つフォルダー `gdrive://d` の FS。
+    fn fs_with_one_child() -> Arc<MockFileSystem> {
+        let fs = MockFileSystem::new(vec!["gdrive://d"]);
+        fs.set_directory_listing(
+            PathBuf::from("gdrive://d"),
+            vec![crate::domain::FileItem::new(
+                "f.txt".to_string(),
+                PathBuf::from("gdrive://d/f.txt"),
+                crate::domain::FileType::File,
+                7,
+                None,
+                0,
+            )],
+        );
+        Arc::new(fs)
+    }
+
+    /// `CFSTR_FILEDESCRIPTORW` を引いて記述子の件数（先頭 4 バイトの `cItems`）を返す。
+    fn descriptor_count(data: &IDataObject) -> WinResult<u32> {
+        let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) } as u16;
+        let mut medium = unsafe { data.GetData(&hglobal_format(cf)) }?;
+        unsafe {
+            let p = GlobalLock(medium.u.hGlobal) as *const u32;
+            let count = if p.is_null() { 0 } else { *p };
+            let _ = GlobalUnlock(medium.u.hGlobal);
+            ReleaseStgMedium(&mut medium);
+            Ok(count)
+        }
+    }
+
+    /// 収集を待たずに作ったデータオブジェクトからでも、記述子には**平坦化済みの全件**
+    /// （フォルダー記述子＋配下）が出てくる。
+    ///
+    /// 「まだ終わっていない収集を待つ」こと自体は
+    /// [`collect`] 側（`spawn_returns_before_the_slow_listing_finishes` /
+    /// `cancel_while_pending_releases_waiters`）が遅い FS で固定している。ここで見るのは
+    /// データオブジェクトが収集結果を正しく引き当てることまで。
+    #[test]
+    fn descriptor_is_served_from_a_background_collection() {
+        let fs = fs_with_one_child();
+        let set = EntrySet::spawn(fs.clone(), vec![dir_entry("gdrive://d", "d")], None);
+        let data = VirtualFileDataObject::new(
+            fs,
+            set,
+            Vec::new(),
+            HWND::default(),
+            false,
+            Some(DROPEFFECT_COPY),
+        );
+        let data: IDataObject = data.into();
+        assert_eq!(descriptor_count(&data).expect("descriptor"), 2);
+    }
+
+    /// 収集が失敗したら記述子は供給しない（`DV_E_FORMATETC`＝形式が無い、ではなく転送エラー）。
+    /// 同期実装ではドラッグ開始そのものを取りやめていた分岐に対応する。
+    #[test]
+    fn descriptor_fails_when_the_collection_failed() {
+        // 実在しないフォルダー＝列挙が `PathNotFound` で落ちる。
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let set = EntrySet::spawn(fs.clone(), vec![dir_entry("gdrive://missing", "d")], None);
+        let data: IDataObject =
+            VirtualFileDataObject::new(fs, set, Vec::new(), HWND::default(), false, None).into();
+        assert_eq!(
+            descriptor_count(&data)
+                .expect_err("collection failed")
+                .code(),
+            E_FAIL
+        );
+    }
+
+    /// データオブジェクトを手放したら収集は打ち切られる（ドロップされずに終わったドラッグ、
+    /// 別のデータで置き換えられたクリップボード）。
+    #[test]
+    fn dropping_the_data_object_cancels_the_collection() {
+        let fs = fs_with_one_child();
+        let set = EntrySet::spawn(fs.clone(), vec![dir_entry("gdrive://d", "d")], None);
+        let obj =
+            VirtualFileDataObject::new(fs, set.clone(), Vec::new(), HWND::default(), false, None);
+        assert!(!set.is_cancelled());
+        drop(obj);
+        assert!(
+            set.is_cancelled(),
+            "手放したら走り続けない（打ち切りを要求する）"
+        );
     }
 
     // ===================== 記述子（FILEGROUPDESCRIPTORW） =====================
@@ -952,7 +1092,7 @@ mod tests {
         assert!(!run_virtual_file_drag(
             HWND::default(),
             Arc::new(MockFileSystem::new(vec![])),
-            Vec::new(),
+            EntrySet::ready(Vec::new()),
             vec![(PathBuf::from("gdrive://a"), "a.txt".to_string())],
             false
         ));
@@ -1156,7 +1296,15 @@ mod tests {
     }
 
     fn drag_object(fs: Arc<dyn FileSystem>, entries: Vec<VirtualEntry>) -> IDataObject {
-        VirtualFileDataObject::new(fs, entries, Vec::new(), HWND::default(), false, None).into()
+        VirtualFileDataObject::new(
+            fs,
+            EntrySet::ready(entries),
+            Vec::new(),
+            HWND::default(),
+            false,
+            None,
+        )
+        .into()
     }
 
     fn contents_format(index: i32) -> FORMATETC {
@@ -1349,7 +1497,7 @@ mod tests {
     fn move_object(main_hwnd: HWND, allow_move: bool) -> VirtualFileDataObject {
         VirtualFileDataObject::new(
             Arc::new(MockFileSystem::new(vec![])),
-            vec![file_entry("gdrive://a", 1)],
+            EntrySet::ready(vec![file_entry("gdrive://a", 1)]),
             vec![(PathBuf::from("gdrive://a"), "a.txt".to_string())],
             main_hwnd,
             allow_move,
@@ -1552,7 +1700,7 @@ mod tests {
         let window = MessageWindow::new();
         let obj = VirtualFileDataObject::new(
             Arc::new(MockFileSystem::new(vec![])),
-            vec![file_entry("gdrive://a", 1)],
+            EntrySet::ready(vec![file_entry("gdrive://a", 1)]),
             Vec::new(),
             window.0,
             true,

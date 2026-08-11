@@ -1,0 +1,492 @@
+//! 仮想エントリ（`FILEGROUPDESCRIPTORW` に載せる記述子列）の収集を UI スレッドから外す（#1521）。
+//!
+//! 外部 D&D（#597）／クリップボードコピー（#874）は、選択項目を平坦化した
+//! [`VirtualEntry`] 列を必要とする。フォルダーを含む選択ではその収集が配下の**再帰列挙**に
+//! なるため、非ローカル FS（SFTP / FTP / WebDAV / S3 / クラウド / アーカイブ）では往復のたびに
+//! 数秒〜数十秒かかりうる。これを UI スレッドで行うと、その間アプリ全体が固まる
+//! （`presentation/utils.rs` の `fs_path_presence` に書いてある「ネットワーク往復を UI スレッドから
+//! 呼ばない」方針と同じ理由）。
+//!
+//! そこで収集は [`EntrySet`] が背景スレッドで行い、**結果を要求した側のスレッドが待つ**。
+//! 待つのは実際には
+//!
+//! - 外部ドロップ先（Explorer 等）が `GetData(CFSTR_FILEDESCRIPTORW)` を呼ぶスレッド
+//! - 貼り付け側アプリが同じ形式を要求するスレッド
+//!
+//! であって、NextFiler の UI スレッドではない（`#[implement]` の既定はアジャイル＝フリー
+//! スレッドマーシャラなので、クロスプロセスの呼び出しは OS の RPC ワーカー上で実行される）。
+//! ドラッグ開始／クリップボード投入の時点では収集を待たないため、UI スレッドは止まらない。
+//!
+//! # `get_item` を撃たない
+//!
+//! 旧実装は選択項目ごとに `FileSystem::get_item` を呼び、さらに再帰の各段でも子 1 件ごとに
+//! `get_item` を呼んでいた。**種別とサイズは呼び出し側が既に持っている**——上位項目は一覧
+//! ビューのモデル（[`FileItem`]）、配下は `list_directory` が返す [`FileItem`] そのもの——ので、
+//! ここでは `list_directory` だけを使う。ファイルのみの選択なら往復は 1 回も発生しない。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use super::VirtualEntry;
+use crate::domain::error::AppError;
+use crate::domain::{FileSystem, FileType, VecSink};
+
+/// 収集の状態。`Failed` は失敗とキャンセルの両方を含む（どちらも「エントリは出せない」）。
+enum EntryState {
+    Pending,
+    Ready(Arc<Vec<VirtualEntry>>),
+    Failed,
+}
+
+/// 仮想エントリ列の共有ハンドル。収集済み（[`ready`](Self::ready)）か、背景スレッドで収集中
+/// （[`spawn`](Self::spawn)）のいずれか。
+///
+/// 収集中に結果を要求すると [`wait`](Self::wait) が完了までブロックする。**UI スレッドから
+/// `wait` を呼んではいけない**（このモジュールの存在理由がそれ）。
+pub struct EntrySet {
+    state: Mutex<EntryState>,
+    ready: Condvar,
+    /// 収集の打ち切り要求。`list_directory` へそのまま渡す（細粒度キャンセル）。
+    cancel: Arc<AtomicBool>,
+    /// 上位項目（選択そのもの）の件数。収集の完了を待たずに「載せるものがあるか」を判定するため。
+    top_len: usize,
+}
+
+impl EntrySet {
+    /// 収集済みのエントリ列から作る。フォルダーを含まない選択（＝往復が要らない）と、テスト用。
+    pub fn ready(entries: Vec<VirtualEntry>) -> Arc<Self> {
+        let top_len = entries.len();
+        Arc::new(Self {
+            state: Mutex::new(EntryState::Ready(Arc::new(entries))),
+            ready: Condvar::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            top_len,
+        })
+    }
+
+    /// 上位項目 `top` を背景スレッドで平坦化する。**呼び出しは即座に返る**。
+    ///
+    /// `top` の各要素は種別（`is_dir`）とサイズが確定していること（一覧モデル由来）。
+    /// フォルダーは配下を再帰列挙する。
+    ///
+    /// `notify` はメインウィンドウ（`isize` 化した `HWND`。`HWND` は `Send` でない）。収集が
+    /// **失敗**したらここへ [`AppMessage::VirtualEntriesFailed`] を投函して警告トーストを出す。
+    /// 同期実装では呼び出し側がその場で `Err` を見て警告できたが、非同期化で失敗の観測点が
+    /// ここしか無くなるため（#1214 で学んだ「非同期化で失敗が観測できなくなると回復性も消える」）。
+    /// キャンセルは失敗ではないので通知しない。
+    ///
+    /// [`AppMessage::VirtualEntriesFailed`]: crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed
+    pub fn spawn(
+        fs: Arc<dyn FileSystem>,
+        top: Vec<VirtualEntry>,
+        notify: Option<isize>,
+    ) -> Arc<Self> {
+        let set = Arc::new(Self {
+            state: Mutex::new(EntryState::Pending),
+            ready: Condvar::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            top_len: top.len(),
+        });
+        let worker = set.clone();
+        let cancel = set.cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name("virtual-entry-collect".into())
+            .spawn(move || {
+                // パニックで抜けても待ち手を起こす（`Pending` のままだと `wait` が永久に待つ）。
+                let _guard = FinishGuard(worker.clone());
+                let result = collect_entries(fs.as_ref(), &top, &cancel);
+                if let Err(e) = &result {
+                    log::warn!("#1521: 仮想エントリの収集に失敗: {e:?}");
+                    if !matches!(e, AppError::OperationCancelled)
+                        && let Some(hwnd) = notify
+                    {
+                        crate::presentation::windows::main_window::app_message::post_app_message(
+                            windows::Win32::Foundation::HWND(hwnd as *mut _),
+                            crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed,
+                        );
+                    }
+                }
+                worker.finish(result.ok());
+            });
+        if spawned.is_err() {
+            // スレッドを起こせなかった: 失敗として確定させる（待ち手を永久に待たせない）。
+            log::warn!("#1521: 仮想エントリ収集スレッドを起こせなかった");
+            set.finish(None);
+        }
+        set
+    }
+
+    /// 収集の完了を待って結果を返す。失敗・キャンセルなら `None`。
+    ///
+    /// **UI スレッドから呼ばないこと。**
+    pub fn wait(&self) -> Option<Arc<Vec<VirtualEntry>>> {
+        let mut state = lock(&self.state);
+        loop {
+            match &*state {
+                EntryState::Ready(entries) => return Some(entries.clone()),
+                EntryState::Failed => return None,
+                EntryState::Pending => {
+                    state = self
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    /// 収集を打ち切る。既に完了していれば何もしない（結果はそのまま使える）。
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// 「載せるものが 1 件も無い」か。収集の完了は待たない（上位項目の件数で判定する）。
+    pub fn is_empty(&self) -> bool {
+        self.top_len == 0
+    }
+
+    /// 収集が進行中か（テストと観測用）。
+    pub fn is_pending(&self) -> bool {
+        matches!(&*lock(&self.state), EntryState::Pending)
+    }
+
+    /// 打ち切りが要求されたか（テストと観測用）。要求済みでも、既に終わっていた収集の結果は残る。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// 結果を確定させ、待ち手を全員起こす。二度目以降は無視する（`FinishGuard` との競合）。
+    fn finish(&self, entries: Option<Vec<VirtualEntry>>) {
+        let mut state = lock(&self.state);
+        if !matches!(&*state, EntryState::Pending) {
+            return;
+        }
+        *state = match entries {
+            Some(entries) => EntryState::Ready(Arc::new(entries)),
+            None => EntryState::Failed,
+        };
+        drop(state);
+        self.ready.notify_all();
+    }
+}
+
+/// ワーカーがパニックで抜けたときに `Pending` を `Failed` へ落とす番人。
+struct FinishGuard(Arc<EntrySet>);
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.0.finish(None);
+    }
+}
+
+/// 毒された `Mutex` でも中身を使う。保持しているのは収集状態だけで、パニックで不変条件が
+/// 壊れる余地が無い（`FinishGuard` が `Failed` を書いて抜ける）。
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 上位項目 `top` を「ディレクトリ記述子 → その配下」の順（pre-order DFS）に平坦化する。
+///
+/// 子の相対名は `"<親の相対名>\\<子の名前>"`（`FILEGROUPDESCRIPTORW` の `cFileName` は
+/// バックスラッシュ区切りで、ドロップ先が階層を再現する）。
+///
+/// 再帰ではなく明示スタックで降りる。深い階層でもワーカースレッドのスタックを溢れさせないため。
+/// `cancel` が立ったら `Err(AppError::OperationCancelled)` で即座に降りる。
+pub fn collect_entries(
+    fs: &dyn FileSystem,
+    top: &[VirtualEntry],
+    cancel: &AtomicBool,
+) -> Result<Vec<VirtualEntry>, AppError> {
+    let mut out = Vec::with_capacity(top.len());
+    // pop 順を top の順序に合わせるため逆順に積む。
+    let mut stack: Vec<VirtualEntry> = top.iter().rev().cloned().collect();
+    while let Some(entry) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        if !entry.is_dir {
+            out.push(entry);
+            continue;
+        }
+        // ディレクトリは先に記述子を出してから配下を積む（ドロップ先がディレクトリを先に作る）。
+        let dir_path = entry.path.clone();
+        let dir_rel = entry.rel_name.clone();
+        out.push(entry);
+
+        let mut sink = VecSink::default();
+        fs.list_directory(&dir_path, &mut sink, Some(cancel))?;
+        let children = sink.items.into_iter().filter_map(|child| {
+            // `.` / `..` は列挙に混ざると同じ場所を降り直す（`..` は親へ戻るので終わらない）。
+            // 種別だけでなく**名前でも**落とす: `FileType::ParentDir` を付けずに `..` を返す FS が
+            // あっても巻き込まれないため。どちらの名前も宛先の FS で作れないので、落として損は無い。
+            if child.file_type == FileType::ParentDir || child.name == ".." || child.name == "." {
+                return None;
+            }
+            Some(VirtualEntry {
+                rel_name: format!("{dir_rel}\\{}", child.name),
+                is_dir: child.is_dir(),
+                size: child.size,
+                path: child.path,
+            })
+        });
+        let base = stack.len();
+        stack.extend(children);
+        // 積んだぶんだけ反転して、pop 順を列挙順に戻す。
+        stack[base..].reverse();
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{FileItem, ListingSink};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    /// テスト用 FS が返す木。`path` → 直下の項目（name, is_dir, size）。
+    type Tree = Vec<(&'static str, Vec<(&'static str, bool, u64)>)>;
+
+    /// 列挙の回数を数え、キャンセルに応じ、任意の遅さを持たせられる FS。
+    ///
+    /// 共通の `MockFileSystem` を使わないのは、このテストが見たい 3 つの観測点を持たないため:
+    /// `cancel` トークンを無視する・`get_item` の呼び出しを記録しない・列挙を遅くできない。
+    /// `get_item` は呼ばれたら panic する（#1521 の要点が「stat を撃たない」ことなので、
+    /// 撃ったら赤くする）。
+    struct CountingFs {
+        tree: Tree,
+        list_calls: AtomicUsize,
+        /// 列挙 1 回あたりの擬似的な遅さ。
+        delay: Duration,
+    }
+
+    impl CountingFs {
+        fn new(tree: Tree) -> Arc<Self> {
+            Arc::new(Self {
+                tree,
+                list_calls: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+            })
+        }
+
+        fn slow(
+            tree: Tree,
+            delay: Duration,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                tree,
+                list_calls: AtomicUsize::new(0),
+                delay,
+            })
+        }
+    }
+
+    impl FileSystem for CountingFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            // 遅い FS の模擬。細粒度キャンセルの観測点でもある（本物の FS と同じく、待っている
+            // 途中でトークンを見て降りる）。
+            let deadline = std::time::Instant::now() + self.delay;
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(AppError::OperationCancelled);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let key = path.to_string_lossy().to_string();
+            let Some((_, children)) = self.tree.iter().find(|(p, _)| *p == key) else {
+                return Err(AppError::PathNotFound(key));
+            };
+            let items = children
+                .iter()
+                .map(|(name, is_dir, size)| {
+                    FileItem::new(
+                        (*name).to_string(),
+                        PathBuf::from(format!("{key}/{name}")),
+                        if *is_dir {
+                            FileType::Directory
+                        } else {
+                            FileType::File
+                        },
+                        *size,
+                        None,
+                        0,
+                    )
+                })
+                .collect();
+            sink.push_batch(items);
+            Ok(())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            let key = path.to_string_lossy().to_string();
+            self.tree.iter().any(|(p, _)| *p == key)
+        }
+
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+
+        fn get_item(&self, _path: &Path) -> Result<FileItem, AppError> {
+            panic!("#1521: 収集は get_item を呼ばない（種別とサイズは列挙元が持っている）");
+        }
+    }
+
+    fn dir(name: &str, path: &str) -> VirtualEntry {
+        VirtualEntry {
+            path: PathBuf::from(path),
+            rel_name: name.to_string(),
+            size: 0,
+            is_dir: true,
+        }
+    }
+
+    fn file(name: &str, path: &str, size: u64) -> VirtualEntry {
+        VirtualEntry {
+            path: PathBuf::from(path),
+            rel_name: name.to_string(),
+            size,
+            is_dir: false,
+        }
+    }
+
+    fn names(entries: &[VirtualEntry]) -> Vec<String> {
+        entries.iter().map(|e| e.rel_name.clone()).collect()
+    }
+
+    /// ファイルだけの選択は列挙も stat も一切行わない（#1521 の最頻ケース）。
+    #[test]
+    fn files_only_selection_performs_no_io() {
+        let fs = CountingFs::new(vec![]);
+        let top = vec![
+            file("a.txt", "x://a.txt", 10),
+            file("b.txt", "x://b.txt", 20),
+        ];
+        let out = collect_entries(fs.as_ref(), &top, &AtomicBool::new(false)).unwrap();
+        assert_eq!(names(&out), vec!["a.txt", "b.txt"]);
+        assert_eq!(
+            fs.list_calls.load(Ordering::SeqCst),
+            0,
+            "ファイルのみなら往復は 0 回"
+        );
+    }
+
+    /// フォルダーは「記述子 → 配下」の順に平坦化され、相対名がバックスラッシュで繋がる。
+    #[test]
+    fn directory_is_flattened_pre_order_with_relative_names() {
+        let fs = CountingFs::new(vec![
+            ("x://d", vec![("sub", true, 0), ("f.txt", false, 7)]),
+            ("x://d/sub", vec![("deep.bin", false, 3)]),
+        ]);
+        let top = vec![dir("d", "x://d")];
+        let out = collect_entries(fs.as_ref(), &top, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            names(&out),
+            vec!["d", "d\\sub", "d\\sub\\deep.bin", "d\\f.txt"],
+            "ディレクトリ記述子は配下より先"
+        );
+        assert_eq!(out[2].size, 3, "サイズは列挙結果をそのまま使う");
+        assert!(out[1].is_dir);
+        assert_eq!(
+            fs.list_calls.load(Ordering::SeqCst),
+            2,
+            "列挙はフォルダーの数だけ（子ごとの stat は無い）"
+        );
+    }
+
+    /// 列挙に混ざった `..` は降り直さない。**種別が `Directory` でも**名前で落とす（`ParentDir`
+    /// を付けない FS があっても親へ戻って終わらなくならないように）。
+    #[test]
+    fn parent_dir_entry_is_skipped() {
+        let fs = CountingFs::new(vec![("x://d", vec![("..", true, 0), ("f.txt", false, 1)])]);
+        let out =
+            collect_entries(fs.as_ref(), &[dir("d", "x://d")], &AtomicBool::new(false)).unwrap();
+        assert_eq!(names(&out), vec!["d", "d\\f.txt"]);
+    }
+
+    /// 列挙が失敗したら収集全体が失敗する（部分的な記述子を外部へ渡さない）。
+    #[test]
+    fn listing_failure_fails_the_whole_collection() {
+        let fs = CountingFs::new(vec![]);
+        let err = collect_entries(
+            fs.as_ref(),
+            &[dir("d", "x://missing")],
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)));
+    }
+
+    /// 立てたキャンセルは列挙へ渡り、収集は `OperationCancelled` で降りる。
+    #[test]
+    fn cancel_stops_the_collection() {
+        let fs = CountingFs::new(vec![("x://d", vec![("f.txt", false, 1)])]);
+        let cancel = AtomicBool::new(true);
+        let err = collect_entries(fs.as_ref(), &[dir("d", "x://d")], &cancel).unwrap_err();
+        assert!(matches!(err, AppError::OperationCancelled));
+        assert_eq!(
+            fs.list_calls.load(Ordering::SeqCst),
+            0,
+            "立っていれば列挙に入る前に降りる"
+        );
+    }
+
+    /// `ready` は待たずに結果を返す（ファイルのみの選択の経路）。
+    #[test]
+    fn ready_set_is_not_pending() {
+        let set = EntrySet::ready(vec![file("a.txt", "x://a.txt", 1)]);
+        assert!(!set.is_pending());
+        assert!(!set.is_empty());
+        assert_eq!(set.wait().map(|e| e.len()), Some(1));
+    }
+
+    /// `spawn` は**その場で待たない**。遅い FS でも呼び出しは即座に返り、結果は `wait` で受ける。
+    /// 同期実装なら `spawn` の時点で 300ms 掛かるので、これで「UI スレッドで列挙していない」が
+    /// 固定できる（#1192 / #1198 と同じ型のテスト）。
+    #[test]
+    fn spawn_returns_before_the_slow_listing_finishes() {
+        let fs = CountingFs::slow(
+            vec![("x://d", vec![("f.txt", false, 1)])],
+            Duration::from_millis(300),
+        );
+        let started = std::time::Instant::now();
+        let set = EntrySet::spawn(fs.clone(), vec![dir("d", "x://d")], None);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "spawn が列挙の完了を待っている（{elapsed:?}）"
+        );
+        let entries = set.wait().expect("収集は成功する");
+        assert_eq!(names(&entries), vec!["d", "d\\f.txt"]);
+    }
+
+    /// 収集中の `cancel` は待ち手を解放し、結果は `None` になる。
+    #[test]
+    fn cancel_while_pending_releases_waiters() {
+        let fs = CountingFs::slow(
+            vec![("x://d", vec![("f.txt", false, 1)])],
+            Duration::from_secs(30),
+        );
+        let set = EntrySet::spawn(fs, vec![dir("d", "x://d")], None);
+        set.cancel();
+        assert!(set.wait().is_none(), "キャンセルは結果無しで確定する");
+    }
+
+    /// 失敗した収集も `wait` を必ず解放する（`Pending` のまま置き去りにしない）。
+    #[test]
+    fn failed_collection_releases_waiters() {
+        let fs = CountingFs::new(vec![]);
+        let set = EntrySet::spawn(fs, vec![dir("d", "x://missing")], None);
+        assert!(set.wait().is_none());
+        assert!(!set.is_pending());
+    }
+}

@@ -211,7 +211,7 @@ src/
 │   │   ├── selection_manager.rs   # 選択状態管理
 │   │   ├── clipboard.rs           # クリップボード連携（+ file_group / path_text）
 │   │   ├── drag_source.rs / external_drop_target.rs # D&D の送り出し・受け取り
-│   │   ├── virtual_data_object.rs # 仮想FS からの遅延レンダリングドラッグ
+│   │   ├── virtual_data_object.rs # 仮想FS からの遅延レンダリングドラッグ（+ collect）
 │   │   ├── shell_binding.rs / shell_context_menu.rs # シェル COM 連携・コンテキストメニュー
 │   │   └── thumbnail_cache.rs     # ビュー側サムネイル LRU キャッシュ
 │   ├── panels/                    # サイドバー Panel 共通基底
@@ -570,7 +570,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `thumbnail_cache.rs`    | ビュー側サムネイルの LRU キャッシュ（#534）                |
 | `clipboard.rs`          | クリップボードへのコピー/切り取りと貼り付け（#872-874。`clipboard/` に file_group / path_text を分割） |
 | `drag_source.rs` / `external_drop_target.rs` | Nextfiler → 外部/別ペインのドラッグ（#589 / #590）と、外部 → Nextfiler のドロップ（#588） |
-| `virtual_data_object.rs`| クラウド/アーカイブ FS から外部アプリへの遅延レンダリングドラッグ（#597） |
+| `virtual_data_object.rs`| クラウド/アーカイブ FS から外部アプリへの遅延レンダリングドラッグ（#597。エントリ列の収集は `virtual_data_object/collect.rs` が背景スレッドで行う, #1521） |
 | `shell_binding.rs`      | 選択ローカルパス群からシェル製 COM オブジェクト（`IDataObject` / `IContextMenu`）を得る共有ヘルパー |
 | `shell_context_menu.rs` | シェルのコンテキストメニュー統合（#797）                   |
 

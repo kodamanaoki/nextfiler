@@ -59,7 +59,7 @@ use crate::application::item_model::{ItemRoles, RowDecorator};
 use crate::domain::{FileItem, FileSystem};
 
 use super::virtual_data_object::{
-    VirtualEntry, is_own_virtual_source, make_virtual_clipboard_data_object,
+    collect::EntrySet, is_own_virtual_source, make_virtual_clipboard_data_object,
 };
 
 /// 選択ローカルパス群をシェル製 `IDataObject` にしてクリップボードへ載せる。`cut` のとき
@@ -95,13 +95,17 @@ pub fn set_clipboard_paths(paths: &[PathBuf], cut: bool) -> bool {
 /// つまり**このデータはアプリが生きている間だけ有効**で、終了時の扱いは [`flush_if_owned`] が
 /// 決める（仮想データは flush しない）。
 ///
+/// `entries` は収集中でもよい（#1521）。フォルダーを含む選択の再帰列挙は背景スレッドで進み、
+/// 貼り付け側が記述子を要求した時点で**そのスレッドが**待ち合わせる。つまりコピー操作自体は
+/// 即座に完了し、UI スレッドは列挙を待たない。
+///
 /// カット（move）は扱わない。[`make_virtual_clipboard_data_object`] のとおり効果はコピー固定で、
 /// 呼び出し側（`handle_clipboard_transfer`）が非ローカルのカットを先に弾く。
 ///
 /// # Safety 前提
 ///
 /// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleSetClipboard` は STA COM を要求する）。
-pub fn set_clipboard_virtual(fs: Arc<dyn FileSystem>, entries: Vec<VirtualEntry>) -> bool {
+pub fn set_clipboard_virtual(fs: Arc<dyn FileSystem>, entries: Arc<EntrySet>) -> bool {
     if entries.is_empty() {
         return false;
     }

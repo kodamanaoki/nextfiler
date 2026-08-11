@@ -342,6 +342,14 @@ pub unsafe fn handle(
                     );
                 }
             }
+            // --- 仮想エントリの収集失敗 (#1521) ---
+            AppMessage::VirtualEntriesFailed => {
+                if !state_ptr.is_null() {
+                    FileOperationController::handle_virtual_entries_failed(unsafe {
+                        &mut *state_ptr
+                    });
+                }
+            }
             // --- アイテム状態オーバーレイの走査結果 (#479) ---
             AppMessage::OverlayStatesScanned { dir_key, states } => {
                 if !state_ptr.is_null() {

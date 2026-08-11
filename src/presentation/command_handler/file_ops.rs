@@ -58,10 +58,10 @@ dispatch_commands! {
     // クリップボード（OS）へのコピー / 切り取り（#872）。上のペイン間転送とは別動作で、
     // シェル製 IDataObject を OleSetClipboard に載せて Explorer 等へ渡す。
     menu::IDM_CLIPBOARD_COPY => {
-        FileOperationController::handle_clipboard_transfer(state, false);
+        FileOperationController::handle_clipboard_transfer(state, window, false);
     }
     menu::IDM_CLIPBOARD_CUT => {
-        FileOperationController::handle_clipboard_transfer(state, true);
+        FileOperationController::handle_clipboard_transfer(state, window, true);
     }
     // クリップボードからの貼り付け（#873）。外部ドロップと同じ転送経路へ流す。
     menu::IDM_CLIPBOARD_PASTE => {
