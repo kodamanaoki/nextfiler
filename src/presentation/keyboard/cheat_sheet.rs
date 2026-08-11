@@ -151,10 +151,12 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
     ),
     sk(
         Category::Navigation,
-        "Tab",
+        "Tab / Shift+Tab",
         "shortcut-special-cycle-focus",
         None,
-        &[g(VK_TAB.0, false, false)],
+        // `Tab` は修飾に依らず予約（`parse::is_reserved`）。`Shift+Tab` は逆回り（#1532）なので、
+        // 一覧にも衝突検出にも両方を載せる。
+        &[g(VK_TAB.0, false, false), g(VK_TAB.0, false, true)],
     ),
     sk(
         Category::Navigation,
