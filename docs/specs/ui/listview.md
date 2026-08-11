@@ -44,7 +44,7 @@
 | `shell_context_menu.rs` | シェルコンテキストメニュー統合（#797） |
 | `drag_source.rs` | Nextfiler → 外部／別ペインへのドラッグ（#589・#590） |
 | `external_drop_target.rs` | 外部（Explorer 等）→ Nextfiler ドロップ（#588）の `IDropTarget` |
-| `virtual_data_object.rs` | クラウド／アーカイブ FS → 外部への遅延レンダリングドラッグ（#597） |
+| `virtual_data_object.rs` | クラウド／アーカイブ FS → 外部への遅延レンダリングドラッグ（#597。`virtual_data_object/collect.rs` にエントリ列の背景収集, #1521） |
 | `clipboard.rs`（＋ `clipboard/`） | クリップボード連携（コピー/カット #872・貼り付け #873・仮想ファイル受け入れ #874・パス名テキスト #863） |
 
 ---
@@ -348,7 +348,7 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 | --- | --- | --- |
 | ビュー間（リスト ⇄ ツリー・ペイン間） | `item_list_view/dnd.rs`（#587） | 修飾キーで `DropEffectKind` を決め、`take_pending_drop()` で `PendingDrop`（宛先ビュー・座標・操作種別）を引き渡す |
 | Nextfiler → 外部（ローカル） | `drag_source.rs`（#589 / #590） | シェル製 `IDataObject` を `SHDoDragDrop` へ。OS 標準のドラッグ画像が出る |
-| Nextfiler → 外部（クラウド／アーカイブ） | `virtual_data_object.rs`（#597） | 遅延レンダリング。ドロップ先が要求した瞬間に `open_read` で供給 |
+| Nextfiler → 外部（クラウド／アーカイブ） | `virtual_data_object.rs`（#597 / #1521） | 遅延レンダリング。ドロップ先が要求した瞬間に `open_read` で供給。**渡す項目の一覧（フォルダーなら配下の再帰列挙）も背景スレッドで用意**し、記述子を要求したドロップ先のスレッドが待ち合わせる（ドラッグ開始で UI スレッドを止めない） |
 | 外部 → Nextfiler | `external_drop_target.rs`（#588） | `RegisterDragDrop` で各ビューへ登録。内部 D&D と同じ `evaluate_drop` → `submit_transfer` に合流 |
 
 `DropEffectKind::Default`（修飾なし）は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定します。`Ctrl+Shift`（`Link`）はローカル宛先限定です。ドラッグ中はビュー端ホバーでの自動スクロール（80ms 間隔）が働きます（#590）。

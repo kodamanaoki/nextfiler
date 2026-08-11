@@ -35,6 +35,7 @@ toast-redo-target-missing = Target not found; removed this operation from histor
 toast-clipboard-cut-local-only = Only local files can be cut to the clipboard
 toast-clipboard-copy-unsupported = These items cannot be copied to the clipboard
 toast-clipboard-failed = Failed to set the clipboard
+toast-virtual-entries-failed = Failed to list the items to transfer
 toast-path-copied = Copied to the clipboard ({$count})
 toast-clipboard-paste-failed = Cannot paste into this location
 toast-clipboard-paste-fetch-failed = Failed to fetch the data to paste

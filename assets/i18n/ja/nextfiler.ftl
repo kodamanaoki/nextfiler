@@ -35,6 +35,7 @@ toast-redo-target-missing = 対象が見つからないため、この操作を�
 toast-clipboard-cut-local-only = 切り取りはローカルファイルのみ対応しています
 toast-clipboard-copy-unsupported = この項目はクリップボードにコピーできません
 toast-clipboard-failed = クリップボードへの設定に失敗しました
+toast-virtual-entries-failed = 対象の一覧を取得できませんでした
 toast-path-copied = クリップボードにコピーしました ({$count} 件)
 toast-clipboard-paste-failed = この場所には貼り付けできません
 toast-clipboard-paste-fetch-failed = 貼り付けるデータを取得できませんでした

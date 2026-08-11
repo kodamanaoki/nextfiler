@@ -1785,9 +1785,13 @@ impl FileOperationController {
     /// 警告トーストを出して no-op（遅延レンダリングでは貼り付けの回数も時点も確定しないため、
     /// 元削除の契機を定義できない）。
     ///
-    /// どちらのソースにもならない選択（疑似 FS・選択なし・列挙失敗）は警告トーストで no-op。
+    /// どちらのソースにもならない選択（疑似 FS・選択なし）は警告トーストで no-op。
     /// 既存のペイン間転送（`IDM_EDIT_COPY` / `IDM_EDIT_CUT`）とは別動作で、クリップボードにだけ載せる。
-    pub fn handle_clipboard_transfer(state: &mut WindowState, cut: bool) {
+    ///
+    /// 非ローカル選択でフォルダーを含む場合、配下の列挙は背景で走る（#1521）。**コピー操作は
+    /// 列挙を待たずに完了する**ので、ここで列挙の失敗は分からない（失敗したら
+    /// [`handle_virtual_entries_failed`](Self::handle_virtual_entries_failed) が後から警告する）。
+    pub fn handle_clipboard_transfer(state: &mut WindowState, window: HWND, cut: bool) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
 
@@ -1835,7 +1839,8 @@ impl FileOperationController {
             return;
         }
 
-        let Some((src_fs, entries, items)) = Self::drag_source_virtual_entries(state) else {
+        let Some((src_fs, entries, items)) = Self::drag_source_virtual_entries(state, window)
+        else {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
                     "toast-clipboard-copy-unsupported"
@@ -2212,76 +2217,104 @@ impl FileOperationController {
         }
     }
 
-    /// 非ローカル（クラウド／アーカイブ）→ 外部ドラッグ（#597）のソース。選択が非ローカル FS の
-    /// ときだけ、遅延レンダリング用エントリ群（FS と各エントリのパス・相対表示名・サイズ・種別）を
-    /// 返す。ローカルは `CF_HDROP` 経路（`drag_source_local_paths`）が担うため対象外（`None`）。
+    /// 非ローカル（クラウド／アーカイブ）→ 外部ドラッグ（#597）／クリップボードコピー（#874）の
+    /// ソース。選択が非ローカル FS のときだけ、遅延レンダリング用エントリ群（FS・エントリ列の
+    /// ハンドル・元削除対象の top-level）を返す。ローカルは `CF_HDROP` 経路
+    /// （`drag_source_local_paths`）が担うため対象外（`None`）。
     ///
-    /// フォルダは配下を再帰列挙し、ディレクトリ記述子＋相対パス付きファイル記述子へ平坦化する
-    /// （Phase 3）。列挙に失敗したら `None`（呼び出し側は手動内部 D&D へフォールバック）。
+    /// **ここでは FS へ問い合わせない（#1521）。** 種別とサイズは一覧ビューのモデルが既に持って
+    /// いるので、選択項目ごとの `get_item` は撃たない。フォルダーを含む選択だけが配下の再帰列挙を
+    /// 必要とし、それは [`EntrySet::spawn`] が背景スレッドで行う——`GetData` を呼んだ側のスレッドが
+    /// 待ち合わせる形になり、UI スレッドは止まらない。フォルダーを含まなければ往復は 1 回も無い
+    /// （[`EntrySet::ready`]）。
+    ///
+    /// 平坦化の形（ディレクトリ記述子＋相対パス付きファイル記述子）は
+    /// [`collect_entries`](crate::presentation::itemviews::virtual_data_object::collect::collect_entries)
+    /// にある。列挙が失敗したときは記述子の要求が失敗する（従来はここで `None` を返して手動内部
+    /// D&D へフォールバックしていたが、収集の成否は開始時点では分からない）。
+    ///
+    /// `main_hwnd` は収集失敗の通知先（[`handle_virtual_entries_failed`](Self::handle_virtual_entries_failed)）。
     #[allow(clippy::type_complexity)]
     pub fn drag_source_virtual_entries(
         state: &WindowState,
+        main_hwnd: HWND,
     ) -> Option<(
         std::sync::Arc<dyn crate::domain::FileSystem>,
-        Vec<crate::presentation::itemviews::virtual_data_object::VirtualEntry>,
+        std::sync::Arc<crate::presentation::itemviews::virtual_data_object::collect::EntrySet>,
         Vec<(PathBuf, String)>,
     )> {
+        use crate::domain::FileType;
+        use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
+        use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
+
         let active_index = state.ui.pane_manager.active_pane_index;
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
         if is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
             return None;
         }
-        let items = Self::get_selected_items(state);
-        if items.is_empty() {
+        let top = Self::selected_virtual_sources(state);
+        if top.is_empty() {
             return None;
         }
-        let mut entries = Vec::with_capacity(items.len());
-        for (path, name) in &items {
-            Self::collect_virtual_entries(src_fs.as_ref(), path, name, &mut entries).ok()?;
-        }
-        if entries.is_empty() {
-            return None;
-        }
-        // items は外部 move 完了時の元削除対象（top-level）として呼び出し側へ返す。
+        // 外部 move 完了時の元削除対象（top-level）として呼び出し側へ返す。
+        let items = top
+            .iter()
+            .map(|e| (e.path.clone(), e.rel_name.clone()))
+            .collect();
+        // 種別が確定しているファイルだけの選択なら、収集は要らない（往復ゼロでその場で確定する）。
+        // 1 件でもフォルダー／曖昧な種別が混ざれば背景スレッドへ出す。
+        let files_only = top
+            .iter()
+            .all(|e| matches!(e.file_type, FileType::File | FileType::Archive));
+        let entries = if files_only {
+            EntrySet::ready(
+                top.into_iter()
+                    .map(|e| VirtualEntry {
+                        path: e.path,
+                        rel_name: e.rel_name,
+                        size: e.size,
+                        is_dir: false,
+                    })
+                    .collect(),
+            )
+        } else {
+            EntrySet::spawn(src_fs.clone(), top, Some(main_hwnd.0 as isize))
+        };
         Some((src_fs, entries, items))
     }
 
-    /// 1 つの選択エントリ（`path` / ドラッグ内相対名 `rel_name`）を遅延レンダリング用エントリへ
-    /// 平坦化して `out` に積む。ファイルは 1 件。フォルダは「ディレクトリ記述子 → 配下を再帰」の順で、
-    /// 子の相対名は `"<rel_name>\\<child>"`（`FILEGROUPDESCRIPTORW` の `cFileName` はバックスラッシュ
-    /// 区切りでドロップ先が階層を再現する）。
-    fn collect_virtual_entries(
-        fs: &dyn crate::domain::FileSystem,
-        path: &std::path::Path,
-        rel_name: &str,
-        out: &mut Vec<crate::presentation::itemviews::virtual_data_object::VirtualEntry>,
-    ) -> Result<(), crate::domain::error::AppError> {
-        use crate::domain::FileType;
-        use crate::domain::file_system::collect_directory;
-        use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
+    /// 選択項目を収集の入力（相対名＝表示名）へ変換する。
+    ///
+    /// 対象規則は [`get_selected_items`](Self::get_selected_items) と同じ（フォーカスがツリーなら
+    /// 選択ノード、リストならチェック集合／フォーカス行）。違いは種別とサイズを一緒に持つことで、
+    /// これは一覧モデルが列挙時に受け取った値そのもの＝FS への追加の問い合わせが要らない（#1521）。
+    /// ツリーのノードは常にフォルダー（サイズは記述子に載らない）。
+    fn selected_virtual_sources(
+        state: &WindowState,
+    ) -> Vec<crate::presentation::itemviews::virtual_data_object::collect::SourceItem> {
+        use crate::presentation::itemviews::virtual_data_object::collect::SourceItem;
 
-        let item = fs.get_item(path)?;
-        if !matches!(item.file_type, FileType::Directory) {
-            out.push(VirtualEntry {
-                path: path.to_path_buf(),
-                rel_name: rel_name.to_string(),
-                size: item.size,
-                is_dir: false,
-            });
-            return Ok(());
+        match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => TreeController::get_tree_selected_path_with_name(state)
+                .map(|(path, name)| {
+                    vec![SourceItem {
+                        path,
+                        rel_name: name,
+                        size: 0,
+                        file_type: crate::domain::FileType::Directory,
+                    }]
+                })
+                .unwrap_or_default(),
+            FocusedPane::ListView => state.ui.pane_manager.panes
+                [state.ui.pane_manager.active_pane_index]
+                .get_selected_file_items()
+                .into_iter()
+                .map(|item| {
+                    let rel_name = item.name.clone();
+                    SourceItem::new(item, rel_name)
+                })
+                .collect(),
         }
-        // ディレクトリは先に記述子を出してから配下を再帰（ドロップ先がディレクトリを先に作る）。
-        out.push(VirtualEntry {
-            path: path.to_path_buf(),
-            rel_name: rel_name.to_string(),
-            size: 0,
-            is_dir: true,
-        });
-        for child in collect_directory(fs, path)? {
-            let child_rel = format!("{rel_name}\\{}", child.name);
-            Self::collect_virtual_entries(fs, &child.path, &child_rel, out)?;
-        }
-        Ok(())
     }
 
     /// 非ローカル（クラウド）→ 外部アプリへの move 完了後の元削除（#597 Phase 4）。書き込み可能
@@ -2303,6 +2336,20 @@ impl FileOperationController {
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         state.ui.current_op_label = Some(crate::fl!("progress-operation-move"));
         Self::submit_delete(state, paths, names, src_fs, window, false);
+    }
+
+    /// `AppMessage::VirtualEntriesFailed`（仮想エントリの収集失敗, #1521）のハンドラ。
+    ///
+    /// 収集は背景スレッドで走るので、ドラッグ開始／クリップボード投入の時点では成否が分からない。
+    /// 失敗したことだけをここで伝える（ドロップ／貼り付けは相手側でも失敗する）。
+    pub fn handle_virtual_entries_failed(state: &mut WindowState) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!(
+                "toast-virtual-entries-failed"
+            )));
+        }
     }
 
     /// `AppMessage::VirtualMoveDelete`（非同期転送完了からの元削除要求）のハンドラ。

@@ -123,14 +123,16 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
         return true;
     }
 
-    // 非ローカルソース（クラウド／アーカイブ・ファイルのみ）: 遅延レンダリングの独自 IDataObject を
-    // 起動（#597）。内部ペインへのドロップは ExternalDropTarget が自インスタンス由来と認識して
-    // クロス FS 転送へ合流する。
+    // 非ローカルソース（クラウド／アーカイブ）: 遅延レンダリングの独自 IDataObject を起動（#597）。
+    // 内部ペインへのドロップは ExternalDropTarget が自インスタンス由来と認識してクロス FS 転送へ
+    // 合流する。**エントリ列の収集はここでは待たない**（#1521）。フォルダーを含む選択の再帰列挙は
+    // 背景で走り、記述子が要求された時点でドロップ先のスレッドが待ち合わせる。したがってここで
+    // 列挙の失敗を理由に手動内部 D&D へ落ちることはもう無い（失敗はトーストで伝える）。
     if let Some((main_hwnd, Some((fs, entries, items)))) =
         with_window_state(hwnd, |parent, state| {
             (
                 parent,
-                FileOperationController::drag_source_virtual_entries(state),
+                FileOperationController::drag_source_virtual_entries(state, parent),
             )
         })
     {

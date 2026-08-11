@@ -61,6 +61,13 @@ pub enum AppMessage {
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 
+    /// 仮想エントリ（外部 D&D / クリップボードコピー）の収集が失敗した（#1521）。
+    ///
+    /// 収集は背景スレッドで走るため、失敗を見られるのはそこだけになる。同期実装では呼び出し側が
+    /// その場で `Err` を見て警告トーストを出していたので、代わりにこのメッセージで戻して同じ
+    /// 警告を出す。キャンセル（ドロップされずに終わったドラッグなど）では飛ばさない。
+    VirtualEntriesFailed,
+
     /// アイテム状態オーバーレイ（#479）の走査完了。`dir_key` は走査したフォルダー
     /// （[`dir_key`](crate::presentation::itemviews::overlay_badges::dir_key)）で、走査中に
     /// 移動していれば結果は捨てる（今どのタブも表示していないフォルダーの状態は誰も見ない）。
