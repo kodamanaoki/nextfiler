@@ -61,6 +61,11 @@ fn copy_path_submenu(
 /// テンプレートは実体をローカルへ直接書くため、カレントがローカルの物理フォルダーでないときは
 /// 並べない（`local_ok` が false）。
 ///
+/// `writable` はカレントへ書けるか（#1328）。偽（アーカイブ等の読み取り専用 FS）なら
+/// フォルダー / 空ファイルを淡色にする——このメニューは `apply_menu_enable` を通らないため、
+/// メニューバーと同じ判定をここで自前に適用する。テンプレートは `local_ok` に畳まれていて、
+/// 読み取り専用の場所は必ずローカル物理フォルダーでないので合わせて消える。
+///
 /// id は [`shell_new::templates`](crate::infrastructure::shell_new::templates) の並び順から
 /// `SHELLNEW_CMD_FIRST + index` で振る。**実行側も同じ関数を index で引く**ので、対応表を
 /// どこかへ控える必要はない（あの一覧はプロセス内で不変な `OnceLock` キャッシュ）。帯
@@ -70,19 +75,23 @@ fn copy_path_submenu(
 fn new_item_submenu(
     icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
     local_ok: bool,
+    writable: bool,
 ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
     use crate::presentation::components::menu_builder::MenuBuilder;
     use crate::presentation::glyph_icon::glyph;
 
-    let mut builder = MenuBuilder::new_popup()
-        .ok()?
-        .with_icon_style(icon_style)
-        .add_icon_item(
-            menu::IDM_DIR_NEW,
-            &crate::fl!("menu-new-folder-item"),
-            glyph::NEW_FOLDER,
-        )
-        .add_item(menu::IDM_FILE_NEW, &crate::fl!("menu-new-file-item"));
+    let folder_label = crate::fl!("menu-new-folder-item");
+    let file_label = crate::fl!("menu-new-file-item");
+    let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
+    builder = if writable {
+        builder
+            .add_icon_item(menu::IDM_DIR_NEW, &folder_label, glyph::NEW_FOLDER)
+            .add_item(menu::IDM_FILE_NEW, &file_label)
+    } else {
+        builder
+            .add_disabled_item(menu::IDM_DIR_NEW, &folder_label)
+            .add_disabled_item(menu::IDM_FILE_NEW, &file_label)
+    };
 
     if local_ok {
         let templates = crate::infrastructure::shell_new::templates();
@@ -321,23 +330,36 @@ impl MainWindowActions {
                                 };
                             builder.add_separator()
                         };
-                        let builder = builder
-                            .add_icon_item(
+                        // 削除・名前の変更（#1328）。アーカイブ等の読み取り専用 FS では実行できない
+                        // ので淡色にする。このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP`
+                        // 経由）を通らないため、貼り付け（#873）と同じくレジストリの判定を自前で
+                        // 引いて出し分ける（条件をここに書き写さない）。
+                        let write_ctx = StatusUiController::command_context(state);
+                        let builder = [
+                            (
                                 menu::IDM_EDIT_DELETE,
-                                &crate::fl!("menu-edit-delete"),
+                                crate::fl!("menu-edit-delete"),
                                 glyph::DELETE,
-                            )
-                            .add_icon_item(
+                            ),
+                            (
                                 menu::IDM_EDIT_RENAME,
-                                &crate::fl!("menu-edit-rename"),
+                                crate::fl!("menu-edit-rename"),
                                 glyph::RENAME,
-                            )
-                            .add_separator()
-                            .add_icon_item(
-                                menu::IDM_FILE_PROPERTIES,
-                                &crate::fl!("menu-file-properties"),
-                                glyph::PROPERTIES,
-                            );
+                            ),
+                        ]
+                        .into_iter()
+                        .fold(builder, |builder, (id, label, glyph)| {
+                            if crate::presentation::command_registry::enabled(id, &write_ctx) {
+                                builder.add_icon_item(id, &label, glyph)
+                            } else {
+                                builder.add_disabled_item(id, &label)
+                            }
+                        });
+                        let builder = builder.add_separator().add_icon_item(
+                            menu::IDM_FILE_PROPERTIES,
+                            &crate::fl!("menu-file-properties"),
+                            glyph::PROPERTIES,
+                        );
                         // タグ（#1317）。ごみ箱の中の項目は元の場所へ戻る前提のもので、
                         // 今のパスに付けても復元後には残らないため出さない。設定オフ・
                         // ハイコントラストでも出さない（付けても見えないため）。
@@ -380,15 +402,23 @@ impl MainWindowActions {
                         // ローカルならシェルのテンプレート（`ShellNew`）を並べる（`HMENU` 確保に
                         // 失敗したらフラットな従来項目へ戻す）。
                         let local_ok = FileOperationController::local_physical_dest_ok(state, idx);
-                        let builder = match new_item_submenu(icon_style, local_ok) {
+                        // 読み取り専用（アーカイブ等）では作れないので淡色にする（#1328）。判定は
+                        // メニューバー・コマンドバーと同じレジストリから引く。
+                        let can_create = crate::presentation::command_registry::enabled(
+                            menu::IDM_DIR_NEW,
+                            &StatusUiController::command_context(state),
+                        );
+                        let new_label = crate::fl!("menu-dir-new");
+                        let builder = match new_item_submenu(icon_style, local_ok, can_create) {
                             Some(submenu) => {
                                 builder.add_submenu(submenu, &crate::fl!("menu-new-submenu"))
                             }
-                            None => builder.add_icon_item(
+                            None if can_create => builder.add_icon_item(
                                 menu::IDM_DIR_NEW,
-                                &crate::fl!("menu-dir-new"),
+                                &new_label,
                                 glyph::NEW_FOLDER,
                             ),
+                            None => builder.add_disabled_item(menu::IDM_DIR_NEW, &new_label),
                         };
                         let builder = builder.add_separator().add_icon_item(
                             menu::IDM_VIEW_REFRESH,

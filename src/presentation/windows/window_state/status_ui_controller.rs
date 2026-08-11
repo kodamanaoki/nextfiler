@@ -486,14 +486,28 @@ impl StatusUiController {
             FocusedPane::ListView => list_view
                 .is_some_and(|lv| lv.has_any_checked() || lv.get_focused_item_index().is_some()),
         };
+        let writable = pane.get_current_fs().as_writable().is_some();
 
         CommandContext {
             has_target,
             has_items: list_view.is_some_and(|lv| lv.get_item_count() > 0),
             // 新規フォルダーはアクティブペインのカレントへ作るため、その FS の書き込み可否で決まる
-            // （アーカイブ等の読み取り専用 FS では作れない）。移動・削除・名前の変更は対象の
-            // FS 次第でこことは一致しないことがあるため、書き込み可否では絞らない。
-            writable: pane.get_current_fs().as_writable().is_some(),
+            // （アーカイブ等の読み取り専用 FS では作れない）。
+            writable,
+            // 対象そのものを書き換えるコマンド（削除 / 名前の変更 …）の可否（#1328）。対象の FS は
+            // **フォーカスがどちらにあるか**で決まるため、カレントと一致すると言い切れるときだけ
+            // `writable` を流す。
+            //
+            // - コンテンツペイン: 対象は今表示している一覧の項目なので、その FS はカレントの FS。
+            // - ツリー: 対象はツリーのノードで、アクティブペインとは別の場所を指しうる（ローカルを
+            //   開いたままクラウドのノードを消す等）。ノードの FS は `Navigator::resolve_fs` でしか
+            //   引けず、`&mut` を要するうえアーカイブなら実体を開きにいく——ここは選択が動くたびに
+            //   通るホットパス（#1266）なので入れられない。真のまま通し、実際に書く FS での判定は
+            //   実行側の最後の砦（`FileOperationController::writable_or_warn`）に任せる。
+            target_writable: match state.ui.layout_state.last_focused_pane {
+                FocusedPane::ListView => writable,
+                FocusedPane::TreeView => true,
+            },
             has_parent: pane.get_current_path().parent().is_some(),
             // 貼り付け（#873）の可否。クリップボードを開かない軽量な形式問い合わせなので、
             // メニューを開くたび・`WM_CLIPBOARDUPDATE` のたびに取り直してよい。
@@ -666,6 +680,40 @@ mod tests {
         assert_eq!(
             menu.has_parent, hot.has_parent,
             "実行可否の判定材料は両者で同じ（menu 側は command_context を土台にする）"
+        );
+    }
+
+    /// 読み取り専用 FS（アーカイブ等）を開いているとき、対象を書き換えるコマンドの可否は
+    /// **フォーカスの所在で変わる**こと（#1328）。
+    ///
+    /// リストにフォーカスがあれば対象はその一覧の項目なので、対象の FS ＝ カレントの FS と
+    /// 言い切れる（＝塞ぐ）。ツリーにあるときの対象はアクティブペインとは別の場所を指しうる
+    /// ので真のまま通す。両側を固定しないと、「塞ぎすぎ」と「塞がない」のどちらか一方だけの
+    /// 実装へ戻ってしまう。
+    #[test]
+    fn target_writable_follows_the_focused_pane_on_a_read_only_fs() {
+        use crate::tests::mocks::MockReadOnlyFs;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        let list = StatusUiController::command_context(&state);
+        assert!(!list.writable, "読み取り専用 FS ではカレントへ書けない");
+        assert!(
+            !list.target_writable,
+            "リストフォーカスの対象はカレントの FS なので、対象も書けない"
+        );
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        let tree = StatusUiController::command_context(&state);
+        assert!(!tree.writable, "カレントの可否はフォーカスで変わらない");
+        assert!(
+            tree.target_writable,
+            "ツリーの対象は別 FS を指しうるので、ここでは塞がない"
         );
     }
 

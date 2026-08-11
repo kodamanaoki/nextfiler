@@ -156,6 +156,19 @@ pub struct CommandContext {
     pub has_items: bool,
     /// アクティブペインのカレントが書き込み可能（アーカイブ等の読み取り専用 FS では false）。
     pub writable: bool,
+    /// **操作対象**を書き換えられる（#1328）。削除・名前の変更のように、カレントではなく
+    /// 選択項目そのものを消す／書き換えるコマンドの可否。
+    ///
+    /// [`writable`](Self::writable) と分けているのは、対象の FS がアクティブペインのカレントと
+    /// 一致するとは限らないため（ツリーにフォーカスがあるときの対象はツリーのノードで、
+    /// ローカルを開いたままクラウドのノードを消す、といった正当な操作がある）。一致が確定する
+    /// フォーカス（コンテンツペイン）のときだけ `writable` と同じ値を入れ、確定しないときは
+    /// 真のままにする（[`needs_writable_target`] のポリシー）。
+    ///
+    /// 判定の源は FS の `as_writable()` だけで、「アーカイブかどうか」は見ない。書庫への直接
+    /// 書き込み（#1477）が入って `ArchiveFileSystem::as_writable()` が `Some` を返すように
+    /// なれば、ここも実行時ガードも自動的に開く。
+    pub target_writable: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
     /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
@@ -216,18 +229,33 @@ pub struct CommandContext {
 pub fn always(_: &CommandContext) -> bool {
     true
 }
-/// 操作対象があるときだけ有効（コピー / 移動 / 削除 / 名前の変更 / プロパティ）。
+/// 操作対象があるときだけ有効（コピー / プロパティ）。
+///
+/// 対象を**書き換える**コマンド（削除 / 名前の変更 / 複製 …）は
+/// [`needs_writable_target`] を使う。コピーがこちらに残るのは、読み取り専用の場所から
+/// 取り出すコピーが正当な操作だから（アーカイブの中身を外へコピーする、が代表）。
 fn needs_target(ctx: &CommandContext) -> bool {
     ctx.has_target
 }
-/// カレントが書き込み可能なときだけ有効（新規フォルダー）。
+/// カレントが書き込み可能なときだけ有効（新規フォルダー / 新規ファイル）。
 ///
-/// 書き込み可否で絞るのは新規フォルダーだけにする。移動・削除・名前の変更の対象は
-/// 「フォーカスがどちらのペインにあるか」で決まり（`writable` の出どころであるアクティブペインの
-/// FS とは限らない）、ここで絞ると読み取り専用ペインを開いたままツリーのローカルノードを消す、
-/// といった正当な操作まで潰しかねない。
+/// 対象ではなく**カレント**へ書くコマンド用。対象を書き換えるコマンドは
+/// [`needs_writable_target`] を使う（見るフィールドが違う）。
 fn needs_writable(ctx: &CommandContext) -> bool {
     ctx.writable
+}
+/// 操作対象があり、かつその対象を書き換えられるときだけ有効
+/// （削除 / 完全削除 / 名前の変更 / 一括リネーム / 複製 / タイムスタンプ / 移動、#1328）。
+///
+/// アーカイブ等の読み取り専用 FS を開いていると、これらは確認ダイアログまで進んだうえで
+/// ジョブ層まで行って失敗していた。`writable`（＝カレントの可否）ではなく
+/// [`CommandContext::target_writable`] を見るのが要点で、対象の FS がアクティブペインの
+/// カレントと一致するとは限らないため——一致が確定しないフォーカス（ツリー）では
+/// `target_writable` が真のままになり、「実行できるのに押せない」を作らない。実際に書く FS で
+/// の判定は実行側（`FileOperationController` の `writable_or_warn`）が最後の砦として行う
+/// （`[keybindings]` のキーは `WM_COMMAND` を直接投げるため、ここを通らない）。
+fn needs_writable_target(ctx: &CommandContext) -> bool {
+    ctx.has_target && ctx.target_writable
 }
 /// 親フォルダーがあるときだけ有効（上へ）。
 fn needs_parent(ctx: &CommandContext) -> bool {
@@ -495,11 +523,13 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-edit-move"),
         glyph: Some(glyph::MOVE),
         accel_key: Some("accel-edit-move"),
+        // 移動は出所の削除を伴うため、読み取り専用の場所からは行えない（#1328）。同じ状況でも
+        // コピーは行えるので、そちらは `needs_target` のまま。
         aliases: &["mv"],
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_writable_target,
         checked: None,
     },
     Command {
@@ -513,7 +543,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_writable_target,
         checked: None,
     },
     Command {
@@ -527,7 +557,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_writable_target,
         checked: None,
     },
     Command {
@@ -541,7 +571,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_writable_target,
         checked: None,
     },
     Command {
@@ -557,7 +587,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_writable_target,
         checked: None,
     },
     Command {
@@ -1018,11 +1048,12 @@ pub const COMMANDS: &[Command] = &[
         menu_key: None,
         glyph: None,
         accel_key: None,
+        // 複製先は対象と同じフォルダーなので、対象を書ける場所かどうかがそのまま可否になる（#1328）。
         aliases: &["dup", "clone"],
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_writable_target,
         checked: None,
     },
     Command {
@@ -1119,11 +1150,12 @@ pub const COMMANDS: &[Command] = &[
         menu_key: None,
         glyph: None,
         accel_key: None,
+        // タイムスタンプの変更は対象そのものへの書き込み（#1328）。
         aliases: &["mtime", "date"],
         in_palette: true,
         scope: Scope::List,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_writable_target,
         checked: None,
     },
     Command {
@@ -2223,6 +2255,7 @@ mod tests {
             has_target: true,
             has_items: true,
             writable: true,
+            target_writable: true,
             has_parent: true,
             clipboard_has_files: true,
             has_real_dest: true,
@@ -2445,24 +2478,88 @@ mod tests {
         }
     }
 
+    /// 対象そのものを書き換えるコマンドは、その対象を書ける場所でだけ有効（#1328）。
+    ///
+    /// アーカイブ（読み取り専用 FS）をコンテンツペインで開いているときの状態を作る——
+    /// `command_context` はこのフォーカスで `target_writable` に `writable` を流す。
     #[test]
-    fn read_only_pane_blocks_new_folder_and_paste() {
-        // アーカイブ等の読み取り専用ペインでも、対象があるコマンドは塞がない。カレントへ
-        // 直接書き込む新規フォルダーと貼り付け（#873）だけが確実に不可能。
+    fn read_only_target_blocks_write_commands() {
         let ctx = CommandContext {
             writable: false,
+            target_writable: false,
             ..full()
         };
+        // カレントへ直接書くもの（#873 の貼り付け・新規フォルダー / ファイル）。
         assert!(!enabled(menu::IDM_DIR_NEW, &ctx));
+        assert!(!enabled(menu::IDM_FILE_NEW, &ctx));
         assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
+        // 対象そのものを消す／書き換えるもの。
+        for id in [
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_BATCH_RENAME,
+            menu::IDM_FILE_DUPLICATE,
+            menu::IDM_FILE_TIMESTAMP,
+            // 移動は出所の削除を伴うので不可。
+            menu::IDM_EDIT_MOVE,
+        ] {
+            assert!(!enabled(id, &ctx), "id={id} should be disabled");
+        }
+        // 読み取り専用の場所から**取り出す**操作と、書き込みを伴わない操作は塞がない。
         for id in [
             menu::IDM_EDIT_COPY,
-            menu::IDM_EDIT_MOVE,
-            menu::IDM_EDIT_DELETE,
-            menu::IDM_EDIT_RENAME,
+            menu::IDM_CLIPBOARD_COPY,
             menu::IDM_FILE_PROPERTIES,
+            menu::IDM_FILE_EXTRACT,
         ] {
             assert!(enabled(id, &ctx), "id={id} should stay enabled");
+        }
+    }
+
+    /// 対象の FS が確定しないフォーカス（ツリー）では、読み取り専用のペインを開いていても
+    /// 対象を書き換えるコマンドを塞がない（#1328）。
+    ///
+    /// `command_context` はこのとき `target_writable` を真のまま通す。ツリーの対象は
+    /// アクティブペインとは別の場所を指しうるため——ここを `writable` で絞ると、アーカイブを
+    /// 開いたままツリーのローカルフォルダーを消す、という正当な操作まで潰れる。実際に書く FS
+    /// での判定は実行側（`writable_or_warn`）が受け持つ。
+    #[test]
+    fn read_only_pane_keeps_write_commands_when_target_is_elsewhere() {
+        let ctx = CommandContext {
+            writable: false,
+            target_writable: true,
+            ..full()
+        };
+        for id in [
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_BATCH_RENAME,
+            menu::IDM_FILE_DUPLICATE,
+            menu::IDM_EDIT_MOVE,
+        ] {
+            assert!(enabled(id, &ctx), "id={id} should stay enabled");
+        }
+        // カレントへ書くものは `writable` を見るので、こちらは塞がったまま。
+        assert!(!enabled(menu::IDM_DIR_NEW, &ctx));
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
+    }
+
+    /// 対象が無ければ、書き込み可能な場所でも対象を書き換えるコマンドは無効（#1328）。
+    /// `target_writable` を足したことで `has_target` の判定が抜けていないことを固定する。
+    #[test]
+    fn write_commands_still_need_a_target() {
+        let ctx = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        for id in [
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_FILE_DUPLICATE,
+            menu::IDM_EDIT_MOVE,
+        ] {
+            assert!(!enabled(id, &ctx), "id={id} should be disabled");
         }
     }
 

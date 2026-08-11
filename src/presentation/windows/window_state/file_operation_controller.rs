@@ -836,6 +836,109 @@ mod tests {
         assert_eq!(names, vec!["real_name.txt".to_string()]);
     }
 
+    /// アクティブペインのカレントを読み取り専用 FS（アーカイブ相当）に差し替える。
+    fn make_pane_read_only(state: &mut WindowState) {
+        use crate::tests::mocks::MockReadOnlyFs;
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+    }
+
+    /// 1 件選択された状態のリストを、読み取り専用ペインに用意する（#1328 のガード検証用）。
+    fn read_only_pane_with_selection() -> (WindowState, Arc<MockDialogService>) {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(single_selected_lv("test.txt", "C:\\test.txt"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        make_pane_read_only(&mut state);
+        (state, dialog_service)
+    }
+
+    /// 読み取り専用の場所（アーカイブ等）の削除は、**確認ダイアログを出す前**に弾くこと（#1328）。
+    ///
+    /// ガードが無いと「削除しますか」に答えたあとでジョブ層まで進み、`Unsupported` の I/O エラーで
+    /// 落ちていた。「はい」を積んだうえでダイアログが 1 度も開かないことを見る——戻り値が消費
+    /// されずに残っていることが、開いていない証拠になる。
+    #[test]
+    fn read_only_fs_blocks_delete_before_the_confirm_dialog() {
+        let (mut state, dialog_service) = read_only_pane_with_selection();
+        dialog_service.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            dialog_service
+                .delete_confirm_names
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "確認ダイアログを開いてはいけない"
+        );
+        assert!(
+            !dialog_service
+                .delete_confirm_results
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "積んだ戻り値が消費されていない＝ダイアログは開いていない"
+        );
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    /// 恒久削除（#862）も同じく確認ダイアログの前で弾くこと（#1328）。取り返しがつかない側の
+    /// 入口だけガードが抜ける、を防ぐ。
+    #[test]
+    fn read_only_fs_blocks_permanent_delete_before_the_confirm_dialog() {
+        let (mut state, dialog_service) = read_only_pane_with_selection();
+        dialog_service.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths_permanently(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+        );
+
+        assert!(
+            dialog_service
+                .delete_confirm_names
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "確認ダイアログを開いてはいけない"
+        );
+    }
+
+    /// 読み取り専用の場所の名前の変更も、**ダイアログを出す前**に弾くこと（#1328）。
+    #[test]
+    fn read_only_fs_blocks_rename_before_the_dialog() {
+        let (mut state, dialog_service) = read_only_pane_with_selection();
+        dialog_service.push_rename_result(Some("renamed.txt".to_string()));
+
+        FileOperationController::handle_rename_path(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            dialog_service.rename_calls.lock().unwrap().is_empty(),
+            "リネームダイアログを開いてはいけない"
+        );
+    }
+
+    /// 新規フォルダーも、**名前を訊くダイアログを出す前**に弾くこと（#1328）。
+    ///
+    /// メニュー・コマンドバーは `needs_writable` でグレーになるが、`[keybindings]` で割り当てた
+    /// キーは `WM_COMMAND` を直接投げてここへ来る。
+    #[test]
+    fn read_only_fs_blocks_new_folder_before_the_input_dialog() {
+        let (mut state, dialog_service) = read_only_pane_with_selection();
+        dialog_service.push_input_result(Some("newdir".to_string()));
+
+        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "入力ダイアログを開いてはいけない"
+        );
+    }
+
     #[test]
     fn test_handle_rename_success() {
         let (mut state, dialog_service, _fs) = setup_test_state();
