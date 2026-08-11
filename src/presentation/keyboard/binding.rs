@@ -49,8 +49,8 @@ use crate::presentation::command_registry;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_END, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
-    VK_PRIOR, VK_RIGHT, VK_SPACE,
+    VK_DELETE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RIGHT, VK_SPACE,
 };
 
 /// フォーカス文脈と一覧の見出し。定義はコマンド定義と同居させてある（#1530）ので、
@@ -130,7 +130,7 @@ const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
 /// スコープ規則（#878 の忠実再現）:
 /// - **Any**: 実行先がフォーカス依存で対象を選ぶ、またはフォーカス非依存のコマンド。
 /// - **List**: リストフォーカス時のみ。ツリーでは横取りされるが未束縛のため no-op（現状の
-///   「握り潰し」と等価）。`Space` / `Home` / `End` はツリーでブロックされる現状に対応。
+///   「握り潰し」と等価）。`Space` / `Home` はツリーでブロックされる現状に対応。
 /// - **Tree**: ツリーフォーカス時のみで、リストとは別動作（`I` / `A` / `T`）。
 pub const BINDINGS: &[Binding] = &[
     // ===== フォーカス非依存（Any）=====
@@ -248,20 +248,16 @@ pub const BINDINGS: &[Binding] = &[
         Scope::List,
         menu::IDM_SELECT_ALL_TOGGLE,
     ),
-    // パターン一括マーク（#860）。`G` で入力、`End` は直前パターンのトグル、`Shift+Home` は反転。
-    // `Shift+Home` は明示束縛が必須で、無いと shift フォールバックで `Home`（全マークトグル）へ落ちる。
-    // `End` は旧 `IDM_NAV_END_RESERVED`（抑止のみの予約）を置き換える。List 専用なのでツリーでは
-    // 未束縛だが、`intercept_in_view` は scope を見ないため既定の末尾移動の抑止は保たれる。
+    // パターン一括マーク（#860）。`G` で入力、`Shift+Home` は反転。`Shift+Home` は明示束縛が
+    // 必須で、無いと shift フォールバックで `Home`（全マークトグル）へ落ちる。
+    //
+    // 直前パターンのトグル（`mark-pattern-toggle`）とフォルダ比較マーク（`compare-mark`、#861）
+    // は #1525 で既定キー（`End` / `W`）を手放した。どちらも「`G` で確定した直後だけ意味を持つ」
+    // 「2 ペイン表示のときだけ効く」と発動条件が狭く、単押し英数字を占める頻度に見合わないと
+    // #1379 の棚卸しで判断した。常設の入口は編集メニューとコマンドパレットで、`[keybindings]`
+    // からは `mark-pattern-toggle` / `compare-mark` として割り当て直せる（#1530）。
     b(Chord::plain(KEY_G), Scope::List, menu::IDM_MARK_PATTERN),
-    b(
-        Chord::plain(VK_END.0),
-        Scope::List,
-        menu::IDM_MARK_PATTERN_TOGGLE,
-    ),
     b(Chord::shift(VK_HOME.0), Scope::List, menu::IDM_MARK_INVERT),
-    // フォルダ比較マーク（#861）。逆ペインとの差分をまとめてマークする。List 専用
-    // （ツリーには比較相手にあたる「逆ペイン」が無い）。
-    b(Chord::plain(KEY_W), Scope::List, menu::IDM_COMPARE_MARK),
     b(Chord::plain(KEY_E), Scope::List, menu::IDM_FILE_EDIT),
     b(Chord::plain(KEY_I), Scope::List, menu::IDM_FILE_INFO),
     b(Chord::plain(KEY_A), Scope::List, menu::IDM_FILE_PROPERTIES),
@@ -534,6 +530,9 @@ pub fn intercept_alt_in_view(vkey: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `End` は #1525 で既定束縛を失ったので本体からは参照しない。素通しへ回ったことを固定する
+    // テストだけが使う。
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
 
     #[test]
     fn plain_command_keys_resolve_in_both_scopes() {
@@ -638,12 +637,11 @@ mod tests {
         );
     }
 
-    /// パターン一括マーク（#860）。`G` / `End` / `Shift+Home` はリスト専用で、ツリーでは未束縛。
+    /// パターン一括マーク（#860）。`G` / `Shift+Home` はリスト専用で、ツリーでは未束縛。
     #[test]
     fn mark_keys_are_bound_in_the_list_scope_only() {
         for (chord, id) in [
             (Chord::plain(KEY_G), menu::IDM_MARK_PATTERN),
-            (Chord::plain(VK_END.0), menu::IDM_MARK_PATTERN_TOGGLE),
             (Chord::shift(VK_HOME.0), menu::IDM_MARK_INVERT),
         ] {
             assert_eq!(command_for(chord, Scope::List), Some(id));
@@ -651,14 +649,25 @@ mod tests {
         }
     }
 
-    /// フォルダ比較マーク（#861）。`W` はリスト専用（ツリーには比較相手の逆ペインが無い）。
     #[test]
-    fn compare_mark_key_is_bound_in_the_list_scope_only() {
-        assert_eq!(
-            command_for(Chord::plain(KEY_W), Scope::List),
-            Some(menu::IDM_COMPARE_MARK)
-        );
-        assert_eq!(command_for(Chord::plain(KEY_W), Scope::Tree), None);
+    fn low_frequency_mark_commands_have_no_default_binding() {
+        // 直前パターンのトグルとフォルダ比較マークは #1525 で既定キー（`End` / `W`）を手放した。
+        // レジストリには居るので `[keybindings]` から割り当て直せる（そちらは
+        // `every_registry_command_can_be_bound` が全件で担保する）。ここは
+        // `path_copy_commands_have_no_default_binding` と同じく「既定表へ戻っていないこと」だけを見る。
+        for command in [menu::IDM_MARK_PATTERN_TOGGLE, menu::IDM_COMPARE_MARK] {
+            assert!(
+                !BINDINGS.iter().any(|b| b.command == command),
+                "コマンド {command} に既定キーが復活している"
+            );
+        }
+        // 元のキーは両 scope で未束縛。`W` は英字なのでリストでは消費のみ（タイプアヘッド抑止）、
+        // ツリーでは素通しになる（`handlers/` の routing table が固定）。
+        for chord in [Chord::plain(VK_END.0), Chord::plain(KEY_W)] {
+            for scope in [Scope::List, Scope::Tree] {
+                assert_eq!(command_for(chord, scope), None);
+            }
+        }
     }
 
     /// `Shift+Home`（マーク反転）は明示束縛。無いと shift フォールバックで `Home`
@@ -675,11 +684,14 @@ mod tests {
         );
     }
 
-    /// `End` はリスト専用束縛になったが、横取り判定は scope を見ないため、ツリーでも
-    /// コントロール既定の末尾移動は抑止されたまま（旧 `IDM_NAV_END_RESERVED` の役割）。
+    /// `End` は #1525 で束縛を手放したので横取りされない＝リスト / ツリーとも**コントロール
+    /// 既定の末尾移動へ戻る**。`Home` は `select-all-toggle` の束縛が残るため横取りされたまま
+    /// で、先頭 / 末尾は非対称になる（#1379 で `Home` 側は現状維持と決めた。先頭 / 末尾移動の
+    /// 整備は #1390）。
     #[test]
-    fn end_is_still_intercepted_in_the_view() {
-        assert!(intercept_in_view(VK_END.0));
+    fn end_falls_through_to_the_control_but_home_does_not() {
+        assert!(!intercept_in_view(VK_END.0));
+        assert!(intercept_in_view(VK_HOME.0));
     }
 
     /// 履歴の戻る / 進む（#1037）。`Alt+←` / `Alt+→` はフォーカス非依存で、修飾なしの
@@ -936,13 +948,13 @@ mod tests {
             KEY_1,
             VK_SPACE.0,
             VK_HOME.0,
-            VK_END.0,
             VK_DELETE.0,
         ] {
             assert!(intercept_in_view(key), "key {key:#x} should be intercepted");
         }
-        // Ctrl 専用のタブ操作キー（単独押下）は横取りしない。
-        for key in [VK_PRIOR.0, VK_NEXT.0] {
+        // Ctrl 専用のタブ操作キー（単独押下）は横取りしない。既定キーを手放した `End` / `W`
+        // （#1525）も同じく素通しで、コントロール既定（末尾移動 / タイプアヘッド）へ戻る。
+        for key in [VK_PRIOR.0, VK_NEXT.0, VK_END.0, KEY_W] {
             assert!(!intercept_in_view(key), "key {key:#x} must pass through");
         }
     }

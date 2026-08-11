@@ -94,7 +94,7 @@ pub fn should_handle_in_tree_view(
 mod tests {
     use super::*;
     // 束縛テーブル導出後は本体で参照しないが、テストのアサーションで使う VK。
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_SPACE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_SPACE};
 
     #[test]
     fn test_is_navigation_key() {
@@ -152,9 +152,12 @@ mod tests {
 
     #[test]
     fn test_should_handle_in_list_view_key_end() {
-        // End は NextFiler のキーバインドとして横取りする（予約キー）。
-        // ItemListView の既定（末尾移動）には到達させない。
-        assert!(should_handle_in_list_view(VK_END.0, false, false, false));
+        // End は #1525 で既定束縛（直前パターンのマークをトグル）を手放したので横取りしない。
+        // ItemListView / ツリーの既定（末尾へ移動）へ素通しする。`Home` は
+        // `select-all-toggle` の束縛が残るため横取りされたままで、先頭 / 末尾は非対称。
+        assert!(!should_handle_in_list_view(VK_END.0, false, false, false));
+        assert!(!should_handle_in_tree_view(VK_END.0, false, false, false));
+        assert!(should_handle_in_list_view(VK_HOME.0, false, false, false));
     }
 
     #[test]

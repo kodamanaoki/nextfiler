@@ -112,7 +112,7 @@ impl ItemListView {
         self.with_matcher(pattern, ItemListController::on_mark_by_pattern);
     }
 
-    /// パターンに該当する行のチェックをトグルする（#860、`End`）。該当が全てチェック済みなら
+    /// パターンに該当する行のチェックをトグルする（#860、`mark-pattern-toggle`）。該当が全てチェック済みなら
     /// 解除、そうでなければ付与。`pattern` が空白のみなら何もしない。
     pub fn toggle_mark_by_pattern(&self, pattern: &str) {
         self.with_matcher(pattern, ItemListController::on_toggle_mark_by_pattern);
@@ -139,7 +139,7 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 逆ペインとの比較で `criteria` に該当する行をまとめてチェックする（#861、`W`）。
+    /// 逆ペインとの比較で `criteria` に該当する行をまとめてチェックする（#861、`compare-mark`）。
     /// 既存のチェックは保持する（付与は加算的）。
     pub fn mark_by_compare(&self, other: &FolderIndex, criteria: CompareCriteria) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {

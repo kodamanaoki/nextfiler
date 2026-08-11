@@ -179,13 +179,6 @@ mod tests {
                 "Home = 全マークトグル",
             ),
             (
-                VK_END.0,
-                false,
-                false,
-                Outcome::Forward(VK_END.0),
-                "End = 直前パターンのトグル",
-            ),
-            (
                 VK_F2.0,
                 false,
                 false,
@@ -285,6 +278,20 @@ mod tests {
                 false,
                 Outcome::Swallow,
                 "未束縛の英字は消費のみ（ListView 組み込みタイプアヘッドの抑止）",
+            ),
+            (
+                KEY_W,
+                false,
+                false,
+                Outcome::Swallow,
+                "W も #1525 で既定キーを手放して未束縛の英字になった（ツリーでは素通し）",
+            ),
+            (
+                VK_END.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "End も #1525 で束縛を手放し、リストの既定（末尾へ移動）へ戻った",
             ),
             (
                 VK_F6.0,
