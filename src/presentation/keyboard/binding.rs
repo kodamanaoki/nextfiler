@@ -971,10 +971,10 @@ mod tests {
     fn path_copy_commands_have_no_default_binding() {
         // パス / 名前 / フォルダーパスのコピー（#863）はメニュー・パレット専用。
         //
-        // `V` / `Shift+V` は #855 でビューアへ明け渡した。既定キーは無いが、カタログには
-        // 残っているので `[keybindings]` で好きな chord へ割り当て直せる（そちらは
-        // catalog_entries_point_at_real_commands と `catalog_names_documented_in_example`
-        // が担保する）。ここは「既定表へ戻っていないこと」だけを見る。
+        // `V` / `Shift+V` は #855 でビューアへ明け渡した。既定キーは無いが、レジストリに
+        // 居るので `[keybindings]` で好きな chord へ割り当て直せる（そちらは
+        // `every_registry_command_can_be_bound` が担保する）。`copy-parent-path` は #1530 まで
+        // カタログ非掲載で割当もできなかった。ここは「既定表へ戻っていないこと」だけを見る。
         for command in [
             menu::IDM_COPY_PATH,
             menu::IDM_COPY_NAME,

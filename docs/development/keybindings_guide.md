@@ -257,8 +257,9 @@ dispatch_commands! {
 
 ユーザーへ表示する文字列は Fluent ファイル（`assets/i18n/{en,ja}/nextfiler.ftl`）へ追加し、
 `crate::fl!("...")` で参照します。`src/presentation/command_registry.rs` の `COMMANDS` への
-登録は**任意ではありません**——一意なコマンド名（#1355）とショートカット一覧の表示名がここに
-しか無いためで、`in_palette` はパレットに載せるかどうかだけを決めます。
+登録は**任意ではありません**（順序としてはステップ 3 より前に済ませます）——一意なコマンド名
+（#1355）・ショートカット一覧の表示名・`scope` / `category`（#1530）がここにしか無いためで、
+`in_palette` はパレットに載せるかどうかだけを決めます。
 
 ---
 
@@ -277,8 +278,10 @@ dispatch_commands! {
 - 起動時に [`binding::init_from_config`](../../src/presentation/keyboard/binding.rs) が
   `merge::build_effective` で既定表へ config を重ね、実効表を `OnceLock` へ格納します。
   `command_for` / `intercept_in_view` はこの実効表（未初期化時は `BINDINGS`）を引きます。
-- chord 文字列の書式とコマンド名一覧は [`config.toml.example`](../../config.toml.example) と
-  [keyboard.md](../specs/operations/keyboard.md#キーバインディングのカスタマイズ41) を参照。
+- chord 文字列の書式は [`config.toml.example`](../../config.toml.example) と
+  [keyboard.md](../specs/operations/keyboard.md#キーバインディングのカスタマイズ41)、
+  値に書けるコマンド名の一覧は [commands.md](../specs/operations/commands.md) を参照
+  （#1530 以降は**全コマンド**が対象）。
 - 不正なコマンド名・パース不能な chord・予約キーへの割当は `log::warn!` してスキップし、
   既定へフォールバックします（起動は妨げません）。
 - ホットリロードは無く、変更は再起動で反映されます。
