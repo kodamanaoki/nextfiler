@@ -118,7 +118,7 @@ impl Chord {
 }
 
 /// 1 束縛: chord × フォーカス文脈 → Command ID（`menu::IDM_*`）。
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Binding {
     pub chord: Chord,
     pub scope: Scope,
@@ -560,13 +560,33 @@ fn table() -> &'static [Binding] {
     effective()
 }
 
+/// `[keybindings]` が名指ししたユーザー定義コマンドのエイリアス（#1344）。slot 順。
+///
+/// [`RESOLVED`] と対で [`init_from_config`] が設定する。押下時の解決に使う
+/// （[`user_command_alias`]）。
+static USER_ALIASES: OnceLock<Vec<String>> = OnceLock::new();
+
 /// 起動時に `config.toml` の `[keybindings]` を既定へ重ね、実効束縛表を確定する（#41）。
 ///
 /// [`main`](crate) の config ロード直後に 1 度だけ呼ぶ。2 度目以降の呼び出しは無視される
 /// （[`OnceLock`] のため）。マージ結果の警告は [`merge::build_effective`] が `log::warn!` する。
 pub fn init_from_config(config: &AppConfig) {
-    let table = merge::build_effective(config);
+    let merge::Effective {
+        table,
+        user_aliases,
+    } = merge::build_effective(config);
     let _ = RESOLVED.set(table);
+    let _ = USER_ALIASES.set(user_aliases);
+}
+
+/// 名指し帯（[`menu::USER_ALIAS_CMD_FIRST`]）の id から、`[keybindings]` に書かれていた
+/// ユーザー定義コマンドのエイリアスを引く（#1344）。帯の外の id は `None`。
+///
+/// **ここが返すのはエイリアス文字列までで、どの登録かは決めない。** 実行側がその時点の
+/// 設定から引き直すことで、設定ダイアログでの並べ替えに追随する。
+pub fn user_command_alias(command: usize) -> Option<&'static str> {
+    let slot = menu::user_alias_cmd_slot(command)?;
+    USER_ALIASES.get()?.get(slot).map(String::as_str)
 }
 
 /// `chord` の完全一致を、`scope` 専用 → `Any` の順で、与えられた束縛表から引く。

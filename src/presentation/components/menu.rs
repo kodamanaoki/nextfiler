@@ -443,6 +443,36 @@ pub fn tag_cmd_index(id: usize) -> Option<usize> {
 /// 帯に載せられるタグの最大件数（#1317）。
 pub const TAG_CMD_CAPACITY: usize = TAG_CMD_LAST - TAG_CMD_FIRST + 1;
 
+/// `[keybindings]` からユーザー定義コマンドを名指しした束縛に貸し出す id 帯の先頭（#1344）。
+///
+/// **[`USER_CMD_FIRST`] を流用してはならない。** あちらは `config.user_commands()` の並び順
+/// index で、設定ダイアログで登録を並べ替えれば同じ index が別の登録を指す。束縛表は起動時に
+/// 1 度作って据え置く（[`binding::init_from_config`] は `OnceLock`）ので、並び順 index を
+/// 焼き込むと**並べ替えた瞬間にキーが別のコマンドを起動する**。
+///
+/// そこでこの帯が指すのは登録そのものではなく、`[keybindings]` が名指しした
+/// **エイリアス文字列の slot** である。押下時に slot → エイリアス → その時点の
+/// `config.user_commands()` と解決するため、並べ替えでも指す先が変わらない。`[keybindings]`
+/// 自体は再起動しないと読み直されないので、slot の並びはセッション中不変である。
+///
+/// 帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
+///
+/// [`binding::init_from_config`]: crate::presentation::keyboard::binding::init_from_config
+pub const USER_ALIAS_CMD_FIRST: usize = 0x4000;
+/// ユーザー定義コマンド名指し帯の末尾（64 枠）。名指しできる登録の上限
+/// （[`USER_CMD_CAPACITY`]）と同じ広さで足りる。
+pub const USER_ALIAS_CMD_LAST: usize = USER_ALIAS_CMD_FIRST + 0x3F;
+
+/// コマンド id がユーザー定義コマンド名指し帯に属するなら、その slot を返す（#1344）。
+pub fn user_alias_cmd_slot(id: usize) -> Option<usize> {
+    (USER_ALIAS_CMD_FIRST..=USER_ALIAS_CMD_LAST)
+        .contains(&id)
+        .then(|| id - USER_ALIAS_CMD_FIRST)
+}
+
+/// 帯に載せられる名指し束縛の最大件数（#1344）。
+pub const USER_ALIAS_CMD_CAPACITY: usize = USER_ALIAS_CMD_LAST - USER_ALIAS_CMD_FIRST + 1;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {
@@ -741,6 +771,11 @@ mod tests {
             ),
             ("ユーザー定義外部コマンド帯", USER_CMD_FIRST, USER_CMD_LAST),
             ("タグ帯", TAG_CMD_FIRST, TAG_CMD_LAST),
+            (
+                "ユーザー定義コマンド名指し帯",
+                USER_ALIAS_CMD_FIRST,
+                USER_ALIAS_CMD_LAST,
+            ),
         ];
 
         for &(band, first, last) in &bands {
@@ -813,6 +848,29 @@ mod tests {
         assert_eq!(user_cmd_index(IDM_TOOLS_USER_COMMANDS), None);
         assert_eq!(user_cmd_index(SHELLNEW_CMD_FIRST), None);
         assert_eq!(user_cmd_index(TAG_CMD_FIRST), None);
+        // 名指し帯（#1344）は「並び順 index」ではなく「エイリアスの slot」なので、
+        // 取り違えると並べ替え耐性のある側と無い側が入れ替わる。
+        assert_eq!(user_cmd_index(USER_ALIAS_CMD_FIRST), None);
+    }
+
+    /// ユーザー定義コマンド名指し帯（#1344）も id ↔ slot が往復すること。
+    ///
+    /// この帯だけは index ではなく**エイリアスの slot** を運ぶ。ずれると「割り当てたキーが
+    /// 別のユーザーコマンドを起動する」形で現れる——並び順に依存しない仕組みを入れた当の
+    /// 目的が失われるので、境界を明示的に押さえる。
+    #[test]
+    fn user_alias_cmd_slot_round_trips() {
+        assert_eq!(user_alias_cmd_slot(USER_ALIAS_CMD_FIRST), Some(0));
+        assert_eq!(
+            user_alias_cmd_slot(USER_ALIAS_CMD_LAST),
+            Some(USER_ALIAS_CMD_CAPACITY - 1)
+        );
+        assert_eq!(user_alias_cmd_slot(USER_ALIAS_CMD_FIRST - 1), None);
+        assert_eq!(user_alias_cmd_slot(USER_ALIAS_CMD_LAST + 1), None);
+        assert_eq!(user_alias_cmd_slot(IDM_TOOLS_USER_COMMANDS), None);
+        assert_eq!(user_alias_cmd_slot(USER_CMD_FIRST), None);
+        assert_eq!(user_alias_cmd_slot(TAG_CMD_FIRST), None);
+        assert_eq!(user_alias_cmd_slot(SHELLNEW_CMD_FIRST), None);
     }
 
     /// 一覧が空でない（マクロの展開が壊れていない）ことの番人。上の 2 テストは

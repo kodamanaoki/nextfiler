@@ -69,6 +69,11 @@ struct Launch {
 enum UserCommandBlocked {
     /// 設定に外部コマンドが 1 件も登録されていない。
     NotConfigured,
+    /// `[keybindings]` が名指ししたエイリアスの登録がもう無い（#1344）。
+    ///
+    /// 起動後に設定ダイアログでその登録を消した／エイリアスを書き換えた場合に起こる。
+    /// 黙って何もしないと「キーが効かなくなった」としか見えないので、理由を出す。
+    UnknownAlias,
     /// 対象がローカルの実体ではない（クラウド／アーカイブ／疑似 FS／ごみ箱）。
     /// マクロを使わない登録（アプリを起動するだけ）はここで止めない。
     NotLocal,
@@ -189,6 +194,32 @@ impl UserCommandController {
         }
         let offset = state.ui.theme_state.theme.scale(8);
         (rect.left + offset, rect.top + offset)
+    }
+
+    /// エイリアスで名指しされた登録を起動する（#1344、`[keybindings]` からの経路）。
+    ///
+    /// **index ではなくエイリアスで受け取るのが肝**。実効束縛表は起動時に 1 度作って据え置く
+    /// ため、そこへ並び順 index を焼き込むと、設定ダイアログで登録を並べ替えた瞬間に同じキーが
+    /// 別のコマンドを起動する。ここでその時点の設定から引き直すことで並べ替えに追随する。
+    ///
+    /// 引き当ては [`user_entries::find_by_alias`] を通す——パレットに出ないエイリアス
+    /// （内蔵と衝突・語形不正）がキーからだけ効く、という食い違いを作らないため。
+    ///
+    /// [`user_entries::find_by_alias`]: crate::presentation::command_registry::user_entries::find_by_alias
+    pub fn run_by_alias(state: &mut WindowState, alias: &str) {
+        match Self::alias_target(state, alias) {
+            Some(index) => Self::run_by_index(state, index),
+            None => Self::warn(state, UserCommandBlocked::UnknownAlias),
+        }
+    }
+
+    /// エイリアスが指す登録の index。プロセスは起動しない（[`run_by_alias`] の判定部分）。
+    ///
+    /// [`run_by_alias`]: Self::run_by_alias
+    fn alias_target(state: &WindowState, alias: &str) -> Option<usize> {
+        use crate::presentation::command_registry::user_entries;
+
+        user_entries::find_by_alias(&Self::config(state), alias).map(|entry| entry.index)
     }
 
     /// 帯 id から戻した index の登録を起動する（ポップアップ選択と `WM_COMMAND` の共通経路）。
@@ -339,6 +370,7 @@ impl UserCommandController {
 
         let message = match reason {
             UserCommandBlocked::NotConfigured => crate::fl!("toast-user-command-not-configured"),
+            UserCommandBlocked::UnknownAlias => crate::fl!("toast-user-command-unknown-alias"),
             UserCommandBlocked::NotLocal => crate::fl!("toast-user-command-local-only"),
             UserCommandBlocked::Missing(command_macro) => crate::fl!(
                 "toast-user-command-missing-value",
@@ -378,6 +410,7 @@ mod tests {
     fn entry(name: &str, program: &str, args: &str) -> UserCommandConfig {
         UserCommandConfig {
             name: Some(name.to_string()),
+            alias: None,
             program: Some(program.to_string()),
             args: (!args.is_empty()).then(|| args.to_string()),
             working_dir: None,
@@ -505,6 +538,59 @@ mod tests {
         );
     }
 
+    // ===== エイリアスによる名指し（#1344）=====
+
+    fn aliased(name: &str, alias: &str) -> UserCommandConfig {
+        UserCommandConfig {
+            alias: Some(alias.to_string()),
+            ..entry(name, "tool.exe", "")
+        }
+    }
+
+    /// **並べ替えても同じ登録が起動する**（#1344 の要）。
+    ///
+    /// キーの束縛値が並び順 index だと、設定ダイアログで登録を入れ替えた瞬間に別のコマンドが
+    /// 起動する。エイリアスから引き直す経路が index の変化を吸収することを、index の差が
+    /// 実際に出る並びで確かめる。
+    #[test]
+    fn an_alias_follows_the_registration_across_a_reorder() {
+        let mut state = local_state();
+
+        set_user_commands(
+            &mut state,
+            vec![aliased("差分", "winmerge"), aliased("端末", "term")],
+        );
+        assert_eq!(
+            UserCommandController::alias_target(&state, "winmerge"),
+            Some(0)
+        );
+
+        // 並べ替え: winmerge は index 1 へ動く。
+        set_user_commands(
+            &mut state,
+            vec![aliased("端末", "term"), aliased("差分", "winmerge")],
+        );
+        assert_eq!(
+            UserCommandController::alias_target(&state, "winmerge"),
+            Some(1)
+        );
+    }
+
+    /// エイリアスの登録が消えていれば起動しない（トーストで知らせる側へ倒す）。
+    #[test]
+    fn a_removed_alias_resolves_to_nothing() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![aliased("端末", "term")]);
+
+        assert_eq!(
+            UserCommandController::alias_target(&state, "winmerge"),
+            None
+        );
+        // 内蔵と衝突するエイリアスは登録があっても引けない（パレットと同じ判定）。
+        set_user_commands(&mut state, vec![aliased("横取り", "copy")]);
+        assert_eq!(UserCommandController::alias_target(&state, "copy"), None);
+    }
+
     /// カーソル行・チェック項目・カレント・逆ペインがマクロの値になる（#867）。
     #[test]
     fn macro_values_come_from_the_current_selection() {
@@ -598,6 +684,7 @@ mod tests {
             &mut state,
             vec![UserCommandConfig {
                 name: Some("ツール".to_string()),
+                alias: None,
                 program: Some("tool.exe".to_string()),
                 args: None,
                 working_dir: Some("$D".to_string()),
@@ -662,6 +749,7 @@ mod tests {
             &mut state,
             vec![UserCommandConfig {
                 name: Some("ビルド".to_string()),
+                alias: None,
                 program: Some("build.exe".to_string()),
                 args: None,
                 working_dir: Some(r"C:\work".to_string()),

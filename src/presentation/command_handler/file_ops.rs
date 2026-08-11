@@ -1,4 +1,5 @@
 use crate::presentation::components::menu;
+use crate::presentation::keyboard::binding;
 use crate::presentation::windows::window_state::{
     NavigationController, RolesController, StatusUiController, TagController, TreeController,
     UserCommandController,
@@ -33,6 +34,13 @@ dispatch_commands! {
         // `TPM_RETURNCMD` で同期に id を受け取るが、実行はこの経路と同じ関数へ合流する。
         if let Some(index) = menu::user_cmd_index(id_val) {
             UserCommandController::run_by_index(state, index);
+            return Some(LRESULT(0));
+        }
+        // `[keybindings]` から名指しされたユーザー定義コマンド（#1344）。上の帯と違って
+        // 運ぶのは並び順 index ではなく**エイリアスの slot** で、どの登録かはここで
+        // その時点の設定から引き直す（設定ダイアログでの並べ替えに追随するため）。
+        if let Some(alias) = binding::user_command_alias(id_val) {
+            UserCommandController::run_by_alias(state, alias);
             return Some(LRESULT(0));
         }
         // ファイルタグの付与/解除（#1317）。これも固定 id ではなくタグ一覧の並び順に振った

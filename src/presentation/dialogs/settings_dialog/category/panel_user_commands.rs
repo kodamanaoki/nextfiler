@@ -163,7 +163,8 @@ impl UserCommandsPanel {
     }
 
     fn handle_add(&self, window: HWND) {
-        let Some(entry) = UserCommandEditDialog::show(window, self.h_font, None) else {
+        let taken = self.taken_aliases(None);
+        let Some(entry) = UserCommandEditDialog::show(window, self.h_font, None, taken) else {
             return;
         };
         self.entries.borrow_mut().push(entry);
@@ -178,12 +179,28 @@ impl UserCommandsPanel {
         };
         let current = self.entries.borrow().get(index).cloned();
         let Some(current) = current else { return };
-        let Some(edited) = UserCommandEditDialog::show(window, self.h_font, Some(&current)) else {
+        let taken = self.taken_aliases(Some(index));
+        let Some(edited) = UserCommandEditDialog::show(window, self.h_font, Some(&current), taken)
+        else {
             return;
         };
         self.entries.borrow_mut()[index] = edited;
         self.populate();
         self.select(index);
+    }
+
+    /// いま一覧にあるエイリアスのうち、`editing` の行を**除いた**もの（#1344）。
+    ///
+    /// 自分自身を含めると、エイリアスを変えずに引数だけ直したときに「そのエイリアスは
+    /// 別のユーザーコマンドが使っています」と拒まれる。
+    fn taken_aliases(&self, editing: Option<usize>) -> Vec<String> {
+        self.entries
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != editing)
+            .filter_map(|(_, entry)| entry.alias().map(str::to_string))
+            .collect()
     }
 
     fn handle_delete(&self) {
@@ -222,16 +239,23 @@ impl UserCommandsPanel {
     }
 }
 
-/// リストボックスに出す 1 行。表示名と実行ファイルを並べる。
+/// リストボックスに出す 1 行。表示名・エイリアス・実行ファイルを並べる。
 ///
 /// 実行ファイルも出すのは、同じ表示名で対象だけ違う登録（32bit / 64bit 版など）を
 /// 見分けられるようにするため。表示名が空の（＝ランチャーに出ない）登録は、その旨を
 /// 名前の代わりに出す——一覧から消すと「保存したのに無くなった」に見える。
+///
+/// エイリアス（#1344）は付いている登録だけ角括弧で添える。開かないと分からないと、
+/// 「どれに名前を付けたか」を確かめるのに 1 件ずつ編集ダイアログを開くことになる。
 fn list_label(entry: &UserCommandConfig) -> String {
     let name = entry
         .display_name()
         .map(str::to_string)
         .unwrap_or_else(|| crate::fl!("settings-user-commands-unnamed"));
+    let name = match entry.alias() {
+        Some(alias) => format!("{name} [{alias}]"),
+        None => name,
+    };
     match entry.program() {
         Some(program) => format!("{name}  —  {program}"),
         None => name,
@@ -303,9 +327,17 @@ mod tests {
     fn entry(name: Option<&str>, program: Option<&str>) -> UserCommandConfig {
         UserCommandConfig {
             name: name.map(str::to_string),
+            alias: None,
             program: program.map(str::to_string),
             args: None,
             working_dir: None,
+        }
+    }
+
+    fn aliased(name: &str, alias: &str, program: &str) -> UserCommandConfig {
+        UserCommandConfig {
+            alias: Some(alias.to_string()),
+            ..entry(Some(name), Some(program))
         }
     }
 
@@ -322,6 +354,11 @@ mod tests {
         assert_eq!(
             list_label(&entry(Some("差分"), Some("diff.exe"))),
             "差分  —  diff.exe"
+        );
+        // エイリアス（#1344）を付けた登録は、開かなくても一覧でそれと分かる。
+        assert_eq!(
+            list_label(&aliased("差分", "win-merge", "diff.exe")),
+            "差分 [win-merge]  —  diff.exe"
         );
         // 名前が無い登録も行としては出る（実行ファイルだけ書いた打ちかけ）。
         let unnamed = list_label(&entry(None, Some("diff.exe")));

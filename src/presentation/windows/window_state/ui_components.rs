@@ -58,6 +58,14 @@ pub struct UIComponents {
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）からコマンド ID を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。
     pub omnibar_command_results: Vec<usize>,
+    /// コマンドパレット（#42）が候補に混ぜる、名指しできるユーザー定義コマンド（#1344）。
+    ///
+    /// **パレットを開いたときに 1 度だけ**設定から解決して置く。1 打鍵ごとに解決し直すと、
+    /// `ConfigRepository::load` がそのたびに config.toml を読んで TOML を解析する
+    /// （キャッシュを持たない）——UI スレッドでのファイル I/O を打鍵ごとに走らせることになる。
+    /// スナップショットで持つのはランチャーのポップアップと同じ作法で、開いている最中に
+    /// 設定が変わっても並びが動かない利点もある。
+    pub omnibar_user_commands: Vec<crate::presentation::command_registry::user_entries::UserEntry>,
     /// コマンドバー（#677）。ツリー/リストと同じく trait object で持つ。実装は
     /// [`Toolbar`](crate::presentation::components::toolbar::Toolbar)、テストでは `MockToolbar`。
     /// 具象型のままだと、HWND を必要とする本物しか置けず、フォーカス遷移でボタン可否が
