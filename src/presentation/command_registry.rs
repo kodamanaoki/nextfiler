@@ -1751,7 +1751,13 @@ const SCORE_EXACT_ALIAS: i32 = 5000;
 /// 打つことがある。ここで両者を同じ語に畳んでおくと、どちらでも完全一致として扱える。
 /// `_` も落とすのは、`config.toml` の `[keybindings]` が #1355 以前は snake_case で書かれて
 /// いたため（`delete_permanent` を `delete-permanent` として引けるようにする）。
-fn normalized(s: &str) -> String {
+///
+/// コマンド名の同一視はパレットと設定ファイルで**同じ規則**でなければならない（片方だけ
+/// 厳格だと、パレットで通る綴りが設定ファイルでは「不明なコマンド名」になる）。そのため
+/// 旧コマンド名を引く
+/// [`binding::spec_for_name`](crate::presentation::keyboard::binding::spec_for_name) も
+/// これを使う。
+pub fn normalize_word(s: &str) -> String {
     s.to_lowercase().replace(['-', '_'], "")
 }
 
@@ -1760,9 +1766,9 @@ fn normalized(s: &str) -> String {
 /// `config.toml` の `[keybindings]`（#41）がユーザーの書いたコマンド名を引き当てるのに使う。
 /// キー割当と パレットで別々の名前を持たせないための単一の入口である（#1355）。
 pub fn by_name(name: &str) -> Option<&'static Command> {
-    let q = normalized(name);
+    let q = normalize_word(name);
     (!q.is_empty())
-        .then(|| COMMANDS.iter().find(|c| normalized(c.name) == q))
+        .then(|| COMMANDS.iter().find(|c| normalize_word(c.name) == q))
         .flatten()
 }
 
@@ -1772,12 +1778,12 @@ pub fn by_name(name: &str) -> Option<&'static Command> {
 /// 機能名（日本語）には完全一致の段を設けない——IME で打てる利点はあっても、識別子として
 /// 一意なのはコマンド名だけだからである。
 pub fn best_score(query: &str, display_name: &str, name: &str, aliases: &[&str]) -> Option<i32> {
-    let q = normalized(query);
+    let q = normalize_word(query);
     if !q.is_empty() {
-        if normalized(name) == q {
+        if normalize_word(name) == q {
             return Some(SCORE_EXACT_NAME);
         }
-        if aliases.iter().any(|a| normalized(a) == q) {
+        if aliases.iter().any(|a| normalize_word(a) == q) {
             return Some(SCORE_EXACT_ALIAS);
         }
     }
@@ -1792,7 +1798,7 @@ pub fn best_score(query: &str, display_name: &str, name: &str, aliases: &[&str])
         consider(fuzzy_score(query, t));
         // ハイフンを落とした形でも当てる。`copyp` は `copy-path` の前方一致にならないが、
         // `copypath` の前方一致にはなる（素の照合だけだと部分列の弱い一致に落ちる）。
-        let nt = normalized(t);
+        let nt = normalize_word(t);
         if nt != t {
             consider(fuzzy_score(&q, &nt));
         }
@@ -2664,7 +2670,7 @@ mod tests {
             std::collections::HashMap::new();
         for c in COMMANDS {
             for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
-                let key = normalized(word);
+                let key = normalize_word(word);
                 if let Some((prev_word, prev_key)) = owner.insert(key, (word, c.name_key)) {
                     panic!(
                         "語 '{word}'（{}）が '{prev_word}'（{prev_key}）と衝突している",

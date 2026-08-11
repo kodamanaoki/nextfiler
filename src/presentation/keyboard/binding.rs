@@ -519,14 +519,17 @@ const DEPRECATED_COMMAND_NAMES: &[(&str, usize)] = &[
 
 /// `config.toml` の `[keybindings]` に書かれたコマンド名から [`CommandSpec`] を引く（#41）。
 ///
-/// 現行のコマンド名（[`command_registry::by_name`]。区切りと大文字小文字は無視）で引き、
-/// 見つからなければ [`DEPRECATED_COMMAND_NAMES`] を見る。キー割当を持てないコマンド
-/// （[`COMMAND_CATALOG`] に無い id）は `None`——名前が実在しても scope が決まらないため。
+/// 現行のコマンド名（[`command_registry::by_name`]）で引き、見つからなければ
+/// [`DEPRECATED_COMMAND_NAMES`] を見る。どちらも区切り（`-` / `_`）と大文字小文字を無視する
+/// ——旧名を新しい綴り方に直しただけの `nav-back` のような書き方を弾かないため。
+/// キー割当を持てないコマンド（[`COMMAND_CATALOG`] に無い id）は `None`——名前が実在しても
+/// scope が決まらないため。
 pub fn spec_for_name(name: &str) -> Option<&'static CommandSpec> {
     let id = command_registry::by_name(name).map(|c| c.id).or_else(|| {
+        let q = command_registry::normalize_word(name);
         DEPRECATED_COMMAND_NAMES
             .iter()
-            .find(|(old, _)| old.eq_ignore_ascii_case(name))
+            .find(|(old, _)| command_registry::normalize_word(old) == q)
             .map(|&(_, id)| id)
     })?;
     COMMAND_CATALOG.iter().find(|s| s.command == id)
@@ -1352,7 +1355,7 @@ mod tests {
 
     // ===== 旧コマンド名の互換（#1355）=====
 
-    /// #1355 以前の設定ファイルがそのまま動く。
+    /// #1355 以前の設定ファイルがそのまま動く。区切りを打ち直した綴りも同じく引ける。
     #[test]
     fn deprecated_names_still_resolve() {
         for &(old, id) in DEPRECATED_COMMAND_NAMES {
@@ -1361,21 +1364,33 @@ mod tests {
                 Some(id),
                 "旧コマンド名 '{old}' が引けない"
             );
+            let hyphenated = old.replace('_', "-");
+            assert_eq!(
+                spec_for_name(&hyphenated).map(|s| s.command),
+                Some(id),
+                "旧コマンド名 '{hyphenated}' が引けない"
+            );
         }
     }
 
     /// 旧名が現行のコマンド名 / エイリアスを覆い隠さないこと。
     ///
     /// 旧名は現行名で引けなかったときだけ見るので優先順では負けるが、綴りが現行の語空間と
-    /// 衝突していると「旧名のつもりが別コマンド」になる。表を足すときはここで気付ける。
+    /// 衝突していると「設定ファイルとパレットで同じ語が別コマンドを指す」ことになる。
+    /// **コマンド名だけでなくエイリアスまで見る**——`info` のように旧名がそのまま現行の
+    /// エイリアスになっている語が実在するため（同じコマンドを指すぶんには問題ない）。
     #[test]
     fn deprecated_names_do_not_shadow_current_names() {
         for &(old, id) in DEPRECATED_COMMAND_NAMES {
-            if let Some(current) = command_registry::by_name(old) {
-                assert_eq!(
-                    current.id, id,
-                    "旧名 '{old}' が別コマンド '{}' の現行名と衝突している",
-                    current.name
+            let q = command_registry::normalize_word(old);
+            for c in command_registry::COMMANDS {
+                let hit = std::iter::once(c.name)
+                    .chain(c.aliases.iter().copied())
+                    .any(|w| command_registry::normalize_word(w) == q);
+                assert!(
+                    !hit || c.id == id,
+                    "旧名 '{old}' が別コマンド '{}' の語空間と衝突している",
+                    c.name
                 );
             }
         }
