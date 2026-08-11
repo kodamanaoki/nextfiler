@@ -554,6 +554,12 @@ impl FileOperationController {
         Self::handle_delete_paths_direct(state, items, window, true);
     }
 
+    /// アクティブペインの**選択**を対象に削除する。
+    ///
+    /// 対象は [`Self::get_selected_items`] 由来なので、ツリーにフォーカスがあるときの対象は
+    /// ツリーのノードで、ここで渡す `active_fs` はその対象の FS とは限らない（#1545）。
+    /// 読み取り専用ガードを効かせてよいかを [`Self::selection_target_fs_is_certain`] で判断し、
+    /// 明示 FS の経路（[`Self::handle_delete_paths_with_fs`]）とは扱いを分ける。
     pub fn handle_delete_paths_direct(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
@@ -562,7 +568,8 @@ impl FileOperationController {
     ) {
         let active_fs =
             state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
-        Self::handle_delete_paths_with_fs(state, items, active_fs, window, permanent);
+        let fs_is_target = Self::selection_target_fs_is_certain(state);
+        Self::delete_paths_inner(state, items, active_fs, window, permanent, fs_is_target);
     }
 
     /// 削除する FS を**明示して**削除する。
@@ -571,12 +578,30 @@ impl FileOperationController {
     /// 現在 FS を使うが、対象を集めてから削除するまでに時間が空く経路（重複ファイル検索 #879 の
     /// 走査 → 結果ダイアログ）では、その間にペインが別の場所（別 FS）へ移りうる。集めたときの
     /// FS で消さなければ、別の FS に対して同じパスを消しにいくことになる。
+    ///
+    /// `active_fs` は呼び出し側が対象そのものの FS として渡すので、読み取り専用ガード（#1328）は
+    /// **フォーカスに関係なく必ず適用する**。ここを選択由来の入口と同じ扱いにすると、走査中に
+    /// ユーザーがツリーへフォーカスを移しただけで判定が抜け、読み取り専用 FS の重複結果で
+    /// 「確認ダイアログのあとにジョブが失敗する」#1328 の症状が戻る（PR #1543 レビュー指摘）。
     pub fn handle_delete_paths_with_fs(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
         permanent: bool,
+    ) {
+        Self::delete_paths_inner(state, items, active_fs, window, permanent, true);
+    }
+
+    /// 削除の実体。`fs_is_target` は `active_fs` が**対象そのものの FS だと言い切れるか**で、
+    /// 読み取り専用ガード（#1328）を適用するかどうかを決める。判断は呼び出し口が持つ。
+    fn delete_paths_inner(
+        state: &mut WindowState,
+        items: Vec<(PathBuf, String)>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        window: HWND,
+        permanent: bool,
+        fs_is_target: bool,
     ) {
         // `..`（`ParentDir`）を落とす。`..` の `FileItem` は **path が親フォルダー自身**なので、
         // 通すとカレントの親フォルダーを削除してしまう。選択経由の対象は
@@ -592,13 +617,9 @@ impl FileOperationController {
         }
 
         // 読み取り専用の場所（アーカイブ等）では消せない（#1328）。**確認ダイアログより前**に
-        // 弾く——通してしまうと「削除しますか」に答えたあとでジョブが失敗する。
-        //
-        // ツリーフォーカス時は対象がアクティブペインの外にありうるので判定しない
-        // （[`Self::active_selection_writable_or_warn`]）。重複ファイル検索（#879）から
-        // 呼ばれる経路は `active_fs` が走査時の正しい対象 FS だが、こちらもフォーカス次第で
-        // 見送られる——判定を省く方向なので、従来どおりジョブ層まで進むだけで実害は無い。
-        if !Self::active_selection_writable_or_warn(state, &active_fs) {
+        // 弾く——通してしまうと「削除しますか」に答えたあとでジョブが失敗する。`active_fs` が
+        // 対象の FS だと言い切れるときだけ判定する（判断は呼び出し口。上の doc を参照）。
+        if fs_is_target && !Self::writable_or_warn(state, &active_fs) {
             return;
         }
 
@@ -3014,24 +3035,33 @@ impl FileOperationController {
         false
     }
 
-    /// 対象が**アクティブペインの選択**から来る操作用の [`Self::writable_or_warn`]（#1328）。
+    /// 選択由来の操作で、アクティブペインのカレント FS が**対象そのものの FS だと言い切れるか**
+    /// （#1328）。
     ///
     /// 削除・改名・移動の対象は [`Self::get_selected_items`] が返すもので、これは
-    /// **フォーカスがどちらにあるか**で切り替わる。ツリーにフォーカスがあるときの対象は
-    /// ツリーのノードで、アクティブペインとは別の場所を指しうるため、渡される `fs`
-    /// （アクティブペインのカレント）はその対象の FS とは限らない。**確定しないときは
-    /// 判定しない**——`CommandContext::target_writable` がツリーフォーカス時に真のまま通すのと
-    /// 同じ規則で、両層を一致させる。
+    /// **フォーカスがどちらにあるか**で切り替わる。コンテンツペインなら対象は今の一覧の項目
+    /// なのでカレントの FS と一致する。ツリーにあるときの対象はツリーのノードで、アクティブ
+    /// ペインとは別の場所を指しうる（アーカイブを開いたままツリー上のローカルフォルダーを消す等）
+    /// ため一致しない。対象 FS の解決そのものは #1545 で直す。
+    fn selection_target_fs_is_certain(state: &WindowState) -> bool {
+        state.ui.layout_state.last_focused_pane == FocusedPane::ListView
+    }
+
+    /// 対象が**アクティブペインの選択**から来る操作用の [`Self::writable_or_warn`]（#1328）。
+    ///
+    /// 対象 FS が確定しないとき（＝ツリーフォーカス）は**判定しない**。
+    /// `CommandContext::target_writable` がツリーフォーカス時に真のまま通すのと同じ規則で、
+    /// グレーアウトと実行時ガードの両層を一致させる。
     ///
     /// ツリー対象の改名（`F2`）だけは対象ノードの FS が確定するので、その合流点
-    /// （[`Self::commit_inline_rename_tree`]）で通常の [`Self::writable_or_warn`] を使う。
-    /// ツリー対象の削除・移動が読み取り専用ノードで失敗したときの見せ方は、対象 FS の解決
-    /// そのものを直す #1545 の側で扱う（現状はジョブ層まで行ってエラーになる従来どおりの挙動）。
+    /// （[`Self::commit_inline_rename_tree`]）で素の [`Self::writable_or_warn`] を使う。
+    /// 対象 FS を明示して呼ぶ経路（[`Self::handle_delete_paths_with_fs`]）も同様に素の判定を
+    /// 使うこと——そちらでフォーカスを見ると、判定が抜けて #1328 の症状が戻る。
     fn active_selection_writable_or_warn(
         state: &mut WindowState,
         fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
     ) -> bool {
-        if state.ui.layout_state.last_focused_pane != FocusedPane::ListView {
+        if !Self::selection_target_fs_is_certain(state) {
             return true;
         }
         Self::writable_or_warn(state, fs)

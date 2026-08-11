@@ -988,6 +988,41 @@ mod tests {
         );
     }
 
+    /// 対象 FS を**明示して**呼ぶ削除（重複ファイル検索 #879 の結果ダイアログ経路）は、
+    /// フォーカスがどこにあっても読み取り専用ガードを適用すること（#1328、PR #1543 レビュー指摘）。
+    ///
+    /// 渡される FS は走査時に捕まえた対象そのものの FS なので、フォーカスで見送る理由が無い。
+    /// 選択由来の入口と同じ扱いにすると、走査中にユーザーがツリーへフォーカスを移しただけで
+    /// 判定が抜け、「確認ダイアログのあとにジョブが失敗する」#1328 の症状が戻る。
+    #[test]
+    fn explicit_target_fs_is_guarded_even_when_the_tree_has_focus() {
+        use crate::tests::mocks::MockReadOnlyFs;
+
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        with_selected_tree_node(&mut state); // フォーカスはツリー
+        // アクティブペインは書き込み可能なまま——見送りが「フォーカス由来」でないことを示す。
+        let scanned_fs = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+
+        dialog_service.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths_with_fs(
+            &mut state,
+            vec![(PathBuf::from("C:\\dup\\a.txt"), "a.txt".to_string())],
+            scanned_fs,
+            HWND(std::ptr::null_mut()),
+            false,
+        );
+
+        assert!(
+            dialog_service
+                .delete_confirm_names
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "明示された対象 FS が読み取り専用なら、フォーカスに関係なく確認ダイアログを出さない"
+        );
+    }
+
     /// 名前の変更も同じく、ツリーフォーカス時はアクティブペインの可否で弾かないこと（#1328）。
     #[test]
     fn read_only_pane_does_not_block_rename_when_the_tree_has_focus() {
