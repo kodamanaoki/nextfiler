@@ -9,29 +9,54 @@
 //! モデルで、同じキーがフォーカスで別コマンドになる既定（`I`/`A`/`T` のリスト/ツリー差）を
 //! *カスタム* で再現することはできない（別キーへは割当可能）。記載のない chord は既定のまま。
 //!
+//! ## ユーザー定義コマンドの名指し（#1344）
+//!
+//! 内蔵コマンド名で引けなかった値は、`[[user_commands]]` に付けたエイリアスとして解決する
+//! （[`user_entries::find_by_alias`]）。ただし束縛値には**登録の並び順 index を焼き込まない**。
+//! 実効表は起動時に 1 度作って据え置くので、設定ダイアログで登録を並べ替えると同じ index が
+//! 別の登録を指してしまう。代わりにエイリアス文字列を [`Effective::user_aliases`] へ積み、
+//! その slot を [`menu::USER_ALIAS_CMD_FIRST`] の帯 id として束縛する。押下時に
+//! slot → エイリアス → その時点の設定、と解決する。
+//!
 //! ## フォールバック（起動を妨げない）
 //!
 //! 次はいずれも `log::warn!` して**そのエントリだけ無視**し、他は適用する:
 //! - パース不能な chord 文字列
-//! - [`COMMAND_CATALOG`](super::COMMAND_CATALOG) に無いコマンド名 → その chord は既定のまま
-//!   （引き当ては [`spec_for_name`](super::spec_for_name)。区切り `-` / `_` と大文字小文字は
-//!   無視し、#1355 以前の旧名も受け付ける）
+//! - [`COMMAND_CATALOG`](super::COMMAND_CATALOG) にもユーザー定義コマンドにも無いコマンド名
+//!   → その chord は既定のまま（引き当ては [`spec_for_name`](super::spec_for_name)。区切り
+//!   `-` / `_` と大文字小文字は無視し、#1355 以前の旧名も受け付ける）
 //! - 予約キー（[`parse::is_reserved`]）への割当（特殊段が先に消費するため効かない）
 //! - 別表記で同一 chord への重複指定（後の指定が勝つ）
+//! - 名指し帯（[`menu::USER_ALIAS_CMD_CAPACITY`]）に載らない数のユーザー定義コマンド割当
 //!
 //! 値が空文字列のエントリはその chord を無効化する（既定束縛を除去する）。
 
 use super::parse;
-use super::{Binding, Chord};
+use super::{Binding, Chord, Scope};
 use crate::domain::config::AppConfig;
+use crate::presentation::command_registry::user_entries;
+use crate::presentation::components::menu;
+
+/// 実効束縛表と、それが名指ししたユーザー定義コマンドのエイリアス（#1344）。
+#[derive(Debug, Clone, Default)]
+pub struct Effective {
+    /// chord → コマンド id の実効表。
+    pub table: Vec<Binding>,
+    /// [`menu::USER_ALIAS_CMD_FIRST`] 帯の slot 順に並んだエイリアス。押下時の解決に使う。
+    pub user_aliases: Vec<String>,
+}
 
 /// 既定表を `config.toml` の `[keybindings]` で上書きした実効束縛表を作る。
 ///
 /// 設定が無ければ既定（[`BINDINGS`](super::BINDINGS)）のクローンをそのまま返す。
-pub fn build_effective(config: &AppConfig) -> Vec<Binding> {
+pub fn build_effective(config: &AppConfig) -> Effective {
     let mut table: Vec<Binding> = super::BINDINGS.to_vec();
+    let mut user_aliases: Vec<String> = Vec::new();
     let Some(overrides) = config.keybindings.as_ref() else {
-        return table;
+        return Effective {
+            table,
+            user_aliases,
+        };
     };
 
     // BTreeMap なのでキー順は決定的。
@@ -59,7 +84,9 @@ pub fn build_effective(config: &AppConfig) -> Vec<Binding> {
             continue;
         }
 
-        let Some(spec) = super::spec_for_name(name) else {
+        // 内蔵コマンド名 → ユーザー定義コマンドのエイリアス（#1344）の順で引く。内蔵が先なのは
+        // 語空間の衝突検査（`user_entries::resolve`）が内蔵を勝たせるのと同じ順序にするため。
+        let Some((scope, command)) = resolve_target(config, name, &mut user_aliases) else {
             log::warn!(
                 "keybindings: 不明なコマンド名 '{name}'（chord '{chord_str}'）。既定へフォールバックします。"
             );
@@ -77,31 +104,94 @@ pub fn build_effective(config: &AppConfig) -> Vec<Binding> {
         table.retain(|b| b.chord != chord);
         table.push(Binding {
             chord,
-            scope: spec.scope,
-            command: spec.command,
+            scope,
+            command,
         });
     }
 
-    table
+    Effective {
+        table,
+        user_aliases,
+    }
+}
+
+/// コマンド名から (scope, コマンド id) を決める。引けなければ `None`。
+///
+/// ユーザー定義コマンド（#1344）に当たった場合は `aliases` へ登録して、その slot の
+/// [`menu::USER_ALIAS_CMD_FIRST`] 帯 id を返す。**同じエイリアスを複数の chord へ割り当てても
+/// slot は 1 つ**にする（別 slot にすると、同じコマンドを指す id が複数できて `command_for` の
+/// 戻り値どうしを比較できなくなる）。
+///
+/// scope は [`Scope::Any`] にする。ユーザー定義コマンドの実行可否は、フォーカスがどちらに
+/// あるかではなく引数マクロの値が揃っているかで決まる（`UserCommandController` が起動時に
+/// 判定してトーストで理由を示す）。
+fn resolve_target(
+    config: &AppConfig,
+    name: &str,
+    aliases: &mut Vec<String>,
+) -> Option<(Scope, usize)> {
+    if let Some(spec) = super::spec_for_name(name) {
+        return Some((spec.scope, spec.command));
+    }
+
+    let entry = user_entries::find_by_alias(config, name)?;
+    if let Some(slot) = aliases.iter().position(|a| *a == entry.alias) {
+        return Some((Scope::Any, menu::USER_ALIAS_CMD_FIRST + slot));
+    }
+    if aliases.len() >= menu::USER_ALIAS_CMD_CAPACITY {
+        log::warn!(
+            "keybindings: ユーザー定義コマンドへの割当が上限（{}）を超えました。'{name}' は無視します。",
+            menu::USER_ALIAS_CMD_CAPACITY
+        );
+        return None;
+    }
+    aliases.push(entry.alias);
+    Some((Scope::Any, menu::USER_ALIAS_CMD_FIRST + aliases.len() - 1))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Chord, Scope, command_for_in};
-    use super::build_effective;
-    use crate::domain::config::AppConfig;
+    use super::super::{Binding, Chord, Scope, command_for_in};
+    use crate::domain::config::{AppConfig, UserCommandConfig};
     use crate::presentation::components::menu;
     use crate::presentation::keyboard::constants::*;
     use std::collections::BTreeMap;
 
+    /// 束縛表だけを見るテスト用の薄い包み（[`super::build_effective`] は #1344 で
+    /// エイリアス表も返すようになった）。
+    fn build_effective(config: &AppConfig) -> Vec<Binding> {
+        super::build_effective(config).table
+    }
+
     /// keybindings マップから AppConfig を作る補助。
     fn config_with(pairs: &[(&str, &str)]) -> AppConfig {
-        let map: BTreeMap<String, String> = pairs
+        AppConfig {
+            keybindings: Some(keybindings(pairs)),
+            ..Default::default()
+        }
+    }
+
+    fn keybindings(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+            .collect()
+    }
+
+    /// エイリアス付きのユーザー定義コマンドを持つ AppConfig を作る補助（#1344）。
+    fn config_with_user_commands(pairs: &[(&str, &str)], user: &[(&str, &str)]) -> AppConfig {
         AppConfig {
-            keybindings: Some(map),
+            keybindings: Some(keybindings(pairs)),
+            user_commands: Some(
+                user.iter()
+                    .map(|(display, alias)| UserCommandConfig {
+                        name: Some(display.to_string()),
+                        alias: Some(alias.to_string()),
+                        program: Some("tool.exe".to_string()),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
             ..Default::default()
         }
     }
@@ -240,6 +330,117 @@ mod tests {
             command_for_in(&table, Chord::plain(KEY_D), Scope::List),
             Some(menu::IDM_EDIT_DELETE)
         );
+    }
+
+    // ===== ユーザー定義コマンドの名指し（#1344）=====
+
+    /// エイリアスで名指しした登録が、名指し帯の id として束縛される。
+    #[test]
+    fn a_user_command_alias_binds_to_the_alias_band() {
+        let config = config_with_user_commands(&[("B", "winmerge")], &[("差分", "winmerge")]);
+        let effective = super::build_effective(&config);
+
+        assert_eq!(
+            command_for_in(&effective.table, Chord::plain(KEY_B), Scope::List),
+            Some(menu::USER_ALIAS_CMD_FIRST)
+        );
+        assert_eq!(effective.user_aliases, vec!["winmerge".to_string()]);
+    }
+
+    /// **並べ替えても同じ登録を指す**（#1344 の要）。
+    ///
+    /// 束縛値が `USER_CMD_FIRST + index`（ランチャーの並び順）だと、設定ダイアログで登録を
+    /// 入れ替えた瞬間に同じキーが別のコマンドを起動する。実効表は起動時に 1 度作って据え置く
+    /// ため、ここで並び順を焼き込むと直せない。slot が指すのはエイリアス文字列なので、
+    /// 並びが変わっても id は変わらない。
+    #[test]
+    fn reordering_the_registrations_does_not_change_the_binding() {
+        let before = super::build_effective(&config_with_user_commands(
+            &[("B", "winmerge")],
+            &[("差分", "winmerge"), ("端末", "term")],
+        ));
+        let after = super::build_effective(&config_with_user_commands(
+            &[("B", "winmerge")],
+            // 並べ替え: winmerge が index 0 → 1 へ動く。
+            &[("端末", "term"), ("差分", "winmerge")],
+        ));
+
+        assert_eq!(before.user_aliases, after.user_aliases);
+        assert_eq!(
+            command_for_in(&before.table, Chord::plain(KEY_B), Scope::List),
+            command_for_in(&after.table, Chord::plain(KEY_B), Scope::List),
+        );
+    }
+
+    /// 内蔵コマンド名が先に引かれ、ユーザー定義は内蔵に割り込めない。
+    ///
+    /// `user_entries::resolve` が内蔵と衝突するエイリアスを落とすので `find_by_alias` も
+    /// 引かないが、順序自体もここで固定しておく（片方だけ緩めると食い違う）。
+    #[test]
+    fn builtin_names_win_over_user_aliases() {
+        let config = config_with_user_commands(&[("B", "copy")], &[("横取り", "copy")]);
+        let effective = super::build_effective(&config);
+
+        assert_eq!(
+            command_for_in(&effective.table, Chord::plain(KEY_B), Scope::List),
+            Some(menu::IDM_EDIT_COPY)
+        );
+        assert!(effective.user_aliases.is_empty());
+    }
+
+    /// 同じエイリアスを複数の chord へ割り当てても slot は 1 つ。
+    ///
+    /// slot を別々にすると、同じ登録を指す id が 2 つできて `command_for` の戻り値どうしを
+    /// 比較できなくなる（「このキーとあのキーは同じコマンドか」が判定できない）。
+    #[test]
+    fn one_alias_takes_one_slot_however_many_chords_point_at_it() {
+        let effective = super::build_effective(&config_with_user_commands(
+            &[("B", "winmerge"), ("Shift+B", "winmerge")],
+            &[("差分", "winmerge")],
+        ));
+
+        assert_eq!(effective.user_aliases.len(), 1);
+        let id = Some(menu::USER_ALIAS_CMD_FIRST);
+        assert_eq!(
+            command_for_in(&effective.table, Chord::plain(KEY_B), Scope::List),
+            id
+        );
+        assert_eq!(
+            command_for_in(&effective.table, Chord::shift(KEY_B), Scope::List),
+            id
+        );
+    }
+
+    /// 採用されないエイリアス（語形不正）は名指しにも使えず、その chord は既定のまま。
+    #[test]
+    fn an_unusable_alias_keeps_the_default_binding() {
+        let effective = super::build_effective(&config_with_user_commands(
+            &[("K", "My Tool")],
+            &[("登録", "My Tool")],
+        ));
+
+        assert_eq!(
+            command_for_in(&effective.table, Chord::plain(KEY_K), Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
+        assert!(effective.user_aliases.is_empty());
+    }
+
+    /// 名指しはツリーでもリストでも効く（`Scope::Any`）。
+    #[test]
+    fn a_user_command_binding_works_in_every_focus() {
+        let effective = super::build_effective(&config_with_user_commands(
+            &[("B", "winmerge")],
+            &[("差分", "winmerge")],
+        ));
+
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for_in(&effective.table, Chord::plain(KEY_B), scope),
+                Some(menu::USER_ALIAS_CMD_FIRST),
+                "{scope:?}"
+            );
+        }
     }
 
     #[test]

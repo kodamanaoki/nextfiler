@@ -266,9 +266,10 @@ dispatch_commands! {
 
 ```toml
 [keybindings]
-"F3"     = "rename"     # "chord" = "コマンド名"（パレットに併記される名前と同じ）
-"Delete" = "delete"
-"J"      = ""           # 空文字で無効化
+"F3"      = "rename"     # "chord" = "コマンド名"（パレットに併記される名前と同じ）
+"Delete"  = "delete"
+"J"       = ""           # 空文字で無効化
+"Shift+B" = "win-merge"  # [[user_commands]] の alias（#1344）
 ```
 
 - 起動時に [`binding::init_from_config`](../../src/presentation/keyboard/binding.rs) が
@@ -279,6 +280,27 @@ dispatch_commands! {
 - 不正なコマンド名・パース不能な chord・予約キーへの割当は `log::warn!` してスキップし、
   既定へフォールバックします（起動は妨げません）。
 - ホットリロードは無く、変更は再起動で反映されます。
+
+### ユーザー定義コマンドの名指し（#1344）
+
+内蔵コマンド名で引けなかった値は、`[[user_commands]]` の `alias` として
+`command_registry::user_entries::find_by_alias` で解決します。
+
+**束縛値に登録の並び順 index（`USER_CMD_FIRST + index`）を焼き込んではいけません。** 実効表は
+`OnceLock` に 1 度入れたきりなので、設定ダイアログで登録を並べ替えると同じ index が別の登録を
+指し、キーが黙って別のコマンドを起動します。そこで `merge::build_effective` は名指しされた
+エイリアスを `Effective::user_aliases` へ積み、その **slot** を `menu::USER_ALIAS_CMD_FIRST` 帯の
+id として束縛します。押下時の流れは次のとおりです。
+
+```
+キー押下 → command_for() → USER_ALIAS_CMD_FIRST + slot
+        → binding::user_command_alias(id) → "win-merge"
+        → UserCommandController::run_by_alias() → その時点の config から index を解決
+```
+
+`[keybindings]` 自体は再起動しないと読み直されないため、slot の並びはセッション中不変です。
+同じエイリアスを複数の chord へ割り当てても slot は 1 つにします（別 slot にすると、同じ
+コマンドを指す id が複数できて `command_for` の戻り値どうしを比較できなくなります）。
 
 ### 設計上の注意
 

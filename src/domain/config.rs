@@ -941,6 +941,17 @@ pub struct UserCommandConfig {
     /// ランチャーに出す表示名。空欄の登録は一覧に出さない（選べない項目になるため）。
     #[serde(default)]
     pub name: Option<String>,
+    /// コマンドパレット（`:`）と `[keybindings]` から名指しするための英単語名（#1344）。
+    ///
+    /// 未設定・空欄なら従来どおり `Shift+X` のランチャー専用で、パレットにもキー割当にも
+    /// 出てこない（既存の設定を無変更のまま動かすため、必須にはしない）。
+    ///
+    /// 採否の判定はここではなく
+    /// [`command_registry::user_entries`](crate::presentation::command_registry::user_entries)
+    /// が行う——語形の規約も内蔵コマンドとの衝突検査も、内蔵側の語空間を知らないと
+    /// 決められないため。domain が持つのは文字列そのものだけである。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     /// 実行ファイルのパス（`C:\tools\diff.exe`）または PATH 上の名前（`notepad.exe`）。
     /// 空白を含んでいても利用者が引用する必要はない——組み立て側が 1 引数として囲む。
     #[serde(default)]
@@ -959,6 +970,13 @@ impl UserCommandConfig {
     /// 前後の空白を落とした表示名。空欄なら `None`。
     pub fn display_name(&self) -> Option<&str> {
         Self::non_empty(self.name.as_deref())
+    }
+
+    /// 前後の空白を落としたエイリアス（#1344）。空欄なら `None`。
+    ///
+    /// **語形が正しいかも内蔵と衝突しないかもここでは見ない**（`command_registry` の役目）。
+    pub fn alias(&self) -> Option<&str> {
+        Self::non_empty(self.alias.as_deref())
     }
 
     /// 前後の空白を落とした実行ファイル。空欄なら `None`。

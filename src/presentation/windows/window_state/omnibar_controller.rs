@@ -517,6 +517,10 @@ impl OmnibarController {
             ab.set_focus();
             ab.select_all();
         }
+        // 名指しできるユーザー定義コマンド（#1344）は**開いたときに 1 度だけ**解決する
+        // （`ConfigRepository::load` はキャッシュを持たず、打鍵ごとに呼ぶと UI スレッドで
+        // config.toml の読み込みと TOML 解析が走る）。
+        state.ui.ui_components.omnibar_user_commands = Self::resolve_user_commands(state);
         // 空クエリ = 全コマンドを候補投入。
         Self::populate_command_candidates(state, "");
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
@@ -542,7 +546,17 @@ impl OmnibarController {
 
     /// 現在選択中（未選択なら先頭）のコマンドを実行する。コマンドモードを抜けてから
     /// `WM_COMMAND(id)` をメインウィンドウへ送り、既存の CommandHandler へ合流させる。
+    ///
+    /// ユーザー定義コマンド（#1344）だけは `WM_COMMAND` を経由せず、**エイリアスで**
+    /// [`UserCommandController::run_by_alias`] を呼ぶ。候補はパレットを開いた時点の
+    /// スナップショットで、ここへ来るまでに config が外部編集されうる——並び順 index を
+    /// 送ると、同じ位置に別の登録が入れ替わっていたときに画面で選んだのとは違う外部
+    /// プロセスが起動する。
+    ///
+    /// [`UserCommandController::run_by_alias`]: crate::presentation::windows::window_state::UserCommandController::run_by_alias
     pub fn execute_selected_command(state: &mut WindowState, window: HWND) {
+        use crate::presentation::command_registry::PaletteTarget;
+
         let sel = state
             .ui
             .ui_components
@@ -550,23 +564,27 @@ impl OmnibarController {
             .as_ref()
             .and_then(|ab| ab.get_cur_sel())
             .unwrap_or(0);
-        let id = state
+        let target = state
             .ui
             .ui_components
             .omnibar_command_results
             .get(sel)
-            .copied();
+            .cloned();
         // 先にモードを畳んでから実行する（実行がナビゲーション等を伴っても状態が整合するように）。
         Self::deactivate_command(state, window);
-        if let Some(id) = id {
-            unsafe {
+        match target {
+            Some(PaletteTarget::Builtin(id)) => unsafe {
                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                     window,
                     windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
                     Some(WPARAM(id)),
                     Some(LPARAM(0)),
                 );
+            },
+            Some(PaletteTarget::UserCommand(alias)) => {
+                super::UserCommandController::run_by_alias(state, &alias);
             }
+            None => {}
         }
     }
 
@@ -574,6 +592,7 @@ impl OmnibarController {
     pub fn deactivate_command(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_command_results.clear();
+        state.ui.ui_components.omnibar_user_commands.clear();
         // 候補で差し替えたリストを片付け、履歴ドロップダウンを復元する。
         Self::rebuild_history_items(state);
         Self::restore_path_mode(state);
@@ -774,22 +793,52 @@ impl OmnibarController {
     ///
     /// 掲載対象はパレット掲載（`in_palette`）かつ**現在の文脈で実行可能**なコマンドに限る（#876）。
     /// COMBOBOX はグレーアウト表示ができないため、選択が無いときの「コピー」等、実行できない
-    /// コマンドは候補から外す。
+    /// コマンドは候補から外す。エイリアスを付けたユーザー定義コマンド（#1344）も同じ列に並ぶ。
     ///
-    /// 絞り込み・並べ替え・行の文言はレジストリ側（[`command_registry::palette_candidates`] /
-    /// [`command_registry::palette_label`]）が持つ。ここで組み立て直すと、レジストリのテストが
-    /// 通っても実機の並びだけが別物になりうる（#1355）。
+    /// 絞り込み・並べ替え・行の文言はレジストリ側（[`command_registry::palette_candidates`]）が
+    /// 持つ。ここで組み立て直すと、レジストリのテストが通っても実機の並びだけが別物に
+    /// なりうる（#1355）。
     fn populate_command_candidates(state: &mut WindowState, query: &str) {
         let ctx = StatusUiController::command_context(state);
-        let candidates = command_registry::palette_candidates(query, &ctx);
+        let candidates = command_registry::palette_candidates(
+            query,
+            &ctx,
+            &state.ui.ui_components.omnibar_user_commands,
+        );
 
-        state.ui.ui_components.omnibar_command_results = candidates.iter().map(|c| c.id).collect();
+        state.ui.ui_components.omnibar_command_results =
+            candidates.iter().map(|c| c.target.clone()).collect();
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.clear_items();
             for c in &candidates {
-                ab.add_plain_item(&command_registry::palette_label(c));
+                ab.add_plain_item(&c.label);
             }
         }
+    }
+
+    /// 設定から、名指しできるユーザー定義コマンド（#1344）を解決する。
+    ///
+    /// 採用できなかったエイリアス（語形不正・内蔵との衝突・重複）は `log::warn!` に落とす。
+    /// トーストにしないのは、パレットを開くたびに同じ警告が積み上がるため——利用者への
+    /// 提示は設定ダイアログ側が入力時に行う。
+    fn resolve_user_commands(
+        state: &WindowState,
+    ) -> Vec<crate::presentation::command_registry::user_entries::UserEntry> {
+        use crate::presentation::command_registry::user_entries;
+
+        let Some(repo) = state.services.config_repository.as_ref() else {
+            return Vec::new();
+        };
+        let (entries, conflicts) = user_entries::resolve(&repo.load());
+        for conflict in &conflicts {
+            log::warn!(
+                "user_commands: エイリアス '{}'（{}）は採用できません（{:?}）。",
+                conflict.alias,
+                conflict.display,
+                conflict.problem
+            );
+        }
+        entries
     }
 
     /// 履歴ドロップダウン項目を作り直す（#42 コマンドモード終了時の復元、起動時の初期投入で共用）。

@@ -1,7 +1,8 @@
 //! ユーザー定義外部コマンド 1 件の追加・編集ダイアログ（#867）。
 //!
 //! 設定ダイアログの「ユーザーコマンド」パネル（[`panel_user_commands`]）から開く。編集する
-//! のは 4 つの値——表示名・実行ファイル・引数テンプレート・作業ディレクトリ。
+//! のは 5 つの値——表示名・エイリアス（#1344）・実行ファイル・引数テンプレート・
+//! 作業ディレクトリ。
 //!
 //! 使えるマクロの一覧は [`CommandMacro::ALL`] から組み立てる。ここに手で書き写すと、
 //! マクロを足したときにダイアログの説明だけが古いまま残る（利用者にとっては「効かない
@@ -26,6 +27,7 @@ use windows::core::w;
 
 use crate::domain::config::UserCommandConfig;
 use crate::domain::user_command::CommandMacro;
+use crate::presentation::command_registry::user_entries;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
@@ -36,6 +38,8 @@ use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
 
 const ID_NAME_LABEL: i32 = 101;
 const ID_NAME_EDIT: i32 = 102;
+const ID_ALIAS_LABEL: i32 = 111;
+const ID_ALIAS_EDIT: i32 = 112;
 const ID_PROGRAM_LABEL: i32 = 103;
 const ID_PROGRAM_EDIT: i32 = 104;
 const ID_PROGRAM_BROWSE: i32 = 105;
@@ -62,7 +66,9 @@ const PROGRAM_EDIT_W: i32 = FIELD_W - BROWSE_W - 8;
 
 const NAME_LABEL_Y: i32 = 12;
 const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
-const PROGRAM_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + FIELD_GAP;
+const ALIAS_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + FIELD_GAP;
+const ALIAS_EDIT_Y: i32 = ALIAS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
+const PROGRAM_LABEL_Y: i32 = ALIAS_EDIT_Y + EDIT_H + FIELD_GAP;
 const PROGRAM_EDIT_Y: i32 = PROGRAM_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const ARGS_LABEL_Y: i32 = PROGRAM_EDIT_Y + EDIT_H + FIELD_GAP;
 const ARGS_EDIT_Y: i32 = ARGS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
@@ -81,9 +87,11 @@ const BUTTON_Y: i32 = LEGEND_Y + LEGEND_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
 
-const ALL_CONTROL_IDS: [i32; 12] = [
+const ALL_CONTROL_IDS: [i32; 14] = [
     ID_NAME_LABEL,
     ID_NAME_EDIT,
+    ID_ALIAS_LABEL,
+    ID_ALIAS_EDIT,
     ID_PROGRAM_LABEL,
     ID_PROGRAM_EDIT,
     ID_PROGRAM_BROWSE,
@@ -101,6 +109,8 @@ const ALL_CONTROL_IDS: [i32; 12] = [
 const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_NAME_LABEL, FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H),
     (ID_NAME_EDIT, FIELD_X, NAME_EDIT_Y, FIELD_W, EDIT_H),
+    (ID_ALIAS_LABEL, FIELD_X, ALIAS_LABEL_Y, FIELD_W, LABEL_H),
+    (ID_ALIAS_EDIT, FIELD_X, ALIAS_EDIT_Y, FIELD_W, EDIT_H),
     (ID_PROGRAM_LABEL, FIELD_X, PROGRAM_LABEL_Y, FIELD_W, LABEL_H),
     (
         ID_PROGRAM_EDIT,
@@ -140,6 +150,14 @@ fn macro_legend() -> String {
 struct DialogState {
     result: Option<UserCommandConfig>,
     initial: UserCommandConfig,
+    /// 編集前の**全**登録（#1344）。エイリアスの検証で「保存したらこうなる」を組むのに使う。
+    ///
+    /// 他の行のエイリアスだけを集めた形では足りない——実行できない行を数えてしまうし、
+    /// 重複の先頭を編集したときに自分が負ける（[`user_entries::validate_in_context`] の
+    /// ドキュメント参照）。
+    siblings: Vec<UserCommandConfig>,
+    /// 編集中の行の位置。追加なら `None`。
+    editing: Option<usize>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
@@ -154,6 +172,7 @@ impl DialogState {
         for &(ctrl_id, x, y, w, h) in FIELD_LAYOUT {
             let text = match ctrl_id {
                 ID_NAME_LABEL => crate::fl!("user-command-edit-label-name"),
+                ID_ALIAS_LABEL => crate::fl!("user-command-edit-label-alias"),
                 ID_PROGRAM_LABEL => crate::fl!("user-command-edit-label-program"),
                 ID_PROGRAM_BROWSE => crate::fl!("settings-viewer-browse"),
                 ID_ARGS_LABEL => crate::fl!("user-command-edit-label-args"),
@@ -166,10 +185,12 @@ impl DialogState {
                 .rect(x, y, w, h)
                 .id(ctrl_id);
             builder = match ctrl_id {
-                ID_NAME_EDIT | ID_PROGRAM_EDIT | ID_ARGS_EDIT | ID_WORKDIR_EDIT => builder
-                    .class(w!("EDIT"))
-                    .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
-                    .style(edit_style),
+                ID_NAME_EDIT | ID_ALIAS_EDIT | ID_PROGRAM_EDIT | ID_ARGS_EDIT | ID_WORKDIR_EDIT => {
+                    builder
+                        .class(w!("EDIT"))
+                        .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+                        .style(edit_style)
+                }
                 ID_PROGRAM_BROWSE => builder
                     .class(w!("BUTTON"))
                     .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP),
@@ -226,37 +247,66 @@ impl DialogState {
     ///
     /// 必須欄が空のまま通すと、その登録はランチャーに出てこない（`user_commands()` が落とす）
     /// ——「保存したのに出ない」を作らないよう、ここで理由を示して止める。
+    ///
+    /// エイリアス（#1344）は省略可だが、書いたなら**使える形か**をここで確かめる。語形が
+    /// 規約外・内蔵コマンドと衝突・他の登録と重複・帯の上限超えのいずれかなら
+    /// `user_entries::resolve` が黙って落とすので、保存できてしまうと「パレットにもキーにも
+    /// 出てこない」理由が画面から分からない。判定は候補を差し込んだ全体を `resolve` へ通す
+    /// [`user_entries::validate_in_context`] に任せる（自前で組み立て直すと実効列とずれる）。
     fn validate_and_collect(&self, window: HWND) -> Option<UserCommandConfig> {
         let name = Self::get_text(window, ID_NAME_EDIT).trim().to_string();
         let program = Self::get_text(window, ID_PROGRAM_EDIT).trim().to_string();
 
         for (value, ctrl_id) in [(&name, ID_NAME_EDIT), (&program, ID_PROGRAM_EDIT)] {
             if value.is_empty() {
-                DialogHelper::show_error_message(
+                self.reject(
                     window,
-                    &crate::fl!("user-command-edit-title-edit"),
+                    ctrl_id,
                     &crate::fl!("user-command-edit-error-required"),
                 );
-                unsafe {
-                    if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
-                        let _ = SetFocus(Some(ctrl));
-                    }
-                }
                 return None;
             }
         }
 
         // 引数は「間の空白が区切り」なので前後だけ落とす。空欄は `None` にして
         // config へ書かない（既定と同じ意味なので、無い状態を保つ）。
+        let alias = Self::get_text(window, ID_ALIAS_EDIT).trim().to_string();
         let args = Self::get_text(window, ID_ARGS_EDIT).trim().to_string();
         let working_dir = Self::get_text(window, ID_WORKDIR_EDIT).trim().to_string();
 
-        Some(UserCommandConfig {
+        let candidate = UserCommandConfig {
             name: Some(name),
+            alias: (!alias.is_empty()).then_some(alias),
             program: Some(program),
             args: (!args.is_empty()).then_some(args),
             working_dir: (!working_dir.is_empty()).then_some(working_dir),
-        })
+        };
+
+        if let Some(problem) =
+            user_entries::validate_in_context(&self.siblings, self.editing, &candidate)
+        {
+            self.reject(
+                window,
+                ID_ALIAS_EDIT,
+                &crate::infrastructure::i18n::tr(problem.message_key()),
+            );
+            return None;
+        }
+        Some(candidate)
+    }
+
+    /// 入力を拒み、理由を出して当該の欄へフォーカスを戻す。
+    fn reject(&self, window: HWND, ctrl_id: i32, message: &str) {
+        DialogHelper::show_error_message(
+            window,
+            &crate::fl!("user-command-edit-title-edit"),
+            message,
+        );
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let _ = SetFocus(Some(ctrl));
+            }
+        }
     }
 }
 
@@ -273,6 +323,11 @@ impl DialogHandler for DialogState {
         }
         let initial = self.initial.clone();
         Self::set_text(window, ID_NAME_EDIT, initial.name.as_deref().unwrap_or(""));
+        Self::set_text(
+            window,
+            ID_ALIAS_EDIT,
+            initial.alias.as_deref().unwrap_or(""),
+        );
         Self::set_text(
             window,
             ID_PROGRAM_EDIT,
@@ -468,10 +523,14 @@ impl UserCommandEditDialog {
     ///
     /// `initial` が `Some` なら編集モード（値を初期表示）。OK なら入力内容、キャンセルなら
     /// `None` を返す。
+    /// `siblings` には**編集前の全登録**を、`editing` には編集中の行の位置（追加なら `None`）
+    /// を渡す（#1344）。エイリアスの検証で「保存したらこうなる」を組むのに使う。
     pub fn show(
         parent: HWND,
         h_font: HFONT,
         initial: Option<&UserCommandConfig>,
+        siblings: Vec<UserCommandConfig>,
+        editing: Option<usize>,
     ) -> Option<UserCommandConfig> {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -485,6 +544,8 @@ impl UserCommandEditDialog {
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
             initial: initial.cloned().unwrap_or_default(),
+            siblings,
+            editing,
             h_font,
             owned_font: None,
             dpi,

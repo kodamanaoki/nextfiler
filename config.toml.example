@@ -44,7 +44,7 @@ mode = "system"
 # command = "notepad.exe"
 # command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 
-# --- ユーザー定義外部コマンド（#867） --------------------------------------
+# --- ユーザー定義外部コマンド（#867 / #1344） -------------------------------
 # Shift+X のランチャーに並べる外部コマンドです。配列の並び順がそのまま
 # ランチャーの並び順になります。設定ダイアログの「一般 > ユーザーコマンド」
 # からも編集できます。
@@ -56,14 +56,23 @@ mode = "system"
 # 引用は NextFiler が付けるので、args に " を書く必要はありません
 # （書くと二重引用になります）。未知の綴り（$JAVA_HOME 等）はそのまま渡ります。
 #
+# alias（省略可、#1344）に英単語名を付けると、その登録は
+#   - コマンドパレット（:）に内蔵コマンドと並んで出て、名前を打てば直接実行できる
+#   - 下の [keybindings] からキーを割り当てられる
+# ようになります。付けなければ従来どおり Shift+X のランチャー専用です。
+# 綴りは内蔵コマンド名と同じ規約（英小文字・数字・ハイフン区切り。win-merge など）で、
+# 内蔵コマンドが使っている語（copy, cp, new-folder …）は使えません（内蔵が優先され、
+# そのエイリアスは無視されます）。全コマンド名は docs/specs/operations/commands.md 参照。
+#
 # [[user_commands]]
 # name = "差分を取る"
+# alias = "win-merge"         # : で "win-merge" と打つ / キーを割り当てる
 # program = 'C:\Program Files\WinMerge\WinMergeU.exe'
 # args = "$D $O"
 #
 # [[user_commands]]
 # name = "エディターで開く"
-# program = "notepad.exe"
+# program = "notepad.exe"     # alias 無し = ランチャー専用（従来どおり）
 # args = "$MF"
 # working_dir = "$D"          # 省略可（既定は NextFiler と同じ）
 
@@ -288,6 +297,14 @@ mode = "system"
 #   ツリーフォーカス専用（リスト版とは別動作）:
 #     folder-info folder-attributes folder-timestamp
 #
+# 上記のほか、[[user_commands]] に alias を付けた登録も名前で割り当てられます（#1344）:
+#
+# "Shift+B"     = "win-merge"         # alias = "win-merge" の登録を直接起動
+#
+# 登録を設定ダイアログで並べ替えても、同じキーは同じ登録を起動し続けます（割当が覚えて
+# いるのは並び順ではなくエイリアスです）。エイリアスを書き換えたり登録を消したりすると、
+# そのキーは「割り当て先のユーザーコマンドが見つかりません」と知らせます。
+#
 # 既定の割当は docs/specs/operations/keyboard.md を参照してください。
 # 全コマンドの名前とエイリアスは docs/specs/operations/commands.md を参照してください
-# （キーを割り当てられるのは上記のコマンドだけです）。
+# （内蔵コマンドでキーを割り当てられるのは上記の一覧にあるものだけです）。

@@ -6,11 +6,17 @@
 //! 有効条件」のカタログをここへ一本化する。各画面は本レジストリからメタデータと有効条件を
 //! 引き、**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを各画面側に持つ。
 //!
+//! 設定由来のユーザー定義コマンド（#1344）は静的な [`COMMANDS`] に載せられないため、
+//! [`user_entries`] が別の層として持つ。パレットの候補（[`palette_candidates`]）と
+//! `[keybindings]` の引き当ては両方の層をまたいで解決する。
+//!
 //! コマンド id（`IDM_*`）の定義自体は従来どおり
 //! [`menu`](crate::presentation::components::menu) が唯一の正典で、本レジストリはそれを参照する。
 //! 実行経路も不変で、各画面はクリック/選択時に `WM_COMMAND(id)` をメインウィンドウへ送り、
 //! 既存の [`CommandHandler`](crate::presentation::command_handler::CommandHandler) の 5 段
 //! ディスパッチへ合流する（本レジストリは実行を行わない）。
+
+pub mod user_entries;
 
 use crate::presentation::components::menu;
 use crate::presentation::glyph_icon::glyph;
@@ -1745,6 +1751,25 @@ const SCORE_EXACT_NAME: i32 = 6000;
 /// 時点で候補は 1 つに定まる。
 const SCORE_EXACT_ALIAS: i32 = 5000;
 
+/// コマンド名・エイリアスの語形。小文字 ASCII / 数字とハイフン区切りだけを許す
+/// （`^[a-z0-9]+(-[a-z0-9]+)*$`）。
+///
+/// 空白入り（かつて `"delete permanently"`）や詰め語（`newfolder`）が混在すると、規約が
+/// 「読めばわかる」ものでなくなり、追加のたびに揺れが増える。
+///
+/// 内蔵コマンドは `command_names_are_well_formed` が、ユーザー定義コマンドのエイリアス
+/// （#1344）は [`user_entries::resolve`] が、**同じこの関数**で見る——規約が 2 つあると
+/// 「設定ダイアログは通すのに内蔵と同じ土俵に乗らない語」ができる。
+pub fn is_well_formed_word(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && !word.ends_with('-')
+        && !word.contains("--")
+        && word
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 /// 照合用の正規化。小文字化し、語の区切り（`-` / `_`）を落とす。
 ///
 /// コマンド名は `copy-path` のようにハイフン区切りで持つが、ユーザーは `copypath` と詰めて
@@ -1806,36 +1831,94 @@ pub fn best_score(query: &str, display_name: &str, name: &str, aliases: &[&str])
     best
 }
 
+/// コマンドパレット（#42）の候補を選んだときに何を実行するか。
+///
+/// **ユーザー定義コマンドを並び順 index で持たない**のが肝（PR #1534 レビュー P2）。候補は
+/// パレットを開いた時点のスナップショットだが、実行は選択後で、その間に config が外部から
+/// 編集・同期されうる。index で持つと「同じ位置に別の登録が入れ替わった」ときに、画面で選んだ
+/// のとは違う**任意の外部プロセス**が起動する（範囲外だけを弾く既存のガードでは検出できない）。
+/// エイリアスは登録の同一性を表すので、実行時に引き直しても指す先がずれない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    /// 内蔵コマンド。`WM_COMMAND(id)` をメインウィンドウへ送る。
+    Builtin(usize),
+    /// ユーザー定義コマンド（#1344）。このエイリアスで実行時に設定から引き直す。
+    UserCommand(String),
+}
+
+/// コマンドパレット（#42）のドロップダウン 1 行ぶん。
+///
+/// 内蔵コマンドとユーザー定義コマンド（#1344）が同じ列に混ざるため、`&'static Command` では
+/// 表せない（後者は設定由来で寿命が `'static` でない）。UI が必要とするのは
+/// **実行対象と出す文言**だけなので、それだけを所有する形にする。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteEntry {
+    /// 選んだときの実行対象。
+    pub target: PaletteTarget,
+    /// ドロップダウンに出す 1 行（機能名＋コマンド名）。
+    pub label: String,
+}
+
 /// コマンドパレット（#42）の候補を、スコアの高い順に返す。
 ///
-/// 掲載対象はパレット掲載（`in_palette`）かつ**現在の文脈で実行可能**なコマンドに限る（#876）。
-/// 同点は宣言順（安定ソート）を保つ。
+/// 掲載対象は次の 2 つで、同じ土俵で並べ替える:
+///
+/// - 内蔵コマンド: パレット掲載（`in_palette`）かつ**現在の文脈で実行可能**なもの（#876）
+/// - ユーザー定義コマンド（#1344）: 名指しできる登録（[`user_entries::resolve`] の採用ぶん）
+///
+/// ユーザー定義側に文脈の絞り込みを掛けないのは、実行できるかがマクロの値の有無で決まり
+/// （`$O` だけの登録は逆ペインさえローカルなら動く）、[`CommandContext`] では表せないため。
+/// 判定は起動時に `UserCommandController` が行い、駄目ならトーストで理由を示す——「押せるのに
+/// 何も起きない」より「グレーで押せない」ほうが害が大きい、という [`needs_target`] と同じ方針。
+///
+/// 同点は宣言順（安定ソート）を保ち、内蔵が先に並ぶ。語空間が一意なので完全一致した時点で
+/// 候補は 1 つに定まり、順位争いは起きない。
 ///
 /// 絞り込みと並べ替えをここへ置くのは、テストが UI と同じ経路を叩けるようにするため（#1355）。
 /// 呼び出し側で組み立て直すと、テストが通っても実機のパレットは直らない。
-pub fn palette_candidates(query: &str, ctx: &CommandContext) -> Vec<&'static Command> {
-    let mut scored: Vec<(i32, &'static Command)> = COMMANDS
+pub fn palette_candidates(
+    query: &str,
+    ctx: &CommandContext,
+    user: &[user_entries::UserEntry],
+) -> Vec<PaletteEntry> {
+    let mut scored: Vec<(i32, PaletteEntry)> = COMMANDS
         .iter()
         .filter(|c| c.in_palette && (c.enabled)(ctx))
         .filter_map(|c| {
             let display = crate::infrastructure::i18n::tr(c.name_key);
-            best_score(query, &display, c.name, c.aliases).map(|s| (s, c))
+            let score = best_score(query, &display, c.name, c.aliases)?;
+            Some((
+                score,
+                PaletteEntry {
+                    target: PaletteTarget::Builtin(c.id),
+                    label: palette_label(&display, c.name),
+                },
+            ))
         })
         .collect();
+
+    scored.extend(user.iter().filter_map(|e| {
+        let score = best_score(query, &e.display, &e.alias, &[])?;
+        Some((
+            score,
+            PaletteEntry {
+                target: PaletteTarget::UserCommand(e.alias.clone()),
+                label: palette_label(&e.display, &e.alias),
+            },
+        ))
+    }));
+
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().map(|(_, c)| c).collect()
+    scored.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// パレットのドロップダウンに出す 1 行。機能名に**常に**コマンド名を併記する（#1355）。
 ///
 /// 併記が「一意なときだけ」だった頃（`representative`）は、`login` / `logout` のように重複する
 /// 語を持つコマンドが英語名を一切名乗らず、IME なしで何と打てばよいか画面から分からなかった。
-pub fn palette_label(entry: &Command) -> String {
-    format!(
-        "{}  —  {}",
-        crate::infrastructure::i18n::tr(entry.name_key),
-        entry.name
-    )
+/// ユーザー定義コマンド（#1344）も同じ形で、表示名にエイリアスを併記する。
+fn palette_label(display: &str, name: &str) -> String {
+    format!("{display}  —  {name}")
 }
 
 /// `q` の文字が `t` に順序を保って（連続でなくても）すべて現れるか。
@@ -2625,19 +2708,8 @@ mod tests {
 
     // ===== コマンド名 / エイリアスの 3 層構造（#1355）=====
 
-    /// コマンド名・エイリアスの語形。小文字 ASCII とハイフン区切りだけを許す。
-    ///
-    /// 空白入り（かつて `"delete permanently"`）や詰め語（`newfolder`）が混在すると、規約が
-    /// 「読めばわかる」ものでなくなり、追加のたびに揺れが増える。
-    fn is_well_formed(word: &str) -> bool {
-        !word.is_empty()
-            && !word.starts_with('-')
-            && !word.ends_with('-')
-            && !word.contains("--")
-            && word
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    }
+    /// 語形の規約はユーザー定義コマンド（#1344）と共有する（[`is_well_formed_word`]）。
+    use super::is_well_formed_word as is_well_formed;
 
     #[test]
     fn command_names_are_well_formed() {
@@ -2716,22 +2788,35 @@ mod tests {
     // 並べ替えは [`palette_candidates`] が持つ。UI 側（`omnibar_controller`）はこれを呼ぶだけ
     // なので、ここで確かめた順序がそのまま実機のドロップダウンの順序になる。
 
+    /// ユーザー定義コマンド（#1344）を持たない、内蔵だけのパレット。
+    fn palette(query: &str, ctx: &CommandContext) -> Vec<PaletteEntry> {
+        palette_candidates(query, ctx, &[])
+    }
+
+    /// 候補が指す内蔵コマンドの id（ユーザー定義コマンドなら `None`）。
+    fn builtin_id(entry: &PaletteEntry) -> Option<usize> {
+        match entry.target {
+            PaletteTarget::Builtin(id) => Some(id),
+            PaletteTarget::UserCommand(_) => None,
+        }
+    }
+
     /// #1325 の回帰。`duplicate` / `dup` は「複製」を、`duplicates` は「重複ファイルを検索」を
     /// 先頭に出す。エイリアス衝突があった頃は前者が「重複ファイルを検索」に奪われていた。
     #[test]
     fn duplicate_queries_resolve_to_the_intended_command() {
         let ctx = full();
         for q in ["duplicate", "dup"] {
-            let top = palette_candidates(q, &ctx);
+            let top = palette(q, &ctx);
             assert_eq!(
-                top.first().map(|c| c.id),
+                top.first().and_then(builtin_id),
                 Some(menu::IDM_FILE_DUPLICATE),
                 "'{q}' の先頭が「複製」でない"
             );
         }
-        let top = palette_candidates("duplicates", &ctx);
+        let top = palette("duplicates", &ctx);
         assert_eq!(
-            top.first().map(|c| c.id),
+            top.first().and_then(builtin_id),
             Some(menu::IDM_TOOLS_FIND_DUPLICATES),
             "'duplicates' の先頭が「重複ファイルを検索」でない"
         );
@@ -2742,9 +2827,9 @@ mod tests {
     fn typing_a_command_name_puts_that_command_first() {
         let ctx = full();
         for c in COMMANDS.iter().filter(|c| c.in_palette) {
-            let candidates = palette_candidates(c.name, &ctx);
+            let candidates = palette(c.name, &ctx);
             assert_eq!(
-                candidates.first().map(|x| x.id),
+                candidates.first().and_then(builtin_id),
                 Some(c.id),
                 "'{}' の先頭が {} でない",
                 c.name,
@@ -2758,15 +2843,15 @@ mod tests {
     fn palette_candidates_exclude_disabled_commands() {
         let empty = CommandContext::default();
         assert!(
-            !palette_candidates("copy", &empty)
+            !palette("copy", &empty)
                 .iter()
-                .any(|c| c.id == menu::IDM_EDIT_COPY),
+                .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_COPY)),
             "対象が無い文脈でコピーが候補に出ている"
         );
         assert!(
-            palette_candidates("copy", &full())
+            palette("copy", &full())
                 .iter()
-                .any(|c| c.id == menu::IDM_EDIT_COPY)
+                .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_COPY))
         );
     }
 
@@ -2778,17 +2863,109 @@ mod tests {
             .iter()
             .filter(|c| c.in_palette && (c.enabled)(&ctx))
             .count();
-        assert_eq!(palette_candidates("", &ctx).len(), expected);
+        assert_eq!(palette("", &ctx).len(), expected);
     }
 
     /// ドロップダウンの行は機能名にコマンド名を併記する。
     #[test]
     fn palette_label_always_appends_the_command_name() {
-        let login = by_id(menu::IDM_NET_ODP_LOGIN).unwrap();
+        let row = palette("onedrive-login", &full())
+            .into_iter()
+            .find(|e| builtin_id(e) == Some(menu::IDM_NET_ODP_LOGIN))
+            .expect("onedrive-login が候補に無い");
+        assert!(row.label.ends_with("  —  onedrive-login"), "{}", row.label);
+    }
+
+    // ===== ユーザー定義コマンドの掲載（#1344）=====
+
+    /// 名指しできるユーザー定義コマンド 1 件。
+    fn user(alias: &str, display: &str, index: usize) -> user_entries::UserEntry {
+        user_entries::UserEntry {
+            index,
+            alias: alias.to_string(),
+            display: display.to_string(),
+        }
+    }
+
+    /// 候補が指すユーザー定義コマンドのエイリアス（内蔵なら `None`）。
+    fn user_alias(entry: &PaletteEntry) -> Option<&str> {
+        match &entry.target {
+            PaletteTarget::UserCommand(alias) => Some(alias),
+            PaletteTarget::Builtin(_) => None,
+        }
+    }
+
+    /// エイリアスの完全一致は、内蔵コマンドと同じ最上位の段で先頭に来る。
+    ///
+    /// 内蔵より下の段に落とすと、`winmerge` と打っても部分一致した内蔵コマンドが先に並び、
+    /// 「第一級で並ぶ」という #1344 の要求が満たせない。
+    #[test]
+    fn a_user_command_alias_matches_at_the_top_tier() {
+        let entries = [user("winmerge", "差分を取る", 0)];
+        let top = palette_candidates("winmerge", &full(), &entries);
+
+        assert_eq!(top.first().and_then(user_alias), Some("winmerge"));
+        assert!(top[0].label.ends_with("  —  winmerge"), "{}", top[0].label);
+    }
+
+    /// **候補は並び順 index ではなくエイリアスを運ぶ**（PR #1534 レビュー P2）。
+    ///
+    /// index を運ぶと、候補を出してから選ぶまでのあいだに config が外部編集されて同じ位置に
+    /// 別の登録が入った場合、画面で選んだのとは違う外部プロセスが起動する。エイリアスは
+    /// 登録の同一性を表すので、実行時に引き直しても指す先がずれない。
+    #[test]
+    fn a_user_command_candidate_carries_its_alias_not_its_position() {
+        // 並び順だけが違う 2 つのスナップショット。同じエイリアスなら同じ実行対象になる。
+        let first = palette_candidates("winmerge", &full(), &[user("winmerge", "差分", 0)]);
+        let moved = palette_candidates("winmerge", &full(), &[user("winmerge", "差分", 7)]);
+        assert_eq!(first[0].target, moved[0].target);
+        assert_eq!(
+            first[0].target,
+            PaletteTarget::UserCommand("winmerge".to_string())
+        );
+    }
+
+    /// 表示名（日本語）でも引ける。IME で打てる利点は内蔵の機能名と同じ。
+    #[test]
+    fn a_user_command_is_reachable_by_its_display_name() {
+        let entries = [user("winmerge", "差分を取る", 0)];
         assert!(
-            palette_label(login).ends_with("  —  onedrive-login"),
-            "{}",
-            palette_label(login)
+            palette_candidates("差分", &full(), &entries)
+                .iter()
+                .any(|e| user_alias(e) == Some("winmerge"))
+        );
+    }
+
+    /// 内蔵コマンドを絞り込みで消す文脈でも、ユーザー定義コマンドは候補に残る。
+    ///
+    /// 実行できるかは引数マクロの値が揃っているかで決まり、[`CommandContext`] では表せない。
+    /// ここで落とすと「1 ペイン表示にしただけで `$D` しか使わない登録まで消える」。
+    #[test]
+    fn user_commands_ignore_the_command_context() {
+        let entries = [user("winmerge", "差分を取る", 0)];
+        let empty = CommandContext::default();
+        assert!(
+            palette_candidates("winmerge", &empty, &entries)
+                .iter()
+                .any(|e| user_alias(e) == Some("winmerge"))
+        );
+    }
+
+    /// 空クエリでは内蔵と合わせて全件並ぶ（内蔵が先、ユーザー定義が後）。
+    #[test]
+    fn an_empty_query_lists_user_commands_after_the_builtins() {
+        let ctx = full();
+        let entries = [user("winmerge", "差分を取る", 0), user("term", "端末", 1)];
+        let all = palette_candidates("", &ctx, &entries);
+
+        assert_eq!(all.len(), palette("", &ctx).len() + entries.len());
+        assert_eq!(
+            all.iter()
+                .rev()
+                .take(2)
+                .filter_map(user_alias)
+                .collect::<Vec<_>>(),
+            vec!["term", "winmerge"]
         );
     }
 

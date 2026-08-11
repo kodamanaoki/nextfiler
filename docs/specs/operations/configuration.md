@@ -323,6 +323,7 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `name` | `Option<String>` | ランチャーに出す表示名。空欄の登録は一覧に出さない |
+| `alias` | `Option<String>` | コマンドパレットと `[keybindings]` から名指しするための英単語名（#1344）。未設定はランチャー専用 |
 | `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。空欄の登録は一覧に出さない |
 | `args` | `Option<String>` | 引数テンプレート（マクロが使える）。未設定・空欄は「引数なし」 |
 | `working_dir` | `Option<String>` | 作業ディレクトリのテンプレート。未設定・空欄は NextFiler と同じ |
@@ -330,6 +331,7 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 ```toml
 [[user_commands]]
 name = "差分を取る"
+alias = "win-merge"
 program = 'C:\Program Files\WinMerge\WinMergeU.exe'
 args = "$D $O"
 
@@ -349,10 +351,17 @@ args = "$MF"
   打ちかけの登録もそのまま保存するため、判定は 1 か所に寄せてある）。
 - 設定ダイアログで全部消すと `user_commands = []` として保存される（キーごと消すと旧値が
   残ってしまうため）。
+- `alias` を書いた登録はコマンドパレット（`:`）に内蔵コマンドと並び、`[keybindings]` からキーを
+  割り当てられる（#1344）。語形の規約・内蔵コマンドとの衝突時の優先順位・キー割当が並べ替えに
+  追随する仕組みは
+  [コマンド仕様の「ユーザー定義コマンド」](commands.md#ユーザー定義コマンド1344)を参照。
+  語形が規約外の値や内蔵と衝突する値は採用されず `log::warn!` に落ちる（設定ダイアログは
+  入力時に理由を出して拒む）。
 
 実装: `src/domain/user_command.rs`（マクロの定義とテンプレートの解析）・
 `src/infrastructure/user_command_launch.rs`（値の差し込み・引用・起動）・
 `src/infrastructure/process_launch.rs`（`CreateProcessW` と Win32 引用規則の共通部）・
+`src/presentation/command_registry/user_entries.rs`（エイリアスの採否判定・#1344）・
 `src/presentation/windows/window_state/user_command_controller.rs`（ランチャーと対象の判定）・
 `src/presentation/dialogs/settings_dialog/category/panel_user_commands.rs`・
 `src/presentation/dialogs/user_command_edit_dialog.rs`（設定 UI）。

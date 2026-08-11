@@ -49,6 +49,7 @@ toast-user-command-not-configured = No external command is registered
 toast-user-command-local-only = Only local items can be passed to external commands
 toast-user-command-missing-value = No target available for { $macro_name }
 toast-user-command-failed = Failed to start the external command
+toast-user-command-unknown-alias = The user command bound to this key no longer exists
 user-commands-truncated = { $count } more not shown
 toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
 toast-compare-needs-dual = Folder comparison requires the dual-pane view
@@ -318,6 +319,9 @@ shortcut-help-hint = Assignments can be changed in the [keybindings] section of 
 # How the action column joins the description with the focus note. Punctuation differs per
 # language, so the brackets belong here rather than in the code.
 shortcut-entry-note = {$description} ({$note})
+# A row where [keybindings] named a user command (#1344). The display name would require
+# reading the config, so the alias — also shown in the palette — identifies it.
+shortcut-user-command = User command: {$alias}
 shortcut-category-navigation = Navigation
 shortcut-category-file-ops = File operations
 shortcut-category-selection = Selection and marking
@@ -903,11 +907,16 @@ settings-user-commands-unnamed = (unnamed)
 user-command-edit-title-add = Add user command
 user-command-edit-title-edit = Edit user command
 user-command-edit-label-name = Display name
+user-command-edit-label-alias = Alias (optional; the English word used in the command palette and key bindings)
 user-command-edit-label-program = Executable
 user-command-edit-label-args = Arguments (macros available)
 user-command-edit-label-workdir = Working directory (optional)
 user-command-edit-browse-title = Select an executable
 user-command-edit-error-required = Display name and executable are required
+user-command-alias-malformed = Use lowercase letters, digits and hyphens for an alias (e.g. win-merge)
+user-command-alias-builtin = That alias is already used by a built-in command
+user-command-alias-duplicate = That alias is already used by another user command
+user-command-alias-out-of-band = Too many registrations to give this one an alias
 user-command-edit-macro-legend = Available macros (quoting is automatic):
 user-command-macro-full-path = Full path of the focused item
 user-command-macro-name = Name of the focused item
