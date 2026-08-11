@@ -44,6 +44,7 @@ pub mod parse;
 
 use super::constants::*;
 use crate::domain::config::AppConfig;
+use crate::presentation::command_registry;
 use crate::presentation::components::menu;
 use std::sync::OnceLock;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -177,18 +178,17 @@ impl Category {
     ];
 }
 
-/// 1 コマンドの定義: 安定した名前 → `(scope, Command ID)`。
+/// 1 コマンドの定義: `Command ID` → `(scope, カテゴリ)`。
 ///
-/// `[keybindings]`（#41）でユーザーが値に書くコマンド名の正典。`name` は snake_case の
-/// 安定識別子で、i18n やメニュー文言とは独立に固定する（リネームは設定ファイル互換を壊す）。
-/// `scope` は各コマンド固有で、設定では変更できない（chord のみ差し替え可能）。
+/// `[keybindings]`（#41）でユーザーが値に書けるコマンドの一覧でもある。`scope` は各コマンド
+/// 固有で、設定では変更できない（chord のみ差し替え可能）。
 ///
-/// `category` はショートカット一覧（#906）の見出し分けにだけ使う。**表示名はここに持たず**
-/// [`command_registry`](crate::presentation::command_registry) の `name_key` を `command` で
-/// 引く（同じコマンドの表示名が 2 か所に分かれないようにするため。#876 の単一レジストリ方針）。
+/// **名前も表示名もここには持たない**——どちらも
+/// [`command_registry`](crate::presentation::command_registry) を `command` で引く（#876 の単一
+/// レジストリ方針）。ユーザーが設定ファイルへ書くコマンド名は `Command::name` そのもので、
+/// パレットに併記される名前と同一である（#1355。かつては snake_case の別名をここに持っており、
+/// 同じコマンドが `nav_back`（設定）と `go-back`（パレット）の 2 つの名前で呼ばれていた）。
 pub struct CommandSpec {
-    /// 設定ファイルで使う安定したコマンド名（snake_case）。
-    pub name: &'static str,
     /// このコマンドが属するフォーカス文脈。
     pub scope: Scope,
     /// Command ID（`menu::IDM_*`）。
@@ -197,9 +197,8 @@ pub struct CommandSpec {
     pub category: Category,
 }
 
-const fn c(name: &'static str, scope: Scope, command: usize, category: Category) -> CommandSpec {
+const fn c(scope: Scope, command: usize, category: Category) -> CommandSpec {
     CommandSpec {
-        name,
         scope,
         command,
         category,
@@ -378,255 +377,88 @@ pub const BINDINGS: &[Binding] = &[
 /// example を参照するのみ。
 pub const COMMAND_CATALOG: &[CommandSpec] = &[
     // ===== フォーカス非依存（Any）=====
+    c(Scope::Any, menu::IDM_DIR_NEW, Category::FileOps),
+    c(Scope::Any, menu::IDM_FILE_NEW, Category::FileOps),
+    c(Scope::Any, menu::IDM_FILE_EXECUTE, Category::FileOps),
+    c(Scope::Any, menu::IDM_FILE_VIEW, Category::FileOps),
+    c(Scope::Any, menu::IDM_TOOLS_USER_COMMANDS, Category::FileOps),
+    c(Scope::Any, menu::IDM_FILE_DUPLICATE, Category::FileOps),
+    c(Scope::Any, menu::IDM_EDIT_DELETE, Category::FileOps),
     c(
-        "new_folder",
-        Scope::Any,
-        menu::IDM_DIR_NEW,
-        Category::FileOps,
-    ),
-    c(
-        "new_file",
-        Scope::Any,
-        menu::IDM_FILE_NEW,
-        Category::FileOps,
-    ),
-    c(
-        "execute",
-        Scope::Any,
-        menu::IDM_FILE_EXECUTE,
-        Category::FileOps,
-    ),
-    c("view", Scope::Any, menu::IDM_FILE_VIEW, Category::FileOps),
-    c(
-        "user_commands",
-        Scope::Any,
-        menu::IDM_TOOLS_USER_COMMANDS,
-        Category::FileOps,
-    ),
-    c(
-        "duplicate",
-        Scope::Any,
-        menu::IDM_FILE_DUPLICATE,
-        Category::FileOps,
-    ),
-    c(
-        "delete",
-        Scope::Any,
-        menu::IDM_EDIT_DELETE,
-        Category::FileOps,
-    ),
-    c(
-        "delete_permanent",
         Scope::Any,
         menu::IDM_EDIT_DELETE_PERMANENT,
         Category::FileOps,
     ),
-    c("copy", Scope::Any, menu::IDM_EDIT_COPY, Category::FileOps),
-    c("move", Scope::Any, menu::IDM_EDIT_MOVE, Category::FileOps),
+    c(Scope::Any, menu::IDM_EDIT_COPY, Category::FileOps),
+    c(Scope::Any, menu::IDM_EDIT_MOVE, Category::FileOps),
+    c(Scope::Any, menu::IDM_EDIT_RENAME, Category::FileOps),
+    c(Scope::Any, menu::IDM_EDIT_RENAME_INLINE, Category::FileOps),
     c(
-        "rename",
-        Scope::Any,
-        menu::IDM_EDIT_RENAME,
-        Category::FileOps,
-    ),
-    c(
-        "rename_inline",
-        Scope::Any,
-        menu::IDM_EDIT_RENAME_INLINE,
-        Category::FileOps,
-    ),
-    c(
-        "toggle_registered_folder",
         Scope::Any,
         menu::IDM_TOGGLE_REGISTERED_FOLDER,
         Category::Navigation,
     ),
-    c(
-        "pin_folder",
-        Scope::Any,
-        menu::IDM_PIN_FOLDER,
-        Category::Navigation,
-    ),
-    c("undo", Scope::Any, menu::IDM_EDIT_UNDO, Category::FileOps),
-    c("redo", Scope::Any, menu::IDM_EDIT_REDO, Category::FileOps),
+    c(Scope::Any, menu::IDM_PIN_FOLDER, Category::Navigation),
+    c(Scope::Any, menu::IDM_EDIT_UNDO, Category::FileOps),
+    c(Scope::Any, menu::IDM_EDIT_REDO, Category::FileOps),
     // パス / 名前のテキストコピー（#863）。#855 で `V` / `Shift+V` をビューアへ明け渡した
     // ため**既定キーを持たない**が、カタログには残す（`[keybindings]` で割り当て直せる）。
+    c(Scope::Any, menu::IDM_COPY_PATH, Category::FileOps),
+    c(Scope::Any, menu::IDM_COPY_NAME, Category::FileOps),
+    c(Scope::Any, menu::IDM_PANE_SYNC_TO_OTHER, Category::View),
+    c(Scope::Any, menu::IDM_PANE_SYNC_FROM_OTHER, Category::View),
+    c(Scope::Any, menu::IDM_VIEW_SINGLE_PANE, Category::View),
+    c(Scope::Any, menu::IDM_VIEW_DUAL_PANE, Category::View),
+    c(Scope::Any, menu::IDM_VIEW_TREE, Category::View),
+    c(Scope::Any, menu::IDM_OMNIBAR_EDIT, Category::Navigation),
+    c(Scope::Any, menu::IDM_VIEW_REFRESH, Category::View),
+    c(Scope::Any, menu::IDM_VIEW_QUICK_LOOK, Category::View),
+    c(Scope::Any, menu::IDM_NAV_GOTO, Category::Navigation),
     c(
-        "copy_path",
-        Scope::Any,
-        menu::IDM_COPY_PATH,
-        Category::FileOps,
-    ),
-    c(
-        "copy_name",
-        Scope::Any,
-        menu::IDM_COPY_NAME,
-        Category::FileOps,
-    ),
-    c(
-        "pane_sync_to_other",
-        Scope::Any,
-        menu::IDM_PANE_SYNC_TO_OTHER,
-        Category::View,
-    ),
-    c(
-        "pane_sync_from_other",
-        Scope::Any,
-        menu::IDM_PANE_SYNC_FROM_OTHER,
-        Category::View,
-    ),
-    c(
-        "view_single_pane",
-        Scope::Any,
-        menu::IDM_VIEW_SINGLE_PANE,
-        Category::View,
-    ),
-    c(
-        "view_dual_pane",
-        Scope::Any,
-        menu::IDM_VIEW_DUAL_PANE,
-        Category::View,
-    ),
-    c("view_tree", Scope::Any, menu::IDM_VIEW_TREE, Category::View),
-    c(
-        "omnibar_edit",
-        Scope::Any,
-        menu::IDM_OMNIBAR_EDIT,
-        Category::Navigation,
-    ),
-    c(
-        "refresh",
-        Scope::Any,
-        menu::IDM_VIEW_REFRESH,
-        Category::View,
-    ),
-    c(
-        "quick_look",
-        Scope::Any,
-        menu::IDM_VIEW_QUICK_LOOK,
-        Category::View,
-    ),
-    c(
-        "nav_goto",
-        Scope::Any,
-        menu::IDM_NAV_GOTO,
-        Category::Navigation,
-    ),
-    c(
-        "registered_folders_dialog",
         Scope::Any,
         menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
         Category::Navigation,
     ),
-    c(
-        "nav_root",
-        Scope::Any,
-        menu::IDM_NAV_ROOT,
-        Category::Navigation,
-    ),
-    c(
-        "nav_back",
-        Scope::Any,
-        menu::IDM_NAV_BACK,
-        Category::Navigation,
-    ),
-    c(
-        "nav_forward",
-        Scope::Any,
-        menu::IDM_NAV_FORWARD,
-        Category::Navigation,
-    ),
-    c("tab_new", Scope::Any, menu::IDM_TAB_NEW, Category::Tab),
-    c("tab_close", Scope::Any, menu::IDM_TAB_CLOSE, Category::Tab),
-    c("tab_prev", Scope::Any, menu::IDM_TAB_PREV, Category::Tab),
-    c("tab_next", Scope::Any, menu::IDM_TAB_NEXT, Category::Tab),
-    c(
-        "shortcuts_help",
-        Scope::Any,
-        menu::IDM_HELP_SHORTCUTS,
-        Category::Misc,
-    ),
+    c(Scope::Any, menu::IDM_NAV_ROOT, Category::Navigation),
+    c(Scope::Any, menu::IDM_NAV_BACK, Category::Navigation),
+    c(Scope::Any, menu::IDM_NAV_FORWARD, Category::Navigation),
+    c(Scope::Any, menu::IDM_TAB_NEW, Category::Tab),
+    c(Scope::Any, menu::IDM_TAB_CLOSE, Category::Tab),
+    c(Scope::Any, menu::IDM_TAB_PREV, Category::Tab),
+    c(Scope::Any, menu::IDM_TAB_NEXT, Category::Tab),
+    c(Scope::Any, menu::IDM_HELP_SHORTCUTS, Category::Misc),
     // ===== リストフォーカス専用（List）=====
+    c(Scope::List, menu::IDM_SELECT_TOGGLE, Category::Selection),
     c(
-        "select_toggle",
-        Scope::List,
-        menu::IDM_SELECT_TOGGLE,
-        Category::Selection,
-    ),
-    c(
-        "select_all_toggle",
         Scope::List,
         menu::IDM_SELECT_ALL_TOGGLE,
         Category::Selection,
     ),
+    c(Scope::List, menu::IDM_MARK_PATTERN, Category::Selection),
     c(
-        "mark_pattern",
-        Scope::List,
-        menu::IDM_MARK_PATTERN,
-        Category::Selection,
-    ),
-    c(
-        "mark_pattern_toggle",
         Scope::List,
         menu::IDM_MARK_PATTERN_TOGGLE,
         Category::Selection,
     ),
-    c(
-        "mark_invert",
-        Scope::List,
-        menu::IDM_MARK_INVERT,
-        Category::Selection,
-    ),
-    c(
-        "compare_mark",
-        Scope::List,
-        menu::IDM_COMPARE_MARK,
-        Category::Selection,
-    ),
-    c("edit", Scope::List, menu::IDM_FILE_EDIT, Category::FileOps),
-    c("info", Scope::List, menu::IDM_FILE_INFO, Category::FileOps),
-    c(
-        "properties",
-        Scope::List,
-        menu::IDM_FILE_PROPERTIES,
-        Category::FileOps,
-    ),
-    c(
-        "timestamp",
-        Scope::List,
-        menu::IDM_FILE_TIMESTAMP,
-        Category::FileOps,
-    ),
-    c(
-        "compress",
-        Scope::List,
-        menu::IDM_FILE_COMPRESS,
-        Category::FileOps,
-    ),
-    c(
-        "extract",
-        Scope::List,
-        menu::IDM_FILE_EXTRACT,
-        Category::FileOps,
-    ),
+    c(Scope::List, menu::IDM_MARK_INVERT, Category::Selection),
+    c(Scope::List, menu::IDM_COMPARE_MARK, Category::Selection),
+    c(Scope::List, menu::IDM_FILE_EDIT, Category::FileOps),
+    c(Scope::List, menu::IDM_FILE_INFO, Category::FileOps),
+    c(Scope::List, menu::IDM_FILE_PROPERTIES, Category::FileOps),
+    c(Scope::List, menu::IDM_FILE_TIMESTAMP, Category::FileOps),
+    c(Scope::List, menu::IDM_FILE_COMPRESS, Category::FileOps),
+    c(Scope::List, menu::IDM_FILE_EXTRACT, Category::FileOps),
     // 分割 / 結合（#868）。使う頻度が低いので**既定キーを持たない**が、`copy_path` /
     // `copy_name` と同じくカタログには載せる（`[keybindings]` で好きなキーを割り当てられる）。
     // 常設の入口はツールメニューとコマンドパレット。
+    c(Scope::List, menu::IDM_FILE_SPLIT, Category::FileOps),
+    c(Scope::List, menu::IDM_FILE_JOIN, Category::FileOps),
     c(
-        "split",
-        Scope::List,
-        menu::IDM_FILE_SPLIT,
-        Category::FileOps,
-    ),
-    c("join", Scope::List, menu::IDM_FILE_JOIN, Category::FileOps),
-    c(
-        "registered_copy",
         Scope::List,
         menu::IDM_TRANSFER_REGISTERED_COPY,
         Category::FileOps,
     ),
     c(
-        "registered_move",
         Scope::List,
         menu::IDM_TRANSFER_REGISTERED_MOVE,
         Category::FileOps,
@@ -638,25 +470,78 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     // 「どこにフォーカスがあるとき効くか」の注記を付けるため、`I` / `A` / `T` がリスト版と
     // ツリー版の 2 行として、注記付きで並ぶ形になる（同じキーが文脈で別動作になる、という
     // 一番伝えたい事実がそのまま出る）。
-    c(
-        "tree_info",
-        Scope::Tree,
-        menu::IDM_TREE_INFO,
-        Category::FileOps,
-    ),
-    c(
-        "tree_attributes",
-        Scope::Tree,
-        menu::IDM_TREE_ATTRIBUTES,
-        Category::FileOps,
-    ),
-    c(
-        "tree_timestamp",
-        Scope::Tree,
-        menu::IDM_TREE_TIMESTAMP,
-        Category::FileOps,
-    ),
+    c(Scope::Tree, menu::IDM_TREE_INFO, Category::FileOps),
+    c(Scope::Tree, menu::IDM_TREE_ATTRIBUTES, Category::FileOps),
+    c(Scope::Tree, menu::IDM_TREE_TIMESTAMP, Category::FileOps),
 ];
+
+/// #1355 以前に `config.toml` の `[keybindings]` で使えた旧コマンド名。
+///
+/// コマンド名を [`command_registry`](crate::presentation::command_registry) の一意な名前へ
+/// 一本化した際、綴りまで変わった 24 件。既存の設定ファイルを黙って壊さないため、
+/// [`spec_for_name`] は現行名で引けなかったときだけここも見る。
+///
+/// `delete_permanent` のように区切り文字しか違わない旧名はここに要らない——引き当ては
+/// [`command_registry::by_name`] が `-` / `_` を無視して行うため、自動的に一致する。
+/// **この表は増やさない**（新しいコマンドは最初から現行名で書く）。
+const DEPRECATED_COMMAND_NAMES: &[(&str, usize)] = &[
+    (
+        "toggle_registered_folder",
+        menu::IDM_TOGGLE_REGISTERED_FOLDER,
+    ),
+    ("pane_sync_to_other", menu::IDM_PANE_SYNC_TO_OTHER),
+    ("pane_sync_from_other", menu::IDM_PANE_SYNC_FROM_OTHER),
+    ("view_single_pane", menu::IDM_VIEW_SINGLE_PANE),
+    ("view_dual_pane", menu::IDM_VIEW_DUAL_PANE),
+    ("view_tree", menu::IDM_VIEW_TREE),
+    ("omnibar_edit", menu::IDM_OMNIBAR_EDIT),
+    ("quick_look", menu::IDM_VIEW_QUICK_LOOK),
+    ("nav_goto", menu::IDM_NAV_GOTO),
+    (
+        "registered_folders_dialog",
+        menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
+    ),
+    ("nav_root", menu::IDM_NAV_ROOT),
+    ("nav_back", menu::IDM_NAV_BACK),
+    ("nav_forward", menu::IDM_NAV_FORWARD),
+    ("tab_new", menu::IDM_TAB_NEW),
+    ("tab_close", menu::IDM_TAB_CLOSE),
+    ("tab_prev", menu::IDM_TAB_PREV),
+    ("tab_next", menu::IDM_TAB_NEXT),
+    ("shortcuts_help", menu::IDM_HELP_SHORTCUTS),
+    ("info", menu::IDM_FILE_INFO),
+    ("registered_copy", menu::IDM_TRANSFER_REGISTERED_COPY),
+    ("registered_move", menu::IDM_TRANSFER_REGISTERED_MOVE),
+    ("tree_info", menu::IDM_TREE_INFO),
+    ("tree_attributes", menu::IDM_TREE_ATTRIBUTES),
+    ("tree_timestamp", menu::IDM_TREE_TIMESTAMP),
+];
+
+/// `config.toml` の `[keybindings]` に書かれたコマンド名から [`CommandSpec`] を引く（#41）。
+///
+/// 現行のコマンド名（[`command_registry::by_name`]）で引き、見つからなければ
+/// [`DEPRECATED_COMMAND_NAMES`] を見る。どちらも区切り（`-` / `_`）と大文字小文字を無視する
+/// ——旧名を新しい綴り方に直しただけの `nav-back` のような書き方を弾かないため。
+/// キー割当を持てないコマンド（[`COMMAND_CATALOG`] に無い id）は `None`——名前が実在しても
+/// scope が決まらないため。
+pub fn spec_for_name(name: &str) -> Option<&'static CommandSpec> {
+    let id = command_registry::by_name(name).map(|c| c.id).or_else(|| {
+        let q = command_registry::normalize_word(name);
+        DEPRECATED_COMMAND_NAMES
+            .iter()
+            .find(|(old, _)| command_registry::normalize_word(old) == q)
+            .map(|&(_, id)| id)
+    })?;
+    COMMAND_CATALOG.iter().find(|s| s.command == id)
+}
+
+/// [`CommandSpec`] のコマンド名（設定ファイル・ショートカット一覧で使う識別子）。
+///
+/// レジストリ未掲載の id は空文字を返すが、`every_catalog_command_is_in_the_registry` が
+/// その状態を許さない。
+pub fn name_of(spec: &CommandSpec) -> &'static str {
+    command_registry::by_id(spec.command).map_or("", |c| c.name)
+}
 
 /// 実効束縛表。[`init_from_config`] が起動時に 1 度だけ設定する。未設定時は [`BINDINGS`]
 /// （既定）を使う（テストや設定なし起動）。
@@ -1407,18 +1292,46 @@ mod tests {
         for spec in COMMAND_CATALOG {
             assert!(
                 menu::ALL_MENU_IDS.iter().any(|(_, id)| *id == spec.command),
-                "カタログ '{}' の Command ID {} が menu.rs に無い",
-                spec.name,
+                "カタログの Command ID {} が menu.rs に無い",
                 spec.command
             );
         }
     }
 
+    /// カタログの各コマンドはレジストリにコマンド名を持つ（#1355）。
+    ///
+    /// 名前はもうここには無く [`command_registry`] 側にしかない。未登録の id を載せると、
+    /// `[keybindings]` から指す手段が無いコマンドが静かに増える。
     #[test]
-    fn catalog_names_are_unique() {
+    fn every_catalog_command_is_in_the_registry() {
+        for spec in COMMAND_CATALOG {
+            let name = name_of(spec);
+            assert!(
+                !name.is_empty(),
+                "id={} が command_registry に無くコマンド名を引けない",
+                spec.command
+            );
+            assert_eq!(
+                spec_for_name(name).map(|s| s.command),
+                Some(spec.command),
+                "'{name}' が自分自身を引き当てない"
+            );
+        }
+    }
+
+    /// 同じコマンドを 2 度カタログへ載せていないこと。
+    ///
+    /// 名前の一意性はレジストリ側（`aliases_are_globally_unique`）が担保するので、ここは
+    /// id の重複だけを見る（同じ id が 2 行あると scope の解決が宣言順まかせになる）。
+    #[test]
+    fn catalog_commands_are_unique() {
         for (i, a) in COMMAND_CATALOG.iter().enumerate() {
             for b in &COMMAND_CATALOG[i + 1..] {
-                assert_ne!(a.name, b.name, "コマンド名 '{}' が重複", a.name);
+                assert_ne!(
+                    a.command, b.command,
+                    "id={} がカタログに重複掲載されている",
+                    a.command
+                );
             }
         }
     }
@@ -1432,12 +1345,84 @@ mod tests {
         let example = include_str!("../../../config.toml.example");
         let tokens: std::collections::HashSet<&str> = example.split_whitespace().collect();
         for spec in COMMAND_CATALOG {
+            let name = name_of(spec);
             assert!(
-                tokens.contains(spec.name),
-                "コマンド名 '{}' が config.toml.example の一覧に無い（リネーム時は example も更新）",
-                spec.name
+                tokens.contains(name),
+                "コマンド名 '{name}' が config.toml.example の一覧に無い（リネーム時は example も更新）"
             );
         }
+    }
+
+    // ===== 旧コマンド名の互換（#1355）=====
+
+    /// #1355 以前の設定ファイルがそのまま動く。区切りを打ち直した綴りも同じく引ける。
+    #[test]
+    fn deprecated_names_still_resolve() {
+        for &(old, id) in DEPRECATED_COMMAND_NAMES {
+            assert_eq!(
+                spec_for_name(old).map(|s| s.command),
+                Some(id),
+                "旧コマンド名 '{old}' が引けない"
+            );
+            let hyphenated = old.replace('_', "-");
+            assert_eq!(
+                spec_for_name(&hyphenated).map(|s| s.command),
+                Some(id),
+                "旧コマンド名 '{hyphenated}' が引けない"
+            );
+        }
+    }
+
+    /// 旧名が現行のコマンド名 / エイリアスを覆い隠さないこと。
+    ///
+    /// 旧名は現行名で引けなかったときだけ見るので優先順では負けるが、綴りが現行の語空間と
+    /// 衝突していると「設定ファイルとパレットで同じ語が別コマンドを指す」ことになる。
+    /// **コマンド名だけでなくエイリアスまで見る**——`info` のように旧名がそのまま現行の
+    /// エイリアスになっている語が実在するため（同じコマンドを指すぶんには問題ない）。
+    #[test]
+    fn deprecated_names_do_not_shadow_current_names() {
+        for &(old, id) in DEPRECATED_COMMAND_NAMES {
+            let q = command_registry::normalize_word(old);
+            for c in command_registry::COMMANDS {
+                let hit = std::iter::once(c.name)
+                    .chain(c.aliases.iter().copied())
+                    .any(|w| command_registry::normalize_word(w) == q);
+                assert!(
+                    !hit || c.id == id,
+                    "旧名 '{old}' が別コマンド '{}' の語空間と衝突している",
+                    c.name
+                );
+            }
+        }
+    }
+
+    /// 区切り文字だけの違いは互換表に載せない（[`command_registry::by_name`] が吸収する）。
+    #[test]
+    fn separator_only_renames_need_no_compatibility_entry() {
+        assert_eq!(
+            spec_for_name("delete_permanent").map(|s| s.command),
+            Some(menu::IDM_EDIT_DELETE_PERMANENT)
+        );
+        assert_eq!(
+            spec_for_name("delete-permanent").map(|s| s.command),
+            Some(menu::IDM_EDIT_DELETE_PERMANENT)
+        );
+        for &(old, _) in DEPRECATED_COMMAND_NAMES {
+            assert!(
+                command_registry::by_name(old).is_none(),
+                "'{old}' は区切り違いで引けるので互換表から外せる"
+            );
+        }
+    }
+
+    /// キー割当を持てないコマンド（カタログ非掲載）は引けない。
+    #[test]
+    fn registry_only_commands_are_not_bindable() {
+        assert!(command_registry::by_name("about").is_some());
+        assert!(
+            spec_for_name("about").is_none(),
+            "カタログに無いコマンドへキーを割り当てられてはいけない"
+        );
     }
 
     #[test]

@@ -92,8 +92,8 @@ NextFiler で使用できるキーボードショートカットの一覧です�
 
 **注記**: フルパス / 名前のクリップボードコピーは、以前は **V** / **Shift+V** に割り当てられて
 いましたが、**V** をビューアへ譲ったため既定のキーを持ちません。コマンドパレット（`:`）と
-右クリックメニューから実行できるほか、`config.toml` の `[keybindings]` で `copy_path` /
-`copy_name` を任意のキーへ割り当てられます。
+右クリックメニューから実行できるほか、`config.toml` の `[keybindings]` で `copy-path` /
+`copy-name` を任意のキーへ割り当てられます。
 
 **注記**: [ファイルの分割 / 結合](commands.md#ファイルの分割)は使う頻度が低いため**既定のキーを
 持ちません**。メニューバーの「ツール」とコマンドパレット（`:`）から実行できるほか、`config.toml`
@@ -216,11 +216,17 @@ NextFiler で使用できるキーボードショートカットの一覧です�
   （`Ctrl+PageUp` / `Ctrl+PageDown` はタブ切替として割当可）、
   `F11`（プレビュー切替）・`Shift+Q`（クラウド管理）、`Alt+F4`（ウィンドウを閉じる）・
   `Alt+Space`（システムメニュー）。
+- **コマンド名**: コマンドパレット（`:`）が候補に併記する名前と同一です（#1355）。区切りの
+  `-` と `_`、大文字小文字は区別しません（`new-folder` と `new_folder` は同じ）。#1355 以前の
+  綴り（`nav_back` / `tab_new` / `view_tree` / `info` / `quick_look` / `tree_info` など）も
+  引き続き受け付けます。命名規約と全コマンドの一覧は
+  [コマンド仕様 § コマンド名の体系](commands.md#コマンド名の体系コマンド名--エイリアス--機能名)。
 - 不正なコマンド名・パース不能な chord・予約キーへの割当は起動時に警告ログを出して
   スキップし、既定へフォールバックします（起動は妨げません）。
 
 各キーに対応する**コマンド名**と設定例の全リストは
-[`config.toml.example`](../../../config.toml.example) の `[keybindings]` 節を参照してください。
+[`config.toml.example`](../../../config.toml.example) の `[keybindings]` 節を参照してください
+（キーを割り当てられるのはそこに挙がったコマンドだけです）。
 既定表・パーサ・マージの実装は [`src/presentation/keyboard/binding/`](../../../src/presentation/keyboard/binding.rs)
 にあります。
 

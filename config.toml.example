@@ -256,35 +256,38 @@ mode = "system"
 # Alt から開けなくなります）。Alt 併用は Alt+←/→ のような非英字キーを推奨します。
 #
 # [keybindings]
-# "K"           = "new_folder"        # 例: 既定どおり（明示しても可）
-# "F2"          = "rename_inline"     # 既定（F2 はその場編集。R はダイアログの rename）
-# "Alt+Left"    = "nav_back"          # 既定（履歴を戻る。Alt+Right が進む）
+# "K"           = "new-folder"        # 例: 既定どおり（明示しても可）
+# "F2"          = "rename-inline"     # 既定（F2 はその場編集。R はダイアログの rename）
+# "Alt+Left"    = "go-back"           # 既定（履歴を戻る。Alt+Right が進む）
 # "Delete"      = "delete"            # 既定（D と Delete の 2 キー）
-# "Shift+Delete" = "delete_permanent" # 既定（Shift+D と Shift+Delete の 2 キー・完全削除）
+# "Shift+Delete" = "delete-permanent" # 既定（Shift+D と Shift+Delete の 2 キー・完全削除）
 # "Backspace"   = ""                  # （※ Backspace は予約のため実際には無効）
-# "F"           = "copy_path"         # 既定キーの無いコマンドにキーを割り当てる例。
-# "Shift+F"     = "copy_name"         #   パス/名前のコピーは V をビューアへ譲ったため
+# "F"           = "copy-path"         # 既定キーの無いコマンドにキーを割り当てる例。
+# "Shift+F"     = "copy-name"         #   パス/名前のコピーは V をビューアへ譲ったため
 #                                     #   （#855）、既定ではキーを持ちません。
 # "Shift+P"     = "split"             # ファイルの分割・結合（#868）も既定キーを持ちません
 # "Shift+U"     = "join"              #   （常設の入口はツールメニューとコマンドパレット）。
 #
+# コマンド名はコマンドパレット（:）が候補に併記する名前と同じものです（#1355）。
+# 区切りの - と _ 、大文字小文字は区別しません（"new-folder" と "new_folder" は同じ）。
+# #1355 より前の綴り（nav_back, tab_new, view_tree, info, quick_look, tree_info …）も
+# そのまま動きますが、新しく書くときは下の一覧の名前を使ってください。
+#
 # 使えるコマンド名の一覧（値に指定できる名前）:
 #   フォーカス非依存:
-#     new_folder new_file execute view duplicate delete delete_permanent copy move
-#     user_commands
-#     rename rename_inline
-#     toggle_registered_folder pin_folder undo redo copy_path copy_name
-#     pane_sync_to_other pane_sync_from_other
-#     view_single_pane view_dual_pane view_tree omnibar_edit refresh quick_look
-#     nav_goto registered_folders_dialog nav_root nav_back nav_forward
-#     tab_new tab_close tab_prev tab_next
-#     shortcuts_help
+#     new-folder new-file execute view user-commands duplicate delete
+#     delete-permanent copy move rename rename-inline register-folder
+#     pin-folder undo redo copy-path copy-name sync-to-other sync-from-other
+#     single-pane dual-pane toggle-tree focus-address-bar refresh
+#     toggle-quick-look goto registered-folders go-root go-back go-forward
+#     new-tab close-tab prev-tab next-tab shortcuts
 #   リストフォーカス専用:
-#     select_toggle select_all_toggle mark_pattern mark_pattern_toggle mark_invert
-#     compare_mark
-#     edit info properties timestamp
-#     compress extract split join registered_copy registered_move
+#     select-toggle select-all-toggle mark-pattern mark-pattern-toggle
+#     mark-invert compare-mark edit shell-properties properties timestamp
+#     compress extract split join copy-to-registered move-to-registered
 #   ツリーフォーカス専用（リスト版とは別動作）:
-#     tree_info tree_attributes tree_timestamp
+#     folder-info folder-attributes folder-timestamp
 #
 # 既定の割当は docs/specs/operations/keyboard.md を参照してください。
+# 全コマンドの名前とエイリアスは docs/specs/operations/commands.md を参照してください
+# （キーを割り当てられるのは上記のコマンドだけです）。

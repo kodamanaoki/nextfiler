@@ -123,12 +123,15 @@ Windows はメニュー活性化の要否を入力キュー側で追跡してお
 `binding.rs` の 2 つの const が正典です。
 
 - **`BINDINGS: &[Binding]`** — 既定のキー割当。`Binding { chord: Chord{key, ctrl, shift, alt}, scope, command: IDM_* }`。
-- **`COMMAND_CATALOG: &[CommandSpec]`** — `CommandSpec { name, scope, command: IDM_* }`。
-  `name` は設定ファイルでユーザーが書く安定したコマンド名（snake_case）。
+- **`COMMAND_CATALOG: &[CommandSpec]`** — `CommandSpec { scope, command: IDM_*, category }`。
+  「キーを割り当てられるコマンド」の一覧です。**名前は持ちません**——設定ファイルでユーザーが
+  書くコマンド名は `command_registry::Command::name`（#1355）で、引き当ては
+  `binding::spec_for_name` が行います（区切りの `-` / `_` と大文字小文字を無視し、#1355 以前の
+  旧名は `DEPRECATED_COMMAND_NAMES` で受けます）。
 
 `scope` は `List` / `Tree` / `Any`（フォーカス非依存）。同じキーがフォーカスで別コマンドに
-なるのは `I` / `A` / `T`（リスト版 `info`/`properties`/`timestamp` と ツリー版
-`tree_info`/`tree_attributes`/`tree_timestamp`）だけです。
+なるのは `I` / `A` / `T`（リスト版 `shell-properties`/`properties`/`timestamp` と ツリー版
+`folder-info`/`folder-attributes`/`folder-timestamp`）だけです。
 
 `BINDINGS` と `COMMAND_CATALOG` の整合はテスト（`catalog_covers_every_default_binding` 等）が
 保証します。片方を編集したらもう片方も対応させてください。
@@ -171,19 +174,23 @@ pub const KEY_H: u16 = 0x48;
 ### ステップ 3: 束縛テーブルへ登録する
 
 [src/presentation/keyboard/binding.rs](../../src/presentation/keyboard/binding.rs) の
-`BINDINGS` に既定割当を、`COMMAND_CATALOG` にコマンド名を追加します。
+`BINDINGS` に既定割当を、`COMMAND_CATALOG` にそのコマンドを追加します。
 
 ```rust
 // BINDINGS へ:
 b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
-// COMMAND_CATALOG へ（第 4 引数はショートカット一覧の見出し分け, #906）:
-c("file_hash", Scope::List, menu::IDM_FILE_HASH, Category::FileOps),
+// COMMAND_CATALOG へ（第 3 引数はショートカット一覧の見出し分け, #906）:
+c(Scope::List, menu::IDM_FILE_HASH, Category::FileOps),
 ```
 
 `Category` は `F1` のショートカット一覧（#906）でこのコマンドを載せる見出しです。一覧は
 `COMMAND_CATALOG` と実効束縛表から自動生成されるので、**ここへ足せば一覧にも自動で載ります**。
-ただし表示名はコマンドレジストリ（`command_registry::COMMANDS`）の `name_key` から引くため、
-そちらへの登録も要ります（未登録だと `every_catalog_command_has_a_display_name` が落ちます）。
+ただし表示名もコマンド名もコマンドレジストリ（`command_registry::COMMANDS`）から引くため、
+そちらへの登録が先に要ります（未登録だと `every_catalog_command_is_in_the_registry` と
+`every_catalog_command_has_a_display_name` が落ちます）。コマンド名の付け方は
+[コマンド仕様 § コマンド名の体系](../specs/operations/commands.md#コマンド名の体系コマンド名--エイリアス--機能名)
+に従い、`config.toml.example` の一覧にも同じ名前を足してください
+（`catalog_names_documented_in_example` が強制）。
 メニューやパレットへ出さないキーボード専用コマンドなら `in_palette: false` / `menu_key: None` /
 `accel_key: None` で登録してください（`accel-*` は掲載先を持つ項目だけの手書きキー表記で、
 一覧はこれを読みません）。
@@ -247,8 +254,9 @@ dispatch_commands! {
 ### ステップ 5: i18n 文字列 / パレット掲載（任意）
 
 ユーザーへ表示する文字列は Fluent ファイル（`assets/i18n/{en,ja}/nextfiler.ftl`）へ追加し、
-`crate::fl!("...")` で参照します。コマンドパレット等へ載せる場合は
-`src/presentation/command_registry.rs` の `COMMANDS` に定義を追加します。
+`crate::fl!("...")` で参照します。`src/presentation/command_registry.rs` の `COMMANDS` への
+登録は**任意ではありません**——一意なコマンド名（#1355）とショートカット一覧の表示名がここに
+しか無いためで、`in_palette` はパレットに載せるかどうかだけを決めます。
 
 ---
 
@@ -258,7 +266,7 @@ dispatch_commands! {
 
 ```toml
 [keybindings]
-"F3"     = "rename"     # "chord" = "コマンド名"
+"F3"     = "rename"     # "chord" = "コマンド名"（パレットに併記される名前と同じ）
 "Delete" = "delete"
 "J"      = ""           # 空文字で無効化
 ```

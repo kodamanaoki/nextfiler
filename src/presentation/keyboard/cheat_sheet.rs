@@ -307,12 +307,12 @@ fn bound_entry(spec: &CommandSpec) -> Option<ShortcutEntry> {
     })
 }
 
-/// コマンドの表示名。レジストリに無ければ設定ファイル用の安定名で代替する
+/// コマンドの表示名。レジストリに無ければ id を出す
 /// （`every_catalog_command_has_a_display_name` が通常はこの分岐へ来ないことを保証する）。
 fn description_of(spec: &CommandSpec) -> String {
     command_registry::by_id(spec.command)
         .map(|c| tr(c.name_key))
-        .unwrap_or_else(|| spec.name.to_string())
+        .unwrap_or_else(|| format!("id={}", spec.command))
 }
 
 /// フォーカス文脈の注記。`Any` は「どこでも効く」ので付けない。
@@ -358,22 +358,22 @@ mod tests {
 
     /// 一覧の全コマンドがレジストリから表示名を引ける（#906）。
     ///
-    /// 引けないと [`description_of`] が snake_case のコマンド名（`tab_new` 等）を素で出す。
-    /// 本 Issue の着手時点で 15 件が未登録だったので、その再発を塞ぐ。
+    /// 引けないと [`description_of`] が `id=123` を素で出す。本 Issue の着手時点で 15 件が
+    /// 未登録だったので、その再発を塞ぐ。コマンド名（#1355）もレジストリ側にしか無いため、
+    /// 未登録は設定ファイルからそのコマンドを指せないことも意味する。
     #[test]
     fn every_catalog_command_has_a_display_name() {
         for spec in COMMAND_CATALOG {
             let c = command_registry::by_id(spec.command).unwrap_or_else(|| {
                 panic!(
-                    "コマンド '{}' (id={}) が command_registry に未登録。\
-                     ショートカット一覧が表示名を出せない",
-                    spec.name, spec.command
+                    "id={} が command_registry に未登録。ショートカット一覧が表示名を出せない",
+                    spec.command
                 )
             });
             assert!(
                 c.name_key.starts_with("cmd-") || c.name_key.starts_with("menu-"),
                 "'{}' の name_key '{}' が表示名キーの形式でない",
-                spec.name,
+                c.name,
                 c.name_key
             );
         }
@@ -482,10 +482,7 @@ mod tests {
     /// 複数キーを持つコマンドは 1 行にまとめる（削除 = `D / Delete`）。
     #[test]
     fn multiple_chords_share_one_row() {
-        let delete = COMMAND_CATALOG
-            .iter()
-            .find(|s| s.name == "delete")
-            .expect("delete はカタログにある");
+        let delete = binding::spec_for_name("delete").expect("delete はカタログにある");
         let entry = bound_entry(delete).expect("既定キーがある");
         assert_eq!(entry.keys, "D / Delete");
         assert_eq!(entry.note, None, "フォーカス非依存に注記は付けない");
@@ -495,14 +492,12 @@ mod tests {
     #[test]
     fn focus_scoped_commands_carry_a_note() {
         let by_name = |name: &str| {
-            COMMAND_CATALOG
-                .iter()
-                .find(|s| s.name == name)
+            binding::spec_for_name(name)
                 .and_then(bound_entry)
                 .unwrap_or_else(|| panic!("'{name}' の行が作れない"))
         };
-        let list = by_name("info");
-        let tree = by_name("tree_info");
+        let list = by_name("shell-properties");
+        let tree = by_name("folder-info");
         assert_eq!(list.keys, "I");
         assert_eq!(tree.keys, "I");
         assert!(list.note.is_some(), "リスト専用には注記が要る");
