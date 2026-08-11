@@ -2,6 +2,8 @@
 mod basic_ops_tests;
 #[path = "job_manager_test/conflict_resolution_tests.rs"]
 mod conflict_resolution_tests;
+#[path = "job_manager_test/cross_fs_reparse_tests.rs"]
+mod cross_fs_reparse_tests;
 #[path = "job_manager_test/duplicate_finder_tests.rs"]
 mod duplicate_finder_tests;
 #[path = "job_manager_test/duplicate_name_resolve_tests.rs"]

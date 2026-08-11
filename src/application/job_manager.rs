@@ -1524,9 +1524,16 @@ fn conflict_info(
 
 /// トップレベル項目 1 件（ディレクトリなら配下も含めて）をストリーミングコピーする。
 ///
-/// 戻り値はその項目の結果種別。配下ファイルが 1 つでも競合スキップされた場合は
-/// `CopiedPartial`（Move で出所を削除してはならない）として記録し、未コピー項目の消失を防ぐ。
-/// 残らず複製できた場合のみ `Copied`。`processed_items` はファイル単位で加算する。
+/// 戻り値はその項目の結果種別。配下に**運べなかったもの**——競合スキップされたファイル、または
+/// 降りなかった reparse point（#1516）——が 1 つでも残る場合は `CopiedPartial`（Move で出所を
+/// 削除してはならない）として記録し、未コピー項目の消失を防ぐ。残らず複製できた場合のみ
+/// `Copied`。`processed_items` はファイル単位で加算する。
+///
+/// **ユーザーが明示的に選んだ起点（`top_src`）だけは、それ自体が reparse point でも 1 回降りる。**
+/// フォルダーサイズ（`application::folder_size`）と同じ規約で、「このジャンクションをコピーしたい」
+/// に対して空のフォルダーを作るのは答えになっていない。ローカル同士のコピーが `IFileOperation` に
+/// よってリンク先の実体を複製するのとも揃う。起点を 1 段降りた先の reparse point は弾かれるので、
+/// 起点が自分の親を指していてもこのループは有限で終わる。
 fn copy_one_item(
     ctx: &CrossFsCtx,
     top_src: &std::path::Path,
@@ -1536,7 +1543,8 @@ fn copy_one_item(
 ) -> Result<ItemOutcomeKind, AppError> {
     // 戻り値となるトップレベル項目の宛先。ディレクトリ作成 or ファイル書き込みで設定する。
     let mut root_dest: Option<PathBuf> = None;
-    // 配下に競合スキップされた項目があれば true（トップレベルを完全コピー扱いにしない）。
+    // 配下に運べなかった項目（競合スキップ / 降りなかった reparse point）があれば true。
+    // トップレベルを完全コピー扱いにしない＝Move が出所を消さない。
     let mut skipped_descendant = false;
     let mut copy_queue: Vec<(PathBuf, PathBuf)> =
         vec![(top_src.to_path_buf(), dest_dir.to_path_buf())];
@@ -1571,9 +1579,33 @@ fn copy_one_item(
                 crate::domain::file_system::collect_directory(ctx.src_fs.as_ref(), &src_path)
             {
                 for child in children {
-                    if child.file_type != crate::domain::file_system::FileType::ParentDir {
-                        copy_queue.push((child.path, created_dir.clone()));
+                    if child.file_type == crate::domain::file_system::FileType::ParentDir {
+                        continue;
                     }
+                    // reparse point（ジャンクション / シンボリックリンク）には降りない（#1516）。
+                    // ローカル FS はディレクトリのジャンクションを `FileType::Directory` + 属性
+                    // ビットで返すため `is_dir()` が true になり、自分の祖先を指すジャンクション
+                    // （例: `C:\Users\<user>\Application Data`）を辿るとこのキューが際限なく
+                    // 深くなる。辿り切れる場合でもリンク先の実体を二重に転送することになる。
+                    //
+                    // 唯一の歯止めは `MAX_PATH` という偶然である。実測（#1516。`TempDir` 直下を
+                    // 起点に自分自身を指すジャンクションを 1 つ置いた）では 42 階層降ったところで
+                    // 列挙が `ERROR_PATH_NOT_FOUND` を返し、宛先に空フォルダーを 43 個作った末に
+                    // fail-fast でジョブ全体が失敗した。キューが LIFO なのでリンクの側から降り、
+                    // **本来運ぶべきファイルは 1 つも書かれない**。宛先がクラウドならこの 43 回が
+                    // そのまま実 API 往復になり、残るのは失敗したジョブとゴミのフォルダーだけになる。
+                    //
+                    // 判定を `get_item` の手前——列挙が返した属性——で行うのは、再帰する他の
+                    // 5 箇所（フォルダーサイズ / 同期 / 重複検索 / 検索 / 表示プロパティの一括
+                    // 適用）と揃えるためで、クラウド FS ではリンク 1 件ぶんの往復も省ける。
+                    //
+                    // 飛ばした項目は「運べなかったもの」として扱う。リンクを運ばないまま Move が
+                    // 出所を消すと、リンク先の実体は無傷でもリンクそのものが黙って消えるため。
+                    if child.is_reparse_point() {
+                        skipped_descendant = true;
+                        continue;
+                    }
+                    copy_queue.push((child.path, created_dir.clone()));
                 }
             }
         } else {
