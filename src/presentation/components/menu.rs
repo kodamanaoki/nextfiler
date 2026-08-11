@@ -174,7 +174,7 @@ define_menu_ids! {
     IDM_HELP_ABOUT;
     /// キーボードショートカット一覧（チートシート）を開く（#906、`F1`）。一覧は束縛テーブル
     /// [`BINDINGS`](crate::presentation::keyboard::binding::BINDINGS) と
-    /// [`COMMAND_CATALOG`](crate::presentation::keyboard::binding::COMMAND_CATALOG) から
+    /// [`command_registry`](crate::presentation::command_registry) の `category` から
     /// 組み立てるため、キー割当を変えても手で追随する必要がない。
     IDM_HELP_SHORTCUTS;
 

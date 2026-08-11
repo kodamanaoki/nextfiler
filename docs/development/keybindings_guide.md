@@ -43,7 +43,7 @@ src/presentation/keyboard/
 | `navigation.rs` | `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（`handle_navigation`）。Omnibar 各モード連携・アドレス入力の正規化・SMB 接続・D&D 中止・フォーカス巡回などのフォーカス文脈カスケードを持つ。`Tab` の巡回順（コマンドバー → ツリー → 各ペイン, #827）は `TabCycle` が唯一の定義元。 |
 | `search.rs` | インクリメンタルサーチの特殊段（`handle_search`）と、前方 / 後方への再ジャンプ。 |
 | `tab_ops.rs` | タブの追加 / クローズ / 切替の実処理。`Ctrl` 併用のタブ操作コマンドの実行先。 |
-| `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名カタログ `COMMAND_CATALOG`、引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。 |
+| `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名の引き当て `command_for_name`、chord の引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。コマンドごとの `scope` / `category` は `command_registry` が持つ（#1530）。 |
 | `binding/parse.rs` | chord 文字列 ⇔ `Chord` の相互変換と、予約キー判定 `is_reserved`。 |
 | `binding/merge.rs` | `config.toml` の `[keybindings]` を既定表へ重ねて実効束縛表を作る（`build_effective`）。バリデーションと警告。 |
 | `key_mapping.rs` | 「コントロール既定へ素通しするキー」（`is_navigation_key` / `is_tree_navigation_key`）と、「そのキーをコマンドとして横取りするか」（`should_handle_in_list_view`、束縛テーブルから導出）の判定。 |
@@ -120,21 +120,26 @@ Windows はメニュー活性化の要否を入力キュー側で追跡してお
 
 ## 束縛テーブルの構造
 
-`binding.rs` の 2 つの const が正典です。
+正典は 2 か所です。
 
-- **`BINDINGS: &[Binding]`** — 既定のキー割当。`Binding { chord: Chord{key, ctrl, shift, alt}, scope, command: IDM_* }`。
-- **`COMMAND_CATALOG: &[CommandSpec]`** — `CommandSpec { scope, command: IDM_*, category }`。
-  「キーを割り当てられるコマンド」の一覧です。**名前は持ちません**——設定ファイルでユーザーが
-  書くコマンド名は `command_registry::Command::name`（#1355）で、引き当ては
-  `binding::spec_for_name` が行います（区切りの `-` / `_` と大文字小文字を無視し、#1355 以前の
-  旧名は `DEPRECATED_COMMAND_NAMES` で受けます）。
+- **`binding.rs` の `BINDINGS: &[Binding]`** — 既定のキー割当。
+  `Binding { chord: Chord{key, ctrl, shift, alt}, scope, command: IDM_* }`。
+- **`command_registry.rs` の `COMMANDS: &[Command]`** — コマンド定義。`scope` と `category` を
+  各コマンドが持ちます（#1530）。設定ファイルでユーザーが書くコマンド名は `Command::name`
+  （#1355）で、引き当ては `binding::command_for_name` が行います（区切りの `-` / `_` と
+  大文字小文字を無視し、#1355 以前の旧名は `DEPRECATED_COMMAND_NAMES` で受けます）。
 
 `scope` は `List` / `Tree` / `Any`（フォーカス非依存）。同じキーがフォーカスで別コマンドに
 なるのは `I` / `A` / `T`（リスト版 `shell-properties`/`properties`/`timestamp` と ツリー版
 `folder-info`/`folder-attributes`/`folder-timestamp`）だけです。
 
-`BINDINGS` と `COMMAND_CATALOG` の整合はテスト（`catalog_covers_every_default_binding` 等）が
-保証します。片方を編集したらもう片方も対応させてください。
+**キーを割り当てられるのはレジストリの全コマンド**です（#1530）。既定キーの有無は関係なく、
+`batch-rename` のようにメニュー / パレット専用のコマンドも `[keybindings]` から割り当てられます。
+かつては `binding.rs` に `COMMAND_CATALOG` という別表があり、そこへ載せたコマンドしか
+割り当てられませんでした（レジストリ 104 のうち 49 が割当不可）。
+
+`BINDINGS` の `scope` がレジストリの宣言と食い違っていないことは
+`default_bindings_agree_with_the_declared_scope` が保証します。
 
 ---
 
@@ -174,23 +179,21 @@ pub const KEY_H: u16 = 0x48;
 ### ステップ 3: 束縛テーブルへ登録する
 
 [src/presentation/keyboard/binding.rs](../../src/presentation/keyboard/binding.rs) の
-`BINDINGS` に既定割当を、`COMMAND_CATALOG` にそのコマンドを追加します。
+`BINDINGS` へ既定割当を 1 行足します。
 
 ```rust
-// BINDINGS へ:
 b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
-// COMMAND_CATALOG へ（第 3 引数はショートカット一覧の見出し分け, #906）:
-c(Scope::List, menu::IDM_FILE_HASH, Category::FileOps),
 ```
 
-`Category` は `F1` のショートカット一覧（#906）でこのコマンドを載せる見出しです。一覧は
-`COMMAND_CATALOG` と実効束縛表から自動生成されるので、**ここへ足せば一覧にも自動で載ります**。
-ただし表示名もコマンド名もコマンドレジストリ（`command_registry::COMMANDS`）から引くため、
-そちらへの登録が先に要ります（未登録だと `every_catalog_command_is_in_the_registry` と
-`every_catalog_command_has_a_display_name` が落ちます）。コマンド名の付け方は
+`scope` と `category` はコマンドレジストリ（`command_registry::COMMANDS`）側の登録が持つので、
+**そちらへの登録が先に要ります**。`scope` は既定束縛と一致していなければならず
+（`default_bindings_agree_with_the_declared_scope`）、`category` は `F1` のショートカット一覧
+（#906）でこのコマンドを載せる見出しです。一覧はレジストリと実効束縛表から自動生成されるので、
+**キーを割り当てれば一覧にも自動で載ります**（各カテゴリ内の並びはレジストリの宣言順）。
+コマンド名の付け方は
 [コマンド仕様 § コマンド名の体系](../specs/operations/commands.md#コマンド名の体系コマンド名--エイリアス--機能名)
-に従い、`config.toml.example` の一覧にも同じ名前を足してください
-（`catalog_names_documented_in_example` が強制）。
+に従ってください。`config.toml.example` は名前の一覧を持たない（`commands.md` を参照する）ため
+追随は不要です。
 メニューやパレットへ出さないキーボード専用コマンドなら `in_palette: false` / `menu_key: None` /
 `accel_key: None` で登録してください（`accel-*` は掲載先を持つ項目だけの手書きキー表記で、
 一覧はこれを読みません）。
@@ -207,11 +210,10 @@ c(Scope::List, menu::IDM_FILE_HASH, Category::FileOps),
 > `すべて選択␉No localization for id: "accel-edit-select-all"` が出ます（実測）。
 > `accel_keys_exist_in_both_catalogs` が検出します。
 
-既定キーを持たせない（メニュー / コマンドパレット専用にする）場合は、`BINDINGS` にも
-`COMMAND_CATALOG` にも載せません。カタログは「既定表に現れるコマンド」の一覧である
-（`catalog_entries_all_appear_in_defaults` が強制）ため、既定キーの無いコマンドは
-`config.toml` の `[keybindings]` でも割り当てられません。例:
-`IDM_BATCH_RENAME`・`IDM_COPY_PARENT_PATH`。
+既定キーを持たせない（メニュー / コマンドパレット専用にする）場合は `BINDINGS` に載せません。
+レジストリへの登録だけで**利用者は `[keybindings]` から割り当てられます**（#1530。例:
+`batch-rename` / `copy-parent-path` / `toggle-hidden`）。「既定キーを外す」ことは
+「二度と割り当てられなくする」ことではありません。
 
 これだけで横取り判定（`intercept_in_view`）とディスパッチ（`command_for`）の両方に反映されます。
 かつて必要だった `is_command_key` / `should_handle_in_list_view` / 用途別 `match` への個別登録は
@@ -330,7 +332,7 @@ id として束縛します。押下時の流れは次のとおりです。
   - `Ctrl`+英字は常に検索（開始 / 次候補）に予約されており、コマンドへは割り当てられません
     （`parse::is_reserved`）。
 - **ビルド確認**: 変更後は必ず `cargo check` と `cargo test` でエラーが無いことを確認して
-  ください（束縛テーブルとカタログの整合はテストが検証します）。
+  ください（束縛テーブルとレジストリ宣言の整合はテストが検証します）。
 - **テストの所在**: 「chord × フォーカス状態 → Command ID」は `handler.rs` の
   `chord_and_focus_resolve_to_command_id_table`、既定表全件の引き当ては `binding.rs` の
   `every_default_binding_resolves_to_itself`、「どのキーを横取りしてメインウィンドウへ送るか」は

@@ -230,9 +230,9 @@ NextFiler で使用できるキーボードショートカットの一覧です�
 - 不正なコマンド名・パース不能な chord・予約キーへの割当は起動時に警告ログを出して
   スキップし、既定へフォールバックします（起動は妨げません）。
 
-各キーに対応する**コマンド名**と設定例の全リストは
-[`config.toml.example`](../../../config.toml.example) の `[keybindings]` 節を参照してください
-（内蔵コマンドでキーを割り当てられるのはそこに挙がったものだけです）。
+設定例と書式は [`config.toml.example`](../../../config.toml.example) の `[keybindings]` 節を、
+値に書ける**コマンド名の全リスト**は [コマンド仕様](commands.md) を参照してください
+（**既定キーの有無に関わらず全コマンドへ割り当てられます**。#1530）。
 既定表・パーサ・マージの実装は [`src/presentation/keyboard/binding/`](../../../src/presentation/keyboard/binding.rs)
 にあります。
 

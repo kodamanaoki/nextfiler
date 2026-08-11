@@ -276,28 +276,20 @@ mode = "system"
 #                                     #   （#855）、既定ではキーを持ちません。
 # "Shift+P"     = "split"             # ファイルの分割・結合（#868）も既定キーを持ちません
 # "Shift+U"     = "join"              #   （常設の入口はツールメニューとコマンドパレット）。
+# "H"           = "toggle-hidden"     # メニュー / パレットにしか入口の無いコマンドも
+# "Shift+R"     = "batch-rename"      #   すべて割り当てられます（#1530）。
+# "Shift+T"     = "open-terminal"
 #
 # コマンド名はコマンドパレット（:）が候補に併記する名前と同じものです（#1355）。
 # 区切りの - と _ 、大文字小文字は区別しません（"new-folder" と "new_folder" は同じ）。
 # #1355 より前の綴り（nav_back, tab_new, view_tree, info, quick_look, tree_info …）も
-# そのまま動きますが、新しく書くときは下の一覧の名前を使ってください。
+# そのまま動きますが、新しく書くときは現在の名前を使ってください。
 #
-# 使えるコマンド名の一覧（値に指定できる名前）:
-#   フォーカス非依存:
-#     new-folder new-file execute view user-commands duplicate delete
-#     delete-permanent copy move rename rename-inline register-folder
-#     pin-folder undo redo copy-path copy-name sync-to-other sync-from-other
-#     single-pane dual-pane toggle-tree focus-address-bar refresh
-#     toggle-quick-look goto registered-folders go-root go-back go-forward
-#     new-tab close-tab prev-tab next-tab shortcuts
-#   リストフォーカス専用:
-#     select-toggle select-all-toggle mark-pattern mark-pattern-toggle
-#     mark-invert compare-mark edit shell-properties properties timestamp
-#     compress extract split join copy-to-registered move-to-registered
-#   ツリーフォーカス専用（リスト版とは別動作）:
-#     folder-info folder-attributes folder-timestamp
+# 値に書ける名前は**全コマンドの名前**です（#1530。既定キーの有無は関係ありません）。
+# 一覧は docs/specs/operations/commands.md にあり、コマンドパレット（:）を開いて表示される
+# 候補にも常に併記されています。
 #
-# 上記のほか、[[user_commands]] に alias を付けた登録も名前で割り当てられます（#1344）:
+# そのほか、[[user_commands]] に alias を付けた登録も名前で割り当てられます（#1344）:
 #
 # "Shift+B"     = "win-merge"         # alias = "win-merge" の登録を直接起動
 #
@@ -306,5 +298,4 @@ mode = "system"
 # そのキーは「割り当て先のユーザーコマンドが見つかりません」と知らせます。
 #
 # 既定の割当は docs/specs/operations/keyboard.md を参照してください。
-# 全コマンドの名前とエイリアスは docs/specs/operations/commands.md を参照してください
-# （内蔵コマンドでキーを割り当てられるのは上記の一覧にあるものだけです）。
+# 全コマンドの名前とエイリアスは docs/specs/operations/commands.md を参照してください。

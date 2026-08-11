@@ -11,7 +11,7 @@
 ### 一般機能
 - [x] **ブックマーク**: 頻繁にアクセスするパスを登録・ジャンプできる機能（登録フォルダー。`registered_folder_manager.rs`・設定のブックマークパネル）
 - [x] **コマンドパレット**: リスト/ツリーにフォーカスがある状態で `:` キーを押すと Omnibar のコマンドモードが開き、パレット掲載対象（`Command::in_palette`）のうち現在の文脈で実行可能なコマンドを検索・実行（#42）。`in_palette: false` のコマンドと、現在の選択・パスで無効なコマンドは候補に出ない
-- [x] **キーバインディング**: `config.toml` の `[keybindings]` で、コマンドカタログ（`COMMAND_CATALOG`）掲載コマンドのショートカットキーを変更（#41）。予約キー（単独の `/` `:` `S`、`Enter`/`Esc`/`Tab`/`Backspace`、`Ctrl`+英字、`F11`、`Shift+Q`、単独の `PageUp`/`PageDown`、`Alt+F4`/`Alt+Space`）は固定で、割り当てても無視される
+- [x] **キーバインディング**: `config.toml` の `[keybindings]` で、全コマンド（`command_registry::COMMANDS`）のショートカットキーを変更（#41 / #1530）。予約キー（単独の `/` `:` `S`、`Enter`/`Esc`/`Tab`/`Backspace`、`Ctrl`+英字、`F11`、`Shift+Q`、単独の `PageUp`/`PageDown`、`Alt+F4`/`Alt+Space`）は固定で、割り当てても無視される
 - [x] **ピン留めフォルダー**: `^` でフォルダーをピン留めし、ツリーの「ピン留め」セクション（`pinned://`）から辿る（#657）
 
 ### ファイル操作
