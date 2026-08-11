@@ -150,9 +150,14 @@ fn macro_legend() -> String {
 struct DialogState {
     result: Option<UserCommandConfig>,
     initial: UserCommandConfig,
-    /// **他の**登録が既に使っているエイリアス（#1344）。編集中の登録自身のものは含めない
-    /// （含めると、名前を変えずに引数だけ直したときに自分自身と衝突して保存できなくなる）。
-    taken_aliases: Vec<String>,
+    /// 編集前の**全**登録（#1344）。エイリアスの検証で「保存したらこうなる」を組むのに使う。
+    ///
+    /// 他の行のエイリアスだけを集めた形では足りない——実行できない行を数えてしまうし、
+    /// 重複の先頭を編集したときに自分が負ける（[`user_entries::validate_in_context`] の
+    /// ドキュメント参照）。
+    siblings: Vec<UserCommandConfig>,
+    /// 編集中の行の位置。追加なら `None`。
+    editing: Option<usize>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
@@ -244,8 +249,10 @@ impl DialogState {
     /// ——「保存したのに出ない」を作らないよう、ここで理由を示して止める。
     ///
     /// エイリアス（#1344）は省略可だが、書いたなら**使える形か**をここで確かめる。語形が
-    /// 規約外だったり内蔵コマンドと衝突したりする語は `user_entries::resolve` が黙って落とす
-    /// ので、保存できてしまうと「パレットにもキーにも出てこない」理由が画面から分からない。
+    /// 規約外・内蔵コマンドと衝突・他の登録と重複・帯の上限超えのいずれかなら
+    /// `user_entries::resolve` が黙って落とすので、保存できてしまうと「パレットにもキーにも
+    /// 出てこない」理由が画面から分からない。判定は候補を差し込んだ全体を `resolve` へ通す
+    /// [`user_entries::validate_in_context`] に任せる（自前で組み立て直すと実効列とずれる）。
     fn validate_and_collect(&self, window: HWND) -> Option<UserCommandConfig> {
         let name = Self::get_text(window, ID_NAME_EDIT).trim().to_string();
         let program = Self::get_text(window, ID_PROGRAM_EDIT).trim().to_string();
@@ -261,9 +268,22 @@ impl DialogState {
             }
         }
 
+        // 引数は「間の空白が区切り」なので前後だけ落とす。空欄は `None` にして
+        // config へ書かない（既定と同じ意味なので、無い状態を保つ）。
         let alias = Self::get_text(window, ID_ALIAS_EDIT).trim().to_string();
-        if !alias.is_empty()
-            && let Some(problem) = user_entries::validate_alias(&alias, &self.taken_aliases)
+        let args = Self::get_text(window, ID_ARGS_EDIT).trim().to_string();
+        let working_dir = Self::get_text(window, ID_WORKDIR_EDIT).trim().to_string();
+
+        let candidate = UserCommandConfig {
+            name: Some(name),
+            alias: (!alias.is_empty()).then_some(alias),
+            program: Some(program),
+            args: (!args.is_empty()).then_some(args),
+            working_dir: (!working_dir.is_empty()).then_some(working_dir),
+        };
+
+        if let Some(problem) =
+            user_entries::validate_in_context(&self.siblings, self.editing, &candidate)
         {
             self.reject(
                 window,
@@ -272,19 +292,7 @@ impl DialogState {
             );
             return None;
         }
-
-        // 引数は「間の空白が区切り」なので前後だけ落とす。空欄は `None` にして
-        // config へ書かない（既定と同じ意味なので、無い状態を保つ）。
-        let args = Self::get_text(window, ID_ARGS_EDIT).trim().to_string();
-        let working_dir = Self::get_text(window, ID_WORKDIR_EDIT).trim().to_string();
-
-        Some(UserCommandConfig {
-            name: Some(name),
-            alias: (!alias.is_empty()).then_some(alias),
-            program: Some(program),
-            args: (!args.is_empty()).then_some(args),
-            working_dir: (!working_dir.is_empty()).then_some(working_dir),
-        })
+        Some(candidate)
     }
 
     /// 入力を拒み、理由を出して当該の欄へフォーカスを戻す。
@@ -515,13 +523,14 @@ impl UserCommandEditDialog {
     ///
     /// `initial` が `Some` なら編集モード（値を初期表示）。OK なら入力内容、キャンセルなら
     /// `None` を返す。
-    /// `taken_aliases` には、いま編集している登録**以外**が使っているエイリアスを渡す
-    /// （#1344）。重複の判定に使う。
+    /// `siblings` には**編集前の全登録**を、`editing` には編集中の行の位置（追加なら `None`）
+    /// を渡す（#1344）。エイリアスの検証で「保存したらこうなる」を組むのに使う。
     pub fn show(
         parent: HWND,
         h_font: HFONT,
         initial: Option<&UserCommandConfig>,
-        taken_aliases: Vec<String>,
+        siblings: Vec<UserCommandConfig>,
+        editing: Option<usize>,
     ) -> Option<UserCommandConfig> {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -535,7 +544,8 @@ impl UserCommandEditDialog {
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
             initial: initial.cloned().unwrap_or_default(),
-            taken_aliases,
+            siblings,
+            editing,
             h_font,
             owned_font: None,
             dpi,

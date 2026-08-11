@@ -16,25 +16,22 @@
 //! 差し替えられてしまい、破壊的操作の取り違えが診断できない。落とした語は
 //! [`AliasConflict`] として返し、呼び出し側が `log::warn!` や設定ダイアログの検証に使う。
 
-use crate::domain::config::AppConfig;
+use crate::domain::config::{AppConfig, UserCommandConfig};
 use crate::presentation::command_registry::{COMMANDS, is_well_formed_word, normalize_word};
 use crate::presentation::components::menu;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// パレット・キー割当から名指しできるユーザー定義コマンド 1 件。
+///
+/// **並び順 index は「今この設定の中での位置」でしかなく、登録の同一性ではない。** ここから
+/// 実行へ渡すのは常に [`alias`](Self::alias) のほうで、index は採否の判定（帯の上限）と
+/// ランチャーとの突き合わせにしか使わない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserEntry {
     /// `config.user_commands()`（実行できる登録だけの列）での並び順。
     pub index: usize,
-    /// 実行時に送る `WM_COMMAND` の id（[`menu::USER_CMD_FIRST`] + [`index`](Self::index)）。
-    ///
-    /// ランチャーのポップアップが振るのと**同じ id** で、受け側も同じ経路（`user_cmd_index`
-    /// → `run_by_index`）へ合流する。パレットは打鍵のたびにその時点の設定から組み直すため、
-    /// 並び順 index を使っても陳腐化しない（陳腐化するのはキー割当だけで、そちらは
-    /// [`menu::USER_ALIAS_CMD_FIRST`] の帯が受け持つ）。
-    pub id: usize,
-    /// 設定に書かれたままのエイリアス。
+    /// 設定に書かれたままのエイリアス。**登録を指す唯一の安定した識別子**。
     pub alias: String,
     /// ランチャーにも出る表示名。パレットの行の左側になる。
     pub display: String,
@@ -68,6 +65,11 @@ impl AliasProblem {
 /// 採用できなかったエイリアス 1 件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AliasConflict {
+    /// `config.user_commands()`（実行できる登録だけの列）での並び順。
+    ///
+    /// [`UserEntry::index`] と同じ基準。同じエイリアスが複数行に現れうるので、どの行の話かは
+    /// 文字列ではなくここで特定する（設定ダイアログが「この行は採用されたか」を引くのに使う）。
+    pub index: usize,
     /// 設定に書かれたままのエイリアス。
     pub alias: String,
     /// その登録の表示名（どの行の話かを利用者へ示すため）。
@@ -111,6 +113,7 @@ pub fn resolve(config: &AppConfig) -> (Vec<UserEntry>, Vec<AliasConflict>) {
         let display = entry.display_name().unwrap_or_default().to_string();
         let mut reject = |problem| {
             conflicts.push(AliasConflict {
+                index,
                 alias: alias.to_string(),
                 display: display.clone(),
                 problem,
@@ -132,7 +135,6 @@ pub fn resolve(config: &AppConfig) -> (Vec<UserEntry>, Vec<AliasConflict>) {
 
         entries.push(UserEntry {
             index,
-            id: menu::USER_CMD_FIRST + index,
             alias: alias.to_string(),
             display,
         });
@@ -160,24 +162,63 @@ fn classify(alias: &str, taken: &HashSet<String>) -> Result<String, AliasProblem
     Ok(word)
 }
 
-/// エイリアス 1 件を、他の登録が使っている `taken` と突き合わせて検証する（#1344）。
+/// 編集後の登録を**元の位置へ差し込んだ全体**を [`resolve`] に通し、その行のエイリアスが
+/// 採用されるかを見る（#1344）。使えるなら `None`、駄目ならその理由を返す。
 ///
-/// 設定ダイアログの入力チェック用。使えるなら `None`、駄目ならその理由を返す。
-/// 帯の上限（[`AliasProblem::OutOfBand`]）はここでは見ない——登録の位置は入力欄の値では
-/// なく一覧の並びで決まるため。
+/// 設定ダイアログの入力チェック用。`entries` は編集前の全登録（`config.user_commands` の
+/// 生の配列）、`editing` は編集中の行の位置（追加なら `None`）、`candidate` は保存しようと
+/// している登録。
 ///
-/// `taken` は**そのまま集合にしない**。[`resolve`] が押さえるのは採用できた語だけなので、
-/// 手書きの config に紛れ込んだ使えないエイリアス（語形不正・内蔵と衝突）を数えると、
-/// 実際には空いている語を「別のユーザーコマンドが使っています」と拒んでしまう。
-/// [`resolve`] とまったく同じ順序で積み上げて揃える。
-pub fn validate_alias(alias: &str, taken: &[String]) -> Option<AliasProblem> {
-    let mut effective: HashSet<String> = HashSet::new();
-    for other in taken {
-        if let Ok(word) = classify(other, &effective) {
-            effective.insert(word);
+/// **判定を自前で組み立て直さず [`resolve`] を通すのが肝**（PR #1534 レビュー P2 ×2）。
+/// 「他の行の alias を集めて先頭から分類する」形にすると、レジストリの実効列と 3 つずれる:
+///
+/// 1. 実行できない行（`program` 欠落など）を数えてしまう——実行時はその行を無視するので、
+///    別の runnable な行が同じ語を使えるのに UI だけが Duplicate として拒む
+/// 2. 重複の**先頭**（実効側で勝っている行）を編集すると、後ろの負けた行を先勝ち扱いして
+///    しまい、内容を変えていないのに保存できなくなる
+/// 3. 帯の上限（[`AliasProblem::OutOfBand`]）を見られない——登録の位置は入力欄の値ではなく
+///    一覧の並びで決まるため。64 件目を越える位置に付けたエイリアスは `resolve` が黙って
+///    捨てるので、UI が受理すると「保存できたのにパレットにもキーにも出てこない」になる
+pub fn validate_in_context(
+    entries: &[UserCommandConfig],
+    editing: Option<usize>,
+    candidate: &UserCommandConfig,
+) -> Option<AliasProblem> {
+    let alias = candidate.alias()?;
+
+    // 候補を差し込んだ「保存したらこうなる」全体を作る。
+    let mut all = entries.to_vec();
+    let pos = match editing.filter(|i| *i < all.len()) {
+        Some(i) => {
+            all[i] = candidate.clone();
+            i
         }
+        None => {
+            all.push(candidate.clone());
+            all.len() - 1
+        }
+    };
+
+    // 候補自身が実行できない登録なら `resolve` の列に載らない。語形と内蔵だけ見ておく
+    // （必須欄の検査が先に走るのでダイアログからは通常ここへ来ない）。
+    if !all[pos].is_runnable() {
+        return classify(alias, &HashSet::new()).err();
     }
-    classify(alias, &effective).err()
+
+    // 実行できる登録だけの列での位置。`resolve` が振る index と同じ基準。
+    let runnable_index = all[..pos].iter().filter(|e| e.is_runnable()).count();
+    let config = AppConfig {
+        user_commands: Some(all),
+        ..Default::default()
+    };
+    let (accepted, conflicts) = resolve(&config);
+    if accepted.iter().any(|e| e.index == runnable_index) {
+        return None;
+    }
+    conflicts
+        .iter()
+        .find(|c| c.index == runnable_index)
+        .map(|c| c.problem)
 }
 
 /// 名指しできる登録だけを返す（[`resolve`] の採用ぶん）。
@@ -223,7 +264,7 @@ mod tests {
         }
     }
 
-    /// エイリアスを書いた登録だけが名指しの対象になり、id はランチャーと同じ帯で振られる。
+    /// エイリアスを書いた登録だけが名指しの対象になる。index はランチャーの並びと一致する。
     #[test]
     fn only_aliased_entries_become_addressable() {
         let config = config_with(vec![
@@ -237,12 +278,12 @@ mod tests {
         assert_eq!(
             entries
                 .iter()
-                .map(|e| (e.index, e.id, e.alias.as_str()))
+                .map(|e| (e.index, e.alias.as_str()))
                 .collect::<Vec<_>>(),
             vec![
-                (0, menu::USER_CMD_FIRST, "winmerge"),
+                (0, "winmerge"),
                 // エイリアスの無い登録も index は消費する（ランチャーの並びと一致させる）。
-                (2, menu::USER_CMD_FIRST + 2, "term"),
+                (2, "term"),
             ]
         );
     }
@@ -265,7 +306,7 @@ mod tests {
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].alias, "winmerge");
-        assert_eq!(entries[0].id, menu::USER_CMD_FIRST);
+        assert_eq!(entries[0].index, 0);
     }
 
     /// 内蔵コマンドの語空間と衝突するエイリアスは採用しない（内蔵が勝つ）。
@@ -363,32 +404,91 @@ mod tests {
         assert_eq!(find_by_alias(&config, "unknown"), None);
     }
 
-    /// 設定ダイアログの入力チェックは [`resolve`] と同じ判定を返す。
+    // ===== 設定ダイアログの入力チェック（PR #1534 レビュー P2 ×2）=====
+
+    /// 追加しようとしている登録 1 件。
+    fn candidate(alias: &str) -> UserCommandConfig {
+        entry("候補", Some(alias))
+    }
+
+    /// 素の判定（語形・内蔵・重複）は [`resolve`] と一致する。
     #[test]
-    fn validate_alias_agrees_with_resolve() {
-        assert_eq!(validate_alias("win-merge", &[]), None);
+    fn validate_in_context_agrees_with_resolve() {
         assert_eq!(
-            validate_alias("Win Merge", &[]),
+            validate_in_context(&[], None, &candidate("win-merge")),
+            None
+        );
+        assert_eq!(
+            validate_in_context(&[], None, &candidate("Win Merge")),
             Some(AliasProblem::Malformed)
         );
-        assert_eq!(validate_alias("copy", &[]), Some(AliasProblem::Builtin));
         assert_eq!(
-            validate_alias("tool", &["t-o-o-l".to_string()]),
+            validate_in_context(&[], None, &candidate("copy")),
+            Some(AliasProblem::Builtin)
+        );
+        assert_eq!(
+            validate_in_context(&[entry("既存", Some("t-o-o-l"))], None, &candidate("tool")),
+            Some(AliasProblem::Duplicate)
+        );
+        // エイリアスを付けない登録は検査そのものが不要。
+        assert_eq!(validate_in_context(&[], None, &entry("無名", None)), None);
+    }
+
+    /// **実行できない行はその語を押さえない。**
+    ///
+    /// `resolve` が走査するのは `config.user_commands()`（実行できる行だけ）なので、手書きの
+    /// config に `program` を欠いた `alias = "tool"` があっても、実行時は別の runnable な行が
+    /// `tool` を使える。UI だけが Duplicate として拒むと、保存できない理由が実態と食い違う。
+    #[test]
+    fn an_unrunnable_row_does_not_reserve_its_alias() {
+        let broken = UserCommandConfig {
+            name: Some("打ちかけ".to_string()),
+            alias: Some("tool".to_string()),
+            ..Default::default() // program 無し = 実行できない
+        };
+        assert_eq!(
+            validate_in_context(&[broken], None, &candidate("tool")),
+            None
+        );
+    }
+
+    /// **重複の先頭（実効側で勝っている行）は、内容を変えなくても保存できる。**
+    ///
+    /// 「自分以外の alias を集める」形だと、後ろの負けた行を先勝ち扱いしてしまい、
+    /// エイリアスを変えずに引数だけ直したときに自分自身の語で拒まれる。
+    #[test]
+    fn the_winning_row_of_a_duplicate_pair_can_still_be_saved() {
+        let rows = vec![entry("勝ち", Some("tool")), entry("負け", Some("tool"))];
+        // 先頭（index 0）は実効側で採用されている行。編集しても通る。
+        assert_eq!(
+            validate_in_context(&rows, Some(0), &candidate("tool")),
+            None
+        );
+        // 後ろ（index 1）は元から負けている行。こちらは Duplicate のまま。
+        assert_eq!(
+            validate_in_context(&rows, Some(1), &candidate("tool")),
             Some(AliasProblem::Duplicate)
         );
     }
 
-    /// 使えないエイリアスは `taken` に数えない（その語は空いている）。
+    /// **帯の上限もここで弾く。**
     ///
-    /// `resolve` が押さえるのは採用できた語だけなので、ここで生の文字列を数えると
-    /// 「手書きの config に `TOOL` と書いてある」だけで `tool` が拒まれる——実際には
-    /// `TOOL` は語形の段で落ちており、`tool` は誰も使っていない。
+    /// 64 件目を越える位置に付けたエイリアスは `resolve` が `OutOfBand` で捨てるので、UI が
+    /// 受理すると「保存できたのにパレットにもキー割当にも出てこない」になる。
     #[test]
-    fn unusable_aliases_do_not_reserve_their_word() {
-        // 語形の段で落ちる綴り。
-        assert_eq!(validate_alias("tool", &["TOOL".to_string()]), None);
-        // 内蔵と衝突して落ちる綴り（`copy` を押さえた登録は存在しないのと同じ）。
-        assert_eq!(validate_alias("tool", &["copy".to_string()]), None);
+    fn a_row_beyond_the_band_is_rejected_at_input_time() {
+        let full: Vec<UserCommandConfig> = (0..menu::USER_CMD_CAPACITY)
+            .map(|i| entry(&format!("登録{i}"), None))
+            .collect();
+        assert_eq!(
+            validate_in_context(&full, None, &candidate("overflow")),
+            Some(AliasProblem::OutOfBand)
+        );
+        // 1 件少なければちょうど収まる（境界の向きを取り違えていないこと）。
+        assert_eq!(
+            validate_in_context(&full[..full.len() - 1], None, &candidate("overflow")),
+            None
+        );
     }
 
     /// 登録が無い設定でも空を返すだけで、問題として数えない。

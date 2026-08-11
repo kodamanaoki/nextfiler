@@ -546,7 +546,17 @@ impl OmnibarController {
 
     /// 現在選択中（未選択なら先頭）のコマンドを実行する。コマンドモードを抜けてから
     /// `WM_COMMAND(id)` をメインウィンドウへ送り、既存の CommandHandler へ合流させる。
+    ///
+    /// ユーザー定義コマンド（#1344）だけは `WM_COMMAND` を経由せず、**エイリアスで**
+    /// [`UserCommandController::run_by_alias`] を呼ぶ。候補はパレットを開いた時点の
+    /// スナップショットで、ここへ来るまでに config が外部編集されうる——並び順 index を
+    /// 送ると、同じ位置に別の登録が入れ替わっていたときに画面で選んだのとは違う外部
+    /// プロセスが起動する。
+    ///
+    /// [`UserCommandController::run_by_alias`]: crate::presentation::windows::window_state::UserCommandController::run_by_alias
     pub fn execute_selected_command(state: &mut WindowState, window: HWND) {
+        use crate::presentation::command_registry::PaletteTarget;
+
         let sel = state
             .ui
             .ui_components
@@ -554,23 +564,27 @@ impl OmnibarController {
             .as_ref()
             .and_then(|ab| ab.get_cur_sel())
             .unwrap_or(0);
-        let id = state
+        let target = state
             .ui
             .ui_components
             .omnibar_command_results
             .get(sel)
-            .copied();
+            .cloned();
         // 先にモードを畳んでから実行する（実行がナビゲーション等を伴っても状態が整合するように）。
         Self::deactivate_command(state, window);
-        if let Some(id) = id {
-            unsafe {
+        match target {
+            Some(PaletteTarget::Builtin(id)) => unsafe {
                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                     window,
                     windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
                     Some(WPARAM(id)),
                     Some(LPARAM(0)),
                 );
+            },
+            Some(PaletteTarget::UserCommand(alias)) => {
+                super::UserCommandController::run_by_alias(state, &alias);
             }
+            None => {}
         }
     }
 
@@ -792,7 +806,8 @@ impl OmnibarController {
             &state.ui.ui_components.omnibar_user_commands,
         );
 
-        state.ui.ui_components.omnibar_command_results = candidates.iter().map(|c| c.id).collect();
+        state.ui.ui_components.omnibar_command_results =
+            candidates.iter().map(|c| c.target.clone()).collect();
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.clear_items();
             for c in &candidates {

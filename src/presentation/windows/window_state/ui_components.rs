@@ -54,10 +54,13 @@ pub struct UIComponents {
     /// 取得待ちのパンくずフライアウト（#825）。シェブロンを押してから子一覧が届くまでの間だけ
     /// `Some`。到着した結果がこの要求のものかを照合し、古い結果を捨てるために持つ。
     pub breadcrumb_flyout: Option<BreadcrumbFlyoutPending>,
-    /// コマンドパレット（#42）で現在ドロップダウンに並んでいるコマンドの ID 列（表示順）。
-    /// COMBOBOX のリスト位置（`CB_GETCURSEL`）からコマンド ID を引くために保持する。
+    /// コマンドパレット（#42）で現在ドロップダウンに並んでいる実行対象の列（表示順）。
+    /// COMBOBOX のリスト位置（`CB_GETCURSEL`）から実行対象を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。
-    pub omnibar_command_results: Vec<usize>,
+    ///
+    /// ユーザー定義コマンド（#1344）はエイリアスで持つ——並び順 index で持つと、候補を出して
+    /// から選ぶまでのあいだに config が外部編集されたとき、画面で選んだのと違う登録が起動する。
+    pub omnibar_command_results: Vec<crate::presentation::command_registry::PaletteTarget>,
     /// コマンドパレット（#42）が候補に混ぜる、名指しできるユーザー定義コマンド（#1344）。
     ///
     /// **パレットを開いたときに 1 度だけ**設定から解決して置く。1 打鍵ごとに解決し直すと、

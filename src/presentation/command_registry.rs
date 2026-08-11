@@ -1831,16 +1831,30 @@ pub fn best_score(query: &str, display_name: &str, name: &str, aliases: &[&str])
     best
 }
 
+/// コマンドパレット（#42）の候補を選んだときに何を実行するか。
+///
+/// **ユーザー定義コマンドを並び順 index で持たない**のが肝（PR #1534 レビュー P2）。候補は
+/// パレットを開いた時点のスナップショットだが、実行は選択後で、その間に config が外部から
+/// 編集・同期されうる。index で持つと「同じ位置に別の登録が入れ替わった」ときに、画面で選んだ
+/// のとは違う**任意の外部プロセス**が起動する（範囲外だけを弾く既存のガードでは検出できない）。
+/// エイリアスは登録の同一性を表すので、実行時に引き直しても指す先がずれない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    /// 内蔵コマンド。`WM_COMMAND(id)` をメインウィンドウへ送る。
+    Builtin(usize),
+    /// ユーザー定義コマンド（#1344）。このエイリアスで実行時に設定から引き直す。
+    UserCommand(String),
+}
+
 /// コマンドパレット（#42）のドロップダウン 1 行ぶん。
 ///
 /// 内蔵コマンドとユーザー定義コマンド（#1344）が同じ列に混ざるため、`&'static Command` では
 /// 表せない（後者は設定由来で寿命が `'static` でない）。UI が必要とするのは
-/// **送る id と出す文言**だけなので、それだけを所有する形にする。
+/// **実行対象と出す文言**だけなので、それだけを所有する形にする。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteEntry {
-    /// 実行時に `WM_COMMAND` で送る id。内蔵は `IDM_*`、ユーザー定義は
-    /// [`menu::USER_CMD_FIRST`] の帯。
-    pub id: usize,
+    /// 選んだときの実行対象。
+    pub target: PaletteTarget,
     /// ドロップダウンに出す 1 行（機能名＋コマンド名）。
     pub label: String,
 }
@@ -1876,7 +1890,7 @@ pub fn palette_candidates(
             Some((
                 score,
                 PaletteEntry {
-                    id: c.id,
+                    target: PaletteTarget::Builtin(c.id),
                     label: palette_label(&display, c.name),
                 },
             ))
@@ -1888,7 +1902,7 @@ pub fn palette_candidates(
         Some((
             score,
             PaletteEntry {
-                id: e.id,
+                target: PaletteTarget::UserCommand(e.alias.clone()),
                 label: palette_label(&e.display, &e.alias),
             },
         ))
@@ -2779,6 +2793,14 @@ mod tests {
         palette_candidates(query, ctx, &[])
     }
 
+    /// 候補が指す内蔵コマンドの id（ユーザー定義コマンドなら `None`）。
+    fn builtin_id(entry: &PaletteEntry) -> Option<usize> {
+        match entry.target {
+            PaletteTarget::Builtin(id) => Some(id),
+            PaletteTarget::UserCommand(_) => None,
+        }
+    }
+
     /// #1325 の回帰。`duplicate` / `dup` は「複製」を、`duplicates` は「重複ファイルを検索」を
     /// 先頭に出す。エイリアス衝突があった頃は前者が「重複ファイルを検索」に奪われていた。
     #[test]
@@ -2787,14 +2809,14 @@ mod tests {
         for q in ["duplicate", "dup"] {
             let top = palette(q, &ctx);
             assert_eq!(
-                top.first().map(|c| c.id),
+                top.first().and_then(builtin_id),
                 Some(menu::IDM_FILE_DUPLICATE),
                 "'{q}' の先頭が「複製」でない"
             );
         }
         let top = palette("duplicates", &ctx);
         assert_eq!(
-            top.first().map(|c| c.id),
+            top.first().and_then(builtin_id),
             Some(menu::IDM_TOOLS_FIND_DUPLICATES),
             "'duplicates' の先頭が「重複ファイルを検索」でない"
         );
@@ -2807,7 +2829,7 @@ mod tests {
         for c in COMMANDS.iter().filter(|c| c.in_palette) {
             let candidates = palette(c.name, &ctx);
             assert_eq!(
-                candidates.first().map(|x| x.id),
+                candidates.first().and_then(builtin_id),
                 Some(c.id),
                 "'{}' の先頭が {} でない",
                 c.name,
@@ -2823,13 +2845,13 @@ mod tests {
         assert!(
             !palette("copy", &empty)
                 .iter()
-                .any(|c| c.id == menu::IDM_EDIT_COPY),
+                .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_COPY)),
             "対象が無い文脈でコピーが候補に出ている"
         );
         assert!(
             palette("copy", &full())
                 .iter()
-                .any(|c| c.id == menu::IDM_EDIT_COPY)
+                .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_COPY))
         );
     }
 
@@ -2849,7 +2871,7 @@ mod tests {
     fn palette_label_always_appends_the_command_name() {
         let row = palette("onedrive-login", &full())
             .into_iter()
-            .find(|e| e.id == menu::IDM_NET_ODP_LOGIN)
+            .find(|e| builtin_id(e) == Some(menu::IDM_NET_ODP_LOGIN))
             .expect("onedrive-login が候補に無い");
         assert!(row.label.ends_with("  —  onedrive-login"), "{}", row.label);
     }
@@ -2860,9 +2882,16 @@ mod tests {
     fn user(alias: &str, display: &str, index: usize) -> user_entries::UserEntry {
         user_entries::UserEntry {
             index,
-            id: menu::USER_CMD_FIRST + index,
             alias: alias.to_string(),
             display: display.to_string(),
+        }
+    }
+
+    /// 候補が指すユーザー定義コマンドのエイリアス（内蔵なら `None`）。
+    fn user_alias(entry: &PaletteEntry) -> Option<&str> {
+        match &entry.target {
+            PaletteTarget::UserCommand(alias) => Some(alias),
+            PaletteTarget::Builtin(_) => None,
         }
     }
 
@@ -2875,8 +2904,25 @@ mod tests {
         let entries = [user("winmerge", "差分を取る", 0)];
         let top = palette_candidates("winmerge", &full(), &entries);
 
-        assert_eq!(top.first().map(|e| e.id), Some(menu::USER_CMD_FIRST));
+        assert_eq!(top.first().and_then(user_alias), Some("winmerge"));
         assert!(top[0].label.ends_with("  —  winmerge"), "{}", top[0].label);
+    }
+
+    /// **候補は並び順 index ではなくエイリアスを運ぶ**（PR #1534 レビュー P2）。
+    ///
+    /// index を運ぶと、候補を出してから選ぶまでのあいだに config が外部編集されて同じ位置に
+    /// 別の登録が入った場合、画面で選んだのとは違う外部プロセスが起動する。エイリアスは
+    /// 登録の同一性を表すので、実行時に引き直しても指す先がずれない。
+    #[test]
+    fn a_user_command_candidate_carries_its_alias_not_its_position() {
+        // 並び順だけが違う 2 つのスナップショット。同じエイリアスなら同じ実行対象になる。
+        let first = palette_candidates("winmerge", &full(), &[user("winmerge", "差分", 0)]);
+        let moved = palette_candidates("winmerge", &full(), &[user("winmerge", "差分", 7)]);
+        assert_eq!(first[0].target, moved[0].target);
+        assert_eq!(
+            first[0].target,
+            PaletteTarget::UserCommand("winmerge".to_string())
+        );
     }
 
     /// 表示名（日本語）でも引ける。IME で打てる利点は内蔵の機能名と同じ。
@@ -2886,7 +2932,7 @@ mod tests {
         assert!(
             palette_candidates("差分", &full(), &entries)
                 .iter()
-                .any(|e| e.id == menu::USER_CMD_FIRST)
+                .any(|e| user_alias(e) == Some("winmerge"))
         );
     }
 
@@ -2901,7 +2947,7 @@ mod tests {
         assert!(
             palette_candidates("winmerge", &empty, &entries)
                 .iter()
-                .any(|e| e.id == menu::USER_CMD_FIRST)
+                .any(|e| user_alias(e) == Some("winmerge"))
         );
     }
 
@@ -2914,8 +2960,12 @@ mod tests {
 
         assert_eq!(all.len(), palette("", &ctx).len() + entries.len());
         assert_eq!(
-            all.iter().rev().take(2).map(|e| e.id).collect::<Vec<_>>(),
-            vec![menu::USER_CMD_FIRST + 1, menu::USER_CMD_FIRST]
+            all.iter()
+                .rev()
+                .take(2)
+                .filter_map(user_alias)
+                .collect::<Vec<_>>(),
+            vec!["term", "winmerge"]
         );
     }
 

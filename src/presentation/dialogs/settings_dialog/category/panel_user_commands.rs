@@ -163,8 +163,9 @@ impl UserCommandsPanel {
     }
 
     fn handle_add(&self, window: HWND) {
-        let taken = self.taken_aliases(None);
-        let Some(entry) = UserCommandEditDialog::show(window, self.h_font, None, taken) else {
+        let siblings = self.entries.borrow().clone();
+        let Some(entry) = UserCommandEditDialog::show(window, self.h_font, None, siblings, None)
+        else {
             return;
         };
         self.entries.borrow_mut().push(entry);
@@ -177,30 +178,20 @@ impl UserCommandsPanel {
         let Some(index) = self.selected_index() else {
             return;
         };
-        let current = self.entries.borrow().get(index).cloned();
-        let Some(current) = current else { return };
-        let taken = self.taken_aliases(Some(index));
-        let Some(edited) = UserCommandEditDialog::show(window, self.h_font, Some(&current), taken)
+        let siblings = self.entries.borrow().clone();
+        let Some(current) = siblings.get(index).cloned() else {
+            return;
+        };
+        // 編集中の行の**位置**も渡す。エイリアスの検証は「その行を差し替えたらこうなる」を
+        // 組んで行うので、位置が要る（#1344 / PR #1534 レビュー P2）。
+        let Some(edited) =
+            UserCommandEditDialog::show(window, self.h_font, Some(&current), siblings, Some(index))
         else {
             return;
         };
         self.entries.borrow_mut()[index] = edited;
         self.populate();
         self.select(index);
-    }
-
-    /// いま一覧にあるエイリアスのうち、`editing` の行を**除いた**もの（#1344）。
-    ///
-    /// 自分自身を含めると、エイリアスを変えずに引数だけ直したときに「そのエイリアスは
-    /// 別のユーザーコマンドが使っています」と拒まれる。
-    fn taken_aliases(&self, editing: Option<usize>) -> Vec<String> {
-        self.entries
-            .borrow()
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != editing)
-            .filter_map(|(_, entry)| entry.alias().map(str::to_string))
-            .collect()
     }
 
     fn handle_delete(&self) {
