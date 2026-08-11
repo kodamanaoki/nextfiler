@@ -4,17 +4,15 @@
 //! 変更ならリンク先の日時が書き換わる）。ここでは削除・タイムスタンプ変更・コピー/移動を実際の
 //! リンクに対して実行し、毎回「リンク先の実体が無傷であること」を確かめる。
 //!
-//! リンクの作り方で 2 段構えになっている点に注意：
-//!
-//! - **ジャンクション** は特権を必要としないため CI でも必ず作れる。作成失敗は環境不備なので
-//!   panic させる（スキップにすると、テストが 1 つも実体を検証しないまま緑になる）。
-//! - **シンボリックリンク** は `SeCreateSymbolicLinkPrivilege`（管理者権限か開発者モード）が要る。
-//!   作成できない環境ではスキップする。ジャンクション側が必ず走るので、スキップだけで
-//!   全体が緑になることはない。
+//! リンクの作り方（ジャンクションは必ず作れる / シンボリックリンクは特権が要るのでスキップ）は
+//! [`crate::tests::links`] に集約してある。クロス FS コピーの走査ガード（#1516）が同じリンクを
+//! 材料にするため、両方から使えるところへ置いた。
 
 use super::*;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::tests::links::{
+    is_reparse_point, link_is_gone, make_junction, try_dir_symlink, try_file_symlink,
+};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -93,66 +91,6 @@ impl Fixture {
             self.target_file.display()
         );
     }
-}
-
-/// ディレクトリジャンクションを作る。特権不要なので、作れない場合は環境不備として panic する。
-fn make_junction(link: &Path, target: &Path) {
-    let out = Command::new("cmd")
-        .args([
-            "/c",
-            "mklink",
-            "/J",
-            &link.to_string_lossy(),
-            &target.to_string_lossy(),
-        ])
-        .output()
-        .expect("mklink /J の起動に失敗");
-    assert!(
-        is_reparse_point(link),
-        "ジャンクションを作成できなかった（特権不要のはずなので環境不備）: {} status={} stdout={} stderr={}",
-        link.display(),
-        out.status,
-        String::from_utf8_lossy(&out.stdout).trim(),
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-}
-
-/// ディレクトリシンボリックリンクを作る。特権が無ければ `false`（スキップ）。
-fn try_dir_symlink(link: &Path, target: &Path) -> bool {
-    match std::os::windows::fs::symlink_dir(target, link) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("skip: ディレクトリシンボリックリンクを作成できない環境 ({e})");
-            false
-        }
-    }
-}
-
-/// ファイルシンボリックリンクを作る。特権が無ければ `false`（スキップ）。
-fn try_file_symlink(link: &Path, target: &Path) -> bool {
-    match std::os::windows::fs::symlink_file(target, link) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("skip: ファイルシンボリックリンクを作成できない環境 ({e})");
-            false
-        }
-    }
-}
-
-/// パス自身がリパースポイントか（辿らずに判定する）。
-fn is_reparse_point(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|m| {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-            m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        })
-        .unwrap_or(false)
-}
-
-/// リンク自体が消えたか（`exists()` はリンクを辿るので、辿らない `symlink_metadata` で見る）。
-fn link_is_gone(link: &Path) -> bool {
-    std::fs::symlink_metadata(link).is_err()
 }
 
 /// リンク自体の更新日時（辿らない）。

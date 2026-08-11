@@ -298,6 +298,72 @@ fn move_does_not_delete_directory_when_child_is_skipped() {
 }
 
 // -------------------------------------------------------------------------
+// Move データ消失防止: 走査が飛ばした reparse point も「未コピー項目」として扱う（#1516）
+// -------------------------------------------------------------------------
+
+/// リンクを飛ばした出所ディレクトリも削除しない（#1516）。
+///
+/// 直前の `move_does_not_delete_directory_when_child_is_skipped` と同じ「運べなかったものが
+/// 配下に残るなら出所を消さない」規則を、競合スキップではなく **走査が reparse point を
+/// 飛ばした** 場合で固定する。飛ばしたリンクを無視して出所を消すと、リンク先の実体は無傷でも
+/// ジャンクションそのものが黙って消える。
+///
+/// ここで見るのは削除判断の配線だけである。ローカル FS がジャンクションを本当に
+/// `FileType::Directory` + 属性ビットで列挙することは、実ジャンクションを作る
+/// `cross_fs_reparse_tests` が確かめている。
+#[test]
+fn move_does_not_delete_directory_when_a_link_is_skipped() {
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`。`FileItem::is_reparse_point` と同じく定数値で照合する。
+    const REPARSE: u32 = 0x0000_0400;
+
+    let dest_inner = MockFileSystem::new(vec![]);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
+
+    let src_inner = MockFileSystem::new(vec![]);
+    let dir = PathBuf::from("C:\\src\\dir");
+    let link = PathBuf::from("C:\\src\\dir\\link");
+    src_inner.mark_as_dir(dir.clone());
+    // リンク自身もディレクトリとして振る舞わせる。こうしないと、ガードが外れたときの失敗が
+    // 「リンクをファイルとして読もうとして `open_read` が落ちた」になり、**本当に困ること**
+    // ——出所ディレクトリが削除されること——を突けないまま赤くなる。
+    src_inner.mark_as_dir(link.clone());
+    // ジャンクションは「ディレクトリ + reparse 属性」として列挙される（ローカル FS と同じ形）。
+    src_inner.set_directory_listing(
+        dir.clone(),
+        vec![FileItem::new(
+            "link".to_string(),
+            link.clone(),
+            FileType::Directory,
+            0,
+            None,
+            REPARSE,
+        )],
+    );
+    let src_calls = src_inner.calls.clone();
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+
+    let items = vec![(dir.clone(), String::new(), src_fs.clone())];
+    let job = MoveJob {
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: dest_fs.clone(),
+        hwnd: None,
+    };
+
+    // 競合は起きない（宛先は空）。リンクを飛ばすのは規則であって失敗ではないので Ok になる。
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let res = run_job(job, &ui);
+    assert!(res.is_ok(), "リンクを飛ばすのは失敗ではない: {:?}", res);
+
+    let deletes = delete_call_paths(&src_calls.lock().unwrap());
+    assert!(
+        deletes.is_empty(),
+        "リンクを飛ばした出所ディレクトリは削除されてはならない: {:?}",
+        deletes
+    );
+}
+
+// -------------------------------------------------------------------------
 // 項目単位の結果記録: cross_fs_copy_items が Copied / Skipped を返す
 // -------------------------------------------------------------------------
 #[test]
