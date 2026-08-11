@@ -24,11 +24,12 @@ NextFiler への貢献・開発に必要な規約・方針をまとめたドキ�
 
 `src/` は `domain` / `application` / `infrastructure` / `presentation` の4層で構成し、依存方向を一方向に保つ。
 
-- **`domain`**: モデルとトレイトを置く。**外部クレートへの依存を持たない。**
-- **`application`**: domain のトレイトを組み合わせてユースケースを実装する。**依存してよいのは domain のトレイトだけで、具象実装を直接参照しない。**
-- **`infrastructure`** / **`presentation`**: 実装側。それぞれ具象のファイルシステム・ストレージと、Win32 の UI を担う。
+- **`domain`**: モデルとトレイトを置く。**他のどの層にも依存せず**、`windows` クレート（Win32 API）にも触れない。プラットフォーム非依存の外部クレート（`serde` / `thiserror` / `chrono` 等）は使ってよい。
+- **`application`**: **原則として** domain のトレイト越しに動き、具象の `FileSystem` 実装は `Arc<dyn FileSystem>` として受け取る。ただし FS の生成・配線や OS 機能の実行そのものを担うモジュールには、infrastructure への**意図された依存**がある。
+- **`infrastructure`**: domain のトレイトを実装する。
+- **`presentation`**: application と infrastructure を組み合わせて使う。
 
-各層の責務とモジュール一覧は [アーキテクチャドキュメント](../architecture.md) を参照。層の責務は安定しているが、その中のファイル構成は変化するため、実際のディレクトリを読んで確認すること。
+依存の原則の正典と、application → infrastructure の意図された依存の一覧は [アーキテクチャドキュメント](../architecture.md) の「依存の原則」にある（ここでは重複させない）。各層の責務とモジュール一覧も同ドキュメントを参照。層の責務は安定しているが、その中のファイル構成は変化するため、実際のディレクトリを読んで確認すること。
 
 ### 1.5 パス抽象化
 
