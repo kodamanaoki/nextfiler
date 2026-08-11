@@ -875,8 +875,9 @@ impl KeyboardHandler {
             TabStop::AddressBar => {
                 // 立ち寄り先は**パス編集モード**（#1532）。既定のパンくずは `set_focus` を持たない
                 // 純マウス専用コントロールなので、そちらへ寄せると打つ手の無い立ち寄り先になる。
-                // 入口は `4` キー（[`menu::IDM_OMNIBAR_EDIT`](crate::presentation::components::menu::IDM_OMNIBAR_EDIT)）
-                // と同じ `activate_edit` で、フォーカスと全選択まで済ませる。
+                // 入口は [`IDM_OMNIBAR_EDIT`](crate::presentation::components::menu::IDM_OMNIBAR_EDIT)
+                // （`focus-address-bar`）と同じ `activate_edit` で、現在パスの流し込みと
+                // フォーカスまで済ませる。
                 //
                 // 去るときの後始末は要らない。次の立ち寄り先へ `set_focus` した時点で COMBOBOX が
                 // `CBN_KILLFOCUS` を出し、`OmnibarController::on_edit_focus_lost` がパンくずへ戻す。
