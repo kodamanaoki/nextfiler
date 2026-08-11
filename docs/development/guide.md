@@ -46,6 +46,14 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 ユーザーに見える文字列はすべて Fluent の i18n を通す。キーは `assets/i18n/en/nextfiler.ftl` と `assets/i18n/ja/nextfiler.ftl` の **両方へ、同じ変数を伴って**追加すること。片方だけに足すと `src/infrastructure/i18n.rs` のユニットテストが drift を検出して失敗する。
 
+### 1.8 非同期処理
+
+- **ファイル操作を UI スレッドで実行しない。** `JobManager` にジョブとして投入し、専用スレッド（直列実行の `JobLane::Exclusive` ワーカーと、ジョブごとに起動する `JobLane::Concurrent` スレッド）で走らせる。
+- **UI への通知は単一のカスタムウィンドウメッセージに集約する。** 完了・進捗は `AppMessage` に包み、`WM_APP_DISPATCH` でメインウィンドウへ送る。
+- **Tokio をエグゼキュータとして使わない。** クラウド FS の非同期 HTTP を同期の `FileSystem` 契約へ橋渡しする用途（`src/infrastructure/async_utils.rs` の `block_on_async`）に限る。
+
+フローの詳細は [アーキテクチャドキュメント](../architecture.md) と [非同期メッセージフロー](../architecture/async_message_flow.md) を参照。
+
 ---
 
 ## 2. Git 運用ルール
