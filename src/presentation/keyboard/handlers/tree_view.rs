@@ -70,7 +70,7 @@ mod tests {
     };
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F5, VK_F6, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_F6, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
         VK_RIGHT, VK_SPACE, VK_UP,
     };
 
@@ -198,6 +198,20 @@ mod tests {
                 false,
                 Outcome::PassThrough,
                 "未束縛の英字はツリーへ素通しする（リストと違い消費しない）",
+            ),
+            (
+                KEY_W,
+                false,
+                false,
+                Outcome::PassThrough,
+                "#1525 で束縛を手放した W もツリーでは素通し（＝ツリー組み込みのタイプアヘッド）",
+            ),
+            (
+                VK_END.0,
+                false,
+                false,
+                Outcome::PassThrough,
+                "End も同様に素通しし、ツリーの既定（末尾のノードへ）へ戻る",
             ),
             (
                 VK_F6.0,

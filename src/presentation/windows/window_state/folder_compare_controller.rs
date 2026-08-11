@@ -15,7 +15,7 @@ use windows::Win32::Foundation::HWND;
 pub struct FolderCompareController;
 
 impl FolderCompareController {
-    /// `W`（`IDM_COMPARE_MARK`）の本体。
+    /// `compare-mark`（`IDM_COMPARE_MARK`）の本体。
     ///
     /// 2 ペイン表示でなければ toast で知らせて何もしない（比較相手が無いため）。ダイアログを
     /// キャンセルした場合もマークは変えない。付与は加算的で、該当しなかった行の既存マークは

@@ -717,7 +717,10 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-pattern-toggle",
         menu_key: Some("menu-mark-pattern-toggle"),
         glyph: None,
-        accel_key: Some("accel-mark-pattern-toggle"),
+        // #1525 で既定キー `End` を手放した。`accel-*` は手書きの既定表記なので、残すと
+        // ツールチップと「…」メニューが効かないキーを名乗る（#855 の `accel-copy-path = V`
+        // と同じ壊れ方）。ftl の行も同時に消してある。
+        accel_key: None,
         aliases: &["remark"],
         in_palette: true,
         scope: Scope::List,
@@ -747,7 +750,8 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-compare-mark",
         menu_key: Some("menu-compare-mark"),
         glyph: None,
-        accel_key: Some("accel-compare-mark"),
+        // #1525 で既定キー `W` を手放した（理由は `mark-pattern-toggle` の注記と同じ）。
+        accel_key: None,
         aliases: &["diff", "compare-folders"],
         in_palette: true,
         scope: Scope::List,

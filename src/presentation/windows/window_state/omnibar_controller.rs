@@ -711,8 +711,8 @@ impl OmnibarController {
     /// マークモードを起動する（`G`）。**直前に確定したパターンを入力欄へ復元し全選択**して
     /// おく。そのまま Enter で再適用でき、打ち始めれば 1 打鍵目で置き換わる。
     ///
-    /// 記憶したパターンを入力欄という見える場所へ出すことで、`End`（トグル）が何に効くかを
-    /// ここで確認できる。既にマークモードなら入力欄へフォーカスを戻すだけ（入力中の
+    /// 記憶したパターンを入力欄という見える場所へ出すことで、`mark-pattern-toggle` が何に
+    /// 効くかをここで確認できる。既にマークモードなら入力欄へフォーカスを戻すだけ（入力中の
     /// パターンを保持する）。
     pub fn activate_mark(state: &mut WindowState, window: HWND) {
         // 他モードから直接来た場合に前モードの後始末を飛ばさない（activate_search と同方針）。
@@ -762,7 +762,7 @@ impl OmnibarController {
         StatusUiController::update_status_bar(state);
     }
 
-    /// 直前に確定したパターンでマークをトグルする（`End`）。該当行が全てマーク済みなら解除、
+    /// 直前に確定したパターンでマークをトグルする（`mark-pattern-toggle`）。該当行が全てマーク済みなら解除、
     /// そうでなければ付与。記憶が無ければ何もしない（モードにも入らない）。
     pub fn toggle_mark_with_last_pattern(state: &mut WindowState) {
         let Some(pattern) = state.ui.ui_components.omnibar_mark_pattern.clone() else {

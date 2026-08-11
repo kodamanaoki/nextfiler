@@ -204,7 +204,8 @@ dispatch_commands! {
     }
 
     // パターン一括マーク（#860）。`G` で Omnibar のマークモードへ入り、確定した
-    // パターンで該当行をマークする。`End` は直前のパターンでトグル、`Shift+Home` は反転。
+    // パターンで該当行をマークする。`Shift+Home` は反転。直前パターンのトグルは #1525 で
+    // 既定キー（`End`）を手放したのでメニュー / パレット / `[keybindings]` から起動する。
     menu::IDM_MARK_PATTERN => {
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::activate_mark(state, window);
