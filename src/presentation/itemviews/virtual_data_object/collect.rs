@@ -102,20 +102,19 @@ impl EntrySet {
                 let result = collect_entries(fs.as_ref(), &top, &cancel);
                 if let Err(e) = &result {
                     log::warn!("#1521: 仮想エントリの収集に失敗: {e:?}");
-                    if !matches!(e, AppError::OperationCancelled)
-                        && let Some(hwnd) = notify
-                    {
-                        crate::presentation::windows::main_window::app_message::post_app_message(
-                            windows::Win32::Foundation::HWND(hwnd as *mut _),
-                            crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed,
-                        );
+                    // キャンセルは失敗ではない（ドロップされずに終わったドラッグなど）。
+                    if !matches!(e, AppError::OperationCancelled) {
+                        notify_failure(notify);
                     }
                 }
                 worker.finish(result.ok());
             });
         if spawned.is_err() {
-            // スレッドを起こせなかった: 失敗として確定させる（待ち手を永久に待たせない）。
+            // スレッドを起こせなかった: 失敗として確定させ、**収集中の失敗と同じ通知を出す**。
+            // ここを黙って落とすと、クリップボード投入自体は成功しているので、貼り付け側の
+            // `GetData` が `E_FAIL` になるだけで利用者には何も伝わらない。
             log::warn!("#1521: 仮想エントリ収集スレッドを起こせなかった");
+            notify_failure(notify);
             set.finish(None);
         }
         set
@@ -173,6 +172,21 @@ impl EntrySet {
         drop(state);
         self.ready.notify_all();
     }
+}
+
+/// 収集の失敗を UI スレッドへ伝える（`notify` が無ければ何もしない）。
+///
+/// **収集が始まらなかった場合も含めて、失敗の経路はすべてここを通す。** 通らない経路があると、
+/// クリップボード投入／ドラッグ開始は成功しているのに相手側の `GetData` だけが `E_FAIL` になり、
+/// 利用者には何も伝わらない（非同期化で失敗の観測点がここしか無くなるため）。
+fn notify_failure(notify: Option<isize>) {
+    let Some(hwnd) = notify else {
+        return;
+    };
+    crate::presentation::windows::main_window::app_message::post_app_message(
+        windows::Win32::Foundation::HWND(hwnd as *mut _),
+        crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed,
+    );
 }
 
 /// ワーカーがパニックで抜けたときに `Pending` を `Failed` へ落とす番人。

@@ -1651,6 +1651,37 @@ mod tests {
             }
             out
         }
+
+        /// 溜まった `WM_APP_DISPATCH` を回収し、`VirtualEntriesFailed`（#1521）の件数を返す。
+        fn drain_entries_failed(&self) -> usize {
+            let mut count = 0;
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, Some(self.0), 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_APP_DISPATCH
+                        && matches!(from_lparam(msg.lParam), AppMessage::VirtualEntriesFailed)
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        }
+    }
+
+    /// 収集が失敗したら UI スレッドへ警告を投函する（#1521）。非同期化で失敗の観測点がここしか
+    /// 無くなるため、投函が落ちると利用者には何も伝わらないまま貼り付けだけが失敗する。
+    #[test]
+    fn failed_collection_posts_a_warning_to_the_ui_thread() {
+        let window = MessageWindow::new();
+        // 実在しないフォルダー＝列挙が失敗する。
+        let set = EntrySet::spawn(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![dir_source("gdrive://missing", "d")],
+            Some(window.0.0 as isize),
+        );
+        assert!(set.wait().is_none(), "収集は失敗する");
+        assert_eq!(window.drain_entries_failed(), 1);
     }
 
     impl Drop for MessageWindow {
