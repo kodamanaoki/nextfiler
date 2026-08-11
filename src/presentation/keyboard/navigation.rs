@@ -789,18 +789,22 @@ impl KeyboardHandler {
         // 現在地を解決 → 次を決める → 移す。3 段に分けているのは、真ん中（順序の決定）だけが
         // このアプリ固有の規則で、両端は Win32 のフォーカス操作だからである（#827）。
         let focus_hwnd = unsafe { GetFocus() };
-        let current = Self::current_tab_stop(state, focus_hwnd);
+        let mut current = Self::current_tab_stop(state, focus_hwnd);
 
-        // 一時的な入力モードの Omnibar 上に居るなら、巡回ではなく呼び出し元へ復帰する。
+        // 一時的な入力モードの Omnibar は**巡回の外**に居る。呼び出し元のビューへ戻り、
+        // 戻り先が記録されていなければ現在地を「巡回に無い」に落として、`step` の
+        // 「不明なら先頭ペイン」へ委ねる（#1532 以前と同じ行き先になる）。
         if current == Some(TabStop::AddressBar)
             && !state.ui.ui_components.omnibar_mode.shows_current_path()
-            && let Some(last_hwnd) = state.ui.last_focused_hwnd
         {
-            unsafe {
-                use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-                let _ = SetFocus(Some(last_hwnd));
+            if let Some(last_hwnd) = state.ui.last_focused_hwnd {
+                unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+                    let _ = SetFocus(Some(last_hwnd));
+                }
+                return Some(LRESULT(0));
             }
-            return Some(LRESULT(0));
+            current = None;
         }
 
         let cycle = TabCycle::of(state);
@@ -876,6 +880,10 @@ impl KeyboardHandler {
                 //
                 // 去るときの後始末は要らない。次の立ち寄り先へ `set_focus` した時点で COMBOBOX が
                 // `CBN_KILLFOCUS` を出し、`OmnibarController::on_edit_focus_lost` がパンくずへ戻す。
+                //
+                // フィルタ等の入力モードが生きたままここへ来ると `activate_edit` がそれを畳む
+                // （`dismiss_*_if_active`）。旧来 `4` キーで入ったときと同じ扱いで、入口が
+                // 1 つ増えても「アドレスバーをパス入力にすると他モードは解除される」規則は変わらない。
                 crate::presentation::windows::window_state::OmnibarController::activate_edit(
                     state, window,
                 );
