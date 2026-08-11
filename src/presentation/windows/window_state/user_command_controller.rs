@@ -53,8 +53,6 @@ enum RunAction {
     Launch(Box<Launch>),
     /// 起動できない理由をトーストで知らせる。
     Warn(UserCommandBlocked),
-    /// 指した登録がもう無い（設定が入れ替わった後の遅れた選択）。黙って戻る。
-    Nothing,
 }
 
 /// 起動 1 回分の材料（登録の内容と、そこへ差し込む値）。
@@ -207,24 +205,52 @@ impl UserCommandController {
     ///
     /// [`user_entries::find_by_alias`]: crate::presentation::command_registry::user_entries::find_by_alias
     pub fn run_by_alias(state: &mut WindowState, alias: &str) {
-        match Self::alias_target(state, alias) {
-            Some(index) => Self::run_by_index(state, index),
+        match Self::entry_for_alias(state, alias) {
+            Some(entry) => Self::run_entry(state, entry),
             None => Self::warn(state, UserCommandBlocked::UnknownAlias),
         }
     }
 
-    /// エイリアスが指す登録の index。プロセスは起動しない（[`run_by_alias`] の判定部分）。
+    /// エイリアスが指す登録。プロセスは起動しない（[`run_by_alias`] の判定部分）。
+    ///
+    /// **設定は 1 度しか読まない。** エイリアス → index と index → 登録を別々の読み込みで
+    /// 行うと、その隙に config が差し替わったときに同じ index の別登録を起動しうる
+    /// （PR #1534 レビュー P2）。窓は狭いが、起動するのは任意の外部プロセスなので、
+    /// 「エイリアスで指した登録そのもの」を 1 つのスナップショットから取り切る。
     ///
     /// [`run_by_alias`]: Self::run_by_alias
-    fn alias_target(state: &WindowState, alias: &str) -> Option<usize> {
+    fn entry_for_alias(state: &WindowState, alias: &str) -> Option<UserCommandConfig> {
         use crate::presentation::command_registry::user_entries;
 
-        user_entries::find_by_alias(&Self::config(state), alias).map(|entry| entry.index)
+        let config = Self::config(state);
+        let found = user_entries::find_by_alias(&config, alias)?;
+        config
+            .user_commands()
+            .get(found.index)
+            .map(|entry| (*entry).clone())
     }
 
     /// 帯 id から戻した index の登録を起動する（ポップアップ選択と `WM_COMMAND` の共通経路）。
     pub fn run_by_index(state: &mut WindowState, index: usize) {
-        match Self::run_action(state, index) {
+        // 設定を差し替えた直後の遅れた選択。無効な index で別のコマンドを起動しない。
+        let Some(entry) = Self::entry_at(state, index) else {
+            return;
+        };
+        Self::run_entry(state, entry);
+    }
+
+    /// index が指す登録（範囲外なら `None`）。
+    fn entry_at(state: &WindowState, index: usize) -> Option<UserCommandConfig> {
+        Self::config(state)
+            .user_commands()
+            .get(index)
+            .map(|entry| (*entry).clone())
+    }
+
+    /// 引き当て済みの登録 1 件を起動する。**ここから先は設定を読み直さない**——どの登録を
+    /// 起動するかは呼び出し側が既に確定させている。
+    fn run_entry(state: &mut WindowState, entry: UserCommandConfig) {
+        match Self::run_action(state, entry) {
             RunAction::Launch(launch) => {
                 let Launch { entry, values } = *launch;
                 let result = crate::infrastructure::user_command_launch::run_user_command(
@@ -246,18 +272,14 @@ impl UserCommandController {
                 }
             }
             RunAction::Warn(reason) => Self::warn(state, reason),
-            RunAction::Nothing => {}
         }
     }
 
     /// 起動の判定本体。プロセスは起動せず、何をすべきかだけを返す。
-    fn run_action(state: &WindowState, index: usize) -> RunAction {
-        let config = Self::config(state);
-        let Some(entry) = config.user_commands().get(index).map(|e| (*e).clone()) else {
-            // 設定を差し替えた直後の遅れた選択。無効な index で別のコマンドを起動しない。
-            return RunAction::Nothing;
-        };
-
+    ///
+    /// 登録は**引数で受け取る**（設定を読み直さない）。ここで index から引き直すと、
+    /// 呼び出し側が確定させたのとは別の登録を判定・起動しうる。
+    fn run_action(state: &WindowState, entry: UserCommandConfig) -> RunAction {
         let pane_index = state.ui.pane_manager.active_pane_index;
         let values = Self::macro_values(state, pane_index);
 
@@ -407,6 +429,29 @@ mod tests {
         }
     }
 
+    /// 1 回目と 2 回目以降で違う `AppConfig` を返す `ConfigStore`。
+    ///
+    /// 「設定を読み直しているか」を機械的に検出するために使う（PR #1534 レビュー P2）。
+    /// 読み直していれば、1 回目に決めた index が 2 回目の設定では別の登録を指す。
+    struct SwappingConfigStore {
+        first: AppConfig,
+        rest: AppConfig,
+        loads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ConfigStore for SwappingConfigStore {
+        fn load(&self) -> AppConfig {
+            if self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.first.clone()
+            } else {
+                self.rest.clone()
+            }
+        }
+        fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
     fn entry(name: &str, program: &str, args: &str) -> UserCommandConfig {
         UserCommandConfig {
             name: Some(name.to_string()),
@@ -428,6 +473,15 @@ mod tests {
     fn local_state() -> WindowState {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
         create_test_state_with_fs(fs)
+    }
+
+    /// index が指す登録で起動判定を行う（実行経路の `run_by_index` と同じ 2 段）。
+    ///
+    /// 本体（`run_action`）は登録そのものを受け取る形になった（PR #1534 レビュー P2）。
+    /// 設定を読み直さないので、呼び出し側が確定させた登録が必ずそのまま判定される。
+    fn action_at(state: &WindowState, index: usize) -> Option<RunAction> {
+        UserCommandController::entry_at(state, index)
+            .map(|entry| UserCommandController::run_action(state, entry))
     }
 
     fn focus_item(state: &mut WindowState, item: crate::domain::FileItem) {
@@ -519,7 +573,7 @@ mod tests {
 
         // 実行側の index も同じ並びを指す（表示 1 番目 = エディタではなく差分）。
         focus_item(&mut state, file_item("a.txt"));
-        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 1) else {
+        let Some(RunAction::Launch(launch)) = action_at(&state, 1) else {
             panic!("2 番目の登録は起動できるはず");
         };
         assert_eq!(launch.entry.display_name(), Some("エディタ"));
@@ -532,10 +586,7 @@ mod tests {
         set_user_commands(&mut state, vec![entry("エディタ", "notepad.exe", "$F")]);
         focus_item(&mut state, file_item("a.txt"));
 
-        assert_eq!(
-            UserCommandController::run_action(&state, 1),
-            RunAction::Nothing
-        );
+        assert!(action_at(&state, 1).is_none());
     }
 
     // ===== エイリアスによる名指し（#1344）=====
@@ -547,11 +598,18 @@ mod tests {
         }
     }
 
+    /// エイリアスから引き当てるのは index ではなく**登録そのもの**（PR #1534 レビュー P2）。
+    fn resolved(state: &WindowState, alias: &str) -> Option<String> {
+        UserCommandController::entry_for_alias(state, alias)
+            .and_then(|entry| entry.display_name().map(str::to_string))
+    }
+
     /// **並べ替えても同じ登録が起動する**（#1344 の要）。
     ///
     /// キーの束縛値が並び順 index だと、設定ダイアログで登録を入れ替えた瞬間に別のコマンドが
     /// 起動する。エイリアスから引き直す経路が index の変化を吸収することを、index の差が
-    /// 実際に出る並びで確かめる。
+    /// 実際に出る並びで確かめる。**照合は index ではなく引き当てた登録の表示名で行う**——
+    /// index が合っていても指す先が別の登録なら意味がない。
     #[test]
     fn an_alias_follows_the_registration_across_a_reorder() {
         let mut state = local_state();
@@ -560,19 +618,57 @@ mod tests {
             &mut state,
             vec![aliased("差分", "winmerge"), aliased("端末", "term")],
         );
-        assert_eq!(
-            UserCommandController::alias_target(&state, "winmerge"),
-            Some(0)
-        );
+        assert_eq!(resolved(&state, "winmerge").as_deref(), Some("差分"));
 
-        // 並べ替え: winmerge は index 1 へ動く。
+        // 並べ替え: winmerge は index 0 → 1 へ動く。
         set_user_commands(
             &mut state,
             vec![aliased("端末", "term"), aliased("差分", "winmerge")],
         );
+        assert_eq!(resolved(&state, "winmerge").as_deref(), Some("差分"));
+        assert_eq!(resolved(&state, "term").as_deref(), Some("端末"));
+    }
+
+    /// **エイリアスの引き当てから起動対象の確定までを 1 つのスナップショットで行う**
+    /// （PR #1534 レビュー P2）。
+    ///
+    /// エイリアス → index と index → 登録を別々の読み込みで行うと、その隙に config が
+    /// 差し替わったとき同じ index の別登録を起動する。窓は狭いが、起動するのは任意の外部
+    /// プロセスなので取り違えの実害が大きい。
+    ///
+    /// 1 回目と 2 回目で違う設定を返すストアを噛ませ、**2 回目の設定に混ざっていない
+    /// 登録が返ること**で「読み直していない」ことを示す。構造（`Self::config` の呼び出しが
+    /// 1 か所）だけで担保すると、後から中で読み直す変更が入っても緑のまま通る。
+    #[test]
+    fn resolving_an_alias_reads_the_config_only_once() {
+        let with = |entries: Vec<UserCommandConfig>| AppConfig {
+            user_commands: Some(entries),
+            ..Default::default()
+        };
+        let store = SwappingConfigStore {
+            first: with(vec![aliased("差分", "winmerge"), aliased("端末", "term")]),
+            // 同じ index 0 に別の登録が座った設定。読み直せばこちらを起動してしまう。
+            rest: with(vec![
+                aliased("すり替え", "swapped"),
+                aliased("端末", "term"),
+            ]),
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let store = Arc::new(store);
+        let mut state = local_state();
+        state.services.config_repository = Some(store.clone());
+
         assert_eq!(
-            UserCommandController::alias_target(&state, "winmerge"),
-            Some(1)
+            UserCommandController::entry_for_alias(&state, "winmerge")
+                .and_then(|e| e.display_name().map(str::to_string))
+                .as_deref(),
+            Some("差分"),
+            "設定を読み直して別の登録を掴んでいる"
+        );
+        assert_eq!(
+            store.loads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "設定の読み込みは 1 回だけであるべき"
         );
     }
 
@@ -582,13 +678,10 @@ mod tests {
         let mut state = local_state();
         set_user_commands(&mut state, vec![aliased("端末", "term")]);
 
-        assert_eq!(
-            UserCommandController::alias_target(&state, "winmerge"),
-            None
-        );
+        assert_eq!(resolved(&state, "winmerge"), None);
         // 内蔵と衝突するエイリアスは登録があっても引けない（パレットと同じ判定）。
         set_user_commands(&mut state, vec![aliased("横取り", "copy")]);
-        assert_eq!(UserCommandController::alias_target(&state, "copy"), None);
+        assert_eq!(resolved(&state, "copy"), None);
     }
 
     /// カーソル行・チェック項目・カレント・逆ペインがマクロの値になる（#867）。
@@ -660,12 +753,12 @@ mod tests {
         );
 
         assert_eq!(
-            UserCommandController::run_action(&state, 0),
-            RunAction::Warn(UserCommandBlocked::NotLocal)
+            action_at(&state, 0),
+            Some(RunAction::Warn(UserCommandBlocked::NotLocal))
         );
 
         // マクロを使わない登録（アプリを起動するだけ）はどこを開いていても実行できる。
-        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 1) else {
+        let Some(RunAction::Launch(launch)) = action_at(&state, 1) else {
             panic!("マクロを使わない登録は場所に依らず起動できるべき");
         };
         assert_eq!(launch.entry.display_name(), Some("電卓"));
@@ -692,8 +785,8 @@ mod tests {
         );
 
         assert_eq!(
-            UserCommandController::run_action(&state, 0),
-            RunAction::Warn(UserCommandBlocked::NotLocal)
+            action_at(&state, 0),
+            Some(RunAction::Warn(UserCommandBlocked::NotLocal))
         );
     }
 
@@ -716,7 +809,7 @@ mod tests {
             Some(PathBuf::from("C:\\")),
             "逆ペインの値は取れているはず"
         );
-        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 0) else {
+        let Some(RunAction::Launch(launch)) = action_at(&state, 0) else {
             panic!("逆ペインがローカルなら $O だけの登録は起動できるべき");
         };
         assert_eq!(launch.entry.display_name(), Some("逆ペインを開く"));
@@ -730,8 +823,10 @@ mod tests {
         set_user_commands(&mut state, vec![entry("差分", "diff.exe", "$D $O")]);
 
         assert_eq!(
-            UserCommandController::run_action(&state, 0),
-            RunAction::Warn(UserCommandBlocked::Missing(CommandMacro::OtherPane)),
+            action_at(&state, 0),
+            Some(RunAction::Warn(UserCommandBlocked::Missing(
+                CommandMacro::OtherPane
+            ))),
             "1 ペイン表示なら $O が埋まらない"
         );
     }
@@ -756,7 +851,7 @@ mod tests {
             }],
         );
 
-        let RunAction::Launch(launch) = UserCommandController::run_action(&state, 0) else {
+        let Some(RunAction::Launch(launch)) = action_at(&state, 0) else {
             panic!("マクロを含まない登録は場所に依らず起動できるべき");
         };
         assert_eq!(launch.entry.display_name(), Some("ビルド"));
