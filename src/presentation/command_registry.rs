@@ -251,9 +251,13 @@ fn needs_writable(ctx: &CommandContext) -> bool {
 /// ジョブ層まで行って失敗していた。`writable`（＝カレントの可否）ではなく
 /// [`CommandContext::target_writable`] を見るのが要点で、対象の FS がアクティブペインの
 /// カレントと一致するとは限らないため——一致が確定しないフォーカス（ツリー）では
-/// `target_writable` が真のままになり、「実行できるのに押せない」を作らない。実際に書く FS で
-/// の判定は実行側（`FileOperationController` の `writable_or_warn`）が最後の砦として行う
-/// （`[keybindings]` のキーは `WM_COMMAND` を直接投げるため、ここを通らない）。
+/// `target_writable` が真のままになり、「実行できるのに押せない」を作らない。
+///
+/// 実行側（`FileOperationController` の `active_selection_writable_or_warn`）も**同じ規則で
+/// 見送る**——`[keybindings]` のキーは `WM_COMMAND` を直接投げてここを通らないので最後の砦が
+/// 要るが、その砦もアクティブペインの FS しか持たないため、対象 FS が確定しないツリー
+/// フォーカス時に判定すると同じ「実行できるのに拒否される」を作ってしまう。対象 FS の解決
+/// そのものは #1545 で直す。
 fn needs_writable_target(ctx: &CommandContext) -> bool {
     ctx.has_target && ctx.target_writable
 }

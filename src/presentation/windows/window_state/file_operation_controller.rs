@@ -922,6 +922,89 @@ mod tests {
         );
     }
 
+    /// ツリーで実階層のフォルダー（`C:\dir\sub`）を選択した状態を作る。
+    ///
+    /// **親ノードを持たせるのが要点**。ルートノードはセクション見出し等の疑似ノード扱いで
+    /// `is_renamable_tree_node` が偽を返し（#1050）、改名がガードの手前で空振りしてしまう。
+    fn with_selected_tree_node(state: &mut WindowState) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
+        let dir_item = |path: &str, name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+        let tv = MockTreeView::new(vec![dir_item("C:\\dir", "dir")]);
+        tv.expand_node(0);
+        let children =
+            TreeViewOperation::set_children(&tv, 0, vec![dir_item("C:\\dir\\sub", "sub")]);
+        let sub = children[0];
+        TreeViewOperation::select_node(&tv, sub);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::Physical(PathBuf::from("C:\\dir")));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(sub, VirtualPath::Physical(PathBuf::from("C:\\dir\\sub")));
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    }
+
+    /// **ツリー**にフォーカスがあるときは、アクティブペインが読み取り専用でも実行側ガードが
+    /// 判定しないこと（#1328、PR #1543 のレビュー指摘）。
+    ///
+    /// ツリーの対象はアクティブペインとは別の場所を指しうる（アーカイブを開いたままツリー上の
+    /// ローカルフォルダーを消す等）。ここでアクティブペインの FS を見て弾くと、正当な操作まで
+    /// 潰れる。`CommandContext::target_writable` がツリーフォーカス時に真のまま通す契約と
+    /// 一致させ、**両層とも「対象 FS が確定しないときは判定しない」**で揃える。
+    /// 対象 FS の解決そのものを直すのは #1545。
+    #[test]
+    fn read_only_pane_does_not_block_delete_when_the_tree_has_focus() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        with_selected_tree_node(&mut state);
+        make_pane_read_only(&mut state);
+
+        // キャンセルを積む（ダイアログまで進むことだけを見て、実際には消さない）。
+        dialog_service.push_delete_confirm_result(false);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            dialog_service.delete_confirm_names.lock().unwrap().clone(),
+            vec!["sub".to_string()],
+            "ツリー対象の削除は、読み取り専用ペインを開いていても確認ダイアログまで進む"
+        );
+    }
+
+    /// 名前の変更も同じく、ツリーフォーカス時はアクティブペインの可否で弾かないこと（#1328）。
+    #[test]
+    fn read_only_pane_does_not_block_rename_when_the_tree_has_focus() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        with_selected_tree_node(&mut state);
+        make_pane_read_only(&mut state);
+
+        dialog_service.push_rename_result(None); // キャンセル
+        FileOperationController::handle_rename_path(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            dialog_service.rename_calls.lock().unwrap().clone(),
+            vec!["sub".to_string()],
+            "ツリー対象の改名は、読み取り専用ペインを開いていてもダイアログまで進む"
+        );
+    }
+
     /// 新規フォルダーも、**名前を訊くダイアログを出す前**に弾くこと（#1328）。
     ///
     /// メニュー・コマンドバーは `needs_writable` でグレーになるが、`[keybindings]` で割り当てた

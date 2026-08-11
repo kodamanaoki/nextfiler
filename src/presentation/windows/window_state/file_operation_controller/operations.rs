@@ -593,7 +593,12 @@ impl FileOperationController {
 
         // 読み取り専用の場所（アーカイブ等）では消せない（#1328）。**確認ダイアログより前**に
         // 弾く——通してしまうと「削除しますか」に答えたあとでジョブが失敗する。
-        if !Self::writable_or_warn(state, &active_fs) {
+        //
+        // ツリーフォーカス時は対象がアクティブペインの外にありうるので判定しない
+        // （[`Self::active_selection_writable_or_warn`]）。重複ファイル検索（#879）から
+        // 呼ばれる経路は `active_fs` が走査時の正しい対象 FS だが、こちらもフォーカス次第で
+        // 見送られる——判定を省く方向なので、従来どおりジョブ層まで進むだけで実害は無い。
+        if !Self::active_selection_writable_or_warn(state, &active_fs) {
             return;
         }
 
@@ -795,6 +800,12 @@ impl FileOperationController {
                 return;
             }
         };
+        // 読み取り専用のノード（アーカイブ内のフォルダー等）は改名できない（#1328）。ここは
+        // **対象ノードの FS が確定している唯一の経路**なので、アクティブペインを見る
+        // [`Self::active_selection_writable_or_warn`] ではなく素の判定を使う。
+        if !Self::writable_or_warn(state, &fs) {
+            return;
+        }
         // カーソル追従（#1049）の対象はアクティブペイン。ツリーで改名したフォルダーが一覧にも
         // 見えている場合はその行へ、見えていなければ一覧の元のカーソル位置が保たれる。
         Self::submit_single_rename(
@@ -834,9 +845,9 @@ impl FileOperationController {
         let (path, current_name) = items.into_iter().next().unwrap();
 
         let ctx = OperationContext::from_state(state);
-        // 読み取り専用の場所では改名できない（#1328）。**ダイアログより前**に弾く。判定に使うのは
-        // 投入にも使う `active_fs` なので、ここを通った改名がジョブ層で `Unsupported` になることはない。
-        if !Self::writable_or_warn(state, &ctx.active_fs) {
+        // 読み取り専用の場所では改名できない（#1328）。**ダイアログより前**に弾く。ツリー
+        // フォーカス時は対象がアクティブペインの外にありうるので判定しない。
+        if !Self::active_selection_writable_or_warn(state, &ctx.active_fs) {
             return;
         }
 
@@ -881,12 +892,6 @@ impl FileOperationController {
     ) {
         let new_name_trimmed = new_name.trim();
         if new_name_trimmed.is_empty() || new_name_trimmed == current_name {
-            return;
-        }
-        // 読み取り専用の場所では改名できない（#1328）。入口側（`handle_rename_path` /
-        // `handle_inline_rename`）でも弾いているが、ツリーのその場編集（#1050）だけは対象ノードの
-        // FS が確定するのがこの合流点なので、ここが実質の判定になる。
-        if !Self::writable_or_warn(state, &fs) {
             return;
         }
         let new_name = new_name_trimmed.to_string();
@@ -944,8 +949,9 @@ impl FileOperationController {
         }
         let ctx = OperationContext::from_state(state);
         let active_fs = ctx.active_fs.clone();
-        // 読み取り専用の場所では改名できない（#1328）。ダイアログを開く前に弾く。
-        if !Self::writable_or_warn(state, &active_fs) {
+        // 読み取り専用の場所では改名できない（#1328）。ダイアログを開く前に弾く。ツリー
+        // フォーカス時は判定しない（[`Self::active_selection_writable_or_warn`]）。
+        if !Self::active_selection_writable_or_warn(state, &active_fs) {
             return;
         }
 
@@ -1095,8 +1101,9 @@ impl FileOperationController {
         };
         // 移動は出所の削除を伴うので、読み取り専用の場所（アーカイブ等）からは行えない（#1328）。
         // コピーは同じ状況でも正当（書庫の中身を外へ取り出す）ため、`is_move` のときだけ見る。
-        // 宛先側の可否は転送経路（`evaluate_drop` の `DestReadOnly`）が持つ。
-        if is_move && !Self::writable_or_warn(state, &active_fs) {
+        // 宛先側の可否は転送経路（`evaluate_drop` の `DestReadOnly`）が持つ。ツリーフォーカス時に
+        // 判定しないのは削除・改名と同じ理由。
+        if is_move && !Self::active_selection_writable_or_warn(state, &active_fs) {
             return;
         }
 
@@ -3005,6 +3012,29 @@ impl FileOperationController {
         }
         Self::warn_and_restore(state, crate::fl!("toast-readonly-location"));
         false
+    }
+
+    /// 対象が**アクティブペインの選択**から来る操作用の [`Self::writable_or_warn`]（#1328）。
+    ///
+    /// 削除・改名・移動の対象は [`Self::get_selected_items`] が返すもので、これは
+    /// **フォーカスがどちらにあるか**で切り替わる。ツリーにフォーカスがあるときの対象は
+    /// ツリーのノードで、アクティブペインとは別の場所を指しうるため、渡される `fs`
+    /// （アクティブペインのカレント）はその対象の FS とは限らない。**確定しないときは
+    /// 判定しない**——`CommandContext::target_writable` がツリーフォーカス時に真のまま通すのと
+    /// 同じ規則で、両層を一致させる。
+    ///
+    /// ツリー対象の改名（`F2`）だけは対象ノードの FS が確定するので、その合流点
+    /// （[`Self::commit_inline_rename_tree`]）で通常の [`Self::writable_or_warn`] を使う。
+    /// ツリー対象の削除・移動が読み取り専用ノードで失敗したときの見せ方は、対象 FS の解決
+    /// そのものを直す #1545 の側で扱う（現状はジョブ層まで行ってエラーになる従来どおりの挙動）。
+    fn active_selection_writable_or_warn(
+        state: &mut WindowState,
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> bool {
+        if state.ui.layout_state.last_focused_pane != FocusedPane::ListView {
+            return true;
+        }
+        Self::writable_or_warn(state, fs)
     }
 
     /// 警告トーストを出してフォーカスを一覧へ戻す（書き込み系ガード・分割・結合の早期 return 用）。
