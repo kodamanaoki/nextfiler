@@ -2,10 +2,21 @@
 //!
 //! 非同期の [`russh_sftp::client::fs::File`] を、同期の [`std::io::Read`] /
 //! [`std::io::Write`] へ橋渡しする。プロバイダーが所有する tokio ランタイム上で各チャンクを
-//! `block_on` する。転送の間は [`SessionLease`] で 1 本の接続を占有し、ストリームが drop されると
-//! 健全ならセッションはプールへ返る（I/O 失敗時は [`SessionLease::poison`] で返却を抑止する）。
+//! [`blocking::block_on`](super::blocking::block_on) する。転送の間は [`SessionLease`] で 1 本の
+//! 接続を占有し、ストリームが drop されると健全ならセッションはプールへ返る（I/O 失敗時は
+//! [`SessionLease::poison`] で返却を抑止する）。
+//!
+//! チャンクごとに呼び出しスレッドの文脈を判定するのは、ここが **UI スレッドへ露出しうる**
+//! ため（#1324）。確認できた読み手——ジョブスレッドと、遅延レンダリング（#597/#874）の
+//! `IStream::Read` を運ぶ OS の RPC ワーカースレッド——はどちらもランタイムの外にあるが、
+//! `open_read` の呼び出し元は層をまたいで散っており「UI スレッドから来ることは無い」を
+//! 恒久的に保証する手立ては無い。同じ橋渡しが [`provider`](super::provider) 側では実際に
+//! UI スレッドから呼ばれていた以上、ここだけ素の `Runtime::block_on` を残せば同じ abort が
+//! 別の入口で再発する。判定コストは `Handle::try_current()` 1 回で、ジョブスレッドの
+//! ストリーミングには影響しない。
 
 use crate::domain::connection_provider::SessionLease;
+use crate::infrastructure::sftp_filesystem::blocking;
 use crate::infrastructure::sftp_filesystem::session::SftpSession;
 use russh_sftp::client::fs::File;
 use std::io::{self, Read, Write};
@@ -36,7 +47,7 @@ impl SftpReader {
 
 impl Read for SftpReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.runtime.block_on(self.file.read(buf)) {
+        match blocking::block_on(&self.runtime, self.file.read(buf)) {
             Ok(n) => Ok(n),
             Err(e) => {
                 // I/O 失敗はセッションを壊す。プールへ返さない（次の転送で再接続させる）。
@@ -115,7 +126,7 @@ impl Write for SftpWriter {
             // 誤って誘発しない。
             return Err(io::Error::other("upload cancelled"));
         }
-        match self.runtime.block_on(self.file.write(buf)) {
+        match blocking::block_on(&self.runtime, self.file.write(buf)) {
             Ok(n) => {
                 self.written += n as u64;
                 if let Some(cb) = &self.progress {
@@ -131,7 +142,7 @@ impl Write for SftpWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self.runtime.block_on(self.file.flush()) {
+        match blocking::block_on(&self.runtime, self.file.flush()) {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.lease.poison();

@@ -695,6 +695,83 @@ fn test_end_to_end_write_over_real_sftp() {
     assert!(!fs.exists(Path::new("/upload/renamed.bin")));
 }
 
+/// tokio ランタイムコンテキスト内（＝ UI スレッド相当）から同期 API を呼んでもパニックしない
+/// （#1324）。
+///
+/// アプリは `#[tokio::main]` なので UI スレッドはランタイムコンテキストの中にある。そこから
+/// `FileSystem` の同期 API を呼ぶ経路が実在し（`clipboardcopy` / 外部への D&D は
+/// `FileSystem::get_item` を UI スレッドで同期に呼ぶ）、プロバイダーが所有ランタイムで素の
+/// `Runtime::block_on` を呼ぶと「Cannot start a runtime from within a runtime」でプロセスごと
+/// abort する。ここでは**プロバイダー所有とは別の**ランタイムの `block_on` の中で同期 API を
+/// 呼んで同じ文脈を作り、接続・列挙・stat（プロバイダー側）と書き込み・読み取りストリーム
+/// （`transfer.rs` 側）がパニックせずに完了することを確かめる。
+///
+/// 文脈の作り方に注意: `Runtime::enter()` では**再現しない**。`enter()` が張るのは
+/// [`tokio::runtime::Handle`] だけで「このスレッドはランタイムを駆動中」フラグは立たず、
+/// `Runtime::block_on` は素通りする。パニックするのは *`block_on` の中* / ワーカースレッド上
+/// ——つまり `#[tokio::main]` が `rt.block_on(async { .. })` で回している UI スレッドそのもの。
+#[test]
+fn test_sync_api_inside_runtime_context_does_not_panic() {
+    let (port, _server_rt) = start_server(writable_tree());
+    let runtime = client_runtime();
+    let known_hosts_dir = tempfile::tempdir().unwrap();
+    let known_hosts = Arc::new(KnownHostsStore::with_path(
+        known_hosts_dir.path().join("known_hosts.json"),
+    ));
+    let provider = SftpProvider::new(runtime.clone(), known_hosts.clone());
+    let captured = provider
+        .probe_host_key("127.0.0.1", port, Duration::from_secs(10))
+        .expect("host key probe should succeed");
+    known_hosts
+        .insert("127.0.0.1", port, &captured.fingerprint)
+        .unwrap();
+    let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
+    let fs = ConnectionFileSystem::new(pool);
+
+    // ここから下が「UI スレッド」の再現。アプリ本体のランタイム（プロバイダー所有のものとは
+    // 別インスタンス）の `block_on` の中で、同期 API をそのまま呼ぶ。
+    let app_runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    app_runtime.block_on(async {
+        // 接続（プール確立）＋列挙。
+        let root = collect_directory(&fs, Path::new("/")).unwrap();
+        let names: Vec<_> = root.iter().map(|i| i.name.clone()).collect();
+        assert_eq!(names, vec!["upload"]);
+
+        // stat。`clipboardcopy` が選択項目ごとに呼ぶのがこれ（#1324 の再現点）。
+        let item = fs.get_item(Path::new("/upload")).unwrap();
+        assert!(item.is_dir());
+
+        // 書き込みストリーム（`SftpWriter::write` / `flush`）。
+        let payload: Vec<u8> = (0u8..250).cycle().take(3000).collect();
+        {
+            use std::io::Write;
+            let mut writer = fs
+                .open_write(
+                    Path::new("/upload/in-runtime.bin"),
+                    Some(payload.len() as u64),
+                    None,
+                    None,
+                )
+                .unwrap();
+            writer.write_all(&payload).unwrap();
+            writer.flush().unwrap();
+        }
+
+        // 読み取りストリーム（`SftpReader::read`）。
+        let mut reader = fs.open_read(Path::new("/upload/in-runtime.bin")).unwrap();
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
+        assert_eq!(
+            buf, payload,
+            "bytes must round-trip inside a runtime context"
+        );
+    });
+}
+
 /// キャンセルトークンが立っている open_write は最初の write で中断される。
 #[test]
 fn test_open_write_honors_cancellation() {
