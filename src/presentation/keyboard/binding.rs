@@ -16,7 +16,8 @@
 //! [`RESOLVED`] へ 1 度だけ格納する。[`command_for`] / [`intercept_in_view`] は実効表
 //! （[`table`]、未初期化時は [`BINDINGS`]）を引く。マージとバリデーションは [`merge`]、
 //! chord 文字列のパースは [`parse`] にある。コマンド名 → `(scope, IDM)` の対応は
-//! [`COMMAND_CATALOG`] が持つ。
+//! [`command_registry`] が持つ（#1530。かつては本モジュールの `COMMAND_CATALOG` という
+//! 別表が持っており、そこに載っていない 49 コマンドはキーを割り当てられなかった）。
 //!
 //! [`command_handler`]: crate::presentation::command_handler
 //!
@@ -52,18 +53,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_PRIOR, VK_RIGHT, VK_SPACE,
 };
 
-/// フォーカス文脈。同じ chord がフォーカス位置で別コマンドになる現状を表現する。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Scope {
-    /// リストビューにフォーカスがある。
-    List,
-    /// ツリービューにフォーカスがある。
-    Tree,
-    /// フォーカス非依存（リスト / ツリー両方）。実行先コントローラがフォーカス（`last_focused_pane`）
-    /// に応じて対象を選ぶコマンド（削除 / コピー / 移動 / 名前の変更 等）や、表示モード・タブ操作・
-    /// `L` / `\` のようにフォーカスに依らないコマンドに使う。
-    Any,
-}
+/// フォーカス文脈と一覧の見出し。定義はコマンド定義と同居させてある（#1530）ので、
+/// ここでは束縛テーブル側の呼び出しを短く保つために再エクスポートする。
+pub use crate::presentation::command_registry::{Category, Scope};
 
 /// 修飾キー + 仮想キーの組。`ctrl` / `shift` / `alt` は押下有無。
 ///
@@ -130,78 +122,6 @@ const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
         chord,
         scope,
         command,
-    }
-}
-
-/// ショートカット一覧（#906）でコマンドを束ねる見出し。
-///
-/// 一覧の並びはこの enum の宣言順で、各カテゴリ内は [`COMMAND_CATALOG`] の宣言順になる。
-/// キー割当を持たない分類軸（メニューの節・コマンドパレットの並び）とは独立に、
-/// 「キーを覚えるときの探しやすさ」だけで決める。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Category {
-    /// 移動・履歴・登録フォルダー・ピン留め。
-    Navigation,
-    /// ファイル / フォルダーへの操作。
-    FileOps,
-    /// 選択とマーク。
-    Selection,
-    /// 表示モード・ペイン・更新・プレビュー。
-    View,
-    /// タブ操作。
-    Tab,
-    /// 上のどれにも属さない入力モード・ヘルプ。
-    Misc,
-}
-
-impl Category {
-    /// 見出しの i18n キー（`shortcut-category-*`）。
-    pub fn title_key(self) -> &'static str {
-        match self {
-            Self::Navigation => "shortcut-category-navigation",
-            Self::FileOps => "shortcut-category-file-ops",
-            Self::Selection => "shortcut-category-selection",
-            Self::View => "shortcut-category-view",
-            Self::Tab => "shortcut-category-tab",
-            Self::Misc => "shortcut-category-misc",
-        }
-    }
-
-    /// 一覧に出す順（宣言順）。
-    pub const ALL: &'static [Category] = &[
-        Self::Navigation,
-        Self::FileOps,
-        Self::Selection,
-        Self::View,
-        Self::Tab,
-        Self::Misc,
-    ];
-}
-
-/// 1 コマンドの定義: `Command ID` → `(scope, カテゴリ)`。
-///
-/// `[keybindings]`（#41）でユーザーが値に書けるコマンドの一覧でもある。`scope` は各コマンド
-/// 固有で、設定では変更できない（chord のみ差し替え可能）。
-///
-/// **名前も表示名もここには持たない**——どちらも
-/// [`command_registry`](crate::presentation::command_registry) を `command` で引く（#876 の単一
-/// レジストリ方針）。ユーザーが設定ファイルへ書くコマンド名は `Command::name` そのもので、
-/// パレットに併記される名前と同一である（#1355。かつては snake_case の別名をここに持っており、
-/// 同じコマンドが `nav_back`（設定）と `go-back`（パレット）の 2 つの名前で呼ばれていた）。
-pub struct CommandSpec {
-    /// このコマンドが属するフォーカス文脈。
-    pub scope: Scope,
-    /// Command ID（`menu::IDM_*`）。
-    pub command: usize,
-    /// ショートカット一覧での見出し分け（#906）。
-    pub category: Category,
-}
-
-const fn c(scope: Scope, command: usize, category: Category) -> CommandSpec {
-    CommandSpec {
-        scope,
-        command,
-        category,
     }
 }
 
@@ -364,122 +284,11 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_T), Scope::Tree, menu::IDM_TREE_TIMESTAMP),
 ];
 
-/// 設定ファイル `[keybindings]` の値に書けるコマンド名の正典（#41）。
-///
-/// [`BINDINGS`] に現れる **各コマンド 1 件**（`delete` のように 2 chord を持つコマンドも
-/// カタログ上は 1 件）。`I` / `A` / `T` はリスト版とツリー版で別コマンド（別 IDM）のため
-/// `info` / `tree_info` のように別名で個別に載せる。名前は snake_case で安定させる。
-///
-/// **ドキュメント同期**: ここの `name` はユーザー向けに `config.toml.example` の
-/// `[keybindings]` 節（コマンド名一覧）へ手書きで複製されている。名前の追加・変更・削除時は
-/// そちらも追随すること（`catalog_names_documented_in_example` テストが example との
-/// 一致を機械的に検証する）。`docs/specs/operations/keyboard.md` は一覧を持たず
-/// example を参照するのみ。
-pub const COMMAND_CATALOG: &[CommandSpec] = &[
-    // ===== フォーカス非依存（Any）=====
-    c(Scope::Any, menu::IDM_DIR_NEW, Category::FileOps),
-    c(Scope::Any, menu::IDM_FILE_NEW, Category::FileOps),
-    c(Scope::Any, menu::IDM_FILE_EXECUTE, Category::FileOps),
-    c(Scope::Any, menu::IDM_FILE_VIEW, Category::FileOps),
-    c(Scope::Any, menu::IDM_TOOLS_USER_COMMANDS, Category::FileOps),
-    c(Scope::Any, menu::IDM_FILE_DUPLICATE, Category::FileOps),
-    c(Scope::Any, menu::IDM_EDIT_DELETE, Category::FileOps),
-    c(
-        Scope::Any,
-        menu::IDM_EDIT_DELETE_PERMANENT,
-        Category::FileOps,
-    ),
-    c(Scope::Any, menu::IDM_EDIT_COPY, Category::FileOps),
-    c(Scope::Any, menu::IDM_EDIT_MOVE, Category::FileOps),
-    c(Scope::Any, menu::IDM_EDIT_RENAME, Category::FileOps),
-    c(Scope::Any, menu::IDM_EDIT_RENAME_INLINE, Category::FileOps),
-    c(
-        Scope::Any,
-        menu::IDM_TOGGLE_REGISTERED_FOLDER,
-        Category::Navigation,
-    ),
-    c(Scope::Any, menu::IDM_PIN_FOLDER, Category::Navigation),
-    c(Scope::Any, menu::IDM_EDIT_UNDO, Category::FileOps),
-    c(Scope::Any, menu::IDM_EDIT_REDO, Category::FileOps),
-    // パス / 名前のテキストコピー（#863）。#855 で `V` / `Shift+V` をビューアへ明け渡した
-    // ため**既定キーを持たない**が、カタログには残す（`[keybindings]` で割り当て直せる）。
-    c(Scope::Any, menu::IDM_COPY_PATH, Category::FileOps),
-    c(Scope::Any, menu::IDM_COPY_NAME, Category::FileOps),
-    c(Scope::Any, menu::IDM_PANE_SYNC_TO_OTHER, Category::View),
-    c(Scope::Any, menu::IDM_PANE_SYNC_FROM_OTHER, Category::View),
-    c(Scope::Any, menu::IDM_VIEW_SINGLE_PANE, Category::View),
-    c(Scope::Any, menu::IDM_VIEW_DUAL_PANE, Category::View),
-    c(Scope::Any, menu::IDM_VIEW_TREE, Category::View),
-    c(Scope::Any, menu::IDM_OMNIBAR_EDIT, Category::Navigation),
-    c(Scope::Any, menu::IDM_VIEW_REFRESH, Category::View),
-    c(Scope::Any, menu::IDM_VIEW_QUICK_LOOK, Category::View),
-    c(Scope::Any, menu::IDM_NAV_GOTO, Category::Navigation),
-    c(
-        Scope::Any,
-        menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
-        Category::Navigation,
-    ),
-    c(Scope::Any, menu::IDM_NAV_ROOT, Category::Navigation),
-    c(Scope::Any, menu::IDM_NAV_BACK, Category::Navigation),
-    c(Scope::Any, menu::IDM_NAV_FORWARD, Category::Navigation),
-    c(Scope::Any, menu::IDM_TAB_NEW, Category::Tab),
-    c(Scope::Any, menu::IDM_TAB_CLOSE, Category::Tab),
-    c(Scope::Any, menu::IDM_TAB_PREV, Category::Tab),
-    c(Scope::Any, menu::IDM_TAB_NEXT, Category::Tab),
-    c(Scope::Any, menu::IDM_HELP_SHORTCUTS, Category::Misc),
-    // ===== リストフォーカス専用（List）=====
-    c(Scope::List, menu::IDM_SELECT_TOGGLE, Category::Selection),
-    c(
-        Scope::List,
-        menu::IDM_SELECT_ALL_TOGGLE,
-        Category::Selection,
-    ),
-    c(Scope::List, menu::IDM_MARK_PATTERN, Category::Selection),
-    c(
-        Scope::List,
-        menu::IDM_MARK_PATTERN_TOGGLE,
-        Category::Selection,
-    ),
-    c(Scope::List, menu::IDM_MARK_INVERT, Category::Selection),
-    c(Scope::List, menu::IDM_COMPARE_MARK, Category::Selection),
-    c(Scope::List, menu::IDM_FILE_EDIT, Category::FileOps),
-    c(Scope::List, menu::IDM_FILE_INFO, Category::FileOps),
-    c(Scope::List, menu::IDM_FILE_PROPERTIES, Category::FileOps),
-    c(Scope::List, menu::IDM_FILE_TIMESTAMP, Category::FileOps),
-    c(Scope::List, menu::IDM_FILE_COMPRESS, Category::FileOps),
-    c(Scope::List, menu::IDM_FILE_EXTRACT, Category::FileOps),
-    // 分割 / 結合（#868）。使う頻度が低いので**既定キーを持たない**が、`copy_path` /
-    // `copy_name` と同じくカタログには載せる（`[keybindings]` で好きなキーを割り当てられる）。
-    // 常設の入口はツールメニューとコマンドパレット。
-    c(Scope::List, menu::IDM_FILE_SPLIT, Category::FileOps),
-    c(Scope::List, menu::IDM_FILE_JOIN, Category::FileOps),
-    c(
-        Scope::List,
-        menu::IDM_TRANSFER_REGISTERED_COPY,
-        Category::FileOps,
-    ),
-    c(
-        Scope::List,
-        menu::IDM_TRANSFER_REGISTERED_MOVE,
-        Category::FileOps,
-    ),
-    // ===== ツリーフォーカス専用（Tree、リストと別動作）=====
-    //
-    // 一覧では「フォルダーツリー」という別カテゴリを作らず、リスト版と同じ
-    // [`Category::FileOps`] に並べる。`scope` が `Any` でないコマンドには一覧側が
-    // 「どこにフォーカスがあるとき効くか」の注記を付けるため、`I` / `A` / `T` がリスト版と
-    // ツリー版の 2 行として、注記付きで並ぶ形になる（同じキーが文脈で別動作になる、という
-    // 一番伝えたい事実がそのまま出る）。
-    c(Scope::Tree, menu::IDM_TREE_INFO, Category::FileOps),
-    c(Scope::Tree, menu::IDM_TREE_ATTRIBUTES, Category::FileOps),
-    c(Scope::Tree, menu::IDM_TREE_TIMESTAMP, Category::FileOps),
-];
-
 /// #1355 以前に `config.toml` の `[keybindings]` で使えた旧コマンド名。
 ///
 /// コマンド名を [`command_registry`](crate::presentation::command_registry) の一意な名前へ
 /// 一本化した際、綴りまで変わった 24 件。既存の設定ファイルを黙って壊さないため、
-/// [`spec_for_name`] は現行名で引けなかったときだけここも見る。
+/// [`command_for_name`] は現行名で引けなかったときだけここも見る。
 ///
 /// `delete_permanent` のように区切り文字しか違わない旧名はここに要らない——引き当ては
 /// [`command_registry::by_name`] が `-` / `_` を無視して行うため、自動的に一致する。
@@ -517,30 +326,28 @@ const DEPRECATED_COMMAND_NAMES: &[(&str, usize)] = &[
     ("tree_timestamp", menu::IDM_TREE_TIMESTAMP),
 ];
 
-/// `config.toml` の `[keybindings]` に書かれたコマンド名から [`CommandSpec`] を引く（#41）。
+/// `config.toml` の `[keybindings]` に書かれたコマンド名からコマンド定義を引く（#41）。
 ///
 /// 現行のコマンド名（[`command_registry::by_name`]）で引き、見つからなければ
 /// [`DEPRECATED_COMMAND_NAMES`] を見る。どちらも区切り（`-` / `_`）と大文字小文字を無視する
 /// ——旧名を新しい綴り方に直しただけの `nav-back` のような書き方を弾かないため。
-/// キー割当を持てないコマンド（[`COMMAND_CATALOG`] に無い id）は `None`——名前が実在しても
-/// scope が決まらないため。
-pub fn spec_for_name(name: &str) -> Option<&'static CommandSpec> {
-    let id = command_registry::by_name(name).map(|c| c.id).or_else(|| {
+///
+/// **レジストリにあるコマンドはすべて引ける**（#1530）。かつてはここで `COMMAND_CATALOG` を
+/// 検索し、載っていない 49 コマンド（`batch-rename` / `toggle-hidden` / `open-terminal` …）は
+/// 名前が実在しても scope が決まらないという理由で `None` を返していた。scope は
+/// [`command_registry::Command::scope`] が全コマンドぶん持つようになったのでその門番は無くなり、
+/// 「既定キーを外す」＝「二度と割り当てられなくする」でもなくなった。
+///
+/// chord から Command ID を引く [`command_for`] とは向きが逆であることに注意（あちらは実行時、
+/// これは設定の読み込み時に 1 度だけ使う）。
+pub fn command_for_name(name: &str) -> Option<&'static command_registry::Command> {
+    command_registry::by_name(name).or_else(|| {
         let q = command_registry::normalize_word(name);
         DEPRECATED_COMMAND_NAMES
             .iter()
             .find(|(old, _)| command_registry::normalize_word(old) == q)
-            .map(|&(_, id)| id)
-    })?;
-    COMMAND_CATALOG.iter().find(|s| s.command == id)
-}
-
-/// [`CommandSpec`] のコマンド名（設定ファイル・ショートカット一覧で使う識別子）。
-///
-/// レジストリ未掲載の id は空文字を返すが、`every_catalog_command_is_in_the_registry` が
-/// その状態を許さない。
-pub fn name_of(spec: &CommandSpec) -> &'static str {
-    command_registry::by_id(spec.command).map_or("", |c| c.name)
+            .and_then(|&(_, id)| command_registry::by_id(id))
+    })
 }
 
 /// 実効束縛表。[`init_from_config`] が起動時に 1 度だけ設定する。未設定時は [`BINDINGS`]
@@ -1164,10 +971,10 @@ mod tests {
     fn path_copy_commands_have_no_default_binding() {
         // パス / 名前 / フォルダーパスのコピー（#863）はメニュー・パレット専用。
         //
-        // `V` / `Shift+V` は #855 でビューアへ明け渡した。既定キーは無いが、カタログには
-        // 残っているので `[keybindings]` で好きな chord へ割り当て直せる（そちらは
-        // catalog_entries_point_at_real_commands と `catalog_names_documented_in_example`
-        // が担保する）。ここは「既定表へ戻っていないこと」だけを見る。
+        // `V` / `Shift+V` は #855 でビューアへ明け渡した。既定キーは無いが、レジストリに
+        // 居るので `[keybindings]` で好きな chord へ割り当て直せる（そちらは
+        // `every_registry_command_can_be_bound` が担保する）。`copy-parent-path` は #1530 まで
+        // カタログ非掲載で割当もできなかった。ここは「既定表へ戻っていないこと」だけを見る。
         for command in [
             menu::IDM_COPY_PATH,
             menu::IDM_COPY_NAME,
@@ -1284,93 +1091,126 @@ mod tests {
         }
     }
 
+    /// 既定表の各束縛は、そのコマンドがレジストリで宣言している scope と一致する（#1530）。
+    ///
+    /// 一致しないと、そのコマンド名を `[keybindings]` に書いて再割当したときに**別スコープへ
+    /// 移ってしまう**（`I` を書き換えたらリスト版のつもりがツリーでしか効かない、等）。
+    /// 旧 `catalog_covers_every_default_binding` の後継で、突き合わせ先がカタログから
+    /// レジストリへ変わった。
     #[test]
-    fn catalog_covers_every_default_binding() {
-        // 既定表の各束縛は (scope, command) がカタログに 1 件以上ある（設定でその
-        // コマンド名を指定して再割当できる）。
+    fn default_bindings_agree_with_the_declared_scope() {
         for bnd in BINDINGS {
-            assert!(
-                COMMAND_CATALOG
-                    .iter()
-                    .any(|s| s.scope == bnd.scope && s.command == bnd.command),
-                "既定束縛 (scope={:?}, cmd={}) に対応するカタログ項目が無い",
-                bnd.scope,
-                bnd.command
-            );
-        }
-    }
-
-    #[test]
-    fn catalog_entries_point_at_real_commands() {
-        // カタログの各コマンドは実在する Command ID を指す（宙に浮いた名前を作らない）。
-        //
-        // **既定キーを持つことまでは要求しない**（#855）。`copy_path` / `copy_name` は
-        // `V` / `Shift+V` をビューアへ明け渡して既定キーを失ったが、`[keybindings]` で
-        // 割り当て直せるようカタログには残っている。ここで既定表への出現を強制すると、
-        // 「既定キーを外す」＝「二度と割り当てられなくする」になってしまう。
-        // 一覧（#906）側は `cheat_sheet::bound_entry` がキー無しの行を落とすので追随不要。
-        for spec in COMMAND_CATALOG {
-            assert!(
-                menu::ALL_MENU_IDS.iter().any(|(_, id)| *id == spec.command),
-                "カタログの Command ID {} が menu.rs に無い",
-                spec.command
-            );
-        }
-    }
-
-    /// カタログの各コマンドはレジストリにコマンド名を持つ（#1355）。
-    ///
-    /// 名前はもうここには無く [`command_registry`] 側にしかない。未登録の id を載せると、
-    /// `[keybindings]` から指す手段が無いコマンドが静かに増える。
-    #[test]
-    fn every_catalog_command_is_in_the_registry() {
-        for spec in COMMAND_CATALOG {
-            let name = name_of(spec);
-            assert!(
-                !name.is_empty(),
-                "id={} が command_registry に無くコマンド名を引けない",
-                spec.command
-            );
+            let Some(command) = command_registry::by_id(bnd.command) else {
+                // ユーザー定義コマンドの帯（#1344）は既定表に現れない。
+                panic!("既定束縛の id={} がレジストリに無い", bnd.command);
+            };
             assert_eq!(
-                spec_for_name(name).map(|s| s.command),
-                Some(spec.command),
-                "'{name}' が自分自身を引き当てない"
+                command.scope, bnd.scope,
+                "'{}' の既定束縛 scope={:?} がレジストリの宣言 scope={:?} と食い違う",
+                command.name, bnd.scope, command.scope
             );
         }
     }
 
-    /// 同じコマンドを 2 度カタログへ載せていないこと。
+    /// レジストリの全コマンドへキーを割り当てられる（#1530 の本体）。
     ///
-    /// 名前の一意性はレジストリ側（`aliases_are_globally_unique`）が担保するので、ここは
-    /// id の重複だけを見る（同じ id が 2 行あると scope の解決が宣言順まかせになる）。
+    /// かつては `COMMAND_CATALOG` に載る 55 件だけが割当可能で、`batch-rename` /
+    /// `toggle-hidden` / `open-terminal` など 49 件は名前が実在しても `None` で弾かれていた。
+    /// 「既定キーを持たない」と「割り当てられない」が別物であることをここで固定する。
     #[test]
-    fn catalog_commands_are_unique() {
-        for (i, a) in COMMAND_CATALOG.iter().enumerate() {
-            for b in &COMMAND_CATALOG[i + 1..] {
-                assert_ne!(
-                    a.command, b.command,
-                    "id={} がカタログに重複掲載されている",
-                    a.command
-                );
-            }
+    fn every_registry_command_can_be_bound() {
+        for c in command_registry::COMMANDS {
+            let resolved = command_for_name(c.name);
+            assert_eq!(
+                resolved.map(|r| r.id),
+                Some(c.id),
+                "'{}' が自分自身を引き当てない（キーを割り当てられない）",
+                c.name
+            );
         }
     }
 
+    /// かつてカタログ非掲載だったコマンドが、実際に既定キー無しで割当対象になっている。
+    ///
+    /// `every_registry_command_can_be_bound` は全件を回すので、代表例が消えても
+    /// 「レジストリごと消えた」のか「割当可能でなくなった」のか区別できない。#1530 の出典に
+    /// 挙がった名前を名指しで固定しておく。
     #[test]
-    fn catalog_names_documented_in_example() {
-        // #41 nit: `[keybindings]` の「使えるコマンド名一覧」は COMMAND_CATALOG の手書き複製。
-        // 名前を追加/リネーム/削除した際に config.toml.example が静かに古くなるドリフトを、
-        // 各カタログ名が example に空白区切りトークンとして現れることの検証で機械的に防ぐ。
-        // （include_str! はこのソースファイルからの相対パスでコンパイル時に解決される。）
-        let example = include_str!("../../../config.toml.example");
-        let tokens: std::collections::HashSet<&str> = example.split_whitespace().collect();
-        for spec in COMMAND_CATALOG {
-            let name = name_of(spec);
+    fn commands_without_a_default_key_are_bindable() {
+        for name in [
+            "batch-rename",
+            "toggle-hidden",
+            "open-terminal",
+            "select-all",
+            "go-up",
+            "copy-parent-path",
+            "about",
+        ] {
+            let command = command_for_name(name).unwrap_or_else(|| panic!("'{name}' が引けない"));
             assert!(
-                tokens.contains(name),
-                "コマンド名 '{name}' が config.toml.example の一覧に無い（リネーム時は example も更新）"
+                !BINDINGS.iter().any(|b| b.command == command.id),
+                "'{name}' に既定キーが増えている（このテストの前提が変わった）"
             );
         }
+    }
+
+    /// レジストリの全コマンドが実在する Command ID を指す。
+    ///
+    /// `menu::ALL_MENU_IDS` は `MENUBAR` 掲載 ∪ `COMMANDS` 登録 ∪ `BINDINGS` 束縛の上位集合
+    /// なので、宙に浮いた id はここで落ちる。
+    #[test]
+    fn registry_entries_point_at_real_commands() {
+        for c in command_registry::COMMANDS {
+            assert!(
+                menu::ALL_MENU_IDS.iter().any(|(_, id)| *id == c.id),
+                "'{}' の Command ID {} が menu.rs に無い",
+                c.name,
+                c.id
+            );
+        }
+    }
+
+    /// `config.toml.example` の `[keybindings]` 例に書いたコマンド名が実際に解決できる（#1530）。
+    ///
+    /// 旧 `catalog_names_documented_in_example` は example が持っていた「使えるコマンド名の
+    /// 一覧」（カタログの手書き複製）との突合だった。割当可能なコマンドがレジストリ全件に
+    /// なり一覧は `docs/specs/operations/commands.md` へ一本化したので、見る向きを逆にして
+    /// **example の設定例が古びていないこと**を検証する（コマンドをリネームすると落ちる）。
+    /// 全コマンド名が commands.md に載っていることは `command_names_are_documented` が見る。
+    #[test]
+    fn example_keybindings_resolve_to_real_commands() {
+        let example = include_str!("../../../config.toml.example");
+        let mut checked = 0;
+        for line in example.lines() {
+            // `# "Shift+P"     = "split"` の形の行だけを拾う。
+            let Some((_, value)) = line.trim_start_matches(['#', ' ']).split_once('=') else {
+                continue;
+            };
+            if !line.contains('"') || !line.trim_start().starts_with("# \"") {
+                continue;
+            }
+            // 値は `"名前"` の形。`""`（無効化の例）を空名として正しく取り出すため、
+            // 開き引用符の**次**から閉じ引用符までを切る（`trim_matches` だと `""` が
+            // 空にならず行末のコメントごと残る）。
+            let Some(rest) = value.trim().strip_prefix('"') else {
+                continue;
+            };
+            let Some((name, _)) = rest.split_once('"') else {
+                continue;
+            };
+            if name.is_empty() || name == "win-merge" {
+                continue; // 無効化の例（""）とユーザー定義コマンドの例は内蔵名を指さない。
+            }
+            assert!(
+                command_for_name(name).is_some(),
+                "config.toml.example の例が指す '{name}' を解決できない（リネーム時は example も更新）"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 8,
+            "example から拾えた設定例が {checked} 件しかない（行の書式が変わった？）"
+        );
     }
 
     // ===== 旧コマンド名の互換（#1355）=====
@@ -1380,13 +1220,13 @@ mod tests {
     fn deprecated_names_still_resolve() {
         for &(old, id) in DEPRECATED_COMMAND_NAMES {
             assert_eq!(
-                spec_for_name(old).map(|s| s.command),
+                command_for_name(old).map(|c| c.id),
                 Some(id),
                 "旧コマンド名 '{old}' が引けない"
             );
             let hyphenated = old.replace('_', "-");
             assert_eq!(
-                spec_for_name(&hyphenated).map(|s| s.command),
+                command_for_name(&hyphenated).map(|c| c.id),
                 Some(id),
                 "旧コマンド名 '{hyphenated}' が引けない"
             );
@@ -1420,11 +1260,11 @@ mod tests {
     #[test]
     fn separator_only_renames_need_no_compatibility_entry() {
         assert_eq!(
-            spec_for_name("delete_permanent").map(|s| s.command),
+            command_for_name("delete_permanent").map(|c| c.id),
             Some(menu::IDM_EDIT_DELETE_PERMANENT)
         );
         assert_eq!(
-            spec_for_name("delete-permanent").map(|s| s.command),
+            command_for_name("delete-permanent").map(|c| c.id),
             Some(menu::IDM_EDIT_DELETE_PERMANENT)
         );
         for &(old, _) in DEPRECATED_COMMAND_NAMES {
@@ -1435,14 +1275,22 @@ mod tests {
         }
     }
 
-    /// キー割当を持てないコマンド（カタログ非掲載）は引けない。
+    /// パレット非掲載（メニュー専用）のコマンドもキーを割り当てられる（#1530）。
+    ///
+    /// `in_palette` は「コマンドパレットの候補に出すか」であって割当可否ではない。ここを
+    /// 割当の門番に流用すると、`apply-view-props` のようにメニューからしか呼べないコマンドが
+    /// 二度と割り当てられなくなる（旧 `registry_only_commands_are_not_bindable` は
+    /// カタログ非掲載を理由に `about` を弾いていた）。
     #[test]
-    fn registry_only_commands_are_not_bindable() {
-        assert!(command_registry::by_name("about").is_some());
-        assert!(
-            spec_for_name("about").is_none(),
-            "カタログに無いコマンドへキーを割り当てられてはいけない"
-        );
+    fn palette_hidden_commands_are_bindable() {
+        for name in ["apply-view-props", "about"] {
+            let c = command_for_name(name).unwrap_or_else(|| panic!("'{name}' が引けない"));
+            assert!(
+                !c.in_palette,
+                "'{name}' はパレット掲載になった（前提が変わった）"
+            );
+            assert_eq!(c.scope, Scope::Any);
+        }
     }
 
     #[test]

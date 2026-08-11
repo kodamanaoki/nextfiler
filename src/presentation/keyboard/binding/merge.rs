@@ -22,9 +22,10 @@
 //!
 //! 次はいずれも `log::warn!` して**そのエントリだけ無視**し、他は適用する:
 //! - パース不能な chord 文字列
-//! - [`COMMAND_CATALOG`](super::COMMAND_CATALOG) にもユーザー定義コマンドにも無いコマンド名
-//!   → その chord は既定のまま（引き当ては [`spec_for_name`](super::spec_for_name)。区切り
-//!   `-` / `_` と大文字小文字は無視し、#1355 以前の旧名も受け付ける）
+//! - [`command_registry`](crate::presentation::command_registry) にもユーザー定義コマンドにも
+//!   無いコマンド名 → その chord は既定のまま（引き当ては
+//!   [`command_for_name`](super::command_for_name)。区切り `-` / `_` と大文字小文字は無視し、
+//!   #1355 以前の旧名も受け付ける）
 //! - 予約キー（[`parse::is_reserved`]）への割当（特殊段が先に消費するため効かない）
 //! - 別表記で同一 chord への重複指定（後の指定が勝つ）
 //! - 名指し帯（[`menu::USER_ALIAS_CMD_CAPACITY`]）に載らない数のユーザー定義コマンド割当
@@ -130,8 +131,8 @@ fn resolve_target(
     name: &str,
     aliases: &mut Vec<String>,
 ) -> Option<(Scope, usize)> {
-    if let Some(spec) = super::spec_for_name(name) {
-        return Some((spec.scope, spec.command));
+    if let Some(command) = super::command_for_name(name) {
+        return Some((command.scope, command.id));
     }
 
     let entry = user_entries::find_by_alias(config, name)?;
@@ -239,6 +240,45 @@ mod tests {
         assert_eq!(
             command_for_in(&table, Chord::plain(VK_DELETE.0), Scope::List),
             Some(menu::IDM_EDIT_DELETE)
+        );
+    }
+
+    /// 既定キーを持たないコマンドへ割り当てられる（#1530）。
+    ///
+    /// `toggle-hidden` は #1530 以前は `COMMAND_CATALOG` 非掲載で、この設定を書いても
+    /// 「不明なコマンド名」として警告ログとともに捨てられていた。
+    #[test]
+    fn commands_without_a_default_key_can_be_bound() {
+        let table = build_effective(&config_with(&[
+            ("H", "toggle-hidden"),
+            ("Shift+R", "batch-rename"),
+        ]));
+        // scope は Any 宣言なので、リスト / ツリーのどちらにフォーカスがあっても効く。
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for_in(&table, Chord::plain(b'H' as u16), scope),
+                Some(menu::IDM_VIEW_SHOW_HIDDEN),
+                "{scope:?} で H が隠しファイル表示に解決しない"
+            );
+        }
+        // Shift 専用の割当は完全一致で確定する（素の R＝名前の変更へ落ちない）。
+        assert_eq!(
+            command_for_in(
+                &table,
+                Chord {
+                    key: b'R' as u16,
+                    ctrl: false,
+                    shift: true,
+                    alt: false
+                },
+                Scope::List
+            ),
+            Some(menu::IDM_BATCH_RENAME)
+        );
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_R), Scope::List),
+            Some(menu::IDM_EDIT_RENAME),
+            "既定の R（名前の変更）は無傷"
         );
     }
 

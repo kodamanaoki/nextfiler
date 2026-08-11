@@ -25,7 +25,7 @@
 //!
 //! [`command_registry`]: crate::presentation::command_registry
 
-use super::binding::{self, COMMAND_CATALOG, Category, Chord, CommandSpec, Scope, parse};
+use super::binding::{self, Category, Chord, Scope, parse};
 use super::constants::{KEY_A, KEY_COLON, KEY_Q, KEY_S, KEY_SLASH};
 use crate::infrastructure::i18n::{tr, tr_args};
 use crate::presentation::command_registry;
@@ -265,9 +265,9 @@ pub fn build() -> Vec<ShortcutCategory> {
     Category::ALL
         .iter()
         .filter_map(|&category| {
-            let mut entries: Vec<ShortcutEntry> = COMMAND_CATALOG
+            let mut entries: Vec<ShortcutEntry> = command_registry::COMMANDS
                 .iter()
-                .filter(|spec| spec.category == category)
+                .filter(|c| c.category == category)
                 .filter_map(bound_entry)
                 .collect();
             entries.extend(
@@ -295,8 +295,9 @@ pub fn build() -> Vec<ShortcutCategory> {
 /// `[keybindings]` がユーザー定義コマンドを名指しした束縛の行（#1344）。
 ///
 /// これを出さないと、`K` を `win-merge` へ割り当てた利用者の一覧から `K` の行が**丸ごと
-/// 消える**（既定の「新しいフォルダー」は解除済み、名指し先は [`COMMAND_CATALOG`] に無い）。
-/// 実際には効くキーが「割り当て無し」に見えるので、一覧としては嘘になる。
+/// 消える**（既定の「新しいフォルダー」は解除済み、名指し先は
+/// [`command_registry`] に無い専用 id 帯）。実際には効くキーが「割り当て無し」に見えるので、
+/// 一覧としては嘘になる。内蔵コマンドの側は [`bound_entry`] が拾うのでここでは扱わない。
 ///
 /// 出す文言はエイリアスそのものにする。表示名（「差分を取る」）は設定を読まないと分からず、
 /// 一覧の生成は Win32 にも I/O にも触れない純粋関数に保ちたいため。エイリアスはパレットの
@@ -322,12 +323,15 @@ fn user_command_entries() -> Vec<ShortcutEntry> {
         .collect()
 }
 
-/// 束縛テーブル由来の 1 行。キーが 1 つも割り当たっていなければ `None`
-/// （`config.toml` で `""` を割り当てて無効化した場合）。
-fn bound_entry(spec: &CommandSpec) -> Option<ShortcutEntry> {
+/// 束縛テーブル由来の 1 行。キーが 1 つも割り当たっていなければ `None`。
+///
+/// **既定キーを持たないコマンドはここで落ちる**——`copy-path` や `toggle-hidden` のように
+/// メニュー / パレット専用のコマンドは、利用者が `[keybindings]` で割り当てた時点から
+/// 一覧へ現れる（#1530）。`config.toml` で `""` を割り当てて無効化した場合も同じ。
+fn bound_entry(command: &command_registry::Command) -> Option<ShortcutEntry> {
     let keys: Vec<String> = binding::effective()
         .iter()
-        .filter(|b| b.command == spec.command && b.scope == spec.scope)
+        .filter(|b| b.command == command.id && b.scope == command.scope)
         .map(|b| parse::display_chord(b.chord))
         .collect();
     if keys.is_empty() {
@@ -335,17 +339,9 @@ fn bound_entry(spec: &CommandSpec) -> Option<ShortcutEntry> {
     }
     Some(ShortcutEntry {
         keys: keys.join(KEY_SEPARATOR),
-        description: description_of(spec),
-        note: scope_note(spec.scope),
+        description: tr(command.name_key),
+        note: scope_note(command.scope),
     })
-}
-
-/// コマンドの表示名。レジストリに無ければ id を出す
-/// （`every_catalog_command_has_a_display_name` が通常はこの分岐へ来ないことを保証する）。
-fn description_of(spec: &CommandSpec) -> String {
-    command_registry::by_id(spec.command)
-        .map(|c| tr(c.name_key))
-        .unwrap_or_else(|| format!("id={}", spec.command))
 }
 
 /// フォーカス文脈の注記。`Any` は「どこでも効く」ので付けない。
@@ -379,30 +375,23 @@ mod tests {
                 keys.push(n);
             }
         }
-        for spec in COMMAND_CATALOG {
-            if let Some(c) = command_registry::by_id(spec.command) {
-                keys.push(c.name_key);
-            }
+        for c in command_registry::COMMANDS {
+            keys.push(c.name_key);
         }
         keys.sort_unstable();
         keys.dedup();
         keys
     }
 
-    /// 一覧の全コマンドがレジストリから表示名を引ける（#906）。
+    /// 一覧に出しうる全コマンドが表示名の i18n キーを持つ（#906 / #1530）。
     ///
-    /// 引けないと [`description_of`] が `id=123` を素で出す。本 Issue の着手時点で 15 件が
-    /// 未登録だったので、その再発を塞ぐ。コマンド名（#1355）もレジストリ側にしか無いため、
-    /// 未登録は設定ファイルからそのコマンドを指せないことも意味する。
+    /// 形式が崩れていると [`bound_entry`] が `tr()` に未定義キーを渡し、実機では
+    /// `No localization for id: "…"` が行に出る。#906 着手時点ではレジストリ未登録が 15 件
+    /// あった。**割当可能なコマンドがレジストリ全件になった（#1530）ので、走査先も
+    /// カタログからレジストリへ広げる**——非掲載だった 49 件も割り当てられた瞬間に一覧へ出る。
     #[test]
-    fn every_catalog_command_has_a_display_name() {
-        for spec in COMMAND_CATALOG {
-            let c = command_registry::by_id(spec.command).unwrap_or_else(|| {
-                panic!(
-                    "id={} が command_registry に未登録。ショートカット一覧が表示名を出せない",
-                    spec.command
-                )
-            });
+    fn every_command_has_a_display_name() {
+        for c in command_registry::COMMANDS {
             assert!(
                 c.name_key.starts_with("cmd-") || c.name_key.starts_with("menu-"),
                 "'{}' の name_key '{}' が表示名キーの形式でない",
@@ -515,7 +504,7 @@ mod tests {
     /// 複数キーを持つコマンドは 1 行にまとめる（削除 = `D / Delete`）。
     #[test]
     fn multiple_chords_share_one_row() {
-        let delete = binding::spec_for_name("delete").expect("delete はカタログにある");
+        let delete = binding::command_for_name("delete").expect("delete はレジストリにある");
         let entry = bound_entry(delete).expect("既定キーがある");
         assert_eq!(entry.keys, "D / Delete");
         assert_eq!(entry.note, None, "フォーカス非依存に注記は付けない");
@@ -525,7 +514,7 @@ mod tests {
     #[test]
     fn focus_scoped_commands_carry_a_note() {
         let by_name = |name: &str| {
-            binding::spec_for_name(name)
+            binding::command_for_name(name)
                 .and_then(bound_entry)
                 .unwrap_or_else(|| panic!("'{name}' の行が作れない"))
         };
