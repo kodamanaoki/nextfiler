@@ -341,6 +341,51 @@ struct VirtualFileDataObject {
     delete_posted: AtomicBool,
 }
 
+/// 外部 move の完了で**消してよい** top-level だけを返す（#1535）。
+///
+/// 消してよいのは「運びきった」項目だけである。配下のリンクを省略した上位項目は宛先にリンクが
+/// 作られていないため、消すとリンク先の実体が無傷でもリンクそのものが黙って失われる
+/// （`copy_one_item` が `skipped_descendant` で防いでいるのと同じ。#1516）。収集が未完了／失敗の
+/// ときは 1 件も返さない——記述子が渡っていない＝何も転送されていないため。
+///
+/// **元削除の経路は非同期（`EndOperation`）と同期フォールバック（`run_virtual_file_drag` の戻り）の
+/// 2 つあるので、判定はここ 1 箇所に集約する。** 入口ごとに書くと入口を足すたび取りこぼす
+/// （#1274 で 3 度再発したのと同じ形）。
+///
+/// `move_sources` は収集の入力 `top` と同じ並び（`drag_source_virtual_entries` が同一の `Vec` から
+/// 両方を作る）なので、[`Collected::skipped_tops`] の添字がそのまま対応する。
+fn deletable_move_sources(
+    entries: &EntrySet,
+    move_sources: &[(PathBuf, String)],
+) -> Vec<(PathBuf, String)> {
+    let Some(collected) = entries.finished() else {
+        return Vec::new();
+    };
+    move_sources
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !collected.skipped_tops.contains(i))
+        .map(|(_, item)| item.clone())
+        .collect()
+}
+
+/// 同期フォールバック（`DoDragDrop` 復帰時点）で即時削除すべき top-level を決める。
+///
+/// [`run_virtual_file_drag`] から切り出しているのは、モーダルの `DoDragDrop` に入らずにこの判定
+/// だけをテストで固定するため。非同期経路（[`VirtualFileDataObject::post_move_delete_if_needed`]）
+/// と同じ [`deletable_move_sources`] を通す。
+fn sync_fallback_delete_targets(
+    allow_move: bool,
+    effective: u32,
+    entries: &EntrySet,
+    sources: &[(PathBuf, String)],
+) -> Vec<(PathBuf, String)> {
+    if !allow_move || effective != DROPEFFECT_MOVE.0 {
+        return Vec::new();
+    }
+    deletable_move_sources(entries, sources)
+}
+
 impl VirtualFileDataObject {
     fn new(
         fs: Arc<dyn FileSystem>,
@@ -389,17 +434,7 @@ impl VirtualFileDataObject {
         {
             return;
         }
-        // `move_sources` は収集の入力 `top` と同じ並びなので、添字がそのまま対応する。
-        let Some(collected) = self.entries.finished() else {
-            return;
-        };
-        let items: Vec<(PathBuf, String)> = self
-            .move_sources
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !collected.skipped_tops.contains(i))
-            .map(|(_, item)| item.clone())
-            .collect();
+        let items = deletable_move_sources(&self.entries, &self.move_sources);
         if items.is_empty() {
             return;
         }
@@ -745,24 +780,30 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
 /// 時点でドロップ先のスレッドが待ち合わせる。空判定（早期 return）は上位項目の件数で行うので、
 /// ここも収集の完了を待たない。ドロップまで至らなかった場合は復帰時に収集を打ち切る。
 ///
-/// 戻り値は「**同期フォールバック**で呼び出し側が即時に元削除すべきか」。非同期転送が採用された
-/// （`StartOperation` が呼ばれた）場合は元削除を `EndOperation` に委ねるため常に `false`。ドロップ先
-/// が非同期を採らず同期ドロップになった場合のみ、`DoDragDrop` 復帰時点で転送は完了済みなので、
-/// 書き込み可能ソース・MOVE のとき `true` を返す。内部ドロップは `ExternalDropTarget` が `COPY` を
-/// 返し performed を設定しない（`handle_internal_drop` が move 時に元削除済み）ため `false`。
+/// 戻り値は「**同期フォールバック**で呼び出し側が即時に削除すべき top-level」。空なら削除しない。
+/// 非同期転送が採用された（`StartOperation` が呼ばれた）場合は元削除を `EndOperation` に委ねるため
+/// 常に空。ドロップ先が非同期を採らず同期ドロップになった場合のみ、`DoDragDrop` 復帰時点で転送は
+/// 完了済みなので、書き込み可能ソース・MOVE のときに対象を返す。内部ドロップは
+/// `ExternalDropTarget` が `COPY` を返し performed を設定しない（`handle_internal_drop` が move 時に
+/// 元削除済み）ため空。
+///
+/// **bool ではなく対象そのものを返す**のは、配下のリンクを省略した top-level を削除対象から外す
+/// 必要があるため（#1535）。bool だと呼び出し側が「全 top-level」を復元してしまい、非同期経路だけ
+/// 直しても同期フォールバックに同じ穴が残る。判定は [`deletable_move_sources`] に集約している。
 pub fn run_virtual_file_drag(
     main_hwnd: HWND,
     fs: Arc<dyn FileSystem>,
     entries: Arc<EntrySet>,
     move_sources: Vec<(PathBuf, String)>,
     right: bool,
-) -> bool {
+) -> Vec<(PathBuf, String)> {
     if entries.is_empty() {
-        return false;
+        return Vec::new();
     }
     let allow_move = fs.as_writable().is_some();
     // 効果は `dwOKEffects` で伝わるため `CFSTR_PREFERREDDROPEFFECT` は供給しない（None）。
     let pending = entries.clone();
+    let sources = move_sources.clone();
     let obj = VirtualFileDataObject::new(fs, entries, move_sources, main_hwnd, allow_move, None);
     let performed = obj.performed_effect.clone();
     let performed_notified = obj.performed_notified.clone();
@@ -780,7 +821,7 @@ pub fn run_virtual_file_drag(
 
     // 非同期転送が採用されたら元削除は EndOperation が遅延実行する（転送中の読み取りと衝突させない）。
     if async_started.load(Ordering::SeqCst) {
-        return false;
+        return Vec::new();
     }
 
     // 非同期転送に入っていないなら、この時点で記述子はもう要求されない（同期ドロップなら
@@ -794,7 +835,7 @@ pub fn run_virtual_file_drag(
         .load(Ordering::SeqCst)
         .then(|| performed.load(Ordering::SeqCst));
     let effective = effective_effect(performed, effect.0);
-    allow_move && effective == DROPEFFECT_MOVE.0
+    sync_fallback_delete_targets(allow_move, effective, &pending, &sources)
 }
 
 /// 非ローカルソース（クラウド／アーカイブ）の選択エントリを、クリップボードへ載せられる
@@ -1114,13 +1155,16 @@ mod tests {
     #[test]
     fn empty_entries_do_not_start_a_drag() {
         // エントリなしでは `DoDragDrop`（モーダル）へ入らずに抜ける。元削除も当然しない。
-        assert!(!run_virtual_file_drag(
-            HWND::default(),
-            Arc::new(MockFileSystem::new(vec![])),
-            EntrySet::ready(Vec::new()),
-            vec![(PathBuf::from("gdrive://a"), "a.txt".to_string())],
-            false
-        ));
+        assert!(
+            run_virtual_file_drag(
+                HWND::default(),
+                Arc::new(MockFileSystem::new(vec![])),
+                EntrySet::ready(Vec::new()),
+                vec![(PathBuf::from("gdrive://a"), "a.txt".to_string())],
+                false
+            )
+            .is_empty()
+        );
     }
 
     // ===================== 実効果の判定 =====================
@@ -1840,6 +1884,86 @@ mod tests {
         obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
 
         assert!(window.drain_move_deletes().is_empty());
+    }
+
+    /// **同期フォールバック経路も同じ絞り込みを通る**（#1535）。`run_virtual_file_drag` は
+    /// `DoDragDrop`（モーダル）に入るためテストから丸ごとは走らせられないので、両経路が共有する
+    /// [`deletable_move_sources`] を直接固定する。ここが bool を返していた頃は、呼び出し側
+    /// （`item_list_view/dnd.rs`）が手元の全 top-level を復元して削除へ渡していた。
+    #[test]
+    fn deletable_move_sources_is_shared_by_both_delete_paths() {
+        let fs = MockFileSystem::new(vec!["gdrive://withlink", "gdrive://clean"]);
+        add_dir_with_link(&fs, "withlink");
+        fs.set_directory_listing(PathBuf::from("gdrive://clean"), Vec::new());
+        let set = EntrySet::spawn(
+            Arc::new(fs),
+            vec![
+                dir_source("gdrive://withlink", "withlink"),
+                dir_source("gdrive://clean", "clean"),
+            ],
+            None,
+        );
+        assert!(set.wait().is_some());
+        let sources = vec![
+            (PathBuf::from("gdrive://withlink"), "withlink".to_string()),
+            (PathBuf::from("gdrive://clean"), "clean".to_string()),
+        ];
+
+        assert_eq!(
+            deletable_move_sources(&set, &sources),
+            vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
+            "リンクを省略した top は消してよい対象に含めない"
+        );
+    }
+
+    /// **同期フォールバックの判定そのもの**を固定する（#1535）。`run_virtual_file_drag` は
+    /// `DoDragDrop`（モーダル）に入るのでテストから走らせられないため、`DoDragDrop` 復帰後の
+    /// 判定だけを切り出した `sync_fallback_delete_targets` を直接呼ぶ。
+    #[test]
+    fn sync_fallback_filters_tops_whose_links_were_skipped() {
+        let fs = MockFileSystem::new(vec!["gdrive://withlink", "gdrive://clean"]);
+        add_dir_with_link(&fs, "withlink");
+        fs.set_directory_listing(PathBuf::from("gdrive://clean"), Vec::new());
+        let set = EntrySet::spawn(
+            Arc::new(fs),
+            vec![
+                dir_source("gdrive://withlink", "withlink"),
+                dir_source("gdrive://clean", "clean"),
+            ],
+            None,
+        );
+        assert!(set.wait().is_some());
+        let sources = vec![
+            (PathBuf::from("gdrive://withlink"), "withlink".to_string()),
+            (PathBuf::from("gdrive://clean"), "clean".to_string()),
+        ];
+
+        assert_eq!(
+            sync_fallback_delete_targets(true, DROPEFFECT_MOVE.0, &set, &sources),
+            vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
+            "MOVE でもリンクを省略した top は削除しない"
+        );
+        assert!(
+            sync_fallback_delete_targets(true, DROPEFFECT_COPY.0, &set, &sources).is_empty(),
+            "COPY は元を消さない"
+        );
+        assert!(
+            sync_fallback_delete_targets(false, DROPEFFECT_MOVE.0, &set, &sources).is_empty(),
+            "読み取り専用ソースは元を消せない"
+        );
+    }
+
+    /// 収集が終わっていなければ 1 件も返さない（同期フォールバックが「運びきった」と誤認しない）。
+    #[test]
+    fn deletable_move_sources_is_empty_while_pending() {
+        let fs = Arc::new(MockFileSystem::new(vec!["gdrive://d"]));
+        // 収集を始めた直後に打ち切る＝`Ready` にならない。
+        let set = EntrySet::spawn(fs, vec![dir_source("gdrive://d", "d")], None);
+        set.cancel();
+        let _ = set.wait();
+        let sources = vec![(PathBuf::from("gdrive://d"), "d".to_string())];
+
+        assert!(deletable_move_sources(&set, &sources).is_empty());
     }
 
     /// 収集が失敗していたら削除要求を出さない。記述子が渡っていない＝何も転送されていないのに

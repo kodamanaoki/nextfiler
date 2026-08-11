@@ -137,19 +137,20 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
         })
     {
         // move_sources（top-level）は外部 move 完了時の元削除対象。非同期転送なら EndOperation が
-        // AppMessage::VirtualMoveDelete を投函し、同期フォールバックなら戻り値 true でここで投入する。
+        // AppMessage::VirtualMoveDelete を投函し、同期フォールバックなら**戻り値の対象**をここで
+        // 投入する。戻り値は「消してよい top-level」に絞り込まれている——配下のリンクを省略した
+        // 項目は運びきっていないので含まれない（#1535）。手元の `items` を復元して渡してはいけない。
         let fallback_fs = fs.clone();
-        let fallback_items = items.clone();
         let moved_out = crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
             main_hwnd, fs, entries, items, right,
         );
-        if moved_out {
+        if !moved_out.is_empty() {
             with_window_state(hwnd, |parent, state| {
                 FileOperationController::submit_virtual_move_delete(
                     state,
                     parent,
                     fallback_fs,
-                    fallback_items,
+                    moved_out,
                 );
             });
         }
