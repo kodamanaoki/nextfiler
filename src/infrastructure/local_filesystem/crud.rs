@@ -334,6 +334,14 @@ fn build_trashed_items(
         .collect()
 }
 
+/// 指定パスの作成/更新/アクセス日時を書き換える。
+///
+/// リパースポイント（ジャンクション/シンボリックリンク）が対象のときは
+/// **リンク自体**の日時を変更し、リンク先の実体には触れない（#1402）。
+/// `FILE_FLAG_OPEN_REPARSE_POINT` を外すとリンク先の実体が書き換わる
+/// ＝リンク先のデータを意図せず改変する事故になるため、このフラグは必須。
+/// リパースポイントでないパスに対しては無視されるフラグなので、通常の
+/// ファイル/ディレクトリの挙動は変わらない。
 pub fn update_timestamps(
     path: &Path,
     created: Option<SystemTime>,
@@ -343,8 +351,8 @@ pub fn update_timestamps(
 ) -> Result<(), AppError> {
     use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
     };
 
     let path = crate::domain::virtual_path::normalize_path_buf(path);
@@ -362,7 +370,9 @@ pub fn update_timestamps(
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            // BACKUP_SEMANTICS はディレクトリを開くため、OPEN_REPARSE_POINT は
+            // リンク先ではなくリンク自体を開くため（#1402）。
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
         .map_err(|e| AppError::Io(e.into()))?;
@@ -390,11 +400,16 @@ pub fn update_timestamps(
 /// `FileItem` は `last_modified` しか保持しないため、作成/アクセス日時を含む全種を得る唯一の
 /// 経路。ダイアログの初期値表示と Undo の旧値捕捉に使う。個々の日時が取得できない場合
 /// （プラットフォーム非対応等）は該当種別のみ `None`。
+///
+/// リパースポイントに対しては **リンク自体**の日時を返す（`symlink_metadata`, #1402）。
+/// 書き込み側 [`update_timestamps`] がリンク自体を対象にするため、読み書きの対象を
+/// 揃える必要がある（辿ってしまうと Undo がリンク先の旧値をリンク自体へ書く）。
+/// 一覧の `last_modified` も `FindFirstFileW` 由来＝リンク自体の日時なので、表示とも一致する。
 pub fn read_timestamps(
     path: &Path,
 ) -> Result<crate::domain::file_system::FileTimestamps, AppError> {
     let path = crate::domain::virtual_path::normalize_path_buf(path);
-    let meta = std::fs::metadata(&path).map_err(AppError::Io)?;
+    let meta = std::fs::symlink_metadata(&path).map_err(AppError::Io)?;
     Ok(crate::domain::file_system::FileTimestamps {
         created: meta.created().ok(),
         modified: meta.modified().ok(),

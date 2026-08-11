@@ -789,6 +789,10 @@ pub trait WritableFileSystem: Send + Sync {
     ) -> Result<(), AppError>;
 
     /// Update timestamps of a file or directory
+    ///
+    /// リンク（Windows のリパースポイント等）を持つ FS では、リンク自体の日時を変更し、
+    /// リンク先の実体には触れないこと（#1402）。読み取り側の
+    /// [`read_timestamps`](Self::read_timestamps) と対象を揃える必要がある。
     fn update_timestamps(
         &self,
         path: &Path,
@@ -821,7 +825,8 @@ pub trait WritableFileSystem: Send + Sync {
     /// ダイアログの初期値表示と Undo の旧値捕捉に使う。`FileItem` が持たない作成/アクセス日時を
     /// 得る唯一の経路。既定は [`AppError::Unsupported`]。ローカル FS のみ実装し、
     /// [`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外を返す FS は
-    /// 該当種別を `Some` で返すべき。
+    /// 該当種別を `Some` で返すべき。リンクを持つ FS では
+    /// [`update_timestamps`](Self::update_timestamps) と同じくリンク自体の日時を返す（#1402）。
     fn read_timestamps(&self, _path: &Path) -> Result<FileTimestamps, AppError> {
         Err(AppError::Unsupported)
     }
