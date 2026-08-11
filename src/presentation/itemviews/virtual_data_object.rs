@@ -32,6 +32,11 @@
 
 pub mod collect;
 
+/// 収集が reparse point を辿らないこと（#1535）。本物のローカル FS と実ジャンクションを使うため、
+/// モックで完結する [`collect`] 内のテストとは別ファイルにしている。
+#[cfg(test)]
+mod collect_reparse_tests;
+
 use crate::domain::FileSystem;
 use collect::EntrySet;
 use std::ffi::c_void;

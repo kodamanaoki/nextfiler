@@ -245,6 +245,9 @@ impl SourceItem {
 ///
 /// 曖昧なのは `Symlink` / `Unknown` / `ShellNamespace` だけなので、往復もその分だけ発生する
 /// （しかもこの関数はワーカースレッドで動く）。サイズも辿った先の値を採る。
+///
+/// なお `Symlink` がここへ来るのは**上位項目（`top`）だけ**である。配下のリンクは
+/// [`collect_entries`] が stack へ積む手前で落としている（#1535）。
 fn resolve_kind(fs: &dyn FileSystem, item: &mut SourceItem) -> Result<bool, AppError> {
     match item.file_type {
         FileType::Directory => Ok(true),
@@ -264,6 +267,11 @@ fn resolve_kind(fs: &dyn FileSystem, item: &mut SourceItem) -> Result<bool, AppE
 ///
 /// 再帰ではなく明示スタックで降りる。深い階層でもワーカースレッドのスタックを溢れさせないため。
 /// `cancel` が立ったら `Err(AppError::OperationCancelled)` で即座に降りる。
+///
+/// **配下のリンク（reparse point / `Symlink`）には降りない**（#1535）。降りないのは配下だけで、
+/// `top` は 1 段降りる——利用者がリンクそのものを選んで掴んだケースを壊さないため。`top` から
+/// 1 段降りた先の子は再びこのガードを通るので、祖先を指すジャンクションを `top` に与えても
+/// 有限で終わる。
 pub fn collect_entries(
     fs: &dyn FileSystem,
     top: &[SourceItem],
@@ -292,6 +300,32 @@ pub fn collect_entries(
             // 種別だけでなく**名前でも**落とす: `FileType::ParentDir` を付けずに `..` を返す FS が
             // あっても巻き込まれないため。どちらの名前も宛先の FS で作れないので、落として損は無い。
             if child.file_type == FileType::ParentDir || child.name == ".." || child.name == "." {
+                return None;
+            }
+            // リンク（ジャンクション / シンボリックリンク）には降りない（#1535）。
+            //
+            // ここへ来る FS は非ローカル（`is_same_filesystem` でローカルは `CF_HDROP` 経路へ
+            // 分岐する）だが、**ローカル実体を読む別インスタンス**は素通りする。`SearchFileSystem`
+            // は検索結果項目の列挙を基底 FS へそのまま委譲するので、ローカル検索結果から
+            // フォルダーを外部へドラッグすると `LocalFileSystem` の列挙結果がそのまま流れ込む。
+            // ローカル FS はディレクトリのジャンクションを `FileType::Directory` + 属性ビットで
+            // 返すため `resolve_kind` が true を返し、自分の祖先を指すジャンクション
+            // （例: `C:\Users\<user>\Application Data`）を辿るとこの stack が際限なく深くなる。
+            // 唯一の歯止めは `MAX_PATH` という偶然である（#1516 の実測では 42 階層）。
+            //
+            // **属性ビットとドメインの種別を両方見る。** `FILE_ATTRIBUTE_REPARSE_POINT` を立てる
+            // のはローカル FS だけで、SFTP / FTP はリンクを `FileType::Symlink` +
+            // `attributes = 0` で返す。属性だけを見ると SFTP のリンクが素通りし、`resolve_kind`
+            // が `get_item`（`stat`）で辿った先の `Directory` を返してそのまま降りるため、
+            // この入口で**実際に効くのは種別の側**である。逆にローカルのジャンクションは
+            // `FileType::Directory` なので属性の側でしか止まらない。どちらか片方では穴が残る。
+            //
+            // 辿れる場合でも降りてはいけない: リンク先の実体を二重に転送することになる
+            // （#1516 / duplicate_finder / folder_sync と同じ規則）。記述子を「空フォルダー」や
+            // 「ファイル」として出すのではなく丸ごと落とすのも同じで、前者は宛先にゴミの
+            // フォルダーが残り、後者は `GetData(CFSTR_FILECONTENTS)` がディレクトリを
+            // `open_read` して失敗する。
+            if child.file_type == FileType::Symlink || child.is_reparse_point() {
                 return None;
             }
             let rel_name = format!("{dir_rel}\\{}", child.name);
@@ -522,9 +556,43 @@ mod tests {
         assert_eq!(names(&out), vec!["d", "d\\f.txt"]);
     }
 
+    /// **配下のリンクには降りない**（#1535）。SFTP / FTP はリンクを `FileType::Symlink` +
+    /// `attributes = 0` で返すので、属性ビットだけを見るガードでは素通りし、`resolve_kind` が
+    /// `stat` で辿った先の `Directory` を返して降りてしまう（祖先を指すリンクなら終わらない）。
+    ///
+    /// `CountingFs` は `stats` に無いパスへの `get_item` で panic するので、「弾く前に stat を
+    /// 撃っていないか」もここで固定される（撃っていれば赤くなる）。
+    #[test]
+    fn symlink_child_is_not_descended() {
+        let fs = CountingFs::new(vec![(
+            "x://d",
+            vec![("link", FileType::Symlink, 0), ("f.txt", FileType::File, 1)],
+        )]);
+        let out =
+            collect_entries(fs.as_ref(), &[dir("d", "x://d")], &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            names(&out),
+            vec!["d", "d\\f.txt"],
+            "リンクは記述子に載せない"
+        );
+        assert_eq!(
+            fs.list_calls.load(Ordering::SeqCst),
+            1,
+            "リンクの配下は列挙しない"
+        );
+        assert_eq!(
+            fs.stat_calls.load(Ordering::SeqCst),
+            0,
+            "弾く前に stat しない"
+        );
+    }
+
     /// **シンボリックリンクは stat で辿ってから種別を決める。** SFTP の列挙は `lstat` 相当で
     /// リンク自体を返すため、列挙の種別だけで「ファイル」と決めると、フォルダーへのリンクの配下が
     /// まるごと渡らなくなる（旧実装は全項目に `get_item` を撃っていたので辿った側を見ていた）。
+    ///
+    /// これが成り立つのは**上位項目（`top`）だけ**である。利用者がリンクそのものを選んで掴んだ
+    /// ケースなので 1 段降りる。配下のリンクは `symlink_child_is_not_descended` のとおり落とす。
     #[test]
     fn symlink_to_directory_is_resolved_and_descended() {
         let fs = CountingFs::with_stats(
