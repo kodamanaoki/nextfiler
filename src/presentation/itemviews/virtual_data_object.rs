@@ -924,12 +924,12 @@ mod tests {
 
     // ===================== エントリ列の遅延解決（#1521） =====================
 
-    fn dir_entry(path: &str, rel_name: &str) -> VirtualEntry {
-        VirtualEntry {
+    fn dir_source(path: &str, rel_name: &str) -> collect::SourceItem {
+        collect::SourceItem {
             path: PathBuf::from(path),
             rel_name: rel_name.to_string(),
             size: 0,
-            is_dir: true,
+            file_type: crate::domain::FileType::Directory,
         }
     }
 
@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn descriptor_is_served_from_a_background_collection() {
         let fs = fs_with_one_child();
-        let set = EntrySet::spawn(fs.clone(), vec![dir_entry("gdrive://d", "d")], None);
+        let set = EntrySet::spawn(fs.clone(), vec![dir_source("gdrive://d", "d")], None);
         let data = VirtualFileDataObject::new(
             fs,
             set,
@@ -992,7 +992,7 @@ mod tests {
     fn descriptor_fails_when_the_collection_failed() {
         // 実在しないフォルダー＝列挙が `PathNotFound` で落ちる。
         let fs = Arc::new(MockFileSystem::new(vec![]));
-        let set = EntrySet::spawn(fs.clone(), vec![dir_entry("gdrive://missing", "d")], None);
+        let set = EntrySet::spawn(fs.clone(), vec![dir_source("gdrive://missing", "d")], None);
         let data: IDataObject =
             VirtualFileDataObject::new(fs, set, Vec::new(), HWND::default(), false, None).into();
         assert_eq!(
@@ -1008,7 +1008,7 @@ mod tests {
     #[test]
     fn dropping_the_data_object_cancels_the_collection() {
         let fs = fs_with_one_child();
-        let set = EntrySet::spawn(fs.clone(), vec![dir_entry("gdrive://d", "d")], None);
+        let set = EntrySet::spawn(fs.clone(), vec![dir_source("gdrive://d", "d")], None);
         let obj =
             VirtualFileDataObject::new(fs, set.clone(), Vec::new(), HWND::default(), false, None);
         assert!(!set.is_cancelled());

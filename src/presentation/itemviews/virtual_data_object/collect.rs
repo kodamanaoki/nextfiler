@@ -17,12 +17,18 @@
 //! スレッドマーシャラなので、クロスプロセスの呼び出しは OS の RPC ワーカー上で実行される）。
 //! ドラッグ開始／クリップボード投入の時点では収集を待たないため、UI スレッドは止まらない。
 //!
-//! # `get_item` を撃たない
+//! # `get_item` は曖昧な種別にだけ撃つ
 //!
 //! 旧実装は選択項目ごとに `FileSystem::get_item` を呼び、さらに再帰の各段でも子 1 件ごとに
-//! `get_item` を呼んでいた。**種別とサイズは呼び出し側が既に持っている**——上位項目は一覧
-//! ビューのモデル（[`FileItem`]）、配下は `list_directory` が返す [`FileItem`] そのもの——ので、
-//! ここでは `list_directory` だけを使う。ファイルのみの選択なら往復は 1 回も発生しない。
+//! `get_item` を呼んでいた。**種別とサイズはたいてい呼び出し側が既に持っている**——上位項目は
+//! 一覧ビューのモデル（[`FileItem`]）、配下は `list_directory` が返す [`FileItem`] そのもの——ので、
+//! `File` / `Directory` / `Archive` はそれをそのまま使う。ファイルのみの選択なら往復は 1 回も
+//! 発生しない。
+//!
+//! 例外は「列挙の種別だけでは決まらないもの」（`Symlink` など。[`resolve_kind`] に詳しい）で、
+//! そこだけ `get_item` で確かめる。この往復もワーカースレッドで起きる。
+//!
+//! [`FileItem`]: crate::domain::FileItem
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -66,8 +72,7 @@ impl EntrySet {
 
     /// 上位項目 `top` を背景スレッドで平坦化する。**呼び出しは即座に返る**。
     ///
-    /// `top` の各要素は種別（`is_dir`）とサイズが確定していること（一覧モデル由来）。
-    /// フォルダーは配下を再帰列挙する。
+    /// フォルダーは配下を再帰列挙する。種別が曖昧な項目の確認（`get_item`）もこのスレッドで行う。
     ///
     /// `notify` はメインウィンドウ（`isize` 化した `HWND`。`HWND` は `Send` でない）。収集が
     /// **失敗**したらここへ [`AppMessage::VirtualEntriesFailed`] を投函して警告トーストを出す。
@@ -78,7 +83,7 @@ impl EntrySet {
     /// [`AppMessage::VirtualEntriesFailed`]: crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed
     pub fn spawn(
         fs: Arc<dyn FileSystem>,
-        top: Vec<VirtualEntry>,
+        top: Vec<SourceItem>,
         notify: Option<isize>,
     ) -> Arc<Self> {
         let set = Arc::new(Self {
@@ -185,6 +190,59 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// 収集の入力になる 1 項目。`file_type` は一覧モデル／列挙が返した**そのままの種別**で、
+/// フォルダーかどうかの最終判断は [`collect_entries`] が行う（[`resolve_kind`] 参照）。
+#[derive(Clone, Debug)]
+pub struct SourceItem {
+    pub path: std::path::PathBuf,
+    /// ドラッグ内での相対表示名。上位項目は表示名そのもの、配下は `"親\\子"`。
+    pub rel_name: String,
+    pub size: u64,
+    pub file_type: FileType,
+}
+
+impl SourceItem {
+    /// 一覧モデル／列挙が返した [`FileItem`] と相対表示名から作る。
+    pub fn new(item: crate::domain::FileItem, rel_name: String) -> Self {
+        Self {
+            path: item.path,
+            rel_name,
+            size: item.size,
+            file_type: item.file_type,
+        }
+    }
+
+    fn into_entry(self, is_dir: bool) -> VirtualEntry {
+        VirtualEntry {
+            path: self.path,
+            rel_name: self.rel_name,
+            size: self.size,
+            is_dir,
+        }
+    }
+}
+
+/// 種別からフォルダーか否かを決める。列挙の種別だけでは決まらないものは `fs.get_item` で確かめる。
+///
+/// **`Symlink` を「ファイル」と決めつけてはいけない。** SFTP の列挙は `lstat` 相当でリンク自体を
+/// 返すが、`get_item`（`stat`）はリンクを辿るので、**フォルダーへのリンクは辿った先が
+/// `Directory`**。旧実装は全項目に `get_item` を撃っていたため辿った側を見ており、種別を列挙の
+/// 値だけで判断すると、フォルダーへのリンクが「中身の無いファイル」になって配下が渡らなくなる。
+///
+/// 曖昧なのは `Symlink` / `Unknown` / `ShellNamespace` だけなので、往復もその分だけ発生する
+/// （しかもこの関数はワーカースレッドで動く）。サイズも辿った先の値を採る。
+fn resolve_kind(fs: &dyn FileSystem, item: &mut SourceItem) -> Result<bool, AppError> {
+    match item.file_type {
+        FileType::Directory => Ok(true),
+        FileType::File | FileType::Archive => Ok(false),
+        _ => {
+            let resolved = fs.get_item(&item.path)?;
+            item.size = resolved.size;
+            Ok(resolved.file_type == FileType::Directory)
+        }
+    }
+}
+
 /// 上位項目 `top` を「ディレクトリ記述子 → その配下」の順（pre-order DFS）に平坦化する。
 ///
 /// 子の相対名は `"<親の相対名>\\<子の名前>"`（`FILEGROUPDESCRIPTORW` の `cFileName` は
@@ -194,24 +252,24 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// `cancel` が立ったら `Err(AppError::OperationCancelled)` で即座に降りる。
 pub fn collect_entries(
     fs: &dyn FileSystem,
-    top: &[VirtualEntry],
+    top: &[SourceItem],
     cancel: &AtomicBool,
 ) -> Result<Vec<VirtualEntry>, AppError> {
     let mut out = Vec::with_capacity(top.len());
     // pop 順を top の順序に合わせるため逆順に積む。
-    let mut stack: Vec<VirtualEntry> = top.iter().rev().cloned().collect();
-    while let Some(entry) = stack.pop() {
+    let mut stack: Vec<SourceItem> = top.iter().rev().cloned().collect();
+    while let Some(mut item) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
-        if !entry.is_dir {
-            out.push(entry);
+        if !resolve_kind(fs, &mut item)? {
+            out.push(item.into_entry(false));
             continue;
         }
         // ディレクトリは先に記述子を出してから配下を積む（ドロップ先がディレクトリを先に作る）。
-        let dir_path = entry.path.clone();
-        let dir_rel = entry.rel_name.clone();
-        out.push(entry);
+        let dir_path = item.path.clone();
+        let dir_rel = item.rel_name.clone();
+        out.push(item.into_entry(true));
 
         let mut sink = VecSink::default();
         fs.list_directory(&dir_path, &mut sink, Some(cancel))?;
@@ -222,12 +280,8 @@ pub fn collect_entries(
             if child.file_type == FileType::ParentDir || child.name == ".." || child.name == "." {
                 return None;
             }
-            Some(VirtualEntry {
-                rel_name: format!("{dir_rel}\\{}", child.name),
-                is_dir: child.is_dir(),
-                size: child.size,
-                path: child.path,
-            })
+            let rel_name = format!("{dir_rel}\\{}", child.name);
+            Some(SourceItem::new(child, rel_name))
         });
         let base = stack.len();
         stack.extend(children);
@@ -245,35 +299,47 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    /// テスト用 FS が返す木。`path` → 直下の項目（name, is_dir, size）。
-    type Tree = Vec<(&'static str, Vec<(&'static str, bool, u64)>)>;
+    /// テスト用 FS が返す木。`path` → 直下の項目（name, 列挙が返す種別, size）。
+    type Tree = Vec<(&'static str, Vec<(&'static str, FileType, u64)>)>;
 
-    /// 列挙の回数を数え、キャンセルに応じ、任意の遅さを持たせられる FS。
+    /// `get_item`（stat）が返す解決結果。`path` → (辿った先の種別, size)。
+    type Stats = Vec<(&'static str, FileType, u64)>;
+
+    /// 列挙と stat の回数を数え、キャンセルに応じ、任意の遅さを持たせられる FS。
     ///
     /// 共通の `MockFileSystem` を使わないのは、このテストが見たい 3 つの観測点を持たないため:
     /// `cancel` トークンを無視する・`get_item` の呼び出しを記録しない・列挙を遅くできない。
-    /// `get_item` は呼ばれたら panic する（#1521 の要点が「stat を撃たない」ことなので、
-    /// 撃ったら赤くする）。
+    ///
+    /// `stats` に無いパスへの `get_item` は panic する。#1521 の要点は「決まっている種別に stat を
+    /// 撃たない」ことなので、撃ったら赤くする。
     struct CountingFs {
         tree: Tree,
+        stats: Stats,
         list_calls: AtomicUsize,
+        stat_calls: AtomicUsize,
         /// 列挙 1 回あたりの擬似的な遅さ。
         delay: Duration,
     }
 
     impl CountingFs {
         fn new(tree: Tree) -> Arc<Self> {
-            Arc::new(Self {
-                tree,
-                list_calls: AtomicUsize::new(0),
-                delay: Duration::ZERO,
-            })
+            Self::build(tree, Vec::new(), Duration::ZERO)
+        }
+
+        fn with_stats(tree: Tree, stats: Stats) -> Arc<Self> {
+            Self::build(tree, stats, Duration::ZERO)
         }
 
         fn slow(tree: Tree, delay: Duration) -> Arc<Self> {
+            Self::build(tree, Vec::new(), delay)
+        }
+
+        fn build(tree: Tree, stats: Stats, delay: Duration) -> Arc<Self> {
             Arc::new(Self {
                 tree,
+                stats,
                 list_calls: AtomicUsize::new(0),
+                stat_calls: AtomicUsize::new(0),
                 delay,
             })
         }
@@ -305,15 +371,11 @@ mod tests {
             };
             let items = children
                 .iter()
-                .map(|(name, is_dir, size)| {
+                .map(|(name, file_type, size)| {
                     FileItem::new(
                         (*name).to_string(),
                         PathBuf::from(format!("{key}/{name}")),
-                        if *is_dir {
-                            FileType::Directory
-                        } else {
-                            FileType::File
-                        },
+                        *file_type,
                         *size,
                         None,
                         0,
@@ -333,26 +395,51 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn get_item(&self, _path: &Path) -> Result<FileItem, AppError> {
-            panic!("#1521: 収集は get_item を呼ばない（種別とサイズは列挙元が持っている）");
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            self.stat_calls.fetch_add(1, Ordering::SeqCst);
+            let key = path.to_string_lossy().to_string();
+            let (_, file_type, size) = self
+                .stats
+                .iter()
+                .find(|(p, _, _)| *p == key)
+                .unwrap_or_else(|| {
+                    panic!("#1521: 種別の決まっている項目に stat を撃っている: {key}")
+                });
+            Ok(FileItem::new(
+                key.clone(),
+                PathBuf::from(&key),
+                *file_type,
+                *size,
+                None,
+                0,
+            ))
         }
     }
 
-    fn dir(name: &str, path: &str) -> VirtualEntry {
-        VirtualEntry {
+    fn dir(name: &str, path: &str) -> SourceItem {
+        SourceItem {
             path: PathBuf::from(path),
             rel_name: name.to_string(),
             size: 0,
-            is_dir: true,
+            file_type: FileType::Directory,
         }
     }
 
-    fn file(name: &str, path: &str, size: u64) -> VirtualEntry {
-        VirtualEntry {
+    fn file(name: &str, path: &str, size: u64) -> SourceItem {
+        SourceItem {
             path: PathBuf::from(path),
             rel_name: name.to_string(),
             size,
-            is_dir: false,
+            file_type: FileType::File,
+        }
+    }
+
+    fn link(name: &str, path: &str, size: u64) -> SourceItem {
+        SourceItem {
+            path: PathBuf::from(path),
+            rel_name: name.to_string(),
+            size,
+            file_type: FileType::Symlink,
         }
     }
 
@@ -375,14 +462,21 @@ mod tests {
             0,
             "ファイルのみなら往復は 0 回"
         );
+        assert_eq!(fs.stat_calls.load(Ordering::SeqCst), 0);
     }
 
     /// フォルダーは「記述子 → 配下」の順に平坦化され、相対名がバックスラッシュで繋がる。
     #[test]
     fn directory_is_flattened_pre_order_with_relative_names() {
         let fs = CountingFs::new(vec![
-            ("x://d", vec![("sub", true, 0), ("f.txt", false, 7)]),
-            ("x://d/sub", vec![("deep.bin", false, 3)]),
+            (
+                "x://d",
+                vec![
+                    ("sub", FileType::Directory, 0),
+                    ("f.txt", FileType::File, 7),
+                ],
+            ),
+            ("x://d/sub", vec![("deep.bin", FileType::File, 3)]),
         ]);
         let top = vec![dir("d", "x://d")];
         let out = collect_entries(fs.as_ref(), &top, &AtomicBool::new(false)).unwrap();
@@ -398,16 +492,55 @@ mod tests {
             2,
             "列挙はフォルダーの数だけ（子ごとの stat は無い）"
         );
+        assert_eq!(fs.stat_calls.load(Ordering::SeqCst), 0);
     }
 
     /// 列挙に混ざった `..` は降り直さない。**種別が `Directory` でも**名前で落とす（`ParentDir`
     /// を付けない FS があっても親へ戻って終わらなくならないように）。
     #[test]
     fn parent_dir_entry_is_skipped() {
-        let fs = CountingFs::new(vec![("x://d", vec![("..", true, 0), ("f.txt", false, 1)])]);
+        let fs = CountingFs::new(vec![(
+            "x://d",
+            vec![("..", FileType::Directory, 0), ("f.txt", FileType::File, 1)],
+        )]);
         let out =
             collect_entries(fs.as_ref(), &[dir("d", "x://d")], &AtomicBool::new(false)).unwrap();
         assert_eq!(names(&out), vec!["d", "d\\f.txt"]);
+    }
+
+    /// **シンボリックリンクは stat で辿ってから種別を決める。** SFTP の列挙は `lstat` 相当で
+    /// リンク自体を返すため、列挙の種別だけで「ファイル」と決めると、フォルダーへのリンクの配下が
+    /// まるごと渡らなくなる（旧実装は全項目に `get_item` を撃っていたので辿った側を見ていた）。
+    #[test]
+    fn symlink_to_directory_is_resolved_and_descended() {
+        let fs = CountingFs::with_stats(
+            vec![("x://link", vec![("f.txt", FileType::File, 5)])],
+            vec![("x://link", FileType::Directory, 0)],
+        );
+        let out = collect_entries(
+            fs.as_ref(),
+            &[link("link", "x://link", 0)],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(names(&out), vec!["link", "link\\f.txt"]);
+        assert!(out[0].is_dir, "辿った先がフォルダーなら記述子もフォルダー");
+        assert_eq!(fs.stat_calls.load(Ordering::SeqCst), 1, "曖昧な 1 件だけ");
+    }
+
+    /// ファイルへのリンクは、辿った先のサイズを記述子に載せる（リンク自体の見かけのサイズでは
+    /// 進捗も転送量も合わない）。
+    #[test]
+    fn symlink_to_file_takes_the_resolved_size() {
+        let fs = CountingFs::with_stats(vec![], vec![("x://link", FileType::File, 4096)]);
+        let out = collect_entries(
+            fs.as_ref(),
+            &[link("link", "x://link", 0)],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!out[0].is_dir);
+        assert_eq!(out[0].size, 4096);
     }
 
     /// 列挙が失敗したら収集全体が失敗する（部分的な記述子を外部へ渡さない）。
@@ -426,7 +559,7 @@ mod tests {
     /// 立てたキャンセルは列挙へ渡り、収集は `OperationCancelled` で降りる。
     #[test]
     fn cancel_stops_the_collection() {
-        let fs = CountingFs::new(vec![("x://d", vec![("f.txt", false, 1)])]);
+        let fs = CountingFs::new(vec![("x://d", vec![("f.txt", FileType::File, 1)])]);
         let cancel = AtomicBool::new(true);
         let err = collect_entries(fs.as_ref(), &[dir("d", "x://d")], &cancel).unwrap_err();
         assert!(matches!(err, AppError::OperationCancelled));
@@ -440,7 +573,12 @@ mod tests {
     /// `ready` は待たずに結果を返す（ファイルのみの選択の経路）。
     #[test]
     fn ready_set_is_not_pending() {
-        let set = EntrySet::ready(vec![file("a.txt", "x://a.txt", 1)]);
+        let set = EntrySet::ready(vec![VirtualEntry {
+            path: PathBuf::from("x://a.txt"),
+            rel_name: "a.txt".to_string(),
+            size: 1,
+            is_dir: false,
+        }]);
         assert!(!set.is_pending());
         assert!(!set.is_empty());
         assert_eq!(set.wait().map(|e| e.len()), Some(1));
@@ -452,7 +590,7 @@ mod tests {
     #[test]
     fn spawn_returns_before_the_slow_listing_finishes() {
         let fs = CountingFs::slow(
-            vec![("x://d", vec![("f.txt", false, 1)])],
+            vec![("x://d", vec![("f.txt", FileType::File, 1)])],
             Duration::from_millis(300),
         );
         let started = std::time::Instant::now();
@@ -470,7 +608,7 @@ mod tests {
     #[test]
     fn cancel_while_pending_releases_waiters() {
         let fs = CountingFs::slow(
-            vec![("x://d", vec![("f.txt", false, 1)])],
+            vec![("x://d", vec![("f.txt", FileType::File, 1)])],
             Duration::from_secs(30),
         );
         let set = EntrySet::spawn(fs, vec![dir("d", "x://d")], None);

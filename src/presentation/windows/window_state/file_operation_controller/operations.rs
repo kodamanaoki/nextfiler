@@ -2243,6 +2243,8 @@ impl FileOperationController {
         std::sync::Arc<crate::presentation::itemviews::virtual_data_object::collect::EntrySet>,
         Vec<(PathBuf, String)>,
     )> {
+        use crate::domain::FileType;
+        use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
         use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
 
         let active_index = state.ui.pane_manager.active_pane_index;
@@ -2250,7 +2252,7 @@ impl FileOperationController {
         if is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
             return None;
         }
-        let top = Self::selected_virtual_entries(state);
+        let top = Self::selected_virtual_sources(state);
         if top.is_empty() {
             return None;
         }
@@ -2259,33 +2261,47 @@ impl FileOperationController {
             .iter()
             .map(|e| (e.path.clone(), e.rel_name.clone()))
             .collect();
-        let entries = if top.iter().any(|e| e.is_dir) {
-            EntrySet::spawn(src_fs.clone(), top, Some(main_hwnd.0 as isize))
+        // 種別が確定しているファイルだけの選択なら、収集は要らない（往復ゼロでその場で確定する）。
+        // 1 件でもフォルダー／曖昧な種別が混ざれば背景スレッドへ出す。
+        let files_only = top
+            .iter()
+            .all(|e| matches!(e.file_type, FileType::File | FileType::Archive));
+        let entries = if files_only {
+            EntrySet::ready(
+                top.into_iter()
+                    .map(|e| VirtualEntry {
+                        path: e.path,
+                        rel_name: e.rel_name,
+                        size: e.size,
+                        is_dir: false,
+                    })
+                    .collect(),
+            )
         } else {
-            EntrySet::ready(top)
+            EntrySet::spawn(src_fs.clone(), top, Some(main_hwnd.0 as isize))
         };
         Some((src_fs, entries, items))
     }
 
-    /// 選択項目を、そのまま記述子にできる上位エントリ（相対名＝表示名）へ変換する。
+    /// 選択項目を収集の入力（相対名＝表示名）へ変換する。
     ///
     /// 対象規則は [`get_selected_items`](Self::get_selected_items) と同じ（フォーカスがツリーなら
     /// 選択ノード、リストならチェック集合／フォーカス行）。違いは種別とサイズを一緒に持つことで、
     /// これは一覧モデルが列挙時に受け取った値そのもの＝FS への追加の問い合わせが要らない（#1521）。
     /// ツリーのノードは常にフォルダー（サイズは記述子に載らない）。
-    fn selected_virtual_entries(
+    fn selected_virtual_sources(
         state: &WindowState,
-    ) -> Vec<crate::presentation::itemviews::virtual_data_object::VirtualEntry> {
-        use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
+    ) -> Vec<crate::presentation::itemviews::virtual_data_object::collect::SourceItem> {
+        use crate::presentation::itemviews::virtual_data_object::collect::SourceItem;
 
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => TreeController::get_tree_selected_path_with_name(state)
                 .map(|(path, name)| {
-                    vec![VirtualEntry {
+                    vec![SourceItem {
                         path,
                         rel_name: name,
                         size: 0,
-                        is_dir: true,
+                        file_type: crate::domain::FileType::Directory,
                     }]
                 })
                 .unwrap_or_default(),
@@ -2293,11 +2309,9 @@ impl FileOperationController {
                 [state.ui.pane_manager.active_pane_index]
                 .get_selected_file_items()
                 .into_iter()
-                .map(|item| VirtualEntry {
-                    is_dir: item.is_dir(),
-                    rel_name: item.name,
-                    size: item.size,
-                    path: item.path,
+                .map(|item| {
+                    let rel_name = item.name.clone();
+                    SourceItem::new(item, rel_name)
                 })
                 .collect(),
         }
