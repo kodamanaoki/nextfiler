@@ -376,12 +376,31 @@ impl VirtualFileDataObject {
 
     /// 外部 move 完了時、転送が完了した `EndOperation` の時点で元削除要求を UI スレッドへ投函する。
     /// 二重投函はガードし、書き込み可能ソース・move 効果・削除対象ありのときだけ送る。
+    ///
+    /// **運びきっていない top-level は消さない**（#1535）。収集が配下のリンクを省略した上位項目は
+    /// 宛先にリンクが作られていないため、消すとリンク先の実体が無傷でもリンクそのものが黙って
+    /// 失われる（`copy_one_item` が `skipped_descendant` で防いでいるのと同じ。#1516）。収集が
+    /// 完了していない／失敗した場合も同様に消さない——「運びきった」と確認できていないため。
     fn post_move_delete_if_needed(&self, effective: u32) {
         if !self.allow_move
             || effective & DROPEFFECT_MOVE.0 == 0
             || self.move_sources.is_empty()
             || self.main_hwnd == 0
         {
+            return;
+        }
+        // `move_sources` は収集の入力 `top` と同じ並びなので、添字がそのまま対応する。
+        let Some(collected) = self.entries.finished() else {
+            return;
+        };
+        let items: Vec<(PathBuf, String)> = self
+            .move_sources
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !collected.skipped_tops.contains(i))
+            .map(|(_, item)| item.clone())
+            .collect();
+        if items.is_empty() {
             return;
         }
         if self
@@ -393,7 +412,7 @@ impl VirtualFileDataObject {
         }
         let payload = VirtualMoveDeletePayload {
             fs: self.fs.clone(),
-            items: self.move_sources.clone(),
+            items,
         };
         crate::presentation::windows::main_window::app_message::post_app_message(
             HWND(self.main_hwnd as *mut _),
@@ -518,11 +537,11 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         if f.cfFormat == self.cf_filedescriptor && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
             // 収集が終わっていなければここで待つ（#1521）。呼び出し元はドロップ先／貼り付け先の
             // スレッドで、NextFiler の UI スレッドではない。
-            let entries = self
+            let collected = self
                 .entries
                 .wait()
                 .ok_or(windows::core::Error::from(E_FAIL))?;
-            let bytes = serialize_group_descriptor(&entries);
+            let bytes = serialize_group_descriptor(&collected.entries);
             let h = unsafe { alloc_hglobal(&bytes)? };
             Ok(hglobal_medium(h))
         } else if f.cfFormat == self.cf_filecontents && f.tymed & TYMED_ISTREAM.0 as u32 != 0 {
@@ -533,11 +552,12 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             };
             // 本体要求は記述子の後に来るので通常は待たない（記述子の索引が前提なので、
             // 同じエントリ列を見る必要がある）。
-            let entries = self
+            let collected = self
                 .entries
                 .wait()
                 .ok_or(windows::core::Error::from(E_FAIL))?;
-            let entry = entries
+            let entry = collected
+                .entries
                 .get(idx)
                 .ok_or_else(|| windows::core::Error::from(DV_E_FORMATETC))?;
             if entry.is_dir {
@@ -1728,6 +1748,119 @@ mod tests {
         let window = MessageWindow::new();
         let obj = move_object(window.0, false);
         obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
+        assert!(window.drain_move_deletes().is_empty());
+    }
+
+    /// 直下にリンク 1 件を持つフォルダー `gdrive://<name>` の列挙を仕込む（SFTP 相当）。
+    fn add_dir_with_link(fs: &MockFileSystem, name: &str) {
+        let dir = format!("gdrive://{name}");
+        fs.set_directory_listing(
+            PathBuf::from(&dir),
+            vec![crate::domain::FileItem::new(
+                "link".to_string(),
+                PathBuf::from(format!("{dir}/link")),
+                crate::domain::FileType::Symlink,
+                0,
+                None,
+                0,
+            )],
+        );
+    }
+
+    /// **配下のリンクを省略した top-level は外部 MOVE で消さない**（#1535）。宛先にリンクは作られて
+    /// いないので、消すとリンクそのものが黙って失われる（`copy_one_item` の `skipped_descendant`
+    /// と同じ規則）。同じ選択に含まれるリンク無しの項目は従来どおり消してよい。
+    #[test]
+    fn move_delete_excludes_tops_whose_links_were_skipped() {
+        let window = MessageWindow::new();
+        let fs = MockFileSystem::new(vec!["gdrive://withlink", "gdrive://clean"]);
+        add_dir_with_link(&fs, "withlink");
+        fs.set_directory_listing(
+            PathBuf::from("gdrive://clean"),
+            vec![crate::domain::FileItem::new(
+                "f.txt".to_string(),
+                PathBuf::from("gdrive://clean/f.txt"),
+                crate::domain::FileType::File,
+                1,
+                None,
+                0,
+            )],
+        );
+        let fs = Arc::new(fs);
+        let set = EntrySet::spawn(
+            fs.clone(),
+            vec![
+                dir_source("gdrive://withlink", "withlink"),
+                dir_source("gdrive://clean", "clean"),
+            ],
+            None,
+        );
+        assert!(set.wait().is_some(), "収集は成功する");
+        let obj = VirtualFileDataObject::new(
+            fs,
+            set,
+            vec![
+                (PathBuf::from("gdrive://withlink"), "withlink".to_string()),
+                (PathBuf::from("gdrive://clean"), "clean".to_string()),
+            ],
+            window.0,
+            true,
+            None,
+        );
+
+        obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
+
+        let posted = window.drain_move_deletes();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0],
+            vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
+            "リンクを省略した withlink は削除対象から外れる"
+        );
+    }
+
+    /// 全ての top-level がリンクを省略していたら削除要求そのものを出さない（空の要求を投げない）。
+    #[test]
+    fn move_delete_is_not_posted_when_every_top_skipped_links() {
+        let window = MessageWindow::new();
+        let fs = MockFileSystem::new(vec!["gdrive://withlink"]);
+        add_dir_with_link(&fs, "withlink");
+        let fs = Arc::new(fs);
+        let set = EntrySet::spawn(fs.clone(), vec![dir_source("gdrive://withlink", "d")], None);
+        assert!(set.wait().is_some());
+        let obj = VirtualFileDataObject::new(
+            fs,
+            set,
+            vec![(PathBuf::from("gdrive://withlink"), "d".to_string())],
+            window.0,
+            true,
+            None,
+        );
+
+        obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
+
+        assert!(window.drain_move_deletes().is_empty());
+    }
+
+    /// 収集が失敗していたら削除要求を出さない。記述子が渡っていない＝何も転送されていないのに
+    /// 出所を消すと、まるごと失われる。
+    #[test]
+    fn move_delete_is_not_posted_when_collection_failed() {
+        let window = MessageWindow::new();
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let set = EntrySet::spawn(fs.clone(), vec![dir_source("gdrive://missing", "d")], None);
+        assert!(set.wait().is_none(), "収集は失敗する");
+        let obj = VirtualFileDataObject::new(
+            fs,
+            set,
+            vec![(PathBuf::from("gdrive://missing"), "d".to_string())],
+            window.0,
+            true,
+            None,
+        );
+
+        obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
+
         assert!(window.drain_move_deletes().is_empty());
     }
 

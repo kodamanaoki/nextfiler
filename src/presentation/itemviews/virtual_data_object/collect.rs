@@ -40,8 +40,21 @@ use crate::domain::{FileSystem, FileType, VecSink};
 /// 収集の状態。`Failed` は失敗とキャンセルの両方を含む（どちらも「エントリは出せない」）。
 enum EntryState {
     Pending,
-    Ready(Arc<Vec<VirtualEntry>>),
+    Ready(Arc<Collected>),
     Failed,
+}
+
+/// 収集の結果。
+#[derive(Debug)]
+pub struct Collected {
+    /// 記述子に載せるエントリ列（pre-order DFS で平坦化済み）。
+    pub entries: Vec<VirtualEntry>,
+    /// **配下のリンクを省略した上位項目**の添字（`top` の index。昇順・重複なし。#1535）。
+    ///
+    /// この上位項目は「運びきっていない」ので、外部 MOVE の完了で出所を消してはいけない。
+    /// リンク自体は宛先に作られないため、消すとリンク先の実体が無傷でもリンクが黙って失われる
+    /// （`copy_one_item` が `skipped_descendant` で同じことを防いでいる）。
+    pub skipped_tops: Vec<usize>,
 }
 
 /// 仮想エントリ列の共有ハンドル。収集済み（[`ready`](Self::ready)）か、背景スレッドで収集中
@@ -63,7 +76,11 @@ impl EntrySet {
     pub fn ready(entries: Vec<VirtualEntry>) -> Arc<Self> {
         let top_len = entries.len();
         Arc::new(Self {
-            state: Mutex::new(EntryState::Ready(Arc::new(entries))),
+            // 収集を伴わない＝リンクを省略しようがないので `skipped_tops` は空。
+            state: Mutex::new(EntryState::Ready(Arc::new(Collected {
+                entries,
+                skipped_tops: Vec::new(),
+            }))),
             ready: Condvar::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             top_len,
@@ -123,11 +140,11 @@ impl EntrySet {
     /// 収集の完了を待って結果を返す。失敗・キャンセルなら `None`。
     ///
     /// **UI スレッドから呼ばないこと。**
-    pub fn wait(&self) -> Option<Arc<Vec<VirtualEntry>>> {
+    pub fn wait(&self) -> Option<Arc<Collected>> {
         let mut state = lock(&self.state);
         loop {
             match &*state {
-                EntryState::Ready(entries) => return Some(entries.clone()),
+                EntryState::Ready(collected) => return Some(collected.clone()),
                 EntryState::Failed => return None,
                 EntryState::Pending => {
                     state = self
@@ -136,6 +153,18 @@ impl EntrySet {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             }
+        }
+    }
+
+    /// 収集が**完了していれば**その結果を返す。まだ収集中／失敗なら `None`（待たない）。
+    ///
+    /// 外部 MOVE の完了時に「どの上位項目を消してよいか」を決めるために使う（#1535）。ここで
+    /// [`wait`](Self::wait) を使うと、収集が終わっていない場合にドロップ完了通知のスレッドを
+    /// 止めてしまう。`None` は「運びきったと確認できていない」なので、呼び出し側は削除しない。
+    pub fn finished(&self) -> Option<Arc<Collected>> {
+        match &*lock(&self.state) {
+            EntryState::Ready(collected) => Some(collected.clone()),
+            _ => None,
         }
     }
 
@@ -160,13 +189,13 @@ impl EntrySet {
     }
 
     /// 結果を確定させ、待ち手を全員起こす。二度目以降は無視する（`FinishGuard` との競合）。
-    fn finish(&self, entries: Option<Vec<VirtualEntry>>) {
+    fn finish(&self, collected: Option<Collected>) {
         let mut state = lock(&self.state);
         if !matches!(&*state, EntryState::Pending) {
             return;
         }
-        *state = match entries {
-            Some(entries) => EntryState::Ready(Arc::new(entries)),
+        *state = match collected {
+            Some(collected) => EntryState::Ready(Arc::new(collected)),
             None => EntryState::Failed,
         };
         drop(state);
@@ -236,6 +265,13 @@ impl SourceItem {
     }
 }
 
+/// 走査スタックの 1 要素。`top_index` は**どの上位項目から降りてきたか**（`top` の添字）で、
+/// 省略したリンクを上位項目へ帰属させるために持ち回る（#1535）。
+struct Pending {
+    item: SourceItem,
+    top_index: usize,
+}
+
 /// 種別からフォルダーか否かを決める。列挙の種別だけでは決まらないものは `fs.get_item` で確かめる。
 ///
 /// **`Symlink` を「ファイル」と決めつけてはいけない。** SFTP の列挙は `lstat` 相当でリンク自体を
@@ -271,16 +307,29 @@ fn resolve_kind(fs: &dyn FileSystem, item: &mut SourceItem) -> Result<bool, AppE
 /// **配下のリンク（reparse point / `Symlink`）には降りない**（#1535）。降りないのは配下だけで、
 /// `top` は 1 段降りる——利用者がリンクそのものを選んで掴んだケースを壊さないため。`top` から
 /// 1 段降りた先の子は再びこのガードを通るので、祖先を指すジャンクションを `top` に与えても
-/// 有限で終わる。
+/// 有限で終わる。省略したリンクを抱えた上位項目は [`Collected::skipped_tops`] に載せて返す。
 pub fn collect_entries(
     fs: &dyn FileSystem,
     top: &[SourceItem],
     cancel: &AtomicBool,
-) -> Result<Vec<VirtualEntry>, AppError> {
+) -> Result<Collected, AppError> {
     let mut out = Vec::with_capacity(top.len());
+    let mut skipped_tops: Vec<usize> = Vec::new();
     // pop 順を top の順序に合わせるため逆順に積む。
-    let mut stack: Vec<SourceItem> = top.iter().rev().cloned().collect();
-    while let Some(mut item) = stack.pop() {
+    let mut stack: Vec<Pending> = top
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(top_index, item)| Pending {
+            item: item.clone(),
+            top_index,
+        })
+        .collect();
+    while let Some(Pending {
+        mut item,
+        top_index,
+    }) = stack.pop()
+    {
         if cancel.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
@@ -295,12 +344,13 @@ pub fn collect_entries(
 
         let mut sink = VecSink::default();
         fs.list_directory(&dir_path, &mut sink, Some(cancel))?;
-        let children = sink.items.into_iter().filter_map(|child| {
+        let base = stack.len();
+        for child in sink.items {
             // `.` / `..` は列挙に混ざると同じ場所を降り直す（`..` は親へ戻るので終わらない）。
             // 種別だけでなく**名前でも**落とす: `FileType::ParentDir` を付けずに `..` を返す FS が
             // あっても巻き込まれないため。どちらの名前も宛先の FS で作れないので、落として損は無い。
             if child.file_type == FileType::ParentDir || child.name == ".." || child.name == "." {
-                return None;
+                continue;
             }
             // リンク（ジャンクション / シンボリックリンク）には降りない（#1535）。
             //
@@ -325,18 +375,30 @@ pub fn collect_entries(
             // 「ファイル」として出すのではなく丸ごと落とすのも同じで、前者は宛先にゴミの
             // フォルダーが残り、後者は `GetData(CFSTR_FILECONTENTS)` がディレクトリを
             // `open_read` して失敗する。
+            //
+            // 省略した事実は由来する上位項目に記録して返す。これを伝えないと、外部 MOVE の完了で
+            // その上位項目が削除され、宛先に作られていないリンクが黙って失われる
+            // （`post_move_delete_if_needed` が読む。`copy_one_item` の `skipped_descendant` と同じ）。
             if child.file_type == FileType::Symlink || child.is_reparse_point() {
-                return None;
+                if !skipped_tops.contains(&top_index) {
+                    skipped_tops.push(top_index);
+                }
+                continue;
             }
             let rel_name = format!("{dir_rel}\\{}", child.name);
-            Some(SourceItem::new(child, rel_name))
-        });
-        let base = stack.len();
-        stack.extend(children);
+            stack.push(Pending {
+                item: SourceItem::new(child, rel_name),
+                top_index,
+            });
+        }
         // 積んだぶんだけ反転して、pop 順を列挙順に戻す。
         stack[base..].reverse();
     }
-    Ok(out)
+    skipped_tops.sort_unstable();
+    Ok(Collected {
+        entries: out,
+        skipped_tops,
+    })
 }
 
 #[cfg(test)]
@@ -491,8 +553,8 @@ mod tests {
         }
     }
 
-    fn names(entries: &[VirtualEntry]) -> Vec<String> {
-        entries.iter().map(|e| e.rel_name.clone()).collect()
+    fn names(out: &Collected) -> Vec<String> {
+        out.entries.iter().map(|e| e.rel_name.clone()).collect()
     }
 
     /// ファイルだけの選択は列挙も stat も一切行わない（#1521 の最頻ケース）。
@@ -533,8 +595,8 @@ mod tests {
             vec!["d", "d\\sub", "d\\sub\\deep.bin", "d\\f.txt"],
             "ディレクトリ記述子は配下より先"
         );
-        assert_eq!(out[2].size, 3, "サイズは列挙結果をそのまま使う");
-        assert!(out[1].is_dir);
+        assert_eq!(out.entries[2].size, 3, "サイズは列挙結果をそのまま使う");
+        assert!(out.entries[1].is_dir);
         assert_eq!(
             fs.list_calls.load(Ordering::SeqCst),
             2,
@@ -606,7 +668,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names(&out), vec!["link", "link\\f.txt"]);
-        assert!(out[0].is_dir, "辿った先がフォルダーなら記述子もフォルダー");
+        assert!(
+            out.entries[0].is_dir,
+            "辿った先がフォルダーなら記述子もフォルダー"
+        );
         assert_eq!(fs.stat_calls.load(Ordering::SeqCst), 1, "曖昧な 1 件だけ");
     }
 
@@ -621,8 +686,8 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert!(!out[0].is_dir);
-        assert_eq!(out[0].size, 4096);
+        assert!(!out.entries[0].is_dir);
+        assert_eq!(out.entries[0].size, 4096);
     }
 
     /// 列挙が失敗したら収集全体が失敗する（部分的な記述子を外部へ渡さない）。
@@ -663,7 +728,7 @@ mod tests {
         }]);
         assert!(!set.is_pending());
         assert!(!set.is_empty());
-        assert_eq!(set.wait().map(|e| e.len()), Some(1));
+        assert_eq!(set.wait().map(|c| c.entries.len()), Some(1));
     }
 
     /// `spawn` は**その場で待たない**。遅い FS でも呼び出しは即座に返り、結果は `wait` で受ける。

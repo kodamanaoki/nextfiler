@@ -12,8 +12,7 @@
 //! `attributes = 0`）は属性ビットを持たないため、`collect` のモックテスト
 //! （`symlink_child_is_not_descended`）が受け持つ。
 
-use super::VirtualEntry;
-use super::collect::{SourceItem, collect_entries};
+use super::collect::{Collected, SourceItem, collect_entries};
 use crate::domain::error::AppError;
 use crate::domain::{FileSystem, FileType};
 use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -29,7 +28,7 @@ use tempfile::TempDir;
 /// 止まるのは `MAX_PATH` に当たったときだけ——という偶然の歯止めに頼った状態になる。歯止めが
 /// 効かない条件（起点が短い / 将来 `\\?\` 形式へ寄せる）へ回帰したとき、素直に呼んでいると
 /// テスト全体がハングして「落ちた」ではなく「終わらない」になり、CI で原因が読めない。
-fn collect_from_local(top: Vec<SourceItem>) -> Vec<VirtualEntry> {
+fn collect_from_local(top: Vec<SourceItem>) -> Collected {
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -37,7 +36,7 @@ fn collect_from_local(top: Vec<SourceItem>) -> Vec<VirtualEntry> {
         let out = collect_entries(fs.as_ref(), &top, &AtomicBool::new(false));
         let _ = tx.send(out);
     });
-    let out: Result<Vec<VirtualEntry>, AppError> = rx
+    let out: Result<Collected, AppError> = rx
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("収集が返らない — reparse point を辿って junction cycle に入っている (#1535)");
     handle.join().unwrap();
@@ -56,8 +55,8 @@ fn top_dir(rel_name: &str, path: &Path) -> SourceItem {
 
 /// 相対表示名を列挙順に依存しない形（ソート済み）で取り出す。`FindFirstFileW` の返す順序は
 /// ディレクトリの内部順であって、テストが決められるものではない。
-fn sorted_names(entries: &[VirtualEntry]) -> Vec<String> {
-    let mut names: Vec<String> = entries.iter().map(|e| e.rel_name.clone()).collect();
+fn sorted_names(out: &Collected) -> Vec<String> {
+    let mut names: Vec<String> = out.entries.iter().map(|e| e.rel_name.clone()).collect();
     names.sort();
     names
 }
@@ -88,6 +87,58 @@ fn descendant_junction_is_not_descended() {
         sorted_names(&out),
         vec!["root", "root\\inner", "root\\inner\\f.txt"],
         "ジャンクション自身もその配下も記述子に載せない"
+    );
+    assert_eq!(
+        out.skipped_tops,
+        vec![0],
+        "省略した事実は由来する上位項目に帰属する（外部 MOVE で出所を消させないため）"
+    );
+}
+
+/// リンクを含まない選択では `skipped_tops` は空——つまり外部 MOVE の元削除は従来どおり行われる。
+/// ここが空にならないと、リンクと無関係なドラッグまで移動できなくなる。
+#[test]
+fn tree_without_links_reports_no_skipped_tops() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub").join("f.txt"), b"x").unwrap();
+
+    let out = collect_from_local(vec![top_dir("root", &root)]);
+
+    assert_eq!(
+        sorted_names(&out),
+        vec!["root", "root\\sub", "root\\sub\\f.txt"]
+    );
+    assert!(out.skipped_tops.is_empty());
+}
+
+/// **省略は「リンクを含んでいた上位項目」だけに帰属する。** 複数選択のうち 1 つがリンクを抱えて
+/// いても、他の上位項目は運びきっているので外部 MOVE で消してよい。深い階層で省略した場合も、
+/// 起点の上位項目まで遡って帰属することを同時に確かめる。
+#[test]
+fn skipped_tops_names_only_the_affected_top() {
+    let (_tmp, root) = tree_with_ancestor_junction();
+    let clean = root.parent().unwrap().join("clean");
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::write(clean.join("g.txt"), b"y").unwrap();
+
+    let out = collect_from_local(vec![top_dir("clean", &clean), top_dir("root", &root)]);
+
+    assert_eq!(
+        sorted_names(&out),
+        vec![
+            "clean",
+            "clean\\g.txt",
+            "root",
+            "root\\inner",
+            "root\\inner\\f.txt"
+        ]
+    );
+    assert_eq!(
+        out.skipped_tops,
+        vec![1],
+        "省略が起きたのは添字 1（root）の 2 段下。添字 0（clean）は巻き込まない"
     );
 }
 
