@@ -317,6 +317,9 @@ shortcut-help-hint = 割り当ては config.toml の [keybindings] で変更で�
 # 動作列で「説明」と「どこにフォーカスがあるとき効くか」を並べる組版。約物は言語ごとに違うので、
 # 括弧まで含めてここで決める（コード側で直書きしない）。
 shortcut-entry-note = {$description}（{$note}）
+# [keybindings] がユーザー定義コマンド（#1344）を名指しした行。表示名は設定を読まないと
+# 分からないので、パレットにも併記されるエイリアスで示す。
+shortcut-user-command = ユーザーコマンド: {$alias}
 shortcut-category-navigation = ナビゲーション
 shortcut-category-file-ops = ファイル操作
 shortcut-category-selection = 選択・マーク

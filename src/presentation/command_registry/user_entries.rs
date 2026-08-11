@@ -165,9 +165,19 @@ fn classify(alias: &str, taken: &HashSet<String>) -> Result<String, AliasProblem
 /// 設定ダイアログの入力チェック用。使えるなら `None`、駄目ならその理由を返す。
 /// 帯の上限（[`AliasProblem::OutOfBand`]）はここでは見ない——登録の位置は入力欄の値では
 /// なく一覧の並びで決まるため。
+///
+/// `taken` は**そのまま集合にしない**。[`resolve`] が押さえるのは採用できた語だけなので、
+/// 手書きの config に紛れ込んだ使えないエイリアス（語形不正・内蔵と衝突）を数えると、
+/// 実際には空いている語を「別のユーザーコマンドが使っています」と拒んでしまう。
+/// [`resolve`] とまったく同じ順序で積み上げて揃える。
 pub fn validate_alias(alias: &str, taken: &[String]) -> Option<AliasProblem> {
-    let taken: HashSet<String> = taken.iter().map(|a| normalize_word(a)).collect();
-    classify(alias, &taken).err()
+    let mut effective: HashSet<String> = HashSet::new();
+    for other in taken {
+        if let Ok(word) = classify(other, &effective) {
+            effective.insert(word);
+        }
+    }
+    classify(alias, &effective).err()
 }
 
 /// 名指しできる登録だけを返す（[`resolve`] の採用ぶん）。
@@ -351,6 +361,34 @@ mod tests {
         assert_eq!(find_by_alias(&config, "copy"), None);
         assert_eq!(find_by_alias(&config, ""), None);
         assert_eq!(find_by_alias(&config, "unknown"), None);
+    }
+
+    /// 設定ダイアログの入力チェックは [`resolve`] と同じ判定を返す。
+    #[test]
+    fn validate_alias_agrees_with_resolve() {
+        assert_eq!(validate_alias("win-merge", &[]), None);
+        assert_eq!(
+            validate_alias("Win Merge", &[]),
+            Some(AliasProblem::Malformed)
+        );
+        assert_eq!(validate_alias("copy", &[]), Some(AliasProblem::Builtin));
+        assert_eq!(
+            validate_alias("tool", &["t-o-o-l".to_string()]),
+            Some(AliasProblem::Duplicate)
+        );
+    }
+
+    /// 使えないエイリアスは `taken` に数えない（その語は空いている）。
+    ///
+    /// `resolve` が押さえるのは採用できた語だけなので、ここで生の文字列を数えると
+    /// 「手書きの config に `TOOL` と書いてある」だけで `tool` が拒まれる——実際には
+    /// `TOOL` は語形の段で落ちており、`tool` は誰も使っていない。
+    #[test]
+    fn unusable_aliases_do_not_reserve_their_word() {
+        // 語形の段で落ちる綴り。
+        assert_eq!(validate_alias("tool", &["TOOL".to_string()]), None);
+        // 内蔵と衝突して落ちる綴り（`copy` を押さえた登録は存在しないのと同じ）。
+        assert_eq!(validate_alias("tool", &["copy".to_string()]), None);
     }
 
     /// 登録が無い設定でも空を返すだけで、問題として数えない。

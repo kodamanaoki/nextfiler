@@ -280,11 +280,44 @@ pub fn build() -> Vec<ShortcutCategory> {
                         note: s.note_key.map(tr),
                     }),
             );
+            if category == Category::FileOps {
+                entries.extend(user_command_entries());
+            }
             (!entries.is_empty()).then_some(ShortcutCategory {
                 category,
                 title: tr(category.title_key()),
                 entries,
             })
+        })
+        .collect()
+}
+
+/// `[keybindings]` がユーザー定義コマンドを名指しした束縛の行（#1344）。
+///
+/// これを出さないと、`K` を `win-merge` へ割り当てた利用者の一覧から `K` の行が**丸ごと
+/// 消える**（既定の「新しいフォルダー」は解除済み、名指し先は [`COMMAND_CATALOG`] に無い）。
+/// 実際には効くキーが「割り当て無し」に見えるので、一覧としては嘘になる。
+///
+/// 出す文言はエイリアスそのものにする。表示名（「差分を取る」）は設定を読まないと分からず、
+/// 一覧の生成は Win32 にも I/O にも触れない純粋関数に保ちたいため。エイリアスはパレットの
+/// 行にも併記される名前なので、それだけで登録は特定できる。
+fn user_command_entries() -> Vec<ShortcutEntry> {
+    let mut rows: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for b in binding::effective() {
+        let Some(alias) = binding::user_command_alias(b.command) else {
+            continue;
+        };
+        // 同じエイリアスへ複数の chord を割り当てられる（slot は 1 つ）。1 行にまとめる。
+        match rows.iter_mut().find(|(a, _)| *a == alias) {
+            Some((_, keys)) => keys.push(parse::display_chord(b.chord)),
+            None => rows.push((alias, vec![parse::display_chord(b.chord)])),
+        }
+    }
+    rows.into_iter()
+        .map(|(alias, keys)| ShortcutEntry {
+            keys: keys.join(KEY_SEPARATOR),
+            description: tr_args("shortcut-user-command", &[("alias", alias.to_string())]),
+            note: None,
         })
         .collect()
 }

@@ -319,6 +319,9 @@ shortcut-help-hint = Assignments can be changed in the [keybindings] section of 
 # How the action column joins the description with the focus note. Punctuation differs per
 # language, so the brackets belong here rather than in the code.
 shortcut-entry-note = {$description} ({$note})
+# A row where [keybindings] named a user command (#1344). The display name would require
+# reading the config, so the alias — also shown in the palette — identifies it.
+shortcut-user-command = User command: {$alias}
 shortcut-category-navigation = Navigation
 shortcut-category-file-ops = File operations
 shortcut-category-selection = Selection and marking
