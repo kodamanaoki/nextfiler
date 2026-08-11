@@ -765,7 +765,10 @@ fn test_sync_api_inside_runtime_context_does_not_panic() {
         let mut reader = fs.open_read(Path::new("/upload/in-runtime.bin")).unwrap();
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
-        assert_eq!(buf, payload, "bytes must round-trip inside a runtime context");
+        assert_eq!(
+            buf, payload,
+            "bytes must round-trip inside a runtime context"
+        );
     });
 }
 
