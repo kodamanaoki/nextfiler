@@ -25,6 +25,10 @@ pub mod win32_error_codes;
 #[path = "local_filesystem/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "local_filesystem/reparse_point_tests.rs"]
+mod reparse_point_tests;
+
 pub struct LocalFileSystem {
     /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページ（設定
     /// `zip_filename_encoding`）。展開コマンドが使う（#1283）。

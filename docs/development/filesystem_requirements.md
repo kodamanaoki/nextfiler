@@ -185,6 +185,13 @@ UI スレッドを待たせないこと。
   `Cancel` の反映は FS 側の責務になる。無視すると既存を無確認で壊す。OS のネイティブ確認 UI を
   持つ FS（ローカル）だけが例外で、そこは `ConflictResolver::is_preapproved()` を読んで
   二重確認を抑止する（#940）。
+- **リンクを持つ FS では、`delete_items` / `delete_items_permanently` / `update_timestamps` /
+  `read_timestamps` はリンク自体を対象にし、リンク先を辿らないこと**（#1402）。辿るとリンク先の
+  実データを壊す（削除なら中身が消え、タイムスタンプ変更ならリンク先の日時が書き換わる）。
+  Windows ローカル FS では `CreateFileW` に `FILE_FLAG_OPEN_REPARSE_POINT` を渡し、メタデータの
+  読み取りは `symlink_metadata` を使う（`std::fs::metadata` は辿る）。SFTP も同じ理由で
+  `symlink_metadata` の種別判定を経てから削除する（`sftp_filesystem/provider.rs` の
+  `delete_recursive`）。読み書きで対象が食い違うと、Undo がリンク先の旧値をリンク自体へ書く。
 
 ### 3.5 配線・横断要件
 
