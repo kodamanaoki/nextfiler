@@ -10,11 +10,13 @@
 //! - [`agent`] — SSH エージェント（OpenSSH agent / Pageant）への接続（#949）。
 //! - [`host_key`] — known_hosts 永続化と TOFU 判定（russh 非依存・単体テスト可）。
 //! - [`transfer`] — 非同期ファイルを同期 `Read` へ橋渡しするダウンロードストリーム。
+//! - [`blocking`] — 所有ランタイムへの `block_on`（呼び出しスレッドの文脈を問わない, #1324）。
 //!
 //! [`ConnectionPool`]: crate::infrastructure::connection_filesystem::ConnectionPool
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem
 
 mod agent;
+mod blocking;
 mod connections;
 pub mod host_key;
 mod provider;

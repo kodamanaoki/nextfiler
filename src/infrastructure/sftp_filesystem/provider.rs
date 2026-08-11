@@ -2,7 +2,8 @@
 //! [`ConnectionProvider`] を russh + russh-sftp で実装する。
 //!
 //! russh は async のため、プロバイダーが所有する tokio ランタイム上で各操作を
-//! `block_on` して同期の [`ConnectionProvider`] 契約へ橋渡しする。ランタイムは
+//! `block_on` して同期の [`ConnectionProvider`] 契約へ橋渡しする（呼び出しスレッドの文脈は
+//! [`blocking`](super::blocking) が吸収する）。ランタイムは
 //! **multi-thread** で、russh のセッション実行ループ（`tokio::spawn` で駆動）が
 //! 操作の合間も生き続けるようにする（`File::Drop` の `close_nowait` 等を確実に処理）。
 //!
@@ -25,6 +26,7 @@ use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
+use crate::infrastructure::sftp_filesystem::blocking;
 use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
 use crate::infrastructure::sftp_filesystem::session::{
     SftpSession, establish, map_sftp_error, probe_host_key,
@@ -79,34 +81,17 @@ impl SftpProvider {
 
     /// 所有ランタイム上で future を同期実行する。
     ///
-    /// 接続型 FS の操作（list_dir/stat/open_read やそれ経由の connect）は JobManager の
-    /// **プレーンな OS スレッド**（tokio ワーカーではない）で実行されるため、ここで直接
-    /// `block_on` してよい（runtime-in-runtime パニックは起きない）。
-    fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
-        self.runtime.block_on(fut)
-    }
-
-    /// tokio ランタイムコンテキスト内から呼ばれても安全に `block_on` する。
-    ///
-    /// `probe_host_key` は**接続ダイアログのフロー＝UI スレッド**から呼ばれるが、アプリは
-    /// `#[tokio::main]` のため UI スレッドはランタイムコンテキスト内にある。そこで
-    /// `Runtime::block_on` を直接呼ぶと「runtime 内で runtime を開始できない」でパニックする。
-    /// ランタイム内なら別のスクラッチスレッド（コンテキスト外）で `block_on` する。
-    fn block_on_maybe_in_runtime<F>(&self, fut: F) -> F::Output
+    /// 呼び出しスレッドの文脈は問わない（[`blocking::block_on`] が吸収する）。接続型 FS の操作
+    /// （list_dir/stat/open_read やそれ経由の connect）は JobManager の**プレーンな OS スレッド**
+    /// で走るのが主だが、`clipboardcopy`（#874）や外部への D&D（#597）は同じ操作を **UI
+    /// スレッド**から同期に呼ぶ。UI スレッドは `#[tokio::main]` によりランタイムを駆動中なので、
+    /// 素の `Runtime::block_on` は runtime-in-runtime パニック＝プロセス abort になる（#1324）。
+    fn block_on<F>(&self, fut: F) -> F::Output
     where
         F: std::future::Future + Send,
         F::Output: Send,
     {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(|| self.runtime.block_on(fut))
-                    .join()
-                    .expect("SFTP probe thread panicked")
-            })
-        } else {
-            self.runtime.block_on(fut)
-        }
+        blocking::block_on(&self.runtime, fut)
     }
 
     /// 資格情報を事前検証する: `profile` + `credential` で 1 本接続し、認証まで通ったら
@@ -114,10 +99,9 @@ impl SftpProvider {
     /// 失敗すれば、その [`AppError`]（認証失敗なら [`AuthenticationError`](AppError::AuthenticationError)）
     /// を返す。
     ///
-    /// 接続ダイアログのフロー＝**UI スレッド**（`#[tokio::main]` によりランタイムコンテキスト内）
-    /// から呼ばれるため、[`probe_host_key`](Self::probe_host_key) と同様に
-    /// [`block_on_maybe_in_runtime`](Self::block_on_maybe_in_runtime) でスクラッチスレッド経由に
-    /// フォールバックする（`Runtime::block_on` の runtime-in-runtime パニックを避ける）。
+    /// 接続ダイアログのフロー＝**UI スレッド**（`#[tokio::main]` によりランタイムを駆動中）から
+    /// 呼ばれるが、[`block_on`](Self::block_on) がスクラッチスレッドへ退避するため
+    /// runtime-in-runtime パニックにはならない。
     pub fn validate_connection(
         &self,
         profile: &ConnectionProfile,
@@ -130,7 +114,7 @@ impl SftpProvider {
         // セッションはスクラッチスレッド（ランタイムコンテキスト外）で確立し、その戻り時に
         // クロージャ内で drop する（close は russh 側で非ブロッキング＝close_nowait）。認証まで
         // 通れば `Ok(())`。
-        self.block_on_maybe_in_runtime(async move {
+        self.block_on(async move {
             establish(
                 self.config.clone(),
                 &host,
@@ -147,15 +131,15 @@ impl SftpProvider {
 
     /// ホスト鍵だけを取得する（TOFU 用）。認証前のハンドシェイクでサーバー提示鍵を捕捉し、
     /// known_hosts と照合した [`HostKeyStatus`](super::HostKeyStatus) 付きで返す。UI の TOFU
-    /// ダイアログが受理判断に使う。UI スレッド（ランタイム内）から呼ばれるため
-    /// [`block_on_maybe_in_runtime`](Self::block_on_maybe_in_runtime) を使う。
+    /// ダイアログが受理判断に使う。UI スレッド（ランタイムを駆動中）から呼ばれるが、
+    /// [`block_on`](Self::block_on) が退避を引き受ける。
     pub fn probe_host_key(
         &self,
         host: &str,
         port: u16,
         timeout: Duration,
     ) -> Result<CapturedHostKey, AppError> {
-        self.block_on_maybe_in_runtime(probe_host_key(
+        self.block_on(probe_host_key(
             self.config.clone(),
             host,
             port,
