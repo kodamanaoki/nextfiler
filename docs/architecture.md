@@ -683,14 +683,15 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 #### 原則 2 の例外（意図された依存）
 
 Application 層のうち、**FS の生成・配線や OS 機能の実行そのものを担う箇所**は具象型を知る必要が
-あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 9 モジュール**
+あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 10 モジュール**
 （`src/application/` 内で `crate::infrastructure` を参照する production code の実測）。
 
 | 依存元                                     | 依存先と理由                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------- |
 | `navigator/scheme_provider.rs` / `scheme_registry.rs` | 各スキームの `FileSystem` を**構築する**のが仕事のため、具象 FS 型と疑似ルートのパス定数を参照する |
-| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV の接続ホルダー型（`SftpConnections` 等）を受け取る |
+| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3 の接続ホルダー型（`SftpConnections` 等）を受け取る |
 | `navigator/ancestry.rs`                    | 疑似ルートのパス定数（`CLOUD_ROOT_PATH` 等）で祖先チェーンの断絶を埋める |
+| `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH`）で合成一覧かを判定する |
 | `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |
 | `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`） |
 | `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`） |
@@ -699,8 +700,12 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 上記以外の Application モジュール（`batch_rename` / `folder_compare` / `folder_sync` /
 `unique_name` / `name_matcher` / `wildcard` / `preview` / `web_open` / `roles_updater` など）は
 Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
-できる。`preview.rs` / `roles_updater.rs` に現れる `crate::infrastructure::...` は、既定バックエンド
-実装を指す **doc コメントのリンクだけ**でコード上の依存ではない。
+できる。
+
+なお `grep -rl "crate::infrastructure" src/application/` はテストコードを除いて **16 ファイル**
+出るが、うち **6 件**（`preview.rs` / `roles_updater.rs` / `home_model.rs` / `jump_list.rs` /
+`overlay_provider.rs` / `tag_manager.rs`）は既定バックエンド実装などを指す **doc コメントの
+リンクだけ**でコード上の依存ではない。実依存は上の表の 10 モジュールがすべて。
 
 ---
 
