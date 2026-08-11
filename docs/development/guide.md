@@ -20,6 +20,32 @@ NextFiler への貢献・開発に必要な規約・方針をまとめたドキ�
 - **UIフレームワーク**: 外部の UI フレームワーク（Tauri, Iced 等）は使用しない。
 - **Win32 API**: `windows` クレートを使用し、Win32 API を直接呼び出して実装する。
 
+### 1.4 レイヤーと依存方向
+
+`src/` は `domain` / `application` / `infrastructure` / `presentation` の4層で構成し、依存方向を一方向に保つ。
+
+- **`domain`**: モデルとトレイトを置く。**外部クレートへの依存を持たない。**
+- **`application`**: domain のトレイトを組み合わせてユースケースを実装する。**依存してよいのは domain のトレイトだけで、具象実装を直接参照しない。**
+- **`infrastructure`** / **`presentation`**: 実装側。それぞれ具象のファイルシステム・ストレージと、Win32 の UI を担う。
+
+各層の責務とモジュール一覧は [アーキテクチャドキュメント](../architecture.md) を参照。層の責務は安定しているが、その中のファイル構成は変化するため、実際のディレクトリを読んで確認すること。
+
+### 1.5 パス抽象化
+
+ファイルシステムをまたぐパスは `std::path::PathBuf` ではなく **`VirtualPath` を使う**。物理パス・アーカイブ内パス・クラウド／リモートの URL・検索結果・疑似ファイルシステムを1つの型で扱うためのもので、`PathBuf` を直接使うとローカル以外のファイルシステムで破綻する。
+
+FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
+
+### 1.6 エラー処理
+
+統一エラー型 `AppError`（`src/domain/error.rs`）を使い、`?` 演算子で伝播させる。
+
+**`anyhow::Error` や `Box<dyn Error>` を関数シグネチャに使ってはならない。** 詳細な使い分けと変換パターンは [エラーハンドリング](../architecture/error_handling.md) を参照。
+
+### 1.7 国際化 (i18n)
+
+ユーザーに見える文字列はすべて Fluent の i18n を通す。キーは `assets/i18n/en/nextfiler.ftl` と `assets/i18n/ja/nextfiler.ftl` の **両方へ、同じ変数を伴って**追加すること。片方だけに足すと `src/infrastructure/i18n.rs` のユニットテストが drift を検出して失敗する。
+
 ---
 
 ## 2. Git 運用ルール
@@ -41,6 +67,8 @@ cargo clippy --all-targets -- -D warnings  # リント（テストコードも�
 cargo test          # テスト実行
 ```
 
+コミット前のフルCIとは別に、**コードを変更したら都度 `cargo check` を実行**して壊れていないことを確認する。
+
 ---
 
 ## 4. テスト戦略
@@ -61,3 +89,20 @@ cargo test          # テスト実行
 | `src/presentation/command_handler/tests.rs`    | コマンドハンドラのテスト                  |
 | `src/infrastructure/local_filesystem/tests.rs` | ローカル FS の統合テスト                  |
 | `tests/window_state_test.rs`                   | ウィンドウ状態のテスト                    |
+
+CI は **`windows-latest` のみ**で実行される。Win32 API に依存するテストは他プラットフォームではコンパイルすら通らないため、この制約は意図的なものである。テスト種別の選び方・`MockFileSystem` の使い方・CI 制約の詳細は [テスト戦略ガイド](testing_strategy.md) を参照。
+
+---
+
+## 5. 関連ドキュメント
+
+| ドキュメント | 内容 |
+| --- | --- |
+| [アーキテクチャ](../architecture.md) | 4層の責務・モジュール一覧・非同期ファイル操作のフロー（`JobManager` のレーンと `WM_APP_DISPATCH`） |
+| [非同期メッセージフロー](../architecture/async_message_flow.md) | `AppMessage` の搬送規約 |
+| [エラーハンドリング](../architecture/error_handling.md) | `AppError` の定義と伝播パターン |
+| [テスト戦略ガイド](testing_strategy.md) | テスト種別の使い分けと CI 制約 |
+| [アーカイブプロバイダー](archive_providers.md) | 対応形式一覧と新形式の追加手順（`ArchiveProvider` / `ArchiveSchemeProvider`） |
+| [ファイルシステム要件](filesystem_requirements.md) | 新しいファイルシステムを追加するときの基盤選択と最低要件 |
+| [設定スキーマの移行](config_migration.md) | `config.toml` のバージョニングと移行 |
+| [キーバインド実装ガイド](keybindings_guide.md) | 束縛テーブル `BINDINGS` とキー追加手順 |

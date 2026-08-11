@@ -9,5 +9,6 @@
 Thumbs.db
 .agent/
 config.toml
-.claude/settings.local.json
-.claude/worktrees/
+# AI エージェント設定（個人のワークフローに紐づくためリポジトリでは管理しない）
+.claude/
+/CLAUDE.md
