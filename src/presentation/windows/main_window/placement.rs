@@ -47,6 +47,15 @@ pub const TITLE_BAND_PX: i32 = 32;
 /// これを下回るとタイトルバーを掴む余地が無く、実質操作できない。
 pub const MIN_VISIBLE_WIDTH_PX: i32 = 96;
 
+/// 設定ファイル由来の座標・サイズを丸める上限（実ピクセル）。
+///
+/// `[window]` の `x` / `width` は `i32` なので、壊れた設定ファイルには `i32::MAX` も入りうる。
+/// `x + width` のような素直な式は debug ビルドで**オーバーフロー panic** になり、起動そのものが
+/// できなくなる（元の実装は保存値をそのまま `CreateWindowExW` へ渡すだけで算術が無かった）。
+/// 入口で丸めておけば、以降の計算は ±2^21 の範囲に収まる。実在するどのマルチモニター構成の
+/// 仮想スクリーンよりも広いので、正常な値が丸められることはない。
+const COORD_LIMIT_PX: i32 = 1 << 20;
+
 /// モニター構成のスナップショット。
 pub struct Monitors {
     /// 各モニターの作業領域（`MONITORINFO.rcWork`、スクリーン座標）。
@@ -183,11 +192,13 @@ pub fn query_monitors() -> Option<Monitors> {
 /// 入る（構成が戻れば元の位置がまた保存されるので、片方のモニターを外しただけで配置の記憶が
 /// 消える、という副作用を持たせない）。
 pub fn startup_rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
+    let left = x.clamp(-COORD_LIMIT_PX, COORD_LIMIT_PX);
+    let top = y.clamp(-COORD_LIMIT_PX, COORD_LIMIT_PX);
     let saved = RECT {
-        left: x,
-        top: y,
-        right: x + width,
-        bottom: y + height,
+        left,
+        top,
+        right: left + width.clamp(0, COORD_LIMIT_PX),
+        bottom: top + height.clamp(0, COORD_LIMIT_PX),
     };
     let Some(monitors) = query_monitors() else {
         return saved;
@@ -459,6 +470,30 @@ mod tests {
     fn no_correction_when_monitors_cannot_be_enumerated() {
         // 列挙に失敗した状態で動かすと、正常な位置の窓まで動かしてしまう。
         assert!(is_reachable(&rect(-30000, -30000, 1024, 768), &[]));
+    }
+
+    /// 壊れた設定ファイル（`x = 2147483647` 等）でも起動時に panic しない。
+    ///
+    /// `x + width` を素で書くと debug ビルドでオーバーフロー panic になり、**設定ファイルを
+    /// 手で直すまで起動できない**。元の実装は保存値をそのまま `CreateWindowExW` へ渡すだけで
+    /// 算術が無かったので、この経路はこの変更が持ち込んだもの。
+    ///
+    /// モニターが 1 台も取れない環境（ヘッドレス CI）では補正されず丸めた値がそのまま返るので、
+    /// 「どちらの環境でも成り立つこと」＝ panic しないことと値が有限に収まることを見る。
+    #[test]
+    fn corrupt_config_values_do_not_overflow_at_startup() {
+        for (x, y, w, h) in [
+            (i32::MAX, i32::MAX, i32::MAX, i32::MAX),
+            (i32::MIN, i32::MIN, i32::MIN, i32::MIN),
+            (i32::MAX, i32::MIN, 1024, 768),
+        ] {
+            let r = startup_rect(x, y, w, h);
+            assert!(width_of(&r) >= 0 && width_of(&r) <= COORD_LIMIT_PX, "{r:?}");
+            assert!(
+                height_of(&r) >= 0 && height_of(&r) <= COORD_LIMIT_PX,
+                "{r:?}"
+            );
+        }
     }
 
     #[test]
