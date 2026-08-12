@@ -963,13 +963,13 @@ mod tests {
     }
 
     /// **ツリー**にフォーカスがあるときは、アクティブペインが読み取り専用でも実行側ガードが
-    /// 判定しないこと（#1328、PR #1543 のレビュー指摘）。
+    /// 通すこと（#1328、PR #1543 のレビュー指摘 / #1545）。
     ///
     /// ツリーの対象はアクティブペインとは別の場所を指しうる（アーカイブを開いたままツリー上の
-    /// ローカルフォルダーを消す等）。ここでアクティブペインの FS を見て弾くと、正当な操作まで
-    /// 潰れる。`CommandContext::target_writable` がツリーフォーカス時に真のまま通す契約と
-    /// 一致させ、**両層とも「対象 FS が確定しないときは判定しない」**で揃える。
-    /// 対象 FS の解決そのものを直すのは #1545。
+    /// ローカルフォルダーを消す等）。判定に使う FS は**対象ノードのパス**から引く（#1545）ので、
+    /// ここではローカルの書き込み可能な FS になり、ペインの読み取り専用は関係しない。以前は
+    /// 「対象 FS が確定しないから判定を見送る」で同じ結果を得ていたが、それは同時にツリーの
+    /// 読み取り専用ノードも素通ししていた。
     #[test]
     fn read_only_pane_does_not_block_delete_when_the_tree_has_focus() {
         let (mut state, dialog_service, _fs) = setup_test_state();
@@ -985,6 +985,56 @@ mod tests {
             dialog_service.delete_confirm_names.lock().unwrap().clone(),
             vec!["sub".to_string()],
             "ツリー対象の削除は、読み取り専用ペインを開いていても確認ダイアログまで進む"
+        );
+    }
+
+    /// 逆に、**ツリーのノード自身が読み取り専用**なら、アクティブペインが書き込み可能でも
+    /// 削除は確認ダイアログの手前で止まること（#1545）。
+    ///
+    /// これが #1545 で埋まった穴そのもの。以前は「ツリーフォーカス時は対象 FS が確定しない」と
+    /// して判定ごと見送っていたため、読み取り専用ノードでも確認ダイアログまで進み、答えたあとに
+    /// ジョブが失敗していた（#1328 が消したはずの症状）。対象ノードの FS を引くようになった今は、
+    /// フォーカスの所在に関係なく手前で弾ける。
+    #[test]
+    fn read_only_tree_node_blocks_delete_even_when_the_pane_is_writable() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
+        let (mut state, dialog_service, _fs) = setup_test_state();
+
+        // 「ドライブ」セクション見出しは実 FS を持たない合成ビューで、書き込みに対応しない。
+        // ペイン側（`C:\`）は書き込み可能なままにしておく。
+        let section = "drives://";
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "ドライブ".to_string(),
+            PathBuf::from(section),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::Physical(PathBuf::from(section)));
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+        dialog_service.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            dialog_service
+                .delete_confirm_names
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "読み取り専用のツリーノードでは確認ダイアログを開いてはいけない"
         );
     }
 

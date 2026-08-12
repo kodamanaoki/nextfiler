@@ -250,14 +250,15 @@ fn needs_writable(ctx: &CommandContext) -> bool {
 /// アーカイブ等の読み取り専用 FS を開いていると、これらは確認ダイアログまで進んだうえで
 /// ジョブ層まで行って失敗していた。`writable`（＝カレントの可否）ではなく
 /// [`CommandContext::target_writable`] を見るのが要点で、対象の FS がアクティブペインの
-/// カレントと一致するとは限らないため——一致が確定しないフォーカス（ツリー）では
-/// `target_writable` が真のままになり、「実行できるのに押せない」を作らない。
+/// カレントと一致するとは限らないため——ツリーフォーカス時は `target_writable` が真のままに
+/// なり、「実行できるのに押せない」を作らない。
 ///
-/// 実行側（`FileOperationController` の `active_selection_writable_or_warn`）も**同じ規則で
-/// 見送る**——`[keybindings]` のキーは `WM_COMMAND` を直接投げてここを通らないので最後の砦が
-/// 要るが、その砦もアクティブペインの FS しか持たないため、対象 FS が確定しないツリー
-/// フォーカス時に判定すると同じ「実行できるのに拒否される」を作ってしまう。対象 FS の解決
-/// そのものは #1545 で直す。
+/// **淡色表示だけがこの見送りを持つ**。実行側（`FileOperationController::writable_or_warn`）は
+/// 対象と FS を一組で決める（#1545）ので、フォーカスの所在に関係なく必ず判定する。ここで
+/// 同じ解決をしないのは、ノードの FS を引くにはルーターを通す必要があり、アーカイブなら実体を
+/// 開くことになるため——`CommandContext` はメニューを開くたび・選択が変わるたびに作られる
+/// ホットパス（#1266）で、そこに置けない。結果として、ツリーの読み取り専用ノードは淡色に
+/// ならずに実行でき、警告トーストで返る。
 fn needs_writable_target(ctx: &CommandContext) -> bool {
     ctx.has_target && ctx.target_writable
 }
