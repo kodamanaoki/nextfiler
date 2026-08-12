@@ -530,8 +530,9 @@ pub fn intercept_ctrl_in_view(vkey: u16) -> bool {
 ///
 /// **判定は vkey 単位で、`Shift` は見ない。** [`intercept_in_view_of`] と同じ性質で、
 /// `Ctrl+Shift+F6` だけを割り当てると `Ctrl+F6` も横取り対象になり、そちらは未束縛のまま飲み
-/// 込まれる。ここで `Shift` まで見て絞ると、逆に修飾フォールバック（`Ctrl+Shift+Delete` →
-/// `Shift+Delete`）が横取りの手前で切れてしまう。
+/// 込まれる。ここで `Shift` まで見て絞ると、逆に修飾フォールバックが横取りの手前で切れる——
+/// `Ctrl+F6` だけを割り当てた状態で `Ctrl+Shift+F6` を押すと、[`command_for`] は `Shift` を外して
+/// `Ctrl+F6` へ落とせるのに、そこへ届く前に素通ししてしまう。
 fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
     table
         .iter()
