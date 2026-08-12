@@ -412,7 +412,8 @@ impl MainWindowLayout {
         // Handle Tree Resize
         if state.ui.layout_state.is_dragging_tree_splitter && work_width > 0 {
             let mut new_pos = x as f32 / work_width as f32;
-            new_pos = new_pos.clamp(0.1, 0.5); // Limit free view to 50% max for sanity
+            // 上限 50%（ツリーが一覧を押し潰さないように）。範囲は config からの復元と共有する（#1420）。
+            new_pos = new_pos.clamp(layout::TREE_SPLITTER_MIN, layout::TREE_SPLITTER_MAX);
             state.ui.layout_state.tree_splitter_pos = new_pos;
             unsafe {
                 let mut rect = RECT::default();
@@ -428,7 +429,7 @@ impl MainWindowLayout {
             // Rel position relative to content area
             let rel_x = x - content_x; // x relative to content start
             let mut new_pos = rel_x as f32 / content_width as f32;
-            new_pos = new_pos.clamp(0.1, 0.9);
+            new_pos = new_pos.clamp(layout::PANE_SPLITTER_MIN, layout::PANE_SPLITTER_MAX);
             state.ui.layout_state.pane_splitter_pos = new_pos;
             unsafe {
                 let mut rect = RECT::default();

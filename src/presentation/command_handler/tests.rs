@@ -42,6 +42,12 @@ struct TestSetup {
 
 impl TestSetup {
     fn new() -> Self {
+        Self::with_config(AppConfig::default())
+    }
+
+    /// config を差し替えて組む（#1420）。`WindowState::new` は起動時の**復元**そのものなので、
+    /// 「config の値が UI 状態へ載るか」はこの入口を通さないと確かめられない。
+    fn with_config(config: AppConfig) -> Self {
         let fs = Arc::new(MockFileSystem::new(vec![
             "C:\\test_dir",
             // `C:\test_dir` と親子にならない別フォルダー。同期（#940）は入れ子の組み合わせを
@@ -49,7 +55,6 @@ impl TestSetup {
             "C:\\other_dir",
             "C:\\test_file.txt",
         ]));
-        let config = AppConfig::default();
         let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
         let registered_folder_manager =
             Arc::new(crate::application::registered_folder_manager::RegisteredFolderManager::new());
@@ -237,6 +242,64 @@ fn test_handle_view_settings_tree_toggle() {
     assert_eq!(
         setup.state.ui.layout_state.show_tree_view,
         initial_tree_view
+    );
+}
+
+/// 起動時にツリー幅を config から復元する（#1420）。
+///
+/// `WindowState::new` を通す形にしているのは、以前ここが `tree_splitter_pos: 0.25` の
+/// べた書きだったから。クランプ関数の単体テストだけでは「また固定値を入れる」変異を拾えない。
+#[test]
+fn the_tree_width_is_restored_from_the_config() {
+    let mut config = AppConfig::default();
+    config.window.tree_splitter_pos = Some(0.42);
+    config.window.splitter_pos = Some(0.37);
+
+    let setup = TestSetup::with_config(config);
+
+    assert_eq!(setup.state.ui.layout_state.tree_splitter_pos, 0.42);
+    assert_eq!(setup.state.ui.layout_state.pane_splitter_pos, 0.37);
+}
+
+/// 未設定なら既定（`LayoutState::default()`）で立ち上がる（#1420）。
+#[test]
+fn the_tree_width_falls_back_to_the_default_when_unset() {
+    use crate::presentation::windows::window_state::layout_state::LayoutState;
+
+    let setup = TestSetup::with_config(AppConfig::default());
+    let defaults = LayoutState::default();
+
+    assert_eq!(
+        setup.state.ui.layout_state.tree_splitter_pos,
+        defaults.tree_splitter_pos
+    );
+    assert_eq!(
+        setup.state.ui.layout_state.pane_splitter_pos,
+        defaults.pane_splitter_pos
+    );
+}
+
+/// 手で書いた範囲外の値は、ドラッグと同じ範囲へ丸めてから載せる（#1420）。
+///
+/// config.toml は利用者が直接編集できるため、`5.0` のような値がそのまま効くと
+/// ツリーが幅いっぱいを占めて一覧が消え、splitter も掴めなくなる。
+#[test]
+fn an_out_of_range_tree_width_is_clamped_on_startup() {
+    use crate::presentation::constants::layout;
+
+    let mut config = AppConfig::default();
+    config.window.tree_splitter_pos = Some(5.0);
+    config.window.splitter_pos = Some(-1.0);
+
+    let setup = TestSetup::with_config(config);
+
+    assert_eq!(
+        setup.state.ui.layout_state.tree_splitter_pos,
+        layout::TREE_SPLITTER_MAX
+    );
+    assert_eq!(
+        setup.state.ui.layout_state.pane_splitter_pos,
+        layout::PANE_SPLITTER_MIN
     );
 }
 

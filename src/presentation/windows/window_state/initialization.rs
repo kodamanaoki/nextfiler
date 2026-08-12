@@ -1,4 +1,4 @@
-use super::layout_state::LayoutState;
+use super::layout_state::{LayoutState, sanitize_splitter_pos};
 use super::pane_manager::PaneManager;
 use super::search_state::SearchState;
 use super::state::{UIState, WindowServices, WindowState};
@@ -13,6 +13,7 @@ use crate::domain::config::AppConfig;
 
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
+use crate::presentation::constants::layout;
 use crate::presentation::theme::Theme;
 use std::sync::Arc;
 use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -252,16 +253,30 @@ impl WindowState {
             pane_manager.panes.push(pane2);
         }
 
+        // 分割比はいずれも**ドラッグと同じ範囲へ丸めてから**載せる（#1420）。既定値は
+        // `LayoutState::default()` から取り、ここへ数値を書かない（起動時とテストで別の値に
+        // なる事故を避ける。#1420 以前はツリー幅がまさにその状態だった）。
+        let layout_defaults = LayoutState::default();
         let layout_state = LayoutState {
-            pane_splitter_pos: config.window.splitter_pos.unwrap_or(0.5),
-            tree_splitter_pos: 0.25,
+            pane_splitter_pos: sanitize_splitter_pos(
+                config.window.splitter_pos,
+                layout_defaults.pane_splitter_pos,
+                layout::PANE_SPLITTER_MIN,
+                layout::PANE_SPLITTER_MAX,
+            ),
+            tree_splitter_pos: sanitize_splitter_pos(
+                config.window.tree_splitter_pos,
+                layout_defaults.tree_splitter_pos,
+                layout::TREE_SPLITTER_MIN,
+                layout::TREE_SPLITTER_MAX,
+            ),
             show_tree_view: config.window.show_tree_view,
             // プレビューペイン（#796）の表示状態/幅を config から復元する。幅が未設定なら既定を使う。
             preview_visible: config.window.preview_visible,
             preview_width_px: config
                 .window
                 .preview_width
-                .unwrap_or(LayoutState::default().preview_width_px),
+                .unwrap_or(layout_defaults.preview_width_px),
             ..Default::default()
         };
 

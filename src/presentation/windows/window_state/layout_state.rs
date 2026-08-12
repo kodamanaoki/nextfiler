@@ -3,8 +3,10 @@ use crate::application::preview::{PreviewTarget, TextEncoding};
 use crate::presentation::windows::window_state::FocusedPane;
 
 pub struct LayoutState {
+    /// 2 ペインの分割比（コンテンツ幅に対する比率）。`window.splitter_pos` へ永続化する。
     pub pane_splitter_pos: f32,
     pub is_dragging_pane_splitter: bool,
+    /// ツリービューの幅（作業幅に対する比率）。`window.tree_splitter_pos` へ永続化する（#1420）。
     pub tree_splitter_pos: f32,
     pub is_dragging_tree_splitter: bool,
     pub show_tree_view: bool,
@@ -99,7 +101,9 @@ impl Default for LayoutState {
         Self {
             pane_splitter_pos: 0.5,
             is_dragging_pane_splitter: false,
-            tree_splitter_pos: 0.2,
+            // 起動時のツリー幅（#1420 以前は `initialization.rs` にも 0.25 がべた書きされていて
+            // ここの 0.2 と食い違っていた）。config 未設定時の落とし先はこの 1 箇所だけにする。
+            tree_splitter_pos: 0.25,
             is_dragging_tree_splitter: false,
             show_tree_view: false,
             last_focused_pane: FocusedPane::ListView,
@@ -114,5 +118,100 @@ impl Default for LayoutState {
             preview_encoding_override: None,
             preview_shown: None,
         }
+    }
+}
+
+/// config から読み出した splitter の分割比を、**ドラッグで作れるのと同じ範囲**へ丸める（#1420）。
+///
+/// - 未設定（`None`）は `default` をそのまま使う。
+/// - 非有限値（`NaN` / `±inf`）も `default` へ落とす。`f32::clamp` は `NaN` をそのまま返し、
+///   比率が `NaN` のままだと幅の計算が `0` へ潰れてツリーが消えるため、ここで止める。
+/// - それ以外は `min..=max` へクランプする。config.toml は手で編集できるので、
+///   `tree_splitter_pos = 5.0` のような値でも一覧が消えない状態にしておく。
+pub fn sanitize_splitter_pos(saved: Option<f32>, default: f32, min: f32, max: f32) -> f32 {
+    match saved {
+        Some(v) if v.is_finite() => v.clamp(min, max),
+        _ => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::constants::layout;
+
+    /// ツリー幅の復元がドラッグと同じ範囲へ収まる（#1420）。
+    ///
+    /// 範囲を `main_window_layout` のドラッグ側とこの復元側で別々に持つと、片方だけ動かした
+    /// ときに「手で config を書けばドラッグでは作れない比率にできる」状態ができるため、
+    /// 同じ定数を見ていることをここで押さえる。
+    #[test]
+    fn tree_splitter_pos_is_restored_within_the_drag_range() {
+        let d = LayoutState::default().tree_splitter_pos;
+        let call = |saved| {
+            sanitize_splitter_pos(
+                saved,
+                d,
+                layout::TREE_SPLITTER_MIN,
+                layout::TREE_SPLITTER_MAX,
+            )
+        };
+
+        assert_eq!(call(None), d, "未設定は既定へ");
+        assert_eq!(call(Some(0.4)), 0.4, "範囲内はそのまま");
+        assert_eq!(
+            call(Some(layout::TREE_SPLITTER_MIN)),
+            layout::TREE_SPLITTER_MIN,
+            "下限ちょうどは通す"
+        );
+        assert_eq!(
+            call(Some(layout::TREE_SPLITTER_MAX)),
+            layout::TREE_SPLITTER_MAX,
+            "上限ちょうどは通す"
+        );
+        assert_eq!(
+            call(Some(5.0)),
+            layout::TREE_SPLITTER_MAX,
+            "手で書いた過大値は上限へ丸める（一覧が消えない）"
+        );
+        assert_eq!(
+            call(Some(-1.0)),
+            layout::TREE_SPLITTER_MIN,
+            "負値は下限へ丸める"
+        );
+    }
+
+    /// 非有限値は既定へ落とす。`f32::clamp` は `NaN` をそのまま返すため、クランプだけでは
+    /// 素通りして幅の計算が 0 へ潰れる（`NaN as i32` は 0）。
+    #[test]
+    fn non_finite_splitter_pos_falls_back_to_the_default() {
+        let d = 0.25;
+        let call = |saved| sanitize_splitter_pos(saved, d, 0.1, 0.5);
+
+        assert_eq!(call(Some(f32::NAN)), d, "NaN は既定へ");
+        assert_eq!(call(Some(f32::INFINITY)), d, "+inf は既定へ");
+        assert_eq!(call(Some(f32::NEG_INFINITY)), d, "-inf は既定へ");
+    }
+
+    /// ペイン分割比も同じ器を通す（#1420）。ツリーとは範囲が違う（0.1〜0.9）ことを押さえる。
+    #[test]
+    fn pane_splitter_pos_uses_its_own_range() {
+        let d = LayoutState::default().pane_splitter_pos;
+        let call = |saved| {
+            sanitize_splitter_pos(
+                saved,
+                d,
+                layout::PANE_SPLITTER_MIN,
+                layout::PANE_SPLITTER_MAX,
+            )
+        };
+
+        assert_eq!(call(None), 0.5, "未設定は 0.5");
+        assert_eq!(
+            call(Some(0.8)),
+            0.8,
+            "ツリーの上限 0.5 を超えてもペインでは通る"
+        );
+        assert_eq!(call(Some(5.0)), layout::PANE_SPLITTER_MAX, "過大値は上限へ");
     }
 }

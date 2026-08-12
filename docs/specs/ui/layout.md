@@ -10,7 +10,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | --- | --- | --- | --- |
 | ペイン | 1 ペイン | `1` / `2`（左右 2 分割） | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示」 |
 | タブ | 各ペインに 1 枚 | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs`（ローカルパスのみ） |
-| ツリービュー | **表示** | `3` / 表示メニュー「フォルダツリー」 | `window.show_tree_view`（既定 `true`）・設定ダイアログ「表示」 |
+| ツリービュー | **表示** | `3` / 表示メニュー「フォルダツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示」 |
 | プレビューペイン | 非表示 | `F3` / 表示メニュー「プレビュー」 | `window.preview_visible`（既定 `false`）・`window.preview_width` |
 
 - ペイン分割・ツリー表示は設定ダイアログの「表示」カテゴリからも切り替えられます
@@ -112,11 +112,15 @@ Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を塗ら
 1. **プレビューペイン**（右端）: 表示 ON のときだけ幅を取る。既定幅 320 論理 px、下限 220 論理 px、
    上限はクライアント幅の 70%。ウィンドウ幅に対して毎回再クランプするため、保存幅が広すぎても
    ツリー／一覧が消えません（#796）。
-2. **ツリービュー**（左端）: 残り幅（作業幅）の `tree_splitter_pos`（起動時 0.25、ドラッグ時は
-   0.1〜0.5 にクランプ）。ツリー幅は config に保存されないため、**毎回 0.25 で立ち上がります**
-   （`window_state/initialization.rs` が `LayoutState` 構築時に固定値を入れる）。
+2. **ツリービュー**（左端）: 残り幅（作業幅）の `tree_splitter_pos`（`window.tree_splitter_pos`、
+   未設定なら 0.25。0.1〜0.5 にクランプ）。config へ保存されます（#1420）。
 3. **ペイン**: 残りの領域。2 ペイン時は `pane_splitter_pos`（`window.splitter_pos`、未設定なら
-   0.5。ドラッグ時は 0.1〜0.9 にクランプ）で左右に分けます。こちらは config へ保存されます。
+   0.5。0.1〜0.9 にクランプ）で左右に分けます。こちらも config へ保存されます。
+
+いずれの分割比も、**ドラッグ時のクランプと config からの復元が同じ範囲**を共有します
+（`constants::layout` の `TREE_SPLITTER_MIN/MAX` / `PANE_SPLITTER_MIN/MAX`）。config.toml を手で
+編集して範囲外の値や非数を書いても、起動時に丸められる（非有限値は既定へ戻す）ため、ツリーや
+一覧が消えて splitter を掴めなくなることはありません。
 
 各ペインの内側は上から**タブ列**（`TAB_CONTROL_HEIGHT` ＝ 32）、その下が**リストビュー**です。
 タブ列はタブが 1 枚でも常に表示されます。
