@@ -377,6 +377,15 @@ impl ShellActionFileSystem for ShellFileSystem {
         // 実体はローカル FS と共有する純粋なパスベース処理（IContextMenu の undelete verb, #563）。
         crate::infrastructure::local_filesystem::shell_action::restore_items(paths, window)
     }
+
+    fn restore_all_items(&self, window: Option<isize>) -> Result<(), AppError> {
+        // 対象はごみ箱そのもので、この FS が今どこを開いているかには依らない（#1326）。
+        crate::infrastructure::local_filesystem::shell_action::restore_all_items(window)
+    }
+
+    fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError> {
+        crate::infrastructure::local_filesystem::shell_action::empty_recycle_bin(window)
+    }
 }
 
 /// 実際のシェル名前空間を叩くテスト（#1572）。

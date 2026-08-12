@@ -296,6 +296,18 @@ dispatch_commands! {
         FileOperationController::handle_restore_items(state, window);
     }
 
+    menu::IDM_EDIT_RESTORE_ALL => {
+        FileOperationController::handle_restore_all_items(state, window);
+    }
+
+    menu::IDM_EDIT_EMPTY_RECYCLE_BIN => {
+        FileOperationController::handle_empty_recycle_bin(state, window);
+    }
+
+    menu::IDM_GO_RECYCLE_BIN => {
+        FileOperationController::handle_go_recycle_bin(state, window);
+    }
+
     menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG => {
         let manager = state.services.registered_folder_manager.clone();
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();

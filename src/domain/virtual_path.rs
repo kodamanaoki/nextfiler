@@ -26,6 +26,14 @@ pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_dis
 /// 解析される（あるいはその逆）ため、この 2 者は必ずここを共有する。
 const ARCHIVE_URL_PREFIX: &str = "archive://";
 
+/// ごみ箱（Recycle Bin）シェル名前空間のパース名（`CLSID_RecycleBin`）。
+///
+/// ツリーのごみ箱ノード（`main_window_initializer`）・シェル API へ渡す解析名
+/// （`local_filesystem::shell_action`）・「いまごみ箱を開いているか」の判定
+/// （[`VirtualPath::is_recycle_bin`]）が**同じ 1 つの文字列**を見るための単一定義。
+/// 以前は 3 箇所に GUID リテラルが散っていた（#1326）。
+pub const RECYCLE_BIN_PARSING_NAME: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
 #[derive(Debug, Clone)]
@@ -433,6 +441,15 @@ impl VirtualPath {
     /// Shell関連かどうか
     pub fn is_shell(&self) -> bool {
         matches!(self, Self::Shell(_))
+    }
+
+    /// ごみ箱（シェル名前空間）またはその配下かどうか（#1326）。
+    ///
+    /// ごみ箱に入ったフォルダーの中へも降りられるため、ルートの一致ではなく**含む**で見る。
+    /// 解析名の GUID は Shell が大文字で返すが、config から復元したパスなど小文字で来る
+    /// 経路もあるので大文字化して比較する。
+    pub fn is_recycle_bin(&self) -> bool {
+        matches!(self, Self::Shell(s) if s.to_ascii_uppercase().contains(RECYCLE_BIN_PARSING_NAME))
     }
 
     /// SharePoint関連かどうか

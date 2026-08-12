@@ -557,6 +557,29 @@ impl FileJob for RestoreItemsJob {
     }
 }
 
+/// ごみ箱の全項目を元のパスへ復元するジョブ（#1326）。
+///
+/// [`RestoreItemsJob`] と分けているのは対象の決め方が違うため——あちらは削除時に捕捉した
+/// パスの集合、こちらは**実行時点のごみ箱の中身**が対象になる。UI 側で列挙してからパスを
+/// 渡す形にすると、その列挙（実測 3300 件超）が UI スレッドで走る（#1571）。
+pub struct RestoreAllItemsJob {
+    pub fs: Arc<dyn FileSystem>,
+    pub hwnd: Option<isize>,
+}
+
+impl FileJob for RestoreAllItemsJob {
+    fn op_type(&self) -> usize {
+        file_op::RESTORE_ITEMS
+    }
+
+    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+        self.fs
+            .as_shell_actionable()
+            .map(|s| s.restore_all_items(self.hwnd))
+            .unwrap_or_else(|| Err(unsupported_write_err()))
+    }
+}
+
 pub struct CopyJob {
     /// コピー対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
     pub items: Vec<TransferItem>,

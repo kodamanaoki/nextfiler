@@ -185,6 +185,18 @@ define_menu_ids! {
     IDM_EDIT_CUT;
     IDM_EDIT_RESTORE;
 
+    // ===== ごみ箱（#1326）=====
+    //
+    // [`IDM_EDIT_RESTORE`] はごみ箱を開いているときにしか意味を持たないが、そこへ辿り着く
+    // 導線がツリーのごみ箱ノードしか無く、ツリーを隠すと到達できなかった。以下の 3 つで
+    // 「開く → 戻す／空にする」をメニューとコマンドパレットからも通す。
+    /// アクティブペインでごみ箱を開く。既定のキー割当は持たない（#1381）。
+    IDM_GO_RECYCLE_BIN;
+    /// ごみ箱の全項目を元の場所へ戻す。ごみ箱を開いているときだけ有効。
+    IDM_EDIT_RESTORE_ALL;
+    /// ごみ箱を空にする（恒久削除）。確認は OS のダイアログに任せる。
+    IDM_EDIT_EMPTY_RECYCLE_BIN;
+
     // ===== キーボードアクション用コマンド ID（#878）=====
     //
     // 従来キーボードの match で直接コントローラを呼んでいたアクションへ Command ID を付与し、
@@ -545,6 +557,10 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Separator,
             MenuNode::Item(IDM_TOGGLE_REGISTERED_FOLDER),
             MenuNode::Item(IDM_SHOW_REGISTERED_FOLDER_DIALOG),
+            MenuNode::Separator,
+            // ごみ箱を開く（#1326）。移動先を選ぶ項目なのでディレクトリへ置く。ツリーの
+            // ごみ箱ノードと並ぶ 2 本目の入口で、ツリーを隠していても復元へ辿り着ける。
+            MenuNode::Item(IDM_GO_RECYCLE_BIN),
         ],
     },
     MenuSection {
@@ -578,6 +594,12 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_EDIT_DELETE_PERMANENT),
             MenuNode::Item(IDM_EDIT_RENAME),
             MenuNode::Item(IDM_BATCH_RENAME),
+            MenuNode::Separator,
+            // ごみ箱（#1326）。復元・すべて復元はごみ箱を開いている間だけ有効になり、
+            // それ以外では淡色で並ぶ（`apply_menu_enable`）。
+            MenuNode::Item(IDM_EDIT_RESTORE),
+            MenuNode::Item(IDM_EDIT_RESTORE_ALL),
+            MenuNode::Item(IDM_EDIT_EMPTY_RECYCLE_BIN),
             MenuNode::Separator,
             MenuNode::Item(IDM_CLIPBOARD_COPY),
             MenuNode::Item(IDM_CLIPBOARD_CUT),

@@ -537,6 +537,19 @@ pub trait ShellActionFileSystem: Send + Sync {
 
     /// ごみ箱内のアイテムを元のパスへ復元します（IContextMenu 経由）
     fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError>;
+
+    /// ごみ箱の**全項目**を元のパスへ復元します（#1326）。
+    ///
+    /// [`restore_items`](Self::restore_items) と違い復元対象のパスを受け取らない。ごみ箱の
+    /// 列挙そのものが対象の決定なので、一覧ビューに見えている項目（表示フィルタで減りうる）
+    /// ではなく**シェルの列挙結果**を使う。
+    fn restore_all_items(&self, window: Option<isize>) -> Result<(), AppError>;
+
+    /// ごみ箱を空にします（#1326）。
+    ///
+    /// 恒久削除だがアプリ側では確認しない。シェルが件数入りの確認ダイアログと進捗表示を
+    /// 出すため、自前の確認を重ねると同じ問いを 2 回することになる。
+    fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError>;
 }
 
 /// ファイルを外部アプリ／ブラウザで開くための Web URL を提供する能力（#857 / #858）。

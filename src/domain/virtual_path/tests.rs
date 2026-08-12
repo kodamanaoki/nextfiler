@@ -1,3 +1,4 @@
+use super::RECYCLE_BIN_PARSING_NAME;
 use super::VirtualPath;
 use super::normalize_path_buf;
 use super::trim_url_body_trailing_slashes;
@@ -489,6 +490,35 @@ fn test_shell_path_creation_and_display() {
         shell_path.to_canonical_url(),
         "shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
     );
+}
+
+/// ごみ箱判定（#1326）。復元系コマンドの有効条件がこれ 1 つに乗るので、
+/// **ごみ箱に入ったフォルダーの中**（配下）でも真になることまで固定する。
+#[test]
+fn is_recycle_bin_covers_the_bin_and_everything_under_it() {
+    let bin = VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string());
+    assert!(bin.is_recycle_bin());
+    // 削除されたフォルダーの中へ降りても復元はできる。
+    assert!(bin.join("DeletedFolder").is_recycle_bin());
+    // config から読み戻したパスは小文字で来ることがある。
+    assert!(
+        VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_lowercase()).is_recycle_bin(),
+        "GUID の大小文字で判定が変わってはいけない"
+    );
+}
+
+/// ごみ箱**以外**は偽。ここが緩いと、通常フォルダーでも復元がパレットに載る（#1326 の症状）。
+#[test]
+fn is_recycle_bin_rejects_other_locations() {
+    // 別のシェル名前空間（PC）。
+    assert!(
+        !VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string())
+            .is_recycle_bin()
+    );
+    // ローカルの実体パス。`$Recycle.Bin` の実体を開いていてもシェル名前空間ではない
+    // （`undelete` verb を持たないので復元はできない）。
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21")).is_recycle_bin());
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:\work")).is_recycle_bin());
 }
 
 #[test]
