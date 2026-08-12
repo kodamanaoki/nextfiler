@@ -434,7 +434,7 @@ impl DialogState {
                 );
             }
 
-            // 「新規」ボタンの左下に出す（画面座標）。ボタンが取れない場合はダイアログ左上。
+            // 「新規」ボタンの左下に出す（画面座標）。ボタンが取れない場合はダイアログの左下。
             let mut origin = POINT::default();
             let anchor = GetDlgItem(Some(window), ID_BTN_NEW).unwrap_or(window);
             let mut rect = RECT::default();

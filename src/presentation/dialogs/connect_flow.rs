@@ -551,6 +551,11 @@ impl ConnectFlow {
             return None;
         }
 
+        // S3 は identity にアクセスキー ID を含む。`register` は**資格情報から**それを取るので、
+        // 戻り値のプロファイルも同じ導出にする（ダイアログの `access_key_id` フィールドから
+        // 作ると、両者がずれたときに編集の後始末が別の接続を消しにいく）。
+        let access_key_id = result.credential.username().unwrap_or_default().to_string();
+
         if let Err(e) = connections.register(
             &result.host,
             result.port,
@@ -566,7 +571,7 @@ impl ConnectFlow {
             profile: crate::infrastructure::s3_filesystem::endpoint_profile(
                 &result.host,
                 result.port,
-                &result.access_key_id,
+                &access_key_id,
                 result.secure,
             ),
             vpath: VirtualPath::S3 {
