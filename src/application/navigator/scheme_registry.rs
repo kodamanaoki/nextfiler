@@ -761,6 +761,38 @@ mod tests {
         );
     }
 
+    /// 認証待機ダイアログのタイトル・説明はこのラベルで組み立てる（#1515）。`None` を返す
+    /// バリアントがあるとロケール非依存の `brand_name` フォールバックへ落ちるので、全
+    /// `ServiceType` が引けることを担保する。
+    #[test]
+    fn test_service_display_label_covers_all_service_types() {
+        let all = [
+            ServiceType::SharePoint,
+            ServiceType::OneDriveBusiness,
+            ServiceType::OneDrivePersonal,
+            ServiceType::GoogleDrive,
+            ServiceType::Dropbox,
+            ServiceType::Box,
+        ];
+        for service in all {
+            // バリアントを追加するとこの match が非網羅になりコンパイルが落ちる（`all` の
+            // 更新漏れを緑のまま通さないための番人）。
+            match service {
+                ServiceType::SharePoint
+                | ServiceType::OneDriveBusiness
+                | ServiceType::OneDrivePersonal
+                | ServiceType::GoogleDrive
+                | ServiceType::Dropbox
+                | ServiceType::Box => {}
+            }
+            let label = service_display_label(service);
+            assert!(
+                label.as_deref().is_some_and(|l| !l.is_empty()),
+                "{service:?}: 表示ラベルを引けない: {label:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_id_based_only_gdrive_and_box() {
         let id_based: Vec<_> = scheme_descriptors()

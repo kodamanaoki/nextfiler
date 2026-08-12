@@ -13,6 +13,7 @@ impl AuthenticationOrchestrator {
     ///
     /// - `service`: 対象サービス種別。成功時は [`AppMessage::LoginSuccess`]、失敗時は実際の
     ///   [`AppError`] を内包した [`AppMessage::LoginError`] を親ウィンドウへ送る (#687)。
+    ///   待機ダイアログの文言（タイトル・説明）にも渡す (#1515)。
     ///
     /// キャンセル/タイムアウト時は常に [`AppMessage::AuthDialogClosed`] を送る。
     pub fn run_login(
@@ -38,6 +39,7 @@ impl AuthenticationOrchestrator {
             let dialog_completed = AuthWaitDialog::show(
                 HWND(hwnd_raw as _),
                 HFONT(h_font_raw as _),
+                service,
                 move |dialog_hwnd| {
                     let d_hwnd = dialog_hwnd.0 as isize;
                     let t = std::thread::spawn(move || -> Result<AuthToken, AppError> {
