@@ -9,8 +9,6 @@
 //! ここに置いて [`input`](super::input) から参照する。
 
 use super::*;
-use windows::Win32::Foundation::SIZE;
-use windows::Win32::Graphics::Gdi::GetTextExtentPoint32W;
 
 /// 選択・hover バックプレートの配色一式（#682）。行（Detail/Tree）とセル（Grid）で共有する。
 ///
@@ -1676,29 +1674,16 @@ fn draw_name_text(hdc: windows::Win32::Graphics::Gdi::HDC, name: &str, rect: REC
     let fitted = if is_dir {
         None
     } else {
-        crate::presentation::text_ellipsis::fit_with_extension(name, rect.right - rect.left, |s| {
-            text_width(hdc, s)
-        })
+        // 幅は描画と同じ `DrawTextW`（`DT_CALCRECT`）で測る。別の API で測ると丸めがずれ、
+        // 幅ぴったりに組み立てた文字列の末尾——残したはずの拡張子——を `DT_END_ELLIPSIS` が
+        // 食う。`DT_END_ELLIPSIS` は付けたままにして、はみ出しではなく省略へ倒す保険にする。
+        crate::presentation::text_ellipsis::fit_with_extension(
+            name,
+            rect.right - rect.left,
+            |s| unsafe { crate::presentation::text_draw::measure_width(hdc, s) },
+        )
     };
-    // 詰めた文字列にも `DT_END_ELLIPSIS` は付いたまま。実測（`GetTextExtentPoint32W`）と
-    // 描画（`DrawTextW`）で丸めが 1px ずれても、はみ出しではなく省略になる保険。
     draw_text(hdc, fitted.as_deref().unwrap_or(name), rect, false);
-}
-
-/// `hdc` に選択中のフォントで `text` を描いたときの幅（px）。
-///
-/// 空文字列で `GetTextExtentPoint32W` を呼ばないのは `DrawTextW` と同じ理由（#1073）。
-/// 空の `Vec<u16>` はダングリングポインタを渡すことになる。
-fn text_width(hdc: windows::Win32::Graphics::Gdi::HDC, text: &str) -> i32 {
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.is_empty() {
-        return 0;
-    }
-    let mut size = SIZE::default();
-    unsafe {
-        let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
-    }
-    size.cx
 }
 
 /// 1 セルのテキストを単一行・垂直中央・末尾省略で描く。
