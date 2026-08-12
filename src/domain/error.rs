@@ -164,6 +164,25 @@ pub enum AppError {
     #[error("Overwrite is not supported for: {0}")]
     OverwriteUnsupported(String),
 
+    /// シェル名前空間の項目が**列挙に対応していない**（#1572）。`0` は表示名（取れなければ解析名）。
+    ///
+    /// シェルには「解析名としては解決できるのに、列挙ハンドラへバインドできない」項目がある。
+    /// 実測（開発機・2026-08-12）:
+    ///
+    /// - `::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}`（スタートメニュー用の「コントロール パネル」）
+    ///   と一部のコントロールパネルアプレット（「インターネット オプション」等） → `0x80070490`
+    /// - `.lnk` / `.url` などのファイル項目 → `0x80004005`
+    ///
+    /// [`AppError::Io`] と分けるのは、**これが入出力の失敗ではなく非対応**だから。生の COM
+    /// メッセージ（"Failed to bind to enum handler: 要素が見つかりません。 (0x80070490)"）を
+    /// モーダルで見せても利用者の次の一手にはつながらない。戻れば済むのでトースト
+    /// （`Recoverable`）にし、HRESULT は診断用にログへ残す。
+    ///
+    /// なお `BHID_SFObject` → `IShellFolder::EnumObjects` の別経路でも結果は変わらない
+    /// （実測でデスクトップ配下 120 件超の可否・件数が両経路で完全一致）。
+    #[error("Shell location cannot be listed: {0}")]
+    ShellEnumUnsupported(String),
+
     /// 外部アプリ（デスクトップ Office / 既定ブラウザ）の起動に失敗した（#857）。
     /// 文字列は起動しようとした URI スキーム（`ms-excel` 等）。スキーム未登録＝
     /// 対象アプリ未インストールが主因のため、操作はブロックせずトーストで知らせる。
@@ -244,6 +263,7 @@ impl AppError {
             AppError::Unsupported => "error-unsupported",
             AppError::SearchUnsupported(_) => "error-search-unsupported",
             AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
+            AppError::ShellEnumUnsupported(_) => "error-shell-enum-unsupported",
             AppError::ExternalOpenFailed(_) => "error-external-open",
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
@@ -292,6 +312,7 @@ impl AppError {
             AppError::Unsupported => vec![],
             AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone())],
+            AppError::ShellEnumUnsupported(name) => vec![("name", name.clone())],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
             AppError::ExternalOpenUnavailable => vec![],
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone())],
@@ -315,6 +336,7 @@ impl AppError {
             | AppError::Unsupported
             | AppError::SearchUnsupported(_)
             | AppError::OverwriteUnsupported(_)
+            | AppError::ShellEnumUnsupported(_)
             | AppError::ExternalOpenFailed(_)
             | AppError::ExternalOpenUnavailable
             | AppError::ShortcutTargetNotFound(_)
@@ -349,6 +371,11 @@ mod tests {
             ErrorSeverity::Recoverable
         );
         assert_eq!(AppError::Unsupported.severity(), ErrorSeverity::Recoverable);
+        // 列挙に対応しないシェル項目（#1572）。戻れば済むのでモーダルで止めない。
+        assert_eq!(
+            AppError::ShellEnumUnsupported("コントロール パネル".into()).severity(),
+            ErrorSeverity::Recoverable
+        );
     }
 
     #[test]
@@ -403,6 +430,11 @@ mod tests {
         assert_eq!(
             AppError::UnsupportedUrl("https://example.com/x".into()).message_args(),
             vec![("url", "https://example.com/x".to_string())]
+        );
+        // 列挙非対応のシェル項目は表示名を `name` へ差し込む（#1572）。
+        assert_eq!(
+            AppError::ShellEnumUnsupported("コントロール パネル".into()).message_args(),
+            vec![("name", "コントロール パネル".to_string())]
         );
         // 引数を取らないバリアントは空。
         assert!(AppError::OperationCancelled.message_args().is_empty());

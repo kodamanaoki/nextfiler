@@ -119,8 +119,9 @@ impl FileSystem for ShellFileSystem {
 
         // SAFETY: `wide_path` は null 終端 UTF-16 文字列。Shell API
         //         （SHCreateItemFromParsingName, BindToHandler, Next, GetDisplayName）は
-        //         COM 初期化済みスレッドで呼ぶ必要があり、本アプリのメインスレッドは
-        //         起動時に CoInitializeEx で初期化している。
+        //         COM 初期化済みスレッドで呼ぶ必要がある。列挙はジョブのワーカースレッドで
+        //         走るが、そこは `ComScope` で STA 初期化済み（`JobManager` が各スレッドで
+        //         取得する）。UI スレッドから直接呼ばれる場合も起動時に初期化済み。
         //         各 GetDisplayName が返す PWSTR は pwstr_to_string に渡し、
         //         解放まで一括して安全に処理する。
         unsafe {
@@ -129,12 +130,26 @@ impl FileSystem for ShellFileSystem {
                     AppError::PathNotFound(format!("Failed to parse shell path: {}", e))
                 })?;
 
+            // 列挙ハンドラへバインドできない項目がある（#1572）。**`BHID_SFObject` →
+            // `IShellFolder::EnumObjects` へ切り替えても結果は変わらない**——デスクトップ配下
+            // 120 件超で両経路の可否と件数が完全に一致し、片方だけ通る名前空間は 1 件も
+            // 無かった（実測 2026-08-12）。だから第 2 経路は持たず、ここで非対応と決める。
+            //
+            // 生の COM メッセージは利用者の次の一手にならないので `AppError::Io` では包まず、
+            // 表示名だけを載せた `ShellEnumUnsupported`（トースト）にする。HRESULT は診断用に
+            // ログへ残す。
             let enum_items: IEnumShellItems =
                 item.BindToHandler(None, &BHID_EnumItems).map_err(|e| {
-                    AppError::Io(std::io::Error::other(format!(
-                        "Failed to bind to enum handler: {}",
-                        e
-                    )))
+                    log::warn!(
+                        "BindToHandler(BHID_EnumItems) failed for {}: {} (0x{:08X})",
+                        path_str,
+                        e.message(),
+                        e.code().0
+                    );
+                    AppError::ShellEnumUnsupported(
+                        self.get_display_name_of_item(&item)
+                            .unwrap_or_else(|| path_str.to_string()),
+                    )
                 })?;
 
             let mut items = Vec::new();
@@ -361,6 +376,76 @@ impl ShellActionFileSystem for ShellFileSystem {
     fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError> {
         // 実体はローカル FS と共有する純粋なパスベース処理（IContextMenu の undelete verb, #563）。
         crate::infrastructure::local_filesystem::shell_action::restore_items(paths, window)
+    }
+}
+
+/// 実際のシェル名前空間を叩くテスト（#1572）。
+///
+/// この FS の列挙経路（`SHCreateItemFromParsingName` → `BindToHandler` → `Next`）は、
+/// 従来ひとつもテストで踏まれていなかった。#1564 も #1572 も、実機で直接 API を叩くまで
+/// 何が起きているか分からなかったのはそのため。ここで踏むのは COM の実装なので、
+/// **どの Windows にもある名前空間**（PC）と、**名前空間に依存しない失敗**（通常ファイル・
+/// 実在しない CLSID）だけを対象にする。
+#[cfg(test)]
+mod live_shell_tests {
+    use super::*;
+    use crate::domain::file_system::collect_directory;
+    use crate::infrastructure::com_scope::ComScope;
+
+    /// PC（`::{20D04FE0-...}`）。ドライブが 1 つも無い Windows は無いので必ず 1 件以上返る。
+    const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+
+    /// #1572 の起票時に「列挙できない」とされていた文字列。**シェルに存在しない CLSID** で、
+    /// `SHCreateItemFromParsingName` が `E_INVALIDARG` で失敗する（＝列挙ハンドラの手前で
+    /// 終わる）。本物のコントロールパネルは `::{26EE0668-A00A-44D7-9371-BEB064C98683}` で、
+    /// そちらは 9 件を普通に列挙できる。実在しない解析名がテスト fixture に混ざっていると、
+    /// この取り違えが再発する（→ `filesystem_router.rs` の fixture コメント）。
+    const NONEXISTENT_CLSID: &str = "::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}";
+
+    #[test]
+    fn this_pc_enumerates_at_least_one_drive() {
+        let _com = ComScope::new();
+        let items = collect_directory(&ShellFileSystem::new(), Path::new(THIS_PC))
+            .expect("PC は列挙できる");
+        assert!(!items.is_empty(), "PC の子（ドライブ）が 1 件も返らない");
+    }
+
+    #[test]
+    fn plain_file_is_reported_as_not_enumerable() {
+        let _com = ComScope::new();
+        // 通常ファイルは `IShellItem` としては解析できるが、列挙ハンドラへはバインドできない
+        // （実測 0x80004005）。生の COM メッセージを載せた `Io` ではなく、非対応として扱う。
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("not_a_folder.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        let err =
+            collect_directory(&ShellFileSystem::new(), &file).expect_err("ファイルは列挙できない");
+        assert!(
+            matches!(err, AppError::ShellEnumUnsupported(_)),
+            "非対応として扱う（得られたのは {err:?}）"
+        );
+        // 文言に載るのは表示名。解析名（フルパス）をそのまま出さない。
+        let AppError::ShellEnumUnsupported(name) = err else {
+            unreachable!()
+        };
+        assert_eq!(name, "not_a_folder.txt");
+    }
+
+    #[test]
+    fn nonexistent_clsid_fails_at_parse_not_at_enumeration() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+        let path = Path::new(NONEXISTENT_CLSID);
+
+        assert!(!fs.exists(path), "存在しない CLSID は exists() が false");
+        let err = collect_directory(&fs, path).expect_err("列挙できない");
+        // 列挙ハンドラのバインド失敗（`ShellEnumUnsupported`）ではなく、解析名の解決で終わる。
+        // #1572 の起票時の切り分け（「解析は成功するのにバインドだけ失敗する」）はここで否定される。
+        assert!(
+            matches!(err, AppError::PathNotFound(_)),
+            "解析名の解決で失敗する（得られたのは {err:?}）"
+        );
     }
 }
 
