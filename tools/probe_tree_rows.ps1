@@ -35,6 +35,12 @@
     対象にするツリーの表示行（0 始まり）。負値は末尾からの指定で、既定の -1 は最終行
     （＝ツリー最後のルートであるごみ箱。src/presentation/windows/main_window_initializer.rs）。
 
+.PARAMETER TreeLevel
+    対象行の階層（0 = トップレベルのルート）。展開トグル glyph の x はこの値だけ右へずれるため、
+    `-Expand click` では**必ず対象行の実際の階層に合わせる**こと。起動直後のツリーにも
+    ピン留め・ドライブ・クラウド・WSL の配下（level 1）が展開済みで並んでいる。値がずれると
+    glyph の外を押すことになり、展開ではなく行の選択＋ナビゲーションになる。
+
 .PARAMETER Expand
     none  … 座標と行数を出すだけ（既定）
     keys  … ツリーへフォーカスを移し Home/End+↓ で対象行へ、→ で展開する
@@ -75,6 +81,7 @@ param(
     [string]$StartPath,
     [int]$AttachPid = 0,
     [int]$TreeRow = -1,
+    [int]$TreeLevel = 0,
     [ValidateSet('none', 'keys', 'click')][string]$Expand = 'none',
     [int]$ExpandWaitSec = 60,
     [string]$Capture,
@@ -374,24 +381,29 @@ try {
         throw "TreeRow=$TreeRow は範囲外 (rows=$($before.Rows))"
     }
 
-    # 展開トグル glyph の矩形（level 0 を仮定。level>0 なら left に level*indent_per_level を足す）
-    #   left = col_x(0) + CELL_PADDING + indent      ※ CELL_PADDING は DPI スケールされない
+    # 展開トグル glyph の矩形。x は階層に依存する（`click_in_expander` は行の `roles.level` を
+    # `indent_x()` へ渡す）ので、対象行の階層を `-TreeLevel` で必ず合わせること。ずれると
+    # glyph の外＝行本体を押すことになり、展開ではなく選択＋ナビゲーションになる。
+    #   left = col_x(0) + CELL_PADDING + level * indent_per_level  ※ CELL_PADDING は DPI 非スケール
     #   top  = row_y + (row_h - glyph) / 2
+    $indent = $TreeLevel * $indentPer
     $rowY = $TREE_HEADER_H + $rowIndex * $rowH - $before.NPos
-    $glyphL = 0 + $CELL_PADDING
+    $glyphL = 0 + $CELL_PADDING + $indent
     $glyphT = $rowY + [int](($rowH - $glyph) / 2)
     $glyphCx = $glyphL + [int]($glyph / 2)
     $glyphCy = $glyphT + [int]($glyph / 2)
 
     Write-Output "--- target row ---"
-    Write-Output "row_index=$rowIndex row_y_client=$rowY row_center_client=($([int]($rowH/2)),$($rowY + [int]($rowH/2)))"
+    Write-Output "row_index=$rowIndex tree_level=$TreeLevel indent=$indent"
+    Write-Output "row_y_client=$rowY row_center_client=($($indent + [int]($rowH/2)),$($rowY + [int]($rowH/2)))"
     Write-Output "expander_rect_client=($glyphL,$glyphT)-($($glyphL+$glyph),$($glyphT+$glyph)) center=($glyphCx,$glyphCy)"
     # 検算用: 同じ点を画像座標へ写す（キャプチャと突き合わせられる）
     $p = New-Object NfProbe+POINT; $p.X = $glyphCx; $p.Y = $glyphCy
     [void][NfProbe]::ClientToScreen($treeHwnd, [ref]$p)
     Write-Output ("expander_center_screen=($($p.X),$($p.Y)) image=({0},{1})" -f ($p.X - $wr.L), ($p.Y - $wr.T))
 
-    if ($addr) { Write-Output "address_before=$([NfProbe]::TextOf($addr.Hwnd))" }
+    $addrBefore = if ($addr) { [NfProbe]::TextOf($addr.Hwnd) } else { $null }
+    if ($addr) { Write-Output "address_before=$addrBefore" }
     if ($status) { Write-Output "status_before=$([NfProbe]::TextOf($status.Hwnd))" }
 
     # --- 展開 ---------------------------------------------------------------
@@ -433,6 +445,20 @@ try {
         $after = Get-TreeRowCount $treeHwnd $rowH
         Write-Output "rows_after=$($after.Rows) (nMax=$($after.NMax) nPos=$($after.NPos))"
         Write-Output "rows_delta=$($after.Rows - $before.Rows)"
+
+        # 座標クリックで glyph を外すと、無反応にはならず**行本体のクリック**になる。行本体は
+        # 選択＋ナビゲーションで、ナビゲーション追随（sync_tree_with_current_path）が同じノードを
+        # 展開するため、**行数だけ見ると成功と見分けが付かない**（実測）。
+        # トグルのクリックは選択を動かさない（on_tree_toggle の select=false）ので、
+        # **アドレスバーが変わっていないこと**が「glyph に当たった」の判定条件になる。
+        if ($Expand -eq 'click' -and $addr) {
+            $addrNow = [NfProbe]::TextOf($addr.Hwnd)
+            Write-Output "address_after=$addrNow"
+            if ($addrNow -ne $addrBefore) {
+                Write-Output "WARNING: glyph を外して行本体をクリックした（address: $addrBefore -> $addrNow）。"
+                Write-Output "         行数が増えていてもトグルは押せていない。-TreeLevel を対象行の階層に合わせる。"
+            }
+        }
 
         # OS 側の件数は「アプリを測ったのと同じ瞬間」に採る。ごみ箱は分単位で増減するので、
         # 別々に採った数字を比べると一致しないのが正常な状態でも不一致に見える。
