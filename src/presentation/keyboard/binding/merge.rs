@@ -218,6 +218,19 @@ mod tests {
         );
     }
 
+    /// `F11` を拾い直せること（#1531 の移行手段）。プレビューを `F3` へ一本化した際に `F11` は
+    /// 予約からも既定束縛からも外れたので、従来の手癖で使いたい利用者は 1 行書けば戻せる。
+    /// 予約のままだとこの上書きは `is_reserved` に弾かれて表へ入らない。
+    #[test]
+    fn f11_can_be_rebound_to_preview() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
+        let table = build_effective(&config_with(&[("F11", "preview")]));
+        assert_eq!(
+            command_for_in(&table, Chord::plain(VK_F11.0), Scope::List),
+            Some(menu::IDM_VIEW_PREVIEW)
+        );
+    }
+
     #[test]
     fn override_replaces_existing_chord_meaning() {
         // K を new_file へ差し替える。K→new_folder は消え、K→new_file になる。
@@ -331,14 +344,12 @@ mod tests {
 
     #[test]
     fn global_handler_keys_are_rejected() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
-        // F11（プレビュー）・Shift+Q（クラウド管理）は GlobalKeyHandler がテーブルを
-        // 経由せず握るため予約。割当は無視される。
-        let table = build_effective(&config_with(&[("F11", "delete"), ("Shift+Q", "copy")]));
-        assert_eq!(
-            command_for_in(&table, Chord::plain(VK_F11.0), Scope::List),
-            None
-        );
+        // Shift+Q（クラウド管理）は GlobalKeyHandler がテーブルを経由せず握るため予約。
+        // 割当は無視される。
+        let table = build_effective(&config_with(&[("Shift+Q", "copy")]));
+        // 実効表そのものに Shift+Q の行が入らないことを見る（`command_for_in` は未束縛の修飾
+        // 付き chord を単独キーへフォールバックさせるので、引き当て結果では判定できない）。
+        assert!(!table.iter().any(|b| b.chord == Chord::shift(KEY_Q)));
         // 単独 Q（登録フォルダートグル）の既定は不変。
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_Q), Scope::List),

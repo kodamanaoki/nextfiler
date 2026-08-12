@@ -5,7 +5,7 @@
 //! [`crate::application::preview`] / [`crate::infrastructure::preview_resolver`] が非同期で行い、
 //! ここへは UI スレッドが解決済みの [`PreviewContent`] を [`PreviewHost::set_content`] で渡す。
 //!
-//! サイドペイン（#796）・Quick Look（#40）はこのホストを埋め込んで使う共通土台。呼び出し側から
+//! サイドペイン（#796）が埋め込んで使う土台。呼び出し側から
 //! 配置矩形（[`PreviewHost::set_bounds`]）と表示/非表示（[`PreviewHost::set_visible`]）を受け取り、
 //! 自前の子ウィンドウ（`WM_PAINT`）で描画する（`toast_notification` と同じ所有ウィンドウ方式）。
 
@@ -549,9 +549,9 @@ unsafe extern "system" fn preview_wnd_proc(
                 // 画像や IPreviewHandler の表示中に文字コードのメニューが出ても選べる操作が無い。
                 //
                 // ホストは `WindowState` を持たないので、実処理はメインウィンドウのコマンド経路へ
-                // 委ねる。送り先を `GA_ROOTOWNER` で辿るのは、Quick Look（#40）側のホストが
-                // **オーナー付きポップアップの子**で、親だけを辿ってもメインウィンドウに着かない
-                // ため（右ペインのホストはメインウィンドウの直接の子）。
+                // 委ねる。右ペインのホストはメインウィンドウの直接の子なので `GA_ROOT` でも足りるが、
+                // オーナー付きポップアップへ埋め込まれても着けるよう `GA_ROOTOWNER` で辿る
+                // （#1531 まで Quick Look がその形で、親だけを辿るとメインウィンドウに着かなかった）。
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
                 if !state_ptr.is_null() && matches!((*state_ptr).content, PreviewContent::Text(_)) {
                     let target = GetAncestor(hwnd, GA_ROOTOWNER);

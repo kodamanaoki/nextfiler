@@ -11,7 +11,6 @@ pub mod omnibar;
 pub mod pane;
 pub mod popup_menu;
 pub mod preview_host;
-pub mod quick_look_window;
 pub mod specs;
 pub mod status_bar;
 pub mod tab_control;

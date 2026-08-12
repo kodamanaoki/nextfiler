@@ -9,15 +9,14 @@
 //! 内容プレビューの下に詳細情報（名前/種類/サイズ/更新日時/属性）を併記する。複数選択・非選択は
 //! ダイジェスト/フォルダー情報を表示する。
 //!
-//! ## 描画先は 1 つ（#40）
+//! ## 表示面は右ペインだけ（#1531）
 //!
-//! 表示面は右ペインのほかに Quick Look ポップアップ（[`QuickLookController`]）があるが、両方へ
-//! 同時に描くことはせず、**Quick Look が開いていればそちらだけへ描く**（[`Self::target_host`]）。
-//! [`PreviewContent`] は画像の DIB ハンドルや IPreviewHandler の一時ディレクトリ guard を
-//! 所有していて複製できず、2 面へ配るには生成ジョブを 2 本走らせるしかないため。休止した右ペインには
-//! 代わりに「Quick Look に表示中」の断りを出し、Quick Look を閉じた時点で現在の選択から復帰させる。
-//!
-//! [`QuickLookController`]: super::QuickLookController
+//! かつては Quick Look ポップアップ（#40）という第 2 の器があり、開いている間はそちらへ描いて右ペインを
+//! 休止させていた（[`PreviewContent`] は画像の DIB ハンドルや IPreviewHandler の一時ディレクトリ
+//! guard を所有していて複製できず、2 面へ同時に配れないため）。**器が 2 つあっても内容の生成元は
+//! ここ 1 つだけで、差は器だけだった**ので、#1531 で右ペインへ一本化した。描画先の切り替え・休止の
+//! 断り・復帰処理はまとめて無くなり、生成した内容の宛先は
+//! `ui_components.preview_host` 一択になっている。
 
 use crate::application::preview::{
     self, DecodeOptions, MetaReason, PreviewRequest, PreviewResult, PreviewText, TextEncoding,
@@ -47,18 +46,12 @@ impl PreviewController {
 
         if now_on {
             Self::ensure_host(state, window);
-        } else if state.ui.ui_components.quick_look.is_none() {
-            // Quick Look（#40）が開いている間は描画先がそちらに残るので、生成中ジョブは止めない。
+        } else {
             Self::cancel_in_flight(state);
         }
         Self::relayout(state, window);
         if now_on {
-            if state.ui.ui_components.quick_look.is_some() {
-                // 描画先は Quick Look 側なので、開いたばかりの右ペインには休止の断りを出す（#40）。
-                Self::show_side_pane_standby(state);
-            } else {
-                Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
-            }
+            Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
         }
     }
 
@@ -138,8 +131,7 @@ impl PreviewController {
     fn show_file(state: &mut WindowState, pane_index: usize, item: FileItem) {
         // 詳細情報は選択項目から即座に組み立てられる（UI ブロックなし）。内容とは独立に表示する。
         let details = Self::build_details(&item);
-        Self::set_quick_look_title(state, &item.name);
-        if let Some(host) = Self::target_host(state) {
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_details(Some(details));
         }
 
@@ -187,8 +179,7 @@ impl PreviewController {
             count = count.to_string(),
             size = format_size(total)
         );
-        Self::set_quick_look_title(state, &msg);
-        if let Some(host) = Self::target_host(state) {
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_details(None);
             host.set_content(PreviewContent::Message(msg));
         }
@@ -234,8 +225,7 @@ impl PreviewController {
             ];
             (title, icon_path, lines)
         };
-        Self::set_quick_look_title(state, &title);
-        if let Some(host) = Self::target_host(state) {
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_details(None);
             host.set_content(PreviewContent::Meta {
                 icon_path,
@@ -349,7 +339,7 @@ impl PreviewController {
         }
         Self::forget_text_source(state);
         let content = Self::map_result(payload.result);
-        if let Some(host) = Self::target_host(state) {
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_content(content);
         }
     }
@@ -364,9 +354,9 @@ impl PreviewController {
     pub fn open_encoding_menu(state: &mut WindowState, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        // 描画先が 1 つも無い（右ペイン非表示かつ Quick Look も閉じている）なら、復号元が残って
-        // いても指定のしようがない。ペインを閉じても `preview_text_source` はそのままなので、
-        // ここを見ないと「メニューは開くのに何も起きない」になる。
+        // 右ペインが非表示なら、復号元が残っていても指定のしようがない。ペインを閉じても
+        // `preview_text_source` はそのままなので、ここを見ないと「メニューは開くのに何も
+        // 起きない」になる。
         let source = Self::is_active(state)
             .then(|| state.ui.layout_state.preview_text_source.clone())
             .flatten();
@@ -460,7 +450,11 @@ impl PreviewController {
         use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
         let offset = state.ui.theme_state.theme.scale(8);
-        let target = Self::target_host(state)
+        let target = state
+            .ui
+            .ui_components
+            .preview_host
+            .as_mut()
             .map(|host| host.hwnd())
             .filter(|hwnd| !hwnd.0.is_null())
             .unwrap_or(window);
@@ -500,7 +494,7 @@ impl PreviewController {
     fn show_text(state: &mut WindowState, text: PreviewText) {
         let encoding = text.encoding;
         let body = Self::text_body(text);
-        if let Some(host) = Self::target_host(state) {
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_content(PreviewContent::Text(body));
             host.upsert_detail_row(
                 crate::fl!("preview-details-encoding"),
@@ -519,54 +513,15 @@ impl PreviewController {
     /// プレビュー表示中に選択が消えた/フォルダー移動した等でクリアする。詳細ストリップも消す。
     pub fn clear(state: &mut WindowState) {
         Self::invalidate(state);
-        if let Some(host) = Self::target_host(state) {
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_details(None);
         }
         Self::show_message(state, crate::fl!("preview-empty"));
     }
 
-    /// プレビュー内容の生成が要るか。右ペインが可視、または Quick Look（#40）が開いているとき。
+    /// プレビュー内容の生成が要るか。右ペインが可視のときだけ（#1531 で一本化）。
     pub fn is_active(state: &WindowState) -> bool {
-        state.ui.layout_state.preview_visible || state.ui.ui_components.quick_look.is_some()
-    }
-
-    /// 現在の描画先ホスト。**Quick Look が開いていればそちらが優先**で、右ペインは休止する（#40）。
-    ///
-    /// 内容（[`PreviewContent`]）は所有物（画像 DIB・一時ディレクトリ guard）を含んでいて複製
-    /// できないため、両面へ同時に配ることはできない。この関数が「今どこへ描くか」の単一の答えを
-    /// 与え、生成経路（[`Self::show_file`] 以下）はどちらへ描いているかを知らずに済む。
-    fn target_host(state: &mut WindowState) -> Option<&mut PreviewHost> {
-        if state.ui.ui_components.quick_look.is_some() {
-            return state
-                .ui
-                .ui_components
-                .quick_look
-                .as_mut()
-                .and_then(|q| q.host());
-        }
-        state.ui.ui_components.preview_host.as_mut()
-    }
-
-    /// Quick Look のキャプションへ対象名を出す（開いていなければ何もしない）。
-    fn set_quick_look_title(state: &mut WindowState, title: &str) {
-        if let Some(q) = state.ui.ui_components.quick_look.as_ref() {
-            q.set_title(title);
-        }
-    }
-
-    /// Quick Look が開いている間、右ペイン（可視なら）へ休止中の断りを出す（#40）。
-    ///
-    /// 描画先が Quick Look へ移るため、何もしないと右ペインには直前の内容が取り残される。
-    /// Quick Look を開いたときと、Quick Look が開いている状態で右ペインを ON にしたときに呼ぶ。
-    pub fn show_side_pane_standby(state: &mut WindowState) {
-        if !state.ui.layout_state.preview_visible {
-            return;
-        }
-        let msg = crate::fl!("preview-quick-look-active");
-        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-            host.set_details(None);
-            host.set_content(PreviewContent::Message(msg));
-        }
+        state.ui.layout_state.preview_visible
     }
 
     // ─── 内部ヘルパ ───────────────────────────────────────────────────────
@@ -582,8 +537,9 @@ impl PreviewController {
     /// 現在の要求を無効化する（世代を進め、in-flight ジョブをキャンセルする）。対象なしへの
     /// 遷移で、キュー済み・実行中の旧ジョブ結果が採用されないようにする。
     ///
-    /// Quick Look を閉じて描画先が 1 つも無くなったときにも外から呼ぶ（#40）。
-    pub fn invalidate(state: &mut WindowState) {
+    /// `pub` だったのは `QuickLookController` が閉じるときに呼んでいたためで、#1531 でその
+    /// 呼び出し元ごと無くなったので私有へ戻した。
+    fn invalidate(state: &mut WindowState) {
         Self::bump_generation(state);
         Self::cancel_in_flight(state);
         // 表示していたテキストはもう対象ではないので、文字コードの指定も一緒に捨てる（#1361）。
@@ -612,7 +568,7 @@ impl PreviewController {
 
     /// ホストへメッセージ（淡色中央）を表示する。
     fn show_message(state: &mut WindowState, message: String) {
-        if let Some(host) = Self::target_host(state) {
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_content(PreviewContent::Message(message));
         }
     }

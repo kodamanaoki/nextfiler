@@ -26,7 +26,7 @@
 //! 次はモード遷移やテキスト消費・フォーカス文脈カスケードで固定 chord→command に馴染まない
 //! ため、[`dispatch`](super::handler::KeyboardHandler) 側の特殊段として残す:
 //! `/`・`:`・`S`（Omnibar 起動）、インクリメンタルサーチ（英字のテキスト入力）、
-//! `Enter`・`Esc`・`Tab`・`Backspace`。また `Shift+Q`（クラウド管理）・`F11`（プレビュー）・
+//! `Enter`・`Esc`・`Tab`・`Backspace`。また `Shift+Q`（クラウド管理）・
 //! `Tab`・`1`〜`3`・`Ctrl+タブ操作` は [`GlobalKeyHandler`] が横取りする（本テーブルの
 //! `Ctrl+タブ操作` 束縛は `dispatch` 到達後の実行先の定義）。
 //!
@@ -215,11 +215,14 @@ pub const BINDINGS: &[Binding] = &[
     // メニュー「表示 > 最新の情報に更新」と同じ `IDM_VIEW_REFRESH`（アクティブペインの再列挙）で、
     // ツリーフォーカス時も対象はアクティブペインなので `Any`。
     b(Chord::plain(VK_F5.0), Scope::Any, menu::IDM_VIEW_REFRESH),
-    // Quick Look ポップアップの表示切替（#40）。Total Commander / あふ / FD の `F3`（View）に
+    // プレビューペインの表示切替（#795 / #1531）。Total Commander / あふ / FD の `F3`（View）に
     // 倣う。`Space` は既に選択トグル（`IDM_SELECT_TOGGLE`）で、あふ / FD 系の操作感の芯なので
-    // 奪わない。プレビュー対象は右ペイン版（`F11`）と同じくアクティブペインの選択なので、
-    // ツリーフォーカス時にも効くよう `Any`。
-    b(Chord::plain(VK_F3.0), Scope::Any, menu::IDM_VIEW_QUICK_LOOK),
+    // 奪わない。プレビュー対象はアクティブペインの選択なので、ツリーフォーカス時にも効くよう `Any`。
+    //
+    // #1531 以前は `F3` が Quick Look ポップアップ、`F11` が右ペインで、生成経路が同じものを
+    // 器違いで 2 キーに割いていた。ポップアップを廃してこの 1 キーへ寄せ、`F11` は予約からも
+    // 外して未割当にした（`[keybindings]` で `"F11" = "preview"` と書けば従来の手癖に戻せる）。
+    b(Chord::plain(VK_F3.0), Scope::Any, menu::IDM_VIEW_PREVIEW),
     // ショートカット一覧（#906）。Windows 共通のヘルプキー `F1`。一覧はこのテーブル自身から
     // 組み立てるので、ここを含む割当を変えても表示は自動で追随する。フォーカスに依らず開ける
     // よう `Any`（ツリーでも同じダイアログ）。
@@ -537,9 +540,9 @@ pub fn intercept_alt_in_view(vkey: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // `End` は #1525 で既定束縛を失ったので本体からは参照しない。素通しへ回ったことを固定する
-    // テストだけが使う。
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
+    // `End` は #1525 で、`F11` は #1531 で既定束縛を失ったので本体からは参照しない。素通しへ
+    // 回ったことを固定するテストだけが使う。
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_F11};
 
     #[test]
     fn plain_command_keys_resolve_in_both_scopes() {
@@ -787,17 +790,38 @@ mod tests {
         assert!(intercept_in_view(VK_F5.0));
     }
 
-    /// Quick Look（#40）。`F3` はフォーカス非依存で、対象は右ペイン版（`F11`）と同じく
-    /// アクティブペインの選択。横取り対象でもあること（ビューの既定へ素通しさせない）を併せて押さえる。
+    /// プレビュー（#795 / #1531）。`F3` はスコープに依らず同じコマンドで、対象はアクティブペインの
+    /// 選択。横取り対象でもあること（ビューの既定へ素通しさせない）を併せて押さえる。
     #[test]
-    fn f3_is_bound_to_quick_look_in_both_scopes() {
+    fn f3_is_bound_to_preview_in_both_scopes() {
         for scope in [Scope::List, Scope::Tree] {
             assert_eq!(
                 command_for(Chord::plain(VK_F3.0), scope),
-                Some(menu::IDM_VIEW_QUICK_LOOK)
+                Some(menu::IDM_VIEW_PREVIEW)
             );
         }
         assert!(intercept_in_view(VK_F3.0));
+    }
+
+    /// #1531 でプレビューが `F3` へ一本化された結果、`F11` は予約でも既定束縛でもなくなった。
+    ///
+    /// 予約のままだと `[keybindings]` で拾い直せず、束縛を残すと 1 コマンドが 2 キーを占め続ける。
+    /// 旧実装の予約判定は修飾を見なかったので、`Shift+F11` / `Ctrl+F11` も巻き添えで塞がっていた
+    /// ——3 chord とも空いたことを押さえる。
+    #[test]
+    fn f11_is_neither_reserved_nor_bound() {
+        for chord in [
+            Chord::plain(VK_F11.0),
+            Chord::shift(VK_F11.0),
+            Chord::ctrl(VK_F11.0),
+        ] {
+            assert!(!parse::is_reserved(chord), "F11 系は予約しない: {chord:?}");
+            for scope in [Scope::List, Scope::Tree] {
+                assert_eq!(command_for(chord, scope), None);
+            }
+        }
+        // 未割当なので、ビューの既定へ素通しする側（横取りしない）。
+        assert!(!intercept_in_view(VK_F11.0));
     }
 
     /// ショートカット一覧（#906）。`F1` は Windows 共通のヘルプキーで、フォーカスに依らず
@@ -852,11 +876,11 @@ mod tests {
         }
     }
 
-    /// Quick Look の起動キーに `Space` を使わなかったこと（#40）の回帰。`Space` は あふ / FD 系の
-    /// 選択トグルのままで、`Shift+Space` / `Ctrl+Space` も修飾フォールバックでそこへ落ちる。
-    /// Quick Look がこのキーを奪っていたら落ちる。
+    /// プレビューの起動キーに `Space` を使わなかったこと（#40 → #1531）の回帰。`Space` は
+    /// あふ / FD 系の選択トグルのままで、`Shift+Space` / `Ctrl+Space` も修飾フォールバックで
+    /// そこへ落ちる。プレビューがこのキーを奪っていたら落ちる。
     #[test]
-    fn space_still_toggles_selection_after_quick_look() {
+    fn space_still_toggles_selection_after_preview() {
         for chord in [
             Chord::plain(VK_SPACE.0),
             Chord::shift(VK_SPACE.0),
