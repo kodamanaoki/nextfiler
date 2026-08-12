@@ -66,7 +66,9 @@
     `-Wait` で他インスタンスの終了を待つ上限秒。既定 300。
 
 .PARAMETER KeepOpen
-    計測後もアプリを起動したままにする。
+    計測後もアプリを起動したままにする。**呼び出し元のシェルはアプリが終了するまで戻らない**
+    （アプリが標準出力を継承するため）。起動しっぱなしにして後から `-AttachPid` したいなら、
+    アプリ側を `Start-Process -RedirectStandardOutput <file> -PassThru` で別に起こしてから attach する。
 
 .EXAMPLE
     pwsh -NoProfile -File tools/probe_tree_rows.ps1
@@ -201,6 +203,8 @@ $WM_KEYDOWN = 0x0100; $WM_KEYUP = 0x0101
 $WM_LBUTTONDOWN = 0x0201; $WM_LBUTTONUP = 0x0202
 $MK_LBUTTON = 1
 $VK_HOME = 0x24; $VK_END = 0x23; $VK_DOWN = 0x28; $VK_RIGHT = 0x27
+$WM_VSCROLL = 0x0115
+$SB_LINEUP = 0; $SB_LINEDOWN = 1
 $SB_VERT = 1; $SIF_ALL = 0x17
 
 $ID_ADDRESS_BAR = 1; $ID_STATUS_BAR = 3; $ID_TREE_VIEW = 4
@@ -248,6 +252,42 @@ function Send-Click([IntPtr]$hwnd, [int]$x, [int]$y) {
     [void][NfProbe]::PostMessageW($hwnd, $WM_LBUTTONDOWN, [IntPtr]$MK_LBUTTON, $lp)
     [void][NfProbe]::PostMessageW($hwnd, $WM_LBUTTONUP, [IntPtr]0, $lp)
     Start-Sleep -Milliseconds 200
+}
+
+# 対象行を可視範囲へ入れる。
+#
+# `row_rect` は画面外の y を返し得る契約なので、`row * row_h - nPos` をそのままクリックすると
+# **窓の外を押して no-op になる**。no-op はアドレスバーも行数も動かさないため、後段のどの
+# 判定にも引っかからず「任意の行を展開できた」ような出力だけが残る。ここで必ず可視化する。
+#
+# スクロールは `WM_VSCROLL` の `SB_LINEUP`/`SB_LINEDOWN`（`handle_vscroll` が 1 通ごとに
+# ちょうど行高ぶん動かす）で行う。必要段数をまとめて Post してから読み直し、収束するまで繰り返す。
+#
+# **ビューポート高に `nPage` を使ってはいけない。** `SetScrollInfo` は `nPage` を範囲サイズ+1 へ
+# 丸めるので、内容が窓より短いときは実際のクライアント高より小さい値が返る（実測: クライアント
+# 528px に対し nPage=451）。実寸は `GetClientRect` から採る（ツリーはヘッダー無し）。
+function Set-RowVisible([IntPtr]$tree, [int]$rowIndex, [int]$rowH, [int]$clientH) {
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        $si = Get-TreeRowCount $tree $rowH
+        if (-not $si) { throw "GetScrollInfo が失敗した" }
+        $rowY = $rowIndex * $rowH - $si.NPos
+        if ($rowY -ge 0 -and ($rowY + $rowH) -le $clientH) { return $si }
+
+        $maxScroll = [math]::Max($si.NMax - $clientH, 0)
+        $target = [math]::Min($rowIndex * $rowH, $maxScroll)
+        $delta = $target - $si.NPos
+        $steps = [int][math]::Ceiling([math]::Abs($delta) / $rowH)
+        if ($steps -le 0) { break }
+        $cmd = if ($delta -gt 0) { $SB_LINEDOWN } else { $SB_LINEUP }
+        for ($i = 0; $i -lt $steps; $i++) {
+            [void][NfProbe]::PostMessageW($tree, $WM_VSCROLL, [IntPtr]$cmd, [IntPtr]0)
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    $si = Get-TreeRowCount $tree $rowH
+    $rowY = $rowIndex * $rowH - $si.NPos
+    throw ("行 $rowIndex を可視範囲へ入れられなかった (row_y=$rowY client_h=$clientH nPos=$($si.NPos))。" +
+        "窓の外へクリックを送ると no-op になり、何も起きていないのに成功に見える。")
 }
 
 # OS 側の独立した観測点。アプリの読みに一切依存しない数を、アプリを測ったのと同じ瞬間に採る。
@@ -371,15 +411,23 @@ try {
     Write-Output "row_height=$rowH header_height=$TREE_HEADER_H indent_per_level=$indentPer glyph_size=$glyph"
     Write-Output ("tree_client_origin_in_image=({0},{1})" -f ($tree.L - $wr.L), ($tree.T - $wr.T))
 
+    $tcr = New-Object NfProbe+RECT; [void][NfProbe]::GetClientRect($treeHwnd, [ref]$tcr)
+    $treeClientH = $tcr.B - $tcr.T
+    Write-Output "tree_client_size=$($tcr.R - $tcr.L)x$treeClientH visible_rows=$([int][math]::Floor($treeClientH / $rowH))"
+
     $before = Get-TreeRowCount $treeHwnd $rowH
     if (-not $before) { throw "GetScrollInfo が失敗した（ツリーの行数を読めない）" }
     Write-Output "rows_before=$($before.Rows) (nMax=$($before.NMax) nPage=$($before.NPage) nPos=$($before.NPos))"
 
-    # 対象行。負値は末尾から。scroll_offset(nPos) を引いてクライアント座標にする。
+    # 対象行。負値は末尾から。
     $rowIndex = if ($TreeRow -lt 0) { $before.Rows + $TreeRow } else { $TreeRow }
     if ($rowIndex -lt 0 -or $rowIndex -ge $before.Rows) {
         throw "TreeRow=$TreeRow は範囲外 (rows=$($before.Rows))"
     }
+
+    # 総行数の範囲内でも、スクロール位置によっては窓の外にある。可視化してから nPos を採り直す。
+    $before = Set-RowVisible $treeHwnd $rowIndex $rowH $treeClientH
+    Write-Output "scroll_pos=$($before.NPos) (行 $rowIndex を可視範囲へ入れた後)"
 
     # 展開トグル glyph の矩形。x は階層に依存する（`click_in_expander` は行の `roles.level` を
     # `indent_x()` へ渡す）ので、対象行の階層を `-TreeLevel` で必ず合わせること。ずれると
@@ -409,6 +457,11 @@ try {
     # --- 展開 ---------------------------------------------------------------
     if ($Expand -ne 'none') {
         Write-Output "--- expand ($Expand) ---"
+        # ground truth は展開の**直前と直後で挟む**。アプリが列挙した瞬間と OS を数えた瞬間は
+        # ずれるので、その間に対象が動くと正しい実装でも不一致になり、逆向きの変化なら不具合を
+        # 隠す。両端が一致したときだけ判定する。
+        $gtBefore = if ($GroundTruthCsidl -ge 0) { Get-ShellFolderCounts $GroundTruthCsidl } else { $null }
+        if ($gtBefore) { Write-Output "ground_truth_before=$($gtBefore.Folders) (total=$($gtBefore.Total))" }
         if ($Expand -eq 'keys') {
             $focused = Set-Win32Focus $treeHwnd
             Write-Output "focus_hwnd=$([long]$focused) (tree=$([long]$treeHwnd))"
@@ -460,12 +513,17 @@ try {
             }
         }
 
-        # OS 側の件数は「アプリを測ったのと同じ瞬間」に採る。ごみ箱は分単位で増減するので、
-        # 別々に採った数字を比べると一致しないのが正常な状態でも不一致に見える。
-        if ($GroundTruthCsidl -ge 0) {
-            $gt = Get-ShellFolderCounts $GroundTruthCsidl
-            Write-Output "ground_truth_total=$($gt.Total) ground_truth_folders=$($gt.Folders)"
-            Write-Output ("match={0}" -f (($after.Rows - $before.Rows) -eq $gt.Folders))
+        if ($gtBefore) {
+            $gtAfter = Get-ShellFolderCounts $GroundTruthCsidl
+            Write-Output "ground_truth_after=$($gtAfter.Folders) (total=$($gtAfter.Total))"
+            if ($gtBefore.Folders -ne $gtAfter.Folders) {
+                # 判定できるふりをしない。ごみ箱は分単位で動くので、これは普通に起こる。
+                Write-Output ("match=INDETERMINATE  # ground truth が展開中に {0} -> {1} と変化した。" -f `
+                    $gtBefore.Folders, $gtAfter.Folders)
+                Write-Output "         対象が静止している状態で再実行する。"
+            } else {
+                Write-Output ("match={0}" -f (($after.Rows - $before.Rows) -eq $gtAfter.Folders))
+            }
         }
 
         if ($Expand -eq 'keys') {
