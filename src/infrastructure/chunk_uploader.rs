@@ -282,10 +282,6 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
         let chunk_len = chunk.len() as u64;
         let range =
             GraphApiChunkStrategy::build_content_range(offset, chunk_len, is_last, total_size);
-        // 最終チャンク判定は writer が明示した is_last をそのまま使う（#1553）。
-        // total_size は「サイズが判明していれば」の条件付きでしか使えず、サイズ不明の
-        // アップロード（`open_write(size_hint = None)`）では判定材料にならない。
-        let is_final = is_last;
         let mut attempt = 0u32;
 
         loop {
@@ -311,9 +307,11 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                     if status.is_success() {
                         // 200/201: アップロード完了。
                         return Ok(());
-                    } else if status == reqwest::StatusCode::PERMANENT_REDIRECT && !is_final {
+                    } else if status == reqwest::StatusCode::PERMANENT_REDIRECT && !is_last {
                         // 308 Resume Incomplete: 中間チャンク受理 → 継続。
                         // 最終チャンクの 308 は未完了を意味するため成功扱いせず、下の失敗分岐へ。
+                        // 末尾かどうかは writer が明示した `is_last` だけで決める（#1553）。
+                        // total_size はサイズ不明のアップロードでは判定材料にならない。
                         return Ok(());
                     } else if status.is_server_error() && attempt < self.max_attempts {
                         // 5xx: リトライ可能
