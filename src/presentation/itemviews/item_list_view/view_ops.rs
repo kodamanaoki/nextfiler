@@ -332,6 +332,16 @@ impl ItemListView {
         });
     }
 
+    /// 自然順ソート（#1357）の切り替えを適用して表示順を再構築する。設定ダイアログでの変更を
+    /// 開いている一覧・ツリーへ即時反映する経路で使う。
+    ///
+    /// フラットモデルとツリーモデルの**両方**に効く（`set_sort` と違いモデル種別で分岐しない）。
+    /// 左ペインのツリーも同じ規則で並んでおり、片方だけ切り替わると一覧とツリーで並びが
+    /// 食い違って見える。値が変わらなければモデル側が `false` を返して再整列は起きない。
+    pub fn set_natural_sort(&self, natural: bool) {
+        self.reorder_with_selection(|model| model.set_natural_sort(natural));
+    }
+
     /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキーと表示順のスナップショットを取り出す。
     /// フラットモデルのみ `Some`（ツリーは同期ソート）。
     pub fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {

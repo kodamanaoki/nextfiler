@@ -253,6 +253,15 @@ pub trait ItemModel {
         self.set_sort_role(role);
     }
 
+    /// 名前を自然順（連番を数値として比較, #1357）で並べるかを切り替え、表示順を再構築する。
+    /// 表示順が変わり得るときだけ `true`（＝呼び出し側は選択の追従と再描画が要る）。
+    ///
+    /// 既定は no-op の `false`。設定ダイアログでの切り替えを反映する経路が使うもので、
+    /// 名前で並べ替えないテストスタブには関係がない。
+    fn set_natural_sort(&mut self, _natural: bool) -> bool {
+        false
+    }
+
     /// 背景ソート（#540 Phase 2b 経路B）用のスナップショットを返す。フラットモデルのみ `Some`。
     /// 既定は `None`（背景ソート非対応＝ツリー・テストスタブは同期ソートのまま）。
     fn sort_snapshot(&self) -> Option<SortSnapshot> {
@@ -1180,6 +1189,10 @@ impl ItemModel for FileItemModel {
         self.rebuild_order();
     }
 
+    fn set_natural_sort(&mut self, natural: bool) -> bool {
+        FileItemModel::set_natural_sort(self, natural)
+    }
+
     fn sort_snapshot(&self) -> Option<SortSnapshot> {
         Some(FileItemModel::sort_snapshot(self))
     }
@@ -1465,6 +1478,146 @@ mod tests {
             .collect()
     }
 
+    // ============================================================
+    // 自然順ソート（#1357）
+    // ============================================================
+
+    /// 連番を含む名前の一覧。`..` とディレクトリを混ぜて、自然順が
+    /// 「`..` 先頭・ディレクトリ優先」を崩さないことも見られるようにする。
+    fn numbered_items() -> Vec<FileItem> {
+        vec![
+            item("img10.png", FileType::File, 0, 0),
+            item("dir2", FileType::Directory, 0, 0),
+            item("img2.png", FileType::File, 0, 0),
+            item("..", FileType::ParentDir, 0, 0),
+            item("img1.png", FileType::File, 0, 0),
+            item("dir10", FileType::Directory, 0, 0),
+        ]
+    }
+
+    /// 自然順 ON では連番が数値順に並ぶ。`..` 先頭とディレクトリ優先は変わらない。
+    #[test]
+    fn natural_sort_orders_numbered_names_numerically() {
+        let _guard = name_sort::NaturalSortGuard::set(true);
+        let mut items = numbered_items();
+        sort_in_display_order(&mut items);
+        let model = FileItemModel::new(items);
+        assert_eq!(
+            names(&model),
+            vec!["..", "dir2", "dir10", "img1.png", "img2.png", "img10.png"]
+        );
+    }
+
+    /// 自然順 OFF は #1357 以前の素の辞書順（`10` が `2` より前）。
+    #[test]
+    fn plain_sort_orders_numbered_names_lexicographically() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut items = numbered_items();
+        sort_in_display_order(&mut items);
+        let model = FileItemModel::new(items);
+        assert_eq!(
+            names(&model),
+            vec!["..", "dir10", "dir2", "img1.png", "img10.png", "img2.png"]
+        );
+    }
+
+    /// 列挙時の整列（`sort_in_display_order`）とモデルの比較（`key_cmp`）が同じ規則で動く。
+    ///
+    /// 両者が食い違うと `insert_item` の二分探索の前提（`order` がソート済み）が崩れる。
+    /// 差分挿入まで通して、`debug_assert` と実際の挿入位置の両方で確かめる。
+    #[test]
+    fn natural_sort_keeps_the_binary_search_insert_position() {
+        let _guard = name_sort::NaturalSortGuard::set(true);
+        let mut items = numbered_items();
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        // "img3.png" は img2 と img10 の間。素の辞書順なら img10 より前には来ない。
+        let pos = model.insert_item(item("img3.png", FileType::File, 0, 0));
+        assert_eq!(
+            names(&model),
+            vec![
+                "..",
+                "dir2",
+                "dir10",
+                "img1.png",
+                "img2.png",
+                "img3.png",
+                "img10.png"
+            ]
+        );
+        assert_eq!(pos, 5);
+    }
+
+    /// 降順は名前の並びだけを反転し、`..` 先頭とディレクトリ優先は保つ（#540 と同じ規則）。
+    #[test]
+    fn natural_sort_descending_reverses_only_the_name_order() {
+        let _guard = name_sort::NaturalSortGuard::set(true);
+        let mut items = numbered_items();
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_sort(SortRole::Name, true);
+        assert_eq!(
+            names(&model),
+            vec!["..", "dir10", "dir2", "img10.png", "img2.png", "img1.png"]
+        );
+    }
+
+    /// `set_natural_sort` が照合キーを作り直して表示順を組み替える。同値なら何もしない。
+    #[test]
+    fn set_natural_sort_rebuilds_the_order_only_when_it_changes() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut items = numbered_items();
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        assert_eq!(names(&model)[3..], ["img1.png", "img10.png", "img2.png"]);
+
+        assert!(model.set_natural_sort(true), "切り替えは true を返す");
+        assert_eq!(names(&model)[3..], ["img1.png", "img2.png", "img10.png"]);
+
+        assert!(!model.set_natural_sort(true), "同値なら false（再整列しない）");
+        assert_eq!(names(&model)[3..], ["img1.png", "img2.png", "img10.png"]);
+
+        assert!(model.set_natural_sort(false), "戻す側も切り替わる");
+        assert_eq!(names(&model)[3..], ["img1.png", "img10.png", "img2.png"]);
+    }
+
+    /// 自然順を切り替えても即時フィルタ（#642）の可視ビューが新しい表示順で作り直される。
+    #[test]
+    fn set_natural_sort_rebuilds_the_filtered_view() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut items = numbered_items();
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_filter(Some("img"));
+        // `..` はフィルタに依らず常に残る。
+        assert_eq!(names(&model), vec!["..", "img1.png", "img10.png", "img2.png"]);
+
+        model.set_natural_sort(true);
+        assert_eq!(names(&model), vec!["..", "img1.png", "img2.png", "img10.png"]);
+    }
+
+    /// 差分で追加・更新されたアイテムのキーも**モデルの**モードで作られる。
+    ///
+    /// グローバルを直接読んでいると、設定変更後にまだ切り替えていないモデルへ差分が入った
+    /// 瞬間に、そのモデルだけキーが混ざって挿入位置がずれる。
+    #[test]
+    fn diff_inserts_use_the_models_own_mode_not_the_global_flag() {
+        let mut items = numbered_items();
+        let mut model = {
+            let _guard = name_sort::NaturalSortGuard::set(false);
+            sort_in_display_order(&mut items);
+            FileItemModel::new(items)
+        };
+        // モデル構築後にグローバルだけを ON へ倒す（設定変更直後・再整列前の状態）。
+        let _guard = name_sort::NaturalSortGuard::set(true);
+        model.insert_item(item("img3.png", FileType::File, 0, 0));
+        // モデルは辞書順のまま一貫している（img3 は img2 の前、img10 は img1 の後）。
+        assert_eq!(
+            names(&model)[3..],
+            ["img1.png", "img10.png", "img2.png", "img3.png"]
+        );
+    }
+
     #[test]
     fn insert_item_keeps_name_sorted_order_and_returns_index() {
         // 既定（Name）整列済みの入力。
@@ -1643,6 +1796,9 @@ mod tests {
 
     /// 事前計算キーによる比較 ([`key_cmp`]) が、`FileItem` を直接比較する素朴な参照実装と
     /// **全ロールで同一順序**を返すことを検証する（#540: アロケーション排除のリグレッション防止）。
+    ///
+    /// キーは自然順 OFF で作る。参照実装は #1357 以前の素の `to_lowercase()` 比較で、
+    /// **OFF の並びが従来と完全に一致する**ことがこのテストの担保でもある。
     #[test]
     fn key_cmp_matches_reference_item_cmp_for_all_roles() {
         use std::cmp::Ordering;
@@ -1678,8 +1834,13 @@ mod tests {
             item("Dir_A", FileType::Directory, 0, 50),
             item("noext", FileType::File, 10, 200),
             item("apple.txt", FileType::File, 10, 300), // 完全同名（安定タイブレーク確認）
+            item("img2.png", FileType::File, 10, 300),  // 連番（自然順 OFF では img10 が先）
+            item("img10.png", FileType::File, 10, 300),
         ];
-        let keys: Vec<SortKey> = items.iter().map(SortKey::from_item).collect();
+        let keys: Vec<SortKey> = items
+            .iter()
+            .map(|it| SortKey::from_item(it, false))
+            .collect();
         for role in [
             SortRole::Name,
             SortRole::Size,

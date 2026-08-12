@@ -430,6 +430,10 @@ impl ItemModel for TreeItemModel {
         self.rebuild_visible();
     }
 
+    fn set_natural_sort(&mut self, natural: bool) -> bool {
+        TreeItemModel::set_natural_sort(self, natural)
+    }
+
     fn is_expanded(&self, index: usize) -> bool {
         self.arena_index(index)
             .is_some_and(|arena| self.nodes[arena].expanded)
@@ -657,6 +661,63 @@ mod tests {
         assert_eq!(
             names(&model),
             vec!["root", "adir", "mdir", "afile.txt", "zfile.txt"]
+        );
+    }
+
+    /// 展開済みの `root` に連番の子を持たせたツリー。
+    fn numbered_tree() -> TreeItemModel {
+        let mut model = TreeItemModel::new(vec![dir("root")]);
+        model.set_expanded(0, true);
+        let id = model.pending_load(0).unwrap();
+        model.set_children(
+            id,
+            vec![
+                file("img10.png", 0),
+                file("img2.png", 0),
+                file("img1.png", 0),
+            ],
+        );
+        model
+    }
+
+    /// ツリーの子も自然順で並ぶ（#1357）。一覧と同じ規則にしないと、同じフォルダーが
+    /// 左ペインと一覧で違う順に見える。
+    #[test]
+    fn natural_sort_orders_children_numerically() {
+        let _guard = name_sort::NaturalSortGuard::set(true);
+        let model = numbered_tree();
+        assert_eq!(
+            names(&model),
+            vec!["root", "img1.png", "img2.png", "img10.png"]
+        );
+    }
+
+    /// 自然順 OFF は #1357 以前の素の辞書順。
+    #[test]
+    fn plain_sort_orders_children_lexicographically() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let model = numbered_tree();
+        assert_eq!(
+            names(&model),
+            vec!["root", "img1.png", "img10.png", "img2.png"]
+        );
+    }
+
+    /// `set_natural_sort` が子を並べ替え直す。同値なら何もしない。
+    #[test]
+    fn set_natural_sort_reorders_children_only_when_it_changes() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut model = numbered_tree();
+        assert!(model.set_natural_sort(true));
+        assert_eq!(
+            names(&model),
+            vec!["root", "img1.png", "img2.png", "img10.png"]
+        );
+        assert!(!model.set_natural_sort(true), "同値なら false");
+        assert!(model.set_natural_sort(false));
+        assert_eq!(
+            names(&model),
+            vec!["root", "img1.png", "img10.png", "img2.png"]
         );
     }
 

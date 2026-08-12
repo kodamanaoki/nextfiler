@@ -39,10 +39,8 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 /// 依存する不変条件（`order` が現在の比較関数で整列済み）が静かに壊れる。単一の
 /// ソースに寄せることで構造的に食い違わないようにする。言語設定
 /// （`infrastructure::i18n::LOADER`）と同じ位置づけ。
-static NATURAL_SORT: AtomicBool = AtomicBool::new(DEFAULT_NATURAL_SORT);
-
-/// 自然順ソートの既定値。Explorer に合わせて **ON**（#1357）。
-pub const DEFAULT_NATURAL_SORT: bool = true;
+/// 初期値は設定の既定値と同じ（設定を読み込む前に走るコードが別の既定で動かないように）。
+static NATURAL_SORT: AtomicBool = AtomicBool::new(crate::domain::config::DEFAULT_NATURAL_SORT);
 
 /// 自然順ソートが有効か。
 pub fn natural_sort_enabled() -> bool {
@@ -55,6 +53,41 @@ pub fn natural_sort_enabled() -> bool {
 /// 表示へ反映するには、呼び出し側が各モデルの `set_natural_sort` を呼ぶか一覧を作り直す。
 pub fn set_natural_sort_enabled(enabled: bool) {
     NATURAL_SORT.store(enabled, AtomicOrdering::Relaxed);
+}
+
+/// テストの間だけ自然順の有効/無効を固定する RAII ガード。
+///
+/// フラグはプロセス全体で 1 つなので、モデルを作るテストは互いに影響し合う（`cargo test` は
+/// 同一プロセスの複数スレッドでテストを並列実行する）。このガードは専用の `Mutex` で
+/// **フラグを触るテスト同士を直列化**し、`Drop` で元の値へ戻す。フラグを読むだけの
+/// テストは対象外なので、モデルを作るテストは既定値（ON）を前提に書いてよい。
+#[cfg(test)]
+pub(crate) struct NaturalSortGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: bool,
+}
+
+#[cfg(test)]
+impl NaturalSortGuard {
+    /// 自然順を `natural` に固定する。ガードが生きている間、他のガードは待たされる。
+    pub(crate) fn set(natural: bool) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // 別のテストが panic して毒されていても、守っているのは単なる bool なので続行できる。
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = natural_sort_enabled();
+        set_natural_sort_enabled(natural);
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for NaturalSortGuard {
+    fn drop(&mut self) {
+        set_natural_sort_enabled(self.previous);
+    }
 }
 
 /// 名前の照合キーを作る。`name_lower` は**小文字化済み**の名前。

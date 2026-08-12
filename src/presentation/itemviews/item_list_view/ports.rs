@@ -188,6 +188,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_sort(&self, role: SortRole, descending: bool) {
         self.set_sort(role, descending);
     }
+    fn set_natural_sort(&self, natural: bool) {
+        self.set_natural_sort(natural);
+    }
     fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
         self.sort_snapshot()
     }
@@ -239,6 +242,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
 impl crate::presentation::components::specs::TreeViewOperation for ItemListView {
     fn get_handle(&self) -> HWND {
         self.get_handle()
+    }
+    fn set_natural_sort(&self, natural: bool) {
+        self.set_natural_sort(natural);
     }
     fn set_focus(&self) {
         self.set_focus();

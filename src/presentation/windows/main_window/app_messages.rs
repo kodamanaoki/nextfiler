@@ -1080,6 +1080,30 @@ pub unsafe fn handle(
             }
         }
 
+        // 自然順ソート（#1357）の反映。名前の照合キーを全件作り直すため、**実際に変わった
+        // ときだけ**走らせる。一覧（全ペイン・全タブ）とツリーの両方へ効かせないと、
+        // 同じフォルダーが一覧とツリーで違う順に並んで見える。
+        {
+            let want = config.natural_sort_enabled();
+            if want != crate::application::name_sort::natural_sort_enabled() {
+                crate::application::name_sort::set_natural_sort_enabled(want);
+                for pane in state.ui.pane_manager.panes.iter() {
+                    for tab in &pane.tabs {
+                        if let Some(lv) = &tab.list_view {
+                            lv.set_natural_sort(want);
+                        }
+                    }
+                }
+                if let Some(tree) = &state.ui.tree_view_state.view {
+                    tree.set_natural_sort(want);
+                }
+                // 表示順が変わったので、解決層の並びも新しい表示順で取り直す（#540 と同じ作法）。
+                for pane_index in 0..state.ui.pane_manager.panes.len() {
+                    RolesController::seed_roles_updater_for_pane(state, pane_index);
+                }
+            }
+        }
+
         // migemo 辞書の反映（#864）。辞書が変わっていなければ読み直さないので、
         // migemo と無関係な設定変更でここを通っても実費は無い。
         {

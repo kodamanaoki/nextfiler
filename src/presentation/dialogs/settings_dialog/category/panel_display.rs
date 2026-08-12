@@ -18,6 +18,7 @@ pub const ID_LABEL_NEW_TAB: i32 = 402;
 pub const ID_RADIO_NEW_TAB_CURRENT: i32 = 403;
 pub const ID_RADIO_NEW_TAB_HOME: i32 = 404;
 pub const ID_CHECK_DIM_INACTIVE_PANE: i32 = 405;
+pub const ID_CHECK_NATURAL_SORT: i32 = 406;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
@@ -28,17 +29,19 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 6] = [
+const DISPLAY_IDS: [i32; 7] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
     ID_CHECK_DIM_INACTIVE_PANE,
     ID_LABEL_NEW_TAB,
     ID_RADIO_NEW_TAB_CURRENT,
     ID_RADIO_NEW_TAB_HOME,
+    ID_CHECK_NATURAL_SORT,
 ];
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）の
-/// チェックボックスと、新規タブの初期表示（#1261）のラジオボタンを保持する。
+/// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、自然順ソート（#1357）の
+/// チェックボックスを保持する。
 pub struct DisplayPanel {
     container: HWND,
     dual_pane: HWND,
@@ -47,6 +50,7 @@ pub struct DisplayPanel {
     new_tab_label: HWND,
     new_tab_current: HWND,
     new_tab_home: HWND,
+    natural_sort: HWND,
 }
 
 /// 表示パネルのコントロールを生成する。
@@ -109,7 +113,29 @@ pub fn create(
         .id(ID_RADIO_NEW_TAB_HOME)
         .build()?;
 
+    // 自然順ソート（#1357）。ラジオのグループを閉じるため `WS_GROUP` を付ける
+    // （付けないと矢印キーでの巡回がこのチェックボックスまで伸びる）。
+    let natural_sort = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-natural-sort"))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(16, 212, 360, 24)
+        .id(ID_CHECK_NATURAL_SORT)
+        .build()?;
+
     unsafe {
+        let natural_check = if config.natural_sort_enabled() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            natural_sort,
+            BM_SETCHECK,
+            Some(WPARAM(natural_check)),
+            Some(LPARAM(0)),
+        );
+
         let dual_check = if config.window.is_dual_pane {
             BST_CHECKED
         } else {
@@ -178,6 +204,7 @@ pub fn create(
         new_tab_label,
         new_tab_current,
         new_tab_home,
+        natural_sort,
     }))
 }
 
@@ -207,6 +234,10 @@ impl SettingsPanel for DisplayPanel {
             }
             .to_string(),
         );
+        // 既定（ON）側も明示的に書き出す。`natural_sort_enabled()` は未設定を ON と読むので、
+        // 書かないと OFF にしたつもりが次回起動で ON へ戻る (#1357)。
+        config.sort.get_or_insert_with(Default::default).natural =
+            Some(Self::is_checked(self.natural_sort));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -219,6 +250,7 @@ impl SettingsPanel for DisplayPanel {
                 (self.new_tab_label, 120, 300, 20),
                 (self.new_tab_current, 144, 300, 24),
                 (self.new_tab_home, 172, 300, 24),
+                (self.natural_sort, 212, 360, 24),
             ] {
                 let _ = SetWindowPos(
                     hwnd,
