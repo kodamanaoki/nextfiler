@@ -207,7 +207,6 @@ placeholder-no-filter-match = フィルターに一致する項目はありま�
 placeholder-no-search-results = 検索条件に一致する項目はありません
 placeholder-listing-error = 一覧を取得できませんでした: { $reason }
 # プレビューペイン（#795）
-preview-empty = プレビューする項目がありません
 preview-loading = 読み込み中…
 preview-truncated = …（以下省略）
 preview-meta-unsupported = この形式はプレビューに対応していません
