@@ -110,6 +110,8 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
     ) {
         let mut offset: u64 = 0;
         let mut upload_result: std::io::Result<()> = Ok(());
+        // 明示的な `is_last` を観測したか。チャネル切断はその代わりにならない。
+        let mut saw_last = false;
 
         // 終端は `is_last` として届く。チャネルが閉じても（＝writer が最終チャンクを
         // 送らないまま drop されても）勝手に終端とはみなさない。
@@ -144,6 +146,7 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                     let _ = ack_tx.send(());
                     if chunk.is_last {
                         // 最終チャンク送信済み。Sender の drop を待たずに確定処理へ進む。
+                        saw_last = true;
                         break;
                     }
                 }
@@ -155,6 +158,16 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                     break;
                 }
             }
+        }
+
+        // 最終チャンクを観測しないまま抜けた＝writer が `flush()` に到達せずに drop された
+        // （呼び出し元のキャンセル・読み取り失敗など）。送信済みのぶんはファイル全体ではない
+        // ので、確定処理も成功報告もしない。Box でここを通すと、ACK 済みのパートだけを
+        // commit して**部分ファイルを完成品として確定**してしまう。
+        if upload_result.is_ok() && !saw_last {
+            upload_result = Err(std::io::Error::other(
+                "Upload ended before the final chunk was sent",
+            ));
         }
 
         // 全パート送信が成功した場合のみ確定処理を実行する（Box の commit 等）。

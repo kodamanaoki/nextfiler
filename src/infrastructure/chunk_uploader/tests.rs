@@ -174,10 +174,15 @@ async fn run_marks_single_chunk_as_last() {
 /// 旧実装は `try_recv()` の `Disconnected` を終端の合図にしていたため、writer が
 /// 「最終チャンク送信 → Sender drop」の間で起床したかどうかで `is_last` がぶれた。
 /// 終端はメッセージだけが決める。
+///
+/// 切断で抜けた場合は**失敗**であり、確定処理（Box の commit）も走らせない。
+/// 呼び出し元がキャンセルや読み取り失敗で `flush()` に到達せず writer を drop した
+/// ケースがこれにあたり、成功扱いにすると送信済みパートだけが確定してしまう。
 #[tokio::test]
 async fn run_does_not_infer_last_from_channel_close() {
     let strategy = MockChunkStrategy::new();
     let calls = strategy.calls_handle();
+    let finalize_calls = strategy.finalize_calls_handle();
 
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     for data in [b"aa".to_vec(), b"bb".to_vec()] {
@@ -196,13 +201,46 @@ async fn run_does_not_infer_last_from_channel_close() {
         .run(rx, result_tx, ack_tx, None, None, None)
         .await;
 
-    assert!(result_rx.try_recv().unwrap().is_ok());
+    let err = result_rx
+        .try_recv()
+        .unwrap()
+        .expect_err("最終チャンクを観測していないなら成功報告してはならない");
+    assert!(
+        err.to_string().contains("before the final chunk"),
+        "終端未達であることが分かるエラーにする: {}",
+        err
+    );
+    assert_eq!(
+        finalize_calls.load(Ordering::SeqCst),
+        0,
+        "部分ファイルを commit で確定させてはならない"
+    );
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert!(
         calls.iter().all(|c| !c.is_last),
         "チャネル切断から is_last を推測してはならない"
     );
+}
+
+/// 1 チャンクも届かないまま切断された場合も同じ（0 バイト × サイズ不明の経路）。
+/// 何も送っていないのに `finalize` で確定させない。
+#[tokio::test]
+async fn run_reports_failure_when_no_chunk_arrives() {
+    let strategy = MockChunkStrategy::new();
+    let finalize_calls = strategy.finalize_calls_handle();
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<UploadChunk>(1);
+    drop(tx);
+
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let (ack_tx, _ack_rx) = std::sync::mpsc::channel();
+    ChunkUploader::new(strategy)
+        .run(rx, result_tx, ack_tx, None, None, None)
+        .await;
+
+    assert!(result_rx.try_recv().unwrap().is_err());
+    assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
 }
 
 /// `is_last` のチャンクを送り終えたら、後続がキューに残っていても送信しない。

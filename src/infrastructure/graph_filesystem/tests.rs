@@ -146,8 +146,12 @@ fn open_write_uses_upload_session_above_threshold() {
     let mut writer = fs
         .open_write(&target(), Some(SIMPLE_UPLOAD_LIMIT as u64 + 1), None, None)
         .expect("4 MB 超はアップロードセッション経路で開けるべき");
-    // 中身を書かずに閉じる。チャンクが 0 件でもタスクは正常終了する。
-    writer.flush().expect("空のまま閉じても成功するべき");
+    // 中身を書かずに閉じる。セッションは張られるが 1 バイトも送っていないため、
+    // アップロードは完了していない＝ flush は失敗として返す（#1553）。
+    // 成功を返すと「書けた」と嘘をつくことになる（サーバー上にファイルは無い）。
+    writer
+        .flush()
+        .expect_err("1 バイトも送っていないなら成功を返してはならない");
 
     session.assert();
     no_put.assert();
@@ -170,7 +174,9 @@ fn open_write_uses_upload_session_when_size_is_unknown() {
     let mut writer = fs
         .open_write(&target(), None, None, None)
         .expect("サイズ不明でも開けるべき");
-    writer.flush().unwrap();
+    // ここで見たいのは経路の選択（POST が飛ぶこと）。中身が空なので flush 自体は
+    // 失敗する（上のテストと同じ理由。#1553）。
+    let _ = writer.flush();
 
     session.assert();
 }
