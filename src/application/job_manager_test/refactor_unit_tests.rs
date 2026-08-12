@@ -668,6 +668,7 @@ impl crate::application::preview::PreviewResolver for StubTextResolver {
                 text: "ok".into(),
                 truncated: false,
                 encoding: crate::application::preview::TextEncoding::Utf8,
+                raw: std::sync::Arc::from(&b"ok"[..]),
             },
         ))
     }

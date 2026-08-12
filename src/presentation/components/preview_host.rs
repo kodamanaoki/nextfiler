@@ -29,10 +29,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::IPreviewHandler;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, MoveWindow, RegisterClassW, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow,
-    WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_VISIBLE,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOTOWNER, GWLP_USERDATA,
+    GetAncestor, GetClientRect, GetWindowLongPtrW, MoveWindow, PostMessageW, RegisterClassW,
+    SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -396,6 +397,30 @@ impl PreviewHost {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
+
+    /// 詳細情報の 1 行を、同じラベルがあれば差し替え、無ければ末尾へ足す（#1361）。
+    ///
+    /// 詳細ストリップは選択と同時に組み立てる（[`set_details`](Self::set_details)）が、文字コードは
+    /// 内容の復号が終わって初めて分かり、そのあと利用者の指定で何度も変わる。行ごとに後から
+    /// 更新できるようにして、そのたびに詳細全体を組み直さずに済ませる。
+    ///
+    /// 詳細を持たない状態（フォルダー情報・複数選択ダイジェスト）では何もしない。
+    pub fn upsert_detail_row(&mut self, label: String, value: String) {
+        if self.state.is_null() {
+            return;
+        }
+        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe {
+            let Some(details) = (*self.state).details.as_mut() else {
+                return;
+            };
+            match details.rows.iter_mut().find(|(l, _)| *l == label) {
+                Some(row) => row.1 = value,
+                None => details.rows.push((label, value)),
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
 }
 
 impl Drop for PreviewHost {
@@ -516,6 +541,28 @@ unsafe extern "system" fn preview_wnd_proc(
                     let mut hrc = RECT::default();
                     let _ = GetClientRect(hosted.holder, &mut hrc);
                     let _ = hosted.handler.SetRect(&hrc);
+                }
+                LRESULT(0)
+            }
+            WM_CONTEXTMENU => {
+                // テキストを表示しているときだけ「文字コードを指定して再表示」（#1361）へ繋ぐ。
+                // 画像や IPreviewHandler の表示中に文字コードのメニューが出ても選べる操作が無い。
+                //
+                // ホストは `WindowState` を持たないので、実処理はメインウィンドウのコマンド経路へ
+                // 委ねる。送り先を `GA_ROOTOWNER` で辿るのは、Quick Look（#40）側のホストが
+                // **オーナー付きポップアップの子**で、親だけを辿ってもメインウィンドウに着かない
+                // ため（右ペインのホストはメインウィンドウの直接の子）。
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
+                if !state_ptr.is_null() && matches!((*state_ptr).content, PreviewContent::Text(_)) {
+                    let target = GetAncestor(hwnd, GA_ROOTOWNER);
+                    if !target.0.is_null() {
+                        let _ = PostMessageW(
+                            Some(target),
+                            WM_COMMAND,
+                            WPARAM(crate::presentation::components::menu::IDM_PREVIEW_ENCODING),
+                            LPARAM(0),
+                        );
+                    }
                 }
                 LRESULT(0)
             }

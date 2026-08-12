@@ -129,6 +129,14 @@ dispatch_commands! {
         crate::presentation::windows::window_state::PreviewController::toggle(state, window);
     }
 
+    menu::IDM_PREVIEW_ENCODING => {
+        // プレビュー中のテキストを別の文字コードで読み直す（#1361）。押した時点の内容で候補の
+        // ポップアップを組み、選ばれた文字コードで保持済みのバイト列を復号し直す。
+        crate::presentation::windows::window_state::PreviewController::open_encoding_menu(
+            state, window,
+        );
+    }
+
     menu::IDM_VIEW_QUICK_LOOK => {
         // Quick Look ポップアップの表示をトグルする（#40）。ウィンドウ自身の `×`・`Esc`・`F3`
         // からもこの経路を通る（後始末をコントローラ 1 か所に集約するため）。

@@ -146,6 +146,10 @@ define_menu_ids! {
     /// ウィンドウで大きく表示する。`IDM_VIEW_PREVIEW`（右ペイン）とは表示先が違うだけで
     /// 生成経路は共通。
     IDM_VIEW_QUICK_LOOK;
+    /// プレビュー中のテキストを別の文字コードで読み直す（#1361）。押すと候補のポップアップが
+    /// 開き、選んだ文字コードで**読み直さずに**復号し直す（生バイト列を保持しているため）。
+    /// 指定はそのファイルを表示しているあいだだけ有効で、選択が動けば自動判別へ戻る。
+    IDM_PREVIEW_ENCODING;
     /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
     /// メニューバーには載せない（Backspace と重複するため）。
     IDM_NAV_UP;
@@ -473,6 +477,36 @@ pub fn user_alias_cmd_slot(id: usize) -> Option<usize> {
 /// 帯に載せられる名指し束縛の最大件数（#1344）。
 pub const USER_ALIAS_CMD_CAPACITY: usize = USER_ALIAS_CMD_LAST - USER_ALIAS_CMD_FIRST + 1;
 
+/// プレビューの文字コード指定（#1361）のポップアップに貸し出すコマンド id 帯の先頭。
+///
+/// 候補は [`TextEncoding::MENU_CANDIDATES`] の静的な並びなので固定 id を振ることもできるが、そう
+/// すると
+/// 候補 1 つにつき `IDM_*`・レジストリ登録・ディスパッチ分岐が 1 組ずつ要る。ここで選ぶのは
+/// 「同じコマンドに渡す引数」であって別々のコマンドではないため、他の動的ポップアップ
+/// （#884 / #867 / #1317）と同じく index を id へ写す帯にする。
+///
+/// 先頭（`+ 0`）は「自動判別へ戻す」で、以降が `TextEncoding::MENU_CANDIDATES` の並び順。
+/// 帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
+///
+/// [`TextEncoding::MENU_CANDIDATES`]: crate::application::preview::TextEncoding::MENU_CANDIDATES
+pub const ENCODING_CMD_FIRST: usize = 0x5000;
+/// 文字コード帯の末尾（16 枠）。候補は「自動判別」＋
+/// [`TextEncoding::MENU_CANDIDATES`](crate::application::preview::TextEncoding::MENU_CANDIDATES)
+/// で、1 ポップアップに並べて選べる範囲に収める（`encoding_band_holds_every_candidate` が
+/// 収まりを見張る）。**各国語版 Windows の ANSI コードページを網羅するのは候補一覧ではなく
+/// `TextEncoding::from_ansi_codepage` の役目**なので、ACP が増えてもこの帯は広がらない。
+pub const ENCODING_CMD_LAST: usize = ENCODING_CMD_FIRST + 0x0F;
+
+/// コマンド id が文字コード帯に属するなら、その index を返す（#1361）。
+pub fn encoding_cmd_index(id: usize) -> Option<usize> {
+    (ENCODING_CMD_FIRST..=ENCODING_CMD_LAST)
+        .contains(&id)
+        .then(|| id - ENCODING_CMD_FIRST)
+}
+
+/// 帯に載せられる文字コード候補の最大件数（#1361。「自動判別」を含む）。
+pub const ENCODING_CMD_CAPACITY: usize = ENCODING_CMD_LAST - ENCODING_CMD_FIRST + 1;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {
@@ -584,6 +618,10 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
             MenuNode::Item(IDM_VIEW_PREVIEW),
             MenuNode::Item(IDM_VIEW_QUICK_LOOK),
+            // 文字コードの指定（#1361）。候補は `MenuNode` にサブメニューが無いので平置きせず、
+            // 選ぶと開くポップアップへ載せる（#867 と同じ扱い）。候補 8 件を表示メニューへ
+            // 直に並べると、常用しない項目でメニューが倍近く伸びる。
+            MenuNode::Item(IDM_PREVIEW_ENCODING),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_APPLY_VIEWPROPS),
         ],
@@ -776,6 +814,7 @@ mod tests {
                 USER_ALIAS_CMD_FIRST,
                 USER_ALIAS_CMD_LAST,
             ),
+            ("文字コード帯", ENCODING_CMD_FIRST, ENCODING_CMD_LAST),
         ];
 
         for &(band, first, last) in &bands {
@@ -817,6 +856,40 @@ mod tests {
         assert_eq!(tag_cmd_index(IDM_TAGS_MANAGE), None);
         assert_eq!(tag_cmd_index(USER_CMD_FIRST), None);
         assert_eq!(tag_cmd_index(SHELLNEW_CMD_FIRST), None);
+    }
+
+    /// 文字コード帯（#1361）も id ↔ index が往復すること。
+    ///
+    /// ずれると「選んだのと違う文字コードで読み直す」形で現れる。帯の先頭は「自動判別へ戻す」
+    /// なので、index 0 が候補一覧の先頭とは別物である点にも注意（対応表は
+    /// `PreviewController::encoding_for_index`）。
+    #[test]
+    fn encoding_cmd_index_round_trips() {
+        assert_eq!(encoding_cmd_index(ENCODING_CMD_FIRST), Some(0));
+        assert_eq!(
+            encoding_cmd_index(ENCODING_CMD_LAST),
+            Some(ENCODING_CMD_CAPACITY - 1)
+        );
+        assert_eq!(encoding_cmd_index(ENCODING_CMD_FIRST - 1), None);
+        assert_eq!(encoding_cmd_index(ENCODING_CMD_LAST + 1), None);
+        assert_eq!(encoding_cmd_index(IDM_PREVIEW_ENCODING), None);
+        assert_eq!(encoding_cmd_index(USER_CMD_FIRST), None);
+        assert_eq!(encoding_cmd_index(TAG_CMD_FIRST), None);
+        assert_eq!(encoding_cmd_index(SHELLNEW_CMD_FIRST), None);
+    }
+
+    /// 帯の広さが候補数（「自動判別」＋ [`TextEncoding::MENU_CANDIDATES`]）を収めきること（#1361）。
+    ///
+    /// 候補を足したときに帯を広げ忘れると、末尾の候補が黙ってポップアップから落ちる。
+    ///
+    /// [`TextEncoding::MENU_CANDIDATES`]: crate::application::preview::TextEncoding::MENU_CANDIDATES
+    #[test]
+    fn encoding_band_holds_every_candidate() {
+        let needed = 1 + crate::application::preview::TextEncoding::MENU_CANDIDATES.len();
+        assert!(
+            needed <= ENCODING_CMD_CAPACITY,
+            "文字コード候補 {needed} 件に対し帯は {ENCODING_CMD_CAPACITY} 枠しかない"
+        );
     }
 
     /// 帯の id ↔ index が往復すること。境界の外は `None`（他コマンドを取り違えない）。

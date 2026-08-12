@@ -93,10 +93,12 @@ impl NativePreviewResolver {
         }
     }
 
-    /// テキストの先頭プレフィックスを読み、BOM/UTF-8 判定でデコードする。
+    /// テキストの先頭プレフィックスを読み、BOM/UTF-8 判定でデコードする。判定が付かない
+    /// バイト列はシステムの ANSI コードページで読む（[`ansi_default`]、#1361）。
     fn resolve_text(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
         let (bytes, more) = read_bounded(request, TEXT_PREVIEW_LIMIT_BYTES)?;
-        let text: PreviewText = preview::decode_text_prefix(&bytes, more);
+        let options = preview::DecodeOptions::auto(ansi_default());
+        let text: PreviewText = preview::decode_text_prefix(&bytes, more, options);
         Ok(PreviewResult::Text(text))
     }
 
@@ -164,6 +166,20 @@ impl PreviewResolver for NativePreviewResolver {
             PreviewCategory::Other => self.resolve_handler(request),
         }
     }
+}
+
+/// BOM 無し・UTF-8 としても妥当でないテキストを読むときの既定エンコーディング（#1361）。
+///
+/// システムの ANSI コードページ（`GetACP`）から導く——日本語 Windows なら 932 → Shift_JIS で、
+/// 従来 `from_utf8_lossy` で必ず化けていたファイルがそのまま読める。コードページはプロセスの
+/// 実行中に変わらないので 1 度だけ引いて憶える（テキストプレビューのたびに走る経路のため）。
+fn ansi_default() -> preview::TextEncoding {
+    static CACHED: std::sync::OnceLock<preview::TextEncoding> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        // SAFETY: 引数を取らず、プロセスの ANSI コードページ番号を返すだけの呼び出し。
+        let codepage = unsafe { windows::Win32::Globalization::GetACP() };
+        preview::TextEncoding::from_ansi_codepage(codepage)
+    })
 }
 
 /// 分類・handler 解決に使う拡張子（ドット無し・小文字）。クラウド/アーカイブの opaque-ID path

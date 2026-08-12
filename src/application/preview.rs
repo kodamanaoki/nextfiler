@@ -85,29 +85,255 @@ pub trait PreviewBitmap: Send + std::fmt::Debug {
     fn height(&self) -> i32;
 }
 
-/// テキストプレビューの推定エンコーディング。表示自体は Unicode 文字列で行うため、これは
-/// 情報表示・判定経路の記録用。
+/// テキストプレビューのエンコーディング。
+///
+/// 自動判別の結果と手動指定（#1361）の**両方**をこの 1 つの語彙で表す。表示自体は Unicode
+/// 文字列で行うため、この値は復号器の選択と情報表示（詳細ストリップの「文字コード」行）にだけ使う。
+///
+/// ## 語彙と候補は別物
+///
+/// この列挙は「NextFiler が復号できる文字コード」の**語彙**で、Windows が ANSI コードページ
+/// （`GetACP`）として取りうる値を**すべて**表せるだけの幅を持つ。いっぽう手動指定ポップアップに
+/// 並べるのは [`MENU_CANDIDATES`](Self::MENU_CANDIDATES) だけで、こちらは「化けたときに人が
+/// 選び直す先」に絞った短い一覧である。両者を 1 つにすると、ポップアップが 15 項目を超えて
+/// 常用の Shift_JIS / UTF-8 が探しにくくなるか、逆に ACP を取りこぼして自動判別が壊れるかの
+/// どちらかになる。候補に無い文字コードも「自動判別」の行から選べる（判別結果を併記している）。
+///
+/// かつてあった `Ansi`（「UTF-8/16 のどれでもない」を表す 1 つの値）は #1361 で廃した。
+/// 実体は `from_utf8_lossy` で、日本語環境で最も多い Shift_JIS が**必ず**化けていたうえ、
+/// 表示しても「ANSI」としか言えず利用者が次に何を選べばよいか分からなかった。今は
+/// [`from_ansi_codepage`](Self::from_ansi_codepage) がシステムのコードページを具体的な
+/// 値へ落とすため、判別結果は常に名前のある文字コードになる。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum TextEncoding {
-    /// UTF-8（BOM 有無いずれも含む）。
+    /// UTF-8（BOM 有無いずれも含む）。ACP 65001。
     Utf8,
-    /// UTF-16 リトルエンディアン（BOM 検出）。
+    /// UTF-16 リトルエンディアン。
     Utf16Le,
-    /// UTF-16 ビッグエンディアン（BOM 検出）。
+    /// UTF-16 ビッグエンディアン。
     Utf16Be,
-    /// UTF-8/16 として妥当でない場合のフォールバック（既定の ANSI/未知エンコーディング）。
-    Ansi,
+    /// Shift_JIS（日本語 Windows の ANSI コードページ 932）。
+    ShiftJis,
+    /// EUC-JP。ACP にはならないが、日本語テキストの実ファイルでは普通に出会う。
+    EucJp,
+    /// ISO-2022-JP（いわゆる JIS コード）。EUC-JP と同じく ACP にはならない。
+    Iso2022Jp,
+    /// GBK（簡体字中国語 Windows の ACP 936）。
+    Gbk,
+    /// EUC-KR / UHC（韓国語 Windows の ACP 949）。
+    EucKr,
+    /// Big5（繁体字中国語 Windows の ACP 950）。
+    Big5,
+    /// Windows-874（タイ語。ACP 874）。
+    Windows874,
+    /// Windows-1250（中央欧州。ACP 1250）。
+    Windows1250,
+    /// Windows-1251（キリル。ACP 1251）。
+    Windows1251,
+    /// Windows-1252（西欧。いわゆる Latin-1。ACP 1252）。
+    Windows1252,
+    /// Windows-1253（ギリシャ。ACP 1253）。
+    Windows1253,
+    /// Windows-1254（トルコ。ACP 1254）。
+    Windows1254,
+    /// Windows-1255（ヘブライ。ACP 1255）。
+    Windows1255,
+    /// Windows-1256（アラビア。ACP 1256）。
+    Windows1256,
+    /// Windows-1257（バルト。ACP 1257）。
+    Windows1257,
+    /// Windows-1258（ベトナム。ACP 1258）。
+    Windows1258,
+}
+
+impl TextEncoding {
+    /// 手動指定ポップアップ（#1361）に並べる順の正典。
+    ///
+    /// Unicode 系 → 日本語系 → 他の CJK → キリル → 西欧の順。**この列挙の全要素ではない**
+    /// （型ドキュメントの「語彙と候補は別物」を参照）。載せるのは「文字化けの原因になりやすく、
+    /// 人が選び直す先として現実的なもの」で、各国語版 Windows の ACP を網羅する役目は
+    /// [`from_ansi_codepage`](Self::from_ansi_codepage) が持つ。
+    pub const MENU_CANDIDATES: &'static [TextEncoding] = &[
+        Self::Utf8,
+        Self::Utf16Le,
+        Self::Utf16Be,
+        Self::ShiftJis,
+        Self::EucJp,
+        Self::Iso2022Jp,
+        Self::Gbk,
+        Self::EucKr,
+        Self::Big5,
+        Self::Windows1251,
+        Self::Windows1252,
+    ];
+
+    /// メニュー・詳細ストリップに出す表示名。文字コード名は固有名詞なので i18n しない。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf16Le => "UTF-16LE",
+            Self::Utf16Be => "UTF-16BE",
+            Self::ShiftJis => "Shift_JIS",
+            Self::EucJp => "EUC-JP",
+            Self::Iso2022Jp => "ISO-2022-JP",
+            Self::Gbk => "GBK",
+            Self::EucKr => "EUC-KR",
+            Self::Big5 => "Big5",
+            Self::Windows874 => "Windows-874",
+            Self::Windows1250 => "Windows-1250",
+            Self::Windows1251 => "Windows-1251",
+            Self::Windows1252 => "Windows-1252",
+            Self::Windows1253 => "Windows-1253",
+            Self::Windows1254 => "Windows-1254",
+            Self::Windows1255 => "Windows-1255",
+            Self::Windows1256 => "Windows-1256",
+            Self::Windows1257 => "Windows-1257",
+            Self::Windows1258 => "Windows-1258",
+        }
+    }
+
+    /// システムの ANSI コードページ番号（`GetACP`）に対応する値（#1361）。
+    ///
+    /// BOM が無く UTF-8 としても妥当でないバイト列を、どの文字コードとして読むかの既定になる。
+    /// 「ANSI」の本来の意味どおりの復号であって推測（ヒューリスティック）ではない——日本語
+    /// Windows なら 932 → [`ShiftJis`](Self::ShiftJis) で、実際にそのコードページで保存された
+    /// ファイルがそのまま読める。
+    ///
+    /// **Windows が ACP として取りうる値をすべて網羅する。** `GetACP` が返しうるのは DBCS 4 種
+    /// （932 / 936 / 949 / 950）・タイ 874・Windows-125x の 9 種・UTF-8（65001）に限られ、
+    /// ここはその全部を実際の codec へ写す。取りこぼすと、その言語版 Windows では「システムの
+    /// ANSI コードページで読む」という約束が破れて通常の ANSI テキストが化ける（PR #1557 の
+    /// レビュー指摘。以前は 932 以外の DBCS がすべて Windows-1252 に落ちていた）。
+    ///
+    /// `_` に落ちるのは ACP になりえない値だけ（呼び出し側の誤りか、将来の Windows の新値）。
+    /// [`Windows1252`](Self::Windows1252) はどのバイト列でも復号に失敗しないので、
+    /// 少なくとも ASCII 部分は読めるまま残る。
+    pub fn from_ansi_codepage(codepage: u32) -> Self {
+        match codepage {
+            874 => Self::Windows874,
+            932 => Self::ShiftJis,
+            936 => Self::Gbk,
+            949 => Self::EucKr,
+            950 => Self::Big5,
+            1250 => Self::Windows1250,
+            1251 => Self::Windows1251,
+            1252 => Self::Windows1252,
+            1253 => Self::Windows1253,
+            1254 => Self::Windows1254,
+            1255 => Self::Windows1255,
+            1256 => Self::Windows1256,
+            1257 => Self::Windows1257,
+            1258 => Self::Windows1258,
+            65001 => Self::Utf8,
+            _ => Self::Windows1252,
+        }
+    }
+
+    /// 対応する復号器。
+    fn codec(self) -> &'static encoding_rs::Encoding {
+        match self {
+            Self::Utf8 => encoding_rs::UTF_8,
+            Self::Utf16Le => encoding_rs::UTF_16LE,
+            Self::Utf16Be => encoding_rs::UTF_16BE,
+            Self::ShiftJis => encoding_rs::SHIFT_JIS,
+            Self::EucJp => encoding_rs::EUC_JP,
+            Self::Iso2022Jp => encoding_rs::ISO_2022_JP,
+            // WHATWG の GBK 復号器は GB18030 の面まで受けるので、CP936 の実データを取りこぼさない。
+            Self::Gbk => encoding_rs::GBK,
+            // WHATWG の EUC-KR 復号器は Windows の UHC（CP949）拡張込み。
+            Self::EucKr => encoding_rs::EUC_KR,
+            Self::Big5 => encoding_rs::BIG5,
+            Self::Windows874 => encoding_rs::WINDOWS_874,
+            Self::Windows1250 => encoding_rs::WINDOWS_1250,
+            Self::Windows1251 => encoding_rs::WINDOWS_1251,
+            Self::Windows1252 => encoding_rs::WINDOWS_1252,
+            Self::Windows1253 => encoding_rs::WINDOWS_1253,
+            Self::Windows1254 => encoding_rs::WINDOWS_1254,
+            Self::Windows1255 => encoding_rs::WINDOWS_1255,
+            Self::Windows1256 => encoding_rs::WINDOWS_1256,
+            Self::Windows1257 => encoding_rs::WINDOWS_1257,
+            Self::Windows1258 => encoding_rs::WINDOWS_1258,
+        }
+    }
+
+    /// このエンコーディングの BOM（持たないものは `None`）。
+    fn bom(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Utf8 => Some(&[0xEF, 0xBB, 0xBF]),
+            Self::Utf16Le => Some(&[0xFF, 0xFE]),
+            Self::Utf16Be => Some(&[0xFE, 0xFF]),
+            _ => None,
+        }
+    }
+}
+
+/// テキスト復号の指定（#1361）。
+#[derive(Copy, Clone, Debug)]
+pub struct DecodeOptions {
+    /// 利用者が手で指定した文字コード。`None` なら自動判別する。
+    pub forced: Option<TextEncoding>,
+    /// 自動判別が「BOM 無し・UTF-8 としても妥当でない」と結論したときに使う既定。
+    /// 実行環境の ANSI コードページ（`GetACP`）から
+    /// [`TextEncoding::from_ansi_codepage`] で導く。
+    pub ansi_default: TextEncoding,
+}
+
+impl DecodeOptions {
+    /// 自動判別（手動指定なし）。
+    pub fn auto(ansi_default: TextEncoding) -> Self {
+        Self {
+            forced: None,
+            ansi_default,
+        }
+    }
+
+    /// 手動指定（#1361）。指定があるかぎり自動判別は走らないので、ANSI 既定は参照されない
+    /// （呼び出し側に「使われない値」を選ばせないためのコンストラクタ）。
+    pub fn forced(encoding: TextEncoding) -> Self {
+        Self {
+            forced: Some(encoding),
+            ansi_default: encoding,
+        }
+    }
+}
+
+impl Default for DecodeOptions {
+    /// 既定は「自動判別・ANSI は Windows-1252」。ANSI コードページを引けるのは OS に触れる
+    /// infrastructure 層だけなので、実行時の経路では
+    /// [`auto`](Self::auto) に実測値を渡す（この既定はテストと非 Windows 経路のためのもの）。
+    fn default() -> Self {
+        Self::auto(TextEncoding::Windows1252)
+    }
 }
 
 /// テキストプレビュー内容。等幅フォントで描画する。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PreviewText {
     /// デコード済みのテキスト（先頭 [`TEXT_PREVIEW_LIMIT_BYTES`] まで）。
     pub text: String,
     /// 上限で切り詰めたか（末尾に省略がある旨を UI が示せる）。
     pub truncated: bool,
-    /// 推定エンコーディング。
+    /// 実際に復号に使ったエンコーディング（自動判別の結果、または手動指定の値）。
     pub encoding: TextEncoding,
+    /// 復号元の生バイト列（先頭プレフィックス）。
+    ///
+    /// 手動指定（#1361）で**読み直さずに**復号し直すために持つ。上限は
+    /// [`TEXT_PREVIEW_LIMIT_BYTES`] なので高々 256KiB で、復号済み `text` と同程度の大きさに
+    /// しかならない。クラウド / 書庫の仮想ファイルでは再読み取りがネットワーク往復や再展開に
+    /// なるため、「化けている → 別の文字コードを試す」を何度も繰り返す操作で効いてくる。
+    pub raw: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for PreviewText {
+    /// 本文と生バイト列は最大 256KiB あり、そのまま出すとログが埋まる。長さだけを見せる。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewText")
+            .field("text_len", &self.text.len())
+            .field("truncated", &self.truncated)
+            .field("encoding", &self.encoding)
+            .field("raw_len", &self.raw.len())
+            .finish()
+    }
 }
 
 /// メタ表示（フォールバック）へ落ちた理由。
@@ -262,86 +488,87 @@ pub fn classify_ext(ext: Option<&str>) -> PreviewCategory {
     }
 }
 
-/// 読み取ったバイト列（先頭プレフィックス）を、BOM と UTF-8 妥当性からテキストへデコードする。
-///
-/// - UTF-8 BOM（EF BB BF）/ UTF-16 LE/BE BOM を検出したらそれぞれのエンコーディングで復号する。
-/// - BOM 無しは UTF-8 を優先。末尾が切り詰めで途中のマルチバイト列になっている場合
-///   （`truncated == true` 相当で `error_len()` が `None`）は、妥当な先頭までを UTF-8 として扱う。
-/// - それ以外（不正バイトを含む）は ANSI 相当とみなし、`from_utf8_lossy` で最善復号する
-///   （コードページ変換は presentation/OS 依存のため基盤段階では lossy。将来 follow-up）。
+/// 読み取ったバイト列（先頭プレフィックス）をテキストへデコードする。
 ///
 /// `truncated` は呼び出し側が「上限で読み切った（末尾が途中かもしれない）」ことを示すフラグで、
-/// そのまま [`PreviewText::truncated`] に反映する。
-pub fn decode_text_prefix(bytes: &[u8], truncated: bool) -> PreviewText {
-    // UTF-8 BOM
-    if let Some(body) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        let (text, _) = decode_utf8_best_effort(body);
-        return PreviewText {
-            text,
-            truncated,
-            encoding: TextEncoding::Utf8,
-        };
-    }
-    // UTF-16 LE BOM
-    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return PreviewText {
-            text: decode_utf16(body, false),
-            truncated,
-            encoding: TextEncoding::Utf16Le,
-        };
-    }
-    // UTF-16 BE BOM
-    if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return PreviewText {
-            text: decode_utf16(body, true),
-            truncated,
-            encoding: TextEncoding::Utf16Be,
-        };
-    }
-    // BOM 無し: UTF-8 妥当性で判定
-    let (text, valid_utf8) = decode_utf8_best_effort(bytes);
+/// そのまま [`PreviewText::truncated`] に反映するほか、復号の終端処理にも効く（[`decode_text_from`]）。
+pub fn decode_text_prefix(bytes: &[u8], truncated: bool, options: DecodeOptions) -> PreviewText {
+    decode_text_from(Arc::from(bytes), truncated, options)
+}
+
+/// 既に保持している生バイト列から復号する（#1361 の再表示経路）。
+///
+/// 判定の順は次のとおり:
+///
+/// - [`DecodeOptions::forced`] があれば**それだけ**を使う。BOM の有無で覆さない——利用者が
+///   「この文字コードで読み直せ」と言っているのに BOM 由来の推測が勝つと、指定しても何も
+///   変わらないように見える。
+/// - 自動判別は UTF-8 / UTF-16 LE / UTF-16 BE の BOM を見て、無ければ UTF-8 妥当性で決める。
+///   末尾が切り詰めで途中のマルチバイト列になっているだけ（`error_len()` が `None`）なら
+///   UTF-8 とみなす。
+/// - どれでもなければ [`DecodeOptions::ansi_default`]（システムの ANSI コードページ由来）。
+///
+/// 選んだエンコーディングの BOM が先頭にあれば取り除いてから復号し、末尾は `truncated` のとき
+/// 「まだ続きがある」として閉じない。閉じてしまうと途中で切れたマルチバイト列が U+FFFD になり、
+/// 末尾に化けが 1 文字出る。
+pub fn decode_text_from(raw: Arc<[u8]>, truncated: bool, options: DecodeOptions) -> PreviewText {
+    let encoding = options
+        .forced
+        .unwrap_or_else(|| detect_encoding(&raw, options.ansi_default));
+    let body = match encoding.bom() {
+        Some(bom) => raw.strip_prefix(bom).unwrap_or(&raw),
+        None => &raw,
+    };
+    let text = decode_with(encoding.codec(), body, truncated);
     PreviewText {
         text,
         truncated,
-        encoding: if valid_utf8 {
-            TextEncoding::Utf8
-        } else {
-            TextEncoding::Ansi
-        },
+        encoding,
+        raw,
     }
 }
 
-/// UTF-8 として最善復号する。戻り値の 2 要素目は「不正バイト無しで UTF-8 とみなせたか」。
-/// 末尾の切り詰めによる不完全マルチバイト列（`error_len()` が `None`）は妥当扱いにする。
-fn decode_utf8_best_effort(bytes: &[u8]) -> (String, bool) {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => (s.to_string(), true),
-        Err(e) if e.error_len().is_none() => {
-            // 末尾が不完全なマルチバイト列（プレフィックス読みで途中が切れた）。妥当な先頭までを採用。
-            let valid = &bytes[..e.valid_up_to()];
-            // valid_up_to までは必ず妥当なので unwrap は安全。
-            (
-                std::str::from_utf8(valid).unwrap_or_default().to_string(),
-                true,
-            )
+/// BOM と UTF-8 妥当性からエンコーディングを推定する。どちらでもなければ `ansi_default`。
+fn detect_encoding(bytes: &[u8], ansi_default: TextEncoding) -> TextEncoding {
+    for candidate in [
+        TextEncoding::Utf8,
+        TextEncoding::Utf16Le,
+        TextEncoding::Utf16Be,
+    ] {
+        if let Some(bom) = candidate.bom()
+            && bytes.starts_with(bom)
+        {
+            return candidate;
         }
-        Err(_) => (String::from_utf8_lossy(bytes).into_owned(), false),
+    }
+    if is_utf8_prefix(bytes) {
+        TextEncoding::Utf8
+    } else {
+        ansi_default
     }
 }
 
-/// UTF-16 バイト列を復号する。奇数バイトの余りは切り詰めとみなし捨てる。
-fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| {
-            if big_endian {
-                u16::from_be_bytes([c[0], c[1]])
-            } else {
-                u16::from_le_bytes([c[0], c[1]])
-            }
-        })
-        .collect();
-    String::from_utf16_lossy(&units)
+/// 「不正バイト無しで UTF-8 とみなせるか」。末尾の切り詰めによる不完全マルチバイト列
+/// （`error_len()` が `None`）は妥当扱いにする。
+fn is_utf8_prefix(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+/// 復号器を回して文字列にする。`truncated` なら入力を閉じない（末尾の不完全な列を U+FFFD に
+/// しない）。BOM 処理は呼び出し側で済ませてあるので、ここでは行わせない。
+fn decode_with(codec: &'static encoding_rs::Encoding, bytes: &[u8], truncated: bool) -> String {
+    let mut decoder = codec.new_decoder_without_bom_handling();
+    let capacity = decoder
+        .max_utf8_buffer_length(bytes.len())
+        // 上限を見積もれない（オーバーフローする）ほど巨大な入力は来ない
+        // （[`TEXT_PREVIEW_LIMIT_BYTES`] で頭打ち）が、来ても落とさない。
+        .unwrap_or(bytes.len().saturating_mul(4));
+    let mut out = String::with_capacity(capacity);
+    let (_result, _read, _had_errors) = decoder.decode_to_string(bytes, &mut out, !truncated);
+    out
 }
 
 #[cfg(test)]
@@ -367,9 +594,24 @@ mod tests {
         assert_eq!(classify_ext(None), PreviewCategory::Other);
     }
 
+    /// 自動判別・ANSI は Windows-1252（`DecodeOptions::default`）。
+    fn auto() -> DecodeOptions {
+        DecodeOptions::default()
+    }
+
+    /// 自動判別・ANSI は Shift_JIS（日本語 Windows 相当）。
+    fn auto_sjis() -> DecodeOptions {
+        DecodeOptions::auto(TextEncoding::ShiftJis)
+    }
+
+    /// 手動指定（#1361）。ANSI 既定は指定があるかぎり参照されない。
+    fn forced(encoding: TextEncoding) -> DecodeOptions {
+        DecodeOptions::forced(encoding)
+    }
+
     #[test]
     fn decode_plain_ascii_is_utf8() {
-        let t = decode_text_prefix(b"hello world\n", false);
+        let t = decode_text_prefix(b"hello world\n", false, auto());
         assert_eq!(t.text, "hello world\n");
         assert_eq!(t.encoding, TextEncoding::Utf8);
         assert!(!t.truncated);
@@ -379,7 +621,7 @@ mod tests {
     fn decode_utf8_bom_is_stripped() {
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice("あ".as_bytes());
-        let t = decode_text_prefix(&bytes, false);
+        let t = decode_text_prefix(&bytes, false, auto());
         assert_eq!(t.text, "あ");
         assert_eq!(t.encoding, TextEncoding::Utf8);
     }
@@ -388,7 +630,7 @@ mod tests {
     fn decode_utf16le_bom() {
         // "AB" を UTF-16LE + BOM で。
         let bytes = [0xFF, 0xFE, b'A', 0x00, b'B', 0x00];
-        let t = decode_text_prefix(&bytes, false);
+        let t = decode_text_prefix(&bytes, false, auto());
         assert_eq!(t.text, "AB");
         assert_eq!(t.encoding, TextEncoding::Utf16Le);
     }
@@ -396,7 +638,7 @@ mod tests {
     #[test]
     fn decode_utf16be_bom() {
         let bytes = [0xFE, 0xFF, 0x00, b'A', 0x00, b'B'];
-        let t = decode_text_prefix(&bytes, false);
+        let t = decode_text_prefix(&bytes, false, auto());
         assert_eq!(t.text, "AB");
         assert_eq!(t.encoding, TextEncoding::Utf16Be);
     }
@@ -406,20 +648,174 @@ mod tests {
         // "あ" (E3 81 82) の先頭 2 バイトだけ（末尾で切り詰められた状況）。
         let full = "xあ".as_bytes(); // 'x' + 3 バイト
         let cut = &full[..full.len() - 1]; // 最後の 1 バイトを落とす → 不完全な末尾
-        let t = decode_text_prefix(cut, true);
+        let t = decode_text_prefix(cut, true, auto());
         // 妥当な先頭 "x" までが UTF-8 として採用され、不正バイト扱いにならない。
         assert_eq!(t.encoding, TextEncoding::Utf8);
         assert_eq!(t.text, "x");
         assert!(t.truncated);
     }
 
+    // ===== ANSI コードページ既定（#1361）=====
+
     #[test]
-    fn invalid_bytes_fall_back_to_ansi_lossy() {
-        // 0xFF 単体は UTF-8 として不正（error_len は Some）。
-        let bytes = [b'a', 0xFF, b'b'];
-        let t = decode_text_prefix(&bytes, false);
-        assert_eq!(t.encoding, TextEncoding::Ansi);
-        // lossy 復号で U+FFFD を含む。
-        assert!(t.text.contains('a') && t.text.contains('b'));
+    fn shift_jis_bytes_are_readable_on_a_japanese_ansi_codepage() {
+        // 日本語 Windows（CP932）で保存された「日本語」。UTF-8 としては不正なので、かつては
+        // from_utf8_lossy で必ず化けていた。
+        let (bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode("日本語テキスト");
+        assert!(!had_errors, "テスト入力は Shift_JIS で表現できること");
+        let t = decode_text_prefix(&bytes, false, auto_sjis());
+        assert_eq!(t.encoding, TextEncoding::ShiftJis);
+        assert_eq!(t.text, "日本語テキスト");
+        assert!(
+            !t.text.contains('\u{FFFD}'),
+            "ANSI コードページで読めば置換文字は出ない"
+        );
+    }
+
+    #[test]
+    fn ansi_default_only_applies_when_utf8_detection_fails() {
+        // 妥当な UTF-8 は ANSI 既定が Shift_JIS でも UTF-8 のまま読む。
+        let t = decode_text_prefix("日本語".as_bytes(), false, auto_sjis());
+        assert_eq!(t.encoding, TextEncoding::Utf8);
+        assert_eq!(t.text, "日本語");
+    }
+
+    #[test]
+    fn ansi_codepage_maps_to_a_named_encoding() {
+        // `GetACP` が返しうる値の**全部**が、その言語版 Windows の実際の文字コードへ写ること。
+        // 1 つでも取りこぼすと、その言語版では「システムの ANSI コードページで読む」という約束が
+        // 破れ、通常の ANSI テキストが Windows-1252 で復号されて化ける（PR #1557 のレビュー指摘）。
+        // 表を書き足したら**ここへも 1 行足す**——網羅の根拠がこの表だけになるため。
+        let table = [
+            (874, TextEncoding::Windows874),
+            (932, TextEncoding::ShiftJis),
+            (936, TextEncoding::Gbk),
+            (949, TextEncoding::EucKr),
+            (950, TextEncoding::Big5),
+            (1250, TextEncoding::Windows1250),
+            (1251, TextEncoding::Windows1251),
+            (1252, TextEncoding::Windows1252),
+            (1253, TextEncoding::Windows1253),
+            (1254, TextEncoding::Windows1254),
+            (1255, TextEncoding::Windows1255),
+            (1256, TextEncoding::Windows1256),
+            (1257, TextEncoding::Windows1257),
+            (1258, TextEncoding::Windows1258),
+            (65001, TextEncoding::Utf8),
+        ];
+        for (codepage, expected) in table {
+            assert_eq!(
+                TextEncoding::from_ansi_codepage(codepage),
+                expected,
+                "ACP {codepage} は {} で読むこと",
+                expected.label()
+            );
+        }
+    }
+
+    /// ACP になりえない値だけが Windows-1252 へ落ちること（どのバイト列でも復号に失敗しない値）。
+    #[test]
+    fn only_impossible_codepages_fall_back() {
+        assert_eq!(
+            TextEncoding::from_ansi_codepage(0),
+            TextEncoding::Windows1252
+        );
+        assert_eq!(
+            TextEncoding::from_ansi_codepage(20932),
+            TextEncoding::Windows1252,
+            "EUC-JP は ACP にならない（`GetACP` は返さない）"
+        );
+    }
+
+    /// 各国語版 Windows の ACP で、その言語のテキストが化けずに読めること（PR #1557 の指摘）。
+    ///
+    /// 対応表の写し間違い（例: 936 → Big5）はコードページ番号の突き合わせだけでは落ちない。
+    /// 実バイト列を往復させて初めて「その codec で読めている」と言える。
+    #[test]
+    fn text_saved_in_a_non_japanese_ansi_codepage_is_readable() {
+        let cases = [
+            (936, encoding_rs::GBK, "简体中文"),
+            (949, encoding_rs::EUC_KR, "한국어"),
+            (950, encoding_rs::BIG5, "繁體中文"),
+            (1251, encoding_rs::WINDOWS_1251, "Кириллица"),
+            (1253, encoding_rs::WINDOWS_1253, "Ελληνικά"),
+        ];
+        for (codepage, codec, sample) in cases {
+            let (bytes, _, had_errors) = codec.encode(sample);
+            assert!(!had_errors, "ACP {codepage} のテスト入力が表現できない");
+            let options = DecodeOptions::auto(TextEncoding::from_ansi_codepage(codepage));
+            let decoded = decode_text_prefix(&bytes, false, options);
+            assert_eq!(decoded.text, sample, "ACP {codepage} の既定で読めること");
+            assert!(
+                !decoded.text.contains('\u{FFFD}'),
+                "ACP {codepage} で置換文字が出ている"
+            );
+        }
+    }
+
+    // ===== 手動指定（#1361）=====
+
+    #[test]
+    fn forced_encoding_decodes_bytes_the_detector_would_have_misread() {
+        let (bytes, _, _) = encoding_rs::EUC_JP.encode("漢字");
+        // ANSI 既定が Windows-1252 の環境では自動判別が化ける。
+        let auto_read = decode_text_prefix(&bytes, false, auto());
+        assert_ne!(auto_read.text, "漢字");
+        // 手で EUC-JP を指定すれば読める。
+        let forced_read = decode_text_prefix(&bytes, false, forced(TextEncoding::EucJp));
+        assert_eq!(forced_read.encoding, TextEncoding::EucJp);
+        assert_eq!(forced_read.text, "漢字");
+    }
+
+    #[test]
+    fn forced_encoding_wins_over_a_bom() {
+        // UTF-8 BOM 付き。手で Shift_JIS を指定したら、BOM を理由に UTF-8 へ戻してはいけない
+        // （指定しても何も変わらないように見えてしまう）。
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("abc".as_bytes());
+        let t = decode_text_prefix(&bytes, false, forced(TextEncoding::ShiftJis));
+        assert_eq!(t.encoding, TextEncoding::ShiftJis);
+        assert!(t.text.ends_with("abc"));
+    }
+
+    #[test]
+    fn forced_encoding_strips_its_own_bom() {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend_from_slice(&[b'A', 0x00]);
+        let t = decode_text_prefix(&bytes, false, forced(TextEncoding::Utf16Le));
+        assert_eq!(t.text, "A", "指定した文字コードの BOM は取り除く");
+    }
+
+    #[test]
+    fn truncated_tail_does_not_produce_a_replacement_character() {
+        // Shift_JIS の 2 バイト文字が途中で切れた状態（上限読みで起きる）。
+        let (full, _, _) = encoding_rs::SHIFT_JIS.encode("あい");
+        let cut = &full[..full.len() - 1];
+        let t = decode_text_prefix(cut, true, forced(TextEncoding::ShiftJis));
+        assert_eq!(t.text, "あ", "切れた末尾は捨てる（U+FFFD にしない）");
+        assert!(!t.text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn raw_bytes_are_kept_for_redecoding_without_rereading() {
+        let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode("表示");
+        let first = decode_text_prefix(&bytes, false, auto());
+        assert_ne!(first.text, "表示", "Windows-1252 既定では化ける");
+        // 保持した生バイト列だけで読み直せる（ファイルへは触らない）。
+        let again = decode_text_from(first.raw.clone(), false, forced(TextEncoding::ShiftJis));
+        assert_eq!(again.text, "表示");
+        assert_eq!(&*again.raw, &*first.raw);
+    }
+
+    #[test]
+    fn every_encoding_has_a_distinct_label() {
+        let mut labels: Vec<&str> = TextEncoding::MENU_CANDIDATES
+            .iter()
+            .map(|e| e.label())
+            .collect();
+        let count = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), count, "ポップアップの表示名は重複しないこと");
     }
 }
