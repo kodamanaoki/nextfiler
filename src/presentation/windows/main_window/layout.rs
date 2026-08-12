@@ -8,8 +8,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, MINMAXINFO, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT, WM_SETTINGCHANGE,
-    WM_SIZE, WM_THEMECHANGED,
+    SWP_NOZORDER, SetWindowPos, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
 };
 
 /// # Safety
@@ -154,6 +154,14 @@ pub unsafe fn handle(
             }
 
             Some(LRESULT(0))
+        }
+        // モニターの着脱・解像度変更（#1419）。取り残されたウィンドウをその場で救う。
+        // 起動時（`placement::corrected_startup_rect`）と同じ判定を、動作中のこの 1 点でも通す。
+        // 判定は「載っていない」ときだけ動かすので、正常な配置には触れない（`DefWindowProc` へ
+        // 落として OS 既定の処理も続けさせる）。
+        WM_DISPLAYCHANGE => {
+            super::placement::ensure_window_reachable(hwnd);
+            None
         }
         // ハイコントラストの切り替えはテーマの入れ替えを伴い、`WM_THEMECHANGED` として届く
         // （#905）。`WM_SETTINGCHANGE(SPI_SETHIGHCONTRAST)` と二重に来ることもあるが、

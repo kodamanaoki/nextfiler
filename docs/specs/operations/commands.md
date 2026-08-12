@@ -247,6 +247,7 @@ args = "$D $O"
 | `settings` | `config` `preferences` `options` | 設定 | ○ |
 | `about` | — | バージョン情報 | — |
 | `shortcuts` | `keys` `keyboard` `cheatsheet` `help` | キーボードショートカット一覧 | ○ |
+| `center-window` | `center` `recenter` | ウィンドウを中央へ | ○ |
 
 #### ネットワーク / クラウド
 
