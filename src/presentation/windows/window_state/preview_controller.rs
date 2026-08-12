@@ -154,8 +154,13 @@ impl PreviewController {
                     .sum(),
             };
         }
+        // どの一覧を見ているかも鍵に含める。項目の `path` だけでは、接続情報を持たない FS
+        // （SFTP/FTP のリモート絶対パス）で別ホストの同名同サイズのファイルと衝突する。
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let folder_url = pane.get_current_path().to_canonical_url();
         match selected.first().or(focused) {
             Some(item) if !item.file_type.is_dir() => PreviewShown::File {
+                folder_url,
                 path: item.path.clone(),
                 name: item.name.clone(),
                 size: item.size,
@@ -163,17 +168,15 @@ impl PreviewController {
                 attributes: item.attributes,
             },
             Some(dir) => PreviewShown::Folder {
+                folder_url,
                 path: dir.path.clone(),
                 name: dir.name.clone(),
                 modified: dir.last_modified,
             },
-            None => {
-                let pane = &state.ui.pane_manager.panes[pane_index];
-                PreviewShown::CurrentFolder {
-                    url: pane.get_current_path().to_canonical_url(),
-                    item_count: Self::current_folder_item_count(pane),
-                }
-            }
+            None => PreviewShown::CurrentFolder {
+                url: folder_url,
+                item_count: Self::current_folder_item_count(pane),
+            },
         }
     }
 
@@ -932,6 +935,63 @@ mod tests {
             &before,
             "アクティブペイン（0）の対象を出したままであること"
         );
+    }
+
+    /// 同じパス・同じサイズ・同じ更新日時でも、**見ているフォルダーが違えば別物**として出し直す
+    /// こと。項目の `path` は FS によって接続情報を含まない（SFTP/FTP はリモート絶対パスその
+    /// もの）ため、パスだけを鍵にすると別ホストの同名ファイルでプレビューが前の接続先のまま残る。
+    #[test]
+    fn the_same_path_in_another_folder_is_a_different_target() {
+        let mut state = state_with_preview_open();
+
+        navigate(&mut state, vec![mk_item("notes.txt")], "notes.txt");
+        let first = shown(&state).clone();
+
+        // 現在フォルダーだけを差し替える（項目は同じ path/size/更新日時のまま）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(crate::domain::virtual_path::VirtualPath::from_physical(
+                std::path::PathBuf::from("C:\\other"),
+            ));
+        navigate(&mut state, vec![mk_item("notes.txt")], "notes.txt");
+
+        assert_ne!(
+            shown(&state),
+            &first,
+            "別のフォルダー（別 FS）の同名ファイルは同一視しないこと"
+        );
+    }
+
+    /// 複数選択のダイジェストは件数と合計サイズだけで決まること（描画がその 2 値しか使わない）。
+    /// 件数が変われば出し直し、内訳だけが入れ替わって合計が同じなら出し直さない。
+    #[test]
+    fn the_multi_selection_digest_is_keyed_by_count_and_total_size() {
+        let two = PreviewController::desired_content(
+            &state_with_preview_open(),
+            0,
+            &[mk_item("a.txt"), mk_item("b.txt")],
+            None,
+        );
+        let two_other_names = PreviewController::desired_content(
+            &state_with_preview_open(),
+            0,
+            &[mk_item("c.txt"), mk_item("d.txt")],
+            None,
+        );
+        let three = PreviewController::desired_content(
+            &state_with_preview_open(),
+            0,
+            &[mk_item("a.txt"), mk_item("b.txt"), mk_item("c.txt")],
+            None,
+        );
+
+        assert!(matches!(two, PreviewShown::Multi { count: 2, .. }));
+        assert_eq!(
+            two, two_other_names,
+            "件数も合計サイズも同じなら同じダイジェスト＝出し直さない"
+        );
+        assert_ne!(two, three, "件数が変われば出し直すこと");
     }
 
     /// 対象なし（空フォルダー）では現在フォルダーの情報を出し、フォルダーが変われば追随すること。

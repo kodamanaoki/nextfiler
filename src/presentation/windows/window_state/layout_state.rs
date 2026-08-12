@@ -43,6 +43,11 @@ pub struct LayoutState {
 
 /// プレビューへ出している対象の同一性（#1569）。
 ///
+/// **どの一覧を見ているか（`folder_url`）を必ず併せて持つ。** 項目の `path` は FS によって
+/// 接続情報を含まない（SFTP/FTP はリモート絶対パスそのもの）ので、パス・サイズ・更新日時だけを
+/// 鍵にすると**別ホストの同名同サイズのファイル**が同一と判定され、前の接続先の内容が残る
+/// （対象／FS／パス形は一組で決める。#1545 と同じ型）。
+///
 /// **持つのは描画に効く値だけ**にしてある。プレビューの追随は `ILVN_COMMAND_TARGET_CHANGED`
 /// のほかにフォルダー移動の確定点（`DirectoryListingController`）からも走るため、同じものを
 /// 出し直さない判定がここに要る。判定を「選択が変わったか」ではなく「**出すものが変わったか**」
@@ -55,6 +60,7 @@ pub enum PreviewShown {
     /// 単一ファイル → 内容＋詳細。中身が変われば出し直せるよう、サイズ・更新日時・属性まで含む
     /// （詳細ストリップに出る値でもある）。
     File {
+        folder_url: String,
         path: std::path::PathBuf,
         name: String,
         size: u64,
@@ -63,6 +69,7 @@ pub enum PreviewShown {
     },
     /// フォーカス中のフォルダー → フォルダー情報（名前＋種類＋更新日時）。
     Folder {
+        folder_url: String,
         path: std::path::PathBuf,
         name: String,
         modified: Option<std::time::SystemTime>,
