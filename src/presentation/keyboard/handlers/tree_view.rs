@@ -214,6 +214,13 @@ mod tests {
                 "End も同様に素通しし、ツリーの既定（末尾のノードへ）へ戻る",
             ),
             (
+                KEY_4,
+                false,
+                false,
+                Outcome::PassThrough,
+                "4 は #1526 で束縛を手放した。ツリーでも素通しして組み込みの既定へ委ねる",
+            ),
+            (
                 VK_F6.0,
                 false,
                 false,

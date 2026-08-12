@@ -883,8 +883,9 @@ impl KeyboardHandler {
                 // `CBN_KILLFOCUS` を出し、`OmnibarController::on_edit_focus_lost` がパンくずへ戻す。
                 //
                 // フィルタ等の入力モードが生きたままここへ来ると `activate_edit` がそれを畳む
-                // （`dismiss_*_if_active`）。旧来 `4` キーで入ったときと同じ扱いで、入口が
-                // 1 つ増えても「アドレスバーをパス入力にすると他モードは解除される」規則は変わらない。
+                // （`dismiss_*_if_active`）。パンくずクリック・コマンドパレットから入ったときと
+                // 同じ扱いで、入口が増えても「アドレスバーをパス入力にすると他モードは解除される」
+                // 規則は変わらない。
                 crate::presentation::windows::window_state::OmnibarController::activate_edit(
                     state, window,
                 );

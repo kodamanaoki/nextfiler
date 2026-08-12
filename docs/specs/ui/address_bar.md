@@ -7,7 +7,7 @@
 | モード（[`OmnibarMode`](../../../src/presentation/components/omnibar.rs)） | COMBOBOX | 起動 | 確定（Enter） |
 | --- | :---: | --- | --- |
 | `Breadcrumb`（既定, #676） | 隠れる | — | — |
-| `Edit`（パス編集） | 可視 | パンくずの空白部クリック / `4` | パスとしてナビゲート |
+| `Edit`（パス編集） | 可視 | パンくずの空白部クリック / `Tab` 巡回（#1532） / パレット `focus-address-bar` | パスとしてナビゲート |
 | `Filter`（即時フィルタ, #642） | 可視 | `/` | 打鍵ごとに適用（Enter でリストへ） |
 | `Command`（コマンドパレット, #42） | 可視 | `:` | 選択候補（未選択なら先頭）の `WM_COMMAND` を送出 |
 | `Search`（検索, #649） | 可視 | `S` | 入力語を `SearchQuery::parse_omnibar_text` で解釈し `VirtualPath::Search` へナビゲート（#482） |

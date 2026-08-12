@@ -294,6 +294,13 @@ mod tests {
                 "End も #1525 で束縛を手放し、リストの既定（末尾へ移動）へ戻った",
             ),
             (
+                KEY_4,
+                false,
+                false,
+                Outcome::PassThrough,
+                "4 は #1526 で束縛を手放した。英字ではないので消費もせずリストの既定へ落ちる",
+            ),
+            (
                 VK_F6.0,
                 false,
                 false,

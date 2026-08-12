@@ -72,7 +72,8 @@ impl OmnibarController {
 
     /// パス編集モード（COMBOBOX 可視）へ入る（#676）。
     ///
-    /// パンくずの空白部クリックと `4` キーの共通入口。全パスを選択状態にして、
+    /// パンくずの空白部クリック・`Tab` 巡回での立ち寄り（#1532）・コマンドパレットの
+    /// `focus-address-bar` の共通入口（既定キー `4` は #1526 で撤去）。全パスを選択状態にして、
     /// そのまま打ち直せるようにする（Explorer / Files と同じ挙動）。
     pub fn activate_edit(state: &mut WindowState, window: HWND) {
         // 他モードから直接来た場合に前モードの後始末を飛ばさない（activate_search と同方針）。

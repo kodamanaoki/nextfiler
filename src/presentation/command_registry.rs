@@ -1295,14 +1295,16 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        // 既定キー `4` は #1526 で撤去した。撤去だけだとアドレスバー編集への到達手段が
+        // マウスクリックと `Tab` 巡回（#1532）だけになるため、パレットにも載せる。
         id: menu::IDM_OMNIBAR_EDIT,
         name: "focus-address-bar",
         name_key: "cmd-omnibar-edit",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &[],
-        in_palette: false,
+        aliases: &["address-bar", "address"],
+        in_palette: true,
         scope: Scope::Any,
         category: Category::Navigation,
         enabled: always,
@@ -3352,6 +3354,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["term", "winmerge"]
         );
+    }
+
+    /// アドレスバーへのフォーカスはパレットから起動できる（#1526）。
+    ///
+    /// 既定キー `4` を手放した代わりの入口なので、`in_palette` を戻すとキーボードからの
+    /// 到達手段が `Tab` 巡回（#1532）だけになる。束縛を外したことは binding.rs の
+    /// `focus_address_bar_has_no_default_binding` が見る。
+    #[test]
+    fn focus_address_bar_is_in_the_palette() {
+        let c = by_name("focus-address-bar").expect("focus-address-bar が引けない");
+        assert!(c.in_palette, "パレット掲載が外れている");
+        // 実際に候補へ出るところまで見る（`in_palette` を立てても `enabled` が絞れば出ない）。
+        // 照合はエイリアス経由。`by_name` はコマンド名しか見ないので、ここでは使えない。
+        for query in ["focus-address-bar", "address"] {
+            assert_eq!(
+                palette(query, &full()).first().and_then(builtin_id),
+                Some(c.id),
+                "'{query}' でアドレスバーが先頭候補にならない"
+            );
+        }
     }
 
     /// 命名規約と全コマンド名がドキュメントに載っていること（#1355 の作業内容 6）。
