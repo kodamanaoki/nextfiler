@@ -162,51 +162,23 @@ impl MainWindow {
 
             // 保存済みの位置がどのモニターにも載っていなければ主モニター中央へ引き戻す（#1419）。
             // 前回終了時のモニターが外れている（外部ディスプレイを抜いた等）と、そのまま渡した
-            // ウィンドウは見えない場所で生き続けて操作できなくなる。設定は書き換えず、この起動の
-            // 位置だけを直す（次の `save_config` で新しい位置が保存される）。
-            let (start_x, start_y, start_w, start_h) = match placement::corrected_startup_rect(
+            // ウィンドウは見えない場所で生き続けて操作できなくなる。
+            let start = placement::startup_rect(
                 config.window.x,
                 config.window.y,
                 config.window.width,
                 config.window.height,
-            ) {
-                Some(fixed) => {
-                    log::warn!(
-                        "保存されたウィンドウ位置がどのモニターにも載っていないため主モニター中央へ復帰: \
-                         ({}, {}) {}x{} -> ({}, {}) {}x{}",
-                        config.window.x,
-                        config.window.y,
-                        config.window.width,
-                        config.window.height,
-                        fixed.left,
-                        fixed.top,
-                        fixed.right - fixed.left,
-                        fixed.bottom - fixed.top,
-                    );
-                    (
-                        fixed.left,
-                        fixed.top,
-                        fixed.right - fixed.left,
-                        fixed.bottom - fixed.top,
-                    )
-                }
-                None => (
-                    config.window.x,
-                    config.window.y,
-                    config.window.width,
-                    config.window.height,
-                ),
-            };
+            );
 
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 class_name,
                 title_pcwstr,
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
-                start_x,
-                start_y,
-                start_w,
-                start_h,
+                start.left,
+                start.top,
+                start.right - start.left,
+                start.bottom - start.top,
                 None,
                 None,
                 Some(instance.into()),

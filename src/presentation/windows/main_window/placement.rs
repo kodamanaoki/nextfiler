@@ -7,7 +7,7 @@
 //!
 //! ここは「どこに置き直すか」を決める層で、次の 3 つの入口から使う。
 //!
-//! - 起動時（[`corrected_startup_rect`]）: `CreateWindowExW` の直前に保存値を検証する。
+//! - 起動時（[`startup_rect`]）: `CreateWindowExW` の直前に保存値を検証する。
 //! - `WM_DISPLAYCHANGE`（[`ensure_window_reachable`]）: 動作中のモニター着脱・解像度変更。
 //! - `center-window` コマンド（[`center_window_on_primary`]）: 手動の復帰手段。
 //!
@@ -177,16 +177,31 @@ pub fn query_monitors() -> Option<Monitors> {
     Some(monitors)
 }
 
-/// 起動時（`CreateWindowExW` の直前）に保存済み矩形を検証する。補正が要るときだけ `Some`。
-pub fn corrected_startup_rect(x: i32, y: i32, width: i32, height: i32) -> Option<RECT> {
-    let monitors = query_monitors()?;
+/// 起動時（`CreateWindowExW` の直前）に、保存済み矩形から**実際に使う矩形**を決める。
+///
+/// 設定ファイルは書き換えない。この起動の位置だけを直し、次の `save_config` で新しい位置が
+/// 入る（構成が戻れば元の位置がまた保存されるので、片方のモニターを外しただけで配置の記憶が
+/// 消える、という副作用を持たせない）。
+pub fn startup_rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
     let saved = RECT {
         left: x,
         top: y,
         right: x + width,
         bottom: y + height,
     };
-    ensure_reachable(&saved, &monitors)
+    let Some(monitors) = query_monitors() else {
+        return saved;
+    };
+    match ensure_reachable(&saved, &monitors) {
+        Some(fixed) => {
+            log::warn!(
+                "保存されたウィンドウ位置がどのモニターにも載っていないため主モニター中央へ復帰: \
+                 {saved:?} -> {fixed:?}"
+            );
+            fixed
+        }
+        None => saved,
+    }
 }
 
 /// `hwnd` が画面外なら主モニター中央へ引き戻す（`WM_DISPLAYCHANGE` から呼ぶ）。
