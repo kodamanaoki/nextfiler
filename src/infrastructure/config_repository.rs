@@ -277,6 +277,11 @@ impl ConfigRepository {
     /// バックアップを作れないことを理由に保存を止めると、`.bak` が読み取り専用になっている
     /// だけで設定を二度と保存できなくなる。warn ログに残して保存は続ける。
     ///
+    /// ただし**取り損ねても後続の save で再試行はしない**。その save が原本を上書きして
+    /// しまう以上、次に `.bak` へ書けるのは自分が書いた内容だけで、前セッションの健全な
+    /// `.bak` を既定値で潰しかねない（防ぎたい事故そのもの）。世代は最初の save で
+    /// 結果によらず確定させる。
+    ///
     /// **1 世代なので、事故に気づかず再起動すると `.bak` も失われる**（新しいセッションの
     /// 最初の save が回転させる）。多世代管理は行わない方針（#1446）。
     fn back_up_before_overwrite(&self, next_content: &[u8]) {
@@ -292,6 +297,8 @@ impl ConfigRepository {
                 return;
             }
             Err(e) => {
+                // 取り損ねたが save は続く。以降は諦める（下記）。
+                self.backup_taken.store(true, Ordering::Relaxed);
                 log::warn!(
                     "Failed to read {} for backup; saving without one: {:?}",
                     self.file_path.display(),
@@ -301,20 +308,24 @@ impl ConfigRepository {
             }
         };
         if current == next_content {
-            // 内容が変わらない save。世代は次の実変更のために取っておく。
+            // 内容が変わらない save。書き込んでも原本はディスクに残るので、
+            // 世代は次の実変更のために取っておく。
             return;
         }
         let backup = self.sibling_with_suffix(".bak");
         match fs::write(&backup, &current) {
             Ok(()) => {
                 log::info!("Backed up the previous config to {}", backup.display());
-                self.backup_taken.store(true, Ordering::Relaxed);
             }
             Err(e) => {
                 // 保存は止めない（上の doc コメント参照）。
                 log::warn!("Failed to back up config to {}: {:?}", backup.display(), e);
             }
         }
+        // 成否によらずここで世代を確定させる。この save が原本を上書きしてしまう以上、
+        // 次の save で `.bak` へ書けるのは**自分が書いた内容**しかない。それで再試行すると、
+        // 前セッションの健全な `.bak` を既定値で上書きしかねない——本来防ぎたい事故そのもの。
+        self.backup_taken.store(true, Ordering::Relaxed);
     }
 
     fn preserve_unreadable(&self) -> Option<PathBuf> {
@@ -1098,6 +1109,36 @@ unknown_key_kept_by_hand = 42
 
         let saved = fs::read_to_string(&file_path).expect("原本を読めない");
         assert!(saved.contains("width = 1600"), "保存後の内容: {saved}");
+    }
+
+    /// バックアップを取り損ねた save の後、後続の save は再試行しない（#1446）。
+    ///
+    /// 再試行すると、その時点で原本は 1 回目の save に上書きされているので `.bak` へ入るのは
+    /// **自分が書いた内容**になる。設定が既定へ落ちた起動でこれが起きると、前セッションの
+    /// 健全な `.bak` を既定値で潰す——本来防ぎたい事故そのもの。
+    ///
+    /// 退避先を一時的にディレクトリにして 1 回目を失敗させ、その障害を取り除いてから
+    /// 2 回目を保存する。
+    #[test]
+    fn a_failed_backup_is_not_retried_by_later_saves() {
+        let original = "language = 'ja'\n";
+        let (temp_dir, _file_path, repo) = setup_config_dir(Some(original));
+        let backup_path = temp_dir.path().join("config.toml.bak");
+        fs::create_dir(&backup_path).expect("退避先ディレクトリの作成に失敗しました");
+
+        let mut config = repo.load();
+        config.window.width = 1600;
+        repo.save(&config).expect("1 回目の保存に失敗しました");
+
+        // 障害を取り除いても、この起動ではもうバックアップを取らない。
+        fs::remove_dir(&backup_path).expect("退避先ディレクトリの削除に失敗しました");
+        config.window.width = 1440;
+        repo.save(&config).expect("2 回目の保存に失敗しました");
+
+        assert!(
+            !backup_path.exists(),
+            "原本を失った後に自分が書いた内容を `.bak` へ書いてはいけない"
+        );
     }
 
     /// `save_blocked` のセッションでは `.bak` も書かない（#1290 + #1446）。
