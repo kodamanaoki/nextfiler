@@ -794,13 +794,12 @@ impl DirectoryListingController {
         let target_name = prepared.target_name.clone();
         let kind = prepared.kind;
         // ワーカーが整列してからここへ届くまでの間に、設定ダイアログで自然順（#1357）が
-        // 切り替わっていることがある。その場合は整列済み扱いにせず、ここで並べ替え直す
-        // （並びだけ旧モードのまま新モードの照合キーでモデルを作ると、差分挿入の二分探索の
-        // 前提が崩れる）。`None`（固定配置の合成リスティング）は元から名前順ではないので触らない。
-        let presorted = prepared.sorted_natural.is_none_or(|sorted_with| {
-            sorted_with == crate::application::name_sort::natural_sort_enabled()
+        // 切り替わっていることがある。`None`（固定配置の合成リスティング）は元から名前順では
+        // ないので触らない。
+        let stale_sort_mode = prepared.sorted_natural.is_some_and(|sorted_with| {
+            sorted_with != crate::application::name_sort::natural_sort_enabled()
         });
-        let items = if early_committed {
+        let mut items = if early_committed {
             // ストリーミング初回バッチで `begin_navigation` 済み。navigator 状態は確定パスで
             // 確定済みのため再コミットせず（履歴の二重 push を避ける, #557）、最終ソート用の
             // 全件 items だけ取り出す。
@@ -810,6 +809,15 @@ impl DirectoryListingController {
                 .navigator
                 .commit_navigation(prepared)
         };
+        // 旧モードで整列された items をそのままモデルへ渡すと、並びは旧モード・照合キーは新モード
+        // という食い違ったモデルになり、差分挿入の二分探索の前提（`order` が現在の比較関数で
+        // 整列済み）が崩れる。**タブの可視/不可視で分岐する前に**ここで並べ替え直す
+        // （非アクティブタブは `apply_items_to_pane` を通らず `build_list_model` へ直行し、
+        // かつ `build_list_model` は保存済みソートが既定 Name 昇順なら再ソートしない）。
+        if stale_sort_mode {
+            crate::application::item_model::sort_in_display_order(&mut items);
+        }
+        let items = items;
 
         let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
         let is_active_tab_in_pane = tab_idx == active_tab_idx;
@@ -852,13 +860,14 @@ impl DirectoryListingController {
             return;
         }
 
-        // 描画 + UI 状態更新。items は list_for_request がワーカー側で整列済み（`presorted`）。
+        // 描画 + UI 状態更新。items はワーカー側（list_for_request）で整列済み、モードが陳腐化して
+        // いれば直前でここが並べ替え直しているので、いずれにせよ `presorted`。
         let _ = DirectoryListingController::apply_items_to_pane(
             state,
             pane_idx,
             items,
             target_name.as_deref(),
-            presorted,
+            true,
         );
 
         use crate::application::navigator::NavKind;
@@ -2293,6 +2302,74 @@ mod tests {
             selected(&state),
             Some(0),
             "サイズ昇順の表示で `b.txt` の行（先頭）が選ばれること"
+        );
+    }
+
+    /// 列挙中に自然順（#1357）が切り替わったら、**非アクティブタブでも**並べ替え直す。
+    ///
+    /// 非アクティブタブは `apply_items_to_pane` を通らず `build_list_model` へ直行し、
+    /// `build_list_model` は保存済みソートが既定（Name 昇順）なら再ソートしない。ここで
+    /// 並べ替えないと「並びは旧モード・照合キーは新モード」のモデルになり、表示が誤るだけで
+    /// なく後続の差分挿入が依存する整列済み前提（`order` が現在の比較関数で整列済み）も崩れる。
+    #[test]
+    fn hidden_tab_resorts_when_the_natural_sort_mode_changed_mid_listing() {
+        use crate::application::name_sort::NaturalSortGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        // 受け取り時点は自然順 ON。ワーカーは OFF で整列した、という食い違いを作る。
+        let _guard = NaturalSortGuard::set(true);
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        // 2 枚目のタブ（非アクティブ）へモックを差す。
+        let dest = VirtualPath::from_physical(PathBuf::from("C:\\dest"));
+        let hidden = state.ui.pane_manager.panes[0].add_tab(dest.clone());
+        assert_ne!(
+            hidden, state.ui.pane_manager.panes[0].active_tab_index,
+            "2 枚目のタブは非アクティブである前提"
+        );
+        let mock = MockListView::new();
+        let model_items = mock.model_items.clone();
+        state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
+
+        let job = JobId::from_raw(7);
+        state.ui.pane_manager.panes[0].tabs[hidden].in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: dest.clone(),
+                result: Ok(PreparedListing {
+                    path: dest,
+                    fs,
+                    // 自然順 OFF（素の辞書順）で整列された並び。
+                    items: vec![
+                        parent_dir_item(),
+                        mk_item("img1.png"),
+                        mk_item("img10.png"),
+                        mk_item("img2.png"),
+                    ],
+                    kind: NavKind::Push,
+                    target_name: None,
+                    sorted_natural: Some(false),
+                }),
+            },
+        );
+
+        let names: Vec<String> = model_items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["..", "img1.png", "img2.png", "img10.png"],
+            "受け取り時点のモード（自然順 ON）で並べ替え直す"
         );
     }
 

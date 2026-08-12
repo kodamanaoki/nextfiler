@@ -6,6 +6,41 @@ use crate::application::item_model::SortRole;
 pub struct ViewSettingsController;
 
 impl ViewSettingsController {
+    /// 自然順ソート（#1357）の設定を、開いている全ペイン・全タブの一覧とツリーへ反映する。
+    /// 実際に切り替わったら `true`、既に `want` なら何もせず `false`。
+    ///
+    /// 名前の照合キーを全件作り直すため、**値が変わったときだけ**走る。一覧とツリーの両方へ
+    /// 効かせないと、同じフォルダーが左ペインと一覧で違う順に並んで見える。
+    ///
+    /// 併せて各タブの `sort_generation` を進める。進行中の背景ソート（#540 経路B）は切替**前**の
+    /// キーのスナップショットから order を算出しており、世代を据え置くと完了通知が世代一致と
+    /// 見なされて旧比較規則の order が新しいキーのモデルへ被さる。`in_flight_sort` は残す——
+    /// 世代不一致を検出した `handle_sort_done` が、利用者の要求したロールを新しいキーで同期に
+    /// 掛け直してくれる（要求そのものを捨てない）。
+    pub fn apply_natural_sort(state: &mut WindowState, want: bool) -> bool {
+        use crate::application::name_sort;
+        if want == name_sort::natural_sort_enabled() {
+            return false;
+        }
+        name_sort::set_natural_sort_enabled(want);
+        for pane in state.ui.pane_manager.panes.iter_mut() {
+            for tab in &mut pane.tabs {
+                if let Some(lv) = &tab.list_view {
+                    lv.set_natural_sort(want);
+                }
+                tab.bump_sort_generation();
+            }
+        }
+        if let Some(tree) = &state.ui.tree_view_state.view {
+            tree.set_natural_sort(want);
+        }
+        // 表示順が変わったので、解決層の並びも新しい表示順で取り直す（#540 と同じ作法）。
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            RolesController::seed_roles_updater_for_pane(state, pane_index);
+        }
+        true
+    }
+
     /// アクティブペインのコンテンツビューを List ⇄ Grid で切り替える（#535）。切替後がグリッドなら
     /// サムネイル生成ゲートを ON、詳細に戻すと OFF にし、現在の可視範囲で再投入する（グリッドでは
     /// 可視サムネイルの生成が始まり、詳細では以後の新規サムネイル投入が止まる）。確定した表示モードは
@@ -358,6 +393,88 @@ mod tests {
             .navigator
             .get_current_path()
             .to_canonical_url()
+    }
+
+    // ─── 自然順ソート（#1357） ─────────────────────────────────────────────
+
+    /// 自然順の切り替えが、**アクティブでないタブの一覧にも**届く。
+    ///
+    /// 一覧はタブごとに別のモデルを持つ。アクティブタブだけ切り替えると、背面のタブは旧モードの
+    /// 並びのまま残る。並べ替えの中身は `FileItemModel::set_natural_sort` 側で検証済みなので、
+    /// ここは「どのタブへ届いたか」を見る。
+    #[test]
+    fn apply_natural_sort_reaches_every_tab() {
+        use crate::application::name_sort::NaturalSortGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+        use std::path::PathBuf;
+
+        let _guard = NaturalSortGuard::set(false);
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let hidden = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\other")));
+        let mock = MockListView::new();
+        let hidden_calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
+
+        assert!(ViewSettingsController::apply_natural_sort(&mut state, true));
+        assert!(
+            hidden_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "set_natural_sort(true)"),
+            "背面のタブの一覧にも届く"
+        );
+
+        assert!(
+            !ViewSettingsController::apply_natural_sort(&mut state, true),
+            "同値なら何もせず false"
+        );
+    }
+
+    /// 自然順の切り替えは各タブの `sort_generation` を進める。
+    ///
+    /// 進行中の背景ソート（#540 経路B）は切替**前**のキーのスナップショットから order を
+    /// 算出している。世代を据え置くと、完了通知が世代一致と見なされて旧比較規則の order が
+    /// 新しいキーのモデルへ被さる（`handle_sort_done` の世代ガードが素通りする）。
+    #[test]
+    fn apply_natural_sort_invalidates_in_flight_background_sorts() {
+        use crate::application::job_manager::JobId;
+        use crate::application::name_sort::NaturalSortGuard;
+        use std::path::PathBuf;
+
+        let _guard = NaturalSortGuard::set(false);
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let hidden = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\other")));
+
+        // 背景ソートを投入した直後の状態を作る。
+        let job = JobId::from_raw(3);
+        for tab in &mut state.ui.pane_manager.panes[0].tabs {
+            tab.in_flight_sort = Some(job);
+        }
+        let before: Vec<u64> = state.ui.pane_manager.panes[0]
+            .tabs
+            .iter()
+            .map(|t| t.sort_generation)
+            .collect();
+
+        assert!(ViewSettingsController::apply_natural_sort(&mut state, true));
+
+        for (i, tab) in state.ui.pane_manager.panes[0].tabs.iter().enumerate() {
+            assert_ne!(
+                tab.sort_generation, before[i],
+                "tab {i} の世代が進んでいない（旧キーの order が被さる）"
+            );
+            assert_eq!(
+                tab.in_flight_sort,
+                Some(job),
+                "要求そのものは捨てない（世代不一致で同期に掛け直される）"
+            );
+        }
+        let _ = hidden;
     }
 
     /// メニューからアイコンサイズを選ぶと、**表示モードとサイズの両方**がそのフォルダーへ保存され、

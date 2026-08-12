@@ -243,6 +243,15 @@ impl ListViewOperation for MockListView {
             .push(format!("set_placeholder({:?})", placeholder));
         *self.placeholder.lock().unwrap() = placeholder;
     }
+    /// 自然順ソートの切り替え（#1357）。モックはモデルを保持しない（`set_model` で表示順の
+    /// スナップショットだけ控える）ので並べ替えは再現せず、**呼ばれたことだけ**記録する。
+    /// 並べ替えの中身は `FileItemModel::set_natural_sort` 側のテストが受け持つ。
+    fn set_natural_sort(&self, natural: bool) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_natural_sort({natural})"));
+    }
     fn apply_resolved_icon(&self, index: usize, icon: crate::application::item_model::IconRef) {
         self.calls.lock().unwrap().push(format!(
             "apply_resolved_icon({}, {}, overlay={})",
