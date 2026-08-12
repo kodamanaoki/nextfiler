@@ -1496,11 +1496,43 @@ fn test_copy_lone_surrogate_item() {
 
     let copied = dest_dir.join(lone_surrogate_name("copy.txt"));
     assert!(copied.is_file(), "コピー先が作られていない: {:?}", copied);
-    // 捕捉した実宛先。`IShellItem` の表示名を厳密な UTF-16 デコードで受けていると、
-    // ここが空になって Undo から落ちる。
     assert_eq!(outcomes.len(), 1, "実宛先の捕捉件数が違う: {:?}", outcomes);
     assert_eq!(outcomes[0].src, src);
-    assert_eq!(outcomes[0].dest.file_name().map(wide_of), copied.file_name().map(wide_of));
+    assert_eq!(
+        outcomes[0].dest.file_name().map(wide_of),
+        copied.file_name().map(wide_of)
+    );
+    // `IShellItem` の表示名を厳密な UTF-16 デコードで受けていると、この名前では空文字に
+    // なって実宛先を捕捉できない。捕捉漏れは安全側で「上書きした」と見なされ、その項目が
+    // 黙って Undo 対象から外れる——宛先パス自体はフォールバックで同じ値になるため、
+    // ここを見ないと捕捉漏れに気づけない。
+    assert!(
+        !outcomes[0].overwrote,
+        "実宛先を捕捉できていない（上書き扱いになり Undo 対象から外れる）"
+    );
+}
+
+// ごみ箱送りでも `(元パス, ごみ箱内パス)` を捕捉できること＝Undo（復元）が効くこと。
+// ごみ箱内アイテムの parsing 名も同じ経路で受け取るため、こちらは削除の側から見る。
+#[test]
+fn test_trash_lone_surrogate_item_is_undoable() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let path = create_lone_surrogate_file(temp_dir.path(), "trash.txt");
+
+    let fs = LocalFileSystem::new();
+    let trashed = fs
+        .delete_items(std::slice::from_ref(&path), None, None, None, None)
+        .unwrap_or_else(|e| panic!("delete_items に失敗: {:?}", e));
+
+    assert!(std::fs::metadata(&path).is_err(), "削除されていない");
+    assert_eq!(
+        trashed.len(),
+        1,
+        "ごみ箱内パスを捕捉できていない（Undo できない）: {:?}",
+        trashed
+    );
+    assert_eq!(trashed[0].src, path);
 }
 
 // 恒久削除が同じ名前で通ること（ごみ箱を汚さない側で見る）。
