@@ -475,7 +475,19 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
 /// [`should_handle_in_list_view`]: super::key_mapping::should_handle_in_list_view
 pub fn intercept_in_view(vkey: u16) -> bool {
-    table()
+    intercept_in_view_of(table(), vkey)
+}
+
+/// [`intercept_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ理由で、
+/// グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+///
+/// **判定は vkey 単位で、修飾を見ない。** そのため `Shift+F` だけを `[keybindings]` で割り当てると
+/// 単押しの `F` も横取り対象になり、`F` 自体は未束縛のままなので飲み込まれる（リストのタイプ
+/// アヘッド・ツリーの先頭文字ジャンプが失われる）。この副作用は
+/// `docs/specs/operations/keyboard.md` の「既定で空いているキー」表 1 に注記があり、
+/// `binding_a_shift_chord_also_swallows_the_plain_key`（[`merge`]）が固定している。
+fn intercept_in_view_of(table: &[Binding], vkey: u16) -> bool {
+    table
         .iter()
         .any(|b| b.chord.key == vkey && !b.chord.ctrl && !b.chord.alt)
 }
