@@ -73,6 +73,7 @@ cargo build --release
 | [開発者ガイド](development/guide.md)            | コーディング規約（層の依存方向・パス抽象化・エラー処理・i18n・非同期）・Git 運用・CI・テスト戦略 |
 | [テスト戦略の詳細](development/testing_strategy.md) | テストの分類・書き方           |
 | [UI スレッド停止の計測](development/ui_thread_stall_measurement.md) | 応答しなくなる時間の実測手順 |
+| [ビューの行を外から叩く](development/view_row_coordinates.md) | 自前描画ビューの行座標の出し方・展開結果の観測点 |
 | [リリース手順](development/release.md)          | タグ付け・成果物の公開             |
 | [TODO](development/todo.md)                     | 未実装機能一覧                     |
 
