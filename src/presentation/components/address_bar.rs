@@ -1,7 +1,7 @@
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_GETITEMDATA, CB_GETLBTEXT,
-    CB_GETLBTEXTLEN, CB_INSERTSTRING, CB_SETEDITSEL, CB_SETITEMDATA, CB_SHOWDROPDOWN, CBS_DROPDOWN,
+    CB_GETLBTEXTLEN, CB_INSERTSTRING, CB_SETITEMDATA, CB_SHOWDROPDOWN, CBS_DROPDOWN,
     CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, SetWindowTextW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_NCDESTROY, WM_SETFONT,
     WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
@@ -105,6 +105,26 @@ impl AddressBar {
             );
 
             Ok(Self { handle, theme })
+        }
+    }
+
+    /// COMBOBOX の EDIT 子（`COMBOBOXINFO::hwndItem`）。取得できなければ `None`。
+    ///
+    /// `EM_*` は EDIT 向けメッセージで COMBOBOX 本体は受け取らないため、cue banner（#644）・
+    /// 単語削除（#1139）・全選択（#1547）はいずれもこの子 HWND へ送る。同じ `GetComboBoxInfo`
+    /// を各所で書き写すと、送り先を取り違えた実装が紛れても他と見比べられない。
+    fn edit_child(&self) -> Option<HWND> {
+        use windows::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
+        unsafe {
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            if GetComboBoxInfo(self.handle, &mut info).is_err() {
+                return None;
+            }
+            let edit = info.hwndItem;
+            if edit.is_invalid() { None } else { Some(edit) }
         }
     }
 }
@@ -292,13 +312,16 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn select_all(&self) {
+        use windows::Win32::UI::Controls::EM_SETSEL;
+        let Some(edit) = self.edit_child() else {
+            return;
+        };
         unsafe {
-            SendMessageW(
-                self.handle,
-                CB_SETEDITSEL,
-                Some(WPARAM(0)),
-                Some(LPARAM(-1)),
-            );
+            // #1547: `CB_SETEDITSEL` は LOWORD＝開始・HIWORD＝終了で、LOWORD が `-1` だと
+            // **選択解除**になる。`LPARAM(-1)` は両ワードとも `0xFFFF` のため意図と逆に倒れて
+            // いた。EDIT 子への `EM_SETSEL(0, -1)` なら位置が 32bit で `-1`＝末尾の一義であり、
+            // 単語削除（§4.3）と送り先も揃う。
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
 
@@ -326,20 +349,12 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn set_cue_banner(&self, text: Option<&str>) {
+        // COMBOBOX 自体は EM_SETCUEBANNER を受けない。EDIT 子 HWND を取得して転送する。
+        use windows::Win32::UI::Controls::EM_SETCUEBANNER;
+        let Some(edit) = self.edit_child() else {
+            return;
+        };
         unsafe {
-            // COMBOBOX 自体は EM_SETCUEBANNER を受けない。EDIT 子 HWND を取得して転送する。
-            use windows::Win32::UI::Controls::{COMBOBOXINFO, EM_SETCUEBANNER, GetComboBoxInfo};
-            let mut info = COMBOBOXINFO {
-                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
-                ..Default::default()
-            };
-            if GetComboBoxInfo(self.handle, &mut info).is_err() {
-                return;
-            }
-            let edit = info.hwndItem;
-            if edit.is_invalid() {
-                return;
-            }
             let wide: Vec<u16> = text
                 .unwrap_or("")
                 .encode_utf16()
@@ -417,22 +432,13 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn delete_word_backwards(&self) {
-        use windows::Win32::UI::Controls::{COMBOBOXINFO, EM_GETSEL, EM_SETSEL, GetComboBoxInfo};
+        // `EM_GETSEL` / `EM_SETSEL` は EDIT 向けメッセージで COMBOBOX 本体は受け取らない。
+        // `set_cue_banner` / `select_all` と同じく EDIT 子（`hwndItem`）へ送る。
+        use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+        let Some(edit) = self.edit_child() else {
+            return;
+        };
         unsafe {
-            // `EM_GETSEL` / `EM_SETSEL` は EDIT 向けメッセージで COMBOBOX 本体は受け取らない。
-            // `set_cue_banner` と同じく `GetComboBoxInfo` で EDIT 子（`hwndItem`）を取って送る。
-            let mut info = COMBOBOXINFO {
-                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
-                ..Default::default()
-            };
-            if GetComboBoxInfo(self.handle, &mut info).is_err() {
-                return;
-            }
-            let edit = info.hwndItem;
-            if edit.is_invalid() {
-                return;
-            }
-
             let mut start = 0u32;
             let mut end = 0u32;
             SendMessageW(

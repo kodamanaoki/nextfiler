@@ -738,6 +738,9 @@ pub struct MockAddressBar {
     /// 現在地を判定するため、巡回を検証するテストはここへ他のモックと重ならない値を入れる。
     pub handle: HWND,
     path: Arc<Mutex<String>>,
+    /// 編集フィールドの選択範囲（UTF-16 単位の `[start, end)`）。本物の `EM_GETSEL` が返す値に
+    /// 相当する。`start == end` は選択なし＝その位置のキャレットを表す（#1547）。
+    selection: Arc<Mutex<(usize, usize)>>,
 }
 
 impl MockAddressBar {
@@ -750,6 +753,15 @@ impl MockAddressBar {
     pub fn path(&self) -> String {
         self.path.lock().unwrap().clone()
     }
+
+    /// 現在の選択範囲（UTF-16 単位）。本物へ `EM_GETSEL` を送って得る値に対応する。
+    pub fn selection(&self) -> (usize, usize) {
+        *self.selection.lock().unwrap()
+    }
+
+    fn text_len_utf16(&self) -> usize {
+        self.path.lock().unwrap().encode_utf16().count()
+    }
 }
 
 impl AddressBarOperation for MockAddressBar {
@@ -758,8 +770,13 @@ impl AddressBarOperation for MockAddressBar {
     }
     fn set_focus(&self) {}
     fn invalidate(&self) {}
+    /// 本物は `SetWindowTextW` で書き込むため、**選択は消えてキャレットは末尾**に来る。
+    /// ここを「選択を保つ」実装にすると、パス流し込みより先に `select_all` を呼ぶ順序の誤りを
+    /// テストが見逃す（#1547 の `activate_edit` はこの順序に依存している）。
     fn set_path(&self, path: &str) {
         *self.path.lock().unwrap() = path.to_string();
+        let end = path.encode_utf16().count();
+        *self.selection.lock().unwrap() = (end, end);
     }
     fn get_path(&self) -> String {
         self.path.lock().unwrap().clone()
@@ -768,21 +785,27 @@ impl AddressBarOperation for MockAddressBar {
         None
     }
     fn add_history(&self, _: &str) {}
-    fn select_all(&self) {}
+    fn select_all(&self) {
+        *self.selection.lock().unwrap() = (0, self.text_len_utf16());
+    }
     fn apply_font(&self, _: HFONT) {}
     fn set_item_height(&self, _: i32, _: i32) {}
-    /// キャレットは常に末尾・選択なしとみなし、本番と同じ `word_delete_range` で削る（#1139）。
-    /// 区切り規則をここで書き直すと本番との乖離をテストが検出できなくなる
+    /// 保持している選択範囲を `EM_GETSEL` の代わりに読み、本番と同じ `word_delete_range` で
+    /// 削る（#1139）。区切り規則をここで書き直すと本番との乖離をテストが検出できなくなる
     /// （`MockDriveBar` が `drive_index_for_path` を共有するのと同じ流儀）。
+    ///
+    /// 削除後のキャレット位置も本番（`EM_SETSEL(from, from)`）に合わせる。
     fn delete_word_backwards(&self) {
+        let (start, end) = self.selection();
         let mut path = self.path.lock().unwrap();
         let text: Vec<u16> = path.encode_utf16().collect();
-        let Some((from, to)) = word_delete_range(&text, text.len(), text.len()) else {
+        let Some((from, to)) = word_delete_range(&text, start, end) else {
             return;
         };
         let mut kept = text[..from].to_vec();
         kept.extend_from_slice(&text[to..]);
         *path = String::from_utf16_lossy(&kept);
+        *self.selection.lock().unwrap() = (from, from);
     }
 }
 
