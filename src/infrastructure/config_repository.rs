@@ -57,6 +57,11 @@ impl ConfigStore for ConfigRepository {
     ///
     /// 上書きの前に、起動前の内容を 1 世代だけ `config.toml.bak` へ残す
     /// （[`back_up_before_overwrite`](ConfigRepository::back_up_before_overwrite), #1446）。
+    ///
+    /// 書く内容が現ファイルと一致する場合は**書き込み自体を行わない**。`fs::write` は既存
+    /// ファイルを先に truncate するので、同じ内容で書き直すだけの save でも、途中で失敗すれば
+    /// 原本を壊す。バックアップを取らずに済ませているのは「原本がディスクに残る」からで、
+    /// 書き込みを省いて初めてその前提が成り立つ。
     fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         if self.save_blocked.load(Ordering::Relaxed) {
             return Err(format!(
@@ -69,7 +74,9 @@ impl ConfigStore for ConfigRepository {
         let mut config = config.clone();
         config.version = CURRENT_CONFIG_VERSION;
         let content = serialize_config(&config)?;
-        self.back_up_before_overwrite(content.as_bytes());
+        if !self.back_up_before_overwrite(content.as_bytes()) {
+            return Ok(());
+        }
         fs::write(&self.file_path, content)?;
         Ok(())
     }
@@ -264,7 +271,10 @@ impl ConfigRepository {
     ///
     /// 書く内容が現ファイルと同じなら世代を消費しない——無変更の save で `.bak` を
     /// `config.toml` の複製に劣化させないため。判定も保全もバイト列で行う（文字列にすると
-    /// 非 UTF-8 の手書きファイルを取りこぼす）。
+    /// 非 UTF-8 の手書きファイルを取りこぼす）。**このとき戻り値 `false` で
+    /// [`ConfigStore::save`] の書き込み自体を止める**——`fs::write` は既存ファイルを先に
+    /// truncate するので、同じ内容で書き直すだけでも途中失敗すれば原本を壊す。「原本は
+    /// ディスクに残る」という前提は、書き込みを省いて初めて成り立つ。
     ///
     /// ファイルが無いときは残す原本が無いので、そのまま世代を確定させる（初回起動）。
     /// 欠損判定に `Path::exists()` を使わないのは [`load_outcome`](Self::load_outcome) と
@@ -284,9 +294,12 @@ impl ConfigRepository {
     ///
     /// **1 世代なので、事故に気づかず再起動すると `.bak` も失われる**（新しいセッションの
     /// 最初の save が回転させる）。多世代管理は行わない方針（#1446）。
-    fn back_up_before_overwrite(&self, next_content: &[u8]) {
+    ///
+    /// 戻り値は「[`ConfigStore::save`] が原本を書き込むべきか」。内容が一致するときだけ
+    /// `false` を返す。
+    fn back_up_before_overwrite(&self, next_content: &[u8]) -> bool {
         if self.backup_taken.load(Ordering::Relaxed) {
-            return;
+            return true;
         }
         let current = match fs::read(&self.file_path) {
             Ok(bytes) => bytes,
@@ -294,7 +307,7 @@ impl ConfigRepository {
                 // 初回起動。以降このセッションで書かれるのは自分が書いた内容なので、
                 // 世代として残す意味がない。
                 self.backup_taken.store(true, Ordering::Relaxed);
-                return;
+                return true;
             }
             Err(e) => {
                 // 取り損ねたが save は続く。以降は諦める（下記）。
@@ -304,28 +317,41 @@ impl ConfigRepository {
                     self.file_path.display(),
                     e
                 );
-                return;
+                return true;
             }
         };
         if current == next_content {
-            // 内容が変わらない save。書き込んでも原本はディスクに残るので、
-            // 世代は次の実変更のために取っておく。
-            return;
+            // 内容が変わらない save。書き込みごと省くので原本はそのまま残り、
+            // 世代は次の実変更のために取っておける。
+            return false;
         }
-        let backup = self.sibling_with_suffix(".bak");
-        match fs::write(&backup, &current) {
-            Ok(()) => {
-                log::info!("Backed up the previous config to {}", backup.display());
-            }
-            Err(e) => {
-                // 保存は止めない（上の doc コメント参照）。
-                log::warn!("Failed to back up config to {}: {:?}", backup.display(), e);
-            }
-        }
+        self.write_backup(&current);
         // 成否によらずここで世代を確定させる。この save が原本を上書きしてしまう以上、
         // 次の save で `.bak` へ書けるのは**自分が書いた内容**しかない。それで再試行すると、
         // 前セッションの健全な `.bak` を既定値で上書きしかねない——本来防ぎたい事故そのもの。
         self.backup_taken.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// `current` を `<元の名前>.bak` へ書く。失敗しても**既存の `.bak` はそのまま残す**。
+    ///
+    /// 退避先へ直接 `fs::write` すると、既存ファイルを先に truncate してから書くため、
+    /// 容量不足や途中の I/O エラーで**前セッションの健全な `.bak` を壊したうえで失敗する**。
+    /// この関数の失敗は save を止めないので、そのまま `config.toml` も上書きされ、どちらの
+    /// 世代も復旧できなくなる。一時ファイルへ書き切ってから `rename` で置き換え、途中で
+    /// 落ちたら一時ファイルだけを捨てる。
+    fn write_backup(&self, current: &[u8]) {
+        let backup = self.sibling_with_suffix(".bak");
+        let staging = self.sibling_with_suffix(".bak.tmp");
+        match fs::write(&staging, current).and_then(|()| fs::rename(&staging, &backup)) {
+            Ok(()) => log::info!("Backed up the previous config to {}", backup.display()),
+            Err(e) => {
+                // 保存は止めない（`back_up_before_overwrite` の doc コメント参照）。
+                log::warn!("Failed to back up config to {}: {:?}", backup.display(), e);
+                // 書きかけの一時ファイルを残さない（消せなくても実害は無いので結果は見ない）。
+                let _ = fs::remove_file(&staging);
+            }
+        }
     }
 
     fn preserve_unreadable(&self) -> Option<PathBuf> {
@@ -1030,6 +1056,83 @@ unknown_key_kept_by_hand = 42
             fs::read_to_string(&backup_path).expect("退避先を読めない"),
             identical
         );
+    }
+
+    /// 内容が変わらない save は原本の書き込み自体を行わない（PR#1584 レビュー P2）。
+    ///
+    /// `fs::write` は既存ファイルを先に truncate するので、同じ内容で書き直すだけの save でも
+    /// 途中失敗すれば原本を壊す。このケースは `.bak` を作らずに済ませている＝「原本はディスクに
+    /// 残る」ことが前提なので、書き込みを省いて初めてその前提が成り立つ。
+    ///
+    /// 原本を読み取り専用にして、書き込みが起きたら `save` が `Err` になる形で観測する。
+    #[test]
+    fn unchanged_save_does_not_rewrite_the_original() {
+        let mut config = AppConfig::default();
+        config.window.width = 1280;
+        let mut as_saved = config.clone();
+        as_saved.version = CURRENT_CONFIG_VERSION;
+        let identical = serialize_config(&as_saved).expect("シリアライズに失敗しました");
+
+        let (_temp_dir, file_path, repo) = setup_config_dir(Some(&identical));
+        let mut perms = fs::metadata(&file_path)
+            .expect("メタデータを取れない")
+            .permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file_path, perms).expect("読み取り専用にできない");
+
+        let result = repo.save(&config);
+
+        // 後片付け（読み取り専用のままだと一時ディレクトリを消せない）。
+        let mut perms = fs::metadata(&file_path)
+            .expect("メタデータを取れない")
+            .permissions();
+        // Unix で world writable になるという lint だが、対象は Windows 専用アプリの
+        // テスト用一時ファイルで、この直後に削除される。
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&file_path, perms).expect("読み取り専用を解除できない");
+
+        assert!(
+            result.is_ok(),
+            "内容が同じなら書き込みに行かないので失敗しようがない: {result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("原本を読めない"),
+            identical
+        );
+    }
+
+    /// `.bak` の書き込みに失敗しても、既存の `.bak` を壊さない（PR#1584 レビュー P2）。
+    ///
+    /// 退避先へ直接 `fs::write` すると既存ファイルを先に truncate するため、途中で落ちると
+    /// 前セッションの健全な `.bak` を壊したうえで失敗する。この関数の失敗は save を止めない
+    /// ので、続けて `config.toml` も上書きされ、どちらの世代も復旧できなくなる。
+    ///
+    /// 一時ファイルの位置にディレクトリを置いて、置き換え前の書き込みを失敗させる。
+    #[test]
+    fn a_failed_backup_write_keeps_the_existing_backup() {
+        let original = "language = 'ja'\n";
+        let (temp_dir, file_path, repo) = setup_config_dir(Some(original));
+        let backup_path = temp_dir.path().join("config.toml.bak");
+        let previous_good = "language = 'ja'\n# 前セッションの健全な世代\n";
+        fs::write(&backup_path, previous_good).expect("退避先の作成に失敗しました");
+        // 一時ファイルの位置をディレクトリで塞ぐ（fs::write が失敗する）。
+        fs::create_dir(temp_dir.path().join("config.toml.bak.tmp"))
+            .expect("一時ファイル位置のディレクトリ作成に失敗しました");
+
+        let mut config = repo.load();
+        config.window.width = 1600;
+        repo.save(&config)
+            .expect("バックアップに失敗しても保存は続けること");
+
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("`.bak` を読めない"),
+            previous_good,
+            "書き込みに失敗した `.bak` を truncate してはいけない"
+        );
+        // 保存自体は済んでいる。
+        let saved = fs::read_to_string(&file_path).expect("原本を読めない");
+        assert!(saved.contains("width = 1600"), "保存後の内容: {saved}");
     }
 
     /// 設定ファイルが無い初回起動では `.bak` を作らない（#1446）。
