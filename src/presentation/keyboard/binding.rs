@@ -27,7 +27,7 @@
 //! ため、[`dispatch`](super::handler::KeyboardHandler) 側の特殊段として残す:
 //! `/`・`:`・`S`（Omnibar 起動）、インクリメンタルサーチ（英字のテキスト入力）、
 //! `Enter`・`Esc`・`Tab`・`Backspace`。また `Shift+Q`（クラウド管理）・`F11`（プレビュー）・
-//! `Tab`・`1`〜`4`・`Ctrl+タブ操作` は [`GlobalKeyHandler`] が横取りする（本テーブルの
+//! `Tab`・`1`〜`3`・`Ctrl+タブ操作` は [`GlobalKeyHandler`] が横取りする（本テーブルの
 //! `Ctrl+タブ操作` 束縛は `dispatch` 到達後の実行先の定義）。
 //!
 //! [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
@@ -201,11 +201,16 @@ pub const BINDINGS: &[Binding] = &[
         Scope::Any,
         menu::IDM_PANE_SYNC_FROM_OTHER,
     ),
-    // 表示モード / Omnibar。
+    // 表示モード。数字段は `1` / `2` / `3` の 3 つで意味が揃っている。
+    //
+    // アドレスバーへのフォーカス（`focus-address-bar`）は #1526 で既定キー `4` を手放した。
+    // 同じ数字段にありながら表示モード切替と意味が異なり、`L`（移動先ダイアログ）とも目的が
+    // 重なると #1379 の棚卸しで判断した。キーボードからの到達手段は `Tab` / `Shift+Tab` の
+    // 巡回（#1532。立ち寄ると編集モードになる）とコマンドパレット（#1526 で `in_palette` を
+    // 立てた）で、`[keybindings]` からは `focus-address-bar` として割り当て直せる（#1530）。
     b(Chord::plain(KEY_1), Scope::Any, menu::IDM_VIEW_SINGLE_PANE),
     b(Chord::plain(KEY_2), Scope::Any, menu::IDM_VIEW_DUAL_PANE),
     b(Chord::plain(KEY_3), Scope::Any, menu::IDM_VIEW_TREE),
-    b(Chord::plain(KEY_4), Scope::Any, menu::IDM_OMNIBAR_EDIT),
     // 最新の情報に更新（#1044）。Explorer / 一般的なファイラー標準の `F5`。実行先は
     // メニュー「表示 > 最新の情報に更新」と同じ `IDM_VIEW_REFRESH`（アクティブペインの再列挙）で、
     // ツリーフォーカス時も対象はアクティブペインなので `Any`。
@@ -667,6 +672,27 @@ mod tests {
             for scope in [Scope::List, Scope::Tree] {
                 assert_eq!(command_for(chord, scope), None);
             }
+        }
+    }
+
+    /// アドレスバーへのフォーカスは #1526 で既定キー `4` を手放した。
+    ///
+    /// 代替の到達手段は `Tab` 巡回（#1532）とコマンドパレット。パレット掲載は
+    /// `focus_address_bar_is_in_the_palette`（`command_registry`）が別途固定する——ここで
+    /// 束縛だけ外してパレットを開け忘れると、キーボードからの入口が消える。
+    #[test]
+    fn focus_address_bar_has_no_default_binding() {
+        assert!(
+            !BINDINGS.iter().any(|b| b.command == menu::IDM_OMNIBAR_EDIT),
+            "focus-address-bar に既定キーが復活している"
+        );
+        // `4` は両 scope で未束縛。表示モードの `1`〜`3` は残る。
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(command_for(Chord::plain(KEY_4), scope), None);
+            assert_eq!(
+                command_for(Chord::plain(KEY_3), scope),
+                Some(menu::IDM_VIEW_TREE)
+            );
         }
     }
 

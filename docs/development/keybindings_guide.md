@@ -61,8 +61,9 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │  ① GlobalKeyHandler（フォーカス非依存で最初に走る）
     │       Shift+Q / F11 はテーブルを経由せず固定コマンドを送る。
     │       binding::FOCUS_INDEPENDENT_COMMANDS（#906 の F1）はテーブルから引いて送る。
-    │       Tab と Ctrl+タブ操作はメインウィンドウへ転送。1〜4 も転送するが、
-    │       メッセージがリストビュー由来のときだけ。
+    │       Tab と Ctrl+タブ操作はメインウィンドウへ転送。1〜3（表示モード）も転送するが、
+    │       メッセージがリストビュー由来のときだけ。この 1〜3 は束縛テーブルから
+    │       導出されない固定条件なので、既定キーを増減したら手で追随させる（#1526 で 4 を撤去）。
     │  ② フォーカス先（ActiveControl）を判定して 1 つの KeyHandler へ委譲
     │       ListView / TreeView / AddressBar / FilterInput / CommandInput
     │       各ハンドラは「素通し / 転送 / 消費のみ」の 3 択に振り分ける。

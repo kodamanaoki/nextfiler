@@ -73,8 +73,12 @@ impl KeyHandler for GlobalKeyHandler {
             return true;
         }
 
-        // 1, 2, 3, 4 キーによるビュー操作 (リストビューフォーカス時のみ)
-        if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 || vkey == 0x34 {
+        // 1, 2, 3 キーによるビュー操作 (リストビューフォーカス時のみ)
+        //
+        // `4`（アドレスバーへフォーカス）は #1526 で既定割当を手放したのでここからも外した。
+        // 束縛テーブル由来の横取り（`intercept_in_view`）と違いこの条件はハードコードなので、
+        // 残すと未束縛の `4` をグローバル段が飲み込み続け、無反応キーになる。
+        if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
             let mut active_list_views = Vec::new();
             for pane in &state.ui.pane_manager.panes {
                 if let Some(lv) = &pane.active_tab().list_view {
@@ -112,7 +116,7 @@ mod tests {
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use crate::tests::mocks::MockListView;
 
-    /// メッセージの送信元。`1`〜`4` はリストビュー由来のときだけ横取りされる。
+    /// メッセージの送信元。`1`〜`3` はリストビュー由来のときだけ横取りされる。
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum From {
         ListView,
@@ -233,12 +237,20 @@ mod tests {
                 "1 = 単一ペイン（リストビュー由来のときのみ）",
             ),
             (
+                KEY_3,
+                false,
+                false,
+                From::ListView,
+                Outcome::Forward(KEY_3),
+                "3 = フォルダツリー切り替え（数字段の端）",
+            ),
+            (
                 KEY_4,
                 false,
                 false,
                 From::ListView,
-                Outcome::Forward(KEY_4),
-                "4 = Omnibar 編集",
+                Outcome::PassThrough,
+                "4 は #1526 で既定割当を失ったのでグローバル段では拾わない",
             ),
             (
                 KEY_1,
@@ -387,15 +399,22 @@ mod tests {
         }
     }
 
-    /// `2` / `3` もリストビュー由来のときだけ転送される（表の代表 2 件と同じ規則）。
+    /// `2` もリストビュー由来のときだけ転送される（表の代表 2 件と同じ規則）。
+    ///
+    /// 横取りするのは表示モードの `1`〜`3` だけ。`4` は #1526 で既定割当を手放したので、
+    /// 送信元に関わらずフォーカス別ハンドラへ落ちる（この条件は束縛テーブルから導出されない
+    /// ハードコードなので、ここで固定しないと無反応キーとして飲み込まれ続ける）。
     #[test]
     fn view_mode_digits_require_list_view_origin() {
-        for vkey in [KEY_1, KEY_2, KEY_3, KEY_4] {
+        for vkey in [KEY_1, KEY_2, KEY_3] {
             assert_eq!(
                 press(vkey, false, false, From::ListView),
                 Outcome::Forward(vkey)
             );
             assert_eq!(press(vkey, false, false, From::Other), Outcome::PassThrough);
+        }
+        for from in [From::ListView, From::Other] {
+            assert_eq!(press(KEY_4, false, false, from), Outcome::PassThrough);
         }
     }
 }
