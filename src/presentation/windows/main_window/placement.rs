@@ -7,7 +7,7 @@
 //!
 //! ここは「どこに置き直すか」を決める層で、次の 3 つの入口から使う。
 //!
-//! - 起動時（[`startup_rect`]）: `CreateWindowExW` の直前に保存値を検証する。
+//! - 起動時（[`restore_saved_placement`] → [`ensure_window_reachable`]）: 窓を作った直後。
 //! - `WM_DISPLAYCHANGE`（[`ensure_window_reachable`]）: 動作中のモニター着脱・解像度変更。
 //! - `center-window` コマンド（[`center_window_on_primary`]）: 手動の復帰手段。
 //!
@@ -19,16 +19,22 @@
 //! そこで判定対象を**ウィンドウ上端の帯**（[`TITLE_BAND_PX`]）に絞り、その帯が作業領域と
 //! 水平に [`MIN_VISIBLE_WIDTH_PX`] 以上重なることを求める（[`is_reachable`]）。
 //!
-//! # 座標系
+//! # 座標系 —— 保存値をスクリーン座標として扱わない
 //!
-//! すべて仮想スクリーンの**実ピクセル**（マニフェストは PerMonitorV2）。保存値の出どころは
-//! `GetWindowPlacement` の `rcNormalPosition` で、これは厳密にはワークスペース座標
-//! （主モニター作業領域の原点基準）だが、ずれるのはタスクバーを上端／左端に置いた場合の
-//! 数十 px だけで、「どのモニターにも載っていない」の判定には効かない。
+//! **判定は必ず `GetWindowRect`（スクリーン座標）に対して行い、設定ファイルの `x` / `y` は
+//! 直接見ない。** 保存値の出どころは `LayoutController::save_config` の `GetWindowPlacement`
+//! の `rcNormalPosition` で、これは**ワークスペース座標**——主モニター作業領域の原点基準
+//! なので、タスクバーを上端／左端に置いた環境ではスクリーン座標と食い違う。判定に持ち込むと
+//! 「作業領域の上端に置いて終了した窓」が毎回画面外と誤判定され、起動のたびに中央へ飛ぶ。
+//! 同じ理由で復元も `SetWindowPos` 系では行わず [`restore_saved_placement`] が
+//! `SetWindowPlacement` を使う（Microsoft も `WINDOWPLACEMENT` の座標は
+//! `GetWindowPlacement` / `SetWindowPlacement` の間でだけ使うよう明記している）。
+//! **この 2 つを守れば座標系の変換は 1 か所も要らない**——原点がどこかを知らずに済む。
 //!
-//! サイズは前回のモニターの DPI で決まった実ピクセルなので、DPI の違うモニターへ引き戻すと
-//! 物理的な大きさは保たれる（見かけの相対サイズは変わる）。作業領域より大きい場合は
-//! [`centered_in`] がクランプする。
+//! 判定と移動に出てくる値はすべて仮想スクリーンの**実ピクセル**（マニフェストは
+//! PerMonitorV2）。サイズは前回のモニターの DPI で決まった実ピクセルなので、DPI の違う
+//! モニターへ引き戻すと物理的な大きさは保たれる（見かけの相対サイズは変わる）。作業領域より
+//! 大きい場合は [`centered_in`] がクランプする。
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -36,7 +42,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, GetWindowRect, MONITORINFOF_PRIMARY, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
+    SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPlacement,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT,
 };
 use windows::core::BOOL;
 
@@ -47,15 +54,6 @@ pub const TITLE_BAND_PX: i32 = 32;
 /// これを下回るとタイトルバーを掴む余地が無く、実質操作できない。
 pub const MIN_VISIBLE_WIDTH_PX: i32 = 96;
 
-/// 設定ファイル由来の座標・サイズを丸める上限（実ピクセル）。
-///
-/// `[window]` の `x` / `width` は `i32` なので、壊れた設定ファイルには `i32::MAX` も入りうる。
-/// `x + width` のような素直な式は debug ビルドで**オーバーフロー panic** になり、起動そのものが
-/// できなくなる（元の実装は保存値をそのまま `CreateWindowExW` へ渡すだけで算術が無かった）。
-/// 入口で丸めておけば、以降の計算は ±2^21 の範囲に収まる。実在するどのマルチモニター構成の
-/// 仮想スクリーンよりも広いので、正常な値が丸められることはない。
-const COORD_LIMIT_PX: i32 = 1 << 20;
-
 /// モニター構成のスナップショット。
 pub struct Monitors {
     /// 各モニターの作業領域（`MONITORINFO.rcWork`、スクリーン座標）。
@@ -65,12 +63,15 @@ pub struct Monitors {
     pub primary: RECT,
 }
 
+// 幅・高さと重なりの計算はすべて飽和演算で行う。壊れた設定ファイル（`x = 2147483647` 等）が
+// `CreateWindowExW` へ渡ると、`GetWindowRect` が極端な矩形を返しうる。素の減算だと debug
+// ビルドでオーバーフロー panic になり、**設定ファイルを手で直すまで起動できない**。
 fn width_of(rect: &RECT) -> i32 {
-    rect.right - rect.left
+    rect.right.saturating_sub(rect.left)
 }
 
 fn height_of(rect: &RECT) -> i32 {
-    rect.bottom - rect.top
+    rect.bottom.saturating_sub(rect.top)
 }
 
 /// `rect` のタイトルバー帯が、いずれかの作業領域から掴める位置にあるか。
@@ -88,11 +89,16 @@ pub fn is_reachable(rect: &RECT, work_areas: &[RECT]) -> bool {
     }
     // 幅が閾値に満たない窓（壊れた設定ファイル）でも、全幅が見えていれば掴めるとみなす。
     let needed = MIN_VISIBLE_WIDTH_PX.min(rect_width);
-    let band_bottom = rect.top + TITLE_BAND_PX.min(rect_height);
+    let band_bottom = rect.top.saturating_add(TITLE_BAND_PX.min(rect_height));
 
     work_areas.iter().any(|work| {
-        let overlap_w = rect.right.min(work.right) - rect.left.max(work.left);
-        let overlap_h = band_bottom.min(work.bottom) - rect.top.max(work.top);
+        let overlap_w = rect
+            .right
+            .min(work.right)
+            .saturating_sub(rect.left.max(work.left));
+        let overlap_h = band_bottom
+            .min(work.bottom)
+            .saturating_sub(rect.top.max(work.top));
         overlap_w >= needed && overlap_h > 0
     })
 }
@@ -103,13 +109,13 @@ pub fn centered_in(width: i32, height: i32, work: &RECT) -> RECT {
     let work_h = height_of(work).max(1);
     let w = width.clamp(1, work_w);
     let h = height.clamp(1, work_h);
-    let left = work.left + (work_w - w) / 2;
-    let top = work.top + (work_h - h) / 2;
+    let left = work.left.saturating_add((work_w - w) / 2);
+    let top = work.top.saturating_add((work_h - h) / 2);
     RECT {
         left,
         top,
-        right: left + w,
-        bottom: top + h,
+        right: left.saturating_add(w),
+        bottom: top.saturating_add(h),
     }
 }
 
@@ -186,36 +192,66 @@ pub fn query_monitors() -> Option<Monitors> {
     Some(monitors)
 }
 
-/// 起動時（`CreateWindowExW` の直前）に、保存済み矩形から**実際に使う矩形**を決める。
+/// 保存済みの `[window]` の矩形を、作ったばかりの窓へ**保存したときと同じ座標系で**戻す。
 ///
-/// 設定ファイルは書き換えない。この起動の位置だけを直し、次の `save_config` で新しい位置が
-/// 入る（構成が戻れば元の位置がまた保存されるので、片方のモニターを外しただけで配置の記憶が
-/// 消える、という副作用を持たせない）。
-pub fn startup_rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
-    let left = x.clamp(-COORD_LIMIT_PX, COORD_LIMIT_PX);
-    let top = y.clamp(-COORD_LIMIT_PX, COORD_LIMIT_PX);
-    let saved = RECT {
-        left,
-        top,
-        right: left + width.clamp(0, COORD_LIMIT_PX),
-        bottom: top + height.clamp(0, COORD_LIMIT_PX),
+/// 保存側（`LayoutController::save_config`）は `GetWindowPlacement` の `rcNormalPosition` を
+/// 書いている。同じ構造体を `SetWindowPlacement` へ返せば、その座標がスクリーン座標なのか
+/// ワークスペース座標なのかを**こちらが知らなくても**往復が閉じる。`CreateWindowExW` や
+/// `SetWindowPos` に渡すとタスクバーが上端／左端にある環境で原点ぶんずれ、Microsoft の言う
+/// 「ウィンドウが起動のたびに画面を這い上がる」になる。
+///
+/// 最大化状態の復元はここでは行わない（呼び出し側が `ShowWindow` で行う既存の経路のまま）。
+/// `showCmd` に `SW_SHOWMAXIMIZED` を入れると `ptMaxPosition` の扱いまで抱え込むことになり、
+/// 「復元位置を戻す」というこの関数の役割から外れる。
+///
+/// # 保存位置が画面外だったことの検出
+///
+/// `SetWindowPlacement` は画面外の矩形を**そのまま受け付けず、画面内へ寄せる**（実測: 保存値
+/// `(-30000, -30000)` は主モニターの左上 `(0, 0)` に着地した）。つまり復元後の窓は既に
+/// 「どこかのモニターに載っている」状態で、[`ensure_window_reachable`] の判定には引っかからない。
+///
+/// そこで復元後に `GetWindowPlacement` を読み直し、**要求した `rcNormalPosition` の左上と
+/// 違っていれば OS が寄せた＝保存位置はどのモニターにも載っていなかった**と判定して、改めて
+/// 主モニター中央へ置き直す。比較はワークスペース座標どうしなので、ここでも座標系の変換は要らない。
+/// 大きさ（`right` / `bottom`）は比べない——最小サイズ（`WM_GETMINMAXINFO`）で広げられただけの
+/// 場合まで「画面外だった」と読んでしまうため。
+pub fn restore_saved_placement(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
+    let requested = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(width),
+        bottom: y.saturating_add(height),
     };
-    let Some(monitors) = query_monitors() else {
-        return saved;
+    let placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: SW_SHOWNORMAL.0 as u32,
+        rcNormalPosition: requested,
+        ..Default::default()
     };
-    match ensure_reachable(&saved, &monitors) {
-        Some(fixed) => {
-            log::warn!(
-                "保存されたウィンドウ位置がどのモニターにも載っていないため主モニター中央へ復帰: \
-                 {saved:?} -> {fixed:?}"
-            );
-            fixed
-        }
-        None => saved,
+    if let Err(e) = unsafe { SetWindowPlacement(hwnd, &placement) } {
+        log::warn!("保存されたウィンドウ位置の復元に失敗: {e:?}");
+        return;
     }
+    let Some(restored) = window_placement(hwnd) else {
+        return;
+    };
+    if restored.rcNormalPosition.left == requested.left
+        && restored.rcNormalPosition.top == requested.top
+    {
+        return;
+    }
+    log::warn!(
+        "保存されたウィンドウ位置がどのモニターにも載っていないため主モニター中央へ復帰: \
+         {requested:?} -> OS が {:?} へ寄せた",
+        restored.rcNormalPosition
+    );
+    center_window_on_primary(hwnd);
 }
 
-/// `hwnd` が画面外なら主モニター中央へ引き戻す（`WM_DISPLAYCHANGE` から呼ぶ）。
+/// `hwnd` が画面外なら主モニター中央へ引き戻す。
+///
+/// 入口は起動直後（[`restore_saved_placement`] の後）と `WM_DISPLAYCHANGE`。判定は
+/// `GetWindowRect` が返す**スクリーン座標**に対して行うので、設定ファイルの座標系に依存しない。
 ///
 /// 最大化・最小化中は何もしない。最大化された窓は必ずどこかのモニターへ載っており、
 /// 復元位置の面倒は次の復元時（＝この関数がまた呼ばれる機会）に見ればよい。
@@ -234,11 +270,13 @@ pub fn ensure_window_reachable(hwnd: HWND) {
     let Some(rect) = window_rect(hwnd) else {
         return;
     };
-    if is_reachable(&rect, &monitors.work_areas) {
+    let Some(target) = ensure_reachable(&rect, &monitors) else {
         return;
-    }
-    log::warn!("ウィンドウがどのモニターにも載っていないため主モニター中央へ移動: {rect:?}");
-    center_within(hwnd, &monitors.primary);
+    };
+    log::warn!(
+        "ウィンドウがどのモニターにも載っていないため主モニター中央へ移動: {rect:?} -> {target:?}"
+    );
+    move_and_center(hwnd, &target, &monitors.primary);
 }
 
 /// 主モニターの作業領域中央へ移動する（`center-window` コマンド）。
@@ -256,19 +294,17 @@ pub fn center_window_on_primary(hwnd: HWND) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
     }
-    center_within(hwnd, &monitors.primary);
-}
-
-/// `work` の中央へ移動する。DPI 差でウィンドウの大きさが付け替わったら一度だけ取り直す
-/// （[`recentered`] 参照）。
-fn center_within(hwnd: HWND, work: &RECT) {
     let Some(before) = window_rect(hwnd) else {
         return;
     };
-    move_window(
-        hwnd,
-        &centered_in(width_of(&before), height_of(&before), work),
-    );
+    let target = centered_in(width_of(&before), height_of(&before), &monitors.primary);
+    move_and_center(hwnd, &target, &monitors.primary);
+}
+
+/// `target` へ移動し、DPI 差でウィンドウの大きさが付け替わったら一度だけ中央を取り直す
+/// （[`recentered`] 参照）。
+fn move_and_center(hwnd: HWND, target: &RECT, work: &RECT) {
+    move_window(hwnd, target);
     let Some(after) = window_rect(hwnd) else {
         return;
     };
@@ -472,27 +508,42 @@ mod tests {
         assert!(is_reachable(&rect(-30000, -30000, 1024, 768), &[]));
     }
 
-    /// 壊れた設定ファイル（`x = 2147483647` 等）でも起動時に panic しない。
+    /// 極端な矩形（壊れた設定ファイルが `CreateWindowExW` まで届いた場合）でも panic しない。
     ///
-    /// `x + width` を素で書くと debug ビルドでオーバーフロー panic になり、**設定ファイルを
-    /// 手で直すまで起動できない**。元の実装は保存値をそのまま `CreateWindowExW` へ渡すだけで
-    /// 算術が無かったので、この経路はこの変更が持ち込んだもの。
-    ///
-    /// モニターが 1 台も取れない環境（ヘッドレス CI）では補正されず丸めた値がそのまま返るので、
-    /// 「どちらの環境でも成り立つこと」＝ panic しないことと値が有限に収まることを見る。
+    /// 重なりや幅の計算を素の減算で書くと debug ビルドでオーバーフロー panic になり、
+    /// **設定ファイルを手で直すまで起動できない**。
     #[test]
-    fn corrupt_config_values_do_not_overflow_at_startup() {
-        for (x, y, w, h) in [
-            (i32::MAX, i32::MAX, i32::MAX, i32::MAX),
-            (i32::MIN, i32::MIN, i32::MIN, i32::MIN),
-            (i32::MAX, i32::MIN, 1024, 768),
-        ] {
-            let r = startup_rect(x, y, w, h);
-            assert!(width_of(&r) >= 0 && width_of(&r) <= COORD_LIMIT_PX, "{r:?}");
-            assert!(
-                height_of(&r) >= 0 && height_of(&r) <= COORD_LIMIT_PX,
-                "{r:?}"
-            );
+    fn extreme_rects_do_not_overflow() {
+        let extremes = [
+            RECT {
+                left: i32::MIN,
+                top: i32::MIN,
+                right: i32::MAX,
+                bottom: i32::MAX,
+            },
+            RECT {
+                left: i32::MAX,
+                top: i32::MAX,
+                right: i32::MIN,
+                bottom: i32::MIN,
+            },
+            RECT {
+                left: i32::MAX - 1,
+                top: i32::MAX - 1,
+                right: i32::MAX,
+                bottom: i32::MAX,
+            },
+        ];
+        let monitors = Monitors {
+            work_areas: vec![primary(), secondary_right()],
+            primary: primary(),
+        };
+        for r in extremes {
+            // 判定・補正・中央取り直しのどれも panic しない。補正されたなら掴める位置になる。
+            if let Some(fixed) = ensure_reachable(&r, &monitors) {
+                assert!(is_reachable(&fixed, &monitors.work_areas), "{fixed:?}");
+                assert!(recentered(&fixed, &monitors.primary).is_none(), "{fixed:?}");
+            }
         }
     }
 

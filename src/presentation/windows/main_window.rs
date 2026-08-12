@@ -160,30 +160,40 @@ impl MainWindow {
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());
 
-            // 保存済みの位置がどのモニターにも載っていなければ主モニター中央へ引き戻す（#1419）。
-            // 前回終了時のモニターが外れている（外部ディスプレイを抜いた等）と、そのまま渡した
-            // ウィンドウは見えない場所で生き続けて操作できなくなる。
-            let start = placement::startup_rect(
-                config.window.x,
-                config.window.y,
-                config.window.width,
-                config.window.height,
-            );
-
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 class_name,
                 title_pcwstr,
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
-                start.left,
-                start.top,
-                start.right - start.left,
-                start.bottom - start.top,
+                config.window.x,
+                config.window.y,
+                config.window.width,
+                config.window.height,
                 None,
                 None,
                 Some(instance.into()),
                 Some(Box::into_raw(state) as *mut _),
             )?;
+
+            // 位置の復元と画面外からの復帰（#1419）。DPI とフォントを決める下のブロックより
+            // **前**に済ませる。ここで窓がモニターをまたぐと DPI が変わるため、順序を逆にすると
+            // 移動前のモニターの DPI でフォントを作ってしまう。
+            //
+            // 復元を `CreateWindowExW` の引数ではなくここで `SetWindowPlacement` に任せるのは、
+            // 保存値が `GetWindowPlacement` 由来のワークスペース座標だから（`placement` の
+            // 「座標系」節）。上の `CreateWindowExW` へ渡した座標は、この直後に上書きされる
+            // 初期値にすぎない。
+            placement::restore_saved_placement(
+                handle,
+                config.window.x,
+                config.window.y,
+                config.window.width,
+                config.window.height,
+            );
+            // 前回終了時のモニターが外れている（外部ディスプレイを抜いた等）と、復元した窓は
+            // 見えない場所で生き続けて操作できなくなる。判定は `GetWindowRect` の
+            // スクリーン座標に対して行うので、設定ファイルの座標系に依存しない。
+            placement::ensure_window_reachable(handle);
 
             // Detect DPI and initialize fonts *immediately* after window creation
             // Note: WM_CREATE has already been handled by this point,
