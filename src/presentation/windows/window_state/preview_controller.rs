@@ -30,7 +30,7 @@ use crate::presentation::components::preview_host::{
 };
 use crate::presentation::utils::format_size;
 use crate::presentation::windows::window_state::WindowState;
-use crate::presentation::windows::window_state::layout_state::PreviewTextSource;
+use crate::presentation::windows::window_state::layout_state::{PreviewShown, PreviewTextSource};
 use windows::Win32::Foundation::HWND;
 
 pub struct PreviewController;
@@ -48,6 +48,11 @@ impl PreviewController {
             Self::ensure_host(state, window);
         } else {
             Self::cancel_in_flight(state);
+            // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
+            // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
+            // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
+            // 「読み込み中」のまま固まる。
+            state.ui.layout_state.preview_shown = None;
         }
         Self::relayout(state, window);
         if now_on {
@@ -55,11 +60,24 @@ impl PreviewController {
         }
     }
 
-    /// 選択変更時に呼ぶ（`ILVN_COMMAND_TARGET_CHANGED`）。プレビュー表示中なら選択状態に応じて
-    /// 表示を切り替える（#796）:
+    /// 選択・一覧が変わったときに呼ぶ。プレビュー表示中なら選択状態に応じて表示を切り替える（#796）:
     /// - 2 件以上選択 → 「N 個選択・合計サイズ」ダイジェスト。
     /// - 単一ファイル → 内容プレビュー（非同期）＋詳細情報（同期）。
     /// - フォルダー/対象なし → フォルダー情報（アイコン＋名前＋項目数）。
+    ///
+    /// ## 呼び出し元は 2 系統ある（#1569）
+    ///
+    /// 1. **選択の移動**: `ILVN_COMMAND_TARGET_CHANGED` / `ILVN_GOT_FOCUS`。
+    /// 2. **一覧の差し替え**: フォルダー移動の確定点（`DirectoryListingController`）。
+    ///
+    /// 2 が要るのは、1 の通知が `CommandTargetSummary` の**差分**でしか飛ばず、その要約が
+    /// 表示 index しか持たない＝**どの一覧を見ているかを持たない**ため。`IDM_NAV_UP` のように
+    /// 移動前後でカーソル index が一致すると要約が変わらず、通知が 1 度も飛ばないまま
+    /// **移動前のファイルのプレビューが残る**（#1569。実機で 2/2 回再現）。
+    ///
+    /// 入口が 2 つになるので、**出すものが変わったときだけ描き直す**
+    /// （[`PreviewShown`] の比較）。同じ対象への再列挙（F5 / ファイル監視）でジョブを投げ直さない
+    /// ため、「読み込み中」が挟まらず、文字コードの手動指定（#1361）も生き残る。
     pub fn update_for_selection(state: &mut WindowState, pane_index: usize) {
         if !Self::is_active(state) {
             return;
@@ -92,6 +110,13 @@ impl PreviewController {
             }
         }
 
+        // いま出すべきものを 1 値に確定し、直前に出したものと同じなら何もしない（#1569）。
+        let shown = Self::desired_content(state, pane_index, &selected, focused.as_ref());
+        if state.ui.layout_state.preview_shown.as_ref() == Some(&shown) {
+            return;
+        }
+        state.ui.layout_state.preview_shown = Some(shown);
+
         // 複数選択 → ダイジェスト。旧要求は無効化して遅延結果の混入を防ぐ。
         if selected.len() >= 2 {
             Self::invalidate(state);
@@ -114,6 +139,68 @@ impl PreviewController {
                 Self::show_folder_info(state, pane_index, other);
             }
         }
+    }
+
+    /// この選択状態で出すべき内容の同一性（#1569）。分岐は `update_for_selection` の描画側と
+    /// **同じ順序**でなぞる（複数選択 → 単一ファイル → フォルダー/対象なし）。
+    fn desired_content(
+        state: &WindowState,
+        pane_index: usize,
+        selected: &[FileItem],
+        focused: Option<&FileItem>,
+    ) -> PreviewShown {
+        if selected.len() >= 2 {
+            return PreviewShown::Multi {
+                count: selected.len(),
+                total_size: selected
+                    .iter()
+                    .filter(|it| !it.file_type.is_dir())
+                    .map(|it| it.size)
+                    .sum(),
+            };
+        }
+        // どの一覧を見ているかも鍵に含める。項目の `path` だけでは、接続情報を持たない FS
+        // （SFTP/FTP のリモート絶対パス）で別ホストの同名同サイズのファイルと衝突する。
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let folder_url = pane.get_current_path().to_canonical_url();
+        match selected.first().or(focused) {
+            Some(item) if !item.file_type.is_dir() => PreviewShown::File {
+                folder_url,
+                path: item.path.clone(),
+                name: item.name.clone(),
+                size: item.size,
+                modified: item.last_modified,
+                attributes: item.attributes,
+            },
+            Some(dir) => PreviewShown::Folder {
+                folder_url,
+                path: dir.path.clone(),
+                name: dir.name.clone(),
+                modified: dir.last_modified,
+            },
+            None => PreviewShown::CurrentFolder {
+                url: folder_url,
+                item_count: Self::current_folder_item_count(pane),
+            },
+        }
+    }
+
+    /// 現在フォルダーの項目数（`..` を除く）。`..` があれば必ず先頭なので、総数から先頭分だけ
+    /// 差し引く（O(1)）。表示（[`show_folder_info`](Self::show_folder_info)）と同一性
+    /// （[`desired_content`](Self::desired_content)）で同じ値を使うための単一ソース。
+    fn current_folder_item_count(pane: &crate::presentation::components::pane::Pane) -> usize {
+        pane.active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| {
+                let n = lv.get_item_count().max(0) as usize;
+                let has_parent = lv
+                    .item_at(0)
+                    .map(|it| it.file_type == FileType::ParentDir)
+                    .unwrap_or(false);
+                n.saturating_sub(has_parent as usize)
+            })
+            .unwrap_or(0)
     }
 
     /// 起動時の復元（#796）。config で ON だった場合、ホストを生成してレイアウトし直し、現在の
@@ -203,20 +290,7 @@ impl PreviewController {
             let title = current
                 .file_name()
                 .unwrap_or_else(|| current.to_string_lossy().to_string());
-            // 項目数（`..` を除く）。`..` があれば必ず先頭なので、総数から先頭分だけ差し引く（O(1)）。
-            let item_count = pane
-                .active_tab()
-                .list_view
-                .as_ref()
-                .map(|lv| {
-                    let n = lv.get_item_count().max(0) as usize;
-                    let has_parent = lv
-                        .item_at(0)
-                        .map(|it| it.file_type == FileType::ParentDir)
-                        .unwrap_or(false);
-                    n.saturating_sub(has_parent as usize)
-                })
-                .unwrap_or(0);
+            let item_count = Self::current_folder_item_count(pane);
             let current_pb = std::path::PathBuf::from(current.to_string_lossy().to_string());
             let icon_path = (!Self::path_is_virtual(&current_pb)).then_some(current_pb);
             let lines = vec![
@@ -634,6 +708,10 @@ impl PreviewController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::windows::window_state::DirectoryListingController;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        attach_mock_list_view, create_test_state, mk_item, push_second_pane,
+    };
 
     /// ポップアップの並びと index → 指定の対応が一致していること（#1361）。
     ///
@@ -683,6 +761,295 @@ mod tests {
         assert_eq!(
             menu::encoding_cmd_index(last_id),
             Some(TextEncoding::MENU_CANDIDATES.len())
+        );
+    }
+
+    // ─── フォルダー移動への追随（#1569）───────────────────────────────────
+
+    fn dir_item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(format!("C:\\{name}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// プレビューを開いた状態を作る。ホストは生成しない（描画先が無くても、何を出す対象に
+    /// したかは `preview_shown` に出る）。
+    fn state_with_preview_open() -> WindowState {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        state.ui.layout_state.preview_visible = true;
+        state
+    }
+
+    /// フォルダー移動 1 回ぶん: 一覧を差し替え、`target` の行へカーソルを置く。
+    fn navigate(state: &mut WindowState, items: Vec<FileItem>, target: &str) {
+        DirectoryListingController::apply_items_to_pane(state, 0, items, Some(target), true)
+            .expect("apply_items_to_pane should succeed");
+    }
+
+    /// 実機で**カーソルを動かしたとき**に飛ぶ通知（`ILVN_COMMAND_TARGET_CHANGED` →
+    /// `listview_notify_handler`）の受け口を模す。この経路が生きていることが #1569 の前提
+    /// （生きていても一覧の差し替えでは飛ばない）なので、テストでも同じ順序でなぞる。
+    fn selection_changed(state: &mut WindowState) {
+        PreviewController::update_for_selection(state, 0);
+    }
+
+    fn focused_index(state: &WindowState) -> Option<i32> {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()?
+            .get_focused_item_index()
+    }
+
+    fn shown(state: &WindowState) -> &PreviewShown {
+        state
+            .ui
+            .layout_state
+            .preview_shown
+            .as_ref()
+            .expect("プレビュー表示中なら対象が決まっているはず")
+    }
+
+    /// 移動前後でカーソルの表示 index が一致しても、プレビューが移動先の対象へ変わること
+    /// （#1569 の再現。実機では `IDM_NAV_UP` で 2/2 回再現した）。
+    ///
+    /// 選択経路の通知（`ILVN_COMMAND_TARGET_CHANGED`）は `CommandTargetSummary` の差分でしか
+    /// 飛ばず、要約は表示 index しか持たない。**index が一致する移動では 1 度も飛ばない**ので、
+    /// 一覧の差し替え側で追随できていないと移動前のファイルが残る。
+    #[test]
+    fn preview_follows_the_new_listing_even_when_the_cursor_index_is_unchanged() {
+        let mut state = state_with_preview_open();
+
+        // 子フォルダー `zsub`: 表示 index 1 の inner.txt にカーソル。
+        navigate(
+            &mut state,
+            vec![mk_item("x.txt"), mk_item("inner.txt")],
+            "inner.txt",
+        );
+        // 実機では `↓` でカーソルを載せた時点で通知が飛び、ここが inner.txt になる。
+        selection_changed(&mut state);
+        assert_eq!(focused_index(&state), Some(1));
+        assert!(
+            matches!(shown(&state), PreviewShown::File { name, .. } if name == "inner.txt"),
+            "移動前は inner.txt を出しているはず: {:?}",
+            shown(&state)
+        );
+
+        // 親フォルダーへ戻る: 表示 index 1 は zsub（フォルダー）。
+        navigate(&mut state, vec![mk_item("a.txt"), dir_item("zsub")], "zsub");
+        assert_eq!(
+            focused_index(&state),
+            Some(1),
+            "再現条件: 移動前後でカーソルの表示 index が一致すること"
+        );
+        assert!(
+            matches!(shown(&state), PreviewShown::Folder { name, .. } if name == "zsub"),
+            "移動先の zsub のフォルダー情報へ変わるべき（移動前の inner.txt が残ってはいけない）: {:?}",
+            shown(&state)
+        );
+    }
+
+    /// 同じ対象のままの再列挙（F5 / ファイル監視）ではプレビューを作り直さないこと。
+    ///
+    /// 作り直すと「読み込み中」が毎回挟まるうえ、文字コードの手動指定（#1361）が解除される。
+    /// 世代（`preview_generation`）は生成・無効化のどちらでも進むので、進んでいないことが
+    /// 「ジョブを投げ直していない」の観測点になる。
+    #[test]
+    fn re_listing_the_same_folder_does_not_regenerate_the_preview() {
+        let mut state = state_with_preview_open();
+        let items = || vec![mk_item("x.txt"), mk_item("inner.txt")];
+
+        navigate(&mut state, items(), "inner.txt");
+        let generation = state.ui.layout_state.preview_generation;
+        // 手動指定を張った状態（表示中のテキストに対する #1361 の救済）を作る。
+        state.ui.layout_state.preview_encoding_override = Some(TextEncoding::ShiftJis);
+
+        navigate(&mut state, items(), "inner.txt");
+
+        assert_eq!(
+            state.ui.layout_state.preview_generation, generation,
+            "同じ対象なのでプレビュー要求を投げ直さないこと"
+        );
+        assert_eq!(
+            state.ui.layout_state.preview_encoding_override,
+            Some(TextEncoding::ShiftJis),
+            "同じファイルを見続けているあいだは文字コードの手動指定（#1361）が残ること"
+        );
+    }
+
+    /// 対象が変われば（同じフォルダー内でカーソルが動いた等）作り直すこと。
+    /// 上のテストだけだと「常に何もしない」実装でも緑になる。
+    #[test]
+    fn moving_to_another_file_regenerates_the_preview() {
+        let mut state = state_with_preview_open();
+
+        navigate(
+            &mut state,
+            vec![mk_item("x.txt"), mk_item("inner.txt")],
+            "inner.txt",
+        );
+        let generation = state.ui.layout_state.preview_generation;
+        state.ui.layout_state.preview_encoding_override = Some(TextEncoding::ShiftJis);
+
+        navigate(
+            &mut state,
+            vec![mk_item("x.txt"), mk_item("inner.txt")],
+            "x.txt",
+        );
+
+        assert_ne!(
+            state.ui.layout_state.preview_generation, generation,
+            "別のファイルへ移ったのでプレビューを出し直すこと"
+        );
+        assert_eq!(
+            state.ui.layout_state.preview_encoding_override, None,
+            "表示対象が変わったら文字コードの手動指定は解除されること（#1361）"
+        );
+    }
+
+    /// 背景ペインの再列挙にプレビューを奪わせないこと。プレビューはアクティブペインの選択で
+    /// 決まる（`ILVN_GOT_FOCUS` でペインを切り替えたときに初めて相手側を出す）。
+    #[test]
+    fn a_background_pane_listing_does_not_steal_the_preview() {
+        let mut state = state_with_preview_open();
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view =
+            Some(Box::new(crate::tests::mocks::MockListView::new()));
+
+        navigate(&mut state, vec![mk_item("inner.txt")], "inner.txt");
+        selection_changed(&mut state);
+        let before = shown(&state).clone();
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            1,
+            vec![mk_item("other.txt")],
+            Some("other.txt"),
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+
+        assert_eq!(
+            shown(&state),
+            &before,
+            "アクティブペイン（0）の対象を出したままであること"
+        );
+    }
+
+    /// 生成中に閉じて開き直したら、捨てた対象を投入し直すこと（PR#1582 レビュー P2）。
+    ///
+    /// 閉じるときの `cancel_in_flight` はジョブを捨てるだけで、ホストには「読み込み中」が
+    /// 残る。同一性を持ち越すと開き直しが重複排除で弾かれ、選択が動くまでそのまま固まる。
+    #[test]
+    fn reopening_the_pane_resubmits_the_target_whose_job_was_cancelled() {
+        let mut state = state_with_preview_open();
+        navigate(&mut state, vec![mk_item("inner.txt")], "inner.txt");
+        let generation = state.ui.layout_state.preview_generation;
+        let null_window = HWND(std::ptr::null_mut());
+
+        PreviewController::toggle(&mut state, null_window); // OFF: 生成中のジョブを捨てる
+        assert!(!state.ui.layout_state.preview_visible);
+        PreviewController::toggle(&mut state, null_window); // ON: 開き直す
+
+        assert!(state.ui.layout_state.preview_visible);
+        assert_ne!(
+            state.ui.layout_state.preview_generation, generation,
+            "捨てた対象は開き直しで投入し直すこと（「読み込み中」のまま固まらない）"
+        );
+    }
+
+    /// 同じパス・同じサイズ・同じ更新日時でも、**見ているフォルダーが違えば別物**として出し直す
+    /// こと。項目の `path` は FS によって接続情報を含まない（SFTP/FTP はリモート絶対パスその
+    /// もの）ため、パスだけを鍵にすると別ホストの同名ファイルでプレビューが前の接続先のまま残る。
+    #[test]
+    fn the_same_path_in_another_folder_is_a_different_target() {
+        let mut state = state_with_preview_open();
+
+        navigate(&mut state, vec![mk_item("notes.txt")], "notes.txt");
+        let first = shown(&state).clone();
+
+        // 現在フォルダーだけを差し替える（項目は同じ path/size/更新日時のまま）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(crate::domain::virtual_path::VirtualPath::from_physical(
+                std::path::PathBuf::from("C:\\other"),
+            ));
+        navigate(&mut state, vec![mk_item("notes.txt")], "notes.txt");
+
+        assert_ne!(
+            shown(&state),
+            &first,
+            "別のフォルダー（別 FS）の同名ファイルは同一視しないこと"
+        );
+    }
+
+    /// 複数選択のダイジェストは件数と合計サイズだけで決まること（描画がその 2 値しか使わない）。
+    /// 件数が変われば出し直し、内訳だけが入れ替わって合計が同じなら出し直さない。
+    #[test]
+    fn the_multi_selection_digest_is_keyed_by_count_and_total_size() {
+        let two = PreviewController::desired_content(
+            &state_with_preview_open(),
+            0,
+            &[mk_item("a.txt"), mk_item("b.txt")],
+            None,
+        );
+        let two_other_names = PreviewController::desired_content(
+            &state_with_preview_open(),
+            0,
+            &[mk_item("c.txt"), mk_item("d.txt")],
+            None,
+        );
+        let three = PreviewController::desired_content(
+            &state_with_preview_open(),
+            0,
+            &[mk_item("a.txt"), mk_item("b.txt"), mk_item("c.txt")],
+            None,
+        );
+
+        assert!(matches!(two, PreviewShown::Multi { count: 2, .. }));
+        assert_eq!(
+            two, two_other_names,
+            "件数も合計サイズも同じなら同じダイジェスト＝出し直さない"
+        );
+        assert_ne!(two, three, "件数が変われば出し直すこと");
+    }
+
+    /// 対象なし（空フォルダー）では現在フォルダーの情報を出し、フォルダーが変われば追随すること。
+    /// 空フォルダー同士の移動はカーソルが両方 `None` で、選択経路の通知が最も飛びにくい形。
+    #[test]
+    fn an_empty_folder_shows_the_current_folder_and_follows_navigation() {
+        let mut state = state_with_preview_open();
+
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, vec![], None, true)
+            .expect("apply_items_to_pane should succeed");
+        selection_changed(&mut state);
+        let first = shown(&state).clone();
+        assert!(
+            matches!(first, PreviewShown::CurrentFolder { item_count: 0, .. }),
+            "空フォルダーでは現在フォルダーの情報を出すこと: {first:?}"
+        );
+
+        // 別の空フォルダーへ移動する（現在パスだけが変わる）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(crate::domain::virtual_path::VirtualPath::from_physical(
+                std::path::PathBuf::from("C:\\other"),
+            ));
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, vec![], None, true)
+            .expect("apply_items_to_pane should succeed");
+
+        assert_ne!(
+            shown(&state),
+            &first,
+            "移動先のフォルダー情報へ変わること（現在パスが対象の同一性に入っている）"
         );
     }
 }
