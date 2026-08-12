@@ -355,8 +355,8 @@ impl PreviewController {
         use crate::presentation::components::toast_notification::ToastOptions;
 
         // 右ペインが非表示なら、復号元が残っていても指定のしようがない。ペインを閉じても
-        // `preview_text_source` はそのままなので、
-        // ここを見ないと「メニューは開くのに何も起きない」になる。
+        // `preview_text_source` はそのままなので、ここを見ないと「メニューは開くのに何も
+        // 起きない」になる。
         let source = Self::is_active(state)
             .then(|| state.ui.layout_state.preview_text_source.clone())
             .flatten();
@@ -536,7 +536,10 @@ impl PreviewController {
 
     /// 現在の要求を無効化する（世代を進め、in-flight ジョブをキャンセルする）。対象なしへの
     /// 遷移で、キュー済み・実行中の旧ジョブ結果が採用されないようにする。
-    pub fn invalidate(state: &mut WindowState) {
+    ///
+    /// `pub` だったのは `QuickLookController` が閉じるときに呼んでいたためで、#1531 でその
+    /// 呼び出し元ごと無くなったので私有へ戻した。
+    fn invalidate(state: &mut WindowState) {
         Self::bump_generation(state);
         Self::cancel_in_flight(state);
         // 表示していたテキストはもう対象ではないので、文字コードの指定も一緒に捨てる（#1361）。
