@@ -2,9 +2,12 @@
 //!
 //! [`ChunkUploadStrategy`] トレイトを実装することで、Microsoft Graph API・
 //! Google Drive・S3 など仕様の異なるクラウドストレージに対応できる。
-//! オーケストレーション（ピークアヘッド・キャンセル・プログレス・ACK）は
+//! オーケストレーション（チャンク送信・キャンセル・プログレス・ACK）は
 //! [`ChunkUploader`] が担い、プロバイダー固有の HTTP 送信ロジックは
 //! [`ChunkUploadStrategy`] の実装に隠蔽される。
+//!
+//! 終端（最終チャンク）は [`UploadChunk::is_last`] としてデータと同じメッセージに載る。
+//! チャネルの切断は終端の合図ではない（#1553）。
 
 use base64::Engine as _;
 use sha1::{Digest as _, Sha1};
@@ -14,6 +17,19 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 mod tests;
 
+// ─── チャネルの要素型 ─────────────────────────────────────────────────────────
+
+/// writer からバックグラウンドタスクへ渡すチャンク 1 件。
+///
+/// 終端をデータと同じメッセージに載せるための型（#1553）。writer は最終チャンクを
+/// 取り置いて `flush()` で `is_last = true` として送るため、受信側はチャネルの状態
+/// （`try_recv` の `Disconnected` / `Empty`）から終端を推測しない。
+pub(crate) struct UploadChunk {
+    pub(crate) data: Vec<u8>,
+    /// このチャンクがファイル末尾であること（Content-Range の total 確定に使う）。
+    pub(crate) is_last: bool,
+}
+
 // ─── プロバイダー固有トレイト ─────────────────────────────────────────────────
 
 /// チャンク 1 件のアップロードを担うプロバイダー固有のストラテジー。
@@ -22,7 +38,9 @@ mod tests;
 /// - リトライは実装側で行う（[`crate::infrastructure::async_utils::with_retry`] を利用推奨）。
 /// - `offset` はファイル先頭からのバイト位置。
 /// - `is_last` が `true` のとき、このチャンクがファイルの末尾であることを示す
-///   （Content-Range の total フィールドを確定させるために利用する）。
+///   （Content-Range の total フィールドを確定させるために利用する）。値は
+///   [`UploadChunk::is_last`] がそのまま渡る＝writer が明示した終端であり、
+///   `total_size` が `None` でも信頼してよい。
 /// - `total_size` はファイルサイズが事前に判明している場合にのみ `Some`。
 pub(crate) trait ChunkUploadStrategy: Send + Sync {
     fn upload_chunk(
@@ -47,8 +65,8 @@ pub(crate) trait ChunkUploadStrategy: Send + Sync {
 
 /// プロバイダー非依存のチャンクアップロードオーケストレーター。
 ///
-/// チャネル管理・ピークアヘッド・キャンセルチェック・プログレスコールバック・
-/// ACK 送信を担い、HTTP 送信は `S` に委譲する。
+/// チャネル管理・キャンセルチェック・プログレスコールバック・ACK 送信を担い、
+/// HTTP 送信は `S` に委譲する。
 pub(crate) struct ChunkUploader<S: ChunkUploadStrategy> {
     strategy: S,
 }
@@ -65,7 +83,7 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
     /// - `ack_tx`: チャンク 1 件アップロード完了ごとに ACK を送り `write()` をアンブロック。
     pub(crate) async fn run(
         &self,
-        mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        mut rx: tokio::sync::mpsc::Receiver<UploadChunk>,
         result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
         ack_tx: std::sync::mpsc::Sender<()>,
         total_size: Option<u64>,
@@ -75,16 +93,9 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
         let mut offset: u64 = 0;
         let mut upload_result: std::io::Result<()> = Ok(());
 
-        // ピークアヘッド: 現在チャンクを保持しつつ次チャンクの有無を確認することで、
-        // Content-Range の total フィールドを正確に設定できる。
-        let mut pending: Option<Vec<u8>> = rx.recv().await;
-
-        loop {
-            let chunk = match pending.take() {
-                None => break, // チャネル枯渇 → 全チャンク送信済み
-                Some(c) => c,
-            };
-
+        // 終端は `is_last` として届く。チャネルが閉じても（＝writer が最終チャンクを
+        // 送らないまま drop されても）勝手に終端とはみなさない。
+        while let Some(chunk) = rx.recv().await {
             // キャンセルチェック
             if cancellation_token
                 .as_ref()
@@ -97,21 +108,11 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                 break;
             }
 
-            // ノンブロッキングなピーク。
-            // try_recv() を使う理由: write() が ack_rx.recv() でブロック中のとき、
-            // ここで rx.recv().await すると ACK を待つ write() と循環デッドロックになる。
-            let (peek, peek_is_last) = match rx.try_recv() {
-                Ok(next_chunk) => (Some(next_chunk), false),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => (None, true),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => (None, false),
-            };
-
-            let chunk_len = chunk.len() as u64;
-            let is_last = peek_is_last && peek.is_none();
+            let chunk_len = chunk.data.len() as u64;
 
             match self
                 .strategy
-                .upload_chunk(&chunk, offset, is_last, total_size)
+                .upload_chunk(&chunk.data, offset, chunk.is_last, total_size)
                 .await
             {
                 Ok(()) => {
@@ -119,17 +120,16 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                     if let Some(cb) = &progress_callback {
                         cb(chunk_len);
                     }
-                    // ACK を送り write() をアンブロック（このあと rx.recv().await が安全になる）
+                    // ACK を先に送って write() をアンブロックする。この順序が肝で、
+                    // 逆にすると ACK 待ちの write() と次チャンク待ちの rx.recv().await が
+                    // 循環デッドロックになる。
                     let _ = ack_tx.send(());
-                    pending = if peek.is_some() {
-                        peek
-                    } else {
-                        rx.recv().await
-                    };
+                    if chunk.is_last {
+                        // 最終チャンク送信済み。Sender の drop を待たずに確定処理へ進む。
+                        break;
+                    }
                 }
                 Err(e) => {
-                    // ここで rx を drain（rx.recv().await）すると、ACK 待ちでブロック中の
-                    // write() と循環デッドロックになる（ループ冒頭のコメント参照）。
                     // break して run() を抜ければ ack_tx と rx(Receiver) が drop され、
                     // writer 側の ack_rx.recv()／blocking_send が確実にエラーで戻り、
                     // 失敗が呼び出し元へ伝播する（キャンセル分岐と同じ扱い）。
@@ -282,11 +282,10 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
         let chunk_len = chunk.len() as u64;
         let range =
             GraphApiChunkStrategy::build_content_range(offset, chunk_len, is_last, total_size);
-        // 最終チャンク判定。total が既知ならオフセットで判定する。
-        // バックプレッシャ方式では writer が ACK 待ちで 1 チャンクずつ送るため、サイズが
-        // SESSION_CHUNK_SIZE の倍数だと最終チャンクでも is_last=false になり得る。
-        // よって total_size を優先し、判明しない場合のみ is_last にフォールバックする。
-        let is_final = total_size.map_or(is_last, |t| offset + chunk_len >= t);
+        // 最終チャンク判定は writer が明示した is_last をそのまま使う（#1553）。
+        // total_size は「サイズが判明していれば」の条件付きでしか使えず、サイズ不明の
+        // アップロード（`open_write(size_hint = None)`）では判定材料にならない。
+        let is_final = is_last;
         let mut attempt = 0u32;
 
         loop {

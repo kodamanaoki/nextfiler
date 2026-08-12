@@ -1,3 +1,4 @@
+use crate::infrastructure::chunk_uploader::UploadChunk;
 use crate::infrastructure::upload_config::SESSION_CHUNK_SIZE;
 
 /// Graph 双子共通のアップロードライター。4 MB 以下はバックグラウンド一括 PUT、
@@ -17,8 +18,10 @@ pub enum GraphUploadMode {
     },
     /// 4 MB 超: バックグラウンドタスクへチャンク送信し ACK でバックプレッシャーをかける。
     UploadSession {
+        /// `SESSION_CHUNK_SIZE` を **超える** まで溜める。最終チャンクは常にここに残り、
+        /// `flush()` が `is_last = true` で送る（#1553）。
         chunk_buf: Vec<u8>,
-        tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+        tx: Option<tokio::sync::mpsc::Sender<UploadChunk>>,
         ack_rx: std::sync::mpsc::Receiver<()>,
         result_rx: std::sync::mpsc::Receiver<std::io::Result<()>>,
         _runtime: Option<tokio::runtime::Runtime>,
@@ -50,15 +53,22 @@ impl std::io::Write for GraphWriter {
                 ..
             } => {
                 chunk_buf.extend_from_slice(buf);
-                while chunk_buf.len() >= SESSION_CHUNK_SIZE {
-                    let chunk: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
+                // 厳密大なりで切り出すため、バッファには常に 1..=SESSION_CHUNK_SIZE バイトが
+                // 残る。ここから送るチャンクは末尾ではあり得ない（#1553）。
+                while chunk_buf.len() > SESSION_CHUNK_SIZE {
+                    let data: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
                     if let Some(sender) = tx.as_ref() {
-                        sender.blocking_send(chunk).map_err(|e| {
-                            std::io::Error::other(format!(
-                                "Upload task terminated unexpectedly: {}",
-                                e
-                            ))
-                        })?;
+                        sender
+                            .blocking_send(UploadChunk {
+                                data,
+                                is_last: false,
+                            })
+                            .map_err(|e| {
+                                std::io::Error::other(format!(
+                                    "Upload task terminated unexpectedly: {}",
+                                    e
+                                ))
+                            })?;
                         ack_rx.recv().map_err(|e| {
                             std::io::Error::other(format!(
                                 "Upload chunk failed or was cancelled: {}",
@@ -100,13 +110,23 @@ impl std::io::Write for GraphWriter {
                 result_rx,
                 ..
             } => {
+                // 取り置いた残りが最終チャンク。終端は `is_last` として同じメッセージに
+                // 載せる（Sender の drop で推測させない。#1553）。
                 let remaining = std::mem::take(chunk_buf);
                 if !remaining.is_empty()
                     && let Some(sender) = tx.as_ref()
                 {
-                    sender.blocking_send(remaining).map_err(|e| {
-                        std::io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
-                    })?;
+                    sender
+                        .blocking_send(UploadChunk {
+                            data: remaining,
+                            is_last: true,
+                        })
+                        .map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Upload task terminated unexpectedly: {}",
+                                e
+                            ))
+                        })?;
                 }
                 *tx = None;
                 result_rx.recv().map_err(|e| {

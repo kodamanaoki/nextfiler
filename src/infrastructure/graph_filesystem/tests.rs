@@ -403,6 +403,48 @@ fn upload_session_finalizes_total_size_when_size_is_unknown() {
     chunk.assert();
 }
 
+/// サイズ不明 × 書き込み量が `SESSION_CHUNK_SIZE` の倍数でも、最終チャンクで総サイズが
+/// 確定する（#1553 の回帰防止）。
+///
+/// 旧実装は終端をチャネル切断から推測していたため、倍数のときは writer が最終チャンクを
+/// 送った時点でまだ Sender を保持しており、ピークが必ず `Empty` を返して `is_last` が
+/// **決定的に** false になった（＝総サイズが `*` のまま送られる）。
+#[test]
+fn upload_session_finalizes_total_size_on_exact_chunk_multiple() {
+    const CHUNKS: usize = 2;
+    let total = SESSION_CHUNK_SIZE * CHUNKS;
+
+    let mut server = Server::new();
+    // 中間チャンクは総サイズ未確定なので `*`。
+    let first = server
+        .mock("PUT", "/session")
+        .match_header(
+            "Content-Range",
+            format!("bytes 0-{}/*", SESSION_CHUNK_SIZE - 1).as_str(),
+        )
+        .with_status(202)
+        .expect(1)
+        .create();
+    // 最終チャンクで総サイズが offset + len に確定する。
+    let last = server
+        .mock("PUT", "/session")
+        .match_header(
+            "Content-Range",
+            format!("bytes {}-{}/{}", SESSION_CHUNK_SIZE, total - 1, total).as_str(),
+        )
+        .with_status(201)
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = open_session_writer(&mut server, &fs, None);
+    writer.write_all(&vec![b'x'; total]).unwrap();
+    writer.flush().unwrap();
+
+    first.assert();
+    last.assert();
+}
+
 /// チャンク送信が失敗したら書き込み側へ伝わる。バックグラウンドタスクが break して
 /// ACK チャンネルが閉じるため、`write()` の ACK 待ちがエラーで戻る。
 #[test]

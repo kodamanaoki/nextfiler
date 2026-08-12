@@ -19,6 +19,7 @@ use crate::domain::file_system::{
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::SearchQuery;
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::chunk_uploader::UploadChunk;
 use crate::infrastructure::cloud_primitives::relative_location;
 use crate::infrastructure::graph_api_utils::{
     self, GraphItem, GraphMonitorResponse, GraphResponse,
@@ -34,7 +35,9 @@ use std::time::{Duration, SystemTime};
 
 pub(crate) mod download;
 pub(crate) mod upload;
-pub mod writer;
+// 他の provider（Box / Google Drive / Dropbox）と同じく crate 内限定。
+// クレート外へ出すと `UploadChunk`（pub(crate)）を含む型が公開 API に漏れる。
+pub(crate) mod writer;
 
 #[cfg(test)]
 mod tests;
@@ -1326,7 +1329,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         })
         .and_then(|r| r)?;
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let (tx, rx) = tokio::sync::mpsc::channel::<UploadChunk>(2);
         let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
 

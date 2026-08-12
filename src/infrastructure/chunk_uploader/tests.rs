@@ -78,6 +78,8 @@ fn content_range_unknown_total_last_chunk_fixes_total() {
 
 /// チャンク列を事前投入してチャネルを閉じた状態で `run()` を完走させ、
 /// (最終結果, ACK 数) を返すテストハーネス。
+///
+/// 終端は writer と同じ形で伝える: 最後の 1 件だけ `is_last = true` を立てる。
 async fn run_with_chunks(
     strategy: MockChunkStrategy,
     chunks: &[&[u8]],
@@ -86,10 +88,15 @@ async fn run_with_chunks(
     cancellation_token: Option<Arc<AtomicBool>>,
 ) -> (std::io::Result<()>, usize) {
     let (tx, rx) = tokio::sync::mpsc::channel(chunks.len().max(1));
-    for chunk in chunks {
-        tx.send(chunk.to_vec()).await.unwrap();
+    for (i, chunk) in chunks.iter().enumerate() {
+        tx.send(UploadChunk {
+            data: chunk.to_vec(),
+            is_last: i + 1 == chunks.len(),
+        })
+        .await
+        .unwrap();
     }
-    drop(tx); // 送信完了 → 最終チャンクのピークで Disconnected を検出させる
+    drop(tx);
 
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let (ack_tx, ack_rx) = std::sync::mpsc::channel();
@@ -132,9 +139,9 @@ async fn run_accumulates_offsets_and_forwards_all_bytes() {
     assert!(calls.iter().all(|c| c.total_size == Some(9)));
 }
 
-/// チャネル枯渇（送信側 drop）をピークで検出し、最終チャンクのみ is_last になる。
+/// メッセージに載った `is_last` がそのまま strategy へ渡る（#1553）。
 #[tokio::test]
-async fn run_marks_only_final_chunk_as_last() {
+async fn run_forwards_is_last_from_the_message() {
     let strategy = MockChunkStrategy::new();
     let calls = strategy.calls_handle();
 
@@ -160,6 +167,74 @@ async fn run_marks_single_chunk_as_last() {
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].is_last);
+}
+
+/// 送信側 drop（チャネル切断）を終端とみなさない（#1553 の回帰防止）。
+///
+/// 旧実装は `try_recv()` の `Disconnected` を終端の合図にしていたため、writer が
+/// 「最終チャンク送信 → Sender drop」の間で起床したかどうかで `is_last` がぶれた。
+/// 終端はメッセージだけが決める。
+#[tokio::test]
+async fn run_does_not_infer_last_from_channel_close() {
+    let strategy = MockChunkStrategy::new();
+    let calls = strategy.calls_handle();
+
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    for data in [b"aa".to_vec(), b"bb".to_vec()] {
+        tx.send(UploadChunk {
+            data,
+            is_last: false,
+        })
+        .await
+        .unwrap();
+    }
+    drop(tx); // 終端フラグを立てないまま切断する
+
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let (ack_tx, _ack_rx) = std::sync::mpsc::channel();
+    ChunkUploader::new(strategy)
+        .run(rx, result_tx, ack_tx, None, None, None)
+        .await;
+
+    assert!(result_rx.try_recv().unwrap().is_ok());
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls.iter().all(|c| !c.is_last),
+        "チャネル切断から is_last を推測してはならない"
+    );
+}
+
+/// `is_last` のチャンクを送り終えたら、後続がキューに残っていても送信しない。
+/// 終端の判断はメッセージ側にあり、受信側はそれ以上読まない。
+#[tokio::test]
+async fn run_stops_after_the_last_chunk() {
+    let strategy = MockChunkStrategy::new();
+    let calls = strategy.calls_handle();
+
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tx.send(UploadChunk {
+        data: b"aa".to_vec(),
+        is_last: true,
+    })
+    .await
+    .unwrap();
+    tx.send(UploadChunk {
+        data: b"bb".to_vec(),
+        is_last: false,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let (ack_tx, _ack_rx) = std::sync::mpsc::channel();
+    ChunkUploader::new(strategy)
+        .run(rx, result_tx, ack_tx, None, None, None)
+        .await;
+
+    assert!(result_rx.try_recv().unwrap().is_ok());
+    assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
 /// チャンク 1 件成功ごとに ACK が 1 回送られる（writer のアンブロック契約）。
@@ -447,11 +522,10 @@ async fn gdrive_rejects_308_for_final_chunk() {
     mock.assert_async().await;
 }
 
-/// total 既知ならファイル末尾判定は is_last より total を優先する:
-/// サイズがチャンク倍数だと is_last=false でも offset+len >= total なら最終チャンク
-/// であり、308 は失敗になる（バックプレッシャ方式の最終チャンク見逃し回帰）。
+/// ファイル末尾判定は `total_size` ではなく `is_last` だけで決める（#1553）。
+/// サイズが既知でも、末尾でないチャンクの 308 は「受理・継続」のまま扱う。
 #[tokio::test]
-async fn gdrive_final_detection_prefers_total_size_over_is_last() {
+async fn gdrive_final_detection_uses_is_last_not_total_size() {
     let mut server = Server::new_async().await;
     let _mock = server
         .mock("PUT", "/session")
@@ -464,10 +538,11 @@ async fn gdrive_final_detection_prefers_total_size_over_is_last() {
         format!("{}/session", server.url()),
         2,
     );
-    // offset(5)+len(5) == total(10) → is_last=false でも最終チャンク扱い
+    // offset(5)+len(5) == total(10) でも、writer が末尾と言っていないなら中間チャンク。
+    // 旧実装は total_size 優先で最終扱いにしていた（サイズ不明では効かない回避策）。
     let result = strategy.upload_chunk(b"world", 5, false, Some(10)).await;
 
-    assert!(result.is_err());
+    assert!(result.is_ok());
 }
 
 /// 最終チャンクの 200 で完了する。

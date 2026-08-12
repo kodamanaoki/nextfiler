@@ -1,7 +1,7 @@
 use super::provider::{create_upload_session, extract_file_id, upload_base};
 use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::chunk_uploader::{BoxChunkStrategy, ChunkUploader};
+use crate::infrastructure::chunk_uploader::{BoxChunkStrategy, ChunkUploader, UploadChunk};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::upload_config::MAX_CHUNK_ATTEMPTS;
 use std::io::{self, Write};
@@ -62,7 +62,7 @@ pub fn open_write(
     let part_url = session.session_endpoints.upload_part;
     let commit_url = session.session_endpoints.commit;
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+    let (tx, rx) = tokio::sync::mpsc::channel::<UploadChunk>(2);
     let (result_tx, result_rx) = std::sync::mpsc::channel::<io::Result<()>>();
     let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
 
@@ -144,7 +144,7 @@ async fn do_simple_upload(
 /// 既存の Tokio ランタイム上で動作し、`block_on_async` は使わない。
 #[allow(clippy::too_many_arguments)]
 async fn background_upload_task(
-    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    rx: tokio::sync::mpsc::Receiver<UploadChunk>,
     result_tx: std::sync::mpsc::Sender<io::Result<()>>,
     ack_tx: std::sync::mpsc::Sender<()>,
     client: reqwest::Client,
@@ -180,12 +180,13 @@ enum BoxUploadMode {
     /// `> CHUNK_THRESHOLD`: バックグラウンドタスクへ `part_size` 単位でパートを送り、
     /// パートごとの ACK で `write()` をブロックしてバックプレッシャーをかける。
     Session {
-        /// `part_size` に達するまでバイトを溜める。
+        /// `part_size` を **超える** までバイトを溜める。最終パートは常にここに残り、
+        /// `flush()` が `is_last = true` で送る（#1553）。
         chunk_buf: Vec<u8>,
         /// サーバー指定の 1 パートのバイト数（最終パートを除き厳守する）。
         part_size: usize,
-        /// 送信側。`flush()` で `None` にし、ドロップで EOF をバックグラウンドタスクへ伝える。
-        tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+        /// 送信側。`flush()` で最終パートを送ってから `None` にする。
+        tx: Option<tokio::sync::mpsc::Sender<UploadChunk>>,
         /// パート 1 件アップロード完了ごとに `()` を受信する。`write()` はこれでブロックする。
         ack_rx: std::sync::mpsc::Receiver<()>,
         /// バックグラウンドタスクの最終結果（commit 含む）を受け取る。
@@ -216,12 +217,22 @@ impl Write for BoxWriter {
                 chunk_buf.extend_from_slice(buf);
                 // part_size 単位でバックグラウンドへ送り、各パートの ACK を待つ。
                 // ACK 待ちで write() が実アップロード完了までブロックする。
-                while chunk_buf.len() >= *part_size {
-                    let chunk: Vec<u8> = chunk_buf.drain(..*part_size).collect();
+                // 厳密大なりで切り出すため、ここから送るパートは末尾ではあり得ない（#1553）。
+                // Box が要求する「最終以外は part_size ちょうど」も保たれる。
+                while chunk_buf.len() > *part_size {
+                    let data: Vec<u8> = chunk_buf.drain(..*part_size).collect();
                     if let Some(sender) = tx.as_ref() {
-                        sender.blocking_send(chunk).map_err(|e| {
-                            io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
-                        })?;
+                        sender
+                            .blocking_send(UploadChunk {
+                                data,
+                                is_last: false,
+                            })
+                            .map_err(|e| {
+                                io::Error::other(format!(
+                                    "Upload task terminated unexpectedly: {}",
+                                    e
+                                ))
+                            })?;
                         ack_rx.recv().map_err(|e| {
                             io::Error::other(format!("Upload chunk failed or was cancelled: {}", e))
                         })?;
@@ -255,16 +266,21 @@ impl Write for BoxWriter {
                 result_rx,
                 ..
             } => {
-                // 残りを最終パートとして送信する。
+                // 取り置いた残りを最終パート（`is_last = true`）として送信する。
                 let remaining = std::mem::take(chunk_buf);
                 if !remaining.is_empty()
                     && let Some(sender) = tx.as_ref()
                 {
-                    sender.blocking_send(remaining).map_err(|e| {
-                        io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
-                    })?;
+                    sender
+                        .blocking_send(UploadChunk {
+                            data: remaining,
+                            is_last: true,
+                        })
+                        .map_err(|e| {
+                            io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
+                        })?;
                 }
-                // sender をドロップして EOF をバックグラウンドタスクへ伝える（commit が走る）。
+                // sender をドロップしてバックグラウンドタスクを解放する（commit が走る）。
                 *tx = None;
                 result_rx.recv().map_err(|e| {
                     io::Error::other(format!("Upload task did not return a result: {}", e))
