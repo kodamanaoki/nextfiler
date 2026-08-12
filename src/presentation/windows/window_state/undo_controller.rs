@@ -533,7 +533,11 @@ fn targets_present(record: &OperationRecord, dir: HistoryDirection) -> bool {
 ///   `VirtualPath::parent()` から親を導く（GD の segments も正しく辿れる）。親が取れない
 ///   （ルート選択等）場合は現在ディレクトリにフォールバックする。
 ///
-/// `to_path_buf()` が FS 境界形（GD は実フォルダ ID、SharePoint は正規 URL、ローカルは実パス）を返す。
+/// 戻り値は転送ジョブの**宛先ディレクトリ**として source FS へ渡るので、必ず
+/// [`VirtualPath::fs_boundary_path`] で落とす（#963）。`to_path_buf()` は接続型（SFTP / FTP /
+/// WebDAV / S3）で**正規 URL**、アーカイブで `書庫.zip\内部パス` を返すため、そのまま渡すと
+/// `sftp://user@host/upload` をサーバーパスとして送ることになる（#870 と同じ形。PR #1555 レビュー指摘）。
+/// ローカル・ID ベース（GD は実フォルダ ID）では両者は同値なので挙動は変わらない。
 pub(crate) fn source_parent_dir(
     focused: FocusedPane,
     current_path: &VirtualPath,
@@ -547,9 +551,9 @@ pub(crate) fn source_parent_dir(
             .filter(
                 |p| !matches!(p, VirtualPath::Physical(pb) if pb.to_string_lossy().contains("://")),
             )
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| current_path.to_path_buf()),
-        FocusedPane::ListView => current_path.to_path_buf(),
+            .map(|p| p.fs_boundary_path())
+            .unwrap_or_else(|| current_path.fs_boundary_path()),
+        FocusedPane::ListView => current_path.fs_boundary_path(),
     }
 }
 
@@ -1717,6 +1721,51 @@ mod tests {
         let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
         // 親 = 末尾 segment を除いた GD パスの to_path_buf = 直近 segment の実 ID。
         assert_eq!(dir, PathBuf::from("folder_id"));
+    }
+
+    /// 戻し先は**FS 境界形**で返す（#963 / PR #1555 レビュー指摘）。
+    ///
+    /// この値は move の Undo で戻し転送の**宛先ディレクトリ**として source FS へ渡る。接続型
+    /// （SFTP / FTP / WebDAV / S3）の `to_path_buf()` は正規 URL なので、そのまま渡すと
+    /// `debug_assert_server_path` が鳴るか、サーバー上の別パスへ書き戻すことになる（#870 と同じ形）。
+    /// ツリー（ノードの親）と一覧（カレント）の両分岐を通す——片方だけ直しても穴が残る。
+    #[test]
+    fn source_parent_dir_returns_fs_boundary_form() {
+        // (VirtualPath 文字列, ツリーの戻し先, 一覧の戻し先, 説明)
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "sftp://user@host:22/upload/sub",
+                "/upload",
+                "/upload/sub",
+                "SFTP はサーバー絶対パス（正規 URL を渡すと戻し転送が別パスになる）",
+            ),
+            (
+                "webdav://user@host:8080/dav/docs",
+                "/dav",
+                "/dav/docs",
+                "WebDAV も同じ（#963 の assert が鳴る形）",
+            ),
+            (
+                "C:\\src\\dir",
+                "C:\\src",
+                "C:\\src\\dir",
+                "ローカルは境界形と同値（従来経路の非回帰）",
+            ),
+        ];
+
+        for (path, tree_expected, list_expected, why) in cases {
+            let node = VirtualPath::from_string(path);
+            assert_eq!(
+                source_parent_dir(FocusedPane::TreeView, &node, Some(&node)),
+                PathBuf::from(*tree_expected),
+                "{why}（ツリー＝ノードの親）"
+            );
+            assert_eq!(
+                source_parent_dir(FocusedPane::ListView, &node, None),
+                PathBuf::from(*list_expected),
+                "{why}（一覧＝カレント）"
+            );
+        }
     }
 
     #[test]
