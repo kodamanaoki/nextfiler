@@ -1811,6 +1811,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // ウィンドウを主モニター中央へ（#1419）。モニター構成が変わってウィンドウを見失ったときの
+    // 手動の復帰手段。既定キーは持たない（`[keybindings]` で割り当てられる）。
+    Command {
+        id: menu::IDM_WINDOW_CENTER,
+        name: "center-window",
+        name_key: "cmd-window-center",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["center", "recenter"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Misc,
+        enabled: always,
+        checked: None,
+    },
     // ===== ネットワーク / クラウド（先頭エイリアス＝表示名に含まれない情報的な代表語）=====
     Command {
         id: menu::IDM_NET_SMB_CONNECT,

@@ -235,6 +235,7 @@ preview-multi = {$count} items selected · {$size} total
 preview-folder-items = {$count} items
 cmd-search = Search
 cmd-settings-open = Settings
+cmd-window-center = Center Window
 cmd-smb-connect = SMB Connect
 cmd-smb-connections = SMB Connections
 cmd-sftp-connect = SFTP Connect

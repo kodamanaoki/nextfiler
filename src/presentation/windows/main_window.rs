@@ -3,6 +3,7 @@ pub mod app_messages;
 pub mod input;
 pub mod layout;
 pub mod lifecycle;
+pub mod placement;
 
 use crate::application::auth_service::AuthService;
 use crate::application::auth_services::AuthServices;
@@ -173,6 +174,26 @@ impl MainWindow {
                 Some(instance.into()),
                 Some(Box::into_raw(state) as *mut _),
             )?;
+
+            // 位置の復元と画面外からの復帰（#1419）。DPI とフォントを決める下のブロックより
+            // **前**に済ませる。ここで窓がモニターをまたぐと DPI が変わるため、順序を逆にすると
+            // 移動前のモニターの DPI でフォントを作ってしまう。
+            //
+            // 復元を `CreateWindowExW` の引数ではなくここで `SetWindowPlacement` に任せるのは、
+            // 保存値が `GetWindowPlacement` 由来のワークスペース座標だから（`placement` の
+            // 「座標系」節）。上の `CreateWindowExW` へ渡した座標は、この直後に上書きされる
+            // 初期値にすぎない。
+            placement::restore_saved_placement(
+                handle,
+                config.window.x,
+                config.window.y,
+                config.window.width,
+                config.window.height,
+            );
+            // 前回終了時のモニターが外れている（外部ディスプレイを抜いた等）と、復元した窓は
+            // 見えない場所で生き続けて操作できなくなる。判定は `GetWindowRect` の
+            // スクリーン座標に対して行うので、設定ファイルの座標系に依存しない。
+            placement::ensure_window_reachable(handle);
 
             // Detect DPI and initialize fonts *immediately* after window creation
             // Note: WM_CREATE has already been handled by this point,

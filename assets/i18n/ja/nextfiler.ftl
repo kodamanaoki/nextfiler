@@ -234,6 +234,7 @@ preview-multi = {$count} 個を選択 · 合計 {$size}
 preview-folder-items = {$count} 項目
 cmd-search = 検索
 cmd-settings-open = 設定
+cmd-window-center = ウィンドウを中央へ
 cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧
 cmd-sftp-connect = SFTP 接続

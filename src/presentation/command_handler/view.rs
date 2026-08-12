@@ -52,6 +52,12 @@ dispatch_commands! {
         let _ = NavigationController::refresh_active_pane(state, None);
     }
 
+    menu::IDM_WINDOW_CENTER => {
+        // ウィンドウを主モニターの作業領域中央へ（#1419）。起動時の自動復帰と同じ引き戻し先で、
+        // 「見失ったウィンドウをいつもの場所へ戻す」動作を手で呼べるようにする。
+        crate::presentation::windows::main_window::placement::center_window_on_primary(window);
+    }
+
     menu::IDM_OMNIBAR_SEARCH => {
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::activate_search(state, window);
