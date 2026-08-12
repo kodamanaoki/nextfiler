@@ -793,6 +793,13 @@ impl DirectoryListingController {
         // 状態コミット (current_fs / current_path / history) と成功時後処理。
         let target_name = prepared.target_name.clone();
         let kind = prepared.kind;
+        // ワーカーが整列してからここへ届くまでの間に、設定ダイアログで自然順（#1357）が
+        // 切り替わっていることがある。その場合は整列済み扱いにせず、ここで並べ替え直す
+        // （並びだけ旧モードのまま新モードの照合キーでモデルを作ると、差分挿入の二分探索の
+        // 前提が崩れる）。`None`（固定配置の合成リスティング）は元から名前順ではないので触らない。
+        let presorted = prepared.sorted_natural.is_none_or(|sorted_with| {
+            sorted_with == crate::application::name_sort::natural_sort_enabled()
+        });
         let items = if early_committed {
             // ストリーミング初回バッチで `begin_navigation` 済み。navigator 状態は確定パスで
             // 確定済みのため再コミットせず（履歴の二重 push を避ける, #557）、最終ソート用の
@@ -845,13 +852,13 @@ impl DirectoryListingController {
             return;
         }
 
-        // 描画 + UI 状態更新。items は list_for_request がワーカー側で整列済み（presorted=true）。
+        // 描画 + UI 状態更新。items は list_for_request がワーカー側で整列済み（`presorted`）。
         let _ = DirectoryListingController::apply_items_to_pane(
             state,
             pane_idx,
             items,
             target_name.as_deref(),
-            true,
+            presorted,
         );
 
         use crate::application::navigator::NavKind;
@@ -1635,6 +1642,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Replace,
                     target_name: None,
+                    sorted_natural: Some(true),
                 }),
             },
         );
@@ -1682,6 +1690,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Push,
                     target_name: None,
+                    sorted_natural: Some(true),
                 }),
             },
         );
@@ -2008,6 +2017,7 @@ mod tests {
                     items: vec![mk_item("stale.txt")],
                     kind: NavKind::Push,
                     target_name: None,
+                    sorted_natural: Some(true),
                 }),
             },
         );
@@ -2196,6 +2206,7 @@ mod tests {
                     items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("c.txt")],
                     kind: NavKind::Replace,
                     target_name: None,
+                    sorted_natural: Some(true),
                 }),
             },
         );
@@ -2316,6 +2327,7 @@ mod tests {
                     items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("x.txt")],
                     kind: NavKind::Push,
                     target_name: None,
+                    sorted_natural: Some(true),
                 }),
             },
         );

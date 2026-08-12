@@ -88,6 +88,14 @@ pub struct PreparedListing {
     pub kind: NavKind,
     /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
     pub target_name: Option<String>,
+    /// `items` を **どの自然順モード**（#1357）で整列したか。`None` は固定配置の合成リスティング
+    /// （`preserves_listing_order()`）で、名前順に整列していない＝**再整列してはいけない**。
+    ///
+    /// UI スレッドは `Some(mode)` がその時点の設定と一致するときだけ再整列を省く
+    /// （`presorted`, #540 Phase 2b）。ワーカーが整列してから UI が受け取るまでの間に
+    /// 設定ダイアログで自然順が切り替わると、並びと照合キーが食い違ったモデルができて
+    /// 差分挿入の二分探索の前提が崩れるため、モードを一緒に運んで突き合わせる。
+    pub sorted_natural: Option<bool>,
 }
 
 /// `list_for_request` 用の [`ListingSink`]。各バッチを `on_batch` フックへ転送しつつ
@@ -381,9 +389,10 @@ impl Navigator {
         // `PreparedListing.items` をソート済みで返し、UI 側は再整列を省く（`presorted`）。
         // ストリーミング表示は到着順のライブ表示のままで、完了時にこのソート済み全件へ差し替わる。
         // 固定配置の合成リスティング（クラウドセクション cloud://, #656）は FS の並びを保つ。
-        if !req.fs.preserves_listing_order() {
-            crate::application::item_model::sort_in_display_order(&mut items);
-        }
+        // 整列に使った自然順モード（#1357）を一緒に返す。UI 側はこれが受け取り時点の設定と
+        // 一致するときだけ再整列を省く。
+        let sorted_natural = (!req.fs.preserves_listing_order())
+            .then(|| crate::application::item_model::sort_in_display_order(&mut items));
 
         Ok(PreparedListing {
             path,
@@ -391,6 +400,7 @@ impl Navigator {
             items,
             kind: req.kind,
             target_name: req.target_name.clone(),
+            sorted_natural,
         })
     }
 
@@ -421,6 +431,9 @@ impl Navigator {
             items,
             kind,
             target_name,
+            // 整列に使ったモード（#1357）は UI 側が `apply_items_to_pane` の `presorted` を
+            // 決めるのに使うもので、navigator 状態のコミットには関係しない。
+            sorted_natural: _,
         } = prepared;
         self.begin_navigation(NavCommit {
             path,
@@ -916,6 +929,48 @@ mod tests {
         let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
         // ディレクトリ優先 → ファイル名 case-insensitive 昇順。
         assert_eq!(names, vec!["sub", "Apple.txt", "zebra.txt"]);
+    }
+
+    /// 整列に使った自然順モード（#1357）を `PreparedListing.sorted_natural` で持ち帰る。
+    ///
+    /// ワーカーがここで整列してから UI がモデルを作るまでの間に設定が切り替わり得るので、
+    /// UI 側はこの値と受け取り時点の設定を突き合わせて再整列の要否を決める。値が
+    /// 「整列に実際に使ったモード」でないと突き合わせが成立しない。
+    #[test]
+    fn test_list_for_request_reports_the_natural_sort_mode_it_used() {
+        use crate::application::name_sort::NaturalSortGuard;
+        use crate::domain::file_system::FileType;
+        let mk = |name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!("C:\\dir\\{name}")),
+                FileType::File,
+                0,
+                None,
+                0,
+            )
+        };
+        for natural in [false, true] {
+            let _guard = NaturalSortGuard::set(natural);
+            let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
+            fs.set_directory_listing(
+                PathBuf::from("C:\\dir"),
+                vec![mk("img10.png"), mk("img2.png"), mk("img1.png")],
+            );
+            let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+            let req = nav
+                .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\dir")))
+                .unwrap();
+            let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+            assert_eq!(prepared.sorted_natural, Some(natural));
+            let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
+            let expected = if natural {
+                vec!["img1.png", "img2.png", "img10.png"]
+            } else {
+                vec!["img1.png", "img10.png", "img2.png"]
+            };
+            assert_eq!(names, expected, "natural={natural}");
+        }
     }
 
     /// `NavigationRequest.show_hidden` を反映して `StreamingSink` が隠しファイル

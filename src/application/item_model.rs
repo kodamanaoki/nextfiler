@@ -517,7 +517,12 @@ impl SortSnapshot {
 /// 自然順（#1357）の有無は [`name_sort::natural_sort_enabled`] から読む。ここと
 /// [`FileItemModel`] が別々にフラグを受け取ると、両者が食い違ったときに差分挿入の二分探索の
 /// 前提（`order` が現在の比較関数で整列済み）が静かに壊れるため、単一のソースから読む。
-pub fn sort_in_display_order(items: &mut [FileItem]) {
+///
+/// **使ったモードを返す。** ワーカーで整列してから UI がモデルを作るまでの間に設定が
+/// 切り替わり得るため、呼び出し側は戻り値を運んで受け取り時点の設定と突き合わせられる
+/// （`PreparedListing::sorted_natural`）。ここで読んだ値をそのまま返すので、突き合わせ用に
+/// フラグを読み直して食い違う余地は無い。
+pub fn sort_in_display_order(items: &mut [FileItem]) -> bool {
     let natural = name_sort::natural_sort_enabled();
     items.sort_by_cached_key(|item| {
         // 先頭ほど小さいキー: `..` → ディレクトリ → 名前順。`!` で「先頭=false=0」に揃える。
@@ -527,6 +532,7 @@ pub fn sort_in_display_order(items: &mut [FileItem]) {
             name_sort::name_sort_key(item.name.to_lowercase(), natural),
         )
     });
+    natural
 }
 
 /// `FileItem` 列を `ItemModel` として具象化する。
